@@ -1008,7 +1008,36 @@ static bool run_gdn_block(
         eng->d_lin_o, eng->d_lin_state[il], qkv_buf, eng->d_ga, eng->d_gb, \
         T, Hk, Hv, gdn.vhead_tiled, rec_delta_ptr)
 
-    if (use_compact_verify) {
+    const uint32_t wy_chunks = (T + 31u) >> 5;
+    const uint64_t wy_gram_b = (uint64_t)wy_chunks * Hk * 2ull * 1024ull * sizeof(float);
+    const uint64_t wy_W_b    = (uint64_t)wy_chunks * Hv * 32ull * 128ull * sizeof(__half);
+    const uint64_t wy_U0_b   = wy_W_b;
+    const uint64_t wy_QK_b   = (uint64_t)wy_chunks * Hv * 1024ull * sizeof(__half);
+    const uint64_t wy_G_b    = (uint64_t)wy_chunks * Hv * 32ull * sizeof(float);
+    const uint64_t wy_need_b = q4gb10_align_up(wy_gram_b, 256ull) + q4gb10_align_up(wy_W_b, 256ull) +
+                               q4gb10_align_up(wy_U0_b, 256ull)   + q4gb10_align_up(wy_QK_b, 256ull) +
+                               q4gb10_align_up(wy_G_b, 256ull);
+    const uint64_t lt_raw_cap_b = (uint64_t)eng->Tp_cap * eng->max_linear_K * sizeof(float);
+    const bool use_wy_tc = (!use_compact_verify && !take_snaps && Dl == 128u && T >= 64u &&
+                            eng->d_lt_raw_f32 != nullptr && wy_need_b <= lt_raw_cap_b);
+
+    if (use_wy_tc) {
+        uint8_t* base = (uint8_t*)eng->d_lt_raw_f32;
+        float*  d_gram   = (float*)base; base += q4gb10_align_up(wy_gram_b, 256ull);
+        __half* d_W      = (__half*)base; base += q4gb10_align_up(wy_W_b, 256ull);
+        __half* d_U0     = (__half*)base; base += q4gb10_align_up(wy_U0_b, 256ull);
+        __half* d_QK_dec = (__half*)base; base += q4gb10_align_up(wy_QK_b, 256ull);
+        float*  d_G      = (float*)base;
+
+        gdn_wy_shared_gram_kernel<<<dim3(wy_chunks, Hk), 128, 0, eng->stream>>>(
+            d_gram, qkv_buf, T, Hk, Hv);
+        gdn_wy_prep_wu_kernel<<<dim3(wy_chunks, Hv), 128, 0, eng->stream>>>(
+            d_W, d_U0, d_QK_dec, d_G, d_gram, qkv_buf, eng->d_ga, eng->d_gb,
+            T, Hk, Hv, gdn.vhead_tiled);
+        gdn_wy_recurrence_tc_kernel<<<dim3(4u, Hv), 128, 0, eng->stream>>>(
+            eng->d_lin_o, eng->d_lin_state[il], qkv_buf, d_W, d_U0, d_QK_dec, d_G,
+            T, Hk, Hv, gdn.vhead_tiled);
+    } else if (use_compact_verify) {
         switch (Dl) {
             case 32:  DISPATCH_GDN(1, 32,  true); break;
             case 64:  DISPATCH_GDN(1, 64,  true); break;
