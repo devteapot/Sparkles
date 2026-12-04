@@ -1,0 +1,318 @@
+#pragma once
+/*
+ * Qwen/Qwen4-35B-A3B configuration, weight tensor descriptors, and engine API
+ * for NVIDIA GB10 (sm_121a, CUDA 13.0).
+ */
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <vector>
+#include <string>
+
+#include "q4gb10_format.h"
+
+struct Qwen4Config {
+    uint32_t vocab_size;
+    uint32_t hidden_size;            /* E = 2048 */
+    uint32_t num_layers;             /* L = 40 */
+    uint32_t full_attn_interval;     /* 4: (il + 1) % 4 == 0 => QSA, else GDN */
+
+    /* Hyper-Connections */
+    uint32_t hc_count;               /* 4 */
+    uint32_t hc_lowrank;             /* 256 */
+
+    /* QSA (Full / Sparse Attention) */
+    uint32_t num_attn_heads;         /* Hq = 16 */
+    uint32_t num_kv_heads;           /* Hkv = 2 */
+    uint32_t head_dim;               /* D = 256 */
+    uint32_t n_rot;                  /* 64 (partial_rotary_factor = 0.25) */
+    float    rope_theta;             /* 10000000.0f */
+    uint32_t indexer_n_heads;        /* Hi = 4 */
+    uint32_t indexer_kv_heads;       /* 1 */
+    uint32_t indexer_head_dim;       /* Di = 128 */
+    uint32_t indexer_compress_ratio; /* 4 */
+    uint32_t indexer_budget;         /* 2048 -> k_blocks = 512 */
+
+    /* GDN (Gated DeltaNet Linear Attention) */
+    uint32_t lin_num_k_heads;        /* Hk = 16 */
+    uint32_t lin_num_v_heads;        /* Hv = 32 */
+    uint32_t lin_head_dim;           /* Dl = 128 */
+    uint32_t lin_conv_k;             /* 4 */
+
+    /* MoE */
+    uint32_t num_experts;            /* NE = 256 */
+    uint32_t num_experts_per_tok;    /* NS = 8 */
+    uint32_t moe_ff;                 /* 512 */
+    uint32_t shared_ff;              /* 512 */
+
+    /* PLE (Per-Layer N-gram Embedding) */
+    int32_t  ple_layer_id;           /* 1 (0-indexed; -1 to disable) */
+    uint32_t ple_ngram_size;         /* 3 */
+    uint32_t ple_heads_per_ngram;    /* 8 (total heads = (ngram_size - 1) * 8 = 16) */
+    uint32_t ple_row_dim;            /* 128 (16 * 128 = 2048) */
+    uint32_t ple_conv_k;             /* 4 (dilation = ple_ngram_size = 3, history = 9) */
+    int32_t  ple_eos_id;             /* 248044 */
+    uint32_t ple_num_shards;         /* 128 */
+    uint64_t ple_total_rows;         /* 160003584 */
+
+    /* MTP */
+    bool     has_mtp;                /* true */
+
+    /* Norms & EOS */
+    float    rms_norm_eps;           /* 1e-6f */
+    int32_t  eos_token_id_0;         /* 248046 */
+    int32_t  eos_token_id_1;         /* 248044 */
+
+    inline bool is_full_attn(uint32_t il) const {
+        return full_attn_interval > 0 && ((il + 1u) % full_attn_interval == 0u);
+    }
+    inline uint32_t hc_dim() const { return hidden_size * hc_count; }
+    inline uint32_t lin_k_dim() const { return lin_num_k_heads * lin_head_dim; }
+    inline uint32_t lin_v_dim() const { return lin_num_v_heads * lin_head_dim; }
+    inline uint32_t lin_conv_dim() const { return 2u * lin_k_dim() + lin_v_dim(); }
+    inline uint32_t q_dim() const { return num_attn_heads * head_dim; }
+    inline uint32_t kv_dim() const { return num_kv_heads * head_dim; }
+    inline uint32_t iq_dim() const { return indexer_n_heads * indexer_head_dim; }
+    inline uint32_t iqk_dim() const { return (indexer_n_heads + indexer_kv_heads) * indexer_head_dim; }
+    inline uint32_t k_blocks() const { return indexer_budget / indexer_compress_ratio; }
+    inline uint32_t ple_n_heads() const { return (ple_ngram_size > 1 ? (ple_ngram_size - 1u) : 0u) * ple_heads_per_ngram; }
+    inline uint32_t ple_hist_frames() const { return (ple_conv_k - 1u) * ple_ngram_size; }
+};
+
+static inline Qwen4Config qwen4_default_config() {
+    Qwen4Config c{};
+    c.vocab_size = 248320;
+    c.hidden_size = 2048;
+    c.num_layers = 40;
+    c.full_attn_interval = 4;
+    c.hc_count = 4;
+    c.hc_lowrank = 256;
+    c.num_attn_heads = 16;
+    c.num_kv_heads = 2;
+    c.head_dim = 256;
+    c.n_rot = 64;
+    c.rope_theta = 10000000.0f;
+    c.indexer_n_heads = 4;
+    c.indexer_kv_heads = 1;
+    c.indexer_head_dim = 128;
+    c.indexer_compress_ratio = 4;
+    c.indexer_budget = 2048;
+    c.lin_num_k_heads = 16;
+    c.lin_num_v_heads = 32;
+    c.lin_head_dim = 128;
+    c.lin_conv_k = 4;
+    c.num_experts = 256;
+    c.num_experts_per_tok = 8;
+    c.moe_ff = 512;
+    c.shared_ff = 512;
+    c.ple_layer_id = 1;
+    c.ple_ngram_size = 3;
+    c.ple_heads_per_ngram = 8;
+    c.ple_row_dim = 128;
+    c.ple_conv_k = 4;
+    c.ple_eos_id = 248044;
+    c.ple_num_shards = 128;
+    c.ple_total_rows = 160003584ull;
+    c.has_mtp = true;
+    c.rms_norm_eps = 1e-6f;
+    c.eos_token_id_0 = 248046;
+    c.eos_token_id_1 = 248044;
+    return c;
+}
+
+/*
+ * Device-resident weight tensor descriptor (all pointers live in cudaMalloc).
+ * Supports BF16, NVFP4 (adjacent-nibble E2M1 + swizzled 128x4 UE4M3 block-16 scales + FP32 global(s)),
+ * FP8_ROW (row-major E4M3 + FP32 per-row scale), F32, and I64.
+ */
+struct WeightTensor {
+    uint32_t dtype;
+    uint32_t rank;
+    uint64_t logical_dims[4];
+    uint64_t stored_dims[4];
+    uint32_t flags;
+    void*    data;
+    uint8_t* block_scales;        /* NVFP4 swizzled UE4M3 block scales */
+    float*   scales;              /* NVFP4 FP32 global scalar(s) or FP8_ROW FP32 per-row scales */
+    float*   diag_scale;          /* Optional input diagonal scale D^-1 */
+    uint64_t data_bytes;
+    uint64_t block_scale_bytes;
+    uint64_t scale_bytes;
+};
+
+struct Qwen4HCWeights {
+    float*       hc_norm;         /* F32 [hc * E], already (1+w) folded */
+    WeightTensor down;            /* [hc_lowrank, hc * E] */
+    WeightTensor up;              /* [hc * E, hc_lowrank] */
+    WeightTensor inject;          /* [hc, hc * E] (null for final mixer) */
+};
+
+struct Qwen4PLEWeights {
+    void*        ngram_table;     /* BF16 [ple_total_rows, ple_row_dim] in cudaMalloc (or mapped host) */
+    void*        ngram_host_ptr;  /* Non-null only when --ple-host-mapped is used */
+    uint64_t     ngram_total_rows;
+    int64_t*     d_multipliers;   /* I64 [ple_ngram_size] */
+    int64_t*     d_head_offsets;  /* I64 [ple_n_heads] */
+    int64_t*     d_head_vocabs;   /* I64 [ple_n_heads] */
+    WeightTensor key_proj;        /* [hc * E, E] */
+    WeightTensor value_proj;      /* [E, E] */
+    float*       norm_key;        /* F32 [hc * E], folded */
+    float*       norm_query;      /* F32 [hc * E], folded */
+    float*       norm_conv;       /* F32 [hc * E], folded */
+    float*       conv1d_weight;   /* F32 [hc * E, ple_conv_k] */
+};
+
+struct Qwen4GDNWeights {
+    WeightTensor in_proj_qkv;     /* [conv_dim, E] */
+    WeightTensor in_proj_z;       /* [v_dim, E] */
+    WeightTensor in_proj_a;       /* [Hv, E] */
+    WeightTensor in_proj_b;       /* [Hv, E] */
+    WeightTensor out_proj;        /* [E, v_dim] */
+    float*       conv1d_weight;   /* F32 [conv_dim, lin_conv_k] */
+    float*       neg_exp_A_log;   /* F32 [Hv], precomputed -exp(A_log) */
+    float*       dt_bias;         /* F32 [Hv] */
+    float*       norm;            /* F32 [Dl], standard RMSNorm (NOT +1 folded) */
+    bool         vhead_tiled;     /* false => HF grouped (j / v_per_k), true => ds4 tiled (j % Hk) */
+};
+
+struct Qwen4QSAWeights {
+    WeightTensor q_proj;          /* [2 * Hq * D, E] interleaved [Q, gate] */
+    WeightTensor k_proj;          /* [Hkv * D, E] */
+    WeightTensor v_proj;          /* [Hkv * D, E] */
+    WeightTensor o_proj;          /* [E, Hq * D] */
+    float*       q_norm;          /* F32 [D], folded */
+    float*       k_norm;          /* F32 [D], folded */
+    WeightTensor index_qk_proj;   /* [(Hi + 1) * Di, E] */
+    float*       idx_q_norm;      /* F32 [Di], folded */
+    float*       idx_k_norm;      /* F32 [Di], folded */
+};
+
+struct Qwen4MoEWeights {
+    WeightTensor router;          /* [NE, E] */
+    WeightTensor exp_gate;        /* [NE, FF, E] */
+    WeightTensor exp_up;          /* [NE, FF, E] */
+    WeightTensor exp_down;        /* [NE, E, FF] */
+    WeightTensor shared_gate;     /* [shared_ff, E] */
+    WeightTensor shared_up;       /* [shared_ff, E] */
+    WeightTensor shared_down;     /* [E, shared_ff] */
+    WeightTensor shared_exp_gate; /* [1, E] */
+};
+
+struct Qwen4LayerWeights {
+    bool            is_full_attn;
+    bool            has_ple;
+    Qwen4HCWeights  attn_hc;
+    Qwen4HCWeights  mlp_hc;
+    Qwen4GDNWeights gdn;
+    Qwen4QSAWeights qsa;
+    Qwen4MoEWeights moe;
+};
+
+struct Qwen4MTPWeights {
+    bool              present;
+    float*            pre_fc_norm_embedding; /* F32 [E], folded */
+    float*            pre_fc_norm_hidden;    /* F32 [hc * E], folded */
+    WeightTensor      fc_embedding;          /* [E, E] */
+    WeightTensor      fc_hidden;             /* [E, E] */
+    Qwen4LayerWeights layer;                 /* 1 QSA + MoE + HC layer */
+    Qwen4HCWeights    final_hc;              /* MTP final HC mixer */
+};
+
+struct Qwen4RuntimeOptions {
+    uint32_t max_ctx          = 4096;
+    uint32_t prefill_chunk    = 256;
+    uint32_t mtp_depth        = 0;     /* 0..3 */
+    bool     use_cuda_graph   = true;
+    bool     ple_host_mapped  = false;
+    bool     greedy           = true;
+    float    temperature      = 0.0f;
+    float    top_p            = 1.0f;
+    uint64_t seed             = 42;
+    std::vector<uint32_t> debug_probe_positions;
+};
+
+struct Qwen4BenchStats {
+    double load_s             = 0.0;
+    double graph_capture_ms   = 0.0;
+    uint32_t prefill_tokens   = 0;
+    double prefill_ms         = 0.0;
+    uint32_t decode_tokens    = 0;
+    double decode_ms          = 0.0;
+    uint64_t mtp_drafted      = 0;
+    uint64_t mtp_accepted     = 0;
+    uint64_t mtp_cycles       = 0;
+    double peak_gpu_gb        = 0.0;
+};
+
+struct Qwen4Engine;
+
+/* Load from .q4gb10 file (+ optional --ple-dir for external PLE shards). */
+Qwen4Engine* qwen4_engine_load(const char* model_path,
+                               const char* ple_dir,
+                               const Qwen4RuntimeOptions& opts,
+                               double* out_load_s = nullptr);
+
+/* Construct an engine from an already-populated config and weight pointers (used by unit tests). */
+Qwen4Engine* qwen4_engine_create_custom(const Qwen4Config& cfg,
+                                        const Qwen4RuntimeOptions& opts,
+                                        WeightTensor embed_tokens,
+                                        WeightTensor lm_head,
+                                        Qwen4HCWeights final_hc,
+                                        Qwen4PLEWeights ple,
+                                        const std::vector<Qwen4LayerWeights>& layers,
+                                        const Qwen4MTPWeights& mtp);
+
+void qwen4_engine_free(Qwen4Engine* eng);
+void qwen4_engine_reset(Qwen4Engine* eng);
+
+const Qwen4Config& qwen4_engine_config(const Qwen4Engine* eng);
+uint32_t qwen4_engine_pos(const Qwen4Engine* eng);
+double qwen4_engine_gpu_allocated_gb(const Qwen4Engine* eng);
+
+/*
+ * Forward T tokens starting at current engine pos.
+ * If logits_out != nullptr:
+ *   - all_rows == false: writes last token's FP32 logits [vocab_size] to logits_out.
+ *   - all_rows == true:  writes all T tokens' FP32 logits [T * vocab_size] to logits_out.
+ */
+bool qwen4_engine_forward_tokens(Qwen4Engine* eng,
+                                 const int32_t* tokens,
+                                 uint32_t T,
+                                 float* logits_out,
+                                 bool all_rows = false);
+
+/*
+ * Single-token decode step (uses captured CUDA Graph when opts.use_cuda_graph == true
+ * and logits_out == nullptr, or eager/graph+D2H when logits_out != nullptr).
+ * Writes argmax/sampled next token to *next_token_out.
+ */
+bool qwen4_engine_decode_step(Qwen4Engine* eng,
+                              int32_t input_token,
+                              int32_t* next_token_out,
+                              float* logits_out = nullptr);
+
+/*
+ * Run full prefill + generation loop (supports --mtp 0..3, --dump-logits, --eval-positions, --bench).
+ * If eval_positions != nullptr && !eval_positions->empty() && dump_logits_path != nullptr:
+ *   writes exact teacher-forced FP32 logits [eval_positions->size(), vocab_size] in caller order.
+ * Otherwise if dump_logits_path != nullptr:
+ *   dumps FP32 logits [vocab_size] at last prefill token (and if dump_all_steps is true,
+ *   appends each committed decode step's logits, including MTP verified steps).
+ */
+bool qwen4_engine_generate(Qwen4Engine* eng,
+                           const std::vector<int32_t>& prompt_tokens,
+                           uint32_t max_new_tokens,
+                           std::vector<int32_t>& output_tokens,
+                           Qwen4BenchStats* stats = nullptr,
+                           const char* dump_logits_path = nullptr,
+                           bool dump_all_steps = false,
+                           const std::vector<uint32_t>* eval_positions = nullptr);
+
+/*
+ * Expose MTP single-step draft and state snapshot/rollback helpers for parity testing.
+ */
+bool qwen4_engine_mtp_step_debug(Qwen4Engine* eng,
+                                 int32_t next_token,
+                                 float* logits_out,
+                                 int32_t* argmax_out);

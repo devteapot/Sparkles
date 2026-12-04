@@ -1,0 +1,35 @@
+# Reference repos, downloaded models, and large weight caches
+refs/
+models/
+unsloth_compiled_cache/
+*.q4gb10
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.npy
+
+# Build artifacts
+build/
+*.o
+*.so
+*.a
+bench/hw/device_query
+bench/hw/isa_probe
+bench/hw/mma_peak
+bench/hw/mem_bw_bench
+bench/hw/mem_deep_probe
+bench/hw/gemm_bench
+bench/hw/launch_sync_bench
+bench/hw/thermal_stability
+qwen4_engine
+quant_helper
+test_*
+
+# Autoresearch logs & untracked experiment table
+run.log
+results.tsv
+*.nsys-rep
+*.sqlite
+__pycache__/
+*.pyc

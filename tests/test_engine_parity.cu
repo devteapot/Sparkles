@@ -1,0 +1,1701 @@
+/*
+ * Comprehensive numerical parity & integration test suite for the standalone
+ * Qwen/Qwen4-35B-A3B GB10 CUDA inference engine.
+ *
+ * Verifies against an independent FP64 CPU reference:
+ *   1. BF16, FP8_ROW, and NVFP4 (adjacent-nibble E2M1 + swizzled 128x4 UE4M3 scales)
+ *      decode GEMV (T=1,2,4) & prefill GEMM (T=16).
+ *   2. Full 4-layer Qwen4 forward pass (HC, PLE with EOS reset, GDN, QSA dense -> sparse
+ *      transition > budget, MoE top-k + shared expert, final HC, LM head).
+ *   3. Q4GB10 v1 binary serialization + qwen4_engine_load() with Recipe B mixed precision
+ *      (NVFP4 + FP8_ROW + BF16), norm +1 fold flag, A_log -exp flag, and HF/tiled GDN V-head.
+ *   4. CUDA Graph vs Eager bit-exact decode parity across dense -> sparse QSA transition.
+ *   5. Built-in 1-layer MTP parity + speculative decoding (--mtp 1,2,3) rollback verification.
+ */
+
+#include "q4gb10_format.h"
+#include "qwen4_config.h"
+#include "qwen4_kernels.cuh"
+#include "qwen4_tokenizer.h"
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_fp4.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdint.h>
+#include <vector>
+#include <string>
+#include <random>
+#include <algorithm>
+#include <cassert>
+
+/* ============================================================================
+ * Host Quantization / Dequantization Reference Helpers (Exact Q4GB10 v1)
+ * ============================================================================ */
+
+static inline uint16_t f32_to_bf16_bits(float v) {
+    __nv_bfloat16 b = __float2bfloat16_rn(v);
+    uint16_t u;
+    memcpy(&u, &b, 2);
+    return u;
+}
+
+static inline float bf16_bits_to_f32_host(uint16_t u) {
+    uint32_t w = (uint32_t)u << 16;
+    float f;
+    memcpy(&f, &w, 4);
+    return f;
+}
+
+static inline float e4m3_code_to_f32(uint8_t c) {
+    int sign = (c >> 7) & 1;
+    int exp  = (c >> 3) & 0xF;
+    int man  = c & 0x7;
+    if (exp == 0xF && man == 0x7) return NAN;
+    float val;
+    if (exp == 0) val = (float)man / 512.0f;
+    else          val = (1.0f + (float)man / 8.0f) * ldexpf(1.0f, exp - 7);
+    return sign ? -val : val;
+}
+
+static inline uint8_t f32_to_e4m3_code(float v) {
+    __nv_fp8_e4m3 f(v);
+    return f.__x;
+}
+
+static inline float e2m1_nibble_to_f32(uint8_t q) {
+    static const float L[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    float v = L[q & 7u];
+    return (q & 8u) ? -v : v;
+}
+
+static inline uint8_t f32_to_e2m1_nibble(float v) {
+    uint8_t s = (v < 0.0f) ? 8u : 0u;
+    float a = fabsf(v);
+    static const float L[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    uint8_t best = 0;
+    float best_err = fabsf(a - L[0]);
+    for (uint8_t i = 1; i < 8; ++i) {
+        float err = fabsf(a - L[i]);
+        if (err < best_err || (err == best_err && (i & 1u) == 0u)) {
+            best_err = err;
+            best = i;
+        }
+    }
+    return s | best;
+}
+
+/* Host quantized matrix container + exact dequantized FP32 mirror for CPU oracle */
+struct HostMatrix {
+    uint32_t dtype = Q4GB10_DTYPE_BF16;
+    uint32_t rank = 2;
+    uint64_t logical_dims[4] = {0, 0, 0, 0};
+    uint64_t stored_dims[4]  = {0, 0, 0, 0};
+    uint32_t flags = 0;
+
+    std::vector<uint8_t> data;
+    std::vector<uint8_t> block_scales;
+    std::vector<float>   scales;
+    std::vector<float>   dequant_f32; /* Exact dequantized logical [E?, N, K] */
+
+    WeightTensor upload(std::vector<void*>& dev_ptrs) const {
+        WeightTensor wt{};
+        wt.dtype = dtype;
+        wt.rank = rank;
+        for (int i = 0; i < 4; ++i) {
+            wt.logical_dims[i] = logical_dims[i];
+            wt.stored_dims[i]  = stored_dims[i];
+        }
+        wt.flags = flags;
+        wt.data_bytes = data.size();
+        wt.block_scale_bytes = block_scales.size();
+        wt.scale_bytes = scales.size() * sizeof(float);
+        if (!data.empty()) {
+            assert(cudaMalloc(&wt.data, data.size()) == cudaSuccess);
+            assert(cudaMemcpy(wt.data, data.data(), data.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+            dev_ptrs.push_back(wt.data);
+        }
+        if (!block_scales.empty()) {
+            assert(cudaMalloc(&wt.block_scales, block_scales.size()) == cudaSuccess);
+            assert(cudaMemcpy(wt.block_scales, block_scales.data(), block_scales.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+            dev_ptrs.push_back(wt.block_scales);
+        }
+        if (!scales.empty()) {
+            assert(cudaMalloc(&wt.scales, scales.size() * sizeof(float)) == cudaSuccess);
+            assert(cudaMemcpy(wt.scales, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            dev_ptrs.push_back(wt.scales);
+        }
+        return wt;
+    }
+};
+
+static HostMatrix make_matrix_2d(const std::vector<float>& src, uint32_t N, uint32_t K, uint32_t dtype) {
+    HostMatrix m;
+    m.dtype = dtype;
+    m.rank = 2;
+    m.logical_dims[0] = N;
+    m.logical_dims[1] = K;
+    m.dequant_f32.resize((size_t)N * K);
+
+    if (dtype == Q4GB10_DTYPE_BF16) {
+        m.stored_dims[0] = N;
+        m.stored_dims[1] = K;
+        m.data.resize((size_t)N * K * 2);
+        uint16_t* dst = (uint16_t*)m.data.data();
+        for (size_t i = 0; i < (size_t)N * K; ++i) {
+            uint16_t b = f32_to_bf16_bits(src[i]);
+            dst[i] = b;
+            m.dequant_f32[i] = bf16_bits_to_f32_host(b);
+        }
+    } else if (dtype == Q4GB10_DTYPE_FP8_ROW) {
+        m.stored_dims[0] = N;
+        m.stored_dims[1] = K;
+        m.data.resize((size_t)N * K);
+        m.scales.resize(N);
+        for (uint32_t r = 0; r < N; ++r) {
+            float amax = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) amax = std::max(amax, fabsf(src[(size_t)r * K + k]));
+            float rs = amax > 0.0f ? (amax / 448.0f) : 1.0f;
+            m.scales[r] = rs;
+            for (uint32_t k = 0; k < K; ++k) {
+                uint8_t c = f32_to_e4m3_code(src[(size_t)r * K + k] / rs);
+                m.data[(size_t)r * K + k] = c;
+                m.dequant_f32[(size_t)r * K + k] = e4m3_code_to_f32(c) * rs;
+            }
+        }
+    } else if (dtype == Q4GB10_DTYPE_NVFP4) {
+        uint64_t Np = q4gb10_align_up(N, 128ull);
+        uint64_t Kp = q4gb10_align_up(K, 64ull);
+        uint64_t J  = Kp / 16ull;
+        m.stored_dims[0] = Np;
+        m.stored_dims[1] = Kp;
+        m.data.assign((size_t)(Np * (Kp / 2)), 0);
+        m.block_scales.assign((size_t)(Np * J), 0);
+
+        float amax = 0.0f;
+        for (float v : src) amax = std::max(amax, fabsf(v));
+        float g = amax > 0.0f ? (amax / (6.0f * 448.0f)) : 1.0f;
+        m.scales = {g};
+
+        for (uint32_t r = 0; r < N; ++r) {
+            for (uint32_t j = 0; j < K / 16u; ++j) {
+                float bmax = 0.0f;
+                for (uint32_t i = 0; i < 16u; ++i) bmax = std::max(bmax, fabsf(src[(size_t)r * K + j * 16u + i]));
+                uint8_t sc = 0;
+                float sf = 0.0f;
+                if (bmax > 0.0f) {
+                    float target = (bmax / 6.0f) / g;
+                    sc = f32_to_e4m3_code(std::min(target, 448.0f)) & 0x7Fu;
+                    if (sc == 0) sc = 1;
+                    if (sc == 0x7F) sc = 0x7E;
+                    sf = e4m3_code_to_f32(sc);
+                }
+                m.block_scales[q4gb10_nvfp4_scale_offset(r, j, J)] = sc;
+                for (uint32_t i = 0; i < 16u; i += 2u) {
+                    uint8_t q0 = (sf > 0.0f) ? f32_to_e2m1_nibble(src[(size_t)r * K + j * 16u + i] / (g * sf)) : 0u;
+                    uint8_t q1 = (sf > 0.0f) ? f32_to_e2m1_nibble(src[(size_t)r * K + j * 16u + i + 1u] / (g * sf)) : 0u;
+                    m.data[(size_t)r * (Kp / 2) + (j * 16u + i) / 2u] = (uint8_t)(q0 | (q1 << 4));
+                    m.dequant_f32[(size_t)r * K + j * 16u + i]      = g * sf * e2m1_nibble_to_f32(q0);
+                    m.dequant_f32[(size_t)r * K + j * 16u + i + 1u] = g * sf * e2m1_nibble_to_f32(q1);
+                }
+            }
+        }
+    }
+    return m;
+}
+
+static HostMatrix make_experts_3d(const std::vector<float>& src, uint32_t NE, uint32_t N, uint32_t K, uint32_t dtype) {
+    HostMatrix m;
+    m.dtype = dtype;
+    m.rank = 3;
+    m.logical_dims[0] = NE;
+    m.logical_dims[1] = N;
+    m.logical_dims[2] = K;
+    m.dequant_f32.resize((size_t)NE * N * K);
+
+    uint64_t Np = (dtype == Q4GB10_DTYPE_NVFP4) ? q4gb10_align_up(N, 128ull) : N;
+    uint64_t Kp = (dtype == Q4GB10_DTYPE_NVFP4) ? q4gb10_align_up(K, 64ull)  : K;
+    m.stored_dims[0] = NE;
+    m.stored_dims[1] = Np;
+    m.stored_dims[2] = Kp;
+
+    for (uint32_t e = 0; e < NE; ++e) {
+        std::vector<float> slice(src.begin() + (size_t)e * N * K, src.begin() + (size_t)(e + 1) * N * K);
+        HostMatrix sub = make_matrix_2d(slice, N, K, dtype);
+        m.data.insert(m.data.end(), sub.data.begin(), sub.data.end());
+        m.block_scales.insert(m.block_scales.end(), sub.block_scales.begin(), sub.block_scales.end());
+        m.scales.insert(m.scales.end(), sub.scales.begin(), sub.scales.end());
+        memcpy(m.dequant_f32.data() + (size_t)e * N * K, sub.dequant_f32.data(), (size_t)N * K * sizeof(float));
+    }
+    return m;
+}
+
+/* ============================================================================
+ * Independent FP64 CPU Reference Implementation of Qwen4
+ * ============================================================================ */
+
+struct RefHC {
+    std::vector<float> norm;
+    HostMatrix down, up, inject;
+};
+
+struct RefPLE {
+    std::vector<uint16_t> table_bf16;
+    std::vector<float>    table_f32;
+    std::vector<int64_t>  multipliers, head_offsets, head_vocabs;
+    HostMatrix key_proj, value_proj;
+    std::vector<float> norm_key, norm_query, norm_conv, conv1d;
+};
+
+struct RefGDN {
+    HostMatrix in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj;
+    std::vector<float> conv1d, A_log_raw, neg_exp_A, dt_bias, norm;
+    bool vhead_tiled = false;
+};
+
+struct RefQSA {
+    HostMatrix q_proj, k_proj, v_proj, o_proj, index_qk_proj;
+    std::vector<float> q_norm, k_norm, idx_q_norm, idx_k_norm;
+};
+
+struct RefMoE {
+    HostMatrix router, exp_gate, exp_up, exp_down;
+    HostMatrix shared_gate, shared_up, shared_down, shared_exp_gate;
+};
+
+struct RefLayer {
+    bool is_full_attn = false;
+    bool has_ple = false;
+    RefHC attn_hc, mlp_hc;
+    RefGDN gdn;
+    RefQSA qsa;
+    RefMoE moe;
+};
+
+struct RefMTP {
+    std::vector<float> pre_fc_norm_emb, pre_fc_norm_hid;
+    HostMatrix fc_emb, fc_hid;
+    RefLayer layer;
+    RefHC final_hc;
+};
+
+struct RefModel {
+    Qwen4Config cfg;
+    HostMatrix embed, lm_head;
+    RefHC final_hc;
+    RefPLE ple;
+    std::vector<RefLayer> layers;
+    RefMTP mtp;
+};
+
+struct RefState {
+    std::vector<std::vector<double>> lin_state; /* [L][Hv * Dl * Dl] */
+    std::vector<std::vector<double>> lin_hist;  /* [L][(K-1) * conv_dim] */
+    std::vector<double>              ple_hist;  /* [hist_frames * hc_dim] */
+    std::vector<int32_t>             ple_prev;  /* [ngram_size] */
+    std::vector<std::vector<float>>  k_cache, v_cache, ik_cache, block_key;
+    std::vector<float>               mtp_k_cache, mtp_v_cache, mtp_ik_cache, mtp_block_key;
+    std::vector<double>              last_R;
+    uint32_t pos = 0;
+
+    void init(const Qwen4Config& c, uint32_t max_ctx) {
+        lin_state.assign(c.num_layers, {});
+        lin_hist.assign(c.num_layers, {});
+        k_cache.assign(c.num_layers, {});
+        v_cache.assign(c.num_layers, {});
+        ik_cache.assign(c.num_layers, {});
+        block_key.assign(c.num_layers, {});
+        for (uint32_t il = 0; il < c.num_layers; ++il) {
+            if (c.is_full_attn(il)) {
+                k_cache[il].assign((size_t)max_ctx * c.kv_dim(), 0.0f);
+                v_cache[il].assign((size_t)max_ctx * c.kv_dim(), 0.0f);
+                ik_cache[il].assign((size_t)max_ctx * c.indexer_head_dim, 0.0f);
+                block_key[il].assign((size_t)(max_ctx / c.indexer_compress_ratio + 2) * c.indexer_head_dim, 0.0f);
+            } else {
+                lin_state[il].assign((size_t)c.lin_num_v_heads * c.lin_head_dim * c.lin_head_dim, 0.0);
+                lin_hist[il].assign((size_t)(c.lin_conv_k - 1u) * c.lin_conv_dim(), 0.0);
+            }
+        }
+        ple_hist.assign((size_t)c.ple_hist_frames() * c.hc_dim(), 0.0);
+        ple_prev.assign(c.ple_ngram_size, c.ple_eos_id);
+        mtp_k_cache.assign((size_t)max_ctx * c.kv_dim(), 0.0f);
+        mtp_v_cache.assign((size_t)max_ctx * c.kv_dim(), 0.0f);
+        mtp_ik_cache.assign((size_t)max_ctx * c.indexer_head_dim, 0.0f);
+        mtp_block_key.assign((size_t)(max_ctx / c.indexer_compress_ratio + 2) * c.indexer_head_dim, 0.0f);
+        last_R.assign(c.hc_dim(), 0.0);
+        pos = 0;
+    }
+};
+
+static inline double ref_sigmoid(double x) {
+    return x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
+}
+static inline double ref_silu(double x) { return x * ref_sigmoid(x); }
+static inline double ref_softplus(double x) { return x > 20.0 ? x : log1p(exp(x)); }
+
+static void ref_matvec(const HostMatrix& w, const double* x, double* out, uint32_t e = 0) {
+    uint32_t N = (w.rank == 3) ? (uint32_t)w.logical_dims[1] : (uint32_t)w.logical_dims[0];
+    uint32_t K = (w.rank == 3) ? (uint32_t)w.logical_dims[2] : (uint32_t)w.logical_dims[1];
+    const float* wf = w.dequant_f32.data() + (size_t)e * N * K;
+    for (uint32_t r = 0; r < N; ++r) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < K; ++k) acc += (double)wf[(size_t)r * K + k] * x[k];
+        out[r] = acc;
+    }
+}
+
+static void ref_rmsnorm(double* out, const double* x, const float* g, uint32_t n, double eps) {
+    double ss = 0.0;
+    for (uint32_t i = 0; i < n; ++i) ss += x[i] * x[i];
+    double inv = 1.0 / sqrt(ss / (double)n + eps);
+    for (uint32_t i = 0; i < n; ++i) out[i] = x[i] * inv * (double)g[i];
+}
+
+static void ref_rope(double* x, uint32_t nrot, float theta, uint32_t pos) {
+    uint32_t half = nrot / 2u;
+    for (uint32_t i = 0; i < half; ++i) {
+        double freq = pow((double)theta, -2.0 * (double)i / (double)nrot);
+        double ang = (double)pos * freq;
+        double c = cos(ang), s = sin(ang);
+        double a = x[i], b = x[i + half];
+        x[i]        = a * c - b * s;
+        x[i + half] = a * s + b * c;
+    }
+}
+
+static void ref_hc_mix(const Qwen4Config& c, const RefHC& hcw, const double* R, double* mixed, double* inj) {
+    const uint32_t E = c.hidden_size, hc = c.hc_count, hc_dim = c.hc_dim(), rank = c.hc_lowrank;
+    std::vector<double> xn(hc_dim), lo(rank), up(hc_dim);
+    for (uint32_t s = 0; s < hc; ++s) {
+        ref_rmsnorm(xn.data() + s * E, R + s * E, hcw.norm.data() + s * E, E, c.rms_norm_eps);
+    }
+    ref_matvec(hcw.down, xn.data(), lo.data());
+    for (uint32_t r = 0; r < rank; ++r) lo[r] = ref_silu(lo[r] / (double)hc);
+    ref_matvec(hcw.up, lo.data(), up.data());
+    for (uint32_t d = 0; d < E; ++d) {
+        double acc = 0.0;
+        for (uint32_t s = 0; s < hc; ++s) acc += ref_sigmoid(up[s * E + d]) * xn[s * E + d];
+        mixed[d] = acc / (double)hc;
+    }
+    if (inj && !hcw.inject.data.empty()) {
+        ref_matvec(hcw.inject, xn.data(), inj);
+        for (uint32_t s = 0; s < hc; ++s) inj[s] = 2.0 * ref_sigmoid(inj[s] / (double)hc);
+    }
+}
+
+static void ref_hc_combine(const Qwen4Config& c, double* R, const double* blk, const double* inj) {
+    for (uint32_t s = 0; s < c.hc_count; ++s)
+        for (uint32_t d = 0; d < c.hidden_size; ++d)
+            R[s * c.hidden_size + d] += inj[s] * blk[d];
+}
+
+static void ref_ple_step(const Qwen4Config& c, const RefPLE& ple, RefState& st, int32_t tok, double* R) {
+    const uint32_t E = c.hidden_size, hc = c.hc_count, hc_dim = c.hc_dim();
+    std::vector<int32_t> ctx(c.ple_ngram_size);
+    bool cut = false;
+    ctx[0] = tok;
+    for (uint32_t s = 1; s < c.ple_ngram_size; ++s) {
+        int32_t t = cut ? c.ple_eos_id : st.ple_prev[s - 1u];
+        cut = cut || (t == c.ple_eos_id);
+        ctx[s] = cut ? c.ple_eos_id : t;
+    }
+    std::vector<double> emb(E);
+    for (uint32_t n = 2; n <= c.ple_ngram_size; ++n) {
+        uint64_t mixed = (uint64_t)(int64_t)ctx[0] * (uint64_t)ple.multipliers[0];
+        for (uint32_t j = 1; j < n; ++j) mixed ^= (uint64_t)(int64_t)ctx[j] * (uint64_t)ple.multipliers[j];
+        for (uint32_t g = 0; g < c.ple_heads_per_ngram; ++g) {
+            uint32_t h = (n - 2u) * c.ple_heads_per_ngram + g;
+            uint64_t row = (mixed % (uint64_t)ple.head_vocabs[h]) + (uint64_t)ple.head_offsets[h];
+            for (uint32_t d = 0; d < c.ple_row_dim; ++d) {
+                emb[h * c.ple_row_dim + d] = (double)ple.table_f32[row * c.ple_row_dim + d];
+            }
+        }
+    }
+    for (int s = (int)c.ple_ngram_size - 1; s > 0; --s) st.ple_prev[s] = st.ple_prev[s - 1];
+    st.ple_prev[0] = tok;
+
+    std::vector<double> key(hc_dim), keyn(hc_dim), qn(hc_dim), val(E), gated(hc_dim), normed(hc_dim);
+    ref_matvec(ple.key_proj, emb.data(), key.data());
+    ref_matvec(ple.value_proj, emb.data(), val.data());
+    for (uint32_t s = 0; s < hc; ++s) {
+        ref_rmsnorm(keyn.data() + s * E, key.data() + s * E, ple.norm_key.data() + s * E, E, c.rms_norm_eps);
+        ref_rmsnorm(qn.data() + s * E, R + s * E, ple.norm_query.data() + s * E, E, c.rms_norm_eps);
+        double dot = 0.0;
+        for (uint32_t d = 0; d < E; ++d) dot += keyn[s * E + d] * qn[s * E + d];
+        double a = dot / sqrt((double)E);
+        double mag = sqrt(std::max(fabs(a), 1e-6));
+        double gate = ref_sigmoid(a > 0.0 ? mag : (a < 0.0 ? -mag : 0.0));
+        for (uint32_t d = 0; d < E; ++d) gated[s * E + d] = gate * val[d];
+        ref_rmsnorm(normed.data() + s * E, gated.data() + s * E, ple.norm_conv.data() + s * E, E, c.rms_norm_eps);
+    }
+
+    const uint32_t H = c.ple_hist_frames();
+    for (uint32_t ch = 0; ch < hc_dim; ++ch) {
+        double acc = (double)ple.conv1d[(size_t)ch * c.ple_conv_k + (c.ple_conv_k - 1u)] * normed[ch];
+        for (uint32_t k = 0; k + 1u < c.ple_conv_k; ++k) {
+            acc += (double)ple.conv1d[(size_t)ch * c.ple_conv_k + k] * st.ple_hist[(size_t)(k * c.ple_ngram_size) * hc_dim + ch];
+        }
+        R[ch] += gated[ch] + ref_silu(acc);
+    }
+    memmove(st.ple_hist.data(), st.ple_hist.data() + hc_dim, (size_t)(H - 1u) * hc_dim * sizeof(double));
+    memcpy(st.ple_hist.data() + (size_t)(H - 1u) * hc_dim, normed.data(), hc_dim * sizeof(double));
+}
+
+static void ref_gdn_step(const Qwen4Config& c, const RefGDN& gdn, uint32_t il, RefState& st, const double* x, double* out) {
+    const uint32_t Hk = c.lin_num_k_heads, Hv = c.lin_num_v_heads, D = c.lin_head_dim, K = c.lin_conv_k;
+    const uint32_t k_dim = Hk * D, v_dim = Hv * D, conv_dim = 2u * k_dim + v_dim;
+    std::vector<double> qkv(conv_dim), conv(conv_dim), z(v_dim), a(Hv), b(Hv), o(v_dim);
+    ref_matvec(gdn.in_proj_qkv, x, qkv.data());
+    ref_matvec(gdn.in_proj_z,   x, z.data());
+    ref_matvec(gdn.in_proj_a,   x, a.data());
+    ref_matvec(gdn.in_proj_b,   x, b.data());
+
+    double* hist = st.lin_hist[il].data();
+    for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+        double acc = (double)gdn.conv1d[(size_t)ch * K + (K - 1u)] * qkv[ch];
+        for (uint32_t k = 0; k + 1u < K; ++k) acc += (double)gdn.conv1d[(size_t)ch * K + k] * hist[(size_t)k * conv_dim + ch];
+        conv[ch] = ref_silu(acc);
+    }
+    memmove(hist, hist + conv_dim, (size_t)(K - 2u) * conv_dim * sizeof(double));
+    memcpy(hist + (size_t)(K - 2u) * conv_dim, qkv.data(), conv_dim * sizeof(double));
+
+    double* q = conv.data();
+    double* k = conv.data() + k_dim;
+    double* v = conv.data() + 2u * k_dim;
+    for (uint32_t h = 0; h < Hk; ++h) {
+        double qs = 0.0, ks = 0.0;
+        for (uint32_t i = 0; i < D; ++i) { qs += q[h * D + i] * q[h * D + i]; ks += k[h * D + i] * k[h * D + i]; }
+        double qinv = 1.0 / (sqrt(qs + 1e-6) * sqrt((double)D));
+        double kinv = 1.0 / sqrt(ks + 1e-6);
+        for (uint32_t i = 0; i < D; ++i) { q[h * D + i] *= qinv; k[h * D + i] *= kinv; }
+    }
+
+    for (uint32_t j = 0; j < Hv; ++j) {
+        uint32_t kh = gdn.vhead_tiled ? (j % Hk) : (j / (Hv / Hk));
+        double decay = exp((double)gdn.neg_exp_A[j] * ref_softplus(a[j] + (double)gdn.dt_bias[j]));
+        double beta  = ref_sigmoid(b[j]);
+        double* S = st.lin_state[il].data() + (size_t)j * D * D; /* [dv][dk] */
+        for (uint32_t dv = 0; dv < D; ++dv) {
+            double u = 0.0;
+            for (uint32_t dk = 0; dk < D; ++dk) {
+                S[dv * D + dk] *= decay;
+                u += S[dv * D + dk] * k[kh * D + dk];
+            }
+            double delta = (v[j * D + dv] - u) * beta;
+            double acc = 0.0;
+            for (uint32_t dk = 0; dk < D; ++dk) {
+                S[dv * D + dk] += k[kh * D + dk] * delta;
+                acc += S[dv * D + dk] * q[kh * D + dk];
+            }
+            o[j * D + dv] = acc;
+        }
+        std::vector<double> tmp(D);
+        ref_rmsnorm(tmp.data(), o.data() + j * D, gdn.norm.data(), D, c.rms_norm_eps);
+        for (uint32_t dv = 0; dv < D; ++dv) o[j * D + dv] = tmp[dv] * ref_sigmoid(z[j * D + dv]);
+    }
+    ref_matvec(gdn.out_proj, o.data(), out);
+}
+
+static void ref_qsa_step(
+    const Qwen4Config& c, const RefQSA& qsa,
+    std::vector<float>& kc, std::vector<float>& vc,
+    std::vector<float>& ikc, std::vector<float>& bk,
+    uint32_t pos, const double* x, double* out)
+{
+    const uint32_t H = c.num_attn_heads, Hkv = c.num_kv_heads, D = c.head_dim;
+    const uint32_t Hi = c.indexer_n_heads, Di = c.indexer_head_dim;
+    const uint32_t ratio = c.indexer_compress_ratio, k_blocks = c.k_blocks();
+    std::vector<double> qg(2u * H * D), kp(Hkv * D), vp(Hkv * D), iqk((Hi + 1u) * Di);
+    ref_matvec(qsa.q_proj, x, qg.data());
+    ref_matvec(qsa.k_proj, x, kp.data());
+    ref_matvec(qsa.v_proj, x, vp.data());
+    ref_matvec(qsa.index_qk_proj, x, iqk.data());
+
+    std::vector<double> q(H * D), gate(H * D), iq(Hi * Di);
+    for (uint32_t h = 0; h < H; ++h) {
+        ref_rmsnorm(q.data() + h * D, qg.data() + h * 2u * D, qsa.q_norm.data(), D, c.rms_norm_eps);
+        ref_rope(q.data() + h * D, c.n_rot, c.rope_theta, pos);
+        memcpy(gate.data() + h * D, qg.data() + h * 2u * D + D, D * sizeof(double));
+    }
+    for (uint32_t h = 0; h < Hkv; ++h) {
+        std::vector<double> tmp(D);
+        ref_rmsnorm(tmp.data(), kp.data() + h * D, qsa.k_norm.data(), D, c.rms_norm_eps);
+        ref_rope(tmp.data(), c.n_rot, c.rope_theta, pos);
+        for (uint32_t d = 0; d < D; ++d) {
+            kc[((size_t)pos * Hkv + h) * D + d] = __half2float(__float2half_rn((float)tmp[d]));
+            vc[((size_t)pos * Hkv + h) * D + d] = __half2float(__float2half_rn((float)vp[h * D + d]));
+        }
+    }
+    for (uint32_t h = 0; h < Hi; ++h) {
+        ref_rmsnorm(iq.data() + h * Di, iqk.data() + h * Di, qsa.idx_q_norm.data(), Di, c.rms_norm_eps);
+        ref_rope(iq.data() + h * Di, c.n_rot, c.rope_theta, pos);
+    }
+    for (uint32_t d = 0; d < Di; ++d) ikc[(size_t)pos * Di + d] = (float)iqk[Hi * Di + d];
+
+    if (((pos + 1u) % ratio) == 0u) {
+        uint32_t b = (pos + 1u) / ratio - 1u;
+        std::vector<double> pooled(Di, 0.0), kn(Di);
+        for (uint32_t tt = 0; tt < ratio; ++tt)
+            for (uint32_t d = 0; d < Di; ++d)
+                pooled[d] += (double)ikc[((size_t)b * ratio + tt) * Di + d] / (double)ratio;
+        ref_rmsnorm(kn.data(), pooled.data(), qsa.idx_k_norm.data(), Di, c.rms_norm_eps);
+        ref_rope(kn.data(), c.n_rot, c.rope_theta, b * ratio);
+        for (uint32_t d = 0; d < Di; ++d) bk[(size_t)b * Di + d] = __half2float(__float2half_rn((float)kn[d]));
+    }
+
+    std::vector<uint32_t> sel;
+    uint32_t n_blocks = (pos + 1u) / ratio;
+    if (n_blocks <= k_blocks) {
+        for (uint32_t p = 0; p <= pos; ++p) sel.push_back(p);
+    } else {
+        std::vector<float> scores(n_blocks, 0.0f);
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            double sc = 0.0;
+            for (uint32_t h = 0; h < Hi; ++h) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < Di; ++d) dot += iq[h * Di + d] * (double)bk[(size_t)b * Di + d];
+                if (dot > 0.0) sc += dot;
+            }
+            scores[b] = (float)sc;
+        }
+        std::vector<bool> taken(n_blocks, false);
+        for (uint32_t i = 0; i < k_blocks; ++i) {
+            int best = -1;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                if (!taken[b] && (best < 0 || scores[b] > scores[best])) best = (int)b;
+            }
+            taken[best] = true;
+        }
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            if (!taken[b]) continue;
+            for (uint32_t tt = 0; tt < ratio; ++tt) sel.push_back(b * ratio + tt);
+        }
+        for (uint32_t p = n_blocks * ratio; p <= pos; ++p) sel.push_back(p);
+    }
+
+    std::vector<double> o(H * D, 0.0);
+    double scale = 1.0 / sqrt((double)D);
+    for (uint32_t h = 0; h < H; ++h) {
+        uint32_t kh = h / (H / Hkv);
+        std::vector<double> sc(sel.size());
+        double mx = -1e300;
+        for (size_t i = 0; i < sel.size(); ++i) {
+            double dot = 0.0;
+            for (uint32_t d = 0; d < D; ++d) dot += q[h * D + d] * (double)kc[((size_t)sel[i] * Hkv + kh) * D + d];
+            sc[i] = dot * scale;
+            mx = std::max(mx, sc[i]);
+        }
+        double denom = 0.0;
+        for (size_t i = 0; i < sel.size(); ++i) { sc[i] = exp(sc[i] - mx); denom += sc[i]; }
+        for (uint32_t d = 0; d < D; ++d) {
+            double acc = 0.0;
+            for (size_t i = 0; i < sel.size(); ++i) acc += sc[i] * (double)vc[((size_t)sel[i] * Hkv + kh) * D + d];
+            o[h * D + d] = (acc / denom) * ref_sigmoid(gate[h * D + d]);
+        }
+    }
+    ref_matvec(qsa.o_proj, o.data(), out);
+}
+
+static void ref_moe_step(const Qwen4Config& c, const RefMoE& moe, const double* x, double* out) {
+    const uint32_t E = c.hidden_size, NE = c.num_experts, NS = c.num_experts_per_tok, FF = c.moe_ff;
+    std::vector<double> rlogits(NE), probs(NE);
+    ref_matvec(moe.router, x, rlogits.data());
+    double mx = *std::max_element(rlogits.begin(), rlogits.end());
+    double psum = 0.0;
+    for (uint32_t e = 0; e < NE; ++e) { probs[e] = exp(rlogits[e] - mx); psum += probs[e]; }
+    for (uint32_t e = 0; e < NE; ++e) probs[e] /= psum;
+
+    std::vector<uint32_t> sel;
+    std::vector<bool> used(NE, false);
+    double wsum = 0.0;
+    for (uint32_t s = 0; s < NS; ++s) {
+        int best = -1;
+        for (uint32_t e = 0; e < NE; ++e) {
+            if (!used[e] && (best < 0 || probs[e] > probs[best])) best = (int)e;
+        }
+        used[best] = true;
+        sel.push_back((uint32_t)best);
+        wsum += probs[best];
+    }
+
+    std::fill(out, out + E, 0.0);
+    std::vector<double> g(FF), u(FF), y(E);
+    for (uint32_t s = 0; s < NS; ++s) {
+        uint32_t e = sel[s];
+        double w = probs[e] / wsum;
+        ref_matvec(moe.exp_gate, x, g.data(), e);
+        ref_matvec(moe.exp_up,   x, u.data(), e);
+        for (uint32_t f = 0; f < FF; ++f) g[f] = ref_silu(g[f]) * u[f];
+        ref_matvec(moe.exp_down, g.data(), y.data(), e);
+        for (uint32_t d = 0; d < E; ++d) out[d] += w * y[d];
+    }
+    ref_matvec(moe.shared_gate, x, g.data());
+    ref_matvec(moe.shared_up,   x, u.data());
+    for (uint32_t f = 0; f < FF; ++f) g[f] = ref_silu(g[f]) * u[f];
+    ref_matvec(moe.shared_down, g.data(), y.data());
+    double sg = 0.0;
+    ref_matvec(moe.shared_exp_gate, x, &sg);
+    sg = ref_sigmoid(sg);
+    for (uint32_t d = 0; d < E; ++d) out[d] += sg * y[d];
+}
+
+static void ref_forward_token(const RefModel& m, RefState& st, int32_t tok, std::vector<float>& logits_out) {
+    const Qwen4Config& c = m.cfg;
+    const uint32_t E = c.hidden_size, hc = c.hc_count, hc_dim = c.hc_dim();
+    std::vector<double> R(hc_dim), mixed(E), blk(E), inj(hc);
+    for (uint32_t d = 0; d < E; ++d) {
+        double v = (double)m.embed.dequant_f32[(size_t)tok * E + d];
+        for (uint32_t s = 0; s < hc; ++s) R[s * E + d] = v;
+    }
+    for (uint32_t il = 0; il < c.num_layers; ++il) {
+        const RefLayer& l = m.layers[il];
+        if (l.has_ple) ref_ple_step(c, m.ple, st, tok, R.data());
+        ref_hc_mix(c, l.attn_hc, R.data(), mixed.data(), inj.data());
+        if (l.is_full_attn) {
+            ref_qsa_step(c, l.qsa, st.k_cache[il], st.v_cache[il], st.ik_cache[il], st.block_key[il],
+                         st.pos, mixed.data(), blk.data());
+        } else {
+            ref_gdn_step(c, l.gdn, il, st, mixed.data(), blk.data());
+        }
+        ref_hc_combine(c, R.data(), blk.data(), inj.data());
+        ref_hc_mix(c, l.mlp_hc, R.data(), mixed.data(), inj.data());
+        ref_moe_step(c, l.moe, mixed.data(), blk.data());
+        ref_hc_combine(c, R.data(), blk.data(), inj.data());
+    }
+    st.last_R = R;
+    ref_hc_mix(c, m.final_hc, R.data(), mixed.data(), nullptr);
+    std::vector<double> l64(c.vocab_size);
+    ref_matvec(m.lm_head, mixed.data(), l64.data());
+    logits_out.resize(c.vocab_size);
+    for (uint32_t v = 0; v < c.vocab_size; ++v) logits_out[v] = (float)l64[v];
+    st.pos++;
+}
+
+static void ref_mtp_step(const RefModel& m, RefState& st, int32_t next_tok, uint32_t mtp_pos, std::vector<float>& logits_out) {
+    const Qwen4Config& c = m.cfg;
+    const uint32_t E = c.hidden_size, hc = c.hc_count, hc_dim = c.hc_dim();
+    std::vector<double> e(E), en(E), hn(hc_dim), ep(E), hp(hc_dim), R(hc_dim), mixed(E), blk(E), inj(hc);
+    for (uint32_t d = 0; d < E; ++d) e[d] = (double)m.embed.dequant_f32[(size_t)next_tok * E + d];
+    ref_rmsnorm(en.data(), e.data(), m.mtp.pre_fc_norm_emb.data(), E, c.rms_norm_eps);
+    ref_rmsnorm(hn.data(), st.last_R.data(), m.mtp.pre_fc_norm_hid.data(), hc_dim, c.rms_norm_eps);
+    ref_matvec(m.mtp.fc_emb, en.data(), ep.data());
+    for (uint32_t s = 0; s < hc; ++s) {
+        ref_matvec(m.mtp.fc_hid, hn.data() + s * E, hp.data() + s * E);
+        for (uint32_t d = 0; d < E; ++d) R[s * E + d] = ep[d] + hp[s * E + d];
+    }
+    ref_hc_mix(c, m.mtp.layer.attn_hc, R.data(), mixed.data(), inj.data());
+    ref_qsa_step(c, m.mtp.layer.qsa, st.mtp_k_cache, st.mtp_v_cache, st.mtp_ik_cache, st.mtp_block_key,
+                 mtp_pos, mixed.data(), blk.data());
+    ref_hc_combine(c, R.data(), blk.data(), inj.data());
+    ref_hc_mix(c, m.mtp.layer.mlp_hc, R.data(), mixed.data(), inj.data());
+    ref_moe_step(c, m.mtp.layer.moe, mixed.data(), blk.data());
+    ref_hc_combine(c, R.data(), blk.data(), inj.data());
+    ref_hc_mix(c, m.mtp.final_hc, R.data(), mixed.data(), nullptr);
+    std::vector<double> l64(c.vocab_size);
+    ref_matvec(m.lm_head, mixed.data(), l64.data());
+    logits_out.resize(c.vocab_size);
+    for (uint32_t v = 0; v < c.vocab_size; ++v) logits_out[v] = (float)l64[v];
+}
+
+/* ============================================================================
+ * Synthetic Model Builder + Q4GB10 v1 Binary Writer
+ * ============================================================================ */
+
+static Qwen4Config make_tiny_config() {
+    Qwen4Config c{};
+    c.vocab_size = 512;
+    c.hidden_size = 256;
+    c.num_layers = 4;
+    c.full_attn_interval = 4; /* Layers 0,1,2 = GDN; Layer 3 = QSA */
+    c.hc_count = 4;
+    c.hc_lowrank = 64;
+    c.num_attn_heads = 4;
+    c.num_kv_heads = 2;
+    c.head_dim = 64;
+    c.n_rot = 16; /* 0.25 * head_dim, matching Qwen4 partial_rotary_factor */
+    c.rope_theta = 10000000.0f;
+    c.indexer_n_heads = 4;
+    c.indexer_kv_heads = 1;
+    c.indexer_head_dim = 32;
+    c.indexer_compress_ratio = 4;
+    c.indexer_budget = 16; /* k_blocks = 4 -> dense for pos < 20, sparse for pos >= 20! */
+    c.lin_num_k_heads = 4;
+    c.lin_num_v_heads = 8;
+    c.lin_head_dim = 32;
+    c.lin_conv_k = 4;
+    c.num_experts = 16;
+    c.num_experts_per_tok = 4;
+    c.moe_ff = 128;
+    c.shared_ff = 128;
+    c.ple_layer_id = 1;
+    c.ple_ngram_size = 3;
+    c.ple_heads_per_ngram = 4; /* 8 heads * 32 = 256 = hidden_size */
+    c.ple_row_dim = 32;
+    c.ple_conv_k = 4;
+    c.ple_eos_id = 500;
+    c.ple_num_shards = 1;
+    c.ple_total_rows = 2048;
+    c.has_mtp = true;
+    c.rms_norm_eps = 1e-6f;
+    c.eos_token_id_0 = 510;
+    c.eos_token_id_1 = 500;
+    return c;
+}
+
+static std::vector<float> rand_vec(std::mt19937& rng, size_t n, float scale) {
+    std::normal_distribution<float> dist(0.0f, scale);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = dist(rng);
+    return v;
+}
+
+static std::vector<float> rand_norm_folded(std::mt19937& rng, size_t n) {
+    std::normal_distribution<float> dist(0.0f, 0.1f);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) {
+        /* Round offset to BF16 then add 1.0f to mirror HF zero-centered BF16 norm */
+        float raw = bf16_bits_to_f32_host(f32_to_bf16_bits(dist(rng)));
+        v[i] = 1.0f + raw;
+    }
+    return v;
+}
+
+static RefModel build_synthetic_model(
+    const Qwen4Config& c,
+    uint32_t dt_exp, uint32_t dt_dense, uint32_t dt_hc_lm,
+    bool vhead_tiled, uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    RefModel m;
+    m.cfg = c;
+    const uint32_t E = c.hidden_size, hc = c.hc_count, hc_dim = c.hc_dim(), rank = c.hc_lowrank;
+
+    auto mk2 = [&](uint32_t N, uint32_t K, uint32_t dt, float sc) {
+        return make_matrix_2d(rand_vec(rng, (size_t)N * K, sc / sqrtf((float)K)), N, K, dt);
+    };
+    auto mk_hc = [&](bool has_inj) -> RefHC {
+        RefHC h;
+        h.norm = rand_norm_folded(rng, hc_dim);
+        h.down = mk2(rank, hc_dim, dt_hc_lm, 0.8f);
+        h.up   = mk2(hc_dim, rank, dt_hc_lm, 0.8f);
+        if (has_inj) h.inject = mk2(hc, hc_dim, Q4GB10_DTYPE_BF16, 0.5f);
+        return h;
+    };
+    auto mk_moe = [&]() -> RefMoE {
+        RefMoE me;
+        me.router = mk2(c.num_experts, E, Q4GB10_DTYPE_BF16, 0.8f);
+        me.exp_gate = make_experts_3d(rand_vec(rng, (size_t)c.num_experts * c.moe_ff * E, 0.5f / sqrtf((float)E)), c.num_experts, c.moe_ff, E, dt_exp);
+        me.exp_up   = make_experts_3d(rand_vec(rng, (size_t)c.num_experts * c.moe_ff * E, 0.5f / sqrtf((float)E)), c.num_experts, c.moe_ff, E, dt_exp);
+        me.exp_down = make_experts_3d(rand_vec(rng, (size_t)c.num_experts * E * c.moe_ff, 0.5f / sqrtf((float)c.moe_ff)), c.num_experts, E, c.moe_ff, dt_exp);
+        me.shared_gate = mk2(c.shared_ff, E, dt_dense, 0.5f);
+        me.shared_up   = mk2(c.shared_ff, E, dt_dense, 0.5f);
+        me.shared_down = mk2(E, c.shared_ff, dt_dense, 0.5f);
+        me.shared_exp_gate = mk2(1u, E, Q4GB10_DTYPE_BF16, 0.5f);
+        return me;
+    };
+    auto mk_qsa = [&]() -> RefQSA {
+        RefQSA q;
+        q.q_proj = mk2(2u * c.q_dim(), E, dt_dense, 0.6f);
+        q.k_proj = mk2(c.kv_dim(), E, dt_dense, 0.6f);
+        q.v_proj = mk2(c.kv_dim(), E, dt_dense, 0.6f);
+        q.o_proj = mk2(E, c.q_dim(), dt_dense, 0.6f);
+        q.q_norm = rand_norm_folded(rng, c.head_dim);
+        q.k_norm = rand_norm_folded(rng, c.head_dim);
+        q.index_qk_proj = mk2(c.iqk_dim(), E, Q4GB10_DTYPE_BF16, 0.6f);
+        q.idx_q_norm = rand_norm_folded(rng, c.indexer_head_dim);
+        q.idx_k_norm = rand_norm_folded(rng, c.indexer_head_dim);
+        return q;
+    };
+
+    m.embed = make_matrix_2d(rand_vec(rng, (size_t)c.vocab_size * E, 0.5f), c.vocab_size, E, Q4GB10_DTYPE_BF16);
+    m.lm_head = mk2(c.vocab_size, E, dt_hc_lm, 1.0f);
+    m.final_hc = mk_hc(false);
+
+    /* PLE */
+    {
+        auto raw = rand_vec(rng, (size_t)c.ple_total_rows * c.ple_row_dim, 0.3f);
+        m.ple.table_bf16.resize(raw.size());
+        m.ple.table_f32.resize(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            uint16_t b = f32_to_bf16_bits(raw[i]);
+            m.ple.table_bf16[i] = b;
+            m.ple.table_f32[i] = bf16_bits_to_f32_host(b);
+        }
+        m.ple.multipliers = {23703573157769ll, 20109073645365ll, 8052911324071ll};
+        uint32_t nh = c.ple_n_heads();
+        uint64_t per = c.ple_total_rows / nh;
+        for (uint32_t h = 0; h < nh; ++h) {
+            m.ple.head_offsets.push_back((int64_t)(h * per));
+            m.ple.head_vocabs.push_back((int64_t)(per - (h % 3)));
+        }
+        m.ple.key_proj   = mk2(hc_dim, E, Q4GB10_DTYPE_BF16, 0.5f);
+        m.ple.value_proj = mk2(E, E, Q4GB10_DTYPE_BF16, 0.5f);
+        m.ple.norm_key   = rand_norm_folded(rng, hc_dim);
+        m.ple.norm_query = rand_norm_folded(rng, hc_dim);
+        m.ple.norm_conv  = rand_norm_folded(rng, hc_dim);
+        m.ple.conv1d     = rand_vec(rng, (size_t)hc_dim * c.ple_conv_k, 0.25f);
+        for (float& x : m.ple.conv1d) x = bf16_bits_to_f32_host(f32_to_bf16_bits(x));
+    }
+
+    m.layers.resize(c.num_layers);
+    for (uint32_t il = 0; il < c.num_layers; ++il) {
+        RefLayer& l = m.layers[il];
+        l.is_full_attn = c.is_full_attn(il);
+        l.has_ple = ((int32_t)il == c.ple_layer_id);
+        l.attn_hc = mk_hc(true);
+        l.mlp_hc  = mk_hc(true);
+        if (l.is_full_attn) {
+            l.qsa = mk_qsa();
+        } else {
+            l.gdn.vhead_tiled = vhead_tiled;
+            l.gdn.in_proj_qkv = mk2(c.lin_conv_dim(), E, dt_dense, 0.6f);
+            if (vhead_tiled) l.gdn.in_proj_qkv.flags |= Q4GB10_RFLAG_GDN_VHEAD_TILED;
+            l.gdn.in_proj_z = mk2(c.lin_v_dim(), E, dt_dense, 0.6f);
+            l.gdn.in_proj_a = mk2(c.lin_num_v_heads, E, Q4GB10_DTYPE_BF16, 0.5f);
+            l.gdn.in_proj_b = mk2(c.lin_num_v_heads, E, Q4GB10_DTYPE_BF16, 0.5f);
+            l.gdn.out_proj  = mk2(E, c.lin_v_dim(), dt_dense, 0.6f);
+            l.gdn.conv1d    = rand_vec(rng, (size_t)c.lin_conv_dim() * c.lin_conv_k, 0.3f);
+            for (float& x : l.gdn.conv1d) x = bf16_bits_to_f32_host(f32_to_bf16_bits(x));
+            l.gdn.A_log_raw = rand_vec(rng, c.lin_num_v_heads, 1.0f);
+            l.gdn.neg_exp_A.resize(c.lin_num_v_heads);
+            for (uint32_t j = 0; j < c.lin_num_v_heads; ++j) {
+                l.gdn.A_log_raw[j] = bf16_bits_to_f32_host(f32_to_bf16_bits(l.gdn.A_log_raw[j]));
+                l.gdn.neg_exp_A[j] = -expf(l.gdn.A_log_raw[j]);
+            }
+            l.gdn.dt_bias = rand_vec(rng, c.lin_num_v_heads, 0.5f);
+            for (float& x : l.gdn.dt_bias) x = bf16_bits_to_f32_host(f32_to_bf16_bits(x));
+            /* linear_attn.norm is standard RMSNorm (around 1.0, NOT +1 folded!) */
+            l.gdn.norm.resize(c.lin_head_dim);
+            std::normal_distribution<float> nd(0.95f, 0.05f);
+            for (float& x : l.gdn.norm) x = bf16_bits_to_f32_host(f32_to_bf16_bits(nd(rng)));
+        }
+        l.moe = mk_moe();
+    }
+
+    /* MTP */
+    m.mtp.pre_fc_norm_emb = rand_norm_folded(rng, E);
+    m.mtp.pre_fc_norm_hid = rand_norm_folded(rng, hc_dim);
+    m.mtp.fc_emb = mk2(E, E, dt_hc_lm, 0.6f);
+    m.mtp.fc_hid = mk2(E, E, dt_hc_lm, 0.6f);
+    m.mtp.layer.is_full_attn = true;
+    m.mtp.layer.has_ple = false;
+    m.mtp.layer.attn_hc = mk_hc(true);
+    m.mtp.layer.mlp_hc  = mk_hc(true);
+    m.mtp.layer.qsa     = mk_qsa();
+    m.mtp.layer.moe     = mk_moe();
+    m.mtp.final_hc      = mk_hc(false);
+
+    return m;
+}
+
+/* Upload a RefModel directly into a Qwen4Engine via qwen4_engine_create_custom */
+static Qwen4Engine* upload_ref_model(const RefModel& m, const Qwen4RuntimeOptions& opts, std::vector<void*>& dev_ptrs) {
+    auto up_f32 = [&](const std::vector<float>& v) -> float* {
+        float* d = nullptr;
+        assert(cudaMalloc(&d, v.size() * sizeof(float)) == cudaSuccess);
+        assert(cudaMemcpy(d, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        dev_ptrs.push_back(d);
+        return d;
+    };
+    auto up_i64 = [&](const std::vector<int64_t>& v) -> int64_t* {
+        int64_t* d = nullptr;
+        assert(cudaMalloc(&d, v.size() * sizeof(int64_t)) == cudaSuccess);
+        assert(cudaMemcpy(d, v.data(), v.size() * sizeof(int64_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        dev_ptrs.push_back(d);
+        return d;
+    };
+    auto up_hc = [&](const RefHC& rh) -> Qwen4HCWeights {
+        Qwen4HCWeights h{};
+        h.hc_norm = up_f32(rh.norm);
+        h.down    = rh.down.upload(dev_ptrs);
+        h.up      = rh.up.upload(dev_ptrs);
+        if (!rh.inject.data.empty()) h.inject = rh.inject.upload(dev_ptrs);
+        return h;
+    };
+    auto up_moe = [&](const RefMoE& rm) -> Qwen4MoEWeights {
+        Qwen4MoEWeights mw{};
+        mw.router = rm.router.upload(dev_ptrs);
+        mw.exp_gate = rm.exp_gate.upload(dev_ptrs);
+        mw.exp_up   = rm.exp_up.upload(dev_ptrs);
+        mw.exp_down = rm.exp_down.upload(dev_ptrs);
+        mw.shared_gate = rm.shared_gate.upload(dev_ptrs);
+        mw.shared_up   = rm.shared_up.upload(dev_ptrs);
+        mw.shared_down = rm.shared_down.upload(dev_ptrs);
+        mw.shared_exp_gate = rm.shared_exp_gate.upload(dev_ptrs);
+        return mw;
+    };
+    auto up_qsa = [&](const RefQSA& rq) -> Qwen4QSAWeights {
+        Qwen4QSAWeights qw{};
+        qw.q_proj = rq.q_proj.upload(dev_ptrs);
+        qw.k_proj = rq.k_proj.upload(dev_ptrs);
+        qw.v_proj = rq.v_proj.upload(dev_ptrs);
+        qw.o_proj = rq.o_proj.upload(dev_ptrs);
+        qw.q_norm = up_f32(rq.q_norm);
+        qw.k_norm = up_f32(rq.k_norm);
+        qw.index_qk_proj = rq.index_qk_proj.upload(dev_ptrs);
+        qw.idx_q_norm = up_f32(rq.idx_q_norm);
+        qw.idx_k_norm = up_f32(rq.idx_k_norm);
+        return qw;
+    };
+
+    WeightTensor emb = m.embed.upload(dev_ptrs);
+    WeightTensor lm  = m.lm_head.upload(dev_ptrs);
+    Qwen4HCWeights fhc = up_hc(m.final_hc);
+
+    Qwen4PLEWeights ple{};
+    assert(cudaMalloc(&ple.ngram_table, m.ple.table_bf16.size() * 2) == cudaSuccess);
+    assert(cudaMemcpy(ple.ngram_table, m.ple.table_bf16.data(), m.ple.table_bf16.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+    dev_ptrs.push_back(ple.ngram_table);
+    ple.ngram_total_rows = m.cfg.ple_total_rows;
+    ple.d_multipliers  = up_i64(m.ple.multipliers);
+    ple.d_head_offsets = up_i64(m.ple.head_offsets);
+    ple.d_head_vocabs  = up_i64(m.ple.head_vocabs);
+    ple.key_proj       = m.ple.key_proj.upload(dev_ptrs);
+    ple.value_proj     = m.ple.value_proj.upload(dev_ptrs);
+    ple.norm_key       = up_f32(m.ple.norm_key);
+    ple.norm_query     = up_f32(m.ple.norm_query);
+    ple.norm_conv      = up_f32(m.ple.norm_conv);
+    ple.conv1d_weight  = up_f32(m.ple.conv1d);
+
+    std::vector<Qwen4LayerWeights> layers(m.cfg.num_layers);
+    for (uint32_t il = 0; il < m.cfg.num_layers; ++il) {
+        const RefLayer& rl = m.layers[il];
+        Qwen4LayerWeights& lw = layers[il];
+        lw.is_full_attn = rl.is_full_attn;
+        lw.has_ple = rl.has_ple;
+        lw.attn_hc = up_hc(rl.attn_hc);
+        lw.mlp_hc  = up_hc(rl.mlp_hc);
+        if (rl.is_full_attn) {
+            lw.qsa = up_qsa(rl.qsa);
+        } else {
+            lw.gdn.vhead_tiled   = rl.gdn.vhead_tiled;
+            lw.gdn.in_proj_qkv   = rl.gdn.in_proj_qkv.upload(dev_ptrs);
+            lw.gdn.in_proj_z     = rl.gdn.in_proj_z.upload(dev_ptrs);
+            lw.gdn.in_proj_a     = rl.gdn.in_proj_a.upload(dev_ptrs);
+            lw.gdn.in_proj_b     = rl.gdn.in_proj_b.upload(dev_ptrs);
+            lw.gdn.out_proj      = rl.gdn.out_proj.upload(dev_ptrs);
+            lw.gdn.conv1d_weight = up_f32(rl.gdn.conv1d);
+            lw.gdn.neg_exp_A_log = up_f32(rl.gdn.neg_exp_A);
+            lw.gdn.dt_bias       = up_f32(rl.gdn.dt_bias);
+            lw.gdn.norm          = up_f32(rl.gdn.norm);
+        }
+        lw.moe = up_moe(rl.moe);
+    }
+
+    Qwen4MTPWeights mtp{};
+    mtp.present = true;
+    mtp.pre_fc_norm_embedding = up_f32(m.mtp.pre_fc_norm_emb);
+    mtp.pre_fc_norm_hidden    = up_f32(m.mtp.pre_fc_norm_hid);
+    mtp.fc_embedding          = m.mtp.fc_emb.upload(dev_ptrs);
+    mtp.fc_hidden             = m.mtp.fc_hid.upload(dev_ptrs);
+    mtp.layer.is_full_attn    = true;
+    mtp.layer.attn_hc         = up_hc(m.mtp.layer.attn_hc);
+    mtp.layer.mlp_hc          = up_hc(m.mtp.layer.mlp_hc);
+    mtp.layer.qsa             = up_qsa(m.mtp.layer.qsa);
+    mtp.layer.moe             = up_moe(m.mtp.layer.moe);
+    mtp.final_hc              = up_hc(m.mtp.final_hc);
+
+    return qwen4_engine_create_custom(m.cfg, opts, emb, lm, fhc, ple, layers, mtp);
+}
+
+/* Serialize a RefModel into a valid Q4GB10 v1 binary file to test qwen4_engine_load() */
+static bool write_q4gb10_file(const char* path, const RefModel& m, bool pre_fold_norms, bool pre_neg_exp_A) {
+    struct Entry {
+        q4gb10_record_t rec{};
+        std::vector<uint8_t> data, bscales, scales;
+    };
+    std::vector<Entry> entries;
+
+    auto add_mat = [&](const std::string& name, const HostMatrix& hm) {
+        Entry e;
+        strncpy(e.rec.name, name.c_str(), sizeof(e.rec.name) - 1);
+        e.rec.dtype = hm.dtype;
+        e.rec.rank = hm.rank;
+        for (int i = 0; i < 4; ++i) {
+            e.rec.logical_dims[i] = hm.logical_dims[i];
+            e.rec.stored_dims[i]  = hm.stored_dims[i];
+        }
+        e.rec.flags = hm.flags;
+        e.data = hm.data;
+        e.bscales = hm.block_scales;
+        if (!hm.scales.empty()) {
+            e.scales.resize(hm.scales.size() * sizeof(float));
+            memcpy(e.scales.data(), hm.scales.data(), e.scales.size());
+        }
+        entries.push_back(std::move(e));
+    };
+    auto add_norm = [&](const std::string& name, const std::vector<float>& folded, bool zero_centered) {
+        Entry e;
+        strncpy(e.rec.name, name.c_str(), sizeof(e.rec.name) - 1);
+        e.rec.dtype = Q4GB10_DTYPE_BF16;
+        e.rec.rank = 1;
+        e.rec.logical_dims[0] = folded.size();
+        e.rec.stored_dims[0]  = folded.size();
+        e.data.resize(folded.size() * 2);
+        uint16_t* dst = (uint16_t*)e.data.data();
+        if (zero_centered && !pre_fold_norms) {
+            for (size_t i = 0; i < folded.size(); ++i) dst[i] = f32_to_bf16_bits(folded[i] - 1.0f);
+        } else {
+            if (zero_centered) e.rec.flags |= Q4GB10_RFLAG_NORM_FOLDED_1P;
+            e.rec.dtype = Q4GB10_DTYPE_F32;
+            e.data.resize(folded.size() * 4);
+            memcpy(e.data.data(), folded.data(), folded.size() * 4);
+        }
+        entries.push_back(std::move(e));
+    };
+    auto add_f32 = [&](const std::string& name, const std::vector<float>& v, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t flags = 0) {
+        Entry e;
+        strncpy(e.rec.name, name.c_str(), sizeof(e.rec.name) - 1);
+        e.rec.dtype = Q4GB10_DTYPE_F32;
+        e.rec.rank = d2 ? 3 : (d1 ? 2 : 1);
+        e.rec.logical_dims[0] = d0; e.rec.logical_dims[1] = d1; e.rec.logical_dims[2] = d2;
+        e.rec.stored_dims[0]  = d0; e.rec.stored_dims[1]  = d1; e.rec.stored_dims[2]  = d2;
+        e.rec.flags = flags;
+        e.data.resize(v.size() * 4);
+        memcpy(e.data.data(), v.data(), v.size() * 4);
+        entries.push_back(std::move(e));
+    };
+    auto add_i64 = [&](const std::string& name, const std::vector<int64_t>& v) {
+        Entry e;
+        strncpy(e.rec.name, name.c_str(), sizeof(e.rec.name) - 1);
+        e.rec.dtype = Q4GB10_DTYPE_I64;
+        e.rec.rank = 1;
+        e.rec.logical_dims[0] = v.size();
+        e.rec.stored_dims[0]  = v.size();
+        e.data.resize(v.size() * 8);
+        memcpy(e.data.data(), v.data(), v.size() * 8);
+        entries.push_back(std::move(e));
+    };
+    auto add_hc = [&](const std::string& pref, const RefHC& hc) {
+        add_norm(pref + ".hc_norm.weight", hc.norm, true);
+        add_mat(pref + ".input_mix_weight_down.weight", hc.down);
+        add_mat(pref + ".input_mix_weight_up.weight", hc.up);
+        if (!hc.inject.data.empty()) add_mat(pref + ".block_inject_weight.weight", hc.inject);
+    };
+    auto add_moe = [&](const std::string& pref, const RefMoE& me) {
+        add_mat(pref + ".mlp.gate.weight", me.router);
+        add_mat(pref + ".mlp.experts.gate_proj", me.exp_gate);
+        add_mat(pref + ".mlp.experts.up_proj", me.exp_up);
+        add_mat(pref + ".mlp.experts.down_proj", me.exp_down);
+        add_mat(pref + ".mlp.shared_expert.gate_proj.weight", me.shared_gate);
+        add_mat(pref + ".mlp.shared_expert.up_proj.weight", me.shared_up);
+        add_mat(pref + ".mlp.shared_expert.down_proj.weight", me.shared_down);
+        add_mat(pref + ".mlp.shared_expert_gate.weight", me.shared_exp_gate);
+    };
+    auto add_qsa = [&](const std::string& pref, const RefQSA& q) {
+        add_mat(pref + ".self_attn.q_proj.weight", q.q_proj);
+        add_mat(pref + ".self_attn.k_proj.weight", q.k_proj);
+        add_mat(pref + ".self_attn.v_proj.weight", q.v_proj);
+        add_mat(pref + ".self_attn.o_proj.weight", q.o_proj);
+        add_norm(pref + ".self_attn.q_norm.weight", q.q_norm, true);
+        add_norm(pref + ".self_attn.k_norm.weight", q.k_norm, true);
+        add_mat(pref + ".self_attn.indexer.index_qk_proj.weight", q.index_qk_proj);
+        add_norm(pref + ".self_attn.indexer.q_layernorm.weight", q.idx_q_norm, true);
+        add_norm(pref + ".self_attn.indexer.k_layernorm.weight", q.idx_k_norm, true);
+    };
+
+    add_mat("model.language_model.embed_tokens.weight", m.embed);
+    add_mat("lm_head.weight", m.lm_head);
+    add_hc("model.language_model.hyper_connection_mixer", m.final_hc);
+
+    for (uint32_t il = 0; il < m.cfg.num_layers; ++il) {
+        std::string p = "model.language_model.layers." + std::to_string(il);
+        const RefLayer& l = m.layers[il];
+        add_hc(p + ".attn_hyper_connection", l.attn_hc);
+        add_hc(p + ".mlp_hyper_connection", l.mlp_hc);
+        if (l.is_full_attn) {
+            add_qsa(p, l.qsa);
+        } else {
+            add_mat(p + ".linear_attn.in_proj_qkv.weight", l.gdn.in_proj_qkv);
+            add_mat(p + ".linear_attn.in_proj_z.weight", l.gdn.in_proj_z);
+            add_mat(p + ".linear_attn.in_proj_a.weight", l.gdn.in_proj_a);
+            add_mat(p + ".linear_attn.in_proj_b.weight", l.gdn.in_proj_b);
+            add_mat(p + ".linear_attn.out_proj.weight", l.gdn.out_proj);
+            add_f32(p + ".linear_attn.conv1d.weight", l.gdn.conv1d, m.cfg.lin_conv_dim(), 1, m.cfg.lin_conv_k);
+            if (pre_neg_exp_A) add_f32(p + ".linear_attn.A_log", l.gdn.neg_exp_A, m.cfg.lin_num_v_heads, 0, 0, Q4GB10_RFLAG_A_LOG_NEG_EXP);
+            else               add_f32(p + ".linear_attn.A_log", l.gdn.A_log_raw, m.cfg.lin_num_v_heads, 0, 0, 0);
+            add_f32(p + ".linear_attn.dt_bias", l.gdn.dt_bias, m.cfg.lin_num_v_heads, 0, 0);
+            add_norm(p + ".linear_attn.norm.weight", l.gdn.norm, false);
+        }
+        add_moe(p, l.moe);
+        if (l.has_ple) {
+            add_mat(p + ".ple.key_proj.weight", m.ple.key_proj);
+            add_mat(p + ".ple.value_proj.weight", m.ple.value_proj);
+            add_norm(p + ".ple.norm_key.weight", m.ple.norm_key, true);
+            add_norm(p + ".ple.norm_query.weight", m.ple.norm_query, true);
+            add_norm(p + ".ple.norm_conv.weight", m.ple.norm_conv, true);
+            add_f32(p + ".ple.conv1d.weight", m.ple.conv1d, m.cfg.hc_dim(), 1, m.cfg.ple_conv_k);
+            add_i64(p + ".ple.ple_embedding.layer_multipliers", m.ple.multipliers);
+            add_i64(p + ".ple.ple_embedding.ngram_heads_offsets", m.ple.head_offsets);
+            add_i64(p + ".ple.ple_embedding.ngram_heads_vocab_sizes", m.ple.head_vocabs);
+            Entry pe;
+            std::string pname = p + ".ple.ple_embedding.ngram_embedding.weight";
+            strncpy(pe.rec.name, pname.c_str(), sizeof(pe.rec.name) - 1);
+            pe.rec.dtype = Q4GB10_DTYPE_BF16;
+            pe.rec.rank = 2;
+            pe.rec.logical_dims[0] = m.cfg.ple_total_rows;
+            pe.rec.logical_dims[1] = m.cfg.ple_row_dim;
+            pe.rec.stored_dims[0]  = m.cfg.ple_total_rows;
+            pe.rec.stored_dims[1]  = m.cfg.ple_row_dim;
+            pe.data.resize(m.ple.table_bf16.size() * 2);
+            memcpy(pe.data.data(), m.ple.table_bf16.data(), pe.data.size());
+            entries.push_back(std::move(pe));
+        }
+    }
+
+    add_norm("mtp.pre_fc_norm_embedding.weight", m.mtp.pre_fc_norm_emb, true);
+    add_norm("mtp.pre_fc_norm_hidden.weight", m.mtp.pre_fc_norm_hid, true);
+    add_mat("mtp.fc_embedding.weight", m.mtp.fc_emb);
+    add_mat("mtp.fc_hidden.weight", m.mtp.fc_hid);
+    add_hc("mtp.hyper_connection_mixer", m.mtp.final_hc);
+    add_hc("mtp.layers.0.attn_hyper_connection", m.mtp.layer.attn_hc);
+    add_hc("mtp.layers.0.mlp_hyper_connection", m.mtp.layer.mlp_hc);
+    add_qsa("mtp.layers.0", m.mtp.layer.qsa);
+    add_moe("mtp.layers.0", m.mtp.layer.moe);
+
+    uint64_t off = q4gb10_align_up(Q4GB10_HEADER_SIZE + (uint64_t)entries.size() * Q4GB10_RECORD_SIZE, Q4GB10_ALIGN);
+    uint64_t data_start = off;
+    for (auto& e : entries) {
+        if (!e.data.empty()) {
+            off = q4gb10_align_up(off, Q4GB10_ALIGN);
+            e.rec.data_offset = off;
+            e.rec.data_length = e.data.size();
+            off += e.data.size();
+        }
+        if (!e.bscales.empty()) {
+            off = q4gb10_align_up(off, Q4GB10_ALIGN);
+            e.rec.block_scale_offset = off;
+            e.rec.block_scale_length = e.bscales.size();
+            off += e.bscales.size();
+        }
+        if (!e.scales.empty()) {
+            off = q4gb10_align_up(off, Q4GB10_ALIGN);
+            e.rec.global_or_row_scale_offset = off;
+            e.rec.global_or_row_scale_length = e.scales.size();
+            off += e.scales.size();
+        }
+    }
+    uint64_t file_size = q4gb10_align_up(off, Q4GB10_ALIGN);
+
+    q4gb10_header_t hdr{};
+    memcpy(hdr.magic, Q4GB10_MAGIC, 8);
+    hdr.version = Q4GB10_VERSION;
+    hdr.header_size = Q4GB10_HEADER_SIZE;
+    hdr.record_size = Q4GB10_RECORD_SIZE;
+    hdr.record_count = (uint32_t)entries.size();
+    hdr.file_size = file_size;
+    hdr.record_table_offset = Q4GB10_HEADER_SIZE;
+    hdr.data_offset = data_start;
+    hdr.recipe_id = Q4GB10_RECIPE_B;
+    hdr.flags = Q4GB10_HFLAG_PLE_EMBEDDED | Q4GB10_HFLAG_HAS_MTP;
+
+    FILE* fp = fopen(path, "wb");
+    if (!fp) return false;
+    std::vector<uint8_t> buf(file_size, 0);
+    memcpy(buf.data(), &hdr, sizeof(hdr));
+    for (size_t i = 0; i < entries.size(); ++i) {
+        memcpy(buf.data() + Q4GB10_HEADER_SIZE + i * Q4GB10_RECORD_SIZE, &entries[i].rec, sizeof(q4gb10_record_t));
+        if (!entries[i].data.empty())    memcpy(buf.data() + entries[i].rec.data_offset, entries[i].data.data(), entries[i].data.size());
+        if (!entries[i].bscales.empty()) memcpy(buf.data() + entries[i].rec.block_scale_offset, entries[i].bscales.data(), entries[i].bscales.size());
+        if (!entries[i].scales.empty())  memcpy(buf.data() + entries[i].rec.global_or_row_scale_offset, entries[i].scales.data(), entries[i].scales.size());
+    }
+    bool ok = (fwrite(buf.data(), 1, file_size, fp) == file_size);
+    fclose(fp);
+    return ok;
+}
+
+static bool write_safetensors_file(const char* path, const std::string& tname,
+                                   uint64_t rows, uint64_t cols, const uint16_t* data) {
+    uint64_t nbytes = rows * cols * 2ull;
+    std::string hdr = "{\"" + tname + "\":{\"dtype\":\"BF16\",\"shape\":[" +
+                      std::to_string(rows) + "," + std::to_string(cols) +
+                      "],\"data_offsets\":[0," + std::to_string(nbytes) + "]}}";
+    while ((hdr.size() % 8) != 0) hdr.push_back(' ');
+    uint64_t hlen = hdr.size();
+    FILE* fp = fopen(path, "wb");
+    if (!fp) return false;
+    bool ok = (fwrite(&hlen, 8, 1, fp) == 1) &&
+              (fwrite(hdr.data(), 1, hlen, fp) == hlen) &&
+              (fwrite(data, 1, nbytes, fp) == nbytes);
+    fclose(fp);
+    return ok;
+}
+
+static float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b);
+static int32_t cpu_argmax(const std::vector<float>& v);
+
+static bool test_external_ple_shards_and_cli() {
+    printf("[Test 5] External PLE safetensors shards (Q4GB10_HFLAG_PLE_EXTERNAL, cudaMalloc & --ple-host-mapped) + CLI --bench/--dump-logits...\n");
+    Qwen4Config c = make_tiny_config();
+    RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 31415);
+
+    const char* fpath = "/tmp/test_qwen4_ext_ple.q4gb10";
+    assert(write_q4gb10_file(fpath, rm, false, false));
+
+    /* Strip embedded PLE record by flipping header flags to Q4GB10_HFLAG_PLE_EXTERNAL
+     * and renaming the embedded PLE record so loader must stream from --ple-dir! */
+    {
+        FILE* fp = fopen(fpath, "r+b");
+        assert(fp != nullptr);
+        q4gb10_header_t hdr{};
+        assert(fread(&hdr, sizeof(hdr), 1, fp) == 1);
+        hdr.flags = Q4GB10_HFLAG_PLE_EXTERNAL | Q4GB10_HFLAG_HAS_MTP;
+        fseeko(fp, 0, SEEK_SET);
+        assert(fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
+        for (uint32_t i = 0; i < hdr.record_count; ++i) {
+            q4gb10_record_t r{};
+            fseeko(fp, (off_t)(hdr.record_table_offset + (uint64_t)i * sizeof(r)), SEEK_SET);
+            assert(fread(&r, sizeof(r), 1, fp) == 1);
+            if (strstr(r.name, "ngram_embedding.weight") != nullptr) {
+                strncpy(r.name, "ignored.ple.table", sizeof(r.name) - 1);
+                fseeko(fp, (off_t)(hdr.record_table_offset + (uint64_t)i * sizeof(r)), SEEK_SET);
+                assert(fwrite(&r, sizeof(r), 1, fp) == 1);
+            }
+        }
+        fclose(fp);
+    }
+
+    /* Write 2 synthetic BF16 PLE safetensors shards + index.json */
+    assert(system("mkdir -p /tmp/test_qwen4_ple_dir") == 0);
+    const uint64_t half_rows = c.ple_total_rows / 2ull;
+    const std::string n0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    const std::string n1 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight";
+    assert(write_safetensors_file("/tmp/test_qwen4_ple_dir/shard0.safetensors", n0, half_rows, c.ple_row_dim,
+                                  rm.ple.table_bf16.data()));
+    assert(write_safetensors_file("/tmp/test_qwen4_ple_dir/shard1.safetensors", n1, c.ple_total_rows - half_rows, c.ple_row_dim,
+                                  rm.ple.table_bf16.data() + half_rows * c.ple_row_dim));
+    {
+        FILE* fp = fopen("/tmp/test_qwen4_ple_dir/model.safetensors.index.json", "wb");
+        assert(fp != nullptr);
+        fprintf(fp, "{\"weight_map\":{\"%s\":\"shard0.safetensors\",\"%s\":\"shard1.safetensors\"}}\n",
+                n0.c_str(), n1.c_str());
+        fclose(fp);
+    }
+
+    std::vector<int32_t> prompt = {5, 17, 500, 42, 99, 123, 7, 88};
+    RefState rst;
+    rst.init(c, 64);
+    std::vector<float> ref_logits;
+    for (int32_t tok : prompt) ref_forward_token(rm, rst, tok, ref_logits);
+
+    for (int mapped = 0; mapped < 2; ++mapped) {
+        Qwen4RuntimeOptions opts;
+        opts.max_ctx = 64;
+        opts.prefill_chunk = 8;
+        opts.use_cuda_graph = true;
+        opts.ple_host_mapped = (mapped == 1);
+        Qwen4Engine* eng = qwen4_engine_load(fpath, "/tmp/test_qwen4_ple_dir", opts, nullptr);
+        assert(eng != nullptr);
+        std::vector<float> got(c.vocab_size);
+        assert(qwen4_engine_forward_tokens(eng, prompt.data(), (uint32_t)prompt.size(), got.data(), false));
+        float err = max_abs_diff(got, ref_logits);
+        printf("  External PLE (%s) max_abs_diff vs FP64 CPU = %.3e (argmax %d vs %d)\n",
+               mapped ? "cudaHostAllocMapped" : "cudaMalloc", err, cpu_argmax(got), cpu_argmax(ref_logits));
+        qwen4_engine_free(eng);
+        if (err >= 1e-4f || cpu_argmax(got) != cpu_argmax(ref_logits)) {
+            fprintf(stderr, "FAIL: External PLE mapped=%d failed (err=%g)\n", mapped, err);
+            return false;
+        }
+    }
+
+    /* Smoke-test CLI binary end-to-end with --ple-dir, --bench, --dump-logits */
+    int rc = system("./build/qwen4_engine --model /tmp/test_qwen4_ext_ple.q4gb10 "
+                    "--ple-dir /tmp/test_qwen4_ple_dir --token-ids \"5,17,500,42,99,123,7,88\" "
+                    "--max-tokens 6 --greedy --prefill-chunk 8 --dump-logits /tmp/test_qwen4_cli_logits.bin --bench > /tmp/test_qwen4_cli.out");
+    assert(rc == 0);
+    std::vector<float> cli_logits(c.vocab_size);
+    {
+        FILE* fp = fopen("/tmp/test_qwen4_cli_logits.bin", "rb");
+        assert(fp != nullptr);
+        assert(fread(cli_logits.data(), sizeof(float), c.vocab_size, fp) == c.vocab_size);
+        fclose(fp);
+    }
+    float cli_err = max_abs_diff(cli_logits, ref_logits);
+    printf("  CLI --dump-logits max_abs_diff vs FP64 CPU = %.3e\n", cli_err);
+    assert(cli_err < 1e-4f);
+
+    remove(fpath);
+    remove("/tmp/test_qwen4_cli_logits.bin");
+    remove("/tmp/test_qwen4_cli.out");
+    assert(system("rm -rf /tmp/test_qwen4_ple_dir") == 0);
+    return true;
+}
+
+/* ============================================================================
+ * Tests 1..5
+ * ============================================================================ */
+
+static float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    assert(a.size() == b.size());
+    float mx = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        mx = std::max(mx, fabsf(a[i] - b[i]));
+    }
+    return mx;
+}
+
+static int32_t cpu_argmax(const std::vector<float>& v) {
+    int32_t best = 0;
+    for (size_t i = 1; i < v.size(); ++i) {
+        if (v[i] > v[best]) best = (int32_t)i;
+    }
+    return best;
+}
+
+static bool test_linear_kernels() {
+    printf("[Test 1] Vectorized 128-bit GEMV (BF16, FP8_ROW, NVFP4) parity...\n");
+    std::mt19937 rng(123);
+    const uint32_t N = 384, K = 512;
+    const std::vector<float> raw_w = rand_vec(rng, (size_t)N * K, 1.0f / sqrtf((float)K));
+
+    const uint32_t dtypes[3] = {Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_FP8_ROW, Q4GB10_DTYPE_NVFP4};
+    const char* names[3] = {"BF16", "FP8_ROW", "NVFP4"};
+
+    for (int di = 0; di < 3; ++di) {
+        HostMatrix hm = make_matrix_2d(raw_w, N, K, dtypes[di]);
+        std::vector<void*> ptrs;
+        WeightTensor wt = hm.upload(ptrs);
+        const uint32_t Kp = (wt.dtype == Q4GB10_DTYPE_NVFP4) ? (uint32_t)wt.stored_dims[1] : K;
+
+        for (uint32_t T : {1u, 2u, 4u}) {
+            std::vector<float> x = rand_vec(rng, (size_t)T * K, 1.0f);
+            float *d_x = nullptr, *d_y = nullptr;
+            assert(cudaMalloc(&d_x, x.size() * 4) == cudaSuccess);
+            assert(cudaMalloc(&d_y, (size_t)T * N * 4) == cudaSuccess);
+            assert(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+
+            dim3 grid((N + 3u) / 4u);
+            if (dtypes[di] == Q4GB10_DTYPE_BF16) {
+                if (T == 1) qwen4::gemv_kernel<Q4GB10_DTYPE_BF16, 1><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
+                else if (T == 2) qwen4::gemv_kernel<Q4GB10_DTYPE_BF16, 2><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
+                else qwen4::gemv_kernel<Q4GB10_DTYPE_BF16, 4><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
+            } else if (dtypes[di] == Q4GB10_DTYPE_FP8_ROW) {
+                if (T == 1) qwen4::gemv_kernel<Q4GB10_DTYPE_FP8_ROW, 1><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
+                else if (T == 2) qwen4::gemv_kernel<Q4GB10_DTYPE_FP8_ROW, 2><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
+                else qwen4::gemv_kernel<Q4GB10_DTYPE_FP8_ROW, 4><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
+            } else {
+                if (T == 1) qwen4::gemv_kernel<Q4GB10_DTYPE_NVFP4, 1><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
+                else if (T == 2) qwen4::gemv_kernel<Q4GB10_DTYPE_NVFP4, 2><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
+                else qwen4::gemv_kernel<Q4GB10_DTYPE_NVFP4, 4><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
+            }
+            assert(cudaDeviceSynchronize() == cudaSuccess);
+
+            std::vector<float> got((size_t)T * N), ref((size_t)T * N);
+            assert(cudaMemcpy(got.data(), d_y, got.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+            for (uint32_t t = 0; t < T; ++t) {
+                std::vector<double> xd(K), yd(N);
+                for (uint32_t k = 0; k < K; ++k) xd[k] = x[(size_t)t * K + k];
+                ref_matvec(hm, xd.data(), yd.data());
+                for (uint32_t r = 0; r < N; ++r) ref[(size_t)t * N + r] = (float)yd[r];
+            }
+            float err = max_abs_diff(got, ref);
+            printf("  %-8s T=%u max_abs_diff = %.3e\n", names[di], T, err);
+            cudaFree(d_x);
+            cudaFree(d_y);
+            if (err >= 1e-4f) { fprintf(stderr, "FAIL: %s T=%u err=%g\n", names[di], T, err); return false; }
+        }
+        for (void* p : ptrs) cudaFree(p);
+    }
+    return true;
+}
+
+static float cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
+    assert(a.size() == b.size());
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        dot += (double)a[i] * b[i];
+        na  += (double)a[i] * a[i];
+        nb  += (double)b[i] * b[i];
+    }
+    return (float)(dot / (sqrt(na) * sqrt(nb) + 1e-12));
+}
+
+static bool test_full_bf16_forward_and_graph() {
+    printf("[Test 2] Full 4-layer BF16 forward (Prefill + Decode pos=18..27, PLE EOS reset, QSA dense->sparse) + CUDA Graph parity...\n");
+    Qwen4Config c = make_tiny_config();
+    RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, false, 777);
+
+    /* Prompt with 18 tokens (includes PLE EOS reset token 500 at pos 5!) */
+    std::vector<int32_t> prompt = {12, 45, 7, 108, 33, 500, 91, 204, 15, 66, 301, 42, 88, 19, 250, 77, 134, 5};
+    std::vector<int32_t> dec_toks = {11, 22, 33, 500, 44, 55, 66, 77, 88, 99}; /* pos 18..27, crosses sparse threshold at pos=20! */
+
+    /* CPU FP64 Reference */
+    RefState rst;
+    rst.init(c, 64);
+    std::vector<float> ref_prefill_logits;
+    for (int32_t tok : prompt) ref_forward_token(rm, rst, tok, ref_prefill_logits);
+    std::vector<std::vector<float>> ref_dec_logits(dec_toks.size());
+    for (size_t i = 0; i < dec_toks.size(); ++i) ref_forward_token(rm, rst, dec_toks[i], ref_dec_logits[i]);
+
+    /* 2A: Verify exact FP32-activation path (prefill_chunk=8 -> T=8 GEMV + grouped MoE) + Eager vs CUDA Graph decode */
+    std::vector<float> eager_prefill(c.vocab_size), graph_prefill(c.vocab_size);
+    std::vector<std::vector<float>> eager_dec(dec_toks.size(), std::vector<float>(c.vocab_size));
+    std::vector<std::vector<float>> graph_dec(dec_toks.size(), std::vector<float>(c.vocab_size));
+
+    for (int mode = 0; mode < 2; ++mode) {
+        Qwen4RuntimeOptions opts;
+        opts.max_ctx = 64;
+        opts.prefill_chunk = 8;
+        opts.use_cuda_graph = (mode == 1);
+        opts.greedy = true;
+
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(rm, opts, ptrs);
+        assert(eng != nullptr);
+
+        auto& pl = (mode == 0) ? eager_prefill : graph_prefill;
+        auto& dl = (mode == 0) ? eager_dec : graph_dec;
+        assert(qwen4_engine_forward_tokens(eng, prompt.data(), (uint32_t)prompt.size(), pl.data(), false));
+        for (size_t i = 0; i < dec_toks.size(); ++i) {
+            int32_t next_tok = -1;
+            assert(qwen4_engine_decode_step(eng, dec_toks[i], &next_tok, dl[i].data()));
+            assert(next_tok == cpu_argmax(dl[i]));
+        }
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+    }
+
+    float pre_err = max_abs_diff(eager_prefill, ref_prefill_logits);
+    printf("  Prefill FP32-act (chunk=8, grouped MoE) max_abs_diff vs FP64 CPU = %.3e (argmax %d vs %d)\n",
+           pre_err, cpu_argmax(eager_prefill), cpu_argmax(ref_prefill_logits));
+    if (pre_err >= 1e-3f || cpu_argmax(eager_prefill) != cpu_argmax(ref_prefill_logits)) {
+        fprintf(stderr, "FAIL: Prefill FP32-act parity failed!\n");
+        return false;
+    }
+
+    float max_dec_err = 0.0f;
+    float max_graph_diff = 0.0f;
+    for (size_t i = 0; i < dec_toks.size(); ++i) {
+        float e_ref = max_abs_diff(eager_dec[i], ref_dec_logits[i]);
+        float e_gr  = max_abs_diff(graph_dec[i], eager_dec[i]);
+        max_dec_err = std::max(max_dec_err, e_ref);
+        max_graph_diff = std::max(max_graph_diff, e_gr);
+        if (cpu_argmax(eager_dec[i]) != cpu_argmax(ref_dec_logits[i]) ||
+            cpu_argmax(graph_dec[i]) != cpu_argmax(eager_dec[i])) {
+            fprintf(stderr, "FAIL: Argmax mismatch at decode step %zu (pos %zu)!\n", i, prompt.size() + i);
+            return false;
+        }
+    }
+    printf("  Decode (pos=18..27, dense->sparse@20)   max_abs_diff vs FP64 CPU = %.3e\n", max_dec_err);
+    printf("  CUDA Graph vs Eager max_abs_diff across all 10 decode steps      = %.3e\n", max_graph_diff);
+    if (max_dec_err >= 1e-3f || max_graph_diff != 0.0f) {
+        fprintf(stderr, "FAIL: Decode or Graph parity failed (dec=%.3e, graph=%.3e)\n", max_dec_err, max_graph_diff);
+        return false;
+    }
+
+    /* 2B: Verify BF16 Tensor Core cuBLAS prefill (T=18 > 8) */
+    {
+        Qwen4RuntimeOptions opts;
+        opts.max_ctx = 64;
+        opts.prefill_chunk = 32;
+        opts.use_cuda_graph = false;
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(rm, opts, ptrs);
+        assert(eng != nullptr);
+        std::vector<float> tc_prefill(c.vocab_size);
+        assert(qwen4_engine_forward_tokens(eng, prompt.data(), (uint32_t)prompt.size(), tc_prefill.data(), false));
+        float tc_err = max_abs_diff(tc_prefill, ref_prefill_logits);
+        float tc_cos = cosine_sim(tc_prefill, ref_prefill_logits);
+        printf("  Prefill cuBLAS-BF16 (T=18) max_abs_diff = %.3e, cos = %.6f (argmax %d vs %d)\n",
+               tc_err, tc_cos, cpu_argmax(tc_prefill), cpu_argmax(ref_prefill_logits));
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+        if (tc_cos < 0.9999f || tc_err >= 1e-2f || cpu_argmax(tc_prefill) != cpu_argmax(ref_prefill_logits)) {
+            fprintf(stderr, "FAIL: cuBLAS-BF16 prefill failed (err=%g cos=%g)\n", tc_err, tc_cos);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool test_q4gb10_file_recipe_b_and_flags() {
+    printf("[Test 3] Q4GB10 v1 file round-trip: Recipe B (NVFP4 + FP8_ROW + BF16), norm fold & A_log flags, HF & tiled GDN V-head...\n");
+    Qwen4Config c = make_tiny_config();
+    std::vector<int32_t> prompt = {3, 19, 500, 42, 101, 202, 7, 88, 99, 12, 34, 56, 78, 90, 111, 222, 333, 444, 15, 25, 35, 45};
+
+    for (int variant = 0; variant < 2; ++variant) {
+        const bool pre_fold = (variant == 1);
+        const bool pre_neg_A = (variant == 1);
+        const bool vhead_tiled = (variant == 1);
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, vhead_tiled, 900 + variant);
+
+        const char* fpath = "/tmp/test_qwen4_recipe_b.q4gb10";
+        assert(write_q4gb10_file(fpath, rm, pre_fold, pre_neg_A));
+
+        RefState rst;
+        rst.init(c, 64);
+        std::vector<float> ref_logits;
+        for (int32_t tok : prompt) ref_forward_token(rm, rst, tok, ref_logits);
+
+        Qwen4RuntimeOptions opts;
+        opts.max_ctx = 64;
+        opts.prefill_chunk = 8;
+        opts.use_cuda_graph = true;
+        double load_s = 0.0;
+        Qwen4Engine* eng = qwen4_engine_load(fpath, nullptr, opts, &load_s);
+        assert(eng != nullptr);
+
+        /* Prefill first 18 tokens, then 4 CUDA-Graph decode steps (crossing sparse boundary!) */
+        std::vector<float> tmp(c.vocab_size);
+        assert(qwen4_engine_forward_tokens(eng, prompt.data(), 18, tmp.data(), false));
+        std::vector<float> got_logits(c.vocab_size);
+        for (size_t i = 18; i < prompt.size(); ++i) {
+            int32_t next_tok = -1;
+            assert(qwen4_engine_decode_step(eng, prompt[i], &next_tok, got_logits.data()));
+        }
+
+        float err = max_abs_diff(got_logits, ref_logits);
+        printf("  Variant %d (fold=%d, negExpA=%d, vTiled=%d, load=%.3fs) max_abs_diff = %.3e (argmax %d vs %d)\n",
+               variant, (int)pre_fold, (int)pre_neg_A, (int)vhead_tiled, load_s, err,
+               cpu_argmax(got_logits), cpu_argmax(ref_logits));
+        qwen4_engine_free(eng);
+        /* Also test cuBLAS-BF16 tiled dequant prefill (T=18 > 8) for NVFP4 + FP8_ROW! */
+        if (variant == 0) {
+            Qwen4RuntimeOptions tc_opts;
+            tc_opts.max_ctx = 64;
+            tc_opts.prefill_chunk = 32;
+            tc_opts.use_cuda_graph = false;
+            Qwen4Engine* tc_eng = qwen4_engine_load(fpath, nullptr, tc_opts, nullptr);
+            assert(tc_eng != nullptr);
+            std::vector<float> tc_logits(c.vocab_size);
+            assert(qwen4_engine_forward_tokens(tc_eng, prompt.data(), (uint32_t)prompt.size(), tc_logits.data(), false));
+            float tc_err = max_abs_diff(tc_logits, ref_logits);
+            float tc_cos = cosine_sim(tc_logits, ref_logits);
+            printf("  Recipe B cuBLAS-BF16 tiled-dequant prefill (T=%zu) max_abs_diff = %.3e, cos = %.6f (argmax %d vs %d)\n",
+                   prompt.size(), tc_err, tc_cos, cpu_argmax(tc_logits), cpu_argmax(ref_logits));
+            qwen4_engine_free(tc_eng);
+            if (tc_cos < 0.9999f || tc_err >= 1e-2f || cpu_argmax(tc_logits) != cpu_argmax(ref_logits)) {
+                fprintf(stderr, "FAIL: Recipe B cuBLAS-BF16 prefill failed (err=%g cos=%g)\n", tc_err, tc_cos);
+                remove(fpath);
+                return false;
+            }
+        }
+        remove(fpath);
+        if (err >= 1e-3f || cpu_argmax(got_logits) != cpu_argmax(ref_logits)) {
+            fprintf(stderr, "FAIL: Recipe B Q4GB10 variant %d failed (err=%g)\n", variant, err);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool test_mtp_parity_and_rollback() {
+    printf("[Test 4] MTP single-step FP64 parity + speculative decoding (--mtp 1,2,3) forced-rejection rollback...\n");
+    Qwen4Config c = make_tiny_config();
+    /* Prevent random EOS early stop during rollback stress test */
+    c.eos_token_id_0 = 9999;
+    c.eos_token_id_1 = 9998;
+    RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, Q4GB10_DTYPE_FP8_ROW, false, 2026);
+
+    std::vector<int32_t> prompt = {10, 20, 30, 500, 40, 50, 60, 70, 80, 90, 100, 110};
+
+    /* 4A: Verify MTP single-step logits at pos = prompt.size()-1 against FP64 CPU reference */
+    {
+        RefState rst;
+        rst.init(c, 64);
+        std::vector<float> dummy;
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            ref_forward_token(rm, rst, prompt[i], dummy);
+            if (i + 1 < prompt.size()) {
+                /* Populate MTP KV cache for positions 0..P-2 */
+                std::vector<float> mlog;
+                ref_mtp_step(rm, rst, prompt[i + 1], (uint32_t)i, mlog);
+            }
+        }
+        int32_t next_tok = cpu_argmax(dummy);
+        std::vector<float> ref_mtp_logits;
+        ref_mtp_step(rm, rst, next_tok, (uint32_t)(prompt.size() - 1), ref_mtp_logits);
+
+        Qwen4RuntimeOptions opts;
+        opts.max_ctx = 64;
+        opts.prefill_chunk = 8;
+        opts.mtp_depth = 1;
+        opts.use_cuda_graph = false;
+
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(rm, opts, ptrs);
+        assert(eng != nullptr);
+
+        /* Run generate with max_new_tokens=0 so prefill warms MTP KV cache identically */
+        std::vector<int32_t> out0;
+        assert(qwen4_engine_generate(eng, prompt, 0, out0));
+        std::vector<float> got_mtp_logits(c.vocab_size);
+        int32_t got_argmax = -1;
+        assert(qwen4_engine_mtp_step_debug(eng, next_tok, got_mtp_logits.data(), &got_argmax));
+
+        float err = max_abs_diff(got_mtp_logits, ref_mtp_logits);
+        printf("  MTP single-step max_abs_diff vs FP64 CPU = %.3e (argmax %d vs %d)\n",
+               err, got_argmax, cpu_argmax(ref_mtp_logits));
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+        if (err >= 1e-3f || got_argmax != cpu_argmax(ref_mtp_logits)) {
+            fprintf(stderr, "FAIL: MTP single-step parity failed (err=%g)\n", err);
+            return false;
+        }
+    }
+
+    /* 4B: Compare full generation (--mtp 0 vs --mtp 1, 2, 3) across 14 tokens (with many rejections + sparse boundary!) */
+    std::vector<int32_t> baseline_out;
+    std::vector<float> baseline_post_logits(c.vocab_size);
+
+    for (uint32_t depth = 0; depth <= 3; ++depth) {
+        Qwen4RuntimeOptions opts;
+        opts.max_ctx = 64;
+        opts.prefill_chunk = 16;
+        opts.mtp_depth = depth;
+        opts.use_cuda_graph = (depth == 0);
+        opts.greedy = true;
+
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(rm, opts, ptrs);
+        assert(eng != nullptr);
+
+        std::vector<int32_t> out;
+        Qwen4BenchStats st{};
+        assert(qwen4_engine_generate(eng, prompt, 14, out, &st));
+
+        /* Also do one extra decode step after generation to prove recurrent/PLE/KV state is 100% clean! */
+        std::vector<float> post_logits(c.vocab_size);
+        int32_t extra_tok = -1;
+        assert(qwen4_engine_decode_step(eng, out.back(), &extra_tok, post_logits.data()));
+
+        if (depth == 0) {
+            baseline_out = out;
+            baseline_post_logits = post_logits;
+            printf("  MTP depth=0 baseline: %zu tokens generated, pos=%u\n", out.size(), qwen4_engine_pos(eng));
+        } else {
+            float post_err = max_abs_diff(post_logits, baseline_post_logits);
+            bool match = (out == baseline_out);
+            printf("  MTP depth=%u: exact_token_match=%s, drafted=%llu, accepted=%llu, post_rollback_logit_diff=%.3e\n",
+                   depth, match ? "YES" : "NO",
+                   (unsigned long long)st.mtp_drafted, (unsigned long long)st.mtp_accepted, post_err);
+            if (!match || post_err >= 1e-4f) {
+                fprintf(stderr, "FAIL: MTP depth=%u diverged from depth=0! match=%d post_err=%g\n",
+                        depth, (int)match, post_err);
+                fprintf(stderr, "  depth=0: %s\n", qwen4_format_token_ids(baseline_out).c_str());
+                fprintf(stderr, "  depth=%u: %s\n", depth, qwen4_format_token_ids(out).c_str());
+                qwen4_engine_free(eng);
+                for (void* p : ptrs) cudaFree(p);
+                return false;
+            }
+        }
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+    }
+    return true;
+}
+
+int main() {
+    printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
+    if (!test_linear_kernels()) return 1;
+    if (!test_full_bf16_forward_and_graph()) return 1;
+    if (!test_q4gb10_file_recipe_b_and_flags()) return 1;
+    if (!test_mtp_parity_and_rollback()) return 1;
+    if (!test_external_ple_shards_and_cli()) return 1;
+    printf("=== ALL PARITY TESTS PASSED ===\n");
+    return 0;
+}
