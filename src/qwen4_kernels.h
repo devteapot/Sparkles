@@ -331,6 +331,12 @@ void launch_gdn_out_norm_gate_quant_prefill(
     uint32_t T, uint32_t Tp, float eps, cudaStream_t stream,
     const float* z_x_scales = nullptr, bool o_is_f16 = false);
 
+void launch_gdn_out_norm_gate_quant_nvfp4_prefill(
+    bool z_is_bf16, uint8_t* dst_q, uint8_t* dst_sf,
+    const void* lin_o, const void* z_raw, const float* z_w_scales, const float* norm_w,
+    uint32_t T, uint32_t Tp128, float eps, float g_x, cudaStream_t stream,
+    const float* z_x_scales = nullptr, bool o_is_f16 = false);
+
 void launch_gdn_out_norm_gate(
     float* lin_o, const float* z, const float* norm_w,
     uint32_t Hv, uint32_t Dl, uint32_t T, float eps, cudaStream_t stream);
@@ -519,6 +525,14 @@ void launch_quant_f32_to_fp8_pertoken(
 void launch_quant_f16_to_fp8_pertoken(
     uint8_t* dst, float* dst_scale, const __half* src,
     uint32_t T, uint32_t Tp, uint32_t K, cudaStream_t stream);
+
+void launch_quant_fp8_to_nvfp4_swizzled(
+    uint8_t* dst_q, uint8_t* dst_sf, const uint8_t* src_fp8, const float* src_x_scales,
+    uint32_t T, uint32_t Tp128, uint32_t K, float g_x, cudaStream_t stream);
+
+void launch_quant_f16_to_nvfp4_swizzled(
+    uint8_t* dst_q, uint8_t* dst_sf, const __half* src_f16,
+    uint32_t T, uint32_t Tp128, uint32_t K, float g_x, cudaStream_t stream);
 
 void launch_dequant_nvfp4_to_fp8_perrow(
     uint8_t* dst, float* dst_row_scale, const uint8_t* w, const uint8_t* bs, const float* gsc,

@@ -2088,7 +2088,6 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_prefill_ke
         }
         const float ss = warp_sum(fmaf(ov.x, ov.x, fmaf(ov.y, ov.y, fmaf(ov.z, ov.z, ov.w * ov.w))));
         const float r = rsqrtf(ss * (1.0f / 128.0f) + eps);
-        const float4 ws = ((const float4*)z_wscales)[(uint64_t)h * 32ull + lane];
         float4 zv;
         if constexpr (Z_IS_BF16) {
             const uint2 zb = ((const uint2*)z_raw)[off4];
@@ -2096,11 +2095,15 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_prefill_ke
         } else {
             zv = ((const float4*)z_raw)[off4];
         }
+        if (z_wscales != nullptr) {
+            const float4 ws = ((const float4*)z_wscales)[(uint64_t)h * 32ull + lane];
+            zv = make_float4(zv.x * ws.x * zxs, zv.y * ws.y * zxs, zv.z * ws.z * zxs, zv.w * ws.w * zxs);
+        }
         v[hi] = make_float4(
-            ov.x * r * nw.x * dev_sigmoid(zv.x * ws.x * zxs),
-            ov.y * r * nw.y * dev_sigmoid(zv.y * ws.y * zxs),
-            ov.z * r * nw.z * dev_sigmoid(zv.z * ws.z * zxs),
-            ov.w * r * nw.w * dev_sigmoid(zv.w * ws.w * zxs));
+            ov.x * r * nw.x * dev_sigmoid(zv.x),
+            ov.y * r * nw.y * dev_sigmoid(zv.y),
+            ov.z * r * nw.z * dev_sigmoid(zv.z),
+            ov.w * r * nw.w * dev_sigmoid(zv.w));
         mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[hi].x), fabsf(v[hi].y)), fmaxf(fabsf(v[hi].z), fabsf(v[hi].w))));
     }
     #pragma unroll
@@ -2128,6 +2131,93 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_prefill_ke
                          | ((uint32_t)dev_float_to_e4m3_rn(v[hi].y * inv_s) << 8)
                          | ((uint32_t)dev_float_to_e4m3_rn(v[hi].z * inv_s) << 16)
                          | ((uint32_t)dev_float_to_e4m3_rn(v[hi].w * inv_s) << 24);
+    }
+}
+
+/* Fused 1-pass GDN Out-Norm + Gate + 128x4 Swizzled NVFP4 Quant for native cuBLASLt VEC16_UE4M3 G_out!
+ * Zero SMEM, zero __syncthreads(), 4-lane warp shuffle block-16 quant -> HALF the output write bytes! */
+template <bool Z_IS_BF16, bool O_IS_F16 = false>
+static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_nvfp4_prefill_kernel(
+    uint8_t* __restrict__ dst_q,
+    uint8_t* __restrict__ dst_sf,
+    const void* __restrict__ o,
+    const void* __restrict__ z_raw,
+    const float* __restrict__ z_wscales,
+    const float* __restrict__ z_xscales,
+    const float* __restrict__ norm_w,
+    uint32_t T, uint32_t Tp128, float eps, float g_x)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= Tp128) return;
+    const uint32_t tid = threadIdx.x;
+    uint2* qrow = (uint2*)(dst_q + (uint64_t)t * 2048ull);
+    if (t >= T) {
+        dst_sf[q4gb10_nvfp4_scale_offset(t, tid, 256u)] = 0u;
+        qrow[tid] = make_uint2(0u, 0u);
+        return;
+    }
+
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t lane4 = lane & 3u;
+    const uint32_t sub_j = lane >> 2;
+    const float zxs      = (z_wscales && z_xscales) ? z_xscales[t] : 1.0f;
+    const float inv_6g   = 1.0f / (6.0f * g_x);
+    const float4 nw      = ((const float4*)norm_w)[lane];
+
+    #pragma unroll
+    for (uint32_t hi = 0u; hi < 4u; ++hi) {
+        const uint32_t h = warp * 4u + hi;
+        const uint64_t off4 = ((uint64_t)t * 32u + h) * 32ull + lane;
+        float4 ov;
+        if constexpr (O_IS_F16) {
+            const uint2 ob = ((const uint2*)o)[off4];
+            const float2 a = __half22float2(*(const __half2*)&ob.x);
+            const float2 b = __half22float2(*(const __half2*)&ob.y);
+            ov = make_float4(a.x, a.y, b.x, b.y);
+        } else {
+            ov = ((const float4*)o)[off4];
+        }
+        const float ss = warp_sum(fmaf(ov.x, ov.x, fmaf(ov.y, ov.y, fmaf(ov.z, ov.z, ov.w * ov.w))));
+        const float r  = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        float4 zv;
+        if constexpr (Z_IS_BF16) {
+            const uint2 zb = ((const uint2*)z_raw)[off4];
+            zv = make_float4(bf16x2_lo_f32(zb.x), bf16x2_hi_f32(zb.x), bf16x2_lo_f32(zb.y), bf16x2_hi_f32(zb.y));
+        } else {
+            zv = ((const float4*)z_raw)[off4];
+        }
+        if (z_wscales != nullptr) {
+            const float4 ws = ((const float4*)z_wscales)[(uint64_t)h * 32ull + lane];
+            zv = make_float4(zv.x * ws.x * zxs, zv.y * ws.y * zxs, zv.z * ws.z * zxs, zv.w * ws.w * zxs);
+        }
+        const float4 v = make_float4(
+            ov.x * r * nw.x * dev_sigmoid(zv.x),
+            ov.y * r * nw.y * dev_sigmoid(zv.y),
+            ov.z * r * nw.z * dev_sigmoid(zv.z),
+            ov.w * r * nw.w * dev_sigmoid(zv.w));
+
+        float bmax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
+        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 2));
+
+        uint8_t sc = 0u;
+        uint32_t q16 = 0u;
+        if (bmax > 0.0f) {
+            sc = dev_float_to_ue4m3_rn(bmax * inv_6g);
+            if (sc == 0u) sc = 1u;
+            const float inv_gs = 1.0f / (g_x * e4m3_to_f32(sc));
+            const uint32_t b0 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(v.x * inv_gs, v.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+            const uint32_t b1 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(v.z * inv_gs, v.w * inv_gs), __NV_E2M1, cudaRoundNearest);
+            q16 = b0 | (b1 << 8);
+        }
+        const uint32_t q32  = q16 | (__shfl_xor_sync(0xffffffffu, q16, 1) << 16);
+        const uint32_t q_hi = __shfl_xor_sync(0xffffffffu, q32, 2);
+        if (lane4 == 0u) {
+            const uint32_t j = h * 8u + sub_j;
+            qrow[j] = make_uint2(q32, q_hi);
+            dst_sf[q4gb10_nvfp4_scale_offset(t, j, 256u)] = sc;
+        }
     }
 }
 
@@ -2550,6 +2640,27 @@ void launch_gdn_out_norm_gate_quant_prefill(
     } else {
         gdn_out_norm_gate_quant_prefill_kernel<false, false><<<Tp, 256, 0, stream>>>(
             dst_fp8, dst_x_scale, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, T, Tp, eps);
+    }
+}
+
+void launch_gdn_out_norm_gate_quant_nvfp4_prefill(
+    bool z_is_bf16, uint8_t* dst_q, uint8_t* dst_sf,
+    const void* lin_o, const void* z_raw, const float* z_w_scales, const float* norm_w,
+    uint32_t T, uint32_t Tp128, float eps, float g_x, cudaStream_t stream,
+    const float* z_x_scales, bool o_is_f16)
+{
+    if (z_is_bf16 && o_is_f16) {
+        gdn_out_norm_gate_quant_nvfp4_prefill_kernel<true, true><<<Tp128, 256, 0, stream>>>(
+            dst_q, dst_sf, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, T, Tp128, eps, g_x);
+    } else if (z_is_bf16 && !o_is_f16) {
+        gdn_out_norm_gate_quant_nvfp4_prefill_kernel<true, false><<<Tp128, 256, 0, stream>>>(
+            dst_q, dst_sf, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, T, Tp128, eps, g_x);
+    } else if (!z_is_bf16 && o_is_f16) {
+        gdn_out_norm_gate_quant_nvfp4_prefill_kernel<false, true><<<Tp128, 256, 0, stream>>>(
+            dst_q, dst_sf, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, T, Tp128, eps, g_x);
+    } else {
+        gdn_out_norm_gate_quant_nvfp4_prefill_kernel<false, false><<<Tp128, 256, 0, stream>>>(
+            dst_q, dst_sf, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, T, Tp128, eps, g_x);
     }
 }
 

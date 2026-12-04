@@ -175,7 +175,8 @@ static __global__ void __launch_bounds__(128, 4) qsa_attn_prep_prefill_f16_kerne
     const uint32_t h = isq ? slot : (isk ? (slot - H) : (slot - H - Hkv));
 
     if (isq) {
-        const float xs = q_x_scales[t];
+        const bool has_sc = (q_w_scales != nullptr);
+        const float xs = has_sc ? q_x_scales[t] : 1.0f;
         const uint64_t qg_base = ((uint64_t)t * H + h) * 2u * D;
         const uint32_t ws_base = h * 2u * D;
         float ss = 0.0f;
@@ -186,7 +187,7 @@ static __global__ void __launch_bounds__(128, 4) qsa_attn_prep_prefill_f16_kerne
             } else {
                 raw = ((const float*)qg_raw)[qg_base + i];
             }
-            const float v = raw * (q_w_scales[ws_base + i] * xs);
+            const float v = has_sc ? (raw * (q_w_scales[ws_base + i] * xs)) : raw;
             row[i] = v;
             ss = fmaf(v, v, ss);
         }
@@ -205,7 +206,7 @@ static __global__ void __launch_bounds__(128, 4) qsa_attn_prep_prefill_f16_kerne
             } else {
                 graw = ((const float*)qg_raw)[qg_base + D + i];
             }
-            const float gv = graw * (q_w_scales[ws_base + D + i] * xs);
+            const float gv = has_sc ? (graw * (q_w_scales[ws_base + D + i] * xs)) : graw;
             gate_f16[out_base + i] = __float2half_rn(fminf(fmaxf(gv, -65500.0f), 65500.0f));
         }
         return;
