@@ -107,6 +107,18 @@ __device__ __forceinline__ void ld_stream_256b_u8(const void* ptr, uint4& lo, ui
                  : "l"(ptr));
 }
 
+__device__ __forceinline__ void ld_evict_first_256b_u8(const void* ptr, uint64_t pol, uint4& lo, uint4& hi) {
+#if QWEN4_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8], %9;"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(ptr), "l"(pol));
+#else
+    (void)pol;
+    ld_stream_256b_u8(ptr, lo, hi);
+#endif
+}
+
 __device__ __forceinline__ uint2 ld_stream_256b_u2(const void* ptr) {
     uint2 v;
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];"
@@ -499,6 +511,23 @@ __device__ __forceinline__ void e4m3x2_to_bf16x2_pair_sm121(
     asm("prmt.b32 %0, %2, %2, 0x1010;\n\t"
         "prmt.b32 %1, %2, %2, 0x3232;"
         : "=r"(s0), "=r"(s1) : "r"(both));
+}
+
+__device__ __forceinline__ void e4m3x4_to_bf16x2_quad_sm121(
+    uint32_t sc4, uint32_t& s0, uint32_t& s1, uint32_t& s2, uint32_t& s3)
+{
+    asm("{\n\t"
+        ".reg .b16 h01, h23;\n\t"
+        ".reg .b32 b01, b23;\n\t"
+        "mov.b32 {h01, h23}, %4;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 b01, h01;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 b23, h23;\n\t"
+        "prmt.b32 %0, b01, b01, 0x1010;\n\t"
+        "prmt.b32 %1, b01, b01, 0x3232;\n\t"
+        "prmt.b32 %2, b23, b23, 0x1010;\n\t"
+        "prmt.b32 %3, b23, b23, 0x3232;\n\t"
+        "}"
+        : "=r"(s0), "=r"(s1), "=r"(s2), "=r"(s3) : "r"(sc4));
 }
 
 __device__ __forceinline__ void e4m3x4_to_bf16x2x2_sm121(
