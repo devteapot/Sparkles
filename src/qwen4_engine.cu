@@ -1239,12 +1239,7 @@ static bool run_qsa_block(
     const bool i_is_fp8  = (qsa.index_qk_proj.dtype == Q4GB10_DTYPE_FP8_ROW || qsa.index_qk_proj.dtype == Q4GB10_DTYPE_NVFP4);
     const bool o_is_fp8  = (!qsa.o_proj.diag_scale && (qsa.o_proj.dtype == Q4GB10_DTYPE_FP8_ROW || qsa.o_proj.dtype == Q4GB10_DTYPE_NVFP4));
 
-    const uint32_t G_mq4 = (T + 3u) >> 2;
-    const uint32_t union_stride = 4u * k_blocks + 4u;
     const uint64_t sel_blocks_b = q4gb10_align_up((uint64_t)T * k_blocks * sizeof(int32_t), 256ull);
-    const uint64_t union_blk_b  = q4gb10_align_up((uint64_t)G_mq4 * union_stride * sizeof(int32_t), 256ull);
-    const uint64_t union_msk_b  = q4gb10_align_up((uint64_t)G_mq4 * union_stride * sizeof(uint8_t), 256ull);
-    const uint64_t union_cnt_b  = q4gb10_align_up((uint64_t)G_mq4 * sizeof(uint32_t), 256ull);
     const uint64_t sel_cap_b    = (uint64_t)eng->T_cap * eng->sel_stride * sizeof(int32_t);
 
     const bool use_mq4_qsa =
@@ -1252,7 +1247,7 @@ static bool run_qsa_block(
          qsa_fp8_x && q_is_fp8 && o_is_fp8 && out_blk_mode && out_blk_w_scales &&
          D == 256u && H == 8u * Hkv && ratio == 4u && k_blocks <= 1024u &&
          ((2u * H * D) <= eng->max_linear_K) && ((H * D) & 15u) == 0u && (E & 15u) == 0u && (E <= eng->max_linear_K) &&
-         (sel_blocks_b + union_blk_b + union_msk_b + union_cnt_b) <= sel_cap_b);
+         sel_blocks_b <= sel_cap_b);
 
     const uint8_t* xov = mixed_fp8_ready ? eng->d_mixed_fp8 : nullptr;
     const float*   sov = mixed_fp8_ready ? eng->d_mixed_fp8_sc : nullptr;
@@ -1306,17 +1301,7 @@ static bool run_qsa_block(
 
     if (cache_only) return true;
 
-    int32_t*  mq4_sel_blocks = nullptr;
-    int32_t*  mq4_union_blk  = nullptr;
-    uint8_t*  mq4_union_msk  = nullptr;
-    uint32_t* mq4_union_cnt  = nullptr;
-    if (q_raw_done) {
-        uint8_t* sbase = (uint8_t*)eng->d_sel_tokens;
-        mq4_sel_blocks = (int32_t*)sbase;  sbase += sel_blocks_b;
-        mq4_union_blk  = (int32_t*)sbase;  sbase += union_blk_b;
-        mq4_union_msk  = (uint8_t*)sbase;  sbase += union_msk_b;
-        mq4_union_cnt  = (uint32_t*)sbase;
-    }
+    int32_t* mq4_sel_blocks = q_raw_done ? eng->d_sel_tokens : nullptr;
 
     /* Indexer score + exact top-K selection */
     if (ctrl) {
@@ -1436,19 +1421,30 @@ static bool run_qsa_block(
         }
     }
 
-    /* Attention (MQ4 Union-Block Flash-QSA for prefill, split-K for decode!) */
+    /* Attention (Hybrid Flash-QSA for prefill: pure-dense MQ4 + zero-barrier ldmatrix Sparse, split-K for decode!) */
     if (q_raw_done) {
-        launch_qsa_group_union_blocks(
-            mq4_union_blk, mq4_union_msk, mq4_union_cnt,
-            mq4_sel_blocks, eng->d_is_sparse, T, pos0, k_blocks, union_stride, eng->stream);
-        CUDA_CHECK(cudaGetLastError());
-        if (!launch_qsa_attention_prefill_mq4(
-                kv_fp8, (__half*)eng->d_attn_o, (const __half*)eng->d_q, (const __half*)eng->d_gate,
-                k_cache, v_cache, k_scale, v_scale,
-                mq4_union_blk, mq4_union_msk, mq4_union_cnt,
-                H, Hkv, pos0, T, union_stride, eng->stream)) {
-            fprintf(stderr, "QSA MQ4 prefill attention launch failed\n");
-            return false;
+        const uint32_t sparse_pos0 = (k_blocks + 1u) * ratio - 1u;
+        const uint32_t T_dense  = (pos0 >= sparse_pos0) ? 0u : std::min(T, sparse_pos0 - pos0);
+        const uint32_t T_sparse = T - T_dense;
+        if (T_dense > 0u) {
+            if (!launch_qsa_attention_prefill_mq4(
+                    kv_fp8, (__half*)eng->d_attn_o, (const __half*)eng->d_q, (const __half*)eng->d_gate,
+                    k_cache, v_cache, k_scale, v_scale,
+                    nullptr, nullptr, nullptr,
+                    H, Hkv, pos0, T_dense, 0u, eng->stream)) {
+                fprintf(stderr, "QSA MQ4 dense prefill attention launch failed\n");
+                return false;
+            }
+        }
+        if (T_sparse > 0u) {
+            if (!launch_qsa_attention_prefill_sparse_f16(
+                    kv_fp8, (__half*)eng->d_attn_o, (const __half*)eng->d_q, (const __half*)eng->d_gate,
+                    k_cache, v_cache, k_scale, v_scale,
+                    mq4_sel_blocks, k_blocks,
+                    H, Hkv, pos0, T_dense, T_sparse, eng->stream)) {
+                fprintf(stderr, "QSA sparse ldmatrix prefill attention launch failed\n");
+                return false;
+            }
         }
         launch_quant_f16_to_fp8_pertoken(eng->d_x_fp8, eng->d_lt_x_scale, (const __half*)eng->d_attn_o, T, Tp, H * D, eng->stream);
         CUDA_CHECK(cudaGetLastError());

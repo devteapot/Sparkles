@@ -429,6 +429,14 @@ bool launch_qsa_attention_prefill_mq4(
     uint32_t H, uint32_t Hkv, uint32_t pos0, uint32_t T, uint32_t union_stride,
     cudaStream_t stream);
 
+bool launch_qsa_attention_prefill_sparse_f16(
+    bool kv_fp8, __half* d_attn_o_f16,
+    const __half* d_q_f16, const __half* d_gate_f16,
+    const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
+    const int32_t* d_sel_blocks, uint32_t k_blocks,
+    uint32_t H, uint32_t Hkv, uint32_t pos0, uint32_t t_off, uint32_t T_sparse,
+    cudaStream_t stream);
+
 bool launch_qsa_attention(
     bool kv_fp8, float* d_attn_o, float* d_attn_part,
     const float* d_q, const float* d_gate,
