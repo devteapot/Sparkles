@@ -1,0 +1,238 @@
+#pragma once
+/*
+ * DFlash2 Block-8 Parallel Speculative Drafter + T<=8 Target Verify Helpers
+ * for Qwen/Qwen4-35B-A3B on NVIDIA GB10 (sm_121a).
+ *
+ * Pure host header (ZERO __device__ / __global__ code) so qwen4_engine.cu
+ * compiles without ptxas overhead.
+ */
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cublas_v2.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <vector>
+#include <string>
+
+#include "qwen4_config.h"
+#include "qwen4_kernels.h"
+
+namespace qwen4 {
+
+static constexpr uint32_t DFLASH2_MAX_BLOCK = 8u;
+static constexpr uint32_t DFLASH2_MAX_DRAFT = 7u; /* block_size - 1 */
+static constexpr uint32_t DFLASH2_MAX_TAPS  = 8u;
+static constexpr uint32_t DFLASH2_MAX_TOPK  = 32u;
+
+struct DFlash2Config {
+    uint32_t hidden_size         = 2048u;
+    uint32_t intermediate_size   = 6144u;
+    uint32_t num_layers          = 5u;
+    uint32_t num_attention_heads = 16u;
+    uint32_t num_kv_heads        = 2u;
+    uint32_t head_dim            = 128u;
+    uint32_t vocab_size          = 248320u;
+    uint32_t sliding_window      = 2048u;
+    bool     use_sliding_window  = true;
+    bool     is_causal           = true;
+    float    rms_norm_eps        = 1e-6f;
+    float    rope_theta          = 10000000.0f;
+
+    uint32_t block_size          = 8u;
+    int32_t  mask_token_id       = 248077;
+    uint32_t conv_kernel_size    = 2u;
+    uint32_t conv_group_size     = 16u;
+    uint32_t selector_rank       = 256u;
+    uint32_t selector_top_k      = 16u;
+    float    output_multiplier   = 1.0f;
+    float    final_logit_softcap = 0.0f;
+    bool     shift_label         = false;
+    std::vector<uint32_t> target_layer_ids;
+
+    uint32_t num_taps()        const { return (uint32_t)target_layer_ids.size(); }
+    uint32_t num_draft()       const { return block_size > 1u ? block_size - 1u : 0u; }
+    uint32_t q_dim()           const { return num_attention_heads * head_dim; }
+    uint32_t kv_dim()          const { return num_kv_heads * head_dim; }
+    uint32_t conv_num_groups() const { return conv_group_size > 0u ? (hidden_size / conv_group_size) : 0u; }
+    uint32_t conv_proj_out()   const { return 2u * conv_kernel_size * conv_num_groups(); }
+    uint32_t ring_slots(uint32_t max_ctx) const {
+        if (use_sliding_window && sliding_window > 0u) return sliding_window;
+        return max_ctx > block_size ? max_ctx : block_size;
+    }
+};
+
+struct DFlash2DeviceParams {
+    int32_t  block_ids[DFLASH2_MAX_BLOCK];     /* [anchor, mask, ..., mask] */
+    int64_t  prefix_len;                       /* current KV length before anchor */
+    int32_t  draft_tokens[DFLASH2_MAX_BLOCK];  /* output draft tokens [0..num_draft-1] */
+    int32_t  draft_count;
+    uint32_t recommended_kd;                   /* confidence-optimal verify width in [1..num_draft] */
+};
+
+struct DFlash2VerifyState {
+    int32_t  vtoks[DFLASH2_MAX_BLOCK];         /* [0] = anchor, [1..kd] = drafts */
+    int32_t  ver_argmax[DFLASH2_MAX_BLOCK];    /* [0..kd] = target verify argmax */
+    uint32_t pos0;
+    uint32_t kd;
+    uint32_t n_acc;                            /* accepted drafts in [0..kd] */
+    int32_t  bonus_tok;                        /* ver_argmax[n_acc] */
+};
+
+struct DFlash2State;
+
+/* Load DFlash2 checkpoint from <dir> (config.json + model.safetensors) onto GPU.
+ * If quant_fp8 is true, quantizes all 5 layers' dense projections + fc + selector_proj to FP8_ROW on GPU. */
+DFlash2State* dflash2_load(
+    const char* dir_path,
+    bool quant_fp8,
+    bool use_cuda_graph,
+    uint32_t max_ctx,
+    const WeightTensor& target_embed,
+    const WeightTensor& target_lm_head,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    uint64_t* out_gpu_bytes = nullptr,
+    const uint4* pruned_plane01 = nullptr,
+    const float4* pruned_meta01 = nullptr);
+
+void dflash2_free(DFlash2State* st);
+void dflash2_reset(DFlash2State* st, cudaStream_t stream);
+const DFlash2Config& dflash2_config(const DFlash2State* st);
+
+/* Commit target hidden-state taps [rows, num_taps * hidden] BF16 into DFlash2 KV ring starting at start_pos. */
+bool dflash2_commit_taps(
+    DFlash2State* st,
+    const __nv_bfloat16* d_taps,
+    uint32_t rows,
+    int64_t start_pos,
+    cudaStream_t stream);
+
+/* Run 5-layer DFlash2 draft pass (uses captured CUDA Graph when enabled).
+ * Writes drafted tokens into dflash2_draft_tokens_dev(st) [0..num_draft-1]. */
+bool dflash2_propose(
+    DFlash2State* st,
+    int32_t anchor_token,
+    int64_t prefix_len,
+    cudaStream_t stream);
+
+/* Access device pointer to drafted tokens [DFLASH2_MAX_BLOCK] and host pinned readback helpers. */
+const int32_t* dflash2_draft_tokens_dev(const DFlash2State* st);
+bool dflash2_copy_drafts_to_host(DFlash2State* st, int32_t* host_out, uint32_t count, cudaStream_t stream);
+uint32_t dflash2_read_recommended_kd(DFlash2State* st, cudaStream_t stream);
+
+/* ============================================================================
+ * Target Engine Tap-Extraction & T<=8 Compact Verify/Rollback Kernels
+ * ============================================================================ */
+
+/* Contract Qwen4 4-stream HC state d_R [T, hc, E] (FP32) by mean over hc into BF16 taps [T, num_taps, E]. */
+void launch_dflash2_hc_contract_to_tap(
+    const float* d_R,
+    __nv_bfloat16* d_taps,
+    uint32_t T,
+    uint32_t E,
+    uint32_t hc,
+    uint32_t num_taps,
+    uint32_t tap_slot,
+    cudaStream_t stream);
+
+/* Read-only verify PLE hash+gather for T <= 8 (does NOT mutate ple_prev). */
+void launch_dflash2_ple_hash_gather_verify(
+    bool is_fp8,
+    uint64_t* d_row_ids,
+    float* ple_emb,
+    const int32_t* ple_prev,
+    const void* ple_table,
+    const __half* ple_scales,
+    const int32_t* d_tokens,
+    const int64_t* multipliers,
+    const int64_t* head_offsets,
+    const int64_t* head_vocabs,
+    uint32_t T,
+    uint32_t ngram_size,
+    uint32_t heads_per_ngram,
+    uint32_t n_heads,
+    uint32_t row_dim,
+    int32_t ple_eos_id,
+    cudaStream_t stream);
+
+/* Read-only verify PLE conv for T <= 8 (does NOT mutate ple_hist; saves normed into d_saved_normed). */
+void launch_dflash2_ple_conv_verify(
+    float* R_buf,
+    const float* ple_gated,
+    const float* ple_normed,
+    const float* ple_hist,
+    float* d_saved_normed,
+    const float* conv1d_w,
+    uint32_t T,
+    uint32_t hc_dim,
+    uint32_t conv_k,
+    uint32_t dilation,
+    cudaStream_t stream);
+
+/* Read-only verify GDN conv1d+SiLU for T <= 8 (does NOT mutate lin_hist; saves raw qkv into d_saved_raw). */
+void launch_dflash2_gdn_conv_silu_verify(
+    float* qkv,
+    const float* lin_hist,
+    float* d_saved_raw,
+    const float* conv1d_w,
+    uint32_t T,
+    uint32_t conv_dim,
+    uint32_t conv_k,
+    cudaStream_t stream);
+
+/* On-GPU greedy accept evaluation for verify T = kd + 1 (kd in 1..7). */
+void launch_dflash2_eval_accept(
+    DFlash2VerifyState* d_vst,
+    uint32_t* d_n_acc,
+    uint32_t kd,
+    cudaStream_t stream);
+
+/* Single-launch GDN rank-one state recovery for T <= 8 (stride = DFLASH2_MAX_BLOCK = 8). */
+bool launch_dflash2_gdn_commit_recovery(
+    float** state_ptrs,
+    const uint8_t* vhead_tiled,
+    const float* rec_delta, /* [num_gdn_layers, 8, Hv, Dl] */
+    const float* rec_k,     /* [num_gdn_layers, 8, Hk, Dl] */
+    const float* rec_decay, /* [num_gdn_layers, 8, Hv] */
+    const uint32_t* d_n_acc,
+    uint32_t num_gdn_layers,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    cudaStream_t stream);
+
+/* Single-launch slide commit for GDN conv1d histories + PLE conv history + PLE prev tokens (n_commit = n_acc + 1). */
+void launch_dflash2_commit_conv_ple(
+    float** gdn_hist_ptrs,
+    const float* gdn_saved_raw, /* [num_gdn_layers, 8, conv_dim] */
+    uint32_t num_gdn_layers,
+    uint32_t conv_dim,
+    uint32_t lin_conv_k,
+    float* ple_hist,
+    const float* ple_saved_normed, /* [8, hc_dim] */
+    uint32_t hc_dim,
+    uint32_t ple_hist_frames,
+    int32_t* ple_prev,
+    const int32_t* d_vtoks,
+    uint32_t ple_ngram_size,
+    const uint32_t* d_n_acc,
+    cudaStream_t stream);
+
+/* Set DecodeControl pos = pos0 from DFlash2VerifyState inside a CUDA Graph. */
+void launch_dflash2_set_verify_ctrl(
+    DecodeControl* ctrl,
+    const DFlash2VerifyState* d_vst,
+    cudaStream_t stream);
+
+/* Populate DFlash2VerifyState on GPU directly from DFlash2 drafted tokens (zero host sync!). */
+void launch_dflash2_prep_verify_from_draft(
+    DFlash2VerifyState* d_vst,
+    const int32_t* d_draft_tokens,
+    int32_t anchor_token,
+    uint32_t pos0,
+    uint32_t kd,
+    cudaStream_t stream);
+
+} /* namespace qwen4 */

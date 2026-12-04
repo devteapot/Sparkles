@@ -84,6 +84,12 @@ static void print_usage(const char* prog) {
         "  --seed <uint64>          RNG seed (default: 42)\n"
         "  --mtp <0..3>             MTP speculative draft depth (default: 0)\n"
         "  --draft-vocab <N>        Limit MTP draft lm_head to first N vocab rows (0=full)\n"
+        "  --dflash2 <dir>          Enable DFlash2 block-8 parallel drafter from checkpoint dir\n"
+        "  --dflash2-fp8            Quantize DFlash2 5-layer dense projections to FP8_ROW on GPU\n"
+        "  --dflash2-max-draft <N>  Cap DFlash2 verified draft tokens per cycle (1..7, 0=7)\n"
+        "  --dflash2-adaptive       Confidence-adaptive verify width kd in [1..max_draft]\n"
+        "  --suffix-spec            Enable zero-VRAM SuffixIndex n-gram drafter (standalone or hybrid)\n"
+        "  --suffix-min-match <N>   Minimum suffix match length (0=auto: 4 standalone, 6 hybrid)\n"
         "  --no-graph               Disable CUDA Graph capture (run eager)\n"
         "  --max-ctx <N>            Maximum context length (default: 4096)\n"
         "  --prefill-chunk <N>      Prefill chunk size (default: 1024)\n"
@@ -181,6 +187,18 @@ int main(int argc, char** argv) {
             }
         } else if (strcmp(a, "--draft-vocab") == 0) {
             opts.draft_vocab = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--dflash2") == 0) {
+            opts.dflash2_dir = need(a);
+        } else if (strcmp(a, "--dflash2-fp8") == 0) {
+            opts.dflash2_fp8 = true;
+        } else if (strcmp(a, "--dflash2-max-draft") == 0) {
+            opts.dflash2_max_draft = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--dflash2-adaptive") == 0) {
+            opts.dflash2_adaptive = true;
+        } else if (strcmp(a, "--suffix-spec") == 0) {
+            opts.suffix_spec = true;
+        } else if (strcmp(a, "--suffix-min-match") == 0) {
+            opts.suffix_min_match = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--no-graph") == 0) {
             opts.use_cuda_graph = false;
         } else if (strcmp(a, "--max-ctx") == 0) {
@@ -392,6 +410,7 @@ int main(int argc, char** argv) {
     const double per_user_tok_s = decode_tok_s / (double)batch_size;
     const double mtp_accept     = stats.mtp_drafted > 0 ? ((double)stats.mtp_accepted / (double)stats.mtp_drafted) : 0.0;
     const double mtp_per_cycle  = stats.mtp_cycles > 0 ? ((double)stats.mtp_accepted / (double)stats.mtp_cycles) : 0.0;
+    const double avg_accept     = stats.mtp_cycles > 0 ? ((double)(stats.mtp_accepted + stats.mtp_cycles) / (double)stats.mtp_cycles) : 0.0;
 
     if (!dump_tokens_path.empty()) {
         FILE* tf = fopen(dump_tokens_path.c_str(), "w");
@@ -442,6 +461,11 @@ int main(int argc, char** argv) {
         fprintf(jf, "  \"mtp_accept_rate\": %.4f,\n", mtp_accept);
         if (stats.mtp_cycles > 0) {
             fprintf(jf, "  \"mtp_accepted_per_cycle\": %.4f,\n", mtp_per_cycle);
+            fprintf(jf, "  \"avg_accept\": %.4f,\n", avg_accept);
+        }
+        if (stats.dflash2_hits > 0 || stats.suffix_hits > 0) {
+            fprintf(jf, "  \"dflash2_hits\": %llu,\n", (unsigned long long)stats.dflash2_hits);
+            fprintf(jf, "  \"suffix_hits\": %llu,\n", (unsigned long long)stats.suffix_hits);
         }
         fprintf(jf, "  \"peak_gpu_gb\": %.3f,\n", stats.peak_gpu_gb);
         if (batch_size > 1u) {
@@ -480,6 +504,11 @@ int main(int argc, char** argv) {
         printf("mtp_accept_rate: %.4f\n", mtp_accept);
         if (stats.mtp_cycles > 0) {
             printf("mtp_accepted_per_cycle: %.4f\n", mtp_per_cycle);
+            printf("avg_accept: %.4f\n", avg_accept);
+        }
+        if (stats.dflash2_hits > 0 || stats.suffix_hits > 0) {
+            printf("dflash2_hits: %llu\n", (unsigned long long)stats.dflash2_hits);
+            printf("suffix_hits: %llu\n", (unsigned long long)stats.suffix_hits);
         }
         printf("peak_gpu_gb: %.3f\n", stats.peak_gpu_gb);
         if (batch_size > 1u) {
