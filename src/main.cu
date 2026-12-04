@@ -26,6 +26,7 @@ static void print_usage(const char* prog) {
         "  --top-p <float>          Top-p nucleus sampling threshold (default: 1.0)\n"
         "  --seed <uint64>          RNG seed (default: 42)\n"
         "  --mtp <0..3>             MTP speculative draft depth (default: 0)\n"
+        "  --draft-vocab <N>        Limit MTP draft lm_head to first N vocab rows (0=full)\n"
         "  --no-graph               Disable CUDA Graph capture (run eager)\n"
         "  --max-ctx <N>            Maximum context length (default: 4096)\n"
         "  --prefill-chunk <N>      Prefill chunk size (default: 256)\n"
@@ -91,6 +92,8 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "--mtp must be in 0..3\n");
                 return 1;
             }
+        } else if (strcmp(a, "--draft-vocab") == 0) {
+            opts.draft_vocab = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--no-graph") == 0) {
             opts.use_cuda_graph = false;
         } else if (strcmp(a, "--max-ctx") == 0) {

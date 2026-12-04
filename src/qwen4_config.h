@@ -223,6 +223,7 @@ struct Qwen4RuntimeOptions {
     uint32_t max_ctx          = 4096;
     uint32_t prefill_chunk    = 256;
     uint32_t mtp_depth        = 0;     /* 0..3 */
+    uint32_t draft_vocab      = 0;     /* 0 = full vocab; >0 = top-N vocab rows for MTP draft head */
     bool     use_cuda_graph   = true;
     bool     ple_host_mapped  = false;
     bool     greedy           = true;
