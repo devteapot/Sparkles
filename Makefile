@@ -8,7 +8,7 @@ BUILD_DIR := build
 ENGINE    := $(BUILD_DIR)/qwen4_engine
 TEST_BIN  := $(BUILD_DIR)/test_engine_parity
 
-HOST_HEADERS   := src/q4gb10_format.h src/qwen4_config.h src/qwen4_kernels.h src/qwen4_tokenizer.h
+HOST_HEADERS   := src/q4gb10_format.h src/qwen4_config.h src/qwen4_kernels.h src/qwen4_tokenizer.h src/dflash2.h src/suffix_draft.h
 KERNEL_HEADERS := src/q4gb10_format.h src/qwen4_kernels.h src/qwen4_common.cuh
 
 KERNEL_SRCS := \
@@ -19,7 +19,7 @@ KERNEL_SRCS := \
 	src/kernels_prefill_hc.cu
 
 KERNEL_OBJS := $(patsubst src/%.cu,$(BUILD_DIR)/%.o,$(KERNEL_SRCS))
-ENGINE_OBJS := $(BUILD_DIR)/qwen4_engine.o $(KERNEL_OBJS)
+ENGINE_OBJS := $(BUILD_DIR)/qwen4_engine.o $(BUILD_DIR)/dflash2.o $(KERNEL_OBJS)
 
 .PHONY: all clean test
 
@@ -29,6 +29,9 @@ $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
 $(BUILD_DIR)/kernels_%.o: src/kernels_%.cu $(KERNEL_HEADERS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.h src/qwen4_config.h $(KERNEL_HEADERS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/qwen4_engine.o: src/qwen4_engine.cu $(HOST_HEADERS) | $(BUILD_DIR)
