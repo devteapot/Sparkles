@@ -1814,13 +1814,21 @@ __global__ void __launch_bounds__(256) hc_down_act_inject_kernel(
     }
 }
 
+/* Pack float4 -> 4x BF16 in uint2 (8 bytes = half the bandwidth of float4!) */
+__device__ __forceinline__ uint2 pack_bf16x4(const float4& v) {
+    const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(v.x, v.y));
+    const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(v.z, v.w));
+    return make_uint2(*(const uint32_t*)&b0, *(const uint32_t*)&b1);
+}
+
 /* Fused Prefill HC (Optional Residual Combine) + Grouped RMSNorm + Per-Token FP8 Quant + Optional HC Inject!
  * Specialized for Qwen4 E=2048, hc=4 (hc_dim=8192): Grid = Tp, Block = 512 (4 sub-groups of 128 threads).
+ * When XN_BF16=true, stores d_xn in BF16 (33.5 MB vs 67.1 MB = 2x less DRAM write+read!).
  * Eliminates 3x 67 MB DRAM passes over d_xn per HC block (norm + quant + inject in ONE kernel, ZERO spills)! */
-template <bool COMBINE>
+template <bool COMBINE, bool XN_BF16 = false>
 static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_kernel(
     float* __restrict__ R,
-    float* __restrict__ xn,
+    void* __restrict__ xn,
     uint8_t* __restrict__ x_fp8,
     float* __restrict__ x_scales,
     float* __restrict__ inj_buf,
@@ -1851,7 +1859,6 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     float4* R4 = (float4*)(R + ((uint64_t)t * 4u + s) * 2048ull);
     const float4* b4 = COMBINE ? (const float4*)(blk + (uint64_t)t * 2048ull) : nullptr;
     const float4* g4 = (const float4*)(gamma + (uint64_t)s * 2048ull);
-    float4* x4 = (float4*)(xn + ((uint64_t)t * 4u + s) * 2048ull);
 
     float4 v0 = R4[ltid + 0u];
     float4 v1 = R4[ltid + 128u];
@@ -1897,10 +1904,19 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     v2 = make_float4(v2.x * inv * g2.x, v2.y * inv * g2.y, v2.z * inv * g2.z, v2.w * inv * g2.w);
     v3 = make_float4(v3.x * inv * g3.x, v3.y * inv * g3.y, v3.z * inv * g3.z, v3.w * inv * g3.w);
 
-    x4[ltid + 0u]   = v0;
-    x4[ltid + 128u] = v1;
-    x4[ltid + 256u] = v2;
-    x4[ltid + 384u] = v3;
+    if constexpr (XN_BF16) {
+        uint2* x2 = (uint2*)((__nv_bfloat16*)xn + ((uint64_t)t * 4u + s) * 2048ull);
+        x2[ltid + 0u]   = pack_bf16x4(v0);
+        x2[ltid + 128u] = pack_bf16x4(v1);
+        x2[ltid + 256u] = pack_bf16x4(v2);
+        x2[ltid + 384u] = pack_bf16x4(v3);
+    } else {
+        float4* x4 = (float4*)((float*)xn + ((uint64_t)t * 4u + s) * 2048ull);
+        x4[ltid + 0u]   = v0;
+        x4[ltid + 128u] = v1;
+        x4[ltid + 256u] = v2;
+        x4[ltid + 384u] = v3;
+    }
 
     float mx = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
     mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
@@ -1961,14 +1977,186 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
                           ((uint32_t)dev_float_to_e4m3_rn(v3.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v3.w * inv_s) << 24);
 }
 
+/* Fused Prefill MoE FP16 Reduce + HC Combine + Next-Layer Attn-HC Grouped RMSNorm + FP8 Quant + Inject!
+ * Eliminates a full 67 MB d_R read + 38 kernel launches per prefill chunk across layers 1..38!
+ * Grid = Tp, Block = 512 (8.5 KiB SMEM, 0 register spills). */
+template <bool XN_BF16 = true>
+static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject_prefill_kernel(
+    float* __restrict__ R,
+    void* __restrict__ xn,
+    uint8_t* __restrict__ x_fp8,
+    float* __restrict__ x_scales,
+    float* __restrict__ inj_buf,
+    const __half* __restrict__ part_f16,
+    const float* __restrict__ router_w,
+    const float* __restrict__ sh_out,
+    const float* __restrict__ sh_gate_logit,
+    const float* __restrict__ next_gamma,
+    const __nv_bfloat16* __restrict__ next_inj_w,
+    uint32_t NS, uint32_t T, uint32_t Tp, float eps)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= Tp) return;
+    const uint32_t tid = threadIdx.x;
+    uint32_t* xfp8_4 = (uint32_t*)(x_fp8 + (uint64_t)t * 8192ull);
+
+    if (t >= T) {
+        for (uint32_t i = tid; i < 2048u; i += 512u) xfp8_4[i] = 0u;
+        if (tid == 0u) x_scales[t] = 1.0f;
+        return;
+    }
+
+    __shared__ float4 s_moe[512]; /* 8 KiB: reduced MoE output [2048] */
+    __shared__ float  s_ss[4][4];
+    __shared__ float  s_mx[16];
+    __shared__ float  s_inj[4][16];
+
+    /* 1. All 512 threads cooperatively reduce MoE routed + shared outputs ONCE for token t */
+    {
+        float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+        for (uint32_t k = 0; k < NS; ++k) {
+            const float rw = router_w[(uint64_t)t * NS + k];
+            const uint2 p4 = ((const uint2*)part_f16)[((uint64_t)t * NS + k) * 512ull + tid];
+            const float2 a = __half22float2(*(const __half2*)&p4.x);
+            const float2 b = __half22float2(*(const __half2*)&p4.y);
+            m0 = fmaf(rw, a.x, m0); m1 = fmaf(rw, a.y, m1);
+            m2 = fmaf(rw, b.x, m2); m3 = fmaf(rw, b.y, m3);
+        }
+        const float sh_g = dev_sigmoid(sh_gate_logit[t]);
+        const float4 shv = ((const float4*)sh_out)[(uint64_t)t * 512ull + tid];
+        s_moe[tid] = make_float4(fmaf(sh_g, shv.x, m0), fmaf(sh_g, shv.y, m1),
+                                 fmaf(sh_g, shv.z, m2), fmaf(sh_g, shv.w, m3));
+    }
+    __syncthreads();
+
+    /* 2. Combine into R[t, s, :], RMSNorm, write BF16 d_xn, compute next attn_hc inject & x_fp8 */
+    const uint32_t s    = tid >> 7;      /* stream 0..3 */
+    const uint32_t ltid = tid & 127u;    /* 0..127 within stream */
+    const uint32_t sw   = ltid >> 5;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const float w_inj = 2.0f * dev_sigmoid(inj_buf[(uint64_t)t * 4u + s] * 0.25f);
+    float4* R4 = (float4*)(R + ((uint64_t)t * 4u + s) * 2048ull);
+    const float4* g4 = (const float4*)(next_gamma + (uint64_t)s * 2048ull);
+
+    float4 v0 = R4[ltid + 0u];
+    float4 v1 = R4[ltid + 128u];
+    float4 v2 = R4[ltid + 256u];
+    float4 v3 = R4[ltid + 384u];
+    const float4 b0 = s_moe[ltid + 0u];
+    const float4 b1 = s_moe[ltid + 128u];
+    const float4 b2 = s_moe[ltid + 256u];
+    const float4 b3 = s_moe[ltid + 384u];
+
+    v0 = make_float4(fmaf(w_inj, b0.x, v0.x), fmaf(w_inj, b0.y, v0.y), fmaf(w_inj, b0.z, v0.z), fmaf(w_inj, b0.w, v0.w));
+    v1 = make_float4(fmaf(w_inj, b1.x, v1.x), fmaf(w_inj, b1.y, v1.y), fmaf(w_inj, b1.z, v1.z), fmaf(w_inj, b1.w, v1.w));
+    v2 = make_float4(fmaf(w_inj, b2.x, v2.x), fmaf(w_inj, b2.y, v2.y), fmaf(w_inj, b2.z, v2.z), fmaf(w_inj, b2.w, v2.w));
+    v3 = make_float4(fmaf(w_inj, b3.x, v3.x), fmaf(w_inj, b3.y, v3.y), fmaf(w_inj, b3.z, v3.z), fmaf(w_inj, b3.w, v3.w));
+    R4[ltid + 0u]   = v0;
+    R4[ltid + 128u] = v1;
+    R4[ltid + 256u] = v2;
+    R4[ltid + 384u] = v3;
+
+    float ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)));
+    ss = fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, fmaf(v1.w, v1.w, ss))));
+    ss = fmaf(v2.x, v2.x, fmaf(v2.y, v2.y, fmaf(v2.z, v2.z, fmaf(v2.w, v2.w, ss))));
+    ss = fmaf(v3.x, v3.x, fmaf(v3.y, v3.y, fmaf(v3.z, v3.z, fmaf(v3.w, v3.w, ss))));
+    ss = warp_sum(ss);
+    if (lane == 0u) s_ss[s][sw] = ss;
+    __syncthreads();
+
+    const float inv = rsqrtf((s_ss[s][0] + s_ss[s][1] + s_ss[s][2] + s_ss[s][3]) * (1.0f / 2048.0f) + eps);
+    const float4 g0 = g4[ltid + 0u];
+    const float4 g1 = g4[ltid + 128u];
+    const float4 g2 = g4[ltid + 256u];
+    const float4 g3 = g4[ltid + 384u];
+    v0 = make_float4(v0.x * inv * g0.x, v0.y * inv * g0.y, v0.z * inv * g0.z, v0.w * inv * g0.w);
+    v1 = make_float4(v1.x * inv * g1.x, v1.y * inv * g1.y, v1.z * inv * g1.z, v1.w * inv * g1.w);
+    v2 = make_float4(v2.x * inv * g2.x, v2.y * inv * g2.y, v2.z * inv * g2.z, v2.w * inv * g2.w);
+    v3 = make_float4(v3.x * inv * g3.x, v3.y * inv * g3.y, v3.z * inv * g3.z, v3.w * inv * g3.w);
+
+    if constexpr (XN_BF16) {
+        uint2* x2 = (uint2*)((__nv_bfloat16*)xn + ((uint64_t)t * 4u + s) * 2048ull);
+        x2[ltid + 0u]   = pack_bf16x4(v0);
+        x2[ltid + 128u] = pack_bf16x4(v1);
+        x2[ltid + 256u] = pack_bf16x4(v2);
+        x2[ltid + 384u] = pack_bf16x4(v3);
+    } else {
+        float4* x4 = (float4*)((float*)xn + ((uint64_t)t * 4u + s) * 2048ull);
+        x4[ltid + 0u]   = v0;
+        x4[ltid + 128u] = v1;
+        x4[ltid + 256u] = v2;
+        x4[ltid + 384u] = v3;
+    }
+
+    float mx = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v2.z), fabsf(v2.w))));
+    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w))));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    if (lane == 0u) s_mx[warp] = mx;
+
+    if (next_inj_w && inj_buf) {
+        const uint32_t k4_base = s * 512u + ltid;
+        #pragma unroll
+        for (uint32_t r = 0; r < 4u; ++r) {
+            const uint2* wr = (const uint2*)(next_inj_w + (uint64_t)r * 8192ull);
+            const uint2 w0 = wr[k4_base + 0u];
+            const uint2 w1 = wr[k4_base + 128u];
+            const uint2 w2 = wr[k4_base + 256u];
+            const uint2 w3 = wr[k4_base + 384u];
+            float d = fmaf(bf16x2_lo_f32(w0.x), v0.x, fmaf(bf16x2_hi_f32(w0.x), v0.y,
+                      fmaf(bf16x2_lo_f32(w0.y), v0.z, bf16x2_hi_f32(w0.y) * v0.w)));
+            d = fmaf(bf16x2_lo_f32(w1.x), v1.x, fmaf(bf16x2_hi_f32(w1.x), v1.y,
+                fmaf(bf16x2_lo_f32(w1.y), v1.z, fmaf(bf16x2_hi_f32(w1.y), v1.w, d))));
+            d = fmaf(bf16x2_lo_f32(w2.x), v2.x, fmaf(bf16x2_hi_f32(w2.x), v2.y,
+                fmaf(bf16x2_lo_f32(w2.y), v2.z, fmaf(bf16x2_hi_f32(w2.y), v2.w, d))));
+            d = fmaf(bf16x2_lo_f32(w3.x), v3.x, fmaf(bf16x2_hi_f32(w3.x), v3.y,
+                fmaf(bf16x2_lo_f32(w3.y), v3.z, fmaf(bf16x2_hi_f32(w3.y), v3.w, d))));
+            d = warp_sum(d);
+            if (lane == 0u) s_inj[r][warp] = d;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float bmx = s_mx[0];
+        #pragma unroll
+        for (uint32_t w = 1; w < 16u; ++w) bmx = fmaxf(bmx, s_mx[w]);
+        const float sc = bmx * (1.0f / 448.0f);
+        s_mx[0] = (sc > 1e-30f) ? sc : 1.0f;
+        x_scales[t] = s_mx[0];
+    }
+    if (next_inj_w && inj_buf && tid < 4u) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0; w < 16u; ++w) sum += s_inj[tid][w];
+        inj_buf[(uint64_t)t * 4u + tid] = sum;
+    }
+    __syncthreads();
+
+    const float inv_s = 1.0f / s_mx[0];
+    const uint32_t base4 = s * 512u + ltid;
+    xfp8_4[base4 + 0u]   = (uint32_t)dev_float_to_e4m3_rn(v0.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(v0.y * inv_s) << 8) |
+                          ((uint32_t)dev_float_to_e4m3_rn(v0.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v0.w * inv_s) << 24);
+    xfp8_4[base4 + 128u] = (uint32_t)dev_float_to_e4m3_rn(v1.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(v1.y * inv_s) << 8) |
+                          ((uint32_t)dev_float_to_e4m3_rn(v1.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v1.w * inv_s) << 24);
+    xfp8_4[base4 + 256u] = (uint32_t)dev_float_to_e4m3_rn(v2.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(v2.y * inv_s) << 8) |
+                          ((uint32_t)dev_float_to_e4m3_rn(v2.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v2.w * inv_s) << 24);
+    xfp8_4[base4 + 384u] = (uint32_t)dev_float_to_e4m3_rn(v3.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(v3.y * inv_s) << 8) |
+                          ((uint32_t)dev_float_to_e4m3_rn(v3.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v3.w * inv_s) << 24);
+}
+
 /* Fused HC Up cuBLASLt Scale Epilogue + hc_mix_rows (NEVER writes or reads 67 MB d_up!) */
-template <bool OUT_IS_BF16>
+template <bool OUT_IS_BF16, bool XN_BF16 = false>
 static __global__ void hc_up_scale_mix_kernel(
     float* __restrict__ mixed,
     const void* __restrict__ up_raw,
     const float* __restrict__ w_scales,
     const float* __restrict__ x_scales,
-    const float* __restrict__ xn,
+    const void* __restrict__ xn,
     uint32_t E, uint32_t hc)
 {
     const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1990,7 +2178,13 @@ static __global__ void hc_up_scale_mix_kernel(
             raw = ((const float4*)up_raw)[off4];
         }
         const float4 ws = ((const float4*)w_scales)[col4];
-        const float4 x  = ((const float4*)xn)[off4];
+        float4 x;
+        if constexpr (XN_BF16) {
+            const uint2 xb = ((const uint2*)xn)[off4];
+            x = make_float4(bf16x2_lo_f32(xb.x), bf16x2_hi_f32(xb.x), bf16x2_lo_f32(xb.y), bf16x2_hi_f32(xb.y));
+        } else {
+            x = ((const float4*)xn)[off4];
+        }
         a0 = fmaf(dev_sigmoid(raw.x * ws.x * xs), x.x, a0);
         a1 = fmaf(dev_sigmoid(raw.y * ws.y * xs), x.y, a1);
         a2 = fmaf(dev_sigmoid(raw.z * ws.z * xs), x.z, a2);
@@ -3262,6 +3456,26 @@ static __global__ void qsa_idx_score_batch_kernel(
         sc += fmaxf(warp_sum(dot), 0.0f);
     }
     if (lane == 0u) scores[(uint64_t)t * N_max + b] = sc;
+}
+
+/* ReLU + head-sum epilogue after cuBLAS FP16 TC indexer GEMM [strip_T * Hi, max_blocks] */
+static __global__ void qsa_idx_relu_sum_f16_kernel(
+    float* __restrict__ scores,
+    const __half* __restrict__ raw_f16,
+    uint32_t score_stride, uint32_t max_blocks, uint32_t Hi,
+    uint32_t pos_strip0, uint32_t strip_T, uint32_t ratio, uint32_t k_blocks)
+{
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= strip_T || b >= max_blocks) return;
+    const uint32_t n_blocks = (pos_strip0 + t + 1u) / ratio;
+    if (n_blocks <= k_blocks || b >= n_blocks) return;
+    const uint64_t t_base = (uint64_t)t * Hi * max_blocks + b;
+    float sc = 0.0f;
+    for (uint32_t h = 0; h < Hi; ++h) {
+        sc += fmaxf(__half2float(raw_f16[t_base + (uint64_t)h * max_blocks]), 0.0f);
+    }
+    scores[(uint64_t)t * score_stride + b] = sc;
 }
 
 /* Exact 4-pass 8-bit radix top-K block selection + expansion + tail append (1 block of 256 threads per token) */

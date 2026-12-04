@@ -117,6 +117,7 @@ struct Qwen4Engine {
     uint32_t T_cap               = 0;
     uint32_t Tp_cap              = 0;
     uint32_t n_block_cap         = 0;
+    uint32_t idx_scores_T        = 0;
     uint32_t sel_stride          = 0;
     uint32_t prefill_w_tile_rows = 0;
     uint32_t max_linear_K        = 0;
@@ -755,10 +756,28 @@ static bool linear_forward(
  * Per-Block Forward Helpers (Used by Both Eager and CUDA-Graph Decode)
  * ============================================================================ */
 
+static inline bool can_fuse_hc_prefill_bf16(
+    const Qwen4Engine* eng, const Qwen4HCWeights& hc_w, uint32_t T, bool want_inject)
+{
+    const uint32_t E = eng->cfg.hidden_size;
+    const uint32_t hc = eng->cfg.hc_count;
+    const uint32_t hc_dim = eng->cfg.hc_dim();
+    const uint32_t rank = eng->cfg.hc_lowrank;
+    const uint32_t Tp = (uint32_t)q4gb10_align_up(T, 16ull);
+    return (T >= 32u) && (Tp <= eng->Tp_cap) &&
+           (E == 2048u) && (hc == 4u) &&
+           (eng->cublas_lt && eng->opts.prefill_mode != 2u) &&
+           (hc_w.down.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.down.diag_scale) &&
+           (hc_w.up.dtype   == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale) &&
+           ((rank & 15u) == 0u) && (rank <= eng->max_linear_K) &&
+           ((hc_dim & 15u) == 0u) && (hc_dim <= eng->max_linear_K) &&
+           (!want_inject || (hc_w.inject.data != nullptr && hc_w.inject.dtype == Q4GB10_DTYPE_BF16 && !hc_w.inject.diag_scale));
+}
+
 static bool run_hc_mix(
     Qwen4Engine* eng, const Qwen4HCWeights& hc_w,
     const float* R_in, uint32_t T, bool compute_inject, bool norm_already_done,
-    bool x_fp8_and_inj_ready = false)
+    bool x_fp8_and_inj_ready = false, bool xn_is_bf16 = false)
 {
     const uint32_t E = eng->cfg.hidden_size;
     const uint32_t hc = eng->cfg.hc_count;
@@ -778,9 +797,17 @@ static bool run_hc_mix(
     if (can_fuse_prefill_norm) {
         const __nv_bfloat16* inj_w = want_inject ? (const __nv_bfloat16*)hc_w.inject.data : nullptr;
         float* inj_o = want_inject ? eng->d_inj : nullptr;
-        hc_norm_quant_inject_prefill_kernel<false><<<Tp, 512, 0, eng->stream>>>(
-            const_cast<float*>(R_in), eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, inj_o,
-            nullptr, hc_w.hc_norm, inj_w, T, Tp, eng->cfg.rms_norm_eps);
+        const bool store_bf16 = can_fuse_hc_prefill_bf16(eng, hc_w, T, want_inject);
+        if (store_bf16) {
+            hc_norm_quant_inject_prefill_kernel<false, true><<<Tp, 512, 0, eng->stream>>>(
+                const_cast<float*>(R_in), eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, inj_o,
+                nullptr, hc_w.hc_norm, inj_w, T, Tp, eng->cfg.rms_norm_eps);
+            xn_is_bf16 = true;
+        } else {
+            hc_norm_quant_inject_prefill_kernel<false, false><<<Tp, 512, 0, eng->stream>>>(
+                const_cast<float*>(R_in), eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, inj_o,
+                nullptr, hc_w.hc_norm, inj_w, T, Tp, eng->cfg.rms_norm_eps);
+        }
         CUDA_CHECK(cudaGetLastError());
         x_fp8_and_inj_ready = true;
     } else if (!norm_already_done) {
@@ -835,11 +862,21 @@ static bool run_hc_mix(
         if (run_cublaslt_fp8_matmul_raw(eng, (const uint8_t*)hc_w.up.data, eng->d_x_fp8, hc_dim, Tp, rank, &out_bf16)) {
             const uint32_t E4 = E >> 2;
             if (out_bf16) {
-                hc_up_scale_mix_kernel<true><<<dim3((E4 + 255u) / 256u, T), 256, 0, eng->stream>>>(
-                    eng->d_mixed, eng->d_lt_raw_f32, hc_w.up.scales, eng->d_lt_x_scale, eng->d_xn, E, hc);
+                if (xn_is_bf16) {
+                    hc_up_scale_mix_kernel<true, true><<<dim3((E4 + 255u) / 256u, T), 256, 0, eng->stream>>>(
+                        eng->d_mixed, eng->d_lt_raw_f32, hc_w.up.scales, eng->d_lt_x_scale, eng->d_xn, E, hc);
+                } else {
+                    hc_up_scale_mix_kernel<true, false><<<dim3((E4 + 255u) / 256u, T), 256, 0, eng->stream>>>(
+                        eng->d_mixed, eng->d_lt_raw_f32, hc_w.up.scales, eng->d_lt_x_scale, eng->d_xn, E, hc);
+                }
             } else {
-                hc_up_scale_mix_kernel<false><<<dim3((E4 + 255u) / 256u, T), 256, 0, eng->stream>>>(
-                    eng->d_mixed, eng->d_lt_raw_f32, hc_w.up.scales, eng->d_lt_x_scale, eng->d_xn, E, hc);
+                if (xn_is_bf16) {
+                    hc_up_scale_mix_kernel<false, true><<<dim3((E4 + 255u) / 256u, T), 256, 0, eng->stream>>>(
+                        eng->d_mixed, eng->d_lt_raw_f32, hc_w.up.scales, eng->d_lt_x_scale, eng->d_xn, E, hc);
+                } else {
+                    hc_up_scale_mix_kernel<false, false><<<dim3((E4 + 255u) / 256u, T), 256, 0, eng->stream>>>(
+                        eng->d_mixed, eng->d_lt_raw_f32, hc_w.up.scales, eng->d_lt_x_scale, eng->d_xn, E, hc);
+                }
             }
             CUDA_CHECK(cudaGetLastError());
             up_mix_done = true;
@@ -1151,15 +1188,51 @@ static bool run_qsa_block(
     } else {
         const uint32_t max_blocks = (pos0 + T) / ratio;
         if (max_blocks > k_blocks) {
-            qsa_idx_score_batch_kernel<<<dim3((max_blocks + 3u) / 4u, T), 128, 0, eng->stream>>>(
-                eng->d_idx_scores, eng->d_iqn, block_key, eng->n_block_cap,
-                Hi, Di, pos0, ratio, k_blocks);
+            const uint64_t lt_raw_bytes = (uint64_t)eng->Tp_cap * eng->max_linear_K * sizeof(float);
+            const uint64_t per_tok_f16_bytes = (uint64_t)Hi * max_blocks * sizeof(__half);
+            const uint32_t gemm_strip_cap = (per_tok_f16_bytes > 0u) ? (uint32_t)(lt_raw_bytes / per_tok_f16_bytes) : 0u;
+            const bool use_tc_idx = (T >= 16u && gemm_strip_cap >= 8u && (Hi * Di) <= eng->max_linear_K);
+            const uint32_t max_strip = use_tc_idx ? std::min(eng->idx_scores_T, gemm_strip_cap) : eng->idx_scores_T;
+            for (uint32_t t0 = 0; t0 < T; t0 += max_strip) {
+                const uint32_t st_T = std::min(max_strip, T - t0);
+                if (use_tc_idx) {
+                    const uint64_t iq_n = (uint64_t)st_T * Hi * Di;
+                    __half* iq_f16 = (__half*)eng->d_x_bf16;
+                    f32_to_f16_clamped_kernel<<<(iq_n + 255ull) / 256ull, 256, 0, eng->stream>>>(
+                        iq_f16, eng->d_iqn + (uint64_t)t0 * Hi * Di, iq_n);
+                    CUDA_CHECK(cudaGetLastError());
+                    const float alpha = 1.0f, beta = 0.0f;
+                    CUBLAS_CHECK(cublasGemmEx(
+                        eng->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                        (int)max_blocks, (int)(st_T * Hi), (int)Di,
+                        &alpha,
+                        block_key, CUDA_R_16F, (int)Di,
+                        iq_f16,    CUDA_R_16F, (int)Di,
+                        &beta,
+                        (__half*)eng->d_lt_raw_f32, CUDA_R_16F, (int)max_blocks,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                    qsa_idx_relu_sum_f16_kernel<<<dim3((max_blocks + 255u) / 256u, st_T), 256, 0, eng->stream>>>(
+                        eng->d_idx_scores, (const __half*)eng->d_lt_raw_f32,
+                        eng->n_block_cap, max_blocks, Hi, pos0 + t0, st_T, ratio, k_blocks);
+                    CUDA_CHECK(cudaGetLastError());
+                } else {
+                    qsa_idx_score_batch_kernel<<<dim3((max_blocks + 3u) / 4u, st_T), 128, 0, eng->stream>>>(
+                        eng->d_idx_scores, eng->d_iqn + (uint64_t)t0 * Hi * Di, block_key, eng->n_block_cap,
+                        Hi, Di, pos0 + t0, ratio, k_blocks);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+                qsa_idx_select_expand_kernel<<<st_T, 256, 0, eng->stream>>>(
+                    eng->d_sel_tokens + (uint64_t)t0 * eng->sel_stride,
+                    eng->d_n_sel + t0, eng->d_is_sparse + t0,
+                    eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0 + t0, nullptr, eng->sel_stride);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        } else {
+            qsa_idx_select_expand_kernel<<<T, 256, 0, eng->stream>>>(
+                eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
+                eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0, nullptr, eng->sel_stride);
             CUDA_CHECK(cudaGetLastError());
         }
-        qsa_idx_select_expand_kernel<<<T, 256, 0, eng->stream>>>(
-            eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
-            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0, nullptr, eng->sel_stride);
-        CUDA_CHECK(cudaGetLastError());
     }
 
     /* Attention (split-K for low T <= 4, GQA-8 FP16 TC FlashAttention for prefill T > 4 & D=256) */
@@ -1251,8 +1324,10 @@ static bool launch_moe_down_fused(
 }
 
 static bool run_moe_block(
-    Qwen4Engine* eng, float* R_buf, const Qwen4MoEWeights& moe, uint32_t T)
+    Qwen4Engine* eng, float* R_buf, const Qwen4MoEWeights& moe, uint32_t T,
+    const Qwen4HCWeights* next_attn_hc = nullptr, bool* out_next_hc_fused = nullptr)
 {
+    if (out_next_hc_fused) *out_next_hc_fused = false;
     const uint32_t E  = eng->cfg.hidden_size;
     const uint32_t NE = eng->cfg.num_experts;
     const uint32_t NS = eng->cfg.num_experts_per_tok;
@@ -1594,8 +1669,18 @@ static bool run_moe_block(
     if (!linear_forward(eng, eng->d_sh_out, moe.shared_down, eng->d_sh_mid, T, E, FF)) return false;
 
     if (use_tc_moe) {
-        moe_reduce_hc_f16_kernel<<<dim3(((E >> 2) + 255u) / 256u, T), 256, 0, eng->stream>>>(
-            R_buf, (__half*)eng->d_part, eng->d_weights, eng->d_sh_out, eng->d_sh_gate_logit, eng->d_inj, NS, E, hc);
+        if (next_attn_hc != nullptr && can_fuse_hc_prefill_bf16(eng, *next_attn_hc, T, true)) {
+            const uint32_t Tp_hc = (uint32_t)q4gb10_align_up(T, 16ull);
+            moe_reduce_hc_norm_quant_inject_prefill_kernel<true><<<Tp_hc, 512, 0, eng->stream>>>(
+                R_buf, eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, eng->d_inj,
+                (__half*)eng->d_part, eng->d_weights, eng->d_sh_out, eng->d_sh_gate_logit,
+                next_attn_hc->hc_norm, (const __nv_bfloat16*)next_attn_hc->inject.data,
+                NS, T, Tp_hc, eng->cfg.rms_norm_eps);
+            if (out_next_hc_fused) *out_next_hc_fused = true;
+        } else {
+            moe_reduce_hc_f16_kernel<<<dim3(((E >> 2) + 255u) / 256u, T), 256, 0, eng->stream>>>(
+                R_buf, (__half*)eng->d_part, eng->d_weights, eng->d_sh_out, eng->d_sh_gate_logit, eng->d_inj, NS, E, hc);
+        }
     } else {
         moe_reduce_hc_kernel<<<dim3((E + 255u) / 256u, T), 256, 0, eng->stream>>>(
             R_buf, eng->d_part, eng->d_weights, eng->d_sh_out, eng->d_sh_gate_logit, eng->d_inj, NS, E, hc);
@@ -1768,6 +1853,7 @@ static bool enqueue_trunk_forward(
     CUDA_CHECK(cudaGetLastError());
     if (do_probes) maybe_dump_probe(eng, "embed_tokens", eng->d_R, pos0, T, hc_dim, E);
 
+    bool next_attn_hc_fused = false;
     for (uint32_t il = 0; il < eng->cfg.num_layers; ++il) {
         const Qwen4LayerWeights& lw = eng->layers[il];
 
@@ -1786,10 +1872,12 @@ static bool enqueue_trunk_forward(
                 maybe_dump_probe(eng, "layer_1_ple_delta", eng->d_R, pos0, T, hc_dim, hc_dim, d_r_before);
                 cudaFree(d_r_before);
             }
+            next_attn_hc_fused = false;
         }
 
-        /* Attention HC mix */
-        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T, true, false)) return false;
+        /* Attention HC mix (already norm+quant+inject fused from prev layer's MoE reduce when next_attn_hc_fused!) */
+        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T, true, next_attn_hc_fused, next_attn_hc_fused, next_attn_hc_fused)) return false;
+        next_attn_hc_fused = false;
 
         /* GDN or QSA */
         if (lw.is_full_attn) {
@@ -1809,12 +1897,20 @@ static bool enqueue_trunk_forward(
             (lw.mlp_hc.down.dtype == Q4GB10_DTYPE_FP8_ROW && !lw.mlp_hc.down.diag_scale) &&
             (lw.mlp_hc.inject.data != nullptr && lw.mlp_hc.inject.dtype == Q4GB10_DTYPE_BF16 && !lw.mlp_hc.inject.diag_scale);
         if (fuse_mlp_hc) {
-            hc_norm_quant_inject_prefill_kernel<true><<<Tp_hc, 512, 0, eng->stream>>>(
-                eng->d_R, eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, eng->d_inj,
-                eng->d_blk, lw.mlp_hc.hc_norm, (const __nv_bfloat16*)lw.mlp_hc.inject.data,
-                T, Tp_hc, eng->cfg.rms_norm_eps);
+            const bool store_bf16 = can_fuse_hc_prefill_bf16(eng, lw.mlp_hc, T, true);
+            if (store_bf16) {
+                hc_norm_quant_inject_prefill_kernel<true, true><<<Tp_hc, 512, 0, eng->stream>>>(
+                    eng->d_R, eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, eng->d_inj,
+                    eng->d_blk, lw.mlp_hc.hc_norm, (const __nv_bfloat16*)lw.mlp_hc.inject.data,
+                    T, Tp_hc, eng->cfg.rms_norm_eps);
+            } else {
+                hc_norm_quant_inject_prefill_kernel<true, false><<<Tp_hc, 512, 0, eng->stream>>>(
+                    eng->d_R, eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, eng->d_inj,
+                    eng->d_blk, lw.mlp_hc.hc_norm, (const __nv_bfloat16*)lw.mlp_hc.inject.data,
+                    T, Tp_hc, eng->cfg.rms_norm_eps);
+            }
             CUDA_CHECK(cudaGetLastError());
-            if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true, true)) return false;
+            if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true, true, store_bf16)) return false;
         } else {
             hc_combine_and_norm_kernel<<<dim3(hc, T), 256, 0, eng->stream>>>(
                 eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
@@ -1822,11 +1918,15 @@ static bool enqueue_trunk_forward(
             CUDA_CHECK(cudaGetLastError());
 
             /* MLP HC mix (norm already fused above!) */
-            if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true, false)) return false;
+            if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true, false, false)) return false;
         }
 
-        /* MoE (fuses MLP HC residual combine into R) */
-        if (!run_moe_block(eng, eng->d_R, lw.moe, T)) return false;
+        /* MoE (fuses MLP HC residual combine into R + next layer's Attn HC norm/quant/inject when eligible!) */
+        const Qwen4HCWeights* next_hc =
+            (!do_probes && (il + 1u) < eng->cfg.num_layers &&
+             !(eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr))
+            ? &eng->layers[il + 1u].attn_hc : nullptr;
+        if (!run_moe_block(eng, eng->d_R, lw.moe, T, next_hc, &next_attn_hc_fused)) return false;
 
         if (do_probes) {
             if (il == 0u)  maybe_dump_probe(eng, "layer_0_post_gdn", eng->d_R, pos0, T, hc_dim, hc_dim);
@@ -2155,7 +2255,12 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     if (!dev_alloc(eng, &eng->d_iqn,        T * c.iq_dim(), true)) return false;
     if (!dev_alloc(eng, &eng->d_attn_o,     T * c.q_dim(), true)) return false;
     if (!dev_alloc(eng, &eng->d_attn_part,  4ull * c.num_attn_heads * ATTN_DECODE_SPLITS * (c.head_dim + 2u), true)) return false;
-    if (!dev_alloc(eng, &eng->d_idx_scores, T * eng->n_block_cap, true)) return false;
+    {
+        const uint64_t idx_score_budget = 64ull << 20; /* 64 MB cap even at 1M ctx */
+        const uint32_t max_score_T = (uint32_t)std::max<uint64_t>(4ull, idx_score_budget / ((uint64_t)eng->n_block_cap * sizeof(float)));
+        eng->idx_scores_T = std::min(eng->T_cap, max_score_T);
+    }
+    if (!dev_alloc(eng, &eng->d_idx_scores, (uint64_t)eng->idx_scores_T * eng->n_block_cap, true)) return false;
     if (!dev_alloc(eng, &eng->d_sel_tokens, T * eng->sel_stride, true)) return false;
     if (!dev_alloc(eng, &eng->d_n_sel,      T, true)) return false;
     if (!dev_alloc(eng, &eng->d_is_sparse,  T, true)) return false;

@@ -54,6 +54,7 @@ int main(int argc, char** argv) {
     uint32_t max_tokens = 64;
     bool dump_all_logits = false;
     bool bench = false;
+    bool prefill_chunk_explicit = false;
 
     Qwen4RuntimeOptions opts;
 
@@ -104,6 +105,7 @@ int main(int argc, char** argv) {
             opts.max_ctx = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--prefill-chunk") == 0) {
             opts.prefill_chunk = (uint32_t)strtoul(need(a), nullptr, 10);
+            prefill_chunk_explicit = true;
         } else if (strcmp(a, "--prefill-mode") == 0) {
             opts.prefill_mode = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--eval-positions") == 0) {
@@ -179,6 +181,13 @@ int main(int argc, char** argv) {
 
     if (prompt_tokens.size() + max_tokens > opts.max_ctx) {
         opts.max_ctx = (uint32_t)(prompt_tokens.size() + max_tokens + 64u);
+    }
+    if (!prefill_chunk_explicit) {
+        if (prompt_tokens.size() >= 3072u) {
+            opts.prefill_chunk = (opts.max_ctx > 131072u) ? 2048u : 4096u;
+        } else if (prompt_tokens.size() > 1024u) {
+            opts.prefill_chunk = 2048u;
+        }
     }
 
     double load_s = 0.0;
