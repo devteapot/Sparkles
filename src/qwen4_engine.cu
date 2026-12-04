@@ -30,6 +30,11 @@
 #include <fstream>
 #include <sstream>
 #include <random>
+#include <thread>
+#include <atomic>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 
 using namespace qwen4;
 
@@ -1322,6 +1327,179 @@ static bool parse_safetensors_tensor_offsets(
     return off1 > off0;
 }
 
+/* ============================================================================
+ * Fast Multi-Threaded Pinned-Ring Async File -> Device Loader
+ * ============================================================================ */
+
+struct AsyncCopyJob {
+    int      fd;
+    uint64_t file_off;
+    uint64_t nbytes;
+    void*    dst_dev;
+    void*    dst_host;
+};
+
+static bool pread_exact(int fd, void* buf, size_t nbytes, uint64_t off) {
+    uint8_t* p = (uint8_t*)buf;
+    size_t done = 0;
+    while (done < nbytes) {
+        ssize_t r = pread(fd, p + done, nbytes - done, (off_t)(off + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += (size_t)r;
+    }
+    return true;
+}
+
+static void enqueue_copy_chunks(std::vector<AsyncCopyJob>& jobs,
+                                int fd, uint64_t file_off, uint64_t nbytes,
+                                void* dst_dev, void* dst_host,
+                                uint64_t chunk_bytes = (4ull << 20))
+{
+    uint64_t off = 0;
+    while (off < nbytes) {
+        const uint64_t n = std::min<uint64_t>(nbytes - off, chunk_bytes);
+        AsyncCopyJob j{};
+        j.fd       = fd;
+        j.file_off = file_off + off;
+        j.nbytes   = n;
+        j.dst_dev  = dst_dev  ? ((uint8_t*)dst_dev  + off) : nullptr;
+        j.dst_host = dst_host ? ((uint8_t*)dst_host + off) : nullptr;
+        jobs.push_back(j);
+        off += n;
+    }
+}
+
+static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
+    if (jobs.empty()) return true;
+
+    /* Sort by (fd, file_off) for sequential NVMe access */
+    std::sort(jobs.begin(), jobs.end(), [](const AsyncCopyJob& a, const AsyncCopyJob& b) {
+        if (a.fd != b.fd) return a.fd < b.fd;
+        return a.file_off < b.file_off;
+    });
+
+    uint64_t max_job_bytes = 0;
+    bool need_dev_staging = false;
+    for (const auto& j : jobs) {
+        if (j.nbytes > max_job_bytes) max_job_bytes = j.nbytes;
+        if (j.dst_dev != nullptr) need_dev_staging = true;
+    }
+
+    int dev_id = 0;
+    CUDA_CHECK(cudaGetDevice(&dev_id));
+
+    constexpr size_t MAX_WORKERS = 16;
+    const size_t n_workers = std::min<size_t>(MAX_WORKERS, jobs.size());
+    const size_t slab_bytes = (size_t)q4gb10_align_up(std::max<uint64_t>(max_job_bytes, 4096ull), 4096ull);
+
+    uint8_t* pinned_pool = nullptr;
+    std::vector<cudaStream_t> streams(n_workers, nullptr);
+    std::vector<cudaEvent_t>  events(n_workers * 2, nullptr);
+
+    auto cleanup = [&]() {
+        for (size_t i = 0; i < events.size(); ++i) {
+            if (events[i]) cudaEventDestroy(events[i]);
+        }
+        for (size_t i = 0; i < streams.size(); ++i) {
+            if (streams[i]) cudaStreamDestroy(streams[i]);
+        }
+        if (pinned_pool) cudaFreeHost(pinned_pool);
+    };
+
+    if (need_dev_staging) {
+        cudaError_t err = cudaHostAlloc(&pinned_pool, n_workers * 2u * slab_bytes, cudaHostAllocDefault);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "execute_async_copy_jobs: cudaHostAlloc(%zu) failed: %s\n",
+                    n_workers * 2u * slab_bytes, cudaGetErrorString(err));
+            return false;
+        }
+        for (size_t w = 0; w < n_workers; ++w) {
+            if (cudaStreamCreateWithFlags(&streams[w], cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&events[2 * w + 0], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&events[2 * w + 1], cudaEventDisableTiming) != cudaSuccess) {
+                cleanup();
+                return false;
+            }
+        }
+    }
+
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool> failed{false};
+
+    auto worker_fn = [&](size_t w) {
+        if (need_dev_staging) {
+            if (cudaSetDevice(dev_id) != cudaSuccess) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+        bool in_flight[2] = {false, false};
+        uint32_t parity = 0;
+        while (!failed.load(std::memory_order_relaxed)) {
+            const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= jobs.size()) break;
+            const AsyncCopyJob& j = jobs[idx];
+            if (j.dst_host != nullptr) {
+                if (!pread_exact(j.fd, j.dst_host, (size_t)j.nbytes, j.file_off)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            } else if (j.dst_dev != nullptr) {
+                if (in_flight[parity]) {
+                    if (cudaEventSynchronize(events[2 * w + parity]) != cudaSuccess) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    in_flight[parity] = false;
+                }
+                uint8_t* slab = pinned_pool + (2 * w + parity) * slab_bytes;
+                if (!pread_exact(j.fd, slab, (size_t)j.nbytes, j.file_off)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                if (cudaMemcpyAsync(j.dst_dev, slab, (size_t)j.nbytes,
+                                    cudaMemcpyHostToDevice, streams[w]) != cudaSuccess ||
+                    cudaEventRecord(events[2 * w + parity], streams[w]) != cudaSuccess) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                in_flight[parity] = true;
+                parity ^= 1u;
+            }
+        }
+        if (need_dev_staging) {
+            for (int p = 0; p < 2; ++p) {
+                if (in_flight[p]) {
+                    if (cudaEventSynchronize(events[2 * w + p]) != cudaSuccess) {
+                        failed.store(true, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) {
+        threads.emplace_back(worker_fn, w);
+    }
+    for (auto& th : threads) th.join();
+
+    if (need_dev_staging) {
+        for (size_t w = 0; w < n_workers; ++w) {
+            if (streams[w] && cudaStreamSynchronize(streams[w]) != cudaSuccess) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+    cleanup();
+    return !failed.load(std::memory_order_relaxed);
+}
+
 static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
     if (!ple_dir || !ple_dir[0]) {
         fprintf(stderr, "qwen4_engine: model requires external PLE (--ple-dir <hf_dir>)\n");
@@ -1424,39 +1602,41 @@ static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
         eng->ple.ngram_table = dptr;
     }
 
-    /* Group reads by safetensors file and stream in 64 MiB chunks */
-    constexpr size_t CHUNK_BYTES = 64ull << 20;
-    std::vector<uint8_t> stage(CHUNK_BYTES);
-    std::unordered_map<std::string, std::vector<const ShardInfo*>> by_file;
-    for (const auto& si : shards) by_file[si.filename].push_back(&si);
+    /* Open all unique safetensors shard files and stream in parallel via pinned-ring async H2D */
+    std::unordered_map<std::string, int> file_fds;
+    std::vector<AsyncCopyJob> jobs;
+    jobs.reserve(shards.size() * 80);
 
-    for (const auto& kv : by_file) {
-        std::string fpath = std::string(ple_dir) + "/" + kv.first;
-        FILE* fp = fopen(fpath.c_str(), "rb");
-        if (!fp) {
-            fprintf(stderr, "qwen4_engine: cannot reopen %s\n", fpath.c_str());
-            return false;
-        }
-        for (const ShardInfo* si : kv.second) {
-            if (fseeko(fp, (off_t)si->file_data_off, SEEK_SET) != 0) { fclose(fp); return false; }
-            uint64_t rem = si->nbytes;
-            uint64_t off = 0;
-            while (rem > 0) {
-                const size_t n = (size_t)std::min<uint64_t>(rem, CHUNK_BYTES);
-                if (fread(stage.data(), 1, n, fp) != n) { fclose(fp); return false; }
-                if (eng->opts.ple_host_mapped) {
-                    memcpy((uint8_t*)eng->ple.ngram_host_ptr + si->dst_byte_off + off, stage.data(), n);
-                } else {
-                    CUDA_CHECK(cudaMemcpy((uint8_t*)eng->ple.ngram_table + si->dst_byte_off + off,
-                                          stage.data(), n, cudaMemcpyHostToDevice));
-                }
-                rem -= n;
-                off += n;
+    bool ok = true;
+    for (const auto& si : shards) {
+        auto it = file_fds.find(si.filename);
+        int fd = -1;
+        if (it == file_fds.end()) {
+            std::string fpath = std::string(ple_dir) + "/" + si.filename;
+            fd = open(fpath.c_str(), O_RDONLY);
+            if (fd < 0) {
+                fprintf(stderr, "qwen4_engine: cannot open %s\n", fpath.c_str());
+                ok = false;
+                break;
             }
+            posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+            file_fds[si.filename] = fd;
+        } else {
+            fd = it->second;
         }
-        fclose(fp);
+        void* dst_dev  = eng->opts.ple_host_mapped ? nullptr : ((uint8_t*)eng->ple.ngram_table + si.dst_byte_off);
+        void* dst_host = eng->opts.ple_host_mapped ? ((uint8_t*)eng->ple.ngram_host_ptr + si.dst_byte_off) : nullptr;
+        enqueue_copy_chunks(jobs, fd, si.file_data_off, si.nbytes, dst_dev, dst_host);
     }
-    return true;
+
+    if (ok) {
+        ok = execute_async_copy_jobs(jobs);
+    }
+    for (const auto& kv : file_fds) {
+        posix_fadvise(kv.second, 0, 0, POSIX_FADV_DONTNEED);
+        close(kv.second);
+    }
+    return ok;
 }
 
 /* ============================================================================
@@ -1468,24 +1648,9 @@ static bool ends_with(const std::string& s, const char* suf) {
     return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
 }
 
-static bool read_file_span_to_dev(FILE* fp, uint64_t offset, uint64_t length, void* dst, std::vector<uint8_t>& stage) {
-    if (length == 0) return true;
-    if (fseeko(fp, (off_t)offset, SEEK_SET) != 0) return false;
-    uint64_t rem = length;
-    uint64_t off = 0;
-    while (rem > 0) {
-        const size_t n = (size_t)std::min<uint64_t>(rem, stage.size());
-        if (fread(stage.data(), 1, n, fp) != n) return false;
-        CUDA_CHECK(cudaMemcpy((uint8_t*)dst + off, stage.data(), n, cudaMemcpyHostToDevice));
-        rem -= n;
-        off += n;
-    }
-    return true;
-}
-
-static bool load_weight_tensor_from_rec(
-    Qwen4Engine* eng, FILE* fp, const q4gb10_record_t& rec,
-    WeightTensor& wt, std::vector<uint8_t>& stage)
+static bool alloc_and_queue_weight_tensor(
+    Qwen4Engine* eng, int fd, const q4gb10_record_t& rec,
+    WeightTensor& wt, std::vector<AsyncCopyJob>& jobs)
 {
     wt = {};
     wt.dtype = rec.dtype;
@@ -1501,37 +1666,36 @@ static bool load_weight_tensor_from_rec(
 
     if (rec.data_length > 0) {
         if (!dev_alloc(eng, (uint8_t**)&wt.data, rec.data_length, false)) return false;
-        if (!read_file_span_to_dev(fp, rec.data_offset, rec.data_length, wt.data, stage)) return false;
+        enqueue_copy_chunks(jobs, fd, rec.data_offset, rec.data_length, wt.data, nullptr);
     }
     if (rec.block_scale_length > 0) {
         if (!dev_alloc(eng, &wt.block_scales, rec.block_scale_length, false)) return false;
-        if (!read_file_span_to_dev(fp, rec.block_scale_offset, rec.block_scale_length, wt.block_scales, stage)) return false;
+        enqueue_copy_chunks(jobs, fd, rec.block_scale_offset, rec.block_scale_length, wt.block_scales, nullptr);
     }
     if (rec.global_or_row_scale_length > 0) {
         if (!dev_alloc(eng, (uint8_t**)&wt.scales, rec.global_or_row_scale_length, false)) return false;
-        if (!read_file_span_to_dev(fp, rec.global_or_row_scale_offset, rec.global_or_row_scale_length, wt.scales, stage)) return false;
+        enqueue_copy_chunks(jobs, fd, rec.global_or_row_scale_offset, rec.global_or_row_scale_length, wt.scales, nullptr);
     }
     if ((rec.flags & Q4GB10_RFLAG_HAS_DIAG_SCALE) && rec.transform_length > 0) {
         if (!dev_alloc(eng, (uint8_t**)&wt.diag_scale, rec.transform_length, false)) return false;
-        if (!read_file_span_to_dev(fp, rec.transform_offset, rec.transform_length, wt.diag_scale, stage)) return false;
+        enqueue_copy_chunks(jobs, fd, rec.transform_offset, rec.transform_length, wt.diag_scale, nullptr);
     }
     return true;
 }
 
 static bool load_f32_vec_from_rec(
-    Qwen4Engine* eng, FILE* fp, const q4gb10_record_t& rec,
+    Qwen4Engine* eng, int fd, const q4gb10_record_t& rec,
     float** dst_out, bool add_one_if_unfolded, bool neg_exp_if_raw)
 {
     uint64_t nelem = 1;
     for (uint32_t i = 0; i < rec.rank; ++i) nelem *= rec.logical_dims[i];
     std::vector<float> host(nelem);
 
-    if (fseeko(fp, (off_t)rec.data_offset, SEEK_SET) != 0) return false;
     if (rec.dtype == Q4GB10_DTYPE_F32) {
-        if (fread(host.data(), sizeof(float), nelem, fp) != nelem) return false;
+        if (!pread_exact(fd, host.data(), (size_t)nelem * sizeof(float), rec.data_offset)) return false;
     } else if (rec.dtype == Q4GB10_DTYPE_BF16) {
         std::vector<uint16_t> raw(nelem);
-        if (fread(raw.data(), sizeof(uint16_t), nelem, fp) != nelem) return false;
+        if (!pread_exact(fd, raw.data(), (size_t)nelem * sizeof(uint16_t), rec.data_offset)) return false;
         for (uint64_t i = 0; i < nelem; ++i) host[i] = bf16_bits_to_f32(raw[i]);
     } else {
         fprintf(stderr, "qwen4_engine: unexpected dtype %u for F32 vector %s\n", rec.dtype, rec.name);
@@ -1550,11 +1714,10 @@ static bool load_f32_vec_from_rec(
     return true;
 }
 
-static bool load_i64_vec_from_rec(Qwen4Engine* eng, FILE* fp, const q4gb10_record_t& rec, int64_t** dst_out) {
+static bool load_i64_vec_from_rec(Qwen4Engine* eng, int fd, const q4gb10_record_t& rec, int64_t** dst_out) {
     uint64_t nelem = rec.data_length / sizeof(int64_t);
     std::vector<int64_t> host(nelem);
-    if (fseeko(fp, (off_t)rec.data_offset, SEEK_SET) != 0) return false;
-    if (fread(host.data(), sizeof(int64_t), nelem, fp) != nelem) return false;
+    if (!pread_exact(fd, host.data(), (size_t)nelem * sizeof(int64_t), rec.data_offset)) return false;
     if (!dev_alloc(eng, dst_out, nelem, false)) return false;
     CUDA_CHECK(cudaMemcpy(*dst_out, host.data(), nelem * sizeof(int64_t), cudaMemcpyHostToDevice));
     return true;
@@ -1567,30 +1730,30 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
 {
     const double t0 = now_sec();
     cudaDeviceSetLimit(cudaLimitStackSize, 0);
-    FILE* fp = fopen(model_path, "rb");
-    if (!fp) {
+    int fd = open(model_path, O_RDONLY);
+    if (fd < 0) {
         fprintf(stderr, "qwen4_engine_load: cannot open %s\n", model_path);
         return nullptr;
     }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
     q4gb10_header_t hdr{};
-    if (fread(&hdr, sizeof(hdr), 1, fp) != 1) {
+    if (!pread_exact(fd, &hdr, sizeof(hdr), 0)) {
         fprintf(stderr, "qwen4_engine_load: truncated header in %s\n", model_path);
-        fclose(fp);
+        close(fd);
         return nullptr;
     }
     if (memcmp(hdr.magic, Q4GB10_MAGIC, 8) != 0 || hdr.version != Q4GB10_VERSION ||
         hdr.header_size != Q4GB10_HEADER_SIZE || hdr.record_size != Q4GB10_RECORD_SIZE) {
         fprintf(stderr, "qwen4_engine_load: invalid Q4GB10 header in %s\n", model_path);
-        fclose(fp);
+        close(fd);
         return nullptr;
     }
 
     std::vector<q4gb10_record_t> recs(hdr.record_count);
-    if (fseeko(fp, (off_t)hdr.record_table_offset, SEEK_SET) != 0 ||
-        fread(recs.data(), sizeof(q4gb10_record_t), hdr.record_count, fp) != hdr.record_count) {
+    if (!pread_exact(fd, recs.data(), (size_t)hdr.record_count * sizeof(q4gb10_record_t), hdr.record_table_offset)) {
         fprintf(stderr, "qwen4_engine_load: failed to read record table\n");
-        fclose(fp);
+        close(fd);
         return nullptr;
     }
 
@@ -1708,15 +1871,16 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         eng->mtp.layer.has_ple = false;
     }
 
-    /* Stream all tensors from Q4GB10 into cudaMalloc */
-    std::vector<uint8_t> stage(64ull << 20);
+    /* Allocate all tensors from Q4GB10 and queue parallel pinned-ring async copies */
+    std::vector<AsyncCopyJob> copy_jobs;
+    copy_jobs.reserve(recs.size() * 4);
     bool ok = true;
 
     auto bind_hc = [&](const std::string& sub, Qwen4HCWeights& hc, const q4gb10_record_t& r) -> bool {
-        if (sub == "hc_norm.weight") return load_f32_vec_from_rec(eng, fp, r, &hc.hc_norm, true, false);
-        if (sub == "input_mix_weight_down.weight") return load_weight_tensor_from_rec(eng, fp, r, hc.down, stage);
-        if (sub == "input_mix_weight_up.weight")   return load_weight_tensor_from_rec(eng, fp, r, hc.up, stage);
-        if (sub == "block_inject_weight.weight")   return load_weight_tensor_from_rec(eng, fp, r, hc.inject, stage);
+        if (sub == "hc_norm.weight") return load_f32_vec_from_rec(eng, fd, r, &hc.hc_norm, true, false);
+        if (sub == "input_mix_weight_down.weight") return alloc_and_queue_weight_tensor(eng, fd, r, hc.down, copy_jobs);
+        if (sub == "input_mix_weight_up.weight")   return alloc_and_queue_weight_tensor(eng, fd, r, hc.up, copy_jobs);
+        if (sub == "block_inject_weight.weight")   return alloc_and_queue_weight_tensor(eng, fd, r, hc.inject, copy_jobs);
         return true;
     };
 
@@ -1729,51 +1893,51 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         /* GDN */
         if (rem == "linear_attn.in_proj_qkv.weight") {
             lw.gdn.vhead_tiled = (r.flags & Q4GB10_RFLAG_GDN_VHEAD_TILED) != 0;
-            return load_weight_tensor_from_rec(eng, fp, r, lw.gdn.in_proj_qkv, stage);
+            return alloc_and_queue_weight_tensor(eng, fd, r, lw.gdn.in_proj_qkv, copy_jobs);
         }
-        if (rem == "linear_attn.in_proj_z.weight")   return load_weight_tensor_from_rec(eng, fp, r, lw.gdn.in_proj_z, stage);
-        if (rem == "linear_attn.in_proj_a.weight")   return load_weight_tensor_from_rec(eng, fp, r, lw.gdn.in_proj_a, stage);
-        if (rem == "linear_attn.in_proj_b.weight")   return load_weight_tensor_from_rec(eng, fp, r, lw.gdn.in_proj_b, stage);
-        if (rem == "linear_attn.out_proj.weight")    return load_weight_tensor_from_rec(eng, fp, r, lw.gdn.out_proj, stage);
-        if (rem == "linear_attn.conv1d.weight")      return load_f32_vec_from_rec(eng, fp, r, &lw.gdn.conv1d_weight, false, false);
-        if (rem == "linear_attn.A_log")              return load_f32_vec_from_rec(eng, fp, r, &lw.gdn.neg_exp_A_log, false, true);
-        if (rem == "linear_attn.dt_bias")            return load_f32_vec_from_rec(eng, fp, r, &lw.gdn.dt_bias, false, false);
-        if (rem == "linear_attn.norm.weight")        return load_f32_vec_from_rec(eng, fp, r, &lw.gdn.norm, false, false);
+        if (rem == "linear_attn.in_proj_z.weight")   return alloc_and_queue_weight_tensor(eng, fd, r, lw.gdn.in_proj_z, copy_jobs);
+        if (rem == "linear_attn.in_proj_a.weight")   return alloc_and_queue_weight_tensor(eng, fd, r, lw.gdn.in_proj_a, copy_jobs);
+        if (rem == "linear_attn.in_proj_b.weight")   return alloc_and_queue_weight_tensor(eng, fd, r, lw.gdn.in_proj_b, copy_jobs);
+        if (rem == "linear_attn.out_proj.weight")    return alloc_and_queue_weight_tensor(eng, fd, r, lw.gdn.out_proj, copy_jobs);
+        if (rem == "linear_attn.conv1d.weight")      return load_f32_vec_from_rec(eng, fd, r, &lw.gdn.conv1d_weight, false, false);
+        if (rem == "linear_attn.A_log")              return load_f32_vec_from_rec(eng, fd, r, &lw.gdn.neg_exp_A_log, false, true);
+        if (rem == "linear_attn.dt_bias")            return load_f32_vec_from_rec(eng, fd, r, &lw.gdn.dt_bias, false, false);
+        if (rem == "linear_attn.norm.weight")        return load_f32_vec_from_rec(eng, fd, r, &lw.gdn.norm, false, false);
 
         /* QSA */
-        if (rem == "self_attn.q_proj.weight")                 return load_weight_tensor_from_rec(eng, fp, r, lw.qsa.q_proj, stage);
-        if (rem == "self_attn.k_proj.weight")                 return load_weight_tensor_from_rec(eng, fp, r, lw.qsa.k_proj, stage);
-        if (rem == "self_attn.v_proj.weight")                 return load_weight_tensor_from_rec(eng, fp, r, lw.qsa.v_proj, stage);
-        if (rem == "self_attn.o_proj.weight")                 return load_weight_tensor_from_rec(eng, fp, r, lw.qsa.o_proj, stage);
-        if (rem == "self_attn.q_norm.weight")                 return load_f32_vec_from_rec(eng, fp, r, &lw.qsa.q_norm, true, false);
-        if (rem == "self_attn.k_norm.weight")                 return load_f32_vec_from_rec(eng, fp, r, &lw.qsa.k_norm, true, false);
-        if (rem == "self_attn.indexer.index_qk_proj.weight")  return load_weight_tensor_from_rec(eng, fp, r, lw.qsa.index_qk_proj, stage);
-        if (rem == "self_attn.indexer.q_layernorm.weight")    return load_f32_vec_from_rec(eng, fp, r, &lw.qsa.idx_q_norm, true, false);
-        if (rem == "self_attn.indexer.k_layernorm.weight")    return load_f32_vec_from_rec(eng, fp, r, &lw.qsa.idx_k_norm, true, false);
+        if (rem == "self_attn.q_proj.weight")                 return alloc_and_queue_weight_tensor(eng, fd, r, lw.qsa.q_proj, copy_jobs);
+        if (rem == "self_attn.k_proj.weight")                 return alloc_and_queue_weight_tensor(eng, fd, r, lw.qsa.k_proj, copy_jobs);
+        if (rem == "self_attn.v_proj.weight")                 return alloc_and_queue_weight_tensor(eng, fd, r, lw.qsa.v_proj, copy_jobs);
+        if (rem == "self_attn.o_proj.weight")                 return alloc_and_queue_weight_tensor(eng, fd, r, lw.qsa.o_proj, copy_jobs);
+        if (rem == "self_attn.q_norm.weight")                 return load_f32_vec_from_rec(eng, fd, r, &lw.qsa.q_norm, true, false);
+        if (rem == "self_attn.k_norm.weight")                 return load_f32_vec_from_rec(eng, fd, r, &lw.qsa.k_norm, true, false);
+        if (rem == "self_attn.indexer.index_qk_proj.weight")  return alloc_and_queue_weight_tensor(eng, fd, r, lw.qsa.index_qk_proj, copy_jobs);
+        if (rem == "self_attn.indexer.q_layernorm.weight")    return load_f32_vec_from_rec(eng, fd, r, &lw.qsa.idx_q_norm, true, false);
+        if (rem == "self_attn.indexer.k_layernorm.weight")    return load_f32_vec_from_rec(eng, fd, r, &lw.qsa.idx_k_norm, true, false);
 
         /* MoE */
-        if (rem == "mlp.gate.weight")                         return load_weight_tensor_from_rec(eng, fp, r, lw.moe.router, stage);
+        if (rem == "mlp.gate.weight")                         return alloc_and_queue_weight_tensor(eng, fd, r, lw.moe.router, copy_jobs);
         if (rem == "mlp.experts.gate_proj" || rem == "mlp.experts.gate_proj.weight")
-            return load_weight_tensor_from_rec(eng, fp, r, lw.moe.exp_gate, stage);
+            return alloc_and_queue_weight_tensor(eng, fd, r, lw.moe.exp_gate, copy_jobs);
         if (rem == "mlp.experts.up_proj" || rem == "mlp.experts.up_proj.weight")
-            return load_weight_tensor_from_rec(eng, fp, r, lw.moe.exp_up, stage);
+            return alloc_and_queue_weight_tensor(eng, fd, r, lw.moe.exp_up, copy_jobs);
         if (rem == "mlp.experts.down_proj" || rem == "mlp.experts.down_proj.weight")
-            return load_weight_tensor_from_rec(eng, fp, r, lw.moe.exp_down, stage);
-        if (rem == "mlp.shared_expert.gate_proj.weight")      return load_weight_tensor_from_rec(eng, fp, r, lw.moe.shared_gate, stage);
-        if (rem == "mlp.shared_expert.up_proj.weight")        return load_weight_tensor_from_rec(eng, fp, r, lw.moe.shared_up, stage);
-        if (rem == "mlp.shared_expert.down_proj.weight")      return load_weight_tensor_from_rec(eng, fp, r, lw.moe.shared_down, stage);
-        if (rem == "mlp.shared_expert_gate.weight")           return load_weight_tensor_from_rec(eng, fp, r, lw.moe.shared_exp_gate, stage);
+            return alloc_and_queue_weight_tensor(eng, fd, r, lw.moe.exp_down, copy_jobs);
+        if (rem == "mlp.shared_expert.gate_proj.weight")      return alloc_and_queue_weight_tensor(eng, fd, r, lw.moe.shared_gate, copy_jobs);
+        if (rem == "mlp.shared_expert.up_proj.weight")        return alloc_and_queue_weight_tensor(eng, fd, r, lw.moe.shared_up, copy_jobs);
+        if (rem == "mlp.shared_expert.down_proj.weight")      return alloc_and_queue_weight_tensor(eng, fd, r, lw.moe.shared_down, copy_jobs);
+        if (rem == "mlp.shared_expert_gate.weight")           return alloc_and_queue_weight_tensor(eng, fd, r, lw.moe.shared_exp_gate, copy_jobs);
 
         /* PLE (on layer ple_layer_id) */
-        if (rem == "ple.key_proj.weight")                     return load_weight_tensor_from_rec(eng, fp, r, eng->ple.key_proj, stage);
-        if (rem == "ple.value_proj.weight")                   return load_weight_tensor_from_rec(eng, fp, r, eng->ple.value_proj, stage);
-        if (rem == "ple.norm_key.weight")                     return load_f32_vec_from_rec(eng, fp, r, &eng->ple.norm_key, true, false);
-        if (rem == "ple.norm_query.weight")                   return load_f32_vec_from_rec(eng, fp, r, &eng->ple.norm_query, true, false);
-        if (rem == "ple.norm_conv.weight")                    return load_f32_vec_from_rec(eng, fp, r, &eng->ple.norm_conv, true, false);
-        if (rem == "ple.conv1d.weight")                       return load_f32_vec_from_rec(eng, fp, r, &eng->ple.conv1d_weight, false, false);
-        if (rem == "ple.ple_embedding.layer_multipliers")     return load_i64_vec_from_rec(eng, fp, r, &eng->ple.d_multipliers);
-        if (rem == "ple.ple_embedding.ngram_heads_offsets")   return load_i64_vec_from_rec(eng, fp, r, &eng->ple.d_head_offsets);
-        if (rem == "ple.ple_embedding.ngram_heads_vocab_sizes") return load_i64_vec_from_rec(eng, fp, r, &eng->ple.d_head_vocabs);
+        if (rem == "ple.key_proj.weight")                     return alloc_and_queue_weight_tensor(eng, fd, r, eng->ple.key_proj, copy_jobs);
+        if (rem == "ple.value_proj.weight")                   return alloc_and_queue_weight_tensor(eng, fd, r, eng->ple.value_proj, copy_jobs);
+        if (rem == "ple.norm_key.weight")                     return load_f32_vec_from_rec(eng, fd, r, &eng->ple.norm_key, true, false);
+        if (rem == "ple.norm_query.weight")                   return load_f32_vec_from_rec(eng, fd, r, &eng->ple.norm_query, true, false);
+        if (rem == "ple.norm_conv.weight")                    return load_f32_vec_from_rec(eng, fd, r, &eng->ple.norm_conv, true, false);
+        if (rem == "ple.conv1d.weight")                       return load_f32_vec_from_rec(eng, fd, r, &eng->ple.conv1d_weight, false, false);
+        if (rem == "ple.ple_embedding.layer_multipliers")     return load_i64_vec_from_rec(eng, fd, r, &eng->ple.d_multipliers);
+        if (rem == "ple.ple_embedding.ngram_heads_offsets")   return load_i64_vec_from_rec(eng, fd, r, &eng->ple.d_head_offsets);
+        if (rem == "ple.ple_embedding.ngram_heads_vocab_sizes") return load_i64_vec_from_rec(eng, fd, r, &eng->ple.d_head_vocabs);
         if (rem == "ple.ple_embedding.ngram_embedding.weight") {
             eng->ple.ngram_total_rows = r.logical_dims[0];
             if (eng->opts.ple_host_mapped) {
@@ -1781,11 +1945,10 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
                 CUDA_CHECK(cudaHostAlloc(&hptr, r.data_length, cudaHostAllocMapped));
                 eng->ple.ngram_host_ptr = hptr;
                 CUDA_CHECK(cudaHostGetDevicePointer(&eng->ple.ngram_table, hptr, 0));
-                if (fseeko(fp, (off_t)r.data_offset, SEEK_SET) != 0) return false;
-                if (fread(hptr, 1, r.data_length, fp) != r.data_length) return false;
+                enqueue_copy_chunks(copy_jobs, fd, r.data_offset, r.data_length, nullptr, hptr);
             } else {
                 if (!dev_alloc(eng, (uint8_t**)&eng->ple.ngram_table, r.data_length, false)) return false;
-                if (!read_file_span_to_dev(fp, r.data_offset, r.data_length, eng->ple.ngram_table, stage)) return false;
+                enqueue_copy_chunks(copy_jobs, fd, r.data_offset, r.data_length, eng->ple.ngram_table, nullptr);
             }
             return true;
         }
@@ -1796,9 +1959,9 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         if (!ok) break;
         std::string name(r.name, strnlen(r.name, sizeof(r.name)));
         if (name == "model.language_model.embed_tokens.weight") {
-            ok = load_weight_tensor_from_rec(eng, fp, r, eng->embed_tokens, stage);
+            ok = alloc_and_queue_weight_tensor(eng, fd, r, eng->embed_tokens, copy_jobs);
         } else if (name == "lm_head.weight") {
-            ok = load_weight_tensor_from_rec(eng, fp, r, eng->lm_head, stage);
+            ok = alloc_and_queue_weight_tensor(eng, fd, r, eng->lm_head, copy_jobs);
         } else if (name.rfind("model.language_model.hyper_connection_mixer.", 0) == 0) {
             ok = bind_hc(name.substr(44), eng->final_hc, r);
         } else if (name.rfind("model.language_model.layers.", 0) == 0) {
@@ -1808,20 +1971,25 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
                 ok = bind_layer(name.substr(dot + 1), eng->layers[il], r);
             }
         } else if (name == "mtp.pre_fc_norm_embedding.weight") {
-            ok = load_f32_vec_from_rec(eng, fp, r, &eng->mtp.pre_fc_norm_embedding, true, false);
+            ok = load_f32_vec_from_rec(eng, fd, r, &eng->mtp.pre_fc_norm_embedding, true, false);
         } else if (name == "mtp.pre_fc_norm_hidden.weight") {
-            ok = load_f32_vec_from_rec(eng, fp, r, &eng->mtp.pre_fc_norm_hidden, true, false);
+            ok = load_f32_vec_from_rec(eng, fd, r, &eng->mtp.pre_fc_norm_hidden, true, false);
         } else if (name == "mtp.fc_embedding.weight") {
-            ok = load_weight_tensor_from_rec(eng, fp, r, eng->mtp.fc_embedding, stage);
+            ok = alloc_and_queue_weight_tensor(eng, fd, r, eng->mtp.fc_embedding, copy_jobs);
         } else if (name == "mtp.fc_hidden.weight") {
-            ok = load_weight_tensor_from_rec(eng, fp, r, eng->mtp.fc_hidden, stage);
+            ok = alloc_and_queue_weight_tensor(eng, fd, r, eng->mtp.fc_hidden, copy_jobs);
         } else if (name.rfind("mtp.hyper_connection_mixer.", 0) == 0) {
             ok = bind_hc(name.substr(27), eng->mtp.final_hc, r);
         } else if (name.rfind("mtp.layers.0.", 0) == 0) {
             ok = bind_layer(name.substr(13), eng->mtp.layer, r);
         }
     }
-    fclose(fp);
+
+    if (ok) {
+        ok = execute_async_copy_jobs(copy_jobs);
+    }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
 
     if (ok && (hdr.flags & Q4GB10_HFLAG_PLE_EXTERNAL) && eng->cfg.ple_layer_id >= 0 && !eng->ple.ngram_table) {
         ok = load_external_ple_shards(eng, ple_dir);
