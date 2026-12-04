@@ -161,13 +161,13 @@ bool launch_moe_gate_up_decode(
     uint64_t g_eds, uint64_t g_ess, cudaStream_t stream);
 
 bool launch_moe_down_reduce_hc_decode(
-    float* R_buf, const float* d_mid, const float* d_sh_mid,
+    float* R_buf, float* d_part, const float* d_mid, const float* d_sh_mid,
     const int32_t* d_selected,
     const int32_t* d_active_exp, const uint32_t* d_active_off, const uint32_t* d_active_flats, const uint32_t* d_n_active,
     const float* d_weights, const float* d_sh_gate_logit, const float* d_inj,
     uint32_t exp_dtype, const void* ed_data, const uint8_t* ed_bs, const float* ed_sc,
     uint32_t sh_dtype,  const void* sd_data, const uint8_t* sd_bs, const float* sd_sc,
-    uint32_t T, uint32_t NS, uint32_t E, uint32_t FF, uint32_t FFp, uint32_t sh_FFp, uint32_t hc,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, uint32_t FF, uint32_t FFp, uint32_t sh_FFp, uint32_t hc,
     uint64_t eds, uint64_t ess, bool use_batch_pack, cudaStream_t stream);
 
 void launch_moe_build_lists(

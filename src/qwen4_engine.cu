@@ -1471,12 +1471,12 @@ static bool run_moe_block(
         const uint64_t eds = expert_data_stride_bytes(moe.exp_down);
         const uint64_t ess = expert_scale_stride_elems(moe.exp_down);
         return launch_moe_down_reduce_hc_decode(
-            R_buf, eng->d_mid, eng->d_sh_mid, eng->d_selected,
+            R_buf, eng->d_part, eng->d_mid, eng->d_sh_mid, eng->d_selected,
             eng->d_moe_active_exp, eng->d_moe_active_off, eng->d_moe_active_flats, eng->d_moe_n_active,
             eng->d_weights, eng->d_sh_gate_logit, eng->d_inj,
             moe.exp_down.dtype,    moe.exp_down.data,    moe.exp_down.block_scales,    moe.exp_down.scales,
             moe.shared_down.dtype, moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
-            T, NS, E, FF, FFp, sh_FFp, hc, eds, ess, use_batch_pack, eng->stream);
+            T, NE, NS, E, FF, FFp, sh_FFp, hc, eds, ess, use_batch_pack, eng->stream);
     }
 
     if (!linear_forward(eng, eng->d_router, moe.router, eng->d_mixed, T, NE, E)) return false;
