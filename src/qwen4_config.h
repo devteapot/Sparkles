@@ -223,6 +223,7 @@ struct Qwen4MTPWeights {
 
 struct Qwen4RuntimeOptions {
     uint32_t max_ctx          = 4096;
+    uint32_t max_batch        = 1;     /* Concurrent sessions pool capacity (1..16) */
     uint32_t prefill_chunk    = 1024;
     uint32_t prefill_mode     = 1;     /* 0 = native FP8+NVFP4 W4A4, 1 = native FP8+W4A8 (default, lossless!), 2 = BF16 legacy */
     uint32_t mtp_depth        = 0;     /* 0..3 */
@@ -242,6 +243,7 @@ struct Qwen4RuntimeOptions {
 struct Qwen4BenchStats {
     double load_s             = 0.0;
     double graph_capture_ms   = 0.0;
+    uint32_t batch_size       = 1;
     uint32_t prefill_tokens   = 0;
     double prefill_ms         = 0.0;
     uint32_t decode_tokens    = 0;
@@ -272,9 +274,11 @@ Qwen4Engine* qwen4_engine_create_custom(const Qwen4Config& cfg,
 
 void qwen4_engine_free(Qwen4Engine* eng);
 void qwen4_engine_reset(Qwen4Engine* eng);
+void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess);
 
 const Qwen4Config& qwen4_engine_config(const Qwen4Engine* eng);
 uint32_t qwen4_engine_pos(const Qwen4Engine* eng);
+uint32_t qwen4_engine_session_pos(const Qwen4Engine* eng, uint32_t sess);
 double qwen4_engine_gpu_allocated_gb(const Qwen4Engine* eng);
 
 /*
@@ -323,3 +327,27 @@ bool qwen4_engine_mtp_step_debug(Qwen4Engine* eng,
                                  int32_t next_token,
                                  float* logits_out,
                                  int32_t* argmax_out);
+
+/*
+ * Multi-session concurrent batched inference APIs (--batch B, B in [1, 16]).
+ * Each session s in [0, max_batch) owns isolated GDN state/conv, PLE history/prev,
+ * QSA KV + indexer caches, and independent sequence position pos[s].
+ */
+bool qwen4_engine_prefill_session(Qwen4Engine* eng,
+                                  uint32_t sess,
+                                  const int32_t* tokens,
+                                  uint32_t T,
+                                  int32_t* first_next_token_out = nullptr,
+                                  float* logits_out = nullptr);
+
+bool qwen4_engine_decode_batch_step(Qwen4Engine* eng,
+                                    uint32_t B,
+                                    const int32_t* input_tokens,
+                                    int32_t* next_tokens_out,
+                                    float* logits_out = nullptr);
+
+bool qwen4_engine_generate_batch(Qwen4Engine* eng,
+                                 const std::vector<std::vector<int32_t>>& prompts,
+                                 uint32_t max_new_tokens,
+                                 std::vector<std::vector<int32_t>>& outputs,
+                                 Qwen4BenchStats* stats = nullptr);

@@ -8,8 +8,56 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
+
+static bool load_batch_prompts_file(const char* path, std::vector<std::vector<int32_t>>& out) {
+    out.clear();
+    std::ifstream f(path);
+    if (!f) return false;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string content = ss.str();
+
+    /* JSON format (e.g. bench/prompts.json): extract token_ids arrays from standard_prompts (or whole doc) */
+    size_t search_start = 0;
+    size_t search_end   = content.size();
+    size_t sp_pos = content.find("\"standard_prompts\"");
+    if (sp_pos != std::string::npos) {
+        search_start = sp_pos;
+        size_t lc_pos = content.find("\"long_context_prompts\"", sp_pos);
+        if (lc_pos != std::string::npos) search_end = lc_pos;
+    }
+
+    size_t p = search_start;
+    while (p < search_end) {
+        size_t k = content.find("\"token_ids\"", p);
+        if (k == std::string::npos || k >= search_end) break;
+        size_t lb = content.find('[', k);
+        size_t rb = (lb != std::string::npos) ? content.find(']', lb) : std::string::npos;
+        if (lb == std::string::npos || rb == std::string::npos || rb > search_end) break;
+        std::vector<int32_t> ids;
+        if (qwen4_parse_token_ids_str(content.substr(lb + 1, rb - lb - 1), ids) && !ids.empty()) {
+            out.push_back(std::move(ids));
+        }
+        p = rb + 1;
+    }
+    if (!out.empty()) return true;
+
+    /* Fallback: plain text file with one prompt's token IDs per non-empty line */
+    std::istringstream ls(content);
+    std::string line;
+    while (std::getline(ls, line)) {
+        std::vector<int32_t> ids;
+        if (qwen4_parse_token_ids_str(line, ids) && !ids.empty()) {
+            out.push_back(std::move(ids));
+        }
+    }
+    return !out.empty();
+}
 
 static void print_usage(const char* prog) {
     fprintf(stderr,
@@ -21,6 +69,9 @@ static void print_usage(const char* prog) {
         "  --ple-fp8                Quantize resident PLE table on-GPU to FP8 E4M3 + FP16 row scales (-20 GiB RAM)\n"
         "  --kv-fp8                 Store QSA K/V cache in FP8 E4M3 + per-head scales (2x smaller KV cache & faster QSA)\n"
         "  --indexer-fp8            Store QSA indexer block-key pool in FP8 E4M3 + per-block scales (2x smaller/faster)\n"
+        "  --batch <B>              Number of concurrent sessions (1..16, default: 1)\n"
+        "  --batch-prompts-file <p> JSON (bench/prompts.json) or line-separated prompts file for --batch\n"
+        "  --bench-reps <R>         Warm benchmark repetitions inside one model load (default: 1)\n"
         "  --token-ids <csv>        Comma/space-separated input token IDs\n"
         "  --token-ids-file <path>  File containing input token IDs\n"
         "  --max-tokens <N>         Maximum new tokens to generate (default: 64)\n"
@@ -49,11 +100,14 @@ int main(int argc, char** argv) {
     std::string ple_dir;
     std::string token_ids_str;
     std::string token_ids_file;
+    std::string batch_prompts_file;
     std::string eval_positions_str;
     std::string dump_logits_path;
     std::string dump_tokens_path;
     std::string bench_json_path;
     uint32_t max_tokens = 64;
+    uint32_t batch_size = 1;
+    uint32_t bench_reps = 1;
     bool dump_all_logits = false;
     bool bench = false;
     bool prefill_chunk_explicit = false;
@@ -81,6 +135,17 @@ int main(int argc, char** argv) {
             opts.kv_fp8 = true;
         } else if (strcmp(a, "--indexer-fp8") == 0) {
             opts.indexer_fp8 = true;
+        } else if (strcmp(a, "--batch") == 0) {
+            batch_size = (uint32_t)strtoul(need(a), nullptr, 10);
+            if (batch_size < 1u || batch_size > 16u) {
+                fprintf(stderr, "--batch must be in 1..16\n");
+                return 1;
+            }
+            opts.max_batch = batch_size;
+        } else if (strcmp(a, "--batch-prompts-file") == 0) {
+            batch_prompts_file = need(a);
+        } else if (strcmp(a, "--bench-reps") == 0) {
+            bench_reps = std::max(1u, (uint32_t)strtoul(need(a), nullptr, 10));
         } else if (strcmp(a, "--token-ids") == 0) {
             token_ids_str = need(a);
         } else if (strcmp(a, "--token-ids-file") == 0) {
@@ -152,18 +217,32 @@ int main(int argc, char** argv) {
     }
 
     std::vector<int32_t> prompt_tokens;
-    if (!token_ids_file.empty()) {
+    std::vector<std::vector<int32_t>> batch_prompts;
+    if (!batch_prompts_file.empty()) {
+        std::vector<std::vector<int32_t>> loaded;
+        if (!load_batch_prompts_file(batch_prompts_file.c_str(), loaded) || loaded.empty()) {
+            fprintf(stderr, "Failed to read prompts from %s\n", batch_prompts_file.c_str());
+            return 1;
+        }
+        batch_prompts.reserve(batch_size);
+        for (uint32_t s = 0; s < batch_size; ++s) {
+            batch_prompts.push_back(loaded[s % loaded.size()]);
+        }
+        prompt_tokens = batch_prompts[0];
+    } else if (!token_ids_file.empty()) {
         if (!qwen4_load_token_ids_file(token_ids_file.c_str(), prompt_tokens)) {
             fprintf(stderr, "Failed to read token IDs from %s\n", token_ids_file.c_str());
             return 1;
         }
+        if (batch_size > 1u) batch_prompts.assign(batch_size, prompt_tokens);
     } else if (!token_ids_str.empty()) {
         if (!qwen4_parse_token_ids_str(token_ids_str, prompt_tokens)) {
             fprintf(stderr, "Failed to parse --token-ids '%s'\n", token_ids_str.c_str());
             return 1;
         }
+        if (batch_size > 1u) batch_prompts.assign(batch_size, prompt_tokens);
     } else {
-        fprintf(stderr, "Error: specify --token-ids or --token-ids-file\n");
+        fprintf(stderr, "Error: specify --token-ids, --token-ids-file, or --batch-prompts-file\n");
         return 1;
     }
 
@@ -185,13 +264,15 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (prompt_tokens.size() + max_tokens > opts.max_ctx) {
-        opts.max_ctx = (uint32_t)(prompt_tokens.size() + max_tokens + 64u);
+    size_t max_prompt_len = prompt_tokens.size();
+    for (const auto& bp : batch_prompts) max_prompt_len = std::max(max_prompt_len, bp.size());
+    if (max_prompt_len + max_tokens > opts.max_ctx) {
+        opts.max_ctx = (uint32_t)(max_prompt_len + max_tokens + 64u);
     }
     if (!prefill_chunk_explicit) {
-        if (prompt_tokens.size() >= 3072u) {
+        if (max_prompt_len >= 3072u) {
             opts.prefill_chunk = (opts.max_ctx > 131072u) ? 2048u : 4096u;
-        } else if (prompt_tokens.size() > 1024u) {
+        } else if (max_prompt_len > 1024u) {
             opts.prefill_chunk = 2048u;
         }
     }
@@ -208,18 +289,78 @@ int main(int argc, char** argv) {
     }
 
     std::vector<int32_t> output_tokens;
+    std::vector<std::vector<int32_t>> batch_outputs;
     Qwen4BenchStats stats{};
     stats.load_s = load_s;
 
-    bool ok = qwen4_engine_generate(
-        eng,
-        prompt_tokens,
-        max_tokens,
-        output_tokens,
-        &stats,
-        dump_logits_path.empty() ? nullptr : dump_logits_path.c_str(),
-        dump_all_logits,
-        eval_positions.empty() ? nullptr : &eval_positions);
+    bool ok = true;
+    if (batch_size > 1u) {
+        std::vector<double> agg_toks_s_runs, prefill_toks_s_runs, dec_ms_runs, pref_ms_runs;
+        double cap_ms_first = 0.0;
+        for (uint32_t rep = 0; rep < bench_reps; ++rep) {
+            Qwen4BenchStats rstats{};
+            ok = qwen4_engine_generate_batch(eng, batch_prompts, max_tokens, batch_outputs, &rstats);
+            if (!ok) break;
+            if (rep == 0u) cap_ms_first = rstats.graph_capture_ms;
+            const double p_tps = rstats.prefill_ms > 0.0 ? (1000.0 * rstats.prefill_tokens / rstats.prefill_ms) : 0.0;
+            const double d_tps = rstats.decode_ms > 0.0 ? (1000.0 * rstats.decode_tokens / rstats.decode_ms) : 0.0;
+            prefill_toks_s_runs.push_back(p_tps);
+            agg_toks_s_runs.push_back(d_tps);
+            pref_ms_runs.push_back(rstats.prefill_ms);
+            dec_ms_runs.push_back(rstats.decode_ms);
+            stats = rstats;
+        }
+        if (ok && bench_reps > 1u) {
+            /* Take median of warm runs (drop rep 0 if bench_reps >= 3, or median of all if 2) */
+            auto median_of = [](std::vector<double> v) -> double {
+                if (v.size() >= 3u) v.erase(v.begin());
+                std::sort(v.begin(), v.end());
+                const size_t n = v.size();
+                return (n & 1u) ? v[n / 2u] : 0.5 * (v[n / 2u - 1u] + v[n / 2u]);
+            };
+            const double med_pref_tps = median_of(prefill_toks_s_runs);
+            const double med_agg_tps  = median_of(agg_toks_s_runs);
+            stats.prefill_ms = (med_pref_tps > 0.0) ? (1000.0 * stats.prefill_tokens / med_pref_tps) : median_of(pref_ms_runs);
+            stats.decode_ms  = (med_agg_tps > 0.0)  ? (1000.0 * stats.decode_tokens  / med_agg_tps)  : median_of(dec_ms_runs);
+            stats.graph_capture_ms = cap_ms_first;
+        }
+        stats.load_s = load_s;
+        if (ok && !batch_outputs.empty()) output_tokens = batch_outputs[0];
+    } else {
+        std::vector<double> dec_tps_runs, pref_tps_runs;
+        double cap_ms_first = 0.0;
+        for (uint32_t rep = 0; rep < bench_reps; ++rep) {
+            Qwen4BenchStats rstats{};
+            ok = qwen4_engine_generate(
+                eng,
+                prompt_tokens,
+                max_tokens,
+                output_tokens,
+                &rstats,
+                (rep + 1u == bench_reps && !dump_logits_path.empty()) ? dump_logits_path.c_str() : nullptr,
+                dump_all_logits,
+                eval_positions.empty() ? nullptr : &eval_positions);
+            if (!ok) break;
+            if (rep == 0u) cap_ms_first = rstats.graph_capture_ms;
+            pref_tps_runs.push_back(rstats.prefill_ms > 0.0 ? (1000.0 * rstats.prefill_tokens / rstats.prefill_ms) : 0.0);
+            dec_tps_runs.push_back(rstats.decode_ms > 0.0 ? (1000.0 * rstats.decode_tokens / rstats.decode_ms) : 0.0);
+            stats = rstats;
+        }
+        if (ok && bench_reps > 1u) {
+            auto median_of = [](std::vector<double> v) -> double {
+                if (v.size() >= 3u) v.erase(v.begin());
+                std::sort(v.begin(), v.end());
+                const size_t n = v.size();
+                return (n & 1u) ? v[n / 2u] : 0.5 * (v[n / 2u - 1u] + v[n / 2u]);
+            };
+            const double med_p = median_of(pref_tps_runs);
+            const double med_d = median_of(dec_tps_runs);
+            if (med_p > 0.0) stats.prefill_ms = 1000.0 * stats.prefill_tokens / med_p;
+            if (med_d > 0.0) stats.decode_ms  = 1000.0 * stats.decode_tokens  / med_d;
+            stats.graph_capture_ms = cap_ms_first;
+        }
+        stats.load_s = load_s;
+    }
 
     if (!ok) {
         fprintf(stderr, "Generation failed\n");
@@ -227,10 +368,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const double prefill_tok_s = stats.prefill_ms > 0.0 ? (1000.0 * stats.prefill_tokens / stats.prefill_ms) : 0.0;
-    const double decode_tok_s  = stats.decode_ms > 0.0 ? (1000.0 * stats.decode_tokens / stats.decode_ms) : 0.0;
-    const double mtp_accept    = stats.mtp_drafted > 0 ? ((double)stats.mtp_accepted / (double)stats.mtp_drafted) : 0.0;
-    const double mtp_per_cycle = stats.mtp_cycles > 0 ? ((double)stats.mtp_accepted / (double)stats.mtp_cycles) : 0.0;
+    const double prefill_tok_s  = stats.prefill_ms > 0.0 ? (1000.0 * stats.prefill_tokens / stats.prefill_ms) : 0.0;
+    const double decode_tok_s   = stats.decode_ms > 0.0 ? (1000.0 * stats.decode_tokens / stats.decode_ms) : 0.0;
+    const double per_user_tok_s = decode_tok_s / (double)batch_size;
+    const double mtp_accept     = stats.mtp_drafted > 0 ? ((double)stats.mtp_accepted / (double)stats.mtp_drafted) : 0.0;
+    const double mtp_per_cycle  = stats.mtp_cycles > 0 ? ((double)stats.mtp_accepted / (double)stats.mtp_cycles) : 0.0;
 
     if (!dump_tokens_path.empty()) {
         FILE* tf = fopen(dump_tokens_path.c_str(), "w");
@@ -239,10 +381,19 @@ int main(int argc, char** argv) {
             qwen4_engine_free(eng);
             return 1;
         }
-        for (size_t i = 0; i < output_tokens.size(); ++i) {
-            fprintf(tf, "%s%d", i ? " " : "", output_tokens[i]);
+        if (batch_size > 1u) {
+            for (uint32_t s = 0; s < batch_outputs.size(); ++s) {
+                for (size_t i = 0; i < batch_outputs[s].size(); ++i) {
+                    fprintf(tf, "%s%d", i ? " " : "", batch_outputs[s][i]);
+                }
+                fprintf(tf, "\n");
+            }
+        } else {
+            for (size_t i = 0; i < output_tokens.size(); ++i) {
+                fprintf(tf, "%s%d", i ? " " : "", output_tokens[i]);
+            }
+            if (!output_tokens.empty()) fprintf(tf, "\n");
         }
-        if (!output_tokens.empty()) fprintf(tf, "\n");
         fclose(tf);
     }
 
@@ -254,6 +405,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         fprintf(jf, "{\n");
+        fprintf(jf, "  \"batch_size\": %u,\n", batch_size);
         fprintf(jf, "  \"load_s\": %.6f,\n", stats.load_s);
         fprintf(jf, "  \"graph_capture_ms\": %.3f,\n", stats.graph_capture_ms);
         fprintf(jf, "  \"prefill_tokens\": %u,\n", stats.prefill_tokens);
@@ -262,6 +414,8 @@ int main(int argc, char** argv) {
         fprintf(jf, "  \"decode_tokens\": %u,\n", stats.decode_tokens);
         fprintf(jf, "  \"decode_ms\": %.3f,\n", stats.decode_ms);
         fprintf(jf, "  \"decode_tok_s\": %.3f,\n", decode_tok_s);
+        fprintf(jf, "  \"agg_decode_tok_s\": %.3f,\n", decode_tok_s);
+        fprintf(jf, "  \"per_user_decode_tok_s\": %.3f,\n", per_user_tok_s);
         fprintf(jf, "  \"c1_tok_s\": %.3f,\n", decode_tok_s);
         fprintf(jf, "  \"mtp_drafted\": %llu,\n", (unsigned long long)stats.mtp_drafted);
         fprintf(jf, "  \"mtp_accepted\": %llu,\n", (unsigned long long)stats.mtp_accepted);
@@ -271,6 +425,17 @@ int main(int argc, char** argv) {
             fprintf(jf, "  \"mtp_accepted_per_cycle\": %.4f,\n", mtp_per_cycle);
         }
         fprintf(jf, "  \"peak_gpu_gb\": %.3f,\n", stats.peak_gpu_gb);
+        if (batch_size > 1u) {
+            fprintf(jf, "  \"batch_generated_token_ids\": [\n");
+            for (uint32_t s = 0; s < batch_outputs.size(); ++s) {
+                fprintf(jf, "    [");
+                for (size_t i = 0; i < batch_outputs[s].size(); ++i) {
+                    fprintf(jf, "%s%d", i ? ", " : "", batch_outputs[s][i]);
+                }
+                fprintf(jf, "]%s\n", (s + 1u < batch_outputs.size()) ? "," : "");
+            }
+            fprintf(jf, "  ],\n");
+        }
         fprintf(jf, "  \"generated_token_ids\": [");
         for (size_t i = 0; i < output_tokens.size(); ++i) {
             fprintf(jf, "%s%d", i ? ", " : "", output_tokens[i]);
@@ -280,6 +445,7 @@ int main(int argc, char** argv) {
     }
 
     if (bench) {
+        printf("batch_size: %u\n", batch_size);
         printf("load_s: %.4f\n", stats.load_s);
         printf("graph_capture_ms: %.3f\n", stats.graph_capture_ms);
         printf("prefill_tokens: %u\n", stats.prefill_tokens);
@@ -288,16 +454,34 @@ int main(int argc, char** argv) {
         printf("decode_tokens: %u\n", stats.decode_tokens);
         printf("decode_ms: %.3f\n", stats.decode_ms);
         printf("decode_tok_s: %.2f\n", decode_tok_s);
+        if (batch_size > 1u) {
+            printf("agg_decode_tok_s: %.2f\n", decode_tok_s);
+            printf("per_user_decode_tok_s: %.2f\n", per_user_tok_s);
+        }
         printf("mtp_accept_rate: %.4f\n", mtp_accept);
         if (stats.mtp_cycles > 0) {
             printf("mtp_accepted_per_cycle: %.4f\n", mtp_per_cycle);
         }
         printf("peak_gpu_gb: %.3f\n", stats.peak_gpu_gb);
-        printf("generated_token_ids:");
-        for (int32_t id : output_tokens) printf(" %d", id);
-        printf("\n");
+        if (batch_size > 1u) {
+            for (uint32_t s = 0; s < batch_outputs.size(); ++s) {
+                printf("session_%u_token_ids:", s);
+                for (int32_t id : batch_outputs[s]) printf(" %d", id);
+                printf("\n");
+            }
+        } else {
+            printf("generated_token_ids:");
+            for (int32_t id : output_tokens) printf(" %d", id);
+            printf("\n");
+        }
     } else if (bench_json_path.empty()) {
-        printf("%s\n", qwen4_format_token_ids(output_tokens).c_str());
+        if (batch_size > 1u) {
+            for (uint32_t s = 0; s < batch_outputs.size(); ++s) {
+                printf("session %u: %s\n", s, qwen4_format_token_ids(batch_outputs[s]).c_str());
+            }
+        } else {
+            printf("%s\n", qwen4_format_token_ids(output_tokens).c_str());
+        }
     }
 
     qwen4_engine_free(eng);

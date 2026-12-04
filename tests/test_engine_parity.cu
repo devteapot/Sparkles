@@ -1689,6 +1689,271 @@ static bool test_mtp_parity_and_rollback() {
     return true;
 }
 
+/* ============================================================================
+ * Test 6: Batched Multi-Session Parity (B=4, B=8, B=16 vs independent B=1,
+ *         cross-session isolation, QSA dense->sparse + PLE EOS + FP8 KV/Idx,
+ *         and CUDA Graph vs Eager 0.000e+00 parity!)
+ * ============================================================================ */
+static bool test_batched_multisession_parity() {
+    printf("[Test 6] Batched Multi-Session Parity (B=4, B=8 BF16 & B=8, B=16 Recipe-B NVFP4+FP8, Graph vs Eager)...\n");
+
+    /* 6A: Full 4-layer BF16 model (GDN + PLE + QSA dense->sparse@20 + MoE) at B=4 and B=8 */
+    {
+        Qwen4Config c = make_tiny_config();
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, false, 7777);
+
+        /* 8 distinct prompts of varying lengths (11..23 tokens, crossing sparse threshold 20 & containing PLE EOS!) */
+        std::vector<std::vector<int32_t>> all_prompts(8);
+        for (uint32_t s = 0; s < 8u; ++s) {
+            const uint32_t len = 11u + s * 2u; /* 11, 13, 15, 17, 19, 21, 23, 25 -> mixed dense & sparse! */
+            all_prompts[s].resize(len);
+            for (uint32_t i = 0; i < len; ++i) {
+                if (i == 4u + (s % 3u)) {
+                    all_prompts[s][i] = c.ple_eos_id;
+                } else {
+                    all_prompts[s][i] = (int32_t)(((s + 1u) * 37u + i * 19u + 5u) % (c.vocab_size - 4u));
+                }
+            }
+        }
+
+        const uint32_t N_STEPS = 8u;
+        /* Independent B=1 reference runs */
+        std::vector<std::vector<int32_t>> ref_tokens(8);
+        std::vector<std::vector<std::vector<float>>> ref_logits(8);
+        {
+            Qwen4RuntimeOptions o1;
+            o1.max_ctx = 64;
+            o1.max_batch = 1;
+            o1.prefill_chunk = 8;
+            o1.use_cuda_graph = false;
+            o1.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng1 = upload_ref_model(rm, o1, ptrs);
+            assert(eng1 != nullptr);
+
+            for (uint32_t s = 0; s < 8u; ++s) {
+                qwen4_engine_reset(eng1);
+                int32_t tok = 0;
+                std::vector<float> lg0(c.vocab_size);
+                assert(qwen4_engine_prefill_session(eng1, 0u, all_prompts[s].data(),
+                                                     (uint32_t)all_prompts[s].size(), &tok, lg0.data()));
+                ref_tokens[s].push_back(tok);
+                ref_logits[s].push_back(lg0);
+                for (uint32_t step = 1u; step < N_STEPS; ++step) {
+                    int32_t next_tok = 0;
+                    std::vector<float> lg(c.vocab_size);
+                    assert(qwen4_engine_decode_step(eng1, tok, &next_tok, lg.data()));
+                    ref_tokens[s].push_back(next_tok);
+                    ref_logits[s].push_back(lg);
+                    tok = next_tok;
+                }
+            }
+            qwen4_engine_free(eng1);
+            for (void* p : ptrs) cudaFree(p);
+        }
+
+        for (uint32_t B : {4u, 8u}) {
+            /* Eager batched decode with full logit check vs B=1 */
+            Qwen4RuntimeOptions ob;
+            ob.max_ctx = 64;
+            ob.max_batch = B;
+            ob.prefill_chunk = 8;
+            ob.use_cuda_graph = false;
+            ob.greedy = true;
+            std::vector<void*> ptrs_e;
+            Qwen4Engine* eng_e = upload_ref_model(rm, ob, ptrs_e);
+            assert(eng_e != nullptr);
+
+            std::vector<int32_t> cur_toks(B), next_toks(B);
+            std::vector<std::vector<int32_t>> eager_toks(B);
+            float max_logit_err = 0.0f;
+            for (uint32_t s = 0; s < B; ++s) {
+                std::vector<float> lg0(c.vocab_size);
+                assert(qwen4_engine_prefill_session(eng_e, s, all_prompts[s].data(),
+                                                     (uint32_t)all_prompts[s].size(), &cur_toks[s], lg0.data()));
+                max_logit_err = std::max(max_logit_err, max_abs_diff(lg0, ref_logits[s][0]));
+                eager_toks[s].push_back(cur_toks[s]);
+            }
+            for (uint32_t step = 1u; step < N_STEPS; ++step) {
+                std::vector<float> blg((size_t)B * c.vocab_size);
+                assert(qwen4_engine_decode_batch_step(eng_e, B, cur_toks.data(), next_toks.data(), blg.data()));
+                for (uint32_t s = 0; s < B; ++s) {
+                    std::vector<float> slg(blg.begin() + (size_t)s * c.vocab_size,
+                                           blg.begin() + (size_t)(s + 1u) * c.vocab_size);
+                    max_logit_err = std::max(max_logit_err, max_abs_diff(slg, ref_logits[s][step]));
+                    eager_toks[s].push_back(next_toks[s]);
+                    cur_toks[s] = next_toks[s];
+                }
+            }
+            qwen4_engine_free(eng_e);
+            for (void* p : ptrs_e) cudaFree(p);
+
+            /* CUDA-Graph batched decode via qwen4_engine_generate_batch + post-step logit check */
+            ob.use_cuda_graph = true;
+            std::vector<void*> ptrs_g;
+            Qwen4Engine* eng_g = upload_ref_model(rm, ob, ptrs_g);
+            assert(eng_g != nullptr);
+
+            std::vector<std::vector<int32_t>> sub_prompts(all_prompts.begin(), all_prompts.begin() + B);
+            std::vector<std::vector<int32_t>> graph_toks;
+            Qwen4BenchStats st{};
+            assert(qwen4_engine_generate_batch(eng_g, sub_prompts, N_STEPS, graph_toks, &st));
+
+            /* Verify CUDA Graph vs Eager exact token match + logit parity on next step */
+            float graph_vs_eager_err = 0.0f;
+            bool tok_match_graph = true;
+            {
+                std::vector<int32_t> g_cur(B), g_nxt(B);
+                for (uint32_t s = 0; s < B; ++s) g_cur[s] = graph_toks[s].back();
+                std::vector<float> g_lg((size_t)B * c.vocab_size);
+                assert(qwen4_engine_decode_batch_step(eng_g, B, g_cur.data(), g_nxt.data(), g_lg.data()));
+
+                /* Run same extra step in a fresh Eager engine */
+                ob.use_cuda_graph = false;
+                std::vector<void*> ptrs_e2;
+                Qwen4Engine* eng_e2 = upload_ref_model(rm, ob, ptrs_e2);
+                assert(eng_e2 != nullptr);
+                std::vector<std::vector<int32_t>> e2_toks;
+                assert(qwen4_engine_generate_batch(eng_e2, sub_prompts, N_STEPS, e2_toks, nullptr));
+                if (e2_toks != graph_toks) tok_match_graph = false;
+                std::vector<float> e2_lg((size_t)B * c.vocab_size);
+                assert(qwen4_engine_decode_batch_step(eng_e2, B, g_cur.data(), g_nxt.data(), e2_lg.data()));
+                graph_vs_eager_err = max_abs_diff(g_lg, e2_lg);
+                qwen4_engine_free(eng_e2);
+                for (void* p : ptrs_e2) cudaFree(p);
+            }
+            qwen4_engine_free(eng_g);
+            for (void* p : ptrs_g) cudaFree(p);
+
+            bool tok_match_b1 = true;
+            for (uint32_t s = 0; s < B; ++s) {
+                if (eager_toks[s] != ref_tokens[s]) tok_match_b1 = false;
+                /* graph_toks stops at EOS per session, so verify prefix matches ref_tokens exactly */
+                if (graph_toks[s].empty() || graph_toks[s].size() > ref_tokens[s].size()) tok_match_graph = false;
+                for (size_t i = 0; i < graph_toks[s].size() && i < ref_tokens[s].size(); ++i) {
+                    if (graph_toks[s][i] != ref_tokens[s][i]) tok_match_graph = false;
+                }
+            }
+            printf("  BF16     B=%-2u vs B=1 max_abs_diff = %.3e, exact_tokens=%s, Graph_vs_Eager=%.3e (%s)\n",
+                   B, max_logit_err, tok_match_b1 ? "YES" : "NO",
+                   graph_vs_eager_err, tok_match_graph ? "YES" : "NO");
+            if (max_logit_err >= 1e-4f || !tok_match_b1 || graph_vs_eager_err != 0.0f || !tok_match_graph) {
+                fprintf(stderr, "FAIL: Batched BF16 parity failed for B=%u!\n", B);
+                return false;
+            }
+        }
+    }
+
+    /* 6B: Recipe-B (NVFP4 + FP8_ROW + BF16) + --kv-fp8 --indexer-fp8 at B=4, B=8, B=16 (exercises dedup + batch-pack MoE!) */
+    {
+        Qwen4Config c = make_tiny_config();
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 8888);
+        const char* path = "/tmp/test_qwen4_batch_recipe_b.q4gb10";
+        assert(write_q4gb10_file(path, rm, true, true));
+
+        std::vector<std::vector<int32_t>> all_prompts(16);
+        for (uint32_t s = 0; s < 16u; ++s) {
+            const uint32_t len = 10u + (s % 6u) * 3u; /* 10..25 tokens */
+            all_prompts[s].resize(len);
+            for (uint32_t i = 0; i < len; ++i) {
+                all_prompts[s][i] = (int32_t)(((s + 3u) * 29u + i * 13u + 7u) % (c.vocab_size - 4u));
+            }
+        }
+
+        const uint32_t N_STEPS = 6u;
+        std::vector<std::vector<int32_t>> ref_tokens(16);
+        std::vector<std::vector<float>> ref_last_logits(16);
+        {
+            Qwen4RuntimeOptions o1;
+            o1.max_ctx = 64;
+            o1.max_batch = 1;
+            o1.prefill_chunk = 16;
+            o1.kv_fp8 = true;
+            o1.indexer_fp8 = true;
+            o1.use_cuda_graph = false;
+            o1.greedy = true;
+            Qwen4Engine* eng1 = qwen4_engine_load(path, nullptr, o1);
+            assert(eng1 != nullptr);
+            for (uint32_t s = 0; s < 16u; ++s) {
+                qwen4_engine_reset(eng1);
+                int32_t tok = 0;
+                assert(qwen4_engine_prefill_session(eng1, 0u, all_prompts[s].data(),
+                                                     (uint32_t)all_prompts[s].size(), &tok, nullptr));
+                ref_tokens[s].push_back(tok);
+                for (uint32_t step = 1u; step < N_STEPS; ++step) {
+                    int32_t nt = 0;
+                    std::vector<float> lg(c.vocab_size);
+                    assert(qwen4_engine_decode_step(eng1, tok, &nt, (step + 1u == N_STEPS) ? lg.data() : nullptr));
+                    ref_tokens[s].push_back(nt);
+                    if (step + 1u == N_STEPS) ref_last_logits[s] = std::move(lg);
+                    tok = nt;
+                }
+            }
+            qwen4_engine_free(eng1);
+        }
+
+        for (uint32_t B : {4u, 8u, 16u}) {
+            Qwen4RuntimeOptions ob;
+            ob.max_ctx = 64;
+            ob.max_batch = B;
+            ob.prefill_chunk = 16;
+            ob.kv_fp8 = true;
+            ob.indexer_fp8 = true;
+            ob.use_cuda_graph = true;
+            ob.greedy = true;
+            Qwen4Engine* eng_g = qwen4_engine_load(path, nullptr, ob);
+            assert(eng_g != nullptr);
+
+            std::vector<std::vector<int32_t>> sub_prompts(all_prompts.begin(), all_prompts.begin() + B);
+            std::vector<std::vector<int32_t>> graph_toks;
+            assert(qwen4_engine_generate_batch(eng_g, sub_prompts, N_STEPS, graph_toks, nullptr));
+
+            /* Also verify final step logits vs independent B=1 */
+            ob.use_cuda_graph = false;
+            Qwen4Engine* eng_e = qwen4_engine_load(path, nullptr, ob);
+            assert(eng_e != nullptr);
+            std::vector<int32_t> cur(B), nxt(B);
+            for (uint32_t s = 0; s < B; ++s) {
+                assert(qwen4_engine_prefill_session(eng_e, s, all_prompts[s].data(),
+                                                     (uint32_t)all_prompts[s].size(), &cur[s], nullptr));
+            }
+            float max_err = 0.0f;
+            for (uint32_t step = 1u; step < N_STEPS; ++step) {
+                std::vector<float> blg((size_t)B * c.vocab_size);
+                assert(qwen4_engine_decode_batch_step(eng_e, B, cur.data(), nxt.data(),
+                                                      (step + 1u == N_STEPS) ? blg.data() : nullptr));
+                if (step + 1u == N_STEPS) {
+                    for (uint32_t s = 0; s < B; ++s) {
+                        std::vector<float> slg(blg.begin() + (size_t)s * c.vocab_size,
+                                               blg.begin() + (size_t)(s + 1u) * c.vocab_size);
+                        max_err = std::max(max_err, max_abs_diff(slg, ref_last_logits[s]));
+                    }
+                }
+                cur = nxt;
+            }
+            qwen4_engine_free(eng_e);
+            qwen4_engine_free(eng_g);
+
+            bool match = true;
+            for (uint32_t s = 0; s < B; ++s) {
+                if (graph_toks[s].empty() || graph_toks[s].size() > ref_tokens[s].size()) match = false;
+                for (size_t i = 0; i < graph_toks[s].size() && i < ref_tokens[s].size(); ++i) {
+                    if (graph_toks[s][i] != ref_tokens[s][i]) match = false;
+                }
+            }
+            printf("  Recipe-B B=%-2u (FP8 KV+Idx, CUDA Graph) vs B=1 max_abs_diff = %.3e, exact_tokens=%s\n",
+                   B, max_err, match ? "YES" : "NO");
+            if (max_err >= 1e-4f || !match) {
+                fprintf(stderr, "FAIL: Batched Recipe-B parity failed for B=%u!\n", B);
+                return false;
+            }
+        }
+        remove(path);
+    }
+
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -1696,6 +1961,7 @@ int main() {
     if (!test_q4gb10_file_recipe_b_and_flags()) return 1;
     if (!test_mtp_parity_and_rollback()) return 1;
     if (!test_external_ple_shards_and_cli()) return 1;
+    if (!test_batched_multisession_parity()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }
