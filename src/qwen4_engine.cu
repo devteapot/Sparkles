@@ -1432,8 +1432,11 @@ static bool run_qsa_block(
     float* ik_cache, void* block_key, float* block_key_scale,
     uint32_t pos0, uint32_t T, const DecodeControl* ctrl,
     bool cache_only = false,
-    const uint32_t* d_valid_T = nullptr)
+    const uint32_t* d_valid_T = nullptr,
+    int* out_blk_mode = nullptr, const float** out_blk_w_scales = nullptr)
 {
+    if (out_blk_mode) *out_blk_mode = 1;
+    if (out_blk_w_scales) *out_blk_w_scales = nullptr;
     const uint32_t E   = eng->cfg.hidden_size;
     const uint32_t H   = eng->cfg.num_attn_heads;
     const uint32_t Hkv = eng->cfg.num_kv_heads;
@@ -1685,6 +1688,21 @@ static bool run_qsa_block(
         CUDA_CHECK(cudaGetLastError());
     }
 
+    if (out_blk_mode && out_blk_w_scales && T >= 32u && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
+        !qsa.o_proj.diag_scale && (qsa.o_proj.dtype == Q4GB10_DTYPE_FP8_ROW || qsa.o_proj.dtype == Q4GB10_DTYPE_NVFP4) &&
+        ((H * D) & 15u) == 0u && (E & 15u) == 0u && E <= eng->max_linear_K) {
+        const uint32_t Tp = (uint32_t)q4gb10_align_up(T, 16ull);
+        if (Tp <= eng->Tp_cap) {
+            quantize_x_to_fp8_async(eng, eng->d_attn_o, T, Tp, H * D);
+            bool o_bf16 = false;
+            const float* o_wsc = nullptr;
+            if (run_w4a8_or_fp8_matmul_raw(eng, qsa.o_proj, eng->d_x_fp8, E, Tp, H * D, eng->d_lt_w_row_scale, &o_wsc, &o_bf16)) {
+                *out_blk_mode = o_bf16 ? 2 : 3;
+                *out_blk_w_scales = o_wsc;
+                return true;
+            }
+        }
+    }
     if (!linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, T, E, H * D)) return false;
     return true;
 }
@@ -2534,7 +2552,9 @@ static bool enqueue_trunk_forward(
             void*  bk  = (uint8_t*)eng->d_block_key[il] + (uint64_t)sess * eng->bk_stride_b;
             float* bks = eng->d_block_key_scale[il] ? (eng->d_block_key_scale[il] + (uint64_t)sess * eng->bk_scale_stride) : nullptr;
             if (!run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ikc, bk, bks,
-                               pos0, T, ctrl, false)) return false;
+                               pos0, T, ctrl, false, nullptr,
+                               fuse_mlp_hc ? &blk_mode : nullptr,
+                               fuse_mlp_hc ? &blk_w_scales : nullptr)) return false;
         } else {
             if (!run_gdn_block(eng, il, lw.gdn, T, take_snaps, sess,
                                fuse_mlp_hc ? &blk_mode : nullptr,
