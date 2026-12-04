@@ -18,6 +18,7 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,6 +105,7 @@ struct Qwen4Engine {
     cudaEvent_t       ev_moe_fork       = nullptr;
     cudaEvent_t       ev_moe_join       = nullptr;
     cublasHandle_t    cublas            = nullptr;
+    cublasLtHandle_t  cublas_lt         = nullptr;
     cudaGraph_t       decode_graph      = nullptr;
     cudaGraphExec_t   decode_graph_exec = nullptr;
     bool              graph_captured    = false;
@@ -113,6 +115,7 @@ struct Qwen4Engine {
 
     /* Arena capacities */
     uint32_t T_cap               = 0;
+    uint32_t Tp_cap              = 0;
     uint32_t n_block_cap         = 0;
     uint32_t sel_stride          = 0;
     uint32_t prefill_w_tile_rows = 0;
@@ -190,9 +193,25 @@ struct Qwen4Engine {
     int32_t* d_moe_lists     = nullptr;
     int32_t* d_moe_counts    = nullptr;
 
-    /* Prefill BF16 cuBLAS scratch */
+    /* Prefill cuBLAS / cuBLASLt scratch & cached algo heuristics */
     __nv_bfloat16* d_x_bf16      = nullptr;
     __nv_bfloat16* d_w_tile_bf16 = nullptr;
+    void*          d_lt_ws       = nullptr;
+    size_t         lt_ws_bytes   = 0;
+    float*         d_lt_one         = nullptr;
+    float*         d_lt_amax_tmp    = nullptr;
+    float*         d_lt_x_scale     = nullptr; /* [Tp_cap] per-token FP8 activation scales */
+    float*         d_lt_w_row_scale = nullptr; /* [max_linear_K] per-row W4A8 NVFP4->FP8 scales */
+    uint8_t*       d_x_fp8       = nullptr;
+    uint8_t*       d_x_nvfp4_q   = nullptr;
+    uint8_t*       d_x_nvfp4_sf  = nullptr;
+    float*         d_lt_raw_f32  = nullptr;
+    struct LtAlgoEntry {
+        cublasLtMatmulAlgo_t algo{};
+        bool valid       = false;
+        bool out_is_bf16 = false;
+    };
+    std::unordered_map<uint64_t, LtAlgoEntry> lt_algo_cache;
 
     /* Logits buffer ([4, vocab_size] for T<=4 verify/decode) */
     float* d_logits = nullptr;
@@ -378,9 +397,219 @@ static bool launch_gemv_typed(
     return launch_gemv_shape_tuned<DTYPE, 8>(eng, out, w, x, T, N, K, Kp, stream);
 }
 
+static inline uint64_t make_lt_algo_key(uint32_t kind, uint32_t N, uint32_t Tp, uint32_t K) {
+    return ((uint64_t)kind << 56) | ((uint64_t)(N & 0xFFFFFu) << 36) |
+           ((uint64_t)(Tp & 0x3FFFFu) << 18) | (uint64_t)(K & 0x3FFFFu);
+}
+
+static void quantize_x_to_fp8_async(Qwen4Engine* eng, const float* x_f32, uint32_t T, uint32_t Tp, uint32_t K) {
+    quant_f32_to_fp8_pertoken_kernel<<<Tp, 256, 0, eng->stream>>>(
+        eng->d_x_fp8, eng->d_lt_x_scale, x_f32, T, Tp, K);
+}
+
+static bool run_cublaslt_fp8_matmul_raw(
+    Qwen4Engine* eng,
+    const uint8_t* d_W_fp8,
+    const uint8_t* d_X_fp8,
+    uint32_t N, uint32_t Tp, uint32_t K,
+    bool* out_is_bf16)
+{
+    const uint64_t key = make_lt_algo_key(0u, N, Tp, K);
+    auto it = eng->lt_algo_cache.find(key);
+
+    auto build_desc_layouts = [&](cudaDataType_t out_type,
+                                  cublasLtMatmulDesc_t& desc,
+                                  cublasLtMatrixLayout_t& layA,
+                                  cublasLtMatrixLayout_t& layB,
+                                  cublasLtMatrixLayout_t& layC,
+                                  cublasLtMatrixLayout_t& layD) -> bool {
+        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+        cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+        const void* pScale = eng->d_lt_one;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pScale, sizeof(pScale));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pScale, sizeof(pScale));
+        cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, K, N, K);
+        cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, K, Tp, K);
+        cublasLtMatrixLayoutCreate(&layC, out_type, N, Tp, N);
+        cublasLtMatrixLayoutCreate(&layD, out_type, N, Tp, N);
+        return true;
+    };
+
+    if (it == eng->lt_algo_cache.end()) {
+        Qwen4Engine::LtAlgoEntry entry{};
+        cudaDataType_t try_types[2] = {CUDA_R_32F, CUDA_R_16BF};
+        for (int ti = 0; ti < 2 && !entry.valid; ++ti) {
+            cublasLtMatmulDesc_t desc = nullptr;
+            cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
+            if (!build_desc_layouts(try_types[ti], desc, layA, layB, layC, layD)) continue;
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                 &eng->lt_ws_bytes, sizeof(eng->lt_ws_bytes));
+            cublasLtMatmulHeuristicResult_t heur[8];
+            int ret = 0;
+            cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+                eng->cublas_lt, desc, layA, layB, layC, layD, pref, 8, heur, &ret);
+            if (st == CUBLAS_STATUS_SUCCESS && ret > 0) {
+                for (int a = 0; a < ret; ++a) {
+                    if (heur[a].state != CUBLAS_STATUS_SUCCESS) continue;
+                    entry.algo = heur[a].algo;
+                    entry.valid = true;
+                    entry.out_is_bf16 = (try_types[ti] == CUDA_R_16BF);
+                    break;
+                }
+            }
+            cublasLtMatmulPreferenceDestroy(pref);
+            cublasLtMatrixLayoutDestroy(layA);
+            cublasLtMatrixLayoutDestroy(layB);
+            cublasLtMatrixLayoutDestroy(layC);
+            cublasLtMatrixLayoutDestroy(layD);
+            cublasLtMatmulDescDestroy(desc);
+        }
+        it = eng->lt_algo_cache.emplace(key, entry).first;
+    }
+
+    if (!it->second.valid) return false;
+    const cudaDataType_t out_type = it->second.out_is_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
+    if (!build_desc_layouts(out_type, desc, layA, layB, layC, layD)) return false;
+
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t st = cublasLtMatmul(
+        eng->cublas_lt, desc, &alpha,
+        d_W_fp8, layA, d_X_fp8, layB,
+        &beta, eng->d_lt_raw_f32, layC, eng->d_lt_raw_f32, layD,
+        &it->second.algo, eng->d_lt_ws, eng->lt_ws_bytes, eng->stream);
+
+    cublasLtMatrixLayoutDestroy(layA);
+    cublasLtMatrixLayoutDestroy(layB);
+    cublasLtMatrixLayoutDestroy(layC);
+    cublasLtMatrixLayoutDestroy(layD);
+    cublasLtMatmulDescDestroy(desc);
+    if (st != CUBLAS_STATUS_SUCCESS) return false;
+    *out_is_bf16 = it->second.out_is_bf16;
+    return true;
+}
+
+static bool run_cublaslt_nvfp4_prefill(
+    Qwen4Engine* eng, float* out, const WeightTensor& w, const float* x_f32,
+    uint32_t T, uint32_t N, uint32_t K)
+{
+    const uint32_t Np = (w.stored_dims[0] > 0) ? (uint32_t)w.stored_dims[0] : (uint32_t)q4gb10_align_up(N, 128ull);
+    const uint32_t Kp = (w.stored_dims[1] > 0) ? (uint32_t)w.stored_dims[1] : (uint32_t)q4gb10_align_up(K, 64ull);
+    const uint32_t Tp = (uint32_t)q4gb10_align_up(T, 128ull);
+    if ((Np & 127u) != 0u || (Kp & 63u) != 0u || Np > eng->max_linear_K || Kp > eng->max_linear_K || Tp > eng->Tp_cap) {
+        return false;
+    }
+
+    /* Dynamic NVFP4 activation quantization (128x4 swizzled UE4M3 block-16 scales, zero host sync!) */
+    const uint64_t n = (uint64_t)T * K;
+    const uint32_t n_blk = (uint32_t)std::min<uint64_t>(256ull, std::max<uint64_t>(1ull, (n + 1023ull) / 1024ull));
+    tensor_amax_stage1_kernel<<<n_blk, 256, 0, eng->stream>>>(eng->d_lt_amax_tmp, x_f32, n);
+    tensor_amax_finalize_kernel<<<1, 256, 0, eng->stream>>>(eng->d_lt_x_scale, eng->d_lt_amax_tmp, n_blk, 6.0f * 448.0f);
+    const uint64_t total_blks = (uint64_t)Tp * (Kp >> 4);
+    quant_f32_to_nvfp4_pad_kernel<<<(total_blks + 255ull) / 256ull, 256, 0, eng->stream>>>(
+        eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf, x_f32, eng->d_lt_x_scale, T, Tp, K, Kp);
+
+    const uint64_t key = make_lt_algo_key(1u, Np, Tp, Kp);
+    auto it = eng->lt_algo_cache.find(key);
+
+    auto build_desc_layouts = [&](cudaDataType_t out_type,
+                                  cublasLtMatmulDesc_t& desc,
+                                  cublasLtMatrixLayout_t& layA,
+                                  cublasLtMatrixLayout_t& layB,
+                                  cublasLtMatrixLayout_t& layC,
+                                  cublasLtMatrixLayout_t& layD) -> bool {
+        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+        cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+        cublasLtMatmulMatrixScale_t smode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof(smode));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode));
+        const void* pA = w.block_scales;
+        const void* pB = eng->d_x_nvfp4_sf;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pA, sizeof(pA));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pB, sizeof(pB));
+        cublasLtMatrixLayoutCreate(&layA, CUDA_R_4F_E2M1, Kp, Np, Kp);
+        cublasLtMatrixLayoutCreate(&layB, CUDA_R_4F_E2M1, Kp, Tp, Kp);
+        cublasLtMatrixLayoutCreate(&layC, out_type, Np, Tp, Np);
+        cublasLtMatrixLayoutCreate(&layD, out_type, Np, Tp, Np);
+        return true;
+    };
+
+    if (it == eng->lt_algo_cache.end()) {
+        Qwen4Engine::LtAlgoEntry entry{};
+        cudaDataType_t try_types[2] = {CUDA_R_32F, CUDA_R_16BF};
+        for (int ti = 0; ti < 2 && !entry.valid; ++ti) {
+            cublasLtMatmulDesc_t desc = nullptr;
+            cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
+            if (!build_desc_layouts(try_types[ti], desc, layA, layB, layC, layD)) continue;
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                 &eng->lt_ws_bytes, sizeof(eng->lt_ws_bytes));
+            cublasLtMatmulHeuristicResult_t heur[8];
+            int ret = 0;
+            cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+                eng->cublas_lt, desc, layA, layB, layC, layD, pref, 8, heur, &ret);
+            if (st == CUBLAS_STATUS_SUCCESS && ret > 0) {
+                for (int a = 0; a < ret; ++a) {
+                    if (heur[a].state != CUBLAS_STATUS_SUCCESS) continue;
+                    entry.algo = heur[a].algo;
+                    entry.valid = true;
+                    entry.out_is_bf16 = (try_types[ti] == CUDA_R_16BF);
+                    break;
+                }
+            }
+            cublasLtMatmulPreferenceDestroy(pref);
+            cublasLtMatrixLayoutDestroy(layA);
+            cublasLtMatrixLayoutDestroy(layB);
+            cublasLtMatrixLayoutDestroy(layC);
+            cublasLtMatrixLayoutDestroy(layD);
+            cublasLtMatmulDescDestroy(desc);
+        }
+        it = eng->lt_algo_cache.emplace(key, entry).first;
+    }
+
+    if (!it->second.valid) return false;
+    const cudaDataType_t out_type = it->second.out_is_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
+    if (!build_desc_layouts(out_type, desc, layA, layB, layC, layD)) return false;
+
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t st = cublasLtMatmul(
+        eng->cublas_lt, desc, &alpha,
+        w.data, layA, eng->d_x_nvfp4_q, layB,
+        &beta, eng->d_lt_raw_f32, layC, eng->d_lt_raw_f32, layD,
+        &it->second.algo, eng->d_lt_ws, eng->lt_ws_bytes, eng->stream);
+
+    cublasLtMatrixLayoutDestroy(layA);
+    cublasLtMatrixLayoutDestroy(layB);
+    cublasLtMatrixLayoutDestroy(layC);
+    cublasLtMatrixLayoutDestroy(layD);
+    cublasLtMatmulDescDestroy(desc);
+    if (st != CUBLAS_STATUS_SUCCESS) return false;
+
+    const uint64_t total4 = (uint64_t)T * (N >> 2);
+    if (it->second.out_is_bf16) {
+        cublaslt_scale_epilogue_kernel<true, false, false><<<(total4 + 255ull) / 256ull, 256, 0, eng->stream>>>(
+            out, eng->d_lt_raw_f32, w.scales, eng->d_lt_x_scale, 1.0f, T, N, Np, 0u, N);
+    } else {
+        cublaslt_scale_epilogue_kernel<false, false, false><<<(total4 + 255ull) / 256ull, 256, 0, eng->stream>>>(
+            out, eng->d_lt_raw_f32, w.scales, eng->d_lt_x_scale, 1.0f, T, N, Np, 0u, N);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 static bool linear_forward(
     Qwen4Engine* eng, float* out, const WeightTensor& w, const float* x,
-    uint32_t T, uint32_t N, uint32_t K, cudaStream_t stream_override = nullptr)
+    uint32_t T, uint32_t N, uint32_t K, cudaStream_t stream_override = nullptr,
+    bool reuse_x = false)
 {
     cudaStream_t st = stream_override ? stream_override : eng->stream;
     const float* xin = x;
@@ -388,6 +617,7 @@ static bool linear_forward(
         const uint64_t n = (uint64_t)T * K;
         mul_diag_scale_kernel<<<(n + 255u) / 256u, 256, 0, st>>>(eng->d_diag_tmp, x, w.diag_scale, T, K);
         xin = eng->d_diag_tmp;
+        reuse_x = false;
     }
 
     if (T <= 8u) {
@@ -401,10 +631,78 @@ static bool linear_forward(
         }
     }
 
-    /* Prefill (T > 8): convert activation X to BF16 once, run Blackwell Tensor Core cublasGemmEx */
-    const uint64_t xn = (uint64_t)T * K;
-    f32_to_bf16_kernel<<<(xn + 255u) / 256u, 256, 0, eng->stream>>>(eng->d_x_bf16, xin, xn);
-    CUDA_CHECK(cudaGetLastError());
+    /* Ultra-skinny BF16 prefill GEMM (N <= 8: hc.inject [4, 8192], shared_exp_gate [1, 2048]):
+     * Direct FP32 x BF16 1-pass kernel eliminates 64 MB f32_to_bf16 conversion + cuBLAS call! */
+    if (w.dtype == Q4GB10_DTYPE_BF16 && N <= 8u && (K & 7u) == 0u && (((uintptr_t)xin & 15u) == 0u)) {
+        gemm_skinny_bf16_prefill_kernel<<<dim3(N, T), 256, 0, st>>>(
+            out, (const __nv_bfloat16*)w.data, xin, T, N, K);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    /* Native cuBLASLt 13.1.1.3 FP8 (212 TFLOPS) & NVFP4 VEC16_UE4M3 (368 TFLOPS) prefill paths */
+    if (eng->cublas_lt && eng->opts.prefill_mode != 2u && T >= 32u && (K & 15u) == 0u && (N & 15u) == 0u) {
+        if (w.dtype == Q4GB10_DTYPE_FP8_ROW && N <= eng->max_linear_K) {
+            const uint32_t Tp = (uint32_t)q4gb10_align_up(T, 16ull);
+            if (Tp <= eng->Tp_cap) {
+                if (!reuse_x) quantize_x_to_fp8_async(eng, xin, T, Tp, K);
+                bool out_bf16 = false;
+                if (run_cublaslt_fp8_matmul_raw(eng, (const uint8_t*)w.data, eng->d_x_fp8, N, Tp, K, &out_bf16)) {
+                    const uint64_t total4 = (uint64_t)T * (N >> 2);
+                    if (out_bf16) {
+                        cublaslt_scale_epilogue_kernel<true, true><<<(total4 + 255ull) / 256ull, 256, 0, eng->stream>>>(
+                            out, eng->d_lt_raw_f32, w.scales, eng->d_lt_x_scale, 1.0f, T, N, N, 0u, N);
+                    } else {
+                        cublaslt_scale_epilogue_kernel<false, true><<<(total4 + 255ull) / 256ull, 256, 0, eng->stream>>>(
+                            out, eng->d_lt_raw_f32, w.scales, eng->d_lt_x_scale, 1.0f, T, N, N, 0u, N);
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                    return true;
+                }
+            }
+        } else if (w.dtype == Q4GB10_DTYPE_NVFP4) {
+            if (eng->opts.prefill_mode == 0u) {
+                if (run_cublaslt_nvfp4_prefill(eng, out, w, xin, T, N, K)) return true;
+            }
+            /* Mode 1 (or fallback): W4A8 NVFP4->FP8 + cuBLASLt FP8 TC (212 TFLOPS, zero W4A4 act quant!) */
+            const uint32_t Tp = (uint32_t)q4gb10_align_up(T, 16ull);
+            const uint32_t Kp = (w.stored_dims[1] > 0) ? (uint32_t)w.stored_dims[1] : K;
+            if (Tp <= eng->Tp_cap && N <= eng->max_linear_K && (K & 15u) == 0u) {
+                if (!reuse_x) quantize_x_to_fp8_async(eng, xin, T, Tp, K);
+                const uint32_t fp8_tile_cap = (uint32_t)(((uint64_t)eng->prefill_w_tile_rows * eng->max_linear_K * 2ull) / std::max(1u, K));
+                const uint32_t tile_rows = std::max(16u, std::min(N, (fp8_tile_cap & ~15u)));
+                uint8_t* w_fp8_buf = (uint8_t*)eng->d_w_tile_bf16;
+                bool all_lt_ok = true;
+                for (uint32_t row0 = 0; row0 < N; row0 += tile_rows) {
+                    const uint32_t nr = std::min(tile_rows, N - row0);
+                    dequant_nvfp4_to_fp8_perrow_kernel<<<(nr + 3u) / 4u, 128, 0, eng->stream>>>(
+                        w_fp8_buf, eng->d_lt_w_row_scale, (const uint8_t*)w.data, w.block_scales, w.scales,
+                        row0, nr, K, Kp);
+                    bool out_bf16 = false;
+                    if (!run_cublaslt_fp8_matmul_raw(eng, w_fp8_buf, eng->d_x_fp8, nr, Tp, K, &out_bf16)) {
+                        all_lt_ok = false;
+                        break;
+                    }
+                    const uint64_t total4 = (uint64_t)T * (nr >> 2);
+                    if (out_bf16) {
+                        cublaslt_scale_epilogue_kernel<true, true, true><<<(total4 + 255ull) / 256ull, 256, 0, eng->stream>>>(
+                            out, eng->d_lt_raw_f32, eng->d_lt_w_row_scale, eng->d_lt_x_scale, 1.0f, T, nr, nr, row0, N);
+                    } else {
+                        cublaslt_scale_epilogue_kernel<false, true, true><<<(total4 + 255ull) / 256ull, 256, 0, eng->stream>>>(
+                            out, eng->d_lt_raw_f32, eng->d_lt_w_row_scale, eng->d_lt_x_scale, 1.0f, T, nr, nr, row0, N);
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                }
+                if (all_lt_ok) return true;
+            }
+        }
+    }
+
+    /* Prefill fallback (BF16 weights or small T=9..31 or prefill_mode==2): BF16 Tensor Core cublasGemmEx */
+    if (!reuse_x) {
+        const uint64_t xn = (uint64_t)T * K;
+        f32_to_bf16_kernel<<<(xn + 255u) / 256u, 256, 0, eng->stream>>>(eng->d_x_bf16, xin, xn);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     const float alpha = 1.0f, beta = 0.0f;
     if (w.dtype == Q4GB10_DTYPE_BF16) {
@@ -581,8 +879,13 @@ static bool run_gdn_block(
     const uint32_t conv_dim = eng->cfg.lin_conv_dim();
     const uint32_t v_dim = eng->cfg.lin_v_dim();
 
+    const bool gdn_reuse_z = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T >= 32u &&
+                              conv_dim <= eng->max_linear_K && v_dim <= eng->max_linear_K &&
+                              !gdn.in_proj_qkv.diag_scale && !gdn.in_proj_z.diag_scale &&
+                              (gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_FP8_ROW || gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_NVFP4) &&
+                              (gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW || gdn.in_proj_z.dtype   == Q4GB10_DTYPE_NVFP4));
     if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, T, conv_dim, E)) return false;
-    if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E)) return false;
+    if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E, nullptr, gdn_reuse_z)) return false;
     if (T <= 4u &&
         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
         !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
@@ -601,16 +904,28 @@ static bool run_gdn_block(
         }
         CUDA_CHECK(cudaGetLastError());
     } else {
+        const bool gdn_reuse_b = (T > 8u && Hv > 8u &&
+                                  gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
+                                  !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale);
         if (!linear_forward(eng, eng->d_ga,  gdn.in_proj_a,   eng->d_mixed, T, Hv,       E)) return false;
-        if (!linear_forward(eng, eng->d_gb,  gdn.in_proj_b,   eng->d_mixed, T, Hv,       E)) return false;
+        if (!linear_forward(eng, eng->d_gb,  gdn.in_proj_b,   eng->d_mixed, T, Hv,       E, nullptr, gdn_reuse_b)) return false;
     }
 
-    float* ch0 = (take_snaps && eng->opts.mtp_depth >= 1u) ? eng->snap_lin_hist[0][il] : nullptr;
-    float* ch1 = (take_snaps && eng->opts.mtp_depth >= 2u) ? eng->snap_lin_hist[1][il] : nullptr;
-    float* ch2 = (take_snaps && eng->opts.mtp_depth >= 3u) ? eng->snap_lin_hist[2][il] : nullptr;
-    gdn_conv_silu_kernel<<<(conv_dim + 255u) / 256u, 256, 0, eng->stream>>>(
-        eng->d_qkv, eng->d_lin_hist[il], gdn.conv1d_weight,
-        T, conv_dim, eng->cfg.lin_conv_k, ch0, ch1, ch2);
+    float* qkv_buf = eng->d_qkv;
+    if (!take_snaps && T > 32u && eng->cfg.lin_conv_k == 4u && conv_dim <= eng->max_linear_K) {
+        gdn_conv_silu_prefill_k4_kernel<<<dim3((conv_dim + 255u) / 256u, (T + 31u) / 32u), 256, 0, eng->stream>>>(
+            eng->d_diag_tmp, eng->d_qkv, eng->d_lin_hist[il], gdn.conv1d_weight, T, conv_dim);
+        gdn_conv_update_hist_k4_kernel<<<(conv_dim + 255u) / 256u, 256, 0, eng->stream>>>(
+            eng->d_lin_hist[il], eng->d_qkv, T, conv_dim);
+        qkv_buf = eng->d_diag_tmp;
+    } else {
+        float* ch0 = (take_snaps && eng->opts.mtp_depth >= 1u) ? eng->snap_lin_hist[0][il] : nullptr;
+        float* ch1 = (take_snaps && eng->opts.mtp_depth >= 2u) ? eng->snap_lin_hist[1][il] : nullptr;
+        float* ch2 = (take_snaps && eng->opts.mtp_depth >= 3u) ? eng->snap_lin_hist[2][il] : nullptr;
+        gdn_conv_silu_kernel<<<(conv_dim + 255u) / 256u, 256, 0, eng->stream>>>(
+            eng->d_qkv, eng->d_lin_hist[il], gdn.conv1d_weight,
+            T, conv_dim, eng->cfg.lin_conv_k, ch0, ch1, ch2);
+    }
     CUDA_CHECK(cudaGetLastError());
 
     const bool use_compact_verify = (take_snaps && eng->d_gdn_rec_delta != nullptr && T <= 4u);
@@ -625,13 +940,13 @@ static bool run_gdn_block(
     }
 
     gdn_prep_kernel<<<dim3(Hk, T), 32, 0, eng->stream>>>(
-        eng->d_qkv, eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias, Hk, Hv, Dl,
+        qkv_buf, eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias, Hk, Hv, Dl,
         rec_k_ptr, rec_decay_ptr);
     CUDA_CHECK(cudaGetLastError());
 
 #define DISPATCH_GDN(ROWS, DIM, VER) \
     gdn_scan_kernel<ROWS, DIM, VER><<<dim3((DIM + 4u * ROWS - 1u) / (4u * ROWS), Hv), 128, 0, eng->stream>>>( \
-        eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb, \
+        eng->d_lin_o, eng->d_lin_state[il], qkv_buf, eng->d_ga, eng->d_gb, \
         T, Hk, Hv, gdn.vhead_tiled, rec_delta_ptr)
 
     if (use_compact_verify) {
@@ -684,12 +999,23 @@ static bool run_qsa_block(
     const uint32_t k_blocks = eng->cfg.k_blocks();
     const RopeArgs rp = make_rope_args(eng->cfg.n_rot, eng->cfg.rope_theta);
 
+    const bool qsa_fp8_x = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T >= 32u &&
+                            !qsa.q_proj.diag_scale && !qsa.k_proj.diag_scale &&
+                            !qsa.v_proj.diag_scale && !qsa.index_qk_proj.diag_scale);
+    const bool q_is_fp8  = (qsa.q_proj.dtype        == Q4GB10_DTYPE_FP8_ROW || qsa.q_proj.dtype        == Q4GB10_DTYPE_NVFP4);
+    const bool k_is_fp8  = (qsa.k_proj.dtype        == Q4GB10_DTYPE_FP8_ROW || qsa.k_proj.dtype        == Q4GB10_DTYPE_NVFP4);
+    const bool v_is_fp8  = (qsa.v_proj.dtype        == Q4GB10_DTYPE_FP8_ROW || qsa.v_proj.dtype        == Q4GB10_DTYPE_NVFP4);
+    const bool i_is_fp8  = (qsa.index_qk_proj.dtype == Q4GB10_DTYPE_FP8_ROW || qsa.index_qk_proj.dtype == Q4GB10_DTYPE_NVFP4);
+    bool x_fp8_ready = false;
     if (!cache_only) {
         if (!linear_forward(eng, eng->d_qg, qsa.q_proj, eng->d_mixed, T, 2u * H * D, E)) return false;
+        x_fp8_ready = qsa_fp8_x && q_is_fp8 && ((2u * H * D) <= eng->max_linear_K);
     }
-    if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, T, Hkv * D,        E)) return false;
-    if (!linear_forward(eng, eng->d_vp,  qsa.v_proj,        eng->d_mixed, T, Hkv * D,        E)) return false;
-    if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, T, (Hi + 1u) * Di, E)) return false;
+    if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, T, Hkv * D,        E, nullptr, x_fp8_ready && k_is_fp8)) return false;
+    x_fp8_ready = x_fp8_ready || (qsa_fp8_x && k_is_fp8 && ((Hkv * D) <= eng->max_linear_K));
+    if (!linear_forward(eng, eng->d_vp,  qsa.v_proj,        eng->d_mixed, T, Hkv * D,        E, nullptr, x_fp8_ready && v_is_fp8)) return false;
+    x_fp8_ready = x_fp8_ready || (qsa_fp8_x && v_is_fp8 && ((Hkv * D) <= eng->max_linear_K));
+    if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, T, (Hi + 1u) * Di, E, nullptr, x_fp8_ready && i_is_fp8)) return false;
 
     qsa_attn_prep_kernel<<<dim3(H + Hkv + Hi + 1u, T), 32, 0, eng->stream>>>(
         eng->d_q, eng->d_gate, k_cache, v_cache, eng->d_iqn, ik_cache,
@@ -748,26 +1074,33 @@ static bool run_qsa_block(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    /* Attention (split-K for low T <= 4, single-split for prefill T > 4) */
+    /* Attention (split-K for low T <= 4, GQA-8 FP16 TC FlashAttention for prefill T > 4 & D=256) */
     const uint32_t splits = (T <= 4u) ? ATTN_DECODE_SPLITS : 1u;
     const float scale = rsqrtf((float)D);
-    const dim3 attn_grid((H + 3u) / 4u, T, splits);
+    if (splits == 1u && ctrl == nullptr && D == 256u && H == 8u * Hkv) {
+        qsa_attention_prefill_tc_d256_g8_kernel<<<dim3(Hkv, T), 128, 0, eng->stream>>>(
+            eng->d_attn_o, eng->d_q, eng->d_gate, k_cache, v_cache,
+            eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
+            H, Hkv, pos0, eng->sel_stride, scale);
+    } else {
+        const dim3 attn_grid((H + 3u) / 4u, T, splits);
 
 #define DISPATCH_QSA(DIM) \
-    qsa_attention_kernel<DIM><<<attn_grid, 128, 0, eng->stream>>>( \
-        eng->d_attn_o, eng->d_attn_part, eng->d_q, eng->d_gate, k_cache, v_cache, \
-        eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse, \
-        H, Hkv, pos0, ctrl, eng->sel_stride, splits, scale)
+        qsa_attention_kernel<DIM><<<attn_grid, 128, 0, eng->stream>>>( \
+            eng->d_attn_o, eng->d_attn_part, eng->d_q, eng->d_gate, k_cache, v_cache, \
+            eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse, \
+            H, Hkv, pos0, ctrl, eng->sel_stride, splits, scale)
 
-    switch (D) {
-        case 64:  DISPATCH_QSA(64);  break;
-        case 128: DISPATCH_QSA(128); break;
-        case 256: DISPATCH_QSA(256); break;
-        default:
-            fprintf(stderr, "Unsupported QSA head dim %u\n", D);
-            return false;
-    }
+        switch (D) {
+            case 64:  DISPATCH_QSA(64);  break;
+            case 128: DISPATCH_QSA(128); break;
+            case 256: DISPATCH_QSA(256); break;
+            default:
+                fprintf(stderr, "Unsupported QSA head dim %u\n", D);
+                return false;
+        }
 #undef DISPATCH_QSA
+    }
     CUDA_CHECK(cudaGetLastError());
 
     if (splits > 1u) {
@@ -1065,6 +1398,33 @@ static bool run_moe_block(
     const uint64_t d_eds = expert_data_stride_bytes(moe.exp_down);
     const uint64_t d_ess = expert_scale_stride_elems(moe.exp_down);
 
+    const bool use_tc_moe = (moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 &&
+                             moe.exp_up.dtype   == Q4GB10_DTYPE_NVFP4 &&
+                             moe.exp_down.dtype == Q4GB10_DTYPE_NVFP4 &&
+                             (E & 63u) == 0u && (Ep & 63u) == 0u &&
+                             (FF & 63u) == 0u && (FFp & 63u) == 0u);
+    if (use_tc_moe) {
+        /* Reuse d_x_bf16 / d_mid / d_part as FP16 buffers -> 2x smaller DRAM & 128-bit uint4 loads! */
+        __half* x_f16    = (__half*)eng->d_x_bf16;
+        __half* mid_f16  = (__half*)eng->d_mid;
+        __half* part_f16 = (__half*)eng->d_part;
+        const uint64_t xn = (uint64_t)T * E;
+        f32_to_f16_clamped_kernel<<<((xn >> 2) + 255ull) / 256ull, 256, 0, eng->stream>>>(x_f16, eng->d_mixed, xn);
+        CUDA_CHECK(cudaGetLastError());
+
+        moe_prefill_tc_nvfp4_gate_up_kernel<<<dim3((FF + 31u) / 32u, NE), 128, 0, eng->stream>>>(
+            mid_f16, x_f16, eng->d_moe_lists, eng->d_moe_counts,
+            (const uint8_t*)moe.exp_gate.data, moe.exp_gate.block_scales, moe.exp_gate.scales,
+            (const uint8_t*)moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales,
+            NS, FF, E, Ep, eng->T_cap, g_eds, g_ess);
+        CUDA_CHECK(cudaGetLastError());
+
+        moe_prefill_tc_nvfp4_down_kernel<<<dim3((E + 63u) / 64u, NE), 128, 0, eng->stream>>>(
+            part_f16, mid_f16, eng->d_moe_lists, eng->d_moe_counts,
+            (const uint8_t*)moe.exp_down.data, moe.exp_down.block_scales, moe.exp_down.scales,
+            E, FF, FFp, eng->T_cap, d_eds, d_ess);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
 #define DISPATCH_PREFILL_GU(DT) \
     moe_prefill_grouped_kernel<DT, false><<<dim3((FF + 3u) / 4u, NE), 128, 0, eng->stream>>>( \
         eng->d_mid, eng->d_mixed, eng->d_moe_lists, eng->d_moe_counts, \
@@ -1072,14 +1432,14 @@ static bool run_moe_block(
         moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales, \
         NS, FF, E, Ep, eng->T_cap, g_eds, g_ess)
 
-    switch (moe.exp_gate.dtype) {
-        case Q4GB10_DTYPE_BF16:    DISPATCH_PREFILL_GU(Q4GB10_DTYPE_BF16);    break;
-        case Q4GB10_DTYPE_FP8_ROW: DISPATCH_PREFILL_GU(Q4GB10_DTYPE_FP8_ROW); break;
-        case Q4GB10_DTYPE_NVFP4:   DISPATCH_PREFILL_GU(Q4GB10_DTYPE_NVFP4);   break;
-        default: return false;
-    }
+        switch (moe.exp_gate.dtype) {
+            case Q4GB10_DTYPE_BF16:    DISPATCH_PREFILL_GU(Q4GB10_DTYPE_BF16);    break;
+            case Q4GB10_DTYPE_FP8_ROW: DISPATCH_PREFILL_GU(Q4GB10_DTYPE_FP8_ROW); break;
+            case Q4GB10_DTYPE_NVFP4:   DISPATCH_PREFILL_GU(Q4GB10_DTYPE_NVFP4);   break;
+            default: return false;
+        }
 #undef DISPATCH_PREFILL_GU
-    CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaGetLastError());
 
 #define DISPATCH_PREFILL_DN(DT) \
     moe_prefill_grouped_kernel<DT, true><<<dim3((E + 3u) / 4u, NE), 128, 0, eng->stream>>>( \
@@ -1088,25 +1448,35 @@ static bool run_moe_block(
         nullptr, nullptr, nullptr, \
         NS, E, FF, FFp, eng->T_cap, d_eds, d_ess)
 
-    switch (moe.exp_down.dtype) {
-        case Q4GB10_DTYPE_BF16:    DISPATCH_PREFILL_DN(Q4GB10_DTYPE_BF16);    break;
-        case Q4GB10_DTYPE_FP8_ROW: DISPATCH_PREFILL_DN(Q4GB10_DTYPE_FP8_ROW); break;
-        case Q4GB10_DTYPE_NVFP4:   DISPATCH_PREFILL_DN(Q4GB10_DTYPE_NVFP4);   break;
-        default: return false;
-    }
+        switch (moe.exp_down.dtype) {
+            case Q4GB10_DTYPE_BF16:    DISPATCH_PREFILL_DN(Q4GB10_DTYPE_BF16);    break;
+            case Q4GB10_DTYPE_FP8_ROW: DISPATCH_PREFILL_DN(Q4GB10_DTYPE_FP8_ROW); break;
+            case Q4GB10_DTYPE_NVFP4:   DISPATCH_PREFILL_DN(Q4GB10_DTYPE_NVFP4);   break;
+            default: return false;
+        }
 #undef DISPATCH_PREFILL_DN
-    CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaGetLastError());
+    }
 
-    /* Shared expert via cuBLAS Tensor Cores */
+    /* Shared expert via cuBLASLt FP8 / BF16 Tensor Cores (reusing d_x_fp8 across shared_gate & shared_up!) */
+    const bool sh_reuse_up = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T >= 32u &&
+                              !moe.shared_gate.diag_scale && !moe.shared_up.diag_scale &&
+                              (moe.shared_gate.dtype == Q4GB10_DTYPE_FP8_ROW || moe.shared_gate.dtype == Q4GB10_DTYPE_NVFP4) &&
+                              (moe.shared_up.dtype   == Q4GB10_DTYPE_FP8_ROW || moe.shared_up.dtype   == Q4GB10_DTYPE_NVFP4));
     if (!linear_forward(eng, eng->d_sh_gate, moe.shared_gate, eng->d_mixed, T, FF, E)) return false;
-    if (!linear_forward(eng, eng->d_sh_up,   moe.shared_up,   eng->d_mixed, T, FF, E)) return false;
+    if (!linear_forward(eng, eng->d_sh_up,   moe.shared_up,   eng->d_mixed, T, FF, E, nullptr, sh_reuse_up)) return false;
     const uint64_t sh_n = (uint64_t)T * FF;
     swiglu_mul_kernel<<<(sh_n + 255u) / 256u, 256, 0, eng->stream>>>(eng->d_sh_mid, eng->d_sh_gate, eng->d_sh_up, sh_n);
     CUDA_CHECK(cudaGetLastError());
     if (!linear_forward(eng, eng->d_sh_out, moe.shared_down, eng->d_sh_mid, T, E, FF)) return false;
 
-    moe_reduce_hc_kernel<<<dim3((E + 255u) / 256u, T), 256, 0, eng->stream>>>(
-        R_buf, eng->d_part, eng->d_weights, eng->d_sh_out, eng->d_sh_gate_logit, eng->d_inj, NS, E, hc);
+    if (use_tc_moe) {
+        moe_reduce_hc_f16_kernel<<<dim3(((E >> 2) + 255u) / 256u, T), 256, 0, eng->stream>>>(
+            R_buf, (__half*)eng->d_part, eng->d_weights, eng->d_sh_out, eng->d_sh_gate_logit, eng->d_inj, NS, E, hc);
+    } else {
+        moe_reduce_hc_kernel<<<dim3((E + 255u) / 256u, T), 256, 0, eng->stream>>>(
+            R_buf, eng->d_part, eng->d_weights, eng->d_sh_out, eng->d_sh_gate_logit, eng->d_inj, NS, E, hc);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -1584,8 +1954,10 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     CUDA_CHECK(cudaEventCreateWithFlags(&eng->ev_moe_join, cudaEventDisableTiming));
     CUBLAS_CHECK(cublasCreate(&eng->cublas));
     CUBLAS_CHECK(cublasSetStream(eng->cublas, eng->stream));
+    CUBLAS_CHECK(cublasLtCreate(&eng->cublas_lt));
 
     eng->T_cap = std::max(4u, eng->opts.prefill_chunk);
+    eng->Tp_cap = (uint32_t)q4gb10_align_up(eng->T_cap, 128ull);
     eng->n_block_cap = eng->opts.max_ctx / c.indexer_compress_ratio + 2u;
     eng->sel_stride = c.k_blocks() * c.indexer_compress_ratio + c.indexer_compress_ratio;
     eng->argmax_blocks = (c.vocab_size + 4095u) / 4096u;
@@ -1664,7 +2036,23 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
 
     if (!dev_alloc(eng, &eng->d_x_bf16,      T * eng->max_linear_K, false)) return false;
     if (!dev_alloc(eng, &eng->d_w_tile_bf16, (uint64_t)eng->prefill_w_tile_rows * eng->max_linear_K, false)) return false;
-    if (!dev_alloc(eng, &eng->d_logits,      4ull * c.vocab_size, true)) return false;
+    eng->lt_ws_bytes = 32ull << 20;
+    if (!dev_alloc(eng, (uint8_t**)&eng->d_lt_ws, eng->lt_ws_bytes, false)) return false;
+    if (!dev_alloc(eng, &eng->d_lt_one, 4ull, false)) return false;
+    {
+        const float one = 1.0f;
+        CUDA_CHECK(cudaMemcpy(eng->d_lt_one, &one, sizeof(float), cudaMemcpyHostToDevice));
+    }
+    if (!dev_alloc(eng, &eng->d_lt_amax_tmp,    256ull, false)) return false;
+    const uint64_t Tp = eng->Tp_cap;
+    const uint64_t Kp_max = q4gb10_align_up(eng->max_linear_K, 64ull);
+    if (!dev_alloc(eng, &eng->d_lt_x_scale,     Tp, false)) return false;
+    if (!dev_alloc(eng, &eng->d_lt_w_row_scale, eng->max_linear_K, false)) return false;
+    if (!dev_alloc(eng, &eng->d_x_fp8,      Tp * Kp_max, false)) return false;
+    if (!dev_alloc(eng, &eng->d_x_nvfp4_q,  Tp * (Kp_max >> 1), false)) return false;
+    if (!dev_alloc(eng, &eng->d_x_nvfp4_sf, Tp * (Kp_max >> 4), false)) return false;
+    if (!dev_alloc(eng, &eng->d_lt_raw_f32, Tp * eng->max_linear_K, false)) return false;
+    if (!dev_alloc(eng, &eng->d_logits,     4ull * c.vocab_size, true)) return false;
 
     /* Per-layer KV / GDN recurrent states */
     eng->d_lin_state.assign(c.num_layers, nullptr);
@@ -1811,6 +2199,7 @@ void qwen4_engine_free(Qwen4Engine* eng) {
         if (eng->mtp_graph_exec[i]) cudaGraphExecDestroy(eng->mtp_graph_exec[i]);
         if (eng->mtp_graph[i]) cudaGraphDestroy(eng->mtp_graph[i]);
     }
+    if (eng->cublas_lt) cublasLtDestroy(eng->cublas_lt);
     if (eng->cublas) cublasDestroy(eng->cublas);
     if (eng->ev_moe_fork) cudaEventDestroy(eng->ev_moe_fork);
     if (eng->ev_moe_join) cudaEventDestroy(eng->ev_moe_join);

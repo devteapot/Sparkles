@@ -29,7 +29,8 @@ static void print_usage(const char* prog) {
         "  --draft-vocab <N>        Limit MTP draft lm_head to first N vocab rows (0=full)\n"
         "  --no-graph               Disable CUDA Graph capture (run eager)\n"
         "  --max-ctx <N>            Maximum context length (default: 4096)\n"
-        "  --prefill-chunk <N>      Prefill chunk size (default: 256)\n"
+        "  --prefill-chunk <N>      Prefill chunk size (default: 1024)\n"
+        "  --prefill-mode <0|1|2>   Prefill GEMM mode: 0=native FP8+NVFP4, 1=FP8+W4A8, 2=BF16 (default: 1)\n"
         "  --eval-positions <csv>   Zero-based prompt positions for teacher-forced --dump-logits\n"
         "  --dump-logits <path>     Dump FP32 logits (eval-positions, or last prefill token)\n"
         "  --dump-all-logits        Also append FP32 logits for every committed decode step\n"
@@ -100,6 +101,8 @@ int main(int argc, char** argv) {
             opts.max_ctx = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--prefill-chunk") == 0) {
             opts.prefill_chunk = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--prefill-mode") == 0) {
+            opts.prefill_mode = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--eval-positions") == 0) {
             eval_positions_str = need(a);
         } else if (strcmp(a, "--dump-logits") == 0) {
