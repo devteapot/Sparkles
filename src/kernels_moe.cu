@@ -7,9 +7,10 @@
 namespace qwen4 {
 
 /* Fused Prefill MoE FP16 Reduce + HC Combine + Next-Layer Attn-HC Grouped RMSNorm + FP8 Quant + Inject!
+ * SH_MODE: 0=FP32 sh_out, 1=raw BF16 sh_out * sh_w_scales * sh_x_scales, 2=raw FP32 sh_out * sh_w_scales * sh_x_scales.
  * Eliminates a full 67 MB d_R read + 38 kernel launches per prefill chunk across layers 1..38!
  * Grid = Tp, Block = 512 (8.5 KiB SMEM, 0 register spills). */
-template <bool XN_BF16 = true>
+template <bool XN_BF16 = true, int SH_MODE = 0>
 static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject_prefill_kernel(
     float* __restrict__ R,
     void* __restrict__ xn,
@@ -18,11 +19,13 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     float* __restrict__ inj_buf,
     const __half* __restrict__ part_f16,
     const float* __restrict__ router_w,
-    const float* __restrict__ sh_out,
+    const void* __restrict__ sh_out,
     const float* __restrict__ sh_gate_logit,
     const float* __restrict__ next_gamma,
     const __nv_bfloat16* __restrict__ next_inj_w,
-    uint32_t NS, uint32_t T, uint32_t Tp, float eps)
+    uint32_t NS, uint32_t T, uint32_t Tp, float eps,
+    const float* __restrict__ sh_w_scales = nullptr,
+    const float* __restrict__ sh_x_scales = nullptr)
 {
     const uint32_t t = blockIdx.x;
     if (t >= Tp) return;
@@ -52,9 +55,23 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
             m2 = fmaf(rw, b.x, m2); m3 = fmaf(rw, b.y, m3);
         }
         const float sh_g = dev_sigmoid(sh_gate_logit[t]);
-        const float4 shv = ((const float4*)sh_out)[(uint64_t)t * 512ull + tid];
-        s_moe[tid] = make_float4(fmaf(sh_g, shv.x, m0), fmaf(sh_g, shv.y, m1),
-                                 fmaf(sh_g, shv.z, m2), fmaf(sh_g, shv.w, m3));
+        if constexpr (SH_MODE == 0) {
+            const float4 shv = ((const float4*)sh_out)[(uint64_t)t * 512ull + tid];
+            s_moe[tid] = make_float4(fmaf(sh_g, shv.x, m0), fmaf(sh_g, shv.y, m1),
+                                     fmaf(sh_g, shv.z, m2), fmaf(sh_g, shv.w, m3));
+        } else {
+            const float sh_comb = sh_g * (sh_x_scales ? sh_x_scales[t] : x_scales[t]);
+            const float4 ws = ((const float4*)sh_w_scales)[tid];
+            float4 shv;
+            if constexpr (SH_MODE == 1) {
+                const uint2 b = ((const uint2*)sh_out)[(uint64_t)t * 512ull + tid];
+                shv = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
+            } else {
+                shv = ((const float4*)sh_out)[(uint64_t)t * 512ull + tid];
+            }
+            s_moe[tid] = make_float4(fmaf(sh_comb * ws.x, shv.x, m0), fmaf(sh_comb * ws.y, shv.y, m1),
+                                     fmaf(sh_comb * ws.z, shv.z, m2), fmaf(sh_comb * ws.w, shv.w, m3));
+        }
     }
     __syncthreads();
 
@@ -1881,14 +1898,17 @@ static __global__ void __launch_bounds__(128, 4) moe_prefill_tc_nvfp4_down_kerne
 }
 
 /* Vectorized float4 + FP16-part MoE reduce + shared + HC inject (cuts 47 ms -> ~14 ms!) */
+template <int SH_MODE = 0>
 static __global__ void moe_reduce_hc_f16_kernel(
     float* __restrict__ R,
     const __half* __restrict__ part_f16,
     const float* __restrict__ router_w,
-    const float* __restrict__ sh_out,
+    const void* __restrict__ sh_out,
     const float* __restrict__ sh_gate_logit,
     const float* __restrict__ inj_logits,
-    uint32_t NS, uint32_t E, uint32_t hc)
+    uint32_t NS, uint32_t E, uint32_t hc,
+    const float* __restrict__ sh_w_scales = nullptr,
+    const float* __restrict__ sh_x_scales = nullptr)
 {
     const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t t  = blockIdx.y;
@@ -1904,9 +1924,23 @@ static __global__ void moe_reduce_hc_f16_kernel(
         v2 = fmaf(rw, b.x, v2); v3 = fmaf(rw, b.y, v3);
     }
     const float sh_g = dev_sigmoid(sh_gate_logit[t]);
-    const float4 shv = ((const float4*)sh_out)[(uint64_t)t * E4 + d4];
-    v0 = fmaf(sh_g, shv.x, v0); v1 = fmaf(sh_g, shv.y, v1);
-    v2 = fmaf(sh_g, shv.z, v2); v3 = fmaf(sh_g, shv.w, v3);
+    if constexpr (SH_MODE == 0) {
+        const float4 shv = ((const float4*)sh_out)[(uint64_t)t * E4 + d4];
+        v0 = fmaf(sh_g, shv.x, v0); v1 = fmaf(sh_g, shv.y, v1);
+        v2 = fmaf(sh_g, shv.z, v2); v3 = fmaf(sh_g, shv.w, v3);
+    } else {
+        const float sh_comb = sh_g * sh_x_scales[t];
+        const float4 ws = ((const float4*)sh_w_scales)[d4];
+        float4 shv;
+        if constexpr (SH_MODE == 1) {
+            const uint2 b = ((const uint2*)sh_out)[(uint64_t)t * E4 + d4];
+            shv = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
+        } else {
+            shv = ((const float4*)sh_out)[(uint64_t)t * E4 + d4];
+        }
+        v0 = fmaf(sh_comb * ws.x, shv.x, v0); v1 = fmaf(sh_comb * ws.y, shv.y, v1);
+        v2 = fmaf(sh_comb * ws.z, shv.z, v2); v3 = fmaf(sh_comb * ws.w, shv.w, v3);
+    }
 
     const float inv_hc = 1.0f / (float)hc;
     for (uint32_t s = 0; s < hc; ++s) {
@@ -2140,6 +2174,135 @@ __global__ void moe_prefill_grouped_kernel(
 static __global__ void swiglu_mul_kernel(float* __restrict__ out, const float* __restrict__ gate, const float* __restrict__ up, uint64_t n) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = dev_silu(gate[i]) * up[i];
+}
+
+/* Fused Shared-Expert Gate/Up raw cuBLASLt Scale + SwiGLU + Per-Token FP8 Quant for shared_down!
+ * Eliminates 2x cublaslt_scale_epilogue + swiglu_mul + quant_f32_to_fp8_pertoken in ONE launch!
+ * Grid = Tp, Block = 128 (exact 4 elems/thread for FF=512). */
+template <bool G_BF16, bool U_BF16>
+static __global__ void __launch_bounds__(128) swiglu_scale_quant_fp8_kernel(
+    uint8_t* __restrict__ dst_fp8,
+    float* __restrict__ dst_scales,
+    const void* __restrict__ gate_raw,
+    const float* __restrict__ gate_w_scales,
+    const void* __restrict__ up_raw,
+    const float* __restrict__ up_w_scales,
+    const float* __restrict__ in_x_scales,
+    uint32_t T, uint32_t Tp, uint32_t FF)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= Tp) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t FF4 = FF >> 2;
+    uint32_t* dst4 = (uint32_t*)(dst_fp8 + (uint64_t)t * FF);
+    if (t >= T) {
+        for (uint32_t i = tid; i < FF4; i += 128u) dst4[i] = 0u;
+        if (tid == 0u) dst_scales[t] = 1.0f;
+        return;
+    }
+
+    const float xs = in_x_scales[t];
+    __shared__ float smem[4];
+
+    if (FF == 512u) {
+        const uint64_t off4 = (uint64_t)t * 128ull + tid;
+        float4 g, u;
+        if constexpr (G_BF16) {
+            const uint2 b = ((const uint2*)gate_raw)[off4];
+            g = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
+        } else {
+            g = ((const float4*)gate_raw)[off4];
+        }
+        if constexpr (U_BF16) {
+            const uint2 b = ((const uint2*)up_raw)[off4];
+            u = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
+        } else {
+            u = ((const float4*)up_raw)[off4];
+        }
+        const float4 gw = ((const float4*)gate_w_scales)[tid];
+        const float4 uw = ((const float4*)up_w_scales)[tid];
+        const float4 v = make_float4(
+            dev_silu(g.x * gw.x * xs) * (u.x * uw.x * xs),
+            dev_silu(g.y * gw.y * xs) * (u.y * uw.y * xs),
+            dev_silu(g.z * gw.z * xs) * (u.z * uw.z * xs),
+            dev_silu(g.w * gw.w * xs) * (u.w * uw.w * xs));
+        float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+        if ((tid & 31u) == 0u) smem[tid >> 5] = mx;
+        __syncthreads();
+        if (tid == 0u) {
+            const float bmx = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
+            const float sc = bmx * (1.0f / 448.0f);
+            smem[0] = (sc > 1e-30f) ? sc : 1.0f;
+            dst_scales[t] = smem[0];
+        }
+        __syncthreads();
+        const float inv_s = 1.0f / smem[0];
+        dst4[tid] = (uint32_t)dev_float_to_e4m3_rn(v.x * inv_s)
+                  | ((uint32_t)dev_float_to_e4m3_rn(v.y * inv_s) << 8)
+                  | ((uint32_t)dev_float_to_e4m3_rn(v.z * inv_s) << 16)
+                  | ((uint32_t)dev_float_to_e4m3_rn(v.w * inv_s) << 24);
+        return;
+    }
+
+    float mx = 0.0f;
+    for (uint32_t i = tid; i < FF4; i += 128u) {
+        const uint64_t off4 = (uint64_t)t * FF4 + i;
+        float4 g, u;
+        if constexpr (G_BF16) {
+            const uint2 b = ((const uint2*)gate_raw)[off4];
+            g = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
+        } else {
+            g = ((const float4*)gate_raw)[off4];
+        }
+        if constexpr (U_BF16) {
+            const uint2 b = ((const uint2*)up_raw)[off4];
+            u = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
+        } else {
+            u = ((const float4*)up_raw)[off4];
+        }
+        const float4 gw = ((const float4*)gate_w_scales)[i];
+        const float4 uw = ((const float4*)up_w_scales)[i];
+        mx = fmaxf(mx, fabsf(dev_silu(g.x * gw.x * xs) * (u.x * uw.x * xs)));
+        mx = fmaxf(mx, fabsf(dev_silu(g.y * gw.y * xs) * (u.y * uw.y * xs)));
+        mx = fmaxf(mx, fabsf(dev_silu(g.z * gw.z * xs) * (u.z * uw.z * xs)));
+        mx = fmaxf(mx, fabsf(dev_silu(g.w * gw.w * xs) * (u.w * uw.w * xs)));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    if ((tid & 31u) == 0u) smem[tid >> 5] = mx;
+    __syncthreads();
+    if (tid == 0u) {
+        const float bmx = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
+        const float sc = bmx * (1.0f / 448.0f);
+        smem[0] = (sc > 1e-30f) ? sc : 1.0f;
+        dst_scales[t] = smem[0];
+    }
+    __syncthreads();
+    const float inv_s = 1.0f / smem[0];
+    for (uint32_t i = tid; i < FF4; i += 128u) {
+        const uint64_t off4 = (uint64_t)t * FF4 + i;
+        float4 g, u;
+        if constexpr (G_BF16) {
+            const uint2 b = ((const uint2*)gate_raw)[off4];
+            g = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
+        } else {
+            g = ((const float4*)gate_raw)[off4];
+        }
+        if constexpr (U_BF16) {
+            const uint2 b = ((const uint2*)up_raw)[off4];
+            u = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
+        } else {
+            u = ((const float4*)up_raw)[off4];
+        }
+        const float4 gw = ((const float4*)gate_w_scales)[i];
+        const float4 uw = ((const float4*)up_w_scales)[i];
+        dst4[i] = (uint32_t)dev_float_to_e4m3_rn(dev_silu(g.x * gw.x * xs) * (u.x * uw.x * xs) * inv_s)
+                | ((uint32_t)dev_float_to_e4m3_rn(dev_silu(g.y * gw.y * xs) * (u.y * uw.y * xs) * inv_s) << 8)
+                | ((uint32_t)dev_float_to_e4m3_rn(dev_silu(g.z * gw.z * xs) * (u.z * uw.z * xs) * inv_s) << 16)
+                | ((uint32_t)dev_float_to_e4m3_rn(dev_silu(g.w * gw.w * xs) * (u.w * uw.w * xs) * inv_s) << 24);
+    }
 }
 
 static __global__ void moe_reduce_hc_kernel(
@@ -2988,10 +3151,12 @@ bool launch_moe_prefill_nvfp4_tc(
     const uint8_t* down_data, const uint8_t* down_bs, const float* down_sc,
     uint32_t T, uint32_t NE, uint32_t NS, uint32_t FF, uint32_t E, uint32_t Ep, uint32_t FFp,
     uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
-    cudaStream_t stream)
+    cudaStream_t stream, bool x_nvfp4_ready)
 {
-    quant_f32_to_nvfp4_pertoken_kernel<<<T, 128, 0, stream>>>(d_x_q, d_x_sf, d_x_gsc, d_mixed, T, E);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    if (!x_nvfp4_ready) {
+        quant_f32_to_nvfp4_pertoken_kernel<<<T, 128, 0, stream>>>(d_x_q, d_x_sf, d_x_gsc, d_mixed, T, E);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
 
     __half*  mid_f16  = (__half*)d_mid_raw;
     uint8_t* mid_q    = (uint8_t*)d_mid_raw + (uint64_t)T_cap * NS * FF * 2ull;
@@ -3080,26 +3245,74 @@ void launch_swiglu_mul(
     swiglu_mul_kernel<<<(n + 255u) / 256u, 256, 0, stream>>>(out, gate, up, n);
 }
 
+void launch_swiglu_scale_quant_fp8(
+    bool gate_bf16, bool up_bf16,
+    uint8_t* dst_fp8, float* dst_x_scale,
+    const void* gate_raw, const float* gate_w_scales,
+    const void* up_raw, const float* up_w_scales,
+    const float* in_x_scales, uint32_t T, uint32_t Tp, uint32_t FF, cudaStream_t stream)
+{
+    if (gate_bf16 && up_bf16) {
+        swiglu_scale_quant_fp8_kernel<true, true><<<Tp, 128, 0, stream>>>(
+            dst_fp8, dst_x_scale, gate_raw, gate_w_scales, up_raw, up_w_scales, in_x_scales, T, Tp, FF);
+    } else if (gate_bf16 && !up_bf16) {
+        swiglu_scale_quant_fp8_kernel<true, false><<<Tp, 128, 0, stream>>>(
+            dst_fp8, dst_x_scale, gate_raw, gate_w_scales, up_raw, up_w_scales, in_x_scales, T, Tp, FF);
+    } else if (!gate_bf16 && up_bf16) {
+        swiglu_scale_quant_fp8_kernel<false, true><<<Tp, 128, 0, stream>>>(
+            dst_fp8, dst_x_scale, gate_raw, gate_w_scales, up_raw, up_w_scales, in_x_scales, T, Tp, FF);
+    } else {
+        swiglu_scale_quant_fp8_kernel<false, false><<<Tp, 128, 0, stream>>>(
+            dst_fp8, dst_x_scale, gate_raw, gate_w_scales, up_raw, up_w_scales, in_x_scales, T, Tp, FF);
+    }
+}
+
 void launch_moe_reduce_hc_prefill(
     float* R_buf, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
-    const void* d_part, const float* d_weights, const float* d_sh_out, const float* d_sh_gate_logit,
+    const void* d_part, const float* d_weights, const void* d_sh_out, const float* d_sh_gate_logit,
     const float* next_hc_norm, const __nv_bfloat16* next_hc_inject_w,
     uint32_t NS, uint32_t E, uint32_t hc, uint32_t T, uint32_t Tp_hc, float eps,
-    bool use_tc_f16, bool fuse_next_hc, cudaStream_t stream)
+    bool use_tc_f16, bool fuse_next_hc, cudaStream_t stream,
+    int sh_mode, const float* sh_w_scales, const float* sh_x_scales)
 {
     if (use_tc_f16) {
         if (fuse_next_hc) {
-            moe_reduce_hc_norm_quant_inject_prefill_kernel<true><<<Tp_hc, 512, 0, stream>>>(
-                R_buf, d_xn, d_x_fp8, d_lt_x_scale, d_inj,
-                (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit,
-                next_hc_norm, next_hc_inject_w, NS, T, Tp_hc, eps);
+            if (sh_mode == 1) {
+                moe_reduce_hc_norm_quant_inject_prefill_kernel<true, 1><<<Tp_hc, 512, 0, stream>>>(
+                    R_buf, d_xn, d_x_fp8, d_lt_x_scale, d_inj,
+                    (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit,
+                    next_hc_norm, next_hc_inject_w, NS, T, Tp_hc, eps, sh_w_scales, sh_x_scales);
+            } else if (sh_mode == 2) {
+                moe_reduce_hc_norm_quant_inject_prefill_kernel<true, 2><<<Tp_hc, 512, 0, stream>>>(
+                    R_buf, d_xn, d_x_fp8, d_lt_x_scale, d_inj,
+                    (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit,
+                    next_hc_norm, next_hc_inject_w, NS, T, Tp_hc, eps, sh_w_scales, sh_x_scales);
+            } else {
+                moe_reduce_hc_norm_quant_inject_prefill_kernel<true, 0><<<Tp_hc, 512, 0, stream>>>(
+                    R_buf, d_xn, d_x_fp8, d_lt_x_scale, d_inj,
+                    (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit,
+                    next_hc_norm, next_hc_inject_w, NS, T, Tp_hc, eps);
+            }
         } else {
-            moe_reduce_hc_f16_kernel<<<dim3(((E >> 2) + 255u) / 256u, T), 256, 0, stream>>>(
-                R_buf, (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, d_inj, NS, E, hc);
+            const uint32_t E4 = E >> 2;
+            if (sh_mode == 1) {
+                moe_reduce_hc_f16_kernel<1><<<dim3((E4 + 255u) / 256u, T), 256, 0, stream>>>(
+                    R_buf, (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, d_inj,
+                    NS, E, hc, sh_w_scales, sh_x_scales);
+            } else if (sh_mode == 2) {
+                moe_reduce_hc_f16_kernel<2><<<dim3((E4 + 255u) / 256u, T), 256, 0, stream>>>(
+                    R_buf, (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, d_inj,
+                    NS, E, hc, sh_w_scales, sh_x_scales);
+            } else {
+                moe_reduce_hc_f16_kernel<0><<<dim3((E4 + 255u) / 256u, T), 256, 0, stream>>>(
+                    R_buf, (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, d_inj,
+                    NS, E, hc);
+            }
         }
     } else {
         moe_reduce_hc_kernel<<<dim3((E + 255u) / 256u, T), 256, 0, stream>>>(
-            R_buf, (const float*)d_part, d_weights, d_sh_out, d_sh_gate_logit, d_inj, NS, E, hc);
+            R_buf, (const float*)d_part, d_weights, (const float*)d_sh_out, d_sh_gate_logit, d_inj,
+            NS, E, hc);
     }
 }
 

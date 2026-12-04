@@ -616,6 +616,88 @@ static __global__ void hc_lo_act_kernel(float* __restrict__ lo, uint64_t n, uint
     }
 }
 
+/* Fused HC Down raw cuBLASLt scale + silu(v/hc) + per-token FP8 quant (rank <= 256, multiple of 16):
+ * Replaces cublaslt_scale_epilogue + hc_lo_act + quant_f32_to_fp8_pertoken in ONE launch!
+ * Grid = Tp, Block = 128 (exact 1 elem/thread for rank=128). */
+template <bool OUT_IS_BF16>
+static __global__ void __launch_bounds__(128) hc_down_scale_act_quant_kernel(
+    uint8_t* __restrict__ dst_fp8,
+    float* __restrict__ dst_scales,
+    const void* __restrict__ raw_in,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ x_scales,
+    uint32_t T, uint32_t Tp, uint32_t rank, uint32_t hc)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= Tp) return;
+    const uint32_t tid = threadIdx.x;
+    uint8_t* out_row = dst_fp8 + (uint64_t)t * rank;
+    if (t >= T) {
+        for (uint32_t r = tid; r < rank; r += 128u) out_row[r] = 0u;
+        if (tid == 0u) dst_scales[t] = 1.0f;
+        return;
+    }
+
+    const float xs = x_scales[t] / (float)hc;
+    __shared__ float smem[4];
+
+    if (rank == 128u) {
+        float raw;
+        if constexpr (OUT_IS_BF16) {
+            raw = __bfloat162float(((const __nv_bfloat16*)raw_in)[(uint64_t)t * 128ull + tid]);
+        } else {
+            raw = ((const float*)raw_in)[(uint64_t)t * 128ull + tid];
+        }
+        const float val = dev_silu(raw * w_scales[tid] * xs);
+        float mx = fabsf(val);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+        if ((tid & 31u) == 0u) smem[tid >> 5] = mx;
+        __syncthreads();
+        if (tid == 0u) {
+            const float bmx = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
+            const float sc = bmx * (1.0f / 448.0f);
+            smem[0] = (sc > 1e-30f) ? sc : 1.0f;
+            dst_scales[t] = smem[0];
+        }
+        __syncthreads();
+        out_row[tid] = dev_float_to_e4m3_rn(val * (1.0f / smem[0]));
+        return;
+    }
+
+    float mx = 0.0f;
+    for (uint32_t r = tid; r < rank; r += 128u) {
+        float raw;
+        if constexpr (OUT_IS_BF16) {
+            raw = __bfloat162float(((const __nv_bfloat16*)raw_in)[(uint64_t)t * rank + r]);
+        } else {
+            raw = ((const float*)raw_in)[(uint64_t)t * rank + r];
+        }
+        mx = fmaxf(mx, fabsf(dev_silu(raw * w_scales[r] * xs)));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    if ((tid & 31u) == 0u) smem[tid >> 5] = mx;
+    __syncthreads();
+    if (tid == 0u) {
+        const float bmx = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
+        const float sc = bmx * (1.0f / 448.0f);
+        smem[0] = (sc > 1e-30f) ? sc : 1.0f;
+        dst_scales[t] = smem[0];
+    }
+    __syncthreads();
+    const float inv_s = 1.0f / smem[0];
+    for (uint32_t r = tid; r < rank; r += 128u) {
+        float raw;
+        if constexpr (OUT_IS_BF16) {
+            raw = __bfloat162float(((const __nv_bfloat16*)raw_in)[(uint64_t)t * rank + r]);
+        } else {
+            raw = ((const float*)raw_in)[(uint64_t)t * rank + r];
+        }
+        out_row[r] = dev_float_to_e4m3_rn(dev_silu(raw * w_scales[r] * xs) * inv_s);
+    }
+}
+
 /* Fused HC down (FP8_ROW) + inline silu(v/hc) + optional hc_inject (BF16) in ONE kernel launch!
  * Eliminates 81 hc_lo_act + 80 hc_inject launches/tok AND hides inject behind hc_down!
  * Grid = rank + (has_inject ? hc : 0), Block = 256 (8 warps/CTA). */
@@ -953,6 +1035,192 @@ static __global__ void hc_up_scale_mix_kernel(
         a3 = fmaf(dev_sigmoid(raw.w * ws.w * xs), x.w, a3);
     }
     ((float4*)mixed)[(uint64_t)t * E4 + d4] = make_float4(a0 * out_sc, a1 * out_sc, a2 * out_sc, a3 * out_sc);
+}
+
+/* Fused HC Up Scale + Mix + Multi-Format Direct Output (E=2048, hc=4, XN_IS_FP8=true):
+ * Grid = Tp, Block = 128 -> each thread owns 16 contiguous elements (1 exact NVFP4 block-16!).
+ * Eliminates writing 33.5 MB FP32 d_mixed AND eliminates downstream quant_f32_to_fp8, f32_to_bf16,
+ * quant_f32_to_nvfp4_pertoken, and gemm_skinny_bf16_prefill (shared_exp_gate)! ZERO spills! */
+template <bool OUT_IS_BF16, bool WANT_NVFP4, bool WANT_SH_GATE>
+static __global__ void __launch_bounds__(128, 4) hc_up_scale_mix_fused_kernel(
+    const void* __restrict__ up_raw,
+    const float* __restrict__ up_scales,
+    const float* __restrict__ lo_sc,
+    const uint8_t* __restrict__ xn_fp8,
+    const float* __restrict__ xn_scales,
+    uint8_t* __restrict__ dst_fp8,
+    float* __restrict__ dst_fp8_sc,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    uint8_t* __restrict__ dst_nvfp4_q,
+    uint8_t* __restrict__ dst_nvfp4_sf,
+    float* __restrict__ dst_nvfp4_gsc,
+    const __nv_bfloat16* __restrict__ sh_gate_w,
+    float* __restrict__ dst_sh_gate_logit,
+    float* __restrict__ dst_mixed_f32,
+    uint32_t T, uint32_t Tp)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= Tp) return;
+    const uint32_t tid = threadIdx.x; /* 0..127 -> 16 elements [tid*16 .. tid*16+15] */
+
+    if (t >= T) {
+        if (dst_fp8) {
+            ((uint4*)(dst_fp8 + (uint64_t)t * 2048ull))[tid] = make_uint4(0u, 0u, 0u, 0u);
+            if (tid == 0u) dst_fp8_sc[t] = 1.0f;
+        }
+        return;
+    }
+
+    const float xs = lo_sc[t];
+    const float out_sc = 0.25f * xn_scales[t];
+
+    float4 m0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 m1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 m2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 m3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    #pragma unroll 1
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t col16 = s * 128u + tid;
+        const uint64_t off16 = (uint64_t)t * 512ull + col16;
+        const uint4 xq = ((const uint4*)xn_fp8)[off16];
+        const float4 x0 = e4m3x4_to_f32x4(xq.x);
+        const float4 x1 = e4m3x4_to_f32x4(xq.y);
+        const float4 x2 = e4m3x4_to_f32x4(xq.z);
+        const float4 x3 = e4m3x4_to_f32x4(xq.w);
+
+        const float4* wsp = (const float4*)(up_scales + (uint64_t)col16 * 16ull);
+        const float4 w0 = wsp[0], w1 = wsp[1], w2 = wsp[2], w3 = wsp[3];
+
+        float4 r0, r1, r2, r3;
+        if constexpr (OUT_IS_BF16) {
+            const uint4* up4 = (const uint4*)((const __nv_bfloat16*)up_raw + off16 * 16ull);
+            const uint4 u0 = up4[0];
+            const uint4 u1 = up4[1];
+            r0 = make_float4(bf16x2_lo_f32(u0.x), bf16x2_hi_f32(u0.x), bf16x2_lo_f32(u0.y), bf16x2_hi_f32(u0.y));
+            r1 = make_float4(bf16x2_lo_f32(u0.z), bf16x2_hi_f32(u0.z), bf16x2_lo_f32(u0.w), bf16x2_hi_f32(u0.w));
+            r2 = make_float4(bf16x2_lo_f32(u1.x), bf16x2_hi_f32(u1.x), bf16x2_lo_f32(u1.y), bf16x2_hi_f32(u1.y));
+            r3 = make_float4(bf16x2_lo_f32(u1.z), bf16x2_hi_f32(u1.z), bf16x2_lo_f32(u1.w), bf16x2_hi_f32(u1.w));
+        } else {
+            const float4* up4 = (const float4*)((const float*)up_raw + off16 * 16ull);
+            r0 = up4[0]; r1 = up4[1]; r2 = up4[2]; r3 = up4[3];
+        }
+
+        m0.x = fmaf(dev_sigmoid(r0.x * w0.x * xs), x0.x, m0.x);
+        m0.y = fmaf(dev_sigmoid(r0.y * w0.y * xs), x0.y, m0.y);
+        m0.z = fmaf(dev_sigmoid(r0.z * w0.z * xs), x0.z, m0.z);
+        m0.w = fmaf(dev_sigmoid(r0.w * w0.w * xs), x0.w, m0.w);
+
+        m1.x = fmaf(dev_sigmoid(r1.x * w1.x * xs), x1.x, m1.x);
+        m1.y = fmaf(dev_sigmoid(r1.y * w1.y * xs), x1.y, m1.y);
+        m1.z = fmaf(dev_sigmoid(r1.z * w1.z * xs), x1.z, m1.z);
+        m1.w = fmaf(dev_sigmoid(r1.w * w1.w * xs), x1.w, m1.w);
+
+        m2.x = fmaf(dev_sigmoid(r2.x * w2.x * xs), x2.x, m2.x);
+        m2.y = fmaf(dev_sigmoid(r2.y * w2.y * xs), x2.y, m2.y);
+        m2.z = fmaf(dev_sigmoid(r2.z * w2.z * xs), x2.z, m2.z);
+        m2.w = fmaf(dev_sigmoid(r2.w * w2.w * xs), x2.w, m2.w);
+
+        m3.x = fmaf(dev_sigmoid(r3.x * w3.x * xs), x3.x, m3.x);
+        m3.y = fmaf(dev_sigmoid(r3.y * w3.y * xs), x3.y, m3.y);
+        m3.z = fmaf(dev_sigmoid(r3.z * w3.z * xs), x3.z, m3.z);
+        m3.w = fmaf(dev_sigmoid(r3.w * w3.w * xs), x3.w, m3.w);
+    }
+
+    m0 = make_float4(m0.x * out_sc, m0.y * out_sc, m0.z * out_sc, m0.w * out_sc);
+    m1 = make_float4(m1.x * out_sc, m1.y * out_sc, m1.z * out_sc, m1.w * out_sc);
+    m2 = make_float4(m2.x * out_sc, m2.y * out_sc, m2.z * out_sc, m2.w * out_sc);
+    m3 = make_float4(m3.x * out_sc, m3.y * out_sc, m3.z * out_sc, m3.w * out_sc);
+
+    if (dst_mixed_f32) {
+        float4* mf4 = (float4*)(dst_mixed_f32 + (uint64_t)t * 2048ull + (uint64_t)tid * 16ull);
+        mf4[0] = m0; mf4[1] = m1; mf4[2] = m2; mf4[3] = m3;
+    }
+
+    if (dst_bf16) {
+        auto cvt2 = [](float a, float b) -> uint32_t {
+            const __nv_bfloat162_raw r = __float22bfloat162_rn(make_float2(a, b));
+            return (uint32_t)r.x | ((uint32_t)r.y << 16);
+        };
+        uint4* bd = (uint4*)(dst_bf16 + (uint64_t)t * 2048ull + (uint64_t)tid * 16ull);
+        bd[0] = make_uint4(cvt2(m0.x, m0.y), cvt2(m0.z, m0.w), cvt2(m1.x, m1.y), cvt2(m1.z, m1.w));
+        bd[1] = make_uint4(cvt2(m2.x, m2.y), cvt2(m2.z, m2.w), cvt2(m3.x, m3.y), cvt2(m3.z, m3.w));
+    }
+
+    float bmax = fmaxf(fmaxf(fabsf(m0.x), fabsf(m0.y)), fmaxf(fabsf(m0.z), fabsf(m0.w)));
+    bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(m1.x), fabsf(m1.y)), fmaxf(fabsf(m1.z), fabsf(m1.w))));
+    bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(m2.x), fabsf(m2.y)), fmaxf(fabsf(m2.z), fabsf(m2.w))));
+    bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(m3.x), fabsf(m3.y)), fmaxf(fabsf(m3.z), fabsf(m3.w))));
+
+    float rmax = bmax;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, off));
+
+    __shared__ float s_max[4];
+    __shared__ float s_dot[4];
+    if ((tid & 31u) == 0u) s_max[tid >> 5] = rmax;
+
+    if constexpr (WANT_SH_GATE) {
+        const uint4 gw0 = __ldg((const uint4*)(sh_gate_w + tid * 16u));
+        const uint4 gw1 = __ldg((const uint4*)(sh_gate_w + tid * 16u + 8u));
+        float d = bf16_oct_dot(gw0, m0, m1) + bf16_oct_dot(gw1, m2, m3);
+        d = warp_sum(d);
+        if ((tid & 31u) == 0u) s_dot[tid >> 5] = d;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        const float mx = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+        s_max[0] = mx;
+        if constexpr (WANT_SH_GATE) {
+            dst_sh_gate_logit[t] = s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3];
+        }
+    }
+    __syncthreads();
+    const float mx = s_max[0];
+
+    if (dst_fp8) {
+        const float sc_fp8 = mx * (1.0f / 448.0f);
+        const float fp8_sc = (sc_fp8 > 1e-30f) ? sc_fp8 : 1.0f;
+        if (tid == 0u) dst_fp8_sc[t] = fp8_sc;
+        const float inv_s = 1.0f / fp8_sc;
+        const uint32_t q0 = (uint32_t)dev_float_to_e4m3_rn(m0.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(m0.y * inv_s) << 8)
+                          | ((uint32_t)dev_float_to_e4m3_rn(m0.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(m0.w * inv_s) << 24);
+        const uint32_t q1 = (uint32_t)dev_float_to_e4m3_rn(m1.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(m1.y * inv_s) << 8)
+                          | ((uint32_t)dev_float_to_e4m3_rn(m1.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(m1.w * inv_s) << 24);
+        const uint32_t q2 = (uint32_t)dev_float_to_e4m3_rn(m2.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(m2.y * inv_s) << 8)
+                          | ((uint32_t)dev_float_to_e4m3_rn(m2.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(m2.w * inv_s) << 24);
+        const uint32_t q3 = (uint32_t)dev_float_to_e4m3_rn(m3.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(m3.y * inv_s) << 8)
+                          | ((uint32_t)dev_float_to_e4m3_rn(m3.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(m3.w * inv_s) << 24);
+        ((uint4*)(dst_fp8 + (uint64_t)t * 2048ull))[tid] = make_uint4(q0, q1, q2, q3);
+    }
+
+    if constexpr (WANT_NVFP4) {
+        const float g_raw = mx * (1.0f / (6.0f * 448.0f));
+        const float g_x = (g_raw > 1e-30f) ? g_raw : 1.0f;
+        if (tid == 0u) dst_nvfp4_gsc[t] = g_x;
+        uint8_t* sfrow = dst_nvfp4_sf + (uint64_t)t * 128ull;
+        uint2*   qrow  = (uint2*)(dst_nvfp4_q + (uint64_t)t * 1024ull);
+        if (bmax <= 0.0f) {
+            sfrow[tid] = 0u;
+            qrow[tid] = make_uint2(0u, 0u);
+        } else {
+            uint8_t sc = dev_float_to_ue4m3_rn((bmax * (1.0f / 6.0f)) / g_x);
+            if (sc == 0u) sc = 1u;
+            sfrow[tid] = sc;
+            const float inv_gs = 1.0f / (g_x * e4m3_to_f32(sc));
+            const uint32_t b0 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m0.x * inv_gs, m0.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+            const uint32_t b1 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m0.z * inv_gs, m0.w * inv_gs), __NV_E2M1, cudaRoundNearest);
+            const uint32_t b2 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m1.x * inv_gs, m1.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+            const uint32_t b3 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m1.z * inv_gs, m1.w * inv_gs), __NV_E2M1, cudaRoundNearest);
+            const uint32_t b4 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m2.x * inv_gs, m2.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+            const uint32_t b5 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m2.z * inv_gs, m2.w * inv_gs), __NV_E2M1, cudaRoundNearest);
+            const uint32_t b6 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m3.x * inv_gs, m3.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+            const uint32_t b7 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m3.z * inv_gs, m3.w * inv_gs), __NV_E2M1, cudaRoundNearest);
+            qrow[tid] = make_uint2(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24),
+                                   b4 | (b5 << 8) | (b6 << 16) | (b7 << 24));
+        }
+    }
 }
 
 static __global__ void hc_mix_rows_kernel(
@@ -1321,6 +1589,52 @@ void launch_hc_lo_act(
     float* d_lo, uint64_t lo_n, uint32_t hc, cudaStream_t stream)
 {
     hc_lo_act_kernel<<<(lo_n + 255u) / 256u, 256, 0, stream>>>(d_lo, lo_n, hc);
+}
+
+void launch_hc_down_scale_act_quant(
+    bool out_bf16, uint8_t* dst_fp8, float* dst_scales,
+    const void* raw_in, const float* w_scales, const float* x_scales,
+    uint32_t T, uint32_t Tp, uint32_t rank, uint32_t hc, cudaStream_t stream)
+{
+    if (out_bf16) {
+        hc_down_scale_act_quant_kernel<true><<<Tp, 128, 0, stream>>>(
+            dst_fp8, dst_scales, raw_in, w_scales, x_scales, T, Tp, rank, hc);
+    } else {
+        hc_down_scale_act_quant_kernel<false><<<Tp, 128, 0, stream>>>(
+            dst_fp8, dst_scales, raw_in, w_scales, x_scales, T, Tp, rank, hc);
+    }
+}
+
+void launch_hc_up_scale_mix_fused(
+    bool out_bf16,
+    const void* up_raw, const float* up_scales, const float* lo_sc,
+    const uint8_t* xn_fp8, const float* xn_scales,
+    uint8_t* dst_fp8, float* dst_fp8_sc,
+    __nv_bfloat16* dst_bf16,
+    uint8_t* dst_nvfp4_q, uint8_t* dst_nvfp4_sf, float* dst_nvfp4_gsc,
+    const __nv_bfloat16* sh_gate_w, float* dst_sh_gate_logit,
+    float* dst_mixed_f32,
+    uint32_t T, uint32_t Tp, cudaStream_t stream)
+{
+    const bool want_nvfp4 = (dst_nvfp4_q != nullptr && dst_nvfp4_sf != nullptr && dst_nvfp4_gsc != nullptr);
+    const bool want_sh    = (sh_gate_w != nullptr && dst_sh_gate_logit != nullptr);
+#define LAUNCH_HC_UP_FUSED(BF, NV, SH) \
+    hc_up_scale_mix_fused_kernel<BF, NV, SH><<<Tp, 128, 0, stream>>>( \
+        up_raw, up_scales, lo_sc, xn_fp8, xn_scales, \
+        dst_fp8, dst_fp8_sc, dst_bf16, dst_nvfp4_q, dst_nvfp4_sf, dst_nvfp4_gsc, \
+        sh_gate_w, dst_sh_gate_logit, dst_mixed_f32, T, Tp)
+    if (out_bf16) {
+        if (want_nvfp4 && want_sh)       LAUNCH_HC_UP_FUSED(true, true, true);
+        else if (want_nvfp4 && !want_sh) LAUNCH_HC_UP_FUSED(true, true, false);
+        else if (!want_nvfp4 && want_sh) LAUNCH_HC_UP_FUSED(true, false, true);
+        else                             LAUNCH_HC_UP_FUSED(true, false, false);
+    } else {
+        if (want_nvfp4 && want_sh)       LAUNCH_HC_UP_FUSED(false, true, true);
+        else if (want_nvfp4 && !want_sh) LAUNCH_HC_UP_FUSED(false, true, false);
+        else if (!want_nvfp4 && want_sh) LAUNCH_HC_UP_FUSED(false, false, true);
+        else                             LAUNCH_HC_UP_FUSED(false, false, false);
+    }
+#undef LAUNCH_HC_UP_FUSED
 }
 
 void launch_hc_up_scale_mix(

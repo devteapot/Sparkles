@@ -183,7 +183,7 @@ bool launch_moe_prefill_nvfp4_tc(
     const uint8_t* down_data, const uint8_t* down_bs, const float* down_sc,
     uint32_t T, uint32_t NE, uint32_t NS, uint32_t FF, uint32_t E, uint32_t Ep, uint32_t FFp,
     uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
-    cudaStream_t stream);
+    cudaStream_t stream, bool x_nvfp4_ready = false);
 
 bool launch_moe_prefill_fp16_tc(
     __half* mid_f16, __half* part_f16, const __half* x_f16,
@@ -208,12 +208,20 @@ bool launch_moe_prefill_grouped(
 void launch_swiglu_mul(
     float* out, const float* gate, const float* up, uint64_t n, cudaStream_t stream);
 
+void launch_swiglu_scale_quant_fp8(
+    bool gate_bf16, bool up_bf16,
+    uint8_t* dst_fp8, float* dst_x_scale,
+    const void* gate_raw, const float* gate_w_scales,
+    const void* up_raw, const float* up_w_scales,
+    const float* in_x_scales, uint32_t T, uint32_t Tp, uint32_t FF, cudaStream_t stream);
+
 void launch_moe_reduce_hc_prefill(
     float* R_buf, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
-    const void* d_part, const float* d_weights, const float* d_sh_out, const float* d_sh_gate_logit,
+    const void* d_part, const float* d_weights, const void* d_sh_out, const float* d_sh_gate_logit,
     const float* next_hc_norm, const __nv_bfloat16* next_hc_inject_w,
     uint32_t NS, uint32_t E, uint32_t hc, uint32_t T, uint32_t Tp_hc, float eps,
-    bool use_tc_f16, bool fuse_next_hc, cudaStream_t stream);
+    bool use_tc_f16, bool fuse_next_hc, cudaStream_t stream,
+    int sh_mode = 0, const float* sh_w_scales = nullptr, const float* sh_x_scales = nullptr);
 
 /* ============================================================================
  * 3. kernels_gdn_ple.cu: GDN Linear Attention & PLE N-gram Embeddings
@@ -307,7 +315,8 @@ bool launch_gdn_scan_batch_decode(
 void launch_gdn_out_norm_gate_quant_prefill(
     bool z_is_bf16, uint8_t* dst_fp8, float* dst_x_scale,
     const float* lin_o, const void* z_raw, const float* z_w_scales, const float* norm_w,
-    uint32_t T, uint32_t Tp, float eps, cudaStream_t stream);
+    uint32_t T, uint32_t Tp, float eps, cudaStream_t stream,
+    const float* z_x_scales = nullptr);
 
 void launch_gdn_out_norm_gate(
     float* lin_o, const float* z, const float* norm_w,
@@ -497,11 +506,27 @@ void launch_hc_down_act_inject(
 void launch_hc_lo_act(
     float* d_lo, uint64_t lo_n, uint32_t hc, cudaStream_t stream);
 
+void launch_hc_down_scale_act_quant(
+    bool out_bf16, uint8_t* dst_fp8, float* dst_scales,
+    const void* raw_in, const float* w_scales, const float* x_scales,
+    uint32_t T, uint32_t Tp, uint32_t rank, uint32_t hc, cudaStream_t stream);
+
 void launch_hc_up_scale_mix(
     bool out_bf16, bool xn_is_fp8,
     float* d_mixed, const void* d_lt_raw, const float* up_scales, const float* lo_sc,
     const void* xn_or_fp8, const float* xn_scales,
     uint32_t E, uint32_t hc, uint32_t T, cudaStream_t stream);
+
+void launch_hc_up_scale_mix_fused(
+    bool out_bf16,
+    const void* up_raw, const float* up_scales, const float* lo_sc,
+    const uint8_t* xn_fp8, const float* xn_scales,
+    uint8_t* dst_fp8, float* dst_fp8_sc,
+    __nv_bfloat16* dst_bf16,
+    uint8_t* dst_nvfp4_q, uint8_t* dst_nvfp4_sf, float* dst_nvfp4_gsc,
+    const __nv_bfloat16* sh_gate_w, float* dst_sh_gate_logit,
+    float* dst_mixed_f32,
+    uint32_t T, uint32_t Tp, cudaStream_t stream);
 
 void launch_hc_mix_rows(
     float* d_mixed, const float* d_up, const float* d_xn,

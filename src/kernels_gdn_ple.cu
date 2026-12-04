@@ -1472,6 +1472,7 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_prefill_ke
     const float* __restrict__ o,
     const void* __restrict__ z_raw,
     const float* __restrict__ z_wscales,
+    const float* __restrict__ z_xscales,
     const float* __restrict__ norm_w,
     uint32_t T, uint32_t Tp, float eps)
 {
@@ -1487,7 +1488,7 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_prefill_ke
 
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const float zxs = x_scales[t];
+    const float zxs = z_xscales ? z_xscales[t] : x_scales[t];
     const float4 nw = ((const float4*)norm_w)[lane];
 
     float4 v[4];
@@ -1912,14 +1913,15 @@ bool launch_gdn_scan_batch_decode(
 void launch_gdn_out_norm_gate_quant_prefill(
     bool z_is_bf16, uint8_t* dst_fp8, float* dst_x_scale,
     const float* lin_o, const void* z_raw, const float* z_w_scales, const float* norm_w,
-    uint32_t T, uint32_t Tp, float eps, cudaStream_t stream)
+    uint32_t T, uint32_t Tp, float eps, cudaStream_t stream,
+    const float* z_x_scales)
 {
     if (z_is_bf16) {
         gdn_out_norm_gate_quant_prefill_kernel<true><<<Tp, 256, 0, stream>>>(
-            dst_fp8, dst_x_scale, lin_o, z_raw, z_w_scales, norm_w, T, Tp, eps);
+            dst_fp8, dst_x_scale, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, T, Tp, eps);
     } else {
         gdn_out_norm_gate_quant_prefill_kernel<false><<<Tp, 256, 0, stream>>>(
-            dst_fp8, dst_x_scale, lin_o, z_raw, z_w_scales, norm_w, T, Tp, eps);
+            dst_fp8, dst_x_scale, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, T, Tp, eps);
     }
 }
 
