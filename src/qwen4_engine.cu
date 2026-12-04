@@ -826,12 +826,21 @@ static bool run_ple_block(
     const uint32_t n_heads = eng->cfg.ple_n_heads();
 
     if (ctrl && T == 1u) {
-        ple_hash_gather_decode_kernel<<<1, 256, 0, eng->stream>>>(
-            eng->d_ple_emb, eng->d_ple_prev,
-            (const __nv_bfloat16*)eng->ple.ngram_table,
-            ctrl, eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
-            eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram,
-            eng->cfg.ple_row_dim, eng->cfg.ple_eos_id);
+        if (eng->ple.ple_is_fp8) {
+            ple_hash_gather_decode_kernel<true><<<1, 256, 0, eng->stream>>>(
+                eng->d_ple_emb, eng->d_ple_prev,
+                eng->ple.ngram_table, (const __half*)eng->ple.ngram_row_scales,
+                ctrl, eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
+                eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram,
+                eng->cfg.ple_row_dim, eng->cfg.ple_eos_id);
+        } else {
+            ple_hash_gather_decode_kernel<false><<<1, 256, 0, eng->stream>>>(
+                eng->d_ple_emb, eng->d_ple_prev,
+                eng->ple.ngram_table, nullptr,
+                ctrl, eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
+                eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram,
+                eng->cfg.ple_row_dim, eng->cfg.ple_eos_id);
+        }
         CUDA_CHECK(cudaGetLastError());
     } else {
         int32_t* s0 = (take_snaps && eng->opts.mtp_depth >= 1u) ? eng->snap_ple_prev[0] : nullptr;
@@ -843,9 +852,15 @@ static bool run_ple_block(
             T, eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram, eng->cfg.ple_eos_id,
             s0, s1, s2);
         CUDA_CHECK(cudaGetLastError());
-        ple_gather_batch_kernel<<<T, 256, 0, eng->stream>>>(
-            eng->d_ple_emb, (const __nv_bfloat16*)eng->ple.ngram_table,
-            eng->d_ple_row_ids, T, n_heads, eng->cfg.ple_row_dim);
+        if (eng->ple.ple_is_fp8) {
+            ple_gather_batch_kernel<true><<<T, 256, 0, eng->stream>>>(
+                eng->d_ple_emb, eng->ple.ngram_table, (const __half*)eng->ple.ngram_row_scales,
+                eng->d_ple_row_ids, T, n_heads, eng->cfg.ple_row_dim);
+        } else {
+            ple_gather_batch_kernel<false><<<T, 256, 0, eng->stream>>>(
+                eng->d_ple_emb, eng->ple.ngram_table, nullptr,
+                eng->d_ple_row_ids, T, n_heads, eng->cfg.ple_row_dim);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -2312,6 +2327,10 @@ struct AsyncCopyJob {
     uint64_t nbytes;
     void*    dst_dev;
     void*    dst_host;
+    /* Optional on-GPU streaming BF16 -> FP8 PLE conversion */
+    uint8_t* dst_ple_fp8;
+    __half*  dst_ple_scales;
+    uint32_t ple_row_dim;
 };
 
 static bool pread_exact(int fd, void* buf, size_t nbytes, uint64_t off) {
@@ -2348,6 +2367,28 @@ static void enqueue_copy_chunks(std::vector<AsyncCopyJob>& jobs,
     }
 }
 
+static void enqueue_ple_fp8_chunks(std::vector<AsyncCopyJob>& jobs,
+                                   int fd, uint64_t file_off, uint64_t n_rows, uint32_t row_dim,
+                                   uint8_t* dst_fp8, __half* dst_scales,
+                                   uint64_t chunk_bytes = (4ull << 20))
+{
+    const uint64_t row_bytes = (uint64_t)row_dim * 2ull;
+    const uint64_t rows_per_chunk = std::max<uint64_t>(1ull, chunk_bytes / row_bytes);
+    uint64_t r_off = 0;
+    while (r_off < n_rows) {
+        const uint64_t nr = std::min<uint64_t>(n_rows - r_off, rows_per_chunk);
+        AsyncCopyJob j{};
+        j.fd             = fd;
+        j.file_off       = file_off + r_off * row_bytes;
+        j.nbytes         = nr * row_bytes;
+        j.dst_ple_fp8    = dst_fp8 + r_off * row_dim;
+        j.dst_ple_scales = dst_scales + r_off;
+        j.ple_row_dim    = row_dim;
+        jobs.push_back(j);
+        r_off += nr;
+    }
+}
+
 static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
     if (jobs.empty()) return true;
 
@@ -2359,9 +2400,11 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
 
     uint64_t max_job_bytes = 0;
     bool need_dev_staging = false;
+    bool need_ple_dev_scratch = false;
     for (const auto& j : jobs) {
         if (j.nbytes > max_job_bytes) max_job_bytes = j.nbytes;
-        if (j.dst_dev != nullptr) need_dev_staging = true;
+        if (j.dst_dev != nullptr || j.dst_ple_fp8 != nullptr) need_dev_staging = true;
+        if (j.dst_ple_fp8 != nullptr) need_ple_dev_scratch = true;
     }
 
     int dev_id = 0;
@@ -2372,6 +2415,7 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
     const size_t slab_bytes = (size_t)q4gb10_align_up(std::max<uint64_t>(max_job_bytes, 4096ull), 4096ull);
 
     uint8_t* pinned_pool = nullptr;
+    uint8_t* dev_ple_scratch = nullptr;
     std::vector<cudaStream_t> streams(n_workers, nullptr);
     std::vector<cudaEvent_t>  events(n_workers * 2, nullptr);
 
@@ -2382,6 +2426,7 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
         for (size_t i = 0; i < streams.size(); ++i) {
             if (streams[i]) cudaStreamDestroy(streams[i]);
         }
+        if (dev_ple_scratch) cudaFree(dev_ple_scratch);
         if (pinned_pool) cudaFreeHost(pinned_pool);
     };
 
@@ -2391,6 +2436,15 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
             fprintf(stderr, "execute_async_copy_jobs: cudaHostAlloc(%zu) failed: %s\n",
                     n_workers * 2u * slab_bytes, cudaGetErrorString(err));
             return false;
+        }
+        if (need_ple_dev_scratch) {
+            err = cudaMalloc(&dev_ple_scratch, n_workers * 2u * slab_bytes);
+            if (err != cudaSuccess) {
+                fprintf(stderr, "execute_async_copy_jobs: cudaMalloc(%zu) for PLE FP8 scratch failed: %s\n",
+                        n_workers * 2u * slab_bytes, cudaGetErrorString(err));
+                cleanup();
+                return false;
+            }
         }
         for (size_t w = 0; w < n_workers; ++w) {
             if (cudaStreamCreateWithFlags(&streams[w], cudaStreamNonBlocking) != cudaSuccess ||
@@ -2424,7 +2478,7 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
                     break;
                 }
                 posix_fadvise(j.fd, (off_t)j.file_off, (off_t)j.nbytes, POSIX_FADV_DONTNEED);
-            } else if (j.dst_dev != nullptr) {
+            } else if (j.dst_dev != nullptr || j.dst_ple_fp8 != nullptr) {
                 if (in_flight[parity]) {
                     if (cudaEventSynchronize(events[2 * w + parity]) != cudaSuccess) {
                         failed.store(true, std::memory_order_relaxed);
@@ -2438,11 +2492,30 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
                     break;
                 }
                 posix_fadvise(j.fd, (off_t)j.file_off, (off_t)j.nbytes, POSIX_FADV_DONTNEED);
-                if (cudaMemcpyAsync(j.dst_dev, slab, (size_t)j.nbytes,
-                                    cudaMemcpyHostToDevice, streams[w]) != cudaSuccess ||
-                    cudaEventRecord(events[2 * w + parity], streams[w]) != cudaSuccess) {
-                    failed.store(true, std::memory_order_relaxed);
-                    break;
+                if (j.dst_ple_fp8 != nullptr) {
+                    uint8_t* d_tmp = dev_ple_scratch + (2 * w + parity) * slab_bytes;
+                    if (cudaMemcpyAsync(d_tmp, slab, (size_t)j.nbytes,
+                                        cudaMemcpyHostToDevice, streams[w]) != cudaSuccess) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    const uint64_t n_rows = j.nbytes / ((uint64_t)j.ple_row_dim * 2ull);
+                    const uint32_t blocks = (uint32_t)((n_rows + 7ull) / 8ull);
+                    ple_bf16_to_fp8_rows_kernel<<<blocks, 256, 0, streams[w]>>>(
+                        j.dst_ple_fp8, j.dst_ple_scales, (const __nv_bfloat16*)d_tmp,
+                        n_rows, j.ple_row_dim);
+                    if (cudaGetLastError() != cudaSuccess ||
+                        cudaEventRecord(events[2 * w + parity], streams[w]) != cudaSuccess) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                } else {
+                    if (cudaMemcpyAsync(j.dst_dev, slab, (size_t)j.nbytes,
+                                        cudaMemcpyHostToDevice, streams[w]) != cudaSuccess ||
+                        cudaEventRecord(events[2 * w + parity], streams[w]) != cudaSuccess) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
                 }
                 in_flight[parity] = true;
                 parity ^= 1u;
@@ -2565,8 +2638,15 @@ static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
     eng->ple.ngram_total_rows = total_rows;
     eng->cfg.ple_total_rows = total_rows;
     eng->cfg.ple_num_shards = (uint32_t)shards.size();
+    eng->ple.ple_is_fp8 = eng->opts.ple_fp8;
 
-    if (eng->opts.ple_host_mapped) {
+    const uint32_t row_dim = eng->cfg.ple_row_dim;
+    if (eng->opts.ple_fp8) {
+        const uint64_t fp8_bytes = total_rows * (uint64_t)row_dim;
+        const uint64_t scale_bytes = total_rows * sizeof(__half);
+        if (!dev_alloc(eng, (uint8_t**)&eng->ple.ngram_table, fp8_bytes, false)) return false;
+        if (!dev_alloc(eng, (uint8_t**)&eng->ple.ngram_row_scales, scale_bytes, false)) return false;
+    } else if (eng->opts.ple_host_mapped) {
         void* hptr = nullptr;
         CUDA_CHECK(cudaHostAlloc(&hptr, total_bytes, cudaHostAllocMapped));
         eng->ple.ngram_host_ptr = hptr;
@@ -2585,6 +2665,7 @@ static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
     jobs.reserve(shards.size() * 80);
 
     bool ok = true;
+    uint64_t row_cursor = 0;
     for (const auto& si : shards) {
         auto it = file_fds.find(si.filename);
         int fd = -1;
@@ -2601,9 +2682,16 @@ static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
         } else {
             fd = it->second;
         }
-        void* dst_dev  = eng->opts.ple_host_mapped ? nullptr : ((uint8_t*)eng->ple.ngram_table + si.dst_byte_off);
-        void* dst_host = eng->opts.ple_host_mapped ? ((uint8_t*)eng->ple.ngram_host_ptr + si.dst_byte_off) : nullptr;
-        enqueue_copy_chunks(jobs, fd, si.file_data_off, si.nbytes, dst_dev, dst_host);
+        if (eng->opts.ple_fp8) {
+            enqueue_ple_fp8_chunks(jobs, fd, si.file_data_off, si.rows, row_dim,
+                                   (uint8_t*)eng->ple.ngram_table + row_cursor * row_dim,
+                                   (__half*)eng->ple.ngram_row_scales + row_cursor);
+            row_cursor += si.rows;
+        } else {
+            void* dst_dev  = eng->opts.ple_host_mapped ? nullptr : ((uint8_t*)eng->ple.ngram_table + si.dst_byte_off);
+            void* dst_host = eng->opts.ple_host_mapped ? ((uint8_t*)eng->ple.ngram_host_ptr + si.dst_byte_off) : nullptr;
+            enqueue_copy_chunks(jobs, fd, si.file_data_off, si.nbytes, dst_dev, dst_host);
+        }
     }
 
     if (ok) {
@@ -2917,7 +3005,16 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         if (rem == "ple.ple_embedding.ngram_heads_vocab_sizes") return load_i64_vec_from_rec(eng, fd, r, &eng->ple.d_head_vocabs);
         if (rem == "ple.ple_embedding.ngram_embedding.weight") {
             eng->ple.ngram_total_rows = r.logical_dims[0];
-            if (eng->opts.ple_host_mapped) {
+            eng->ple.ple_is_fp8 = eng->opts.ple_fp8;
+            if (eng->opts.ple_fp8) {
+                const uint64_t n_rows = r.logical_dims[0];
+                const uint32_t row_dim = (uint32_t)r.logical_dims[1];
+                if (!dev_alloc(eng, (uint8_t**)&eng->ple.ngram_table, n_rows * row_dim, false)) return false;
+                if (!dev_alloc(eng, (uint8_t**)&eng->ple.ngram_row_scales, n_rows * sizeof(__half), false)) return false;
+                enqueue_ple_fp8_chunks(copy_jobs, fd, r.data_offset, n_rows, row_dim,
+                                       (uint8_t*)eng->ple.ngram_table,
+                                       (__half*)eng->ple.ngram_row_scales);
+            } else if (eng->opts.ple_host_mapped) {
                 void* hptr = nullptr;
                 CUDA_CHECK(cudaHostAlloc(&hptr, r.data_length, cudaHostAllocMapped));
                 eng->ple.ngram_host_ptr = hptr;

@@ -18,6 +18,7 @@ static void print_usage(const char* prog) {
         "  --model <path>           Path to Q4GB10 v1 model file (required)\n"
         "  --ple-dir <dir>          HF safetensors directory for external PLE shards\n"
         "  --ple-host-mapped        Map PLE table via cudaHostAllocMapped instead of cudaMalloc\n"
+        "  --ple-fp8                Quantize resident PLE table on-GPU to FP8 E4M3 + FP16 row scales (-20 GiB RAM)\n"
         "  --token-ids <csv>        Comma/space-separated input token IDs\n"
         "  --token-ids-file <path>  File containing input token IDs\n"
         "  --max-tokens <N>         Maximum new tokens to generate (default: 64)\n"
@@ -71,6 +72,8 @@ int main(int argc, char** argv) {
             ple_dir = need(a);
         } else if (strcmp(a, "--ple-host-mapped") == 0) {
             opts.ple_host_mapped = true;
+        } else if (strcmp(a, "--ple-fp8") == 0) {
+            opts.ple_fp8 = true;
         } else if (strcmp(a, "--token-ids") == 0) {
             token_ids_str = need(a);
         } else if (strcmp(a, "--token-ids-file") == 0) {

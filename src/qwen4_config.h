@@ -149,8 +149,10 @@ struct Qwen4HCWeights {
 };
 
 struct Qwen4PLEWeights {
-    void*        ngram_table;     /* BF16 [ple_total_rows, ple_row_dim] in cudaMalloc (or mapped host) */
+    void*        ngram_table;     /* BF16 or FP8 E4M3 [ple_total_rows, ple_row_dim] in cudaMalloc (or mapped host) */
     void*        ngram_host_ptr;  /* Non-null only when --ple-host-mapped is used */
+    void*        ngram_row_scales;/* __half* [ple_total_rows] per-row scale when ple_is_fp8 == true */
+    bool         ple_is_fp8;      /* true => FP8 E4M3 + per-row FP16 scale (~20.8 GB vs 41.0 GB BF16) */
     uint64_t     ngram_total_rows;
     int64_t*     d_multipliers;   /* I64 [ple_ngram_size] */
     int64_t*     d_head_offsets;  /* I64 [ple_n_heads] */
@@ -227,6 +229,7 @@ struct Qwen4RuntimeOptions {
     uint32_t draft_vocab      = 0;     /* 0 = full vocab; >0 = top-N vocab rows for MTP draft head */
     bool     use_cuda_graph   = true;
     bool     ple_host_mapped  = false;
+    bool     ple_fp8          = false;
     bool     greedy           = true;
     float    temperature      = 0.0f;
     float    top_p            = 1.0f;

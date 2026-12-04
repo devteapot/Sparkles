@@ -41,10 +41,14 @@ Q4GB10_RECIPE_A = 1
 Q4GB10_RECIPE_B = 2
 Q4GB10_RECIPE_C = 3
 Q4GB10_RECIPE_BF16 = 4
+Q4GB10_RECIPE_B_PLUS = 5
+Q4GB10_RECIPE_B_PLUS_SAFE = 6
 
 RECIPE_MAP = {
     "a": Q4GB10_RECIPE_A,
     "b": Q4GB10_RECIPE_B,
+    "b_plus": Q4GB10_RECIPE_B_PLUS,
+    "b_plus_safe": Q4GB10_RECIPE_B_PLUS_SAFE,
     "c": Q4GB10_RECIPE_C,
     "bf16": Q4GB10_RECIPE_BF16,
 }
@@ -271,6 +275,26 @@ def target_dtype_for_family(family: str, name: str, recipe: str) -> int:
             return Q4GB10_DTYPE_NVFP4
         if family in ("H", "L"):
             return Q4GB10_DTYPE_FP8_ROW
+    elif recipe in ("b_plus", "b_plus_safe"):
+        # Boundary layers: L0 (input), L1 (PLE injection), L39 (final QSA pre-lm_head)
+        is_boundary = any(f".layers.{l}." in name for l in (0, 1, 39))
+        if family == "R":
+            return Q4GB10_DTYPE_NVFP4
+        if family in ("H", "L", "S"):
+            # Protect HC, untied lm_head (pruned at decode), and always-active shared experts (+55.5 MB)
+            return Q4GB10_DTYPE_FP8_ROW
+        if family == "G":
+            # Always protect state-writing GDN in_proj_qkv (+221.2 MB) and boundary layers L0/L1
+            if is_boundary or name.endswith(".linear_attn.in_proj_qkv.weight"):
+                return Q4GB10_DTYPE_FP8_ROW
+            if recipe == "b_plus_safe" and name.endswith(".linear_attn.in_proj_z.weight"):
+                return Q4GB10_DTYPE_FP8_ROW
+            return Q4GB10_DTYPE_NVFP4  # out_proj (and in_proj_z in b_plus)
+        if family == "Q":
+            # Always protect persistent KV-cache writers k_proj/v_proj (+9.2 MB) and L39
+            if is_boundary or name.endswith((".self_attn.k_proj.weight", ".self_attn.v_proj.weight")):
+                return Q4GB10_DTYPE_FP8_ROW
+            return Q4GB10_DTYPE_NVFP4  # q_proj, o_proj (L3..L35)
     elif recipe == "c":
         if family == "R":
             return Q4GB10_DTYPE_NVFP4
@@ -1095,7 +1119,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Q4GB10 v1 Quantizer & Verifier for Qwen4-35B-A3B")
     ap.add_argument("--src", default="models/Qwen4-35B-A3B", help="Source HF checkpoint directory")
     ap.add_argument("--out", help="Output .q4gb10 file path")
-    ap.add_argument("--recipe", default="c", choices=["c", "b", "a", "bf16"], help="Quantization recipe")
+    ap.add_argument("--recipe", default="c", choices=["c", "b_plus", "b_plus_safe", "b", "a", "bf16"], help="Quantization recipe")
     ap.add_argument("--nvfp4-mode", default="mse", choices=["mse", "exact", "amax6"], help="NVFP4 scale search mode")
     ple_grp = ap.add_mutually_exclusive_group()
     ple_grp.add_argument("--ple-external", action="store_true", default=True,

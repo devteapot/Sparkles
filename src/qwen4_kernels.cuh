@@ -1213,11 +1213,76 @@ static __global__ void embed_gather_hc_batch_kernel(
     }
 }
 
-/* Single-token on-GPU PLE N-gram hash + 16-row BF16 gather (CUDA Graph safe, ZERO local spills!) */
+/* On-GPU BF16 -> FP8 E4M3 + per-row FP16 scale converter for streaming PLE load (1 warp/row, 0 spills!) */
+static __global__ void __launch_bounds__(256) ple_bf16_to_fp8_rows_kernel(
+    uint8_t* __restrict__ dst_fp8,
+    __half* __restrict__ dst_scales,
+    const __nv_bfloat16* __restrict__ src_bf16,
+    uint64_t n_rows, uint32_t row_dim)
+{
+    const uint32_t warp_in_cta = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t r = (uint64_t)blockIdx.x * 8ull + warp_in_cta;
+    if (r >= n_rows) return;
+
+    const __nv_bfloat16* srow = src_bf16 + r * row_dim;
+    uint8_t* drow = dst_fp8 + r * row_dim;
+
+    if (row_dim == 128u) {
+        const uint2 v4 = ((const uint2*)srow)[lane];
+        const float f0 = bf16x2_lo_f32(v4.x);
+        const float f1 = bf16x2_hi_f32(v4.x);
+        const float f2 = bf16x2_lo_f32(v4.y);
+        const float f3 = bf16x2_hi_f32(v4.y);
+        float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        }
+        __half sc_h = __float2half_rn(amax * (1.0f / 448.0f));
+        float sc_f = __half2float(sc_h);
+        if (amax > 0.0f && sc_f == 0.0f) {
+            sc_h = __ushort_as_half(1u);
+            sc_f = __half2float(sc_h);
+        }
+        if (lane == 0u) dst_scales[r] = sc_h;
+        const float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        const uint8_t q0 = (uint8_t)__nv_cvt_float_to_fp8(f0 * inv, __NV_SATFINITE, __NV_E4M3);
+        const uint8_t q1 = (uint8_t)__nv_cvt_float_to_fp8(f1 * inv, __NV_SATFINITE, __NV_E4M3);
+        const uint8_t q2 = (uint8_t)__nv_cvt_float_to_fp8(f2 * inv, __NV_SATFINITE, __NV_E4M3);
+        const uint8_t q3 = (uint8_t)__nv_cvt_float_to_fp8(f3 * inv, __NV_SATFINITE, __NV_E4M3);
+        ((uint32_t*)drow)[lane] = (uint32_t)q0 | ((uint32_t)q1 << 8) | ((uint32_t)q2 << 16) | ((uint32_t)q3 << 24);
+        return;
+    }
+
+    float amax = 0.0f;
+    for (uint32_t c = lane; c < row_dim; c += 32u) {
+        amax = fmaxf(amax, fabsf(__bfloat162float(srow[c])));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    __half sc_h = __float2half_rn(amax * (1.0f / 448.0f));
+    float sc_f = __half2float(sc_h);
+    if (amax > 0.0f && sc_f == 0.0f) {
+        sc_h = __ushort_as_half(1u);
+        sc_f = __half2float(sc_h);
+    }
+    if (lane == 0u) dst_scales[r] = sc_h;
+    const float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+    for (uint32_t c = lane; c < row_dim; c += 32u) {
+        drow[c] = (uint8_t)__nv_cvt_float_to_fp8(__bfloat162float(srow[c]) * inv, __NV_SATFINITE, __NV_E4M3);
+    }
+}
+
+/* Single-token on-GPU PLE N-gram hash + 16-row BF16/FP8 gather (CUDA Graph safe, ZERO local spills!) */
+template <bool IS_FP8 = false>
 static __global__ void ple_hash_gather_decode_kernel(
     float* __restrict__ ple_emb,
     int32_t* __restrict__ ple_prev,
-    const __nv_bfloat16* __restrict__ ple_table,
+    const void* __restrict__ ple_table,
+    const __half* __restrict__ ple_scales,
     const DecodeControl* __restrict__ ctrl,
     const int64_t* __restrict__ multipliers,
     const int64_t* __restrict__ head_offsets,
@@ -1257,7 +1322,13 @@ static __global__ void ple_hash_gather_decode_kernel(
     for (uint32_t i = threadIdx.x; i < E; i += blockDim.x) {
         const uint32_t h = i / row_dim;
         const uint32_t c = i % row_dim;
-        ple_emb[i] = __bfloat162float(ple_table[s_rows[h] * row_dim + c]);
+        const uint64_t r = s_rows[h];
+        if constexpr (IS_FP8) {
+            const float sc = __half2float(ple_scales[r]);
+            ple_emb[i] = e4m3_to_f32(((const uint8_t*)ple_table)[r * row_dim + c]) * sc;
+        } else {
+            ple_emb[i] = __bfloat162float(((const __nv_bfloat16*)ple_table)[r * row_dim + c]);
+        }
     }
 }
 
@@ -1307,9 +1378,11 @@ static __global__ void ple_hash_batch_kernel(
     for (uint32_t s = 0; s < ngram_size; ++s) ple_prev[s] = s_prev[s];
 }
 
+template <bool IS_FP8 = false>
 static __global__ void ple_gather_batch_kernel(
     float* __restrict__ ple_emb,
-    const __nv_bfloat16* __restrict__ ple_table,
+    const void* __restrict__ ple_table,
+    const __half* __restrict__ ple_scales,
     const uint64_t* __restrict__ row_ids,
     uint32_t T, uint32_t n_heads, uint32_t row_dim)
 {
@@ -1320,7 +1393,12 @@ static __global__ void ple_gather_batch_kernel(
         const uint32_t h = i / row_dim;
         const uint32_t c = i % row_dim;
         const uint64_t r = row_ids[(uint64_t)t * n_heads + h];
-        ple_emb[(uint64_t)t * E + i] = __bfloat162float(ple_table[r * row_dim + c]);
+        if constexpr (IS_FP8) {
+            const float sc = __half2float(ple_scales[r]);
+            ple_emb[(uint64_t)t * E + i] = e4m3_to_f32(((const uint8_t*)ple_table)[r * row_dim + c]) * sc;
+        } else {
+            ple_emb[(uint64_t)t * E + i] = __bfloat162float(((const __nv_bfloat16*)ple_table)[r * row_dim + c]);
+        }
     }
 }
 

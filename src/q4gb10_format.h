@@ -19,10 +19,12 @@ extern "C" {
 #define Q4GB10_ALIGN        256u
 
 enum q4gb10_recipe_id {
-    Q4GB10_RECIPE_A    = 1u, /* NVFP4 all large linears + experts; BF16 controls */
-    Q4GB10_RECIPE_B    = 2u, /* NVFP4 experts/GDN/QSA/shared; FP8 LM head & HC; BF16 controls */
-    Q4GB10_RECIPE_C    = 3u, /* NVFP4 experts; FP8 all dense & LM head; BF16 controls */
-    Q4GB10_RECIPE_BF16 = 4u, /* Full BF16 reference */
+    Q4GB10_RECIPE_A           = 1u, /* NVFP4 all large linears + experts; BF16 controls */
+    Q4GB10_RECIPE_B           = 2u, /* NVFP4 experts/GDN/QSA/shared; FP8 LM head & HC; BF16 controls */
+    Q4GB10_RECIPE_C           = 3u, /* NVFP4 experts; FP8 all dense & LM head; BF16 controls */
+    Q4GB10_RECIPE_BF16        = 4u, /* Full BF16 reference */
+    Q4GB10_RECIPE_B_PLUS      = 5u, /* FP8 H/L/S/G_qkv/Q_kv + boundary L0/1/39; NVFP4 R, G_z/out(2..38), Q_q/o(3..35) */
+    Q4GB10_RECIPE_B_PLUS_SAFE = 6u, /* Same as B+ but also protects G_z in FP8_ROW */
 };
 
 enum q4gb10_dtype {
