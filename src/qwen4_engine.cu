@@ -439,7 +439,7 @@ static bool run_cublaslt_fp8_matmul_raw(
 
     if (it == eng->lt_algo_cache.end()) {
         Qwen4Engine::LtAlgoEntry entry{};
-        cudaDataType_t try_types[2] = {CUDA_R_32F, CUDA_R_16BF};
+        cudaDataType_t try_types[2] = {CUDA_R_16BF, CUDA_R_32F};
         for (int ti = 0; ti < 2 && !entry.valid; ++ti) {
             cublasLtMatmulDesc_t desc = nullptr;
             cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
@@ -543,7 +543,7 @@ static bool run_cublaslt_nvfp4_prefill(
 
     if (it == eng->lt_algo_cache.end()) {
         Qwen4Engine::LtAlgoEntry entry{};
-        cudaDataType_t try_types[2] = {CUDA_R_32F, CUDA_R_16BF};
+        cudaDataType_t try_types[2] = {CUDA_R_16BF, CUDA_R_32F};
         for (int ti = 0; ti < 2 && !entry.valid; ++ti) {
             cublasLtMatmulDesc_t desc = nullptr;
             cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
@@ -757,20 +757,38 @@ static bool linear_forward(
 
 static bool run_hc_mix(
     Qwen4Engine* eng, const Qwen4HCWeights& hc_w,
-    const float* R_in, uint32_t T, bool compute_inject, bool norm_already_done)
+    const float* R_in, uint32_t T, bool compute_inject, bool norm_already_done,
+    bool x_fp8_and_inj_ready = false)
 {
     const uint32_t E = eng->cfg.hidden_size;
     const uint32_t hc = eng->cfg.hc_count;
     const uint32_t hc_dim = eng->cfg.hc_dim();
     const uint32_t rank = eng->cfg.hc_lowrank;
+    const bool want_inject = (compute_inject && hc_w.inject.data != nullptr);
+    const uint32_t Tp = (uint32_t)q4gb10_align_up(T, 16ull);
 
-    if (!norm_already_done) {
+    const bool can_fuse_prefill_norm =
+        (!norm_already_done) &&
+        (T >= 32u) && (Tp <= eng->Tp_cap) &&
+        (E == 2048u) && (hc == 4u) &&
+        (eng->cublas_lt && eng->opts.prefill_mode != 2u) &&
+        (hc_w.down.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.down.diag_scale) &&
+        (!want_inject || (hc_w.inject.dtype == Q4GB10_DTYPE_BF16 && !hc_w.inject.diag_scale));
+
+    if (can_fuse_prefill_norm) {
+        const __nv_bfloat16* inj_w = want_inject ? (const __nv_bfloat16*)hc_w.inject.data : nullptr;
+        float* inj_o = want_inject ? eng->d_inj : nullptr;
+        hc_norm_quant_inject_prefill_kernel<false><<<Tp, 512, 0, eng->stream>>>(
+            const_cast<float*>(R_in), eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, inj_o,
+            nullptr, hc_w.hc_norm, inj_w, T, Tp, eng->cfg.rms_norm_eps);
+        CUDA_CHECK(cudaGetLastError());
+        x_fp8_and_inj_ready = true;
+    } else if (!norm_already_done) {
         hc_norm_kernel<<<dim3(hc, T), 256, 0, eng->stream>>>(
             eng->d_xn, R_in, hc_w.hc_norm, E, hc, eng->cfg.rms_norm_eps);
         CUDA_CHECK(cudaGetLastError());
     }
 
-    const bool want_inject = (compute_inject && hc_w.inject.data != nullptr);
     const bool can_fuse_down_inj =
         (T <= 4u) &&
         (hc_w.down.dtype == Q4GB10_DTYPE_FP8_ROW) &&
@@ -797,19 +815,45 @@ static bool run_hc_mix(
         }
         CUDA_CHECK(cudaGetLastError());
     } else {
-        if (!linear_forward(eng, eng->d_lo, hc_w.down, eng->d_xn, T, rank, hc_dim)) return false;
+        if (!linear_forward(eng, eng->d_lo, hc_w.down, eng->d_xn, T, rank, hc_dim, nullptr, x_fp8_and_inj_ready)) return false;
         const uint64_t lo_n = (uint64_t)T * rank;
         hc_lo_act_kernel<<<(lo_n + 255u) / 256u, 256, 0, eng->stream>>>(eng->d_lo, lo_n, hc);
         CUDA_CHECK(cudaGetLastError());
     }
 
-    if (!linear_forward(eng, eng->d_up, hc_w.up, eng->d_lo, T, hc_dim, rank)) return false;
-    const uint32_t mix_n = ((E & 3u) == 0u) ? (E >> 2) : E;
-    hc_mix_rows_kernel<<<dim3((mix_n + 255u) / 256u, T), 256, 0, eng->stream>>>(
-        eng->d_mixed, eng->d_up, eng->d_xn, E, hc);
-    CUDA_CHECK(cudaGetLastError());
+    const bool can_fuse_up_mix =
+        (T >= 32u) && (Tp <= eng->Tp_cap) &&
+        (eng->cublas_lt && eng->opts.prefill_mode != 2u) &&
+        (hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale) &&
+        ((E & 3u) == 0u) && ((rank & 15u) == 0u) && ((hc_dim & 15u) == 0u) &&
+        (hc_dim <= eng->max_linear_K);
 
-    if (want_inject && !can_fuse_down_inj) {
+    bool up_mix_done = false;
+    if (can_fuse_up_mix) {
+        quantize_x_to_fp8_async(eng, eng->d_lo, T, Tp, rank);
+        bool out_bf16 = false;
+        if (run_cublaslt_fp8_matmul_raw(eng, (const uint8_t*)hc_w.up.data, eng->d_x_fp8, hc_dim, Tp, rank, &out_bf16)) {
+            const uint32_t E4 = E >> 2;
+            if (out_bf16) {
+                hc_up_scale_mix_kernel<true><<<dim3((E4 + 255u) / 256u, T), 256, 0, eng->stream>>>(
+                    eng->d_mixed, eng->d_lt_raw_f32, hc_w.up.scales, eng->d_lt_x_scale, eng->d_xn, E, hc);
+            } else {
+                hc_up_scale_mix_kernel<false><<<dim3((E4 + 255u) / 256u, T), 256, 0, eng->stream>>>(
+                    eng->d_mixed, eng->d_lt_raw_f32, hc_w.up.scales, eng->d_lt_x_scale, eng->d_xn, E, hc);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            up_mix_done = true;
+        }
+    }
+    if (!up_mix_done) {
+        if (!linear_forward(eng, eng->d_up, hc_w.up, eng->d_lo, T, hc_dim, rank)) return false;
+        const uint32_t mix_n = ((E & 3u) == 0u) ? (E >> 2) : E;
+        hc_mix_rows_kernel<<<dim3((mix_n + 255u) / 256u, T), 256, 0, eng->stream>>>(
+            eng->d_mixed, eng->d_up, eng->d_xn, E, hc);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (want_inject && !can_fuse_down_inj && !x_fp8_and_inj_ready) {
         if (!linear_forward(eng, eng->d_inj, hc_w.inject, eng->d_xn, T, hc, hc_dim)) return false;
     }
     return true;
@@ -1692,14 +1736,30 @@ static bool enqueue_trunk_forward(
             if (!run_gdn_block(eng, il, lw.gdn, T, take_snaps)) return false;
         }
 
-        /* Fused Attention HC residual combine + MLP HC grouped RMSNorm! */
-        hc_combine_and_norm_kernel<<<dim3(hc, T), 256, 0, eng->stream>>>(
-            eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
-            E, hc, eng->cfg.rms_norm_eps);
-        CUDA_CHECK(cudaGetLastError());
+        /* Fused Attention HC residual combine + MLP HC grouped RMSNorm (+ FP8 quant + inject in prefill!) */
+        const uint32_t Tp_hc = (uint32_t)q4gb10_align_up(T, 16ull);
+        const bool fuse_mlp_hc =
+            (T >= 32u) && (Tp_hc <= eng->Tp_cap) &&
+            (E == 2048u) && (hc == 4u) &&
+            (eng->cublas_lt && eng->opts.prefill_mode != 2u) &&
+            (lw.mlp_hc.down.dtype == Q4GB10_DTYPE_FP8_ROW && !lw.mlp_hc.down.diag_scale) &&
+            (lw.mlp_hc.inject.data != nullptr && lw.mlp_hc.inject.dtype == Q4GB10_DTYPE_BF16 && !lw.mlp_hc.inject.diag_scale);
+        if (fuse_mlp_hc) {
+            hc_norm_quant_inject_prefill_kernel<true><<<Tp_hc, 512, 0, eng->stream>>>(
+                eng->d_R, eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, eng->d_inj,
+                eng->d_blk, lw.mlp_hc.hc_norm, (const __nv_bfloat16*)lw.mlp_hc.inject.data,
+                T, Tp_hc, eng->cfg.rms_norm_eps);
+            CUDA_CHECK(cudaGetLastError());
+            if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true, true)) return false;
+        } else {
+            hc_combine_and_norm_kernel<<<dim3(hc, T), 256, 0, eng->stream>>>(
+                eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
+                E, hc, eng->cfg.rms_norm_eps);
+            CUDA_CHECK(cudaGetLastError());
 
-        /* MLP HC mix (norm already fused above!) */
-        if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true)) return false;
+            /* MLP HC mix (norm already fused above!) */
+            if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true, false)) return false;
+        }
 
         /* MoE (fuses MLP HC residual combine into R) */
         if (!run_moe_block(eng, eng->d_R, lw.moe, T)) return false;
