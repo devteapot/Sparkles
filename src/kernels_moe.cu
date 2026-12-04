@@ -43,16 +43,24 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     __shared__ float  s_mx[16];
     __shared__ float  s_inj[4][16];
 
-    /* 1. All 512 threads cooperatively reduce MoE routed + shared outputs ONCE for token t */
+    /* 1. All 512 threads cooperatively reduce MoE routed + shared outputs ONCE for token t.
+     * NS == 0 indicates part_f16 is already pre-reduced [T, 2048] FP16 via L2 atomicAdd! */
     {
         float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
-        for (uint32_t k = 0; k < NS; ++k) {
-            const float rw = router_w[(uint64_t)t * NS + k];
-            const uint2 p4 = ((const uint2*)part_f16)[((uint64_t)t * NS + k) * 512ull + tid];
+        if (NS == 0u) {
+            const uint2 p4 = ((const uint2*)part_f16)[(uint64_t)t * 512ull + tid];
             const float2 a = __half22float2(*(const __half2*)&p4.x);
             const float2 b = __half22float2(*(const __half2*)&p4.y);
-            m0 = fmaf(rw, a.x, m0); m1 = fmaf(rw, a.y, m1);
-            m2 = fmaf(rw, b.x, m2); m3 = fmaf(rw, b.y, m3);
+            m0 = a.x; m1 = a.y; m2 = b.x; m3 = b.y;
+        } else {
+            for (uint32_t k = 0; k < NS; ++k) {
+                const float rw = router_w[(uint64_t)t * NS + k];
+                const uint2 p4 = ((const uint2*)part_f16)[((uint64_t)t * NS + k) * 512ull + tid];
+                const float2 a = __half22float2(*(const __half2*)&p4.x);
+                const float2 b = __half22float2(*(const __half2*)&p4.y);
+                m0 = fmaf(rw, a.x, m0); m1 = fmaf(rw, a.y, m1);
+                m2 = fmaf(rw, b.x, m2); m3 = fmaf(rw, b.y, m3);
+            }
         }
         const float sh_g = dev_sigmoid(sh_gate_logit[t]);
         if constexpr (SH_MODE == 0) {
@@ -1007,6 +1015,8 @@ static __global__ void moe_build_lists_kernel(
     }
 }
 
+static constexpr float MOE_MID_NVFP4_GSCALE = 0.125f;
+
 /* ============================================================================
  * Native Blackwell SM121 W4A4 NVFP4 Block-Scaled Tensor-Core Grouped MoE Prefill
  * Uses hardware mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64
@@ -1257,21 +1267,30 @@ static __global__ void __launch_bounds__(128) quant_f16_to_nvfp4_pertoken_kernel
 /* Native Blackwell NVFP4 m16n8k64 Fused Gate + Up + SwiGLU (M_TILE=64, N_TILE=64, K_TILE=128, Block=256!)
  * Grid = ((FF + 63) / 64, NE), Block = 256 (4 gate + 4 up warps). 1x uint4 x_q load/thread! ZERO spills! */
 /* Native Blackwell NVFP4 m16n8k64 MoE Gate+Up+SwiGLU (M_TILE=64, N_TILE=128, K_TILE=128, Block=256!)
- * 2x less expert weight DRAM traffic (reads W once across 128 tokens!) + coalesced 128-byte uint4 stores!
- * Grid = ((FF + 63) / 64, NE), Block = 256 (8 warps: 4 gate + 4 up). ZERO spills! */
+ * - Preserves 100% in-CTA L2 weight reuse across n0 tiles + hot-first expert scheduling
+ * - Stride-20 SMEM activation tile (16B STS.128 + 0-way MMA bank conflicts)
+ * - FUSE_NVFP4=true quantizes 64 cols (4x block-16) directly to mid_q/mid_sf (eliminates mid_f16 + quant kernel!) */
+template <bool FUSE_NVFP4>
 static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_kernel(
     __half* __restrict__ out_f16,
+    uint8_t* __restrict__ mid_q,
+    uint8_t* __restrict__ mid_sf,
     const uint8_t* __restrict__ x_q,
     const uint8_t* __restrict__ x_sf,
     const float* __restrict__ x_gsc,
     const int32_t* __restrict__ lists,
     const int32_t* __restrict__ counts,
+    const uint32_t* __restrict__ exp_meta,
     const uint8_t* __restrict__ g_data, const uint8_t* __restrict__ g_bs, const float* __restrict__ g_sc,
     const uint8_t* __restrict__ u_data, const uint8_t* __restrict__ u_bs, const float* __restrict__ u_sc,
     uint32_t NS, uint32_t FF, uint32_t E, uint32_t Ep, uint32_t cap,
     uint64_t exp_data_stride, uint64_t exp_scale_stride)
 {
-    const uint32_t e = blockIdx.y;
+    uint32_t e = blockIdx.y;
+    if (exp_meta != nullptr) {
+        if (blockIdx.y >= exp_meta[0]) return;
+        e = exp_meta[1u + blockIdx.y];
+    }
     const uint32_t cnt = (uint32_t)counts[e];
     if (cnt == 0u) return;
 
@@ -1301,8 +1320,8 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
     __shared__ float    s_xsc[128];
     __shared__ union {
         struct {
-            uint32_t q[128][17];   /* 8.70 KiB */
-            uint32_t sf[128][2];   /* 1.02 KiB */
+            uint32_t q[128][20];   /* 10.24 KiB (16B aligned, 0-way MMA bank conflicts) */
+            uint32_t sf[128][2];   /*  1.02 KiB */
         } x;
         struct {
             __half s_gate[64][136]; /* 17.41 KiB */
@@ -1312,9 +1331,14 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
 
     const uint32_t x_row_bytes = E >> 1;
     const uint32_t x_sf_bytes  = E >> 4;
+    const uint32_t mid_q_stride  = FF >> 1;
+    const uint32_t mid_sf_stride = FF >> 4;
+    const uint32_t mid_q_col     = row_base >> 1;
+    const uint32_t mid_sf_col    = row_base >> 4;
 
     for (uint32_t n0 = 0u; n0 < cnt; n0 += 128u) {
         const uint32_t batch = min(128u, cnt - n0);
+        const uint32_t batch_pad8 = (batch + 7u) & ~7u;
         if (tid < 128u) {
             if (tid < batch) {
                 const int32_t p = lists[(uint64_t)e * cap + n0 + tid];
@@ -1335,22 +1359,16 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
         for (int ns = 0; ns < 16; ++ns) { d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f; }
 
         for (uint32_t k0 = 0u; k0 < E; k0 += 128u) {
+            const uint32_t kb0 = k0 >> 1;
             #pragma unroll
             for (uint32_t p = 0; p < 2u; ++p) {
                 const uint32_t idx   = p * 256u + tid;
                 const uint32_t t_loc = idx >> 2;
                 const uint32_t c16   = idx & 3u;
                 if (t_loc < batch) {
-                    const uint4 qv = *(const uint4*)(x_q + (uint64_t)s_toks[t_loc] * x_row_bytes + (k0 >> 1) + c16 * 16u);
-                    smem.x.q[t_loc][c16 * 4u + 0u] = qv.x;
-                    smem.x.q[t_loc][c16 * 4u + 1u] = qv.y;
-                    smem.x.q[t_loc][c16 * 4u + 2u] = qv.z;
-                    smem.x.q[t_loc][c16 * 4u + 3u] = qv.w;
-                } else if (t_loc < ((batch + 7u) & ~7u)) {
-                    smem.x.q[t_loc][c16 * 4u + 0u] = 0u;
-                    smem.x.q[t_loc][c16 * 4u + 1u] = 0u;
-                    smem.x.q[t_loc][c16 * 4u + 2u] = 0u;
-                    smem.x.q[t_loc][c16 * 4u + 3u] = 0u;
+                    *(uint4*)&smem.x.q[t_loc][c16 * 4u] = *(const uint4*)(x_q + (uint64_t)s_toks[t_loc] * x_row_bytes + kb0 + c16 * 16u);
+                } else if (t_loc < batch_pad8) {
+                    *(uint4*)&smem.x.q[t_loc][c16 * 4u] = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
             if (tid < 128u) {
@@ -1367,7 +1385,7 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
 
             #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
-                const uint32_t kb_off = (k0 >> 1) + (uint32_t)ks * 32u;
+                const uint32_t kb_off = kb0 + (uint32_t)ks * 32u;
                 const uint64_t j0 = (k0 >> 4) + (uint64_t)ks * 4ull;
                 const uint32_t a0 = valid_r0 ? ld_nc_u32(wr0 + kb_off + tid4 * 4u)       : 0u;
                 const uint32_t a1 = valid_r1 ? ld_nc_u32(wr1 + kb_off + tid4 * 4u)       : 0u;
@@ -1414,7 +1432,6 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
         }
         __syncthreads();
 
-        /* Coalesced 128-byte uint4 stores in 1 or 2 halves (64 tokens/half) */
         for (uint32_t hb = 0u; hb < batch; hb += 64u) {
             const uint32_t h_cnt = min(64u, batch - hb);
             const uint32_t ns0 = hb >> 3;
@@ -1438,21 +1455,71 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
             }
             __syncthreads();
 
-            if ((FF & 7u) == 0u) {
-                for (uint32_t base = 0u; base < h_cnt; base += 32u) {
-                    const uint32_t l_loc = base + (tid >> 3);
-                    const uint32_t c8    = (tid & 7u) * 8u;
-                    if (l_loc < h_cnt && (row_base + c8) < FF) {
-                        *(uint4*)(out_f16 + (uint64_t)(uint32_t)s_pairs[hb + l_loc] * FF + row_base + c8)
-                            = *(const uint4*)&smem.ep.s_out[l_loc][c8];
+            if constexpr (FUSE_NVFP4) {
+                const uint32_t l_loc = tid >> 2;   /* 0..63 */
+                const uint32_t blk   = tid & 3u;   /* 0..3  */
+                uint32_t qx = 0u, qy = 0u, sc = 0u;
+                if (l_loc < h_cnt) {
+                    const uint4* hp = (const uint4*)&smem.ep.s_out[l_loc][blk * 16u];
+                    const uint4 h0 = hp[0], h1 = hp[1];
+                    const float2 a0 = __half22float2(*(const __half2*)&h0.x);
+                    const float2 a1 = __half22float2(*(const __half2*)&h0.y);
+                    const float2 a2 = __half22float2(*(const __half2*)&h0.z);
+                    const float2 a3 = __half22float2(*(const __half2*)&h0.w);
+                    const float2 a4 = __half22float2(*(const __half2*)&h1.x);
+                    const float2 a5 = __half22float2(*(const __half2*)&h1.y);
+                    const float2 a6 = __half22float2(*(const __half2*)&h1.z);
+                    const float2 a7 = __half22float2(*(const __half2*)&h1.w);
+                    float bmax = fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a1.x), fabsf(a1.y)));
+                    bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)), fmaxf(fabsf(a3.x), fabsf(a3.y))));
+                    bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(a4.x), fabsf(a4.y)), fmaxf(fabsf(a5.x), fabsf(a5.y))));
+                    bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(a6.x), fabsf(a6.y)), fmaxf(fabsf(a7.x), fabsf(a7.y))));
+                    if (bmax > 0.0f) {
+                        sc = dev_float_to_ue4m3_rn(bmax * (1.0f / (6.0f * MOE_MID_NVFP4_GSCALE)));
+                        if (sc == 0u) sc = 1u;
+                        const float inv_gs = 1.0f / (MOE_MID_NVFP4_GSCALE * e4m3_to_f32((uint8_t)sc));
+                        const uint32_t b0 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(a0.x * inv_gs, a0.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+                        const uint32_t b1 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(a1.x * inv_gs, a1.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+                        const uint32_t b2 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(a2.x * inv_gs, a2.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+                        const uint32_t b3 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(a3.x * inv_gs, a3.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+                        const uint32_t b4 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(a4.x * inv_gs, a4.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+                        const uint32_t b5 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(a5.x * inv_gs, a5.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+                        const uint32_t b6 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(a6.x * inv_gs, a6.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+                        const uint32_t b7 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(a7.x * inv_gs, a7.y * inv_gs), __NV_E2M1, cudaRoundNearest);
+                        qx = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                        qy = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24);
+                    }
+                }
+                const uint32_t peer_qx = __shfl_xor_sync(0xffffffffu, qx, 1);
+                const uint32_t peer_qy = __shfl_xor_sync(0xffffffffu, qy, 1);
+                const uint32_t sc01    = sc | (__shfl_xor_sync(0xffffffffu, sc, 1) << 8);
+                const uint32_t sc0123  = sc01 | (__shfl_xor_sync(0xffffffffu, sc01, 2) << 16);
+                if (l_loc < h_cnt) {
+                    const uint64_t pair = (uint64_t)(uint32_t)s_pairs[hb + l_loc];
+                    if ((blk & 1u) == 0u) {
+                        *(uint4*)(mid_q + pair * mid_q_stride + mid_q_col + (blk >> 1) * 16u) = make_uint4(qx, qy, peer_qx, peer_qy);
+                    }
+                    if (blk == 0u) {
+                        *(uint32_t*)(mid_sf + pair * mid_sf_stride + mid_sf_col) = sc0123;
                     }
                 }
             } else {
-                for (uint32_t base = 0u; base < h_cnt; base += 4u) {
-                    const uint32_t l_loc = base + (tid >> 6);
-                    const uint32_t c1    = tid & 63u;
-                    if (l_loc < h_cnt && (row_base + c1) < FF) {
-                        out_f16[(uint64_t)(uint32_t)s_pairs[hb + l_loc] * FF + row_base + c1] = smem.ep.s_out[l_loc][c1];
+                if ((FF & 7u) == 0u) {
+                    for (uint32_t base = 0u; base < h_cnt; base += 32u) {
+                        const uint32_t l_loc = base + (tid >> 3);
+                        const uint32_t c8    = (tid & 7u) * 8u;
+                        if (l_loc < h_cnt && (row_base + c8) < FF) {
+                            *(uint4*)(out_f16 + (uint64_t)(uint32_t)s_pairs[hb + l_loc] * FF + row_base + c8)
+                                = *(const uint4*)&smem.ep.s_out[l_loc][c8];
+                        }
+                    }
+                } else {
+                    for (uint32_t base = 0u; base < h_cnt; base += 4u) {
+                        const uint32_t l_loc = base + (tid >> 6);
+                        const uint32_t c1    = tid & 63u;
+                        if (l_loc < h_cnt && (row_base + c1) < FF) {
+                            out_f16[(uint64_t)(uint32_t)s_pairs[hb + l_loc] * FF + row_base + c1] = smem.ep.s_out[l_loc][c1];
+                        }
                     }
                 }
             }
@@ -1462,8 +1529,11 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
 }
 
 /* Native Blackwell NVFP4 m16n8k64 MoE Down Projection (M_TILE=128, N_TILE=128, K_TILE=128, Block=256!)
- * 2x less expert weight DRAM traffic (reads W once across 128 tokens!) + coalesced 256-byte uint4 stores!
- * Grid = ((E + 127) / 128, NE), Block = 256 (8 warps, 16 rows/warp). ZERO spills! */
+ * - Preserves 100% in-CTA L2 weight reuse across n0 tiles
+ * - Stride-20 SMEM activation tile (16B STS.128 + 0-way MMA bank conflicts)
+ * - CONST_GSCALE=true uses MOE_MID_NVFP4_GSCALE directly from fused gate_up
+ * - ATOMIC_REDUCE=true multiplies by router_w and RED.ADD.F16x2 directly into 16.8 MB L2-resident out_f16[T, E]! */
+template <bool CONST_GSCALE, bool ATOMIC_REDUCE>
 static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kernel(
     __half* __restrict__ out_f16,
     const uint8_t* __restrict__ x_q,
@@ -1471,8 +1541,9 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
     const float* __restrict__ x_gsc,
     const int32_t* __restrict__ lists,
     const int32_t* __restrict__ counts,
+    const float* __restrict__ router_w,
     const uint8_t* __restrict__ w_data, const uint8_t* __restrict__ w_bs, const float* __restrict__ w_sc,
-    uint32_t E, uint32_t FF, uint32_t FFp, uint32_t cap,
+    uint32_t NS, uint32_t E, uint32_t FF, uint32_t FFp, uint32_t cap,
     uint64_t exp_data_stride, uint64_t exp_scale_stride)
 {
     const uint32_t e = blockIdx.y;
@@ -1504,8 +1575,8 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
     __shared__ float    s_xsc[128];
     __shared__ union {
         struct {
-            uint32_t q[128][17];  /* 8.70 KiB */
-            uint32_t sf[128][2];  /* 1.02 KiB */
+            uint32_t q[128][20];  /* 10.24 KiB (16B aligned, 0-way MMA bank conflicts) */
+            uint32_t sf[128][2];  /*  1.02 KiB */
         } x;
         __half s_out[64][136];    /* 17.41 KiB (16B aligned!) */
     } smem;
@@ -1515,14 +1586,19 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
 
     for (uint32_t n0 = 0u; n0 < cnt; n0 += 128u) {
         const uint32_t batch = min(128u, cnt - n0);
+        const uint32_t batch_pad8 = (batch + 7u) & ~7u;
         if (tid < 128u) {
             if (tid < batch) {
                 const int32_t p = lists[(uint64_t)e * cap + n0 + tid];
                 s_pairs[tid] = p;
-                s_xsc[tid]   = x_gsc[(uint32_t)p];
+                if constexpr (ATOMIC_REDUCE) {
+                    s_xsc[tid] = router_w[(uint32_t)p] * (CONST_GSCALE ? 1.0f : x_gsc[(uint32_t)p]);
+                } else if constexpr (!CONST_GSCALE) {
+                    s_xsc[tid] = x_gsc[(uint32_t)p];
+                }
             } else {
                 s_pairs[tid] = 0;
-                s_xsc[tid]   = 0.0f;
+                if constexpr (ATOMIC_REDUCE || !CONST_GSCALE) s_xsc[tid] = 0.0f;
             }
         }
         __syncthreads();
@@ -1532,22 +1608,16 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
         for (int ns = 0; ns < 16; ++ns) { d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f; }
 
         for (uint32_t k0 = 0u; k0 < FF; k0 += 128u) {
+            const uint32_t kb0 = k0 >> 1;
             #pragma unroll
             for (uint32_t p = 0; p < 2u; ++p) {
                 const uint32_t idx   = p * 256u + tid;
                 const uint32_t t_loc = idx >> 2;
                 const uint32_t c16   = idx & 3u;
                 if (t_loc < batch) {
-                    const uint4 qv = *(const uint4*)(x_q + (uint64_t)(uint32_t)s_pairs[t_loc] * x_row_bytes + (k0 >> 1) + c16 * 16u);
-                    smem.x.q[t_loc][c16 * 4u + 0u] = qv.x;
-                    smem.x.q[t_loc][c16 * 4u + 1u] = qv.y;
-                    smem.x.q[t_loc][c16 * 4u + 2u] = qv.z;
-                    smem.x.q[t_loc][c16 * 4u + 3u] = qv.w;
-                } else if (t_loc < ((batch + 7u) & ~7u)) {
-                    smem.x.q[t_loc][c16 * 4u + 0u] = 0u;
-                    smem.x.q[t_loc][c16 * 4u + 1u] = 0u;
-                    smem.x.q[t_loc][c16 * 4u + 2u] = 0u;
-                    smem.x.q[t_loc][c16 * 4u + 3u] = 0u;
+                    *(uint4*)&smem.x.q[t_loc][c16 * 4u] = *(const uint4*)(x_q + (uint64_t)(uint32_t)s_pairs[t_loc] * x_row_bytes + kb0 + c16 * 16u);
+                } else if (t_loc < batch_pad8) {
+                    *(uint4*)&smem.x.q[t_loc][c16 * 4u] = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
             if (tid < 128u) {
@@ -1564,7 +1634,7 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
 
             #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
-                const uint32_t kb_off = (k0 >> 1) + (uint32_t)ks * 32u;
+                const uint32_t kb_off = kb0 + (uint32_t)ks * 32u;
                 const uint64_t j0 = (k0 >> 4) + (uint64_t)ks * 4ull;
                 const uint32_t a0 = valid_r0 ? ld_nc_u32(wr0 + kb_off + tid4 * 4u)       : 0u;
                 const uint32_t a1 = valid_r1 ? ld_nc_u32(wr1 + kb_off + tid4 * 4u)       : 0u;
@@ -1590,7 +1660,7 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
             __syncthreads();
         }
 
-        const float w_gs = w_sc[e];
+        const float w_gs = CONST_GSCALE ? (w_sc[e] * MOE_MID_NVFP4_GSCALE) : w_sc[e];
         for (uint32_t hb = 0u; hb < batch; hb += 64u) {
             const uint32_t h_cnt = min(64u, batch - hb);
             const uint32_t ns0 = hb >> 3;
@@ -1600,19 +1670,32 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
                 const uint32_t la = (uint32_t)k * 8u + tid4 * 2u;
                 const uint32_t ta = hb + la;
                 if (la < h_cnt) {
-                    const float sca = w_gs * s_xsc[ta];
+                    const float sca = (ATOMIC_REDUCE || !CONST_GSCALE) ? (w_gs * s_xsc[ta]) : w_gs;
                     smem.s_out[la][lr0] = __float2half_rn(fminf(fmaxf(d0[ns] * sca, -65500.0f), 65500.0f));
                     smem.s_out[la][lr1] = __float2half_rn(fminf(fmaxf(d2[ns] * sca, -65500.0f), 65500.0f));
                 }
                 if (la + 1u < h_cnt) {
-                    const float scb = w_gs * s_xsc[ta + 1u];
+                    const float scb = (ATOMIC_REDUCE || !CONST_GSCALE) ? (w_gs * s_xsc[ta + 1u]) : w_gs;
                     smem.s_out[la + 1u][lr0] = __float2half_rn(fminf(fmaxf(d1[ns] * scb, -65500.0f), 65500.0f));
                     smem.s_out[la + 1u][lr1] = __float2half_rn(fminf(fmaxf(d3[ns] * scb, -65500.0f), 65500.0f));
                 }
             }
             __syncthreads();
 
-            if ((E & 7u) == 0u) {
+            if constexpr (ATOMIC_REDUCE) {
+                /* Coalesced 128-byte-line RED.ADD.F16x2 directly into L2-resident out_f16[T, E] (16.8 MB)! */
+                const bool ns_is_8 = (NS == 8u);
+                for (uint32_t base = 0u; base < h_cnt; base += 4u) {
+                    const uint32_t l_loc = base + (tid >> 6);
+                    const uint32_t c2    = (tid & 63u) * 2u;
+                    if (l_loc < h_cnt && (row_base + c2 + 1u) < E) {
+                        const uint32_t pair = (uint32_t)s_pairs[hb + l_loc];
+                        const uint32_t tok  = ns_is_8 ? (pair >> 3) : (pair / NS);
+                        atomicAdd((__half2*)(out_f16 + (uint64_t)tok * E + row_base + c2),
+                                  *(const __half2*)&smem.s_out[l_loc][c2]);
+                    }
+                }
+            } else if ((E & 7u) == 0u) {
                 for (uint32_t base = 0u; base < h_cnt; base += 16u) {
                     const uint32_t l_loc = base + (tid >> 4);
                     const uint32_t c8    = (tid & 15u) * 8u;
@@ -1942,13 +2025,20 @@ static __global__ void moe_reduce_hc_f16_kernel(
     const uint32_t E4 = E >> 2;
     if (d4 >= E4) return;
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-    for (uint32_t s = 0; s < NS; ++s) {
-        const float rw = router_w[(uint64_t)t * NS + s];
-        const uint2 p4 = ((const uint2*)part_f16)[((uint64_t)t * NS + s) * E4 + d4];
+    if (NS == 0u) {
+        const uint2 p4 = ((const uint2*)part_f16)[(uint64_t)t * E4 + d4];
         const float2 a = __half22float2(*(const __half2*)&p4.x);
         const float2 b = __half22float2(*(const __half2*)&p4.y);
-        v0 = fmaf(rw, a.x, v0); v1 = fmaf(rw, a.y, v1);
-        v2 = fmaf(rw, b.x, v2); v3 = fmaf(rw, b.y, v3);
+        v0 = a.x; v1 = a.y; v2 = b.x; v3 = b.y;
+    } else {
+        for (uint32_t s = 0; s < NS; ++s) {
+            const float rw = router_w[(uint64_t)t * NS + s];
+            const uint2 p4 = ((const uint2*)part_f16)[((uint64_t)t * NS + s) * E4 + d4];
+            const float2 a = __half22float2(*(const __half2*)&p4.x);
+            const float2 b = __half22float2(*(const __half2*)&p4.y);
+            v0 = fmaf(rw, a.x, v0); v1 = fmaf(rw, a.y, v1);
+            v2 = fmaf(rw, b.x, v2); v3 = fmaf(rw, b.y, v3);
+        }
     }
     const float sh_g = dev_sigmoid(sh_gate_logit[t]);
     if constexpr (SH_MODE == 0) {
@@ -3190,8 +3280,10 @@ bool launch_moe_prefill_nvfp4_tc(
     const uint8_t* down_data, const uint8_t* down_bs, const float* down_sc,
     uint32_t T, uint32_t NE, uint32_t NS, uint32_t FF, uint32_t E, uint32_t Ep, uint32_t FFp,
     uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
-    cudaStream_t stream, bool x_nvfp4_ready)
+    cudaStream_t stream, bool x_nvfp4_ready,
+    const float* d_router_w, bool* out_part_reduced)
 {
+    if (out_part_reduced) *out_part_reduced = false;
     if (!x_nvfp4_ready) {
         quant_f32_to_nvfp4_pertoken_kernel<<<T, 128, 0, stream>>>(d_x_q, d_x_sf, d_x_gsc, d_mixed, T, E);
         if (cudaGetLastError() != cudaSuccess) return false;
@@ -3202,9 +3294,10 @@ bool launch_moe_prefill_nvfp4_tc(
     uint8_t* mid_sf   = mid_q + (uint64_t)T_cap * NS * (FF >> 1);
     float*   mid_gsc  = (float*)((uint8_t*)d_mid_raw + (uint64_t)T_cap * NS * FF * 3ull);
     __half*  part_f16 = (__half*)d_part_raw;
+    const bool use_atomic_reduce = (d_router_w != nullptr) && (out_part_reduced != nullptr) && ((E & 1u) == 0u) && (NS > 0u);
 
-    moe_prefill_nvfp4_tc_gate_up_kernel<<<dim3((FF + 63u) / 64u, NE), 256, 0, stream>>>(
-        mid_f16, d_x_q, d_x_sf, d_x_gsc, d_lists, d_counts,
+    moe_prefill_nvfp4_tc_gate_up_kernel<false><<<dim3((FF + 63u) / 64u, NE), 256, 0, stream>>>(
+        mid_f16, nullptr, nullptr, d_x_q, d_x_sf, d_x_gsc, d_lists, d_counts, nullptr,
         gate_data, gate_bs, gate_sc, up_data, up_bs, up_sc,
         NS, FF, E, Ep, T_cap, g_eds, g_ess);
     if (cudaGetLastError() != cudaSuccess) return false;
@@ -3213,9 +3306,17 @@ bool launch_moe_prefill_nvfp4_tc(
         mid_q, mid_sf, mid_gsc, mid_f16, T * NS, FF);
     if (cudaGetLastError() != cudaSuccess) return false;
 
-    moe_prefill_nvfp4_tc_down_kernel<<<dim3((E + 127u) / 128u, NE), 256, 0, stream>>>(
-        part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts,
-        down_data, down_bs, down_sc, E, FF, FFp, T_cap, d_eds, d_ess);
+    if (use_atomic_reduce) {
+        if (cudaMemsetAsync(part_f16, 0, (uint64_t)T * E * sizeof(__half), stream) != cudaSuccess) return false;
+        moe_prefill_nvfp4_tc_down_kernel<false, true><<<dim3((E + 127u) / 128u, NE), 256, 0, stream>>>(
+            part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, d_router_w,
+            down_data, down_bs, down_sc, NS, E, FF, FFp, T_cap, d_eds, d_ess);
+        *out_part_reduced = true;
+    } else {
+        moe_prefill_nvfp4_tc_down_kernel<false, false><<<dim3((E + 127u) / 128u, NE), 256, 0, stream>>>(
+            part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, nullptr,
+            down_data, down_bs, down_sc, NS, E, FF, FFp, T_cap, d_eds, d_ess);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

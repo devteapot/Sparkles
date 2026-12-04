@@ -183,7 +183,8 @@ bool launch_moe_prefill_nvfp4_tc(
     const uint8_t* down_data, const uint8_t* down_bs, const float* down_sc,
     uint32_t T, uint32_t NE, uint32_t NS, uint32_t FF, uint32_t E, uint32_t Ep, uint32_t FFp,
     uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
-    cudaStream_t stream, bool x_nvfp4_ready = false);
+    cudaStream_t stream, bool x_nvfp4_ready = false,
+    const float* d_router_w = nullptr, bool* out_part_reduced = nullptr);
 
 bool launch_moe_prefill_fp16_tc(
     __half* mid_f16, __half* part_f16, const __half* x_f16,

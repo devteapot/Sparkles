@@ -1703,6 +1703,7 @@ static bool run_moe_block(
     const uint32_t Tp_moe = (uint32_t)q4gb10_align_up(T, 16ull);
     const bool use_nvfp4_moe = use_tc_moe && (eng->opts.prefill_mode != 2u) &&
                                (T >= 16u) && (Tp_moe <= eng->Tp_cap) && (E <= eng->max_linear_K);
+    bool part_reduced = false;
     if (use_nvfp4_moe) {
         if (!launch_moe_prefill_nvfp4_tc(
                 eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf,
@@ -1713,7 +1714,7 @@ static bool run_moe_block(
                 (const uint8_t*)moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales,
                 (const uint8_t*)moe.exp_down.data, moe.exp_down.block_scales, moe.exp_down.scales,
                 T, NE, NS, FF, E, Ep, FFp, eng->T_cap, g_eds, g_ess, d_eds, d_ess, eng->stream,
-                mixed_nvfp4_ready)) return false;
+                mixed_nvfp4_ready, eng->d_weights, &part_reduced)) return false;
     } else if (use_tc_moe) {
         __half* x_f16    = (__half*)eng->d_x_bf16;
         __half* mid_f16  = (__half*)eng->d_mid;
@@ -1791,7 +1792,7 @@ static bool run_moe_block(
         eng->d_part, eng->d_weights, sh_out_ptr, eng->d_sh_gate_logit,
         fuse_next_hc ? next_attn_hc->hc_norm : nullptr,
         fuse_next_hc ? (const __nv_bfloat16*)next_attn_hc->inject.data : nullptr,
-        NS, E, hc, T, Tp_hc, eng->cfg.rms_norm_eps, use_tc_moe, fuse_next_hc, eng->stream,
+        part_reduced ? 0u : NS, E, hc, T, Tp_hc, eng->cfg.rms_norm_eps, use_tc_moe, fuse_next_hc, eng->stream,
         sh_mode, sh_w_scales, sh_x_scales, r_is_bf16);
     if (fuse_next_hc && out_next_hc_fused) *out_next_hc_fused = true;
     CUDA_CHECK(cudaGetLastError());
