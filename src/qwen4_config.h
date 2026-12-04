@@ -223,7 +223,7 @@ struct Qwen4MTPWeights {
 
 struct Qwen4RuntimeOptions {
     uint32_t max_ctx          = 4096;
-    uint32_t max_batch        = 1;     /* Concurrent sessions pool capacity (1..16) */
+    uint32_t max_batch        = 1;     /* Concurrent sessions pool capacity (1..32) */
     uint32_t prefill_chunk    = 1024;
     uint32_t prefill_mode     = 1;     /* 0 = native FP8+NVFP4 W4A4, 1 = native FP8+W4A8 (default, lossless!), 2 = BF16 legacy */
     uint32_t mtp_depth        = 0;     /* 0..3 */
@@ -337,7 +337,7 @@ bool qwen4_engine_mtp_step_debug(Qwen4Engine* eng,
                                  int32_t* argmax_out);
 
 /*
- * Multi-session concurrent batched inference APIs (--batch B, B in [1, 16]).
+ * Multi-session concurrent batched inference APIs (--batch B, B in [1, 32]).
  * Each session s in [0, max_batch) owns isolated GDN state/conv, PLE history/prev,
  * QSA KV + indexer caches, and independent sequence position pos[s].
  */

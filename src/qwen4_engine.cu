@@ -735,7 +735,7 @@ static bool run_hc_mix(
 
     const bool can_fuse_prefill_norm =
         (!norm_already_done) &&
-        (T >= 32u) && (Tp <= eng->Tp_cap) &&
+        (T > MAX_BATCH_SESSIONS) && (Tp <= eng->Tp_cap) &&
         (E == 2048u) && (hc == 4u) &&
         (eng->cublas_lt && eng->opts.prefill_mode != 2u) &&
         (hc_w.down.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.down.diag_scale) &&
@@ -785,7 +785,7 @@ static bool run_hc_mix(
     }
 
     const bool can_fuse_up_mix =
-        (T >= 32u) && (Tp <= eng->Tp_cap) &&
+        (T > MAX_BATCH_SESSIONS) && (Tp <= eng->Tp_cap) &&
         (eng->cublas_lt && eng->opts.prefill_mode != 2u) &&
         (hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale) &&
         ((E & 3u) == 0u) && ((rank & 15u) == 0u) && ((hc_dim & 15u) == 0u) &&
@@ -969,7 +969,7 @@ static bool run_gdn_block(
         if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, T, conv_dim, E)) return false;
         if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E, nullptr, gdn_reuse_z)) return false;
     }
-    if (T <= MAX_BATCH_SESSIONS &&
+    if (T <= 16u &&
         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
         !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
         launch_gdn_ab_proj_bf16(
@@ -1087,7 +1087,8 @@ static bool run_gdn_block_batch_decode(
 
     if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, B, conv_dim, E)) return false;
     if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, B, v_dim,    E)) return false;
-    if (gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
+    if (B <= 16u &&
+        gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
         !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
         launch_gdn_ab_proj_bf16(
             eng->d_ga, eng->d_gb, (const __nv_bfloat16*)gdn.in_proj_a.data,

@@ -3517,7 +3517,7 @@ bool launch_moe_shared_gate_up_swiglu(
         return cudaGetLastError() == cudaSuccess;
     }
     const dim3 sgrid((FF + 3u) / 4u, 1u, 1u);
-    if (gate_dtype == Q4GB10_DTYPE_NVFP4 && up_dtype == Q4GB10_DTYPE_NVFP4 && (E & 31u) == 0u) {
+    if (T <= 16u && gate_dtype == Q4GB10_DTYPE_NVFP4 && up_dtype == Q4GB10_DTYPE_NVFP4 && (E & 31u) == 0u) {
         if (T == 1u) {
             moe_shared_gate_up_swiglu_nvfp4_kernel<1><<<sgrid, 128, 0, stream>>>(
                 d_sh_mid, d_mixed, (const uint8_t*)gate_data, gate_bs, gate_sc,
@@ -3547,7 +3547,9 @@ bool launch_moe_shared_gate_up_swiglu(
             d_sh_mid, d_mixed, gate_data, gate_bs, gate_sc, up_data, up_bs, up_sc, T, FF, E, sh_Ep); \
         else if (T <= 8u) moe_shared_gate_up_swiglu_kernel<DT, 8><<<sgrid, 128, 0, stream>>>( \
             d_sh_mid, d_mixed, gate_data, gate_bs, gate_sc, up_data, up_bs, up_sc, T, FF, E, sh_Ep); \
-        else moe_shared_gate_up_swiglu_kernel<DT, 16><<<sgrid, 128, 0, stream>>>( \
+        else if (T <= 16u) moe_shared_gate_up_swiglu_kernel<DT, 16><<<sgrid, 128, 0, stream>>>( \
+            d_sh_mid, d_mixed, gate_data, gate_bs, gate_sc, up_data, up_bs, up_sc, T, FF, E, sh_Ep); \
+        else moe_shared_gate_up_swiglu_kernel<DT, 32><<<sgrid, 128, 0, stream>>>( \
             d_sh_mid, d_mixed, gate_data, gate_bs, gate_sc, up_data, up_bs, up_sc, T, FF, E, sh_Ep)
 
         switch (gate_dtype) {

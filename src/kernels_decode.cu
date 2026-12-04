@@ -2619,7 +2619,7 @@ static bool launch_gemv_shape_tuned_impl(
 {
     if constexpr (DTYPE == Q4GB10_DTYPE_BF16) {
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : 2;
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
             if (N >= 128u && N <= 640u && K >= 1024u && (K & 255u) == 0u &&
                 (((uintptr_t)x & 15u) == 0u) && d_splitk_part != nullptr) {
                 const uint32_t nb = (N + 15u) / 16u;
@@ -2647,12 +2647,19 @@ static bool launch_gemv_shape_tuned_impl(
             }
         }
         if (N <= 256u && K >= 1024u && (K & 7u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
-            gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
-                out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
+            if constexpr (ROWS <= 16) {
+                gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
+                    out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
+            } else {
+                gemv_coop_row_kernel<DTYPE, 16, 4><<<N, 128, 0, stream>>>(
+                    out, w_data, w_bscales, w_scales, x, 16u, N, K, Kp);
+                gemv_coop_row_kernel<DTYPE, 16, 4><<<N, 128, 0, stream>>>(
+                    out + (uint64_t)16u * N, w_data, w_bscales, w_scales, x + (uint64_t)16u * K, T - 16u, N, K, Kp);
+            }
             return cudaGetLastError() == cudaSuccess;
         }
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : 2;
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
             if (N > 256u && (((uintptr_t)x & 15u) == 0u)) {
                 if (N >= 4096u && (K & 127u) == 0u) {
                     gemv_tc_batch_kernel<Q4GB10_DTYPE_BF16, MT, 4, 1><<<(N + 63u) / 64u, 128, 0, stream>>>(
@@ -2673,7 +2680,7 @@ static bool launch_gemv_shape_tuned_impl(
         }
     } else if constexpr (DTYPE == Q4GB10_DTYPE_FP8_ROW) {
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : 2;
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
             if (N >= 128u && N <= 640u && K >= 1024u && (K & 255u) == 0u &&
                 (((uintptr_t)x & 15u) == 0u) && d_splitk_part != nullptr) {
                 const uint32_t nb = (N + 15u) / 16u;
@@ -2686,7 +2693,7 @@ static bool launch_gemv_shape_tuned_impl(
             }
         }
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : 2;
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
             if (K == 256u && N >= 256u && (((uintptr_t)x & 15u) == 0u)) {
                 if (N >= 4096u) {
                     gemv_tc_batch_kernel<Q4GB10_DTYPE_FP8_ROW, MT, 4, 1><<<(N + 63u) / 64u, 128, 0, stream>>>(
@@ -2702,27 +2709,46 @@ static bool launch_gemv_shape_tuned_impl(
             }
         }
         if (K <= 256u && (K & 15u) == 0u && N >= 256u && (((uintptr_t)x & 15u) == 0u)) {
-            gemv_shortk_fp8_kernel<ROWS><<<(N + 15u) / 16u, 256, 0, stream>>>(
-                out, (const uint8_t*)w_data, w_scales, x, T, N, K);
+            if constexpr (ROWS <= 16) {
+                gemv_shortk_fp8_kernel<ROWS><<<(N + 15u) / 16u, 256, 0, stream>>>(
+                    out, (const uint8_t*)w_data, w_scales, x, T, N, K);
+            } else {
+                gemv_shortk_fp8_kernel<16><<<(N + 15u) / 16u, 256, 0, stream>>>(
+                    out, (const uint8_t*)w_data, w_scales, x, 16u, N, K);
+                gemv_shortk_fp8_kernel<16><<<(N + 15u) / 16u, 256, 0, stream>>>(
+                    out + (uint64_t)16u * N, (const uint8_t*)w_data, w_scales, x + (uint64_t)16u * K, T - 16u, N, K);
+            }
             return cudaGetLastError() == cudaSuccess;
         }
         if (N <= 256u && K >= 4096u && (K & 15u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
             if constexpr (ROWS <= 4) {
                 gemv_coop_row_kernel<DTYPE, ROWS, 8><<<N, 256, 0, stream>>>(
                     out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
-            } else {
+            } else if constexpr (ROWS <= 16) {
                 gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
                     out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
+            } else {
+                gemv_coop_row_kernel<DTYPE, 16, 4><<<N, 128, 0, stream>>>(
+                    out, w_data, w_bscales, w_scales, x, 16u, N, K, Kp);
+                gemv_coop_row_kernel<DTYPE, 16, 4><<<N, 128, 0, stream>>>(
+                    out + (uint64_t)16u * N, w_data, w_bscales, w_scales, x + (uint64_t)16u * K, T - 16u, N, K, Kp);
             }
             return cudaGetLastError() == cudaSuccess;
         }
         if (N <= 256u && K >= 2048u && (K & 15u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
-            gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
-                out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
+            if constexpr (ROWS <= 16) {
+                gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
+                    out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
+            } else {
+                gemv_coop_row_kernel<DTYPE, 16, 4><<<N, 128, 0, stream>>>(
+                    out, w_data, w_bscales, w_scales, x, 16u, N, K, Kp);
+                gemv_coop_row_kernel<DTYPE, 16, 4><<<N, 128, 0, stream>>>(
+                    out + (uint64_t)16u * N, w_data, w_bscales, w_scales, x + (uint64_t)16u * K, T - 16u, N, K, Kp);
+            }
             return cudaGetLastError() == cudaSuccess;
         }
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : 2;
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
             if ((((uintptr_t)x & 15u) == 0u)) {
                 if (N >= 4096u && (K & 127u) == 0u) {
                     gemv_tc_batch_kernel<Q4GB10_DTYPE_FP8_ROW, MT, 4, 1><<<(N + 63u) / 64u, 128, 0, stream>>>(
@@ -2743,7 +2769,7 @@ static bool launch_gemv_shape_tuned_impl(
         }
     } else if constexpr (DTYPE == Q4GB10_DTYPE_NVFP4) {
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : 2;
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
             if (N >= 128u && N <= 640u && K >= 1024u && (K & 255u) == 0u &&
                 (((uintptr_t)x & 15u) == 0u) && d_splitk_part != nullptr) {
                 const uint32_t nb = (N + 15u) / 16u;
@@ -2787,8 +2813,15 @@ static bool launch_gemv_shape_tuned_impl(
             }
         }
         if (N <= 256u && K >= 2048u && (K & 15u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
-            gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
-                out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
+            if constexpr (ROWS <= 16) {
+                gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
+                    out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
+            } else {
+                gemv_coop_row_kernel<DTYPE, 16, 4><<<N, 128, 0, stream>>>(
+                    out, w_data, w_bscales, w_scales, x, 16u, N, K, Kp);
+                gemv_coop_row_kernel<DTYPE, 16, 4><<<N, 128, 0, stream>>>(
+                    out + (uint64_t)16u * N, w_data, w_bscales, w_scales, x + (uint64_t)16u * K, T - 16u, N, K, Kp);
+            }
             return cudaGetLastError() == cudaSuccess;
         }
         if constexpr (ROWS <= 4) {
@@ -2800,7 +2833,12 @@ static bool launch_gemv_shape_tuned_impl(
         }
     }
     const dim3 grid((N + 3u) / 4u, 1u, 1u);
-    gemv_kernel<DTYPE, ROWS><<<grid, 128, 0, stream>>>(out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
+    if constexpr (ROWS <= 16) {
+        gemv_kernel<DTYPE, ROWS><<<grid, 128, 0, stream>>>(out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
+    } else {
+        gemv_kernel<DTYPE, 16><<<grid, 128, 0, stream>>>(out, w_data, w_bscales, w_scales, x, 16u, N, K, Kp);
+        gemv_kernel<DTYPE, 16><<<grid, 128, 0, stream>>>(out + (uint64_t)16u * N, w_data, w_bscales, w_scales, x + (uint64_t)16u * K, T - 16u, N, K, Kp);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2814,7 +2852,8 @@ static bool launch_gemv_typed_impl(
     if (T == 2u) return launch_gemv_shape_tuned_impl<DTYPE, 2>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, 2u, N, K, Kp, stream);
     if (T <= 4u) return launch_gemv_shape_tuned_impl<DTYPE, 4>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, T,  N, K, Kp, stream);
     if (T <= 8u) return launch_gemv_shape_tuned_impl<DTYPE, 8>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, T,  N, K, Kp, stream);
-    return launch_gemv_shape_tuned_impl<DTYPE, 16>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, T, N, K, Kp, stream);
+    if (T <= 16u) return launch_gemv_shape_tuned_impl<DTYPE, 16>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, T, N, K, Kp, stream);
+    return launch_gemv_shape_tuned_impl<DTYPE, 32>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, T, N, K, Kp, stream);
 }
 
 bool launch_gemv_tuned(
