@@ -230,6 +230,8 @@ struct Qwen4RuntimeOptions {
     bool     use_cuda_graph   = true;
     bool     ple_host_mapped  = false;
     bool     ple_fp8          = false;
+    bool     kv_fp8           = false;
+    bool     indexer_fp8      = false;
     bool     greedy           = true;
     float    temperature      = 0.0f;
     float    top_p            = 1.0f;

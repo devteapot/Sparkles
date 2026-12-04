@@ -19,6 +19,8 @@ static void print_usage(const char* prog) {
         "  --ple-dir <dir>          HF safetensors directory for external PLE shards\n"
         "  --ple-host-mapped        Map PLE table via cudaHostAllocMapped instead of cudaMalloc\n"
         "  --ple-fp8                Quantize resident PLE table on-GPU to FP8 E4M3 + FP16 row scales (-20 GiB RAM)\n"
+        "  --kv-fp8                 Store QSA K/V cache in FP8 E4M3 + per-head scales (2x smaller KV cache & faster QSA)\n"
+        "  --indexer-fp8            Store QSA indexer block-key pool in FP8 E4M3 + per-block scales (2x smaller/faster)\n"
         "  --token-ids <csv>        Comma/space-separated input token IDs\n"
         "  --token-ids-file <path>  File containing input token IDs\n"
         "  --max-tokens <N>         Maximum new tokens to generate (default: 64)\n"
@@ -75,6 +77,10 @@ int main(int argc, char** argv) {
             opts.ple_host_mapped = true;
         } else if (strcmp(a, "--ple-fp8") == 0) {
             opts.ple_fp8 = true;
+        } else if (strcmp(a, "--kv-fp8") == 0) {
+            opts.kv_fp8 = true;
+        } else if (strcmp(a, "--indexer-fp8") == 0) {
+            opts.indexer_fp8 = true;
         } else if (strcmp(a, "--token-ids") == 0) {
             token_ids_str = need(a);
         } else if (strcmp(a, "--token-ids-file") == 0) {
