@@ -1,0 +1,46 @@
+commit	c1_tok_s	prefill_tok_s	kl_or_ppl	mem_gb	ceiling_pct	status	description
+9e0d7cb	54.08	237.0	0.1212	65.8	67.0%	keep	baseline Recipe C mtp=0
+9e0d7cb	65.28	236.8	0.1212	65.8	56.3%	keep	baseline Recipe C mtp=1
+9e0d7cb	61.64	236.6	0.2424	65.9	61.4%	keep	baseline Recipe B mtp=0
+9e0d7cb	65.28	238.7	0.2424	65.6	47.3%	keep	baseline Recipe B mtp=1
+822b264	61.58	258.0	0.2424	66.2	61.4%	keep	Exp 1: parallel pinned-ring async loader (load_s 51s->11.9s)
+c816b2d	67.56	258.1	0.2424	65.5	67.3%	keep	Exp 2: 2-row/warp NVFP4 + L2::256B + shape-tuned 48-SM GEMV
+c2b58f0	75.12	257.1	-	65.3	74.9%	keep	Exp 3: MoE Dual-ILP + 2-row prefetch down + aux-stream shared overlap + fused HC down+act+inject + packed GDN a/b + 1-warp topk + 0-spill PLE/GDN
+04f428a	83.01	265.5	-	65.7	82.7%	keep	Exp 4: exact lossless 4-plane Cauchy-Schwarz pruned lm_head (Recipe B, 6/6 prompts 100% bit-exact)
+04f428a	68.46	256.7	-	66.2	84.8%	keep	Exp 4: exact lossless 4-plane Cauchy-Schwarz pruned lm_head (Recipe C, 6/6 prompts 100% bit-exact)
+0923d87	95.86	267.7	-	65.8	69.4%	keep	Exp 5: compact rank-one GDN recovery + multi-token pruned verify lm_head (Recipe B mtp=1)
+8b5f362	105.70	264.2	-	66.2	76.6%	keep	Exp 6: full-cycle MTP CUDA Graph (Recipe B mtp=1)
+8b5f362	93.45	262.2	-	66.0	67.7%	keep	Exp 6: full-cycle MTP CUDA Graph (Recipe B mtp=2)
+8b5f362	77.75	264.2	-	65.7	56.3%	keep	Exp 6: full-cycle MTP CUDA Graph (Recipe B mtp=3)
+8b5f362	69.95	260.2	-	66.8	86.7%	keep	Exp 6: Recipe C mtp=0 (fast FP8_ROW shared MoE down + float4 GDN)
+8b5f362	97.15	262.0	-	66.4	83.8%	keep	Exp 6: full-cycle MTP CUDA Graph (Recipe C mtp=1)
+8b5f362	91.69	260.4	-	66.4	79.1%	keep	Exp 6: full-cycle MTP CUDA Graph (Recipe C mtp=2)
+8b5f362	79.78	254.4	-	66.6	68.8%	keep	Exp 6: full-cycle MTP CUDA Graph (Recipe C mtp=3)
+8b5f362	105.70	414.4	-	66.6	76.6%	discard	Exp 7: scalar 32-tok WY GDN prefill (4/4 needle pass, 8K prefill 440.4->414.4 tok/s regression vs float4 scan)
+6d9b0bc	83.12	401.6	-	66.7	82.8%	keep	Exp 8: cuBLASLt per-token FP8/W4A8 + SM121 FP16 TC MoE + GQA-8 TC QSA + 2D Conv (Recipe B mtp=0, short prefill +51%)
+6d9b0bc	102.31	399.6	-	67.0	74.1%	keep	Exp 8: Recipe B mtp=1 (acc=0.802, short prefill 399.6 tok/s)
+6d9b0bc	83.12	2099.7/2255.6	4/4_needle	66.9	-	keep	Exp 8: Recipe B 4K (2099.7 c1k / 2255.6 c2k) & 8K (2088.3 c1k / 2248.6 c2k) prefill (5.1x vs 440.4), 4/4 needle pass
+6d9b0bc	69.95	2159.2/2303.6	4/4_needle	67.0	-	keep	Exp 8: Recipe C 4K (2159.2 c1k / 2303.6 c2k) & 8K (2134.9 c1k / 2281.6 c2k) prefill, 4/4 needle pass
+678b903	84.61	533.8	4/4_needle	66.3	84.3%	keep	Exp 9a: CUDA 13.5 (cuBLASLt 13.10) + incremental POSIX_FADV_DONTNEED (Recipe B mtp=0, +1.8% decode, +32.9% short prefill, 8K=2285 tok/s)
+678b903	104.00	514.9	-	66.3	75.3%	keep	Exp 9a: CUDA 13.5 + incremental POSIX_FADV_DONTNEED (Recipe B mtp=1, acc=0.837)
+cc69e29	83.97	524.7	-	66.2	83.7%	keep	Exp 9b: L2::evict_first on MoE & pruned lm_head plane01 (A/B PASS: 83.97 vs ctl 83.78/82.86, +0.8%)
+8b7c4a8	73.62	524.5	0.2405	48.3	73.4%	keep	Exp 10: Recipe B+ + --ple-fp8 (mtp=0, -18.3 GiB RAM vs 66.3 GiB, 4/4 needle, 8K=2289 tok/s)
+8b7c4a8	99.15	538.4	0.2405	48.5	71.8%	keep	Exp 10: Recipe B+ + --ple-fp8 (mtp=1, acc=0.826)
+2e57671	73.62	2691.2	4/4_needle	49.2	-	keep	Exp 11a: BF16 cuBLASLt raw + fused HC norm/quant/inject & up-scale-mix (8K prefill 2289->2691 tok/s, +17.6%, 4/4 needle)
+26bffcd	73.62	3130.6/3294.2	4/4_needle	49.2	-	keep	Exp 11b: Native SM121 m16n8k64 NVFP4 TC MoE prefill (MoE 961->502ms, 8K=3131 c2k / 3294 c4k tok/s, 4/4 needle)
+3d42b3a	73.62	3283.9/3459.0	4/4_needle	49.2	-	keep	Exp 11c: Shared-K TC 32-tok WY GDN prefill (GDN 312->186ms, 8K=3284 c2k / 3459 c4k tok/s, 4/4 needle)
+bab8166	73.62	3523.1/3681.1/3752.9	4/4+3/3_needle	51.3	-	keep	Exp 11d: cuBLAS FP16 TC indexer + BF16 d_xn + fused MoE-reduce-HC + auto c4096 (4K=3523, 8K=3462 c2k / 3681 c4k, 32K=3753 tok/s, 4/4 8K & 3/3 32K needle)
+bf04444	75.50	608.8	7/7_needle	48.4	75.2%	keep	Exp 12: Recipe B+ --ple-fp8 --kv-fp8 --indexer-fp8 + Cody-Waite RoPE + ring ik_cache (short mtp=0, 4K=3838/69.7, 8K=3786/70.2, 32K=3800/70.6, 128K=3523/64.4, 1M alloc=60.7 GiB)
+bf04444	100.66	579.7	7/7_needle	48.3	100.3%	keep	Exp 12: Recipe B+ --ple-fp8 --kv-fp8 --indexer-fp8 --mtp 1 (short acc=0.828, 4K=80.0, 32K=102.7, 128K=95.6 tok/s)
+bf04444	81.75	584.8	3/3_32k	48.4	81.5%	keep	Exp 12: Recipe B --ple-fp8 --kv-fp8 --indexer-fp8 (short mtp=0, 32K=3773/75.2 tok/s, 50.7 GiB)
+bf04444	102.84	560.3	-	48.3	102.5%	keep	Exp 12: Recipe B --ple-fp8 --kv-fp8 --indexer-fp8 --mtp 1 (short acc=0.833)
+12e6457	76.24	934.1	6/6_parity	43.6	76.0%	keep	Exp 13: Recipe B+ --ple-fp8 --kv-fp8 --indexer-fp8 c1 (76.24), c2 (112.07), c4 (157.59), c8 (193.78), c16 (229.53 tok/s, 45.5 GiB), c4@32K (191.49 tok/s, 47.3 GiB)
+12e6457	84.07	884.4	6/6_parity	43.3	83.8%	keep	Exp 13: Recipe B --ple-fp8 --kv-fp8 --indexer-fp8 c1 (84.07), c2 (114.92), c4 (152.39), c8 (191.53), c16 (223.05 tok/s, 45.2 GiB)
+f786fbf	76.24	4224.9/4182.8/4152.9	7/7_needle	45.5	-	keep	Exp 14a+14b: zero-barrier warp-parallel Flash-QSA prefill + coalesced MoE uint4 writes + parallel PLE hash (4K=4225, 8K=4183, 32K=4153 tok/s, 7/7 needles)
+dc1e285	76.24	4394.3/4358.2/4310.6	7/7_needle	45.5	-	keep	Exp 14c: zero-d_xn FP8 HC path + fused GDN conv/out-norm-quant + vectorized f32_to_bf16 (4K=4394, 8K=4358, 32K=4311 tok/s, 7/7 needles)
+0ad23fc	76.24	4783.7/4706.8/4673.4	7/7_needle	45.5	-	keep	Exp 14d: enable W4A8 NVFP4 in fused GDN prefill + fuse gdn.out_proj into HC norm-quant (4K=4784, 8K=4707, 32K=4673 tok/s, 7/7 needles)
+3a71f20	76.24	4838.5/4762.6/4730.6	7/7_needle	45.5	-	keep	Exp 14e: N_TILE=128 2x-weight-reuse NVFP4 TC MoE prefill (4K=4839, 8K=4763, 32K=4731 tok/s, 7/7 needles)
+3a71f20	76.24	4483.2/4433.5/4385.0	7/7_needle	45.5	-	discard	Exp 14f-ablation: ld_evict_first_u32 on MoE prefill weights bypassed L1/L2 hot-expert reuse (-330 tok/s vs 4839/4763/4731; reverted)
+688e908	76.24	4823.3/4780.8/4745.9	7/7_needle	45.5	-	keep	Exp 14f: fuse raw-BF16 qsa.o_proj into HC norm-quant prefill (4K=4823, 8K=4781, 32K=4746 tok/s, +25.8% 8K / +24.9% 32K vs Sprint 2)
+688e908	75.63	4823.3/4780.8/4745.9/4118.7	7/7_needle+6/6_parity	43.6	75.4%	keep	Exp 15 Final Qualification: Recipe B+ (--ple-fp8 --kv-fp8 --indexer-fp8) c1=75.63 (mtp1=98.72), c2=112.07, c4=157.59, c8=193.78, c16=229.53, c4@32K=192.03 (47.3 GB), 4K/8K/32K/128K prefill=4823/4781/4746/4119, 32K/128K dec=69.84/64.35, 7/7 needles, 6/6 parity, 0 warn/spill
+688e908	83.42	4780.8	6/6_parity	43.3	83.1%	keep	Exp 15 Final Qualification: Recipe B (--ple-fp8 --kv-fp8 --indexer-fp8) c1=83.42 (mtp1=101.69, BF16-PLE=84.17/101.61), c2=114.92, c4=152.39, c8=191.53, c16=223.05 tok/s
