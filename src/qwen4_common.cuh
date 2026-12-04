@@ -107,6 +107,18 @@ __device__ __forceinline__ void ld_stream_256b_u8(const void* ptr, uint4& lo, ui
                  : "l"(ptr));
 }
 
+__device__ __forceinline__ void ld_evict_first_256b_u8(const void* ptr, uint64_t pol, uint4& lo, uint4& hi) {
+#if QWEN4_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8], %9;"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(ptr), "l"(pol));
+#else
+    (void)pol;
+    ld_stream_256b_u8(ptr, lo, hi);
+#endif
+}
+
 __device__ __forceinline__ uint2 ld_stream_256b_u2(const void* ptr) {
     uint2 v;
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];"
@@ -478,6 +490,107 @@ __device__ __forceinline__ uint32_t pack_f16x2_clamped(float a, float b) {
     const __half2 h = __floats2half2_rn(fminf(fmaxf(a, -65500.0f), 65500.0f),
                                         fminf(fmaxf(b, -65500.0f), 65500.0f));
     return *(const uint32_t*)&h;
+}
+
+/* SM121 native PTX helpers for lossless W4A16/W8A16 BF16 Tensor-Core GEMV (m16n8k16):
+ * - Every finite E2M1 * E4M3 product and every finite E4M3 value is 100% exact in BF16!
+ * - Pairing x = x_hi + x_lo (two BF16 components) gives 16-bit mantissa accuracy (~1.5e-5 rel)
+ *   with zero overflow risk and full SM121 BF16 Tensor-Core throughput! */
+__device__ __forceinline__ uint32_t e4m3_to_bf16x2_sm121(uint8_t sc) {
+    const uint16_t pair = (uint16_t)sc | ((uint16_t)sc << 8);
+    uint32_t out;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(pair));
+    return out;
+}
+
+__device__ __forceinline__ void e4m3x2_to_bf16x2_pair_sm121(
+    uint16_t sc2, uint32_t& s0, uint32_t& s1)
+{
+    uint32_t both;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(both) : "h"(sc2));
+    asm("prmt.b32 %0, %2, %2, 0x1010;\n\t"
+        "prmt.b32 %1, %2, %2, 0x3232;"
+        : "=r"(s0), "=r"(s1) : "r"(both));
+}
+
+__device__ __forceinline__ void e4m3x4_to_bf16x2_quad_sm121(
+    uint32_t sc4, uint32_t& s0, uint32_t& s1, uint32_t& s2, uint32_t& s3)
+{
+    asm("{\n\t"
+        ".reg .b16 h01, h23;\n\t"
+        ".reg .b32 b01, b23;\n\t"
+        "mov.b32 {h01, h23}, %4;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 b01, h01;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 b23, h23;\n\t"
+        "prmt.b32 %0, b01, b01, 0x1010;\n\t"
+        "prmt.b32 %1, b01, b01, 0x3232;\n\t"
+        "prmt.b32 %2, b23, b23, 0x1010;\n\t"
+        "prmt.b32 %3, b23, b23, 0x3232;\n\t"
+        "}"
+        : "=r"(s0), "=r"(s1), "=r"(s2), "=r"(s3) : "r"(sc4));
+}
+
+__device__ __forceinline__ void e4m3x4_to_bf16x2x2_sm121(
+    uint32_t qw, uint32_t& b01, uint32_t& b23)
+{
+    const uint16_t lo = (uint16_t)(qw & 0xffffu);
+    const uint16_t hi = (uint16_t)(qw >> 16);
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %2;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 %1, %3;"
+        : "=r"(b01), "=r"(b23) : "h"(lo), "h"(hi));
+}
+
+__device__ __forceinline__ void e2m1x8_scaled_to_bf16x2x4_sm121(
+    uint32_t packed8, uint32_t sc_bf16x2,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3)
+{
+    asm("{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        ".reg .b32 t1, t2, t3;\n\t"
+        ".reg .b32 v0, v1, v2, v3;\n\t"
+        "shr.u32 t1, %4, 8;\n\t"
+        "shr.u32 t2, %4, 16;\n\t"
+        "shr.u32 t3, %4, 24;\n\t"
+        "cvt.u8.u32 b0, %4;\n\t"
+        "cvt.u8.u32 b1, t1;\n\t"
+        "cvt.u8.u32 b2, t2;\n\t"
+        "cvt.u8.u32 b3, t3;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 v0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 v1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 v2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 v3, b3;\n\t"
+        "mul.bf16x2 %0, v0, %5;\n\t"
+        "mul.bf16x2 %1, v1, %5;\n\t"
+        "mul.bf16x2 %2, v2, %5;\n\t"
+        "mul.bf16x2 %3, v3, %5;\n\t"
+        "}"
+        : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3)
+        : "r"(packed8), "r"(sc_bf16x2));
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void float4_to_bf16x4_hilo(
+    const float4& v, uint2& hi, uint2& lo)
+{
+    const __nv_bfloat162 h0 = __float22bfloat162_rn(make_float2(v.x, v.y));
+    const __nv_bfloat162 h1 = __float22bfloat162_rn(make_float2(v.z, v.w));
+    const float2 f0 = __bfloat1622float2(h0);
+    const float2 f1 = __bfloat1622float2(h1);
+    const __nv_bfloat162 l0 = __float22bfloat162_rn(make_float2(v.x - f0.x, v.y - f0.y));
+    const __nv_bfloat162 l1 = __float22bfloat162_rn(make_float2(v.z - f1.x, v.w - f1.y));
+    hi = make_uint2(*(const uint32_t*)&h0, *(const uint32_t*)&h1);
+    lo = make_uint2(*(const uint32_t*)&l0, *(const uint32_t*)&l1);
 }
 
 } /* namespace qwen4 */

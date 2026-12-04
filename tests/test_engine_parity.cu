@@ -1831,15 +1831,15 @@ static bool test_batched_multisession_parity() {
         }
     }
 
-    /* 6B: Recipe-B (NVFP4 + FP8_ROW + BF16) + --kv-fp8 --indexer-fp8 at B=4, B=8, B=16 (exercises dedup + batch-pack MoE!) */
+    /* 6B: Recipe-B (NVFP4 + FP8_ROW + BF16) + --kv-fp8 --indexer-fp8 at B=4, B=8, B=16, B=32 (exercises dedup + batch-pack MoE!) */
     {
         Qwen4Config c = make_tiny_config();
         RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 8888);
         const char* path = "/tmp/test_qwen4_batch_recipe_b.q4gb10";
         assert(write_q4gb10_file(path, rm, true, true));
 
-        std::vector<std::vector<int32_t>> all_prompts(16);
-        for (uint32_t s = 0; s < 16u; ++s) {
+        std::vector<std::vector<int32_t>> all_prompts(32);
+        for (uint32_t s = 0; s < 32u; ++s) {
             const uint32_t len = 10u + (s % 6u) * 3u; /* 10..25 tokens */
             all_prompts[s].resize(len);
             for (uint32_t i = 0; i < len; ++i) {
@@ -1848,8 +1848,8 @@ static bool test_batched_multisession_parity() {
         }
 
         const uint32_t N_STEPS = 6u;
-        std::vector<std::vector<int32_t>> ref_tokens(16);
-        std::vector<std::vector<float>> ref_last_logits(16);
+        std::vector<std::vector<int32_t>> ref_tokens(32);
+        std::vector<std::vector<float>> ref_last_logits(32);
         {
             Qwen4RuntimeOptions o1;
             o1.max_ctx = 64;
@@ -1861,7 +1861,7 @@ static bool test_batched_multisession_parity() {
             o1.greedy = true;
             Qwen4Engine* eng1 = qwen4_engine_load(path, nullptr, o1);
             assert(eng1 != nullptr);
-            for (uint32_t s = 0; s < 16u; ++s) {
+            for (uint32_t s = 0; s < 32u; ++s) {
                 qwen4_engine_reset(eng1);
                 int32_t tok = 0;
                 assert(qwen4_engine_prefill_session(eng1, 0u, all_prompts[s].data(),
@@ -1879,7 +1879,7 @@ static bool test_batched_multisession_parity() {
             qwen4_engine_free(eng1);
         }
 
-        for (uint32_t B : {4u, 8u, 16u}) {
+        for (uint32_t B : {4u, 8u, 16u, 32u}) {
             Qwen4RuntimeOptions ob;
             ob.max_ctx = 64;
             ob.max_batch = B;

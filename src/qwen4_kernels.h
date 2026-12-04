@@ -30,7 +30,7 @@ struct DecodeControl {
     uint32_t pad1;
 };
 
-static constexpr uint32_t MAX_BATCH_SESSIONS = 16u;
+static constexpr uint32_t MAX_BATCH_SESSIONS = 32u;
 
 struct BatchDecodeControl {
     int32_t  token_ids[MAX_BATCH_SESSIONS];
@@ -110,6 +110,12 @@ bool launch_gemv_tuned(
     const float* x, float* d_splitk_part, uint32_t* d_splitk_flags,
     uint32_t T, uint32_t N, uint32_t K, uint32_t Kp, cudaStream_t stream);
 
+bool launch_hc_down_act_inject_tc_batch(
+    float* d_lo, float* d_inj,
+    const uint8_t* down_data, const float* down_scales, const __nv_bfloat16* inj_w,
+    const float* d_xn, float* d_splitk_part, uint32_t* d_splitk_flags,
+    uint32_t T, uint32_t rank, uint32_t hc, uint32_t K, bool want_inject, cudaStream_t stream);
+
 bool launch_argmax(
     int32_t* d_dst, MaxPair* d_tmp, const float* d_logits,
     uint32_t vocab_size, uint32_t argmax_blocks, uint32_t T, cudaStream_t stream);
@@ -161,13 +167,13 @@ bool launch_moe_gate_up_decode(
     uint64_t g_eds, uint64_t g_ess, cudaStream_t stream);
 
 bool launch_moe_down_reduce_hc_decode(
-    float* R_buf, const float* d_mid, const float* d_sh_mid,
+    float* R_buf, float* d_part, const float* d_mid, const float* d_sh_mid,
     const int32_t* d_selected,
     const int32_t* d_active_exp, const uint32_t* d_active_off, const uint32_t* d_active_flats, const uint32_t* d_n_active,
     const float* d_weights, const float* d_sh_gate_logit, const float* d_inj,
     uint32_t exp_dtype, const void* ed_data, const uint8_t* ed_bs, const float* ed_sc,
     uint32_t sh_dtype,  const void* sd_data, const uint8_t* sd_bs, const float* sd_sc,
-    uint32_t T, uint32_t NS, uint32_t E, uint32_t FF, uint32_t FFp, uint32_t sh_FFp, uint32_t hc,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, uint32_t FF, uint32_t FFp, uint32_t sh_FFp, uint32_t hc,
     uint64_t eds, uint64_t ess, bool use_batch_pack, cudaStream_t stream);
 
 void launch_moe_build_lists(

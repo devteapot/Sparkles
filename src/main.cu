@@ -72,7 +72,7 @@ static void print_usage(const char* prog) {
         "  --evict-pagecache        Force POSIX_FADV_DONTNEED before/during/after load (cold-load test)\n"
         "  --kv-fp8                 Store QSA K/V cache in FP8 E4M3 + per-head scales (2x smaller KV cache & faster QSA)\n"
         "  --indexer-fp8            Store QSA indexer block-key pool in FP8 E4M3 + per-block scales (2x smaller/faster)\n"
-        "  --batch <B>              Number of concurrent sessions (1..16, default: 1)\n"
+        "  --batch <B>              Number of concurrent sessions (1..32, default: 1)\n"
         "  --batch-prompts-file <p> JSON (bench/prompts.json) or line-separated prompts file for --batch\n"
         "  --bench-reps <R>         Warm benchmark repetitions inside one model load (default: 1)\n"
         "  --token-ids <csv>        Comma/space-separated input token IDs\n"
@@ -148,8 +148,8 @@ int main(int argc, char** argv) {
             opts.indexer_fp8 = true;
         } else if (strcmp(a, "--batch") == 0) {
             batch_size = (uint32_t)strtoul(need(a), nullptr, 10);
-            if (batch_size < 1u || batch_size > 16u) {
-                fprintf(stderr, "--batch must be in 1..16\n");
+            if (batch_size < 1u || batch_size > 32u) {
+                fprintf(stderr, "--batch must be in 1..32\n");
                 return 1;
             }
             opts.max_batch = batch_size;
