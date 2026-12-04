@@ -110,6 +110,12 @@ bool launch_gemv_tuned(
     const float* x, float* d_splitk_part, uint32_t* d_splitk_flags,
     uint32_t T, uint32_t N, uint32_t K, uint32_t Kp, cudaStream_t stream);
 
+bool launch_hc_down_act_inject_tc_batch(
+    float* d_lo, float* d_inj,
+    const uint8_t* down_data, const float* down_scales, const __nv_bfloat16* inj_w,
+    const float* d_xn, float* d_splitk_part, uint32_t* d_splitk_flags,
+    uint32_t T, uint32_t rank, uint32_t hc, uint32_t K, bool want_inject, cudaStream_t stream);
+
 bool launch_argmax(
     int32_t* d_dst, MaxPair* d_tmp, const float* d_logits,
     uint32_t vocab_size, uint32_t argmax_blocks, uint32_t T, cudaStream_t stream);

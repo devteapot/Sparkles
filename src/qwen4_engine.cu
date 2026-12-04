@@ -766,10 +766,18 @@ static bool run_hc_mix(
     if (can_fuse_down_inj) {
         const __nv_bfloat16* inj_w = want_inject ? (const __nv_bfloat16*)hc_w.inject.data : nullptr;
         float* inj_o = want_inject ? eng->d_inj : nullptr;
-        launch_hc_down_act_inject(
-            eng->d_lo, inj_o, (const uint8_t*)hc_w.down.data, hc_w.down.scales, inj_w,
-            eng->d_xn, T, rank, hc, hc_dim, want_inject, eng->stream);
-        CUDA_CHECK(cudaGetLastError());
+        if (T >= 4u && (hc_dim & 255u) == 0u && hc_dim >= 1024u && rank <= 512u && hc <= 16u &&
+            eng->d_splitk_part != nullptr && (((uintptr_t)eng->d_xn & 15u) == 0u)) {
+            if (!launch_hc_down_act_inject_tc_batch(
+                    eng->d_lo, inj_o, (const uint8_t*)hc_w.down.data, hc_w.down.scales, inj_w,
+                    eng->d_xn, eng->d_splitk_part, eng->d_splitk_flags,
+                    T, rank, hc, hc_dim, want_inject, eng->stream)) return false;
+        } else {
+            launch_hc_down_act_inject(
+                eng->d_lo, inj_o, (const uint8_t*)hc_w.down.data, hc_w.down.scales, inj_w,
+                eng->d_xn, T, rank, hc, hc_dim, want_inject, eng->stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
     } else {
         if (!linear_forward(eng, eng->d_lo, hc_w.down, eng->d_xn, T, rank, hc_dim, nullptr, x_fp8_and_inj_ready)) return false;
         launch_hc_lo_act(eng->d_lo, (uint64_t)T * rank, hc, eng->stream);
@@ -2109,8 +2117,8 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     CUDA_CHECK(cudaHostAlloc(&eng->h_argmax_pinned, (size_t)B_cap * sizeof(int32_t), cudaHostAllocDefault));
     eng->owned_host_ptrs.push_back(eng->h_argmax_pinned);
     if (!dev_alloc(eng, &eng->d_argmax_tmp, (uint64_t)B_cap * eng->argmax_blocks, true)) return false;
-    if (!dev_alloc(eng, &eng->d_splitk_part,  32ull * 16ull * 8ull, true)) return false;
-    if (!dev_alloc(eng, &eng->d_splitk_flags, 32ull, true)) return false;
+    if (!dev_alloc(eng, &eng->d_splitk_part,  (uint64_t)B_cap * 1024ull * 8ull, true)) return false;
+    if (!dev_alloc(eng, &eng->d_splitk_flags, 128ull, true)) return false;
 
     if (!dev_alloc(eng, &eng->d_R,        T * hc_dim, true)) return false;
     if (!dev_alloc(eng, &eng->d_xn,       T * hc_dim, true)) return false;
