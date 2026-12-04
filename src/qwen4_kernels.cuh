@@ -101,13 +101,45 @@ __device__ __forceinline__ float dev_softplus(float x) {
     return x > 20.0f ? x : (x < -20.0f ? expf(x) : log1pf(expf(x)));
 }
 
-/* Safe SM121 (CUDA 13.0.3) streaming loads: NEVER emit L2::cache_hint (ptxas bug < 13.4).
- * Use .L1::no_allocate.L2::256B for sequential weight streams so activations stay hot in L1! */
+/* SM121 streaming loads:
+ * - On CUDA 13.4+ (fixed ptxas L2::cache_hint register init), provide L2::evict_first helpers
+ *   for large single-use weight streams (>= 16 MiB: MoE experts, pruned lm_head plane01).
+ * - Default streaming loads use .L1::no_allocate.L2::256B so activations stay hot in L1. */
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
+#define QWEN4_HAS_L2_CACHE_HINT 1
+#else
+#define QWEN4_HAS_L2_CACHE_HINT 0
+#endif
+
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+    unsigned long long pol = 0;
+#if QWEN4_HAS_L2_CACHE_HINT
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#endif
+    return (uint64_t)pol;
+}
+
 __device__ __forceinline__ uint4 ld_cs_u4(const void* ptr) {
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ uint4 ld_evict_first_u4(const void* ptr, uint64_t pol) {
+    uint4 v;
+#if QWEN4_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr), "l"(pol));
+#else
+    (void)pol;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+#endif
     return v;
 }
 
@@ -123,6 +155,21 @@ __device__ __forceinline__ uint2 ld_stream_256b_u2(const void* ptr) {
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];"
                  : "=r"(v.x), "=r"(v.y)
                  : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ uint2 ld_evict_first_u2(const void* ptr, uint64_t pol) {
+    uint2 v;
+#if QWEN4_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0, %1}, [%2], %3;"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(ptr), "l"(pol));
+#else
+    (void)pol;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(ptr));
+#endif
     return v;
 }
 
@@ -2949,12 +2996,13 @@ static __global__ void __launch_bounds__(128) moe_gate_up_swiglu_nvfp4_t1_kernel
     const float g_gs = gate_sc[e];
     const float u_gs = up_sc[e];
 
+    const uint64_t l2_pol = l2_evict_first_policy();
     float ag = 0.0f, au = 0.0f;
     for (uint32_t k = lane * 32u; k < E; k += 1024u) {
         const uint64_t j0 = k >> 4;
         const uint64_t sc_off = q4gb10_nvfp4_scale_offset(r, j0, J);
-        const uint4 qg = ld_cs_u4(g_row + (k >> 1));
-        const uint4 qu = ld_cs_u4(u_row + (k >> 1));
+        const uint4 qg = ld_evict_first_u4(g_row + (k >> 1), l2_pol);
+        const uint4 qu = ld_evict_first_u4(u_row + (k >> 1), l2_pol);
         const float2 sg = fp8x2_to_f32x2(ld_nc_u16(g_sb + sc_off));
         const float2 su = fp8x2_to_f32x2(ld_nc_u16(u_sb + sc_off));
 
@@ -3030,11 +3078,12 @@ __global__ void __launch_bounds__(128) moe_gate_up_swiglu_nvfp4_dedup_kernel(
     #pragma unroll
     for (int t = 0; t < ROWS; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
 
+    const uint64_t l2_pol = l2_evict_first_policy();
     for (uint32_t k = lane * 32u; k < E; k += 1024u) {
         const uint64_t j0 = k >> 4;
         const uint64_t sc_off = q4gb10_nvfp4_scale_offset(r, j0, J);
-        const uint4 qg = ld_cs_u4(g_row + (k >> 1));
-        const uint4 qu = ld_cs_u4(u_row + (k >> 1));
+        const uint4 qg = ld_evict_first_u4(g_row + (k >> 1), l2_pol);
+        const uint4 qu = ld_evict_first_u4(u_row + (k >> 1), l2_pol);
         const float2 sg = fp8x2_to_f32x2(ld_nc_u16(g_sb + sc_off));
         const float2 su = fp8x2_to_f32x2(ld_nc_u16(u_sb + sc_off));
 
@@ -3123,11 +3172,12 @@ __global__ void __launch_bounds__(128) moe_shared_gate_up_swiglu_nvfp4_kernel(
     #pragma unroll
     for (int t = 0; t < ROWS; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
 
+    const uint64_t l2_pol = l2_evict_first_policy();
     for (uint32_t k = lane * 32u; k < E; k += 1024u) {
         const uint64_t j0 = k >> 4;
         const uint64_t sc_off = q4gb10_nvfp4_scale_offset(r, j0, J);
-        const uint4 qg = ld_cs_u4(g_row + (k >> 1));
-        const uint4 qu = ld_cs_u4(u_row + (k >> 1));
+        const uint4 qg = ld_evict_first_u4(g_row + (k >> 1), l2_pol);
+        const uint4 qu = ld_evict_first_u4(u_row + (k >> 1), l2_pol);
         const float2 sg = fp8x2_to_f32x2(ld_nc_u16(gate_bs + sc_off));
         const float2 su = fp8x2_to_f32x2(ld_nc_u16(up_bs + sc_off));
 
@@ -3215,9 +3265,10 @@ static __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_t1_kernel
     float tot0 = 0.0f, tot1 = 0.0f;
 
     /* Prefetch slot 0 */
+    const uint64_t l2_pol = l2_evict_first_policy();
     uint32_t cur_e = (uint32_t)selected[0];
-    uint2 q0 = ld_stream_256b_u2(down_data + (uint64_t)cur_e * exp_data_stride + (uint64_t)r0 * row_bytes + (k >> 1));
-    uint2 q1 = has_r1 ? ld_stream_256b_u2(down_data + (uint64_t)cur_e * exp_data_stride + (uint64_t)r1 * row_bytes + (k >> 1)) : q0;
+    uint2 q0 = ld_evict_first_u2(down_data + (uint64_t)cur_e * exp_data_stride + (uint64_t)r0 * row_bytes + (k >> 1), l2_pol);
+    uint2 q1 = has_r1 ? ld_evict_first_u2(down_data + (uint64_t)cur_e * exp_data_stride + (uint64_t)r1 * row_bytes + (k >> 1), l2_pol) : q0;
     float s0 = e4m3_to_f32(down_bs[(uint64_t)cur_e * exp_scale_stride + sc_off0]);
     float s1 = has_r1 ? e4m3_to_f32(down_bs[(uint64_t)cur_e * exp_scale_stride + sc_off1]) : 0.0f;
     float gs = down_sc[cur_e];
@@ -3233,8 +3284,8 @@ static __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_t1_kernel
         float ns0 = 0.0f, ns1 = 0.0f, ngs = 0.0f, nrw = 0.0f;
         if (slot + 1u < NS) {
             const uint32_t ne = (uint32_t)selected[slot + 1u];
-            nq0 = ld_stream_256b_u2(down_data + (uint64_t)ne * exp_data_stride + (uint64_t)r0 * row_bytes + (k >> 1));
-            nq1 = has_r1 ? ld_stream_256b_u2(down_data + (uint64_t)ne * exp_data_stride + (uint64_t)r1 * row_bytes + (k >> 1)) : nq0;
+            nq0 = ld_evict_first_u2(down_data + (uint64_t)ne * exp_data_stride + (uint64_t)r0 * row_bytes + (k >> 1), l2_pol);
+            nq1 = has_r1 ? ld_evict_first_u2(down_data + (uint64_t)ne * exp_data_stride + (uint64_t)r1 * row_bytes + (k >> 1), l2_pol) : nq0;
             ns0 = e4m3_to_f32(down_bs[(uint64_t)ne * exp_scale_stride + sc_off0]);
             ns1 = has_r1 ? e4m3_to_f32(down_bs[(uint64_t)ne * exp_scale_stride + sc_off1]) : 0.0f;
             ngs = down_sc[ne];
@@ -3335,10 +3386,11 @@ __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_dedup_kernel(
     for (int t = 0; t < ROWS; ++t) { tot0[t] = 0.0f; tot1[t] = 0.0f; }
 
     const uint32_t nu = s_nuniq;
+    const uint64_t l2_pol = l2_evict_first_policy();
     if (nu > 0u) {
         uint32_t cur_e = (uint32_t)s_uexp[0];
-        uint2 q0 = ld_stream_256b_u2(down_data + (uint64_t)cur_e * exp_data_stride + (uint64_t)r0 * row_bytes + (k >> 1));
-        uint2 q1 = has_r1 ? ld_stream_256b_u2(down_data + (uint64_t)cur_e * exp_data_stride + (uint64_t)r1 * row_bytes + (k >> 1)) : q0;
+        uint2 q0 = ld_evict_first_u2(down_data + (uint64_t)cur_e * exp_data_stride + (uint64_t)r0 * row_bytes + (k >> 1), l2_pol);
+        uint2 q1 = has_r1 ? ld_evict_first_u2(down_data + (uint64_t)cur_e * exp_data_stride + (uint64_t)r1 * row_bytes + (k >> 1), l2_pol) : q0;
         float s0 = e4m3_to_f32(down_bs[(uint64_t)cur_e * exp_scale_stride + sc_off0]) * down_sc[cur_e];
         float s1 = has_r1 ? (e4m3_to_f32(down_bs[(uint64_t)cur_e * exp_scale_stride + sc_off1]) * down_sc[cur_e]) : 0.0f;
 
@@ -3348,8 +3400,8 @@ __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_dedup_kernel(
             float ns0 = 0.0f, ns1 = 0.0f;
             if (u + 1u < nu) {
                 const uint32_t ne = (uint32_t)s_uexp[u + 1u];
-                nq0 = ld_stream_256b_u2(down_data + (uint64_t)ne * exp_data_stride + (uint64_t)r0 * row_bytes + (k >> 1));
-                nq1 = has_r1 ? ld_stream_256b_u2(down_data + (uint64_t)ne * exp_data_stride + (uint64_t)r1 * row_bytes + (k >> 1)) : nq0;
+                nq0 = ld_evict_first_u2(down_data + (uint64_t)ne * exp_data_stride + (uint64_t)r0 * row_bytes + (k >> 1), l2_pol);
+                nq1 = has_r1 ? ld_evict_first_u2(down_data + (uint64_t)ne * exp_data_stride + (uint64_t)r1 * row_bytes + (k >> 1), l2_pol) : nq0;
                 const float ngs = down_sc[ne];
                 ns0 = e4m3_to_f32(down_bs[(uint64_t)ne * exp_scale_stride + sc_off0]) * ngs;
                 ns1 = has_r1 ? (e4m3_to_f32(down_bs[(uint64_t)ne * exp_scale_stride + sc_off1]) * ngs) : 0.0f;
@@ -4629,11 +4681,12 @@ static __global__ void __launch_bounds__(256) pruned_pass1_kernel(
     const uint32_t warp_global = blockIdx.x * 8u + warp;
     const uint32_t total_warps = gridDim.x * 8u;
 
+    const uint64_t l2_pol = l2_evict_first_policy();
     float    best_e = -FLT_MAX;
     uint32_t best_r = 0u;
 
     for (uint32_t r = warp_global; r < V; r += total_warps) {
-        const uint4 p01 = ld_cs_u4(plane01 + (uint64_t)r * 32u + lane);
+        const uint4 p01 = ld_evict_first_u4(plane01 + (uint64_t)r * 32u + lane, l2_pol);
         int32_t c0 = 0, c1 = 0;
         #pragma unroll
         for (uint32_t b = 0; b < PRUNED_B; ++b) {
@@ -4719,8 +4772,9 @@ static __global__ void __launch_bounds__(256) pruned_pass1_batch_kernel(
     #pragma unroll
     for (int m = 0; m < M; ++m) { best_e[m] = -FLT_MAX; best_r[m] = 0u; }
 
+    const uint64_t l2_pol = l2_evict_first_policy();
     for (uint32_t r = warp_global; r < V; r += total_warps) {
-        const uint4 p01 = ld_cs_u4(plane01 + (uint64_t)r * 32u + lane);
+        const uint4 p01 = ld_evict_first_u4(plane01 + (uint64_t)r * 32u + lane, l2_pol);
         float4 m01 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (lane == 0u) m01 = meta01[r];
 
