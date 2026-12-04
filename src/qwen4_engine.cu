@@ -100,6 +100,9 @@ struct Qwen4Engine {
 
     /* CUDA runtime handles */
     cudaStream_t      stream            = nullptr;
+    cudaStream_t      aux_stream        = nullptr;
+    cudaEvent_t       ev_moe_fork       = nullptr;
+    cudaEvent_t       ev_moe_join       = nullptr;
     cublasHandle_t    cublas            = nullptr;
     cudaGraph_t       decode_graph      = nullptr;
     cudaGraphExec_t   decode_graph_exec = nullptr;
@@ -342,20 +345,21 @@ static bool launch_gemv_typed(
 
 static bool linear_forward(
     Qwen4Engine* eng, float* out, const WeightTensor& w, const float* x,
-    uint32_t T, uint32_t N, uint32_t K)
+    uint32_t T, uint32_t N, uint32_t K, cudaStream_t stream_override = nullptr)
 {
+    cudaStream_t st = stream_override ? stream_override : eng->stream;
     const float* xin = x;
     if (w.diag_scale) {
         const uint64_t n = (uint64_t)T * K;
-        mul_diag_scale_kernel<<<(n + 255u) / 256u, 256, 0, eng->stream>>>(eng->d_diag_tmp, x, w.diag_scale, T, K);
+        mul_diag_scale_kernel<<<(n + 255u) / 256u, 256, 0, st>>>(eng->d_diag_tmp, x, w.diag_scale, T, K);
         xin = eng->d_diag_tmp;
     }
 
     if (T <= 8u) {
         switch (w.dtype) {
-            case Q4GB10_DTYPE_BF16:    return launch_gemv_typed<Q4GB10_DTYPE_BF16>(eng, out, w, xin, T, N, K, eng->stream);
-            case Q4GB10_DTYPE_FP8_ROW: return launch_gemv_typed<Q4GB10_DTYPE_FP8_ROW>(eng, out, w, xin, T, N, K, eng->stream);
-            case Q4GB10_DTYPE_NVFP4:   return launch_gemv_typed<Q4GB10_DTYPE_NVFP4>(eng, out, w, xin, T, N, K, eng->stream);
+            case Q4GB10_DTYPE_BF16:    return launch_gemv_typed<Q4GB10_DTYPE_BF16>(eng, out, w, xin, T, N, K, st);
+            case Q4GB10_DTYPE_FP8_ROW: return launch_gemv_typed<Q4GB10_DTYPE_FP8_ROW>(eng, out, w, xin, T, N, K, st);
+            case Q4GB10_DTYPE_NVFP4:   return launch_gemv_typed<Q4GB10_DTYPE_NVFP4>(eng, out, w, xin, T, N, K, st);
             default:
                 fprintf(stderr, "linear_forward: unsupported dtype %u\n", w.dtype);
                 return false;
@@ -432,16 +436,47 @@ static bool run_hc_mix(
             eng->d_xn, R_in, hc_w.hc_norm, E, hc, eng->cfg.rms_norm_eps);
         CUDA_CHECK(cudaGetLastError());
     }
-    if (!linear_forward(eng, eng->d_lo, hc_w.down, eng->d_xn, T, rank, hc_dim)) return false;
-    const uint64_t lo_n = (uint64_t)T * rank;
-    hc_lo_act_kernel<<<(lo_n + 255u) / 256u, 256, 0, eng->stream>>>(eng->d_lo, lo_n, hc);
-    CUDA_CHECK(cudaGetLastError());
+
+    const bool want_inject = (compute_inject && hc_w.inject.data != nullptr);
+    const bool can_fuse_down_inj =
+        (T <= 4u) &&
+        (hc_w.down.dtype == Q4GB10_DTYPE_FP8_ROW) &&
+        (!hc_w.down.diag_scale) &&
+        ((hc_dim & 15u) == 0u) &&
+        (!want_inject || (hc_w.inject.dtype == Q4GB10_DTYPE_BF16 && !hc_w.inject.diag_scale));
+
+    if (can_fuse_down_inj) {
+        const uint32_t grid_x = rank + (want_inject ? hc : 0u);
+        const __nv_bfloat16* inj_w = want_inject ? (const __nv_bfloat16*)hc_w.inject.data : nullptr;
+        float* inj_o = want_inject ? eng->d_inj : nullptr;
+        if (T == 1u) {
+            hc_down_act_inject_kernel<1><<<grid_x, 256, 0, eng->stream>>>(
+                eng->d_lo, inj_o, (const uint8_t*)hc_w.down.data, hc_w.down.scales, inj_w,
+                eng->d_xn, 1u, rank, hc, hc_dim);
+        } else if (T == 2u) {
+            hc_down_act_inject_kernel<2><<<grid_x, 256, 0, eng->stream>>>(
+                eng->d_lo, inj_o, (const uint8_t*)hc_w.down.data, hc_w.down.scales, inj_w,
+                eng->d_xn, 2u, rank, hc, hc_dim);
+        } else {
+            hc_down_act_inject_kernel<4><<<grid_x, 256, 0, eng->stream>>>(
+                eng->d_lo, inj_o, (const uint8_t*)hc_w.down.data, hc_w.down.scales, inj_w,
+                eng->d_xn, T, rank, hc, hc_dim);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        if (!linear_forward(eng, eng->d_lo, hc_w.down, eng->d_xn, T, rank, hc_dim)) return false;
+        const uint64_t lo_n = (uint64_t)T * rank;
+        hc_lo_act_kernel<<<(lo_n + 255u) / 256u, 256, 0, eng->stream>>>(eng->d_lo, lo_n, hc);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     if (!linear_forward(eng, eng->d_up, hc_w.up, eng->d_lo, T, hc_dim, rank)) return false;
-    hc_mix_rows_kernel<<<dim3((E + 255u) / 256u, T), 256, 0, eng->stream>>>(
+    const uint32_t mix_n = ((E & 3u) == 0u) ? (E >> 2) : E;
+    hc_mix_rows_kernel<<<dim3((mix_n + 255u) / 256u, T), 256, 0, eng->stream>>>(
         eng->d_mixed, eng->d_up, eng->d_xn, E, hc);
     CUDA_CHECK(cudaGetLastError());
 
-    if (compute_inject && hc_w.inject.data) {
+    if (want_inject && !can_fuse_down_inj) {
         if (!linear_forward(eng, eng->d_inj, hc_w.inject, eng->d_xn, T, hc, hc_dim)) return false;
     }
     return true;
@@ -513,8 +548,27 @@ static bool run_gdn_block(
 
     if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, T, conv_dim, E)) return false;
     if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E)) return false;
-    if (!linear_forward(eng, eng->d_ga,  gdn.in_proj_a,   eng->d_mixed, T, Hv,       E)) return false;
-    if (!linear_forward(eng, eng->d_gb,  gdn.in_proj_b,   eng->d_mixed, T, Hv,       E)) return false;
+    if (T <= 4u &&
+        gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
+        !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
+        if (T == 1u) {
+            gdn_ab_proj_bf16_kernel<1><<<2u * Hv, 128, 0, eng->stream>>>(
+                eng->d_ga, eng->d_gb, (const __nv_bfloat16*)gdn.in_proj_a.data,
+                (const __nv_bfloat16*)gdn.in_proj_b.data, eng->d_mixed, 1u, Hv, E);
+        } else if (T == 2u) {
+            gdn_ab_proj_bf16_kernel<2><<<2u * Hv, 128, 0, eng->stream>>>(
+                eng->d_ga, eng->d_gb, (const __nv_bfloat16*)gdn.in_proj_a.data,
+                (const __nv_bfloat16*)gdn.in_proj_b.data, eng->d_mixed, 2u, Hv, E);
+        } else {
+            gdn_ab_proj_bf16_kernel<4><<<2u * Hv, 128, 0, eng->stream>>>(
+                eng->d_ga, eng->d_gb, (const __nv_bfloat16*)gdn.in_proj_a.data,
+                (const __nv_bfloat16*)gdn.in_proj_b.data, eng->d_mixed, T, Hv, E);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        if (!linear_forward(eng, eng->d_ga,  gdn.in_proj_a,   eng->d_mixed, T, Hv,       E)) return false;
+        if (!linear_forward(eng, eng->d_gb,  gdn.in_proj_b,   eng->d_mixed, T, Hv,       E)) return false;
+    }
 
     float* ch0 = (take_snaps && eng->opts.mtp_depth >= 1u) ? eng->snap_lin_hist[0][il] : nullptr;
     float* ch1 = (take_snaps && eng->opts.mtp_depth >= 2u) ? eng->snap_lin_hist[1][il] : nullptr;
@@ -718,61 +772,168 @@ static bool run_moe_block(
     const uint32_t FF = eng->cfg.moe_ff;
     const uint32_t hc = eng->cfg.hc_count;
 
-    if (!linear_forward(eng, eng->d_router, moe.router, eng->d_mixed, T, NE, E)) return false;
-    if (!linear_forward(eng, eng->d_sh_gate_logit, moe.shared_exp_gate, eng->d_mixed, T, 1u, E)) return false;
-
-    moe_router_topk_kernel<<<T, 256, 0, eng->stream>>>(
-        eng->d_selected, eng->d_weights, eng->d_router, NE, NS);
-    CUDA_CHECK(cudaGetLastError());
-
     if (T <= 4u) {
-        /* Fused decode MoE path (zero intermediate part buffer!) */
+        const bool use_aux = (eng->aux_stream != nullptr && eng->ev_moe_fork != nullptr &&
+                              eng->ev_moe_join != nullptr && !moe.shared_exp_gate.diag_scale &&
+                              !moe.router.diag_scale && E < 4096u);
+        cudaStream_t sh_stream = use_aux ? eng->aux_stream : eng->stream;
+
+        if (use_aux) {
+            CUDA_CHECK(cudaEventRecord(eng->ev_moe_fork, eng->stream));
+            CUDA_CHECK(cudaStreamWaitEvent(eng->aux_stream, eng->ev_moe_fork, 0));
+        }
+
+        /* Overlap shared expert gate + gate/up/SwiGLU on aux_stream while router + routed gate/up run on main stream */
+        if (!linear_forward(eng, eng->d_sh_gate_logit, moe.shared_exp_gate, eng->d_mixed, T, 1u, E, sh_stream)) return false;
+
+        const uint32_t sh_Ep = (moe.shared_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_gate.stored_dims[1] > 0)
+                               ? (uint32_t)moe.shared_gate.stored_dims[1] : E;
+        const dim3 sgrid((FF + 3u) / 4u, 1u, 1u);
+        if (moe.shared_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_up.dtype == Q4GB10_DTYPE_NVFP4 && (E & 31u) == 0u) {
+            if (T == 1u) {
+                moe_shared_gate_up_swiglu_nvfp4_kernel<1><<<sgrid, 128, 0, sh_stream>>>(
+                    eng->d_sh_mid, eng->d_mixed,
+                    (const uint8_t*)moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales,
+                    (const uint8_t*)moe.shared_up.data,   moe.shared_up.block_scales,   moe.shared_up.scales,
+                    1u, FF, E, sh_Ep);
+            } else if (T == 2u) {
+                moe_shared_gate_up_swiglu_nvfp4_kernel<2><<<sgrid, 128, 0, sh_stream>>>(
+                    eng->d_sh_mid, eng->d_mixed,
+                    (const uint8_t*)moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales,
+                    (const uint8_t*)moe.shared_up.data,   moe.shared_up.block_scales,   moe.shared_up.scales,
+                    2u, FF, E, sh_Ep);
+            } else {
+                moe_shared_gate_up_swiglu_nvfp4_kernel<4><<<sgrid, 128, 0, sh_stream>>>(
+                    eng->d_sh_mid, eng->d_mixed,
+                    (const uint8_t*)moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales,
+                    (const uint8_t*)moe.shared_up.data,   moe.shared_up.block_scales,   moe.shared_up.scales,
+                    T, FF, E, sh_Ep);
+            }
+        } else {
+#define DISPATCH_SH_GU(DT) \
+            if (T == 1u) moe_shared_gate_up_swiglu_kernel<DT, 1><<<sgrid, 128, 0, sh_stream>>>( \
+                eng->d_sh_mid, eng->d_mixed, moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales, \
+                moe.shared_up.data, moe.shared_up.block_scales, moe.shared_up.scales, 1u, FF, E, sh_Ep); \
+            else moe_shared_gate_up_swiglu_kernel<DT, 4><<<sgrid, 128, 0, sh_stream>>>( \
+                eng->d_sh_mid, eng->d_mixed, moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales, \
+                moe.shared_up.data, moe.shared_up.block_scales, moe.shared_up.scales, T, FF, E, sh_Ep)
+
+            switch (moe.shared_gate.dtype) {
+                case Q4GB10_DTYPE_BF16:    DISPATCH_SH_GU(Q4GB10_DTYPE_BF16);    break;
+                case Q4GB10_DTYPE_FP8_ROW: DISPATCH_SH_GU(Q4GB10_DTYPE_FP8_ROW); break;
+                case Q4GB10_DTYPE_NVFP4:   DISPATCH_SH_GU(Q4GB10_DTYPE_NVFP4);   break;
+                default: return false;
+            }
+#undef DISPATCH_SH_GU
+        }
+        CUDA_CHECK(cudaGetLastError());
+        if (use_aux) {
+            CUDA_CHECK(cudaEventRecord(eng->ev_moe_join, eng->aux_stream));
+        }
+
+        /* Main stream: router -> 1-warp top-K -> routed gate+up+SwiGLU */
+        if (!linear_forward(eng, eng->d_router, moe.router, eng->d_mixed, T, NE, E)) return false;
+
+        if (NE <= 256u && NS <= 8u) {
+            moe_router_topk_warp_kernel<<<T, 32, 0, eng->stream>>>(
+                eng->d_selected, eng->d_weights, eng->d_router, NE, NS);
+        } else {
+            moe_router_topk_kernel<<<T, 256, 0, eng->stream>>>(
+                eng->d_selected, eng->d_weights, eng->d_router, NE, NS);
+        }
+        CUDA_CHECK(cudaGetLastError());
+
         const uint32_t Ep = (moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.exp_gate.stored_dims[2] > 0)
                             ? (uint32_t)moe.exp_gate.stored_dims[2] : E;
         const uint64_t g_eds = expert_data_stride_bytes(moe.exp_gate);
         const uint64_t g_ess = expert_scale_stride_elems(moe.exp_gate);
-        const dim3 ggrid((FF + 3u) / 4u, NS, T);
 
+        if (moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.exp_up.dtype == Q4GB10_DTYPE_NVFP4 && (E & 31u) == 0u) {
+            if (T == 1u) {
+                moe_gate_up_swiglu_nvfp4_t1_kernel<<<dim3((FF + 3u) / 4u, NS, 1u), 128, 0, eng->stream>>>(
+                    eng->d_mid, eng->d_mixed, eng->d_selected,
+                    (const uint8_t*)moe.exp_gate.data, moe.exp_gate.block_scales, moe.exp_gate.scales,
+                    (const uint8_t*)moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales,
+                    NS, FF, E, Ep, g_eds, g_ess);
+            } else if (T * NS <= 32u) {
+                if (T == 2u) {
+                    moe_gate_up_swiglu_nvfp4_dedup_kernel<2><<<dim3((FF + 3u) / 4u, T * NS, 1u), 128, 0, eng->stream>>>(
+                        eng->d_mid, eng->d_mixed, eng->d_selected,
+                        (const uint8_t*)moe.exp_gate.data, moe.exp_gate.block_scales, moe.exp_gate.scales,
+                        (const uint8_t*)moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales,
+                        2u, NS, FF, E, Ep, g_eds, g_ess);
+                } else {
+                    moe_gate_up_swiglu_nvfp4_dedup_kernel<4><<<dim3((FF + 3u) / 4u, T * NS, 1u), 128, 0, eng->stream>>>(
+                        eng->d_mid, eng->d_mixed, eng->d_selected,
+                        (const uint8_t*)moe.exp_gate.data, moe.exp_gate.block_scales, moe.exp_gate.scales,
+                        (const uint8_t*)moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales,
+                        T, NS, FF, E, Ep, g_eds, g_ess);
+                }
+            } else {
+                moe_gate_up_swiglu_kernel<Q4GB10_DTYPE_NVFP4><<<dim3((FF + 3u) / 4u, NS, T), 128, 0, eng->stream>>>(
+                    eng->d_mid, eng->d_mixed, eng->d_selected,
+                    moe.exp_gate.data, moe.exp_gate.block_scales, moe.exp_gate.scales,
+                    moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales,
+                    NS, FF, E, Ep, g_eds, g_ess);
+            }
+        } else {
+            const dim3 ggrid((FF + 3u) / 4u, NS, T);
 #define DISPATCH_GATE_UP(DT) \
-        moe_gate_up_swiglu_kernel<DT><<<ggrid, 128, 0, eng->stream>>>( \
-            eng->d_mid, eng->d_mixed, eng->d_selected, \
-            moe.exp_gate.data, moe.exp_gate.block_scales, moe.exp_gate.scales, \
-            moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales, \
-            NS, FF, E, Ep, g_eds, g_ess)
+            moe_gate_up_swiglu_kernel<DT><<<ggrid, 128, 0, eng->stream>>>( \
+                eng->d_mid, eng->d_mixed, eng->d_selected, \
+                moe.exp_gate.data, moe.exp_gate.block_scales, moe.exp_gate.scales, \
+                moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales, \
+                NS, FF, E, Ep, g_eds, g_ess)
 
-        switch (moe.exp_gate.dtype) {
-            case Q4GB10_DTYPE_BF16:    DISPATCH_GATE_UP(Q4GB10_DTYPE_BF16);    break;
-            case Q4GB10_DTYPE_FP8_ROW: DISPATCH_GATE_UP(Q4GB10_DTYPE_FP8_ROW); break;
-            case Q4GB10_DTYPE_NVFP4:   DISPATCH_GATE_UP(Q4GB10_DTYPE_NVFP4);   break;
-            default: return false;
-        }
+            switch (moe.exp_gate.dtype) {
+                case Q4GB10_DTYPE_BF16:    DISPATCH_GATE_UP(Q4GB10_DTYPE_BF16);    break;
+                case Q4GB10_DTYPE_FP8_ROW: DISPATCH_GATE_UP(Q4GB10_DTYPE_FP8_ROW); break;
+                case Q4GB10_DTYPE_NVFP4:   DISPATCH_GATE_UP(Q4GB10_DTYPE_NVFP4);   break;
+                default: return false;
+            }
 #undef DISPATCH_GATE_UP
-        CUDA_CHECK(cudaGetLastError());
-
-        /* Shared expert fused gate+up+SwiGLU */
-        const uint32_t sh_Ep = (moe.shared_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_gate.stored_dims[1] > 0)
-                               ? (uint32_t)moe.shared_gate.stored_dims[1] : E;
-        const dim3 sgrid((FF + 3u) / 4u, 1u, 1u);
-#define DISPATCH_SH_GU(DT) \
-        if (T == 1u) moe_shared_gate_up_swiglu_kernel<DT, 1><<<sgrid, 128, 0, eng->stream>>>( \
-            eng->d_sh_mid, eng->d_mixed, moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales, \
-            moe.shared_up.data, moe.shared_up.block_scales, moe.shared_up.scales, 1u, FF, E, sh_Ep); \
-        else moe_shared_gate_up_swiglu_kernel<DT, 4><<<sgrid, 128, 0, eng->stream>>>( \
-            eng->d_sh_mid, eng->d_mixed, moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales, \
-            moe.shared_up.data, moe.shared_up.block_scales, moe.shared_up.scales, T, FF, E, sh_Ep)
-
-        switch (moe.shared_gate.dtype) {
-            case Q4GB10_DTYPE_BF16:    DISPATCH_SH_GU(Q4GB10_DTYPE_BF16);    break;
-            case Q4GB10_DTYPE_FP8_ROW: DISPATCH_SH_GU(Q4GB10_DTYPE_FP8_ROW); break;
-            case Q4GB10_DTYPE_NVFP4:   DISPATCH_SH_GU(Q4GB10_DTYPE_NVFP4);   break;
-            default: return false;
         }
-#undef DISPATCH_SH_GU
         CUDA_CHECK(cudaGetLastError());
+
+        if (use_aux) {
+            CUDA_CHECK(cudaStreamWaitEvent(eng->stream, eng->ev_moe_join, 0));
+        }
 
         /* Fused routed down + weighted reduce + shared down + HC stream inject */
         const uint32_t ed = moe.exp_down.dtype;
         const uint32_t sd = moe.shared_down.dtype;
+        if (ed == Q4GB10_DTYPE_NVFP4 && sd == Q4GB10_DTYPE_NVFP4 && FF == 512u && NS >= 1u) {
+            const uint32_t FFp = (moe.exp_down.stored_dims[2] > 0) ? (uint32_t)moe.exp_down.stored_dims[2] : FF;
+            const uint32_t sh_FFp = (moe.shared_down.stored_dims[1] > 0) ? (uint32_t)moe.shared_down.stored_dims[1] : FF;
+            const uint64_t eds = expert_data_stride_bytes(moe.exp_down);
+            const uint64_t ess = expert_scale_stride_elems(moe.exp_down);
+            if (T == 1u) {
+                moe_down_reduce_hc_nvfp4_t1_kernel<<<(E + 7u) / 8u, 128, 0, eng->stream>>>(
+                    R_buf, eng->d_mid, eng->d_sh_mid, eng->d_selected, eng->d_weights,
+                    eng->d_sh_gate_logit, eng->d_inj,
+                    (const uint8_t*)moe.exp_down.data, moe.exp_down.block_scales, moe.exp_down.scales,
+                    (const uint8_t*)moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
+                    NS, E, FF, FFp, sh_FFp, hc, eds, ess);
+                return cudaGetLastError() == cudaSuccess;
+            } else if (T * NS <= 32u) {
+                if (T == 2u) {
+                    moe_down_reduce_hc_nvfp4_dedup_kernel<2><<<(E + 7u) / 8u, 128, 0, eng->stream>>>(
+                        R_buf, eng->d_mid, eng->d_sh_mid, eng->d_selected, eng->d_weights,
+                        eng->d_sh_gate_logit, eng->d_inj,
+                        (const uint8_t*)moe.exp_down.data, moe.exp_down.block_scales, moe.exp_down.scales,
+                        (const uint8_t*)moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
+                        2u, NS, E, FF, FFp, sh_FFp, hc, eds, ess);
+                } else {
+                    moe_down_reduce_hc_nvfp4_dedup_kernel<4><<<(E + 7u) / 8u, 128, 0, eng->stream>>>(
+                        R_buf, eng->d_mid, eng->d_sh_mid, eng->d_selected, eng->d_weights,
+                        eng->d_sh_gate_logit, eng->d_inj,
+                        (const uint8_t*)moe.exp_down.data, moe.exp_down.block_scales, moe.exp_down.scales,
+                        (const uint8_t*)moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
+                        T, NS, E, FF, FFp, sh_FFp, hc, eds, ess);
+                }
+                return cudaGetLastError() == cudaSuccess;
+            }
+        }
         if (ed == Q4GB10_DTYPE_NVFP4 && sd == Q4GB10_DTYPE_NVFP4)      return launch_moe_down_fused<Q4GB10_DTYPE_NVFP4,   Q4GB10_DTYPE_NVFP4>(eng, R_buf, moe, T);
         if (ed == Q4GB10_DTYPE_NVFP4 && sd == Q4GB10_DTYPE_FP8_ROW)    return launch_moe_down_fused<Q4GB10_DTYPE_NVFP4,   Q4GB10_DTYPE_FP8_ROW>(eng, R_buf, moe, T);
         if (ed == Q4GB10_DTYPE_NVFP4 && sd == Q4GB10_DTYPE_BF16)       return launch_moe_down_fused<Q4GB10_DTYPE_NVFP4,   Q4GB10_DTYPE_BF16>(eng, R_buf, moe, T);
@@ -784,6 +945,18 @@ static bool run_moe_block(
         if (ed == Q4GB10_DTYPE_BF16 && sd == Q4GB10_DTYPE_NVFP4)       return launch_moe_down_fused<Q4GB10_DTYPE_BF16,    Q4GB10_DTYPE_NVFP4>(eng, R_buf, moe, T);
         return false;
     }
+
+    if (!linear_forward(eng, eng->d_router, moe.router, eng->d_mixed, T, NE, E)) return false;
+    if (!linear_forward(eng, eng->d_sh_gate_logit, moe.shared_exp_gate, eng->d_mixed, T, 1u, E)) return false;
+
+    if (NE <= 256u && NS <= 8u) {
+        moe_router_topk_warp_kernel<<<T, 32, 0, eng->stream>>>(
+            eng->d_selected, eng->d_weights, eng->d_router, NE, NS);
+    } else {
+        moe_router_topk_kernel<<<T, 256, 0, eng->stream>>>(
+            eng->d_selected, eng->d_weights, eng->d_router, NE, NS);
+    }
+    CUDA_CHECK(cudaGetLastError());
 
     /* Prefill MoE (T > 4): grouped experts + cuBLAS shared expert + reduce+HC */
     moe_build_lists_kernel<<<1, 256, 0, eng->stream>>>(
@@ -1118,6 +1291,9 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     const Qwen4Config& c = eng->cfg;
     cudaDeviceSetLimit(cudaLimitStackSize, 0);
     CUDA_CHECK(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&eng->aux_stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaEventCreateWithFlags(&eng->ev_moe_fork, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&eng->ev_moe_join, cudaEventDisableTiming));
     CUBLAS_CHECK(cublasCreate(&eng->cublas));
     CUBLAS_CHECK(cublasSetStream(eng->cublas, eng->stream));
 
@@ -1286,9 +1462,13 @@ void qwen4_engine_reset(Qwen4Engine* eng) {
 void qwen4_engine_free(Qwen4Engine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
+    if (eng->aux_stream) cudaStreamSynchronize(eng->aux_stream);
     if (eng->decode_graph_exec) cudaGraphExecDestroy(eng->decode_graph_exec);
     if (eng->decode_graph) cudaGraphDestroy(eng->decode_graph);
     if (eng->cublas) cublasDestroy(eng->cublas);
+    if (eng->ev_moe_fork) cudaEventDestroy(eng->ev_moe_fork);
+    if (eng->ev_moe_join) cudaEventDestroy(eng->ev_moe_join);
+    if (eng->aux_stream) cudaStreamDestroy(eng->aux_stream);
     if (eng->stream) cudaStreamDestroy(eng->stream);
     for (void* p : eng->owned_dev_ptrs) cudaFree(p);
     for (void* p : eng->owned_host_ptrs) cudaFreeHost(p);
