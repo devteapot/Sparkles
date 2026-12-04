@@ -1005,11 +1005,19 @@ static bool run_ple_block(
         int32_t* s0 = (take_snaps && eng->opts.mtp_depth >= 1u) ? eng->snap_ple_prev[0] : nullptr;
         int32_t* s1 = (take_snaps && eng->opts.mtp_depth >= 2u) ? eng->snap_ple_prev[1] : nullptr;
         int32_t* s2 = (take_snaps && eng->opts.mtp_depth >= 3u) ? eng->snap_ple_prev[2] : nullptr;
-        ple_hash_batch_kernel<<<1, 1, 0, eng->stream>>>(
-            eng->d_ple_row_ids, ple_prev, d_tokens,
-            eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
-            T, eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram, eng->cfg.ple_eos_id,
-            s0, s1, s2);
+        if (T > 16u && !s0 && !s1 && !s2) {
+            ple_hash_batch_parallel_kernel<<<(T + 255u) / 256u, 256, 0, eng->stream>>>(
+                eng->d_ple_row_ids, ple_prev, d_tokens,
+                eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
+                T, eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram, eng->cfg.ple_eos_id);
+            ple_update_prev_kernel<<<1, 1, 0, eng->stream>>>(ple_prev, d_tokens, T, eng->cfg.ple_ngram_size);
+        } else {
+            ple_hash_batch_kernel<<<1, 1, 0, eng->stream>>>(
+                eng->d_ple_row_ids, ple_prev, d_tokens,
+                eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
+                T, eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram, eng->cfg.ple_eos_id,
+                s0, s1, s2);
+        }
         CUDA_CHECK(cudaGetLastError());
         if (eng->ple.ple_is_fp8) {
             ple_gather_batch_kernel<true><<<T, 256, 0, eng->stream>>>(
