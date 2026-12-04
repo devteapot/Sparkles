@@ -33,8 +33,10 @@
 #include <random>
 #include <thread>
 #include <atomic>
+#include <mutex>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <errno.h>
 
 using namespace qwen4;
@@ -3384,6 +3386,103 @@ static bool pread_exact(int fd, void* buf, size_t nbytes, uint64_t off) {
     return true;
 }
 
+static bool pwrite_exact(int fd, const void* buf, size_t nbytes, uint64_t off) {
+    const uint8_t* p = (const uint8_t*)buf;
+    size_t done = 0;
+    while (done < nbytes) {
+        ssize_t w = pwrite(fd, p + done, nbytes - done, (off_t)(off + done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        done += (size_t)w;
+    }
+    return true;
+}
+
+/*
+ * Conditional POSIX_FADV_DONTNEED guard for GB10 unified memory:
+ * Checks /proc/meminfo every ~512 MiB loaded.
+ * - When MemAvailable >= 24 GiB AND MemFree >= 4 GiB (and !force_evict):
+ *   SKIP DONTNEED so .q4gb10 + qwen4_ple_fp8.bin stay hot in Linux page cache.
+ * - When MemAvailable < 24 GiB OR MemFree < 4 GiB (or force_evict):
+ *   emit POSIX_FADV_DONTNEED to prevent GB10 MemFree freeze.
+ */
+struct PageCacheGuard {
+    static constexpr uint64_t MIN_MEM_AVAILABLE_BYTES = 24ull << 30;
+    static constexpr uint64_t MIN_MEM_FREE_BYTES      =  4ull << 30;
+    static constexpr uint64_t CHECK_INTERVAL_BYTES    = 512ull << 20;
+
+    bool force_evict = false;
+    std::atomic<uint64_t> bytes_since_check{0};
+    std::atomic<bool> evict_now{false};
+    std::mutex check_mu;
+
+    explicit PageCacheGuard(bool force) : force_evict(force), evict_now(force) {
+        if (!force_evict) refresh();
+    }
+
+    static bool read_proc_meminfo(uint64_t& mem_available_bytes, uint64_t& mem_free_bytes) {
+        FILE* f = fopen("/proc/meminfo", "r");
+        if (!f) return false;
+        bool got_avail = false, got_free = false;
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (!got_free && sscanf(line, "MemFree: %llu kB", &kb) == 1) {
+                mem_free_bytes = (uint64_t)kb * 1024ull;
+                got_free = true;
+            } else if (!got_avail && sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                mem_available_bytes = (uint64_t)kb * 1024ull;
+                got_avail = true;
+            }
+            if (got_free && got_avail) break;
+        }
+        fclose(f);
+        return got_free && got_avail;
+    }
+
+    bool refresh() {
+        if (force_evict) {
+            evict_now.store(true, std::memory_order_relaxed);
+            return true;
+        }
+        uint64_t avail = 0, mfree = 0;
+        bool should_evict = true;
+        if (read_proc_meminfo(avail, mfree)) {
+            should_evict = (avail < MIN_MEM_AVAILABLE_BYTES) || (mfree < MIN_MEM_FREE_BYTES);
+        }
+        evict_now.store(should_evict, std::memory_order_relaxed);
+        return should_evict;
+    }
+
+    bool should_evict_after_read(uint64_t nbytes) {
+        if (force_evict) return true;
+        const uint64_t acc = bytes_since_check.fetch_add(nbytes, std::memory_order_relaxed) + nbytes;
+        if (acc >= CHECK_INTERVAL_BYTES) {
+            std::lock_guard<std::mutex> lk(check_mu);
+            if (bytes_since_check.load(std::memory_order_relaxed) >= CHECK_INTERVAL_BYTES) {
+                bytes_since_check.store(0, std::memory_order_relaxed);
+                return refresh();
+            }
+        }
+        return evict_now.load(std::memory_order_relaxed);
+    }
+
+    void maybe_evict_range(int fd, uint64_t off, uint64_t len) {
+        if (should_evict_after_read(len)) {
+            posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+        }
+    }
+
+    void maybe_evict_file(int fd) {
+        if (force_evict || refresh()) {
+            posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+};
+
 static void enqueue_copy_chunks(std::vector<AsyncCopyJob>& jobs,
                                 int fd, uint64_t file_off, uint64_t nbytes,
                                 void* dst_dev, void* dst_host,
@@ -3425,7 +3524,7 @@ static void enqueue_ple_fp8_chunks(std::vector<AsyncCopyJob>& jobs,
     }
 }
 
-static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
+static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs, PageCacheGuard& cache_guard) {
     if (jobs.empty()) return true;
 
     /* Sort by (fd, file_off) for sequential NVMe access */
@@ -3513,7 +3612,7 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
                     failed.store(true, std::memory_order_relaxed);
                     break;
                 }
-                posix_fadvise(j.fd, (off_t)j.file_off, (off_t)j.nbytes, POSIX_FADV_DONTNEED);
+                cache_guard.maybe_evict_range(j.fd, j.file_off, j.nbytes);
             } else if (j.dst_dev != nullptr || j.dst_ple_fp8 != nullptr) {
                 if (in_flight[parity]) {
                     if (cudaEventSynchronize(events[2 * w + parity]) != cudaSuccess) {
@@ -3527,7 +3626,7 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
                     failed.store(true, std::memory_order_relaxed);
                     break;
                 }
-                posix_fadvise(j.fd, (off_t)j.file_off, (off_t)j.nbytes, POSIX_FADV_DONTNEED);
+                cache_guard.maybe_evict_range(j.fd, j.file_off, j.nbytes);
                 if (j.dst_ple_fp8 != nullptr) {
                     uint8_t* d_tmp = dev_ple_scratch + (2 * w + parity) * slab_bytes;
                     if (cudaMemcpyAsync(d_tmp, slab, (size_t)j.nbytes,
@@ -3586,9 +3685,28 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
     return !failed.load(std::memory_order_relaxed);
 }
 
-static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
+struct ExternalPleShardInfo {
+    uint32_t    shard_id;
+    std::string filename;
+    std::string tensor_name;
+    uint64_t    file_data_off;
+    uint64_t    nbytes;
+    uint64_t    rows;
+    uint64_t    dst_byte_off;
+};
+
+static bool discover_external_ple_shards(const char* ple_dir,
+                                         int32_t ple_layer_id,
+                                         uint32_t row_dim,
+                                         std::vector<ExternalPleShardInfo>& shards,
+                                         uint64_t& total_rows,
+                                         uint64_t& total_bytes)
+{
+    shards.clear();
+    total_rows = 0;
+    total_bytes = 0;
     if (!ple_dir || !ple_dir[0]) {
-        fprintf(stderr, "qwen4_engine: model requires external PLE (--ple-dir <hf_dir>)\n");
+        fprintf(stderr, "qwen4_engine: model requires external PLE (--ple-dir <hf_dir> or --ple-fp8-file <path>)\n");
         return false;
     }
     std::string idx_path = std::string(ple_dir) + "/model.safetensors.index.json";
@@ -3605,23 +3723,9 @@ static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
         return false;
     }
 
-    struct ShardInfo {
-        uint32_t    shard_id;
-        std::string filename;
-        std::string tensor_name;
-        uint64_t    file_data_off;
-        uint64_t    nbytes;
-        uint64_t    rows;
-        uint64_t    dst_byte_off;
-    };
-
-    std::vector<ShardInfo> shards;
     std::unordered_map<std::string, std::pair<uint64_t, std::string>> hdr_cache;
-
-    uint64_t total_bytes = 0;
-    uint64_t total_rows = 0;
     for (uint32_t i = 0; ; ++i) {
-        std::string tname = "model.language_model.layers." + std::to_string(eng->cfg.ple_layer_id) +
+        std::string tname = "model.language_model.layers." + std::to_string(ple_layer_id) +
                             ".ple.ple_embedding.ngram_embedding.shard_" + std::to_string(i) + ".weight";
         auto it = weight_map.find(tname);
         if (it == weight_map.end()) break;
@@ -3653,13 +3757,13 @@ static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
             fprintf(stderr, "qwen4_engine: missing %s in %s\n", tname.c_str(), fname.c_str());
             return false;
         }
-        ShardInfo si{};
+        ExternalPleShardInfo si{};
         si.shard_id = i;
         si.filename = fname;
         si.tensor_name = tname;
         si.file_data_off = hc_entry.first + o0;
         si.nbytes = o1 - o0;
-        si.rows = shape.empty() ? (si.nbytes / (eng->cfg.ple_row_dim * 2ull)) : shape[0];
+        si.rows = shape.empty() ? (si.nbytes / (row_dim * 2ull)) : shape[0];
         si.dst_byte_off = total_bytes;
         total_bytes += si.nbytes;
         total_rows += si.rows;
@@ -3670,13 +3774,22 @@ static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
         fprintf(stderr, "qwen4_engine: found 0 PLE shards in %s\n", ple_dir);
         return false;
     }
+    return true;
+}
+
+static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir, PageCacheGuard& cache_guard) {
+    std::vector<ExternalPleShardInfo> shards;
+    uint64_t total_rows = 0, total_bytes = 0;
+    const uint32_t row_dim = eng->cfg.ple_row_dim;
+    if (!discover_external_ple_shards(ple_dir, eng->cfg.ple_layer_id, row_dim, shards, total_rows, total_bytes)) {
+        return false;
+    }
 
     eng->ple.ngram_total_rows = total_rows;
     eng->cfg.ple_total_rows = total_rows;
     eng->cfg.ple_num_shards = (uint32_t)shards.size();
     eng->ple.ple_is_fp8 = eng->opts.ple_fp8;
 
-    const uint32_t row_dim = eng->cfg.ple_row_dim;
     if (eng->opts.ple_fp8) {
         const uint64_t fp8_bytes = total_rows * (uint64_t)row_dim;
         const uint64_t scale_bytes = total_rows * sizeof(__half);
@@ -3713,6 +3826,9 @@ static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
                 ok = false;
                 break;
             }
+            if (eng->opts.evict_pagecache) {
+                posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            }
             posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
             file_fds[si.filename] = fd;
         } else {
@@ -3731,13 +3847,323 @@ static bool load_external_ple_shards(Qwen4Engine* eng, const char* ple_dir) {
     }
 
     if (ok) {
-        ok = execute_async_copy_jobs(jobs);
+        ok = execute_async_copy_jobs(jobs, cache_guard);
     }
     for (const auto& kv : file_fds) {
-        posix_fadvise(kv.second, 0, 0, POSIX_FADV_DONTNEED);
+        cache_guard.maybe_evict_file(kv.second);
         close(kv.second);
     }
     return ok;
+}
+
+static bool open_and_queue_prebaked_ple_fp8(Qwen4Engine* eng,
+                                            const char* ple_fp8_path,
+                                            std::vector<AsyncCopyJob>& copy_jobs,
+                                            int& out_ple_fd)
+{
+    out_ple_fd = -1;
+    int pfd = open(ple_fp8_path, O_RDONLY);
+    if (pfd < 0) {
+        fprintf(stderr, "qwen4_engine: cannot open pre-baked PLE FP8 file %s\n", ple_fp8_path);
+        return false;
+    }
+    posix_fadvise(pfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+
+    ple_fp8_header_t phdr{};
+    if (!pread_exact(pfd, &phdr, sizeof(phdr), 0)) {
+        fprintf(stderr, "qwen4_engine: truncated PLEFP8 header in %s\n", ple_fp8_path);
+        close(pfd);
+        return false;
+    }
+    const uint32_t expect_hcrc = q4gb10_crc32(&phdr, offsetof(ple_fp8_header_t, header_crc32));
+    if (memcmp(phdr.magic, PLEFP8_MAGIC, 8) != 0 ||
+        phdr.version != PLEFP8_VERSION ||
+        phdr.header_size != PLEFP8_HEADER_SIZE ||
+        phdr.data_dtype != PLEFP8_DATA_FP8_E4M3 ||
+        phdr.scale_dtype != PLEFP8_SCALE_FP16 ||
+        phdr.header_crc32 != expect_hcrc) {
+        fprintf(stderr, "qwen4_engine: invalid PLEFP8 header/CRC in %s\n", ple_fp8_path);
+        close(pfd);
+        return false;
+    }
+    if (phdr.row_dim != eng->cfg.ple_row_dim ||
+        phdr.data_length != phdr.total_rows * (uint64_t)phdr.row_dim ||
+        phdr.scales_length != phdr.total_rows * sizeof(__half)) {
+        fprintf(stderr, "qwen4_engine: PLEFP8 dimensions mismatch in %s (row_dim=%u vs %u)\n",
+                ple_fp8_path, phdr.row_dim, eng->cfg.ple_row_dim);
+        close(pfd);
+        return false;
+    }
+    struct stat st{};
+    if (fstat(pfd, &st) != 0 || (uint64_t)st.st_size != phdr.file_size) {
+        fprintf(stderr, "qwen4_engine: PLEFP8 file size mismatch in %s (got %lld, expected %llu)\n",
+                ple_fp8_path, (long long)st.st_size, (unsigned long long)phdr.file_size);
+        close(pfd);
+        return false;
+    }
+
+    eng->ple.ngram_total_rows = phdr.total_rows;
+    eng->cfg.ple_total_rows   = phdr.total_rows;
+    eng->cfg.ple_num_shards   = phdr.num_shards;
+    eng->ple.ple_is_fp8       = true;
+
+    if (!dev_alloc(eng, (uint8_t**)&eng->ple.ngram_table, phdr.data_length, false) ||
+        !dev_alloc(eng, (uint8_t**)&eng->ple.ngram_row_scales, phdr.scales_length, false)) {
+        close(pfd);
+        return false;
+    }
+
+    enqueue_copy_chunks(copy_jobs, pfd, phdr.data_offset, phdr.data_length, eng->ple.ngram_table, nullptr);
+    enqueue_copy_chunks(copy_jobs, pfd, phdr.scales_offset, phdr.scales_length, eng->ple.ngram_row_scales, nullptr);
+    out_ple_fd = pfd;
+    return true;
+}
+
+bool qwen4_convert_ple_to_fp8_file(const char* ple_dir,
+                                   const char* out_path,
+                                   int32_t ple_layer_id,
+                                   uint32_t row_dim)
+{
+    const double t0 = now_sec();
+    std::vector<ExternalPleShardInfo> shards;
+    uint64_t total_rows = 0, total_bytes = 0;
+    if (!discover_external_ple_shards(ple_dir, ple_layer_id, row_dim, shards, total_rows, total_bytes)) {
+        return false;
+    }
+
+    const uint64_t data_offset   = PLEFP8_ALIGN;
+    const uint64_t data_length   = total_rows * (uint64_t)row_dim;
+    const uint64_t scales_offset = q4gb10_align_up(data_offset + data_length, PLEFP8_ALIGN);
+    const uint64_t scales_length = total_rows * sizeof(__half);
+    const uint64_t file_size     = scales_offset + scales_length;
+
+    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out_fd < 0) {
+        fprintf(stderr, "qwen4_convert_ple_to_fp8_file: cannot create %s (errno=%d)\n", out_path, errno);
+        return false;
+    }
+    if (ftruncate(out_fd, (off_t)file_size) != 0) {
+        fprintf(stderr, "qwen4_convert_ple_to_fp8_file: ftruncate(%llu) failed (errno=%d)\n",
+                (unsigned long long)file_size, errno);
+        close(out_fd);
+        return false;
+    }
+
+    std::unordered_map<std::string, int> file_fds;
+    struct ConvertJob {
+        int      fd;
+        uint64_t file_off;
+        uint64_t row_off;
+        uint64_t n_rows;
+    };
+    std::vector<ConvertJob> jobs;
+    jobs.reserve(shards.size() * 80);
+
+    const uint64_t row_bytes_bf16 = (uint64_t)row_dim * 2ull;
+    const uint64_t rows_per_chunk = std::max<uint64_t>(1ull, (4ull << 20) / row_bytes_bf16);
+
+    bool ok = true;
+    uint64_t row_cursor = 0;
+    for (const auto& si : shards) {
+        auto it = file_fds.find(si.filename);
+        int fd = -1;
+        if (it == file_fds.end()) {
+            std::string fpath = std::string(ple_dir) + "/" + si.filename;
+            fd = open(fpath.c_str(), O_RDONLY);
+            if (fd < 0) {
+                fprintf(stderr, "qwen4_convert_ple_to_fp8_file: cannot open %s\n", fpath.c_str());
+                ok = false;
+                break;
+            }
+            posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+            file_fds[si.filename] = fd;
+        } else {
+            fd = it->second;
+        }
+        uint64_t r = 0;
+        while (r < si.rows) {
+            const uint64_t nr = std::min<uint64_t>(si.rows - r, rows_per_chunk);
+            jobs.push_back(ConvertJob{fd, si.file_data_off + r * row_bytes_bf16, row_cursor + r, nr});
+            r += nr;
+        }
+        row_cursor += si.rows;
+    }
+
+    auto close_all = [&]() {
+        for (const auto& kv : file_fds) {
+            posix_fadvise(kv.second, 0, 0, POSIX_FADV_DONTNEED);
+            close(kv.second);
+        }
+        if (out_fd >= 0) close(out_fd);
+    };
+
+    if (!ok) {
+        close_all();
+        return false;
+    }
+
+    std::vector<__half> host_scales(total_rows);
+    const size_t sample_fp8_bytes = (size_t)std::min<uint64_t>(data_length, 1ull << 20);
+    std::vector<uint8_t> sample_fp8(sample_fp8_bytes, 0);
+
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) {
+        close_all();
+        return false;
+    }
+
+    constexpr size_t N_WORKERS = 8;
+    const size_t n_workers = std::min<size_t>(N_WORKERS, jobs.size());
+    const size_t bf16_slab_bytes  = (size_t)q4gb10_align_up(rows_per_chunk * row_bytes_bf16, 4096ull);
+    const size_t fp8_slab_bytes   = (size_t)q4gb10_align_up(rows_per_chunk * (uint64_t)row_dim, 4096ull);
+    const size_t scale_slab_bytes = (size_t)q4gb10_align_up(rows_per_chunk * sizeof(__half), 4096ull);
+
+    uint8_t *h_bf16_pool = nullptr, *h_fp8_pool = nullptr, *h_sc_pool = nullptr;
+    uint8_t *d_bf16_pool = nullptr, *d_fp8_pool = nullptr, *d_sc_pool = nullptr;
+    std::vector<cudaStream_t> streams(n_workers, nullptr);
+
+    auto free_gpu = [&]() {
+        for (auto& s : streams) if (s) cudaStreamDestroy(s);
+        if (d_sc_pool) cudaFree(d_sc_pool);
+        if (d_fp8_pool) cudaFree(d_fp8_pool);
+        if (d_bf16_pool) cudaFree(d_bf16_pool);
+        if (h_sc_pool) cudaFreeHost(h_sc_pool);
+        if (h_fp8_pool) cudaFreeHost(h_fp8_pool);
+        if (h_bf16_pool) cudaFreeHost(h_bf16_pool);
+    };
+
+    if (cudaHostAlloc(&h_bf16_pool, n_workers * bf16_slab_bytes, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_fp8_pool,  n_workers * fp8_slab_bytes,  cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_sc_pool,   n_workers * scale_slab_bytes, cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&d_bf16_pool, n_workers * bf16_slab_bytes) != cudaSuccess ||
+        cudaMalloc(&d_fp8_pool,  n_workers * fp8_slab_bytes)  != cudaSuccess ||
+        cudaMalloc(&d_sc_pool,   n_workers * scale_slab_bytes) != cudaSuccess) {
+        fprintf(stderr, "qwen4_convert_ple_to_fp8_file: staging allocation failed\n");
+        free_gpu();
+        close_all();
+        return false;
+    }
+    for (size_t w = 0; w < n_workers; ++w) {
+        if (cudaStreamCreateWithFlags(&streams[w], cudaStreamNonBlocking) != cudaSuccess) {
+            free_gpu();
+            close_all();
+            return false;
+        }
+    }
+
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool> failed{false};
+    PageCacheGuard out_guard(false);
+
+    auto worker_fn = [&](size_t w) {
+        if (cudaSetDevice(dev_id) != cudaSuccess) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+        }
+        uint8_t* h_bf16 = h_bf16_pool + w * bf16_slab_bytes;
+        uint8_t* h_fp8  = h_fp8_pool  + w * fp8_slab_bytes;
+        __half*  h_sc   = (__half*)(h_sc_pool + w * scale_slab_bytes);
+        uint8_t* d_bf16 = d_bf16_pool + w * bf16_slab_bytes;
+        uint8_t* d_fp8  = d_fp8_pool  + w * fp8_slab_bytes;
+        __half*  d_sc   = (__half*)(d_sc_pool + w * scale_slab_bytes);
+
+        while (!failed.load(std::memory_order_relaxed)) {
+            const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= jobs.size()) break;
+            const ConvertJob& j = jobs[idx];
+            const size_t in_bytes  = (size_t)(j.n_rows * row_bytes_bf16);
+            const size_t out_bytes = (size_t)(j.n_rows * (uint64_t)row_dim);
+            const size_t sc_bytes  = (size_t)(j.n_rows * sizeof(__half));
+
+            if (!pread_exact(j.fd, h_bf16, in_bytes, j.file_off)) {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+            /* Always evict 41 GB source BF16 shards as we stream through them */
+            posix_fadvise(j.fd, (off_t)j.file_off, (off_t)in_bytes, POSIX_FADV_DONTNEED);
+
+            const uint32_t blocks = (uint32_t)((j.n_rows + 7ull) / 8ull);
+            if (cudaMemcpyAsync(d_bf16, h_bf16, in_bytes, cudaMemcpyHostToDevice, streams[w]) != cudaSuccess) {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+            ple_bf16_to_fp8_rows_kernel<<<blocks, 256, 0, streams[w]>>>(
+                d_fp8, d_sc, (const __nv_bfloat16*)d_bf16, j.n_rows, row_dim);
+            if (cudaGetLastError() != cudaSuccess ||
+                cudaMemcpyAsync(h_fp8, d_fp8, out_bytes, cudaMemcpyDeviceToHost, streams[w]) != cudaSuccess ||
+                cudaMemcpyAsync(h_sc,  d_sc,  sc_bytes,  cudaMemcpyDeviceToHost, streams[w]) != cudaSuccess ||
+                cudaStreamSynchronize(streams[w]) != cudaSuccess) {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+
+            memcpy(host_scales.data() + j.row_off, h_sc, sc_bytes);
+            const uint64_t dst_byte_off = j.row_off * (uint64_t)row_dim;
+            if (dst_byte_off < sample_fp8_bytes) {
+                const size_t copy_n = std::min<size_t>(out_bytes, sample_fp8_bytes - (size_t)dst_byte_off);
+                memcpy(sample_fp8.data() + dst_byte_off, h_fp8, copy_n);
+            }
+            if (!pwrite_exact(out_fd, h_fp8, out_bytes, data_offset + dst_byte_off)) {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+            out_guard.maybe_evict_range(out_fd, data_offset + dst_byte_off, out_bytes);
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) threads.emplace_back(worker_fn, w);
+    for (auto& th : threads) th.join();
+    free_gpu();
+
+    if (failed.load(std::memory_order_relaxed)) {
+        fprintf(stderr, "qwen4_convert_ple_to_fp8_file: conversion failed\n");
+        close_all();
+        return false;
+    }
+
+    if (!pwrite_exact(out_fd, host_scales.data(), (size_t)scales_length, scales_offset)) {
+        fprintf(stderr, "qwen4_convert_ple_to_fp8_file: failed writing scales\n");
+        close_all();
+        return false;
+    }
+
+    const size_t sample_sc_bytes = (size_t)std::min<uint64_t>(scales_length, 1ull << 20);
+    uint32_t sample_crc = q4gb10_crc32(sample_fp8.data(), sample_fp8.size());
+    sample_crc = q4gb10_crc32_update(sample_crc, host_scales.data(), sample_sc_bytes);
+
+    ple_fp8_header_t hdr{};
+    memcpy(hdr.magic, PLEFP8_MAGIC, 8);
+    hdr.version           = PLEFP8_VERSION;
+    hdr.header_size       = PLEFP8_HEADER_SIZE;
+    hdr.row_dim           = row_dim;
+    hdr.data_dtype        = PLEFP8_DATA_FP8_E4M3;
+    hdr.scale_dtype       = PLEFP8_SCALE_FP16;
+    hdr.num_shards        = (uint32_t)shards.size();
+    hdr.total_rows        = total_rows;
+    hdr.data_offset       = data_offset;
+    hdr.data_length       = data_length;
+    hdr.scales_offset     = scales_offset;
+    hdr.scales_length     = scales_length;
+    hdr.file_size         = file_size;
+    hdr.data_sample_crc32 = sample_crc;
+    hdr.header_crc32      = q4gb10_crc32(&hdr, offsetof(ple_fp8_header_t, header_crc32));
+
+    if (!pwrite_exact(out_fd, &hdr, sizeof(hdr), 0) || fsync(out_fd) != 0) {
+        fprintf(stderr, "qwen4_convert_ple_to_fp8_file: failed writing header/fsync\n");
+        close_all();
+        return false;
+    }
+    out_guard.maybe_evict_file(out_fd);
+    close_all();
+
+    const double elapsed = now_sec() - t0;
+    fprintf(stderr,
+            "Saved PLEFP8 v1: %s (rows=%llu, row_dim=%u, size=%.2f GB, crc32=0x%08x, %.2fs)\n",
+            out_path, (unsigned long long)total_rows, row_dim,
+            (double)file_size / 1e9, sample_crc, elapsed);
+    return true;
 }
 
 /* ============================================================================
@@ -3829,6 +4255,20 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
                                const Qwen4RuntimeOptions& opts,
                                double* out_load_s)
 {
+    if (opts.evict_pagecache) {
+        int efd = open(model_path, O_RDONLY);
+        if (efd >= 0) {
+            posix_fadvise(efd, 0, 0, POSIX_FADV_DONTNEED);
+            close(efd);
+        }
+        if (!opts.ple_fp8_file.empty()) {
+            int pfd = open(opts.ple_fp8_file.c_str(), O_RDONLY);
+            if (pfd >= 0) {
+                posix_fadvise(pfd, 0, 0, POSIX_FADV_DONTNEED);
+                close(pfd);
+            }
+        }
+    }
     const double t0 = now_sec();
     cudaDeviceSetLimit(cudaLimitStackSize, 0);
     int fd = open(model_path, O_RDONLY);
@@ -4095,14 +4535,25 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         }
     }
 
-    if (ok) {
-        ok = execute_async_copy_jobs(copy_jobs);
+    int prebaked_ple_fd = -1;
+    if (ok && (hdr.flags & Q4GB10_HFLAG_PLE_EXTERNAL) && eng->cfg.ple_layer_id >= 0 &&
+        !eng->ple.ngram_table && !eng->opts.ple_fp8_file.empty()) {
+        ok = open_and_queue_prebaked_ple_fp8(eng, eng->opts.ple_fp8_file.c_str(), copy_jobs, prebaked_ple_fd);
     }
-    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+
+    PageCacheGuard cache_guard(eng->opts.evict_pagecache);
+    if (ok) {
+        ok = execute_async_copy_jobs(copy_jobs, cache_guard);
+    }
+    cache_guard.maybe_evict_file(fd);
     close(fd);
+    if (prebaked_ple_fd >= 0) {
+        cache_guard.maybe_evict_file(prebaked_ple_fd);
+        close(prebaked_ple_fd);
+    }
 
     if (ok && (hdr.flags & Q4GB10_HFLAG_PLE_EXTERNAL) && eng->cfg.ple_layer_id >= 0 && !eng->ple.ngram_table) {
-        ok = load_external_ple_shards(eng, ple_dir);
+        ok = load_external_ple_shards(eng, ple_dir, cache_guard);
     }
 
     if (ok) ok = init_engine_arenas(eng);

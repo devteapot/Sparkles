@@ -231,6 +231,8 @@ struct Qwen4RuntimeOptions {
     bool     use_cuda_graph   = true;
     bool     ple_host_mapped  = false;
     bool     ple_fp8          = false;
+    std::string ple_fp8_file;          /* Optional pre-baked PLEFP8 binary file (--ple-fp8-file) */
+    bool     evict_pagecache  = false; /* Force POSIX_FADV_DONTNEED before/during/after load */
     bool     kv_fp8           = false;
     bool     indexer_fp8      = false;
     bool     greedy           = true;
@@ -256,11 +258,17 @@ struct Qwen4BenchStats {
 
 struct Qwen4Engine;
 
-/* Load from .q4gb10 file (+ optional --ple-dir for external PLE shards). */
+/* Load from .q4gb10 file (+ optional --ple-dir or opts.ple_fp8_file for external PLE). */
 Qwen4Engine* qwen4_engine_load(const char* model_path,
                                const char* ple_dir,
                                const Qwen4RuntimeOptions& opts,
                                double* out_load_s = nullptr);
+
+/* Convert 128 BF16 PLE safetensors shards in ple_dir ONCE on GPU into a pre-baked PLEFP8 binary file. */
+bool qwen4_convert_ple_to_fp8_file(const char* ple_dir,
+                                   const char* out_path,
+                                   int32_t ple_layer_id = 1,
+                                   uint32_t row_dim = 128);
 
 /* Construct an engine from an already-populated config and weight pointers (used by unit tests). */
 Qwen4Engine* qwen4_engine_create_custom(const Qwen4Config& cfg,

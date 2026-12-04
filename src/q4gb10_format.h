@@ -90,6 +90,57 @@ static_assert(sizeof(q4gb10_record_t) == 256, "q4gb10_record_t must be 256 bytes
 #endif
 
 /*
+ * Pre-baked FP8 E4M3 PLE binary container ("PLEFP8\0\0", v1).
+ * Stores row-major FP8 E4M3 embeddings [total_rows, row_dim] followed by
+ * FP16 (__half) per-row scales [total_rows], both 4096-byte aligned.
+ */
+#define PLEFP8_MAGIC          "PLEFP8\0\0"
+#define PLEFP8_VERSION        1u
+#define PLEFP8_HEADER_SIZE    256u
+#define PLEFP8_ALIGN          4096u
+#define PLEFP8_DATA_FP8_E4M3  1u
+#define PLEFP8_SCALE_FP16     1u
+
+typedef struct __attribute__((packed)) {
+    char     magic[8];          /*   0: "PLEFP8\0\0" */
+    uint32_t version;           /*   8: 1 */
+    uint32_t header_size;       /*  12: 256 */
+    uint32_t row_dim;           /*  16: 128 */
+    uint32_t data_dtype;        /*  20: PLEFP8_DATA_FP8_E4M3 (1) */
+    uint32_t scale_dtype;       /*  24: PLEFP8_SCALE_FP16 (1) */
+    uint32_t num_shards;        /*  28: source shard count (128) */
+    uint64_t total_rows;        /*  32: 160003584 */
+    uint64_t data_offset;       /*  40: 4096-aligned offset of FP8 data */
+    uint64_t data_length;       /*  48: total_rows * row_dim */
+    uint64_t scales_offset;     /*  56: 4096-aligned offset of FP16 scales */
+    uint64_t scales_length;     /*  64: total_rows * 2 */
+    uint64_t file_size;         /*  72: exact total file size in bytes */
+    uint32_t data_sample_crc32; /*  80: IEEE CRC32 of first 1 MiB data + first 1 MiB scales */
+    uint32_t header_crc32;      /*  84: IEEE CRC32 of header bytes [0..83] */
+    uint8_t  reserved[168];     /*  88..255 */
+} ple_fp8_header_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(ple_fp8_header_t) == 256, "ple_fp8_header_t must be 256 bytes");
+#endif
+
+static inline uint32_t q4gb10_crc32_update(uint32_t crc, const void* buf, size_t len) {
+    const uint8_t* p = (const uint8_t*)buf;
+    crc = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+static inline uint32_t q4gb10_crc32(const void* buf, size_t len) {
+    return q4gb10_crc32_update(0u, buf, len);
+}
+
+/*
  * Exact cuBLASLt 128x4 NVFP4 scale swizzle offset (docs/quantization_research.md §5.2).
  * r: output row [0, Np), where Np = align(N, 128)
  * j: K-block index [0, J), where Kp = align(K, 64), J = Kp / 16 (multiple of 4)

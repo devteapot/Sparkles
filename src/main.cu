@@ -65,8 +65,11 @@ static void print_usage(const char* prog) {
         "Options:\n"
         "  --model <path>           Path to Q4GB10 v1 model file (required)\n"
         "  --ple-dir <dir>          HF safetensors directory for external PLE shards\n"
+        "  --ple-fp8-file <path>    Pre-baked PLEFP8 binary file (skips BF16 shards & GPU quant)\n"
+        "  --save-ple-fp8 <path>    Convert BF16 PLE shards in --ple-dir once on GPU to PLEFP8 file\n"
         "  --ple-host-mapped        Map PLE table via cudaHostAllocMapped instead of cudaMalloc\n"
         "  --ple-fp8                Quantize resident PLE table on-GPU to FP8 E4M3 + FP16 row scales (-20 GiB RAM)\n"
+        "  --evict-pagecache        Force POSIX_FADV_DONTNEED before/during/after load (cold-load test)\n"
         "  --kv-fp8                 Store QSA K/V cache in FP8 E4M3 + per-head scales (2x smaller KV cache & faster QSA)\n"
         "  --indexer-fp8            Store QSA indexer block-key pool in FP8 E4M3 + per-block scales (2x smaller/faster)\n"
         "  --batch <B>              Number of concurrent sessions (1..16, default: 1)\n"
@@ -98,6 +101,7 @@ static void print_usage(const char* prog) {
 int main(int argc, char** argv) {
     std::string model_path;
     std::string ple_dir;
+    std::string save_ple_fp8_path;
     std::string token_ids_str;
     std::string token_ids_file;
     std::string batch_prompts_file;
@@ -127,10 +131,17 @@ int main(int argc, char** argv) {
             model_path = need(a);
         } else if (strcmp(a, "--ple-dir") == 0) {
             ple_dir = need(a);
+        } else if (strcmp(a, "--ple-fp8-file") == 0) {
+            opts.ple_fp8_file = need(a);
+            opts.ple_fp8 = true;
+        } else if (strcmp(a, "--save-ple-fp8") == 0) {
+            save_ple_fp8_path = need(a);
         } else if (strcmp(a, "--ple-host-mapped") == 0) {
             opts.ple_host_mapped = true;
         } else if (strcmp(a, "--ple-fp8") == 0) {
             opts.ple_fp8 = true;
+        } else if (strcmp(a, "--evict-pagecache") == 0) {
+            opts.evict_pagecache = true;
         } else if (strcmp(a, "--kv-fp8") == 0) {
             opts.kv_fp8 = true;
         } else if (strcmp(a, "--indexer-fp8") == 0) {
@@ -208,6 +219,14 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 1;
         }
+    }
+
+    if (!save_ple_fp8_path.empty()) {
+        if (ple_dir.empty()) {
+            fprintf(stderr, "Error: --save-ple-fp8 requires --ple-dir <hf_dir>\n");
+            return 1;
+        }
+        return qwen4_convert_ple_to_fp8_file(ple_dir.c_str(), save_ple_fp8_path.c_str()) ? 0 : 1;
     }
 
     if (model_path.empty()) {
