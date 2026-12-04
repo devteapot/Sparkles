@@ -35,6 +35,22 @@ struct DecodeControl {
     uint32_t pad1;
 };
 
+struct MtpCycleInput {
+    int32_t  cur_tok;
+    uint32_t pos0;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+struct MtpCycleState {
+    int32_t  vtoks[4];      /* [0] = cur_tok, [1..kd] = GPU-written drafts */
+    int32_t  ver_argmax[4]; /* [0..kd] = GPU-written target verify argmax */
+    uint32_t pos0;          /* starting trunk pos for this cycle */
+    uint32_t n_acc;         /* accepted draft count [0..kd] */
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
 struct RopeArgs {
     float    freq[32];
     uint32_t nrot;
@@ -1671,10 +1687,12 @@ static __global__ void qsa_attn_prep_kernel(
     const float* __restrict__ giq,
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
     uint32_t pos0, const DecodeControl* __restrict__ ctrl,
-    float eps, RopeArgs rp)
+    float eps, RopeArgs rp,
+    const uint32_t* __restrict__ d_valid_T = nullptr)
 {
     const uint32_t slot = blockIdx.x;
     const uint32_t t    = blockIdx.y;
+    if (d_valid_T && t >= d_valid_T[0]) return;
     const uint32_t pos  = (ctrl ? ctrl->pos : pos0) + t;
     const uint32_t lane = threadIdx.x;
     const uint32_t iqk_stride = (Hi + 1u) * Di;
@@ -1784,6 +1802,72 @@ static __global__ void qsa_block_key_decode_kernel(
     apply_rope_warp(row, b * ratio, rp);
     for (uint32_t i = lane; i < Di; i += 32u) {
         out[(uint64_t)b * Di + i] = __float2half_rn(row[i]);
+    }
+}
+
+/* Multi-token CUDA-Graph-safe block-key updater (grid = T, block = 32; supports optional d_valid_T) */
+static __global__ void qsa_block_key_ctrl_batch_kernel(
+    __half* __restrict__ out,
+    const float* __restrict__ ik,
+    const float* __restrict__ gamma,
+    const DecodeControl* __restrict__ ctrl,
+    uint32_t ratio, uint32_t Di, float eps, RopeArgs rp,
+    const uint32_t* __restrict__ d_valid_T = nullptr)
+{
+    const uint32_t t = blockIdx.x;
+    if (d_valid_T && t >= d_valid_T[0]) return;
+    const uint32_t pos = ctrl->pos + t;
+    if (((pos + 1u) % ratio) != 0u) return;
+    const uint32_t b = (pos + 1u) / ratio - 1u;
+    const uint32_t lane = threadIdx.x;
+    __shared__ float row[128];
+
+    float ss = 0.0f;
+    for (uint32_t i = lane; i < Di; i += 32u) {
+        float a = 0.0f;
+        for (uint32_t tt = 0; tt < ratio; ++tt) {
+            a += ik[((uint64_t)b * ratio + tt) * Di + i];
+        }
+        const float m = a / (float)ratio;
+        row[i] = m;
+        ss += m * m;
+    }
+    const float inv = rsqrtf(warp_sum(ss) / (float)Di + eps);
+    for (uint32_t i = lane; i < Di; i += 32u) {
+        row[i] = row[i] * inv * gamma[i];
+    }
+    __syncwarp();
+    apply_rope_warp(row, b * ratio, rp);
+    for (uint32_t i = lane; i < Di; i += 32u) {
+        out[(uint64_t)b * Di + i] = __float2half_rn(row[i]);
+    }
+}
+
+/* Multi-token CUDA-Graph-safe persistent-grid indexer scoring (grid = (score_blocks, T), block = 128) */
+static __global__ void qsa_idx_score_ctrl_batch_kernel(
+    float* __restrict__ scores,
+    const float* __restrict__ iq,
+    const __half* __restrict__ block_key,
+    const DecodeControl* __restrict__ ctrl,
+    uint32_t score_stride, uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks)
+{
+    const uint32_t t = blockIdx.y;
+    const uint32_t n_blocks = (ctrl->pos + t + 1u) / ratio;
+    if (n_blocks <= k_blocks) return;
+    const uint32_t warp_id = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const uint32_t n_warps = gridDim.x * (blockDim.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+
+    for (uint32_t b = warp_id; b < n_blocks; b += n_warps) {
+        float sc = 0.0f;
+        for (uint32_t h = 0; h < Hi; ++h) {
+            float dot = 0.0f;
+            for (uint32_t i = lane; i < Di; i += 32u) {
+                dot += iq[((uint64_t)t * Hi + h) * Di + i] * __half2float(block_key[(uint64_t)b * Di + i]);
+            }
+            sc += fmaxf(warp_sum(dot), 0.0f);
+        }
+        if (lane == 0u) scores[(uint64_t)t * score_stride + b] = sc;
     }
 }
 
@@ -3120,6 +3204,46 @@ static __global__ void mtp_combine_streams_kernel(
     const uint32_t d = (uint32_t)(i % E);
     const uint32_t t = (uint32_t)(i / ((uint64_t)hc * E));
     mtp_R[i] = ep[(uint64_t)t * E + d] + hp[i];
+}
+
+/* Full-cycle MTP CUDA Graph control helpers (1-thread device state transitions, zero host sync!) */
+static __global__ void mtp_init_cycle_kernel(
+    MtpCycleState* __restrict__ st,
+    const MtpCycleInput* __restrict__ in)
+{
+    st->vtoks[0] = in->cur_tok;
+    st->pos0     = in->pos0;
+    st->n_acc    = 0u;
+}
+
+static __global__ void mtp_set_draft_ctrl_kernel(
+    DecodeControl* __restrict__ ctrl,
+    const MtpCycleState* __restrict__ st,
+    uint32_t d)
+{
+    ctrl->token_id = st->vtoks[d];
+    ctrl->pos      = st->pos0 - 1u + d;
+}
+
+static __global__ void mtp_set_verify_ctrl_kernel(
+    DecodeControl* __restrict__ ctrl,
+    const MtpCycleState* __restrict__ st)
+{
+    ctrl->token_id = st->vtoks[0];
+    ctrl->pos      = st->pos0;
+}
+
+static __global__ void mtp_eval_accept_kernel(
+    MtpCycleState* __restrict__ st,
+    uint32_t* __restrict__ d_n_acc,
+    uint32_t kd)
+{
+    uint32_t na = 0u;
+    while (na < kd && st->ver_argmax[na] == st->vtoks[na + 1u]) {
+        ++na;
+    }
+    st->n_acc  = na;
+    d_n_acc[0] = na;
 }
 
 /* ============================================================================
