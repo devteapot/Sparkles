@@ -125,6 +125,8 @@ struct Qwen4Engine {
     int32_t*       d_argmax_out    = nullptr;
     int32_t*       h_argmax_pinned = nullptr;
     MaxPair*       d_argmax_tmp    = nullptr;
+    float*         d_splitk_part   = nullptr;
+    uint32_t*      d_splitk_flags  = nullptr;
 
     /* Static activation arenas */
     float* d_R             = nullptr;
@@ -262,24 +264,80 @@ __global__ static void mul_diag_scale_kernel(
     if (i < n) out[i] = x[i] * dscale[i % K];
 }
 
+template <uint32_t DTYPE, int ROWS>
+static bool launch_gemv_shape_tuned(
+    Qwen4Engine* eng, float* out, const WeightTensor& w, const float* x,
+    uint32_t T, uint32_t N, uint32_t K, uint32_t Kp, cudaStream_t stream)
+{
+    if constexpr (DTYPE == Q4GB10_DTYPE_BF16) {
+        if (N <= 16u && K >= 4096u && (K & 7u) == 0u && (((uintptr_t)x & 15u) == 0u) && eng->d_splitk_part) {
+            const uint32_t split_k = (N <= 4u) ? 8u : 4u;
+            gemv_splitk_bf16_kernel<ROWS><<<dim3(N, split_k, 1u), 128, 0, stream>>>(
+                out, (const __nv_bfloat16*)w.data, x, eng->d_splitk_part, eng->d_splitk_flags, T, N, K, split_k);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if constexpr (ROWS <= 4) {
+            if (N <= 8u && K >= 1024u && (K & 7u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
+                gemv_coop_row_kernel<DTYPE, ROWS, 8><<<N, 256, 0, stream>>>(
+                    out, w.data, w.block_scales, w.scales, x, T, N, K, Kp);
+                return cudaGetLastError() == cudaSuccess;
+            }
+        }
+        if (N <= 256u && K >= 1024u && (K & 7u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
+            gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
+                out, w.data, w.block_scales, w.scales, x, T, N, K, Kp);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    } else if constexpr (DTYPE == Q4GB10_DTYPE_FP8_ROW) {
+        if (K <= 256u && (K & 15u) == 0u && N >= 256u && (((uintptr_t)x & 15u) == 0u)) {
+            gemv_shortk_fp8_kernel<ROWS><<<(N + 15u) / 16u, 256, 0, stream>>>(
+                out, (const uint8_t*)w.data, w.scales, x, T, N, K);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (N <= 256u && K >= 4096u && (K & 15u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
+            if constexpr (ROWS <= 4) {
+                gemv_coop_row_kernel<DTYPE, ROWS, 8><<<N, 256, 0, stream>>>(
+                    out, w.data, w.block_scales, w.scales, x, T, N, K, Kp);
+            } else {
+                gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
+                    out, w.data, w.block_scales, w.scales, x, T, N, K, Kp);
+            }
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (N <= 256u && K >= 2048u && (K & 15u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
+            gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
+                out, w.data, w.block_scales, w.scales, x, T, N, K, Kp);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    } else if constexpr (DTYPE == Q4GB10_DTYPE_NVFP4) {
+        if (N <= 256u && K >= 2048u && (K & 15u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
+            gemv_coop_row_kernel<DTYPE, ROWS, 4><<<N, 128, 0, stream>>>(
+                out, w.data, w.block_scales, w.scales, x, T, N, K, Kp);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (N >= 512u && K >= 1024u && (K & 31u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
+            gemv_nvfp4_2row_kernel<ROWS><<<(N + 7u) / 8u, 128, 0, stream>>>(
+                out, (const uint8_t*)w.data, w.block_scales, w.scales, x, T, N, K, Kp);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
+
+    const dim3 grid((N + 3u) / 4u, 1u, 1u);
+    gemv_kernel<DTYPE, ROWS><<<grid, 128, 0, stream>>>(out, w.data, w.block_scales, w.scales, x, T, N, K, Kp);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 template <uint32_t DTYPE>
 static bool launch_gemv_typed(
-    float* out, const WeightTensor& w, const float* x,
+    Qwen4Engine* eng, float* out, const WeightTensor& w, const float* x,
     uint32_t T, uint32_t N, uint32_t K, cudaStream_t stream)
 {
     const uint32_t Kp = (w.dtype == Q4GB10_DTYPE_NVFP4 && w.stored_dims[1] > 0)
                         ? (uint32_t)w.stored_dims[1] : K;
-    const dim3 grid((N + 3u) / 4u, 1u, 1u);
-    if (T == 1u) {
-        gemv_kernel<DTYPE, 1><<<grid, 128, 0, stream>>>(out, w.data, w.block_scales, w.scales, x, 1u, N, K, Kp);
-    } else if (T == 2u) {
-        gemv_kernel<DTYPE, 2><<<grid, 128, 0, stream>>>(out, w.data, w.block_scales, w.scales, x, 2u, N, K, Kp);
-    } else if (T <= 4u) {
-        gemv_kernel<DTYPE, 4><<<grid, 128, 0, stream>>>(out, w.data, w.block_scales, w.scales, x, T, N, K, Kp);
-    } else {
-        gemv_kernel<DTYPE, 8><<<grid, 128, 0, stream>>>(out, w.data, w.block_scales, w.scales, x, T, N, K, Kp);
-    }
-    return cudaGetLastError() == cudaSuccess;
+    if (T == 1u) return launch_gemv_shape_tuned<DTYPE, 1>(eng, out, w, x, 1u, N, K, Kp, stream);
+    if (T == 2u) return launch_gemv_shape_tuned<DTYPE, 2>(eng, out, w, x, 2u, N, K, Kp, stream);
+    if (T <= 4u) return launch_gemv_shape_tuned<DTYPE, 4>(eng, out, w, x, T,  N, K, Kp, stream);
+    return launch_gemv_shape_tuned<DTYPE, 8>(eng, out, w, x, T, N, K, Kp, stream);
 }
 
 static bool linear_forward(
@@ -295,9 +353,9 @@ static bool linear_forward(
 
     if (T <= 8u) {
         switch (w.dtype) {
-            case Q4GB10_DTYPE_BF16:    return launch_gemv_typed<Q4GB10_DTYPE_BF16>(out, w, xin, T, N, K, eng->stream);
-            case Q4GB10_DTYPE_FP8_ROW: return launch_gemv_typed<Q4GB10_DTYPE_FP8_ROW>(out, w, xin, T, N, K, eng->stream);
-            case Q4GB10_DTYPE_NVFP4:   return launch_gemv_typed<Q4GB10_DTYPE_NVFP4>(out, w, xin, T, N, K, eng->stream);
+            case Q4GB10_DTYPE_BF16:    return launch_gemv_typed<Q4GB10_DTYPE_BF16>(eng, out, w, xin, T, N, K, eng->stream);
+            case Q4GB10_DTYPE_FP8_ROW: return launch_gemv_typed<Q4GB10_DTYPE_FP8_ROW>(eng, out, w, xin, T, N, K, eng->stream);
+            case Q4GB10_DTYPE_NVFP4:   return launch_gemv_typed<Q4GB10_DTYPE_NVFP4>(eng, out, w, xin, T, N, K, eng->stream);
             default:
                 fprintf(stderr, "linear_forward: unsupported dtype %u\n", w.dtype);
                 return false;
@@ -1084,6 +1142,8 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     CUDA_CHECK(cudaHostAlloc(&eng->h_argmax_pinned, 4 * sizeof(int32_t), cudaHostAllocDefault));
     eng->owned_host_ptrs.push_back(eng->h_argmax_pinned);
     if (!dev_alloc(eng, &eng->d_argmax_tmp, 4ull * eng->argmax_blocks, true)) return false;
+    if (!dev_alloc(eng, &eng->d_splitk_part,  32ull * 16ull * 8ull, true)) return false;
+    if (!dev_alloc(eng, &eng->d_splitk_flags, 32ull, true)) return false;
 
     if (!dev_alloc(eng, &eng->d_R,        T * hc_dim, true)) return false;
     if (!dev_alloc(eng, &eng->d_xn,       T * hc_dim, true)) return false;
