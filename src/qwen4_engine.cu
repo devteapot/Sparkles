@@ -2423,6 +2423,7 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
                     failed.store(true, std::memory_order_relaxed);
                     break;
                 }
+                posix_fadvise(j.fd, (off_t)j.file_off, (off_t)j.nbytes, POSIX_FADV_DONTNEED);
             } else if (j.dst_dev != nullptr) {
                 if (in_flight[parity]) {
                     if (cudaEventSynchronize(events[2 * w + parity]) != cudaSuccess) {
@@ -2436,6 +2437,7 @@ static bool execute_async_copy_jobs(std::vector<AsyncCopyJob>& jobs) {
                     failed.store(true, std::memory_order_relaxed);
                     break;
                 }
+                posix_fadvise(j.fd, (off_t)j.file_off, (off_t)j.nbytes, POSIX_FADV_DONTNEED);
                 if (cudaMemcpyAsync(j.dst_dev, slab, (size_t)j.nbytes,
                                     cudaMemcpyHostToDevice, streams[w]) != cudaSuccess ||
                     cudaEventRecord(events[2 * w + parity], streams[w]) != cudaSuccess) {
