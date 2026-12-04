@@ -2117,7 +2117,8 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     CUDA_CHECK(cudaHostAlloc(&eng->h_argmax_pinned, (size_t)B_cap * sizeof(int32_t), cudaHostAllocDefault));
     eng->owned_host_ptrs.push_back(eng->h_argmax_pinned);
     if (!dev_alloc(eng, &eng->d_argmax_tmp, (uint64_t)B_cap * eng->argmax_blocks, true)) return false;
-    if (!dev_alloc(eng, &eng->d_splitk_part,  (uint64_t)B_cap * 1024ull * 8ull, true)) return false;
+    const uint64_t splitk_m = std::max<uint64_t>(8, q4gb10_align_up((uint64_t)B_cap, 8ull));
+    if (!dev_alloc(eng, &eng->d_splitk_part,  splitk_m * 16384ull, true)) return false;
     if (!dev_alloc(eng, &eng->d_splitk_flags, 128ull, true)) return false;
 
     if (!dev_alloc(eng, &eng->d_R,        T * hc_dim, true)) return false;
