@@ -995,7 +995,22 @@ static bool run_gdn_block(
          ((E & 15u) == 0u) && ((conv_dim & 15u) == 0u) && ((v_dim & 15u) == 0u) &&
          z_ok && qkv_ok && o_ok);
 
+    const uint32_t wy_chunks = (T + 31u) >> 5;
+    const uint64_t wy_gram_b = (uint64_t)wy_chunks * Hk * 2ull * 1024ull * sizeof(float);
+    const uint64_t wy_W_b    = (uint64_t)wy_chunks * Hv * 32ull * 128ull * sizeof(__half);
+    const uint64_t wy_U0_b   = wy_W_b;
+    const uint64_t wy_QK_b   = (uint64_t)wy_chunks * Hv * 1024ull * sizeof(__half);
+    const uint64_t wy_G_b    = (uint64_t)wy_chunks * Hv * 32ull * sizeof(float);
+    const uint64_t wy_need_b = q4gb10_align_up(wy_gram_b, 256ull) + q4gb10_align_up(wy_W_b, 256ull) +
+                               q4gb10_align_up(wy_U0_b, 256ull)   + q4gb10_align_up(wy_QK_b, 256ull) +
+                               q4gb10_align_up(wy_G_b, 256ull);
+    const uint64_t lt_raw_cap_b = (uint64_t)eng->Tp_cap * eng->max_linear_K * sizeof(float);
+    const bool use_compact_verify = (take_snaps && eng->d_gdn_rec_delta != nullptr && T <= 4u);
+    const bool use_wy_tc = (!use_compact_verify && !take_snaps && Dl == 128u && T >= 64u &&
+                            eng->d_lt_raw_f32 != nullptr && wy_need_b <= lt_raw_cap_b);
+
     bool gdn_qkv_conv_done = false;
+    bool gdn_qkv_f16_done  = false;
     bool gdn_z_raw_done    = false;
     bool gdn_z_is_bf16     = false;
     const float* z_w_scales   = nullptr;
@@ -1010,9 +1025,16 @@ static bool run_gdn_block(
         /* Store z_w_scales in unused eng->d_qkv (16 KB) so qkv dequant can use eng->d_lt_w_row_scale! */
         if (run_w4a8_or_fp8_matmul_raw(eng, gdn.in_proj_z, gdn_x_fp8, v_dim, Tp, E, eng->d_qkv, &z_w_scales, &gdn_z_is_bf16, eng->d_z) &&
             run_w4a8_or_fp8_matmul_raw(eng, gdn.in_proj_qkv, gdn_x_fp8, conv_dim, Tp, E, eng->d_lt_w_row_scale, &qkv_w_scales, &qkv_bf16)) {
-            launch_gdn_conv_silu_prefill_k4_scaled(
-                qkv_bf16, eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, gdn_in_x_sc,
-                lin_hist, gdn.conv1d_weight, T, conv_dim, eng->stream);
+            if (use_wy_tc) {
+                launch_gdn_conv_silu_prep_f16_scaled(
+                    qkv_bf16, (__half*)eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, gdn_in_x_sc,
+                    lin_hist, gdn.conv1d_weight, T, Hk, Hv, eng->stream);
+                gdn_qkv_f16_done = true;
+            } else {
+                launch_gdn_conv_silu_prefill_k4_scaled(
+                    qkv_bf16, eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, gdn_in_x_sc,
+                    lin_hist, gdn.conv1d_weight, T, conv_dim, eng->stream);
+            }
             CUDA_CHECK(cudaGetLastError());
             qkv_buf = eng->d_diag_tmp;
             gdn_qkv_conv_done = true;
@@ -1063,7 +1085,6 @@ static bool run_gdn_block(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    const bool use_compact_verify = (take_snaps && eng->d_gdn_rec_delta != nullptr && T <= 4u);
     float* rec_k_ptr     = nullptr;
     float* rec_decay_ptr = nullptr;
     float* rec_delta_ptr = nullptr;
@@ -1074,24 +1095,14 @@ static bool run_gdn_block(
         rec_delta_ptr = eng->d_gdn_rec_delta + (uint64_t)g * 4ull * Hv * Dl;
     }
 
-    launch_gdn_prep(
-        qkv_buf, eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias, T, Hk, Hv, Dl,
-        rec_k_ptr, rec_decay_ptr, eng->stream);
-    CUDA_CHECK(cudaGetLastError());
+    if (!gdn_qkv_f16_done) {
+        launch_gdn_prep(
+            qkv_buf, eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias, T, Hk, Hv, Dl,
+            rec_k_ptr, rec_decay_ptr, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
-    const uint32_t wy_chunks = (T + 31u) >> 5;
-    const uint64_t wy_gram_b = (uint64_t)wy_chunks * Hk * 2ull * 1024ull * sizeof(float);
-    const uint64_t wy_W_b    = (uint64_t)wy_chunks * Hv * 32ull * 128ull * sizeof(__half);
-    const uint64_t wy_U0_b   = wy_W_b;
-    const uint64_t wy_QK_b   = (uint64_t)wy_chunks * Hv * 1024ull * sizeof(__half);
-    const uint64_t wy_G_b    = (uint64_t)wy_chunks * Hv * 32ull * sizeof(float);
-    const uint64_t wy_need_b = q4gb10_align_up(wy_gram_b, 256ull) + q4gb10_align_up(wy_W_b, 256ull) +
-                               q4gb10_align_up(wy_U0_b, 256ull)   + q4gb10_align_up(wy_QK_b, 256ull) +
-                               q4gb10_align_up(wy_G_b, 256ull);
-    const uint64_t lt_raw_cap_b = (uint64_t)eng->Tp_cap * eng->max_linear_K * sizeof(float);
-    const bool use_wy_tc = (!use_compact_verify && !take_snaps && Dl == 128u && T >= 64u &&
-                            eng->d_lt_raw_f32 != nullptr && wy_need_b <= lt_raw_cap_b);
-
+    bool lin_o_is_f16 = false;
     if (use_wy_tc) {
         uint8_t* base = (uint8_t*)eng->d_lt_raw_f32;
         float*  d_gram   = (float*)base; base += q4gb10_align_up(wy_gram_b, 256ull);
@@ -1100,9 +1111,17 @@ static bool run_gdn_block(
         __half* d_QK_dec = (__half*)base; base += q4gb10_align_up(wy_QK_b, 256ull);
         float*  d_G      = (float*)base;
 
-        launch_gdn_wy_tc(
-            eng->d_lin_o, lin_state, qkv_buf, eng->d_ga, eng->d_gb,
-            d_gram, d_W, d_U0, d_QK_dec, d_G, wy_chunks, T, Hk, Hv, gdn.vhead_tiled, eng->stream);
+        if (gdn_qkv_f16_done) {
+            launch_gdn_wy_tc_f16(
+                (__half*)eng->d_lin_o, lin_state, (const __half*)qkv_buf,
+                eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias,
+                d_gram, d_W, d_U0, d_QK_dec, d_G, wy_chunks, T, Hk, Hv, gdn.vhead_tiled, eng->stream);
+            lin_o_is_f16 = true;
+        } else {
+            launch_gdn_wy_tc(
+                eng->d_lin_o, lin_state, qkv_buf, eng->d_ga, eng->d_gb,
+                d_gram, d_W, d_U0, d_QK_dec, d_G, wy_chunks, T, Hk, Hv, gdn.vhead_tiled, eng->stream);
+        }
     } else {
         if (!launch_gdn_scan(
                 eng->d_lin_o, lin_state, qkv_buf, eng->d_ga, eng->d_gb,
@@ -1116,7 +1135,7 @@ static bool run_gdn_block(
     if (gdn_z_raw_done) {
         launch_gdn_out_norm_gate_quant_prefill(
             gdn_z_is_bf16, eng->d_x_fp8, eng->d_lt_x_scale, eng->d_lin_o, eng->d_z,
-            z_w_scales, gdn.norm, T, Tp, eng->cfg.rms_norm_eps, eng->stream, gdn_in_x_sc);
+            z_w_scales, gdn.norm, T, Tp, eng->cfg.rms_norm_eps, eng->stream, gdn_in_x_sc, lin_o_is_f16);
         CUDA_CHECK(cudaGetLastError());
         if (out_blk_mode && out_blk_w_scales) {
             bool o_bf16 = false;
