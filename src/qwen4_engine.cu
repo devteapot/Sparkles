@@ -1053,6 +1053,7 @@ static bool restore_snapshot(Qwen4Engine* eng, uint32_t slot) {
 
 static bool init_engine_arenas(Qwen4Engine* eng) {
     const Qwen4Config& c = eng->cfg;
+    cudaDeviceSetLimit(cudaLimitStackSize, 0);
     CUDA_CHECK(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
     CUBLAS_CHECK(cublasCreate(&eng->cublas));
     CUBLAS_CHECK(cublasSetStream(eng->cublas, eng->stream));
@@ -1565,6 +1566,7 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
                                double* out_load_s)
 {
     const double t0 = now_sec();
+    cudaDeviceSetLimit(cudaLimitStackSize, 0);
     FILE* fp = fopen(model_path, "rb");
     if (!fp) {
         fprintf(stderr, "qwen4_engine_load: cannot open %s\n", model_path);

@@ -1,7 +1,7 @@
 NVCC      := nvcc
 ARCH_FLAG := -gencode arch=compute_121a,code=sm_121a
-NVCCFLAGS := $(ARCH_FLAG) -O3 -lineinfo -std=c++17 -Xcompiler "-Wall -Wextra -Wno-unused-parameter" -Isrc
-LDFLAGS   := -lcublasLt -lcublas
+NVCCFLAGS := $(ARCH_FLAG) -O3 -lineinfo -std=c++17 --ptxas-options=--warn-on-local-memory-usage -Xcompiler "-Wall -Wextra -Wno-unused-parameter -pthread" -Isrc
+LDFLAGS   := -lcublasLt -lcublas -lpthread
 
 BUILD_DIR := build
 ENGINE    := $(BUILD_DIR)/qwen4_engine

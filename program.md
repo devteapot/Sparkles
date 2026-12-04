@@ -31,6 +31,11 @@ Create a fresh experiment branch (e.g., `git checkout -b autoresearch/<tag>`) an
 
 ## 3. Target Metric & Admission Gates
 
+**3-Axis Scorecard (User-Approved):**
+1. **`tok/s`**: Single-stream decode (`c1_decode_tok_s` as `% of Split-BW + Graph ceiling`), prefill throughput (`prefill_tok_s`), and cold startup (`load_s`).
+2. **`context scaling`**: Long-context decode + prefill + exact retrieval (`32K` / `128K` needle pass).
+3. **`concurrent sessions`**: Multi-session serving throughput (`c4` / `c8` / `c16`).
+
 **Primary objective:** Maximize **median `c1_decode_tok_s`** (as `% of Split-BW + Graph ceiling` in `bench/THEORY.md`) without regressing prefill by >3% and while strictly passing quality & long-context gates:
 
 | Recipe | No-MTP Split-BW+Graph Roof | MTP `k=1` (32K Draft) Roof | Max Forward KL | Max `|ΔNLL|` | Min Top-1 Agree | Needle Gate |
