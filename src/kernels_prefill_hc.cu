@@ -18,6 +18,17 @@ static __global__ void f32_to_bf16_kernel(__nv_bfloat16* __restrict__ dst, const
     }
 }
 
+static __global__ void bf16_to_f32_kernel(float* __restrict__ dst, const __nv_bfloat16* __restrict__ src, uint64_t n) {
+    const uint64_t i4 = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t n4 = n >> 2;
+    if (i4 < n4) {
+        const uint2 b = ((const uint2*)src)[i4];
+        ((float4*)dst)[i4] = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
+    } else if (i4 == n4) {
+        for (uint64_t j = n4 << 2; j < n; ++j) dst[j] = __bfloat162float(src[j]);
+    }
+}
+
 static __global__ void f32_to_f16_clamped_kernel(__half* __restrict__ dst, const float* __restrict__ src, uint64_t n) {
     const uint64_t i4 = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     const uint64_t n4 = n >> 2;
@@ -820,9 +831,9 @@ __global__ void __launch_bounds__(256) hc_down_act_inject_kernel(
  * When XN_BF16=true, stores d_xn in BF16 (33.5 MB vs 67.1 MB = 2x less DRAM write+read!).
  * Eliminates 3x 67 MB DRAM passes over d_xn per HC block (norm + quant + inject in ONE kernel, ZERO spills)! */
 /* BLK_MODE: 0=no combine, 1=FP32 blk, 2=raw BF16 blk * w_sc * x_sc, 3=raw FP32 blk * w_sc * x_sc */
-template <int BLK_MODE, bool XN_BF16 = false>
+template <int BLK_MODE, bool XN_BF16 = false, bool R_BF16 = false>
 static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_kernel(
-    float* __restrict__ R,
+    void* __restrict__ R,
     void* __restrict__ xn,
     uint8_t* __restrict__ x_fp8,
     float* __restrict__ x_scales,
@@ -853,13 +864,31 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     const float w_inj = (BLK_MODE > 0) ? (2.0f * dev_sigmoid(inj_buf[(uint64_t)t * 4u + s] * 0.25f)) : 0.0f;
     const float blk_xsc = (BLK_MODE >= 2) ? x_scales[t] : 1.0f;
 
-    float4* R4 = (float4*)(R + ((uint64_t)t * 4u + s) * 2048ull);
+    const uint64_t r_base = ((uint64_t)t * 4u + s) * 2048ull;
     const float4* g4 = (const float4*)(gamma + (uint64_t)s * 2048ull);
 
-    float4 v0 = R4[ltid + 0u];
-    float4 v1 = R4[ltid + 128u];
-    float4 v2 = R4[ltid + 256u];
-    float4 v3 = R4[ltid + 384u];
+    auto pack_bf16x4 = [](float4 v) -> uint2 {
+        const __nv_bfloat162_raw a = __float22bfloat162_rn(make_float2(v.x, v.y));
+        const __nv_bfloat162_raw b = __float22bfloat162_rn(make_float2(v.z, v.w));
+        return make_uint2((uint32_t)a.x | ((uint32_t)a.y << 16),
+                          (uint32_t)b.x | ((uint32_t)b.y << 16));
+    };
+
+    float4 v0, v1, v2, v3;
+    if constexpr (R_BF16) {
+        const uint2* Rb = (const uint2*)((const __nv_bfloat16*)R + r_base);
+        const uint2 p0 = Rb[ltid + 0u], p1 = Rb[ltid + 128u], p2 = Rb[ltid + 256u], p3 = Rb[ltid + 384u];
+        v0 = make_float4(bf16x2_lo_f32(p0.x), bf16x2_hi_f32(p0.x), bf16x2_lo_f32(p0.y), bf16x2_hi_f32(p0.y));
+        v1 = make_float4(bf16x2_lo_f32(p1.x), bf16x2_hi_f32(p1.x), bf16x2_lo_f32(p1.y), bf16x2_hi_f32(p1.y));
+        v2 = make_float4(bf16x2_lo_f32(p2.x), bf16x2_hi_f32(p2.x), bf16x2_lo_f32(p2.y), bf16x2_hi_f32(p2.y));
+        v3 = make_float4(bf16x2_lo_f32(p3.x), bf16x2_hi_f32(p3.x), bf16x2_lo_f32(p3.y), bf16x2_hi_f32(p3.y));
+    } else {
+        const float4* R4 = (const float4*)((const float*)R + r_base);
+        v0 = R4[ltid + 0u];
+        v1 = R4[ltid + 128u];
+        v2 = R4[ltid + 256u];
+        v3 = R4[ltid + 384u];
+    }
 
     if constexpr (BLK_MODE == 1) {
         const float4* b4 = (const float4*)((const float*)blk + (uint64_t)t * 2048ull);
@@ -871,10 +900,19 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
         v1 = make_float4(fmaf(w_inj, b1.x, v1.x), fmaf(w_inj, b1.y, v1.y), fmaf(w_inj, b1.z, v1.z), fmaf(w_inj, b1.w, v1.w));
         v2 = make_float4(fmaf(w_inj, b2.x, v2.x), fmaf(w_inj, b2.y, v2.y), fmaf(w_inj, b2.z, v2.z), fmaf(w_inj, b2.w, v2.w));
         v3 = make_float4(fmaf(w_inj, b3.x, v3.x), fmaf(w_inj, b3.y, v3.y), fmaf(w_inj, b3.z, v3.z), fmaf(w_inj, b3.w, v3.w));
-        R4[ltid + 0u]   = v0;
-        R4[ltid + 128u] = v1;
-        R4[ltid + 256u] = v2;
-        R4[ltid + 384u] = v3;
+        if constexpr (R_BF16) {
+            uint2* Rb = (uint2*)((__nv_bfloat16*)R + r_base);
+            Rb[ltid + 0u]   = pack_bf16x4(v0);
+            Rb[ltid + 128u] = pack_bf16x4(v1);
+            Rb[ltid + 256u] = pack_bf16x4(v2);
+            Rb[ltid + 384u] = pack_bf16x4(v3);
+        } else {
+            float4* R4 = (float4*)((float*)R + r_base);
+            R4[ltid + 0u]   = v0;
+            R4[ltid + 128u] = v1;
+            R4[ltid + 256u] = v2;
+            R4[ltid + 384u] = v3;
+        }
     } else if constexpr (BLK_MODE >= 2) {
         const float4* ws4 = (const float4*)blk_w_scales;
         const float w_comb = w_inj * blk_xsc;
@@ -895,10 +933,19 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
         v1 = make_float4(fmaf(w_comb * w1.x, b1.x, v1.x), fmaf(w_comb * w1.y, b1.y, v1.y), fmaf(w_comb * w1.z, b1.z, v1.z), fmaf(w_comb * w1.w, b1.w, v1.w));
         v2 = make_float4(fmaf(w_comb * w2.x, b2.x, v2.x), fmaf(w_comb * w2.y, b2.y, v2.y), fmaf(w_comb * w2.z, b2.z, v2.z), fmaf(w_comb * w2.w, b2.w, v2.w));
         v3 = make_float4(fmaf(w_comb * w3.x, b3.x, v3.x), fmaf(w_comb * w3.y, b3.y, v3.y), fmaf(w_comb * w3.z, b3.z, v3.z), fmaf(w_comb * w3.w, b3.w, v3.w));
-        R4[ltid + 0u]   = v0;
-        R4[ltid + 128u] = v1;
-        R4[ltid + 256u] = v2;
-        R4[ltid + 384u] = v3;
+        if constexpr (R_BF16) {
+            uint2* Rb = (uint2*)((__nv_bfloat16*)R + r_base);
+            Rb[ltid + 0u]   = pack_bf16x4(v0);
+            Rb[ltid + 128u] = pack_bf16x4(v1);
+            Rb[ltid + 256u] = pack_bf16x4(v2);
+            Rb[ltid + 384u] = pack_bf16x4(v3);
+        } else {
+            float4* R4 = (float4*)((float*)R + r_base);
+            R4[ltid + 0u]   = v0;
+            R4[ltid + 128u] = v1;
+            R4[ltid + 256u] = v2;
+            R4[ltid + 384u] = v3;
+        }
     }
 
     float ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)));
@@ -1408,6 +1455,12 @@ void launch_f32_to_bf16(
     f32_to_bf16_kernel<<<((n >> 2) + 256ull) / 256ull, 256, 0, stream>>>(dst, src, n);
 }
 
+void launch_bf16_to_f32(
+    float* dst, const __nv_bfloat16* src, uint64_t n, cudaStream_t stream)
+{
+    bf16_to_f32_kernel<<<((n >> 2) + 256ull) / 256ull, 256, 0, stream>>>(dst, src, n);
+}
+
 void launch_f32_to_f16_clamped(
     __half* dst, const float* src, uint64_t n, cudaStream_t stream)
 {
@@ -1528,39 +1581,38 @@ void launch_hc_combine_and_norm(
 
 void launch_hc_norm_quant_inject_prefill(
     int blk_mode, bool store_bf16,
-    float* d_R, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
+    void* d_R, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
     const void* blk_ptr, const float* hc_norm, const __nv_bfloat16* inj_w,
-    uint32_t T, uint32_t Tp, float eps, const float* blk_w_scales, cudaStream_t stream)
+    uint32_t T, uint32_t Tp, float eps, const float* blk_w_scales, cudaStream_t stream,
+    bool r_is_bf16)
 {
-    if (store_bf16) {
-        if (blk_mode == 0) {
-            hc_norm_quant_inject_prefill_kernel<0, true><<<Tp, 512, 0, stream>>>(
-                d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps);
-        } else if (blk_mode == 2) {
-            hc_norm_quant_inject_prefill_kernel<2, true><<<Tp, 512, 0, stream>>>(
-                d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps, blk_w_scales);
-        } else if (blk_mode == 3) {
-            hc_norm_quant_inject_prefill_kernel<3, true><<<Tp, 512, 0, stream>>>(
-                d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps, blk_w_scales);
+#define LAUNCH_HC_NQI(BM, XB, RB) \
+    hc_norm_quant_inject_prefill_kernel<BM, XB, RB><<<Tp, 512, 0, stream>>>( \
+        d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps, blk_w_scales)
+    if (r_is_bf16) {
+        if (store_bf16) {
+            if (blk_mode == 0)      LAUNCH_HC_NQI(0, true, true);
+            else if (blk_mode == 2) LAUNCH_HC_NQI(2, true, true);
+            else if (blk_mode == 3) LAUNCH_HC_NQI(3, true, true);
+            else                    LAUNCH_HC_NQI(1, true, true);
         } else {
-            hc_norm_quant_inject_prefill_kernel<1, true><<<Tp, 512, 0, stream>>>(
-                d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps);
+            if (blk_mode == 0)      LAUNCH_HC_NQI(0, false, true);
+            else if (blk_mode == 2) LAUNCH_HC_NQI(2, false, true);
+            else if (blk_mode == 3) LAUNCH_HC_NQI(3, false, true);
+            else                    LAUNCH_HC_NQI(1, false, true);
         }
+    } else if (store_bf16) {
+        if (blk_mode == 0)      LAUNCH_HC_NQI(0, true, false);
+        else if (blk_mode == 2) LAUNCH_HC_NQI(2, true, false);
+        else if (blk_mode == 3) LAUNCH_HC_NQI(3, true, false);
+        else                    LAUNCH_HC_NQI(1, true, false);
     } else {
-        if (blk_mode == 0) {
-            hc_norm_quant_inject_prefill_kernel<0, false><<<Tp, 512, 0, stream>>>(
-                d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps);
-        } else if (blk_mode == 2) {
-            hc_norm_quant_inject_prefill_kernel<2, false><<<Tp, 512, 0, stream>>>(
-                d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps, blk_w_scales);
-        } else if (blk_mode == 3) {
-            hc_norm_quant_inject_prefill_kernel<3, false><<<Tp, 512, 0, stream>>>(
-                d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps, blk_w_scales);
-        } else {
-            hc_norm_quant_inject_prefill_kernel<1, false><<<Tp, 512, 0, stream>>>(
-                d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps);
-        }
+        if (blk_mode == 0)      LAUNCH_HC_NQI(0, false, false);
+        else if (blk_mode == 2) LAUNCH_HC_NQI(2, false, false);
+        else if (blk_mode == 3) LAUNCH_HC_NQI(3, false, false);
+        else                    LAUNCH_HC_NQI(1, false, false);
     }
+#undef LAUNCH_HC_NQI
 }
 
 void launch_hc_down_act_inject(

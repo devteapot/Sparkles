@@ -162,8 +162,9 @@ struct Qwen4Engine {
     uint32_t*      d_splitk_flags  = nullptr;
 
     /* Static activation arenas */
-    float* d_R             = nullptr;
-    float* d_xn            = nullptr;
+    float*         d_R             = nullptr;
+    __nv_bfloat16* d_R_bf16        = nullptr; /* BF16 prefill residual stream (2x less HC DRAM BW) */
+    float*         d_xn            = nullptr;
     float* d_lo            = nullptr;
     float* d_up            = nullptr;
     float* d_inj           = nullptr;
@@ -745,9 +746,9 @@ struct HcMixFusedOut {
 
 static bool run_hc_mix(
     Qwen4Engine* eng, const Qwen4HCWeights& hc_w,
-    const float* R_in, uint32_t T, bool compute_inject, bool norm_already_done,
+    const void* R_in, uint32_t T, bool compute_inject, bool norm_already_done,
     bool x_fp8_and_inj_ready = false, bool xn_is_bf16 = false,
-    HcMixFusedOut* fused_out = nullptr)
+    HcMixFusedOut* fused_out = nullptr, bool r_is_bf16 = false)
 {
     const uint32_t E = eng->cfg.hidden_size;
     const uint32_t hc = eng->cfg.hc_count;
@@ -769,13 +770,13 @@ static bool run_hc_mix(
         float* inj_o = want_inject ? eng->d_inj : nullptr;
         const bool store_bf16 = can_fuse_hc_prefill_bf16(eng, hc_w, T, want_inject);
         launch_hc_norm_quant_inject_prefill(
-            0, store_bf16, const_cast<float*>(R_in), eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, inj_o,
-            nullptr, hc_w.hc_norm, inj_w, T, Tp, eng->cfg.rms_norm_eps, nullptr, eng->stream);
+            0, store_bf16, const_cast<void*>(R_in), eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, inj_o,
+            nullptr, hc_w.hc_norm, inj_w, T, Tp, eng->cfg.rms_norm_eps, nullptr, eng->stream, r_is_bf16);
         if (store_bf16) xn_is_bf16 = true;
         CUDA_CHECK(cudaGetLastError());
         x_fp8_and_inj_ready = true;
     } else if (!norm_already_done) {
-        launch_hc_norm(eng->d_xn, R_in, hc_w.hc_norm, E, hc, T, eng->cfg.rms_norm_eps, eng->stream);
+        launch_hc_norm(eng->d_xn, (const float*)R_in, hc_w.hc_norm, E, hc, T, eng->cfg.rms_norm_eps, eng->stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1466,10 +1467,11 @@ static uint64_t expert_scale_stride_elems(const WeightTensor& w) {
 }
 
 static bool run_moe_block(
-    Qwen4Engine* eng, float* R_buf, const Qwen4MoEWeights& moe, uint32_t T,
+    Qwen4Engine* eng, void* R_buf, const Qwen4MoEWeights& moe, uint32_t T,
     const Qwen4HCWeights* next_attn_hc = nullptr, bool* out_next_hc_fused = nullptr,
     bool mixed_fp8_ready = false, bool mixed_bf16_ready = false,
-    bool mixed_nvfp4_ready = false, bool sh_gate_ready = false)
+    bool mixed_nvfp4_ready = false, bool sh_gate_ready = false,
+    bool r_is_bf16 = false)
 {
     if (out_next_hc_fused) *out_next_hc_fused = false;
     const uint32_t E  = eng->cfg.hidden_size;
@@ -1547,7 +1549,7 @@ static bool run_moe_block(
         const uint64_t eds = expert_data_stride_bytes(moe.exp_down);
         const uint64_t ess = expert_scale_stride_elems(moe.exp_down);
         return launch_moe_down_reduce_hc_decode(
-            R_buf, eng->d_mid, eng->d_sh_mid, eng->d_selected,
+            (float*)R_buf, eng->d_mid, eng->d_sh_mid, eng->d_selected,
             eng->d_moe_active_exp, eng->d_moe_active_off, eng->d_moe_active_flats, eng->d_moe_n_active,
             eng->d_weights, eng->d_sh_gate_logit, eng->d_inj,
             moe.exp_down.dtype,    moe.exp_down.data,    moe.exp_down.block_scales,    moe.exp_down.scales,
@@ -1674,7 +1676,7 @@ static bool run_moe_block(
         fuse_next_hc ? next_attn_hc->hc_norm : nullptr,
         fuse_next_hc ? (const __nv_bfloat16*)next_attn_hc->inject.data : nullptr,
         NS, E, hc, T, Tp_hc, eng->cfg.rms_norm_eps, use_tc_moe, fuse_next_hc, eng->stream,
-        sh_mode, sh_w_scales, sh_x_scales);
+        sh_mode, sh_w_scales, sh_x_scales, r_is_bf16);
     if (fuse_next_hc && out_next_hc_fused) *out_next_hc_fused = true;
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -1807,6 +1809,27 @@ static bool enqueue_trunk_forward(
     CUDA_CHECK(cudaGetLastError());
     if (do_probes) maybe_dump_probe(eng, "embed_tokens", eng->d_R, pos0, T, hc_dim, E);
 
+    bool use_r_bf16_prefill =
+        (!do_probes && !take_snaps && T >= 32u && eng->d_R_bf16 != nullptr &&
+         E == 2048u && hc == 4u && eng->cublas_lt && eng->opts.prefill_mode != 2u &&
+         ((uint32_t)q4gb10_align_up(T, 16ull) <= eng->Tp_cap) && eng->cfg.num_layers > 2u);
+    if (use_r_bf16_prefill) {
+        for (uint32_t il = 1u; il < eng->cfg.num_layers; ++il) {
+            const Qwen4LayerWeights& lw = eng->layers[il];
+            if ((il > 1u && lw.has_ple && eng->ple.ngram_table != nullptr) ||
+                lw.attn_hc.down.dtype != Q4GB10_DTYPE_FP8_ROW || lw.attn_hc.down.diag_scale ||
+                lw.mlp_hc.down.dtype  != Q4GB10_DTYPE_FP8_ROW || lw.mlp_hc.down.diag_scale ||
+                !lw.mlp_hc.inject.data || lw.mlp_hc.inject.dtype != Q4GB10_DTYPE_BF16 || lw.mlp_hc.inject.diag_scale ||
+                lw.moe.exp_gate.dtype != Q4GB10_DTYPE_NVFP4 ||
+                lw.moe.exp_up.dtype   != Q4GB10_DTYPE_NVFP4 ||
+                lw.moe.exp_down.dtype != Q4GB10_DTYPE_NVFP4) {
+                use_r_bf16_prefill = false;
+                break;
+            }
+        }
+    }
+
+    bool r_bf16_active = false;
     bool next_attn_hc_fused = false;
     for (uint32_t il = 0; il < eng->cfg.num_layers; ++il) {
         const Qwen4LayerWeights& lw = eng->layers[il];
@@ -1829,6 +1852,13 @@ static bool enqueue_trunk_forward(
             next_attn_hc_fused = false;
         }
 
+        if (use_r_bf16_prefill && il == 1u && !r_bf16_active) {
+            launch_f32_to_bf16(eng->d_R_bf16, eng->d_R, (uint64_t)T * hc_dim, eng->stream);
+            CUDA_CHECK(cudaGetLastError());
+            r_bf16_active = true;
+        }
+        void* R_cur = r_bf16_active ? (void*)eng->d_R_bf16 : (void*)eng->d_R;
+
         /* Attention HC mix (already norm+quant+inject fused from prev layer's MoE reduce when next_attn_hc_fused!) */
         HcMixFusedOut attn_hc_out{};
         const bool attn_can_skip_f32 =
@@ -1839,9 +1869,9 @@ static bool enqueue_trunk_forward(
             attn_hc_out.want_bf16 = true;
             attn_hc_out.write_f32 = false;
         }
-        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T, true, next_attn_hc_fused,
+        if (!run_hc_mix(eng, lw.attn_hc, R_cur, T, true, next_attn_hc_fused,
                         next_attn_hc_fused, next_attn_hc_fused,
-                        attn_can_skip_f32 ? &attn_hc_out : nullptr)) return false;
+                        attn_can_skip_f32 ? &attn_hc_out : nullptr, r_bf16_active)) return false;
         next_attn_hc_fused = false;
 
         /* Fused Attention HC residual combine + MLP HC grouped RMSNorm (+ FP8 quant + inject in prefill!) */
@@ -1888,9 +1918,9 @@ static bool enqueue_trunk_forward(
             const bool store_bf16 = can_fuse_hc_prefill_bf16(eng, lw.mlp_hc, T, true);
             const void* blk_ptr = (blk_mode >= 2) ? (const void*)eng->d_lt_raw_f32 : (const void*)eng->d_blk;
             launch_hc_norm_quant_inject_prefill(
-                blk_mode, store_bf16, eng->d_R, eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, eng->d_inj,
+                blk_mode, store_bf16, R_cur, eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, eng->d_inj,
                 blk_ptr, lw.mlp_hc.hc_norm, (const __nv_bfloat16*)lw.mlp_hc.inject.data,
-                T, Tp_hc, eng->cfg.rms_norm_eps, blk_w_scales, eng->stream);
+                T, Tp_hc, eng->cfg.rms_norm_eps, blk_w_scales, eng->stream, r_bf16_active);
             CUDA_CHECK(cudaGetLastError());
             if (moe_nvfp4_elig) {
                 mlp_hc_out.want_fp8   = true;
@@ -1902,8 +1932,8 @@ static bool enqueue_trunk_forward(
                     mlp_hc_out.sh_gate_logit = eng->d_sh_gate_logit;
                 }
             }
-            if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true, true, store_bf16,
-                            moe_nvfp4_elig ? &mlp_hc_out : nullptr)) return false;
+            if (!run_hc_mix(eng, lw.mlp_hc, R_cur, T, true, true, true, store_bf16,
+                            moe_nvfp4_elig ? &mlp_hc_out : nullptr, r_bf16_active)) return false;
         } else {
             launch_hc_combine_and_norm(
                 eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
@@ -1919,9 +1949,9 @@ static bool enqueue_trunk_forward(
             (!do_probes && (il + 1u) < eng->cfg.num_layers &&
              !(eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr))
             ? &eng->layers[il + 1u].attn_hc : nullptr;
-        if (!run_moe_block(eng, eng->d_R, lw.moe, T, next_hc, &next_attn_hc_fused,
+        if (!run_moe_block(eng, R_cur, lw.moe, T, next_hc, &next_attn_hc_fused,
                            mlp_hc_out.fp8_ready, mlp_hc_out.bf16_ready,
-                           mlp_hc_out.nvfp4_ready, mlp_hc_out.sh_gate_ready)) return false;
+                           mlp_hc_out.nvfp4_ready, mlp_hc_out.sh_gate_ready, r_bf16_active)) return false;
 
         if (do_probes) {
             if (il == 0u)  maybe_dump_probe(eng, "layer_0_post_gdn", eng->d_R, pos0, T, hc_dim, hc_dim);
@@ -1929,6 +1959,18 @@ static bool enqueue_trunk_forward(
             if (il == 3u)  maybe_dump_probe(eng, "layer_3_post_qsa", eng->d_R, pos0, T, hc_dim, hc_dim);
             if (il == 39u) maybe_dump_probe(eng, "layer_39_pre_final_mixer", eng->d_R, pos0, T, hc_dim, hc_dim);
         }
+    }
+
+    if (r_bf16_active) {
+        if (all_logit_rows) {
+            launch_bf16_to_f32(eng->d_R, eng->d_R_bf16, (uint64_t)T * hc_dim, eng->stream);
+        } else {
+            launch_bf16_to_f32(
+                eng->d_R + (uint64_t)(T - 1u) * hc_dim,
+                eng->d_R_bf16 + (uint64_t)(T - 1u) * hc_dim,
+                hc_dim, eng->stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
     }
 
     /* Save pre-final-mixer R for MTP */
@@ -2262,6 +2304,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     if (!dev_alloc(eng, &eng->d_splitk_flags, 32ull, true)) return false;
 
     if (!dev_alloc(eng, &eng->d_R,        T * hc_dim, true)) return false;
+    if (!dev_alloc(eng, &eng->d_R_bf16,   T * hc_dim, false)) return false;
     if (!dev_alloc(eng, &eng->d_xn,       T * hc_dim, true)) return false;
     if (!dev_alloc(eng, &eng->d_lo,       T * c.hc_lowrank, true)) return false;
     if (!dev_alloc(eng, &eng->d_up,       T * hc_dim, true)) return false;

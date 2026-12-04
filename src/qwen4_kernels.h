@@ -216,12 +216,13 @@ void launch_swiglu_scale_quant_fp8(
     const float* in_x_scales, uint32_t T, uint32_t Tp, uint32_t FF, cudaStream_t stream);
 
 void launch_moe_reduce_hc_prefill(
-    float* R_buf, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
+    void* R_buf, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
     const void* d_part, const float* d_weights, const void* d_sh_out, const float* d_sh_gate_logit,
     const float* next_hc_norm, const __nv_bfloat16* next_hc_inject_w,
     uint32_t NS, uint32_t E, uint32_t hc, uint32_t T, uint32_t Tp_hc, float eps,
     bool use_tc_f16, bool fuse_next_hc, cudaStream_t stream,
-    int sh_mode = 0, const float* sh_w_scales = nullptr, const float* sh_x_scales = nullptr);
+    int sh_mode = 0, const float* sh_w_scales = nullptr, const float* sh_x_scales = nullptr,
+    bool r_is_bf16 = false);
 
 /* ============================================================================
  * 3. kernels_gdn_ple.cu: GDN Linear Attention & PLE N-gram Embeddings
@@ -443,6 +444,9 @@ void launch_mul_diag_scale(
 void launch_f32_to_bf16(
     __nv_bfloat16* dst, const float* src, uint64_t n, cudaStream_t stream);
 
+void launch_bf16_to_f32(
+    float* dst, const __nv_bfloat16* src, uint64_t n, cudaStream_t stream);
+
 void launch_f32_to_f16_clamped(
     __half* dst, const float* src, uint64_t n, cudaStream_t stream);
 
@@ -494,9 +498,10 @@ void launch_hc_combine_and_norm(
 
 void launch_hc_norm_quant_inject_prefill(
     int blk_mode, bool store_bf16,
-    float* d_R, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
+    void* d_R, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
     const void* blk_ptr, const float* hc_norm, const __nv_bfloat16* inj_w,
-    uint32_t T, uint32_t Tp, float eps, const float* blk_w_scales, cudaStream_t stream);
+    uint32_t T, uint32_t Tp, float eps, const float* blk_w_scales, cudaStream_t stream,
+    bool r_is_bf16 = false);
 
 void launch_hc_down_act_inject(
     float* d_lo, float* d_inj, const uint8_t* down_data, const float* down_scales,

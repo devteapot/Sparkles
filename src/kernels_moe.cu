@@ -10,9 +10,9 @@ namespace qwen4 {
  * SH_MODE: 0=FP32 sh_out, 1=raw BF16 sh_out * sh_w_scales * sh_x_scales, 2=raw FP32 sh_out * sh_w_scales * sh_x_scales.
  * Eliminates a full 67 MB d_R read + 38 kernel launches per prefill chunk across layers 1..38!
  * Grid = Tp, Block = 512 (8.5 KiB SMEM, 0 register spills). */
-template <bool XN_BF16 = true, int SH_MODE = 0>
+template <bool XN_BF16 = true, int SH_MODE = 0, bool R_BF16 = false>
 static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject_prefill_kernel(
-    float* __restrict__ R,
+    void* __restrict__ R,
     void* __restrict__ xn,
     uint8_t* __restrict__ x_fp8,
     float* __restrict__ x_scales,
@@ -83,13 +83,31 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     const uint32_t lane = tid & 31u;
 
     const float w_inj = 2.0f * dev_sigmoid(inj_buf[(uint64_t)t * 4u + s] * 0.25f);
-    float4* R4 = (float4*)(R + ((uint64_t)t * 4u + s) * 2048ull);
+    const uint64_t r_base = ((uint64_t)t * 4u + s) * 2048ull;
     const float4* g4 = (const float4*)(next_gamma + (uint64_t)s * 2048ull);
 
-    float4 v0 = R4[ltid + 0u];
-    float4 v1 = R4[ltid + 128u];
-    float4 v2 = R4[ltid + 256u];
-    float4 v3 = R4[ltid + 384u];
+    auto pack_bf16x4 = [](float4 v) -> uint2 {
+        const __nv_bfloat162_raw a = __float22bfloat162_rn(make_float2(v.x, v.y));
+        const __nv_bfloat162_raw b = __float22bfloat162_rn(make_float2(v.z, v.w));
+        return make_uint2((uint32_t)a.x | ((uint32_t)a.y << 16),
+                          (uint32_t)b.x | ((uint32_t)b.y << 16));
+    };
+
+    float4 v0, v1, v2, v3;
+    if constexpr (R_BF16) {
+        const uint2* Rb = (const uint2*)((const __nv_bfloat16*)R + r_base);
+        const uint2 p0 = Rb[ltid + 0u], p1 = Rb[ltid + 128u], p2 = Rb[ltid + 256u], p3 = Rb[ltid + 384u];
+        v0 = make_float4(bf16x2_lo_f32(p0.x), bf16x2_hi_f32(p0.x), bf16x2_lo_f32(p0.y), bf16x2_hi_f32(p0.y));
+        v1 = make_float4(bf16x2_lo_f32(p1.x), bf16x2_hi_f32(p1.x), bf16x2_lo_f32(p1.y), bf16x2_hi_f32(p1.y));
+        v2 = make_float4(bf16x2_lo_f32(p2.x), bf16x2_hi_f32(p2.x), bf16x2_lo_f32(p2.y), bf16x2_hi_f32(p2.y));
+        v3 = make_float4(bf16x2_lo_f32(p3.x), bf16x2_hi_f32(p3.x), bf16x2_lo_f32(p3.y), bf16x2_hi_f32(p3.y));
+    } else {
+        const float4* R4 = (const float4*)((const float*)R + r_base);
+        v0 = R4[ltid + 0u];
+        v1 = R4[ltid + 128u];
+        v2 = R4[ltid + 256u];
+        v3 = R4[ltid + 384u];
+    }
     const float4 b0 = s_moe[ltid + 0u];
     const float4 b1 = s_moe[ltid + 128u];
     const float4 b2 = s_moe[ltid + 256u];
@@ -99,10 +117,19 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     v1 = make_float4(fmaf(w_inj, b1.x, v1.x), fmaf(w_inj, b1.y, v1.y), fmaf(w_inj, b1.z, v1.z), fmaf(w_inj, b1.w, v1.w));
     v2 = make_float4(fmaf(w_inj, b2.x, v2.x), fmaf(w_inj, b2.y, v2.y), fmaf(w_inj, b2.z, v2.z), fmaf(w_inj, b2.w, v2.w));
     v3 = make_float4(fmaf(w_inj, b3.x, v3.x), fmaf(w_inj, b3.y, v3.y), fmaf(w_inj, b3.z, v3.z), fmaf(w_inj, b3.w, v3.w));
-    R4[ltid + 0u]   = v0;
-    R4[ltid + 128u] = v1;
-    R4[ltid + 256u] = v2;
-    R4[ltid + 384u] = v3;
+    if constexpr (R_BF16) {
+        uint2* Rb = (uint2*)((__nv_bfloat16*)R + r_base);
+        Rb[ltid + 0u]   = pack_bf16x4(v0);
+        Rb[ltid + 128u] = pack_bf16x4(v1);
+        Rb[ltid + 256u] = pack_bf16x4(v2);
+        Rb[ltid + 384u] = pack_bf16x4(v3);
+    } else {
+        float4* R4 = (float4*)((float*)R + r_base);
+        R4[ltid + 0u]   = v0;
+        R4[ltid + 128u] = v1;
+        R4[ltid + 256u] = v2;
+        R4[ltid + 384u] = v3;
+    }
 
     float ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)));
     ss = fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, fmaf(v1.w, v1.w, ss))));
@@ -1898,9 +1925,9 @@ static __global__ void __launch_bounds__(128, 4) moe_prefill_tc_nvfp4_down_kerne
 }
 
 /* Vectorized float4 + FP16-part MoE reduce + shared + HC inject (cuts 47 ms -> ~14 ms!) */
-template <int SH_MODE = 0>
+template <int SH_MODE = 0, bool R_BF16 = false>
 static __global__ void moe_reduce_hc_f16_kernel(
-    float* __restrict__ R,
+    void* __restrict__ R,
     const __half* __restrict__ part_f16,
     const float* __restrict__ router_w,
     const void* __restrict__ sh_out,
@@ -1945,10 +1972,22 @@ static __global__ void moe_reduce_hc_f16_kernel(
     const float inv_hc = 1.0f / (float)hc;
     for (uint32_t s = 0; s < hc; ++s) {
         const float w_inj = 2.0f * dev_sigmoid(inj_logits[(uint64_t)t * hc + s] * inv_hc);
-        float4* dst = ((float4*)R) + ((uint64_t)t * hc + s) * E4 + d4;
-        const float4 cur = *dst;
-        *dst = make_float4(fmaf(w_inj, v0, cur.x), fmaf(w_inj, v1, cur.y),
-                           fmaf(w_inj, v2, cur.z), fmaf(w_inj, v3, cur.w));
+        if constexpr (R_BF16) {
+            uint2* dst = ((uint2*)R) + ((uint64_t)t * hc + s) * E4 + d4;
+            const uint2 p = *dst;
+            const float4 nv = make_float4(
+                fmaf(w_inj, v0, bf16x2_lo_f32(p.x)), fmaf(w_inj, v1, bf16x2_hi_f32(p.x)),
+                fmaf(w_inj, v2, bf16x2_lo_f32(p.y)), fmaf(w_inj, v3, bf16x2_hi_f32(p.y)));
+            const __nv_bfloat162_raw a = __float22bfloat162_rn(make_float2(nv.x, nv.y));
+            const __nv_bfloat162_raw b = __float22bfloat162_rn(make_float2(nv.z, nv.w));
+            *dst = make_uint2((uint32_t)a.x | ((uint32_t)a.y << 16),
+                              (uint32_t)b.x | ((uint32_t)b.y << 16));
+        } else {
+            float4* dst = ((float4*)R) + ((uint64_t)t * hc + s) * E4 + d4;
+            const float4 cur = *dst;
+            *dst = make_float4(fmaf(w_inj, v0, cur.x), fmaf(w_inj, v1, cur.y),
+                               fmaf(w_inj, v2, cur.z), fmaf(w_inj, v3, cur.w));
+        }
     }
 }
 
@@ -3268,50 +3307,51 @@ void launch_swiglu_scale_quant_fp8(
 }
 
 void launch_moe_reduce_hc_prefill(
-    float* R_buf, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
+    void* R_buf, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
     const void* d_part, const float* d_weights, const void* d_sh_out, const float* d_sh_gate_logit,
     const float* next_hc_norm, const __nv_bfloat16* next_hc_inject_w,
     uint32_t NS, uint32_t E, uint32_t hc, uint32_t T, uint32_t Tp_hc, float eps,
     bool use_tc_f16, bool fuse_next_hc, cudaStream_t stream,
-    int sh_mode, const float* sh_w_scales, const float* sh_x_scales)
+    int sh_mode, const float* sh_w_scales, const float* sh_x_scales,
+    bool r_is_bf16)
 {
     if (use_tc_f16) {
         if (fuse_next_hc) {
-            if (sh_mode == 1) {
-                moe_reduce_hc_norm_quant_inject_prefill_kernel<true, 1><<<Tp_hc, 512, 0, stream>>>(
-                    R_buf, d_xn, d_x_fp8, d_lt_x_scale, d_inj,
-                    (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit,
-                    next_hc_norm, next_hc_inject_w, NS, T, Tp_hc, eps, sh_w_scales, sh_x_scales);
-            } else if (sh_mode == 2) {
-                moe_reduce_hc_norm_quant_inject_prefill_kernel<true, 2><<<Tp_hc, 512, 0, stream>>>(
-                    R_buf, d_xn, d_x_fp8, d_lt_x_scale, d_inj,
-                    (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit,
-                    next_hc_norm, next_hc_inject_w, NS, T, Tp_hc, eps, sh_w_scales, sh_x_scales);
+#define LAUNCH_MRH_F(SM, RB) \
+            moe_reduce_hc_norm_quant_inject_prefill_kernel<true, SM, RB><<<Tp_hc, 512, 0, stream>>>( \
+                R_buf, d_xn, d_x_fp8, d_lt_x_scale, d_inj, \
+                (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, \
+                next_hc_norm, next_hc_inject_w, NS, T, Tp_hc, eps, sh_w_scales, sh_x_scales)
+            if (r_is_bf16) {
+                if (sh_mode == 1)      LAUNCH_MRH_F(1, true);
+                else if (sh_mode == 2) LAUNCH_MRH_F(2, true);
+                else                   LAUNCH_MRH_F(0, true);
             } else {
-                moe_reduce_hc_norm_quant_inject_prefill_kernel<true, 0><<<Tp_hc, 512, 0, stream>>>(
-                    R_buf, d_xn, d_x_fp8, d_lt_x_scale, d_inj,
-                    (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit,
-                    next_hc_norm, next_hc_inject_w, NS, T, Tp_hc, eps);
+                if (sh_mode == 1)      LAUNCH_MRH_F(1, false);
+                else if (sh_mode == 2) LAUNCH_MRH_F(2, false);
+                else                   LAUNCH_MRH_F(0, false);
             }
+#undef LAUNCH_MRH_F
         } else {
             const uint32_t E4 = E >> 2;
-            if (sh_mode == 1) {
-                moe_reduce_hc_f16_kernel<1><<<dim3((E4 + 255u) / 256u, T), 256, 0, stream>>>(
-                    R_buf, (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, d_inj,
-                    NS, E, hc, sh_w_scales, sh_x_scales);
-            } else if (sh_mode == 2) {
-                moe_reduce_hc_f16_kernel<2><<<dim3((E4 + 255u) / 256u, T), 256, 0, stream>>>(
-                    R_buf, (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, d_inj,
-                    NS, E, hc, sh_w_scales, sh_x_scales);
+#define LAUNCH_MRH_S(SM, RB) \
+            moe_reduce_hc_f16_kernel<SM, RB><<<dim3((E4 + 255u) / 256u, T), 256, 0, stream>>>( \
+                R_buf, (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, d_inj, \
+                NS, E, hc, sh_w_scales, sh_x_scales)
+            if (r_is_bf16) {
+                if (sh_mode == 1)      LAUNCH_MRH_S(1, true);
+                else if (sh_mode == 2) LAUNCH_MRH_S(2, true);
+                else                   LAUNCH_MRH_S(0, true);
             } else {
-                moe_reduce_hc_f16_kernel<0><<<dim3((E4 + 255u) / 256u, T), 256, 0, stream>>>(
-                    R_buf, (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, d_inj,
-                    NS, E, hc);
+                if (sh_mode == 1)      LAUNCH_MRH_S(1, false);
+                else if (sh_mode == 2) LAUNCH_MRH_S(2, false);
+                else                   LAUNCH_MRH_S(0, false);
             }
+#undef LAUNCH_MRH_S
         }
     } else {
         moe_reduce_hc_kernel<<<dim3((E + 255u) / 256u, T), 256, 0, stream>>>(
-            R_buf, (const float*)d_part, d_weights, (const float*)d_sh_out, d_sh_gate_logit, d_inj,
+            (float*)R_buf, (const float*)d_part, d_weights, (const float*)d_sh_out, d_sh_gate_logit, d_inj,
             NS, E, hc);
     }
 }
