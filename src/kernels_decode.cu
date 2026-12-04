@@ -1806,6 +1806,192 @@ static __global__ void __launch_bounds__(256) pruned_pass1_batch_dyn_kernel(
     }
 }
 
+/* Fused FP8_ROW BF16-TC (hi+lo) LM Head + Online Argmax for Batched Decode (M >= 5):
+ * Prep kernel converts M queries h[M, PRUNED_D] -> swizzled hi/lo BF16 in L2-resident scratch
+ * and resets per-session best_packed/done_ctas. Grid = M, Block = 256. */
+static __global__ void __launch_bounds__(256) lm_head_tc_prep_kernel(
+    uint2* __restrict__ h_hi,
+    uint2* __restrict__ h_lo,
+    PrunedHeadState* __restrict__ st_arr,
+    const float* __restrict__ h_arr)
+{
+    const uint32_t m = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const float* h = h_arr + (uint64_t)m * PRUNED_D;
+    uint2* dst_hi = h_hi + (uint64_t)m * (PRUNED_D >> 2);
+    uint2* dst_lo = h_lo + (uint64_t)m * (PRUNED_D >> 2);
+
+    /* PRUNED_D / 4 = 512 uint2 chunks -> 2 chunks/thread */
+    for (uint32_t c = tid; c < (PRUNED_D >> 2); c += 256u) {
+        const float4 xv = *(const float4*)(h + c * 4u);
+        uint2 hi, lo;
+        float4_to_bf16x4_hilo(xv, hi, lo);
+        dst_hi[c] = hi;
+        dst_lo[c] = lo;
+    }
+    if (tid == 0u) {
+        st_arr[m].best_packed = 0ull;
+        st_arr[m].done_ctas   = 0u;
+    }
+}
+
+/* Persistent single-pass FP8_ROW BF16-TC LM Head + Online Argmax (M_TILES in {1, 2, 4}):
+ * Streams 508 MB lm_head ONCE across all M sessions using L2::evict_first, ZERO logits writes,
+ * 16-bit hi+lo BF16 precision, deterministic tie-broken atomicMax argmax! Grid = 192, Block = 128. */
+template <int M_TILES>
+static __global__ void __launch_bounds__(128) lm_head_fp8_tc_argmax_kernel(
+    int32_t* __restrict__ argmax_out,
+    PrunedHeadState* __restrict__ st_arr,
+    const uint8_t* __restrict__ lm_data,
+    const float* __restrict__ lm_scales,
+    const uint2* __restrict__ h_hi,
+    const uint2* __restrict__ h_lo,
+    uint32_t M, uint32_t V)
+{
+    constexpr int M_MAX = M_TILES * 8;
+    constexpr uint32_t K_TILE = 128u;
+    constexpr uint32_t K_Q4   = K_TILE >> 2; /* 32 uint2s */
+    constexpr uint32_t COL_STRIDE = K_Q4 + 1u;
+
+    __shared__ union {
+        struct {
+            uint2 hi[M_MAX][COL_STRIDE];
+            uint2 lo[M_MAX][COL_STRIDE];
+        } x;
+        uint64_t best[4][M_MAX];
+    } smem;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2;
+    const uint32_t t    = lane & 3u;
+
+    uint64_t best0[M_TILES], best1[M_TILES];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        best0[mt] = 0ull;
+        best1[mt] = 0ull;
+    }
+
+    const uint64_t l2_pol = l2_evict_first_policy();
+    const uint32_t row_step = gridDim.x * 64u;
+
+    for (uint32_t r_base = blockIdx.x * 64u; r_base < V; r_base += row_step) {
+        const uint32_t r0 = r_base + warp * 16u + g;
+        const uint32_t r1 = r0 + 8u;
+        const bool valid_r0 = (r0 < V);
+        const bool valid_r1 = (r1 < V);
+
+        float d[M_TILES][4];
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            d[mt][0] = 0.0f; d[mt][1] = 0.0f; d[mt][2] = 0.0f; d[mt][3] = 0.0f;
+        }
+
+        const uint8_t* row0 = lm_data + (uint64_t)(valid_r0 ? r0 : 0u) * PRUNED_D;
+        const uint8_t* row1 = lm_data + (uint64_t)(valid_r1 ? r1 : 0u) * PRUNED_D;
+
+        for (uint32_t k0 = 0u; k0 < PRUNED_D; k0 += K_TILE) {
+            const uint32_t q0 = k0 >> 2;
+            #pragma unroll
+            for (uint32_t idx = tid; idx < (uint32_t)M_MAX * K_Q4; idx += 128u) {
+                const uint32_t tok = idx >> 5;
+                const uint32_t c   = idx & 31u;
+                const uint32_t cs  = c ^ ((c & 16u) >> 2);
+                if (tok < M) {
+                    const uint64_t off = (uint64_t)tok * (PRUNED_D >> 2) + q0 + c;
+                    smem.x.hi[tok][cs] = h_hi[off];
+                    smem.x.lo[tok][cs] = h_lo[off];
+                } else {
+                    smem.x.hi[tok][cs] = make_uint2(0u, 0u);
+                    smem.x.lo[tok][cs] = make_uint2(0u, 0u);
+                }
+            }
+            __syncthreads();
+
+            const uint32_t k_lane = k0 + t * 32u;
+            const uint4 w0a = valid_r0 ? ld_evict_first_u4(row0 + k_lane,       l2_pol) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w0b = valid_r0 ? ld_evict_first_u4(row0 + k_lane + 16u, l2_pol) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w1a = valid_r1 ? ld_evict_first_u4(row1 + k_lane,       l2_pol) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w1b = valid_r1 ? ld_evict_first_u4(row1 + k_lane + 16u, l2_pol) : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t w0_arr[8] = {w0a.x, w0a.y, w0a.z, w0a.w, w0b.x, w0b.y, w0b.z, w0b.w};
+            const uint32_t w1_arr[8] = {w1a.x, w1a.y, w1a.z, w1a.w, w1b.x, w1b.y, w1b.z, w1b.w};
+
+            #pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                uint32_t a0, a2, a1, a3;
+                e4m3x4_to_bf16x2x2_sm121(w0_arr[s], a0, a2);
+                e4m3x4_to_bf16x2x2_sm121(w1_arr[s], a1, a3);
+                const uint32_t c0 = t * 8u + (uint32_t)s;
+                const uint32_t cs0 = c0 ^ ((c0 & 16u) >> 2);
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    const uint32_t tok = (uint32_t)mt * 8u + g;
+                    const uint2 xh = smem.x.hi[tok][cs0];
+                    const uint2 xl = smem.x.lo[tok][cs0];
+                    mma_m16n8k16_bf16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xh.x, xh.y);
+                    mma_m16n8k16_bf16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xl.x, xl.y);
+                }
+            }
+            __syncthreads();
+        }
+
+        const float sc0 = valid_r0 ? lm_scales[r0] : 0.0f;
+        const float sc1 = valid_r1 ? lm_scales[r1] : 0.0f;
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            if (valid_r0) {
+                const uint64_t p0 = pack_argmax_u64(d[mt][0] * sc0, r0);
+                const uint64_t p1 = pack_argmax_u64(d[mt][1] * sc0, r0);
+                if (p0 > best0[mt]) best0[mt] = p0;
+                if (p1 > best1[mt]) best1[mt] = p1;
+            }
+            if (valid_r1) {
+                const uint64_t p2 = pack_argmax_u64(d[mt][2] * sc1, r1);
+                const uint64_t p3 = pack_argmax_u64(d[mt][3] * sc1, r1);
+                if (p2 > best0[mt]) best0[mt] = p2;
+                if (p3 > best1[mt]) best1[mt] = p3;
+            }
+        }
+    }
+
+    /* Reduce best0/best1 across g = 0..7 within each warp (XOR masks 16, 8, 4 keep t fixed!) */
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        uint64_t b0 = best0[mt];
+        uint64_t b1 = best1[mt];
+        #pragma unroll
+        for (int off = 16; off >= 4; off >>= 1) {
+            const uint64_t o0 = __shfl_xor_sync(0xffffffffu, b0, off);
+            const uint64_t o1 = __shfl_xor_sync(0xffffffffu, b1, off);
+            if (o0 > b0) b0 = o0;
+            if (o1 > b1) b1 = o1;
+        }
+        if (g == 0u) {
+            smem.best[warp][(uint32_t)mt * 8u + 2u * t]      = b0;
+            smem.best[warp][(uint32_t)mt * 8u + 2u * t + 1u] = b1;
+        }
+    }
+    __syncthreads();
+
+    if (tid < M) {
+        uint64_t cta_best = smem.best[0][tid];
+        #pragma unroll
+        for (uint32_t w = 1; w < 4u; ++w) {
+            if (smem.best[w][tid] > cta_best) cta_best = smem.best[w][tid];
+        }
+        if (cta_best > 0ull) {
+            atomicMax((unsigned long long*)&st_arr[tid].best_packed, (unsigned long long)cta_best);
+        }
+        __threadfence();
+        if (atomicAdd(&st_arr[tid].done_ctas, 1u) == gridDim.x - 1u) {
+            const uint64_t final_p = (uint64_t)atomicAdd((unsigned long long*)&st_arr[tid].best_packed, 0ull);
+            argmax_out[tid] = unpack_argmax_idx(final_p);
+        }
+    }
+}
+
 /* ============================================================================
  * Host Launchers (kernels_decode.cu)
  * ============================================================================ */
@@ -2041,6 +2227,23 @@ bool launch_pruned_lm_head_argmax(
     const float* d_mu, const uint8_t* w_data, const float* w_scales,
     const float* d_h, uint32_t M, uint32_t V, uint32_t V_full, cudaStream_t stream)
 {
+    if (M >= 5u && M <= 32u && (((uintptr_t)d_h & 15u) == 0u)) {
+        uint2* h_hi = (uint2*)d_est2;
+        uint2* h_lo = (uint2*)d_est3;
+        lm_head_tc_prep_kernel<<<M, 256, 0, stream>>>(h_hi, h_lo, d_state, d_h);
+        const uint32_t grid = std::min(192u, (V + 63u) / 64u);
+        if (M <= 8u) {
+            lm_head_fp8_tc_argmax_kernel<1><<<grid, 128, 0, stream>>>(
+                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V);
+        } else if (M <= 16u) {
+            lm_head_fp8_tc_argmax_kernel<2><<<grid, 128, 0, stream>>>(
+                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V);
+        } else {
+            lm_head_fp8_tc_argmax_kernel<4><<<grid, 128, 0, stream>>>(
+                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
     pruned_prep_query_kernel<<<M, 256, 0, stream>>>(d_state, d_h, d_mu);
     if (M == 1u) {
         pruned_pass1_kernel<<<PRUNED_PASS1_CTA, 256, 0, stream>>>(
