@@ -194,6 +194,22 @@ struct Qwen4Engine {
     /* Logits buffer ([4, vocab_size] for T<=4 verify/decode) */
     float* d_logits = nullptr;
 
+    /* Exact lossless 4-plane bit-plane Cauchy-Schwarz pruned LM head (D=2048, FP8_ROW) */
+    bool             pruned_ready     = false;
+    float*           d_pruned_mu      = nullptr;
+    uint4*           d_pruned_plane01 = nullptr;
+    uint2*           d_pruned_plane2  = nullptr;
+    uint2*           d_pruned_plane3  = nullptr;
+    float4*          d_pruned_meta01  = nullptr;
+    float4*          d_pruned_meta23  = nullptr;
+    float2*          d_pruned_r2_wn   = nullptr;
+    float*           d_pruned_est2    = nullptr;
+    float*           d_pruned_est3    = nullptr;
+    uint32_t*        d_pruned_surv2   = nullptr;
+    uint32_t*        d_pruned_surv3   = nullptr;
+    uint32_t*        d_pruned_surv4   = nullptr;
+    PrunedHeadState* d_pruned_state   = nullptr;
+
     /* Persistent per-layer states & KV caches */
     std::vector<float*>  d_lin_state; /* GDN [Hv * Dl * Dl] F32 */
     std::vector<float*>  d_lin_hist;  /* GDN [(K-1) * conv_dim] F32 */
@@ -1028,6 +1044,77 @@ static bool run_argmax(Qwen4Engine* eng, uint32_t T) {
     return true;
 }
 
+static bool init_pruned_lm_head(Qwen4Engine* eng) {
+    eng->pruned_ready = false;
+    if (!eng->lm_head.data || eng->lm_head.dtype != Q4GB10_DTYPE_FP8_ROW || eng->lm_head.diag_scale) {
+        return true;
+    }
+    if (eng->cfg.hidden_size != PRUNED_D || eng->cfg.vocab_size < 4096u) {
+        return true;
+    }
+    const uint32_t V = eng->cfg.vocab_size;
+    if (!dev_alloc(eng, &eng->d_pruned_mu,      PRUNED_D, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_plane01, (size_t)V * 32ull, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_plane2,  (size_t)V * 32ull, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_plane3,  (size_t)V * 32ull, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_meta01,  V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_meta23,  V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_r2_wn,   V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_est2,    V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_est3,    V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_surv2,   V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_surv3,   V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_surv4,   V, false)) return false;
+    if (!dev_alloc(eng, &eng->d_pruned_state,   1, true))  return false;
+
+    double* d_mu_f64 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_mu_f64, PRUNED_D * sizeof(double)));
+    cudaError_t err = cudaMemsetAsync(d_mu_f64, 0, PRUNED_D * sizeof(double), eng->stream);
+    if (err != cudaSuccess) { cudaFree(d_mu_f64); return false; }
+
+    pruned_accum_mean_kernel<<<PRUNED_PASS1_CTA, 256, 0, eng->stream>>>(
+        d_mu_f64, (const uint8_t*)eng->lm_head.data, eng->lm_head.scales, V);
+    pruned_finalize_mean_kernel<<<(PRUNED_D + 255u) / 256u, 256, 0, eng->stream>>>(
+        eng->d_pruned_mu, d_mu_f64, V);
+    pruned_build_index_kernel<<<(V + 3u) / 4u, 128, 0, eng->stream>>>(
+        eng->d_pruned_plane01, eng->d_pruned_plane2, eng->d_pruned_plane3,
+        eng->d_pruned_meta01, eng->d_pruned_meta23, eng->d_pruned_r2_wn,
+        (const uint8_t*)eng->lm_head.data, eng->lm_head.scales, eng->d_pruned_mu, V);
+    err = cudaGetLastError();
+    if (err == cudaSuccess) err = cudaStreamSynchronize(eng->stream);
+    cudaFree(d_mu_f64);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "init_pruned_lm_head failed: %s\n", cudaGetErrorString(err));
+        return false;
+    }
+    eng->pruned_ready = true;
+    return true;
+}
+
+static bool run_pruned_lm_head_argmax(Qwen4Engine* eng, const float* d_h, int32_t* d_argmax_out) {
+    const uint32_t V = eng->cfg.vocab_size;
+    pruned_prep_query_kernel<<<1, 256, 0, eng->stream>>>(
+        eng->d_pruned_state, d_h, eng->d_pruned_mu);
+    pruned_pass1_kernel<<<PRUNED_PASS1_CTA, 256, 0, eng->stream>>>(
+        eng->d_pruned_est2, eng->d_pruned_est3, eng->d_pruned_state,
+        eng->d_pruned_plane01, eng->d_pruned_meta01, V);
+    pruned_seed_exact_kernel<<<1, 256, 0, eng->stream>>>(
+        eng->d_pruned_state, (const uint8_t*)eng->lm_head.data, eng->lm_head.scales, d_h);
+    pruned_filter2_kernel<<<PRUNED_PASS1_CTA, 256, 0, eng->stream>>>(
+        eng->d_pruned_surv2, eng->d_pruned_state, eng->d_pruned_est2, eng->d_pruned_r2_wn, V);
+    pruned_refine2_kernel<<<PRUNED_PASS1_CTA, 256, 0, eng->stream>>>(
+        eng->d_pruned_surv3, eng->d_pruned_est3, eng->d_pruned_state,
+        eng->d_pruned_surv2, eng->d_pruned_plane2, eng->d_pruned_meta23, eng->d_pruned_r2_wn);
+    pruned_refine3_kernel<<<96, 256, 0, eng->stream>>>(
+        eng->d_pruned_surv4, eng->d_pruned_state, eng->d_pruned_surv3,
+        eng->d_pruned_est3, eng->d_pruned_plane3, eng->d_pruned_meta23, eng->d_pruned_r2_wn);
+    pruned_verify_finalize_kernel<<<48, 256, 0, eng->stream>>>(
+        d_argmax_out, eng->d_pruned_state, eng->d_pruned_surv4,
+        (const uint8_t*)eng->lm_head.data, eng->lm_head.scales, d_h);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 /* ============================================================================
  * Trunk Forward Pass (Both CUDA-Graph T=1 Decode and General Batch T>=1)
  * ============================================================================ */
@@ -1074,7 +1161,8 @@ static void maybe_dump_probe(
 static bool enqueue_trunk_forward(
     Qwen4Engine* eng, uint32_t pos0, uint32_t T,
     const int32_t* d_tokens, const DecodeControl* ctrl,
-    bool compute_logits, bool all_logit_rows, bool take_snaps)
+    bool compute_logits, bool all_logit_rows, bool take_snaps,
+    bool use_pruned_argmax = false)
 {
     const uint32_t E = eng->cfg.hidden_size;
     const uint32_t hc = eng->cfg.hc_count;
@@ -1168,8 +1256,12 @@ static bool enqueue_trunk_forward(
         } else {
             const float* R_last = eng->d_R + (uint64_t)(T - 1u) * hc_dim;
             if (!run_hc_mix(eng, eng->final_hc, R_last, 1u, false, false)) return false;
-            if (!linear_forward(eng, eng->d_logits, eng->lm_head, eng->d_mixed, 1u, eng->cfg.vocab_size, E)) return false;
-            if (!run_argmax(eng, 1u)) return false;
+            if (use_pruned_argmax && eng->pruned_ready) {
+                if (!run_pruned_lm_head_argmax(eng, eng->d_mixed, eng->d_argmax_out)) return false;
+            } else {
+                if (!linear_forward(eng, eng->d_logits, eng->lm_head, eng->d_mixed, 1u, eng->cfg.vocab_size, E)) return false;
+                if (!run_argmax(eng, 1u)) return false;
+            }
         }
     }
     return true;
@@ -1236,8 +1328,12 @@ static bool run_mtp_forward(
     if (compute_logits) {
         const float* R_last = eng->d_mtp_R + (uint64_t)(T - 1u) * hc_dim;
         if (!run_hc_mix(eng, eng->mtp.final_hc, R_last, 1u, false, false)) return false;
-        if (!linear_forward(eng, eng->d_logits, eng->lm_head, eng->d_mixed, 1u, eng->cfg.vocab_size, E)) return false;
-        if (!run_argmax(eng, 1u)) return false;
+        if (!logits_out && argmax_out && eng->pruned_ready) {
+            if (!run_pruned_lm_head_argmax(eng, eng->d_mixed, eng->d_argmax_out)) return false;
+        } else {
+            if (!linear_forward(eng, eng->d_logits, eng->lm_head, eng->d_mixed, 1u, eng->cfg.vocab_size, E)) return false;
+            if (!run_argmax(eng, 1u)) return false;
+        }
         if (argmax_out) {
             CUDA_CHECK(cudaMemcpyAsync(eng->h_argmax_pinned, eng->d_argmax_out,
                                        sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
@@ -1429,6 +1525,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         }
     }
 
+    if (!init_pruned_lm_head(eng)) return false;
     qwen4_engine_reset(eng);
     return true;
 }
@@ -2370,7 +2467,7 @@ static bool ensure_decode_graph_captured(Qwen4Engine* eng, double* out_capture_m
     const double t0 = now_sec();
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
-    bool ok = enqueue_trunk_forward(eng, 0u, 1u, nullptr, eng->d_ctrl, true, false, false);
+    bool ok = enqueue_trunk_forward(eng, 0u, 1u, nullptr, eng->d_ctrl, true, false, false, eng->pruned_ready);
     cudaError_t end_err = cudaStreamEndCapture(eng->stream, &eng->decode_graph);
     if (!ok || end_err != cudaSuccess) {
         fprintf(stderr, "qwen4_engine: CUDA Graph capture failed (%s)\n", cudaGetErrorString(end_err));
@@ -2394,14 +2491,15 @@ bool qwen4_engine_decode_step(Qwen4Engine* eng,
     CUDA_CHECK(cudaMemcpyAsync(eng->d_ctrl, eng->h_ctrl_pinned,
                                sizeof(DecodeControl), cudaMemcpyHostToDevice, eng->stream));
 
-    if (eng->opts.use_cuda_graph) {
+    const bool need_host_logits = (logits_out != nullptr) || (!eng->opts.greedy && eng->opts.temperature > 0.0f);
+    if (eng->opts.use_cuda_graph && !(need_host_logits && eng->pruned_ready)) {
         if (!ensure_decode_graph_captured(eng, nullptr)) return false;
         CUDA_CHECK(cudaGraphLaunch(eng->decode_graph_exec, eng->stream));
     } else {
-        if (!enqueue_trunk_forward(eng, 0u, 1u, nullptr, eng->d_ctrl, true, false, false)) return false;
+        if (!enqueue_trunk_forward(eng, 0u, 1u, nullptr, eng->d_ctrl, true, false, false,
+                                   !need_host_logits && eng->pruned_ready)) return false;
     }
 
-    const bool need_host_logits = (logits_out != nullptr) || (!eng->opts.greedy && eng->opts.temperature > 0.0f);
     std::vector<float> tmp_logits;
     float* ldst = logits_out;
     if (need_host_logits) {
@@ -2506,7 +2604,8 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
         CUDA_CHECK(cudaMemcpyAsync(eng->d_tokens, prompt_tokens.data() + off,
                                    chunk * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
         if (!enqueue_trunk_forward(eng, eng->pos, chunk, eng->d_tokens, nullptr,
-                                   trunk_compute_last_head, false, false)) {
+                                   trunk_compute_last_head, false, false,
+                                   !need_final_prefill_logits && eng->pruned_ready)) {
             if (dump_fp) fclose(dump_fp);
             return false;
         }

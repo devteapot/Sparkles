@@ -2987,4 +2987,668 @@ static __global__ void argmax_stage2_kernel(
     if (tid == 0u) out_tokens[t] = smem[0].idx;
 }
 
+/* ============================================================================
+ * 11. Exact Lossless Bit-Plane Cauchy-Schwarz Pruned LM Head (D=2048, FP8_ROW)
+ *
+ * Mathematical guarantee:
+ *   For every vocab row r, w'_r = w_r - mu is decomposed into 3 bipolar bit-planes
+ *   s_0, s_1, s_2 in {-1,+1}^2048 via exact FP64 OLS, storing padded L2 residual
+ *   norms r2 = ||w'_r - a2_0 s_0 - a2_1 s_1||_2 and r3 = ||w'_r - sum_p a_p s_p||_2.
+ *   Query h is quantized to B=12 bit-planes h_hat with exact L2 error ||h - h_hat||_2.
+ *   By Cauchy-Schwarz:
+ *     w'_r . h <= e_k(r) + r_k * ||h_hat||_2 + ||w'_r||_2 * ||h - h_hat||_2.
+ *   Pass 1 reads ONLY 2 bit-planes (512 B/row = 127 MB vs 508 MB FP8 -> 4x less DRAM!)
+ *   using native warp XOR + __popc (avoiding SM121's emulated b1 MMA).
+ *   Survivors are refined with plane 2, and final survivors compute the BIT-EXACT
+ *   FP8_ROW dot product identical to gemv_kernel<FP8_ROW, 1>.
+ * ============================================================================ */
+
+static constexpr uint32_t PRUNED_D         = 2048u;
+static constexpr uint32_t PRUNED_B         = 12u;
+static constexpr uint32_t PRUNED_MAXQ      = (1u << PRUNED_B) - 1u; /* 4095 */
+static constexpr int32_t  PRUNED_HALF_DQ   = (int32_t)((PRUNED_D >> 1) * PRUNED_MAXQ); /* 4193280 */
+static constexpr uint32_t PRUNED_PASS1_CTA = 192u;
+
+struct PrunedHeadState {
+    float    h_norm;
+    float    h_hat_norm;
+    float    h_err_eps;
+    float    mu_dot_h;
+    float    delta;
+    float    thresh_raw;
+    uint32_t surv2_count;
+    uint32_t surv3_count;
+    uint32_t surv4_count;
+    uint32_t done_ctas;
+    uint64_t best_packed;
+    uint2    b_planes[PRUNED_B][32];
+    float    cta_best_e[PRUNED_PASS1_CTA];
+    uint32_t cta_best_r[PRUNED_PASS1_CTA];
+};
+
+__device__ __forceinline__ int32_t warp_sum_i32(int32_t v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ double warp_sum_f64(double v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ uint64_t pack_argmax_u64(float val, uint32_t idx) {
+    const uint32_t bits = __float_as_uint(val);
+    const uint32_t ord  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return ((uint64_t)ord << 32) | (uint64_t)(~idx);
+}
+
+__device__ __forceinline__ int32_t unpack_argmax_idx(uint64_t packed) {
+    return (int32_t)(~(uint32_t)(packed & 0xffffffffull));
+}
+
+__device__ __forceinline__ float pruned_exact_fp8_dot_warp(
+    const uint8_t* __restrict__ row, float rscale, const float* __restrict__ h, uint32_t lane)
+{
+    float acc = 0.0f;
+    for (uint32_t k = lane * 16u; k < PRUNED_D; k += 512u) {
+        const uint4 wv = ld_cs_u4(row + k);
+        const float* xt = h + k;
+        acc += fp8_quad_dot(wv.x, *(const float4*)(xt + 0u));
+        acc += fp8_quad_dot(wv.y, *(const float4*)(xt + 4u));
+        acc += fp8_quad_dot(wv.z, *(const float4*)(xt + 8u));
+        acc += fp8_quad_dot(wv.w, *(const float4*)(xt + 12u));
+    }
+    return warp_sum(acc) * rscale;
+}
+
+/* Startup Build 1: Accumulate exact FP64 column mean over FP8_ROW lm_head [V, 2048] */
+static __global__ void __launch_bounds__(256) pruned_accum_mean_kernel(
+    double* __restrict__ mu_f64,
+    const uint8_t* __restrict__ lm_data,
+    const float* __restrict__ lm_scales,
+    uint32_t V)
+{
+    const uint32_t tid = threadIdx.x; /* 256 threads x 8 cols = 2048 cols */
+    const uint32_t col0 = tid * 8u;
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    double s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
+
+    for (uint32_t r = blockIdx.x; r < V; r += gridDim.x) {
+        const double sc = (double)lm_scales[r];
+        const uint2 raw = *(const uint2*)(lm_data + (uint64_t)r * PRUNED_D + col0);
+        const float2 f0 = fp8x2_to_f32x2((uint16_t)(raw.x & 0xffffu));
+        const float2 f1 = fp8x2_to_f32x2((uint16_t)(raw.x >> 16));
+        const float2 f2 = fp8x2_to_f32x2((uint16_t)(raw.y & 0xffffu));
+        const float2 f3 = fp8x2_to_f32x2((uint16_t)(raw.y >> 16));
+        s0 += (double)f0.x * sc; s1 += (double)f0.y * sc;
+        s2 += (double)f1.x * sc; s3 += (double)f1.y * sc;
+        s4 += (double)f2.x * sc; s5 += (double)f2.y * sc;
+        s6 += (double)f3.x * sc; s7 += (double)f3.y * sc;
+    }
+    atomicAdd(mu_f64 + col0 + 0u, s0); atomicAdd(mu_f64 + col0 + 1u, s1);
+    atomicAdd(mu_f64 + col0 + 2u, s2); atomicAdd(mu_f64 + col0 + 3u, s3);
+    atomicAdd(mu_f64 + col0 + 4u, s4); atomicAdd(mu_f64 + col0 + 5u, s5);
+    atomicAdd(mu_f64 + col0 + 6u, s6); atomicAdd(mu_f64 + col0 + 7u, s7);
+}
+
+static __global__ void pruned_finalize_mean_kernel(
+    float* __restrict__ mu_f32, const double* __restrict__ mu_f64, uint32_t V)
+{
+    const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < PRUNED_D) mu_f32[j] = (float)(mu_f64[j] / (double)V);
+}
+
+/* Startup Build 2: Build 4-plane bipolar index (3-plane OLS + greedy 4th residual sign plane) */
+static __global__ void __launch_bounds__(128) pruned_build_index_kernel(
+    uint4* __restrict__ plane01,
+    uint2* __restrict__ plane2,
+    uint2* __restrict__ plane3,
+    float4* __restrict__ meta01,
+    float4* __restrict__ meta23,
+    float2* __restrict__ r2_wn,
+    const uint8_t* __restrict__ lm_data,
+    const float* __restrict__ lm_scales,
+    const float* __restrict__ mu,
+    uint32_t V)
+{
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r = blockIdx.x * 4u + warp;
+    if (r >= V) return;
+
+    const uint8_t* row = lm_data + (uint64_t)r * PRUNED_D;
+    const float rscale = lm_scales[r];
+    const uint32_t k_base = lane * 64u;
+
+    /* Pass A: exact ||w'_r||^2 in FP64 */
+    double sum_sq = 0.0;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        const double w = (double)(e4m3_to_f32(row[k_base + j]) * rscale - mu[k_base + j]);
+        sum_sq += w * w;
+    }
+    sum_sq = warp_sum_f64(sum_sq);
+    const double w_norm = sqrt(sum_sq) * 1.0005;
+    double step = 0.586 * sqrt(sum_sq / (double)PRUNED_D);
+    if (step < 1e-12) step = 1.0;
+    const double inv_step = 1.0 / step;
+
+    /* Pass B: quantize to 3-bit signed uniform code, pack planes 0..2 & accumulate Gram/RHS in FP64 */
+    uint32_t p0_lo = 0u, p0_hi = 0u, p1_lo = 0u, p1_hi = 0u, p2_lo = 0u, p2_hi = 0u;
+    double c0 = 0.0, c1 = 0.0, c2 = 0.0;
+    double g01 = 0.0, g02 = 0.0, g12 = 0.0;
+
+    for (uint32_t j = 0; j < 64u; ++j) {
+        const double w = (double)(e4m3_to_f32(row[k_base + j]) * rscale - mu[k_base + j]);
+        int u = (int)floor(w * inv_step + 4.0);
+        if (u < 0) u = 0;
+        if (u > 7) u = 7;
+        const uint32_t b0 = (uint32_t)((u >> 2) & 1);
+        const uint32_t b1 = (uint32_t)((u >> 1) & 1);
+        const uint32_t b2 = (uint32_t)(u & 1);
+        if (j < 32u) {
+            p0_lo |= (b0 << j);
+            p1_lo |= (b1 << j);
+            p2_lo |= (b2 << j);
+        } else {
+            const uint32_t sh = j - 32u;
+            p0_hi |= (b0 << sh);
+            p1_hi |= (b1 << sh);
+            p2_hi |= (b2 << sh);
+        }
+        const double s0 = b0 ? 1.0 : -1.0;
+        const double s1 = b1 ? 1.0 : -1.0;
+        const double s2 = b2 ? 1.0 : -1.0;
+        c0 += w * s0; c1 += w * s1; c2 += w * s2;
+        g01 += s0 * s1; g02 += s0 * s2; g12 += s1 * s2;
+    }
+
+    c0 = warp_sum_f64(c0); c1 = warp_sum_f64(c1); c2 = warp_sum_f64(c2);
+    g01 = warp_sum_f64(g01); g02 = warp_sum_f64(g02); g12 = warp_sum_f64(g12);
+
+    const double D = (double)PRUNED_D;
+    const double det2 = D * D - g01 * g01;
+    double a2_0, a2_1;
+    if (fabs(det2) > 1e-6) {
+        a2_0 = (D * c0 - g01 * c1) / det2;
+        a2_1 = (D * c1 - g01 * c0) / det2;
+    } else {
+        a2_0 = c0 / D;
+        a2_1 = 0.0;
+    }
+
+    const double C00 = D * D - g12 * g12;
+    const double C01 = -(g01 * D - g12 * g02);
+    const double C02 = g01 * g12 - D * g02;
+    const double C11 = D * D - g02 * g02;
+    const double C12 = -(D * g12 - g01 * g02);
+    const double C22 = D * D - g01 * g01;
+    const double det3 = D * C00 + g01 * C01 + g02 * C02;
+    double a0, a1, a2;
+    if (fabs(det3) > 1e-6) {
+        a0 = (C00 * c0 + C01 * c1 + C02 * c2) / det3;
+        a1 = (C01 * c0 + C11 * c1 + C12 * c2) / det3;
+        a2 = (C02 * c0 + C12 * c1 + C22 * c2) / det3;
+    } else {
+        a0 = a2_0; a1 = a2_1; a2 = 0.0;
+    }
+
+    /* Pass C: exact FP64 residual norms r2, r3 + greedy 4th plane p3 = sign(res3) & a3 = mean(|res3|) */
+    double res2_sq = 0.0, res3_sq = 0.0, abs_res3 = 0.0;
+    uint32_t p3_lo = 0u, p3_hi = 0u;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        const double w = (double)(e4m3_to_f32(row[k_base + j]) * rscale - mu[k_base + j]);
+        const uint32_t sh = (j < 32u) ? j : (j - 32u);
+        const uint32_t b0 = (((j < 32u) ? p0_lo : p0_hi) >> sh) & 1u;
+        const uint32_t b1 = (((j < 32u) ? p1_lo : p1_hi) >> sh) & 1u;
+        const uint32_t b2 = (((j < 32u) ? p2_lo : p2_hi) >> sh) & 1u;
+        const double s0 = b0 ? 1.0 : -1.0;
+        const double s1 = b1 ? 1.0 : -1.0;
+        const double s2 = b2 ? 1.0 : -1.0;
+        const double d2 = w - a2_0 * s0 - a2_1 * s1;
+        const double d3 = w - a0 * s0 - a1 * s1 - a2 * s2;
+        res2_sq += d2 * d2;
+        res3_sq += d3 * d3;
+        abs_res3 += fabs(d3);
+        const uint32_t b3 = (d3 >= 0.0) ? 1u : 0u;
+        if (j < 32u) p3_lo |= (b3 << j);
+        else         p3_hi |= (b3 << sh);
+    }
+    res2_sq  = warp_sum_f64(res2_sq);
+    res3_sq  = warp_sum_f64(res3_sq);
+    abs_res3 = warp_sum_f64(abs_res3);
+    const double a3 = abs_res3 / D;
+
+    /* Pass D: exact FP64 residual norm r4 = ||res3 - a3 * s3||_2 */
+    double res4_sq = 0.0;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        const double w = (double)(e4m3_to_f32(row[k_base + j]) * rscale - mu[k_base + j]);
+        const uint32_t sh = (j < 32u) ? j : (j - 32u);
+        const uint32_t b0 = (((j < 32u) ? p0_lo : p0_hi) >> sh) & 1u;
+        const uint32_t b1 = (((j < 32u) ? p1_lo : p1_hi) >> sh) & 1u;
+        const uint32_t b2 = (((j < 32u) ? p2_lo : p2_hi) >> sh) & 1u;
+        const uint32_t b3 = (((j < 32u) ? p3_lo : p3_hi) >> sh) & 1u;
+        const double s0 = b0 ? 1.0 : -1.0;
+        const double s1 = b1 ? 1.0 : -1.0;
+        const double s2 = b2 ? 1.0 : -1.0;
+        const double s3 = b3 ? 1.0 : -1.0;
+        const double d4 = w - a0 * s0 - a1 * s1 - a2 * s2 - a3 * s3;
+        res4_sq += d4 * d4;
+    }
+    res4_sq = warp_sum_f64(res4_sq);
+
+    plane01[(uint64_t)r * 32u + lane] = make_uint4(p0_lo, p0_hi, p1_lo, p1_hi);
+    plane2[(uint64_t)r * 32u + lane]  = make_uint2(p2_lo, p2_hi);
+    plane3[(uint64_t)r * 32u + lane]  = make_uint2(p3_lo, p3_hi);
+    if (lane == 0u) {
+        const float r2 = (float)(sqrt(res2_sq) * 1.0005);
+        const float r3 = (float)(sqrt(res3_sq) * 1.0005);
+        const float r4 = (float)(sqrt(res4_sq) * 1.0005);
+        meta01[r] = make_float4((float)a2_0, (float)a2_1, (float)a0, (float)a1);
+        meta23[r] = make_float4((float)a2,   (float)a3,   r3,        r4);
+        r2_wn[r]  = make_float2(r2, (float)w_norm);
+    }
+}
+
+/* Decode Step 1: Quantize query h into 12 bit-planes, compute norms & reset state (1 CTA, 256 threads) */
+static __global__ void __launch_bounds__(256) pruned_prep_query_kernel(
+    PrunedHeadState* __restrict__ st,
+    const float* __restrict__ h,
+    const float* __restrict__ mu)
+{
+    __shared__ float    sh_h[PRUNED_D];
+    __shared__ uint16_t sh_q[PRUNED_D];
+    __shared__ float    s_red[32];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    if (tid < PRUNED_PASS1_CTA) {
+        st->cta_best_e[tid] = -FLT_MAX;
+        st->cta_best_r[tid] = 0u;
+    }
+
+    float l_max = 0.0f, l_hsq = 0.0f, l_muh = 0.0f;
+    for (uint32_t j = tid; j < PRUNED_D; j += 256u) {
+        const float hv = h[j];
+        sh_h[j] = hv;
+        l_max = fmaxf(l_max, fabsf(hv));
+        l_hsq = fmaf(hv, hv, l_hsq);
+        l_muh = fmaf(mu[j], hv, l_muh);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) l_max = fmaxf(l_max, __shfl_xor_sync(0xffffffffu, l_max, off));
+    if (lane == 0u) s_red[warp] = l_max;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 8u) ? s_red[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+        if (lane == 0u) s_red[0] = v;
+    }
+    __syncthreads();
+    const float h_max = s_red[0];
+    const float h_sq  = block_sum(l_hsq, s_red);
+    const float mu_h  = block_sum(l_muh, s_red);
+    const float delta = (h_max > 0.0f) ? (2.0f * h_max / (float)PRUNED_MAXQ) : 0.0f;
+    const float inv_delta = (delta > 0.0f) ? (1.0f / delta) : 0.0f;
+
+    float l_hat_sq = 0.0f, l_err_sq = 0.0f;
+    for (uint32_t j = tid; j < PRUNED_D; j += 256u) {
+        const float hv = sh_h[j];
+        int q = (delta > 0.0f) ? (int)rintf((hv + h_max) * inv_delta) : 0;
+        if (q < 0) q = 0;
+        if (q > (int)PRUNED_MAXQ) q = (int)PRUNED_MAXQ;
+        sh_q[j] = (uint16_t)q;
+        const float hh = fmaf((float)q, delta, -h_max);
+        const float er = hv - hh;
+        l_hat_sq = fmaf(hh, hh, l_hat_sq);
+        l_err_sq = fmaf(er, er, l_err_sq);
+    }
+    const float h_hat_sq = block_sum(l_hat_sq, s_red);
+    const float h_err_sq = block_sum(l_err_sq, s_red);
+    __syncthreads();
+
+    for (uint32_t b = warp; b < PRUNED_B; b += 8u) {
+        const uint32_t base = lane * 64u;
+        uint32_t lo = 0u, hi = 0u;
+        #pragma unroll
+        for (uint32_t j = 0; j < 32u; ++j) {
+            lo |= (((uint32_t)(sh_q[base + j] >> b) & 1u) << j);
+            hi |= (((uint32_t)(sh_q[base + 32u + j] >> b) & 1u) << j);
+        }
+        st->b_planes[b][lane] = make_uint2(lo, hi);
+    }
+
+    if (tid == 0u) {
+        const float h_norm = sqrtf(h_sq);
+        st->h_norm      = h_norm;
+        st->h_hat_norm  = sqrtf(h_hat_sq) * 1.0005f;
+        st->h_err_eps   = sqrtf(h_err_sq) * 1.001f + 1e-6f * h_norm;
+        st->mu_dot_h    = mu_h;
+        st->delta       = delta;
+        st->surv2_count = 0u;
+        st->surv3_count = 0u;
+        st->surv4_count = 0u;
+        st->done_ctas   = 0u;
+        st->best_packed = 0ull;
+    }
+}
+
+/* Decode Step 2: 2-plane streaming scan over all V rows (writes BOTH est2 and est3_part to L2!) */
+static __global__ void __launch_bounds__(256) pruned_pass1_kernel(
+    float* __restrict__ est2,
+    float* __restrict__ est3,
+    PrunedHeadState* __restrict__ st,
+    const uint4* __restrict__ plane01,
+    const float4* __restrict__ meta01,
+    uint32_t V)
+{
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    uint2 bp[PRUNED_B];
+    #pragma unroll
+    for (uint32_t b = 0; b < PRUNED_B; ++b) {
+        bp[b] = st->b_planes[b][lane];
+    }
+    const float delta = st->delta;
+
+    const uint32_t warp_global = blockIdx.x * 8u + warp;
+    const uint32_t total_warps = gridDim.x * 8u;
+
+    float    best_e = -FLT_MAX;
+    uint32_t best_r = 0u;
+
+    for (uint32_t r = warp_global; r < V; r += total_warps) {
+        const uint4 p01 = ld_cs_u4(plane01 + (uint64_t)r * 32u + lane);
+        int32_t c0 = 0, c1 = 0;
+        #pragma unroll
+        for (uint32_t b = 0; b < PRUNED_B; ++b) {
+            const uint32_t qx = bp[b].x;
+            const uint32_t qy = bp[b].y;
+            const int32_t w0 = __popc(p01.x ^ qx) + __popc(p01.y ^ qy);
+            const int32_t w1 = __popc(p01.z ^ qx) + __popc(p01.w ^ qy);
+            c0 += (w0 << b);
+            c1 += (w1 << b);
+        }
+        const int32_t s0 = warp_sum_i32(c0);
+        const int32_t s1 = warp_sum_i32(c1);
+        if (lane == 0u) {
+            const float d0 = delta * (float)(PRUNED_HALF_DQ - s0);
+            const float d1 = delta * (float)(PRUNED_HALF_DQ - s1);
+            const float4 m01 = meta01[r];
+            const float e2  = fmaf(m01.x, d0, m01.y * d1);
+            const float e3p = fmaf(m01.z, d0, m01.w * d1);
+            est2[r] = e2;
+            est3[r] = e3p;
+            if (e2 > best_e) {
+                best_e = e2;
+                best_r = r;
+            }
+        }
+    }
+
+    __shared__ float    sw_e[8];
+    __shared__ uint32_t sw_r[8];
+    if (lane == 0u) {
+        sw_e[warp] = best_e;
+        sw_r[warp] = best_r;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float be = sw_e[0];
+        uint32_t br = sw_r[0];
+        #pragma unroll
+        for (uint32_t w = 1; w < 8u; ++w) {
+            if (sw_e[w] > be) { be = sw_e[w]; br = sw_r[w]; }
+        }
+        st->cta_best_e[blockIdx.x] = be;
+        st->cta_best_r[blockIdx.x] = br;
+    }
+}
+
+/* Decode Step 3: Exact FP8_ROW evaluation of top-7 CTA candidates + row 0 to set lossless threshold */
+static __global__ void __launch_bounds__(256) pruned_seed_exact_kernel(
+    PrunedHeadState* __restrict__ st,
+    const uint8_t* __restrict__ lm_data,
+    const float* __restrict__ lm_scales,
+    const float* __restrict__ h)
+{
+    __shared__ uint32_t s_cands[8];
+    __shared__ float    s_vals[8];
+    __shared__ float    s_ce[PRUNED_PASS1_CTA];
+    __shared__ uint32_t s_cr[PRUNED_PASS1_CTA];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    if (tid < PRUNED_PASS1_CTA) {
+        s_ce[tid] = st->cta_best_e[tid];
+        s_cr[tid] = st->cta_best_r[tid];
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        for (uint32_t k = 0; k < 7u; ++k) {
+            float be = -FLT_MAX;
+            uint32_t bi = 0u;
+            for (uint32_t i = 0; i < PRUNED_PASS1_CTA; ++i) {
+                if (s_ce[i] > be) { be = s_ce[i]; bi = i; }
+            }
+            s_cands[k] = s_cr[bi];
+            s_ce[bi] = -FLT_MAX;
+        }
+        s_cands[7] = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t r = s_cands[warp];
+    const float val = pruned_exact_fp8_dot_warp(lm_data + (uint64_t)r * PRUNED_D, lm_scales[r], h, lane);
+    if (lane == 0u) s_vals[warp] = val;
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint64_t best_p = pack_argmax_u64(s_vals[0], s_cands[0]);
+        float best_v = s_vals[0];
+        for (uint32_t w = 1; w < 8u; ++w) {
+            const uint64_t p = pack_argmax_u64(s_vals[w], s_cands[w]);
+            if (p > best_p) { best_p = p; best_v = s_vals[w]; }
+        }
+        st->best_packed = best_p;
+        st->thresh_raw  = best_v - st->mu_dot_h - 2e-3f * st->h_norm - 1e-4f * fabsf(st->mu_dot_h) - 1e-5f;
+    }
+}
+
+/* Decode Step 4: Fast L2-hot Cauchy-Schwarz filter on 2-plane upper bounds */
+static __global__ void __launch_bounds__(256) pruned_filter2_kernel(
+    uint32_t* __restrict__ surv2_rows,
+    PrunedHeadState* __restrict__ st,
+    const float* __restrict__ est2,
+    const float2* __restrict__ r2_wn,
+    uint32_t V)
+{
+    const float h_hat_norm = st->h_hat_norm;
+    const float h_err_eps  = st->h_err_eps;
+    const float thresh_raw = st->thresh_raw;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t r_base = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t V_aligned = ((V + 31u) / 32u) * 32u;
+
+    for (uint32_t r = r_base; r < V_aligned; r += stride) {
+        bool keep = false;
+        if (r < V) {
+            const float2 rw = r2_wn[r];
+            const float ub2 = fmaf(rw.y, h_err_eps, fmaf(rw.x, h_hat_norm, est2[r]));
+            keep = (ub2 >= thresh_raw);
+        }
+        const uint32_t ballot = __ballot_sync(0xffffffffu, keep);
+        if (ballot != 0u) {
+            uint32_t base_off = 0u;
+            if (lane == 0u) base_off = atomicAdd(&st->surv2_count, (uint32_t)__popc(ballot));
+            base_off = __shfl_sync(0xffffffffu, base_off, 0);
+            if (keep) {
+                const uint32_t pos = base_off + (uint32_t)__popc(ballot & ((1u << lane) - 1u));
+                surv2_rows[pos] = r;
+            }
+        }
+    }
+}
+
+/* Decode Step 5: 3-plane refinement ONLY reading plane2 (256 B/row — 3x less DRAM than before!) */
+static __global__ void __launch_bounds__(256) pruned_refine2_kernel(
+    uint32_t* __restrict__ surv3_rows,
+    float* __restrict__ est3,
+    PrunedHeadState* __restrict__ st,
+    const uint32_t* __restrict__ surv2_rows,
+    const uint2* __restrict__ plane2,
+    const float4* __restrict__ meta23,
+    const float2* __restrict__ r2_wn)
+{
+    const uint32_t n_surv2 = st->surv2_count;
+    if (n_surv2 == 0u) return;
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp_global = blockIdx.x * 8u + warp;
+    const uint32_t total_warps = gridDim.x * 8u;
+
+    uint2 bp[PRUNED_B];
+    #pragma unroll
+    for (uint32_t b = 0; b < PRUNED_B; ++b) bp[b] = st->b_planes[b][lane];
+
+    const float delta      = st->delta;
+    const float h_hat_norm = st->h_hat_norm;
+    const float h_err_eps  = st->h_err_eps;
+    const float thresh_raw = st->thresh_raw;
+
+    for (uint32_t idx = warp_global; idx < n_surv2; idx += total_warps) {
+        const uint32_t r = surv2_rows[idx];
+        const uint2 p2 = ld_stream_256b_u2(plane2 + (uint64_t)r * 32u + lane);
+        int32_t c2 = 0;
+        #pragma unroll
+        for (uint32_t b = 0; b < PRUNED_B; ++b) {
+            const int32_t w2 = __popc(p2.x ^ bp[b].x) + __popc(p2.y ^ bp[b].y);
+            c2 += (w2 << b);
+        }
+        const int32_t s2 = warp_sum_i32(c2);
+        if (lane == 0u) {
+            const float d2  = delta * (float)(PRUNED_HALF_DQ - s2);
+            const float4 m23 = meta23[r];
+            const float e3  = fmaf(m23.x, d2, est3[r]);
+            est3[r] = e3;
+            const float wn  = r2_wn[r].y;
+            const float ub3 = fmaf(wn, h_err_eps, fmaf(m23.z, h_hat_norm, e3));
+            if (ub3 >= thresh_raw) {
+                const uint32_t pos = atomicAdd(&st->surv3_count, 1u);
+                surv3_rows[pos] = r;
+            }
+        }
+    }
+}
+
+/* Decode Step 6: 4-plane refinement ONLY reading plane3 (256 B/row) for Pass-2 survivors */
+static __global__ void __launch_bounds__(256) pruned_refine3_kernel(
+    uint32_t* __restrict__ surv4_rows,
+    PrunedHeadState* __restrict__ st,
+    const uint32_t* __restrict__ surv3_rows,
+    const float* __restrict__ est3,
+    const uint2* __restrict__ plane3,
+    const float4* __restrict__ meta23,
+    const float2* __restrict__ r2_wn)
+{
+    const uint32_t n_surv3 = st->surv3_count;
+    if (n_surv3 == 0u) return;
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp_global = blockIdx.x * 8u + warp;
+    const uint32_t total_warps = gridDim.x * 8u;
+
+    uint2 bp[PRUNED_B];
+    #pragma unroll
+    for (uint32_t b = 0; b < PRUNED_B; ++b) bp[b] = st->b_planes[b][lane];
+
+    const float delta      = st->delta;
+    const float h_hat_norm = st->h_hat_norm;
+    const float h_err_eps  = st->h_err_eps;
+    const float thresh_raw = st->thresh_raw;
+
+    for (uint32_t idx = warp_global; idx < n_surv3; idx += total_warps) {
+        const uint32_t r = surv3_rows[idx];
+        const uint2 p3 = ld_stream_256b_u2(plane3 + (uint64_t)r * 32u + lane);
+        int32_t c3 = 0;
+        #pragma unroll
+        for (uint32_t b = 0; b < PRUNED_B; ++b) {
+            const int32_t w3 = __popc(p3.x ^ bp[b].x) + __popc(p3.y ^ bp[b].y);
+            c3 += (w3 << b);
+        }
+        const int32_t s3 = warp_sum_i32(c3);
+        if (lane == 0u) {
+            const float d3  = delta * (float)(PRUNED_HALF_DQ - s3);
+            const float4 m23 = meta23[r];
+            const float wn  = r2_wn[r].y;
+            const float e4  = fmaf(m23.y, d3, est3[r]);
+            const float ub4 = fmaf(wn, h_err_eps, fmaf(m23.w, h_hat_norm, e4));
+            if (ub4 >= thresh_raw) {
+                const uint32_t pos = atomicAdd(&st->surv4_count, 1u);
+                surv4_rows[pos] = r;
+            }
+        }
+    }
+}
+
+/* Decode Step 7: Bit-exact FP8_ROW verification ONLY on Pass-3 survivors + global argmax finalize */
+static __global__ void __launch_bounds__(256) pruned_verify_finalize_kernel(
+    int32_t* __restrict__ argmax_out,
+    PrunedHeadState* __restrict__ st,
+    const uint32_t* __restrict__ surv4_rows,
+    const uint8_t* __restrict__ lm_data,
+    const float* __restrict__ lm_scales,
+    const float* __restrict__ h)
+{
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_surv4 = st->surv4_count;
+    const uint32_t warp_global = blockIdx.x * 8u + warp;
+    const uint32_t total_warps = gridDim.x * 8u;
+
+    uint64_t local_best = 0ull;
+    for (uint32_t idx = warp_global; idx < n_surv4; idx += total_warps) {
+        const uint32_t r = surv4_rows[idx];
+        const float val = pruned_exact_fp8_dot_warp(lm_data + (uint64_t)r * PRUNED_D, lm_scales[r], h, lane);
+        if (lane == 0u) {
+            const uint64_t p = pack_argmax_u64(val, r);
+            if (p > local_best) local_best = p;
+        }
+    }
+
+    __shared__ uint64_t sw_best[8];
+    if (lane == 0u) sw_best[warp] = local_best;
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint64_t cta_best = sw_best[0];
+        #pragma unroll
+        for (uint32_t w = 1; w < 8u; ++w) {
+            if (sw_best[w] > cta_best) cta_best = sw_best[w];
+        }
+        if (cta_best > 0ull) {
+            atomicMax((unsigned long long*)&st->best_packed, (unsigned long long)cta_best);
+        }
+        __threadfence();
+        if (atomicAdd(&st->done_ctas, 1u) == gridDim.x - 1u) {
+            const uint64_t final_p = (uint64_t)atomicAdd((unsigned long long*)&st->best_packed, 0ull);
+            argmax_out[0] = unpack_argmax_idx(final_p);
+        }
+    }
+}
+
 } /* namespace qwen4 */
