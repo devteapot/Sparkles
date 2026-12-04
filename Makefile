@@ -8,7 +8,18 @@ BUILD_DIR := build
 ENGINE    := $(BUILD_DIR)/qwen4_engine
 TEST_BIN  := $(BUILD_DIR)/test_engine_parity
 
-HEADERS   := src/q4gb10_format.h src/qwen4_config.h src/qwen4_kernels.cuh src/qwen4_tokenizer.h
+HOST_HEADERS   := src/q4gb10_format.h src/qwen4_config.h src/qwen4_kernels.h src/qwen4_tokenizer.h
+KERNEL_HEADERS := src/q4gb10_format.h src/qwen4_kernels.h src/qwen4_common.cuh
+
+KERNEL_SRCS := \
+	src/kernels_decode.cu \
+	src/kernels_moe.cu \
+	src/kernels_gdn_ple.cu \
+	src/kernels_qsa.cu \
+	src/kernels_prefill_hc.cu
+
+KERNEL_OBJS := $(patsubst src/%.cu,$(BUILD_DIR)/%.o,$(KERNEL_SRCS))
+ENGINE_OBJS := $(BUILD_DIR)/qwen4_engine.o $(KERNEL_OBJS)
 
 .PHONY: all clean test
 
@@ -17,17 +28,23 @@ all: $(ENGINE)
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/qwen4_engine.o: src/qwen4_engine.cu $(HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/kernels_%.o: src/kernels_%.cu $(KERNEL_HEADERS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/main.o: src/main.cu $(HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/qwen4_engine.o: src/qwen4_engine.cu $(HOST_HEADERS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(ENGINE): $(BUILD_DIR)/qwen4_engine.o $(BUILD_DIR)/main.o
+$(BUILD_DIR)/main.o: src/main.cu src/q4gb10_format.h src/qwen4_config.h src/qwen4_tokenizer.h | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(ENGINE): $(ENGINE_OBJS) $(BUILD_DIR)/main.o
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
-$(TEST_BIN): tests/test_engine_parity.cu $(BUILD_DIR)/qwen4_engine.o $(HEADERS) | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) tests/test_engine_parity.cu $(BUILD_DIR)/qwen4_engine.o -o $@ $(LDFLAGS)
+$(BUILD_DIR)/test_engine_parity.o: tests/test_engine_parity.cu $(HOST_HEADERS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(TEST_BIN): $(BUILD_DIR)/test_engine_parity.o $(ENGINE_OBJS)
+	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
 test: $(TEST_BIN)
 	./$(TEST_BIN)

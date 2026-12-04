@@ -15,7 +15,7 @@
 
 #include "q4gb10_format.h"
 #include "qwen4_config.h"
-#include "qwen4_kernels.cuh"
+#include "qwen4_kernels.h"
 #include "qwen4_tokenizer.h"
 
 #include <cuda_runtime.h>
@@ -1368,20 +1368,7 @@ static bool test_linear_kernels() {
             assert(cudaMalloc(&d_y, (size_t)T * N * 4) == cudaSuccess);
             assert(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess);
 
-            dim3 grid((N + 3u) / 4u);
-            if (dtypes[di] == Q4GB10_DTYPE_BF16) {
-                if (T == 1) qwen4::gemv_kernel<Q4GB10_DTYPE_BF16, 1><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
-                else if (T == 2) qwen4::gemv_kernel<Q4GB10_DTYPE_BF16, 2><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
-                else qwen4::gemv_kernel<Q4GB10_DTYPE_BF16, 4><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
-            } else if (dtypes[di] == Q4GB10_DTYPE_FP8_ROW) {
-                if (T == 1) qwen4::gemv_kernel<Q4GB10_DTYPE_FP8_ROW, 1><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
-                else if (T == 2) qwen4::gemv_kernel<Q4GB10_DTYPE_FP8_ROW, 2><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
-                else qwen4::gemv_kernel<Q4GB10_DTYPE_FP8_ROW, 4><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
-            } else {
-                if (T == 1) qwen4::gemv_kernel<Q4GB10_DTYPE_NVFP4, 1><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
-                else if (T == 2) qwen4::gemv_kernel<Q4GB10_DTYPE_NVFP4, 2><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
-                else qwen4::gemv_kernel<Q4GB10_DTYPE_NVFP4, 4><<<grid, 128>>>(d_y, wt.data, wt.block_scales, wt.scales, d_x, T, N, K, Kp);
-            }
+            assert(qwen4::launch_gemv_basic(dtypes[di], T, d_y, wt.data, wt.block_scales, wt.scales, d_x, N, K, Kp, 0));
             assert(cudaDeviceSynchronize() == cudaSuccess);
 
             std::vector<float> got((size_t)T * N), ref((size_t)T * N);
