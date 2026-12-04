@@ -1460,9 +1460,41 @@ static bool run_moe_block(
     const bool use_tc_moe = (moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 &&
                              moe.exp_up.dtype   == Q4GB10_DTYPE_NVFP4 &&
                              moe.exp_down.dtype == Q4GB10_DTYPE_NVFP4 &&
-                             (E & 63u) == 0u && (Ep & 63u) == 0u &&
-                             (FF & 63u) == 0u && (FFp & 63u) == 0u);
-    if (use_tc_moe) {
+                             (E & 127u) == 0u && (Ep & 127u) == 0u &&
+                             (FF & 127u) == 0u && (FFp & 127u) == 0u);
+    const uint32_t Tp_moe = (uint32_t)q4gb10_align_up(T, 16ull);
+    const bool use_nvfp4_moe = use_tc_moe && (eng->opts.prefill_mode != 2u) &&
+                               (T >= 16u) && (Tp_moe <= eng->Tp_cap) && (E <= eng->max_linear_K);
+    bool x_fp8_for_shared_ready = false;
+    if (use_nvfp4_moe) {
+        /* Use d_x_nvfp4_q, d_x_nvfp4_sf, d_lt_x_scale for x_q/x_sf/x_gsc (zero extra alloc!) */
+        quant_f32_to_nvfp4_pertoken_kernel<<<T, 128, 0, eng->stream>>>(
+            eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf, eng->d_lt_x_scale, eng->d_mixed, T, E);
+        CUDA_CHECK(cudaGetLastError());
+
+        __half* mid_f16    = (__half*)eng->d_mid;
+        uint8_t* mid_q     = (uint8_t*)eng->d_mid + (uint64_t)eng->T_cap * NS * FF * 2ull;
+        uint8_t* mid_sf    = mid_q + (uint64_t)eng->T_cap * NS * (FF >> 1);
+        float* mid_gsc     = (float*)((uint8_t*)eng->d_mid + (uint64_t)eng->T_cap * NS * FF * 3ull);
+        __half* part_f16   = (__half*)eng->d_part;
+
+        moe_prefill_nvfp4_tc_gate_up_kernel<<<dim3((FF + 63u) / 64u, NE), 256, 0, eng->stream>>>(
+            mid_f16, eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf, eng->d_lt_x_scale, eng->d_moe_lists, eng->d_moe_counts,
+            (const uint8_t*)moe.exp_gate.data, moe.exp_gate.block_scales, moe.exp_gate.scales,
+            (const uint8_t*)moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales,
+            NS, FF, E, Ep, eng->T_cap, g_eds, g_ess);
+        CUDA_CHECK(cudaGetLastError());
+
+        quant_f16_to_nvfp4_pertoken_kernel<<<(T * NS + 3u) / 4u, 128, 0, eng->stream>>>(
+            mid_q, mid_sf, mid_gsc, mid_f16, T * NS, FF);
+        CUDA_CHECK(cudaGetLastError());
+
+        moe_prefill_nvfp4_tc_down_kernel<<<dim3((E + 127u) / 128u, NE), 256, 0, eng->stream>>>(
+            part_f16, mid_q, mid_sf, mid_gsc, eng->d_moe_lists, eng->d_moe_counts,
+            (const uint8_t*)moe.exp_down.data, moe.exp_down.block_scales, moe.exp_down.scales,
+            E, FF, FFp, eng->T_cap, d_eds, d_ess);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (use_tc_moe) {
         /* Reuse d_x_bf16 / d_mid / d_part as FP16 buffers -> 2x smaller DRAM & 128-bit uint4 loads! */
         __half* x_f16    = (__half*)eng->d_x_bf16;
         __half* mid_f16  = (__half*)eng->d_mid;
@@ -1518,11 +1550,14 @@ static bool run_moe_block(
     }
 
     /* Shared expert via cuBLASLt FP8 / BF16 Tensor Cores (reusing d_x_fp8 across shared_gate & shared_up!) */
+    const bool sh_reuse_gate = x_fp8_for_shared_ready && (eng->cublas_lt && eng->opts.prefill_mode == 1u && T >= 32u &&
+                               !moe.shared_gate.diag_scale &&
+                               (moe.shared_gate.dtype == Q4GB10_DTYPE_FP8_ROW || moe.shared_gate.dtype == Q4GB10_DTYPE_NVFP4));
     const bool sh_reuse_up = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T >= 32u &&
                               !moe.shared_gate.diag_scale && !moe.shared_up.diag_scale &&
                               (moe.shared_gate.dtype == Q4GB10_DTYPE_FP8_ROW || moe.shared_gate.dtype == Q4GB10_DTYPE_NVFP4) &&
                               (moe.shared_up.dtype   == Q4GB10_DTYPE_FP8_ROW || moe.shared_up.dtype   == Q4GB10_DTYPE_NVFP4));
-    if (!linear_forward(eng, eng->d_sh_gate, moe.shared_gate, eng->d_mixed, T, FF, E)) return false;
+    if (!linear_forward(eng, eng->d_sh_gate, moe.shared_gate, eng->d_mixed, T, FF, E, nullptr, sh_reuse_gate)) return false;
     if (!linear_forward(eng, eng->d_sh_up,   moe.shared_up,   eng->d_mixed, T, FF, E, nullptr, sh_reuse_up)) return false;
     const uint64_t sh_n = (uint64_t)T * FF;
     swiglu_mul_kernel<<<(sh_n + 255u) / 256u, 256, 0, eng->stream>>>(eng->d_sh_mid, eng->d_sh_gate, eng->d_sh_up, sh_n);
