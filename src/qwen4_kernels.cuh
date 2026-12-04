@@ -1966,17 +1966,19 @@ __device__ __forceinline__ uint2 pack_bf16x4(const float4& v) {
  * Specialized for Qwen4 E=2048, hc=4 (hc_dim=8192): Grid = Tp, Block = 512 (4 sub-groups of 128 threads).
  * When XN_BF16=true, stores d_xn in BF16 (33.5 MB vs 67.1 MB = 2x less DRAM write+read!).
  * Eliminates 3x 67 MB DRAM passes over d_xn per HC block (norm + quant + inject in ONE kernel, ZERO spills)! */
-template <bool COMBINE, bool XN_BF16 = false>
+/* BLK_MODE: 0=no combine, 1=FP32 blk, 2=raw BF16 blk * w_sc * x_sc, 3=raw FP32 blk * w_sc * x_sc */
+template <int BLK_MODE, bool XN_BF16 = false>
 static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_kernel(
     float* __restrict__ R,
     void* __restrict__ xn,
     uint8_t* __restrict__ x_fp8,
     float* __restrict__ x_scales,
     float* __restrict__ inj_buf,
-    const float* __restrict__ blk,
+    const void* __restrict__ blk,
     const float* __restrict__ gamma,
     const __nv_bfloat16* __restrict__ inj_w,
-    uint32_t T, uint32_t Tp, float eps)
+    uint32_t T, uint32_t Tp, float eps,
+    const float* __restrict__ blk_w_scales = nullptr)
 {
     const uint32_t t = blockIdx.x;
     if (t >= Tp) return;
@@ -1995,10 +1997,10 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     const uint32_t warp = tid >> 5;      /* warp 0..15 within CTA */
     const uint32_t lane = tid & 31u;
 
-    const float w_inj = COMBINE ? (2.0f * dev_sigmoid(inj_buf[(uint64_t)t * 4u + s] * 0.25f)) : 0.0f;
+    const float w_inj = (BLK_MODE > 0) ? (2.0f * dev_sigmoid(inj_buf[(uint64_t)t * 4u + s] * 0.25f)) : 0.0f;
+    const float blk_xsc = (BLK_MODE >= 2) ? x_scales[t] : 1.0f;
 
     float4* R4 = (float4*)(R + ((uint64_t)t * 4u + s) * 2048ull);
-    const float4* b4 = COMBINE ? (const float4*)(blk + (uint64_t)t * 2048ull) : nullptr;
     const float4* g4 = (const float4*)(gamma + (uint64_t)s * 2048ull);
 
     float4 v0 = R4[ltid + 0u];
@@ -2006,7 +2008,8 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     float4 v2 = R4[ltid + 256u];
     float4 v3 = R4[ltid + 384u];
 
-    if constexpr (COMBINE) {
+    if constexpr (BLK_MODE == 1) {
+        const float4* b4 = (const float4*)((const float*)blk + (uint64_t)t * 2048ull);
         const float4 b0 = b4[ltid + 0u];
         const float4 b1 = b4[ltid + 128u];
         const float4 b2 = b4[ltid + 256u];
@@ -2015,6 +2018,30 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
         v1 = make_float4(fmaf(w_inj, b1.x, v1.x), fmaf(w_inj, b1.y, v1.y), fmaf(w_inj, b1.z, v1.z), fmaf(w_inj, b1.w, v1.w));
         v2 = make_float4(fmaf(w_inj, b2.x, v2.x), fmaf(w_inj, b2.y, v2.y), fmaf(w_inj, b2.z, v2.z), fmaf(w_inj, b2.w, v2.w));
         v3 = make_float4(fmaf(w_inj, b3.x, v3.x), fmaf(w_inj, b3.y, v3.y), fmaf(w_inj, b3.z, v3.z), fmaf(w_inj, b3.w, v3.w));
+        R4[ltid + 0u]   = v0;
+        R4[ltid + 128u] = v1;
+        R4[ltid + 256u] = v2;
+        R4[ltid + 384u] = v3;
+    } else if constexpr (BLK_MODE >= 2) {
+        const float4* ws4 = (const float4*)blk_w_scales;
+        const float w_comb = w_inj * blk_xsc;
+        float4 b0, b1, b2, b3;
+        if constexpr (BLK_MODE == 2) {
+            const uint2* b2p = (const uint2*)((const __nv_bfloat16*)blk + (uint64_t)t * 2048ull);
+            const uint2 r0 = b2p[ltid + 0u], r1 = b2p[ltid + 128u], r2 = b2p[ltid + 256u], r3 = b2p[ltid + 384u];
+            b0 = make_float4(bf16x2_lo_f32(r0.x), bf16x2_hi_f32(r0.x), bf16x2_lo_f32(r0.y), bf16x2_hi_f32(r0.y));
+            b1 = make_float4(bf16x2_lo_f32(r1.x), bf16x2_hi_f32(r1.x), bf16x2_lo_f32(r1.y), bf16x2_hi_f32(r1.y));
+            b2 = make_float4(bf16x2_lo_f32(r2.x), bf16x2_hi_f32(r2.x), bf16x2_lo_f32(r2.y), bf16x2_hi_f32(r2.y));
+            b3 = make_float4(bf16x2_lo_f32(r3.x), bf16x2_hi_f32(r3.x), bf16x2_lo_f32(r3.y), bf16x2_hi_f32(r3.y));
+        } else {
+            const float4* b4 = (const float4*)((const float*)blk + (uint64_t)t * 2048ull);
+            b0 = b4[ltid + 0u]; b1 = b4[ltid + 128u]; b2 = b4[ltid + 256u]; b3 = b4[ltid + 384u];
+        }
+        const float4 w0 = ws4[ltid + 0u], w1 = ws4[ltid + 128u], w2 = ws4[ltid + 256u], w3 = ws4[ltid + 384u];
+        v0 = make_float4(fmaf(w_comb * w0.x, b0.x, v0.x), fmaf(w_comb * w0.y, b0.y, v0.y), fmaf(w_comb * w0.z, b0.z, v0.z), fmaf(w_comb * w0.w, b0.w, v0.w));
+        v1 = make_float4(fmaf(w_comb * w1.x, b1.x, v1.x), fmaf(w_comb * w1.y, b1.y, v1.y), fmaf(w_comb * w1.z, b1.z, v1.z), fmaf(w_comb * w1.w, b1.w, v1.w));
+        v2 = make_float4(fmaf(w_comb * w2.x, b2.x, v2.x), fmaf(w_comb * w2.y, b2.y, v2.y), fmaf(w_comb * w2.z, b2.z, v2.z), fmaf(w_comb * w2.w, b2.w, v2.w));
+        v3 = make_float4(fmaf(w_comb * w3.x, b3.x, v3.x), fmaf(w_comb * w3.y, b3.y, v3.y), fmaf(w_comb * w3.z, b3.z, v3.z), fmaf(w_comb * w3.w, b3.w, v3.w));
         R4[ltid + 0u]   = v0;
         R4[ltid + 128u] = v1;
         R4[ltid + 256u] = v2;
