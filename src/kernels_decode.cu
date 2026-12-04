@@ -2934,7 +2934,7 @@ bool launch_pruned_lm_head_argmax(
     const float* d_mu, const uint8_t* w_data, const float* w_scales,
     const float* d_h, uint32_t M, uint32_t V, uint32_t V_full, cudaStream_t stream)
 {
-    if (M >= 4u && M <= 32u && (((uintptr_t)d_h & 15u) == 0u)) {
+    if (M >= 6u && M <= 32u && (((uintptr_t)d_h & 15u) == 0u)) {
         uint2* h_hi = (uint2*)d_est2;
         uint2* h_lo = (uint2*)d_est3;
         lm_head_tc_prep_kernel<<<M, 256, 0, stream>>>(h_hi, h_lo, d_state, d_h);

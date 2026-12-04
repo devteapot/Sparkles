@@ -44,14 +44,12 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     __shared__ float  s_inj[4][16];
 
     /* 1. All 512 threads cooperatively reduce MoE routed + shared outputs ONCE for token t.
-     * NS == 0 indicates part_f16 is already pre-reduced [T, 2048] FP16 via L2 atomicAdd! */
+     * NS == 0 indicates part_f16 is already pre-reduced [T, 2048] FP32 via L2 atomicAdd! */
     {
         float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
         if (NS == 0u) {
-            const uint2 p4 = ((const uint2*)part_f16)[(uint64_t)t * 512ull + tid];
-            const float2 a = __half22float2(*(const __half2*)&p4.x);
-            const float2 b = __half22float2(*(const __half2*)&p4.y);
-            m0 = a.x; m1 = a.y; m2 = b.x; m3 = b.y;
+            const float4 p4 = ((const float4*)part_f16)[(uint64_t)t * 512ull + tid];
+            m0 = p4.x; m1 = p4.y; m2 = p4.z; m3 = p4.w;
         } else {
             for (uint32_t k = 0; k < NS; ++k) {
                 const float rw = router_w[(uint64_t)t * NS + k];
@@ -1683,16 +1681,17 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
             __syncthreads();
 
             if constexpr (ATOMIC_REDUCE) {
-                /* Coalesced 128-byte-line RED.ADD.F16x2 directly into L2-resident out_f16[T, E] (16.8 MB)! */
+                /* Coalesced L2-resident FP32 atomicAdd directly into out_f32[T, E] (8 MB @ T=1024, 1e-7 precision)! */
                 const bool ns_is_8 = (NS == 8u);
-                for (uint32_t base = 0u; base < h_cnt; base += 4u) {
-                    const uint32_t l_loc = base + (tid >> 6);
-                    const uint32_t c2    = (tid & 63u) * 2u;
-                    if (l_loc < h_cnt && (row_base + c2 + 1u) < E) {
+                float* out_f32 = (float*)out_f16;
+                for (uint32_t base = 0u; base < h_cnt; base += 2u) {
+                    const uint32_t l_loc = base + (tid >> 7);
+                    const uint32_t c1    = tid & 127u;
+                    if (l_loc < h_cnt && (row_base + c1) < E) {
                         const uint32_t pair = (uint32_t)s_pairs[hb + l_loc];
                         const uint32_t tok  = ns_is_8 ? (pair >> 3) : (pair / NS);
-                        atomicAdd((__half2*)(out_f16 + (uint64_t)tok * E + row_base + c2),
-                                  *(const __half2*)&smem.s_out[l_loc][c2]);
+                        atomicAdd(out_f32 + (uint64_t)tok * E + row_base + c1,
+                                  __half2float(smem.s_out[l_loc][c1]));
                     }
                 }
             } else if ((E & 7u) == 0u) {
@@ -2026,10 +2025,8 @@ static __global__ void moe_reduce_hc_f16_kernel(
     if (d4 >= E4) return;
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     if (NS == 0u) {
-        const uint2 p4 = ((const uint2*)part_f16)[(uint64_t)t * E4 + d4];
-        const float2 a = __half22float2(*(const __half2*)&p4.x);
-        const float2 b = __half22float2(*(const __half2*)&p4.y);
-        v0 = a.x; v1 = a.y; v2 = b.x; v3 = b.y;
+        const float4 p4 = ((const float4*)part_f16)[(uint64_t)t * E4 + d4];
+        v0 = p4.x; v1 = p4.y; v2 = p4.z; v3 = p4.w;
     } else {
         for (uint32_t s = 0; s < NS; ++s) {
             const float rw = router_w[(uint64_t)t * NS + s];
@@ -4126,7 +4123,9 @@ bool launch_moe_prefill_nvfp4_tc(
     uint8_t* mid_sf   = mid_q + (uint64_t)T_cap * NS * (FF >> 1);
     float*   mid_gsc  = (float*)((uint8_t*)d_mid_raw + (uint64_t)T_cap * NS * FF * 3ull);
     __half*  part_f16 = (__half*)d_part_raw;
-    const bool use_atomic_reduce = (d_router_w != nullptr) && (out_part_reduced != nullptr) && ((E & 1u) == 0u) && (NS > 0u);
+    /* Deterministic non-atomic FP16->FP32 reduction avoids FP16 atomicAdd rounding drift across 40 layers. */
+    const bool use_atomic_reduce = false;
+    (void)d_router_w;
 
     moe_prefill_nvfp4_tc_gate_up_kernel<false><<<dim3((FF + 63u) / 64u, NE), 256, 0, stream>>>(
         mid_f16, nullptr, nullptr, d_x_q, d_x_sf, d_x_gsc, d_lists, d_counts, nullptr,
@@ -4139,7 +4138,7 @@ bool launch_moe_prefill_nvfp4_tc(
     if (cudaGetLastError() != cudaSuccess) return false;
 
     if (use_atomic_reduce) {
-        if (cudaMemsetAsync(part_f16, 0, (uint64_t)T * E * sizeof(__half), stream) != cudaSuccess) return false;
+        if (cudaMemsetAsync(part_f16, 0, (uint64_t)T * E * sizeof(float), stream) != cudaSuccess) return false;
         moe_prefill_nvfp4_tc_down_kernel<false, true><<<dim3((E + 127u) / 128u, NE), 256, 0, stream>>>(
             part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, d_router_w,
             down_data, down_bs, down_sc, NS, E, FF, FFp, T_cap, d_eds, d_ess);

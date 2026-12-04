@@ -1862,7 +1862,7 @@ static bool run_moe_block(
         const uint64_t g_eds = expert_data_stride_bytes(moe.exp_gate);
         const uint64_t g_ess = expert_scale_stride_elems(moe.exp_gate);
 
-        const bool use_batch_pack = (T > 4u && NE <= 256u && NS <= 8u &&
+        const bool use_batch_pack = (T >= 4u && NE <= 256u && NS <= 8u &&
                                      moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 &&
                                      moe.exp_up.dtype == Q4GB10_DTYPE_NVFP4 &&
                                      (E & 255u) == 0u && eng->d_moe_active_exp != nullptr);

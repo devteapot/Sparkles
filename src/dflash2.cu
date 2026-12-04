@@ -1431,10 +1431,10 @@ dflash2_selector_walk_kernel(
         }
     }
     if (tid == 0u) {
-        /* Optimal expected-tok/s stopping rule using measured GB10 verify cost curve (ms).
+        /* Optimal expected-tok/s stopping rule using measured GB10 TC-verify cost curve (ms).
          * Floor at k=2 (T=3) so adaptive stays on the fast/exact batched GEMV path while
          * dynamically scaling up to k=7 (T=8) on high-confidence code/math/JSON bursts. */
-        const float cost_ms[8] = {15.0f, 18.0f, 20.0f, 22.5f, 25.5f, 28.2f, 30.8f, 33.2f};
+        const float cost_ms[8] = {12.8f, 19.8f, 21.4f, 23.3f, 24.7f, 26.6f, 28.1f, 29.2f};
         const uint32_t k_min = (slots >= 2u) ? 2u : 1u;
         float cum_p = 1.0f;
         float exp_toks = 1.0f;
