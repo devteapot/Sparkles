@@ -836,8 +836,16 @@ __global__ void __launch_bounds__(128) gemv_splitk_bf16_kernel(
 }
 
 static __global__ void f32_to_bf16_kernel(__nv_bfloat16* __restrict__ dst, const float* __restrict__ src, uint64_t n) {
-    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2bfloat16_rn(src[i]);
+    const uint64_t i4 = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t n4 = n >> 2;
+    if (i4 < n4) {
+        const float4 v = ((const float4*)src)[i4];
+        const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(v.x, v.y));
+        const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(v.z, v.w));
+        ((uint2*)dst)[i4] = make_uint2(*(const uint32_t*)&b0, *(const uint32_t*)&b1);
+    } else if (i4 == n4) {
+        for (uint64_t j = n4 << 2; j < n; ++j) dst[j] = __float2bfloat16_rn(src[j]);
+    }
 }
 
 static __global__ void f32_to_f16_clamped_kernel(__half* __restrict__ dst, const float* __restrict__ src, uint64_t n) {
@@ -2037,13 +2045,7 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     v2 = make_float4(v2.x * inv * g2.x, v2.y * inv * g2.y, v2.z * inv * g2.z, v2.w * inv * g2.w);
     v3 = make_float4(v3.x * inv * g3.x, v3.y * inv * g3.y, v3.z * inv * g3.z, v3.w * inv * g3.w);
 
-    if constexpr (XN_BF16) {
-        uint2* x2 = (uint2*)((__nv_bfloat16*)xn + ((uint64_t)t * 4u + s) * 2048ull);
-        x2[ltid + 0u]   = pack_bf16x4(v0);
-        x2[ltid + 128u] = pack_bf16x4(v1);
-        x2[ltid + 256u] = pack_bf16x4(v2);
-        x2[ltid + 384u] = pack_bf16x4(v3);
-    } else {
+    if constexpr (!XN_BF16) {
         float4* x4 = (float4*)((float*)xn + ((uint64_t)t * 4u + s) * 2048ull);
         x4[ltid + 0u]   = v0;
         x4[ltid + 128u] = v1;
@@ -2209,13 +2211,7 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     v2 = make_float4(v2.x * inv * g2.x, v2.y * inv * g2.y, v2.z * inv * g2.z, v2.w * inv * g2.w);
     v3 = make_float4(v3.x * inv * g3.x, v3.y * inv * g3.y, v3.z * inv * g3.z, v3.w * inv * g3.w);
 
-    if constexpr (XN_BF16) {
-        uint2* x2 = (uint2*)((__nv_bfloat16*)xn + ((uint64_t)t * 4u + s) * 2048ull);
-        x2[ltid + 0u]   = pack_bf16x4(v0);
-        x2[ltid + 128u] = pack_bf16x4(v1);
-        x2[ltid + 256u] = pack_bf16x4(v2);
-        x2[ltid + 384u] = pack_bf16x4(v3);
-    } else {
+    if constexpr (!XN_BF16) {
         float4* x4 = (float4*)((float*)xn + ((uint64_t)t * 4u + s) * 2048ull);
         x4[ltid + 0u]   = v0;
         x4[ltid + 128u] = v1;
@@ -2282,14 +2278,16 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
                           ((uint32_t)dev_float_to_e4m3_rn(v3.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v3.w * inv_s) << 24);
 }
 
-/* Fused HC Up cuBLASLt Scale Epilogue + hc_mix_rows (NEVER writes or reads 67 MB d_up!) */
-template <bool OUT_IS_BF16, bool XN_BF16 = false>
+/* Fused HC Up cuBLASLt Scale Epilogue + hc_mix_rows (NEVER writes or reads 67 MB d_up or d_xn!)
+ * When XN_IS_FP8=true, reads d_x_fp8 + xn_scales (33.6 MB vs 67.1 MB BF16 d_xn -> 2x less read & 0 d_xn write!). */
+template <bool OUT_IS_BF16, bool XN_IS_FP8 = false>
 static __global__ void hc_up_scale_mix_kernel(
     float* __restrict__ mixed,
     const void* __restrict__ up_raw,
     const float* __restrict__ w_scales,
     const float* __restrict__ x_scales,
     const void* __restrict__ xn,
+    const float* __restrict__ xn_scales,
     uint32_t E, uint32_t hc)
 {
     const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2297,7 +2295,7 @@ static __global__ void hc_up_scale_mix_kernel(
     const uint32_t E4 = E >> 2;
     if (d4 >= E4) return;
     const float xs = x_scales[t];
-    const float inv_hc = 1.0f / (float)hc;
+    const float out_sc = (1.0f / (float)hc) * (XN_IS_FP8 ? xn_scales[t] : 1.0f);
     const uint32_t hc_dim4 = hc * E4;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (uint32_t s = 0; s < hc; ++s) {
@@ -2312,9 +2310,8 @@ static __global__ void hc_up_scale_mix_kernel(
         }
         const float4 ws = ((const float4*)w_scales)[col4];
         float4 x;
-        if constexpr (XN_BF16) {
-            const uint2 xb = ((const uint2*)xn)[off4];
-            x = make_float4(bf16x2_lo_f32(xb.x), bf16x2_hi_f32(xb.x), bf16x2_lo_f32(xb.y), bf16x2_hi_f32(xb.y));
+        if constexpr (XN_IS_FP8) {
+            x = e4m3x4_to_f32x4(((const uint32_t*)xn)[off4]);
         } else {
             x = ((const float4*)xn)[off4];
         }
@@ -2323,7 +2320,7 @@ static __global__ void hc_up_scale_mix_kernel(
         a2 = fmaf(dev_sigmoid(raw.z * ws.z * xs), x.z, a2);
         a3 = fmaf(dev_sigmoid(raw.w * ws.w * xs), x.w, a3);
     }
-    ((float4*)mixed)[(uint64_t)t * E4 + d4] = make_float4(a0 * inv_hc, a1 * inv_hc, a2 * inv_hc, a3 * inv_hc);
+    ((float4*)mixed)[(uint64_t)t * E4 + d4] = make_float4(a0 * out_sc, a1 * out_sc, a2 * out_sc, a3 * out_sc);
 }
 
 static __global__ void hc_mix_rows_kernel(
@@ -2526,6 +2523,65 @@ static __global__ void gdn_conv_silu_prefill_k4_kernel(
         h0 = h1; h1 = h2; h2 = raw;
         out[p] = dev_silu(v);
     }
+}
+
+/* Fused cuBLASLt scale epilogue + 2D parallel GDN conv1d + SiLU (NEVER writes/reads 134 MB FP32 d_qkv!) */
+template <bool IN_IS_BF16>
+static __global__ void gdn_conv_silu_prefill_k4_scaled_kernel(
+    float* __restrict__ out,
+    const void* __restrict__ in_raw,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ x_scales,
+    const float* __restrict__ history,
+    const float* __restrict__ w,
+    uint32_t T, uint32_t C)
+{
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t t0 = blockIdx.y * 32u;
+    if (c >= C || t0 >= T) return;
+    const uint32_t t1 = min(T, t0 + 32u);
+    const float4 tw = *(const float4*)(w + (uint64_t)c * 4u);
+    const float ws = w_scales[c];
+
+    auto load_in = [&](uint32_t ti) -> float {
+        const uint64_t p = (uint64_t)ti * C + c;
+        const float raw = IN_IS_BF16 ? __bfloat162float(((const __nv_bfloat16*)in_raw)[p])
+                                     : ((const float*)in_raw)[p];
+        return raw * (ws * x_scales[ti]);
+    };
+
+    float h0 = (t0 >= 3u) ? load_in(t0 - 3u) : history[(uint64_t)t0 * C + c];
+    float h1 = (t0 >= 2u) ? load_in(t0 - 2u) : history[(uint64_t)(t0 + 1u) * C + c];
+    float h2 = (t0 >= 1u) ? load_in(t0 - 1u) : history[(uint64_t)(t0 + 2u) * C + c];
+
+    for (uint32_t t = t0; t < t1; ++t) {
+        const float raw = load_in(t);
+        const float v = fmaf(tw.w, raw, fmaf(tw.z, h2, fmaf(tw.y, h1, tw.x * h0)));
+        h0 = h1; h1 = h2; h2 = raw;
+        out[(uint64_t)t * C + c] = dev_silu(v);
+    }
+}
+
+template <bool IN_IS_BF16>
+static __global__ void gdn_conv_update_hist_k4_scaled_kernel(
+    float* __restrict__ history,
+    const void* __restrict__ in_raw,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ x_scales,
+    uint32_t T, uint32_t C)
+{
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= C) return;
+    const float ws = w_scales[c];
+    auto load_in = [&](uint32_t ti) -> float {
+        const uint64_t p = (uint64_t)ti * C + c;
+        const float raw = IN_IS_BF16 ? __bfloat162float(((const __nv_bfloat16*)in_raw)[p])
+                                     : ((const float*)in_raw)[p];
+        return raw * (ws * x_scales[ti]);
+    };
+    history[0ull * C + c] = load_in(T - 3u);
+    history[1ull * C + c] = load_in(T - 2u);
+    history[2ull * C + c] = load_in(T - 1u);
 }
 
 static __global__ void gdn_conv_update_hist_k4_kernel(
@@ -3335,6 +3391,86 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_kernel(
         st_b[ks * 16u + gid]      = s1[ks];
         st_a[ks * 16u + gid + 8u] = s2[ks];
         st_b[ks * 16u + gid + 8u] = s3[ks];
+    }
+}
+
+/* Fused GDN Out RMSNorm + Scaled BF16/F32 Z-Gate + FP8 Per-Token Quant for gdn.out_proj!
+ * Eliminates cublaslt_scale_epilogue on in_proj_z, 2nd pass on d_lin_o, writeback of 67 MB d_lin_o,
+ * and quant_f32_to_fp8_pertoken_kernel before gdn.out_proj! Grid = Tp, Block = 256 (Hv=32, D=128). */
+template <bool Z_IS_BF16>
+static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_prefill_kernel(
+    uint8_t* __restrict__ x_fp8,
+    float* __restrict__ x_scales,
+    const float* __restrict__ o,
+    const void* __restrict__ z_raw,
+    const float* __restrict__ z_wscales,
+    const float* __restrict__ norm_w,
+    uint32_t T, uint32_t Tp, float eps)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= Tp) return;
+    const uint32_t tid = threadIdx.x;
+    uint32_t* xfp8_4 = (uint32_t*)(x_fp8 + (uint64_t)t * 4096ull);
+    if (t >= T) {
+        for (uint32_t i = tid; i < 1024u; i += 256u) xfp8_4[i] = 0u;
+        if (tid == 0u) x_scales[t] = 1.0f;
+        return;
+    }
+
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const float zxs = x_scales[t];
+    const float4 nw = ((const float4*)norm_w)[lane];
+
+    float4 v[4];
+    float mx = 0.0f;
+    #pragma unroll
+    for (uint32_t hi = 0; hi < 4u; ++hi) {
+        const uint32_t h = warp * 4u + hi;
+        const uint64_t off4 = ((uint64_t)t * 32u + h) * 32ull + lane;
+        const float4 ov = ((const float4*)o)[off4];
+        const float ss = warp_sum(fmaf(ov.x, ov.x, fmaf(ov.y, ov.y, fmaf(ov.z, ov.z, ov.w * ov.w))));
+        const float r = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        const float4 ws = ((const float4*)z_wscales)[(uint64_t)h * 32ull + lane];
+        float4 zv;
+        if constexpr (Z_IS_BF16) {
+            const uint2 zb = ((const uint2*)z_raw)[off4];
+            zv = make_float4(bf16x2_lo_f32(zb.x), bf16x2_hi_f32(zb.x), bf16x2_lo_f32(zb.y), bf16x2_hi_f32(zb.y));
+        } else {
+            zv = ((const float4*)z_raw)[off4];
+        }
+        v[hi] = make_float4(
+            ov.x * r * nw.x * dev_sigmoid(zv.x * ws.x * zxs),
+            ov.y * r * nw.y * dev_sigmoid(zv.y * ws.y * zxs),
+            ov.z * r * nw.z * dev_sigmoid(zv.z * ws.z * zxs),
+            ov.w * r * nw.w * dev_sigmoid(zv.w * ws.w * zxs));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[hi].x), fabsf(v[hi].y)), fmaxf(fabsf(v[hi].z), fabsf(v[hi].w))));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+
+    __shared__ float s_mx[8];
+    if (lane == 0u) s_mx[warp] = mx;
+    __syncthreads();
+    if (tid == 0u) {
+        float bmx = s_mx[0];
+        #pragma unroll
+        for (uint32_t w = 1; w < 8u; ++w) bmx = fmaxf(bmx, s_mx[w]);
+        const float sc = bmx * (1.0f / 448.0f);
+        s_mx[0] = (sc > 1e-30f) ? sc : 1.0f;
+        x_scales[t] = s_mx[0];
+    }
+    __syncthreads();
+
+    const float inv_s = 1.0f / s_mx[0];
+    #pragma unroll
+    for (uint32_t hi = 0; hi < 4u; ++hi) {
+        const uint32_t h = warp * 4u + hi;
+        const uint32_t out_off4 = h * 32u + lane;
+        xfp8_4[out_off4] = (uint32_t)dev_float_to_e4m3_rn(v[hi].x * inv_s)
+                         | ((uint32_t)dev_float_to_e4m3_rn(v[hi].y * inv_s) << 8)
+                         | ((uint32_t)dev_float_to_e4m3_rn(v[hi].z * inv_s) << 16)
+                         | ((uint32_t)dev_float_to_e4m3_rn(v[hi].w * inv_s) << 24);
     }
 }
 
