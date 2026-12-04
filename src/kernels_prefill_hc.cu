@@ -284,6 +284,94 @@ static __global__ void __launch_bounds__(256) quant_f32_to_fp8_pertoken_kernel(
     }
 }
 
+/* Fused 1-pass per-token FP16 -> FP8 E4M3 quantization (2x less DRAM read than FP32! K=4096 fast path) */
+static __global__ void __launch_bounds__(256) quant_f16_to_fp8_pertoken_kernel(
+    uint8_t* __restrict__ dst,
+    float* __restrict__ d_scales,
+    const __half* __restrict__ src,
+    uint32_t T, uint32_t Tp, uint32_t K)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= Tp) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t K4 = K >> 2;
+    uint32_t* dst4 = (uint32_t*)(dst + (uint64_t)t * K);
+    if (t >= T) {
+        for (uint32_t k4 = tid; k4 < K4; k4 += 256u) dst4[k4] = 0u;
+        if (tid == 0u) d_scales[t] = 1.0f;
+        return;
+    }
+
+    const uint2* src4 = (const uint2*)(src + (uint64_t)t * K);
+    __shared__ float smem[8];
+
+    auto load4 = [&](uint32_t idx) -> float4 {
+        const uint2 b = src4[idx];
+        const float2 a = __half22float2(*(const __half2*)&b.x);
+        const float2 c = __half22float2(*(const __half2*)&b.y);
+        return make_float4(a.x, a.y, c.x, c.y);
+    };
+
+    if (K == 4096u) {
+        const float4 v0 = load4(tid);
+        const float4 v1 = load4(tid + 256u);
+        const float4 v2 = load4(tid + 512u);
+        const float4 v3 = load4(tid + 768u);
+        float mx = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v2.z), fabsf(v2.w))));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w))));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+        if ((tid & 31u) == 0u) smem[tid >> 5] = mx;
+        __syncthreads();
+        if (tid == 0u) {
+            float bmx = smem[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) bmx = fmaxf(bmx, smem[w]);
+            const float sc = bmx * (1.0f / 448.0f);
+            smem[0] = (sc > 1e-30f) ? sc : 1.0f;
+            d_scales[t] = smem[0];
+        }
+        __syncthreads();
+        const float inv_s = 1.0f / smem[0];
+        dst4[tid]        = (uint32_t)dev_float_to_e4m3_rn(v0.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(v0.y * inv_s) << 8) |
+                          ((uint32_t)dev_float_to_e4m3_rn(v0.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v0.w * inv_s) << 24);
+        dst4[tid + 256u] = (uint32_t)dev_float_to_e4m3_rn(v1.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(v1.y * inv_s) << 8) |
+                          ((uint32_t)dev_float_to_e4m3_rn(v1.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v1.w * inv_s) << 24);
+        dst4[tid + 512u] = (uint32_t)dev_float_to_e4m3_rn(v2.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(v2.y * inv_s) << 8) |
+                          ((uint32_t)dev_float_to_e4m3_rn(v2.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v2.w * inv_s) << 24);
+        dst4[tid + 768u] = (uint32_t)dev_float_to_e4m3_rn(v3.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(v3.y * inv_s) << 8) |
+                          ((uint32_t)dev_float_to_e4m3_rn(v3.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v3.w * inv_s) << 24);
+        return;
+    }
+
+    float mx = 0.0f;
+    for (uint32_t k4 = tid; k4 < K4; k4 += 256u) {
+        const float4 v = load4(k4);
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    if ((tid & 31u) == 0u) smem[tid >> 5] = mx;
+    __syncthreads();
+    if (tid == 0u) {
+        float bmx = smem[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) bmx = fmaxf(bmx, smem[w]);
+        const float sc = bmx * (1.0f / 448.0f);
+        smem[0] = (sc > 1e-30f) ? sc : 1.0f;
+        d_scales[t] = smem[0];
+    }
+    __syncthreads();
+    const float inv_s = 1.0f / smem[0];
+    for (uint32_t k4 = tid; k4 < K4; k4 += 256u) {
+        const float4 v = load4(k4);
+        dst4[k4] = (uint32_t)dev_float_to_e4m3_rn(v.x * inv_s) | ((uint32_t)dev_float_to_e4m3_rn(v.y * inv_s) << 8) |
+                  ((uint32_t)dev_float_to_e4m3_rn(v.z * inv_s) << 16) | ((uint32_t)dev_float_to_e4m3_rn(v.w * inv_s) << 24);
+    }
+}
+
 /* Quantize FP32 X[T, K] -> NVFP4 E2M1 Xq[Tp, Kp/2] + 128x4 swizzled UE4M3 Xsf[Tp * (Kp/16)]
  * 1 thread per 16-element block (t, j). Grid = ((Tp * J + 255) / 256), Block = 256. */
 static __global__ void quant_f32_to_nvfp4_pad_kernel(
@@ -1495,6 +1583,13 @@ void launch_quant_f32_to_fp8_pertoken(
     uint32_t T, uint32_t Tp, uint32_t K, cudaStream_t stream)
 {
     quant_f32_to_fp8_pertoken_kernel<<<Tp, 256, 0, stream>>>(dst, dst_scale, src, T, Tp, K);
+}
+
+void launch_quant_f16_to_fp8_pertoken(
+    uint8_t* dst, float* dst_scale, const __half* src,
+    uint32_t T, uint32_t Tp, uint32_t K, cudaStream_t stream)
+{
+    quant_f16_to_fp8_pertoken_kernel<<<Tp, 256, 0, stream>>>(dst, dst_scale, src, T, Tp, K);
 }
 
 void launch_dequant_nvfp4_to_fp8_perrow(

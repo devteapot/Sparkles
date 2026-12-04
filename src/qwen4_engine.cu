@@ -1229,6 +1229,7 @@ static bool run_qsa_block(
     const bool kv_fp8  = eng->opts.kv_fp8;
     const bool idx_fp8 = eng->opts.indexer_fp8;
 
+    const uint32_t Tp = (uint32_t)q4gb10_align_up(T, 16ull);
     const bool qsa_fp8_x = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T >= 32u &&
                             !qsa.q_proj.diag_scale && !qsa.k_proj.diag_scale &&
                             !qsa.v_proj.diag_scale && !qsa.index_qk_proj.diag_scale);
@@ -1236,12 +1237,44 @@ static bool run_qsa_block(
     const bool k_is_fp8  = (qsa.k_proj.dtype        == Q4GB10_DTYPE_FP8_ROW || qsa.k_proj.dtype        == Q4GB10_DTYPE_NVFP4);
     const bool v_is_fp8  = (qsa.v_proj.dtype        == Q4GB10_DTYPE_FP8_ROW || qsa.v_proj.dtype        == Q4GB10_DTYPE_NVFP4);
     const bool i_is_fp8  = (qsa.index_qk_proj.dtype == Q4GB10_DTYPE_FP8_ROW || qsa.index_qk_proj.dtype == Q4GB10_DTYPE_NVFP4);
+    const bool o_is_fp8  = (!qsa.o_proj.diag_scale && (qsa.o_proj.dtype == Q4GB10_DTYPE_FP8_ROW || qsa.o_proj.dtype == Q4GB10_DTYPE_NVFP4));
+
+    const uint32_t G_mq4 = (T + 3u) >> 2;
+    const uint32_t union_stride = 4u * k_blocks + 4u;
+    const uint64_t sel_blocks_b = q4gb10_align_up((uint64_t)T * k_blocks * sizeof(int32_t), 256ull);
+    const uint64_t union_blk_b  = q4gb10_align_up((uint64_t)G_mq4 * union_stride * sizeof(int32_t), 256ull);
+    const uint64_t union_msk_b  = q4gb10_align_up((uint64_t)G_mq4 * union_stride * sizeof(uint8_t), 256ull);
+    const uint64_t union_cnt_b  = q4gb10_align_up((uint64_t)G_mq4 * sizeof(uint32_t), 256ull);
+    const uint64_t sel_cap_b    = (uint64_t)eng->T_cap * eng->sel_stride * sizeof(int32_t);
+
+    const bool use_mq4_qsa =
+        (!ctrl && !cache_only && !d_valid_T && T >= 32u && Tp <= eng->Tp_cap && Tp <= eng->T_cap &&
+         qsa_fp8_x && q_is_fp8 && o_is_fp8 && out_blk_mode && out_blk_w_scales &&
+         D == 256u && H == 8u * Hkv && ratio == 4u && k_blocks <= 1024u &&
+         ((2u * H * D) <= eng->max_linear_K) && ((H * D) & 15u) == 0u && (E & 15u) == 0u && (E <= eng->max_linear_K) &&
+         (sel_blocks_b + union_blk_b + union_msk_b + union_cnt_b) <= sel_cap_b);
+
     const uint8_t* xov = mixed_fp8_ready ? eng->d_mixed_fp8 : nullptr;
     const float*   sov = mixed_fp8_ready ? eng->d_mixed_fp8_sc : nullptr;
     bool x_fp8_ready = false;
+    bool q_raw_done  = false;
+    bool q_raw_bf16  = false;
+    const float* q_w_scales = nullptr;
+    const float* q_x_scales = mixed_fp8_ready ? eng->d_mixed_fp8_sc : eng->d_lt_x_scale;
     if (!cache_only) {
-        if (!linear_forward(eng, eng->d_qg, qsa.q_proj, eng->d_mixed, T, 2u * H * D, E, nullptr, false, xov, sov)) return false;
-        x_fp8_ready = qsa_fp8_x && q_is_fp8 && ((2u * H * D) <= eng->max_linear_K);
+        if (use_mq4_qsa) {
+            const uint8_t* q_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
+            if (!mixed_fp8_ready) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp, E);
+            /* Use unused eng->d_attn_o as w_scale_scratch so k_proj/v_proj cannot clobber q_w_scales! */
+            if (run_w4a8_or_fp8_matmul_raw(eng, qsa.q_proj, q_x_fp8, 2u * H * D, Tp, E, eng->d_attn_o, &q_w_scales, &q_raw_bf16, eng->d_qg)) {
+                q_raw_done = true;
+                x_fp8_ready = true;
+            }
+        }
+        if (!q_raw_done) {
+            if (!linear_forward(eng, eng->d_qg, qsa.q_proj, eng->d_mixed, T, 2u * H * D, E, nullptr, false, xov, sov)) return false;
+            x_fp8_ready = qsa_fp8_x && q_is_fp8 && ((2u * H * D) <= eng->max_linear_K);
+        }
     }
     if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, T, Hkv * D,        E, nullptr, x_fp8_ready && k_is_fp8, xov, sov)) return false;
     x_fp8_ready = x_fp8_ready || (qsa_fp8_x && k_is_fp8 && ((Hkv * D) <= eng->max_linear_K));
@@ -1250,11 +1283,20 @@ static bool run_qsa_block(
     const bool idx_reuse_bf16 = (mixed_bf16_ready && !i_is_fp8 && qsa.index_qk_proj.dtype == Q4GB10_DTYPE_BF16 && !qsa.index_qk_proj.diag_scale);
     if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, T, (Hi + 1u) * Di, E, nullptr, (x_fp8_ready && i_is_fp8) || idx_reuse_bf16, xov, sov)) return false;
 
-    launch_qsa_attn_prep(
-        kv_fp8, eng->d_q, eng->d_gate, k_cache, v_cache, k_scale, v_scale, eng->d_iqn, ik_cache,
-        eng->d_qg, eng->d_kp, eng->d_vp, eng->d_iqk,
-        qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
-        H, Hkv, D, Hi, Di, pos0, T, ctrl, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, d_valid_T, eng->stream);
+    const float scale = rsqrtf((float)D);
+    if (q_raw_done) {
+        launch_qsa_attn_prep_prefill_f16(
+            kv_fp8, q_raw_bf16, (__half*)eng->d_q, (__half*)eng->d_gate, k_cache, v_cache,
+            k_scale, v_scale, eng->d_iqn, ik_cache, eng->d_qg, q_w_scales, q_x_scales,
+            eng->d_kp, eng->d_vp, eng->d_iqk, qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
+            H, Hkv, D, Hi, Di, pos0, T, eng->cfg.rms_norm_eps, rp, scale, eng->ik_ring_mask, eng->stream);
+    } else {
+        launch_qsa_attn_prep(
+            kv_fp8, eng->d_q, eng->d_gate, k_cache, v_cache, k_scale, v_scale, eng->d_iqn, ik_cache,
+            eng->d_qg, eng->d_kp, eng->d_vp, eng->d_iqk,
+            qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
+            H, Hkv, D, Hi, Di, pos0, T, ctrl, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, d_valid_T, eng->stream);
+    }
     CUDA_CHECK(cudaGetLastError());
 
     launch_qsa_block_key(
@@ -1263,6 +1305,18 @@ static bool run_qsa_block(
     CUDA_CHECK(cudaGetLastError());
 
     if (cache_only) return true;
+
+    int32_t*  mq4_sel_blocks = nullptr;
+    int32_t*  mq4_union_blk  = nullptr;
+    uint8_t*  mq4_union_msk  = nullptr;
+    uint32_t* mq4_union_cnt  = nullptr;
+    if (q_raw_done) {
+        uint8_t* sbase = (uint8_t*)eng->d_sel_tokens;
+        mq4_sel_blocks = (int32_t*)sbase;  sbase += sel_blocks_b;
+        mq4_union_blk  = (int32_t*)sbase;  sbase += union_blk_b;
+        mq4_union_msk  = (uint8_t*)sbase;  sbase += union_msk_b;
+        mq4_union_cnt  = (uint32_t*)sbase;
+    }
 
     /* Indexer score + exact top-K selection */
     if (ctrl) {
@@ -1311,10 +1365,16 @@ static bool run_qsa_block(
                             eng->n_block_cap, max_blocks, st_T, Hi, Di, pos0 + t0, ratio, k_blocks, eng->stream);
                         CUDA_CHECK(cudaGetLastError());
                     }
-                    launch_qsa_idx_select_expand(
-                        eng->d_sel_tokens + (uint64_t)t0 * eng->sel_stride,
-                        eng->d_n_sel + t0, eng->d_is_sparse + t0,
-                        eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0 + t0, nullptr, eng->sel_stride, st_T, eng->stream);
+                    if (q_raw_done) {
+                        launch_qsa_idx_select_blocks(
+                            mq4_sel_blocks + (uint64_t)t0 * k_blocks, eng->d_is_sparse + t0,
+                            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0 + t0, st_T, eng->stream);
+                    } else {
+                        launch_qsa_idx_select_expand(
+                            eng->d_sel_tokens + (uint64_t)t0 * eng->sel_stride,
+                            eng->d_n_sel + t0, eng->d_is_sparse + t0,
+                            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0 + t0, nullptr, eng->sel_stride, st_T, eng->stream);
+                    }
                     CUDA_CHECK(cudaGetLastError());
                 }
             } else {
@@ -1349,24 +1409,61 @@ static bool run_qsa_block(
                             eng->n_block_cap, max_blocks, st_T, Hi, Di, pos0 + t0, ratio, k_blocks, eng->stream);
                         CUDA_CHECK(cudaGetLastError());
                     }
-                    launch_qsa_idx_select_expand(
-                        eng->d_sel_tokens + (uint64_t)t0 * eng->sel_stride,
-                        eng->d_n_sel + t0, eng->d_is_sparse + t0,
-                        eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0 + t0, nullptr, eng->sel_stride, st_T, eng->stream);
+                    if (q_raw_done) {
+                        launch_qsa_idx_select_blocks(
+                            mq4_sel_blocks + (uint64_t)t0 * k_blocks, eng->d_is_sparse + t0,
+                            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0 + t0, st_T, eng->stream);
+                    } else {
+                        launch_qsa_idx_select_expand(
+                            eng->d_sel_tokens + (uint64_t)t0 * eng->sel_stride,
+                            eng->d_n_sel + t0, eng->d_is_sparse + t0,
+                            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0 + t0, nullptr, eng->sel_stride, st_T, eng->stream);
+                    }
                     CUDA_CHECK(cudaGetLastError());
                 }
             }
         } else {
-            launch_qsa_idx_select_expand(
-                eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
-                eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0, nullptr, eng->sel_stride, T, eng->stream);
+            if (q_raw_done) {
+                launch_qsa_idx_select_blocks(
+                    mq4_sel_blocks, eng->d_is_sparse,
+                    eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0, T, eng->stream);
+            } else {
+                launch_qsa_idx_select_expand(
+                    eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
+                    eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, pos0, nullptr, eng->sel_stride, T, eng->stream);
+            }
             CUDA_CHECK(cudaGetLastError());
         }
     }
 
-    /* Attention (split-K for low T <= 4, GQA-8 FP16 TC FlashAttention for prefill T > 4 & D=256) */
+    /* Attention (MQ4 Union-Block Flash-QSA for prefill, split-K for decode!) */
+    if (q_raw_done) {
+        launch_qsa_group_union_blocks(
+            mq4_union_blk, mq4_union_msk, mq4_union_cnt,
+            mq4_sel_blocks, eng->d_is_sparse, T, pos0, k_blocks, union_stride, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+        if (!launch_qsa_attention_prefill_mq4(
+                kv_fp8, (__half*)eng->d_attn_o, (const __half*)eng->d_q, (const __half*)eng->d_gate,
+                k_cache, v_cache, k_scale, v_scale,
+                mq4_union_blk, mq4_union_msk, mq4_union_cnt,
+                H, Hkv, pos0, T, union_stride, eng->stream)) {
+            fprintf(stderr, "QSA MQ4 prefill attention launch failed\n");
+            return false;
+        }
+        launch_quant_f16_to_fp8_pertoken(eng->d_x_fp8, eng->d_lt_x_scale, (const __half*)eng->d_attn_o, T, Tp, H * D, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+        bool o_bf16 = false;
+        const float* o_wsc = nullptr;
+        if (run_w4a8_or_fp8_matmul_raw(eng, qsa.o_proj, eng->d_x_fp8, E, Tp, H * D, eng->d_lt_w_row_scale, &o_wsc, &o_bf16)) {
+            *out_blk_mode = o_bf16 ? 2 : 3;
+            *out_blk_w_scales = o_wsc;
+            return true;
+        }
+        /* Fallback if raw matmul failed: convert attn_o_f16 -> FP32 */
+        return false;
+    }
+
     const uint32_t splits = (T <= 4u) ? ATTN_DECODE_SPLITS : 1u;
-    const float scale = rsqrtf((float)D);
     if (!launch_qsa_attention(
             kv_fp8, eng->d_attn_o, eng->d_attn_part, eng->d_q, eng->d_gate,
             k_cache, v_cache, k_scale, v_scale,

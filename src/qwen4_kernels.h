@@ -360,6 +360,17 @@ void launch_qsa_attn_prep(
     uint32_t pos0, uint32_t T, const DecodeControl* ctrl, float eps, RopeArgs rp,
     uint32_t ik_ring_mask, const uint32_t* d_valid_T, cudaStream_t stream);
 
+void launch_qsa_attn_prep_prefill_f16(
+    bool kv_fp8, bool qg_is_bf16,
+    __half* d_q_f16, __half* d_gate_f16, void* k_cache, void* v_cache,
+    float* k_scale, float* v_scale, float* d_iqn, float* ik_cache,
+    const void* d_qg_raw, const float* q_w_scales, const float* q_x_scales,
+    const float* d_kp, const float* d_vp, const float* d_iqk,
+    const float* q_norm, const float* k_norm, const float* idx_q_norm,
+    uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
+    uint32_t pos0, uint32_t T, float eps, RopeArgs rp, float q_scale,
+    uint32_t ik_ring_mask, cudaStream_t stream);
+
 void launch_qsa_block_key(
     bool idx_fp8, void* block_key, float* block_key_scale,
     const float* ik_cache, const float* idx_k_norm,
@@ -396,6 +407,25 @@ void launch_qsa_idx_select_expand(
     int32_t* d_sel_tokens, uint32_t* d_n_sel, uint32_t* d_is_sparse,
     const float* d_idx_scores, uint32_t n_block_cap, uint32_t k_blocks, uint32_t ratio,
     uint32_t pos_base, const DecodeControl* ctrl, uint32_t sel_stride, uint32_t T,
+    cudaStream_t stream);
+
+void launch_qsa_idx_select_blocks(
+    int32_t* d_sel_blocks, uint32_t* d_is_sparse,
+    const float* d_idx_scores, uint32_t n_block_cap, uint32_t k_blocks, uint32_t ratio,
+    uint32_t pos_base, uint32_t T, cudaStream_t stream);
+
+void launch_qsa_group_union_blocks(
+    int32_t* d_union_blk, uint8_t* d_union_mask, uint32_t* d_union_cnt,
+    const int32_t* d_sel_blocks, const uint32_t* d_is_sparse,
+    uint32_t T, uint32_t pos0, uint32_t k_blocks, uint32_t union_stride,
+    cudaStream_t stream);
+
+bool launch_qsa_attention_prefill_mq4(
+    bool kv_fp8, __half* d_attn_o_f16,
+    const __half* d_q_f16, const __half* d_gate_f16,
+    const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
+    const int32_t* d_union_blk, const uint8_t* d_union_mask, const uint32_t* d_union_cnt,
+    uint32_t H, uint32_t Hkv, uint32_t pos0, uint32_t T, uint32_t union_stride,
     cudaStream_t stream);
 
 bool launch_qsa_attention(
@@ -475,6 +505,10 @@ void launch_dequant_nvfp4_to_bf16(
 
 void launch_quant_f32_to_fp8_pertoken(
     uint8_t* dst, float* dst_scale, const float* src,
+    uint32_t T, uint32_t Tp, uint32_t K, cudaStream_t stream);
+
+void launch_quant_f16_to_fp8_pertoken(
+    uint8_t* dst, float* dst_scale, const __half* src,
     uint32_t T, uint32_t Tp, uint32_t K, cudaStream_t stream);
 
 void launch_dequant_nvfp4_to_fp8_perrow(
