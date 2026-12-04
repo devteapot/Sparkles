@@ -5614,8 +5614,9 @@ static __global__ void __launch_bounds__(128) quant_f16_to_nvfp4_pertoken_kernel
 
 /* Native Blackwell NVFP4 m16n8k64 Fused Gate + Up + SwiGLU (M_TILE=64, N_TILE=64, K_TILE=128, Block=256!)
  * Grid = ((FF + 63) / 64, NE), Block = 256 (4 gate + 4 up warps). 1x uint4 x_q load/thread! ZERO spills! */
-/* Native Blackwell NVFP4 m16n8k64 MoE Gate+Up+SwiGLU (M_TILE=64, N_TILE=64, K_TILE=128, Block=256!)
- * Coalesced 128-byte uint4 stores via SMEM s_out[64][72]. Grid = ((FF + 63) / 64, NE). ZERO spills! */
+/* Native Blackwell NVFP4 m16n8k64 MoE Gate+Up+SwiGLU (M_TILE=64, N_TILE=128, K_TILE=128, Block=256!)
+ * 2x less expert weight DRAM traffic (reads W once across 128 tokens!) + coalesced 128-byte uint4 stores!
+ * Grid = ((FF + 63) / 64, NE), Block = 256 (8 warps: 4 gate + 4 up). ZERO spills! */
 static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_kernel(
     __half* __restrict__ out_f16,
     const uint8_t* __restrict__ x_q,
@@ -5653,26 +5654,26 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
     const uint8_t* wr0  = w_e + (uint64_t)(valid_r0 ? r0 : 0u) * row_bytes;
     const uint8_t* wr1  = w_e + (uint64_t)(valid_r1 ? r1 : 0u) * row_bytes;
 
-    __shared__ int32_t  s_pairs[64];
-    __shared__ uint32_t s_toks[64];
-    __shared__ float    s_xsc[64];
+    __shared__ int32_t  s_pairs[128];
+    __shared__ uint32_t s_toks[128];
+    __shared__ float    s_xsc[128];
     __shared__ union {
         struct {
-            uint32_t q[64][17];   /* 4.35 KiB */
-            uint32_t sf[64][2];   /* 0.51 KiB */
+            uint32_t q[128][17];   /* 8.70 KiB */
+            uint32_t sf[128][2];   /* 1.02 KiB */
         } x;
         struct {
-            float  s_gate[64][65]; /* 16.64 KiB */
-            __half s_out[64][72];  /* 9.22 KiB (16B aligned!) */
+            __half s_gate[64][136]; /* 17.41 KiB */
+            __half s_out[64][72];   /*  9.22 KiB (16B aligned!) */
         } ep;
     } smem;
 
     const uint32_t x_row_bytes = E >> 1;
     const uint32_t x_sf_bytes  = E >> 4;
 
-    for (uint32_t n0 = 0u; n0 < cnt; n0 += 64u) {
-        const uint32_t batch = min(64u, cnt - n0);
-        if (tid < 64u) {
+    for (uint32_t n0 = 0u; n0 < cnt; n0 += 128u) {
+        const uint32_t batch = min(128u, cnt - n0);
+        if (tid < 128u) {
             if (tid < batch) {
                 const int32_t p = lists[(uint64_t)e * cap + n0 + tid];
                 const uint32_t tok = (uint32_t)p / NS;
@@ -5687,25 +5688,30 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
         }
         __syncthreads();
 
-        float d0[8] = {0,0,0,0,0,0,0,0}, d1[8] = {0,0,0,0,0,0,0,0};
-        float d2[8] = {0,0,0,0,0,0,0,0}, d3[8] = {0,0,0,0,0,0,0,0};
+        float d0[16], d1[16], d2[16], d3[16];
+        #pragma unroll
+        for (int ns = 0; ns < 16; ++ns) { d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f; }
 
         for (uint32_t k0 = 0u; k0 < E; k0 += 128u) {
-            const uint32_t t_loc = tid >> 2;
-            const uint32_t c16   = tid & 3u;
-            if (t_loc < batch) {
-                const uint4 qv = *(const uint4*)(x_q + (uint64_t)s_toks[t_loc] * x_row_bytes + (k0 >> 1) + c16 * 16u);
-                smem.x.q[t_loc][c16 * 4u + 0u] = qv.x;
-                smem.x.q[t_loc][c16 * 4u + 1u] = qv.y;
-                smem.x.q[t_loc][c16 * 4u + 2u] = qv.z;
-                smem.x.q[t_loc][c16 * 4u + 3u] = qv.w;
-            } else {
-                smem.x.q[t_loc][c16 * 4u + 0u] = 0u;
-                smem.x.q[t_loc][c16 * 4u + 1u] = 0u;
-                smem.x.q[t_loc][c16 * 4u + 2u] = 0u;
-                smem.x.q[t_loc][c16 * 4u + 3u] = 0u;
+            #pragma unroll
+            for (uint32_t p = 0; p < 2u; ++p) {
+                const uint32_t idx   = p * 256u + tid;
+                const uint32_t t_loc = idx >> 2;
+                const uint32_t c16   = idx & 3u;
+                if (t_loc < batch) {
+                    const uint4 qv = *(const uint4*)(x_q + (uint64_t)s_toks[t_loc] * x_row_bytes + (k0 >> 1) + c16 * 16u);
+                    smem.x.q[t_loc][c16 * 4u + 0u] = qv.x;
+                    smem.x.q[t_loc][c16 * 4u + 1u] = qv.y;
+                    smem.x.q[t_loc][c16 * 4u + 2u] = qv.z;
+                    smem.x.q[t_loc][c16 * 4u + 3u] = qv.w;
+                } else if (t_loc < ((batch + 7u) & ~7u)) {
+                    smem.x.q[t_loc][c16 * 4u + 0u] = 0u;
+                    smem.x.q[t_loc][c16 * 4u + 1u] = 0u;
+                    smem.x.q[t_loc][c16 * 4u + 2u] = 0u;
+                    smem.x.q[t_loc][c16 * 4u + 3u] = 0u;
+                }
             }
-            if (tid < 64u) {
+            if (tid < 128u) {
                 if (tid < batch) {
                     const uint2 sv = *(const uint2*)(x_sf + (uint64_t)s_toks[tid] * x_sf_bytes + (k0 >> 4));
                     smem.x.sf[tid][0] = sv.x;
@@ -5733,11 +5739,13 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
                 const uint32_t x_col0 = (uint32_t)ks * 8u + tid4;
                 const uint32_t x_col1 = x_col0 + 4u;
                 #pragma unroll
-                for (int ns = 0; ns < 8; ++ns) {
-                    const uint32_t b0  = smem.x.q[ns * 8u + gid][x_col0];
-                    const uint32_t b1  = smem.x.q[ns * 8u + gid][x_col1];
-                    const uint32_t sfb = (tid4 == 0u) ? smem.x.sf[ns * 8u + gid][ks] : 0u;
-                    mma_m16n8k64_nvfp4(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, b0, b1, sfa, sfb);
+                for (int ns = 0; ns < 16; ++ns) {
+                    if ((uint32_t)ns * 8u < batch) {
+                        const uint32_t b0  = smem.x.q[ns * 8u + gid][x_col0];
+                        const uint32_t b1  = smem.x.q[ns * 8u + gid][x_col1];
+                        const uint32_t sfb = (tid4 == 0u) ? smem.x.sf[ns * 8u + gid][ks] : 0u;
+                        mma_m16n8k64_nvfp4(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, b0, b1, sfa, sfb);
+                    }
                 }
             }
             __syncthreads();
@@ -5748,62 +5756,72 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
         const uint32_t lr1 = lr0 + 8u;
         if (!is_up) {
             #pragma unroll
-            for (int ns = 0; ns < 8; ++ns) {
+            for (int ns = 0; ns < 16; ++ns) {
                 const uint32_t ta = (uint32_t)ns * 8u + tid4 * 2u;
-                const float sca = w_gs * s_xsc[ta];
-                const float scb = w_gs * s_xsc[ta + 1u];
-                smem.ep.s_gate[lr0][ta + 0u] = dev_silu(d0[ns] * sca);
-                smem.ep.s_gate[lr0][ta + 1u] = dev_silu(d1[ns] * scb);
-                smem.ep.s_gate[lr1][ta + 0u] = dev_silu(d2[ns] * sca);
-                smem.ep.s_gate[lr1][ta + 1u] = dev_silu(d3[ns] * scb);
-            }
-        }
-        __syncthreads();
-
-        if (is_up) {
-            #pragma unroll
-            for (int ns = 0; ns < 8; ++ns) {
-                const uint32_t ta = (uint32_t)ns * 8u + tid4 * 2u;
-                const uint32_t tb = ta + 1u;
                 if (ta < batch) {
                     const float sca = w_gs * s_xsc[ta];
-                    smem.ep.s_out[ta][lr0] = __float2half_rn(fminf(fmaxf(smem.ep.s_gate[lr0][ta] * (d0[ns] * sca), -65500.0f), 65500.0f));
-                    smem.ep.s_out[ta][lr1] = __float2half_rn(fminf(fmaxf(smem.ep.s_gate[lr1][ta] * (d2[ns] * sca), -65500.0f), 65500.0f));
+                    smem.ep.s_gate[lr0][ta] = __float2half_rn(fminf(fmaxf(dev_silu(d0[ns] * sca), -65500.0f), 65500.0f));
+                    smem.ep.s_gate[lr1][ta] = __float2half_rn(fminf(fmaxf(dev_silu(d2[ns] * sca), -65500.0f), 65500.0f));
                 }
-                if (tb < batch) {
-                    const float scb = w_gs * s_xsc[tb];
-                    smem.ep.s_out[tb][lr0] = __float2half_rn(fminf(fmaxf(smem.ep.s_gate[lr0][tb] * (d1[ns] * scb), -65500.0f), 65500.0f));
-                    smem.ep.s_out[tb][lr1] = __float2half_rn(fminf(fmaxf(smem.ep.s_gate[lr1][tb] * (d3[ns] * scb), -65500.0f), 65500.0f));
+                if (ta + 1u < batch) {
+                    const float scb = w_gs * s_xsc[ta + 1u];
+                    smem.ep.s_gate[lr0][ta + 1u] = __float2half_rn(fminf(fmaxf(dev_silu(d1[ns] * scb), -65500.0f), 65500.0f));
+                    smem.ep.s_gate[lr1][ta + 1u] = __float2half_rn(fminf(fmaxf(dev_silu(d3[ns] * scb), -65500.0f), 65500.0f));
                 }
             }
         }
         __syncthreads();
 
-        /* Coalesced 128-byte uint4 stores (8 threads x 8 halfs = 1 full cache line per token!) */
-        if ((FF & 7u) == 0u) {
-            for (uint32_t base = 0u; base < batch; base += 32u) {
-                const uint32_t t_loc = base + (tid >> 3);
-                const uint32_t c8    = (tid & 7u) * 8u;
-                if (t_loc < batch && (row_base + c8) < FF) {
-                    *(uint4*)(out_f16 + (uint64_t)(uint32_t)s_pairs[t_loc] * FF + row_base + c8)
-                        = *(const uint4*)&smem.ep.s_out[t_loc][c8];
+        /* Coalesced 128-byte uint4 stores in 1 or 2 halves (64 tokens/half) */
+        for (uint32_t hb = 0u; hb < batch; hb += 64u) {
+            const uint32_t h_cnt = min(64u, batch - hb);
+            const uint32_t ns0 = hb >> 3;
+            if (is_up) {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const int ns = (int)ns0 + k;
+                    const uint32_t la = (uint32_t)k * 8u + tid4 * 2u;
+                    const uint32_t ta = hb + la;
+                    if (la < h_cnt) {
+                        const float sca = w_gs * s_xsc[ta];
+                        smem.ep.s_out[la][lr0] = __float2half_rn(fminf(fmaxf(__half2float(smem.ep.s_gate[lr0][ta]) * (d0[ns] * sca), -65500.0f), 65500.0f));
+                        smem.ep.s_out[la][lr1] = __float2half_rn(fminf(fmaxf(__half2float(smem.ep.s_gate[lr1][ta]) * (d2[ns] * sca), -65500.0f), 65500.0f));
+                    }
+                    if (la + 1u < h_cnt) {
+                        const float scb = w_gs * s_xsc[ta + 1u];
+                        smem.ep.s_out[la + 1u][lr0] = __float2half_rn(fminf(fmaxf(__half2float(smem.ep.s_gate[lr0][ta + 1u]) * (d1[ns] * scb), -65500.0f), 65500.0f));
+                        smem.ep.s_out[la + 1u][lr1] = __float2half_rn(fminf(fmaxf(__half2float(smem.ep.s_gate[lr1][ta + 1u]) * (d3[ns] * scb), -65500.0f), 65500.0f));
+                    }
                 }
             }
-        } else {
-            for (uint32_t base = 0u; base < batch; base += 4u) {
-                const uint32_t t_loc = base + (tid >> 6);
-                const uint32_t c1    = tid & 63u;
-                if (t_loc < batch && (row_base + c1) < FF) {
-                    out_f16[(uint64_t)(uint32_t)s_pairs[t_loc] * FF + row_base + c1] = smem.ep.s_out[t_loc][c1];
+            __syncthreads();
+
+            if ((FF & 7u) == 0u) {
+                for (uint32_t base = 0u; base < h_cnt; base += 32u) {
+                    const uint32_t l_loc = base + (tid >> 3);
+                    const uint32_t c8    = (tid & 7u) * 8u;
+                    if (l_loc < h_cnt && (row_base + c8) < FF) {
+                        *(uint4*)(out_f16 + (uint64_t)(uint32_t)s_pairs[hb + l_loc] * FF + row_base + c8)
+                            = *(const uint4*)&smem.ep.s_out[l_loc][c8];
+                    }
+                }
+            } else {
+                for (uint32_t base = 0u; base < h_cnt; base += 4u) {
+                    const uint32_t l_loc = base + (tid >> 6);
+                    const uint32_t c1    = tid & 63u;
+                    if (l_loc < h_cnt && (row_base + c1) < FF) {
+                        out_f16[(uint64_t)(uint32_t)s_pairs[hb + l_loc] * FF + row_base + c1] = smem.ep.s_out[l_loc][c1];
+                    }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 
-/* Native Blackwell NVFP4 m16n8k64 MoE Down Projection (M_TILE=128, N_TILE=64, K_TILE=128, Block=256!)
- * Coalesced 256-byte uint4 stores via SMEM s_out[64][136]. Grid = ((E + 127) / 128, NE). ZERO spills! */
+/* Native Blackwell NVFP4 m16n8k64 MoE Down Projection (M_TILE=128, N_TILE=128, K_TILE=128, Block=256!)
+ * 2x less expert weight DRAM traffic (reads W once across 128 tokens!) + coalesced 256-byte uint4 stores!
+ * Grid = ((E + 127) / 128, NE), Block = 256 (8 warps, 16 rows/warp). ZERO spills! */
 static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kernel(
     __half* __restrict__ out_f16,
     const uint8_t* __restrict__ x_q,
@@ -5840,12 +5858,12 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
     const uint8_t* wr0  = w_e + (uint64_t)(valid_r0 ? r0 : 0u) * row_bytes;
     const uint8_t* wr1  = w_e + (uint64_t)(valid_r1 ? r1 : 0u) * row_bytes;
 
-    __shared__ int32_t  s_pairs[64];
-    __shared__ float    s_xsc[64];
+    __shared__ int32_t  s_pairs[128];
+    __shared__ float    s_xsc[128];
     __shared__ union {
         struct {
-            uint32_t q[64][17];   /* 4.35 KiB */
-            uint32_t sf[64][2];   /* 0.51 KiB */
+            uint32_t q[128][17];  /* 8.70 KiB */
+            uint32_t sf[128][2];  /* 1.02 KiB */
         } x;
         __half s_out[64][136];    /* 17.41 KiB (16B aligned!) */
     } smem;
@@ -5853,9 +5871,9 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
     const uint32_t x_row_bytes = FF >> 1;
     const uint32_t x_sf_bytes  = FF >> 4;
 
-    for (uint32_t n0 = 0u; n0 < cnt; n0 += 64u) {
-        const uint32_t batch = min(64u, cnt - n0);
-        if (tid < 64u) {
+    for (uint32_t n0 = 0u; n0 < cnt; n0 += 128u) {
+        const uint32_t batch = min(128u, cnt - n0);
+        if (tid < 128u) {
             if (tid < batch) {
                 const int32_t p = lists[(uint64_t)e * cap + n0 + tid];
                 s_pairs[tid] = p;
@@ -5867,25 +5885,30 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
         }
         __syncthreads();
 
-        float d0[8] = {0,0,0,0,0,0,0,0}, d1[8] = {0,0,0,0,0,0,0,0};
-        float d2[8] = {0,0,0,0,0,0,0,0}, d3[8] = {0,0,0,0,0,0,0,0};
+        float d0[16], d1[16], d2[16], d3[16];
+        #pragma unroll
+        for (int ns = 0; ns < 16; ++ns) { d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f; }
 
         for (uint32_t k0 = 0u; k0 < FF; k0 += 128u) {
-            const uint32_t t_loc = tid >> 2;
-            const uint32_t c16   = tid & 3u;
-            if (t_loc < batch) {
-                const uint4 qv = *(const uint4*)(x_q + (uint64_t)(uint32_t)s_pairs[t_loc] * x_row_bytes + (k0 >> 1) + c16 * 16u);
-                smem.x.q[t_loc][c16 * 4u + 0u] = qv.x;
-                smem.x.q[t_loc][c16 * 4u + 1u] = qv.y;
-                smem.x.q[t_loc][c16 * 4u + 2u] = qv.z;
-                smem.x.q[t_loc][c16 * 4u + 3u] = qv.w;
-            } else {
-                smem.x.q[t_loc][c16 * 4u + 0u] = 0u;
-                smem.x.q[t_loc][c16 * 4u + 1u] = 0u;
-                smem.x.q[t_loc][c16 * 4u + 2u] = 0u;
-                smem.x.q[t_loc][c16 * 4u + 3u] = 0u;
+            #pragma unroll
+            for (uint32_t p = 0; p < 2u; ++p) {
+                const uint32_t idx   = p * 256u + tid;
+                const uint32_t t_loc = idx >> 2;
+                const uint32_t c16   = idx & 3u;
+                if (t_loc < batch) {
+                    const uint4 qv = *(const uint4*)(x_q + (uint64_t)(uint32_t)s_pairs[t_loc] * x_row_bytes + (k0 >> 1) + c16 * 16u);
+                    smem.x.q[t_loc][c16 * 4u + 0u] = qv.x;
+                    smem.x.q[t_loc][c16 * 4u + 1u] = qv.y;
+                    smem.x.q[t_loc][c16 * 4u + 2u] = qv.z;
+                    smem.x.q[t_loc][c16 * 4u + 3u] = qv.w;
+                } else if (t_loc < ((batch + 7u) & ~7u)) {
+                    smem.x.q[t_loc][c16 * 4u + 0u] = 0u;
+                    smem.x.q[t_loc][c16 * 4u + 1u] = 0u;
+                    smem.x.q[t_loc][c16 * 4u + 2u] = 0u;
+                    smem.x.q[t_loc][c16 * 4u + 3u] = 0u;
+                }
             }
-            if (tid < 64u) {
+            if (tid < 128u) {
                 if (tid < batch) {
                     const uint2 sv = *(const uint2*)(x_sf + (uint64_t)(uint32_t)s_pairs[tid] * x_sf_bytes + (k0 >> 4));
                     smem.x.sf[tid][0] = sv.x;
@@ -5913,54 +5936,60 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
                 const uint32_t x_col0 = (uint32_t)ks * 8u + tid4;
                 const uint32_t x_col1 = x_col0 + 4u;
                 #pragma unroll
-                for (int ns = 0; ns < 8; ++ns) {
-                    const uint32_t b0  = smem.x.q[ns * 8u + gid][x_col0];
-                    const uint32_t b1  = smem.x.q[ns * 8u + gid][x_col1];
-                    const uint32_t sfb = (tid4 == 0u) ? smem.x.sf[ns * 8u + gid][ks] : 0u;
-                    mma_m16n8k64_nvfp4(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, b0, b1, sfa, sfb);
+                for (int ns = 0; ns < 16; ++ns) {
+                    if ((uint32_t)ns * 8u < batch) {
+                        const uint32_t b0  = smem.x.q[ns * 8u + gid][x_col0];
+                        const uint32_t b1  = smem.x.q[ns * 8u + gid][x_col1];
+                        const uint32_t sfb = (tid4 == 0u) ? smem.x.sf[ns * 8u + gid][ks] : 0u;
+                        mma_m16n8k64_nvfp4(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, b0, b1, sfa, sfb);
+                    }
                 }
             }
             __syncthreads();
         }
 
         const float w_gs = w_sc[e];
-        #pragma unroll
-        for (int ns = 0; ns < 8; ++ns) {
-            const uint32_t ta = (uint32_t)ns * 8u + tid4 * 2u;
-            const uint32_t tb = ta + 1u;
-            if (ta < batch) {
-                const float sca = w_gs * s_xsc[ta];
-                smem.s_out[ta][lr0] = __float2half_rn(fminf(fmaxf(d0[ns] * sca, -65500.0f), 65500.0f));
-                smem.s_out[ta][lr1] = __float2half_rn(fminf(fmaxf(d2[ns] * sca, -65500.0f), 65500.0f));
+        for (uint32_t hb = 0u; hb < batch; hb += 64u) {
+            const uint32_t h_cnt = min(64u, batch - hb);
+            const uint32_t ns0 = hb >> 3;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int ns = (int)ns0 + k;
+                const uint32_t la = (uint32_t)k * 8u + tid4 * 2u;
+                const uint32_t ta = hb + la;
+                if (la < h_cnt) {
+                    const float sca = w_gs * s_xsc[ta];
+                    smem.s_out[la][lr0] = __float2half_rn(fminf(fmaxf(d0[ns] * sca, -65500.0f), 65500.0f));
+                    smem.s_out[la][lr1] = __float2half_rn(fminf(fmaxf(d2[ns] * sca, -65500.0f), 65500.0f));
+                }
+                if (la + 1u < h_cnt) {
+                    const float scb = w_gs * s_xsc[ta + 1u];
+                    smem.s_out[la + 1u][lr0] = __float2half_rn(fminf(fmaxf(d1[ns] * scb, -65500.0f), 65500.0f));
+                    smem.s_out[la + 1u][lr1] = __float2half_rn(fminf(fmaxf(d3[ns] * scb, -65500.0f), 65500.0f));
+                }
             }
-            if (tb < batch) {
-                const float scb = w_gs * s_xsc[tb];
-                smem.s_out[tb][lr0] = __float2half_rn(fminf(fmaxf(d1[ns] * scb, -65500.0f), 65500.0f));
-                smem.s_out[tb][lr1] = __float2half_rn(fminf(fmaxf(d3[ns] * scb, -65500.0f), 65500.0f));
-            }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        /* Coalesced 256-byte uint4 stores (16 threads x 8 halfs = 2 full cache lines per token!) */
-        if ((E & 7u) == 0u) {
-            for (uint32_t base = 0u; base < batch; base += 16u) {
-                const uint32_t t_loc = base + (tid >> 4);
-                const uint32_t c8    = (tid & 15u) * 8u;
-                if (t_loc < batch && (row_base + c8) < E) {
-                    *(uint4*)(out_f16 + (uint64_t)(uint32_t)s_pairs[t_loc] * E + row_base + c8)
-                        = *(const uint4*)&smem.s_out[t_loc][c8];
+            if ((E & 7u) == 0u) {
+                for (uint32_t base = 0u; base < h_cnt; base += 16u) {
+                    const uint32_t l_loc = base + (tid >> 4);
+                    const uint32_t c8    = (tid & 15u) * 8u;
+                    if (l_loc < h_cnt && (row_base + c8) < E) {
+                        *(uint4*)(out_f16 + (uint64_t)(uint32_t)s_pairs[hb + l_loc] * E + row_base + c8)
+                            = *(const uint4*)&smem.s_out[l_loc][c8];
+                    }
+                }
+            } else {
+                for (uint32_t base = 0u; base < h_cnt; base += 2u) {
+                    const uint32_t l_loc = base + (tid >> 7);
+                    const uint32_t c1    = tid & 127u;
+                    if (l_loc < h_cnt && (row_base + c1) < E) {
+                        out_f16[(uint64_t)(uint32_t)s_pairs[hb + l_loc] * E + row_base + c1] = smem.s_out[l_loc][c1];
+                    }
                 }
             }
-        } else {
-            for (uint32_t base = 0u; base < batch; base += 2u) {
-                const uint32_t t_loc = base + (tid >> 7);
-                const uint32_t c1    = tid & 127u;
-                if (t_loc < batch && (row_base + c1) < E) {
-                    out_f16[(uint64_t)(uint32_t)s_pairs[t_loc] * E + row_base + c1] = smem.s_out[t_loc][c1];
-                }
-            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 
