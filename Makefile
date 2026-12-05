@@ -12,21 +12,25 @@ SERVING_TEST_BIN := $(BUILD_DIR)/test_serving_engine
 CXX       := g++
 CXXFLAGS  := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Isrc
 
-HOST_HEADERS   := src/q4gb10_format.h src/qwen4_config.h src/qwen4_kernels.h src/qwen4_tokenizer.h src/dflash2.h src/suffix_draft.h
-KERNEL_HEADERS := src/q4gb10_format.h src/qwen4_kernels.h src/qwen4_common.cuh
-SERVING_HEADERS := src/qwen4_config.h src/qwen4_bpe.h src/qwen4_unicode_tables.h src/sparkles_scheduler.h src/sparkles_json.h src/sparkles_jinja.h
+# Per-model bespoke backends (toggleable at build time)
+ENABLE_QWEN4 ?= 1
 
-KERNEL_SRCS := \
-	src/kernels_decode.cu \
-	src/kernels_moe.cu \
-	src/kernels_gdn_ple.cu \
-	src/kernels_qsa.cu \
-	src/kernels_prefill_hc.cu \
-	src/kernels_sampler.cu
+MODEL_BACKEND_OBJS  :=
+MODEL_REGISTRY_DEFS :=
 
-KERNEL_OBJS  := $(patsubst src/%.cu,$(BUILD_DIR)/%.o,$(KERNEL_SRCS))
-ENGINE_OBJS  := $(BUILD_DIR)/qwen4_engine.o $(BUILD_DIR)/dflash2.o $(KERNEL_OBJS)
-SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(BUILD_DIR)/qwen4_bpe.o
+ifeq ($(ENABLE_QWEN4),1)
+include src/models/qwen4/model.mk
+endif
+
+SERVING_HEADERS := \
+	src/sparkles_scheduler.h \
+	src/sparkles_json.h \
+	src/sparkles_jinja.h \
+	$(QWEN4_DIR)/qwen4_config.h \
+	$(QWEN4_DIR)/qwen4_bpe.h \
+	$(QWEN4_DIR)/qwen4_unicode_tables.h
+
+SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o
 
 .PHONY: all server clean test test-serving test-opencode-stress test-opencode-stress-quick test-opencode-stress-selftest
 
@@ -37,43 +41,25 @@ server: $(SERVER)
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/kernels_%.o: src/kernels_%.cu $(KERNEL_HEADERS) Makefile | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+$(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h $(QWEN4_DIR)/qwen4_config.h $(QWEN4_DIR)/qwen4_tokenizer.h Makefile | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(QWEN4_INC) -c $< -o $@
 
-$(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.h src/qwen4_config.h $(KERNEL_HEADERS) Makefile | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+$(BUILD_DIR)/sparkles_server.o: src/sparkles_server.cpp $(SERVING_HEADERS) Makefile | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(QWEN4_INC) -c $< -o $@
 
-$(BUILD_DIR)/qwen4_engine.o: src/qwen4_engine.cu $(HOST_HEADERS) Makefile | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/main.o: src/main.cu src/q4gb10_format.h src/qwen4_config.h src/qwen4_tokenizer.h Makefile | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/qwen4_config.h src/qwen4_tokenizer.h | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/qwen4_bpe.o: src/qwen4_bpe.cpp src/qwen4_bpe.h src/qwen4_unicode_tables.h src/sparkles_json.h | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/sparkles_server.o: src/sparkles_server.cpp $(SERVING_HEADERS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(ENGINE): $(ENGINE_OBJS) $(BUILD_DIR)/main.o
+$(SERVER): $(MODEL_BACKEND_OBJS) $(SERVING_OBJS) $(BUILD_DIR)/sparkles_server.o
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
-$(SERVER): $(ENGINE_OBJS) $(SERVING_OBJS) $(BUILD_DIR)/sparkles_server.o
+$(BUILD_DIR)/test_engine_parity.o: tests/test_engine_parity.cu $(QWEN4_HOST_HEADERS) Makefile $(QWEN4_MK) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
+
+$(TEST_BIN): $(BUILD_DIR)/test_engine_parity.o $(QWEN4_ENGINE_OBJS)
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_engine_parity.o: tests/test_engine_parity.cu $(HOST_HEADERS) Makefile | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+$(BUILD_DIR)/test_serving_engine.o: tests/test_serving_engine.cu $(QWEN4_HOST_HEADERS) $(SERVING_HEADERS) Makefile $(QWEN4_MK) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
-$(TEST_BIN): $(BUILD_DIR)/test_engine_parity.o $(ENGINE_OBJS)
-	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
-
-$(BUILD_DIR)/test_serving_engine.o: tests/test_serving_engine.cu $(HOST_HEADERS) $(SERVING_HEADERS) Makefile | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -c $< -o $@
-
-$(SERVING_TEST_BIN): $(BUILD_DIR)/test_serving_engine.o $(ENGINE_OBJS) $(SERVING_OBJS)
+$(SERVING_TEST_BIN): $(BUILD_DIR)/test_serving_engine.o $(MODEL_BACKEND_OBJS) $(SERVING_OBJS)
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
 test: $(TEST_BIN) $(ENGINE)
