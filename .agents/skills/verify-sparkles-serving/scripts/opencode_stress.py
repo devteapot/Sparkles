@@ -166,6 +166,9 @@ class TelemetryProxy:
         self.target_host = parsed.hostname or "127.0.0.1"
         self.target_port = parsed.port or (443 if self.target_scheme == "https" else 80)
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._inflight: int = 0
+        self._request_seq: int = 0
         self.records: list[dict[str, Any]] = []
         self._server: _ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -175,6 +178,11 @@ class TelemetryProxy:
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
+    @property
+    def inflight_count(self) -> int:
+        with self._lock:
+            return self._inflight
+
     def reset_records(self) -> None:
         with self._lock:
             self.records.clear()
@@ -183,9 +191,51 @@ class TelemetryProxy:
         with self._lock:
             return list(self.records)
 
-    def _add_record(self, rec: dict[str, Any]) -> None:
-        with self._lock:
-            self.records.append(rec)
+    def wait_quiescent(self, timeout_s: float = 5.0, quiet_s: float = 0.15) -> bool:
+        """Bounded in-flight connection drain barrier.
+
+        Waits until zero proxied HTTP/SSE connections are active and no new request
+        arrives for `quiet_s`, preventing wave-end spotlight `opencode serve` teardown
+        from racing background title-gen/compaction SSE sockets or `snapshot_records()`.
+        Returns True if quiescent (`inflight == 0`), False if `timeout_s` expired.
+        """
+        timeout_s = max(0.0, float(timeout_s))
+        quiet_s = max(0.0, float(quiet_s))
+        deadline = time.monotonic() + timeout_s
+        with self._cond:
+            while True:
+                while self._inflight > 0:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        return False
+                    self._cond.wait(timeout=min(0.2, rem))
+                if quiet_s <= 0.0:
+                    return True
+                seq_snap = self._request_seq
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return self._inflight == 0
+                self._cond.wait(timeout=min(quiet_s, rem))
+                if self._inflight == 0 and self._request_seq == seq_snap:
+                    return True
+                if time.monotonic() >= deadline:
+                    return self._inflight == 0
+
+    def _begin_request(self) -> int:
+        with self._cond:
+            self._inflight += 1
+            self._request_seq += 1
+            seq = self._request_seq
+            self._cond.notify_all()
+            return seq
+
+    def _finish_request(self, rec: dict[str, Any] | None) -> None:
+        with self._cond:
+            if rec is not None:
+                self.records.append(rec)
+            self._inflight = max(0, self._inflight - 1)
+            if self._inflight == 0:
+                self._cond.notify_all()
 
     def start(self) -> None:
         proxy = self
@@ -220,32 +270,17 @@ class TelemetryProxy:
                 return self.rfile.read(content_len) if content_len > 0 else b""
 
             def _forward(self, method: str) -> None:
+                req_seq = proxy._begin_request()
                 t0 = time.monotonic()
-                req_body = self._read_req_body()
-
-                fwd_headers: dict[str, str] = {}
-                for k, v in self.headers.items():
-                    kl = k.lower()
-                    if kl in ("host", "connection", "proxy-connection", "transfer-encoding", "accept-encoding"):
-                        continue
-                    fwd_headers[k] = v
-                fwd_headers["Host"] = f"{proxy.target_host}:{proxy.target_port}"
-                fwd_headers["Connection"] = "close"
-                if req_body:
-                    fwd_headers["Content-Length"] = str(len(req_body))
-
-                conn_cls = (
-                    http.client.HTTPSConnection
-                    if proxy.target_scheme == "https"
-                    else http.client.HTTPConnection
-                )
-                conn = conn_cls(proxy.target_host, proxy.target_port, timeout=900.0)
                 rec: dict[str, Any] = {
+                    "request_seq": req_seq,
                     "method": method,
                     "path": self.path,
                     "status": 0,
                     "http_5xx": False,
                     "is_sse": False,
+                    "saw_done": False,
+                    "chunks_observed": 0,
                     "ttft_s": None,
                     "total_s": 0.0,
                     "decode_s": None,
@@ -258,7 +293,27 @@ class TelemetryProxy:
                     "tool_calls_observed": 0,
                     "aborted_by_client": False,
                 }
+                conn: http.client.HTTPConnection | None = None
                 try:
+                    req_body = self._read_req_body()
+
+                    fwd_headers: dict[str, str] = {}
+                    for k, v in self.headers.items():
+                        kl = k.lower()
+                        if kl in ("host", "connection", "proxy-connection", "transfer-encoding", "accept-encoding"):
+                            continue
+                        fwd_headers[k] = v
+                    fwd_headers["Host"] = f"{proxy.target_host}:{proxy.target_port}"
+                    fwd_headers["Connection"] = "close"
+                    if req_body:
+                        fwd_headers["Content-Length"] = str(len(req_body))
+
+                    conn_cls = (
+                        http.client.HTTPSConnection
+                        if proxy.target_scheme == "https"
+                        else http.client.HTTPConnection
+                    )
+                    conn = conn_cls(proxy.target_host, proxy.target_port, timeout=900.0)
                     conn.request(method, self.path, body=req_body if req_body else None, headers=fwd_headers)
                     resp = conn.getresponse()
                     rec["status"] = resp.status
@@ -305,12 +360,14 @@ class TelemetryProxy:
                                 payload_str = stripped[5:].strip()
                                 if payload_str == "[DONE]":
                                     saw_done = True
+                                    rec["saw_done"] = True
                                     continue
                                 try:
                                     chunk = json.loads(payload_str)
                                 except Exception as jerr:
                                     rec["sse_framing_errors"].append(f"json_parse_error: {jerr}: {payload_str[:120]}")
                                     continue
+                                rec["chunks_observed"] += 1
                                 if isinstance(chunk, dict):
                                     usage = chunk.get("usage")
                                     if isinstance(usage, dict):
@@ -415,9 +472,14 @@ class TelemetryProxy:
                     except OSError:
                         pass
                 finally:
-                    conn.close()
-                    if self.path.endswith("/chat/completions") or self.path.endswith("/completions"):
-                        proxy._add_record(rec)
+                    if conn is not None:
+                        conn.close()
+                    record_to_store = (
+                        rec
+                        if (self.path.endswith("/chat/completions") or self.path.endswith("/completions"))
+                        else None
+                    )
+                    proxy._finish_request(record_to_store)
 
             def do_POST(self) -> None:
                 self._forward("POST")
@@ -759,6 +821,199 @@ TIER_CTX_REQUIREMENTS = {
     "1m": 1048576,
 }
 
+# Realistic per-session peak token footprint (prompt + completion + Turn-2 continuation)
+TIER_REALISTIC_TOKENS = {
+    "burst": 8192,
+    "128k": 120000,
+    "256k": 240000,
+    "1m": 960000,
+}
+
+# Approximate host UMA RAM overhead per concurrent OpenCode client process + temp sandbox
+TIER_CLIENT_RAM_GIB = {
+    "burst": 0.25,
+    "128k": 0.50,
+    "256k": 0.80,
+    "1m": 2.00,
+}
+
+
+def compute_kv_headroom(
+    health: dict[str, Any] | None,
+    *,
+    mem_avail_gib: float | None = None,
+) -> dict[str, Any]:
+    """Compute physical KV page headroom and per-tier concurrent capacity from `/health`."""
+    h = health or {}
+    kv_pages_total = max(0, int(h.get("kv_pages_total") or 0))
+    kv_pages_used = max(0, int(h.get("kv_pages_used") or 0))
+    kv_pages_free = max(0, kv_pages_total - kv_pages_used)
+    page_tokens = max(1, int(h.get("kv_page_tokens") or 16))
+    kv_nvfp4 = bool(h.get("kv_nvfp4"))
+    kv_fp8 = bool(h.get("kv_fp8"))
+    kv_mode = "nvfp4" if kv_nvfp4 else ("fp8" if kv_fp8 else "bf16")
+
+    # Reserve ~5% of KV pool (capped at 4096 pages = 64K tokens) for 2Q prefix checkpoints & CoW
+    # splits during auto-sizing so concurrent waves do not saturate 100% of physical KV pages.
+    reserve_pages = min(4096, max(512, kv_pages_total // 20)) if kv_pages_total >= 10240 else 0
+    usable_pages = max(0, kv_pages_total - reserve_pages)
+
+    total_tokens = kv_pages_total * page_tokens
+    usable_tokens = usable_pages * page_tokens
+    free_tokens = kv_pages_free * page_tokens
+
+    if mem_avail_gib is None:
+        used_g, tot_g, _ = rex_orch._read_meminfo_gib()
+        mem_avail_gib = round(max(0.0, tot_g - used_g), 2) if tot_g > 0 else 0.0
+
+    return {
+        "kv_mode": kv_mode,
+        "kv_nvfp4": kv_nvfp4,
+        "kv_fp8": kv_fp8,
+        "kv_page_tokens": page_tokens,
+        "kv_pages_total": kv_pages_total,
+        "kv_pages_used": kv_pages_used,
+        "kv_pages_free": kv_pages_free,
+        "reserve_pages": reserve_pages,
+        "usable_pages": usable_pages,
+        "total_tokens": total_tokens,
+        "usable_tokens": usable_tokens,
+        "free_tokens": free_tokens,
+        "auto_fit_128k": int(usable_tokens // 131072) if kv_pages_total > 0 else 0,
+        "tight_fit_128k": int(total_tokens // TIER_REALISTIC_TOKENS["128k"]) if kv_pages_total > 0 else 0,
+        "auto_fit_256k": int(usable_tokens // 262144) if kv_pages_total > 0 else 0,
+        "tight_fit_256k": int(total_tokens // TIER_REALISTIC_TOKENS["256k"]) if kv_pages_total > 0 else 0,
+        "auto_fit_1m": int(total_tokens // 1048576) if kv_pages_total > 0 else 0,
+        "tight_fit_1m": int(total_tokens // TIER_REALISTIC_TOKENS["1m"]) if kv_pages_total > 0 else 0,
+        "exact_128k_capacity": round(total_tokens / 131072.0, 2) if kv_pages_total > 0 else 0.0,
+        "exact_256k_capacity": round(total_tokens / 262144.0, 2) if kv_pages_total > 0 else 0.0,
+        "exact_1m_capacity": round(total_tokens / 1048576.0, 2) if kv_pages_total > 0 else 0.0,
+        "mem_avail_gib": round(float(mem_avail_gib), 2),
+    }
+
+
+def auto_tier_concurrency(
+    tier: str,
+    health: dict[str, Any] | None,
+    max_batch_arg: int = 0,
+    c128k_arg: int = 0,
+    c256k_arg: int = 0,
+    c1m_arg: int = 0,
+    *,
+    mem_avail_gib: float | None = None,
+) -> dict[str, Any]:
+    """Compute OOM-safe tier concurrency & KV headroom plan from `/health`.
+
+    Under `--kv-nvfp4` (`90,000+` KV pages), cleanly reports page headroom and supports
+    scaling `128k` (`c8..c12+`) and `256k` (`c4..c6+`) via `--c128k` / `--c256k` while
+    clamping unsafe overrides before risking KV exhaustion or host UMA OOM.
+    """
+    if tier not in TIER_CTX_REQUIREMENTS:
+        raise ValueError(f"Unsupported tier: {tier!r}")
+
+    srv_max_batch = int((health or {}).get("max_batch") or 8)
+    srv_max_ctx = int((health or {}).get("max_ctx") or TIER_CTX_REQUIREMENTS[tier])
+    headroom = compute_kv_headroom(health, mem_avail_gib=mem_avail_gib)
+    kv_pages_total = headroom["kv_pages_total"]
+    kv_nvfp4 = headroom["kv_nvfp4"]
+    total_tokens = headroom["total_tokens"]
+    usable_tokens = headroom["usable_tokens"]
+    page_tokens = headroom["kv_page_tokens"]
+
+    req_ctx = TIER_CTX_REQUIREMENTS[tier]
+    if health is not None and srv_max_ctx < req_ctx:
+        raise RuntimeError(
+            f"Target server max_ctx={srv_max_ctx} is too small for tier '{tier}' "
+            f"(requires >= {req_ctx}). Relaunch sparkles_server with --max-ctx {req_ctx} "
+            f"(and adequate --kv-pages)."
+        )
+    if health is not None and kv_pages_total > 0 and total_tokens < TIER_REALISTIC_TOKENS[tier]:
+        min_pages = math.ceil(TIER_REALISTIC_TOKENS[tier] / page_tokens)
+        raise RuntimeError(
+            f"Target server kv_pages_total={kv_pages_total:,} ({total_tokens:,} tok, mode={headroom['kv_mode']}) "
+            f"is too small for even 1 session of tier '{tier}' (needs >= {min_pages:,} pages). "
+            f"Relaunch with larger --kv-pages (or --kv-nvfp4)."
+        )
+
+    # Host UMA safety ceiling (reserve >= 6 GiB free RAM for OS/CUDA runtime/OpenCode)
+    avail_g = headroom["mem_avail_gib"]
+    ram_fit = (
+        max(1, int(max(0.0, avail_g - 6.0) // TIER_CLIENT_RAM_GIB[tier]))
+        if avail_g > 0.0
+        else 32
+    )
+
+    clamped = False
+    reason = "auto"
+
+    if tier == "burst":
+        requested = max_batch_arg
+        c_raw = max_batch_arg if max_batch_arg > 0 else min(srv_max_batch, 8)
+        oom_safe_cap = max(1, min(32, ram_fit))
+        c = max(1, min(oom_safe_cap, c_raw))
+        clamped = (requested > 0 and c < requested)
+        reason = "override_clamped_oom_cap" if clamped else ("override" if requested > 0 else "auto")
+        ctx_lim = min(max(8192, srv_max_ctx), 32768)
+        kv_fit_cons = max(1, usable_tokens // req_ctx) if kv_pages_total > 0 else 0
+        kv_fit_tight = max(1, total_tokens // TIER_REALISTIC_TOKENS[tier]) if kv_pages_total > 0 else 0
+    else:
+        arg_map = {"128k": c128k_arg, "256k": c256k_arg, "1m": c1m_arg}
+        default_no_kv = {"128k": 4, "256k": 2, "1m": 1}
+        auto_caps = {
+            "128k": 24 if kv_nvfp4 else 16,
+            "256k": 12 if kv_nvfp4 else 8,
+            "1m": 4,
+        }
+        hard_caps = {"128k": 32, "256k": 16, "1m": 8}
+
+        requested = arg_map[tier]
+        ctx_lim = req_ctx
+        if kv_pages_total > 0:
+            kv_fit_cons = max(1, (usable_tokens if tier != "1m" else total_tokens) // req_ctx)
+            kv_fit_tight = max(1, total_tokens // TIER_REALISTIC_TOKENS[tier])
+            auto_c = max(1, min(srv_max_batch, auto_caps[tier], kv_fit_cons, ram_fit))
+            oom_safe_cap = max(1, min(hard_caps[tier], kv_fit_tight, ram_fit))
+        else:
+            kv_fit_cons = 0
+            kv_fit_tight = 0
+            auto_c = default_no_kv[tier]
+            oom_safe_cap = max(1, min(hard_caps[tier], ram_fit))
+
+        if requested > 0:
+            c = max(1, min(requested, oom_safe_cap))
+            clamped = c < requested
+            reason = (
+                f"clamped_to_oom_safe_cap({requested}->{c}: kv_tight={kv_fit_tight}, ram_fit={ram_fit})"
+                if clamped
+                else "override_within_headroom"
+            )
+        else:
+            c = auto_c
+            reason = "auto_from_kv_headroom" if kv_pages_total > 0 else "auto_default"
+
+    est_pages_per_sess = math.ceil(TIER_REALISTIC_TOKENS[tier] / page_tokens)
+    return {
+        "tier": tier,
+        "concurrency": int(c),
+        "ctx_limit": int(ctx_lim),
+        "requested": int(requested),
+        "clamped": clamped,
+        "reason": reason,
+        "srv_max_batch": srv_max_batch,
+        "kv_mode": headroom["kv_mode"],
+        "kv_pages_total": kv_pages_total,
+        "kv_pages_free": headroom["kv_pages_free"],
+        "reserve_pages": headroom["reserve_pages"],
+        "usable_pages": headroom["usable_pages"],
+        "estimated_pages_per_session": est_pages_per_sess,
+        "estimated_wave_pages": est_pages_per_sess * int(c),
+        "kv_fit_conservative": kv_fit_cons,
+        "kv_fit_tight": kv_fit_tight,
+        "ram_fit": ram_fit,
+        "oom_safe_cap": oom_safe_cap,
+        "mem_avail_gib": avail_g,
+    }
+
 
 def compute_tier_concurrency(
     tier: str,
@@ -769,52 +1024,15 @@ def compute_tier_concurrency(
     c1m_arg: int,
 ) -> tuple[int, int]:
     """Return `(concurrency, opencode_ctx_limit)` auto-sized from `/health` if not explicitly overridden."""
-    srv_max_batch = int((health or {}).get("max_batch") or 8)
-    srv_max_ctx = int((health or {}).get("max_ctx") or TIER_CTX_REQUIREMENTS[tier])
-    srv_kv_pages = int((health or {}).get("kv_pages_total") or 0)
-    kv_tok_budget = srv_kv_pages * 16  # 16 tokens per physical KV page in Sparkles
-
-    req_ctx = TIER_CTX_REQUIREMENTS[tier]
-    if health is not None and srv_max_ctx < req_ctx:
-        raise RuntimeError(
-            f"Target server max_ctx={srv_max_ctx} is too small for tier '{tier}' "
-            f"(requires >= {req_ctx}). Relaunch sparkles_server with --max-ctx {req_ctx} "
-            f"(and adequate --kv-pages)."
-        )
-
-    if tier == "burst":
-        c = max_batch_arg if max_batch_arg > 0 else min(srv_max_batch, 8)
-        ctx_lim = min(max(8192, srv_max_ctx), 32768)
-        return max(1, min(32, c)), ctx_lim
-
-    if tier == "128k":
-        if c128k_arg > 0:
-            c = c128k_arg
-        elif kv_tok_budget > 0:
-            c = max(1, min(srv_max_batch, 16, kv_tok_budget // 131072))
-        else:
-            c = 4
-        return max(1, c), 131072
-
-    if tier == "256k":
-        if c256k_arg > 0:
-            c = c256k_arg
-        elif kv_tok_budget > 0:
-            c = max(1, min(srv_max_batch, 8, kv_tok_budget // 262144))
-        else:
-            c = 2
-        return max(1, c), 262144
-
-    if tier == "1m":
-        if c1m_arg > 0:
-            c = c1m_arg
-        elif kv_tok_budget > 0:
-            c = max(1, min(srv_max_batch, 4, kv_tok_budget // 1048576))
-        else:
-            c = 1
-        return max(1, c), 1048576
-
-    raise ValueError(f"Unsupported tier: {tier!r}")
+    plan = auto_tier_concurrency(
+        tier=tier,
+        health=health,
+        max_batch_arg=max_batch_arg,
+        c128k_arg=c128k_arg,
+        c256k_arg=c256k_arg,
+        c1m_arg=c1m_arg,
+    )
+    return plan["concurrency"], plan["ctx_limit"]
 
 
 def _percentile(vals: list[float], pct: float) -> float | None:
@@ -1192,6 +1410,76 @@ class SpotlightSession:
         }
 
 
+def _health_delta(
+    health_before: dict[str, Any] | None,
+    health_after: dict[str, Any] | None,
+    key: str,
+) -> int | None:
+    if not health_before or not health_after:
+        return None
+    if key not in health_before and key not in health_after:
+        return None
+    return int(health_after.get(key) or 0) - int(health_before.get(key) or 0)
+
+
+def compute_spec_cache_breakdown(
+    health_before: dict[str, Any] | None,
+    health_after: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Compute per-tier or run-level speculative tier (`DFlash2` vs `Batched MTP-1`) & 2Q cache deltas."""
+    df2_steps = _health_delta(health_before, health_after, "spec_dflash2_steps")
+    mtp_steps = _health_delta(health_before, health_after, "spec_batch_mtp_steps")
+    drafted = _health_delta(health_before, health_after, "spec_drafted_tokens")
+    accepted = _health_delta(health_before, health_after, "spec_accepted_tokens")
+    prot_delta = _health_delta(health_before, health_after, "protected_prefix_checkpoints")
+    phits_delta = _health_delta(health_before, health_after, "prefix_cache_hits")
+    vhits_delta = _health_delta(health_before, health_after, "visible_cache_hits")
+    ahits_delta = _health_delta(health_before, health_after, "slot_affinity_hits")
+    chits_delta = _health_delta(health_before, health_after, "prefix_coalesce_hits")
+    ctoks_delta = _health_delta(health_before, health_after, "total_cached_tokens")
+
+    tot_steps = (df2_steps or 0) + (mtp_steps or 0)
+    if drafted is not None and accepted is not None:
+        accept_rate_pct: float | None = round(100.0 * accepted / drafted, 2) if drafted > 0 else 0.0
+    else:
+        accept_rate_pct = None
+    if accepted is not None and (df2_steps is not None or mtp_steps is not None):
+        avg_acc_per_step: float | None = round(accepted / tot_steps, 2) if tot_steps > 0 else 0.0
+    else:
+        avg_acc_per_step = None
+
+    h = health_after or health_before or {}
+    kv_mode = "nvfp4" if h.get("kv_nvfp4") else ("fp8" if h.get("kv_fp8") else "bf16")
+    return {
+        "spec_dflash2_steps_delta": df2_steps,
+        "spec_batch_mtp_steps_delta": mtp_steps,
+        "spec_drafted_tokens_delta": drafted,
+        "spec_accepted_tokens_delta": accepted,
+        "spec_accept_rate_pct": accept_rate_pct,
+        "spec_avg_accepted_per_step": avg_acc_per_step,
+        "protected_prefix_checkpoints_before": (
+            int(health_before.get("protected_prefix_checkpoints") or 0) if health_before else None
+        ),
+        "protected_prefix_checkpoints_after": (
+            int(health_after.get("protected_prefix_checkpoints") or 0) if health_after else None
+        ),
+        "protected_prefix_checkpoints_delta": prot_delta,
+        "prefix_checkpoints_after": (
+            int(health_after.get("prefix_checkpoints") or 0) if health_after else None
+        ),
+        "prefix_cache_hits_delta": phits_delta,
+        "visible_cache_hits_delta": vhits_delta,
+        "slot_affinity_hits_delta": ahits_delta,
+        "prefix_coalesce_hits_delta": chits_delta,
+        "total_cached_tokens_delta": ctoks_delta,
+        "kv_mode": kv_mode if h else None,
+        "kv_nvfp4": bool(h.get("kv_nvfp4")) if h else None,
+        "gdn_state_bf16": bool(h.get("gdn_state_bf16")) if h else None,
+        "dflash2_enabled": bool(h.get("dflash2")) if h else None,
+        "batch_mtp_enabled": bool(h.get("batch_mtp")) if h else None,
+    }
+
+
 def run_tier(
     tier: str,
     concurrency: int,
@@ -1206,6 +1494,7 @@ def run_tier(
     base_timeout_s: float,
     server_pid: int,
     *,
+    state_dir: str | None = None,
     progress: ProgressLogger | None = None,
     orch: rex_orch.RexOrchestrator | None = None,
     watch_tui: bool = False,
@@ -1372,6 +1661,12 @@ def run_tier(
         return trace
 
     wave_exc: BaseException | None = None
+    proxy_drain_info: dict[str, Any] = {
+        "quiescent": True,
+        "wait_s": 0.0,
+        "inflight_after_drain": 0,
+    }
+    health_dashboard_capture_path: str | None = None
     try:
         effective_cancels = cancel_count if tier == "burst" else 0
         total_workers = concurrency + effective_cancels
@@ -1399,6 +1694,15 @@ def run_tier(
     finally:
         monitor_stop.set()
         mon_thread.join(timeout=2.0)
+        # Exp 10-B1: Explicit bounded drain barrier BEFORE tearing down spotlight `opencode serve`
+        # so any late background title-gen/compaction SSE request completes cleanly with zero races!
+        drain_t0 = time.monotonic()
+        drained_ok = proxy.wait_quiescent(timeout_s=5.0)
+        proxy_drain_info = {
+            "quiescent": drained_ok,
+            "wait_s": round(time.monotonic() - drain_t0, 3),
+            "inflight_after_drain": proxy.inflight_count,
+        }
         if spotlight is not None:
             wave_failed = (
                 wave_exc is not None
@@ -1425,6 +1729,26 @@ def run_tier(
         time.sleep(0.25)
         health_after = probe_sparkles_health(origin_url)
 
+    # Capture live upgraded Rex `/health` dashboard pane while sparkles_server is up & updated
+    if orch is not None and state_dir:
+        try:
+            rst = rex_orch.load_rex_state(state_dir) or {}
+            h_bid = str(rst.get("health_block_id") or "")
+            if h_bid:
+                # Allow 1.6s so watch-health (1.5s cadence) refreshes with final wave counters
+                time.sleep(1.6)
+                cap_txt = orch.capture(h_bid, fmt="text", trim=True)
+                if cap_txt.strip():
+                    cap_path = os.path.join(tier_trace_dir, "health_dashboard_capture.txt")
+                    with open(cap_path, "w", encoding="utf-8") as cf:
+                        cf.write(cap_txt)
+                    health_dashboard_capture_path = cap_path
+        except Exception:
+            pass
+
+    # Final barrier before snapshotting wire records (ensures any post-spotlight socket is committed)
+    proxy.wait_quiescent(timeout_s=2.0, quiet_s=0.05)
+
     proc_after = read_proc_metrics(server_pid)
     wire_records = proxy.snapshot_records()
 
@@ -1433,12 +1757,20 @@ def run_tier(
     wire_sse_errors = sum(len(r.get("sse_framing_errors") or []) for r in wire_records if not r.get("aborted_by_client"))
     wire_sse_error_samples = [
         {
+            "request_seq": r.get("request_seq"),
+            "method": r.get("method"),
+            "path": r.get("path"),
             "status": r.get("status"),
-            "prompt_tokens": r.get("prompt_tokens"),
-            "completion_tokens": r.get("completion_tokens"),
+            "is_sse": bool(r.get("is_sse")),
+            "saw_done": bool(r.get("saw_done")),
+            "chunks_observed": int(r.get("chunks_observed") or 0),
+            "prompt_tokens": int(r.get("prompt_tokens") or 0),
+            "completion_tokens": int(r.get("completion_tokens") or 0),
+            "ttft_s": r.get("ttft_s"),
             "total_s": r.get("total_s"),
             "finish_reason": r.get("finish_reason"),
-            "errors": r.get("sse_framing_errors"),
+            "aborted_by_client": bool(r.get("aborted_by_client")),
+            "errors": list(r.get("sse_framing_errors") or [])[:4],
         }
         for r in wire_records
         if (r.get("sse_framing_errors") and not r.get("aborted_by_client"))
@@ -1484,6 +1816,8 @@ def run_tier(
         else max(0, kv_used_after - kv_total)
     )
 
+    spec_cache = compute_spec_cache_breakdown(health_before, health_after)
+
     tier_summary = {
         "tier": tier,
         "concurrency": concurrency,
@@ -1521,6 +1855,7 @@ def run_tier(
         "peak_rss_mb": round(peak_rss_mb, 2),
         "cancel_probes_total": len(cancel_results),
         "cancel_probes": cancel_results,
+        "proxy_drain": proxy_drain_info,
         "health_before": health_before,
         "health_after": health_after,
         "active_slots_after": active_slots_after,
@@ -1530,17 +1865,19 @@ def run_tier(
         "kv_leaked_pages": kv_leaked_pages,
         "proc_before": proc_before,
         "proc_after": proc_after,
-        "prefix_cache_hits_delta": (
-            int(health_after["prefix_cache_hits"]) - int(health_before["prefix_cache_hits"])
-            if (health_before and health_after and "prefix_cache_hits" in health_after)
-            else None
-        ),
-        "spec_accepted_tokens_delta": (
-            int(health_after.get("spec_accepted_tokens", 0)) - int(health_before.get("spec_accepted_tokens", 0))
-            if (health_before and health_after)
-            else None
-        ),
+        "spec_dflash2_steps_delta": spec_cache["spec_dflash2_steps_delta"],
+        "spec_batch_mtp_steps_delta": spec_cache["spec_batch_mtp_steps_delta"],
+        "spec_drafted_tokens_delta": spec_cache["spec_drafted_tokens_delta"],
+        "spec_accepted_tokens_delta": spec_cache["spec_accepted_tokens_delta"],
+        "spec_accept_rate_pct": spec_cache["spec_accept_rate_pct"],
+        "spec_avg_accepted_per_step": spec_cache["spec_avg_accepted_per_step"],
+        "protected_prefix_checkpoints_before": spec_cache["protected_prefix_checkpoints_before"],
+        "protected_prefix_checkpoints_after": spec_cache["protected_prefix_checkpoints_after"],
+        "protected_prefix_checkpoints_delta": spec_cache["protected_prefix_checkpoints_delta"],
+        "prefix_cache_hits_delta": spec_cache["prefix_cache_hits_delta"],
+        "spec_cache_breakdown": spec_cache,
         "spotlight": spotlight_meta,
+        "health_dashboard_capture": health_dashboard_capture_path,
     }
     return tier_summary, session_traces
 
@@ -1719,6 +2056,21 @@ def compare_baseline_and_candidate(
             "candidate_peak_gpu_gb": c.get("peak_gpu_gb"),
             "baseline_peak_rss_mb": b.get("peak_rss_mb"),
             "candidate_peak_rss_mb": c.get("peak_rss_mb"),
+            "baseline_spec_dflash2_steps_delta": b.get("spec_dflash2_steps_delta"),
+            "candidate_spec_dflash2_steps_delta": c.get("spec_dflash2_steps_delta"),
+            "baseline_spec_batch_mtp_steps_delta": b.get("spec_batch_mtp_steps_delta"),
+            "candidate_spec_batch_mtp_steps_delta": c.get("spec_batch_mtp_steps_delta"),
+            "baseline_spec_drafted_tokens_delta": b.get("spec_drafted_tokens_delta"),
+            "candidate_spec_drafted_tokens_delta": c.get("spec_drafted_tokens_delta"),
+            "baseline_spec_accepted_tokens_delta": b.get("spec_accepted_tokens_delta"),
+            "candidate_spec_accepted_tokens_delta": c.get("spec_accepted_tokens_delta"),
+            "baseline_spec_accept_rate_pct": b.get("spec_accept_rate_pct"),
+            "candidate_spec_accept_rate_pct": c.get("spec_accept_rate_pct"),
+            "baseline_protected_prefix_checkpoints_delta": b.get("protected_prefix_checkpoints_delta"),
+            "candidate_protected_prefix_checkpoints_delta": c.get("protected_prefix_checkpoints_delta"),
+            "candidate_protected_prefix_checkpoints_after": c.get("protected_prefix_checkpoints_after"),
+            "baseline_prefix_cache_hits_delta": b.get("prefix_cache_hits_delta"),
+            "candidate_prefix_cache_hits_delta": c.get("prefix_cache_hits_delta"),
         }
 
     # Per-task trace diff
@@ -1831,12 +2183,51 @@ def compare_baseline_and_candidate(
             f"| {td['baseline_peak_gpu_gb']} → {td['candidate_peak_gpu_gb']} |"
         )
 
+    def _fmt_opt_int(val: Any) -> str:
+        return "n/a" if val is None else f"{int(val):,}"
+
+    def _fmt_signed_int(val: Any) -> str:
+        return "n/a" if val is None else f"{int(val):+,}"
+
+    lines += [
+        "",
+        "## 3. Speculative Decoding & 2Q Prefix Cache Breakdown",
+        "",
+        "| Tier | DFlash2 Steps Δ (Base → Cand) | Batched MTP-1 Steps Δ (Base → Cand) | Cand Spec Acc / Drafted Δ (Acc %) | 2Q Protected Ckpts (After / Δ) | Prefix Cache Hits Δ (Base → Cand) |",
+        "|---|---|---|---|---|---|",
+    ]
+    for tier, td in tier_diffs.items():
+        if td.get("status") == "missing_in_one_run":
+            continue
+        c_acc = td.get("candidate_spec_accepted_tokens_delta")
+        c_drf = td.get("candidate_spec_drafted_tokens_delta")
+        c_rate = td.get("candidate_spec_accept_rate_pct")
+        if c_acc is not None and c_drf is not None:
+            rate_s = f"{float(c_rate):.1f}%" if c_rate is not None else "n/a"
+            spec_tok_cell = f"{int(c_acc):,} / {int(c_drf):,} ({rate_s})"
+        else:
+            spec_tok_cell = "n/a"
+        c_prot_after = td.get("candidate_protected_prefix_checkpoints_after")
+        c_prot_delta = td.get("candidate_protected_prefix_checkpoints_delta")
+        if c_prot_after is not None or c_prot_delta is not None:
+            prot_cell = f"{_fmt_opt_int(c_prot_after)} ({_fmt_signed_int(c_prot_delta)})"
+        else:
+            prot_cell = "n/a"
+        lines.append(
+            f"| `{tier}` "
+            f"| {_fmt_opt_int(td.get('baseline_spec_dflash2_steps_delta'))} → {_fmt_opt_int(td.get('candidate_spec_dflash2_steps_delta'))} "
+            f"| {_fmt_opt_int(td.get('baseline_spec_batch_mtp_steps_delta'))} → {_fmt_opt_int(td.get('candidate_spec_batch_mtp_steps_delta'))} "
+            f"| {spec_tok_cell} "
+            f"| {prot_cell} "
+            f"| {_fmt_opt_int(td.get('baseline_prefix_cache_hits_delta'))} → {_fmt_opt_int(td.get('candidate_prefix_cache_hits_delta'))} |"
+        )
+
     if regressions:
-        lines += ["", "## 3. Regressions Detected", ""]
+        lines += ["", "## 4. Regressions Detected", ""]
         for r in regressions:
             lines.append(f"- {r}")
 
-    lines += ["", "## 4. Side-by-Side Trace Diffs (Divergent Tasks)", ""]
+    lines += ["", "## 5. Side-by-Side Trace Diffs (Divergent Tasks)", ""]
     if not task_diffs:
         lines.append("All tasks matched cleanly between Baseline and Candidate (zero divergent verdicts or tool loops).")
     else:
@@ -1898,10 +2289,12 @@ def run_suite_against_url(
     traces_root = os.path.join(out_root, "traces")
     os.makedirs(traces_root, exist_ok=True)
 
-    # Validate all requested tiers & compute auto-sized concurrency BEFORE launching proxy/work
+    # Validate all requested tiers & compute auto-sized concurrency + KV headroom BEFORE launching proxy/work
+    kv_headroom = compute_kv_headroom(health_initial)
+    tier_plan_details: list[dict[str, Any]] = []
     tier_plans: list[tuple[str, int, int]] = []
     for tier in tiers:
-        c, ctx_lim = compute_tier_concurrency(
+        plan = auto_tier_concurrency(
             tier=tier,
             health=health_initial,
             max_batch_arg=max_batch,
@@ -1909,7 +2302,8 @@ def run_suite_against_url(
             c256k_arg=c256k,
             c1m_arg=c1m,
         )
-        tier_plans.append((tier, c, ctx_lim))
+        tier_plan_details.append(plan)
+        tier_plans.append((tier, plan["concurrency"], plan["ctx_limit"]))
 
     # Effective Rex + spotlight TUI orchestration (`--watch-tui` defaults ON whenever `--rex` is enabled)
     eff_rex = bool(use_rex)
@@ -1934,6 +2328,21 @@ def run_suite_against_url(
         keep_open_on_fail=keep_open_on_fail,
     )
     progress.start()
+
+    if health_initial is not None and kv_headroom["kv_pages_total"] > 0:
+        progress.emit(
+            f"=== [kv-headroom] mode={kv_headroom['kv_mode']} · pages={kv_headroom['kv_pages_total']:,} "
+            f"(usable={kv_headroom['usable_pages']:,}, reserve={kv_headroom['reserve_pages']:,}) · "
+            f"fit 128K={kv_headroom['auto_fit_128k']}..{kv_headroom['tight_fit_128k']} · "
+            f"256K={kv_headroom['auto_fit_256k']}..{kv_headroom['tight_fit_256k']} · "
+            f"1M={kv_headroom['auto_fit_1m']} · UMA_avail={kv_headroom['mem_avail_gib']:.1f} GiB ==="
+        )
+    for plan in tier_plan_details:
+        if plan["clamped"]:
+            progress.emit(
+                f"=== [{plan['tier']}] WARNING: clamped requested concurrency c{plan['requested']} -> c{plan['concurrency']} "
+                f"({plan['reason']}) to avoid KV exhaustion / OOM ==="
+            )
 
     proxy = TelemetryProxy(origin_url)
     proxy.start()
@@ -1961,6 +2370,7 @@ def run_suite_against_url(
                 cancel_count=eff_cancels,
                 base_timeout_s=timeout_s,
                 server_pid=pid,
+                state_dir=state_dir,
                 progress=progress,
                 orch=orch,
                 watch_tui=eff_watch_tui,
@@ -1969,6 +2379,13 @@ def run_suite_against_url(
             )
             tier_summaries[tier] = tsum
             all_traces.extend(traces)
+            spec_str = ""
+            if tsum.get("spec_dflash2_steps_delta") is not None or tsum.get("spec_batch_mtp_steps_delta") is not None:
+                spec_str = (
+                    f" · df2={tsum.get('spec_dflash2_steps_delta')} mtp1={tsum.get('spec_batch_mtp_steps_delta')} "
+                    f"acc={tsum.get('spec_accepted_tokens_delta')}/{tsum.get('spec_drafted_tokens_delta')} "
+                    f"prot={tsum.get('protected_prefix_checkpoints_after')} phits={tsum.get('prefix_cache_hits_delta')}"
+                )
             progress.emit(
                 f"=== [{tier}] DONE {tsum['elapsed_s']}s · "
                 f"pass={tsum['sessions_passed']}/{tsum['sessions_total']} · "
@@ -1976,7 +2393,7 @@ def run_suite_against_url(
                 f"tools={tsum['tool_calls_valid']}/{tsum['tool_calls_total']} · "
                 f"t2_cache_avg={tsum['turn2_cache_read_avg']} · "
                 f"ttft_p50={tsum['ttft_p50_s']}s · dec={tsum['decode_tok_s_avg']} tok/s · "
-                f"5xx={tsum['http_5xx']} · parse_err={tsum['parse_errors']} · leaks={tsum['cross_session_leaks']} ==="
+                f"5xx={tsum['http_5xx']} · parse_err={tsum['parse_errors']} · leaks={tsum['cross_session_leaks']}{spec_str} ==="
             )
     except BaseException as exc:
         suite_exc = exc
@@ -1989,6 +2406,7 @@ def run_suite_against_url(
     health_final = probe_sparkles_health(origin_url)
     proc_final = read_proc_metrics(pid)
     gate = evaluate_gate(tier_summaries, health_final, proc_initial, proc_final)
+    spec_cache_totals = compute_spec_cache_breakdown(health_initial, health_final)
     progress.emit(
         f"=== [opencode-stress] GATE {'PASS' if gate['all_passed'] else 'FAIL'} · "
         f"sessions={gate['totals']['sessions_passed']}/{gate['totals']['sessions_total']} · "
@@ -2003,6 +2421,8 @@ def run_suite_against_url(
         "model": model_id,
         "seed": seed,
         "tiers": tiers,
+        "kv_headroom": kv_headroom,
+        "tier_plans": tier_plan_details,
         "rex": {
             "enabled": eff_rex,
             "session": rex_session if eff_rex else "",
@@ -2015,6 +2435,7 @@ def run_suite_against_url(
         "proc_final": proc_final,
         "health_initial": health_initial,
         "health_final": health_final,
+        "spec_cache_totals": spec_cache_totals,
         "tier_summaries": tier_summaries,
         "gate": gate,
         "all_passed": gate["all_passed"],
@@ -2113,9 +2534,35 @@ def run_cpu_selftest() -> int:
         finally:
             task.cleanup()
 
-    # 3. Verify Baseline-vs-Candidate Trace Comparator (both zero-regression and regression detection)
+    # 3. Verify Baseline-vs-Candidate Trace Comparator + Speculative/2Q Cache Breakdown
     cmp_dir = tempfile.mkdtemp(prefix="sparkles-oc-cmp-test-")
     try:
+        hb_mock = {
+            "kv_nvfp4": True, "gdn_state_bf16": True, "dflash2": True, "batch_mtp": True,
+            "spec_dflash2_steps": 10, "spec_batch_mtp_steps": 5,
+            "spec_drafted_tokens": 100, "spec_accepted_tokens": 50,
+            "protected_prefix_checkpoints": 2, "prefix_checkpoints": 4,
+            "prefix_cache_hits": 10, "visible_cache_hits": 4,
+            "slot_affinity_hits": 6, "prefix_coalesce_hits": 1, "total_cached_tokens": 4096,
+        }
+        ha_mock = {
+            "kv_nvfp4": True, "gdn_state_bf16": True, "dflash2": True, "batch_mtp": True,
+            "spec_dflash2_steps": 130, "spec_batch_mtp_steps": 45,
+            "spec_drafted_tokens": 1100, "spec_accepted_tokens": 650,
+            "protected_prefix_checkpoints": 6, "prefix_checkpoints": 8,
+            "prefix_cache_hits": 52, "visible_cache_hits": 16,
+            "slot_affinity_hits": 25, "prefix_coalesce_hits": 6, "total_cached_tokens": 28672,
+        }
+        sc_bd = compute_spec_cache_breakdown(hb_mock, ha_mock)
+        assert sc_bd["spec_dflash2_steps_delta"] == 120
+        assert sc_bd["spec_batch_mtp_steps_delta"] == 40
+        assert sc_bd["spec_drafted_tokens_delta"] == 1000
+        assert sc_bd["spec_accepted_tokens_delta"] == 600
+        assert sc_bd["spec_accept_rate_pct"] == 60.0
+        assert sc_bd["protected_prefix_checkpoints_delta"] == 4
+        assert sc_bd["protected_prefix_checkpoints_after"] == 6
+        assert sc_bd["prefix_cache_hits_delta"] == 42
+
         base_bundle = {
             "format_version": 1, "url": "http://base:8000", "model": "Qwen4-35B-A3B", "seed": 42,
             "gate": {"all_passed": True},
@@ -2125,6 +2572,11 @@ def run_cpu_selftest() -> int:
                     "avg_tools_per_session": 4.0, "parse_errors": 0, "http_5xx": 0, "cross_session_leaks": 0,
                     "ttft_p50_s": 0.40, "ttft_p95_s": 0.60, "decode_tok_s_avg": 55.0, "aggregate_tok_s": 180.0,
                     "turn2_cache_read_avg": 1200.0, "peak_gpu_gb": 48.0, "peak_rss_mb": 4200.0,
+                    "spec_dflash2_steps_delta": 0, "spec_batch_mtp_steps_delta": 0,
+                    "spec_drafted_tokens_delta": 0, "spec_accepted_tokens_delta": 0,
+                    "spec_accept_rate_pct": 0.0,
+                    "protected_prefix_checkpoints_after": 2, "protected_prefix_checkpoints_delta": 2,
+                    "prefix_cache_hits_delta": 12,
                 }
             },
             "tasks": {
@@ -2140,21 +2592,158 @@ def run_cpu_selftest() -> int:
         cand_good["url"] = "http://cand-turbo:8001"
         cand_good["tier_summaries"]["burst"]["ttft_p50_s"] = 0.20
         cand_good["tier_summaries"]["burst"]["decode_tok_s_avg"] = 110.0
+        cand_good["tier_summaries"]["burst"].update({
+            "spec_dflash2_steps_delta": sc_bd["spec_dflash2_steps_delta"],
+            "spec_batch_mtp_steps_delta": sc_bd["spec_batch_mtp_steps_delta"],
+            "spec_drafted_tokens_delta": sc_bd["spec_drafted_tokens_delta"],
+            "spec_accepted_tokens_delta": sc_bd["spec_accepted_tokens_delta"],
+            "spec_accept_rate_pct": sc_bd["spec_accept_rate_pct"],
+            "protected_prefix_checkpoints_after": sc_bd["protected_prefix_checkpoints_after"],
+            "protected_prefix_checkpoints_delta": sc_bd["protected_prefix_checkpoints_delta"],
+            "prefix_cache_hits_delta": sc_bd["prefix_cache_hits_delta"],
+        })
         rep_ok = compare_baseline_and_candidate(base_bundle, cand_good, cmp_dir)
         assert rep_ok["zero_regression"] is True, f"Expected zero_regression=True: {rep_ok}"
         assert rep_ok["tier_diffs"]["burst"]["decode_tok_s_speedup"] == "2.00x"
+        assert rep_ok["tier_diffs"]["burst"]["candidate_spec_dflash2_steps_delta"] == 120
+        assert rep_ok["tier_diffs"]["burst"]["candidate_spec_batch_mtp_steps_delta"] == 40
+        assert rep_ok["tier_diffs"]["burst"]["candidate_prefix_cache_hits_delta"] == 42
         assert os.path.isfile(rep_ok["report_md_path"])
+        md_text = open(rep_ok["report_md_path"], "r", encoding="utf-8").read()
+        for needle in (
+            "## 3. Speculative Decoding & 2Q Prefix Cache Breakdown",
+            "0 → 120",
+            "0 → 40",
+            "600 / 1,000 (60.0%)",
+            "6 (+4)",
+            "12 → 42",
+        ):
+            assert needle in md_text, f"Missing {needle!r} in regression_report.md:\n{md_text}"
 
         cand_bad = json.loads(json.dumps(cand_good))
         cand_bad["tier_summaries"]["burst"]["task_pass_rate"] = 0.75
         cand_bad["tasks"]["burst_00_ratelimit"]["passed"] = False
         rep_bad = compare_baseline_and_candidate(base_bundle, cand_bad, cmp_dir)
         assert rep_bad["zero_regression"] is False and len(rep_bad["regressions"]) >= 2
-        print("[self-test] Baseline-vs-Candidate trace comparator: zero-regression=PASS & regression-detect=OK")
+        print("[self-test] Baseline-vs-Candidate trace comparator & Spec/2Q breakdown: PASS")
     finally:
         shutil.rmtree(cmp_dir, ignore_errors=True)
 
-    # 4. Verify live 1-line-per-turn progress formatting & rex_orch pure-CPU + live Rex checks
+    # 4. Verify TelemetryProxy.wait_quiescent() drain barrier + structured wire_sse_error_samples
+    req_started = threading.Event()
+    release_sse = threading.Event()
+
+    class _MockSSEHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            cl = int(self.headers.get("Content-Length", "0") or "0")
+            if cl > 0:
+                self.rfile.read(cl)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.path.endswith("/chat/completions") and "bad" not in self.path:
+                req_started.set()
+                chunk = json.dumps({
+                    "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 2},
+                })
+                self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                release_sse.wait(timeout=3.0)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            else:
+                # Deliberately omit [DONE] to verify structured wire_sse_error_samples
+                chunk = json.dumps({"choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": None}]})
+                self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+    mock_srv = _ThreadingHTTPServer(("127.0.0.1", 0), _MockSSEHandler)
+    mock_port = mock_srv.server_address[1]
+    mock_thr = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    mock_thr.start()
+    test_proxy = TelemetryProxy(f"http://127.0.0.1:{mock_port}")
+    test_proxy.start()
+    try:
+        assert test_proxy.wait_quiescent(timeout_s=1.0, quiet_s=0.05) is True
+
+        def _client_slow_sse() -> None:
+            req = urllib.request.Request(
+                f"{test_proxy.base_url}/v1/chat/completions",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as r:
+                r.read()
+
+        c_thr = threading.Thread(target=_client_slow_sse, daemon=True)
+        c_thr.start()
+        assert req_started.wait(timeout=3.0), "Mock SSE request never reached upstream"
+        assert test_proxy.inflight_count >= 1
+        assert test_proxy.wait_quiescent(timeout_s=0.15, quiet_s=0.05) is False
+
+        release_sse.set()
+        assert test_proxy.wait_quiescent(timeout_s=3.0, quiet_s=0.08) is True
+        c_thr.join(timeout=2.0)
+        assert test_proxy.inflight_count == 0
+        recs = test_proxy.snapshot_records()
+        assert len(recs) == 1 and recs[0]["saw_done"] is True and not recs[0]["sse_framing_errors"], f"Unexpected rec: {recs}"
+
+        # Trigger missing [DONE] SSE error and confirm structured sample fields
+        bad_req = urllib.request.Request(
+            f"{test_proxy.base_url}/v1/bad/chat/completions",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(bad_req, timeout=5.0) as r:
+            r.read()
+        assert test_proxy.wait_quiescent(timeout_s=2.0, quiet_s=0.05) is True
+        recs2 = test_proxy.snapshot_records()
+        assert len(recs2) == 2 and "missing_[DONE]_sentinel" in recs2[1]["sse_framing_errors"]
+        assert recs2[1]["chunks_observed"] == 1 and recs2[1]["saw_done"] is False and recs2[1]["request_seq"] >= 2
+        print("[self-test] TelemetryProxy.wait_quiescent() drain barrier & structured SSE samples: PASS")
+    finally:
+        release_sse.set()
+        test_proxy.stop()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        mock_thr.join(timeout=2.0)
+
+    # 5. Verify auto_tier_concurrency() KV-NVFP4 (90,000+ pages) headroom & OOM-safe clamping
+    nvfp4_90k = {
+        "max_batch": 16,
+        "max_ctx": 1048576,
+        "kv_pages_total": 90000,
+        "kv_pages_used": 0,
+        "kv_page_tokens": 16,
+        "kv_nvfp4": True,
+        "kv_fp8": False,
+    }
+    p_128_auto = auto_tier_concurrency("128k", nvfp4_90k, mem_avail_gib=64.0)
+    assert p_128_auto["concurrency"] == 10 and not p_128_auto["clamped"], f"Unexpected 128k auto plan: {p_128_auto}"
+    p_128_c12 = auto_tier_concurrency("128k", nvfp4_90k, c128k_arg=12, mem_avail_gib=64.0)
+    assert p_128_c12["concurrency"] == 12 and not p_128_c12["clamped"], f"Unexpected 128k c12 plan: {p_128_c12}"
+    p_128_clamp = auto_tier_concurrency("128k", nvfp4_90k, c128k_arg=24, mem_avail_gib=64.0)
+    assert p_128_clamp["concurrency"] == 12 and p_128_clamp["clamped"], f"Expected OOM clamp on c128k=24: {p_128_clamp}"
+    p_256_auto = auto_tier_concurrency("256k", nvfp4_90k, mem_avail_gib=64.0)
+    assert p_256_auto["concurrency"] == 5 and not p_256_auto["clamped"], f"Unexpected 256k auto plan: {p_256_auto}"
+    p_256_c6 = auto_tier_concurrency("256k", nvfp4_90k, c256k_arg=6, mem_avail_gib=64.0)
+    assert p_256_c6["concurrency"] == 6 and not p_256_c6["clamped"], f"Unexpected 256k c6 plan: {p_256_c6}"
+    p_256_clamp = auto_tier_concurrency("256k", nvfp4_90k, c256k_arg=12, mem_avail_gib=64.0)
+    assert p_256_clamp["concurrency"] == 6 and p_256_clamp["clamped"], f"Expected OOM clamp on c256k=12: {p_256_clamp}"
+    nvfp4_110k = dict(nvfp4_90k, kv_pages_total=110000)
+    p_128_110k = auto_tier_concurrency("128k", nvfp4_110k, mem_avail_gib=64.0)
+    p_256_110k = auto_tier_concurrency("256k", nvfp4_110k, mem_avail_gib=64.0)
+    assert p_128_110k["concurrency"] == 12 and p_256_110k["concurrency"] == 6
+    print("[self-test] auto_tier_concurrency() KV-NVFP4 90K/110K headroom & OOM-safe clamping: PASS")
+
+    # 6. Verify live 1-line-per-turn progress formatting & rex_orch pure-CPU + live Rex checks
     p_line = format_turn_progress_line(
         "burst_00_ratelimit",
         "T1",

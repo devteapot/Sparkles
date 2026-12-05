@@ -100,6 +100,7 @@ TUI_MODE        ?= full
 
 test-opencode-stress-selftest:
 	python3 $(SKILL_DIR)/opencode_stress.py --self-test
+	python3 $(SKILL_DIR)/rex_orch.py --self-test
 
 test-opencode-stress-quick: $(SERVER)
 	flock /tmp/qwen4_gpu.lock bash -euo pipefail -c '\
