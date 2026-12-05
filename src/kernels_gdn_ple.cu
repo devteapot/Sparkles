@@ -2658,8 +2658,13 @@ void launch_gdn_ab_proj_bf16(
         gdn_ab_proj_bf16_kernel<4><<<2u * Hv, 128, 0, stream>>>(d_ga, d_gb, w_a, w_b, x, T, Hv, E);
     } else if (T <= 8u) {
         gdn_ab_proj_bf16_kernel<8><<<2u * Hv, 128, 0, stream>>>(d_ga, d_gb, w_a, w_b, x, T, Hv, E);
-    } else {
+    } else if (T <= 16u) {
         gdn_ab_proj_bf16_kernel<16><<<2u * Hv, 128, 0, stream>>>(d_ga, d_gb, w_a, w_b, x, T, Hv, E);
+    } else {
+        gdn_ab_proj_bf16_kernel<16><<<2u * Hv, 128, 0, stream>>>(d_ga, d_gb, w_a, w_b, x, 16u, Hv, E);
+        gdn_ab_proj_bf16_kernel<16><<<2u * Hv, 128, 0, stream>>>(
+            d_ga + (uint64_t)16u * Hv, d_gb + (uint64_t)16u * Hv,
+            w_a, w_b, x + (uint64_t)16u * E, T - 16u, Hv, E);
     }
 }
 

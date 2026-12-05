@@ -25,6 +25,7 @@ static constexpr uint32_t DFLASH2_MAX_BLOCK = 8u;
 static constexpr uint32_t DFLASH2_MAX_DRAFT = 7u; /* block_size - 1 */
 static constexpr uint32_t DFLASH2_MAX_TAPS  = 8u;
 static constexpr uint32_t DFLASH2_MAX_TOPK  = 32u;
+static constexpr uint32_t DFLASH2_MAX_BATCH = 4u;
 
 struct DFlash2Config {
     uint32_t hidden_size         = 2048u;
@@ -95,6 +96,26 @@ struct DFlash2SwitchInput {
     uint32_t kd_max;
 };
 
+struct DFlash2BatchParams {
+    int32_t  block_ids[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK];     /* [B, 8]: s*8 + [anchor, mask..mask] */
+    int64_t  prefix_len[DFLASH2_MAX_BATCH];                        /* [B] current KV length before anchor */
+    int32_t  draft_tokens[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK];  /* [B, 8]: output draft tokens [s*8 + 0..6] */
+    float    slot_prob[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK];     /* [B, 8]: selector top-1 prob per slot */
+    uint32_t recommended_kd[DFLASH2_MAX_BATCH];                    /* [B] */
+    float    slot0_prob[DFLASH2_MAX_BATCH];                        /* [B] */
+    float    best_rate[DFLASH2_MAX_BATCH];                         /* [B] */
+};
+
+struct DFlash2BatchVerifyState {
+    int32_t  vtoks[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK];      /* step-major: [d * B + s] */
+    int32_t  ver_argmax[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK]; /* step-major: [d * B + s] */
+    uint32_t pos0[DFLASH2_MAX_BATCH];
+    uint32_t n_acc[DFLASH2_MAX_BATCH];
+    int32_t  bonus_tok[DFLASH2_MAX_BATCH];
+    uint32_t kd;
+    uint32_t B;
+};
+
 struct DFlash2State;
 
 /* Load DFlash2 checkpoint from <dir> (config.json + model.safetensors) onto GPU.
@@ -112,10 +133,12 @@ DFlash2State* dflash2_load(
     uint64_t* out_gpu_bytes = nullptr,
     const uint4* pruned_plane01 = nullptr,
     const float4* pruned_meta01 = nullptr,
-    bool quant_nvfp4 = false);
+    bool quant_nvfp4 = false,
+    uint32_t max_batch = 1u);
 
 void dflash2_free(DFlash2State* st);
 void dflash2_reset(DFlash2State* st, cudaStream_t stream);
+void dflash2_reset_session(DFlash2State* st, uint32_t sess, cudaStream_t stream);
 const DFlash2Config& dflash2_config(const DFlash2State* st);
 
 /* Commit target hidden-state taps [rows, num_taps * hidden] BF16 into DFlash2 KV ring starting at start_pos. */
@@ -124,6 +147,37 @@ bool dflash2_commit_taps(
     const __nv_bfloat16* d_taps,
     uint32_t rows,
     int64_t start_pos,
+    cudaStream_t stream);
+
+bool dflash2_commit_taps_session(
+    DFlash2State* st,
+    uint32_t sess,
+    const __nv_bfloat16* d_taps,
+    uint32_t rows,
+    int64_t start_pos,
+    cudaStream_t stream);
+
+/* Batched B in [2, 4] DFlash2 draft pass (weight-shared SM121 TC + CUDA Graph). */
+bool dflash2_propose_batch(
+    DFlash2State* st,
+    uint32_t B,
+    const int32_t* h_anchor_tokens,
+    const int64_t* h_prefix_lens,
+    cudaStream_t stream);
+
+bool dflash2_read_batch_drafts_and_policy(
+    DFlash2State* st,
+    uint32_t B,
+    DFlash2BatchParams* h_out,
+    cudaStream_t stream);
+
+/* Batched CUDA-Graph-safe tap commit from step-major verify taps [B*(kd+1), num_taps*E] using d_bvst->n_acc[s]. */
+bool dflash2_commit_taps_batch_from_vst(
+    DFlash2State* st,
+    const DFlash2BatchVerifyState* d_bvst,
+    const __nv_bfloat16* d_taps_step_major,
+    uint32_t B,
+    uint32_t kd,
     cudaStream_t stream);
 
 /* Run 5-layer DFlash2 draft pass (uses captured CUDA Graph when enabled).
@@ -274,6 +328,126 @@ void launch_dflash2_prep_verify_from_draft(
     int32_t anchor_token,
     uint32_t pos0,
     uint32_t kd,
+    cudaStream_t stream);
+
+/* ============================================================================
+ * Batched B in [2, 4] DFlash2/SuffixIndex Target Verify & Commit Launchers
+ * Step-major layout: row = d * B + s for d in [0..kd], s in [0..B-1]
+ * ============================================================================ */
+
+void launch_batch_df_prep_verify_ctrls(
+    BatchDecodeControl* d_bctrls,
+    const DFlash2BatchVerifyState* d_bvst,
+    uint32_t B,
+    uint32_t kd,
+    cudaStream_t stream);
+
+void launch_batch_df_ple_hash_gather_verify(
+    bool is_fp8,
+    uint64_t* d_row_ids,
+    float* ple_emb,
+    const int32_t* ple_prev_all,
+    const void* ple_table,
+    const __half* ple_scales,
+    const int32_t* d_vtoks,
+    const int64_t* multipliers,
+    const int64_t* head_offsets,
+    const int64_t* head_vocabs,
+    uint32_t B,
+    uint32_t W,
+    uint32_t ple_prev_stride,
+    uint32_t ngram_size,
+    uint32_t heads_per_ngram,
+    uint32_t n_heads,
+    uint32_t row_dim,
+    int32_t ple_eos_id,
+    cudaStream_t stream);
+
+void launch_batch_df_ple_conv_verify(
+    float* R_buf,
+    const float* ple_gated,
+    const float* ple_normed,
+    const float* ple_hist_all,
+    float* d_saved_normed,
+    const float* conv1d_w,
+    uint32_t B,
+    uint32_t W,
+    uint32_t hc_dim,
+    uint64_t ple_hist_stride,
+    cudaStream_t stream);
+
+void launch_batch_df_gdn_conv_silu_verify(
+    float* qkv,
+    const float* lin_hist_all,
+    float* d_saved_raw_layer,
+    const float* conv1d_w,
+    uint32_t B,
+    uint32_t W,
+    uint32_t conv_dim,
+    uint64_t lin_hist_stride,
+    cudaStream_t stream);
+
+bool launch_batch_df_gdn_scan_verify(
+    float* d_lin_o,
+    const void* d_lin_state_all,
+    const float* d_qkv,
+    const float* d_ga,
+    const float* d_gb,
+    float* d_rec_delta_layer,
+    float* d_rec_k_layer,
+    float* d_rec_decay_layer,
+    uint32_t B,
+    uint32_t W,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    bool vhead_tiled,
+    uint64_t lin_state_stride,
+    cudaStream_t stream,
+    bool state_bf16 = false);
+
+void launch_batch_df_eval_accept(
+    DFlash2BatchVerifyState* d_bvst,
+    uint32_t B,
+    uint32_t kd,
+    cudaStream_t stream);
+
+bool launch_batch_df_gdn_commit_recovery(
+    void* const* d_state_ptrs,
+    const uint8_t* d_vhead_tiled,
+    const float* d_rec_delta,
+    const float* d_rec_k,
+    const float* d_rec_decay,
+    const uint32_t* d_n_acc,
+    uint32_t B,
+    uint32_t B_stride,
+    uint32_t num_gdn_layers,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    uint64_t lin_state_stride,
+    cudaStream_t stream,
+    bool state_bf16 = false);
+
+void launch_batch_df_commit_conv_ple(
+    float* const* d_gdn_hist_ptrs,
+    const float* d_gdn_saved_raw,
+    uint32_t num_gdn_layers,
+    uint32_t conv_dim,
+    uint32_t lin_conv_k,
+    uint64_t lin_hist_stride,
+    float* d_ple_hist_all,
+    const float* d_ple_saved_normed,
+    uint32_t hc_dim,
+    uint32_t ple_hist_frames,
+    uint64_t ple_hist_stride,
+    int32_t* d_ple_prev_all,
+    const int32_t* d_vtoks,
+    uint32_t ple_ngram_size,
+    uint64_t ple_prev_stride,
+    const uint32_t* d_n_acc,
+    uint32_t B,
+    uint32_t B_stride,
     cudaStream_t stream);
 
 } /* namespace qwen4 */

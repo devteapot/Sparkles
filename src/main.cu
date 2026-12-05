@@ -336,10 +336,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (batch_size > 1u && (!opts.dflash2_dir.empty() || opts.suffix_spec)) {
+    if (batch_size > 4u && (!opts.dflash2_dir.empty() || opts.suffix_spec)) {
         fprintf(stderr,
-                "Warning: --dflash2 / --suffix-spec are not supported in batched mode (--batch %u > 1); "
-                "skipping DFlash2 load and disabling SuffixIndex.\n",
+                "Warning: batched --dflash2 / --suffix-spec are supported for --batch 1..4 "
+                "(got --batch %u); skipping DFlash2 load and disabling SuffixIndex.\n",
                 batch_size);
         opts.dflash2_dir.clear();
         opts.dflash2_fp8 = false;
