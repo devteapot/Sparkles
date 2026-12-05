@@ -65,16 +65,16 @@ If doctor fails, inspect `${EVIDENCE_DIR}/server.log` before retrying; never dri
 
 ## 3. Drive
 
-Drive one mapped feature or all five features against the running server using `scripts/drive.py`:
+Drive one mapped feature or all 7 features against the running server using `scripts/drive.py`:
 
 ```bash
 # Drive a single feature (see features/README.md for all feature names):
 .agents/skills/verify-sparkles-serving/scripts/drive.py \
   --url "$(cat "${STATE_DIR}/server.url")" \
-  --feature prefix-cache \
+  --feature tool-calling \
   --evidence-dir "${EVIDENCE_DIR}"
 
-# Drive all 5 user-facing serving features in one live session:
+# Drive all 7 user-facing serving features in one live session:
 .agents/skills/verify-sparkles-serving/scripts/drive.py \
   --url "$(cat "${STATE_DIR}/server.url")" \
   --feature all \
@@ -84,6 +84,7 @@ Drive one mapped feature or all five features against the running server using `
 Available `--feature` values (1:1 with `features/`):
 - `chat-sse` -> `features/chat-sse-and-thinking.md`
 - `prefix-cache` -> `features/prefix-cache-and-visible-keying.md`
+- `tool-calling` -> `features/tool-calling.md`
 - `sampling-completions` -> `features/sampling-and-completions.md`
 - `concurrency-batching` -> `features/continuous-batching-and-interleaving.md`
 - `protocol-hardening` -> `features/protocol-validation-and-lifecycle.md`

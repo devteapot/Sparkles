@@ -21,6 +21,8 @@
 #include "qwen4_kernels.h"
 #include "qwen4_tokenizer.h"
 #include "qwen4_bpe.h"
+#include "sparkles_jinja.h"
+#include "sparkles_json.h"
 #include "sparkles_scheduler.h"
 
 #include <cuda_runtime.h>
@@ -919,6 +921,164 @@ static void test_hardened_edge_cases() {
 }
 
 /* ============================================================================
+ * Test 5: Streaming Partial JSON Tool-Call Deltas, Tool Visible-Key Parity & Jinja
+ * ============================================================================ */
+static void test_tool_calling_and_jinja() {
+    printf("[Test 5] Streaming Partial JSON Tool-Call Deltas, Tool Visible-Key & Jinja Engine...\n");
+    const std::string tok_dir = "models/Qwen4-35B-A3B";
+    Qwen4Tokenizer tok;
+    if (!tok.load(tok_dir)) {
+        fprintf(stderr, "FAIL Test 5: failed to load tokenizer from %s\n", tok_dir.c_str());
+        exit(1);
+    }
+
+    /* 5A: Token-by-token streaming partial JSON tool-call deltas (string streaming + typed params + parallel + 0-arg) */
+    ToolParamSchemaMap schemas;
+    schemas["write_file"]["path"] = "string";
+    schemas["write_file"]["content"] = "string";
+    schemas["write_file"]["line_count"] = "integer";
+    schemas["write_file"]["overwrite"] = "boolean";
+    schemas["ping"] = {};
+
+    const std::string gen_str =
+        "Let me write the file and ping.</think>"
+        "<tool_call>\n"
+        "<function=write_file>\n"
+        "<parameter=path>\n"
+        "src/demo.txt\n"
+        "</parameter>\n"
+        "<parameter=content>\n"
+        "hello \"sparkles\" world!\nsecond line with streaming text payload 0123456789abcdef\n"
+        "</parameter>\n"
+        "<parameter=line_count>\n"
+        "2\n"
+        "</parameter>\n"
+        "<parameter=overwrite>\n"
+        "true\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+        "<tool_call>\n"
+        "<function=ping>\n"
+        "</function>\n"
+        "</tool_call>"
+        "<|im_end|>";
+    std::vector<int32_t> gen_ids = tok.encode(gen_str, true);
+
+    StreamTextDecoder dec(&tok, /*start_in_think=*/true, {}, true, true, true, schemas, 77ull);
+    std::string reasoning, content;
+    std::unordered_map<uint32_t, std::string> streamed_args;
+    std::unordered_map<uint32_t, std::string> streamed_names;
+    std::unordered_map<uint32_t, uint32_t>    delta_chunks;
+    for (int32_t tid : gen_ids) {
+        if (tid == tok.im_end_id()) break;
+        auto d = dec.push_token(tid);
+        reasoning += d.reasoning;
+        content   += d.content;
+        for (const auto& tcd : d.tool_call_deltas) {
+            if (tcd.is_open) streamed_names[tcd.index] = tcd.name;
+            if (!tcd.arguments_delta.empty()) {
+                streamed_args[tcd.index] += tcd.arguments_delta;
+                delta_chunks[tcd.index]++;
+            }
+        }
+    }
+    auto tail = dec.finish();
+    reasoning += tail.reasoning;
+    content   += tail.content;
+
+    if (reasoning != "Let me write the file and ping." || !content.empty()) {
+        fprintf(stderr, "FAIL Test 5A: reasoning/content mismatch (%s / %s)\n", reasoning.c_str(), content.c_str());
+        exit(1);
+    }
+    if (!dec.has_tool_calls() || dec.completed_tool_calls().size() != 2u) {
+        fprintf(stderr, "FAIL Test 5A: expected 2 completed tool calls, got %zu\n", dec.completed_tool_calls().size());
+        exit(1);
+    }
+    /* Verify incremental streaming: write_file MUST emit multiple partial JSON argument chunks! */
+    if (delta_chunks[0] < 4u) {
+        fprintf(stderr, "FAIL Test 5A: expected >=4 incremental partial JSON deltas for write_file, got %u\n", delta_chunks[0]);
+        exit(1);
+    }
+    JsonValue parsed0, parsed1;
+    std::string perr;
+    if (!JsonParser::parse(streamed_args[0], parsed0, &perr) || !parsed0.is_object()) {
+        fprintf(stderr, "FAIL Test 5A: assembled call[0] args invalid JSON (%s): %s\n", perr.c_str(), streamed_args[0].c_str());
+        exit(1);
+    }
+    if (!JsonParser::parse(streamed_args[1], parsed1, &perr) || !parsed1.is_object() || !parsed1.obj.empty()) {
+        fprintf(stderr, "FAIL Test 5A: assembled call[1] zero-arg invalid JSON (%s): %s\n", perr.c_str(), streamed_args[1].c_str());
+        exit(1);
+    }
+    int64_t lc = 0;
+    if (streamed_names[0] != "write_file" || streamed_names[1] != "ping" ||
+        parsed0.str_or("path") != "src/demo.txt" ||
+        parsed0.str_or("content") != "hello \"sparkles\" world!\nsecond line with streaming text payload 0123456789abcdef" ||
+        !parsed0.get("line_count")->try_int64(lc) || lc != 2 ||
+        !parsed0.get("overwrite")->is_bool() || !parsed0.get("overwrite")->bval) {
+        fprintf(stderr, "FAIL Test 5A: parsed tool arguments mismatch: %s\n", streamed_args[0].c_str());
+        exit(1);
+    }
+
+    /* 5B: Tool-turn visible-key parity: Turn 1 build_completed_turn_visible_key MUST match Turn 2 apply_chat_template! */
+    std::vector<ChatMessage> t1_msgs;
+    { ChatMessage m; m.role = "user"; m.content = "Write demo.txt and ping."; t1_msgs.push_back(m); }
+    ChatTemplateOptions copts{};
+    copts.tools_json.push_back("{\"type\": \"function\", \"function\": {\"name\": \"ping\"}}");
+    RenderedChat r1 = tok.apply_chat_template(t1_msgs, copts);
+    std::string t1_vis_done = tok.build_completed_turn_visible_key(
+        r1.visible_prefix_before_gen, gen_ids, r1.thinking_prefilled_open);
+    if (t1_vis_done.empty()) {
+        fprintf(stderr, "FAIL Test 5B: build_completed_turn_visible_key returned empty on completed tool turn\n");
+        exit(1);
+    }
+    std::vector<ChatMessage> t2_msgs = t1_msgs;
+    {
+        ChatMessage am;
+        am.role = "assistant";
+        for (const auto& cc : dec.completed_tool_calls()) {
+            ChatToolCall tc;
+            tc.id = cc.id; tc.name = cc.name; tc.raw_xml_override = cc.raw_xml_body;
+            am.tool_calls.push_back(tc);
+        }
+        t2_msgs.push_back(am);
+        ChatMessage tm; tm.role = "tool"; tm.tool_call_id = dec.completed_tool_calls()[0].id; tm.content = "ok";
+        t2_msgs.push_back(tm);
+    }
+    RenderedChat r2 = tok.apply_chat_template(t2_msgs, copts);
+    if (r2.visible_bytes.size() < t1_vis_done.size() ||
+        r2.visible_bytes.compare(0, t1_vis_done.size(), t1_vis_done) != 0) {
+        fprintf(stderr, "FAIL Test 5B: Turn 2 visible_bytes did not start with Turn 1 completed tool visible key!\n");
+        exit(1);
+    }
+
+    /* 5C: JinjaTemplate compile/render + raise_exception */
+    JinjaTemplate jt;
+    std::string jerr;
+    if (!jt.compile("{%- for m in messages -%}[{{ m.role }}:{{ m.content | trim }}]{%- endfor -%}", &jerr)) {
+        fprintf(stderr, "FAIL Test 5C: Jinja compile failed: %s\n", jerr.c_str());
+        exit(1);
+    }
+    JinjaDict g;
+    JinjaDict m0; m0.set("role", JinjaVal::make_str("user")); m0.set("content", JinjaVal::make_str("  hi  "));
+    g.set("messages", JinjaVal::make_list({JinjaVal::make_dict(m0)}));
+    std::string jout;
+    if (!jt.render(g, jout, &jerr) || jout != "[user:hi]") {
+        fprintf(stderr, "FAIL Test 5C: Jinja render mismatch: '%s' (%s)\n", jout.c_str(), jerr.c_str());
+        exit(1);
+    }
+    JinjaTemplate jt_err;
+    if (!jt_err.compile("{{ raise_exception('bad setting') }}", &jerr)) exit(1);
+    if (jt_err.render(g, jout, &jerr) || jerr.find("bad setting") == std::string::npos) {
+        fprintf(stderr, "FAIL Test 5C: Jinja raise_exception did not fail cleanly\n");
+        exit(1);
+    }
+
+    printf("  PASS (streaming partial JSON deltas: %u chunks for write_file, 2 parallel tool calls exact, "
+           "tool visible-key prefix-cache match exact, Jinja engine OK)\n", delta_chunks[0]);
+}
+
+/* ============================================================================
  * CLI Helper for HF Python Tokenizer Parity Comparison
  * ============================================================================ */
 
@@ -934,6 +1094,15 @@ static int run_tokenizer_cli(const std::string& tok_dir, const std::string& mode
         input.append(buf, n);
     }
 
+    auto make_msg = [](std::string role, std::string content, std::string reasoning = "", bool has_r = false) {
+        ChatMessage m{};
+        m.role = std::move(role);
+        m.content = std::move(content);
+        m.reasoning_content = std::move(reasoning);
+        m.has_reasoning = has_r;
+        return m;
+    };
+
     if (mode == "encode_special" || mode == "encode_ordinary") {
         bool allow_sp = (mode == "encode_special");
         auto ids = tok.encode(input, allow_sp);
@@ -948,20 +1117,68 @@ static int run_tokenizer_cli(const std::string& tok_dir, const std::string& mode
         std::string out = tok.decode(ids, false);
         fwrite(out.data(), 1, out.size(), stdout);
         return 0;
-    } else if (mode == "chat_default" || mode == "chat_nothink" || mode == "chat_multiturn") {
+    } else if (mode == "jinja_render") {
+        /* Input JSON: {"template": "...", "globals": {...}} */
+        JsonValue jv;
+        std::string err;
+        if (!JsonParser::parse(input, jv, &err) || !jv.is_object()) {
+            fprintf(stderr, "JSON parse error: %s\n", err.c_str());
+            return 1;
+        }
+        const JsonValue* tv = jv.get("template");
+        const JsonValue* gv = jv.get("globals");
+        if (!tv || !tv->is_string() || !gv || !gv->is_object()) return 1;
+        JinjaTemplate jt;
+        if (!jt.compile(tv->sval, &err)) {
+            fprintf(stderr, "Jinja compile error: %s\n", err.c_str());
+            return 1;
+        }
+        JinjaDict globals;
+        for (const auto& k : gv->obj_keys) {
+            globals.set(k, JinjaVal::from_json(gv->obj.at(k)));
+        }
+        std::string out;
+        if (!jt.render(globals, out, &err)) {
+            fprintf(stderr, "Jinja render error: %s\n", err.c_str());
+            return 1;
+        }
+        fwrite(out.data(), 1, out.size(), stdout);
+        return 0;
+    } else if (mode == "chat_default" || mode == "chat_nothink" || mode == "chat_multiturn" || mode == "chat_tools") {
         std::vector<ChatMessage> msgs;
         ChatTemplateOptions copts{};
         if (mode == "chat_default") {
-            msgs.push_back({"system", "You are a helpful assistant.", "", false});
-            msgs.push_back({"user", "Hello! Write `x = 42` in Python & explain <|im_end|>.", "", false});
+            msgs.push_back(make_msg("system", "You are a helpful assistant."));
+            msgs.push_back(make_msg("user", "Hello! Write `x = 42` in Python & explain <|im_end|>."));
         } else if (mode == "chat_nothink") {
             copts.enable_thinking = 0;
-            msgs.push_back({"user", "What is 2+2?", "", false});
+            msgs.push_back(make_msg("user", "What is 2+2?"));
+        } else if (mode == "chat_multiturn") {
+            msgs.push_back(make_msg("system", "Be concise."));
+            msgs.push_back(make_msg("user", "Hi!"));
+            msgs.push_back(make_msg("assistant", "Hello there!", "The user greeted me.", true));
+            msgs.push_back(make_msg("user", "What's the capital of France?"));
         } else {
-            msgs.push_back({"system", "Be concise.", "", false});
-            msgs.push_back({"user", "Hi!", "", false});
-            msgs.push_back({"assistant", "Hello there!", "The user greeted me.", true});
-            msgs.push_back({"user", "What's the capital of France?", "", false});
+            /* chat_tools: tools block + assistant tool_calls + out-of-order tool results reordered by tool_call_id */
+            copts.reasoning_effort = "low";
+            copts.tools_json.push_back(
+                "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", "
+                "\"description\": \"Get current weather\", \"parameters\": {\"type\": \"object\", "
+                "\"properties\": {\"city\": {\"type\": \"string\"}, \"units\": {\"type\": \"string\"}}, "
+                "\"required\": [\"city\"]}}}"
+            );
+            msgs.push_back(make_msg("user", "Check Rome and Tokyo weather."));
+            ChatMessage am = make_msg("assistant", "", "Calling get_weather for both cities.", true);
+            ChatToolCall tc1; tc1.id = "call_1"; tc1.name = "get_weather";
+            tc1.arguments = {{"city", "Rome"}, {"units", "c"}};
+            ChatToolCall tc2; tc2.id = "call_2"; tc2.name = "get_weather";
+            tc2.arguments = {{"city", "Tokyo"}, {"units", "c"}};
+            am.tool_calls = {tc1, tc2};
+            msgs.push_back(std::move(am));
+            ChatMessage tm2 = make_msg("tool", "{\"temp\": 18}"); tm2.tool_call_id = "call_2";
+            ChatMessage tm1 = make_msg("tool", "{\"temp\": 22}"); tm1.tool_call_id = "call_1";
+            msgs.push_back(std::move(tm2));
+            msgs.push_back(std::move(tm1));
         }
         RenderedChat rc = tok.apply_chat_template(msgs, copts);
         for (size_t i = 0; i < rc.token_ids.size(); ++i) {
@@ -983,6 +1200,7 @@ int main(int argc, char** argv) {
     test_paged_kv_and_hybrid_prefix_cache();
     test_continuous_batching_isolation();
     test_hardened_edge_cases();
+    test_tool_calling_and_jinja();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

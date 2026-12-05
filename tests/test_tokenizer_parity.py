@@ -3,8 +3,10 @@
 Automated exact token-ID parity test: C++ Qwen4Tokenizer (src/qwen4_bpe.cpp)
 vs HuggingFace tokenization_qwen4.py (models/Qwen4-35B-A3B).
 """
+import json
 import subprocess
 import sys
+from jinja2 import Environment
 from transformers import AutoTokenizer
 
 TOK_DIR = "models/Qwen4-35B-A3B"
@@ -111,6 +113,43 @@ __global__ void qsa_attn(float* __restrict__ out, const uint8_t* kc, int n) {
             ],
             {},
         ),
+        (
+            "chat_tools",
+            [
+                {"role": "user", "content": "Check Rome and Tokyo weather."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Calling get_weather for both cities.",
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Rome", "units": "c"}'}},
+                        {"id": "call_2", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Tokyo", "units": "c"}'}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_2", "content": '{"temp": 18}'},
+                {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 22}'},
+            ],
+            {
+                "reasoning_effort": "low",
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get current weather",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "city": {"type": "string"},
+                                    "units": {"type": "string"},
+                                },
+                                "required": ["city"],
+                            },
+                        },
+                    }
+                ],
+            },
+        ),
     ]
     for mode, msgs, kw in chat_cases:
         hf_ids = hf.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True, **kw)
@@ -123,6 +162,63 @@ __global__ void qsa_attn(float* __restrict__ out, const uint8_t* kc, int n) {
                     break
             return 1
         print(f"  PASS chat template: {mode} ({len(hf_ids)} tokens, 100% exact ID match)")
+
+    # Real C++17 Jinja engine bit-exact parity vs Python jinja2 on Qwen4's tokenizer-compat/chat_template.jinja
+    tpl_path = f"{TOK_DIR}/tokenizer-compat/chat_template.jinja"
+    tpl_src = open(tpl_path, "r", encoding="utf-8").read()
+    env = Environment(trim_blocks=False, lstrip_blocks=False)
+    env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
+    env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False, **kw)
+    py_tpl = env.from_string(tpl_src.replace("{%- generation -%}", "").replace("{%- endgeneration -%}", ""))
+    jinja_globals = {
+        "messages": [
+            {"role": "user", "content": "Check Rome and Tokyo weather."},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "Calling get_weather for both cities.",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Rome", "units": "c"}}},
+                    {"id": "call_2", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Tokyo", "units": "c"}}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_2", "content": '{"temp": 18}'},
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 22}'},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get current weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}, "units": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ],
+        "add_generation_prompt": True,
+        "enable_thinking": True,
+        "reasoning_effort": "low",
+        "preserve_thinking": True,
+    }
+    py_rendered = py_tpl.render(**jinja_globals)
+    p = subprocess.run(
+        [BIN, "--tok-cli", TOK_DIR, "jinja_render"],
+        input=json.dumps({"template": tpl_src, "globals": jinja_globals}, ensure_ascii=False).encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    cpp_rendered = p.stdout.decode("utf-8")
+    if cpp_rendered != py_rendered:
+        print("FAIL jinja_compat_bit_exact!")
+        print("  EXPECTED:", repr(py_rendered[:200]))
+        print("  GOT:     ", repr(cpp_rendered[:200]))
+        return 1
+    print(f"  PASS Jinja engine bit-exact vs Python jinja2: tokenizer-compat/chat_template.jinja ({len(cpp_rendered)} bytes)")
 
     print("=== ALL TOKENIZER PARITY TESTS PASSED ===")
     return 0

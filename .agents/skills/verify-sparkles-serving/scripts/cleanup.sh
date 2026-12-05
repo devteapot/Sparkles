@@ -131,46 +131,46 @@ def open_verified_pidfd(pid: int, want_start: str, matcher) -> int | None:
         return None
 
 
-def signal_and_wait_pidfd(pfd: int, exit_file: str | None, term_timeout_s: float = 10.0) -> bool:
+def signal_and_wait_pidfd(pfd: int, exit_file: str | None, term_timeout_s: float = 10.0) -> tuple[bool, bool]:
     """Send SIGTERM via verified pidfd, wait for exit, escalate to SIGKILL via the SAME pidfd.
-    Returns True if SIGKILL was required."""
+    Returns (sent_sigkill, exited_confirmed)."""
     sent_sigkill = False
     try:
         signal.pidfd_send_signal(pfd, signal.SIGTERM)
     except ProcessLookupError:
-        return False
+        return False, True
 
     deadline = time.monotonic() + term_timeout_s
     while time.monotonic() < deadline:
         if exit_file and os.path.exists(exit_file):
-            return False
+            return False, True
         r, _, _ = select.select([pfd], [], [], 0.2)
         if r:
-            return False
+            return False, True
         try:
             signal.pidfd_send_signal(pfd, 0)
         except ProcessLookupError:
-            return False
+            return False, True
 
     # Still alive after SIGTERM timeout -> escalate through the SAME verified pidfd
     try:
         signal.pidfd_send_signal(pfd, signal.SIGKILL)
         sent_sigkill = True
     except ProcessLookupError:
-        return False
+        return False, True
 
     kill_deadline = time.monotonic() + 5.0
     while time.monotonic() < kill_deadline:
         if exit_file and os.path.exists(exit_file):
-            break
+            return sent_sigkill, True
         r, _, _ = select.select([pfd], [], [], 0.1)
         if r:
-            break
+            return sent_sigkill, True
         try:
             signal.pidfd_send_signal(pfd, 0)
         except ProcessLookupError:
-            break
-    return sent_sigkill
+            return sent_sigkill, True
+    return sent_sigkill, False
 
 
 def main() -> int:
@@ -199,6 +199,7 @@ def main() -> int:
     was_alive = False
     sent_sigkill = False
     supervisor_stopped = False
+    exit_confirmed = False
 
     srv_pid = int(pid_str) if pid_str.isdigit() else 0
     pfd = open_verified_pidfd(
@@ -210,10 +211,10 @@ def main() -> int:
         try:
             pid_verified = True
             was_alive = True
-            sent_sigkill = signal_and_wait_pidfd(pfd, exit_file, term_timeout_s=10.0)
+            sent_sigkill, exit_confirmed = signal_and_wait_pidfd(pfd, exit_file, term_timeout_s=10.0)
             if sent_sigkill:
                 print(
-                    f"[cleanup] Verified PID {srv_pid} did not exit after SIGTERM; escalated via pidfd to SIGKILL",
+                    f"[cleanup] Verified PID {srv_pid} did not exit after SIGTERM; escalated via pidfd to SIGKILL (exited={exit_confirmed})",
                     file=sys.stderr,
                 )
         finally:
@@ -231,13 +232,14 @@ def main() -> int:
         if sup_pfd is not None:
             try:
                 supervisor_stopped = True
-                sent_sigkill = signal_and_wait_pidfd(sup_pfd, exit_file, term_timeout_s=6.0)
+                sent_sigkill, exit_confirmed = signal_and_wait_pidfd(sup_pfd, exit_file, term_timeout_s=6.0)
             finally:
                 os.close(sup_pfd)
 
     # Wait briefly for supervisor to flush server.exit after reaping child
     for _ in range(25):
         if os.path.exists(exit_file):
+            exit_confirmed = True
             break
         time.sleep(0.05)
 
@@ -246,10 +248,11 @@ def main() -> int:
     if raw_rc:
         try:
             exit_code = int(raw_rc)
+            exit_confirmed = True
         except ValueError:
             exit_code = None
 
-    clean_sigterm = bool(was_alive and not sent_sigkill and exit_code == 0)
+    clean_sigterm = bool(was_alive and exit_confirmed and not sent_sigkill and exit_code == 0)
 
     evidence_preexisting = False
     evidence_files_before = 0
@@ -259,13 +262,10 @@ def main() -> int:
             1 for entry in os.scandir(evidence_dir) if entry.is_file()
         )
 
-    # Never delete tracking state if a recorded server/supervisor PID was NOT verified/stopped
-    # and no server.exit confirms the server exited!
+    # Never delete tracking state unless exit of any recorded process is actually confirmed
+    # (either via pidfd readability / ESRCH or server.exit)!
     has_unconfirmed_live_state = bool(
-        (pid_str or sup_pid_str)
-        and not os.path.exists(exit_file)
-        and not pid_verified
-        and not supervisor_stopped
+        (pid_str or sup_pid_str) and not exit_confirmed
     )
     if os.path.exists(state_dir) and not has_unconfirmed_live_state:
         shutil.rmtree(state_dir, ignore_errors=False)

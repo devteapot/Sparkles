@@ -76,6 +76,15 @@ struct JsonValue {
     std::string sval;
     std::vector<JsonValue> arr;
     std::map<std::string, JsonValue> obj;
+    std::vector<std::string> obj_keys; /* Preserves JSON insertion order */
+
+    void set(const std::string& k, JsonValue v) {
+        type = OBJECT;
+        if (obj.find(k) == obj.end()) obj_keys.push_back(k);
+        obj[k] = std::move(v);
+    }
+
+    std::string to_json(bool python_spacing = false) const;
 
     bool is_null()   const { return type == NUL; }
     bool is_bool()   const { return type == BOOL; }
@@ -408,6 +417,7 @@ private:
             ++pos_;
             out.type = JsonValue::OBJECT;
             out.obj.clear();
+            out.obj_keys.clear();
             skip_ws();
             if (pos_ < src_.size() && src_[pos_] == '}') { ++pos_; return true; }
             while (pos_ < src_.size()) {
@@ -419,6 +429,7 @@ private:
                 ++pos_;
                 JsonValue v;
                 if (!parse_value(v, depth + 1)) return false;
+                if (out.obj.find(k) == out.obj.end()) out.obj_keys.push_back(k);
                 out.obj[std::move(k)] = std::move(v);
                 skip_ws();
                 if (pos_ < src_.size() && src_[pos_] == ',') { ++pos_; continue; }
@@ -479,12 +490,11 @@ private:
     std::string      err_;
 };
 
-/* Escape a UTF-8 string into a valid RFC 8259 JSON string literal,
+/* Escape UTF-8 string content for inside a JSON string literal (no outer quotes),
  * defensively replacing any invalid UTF-8 bytes with U+FFFD. */
-static inline std::string json_escape(std::string_view s) {
+static inline std::string json_escape_inner(std::string_view s) {
     std::string out;
-    out.reserve(s.size() + 8u);
-    out.push_back('"');
+    out.reserve(s.size() + 4u);
     const size_t n = s.size();
     size_t i = 0u;
     while (i < n) {
@@ -519,8 +529,73 @@ static inline std::string json_escape(std::string_view s) {
                 break;
         }
     }
+    return out;
+}
+
+/* Escape a UTF-8 string into a valid RFC 8259 JSON string literal,
+ * defensively replacing any invalid UTF-8 bytes with U+FFFD. */
+static inline std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    out.push_back('"');
+    out += json_escape_inner(s);
     out.push_back('"');
     return out;
+}
+
+inline std::string JsonValue::to_json(bool python_spacing) const {
+    const char* item_sep = python_spacing ? ", " : ",";
+    const char* kv_sep   = python_spacing ? ": " : ":";
+    switch (type) {
+        case NUL:  return "null";
+        case BOOL: return bval ? "true" : "false";
+        case NUMBER: {
+            if (has_int64)  return std::to_string(ival);
+            if (has_uint64) return std::to_string(uval);
+            if (!num_raw.empty()) return num_raw;
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%.17g", nval);
+            return std::string(buf);
+        }
+        case STRING:
+            return json_escape(sval);
+        case ARRAY: {
+            std::string out = "[";
+            for (size_t i = 0u; i < arr.size(); ++i) {
+                if (i > 0u) out += item_sep;
+                out += arr[i].to_json(python_spacing);
+            }
+            out.push_back(']');
+            return out;
+        }
+        case OBJECT: {
+            std::string out = "{";
+            if (!obj_keys.empty()) {
+                bool first = true;
+                for (const auto& k : obj_keys) {
+                    auto it = obj.find(k);
+                    if (it == obj.end()) continue;
+                    if (!first) out += item_sep;
+                    first = false;
+                    out += json_escape(k);
+                    out += kv_sep;
+                    out += it->second.to_json(python_spacing);
+                }
+            } else {
+                bool first = true;
+                for (const auto& kv : obj) {
+                    if (!first) out += item_sep;
+                    first = false;
+                    out += json_escape(kv.first);
+                    out += kv_sep;
+                    out += kv.second.to_json(python_spacing);
+                }
+            }
+            out.push_back('}');
+            return out;
+        }
+    }
+    return "null";
 }
 
 } /* namespace sparkles */

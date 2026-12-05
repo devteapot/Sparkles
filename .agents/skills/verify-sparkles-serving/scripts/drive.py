@@ -48,20 +48,50 @@ def _safe_decode_json_body(raw_bytes: bytes) -> tuple[bool, bool, object]:
         return True, False, {"json_error": str(exc), "raw": text}
 
 
+def _read_resp_bytes_lossless(resp) -> tuple[bytes, str | None]:
+    """Read HTTP response body using single-recv read1() chunks so any partial body
+    received before a mid-read TCP reset/IncompleteRead is never swallowed by BufferedReader."""
+    buf = bytearray()
+    err = None
+    reader = getattr(resp, "read1", resp.read)
+    try:
+        while True:
+            chunk = reader(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+    except Exception as exc:
+        partial = getattr(exc, "partial", None)
+        if isinstance(partial, (bytes, bytearray)) and partial:
+            buf.extend(partial)
+        err = str(exc)
+    return bytes(buf), err
+
+
 def http_get_json(url: str, timeout: float = 10.0):
+    status = 0
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            raw = resp.read()
+            status = resp.status
+            raw, read_err = _read_resp_bytes_lossless(resp)
+            if read_err is not None:
+                return status, {
+                    "malformed_response": True,
+                    "read_error": read_err,
+                    "raw_bytes_len": len(raw),
+                    "raw_bytes_b64": base64.b64encode(raw).decode("ascii"),
+                    "raw_lossy": raw.decode("utf-8", errors="replace"),
+                }
             utf8_ok, json_ok, parsed = _safe_decode_json_body(raw)
             if not (utf8_ok and json_ok):
-                return resp.status, {"malformed_response": True, "detail": parsed}
-            return resp.status, parsed
+                return status, {"malformed_response": True, "detail": parsed}
+            return status, parsed
     except urllib.error.HTTPError as e:
-        raw = e.read()
+        raw, _ = _read_resp_bytes_lossless(e)
         _, _, parsed = _safe_decode_json_body(raw)
         return e.code, parsed
     except Exception as exc:
-        return 0, {"transport_error": str(exc)}
+        return status, {"transport_error": str(exc)}
 
 
 def http_post_json(url: str, payload, timeout: float = 120.0):
@@ -70,19 +100,29 @@ def http_post_json(url: str, payload, timeout: float = 120.0):
         url, data=raw, headers={"Content-Type": "application/json"}, method="POST"
     )
     t0 = time.monotonic()
+    status = 0
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body_bytes = resp.read()
+            status = resp.status
+            body_bytes, read_err = _read_resp_bytes_lossless(resp)
+            if read_err is not None:
+                return status, {
+                    "malformed_response": True,
+                    "read_error": read_err,
+                    "raw_bytes_len": len(body_bytes),
+                    "raw_bytes_b64": base64.b64encode(body_bytes).decode("ascii"),
+                    "raw_lossy": body_bytes.decode("utf-8", errors="replace"),
+                }, time.monotonic() - t0
             utf8_ok, json_ok, parsed = _safe_decode_json_body(body_bytes)
             if not (utf8_ok and json_ok):
-                return resp.status, {"malformed_response": True, "detail": parsed}, time.monotonic() - t0
-            return resp.status, parsed, time.monotonic() - t0
+                return status, {"malformed_response": True, "detail": parsed}, time.monotonic() - t0
+            return status, parsed, time.monotonic() - t0
     except urllib.error.HTTPError as e:
-        body_bytes = e.read()
+        body_bytes, _ = _read_resp_bytes_lossless(e)
         _, _, parsed = _safe_decode_json_body(body_bytes)
         return e.code, parsed, time.monotonic() - t0
     except Exception as exc:
-        return 0, {"transport_error": str(exc)}, time.monotonic() - t0
+        return status, {"transport_error": str(exc)}, time.monotonic() - t0
 
 
 def _has_nonempty_delta_fields(delta: dict) -> bool:
@@ -101,6 +141,9 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
     reasoning = []
     content = []
     text_chunks = []
+    tool_calls_map: dict[int, dict] = {}
+    tool_arg_chunks = 0
+    tool_call_indices = []
     raw_frames = []
     raw_bytes_buf = bytearray()
     invalid_utf8_lines = []
@@ -126,7 +169,7 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
 
     def process_block(lines: list[str]):
         nonlocal ttft, first_token_t, usage, finish_reason, saw_done, done_count
-        nonlocal frames_after_done, bad_framing_count, done_idx, sse_error
+        nonlocal frames_after_done, bad_framing_count, done_idx, sse_error, tool_arg_chunks
         if not lines:
             return
         idx = len(raw_frames)
@@ -205,31 +248,67 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
                         f"text after finish_reason in choice[{ci}] at frame {idx}: {tx_late!r}"
                     )
 
+            # Validate token field types across ALL choices (not only choice[0])
+            rc = delta.get("reasoning_content")
+            if rc is not None and not isinstance(rc, str):
+                bad_framing_count += 1
+                framing_errors.append(f"non-string reasoning_content in choice[{ci}] at frame {idx}: {rc!r}")
+                rc = None
+            ct = delta.get("content")
+            if ct is not None and not isinstance(ct, str):
+                bad_framing_count += 1
+                framing_errors.append(f"non-string content in choice[{ci}] at frame {idx}: {ct!r}")
+                ct = None
+            tx = ch.get("text")
+            if tx is not None and not isinstance(tx, str):
+                bad_framing_count += 1
+                framing_errors.append(f"non-string text in choice[{ci}] at frame {idx}: {tx!r}")
+                tx = None
+            role_val = delta.get("role")
+            if role_val is not None and not isinstance(role_val, str):
+                bad_framing_count += 1
+                framing_errors.append(f"non-string role in choice[{ci}] at frame {idx}: {role_val!r}")
+            tcs_val = delta.get("tool_calls")
+            if tcs_val is not None:
+                if not isinstance(tcs_val, list):
+                    bad_framing_count += 1
+                    framing_errors.append(f"non-list tool_calls in choice[{ci}] at frame {idx}: {tcs_val!r}")
+                    tcs_val = None
+                else:
+                    for tci, tc_item in enumerate(tcs_val):
+                        if not isinstance(tc_item, dict):
+                            bad_framing_count += 1
+                            framing_errors.append(f"non-object tool_calls[{tci}] in choice[{ci}] at frame {idx}")
+                            continue
+                        fn_v = tc_item.get("function")
+                        if fn_v is not None and not isinstance(fn_v, dict):
+                            bad_framing_count += 1
+                            framing_errors.append(f"non-object tool_calls[{tci}].function in choice[{ci}] at frame {idx}")
+                        elif isinstance(fn_v, dict):
+                            if fn_v.get("name") is not None and not isinstance(fn_v.get("name"), str):
+                                bad_framing_count += 1
+                                framing_errors.append(f"non-string tool_calls[{tci}].function.name in choice[{ci}] at frame {idx}")
+                            if fn_v.get("arguments") is not None and not isinstance(fn_v.get("arguments"), str):
+                                bad_framing_count += 1
+                                framing_errors.append(f"non-string tool_calls[{tci}].function.arguments in choice[{ci}] at frame {idx}")
+
             if ci == 0:
                 if "role" in delta:
                     if delta.get("role") != "assistant" or idx != 0 or role_indices:
                         order_violations.append(f"unexpected role delta at frame {idx}: {delta!r}")
                     role_indices.append(idx)
 
-                rc = delta.get("reasoning_content")
-                if rc is not None and not isinstance(rc, str):
-                    bad_framing_count += 1
-                    framing_errors.append(f"non-string reasoning_content at frame {idx}: {rc!r}")
-                elif rc:
+                if rc:
                     now = time.monotonic()
                     if ttft is None:
                         ttft = now - t0
                         first_token_t = now
-                    if content_indices:
-                        order_violations.append(f"reasoning_content after content at frame {idx}")
+                    if content_indices or tool_call_indices:
+                        order_violations.append(f"reasoning_content after content/tool_calls at frame {idx}")
                     reasoning_indices.append(idx)
                     reasoning.append(rc)
 
-                ct = delta.get("content")
-                if ct is not None and not isinstance(ct, str):
-                    bad_framing_count += 1
-                    framing_errors.append(f"non-string content at frame {idx}: {ct!r}")
-                elif ct:
+                if ct:
                     now = time.monotonic()
                     if ttft is None:
                         ttft = now - t0
@@ -237,17 +316,39 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
                     content_indices.append(idx)
                     content.append(ct)
 
-                tx = ch.get("text")
-                if tx is not None and not isinstance(tx, str):
-                    bad_framing_count += 1
-                    framing_errors.append(f"non-string text at frame {idx}: {tx!r}")
-                elif tx:
+                if tx:
                     now = time.monotonic()
                     if ttft is None:
                         ttft = now - t0
                         first_token_t = now
                     content_indices.append(idx)
                     text_chunks.append(tx)
+
+                if isinstance(tcs_val, list) and tcs_val:
+                    now = time.monotonic()
+                    if ttft is None:
+                        ttft = now - t0
+                        first_token_t = now
+                    tool_call_indices.append(idx)
+                    for tc_item in tcs_val:
+                        if not isinstance(tc_item, dict):
+                            continue
+                        tc_idx = tc_item.get("index", 0)
+                        if not isinstance(tc_idx, int):
+                            tc_idx = 0
+                        entry = tool_calls_map.setdefault(
+                            tc_idx,
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if isinstance(tc_item.get("id"), str) and tc_item["id"]:
+                            entry["id"] = tc_item["id"]
+                        fn_v = tc_item.get("function")
+                        if isinstance(fn_v, dict):
+                            if isinstance(fn_v.get("name"), str) and fn_v["name"]:
+                                entry["function"]["name"] = fn_v["name"]
+                            if isinstance(fn_v.get("arguments"), str) and fn_v["arguments"]:
+                                entry["function"]["arguments"] += fn_v["arguments"]
+                                tool_arg_chunks += 1
 
             if ch.get("finish_reason") is not None:
                 if finish_indices:
@@ -336,6 +437,9 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
         "reasoning": "".join(reasoning),
         "content": "".join(content),
         "text": "".join(text_chunks),
+        "tool_calls": [tool_calls_map[k] for k in sorted(tool_calls_map.keys())],
+        "tool_arg_chunks": tool_arg_chunks,
+        "tool_call_indices": tool_call_indices,
         "usage": usage,
         "finish_reason": finish_reason,
     }
@@ -352,7 +456,39 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
     t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return parse_sse_lines(resp, t0, resp.status, resp.headers.get("Content-Type", ""))
+            status = resp.status
+            ctype = resp.headers.get("Content-Type", "")
+
+            def _iter_raw_lines_lossless():
+                """Read raw chunks via single-recv resp.read1(4096) before splitting into lines so even
+                an unterminated partial line received right before ConnectionResetError is yielded!"""
+                pending = bytearray()
+                reader = getattr(resp, "read1", resp.read)
+                while True:
+                    try:
+                        chunk = reader(4096)
+                    except Exception as exc:
+                        partial = getattr(exc, "partial", None)
+                        if isinstance(partial, (bytes, bytearray)) and partial:
+                            pending.extend(partial)
+                        if pending:
+                            yield bytes(pending)
+                            pending.clear()
+                        raise
+                    if not chunk:
+                        if pending:
+                            yield bytes(pending)
+                            pending.clear()
+                        break
+                    pending.extend(chunk)
+                    while True:
+                        nl = pending.find(b"\n")
+                        if nl == -1:
+                            break
+                        yield bytes(pending[:nl + 1])
+                        del pending[:nl + 1]
+
+            return parse_sse_lines(_iter_raw_lines_lossless(), t0, status, ctype)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         end_t = time.monotonic()
@@ -735,6 +871,7 @@ def _probe_midstream_disconnect(base: str, req_obj: dict, timeout: float = 15.0)
     sse_frames: list[str] = []
     trailing_fragment = ""
     saw_eof_before_close = False
+    drain_socket_error: str | None = None
     health_during: dict | None = None
     deadline = time.monotonic() + timeout
 
@@ -784,15 +921,16 @@ def _probe_midstream_disconnect(base: str, req_obj: dict, timeout: float = 15.0)
                         _, health_during = http_get_json(f"{base}/health", timeout=3.0)
                     except Exception:
                         health_during = None
-                    # Drain any bytes/EOF that arrived on the SSE socket while /health was in flight
-                    # so a server that finished naturally during /health CANNOT masquerade as a cancellation!
+                    # Drain any bytes/EOF/reset that arrived on the SSE socket while /health was in flight
+                    # so a server that finished naturally or reset the socket CANNOT pass as cancellation!
                     sock.setblocking(False)
                     while True:
                         try:
                             extra = sock.recv(4096)
                         except BlockingIOError:
                             break
-                        except OSError:
+                        except OSError as exc:
+                            drain_socket_error = str(exc)
                             break
                         if not extra:
                             saw_eof_before_close = True
@@ -810,6 +948,7 @@ def _probe_midstream_disconnect(base: str, req_obj: dict, timeout: float = 15.0)
         "received_sse_frames": sse_frames,
         "trailing_fragment": trailing_fragment,
         "saw_eof_before_close": saw_eof_before_close,
+        "drain_socket_error": drain_socket_error,
         "health_during_stream": health_during,
     }
 
@@ -921,6 +1060,9 @@ def drive_concurrency_batching(base: str, ev: dict) -> None:
     assert not disc_res.get("saw_eof_before_close"), (
         f"Disconnect probe saw server EOF before socket close (natural completion, not cancellation): {disc_res!r}"
     )
+    assert disc_res.get("drain_socket_error") is None, (
+        f"Disconnect probe saw peer socket error before client close (reset, not cancellation): {disc_res!r}"
+    )
     all_seen_frames = list(disc_res["received_sse_frames"])
     if disc_res.get("trailing_fragment"):
         all_seen_frames.append(disc_res["trailing_fragment"])
@@ -1020,16 +1162,31 @@ def drive_protocol_hardening(base: str, ev: dict) -> None:
     checks["conflicting_cl_te"] = {"status": c_conflict, "response_head": r_conflict[:200]}
     assert c_conflict == 400, f"Expected 400 for conflicting CL+TE, got {c_conflict}"
 
-    # 3..15: JSON / schema / float32+float64 rounding & underflow / nested kwargs conflict rejections -> 400
+    # 3..17: JSON / schema / invalid tool fields / float32+float64 rounding & underflow / nested kwargs conflict rejections -> 400
     bad_cases = [
-        ("tools_rejected", "/v1/chat/completions", {
+        ("legacy_functions_rejected", "/v1/chat/completions", {
             "model": "Qwen4-35B-A3B",
             "messages": [{"role": "user", "content": "hi"}],
-            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "functions": [{"name": "f"}],
         }),
-        ("tool_role_rejected", "/v1/chat/completions", {
+        ("unknown_tool_choice_rejected", "/v1/chat/completions", {
             "model": "Qwen4-35B-A3B",
-            "messages": [{"role": "tool", "content": "result"}],
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "a"}}],
+            "tool_choice": {"type": "function", "function": {"name": "nonexistent"}},
+        }),
+        ("invalid_tool_args_json_rejected", "/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{not valid json"}}
+                ]},
+            ],
+        }),
+        ("tool_calls_on_user_rejected", "/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": "hi", "tool_calls": [{"id": "c1", "function": {"name": "a"}}]}],
         }),
         ("lone_surrogate_rejected", "/v1/completions", b'{"prompt":"bad \\uD800"}'),
         ("oob_token_id_rejected", "/v1/completions", {"prompt": [9999999]}),
@@ -1066,6 +1223,119 @@ def drive_protocol_hardening(base: str, ev: dict) -> None:
     assert c_404 == 404 and c_opt == 204
 
 
+def drive_tool_calling(base: str, ev: dict) -> None:
+    tools_spec = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup_weather",
+                "description": "Look up current temperature and condition for a city.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string", "description": "City name"},
+                        "units": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                    },
+                    "required": ["city", "units"],
+                },
+            },
+        }
+    ]
+
+    # 1. Streaming partial JSON tool-call deltas
+    req_stream = {
+        "model": "Qwen4-35B-A3B",
+        "messages": [
+            {"role": "user", "content": "Call lookup_weather for city 'San Francisco' in celsius units."},
+        ],
+        "tools": tools_spec,
+        "tool_choice": "auto",
+        "max_tokens": 256,
+        "temperature": 0.0,
+        "enable_thinking": True,
+        "stream": True,
+    }
+    r1 = http_post_sse(f"{base}/v1/chat/completions", req_stream)
+    record_exchange(ev, "stream_tool_call", req_stream, r1)
+    assert_valid_sse_stream(r1, expect_chat=True, expect_reasoning=False)
+    assert r1["finish_reason"] == "tool_calls", f"Expected finish_reason='tool_calls', got {r1['finish_reason']!r}"
+    assert len(r1["tool_calls"]) >= 1, f"Expected >=1 streamed tool call, got {r1['tool_calls']}"
+    assert r1["tool_arg_chunks"] >= 2, f"Expected incremental partial JSON deltas (>=2 chunks), got {r1['tool_arg_chunks']}"
+    tc0 = r1["tool_calls"][0]
+    assert tc0["id"] and tc0["function"]["name"] == "lookup_weather", f"Unexpected streamed tool call: {tc0}"
+    tc0_args = json.loads(tc0["function"]["arguments"])
+    assert "san francisco" in str(tc0_args.get("city", "")).lower(), f"Unexpected tool args: {tc0_args}"
+
+    # 2. Multi-turn tool result continuation -> verifies visible-key slot-affinity cache hit + grounded answer!
+    _, h_before_t2 = http_get_json(f"{base}/health")
+    req_t2 = {
+        "model": "Qwen4-35B-A3B",
+        "messages": [
+            {"role": "user", "content": "Call lookup_weather for city 'San Francisco' in celsius units."},
+            {"role": "assistant", "content": r1["content"] or None, "tool_calls": [tc0]},
+            {"role": "tool", "tool_call_id": tc0["id"], "content": '{"temp_c": 19, "condition": "sunny"}'},
+        ],
+        "tools": tools_spec,
+        "tool_choice": "auto",
+        "max_tokens": 128,
+        "temperature": 0.0,
+        "enable_thinking": True,
+        "stream": True,
+    }
+    r2 = http_post_sse(f"{base}/v1/chat/completions", req_t2)
+    record_exchange(ev, "tool_result_continuation", req_t2, r2)
+    _, h_after_t2 = http_get_json(f"{base}/health")
+    record_exchange(ev, "health_after_tool_t2", {"method": "GET", "path": "/health"}, h_after_t2)
+    assert_valid_sse_stream(r2, expect_chat=True, expect_reasoning=False)
+    assert r2["finish_reason"] == "stop"
+    assert "19" in r2["content"], f"Expected '19' in grounded tool response: {r2['content']!r}"
+    vis_delta = h_after_t2["visible_cache_hits"] - h_before_t2["visible_cache_hits"]
+    slot_delta = h_after_t2["slot_affinity_hits"] - h_before_t2["slot_affinity_hits"]
+    cached_t2 = (r2["usage"] or {}).get("prompt_tokens_details", {}).get("cached_tokens", 0)
+    if h_after_t2.get("chat_template_mode") == "jinja":
+        assert cached_t2 >= 150, (
+            f"Expected turn-boundary prefix cache hit in Jinja mode: cached={cached_t2}"
+        )
+    else:
+        assert slot_delta >= 1 and cached_t2 > (r1["usage"] or {}).get("prompt_tokens", 0), (
+            f"Expected live slot affinity hit reusing Turn 1 prompt+tool_call: slot_delta={slot_delta}, cached={cached_t2}, r1_prompt={(r1['usage'] or {}).get('prompt_tokens')}"
+        )
+        if r1["reasoning"].strip():
+            assert vis_delta >= 1, f"Expected visible-key hit after non-empty Turn 1 reasoning: vis_delta={vis_delta}"
+
+    # 3. Non-streaming tool call + tool_choice="none" suppression
+    req_nonstream = dict(req_stream, stream=False)
+    st_ns, resp_ns, _ = http_post_json(f"{base}/v1/chat/completions", req_nonstream)
+    record_exchange(ev, "nonstream_tool_call", req_nonstream, {"status": st_ns, "body": resp_ns})
+    assert st_ns == 200 and resp_ns["choices"][0]["finish_reason"] == "tool_calls"
+    ns_tcs = resp_ns["choices"][0]["message"].get("tool_calls") or []
+    assert len(ns_tcs) >= 1 and ns_tcs[0]["function"]["name"] == "lookup_weather"
+    assert json.loads(ns_tcs[0]["function"]["arguments"]).get("city")
+
+    req_none = {
+        "model": "Qwen4-35B-A3B",
+        "messages": [{"role": "user", "content": "Say hello in 3 words without calling tools."}],
+        "tools": tools_spec,
+        "tool_choice": "none",
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "enable_thinking": False,
+        "stream": False,
+    }
+    st_no, resp_no, _ = http_post_json(f"{base}/v1/chat/completions", req_none)
+    record_exchange(ev, "tool_choice_none", req_none, {"status": st_no, "body": resp_no})
+    assert st_no == 200 and resp_no["choices"][0]["finish_reason"] == "stop"
+    assert not resp_no["choices"][0]["message"].get("tool_calls")
+
+    ev["summary"] = {
+        "streamed_call": tc0,
+        "streamed_arg_chunks": r1["tool_arg_chunks"],
+        "turn2_cached_tokens": cached_t2,
+        "turn2_visible_hit_delta": vis_delta,
+        "turn2_answer": r2["content"],
+    }
+
+
 def _find_opencode_bin() -> str | None:
     p = shutil.which("opencode")
     if p:
@@ -1075,10 +1345,10 @@ def _find_opencode_bin() -> str | None:
 
 
 def _run_opencode_turn(oc_bin: str, workdir: str, prompt: str, session_id: str | None = None,
-                       timeout: float = 90.0) -> dict:
+                       agent: str = "chat", timeout: float = 90.0) -> dict:
     cmd = [
         oc_bin, "run", "--standalone", "--archived", "--format", "json",
-        "--agent", "chat", "--model", "sparkles/Qwen4-35B-A3B",
+        "--agent", agent, "--model", "sparkles/Qwen4-35B-A3B",
     ]
     if session_id:
         cmd.extend(["--session", session_id])
@@ -1091,6 +1361,7 @@ def _run_opencode_turn(oc_bin: str, workdir: str, prompt: str, session_id: str |
 
     sid = session_id
     texts = []
+    tool_uses = []
     tokens = None
     reason = None
     errors = []
@@ -1108,6 +1379,9 @@ def _run_opencode_turn(oc_bin: str, workdir: str, prompt: str, session_id: str |
             sid = obj["sessionID"]
         if obj.get("type") == "text":
             texts.append(obj.get("part", {}).get("text", ""))
+        elif obj.get("type") == "tool_use":
+            part = obj.get("part", {})
+            tool_uses.append({"tool": part.get("tool"), "state": part.get("state")})
         elif obj.get("type") == "step_finish":
             part = obj.get("part", {})
             reason = part.get("reason")
@@ -1117,10 +1391,12 @@ def _run_opencode_turn(oc_bin: str, workdir: str, prompt: str, session_id: str |
     return {
         "cmd": cmd,
         "prompt": prompt,
+        "agent": agent,
         "returncode": p.returncode,
         "stderr_tail": err_str[-400:],
         "session_id": sid,
         "text": "".join(texts).strip(),
+        "tool_uses": tool_uses,
         "reason": reason,
         "tokens": tokens,
         "errors": errors,
@@ -1136,6 +1412,10 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
 
     oc_dir = tempfile.mkdtemp(prefix="sparkles-opencode-")
     try:
+        secret_tok = "SPARKLES_AGENT_TOOL_7913"
+        with open(os.path.join(oc_dir, "secret_code.txt"), "w", encoding="utf-8") as sf:
+            sf.write(f"Verification token: {secret_tok}\n")
+
         cfg = {
             "$schema": "https://opencode.ai/config.json",
             "model": "sparkles/Qwen4-35B-A3B",
@@ -1144,7 +1424,12 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
                     "mode": "primary",
                     "description": "Chat-only agent without tool calls",
                     "tools": {"*": False},
-                }
+                },
+                "reader": {
+                    "mode": "primary",
+                    "description": "Agent with read tool enabled for tool-calling E2E",
+                    "tools": {"*": False, "read": True},
+                },
             },
             "provider": {
                 "sparkles": {
@@ -1154,7 +1439,7 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
                     "models": {
                         "Qwen4-35B-A3B": {
                             "name": "Qwen4-35B-A3B",
-                            "tool_call": False,
+                            "tool_call": True,
                             "reasoning": True,
                             "limit": {"context": 8192, "output": 1024},
                         }
@@ -1168,6 +1453,19 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
         _, h_before = http_get_json(f"{base}/health")
         ev["health_before"] = h_before
 
+        # 1. Real agentic tool-calling OpenCode session (invokes `read` tool via Qwen4 streaming partial JSON deltas!)
+        ag = _run_opencode_turn(
+            oc_bin, oc_dir,
+            "Use the read tool to read the file secret_code.txt in the current directory and reply with the exact verification token.",
+            agent="reader",
+        )
+        record_exchange(ev, "opencode_agentic_tool_call", ag["prompt"], ag)
+        ev["agentic_tool_session"] = ag
+        assert ag["returncode"] == 0 and not ag["errors"], f"opencode agentic tool session failed: {ag}"
+        assert len(ag["tool_uses"]) >= 1, f"Expected OpenCode to invoke at least 1 real tool: {ag}"
+        assert secret_tok in ag["text"], f"Expected {secret_tok!r} in OpenCode tool-grounded answer: {ag['text']!r}"
+
+        # 2. Multi-turn chat continuation with prefix cache hit
         t1 = _run_opencode_turn(oc_bin, oc_dir, "What is 19 * 21? Reply with just the final number.")
         record_exchange(ev, "opencode_turn1", t1["prompt"], t1)
         ev["turn1"] = t1
@@ -1187,6 +1485,7 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
         ev["turn2_cache_read"] = cache_read_t2
         assert cache_read_t2 >= 300, f"Expected OpenCode Turn 2 cache.read >= 300, got {t2['tokens']}"
 
+        # 3. 3 parallel concurrent OpenCode sessions sharing system prompt prefix
         conc_specs = [
             ("What is 11 * 12? Reply with just the final number.", "132"),
             ("What is 13 * 14? Reply with just the final number.", "182"),
@@ -1216,6 +1515,7 @@ def drive_opencode_sessions(base: str, ev: dict) -> None:
 DRIVERS = {
     "chat-sse": drive_chat_sse,
     "prefix-cache": drive_prefix_cache,
+    "tool-calling": drive_tool_calling,
     "sampling-completions": drive_sampling_completions,
     "concurrency-batching": drive_concurrency_batching,
     "protocol-hardening": drive_protocol_hardening,

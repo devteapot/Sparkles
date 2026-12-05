@@ -58,6 +58,8 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
     ttft = None
     reasoning = []
     content = []
+    tool_calls = {}
+    tool_arg_chunks = 0
     finish_reason = None
     usage = None
     chunks = 0
@@ -87,6 +89,19 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
                 if ttft is None:
                     ttft = time.monotonic() - t0
                 content.append(delta["content"])
+            for tc in (delta.get("tool_calls") or []):
+                if ttft is None:
+                    ttft = time.monotonic() - t0
+                idx = tc.get("index", 0)
+                entry = tool_calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if tc.get("id"):
+                    entry["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    entry["function"]["name"] = fn["name"]
+                if fn.get("arguments"):
+                    entry["function"]["arguments"] += fn["arguments"]
+                    tool_arg_chunks += 1
             if ch.get("finish_reason"):
                 finish_reason = ch["finish_reason"]
 
@@ -94,6 +109,8 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
     return {
         "reasoning": "".join(reasoning),
         "content": "".join(content),
+        "tool_calls": [tool_calls[k] for k in sorted(tool_calls.keys())],
+        "tool_arg_chunks": tool_arg_chunks,
         "finish_reason": finish_reason,
         "usage": usage,
         "chunks": chunks,
@@ -278,12 +295,27 @@ def main() -> int:
               f"prefix_hits={final_health['prefix_cache_hits']}, visible_hits={final_health['visible_cache_hits']}, "
               f"slot_hits={final_health['slot_affinity_hits']}, kv_pages_used={final_health['kv_pages_used']}/{final_health['kv_pages_total']}")
 
-        # 8. Strict request validation (unsupported tools, invalid JSON lone surrogate, out-of-range token ID)
+        # 8. Strict request validation (legacy functions, unknown tool_choice, invalid tool args JSON, lone surrogate, OOB token)
         for label, path, raw_body in [
-            ("tools_rejected", "/v1/chat/completions", json.dumps({
+            ("legacy_functions_rejected", "/v1/chat/completions", json.dumps({
                 "model": "Qwen4-35B-A3B",
                 "messages": [{"role": "user", "content": "hi"}],
-                "tools": [{"type": "function", "function": {"name": "f"}}],
+                "functions": [{"name": "f"}],
+            }).encode("utf-8")),
+            ("unknown_tool_choice_rejected", "/v1/chat/completions", json.dumps({
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "a"}}],
+                "tool_choice": {"type": "function", "function": {"name": "missing"}},
+            }).encode("utf-8")),
+            ("invalid_tool_args_json_rejected", "/v1/chat/completions", json.dumps({
+                "model": "Qwen4-35B-A3B",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{bad json"}}
+                    ]},
+                ],
             }).encode("utf-8")),
             ("lone_surrogate_rejected", "/v1/completions", b'{"prompt":"bad \\uD800"}'),
             ("oob_token_id_rejected", "/v1/completions", json.dumps({
@@ -302,7 +334,77 @@ def main() -> int:
             except urllib.error.HTTPError as e:
                 got_code = e.code
             assert got_code == 400, f"Expected HTTP 400 for {label}, got {got_code}"
-        print("  [8] Strict HTTP 400 validation OK (tools rejected, lone surrogate rejected, OOB token ID rejected)")
+        print("  [8] Strict HTTP 400 validation OK (legacy functions, unknown tool_choice, bad tool args, lone surrogate, OOB token)")
+
+        # 9. Live Qwen4 Tool Calling: Streaming Partial JSON Tool-Call Deltas + Multi-Turn Tool Result Cache Hit!
+        tools_spec = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_weather",
+                    "description": "Look up current temperature and sky condition for a city.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string", "description": "City name"},
+                            "units": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                        },
+                        "required": ["city", "units"],
+                    },
+                },
+            }
+        ]
+        tc_t1 = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [
+                {"role": "user", "content": "Call lookup_weather for city 'San Francisco' in celsius units."},
+            ],
+            "tools": tools_spec,
+            "tool_choice": "auto",
+            "max_tokens": 256,
+            "temperature": 0.0,
+            "enable_thinking": True,
+            "stream": True,
+        })
+        assert tc_t1["saw_done"] and tc_t1["finish_reason"] == "tool_calls", f"Expected tool_calls finish, got {tc_t1}"
+        assert len(tc_t1["tool_calls"]) >= 1 and tc_t1["tool_arg_chunks"] >= 2, f"Expected streaming partial JSON deltas, got {tc_t1}"
+        tc0 = tc_t1["tool_calls"][0]
+        tc0_args = json.loads(tc0["function"]["arguments"])
+        assert tc0["function"]["name"] == "lookup_weather" and "san francisco" in tc0_args.get("city", "").lower()
+
+        h_before_tool_t2 = http_get_json(f"{base}/health")
+        tc_t2 = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [
+                {"role": "user", "content": "Call lookup_weather for city 'San Francisco' in celsius units."},
+                {"role": "assistant", "content": tc_t1["content"] or None, "tool_calls": [tc0]},
+                {"role": "tool", "tool_call_id": tc0["id"], "content": '{"temp_c": 19, "condition": "sunny"}'},
+            ],
+            "tools": tools_spec,
+            "tool_choice": "auto",
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "enable_thinking": True,
+            "stream": True,
+        })
+        assert tc_t2["saw_done"] and tc_t2["finish_reason"] == "stop"
+        assert "19" in tc_t2["content"], f"Expected '19' in grounded tool answer: {tc_t2['content']!r}"
+        h_after_tool_t2 = http_get_json(f"{base}/health")
+        cached_tool_t2 = tc_t2["usage"]["prompt_tokens_details"]["cached_tokens"]
+        assert h_after_tool_t2["slot_affinity_hits"] > h_before_tool_t2["slot_affinity_hits"], (
+            f"Expected Turn 2 tool continuation live slot affinity hit: before={h_before_tool_t2} after={h_after_tool_t2}"
+        )
+        assert cached_tool_t2 > tc_t1["usage"]["prompt_tokens"], (
+            f"Expected Turn 2 to reuse Turn 1 prompt+tool_call tokens (cached={cached_tool_t2} vs t1_prompt={tc_t1['usage']['prompt_tokens']})"
+        )
+        if tc_t1["reasoning"].strip():
+            assert h_after_tool_t2["visible_cache_hits"] > h_before_tool_t2["visible_cache_hits"], (
+                f"Expected Turn 2 visible-key hit after non-empty reasoning: before={h_before_tool_t2} after={h_after_tool_t2}"
+            )
+        print(f"  [9] Live Streaming Partial JSON Tool-Calling + Tool-Turn Live Slot Hit OK: "
+              f"call={tc0['function']['name']}({tc0_args}) in {tc_t1['tool_arg_chunks']} JSON chunks -> "
+              f"turn2 cached={cached_tool_t2}/{tc_t2['usage']['prompt_tokens']} toks, "
+              f"answer={tc_t2['content'][:60]!r}")
 
         print("=== LIVE SERVER E2E INTEGRATION TEST PASSED ===")
         return 0

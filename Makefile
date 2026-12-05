@@ -14,7 +14,7 @@ CXXFLAGS  := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Isrc
 
 HOST_HEADERS   := src/q4gb10_format.h src/qwen4_config.h src/qwen4_kernels.h src/qwen4_tokenizer.h src/dflash2.h src/suffix_draft.h
 KERNEL_HEADERS := src/q4gb10_format.h src/qwen4_kernels.h src/qwen4_common.cuh
-SERVING_HEADERS := src/qwen4_config.h src/qwen4_bpe.h src/qwen4_unicode_tables.h src/sparkles_scheduler.h src/sparkles_json.h
+SERVING_HEADERS := src/qwen4_config.h src/qwen4_bpe.h src/qwen4_unicode_tables.h src/sparkles_scheduler.h src/sparkles_json.h src/sparkles_jinja.h
 
 KERNEL_SRCS := \
 	src/kernels_decode.cu \
@@ -52,7 +52,7 @@ $(BUILD_DIR)/main.o: src/main.cu src/q4gb10_format.h src/qwen4_config.h src/qwen
 $(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/qwen4_config.h src/qwen4_tokenizer.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/qwen4_bpe.o: src/qwen4_bpe.cpp src/qwen4_bpe.h src/qwen4_unicode_tables.h | $(BUILD_DIR)
+$(BUILD_DIR)/qwen4_bpe.o: src/qwen4_bpe.cpp src/qwen4_bpe.h src/qwen4_unicode_tables.h src/sparkles_json.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/sparkles_server.o: src/sparkles_server.cpp $(SERVING_HEADERS) | $(BUILD_DIR)

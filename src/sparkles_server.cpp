@@ -13,6 +13,7 @@
 
 #include "qwen4_config.h"
 #include "qwen4_bpe.h"
+#include "sparkles_jinja.h"
 #include "sparkles_json.h"
 #include "sparkles_scheduler.h"
 
@@ -36,12 +37,14 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -66,12 +69,61 @@ static double mono_sec_now() {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+/* Bounded thread-safe replay cache mapping tool_call_id -> exact generated XML body
+ * (verified against function name + canonical arguments JSON) so multi-turn agent loops
+ * preserve exact KV/GDN prefix-cache hits without masking client-edited arguments. */
+class ToolReplayCache {
+public:
+    explicit ToolReplayCache(size_t max_entries = 4096u) : max_entries_(max_entries) {}
+
+    void put(const std::string& call_id, const std::string& name,
+             const std::string& canonical_args_json, const std::string& raw_xml_body) {
+        if (call_id.empty() || raw_xml_body.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(call_id);
+        if (it != map_.end()) {
+            it->second = Entry{name, canonical_args_json, raw_xml_body};
+            return;
+        }
+        while (order_.size() >= max_entries_ && !order_.empty()) {
+            map_.erase(order_.front());
+            order_.pop_front();
+        }
+        order_.push_back(call_id);
+        map_.emplace(call_id, Entry{name, canonical_args_json, raw_xml_body});
+    }
+
+    std::string lookup(const std::string& call_id, const std::string& name,
+                       const std::string& canonical_args_json) const {
+        if (call_id.empty()) return "";
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(call_id);
+        if (it == map_.end()) return "";
+        if (it->second.name != name || it->second.canonical_args_json != canonical_args_json) return "";
+        return it->second.raw_xml_body;
+    }
+
+private:
+    struct Entry {
+        std::string name;
+        std::string canonical_args_json;
+        std::string raw_xml_body;
+    };
+    size_t max_entries_;
+    mutable std::mutex mu_;
+    std::deque<std::string> order_;
+    std::unordered_map<std::string, Entry> map_;
+};
+
 struct ServerContext {
-    Qwen4Engine*       engine     = nullptr;
-    SparklesScheduler* scheduler  = nullptr;
-    Qwen4Tokenizer*    tokenizer  = nullptr;
-    std::string        model_name = "Qwen4-35B-A3B";
-    int64_t            created_ts = 0;
+    Qwen4Engine*         engine     = nullptr;
+    SparklesScheduler*   scheduler  = nullptr;
+    Qwen4Tokenizer*      tokenizer  = nullptr;
+    ToolReplayCache*     tool_cache = nullptr;
+    const JinjaTemplate* jinja_tpl  = nullptr;
+    bool                 use_jinja  = false;
+    std::string          model_name = "Qwen4-35B-A3B";
+    int64_t              created_ts = 0;
 };
 
 static bool send_all(int fd, const char* data, size_t len) {
@@ -577,6 +629,7 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"visible_cache_hits\":" << st.visible_cache_hits << ","
         << "\"slot_affinity_hits\":" << st.slot_affinity_hits << ","
         << "\"total_cached_tokens\":" << st.total_cached_tokens << ","
+        << "\"chat_template_mode\":" << json_escape(ctx.use_jinja ? "jinja" : "qwen4_native") << ","
         << "\"gpu_allocated_gb\":" << qwen4_engine_gpu_allocated_gb(ctx.engine)
         << "}";
     send_json_response(fd, 200, "OK", oss.str());
@@ -598,6 +651,376 @@ static bool has_nonempty_field(const JsonValue& obj, const char* key) {
     return true;
 }
 
+static std::string infer_schema_type(const JsonValue* schema) {
+    if (!schema || !schema->is_object()) return "";
+    if (const JsonValue* tv = schema->get("type")) {
+        if (tv->is_string()) {
+            std::string s = tv->sval;
+            for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            return s;
+        }
+        if (tv->is_array()) {
+            for (const auto& item : tv->arr) {
+                if (item.is_string() && item.sval != "null") {
+                    std::string s = item.sval;
+                    for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                    return s;
+                }
+            }
+            return "null";
+        }
+    }
+    for (const char* ukey : {"anyOf", "oneOf"}) {
+        if (const JsonValue* uv = schema->get(ukey)) {
+            if (uv->is_array()) {
+                for (const auto& ch : uv->arr) {
+                    std::string t = infer_schema_type(&ch);
+                    if (!t.empty() && t != "null") return t;
+                }
+            }
+        }
+    }
+    if (schema->get("properties")) return "object";
+    if (schema->get("items")) return "array";
+    if (const JsonValue* ev = schema->get("enum")) {
+        if (ev->is_array()) {
+            bool any = false, all_str = true, all_bool = true, all_int = true, all_num = true;
+            for (const auto& item : ev->arr) {
+                if (item.is_null()) continue;
+                any = true;
+                if (!item.is_string()) all_str = false;
+                if (!item.is_bool()) all_bool = false;
+                if (!(item.is_number() && (item.has_int64 || item.has_uint64))) all_int = false;
+                if (!item.is_number()) all_num = false;
+            }
+            if (!any) return "null";
+            if (all_str) return "string";
+            if (all_bool) return "boolean";
+            if (all_int) return "integer";
+            if (all_num) return "number";
+        }
+    }
+    return "";
+}
+
+struct ParsedTools {
+    std::vector<JsonValue>   normalized_tools;
+    std::vector<std::string> tools_json;
+    ToolParamSchemaMap       param_types;
+    bool                     parse_tool_calls = false;
+};
+
+static bool parse_tools_and_choice(const JsonValue& body, ParsedTools& out, std::string& err) {
+    if (has_nonempty_field(body, "functions") || has_nonempty_field(body, "function_call")) {
+        err = "Legacy 'functions'/'function_call' are not supported; use OpenAI 'tools' and 'tool_choice'";
+        return false;
+    }
+
+    std::vector<JsonValue> all_tools;
+    if (const JsonValue* tv = body.get("tools")) {
+        if (!tv->is_null()) {
+            if (!tv->is_array()) {
+                err = "'tools' must be an array";
+                return false;
+            }
+            for (const auto& item : tv->arr) {
+                if (!item.is_object()) {
+                    err = "Each entry in 'tools' must be an object";
+                    return false;
+                }
+                JsonValue norm;
+                const JsonValue* fn_v = nullptr;
+                const JsonValue* type_v = item.get("type");
+                if (type_v && !type_v->is_null()) {
+                    if (!type_v->is_string() || type_v->sval != "function") {
+                        err = "Only tool type 'function' is supported";
+                        return false;
+                    }
+                    fn_v = item.get("function");
+                    if (!fn_v || !fn_v->is_object()) {
+                        err = "Each function tool must have an object 'function' field";
+                        return false;
+                    }
+                    norm = item;
+                } else if (const JsonValue* fv = item.get("function")) {
+                    if (!fv->is_object()) {
+                        err = "Tool 'function' field must be an object";
+                        return false;
+                    }
+                    fn_v = fv;
+                    JsonValue tstr; tstr.type = JsonValue::STRING; tstr.sval = "function";
+                    norm.set("type", std::move(tstr));
+                    norm.set("function", *fv);
+                } else {
+                    fn_v = &item;
+                    JsonValue tstr; tstr.type = JsonValue::STRING; tstr.sval = "function";
+                    norm.set("type", std::move(tstr));
+                    norm.set("function", item);
+                }
+
+                const JsonValue* name_v = fn_v->get("name");
+                if (!name_v || !name_v->is_string() || name_v->sval.empty()) {
+                    err = "Each tool function must have a non-empty string 'name'";
+                    return false;
+                }
+                all_tools.push_back(std::move(norm));
+            }
+        }
+    }
+
+    std::string choice_mode = "auto";
+    std::string forced_fn_name;
+    if (const JsonValue* tc = body.get("tool_choice")) {
+        if (!tc->is_null()) {
+            if (tc->is_string()) {
+                if (tc->sval != "auto" && tc->sval != "none" && tc->sval != "required") {
+                    err = "'tool_choice' string must be 'auto', 'none', or 'required'";
+                    return false;
+                }
+                choice_mode = tc->sval;
+            } else if (tc->is_object()) {
+                const JsonValue* ct = tc->get("type");
+                const JsonValue* cf = tc->get("function");
+                if (!ct || !ct->is_string() || ct->sval != "function" || !cf || !cf->is_object()) {
+                    err = "'tool_choice' object must have type='function' and object 'function'";
+                    return false;
+                }
+                const JsonValue* cn = cf->get("name");
+                if (!cn || !cn->is_string() || cn->sval.empty()) {
+                    err = "'tool_choice.function.name' must be a non-empty string";
+                    return false;
+                }
+                choice_mode = "named";
+                forced_fn_name = cn->sval;
+            } else {
+                err = "'tool_choice' must be a string or function selector object";
+                return false;
+            }
+        }
+    }
+
+    if (choice_mode == "none") {
+        out.parse_tool_calls = false;
+        return true;
+    }
+    if (choice_mode == "required" && all_tools.empty()) {
+        err = "'tool_choice' is 'required' but no 'tools' were provided";
+        return false;
+    }
+    if (choice_mode == "named") {
+        std::vector<JsonValue> filtered;
+        for (const auto& t : all_tools) {
+            const JsonValue* fn = t.get("function");
+            const JsonValue* nm = fn ? fn->get("name") : nullptr;
+            if (nm && nm->is_string() && nm->sval == forced_fn_name) {
+                filtered.push_back(t);
+            }
+        }
+        if (filtered.empty()) {
+            err = "'tool_choice' references unknown function '" + forced_fn_name + "'";
+            return false;
+        }
+        all_tools = std::move(filtered);
+    }
+
+    out.normalized_tools = std::move(all_tools);
+    out.tools_json.reserve(out.normalized_tools.size());
+    for (const auto& t : out.normalized_tools) {
+        out.tools_json.push_back(t.to_json(true));
+        const JsonValue* fn = t.get("function");
+        const JsonValue* nm = fn ? fn->get("name") : nullptr;
+        const JsonValue* params = fn ? fn->get("parameters") : nullptr;
+        const JsonValue* props = (params && params->is_object()) ? params->get("properties") : nullptr;
+        if (nm && nm->is_string() && props && props->is_object()) {
+            auto& pmap = out.param_types[nm->sval];
+            for (const auto& kv : props->obj) {
+                std::string stype = infer_schema_type(&kv.second);
+                if (!stype.empty()) pmap[kv.first] = std::move(stype);
+            }
+        }
+    }
+    out.parse_tool_calls = !out.normalized_tools.empty();
+    return true;
+}
+
+static bool parse_assistant_tool_calls(const JsonValue* tcv,
+                                       const ToolReplayCache* replay_cache,
+                                       std::vector<ChatToolCall>& out,
+                                       size_t& total_text_bytes,
+                                       std::string& err) {
+    if (!tcv || tcv->is_null()) return true;
+    if (!tcv->is_array()) {
+        err = "'tool_calls' must be an array";
+        return false;
+    }
+    for (const auto& item : tcv->arr) {
+        if (!item.is_object()) {
+            err = "Each entry in 'tool_calls' must be an object";
+            return false;
+        }
+        ChatToolCall tc{};
+        if (const JsonValue* idv = item.get("id")) {
+            if (!idv->is_null()) {
+                if (!idv->is_string()) { err = "'tool_calls[].id' must be a string"; return false; }
+                tc.id = idv->sval;
+            }
+        }
+        const JsonValue* fn_obj = item.get("function");
+        const JsonValue* name_v = nullptr;
+        const JsonValue* args_v = nullptr;
+        if (fn_obj && !fn_obj->is_null()) {
+            if (!fn_obj->is_object()) { err = "'tool_calls[].function' must be an object"; return false; }
+            name_v = fn_obj->get("name");
+            args_v = fn_obj->get("arguments");
+        } else {
+            name_v = item.get("name");
+            args_v = item.get("arguments");
+        }
+        if (!name_v || !name_v->is_string() || name_v->sval.empty()) {
+            err = "Each tool call must have a non-empty string function 'name'";
+            return false;
+        }
+        tc.name = name_v->sval;
+        total_text_bytes += tc.name.size() + tc.id.size();
+
+        JsonValue args_obj;
+        args_obj.type = JsonValue::OBJECT;
+        if (args_v && !args_v->is_null()) {
+            if (args_v->is_string()) {
+                std::string trimmed = args_v->sval;
+                size_t a = 0; while (a < trimmed.size() && (unsigned char)trimmed[a] <= ' ') ++a;
+                size_t b = trimmed.size(); while (b > a && (unsigned char)trimmed[b - 1] <= ' ') --b;
+                if (b > a) {
+                    std::string perr;
+                    if (!JsonParser::parse(trimmed.substr(a, b - a), args_obj, &perr) || !args_obj.is_object()) {
+                        err = "Tool call 'arguments' string must be a valid JSON object";
+                        return false;
+                    }
+                }
+            } else if (args_v->is_object()) {
+                args_obj = *args_v;
+            } else {
+                err = "Tool call 'arguments' must be a JSON object or JSON object string";
+                return false;
+            }
+        }
+
+        const auto& keys = args_obj.obj_keys;
+        if (!keys.empty()) {
+            for (const auto& k : keys) {
+                auto it = args_obj.obj.find(k);
+                if (it == args_obj.obj.end()) continue;
+                std::string val_s = it->second.is_string() ? it->second.sval : it->second.to_json(true);
+                total_text_bytes += k.size() + val_s.size();
+                tc.arguments.emplace_back(k, std::move(val_s));
+            }
+        } else {
+            for (const auto& kv : args_obj.obj) {
+                std::string val_s = kv.second.is_string() ? kv.second.sval : kv.second.to_json(true);
+                total_text_bytes += kv.first.size() + val_s.size();
+                tc.arguments.emplace_back(kv.first, std::move(val_s));
+            }
+        }
+
+        if (replay_cache && !tc.id.empty()) {
+            tc.raw_xml_override = replay_cache->lookup(tc.id, tc.name, args_obj.to_json(false));
+        }
+        out.push_back(std::move(tc));
+    }
+    return true;
+}
+
+static bool render_via_jinja(const ServerContext& ctx,
+                             const JsonValue& msgs_v,
+                             const ParsedTools& ptools,
+                             const ChatTemplateOptions& topts,
+                             const JsonValue* ctk,
+                             uint32_t max_ctx,
+                             RenderedChat& out,
+                             std::string& err) {
+    JinjaDict globals;
+
+    /* Build messages list for Jinja, parsing OpenAI JSON-string tool_calls[].function.arguments into dicts */
+    std::vector<JinjaVal> jmsgs;
+    jmsgs.reserve(msgs_v.arr.size());
+    for (const auto& mv : msgs_v.arr) {
+        JinjaVal jm = JinjaVal::from_json(mv);
+        if (jm.kind == JinjaVal::DICT && jm.dval) {
+            if (JinjaVal* tcs = jm.dval->find_mut("tool_calls")) {
+                if (tcs->kind == JinjaVal::LIST && tcs->lval) {
+                    for (auto& tc : *tcs->lval) {
+                        if (tc.kind != JinjaVal::DICT || !tc.dval) continue;
+                        JinjaVal* fn = tc.dval->find_mut("function");
+                        JinjaVal* av = (fn && fn->kind == JinjaVal::DICT && fn->dval)
+                                           ? fn->dval->find_mut("arguments")
+                                           : tc.dval->find_mut("arguments");
+                        if (av && av->kind == JinjaVal::STR) {
+                            JsonValue parsed;
+                            std::string s = av->sval;
+                            size_t a = 0; while (a < s.size() && (unsigned char)s[a] <= ' ') ++a;
+                            size_t b = s.size(); while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+                            if (b == a) {
+                                *av = JinjaVal::make_dict();
+                            } else if (JsonParser::parse(s.substr(a, b - a), parsed) && parsed.is_object()) {
+                                *av = JinjaVal::from_json(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        jmsgs.push_back(std::move(jm));
+    }
+    globals.set("messages", JinjaVal::make_list(std::move(jmsgs)));
+
+    if (!ptools.normalized_tools.empty()) {
+        std::vector<JinjaVal> jtools;
+        jtools.reserve(ptools.normalized_tools.size());
+        for (const auto& t : ptools.normalized_tools) jtools.push_back(JinjaVal::from_json(t));
+        globals.set("tools", JinjaVal::make_list(std::move(jtools)));
+    } else {
+        globals.set("tools", JinjaVal::make_none());
+    }
+
+    globals.set("add_generation_prompt", JinjaVal::make_bool(true));
+    if (topts.enable_thinking < 0) globals.set("enable_thinking", JinjaVal::make_none());
+    else globals.set("enable_thinking", JinjaVal::make_bool(topts.enable_thinking != 0));
+    if (topts.reasoning_effort.empty()) globals.set("reasoning_effort", JinjaVal::make_none());
+    else globals.set("reasoning_effort", JinjaVal::make_str(topts.reasoning_effort));
+    globals.set("preserve_thinking", JinjaVal::make_bool(topts.preserve_thinking));
+
+    if (ctk && ctk->is_object()) {
+        for (const auto& k : ctk->obj_keys) {
+            if (k == "enable_thinking" || k == "reasoning_effort" || k == "preserve_thinking" ||
+                k == "messages" || k == "tools" || k == "add_generation_prompt") continue;
+            auto it = ctk->obj.find(k);
+            if (it != ctk->obj.end()) globals.set(k, JinjaVal::from_json(it->second));
+        }
+    }
+
+    std::string prompt_str;
+    if (!ctx.jinja_tpl->render(globals, prompt_str, &err)) {
+        return false;
+    }
+    if (!ctx.tokenizer->encode_bounded(prompt_str, true, (size_t)max_ctx - 1u, out.token_ids)) {
+        out.truncated_by_limit = true;
+        return true;
+    }
+
+    /* Detect open <think> suffix & record safe turn anchors at <|im_start|> boundaries */
+    const std::string think_o = "<think>";
+    out.thinking_prefilled_open =
+        (prompt_str.size() >= think_o.size() &&
+         prompt_str.compare(prompt_str.size() - think_o.size(), think_o.size(), think_o) == 0);
+    const int32_t im_start = ctx.tokenizer->im_start_id();
+    for (size_t i = 1u; i < out.token_ids.size(); ++i) {
+        if (out.token_ids[i] == im_start) {
+            out.turn_token_offsets.push_back((uint32_t)i);
+        }
+    }
+    return true;
+}
+
 static void handle_chat_completions(int fd, const HttpRequest& req, const ServerContext& ctx) {
     JsonValue body;
     std::string jerr;
@@ -606,11 +1029,10 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         return;
     }
 
-    /* Explicitly reject unsupported tool-call fields rather than silently losing structure */
-    if (has_nonempty_field(body, "tools") || has_nonempty_field(body, "functions") ||
-        has_nonempty_field(body, "tool_choice") || has_nonempty_field(body, "function_call")) {
-        send_error(fd, 400, "Bad Request",
-                   "Tool definitions / tool_choice are not yet supported on /v1/chat/completions");
+    ParsedTools ptools{};
+    std::string terr;
+    if (!parse_tools_and_choice(body, ptools, terr)) {
+        send_error(fd, 400, "Bad Request", terr);
         return;
     }
 
@@ -623,6 +1045,11 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     const uint32_t max_ctx = qwen4_engine_max_ctx(ctx.engine);
     const size_t max_prompt_bytes = (size_t)max_ctx * 16u;
     size_t total_text_bytes = 0u;
+    for (const auto& tj : ptools.tools_json) total_text_bytes += tj.size();
+    if (total_text_bytes > max_prompt_bytes) {
+        send_error(fd, 400, "Bad Request", "Tool definitions byte length exceeds context limit");
+        return;
+    }
 
     std::vector<ChatMessage> messages;
     messages.reserve(msgs_v->arr.size());
@@ -637,15 +1064,22 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             return;
         }
         const std::string& role = rv_role->sval;
-        if (role == "tool" || role == "function" ||
-            has_nonempty_field(mv, "tool_calls") || has_nonempty_field(mv, "function_call") ||
-            has_nonempty_field(mv, "tool_call_id")) {
+        if (role == "function" || has_nonempty_field(mv, "function_call")) {
             send_error(fd, 400, "Bad Request",
-                       "Tool messages / tool_calls are not yet supported on /v1/chat/completions");
+                       "Legacy 'function'/'function_call' messages are not supported; use role='tool' and 'tool_calls'");
             return;
         }
-        if (role != "system" && role != "developer" && role != "user" && role != "assistant") {
+        if (role != "system" && role != "developer" && role != "user" &&
+            role != "assistant" && role != "tool") {
             send_error(fd, 400, "Bad Request", "Unsupported message role: '" + role + "'");
+            return;
+        }
+        if (role != "assistant" && has_nonempty_field(mv, "tool_calls")) {
+            send_error(fd, 400, "Bad Request", "'tool_calls' is only valid on assistant messages");
+            return;
+        }
+        if (role != "tool" && has_nonempty_field(mv, "tool_call_id")) {
+            send_error(fd, 400, "Bad Request", "'tool_call_id' is only valid on tool messages");
             return;
         }
 
@@ -655,6 +1089,20 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         if (!extract_message_content(mv.get("content"), m.content, cerr)) {
             send_error(fd, 400, "Bad Request", cerr);
             return;
+        }
+        if (role == "tool") {
+            if (const JsonValue* cid = mv.get("tool_call_id")) {
+                if (!cid->is_null()) {
+                    if (!cid->is_string()) { send_error(fd, 400, "Bad Request", "'tool_call_id' must be a string"); return; }
+                    m.tool_call_id = cid->sval;
+                }
+            }
+        }
+        if (role == "assistant") {
+            if (!parse_assistant_tool_calls(mv.get("tool_calls"), ctx.tool_cache, m.tool_calls, total_text_bytes, cerr)) {
+                send_error(fd, 400, "Bad Request", cerr);
+                return;
+            }
         }
         if (const JsonValue* rv = mv.get("reasoning_content")) {
             if (!rv->is_null()) {
@@ -669,7 +1117,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
                 m.has_reasoning = true;
             }
         }
-        total_text_bytes += m.content.size() + m.reasoning_content.size();
+        total_text_bytes += m.content.size() + m.reasoning_content.size() + m.tool_call_id.size();
         if (total_text_bytes > max_prompt_bytes) {
             send_error(fd, 400, "Bad Request", "Prompt byte length exceeds context limit");
             return;
@@ -678,10 +1126,12 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     }
 
     ChatTemplateOptions topts{};
+    topts.tools_json = ptools.tools_json;
     auto valid_effort = [](const std::string& e) -> bool {
         return e.empty() || e == "off" || e == "low" || e == "high" || e == "xhigh";
     };
-    if (const JsonValue* ctk = body.get("chat_template_kwargs")) {
+    const JsonValue* ctk = body.get("chat_template_kwargs");
+    if (ctk) {
         if (!ctk->is_null()) {
             if (!ctk->is_object()) {
                 send_error(fd, 400, "Bad Request", "'chat_template_kwargs' must be an object");
@@ -708,6 +1158,15 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
                         return;
                     }
                     topts.reasoning_effort = re2->sval;
+                }
+            }
+            if (const JsonValue* pt2 = ctk->get("preserve_thinking")) {
+                if (!pt2->is_null()) {
+                    if (!pt2->is_bool()) {
+                        send_error(fd, 400, "Bad Request", "'chat_template_kwargs.preserve_thinking' must be a boolean");
+                        return;
+                    }
+                    topts.preserve_thinking = pt2->bval;
                 }
             }
         }
@@ -751,8 +1210,17 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         }
     }
 
-    /* Bounded tokenization (aborts early if prompt reaches max_ctx) */
-    RenderedChat rendered = ctx.tokenizer->apply_chat_template(messages, topts, (size_t)max_ctx - 1u);
+    /* Bounded tokenization via Jinja template (when active) or native Qwen4 anti-injection encoder */
+    RenderedChat rendered{};
+    if (ctx.use_jinja && ctx.jinja_tpl) {
+        std::string rerr;
+        if (!render_via_jinja(ctx, *msgs_v, ptools, topts, ctk, max_ctx, rendered, rerr)) {
+            send_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
+            return;
+        }
+    } else {
+        rendered = ctx.tokenizer->apply_chat_template(messages, topts, (size_t)max_ctx - 1u);
+    }
     if (rendered.truncated_by_limit || rendered.token_ids.size() >= max_ctx) {
         send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
         return;
@@ -832,9 +1300,18 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         return;
     }
 
-    const std::string cmpl_id = "chatcmpl-" + std::to_string(g_cmpl_counter.fetch_add(1ull));
+    const uint64_t req_seq = g_cmpl_counter.fetch_add(1ull);
+    const std::string cmpl_id = "chatcmpl-" + std::to_string(req_seq);
     const int64_t created = unix_timestamp();
-    StreamTextDecoder decoder(tok, rendered.thinking_prefilled_open, stop_seqs, true, true);
+    StreamTextDecoder decoder(tok, rendered.thinking_prefilled_open, stop_seqs, true, true,
+                              ptools.parse_tool_calls, std::move(ptools.param_types), req_seq);
+
+    auto record_completed_tools = [&]() {
+        if (!ctx.tool_cache) return;
+        for (const auto& cc : decoder.completed_tool_calls()) {
+            ctx.tool_cache->put(cc.id, cc.name, cc.arguments_json, cc.raw_xml_body);
+        }
+    };
 
     if (stream) {
         if (!send_sse_headers(fd)) {
@@ -862,24 +1339,43 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         bool had_error = false;
         std::string err_msg = "Generation failed";
 
-        auto emit_delta_chunk = [&](const std::string& reasoning, const std::string& content) -> bool {
-            if (reasoning.empty() && content.empty()) return true;
-            std::ostringstream oss;
-            oss << "{\"id\":" << json_escape(cmpl_id)
-                << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
-                << ",\"model\":" << json_escape(req_model)
-                << ",\"choices\":[{\"index\":0,\"delta\":{";
-            bool first_f = true;
-            if (!reasoning.empty()) {
-                oss << "\"reasoning_content\":" << json_escape(reasoning);
-                first_f = false;
+        auto emit_delta_chunk = [&](const StreamTextDecoder::Delta& d) -> bool {
+            if (!d.reasoning.empty() || !d.content.empty()) {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(cmpl_id)
+                    << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
+                    << ",\"model\":" << json_escape(req_model)
+                    << ",\"choices\":[{\"index\":0,\"delta\":{";
+                bool first_f = true;
+                if (!d.reasoning.empty()) {
+                    oss << "\"reasoning_content\":" << json_escape(d.reasoning);
+                    first_f = false;
+                }
+                if (!d.content.empty()) {
+                    if (!first_f) oss << ",";
+                    oss << "\"content\":" << json_escape(d.content);
+                }
+                oss << "},\"finish_reason\":null}]}";
+                if (!send_sse_data(fd, oss.str())) return false;
             }
-            if (!content.empty()) {
-                if (!first_f) oss << ",";
-                oss << "\"content\":" << json_escape(content);
+            for (const auto& tcd : d.tool_call_deltas) {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(cmpl_id)
+                    << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
+                    << ",\"model\":" << json_escape(req_model)
+                    << ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" << tcd.index;
+                if (tcd.is_open) {
+                    oss << ",\"id\":" << json_escape(tcd.id)
+                        << ",\"type\":\"function\""
+                        << ",\"function\":{\"name\":" << json_escape(tcd.name)
+                        << ",\"arguments\":" << json_escape(tcd.arguments_delta) << "}";
+                } else {
+                    oss << ",\"function\":{\"arguments\":" << json_escape(tcd.arguments_delta) << "}";
+                }
+                oss << "}]},\"finish_reason\":null}]}";
+                if (!send_sse_data(fd, oss.str())) return false;
             }
-            oss << "},\"finish_reason\":null}]}";
-            return send_sse_data(fd, oss.str());
+            return true;
         };
 
         while (true) {
@@ -901,7 +1397,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             if (ev.is_token) {
                 comp_toks = ev.completion_tokens;
                 auto d = decoder.push_token(ev.token_id);
-                if (!emit_delta_chunk(d.reasoning, d.content)) {
+                if (!emit_delta_chunk(d)) {
                     client_alive = false;
                     handle->cancel();
                     break;
@@ -919,11 +1415,18 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
                 finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
                 if (!had_error) {
                     auto tail = decoder.finish();
-                    if (!emit_delta_chunk(tail.reasoning, tail.content)) {
+                    if (!emit_delta_chunk(tail)) {
                         client_alive = false;
                     }
                 }
                 break;
+            }
+        }
+
+        if (!had_error) {
+            record_completed_tools();
+            if (decoder.has_tool_calls() && finish_reason == "stop") {
+                finish_reason = "tool_calls";
             }
         }
 
@@ -1006,14 +1509,35 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         return;
     }
 
+    record_completed_tools();
+    const auto& ccalls = decoder.completed_tool_calls();
+    if (!ccalls.empty() && finish_reason == "stop") {
+        finish_reason = "tool_calls";
+    }
+
     std::ostringstream oss;
     oss << "{\"id\":" << json_escape(cmpl_id)
         << ",\"object\":\"chat.completion\",\"created\":" << created
         << ",\"model\":" << json_escape(req_model)
-        << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
-        << "\"content\":" << json_escape(full_content);
+        << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",";
+    if (full_content.empty() && !ccalls.empty()) {
+        oss << "\"content\":null";
+    } else {
+        oss << "\"content\":" << json_escape(full_content);
+    }
     if (!full_reasoning.empty()) {
         oss << ",\"reasoning_content\":" << json_escape(full_reasoning);
+    }
+    if (!ccalls.empty()) {
+        oss << ",\"tool_calls\":[";
+        for (size_t i = 0u; i < ccalls.size(); ++i) {
+            if (i > 0u) oss << ",";
+            oss << "{\"id\":" << json_escape(ccalls[i].id)
+                << ",\"type\":\"function\""
+                << ",\"function\":{\"name\":" << json_escape(ccalls[i].name)
+                << ",\"arguments\":" << json_escape(ccalls[i].arguments_json) << "}}";
+        }
+        oss << "]";
     }
     oss << "},\"finish_reason\":" << json_escape(finish_reason) << "}]"
         << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks)
@@ -1403,6 +1927,7 @@ static void print_usage(const char* prog) {
         "  --port <port>                TCP listen port (default: 8000)\n"
         "  --model-name <name>          Served model ID for /v1/models (default: Qwen4-35B-A3B)\n"
         "  --tokenizer-dir <dir>        HF dir with tiktoken.model + tokenizer_config.json\n"
+        "  --chat-template <arg>        Jinja .jinja file path, 'auto', or 'qwen4' (default: auto)\n"
         "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 16)\n"
         "  --max-ctx <N>                Max context length per request (default: 16384)\n"
         "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256)\n"
@@ -1435,6 +1960,7 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string ple_dir;
     std::string tokenizer_dir;
+    std::string chat_template_arg = "auto";
     std::string host = "127.0.0.1";
     int         port = 8000;
     std::string model_name = "Qwen4-35B-A3B";
@@ -1482,6 +2008,8 @@ int main(int argc, char** argv) {
             opts.indexer_fp8 = false;
         } else if (strcmp(a, "--tokenizer-dir") == 0) {
             tokenizer_dir = need(a);
+        } else if (strcmp(a, "--chat-template") == 0) {
+            chat_template_arg = need(a);
         } else if (strcmp(a, "--host") == 0) {
             host = need(a);
         } else if (strcmp(a, "--port") == 0) {
@@ -1551,8 +2079,49 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[sparkles_server] Failed to load tokenizer from %s\n", tokenizer_dir.c_str());
         return 1;
     }
-    fprintf(stderr, "[sparkles_server] Tokenizer ready (vocab=%u, eos=%d, think=%d/%d)\n",
-            tokenizer.vocab_size(), tokenizer.eos_id(), tokenizer.think_open_id(), tokenizer.think_close_id());
+    fprintf(stderr, "[sparkles_server] Tokenizer ready (vocab=%u, eos=%d, think=%d/%d, tool_call=%d/%d)\n",
+            tokenizer.vocab_size(), tokenizer.eos_id(),
+            tokenizer.think_open_id(), tokenizer.think_close_id(),
+            tokenizer.tool_call_open_id(), tokenizer.tool_call_close_id());
+
+    JinjaTemplate jinja_tpl;
+    bool use_jinja = false;
+    if (chat_template_arg != "qwen4") {
+        std::string tpl_src;
+        if (chat_template_arg == "auto") {
+            /* Auto-load chat_template from tokenizer_config.json if present */
+            std::ifstream cf(tokenizer_dir + "/tokenizer_config.json");
+            if (cf.is_open()) {
+                std::ostringstream css; css << cf.rdbuf();
+                JsonValue cfg_j;
+                if (JsonParser::parse(css.str(), cfg_j) && cfg_j.is_object()) {
+                    const JsonValue* ct = cfg_j.get("chat_template");
+                    if (ct && ct->is_string() && !ct->sval.empty()) {
+                        tpl_src = ct->sval;
+                    }
+                }
+            }
+        } else {
+            std::ifstream tf(chat_template_arg);
+            if (!tf.is_open()) {
+                fprintf(stderr, "[sparkles_server] Failed to open --chat-template file: %s\n",
+                        chat_template_arg.c_str());
+                return 1;
+            }
+            std::ostringstream tss; tss << tf.rdbuf();
+            tpl_src = tss.str();
+        }
+        if (!tpl_src.empty()) {
+            std::string cerr;
+            if (!jinja_tpl.compile(tpl_src, &cerr)) {
+                fprintf(stderr, "[sparkles_server] Failed to compile Jinja chat template: %s\n", cerr.c_str());
+                return 1;
+            }
+            use_jinja = true;
+            fprintf(stderr, "[sparkles_server] Loaded Jinja chat template (%zu bytes, source=%s)\n",
+                    tpl_src.size(), chat_template_arg.c_str());
+        }
+    }
 
     double load_s = 0.0;
     fprintf(stderr, "[sparkles_server] Loading model %s (max_batch=%u, max_ctx=%u, paged_kv=%d)...\n",
@@ -1572,10 +2141,15 @@ int main(int argc, char** argv) {
     SparklesScheduler scheduler(eng, scfg);
     scheduler.start();
 
+    ToolReplayCache tool_cache(4096u);
+
     ServerContext ctx{};
     ctx.engine     = eng;
     ctx.scheduler  = &scheduler;
     ctx.tokenizer  = &tokenizer;
+    ctx.tool_cache = &tool_cache;
+    ctx.jinja_tpl  = use_jinja ? &jinja_tpl : nullptr;
+    ctx.use_jinja  = use_jinja;
     ctx.model_name = model_name;
     ctx.created_ts = unix_timestamp();
 

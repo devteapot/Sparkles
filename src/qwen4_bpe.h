@@ -18,11 +18,20 @@
 
 namespace sparkles {
 
+struct ChatToolCall {
+    std::string id;
+    std::string name;
+    std::vector<std::pair<std::string, std::string>> arguments; /* ordered (key, rendered_text) */
+    std::string raw_xml_override; /* Optional verified raw XML body from replay cache */
+};
+
 struct ChatMessage {
-    std::string role;              /* "system", "developer", "user", "assistant" */
+    std::string role;              /* "system", "developer", "user", "assistant", "tool" */
     std::string content;
     std::string reasoning_content; /* Optional historical reasoning */
     bool        has_reasoning = false;
+    std::vector<ChatToolCall> tool_calls;
+    std::string               tool_call_id;
 };
 
 struct ChatTemplateOptions {
@@ -30,6 +39,7 @@ struct ChatTemplateOptions {
     int         enable_thinking       = -1;   /* -1 = unset (default), 0 = false, 1 = true */
     std::string reasoning_effort;             /* "", "xhigh", "high", "low", "off" */
     bool        preserve_thinking     = true;
+    std::vector<std::string> tools_json;      /* Normalized tool specs serialized as JSON */
 };
 
 struct ProtocolBoundary {
@@ -66,6 +76,8 @@ public:
     int32_t  im_end_id() const { return im_end_id_; }
     int32_t  think_open_id() const { return think_open_id_; }
     int32_t  think_close_id() const { return think_close_id_; }
+    int32_t  tool_call_open_id() const { return tool_call_open_id_; }
+    int32_t  tool_call_close_id() const { return tool_call_close_id_; }
 
     /* Encode UTF-8 text to token IDs.
      * allow_special == false matches tiktoken disallowed_special=() (anti-injection for data).
@@ -104,8 +116,10 @@ private:
     int32_t pad_id_         = 248044;
     int32_t im_start_id_    = 248045;
     int32_t im_end_id_      = 248046;
-    int32_t think_open_id_  = 248068;
-    int32_t think_close_id_ = 248069;
+    int32_t think_open_id_      = 248068;
+    int32_t think_close_id_     = 248069;
+    int32_t tool_call_open_id_  = 248058;
+    int32_t tool_call_close_id_ = 248059;
 
     /* Compact flat hash table for zero-alloc O(1) string_view BPE lookup in C++17 */
     std::vector<uint8_t>  vocab_arena_;
@@ -126,33 +140,70 @@ private:
     std::vector<SpecialEntry> specials_by_first_[256];
 };
 
-/* Streaming UTF-8 + <think>...</think> + Stop-Sequence processor for OpenAI SSE & non-streaming */
+/* Map: function_name -> (parameter_name -> JSON Schema type string: "string", "integer", etc.) */
+using ToolParamSchemaMap = std::unordered_map<std::string, std::unordered_map<std::string, std::string>>;
+
+struct ToolCallDelta {
+    uint32_t    index = 0u;
+    std::string id;              /* Non-empty only on opening delta */
+    std::string name;            /* Non-empty only on opening delta */
+    std::string arguments_delta; /* Incremental JSON fragment */
+    bool        is_open = false; /* True on opening chunk */
+};
+
+struct CompletedToolCall {
+    uint32_t    index = 0u;
+    std::string id;
+    std::string name;
+    std::string arguments_json;
+    std::string raw_xml_body;    /* Exact body after leading '\n' inside <tool_call>...</tool_call> */
+};
+
+/* Streaming UTF-8 + <think>...</think> + Qwen4 <tool_call> Partial JSON + Stop-Sequence processor */
 class StreamTextDecoder {
 public:
     StreamTextDecoder(const Qwen4Tokenizer* tok,
                       bool start_in_think,
                       std::vector<std::string> stop_seqs,
                       bool skip_special_in_text = true,
-                      bool split_think = true);
+                      bool split_think = true,
+                      bool parse_tool_calls = false,
+                      ToolParamSchemaMap tool_param_types = {},
+                      uint64_t call_id_seed = 0ull);
 
     struct Delta {
-        std::string reasoning;
-        std::string content;
-        bool        hit_stop = false;
+        std::string                reasoning;
+        std::string                content;
+        std::vector<ToolCallDelta> tool_call_deltas;
+        bool                       hit_stop = false;
     };
 
-    /* Push one generated token ID; emits strictly valid UTF-8 deltas (holding back incomplete
-     * multi-byte UTF-8 tails and up to max_stop_len-1 chars to guarantee stop sequences never leak). */
+    /* Push one generated token ID; emits strictly valid UTF-8 deltas and incremental JSON tool-call deltas. */
     Delta push_token(int32_t token_id);
 
     /* Flush any buffered text at end of generation (replaces incomplete UTF-8 tails with U+FFFD). */
     Delta finish();
 
+    bool has_tool_calls() const { return tc_next_index_ > 0u; }
+    const std::vector<CompletedToolCall>& completed_tool_calls() const { return completed_calls_; }
+
 private:
+    enum TcState {
+        TC_OUTSIDE = 0,
+        TC_WAIT_FUNC,
+        TC_WAIT_PARAM,
+        TC_STREAM_STRING_VAL,
+        TC_BUFFER_TYPED_VAL,
+        TC_WAIT_CLOSE
+    };
+
     const Qwen4Tokenizer*    tok_ = nullptr;
     bool                     in_think_ = false;
     bool                     skip_special_ = true;
     bool                     split_think_ = true;
+    bool                     parse_tool_calls_ = false;
+    ToolParamSchemaMap       tool_param_types_;
+    uint64_t                 call_id_seed_ = 0ull;
     std::vector<std::string> stop_seqs_;
     size_t                   max_stop_len_ = 0;
 
@@ -160,8 +211,26 @@ private:
     std::string              pending_reasoning_;
     std::string              pending_content_;
 
+    TcState                  tc_state_ = TC_OUTSIDE;
+    uint32_t                 tc_next_index_ = 0u;
+    uint32_t                 tc_cur_index_ = 0u;
+    std::string              tc_cur_id_;
+    std::string              tc_cur_name_;
+    std::string              tc_cur_key_;
+    std::string              tc_cur_param_type_;
+    uint32_t                 tc_param_count_ = 0u;
+    bool                     tc_opened_ = false;
+    bool                     tc_closed_ = false;
+    std::string              tc_buf_;
+    std::string              tc_raw_body_;
+    std::string              tc_cur_args_json_;
+    std::vector<CompletedToolCall> completed_calls_;
+
     static std::string extract_valid_utf8(std::string& buf, bool flush_all);
     bool check_and_flush_buffer(std::string& buf, std::string& out, bool flush_all);
+    void advance_tool_parser(Delta& d, bool closing_tag);
+    std::string lookup_param_type(const std::string& fn, const std::string& key) const;
+    static std::string decode_typed_param_json(const std::string& raw, const std::string& schema_type);
 };
 
 } /* namespace sparkles */
