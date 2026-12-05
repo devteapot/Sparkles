@@ -3363,6 +3363,7 @@ static __global__ void batch_mtp_init_cycle_kernel(
     st->n_acc[s]      = 0u;
     bctrl_draft->token_ids[s] = tok;
     bctrl_draft->pos[s]       = (p0 > 0u) ? (p0 - 1u) : 0u;
+    bctrl_draft->slot_ids[s]  = s;
 }
 
 static __global__ void batch_mtp_prep_verify_ctrl_kernel(
@@ -3376,8 +3377,10 @@ static __global__ void batch_mtp_prep_verify_ctrl_kernel(
     const uint32_t p0 = st->pos0[s];
     bctrl0->token_ids[s] = st->vtoks[s];
     bctrl0->pos[s]       = p0;
+    bctrl0->slot_ids[s]  = s;
     bctrl1->token_ids[s] = st->vtoks[B + s];
     bctrl1->pos[s]       = p0 + 1u;
+    bctrl1->slot_ids[s]  = s;
 }
 
 template <bool IS_FP8>
