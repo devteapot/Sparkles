@@ -289,6 +289,12 @@ struct Qwen4Engine {
     uint32_t* d_is_sparse   = nullptr;
     QsaTopkScratch* d_qsa_topk_scratch = nullptr;
     uint32_t  qsa_topk_scratch_cap = 0;
+    QsaCoarseScratch* d_qsa_coarse_scratch = nullptr;
+    float*    d_coarse_scores = nullptr;
+    int32_t*  d_coarse_sel    = nullptr;
+    uint32_t  n_coarse_cap    = 0;
+    uint64_t  coarse_stride_b = 0;
+    uint64_t  coarse_scale_stride = 0;
 
     /* MoE scratch */
     float*   d_router        = nullptr;
@@ -365,6 +371,8 @@ struct Qwen4Engine {
     std::vector<float*>   d_ik_cache;       /* QSA [ik_ring * Di] F32 ring buffer */
     std::vector<void*>    d_block_key;      /* QSA [n_block_cap * Di] FP16 or FP8 E4M3 */
     std::vector<float*>   d_block_key_scale;/* QSA [n_block_cap] F32 (only when indexer_fp8) */
+    std::vector<uint8_t*> d_coarse_key;     /* QSA [n_coarse_cap * 128] FP8 E4M3 (>128K unpaged) */
+    std::vector<float*>   d_coarse_scale;   /* QSA [n_coarse_cap] F32 (>128K unpaged) */
 
     /* MTP KV cache & scratch */
     void*    d_mtp_k_cache         = nullptr;
@@ -1713,7 +1721,8 @@ static bool run_qsa_block(
     int* out_blk_mode = nullptr, const float** out_blk_w_scales = nullptr,
     bool mixed_fp8_ready = false, bool mixed_bf16_ready = false,
     const int32_t* page_table = nullptr,
-    uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr)
+    uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr,
+    uint8_t* coarse_key = nullptr, float* coarse_scale = nullptr)
 {
     if (out_blk_mode) *out_blk_mode = 1;
     if (out_blk_w_scales) *out_blk_w_scales = nullptr;
@@ -1818,21 +1827,43 @@ static bool run_qsa_block(
         pos0, T, ctrl, ratio, Di, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, d_valid_T, eng->stream, page_table);
     CUDA_CHECK(cudaGetLastError());
 
+    if (idx_fp8 && !page_table && coarse_key && coarse_scale) {
+        launch_qsa_coarse_key_update(
+            coarse_key, coarse_scale, (const uint8_t*)block_key, block_key_scale,
+            pos0, T, ctrl, ratio, Di, d_valid_T, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     if (cache_only) return true;
 
     int32_t* mq4_sel_blocks = q_raw_done ? eng->d_sel_tokens : nullptr;
 
-    /* Indexer score + exact top-K selection */
+    /* Indexer score + exact top-K selection (with 2-level coarse-to-fine pruning at >128K decode!) */
     if (ctrl) {
-        const uint32_t score_blocks = std::min(192u, std::max(1u, (eng->n_block_cap + 15u) / 16u));
+        const bool use_coarse = (idx_fp8 && T == 1u && !page_table &&
+                                 coarse_key != nullptr && coarse_scale != nullptr &&
+                                 eng->d_coarse_sel != nullptr && eng->d_coarse_scores != nullptr &&
+                                 eng->d_qsa_coarse_scratch != nullptr);
+        const int32_t* coarse_sel_ptr = nullptr;
+        if (use_coarse) {
+            launch_qsa_idx_coarse_score_select(
+                eng->d_coarse_sel, eng->d_coarse_scores, eng->d_iqn,
+                coarse_key, coarse_scale, ctrl, ratio, eng->d_qsa_coarse_scratch, eng->stream);
+            CUDA_CHECK(cudaGetLastError());
+            coarse_sel_ptr = eng->d_coarse_sel;
+        }
+        const uint32_t eff_blocks_cap = use_coarse ? (QSA_COARSE_MIN_BLOCKS + QSA_COARSE_G) : eng->n_block_cap;
+        const uint32_t score_blocks = std::min(192u, std::max(1u, (eff_blocks_cap + 15u) / 16u));
         QsaTopkScratch* topk_sc = (T <= eng->qsa_topk_scratch_cap) ? eng->d_qsa_topk_scratch : nullptr;
         launch_qsa_idx_score_ctrl(
             idx_fp8, eng->d_idx_scores, eng->d_iqn, block_key, block_key_scale,
-            ctrl, score_blocks, eng->n_block_cap, T, Hi, Di, ratio, k_blocks, eng->stream, topk_sc, page_table);
+            ctrl, score_blocks, eng->n_block_cap, T, Hi, Di, ratio, k_blocks, eng->stream,
+            topk_sc, page_table, coarse_sel_ptr);
         CUDA_CHECK(cudaGetLastError());
         launch_qsa_idx_select_expand(
             eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
-            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, 0u, ctrl, eng->sel_stride, T, eng->stream, topk_sc);
+            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, 0u, ctrl, eng->sel_stride, T, eng->stream,
+            topk_sc, coarse_sel_ptr);
         CUDA_CHECK(cudaGetLastError());
     } else {
         const uint32_t max_blocks = (pos0 + T) / ratio;
@@ -2701,11 +2732,13 @@ static bool enqueue_trunk_forward(
             float* ikc = eng->d_ik_cache[il] + (uint64_t)sess * eng->ik_cache_stride;
             void*  bk  = paged ? eng->d_block_key[il] : ((uint8_t*)eng->d_block_key[il] + (uint64_t)sess * eng->bk_stride_b);
             float* bks = eng->d_block_key_scale[il] ? (paged ? eng->d_block_key_scale[il] : (eng->d_block_key_scale[il] + (uint64_t)sess * eng->bk_scale_stride)) : nullptr;
+            uint8_t* ck  = (!paged && eng->d_coarse_key[il])   ? (eng->d_coarse_key[il]   + (uint64_t)sess * eng->coarse_stride_b)     : nullptr;
+            float*   cks = (!paged && eng->d_coarse_scale[il]) ? (eng->d_coarse_scale[il] + (uint64_t)sess * eng->coarse_scale_stride) : nullptr;
             if (!run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ikc, bk, bks,
                                pos0, T, ctrl, false, nullptr,
                                fuse_mlp_hc ? &blk_mode : nullptr,
                                fuse_mlp_hc ? &blk_w_scales : nullptr,
-                               attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, pt, kbs, vbs)) return false;
+                               attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, pt, kbs, vbs, ck, cks)) return false;
         } else {
             if (!run_gdn_block(eng, il, lw.gdn, T, take_snaps, sess,
                                fuse_mlp_hc ? &blk_mode : nullptr,
@@ -5448,6 +5481,17 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     if (!dev_alloc(eng, &eng->d_attn_part,  attn_part_slots * c.num_attn_heads * (c.head_dim + 2u), true)) return false;
     eng->qsa_topk_scratch_cap = std::max<uint32_t>(B_cap, DFLASH2_MAX_BLOCK);
     if (!dev_alloc(eng, &eng->d_qsa_topk_scratch, eng->qsa_topk_scratch_cap, true)) return false;
+    const bool enable_coarse_idx = (eng->opts.indexer_fp8 && !eng->opts.paged_kv &&
+                                    eng->n_block_cap > QSA_COARSE_MIN_BLOCKS &&
+                                    c.indexer_head_dim == 128u && c.indexer_compress_ratio == 4u);
+    if (enable_coarse_idx) {
+        eng->n_coarse_cap = eng->n_block_cap / QSA_COARSE_G;
+        eng->coarse_stride_b = (uint64_t)eng->n_coarse_cap * 128ull;
+        eng->coarse_scale_stride = (uint64_t)eng->n_coarse_cap;
+        if (!dev_alloc(eng, &eng->d_qsa_coarse_scratch, 1ull, true)) return false;
+        if (!dev_alloc(eng, &eng->d_coarse_scores, (uint64_t)eng->n_coarse_cap, true)) return false;
+        if (!dev_alloc(eng, &eng->d_coarse_sel, (uint64_t)QSA_COARSE_K, true)) return false;
+    }
     {
         const uint64_t idx_score_budget = 64ull << 20; /* 64 MB cap even at 1M ctx */
         const uint32_t max_score_T = (uint32_t)std::max<uint64_t>(B_cap, idx_score_budget / ((uint64_t)eng->n_block_cap * sizeof(float)));
@@ -5511,6 +5555,8 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     eng->d_ik_cache.assign(c.num_layers, nullptr);
     eng->d_block_key.assign(c.num_layers, nullptr);
     eng->d_block_key_scale.assign(c.num_layers, nullptr);
+    eng->d_coarse_key.assign(c.num_layers, nullptr);
+    eng->d_coarse_scale.assign(c.num_layers, nullptr);
 
     const uint64_t paged_kv_tokens = (uint64_t)eng->num_kv_pages * KV_PAGE_TOKENS;
     const uint64_t paged_bk_blocks = (uint64_t)eng->num_kv_pages * (KV_PAGE_TOKENS / std::max(1u, c.indexer_compress_ratio));
@@ -5551,6 +5597,10 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 if (!dev_alloc(eng, (uint8_t**)&eng->d_block_key[il], MB * eng->bk_stride_b, true)) return false;
                 if (eng->opts.indexer_fp8) {
                     if (!dev_alloc(eng, &eng->d_block_key_scale[il], MB * eng->bk_scale_stride, true)) return false;
+                }
+                if (enable_coarse_idx) {
+                    if (!dev_alloc(eng, &eng->d_coarse_key[il], MB * eng->coarse_stride_b, true)) return false;
+                    if (!dev_alloc(eng, &eng->d_coarse_scale[il], MB * eng->coarse_scale_stride, true)) return false;
                 }
             }
         } else {
