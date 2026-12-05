@@ -1,0 +1,172 @@
+#pragma once
+/*
+ * Sparkles Continuous Batching Scheduler, Paged KV Block Pool, and
+ * Hybrid-State Prefix / Radix Cache for Qwen/Qwen4-35B-A3B.
+ *
+ * Implements:
+ *   1. Dynamic slot lifecycle (0..max_batch-1) with warm IDLE state retention.
+ *   2. Paged QSA KV + Indexer block pool (16 tokens / 4 indexer blocks per page)
+ *      with zero-copy refcounted sharing and partial-tail copy-on-write.
+ *   3. Hybrid-State Prefix / Radix Cache synchronizing:
+ *        - QSA KV + indexer pages
+ *        - 30 GDN recurrent states + conv histories
+ *        - Layer-1 PLE dilated conv history + prev n-gram tokens
+ *        - Pending QSA ik_cache tail frames (exact arbitrary turn boundaries!)
+ *      with LRU eviction, bounded pruned Radix Tree, exact token-ID matching,
+ *      canonical boundary-validated rendered-byte & visible-transcript matching.
+ *   4. Unified 3-tier reuse- & staleness-aware slot affinity routing:
+ *        - score > 0: longest live reusable prefix in an IDLE slot (0 ms restore!)
+ *        - score == 0: FREE slot (lowest index first -> slot 0 spec affinity)
+ *        - score < 0: stale IDLE (>1 hr, oldest first), else shortest live prefix
+ *   5. Two-speed adaptive prefill quantum + decode-priority round-robin:
+ *        - active_decodes == 0: full-throughput solo chunk (>= 1024..2048 tok)
+ *        - active_decodes > 0: small mixed quantum (--prefill-quantum, 128..512 tok),
+ *          decode-priority, round-robin across waiting prefills.
+ *   6. Automatic single-user speculative fast path (--mtp / --dflash2 / --suffix-spec)
+ *      with clean mode transition to CUDA-Graph batched decode (B=1..32).
+ */
+
+#include "qwen4_config.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace sparkles {
+
+struct SchedulerConfig {
+    uint32_t mixed_prefill_quantum      = 256u;  /* Prefill slice when active_decodes > 0 */
+    uint32_t solo_prefill_quantum       = 2048u; /* Prefill slice when active_decodes == 0 */
+    uint32_t max_prefix_checkpoints     = 16u;   /* Bounded GPU Hybrid Checkpoint pool (0 disables) */
+    uint32_t periodic_checkpoint_stride = 1024u; /* Save periodic checkpoints on very long prompts */
+    uint32_t max_waiting_requests       = 256u;  /* Bounded admission queue (0 = unlimited) */
+    double   stale_idle_sec             = 3600.0;/* Evict idle slots older than 1 hr first */
+};
+
+struct TokenEvent {
+    int32_t     token_id           = 0;
+    bool        is_token           = false;
+    bool        finished           = false;
+    bool        error              = false;
+    std::string finish_reason;     /* "stop", "length", "cancelled", "error", "overloaded" */
+    std::string error_message;
+    uint32_t    prompt_tokens      = 0u;
+    uint32_t    cached_tokens      = 0u;
+    uint32_t    completion_tokens  = 0u;
+    bool        visible_prefix_hit = false;
+};
+
+struct KeyBoundary {
+    uint32_t key_byte_offset = 0u; /* Exact offset in rendered_bytes / visible_bytes */
+    uint32_t token_offset    = 0u; /* Exact offset in prompt_tokens (preserves per-segment allow_special) */
+};
+
+/* Callback to tokenize a new UTF-8 byte suffix for uniform raw completions (same allow_special as cold path). */
+using SuffixTokenizeFn = std::function<std::vector<int32_t>(const std::string& suffix_utf8)>;
+
+/* Callback to build canonical visible transcript key for a completed turn (excluding <think>...</think>). */
+using VisibleTranscriptFn = std::function<std::string(const std::vector<int32_t>& generated_tokens,
+                                                      bool stopped_on_eos)>;
+
+struct RequestSpec {
+    std::vector<int32_t>     prompt_tokens;
+    std::string              rendered_bytes;      /* Canonical P/D-framed key (chat) or raw UTF-8 (completions) */
+    std::string              visible_bytes;       /* Canonical P/D-framed visible key (chat only) */
+    std::vector<uint32_t>    turn_checkpoints;    /* Exact token offsets of turn anchors (<|im_start|>user/asst) */
+    std::vector<uint32_t>    turn_byte_offsets;   /* Matching rendered_bytes offsets for turn_checkpoints */
+    std::vector<uint32_t>    turn_vis_offsets;    /* Matching visible_bytes offsets for turn_checkpoints */
+    std::vector<KeyBoundary> rendered_boundaries; /* Safe protocol boundaries in rendered_bytes (chat) */
+    std::vector<KeyBoundary> visible_boundaries;  /* Safe protocol boundaries in visible_bytes (chat) */
+
+    uint32_t                 max_tokens = 256u;
+    Qwen4SamplingParams      sampling{};
+    bool                     ignore_eos = false;
+
+    /* Optional callbacks for uniform raw suffix tokenization & post-turn visible-key construction */
+    SuffixTokenizeFn         tokenize_suffix;
+    VisibleTranscriptFn      build_visible_completion;
+};
+
+struct RequestHandle {
+    uint64_t id = 0;
+
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::deque<TokenEvent>  events;
+    std::atomic<bool>       cancelled{false};
+    std::atomic<bool>       done{false};
+    std::atomic<bool>       rejected{false}; /* True ONLY when submit() synchronously rejected admission */
+
+    uint32_t prompt_tokens     = 0u;
+    uint32_t cached_tokens     = 0u;
+    uint32_t completion_tokens = 0u;
+    bool     visible_hit       = false;
+
+    /* Blocks until next TokenEvent arrives; returns false only if done & queue empty. */
+    bool pop_event(TokenEvent& out);
+
+    /* Timed wait: returns true if an event was popped, false if done&empty OR timed out (check timed_out). */
+    bool pop_event_for(TokenEvent& out, uint32_t timeout_ms, bool& timed_out);
+
+    /* Non-blocking cancel request (e.g. client disconnected). */
+    void cancel();
+};
+
+struct SchedulerStats {
+    uint32_t active_slots         = 0u;
+    uint32_t decoding_slots       = 0u;
+    uint32_t prefilling_slots     = 0u;
+    uint32_t idle_warm_slots      = 0u;
+    uint32_t waiting_requests     = 0u;
+    uint32_t kv_pages_total       = 0u;
+    uint32_t kv_pages_used        = 0u;
+    uint32_t prefix_checkpoints   = 0u;
+    uint64_t total_requests       = 0u;
+    uint64_t prefix_cache_hits    = 0u;
+    uint64_t visible_cache_hits   = 0u;
+    uint64_t slot_affinity_hits   = 0u;
+    uint64_t total_cached_tokens  = 0u;
+    uint64_t total_prefill_tokens = 0u;
+    uint64_t total_decode_tokens  = 0u;
+};
+
+class SparklesScheduler {
+public:
+    SparklesScheduler(Qwen4Engine* engine, const SchedulerConfig& cfg = SchedulerConfig{});
+    ~SparklesScheduler();
+
+    SparklesScheduler(const SparklesScheduler&) = delete;
+    SparklesScheduler& operator=(const SparklesScheduler&) = delete;
+
+    /* Start / stop the dedicated GPU worker thread. */
+    void start();
+    void stop();
+
+    /* Submit a new inference request; thread-safe, non-blocking.
+     * Returns an immediately finished error/overloaded handle if stopped or queue full. */
+    std::shared_ptr<RequestHandle> submit(RequestSpec spec);
+
+    /* Deterministic single-step driver for synchronous unit/parity tests (when worker thread not started). */
+    bool step_once();
+    bool has_pending_work();
+
+    /* Clear all warm idle slots and prefix cache entries (used between isolated test cases). */
+    void clear_caches();
+
+    SchedulerStats stats();
+    const Qwen4Engine* engine() const { return eng_; }
+
+private:
+    struct Impl;
+    Qwen4Engine* eng_;
+    std::unique_ptr<Impl> impl_;
+};
+
+} /* namespace sparkles */

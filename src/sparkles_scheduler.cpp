@@ -1,0 +1,1506 @@
+/*
+ * Sparkles Continuous Batching Scheduler, Paged KV Block Pool, and
+ * Hybrid-State Prefix / Radix Cache for Qwen/Qwen4-35B-A3B.
+ */
+
+#include "sparkles_scheduler.h"
+#include "qwen4_tokenizer.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <unordered_map>
+#include <utility>
+
+namespace sparkles {
+
+static constexpr uint32_t PAGE_TOKENS = 16u; /* Must match qwen4::KV_PAGE_TOKENS */
+
+static double mono_sec() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+bool RequestHandle::pop_event(TokenEvent& out) {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&]() { return !events.empty() || done.load(std::memory_order_acquire); });
+    if (events.empty()) return false;
+    out = std::move(events.front());
+    events.pop_front();
+    return true;
+}
+
+bool RequestHandle::pop_event_for(TokenEvent& out, uint32_t timeout_ms, bool& timed_out) {
+    timed_out = false;
+    std::unique_lock<std::mutex> lk(mu);
+    const bool ready = cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() {
+        return !events.empty() || done.load(std::memory_order_acquire);
+    });
+    if (!events.empty()) {
+        out = std::move(events.front());
+        events.pop_front();
+        return true;
+    }
+    if (!ready && !done.load(std::memory_order_acquire)) {
+        timed_out = true;
+    }
+    return false;
+}
+
+void RequestHandle::cancel() {
+    cancelled.store(true, std::memory_order_release);
+}
+
+namespace {
+
+enum class SlotState {
+    FREE = 0,
+    IDLE,
+    PREFILLING,
+    DECODING
+};
+
+/* Paged KV Physical Block Pool with refcounting & LRU eviction callback */
+struct KvPagePool {
+    uint32_t              total_pages = 0u;
+    uint32_t              used_pages  = 0u;
+    std::vector<uint32_t> ref_count;
+    std::vector<int32_t>  free_list;
+
+    void init(uint32_t n_pages) {
+        total_pages = n_pages;
+        used_pages  = 0u;
+        ref_count.assign(n_pages, 0u);
+        free_list.resize(n_pages);
+        for (uint32_t i = 0u; i < n_pages; ++i) {
+            free_list[i] = (int32_t)(n_pages - 1u - i);
+        }
+    }
+
+    int32_t alloc_one(const std::function<bool()>& evict_fn) {
+        while (free_list.empty()) {
+            if (!evict_fn || !evict_fn()) return -1;
+        }
+        int32_t p = free_list.back();
+        free_list.pop_back();
+        ref_count[(size_t)p] = 1u;
+        ++used_pages;
+        return p;
+    }
+
+    void retain(int32_t p) {
+        if (p < 0 || (uint32_t)p >= total_pages) return;
+        if (ref_count[(size_t)p] == 0u) ++used_pages;
+        ++ref_count[(size_t)p];
+    }
+
+    void release(int32_t p) {
+        if (p < 0 || (uint32_t)p >= total_pages) return;
+        if (ref_count[(size_t)p] == 0u) return;
+        if (--ref_count[(size_t)p] == 0u) {
+            --used_pages;
+            free_list.push_back(p);
+        }
+    }
+
+    uint32_t refs(int32_t p) const {
+        if (p < 0 || (uint32_t)p >= total_pages) return 0u;
+        return ref_count[(size_t)p];
+    }
+};
+
+struct CheckpointEntry {
+    uint64_t              id = 0ull;
+    Qwen4HybridSnapshot*  snap = nullptr;
+    uint32_t              token_len = 0u;
+    std::vector<int32_t>  tokens;
+    std::vector<int32_t>  pages; /* All retained in KvPagePool */
+    std::string           rendered_bytes;
+    std::string           visible_bytes;
+    uint64_t              last_used_tick = 0ull;
+};
+
+struct PageKey {
+    std::array<int32_t, PAGE_TOKENS> tok{};
+    bool operator==(const PageKey& o) const { return tok == o.tok; }
+};
+
+struct PageKeyHash {
+    size_t operator()(const PageKey& k) const noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        for (int32_t v : k.tok) {
+            h ^= (uint64_t)(uint32_t)v;
+            h *= 1099511628211ULL;
+        }
+        return (size_t)h;
+    }
+};
+
+/* Radix tree node covering one full 16-token KV page (enables O(L/16) exact prefix lookup) */
+struct RadixNode {
+    int32_t  page_id = -1;
+    uint64_t checkpoint_id = 0ull; /* Non-zero if a CheckpointEntry ends at this exact page boundary */
+    uint64_t last_used_tick = 0ull;
+    std::unordered_map<PageKey, std::unique_ptr<RadixNode>, PageKeyHash> children;
+};
+
+struct ReuseProbeResult {
+    uint32_t             cached_tokens  = 0u;
+    bool                 is_visible_hit = false;
+    bool                 is_byte_hit    = false;
+    std::vector<int32_t> suffix_tokens; /* Only populated if is_byte_hit || is_visible_hit */
+};
+
+static bool find_boundary_token_offset(
+    const std::vector<KeyBoundary>& boundaries, size_t key_byte_len, uint32_t& out_tok_off)
+{
+    for (const KeyBoundary& b : boundaries) {
+        if ((size_t)b.key_byte_offset == key_byte_len) {
+            out_tok_off = b.token_offset;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Unified reuse probe used identically for BOTH slot affinity routing AND cache lookup!
+ * Preserves exact prompt semantics & per-segment allow_special anti-injection rules. */
+static ReuseProbeResult probe_reuse_candidate(
+    const RequestSpec& req,
+    const std::vector<int32_t>& cand_tokens,
+    const std::string& cand_rendered,
+    const std::string& cand_visible,
+    bool compute_suffix_tokens)
+{
+    ReuseProbeResult best{};
+    const uint32_t L = (uint32_t)cand_tokens.size();
+    if (L == 0u) return best;
+
+    /* 1. Exact token-ID prefix match (requires L < prompt_tokens.size() so >= 1 token runs) */
+    if (L < req.prompt_tokens.size() &&
+        memcmp(cand_tokens.data(), req.prompt_tokens.data(), (size_t)L * sizeof(int32_t)) == 0) {
+        best.cached_tokens  = L;
+        best.is_visible_hit = false;
+        best.is_byte_hit    = false;
+        return best;
+    }
+
+    /* 2. Rendered-byte prefix match (chat prompts ONLY):
+     *    Requires an exact recorded protocol boundary in canonical P/D-framed rendered_bytes
+     *    and slices req.prompt_tokens directly (zero re-tokenization, preserves per-segment
+     *    allow_special=false!). Raw completions use exact token-ID prefix matching (step 1)
+     *    so BPE boundary merges (e.g. "hell"+"o" vs "hello") can never change prompt semantics. */
+    if (!cand_rendered.empty() && !req.rendered_bytes.empty() && !req.rendered_boundaries.empty() &&
+        cand_rendered.size() < req.rendered_bytes.size() &&
+        req.rendered_bytes.compare(0, cand_rendered.size(), cand_rendered) == 0) {
+        uint32_t tok_off = 0u;
+        if (find_boundary_token_offset(req.rendered_boundaries, cand_rendered.size(), tok_off) &&
+            tok_off < req.prompt_tokens.size()) {
+            best.cached_tokens  = L;
+            best.is_byte_hit    = true;
+            best.is_visible_hit = false;
+            if (compute_suffix_tokens) {
+                best.suffix_tokens.assign(req.prompt_tokens.begin() + (ptrdiff_t)tok_off,
+                                          req.prompt_tokens.end());
+            }
+            return best;
+        }
+    }
+
+    /* 3. Visible-transcript prefix match (<think>-stripped continuations):
+     *    Requires canonical P/D-framed visible_bytes matching up to an explicit recorded
+     *    protocol boundary (e.g., strictly before <|im_end|> of a completed assistant turn
+     *    whose historical reasoning was omitted). Slices exact suffix tokens from
+     *    req.prompt_tokens so user-data allow_special=false is NEVER bypassed! */
+    if (!cand_visible.empty() && !req.visible_bytes.empty() && !req.visible_boundaries.empty() &&
+        cand_visible.size() < req.visible_bytes.size() &&
+        req.visible_bytes.compare(0, cand_visible.size(), cand_visible) == 0) {
+        uint32_t tok_off = 0u;
+        if (find_boundary_token_offset(req.visible_boundaries, cand_visible.size(), tok_off) &&
+            tok_off < req.prompt_tokens.size()) {
+            best.cached_tokens  = L;
+            best.is_byte_hit    = true;
+            best.is_visible_hit = true;
+            if (compute_suffix_tokens) {
+                best.suffix_tokens.assign(req.prompt_tokens.begin() + (ptrdiff_t)tok_off,
+                                          req.prompt_tokens.end());
+            }
+            return best;
+        }
+    }
+
+    return best;
+}
+
+struct ActiveRequest {
+    uint64_t                       id = 0ull;
+    RequestSpec                    spec;
+    std::shared_ptr<RequestHandle> handle;
+
+    /* Resolved effective token sequence (may differ from spec.prompt_tokens on byte/visible suffix hit) */
+    std::vector<int32_t>           effective_tokens;
+    uint32_t                       prefill_offset    = 0u;
+    uint32_t                       cached_tokens     = 0u;
+    bool                           visible_hit       = false;
+    uint32_t                       next_ckpt_idx     = 0u;
+    uint32_t                       next_periodic_pos = 0u;
+
+    int32_t                        cur_token         = 0;
+    uint32_t                       generated_count   = 0u;
+    std::vector<int32_t>           generated_tokens;
+    Qwen4SamplingParams            sampling{};
+};
+
+struct Slot {
+    uint32_t              slot_id = 0u;
+    SlotState             state   = SlotState::FREE;
+    std::unique_ptr<ActiveRequest> req;
+
+    /* Live resident state in this physical slot (valid in PREFILLING, DECODING, and warm IDLE!) */
+    uint32_t              pos = 0u;
+    std::vector<int32_t>  pages;          /* Physical KV pages currently mapped to this slot */
+    std::vector<int32_t>  live_tokens;    /* Exact tokens evaluated into this slot [0..pos-1] */
+    std::string           live_rendered;  /* Exact rendered UTF-8 bytes up to pos (if available) */
+    std::string           live_visible;   /* Visible transcript UTF-8 bytes up to pos (if available) */
+    double                last_active_ts = 0.0;
+
+    /* Speculative drafter state validity (slot 0 only) & persistent page-table commit state */
+    bool                  mtp_valid        = false;
+    bool                  df_valid         = false;
+    bool                  page_table_dirty = false;
+};
+
+} /* anonymous namespace */
+
+struct SparklesScheduler::Impl {
+    Qwen4Engine*    eng = nullptr;
+    SchedulerConfig cfg{};
+    uint32_t        max_batch = 1u;
+    uint32_t        max_ctx   = 4096u;
+    bool            paged_kv  = false;
+
+    KvPagePool      page_pool;
+    RadixNode       radix_root;
+    std::vector<std::shared_ptr<CheckpointEntry>> checkpoints;
+    std::vector<Qwen4HybridSnapshot*> free_snapshots;
+    uint64_t        lru_tick = 1ull;
+    uint64_t        next_ckpt_id = 1ull;
+
+    std::vector<Slot> slots;
+    uint32_t          rr_prefill_cursor = 0u;
+
+    /* Thread-safe submission queue & worker thread */
+    std::mutex              q_mu;
+    std::condition_variable q_cv;
+    std::deque<std::unique_ptr<ActiveRequest>> waiting;
+    uint64_t                next_req_id = 1ull;
+    bool                    accepting   = true;
+    std::atomic<bool>       running{false};
+    std::atomic<bool>       stop_flag{false};
+    std::thread             worker;
+
+    /* Stats */
+    std::mutex     stats_mu;
+    SchedulerStats stats{};
+
+    Impl(Qwen4Engine* e, const SchedulerConfig& c)
+        : eng(e), cfg(c)
+    {
+        max_batch = qwen4_engine_max_batch(eng);
+        max_ctx   = qwen4_engine_max_ctx(eng);
+        paged_kv  = qwen4_engine_is_paged_kv(eng);
+        slots.resize(max_batch);
+        for (uint32_t s = 0u; s < max_batch; ++s) {
+            slots[s].slot_id = s;
+            slots[s].state   = SlotState::FREE;
+        }
+        if (paged_kv) {
+            page_pool.init(qwen4_engine_kv_pool_pages(eng));
+            for (uint32_t i = 0u; i < cfg.max_prefix_checkpoints; ++i) {
+                Qwen4HybridSnapshot* snap = qwen4_engine_alloc_snapshot(eng);
+                if (!snap) break;
+                free_snapshots.push_back(snap);
+            }
+        }
+        update_stats_snapshot();
+    }
+
+    ~Impl() {
+        clear_all_caches_unlocked();
+        for (Qwen4HybridSnapshot* snap : free_snapshots) {
+            qwen4_engine_free_snapshot(snap);
+        }
+        free_snapshots.clear();
+    }
+
+    void push_event(const std::shared_ptr<RequestHandle>& h, TokenEvent ev) {
+        {
+            std::lock_guard<std::mutex> lk(h->mu);
+            if (ev.finished) {
+                h->done.store(true, std::memory_order_release);
+            }
+            h->events.push_back(std::move(ev));
+        }
+        h->cv.notify_one();
+    }
+
+    /* Release all physical KV pages held by a slot and mark it FREE */
+    void clear_slot(Slot& sl) {
+        if (paged_kv) {
+            for (int32_t p : sl.pages) page_pool.release(p);
+        }
+        sl.pages.clear();
+        sl.live_tokens.clear();
+        sl.live_rendered.clear();
+        sl.live_visible.clear();
+        sl.pos              = 0u;
+        sl.mtp_valid        = false;
+        sl.df_valid         = false;
+        sl.page_table_dirty = false;
+        sl.req.reset();
+        sl.state     = SlotState::FREE;
+    }
+
+    /* Prune evicted checkpoint from the Radix Tree in O(depth) and delete all empty dead branches */
+    bool prune_radix_path(RadixNode* node, const std::vector<int32_t>& toks,
+                          uint32_t pg, uint32_t full_pages, uint64_t ckpt_id, bool is_root) {
+        if (!node) return true;
+        if (pg == full_pages) {
+            if (node->checkpoint_id == ckpt_id) node->checkpoint_id = 0ull;
+        } else {
+            PageKey key{};
+            memcpy(key.tok.data(), toks.data() + (size_t)pg * PAGE_TOKENS, PAGE_TOKENS * sizeof(int32_t));
+            auto it = node->children.find(key);
+            if (it != node->children.end()) {
+                if (prune_radix_path(it->second.get(), toks, pg + 1u, full_pages, ckpt_id, false)) {
+                    node->children.erase(it);
+                }
+            }
+        }
+        return !is_root && (node->checkpoint_id == 0ull) && node->children.empty();
+    }
+
+    /* Evict the single least-recently-used checkpoint (skipping exclude_ckpt_id if pinned!) */
+    bool evict_one_checkpoint(uint64_t exclude_ckpt_id = 0ull) {
+        if (checkpoints.empty()) return false;
+        size_t best_i = checkpoints.size();
+        for (size_t i = 0; i < checkpoints.size(); ++i) {
+            if (exclude_ckpt_id != 0ull && checkpoints[i]->id == exclude_ckpt_id) continue;
+            if (best_i == checkpoints.size() ||
+                checkpoints[i]->last_used_tick < checkpoints[best_i]->last_used_tick) {
+                best_i = i;
+            }
+        }
+        if (best_i == checkpoints.size()) return false;
+
+        std::shared_ptr<CheckpointEntry> entry = std::move(checkpoints[best_i]);
+        checkpoints.erase(checkpoints.begin() + (ptrdiff_t)best_i);
+        if ((entry->token_len % PAGE_TOKENS) == 0u && entry->token_len > 0u) {
+            prune_radix_path(&radix_root, entry->tokens, 0u, entry->token_len / PAGE_TOKENS, entry->id, true);
+        }
+        for (int32_t p : entry->pages) page_pool.release(p);
+        if (entry->snap) {
+            free_snapshots.push_back(entry->snap);
+            entry->snap = nullptr;
+        }
+        return true;
+    }
+
+    /* Evict one IDLE warm slot (stale > 1 hr oldest first, else shortest live prefix) */
+    bool evict_one_idle_slot(int32_t exclude_slot = -1) {
+        const double now = mono_sec();
+        int32_t stale_victim = -1;
+        double  oldest_stale_ts = std::numeric_limits<double>::max();
+        int32_t fresh_victim = -1;
+        uint32_t shortest_pos = std::numeric_limits<uint32_t>::max();
+
+        for (uint32_t s = 0u; s < max_batch; ++s) {
+            if ((int32_t)s == exclude_slot) continue;
+            const Slot& sl = slots[s];
+            if (sl.state != SlotState::IDLE) continue;
+            const double age = now - sl.last_active_ts;
+            if (age > cfg.stale_idle_sec) {
+                if (sl.last_active_ts < oldest_stale_ts) {
+                    oldest_stale_ts = sl.last_active_ts;
+                    stale_victim = (int32_t)s;
+                }
+            } else {
+                if (sl.pos < shortest_pos) {
+                    shortest_pos = sl.pos;
+                    fresh_victim = (int32_t)s;
+                }
+            }
+        }
+        const int32_t victim = (stale_victim >= 0) ? stale_victim : fresh_victim;
+        if (victim < 0) return false;
+        clear_slot(slots[(size_t)victim]);
+        return true;
+    }
+
+    /* Evict least-recently-used pages from prefix cache first, then idle slots */
+    bool evict_for_kv_page(int32_t exclude_slot) {
+        if (evict_one_checkpoint()) return true;
+        if (evict_one_idle_slot(exclude_slot)) return true;
+        return false;
+    }
+
+    /* Reserve writable KV pages covering [0 .. needed_tokens - 1] WITHOUT uploading page tables yet.
+     * Tracks persistent sl.page_table_dirty so a failed upload never loses dirtiness on fallback! */
+    bool reserve_slot_pages(Slot& sl, uint32_t needed_tokens) {
+        if (!paged_kv) return true;
+        const uint32_t need_pages = (needed_tokens + PAGE_TOKENS - 1u) / PAGE_TOKENS;
+        if (need_pages > qwen4_engine_max_pages_per_seq(eng)) return false;
+
+        auto evict_cb = [&]() -> bool { return evict_for_kv_page((int32_t)sl.slot_id); };
+
+        /* Copy-on-write partial tail page if shared with a cached checkpoint before writing into it! */
+        if ((sl.pos & (PAGE_TOKENS - 1u)) != 0u && !sl.pages.empty()) {
+            const uint32_t tail_idx = sl.pos / PAGE_TOKENS;
+            if (tail_idx < sl.pages.size() && page_pool.refs(sl.pages[tail_idx]) > 1u) {
+                const int32_t old_p = sl.pages[tail_idx];
+                /* Evict until either a free page exists OR old_p becomes exclusively owned (refs == 1) */
+                while (page_pool.refs(old_p) > 1u && page_pool.used_pages >= page_pool.total_pages) {
+                    if (!evict_cb()) break;
+                }
+                if (page_pool.refs(old_p) > 1u) {
+                    int32_t new_p = page_pool.alloc_one(evict_cb);
+                    if (new_p < 0) return false;
+                    if (!qwen4_engine_copy_kv_page(eng, new_p, old_p)) {
+                        qwen4_engine_sync_stream(eng);
+                        page_pool.release(new_p);
+                        return false;
+                    }
+                    page_pool.release(old_p);
+                    sl.pages[tail_idx]  = new_p;
+                    sl.page_table_dirty = true;
+                }
+            }
+        }
+
+        while (sl.pages.size() < need_pages) {
+            int32_t p = page_pool.alloc_one(evict_cb);
+            if (p < 0) return false;
+            sl.pages.push_back(p);
+            sl.page_table_dirty = true;
+        }
+        return true;
+    }
+
+    /* Upload dirty page table to GPU; clears page_table_dirty ONLY upon success. */
+    bool upload_slot_pages(Slot& sl) {
+        if (!paged_kv || !sl.page_table_dirty) return true;
+        if (!qwen4_engine_set_session_pages(eng, sl.slot_id, sl.pages.data(), (uint32_t)sl.pages.size())) {
+            qwen4_engine_sync_stream(eng);
+            return false;
+        }
+        sl.page_table_dirty = false;
+        return true;
+    }
+
+    /* Reserve AND upload slot page table to GPU (used on single-slot prefill / spec path) */
+    bool ensure_slot_pages(Slot& sl, uint32_t needed_tokens) {
+        if (!paged_kv) return true;
+        if (!reserve_slot_pages(sl, needed_tokens)) return false;
+        return upload_slot_pages(sl);
+    }
+
+    /* Insert a Hybrid Checkpoint for slot's current exact state [0..sl.pos-1] */
+    void save_prefix_checkpoint(const Slot& sl,
+                                const std::string& rendered_bytes,
+                                const std::string& visible_bytes,
+                                uint64_t exclude_ckpt_id = 0ull)
+    {
+        if (!paged_kv || cfg.max_prefix_checkpoints == 0u || sl.pos == 0u) return;
+        if (sl.live_tokens.size() != sl.pos) return;
+
+        /* Deduplicate if exact same token sequence is already cached */
+        for (auto& cp : checkpoints) {
+            if (cp->token_len == sl.pos &&
+                memcmp(cp->tokens.data(), sl.live_tokens.data(), (size_t)sl.pos * sizeof(int32_t)) == 0) {
+                cp->last_used_tick = ++lru_tick;
+                if (!rendered_bytes.empty() && cp->rendered_bytes.empty()) cp->rendered_bytes = rendered_bytes;
+                if (!visible_bytes.empty()  && cp->visible_bytes.empty())  cp->visible_bytes  = visible_bytes;
+                return;
+            }
+        }
+
+        /* Acquire a Hybrid Snapshot slot (evicting LRU checkpoint if pool full, never evicting exclude_ckpt_id!) */
+        if (free_snapshots.empty()) {
+            if (!evict_one_checkpoint(exclude_ckpt_id)) return;
+            if (free_snapshots.empty()) return;
+        }
+        Qwen4HybridSnapshot* snap = free_snapshots.back();
+        free_snapshots.pop_back();
+
+        if (!qwen4_engine_save_snapshot(eng, sl.slot_id, snap)) {
+            free_snapshots.push_back(snap);
+            return;
+        }
+        qwen4_engine_sync_stream(eng);
+
+        const uint32_t n_pages = (sl.pos + PAGE_TOKENS - 1u) / PAGE_TOKENS;
+        auto entry = std::make_shared<CheckpointEntry>();
+        entry->id             = next_ckpt_id++;
+        entry->snap           = snap;
+        entry->token_len      = sl.pos;
+        entry->tokens         = sl.live_tokens;
+        entry->pages.assign(sl.pages.begin(), sl.pages.begin() + (ptrdiff_t)std::min<size_t>(n_pages, sl.pages.size()));
+        for (int32_t p : entry->pages) page_pool.retain(p);
+        entry->rendered_bytes = rendered_bytes;
+        entry->visible_bytes  = visible_bytes;
+        entry->last_used_tick = ++lru_tick;
+
+        /* Also index full 16-token pages in the exact Radix Tree for fast lookup */
+        if ((sl.pos % PAGE_TOKENS) == 0u) {
+            RadixNode* cur = &radix_root;
+            const uint32_t full_pages = sl.pos / PAGE_TOKENS;
+            for (uint32_t pg = 0u; pg < full_pages; ++pg) {
+                PageKey key{};
+                memcpy(key.tok.data(), sl.live_tokens.data() + (size_t)pg * PAGE_TOKENS, PAGE_TOKENS * sizeof(int32_t));
+                auto it = cur->children.find(key);
+                if (it == cur->children.end()) {
+                    auto node = std::make_unique<RadixNode>();
+                    node->page_id = entry->pages[pg];
+                    node->last_used_tick = entry->last_used_tick;
+                    it = cur->children.emplace(key, std::move(node)).first;
+                } else {
+                    it->second->last_used_tick = entry->last_used_tick;
+                }
+                cur = it->second.get();
+            }
+            cur->checkpoint_id = entry->id;
+        }
+
+        checkpoints.push_back(std::move(entry));
+    }
+
+    /* Probe HybridPrefixCache for the best matching checkpoint for req */
+    std::shared_ptr<CheckpointEntry> find_best_checkpoint(const RequestSpec& req, ReuseProbeResult& out_res) {
+        out_res = ReuseProbeResult{};
+        if (!paged_kv || checkpoints.empty()) return nullptr;
+
+        std::shared_ptr<CheckpointEntry> best_cp;
+        ReuseProbeResult best_probe{};
+
+        /* Fast exact Radix Tree walk first to locate the deepest exact page-aligned checkpoint */
+        uint64_t radix_best_id = 0ull;
+        if (req.prompt_tokens.size() > PAGE_TOKENS) {
+            RadixNode* cur = &radix_root;
+            const uint32_t max_full = (uint32_t)((req.prompt_tokens.size() - 1u) / PAGE_TOKENS);
+            for (uint32_t pg = 0u; pg < max_full; ++pg) {
+                PageKey key{};
+                memcpy(key.tok.data(), req.prompt_tokens.data() + (size_t)pg * PAGE_TOKENS, PAGE_TOKENS * sizeof(int32_t));
+                auto it = cur->children.find(key);
+                if (it == cur->children.end()) break;
+                cur = it->second.get();
+                if (cur->checkpoint_id != 0ull) radix_best_id = cur->checkpoint_id;
+            }
+        }
+        if (radix_best_id != 0ull) {
+            for (auto& cp : checkpoints) {
+                if (cp->id == radix_best_id && cp->token_len < req.prompt_tokens.size()) {
+                    best_cp = cp;
+                    best_probe.cached_tokens  = cp->token_len;
+                    best_probe.is_byte_hit    = false;
+                    best_probe.is_visible_hit = false;
+                    break;
+                }
+            }
+        }
+
+        /* Also scan bounded checkpoint pool for exact non-16-aligned turn anchors,
+         * rendered-byte prefix matches, and visible-transcript (<think>-stripped) matches! */
+        for (auto& cp : checkpoints) {
+            if (cp->token_len <= best_probe.cached_tokens && !best_probe.is_visible_hit) {
+                continue;
+            }
+            ReuseProbeResult r = probe_reuse_candidate(req, cp->tokens, cp->rendered_bytes, cp->visible_bytes, false);
+            if (r.cached_tokens == 0u) continue;
+            const bool strictly_better =
+                (r.cached_tokens > best_probe.cached_tokens) ||
+                (r.cached_tokens == best_probe.cached_tokens && !r.is_visible_hit && best_probe.is_visible_hit);
+            if (strictly_better) {
+                best_cp    = cp;
+                best_probe = r;
+            }
+        }
+
+        if (!best_cp) return nullptr;
+
+        /* Re-run probe with suffix extraction if it was a byte/visible hit */
+        if (best_probe.is_byte_hit || best_probe.is_visible_hit) {
+            out_res = probe_reuse_candidate(req, best_cp->tokens, best_cp->rendered_bytes, best_cp->visible_bytes, true);
+            if (out_res.cached_tokens == 0u) return nullptr;
+        } else {
+            out_res = best_probe;
+        }
+        best_cp->last_used_tick = ++lru_tick;
+        return best_cp;
+    }
+
+    /* Unified 3-tier Reuse- & Staleness-Aware Slot Affinity Routing */
+    int32_t select_slot_for_request(const RequestSpec& req, ReuseProbeResult& out_slot_hit) {
+        out_slot_hit = ReuseProbeResult{};
+        const double now = mono_sec();
+
+        /* Tier 1 (score > 0): IDLE slot with longest live reusable prefix (0 ms restore!) */
+        int32_t best_hit_slot = -1;
+        ReuseProbeResult best_hit{};
+        for (uint32_t s = 0u; s < max_batch; ++s) {
+            const Slot& sl = slots[s];
+            if (sl.state != SlotState::IDLE || sl.pos == 0u) continue;
+            ReuseProbeResult r = probe_reuse_candidate(req, sl.live_tokens, sl.live_rendered, sl.live_visible, false);
+            if (r.cached_tokens == 0u) continue;
+            const bool better =
+                (r.cached_tokens > best_hit.cached_tokens) ||
+                (r.cached_tokens == best_hit.cached_tokens && !r.is_visible_hit && best_hit.is_visible_hit);
+            if (better) {
+                best_hit_slot = (int32_t)s;
+                best_hit = r;
+            }
+        }
+        if (best_hit_slot >= 0) {
+            const Slot& sl = slots[(size_t)best_hit_slot];
+            if (best_hit.is_byte_hit || best_hit.is_visible_hit) {
+                out_slot_hit = probe_reuse_candidate(req, sl.live_tokens, sl.live_rendered, sl.live_visible, true);
+                if (out_slot_hit.cached_tokens > 0u) return best_hit_slot;
+            } else {
+                out_slot_hit = best_hit;
+                return best_hit_slot;
+            }
+        }
+
+        /* Tier 2 (score == 0): FREE slot (lowest index first -> slot 0 speculative affinity!) */
+        for (uint32_t s = 0u; s < max_batch; ++s) {
+            if (slots[s].state == SlotState::FREE) {
+                return (int32_t)s;
+            }
+        }
+
+        /* Tier 3 (score < 0): Evict stale IDLE (> 1 hr, oldest first), else shortest live prefix */
+        int32_t stale_victim = -1;
+        double  oldest_stale_ts = std::numeric_limits<double>::max();
+        int32_t fresh_victim = -1;
+        uint32_t shortest_pos = std::numeric_limits<uint32_t>::max();
+        for (uint32_t s = 0u; s < max_batch; ++s) {
+            const Slot& sl = slots[s];
+            if (sl.state != SlotState::IDLE) continue;
+            const double age = now - sl.last_active_ts;
+            if (age > cfg.stale_idle_sec) {
+                if (sl.last_active_ts < oldest_stale_ts) {
+                    oldest_stale_ts = sl.last_active_ts;
+                    stale_victim = (int32_t)s;
+                }
+            } else if (sl.pos < shortest_pos) {
+                shortest_pos = sl.pos;
+                fresh_victim = (int32_t)s;
+            }
+        }
+        return (stale_victim >= 0) ? stale_victim : fresh_victim;
+    }
+
+    void admit_waiting_requests() {
+        while (true) {
+            std::unique_ptr<ActiveRequest> ar;
+            ReuseProbeResult probe{};
+            int32_t slot_idx = -1;
+            {
+                std::unique_lock<std::mutex> lk(q_mu);
+                if (waiting.empty()) break;
+                /* Drop cancelled requests before occupying a slot */
+                if (waiting.front()->handle->cancelled.load(std::memory_order_acquire)) {
+                    auto canc = std::move(waiting.front());
+                    waiting.pop_front();
+                    lk.unlock();
+                    TokenEvent ev{};
+                    ev.finished = true;
+                    ev.finish_reason = "cancelled";
+                    push_event(canc->handle, std::move(ev));
+                    continue;
+                }
+                slot_idx = select_slot_for_request(waiting.front()->spec, probe);
+                if (slot_idx < 0) break; /* All slots actively busy */
+
+                ar = std::move(waiting.front());
+                waiting.pop_front();
+            }
+            admit_into_slot(slots[(size_t)slot_idx], std::move(ar), probe);
+        }
+    }
+
+    void admit_into_slot(Slot& sl, std::unique_ptr<ActiveRequest> ar, const ReuseProbeResult& slot_hit) {
+        const RequestSpec& sp = ar->spec;
+        if (sp.prompt_tokens.empty()) {
+            TokenEvent ev{};
+            ev.finished = true;
+            ev.error = true;
+            ev.finish_reason = "error";
+            push_event(ar->handle, std::move(ev));
+            return;
+        }
+
+        /* Check if HybridPrefixCache has an even longer hit than the slot_hit */
+        ReuseProbeResult cp_hit{};
+        std::shared_ptr<CheckpointEntry> best_cp = find_best_checkpoint(sp, cp_hit);
+
+        const bool use_slot_live =
+            (sl.state == SlotState::IDLE) &&
+            (slot_hit.cached_tokens > 0u) &&
+            (slot_hit.cached_tokens >= cp_hit.cached_tokens);
+
+        if (use_slot_live) {
+            /* Zero-copy, zero-restore in-slot live hit! */
+            ar->cached_tokens = slot_hit.cached_tokens;
+            ar->visible_hit   = slot_hit.is_visible_hit;
+            if (slot_hit.is_byte_hit || slot_hit.is_visible_hit) {
+                ar->effective_tokens = sl.live_tokens;
+                ar->effective_tokens.insert(ar->effective_tokens.end(),
+                                            slot_hit.suffix_tokens.begin(), slot_hit.suffix_tokens.end());
+            } else {
+                ar->effective_tokens = sp.prompt_tokens;
+            }
+            ar->prefill_offset = slot_hit.cached_tokens;
+            /* Live slot state already resides at sl.pos == cached_tokens! */
+            sl.mtp_valid = false;
+            sl.df_valid  = false;
+            {
+                std::lock_guard<std::mutex> lk(stats_mu);
+                stats.slot_affinity_hits += 1u;
+                stats.prefix_cache_hits  += 1u;
+                if (ar->visible_hit) stats.visible_cache_hits += 1u;
+                stats.total_cached_tokens += ar->cached_tokens;
+            }
+        } else {
+            /* Archive departing IDLE slot into prefix cache before clearing it.
+             * Pin best_cp->id so archiving can NEVER evict the checkpoint we are about to restore! */
+            const uint64_t pinned_cp_id = best_cp ? best_cp->id : 0ull;
+            if (sl.state == SlotState::IDLE && sl.pos >= PAGE_TOKENS) {
+                save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible, pinned_cp_id);
+            }
+            clear_slot(sl);
+
+            if (best_cp != nullptr && best_cp->snap != nullptr && cp_hit.cached_tokens > 0u) {
+                /* Restore Hybrid Checkpoint (shared KV pages + GDN/PLE snapshot) into sl! */
+                ar->cached_tokens = cp_hit.cached_tokens;
+                ar->visible_hit   = cp_hit.is_visible_hit;
+                if (cp_hit.is_byte_hit || cp_hit.is_visible_hit) {
+                    ar->effective_tokens = best_cp->tokens;
+                    ar->effective_tokens.insert(ar->effective_tokens.end(),
+                                                cp_hit.suffix_tokens.begin(), cp_hit.suffix_tokens.end());
+                } else {
+                    ar->effective_tokens = sp.prompt_tokens;
+                }
+                ar->prefill_offset = cp_hit.cached_tokens;
+
+                sl.pages = best_cp->pages;
+                for (int32_t p : sl.pages) page_pool.retain(p);
+                sl.live_tokens   = best_cp->tokens;
+                sl.live_rendered = best_cp->rendered_bytes;
+                sl.live_visible  = best_cp->visible_bytes;
+                sl.pos           = best_cp->token_len;
+
+                bool ok = qwen4_engine_set_session_pages(eng, sl.slot_id, sl.pages.data(), (uint32_t)sl.pages.size()) &&
+                          qwen4_engine_restore_snapshot(eng, sl.slot_id, best_cp->snap, best_cp->token_len);
+                qwen4_engine_sync_stream(eng);
+                if (!ok) {
+                    /* Fallback to cold prefill on error */
+                    clear_slot(sl);
+                    qwen4_engine_reset_session(eng, sl.slot_id);
+                    ar->effective_tokens = sp.prompt_tokens;
+                    ar->cached_tokens    = 0u;
+                    ar->prefill_offset   = 0u;
+                    ar->visible_hit      = false;
+                } else {
+                    std::lock_guard<std::mutex> lk(stats_mu);
+                    stats.prefix_cache_hits   += 1u;
+                    if (ar->visible_hit) stats.visible_cache_hits += 1u;
+                    stats.total_cached_tokens += ar->cached_tokens;
+                }
+            } else {
+                /* Cold prefill */
+                qwen4_engine_reset_session(eng, sl.slot_id);
+                ar->effective_tokens = sp.prompt_tokens;
+                ar->cached_tokens    = 0u;
+                ar->prefill_offset   = 0u;
+                ar->visible_hit      = false;
+                if (sl.slot_id == 0u) {
+                    sl.mtp_valid = qwen4_engine_has_mtp(eng);
+                    sl.df_valid  = qwen4_engine_has_dflash2(eng);
+                    if (qwen4_engine_has_suffix_spec(eng)) qwen4_engine_suffix_reset(eng);
+                }
+            }
+        }
+
+        /* Enforce max_ctx guard */
+        if (ar->effective_tokens.size() >= max_ctx) {
+            clear_slot(sl);
+            TokenEvent ev{};
+            ev.finished = true;
+            ev.error = true;
+            ev.finish_reason = "error";
+            push_event(ar->handle, std::move(ev));
+            return;
+        }
+
+        ar->sampling = sp.sampling;
+        ar->handle->prompt_tokens = (uint32_t)ar->effective_tokens.size();
+        ar->handle->cached_tokens = ar->cached_tokens;
+        ar->handle->visible_hit   = ar->visible_hit;
+
+        /* Advance turn_checkpoints cursor past already-cached prefix */
+        ar->next_ckpt_idx = 0u;
+        while (ar->next_ckpt_idx < sp.turn_checkpoints.size() &&
+               sp.turn_checkpoints[ar->next_ckpt_idx] <= ar->prefill_offset) {
+            ++ar->next_ckpt_idx;
+        }
+        ar->next_periodic_pos = (cfg.periodic_checkpoint_stride > 0u)
+            ? ((ar->prefill_offset / cfg.periodic_checkpoint_stride) + 1u) * cfg.periodic_checkpoint_stride
+            : 0u;
+
+        sl.req            = std::move(ar);
+        sl.state          = SlotState::PREFILLING;
+        sl.last_active_ts = mono_sec();
+
+        {
+            std::lock_guard<std::mutex> lk(stats_mu);
+            stats.total_requests += 1u;
+        }
+    }
+
+    void finish_slot_request(Slot& sl, const char* finish_reason, bool keep_warm_idle) {
+        if (!sl.req) {
+            clear_slot(sl);
+            return;
+        }
+        ActiveRequest& ar = *sl.req;
+        const bool stopped_on_eos = (strcmp(finish_reason, "stop") == 0);
+
+        /* Update slot's rendered/visible transcript keys for future turn N+1 reuse!
+         * Always recompute fresh so stale keys from earlier turns are never retained. */
+        sl.live_rendered.clear();
+        sl.live_visible.clear();
+        if (keep_warm_idle && sl.pos > 0u) {
+            if (ar.spec.build_visible_completion) {
+                /* Pass only tokens actually evaluated into sl.live_tokens:
+                 * - stopped_on_eos: trailing EOS was NOT evaluated (callback stops at EOS).
+                 * - !stopped_on_eos: last generated token was NOT evaluated yet. */
+                std::vector<int32_t> eval_gen;
+                if (stopped_on_eos) {
+                    eval_gen = ar.generated_tokens;
+                } else if (ar.generated_tokens.size() > 1u) {
+                    eval_gen.assign(ar.generated_tokens.begin(), ar.generated_tokens.end() - 1);
+                }
+                std::string vis_comp = ar.spec.build_visible_completion(eval_gen, stopped_on_eos);
+                if (!vis_comp.empty()) {
+                    sl.live_visible = std::move(vis_comp);
+                }
+            }
+            if (!ar.visible_hit && !ar.spec.rendered_bytes.empty() && sl.pos == ar.effective_tokens.size()) {
+                sl.live_rendered = ar.spec.rendered_bytes;
+            }
+        }
+
+        TokenEvent done_ev{};
+        done_ev.finished           = true;
+        done_ev.error              = (strcmp(finish_reason, "error") == 0);
+        done_ev.finish_reason      = finish_reason;
+        if (done_ev.error) done_ev.error_message = "Inference execution or KV allocation failed";
+        done_ev.prompt_tokens      = (uint32_t)ar.effective_tokens.size();
+        done_ev.cached_tokens      = ar.cached_tokens;
+        done_ev.completion_tokens  = ar.generated_count;
+        done_ev.visible_prefix_hit = ar.visible_hit;
+        ar.handle->completion_tokens = ar.generated_count;
+        push_event(ar.handle, std::move(done_ev));
+
+        sl.req.reset();
+        sl.last_active_ts = mono_sec();
+        if (keep_warm_idle && sl.pos > 0u) {
+            sl.state = SlotState::IDLE;
+            /* Archive completed turn checkpoint when paged KV prefix cache is active */
+            if (paged_kv && cfg.max_prefix_checkpoints > 0u && sl.pos >= PAGE_TOKENS) {
+                save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible);
+            }
+        } else {
+            clear_slot(sl);
+        }
+    }
+
+    /* Run ONE chunked prefill slice for slot sl (with adaptive solo vs mixed quantum) */
+    bool run_prefill_slice(Slot& sl, uint32_t active_decodes) {
+        if (!sl.req || sl.state != SlotState::PREFILLING) return false;
+        ActiveRequest& ar = *sl.req;
+
+        if (ar.handle->cancelled.load(std::memory_order_acquire)) {
+            finish_slot_request(sl, "cancelled", false);
+            return true;
+        }
+
+        const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
+        const uint32_t remaining = total_len - ar.prefill_offset;
+        if (remaining == 0u) {
+            finish_slot_request(sl, "error", false);
+            return true;
+        }
+
+        /* Two-speed adaptive prefill quantum:
+         * - solo (active_decodes == 0): full-throughput TC prefill chunk (>= 1024..2048 tok)
+         * - mixed (active_decodes > 0): small quantum (128..512 tok) so active decodes never stall */
+        const uint32_t quantum = (active_decodes == 0u)
+                                 ? std::max(cfg.solo_prefill_quantum, 1024u)
+                                 : std::max(cfg.mixed_prefill_quantum, 16u);
+        uint32_t chunk = std::min(remaining, quantum);
+
+        /* Snap chunk boundary cleanly to turn-anchor checkpoints & pre-tail 16-aligned checkpoint */
+        uint32_t save_ckpt_type = 0u; /* 0 = none, 1 = turn anchor, 2 = periodic/pre-tail */
+        uint32_t ckpt_idx_hit   = 0u;
+
+        if (paged_kv && cfg.max_prefix_checkpoints > 0u && !ar.visible_hit) {
+            /* 1. Turn-boundary anchor (<|im_start|>user / assistant) */
+            if (ar.next_ckpt_idx < ar.spec.turn_checkpoints.size()) {
+                const uint32_t anchor = ar.spec.turn_checkpoints[ar.next_ckpt_idx];
+                if (anchor > ar.prefill_offset && anchor < total_len && anchor <= ar.prefill_offset + chunk) {
+                    chunk = anchor - ar.prefill_offset;
+                    save_ckpt_type = 1u;
+                    ckpt_idx_hit = ar.next_ckpt_idx;
+                }
+            }
+            /* 2. Periodic long-prompt checkpoint */
+            if (save_ckpt_type == 0u && ar.next_periodic_pos > ar.prefill_offset &&
+                ar.next_periodic_pos < total_len && ar.next_periodic_pos <= ar.prefill_offset + chunk) {
+                chunk = ar.next_periodic_pos - ar.prefill_offset;
+                save_ckpt_type = 2u;
+            }
+            /* 3. Pre-tail 16-aligned checkpoint ONLY for prompts without chat turn anchors
+             * (e.g., raw /v1/completions) and only when both sides stay >= 48 tokens (Tensor-Core path). */
+            if (save_ckpt_type == 0u && ar.spec.turn_checkpoints.empty() && total_len >= 128u) {
+                const uint32_t pre_tail = ((total_len - 48u) / PAGE_TOKENS) * PAGE_TOKENS;
+                if (pre_tail >= ar.prefill_offset + 48u && pre_tail < total_len &&
+                    pre_tail <= ar.prefill_offset + chunk) {
+                    chunk = pre_tail - ar.prefill_offset;
+                    save_ckpt_type = 2u;
+                }
+            }
+        }
+
+        const bool is_last = (ar.prefill_offset + chunk == total_len);
+        const bool compute_first = is_last && (ar.spec.max_tokens > 0u);
+
+        if (!ensure_slot_pages(sl, sl.pos + chunk)) {
+            finish_slot_request(sl, "error", false);
+            return true;
+        }
+
+        const bool init_spec = (sl.slot_id == 0u) && (sl.mtp_valid || sl.df_valid) &&
+                               (ar.sampling.temperature <= 0.0f || ar.sampling.top_k == 1u);
+        int32_t first_tok = 0;
+        Qwen4SamplingParams sp_step = ar.sampling;
+        if (compute_first) ar.sampling.counter += 1ull;
+
+        const bool ok = qwen4_engine_prefill_chunk(
+            eng, sl.slot_id,
+            ar.effective_tokens.data() + ar.prefill_offset,
+            chunk, compute_first, &sp_step,
+            compute_first ? &first_tok : nullptr,
+            init_spec);
+
+        if (!ok) {
+            qwen4_engine_sync_stream(eng);
+            finish_slot_request(sl, "error", false);
+            return true;
+        }
+
+        /* Advance slot tracking */
+        sl.live_tokens.insert(sl.live_tokens.end(),
+                              ar.effective_tokens.begin() + (ptrdiff_t)ar.prefill_offset,
+                              ar.effective_tokens.begin() + (ptrdiff_t)(ar.prefill_offset + chunk));
+        sl.pos += chunk;
+        ar.prefill_offset += chunk;
+        sl.last_active_ts = mono_sec();
+
+        {
+            std::lock_guard<std::mutex> lk(stats_mu);
+            stats.total_prefill_tokens += chunk;
+        }
+
+        /* Save Hybrid Prefix Checkpoint if we landed on a turn anchor or periodic boundary */
+        if (save_ckpt_type == 1u) {
+            std::string rb, vb;
+            if (ckpt_idx_hit < ar.spec.turn_byte_offsets.size() &&
+                ar.spec.turn_byte_offsets[ckpt_idx_hit] <= ar.spec.rendered_bytes.size()) {
+                rb = ar.spec.rendered_bytes.substr(0, ar.spec.turn_byte_offsets[ckpt_idx_hit]);
+            }
+            if (ckpt_idx_hit < ar.spec.turn_vis_offsets.size() &&
+                ar.spec.turn_vis_offsets[ckpt_idx_hit] <= ar.spec.visible_bytes.size()) {
+                vb = ar.spec.visible_bytes.substr(0, ar.spec.turn_vis_offsets[ckpt_idx_hit]);
+            }
+            save_prefix_checkpoint(sl, rb, vb);
+            ar.next_ckpt_idx = ckpt_idx_hit + 1u;
+        } else if (save_ckpt_type == 2u) {
+            save_prefix_checkpoint(sl, "", "");
+            if (cfg.periodic_checkpoint_stride > 0u) {
+                while (ar.next_periodic_pos <= sl.pos) ar.next_periodic_pos += cfg.periodic_checkpoint_stride;
+            }
+        }
+
+        if (!is_last) return true;
+
+        /* Prefill finished! Observe prompt in SuffixIndex if slot 0 & suffix-spec active */
+        if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
+            qwen4_engine_suffix_reset(eng);
+            qwen4_engine_suffix_observe(eng, 0, sl.live_tokens.data(), (uint32_t)sl.live_tokens.size());
+        }
+
+        if (ar.spec.max_tokens == 0u) {
+            finish_slot_request(sl, "length", true);
+            return true;
+        }
+
+        /* Emit first generated token (note: first_tok has NOT been fed back into model yet!) */
+        ar.generated_count = 1u;
+        ar.generated_tokens.push_back(first_tok);
+        ar.cur_token = first_tok;
+
+        const Qwen4Config& c = qwen4_engine_config(eng);
+        const bool is_eos = !ar.spec.ignore_eos && qwen4_is_eos_token(first_tok, c.eos_token_id_0, c.eos_token_id_1);
+
+        if (!is_eos) {
+            TokenEvent ev{};
+            ev.token_id          = first_tok;
+            ev.is_token          = true;
+            ev.prompt_tokens     = total_len;
+            ev.cached_tokens     = ar.cached_tokens;
+            ev.completion_tokens = 1u;
+            ev.visible_prefix_hit = ar.visible_hit;
+            push_event(ar.handle, std::move(ev));
+        }
+
+        if (is_eos) {
+            finish_slot_request(sl, "stop", true);
+        } else if (ar.generated_count >= ar.spec.max_tokens || sl.pos >= max_ctx) {
+            finish_slot_request(sl, "length", true);
+        } else {
+            sl.state = SlotState::DECODING;
+            if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
+                qwen4_engine_suffix_observe(eng, (int)sl.pos, &first_tok, 1u);
+            }
+        }
+        return true;
+    }
+
+    /* Run ONE decode step across all active DECODING slots */
+    bool run_decode_step(bool any_prefilling, bool any_waiting) {
+        std::vector<uint32_t> active_slots;
+        active_slots.reserve(max_batch);
+
+        for (uint32_t s = 0u; s < max_batch; ++s) {
+            Slot& sl = slots[s];
+            if (sl.state != SlotState::DECODING) continue;
+            if (!sl.req || sl.req->handle->cancelled.load(std::memory_order_acquire)) {
+                finish_slot_request(sl, "cancelled", false);
+                continue;
+            }
+            active_slots.push_back(s);
+        }
+        if (active_slots.empty()) return false;
+
+        const uint32_t B = (uint32_t)active_slots.size();
+        const Qwen4Config& c = qwen4_engine_config(eng);
+
+        /* Fast Path A: Single-user greedy speculative decode on slot 0 (MTP / DFlash2 / SuffixIndex) */
+        if (B == 1u && active_slots[0] == 0u && !any_prefilling && !any_waiting &&
+            qwen4_engine_has_speculation(eng)) {
+            Slot& sl = slots[0];
+            ActiveRequest& ar = *sl.req;
+            const bool is_greedy = (ar.sampling.temperature <= 0.0f) || (ar.sampling.top_k == 1u);
+            const bool can_spec = is_greedy && (sl.mtp_valid || sl.df_valid || qwen4_engine_has_suffix_spec(eng));
+            if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx) {
+                const uint32_t rem_emit = ar.spec.max_tokens - ar.generated_count;
+                /* Ensure lookahead KV pages for up to 8 speculative tokens */
+                const uint32_t lookahead = std::min(max_ctx, sl.pos + 8u);
+                if (ensure_slot_pages(sl, lookahead)) {
+                    const uint32_t pos_before = sl.pos;
+                    std::vector<int32_t> emitted;
+                    if (!qwen4_engine_spec_step_slot0(
+                            eng, ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted)) {
+                        qwen4_engine_sync_stream(eng);
+                        finish_slot_request(sl, "error", false);
+                        return true;
+                    }
+                    const uint32_t new_pos = qwen4_engine_session_pos(eng, 0u);
+                    const uint32_t consumed = (new_pos > pos_before) ? (new_pos - pos_before) : 0u;
+                    /* Record exact consumed input tokens [cur_token, emitted[0..consumed-2]] into live_tokens */
+                    if (consumed >= 1u) {
+                        sl.live_tokens.push_back(ar.cur_token);
+                        for (uint32_t i = 0u; i + 1u < consumed && i < emitted.size(); ++i) {
+                            sl.live_tokens.push_back(emitted[i]);
+                        }
+                    }
+                    sl.pos = new_pos;
+                    sl.last_active_ts = mono_sec();
+
+                    {
+                        std::lock_guard<std::mutex> lk(stats_mu);
+                        stats.total_decode_tokens += emitted.size();
+                    }
+
+                    for (size_t i = 0; i < emitted.size(); ++i) {
+                        const int32_t tok = emitted[i];
+                        ar.generated_count += 1u;
+                        ar.generated_tokens.push_back(tok);
+                        ar.cur_token = tok;
+                        const bool is_eos = !ar.spec.ignore_eos && qwen4_is_eos_token(tok, c.eos_token_id_0, c.eos_token_id_1);
+                        if (!is_eos) {
+                            TokenEvent ev{};
+                            ev.token_id          = tok;
+                            ev.is_token          = true;
+                            ev.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
+                            ev.cached_tokens     = ar.cached_tokens;
+                            ev.completion_tokens = ar.generated_count;
+                            ev.visible_prefix_hit = ar.visible_hit;
+                            push_event(ar.handle, std::move(ev));
+                        }
+                        if (is_eos) {
+                            /* Keep warm only if EOS was the last emitted token of the verified block. */
+                            const bool exact_eos_end = (i + 1 == emitted.size());
+                            finish_slot_request(sl, "stop", exact_eos_end);
+                            return true;
+                        }
+                        if (ar.generated_count >= ar.spec.max_tokens) {
+                            const bool exact_end = (i + 1 == emitted.size());
+                            finish_slot_request(sl, "length", exact_end);
+                            return true;
+                        }
+                    }
+                    /* Check context limit ONLY AFTER emitting all verified outputs from this block! */
+                    if (sl.pos >= max_ctx) {
+                        finish_slot_request(sl, "length", true);
+                        return true;
+                    }
+                    return true;
+                }
+            }
+        }
+
+        /* Fast Path B: Dynamic-Slot CUDA-Graph Batched Decode (B = 1..max_batch).
+         * Two-phase commit:
+         *   Phase 1: Reserve KV pages for all slots (failing ONLY slots that cannot fit,
+         *            without mutating surviving requests' RNG counters or uploading page tables).
+         *   Phase 2: Upload dirty page tables, commit RNG counters, and run batched decode. */
+        std::vector<uint32_t> ready_slots;
+        ready_slots.reserve(B);
+
+        for (uint32_t i = 0u; i < B; ++i) {
+            Slot& sl = slots[active_slots[i]];
+            if (!reserve_slot_pages(sl, sl.pos + 1u)) {
+                finish_slot_request(sl, "error", false);
+                continue;
+            }
+            ready_slots.push_back(active_slots[i]);
+        }
+        if (ready_slots.empty()) return true;
+
+        const uint32_t B_run = (uint32_t)ready_slots.size();
+        std::vector<uint32_t>            slot_ids(B_run);
+        std::vector<int32_t>             in_toks(B_run);
+        std::vector<Qwen4SamplingParams> sp_arr(B_run);
+        std::vector<int32_t>             out_toks(B_run, 0);
+
+        for (uint32_t i = 0u; i < B_run; ++i) {
+            Slot& sl = slots[ready_slots[i]];
+            if (!upload_slot_pages(sl)) {
+                qwen4_engine_sync_stream(eng);
+                for (uint32_t j = 0u; j < B_run; ++j) {
+                    finish_slot_request(slots[ready_slots[j]], "error", false);
+                }
+                return true;
+            }
+        }
+
+        for (uint32_t i = 0u; i < B_run; ++i) {
+            Slot& sl = slots[ready_slots[i]];
+            ActiveRequest& ar = *sl.req;
+            slot_ids[i] = sl.slot_id;
+            in_toks[i]  = ar.cur_token;
+            sp_arr[i]   = ar.sampling;
+            ar.sampling.counter += 1ull;
+            /* Any non-speculative decode step on slot 0 advances trunk state without updating
+             * stateful MTP/DFlash2 caches, so invalidate them unconditionally on Fast Path B. */
+            if (sl.slot_id == 0u) {
+                sl.mtp_valid = false;
+                sl.df_valid  = false;
+            }
+        }
+
+        if (!qwen4_engine_decode_slots(eng, B_run, slot_ids.data(), in_toks.data(), sp_arr.data(), out_toks.data())) {
+            qwen4_engine_sync_stream(eng);
+            for (uint32_t i = 0u; i < B_run; ++i) {
+                finish_slot_request(slots[ready_slots[i]], "error", false);
+            }
+            return true;
+        }
+
+        const double now = mono_sec();
+        {
+            std::lock_guard<std::mutex> lk(stats_mu);
+            stats.total_decode_tokens += B_run;
+        }
+
+        for (uint32_t i = 0u; i < B_run; ++i) {
+            Slot& sl = slots[ready_slots[i]];
+            ActiveRequest& ar = *sl.req;
+            /* in_toks[i] was just evaluated into slot sl! */
+            sl.live_tokens.push_back(in_toks[i]);
+            sl.pos = qwen4_engine_session_pos(eng, sl.slot_id);
+            sl.last_active_ts = now;
+
+            const int32_t nt = out_toks[i];
+            ar.generated_count += 1u;
+            ar.generated_tokens.push_back(nt);
+            ar.cur_token = nt;
+
+            const bool is_eos = !ar.spec.ignore_eos && qwen4_is_eos_token(nt, c.eos_token_id_0, c.eos_token_id_1);
+            if (!is_eos) {
+                if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
+                    qwen4_engine_suffix_observe(eng, (int)sl.pos, &nt, 1u);
+                }
+                TokenEvent ev{};
+                ev.token_id          = nt;
+                ev.is_token          = true;
+                ev.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
+                ev.cached_tokens     = ar.cached_tokens;
+                ev.completion_tokens = ar.generated_count;
+                ev.visible_prefix_hit = ar.visible_hit;
+                push_event(ar.handle, std::move(ev));
+            }
+
+            if (is_eos) {
+                finish_slot_request(sl, "stop", true);
+            } else if (ar.generated_count >= ar.spec.max_tokens || sl.pos >= max_ctx) {
+                finish_slot_request(sl, "length", true);
+            }
+        }
+        return true;
+    }
+
+    bool step_once_unlocked() {
+        /* 1. Admit any waiting requests into available/best-affinity slots */
+        admit_waiting_requests();
+
+        uint32_t n_decoding   = 0u;
+        uint32_t n_prefilling = 0u;
+        for (const Slot& sl : slots) {
+            if (sl.state == SlotState::DECODING)   ++n_decoding;
+            if (sl.state == SlotState::PREFILLING) ++n_prefilling;
+        }
+        bool any_waiting = false;
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            any_waiting = !waiting.empty();
+        }
+
+        if (n_decoding == 0u && n_prefilling == 0u) return false;
+
+        bool did_work = false;
+
+        /* 2. Decode-Priority: run active decoding batch FIRST so active ITL stays smooth! */
+        if (n_decoding > 0u) {
+            did_work = run_decode_step(n_prefilling > 0u, any_waiting) || did_work;
+            /* Re-admit if a decode slot just freed up */
+            admit_waiting_requests();
+        }
+
+        /* 3. Round-Robin Chunked Prefill: run ONE prefill slice (solo fast chunk if n_decoding==0, else small mixed quantum) */
+        if (n_prefilling > 0u) {
+            for (uint32_t k = 0u; k < max_batch; ++k) {
+                const uint32_t idx = (rr_prefill_cursor + k) % max_batch;
+                if (slots[idx].state == SlotState::PREFILLING) {
+                    rr_prefill_cursor = (idx + 1u) % max_batch;
+                    did_work = run_prefill_slice(slots[idx], n_decoding) || did_work;
+                    break;
+                }
+            }
+        }
+
+        update_stats_snapshot();
+        return did_work;
+    }
+
+    void update_stats_snapshot() {
+        uint32_t dec = 0u, pref = 0u, idle = 0u;
+        for (const Slot& sl : slots) {
+            if (sl.state == SlotState::DECODING)   ++dec;
+            if (sl.state == SlotState::PREFILLING) ++pref;
+            if (sl.state == SlotState::IDLE)       ++idle;
+        }
+        std::lock_guard<std::mutex> lk(stats_mu);
+        stats.active_slots       = dec + pref;
+        stats.decoding_slots     = dec;
+        stats.prefilling_slots   = pref;
+        stats.idle_warm_slots    = idle;
+        stats.kv_pages_total     = page_pool.total_pages;
+        stats.kv_pages_used      = page_pool.used_pages;
+        stats.prefix_checkpoints = (uint32_t)checkpoints.size();
+    }
+
+    bool has_work_unlocked() {
+        for (const Slot& sl : slots) {
+            if (sl.state == SlotState::PREFILLING || sl.state == SlotState::DECODING) return true;
+        }
+        std::lock_guard<std::mutex> lk(q_mu);
+        return !waiting.empty();
+    }
+
+    void worker_loop() {
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            if (!step_once_unlocked()) {
+                std::unique_lock<std::mutex> lk(q_mu);
+                q_cv.wait_for(lk, std::chrono::milliseconds(5), [&]() {
+                    return stop_flag.load(std::memory_order_acquire) || !waiting.empty();
+                });
+            }
+        }
+        /* Drain/cancel any remaining active or waiting requests on shutdown */
+        for (Slot& sl : slots) {
+            if (sl.state == SlotState::PREFILLING || sl.state == SlotState::DECODING) {
+                finish_slot_request(sl, "cancelled", false);
+            }
+        }
+        std::lock_guard<std::mutex> lk(q_mu);
+        while (!waiting.empty()) {
+            auto ar = std::move(waiting.front());
+            waiting.pop_front();
+            TokenEvent ev{};
+            ev.finished = true;
+            ev.finish_reason = "cancelled";
+            push_event(ar->handle, std::move(ev));
+        }
+    }
+
+    void clear_all_caches_unlocked() {
+        for (Slot& sl : slots) {
+            if (sl.state == SlotState::IDLE || sl.state == SlotState::FREE) {
+                clear_slot(sl);
+            }
+        }
+        while (evict_one_checkpoint()) {}
+        radix_root.children.clear();
+        radix_root.checkpoint_id = 0ull;
+        update_stats_snapshot();
+    }
+};
+
+SparklesScheduler::SparklesScheduler(Qwen4Engine* engine, const SchedulerConfig& cfg)
+    : eng_(engine), impl_(std::make_unique<Impl>(engine, cfg))
+{}
+
+SparklesScheduler::~SparklesScheduler() {
+    stop();
+}
+
+void SparklesScheduler::start() {
+    if (impl_->running.exchange(true)) return;
+    {
+        std::lock_guard<std::mutex> lk(impl_->q_mu);
+        impl_->accepting = true;
+    }
+    impl_->stop_flag.store(false, std::memory_order_release);
+    impl_->worker = std::thread([this]() { impl_->worker_loop(); });
+}
+
+void SparklesScheduler::stop() {
+    {
+        std::lock_guard<std::mutex> lk(impl_->q_mu);
+        impl_->accepting = false;
+    }
+    impl_->stop_flag.store(true, std::memory_order_release);
+    impl_->q_cv.notify_all();
+    if (impl_->worker.joinable()) impl_->worker.join();
+    impl_->running.store(false, std::memory_order_release);
+
+    /* Guarantee zero stranded requests even if stop() is called without worker_loop active */
+    for (Slot& sl : impl_->slots) {
+        if (sl.state == SlotState::PREFILLING || sl.state == SlotState::DECODING) {
+            impl_->finish_slot_request(sl, "cancelled", false);
+        }
+    }
+    std::deque<std::unique_ptr<ActiveRequest>> leftover;
+    {
+        std::lock_guard<std::mutex> lk(impl_->q_mu);
+        leftover.swap(impl_->waiting);
+    }
+    while (!leftover.empty()) {
+        auto ar = std::move(leftover.front());
+        leftover.pop_front();
+        TokenEvent ev{};
+        ev.finished      = true;
+        ev.finish_reason = "cancelled";
+        impl_->push_event(ar->handle, std::move(ev));
+    }
+}
+
+std::shared_ptr<RequestHandle> SparklesScheduler::submit(RequestSpec spec) {
+    auto handle = std::make_shared<RequestHandle>();
+    {
+        std::lock_guard<std::mutex> lk(impl_->q_mu);
+        handle->id = impl_->next_req_id++;
+        if (!impl_->accepting) {
+            handle->rejected.store(true, std::memory_order_release);
+            TokenEvent ev{};
+            ev.finished      = true;
+            ev.error         = true;
+            ev.finish_reason = "error";
+            ev.error_message = "Server is shutting down";
+            impl_->push_event(handle, std::move(ev));
+            return handle;
+        }
+        if (impl_->cfg.max_waiting_requests > 0u &&
+            impl_->waiting.size() >= impl_->cfg.max_waiting_requests) {
+            handle->rejected.store(true, std::memory_order_release);
+            TokenEvent ev{};
+            ev.finished      = true;
+            ev.error         = true;
+            ev.finish_reason = "overloaded";
+            ev.error_message = "Server request queue is full";
+            impl_->push_event(handle, std::move(ev));
+            return handle;
+        }
+        auto ar = std::make_unique<ActiveRequest>();
+        ar->id     = handle->id;
+        ar->spec   = std::move(spec);
+        ar->handle = handle;
+        impl_->waiting.push_back(std::move(ar));
+    }
+    impl_->q_cv.notify_one();
+    return handle;
+}
+
+bool SparklesScheduler::step_once() {
+    return impl_->step_once_unlocked();
+}
+
+bool SparklesScheduler::has_pending_work() {
+    return impl_->has_work_unlocked();
+}
+
+void SparklesScheduler::clear_caches() {
+    impl_->clear_all_caches_unlocked();
+}
+
+SchedulerStats SparklesScheduler::stats() {
+    SchedulerStats out{};
+    {
+        std::lock_guard<std::mutex> lk(impl_->stats_mu);
+        out = impl_->stats;
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->q_mu);
+        out.waiting_requests = (uint32_t)impl_->waiting.size();
+    }
+    return out;
+}
+
+} /* namespace sparkles */
