@@ -1865,7 +1865,7 @@ static void test_speculative_checkpoint_preservation() {
     sys_pfx[30] = sm.cfg.ple_eos_id;
 
     std::vector<int32_t> p_seed = sys_pfx, p_u1 = sys_pfx, p_u2 = sys_pfx, p_u3 = sys_pfx;
-    for (int i = 0; i < 25; ++i) {
+    for (int i = 0; i < 36; ++i) {
         p_seed.push_back(tdist(rng));
         p_u1.push_back(tdist(rng));
         p_u2.push_back(tdist(rng));
@@ -1957,6 +1957,104 @@ static void test_speculative_checkpoint_preservation() {
     printf("  PASS (pos=73 non-aligned ckpt: solo MTP-1 drafted +%llu & c2 Batched MTP-1 +%llu steps, 100%% exact!)\n",
            (unsigned long long)(drafted_after_solo - drafted_before_solo),
            (unsigned long long)(bmtp_after - bmtp_before));
+}
+
+/* ============================================================================
+ * Test 10: Ragged Multi-Request Paged Chunked Prefill Parity (Exp 7-A2)
+ * ============================================================================ */
+
+static void test_ragged_paged_chunked_prefill() {
+    printf("[Test 10] Ragged Multi-Request Paged Chunked Prefill Parity (GQA-8 D=256 Sparse + MTP-1)...\n");
+
+    const uint32_t V = 256u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    std::mt19937 rng(101012u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+
+    const uint32_t plens[4] = {120u, 175u, 138u, 191u};
+    std::vector<std::vector<int32_t>> prompts(4);
+    for (int i = 0; i < 4; ++i) {
+        prompts[i].resize(plens[i]);
+        for (uint32_t j = 0u; j < plens[i]; ++j) prompts[i][j] = tdist(rng);
+        prompts[i][plens[i] / 2u] = sm.cfg.ple_eos_id;
+    }
+
+    /* Ground truth B=1 unpaged mtp=0 */
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_fp8         = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.paged_kv       = false;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+    assert(eng_ref != nullptr);
+
+    std::vector<std::vector<int32_t>> refs(4);
+    for (int i = 0; i < 4; ++i) {
+        assert(qwen4_engine_generate(eng_ref, prompts[i], 14u, refs[i]));
+        assert(refs[i].size() == 14u);
+    }
+
+    /* Paged serving engine with T_cap=256 (< sum(plens)=624 -> multi-wave ragged chunked prefill!) */
+    Qwen4RuntimeOptions o_srv{};
+    o_srv.max_ctx        = 512u;
+    o_srv.max_batch      = 4u;
+    o_srv.prefill_chunk  = 256u;
+    o_srv.kv_fp8         = true;
+    o_srv.indexer_fp8    = true;
+    o_srv.paged_kv       = true;
+    o_srv.kv_pool_pages  = 192u;
+    o_srv.mtp_depth      = 1u;
+    o_srv.use_cuda_graph = true;
+    Qwen4Engine* eng_srv = sm.create_engine(o_srv);
+    assert(eng_srv != nullptr);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 256u;
+    scfg.mixed_prefill_quantum  = 128u;
+    scfg.max_prefix_checkpoints = 6u;
+    SparklesScheduler sched(eng_srv, scfg);
+
+    /* Scramble physical page pool first */
+    for (int d = 0; d < 4; ++d) {
+        std::vector<int32_t> dm(80u + (uint32_t)d * 13u);
+        for (auto& x : dm) x = tdist(rng);
+        RequestSpec dr{}; dr.prompt_tokens = dm; dr.max_tokens = 2u; dr.ignore_eos = true;
+        auto dh = sched.submit(dr);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(dh).size() == 2u);
+    }
+
+    /* Submit all 4 long sparse prompts simultaneously -> forces multi-wave ragged paged chunked prefill! */
+    std::vector<std::shared_ptr<RequestHandle>> hs(4);
+    for (int i = 0; i < 4; ++i) {
+        RequestSpec r{};
+        r.prompt_tokens = prompts[i];
+        r.max_tokens    = 14u;
+        r.ignore_eos    = true;
+        hs[i] = sched.submit(r);
+    }
+    while (sched.has_pending_work()) sched.step_once();
+
+    for (int i = 0; i < 4; ++i) {
+        std::vector<int32_t> got = collect_tokens(hs[i]);
+        if (got != refs[i]) {
+            fprintf(stderr, "FAIL Test 10: ragged paged prefill mismatch on req %d\n", i);
+            assert(false);
+        }
+    }
+    assert(sched.stats().spec_batch_mtp_steps > 0u);
+
+    qwen4_engine_free(eng_srv);
+    qwen4_engine_free(eng_ref);
+    printf("  PASS (c4 multi-wave ragged paged sparse prefill + Batched MTP-1: 4/4 bit-exact vs unpaged B=1!)\n");
 }
 
 /* ============================================================================
@@ -2086,6 +2184,7 @@ int main(int argc, char** argv) {
     test_batch_mtp1_arbitrary_slots_and_stochastic_fallback();
     test_prefix_coalescing_and_burst_stream_decoder();
     test_speculative_checkpoint_preservation();
+    test_ragged_paged_chunked_prefill();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

@@ -2163,7 +2163,7 @@ static void print_usage(const char* prog) {
         "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 16)\n"
         "  --max-ctx <N>                Max context length per request (default: 16384)\n"
         "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256)\n"
-        "  --prefill-chunk <N>          Solo-mode full-throughput prefill chunk (default: 2048)\n"
+        "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: 4096)\n"
         "  --kv-pages <N>               Physical KV pool pages, 16 tok/page (0 = auto)\n"
         "  --prefix-cache-slots <N>     Bounded GPU hybrid prefix checkpoints (default: 16, 0 = disable)\n"
         "  --max-queue <N>              Max waiting inference requests (default: 256)\n"
@@ -2202,17 +2202,18 @@ int main(int argc, char** argv) {
     Qwen4RuntimeOptions opts{};
     opts.max_batch      = 16u;
     opts.max_ctx        = 16384u;
-    opts.prefill_chunk  = 2048u;
+    opts.prefill_chunk  = 4096u;
     opts.paged_kv       = true;
     opts.kv_fp8         = true;
     opts.indexer_fp8    = true;
     opts.use_cuda_graph = true;
 
     SchedulerConfig scfg{};
-    scfg.mixed_prefill_quantum  = 256u;
-    scfg.solo_prefill_quantum   = 2048u;
-    scfg.max_prefix_checkpoints = 16u;
-    scfg.max_waiting_requests   = 256u;
+    scfg.mixed_prefill_quantum      = 256u;
+    scfg.solo_prefill_quantum       = 4096u;
+    scfg.periodic_checkpoint_stride = 4096u;
+    scfg.max_prefix_checkpoints     = 16u;
+    scfg.max_waiting_requests       = 256u;
 
     bool df_quant_explicit = false;
     for (int i = 1; i < argc; ++i) {
@@ -2260,6 +2261,7 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "--prefill-chunk") == 0) {
             opts.prefill_chunk = std::max(64u, (uint32_t)strtoul(need(a), nullptr, 10));
             scfg.solo_prefill_quantum = opts.prefill_chunk;
+            scfg.periodic_checkpoint_stride = std::max(4096u, opts.prefill_chunk);
         } else if (strcmp(a, "--kv-pages") == 0) {
             opts.kv_pool_pages = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--prefix-cache-slots") == 0) {

@@ -440,6 +440,23 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
                                 int32_t* next_token_out,
                                 bool init_spec_slot0 = false);
 
+struct Qwen4RaggedChunkItem {
+    uint32_t            sess               = 0u;
+    const int32_t*      tokens             = nullptr;
+    uint32_t            tok_len            = 0u;
+    bool                compute_next_token = false;
+    Qwen4SamplingParams sampling{};
+    bool                init_spec          = false;
+};
+
+/* Ragged multi-request chunked prefill packing multiple active PREFILLING slots up to T_cap
+ * into a single enqueue_trunk_forward_ragged super-batch (paged KV + speculative warm support). */
+bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
+                                        uint32_t n_items,
+                                        const Qwen4RaggedChunkItem* items,
+                                        int32_t* next_tokens_out);
+uint32_t qwen4_engine_prefill_chunk_cap(const Qwen4Engine* eng);
+
 /* Dynamic-slot batched decode across arbitrary active slot_ids[0..B-1] (B in [1, max_batch]).
  * Uses captured CUDA Graphs + Pruned LM Head (when all greedy) or Full LM Head + GPU Radix Sampler. */
 bool qwen4_engine_decode_slots(Qwen4Engine* eng,

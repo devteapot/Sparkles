@@ -1106,36 +1106,17 @@ struct SparklesScheduler::Impl {
         }
     }
 
-    /* Run ONE chunked prefill slice for slot sl (with adaptive solo vs mixed quantum) */
-    bool run_prefill_slice(Slot& sl, uint32_t active_decodes) {
-        if (!sl.req || sl.state != SlotState::PREFILLING) return false;
-        ActiveRequest& ar = *sl.req;
-
-        if (ar.handle->cancelled.load(std::memory_order_acquire)) {
-            finish_slot_request(sl, "cancelled", false);
-            return true;
-        }
-
+    void plan_slot_prefill_chunk(const Slot& sl, uint32_t max_chunk,
+                                 uint32_t& out_chunk, uint32_t& out_ckpt_type, uint32_t& out_ckpt_idx) const
+    {
+        const ActiveRequest& ar = *sl.req;
         const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
-        const uint32_t remaining = total_len - ar.prefill_offset;
-        if (remaining == 0u) {
-            finish_slot_request(sl, "error", false);
-            return true;
-        }
-
-        /* Two-speed adaptive prefill quantum:
-         * - solo (active_decodes == 0): full-throughput TC prefill chunk (>= 1024..2048 tok)
-         * - mixed (active_decodes > 0): small quantum (128..512 tok) so active decodes never stall */
-        const uint32_t quantum = (active_decodes == 0u)
-                                 ? std::max(cfg.solo_prefill_quantum, 1024u)
-                                 : std::max(cfg.mixed_prefill_quantum, 16u);
-        uint32_t chunk = std::min(remaining, quantum);
-
-        /* Snap chunk boundary cleanly to turn-anchor checkpoints & pre-tail 16-aligned checkpoint */
+        const uint32_t remaining = (total_len > ar.prefill_offset) ? (total_len - ar.prefill_offset) : 0u;
+        uint32_t chunk = std::min(remaining, max_chunk);
         uint32_t save_ckpt_type = 0u; /* 0 = none, 1 = turn anchor, 2 = periodic/pre-tail */
         uint32_t ckpt_idx_hit   = 0u;
 
-        if (paged_kv && cfg.max_prefix_checkpoints > 0u && !ar.visible_hit) {
+        if (paged_kv && cfg.max_prefix_checkpoints > 0u && !ar.visible_hit && chunk > 0u) {
             /* 1. Turn-boundary anchor (<|im_start|>user / assistant) */
             if (ar.next_ckpt_idx < ar.spec.turn_checkpoints.size()) {
                 const uint32_t anchor = ar.spec.turn_checkpoints[ar.next_ckpt_idx];
@@ -1162,6 +1143,120 @@ struct SparklesScheduler::Impl {
                 }
             }
         }
+
+        out_chunk     = chunk;
+        out_ckpt_type = save_ckpt_type;
+        out_ckpt_idx  = ckpt_idx_hit;
+    }
+
+    void complete_slot_prefill_chunk(Slot& sl, uint32_t chunk, uint32_t save_ckpt_type,
+                                     uint32_t ckpt_idx_hit, bool is_last, int32_t first_tok, double now)
+    {
+        ActiveRequest& ar = *sl.req;
+        const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
+
+        /* Advance slot tracking */
+        sl.live_tokens.insert(sl.live_tokens.end(),
+                              ar.effective_tokens.begin() + (ptrdiff_t)ar.prefill_offset,
+                              ar.effective_tokens.begin() + (ptrdiff_t)(ar.prefill_offset + chunk));
+        sl.pos += chunk;
+        ar.prefill_offset += chunk;
+        sl.last_active_ts = now;
+
+        {
+            std::lock_guard<std::mutex> lk(stats_mu);
+            stats.total_prefill_tokens += chunk;
+        }
+
+        /* Save Hybrid Prefix Checkpoint if we landed on a turn anchor or periodic boundary */
+        if (save_ckpt_type == 1u) {
+            std::string rb, vb;
+            if (ckpt_idx_hit < ar.spec.turn_byte_offsets.size() &&
+                ar.spec.turn_byte_offsets[ckpt_idx_hit] <= ar.spec.rendered_bytes.size()) {
+                rb = ar.spec.rendered_bytes.substr(0, ar.spec.turn_byte_offsets[ckpt_idx_hit]);
+            }
+            if (ckpt_idx_hit < ar.spec.turn_vis_offsets.size() &&
+                ar.spec.turn_vis_offsets[ckpt_idx_hit] <= ar.spec.visible_bytes.size()) {
+                vb = ar.spec.visible_bytes.substr(0, ar.spec.turn_vis_offsets[ckpt_idx_hit]);
+            }
+            save_prefix_checkpoint(sl, rb, vb);
+            ar.next_ckpt_idx = ckpt_idx_hit + 1u;
+        } else if (save_ckpt_type == 2u) {
+            save_prefix_checkpoint(sl, "", "");
+            if (cfg.periodic_checkpoint_stride > 0u) {
+                while (ar.next_periodic_pos <= sl.pos) ar.next_periodic_pos += cfg.periodic_checkpoint_stride;
+            }
+        }
+
+        if (!is_last) return;
+
+        /* Prefill finished! Observe prompt in SuffixIndex if slot 0 & suffix-spec active */
+        if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
+            qwen4_engine_suffix_reset(eng);
+            qwen4_engine_suffix_observe(eng, 0, sl.live_tokens.data(), (uint32_t)sl.live_tokens.size());
+        }
+
+        if (ar.spec.max_tokens == 0u) {
+            finish_slot_request(sl, "length", true);
+            return;
+        }
+
+        /* Emit first generated token (note: first_tok has NOT been fed back into model yet!) */
+        ar.generated_count = 1u;
+        ar.generated_tokens.push_back(first_tok);
+        ar.cur_token = first_tok;
+
+        const Qwen4Config& c = qwen4_engine_config(eng);
+        const bool is_eos = !ar.spec.ignore_eos && qwen4_is_eos_token(first_tok, c.eos_token_id_0, c.eos_token_id_1);
+
+        if (!is_eos) {
+            TokenEvent ev{};
+            ev.token_id           = first_tok;
+            ev.is_token           = true;
+            ev.prompt_tokens      = total_len;
+            ev.cached_tokens      = ar.cached_tokens;
+            ev.completion_tokens  = 1u;
+            ev.visible_prefix_hit = ar.visible_hit;
+            push_event(ar.handle, std::move(ev));
+        }
+
+        if (is_eos) {
+            finish_slot_request(sl, "stop", true);
+        } else if (ar.generated_count >= ar.spec.max_tokens || sl.pos >= max_ctx) {
+            finish_slot_request(sl, "length", true);
+        } else {
+            sl.state = SlotState::DECODING;
+            if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
+                qwen4_engine_suffix_observe(eng, (int)sl.pos, &first_tok, 1u);
+            }
+        }
+    }
+
+    /* Run ONE chunked prefill slice for slot sl (with adaptive solo vs mixed quantum) */
+    bool run_prefill_slice(Slot& sl, uint32_t active_decodes) {
+        if (!sl.req || sl.state != SlotState::PREFILLING) return false;
+        ActiveRequest& ar = *sl.req;
+
+        if (ar.handle->cancelled.load(std::memory_order_acquire)) {
+            finish_slot_request(sl, "cancelled", false);
+            return true;
+        }
+
+        const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
+        const uint32_t remaining = total_len - ar.prefill_offset;
+        if (remaining == 0u) {
+            finish_slot_request(sl, "error", false);
+            return true;
+        }
+
+        /* Two-speed adaptive prefill quantum:
+         * - solo (active_decodes == 0): full-throughput TC prefill chunk (>= 1024..4096 tok)
+         * - mixed (active_decodes > 0): small quantum (128..512 tok) so active decodes never stall */
+        const uint32_t quantum = (active_decodes == 0u)
+                                 ? std::max(cfg.solo_prefill_quantum, 1024u)
+                                 : std::max(cfg.mixed_prefill_quantum, 16u);
+        uint32_t chunk = 0u, save_ckpt_type = 0u, ckpt_idx_hit = 0u;
+        plan_slot_prefill_chunk(sl, quantum, chunk, save_ckpt_type, ckpt_idx_hit);
 
         const bool is_last = (ar.prefill_offset + chunk == total_len);
         const bool compute_first = is_last && (ar.spec.max_tokens > 0u);
@@ -1194,80 +1289,168 @@ struct SparklesScheduler::Impl {
             return true;
         }
 
-        /* Advance slot tracking */
-        sl.live_tokens.insert(sl.live_tokens.end(),
-                              ar.effective_tokens.begin() + (ptrdiff_t)ar.prefill_offset,
-                              ar.effective_tokens.begin() + (ptrdiff_t)(ar.prefill_offset + chunk));
-        sl.pos += chunk;
-        ar.prefill_offset += chunk;
-        sl.last_active_ts = mono_sec();
+        complete_slot_prefill_chunk(sl, chunk, save_ckpt_type, ckpt_idx_hit, is_last, first_tok, mono_sec());
+        return true;
+    }
 
-        {
-            std::lock_guard<std::mutex> lk(stats_mu);
-            stats.total_prefill_tokens += chunk;
+    /* Ragged Multi-Request Chunked Prefill Wave (Exp 7-A2):
+     * Packs all concurrent PREFILLING slots (up to solo_prefill_quantum / mixed_prefill_quantum
+     * and engine T_cap) into a single enqueue_trunk_forward_ragged super-batch so model weights
+     * are read ONCE across all concurrent prefilling requests! */
+    bool run_prefill_ragged_wave(uint32_t active_decodes) {
+        std::vector<uint32_t> cand_slots;
+        cand_slots.reserve(max_batch);
+        for (uint32_t k = 0u; k < max_batch; ++k) {
+            const uint32_t idx = (rr_prefill_cursor + k) % max_batch;
+            Slot& sl = slots[idx];
+            if (sl.state != SlotState::PREFILLING) continue;
+            if (!sl.req || sl.req->handle->cancelled.load(std::memory_order_acquire)) {
+                finish_slot_request(sl, "cancelled", false);
+                continue;
+            }
+            const uint32_t total_len = (uint32_t)sl.req->effective_tokens.size();
+            if (sl.req->prefill_offset >= total_len) {
+                finish_slot_request(sl, "error", false);
+                continue;
+            }
+            cand_slots.push_back(idx);
+        }
+        if (cand_slots.empty()) return false;
+        if (cand_slots.size() == 1u) {
+            rr_prefill_cursor = (cand_slots[0] + 1u) % max_batch;
+            return run_prefill_slice(slots[cand_slots[0]], active_decodes);
         }
 
-        /* Save Hybrid Prefix Checkpoint if we landed on a turn anchor or periodic boundary */
-        if (save_ckpt_type == 1u) {
-            std::string rb, vb;
-            if (ckpt_idx_hit < ar.spec.turn_byte_offsets.size() &&
-                ar.spec.turn_byte_offsets[ckpt_idx_hit] <= ar.spec.rendered_bytes.size()) {
-                rb = ar.spec.rendered_bytes.substr(0, ar.spec.turn_byte_offsets[ckpt_idx_hit]);
+        const uint32_t engine_cap = qwen4_engine_prefill_chunk_cap(eng);
+        const uint32_t raw_budget = (active_decodes == 0u)
+                                    ? std::max(cfg.solo_prefill_quantum, 1024u)
+                                    : std::max(cfg.mixed_prefill_quantum, 16u);
+        const uint32_t budget = (engine_cap > 0u) ? std::min(raw_budget, engine_cap) : raw_budget;
+        const uint32_t max_wave_seqs = std::max(1u, (budget >= 64u) ? (budget / 32u) : (budget / 16u));
+        if (cand_slots.size() > max_wave_seqs) {
+            cand_slots.resize(max_wave_seqs);
+        }
+        rr_prefill_cursor = (cand_slots.back() + 1u) % max_batch;
+        if (cand_slots.size() == 1u) {
+            return run_prefill_slice(slots[cand_slots[0]], active_decodes);
+        }
+
+        const size_t K = cand_slots.size();
+        std::vector<uint32_t> rem(K, 0u);
+        uint64_t rem_sum = 0ull;
+        for (size_t i = 0u; i < K; ++i) {
+            const ActiveRequest& ar = *slots[cand_slots[i]].req;
+            rem[i] = (uint32_t)ar.effective_tokens.size() - ar.prefill_offset;
+            rem_sum += rem[i];
+        }
+
+        /* Fair WY-aligned token allocation across all K prefilling slots up to budget */
+        std::vector<uint32_t> alloc(K, 0u);
+        if (rem_sum <= (uint64_t)budget) {
+            alloc = rem;
+        } else {
+            uint32_t base = budget / (uint32_t)K;
+            if (base >= 32u) base &= ~31u;
+            if (base == 0u)  base = 1u;
+            uint32_t used = 0u;
+            for (size_t i = 0u; i < K; ++i) {
+                const uint32_t take = std::min(rem[i], base);
+                if (used + take <= budget) {
+                    alloc[i] = take;
+                    used += take;
+                }
             }
-            if (ckpt_idx_hit < ar.spec.turn_vis_offsets.size() &&
-                ar.spec.turn_vis_offsets[ckpt_idx_hit] <= ar.spec.visible_bytes.size()) {
-                vb = ar.spec.visible_bytes.substr(0, ar.spec.turn_vis_offsets[ckpt_idx_hit]);
-            }
-            save_prefix_checkpoint(sl, rb, vb);
-            ar.next_ckpt_idx = ckpt_idx_hit + 1u;
-        } else if (save_ckpt_type == 2u) {
-            save_prefix_checkpoint(sl, "", "");
-            if (cfg.periodic_checkpoint_stride > 0u) {
-                while (ar.next_periodic_pos <= sl.pos) ar.next_periodic_pos += cfg.periodic_checkpoint_stride;
+            uint32_t rem_cap = budget - used;
+            for (int pass = 0; pass < 2 && rem_cap > 0u; ++pass) {
+                for (size_t i = 0u; i < K && rem_cap > 0u; ++i) {
+                    const uint32_t avail = rem[i] - alloc[i];
+                    if (avail == 0u) continue;
+                    uint32_t extra = std::min(avail, rem_cap);
+                    if (pass == 0 && extra >= 32u) extra &= ~31u;
+                    else if (pass == 0) continue;
+                    alloc[i] += extra;
+                    rem_cap -= extra;
+                }
             }
         }
 
-        if (!is_last) return true;
+        struct WaveEntry {
+            uint32_t slot_idx  = 0u;
+            uint32_t chunk     = 0u;
+            uint32_t ckpt_type = 0u;
+            uint32_t ckpt_idx  = 0u;
+            bool     is_last   = false;
+            bool     comp_tok  = false;
+        };
+        std::vector<WaveEntry> wave;
+        wave.reserve(K);
 
-        /* Prefill finished! Observe prompt in SuffixIndex if slot 0 & suffix-spec active */
-        if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
-            qwen4_engine_suffix_reset(eng);
-            qwen4_engine_suffix_observe(eng, 0, sl.live_tokens.data(), (uint32_t)sl.live_tokens.size());
+        /* Phase 1: Snap checkpoint boundaries & reserve KV pages (failing only OOM slots) */
+        for (size_t i = 0u; i < K; ++i) {
+            if (alloc[i] == 0u) continue;
+            Slot& sl = slots[cand_slots[i]];
+            ActiveRequest& ar = *sl.req;
+            WaveEntry we{};
+            we.slot_idx = cand_slots[i];
+            plan_slot_prefill_chunk(sl, alloc[i], we.chunk, we.ckpt_type, we.ckpt_idx);
+            if (we.chunk == 0u) continue;
+            if (!reserve_slot_pages(sl, sl.pos + we.chunk)) {
+                finish_slot_request(sl, "error", false);
+                continue;
+            }
+            const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
+            we.is_last  = (ar.prefill_offset + we.chunk == total_len);
+            we.comp_tok = we.is_last && (ar.spec.max_tokens > 0u);
+            wave.push_back(we);
+        }
+        if (wave.empty()) return true;
+
+        /* Phase 2: Upload dirty page tables, build ragged items & execute single super-batch */
+        for (const WaveEntry& we : wave) {
+            if (!upload_slot_pages(slots[we.slot_idx])) {
+                qwen4_engine_sync_stream(eng);
+                for (const WaveEntry& wf : wave) {
+                    finish_slot_request(slots[wf.slot_idx], "error", false);
+                }
+                return true;
+            }
         }
 
-        if (ar.spec.max_tokens == 0u) {
-            finish_slot_request(sl, "length", true);
+        const uint32_t W = (uint32_t)wave.size();
+        std::vector<Qwen4RaggedChunkItem> items(W);
+        std::vector<int32_t> first_toks(W, 0);
+        for (uint32_t i = 0u; i < W; ++i) {
+            const WaveEntry& we = wave[i];
+            Slot& sl = slots[we.slot_idx];
+            ActiveRequest& ar = *sl.req;
+            const bool is_greedy_prefill = (ar.sampling.temperature <= 0.0f || ar.sampling.top_k == 1u);
+            const bool init_spec = (sl.mtp_valid || sl.df_valid) && is_greedy_prefill;
+            if (!init_spec) {
+                sl.mtp_valid = false;
+                sl.df_valid  = false;
+            }
+            items[i].sess               = sl.slot_id;
+            items[i].tokens             = ar.effective_tokens.data() + ar.prefill_offset;
+            items[i].tok_len            = we.chunk;
+            items[i].compute_next_token = we.comp_tok;
+            items[i].sampling           = ar.sampling;
+            items[i].init_spec          = init_spec;
+            if (we.comp_tok) ar.sampling.counter += 1ull;
+        }
+
+        if (!qwen4_engine_prefill_ragged_chunks(eng, W, items.data(), first_toks.data())) {
+            qwen4_engine_sync_stream(eng);
+            for (const WaveEntry& we : wave) {
+                finish_slot_request(slots[we.slot_idx], "error", false);
+            }
             return true;
         }
 
-        /* Emit first generated token (note: first_tok has NOT been fed back into model yet!) */
-        ar.generated_count = 1u;
-        ar.generated_tokens.push_back(first_tok);
-        ar.cur_token = first_tok;
-
-        const Qwen4Config& c = qwen4_engine_config(eng);
-        const bool is_eos = !ar.spec.ignore_eos && qwen4_is_eos_token(first_tok, c.eos_token_id_0, c.eos_token_id_1);
-
-        if (!is_eos) {
-            TokenEvent ev{};
-            ev.token_id          = first_tok;
-            ev.is_token          = true;
-            ev.prompt_tokens     = total_len;
-            ev.cached_tokens     = ar.cached_tokens;
-            ev.completion_tokens = 1u;
-            ev.visible_prefix_hit = ar.visible_hit;
-            push_event(ar.handle, std::move(ev));
-        }
-
-        if (is_eos) {
-            finish_slot_request(sl, "stop", true);
-        } else if (ar.generated_count >= ar.spec.max_tokens || sl.pos >= max_ctx) {
-            finish_slot_request(sl, "length", true);
-        } else {
-            sl.state = SlotState::DECODING;
-            if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
-                qwen4_engine_suffix_observe(eng, (int)sl.pos, &first_tok, 1u);
-            }
+        const double now = mono_sec();
+        for (uint32_t i = 0u; i < W; ++i) {
+            const WaveEntry& we = wave[i];
+            complete_slot_prefill_chunk(slots[we.slot_idx], we.chunk, we.ckpt_type, we.ckpt_idx,
+                                        we.is_last, first_toks[i], now);
         }
         return true;
     }
@@ -1632,43 +1815,11 @@ struct SparklesScheduler::Impl {
             admit_waiting_requests();
         }
 
-        /* 3. Prefix-Aware Round-Robin Chunked Prefill:
-         *    Normally rotates round-robin; if a prefilling slot shares a prefix hash with
-         *    another prefilling slot and hasn't saved its first prefix checkpoint yet, allow
-         *    at most 1 extra leader slice (streak <= 2) so shared prefix checkpoints materialize first. */
+        /* 3. Ragged Multi-Request Chunked Prefill:
+         *    Packs all concurrent PREFILLING slots up to solo_prefill_quantum / mixed_prefill_quantum
+         *    into a single enqueue_trunk_forward_ragged super-batch with paged KV support! */
         if (n_prefilling > 0u) {
-            uint32_t chosen = max_batch;
-            if (paged_kv && cfg.max_prefix_checkpoints > 0u && last_prefill_slot >= 0 &&
-                (uint32_t)last_prefill_slot < max_batch && prefill_leader_streak < 2u) {
-                const Slot& prev_sl = slots[(size_t)last_prefill_slot];
-                if (prev_sl.state == SlotState::PREFILLING && prev_sl.prefix_hash != 0ull &&
-                    prev_sl.req && prev_sl.req->prefill_offset < 1024u) {
-                    for (uint32_t s = 0u; s < max_batch; ++s) {
-                        if (s == (uint32_t)last_prefill_slot) continue;
-                        if (slots[s].state == SlotState::PREFILLING &&
-                            slots[s].prefix_hash == prev_sl.prefix_hash) {
-                            chosen = (uint32_t)last_prefill_slot;
-                            ++prefill_leader_streak;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (chosen == max_batch) {
-                prefill_leader_streak = 0u;
-                for (uint32_t k = 0u; k < max_batch; ++k) {
-                    const uint32_t idx = (rr_prefill_cursor + k) % max_batch;
-                    if (slots[idx].state == SlotState::PREFILLING) {
-                        rr_prefill_cursor = (idx + 1u) % max_batch;
-                        chosen = idx;
-                        break;
-                    }
-                }
-            }
-            if (chosen < max_batch) {
-                last_prefill_slot = (int32_t)chosen;
-                did_work = run_prefill_slice(slots[chosen], n_decoding) || did_work;
-            }
+            did_work = run_prefill_ragged_wave(n_decoding) || did_work;
         } else {
             last_prefill_slot = -1;
             prefill_leader_streak = 0u;
