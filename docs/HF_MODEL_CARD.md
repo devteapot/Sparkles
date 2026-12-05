@@ -28,11 +28,11 @@ This repository hosts pre-quantized **`Q4GB10` v1** single-file checkpoints of [
 
 All checkpoints use `Q4GB10_HFLAG_PLE_EXTERNAL` so the 20.48B-parameter Layer-1 PLE n-gram table is read from the upstream `Qwen/Qwen4-35B-A3B` safetensors shards via `--ple-dir` (or pre-baked once into `qwen4_ple_fp8.bin` via `--save-ple-fp8` and loaded in **`~2.8 s`** warm via `--ple-fp8-file`, saving **20 GiB** of unified RAM with `0.000e+00` parity).
 
-| File | Size | Recipe | Recommended Use | `c1` Decode (`mtp=0` / `mtp=1` / `DFlash2 NVFP4`) | Peak RAM (`--ple-fp8-file --kv-fp8 --indexer-fp8`) |
+| File | Size | Recipe | Recommended Use | `c1` Decode (`mtp=0` / `BF16-GDN` / `mtp=1` / `DFlash2 NVFP4`) | Peak RAM (`--ple-fp8-file --kv-fp8 --indexer-fp8`) |
 |---|---:|---|---|---:|---:|
-| **`qwen4_recipe_b_plus.q4gb10`** | **21 GB** | **`Recipe B+`** *(Recommended)* | Best quality + speed + concurrency (`7/7` needles, `7.1K` prefill, flat `128K` ctx, `c1..c32`, batched `--mtp 1`, OpenAI server) | **`77.9`** / **`98.6`** / **`139.5–282.4 tok/s`** | **`43.6 GB`** (`47.0 GB` @ 128K, `47.55 GB` @ `c32`) |
-| **`qwen4_recipe_b.q4gb10`** | **20 GB** | **`Recipe B`** | Peak plain decode (`86.7` plain, `108.8` `mtp=1`, `585.1` `c32`) | **`86.7`** / **`108.8 tok/s`** | **`43.3 GB`** (`47.24 GB` @ `c32`) |
-| **`qwen4_recipe_c.q4gb10`** | **21 GB** | **`Recipe C`** | Conservative FP8-all-dense baseline (`KL=0.121`, `ΔNLL=+0.0088`) | `70.0` / `97.2 tok/s` | `66.4 GB` (BF16 PLE) |
+| **`qwen4_recipe_b_plus.q4gb10`** | **21 GB** | **`Recipe B+`** *(Recommended)* | Best quality + speed + concurrency (`7/7`+`128K` needles, `7.7K`/`8.3K` prefill, flat `128K` unpaged & paged SSE, `c1..c32`, `--gdn-state-bf16`, batched `--mtp 1` & `c2..c4 --dflash2`, speculative OpenAI server) | **`77.8`** / **`79.2`** / **`98.2`** / **`138.8–283.9 tok/s`** | **`43.6 GB`** (`46.9 GB` @ 128K, `46.55–49.4 GB` @ `c32` BF16-GDN) |
+| **`qwen4_recipe_b.q4gb10`** | **20 GB** | **`Recipe B`** | Peak plain decode (`86.7` plain, `108.8` `mtp=1`, `585.1` `c32`) | **`86.7`** / `—` / **`108.8 tok/s`** | **`43.3 GB`** (`47.24 GB` @ `c32`) |
+| **`qwen4_recipe_c.q4gb10`** | **21 GB** | **`Recipe C`** | Conservative FP8-all-dense baseline (`KL=0.121`, `ΔNLL=+0.0088`) | `70.0` / `—` / `97.2 tok/s` | `66.4 GB` (BF16 PLE) |
 
 ---
 
@@ -56,33 +56,35 @@ Unlike external Spark checkpoints (`RadixArk/Qwen4-35B-A3B-NVFP4` and `Qwen/Qwen
 
 ---
 
-## Verified DGX Spark (GB10, CUDA 13.5) Sprint 5C Solo Performance Summary
+## Verified DGX Spark (GB10, CUDA 13.5) Sprint 6D Solo Performance Summary
 
-Measured uncontested on `spark-2b4e` (unified `autoresearch/gb10-opt` `6cbbee4`, 0 warnings, 0 `ptxas` spills, **`8/8` engine parity**, **`5/5` serving parity**, **`14/14` tokenizer parity**, **`9/9` live server E2E**, **`7/7` exact needles**, **`5/5` bit-exact prefill determinism**, **`0` diffs `SWITCH` vs eager**).
+Measured uncontested under `/tmp/qwen4_gpu.lock` on `spark-2b4e` (unified `autoresearch/gb10-opt` `e6dd804`, 0 warnings, 0 `ptxas` spills, **`9/9` engine parity**, **`8/8` serving parity**, **`14/14` tokenizer parity**, **`11/11` live server E2E**, **`7/7` + `128K` exact needles**, **`5/5` bit-exact 8K prefill determinism**, **`0` diffs `SWITCH` vs eager**).
 
-### Single-User (`c1`), Context Scaling & Needles (`Recipe B+`, `--ple-fp8-file --kv-fp8 --indexer-fp8`)
+### Single-User (`c1`), Prefill, Context Scaling & Needles (`Recipe B+`, `--ple-fp8-file --kv-fp8 --indexer-fp8`)
 
-| Benchmark | Prefill (tok/s) | `mtp=0` Decode | `mtp=1` Decode | `DFlash2` NVFP4+`SWITCH` | Peak GPU RAM | Verification |
+| Benchmark | Prefill (tok/s) | `mtp=0` Decode | `mtp=1` Decode | `DFlash2` NVFP4+`SWITCH` / `--gdn-state-bf16` | Peak GPU RAM | Verification |
 |---|---:|---:|---:|---:|---:|---|
-| **Short (`c1`, 6-prompt mean)** | — | **`77.94 tok/s`** | **`98.61 tok/s`** (`80.2%`) | **`139.49 tok/s`** (`281.0`/`282.4` JSON, `137.5` math, `116.3` code) | **`43.63 GB`** | `8/8` parity, `0` diffs `SWITCH` vs eager |
-| **4K (`4,096` tok)** | **`7,082`** (`0.58 s`) | — | — | — | `45.5 GB` | `5/5` bit-exact prefill determinism |
-| **8K (`8,192` tok)** | **`7,041` / `7,135` (c8K)** | **`77.46 tok/s`** | — | — | `45.6 GB` | **`3/3` needles PASS** (+ `1/1` @ 2.5K) |
-| **32K (`32,768` tok)** | **`6,753`** (`4.85 s`) | **`73.85 tok/s`** *(needle: `76.81`)* | **`77.78–90.29 tok/s`** | **`134.75 tok/s`** (`avg_acc=4.00`) | **`45.90 GB`** | **`3/3` needles PASS** (**`7/7` total**) |
-| **128K (`131,072` tok)** | **`5,831`** (`22.5 s`) | **`73.74 tok/s`** (**flat vs 32K!**) | **`82.10–95.16 tok/s`** | — | **`46.96–47.11 GB`** | `94.6%` retention vs short `c1` |
+| **Short (`c1`, 6-prompt mean)** | — | **`77.81 tok/s`** | **`98.17 tok/s`** (`80.2%`) | **`138.77 tok/s`** (`283.85` JSON) / **`79.21`** (`--gdn-state-bf16`) | **`43.63 / 43.60 GB`** | `9/9` parity, `0` diffs `SWITCH` vs eager |
+| **4K (`4,096` tok)** | **`7,615`** (`538 ms`) | — | — | — | `45.60 GB` | L2-hot micro-tiled HC/WY + split-N MoE |
+| **8K (`8,199` tok)** | **`7,463` / `7,739` (c8K)** | `76.14 tok/s` | — | — | `45.72 / 48.25 GB` | **`5/5` bit-exact det**, **`3/3` needles** |
+| **Ragged Multi-Req Prefill** | **`8,274` (`c4×2K`) / `8,222` (`c8×2K`) / `7,942` (`c4×4K`) / `7,892` (`c4×8K`)** | — | — | — | `~48.5 GB` | Sub-1s 8K batch prefill (`990.1 ms`), Test 9A/9B/9C |
+| **32K (`32,814` tok)** | **`7,284` / `7,577` (c8K)** | **`75.12 tok/s`** | **`105.38 tok/s`** | **`129.80 tok/s`** (`DFlash2`, `3/3`) | `45.94 / 48.47 GB` | **`3/3` needles PASS** (**`7/7` total**) |
+| **128K (`130,955` tok)** | **`6,182`** (`21.2 s`) | **`72.02 tok/s`** | **`105.08 tok/s`** | **`73.70 tok/s`** (`--gdn-state-bf16`) | **`46.97 / 46.94 GB`** | **`1/1` 128K needle PASS** (all 3 modes) |
+| **32K / 128K Live Paged SSE** | **`5,383` / `4,820`** | **`73.28` / `68.75 tok/s`** | — | *(direct `page_table` GQA-8 + FP8 TC)* | `2,400` / `8,300` pages | **`3/3` + `1/1` live paged needles PASS** |
 | **1M (`1,048,576` tok)** | *(verified alloc & run)* | — | — | — | **`60.67 GiB`** | Ring-buffered FP8 indexer + FP8 KV |
 
-### Multi-Session Concurrency, Lossless Batched MTP-1 & OpenAI Serving Server (`Recipe B+`)
+### Multi-Session Concurrency, `--gdn-state-bf16`, Batched Speculation & Live OpenAI Server (`Recipe B+`)
 
-| Concurrency / Serving Mode | `mtp=0` Agg. | `mtp=0` / User | **Batched `--mtp 1` Agg.** | **Batched `--mtp 1` / User** | Peak GPU RAM |
-|---|---:|---:|---:|---:|---:|
-| **`c1`** (`128t`) | `76.82` *(77.94 6p)* | `76.82` | **`98.61 tok/s`** (`+26.5%`) | `98.61` (`1.802` acc) | `43.63 GB` |
-| **`c2`** (`128t`) | `112.61 tok/s` | `56.30` | **`140.15 tok/s`** (**`+24.5%`**) | **`70.07`** (`1.771` acc) | `43.78 GB` |
-| **`c4`** (`128t`) | **`160.35 tok/s`** | `40.09` | **`206.39 tok/s`** (**`+28.7%`**) | **`51.60`** (`1.793` acc) | `44.07 GB` |
-| **`c8`** (`128t`) | **`244.99 tok/s`** | `30.62` | **`305.69 tok/s`** (**`+24.8%`**) | **`38.21`** (`1.790` acc, `8/8` exact) | `44.66 GB` |
-| **`c16`** (`128t` / `64t`) | **`407.44`** / **`429.68 tok/s`** | `25.46` / `26.86` | — | — | `45.52 GB` |
-| **`c32`** (`128t` / `64t`) | **`586.31`** / **`622.16 tok/s`** | `18.32` / `19.44` | — | — | **`47.55 GB`** |
-| **`c4 @ 32K`** (`131K` KV) | **`203.20 tok/s`** | **`50.80`** | — | Prefill: **`6,756 tok/s`** | **`47.29 GB`** |
-| **`sparkles_server` OpenAI SSE** | **`c1: 78.72`** / **`c4: 157.12 tok/s`** | `39.28` (`c4`) | **`6.98×` TTFT prefix hit** (`554.7 → 79.5 ms`) | Boot: **`3.03 s`** (`9/9` E2E) | `46.34 GB` |
+| Concurrency / Serving Mode | `mtp=0` FP32 GDN (`agg` / `user`) | `mtp=0` `--gdn-state-bf16` (`agg`, RAM Δ) | **Batched Spec (`--mtp 1` / `--dflash2`)** | Peak GPU RAM |
+|---|---:|---:|---:|---:|
+| **`c1`** (`128t`) | `76.47` (`77.81` 6p) | **`79.26 tok/s`** (`-0.03 GB`) | `mtp1`: **`98.17`** / `DFlash2`: **`138.77`** (`283.9` JSON) | `43.63 / 43.60 GB` |
+| **`c2`** (`128t` / `256t` DF) | `112.37` (`56.19`) | — | `mtp1`: **`132.40`** / `DFlash2`: **`374.2` JSON, `207.8` math, `192.4` code** | `43.75 GB` |
+| **`c4`** (`128t` / `256t` DF) | **`164.16`** (`41.04`) | **`172.28 tok/s`** (`-0.13 GB`) | `mtp1`: **`200.71`** / `DFlash2`: **`733.3` (`738.1` BF16) JSON, `412.3` code (BF16), `352.7` math (BF16)** | `44.00 / 43.87 GB` |
+| **`c8`** (`128t`) | `226.47` (`28.31`) | — | `mtp1`: **`277.69 tok/s`** (`34.7/user`) | `44.50 GB` |
+| **`c16`** (`128t` / `64t` `c1K`) | `323.12` | **`466.35` / `490.85 tok/s`** (`-0.50 GB`) | — | `45.52 / 45.02 GB` |
+| **`c32`** (`128t` / `64t` `c4K`) | `546.18` / `589.60` | **`649.81` / `702.93 tok/s`** (**`-1.00 GB`**) | — | `50.43 / 49.43 GB` |
+| **`c4 @ 32K`** (`131K` KV) | **`181.41 tok/s`** (`45.35/user`) | Prefill: **`7,590 tok/s`** | — | `50.11 GB` |
+| **`sparkles_server` Live SSE (`c1` & `c2/c4/c8`)** | `c1: 77.67` / `c4: 154.63` / `c8: 232.25` | Boot: **`3.28 s`** (`11/11` E2E PASS) | `c1 --dflash2`: **`136.45` mean (`189.9`/`227.4` JSON)**; `--mtp 1`: **`135.9` c2 / `199.5` c4 / `277.8` c8** | `45.22 GB` |
 
 ---
 
@@ -98,10 +100,10 @@ Measured uncontested on `spark-2b4e` (unified `autoresearch/gb10-opt` `6cbbee4`,
 ## Quickstart
 
 ```bash
-# 1. Clone, build engine + OpenAI server, and run parity suites (requires CUDA 13.5 on DGX Spark GB10)
+# 1. Clone, build engine + OpenAI server, and run all parity suites (CUDA 13.5 on DGX Spark GB10)
 git clone https://github.com/devteapot/Sparkles.git
 cd Sparkles
-make clean && make -j8 all build/test_engine_parity build/test_serving_engine
+make clean && make -j8 all build/test_engine_parity build/sparkles_server build/test_serving_engine
 make test && make test-serving
 
 # 2. Download Recipe B+ checkpoint, upstream tokenizer/PLE shards, and optional DFlash2 drafter
@@ -115,32 +117,33 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dfla
   --ple-dir models/Qwen4-35B-A3B \
   --save-ple-fp8 models/qwen4_ple_fp8.bin
 
-# 4. Launch OpenAI-compatible HTTP/SSE serving server (continuous batching, paged KV, prefix cache, tool calling)
+# 4. Launch speculative OpenAI-compatible HTTP/SSE server (NVFP4 DFlash2+SWITCH or --mtp 1)
 ./build/sparkles_server \
   --model models/qwen4_recipe_b_plus.q4gb10 \
   --ple-fp8-file models/qwen4_ple_fp8.bin \
   --tokenizer-dir models/Qwen4-35B-A3B \
   --kv-fp8 --indexer-fp8 \
-  --max-batch 16 --max-ctx 16384 \
+  --dflash2 models/Qwen4-35B-A3B-Dflash2 --dflash2-adaptive --suffix-spec \
+  --max-batch 8 --max-ctx 16384 \
   --host 127.0.0.1 --port 8000
 
-# 5. Standalone CLI: NVFP4 DFlash2 + Adaptive + SuffixIndex + CUDA 13.5 SWITCH (139.5 mean / 282.4 tok/s JSON!)
+# 5. Standalone CLI: Lossless batched c4 DFlash2 + --gdn-state-bf16 (738.1 tok/s JSON / 412.3 code!)
 ./build/qwen4_engine \
   --model models/qwen4_recipe_b_plus.q4gb10 \
   --ple-fp8-file models/qwen4_ple_fp8.bin \
-  --kv-fp8 --indexer-fp8 \
-  --dflash2 models/Qwen4-35B-A3B-Dflash2 --dflash2-nvfp4 \
+  --kv-fp8 --indexer-fp8 --gdn-state-bf16 \
+  --batch 4 --dflash2 models/Qwen4-35B-A3B-Dflash2 --dflash2-nvfp4 \
   --dflash2-adaptive --suffix-spec \
   --token-ids-file prompt_ids.txt \
-  --max-tokens 128 --bench
+  --max-tokens 256 --bench
 
-# 6. Standalone CLI: Lossless batched speculative decoding (--batch 8 --mtp 1: 305.7 tok/s, 8/8 bit-exact!)
+# 6. Standalone CLI: High-concurrency c32 with --gdn-state-bf16 (649.8-702.9 tok/s, -1.00 GB RAM!)
 ./build/qwen4_engine \
   --model models/qwen4_recipe_b_plus.q4gb10 \
   --ple-fp8-file models/qwen4_ple_fp8.bin \
-  --kv-fp8 --indexer-fp8 \
-  --batch 8 --mtp 1 --batch-prompts-file bench/prompts.json \
-  --max-tokens 128 --bench
+  --kv-fp8 --indexer-fp8 --gdn-state-bf16 \
+  --batch 32 --batch-prompts-file bench/prompts.json \
+  --max-tokens 128 --bench-reps 3 --bench
 ```
 
 ---
