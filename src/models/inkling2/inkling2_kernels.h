@@ -6,6 +6,7 @@
 #include "inkling2_config.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -378,6 +379,285 @@ void launch_swa_verify_commit_all(const __nv_bfloat16* d_verify_k,
                                   uint32_t start_pos,
                                   uint32_t acc,
                                   cudaStream_t stream);
+
+/* ============================================================================
+ * 15. Per-Token-Head (D=128) Dynamic FP8 E4M3 KV Cache Kernels
+ *     Full paged KV: data  [num_pages, 8_full, 16_page, 8_hkv, 128] (__nv_fp8_e4m3)
+ *                    scale [num_pages, 8_full, 16_page, 8_hkv]      (float)
+ *     Sliding ring:  data  [max_batch, 40_swa, 1024_win, 8_hkv, 128] (__nv_fp8_e4m3)
+ *                    scale [max_batch, 40_swa, 1024_win, 8_hkv]      (float)
+ * ============================================================================ */
+
+/* Fuses K L2Clip + V UnweightedRMSNorm + per-(tok,head) FP8 quant + scale store to paged full KV */
+void launch_kv_norm_store_full_fp8(const __nv_bfloat16* d_k_in,     /* [M, 8, 128] */
+                                   const __nv_bfloat16* d_v_in,     /* [M, 8, 128] */
+                                   __nv_fp8_e4m3* d_pool_k_fp8,     /* [num_pages, 8_full, 16, 8, 128] */
+                                   __nv_fp8_e4m3* d_pool_v_fp8,
+                                   float* d_pool_k_scale,           /* [num_pages, 8_full, 16, 8] */
+                                   float* d_pool_v_scale,
+                                   uint32_t full_idx,
+                                   const int32_t* d_page_tables,    /* [max_batch, max_pages_per_seq] */
+                                   uint32_t max_pages_per_seq,
+                                   const uint32_t* d_slot_ids,      /* [M] (or nullptr -> slot0) */
+                                   const uint32_t* d_pos,           /* [M] */
+                                   uint32_t M,
+                                   cudaStream_t stream);
+
+/* Fuses K L2Clip + V UnweightedRMSNorm + per-(tok,head) FP8 quant + scale store to sliding ring */
+void launch_kv_norm_store_sliding_fp8(const __nv_bfloat16* d_k_in,  /* [M, 8, 128] */
+                                      const __nv_bfloat16* d_v_in,  /* [M, 8, 128] */
+                                      __nv_fp8_e4m3* d_ring_k_fp8,  /* [max_batch, 40, 1024, 8, 128] */
+                                      __nv_fp8_e4m3* d_ring_v_fp8,
+                                      float* d_ring_k_scale,        /* [max_batch, 40, 1024, 8] */
+                                      float* d_ring_v_scale,
+                                      uint32_t swa_idx,
+                                      const uint32_t* d_slot_ids,   /* [M] (or nullptr -> slot0) */
+                                      const uint32_t* d_pos,        /* [M] */
+                                      uint32_t M,
+                                      cudaStream_t stream);
+
+/* Quantize & commit last min(M, 1024) post-norm BF16 K/V scratch into FP8 sliding ring + scales */
+void launch_kv_ring_commit_sliding_fp8(const __nv_bfloat16* d_k_norm, /* [M, 8, 128] */
+                                       const __nv_bfloat16* d_v_norm, /* [M, 8, 128] */
+                                       __nv_fp8_e4m3* d_ring_k_fp8,   /* [max_batch, 40, 1024, 8, 128] */
+                                       __nv_fp8_e4m3* d_ring_v_fp8,
+                                       float* d_ring_k_scale,         /* [max_batch, 40, 1024, 8] */
+                                       float* d_ring_v_scale,
+                                       uint32_t swa_idx,
+                                       uint32_t sess,
+                                       uint32_t start_pos,
+                                       uint32_t M,
+                                       cudaStream_t stream);
+
+/* Full paged FP8 attention:
+ *   - is_prefill=false (decode B >= 1): split-K (B<=4) / 16-qw (B>4) 128-bit FP8 KV loads
+ *   - is_prefill=true (chunked prefill): exact-FP32 SMEM-tiled FlashAttention (24x KV reuse) */
+void launch_attn_full_fp8(const __nv_bfloat16* d_q,             /* [M, 24, 128] */
+                          const __nv_fp8_e4m3* d_pool_k_fp8,    /* [num_pages, 8_full, 16, 8, 128] */
+                          const __nv_fp8_e4m3* d_pool_v_fp8,
+                          const float* d_pool_k_scale,          /* [num_pages, 8_full, 16, 8] */
+                          const float* d_pool_v_scale,
+                          uint32_t full_idx,
+                          const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                          uint32_t max_pages_per_seq,
+                          const __nv_bfloat16* d_rel_logits,    /* [M, 24, 1024] */
+                          const float* d_sinks,                 /* [M, 24] */
+                          const __nv_bfloat16* d_gate,          /* [M, 3072] */
+                          const uint32_t* d_slot_ids,           /* [M] (or nullptr -> slot0) */
+                          const uint32_t* d_pos,                /* [M] */
+                          __nv_bfloat16* d_out,                 /* [M, 3072] (gated!) */
+                          uint32_t M,
+                          bool is_prefill,
+                          cudaStream_t stream);
+
+/* Sliding-window decode FP8 attention (128-bit FP8 ring loads + rel_logits + sink + gate) */
+void launch_attn_sliding_fp8(const __nv_bfloat16* d_q,          /* [M, 24, 128] */
+                             const __nv_fp8_e4m3* d_ring_k_fp8, /* [max_batch, 40, 1024, 8, 128] */
+                             const __nv_fp8_e4m3* d_ring_v_fp8,
+                             const float* d_ring_k_scale,       /* [max_batch, 40, 1024, 8] */
+                             const float* d_ring_v_scale,
+                             uint32_t swa_idx,
+                             const __nv_bfloat16* d_rel_logits, /* [M, 24, 1024] */
+                             const float* d_sinks,              /* [M, 24] */
+                             const __nv_bfloat16* d_gate,       /* [M, 3072] */
+                             const uint32_t* d_slot_ids,        /* [M] (or nullptr -> slot0) */
+                             const uint32_t* d_pos,             /* [M] */
+                             __nv_bfloat16* d_out,              /* [M, 3072] (gated!) */
+                             uint32_t M,
+                             cudaStream_t stream);
+
+/* Sliding-window chunked prefill FP8 attention:
+ *   past (kp < start_pos) from FP8 ring + scales; current chunk (kp >= start_pos) from BF16 scratch */
+void launch_attn_sliding_prefill_fp8(const __nv_bfloat16* d_q,          /* [M, 24, 128] */
+                                     const __nv_fp8_e4m3* d_ring_k_fp8, /* [max_batch, 40, 1024, 8, 128] */
+                                     const __nv_fp8_e4m3* d_ring_v_fp8,
+                                     const float* d_ring_k_scale,       /* [max_batch, 40, 1024, 8] */
+                                     const float* d_ring_v_scale,
+                                     const __nv_bfloat16* d_chunk_k,    /* [M, 8, 128] normalized BF16 */
+                                     const __nv_bfloat16* d_chunk_v,    /* [M, 8, 128] normalized BF16 */
+                                     uint32_t swa_idx,
+                                     uint32_t sess,
+                                     uint32_t start_pos,
+                                     const __nv_bfloat16* d_rel_logits, /* [M, 24, 1024] */
+                                     const float* d_sinks,              /* [M, 24] */
+                                     const __nv_bfloat16* d_gate,       /* [M, 3072] */
+                                     __nv_bfloat16* d_out,              /* [M, 3072] (gated!) */
+                                     uint32_t M,
+                                     cudaStream_t stream);
+
+/* Copy an FP8 full-attention paged KV page (data + scales across all 8 full layers, 16 tokens) */
+void launch_copy_kv_page_fp8(__nv_fp8_e4m3* d_pool_k_fp8,
+                             __nv_fp8_e4m3* d_pool_v_fp8,
+                             float* d_pool_k_scale,
+                             float* d_pool_v_scale,
+                             int32_t dst_page,
+                             int32_t src_page,
+                             cudaStream_t stream);
+
+/* ============================================================================
+ * 16. Multi-Slot Batched Verify (B slots x K_ver=8 tokens = M = B*8) Kernels
+ *     Token index m = b * 8 + k (0 <= b < B, 0 <= k < 8),
+ *     slot = d_slot_ids[b], position = d_base_pos[b] + k.
+ * ============================================================================ */
+
+/* Zero-sync GPU input prep for B-slot x 8-token batched DSpark verify */
+void launch_prep_verify_batch_inputs(const int32_t* d_anchor_toks, /* [B] */
+                                     const int32_t* d_draft_out,   /* [B, 7] */
+                                     const uint32_t* d_base_pos,   /* [B] */
+                                     const uint32_t* d_batch_slots,/* [B] */
+                                     int32_t* d_tok_in,            /* [B * 8] */
+                                     uint32_t* d_pos_in,           /* [B * 8] */
+                                     uint32_t* d_slot_in,          /* [B * 8] */
+                                     uint32_t B,
+                                     cudaStream_t stream);
+
+/* Read-only static short-conv across B slots x 8 tokens (zero state mutation; saves pre-conv inputs) */
+void launch_static_sconv_verify_batch(const __nv_bfloat16* d_x,    /* [B * 8, C] */
+                                      const float* d_w,            /* [C, 4] FP32 */
+                                      const float* d_state_pool,   /* [max_batch, state_stride] */
+                                      uint32_t state_stride,
+                                      uint32_t state_offset,
+                                      const uint32_t* d_slot_ids,  /* [B] */
+                                      __nv_bfloat16* d_out,        /* [B * 8, C] */
+                                      __nv_bfloat16* d_save_in,    /* [B * 8, C] (optional) */
+                                      uint32_t B, uint32_t C,
+                                      cudaStream_t stream);
+
+/* Read-only dynamic short-conv across B slots x 8 tokens (zero state mutation; saves pre-conv inputs) */
+void launch_dynamic_sconv_verify_batch(const __nv_bfloat16* d_x,     /* [B * 8, 1024] */
+                                       const float* d_dyn_w,         /* [B * 8, 8, 4] FP32 */
+                                       const __nv_bfloat16* d_stat_w,/* [4, 1024] BF16 */
+                                       const float* d_state_pool,    /* [max_batch, state_stride] */
+                                       uint32_t state_stride,
+                                       uint32_t state_offset,
+                                       const uint32_t* d_slot_ids,   /* [B] */
+                                       __nv_bfloat16* d_out,         /* [B * 8, 1024] */
+                                       __nv_bfloat16* d_save_in,     /* [B * 8, 1024] (optional) */
+                                       uint32_t B,
+                                       cudaStream_t stream);
+
+/* Unified read-only sconv verify across B slots x 8 tokens:
+ *   dispatches to dynamic sconv when d_dyn_w != nullptr, otherwise static sconv. */
+void launch_sconv_verify_batch(const __nv_bfloat16* d_x,           /* [B * 8, C] */
+                               const float* d_static_w,            /* [C, 4] FP32 (static) or nullptr */
+                               const float* d_dyn_w,               /* [B * 8, 8, 4] FP32 (dynamic) or nullptr */
+                               const __nv_bfloat16* d_dyn_stat_w,  /* [4, 1024] BF16 (dynamic) or nullptr */
+                               const float* d_state_pool,          /* [max_batch, state_stride] */
+                               uint32_t state_stride,
+                               uint32_t state_offset,
+                               const uint32_t* d_slot_ids,         /* [B] */
+                               __nv_bfloat16* d_out,               /* [B * 8, C] */
+                               __nv_bfloat16* d_save_in,           /* [B * 8, C] (optional) */
+                               uint32_t B, uint32_t C,
+                               cudaStream_t stream);
+
+/* Single-launch exact sconv prefix commit across all 48 logical layers and B slots.
+ * Per-layer d_verify_in layout (stride vin_max_batch * 53248 BF16 per logical layer):
+ *   K    at +0                       [vin_max_batch, 8, 1024]
+ *   V    at +vin_max_batch * 8192    [vin_max_batch, 8, 1024]
+ *   ATTN at +vin_max_batch * 16384   [vin_max_batch, 8, 2304]
+ *   MLP  at +vin_max_batch * 34816   [vin_max_batch, 8, 2304]
+ * (When vin_max_batch == 1, matches single-slot SCONV_VIN_* layout identically.) */
+void launch_sconv_commit_prefix_batch(float* d_sconv_pool,             /* [max_batch, state_stride] */
+                                      uint32_t state_stride,
+                                      const __nv_bfloat16* d_verify_in,/* [48, vin_max_batch * 53248] */
+                                      uint32_t vin_max_batch,
+                                      const uint32_t* d_slot_ids,      /* [B] */
+                                      const uint32_t* d_accept_lens,   /* [B], each in 1..8 */
+                                      uint32_t B,
+                                      cudaStream_t stream);
+
+/* Causal-within-block-8 sliding-window verify attention across B slots (ZERO ring mutation) */
+void launch_attn_sliding_verify_batch(const __nv_bfloat16* d_q,          /* [B * 8, 24, 128] */
+                                      const __nv_bfloat16* d_ring_k,     /* [max_batch, 40, 1024, 8, 128] */
+                                      const __nv_bfloat16* d_ring_v,
+                                      const __nv_bfloat16* d_verify_k,   /* [B * 8, 8, 128] normalized BF16 */
+                                      const __nv_bfloat16* d_verify_v,   /* [B * 8, 8, 128] normalized BF16 */
+                                      uint32_t swa_idx,
+                                      const uint32_t* d_slot_ids,        /* [B] */
+                                      const uint32_t* d_base_pos,        /* [B] */
+                                      const __nv_bfloat16* d_rel_logits, /* [B * 8, 24, 1024] */
+                                      const float* d_sinks,              /* [B * 8, 24] */
+                                      const __nv_bfloat16* d_gate,       /* [B * 8, 3072] */
+                                      __nv_bfloat16* d_out,              /* [B * 8, 3072] (gated!) */
+                                      uint32_t B,
+                                      cudaStream_t stream);
+
+void launch_attn_sliding_verify_batch_fp8(const __nv_bfloat16* d_q,          /* [B * 8, 24, 128] */
+                                          const __nv_fp8_e4m3* d_ring_k_fp8, /* [max_batch, 40, 1024, 8, 128] */
+                                          const __nv_fp8_e4m3* d_ring_v_fp8,
+                                          const float* d_ring_k_scale,       /* [max_batch, 40, 1024, 8] */
+                                          const float* d_ring_v_scale,
+                                          const __nv_bfloat16* d_verify_k,   /* [B * 8, 8, 128] normalized BF16 */
+                                          const __nv_bfloat16* d_verify_v,   /* [B * 8, 8, 128] normalized BF16 */
+                                          uint32_t swa_idx,
+                                          const uint32_t* d_slot_ids,        /* [B] */
+                                          const uint32_t* d_base_pos,        /* [B] */
+                                          const __nv_bfloat16* d_rel_logits, /* [B * 8, 24, 1024] */
+                                          const float* d_sinks,              /* [B * 8, 24] */
+                                          const __nv_bfloat16* d_gate,       /* [B * 8, 3072] */
+                                          __nv_bfloat16* d_out,              /* [B * 8, 3072] (gated!) */
+                                          uint32_t B,
+                                          cudaStream_t stream);
+
+/* Single-launch exact sliding-window KV ring commit across all 40 SWA layers and B slots.
+ * d_verify_k / d_verify_v layout: [40_swa, verify_max_batch, 8, 8_hkv, 128_D] BF16. */
+void launch_swa_verify_commit_batch(const __nv_bfloat16* d_verify_k,
+                                    const __nv_bfloat16* d_verify_v,
+                                    uint32_t verify_max_batch,
+                                    __nv_bfloat16* d_ring_k,
+                                    __nv_bfloat16* d_ring_v,
+                                    const uint32_t* d_slot_ids,      /* [B] */
+                                    const uint32_t* d_base_pos,      /* [B] */
+                                    const uint32_t* d_accept_lens,   /* [B], each in 1..8 */
+                                    uint32_t B,
+                                    cudaStream_t stream);
+
+void launch_swa_verify_commit_batch_fp8(const __nv_bfloat16* d_verify_k,
+                                        const __nv_bfloat16* d_verify_v,
+                                        uint32_t verify_max_batch,
+                                        __nv_fp8_e4m3* d_ring_k_fp8,
+                                        __nv_fp8_e4m3* d_ring_v_fp8,
+                                        float* d_ring_k_scale,
+                                        float* d_ring_v_scale,
+                                        const uint32_t* d_slot_ids,      /* [B] */
+                                        const uint32_t* d_base_pos,      /* [B] */
+                                        const uint32_t* d_accept_lens,   /* [B], each in 1..8 */
+                                        uint32_t B,
+                                        cudaStream_t stream);
+
+/* Causal full-attention verify across B slots x 8 tokens (24x SMEM KV reuse + Split-K for B<=12) */
+void launch_attn_full_verify_batch(const __nv_bfloat16* d_q,             /* [B * 8, 24, 128] */
+                                   const __nv_bfloat16* d_pool_k,        /* [num_pages, 8_full, 16, 8, 128] */
+                                   const __nv_bfloat16* d_pool_v,
+                                   uint32_t full_idx,
+                                   const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                                   uint32_t max_pages_per_seq,
+                                   const __nv_bfloat16* d_rel_logits,    /* [B * 8, 24, 1024] */
+                                   const float* d_sinks,                 /* [B * 8, 24] */
+                                   const __nv_bfloat16* d_gate,          /* [B * 8, 3072] */
+                                   const uint32_t* d_slot_ids,           /* [B] */
+                                   const uint32_t* d_base_pos,           /* [B] */
+                                   __nv_bfloat16* d_out,                 /* [B * 8, 3072] (gated!) */
+                                   uint32_t B,
+                                   cudaStream_t stream);
+
+void launch_attn_full_verify_batch_fp8(const __nv_bfloat16* d_q,             /* [B * 8, 24, 128] */
+                                       const __nv_fp8_e4m3* d_pool_k_fp8,    /* [num_pages, 8_full, 16, 8, 128] */
+                                       const __nv_fp8_e4m3* d_pool_v_fp8,
+                                       const float* d_pool_k_scale,          /* [num_pages, 8_full, 16, 8] */
+                                       const float* d_pool_v_scale,
+                                       uint32_t full_idx,
+                                       const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                                       uint32_t max_pages_per_seq,
+                                       const __nv_bfloat16* d_rel_logits,    /* [B * 8, 24, 1024] */
+                                       const float* d_sinks,                 /* [B * 8, 24] */
+                                       const __nv_bfloat16* d_gate,          /* [B * 8, 3072] */
+                                       const uint32_t* d_slot_ids,           /* [B] */
+                                       const uint32_t* d_base_pos,           /* [B] */
+                                       __nv_bfloat16* d_out,                 /* [B * 8, 3072] (gated!) */
+                                       uint32_t B,
+                                       cudaStream_t stream);
 
 } /* namespace ink2 */
 } /* namespace sparkles */
