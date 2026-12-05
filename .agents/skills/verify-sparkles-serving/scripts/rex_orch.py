@@ -642,6 +642,86 @@ def _bar(used: float, total: float, width: int = 20) -> str:
     return "[" + ("█" * filled) + ("░" * (width - filled)) + "]"
 
 
+def compute_kv_headroom_metrics(health: dict[str, Any]) -> dict[str, Any]:
+    """Compute live KV page utilization and remaining per-tier (128K/256K/1M) concurrent headroom."""
+    kv_u = max(0, int(health.get("kv_pages_used") or 0))
+    kv_t = max(0, int(health.get("kv_pages_total") or 0))
+    kv_free = max(0, kv_t - kv_u)
+    page_toks = max(1, int(health.get("kv_page_tokens") or 16))
+    used_pct = (100.0 * kv_u / kv_t) if kv_t > 0 else 0.0
+    free_toks = kv_free * page_toks
+    total_toks = kv_t * page_toks
+    return {
+        "kv_pages_used": kv_u,
+        "kv_pages_total": kv_t,
+        "kv_pages_free": kv_free,
+        "kv_page_tokens": page_toks,
+        "kv_used_pct": used_pct,
+        "free_tokens": free_toks,
+        "total_tokens": total_toks,
+        "rem_128k": int(free_toks // 131072),
+        "rem_256k": int(free_toks // 262144),
+        "rem_1m": int(free_toks // 1048576),
+        "rem_128k_f": free_toks / 131072.0,
+        "rem_256k_f": free_toks / 262144.0,
+        "rem_1m_f": free_toks / 1048576.0,
+    }
+
+
+def _format_spec_tier_breakdown(
+    health: dict[str, Any],
+    prev_health: dict[str, Any] | None = None,
+    dt_s: float = 0.0,
+) -> str:
+    """Format `DF2: <steps> (<acc>%) | MTP1: <steps> (<acc>%)` plus draft/accept totals and live rate."""
+    df_steps = int(health.get("spec_dflash2_steps") or 0)
+    mtp_steps = int(health.get("spec_batch_mtp_steps") or 0)
+    s_acc = int(health.get("spec_accepted_tokens") or 0)
+    s_drf = int(health.get("spec_drafted_tokens") or 0)
+    tot_steps = df_steps + mtp_steps
+    acc_rate = (100.0 * s_acc / s_drf) if s_drf > 0 else 0.0
+    avg_acc = (s_acc / tot_steps) if tot_steps > 0 else 0.0
+
+    # Use exact per-tier draft/accept counters when exposed by /health; otherwise attribute cleanly.
+    df_drf_opt = health.get("spec_dflash2_drafted_tokens")
+    df_acc_opt = health.get("spec_dflash2_accepted_tokens")
+    mtp_drf_opt = health.get("spec_batch_mtp_drafted_tokens")
+    mtp_acc_opt = health.get("spec_batch_mtp_accepted_tokens")
+
+    if df_drf_opt is not None and df_acc_opt is not None:
+        df_drf = int(df_drf_opt or 0)
+        df_acc = int(df_acc_opt or 0)
+        df_pct = f"{(100.0 * df_acc / df_drf):.1f}%" if df_drf > 0 else "0.0%"
+    elif df_steps > 0 and mtp_steps == 0:
+        df_pct = f"{acc_rate:.1f}%"
+    elif df_steps > 0 and mtp_steps > 0:
+        df_pct = f"~{acc_rate:.1f}%"
+    else:
+        df_pct = "0.0%"
+
+    if mtp_drf_opt is not None and mtp_acc_opt is not None:
+        mtp_drf = int(mtp_drf_opt or 0)
+        mtp_acc = int(mtp_acc_opt or 0)
+        mtp_pct = f"{(100.0 * mtp_acc / mtp_drf):.1f}%" if mtp_drf > 0 else "0.0%"
+    elif mtp_steps > 0 and df_steps == 0:
+        mtp_pct = f"{acc_rate:.1f}%"
+    elif df_steps > 0 and mtp_steps > 0:
+        mtp_pct = f"~{acc_rate:.1f}%"
+    else:
+        mtp_pct = "0.0%"
+
+    rate_str = ""
+    if prev_health is not None and dt_s > 0.1:
+        d_acc = s_acc - int(prev_health.get("spec_accepted_tokens") or 0)
+        if d_acc > 0:
+            rate_str = f" · +{d_acc / dt_s:.0f} acc/s"
+
+    return (
+        f"DF2: {df_steps:,} ({df_pct}) | MTP1: {mtp_steps:,} ({mtp_pct}) · "
+        f"acc={s_acc:,}/{s_drf:,} ({acc_rate:.1f}%, {avg_acc:.2f}/step{rate_str})"
+    )
+
+
 def render_health_frame(
     url: str,
     health: dict[str, Any] | None,
@@ -674,19 +754,49 @@ def render_health_frame(
         lines.append(f"  Status : {C_YELLOW}WAITING / OFFLINE{C_RST} (polling /health...)")
     else:
         model = str(health.get("model") or "unknown")
-        kv_mode = (
-            "NVFP4"
-            if health.get("kv_nvfp4")
-            else ("FP8" if health.get("kv_fp8") else "BF16")
+        kv_nvfp4 = bool(health.get("kv_nvfp4"))
+        kv_fp8 = bool(health.get("kv_fp8"))
+        gdn_bf16 = bool(health.get("gdn_state_bf16"))
+        has_df2 = bool(health.get("dflash2"))
+        has_df2_nvfp4 = bool(health.get("dflash2_nvfp4"))
+        has_bdf2 = bool(health.get("batch_dflash2"))
+        bdf2_cap = int(health.get("batch_dflash2_cap") or (1 if has_df2 else 0))
+        has_mtp = bool(health.get("batch_mtp"))
+        mtp_cap = int(health.get("batch_mtp_cap") or 0)
+
+        kv_badge = (
+            f"{C_CYAN}[kv_nvfp4]{C_RST}"
+            if kv_nvfp4
+            else (f"{C_GREEN}[kv_fp8]{C_RST}" if kv_fp8 else f"{C_DIM}[kv_bf16]{C_RST}")
         )
-        dflash = "ON" if health.get("dflash2") else "OFF"
-        gdn = "BF16" if health.get("gdn_state_bf16") else "FP32"
+        gdn_badge = (
+            f"{C_GREEN}[gdn_state_bf16]{C_RST}" if gdn_bf16 else f"{C_DIM}[gdn_fp32]{C_RST}"
+        )
+        if has_df2:
+            df_tag = "DF2:NVFP4" if has_df2_nvfp4 else "DF2"
+            df_cap_s = f":c{bdf2_cap}" if (has_bdf2 and bdf2_cap > 0) else ":ON"
+            df_badge = f"{C_GREEN}[{df_tag}{df_cap_s}]{C_RST}"
+        else:
+            df_badge = f"{C_DIM}[DF2:OFF]{C_RST}"
+        if has_mtp:
+            mtp_cap_s = f":c{mtp_cap}" if mtp_cap > 0 else ":ON"
+            mtp_badge = f"{C_GREEN}[MTP1{mtp_cap_s}]{C_RST}"
+        else:
+            mtp_badge = f"{C_DIM}[MTP1:OFF]{C_RST}"
+
         max_b = int(health.get("max_batch") or 0)
         max_c = int(health.get("max_ctx") or 0)
+        gpu_alloc_gb = float(health.get("gpu_allocated_gb") or 0.0)
         lines.append(
-            f"  Status : {C_GREEN}OK{C_RST} · {C_BOLD}{model}{C_RST} · KV={kv_mode} · DFlash2={dflash} · GDN={gdn}"
+            f"  Status : {C_GREEN}OK{C_RST} · {C_BOLD}{model}{C_RST} · max_b={max_b} · ctx={max_c:,}"
         )
-        lines.append(f"  Limits : max_batch={max_b} · max_ctx={max_c:,}")
+        lines.append(
+            f"  Badges : {kv_badge} {gdn_badge} {df_badge} {mtp_badge}"
+        )
+        kv_m = compute_kv_headroom_metrics(health)
+        lines.append(
+            f"  Engine : page={kv_m['kv_page_tokens']}tok · gpu_alloc={gpu_alloc_gb:.2f} GB"
+        )
 
         act = int(health.get("active_slots") or 0)
         dec = int(health.get("decoding_slots") or 0)
@@ -697,46 +807,42 @@ def render_health_frame(
         wait_col = C_YELLOW if wait > 0 else C_DIM
         lines.append(
             f"  Slots  : {act_col}active={act}/{max_b}{C_RST} "
-            f"(decode={dec} prefill={pre} warm={warm}) · {wait_col}waiting={wait}{C_RST}"
+            f"(dec={dec} pre={pre} warm={warm}) · {wait_col}waiting={wait}{C_RST}"
         )
 
-        kv_u = int(health.get("kv_pages_used") or 0)
-        kv_t = int(health.get("kv_pages_total") or 0)
-        kv_pct = (100.0 * kv_u / kv_t) if kv_t > 0 else 0.0
+        kv_u = kv_m["kv_pages_used"]
+        kv_t = kv_m["kv_pages_total"]
+        kv_pct = kv_m["kv_used_pct"]
         kv_col = C_RED if kv_pct >= 90.0 else (C_YELLOW if kv_pct >= 70.0 else C_CYAN)
-        ckpts = int(health.get("prefix_checkpoints") or 0)
         lines.append(
-            f"  KV Pool: {kv_col}{_bar(kv_u, kv_t, 18)}{C_RST} {kv_u:,}/{kv_t:,} ({kv_pct:4.1f}%) · ckpts={ckpts}"
+            f"  KV Pool: {kv_col}{_bar(kv_u, kv_t, 18)}{C_RST} {kv_u:,}/{kv_t:,} ({kv_pct:4.1f}%) · free={kv_m['kv_pages_free']:,}p"
+        )
+        lines.append(
+            f"  Headrm : rem 128K={kv_m['rem_128k']} ({kv_m['rem_128k_f']:.1f}x) · "
+            f"256K={kv_m['rem_256k']} ({kv_m['rem_256k_f']:.1f}x) · "
+            f"1M={kv_m['rem_1m']} ({kv_m['rem_1m_f']:.1f}x)"
         )
 
+        ckpts = int(health.get("prefix_checkpoints") or 0)
+        prot = int(health.get("protected_prefix_checkpoints") or 0)
+        prot_cap = int(health.get("protected_prefix_cap") or 0)
+        if prot_cap <= 0:
+            max_ckpts = int(health.get("max_prefix_checkpoints") or 0)
+            prot_cap = max(1, max_ckpts // 2) if max_ckpts > 0 else ckpts
         phits = int(health.get("prefix_cache_hits") or 0)
         vhits = int(health.get("visible_cache_hits") or 0)
         ahits = int(health.get("slot_affinity_hits") or 0)
         chits = int(health.get("prefix_coalesce_hits") or 0)
         ctoks = int(health.get("total_cached_tokens") or 0)
         lines.append(
-            f"  Prefix : hits={phits:,} · visible={vhits:,} · affinity={ahits:,} · coalesce={chits:,} · cached={ctoks:,} tok"
+            f"  2Q Pref: prot={prot}/{prot_cap} (ckpts={ckpts}) · hits={phits:,} · {ctoks:,} tok"
         )
-
-        df_steps = int(health.get("spec_dflash2_steps") or 0)
-        mtp_steps = int(health.get("spec_batch_mtp_steps") or 0)
-        s_acc = int(health.get("spec_accepted_tokens") or 0)
-        s_drf = int(health.get("spec_drafted_tokens") or 0)
-        tot_steps = df_steps + mtp_steps
-        acc_rate = (100.0 * s_acc / s_drf) if s_drf > 0 else 0.0
-        avg_acc = (s_acc / tot_steps) if tot_steps > 0 else 0.0
-        rate_str = ""
-        if prev_health is not None and dt_s > 0.1:
-            d_acc = s_acc - int(prev_health.get("spec_accepted_tokens") or 0)
-            if d_acc > 0:
-                rate_str = f" · +{d_acc / dt_s:.0f} acc/s"
         lines.append(
-            f"  Spec   : dflash2_steps={df_steps:,} · mtp_steps={mtp_steps:,} · "
-            f"accepted={s_acc:,}/{s_drf:,} ({acc_rate:.1f}%, {avg_acc:.2f}/step{rate_str})"
+            f"  Cache  : visible={vhits:,} · affinity={ahits:,} · coalesce={chits:,}"
         )
 
-        gpu_alloc_gb = float(health.get("gpu_allocated_gb") or 0.0)
-        lines.append(f"  Engine : gpu_allocated={gpu_alloc_gb:.2f} GB")
+        spec_line = _format_spec_tier_breakdown(health, prev_health=prev_health, dt_s=dt_s)
+        lines.append(f"  Spec   : {spec_line}")
 
     # Hardware line (GB10 GPU + Unified RAM)
     g_name = str(gpu.get("name") or "GPU")
@@ -891,9 +997,15 @@ def run_selftest(session: str = DEFAULT_SESSION) -> int:
         "model": "Qwen4-35B-A3B",
         "max_batch": 16,
         "max_ctx": 1048576,
+        "kv_page_tokens": 16,
         "kv_nvfp4": True,
         "kv_fp8": False,
         "dflash2": True,
+        "dflash2_nvfp4": True,
+        "batch_dflash2": True,
+        "batch_dflash2_cap": 4,
+        "batch_mtp": True,
+        "batch_mtp_cap": 16,
         "gdn_state_bf16": True,
         "active_slots": 4,
         "decoding_slots": 3,
@@ -901,8 +1013,9 @@ def run_selftest(session: str = DEFAULT_SESSION) -> int:
         "idle_warm_slots": 2,
         "waiting_requests": 0,
         "kv_pages_used": 1024,
-        "kv_pages_total": 65536,
+        "kv_pages_total": 90000,
         "prefix_checkpoints": 8,
+        "protected_prefix_checkpoints": 5,
         "prefix_cache_hits": 42,
         "visible_cache_hits": 12,
         "slot_affinity_hits": 19,
@@ -922,8 +1035,46 @@ def run_selftest(session: str = DEFAULT_SESSION) -> int:
         proc={"pid": os.getpid(), "rss_mb": 123.4, "fd_count": 12},
         uptime_s=42.0,
     )
-    for needle in ("Qwen4-35B-A3B", "NVFP4", "active=4/16", "1,024/65,536", "dflash2_steps=120", "accepted=480/960", "hits=42"):
+    for needle in (
+        "Qwen4-35B-A3B",
+        "[kv_nvfp4]",
+        "[gdn_state_bf16]",
+        "[DF2:NVFP4:c4]",
+        "[MTP1:c16]",
+        "active=4/16",
+        "1,024/90,000",
+        "rem 128K=10",
+        "256K=5",
+        "prot=5/8",
+        "DF2: 120 (50.0%) | MTP1: 0 (0.0%)",
+        "acc=480/960",
+        "hits=42",
+    ):
         assert needle in frame, f"Missing {needle!r} in rendered health frame:\n{frame}"
+
+    # Verify per-tier speculative breakdown when both DF2 and MTP1 counters are active
+    fake_mixed = dict(
+        fake_health,
+        protected_prefix_cap=16,
+        spec_dflash2_steps=80,
+        spec_batch_mtp_steps=40,
+        spec_dflash2_drafted_tokens=640,
+        spec_dflash2_accepted_tokens=400,
+        spec_batch_mtp_drafted_tokens=160,
+        spec_batch_mtp_accepted_tokens=120,
+        spec_drafted_tokens=800,
+        spec_accepted_tokens=520,
+    )
+    frame_mixed = render_health_frame(
+        url="http://127.0.0.1:8000",
+        health=fake_mixed,
+        gpu={"name": "NVIDIA GB10", "util_pct": 92.0, "temp_c": 64.0, "clock_mhz": 2400.0, "power_w": 58.0},
+        mem_gib=mem,
+        proc=None,
+        uptime_s=99.0,
+    )
+    for needle in ("prot=5/16", "DF2: 80 (62.5%) | MTP1: 40 (75.0%)", "acc=520/800"):
+        assert needle in frame_mixed, f"Missing {needle!r} in mixed-tier rendered health frame:\n{frame_mixed}"
 
     # 3. Live Rex round-trip (non-destructive ephemeral window in `sparkles`, zero GPU!)
     if rex_available():
