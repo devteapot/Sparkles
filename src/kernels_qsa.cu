@@ -2516,10 +2516,12 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_f1
     }
 
     /* Coalesced 128-bit uint4 gate read + sigmoid + uint4 FP16 store (2 uint4/thread!) */
+    const uint32_t h_base_e = blockIdx.x * G;
+    const uint32_t t_e = t_off + blockIdx.y;
     for (uint32_t idx = tid; idx < G * 32u; idx += 128u) {
         const uint32_t qh = idx >> 5;
         const uint32_t c8 = idx & 31u;
-        const uint64_t base = ((uint64_t)t * H + h_base + qh) * D + c8 * 8u;
+        const uint64_t base = ((uint64_t)t_e * H + h_base_e + qh) * D + c8 * 8u;
         const uint4 ov = *(const uint4*)((const __half*)s_q[qh] + c8 * 8u);
         const uint4 gv = *(const uint4*)(gate_f16 + base);
         auto gate_pair = [](uint32_t ou, uint32_t gu) -> uint32_t {
@@ -2539,6 +2541,7 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_f1
  * - Folds per-token v_scale directly into P_tilde = P * v_scale (exact algebraic identity), quantizing
  *   P_tilde to FP8 per-head per-32-key block and transposing V via hardware ldmatrix.m16n16.x2.trans.b8!
  * Grid = (Hkv, T_sparse), Block = 128 (4 warps), SMEM = 17.4 KiB. */
+template <bool PAGED = false>
 static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_fp8_d256_g8_kernel(
     __half* __restrict__ out_f16,
     const __half* __restrict__ q_f16,
@@ -2549,7 +2552,8 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_fp
     const float* __restrict__ v_scale,
     const int32_t* __restrict__ sel_blocks,
     uint32_t k_blocks, uint32_t H, uint32_t Hkv,
-    uint32_t pos0, uint32_t t_off)
+    uint32_t pos0, uint32_t t_off,
+    const int32_t* __restrict__ page_table = nullptr)
 {
     constexpr uint32_t D = 256u;
     constexpr uint32_t G = 8u;
@@ -2617,25 +2621,29 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_fp
 
     const int32_t* my_blks = sel_blocks + (uint64_t)t * k_blocks;
     const uint32_t n_blk_total = k_blocks + ((((pos + 1u) & 3u) != 0u) ? 1u : 0u);
-    const uint32_t tail_blk = pos >> 2;
-
-    const uint32_t ldm_k_row = lane & 15u;
-    const uint32_t ldm_k_c16 = (lane >> 4) * 16u;
 
     /* 2. ZERO-__syncthreads() warp-independent sparse block loop (4 warps x 8 blocks = 128 keys/iter!) */
     for (uint32_t b0 = warp * 8u; b0 < n_blk_total; b0 += 32u) {
-        uint32_t blk_id = 0u;
+        uint32_t phys_blk = 0u;
         if (lane < 8u) {
             const uint32_t bi = b0 + lane;
+            uint32_t blk_id = 0u;
             if (bi < k_blocks)         blk_id = (uint32_t)my_blks[bi];
-            else if (bi < n_blk_total) blk_id = tail_blk;
+            else if (bi < n_blk_total) blk_id = pos >> 2;
+            if constexpr (PAGED) {
+                phys_blk = (bi < n_blk_total)
+                    ? (((uint32_t)page_table[blk_id >> 2] << 2) | (blk_id & 3u))
+                    : 0u;
+            } else {
+                phys_blk = blk_id;
+            }
         }
-        const uint32_t blk_bcast = __shfl_sync(0xffffffffu, blk_id, (int)(lane >> 2));
+        const uint32_t pblk_bcast = __shfl_sync(0xffffffffu, phys_blk, (int)(lane >> 2));
         {
             const uint32_t bi = b0 + (lane >> 2);
-            const uint32_t p  = (blk_bcast << 2) + (lane & 3u);
-            const bool     ok = (bi < n_blk_total) && (p <= pos);
-            const uint32_t slot = p * Hkv + kh;
+            const bool     ok = (bi < k_blocks) || ((bi < n_blk_total) && ((lane & 3u) <= (pos & 3u)));
+            const uint32_t pp = (pblk_bcast << 2) + (lane & 3u);
+            const uint32_t slot = pp * Hkv + kh;
             s_p_idx[warp][lane] = ok ? (slot | 0x80000000u) : 0u;
             s_k_sc[warp][lane]  = ok ? k_scale[slot] : 0.0f;
             s_v_sc[warp][lane]  = ok ? v_scale[slot] : 0.0f;
@@ -2646,18 +2654,22 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_fp
         float sd0 = 0.0f, sd1 = 0.0f, sd2 = 0.0f, sd3 = 0.0f;
         float sd4 = 0.0f, sd5 = 0.0f, sd6 = 0.0f, sd7 = 0.0f;
         {
-            const uint32_t vp0 = s_p_idx[warp][gid];
-            const uint32_t vp1 = s_p_idx[warp][gid + 8u];
-            const uint32_t vp2 = s_p_idx[warp][gid + 16u];
-            const uint32_t vp3 = s_p_idx[warp][gid + 24u];
             const uint8_t* kc_t = (const uint8_t*)kc + tid4 * 16u;
+            const uint32_t ldm_k_row = lane & 15u;
+            const uint32_t ldm_k_c16 = (lane >> 4) * 16u;
             #pragma unroll
             for (uint32_t cg = 0u; cg < 4u; ++cg) {
                 const uint32_t d_off = cg * 64u;
-                *(uint4*)&smem.s_kv[warp][gid      ][tid4 * 16u] = (vp0 & 0x80000000u) ? *(const uint4*)(kc_t + ((uint64_t)(vp0 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)&smem.s_kv[warp][gid + 8u ][tid4 * 16u] = (vp1 & 0x80000000u) ? *(const uint4*)(kc_t + ((uint64_t)(vp1 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)&smem.s_kv[warp][gid + 16u][tid4 * 16u] = (vp2 & 0x80000000u) ? *(const uint4*)(kc_t + ((uint64_t)(vp2 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)&smem.s_kv[warp][gid + 24u][tid4 * 16u] = (vp3 & 0x80000000u) ? *(const uint4*)(kc_t + ((uint64_t)(vp3 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
+                {
+                    const uint32_t vp0 = s_p_idx[warp][gid];
+                    const uint32_t vp1 = s_p_idx[warp][gid + 8u];
+                    const uint32_t vp2 = s_p_idx[warp][gid + 16u];
+                    const uint32_t vp3 = s_p_idx[warp][gid + 24u];
+                    *(uint4*)&smem.s_kv[warp][gid      ][tid4 * 16u] = (vp0 & 0x80000000u) ? *(const uint4*)(kc_t + ((uint64_t)(vp0 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
+                    *(uint4*)&smem.s_kv[warp][gid + 8u ][tid4 * 16u] = (vp1 & 0x80000000u) ? *(const uint4*)(kc_t + ((uint64_t)(vp1 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
+                    *(uint4*)&smem.s_kv[warp][gid + 16u][tid4 * 16u] = (vp2 & 0x80000000u) ? *(const uint4*)(kc_t + ((uint64_t)(vp2 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
+                    *(uint4*)&smem.s_kv[warp][gid + 24u][tid4 * 16u] = (vp3 & 0x80000000u) ? *(const uint4*)(kc_t + ((uint64_t)(vp3 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
+                }
                 __syncwarp();
 
                 #pragma unroll
@@ -2764,18 +2776,20 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_fp
 
         /* 2c. Direct FP8 PV via uint4 V loads -> s_kv -> ldmatrix.m16n16.x2.trans.b8 -> native FP8 m16n8k32! */
         {
-            const uint32_t vp0 = s_p_idx[warp][gid];
-            const uint32_t vp1 = s_p_idx[warp][gid + 8u];
-            const uint32_t vp2 = s_p_idx[warp][gid + 16u];
-            const uint32_t vp3 = s_p_idx[warp][gid + 24u];
             const uint8_t* vc_t = (const uint8_t*)vc + tid4 * 16u;
             #pragma unroll
             for (uint32_t cg = 0u; cg < 4u; ++cg) {
                 const uint32_t d_off = cg * 64u;
-                *(uint4*)&smem.s_kv[warp][gid      ][tid4 * 16u] = (vp0 & 0x80000000u) ? *(const uint4*)(vc_t + ((uint64_t)(vp0 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)&smem.s_kv[warp][gid + 8u ][tid4 * 16u] = (vp1 & 0x80000000u) ? *(const uint4*)(vc_t + ((uint64_t)(vp1 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)&smem.s_kv[warp][gid + 16u][tid4 * 16u] = (vp2 & 0x80000000u) ? *(const uint4*)(vc_t + ((uint64_t)(vp2 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)&smem.s_kv[warp][gid + 24u][tid4 * 16u] = (vp3 & 0x80000000u) ? *(const uint4*)(vc_t + ((uint64_t)(vp3 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
+                {
+                    const uint32_t vp0 = s_p_idx[warp][gid];
+                    const uint32_t vp1 = s_p_idx[warp][gid + 8u];
+                    const uint32_t vp2 = s_p_idx[warp][gid + 16u];
+                    const uint32_t vp3 = s_p_idx[warp][gid + 24u];
+                    *(uint4*)&smem.s_kv[warp][gid      ][tid4 * 16u] = (vp0 & 0x80000000u) ? *(const uint4*)(vc_t + ((uint64_t)(vp0 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
+                    *(uint4*)&smem.s_kv[warp][gid + 8u ][tid4 * 16u] = (vp1 & 0x80000000u) ? *(const uint4*)(vc_t + ((uint64_t)(vp1 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
+                    *(uint4*)&smem.s_kv[warp][gid + 16u][tid4 * 16u] = (vp2 & 0x80000000u) ? *(const uint4*)(vc_t + ((uint64_t)(vp2 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
+                    *(uint4*)&smem.s_kv[warp][gid + 24u][tid4 * 16u] = (vp3 & 0x80000000u) ? *(const uint4*)(vc_t + ((uint64_t)(vp3 & 0x7fffffffu) << 8) + d_off) : make_uint4(0u, 0u, 0u, 0u);
+                }
                 __syncwarp();
 
                 #pragma unroll
@@ -2862,10 +2876,12 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_fp
     }
 
     /* Coalesced 128-bit uint4 gate read + sigmoid + uint4 FP16 store (2 uint4/thread!) */
+    const uint32_t h_base_e = blockIdx.x * G;
+    const uint32_t t_e = t_off + blockIdx.y;
     for (uint32_t idx = tid; idx < G * 32u; idx += 128u) {
         const uint32_t qh = idx >> 5;
         const uint32_t c8 = idx & 31u;
-        const uint64_t base = ((uint64_t)t * H + h_base + qh) * D + c8 * 8u;
+        const uint64_t base = ((uint64_t)t_e * H + h_base_e + qh) * D + c8 * 8u;
         const uint4 ov = *(const uint4*)(s_qo.out_f16[qh] + c8 * 8u);
         const uint4 gv = *(const uint4*)(gate_f16 + base);
         auto gate_pair = [](uint32_t ou, uint32_t gu) -> uint32_t {
@@ -3226,7 +3242,8 @@ static __global__ void __launch_bounds__(256, 4) qsa_attention_gqa8_d256_kernel(
     const uint32_t* __restrict__ n_sel,
     const uint32_t* __restrict__ is_sparse,
     uint32_t H, uint32_t Hkv, uint32_t pos0, const DecodeControl* __restrict__ ctrl,
-    uint32_t sel_stride, uint32_t splits, float scale)
+    uint32_t sel_stride, uint32_t splits, float scale,
+    const int32_t* __restrict__ page_table = nullptr)
 {
     const uint32_t kh    = blockIdx.x;
     const uint32_t t     = blockIdx.y;
@@ -3281,7 +3298,8 @@ static __global__ void __launch_bounds__(256, 4) qsa_attention_gqa8_d256_kernel(
             const uint32_t p = sparse ? (uint32_t)sel[(uint64_t)t * sel_stride + jj] : jj;
             if (p <= pos) {
                 ok = 1u;
-                const uint64_t head_slot = (uint64_t)p * Hkv + kh;
+                const uint32_t pp = kv_phys_pos(page_table, p);
+                const uint64_t head_slot = (uint64_t)pp * Hkv + kh;
                 if constexpr (KV_FP8) {
                     const uint8_t* kp = (const uint8_t*)kc + head_slot * 256ull + d0;
                     const uint8_t* vp = (const uint8_t*)vc + head_slot * 256ull + d0;
@@ -3940,6 +3958,177 @@ static __global__ void qsa_idx_select_expand_batch_decode_kernel(
     }
 }
 
+/* Shared-KV GQA-8 Split-K Batch Decode Attention for D=256 (H = 8 * Hkv):
+ * ONE CTA (256 threads = 8 warps) processes a full GQA-8 group sharing 1 KV head per session!
+ * Supports both contiguous and paged KV (respecting bctrl->slot_ids[sess] and page_tables). ZERO spills! */
+template <bool KV_FP8 = false>
+static __global__ void __launch_bounds__(256, 4) qsa_attention_gqa8_d256_batch_decode_kernel(
+    float* __restrict__ out,
+    float* __restrict__ partial,
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const void* __restrict__ kc_all,
+    const void* __restrict__ vc_all,
+    const float* __restrict__ k_scale_all,
+    const float* __restrict__ v_scale_all,
+    const int32_t* __restrict__ sel,
+    const uint32_t* __restrict__ n_sel,
+    const uint32_t* __restrict__ is_sparse,
+    uint32_t H, uint32_t Hkv, const BatchDecodeControl* __restrict__ bctrl,
+    uint32_t sel_stride, uint32_t splits, float scale,
+    uint64_t kv_stride_bytes, uint64_t kvs_stride_elems,
+    const int32_t* __restrict__ page_tables = nullptr, uint32_t page_table_stride = 0u)
+{
+    const uint32_t kh    = blockIdx.x;
+    const uint32_t sess  = blockIdx.y;
+    const uint32_t split = blockIdx.z;
+    const uint32_t warp  = threadIdx.x >> 5; /* 0..7 = Q head within GQA-8 group */
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t h     = kh * 8u + warp;
+
+    const uint32_t slot  = bctrl->slot_ids[sess];
+    const uint32_t pos   = bctrl->pos[sess];
+    const bool sparse    = (is_sparse[sess] != 0u);
+    const uint32_t n     = sparse ? n_sel[sess] : (pos + 1u);
+    const uint32_t per   = (n + splits - 1u) / splits;
+    const uint32_t j0    = split * per;
+    const uint32_t j1    = min(n, j0 + per);
+
+    if (splits > 1u && j0 >= j1) {
+        if (lane == 0u) {
+            float* dst = partial + (((uint64_t)sess * H + h) * splits + split) * (256u + 2u);
+            dst[0] = -3e38f;
+            dst[1] = 0.0f;
+        }
+        return;
+    }
+
+    const int32_t* pt    = page_tables ? (page_tables + (uint64_t)slot * page_table_stride) : nullptr;
+    const void* kc       = pt ? kc_all : ((const uint8_t*)kc_all + (uint64_t)slot * kv_stride_bytes);
+    const void* vc       = pt ? vc_all : ((const uint8_t*)vc_all + (uint64_t)slot * kv_stride_bytes);
+    const float* k_scale = KV_FP8 ? (pt ? k_scale_all : (k_scale_all + (uint64_t)slot * kvs_stride_elems)) : nullptr;
+    const float* v_scale = KV_FP8 ? (pt ? v_scale_all : (v_scale_all + (uint64_t)slot * kvs_stride_elems)) : nullptr;
+
+    const uint32_t d0 = lane * 8u;
+    const float* q_ptr = q + ((uint64_t)sess * H + h) * 256ull + d0;
+    const float4 qa = *(const float4*)(q_ptr + 0u);
+    const float4 qb = *(const float4*)(q_ptr + 4u);
+    const float4 q0 = make_float4(qa.x * scale, qa.y * scale, qa.z * scale, qa.w * scale);
+    const float4 q1 = make_float4(qb.x * scale, qb.y * scale, qb.z * scale, qb.w * scale);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float m = -3e38f;
+    float denom = 0.0f;
+
+    __shared__ uint2    s_k8[KV_FP8 ? 8 : 1][32];
+    __shared__ uint2    s_v8[KV_FP8 ? 8 : 1][32];
+    __shared__ uint4    s_k16[KV_FP8 ? 1 : 8][32];
+    __shared__ uint4    s_v16[KV_FP8 ? 1 : 8][32];
+    __shared__ float    s_ksc[8];
+    __shared__ float    s_vsc[8];
+    __shared__ uint32_t s_ok[8];
+
+    const uint64_t pol = l2_evict_first_policy();
+    const bool evict_l2 = (gridDim.y == 1u);
+
+    for (uint32_t j = j0; j < j1; j += 8u) {
+        const uint32_t jj = j + warp;
+        uint32_t ok = 0u;
+        if (jj < j1) {
+            const uint32_t p = sparse ? (uint32_t)sel[(uint64_t)sess * sel_stride + jj] : jj;
+            if (p <= pos) {
+                ok = 1u;
+                const uint32_t pp = kv_phys_pos(pt, p);
+                const uint64_t head_slot = (uint64_t)pp * Hkv + kh;
+                if constexpr (KV_FP8) {
+                    const uint8_t* kp = (const uint8_t*)kc + head_slot * 256ull + d0;
+                    const uint8_t* vp = (const uint8_t*)vc + head_slot * 256ull + d0;
+                    const uint2 k8 = evict_l2 ? ld_evict_first_u2(kp, pol) : *(const uint2*)kp;
+                    const uint2 v8 = evict_l2 ? ld_evict_first_u2(vp, pol) : *(const uint2*)vp;
+                    s_k8[warp][lane] = k8;
+                    s_v8[warp][lane] = v8;
+                    if (lane == 0u) {
+                        s_ksc[warp] = k_scale[head_slot];
+                        s_vsc[warp] = v_scale[head_slot];
+                    }
+                } else {
+                    const __half* kp = (const __half*)kc + head_slot * 256ull + d0;
+                    const __half* vp = (const __half*)vc + head_slot * 256ull + d0;
+                    const uint4 k16 = evict_l2 ? ld_evict_first_u4(kp, pol) : *(const uint4*)kp;
+                    const uint4 v16 = evict_l2 ? ld_evict_first_u4(vp, pol) : *(const uint4*)vp;
+                    s_k16[warp][lane] = k16;
+                    s_v16[warp][lane] = v16;
+                }
+            }
+        }
+        if (lane == 0u) s_ok[warp] = ok;
+        __syncthreads();
+
+        const uint32_t n_tok = min(8u, j1 - j);
+        #pragma unroll
+        for (uint32_t u = 0u; u < 8u; ++u) {
+            if (u >= n_tok) break;
+            if (!s_ok[u]) continue;
+            float sc;
+            if constexpr (KV_FP8) {
+                const uint2 k8 = s_k8[u][lane];
+                sc = warp_sum(fp8_quad_dot(k8.x, q0) + fp8_quad_dot(k8.y, q1)) * s_ksc[u];
+            } else {
+                const uint4 k16 = s_k16[u][lane];
+                const float2 f0 = __half22float2(*(const __half2*)&k16.x);
+                const float2 f1 = __half22float2(*(const __half2*)&k16.y);
+                const float2 f2 = __half22float2(*(const __half2*)&k16.z);
+                const float2 f3 = __half22float2(*(const __half2*)&k16.w);
+                sc = warp_sum(fmaf(f0.x, q0.x, fmaf(f0.y, q0.y, fmaf(f1.x, q0.z, fmaf(f1.y, q0.w,
+                              fmaf(f2.x, q1.x, fmaf(f2.y, q1.y, fmaf(f3.x, q1.z, f3.y * q1.w))))))));
+            }
+            const float nm = fmaxf(m, sc);
+            const float corr = expf(m - nm);
+            const float w = expf(sc - nm);
+            denom = denom * corr + w;
+            if constexpr (KV_FP8) {
+                const uint2 v8 = s_v8[u][lane];
+                const float wv = w * s_vsc[u];
+                const float4 va = e4m3x4_to_f32x4(v8.x);
+                const float4 vb = e4m3x4_to_f32x4(v8.y);
+                a0 = fmaf(a0, corr, wv * va.x); a1 = fmaf(a1, corr, wv * va.y);
+                a2 = fmaf(a2, corr, wv * va.z); a3 = fmaf(a3, corr, wv * va.w);
+                a4 = fmaf(a4, corr, wv * vb.x); a5 = fmaf(a5, corr, wv * vb.y);
+                a6 = fmaf(a6, corr, wv * vb.z); a7 = fmaf(a7, corr, wv * vb.w);
+            } else {
+                const uint4 v16 = s_v16[u][lane];
+                const float2 f0 = __half22float2(*(const __half2*)&v16.x);
+                const float2 f1 = __half22float2(*(const __half2*)&v16.y);
+                const float2 f2 = __half22float2(*(const __half2*)&v16.z);
+                const float2 f3 = __half22float2(*(const __half2*)&v16.w);
+                a0 = fmaf(a0, corr, w * f0.x); a1 = fmaf(a1, corr, w * f0.y);
+                a2 = fmaf(a2, corr, w * f1.x); a3 = fmaf(a3, corr, w * f1.y);
+                a4 = fmaf(a4, corr, w * f2.x); a5 = fmaf(a5, corr, w * f2.y);
+                a6 = fmaf(a6, corr, w * f3.x); a7 = fmaf(a7, corr, w * f3.y);
+            }
+            m = nm;
+        }
+        if (j + 8u < j1) __syncthreads();
+    }
+
+    if (splits == 1u) {
+        const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        const uint64_t base = ((uint64_t)sess * H + h) * 256ull + d0;
+        const float4 g0 = *(const float4*)(gate + base + 0u);
+        const float4 g1 = *(const float4*)(gate + base + 4u);
+        *(float4*)(out + base + 0u) = make_float4(a0 * inv_d * dev_sigmoid(g0.x), a1 * inv_d * dev_sigmoid(g0.y),
+                                                  a2 * inv_d * dev_sigmoid(g0.z), a3 * inv_d * dev_sigmoid(g0.w));
+        *(float4*)(out + base + 4u) = make_float4(a4 * inv_d * dev_sigmoid(g1.x), a5 * inv_d * dev_sigmoid(g1.y),
+                                                  a6 * inv_d * dev_sigmoid(g1.z), a7 * inv_d * dev_sigmoid(g1.w));
+    } else {
+        float* dst = partial + (((uint64_t)sess * H + h) * splits + split) * (256u + 2u);
+        if (lane == 0u) { dst[0] = m; dst[1] = denom; }
+        dst[2u + d0 + 0u] = a0; dst[2u + d0 + 1u] = a1; dst[2u + d0 + 2u] = a2; dst[2u + d0 + 3u] = a3;
+        dst[2u + d0 + 4u] = a4; dst[2u + d0 + 5u] = a5; dst[2u + d0 + 6u] = a6; dst[2u + d0 + 7u] = a7;
+    }
+}
+
 /* Multi-session QSA Split-K Attention (Grid = ((H+3)/4, B, splits), Block = 128) */
 template <uint32_t D, bool KV_FP8 = false>
 static __global__ void qsa_attention_batch_decode_kernel(
@@ -4338,11 +4527,11 @@ bool launch_qsa_attention_prefill_sparse_f16(
     if (T_sparse == 0u) return true;
     const dim3 grid(Hkv, T_sparse);
     if (kv_fp8 && !page_table) {
-        qsa_attention_prefill_sparse_fp8_d256_g8_kernel<<<grid, 128, 0, stream>>>(
+        qsa_attention_prefill_sparse_fp8_d256_g8_kernel<false><<<grid, 128, 0, stream>>>(
             d_attn_o_f16, d_q_f16, d_gate_f16, k_cache, v_cache, k_scale, v_scale,
-            d_sel_blocks, k_blocks, H, Hkv, pos0, t_off);
+            d_sel_blocks, k_blocks, H, Hkv, pos0, t_off, nullptr);
     } else if (kv_fp8) {
-        qsa_attention_prefill_sparse_f16_d256_g8_kernel<true><<<grid, 128, 0, stream>>>(
+        qsa_attention_prefill_sparse_fp8_d256_g8_kernel<true><<<grid, 128, 0, stream>>>(
             d_attn_o_f16, d_q_f16, d_gate_f16, k_cache, v_cache, k_scale, v_scale,
             d_sel_blocks, k_blocks, H, Hkv, pos0, t_off, page_table);
     } else {
@@ -4372,16 +4561,16 @@ bool launch_qsa_attention(
                 d_attn_o, d_q, d_gate, k_cache, v_cache, nullptr, nullptr,
                 d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, pos0, sel_stride, scale, page_table);
         }
-    } else if (D == 256u && H == 8u * Hkv && page_table == nullptr) {
+    } else if (D == 256u && H == 8u * Hkv) {
         const dim3 attn_grid(Hkv, T, splits);
         if (kv_fp8) {
             qsa_attention_gqa8_d256_kernel<true><<<attn_grid, 256, 0, stream>>>(
                 d_attn_o, d_attn_part, d_q, d_gate, k_cache, v_cache, k_scale, v_scale,
-                d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, pos0, ctrl, sel_stride, splits, scale);
+                d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, pos0, ctrl, sel_stride, splits, scale, page_table);
         } else {
             qsa_attention_gqa8_d256_kernel<false><<<attn_grid, 256, 0, stream>>>(
                 d_attn_o, d_attn_part, d_q, d_gate, k_cache, v_cache, nullptr, nullptr,
-                d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, pos0, ctrl, sel_stride, splits, scale);
+                d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, pos0, ctrl, sel_stride, splits, scale, page_table);
         }
     } else {
         const dim3 attn_grid((H + 3u) / 4u, T, splits);
@@ -4498,26 +4687,41 @@ bool launch_qsa_attention_batch_decode(
     uint64_t kv_stride_b, uint64_t kv_scale_stride, cudaStream_t stream,
     const int32_t* page_tables, uint32_t page_table_stride)
 {
-    const dim3 attn_grid((H + 3u) / 4u, B, splits);
+    if (D == 256u && H == 8u * Hkv) {
+        const dim3 attn_grid(Hkv, B, splits);
+        if (kv_fp8) {
+            qsa_attention_gqa8_d256_batch_decode_kernel<true><<<attn_grid, 256, 0, stream>>>(
+                d_attn_o, d_attn_part, d_q, d_gate, k_cache, v_cache, k_scale, v_scale,
+                d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, bctrl, sel_stride, splits, scale,
+                kv_stride_b, kv_scale_stride, page_tables, page_table_stride);
+        } else {
+            qsa_attention_gqa8_d256_batch_decode_kernel<false><<<attn_grid, 256, 0, stream>>>(
+                d_attn_o, d_attn_part, d_q, d_gate, k_cache, v_cache, nullptr, nullptr,
+                d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, bctrl, sel_stride, splits, scale,
+                kv_stride_b, kv_scale_stride, page_tables, page_table_stride);
+        }
+    } else {
+        const dim3 attn_grid((H + 3u) / 4u, B, splits);
 #define DISPATCH_QSA_BATCH(DIM) \
-    if (kv_fp8) { \
-        qsa_attention_batch_decode_kernel<DIM, true><<<attn_grid, 128, 0, stream>>>( \
-            d_attn_o, d_attn_part, d_q, d_gate, k_cache, v_cache, k_scale, v_scale, \
-            d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, bctrl, sel_stride, splits, scale, \
-            kv_stride_b, kv_scale_stride, page_tables, page_table_stride); \
-    } else { \
-        qsa_attention_batch_decode_kernel<DIM, false><<<attn_grid, 128, 0, stream>>>( \
-            d_attn_o, d_attn_part, d_q, d_gate, k_cache, v_cache, nullptr, nullptr, \
-            d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, bctrl, sel_stride, splits, scale, \
-            kv_stride_b, kv_scale_stride, page_tables, page_table_stride); \
-    }
-    switch (D) {
-        case 64:  DISPATCH_QSA_BATCH(64);  break;
-        case 128: DISPATCH_QSA_BATCH(128); break;
-        case 256: DISPATCH_QSA_BATCH(256); break;
-        default: return false;
-    }
+        if (kv_fp8) { \
+            qsa_attention_batch_decode_kernel<DIM, true><<<attn_grid, 128, 0, stream>>>( \
+                d_attn_o, d_attn_part, d_q, d_gate, k_cache, v_cache, k_scale, v_scale, \
+                d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, bctrl, sel_stride, splits, scale, \
+                kv_stride_b, kv_scale_stride, page_tables, page_table_stride); \
+        } else { \
+            qsa_attention_batch_decode_kernel<DIM, false><<<attn_grid, 128, 0, stream>>>( \
+                d_attn_o, d_attn_part, d_q, d_gate, k_cache, v_cache, nullptr, nullptr, \
+                d_sel_tokens, d_n_sel, d_is_sparse, H, Hkv, bctrl, sel_stride, splits, scale, \
+                kv_stride_b, kv_scale_stride, page_tables, page_table_stride); \
+        }
+        switch (D) {
+            case 64:  DISPATCH_QSA_BATCH(64);  break;
+            case 128: DISPATCH_QSA_BATCH(128); break;
+            case 256: DISPATCH_QSA_BATCH(256); break;
+            default: return false;
+        }
 #undef DISPATCH_QSA_BATCH
+    }
     if (cudaGetLastError() != cudaSuccess) return false;
     if (splits > 1u) {
         qsa_attn_merge_kernel<<<dim3(H, B), D, 0, stream>>>(d_attn_o, d_attn_part, d_gate, H, D, splits);

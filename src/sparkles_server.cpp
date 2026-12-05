@@ -662,6 +662,15 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"visible_cache_hits\":" << st.visible_cache_hits << ","
         << "\"slot_affinity_hits\":" << st.slot_affinity_hits << ","
         << "\"total_cached_tokens\":" << st.total_cached_tokens << ","
+        << "\"spec_dflash2_steps\":" << st.spec_dflash2_steps << ","
+        << "\"spec_batch_mtp_steps\":" << st.spec_batch_mtp_steps << ","
+        << "\"spec_drafted_tokens\":" << st.spec_drafted_tokens << ","
+        << "\"spec_accepted_tokens\":" << st.spec_accepted_tokens << ","
+        << "\"prefix_coalesce_hits\":" << st.prefix_coalesce_hits << ","
+        << "\"dflash2\":" << (qwen4_engine_has_dflash2(ctx.engine) ? "true" : "false") << ","
+        << "\"dflash2_nvfp4\":" << (qwen4_engine_has_dflash2_nvfp4(ctx.engine) ? "true" : "false") << ","
+        << "\"batch_mtp\":" << (qwen4_engine_has_batch_mtp(ctx.engine) ? "true" : "false") << ","
+        << "\"batch_mtp_cap\":" << qwen4_engine_batch_mtp_cap(ctx.engine) << ","
         << "\"chat_template_mode\":" << json_escape(ctx.use_jinja ? "jinja" : "qwen4_native") << ","
         << "\"gpu_allocated_gb\":" << qwen4_engine_gpu_allocated_gb(ctx.engine)
         << "}";
@@ -2167,12 +2176,14 @@ static void print_usage(const char* prog) {
         "  --kv-fp8                     FP8 E4M3 QSA KV cache (recommended)\n"
         "  --indexer-fp8                FP8 E4M3 QSA indexer pool (recommended)\n"
         "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
-        "  --mtp <0..3>                 MTP draft depth for single-user fast path (default: 0)\n"
-        "  --dflash2 <dir>              DFlash2 drafter dir for single-user fast path\n"
-        "  --dflash2-fp8                FP8 DFlash2 weights\n"
+        "  --mtp <0..3>                 MTP draft depth (c1 single-user + lossless batched MTP-1 for c2..c8, default: 0)\n"
+        "  --dflash2 <dir>              DFlash2 drafter dir for c1 fast path (NVFP4 + SWITCH default on)\n"
+        "  --dflash2-nvfp4              Quantize DFlash2 5-layer qkv/o/mlp to NVFP4 (default when --dflash2 set)\n"
+        "  --dflash2-fp8                Use FP8 DFlash2 weights instead of NVFP4\n"
+        "  --dflash2-bf16               Use BF16 DFlash2 weights instead of NVFP4\n"
         "  --dflash2-max-draft <N>      Cap DFlash2 verify width (1..7)\n"
-        "  --dflash2-adaptive           Confidence-adaptive DFlash2 verify width\n"
-        "  --suffix-spec                Zero-VRAM SuffixIndex drafter\n"
+        "  --dflash2-adaptive           Confidence-adaptive DFlash2 verify width (CUDA SWITCH graph)\n"
+        "  --suffix-spec                Zero-VRAM SuffixIndex drafter / hybrid\n"
         "  --no-graph                   Disable CUDA Graph capture\n",
         prog);
 }
@@ -2203,6 +2214,7 @@ int main(int argc, char** argv) {
     scfg.max_prefix_checkpoints = 16u;
     scfg.max_waiting_requests   = 256u;
 
+    bool df_quant_explicit = false;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         auto need = [&](const char* flag) -> const char* {
@@ -2262,8 +2274,18 @@ int main(int argc, char** argv) {
             opts.mtp_depth = std::min(3u, (uint32_t)strtoul(need(a), nullptr, 10));
         } else if (strcmp(a, "--dflash2") == 0) {
             opts.dflash2_dir = need(a);
+        } else if (strcmp(a, "--dflash2-nvfp4") == 0) {
+            opts.dflash2_nvfp4 = true;
+            opts.dflash2_fp8   = false;
+            df_quant_explicit  = true;
         } else if (strcmp(a, "--dflash2-fp8") == 0) {
-            opts.dflash2_fp8 = true;
+            opts.dflash2_fp8   = true;
+            opts.dflash2_nvfp4 = false;
+            df_quant_explicit  = true;
+        } else if (strcmp(a, "--dflash2-bf16") == 0) {
+            opts.dflash2_fp8   = false;
+            opts.dflash2_nvfp4 = false;
+            df_quant_explicit  = true;
         } else if (strcmp(a, "--dflash2-max-draft") == 0) {
             opts.dflash2_max_draft = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--dflash2-adaptive") == 0) {
@@ -2280,6 +2302,10 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 1;
         }
+    }
+
+    if (!opts.dflash2_dir.empty() && !df_quant_explicit) {
+        opts.dflash2_nvfp4 = true;
     }
 
     if (model_path.empty()) {

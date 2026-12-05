@@ -400,8 +400,12 @@ uint32_t qwen4_engine_max_batch(const Qwen4Engine* eng);
 uint32_t qwen4_engine_max_ctx(const Qwen4Engine* eng);
 bool     qwen4_engine_has_speculation(const Qwen4Engine* eng);
 bool     qwen4_engine_has_dflash2(const Qwen4Engine* eng);
+bool     qwen4_engine_has_dflash2_nvfp4(const Qwen4Engine* eng);
 bool     qwen4_engine_has_suffix_spec(const Qwen4Engine* eng);
 bool     qwen4_engine_has_mtp(const Qwen4Engine* eng);
+bool     qwen4_engine_has_batch_mtp(const Qwen4Engine* eng);
+uint32_t qwen4_engine_batch_mtp_cap(const Qwen4Engine* eng);
+uint32_t qwen4_engine_mtp_slot_pos(const Qwen4Engine* eng, uint32_t sess);
 
 bool qwen4_engine_set_session_pages(Qwen4Engine* eng,
                                     uint32_t sess,
@@ -439,6 +443,19 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
                                const int32_t* input_tokens,
                                const Qwen4SamplingParams* sampling_params,
                                int32_t* next_tokens_out);
+
+/* Dynamic-slot lossless batched MTP-1 step across arbitrary active slot_ids[0..B-1]
+ * (B in [2, qwen4_engine_batch_mtp_cap(eng)]). All B slots must be greedy with warm MTP state.
+ * Writes 1 or 2 emitted tokens per row into out_tok0[i], out_tok1[i], out_count[i] (1 or 2). */
+bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
+                                    uint32_t B,
+                                    const uint32_t* slot_ids,
+                                    const int32_t* input_tokens,
+                                    int32_t* out_tok0,
+                                    int32_t* out_tok1,
+                                    uint32_t* out_count,
+                                    uint64_t* out_drafted = nullptr,
+                                    uint64_t* out_accepted = nullptr);
 
 /* Single-user greedy speculative step on slot 0 (DFlash2 / SuffixIndex / MTP). */
 bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,

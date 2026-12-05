@@ -19,6 +19,7 @@
 #include "suffix_draft.h"
 
 #include <cuda_runtime.h>
+#include <cuda_fp8.h>
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <stdio.h>
@@ -132,16 +133,23 @@ struct Qwen4Engine {
     cudaGraph_t       batch_mtp_graph[MAX_BATCH_MTP + 1u]           = {};
     cudaGraphExec_t   batch_mtp_graph_exec[MAX_BATCH_MTP + 1u]      = {};
     bool              batch_mtp_graph_captured[MAX_BATCH_MTP + 1u]  = {};
+    cudaGraph_t       serving_batch_mtp_graph[MAX_BATCH_MTP + 1u]           = {};
+    cudaGraphExec_t   serving_batch_mtp_graph_exec[MAX_BATCH_MTP + 1u]      = {};
+    bool              serving_batch_mtp_graph_captured[MAX_BATCH_MTP + 1u]  = {};
     cudaGraph_t       df_verify_graph[2][DFLASH2_MAX_BLOCK]            = {};
     cudaGraphExec_t   df_verify_graph_exec[2][DFLASH2_MAX_BLOCK]       = {};
     bool              df_verify_graph_captured[2][DFLASH2_MAX_BLOCK]   = {};
     cudaGraph_t       df_switch_graph                               = nullptr;
     cudaGraphExec_t   df_switch_graph_exec                          = nullptr;
     bool              df_switch_graph_captured                      = false;
+    bool              df_slot0_draft_precomputed                    = false;
+    uint32_t          df_slot0_draft_pos                            = 0u;
+    int32_t           df_slot0_draft_anchor                         = -1;
 
     /* Arena capacities */
     uint32_t max_batch           = 1u;
     uint32_t mtp_batch_cap       = 1u;
+    uint32_t mtp_slot_cap        = 1u;
     bool     batch_mtp_ready     = false;
     uint32_t pruned_cap          = 4u;
     uint32_t num_kv_pages        = 0u;
@@ -170,7 +178,8 @@ struct Qwen4Engine {
     /* Dynamic tracking */
     uint32_t pos                 = 0;
     uint32_t mtp_pos             = 0;
-    uint32_t session_pos[MAX_BATCH_SESSIONS] = {};
+    uint32_t session_pos[MAX_BATCH_SESSIONS]     = {};
+    uint32_t mtp_session_pos[MAX_BATCH_SESSIONS] = {};
     uint64_t gpu_allocated_bytes = 0;
 
     /* Device control & pinned host staging */
@@ -353,6 +362,9 @@ struct Qwen4Engine {
     MtpCycleState*       h_mtp_cycle_pinned   = nullptr;
     BatchMtpCycleInput*  d_batch_mtp_in       = nullptr;
     BatchMtpCycleInput*  h_batch_mtp_in_pinned = nullptr;
+    ServingBatchMtpInput* d_serving_batch_mtp_in       = nullptr;
+    ServingBatchMtpInput* h_serving_batch_mtp_in_pinned = nullptr;
+    float*               d_serving_mtp_tail_in = nullptr; /* [MB_mtp, hc_dim] */
     BatchMtpCycleState*  d_batch_mtp_cycle    = nullptr;
     BatchMtpCycleState*  h_batch_mtp_cycle_pinned = nullptr;
     BatchDecodeControl*  d_batch_mtp_ctrl_draft = nullptr;
@@ -2653,7 +2665,7 @@ static bool enqueue_trunk_forward(
     }
 
     /* Save pre-final-mixer R for MTP (skip during df_verify so d_mtp_tail_R preserves R_{pos0-1} for KV sync) */
-    if (eng->mtp.present && eng->d_mtp_tail_R && !df_verify && sess < eng->mtp_batch_cap) {
+    if (eng->mtp.present && eng->d_mtp_tail_R && !df_verify && sess < eng->mtp_slot_cap) {
         const size_t row_bytes = (size_t)hc_dim * sizeof(float);
         CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_tail_R + (uint64_t)sess * hc_dim,
                                    eng->d_R + (uint64_t)(T - 1u) * hc_dim,
@@ -3761,7 +3773,7 @@ static bool run_mtp_forward_session(
     uint32_t mtp_pos0,
     bool cache_only)
 {
-    if (!eng->mtp.present || T == 0u || T > 4u || sess >= eng->mtp_batch_cap) return false;
+    if (!eng->mtp.present || T == 0u || T > 4u || sess >= eng->mtp_slot_cap) return false;
     const uint32_t E  = eng->cfg.hidden_size;
     const uint32_t hc = eng->cfg.hc_count;
 
@@ -4255,12 +4267,12 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
 
     eng->max_batch = std::max(1u, std::min(MAX_BATCH_SESSIONS, eng->opts.max_batch));
     const bool want_df_verify = (!eng->opts.dflash2_dir.empty() || eng->opts.suffix_spec);
-    const bool want_batch_mtp = (eng->mtp.present && eng->max_batch > 1u &&
-                                 eng->max_batch <= MAX_BATCH_MTP && eng->opts.mtp_depth > 0u);
-    eng->mtp_batch_cap = want_batch_mtp ? eng->max_batch : 1u;
+    const bool want_batch_mtp = (eng->mtp.present && eng->max_batch > 1u && eng->opts.mtp_depth > 0u);
+    eng->mtp_batch_cap = want_batch_mtp ? std::min(eng->max_batch, MAX_BATCH_MTP) : 1u;
+    eng->mtp_slot_cap  = want_batch_mtp ? eng->max_batch : 1u;
     const uint32_t B_cap = std::max({want_df_verify ? DFLASH2_MAX_BLOCK : 4u,
                                      eng->max_batch,
-                                     want_batch_mtp ? (2u * eng->max_batch) : 0u});
+                                     want_batch_mtp ? (2u * eng->mtp_batch_cap) : 0u});
     eng->pruned_cap = B_cap;
     eng->T_cap = std::max({B_cap, eng->opts.prefill_chunk, eng->max_batch});
     eng->Tp_cap = (uint32_t)q4gb10_align_up(eng->T_cap, 128ull);
@@ -4492,20 +4504,21 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     /* Skip allocating MTP KV/scratch buffers when --mtp 0 and no DFlash2 MTP fallback (saves VRAM/RAM in serving!) */
     if (eng->mtp.present && (eng->opts.mtp_depth > 0u || want_mtp_fb)) {
         const uint64_t MB_mtp = eng->mtp_batch_cap;
+        const uint64_t MB_mtp_slots = eng->mtp_slot_cap;
         const uint64_t mtp_rows_cap = std::max<uint64_t>(4ull, MB_mtp);
         const uint64_t mtp_saved_cap = std::max<uint64_t>(4ull, 2ull * MB_mtp);
-        if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_k_cache,   MB_mtp * eng->kv_cache_stride_b, true)) return false;
-        if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_v_cache,   MB_mtp * eng->kv_cache_stride_b, true)) return false;
+        if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_k_cache,   MB_mtp_slots * eng->kv_cache_stride_b, true)) return false;
+        if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_v_cache,   MB_mtp_slots * eng->kv_cache_stride_b, true)) return false;
         if (eng->opts.kv_fp8) {
-            if (!dev_alloc(eng, &eng->d_mtp_k_scale, MB_mtp * eng->kv_scale_stride, true)) return false;
-            if (!dev_alloc(eng, &eng->d_mtp_v_scale, MB_mtp * eng->kv_scale_stride, true)) return false;
+            if (!dev_alloc(eng, &eng->d_mtp_k_scale, MB_mtp_slots * eng->kv_scale_stride, true)) return false;
+            if (!dev_alloc(eng, &eng->d_mtp_v_scale, MB_mtp_slots * eng->kv_scale_stride, true)) return false;
         }
-        if (!dev_alloc(eng, &eng->d_mtp_ik_cache,  MB_mtp * eng->ik_cache_stride, true)) return false;
-        if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_block_key, MB_mtp * eng->bk_stride_b, true)) return false;
+        if (!dev_alloc(eng, &eng->d_mtp_ik_cache,  MB_mtp_slots * eng->ik_cache_stride, true)) return false;
+        if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_block_key, MB_mtp_slots * eng->bk_stride_b, true)) return false;
         if (eng->opts.indexer_fp8) {
-            if (!dev_alloc(eng, &eng->d_mtp_block_key_scale, MB_mtp * eng->bk_scale_stride, true)) return false;
+            if (!dev_alloc(eng, &eng->d_mtp_block_key_scale, MB_mtp_slots * eng->bk_scale_stride, true)) return false;
         }
-        if (!dev_alloc(eng, &eng->d_mtp_tail_R,    MB_mtp * hc_dim, true)) return false;
+        if (!dev_alloc(eng, &eng->d_mtp_tail_R,    MB_mtp_slots * hc_dim, true)) return false;
         if (!dev_alloc(eng, &eng->d_mtp_saved_R,   mtp_saved_cap * hc_dim, true)) return false;
         if (!dev_alloc(eng, &eng->d_mtp_absorb_R,  (uint64_t)DFLASH2_MAX_BLOCK * hc_dim, true)) return false;
         if (!dev_alloc(eng, &eng->d_mtp_R,         mtp_rows_cap * hc_dim, true)) return false;
@@ -4586,6 +4599,10 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 if (!dev_alloc(eng, &eng->d_batch_mtp_in, 1ull, true)) return false;
                 CUDA_CHECK(cudaHostAlloc(&eng->h_batch_mtp_in_pinned, sizeof(BatchMtpCycleInput), cudaHostAllocDefault));
                 eng->owned_host_ptrs.push_back(eng->h_batch_mtp_in_pinned);
+                if (!dev_alloc(eng, &eng->d_serving_batch_mtp_in, 1ull, true)) return false;
+                CUDA_CHECK(cudaHostAlloc(&eng->h_serving_batch_mtp_in_pinned, sizeof(ServingBatchMtpInput), cudaHostAllocDefault));
+                eng->owned_host_ptrs.push_back(eng->h_serving_batch_mtp_in_pinned);
+                if (!dev_alloc(eng, &eng->d_serving_mtp_tail_in, MB_mtp * hc_dim, true)) return false;
                 if (!dev_alloc(eng, &eng->d_batch_mtp_cycle, 1ull, true)) return false;
                 CUDA_CHECK(cudaHostAlloc(&eng->h_batch_mtp_cycle_pinned, sizeof(BatchMtpCycleState), cudaHostAllocDefault));
                 eng->owned_host_ptrs.push_back(eng->h_batch_mtp_cycle_pinned);
@@ -4722,9 +4739,11 @@ void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess) {
                         init_prev.size() * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream);
     }
     eng->session_pos[sess] = 0u;
+    eng->mtp_session_pos[sess] = 0u;
     if (sess == 0u) {
         eng->pos = 0u;
         eng->mtp_pos = 0u;
+        eng->df_slot0_draft_precomputed = false;
         if (eng->dflash2) dflash2_reset(eng->dflash2, eng->stream);
         eng->suffix_index.reset();
     }
@@ -4759,6 +4778,8 @@ void qwen4_engine_free(Qwen4Engine* eng) {
     for (uint32_t b = 0; b <= MAX_BATCH_MTP; ++b) {
         if (eng->batch_mtp_graph_exec[b]) cudaGraphExecDestroy(eng->batch_mtp_graph_exec[b]);
         if (eng->batch_mtp_graph[b]) cudaGraphDestroy(eng->batch_mtp_graph[b]);
+        if (eng->serving_batch_mtp_graph_exec[b]) cudaGraphExecDestroy(eng->serving_batch_mtp_graph_exec[b]);
+        if (eng->serving_batch_mtp_graph[b]) cudaGraphDestroy(eng->serving_batch_mtp_graph[b]);
     }
     for (uint32_t m = 0; m < 2u; ++m) {
         for (uint32_t k = 0; k < DFLASH2_MAX_BLOCK; ++k) {
@@ -8298,8 +8319,15 @@ uint32_t qwen4_engine_max_pages_per_seq(const Qwen4Engine* eng) { return eng ? e
 uint32_t qwen4_engine_max_batch(const Qwen4Engine* eng)         { return eng ? eng->max_batch : 0u; }
 uint32_t qwen4_engine_max_ctx(const Qwen4Engine* eng)           { return eng ? eng->opts.max_ctx : 0u; }
 bool     qwen4_engine_has_dflash2(const Qwen4Engine* eng)       { return eng && eng->dflash2 != nullptr && eng->df_verify_ready; }
+bool     qwen4_engine_has_dflash2_nvfp4(const Qwen4Engine* eng) { return qwen4_engine_has_dflash2(eng) && eng->opts.dflash2_nvfp4; }
 bool     qwen4_engine_has_suffix_spec(const Qwen4Engine* eng)   { return eng && eng->opts.suffix_spec && eng->df_verify_ready; }
 bool     qwen4_engine_has_mtp(const Qwen4Engine* eng)           { return eng && eng->mtp.present && eng->opts.mtp_depth > 0u && eng->d_mtp_k_cache != nullptr; }
+bool     qwen4_engine_has_batch_mtp(const Qwen4Engine* eng)     { return eng && eng->batch_mtp_ready && eng->opts.mtp_depth > 0u && eng->mtp_batch_cap >= 2u; }
+uint32_t qwen4_engine_batch_mtp_cap(const Qwen4Engine* eng)     { return qwen4_engine_has_batch_mtp(eng) ? eng->mtp_batch_cap : 0u; }
+uint32_t qwen4_engine_mtp_slot_pos(const Qwen4Engine* eng, uint32_t sess) {
+    if (!eng || sess >= MAX_BATCH_SESSIONS) return 0u;
+    return eng->mtp_session_pos[sess];
+}
 bool     qwen4_engine_has_speculation(const Qwen4Engine* eng) {
     return qwen4_engine_has_dflash2(eng) || qwen4_engine_has_suffix_spec(eng) || qwen4_engine_has_mtp(eng);
 }
@@ -8590,9 +8618,11 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
             (size_t)eng->ple_prev_stride * sizeof(int32_t), cudaMemcpyDeviceToDevice, eng->stream));
     }
     eng->session_pos[sess] = restored_pos;
+    eng->mtp_session_pos[sess] = 0u;
     if (sess == 0u) {
         eng->pos = restored_pos;
         eng->mtp_pos = 0u;
+        eng->df_slot0_draft_precomputed = false;
     }
     sync_guard.ok = true;
     return true;
@@ -8615,8 +8645,10 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
     if (sampling) sp_local = *sampling;
     const bool is_greedy = sampling_is_greedy(sp_local);
     const bool rec_df = init_spec_slot0 && sess == 0u && qwen4_engine_has_dflash2(eng);
-    const bool use_mtp = init_spec_slot0 && sess == 0u && qwen4_engine_has_mtp(eng) && !rec_df;
+    const bool use_mtp = init_spec_slot0 && sess < eng->mtp_slot_cap && qwen4_engine_has_mtp(eng) &&
+                         (!rec_df || eng->batch_mtp_ready);
     const uint32_t hc_dim = eng->cfg.hc_dim();
+    if (sess == 0u) eng->df_slot0_draft_precomputed = false;
 
     uint32_t off = 0u;
     while (off < T) {
@@ -8626,11 +8658,13 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
         const uint32_t cur_pos = eng->session_pos[sess];
 
         /* Cross-chunk MTP bridge: absorb prior chunk's tail R with this chunk's token[0] */
-        if (use_mtp && cur_pos > 0u && eng->mtp_pos == cur_pos - 1u) {
-            if (!run_mtp_forward(eng, eng->d_mtp_tail_R, tokens + off, 1u, cur_pos - 1u,
-                                 true, false, nullptr, nullptr)) {
+        if (use_mtp && cur_pos > 0u && eng->mtp_session_pos[sess] == cur_pos - 1u) {
+            if (!run_mtp_forward_session(eng, sess, eng->d_mtp_tail_R + (uint64_t)sess * hc_dim,
+                                         tokens + off, 1u, cur_pos - 1u, true)) {
                 return false;
             }
+            eng->mtp_session_pos[sess] = cur_pos;
+            if (sess == 0u) eng->mtp_pos = cur_pos;
         }
 
         CUDA_CHECK(cudaMemcpyAsync(eng->d_tokens, tokens + off,
@@ -8647,17 +8681,20 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
                 return false;
             }
         }
-        if (use_mtp && chunk > 1u) {
-            const uint32_t n_mtp = chunk - 1u;
-            for (uint32_t r = 0u; r < n_mtp; r += 4u) {
-                const uint32_t n = std::min(4u, n_mtp - r);
-                if (!run_mtp_forward(eng, eng->d_R + (uint64_t)r * hc_dim,
-                                     tokens + off + r + 1u, n, cur_pos + r,
-                                     true, false, nullptr, nullptr)) {
-                    cudaStreamSynchronize(eng->stream);
-                    return false;
+        if (use_mtp) {
+            if (chunk > 1u) {
+                const uint32_t n_mtp = chunk - 1u;
+                for (uint32_t r = 0u; r < n_mtp; r += 4u) {
+                    const uint32_t n = std::min(4u, n_mtp - r);
+                    if (!run_mtp_forward_session(eng, sess, eng->d_R + (uint64_t)r * hc_dim,
+                                                 tokens + off + r + 1u, n, cur_pos + r, true)) {
+                        cudaStreamSynchronize(eng->stream);
+                        return false;
+                    }
                 }
             }
+            eng->mtp_session_pos[sess] = cur_pos + chunk - 1u;
+            if (sess == 0u) eng->mtp_pos = eng->mtp_session_pos[0];
         }
         if (want_head) {
             if (!is_greedy) {
@@ -8743,14 +8780,930 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
 
     CUDA_CHECK(cudaMemcpyAsync(eng->h_argmax_pinned, eng->d_argmax_out,
                                (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+
+    /* Keep per-slot MTP KV cache & d_mtp_tail_R synchronized across Fast Path B steps
+     * so slots that decode briefly while peers prefill (or while a stochastic request runs)
+     * enter Lossless Batched MTP-1 as soon as 2..8 greedy slots are active! */
+    if (eng->batch_mtp_ready && eng->opts.mtp_depth > 0u) {
+        const uint32_t hc_dim = eng->cfg.hc_dim();
+        for (uint32_t i = 0u; i < B; ++i) {
+            const uint32_t s = slot_ids[i];
+            if (s < eng->mtp_slot_cap && eng->session_pos[s] > 0u &&
+                eng->session_pos[s] < eng->opts.max_ctx &&
+                eng->mtp_session_pos[s] == eng->session_pos[s] - 1u) {
+                if (!run_mtp_forward_session(
+                        eng, s, eng->d_mtp_tail_R + (uint64_t)s * hc_dim,
+                        &eng->h_batch_ctrl_pinned->token_ids[i], 1u,
+                        eng->session_pos[s] - 1u, true)) {
+                    cudaStreamSynchronize(eng->stream);
+                    return false;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(
+                    eng->d_mtp_tail_R + (uint64_t)s * hc_dim,
+                    eng->d_R + (uint64_t)i * hc_dim,
+                    (size_t)hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                eng->mtp_session_pos[s] = eng->session_pos[s];
+                if (s == 0u) eng->mtp_pos = eng->mtp_session_pos[0];
+            }
+        }
+    }
+
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
 
     for (uint32_t i = 0u; i < B; ++i) {
         const uint32_t s = slot_ids[i];
         if (eng->session_pos[s] < eng->opts.max_ctx) eng->session_pos[s] += 1u;
-        if (s == 0u) eng->pos = eng->session_pos[0];
+        if (s == 0u) {
+            eng->pos = eng->session_pos[0];
+            eng->df_slot0_draft_precomputed = false;
+        }
         if (next_tokens_out) next_tokens_out[i] = eng->h_argmax_pinned[i];
     }
+    sync_guard.ok = true;
+    return true;
+}
+
+/* ============================================================================
+ * Serving Dynamic-Slot Lossless Batched MTP-1 (B in [2..8], Arbitrary slot_ids,
+ * Paged KV & Immediate Per-Cycle GDN/PLE/Conv Commit, CUDA Graph Captured)
+ * ============================================================================ */
+
+static __device__ __forceinline__ float srv_warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ float srv_silu(float x) {
+    const float e = expf(-fabsf(x));
+    const float sig = (x >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+    return x * sig;
+}
+
+static __device__ __forceinline__ float srv_e4m3_to_f32(uint8_t b) {
+    __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)b, __NV_E4M3);
+    return __half2float(__half(hr));
+}
+
+static __global__ void serving_batch_mtp_init_cycle_kernel(
+    BatchMtpCycleState* __restrict__ st,
+    BatchDecodeControl* __restrict__ bctrl_draft,
+    const ServingBatchMtpInput* __restrict__ in,
+    uint32_t B)
+{
+    const uint32_t s = threadIdx.x;
+    if (s >= B) return;
+    const int32_t  tok  = in->cur_tok[s];
+    const uint32_t p0   = in->pos0[s];
+    const uint32_t slot = in->slot_ids[s];
+    st->vtoks[s]      = tok;
+    st->vtoks[B + s]  = tok;
+    st->pos0[s]       = p0;
+    st->n_acc[s]      = 0u;
+    bctrl_draft->token_ids[s] = tok;
+    bctrl_draft->pos[s]       = (p0 > 0u) ? (p0 - 1u) : 0u;
+    bctrl_draft->slot_ids[s]  = slot;
+}
+
+static __global__ void __launch_bounds__(256) serving_batch_mtp_gather_tail_R_kernel(
+    float* __restrict__ dst_compact,
+    const float* __restrict__ src_by_slot,
+    const ServingBatchMtpInput* __restrict__ in,
+    uint32_t B, uint32_t hc_dim)
+{
+    const uint32_t s = blockIdx.y;
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= B || i >= hc_dim) return;
+    const uint32_t slot = in->slot_ids[s];
+    dst_compact[(uint64_t)s * hc_dim + i] = src_by_slot[(uint64_t)slot * hc_dim + i];
+}
+
+static __global__ void serving_batch_mtp_prep_verify_ctrl_kernel(
+    BatchDecodeControl* __restrict__ bctrl0,
+    BatchDecodeControl* __restrict__ bctrl1,
+    const BatchMtpCycleState* __restrict__ st,
+    const ServingBatchMtpInput* __restrict__ in,
+    uint32_t B)
+{
+    const uint32_t s = threadIdx.x;
+    if (s >= B) return;
+    const uint32_t p0   = st->pos0[s];
+    const uint32_t slot = in->slot_ids[s];
+    bctrl0->token_ids[s] = st->vtoks[s];
+    bctrl0->pos[s]       = p0;
+    bctrl0->slot_ids[s]  = slot;
+    bctrl1->token_ids[s] = st->vtoks[B + s];
+    bctrl1->pos[s]       = p0 + 1u;
+    bctrl1->slot_ids[s]  = slot;
+}
+
+template <bool IS_FP8>
+static __global__ void __launch_bounds__(256) serving_batch_mtp_ple_hash_gather_verify_kernel(
+    float* __restrict__ ple_emb,
+    int32_t* __restrict__ ple_prev_all,
+    int32_t* __restrict__ snap_prev_all,
+    const void* __restrict__ ple_table,
+    const __half* __restrict__ ple_scales,
+    const int32_t* __restrict__ vtoks,
+    const ServingBatchMtpInput* __restrict__ in,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ head_offsets,
+    const int64_t* __restrict__ head_vocabs,
+    uint32_t B, uint32_t ple_prev_stride,
+    uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t row_dim, int32_t ple_eos_id)
+{
+    const uint32_t s = blockIdx.x;
+    if (s >= B) return;
+    const uint32_t n_heads = (ngram_size - 1u) * heads_per_ngram;
+    __shared__ int32_t  s_prev[8];
+    __shared__ int32_t  s_ctx[8];
+    __shared__ uint64_t s_rids[2][32];
+
+    if (threadIdx.x == 0u) {
+        const uint32_t slot = in->slot_ids[s];
+        int32_t* ple_prev  = ple_prev_all  + (uint64_t)slot * ple_prev_stride;
+        int32_t* snap_prev = snap_prev_all + (uint64_t)s    * ple_prev_stride;
+        for (uint32_t k = 0; k < ngram_size; ++k) s_prev[k] = ple_prev[k];
+
+        for (uint32_t d = 0u; d < 2u; ++d) {
+            const int32_t tok = vtoks[d * B + s];
+            bool cut = false;
+            s_ctx[0] = tok;
+            for (uint32_t k = 1u; k < ngram_size; ++k) {
+                const int32_t t = cut ? ple_eos_id : s_prev[k - 1u];
+                cut = cut || (t == ple_eos_id);
+                s_ctx[k] = cut ? ple_eos_id : t;
+            }
+            for (uint32_t n = 2u; n <= ngram_size; ++n) {
+                uint64_t mixed = (uint64_t)(int64_t)s_ctx[0] * (uint64_t)multipliers[0];
+                for (uint32_t j = 1u; j < n; ++j) {
+                    mixed ^= (uint64_t)(int64_t)s_ctx[j] * (uint64_t)multipliers[j];
+                }
+                for (uint32_t g = 0u; g < heads_per_ngram; ++g) {
+                    const uint32_t h = (n - 2u) * heads_per_ngram + g;
+                    s_rids[d][h] = (mixed % (uint64_t)head_vocabs[h]) + (uint64_t)head_offsets[h];
+                }
+            }
+            for (int k = (int)ngram_size - 1; k > 0; --k) s_prev[k] = s_prev[k - 1];
+            s_prev[0] = tok;
+            if (d == 0u) {
+                for (uint32_t k = 0; k < ngram_size; ++k) snap_prev[k] = s_prev[k];
+            }
+        }
+        for (uint32_t k = 0; k < ngram_size; ++k) ple_prev[k] = s_prev[k];
+    }
+    __syncthreads();
+
+    const uint32_t E = n_heads * row_dim;
+    for (uint32_t i = threadIdx.x; i < E; i += blockDim.x) {
+        const uint32_t h = i / row_dim;
+        const uint32_t c = i % row_dim;
+        const uint64_t r0 = s_rids[0][h];
+        const uint64_t r1 = s_rids[1][h];
+        if constexpr (IS_FP8) {
+            const float sc0 = __half2float(ple_scales[r0]);
+            const float sc1 = __half2float(ple_scales[r1]);
+            ple_emb[(uint64_t)s * E + i]       = srv_e4m3_to_f32(((const uint8_t*)ple_table)[r0 * row_dim + c]) * sc0;
+            ple_emb[(uint64_t)(B + s) * E + i] = srv_e4m3_to_f32(((const uint8_t*)ple_table)[r1 * row_dim + c]) * sc1;
+        } else {
+            ple_emb[(uint64_t)s * E + i]       = __bfloat162float(((const __nv_bfloat16*)ple_table)[r0 * row_dim + c]);
+            ple_emb[(uint64_t)(B + s) * E + i] = __bfloat162float(((const __nv_bfloat16*)ple_table)[r1 * row_dim + c]);
+        }
+    }
+}
+
+static __global__ void __launch_bounds__(256) serving_batch_mtp_ple_conv_verify_kernel(
+    float* __restrict__ R,
+    const float* __restrict__ gated,
+    const float* __restrict__ normed,
+    float* __restrict__ hist_all,
+    float* __restrict__ snap_hist_all,
+    const float* __restrict__ w,
+    const ServingBatchMtpInput* __restrict__ in,
+    uint32_t B, uint32_t C, uint32_t K, uint32_t dilation, uint64_t hist_stride)
+{
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t s = blockIdx.y;
+    if (c >= C || s >= B) return;
+
+    const uint32_t slot = in->slot_ids[s];
+    float* history = hist_all      + (uint64_t)slot * hist_stride;
+    float* snap0   = snap_hist_all + (uint64_t)s    * hist_stride;
+
+    if (K == 4u && dilation == 3u) {
+        const float4 tw = *(const float4*)(w + (uint64_t)c * 4u);
+        const uint64_t p0 = (uint64_t)s * C + c;
+        const uint64_t p1 = (uint64_t)(B + s) * C + c;
+        const float cur0 = normed[p0];
+        const float cur1 = normed[p1];
+        const float v0 = fmaf(tw.w, cur0, fmaf(tw.z, history[6ull * C + c], fmaf(tw.y, history[3ull * C + c], tw.x * history[0ull * C + c])));
+        const float v1 = fmaf(tw.w, cur1, fmaf(tw.z, history[7ull * C + c], fmaf(tw.y, history[4ull * C + c], tw.x * history[1ull * C + c])));
+        R[p0] += gated[p0] + srv_silu(v0);
+        R[p1] += gated[p1] + srv_silu(v1);
+        snap0[0ull * C + c] = history[1ull * C + c];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 7u; ++i) {
+            const float v = history[(uint64_t)(i + 2u) * C + c];
+            snap0[(uint64_t)(i + 1u) * C + c] = v;
+            history[(uint64_t)i * C + c] = v;
+        }
+        snap0[8ull * C + c]   = cur0;
+        history[7ull * C + c] = cur0;
+        history[8ull * C + c] = cur1;
+        return;
+    }
+
+    const uint32_t H = (K - 1u) * dilation;
+    for (uint32_t d = 0u; d < 2u; ++d) {
+        const uint64_t p = (uint64_t)(d * B + s) * C + c;
+        const float cur = normed[p];
+        float v = w[(uint64_t)c * K + (K - 1u)] * cur;
+        for (uint32_t i = 0; i + 1u < K; ++i) v += w[(uint64_t)c * K + i] * history[(uint64_t)(i * dilation) * C + c];
+        for (uint32_t i = 0; i + 1u < H; ++i) history[(uint64_t)i * C + c] = history[(uint64_t)(i + 1u) * C + c];
+        history[(uint64_t)(H - 1u) * C + c] = cur;
+        R[p] += gated[p] + srv_silu(v);
+        if (d == 0u) {
+            for (uint32_t i = 0; i < H; ++i) snap0[(uint64_t)i * C + c] = history[(uint64_t)i * C + c];
+        }
+    }
+}
+
+static __global__ void __launch_bounds__(256) serving_batch_mtp_gdn_conv_silu_verify_kernel(
+    float* __restrict__ x,
+    float* __restrict__ hist_all,
+    float* __restrict__ snap_hist_all,
+    const float* __restrict__ w,
+    const ServingBatchMtpInput* __restrict__ in,
+    uint32_t B, uint32_t C, uint32_t K, uint64_t hist_stride)
+{
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t s = blockIdx.y;
+    if (c >= C || s >= B) return;
+
+    const uint32_t slot = in->slot_ids[s];
+    float* history = hist_all      + (uint64_t)slot * hist_stride;
+    float* snap0   = snap_hist_all + (uint64_t)s    * hist_stride;
+
+    if (K == 4u) {
+        const float4 tw = *(const float4*)(w + (uint64_t)c * 4u);
+        float h0 = history[0ull*C+c], h1 = history[1ull*C+c], h2 = history[2ull*C+c];
+        for (uint32_t d = 0u; d < 2u; ++d) {
+            const uint64_t p = (uint64_t)(d * B + s) * C + c;
+            const float raw = x[p];
+            const float v = fmaf(tw.w, raw, fmaf(tw.z, h2, fmaf(tw.y, h1, tw.x * h0)));
+            h0 = h1; h1 = h2; h2 = raw;
+            x[p] = srv_silu(v);
+            if (d == 0u) { snap0[0ull*C+c]=h0; snap0[1ull*C+c]=h1; snap0[2ull*C+c]=h2; }
+        }
+        history[0ull*C+c]=h0; history[1ull*C+c]=h1; history[2ull*C+c]=h2;
+        return;
+    }
+
+    for (uint32_t d = 0u; d < 2u; ++d) {
+        const uint64_t p = (uint64_t)(d * B + s) * C + c;
+        const float raw = x[p];
+        float v = w[(uint64_t)c * K + (K - 1u)] * raw;
+        for (uint32_t i = 0; i + 1u < K; ++i) v += w[(uint64_t)c * K + i] * history[(uint64_t)i * C + c];
+        for (uint32_t i = 0; i + 2u < K; ++i) history[(uint64_t)i * C + c] = history[(uint64_t)(i + 1u) * C + c];
+        history[(uint64_t)(K - 2u) * C + c] = raw;
+        x[p] = srv_silu(v);
+        if (d == 0u) {
+            for (uint32_t i = 0; i + 1u < K; ++i) snap0[(uint64_t)i * C + c] = history[(uint64_t)i * C + c];
+        }
+    }
+}
+
+template <uint32_t D>
+static __global__ void __launch_bounds__(128) serving_batch_mtp_gdn_scan_verify_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ state_all,
+    const float* __restrict__ qkv,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ wr_delta,
+    float* __restrict__ wr_k,
+    float* __restrict__ wr_decay,
+    const ServingBatchMtpInput* __restrict__ in,
+    uint32_t B, uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t lin_state_stride)
+{
+    const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const uint32_t h  = blockIdx.y;
+    const uint32_t s  = blockIdx.z;
+    if (dv >= D || h >= Hv || s >= B) return;
+
+    constexpr uint32_t npt = D >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t k0   = lane * npt;
+    const uint32_t v_per_k = Hv / Hk;
+    const uint32_t kh = vhead_tiled ? (h % Hk) : (h / v_per_k);
+    const uint32_t C  = (2u * Hk + Hv) * D;
+    const uint32_t slot = in->slot_ids[s];
+    const float* state = state_all + (uint64_t)slot * lin_state_stride;
+    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+
+    float st[npt];
+    if constexpr (npt == 4u) {
+        const float4 sv = *(const float4*)(state + idx);
+        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
+    }
+
+    const bool write_k = (dv == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
+
+    for (uint32_t d = 0u; d < 2u; ++d) {
+        const uint32_t row = d * B + s;
+        const float* q = qkv + (uint64_t)row * C + kh * D + k0;
+        const float* k = q + Hk * D;
+        const float decay = a[(uint64_t)row * Hv + h];
+        const float beta  = b[(uint64_t)row * Hv + h];
+        float qv[npt], kv[npt];
+        if constexpr (npt == 4u) {
+            const float4 q4 = *(const float4*)q;
+            const float4 k4 = *(const float4*)k;
+            qv[0] = q4.x; qv[1] = q4.y; qv[2] = q4.z; qv[3] = q4.w;
+            kv[0] = k4.x; kv[1] = k4.y; kv[2] = k4.z; kv[3] = k4.w;
+            if (write_k) {
+                *(float4*)(wr_k + (((uint64_t)s * 2u + d) * Hk + kh) * D + k0) = k4;
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) {
+                qv[i] = q[i];
+                kv[i] = k[i];
+                if (write_k) wr_k[(((uint64_t)s * 2u + d) * Hk + kh) * D + k0 + i] = kv[i];
+            }
+        }
+        if (dv == 0u && lane == 0u) {
+            wr_decay[((uint64_t)s * 2u + d) * Hv + h] = decay;
+        }
+
+        const float v = qkv[(uint64_t)row * C + 2u * Hk * D + h * D + dv];
+        float u = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) {
+            st[i] = __fmul_rn(st[i], decay);
+            u = fmaf(st[i], kv[i], u);
+        }
+        const float delta = (v - srv_warp_sum(u)) * beta;
+        float o = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) {
+            st[i] = fmaf(kv[i], delta, st[i]);
+            o = fmaf(st[i], qv[i], o);
+        }
+        o = srv_warp_sum(o);
+        if (lane == 0u) {
+            out[((uint64_t)row * Hv + h) * D + dv] = o;
+            wr_delta[(((uint64_t)s * 2u + d) * Hv + h) * D + dv] = delta;
+        }
+    }
+}
+
+template <uint32_t D>
+static __global__ void __launch_bounds__(128) serving_batch_mtp_gdn_commit_recovery_kernel(
+    float* const* __restrict__ state_ptrs,
+    const uint8_t* __restrict__ vhead_tiled_arr,
+    const float* __restrict__ rec_delta,
+    const float* __restrict__ rec_k,
+    const float* __restrict__ rec_decay,
+    const uint32_t* __restrict__ d_n_acc,
+    const ServingBatchMtpInput* __restrict__ in,
+    uint32_t B, uint32_t B_stride, uint32_t Hk, uint32_t Hv, uint64_t lin_state_stride)
+{
+    const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const uint32_t g  = blockIdx.y / Hv;
+    const uint32_t h  = blockIdx.y % Hv;
+    const uint32_t s  = blockIdx.z;
+    if (dv >= D || s >= B) return;
+
+    constexpr uint32_t npt = D >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t k0   = lane * npt;
+    const uint32_t v_per_k = Hv / Hk;
+    const uint32_t kh = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
+    const uint32_t n_commit = d_n_acc[s] + 1u;
+    const uint32_t slot = in->slot_ids[s];
+
+    float* state = state_ptrs[g] + (uint64_t)slot * lin_state_stride;
+    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+
+    float st[npt];
+    if constexpr (npt == 4u) {
+        const float4 sv = *(const float4*)(state + idx);
+        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
+    }
+
+    const uint64_t gs = (uint64_t)g * B_stride + s;
+    const uint64_t dec_base = gs * 2ull * Hv;
+    const uint64_t del_base = gs * 2ull * Hv * D;
+    const uint64_t k_base   = gs * 2ull * Hk * D;
+
+    for (uint32_t d = 0u; d < n_commit; ++d) {
+        const float decay = rec_decay[dec_base + (uint64_t)d * Hv + h];
+        const float delta = rec_delta[del_base + ((uint64_t)d * Hv + h) * D + dv];
+        const float* kp   = rec_k + k_base + ((uint64_t)d * Hk + kh) * D + k0;
+        if constexpr (npt == 4u) {
+            const float4 kv = *(const float4*)kp;
+            st[0] = fmaf(kv.x, delta, __fmul_rn(st[0], decay));
+            st[1] = fmaf(kv.y, delta, __fmul_rn(st[1], decay));
+            st[2] = fmaf(kv.z, delta, __fmul_rn(st[2], decay));
+            st[3] = fmaf(kv.w, delta, __fmul_rn(st[3], decay));
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) {
+                st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
+            }
+        }
+    }
+
+    if constexpr (npt == 4u) {
+        *(float4*)(state + idx) = make_float4(st[0], st[1], st[2], st[3]);
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) state[idx + i] = st[i];
+    }
+}
+
+static __global__ void __launch_bounds__(256) serving_batch_mtp_commit_conv_ple_tail_kernel(
+    float* const* __restrict__ lin_hist_ptrs,
+    const float* __restrict__ batch_snap_hist,
+    uint32_t num_gdn_layers, uint32_t lin_hist_elems,
+    float* __restrict__ ple_hist_all,
+    const float* __restrict__ batch_ple_snap_hist, uint32_t ple_hist_elems,
+    int32_t* __restrict__ ple_prev_all,
+    const int32_t* __restrict__ batch_ple_snap_prev, uint32_t ple_prev_elems,
+    float* __restrict__ mtp_tail_R,
+    const float* __restrict__ mtp_saved_R, uint32_t hc_dim,
+    const uint32_t* __restrict__ d_n_acc,
+    const ServingBatchMtpInput* __restrict__ in,
+    uint32_t B, uint32_t B_stride)
+{
+    const uint32_t s = blockIdx.y;
+    if (s >= B) return;
+    const uint32_t slot   = in->slot_ids[s];
+    const uint32_t n_acc  = d_n_acc[s];
+    const uint64_t tid    = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+
+    /* Always update d_mtp_tail_R[slot] = d_mtp_saved_R[n_acc * B + s] */
+    float* dst_tail = mtp_tail_R + (uint64_t)slot * hc_dim;
+    const float* src_tail = mtp_saved_R + (uint64_t)(n_acc * B + s) * hc_dim;
+    for (uint64_t i = tid; i < (uint64_t)hc_dim; i += stride) {
+        dst_tail[i] = src_tail[i];
+    }
+
+    if (n_acc > 0u) return;
+
+    const uint64_t total_gdn = (uint64_t)num_gdn_layers * lin_hist_elems;
+    for (uint64_t i = tid; i < total_gdn; i += stride) {
+        const uint32_t g = (uint32_t)(i / lin_hist_elems);
+        const uint32_t o = (uint32_t)(i % lin_hist_elems);
+        lin_hist_ptrs[g][(uint64_t)slot * lin_hist_elems + o] =
+            batch_snap_hist[((uint64_t)g * B_stride + s) * lin_hist_elems + o];
+    }
+    if (ple_hist_all && batch_ple_snap_hist) {
+        float* dst_ph = ple_hist_all + (uint64_t)slot * ple_hist_elems;
+        const float* src_ph = batch_ple_snap_hist + (uint64_t)s * ple_hist_elems;
+        for (uint64_t i = tid; i < (uint64_t)ple_hist_elems; i += stride) {
+            dst_ph[i] = src_ph[i];
+        }
+    }
+    if (ple_prev_all && batch_ple_snap_prev) {
+        int32_t* dst_pp = ple_prev_all + (uint64_t)slot * ple_prev_elems;
+        const int32_t* src_pp = batch_ple_snap_prev + (uint64_t)s * ple_prev_elems;
+        for (uint64_t i = tid; i < (uint64_t)ple_prev_elems; i += stride) {
+            dst_pp[i] = src_pp[i];
+        }
+    }
+}
+
+static bool run_ple_block_serving_batch_verify(
+    Qwen4Engine* eng, float* R_buf, uint32_t B, const int32_t* d_vtoks)
+{
+    const uint32_t E = eng->cfg.hidden_size;
+    const uint32_t hc = eng->cfg.hc_count;
+    const uint32_t hc_dim = eng->cfg.hc_dim();
+    const uint32_t T2 = 2u * B;
+
+    if (eng->ple.ple_is_fp8) {
+        serving_batch_mtp_ple_hash_gather_verify_kernel<true><<<B, 256, 0, eng->stream>>>(
+            eng->d_ple_emb, eng->d_ple_prev, eng->d_batch_ple_snap_prev,
+            eng->ple.ngram_table, (const __half*)eng->ple.ngram_row_scales,
+            d_vtoks, eng->d_serving_batch_mtp_in,
+            eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
+            B, (uint32_t)eng->ple_prev_stride,
+            eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram,
+            eng->cfg.ple_row_dim, eng->cfg.ple_eos_id);
+    } else {
+        serving_batch_mtp_ple_hash_gather_verify_kernel<false><<<B, 256, 0, eng->stream>>>(
+            eng->d_ple_emb, eng->d_ple_prev, eng->d_batch_ple_snap_prev,
+            eng->ple.ngram_table, nullptr,
+            d_vtoks, eng->d_serving_batch_mtp_in,
+            eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
+            B, (uint32_t)eng->ple_prev_stride,
+            eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram,
+            eng->cfg.ple_row_dim, eng->cfg.ple_eos_id);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    if (!linear_forward(eng, eng->d_ple_key, eng->ple.key_proj,   eng->d_ple_emb, T2, hc_dim, E)) return false;
+    if (!linear_forward(eng, eng->d_ple_val, eng->ple.value_proj, eng->d_ple_emb, T2, E,      E)) return false;
+
+    launch_ple_gate(
+        eng->d_ple_gated, eng->d_ple_normed, R_buf, eng->d_ple_key, eng->d_ple_val,
+        eng->ple.norm_key, eng->ple.norm_query, eng->ple.norm_conv,
+        E, hc, T2, eng->cfg.rms_norm_eps, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    serving_batch_mtp_ple_conv_verify_kernel<<<dim3((hc_dim + 255u) / 256u, B, 1u), 256, 0, eng->stream>>>(
+        R_buf, eng->d_ple_gated, eng->d_ple_normed, eng->d_ple_hist, eng->d_batch_ple_snap_hist,
+        eng->ple.conv1d_weight, eng->d_serving_batch_mtp_in,
+        B, hc_dim, eng->cfg.ple_conv_k, eng->cfg.ple_ngram_size, eng->ple_hist_stride);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool run_gdn_block_serving_batch_verify(
+    Qwen4Engine* eng, uint32_t il, const Qwen4GDNWeights& gdn, uint32_t B)
+{
+    const uint32_t E  = eng->cfg.hidden_size;
+    const uint32_t Hk = eng->cfg.lin_num_k_heads;
+    const uint32_t Hv = eng->cfg.lin_num_v_heads;
+    const uint32_t Dl = eng->cfg.lin_head_dim;
+    const uint32_t conv_dim = eng->cfg.lin_conv_dim();
+    const uint32_t v_dim    = eng->cfg.lin_v_dim();
+    const uint32_t T2 = 2u * B;
+    const uint32_t g  = (uint32_t)eng->gdn_layer_idx[il];
+    const uint64_t MB_mtp = eng->mtp_batch_cap;
+
+    if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, T2, conv_dim, E)) return false;
+    if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T2, v_dim,    E)) return false;
+    if (T2 <= 16u &&
+        gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
+        !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
+        launch_gdn_ab_proj_bf16(
+            eng->d_ga, eng->d_gb, (const __nv_bfloat16*)gdn.in_proj_a.data,
+            (const __nv_bfloat16*)gdn.in_proj_b.data, eng->d_mixed, T2, Hv, E, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        if (!linear_forward(eng, eng->d_ga, gdn.in_proj_a, eng->d_mixed, T2, Hv, E)) return false;
+        if (!linear_forward(eng, eng->d_gb, gdn.in_proj_b, eng->d_mixed, T2, Hv, E)) return false;
+    }
+
+    float* snap_hist = eng->d_batch_gdn_snap_hist + (uint64_t)g * MB_mtp * eng->lin_hist_stride;
+    serving_batch_mtp_gdn_conv_silu_verify_kernel<<<dim3((conv_dim + 255u) / 256u, B, 1u), 256, 0, eng->stream>>>(
+        eng->d_qkv, eng->d_lin_hist[il], snap_hist, gdn.conv1d_weight,
+        eng->d_serving_batch_mtp_in, B, conv_dim, eng->cfg.lin_conv_k, eng->lin_hist_stride);
+    CUDA_CHECK(cudaGetLastError());
+
+    launch_gdn_prep(
+        eng->d_qkv, eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias, T2, Hk, Hv, Dl,
+        nullptr, nullptr, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    float* rec_delta = eng->d_batch_gdn_rec_delta + (uint64_t)g * MB_mtp * 2ull * Hv * Dl;
+    float* rec_k     = eng->d_batch_gdn_rec_k     + (uint64_t)g * MB_mtp * 2ull * Hk * Dl;
+    float* rec_decay = eng->d_batch_gdn_rec_decay + (uint64_t)g * MB_mtp * 2ull * Hv;
+    const dim3 grid((Dl + 3u) / 4u, Hv, B);
+    if (Dl == 128u) {
+        serving_batch_mtp_gdn_scan_verify_kernel<128u><<<grid, 128, 0, eng->stream>>>(
+            eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb,
+            rec_delta, rec_k, rec_decay, eng->d_serving_batch_mtp_in,
+            B, Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride);
+    } else if (Dl == 64u) {
+        serving_batch_mtp_gdn_scan_verify_kernel<64u><<<grid, 128, 0, eng->stream>>>(
+            eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb,
+            rec_delta, rec_k, rec_decay, eng->d_serving_batch_mtp_in,
+            B, Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride);
+    } else if (Dl == 32u) {
+        serving_batch_mtp_gdn_scan_verify_kernel<32u><<<grid, 128, 0, eng->stream>>>(
+            eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb,
+            rec_delta, rec_k, rec_decay, eng->d_serving_batch_mtp_in,
+            B, Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride);
+    } else {
+        return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    launch_gdn_out_norm_gate(
+        eng->d_lin_o, eng->d_z, gdn.norm, Hv, Dl, T2, eng->cfg.rms_norm_eps, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    return linear_forward(eng, eng->d_blk, gdn.out_proj, eng->d_lin_o, T2, E, v_dim);
+}
+
+static bool run_qsa_block_serving_batch_verify(
+    Qwen4Engine* eng, uint32_t il, const Qwen4QSAWeights& qsa,
+    uint32_t B, const BatchDecodeControl* bctrl0, const BatchDecodeControl* bctrl1)
+{
+    const uint32_t E   = eng->cfg.hidden_size;
+    const uint32_t H   = eng->cfg.num_attn_heads;
+    const uint32_t Hkv = eng->cfg.num_kv_heads;
+    const uint32_t D   = eng->cfg.head_dim;
+    const uint32_t Hi  = eng->cfg.indexer_n_heads;
+    const uint32_t Di  = eng->cfg.indexer_head_dim;
+    const uint32_t ratio = eng->cfg.indexer_compress_ratio;
+    const uint32_t k_blocks = eng->cfg.k_blocks();
+    const RopeArgs rp = make_rope_args(eng->cfg.n_rot, eng->cfg.rope_theta);
+    const bool kv_fp8  = eng->opts.kv_fp8;
+    const bool idx_fp8 = eng->opts.indexer_fp8;
+    const uint32_t T2  = 2u * B;
+
+    if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, T2, 2u * H * D,    E)) return false;
+    if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, T2, Hkv * D,       E)) return false;
+    if (!linear_forward(eng, eng->d_vp,  qsa.v_proj,        eng->d_mixed, T2, Hkv * D,       E)) return false;
+    if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, T2, (Hi + 1u) * Di, E)) return false;
+
+    const int32_t* pts = eng->opts.paged_kv ? eng->d_page_tables : nullptr;
+    const uint32_t pt_stride = eng->opts.paged_kv ? eng->max_pages_per_seq : 0u;
+    const uint32_t max_score_ctas = (B >= 8u) ? 64u : 128u;
+    const uint32_t score_blocks = std::min(max_score_ctas, std::max(1u, (eng->n_block_cap + 3u) / 4u));
+    const uint32_t splits = (B <= 4u) ? ATTN_DECODE_SPLITS : 8u;
+    const float scale = rsqrtf((float)D);
+
+    const BatchDecodeControl* ctrls[2] = {bctrl0, bctrl1};
+    for (uint32_t d = 0u; d < 2u; ++d) {
+        const uint64_t row_off = (uint64_t)d * B;
+        float* d_q_p    = eng->d_q      + row_off * H * D;
+        float* d_g_p    = eng->d_gate   + row_off * H * D;
+        float* d_iqn_p  = eng->d_iqn    + row_off * Hi * Di;
+        float* d_qg_p   = eng->d_qg     + row_off * 2u * H * D;
+        float* d_kp_p   = eng->d_kp     + row_off * Hkv * D;
+        float* d_vp_p   = eng->d_vp     + row_off * Hkv * D;
+        float* d_iqk_p  = eng->d_iqk    + row_off * (Hi + 1u) * Di;
+        float* d_ao_p   = eng->d_attn_o + row_off * H * D;
+
+        launch_qsa_attn_prep_batch_decode(
+            kv_fp8, d_q_p, d_g_p, eng->d_k_cache[il], eng->d_v_cache[il],
+            eng->d_k_scale[il], eng->d_v_scale[il], d_iqn_p, eng->d_ik_cache[il],
+            d_qg_p, d_kp_p, d_vp_p, d_iqk_p,
+            qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
+            H, Hkv, D, Hi, Di, B, ctrls[d], eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask,
+            eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream, pts, pt_stride);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_qsa_block_key_batch_decode(
+            idx_fp8, eng->d_block_key[il], eng->d_block_key_scale[il], eng->d_ik_cache[il],
+            qsa.idx_k_norm, B, ctrls[d], ratio, Di, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask,
+            eng->bk_stride_b, eng->bk_scale_stride, eng->ik_cache_stride, eng->stream, pts, pt_stride);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_qsa_idx_score_batch_decode(
+            idx_fp8, eng->d_idx_scores, d_iqn_p, eng->d_block_key[il], eng->d_block_key_scale[il],
+            ctrls[d], score_blocks, B, eng->n_block_cap, Hi, Di, ratio, k_blocks,
+            eng->bk_stride_b, eng->bk_scale_stride, eng->stream, pts, pt_stride);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_qsa_idx_select_expand_batch_decode(
+            eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
+            eng->d_idx_scores, B, eng->n_block_cap, k_blocks, ratio, ctrls[d], eng->sel_stride, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        if (!launch_qsa_attention_batch_decode(
+                kv_fp8, d_ao_p, eng->d_attn_part, d_q_p, d_g_p,
+                eng->d_k_cache[il], eng->d_v_cache[il], eng->d_k_scale[il], eng->d_v_scale[il],
+                eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
+                H, Hkv, D, B, ctrls[d], eng->sel_stride, splits, scale,
+                eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream, pts, pt_stride)) {
+            return false;
+        }
+    }
+
+    return linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, T2, E, H * D);
+}
+
+static bool enqueue_serving_batch_mtp_verify_forward(
+    Qwen4Engine* eng, uint32_t B,
+    BatchMtpCycleState* st,
+    const BatchDecodeControl* bctrl0,
+    const BatchDecodeControl* bctrl1,
+    bool use_pruned_argmax)
+{
+    const uint32_t E = eng->cfg.hidden_size;
+    const uint32_t hc = eng->cfg.hc_count;
+    const uint32_t hc_dim = eng->cfg.hc_dim();
+    const uint32_t T2 = 2u * B;
+
+    launch_embed_gather_hc(
+        eng->d_R, (const __nv_bfloat16*)eng->embed_tokens.data, st->vtoks, nullptr,
+        T2, E, hc, eng->cfg.vocab_size, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    for (uint32_t il = 0; il < eng->cfg.num_layers; ++il) {
+        const Qwen4LayerWeights& lw = eng->layers[il];
+
+        if (lw.has_ple && eng->ple.ngram_table != nullptr) {
+            if (!run_ple_block_serving_batch_verify(eng, eng->d_R, B, st->vtoks)) return false;
+        }
+
+        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T2, true, false)) return false;
+
+        if (lw.is_full_attn) {
+            if (!run_qsa_block_serving_batch_verify(eng, il, lw.qsa, B, bctrl0, bctrl1)) return false;
+        } else {
+            if (!run_gdn_block_serving_batch_verify(eng, il, lw.gdn, B)) return false;
+        }
+
+        launch_hc_combine_and_norm(
+            eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
+            E, hc, T2, eng->cfg.rms_norm_eps, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T2, true, true)) return false;
+        if (!run_moe_block(eng, eng->d_R, lw.moe, T2)) return false;
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_saved_R, eng->d_R,
+                               (size_t)T2 * hc_dim * sizeof(float),
+                               cudaMemcpyDeviceToDevice, eng->stream));
+
+    if (!run_hc_mix(eng, eng->final_hc, eng->d_R, T2, false, false)) return false;
+    if (use_pruned_argmax && eng->pruned_ready && T2 <= eng->pruned_cap) {
+        if (!run_pruned_lm_head_argmax(eng, eng->d_mixed, st->ver_argmax, T2)) return false;
+    } else {
+        if (!linear_forward(eng, eng->d_logits, eng->lm_head, eng->d_mixed, T2, eng->cfg.vocab_size, E)) return false;
+        if (!run_argmax(eng, T2, st->ver_argmax)) return false;
+    }
+    return true;
+}
+
+static bool enqueue_serving_batch_mtp_cycle(Qwen4Engine* eng, uint32_t B) {
+    const uint32_t hc_dim = eng->cfg.hc_dim();
+
+    /* 0. Init cycle state, draft control (with slot_ids), and gather per-slot d_mtp_tail_R */
+    serving_batch_mtp_init_cycle_kernel<<<1, 32, 0, eng->stream>>>(
+        eng->d_batch_mtp_cycle, eng->d_batch_mtp_ctrl_draft, eng->d_serving_batch_mtp_in, B);
+    CUDA_CHECK(cudaGetLastError());
+
+    serving_batch_mtp_gather_tail_R_kernel<<<dim3((hc_dim + 255u) / 256u, B, 1u), 256, 0, eng->stream>>>(
+        eng->d_serving_mtp_tail_in, eng->d_mtp_tail_R, eng->d_serving_batch_mtp_in, B, hc_dim);
+    CUDA_CHECK(cudaGetLastError());
+
+    /* 1. Batched MTP-1 draft (T = B) reading per-slot MTP KV via bctrl_draft->slot_ids */
+    if (!enqueue_batch_mtp_forward_device(
+            eng, B, eng->d_serving_mtp_tail_in, eng->d_batch_mtp_cycle->vtoks,
+            eng->d_batch_mtp_ctrl_draft, false, true, eng->d_batch_mtp_cycle->vtoks + B)) {
+        return false;
+    }
+
+    /* 2. Build Pass-0 (pos0) and Pass-1 (pos0+1) QSA controls with arbitrary slot_ids */
+    serving_batch_mtp_prep_verify_ctrl_kernel<<<1, 32, 0, eng->stream>>>(
+        eng->d_batch_mtp_ctrl0, eng->d_batch_mtp_ctrl1,
+        eng->d_batch_mtp_cycle, eng->d_serving_batch_mtp_in, B);
+    CUDA_CHECK(cudaGetLastError());
+
+    /* 3. Batched Target Trunk Verify (T = 2*B) with arbitrary slot_ids + paged KV */
+    if (!enqueue_serving_batch_mtp_verify_forward(
+            eng, B, eng->d_batch_mtp_cycle, eng->d_batch_mtp_ctrl0, eng->d_batch_mtp_ctrl1,
+            eng->pruned_ready)) {
+        return false;
+    }
+
+    /* 4. On-GPU per-row greedy accept */
+    launch_batch_mtp_eval_accept(eng->d_batch_mtp_cycle, B, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    /* 5a. Immediate per-slot GDN recurrent state commit (so slots are 100% consistent after EVERY step!) */
+    if (eng->num_gdn_layers > 0u) {
+        const uint32_t Hk = eng->cfg.lin_num_k_heads;
+        const uint32_t Hv = eng->cfg.lin_num_v_heads;
+        const uint32_t Dl = eng->cfg.lin_head_dim;
+        const dim3 grid((Dl + 3u) / 4u, eng->num_gdn_layers * Hv, B);
+        if (Dl == 128u) {
+            serving_batch_mtp_gdn_commit_recovery_kernel<128u><<<grid, 128, 0, eng->stream>>>(
+                eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled,
+                eng->d_batch_gdn_rec_delta, eng->d_batch_gdn_rec_k, eng->d_batch_gdn_rec_decay,
+                eng->d_batch_mtp_cycle->n_acc, eng->d_serving_batch_mtp_in,
+                B, eng->mtp_batch_cap, Hk, Hv, eng->lin_state_stride);
+        } else if (Dl == 64u) {
+            serving_batch_mtp_gdn_commit_recovery_kernel<64u><<<grid, 128, 0, eng->stream>>>(
+                eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled,
+                eng->d_batch_gdn_rec_delta, eng->d_batch_gdn_rec_k, eng->d_batch_gdn_rec_decay,
+                eng->d_batch_mtp_cycle->n_acc, eng->d_serving_batch_mtp_in,
+                B, eng->mtp_batch_cap, Hk, Hv, eng->lin_state_stride);
+        } else if (Dl == 32u) {
+            serving_batch_mtp_gdn_commit_recovery_kernel<32u><<<grid, 128, 0, eng->stream>>>(
+                eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled,
+                eng->d_batch_gdn_rec_delta, eng->d_batch_gdn_rec_k, eng->d_batch_gdn_rec_decay,
+                eng->d_batch_mtp_cycle->n_acc, eng->d_serving_batch_mtp_in,
+                B, eng->mtp_batch_cap, Hk, Hv, eng->lin_state_stride);
+        } else {
+            return false;
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    /* 5b. Per-slot Conv / PLE rollback + d_mtp_tail_R[slot_ids[s]] update */
+    serving_batch_mtp_commit_conv_ple_tail_kernel<<<dim3(128u, B, 1u), 256, 0, eng->stream>>>(
+        eng->d_gdn_hist_ptrs, eng->d_batch_gdn_snap_hist, eng->num_gdn_layers, (uint32_t)eng->lin_hist_stride,
+        eng->d_ple_hist, eng->d_batch_ple_snap_hist, (uint32_t)eng->ple_hist_stride,
+        eng->d_ple_prev, eng->d_batch_ple_snap_prev, (uint32_t)eng->ple_prev_stride,
+        eng->d_mtp_tail_R, eng->d_mtp_saved_R, hc_dim,
+        eng->d_batch_mtp_cycle->n_acc, eng->d_serving_batch_mtp_in, B, eng->mtp_batch_cap);
+    CUDA_CHECK(cudaGetLastError());
+
+    /* 6. Batched MTP KV absorb (T = B, cache_only) at pos0[s] into slot_ids[s] */
+    if (!enqueue_batch_mtp_forward_device(
+            eng, B, eng->d_mtp_saved_R, eng->d_batch_mtp_cycle->vtoks + B,
+            eng->d_batch_mtp_ctrl0, true, false, nullptr)) {
+        return false;
+    }
+    return true;
+}
+
+static bool ensure_serving_batch_mtp_graph_captured(Qwen4Engine* eng, uint32_t B) {
+    if (!eng->opts.use_cuda_graph || !eng->batch_mtp_ready || B < 2u || B > eng->mtp_batch_cap ||
+        eng->serving_batch_mtp_graph_captured[B]) {
+        return true;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    bool ok = enqueue_serving_batch_mtp_cycle(eng, B);
+    cudaError_t end_err = cudaStreamEndCapture(eng->stream, &eng->serving_batch_mtp_graph[B]);
+    if (!ok || end_err != cudaSuccess) {
+        fprintf(stderr, "qwen4_engine: Serving Batch MTP CUDA Graph capture (B=%u) failed (%s)\n",
+                B, cudaGetErrorString(end_err));
+        return false;
+    }
+    CUDA_CHECK(cudaGraphInstantiate(&eng->serving_batch_mtp_graph_exec[B], eng->serving_batch_mtp_graph[B], 0));
+    eng->serving_batch_mtp_graph_captured[B] = true;
+    return true;
+}
+
+bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
+                                    uint32_t B,
+                                    const uint32_t* slot_ids,
+                                    const int32_t* input_tokens,
+                                    int32_t* out_tok0,
+                                    int32_t* out_tok1,
+                                    uint32_t* out_count,
+                                    uint64_t* out_drafted,
+                                    uint64_t* out_accepted)
+{
+    if (!eng || !slot_ids || !input_tokens || !out_tok0 || !out_tok1 || !out_count) return false;
+    if (!eng->batch_mtp_ready || eng->opts.mtp_depth == 0u || B < 2u || B > eng->mtp_batch_cap) return false;
+    StreamSyncOnFail sync_guard{eng, false};
+
+    for (uint32_t i = 0u; i < B; ++i) {
+        const uint32_t s = slot_ids[i];
+        if (s >= eng->mtp_slot_cap || eng->session_pos[s] == 0u || eng->session_pos[s] + 2u > eng->opts.max_ctx) {
+            return false;
+        }
+        eng->h_serving_batch_mtp_in_pinned->cur_tok[i]  = input_tokens[i];
+        eng->h_serving_batch_mtp_in_pinned->pos0[i]     = eng->session_pos[s];
+        eng->h_serving_batch_mtp_in_pinned->slot_ids[i] = s;
+    }
+
+    if (eng->opts.use_cuda_graph && !eng->serving_batch_mtp_graph_captured[B]) {
+        if (!ensure_serving_batch_mtp_graph_captured(eng, B)) {
+            cudaStreamSynchronize(eng->stream);
+            return false;
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_serving_batch_mtp_in, eng->h_serving_batch_mtp_in_pinned,
+                               sizeof(ServingBatchMtpInput), cudaMemcpyHostToDevice, eng->stream));
+
+    if (eng->opts.use_cuda_graph && eng->serving_batch_mtp_graph_captured[B]) {
+        CUDA_CHECK(cudaGraphLaunch(eng->serving_batch_mtp_graph_exec[B], eng->stream));
+    } else {
+        if (!enqueue_serving_batch_mtp_cycle(eng, B)) {
+            cudaStreamSynchronize(eng->stream);
+            return false;
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(eng->h_batch_mtp_cycle_pinned, eng->d_batch_mtp_cycle,
+                               sizeof(BatchMtpCycleState), cudaMemcpyDeviceToHost, eng->stream));
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+    uint64_t acc_sum = 0ull;
+    for (uint32_t i = 0u; i < B; ++i) {
+        const uint32_t s   = slot_ids[i];
+        const uint32_t acc = eng->h_batch_mtp_cycle_pinned->n_acc[i];
+        acc_sum += acc;
+        out_tok0[i]  = eng->h_batch_mtp_cycle_pinned->ver_argmax[i];
+        out_tok1[i]  = eng->h_batch_mtp_cycle_pinned->ver_argmax[B + i];
+        out_count[i] = 1u + acc;
+
+        eng->session_pos[s]     += (1u + acc);
+        eng->mtp_session_pos[s]  = eng->session_pos[s] - 1u;
+        if (s == 0u) {
+            eng->pos     = eng->session_pos[0];
+            eng->mtp_pos = eng->mtp_session_pos[0];
+            eng->df_slot0_draft_precomputed = false;
+        }
+    }
+    if (out_drafted)  *out_drafted  += B;
+    if (out_accepted) *out_accepted += acc_sum;
+
     sync_guard.ok = true;
     return true;
 }
@@ -8779,16 +9732,82 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
         const uint32_t df_max = (eng->opts.dflash2_max_draft > 0u && eng->opts.dflash2_max_draft < df_cfg)
                                 ? eng->opts.dflash2_max_draft : df_cfg;
         const uint32_t kd_max = std::min({df_max, max_emit - 1u, room - 1u});
-        const uint32_t sf_thresh = (eng->opts.suffix_min_match > 0u) ? eng->opts.suffix_min_match : (use_df ? 6u : 4u);
+        const uint32_t sf_thresh = (eng->opts.suffix_min_match > 0u) ? eng->opts.suffix_min_match : (use_df ? 8u : 4u);
 
         SuffixMatch sm{};
         bool suffix_hit = false;
         if (use_sf) {
             sm = eng->suffix_index.lookup((int)kd_max);
-            if (sm.count > 0 && (uint32_t)sm.match_len >= sf_thresh) suffix_hit = true;
+            const int min_suf_cnt = use_df ? std::min<int>(6, (int)kd_max) : 1;
+            if (sm.count >= min_suf_cnt && (uint32_t)sm.match_len >= sf_thresh) suffix_hit = true;
         }
         if (suffix_hit || use_df) {
             const uint32_t pos0 = eng->pos;
+
+            /* Fast Path: CUDA 13.5 Conditional SWITCH Graph + 1-Round-Ahead Async Overlap! */
+            if (!suffix_hit && use_df && eng->opts.use_cuda_graph) {
+                if (!eng->df_switch_graph_captured) {
+                    if (!ensure_df_switch_graph_captured(eng, nullptr)) return false;
+                }
+                if (eng->df_switch_graph_captured) {
+                    const bool have_precomp = eng->df_slot0_draft_precomputed &&
+                                              eng->df_slot0_draft_pos == pos0 &&
+                                              eng->df_slot0_draft_anchor == cur_tok;
+                    eng->df_slot0_draft_precomputed = false;
+                    if (!have_precomp) {
+                        if (!dflash2_propose(eng->dflash2, cur_tok, (int64_t)pos0, eng->stream)) return false;
+                    }
+                    eng->h_df_sw_in_pinned->anchor_token = cur_tok;
+                    eng->h_df_sw_in_pinned->pos0         = pos0;
+                    eng->h_df_sw_in_pinned->kd_min       = eng->opts.dflash2_adaptive ? 0u : kd_max;
+                    eng->h_df_sw_in_pinned->kd_max       = kd_max;
+                    CUDA_CHECK(cudaMemcpyAsync(eng->d_df_sw_in, eng->h_df_sw_in_pinned,
+                                               sizeof(DFlash2SwitchInput), cudaMemcpyHostToDevice, eng->stream));
+                    CUDA_CHECK(cudaGraphLaunch(eng->df_switch_graph_exec, eng->stream));
+                    CUDA_CHECK(cudaMemcpyAsync(eng->h_df_vst_pinned, eng->d_df_vst,
+                                               sizeof(DFlash2VerifyState), cudaMemcpyDeviceToHost, eng->stream));
+                    CUDA_CHECK(cudaEventRecord(eng->ev_df_verify_done, eng->stream));
+
+                    const bool do_overlap = (max_emit > df_max + 1u) && (room > df_max + 1u);
+                    if (do_overlap) {
+                        if (!dflash2_commit_taps_from_vst_and_prep(
+                                eng->dflash2, eng->d_df_vst, eng->d_dflash2_taps, eng->stream)) {
+                            return false;
+                        }
+                        if (!dflash2_launch_draft_only(eng->dflash2, eng->stream)) {
+                            return false;
+                        }
+                    }
+
+                    CUDA_CHECK(cudaEventSynchronize(eng->ev_df_verify_done));
+
+                    const uint32_t kd    = eng->h_df_vst_pinned->kd;
+                    const uint32_t n_acc = (kd == 0u) ? 0u : eng->h_df_vst_pinned->n_acc;
+                    if (out_drafted)  *out_drafted  += kd;
+                    if (out_accepted) *out_accepted += n_acc;
+                    eng->pos = pos0 + n_acc + 1u;
+                    eng->session_pos[0] = eng->pos;
+                    if (use_sf) {
+                        eng->suffix_index.append((int)(pos0 + 1u), eng->h_df_vst_pinned->ver_argmax, n_acc + 1u);
+                    }
+                    if (do_overlap) {
+                        eng->df_slot0_draft_precomputed = true;
+                        eng->df_slot0_draft_pos         = eng->pos;
+                        eng->df_slot0_draft_anchor      = eng->h_df_vst_pinned->ver_argmax[n_acc];
+                    } else {
+                        if (!dflash2_commit_taps(eng->dflash2, eng->d_dflash2_taps, n_acc + 1u, (int64_t)pos0, eng->stream)) {
+                            return false;
+                        }
+                    }
+                    for (uint32_t i = 0u; i <= n_acc && emitted_out.size() < max_emit; ++i) {
+                        emitted_out.push_back(eng->h_df_vst_pinned->ver_argmax[i]);
+                    }
+                    sync_guard.ok = true;
+                    return true;
+                }
+            }
+
+            eng->df_slot0_draft_precomputed = false;
             uint32_t kd = suffix_hit ? (uint32_t)sm.count : kd_max;
             if (suffix_hit) {
                 eng->h_df_vst_pinned->vtoks[0] = cur_tok;
@@ -8873,6 +9892,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                 eng->pos = pos0 + n_acc + 1u;
                 eng->session_pos[0] = eng->pos;
                 eng->mtp_pos = pos0 + n_acc;
+                eng->mtp_session_pos[0] = eng->mtp_pos;
                 for (uint32_t i = 0u; i <= n_acc && emitted_out.size() < max_emit; ++i) {
                     emitted_out.push_back(eng->h_mtp_cycle_pinned->ver_argmax[i]);
                 }
