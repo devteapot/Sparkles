@@ -54,6 +54,8 @@
 
 using namespace sparkles;
 
+bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms = nullptr);
+
 namespace {
 
 static std::atomic<bool> g_shutdown{false};
@@ -2761,8 +2763,14 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[sparkles_server] Failed to load model\n");
         return 1;
     }
-    fprintf(stderr, "[sparkles_server] Model loaded in %.2f s (GPU allocated: %.2f GB, kv_pages=%u)\n",
-            load_s, qwen4_engine_gpu_allocated_gb(eng), qwen4_engine_kv_pool_pages(eng));
+    double warmup_ms = 0.0;
+    if (opts.use_cuda_graph) {
+        if (!qwen4_engine_warmup_serving_graphs(eng, &warmup_ms)) {
+            fprintf(stderr, "[sparkles_server] Warning: serving graph pre-capture failed; continuing with lazy capture\n");
+        }
+    }
+    fprintf(stderr, "[sparkles_server] Model loaded in %.2f s (graph warmup: %.1f ms, GPU allocated: %.2f GB, kv_pages=%u)\n",
+            load_s, warmup_ms, qwen4_engine_gpu_allocated_gb(eng), qwen4_engine_kv_pool_pages(eng));
 
     SparklesScheduler scheduler(eng, scfg);
     scheduler.start();
