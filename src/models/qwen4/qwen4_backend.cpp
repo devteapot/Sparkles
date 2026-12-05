@@ -302,6 +302,10 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
             if (!need(a, v)) return false;
             out.opts.mtp_depth = std::min(3u, (uint32_t)strtoul(v.c_str(), nullptr, 10));
             mtp_explicit = true;
+        } else if (a == "--batch-mtp-cap") {
+            if (!need(a, v)) return false;
+            const uint32_t cap = (uint32_t)strtoul(v.c_str(), nullptr, 10);
+            out.opts.batch_mtp_cap = (cap == 0u) ? 0u : std::max(2u, std::min(16u, cap));
         } else if (a == "--no-mtp-tier") {
             no_mtp_tier = true;
         } else if (a == "--dflash2") {
@@ -373,8 +377,9 @@ public:
             "  --indexer-fp8                FP8 E4M3 QSA indexer pool (recommended)\n"
             "  --gdn-state-bf16             Store GDN recurrent state S in BF16 (saves ~1 GB @ c32, +13-21%% c16-c32)\n"
             "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
-            "  --mtp <0..3>                 MTP draft depth (c1 single-user + lossless batched MTP-1 for c2..c8, default: 0, auto=1 with --dflash2 when max-batch>=5)\n"
-            "  --no-mtp-tier                Disable automatic Batched MTP-1 tiering for B=5..8 when --dflash2 is enabled\n"
+            "  --mtp <0..3>                 MTP draft depth (c1 single-user + lossless batched MTP-1 up to c16, default: 0, auto=1 with --dflash2 when max-batch>=5)\n"
+            "  --batch-mtp-cap <N>          Max concurrent batch size for Batched MTP-1 (2..16, 0=auto)\n"
+            "  --no-mtp-tier                Disable automatic Batched MTP-1 tiering when --dflash2 is enabled\n"
             "  --dflash2 <dir>              DFlash2 drafter dir for c1 + batched c2..c4 fast path (NVFP4 + SWITCH default on)\n"
             "  --dflash2-nvfp4              Quantize DFlash2 5-layer qkv/o/mlp to NVFP4 (default when --dflash2 set)\n"
             "  --dflash2-fp8                Use FP8 DFlash2 weights instead of NVFP4\n"

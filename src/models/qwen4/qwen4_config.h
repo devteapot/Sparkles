@@ -228,6 +228,7 @@ struct Qwen4RuntimeOptions {
     uint32_t prefill_chunk    = 1024;
     uint32_t prefill_mode     = 1;     /* 0 = native FP8+NVFP4 W4A4, 1 = native FP8+W4A8 (default, lossless!), 2 = BF16 legacy */
     uint32_t mtp_depth        = 0;     /* 0..3 */
+    uint32_t batch_mtp_cap    = 0;     /* 0 = auto (MAX_BATCH_MTP), or explicit cap 2..16 (--batch-mtp-cap) */
     uint32_t draft_vocab      = 0;     /* 0 = full vocab; >0 = top-N vocab rows for MTP draft head */
     std::string dflash2_dir;           /* Optional DFlash2 block-8 parallel drafter checkpoint dir (--dflash2) */
     bool     dflash2_fp8      = false; /* Quantize DFlash2 dense projections to FP8_ROW on GPU (--dflash2-fp8) */

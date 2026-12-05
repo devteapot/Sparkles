@@ -4760,7 +4760,7 @@ static bool run_qsa_block_batch_verify(
 
     const uint32_t max_score_ctas = (B >= 8u) ? 64u : 128u;
     const uint32_t score_blocks = std::min(max_score_ctas, std::max(1u, (eng->n_block_cap + 3u) / 4u));
-    const uint32_t splits = (B <= 4u) ? ATTN_DECODE_SPLITS : 8u;
+    const uint32_t splits = (B <= 4u) ? ATTN_DECODE_SPLITS : ((B <= 8u) ? 8u : 4u);
     const float scale = rsqrtf((float)D);
 
     const BatchDecodeControl* ctrls[2] = {bctrl0, bctrl1};
@@ -5298,7 +5298,10 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     const bool want_df_verify = (!eng->opts.dflash2_dir.empty() || eng->opts.suffix_spec);
     const bool want_batch_df  = (want_df_verify && eng->max_batch > 1u);
     const bool want_batch_mtp = (eng->mtp.present && eng->max_batch > 1u && eng->opts.mtp_depth > 0u);
-    eng->mtp_batch_cap = want_batch_mtp ? std::min(eng->max_batch, MAX_BATCH_MTP) : 1u;
+    const uint32_t cfg_mtp_cap = (eng->opts.batch_mtp_cap > 0u)
+        ? std::min(eng->opts.batch_mtp_cap, MAX_BATCH_MTP)
+        : MAX_BATCH_MTP;
+    eng->mtp_batch_cap = want_batch_mtp ? std::min(eng->max_batch, cfg_mtp_cap) : 1u;
     eng->mtp_slot_cap  = want_batch_mtp ? eng->max_batch : 1u;
     eng->df_batch_cap  = want_batch_df  ? std::min(eng->max_batch, DFLASH2_MAX_BATCH) : 1u;
     const uint32_t B_cap = std::max({want_df_verify ? DFLASH2_MAX_BLOCK : 4u,
@@ -12128,7 +12131,7 @@ static bool run_qsa_block_serving_batch_verify(
     const uint32_t pt_stride = eng->opts.paged_kv ? eng->max_pages_per_seq : 0u;
     const uint32_t max_score_ctas = (B >= 8u) ? 64u : 128u;
     const uint32_t score_blocks = std::min(max_score_ctas, std::max(1u, (eng->n_block_cap + 3u) / 4u));
-    const uint32_t splits = (B <= 4u) ? ATTN_DECODE_SPLITS : 8u;
+    const uint32_t splits = (B <= 4u) ? ATTN_DECODE_SPLITS : ((B <= 8u) ? 8u : 4u);
     const float scale = rsqrtf((float)D);
 
     const BatchDecodeControl* ctrls[2] = {bctrl0, bctrl1};
