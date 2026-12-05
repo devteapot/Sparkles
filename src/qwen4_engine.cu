@@ -2114,12 +2114,7 @@ static bool run_moe_block(
     launch_moe_router_topk(eng->d_selected, eng->d_weights, eng->d_router, T, NE, NS, eng->stream);
     CUDA_CHECK(cudaGetLastError());
 
-    /* Prefill MoE (T > 4): grouped experts + hot-first exp_meta + expert-contiguous exp_off + cuBLAS shared + reduce+HC */
-    uint32_t* moe_exp_meta = (uint32_t*)eng->d_moe_active_off;
-    uint32_t* moe_exp_off  = (uint32_t*)eng->d_moe_active_exp;
-    launch_moe_build_lists(eng->d_moe_lists, eng->d_moe_counts, eng->d_selected, T * NS, NE, eng->T_cap, eng->stream, moe_exp_meta, moe_exp_off);
-    CUDA_CHECK(cudaGetLastError());
-
+    /* Prefill MoE (T > 4): grouped experts + hot-first split-N exp_meta + expert-contiguous exp_off + cuBLAS shared + reduce+HC */
     const uint32_t Ep  = (moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.exp_gate.stored_dims[2] > 0)
                          ? (uint32_t)moe.exp_gate.stored_dims[2] : E;
     const uint32_t FFp = (moe.exp_down.dtype == Q4GB10_DTYPE_NVFP4 && moe.exp_down.stored_dims[2] > 0)
@@ -2137,6 +2132,13 @@ static bool run_moe_block(
     const uint32_t Tp_moe = (uint32_t)q4gb10_align_up(T, 16ull);
     const bool use_nvfp4_moe = use_tc_moe && (eng->opts.prefill_mode != 2u) &&
                                (T >= 16u) && (Tp_moe <= eng->Tp_cap) && (E <= eng->max_linear_K);
+    uint32_t* moe_exp_meta = (uint32_t*)eng->d_moe_active_off;
+    uint32_t* moe_exp_off  = (uint32_t*)eng->d_moe_active_exp;
+    uint32_t moe_n_chunk = (use_nvfp4_moe && NE <= 256u && T >= 1024u) ? ((T >= 8192u) ? 512u : 256u) : 0u;
+    if (moe_n_chunk > 0u && (NE + (T * NS) / moe_n_chunk) > 2047u) moe_n_chunk = 0u;
+    launch_moe_build_lists(eng->d_moe_lists, eng->d_moe_counts, eng->d_selected, T * NS, NE, eng->T_cap, eng->stream, moe_exp_meta, moe_exp_off, moe_n_chunk);
+    CUDA_CHECK(cudaGetLastError());
+
     bool part_reduced = false;
     if (use_nvfp4_moe) {
         if (!launch_moe_prefill_nvfp4_tc(
@@ -2148,7 +2150,7 @@ static bool run_moe_block(
                 (const uint8_t*)moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales,
                 (const uint8_t*)moe.exp_down.data, moe.exp_down.block_scales, moe.exp_down.scales,
                 T, NE, NS, FF, E, Ep, FFp, eng->T_cap, g_eds, g_ess, d_eds, d_ess, eng->stream,
-                mixed_nvfp4_ready, eng->d_weights, &part_reduced, moe_exp_meta, moe_exp_off)) return false;
+                mixed_nvfp4_ready, eng->d_weights, &part_reduced, moe_exp_meta, moe_exp_off, moe_n_chunk)) return false;
     } else if (use_tc_moe) {
         __half* x_f16    = (__half*)eng->d_x_bf16;
         __half* mid_f16  = (__half*)eng->d_mid;
@@ -4411,7 +4413,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     if (!dev_alloc(eng, &eng->d_moe_lists,        (uint64_t)c.num_experts * T, true)) return false;
     if (!dev_alloc(eng, &eng->d_moe_counts,       c.num_experts, true)) return false;
     if (!dev_alloc(eng, &eng->d_moe_active_exp,   c.num_experts, true)) return false;
-    if (!dev_alloc(eng, &eng->d_moe_active_off,   c.num_experts + 1u, true)) return false;
+    if (!dev_alloc(eng, &eng->d_moe_active_off,   std::max<uint32_t>(c.num_experts + 1u, 2048u), true)) return false;
     if (!dev_alloc(eng, &eng->d_moe_active_flats, (uint64_t)MAX_BATCH_SESSIONS * c.num_experts_per_tok, true)) return false;
     if (!dev_alloc(eng, &eng->d_moe_n_active,     1ull, true)) return false;
 

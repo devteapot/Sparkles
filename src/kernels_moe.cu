@@ -1164,7 +1164,8 @@ static __global__ void moe_build_lists_kernel(
     const int32_t* __restrict__ selected,
     uint32_t pairs, uint32_t NE, uint32_t cap,
     uint32_t* __restrict__ exp_meta,
-    uint32_t* __restrict__ exp_off)
+    uint32_t* __restrict__ exp_off,
+    uint32_t n_chunk)
 {
     __shared__ uint32_t counters[512];
     __shared__ uint32_t s_sort[256];
@@ -1203,22 +1204,42 @@ static __global__ void moe_build_lists_kernel(
                     __syncthreads();
                 }
             }
-            if (tid < NE) {
-                exp_meta[1u + tid] = 255u - (s_sort[tid] & 255u);
-                const uint32_t c_cur = s_sort[tid] >> 9;
-                const uint32_t c_nxt = (tid + 1u < NE) ? (s_sort[tid + 1u] >> 9) : 0u;
-                if (c_cur > 0u && c_nxt == 0u) exp_meta[0] = tid + 1u;
-                else if (tid == 0u && c_cur == 0u) exp_meta[0] = 0u;
-            }
-            if (exp_off != nullptr) {
-                /* Pack expert-contiguous mid rows in hot-first order (sequential physical memory across waves!) */
+            if (n_chunk > 0u) {
+                /* Emit split-N hot-first worklist: consecutive chunks of the same hot expert
+                 * run concurrently on adjacent SMs (sharing weights in L2!) with ZERO tail stragglers! */
                 __syncthreads();
                 if (tid == 0u) {
                     uint32_t acc = 0u;
+                    uint32_t n_work = 0u;
                     for (uint32_t i = 0u; i < NE; ++i) {
                         const uint32_t e = 255u - (s_sort[i] & 255u);
-                        exp_off[e] = acc;
-                        acc += (s_sort[i] >> 9);
+                        const uint32_t c = s_sort[i] >> 9;
+                        if (exp_off != nullptr) exp_off[e] = acc;
+                        acc += c;
+                        for (uint32_t n0 = 0u; n0 < c; n0 += n_chunk) {
+                            exp_meta[1u + n_work++] = (e & 0xFFFFu) | ((n0 >> 7) << 16);
+                        }
+                    }
+                    exp_meta[0] = n_work;
+                }
+            } else {
+                if (tid < NE) {
+                    exp_meta[1u + tid] = 255u - (s_sort[tid] & 255u);
+                    const uint32_t c_cur = s_sort[tid] >> 9;
+                    const uint32_t c_nxt = (tid + 1u < NE) ? (s_sort[tid + 1u] >> 9) : 0u;
+                    if (c_cur > 0u && c_nxt == 0u) exp_meta[0] = tid + 1u;
+                    else if (tid == 0u && c_cur == 0u) exp_meta[0] = 0u;
+                }
+                if (exp_off != nullptr) {
+                    /* Pack expert-contiguous mid rows in hot-first order (sequential physical memory across waves!) */
+                    __syncthreads();
+                    if (tid == 0u) {
+                        uint32_t acc = 0u;
+                        for (uint32_t i = 0u; i < NE; ++i) {
+                            const uint32_t e = 255u - (s_sort[i] & 255u);
+                            exp_off[e] = acc;
+                            acc += (s_sort[i] >> 9);
+                        }
                     }
                 }
             }
@@ -1520,15 +1541,19 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
     const uint8_t* __restrict__ g_data, const uint8_t* __restrict__ g_bs, const float* __restrict__ g_sc,
     const uint8_t* __restrict__ u_data, const uint8_t* __restrict__ u_bs, const float* __restrict__ u_sc,
     uint32_t NS, uint32_t FF, uint32_t E, uint32_t Ep, uint32_t cap,
-    uint64_t exp_data_stride, uint64_t exp_scale_stride)
+    uint64_t exp_data_stride, uint64_t exp_scale_stride, uint32_t n_chunk = 0u)
 {
     uint32_t e = blockIdx.y;
+    uint32_t n_start = 0u;
     if (exp_meta != nullptr) {
         if (blockIdx.y >= exp_meta[0]) return;
-        e = exp_meta[1u + blockIdx.y];
+        const uint32_t item = exp_meta[1u + blockIdx.y];
+        e = item & 0xFFFFu;
+        n_start = (item >> 16) * 128u;
     }
     const uint32_t cnt = (uint32_t)counts[e];
-    if (cnt == 0u) return;
+    if (n_start >= cnt) return;
+    const uint32_t n_end = (n_chunk > 0u) ? min(cnt, n_start + n_chunk) : cnt;
     const uint32_t e_row0 = (exp_off != nullptr) ? exp_off[e] : 0u;
 
     const uint32_t tid  = threadIdx.x;
@@ -1574,8 +1599,8 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_gate_up_ke
     const uint32_t mid_sf_col    = row_base >> 4;
     const bool ns_is_8 = (NS == 8u);
 
-    for (uint32_t n0 = 0u; n0 < cnt; n0 += 128u) {
-        const uint32_t batch = min(128u, cnt - n0);
+    for (uint32_t n0 = n_start; n0 < n_end; n0 += 128u) {
+        const uint32_t batch = min(128u, n_end - n0);
         const uint32_t batch_pad8 = (batch + 7u) & ~7u;
         if (tid < 128u) {
             if (tid < batch) {
@@ -1812,16 +1837,20 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
     const float* __restrict__ router_w,
     const uint8_t* __restrict__ w_data, const uint8_t* __restrict__ w_bs, const float* __restrict__ w_sc,
     uint32_t T_total, uint32_t NS, uint32_t E, uint32_t FF, uint32_t FFp, uint32_t cap,
-    uint64_t exp_data_stride, uint64_t exp_scale_stride, uint32_t slice_group = 1u)
+    uint64_t exp_data_stride, uint64_t exp_scale_stride, uint32_t slice_group = 1u, uint32_t n_chunk = 0u)
 {
     uint32_t e = ATOMIC_REDUCE ? (blockIdx.x / slice_group) : blockIdx.y;
     const uint32_t slice_idx = ATOMIC_REDUCE ? (blockIdx.y * slice_group + (blockIdx.x % slice_group)) : blockIdx.x;
+    uint32_t n_start = 0u;
     if (exp_meta != nullptr) {
         if (e >= exp_meta[0]) return;
-        e = exp_meta[1u + e];
+        const uint32_t item = exp_meta[1u + e];
+        e = item & 0xFFFFu;
+        n_start = (item >> 16) * 128u;
     }
     const uint32_t cnt = (uint32_t)counts[e];
-    if (cnt == 0u) return;
+    if (n_start >= cnt) return;
+    const uint32_t n_end = (n_chunk > 0u) ? min(cnt, n_start + n_chunk) : cnt;
     const uint32_t e_row0 = (exp_off != nullptr) ? exp_off[e] : 0u;
 
     const uint32_t tid  = threadIdx.x;
@@ -1860,8 +1889,8 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
     const uint32_t x_sf_bytes  = FF >> 4;
     const bool ns_is_8 = (NS == 8u);
 
-    for (uint32_t n0 = 0u; n0 < cnt; n0 += 128u) {
-        const uint32_t batch = min(128u, cnt - n0);
+    for (uint32_t n0 = n_start; n0 < n_end; n0 += 128u) {
+        const uint32_t batch = min(128u, n_end - n0);
         const uint32_t batch_pad8 = (batch + 7u) & ~7u;
         if (tid < 128u) {
             if (tid < batch) {
@@ -4453,9 +4482,9 @@ bool launch_moe_down_reduce_hc_decode(
 void launch_moe_build_lists(
     int32_t* d_lists, int32_t* d_counts, const int32_t* d_selected,
     uint32_t total_pairs, uint32_t NE, uint32_t T_cap, cudaStream_t stream,
-    uint32_t* d_exp_meta, uint32_t* d_exp_off)
+    uint32_t* d_exp_meta, uint32_t* d_exp_off, uint32_t n_chunk)
 {
-    moe_build_lists_kernel<<<1, 256, 0, stream>>>(d_lists, d_counts, d_selected, total_pairs, NE, T_cap, d_exp_meta, d_exp_off);
+    moe_build_lists_kernel<<<1, 256, 0, stream>>>(d_lists, d_counts, d_selected, total_pairs, NE, T_cap, d_exp_meta, d_exp_off, n_chunk);
 }
 
 bool launch_moe_prefill_nvfp4_tc(
@@ -4469,7 +4498,7 @@ bool launch_moe_prefill_nvfp4_tc(
     uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
     cudaStream_t stream, bool x_nvfp4_ready,
     const float* d_router_w, bool* out_part_reduced,
-    const uint32_t* d_exp_meta, const uint32_t* d_exp_off)
+    const uint32_t* d_exp_meta, const uint32_t* d_exp_off, uint32_t n_chunk)
 {
     if (out_part_reduced) *out_part_reduced = false;
     if (!x_nvfp4_ready) {
@@ -4482,15 +4511,16 @@ bool launch_moe_prefill_nvfp4_tc(
     uint8_t* mid_sf   = mid_q + (uint64_t)T_cap * NS * (FF >> 1);
     float*   mid_gsc  = (float*)((uint8_t*)d_mid_raw + (uint64_t)T_cap * NS * FF * 3ull);
     __half*  part_f16 = (__half*)d_part_raw;
-    /* 100% deterministic L2-resident int32 fixed-point posted red.global.add.s32 reduction (associative & commutative!).
+    /* 100% deterministic L2-resident int32 fixed-point posted red.global.add.u64 reduction (associative & commutative!).
      * Expert-contiguous mid_f16/mid_q/mid_sf via d_exp_off eliminates 100% of scattered 67-134 MB mid traffic! */
     const bool use_atomic_reduce = (d_router_w != nullptr) && (out_part_reduced != nullptr) && (NS > 0u) && (NS <= 8u) && ((E & 1u) == 0u);
     const uint32_t* mid_exp_off = use_atomic_reduce ? d_exp_off : nullptr;
+    const uint32_t grid_work = (n_chunk > 0u && d_exp_meta != nullptr) ? (NE + (T * NS) / n_chunk) : NE;
 
-    moe_prefill_nvfp4_tc_gate_up_kernel<false><<<dim3((FF + 63u) / 64u, NE), 256, 0, stream>>>(
+    moe_prefill_nvfp4_tc_gate_up_kernel<false><<<dim3((FF + 63u) / 64u, grid_work), 256, 0, stream>>>(
         mid_f16, nullptr, nullptr, d_x_q, d_x_sf, d_x_gsc, d_lists, d_counts, d_exp_meta, mid_exp_off,
         gate_data, gate_bs, gate_sc, up_data, up_bs, up_sc,
-        NS, FF, E, Ep, T_cap, g_eds, g_ess);
+        NS, FF, E, Ep, T_cap, g_eds, g_ess, n_chunk);
     if (cudaGetLastError() != cudaSuccess) return false;
 
     quant_f16_to_nvfp4_pertoken_kernel<<<(T * NS + 3u) / 4u, 128, 0, stream>>>(
@@ -4503,14 +4533,14 @@ bool launch_moe_prefill_nvfp4_tc(
          * mid_q/mid_sf in L2 while keeping active slice_out <= 16 MiB inside the 24 MiB L2. */
         const uint32_t n_slices = (E + 127u) / 128u;
         const uint32_t slice_group = (T > 4096u && (n_slices & 1u) == 0u) ? 2u : 1u;
-        moe_prefill_nvfp4_tc_down_kernel<false, true><<<dim3(NE * slice_group, n_slices / slice_group), 256, 0, stream>>>(
+        moe_prefill_nvfp4_tc_down_kernel<false, true><<<dim3(grid_work * slice_group, n_slices / slice_group), 256, 0, stream>>>(
             part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, d_exp_meta, mid_exp_off, d_router_w,
-            down_data, down_bs, down_sc, T, NS, E, FF, FFp, T_cap, d_eds, d_ess, slice_group);
+            down_data, down_bs, down_sc, T, NS, E, FF, FFp, T_cap, d_eds, d_ess, slice_group, n_chunk);
         *out_part_reduced = true;
     } else {
-        moe_prefill_nvfp4_tc_down_kernel<false, false><<<dim3((E + 127u) / 128u, NE), 256, 0, stream>>>(
+        moe_prefill_nvfp4_tc_down_kernel<false, false><<<dim3((E + 127u) / 128u, grid_work), 256, 0, stream>>>(
             part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, d_exp_meta, nullptr, nullptr,
-            down_data, down_bs, down_sc, T, NS, E, FF, FFp, T_cap, d_eds, d_ess);
+            down_data, down_bs, down_sc, T, NS, E, FF, FFp, T_cap, d_eds, d_ess, 1u, n_chunk);
     }
     return cudaGetLastError() == cudaSuccess;
 }
