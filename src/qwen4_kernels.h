@@ -203,6 +203,11 @@ bool launch_hc_down_act_inject_tc_batch(
     const float* d_xn, float* d_splitk_part, uint32_t* d_splitk_flags,
     uint32_t T, uint32_t rank, uint32_t hc, uint32_t K, bool want_inject, cudaStream_t stream);
 
+bool launch_hc_up_mix_fp8_tc_v8(
+    float* d_mixed, const uint8_t* up_data, const float* up_scales,
+    const float* d_lo, const float* d_xn,
+    uint32_t T, uint32_t E, uint32_t rank, uint32_t hc, cudaStream_t stream);
+
 bool launch_argmax(
     int32_t* d_dst, MaxPair* d_tmp, const float* d_logits,
     uint32_t vocab_size, uint32_t argmax_blocks, uint32_t T, cudaStream_t stream);
@@ -253,23 +258,23 @@ void launch_batch_mtp_gdn_conv_silu_verify(
     cudaStream_t stream);
 
 bool launch_batch_mtp_gdn_scan_verify(
-    float* d_lin_o, float* d_lin_state_all,
+    float* d_lin_o, void* d_lin_state_all,
     const float* d_qkv, const float* d_ga, const float* d_gb,
     float* d_rec_delta, float* d_rec_k, float* d_rec_decay,
     const BatchMtpCycleInput* d_in,
     uint64_t rec_delta_bank_stride, uint64_t rec_k_bank_stride, uint64_t rec_decay_bank_stride,
     uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
-    uint64_t lin_state_stride, cudaStream_t stream);
+    uint64_t lin_state_stride, cudaStream_t stream, bool state_bf16 = false);
 
 void launch_batch_mtp_eval_accept(
     BatchMtpCycleState* st, uint32_t B, cudaStream_t stream);
 
 bool launch_batch_mtp_gdn_commit_recovery(
-    float* const* d_state_ptrs, const uint8_t* d_vhead_tiled,
+    void* const* d_state_ptrs, const uint8_t* d_vhead_tiled,
     const float* d_rec_delta, const float* d_rec_k, const float* d_rec_decay,
     const uint32_t* d_n_acc, uint32_t B, uint32_t B_stride,
     uint32_t num_gdn_layers, uint32_t Hk, uint32_t Hv, uint32_t Dl,
-    uint64_t lin_state_stride, cudaStream_t stream);
+    uint64_t lin_state_stride, cudaStream_t stream, bool state_bf16 = false);
 
 void launch_batch_mtp_commit_conv_ple_tail(
     float* const* d_lin_hist_ptrs, const float* d_batch_snap_hist,
@@ -472,6 +477,12 @@ void launch_gdn_conv_silu_batch_decode(
     uint32_t B, uint32_t conv_dim, uint32_t conv_k, uint64_t hist_stride, cudaStream_t stream,
     const BatchDecodeControl* bctrl = nullptr);
 
+void launch_gdn_conv_silu_prep_batch_decode(
+    float* qkv, float* lin_hist, const float* conv1d_w,
+    float* ga, float* gb, const float* neg_exp_A_log, const float* dt_bias,
+    uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, uint64_t hist_stride, cudaStream_t stream,
+    const BatchDecodeControl* bctrl = nullptr);
+
 void launch_gdn_prep(
     float* qkv, float* ga, float* gb,
     const float* neg_exp_A_log, const float* dt_bias,
@@ -504,14 +515,15 @@ void launch_gdn_wy_tc_f16_ragged(
     uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t state_stride, cudaStream_t stream);
 
 bool launch_gdn_scan(
-    float* d_lin_o, float* lin_state, const float* qkv, const float* ga, const float* gb,
+    float* d_lin_o, void* lin_state, const float* qkv, const float* ga, const float* gb,
     uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
-    bool compact_verify, float* rec_delta, cudaStream_t stream);
+    bool compact_verify, float* rec_delta, cudaStream_t stream, bool state_bf16 = false);
 
 bool launch_gdn_scan_batch_decode(
-    float* d_lin_o, float* lin_state, const float* qkv, const float* ga, const float* gb,
+    float* d_lin_o, void* lin_state, const float* qkv, const float* ga, const float* gb,
     uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
-    uint64_t state_stride, cudaStream_t stream, const BatchDecodeControl* bctrl = nullptr);
+    uint64_t state_stride, cudaStream_t stream, const BatchDecodeControl* bctrl = nullptr,
+    bool state_bf16 = false);
 
 void launch_gdn_out_norm_gate_quant_prefill(
     bool z_is_bf16, uint8_t* dst_fp8, float* dst_x_scale,
@@ -530,10 +542,10 @@ void launch_gdn_out_norm_gate(
     uint32_t Hv, uint32_t Dl, uint32_t T, float eps, cudaStream_t stream);
 
 bool launch_gdn_commit_recovery(
-    float** state_ptrs, const uint8_t* vhead_tiled,
+    void* const* state_ptrs, const uint8_t* vhead_tiled,
     const float* rec_delta, const float* rec_k, const float* rec_decay,
     const uint32_t* d_n_acc, uint32_t num_gdn_layers, uint32_t Hk, uint32_t Hv, uint32_t Dl,
-    cudaStream_t stream);
+    cudaStream_t stream, bool state_bf16 = false);
 
 void launch_mtp_commit_conv_ple_tail(
     float** gdn_hist_ptrs, float** gdn_snap_hist_ptrs, uint32_t num_gdn_layers, uint32_t lin_hist_elems,

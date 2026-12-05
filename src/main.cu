@@ -73,6 +73,7 @@ static void print_usage(const char* prog) {
         "  --verify-checksum        Verify full CRC32 checksum of every Q4GB10 tensor record on load\n"
         "  --kv-fp8                 Store QSA K/V cache in FP8 E4M3 + per-head scales (2x smaller KV cache & faster QSA)\n"
         "  --indexer-fp8            Store QSA indexer block-key pool in FP8 E4M3 + per-block scales (2x smaller/faster)\n"
+        "  --gdn-state-bf16         Store GDN recurrent state S in BF16 (FP32 math in registers, 2x less state traffic/RAM)\n"
         "  --batch <B>              Number of concurrent sessions (1..32, default: 1)\n"
         "  --batch-prompts-file <p> JSON (bench/prompts.json) or line-separated prompts file for --batch\n"
         "  --bench-reps <R>         Warm benchmark repetitions inside one model load (default: 1)\n"
@@ -160,6 +161,8 @@ int main(int argc, char** argv) {
             opts.kv_fp8 = true;
         } else if (strcmp(a, "--indexer-fp8") == 0) {
             opts.indexer_fp8 = true;
+        } else if (strcmp(a, "--gdn-state-bf16") == 0) {
+            opts.gdn_state_bf16 = true;
         } else if (strcmp(a, "--batch") == 0) {
             batch_size = (uint32_t)strtoul(need(a), nullptr, 10);
             if (batch_size < 1u || batch_size > 32u) {
@@ -342,10 +345,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (batch_size > 1u && (!opts.dflash2_dir.empty() || opts.suffix_spec)) {
+    if (batch_size > 4u && (!opts.dflash2_dir.empty() || opts.suffix_spec)) {
         fprintf(stderr,
-                "Warning: --dflash2 / --suffix-spec are not supported in batched mode (--batch %u > 1); "
-                "skipping DFlash2 load and disabling SuffixIndex.\n",
+                "Warning: batched --dflash2 / --suffix-spec are supported for --batch 1..4 "
+                "(got --batch %u); skipping DFlash2 load and disabling SuffixIndex.\n",
                 batch_size);
         opts.dflash2_dir.clear();
         opts.dflash2_fp8 = false;

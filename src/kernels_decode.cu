@@ -1520,6 +1520,132 @@ static __global__ void __launch_bounds__(128) gemv_hc_up_fp8_tc_v8_kernel(
     }
 }
 
+/* Fused Single-Barrier 256-bit v8.b32 FP8_ROW BF16-TC hc.up + sigmoid-weighted hc_mix (T in [3, 32], K==256, hc==4):
+ * Each CTA computes 16 output columns across all 4 HC streams (warp nw = stream 0..3), multiplies by d_xn,
+ * reduces across the 4 streams in SMEM, and writes d_mixed[T, E] directly (eliminating 81x d_up roundtrips & launches!). */
+template <int M_TILES>
+static __global__ void __launch_bounds__(128) gemv_hc_up_mix_fp8_tc_v8_kernel(
+    float* __restrict__ mixed,
+    const uint8_t* __restrict__ w_data,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ lo,
+    const float* __restrict__ xn,
+    uint32_t T, uint32_t E)
+{
+    constexpr int M_MAX = M_TILES * 8;
+    constexpr uint32_t K_Q4 = 64u;
+    constexpr uint32_t COL_STRIDE = 65u;
+
+    __shared__ uint2 s_x_hi[M_MAX][COL_STRIDE];
+    __shared__ uint2 s_x_lo[M_MAX][COL_STRIDE];
+    __shared__ float s_mix[4][M_MAX][16];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nw   = tid >> 5; /* 0..3 = HC stream */
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2;
+    const uint32_t t    = lane & 3u;
+
+    const uint32_t e0 = blockIdx.x * 16u + g;
+    const uint32_t e1 = e0 + 8u;
+    const bool valid_e0 = (e0 < E);
+    const bool valid_e1 = (e1 < E);
+    const uint32_t r0 = nw * E + e0;
+    const uint32_t r1 = nw * E + e1;
+    const uint32_t hc_dim = 4u * E;
+
+    const uint32_t k0_lane = t * 32u;
+    uint4 w0a = make_uint4(0u, 0u, 0u, 0u), w0b = make_uint4(0u, 0u, 0u, 0u);
+    uint4 w1a = make_uint4(0u, 0u, 0u, 0u), w1b = make_uint4(0u, 0u, 0u, 0u);
+    if (valid_e0) ld_stream_256b_u8(w_data + (uint64_t)r0 * 256ull + k0_lane, w0a, w0b);
+    if (valid_e1) ld_stream_256b_u8(w_data + (uint64_t)r1 * 256ull + k0_lane, w1a, w1b);
+
+    #pragma unroll
+    for (uint32_t idx = tid; idx < (uint32_t)M_MAX * K_Q4; idx += 128u) {
+        const uint32_t tok = idx >> 6;
+        const uint32_t c   = idx & 63u;
+        const uint32_t cs  = c ^ ((c & 48u) >> 2);
+        if (tok < T) {
+            const float4 xv = *(const float4*)(lo + (uint64_t)tok * 256ull + c * 4u);
+            uint2 hi, lo_p;
+            float4_to_bf16x4_hilo(xv, hi, lo_p);
+            s_x_hi[tok][cs] = hi;
+            s_x_lo[tok][cs] = lo_p;
+        } else {
+            s_x_hi[tok][cs] = make_uint2(0u, 0u);
+            s_x_lo[tok][cs] = make_uint2(0u, 0u);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t k1_lane = 128u + t * 32u;
+    uint4 w0c = make_uint4(0u, 0u, 0u, 0u), w0d = make_uint4(0u, 0u, 0u, 0u);
+    uint4 w1c = make_uint4(0u, 0u, 0u, 0u), w1d = make_uint4(0u, 0u, 0u, 0u);
+    if (valid_e0) ld_stream_256b_u8(w_data + (uint64_t)r0 * 256ull + k1_lane, w0c, w0d);
+    if (valid_e1) ld_stream_256b_u8(w_data + (uint64_t)r1 * 256ull + k1_lane, w1c, w1d);
+
+    float d[M_TILES][4];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        d[mt][0] = 0.0f; d[mt][1] = 0.0f; d[mt][2] = 0.0f; d[mt][3] = 0.0f;
+    }
+
+    auto run_half = [&](uint4 wa, uint4 wb, uint4 wc, uint4 wd, uint32_t c_base) {
+        const uint32_t w0_arr[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+        const uint32_t w1_arr[8] = {wc.x, wc.y, wc.z, wc.w, wd.x, wd.y, wd.z, wd.w};
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            uint32_t a0, a2, a1, a3;
+            e4m3x4_to_bf16x2x2_sm121(w0_arr[s], a0, a2);
+            e4m3x4_to_bf16x2x2_sm121(w1_arr[s], a1, a3);
+            const uint32_t c0 = c_base + t * 8u + (uint32_t)s;
+            const uint32_t cs0 = c0 ^ ((c0 & 48u) >> 2);
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const uint32_t tok = (uint32_t)mt * 8u + g;
+                const uint2 xh = s_x_hi[tok][cs0];
+                const uint2 xl = s_x_lo[tok][cs0];
+                mma_m16n8k16_bf16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xh.x, xh.y);
+                mma_m16n8k16_bf16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xl.x, xl.y);
+            }
+        }
+    };
+    run_half(w0a, w0b, w1a, w1b, 0u);
+    run_half(w0c, w0d, w1c, w1d, 32u);
+
+    const float sc0 = valid_e0 ? w_scales[r0] : 0.0f;
+    const float sc1 = valid_e1 ? w_scales[r1] : 0.0f;
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const uint32_t tok0 = (uint32_t)mt * 8u + 2u * t;
+        const uint32_t tok1 = tok0 + 1u;
+        if (valid_e0) {
+            if (tok0 < T) s_mix[nw][tok0][g] = dev_sigmoid(d[mt][0] * sc0);
+            if (tok1 < T) s_mix[nw][tok1][g] = dev_sigmoid(d[mt][1] * sc0);
+        }
+        if (valid_e1) {
+            if (tok0 < T) s_mix[nw][tok0][g + 8u] = dev_sigmoid(d[mt][2] * sc1);
+            if (tok1 < T) s_mix[nw][tok1][g + 8u] = dev_sigmoid(d[mt][3] * sc1);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t total_out = T * 16u;
+    for (uint32_t idx = tid; idx < total_out; idx += 128u) {
+        const uint32_t tok = idx >> 4;
+        const uint32_t le  = idx & 15u;
+        const uint32_t e   = blockIdx.x * 16u + le;
+        if (e < E) {
+            const uint64_t xbase = (uint64_t)tok * hc_dim + e;
+            const float sum = fmaf(s_mix[0][tok][le], xn[xbase + 0u * E],
+                              fmaf(s_mix[1][tok][le], xn[xbase + 1u * E],
+                              fmaf(s_mix[2][tok][le], xn[xbase + 2u * E],
+                                   s_mix[3][tok][le] * xn[xbase + 3u * E])));
+            mixed[(uint64_t)tok * E + e] = sum * 0.25f;
+        }
+    }
+}
+
 /* Zero-Split-K, Zero-Fence 256-bit v8.b32 Coalesced Small-M GEMV for skinny-N projections (T <= 4, K % 256 == 0):
  * Beats split-K TC by -0.133 ms/step at c4 on moe.router [256, 2048], qsa.kv [512, 2048], qsa.idx [640, 2048]! */
 template <uint32_t DTYPE, int ROWS>
@@ -2960,7 +3086,7 @@ static bool launch_gemv_shape_tuned_impl(
             }
         }
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if (N >= 128u && N <= 640u && K >= 1024u && (K & 255u) == 0u &&
                 (((uintptr_t)w_data & 31u) == 0u) && (((uintptr_t)x & 15u) == 0u) && d_splitk_part != nullptr) {
                 const uint32_t nb = (N + 15u) / 16u;
@@ -3000,7 +3126,7 @@ static bool launch_gemv_shape_tuned_impl(
             return cudaGetLastError() == cudaSuccess;
         }
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if (N > 256u && (((uintptr_t)x & 15u) == 0u)) {
                 if (N >= 4096u && (K & 127u) == 0u) {
                     gemv_tc_batch_kernel<Q4GB10_DTYPE_BF16, MT, 4, 1><<<(N + 63u) / 64u, 128, 0, stream>>>(
@@ -3029,7 +3155,7 @@ static bool launch_gemv_shape_tuned_impl(
             }
         }
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if (N >= 128u && N <= 640u && K >= 1024u && (K & 255u) == 0u &&
                 (((uintptr_t)x & 15u) == 0u) && d_splitk_part != nullptr) {
                 const uint32_t nb = (N + 15u) / 16u;
@@ -3042,7 +3168,7 @@ static bool launch_gemv_shape_tuned_impl(
             }
         }
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if (K == 256u && N >= 256u && (((uintptr_t)w_data & 31u) == 0u) && (((uintptr_t)x & 15u) == 0u)) {
                 if (N >= 4096u) {
                     gemv_hc_up_fp8_tc_v8_kernel<MT><<<(N + 63u) / 64u, 128, 0, stream>>>(
@@ -3097,14 +3223,12 @@ static bool launch_gemv_shape_tuned_impl(
             return cudaGetLastError() == cudaSuccess;
         }
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if ((((uintptr_t)x & 15u) == 0u) && (((uintptr_t)w_data & 31u) == 0u)) {
-                if constexpr (MT <= 2) {
-                    if (N >= 4096u && (K & 255u) == 0u) {
-                        gemv_fp8_tc_v8_k256_kernel<MT><<<(N + 63u) / 64u, 128, 0, stream>>>(
-                            out, (const uint8_t*)w_data, w_scales, x, T, N, K);
-                        return cudaGetLastError() == cudaSuccess;
-                    }
+                if (N >= 4096u && (K & 255u) == 0u) {
+                    gemv_fp8_tc_v8_k256_kernel<MT><<<(N + 63u) / 64u, 128, 0, stream>>>(
+                        out, (const uint8_t*)w_data, w_scales, x, T, N, K);
+                    return cudaGetLastError() == cudaSuccess;
                 }
                 if (N >= 4096u && (K & 127u) == 0u) {
                     gemv_tc_batch_kernel<Q4GB10_DTYPE_FP8_ROW, MT, 4, 1><<<(N + 63u) / 64u, 128, 0, stream>>>(
@@ -3125,7 +3249,7 @@ static bool launch_gemv_shape_tuned_impl(
         }
     } else if constexpr (DTYPE == Q4GB10_DTYPE_NVFP4) {
         if constexpr (ROWS >= 4) {
-            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : 4);
+            constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if (N >= 128u && N <= 640u && K >= 1024u && (K & 255u) == 0u &&
                 (((uintptr_t)x & 15u) == 0u) && d_splitk_part != nullptr) {
                 const uint32_t nb = (N + 15u) / 16u;
@@ -3151,8 +3275,9 @@ static bool launch_gemv_shape_tuned_impl(
                 return cudaGetLastError() == cudaSuccess;
             }
             if (N >= 256u && (((uintptr_t)x & 15u) == 0u)) {
+                constexpr int MT_FB = (MT == 3) ? 4 : MT;
                 if (N >= 4096u && (K & 127u) == 0u) {
-                    gemv_tc_batch_kernel<Q4GB10_DTYPE_NVFP4, MT, 4, 1><<<(N + 63u) / 64u, 128, 0, stream>>>(
+                    gemv_tc_batch_kernel<Q4GB10_DTYPE_NVFP4, MT_FB, 4, 1><<<(N + 63u) / 64u, 128, 0, stream>>>(
                         out, w_data, w_bscales, w_scales, x, T, N, K, Kp);
                     return cudaGetLastError() == cudaSuccess;
                 }
@@ -3209,6 +3334,7 @@ static bool launch_gemv_typed_impl(
     if (T <= 4u) return launch_gemv_shape_tuned_impl<DTYPE, 4>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, T,  N, K, Kp, stream);
     if (T <= 8u) return launch_gemv_shape_tuned_impl<DTYPE, 8>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, T,  N, K, Kp, stream);
     if (T <= 16u) return launch_gemv_shape_tuned_impl<DTYPE, 16>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, T, N, K, Kp, stream);
+    if (T <= 24u) return launch_gemv_shape_tuned_impl<DTYPE, 24>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, T, N, K, Kp, stream);
     return launch_gemv_shape_tuned_impl<DTYPE, 32>(out, w_data, w_bscales, w_scales, x, d_splitk_part, d_splitk_flags, T, N, K, Kp, stream);
 }
 
@@ -3245,10 +3371,37 @@ bool launch_hc_down_act_inject_tc_batch(
         hc_down_act_inject_tc_batch_kernel<2><<<grid, 128, 0, stream>>>(
             d_lo, d_inj, down_data, down_scales, inj_w, d_xn, d_splitk_part, d_splitk_flags,
             T, rank, hc, K, n_down, sk);
+    } else if (T <= 24u) {
+        hc_down_act_inject_tc_batch_kernel<3><<<grid, 128, 0, stream>>>(
+            d_lo, d_inj, down_data, down_scales, inj_w, d_xn, d_splitk_part, d_splitk_flags,
+            T, rank, hc, K, n_down, sk);
     } else {
         hc_down_act_inject_tc_batch_kernel<4><<<grid, 128, 0, stream>>>(
             d_lo, d_inj, down_data, down_scales, inj_w, d_xn, d_splitk_part, d_splitk_flags,
             T, rank, hc, K, n_down, sk);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_hc_up_mix_fp8_tc_v8(
+    float* d_mixed, const uint8_t* up_data, const float* up_scales,
+    const float* d_lo, const float* d_xn,
+    uint32_t T, uint32_t E, uint32_t rank, uint32_t hc, cudaStream_t stream)
+{
+    if (rank != 256u || hc != 4u || T == 0u || T > 32u) return false;
+    const uint32_t grid = (E + 15u) / 16u;
+    if (T <= 8u) {
+        gemv_hc_up_mix_fp8_tc_v8_kernel<1><<<grid, 128, 0, stream>>>(
+            d_mixed, up_data, up_scales, d_lo, d_xn, T, E);
+    } else if (T <= 16u) {
+        gemv_hc_up_mix_fp8_tc_v8_kernel<2><<<grid, 128, 0, stream>>>(
+            d_mixed, up_data, up_scales, d_lo, d_xn, T, E);
+    } else if (T <= 24u) {
+        gemv_hc_up_mix_fp8_tc_v8_kernel<3><<<grid, 128, 0, stream>>>(
+            d_mixed, up_data, up_scales, d_lo, d_xn, T, E);
+    } else {
+        gemv_hc_up_mix_fp8_tc_v8_kernel<4><<<grid, 128, 0, stream>>>(
+            d_mixed, up_data, up_scales, d_lo, d_xn, T, E);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -3302,6 +3455,9 @@ bool launch_pruned_lm_head_argmax(
                 d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V);
         } else if (M <= 16u) {
             lm_head_fp8_tc_argmax_kernel<2><<<grid, 128, 0, stream>>>(
+                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V);
+        } else if (M <= 24u) {
+            lm_head_fp8_tc_argmax_kernel<3><<<grid, 128, 0, stream>>>(
                 d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V);
         } else {
             lm_head_fp8_tc_argmax_kernel<4><<<grid, 128, 0, stream>>>(
@@ -3557,10 +3713,57 @@ static __global__ void __launch_bounds__(256) batch_mtp_gdn_conv_silu_verify_ker
  * When d_in->has_pending_gdn_commit != 0: commits the previous cycle's accepted steps from
  * read-only bank (rec_parity ^ 1) into state_all in-place (1R+1W total per cycle instead of 2R+1W!),
  * then runs the current cycle's 2-step scan-verify in registers and records into write-only bank rec_parity. */
-template <uint32_t D>
+template <bool STATE_BF16, uint32_t NPT>
+static __device__ __forceinline__ void batch_gdn_load_state_vec(const void* __restrict__ state_all, uint64_t idx, float (&st)[NPT]) {
+    if constexpr (STATE_BF16) {
+        const __nv_bfloat16* p = (const __nv_bfloat16*)state_all + idx;
+        if constexpr (NPT == 4u) {
+            const uint2 sv = *(const uint2*)p;
+            st[0] = bf16x2_lo_f32(sv.x);
+            st[1] = bf16x2_hi_f32(sv.x);
+            st[2] = bf16x2_lo_f32(sv.y);
+            st[3] = bf16x2_hi_f32(sv.y);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) st[i] = __bfloat162float(p[i]);
+        }
+    } else {
+        const float* p = (const float*)state_all + idx;
+        if constexpr (NPT == 4u) {
+            const float4 sv = *(const float4*)p;
+            st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) st[i] = p[i];
+        }
+    }
+}
+
+template <bool STATE_BF16, uint32_t NPT>
+static __device__ __forceinline__ void batch_gdn_store_state_vec(void* __restrict__ state_all, uint64_t idx, const float (&st)[NPT]) {
+    if constexpr (STATE_BF16) {
+        __nv_bfloat16* p = (__nv_bfloat16*)state_all + idx;
+        if constexpr (NPT == 4u) {
+            *(uint2*)p = pack_bf16x4(make_float4(st[0], st[1], st[2], st[3]));
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) p[i] = __float2bfloat16_rn(st[i]);
+        }
+    } else {
+        float* p = (float*)state_all + idx;
+        if constexpr (NPT == 4u) {
+            *(float4*)p = make_float4(st[0], st[1], st[2], st[3]);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) p[i] = st[i];
+        }
+    }
+}
+
+template <uint32_t D, bool STATE_BF16 = false>
 static __global__ void __launch_bounds__(128) batch_mtp_gdn_scan_verify_kernel(
     float* __restrict__ out,
-    float* __restrict__ state_all,
+    void* __restrict__ state_all,
     const float* __restrict__ qkv,
     const float* __restrict__ a,
     const float* __restrict__ b,
@@ -3582,17 +3785,10 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_scan_verify_kernel(
     const uint32_t v_per_k = Hv / Hk;
     const uint32_t kh = vhead_tiled ? (h % Hk) : (h / v_per_k);
     const uint32_t C  = (2u * Hk + Hv) * D;
-    float* state = state_all + (uint64_t)s * lin_state_stride;
-    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+    const uint64_t idx = (uint64_t)s * lin_state_stride + ((uint64_t)h * D + dv) * D + k0;
 
     float st[npt];
-    if constexpr (npt == 4u) {
-        const float4 sv = *(const float4*)(state + idx);
-        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
-    }
+    batch_gdn_load_state_vec<STATE_BF16, npt>(state_all, idx, st);
 
     const uint32_t wr_bank = d_in->rec_parity & 1u;
     if (d_in->has_pending_gdn_commit) {
@@ -3617,13 +3813,12 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_scan_verify_kernel(
                     st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
                 }
             }
+            if constexpr (STATE_BF16) {
+                #pragma unroll
+                for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(__float2bfloat16_rn(st[i]));
+            }
         }
-        if constexpr (npt == 4u) {
-            *(float4*)(state + idx) = make_float4(st[0], st[1], st[2], st[3]);
-        } else {
-            #pragma unroll
-            for (uint32_t i = 0; i < npt; ++i) state[idx + i] = st[i];
-        }
+        batch_gdn_store_state_vec<STATE_BF16, npt>(state_all, idx, st);
     }
 
     float* wr_delta = rec_delta_layer + (uint64_t)wr_bank * rec_delta_bank_stride;
@@ -3677,6 +3872,10 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_scan_verify_kernel(
             out[((uint64_t)row * Hv + h) * D + dv] = o;
             wr_delta[(((uint64_t)s * 2u + d) * Hv + h) * D + dv] = delta;
         }
+        if constexpr (STATE_BF16) {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(__float2bfloat16_rn(st[i]));
+        }
     }
 }
 
@@ -3688,9 +3887,9 @@ static __global__ void batch_mtp_eval_accept_kernel(
     st->n_acc[s] = (st->ver_argmax[s] == st->vtoks[B + s]) ? 1u : 0u;
 }
 
-template <uint32_t D>
+template <uint32_t D, bool STATE_BF16 = false>
 static __global__ void __launch_bounds__(128) batch_mtp_gdn_commit_recovery_kernel(
-    float* const* __restrict__ state_ptrs,
+    void* const* __restrict__ state_ptrs,
     const uint8_t* __restrict__ vhead_tiled_arr,
     const float* __restrict__ rec_delta, /* [num_gdn_layers, B_stride, 2, Hv, D] */
     const float* __restrict__ rec_k,     /* [num_gdn_layers, B_stride, 2, Hk, D] */
@@ -3711,17 +3910,11 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_commit_recovery_kern
     const uint32_t kh = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
     const uint32_t n_commit = d_n_acc[s] + 1u;
 
-    float* state = state_ptrs[g] + (uint64_t)s * lin_state_stride;
-    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+    void* state_all = state_ptrs[g];
+    const uint64_t idx = (uint64_t)s * lin_state_stride + ((uint64_t)h * D + dv) * D + k0;
 
     float st[npt];
-    if constexpr (npt == 4u) {
-        const float4 sv = *(const float4*)(state + idx);
-        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
-    }
+    batch_gdn_load_state_vec<STATE_BF16, npt>(state_all, idx, st);
 
     const uint64_t gs = (uint64_t)g * B_stride + s;
     const uint64_t dec_base = gs * 2ull * Hv;
@@ -3744,14 +3937,13 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_commit_recovery_kern
                 st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
             }
         }
+        if constexpr (STATE_BF16) {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(__float2bfloat16_rn(st[i]));
+        }
     }
 
-    if constexpr (npt == 4u) {
-        *(float4*)(state + idx) = make_float4(st[0], st[1], st[2], st[3]);
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) state[idx + i] = st[i];
-    }
+    batch_gdn_store_state_vec<STATE_BF16, npt>(state_all, idx, st);
 }
 
 static __global__ void __launch_bounds__(256) batch_mtp_commit_conv_ple_tail_kernel(
@@ -3860,36 +4052,30 @@ void launch_batch_mtp_gdn_conv_silu_verify(
 }
 
 bool launch_batch_mtp_gdn_scan_verify(
-    float* d_lin_o, float* d_lin_state_all,
+    float* d_lin_o, void* d_lin_state_all,
     const float* d_qkv, const float* d_ga, const float* d_gb,
     float* d_rec_delta, float* d_rec_k, float* d_rec_decay,
     const BatchMtpCycleInput* d_in,
     uint64_t rec_delta_bank_stride, uint64_t rec_k_bank_stride, uint64_t rec_decay_bank_stride,
     uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
-    uint64_t lin_state_stride, cudaStream_t stream)
+    uint64_t lin_state_stride, cudaStream_t stream, bool state_bf16)
 {
     const dim3 grid((Dl + 3u) / 4u, Hv, B);
-    if (Dl == 128u) {
-        batch_mtp_gdn_scan_verify_kernel<128u><<<grid, 128, 0, stream>>>(
-            d_lin_o, d_lin_state_all, d_qkv, d_ga, d_gb,
-            d_rec_delta, d_rec_k, d_rec_decay, d_in,
-            rec_delta_bank_stride, rec_k_bank_stride, rec_decay_bank_stride,
-            B, Hk, Hv, vhead_tiled, lin_state_stride);
-    } else if (Dl == 64u) {
-        batch_mtp_gdn_scan_verify_kernel<64u><<<grid, 128, 0, stream>>>(
-            d_lin_o, d_lin_state_all, d_qkv, d_ga, d_gb,
-            d_rec_delta, d_rec_k, d_rec_decay, d_in,
-            rec_delta_bank_stride, rec_k_bank_stride, rec_decay_bank_stride,
-            B, Hk, Hv, vhead_tiled, lin_state_stride);
-    } else if (Dl == 32u) {
-        batch_mtp_gdn_scan_verify_kernel<32u><<<grid, 128, 0, stream>>>(
-            d_lin_o, d_lin_state_all, d_qkv, d_ga, d_gb,
-            d_rec_delta, d_rec_k, d_rec_decay, d_in,
-            rec_delta_bank_stride, rec_k_bank_stride, rec_decay_bank_stride,
-            B, Hk, Hv, vhead_tiled, lin_state_stride);
-    } else {
-        return false;
-    }
+#define DISPATCH_BMTP_SCAN(DIM) do { \
+    if (state_bf16) { \
+        batch_mtp_gdn_scan_verify_kernel<DIM, true><<<grid, 128, 0, stream>>>( \
+            d_lin_o, d_lin_state_all, d_qkv, d_ga, d_gb, d_rec_delta, d_rec_k, d_rec_decay, d_in, \
+            rec_delta_bank_stride, rec_k_bank_stride, rec_decay_bank_stride, B, Hk, Hv, vhead_tiled, lin_state_stride); \
+    } else { \
+        batch_mtp_gdn_scan_verify_kernel<DIM, false><<<grid, 128, 0, stream>>>( \
+            d_lin_o, d_lin_state_all, d_qkv, d_ga, d_gb, d_rec_delta, d_rec_k, d_rec_decay, d_in, \
+            rec_delta_bank_stride, rec_k_bank_stride, rec_decay_bank_stride, B, Hk, Hv, vhead_tiled, lin_state_stride); \
+    } } while (0)
+    if (Dl == 128u)      { DISPATCH_BMTP_SCAN(128u); }
+    else if (Dl == 64u)  { DISPATCH_BMTP_SCAN(64u); }
+    else if (Dl == 32u)  { DISPATCH_BMTP_SCAN(32u); }
+    else return false;
+#undef DISPATCH_BMTP_SCAN
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -3900,28 +4086,28 @@ void launch_batch_mtp_eval_accept(
 }
 
 bool launch_batch_mtp_gdn_commit_recovery(
-    float* const* d_state_ptrs, const uint8_t* d_vhead_tiled,
+    void* const* d_state_ptrs, const uint8_t* d_vhead_tiled,
     const float* d_rec_delta, const float* d_rec_k, const float* d_rec_decay,
     const uint32_t* d_n_acc, uint32_t B, uint32_t B_stride,
     uint32_t num_gdn_layers, uint32_t Hk, uint32_t Hv, uint32_t Dl,
-    uint64_t lin_state_stride, cudaStream_t stream)
+    uint64_t lin_state_stride, cudaStream_t stream, bool state_bf16)
 {
     const dim3 grid((Dl + 3u) / 4u, num_gdn_layers * Hv, B);
-    if (Dl == 128u) {
-        batch_mtp_gdn_commit_recovery_kernel<128u><<<grid, 128, 0, stream>>>(
-            d_state_ptrs, d_vhead_tiled, d_rec_delta, d_rec_k, d_rec_decay,
-            d_n_acc, B, B_stride, Hk, Hv, lin_state_stride);
-    } else if (Dl == 64u) {
-        batch_mtp_gdn_commit_recovery_kernel<64u><<<grid, 128, 0, stream>>>(
-            d_state_ptrs, d_vhead_tiled, d_rec_delta, d_rec_k, d_rec_decay,
-            d_n_acc, B, B_stride, Hk, Hv, lin_state_stride);
-    } else if (Dl == 32u) {
-        batch_mtp_gdn_commit_recovery_kernel<32u><<<grid, 128, 0, stream>>>(
-            d_state_ptrs, d_vhead_tiled, d_rec_delta, d_rec_k, d_rec_decay,
-            d_n_acc, B, B_stride, Hk, Hv, lin_state_stride);
-    } else {
-        return false;
-    }
+#define DISPATCH_BMTP_REC(DIM) do { \
+    if (state_bf16) { \
+        batch_mtp_gdn_commit_recovery_kernel<DIM, true><<<grid, 128, 0, stream>>>( \
+            d_state_ptrs, d_vhead_tiled, d_rec_delta, d_rec_k, d_rec_decay, \
+            d_n_acc, B, B_stride, Hk, Hv, lin_state_stride); \
+    } else { \
+        batch_mtp_gdn_commit_recovery_kernel<DIM, false><<<grid, 128, 0, stream>>>( \
+            d_state_ptrs, d_vhead_tiled, d_rec_delta, d_rec_k, d_rec_decay, \
+            d_n_acc, B, B_stride, Hk, Hv, lin_state_stride); \
+    } } while (0)
+    if (Dl == 128u)      { DISPATCH_BMTP_REC(128u); }
+    else if (Dl == 64u)  { DISPATCH_BMTP_REC(64u); }
+    else if (Dl == 32u)  { DISPATCH_BMTP_REC(32u); }
+    else return false;
+#undef DISPATCH_BMTP_REC
     return cudaGetLastError() == cudaSuccess;
 }
 
