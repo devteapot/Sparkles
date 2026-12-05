@@ -1431,28 +1431,27 @@ dflash2_selector_walk_kernel(
         }
     }
     if (tid == 0u) {
-        /* Optimal expected-tok/s stopping rule using measured GB10 TC-verify cost curve (ms).
-         * Floor at k=2 (T=3) so adaptive stays on the fast/exact batched GEMV path while
-         * dynamically scaling up to k=7 (T=8) on high-confidence code/math/JSON bursts. */
-        const float cost_ms[8] = {12.8f, 19.8f, 21.4f, 23.3f, 24.7f, 26.6f, 28.1f, 29.2f};
-        const uint32_t k_min = (slots >= 2u) ? 2u : 1u;
+        /* Optimal expected-tok/s stopping rule using Sprint 5A measured GB10 cost curve (ms).
+         * Floor removed (allows kd=1..7, plus kd=0 skip when slot0_prob < 0.15). */
+        const float cost_ms[8] = {15.69f, 19.90f, 21.41f, 23.09f, 24.69f, 25.76f, 26.97f, 27.86f};
         float cum_p = 1.0f;
         float exp_toks = 1.0f;
-        float best_rate = 0.0f;
-        uint32_t best_k = k_min;
+        const float p0 = (slots > 0u) ? sm_slot_p[0] : 0.0f;
+        float best_rate = (p0 < 0.15f) ? (1.0f / cost_ms[0]) : 0.0f;
+        uint32_t best_k = (p0 < 0.15f) ? 0u : 1u;
         for (uint32_t k = 1u; k <= slots && k <= 7u; ++k) {
-            cum_p *= (0.93f * sm_slot_p[k - 1u]);
+            cum_p *= (0.95f * sm_slot_p[k - 1u]);
             exp_toks += cum_p;
-            if (k >= k_min) {
-                const float rate = exp_toks / cost_ms[k];
-                if (rate > best_rate) {
-                    best_rate = rate;
-                    best_k = k;
-                }
+            const float rate = exp_toks / cost_ms[k];
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_k = k;
             }
         }
-        params->draft_count = (int32_t)slots;
+        params->draft_count    = (int32_t)slots;
         params->recommended_kd = best_k;
+        params->slot0_prob     = p0;
+        params->best_rate      = best_rate;
     }
 }
 
@@ -2448,16 +2447,28 @@ bool dflash2_copy_drafts_to_host(DFlash2State* st, int32_t* host_out, uint32_t c
 }
 
 uint32_t dflash2_read_recommended_kd(DFlash2State* st, cudaStream_t stream) {
-    if (!st) return 1u;
+    return dflash2_read_policy(st, stream).recommended_kd;
+}
+
+DFlash2PolicyResult dflash2_read_policy(DFlash2State* st, cudaStream_t stream) {
+    DFlash2PolicyResult res{};
+    if (!st) return res;
+    static_assert(sizeof(DFlash2PolicyResult) <= DFLASH2_MAX_BLOCK * sizeof(int32_t), "pinned buf too small");
     if (cudaMemcpyAsync(st->h_draft_pinned, &st->d_params->recommended_kd,
-                        sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-        return st->cfg.num_draft();
+                        sizeof(uint32_t) + 2u * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        res.recommended_kd = st->cfg.num_draft();
+        return res;
     }
-    if (cudaStreamSynchronize(stream) != cudaSuccess) return st->cfg.num_draft();
-    uint32_t kd = *(const uint32_t*)st->h_draft_pinned;
-    if (kd < 1u) kd = 1u;
-    if (kd > st->cfg.num_draft()) kd = st->cfg.num_draft();
-    return kd;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        res.recommended_kd = st->cfg.num_draft();
+        return res;
+    }
+    const uint8_t* p = (const uint8_t*)st->h_draft_pinned;
+    memcpy(&res.recommended_kd, p, sizeof(uint32_t));
+    memcpy(&res.slot0_prob,     p + sizeof(uint32_t), sizeof(float));
+    memcpy(&res.best_rate,      p + sizeof(uint32_t) + sizeof(float), sizeof(float));
+    if (res.recommended_kd > st->cfg.num_draft()) res.recommended_kd = st->cfg.num_draft();
+    return res;
 }
 
 /* ============================================================================

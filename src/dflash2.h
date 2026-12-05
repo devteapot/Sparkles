@@ -68,7 +68,15 @@ struct DFlash2DeviceParams {
     int64_t  prefix_len;                       /* current KV length before anchor */
     int32_t  draft_tokens[DFLASH2_MAX_BLOCK];  /* output draft tokens [0..num_draft-1] */
     int32_t  draft_count;
-    uint32_t recommended_kd;                   /* confidence-optimal verify width in [1..num_draft] */
+    uint32_t recommended_kd;                   /* confidence-optimal verify width in [0..num_draft] */
+    float    slot0_prob;                       /* top-1 selector softmax probability on draft slot 0 */
+    float    best_rate;                        /* expected tok/ms for recommended_kd */
+};
+
+struct DFlash2PolicyResult {
+    uint32_t recommended_kd = 1u;
+    float    slot0_prob     = 1.0f;
+    float    best_rate      = 0.0f;
 };
 
 struct DFlash2VerifyState {
@@ -121,6 +129,7 @@ bool dflash2_propose(
 const int32_t* dflash2_draft_tokens_dev(const DFlash2State* st);
 bool dflash2_copy_drafts_to_host(DFlash2State* st, int32_t* host_out, uint32_t count, cudaStream_t stream);
 uint32_t dflash2_read_recommended_kd(DFlash2State* st, cudaStream_t stream);
+DFlash2PolicyResult dflash2_read_policy(DFlash2State* st, cudaStream_t stream);
 
 /* ============================================================================
  * Target Engine Tap-Extraction & T<=8 Compact Verify/Rollback Kernels
