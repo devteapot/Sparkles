@@ -163,6 +163,11 @@ void launch_moe_router_topk(
     int32_t* d_selected, float* d_weights, const float* d_router,
     uint32_t T, uint32_t NE, uint32_t NS, cudaStream_t stream);
 
+void launch_moe_router_bf16_topk_fused(
+    int32_t* d_selected, float* d_weights, float* d_router, uint32_t* d_done,
+    const __nv_bfloat16* router_w, const float* d_mixed,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, cudaStream_t stream);
+
 bool launch_moe_pack_and_gate_up_batch(
     float* d_mid, const float* d_mixed,
     int32_t* d_active_exp, uint32_t* d_active_off, uint32_t* d_active_flats, uint32_t* d_n_active,
@@ -322,6 +327,13 @@ void launch_gdn_prep(
     const float* neg_exp_A_log, const float* dt_bias,
     uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t Dl,
     float* rec_k, float* rec_decay, cudaStream_t stream);
+
+void launch_gdn_conv_silu_prep_decode(
+    float* qkv, float* lin_hist, const float* conv1d_w,
+    float* ga, float* gb, const float* neg_exp_A_log, const float* dt_bias,
+    uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t Dl,
+    float* ch0, float* ch1, float* ch2, float* rec_k, float* rec_decay,
+    cudaStream_t stream);
 
 void launch_gdn_wy_tc(
     float* d_lin_o, float* lin_state, const float* qkv, const float* ga, const float* gb,
@@ -624,6 +636,11 @@ void launch_hc_up_scale_mix_fused(
 void launch_hc_mix_rows(
     float* d_mixed, const float* d_up, const float* d_xn,
     uint32_t E, uint32_t hc, uint32_t T, cudaStream_t stream);
+
+void launch_hc_up_mix_fp8(
+    float* d_mixed, const uint8_t* up_data, const float* up_scales,
+    const float* d_lo, const float* d_xn,
+    uint32_t T, uint32_t E, uint32_t rank, uint32_t hc, cudaStream_t stream);
 
 void launch_hc_combine(
     float* R, const float* blk, const float* inj,

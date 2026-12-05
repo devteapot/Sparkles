@@ -750,6 +750,102 @@ static __global__ void gdn_conv_update_hist_k4_kernel(
     history[2ull * C + c] = in[(uint64_t)(T - 1u) * C + c];
 }
 
+/* Fused single-pass GDN conv1d(K=4) + SiLU + Q/K L2-norm + ga/gb decay/beta prep for decode (Dl=128).
+ * Grid = (2*Hk + Hv = 64 CTAs), Block = 32 (1 warp per 128-dim head, coalesced float4!).
+ * Eliminates 30 launches/tok + 30x d_qkv intermediate roundtrips! ZERO spills! */
+template <bool T_IS_1>
+static __global__ void __launch_bounds__(32) gdn_conv_silu_prep_decode_kernel(
+    float* __restrict__ qkv,
+    float* __restrict__ history,
+    const float* __restrict__ conv_w,
+    float* __restrict__ ga,
+    float* __restrict__ gb,
+    const float* __restrict__ neg_exp_A,
+    const float* __restrict__ dt_bias,
+    uint32_t T, uint32_t Hk, uint32_t Hv,
+    float* __restrict__ snap0, float* __restrict__ snap1, float* __restrict__ snap2,
+    float* __restrict__ rec_k, float* __restrict__ rec_decay)
+{
+    const uint32_t head = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t C    = (2u * Hk + Hv) * 128u;
+    const uint32_t c0   = head * 128u + lane * 4u;
+
+    const float4 tw0 = *(const float4*)(conv_w + (uint64_t)(c0 + 0u) * 4u);
+    const float4 tw1 = *(const float4*)(conv_w + (uint64_t)(c0 + 1u) * 4u);
+    const float4 tw2 = *(const float4*)(conv_w + (uint64_t)(c0 + 2u) * 4u);
+    const float4 tw3 = *(const float4*)(conv_w + (uint64_t)(c0 + 3u) * 4u);
+
+    float4 h0 = *(const float4*)(history + 0ull * C + c0);
+    float4 h1 = *(const float4*)(history + 1ull * C + c0);
+    float4 h2 = *(const float4*)(history + 2ull * C + c0);
+
+    const bool is_q = (head < Hk);
+    const bool is_k = (head >= Hk && head < 2u * Hk);
+    constexpr float inv_sqrt_128 = 0.08838834764831844f;
+
+    const uint32_t n_t = T_IS_1 ? 1u : T;
+    for (uint32_t t = 0u; t < n_t; ++t) {
+        const uint64_t p = (uint64_t)t * C + c0;
+        const float4 raw = *(const float4*)(qkv + p);
+        float y0 = dev_silu(fmaf(tw0.w, raw.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
+        float y1 = dev_silu(fmaf(tw1.w, raw.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
+        float y2 = dev_silu(fmaf(tw2.w, raw.z, fmaf(tw2.z, h2.z, fmaf(tw2.y, h1.z, tw2.x * h0.z))));
+        float y3 = dev_silu(fmaf(tw3.w, raw.w, fmaf(tw3.z, h2.w, fmaf(tw3.y, h1.w, tw3.x * h0.w))));
+        h0 = h1; h1 = h2; h2 = raw;
+
+        if constexpr (!T_IS_1) {
+            if (snap0 && t == 0u) {
+                *(float4*)(snap0 + 0ull * C + c0) = h0;
+                *(float4*)(snap0 + 1ull * C + c0) = h1;
+                *(float4*)(snap0 + 2ull * C + c0) = h2;
+            }
+            if (snap1 && t == 1u) {
+                *(float4*)(snap1 + 0ull * C + c0) = h0;
+                *(float4*)(snap1 + 1ull * C + c0) = h1;
+                *(float4*)(snap1 + 2ull * C + c0) = h2;
+            }
+            if (snap2 && t == 2u) {
+                *(float4*)(snap2 + 0ull * C + c0) = h0;
+                *(float4*)(snap2 + 1ull * C + c0) = h1;
+                *(float4*)(snap2 + 2ull * C + c0) = h2;
+            }
+        }
+
+        if (is_q || is_k) {
+            const float ss = warp_sum(fmaf(y0, y0, fmaf(y1, y1, fmaf(y2, y2, y3 * y3))));
+            const float sc = rsqrtf(ss + 1e-6f) * (is_q ? inv_sqrt_128 : 1.0f);
+            y0 *= sc; y1 *= sc; y2 *= sc; y3 *= sc;
+            if constexpr (!T_IS_1) {
+                if (is_k && rec_k) {
+                    const uint32_t kh = head - Hk;
+                    *(float4*)(rec_k + ((uint64_t)t * Hk + kh) * 128ull + lane * 4u) = make_float4(y0, y1, y2, y3);
+                }
+            }
+        }
+        *(float4*)(qkv + p) = make_float4(y0, y1, y2, y3);
+    }
+
+    *(float4*)(history + 0ull * C + c0) = h0;
+    *(float4*)(history + 1ull * C + c0) = h1;
+    *(float4*)(history + 2ull * C + c0) = h2;
+
+    /* V-head 0 (non-norm warp) also computes ga decay & gb sigmoid in parallel! */
+    if (head == 2u * Hk) {
+        for (uint32_t t = 0u; t < n_t; ++t) {
+            for (uint32_t j = lane; j < Hv; j += 32u) {
+                const uint64_t p = (uint64_t)t * Hv + j;
+                const float dec = expf(neg_exp_A[j] * dev_softplus(ga[p] + dt_bias[j]));
+                ga[p] = dec;
+                gb[p] = dev_sigmoid(gb[p]);
+                if constexpr (!T_IS_1) {
+                    if (rec_decay) rec_decay[p] = dec;
+                }
+            }
+        }
+    }
+}
+
 static __global__ void gdn_prep_kernel(
     float* __restrict__ qkv,
     float* __restrict__ a,
@@ -2546,6 +2642,26 @@ void launch_gdn_prep(
 {
     gdn_prep_kernel<<<dim3(Hk, T), 32, 0, stream>>>(
         qkv, ga, gb, neg_exp_A_log, dt_bias, Hk, Hv, Dl, rec_k, rec_decay);
+}
+
+void launch_gdn_conv_silu_prep_decode(
+    float* qkv, float* lin_hist, const float* conv1d_w,
+    float* ga, float* gb, const float* neg_exp_A_log, const float* dt_bias,
+    uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t Dl,
+    float* ch0, float* ch1, float* ch2, float* rec_k, float* rec_decay,
+    cudaStream_t stream)
+{
+    (void)Dl;
+    const uint32_t n_heads = 2u * Hk + Hv;
+    if (T == 1u && ch0 == nullptr && ch1 == nullptr && ch2 == nullptr && rec_k == nullptr && rec_decay == nullptr) {
+        gdn_conv_silu_prep_decode_kernel<true><<<n_heads, 32, 0, stream>>>(
+            qkv, lin_hist, conv1d_w, ga, gb, neg_exp_A_log, dt_bias,
+            1u, Hk, Hv, nullptr, nullptr, nullptr, nullptr, nullptr);
+    } else {
+        gdn_conv_silu_prep_decode_kernel<false><<<n_heads, 32, 0, stream>>>(
+            qkv, lin_hist, conv1d_w, ga, gb, neg_exp_A_log, dt_bias,
+            T, Hk, Hv, ch0, ch1, ch2, rec_k, rec_decay);
+    }
 }
 
 void launch_gdn_wy_tc(

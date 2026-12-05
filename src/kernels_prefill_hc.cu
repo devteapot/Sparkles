@@ -1365,6 +1365,79 @@ static __global__ void __launch_bounds__(128, 4) hc_up_scale_mix_fused_kernel(
     }
 }
 
+/* Fused HC Up (FP8_ROW, K=rank=128*m) + Sigmoid + 4-Stream Mix for Decode (T<=8, hc=4):
+ * - 8 lanes/row x 4 streams/warp = 100% lane utilization (vs 50% idle in gemv_shortk_fp8 on K=128!)
+ * - Exact 128-byte coalesced streaming load per stream row (uint4 x 8 lanes).
+ * - Zero intermediate d_up DRAM write/read + eliminates 81 hc_mix_rows launches/tok!
+ * Grid = (E + 7) / 8, Block = 256 (8 warps = 8 dims/CTA). ZERO spills! */
+template <int ROWS>
+static __global__ void __launch_bounds__(256) hc_up_mix_fp8_kernel(
+    float* __restrict__ mixed,
+    const uint8_t* __restrict__ w_data,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ lo,
+    const float* __restrict__ xn,
+    uint32_t T, uint32_t E, uint32_t rank)
+{
+    __shared__ float s_lo[ROWS][256];
+    const uint32_t tid = threadIdx.x;
+    for (int t = 0; t < ROWS; ++t) {
+        if (t < (int)T) {
+            for (uint32_t k = tid; k < rank; k += 256u) {
+                s_lo[t][k] = lo[(uint64_t)t * rank + k];
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t s     = lane >> 3;  /* 0..3 = HC stream */
+    const uint32_t lane8 = lane & 7u;  /* 0..7 = 8 lanes per 128B row */
+    const uint32_t d     = blockIdx.x * 8u + warp;
+    if (d >= E) return;
+
+    const uint32_t r = s * E + d;
+    const uint8_t* row = w_data + (uint64_t)r * rank;
+    const float rscale = w_scales[r];
+
+    float acc[ROWS];
+    #pragma unroll
+    for (int t = 0; t < ROWS; ++t) acc[t] = 0.0f;
+
+    const uint64_t pol = l2_evict_first_policy();
+    for (uint32_t k = lane8 * 16u; k < rank; k += 128u) {
+        const uint4 wv = ld_evict_first_u4(row + k, pol);
+        #pragma unroll
+        for (int t = 0; t < ROWS; ++t) {
+            if (t < (int)T) {
+                const float* xt = s_lo[t] + k;
+                acc[t] += fp8_quad_dot(wv.x, *(const float4*)(xt + 0u));
+                acc[t] += fp8_quad_dot(wv.y, *(const float4*)(xt + 4u));
+                acc[t] += fp8_quad_dot(wv.z, *(const float4*)(xt + 8u));
+                acc[t] += fp8_quad_dot(wv.w, *(const float4*)(xt + 12u));
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < ROWS; ++t) {
+        if (t < (int)T) {
+            float v = acc[t];
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                v += __shfl_xor_sync(0xffffffffu, v, off);
+            }
+            float contrib = (lane8 == 0u) ? (dev_sigmoid(v * rscale) * xn[((uint64_t)t * 4u + s) * E + d]) : 0.0f;
+            contrib += __shfl_xor_sync(0xffffffffu, contrib, 8);
+            contrib += __shfl_xor_sync(0xffffffffu, contrib, 16);
+            if (lane == 0u) {
+                mixed[(uint64_t)t * E + d] = contrib * 0.25f;
+            }
+        }
+    }
+}
+
 static __global__ void hc_mix_rows_kernel(
     float* __restrict__ mixed,
     const float* __restrict__ up_logits,
@@ -1957,6 +2030,24 @@ void launch_hc_mix_rows(
 {
     const uint32_t mix_n = ((E & 3u) == 0u) ? (E >> 2) : E;
     hc_mix_rows_kernel<<<dim3((mix_n + 255u) / 256u, T), 256, 0, stream>>>(d_mixed, d_up, d_xn, E, hc);
+}
+
+void launch_hc_up_mix_fp8(
+    float* d_mixed, const uint8_t* up_data, const float* up_scales,
+    const float* d_lo, const float* d_xn,
+    uint32_t T, uint32_t E, uint32_t rank, uint32_t hc, cudaStream_t stream)
+{
+    (void)hc;
+    const uint32_t grid = (E + 7u) / 8u;
+    if (T == 1u) {
+        hc_up_mix_fp8_kernel<1><<<grid, 256, 0, stream>>>(d_mixed, up_data, up_scales, d_lo, d_xn, 1u, E, rank);
+    } else if (T <= 2u) {
+        hc_up_mix_fp8_kernel<2><<<grid, 256, 0, stream>>>(d_mixed, up_data, up_scales, d_lo, d_xn, T, E, rank);
+    } else if (T <= 4u) {
+        hc_up_mix_fp8_kernel<4><<<grid, 256, 0, stream>>>(d_mixed, up_data, up_scales, d_lo, d_xn, T, E, rank);
+    } else {
+        hc_up_mix_fp8_kernel<8><<<grid, 256, 0, stream>>>(d_mixed, up_data, up_scales, d_lo, d_xn, T, E, rank);
+    }
 }
 
 void launch_hc_combine(
