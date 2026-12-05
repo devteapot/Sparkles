@@ -1800,6 +1800,20 @@ static bool run_qsa_block(
     } else {
         const uint32_t max_blocks = (pos0 + T) / ratio;
         if (max_blocks > k_blocks) {
+            const uint64_t idx_scratch_bytes = (uint64_t)eng->idx_scores_T * eng->n_block_cap * sizeof(float);
+            const bool use_tiled_fp8_tc = (idx_fp8 && q_raw_done && max_blocks > 1024u &&
+                                           Hi == 4u && Di == 128u && k_blocks == 512u && ratio == 4u &&
+                                           idx_scratch_bytes >= 48ull * 16ull * 1024ull * sizeof(uint64_t));
+            if (use_tiled_fp8_tc) {
+                if (!launch_qsa_idx_score_select_tiled_fp8_tc(
+                        mq4_sel_blocks, eng->d_is_sparse, eng->d_iqn,
+                        (const uint8_t*)block_key, block_key_scale,
+                        eng->d_idx_scores, idx_scratch_bytes,
+                        T, pos0, eng->stream, page_table)) {
+                    fprintf(stderr, "QSA online tiled FP8-TC indexer launch failed\n");
+                    return false;
+                }
+            } else {
             const void*  bk_contig  = block_key;
             const float* bks_contig = block_key_scale;
             if (page_table != nullptr && eng->d_bk_gather != nullptr) {
@@ -1899,6 +1913,7 @@ static bool run_qsa_block(
                     }
                     CUDA_CHECK(cudaGetLastError());
                 }
+            }
             }
         } else {
             if (q_raw_done) {
@@ -3243,6 +3258,20 @@ static bool run_qsa_block_ragged(
 
         const uint32_t max_blocks = (pos0 + tlen) / ratio;
         if (max_blocks > k_blocks) {
+            const uint64_t idx_scratch_bytes = (uint64_t)eng->idx_scores_T * eng->n_block_cap * sizeof(float);
+            const bool use_tiled_fp8_tc = (idx_fp8 && q_raw_done && max_blocks > 1024u &&
+                                           Hi == 4u && Di == 128u && k_blocks == 512u && ratio == 4u &&
+                                           idx_scratch_bytes >= 48ull * 16ull * 1024ull * sizeof(uint64_t));
+            if (use_tiled_fp8_tc) {
+                if (!launch_qsa_idx_score_select_tiled_fp8_tc(
+                        mq4_sel_blocks, eng->d_is_sparse, seq_iqn,
+                        (const uint8_t*)bk, bks,
+                        eng->d_idx_scores, idx_scratch_bytes,
+                        tlen, pos0, eng->stream, pt)) {
+                    fprintf(stderr, "QSA ragged online tiled FP8-TC indexer launch failed\n");
+                    return false;
+                }
+            } else {
             const void*  bk_contig  = bk;
             const float* bks_contig = bks;
             if (pt != nullptr && eng->d_bk_gather != nullptr) {
@@ -3338,6 +3367,7 @@ static bool run_qsa_block_ragged(
                     }
                     CUDA_CHECK(cudaGetLastError());
                 }
+            }
             }
         } else {
             if (q_raw_done) {
@@ -4783,10 +4813,6 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     eng->lin_hist_stride   = (uint64_t)(c.lin_conv_k - 1u) * c.lin_conv_dim();
     eng->ple_hist_stride   = (c.ple_layer_id >= 0) ? ((uint64_t)c.ple_hist_frames() * hc_dim) : 0ull;
     eng->ple_prev_stride   = (c.ple_layer_id >= 0) ? (uint64_t)c.ple_ngram_size : 0ull;
-    if (eng->opts.kv_nvfp4 && eng->opts.paged_kv) {
-        fprintf(stderr, "qwen4_engine: --kv-nvfp4 is currently supported for standalone unpaged KV cache only\n");
-        return false;
-    }
     if (eng->opts.kv_nvfp4 && (c.head_dim & 15u) != 0u) {
         fprintf(stderr, "qwen4_engine: --kv-nvfp4 requires head_dim %% 16 == 0 (got %u)\n", c.head_dim);
         return false;
@@ -4956,11 +4982,19 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     for (uint32_t il = 0; il < c.num_layers; ++il) {
         if (eng->layers[il].is_full_attn) {
             if (eng->opts.paged_kv) {
-                if (!dev_alloc(eng, (uint8_t**)&eng->d_k_cache[il], paged_kv_tokens * c.kv_dim() * kv_elem_bytes, true)) return false;
-                if (!dev_alloc(eng, (uint8_t**)&eng->d_v_cache[il], paged_kv_tokens * c.kv_dim() * kv_elem_bytes, true)) return false;
-                if (kv_fp8_eff) {
+                const uint64_t paged_kv_bytes = kv_nvfp4
+                    ? (paged_kv_tokens * (c.kv_dim() >> 1))
+                    : (paged_kv_tokens * c.kv_dim() * kv_elem_bytes);
+                if (!dev_alloc(eng, (uint8_t**)&eng->d_k_cache[il], paged_kv_bytes, true)) return false;
+                if (!dev_alloc(eng, (uint8_t**)&eng->d_v_cache[il], paged_kv_bytes, true)) return false;
+                if (kv_fp8_eff || kv_nvfp4) {
                     if (!dev_alloc(eng, &eng->d_k_scale[il], paged_kv_tokens * c.num_kv_heads, true)) return false;
                     if (!dev_alloc(eng, &eng->d_v_scale[il], paged_kv_tokens * c.num_kv_heads, true)) return false;
+                }
+                if (kv_nvfp4) {
+                    const uint64_t paged_bs_elems = paged_kv_tokens * c.num_kv_heads * (c.head_dim >> 4);
+                    if (!dev_alloc(eng, &eng->d_k_bscale[il], paged_bs_elems, true)) return false;
+                    if (!dev_alloc(eng, &eng->d_v_bscale[il], paged_bs_elems, true)) return false;
                 }
                 if (!dev_alloc(eng, &eng->d_ik_cache[il], MB * eng->ik_cache_stride, true)) return false;
                 if (!dev_alloc(eng, (uint8_t**)&eng->d_block_key[il], paged_bk_blocks * c.indexer_head_dim * bk_elem_bytes, true)) return false;
@@ -9267,13 +9301,18 @@ bool qwen4_engine_copy_kv_page(Qwen4Engine* eng,
     StreamSyncOnFail sync_guard{eng, false};
 
     const Qwen4Config& c = eng->cfg;
-    const size_t kv_elem_b  = eng->opts.kv_fp8 ? sizeof(uint8_t) : sizeof(__half);
-    const size_t bk_elem_b  = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
-    const size_t kv_page_b  = (size_t)KV_PAGE_TOKENS * c.kv_dim() * kv_elem_b;
-    const size_t kvs_page_b = (size_t)KV_PAGE_TOKENS * c.num_kv_heads * sizeof(float);
-    const size_t bpp        = KV_PAGE_TOKENS / std::max(1u, c.indexer_compress_ratio);
-    const size_t bk_page_b  = bpp * c.indexer_head_dim * bk_elem_b;
-    const size_t bks_page_b = bpp * sizeof(float);
+    const bool   kv_nvfp4    = eng->opts.kv_nvfp4;
+    const bool   kv_fp8_eff  = eng->opts.kv_fp8 && !kv_nvfp4;
+    const size_t kv_elem_b   = kv_fp8_eff ? sizeof(uint8_t) : sizeof(__half);
+    const size_t bk_elem_b   = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
+    const size_t kv_page_b   = kv_nvfp4
+        ? ((size_t)KV_PAGE_TOKENS * (c.kv_dim() >> 1))
+        : ((size_t)KV_PAGE_TOKENS * c.kv_dim() * kv_elem_b);
+    const size_t kvs_page_b  = (size_t)KV_PAGE_TOKENS * c.num_kv_heads * sizeof(float);
+    const size_t kvbs_page_b = (size_t)KV_PAGE_TOKENS * c.num_kv_heads * (c.head_dim >> 4);
+    const size_t bpp         = KV_PAGE_TOKENS / std::max(1u, c.indexer_compress_ratio);
+    const size_t bk_page_b   = bpp * c.indexer_head_dim * bk_elem_b;
+    const size_t bks_page_b  = bpp * sizeof(float);
 
     for (uint32_t il = 0u; il < c.num_layers; ++il) {
         if (!eng->layers[il].is_full_attn) continue;
@@ -9285,7 +9324,7 @@ bool qwen4_engine_copy_kv_page(Qwen4Engine* eng,
             (uint8_t*)eng->d_v_cache[il] + (size_t)dst_page * kv_page_b,
             (const uint8_t*)eng->d_v_cache[il] + (size_t)src_page * kv_page_b,
             kv_page_b, cudaMemcpyDeviceToDevice, eng->stream));
-        if (eng->opts.kv_fp8) {
+        if (kv_fp8_eff || kv_nvfp4) {
             CUDA_CHECK(cudaMemcpyAsync(
                 (uint8_t*)eng->d_k_scale[il] + (size_t)dst_page * kvs_page_b,
                 (const uint8_t*)eng->d_k_scale[il] + (size_t)src_page * kvs_page_b,
@@ -9294,6 +9333,16 @@ bool qwen4_engine_copy_kv_page(Qwen4Engine* eng,
                 (uint8_t*)eng->d_v_scale[il] + (size_t)dst_page * kvs_page_b,
                 (const uint8_t*)eng->d_v_scale[il] + (size_t)src_page * kvs_page_b,
                 kvs_page_b, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+        if (kv_nvfp4) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                eng->d_k_bscale[il] + (size_t)dst_page * kvbs_page_b,
+                eng->d_k_bscale[il] + (size_t)src_page * kvbs_page_b,
+                kvbs_page_b, cudaMemcpyDeviceToDevice, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(
+                eng->d_v_bscale[il] + (size_t)dst_page * kvbs_page_b,
+                eng->d_v_bscale[il] + (size_t)src_page * kvbs_page_b,
+                kvbs_page_b, cudaMemcpyDeviceToDevice, eng->stream));
         }
         CUDA_CHECK(cudaMemcpyAsync(
             (uint8_t*)eng->d_block_key[il] + (size_t)dst_page * bk_page_b,
@@ -9427,6 +9476,8 @@ struct Qwen4HybridSnapshot {
     size_t   off_mtp_v         = 0;
     size_t   off_mtp_ks        = 0;
     size_t   off_mtp_vs        = 0;
+    size_t   off_mtp_kbs       = 0;
+    size_t   off_mtp_vbs       = 0;
     size_t   off_mtp_bk        = 0;
     size_t   off_mtp_bks       = 0;
     size_t   off_mtp_ik_tail   = 0;
@@ -9474,19 +9525,26 @@ static size_t compute_snapshot_layout(const Qwen4Engine* eng, Qwen4HybridSnapsho
     size_t o_pp = take(ple_prev_b);
     size_t o_ik = take(ik_tail_b);
 
-    /* Optional bounded MTP-1 snapshot state (<= ~8.8 MB/ckpt for FP8 KV at 8K cap!) */
+    /* Optional bounded MTP-1 snapshot state (<= ~8.8 MB/ckpt for FP8 KV or ~5.0 MB for NVFP4 KV at 8K cap!) */
     uint32_t mtp_cap = 0u;
-    size_t o_mk = 0, o_mv = 0, o_mks = 0, o_mvs = 0, o_mbk = 0, o_mbks = 0, o_mik = 0, o_mr = 0;
+    size_t o_mk = 0, o_mv = 0, o_mks = 0, o_mvs = 0, o_mkbs = 0, o_mvbs = 0, o_mbk = 0, o_mbks = 0, o_mik = 0, o_mr = 0;
     if (qwen4_engine_has_mtp(eng)) {
-        mtp_cap = std::min(eng->opts.max_ctx, eng->opts.kv_fp8 ? 8192u : 4096u);
-        const size_t kv_elem_b = eng->opts.kv_fp8 ? sizeof(uint8_t) : sizeof(__half);
+        const bool kv_nvfp4   = eng->opts.kv_nvfp4;
+        const bool kv_fp8_eff = eng->opts.kv_fp8 && !kv_nvfp4;
+        mtp_cap = std::min(eng->opts.max_ctx, (kv_fp8_eff || kv_nvfp4) ? 8192u : 4096u);
+        const size_t kv_elem_b = kv_fp8_eff ? sizeof(uint8_t) : sizeof(__half);
+        const size_t kv_tok_b  = kv_nvfp4 ? (c.kv_dim() >> 1) : (c.kv_dim() * kv_elem_b);
         const size_t bk_elem_b = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
         const uint32_t m_blks  = (mtp_cap / ratio) + 1u;
-        o_mk   = take((size_t)mtp_cap * c.kv_dim() * kv_elem_b);
-        o_mv   = take((size_t)mtp_cap * c.kv_dim() * kv_elem_b);
-        if (eng->opts.kv_fp8) {
+        o_mk   = take((size_t)mtp_cap * kv_tok_b);
+        o_mv   = take((size_t)mtp_cap * kv_tok_b);
+        if (kv_fp8_eff || kv_nvfp4) {
             o_mks = take((size_t)mtp_cap * c.num_kv_heads * sizeof(float));
             o_mvs = take((size_t)mtp_cap * c.num_kv_heads * sizeof(float));
+        }
+        if (kv_nvfp4) {
+            o_mkbs = take((size_t)mtp_cap * c.num_kv_heads * (c.head_dim >> 4));
+            o_mvbs = take((size_t)mtp_cap * c.num_kv_heads * (c.head_dim >> 4));
         }
         o_mbk = take((size_t)m_blks * c.indexer_head_dim * bk_elem_b);
         if (eng->opts.indexer_fp8) {
@@ -9516,6 +9574,8 @@ static size_t compute_snapshot_layout(const Qwen4Engine* eng, Qwen4HybridSnapsho
         layout->off_mtp_v       = o_mv;
         layout->off_mtp_ks      = o_mks;
         layout->off_mtp_vs      = o_mvs;
+        layout->off_mtp_kbs     = o_mkbs;
+        layout->off_mtp_vbs     = o_mvbs;
         layout->off_mtp_bk      = o_mbk;
         layout->off_mtp_bks     = o_mbks;
         layout->off_mtp_ik_tail = o_mik;
@@ -9627,10 +9687,13 @@ bool qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnap
     if (snap->mtp_kv_cap > 0u && qwen4_engine_has_mtp(eng) && sess < eng->mtp_slot_cap && pos > 0u) {
         const uint32_t mpos = eng->mtp_session_pos[sess];
         if (mpos == pos - 1u && mpos <= snap->mtp_kv_cap) {
-            const size_t kv_elem_b = eng->opts.kv_fp8 ? sizeof(uint8_t) : sizeof(__half);
-            const size_t bk_elem_b = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
+            const bool   kv_nvfp4   = eng->opts.kv_nvfp4;
+            const bool   kv_fp8_eff = eng->opts.kv_fp8 && !kv_nvfp4;
+            const size_t kv_elem_b  = kv_fp8_eff ? sizeof(uint8_t) : sizeof(__half);
+            const size_t kv_tok_b   = kv_nvfp4 ? (c.kv_dim() >> 1) : (c.kv_dim() * kv_elem_b);
+            const size_t bk_elem_b  = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
             if (mpos > 0u) {
-                const size_t kv_copy_b = (size_t)mpos * c.kv_dim() * kv_elem_b;
+                const size_t kv_copy_b = (size_t)mpos * kv_tok_b;
                 CUDA_CHECK(cudaMemcpyAsync(
                     snap->d_buf + snap->off_mtp_k,
                     (const uint8_t*)eng->d_mtp_k_cache + (uint64_t)sess * eng->kv_cache_stride_b,
@@ -9639,7 +9702,7 @@ bool qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnap
                     snap->d_buf + snap->off_mtp_v,
                     (const uint8_t*)eng->d_mtp_v_cache + (uint64_t)sess * eng->kv_cache_stride_b,
                     kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-                if (eng->opts.kv_fp8 && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
+                if ((kv_fp8_eff || kv_nvfp4) && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
                     const size_t kvs_copy_b = (size_t)mpos * c.num_kv_heads * sizeof(float);
                     CUDA_CHECK(cudaMemcpyAsync(
                         snap->d_buf + snap->off_mtp_ks,
@@ -9649,6 +9712,17 @@ bool qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnap
                         snap->d_buf + snap->off_mtp_vs,
                         eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride,
                         kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                }
+                if (kv_nvfp4 && eng->d_mtp_k_bscale && eng->d_mtp_v_bscale) {
+                    const size_t kvbs_copy_b = (size_t)mpos * c.num_kv_heads * (c.head_dim >> 4);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        snap->d_buf + snap->off_mtp_kbs,
+                        eng->d_mtp_k_bscale + (uint64_t)sess * eng->kv_bscale_stride,
+                        kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        snap->d_buf + snap->off_mtp_vbs,
+                        eng->d_mtp_v_bscale + (uint64_t)sess * eng->kv_bscale_stride,
+                        kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
                 }
                 const uint32_t n_mblks = mpos / ratio;
                 if (n_mblks > 0u) {
@@ -9783,11 +9857,14 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
     eng->mtp_session_pos[sess] = 0u;
     if (snap->has_mtp_state && snap->mtp_kv_cap > 0u && qwen4_engine_has_mtp(eng) &&
         sess < eng->mtp_slot_cap && snap->saved_pos == restored_pos && restored_pos > 0u) {
-        const uint32_t mpos = snap->saved_mtp_pos;
-        const size_t kv_elem_b = eng->opts.kv_fp8 ? sizeof(uint8_t) : sizeof(__half);
-        const size_t bk_elem_b = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
+        const uint32_t mpos      = snap->saved_mtp_pos;
+        const bool   kv_nvfp4    = eng->opts.kv_nvfp4;
+        const bool   kv_fp8_eff  = eng->opts.kv_fp8 && !kv_nvfp4;
+        const size_t kv_elem_b   = kv_fp8_eff ? sizeof(uint8_t) : sizeof(__half);
+        const size_t kv_tok_b    = kv_nvfp4 ? (c.kv_dim() >> 1) : (c.kv_dim() * kv_elem_b);
+        const size_t bk_elem_b   = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
         if (mpos > 0u) {
-            const size_t kv_copy_b = (size_t)mpos * c.kv_dim() * kv_elem_b;
+            const size_t kv_copy_b = (size_t)mpos * kv_tok_b;
             CUDA_CHECK(cudaMemcpyAsync(
                 (uint8_t*)eng->d_mtp_k_cache + (uint64_t)sess * eng->kv_cache_stride_b,
                 snap->d_buf + snap->off_mtp_k,
@@ -9796,7 +9873,7 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
                 (uint8_t*)eng->d_mtp_v_cache + (uint64_t)sess * eng->kv_cache_stride_b,
                 snap->d_buf + snap->off_mtp_v,
                 kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-            if (eng->opts.kv_fp8 && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
+            if ((kv_fp8_eff || kv_nvfp4) && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
                 const size_t kvs_copy_b = (size_t)mpos * c.num_kv_heads * sizeof(float);
                 CUDA_CHECK(cudaMemcpyAsync(
                     eng->d_mtp_k_scale + (uint64_t)sess * eng->kv_scale_stride,
@@ -9806,6 +9883,17 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
                     eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride,
                     snap->d_buf + snap->off_mtp_vs,
                     kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+            }
+            if (kv_nvfp4 && eng->d_mtp_k_bscale && eng->d_mtp_v_bscale) {
+                const size_t kvbs_copy_b = (size_t)mpos * c.num_kv_heads * (c.head_dim >> 4);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    eng->d_mtp_k_bscale + (uint64_t)sess * eng->kv_bscale_stride,
+                    snap->d_buf + snap->off_mtp_kbs,
+                    kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                CUDA_CHECK(cudaMemcpyAsync(
+                    eng->d_mtp_v_bscale + (uint64_t)sess * eng->kv_bscale_stride,
+                    snap->d_buf + snap->off_mtp_vbs,
+                    kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
             }
             const uint32_t n_mblks = mpos / ratio;
             if (n_mblks > 0u) {

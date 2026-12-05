@@ -633,6 +633,13 @@ void launch_qsa_idx_select_blocks(
     const float* d_idx_scores, uint32_t n_block_cap, uint32_t k_blocks, uint32_t ratio,
     uint32_t pos_base, uint32_t T, cudaStream_t stream);
 
+bool launch_qsa_idx_score_select_tiled_fp8_tc(
+    int32_t* d_sel_blocks, uint32_t* d_is_sparse,
+    const float* d_iqn, const uint8_t* block_key, const float* block_key_scale,
+    void* d_scratch, uint64_t scratch_bytes,
+    uint32_t T, uint32_t pos0, cudaStream_t stream,
+    const int32_t* page_table = nullptr);
+
 void launch_qsa_group_union_blocks(
     int32_t* d_union_blk, uint8_t* d_union_mask, uint32_t* d_union_cnt,
     const int32_t* d_sel_blocks, const uint32_t* d_is_sparse,
