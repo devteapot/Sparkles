@@ -3893,11 +3893,12 @@ static bool enqueue_mtp_forward_device(
     const Qwen4LayerWeights& lw = eng->mtp.layer;
     if (!run_hc_mix(eng, lw.attn_hc, eng->d_mtp_R, T, !cache_only, false)) return false;
 
+    const int32_t* pt0 = eng->opts.paged_kv ? eng->d_page_tables : nullptr;
     if (!run_qsa_block(eng, lw.qsa, eng->d_mtp_k_cache, eng->d_mtp_v_cache,
                        eng->d_mtp_k_scale, eng->d_mtp_v_scale,
                        eng->d_mtp_ik_cache, eng->d_mtp_block_key, eng->d_mtp_block_key_scale,
                        0u, T, ctrl, cache_only, d_valid_T,
-                       nullptr, nullptr, false, false, nullptr,
+                       nullptr, nullptr, false, false, pt0,
                        eng->d_mtp_k_bscale, eng->d_mtp_v_bscale)) return false;
 
     if (cache_only) return true;
@@ -3959,11 +3960,12 @@ static bool run_mtp_forward(
     const Qwen4LayerWeights& lw = eng->mtp.layer;
     if (!run_hc_mix(eng, lw.attn_hc, eng->d_mtp_R, T, !cache_only, false)) return false;
 
+    const int32_t* pt0 = eng->opts.paged_kv ? eng->d_page_tables : nullptr;
     if (!run_qsa_block(eng, lw.qsa, eng->d_mtp_k_cache, eng->d_mtp_v_cache,
                        eng->d_mtp_k_scale, eng->d_mtp_v_scale,
                        eng->d_mtp_ik_cache, eng->d_mtp_block_key, eng->d_mtp_block_key_scale,
                        mtp_pos0, T, nullptr, cache_only, nullptr,
-                       nullptr, nullptr, false, false, nullptr,
+                       nullptr, nullptr, false, false, pt0,
                        eng->d_mtp_k_bscale, eng->d_mtp_v_bscale)) return false;
 
     if (cache_only) {
@@ -4069,18 +4071,20 @@ static bool run_mtp_forward_session(
     const Qwen4LayerWeights& lw = eng->mtp.layer;
     if (!run_hc_mix(eng, lw.attn_hc, eng->d_mtp_R, T, !cache_only, false)) return false;
 
-    void*  kc  = (uint8_t*)eng->d_mtp_k_cache   + (uint64_t)sess * eng->kv_cache_stride_b;
-    void*  vc  = (uint8_t*)eng->d_mtp_v_cache   + (uint64_t)sess * eng->kv_cache_stride_b;
-    float* ks  = eng->d_mtp_k_scale ? (eng->d_mtp_k_scale + (uint64_t)sess * eng->kv_scale_stride) : nullptr;
-    float* vs  = eng->d_mtp_v_scale ? (eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride) : nullptr;
-    uint8_t* kbs = eng->d_mtp_k_bscale ? (eng->d_mtp_k_bscale + (uint64_t)sess * eng->kv_bscale_stride) : nullptr;
-    uint8_t* vbs = eng->d_mtp_v_bscale ? (eng->d_mtp_v_bscale + (uint64_t)sess * eng->kv_bscale_stride) : nullptr;
+    const bool paged = eng->opts.paged_kv;
+    const int32_t* pt = paged ? (eng->d_page_tables + (uint64_t)sess * eng->max_pages_per_seq) : nullptr;
+    void*  kc  = paged ? eng->d_mtp_k_cache   : ((uint8_t*)eng->d_mtp_k_cache   + (uint64_t)sess * eng->kv_cache_stride_b);
+    void*  vc  = paged ? eng->d_mtp_v_cache   : ((uint8_t*)eng->d_mtp_v_cache   + (uint64_t)sess * eng->kv_cache_stride_b);
+    float* ks  = eng->d_mtp_k_scale ? (paged ? eng->d_mtp_k_scale : (eng->d_mtp_k_scale + (uint64_t)sess * eng->kv_scale_stride)) : nullptr;
+    float* vs  = eng->d_mtp_v_scale ? (paged ? eng->d_mtp_v_scale : (eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride)) : nullptr;
+    uint8_t* kbs = eng->d_mtp_k_bscale ? (paged ? eng->d_mtp_k_bscale : (eng->d_mtp_k_bscale + (uint64_t)sess * eng->kv_bscale_stride)) : nullptr;
+    uint8_t* vbs = eng->d_mtp_v_bscale ? (paged ? eng->d_mtp_v_bscale : (eng->d_mtp_v_bscale + (uint64_t)sess * eng->kv_bscale_stride)) : nullptr;
     float* ik  = eng->d_mtp_ik_cache + (uint64_t)sess * eng->ik_cache_stride;
-    void*  bk  = (uint8_t*)eng->d_mtp_block_key + (uint64_t)sess * eng->bk_stride_b;
-    float* bks = eng->d_mtp_block_key_scale ? (eng->d_mtp_block_key_scale + (uint64_t)sess * eng->bk_scale_stride) : nullptr;
+    void*  bk  = paged ? eng->d_mtp_block_key : ((uint8_t*)eng->d_mtp_block_key + (uint64_t)sess * eng->bk_stride_b);
+    float* bks = eng->d_mtp_block_key_scale ? (paged ? eng->d_mtp_block_key_scale : (eng->d_mtp_block_key_scale + (uint64_t)sess * eng->bk_scale_stride)) : nullptr;
 
     return run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ik, bk, bks, mtp_pos0, T, nullptr, cache_only,
-                         nullptr, nullptr, nullptr, false, false, nullptr, kbs, vbs);
+                         nullptr, nullptr, nullptr, false, false, pt, kbs, vbs);
 }
 
 static __global__ void __launch_bounds__(256) mtp_stash_pending_R_slot0_kernel(
@@ -4247,6 +4251,9 @@ static bool enqueue_batch_mtp_forward_device(
     if (!linear_forward(eng, eng->d_vp,  qsa.v_proj,        eng->d_mixed, B, Hkv * D,       E)) return false;
     if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, B, (Hi + 1u) * Di, E)) return false;
 
+    const int32_t* pts = eng->opts.paged_kv ? eng->d_page_tables : nullptr;
+    const uint32_t pt_stride = eng->opts.paged_kv ? eng->max_pages_per_seq : 0u;
+
     launch_qsa_attn_prep_batch_decode(
         kv_fp8, eng->d_q, eng->d_gate, eng->d_mtp_k_cache, eng->d_mtp_v_cache,
         eng->d_mtp_k_scale, eng->d_mtp_v_scale, eng->d_iqn, eng->d_mtp_ik_cache,
@@ -4254,13 +4261,13 @@ static bool enqueue_batch_mtp_forward_device(
         qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
         H, Hkv, D, Hi, Di, B, bctrl, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask,
         eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream,
-        nullptr, 0u, kv_nvfp4, eng->d_mtp_k_bscale, eng->d_mtp_v_bscale, eng->kv_bscale_stride);
+        pts, pt_stride, kv_nvfp4, eng->d_mtp_k_bscale, eng->d_mtp_v_bscale, eng->kv_bscale_stride);
     CUDA_CHECK(cudaGetLastError());
 
     launch_qsa_block_key_batch_decode(
         idx_fp8, eng->d_mtp_block_key, eng->d_mtp_block_key_scale, eng->d_mtp_ik_cache,
         qsa.idx_k_norm, B, bctrl, ratio, Di, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask,
-        eng->bk_stride_b, eng->bk_scale_stride, eng->ik_cache_stride, eng->stream);
+        eng->bk_stride_b, eng->bk_scale_stride, eng->ik_cache_stride, eng->stream, pts, pt_stride);
     CUDA_CHECK(cudaGetLastError());
 
     if (cache_only) return true;
@@ -4270,7 +4277,7 @@ static bool enqueue_batch_mtp_forward_device(
     launch_qsa_idx_score_batch_decode(
         idx_fp8, eng->d_idx_scores, eng->d_iqn, eng->d_mtp_block_key, eng->d_mtp_block_key_scale,
         bctrl, score_blocks, B, eng->n_block_cap, Hi, Di, ratio, k_blocks,
-        eng->bk_stride_b, eng->bk_scale_stride, eng->stream);
+        eng->bk_stride_b, eng->bk_scale_stride, eng->stream, pts, pt_stride);
     CUDA_CHECK(cudaGetLastError());
 
     launch_qsa_idx_select_expand_batch_decode(
@@ -4278,7 +4285,7 @@ static bool enqueue_batch_mtp_forward_device(
         eng->d_idx_scores, B, eng->n_block_cap, k_blocks, ratio, bctrl, eng->sel_stride, eng->stream);
     CUDA_CHECK(cudaGetLastError());
 
-    const uint32_t splits = (B <= 4u) ? ATTN_DECODE_SPLITS : 8u;
+    const uint32_t splits = (B <= 4u) ? ATTN_DECODE_SPLITS : ((B <= 8u) ? 8u : 4u);
     const float scale = rsqrtf((float)D);
     if (!launch_qsa_attention_batch_decode(
             kv_fp8, eng->d_attn_o, eng->d_attn_part, eng->d_q, eng->d_gate,
@@ -4286,7 +4293,7 @@ static bool enqueue_batch_mtp_forward_device(
             eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
             H, Hkv, D, B, bctrl, eng->sel_stride, splits, scale,
             eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream,
-            nullptr, 0u, kv_nvfp4, eng->d_mtp_k_bscale, eng->d_mtp_v_bscale, eng->kv_bscale_stride)) {
+            pts, pt_stride, kv_nvfp4, eng->d_mtp_k_bscale, eng->d_mtp_v_bscale, eng->kv_bscale_stride)) {
         return false;
     }
 
@@ -5246,20 +5253,42 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         const uint64_t mtp_rows_cap = std::max<uint64_t>({4ull, MB_mtp, tc_mtp_cap});
         eng->mtp_rows_cap = (uint32_t)mtp_rows_cap;
         const uint64_t mtp_saved_cap = std::max<uint64_t>(4ull, 2ull * MB_mtp);
-        if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_k_cache,   MB_mtp_slots * eng->kv_cache_stride_b, true)) return false;
-        if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_v_cache,   MB_mtp_slots * eng->kv_cache_stride_b, true)) return false;
-        if (kv_fp8_eff || kv_nvfp4) {
-            if (!dev_alloc(eng, &eng->d_mtp_k_scale, MB_mtp_slots * eng->kv_scale_stride, true)) return false;
-            if (!dev_alloc(eng, &eng->d_mtp_v_scale, MB_mtp_slots * eng->kv_scale_stride, true)) return false;
-        }
-        if (kv_nvfp4) {
-            if (!dev_alloc(eng, &eng->d_mtp_k_bscale, MB_mtp_slots * eng->kv_bscale_stride, true)) return false;
-            if (!dev_alloc(eng, &eng->d_mtp_v_bscale, MB_mtp_slots * eng->kv_bscale_stride, true)) return false;
-        }
-        if (!dev_alloc(eng, &eng->d_mtp_ik_cache,  MB_mtp_slots * eng->ik_cache_stride, true)) return false;
-        if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_block_key, MB_mtp_slots * eng->bk_stride_b, true)) return false;
-        if (eng->opts.indexer_fp8) {
-            if (!dev_alloc(eng, &eng->d_mtp_block_key_scale, MB_mtp_slots * eng->bk_scale_stride, true)) return false;
+        if (eng->opts.paged_kv) {
+            const uint64_t paged_kv_bytes = kv_nvfp4
+                ? (paged_kv_tokens * (c.kv_dim() >> 1))
+                : (paged_kv_tokens * c.kv_dim() * kv_elem_bytes);
+            if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_k_cache, paged_kv_bytes, true)) return false;
+            if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_v_cache, paged_kv_bytes, true)) return false;
+            if (kv_fp8_eff || kv_nvfp4) {
+                if (!dev_alloc(eng, &eng->d_mtp_k_scale, paged_kv_tokens * c.num_kv_heads, true)) return false;
+                if (!dev_alloc(eng, &eng->d_mtp_v_scale, paged_kv_tokens * c.num_kv_heads, true)) return false;
+            }
+            if (kv_nvfp4) {
+                const uint64_t paged_bs_elems = paged_kv_tokens * c.num_kv_heads * (c.head_dim >> 4);
+                if (!dev_alloc(eng, &eng->d_mtp_k_bscale, paged_bs_elems, true)) return false;
+                if (!dev_alloc(eng, &eng->d_mtp_v_bscale, paged_bs_elems, true)) return false;
+            }
+            if (!dev_alloc(eng, &eng->d_mtp_ik_cache, MB_mtp_slots * eng->ik_cache_stride, true)) return false;
+            if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_block_key, paged_bk_blocks * c.indexer_head_dim * bk_elem_bytes, true)) return false;
+            if (eng->opts.indexer_fp8) {
+                if (!dev_alloc(eng, &eng->d_mtp_block_key_scale, paged_bk_blocks, true)) return false;
+            }
+        } else {
+            if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_k_cache,   MB_mtp_slots * eng->kv_cache_stride_b, true)) return false;
+            if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_v_cache,   MB_mtp_slots * eng->kv_cache_stride_b, true)) return false;
+            if (kv_fp8_eff || kv_nvfp4) {
+                if (!dev_alloc(eng, &eng->d_mtp_k_scale, MB_mtp_slots * eng->kv_scale_stride, true)) return false;
+                if (!dev_alloc(eng, &eng->d_mtp_v_scale, MB_mtp_slots * eng->kv_scale_stride, true)) return false;
+            }
+            if (kv_nvfp4) {
+                if (!dev_alloc(eng, &eng->d_mtp_k_bscale, MB_mtp_slots * eng->kv_bscale_stride, true)) return false;
+                if (!dev_alloc(eng, &eng->d_mtp_v_bscale, MB_mtp_slots * eng->kv_bscale_stride, true)) return false;
+            }
+            if (!dev_alloc(eng, &eng->d_mtp_ik_cache,  MB_mtp_slots * eng->ik_cache_stride, true)) return false;
+            if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_block_key, MB_mtp_slots * eng->bk_stride_b, true)) return false;
+            if (eng->opts.indexer_fp8) {
+                if (!dev_alloc(eng, &eng->d_mtp_block_key_scale, MB_mtp_slots * eng->bk_scale_stride, true)) return false;
+            }
         }
         if (!dev_alloc(eng, &eng->d_mtp_tail_R,    MB_mtp_slots * hc_dim, true)) return false;
         if (!dev_alloc(eng, &eng->d_mtp_saved_R,   mtp_saved_cap * hc_dim, true)) return false;
@@ -9953,6 +9982,48 @@ bool qwen4_engine_copy_kv_page(Qwen4Engine* eng,
                 bks_page_b, cudaMemcpyDeviceToDevice, eng->stream));
         }
     }
+    if (eng->d_mtp_k_cache && eng->d_mtp_v_cache) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            (uint8_t*)eng->d_mtp_k_cache + (size_t)dst_page * kv_page_b,
+            (const uint8_t*)eng->d_mtp_k_cache + (size_t)src_page * kv_page_b,
+            kv_page_b, cudaMemcpyDeviceToDevice, eng->stream));
+        CUDA_CHECK(cudaMemcpyAsync(
+            (uint8_t*)eng->d_mtp_v_cache + (size_t)dst_page * kv_page_b,
+            (const uint8_t*)eng->d_mtp_v_cache + (size_t)src_page * kv_page_b,
+            kv_page_b, cudaMemcpyDeviceToDevice, eng->stream));
+        if ((kv_fp8_eff || kv_nvfp4) && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                (uint8_t*)eng->d_mtp_k_scale + (size_t)dst_page * kvs_page_b,
+                (const uint8_t*)eng->d_mtp_k_scale + (size_t)src_page * kvs_page_b,
+                kvs_page_b, cudaMemcpyDeviceToDevice, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(
+                (uint8_t*)eng->d_mtp_v_scale + (size_t)dst_page * kvs_page_b,
+                (const uint8_t*)eng->d_mtp_v_scale + (size_t)src_page * kvs_page_b,
+                kvs_page_b, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+        if (kv_nvfp4 && eng->d_mtp_k_bscale && eng->d_mtp_v_bscale) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                eng->d_mtp_k_bscale + (size_t)dst_page * kvbs_page_b,
+                eng->d_mtp_k_bscale + (size_t)src_page * kvbs_page_b,
+                kvbs_page_b, cudaMemcpyDeviceToDevice, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(
+                eng->d_mtp_v_bscale + (size_t)dst_page * kvbs_page_b,
+                eng->d_mtp_v_bscale + (size_t)src_page * kvbs_page_b,
+                kvbs_page_b, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+        if (eng->d_mtp_block_key) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                (uint8_t*)eng->d_mtp_block_key + (size_t)dst_page * bk_page_b,
+                (const uint8_t*)eng->d_mtp_block_key + (size_t)src_page * bk_page_b,
+                bk_page_b, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+        if (eng->opts.indexer_fp8 && eng->d_mtp_block_key_scale) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                (uint8_t*)eng->d_mtp_block_key_scale + (size_t)dst_page * bks_page_b,
+                (const uint8_t*)eng->d_mtp_block_key_scale + (size_t)src_page * bks_page_b,
+                bks_page_b, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+    }
     sync_guard.ok = true;
     return true;
 }
@@ -10123,30 +10194,37 @@ static size_t compute_snapshot_layout(const Qwen4Engine* eng, Qwen4HybridSnapsho
     size_t o_pp = take(ple_prev_b);
     size_t o_ik = take(ik_tail_b);
 
-    /* Optional bounded MTP-1 snapshot state (<= ~8.8 MB/ckpt for FP8 KV or ~5.0 MB for NVFP4 KV at 8K cap!) */
+    /* Optional MTP-1 snapshot state:
+     * - Under paged_kv, MTP K/V/scales/block_key live in the shared physical KV pages pinned by
+     *   the checkpoint, so snapshots only need ~34 KB (ik_tail + d_mtp_tail_R) and work up to max_ctx!
+     * - Under non-paged contiguous KV, copy bounded MTP KV up to 4K/8K cap. */
     uint32_t mtp_cap = 0u;
     size_t o_mk = 0, o_mv = 0, o_mks = 0, o_mvs = 0, o_mkbs = 0, o_mvbs = 0, o_mbk = 0, o_mbks = 0, o_mik = 0, o_mr = 0;
     if (qwen4_engine_has_mtp(eng)) {
-        const bool kv_nvfp4   = eng->opts.kv_nvfp4;
-        const bool kv_fp8_eff = eng->opts.kv_fp8 && !kv_nvfp4;
-        mtp_cap = std::min(eng->opts.max_ctx, (kv_fp8_eff || kv_nvfp4) ? 8192u : 4096u);
-        const size_t kv_elem_b = kv_fp8_eff ? sizeof(uint8_t) : sizeof(__half);
-        const size_t kv_tok_b  = kv_nvfp4 ? (c.kv_dim() >> 1) : (c.kv_dim() * kv_elem_b);
-        const size_t bk_elem_b = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
-        const uint32_t m_blks  = (mtp_cap / ratio) + 1u;
-        o_mk   = take((size_t)mtp_cap * kv_tok_b);
-        o_mv   = take((size_t)mtp_cap * kv_tok_b);
-        if (kv_fp8_eff || kv_nvfp4) {
-            o_mks = take((size_t)mtp_cap * c.num_kv_heads * sizeof(float));
-            o_mvs = take((size_t)mtp_cap * c.num_kv_heads * sizeof(float));
-        }
-        if (kv_nvfp4) {
-            o_mkbs = take((size_t)mtp_cap * c.num_kv_heads * (c.head_dim >> 4));
-            o_mvbs = take((size_t)mtp_cap * c.num_kv_heads * (c.head_dim >> 4));
-        }
-        o_mbk = take((size_t)m_blks * c.indexer_head_dim * bk_elem_b);
-        if (eng->opts.indexer_fp8) {
-            o_mbks = take((size_t)m_blks * sizeof(float));
+        if (eng->opts.paged_kv) {
+            mtp_cap = eng->opts.max_ctx;
+        } else {
+            const bool kv_nvfp4   = eng->opts.kv_nvfp4;
+            const bool kv_fp8_eff = eng->opts.kv_fp8 && !kv_nvfp4;
+            mtp_cap = std::min(eng->opts.max_ctx, (kv_fp8_eff || kv_nvfp4) ? 8192u : 4096u);
+            const size_t kv_elem_b = kv_fp8_eff ? sizeof(uint8_t) : sizeof(__half);
+            const size_t kv_tok_b  = kv_nvfp4 ? (c.kv_dim() >> 1) : (c.kv_dim() * kv_elem_b);
+            const size_t bk_elem_b = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
+            const uint32_t m_blks  = (mtp_cap / ratio) + 1u;
+            o_mk   = take((size_t)mtp_cap * kv_tok_b);
+            o_mv   = take((size_t)mtp_cap * kv_tok_b);
+            if (kv_fp8_eff || kv_nvfp4) {
+                o_mks = take((size_t)mtp_cap * c.num_kv_heads * sizeof(float));
+                o_mvs = take((size_t)mtp_cap * c.num_kv_heads * sizeof(float));
+            }
+            if (kv_nvfp4) {
+                o_mkbs = take((size_t)mtp_cap * c.num_kv_heads * (c.head_dim >> 4));
+                o_mvbs = take((size_t)mtp_cap * c.num_kv_heads * (c.head_dim >> 4));
+            }
+            o_mbk = take((size_t)m_blks * c.indexer_head_dim * bk_elem_b);
+            if (eng->opts.indexer_fp8) {
+                o_mbks = take((size_t)m_blks * sizeof(float));
+            }
         }
         o_mik = take((size_t)ratio * c.indexer_head_dim * sizeof(float));
         o_mr  = take((size_t)c.hc_dim() * sizeof(float));
@@ -10294,48 +10372,50 @@ bool qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnap
             const size_t kv_tok_b   = kv_nvfp4 ? (c.kv_dim() >> 1) : (c.kv_dim() * kv_elem_b);
             const size_t bk_elem_b  = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
             if (mpos > 0u) {
-                const size_t kv_copy_b = (size_t)mpos * kv_tok_b;
-                CUDA_CHECK(cudaMemcpyAsync(
-                    snap->d_buf + snap->off_mtp_k,
-                    (const uint8_t*)eng->d_mtp_k_cache + (uint64_t)sess * eng->kv_cache_stride_b,
-                    kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-                CUDA_CHECK(cudaMemcpyAsync(
-                    snap->d_buf + snap->off_mtp_v,
-                    (const uint8_t*)eng->d_mtp_v_cache + (uint64_t)sess * eng->kv_cache_stride_b,
-                    kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-                if ((kv_fp8_eff || kv_nvfp4) && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
-                    const size_t kvs_copy_b = (size_t)mpos * c.num_kv_heads * sizeof(float);
+                if (!eng->opts.paged_kv) {
+                    const size_t kv_copy_b = (size_t)mpos * kv_tok_b;
                     CUDA_CHECK(cudaMemcpyAsync(
-                        snap->d_buf + snap->off_mtp_ks,
-                        eng->d_mtp_k_scale + (uint64_t)sess * eng->kv_scale_stride,
-                        kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                        snap->d_buf + snap->off_mtp_k,
+                        (const uint8_t*)eng->d_mtp_k_cache + (uint64_t)sess * eng->kv_cache_stride_b,
+                        kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
                     CUDA_CHECK(cudaMemcpyAsync(
-                        snap->d_buf + snap->off_mtp_vs,
-                        eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride,
-                        kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-                }
-                if (kv_nvfp4 && eng->d_mtp_k_bscale && eng->d_mtp_v_bscale) {
-                    const size_t kvbs_copy_b = (size_t)mpos * c.num_kv_heads * (c.head_dim >> 4);
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        snap->d_buf + snap->off_mtp_kbs,
-                        eng->d_mtp_k_bscale + (uint64_t)sess * eng->kv_bscale_stride,
-                        kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        snap->d_buf + snap->off_mtp_vbs,
-                        eng->d_mtp_v_bscale + (uint64_t)sess * eng->kv_bscale_stride,
-                        kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-                }
-                const uint32_t n_mblks = mpos / ratio;
-                if (n_mblks > 0u) {
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        snap->d_buf + snap->off_mtp_bk,
-                        (const uint8_t*)eng->d_mtp_block_key + (uint64_t)sess * eng->bk_stride_b,
-                        (size_t)n_mblks * Di * bk_elem_b, cudaMemcpyDeviceToDevice, eng->stream));
-                    if (eng->opts.indexer_fp8 && eng->d_mtp_block_key_scale) {
+                        snap->d_buf + snap->off_mtp_v,
+                        (const uint8_t*)eng->d_mtp_v_cache + (uint64_t)sess * eng->kv_cache_stride_b,
+                        kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                    if ((kv_fp8_eff || kv_nvfp4) && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
+                        const size_t kvs_copy_b = (size_t)mpos * c.num_kv_heads * sizeof(float);
                         CUDA_CHECK(cudaMemcpyAsync(
-                            snap->d_buf + snap->off_mtp_bks,
-                            eng->d_mtp_block_key_scale + (uint64_t)sess * eng->bk_scale_stride,
-                            (size_t)n_mblks * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                            snap->d_buf + snap->off_mtp_ks,
+                            eng->d_mtp_k_scale + (uint64_t)sess * eng->kv_scale_stride,
+                            kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            snap->d_buf + snap->off_mtp_vs,
+                            eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride,
+                            kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                    }
+                    if (kv_nvfp4 && eng->d_mtp_k_bscale && eng->d_mtp_v_bscale) {
+                        const size_t kvbs_copy_b = (size_t)mpos * c.num_kv_heads * (c.head_dim >> 4);
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            snap->d_buf + snap->off_mtp_kbs,
+                            eng->d_mtp_k_bscale + (uint64_t)sess * eng->kv_bscale_stride,
+                            kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            snap->d_buf + snap->off_mtp_vbs,
+                            eng->d_mtp_v_bscale + (uint64_t)sess * eng->kv_bscale_stride,
+                            kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                    }
+                    const uint32_t n_mblks = mpos / ratio;
+                    if (n_mblks > 0u) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            snap->d_buf + snap->off_mtp_bk,
+                            (const uint8_t*)eng->d_mtp_block_key + (uint64_t)sess * eng->bk_stride_b,
+                            (size_t)n_mblks * Di * bk_elem_b, cudaMemcpyDeviceToDevice, eng->stream));
+                        if (eng->opts.indexer_fp8 && eng->d_mtp_block_key_scale) {
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                snap->d_buf + snap->off_mtp_bks,
+                                eng->d_mtp_block_key_scale + (uint64_t)sess * eng->bk_scale_stride,
+                                (size_t)n_mblks * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                        }
                     }
                 }
                 const uint32_t mrem = mpos % ratio;
@@ -10470,48 +10550,50 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
         const size_t kv_tok_b    = kv_nvfp4 ? (c.kv_dim() >> 1) : (c.kv_dim() * kv_elem_b);
         const size_t bk_elem_b   = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
         if (mpos > 0u) {
-            const size_t kv_copy_b = (size_t)mpos * kv_tok_b;
-            CUDA_CHECK(cudaMemcpyAsync(
-                (uint8_t*)eng->d_mtp_k_cache + (uint64_t)sess * eng->kv_cache_stride_b,
-                snap->d_buf + snap->off_mtp_k,
-                kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-            CUDA_CHECK(cudaMemcpyAsync(
-                (uint8_t*)eng->d_mtp_v_cache + (uint64_t)sess * eng->kv_cache_stride_b,
-                snap->d_buf + snap->off_mtp_v,
-                kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-            if ((kv_fp8_eff || kv_nvfp4) && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
-                const size_t kvs_copy_b = (size_t)mpos * c.num_kv_heads * sizeof(float);
+            if (!eng->opts.paged_kv) {
+                const size_t kv_copy_b = (size_t)mpos * kv_tok_b;
                 CUDA_CHECK(cudaMemcpyAsync(
-                    eng->d_mtp_k_scale + (uint64_t)sess * eng->kv_scale_stride,
-                    snap->d_buf + snap->off_mtp_ks,
-                    kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                    (uint8_t*)eng->d_mtp_k_cache + (uint64_t)sess * eng->kv_cache_stride_b,
+                    snap->d_buf + snap->off_mtp_k,
+                    kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
                 CUDA_CHECK(cudaMemcpyAsync(
-                    eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride,
-                    snap->d_buf + snap->off_mtp_vs,
-                    kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-            }
-            if (kv_nvfp4 && eng->d_mtp_k_bscale && eng->d_mtp_v_bscale) {
-                const size_t kvbs_copy_b = (size_t)mpos * c.num_kv_heads * (c.head_dim >> 4);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    eng->d_mtp_k_bscale + (uint64_t)sess * eng->kv_bscale_stride,
-                    snap->d_buf + snap->off_mtp_kbs,
-                    kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-                CUDA_CHECK(cudaMemcpyAsync(
-                    eng->d_mtp_v_bscale + (uint64_t)sess * eng->kv_bscale_stride,
-                    snap->d_buf + snap->off_mtp_vbs,
-                    kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
-            }
-            const uint32_t n_mblks = mpos / ratio;
-            if (n_mblks > 0u) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    (uint8_t*)eng->d_mtp_block_key + (uint64_t)sess * eng->bk_stride_b,
-                    snap->d_buf + snap->off_mtp_bk,
-                    (size_t)n_mblks * Di * bk_elem_b, cudaMemcpyDeviceToDevice, eng->stream));
-                if (eng->opts.indexer_fp8 && eng->d_mtp_block_key_scale) {
+                    (uint8_t*)eng->d_mtp_v_cache + (uint64_t)sess * eng->kv_cache_stride_b,
+                    snap->d_buf + snap->off_mtp_v,
+                    kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                if ((kv_fp8_eff || kv_nvfp4) && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
+                    const size_t kvs_copy_b = (size_t)mpos * c.num_kv_heads * sizeof(float);
                     CUDA_CHECK(cudaMemcpyAsync(
-                        eng->d_mtp_block_key_scale + (uint64_t)sess * eng->bk_scale_stride,
-                        snap->d_buf + snap->off_mtp_bks,
-                        (size_t)n_mblks * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                        eng->d_mtp_k_scale + (uint64_t)sess * eng->kv_scale_stride,
+                        snap->d_buf + snap->off_mtp_ks,
+                        kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride,
+                        snap->d_buf + snap->off_mtp_vs,
+                        kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                }
+                if (kv_nvfp4 && eng->d_mtp_k_bscale && eng->d_mtp_v_bscale) {
+                    const size_t kvbs_copy_b = (size_t)mpos * c.num_kv_heads * (c.head_dim >> 4);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        eng->d_mtp_k_bscale + (uint64_t)sess * eng->kv_bscale_stride,
+                        snap->d_buf + snap->off_mtp_kbs,
+                        kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        eng->d_mtp_v_bscale + (uint64_t)sess * eng->kv_bscale_stride,
+                        snap->d_buf + snap->off_mtp_vbs,
+                        kvbs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                }
+                const uint32_t n_mblks = mpos / ratio;
+                if (n_mblks > 0u) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        (uint8_t*)eng->d_mtp_block_key + (uint64_t)sess * eng->bk_stride_b,
+                        snap->d_buf + snap->off_mtp_bk,
+                        (size_t)n_mblks * Di * bk_elem_b, cudaMemcpyDeviceToDevice, eng->stream));
+                    if (eng->opts.indexer_fp8 && eng->d_mtp_block_key_scale) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            eng->d_mtp_block_key_scale + (uint64_t)sess * eng->bk_scale_stride,
+                            snap->d_buf + snap->off_mtp_bks,
+                            (size_t)n_mblks * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                    }
                 }
             }
             const uint32_t mrem = snap->saved_mtp_ik_rem;
