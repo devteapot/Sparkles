@@ -11,8 +11,65 @@
 #include <cuda_fp4.h>
 #include <float.h>
 #include <algorithm>
+#include <utility>
 
 namespace qwen4 {
+
+/* ============================================================================
+ * 0. Seppia-Style Fenced PDL (Programmatic Dependent Launch, sm_90+ / sm_121a)
+ * - NEVER use .nc on PDL-dependent activation/state loads!
+ * - pdl_wait_fenced(zero_opaque) prevents ptxas from sinking weight LDGs past wait.
+ * ============================================================================ */
+
+__device__ __forceinline__ void pdl_launch_dependents() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pdl_wait_fenced(uint32_t zero_opaque) {
+#if __CUDA_ARCH__ >= 900
+#pragma unroll 1
+    for (uint32_t i = 0u; i <= zero_opaque; ++i) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
+#else
+    (void)zero_opaque;
+#endif
+}
+
+__device__ __forceinline__ float4 pdl_load_dep_f4(const void* ptr) {
+    float4 v;
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr)
+                 : "memory");
+    return v;
+}
+
+__device__ __forceinline__ float pdl_load_dep_f32(const float* ptr) {
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+template <class... Params, class... Args>
+inline cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, size_t smem_bytes,
+                              cudaStream_t stream, bool enable_pdl, Args&&... args) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem_bytes;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1]{};
+    if (enable_pdl) {
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+    }
+    return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll

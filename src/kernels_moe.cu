@@ -323,7 +323,8 @@ static __global__ void __launch_bounds__(128) moe_router_bf16_topk_fused_kernel(
     uint32_t* __restrict__ done_ctas,
     const __nv_bfloat16* __restrict__ w_data,
     const float* __restrict__ x,
-    uint32_t T, uint32_t NE, uint32_t NS, uint32_t K)
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t K,
+    uint32_t zero_opaque = 0u)
 {
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -337,15 +338,32 @@ static __global__ void __launch_bounds__(128) moe_router_bf16_topk_fused_kernel(
         #pragma unroll
         for (int t = 0; t < ROWS; ++t) acc[t] = 0.0f;
 
-        for (uint32_t k = tid * 16u; k < K; k += 128u * 16u) {
-            uint4 w0, w1;
-            ld_stream_256b_u8(row + k, w0, w1);
-            #pragma unroll
-            for (int t = 0; t < ROWS; ++t) {
-                if (t < (int)T) {
-                    const float* xt = x + (uint64_t)t * K + k;
-                    acc[t] += bf16_oct_dot(w0, *(const float4*)(xt + 0u), *(const float4*)(xt + 4u));
-                    acc[t] += bf16_oct_dot(w1, *(const float4*)(xt + 8u), *(const float4*)(xt + 12u));
+        if constexpr (ROWS == 1) {
+            const uint32_t k0 = tid * 16u;
+            uint4 w0_0 = make_uint4(0u, 0u, 0u, 0u), w1_0 = make_uint4(0u, 0u, 0u, 0u);
+            if (k0 < K) ld_stream_256b_u8(row + k0, w0_0, w1_0);
+            pdl_wait_fenced(zero_opaque);
+            if (k0 < K) {
+                acc[0] += bf16_oct_dot(w0_0, pdl_load_dep_f4(x + k0),      pdl_load_dep_f4(x + k0 + 4u));
+                acc[0] += bf16_oct_dot(w1_0, pdl_load_dep_f4(x + k0 + 8u), pdl_load_dep_f4(x + k0 + 12u));
+            }
+            for (uint32_t k = k0 + 128u * 16u; k < K; k += 128u * 16u) {
+                uint4 w0, w1;
+                ld_stream_256b_u8(row + k, w0, w1);
+                acc[0] += bf16_oct_dot(w0, pdl_load_dep_f4(x + k),      pdl_load_dep_f4(x + k + 4u));
+                acc[0] += bf16_oct_dot(w1, pdl_load_dep_f4(x + k + 8u), pdl_load_dep_f4(x + k + 12u));
+            }
+        } else {
+            for (uint32_t k = tid * 16u; k < K; k += 128u * 16u) {
+                uint4 w0, w1;
+                ld_stream_256b_u8(row + k, w0, w1);
+                #pragma unroll
+                for (int t = 0; t < ROWS; ++t) {
+                    if (t < (int)T) {
+                        const float* xt = x + (uint64_t)t * K + k;
+                        acc[t] += bf16_oct_dot(w0, *(const float4*)(xt + 0u), *(const float4*)(xt + 4u));
+                        acc[t] += bf16_oct_dot(w1, *(const float4*)(xt + 8u), *(const float4*)(xt + 12u));
+                    }
                 }
             }
         }
@@ -4006,8 +4024,8 @@ void launch_moe_router_bf16_topk_fused(
 {
     const uint32_t grid = NE;
     if (T == 1u) {
-        moe_router_bf16_topk_fused_kernel<1><<<grid, 128, 0, stream>>>(
-            d_selected, d_weights, d_router, d_done, router_w, d_mixed, 1u, NE, NS, E);
+        pdl_launch(moe_router_bf16_topk_fused_kernel<1>, dim3(grid), dim3(128), 0, stream, true,
+                   d_selected, d_weights, d_router, d_done, router_w, d_mixed, 1u, NE, NS, E, 0u);
     } else if (T <= 2u) {
         moe_router_bf16_topk_fused_kernel<2><<<grid, 128, 0, stream>>>(
             d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E);
