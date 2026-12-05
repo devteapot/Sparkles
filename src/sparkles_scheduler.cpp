@@ -775,9 +775,17 @@ struct SparklesScheduler::Impl {
 
         auto evict_cb = [&]() -> bool { return evict_for_kv_page((int32_t)sl.slot_id); };
 
-        /* Copy-on-write partial tail page if shared with a cached checkpoint before writing into it! */
-        if ((sl.pos % page_tokens) != 0u && !sl.pages.empty()) {
-            const uint32_t tail_idx = sl.pos / page_tokens;
+        /* Copy-on-write partial tail page if shared with a cached checkpoint before writing into it!
+         * With paged MTP-1 KV, MTP position (sl.pos - 1) sits in page (sl.pos - 1) / page_tokens, so
+         * even when sl.pos is page-aligned (sl.pos % page_tokens == 0), MTP has not yet written slot
+         * (page_tokens - 1) of that last shared page — CoW it before writing MTP[sl.pos - 1]! */
+        const bool need_cow_tail =
+            !sl.pages.empty() &&
+            (((sl.pos % page_tokens) != 0u) || (caps.has_mtp && sl.pos > 0u));
+        if (need_cow_tail) {
+            const uint32_t tail_idx = ((sl.pos % page_tokens) != 0u)
+                ? (sl.pos / page_tokens)
+                : ((sl.pos - 1u) / page_tokens);
             if (tail_idx < sl.pages.size() && page_pool.refs(sl.pages[tail_idx]) > 1u) {
                 const int32_t old_p = sl.pages[tail_idx];
                 /* Evict until either a free page exists OR old_p becomes exclusively owned (refs == 1) */

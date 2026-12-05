@@ -3702,6 +3702,242 @@ static void test_stochastic_graph_precapture_warmup() {
            warmup_ms, mtp_warmup_ms);
 }
 
+/* ============================================================================
+ * Test 19: Paged MTP-1 KV Cache, Page-Aligned CoW & B=9..16 Batched MTP-1 Parity
+ *   - 19A: Paged MTP-1 KV scales with kv_pool_pages (not max_batch*max_ctx) &
+ *          zero-copy Qwen4HybridSnapshot (no MTP KV memcpy!)
+ *   - 19B: Page-aligned (pos=64, pos%16==0) shared checkpoint CoW isolation across
+ *          diverging branches under BOTH --kv-fp8 and --kv-nvfp4
+ *   - 19C: B=16 Batched MTP-1 (batch_mtp_cap==16, 0 lazy captures, greedy bit-exact
+ *          + mixed T=0/T=0.6 seeded deterministic parity, 0 page leaks)
+ * ============================================================================ */
+static void test_paged_mtp_kv_cow_and_b16_parity() {
+    printf("[Test 19] Paged MTP-1 KV Cache, Page-Aligned CoW (FP8+NVFP4) & B=16 Batched MTP-1 Parity...\n");
+
+    const uint32_t V = 64u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    /* 19A: Paged MTP-1 KV allocation & zero-copy snapshot savings */
+    {
+        Qwen4RuntimeOptions o_unpg{};
+        o_unpg.max_ctx        = 4096u;
+        o_unpg.max_batch      = 8u;
+        o_unpg.prefill_chunk  = 256u;
+        o_unpg.kv_nvfp4       = true;
+        o_unpg.indexer_fp8    = true;
+        o_unpg.paged_kv       = false;
+        o_unpg.mtp_depth      = 1u;
+        o_unpg.use_cuda_graph = false;
+
+        Qwen4RuntimeOptions o_pg = o_unpg;
+        o_pg.paged_kv      = true;
+        o_pg.kv_pool_pages = 64u; /* 1024 tokens total vs 8*4096 = 32768 contiguous */
+
+        Qwen4Engine* e_unpg = sm.create_engine(o_unpg);
+        Qwen4Engine* e_pg   = sm.create_engine(o_pg);
+        assert(e_unpg != nullptr && e_pg != nullptr);
+        const double gb_unpg = qwen4_engine_gpu_allocated_gb(e_unpg);
+        const double gb_pg   = qwen4_engine_gpu_allocated_gb(e_pg);
+        const size_t sn_unpg = qwen4_engine_snapshot_bytes(e_unpg);
+        const size_t sn_pg   = qwen4_engine_snapshot_bytes(e_pg);
+        assert(gb_pg < gb_unpg);
+        assert(sn_pg < sn_unpg);
+        qwen4_engine_free(e_pg);
+        qwen4_engine_free(e_unpg);
+    }
+
+    /* 19B: Page-aligned (pos=64) shared checkpoint CoW isolation under BOTH FP8 and NVFP4 KV */
+    std::mt19937 rng(191919u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+    std::vector<int32_t> shared_pfx(64u);
+    for (auto& x : shared_pfx) x = tdist(rng);
+
+    std::vector<int32_t> br_a = shared_pfx;
+    std::vector<int32_t> br_b = shared_pfx;
+    std::vector<int32_t> br_c = shared_pfx;
+    for (int k = 0; k < 20; ++k) {
+        br_a.push_back((int32_t)((k * 3 + 1) % (int)(V - 4u)));
+        br_b.push_back((int32_t)((k * 5 + 7) % (int)(V - 4u)));
+        br_c.push_back((int32_t)((k * 7 + 11) % (int)(V - 4u)));
+    }
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool use_nvfp4 = (mode == 1);
+        Qwen4RuntimeOptions o_ref{};
+        o_ref.max_ctx        = 512u;
+        o_ref.max_batch      = 1u;
+        o_ref.prefill_chunk  = 256u;
+        o_ref.kv_fp8         = !use_nvfp4;
+        o_ref.kv_nvfp4       = use_nvfp4;
+        o_ref.indexer_fp8    = true;
+        o_ref.paged_kv       = false;
+        o_ref.mtp_depth      = 0u;
+        o_ref.use_cuda_graph = false;
+        Qwen4Engine* e_ref = sm.create_engine(o_ref);
+        assert(e_ref != nullptr);
+
+        std::vector<int32_t> ref_a, ref_b, ref_c;
+        assert(qwen4_engine_generate(e_ref, br_a, 14u, ref_a));
+        assert(qwen4_engine_generate(e_ref, br_b, 14u, ref_b));
+        assert(qwen4_engine_generate(e_ref, br_c, 14u, ref_c));
+
+        Qwen4RuntimeOptions o_srv{};
+        o_srv.max_ctx        = 512u;
+        o_srv.max_batch      = 4u;
+        o_srv.prefill_chunk  = 256u;
+        o_srv.kv_fp8         = !use_nvfp4;
+        o_srv.kv_nvfp4       = use_nvfp4;
+        o_srv.indexer_fp8    = true;
+        o_srv.paged_kv       = true;
+        o_srv.kv_pool_pages  = 128u;
+        o_srv.mtp_depth      = 1u;
+        o_srv.use_cuda_graph = true;
+        Qwen4Engine* e_srv = sm.create_engine(o_srv);
+        assert(e_srv != nullptr);
+
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 256u;
+        scfg.mixed_prefill_quantum  = 128u;
+        scfg.max_prefix_checkpoints = 8u;
+        SparklesScheduler sched(make_qwen4_backend_view(e_srv), scfg);
+
+        /* Warm exact page-aligned pos=64 checkpoint (turn_checkpoint at 64!) */
+        {
+            RequestSpec rw{};
+            rw.prompt_tokens    = br_a;
+            rw.turn_checkpoints = {64u};
+            rw.max_tokens       = 14u;
+            rw.ignore_eos       = true;
+            auto hw = sched.submit(rw);
+            while (sched.has_pending_work()) sched.step_once();
+            assert(collect_tokens(hw) == ref_a);
+        }
+
+        /* Now launch br_b + br_c concurrently from the SAME page-aligned pos=64 checkpoint! */
+        const uint64_t hits0 = sched.stats().prefix_cache_hits;
+        const uint64_t mtp0  = sched.stats().spec_batch_mtp_steps;
+        RequestSpec rb{}; rb.prompt_tokens = br_b; rb.max_tokens = 14u; rb.ignore_eos = true;
+        RequestSpec rc{}; rc.prompt_tokens = br_c; rc.max_tokens = 14u; rc.ignore_eos = true;
+        auto hb = sched.submit(rb);
+        auto hc = sched.submit(rc);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t cb = 0u, cc = 0u;
+        std::vector<int32_t> got_b = collect_tokens(hb, &cb);
+        std::vector<int32_t> got_c = collect_tokens(hc, &cc);
+        assert(cb == 64u && cc == 64u);
+        assert(got_b == ref_b && got_c == ref_c);
+        assert(sched.stats().prefix_cache_hits >= hits0 + 2u);
+        assert(sched.stats().spec_batch_mtp_steps > mtp0);
+
+        /* Verify checkpoint at pos=64 was NOT corrupted by br_b/br_c writes: run solo br_a again! */
+        RequestSpec ra2{}; ra2.prompt_tokens = br_a; ra2.max_tokens = 14u; ra2.ignore_eos = true;
+        auto ha2 = sched.submit(ra2);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(ha2) == ref_a);
+
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+        qwen4_engine_free(e_srv);
+        qwen4_engine_free(e_ref);
+    }
+
+    /* 19C: B=16 Batched MTP-1 (batch_mtp_cap==16, 0 lazy captures, greedy + mixed T=0/T=0.6 exact) */
+    {
+        std::vector<std::vector<int32_t>> p16(16);
+        for (int i = 0; i < 16; ++i) {
+            p16[i].resize(36u + (uint32_t)(i % 5) * 7u);
+            for (auto& x : p16[i]) x = tdist(rng);
+        }
+
+        Qwen4RuntimeOptions o_ref{};
+        o_ref.max_ctx        = 512u;
+        o_ref.max_batch      = 1u;
+        o_ref.prefill_chunk  = 256u;
+        o_ref.kv_nvfp4       = true;
+        o_ref.indexer_fp8    = true;
+        o_ref.gdn_state_bf16 = true;
+        o_ref.paged_kv       = false;
+        o_ref.mtp_depth      = 0u;
+        o_ref.use_cuda_graph = false;
+        Qwen4Engine* e_ref = sm.create_engine(o_ref);
+        assert(e_ref != nullptr);
+
+        std::vector<std::vector<int32_t>> greedy_refs(16);
+        for (int i = 0; i < 16; i += 2) {
+            assert(qwen4_engine_generate(e_ref, p16[i], 14u, greedy_refs[i]));
+        }
+
+        Qwen4RuntimeOptions o_b16{};
+        o_b16.max_ctx        = 512u;
+        o_b16.max_batch      = 16u;
+        o_b16.prefill_chunk  = 1024u;
+        o_b16.kv_nvfp4       = true;
+        o_b16.indexer_fp8    = true;
+        o_b16.gdn_state_bf16 = true;
+        o_b16.paged_kv       = true;
+        o_b16.kv_pool_pages  = 256u;
+        o_b16.mtp_depth      = 1u;
+        o_b16.use_cuda_graph = true;
+        Qwen4Engine* e_b16 = sm.create_engine(o_b16);
+        assert(e_b16 != nullptr);
+        assert(qwen4_engine_batch_mtp_cap(e_b16) == 16u);
+
+        double wms = -1.0;
+        assert(qwen4_engine_warmup_serving_graphs(e_b16, &wms));
+        assert(qwen4_engine_lazy_graph_captures(e_b16) == 0ull);
+
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 1024u;
+        scfg.mixed_prefill_quantum  = 256u;
+        scfg.max_prefix_checkpoints = 0u;
+        SparklesScheduler sched(make_qwen4_backend_view(e_b16), scfg);
+
+        auto run_c16_mixed = [&](std::vector<std::vector<int32_t>>& outs, uint64_t& mtp_steps) {
+            const uint64_t m0 = sched.stats().spec_batch_mtp_steps;
+            std::vector<std::shared_ptr<RequestHandle>> hs(16);
+            for (int i = 0; i < 16; ++i) {
+                RequestSpec r{};
+                r.prompt_tokens = p16[i];
+                r.max_tokens    = (i < 12) ? 14u : 8u; /* drains B=16 -> B=12 -> B=1 */
+                r.ignore_eos    = true;
+                if ((i & 1) == 1) {
+                    r.sampling.temperature = 0.6f;
+                    r.sampling.top_p       = 0.95f;
+                    r.sampling.seed        = 19000ull + (uint64_t)i;
+                }
+                hs[i] = sched.submit(std::move(r));
+            }
+            while (sched.has_pending_work()) sched.step_once();
+            outs.resize(16);
+            for (int i = 0; i < 16; ++i) outs[i] = collect_tokens(hs[i]);
+            mtp_steps = sched.stats().spec_batch_mtp_steps - m0;
+            sched.clear_caches();
+            assert(sched.stats().kv_pages_used == 0u);
+        };
+
+        std::vector<std::vector<int32_t>> run1, run2;
+        uint64_t m1 = 0u, m2 = 0u;
+        run_c16_mixed(run1, m1);
+        run_c16_mixed(run2, m2);
+        assert(m1 > 0u && m2 > 0u);
+        assert(qwen4_engine_lazy_graph_captures(e_b16) == 0ull);
+        for (int i = 0; i < 16; ++i) {
+            assert(run1[i] == run2[i]);
+            if ((i & 1) == 0) {
+                std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)run1[i].size());
+                assert(run1[i] == exp);
+            }
+        }
+        qwen4_engine_free(e_b16);
+        qwen4_engine_free(e_ref);
+    }
+
+    printf("  PASS (19A paged MTP VRAM+snap OK, 19B pos=64 CoW FP8+NVFP4 exact, 19C B=16 mixed T=0/T=0.6 exact + 0 lazy caps!)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -3726,6 +3962,7 @@ int main(int argc, char** argv) {
     test_srpt_prefill_scheduling_and_anti_starvation();
     test_speculative_tier_transitions();
     test_stochastic_graph_precapture_warmup();
+    test_paged_mtp_kv_cow_and_b16_parity();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

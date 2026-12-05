@@ -177,7 +177,7 @@ static __global__ void qsa_attn_prep_kernel(
     uint8_t* __restrict__ k_bscale = nullptr,
     uint8_t* __restrict__ v_bscale = nullptr)
 {
-    const uint32_t slot = blockIdx.x;
+    const uint32_t slot = qout ? blockIdx.x : ((blockIdx.x < Hkv) ? (H + blockIdx.x) : (H + Hkv + Hi));
     const uint32_t t    = blockIdx.y;
     if (d_valid_T && t >= d_valid_T[0]) return;
     const uint32_t pos  = (ctrl ? ctrl->pos : pos0) + t;
@@ -4775,7 +4775,7 @@ static __global__ void qsa_attn_prep_batch_decode_kernel(
     uint8_t* __restrict__ k_bscale_all = nullptr, uint8_t* __restrict__ v_bscale_all = nullptr,
     uint64_t kv_bscale_stride = 0ull)
 {
-    const uint32_t slot = blockIdx.x;
+    const uint32_t slot = qout ? blockIdx.x : ((blockIdx.x < Hkv) ? (H + blockIdx.x) : (H + Hkv + Hi));
     const uint32_t b    = blockIdx.y;
     const uint32_t sess = bctrl->slot_ids[b];
     const uint32_t pos  = bctrl->pos[b];
@@ -5517,19 +5517,20 @@ void launch_qsa_attn_prep(
     const int32_t* page_table,
     bool kv_nvfp4, uint8_t* k_bscale, uint8_t* v_bscale)
 {
+    const uint32_t grid_x = d_q ? (H + Hkv + Hi + 1u) : (Hkv + 1u);
     if (kv_nvfp4) {
-        qsa_attn_prep_kernel<2><<<dim3(H + Hkv + Hi + 1u, T), 32, 0, stream>>>(
+        qsa_attn_prep_kernel<2><<<dim3(grid_x, T), 32, 0, stream>>>(
             d_q, d_gate, k_cache, v_cache, k_scale, v_scale, d_iqn, ik_cache,
             d_qg, d_kp, d_vp, d_iqk, q_norm, k_norm, idx_q_norm,
             H, Hkv, D, Hi, Di, pos0, ctrl, eps, rp, ik_ring_mask, d_valid_T, page_table,
             k_bscale, v_bscale);
     } else if (kv_fp8) {
-        qsa_attn_prep_kernel<1><<<dim3(H + Hkv + Hi + 1u, T), 32, 0, stream>>>(
+        qsa_attn_prep_kernel<1><<<dim3(grid_x, T), 32, 0, stream>>>(
             d_q, d_gate, k_cache, v_cache, k_scale, v_scale, d_iqn, ik_cache,
             d_qg, d_kp, d_vp, d_iqk, q_norm, k_norm, idx_q_norm,
             H, Hkv, D, Hi, Di, pos0, ctrl, eps, rp, ik_ring_mask, d_valid_T, page_table);
     } else {
-        qsa_attn_prep_kernel<0><<<dim3(H + Hkv + Hi + 1u, T), 32, 0, stream>>>(
+        qsa_attn_prep_kernel<0><<<dim3(grid_x, T), 32, 0, stream>>>(
             d_q, d_gate, k_cache, v_cache, nullptr, nullptr, d_iqn, ik_cache,
             d_qg, d_kp, d_vp, d_iqk, q_norm, k_norm, idx_q_norm,
             H, Hkv, D, Hi, Di, pos0, ctrl, eps, rp, ik_ring_mask, d_valid_T, page_table);
@@ -5885,20 +5886,21 @@ void launch_qsa_attn_prep_batch_decode(
     cudaStream_t stream, const int32_t* page_tables, uint32_t page_table_stride,
     bool kv_nvfp4, uint8_t* k_bscale, uint8_t* v_bscale, uint64_t kv_bscale_stride)
 {
+    const uint32_t grid_x = d_q ? (H + Hkv + Hi + 1u) : (Hkv + 1u);
     if (kv_nvfp4) {
-        qsa_attn_prep_batch_decode_kernel<2><<<dim3(H + Hkv + Hi + 1u, B), 32, 0, stream>>>(
+        qsa_attn_prep_batch_decode_kernel<2><<<dim3(grid_x, B), 32, 0, stream>>>(
             d_q, d_gate, k_cache, v_cache, k_scale, v_scale, d_iqn, ik_cache,
             d_qg, d_kp, d_vp, d_iqk, q_norm, k_norm, idx_q_norm,
             H, Hkv, D, Hi, Di, bctrl, eps, rp, ik_ring_mask, kv_stride_b, kv_scale_stride, ik_stride,
             page_tables, page_table_stride, k_bscale, v_bscale, kv_bscale_stride);
     } else if (kv_fp8) {
-        qsa_attn_prep_batch_decode_kernel<1><<<dim3(H + Hkv + Hi + 1u, B), 32, 0, stream>>>(
+        qsa_attn_prep_batch_decode_kernel<1><<<dim3(grid_x, B), 32, 0, stream>>>(
             d_q, d_gate, k_cache, v_cache, k_scale, v_scale, d_iqn, ik_cache,
             d_qg, d_kp, d_vp, d_iqk, q_norm, k_norm, idx_q_norm,
             H, Hkv, D, Hi, Di, bctrl, eps, rp, ik_ring_mask, kv_stride_b, kv_scale_stride, ik_stride,
             page_tables, page_table_stride);
     } else {
-        qsa_attn_prep_batch_decode_kernel<0><<<dim3(H + Hkv + Hi + 1u, B), 32, 0, stream>>>(
+        qsa_attn_prep_batch_decode_kernel<0><<<dim3(grid_x, B), 32, 0, stream>>>(
             d_q, d_gate, k_cache, v_cache, nullptr, nullptr, d_iqn, ik_cache,
             d_qg, d_kp, d_vp, d_iqk, q_norm, k_norm, idx_q_norm,
             H, Hkv, D, Hi, Di, bctrl, eps, rp, ik_ring_mask, kv_stride_b, kv_scale_stride, ik_stride,
