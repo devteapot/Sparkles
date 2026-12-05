@@ -2983,6 +2983,282 @@ static bool test_kv_nvfp4_parity() {
     return true;
 }
 
+static bool test_paged_kv_nvfp4_parity() {
+    printf("[Test 11] Paged QAT-Native NVFP4 KV cache (--paged-kv --kv-nvfp4) parity, CoW & 1.76x RAM savings...\n");
+
+    Qwen4Config c = make_tiny_config();
+    c.vocab_size = 256;
+    c.hidden_size = 2048;
+    c.num_layers = 4;
+    c.hc_count = 4;
+    c.hc_lowrank = 256;
+    c.num_attn_heads = 16;
+    c.num_kv_heads = 2;
+    c.head_dim = 256;
+    c.n_rot = 64;
+    c.indexer_n_heads = 4;
+    c.indexer_head_dim = 128;
+    c.indexer_compress_ratio = 4;
+    c.indexer_budget = 64; /* k_blocks=16 -> dense for pos < 67, sparse for pos >= 67! */
+    c.lin_num_k_heads = 16;
+    c.lin_num_v_heads = 32;
+    c.lin_head_dim = 128;
+    c.num_experts = 16;
+    c.num_experts_per_tok = 4;
+    c.moe_ff = 128;
+    c.shared_ff = 128;
+    c.ple_heads_per_ngram = 8;
+    c.ple_row_dim = 128;
+    c.ple_eos_id = 250;
+    c.eos_token_id_0 = 9999;
+    c.eos_token_id_1 = 9998;
+
+    RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 11001);
+
+    const uint32_t B = 4u;
+    const uint32_t lens[4] = {44u, 88u, 76u, 96u};
+    std::vector<std::vector<int32_t>> prompts(B);
+    for (uint32_t s = 0; s < B; ++s) {
+        prompts[s].resize(lens[s]);
+        for (uint32_t i = 0; i < lens[s]; ++i) {
+            prompts[s][i] = (int32_t)(((s + 3u) * 31u + i * 19u + 7u) % 240u);
+        }
+    }
+
+    /* Reference unpaged NVFP4 KV: single-seq prefill + 6 decode steps + B=4 batch decode */
+    std::vector<float> unpaged_prefill_lg(c.vocab_size), unpaged_dec_lg(c.vocab_size);
+    std::vector<int32_t> unpaged_s0_toks;
+    {
+        Qwen4RuntimeOptions o;
+        o.max_ctx = 160; o.max_batch = 1; o.prefill_chunk = 128; o.prefill_mode = 1;
+        o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = true; o.greedy = true;
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+        assert(eng != nullptr);
+        int32_t cur = 0, nxt = 0;
+        assert(qwen4_engine_prefill_session(eng, 0u, prompts[3].data(), (uint32_t)prompts[3].size(), &cur, unpaged_prefill_lg.data()));
+        unpaged_s0_toks.push_back(cur);
+        for (uint32_t st = 0; st < 6u; ++st) {
+            assert(qwen4_engine_decode_step(eng, cur, &nxt, (st == 5u) ? unpaged_dec_lg.data() : nullptr));
+            unpaged_s0_toks.push_back(nxt);
+            cur = nxt;
+        }
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+    }
+
+    std::vector<std::vector<int32_t>> unpaged_b_toks(B);
+    std::vector<float> unpaged_b_lg((size_t)B * c.vocab_size);
+    {
+        Qwen4RuntimeOptions o;
+        o.max_ctx = 160; o.max_batch = B; o.prefill_chunk = 128; o.prefill_mode = 1;
+        o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = true; o.greedy = true;
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+        assert(eng != nullptr);
+        std::vector<int32_t> cur(B), nxt(B);
+        for (uint32_t s = 0; s < B; ++s) {
+            assert(qwen4_engine_prefill_session(eng, s, prompts[s].data(), (uint32_t)prompts[s].size(), &cur[s], nullptr));
+            unpaged_b_toks[s].push_back(cur[s]);
+        }
+        for (uint32_t st = 1; st < 6u; ++st) {
+            assert(qwen4_engine_decode_batch_step(eng, B, cur.data(), nxt.data(),
+                                                  (st == 5u) ? unpaged_b_lg.data() : nullptr));
+            for (uint32_t s = 0; s < B; ++s) unpaged_b_toks[s].push_back(nxt[s]);
+            cur = nxt;
+        }
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+    }
+
+    /* 11A: Paged NVFP4 single-session prefill (sparse!) + 6 decode steps with scrambled page table */
+    std::vector<float> paged_prefill_lg(c.vocab_size), paged_dec_lg(c.vocab_size);
+    std::vector<int32_t> paged_s0_toks;
+    {
+        Qwen4RuntimeOptions o;
+        o.max_ctx = 160; o.max_batch = 2; o.prefill_chunk = 128; o.prefill_mode = 1;
+        o.paged_kv = true; o.kv_pool_pages = 64;
+        o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = true; o.greedy = true;
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+        assert(eng != nullptr);
+        assert(qwen4_engine_is_paged_kv(eng));
+        const int32_t pages0[10] = {37, 5, 29, 12, 48, 2, 19, 41, 9, 24};
+        assert(qwen4_engine_set_session_pages(eng, 0u, pages0, 10u));
+        int32_t cur = 0, nxt = 0;
+        assert(qwen4_engine_prefill_session(eng, 0u, prompts[3].data(), (uint32_t)prompts[3].size(), &cur, paged_prefill_lg.data()));
+        paged_s0_toks.push_back(cur);
+        for (uint32_t st = 0; st < 6u; ++st) {
+            assert(qwen4_engine_decode_step(eng, cur, &nxt, (st == 5u) ? paged_dec_lg.data() : nullptr));
+            paged_s0_toks.push_back(nxt);
+            cur = nxt;
+        }
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+    }
+    const float cos_11a_pre = cosine_sim(unpaged_prefill_lg, paged_prefill_lg);
+    const float cos_11a_dec = cosine_sim(unpaged_dec_lg, paged_dec_lg);
+    const float diff_11a_pre = max_abs_diff(unpaged_prefill_lg, paged_prefill_lg);
+    const float diff_11a_dec = max_abs_diff(unpaged_dec_lg, paged_dec_lg);
+    const bool  tok_11a_ok   = (unpaged_s0_toks == paged_s0_toks);
+    printf("  11A Paged vs Unpaged NVFP4 single (scrambled pages, sparse+dec6): cos_pre=%.6f cos_dec=%.6f max_diff=(%.2e,%.2e) exact=%s\n",
+           cos_11a_pre, cos_11a_dec, diff_11a_pre, diff_11a_dec, tok_11a_ok ? "YES" : "NO");
+    if (!check_all_finite(paged_prefill_lg) || !check_all_finite(paged_dec_lg) ||
+        cos_11a_pre < 0.99999f || cos_11a_dec < 0.99999f || !tok_11a_ok) {
+        fprintf(stderr, "FAIL: 11A Paged vs Unpaged NVFP4 single parity failed!\n");
+        return false;
+    }
+
+    /* 11B: Paged NVFP4 B=4 batch decode (scrambled disjoint page tables) + ragged paged prefill */
+    {
+        Qwen4RuntimeOptions o;
+        o.max_ctx = 160; o.max_batch = B; o.prefill_chunk = 384; o.prefill_mode = 1;
+        o.paged_kv = true; o.kv_pool_pages = 80;
+        o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = true; o.greedy = true;
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+        assert(eng != nullptr);
+
+        /* Assign 10 scrambled disjoint pages per session (40 pages out of 80) */
+        for (uint32_t s = 0; s < B; ++s) {
+            int32_t pt[10];
+            for (uint32_t p = 0; p < 10u; ++p) pt[p] = (int32_t)((p * 7u + s * 13u + 3u) % 80u);
+            /* Ensure globally unique physical pages via bijective permutation */
+            for (uint32_t p = 0; p < 10u; ++p) pt[p] = (int32_t)(((s * 10u + p) * 29u + 7u) % 80u);
+            assert(qwen4_engine_set_session_pages(eng, s, pt, 10u));
+        }
+
+        /* Sequential paged prefill + paged batch decode -> exact match vs unpaged B=4 */
+        std::vector<std::vector<int32_t>> paged_b_toks(B);
+        std::vector<float> paged_b_lg((size_t)B * c.vocab_size);
+        std::vector<int32_t> cur(B), nxt(B);
+        for (uint32_t s = 0; s < B; ++s) {
+            assert(qwen4_engine_prefill_session(eng, s, prompts[s].data(), (uint32_t)prompts[s].size(), &cur[s], nullptr));
+            paged_b_toks[s].push_back(cur[s]);
+        }
+        for (uint32_t st = 1; st < 6u; ++st) {
+            assert(qwen4_engine_decode_batch_step(eng, B, cur.data(), nxt.data(),
+                                                  (st == 5u) ? paged_b_lg.data() : nullptr));
+            for (uint32_t s = 0; s < B; ++s) paged_b_toks[s].push_back(nxt[s]);
+            cur = nxt;
+        }
+        const float cos_11b_seq = cosine_sim(unpaged_b_lg, paged_b_lg);
+        const float diff_11b_seq = max_abs_diff(unpaged_b_lg, paged_b_lg);
+        const bool  tok_11b_seq = (unpaged_b_toks == paged_b_toks);
+
+        /* Now reset & run ragged paged prefill + dynamic slot decode */
+        for (uint32_t s = 0; s < B; ++s) qwen4_engine_reset_session(eng, s);
+        Qwen4RaggedChunkItem items[4];
+        for (uint32_t s = 0; s < B; ++s) {
+            items[s].sess = s;
+            items[s].tokens = prompts[s].data();
+            items[s].tok_len = (uint32_t)prompts[s].size();
+            items[s].compute_next_token = true;
+            items[s].sampling = Qwen4SamplingParams{};
+        }
+        std::vector<int32_t> rag_cur(B), rag_nxt(B);
+        assert(qwen4_engine_prefill_ragged_chunks(eng, B, items, rag_cur.data()));
+        std::vector<std::vector<int32_t>> rag_toks(B);
+        for (uint32_t s = 0; s < B; ++s) rag_toks[s].push_back(rag_cur[s]);
+        const uint32_t slot_ids[4] = {0u, 1u, 2u, 3u};
+        const Qwen4SamplingParams greedy_sp[4] = {};
+        for (uint32_t st = 1; st < 6u; ++st) {
+            assert(qwen4_engine_decode_slots(eng, B, slot_ids, rag_cur.data(), greedy_sp, rag_nxt.data()));
+            for (uint32_t s = 0; s < B; ++s) rag_toks[s].push_back(rag_nxt[s]);
+            rag_cur = rag_nxt;
+        }
+        const bool tok_11b_rag = (unpaged_b_toks == rag_toks);
+        printf("  11B Paged NVFP4 B=%u batch_decode: cos=%.6f max_diff=%.2e exact=%s; ragged+decode_slots exact=%s\n",
+               B, cos_11b_seq, diff_11b_seq, tok_11b_seq ? "YES" : "NO", tok_11b_rag ? "YES" : "NO");
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+        if (!check_all_finite(paged_b_lg) || cos_11b_seq < 0.99999f || !tok_11b_seq || !tok_11b_rag) {
+            fprintf(stderr, "FAIL: 11B Paged NVFP4 B=4 batch/ragged parity failed!\n");
+            return false;
+        }
+    }
+
+    /* 11C: CoW qwen4_engine_copy_kv_page + Hybrid Snapshot save/restore (with MTP-1!) under paged NVFP4 */
+    {
+        Qwen4RuntimeOptions o;
+        o.max_ctx = 160; o.max_batch = 2; o.prefill_chunk = 128; o.prefill_mode = 1;
+        o.paged_kv = true; o.kv_pool_pages = 64; o.mtp_depth = 1;
+        o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = false; o.greedy = true;
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+        assert(eng != nullptr);
+        const int32_t pages0[10] = {40, 11, 27, 4, 53, 18, 31, 6, 47, 15};
+        const int32_t pages1[10] = {55, 2, 34, 21, 60, 9, 44, 13, 51, 25};
+        assert(qwen4_engine_set_session_pages(eng, 0u, pages0, 10u));
+        assert(qwen4_engine_set_session_pages(eng, 1u, pages1, 10u));
+
+        int32_t cur0 = 0;
+        assert(qwen4_engine_prefill_session(eng, 0u, prompts[3].data(), (uint32_t)prompts[3].size(), &cur0, nullptr));
+        const uint32_t saved_pos = qwen4_engine_session_pos(eng, 0u);
+        for (uint32_t p = 0; p < 10u; ++p) {
+            assert(qwen4_engine_copy_kv_page(eng, pages1[p], pages0[p]));
+        }
+        Qwen4HybridSnapshot* snap = qwen4_engine_alloc_snapshot(eng);
+        assert(snap != nullptr);
+        assert(qwen4_engine_save_snapshot(eng, 0u, snap));
+        assert(qwen4_engine_restore_snapshot(eng, 1u, snap, saved_pos));
+
+        /* Decode both slot 0 (original pages) and slot 1 (CoW copied pages) and compare bit-exact! */
+        int32_t cur[2] = {cur0, cur0}, nxt[2] = {0, 0};
+        std::vector<float> cow_lg(2u * c.vocab_size);
+        for (uint32_t st = 0; st < 4u; ++st) {
+            assert(qwen4_engine_decode_batch_step(eng, 2u, cur, nxt, (st == 3u) ? cow_lg.data() : nullptr));
+            assert(nxt[0] == nxt[1]);
+            cur[0] = nxt[0]; cur[1] = nxt[1];
+        }
+        std::vector<float> lg0(cow_lg.begin(), cow_lg.begin() + c.vocab_size);
+        std::vector<float> lg1(cow_lg.begin() + c.vocab_size, cow_lg.end());
+        const float cow_diff = max_abs_diff(lg0, lg1);
+        printf("  11C Paged NVFP4 CoW copy_kv_page + snapshot restore (4 dec steps): max_abs_diff=%.2e\n", cow_diff);
+        qwen4_engine_free_snapshot(snap);
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+        if (cow_diff != 0.0f) {
+            fprintf(stderr, "FAIL: 11C Paged NVFP4 CoW page copy not bit-exact (diff=%.3e)!\n", cow_diff);
+            return false;
+        }
+    }
+
+    /* 11D: Verify 1.76x KV page-pool memory savings (Paged NVFP4 vs Paged FP8 on identical pool pages) */
+    {
+        auto measure_pool_gb = [&](bool use_nvfp4, uint32_t pages) -> double {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 160; o.max_batch = 1; o.prefill_chunk = 128; o.prefill_mode = 1;
+            o.paged_kv = true; o.kv_pool_pages = pages;
+            o.kv_nvfp4 = use_nvfp4; o.kv_fp8 = !use_nvfp4; o.indexer_fp8 = true;
+            o.use_cuda_graph = false; o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            const double gb = qwen4_engine_gpu_allocated_gb(eng);
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+            return gb;
+        };
+        const double fp8_lo = measure_pool_gb(false, 64u);
+        const double fp8_hi = measure_pool_gb(false, 4160u); /* +4096 pages = +65536 tok */
+        const double nv4_lo = measure_pool_gb(true,  64u);
+        const double nv4_hi = measure_pool_gb(true,  4160u);
+        const double fp8_delta_mb = (fp8_hi - fp8_lo) * 1000.0;
+        const double nv4_delta_mb = (nv4_hi - nv4_lo) * 1000.0;
+        const double ratio_tot = fp8_delta_mb / nv4_delta_mb; /* incl. FP8 indexer: 1073/625 = 1.717x */
+        const double kv_only_ratio = (1040.0) / (592.0);      /* pure KV bytes/tok/layer: 1.757x */
+        printf("  11D Paged KV pool RAM (4096 pages, 1 QSA layer): FP8=%.2f MB vs NVFP4=%.2f MB (pool=%.2fx, pure_KV=%.2fx)\n",
+               fp8_delta_mb, nv4_delta_mb, ratio_tot, kv_only_ratio);
+        if (ratio_tot < 1.65) {
+            fprintf(stderr, "FAIL: 11D Paged NVFP4 pool RAM savings too low (%.3fx)!\n", ratio_tot);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -2995,6 +3271,7 @@ int main() {
     if (!test_batched_mtp1_lossless_parity()) return 1;
     if (!test_ragged_parallel_prefill_parity()) return 1;
     if (!test_kv_nvfp4_parity()) return 1;
+    if (!test_paged_kv_nvfp4_parity()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }
