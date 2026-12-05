@@ -3,10 +3,17 @@
  * Self-contained, zero-dependency, bounded C++17 Jinja2 Chat Template Engine
  * for Sparkles Serving Engine.
  *
- * Supports real HuggingFace chat_template.jinja templates (macros, namespace,
- * for/if/elif/else, set/block-set, generation blocks, filters, tests, slices,
- * dict/str methods, raise_exception, whitespace-trim delimiters) with strict
- * step, depth, and output-size bounds.
+ * Key properties:
+ * - Preserves per-segment control-token provenance (allow_special=true ONLY for
+ *   template-authored literals/text, allow_special=false for all request data
+ *   such as messages, tool outputs, tool schemas, and kwargs) through macros,
+ *   concatenation, trim, filters, and block-set.
+ * - Strict work-unit, allocation-byte, recursion-depth, and output-size budgets
+ *   charged inside all intermediate operations (replace, join, tojson, sort,
+ *   list/string concatenation), with O(1) amortized append optimization for
+ *   the common `ns.list = ns.list + [item]` Jinja accumulation pattern.
+ * - Exact brace-depth expression scanning (`{{{'a': 1}}}`), UTF-8 codepoint
+ *   string length, and Python floor-division (`//`) / modulo (`%`) semantics.
  */
 
 #include "sparkles_json.h"
@@ -16,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -23,6 +31,58 @@
 #include <vector>
 
 namespace sparkles {
+
+struct JinjaSegment {
+    std::string text;
+    bool        allow_special = false; /* true ONLY for template-authored text/literals */
+};
+
+static inline void append_jinja_seg(std::vector<JinjaSegment>& dst, std::string_view text, bool allow_sp) {
+    if (text.empty()) return;
+    if (!dst.empty() && dst.back().allow_special == allow_sp) {
+        dst.back().text.append(text.data(), text.size());
+    } else {
+        dst.push_back(JinjaSegment{std::string(text), allow_sp});
+    }
+}
+
+static inline void append_jinja_segs(std::vector<JinjaSegment>& dst, const std::vector<JinjaSegment>& src) {
+    for (const auto& s : src) append_jinja_seg(dst, s.text, s.allow_special);
+}
+
+static inline std::string flatten_jinja_segs(const std::vector<JinjaSegment>& segs) {
+    size_t total = 0u;
+    for (const auto& s : segs) total += s.text.size();
+    std::string out;
+    out.reserve(total);
+    for (const auto& s : segs) out += s.text;
+    return out;
+}
+
+static inline size_t utf8_codepoint_count(std::string_view s) {
+    size_t count = 0u;
+    size_t i = 0u;
+    const size_t n = s.size();
+    while (i < n) {
+        size_t slen = utf8_valid_seq_len(s, i);
+        i += (slen > 0u) ? slen : 1u;
+        ++count;
+    }
+    return count;
+}
+
+static inline std::vector<std::string> utf8_split_chars(std::string_view s) {
+    std::vector<std::string> out;
+    size_t i = 0u;
+    const size_t n = s.size();
+    while (i < n) {
+        size_t slen = utf8_valid_seq_len(s, i);
+        size_t step = (slen > 0u) ? slen : 1u;
+        out.emplace_back(s.substr(i, step));
+        i += step;
+    }
+    return out;
+}
 
 struct JinjaVal;
 struct JinjaMacroDef;
@@ -54,6 +114,10 @@ struct JinjaVal {
     int64_t ival = 0;
     double fval = 0.0;
     std::string sval;
+    /* When non-empty on Kind::STR, tracks exact per-segment allow_special provenance.
+     * When empty on Kind::STR, str_allow_special applies to all of sval. */
+    bool str_allow_special = false;
+    std::vector<JinjaSegment> str_segs;
     std::shared_ptr<std::vector<JinjaVal>> lval;
     std::shared_ptr<JinjaDict> dval;
     const JinjaMacroDef* macro = nullptr;
@@ -63,7 +127,27 @@ struct JinjaVal {
     static JinjaVal make_bool(bool b) { JinjaVal v; v.kind = BOOL; v.bval = b; return v; }
     static JinjaVal make_int(int64_t i) { JinjaVal v; v.kind = INT; v.ival = i; return v; }
     static JinjaVal make_float(double f) { JinjaVal v; v.kind = FLOAT; v.fval = f; return v; }
-    static JinjaVal make_str(std::string s) { JinjaVal v; v.kind = STR; v.sval = std::move(s); return v; }
+    static JinjaVal make_str(std::string s, bool allow_special = false) {
+        JinjaVal v;
+        v.kind = STR;
+        v.sval = std::move(s);
+        v.str_allow_special = allow_special;
+        return v;
+    }
+    static JinjaVal make_segmented_str(std::vector<JinjaSegment> segs) {
+        JinjaVal v;
+        v.kind = STR;
+        if (segs.empty()) {
+            v.str_allow_special = false;
+        } else if (segs.size() == 1u) {
+            v.sval = std::move(segs[0].text);
+            v.str_allow_special = segs[0].allow_special;
+        } else {
+            v.sval = flatten_jinja_segs(segs);
+            v.str_segs = std::move(segs);
+        }
+        return v;
+    }
     static JinjaVal make_list(std::vector<JinjaVal> elems = {}) {
         JinjaVal v;
         v.kind = LIST;
@@ -96,7 +180,8 @@ struct JinjaVal {
             case JsonValue::NUMBER:
                 if (j.has_int64) return make_int(j.ival);
                 return make_float(j.nval);
-            case JsonValue::STRING: return make_str(j.sval);
+            /* All request JSON strings are untrusted data: allow_special = false! */
+            case JsonValue::STRING: return make_str(j.sval, false);
             case JsonValue::ARRAY: {
                 std::vector<JinjaVal> out;
                 out.reserve(j.arr.size());
@@ -118,6 +203,25 @@ struct JinjaVal {
             }
         }
         return make_none();
+    }
+
+    void append_to_segs(std::vector<JinjaSegment>& dst) const {
+        if (kind == STR) {
+            if (!str_segs.empty()) {
+                append_jinja_segs(dst, str_segs);
+            } else {
+                append_jinja_seg(dst, sval, str_allow_special);
+            }
+            return;
+        }
+        std::string s = to_string();
+        if (!s.empty()) append_jinja_seg(dst, s, false);
+    }
+
+    std::vector<JinjaSegment> to_segments() const {
+        std::vector<JinjaSegment> out;
+        append_to_segs(out);
+        return out;
     }
 
     bool truthy() const {
@@ -157,7 +261,7 @@ struct JinjaVal {
             case LIST:
             case DICT:
             case NAMESPACE:
-                return to_json(true, false, false);
+                return to_json(true, false, -1);
             case MACRO: return "<macro>";
         }
         return "";
@@ -304,7 +408,7 @@ struct JinjaExpr;
 struct JinjaStmt;
 
 struct JinjaCallArg {
-    std::string kw; /* empty for positional */
+    std::string kw;
     std::unique_ptr<JinjaExpr> val;
 };
 
@@ -328,7 +432,7 @@ struct JinjaExpr {
     JinjaVal lit;
     std::string name;
     std::string op;
-    bool negated = false; /* for 'is not', 'not in' */
+    bool negated = false;
     std::unique_ptr<JinjaExpr> lhs;
     std::unique_ptr<JinjaExpr> rhs;
     std::unique_ptr<JinjaExpr> third;
@@ -374,7 +478,7 @@ public:
         std::vector<RawTok> rtoks;
         if (!tokenize_template(src, rtoks, err)) return false;
         size_t pos = 0;
-        if (!parse_block(rtoks, pos, {}, stmts_, err)) return false;
+        if (!parse_block(rtoks, pos, {}, stmts_, err, nullptr, 0)) return false;
         if (pos != rtoks.size()) {
             if (err) *err = "unexpected trailing template tag";
             return false;
@@ -384,17 +488,27 @@ public:
 
     bool is_compiled() const { return !stmts_.empty(); }
 
-    bool render(const JinjaDict& globals, std::string& out, std::string* err = nullptr) const {
-        out.clear();
+    /* Render preserving exact per-segment allow_special provenance (template text = true, data = false) */
+    bool render_segments(const JinjaDict& globals, std::vector<JinjaSegment>& out_segs,
+                         std::string* err = nullptr) const {
+        out_segs.clear();
         EvalCtx ctx;
         ctx.scopes.push_back(globals);
         for (const auto* m : macros_) {
             ctx.scopes[0].set(m->name, JinjaVal::make_macro(m));
         }
-        if (!exec_stmts(stmts_, ctx, out)) {
+        size_t out_bytes = 0u;
+        if (!exec_stmts(stmts_, ctx, out_segs, out_bytes)) {
             if (err) *err = ctx.err;
             return false;
         }
+        return true;
+    }
+
+    bool render(const JinjaDict& globals, std::string& out, std::string* err = nullptr) const {
+        std::vector<JinjaSegment> segs;
+        if (!render_segments(globals, segs, err)) return false;
+        out = flatten_jinja_segs(segs);
         return true;
     }
 
@@ -422,6 +536,29 @@ private:
         size_t b = s.size();
         while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
         return s.substr(a, b - a);
+    }
+
+    static std::vector<JinjaSegment> trim_segs(std::vector<JinjaSegment> segs, bool left, bool right) {
+        if (left) {
+            size_t i = 0u;
+            while (i < segs.size()) {
+                size_t k = 0u;
+                while (k < segs[i].text.size() && (unsigned char)segs[i].text[k] <= ' ') ++k;
+                if (k > 0u) segs[i].text.erase(0, k);
+                if (!segs[i].text.empty()) break;
+                ++i;
+            }
+            if (i > 0u) segs.erase(segs.begin(), segs.begin() + (ptrdiff_t)i);
+        }
+        if (right) {
+            while (!segs.empty()) {
+                std::string& t = segs.back().text;
+                while (!t.empty() && (unsigned char)t.back() <= ' ') t.pop_back();
+                if (!t.empty()) break;
+                segs.pop_back();
+            }
+        }
+        return segs;
     }
 
     static bool tokenize_template(std::string_view src, std::vector<RawTok>& out, std::string* err) {
@@ -462,13 +599,15 @@ private:
                 if (out.back().content.empty()) out.pop_back();
             }
 
-            /* Scan to matching close_seq respecting quoted strings inside {{ }} and {% %} */
+            /* Scan to matching close_seq respecting quoted strings AND nested {...} dict literals
+             * (so compact expressions like `{{{'a': 1}}}` match the outer `}}` cleanly!). */
             size_t p = body_start;
             size_t close_pos = std::string_view::npos;
             if (kind_ch == '#') {
                 close_pos = src.find("#}", p);
             } else {
                 char quote = 0;
+                int brace_depth = 0;
                 while (p + 1 < n) {
                     char c = src[p];
                     if (quote) {
@@ -478,9 +617,17 @@ private:
                         continue;
                     }
                     if (c == '\'' || c == '"') { quote = c; ++p; continue; }
-                    if (src[p] == close_seq[0] && src[p + 1] == close_seq[1]) {
-                        close_pos = p;
-                        break;
+                    if (kind_ch == '{') {
+                        if (c == '{') { ++brace_depth; ++p; continue; }
+                        if (c == '}') {
+                            if (brace_depth > 0) { --brace_depth; ++p; continue; }
+                            if (src[p + 1] == '}') { close_pos = p; break; }
+                        }
+                    } else {
+                        if (c == close_seq[0] && src[p + 1] == close_seq[1]) {
+                            close_pos = p;
+                            break;
+                        }
                     }
                     ++p;
                 }
@@ -503,12 +650,10 @@ private:
             } else if (kind_ch == '%') {
                 out.push_back(RawTok{RawTok::STMT, str_trim(body)});
             }
-            /* Comments (#) are skipped, preserving trim_prev / trim_after */
         }
         return true;
     }
 
-    /* Expression lexer */
     struct ETok {
         enum Kind {
             END, IDENT, INT, FLOAT, STR,
@@ -558,7 +703,7 @@ private:
                 toks.push_back(std::move(t));
                 continue;
             }
-            if ((c >= '0' && c <= '9')) {
+            if (c >= '0' && c <= '9') {
                 size_t st = i;
                 while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
                 bool is_fl = false;
@@ -654,7 +799,7 @@ private:
                 } else {
                     alt = std::make_unique<JinjaExpr>();
                     alt->kind = JinjaExpr::LITERAL;
-                    alt->lit = JinjaVal::make_str("");
+                    alt->lit = JinjaVal::make_str("", true);
                 }
                 auto t = std::make_unique<JinjaExpr>();
                 t->kind = JinjaExpr::TERNARY;
@@ -936,8 +1081,9 @@ private:
                 ++pos; return e;
             }
             if (t.kind == ETok::STR) {
+                /* String literals authored directly inside the template are trusted scaffolding */
                 auto e = std::make_unique<JinjaExpr>();
-                e->kind = JinjaExpr::LITERAL; e->lit = JinjaVal::make_str(t.text);
+                e->kind = JinjaExpr::LITERAL; e->lit = JinjaVal::make_str(t.text, true);
                 ++pos; return e;
             }
             if (t.kind == ETok::IDENT) {
@@ -1088,7 +1234,6 @@ private:
                 ++pos;
                 continue;
             }
-            /* Statement tag */
             std::string kw = first_word(rt.content);
             for (const auto& stop : stop_tags) {
                 if (kw == stop) {
@@ -1175,7 +1320,6 @@ private:
                 std::vector<ETok> toks;
                 if (!lex_expr(rest, toks, err)) return false;
                 if (toks.size() >= 2 && toks[0].kind == ETok::IDENT && toks[1].kind == ETok::END) {
-                    /* Block set: {% set var %}...{% endset %} */
                     auto st = std::make_unique<JinjaStmt>();
                     st->kind = JinjaStmt::SET_BLOCK;
                     st->target1 = toks[0].text;
@@ -1279,20 +1423,33 @@ private:
     }
 
     struct EvalCtx {
-        static constexpr size_t MAX_STEPS  = 2000000u;
-        static constexpr int    MAX_DEPTH  = 64;
-        static constexpr size_t MAX_OUTPUT = 16u * 1024u * 1024u;
+        static constexpr size_t MAX_WORK_UNITS  = 2000000u;
+        static constexpr size_t MAX_ALLOC_BYTES = 32u * 1024u * 1024u;
+        static constexpr int    MAX_DEPTH       = 64;
+        static constexpr size_t MAX_OUTPUT      = 16u * 1024u * 1024u;
+        static constexpr size_t MAX_LIST_LEN    = 100000u;
 
         std::vector<JinjaDict> scopes;
-        size_t steps = 0;
+        size_t work = 0u;
+        size_t alloc_bytes = 0u;
         int    depth = 0;
         std::string err;
 
-        bool tick() {
-            if (++steps > MAX_STEPS) {
-                err = "Jinja template exceeded maximum execution steps";
+        bool charge(size_t units = 1u) {
+            if (units > MAX_WORK_UNITS || work + units > MAX_WORK_UNITS) {
+                err = "Jinja template exceeded maximum work budget";
                 return false;
             }
+            work += units;
+            return true;
+        }
+
+        bool charge_bytes(size_t bytes) {
+            if (bytes > MAX_ALLOC_BYTES || alloc_bytes + bytes > MAX_ALLOC_BYTES) {
+                err = "Jinja template exceeded maximum intermediate memory budget";
+                return false;
+            }
+            alloc_bytes += bytes;
             return true;
         }
 
@@ -1315,26 +1472,153 @@ private:
         }
     };
 
-    bool exec_stmts(const std::vector<std::unique_ptr<JinjaStmt>>& stmts, EvalCtx& ctx, std::string& out) const {
+    static bool bounded_to_json(const JinjaVal& val, EvalCtx& ctx, std::string& out,
+                                bool python_spacing, bool sort_keys, int indent, int level) {
+        if (!ctx.charge(1u)) return false;
+        if (level > EvalCtx::MAX_DEPTH) { ctx.err = "Jinja tojson recursion depth exceeded"; return false; }
+        auto emit = [&](std::string_view sv) -> bool {
+            if (out.size() + sv.size() > EvalCtx::MAX_OUTPUT || !ctx.charge_bytes(sv.size())) {
+                if (ctx.err.empty()) ctx.err = "Jinja tojson output exceeded maximum size";
+                return false;
+            }
+            out.append(sv.data(), sv.size());
+            return true;
+        };
+        const char* item_sep = python_spacing ? ", " : ",";
+        const char* kv_sep   = python_spacing ? ": " : ":";
+        switch (val.kind) {
+            case JinjaVal::UNDEF:
+            case JinjaVal::NONE:  return emit("null");
+            case JinjaVal::BOOL:  return emit(val.bval ? "true" : "false");
+            case JinjaVal::INT:   return emit(std::to_string(val.ival));
+            case JinjaVal::FLOAT: {
+                if (!std::isfinite(val.fval)) return emit("null");
+                char buf[64];
+                snprintf(buf, sizeof(buf), "%.17g", val.fval);
+                std::string s(buf);
+                if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+                    s += ".0";
+                }
+                return emit(s);
+            }
+            case JinjaVal::STR: {
+                if (!ctx.charge(1u + val.sval.size() / 64u)) return false;
+                if (val.sval.size() > EvalCtx::MAX_OUTPUT) {
+                    ctx.err = "Jinja tojson string exceeded maximum size";
+                    return false;
+                }
+                return emit(json_escape(val.sval));
+            }
+            case JinjaVal::LIST: {
+                if (!val.lval || val.lval->empty()) return emit("[]");
+                if (!emit("[")) return false;
+                for (size_t i = 0; i < val.lval->size(); ++i) {
+                    if (i > 0) { if (!emit(indent >= 0 ? ",\n" : item_sep)) return false; }
+                    else if (indent >= 0) { if (!emit("\n")) return false; }
+                    if (indent >= 0) {
+                        std::string pad((size_t)(indent * (level + 1)), ' ');
+                        if (!emit(pad)) return false;
+                    }
+                    if (!bounded_to_json((*val.lval)[i], ctx, out, python_spacing, sort_keys, indent, level + 1)) return false;
+                }
+                if (indent >= 0) {
+                    std::string pad((size_t)(indent * level), ' ');
+                    if (!emit("\n") || !emit(pad)) return false;
+                }
+                return emit("]");
+            }
+            case JinjaVal::DICT:
+            case JinjaVal::NAMESPACE: {
+                if (!val.dval || val.dval->entries.empty()) return emit("{}");
+                std::vector<const std::pair<std::string, JinjaVal>*> items;
+                items.reserve(val.dval->entries.size());
+                for (const auto& kv : val.dval->entries) items.push_back(&kv);
+                if (sort_keys) {
+                    if (!ctx.charge(items.size())) return false;
+                    std::stable_sort(items.begin(), items.end(), [](const auto* a, const auto* b) {
+                        return a->first < b->first;
+                    });
+                }
+                if (!emit("{")) return false;
+                for (size_t i = 0; i < items.size(); ++i) {
+                    if (i > 0) { if (!emit(indent >= 0 ? ",\n" : item_sep)) return false; }
+                    else if (indent >= 0) { if (!emit("\n")) return false; }
+                    if (indent >= 0) {
+                        std::string pad((size_t)(indent * (level + 1)), ' ');
+                        if (!emit(pad)) return false;
+                    }
+                    if (!emit(json_escape(items[i]->first)) || !emit(kv_sep)) return false;
+                    if (!bounded_to_json(items[i]->second, ctx, out, python_spacing, sort_keys, indent, level + 1)) return false;
+                }
+                if (indent >= 0) {
+                    std::string pad((size_t)(indent * level), ' ');
+                    if (!emit("\n") || !emit(pad)) return false;
+                }
+                return emit("}");
+            }
+            case JinjaVal::MACRO: return emit("null");
+        }
+        return emit("null");
+    }
+
+    /* Fast O(1)-amortized in-place list append when a template runs `{% set ns.a = ns.a + [...] %}`
+     * or `{% set a = a + [...] %}` and the list buffer is uniquely owned (avoids quadratic copying). */
+    bool try_inplace_list_append(JinjaVal* target_slot, const JinjaExpr& expr, EvalCtx& ctx, bool& handled) const {
+        handled = false;
+        if (!target_slot || target_slot->kind != JinjaVal::LIST || !target_slot->lval ||
+            target_slot->lval.use_count() != 1) return true;
+        if (expr.kind != JinjaExpr::BINARY || expr.op != "+") return true;
+        JinjaVal rhs;
+        if (!eval_expr(*expr.rhs, ctx, rhs)) return false;
+        if (rhs.kind != JinjaVal::LIST || !rhs.lval) return true;
+        const size_t cur_n = target_slot->lval->size();
+        const size_t add_n = rhs.lval->size();
+        if (cur_n + add_n > EvalCtx::MAX_LIST_LEN) {
+            ctx.err = "Jinja list exceeded maximum length";
+            return false;
+        }
+        if (target_slot->lval.use_count() != 1 || rhs.lval.get() == target_slot->lval.get()) {
+            const size_t ntot = cur_n + add_n;
+            if (!ctx.charge(1u + ntot) || !ctx.charge_bytes(ntot * sizeof(JinjaVal))) return false;
+            std::vector<JinjaVal> res;
+            res.reserve(ntot);
+            res.insert(res.end(), target_slot->lval->begin(), target_slot->lval->end());
+            res.insert(res.end(), rhs.lval->begin(), rhs.lval->end());
+            *target_slot = JinjaVal::make_list(std::move(res));
+            handled = true;
+            return true;
+        }
+        if (!ctx.charge(1u + add_n) || !ctx.charge_bytes(add_n * sizeof(JinjaVal))) return false;
+        target_slot->lval->insert(target_slot->lval->end(), rhs.lval->begin(), rhs.lval->end());
+        handled = true;
+        return true;
+    }
+
+    bool exec_stmts(const std::vector<std::unique_ptr<JinjaStmt>>& stmts, EvalCtx& ctx,
+                    std::vector<JinjaSegment>& out_segs, size_t& out_bytes) const {
         for (const auto& st : stmts) {
-            if (!ctx.tick()) return false;
+            if (!ctx.charge(1u)) return false;
             switch (st->kind) {
                 case JinjaStmt::TEXT:
-                    if (out.size() + st->text.size() > EvalCtx::MAX_OUTPUT) {
-                        ctx.err = "Jinja output exceeded maximum size";
+                    if (out_bytes + st->text.size() > EvalCtx::MAX_OUTPUT || !ctx.charge_bytes(st->text.size())) {
+                        if (ctx.err.empty()) ctx.err = "Jinja output exceeded maximum size";
                         return false;
                     }
-                    out += st->text;
+                    append_jinja_seg(out_segs, st->text, true);
+                    out_bytes += st->text.size();
                     break;
                 case JinjaStmt::OUTPUT: {
                     JinjaVal v;
                     if (!eval_expr(*st->expr, ctx, v)) return false;
-                    std::string s = v.to_string();
-                    if (out.size() + s.size() > EvalCtx::MAX_OUTPUT) {
-                        ctx.err = "Jinja output exceeded maximum size";
+                    auto segs = v.to_segments();
+                    size_t added = 0u;
+                    for (const auto& s : segs) added += s.text.size();
+                    if (out_bytes + added > EvalCtx::MAX_OUTPUT || !ctx.charge_bytes(added)) {
+                        if (ctx.err.empty()) ctx.err = "Jinja output exceeded maximum size";
                         return false;
                     }
-                    out += s;
+                    append_jinja_segs(out_segs, segs);
+                    out_bytes += added;
                     break;
                 }
                 case JinjaStmt::IF: {
@@ -1343,13 +1627,13 @@ private:
                         JinjaVal cv;
                         if (!eval_expr(*br.first, ctx, cv)) return false;
                         if (cv.truthy()) {
-                            if (!exec_stmts(br.second, ctx, out)) return false;
+                            if (!exec_stmts(br.second, ctx, out_segs, out_bytes)) return false;
                             matched = true;
                             break;
                         }
                     }
                     if (!matched && !st->else_body.empty()) {
-                        if (!exec_stmts(st->else_body, ctx, out)) return false;
+                        if (!exec_stmts(st->else_body, ctx, out_segs, out_bytes)) return false;
                     }
                     break;
                 }
@@ -1358,20 +1642,24 @@ private:
                     if (!eval_expr(*st->expr, ctx, seq)) return false;
                     std::vector<JinjaVal> items;
                     if (seq.kind == JinjaVal::LIST && seq.lval) {
+                        if (!ctx.charge(seq.lval->size())) return false;
                         items = *seq.lval;
                     } else if (seq.kind == JinjaVal::DICT && seq.dval) {
-                        for (const auto& kv : seq.dval->entries) items.push_back(JinjaVal::make_str(kv.first));
+                        if (!ctx.charge(seq.dval->entries.size())) return false;
+                        for (const auto& kv : seq.dval->entries) items.push_back(JinjaVal::make_str(kv.first, false));
                     } else if (seq.kind == JinjaVal::STR) {
-                        for (char c : seq.sval) items.push_back(JinjaVal::make_str(std::string(1, c)));
+                        auto chars = utf8_split_chars(seq.sval);
+                        if (!ctx.charge(chars.size())) return false;
+                        for (auto& ch : chars) items.push_back(JinjaVal::make_str(std::move(ch), seq.str_allow_special && seq.str_segs.empty()));
                     }
                     if (items.empty()) {
-                        if (!exec_stmts(st->else_body, ctx, out)) return false;
+                        if (!exec_stmts(st->else_body, ctx, out_segs, out_bytes)) return false;
                         break;
                     }
                     ctx.scopes.emplace_back();
                     const size_t total = items.size();
                     for (size_t idx = 0; idx < total; ++idx) {
-                        if (!ctx.tick()) { ctx.scopes.pop_back(); return false; }
+                        if (!ctx.charge(1u)) { ctx.scopes.pop_back(); return false; }
                         JinjaDict loop_d;
                         loop_d.set("index",     JinjaVal::make_int((int64_t)idx + 1));
                         loop_d.set("index0",    JinjaVal::make_int((int64_t)idx));
@@ -1393,39 +1681,57 @@ private:
                         } else {
                             ctx.set_local(st->target1, items[idx]);
                         }
-                        if (!exec_stmts(st->body, ctx, out)) { ctx.scopes.pop_back(); return false; }
+                        if (!exec_stmts(st->body, ctx, out_segs, out_bytes)) { ctx.scopes.pop_back(); return false; }
                     }
                     ctx.scopes.pop_back();
                     break;
                 }
                 case JinjaStmt::SET: {
+                    /* O(1) append fast path for `{% set x = x + [...] %}` */
+                    if (st->expr->kind == JinjaExpr::BINARY && st->expr->op == "+" &&
+                        st->expr->lhs->kind == JinjaExpr::VAR && st->expr->lhs->name == st->target1) {
+                        JinjaVal* existing = ctx.scopes.back().find_mut(st->target1);
+                        bool handled = false;
+                        if (!try_inplace_list_append(existing, *st->expr, ctx, handled)) return false;
+                        if (handled) break;
+                    }
                     JinjaVal v;
                     if (!eval_expr(*st->expr, ctx, v)) return false;
                     ctx.set_local(st->target1, std::move(v));
                     break;
                 }
                 case JinjaStmt::SET_ATTR: {
-                    JinjaVal v;
-                    if (!eval_expr(*st->expr, ctx, v)) return false;
                     JinjaVal* obj = ctx.lookup_mut(st->target1);
                     if (!obj || (obj->kind != JinjaVal::NAMESPACE && obj->kind != JinjaVal::DICT) || !obj->dval) {
                         ctx.err = "cannot set attribute '" + st->target2 + "' on non-namespace '" + st->target1 + "'";
                         return false;
                     }
+                    /* O(1) append fast path for `{% set ns.attr = ns.attr + [...] %}` */
+                    if (st->expr->kind == JinjaExpr::BINARY && st->expr->op == "+" &&
+                        st->expr->lhs->kind == JinjaExpr::ATTR && st->expr->lhs->name == st->target2 &&
+                        st->expr->lhs->lhs->kind == JinjaExpr::VAR && st->expr->lhs->lhs->name == st->target1) {
+                        JinjaVal* existing = obj->dval->find_mut(st->target2);
+                        bool handled = false;
+                        if (!try_inplace_list_append(existing, *st->expr, ctx, handled)) return false;
+                        if (handled) break;
+                    }
+                    JinjaVal v;
+                    if (!eval_expr(*st->expr, ctx, v)) return false;
                     obj->dval->set(st->target2, std::move(v));
                     break;
                 }
                 case JinjaStmt::SET_BLOCK: {
-                    std::string captured;
-                    if (!exec_stmts(st->body, ctx, captured)) return false;
-                    ctx.set_local(st->target1, JinjaVal::make_str(std::move(captured)));
+                    std::vector<JinjaSegment> cap_segs;
+                    size_t cap_bytes = 0u;
+                    if (!exec_stmts(st->body, ctx, cap_segs, cap_bytes)) return false;
+                    ctx.set_local(st->target1, JinjaVal::make_segmented_str(std::move(cap_segs)));
                     break;
                 }
                 case JinjaStmt::MACRO:
                     if (st->macro_def) ctx.set_local(st->macro_def->name, JinjaVal::make_macro(st->macro_def.get()));
                     break;
                 case JinjaStmt::GENERATION:
-                    if (!exec_stmts(st->body, ctx, out)) return false;
+                    if (!exec_stmts(st->body, ctx, out_segs, out_bytes)) return false;
                     break;
             }
         }
@@ -1472,18 +1778,22 @@ private:
             int indent = -1;
             bool sort_keys = false;
             if (const JinjaVal* iv = kwargs.find("indent")) {
-                if (iv->kind == JinjaVal::INT) indent = (int)iv->ival;
+                if (iv->kind == JinjaVal::INT) indent = (int)std::max<int64_t>(0, std::min<int64_t>(iv->ival, 16));
             }
             if (const JinjaVal* sk = kwargs.find("sort_keys")) sort_keys = sk->truthy();
-            out = JinjaVal::make_str(val.to_json(true, sort_keys, indent));
+            std::string json_out;
+            if (!bounded_to_json(val, ctx, json_out, true, sort_keys, indent, 0)) return false;
+            /* Serialized JSON values are always untrusted data (allow_special = false) */
+            out = JinjaVal::make_str(std::move(json_out), false);
             return true;
         }
         if (name == "trim") {
-            out = JinjaVal::make_str(str_trim(val.to_string()));
+            auto segs = trim_segs(val.to_segments(), true, true);
+            out = JinjaVal::make_segmented_str(std::move(segs));
             return true;
         }
         if (name == "default" || name == "d") {
-            JinjaVal def = pargs.empty() ? JinjaVal::make_str("") : pargs[0];
+            JinjaVal def = pargs.empty() ? JinjaVal::make_str("", true) : pargs[0];
             bool as_bool = (pargs.size() >= 2 && pargs[1].truthy());
             if (const JinjaVal* bv = kwargs.find("boolean")) as_bool = bv->truthy();
             if (val.kind == JinjaVal::UNDEF || (as_bool && !val.truthy())) out = std::move(def);
@@ -1491,7 +1801,8 @@ private:
             return true;
         }
         if (name == "string") {
-            out = JinjaVal::make_str(val.to_string());
+            if (val.kind == JinjaVal::STR) out = val;
+            else out = JinjaVal::make_str(val.to_string(), false);
             return true;
         }
         if (name == "int") {
@@ -1503,7 +1814,8 @@ private:
             return true;
         }
         if (name == "length") {
-            if (val.kind == JinjaVal::STR) out = JinjaVal::make_int((int64_t)val.sval.size());
+            /* Match Python len(): Unicode codepoints for strings, element count for list/dict */
+            if (val.kind == JinjaVal::STR) out = JinjaVal::make_int((int64_t)utf8_codepoint_count(val.sval));
             else if (val.kind == JinjaVal::LIST && val.lval) out = JinjaVal::make_int((int64_t)val.lval->size());
             else if ((val.kind == JinjaVal::DICT || val.kind == JinjaVal::NAMESPACE) && val.dval)
                 out = JinjaVal::make_int((int64_t)val.dval->entries.size());
@@ -1513,9 +1825,11 @@ private:
         if (name == "items") {
             std::vector<JinjaVal> pairs;
             if ((val.kind == JinjaVal::DICT || val.kind == JinjaVal::NAMESPACE) && val.dval) {
-                pairs.reserve(val.dval->entries.size());
+                const size_t n = val.dval->entries.size();
+                if (!ctx.charge(n) || !ctx.charge_bytes(n * 2u * sizeof(JinjaVal))) return false;
+                pairs.reserve(n);
                 for (const auto& kv : val.dval->entries) {
-                    pairs.push_back(JinjaVal::make_list({JinjaVal::make_str(kv.first), kv.second}));
+                    pairs.push_back(JinjaVal::make_list({JinjaVal::make_str(kv.first, false), kv.second}));
                 }
             }
             out = JinjaVal::make_list(std::move(pairs));
@@ -1524,83 +1838,189 @@ private:
         if (name == "list") {
             if (val.kind == JinjaVal::LIST) out = val;
             else if (val.kind == JinjaVal::STR) {
+                auto chars = utf8_split_chars(val.sval);
+                if (!ctx.charge(chars.size()) || !ctx.charge_bytes(chars.size() * sizeof(JinjaVal))) return false;
                 std::vector<JinjaVal> cs;
-                for (char c : val.sval) cs.push_back(JinjaVal::make_str(std::string(1, c)));
+                cs.reserve(chars.size());
+                const bool asp = val.str_allow_special && val.str_segs.empty();
+                for (auto& ch : chars) cs.push_back(JinjaVal::make_str(std::move(ch), asp));
                 out = JinjaVal::make_list(std::move(cs));
             } else if (val.kind == JinjaVal::DICT && val.dval) {
+                const size_t n = val.dval->entries.size();
+                if (!ctx.charge(n) || !ctx.charge_bytes(n * sizeof(JinjaVal))) return false;
                 std::vector<JinjaVal> ks;
-                for (const auto& kv : val.dval->entries) ks.push_back(JinjaVal::make_str(kv.first));
+                ks.reserve(n);
+                for (const auto& kv : val.dval->entries) ks.push_back(JinjaVal::make_str(kv.first, false));
                 out = JinjaVal::make_list(std::move(ks));
             } else out = JinjaVal::make_list();
             return true;
         }
         if (name == "lower") {
-            std::string s = val.to_string();
-            for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-            out = JinjaVal::make_str(std::move(s));
+            auto segs = val.to_segments();
+            size_t total = 0u;
+            for (auto& sg : segs) {
+                total += sg.text.size();
+                for (char& c : sg.text) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            }
+            if (!ctx.charge(1u + total / 64u) || !ctx.charge_bytes(total)) return false;
+            out = JinjaVal::make_segmented_str(std::move(segs));
             return true;
         }
         if (name == "upper") {
-            std::string s = val.to_string();
-            for (char& c : s) if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-            out = JinjaVal::make_str(std::move(s));
+            auto segs = val.to_segments();
+            size_t total = 0u;
+            for (auto& sg : segs) {
+                total += sg.text.size();
+                for (char& c : sg.text) if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            }
+            if (!ctx.charge(1u + total / 64u) || !ctx.charge_bytes(total)) return false;
+            out = JinjaVal::make_segmented_str(std::move(segs));
             return true;
         }
         if (name == "first") {
             if (val.kind == JinjaVal::LIST && val.lval && !val.lval->empty()) out = (*val.lval)[0];
-            else if (val.kind == JinjaVal::STR && !val.sval.empty()) out = JinjaVal::make_str(val.sval.substr(0, 1));
-            else out = JinjaVal::make_undef();
+            else if (val.kind == JinjaVal::STR && !val.sval.empty()) {
+                size_t slen = utf8_valid_seq_len(val.sval, 0u);
+                out = JinjaVal::make_str(val.sval.substr(0u, slen ? slen : 1u), val.str_allow_special && val.str_segs.empty());
+            } else out = JinjaVal::make_undef();
             return true;
         }
         if (name == "last") {
             if (val.kind == JinjaVal::LIST && val.lval && !val.lval->empty()) out = val.lval->back();
-            else if (val.kind == JinjaVal::STR && !val.sval.empty()) out = JinjaVal::make_str(val.sval.substr(val.sval.size() - 1));
-            else out = JinjaVal::make_undef();
+            else if (val.kind == JinjaVal::STR && !val.sval.empty()) {
+                auto chars = utf8_split_chars(val.sval);
+                out = JinjaVal::make_str(chars.back(), val.str_allow_special && val.str_segs.empty());
+            } else out = JinjaVal::make_undef();
             return true;
         }
         if (name == "reverse") {
             if (val.kind == JinjaVal::LIST && val.lval) {
+                if (!ctx.charge(val.lval->size()) || !ctx.charge_bytes(val.lval->size() * sizeof(JinjaVal))) return false;
                 auto cp = *val.lval;
                 std::reverse(cp.begin(), cp.end());
                 out = JinjaVal::make_list(std::move(cp));
             } else {
-                std::string s = val.to_string();
-                std::reverse(s.begin(), s.end());
-                out = JinjaVal::make_str(std::move(s));
+                auto chars = utf8_split_chars(val.to_string());
+                if (!ctx.charge(chars.size()) || !ctx.charge_bytes(val.sval.size())) return false;
+                std::string res;
+                res.reserve(val.sval.size());
+                for (auto it = chars.rbegin(); it != chars.rend(); ++it) res += *it;
+                out = JinjaVal::make_str(std::move(res), false);
             }
             return true;
         }
         if (name == "join") {
-            std::string sep = pargs.empty() ? "" : pargs[0].to_string();
-            std::string res;
+            std::vector<JinjaSegment> sep_segs = pargs.empty() ? std::vector<JinjaSegment>{} : pargs[0].to_segments();
+            size_t sep_len = 0u;
+            for (const auto& s : sep_segs) sep_len += s.text.size();
+            std::vector<JinjaSegment> res_segs;
+            size_t total_bytes = 0u;
             if (val.kind == JinjaVal::LIST && val.lval) {
-                for (size_t i = 0; i < val.lval->size(); ++i) {
-                    if (i > 0) res += sep;
-                    res += (*val.lval)[i].to_string();
+                const size_t n = val.lval->size();
+                if (!ctx.charge(1u + n)) return false;
+                for (size_t i = 0; i < n; ++i) {
+                    if (i > 0u) {
+                        if (total_bytes + sep_len > EvalCtx::MAX_OUTPUT || !ctx.charge_bytes(sep_len)) {
+                            if (ctx.err.empty()) ctx.err = "Jinja join output exceeded maximum size";
+                            return false;
+                        }
+                        append_jinja_segs(res_segs, sep_segs);
+                        total_bytes += sep_len;
+                    }
+                    auto esegs = (*val.lval)[i].to_segments();
+                    size_t elen = 0u;
+                    for (const auto& s : esegs) elen += s.text.size();
+                    if (total_bytes + elen > EvalCtx::MAX_OUTPUT || !ctx.charge_bytes(elen)) {
+                        if (ctx.err.empty()) ctx.err = "Jinja join output exceeded maximum size";
+                        return false;
+                    }
+                    append_jinja_segs(res_segs, esegs);
+                    total_bytes += elen;
                 }
             }
-            out = JinjaVal::make_str(std::move(res));
+            out = JinjaVal::make_segmented_str(std::move(res_segs));
             return true;
         }
         if (name == "replace") {
+            /* Linear O(|s| + |out|) bounded replacement charging every match & byte before allocating */
             std::string s = val.to_string();
-            if (pargs.size() >= 2) {
-                std::string a = pargs[0].to_string();
-                std::string b = pargs[1].to_string();
-                if (!a.empty()) {
-                    size_t p = 0;
-                    while ((p = s.find(a, p)) != std::string::npos) {
-                        s.replace(p, a.size(), b);
-                        p += b.size();
+            const bool src_sp = (val.kind == JinjaVal::STR && val.str_segs.empty() && val.str_allow_special);
+            if (pargs.size() < 2) {
+                out = val;
+                return true;
+            }
+            std::string a = pargs[0].to_string();
+            auto b_segs = pargs[1].to_segments();
+            size_t b_len = 0u;
+            for (const auto& sg : b_segs) b_len += sg.text.size();
+            int64_t max_count = -1;
+            if (pargs.size() >= 3 && pargs[2].kind == JinjaVal::INT) max_count = pargs[2].ival;
+
+            std::vector<JinjaSegment> res_segs;
+            size_t res_len = 0u;
+            if (a.empty()) {
+                /* Python "".replace("", b): insert b around every UTF-8 codepoint */
+                auto chars = utf8_split_chars(s);
+                int64_t done = 0;
+                for (size_t i = 0; i <= chars.size(); ++i) {
+                    if (!ctx.charge(1u)) return false;
+                    if (max_count < 0 || done < max_count) {
+                        if (res_len + b_len > EvalCtx::MAX_OUTPUT || !ctx.charge_bytes(b_len)) {
+                            if (ctx.err.empty()) ctx.err = "Jinja replace output exceeded maximum size";
+                            return false;
+                        }
+                        append_jinja_segs(res_segs, b_segs);
+                        res_len += b_len;
+                        ++done;
+                    }
+                    if (i < chars.size()) {
+                        if (res_len + chars[i].size() > EvalCtx::MAX_OUTPUT || !ctx.charge_bytes(chars[i].size())) {
+                            if (ctx.err.empty()) ctx.err = "Jinja replace output exceeded maximum size";
+                            return false;
+                        }
+                        append_jinja_seg(res_segs, chars[i], src_sp);
+                        res_len += chars[i].size();
                     }
                 }
+            } else {
+                size_t pos = 0u;
+                int64_t done = 0;
+                while (pos <= s.size()) {
+                    if (!ctx.charge(1u)) return false;
+                    size_t hit = (max_count < 0 || done < max_count) ? s.find(a, pos) : std::string::npos;
+                    if (hit == std::string::npos) {
+                        size_t tail_len = s.size() - pos;
+                        if (res_len + tail_len > EvalCtx::MAX_OUTPUT || !ctx.charge_bytes(tail_len)) {
+                            if (ctx.err.empty()) ctx.err = "Jinja replace output exceeded maximum size";
+                            return false;
+                        }
+                        append_jinja_seg(res_segs, std::string_view(s.data() + pos, tail_len), src_sp);
+                        res_len += tail_len;
+                        break;
+                    }
+                    size_t chunk_len = hit - pos;
+                    if (res_len + chunk_len + b_len > EvalCtx::MAX_OUTPUT ||
+                        !ctx.charge_bytes(chunk_len + b_len)) {
+                        if (ctx.err.empty()) ctx.err = "Jinja replace output exceeded maximum size";
+                        return false;
+                    }
+                    append_jinja_seg(res_segs, std::string_view(s.data() + pos, chunk_len), src_sp);
+                    append_jinja_segs(res_segs, b_segs);
+                    res_len += chunk_len + b_len;
+                    pos = hit + a.size();
+                    ++done;
+                }
             }
-            out = JinjaVal::make_str(std::move(s));
+            out = JinjaVal::make_segmented_str(std::move(res_segs));
             return true;
         }
         if (name == "sort") {
             std::vector<JinjaVal> cp;
-            if (val.kind == JinjaVal::LIST && val.lval) cp = *val.lval;
+            if (val.kind == JinjaVal::LIST && val.lval) {
+                const size_t n = val.lval->size();
+                if (!ctx.charge(1u + n * 2u) || !ctx.charge_bytes(n * sizeof(JinjaVal))) return false;
+                cp = *val.lval;
+            }
             std::string attr;
             if (const JinjaVal* av = kwargs.find("attribute")) attr = av->to_string();
             bool rev = false;
@@ -1628,7 +2048,7 @@ private:
     }
 
     bool eval_expr(const JinjaExpr& e, EvalCtx& ctx, JinjaVal& out) const {
-        if (!ctx.tick()) return false;
+        if (!ctx.charge(1u)) return false;
         if (++ctx.depth > EvalCtx::MAX_DEPTH) {
             ctx.err = "Jinja recursion depth exceeded";
             return false;
@@ -1645,6 +2065,7 @@ private:
                 return true;
             }
             case JinjaExpr::LIST_LIT: {
+                if (!ctx.charge_bytes(e.items.size() * sizeof(JinjaVal))) return false;
                 std::vector<JinjaVal> items;
                 items.reserve(e.items.size());
                 for (const auto& it : e.items) {
@@ -1671,8 +2092,13 @@ private:
                 if (!eval_expr(*e.lhs, ctx, v)) return false;
                 if (e.op == "not") { out = JinjaVal::make_bool(!v.truthy()); return true; }
                 if (e.op == "-") {
-                    if (v.kind == JinjaVal::INT) out = JinjaVal::make_int(-v.ival);
-                    else out = JinjaVal::make_float(-v.as_double());
+                    if (v.kind == JinjaVal::INT) {
+                        if (v.ival == std::numeric_limits<int64_t>::min()) {
+                            ctx.err = "integer overflow in unary minus";
+                            return false;
+                        }
+                        out = JinjaVal::make_int(-v.ival);
+                    } else out = JinjaVal::make_float(-v.as_double());
                     return true;
                 }
                 if (e.op == "+") { out = v; return true; }
@@ -1709,6 +2135,7 @@ private:
                 if (e.op == "in") {
                     bool found = false;
                     if (r.kind == JinjaVal::LIST && r.lval) {
+                        if (!ctx.charge(r.lval->size())) return false;
                         for (const auto& item : *r.lval) {
                             if (jinja_equals(l, item)) { found = true; break; }
                         }
@@ -1721,32 +2148,46 @@ private:
                     return true;
                 }
                 if (e.op == "~") {
-                    std::string ls = l.to_string(), rs = r.to_string();
-                    if (ls.size() + rs.size() > EvalCtx::MAX_OUTPUT) {
-                        ctx.err = "Jinja string concatenation exceeded maximum size";
+                    auto lsegs = l.to_segments();
+                    auto rsegs = r.to_segments();
+                    size_t tot = 0u;
+                    for (const auto& s : lsegs) tot += s.text.size();
+                    for (const auto& s : rsegs) tot += s.text.size();
+                    if (tot > EvalCtx::MAX_OUTPUT || !ctx.charge_bytes(tot)) {
+                        if (ctx.err.empty()) ctx.err = "Jinja string concatenation exceeded maximum size";
                         return false;
                     }
-                    out = JinjaVal::make_str(ls + rs);
+                    append_jinja_segs(lsegs, rsegs);
+                    out = JinjaVal::make_segmented_str(std::move(lsegs));
                     return true;
                 }
                 if (e.op == "+") {
                     if (l.kind == JinjaVal::LIST && r.kind == JinjaVal::LIST && l.lval && r.lval) {
-                        if (l.lval->size() + r.lval->size() > 100000u) {
+                        const size_t ntot = l.lval->size() + r.lval->size();
+                        if (ntot > EvalCtx::MAX_LIST_LEN) {
                             ctx.err = "Jinja list concatenation exceeded maximum size";
                             return false;
                         }
-                        std::vector<JinjaVal> res = *l.lval;
+                        if (!ctx.charge(1u + ntot) || !ctx.charge_bytes(ntot * sizeof(JinjaVal))) return false;
+                        std::vector<JinjaVal> res;
+                        res.reserve(ntot);
+                        res.insert(res.end(), l.lval->begin(), l.lval->end());
                         res.insert(res.end(), r.lval->begin(), r.lval->end());
                         out = JinjaVal::make_list(std::move(res));
                         return true;
                     }
                     if (l.kind == JinjaVal::STR || r.kind == JinjaVal::STR) {
-                        std::string ls = l.to_string(), rs = r.to_string();
-                        if (ls.size() + rs.size() > EvalCtx::MAX_OUTPUT) {
-                            ctx.err = "Jinja string concatenation exceeded maximum size";
+                        auto lsegs = l.to_segments();
+                        auto rsegs = r.to_segments();
+                        size_t tot = 0u;
+                        for (const auto& s : lsegs) tot += s.text.size();
+                        for (const auto& s : rsegs) tot += s.text.size();
+                        if (tot > EvalCtx::MAX_OUTPUT || !ctx.charge_bytes(tot)) {
+                            if (ctx.err.empty()) ctx.err = "Jinja string concatenation exceeded maximum size";
                             return false;
                         }
-                        out = JinjaVal::make_str(ls + rs);
+                        append_jinja_segs(lsegs, rsegs);
+                        out = JinjaVal::make_segmented_str(std::move(lsegs));
                         return true;
                     }
                     if (l.kind == JinjaVal::INT && r.kind == JinjaVal::INT) {
@@ -1773,9 +2214,17 @@ private:
                     return true;
                 }
                 if (e.op == "//") {
+                    /* Exact Python floor division toward -infinity (not C++ truncation toward 0) */
                     if (l.kind == JinjaVal::INT && r.kind == JinjaVal::INT) {
                         if (r.ival == 0) { ctx.err = "division by zero in Jinja"; return false; }
-                        out = JinjaVal::make_int(l.ival / r.ival);
+                        if (l.ival == std::numeric_limits<int64_t>::min() && r.ival == -1) {
+                            ctx.err = "integer overflow in floor division";
+                            return false;
+                        }
+                        int64_t q = l.ival / r.ival;
+                        int64_t rem = l.ival % r.ival;
+                        if (rem != 0 && ((rem < 0) != (r.ival < 0))) --q;
+                        out = JinjaVal::make_int(q);
                     } else {
                         double d = r.as_double();
                         if (d == 0.0) { ctx.err = "division by zero in Jinja"; return false; }
@@ -1784,9 +2233,16 @@ private:
                     return true;
                 }
                 if (e.op == "%") {
+                    /* Exact Python modulo (result sign matches divisor) */
                     if (l.kind == JinjaVal::INT && r.kind == JinjaVal::INT) {
                         if (r.ival == 0) { ctx.err = "modulo by zero in Jinja"; return false; }
-                        out = JinjaVal::make_int(l.ival % r.ival);
+                        if (l.ival == std::numeric_limits<int64_t>::min() && r.ival == -1) {
+                            out = JinjaVal::make_int(0);
+                            return true;
+                        }
+                        int64_t rem = l.ival % r.ival;
+                        if (rem != 0 && ((rem < 0) != (r.ival < 0))) rem += r.ival;
+                        out = JinjaVal::make_int(rem);
                     } else {
                         ctx.err = "unsupported '%' operands in Jinja";
                         return false;
@@ -1824,10 +2280,12 @@ private:
                     return true;
                 }
                 if (obj.kind == JinjaVal::STR && idx.kind == JinjaVal::INT) {
+                    auto chars = utf8_split_chars(obj.sval);
                     int64_t i = idx.ival;
-                    if (i < 0) i += (int64_t)obj.sval.size();
-                    if (i >= 0 && (size_t)i < obj.sval.size()) out = JinjaVal::make_str(obj.sval.substr((size_t)i, 1));
-                    else out = JinjaVal::make_undef();
+                    if (i < 0) i += (int64_t)chars.size();
+                    if (i >= 0 && (size_t)i < chars.size()) {
+                        out = JinjaVal::make_str(chars[(size_t)i], obj.str_allow_special && obj.str_segs.empty());
+                    } else out = JinjaVal::make_undef();
                     return true;
                 }
                 out = JinjaVal::make_undef();
@@ -1836,9 +2294,13 @@ private:
             case JinjaExpr::SLICE: {
                 JinjaVal obj;
                 if (!eval_expr(*e.lhs, ctx, obj)) return false;
+                std::vector<std::string> str_chars;
                 int64_t len = 0;
                 if (obj.kind == JinjaVal::LIST && obj.lval) len = (int64_t)obj.lval->size();
-                else if (obj.kind == JinjaVal::STR) len = (int64_t)obj.sval.size();
+                else if (obj.kind == JinjaVal::STR) {
+                    str_chars = utf8_split_chars(obj.sval);
+                    len = (int64_t)str_chars.size();
+                }
                 int64_t step = 1;
                 if (!e.items.empty()) {
                     JinjaVal sv;
@@ -1861,11 +2323,13 @@ private:
                     if (obj.kind == JinjaVal::LIST && obj.lval) {
                         std::vector<JinjaVal> res;
                         for (int64_t i = a; i < b; i += step) res.push_back((*obj.lval)[(size_t)i]);
+                        if (!ctx.charge(res.size()) || !ctx.charge_bytes(res.size() * sizeof(JinjaVal))) return false;
                         out = JinjaVal::make_list(std::move(res));
                     } else if (obj.kind == JinjaVal::STR) {
                         std::string res;
-                        for (int64_t i = a; i < b; i += step) res.push_back(obj.sval[(size_t)i]);
-                        out = JinjaVal::make_str(std::move(res));
+                        for (int64_t i = a; i < b; i += step) res += str_chars[(size_t)i];
+                        if (!ctx.charge_bytes(res.size())) return false;
+                        out = JinjaVal::make_str(std::move(res), obj.str_allow_special && obj.str_segs.empty());
                     } else out = JinjaVal::make_list();
                 } else {
                     a = std::max<int64_t>(-1, std::min<int64_t>(a, len - 1));
@@ -1873,11 +2337,13 @@ private:
                     if (obj.kind == JinjaVal::LIST && obj.lval) {
                         std::vector<JinjaVal> res;
                         for (int64_t i = a; i > b; i += step) res.push_back((*obj.lval)[(size_t)i]);
+                        if (!ctx.charge(res.size()) || !ctx.charge_bytes(res.size() * sizeof(JinjaVal))) return false;
                         out = JinjaVal::make_list(std::move(res));
                     } else if (obj.kind == JinjaVal::STR) {
                         std::string res;
-                        for (int64_t i = a; i > b; i += step) res.push_back(obj.sval[(size_t)i]);
-                        out = JinjaVal::make_str(std::move(res));
+                        for (int64_t i = a; i > b; i += step) res += str_chars[(size_t)i];
+                        if (!ctx.charge_bytes(res.size())) return false;
+                        out = JinjaVal::make_str(std::move(res), false);
                     } else out = JinjaVal::make_list();
                 }
                 return true;
@@ -1900,7 +2366,6 @@ private:
                 JinjaDict kwargs;
                 if (!eval_args(e.args, ctx, pargs, kwargs)) return false;
 
-                /* Method call obj.method(...) */
                 if (e.lhs->kind == JinjaExpr::ATTR) {
                     JinjaVal obj;
                     if (!eval_expr(*e.lhs->lhs, ctx, obj)) return false;
@@ -1913,31 +2378,38 @@ private:
                             else out = JinjaVal::make_none();
                             return true;
                         }
-                        if (m == "items") {
-                            return eval_filter("items", obj, {}, {}, ctx, out);
-                        }
+                        if (m == "items") return eval_filter("items", obj, {}, {}, ctx, out);
                         if (m == "keys") {
+                            const size_t n = obj.dval->entries.size();
+                            if (!ctx.charge(n) || !ctx.charge_bytes(n * sizeof(JinjaVal))) return false;
                             std::vector<JinjaVal> ks;
-                            for (const auto& kv : obj.dval->entries) ks.push_back(JinjaVal::make_str(kv.first));
+                            ks.reserve(n);
+                            for (const auto& kv : obj.dval->entries) ks.push_back(JinjaVal::make_str(kv.first, false));
                             out = JinjaVal::make_list(std::move(ks));
                             return true;
                         }
                         if (m == "values") {
+                            const size_t n = obj.dval->entries.size();
+                            if (!ctx.charge(n) || !ctx.charge_bytes(n * sizeof(JinjaVal))) return false;
                             std::vector<JinjaVal> vs;
+                            vs.reserve(n);
                             for (const auto& kv : obj.dval->entries) vs.push_back(kv.second);
                             out = JinjaVal::make_list(std::move(vs));
                             return true;
                         }
                     }
                     if (obj.kind == JinjaVal::STR) {
-                        if (m == "strip") { out = JinjaVal::make_str(str_trim(obj.sval)); return true; }
+                        if (m == "strip") {
+                            out = JinjaVal::make_segmented_str(trim_segs(obj.to_segments(), true, true));
+                            return true;
+                        }
                         if (m == "lstrip") {
-                            std::string s = obj.sval; trim_left_ws(s);
-                            out = JinjaVal::make_str(std::move(s)); return true;
+                            out = JinjaVal::make_segmented_str(trim_segs(obj.to_segments(), true, false));
+                            return true;
                         }
                         if (m == "rstrip") {
-                            std::string s = obj.sval; trim_right_ws(s);
-                            out = JinjaVal::make_str(std::move(s)); return true;
+                            out = JinjaVal::make_segmented_str(trim_segs(obj.to_segments(), false, true));
+                            return true;
                         }
                         if (m == "startswith" && !pargs.empty()) {
                             std::string p = pargs[0].to_string();
@@ -1960,16 +2432,24 @@ private:
                             } else {
                                 size_t pos = 0, p = 0;
                                 while ((p = obj.sval.find(sep, pos)) != std::string::npos) {
-                                    parts.push_back(JinjaVal::make_str(obj.sval.substr(pos, p - pos)));
+                                    if (!ctx.charge(1u) || parts.size() >= EvalCtx::MAX_LIST_LEN) {
+                                        if (ctx.err.empty()) ctx.err = "Jinja split exceeded maximum list length";
+                                        return false;
+                                    }
+                                    parts.push_back(JinjaVal::make_str(obj.sval.substr(pos, p - pos), false));
                                     pos = p + sep.size();
                                 }
-                                parts.push_back(JinjaVal::make_str(obj.sval.substr(pos)));
+                                parts.push_back(JinjaVal::make_str(obj.sval.substr(pos), false));
                             }
                             out = JinjaVal::make_list(std::move(parts));
                             return true;
                         }
                     }
                     if (obj.kind == JinjaVal::LIST && obj.lval && m == "append" && !pargs.empty()) {
+                        if (obj.lval->size() >= EvalCtx::MAX_LIST_LEN || !ctx.charge_bytes(sizeof(JinjaVal))) {
+                            if (ctx.err.empty()) ctx.err = "Jinja list exceeded maximum length";
+                            return false;
+                        }
                         obj.lval->push_back(pargs[0]);
                         out = JinjaVal::make_none();
                         return true;
@@ -1978,7 +2458,6 @@ private:
                     return false;
                 }
 
-                /* Builtin or macro call */
                 if (e.lhs->kind == JinjaExpr::VAR) {
                     const std::string& fn = e.lhs->name;
                     if (fn == "namespace") {
@@ -1999,7 +2478,11 @@ private:
                         else if (pargs.size() >= 2) { a = pargs[0].ival; b = pargs[1].ival; }
                         if (pargs.size() >= 3 && pargs[2].ival != 0) step = pargs[2].ival;
                         std::vector<JinjaVal> res;
-                        for (int64_t i = a; (step > 0 ? i < b : i > b) && res.size() < 100000u; i += step) {
+                        for (int64_t i = a; (step > 0 ? i < b : i > b); i += step) {
+                            if (!ctx.charge(1u) || res.size() >= EvalCtx::MAX_LIST_LEN) {
+                                if (ctx.err.empty()) ctx.err = "Jinja range exceeded maximum length";
+                                return false;
+                            }
                             res.push_back(JinjaVal::make_int(i));
                         }
                         out = JinjaVal::make_list(std::move(res));
@@ -2026,11 +2509,12 @@ private:
                             ctx.set_local(pname, JinjaVal::make_undef());
                         }
                     }
-                    std::string rendered;
-                    bool ok = exec_stmts(m->body, ctx, rendered);
+                    std::vector<JinjaSegment> rendered_segs;
+                    size_t rendered_bytes = 0u;
+                    bool ok = exec_stmts(m->body, ctx, rendered_segs, rendered_bytes);
                     ctx.scopes.pop_back();
                     if (!ok) return false;
-                    out = JinjaVal::make_str(std::move(rendered));
+                    out = JinjaVal::make_segmented_str(std::move(rendered_segs));
                     return true;
                 }
                 ctx.err = "object is not callable in Jinja expression";

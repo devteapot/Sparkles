@@ -70,37 +70,75 @@ static double mono_sec_now() {
 }
 
 /* Bounded thread-safe replay cache mapping tool_call_id -> exact generated XML body
- * (verified against function name + canonical arguments JSON) so multi-turn agent loops
- * preserve exact KV/GDN prefix-cache hits without masking client-edited arguments. */
+ * (bounded by BOTH entry count and total memory bytes, verified against function name +
+ * canonical arguments JSON, and budget-checked BEFORE copying into a request!). */
 class ToolReplayCache {
 public:
-    explicit ToolReplayCache(size_t max_entries = 4096u) : max_entries_(max_entries) {}
+    explicit ToolReplayCache(size_t max_entries = 4096u,
+                             size_t max_total_bytes = 16u * 1024u * 1024u,
+                             size_t max_entry_bytes = 1u * 1024u * 1024u)
+        : max_entries_(max_entries),
+          max_total_bytes_(max_total_bytes),
+          max_entry_bytes_(max_entry_bytes) {}
 
     void put(const std::string& call_id, const std::string& name,
              const std::string& canonical_args_json, const std::string& raw_xml_body) {
         if (call_id.empty() || raw_xml_body.empty()) return;
+        const size_t ebytes = call_id.size() + name.size() + canonical_args_json.size() + raw_xml_body.size();
+        if (ebytes > max_entry_bytes_ || ebytes > max_total_bytes_) return;
+
         std::lock_guard<std::mutex> lk(mu_);
         auto it = map_.find(call_id);
         if (it != map_.end()) {
-            it->second = Entry{name, canonical_args_json, raw_xml_body};
+            total_bytes_ -= it->second.bytes;
+            while (total_bytes_ + ebytes > max_total_bytes_ && !order_.empty()) {
+                const std::string& oldest = order_.front();
+                if (oldest == call_id) { order_.pop_front(); order_.push_back(call_id); break; }
+                auto oit = map_.find(oldest);
+                if (oit != map_.end()) { total_bytes_ -= oit->second.bytes; map_.erase(oit); }
+                order_.pop_front();
+            }
+            if (total_bytes_ + ebytes > max_total_bytes_) {
+                map_.erase(it);
+                return;
+            }
+            it->second = Entry{name, canonical_args_json, raw_xml_body, ebytes};
+            total_bytes_ += ebytes;
             return;
         }
-        while (order_.size() >= max_entries_ && !order_.empty()) {
-            map_.erase(order_.front());
+        while ((order_.size() >= max_entries_ || total_bytes_ + ebytes > max_total_bytes_) && !order_.empty()) {
+            auto oit = map_.find(order_.front());
+            if (oit != map_.end()) {
+                total_bytes_ -= oit->second.bytes;
+                map_.erase(oit);
+            }
             order_.pop_front();
         }
         order_.push_back(call_id);
-        map_.emplace(call_id, Entry{name, canonical_args_json, raw_xml_body});
+        map_.emplace(call_id, Entry{name, canonical_args_json, raw_xml_body, ebytes});
+        total_bytes_ += ebytes;
     }
 
-    std::string lookup(const std::string& call_id, const std::string& name,
-                       const std::string& canonical_args_json) const {
-        if (call_id.empty()) return "";
+    /* Check remaining request byte budget BEFORE copying raw XML out of the cache.
+     * Sets budget_exceeded=true if the matching entry would exceed remaining_bytes. */
+    bool lookup_bounded(const std::string& call_id, const std::string& name,
+                        const std::string& canonical_args_json,
+                        size_t remaining_bytes,
+                        std::string& out_xml,
+                        bool& budget_exceeded) const {
+        budget_exceeded = false;
+        out_xml.clear();
+        if (call_id.empty()) return false;
         std::lock_guard<std::mutex> lk(mu_);
         auto it = map_.find(call_id);
-        if (it == map_.end()) return "";
-        if (it->second.name != name || it->second.canonical_args_json != canonical_args_json) return "";
-        return it->second.raw_xml_body;
+        if (it == map_.end()) return false;
+        if (it->second.name != name || it->second.canonical_args_json != canonical_args_json) return false;
+        if (it->second.raw_xml_body.size() > remaining_bytes) {
+            budget_exceeded = true;
+            return false;
+        }
+        out_xml = it->second.raw_xml_body;
+        return true;
     }
 
 private:
@@ -108,8 +146,12 @@ private:
         std::string name;
         std::string canonical_args_json;
         std::string raw_xml_body;
+        size_t      bytes = 0u;
     };
     size_t max_entries_;
+    size_t max_total_bytes_;
+    size_t max_entry_bytes_;
+    size_t total_bytes_ = 0u;
     mutable std::mutex mu_;
     std::deque<std::string> order_;
     std::unordered_map<std::string, Entry> map_;
@@ -707,6 +749,7 @@ struct ParsedTools {
     std::vector<JsonValue>   normalized_tools;
     std::vector<std::string> tools_json;
     ToolParamSchemaMap       param_types;
+    ToolPolicy               policy;
     bool                     parse_tool_calls = false;
 };
 
@@ -831,15 +874,28 @@ static bool parse_tools_and_choice(const JsonValue& body, ParsedTools& out, std:
         const JsonValue* nm = fn ? fn->get("name") : nullptr;
         const JsonValue* params = fn ? fn->get("parameters") : nullptr;
         const JsonValue* props = (params && params->is_object()) ? params->get("properties") : nullptr;
-        if (nm && nm->is_string() && props && props->is_object()) {
-            auto& pmap = out.param_types[nm->sval];
-            for (const auto& kv : props->obj) {
-                std::string stype = infer_schema_type(&kv.second);
-                if (!stype.empty()) pmap[kv.first] = std::move(stype);
+        if (nm && nm->is_string()) {
+            out.policy.allowed_names.insert(nm->sval);
+            if (props && props->is_object()) {
+                auto& pmap = out.param_types[nm->sval];
+                for (const auto& kv : props->obj) {
+                    std::string stype = infer_schema_type(&kv.second);
+                    if (!stype.empty()) pmap[kv.first] = std::move(stype);
+                }
             }
         }
     }
     out.parse_tool_calls = !out.normalized_tools.empty();
+    if (!out.parse_tool_calls) {
+        out.policy.mode = ToolChoiceMode::NONE;
+    } else if (choice_mode == "required") {
+        out.policy.mode = ToolChoiceMode::REQUIRED;
+    } else if (choice_mode == "named") {
+        out.policy.mode = ToolChoiceMode::NAMED;
+        out.policy.required_name = forced_fn_name;
+    } else {
+        out.policy.mode = ToolChoiceMode::AUTO;
+    }
     return true;
 }
 
@@ -847,6 +903,7 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
                                        const ToolReplayCache* replay_cache,
                                        std::vector<ChatToolCall>& out,
                                        size_t& total_text_bytes,
+                                       size_t max_prompt_bytes,
                                        std::string& err) {
     if (!tcv || tcv->is_null()) return true;
     if (!tcv->is_array()) {
@@ -922,8 +979,21 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
             }
         }
 
+        if (total_text_bytes > max_prompt_bytes) {
+            err = "Prompt byte length exceeds context limit";
+            return false;
+        }
         if (replay_cache && !tc.id.empty()) {
-            tc.raw_xml_override = replay_cache->lookup(tc.id, tc.name, args_obj.to_json(false));
+            bool exceeded = false;
+            std::string raw_xml;
+            const size_t remaining = max_prompt_bytes - total_text_bytes;
+            if (replay_cache->lookup_bounded(tc.id, tc.name, args_obj.to_json(false), remaining, raw_xml, exceeded)) {
+                total_text_bytes += raw_xml.size();
+                tc.raw_xml_override = std::move(raw_xml);
+            } else if (exceeded) {
+                err = "Prompt byte length exceeds context limit";
+                return false;
+            }
         }
         out.push_back(std::move(tc));
     }
@@ -998,20 +1068,23 @@ static bool render_via_jinja(const ServerContext& ctx,
         }
     }
 
-    std::string prompt_str;
-    if (!ctx.jinja_tpl->render(globals, prompt_str, &err)) {
+    std::vector<JinjaSegment> segs;
+    if (!ctx.jinja_tpl->render_segments(globals, segs, &err)) {
         return false;
     }
-    if (!ctx.tokenizer->encode_bounded(prompt_str, true, (size_t)max_ctx - 1u, out.token_ids)) {
-        out.truncated_by_limit = true;
-        return true;
+    /* Tokenize each segment with its exact allow_special provenance (template scaffolding = true,
+     * request data such as messages/tool results/tool schemas = false) to preserve anti-injection! */
+    for (const auto& seg : segs) {
+        if (seg.text.empty()) continue;
+        if (!ctx.tokenizer->encode_bounded(seg.text, seg.allow_special, (size_t)max_ctx - 1u, out.token_ids)) {
+            out.truncated_by_limit = true;
+            return true;
+        }
     }
 
-    /* Detect open <think> suffix & record safe turn anchors at <|im_start|> boundaries */
-    const std::string think_o = "<think>";
+    /* Detect open <think> suffix from trailing template-authored token ID */
     out.thinking_prefilled_open =
-        (prompt_str.size() >= think_o.size() &&
-         prompt_str.compare(prompt_str.size() - think_o.size(), think_o.size(), think_o) == 0);
+        (!out.token_ids.empty() && out.token_ids.back() == ctx.tokenizer->think_open_id());
     const int32_t im_start = ctx.tokenizer->im_start_id();
     for (size_t i = 1u; i < out.token_ids.size(); ++i) {
         if (out.token_ids[i] == im_start) {
@@ -1099,7 +1172,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             }
         }
         if (role == "assistant") {
-            if (!parse_assistant_tool_calls(mv.get("tool_calls"), ctx.tool_cache, m.tool_calls, total_text_bytes, cerr)) {
+            if (!parse_assistant_tool_calls(mv.get("tool_calls"), ctx.tool_cache, m.tool_calls,
+                                            total_text_bytes, max_prompt_bytes, cerr)) {
                 send_error(fd, 400, "Bad Request", cerr);
                 return;
             }
@@ -1303,8 +1377,10 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     const uint64_t req_seq = g_cmpl_counter.fetch_add(1ull);
     const std::string cmpl_id = "chatcmpl-" + std::to_string(req_seq);
     const int64_t created = unix_timestamp();
+    const ToolChoiceMode req_tool_mode = ptools.policy.mode;
     StreamTextDecoder decoder(tok, rendered.thinking_prefilled_open, stop_seqs, true, true,
-                              ptools.parse_tool_calls, std::move(ptools.param_types), req_seq);
+                              ptools.parse_tool_calls, std::move(ptools.param_types), req_seq,
+                              std::move(ptools.policy));
 
     auto record_completed_tools = [&]() {
         if (!ctx.tool_cache) return;
@@ -1397,6 +1473,12 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             if (ev.is_token) {
                 comp_toks = ev.completion_tokens;
                 auto d = decoder.push_token(ev.token_id);
+                if (decoder.has_tool_error()) {
+                    had_error = true;
+                    err_msg = decoder.tool_error();
+                    handle->cancel();
+                    break;
+                }
                 if (!emit_delta_chunk(d)) {
                     client_alive = false;
                     handle->cancel();
@@ -1415,7 +1497,10 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
                 finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
                 if (!had_error) {
                     auto tail = decoder.finish();
-                    if (!emit_delta_chunk(tail)) {
+                    if (decoder.has_tool_error()) {
+                        had_error = true;
+                        err_msg = decoder.tool_error();
+                    } else if (!emit_delta_chunk(tail)) {
                         client_alive = false;
                     }
                 }
@@ -1424,9 +1509,15 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         }
 
         if (!had_error) {
-            record_completed_tools();
-            if (decoder.has_tool_calls() && finish_reason == "stop") {
-                finish_reason = "tool_calls";
+            if ((req_tool_mode == ToolChoiceMode::REQUIRED || req_tool_mode == ToolChoiceMode::NAMED) &&
+                !decoder.has_tool_calls()) {
+                had_error = true;
+                err_msg = "Model did not produce a required tool call";
+            } else {
+                record_completed_tools();
+                if (decoder.has_tool_calls() && finish_reason == "stop") {
+                    finish_reason = "tool_calls";
+                }
             }
         }
 
@@ -1478,6 +1569,13 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         if (ev.is_token) {
             comp_toks = ev.completion_tokens;
             auto d = decoder.push_token(ev.token_id);
+            if (decoder.has_tool_error()) {
+                had_error = true;
+                finish_reason = "tool_error";
+                err_msg = decoder.tool_error();
+                handle->cancel();
+                break;
+            }
             full_reasoning += d.reasoning;
             full_content   += d.content;
             if (d.hit_stop) {
@@ -1493,19 +1591,33 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
             if (!had_error) {
                 auto tail = decoder.finish();
-                full_reasoning += tail.reasoning;
-                full_content   += tail.content;
+                if (decoder.has_tool_error()) {
+                    had_error = true;
+                    finish_reason = "tool_error";
+                    err_msg = decoder.tool_error();
+                } else {
+                    full_reasoning += tail.reasoning;
+                    full_content   += tail.content;
+                }
             }
             break;
         }
     }
 
     if (!client_alive) return;
+    if (!had_error &&
+        (req_tool_mode == ToolChoiceMode::REQUIRED || req_tool_mode == ToolChoiceMode::NAMED) &&
+        !decoder.has_tool_calls()) {
+        had_error = true;
+        finish_reason = "tool_error";
+        err_msg = "Model did not produce a required tool call";
+    }
     if (had_error) {
         const bool overloaded = (finish_reason == "overloaded");
-        send_error(fd, overloaded ? 503 : 500,
-                   overloaded ? "Service Unavailable" : "Internal Server Error",
-                   err_msg, "server_error");
+        const bool tool_err   = (finish_reason == "tool_error");
+        send_error(fd, overloaded ? 503 : (tool_err ? 502 : 500),
+                   overloaded ? "Service Unavailable" : (tool_err ? "Bad Gateway" : "Internal Server Error"),
+                   err_msg, tool_err ? "tool_call_error" : "server_error");
         return;
     }
 

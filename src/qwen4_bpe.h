@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace sparkles {
 
@@ -159,6 +160,19 @@ struct CompletedToolCall {
     std::string raw_xml_body;    /* Exact body after leading '\n' inside <tool_call>...</tool_call> */
 };
 
+enum class ToolChoiceMode {
+    NONE = 0,
+    AUTO,
+    REQUIRED,
+    NAMED
+};
+
+struct ToolPolicy {
+    ToolChoiceMode                  mode = ToolChoiceMode::NONE;
+    std::unordered_set<std::string> allowed_names;
+    std::string                     required_name;
+};
+
 /* Streaming UTF-8 + <think>...</think> + Qwen4 <tool_call> Partial JSON + Stop-Sequence processor */
 class StreamTextDecoder {
 public:
@@ -169,7 +183,8 @@ public:
                       bool split_think = true,
                       bool parse_tool_calls = false,
                       ToolParamSchemaMap tool_param_types = {},
-                      uint64_t call_id_seed = 0ull);
+                      uint64_t call_id_seed = 0ull,
+                      ToolPolicy tool_policy = {});
 
     struct Delta {
         std::string                reasoning;
@@ -184,7 +199,9 @@ public:
     /* Flush any buffered text at end of generation (replaces incomplete UTF-8 tails with U+FFFD). */
     Delta finish();
 
-    bool has_tool_calls() const { return tc_next_index_ > 0u; }
+    bool has_tool_calls() const { return !completed_calls_.empty(); }
+    bool has_tool_error() const { return !tc_error_.empty(); }
+    const std::string& tool_error() const { return tc_error_; }
     const std::vector<CompletedToolCall>& completed_tool_calls() const { return completed_calls_; }
 
 private:
@@ -204,6 +221,7 @@ private:
     bool                     parse_tool_calls_ = false;
     ToolParamSchemaMap       tool_param_types_;
     uint64_t                 call_id_seed_ = 0ull;
+    ToolPolicy               tool_policy_;
     std::vector<std::string> stop_seqs_;
     size_t                   max_stop_len_ = 0;
 
@@ -224,6 +242,7 @@ private:
     std::string              tc_buf_;
     std::string              tc_raw_body_;
     std::string              tc_cur_args_json_;
+    std::string              tc_error_;
     std::vector<CompletedToolCall> completed_calls_;
 
     static std::string extract_valid_utf8(std::string& buf, bool flush_all);

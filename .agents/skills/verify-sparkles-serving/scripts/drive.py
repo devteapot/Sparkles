@@ -48,9 +48,21 @@ def _safe_decode_json_body(raw_bytes: bytes) -> tuple[bool, bool, object]:
         return True, False, {"json_error": str(exc), "raw": text}
 
 
+def _check_eof_truncation(resp) -> str | None:
+    """Detect premature EOF when HTTPResponse.read1() returns b'' while Content-Length
+    bytes or chunked transfer-encoding frames are still owed."""
+    rem = getattr(resp, "length", None)
+    if isinstance(rem, int) and rem > 0:
+        return f"truncated HTTP body: {rem} bytes remaining of Content-Length"
+    if getattr(resp, "chunked", False) and not getattr(resp, "isclosed", lambda: True)():
+        return "truncated chunked HTTP body before final zero-length chunk"
+    return None
+
+
 def _read_resp_bytes_lossless(resp) -> tuple[bytes, str | None]:
     """Read HTTP response body using single-recv read1() chunks so any partial body
-    received before a mid-read TCP reset/IncompleteRead is never swallowed by BufferedReader."""
+    received before a mid-read TCP reset/IncompleteRead is never swallowed by BufferedReader,
+    and verify at EOF that no Content-Length/chunked bytes remain owed."""
     buf = bytearray()
     err = None
     reader = getattr(resp, "read1", resp.read)
@@ -58,6 +70,7 @@ def _read_resp_bytes_lossless(resp) -> tuple[bytes, str | None]:
         while True:
             chunk = reader(4096)
             if not chunk:
+                err = _check_eof_truncation(resp)
                 break
             buf.extend(chunk)
     except Exception as exc:
@@ -479,6 +492,9 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
                         if pending:
                             yield bytes(pending)
                             pending.clear()
+                        trunc_err = _check_eof_truncation(resp)
+                        if trunc_err is not None:
+                            raise ValueError(trunc_err)
                         break
                     pending.extend(chunk)
                     while True:

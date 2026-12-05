@@ -6,6 +6,7 @@ can NEVER be orphaned even if supervisor stalls or receives SIGKILL, record exac
 PID + /proc/<pid>/stat start time, and capture the real exit code.
 """
 import ctypes
+import json
 import os
 import signal
 import subprocess
@@ -101,6 +102,11 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
+    def write_exit_record(child_pid: int, child_start: str, rc: int) -> None:
+        payload = json.dumps({"pid": child_pid, "starttime": child_start, "exit_code": rc}) + "\n"
+        atomic_write(os.path.join(state_dir, "server.exit"), payload)
+
+    start_time = ""
     try:
         with open(log_file, "wb") as lf:
             publishing = True
@@ -121,7 +127,7 @@ def main() -> int:
                 publishing = False
                 rc = stop_and_reap(proc, timeout_s=3.0)
                 try:
-                    atomic_write(os.path.join(state_dir, "server.exit"), f"{rc}\n")
+                    write_exit_record(proc.pid, start_time, rc)
                 except OSError:
                     pass
                 raise
@@ -139,13 +145,13 @@ def main() -> int:
                         rc = proc.wait()
                         break
 
-            atomic_write(os.path.join(state_dir, "server.exit"), f"{rc}\n")
+            write_exit_record(proc.pid, start_time, rc)
             return 0
     except BaseException:
         if proc is not None:
             rc = stop_and_reap(proc, timeout_s=3.0)
             try:
-                atomic_write(os.path.join(state_dir, "server.exit"), f"{rc}\n")
+                write_exit_record(proc.pid, start_time, rc)
             except OSError:
                 pass
         return 1

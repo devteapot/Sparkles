@@ -958,12 +958,14 @@ StreamTextDecoder::StreamTextDecoder(const Qwen4Tokenizer* tok,
                                      bool split_think,
                                      bool parse_tool_calls,
                                      ToolParamSchemaMap tool_param_types,
-                                     uint64_t call_id_seed)
+                                     uint64_t call_id_seed,
+                                     ToolPolicy tool_policy)
     : tok_(tok), in_think_(split_think ? start_in_think : false),
       skip_special_(skip_special_in_text), split_think_(split_think),
       parse_tool_calls_(parse_tool_calls),
       tool_param_types_(std::move(tool_param_types)),
       call_id_seed_(call_id_seed),
+      tool_policy_(std::move(tool_policy)),
       stop_seqs_(std::move(stop_seqs))
 {
     for (const auto& s : stop_seqs_) {
@@ -1203,6 +1205,20 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
             tc_cur_name_ = trim_whitespace(tc_buf_.substr(prefix.size(), gt - prefix.size()));
             tc_buf_.erase(0, gt + gt_len);
             if (tc_cur_name_.empty()) {
+                tc_error_ = "Model emitted empty tool function name";
+                tc_state_ = TC_WAIT_CLOSE;
+                break;
+            }
+            /* Enforce tool_choice policy BEFORE emitting any opening delta! */
+            if (tool_policy_.mode == ToolChoiceMode::NAMED && tc_cur_name_ != tool_policy_.required_name) {
+                tc_error_ = "Model attempted disallowed tool '" + tc_cur_name_ +
+                            "' (required '" + tool_policy_.required_name + "')";
+                tc_state_ = TC_WAIT_CLOSE;
+                break;
+            }
+            if (!tool_policy_.allowed_names.empty() &&
+                tool_policy_.allowed_names.find(tc_cur_name_) == tool_policy_.allowed_names.end()) {
+                tc_error_ = "Model attempted unknown or disallowed tool '" + tc_cur_name_ + "'";
                 tc_state_ = TC_WAIT_CLOSE;
                 break;
             }
@@ -1294,23 +1310,24 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
     }
 
     if (closing_tag) {
-        if (tc_opened_ && !tc_closed_) {
-            if (tc_state_ == TC_STREAM_STRING_VAL) {
-                emit_arg_delta(json_escape_inner(tc_buf_) + "\"}");
-            } else if (tc_state_ == TC_BUFFER_TYPED_VAL) {
-                emit_arg_delta(decode_typed_param_json(tc_buf_, tc_cur_param_type_) + "}");
+        /* Require a fully closed <function=...>...</function> call with valid JSON arguments;
+         * NEVER synthesize valid-looking JSON for incomplete or malformed tool calls! */
+        if (tc_error_.empty()) {
+            if (!tc_opened_ || !tc_closed_) {
+                tc_error_ = "Malformed or incomplete tool call before </tool_call>";
             } else {
-                emit_arg_delta(tc_param_count_ == 0u ? "{}" : "}");
+                JsonValue check_jv;
+                if (!JsonParser::parse(tc_cur_args_json_, check_jv) || !check_jv.is_object()) {
+                    tc_error_ = "Assembled tool call arguments are not a valid JSON object";
+                } else {
+                    std::string body = tc_raw_body_;
+                    if (body.size() >= 2u && body[0] == '\r' && body[1] == '\n') body.erase(0, 2u);
+                    else if (!body.empty() && body[0] == '\n') body.erase(0, 1u);
+                    completed_calls_.push_back(CompletedToolCall{
+                        tc_cur_index_, tc_cur_id_, tc_cur_name_, tc_cur_args_json_, std::move(body)
+                    });
+                }
             }
-            tc_closed_ = true;
-        }
-        if (tc_opened_ && tc_closed_) {
-            std::string body = tc_raw_body_;
-            if (body.size() >= 2u && body[0] == '\r' && body[1] == '\n') body.erase(0, 2u);
-            else if (!body.empty() && body[0] == '\n') body.erase(0, 1u);
-            completed_calls_.push_back(CompletedToolCall{
-                tc_cur_index_, tc_cur_id_, tc_cur_name_, tc_cur_args_json_, std::move(body)
-            });
         }
         tc_state_ = TC_OUTSIDE;
         tc_buf_.clear();
@@ -1427,10 +1444,15 @@ StreamTextDecoder::Delta StreamTextDecoder::finish() {
     }
     if (parse_tool_calls_ && tc_state_ != TC_OUTSIDE) {
         advance_tool_parser(d, false);
-        /* Do not synthesize closing '}' if stream was truncated before </tool_call> */
+        /* Generation ended before </tool_call>: fail explicitly rather than emitting a half-closed call! */
+        if (tc_error_.empty()) {
+            tc_error_ = "Generation ended inside an incomplete tool call";
+        }
         tc_state_ = TC_OUTSIDE;
         tc_buf_.clear();
         tc_raw_body_.clear();
+        tc_opened_ = false;
+        tc_closed_ = false;
     }
     if (!pending_reasoning_.empty()) {
         d.reasoning += pending_reasoning_;
