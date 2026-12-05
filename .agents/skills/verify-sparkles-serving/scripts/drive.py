@@ -49,7 +49,12 @@ def _safe_decode_json_body(raw_bytes: bytes) -> tuple[bool, bool, object]:
         return True, False, {"json_error": str(exc), "raw": text}
 
 
-_CHUNK_SIZE_RE = re.compile(rb"^[0-9A-Fa-f]+$")
+_TCHAR = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]"
+_TOKEN = _TCHAR + rb"+"
+_BWS = rb"[ \t]*"
+_QSTR = rb'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
+_CHUNK_EXT = rb"(?:" + _BWS + rb";" + _BWS + _TOKEN + rb"(?:" + _BWS + rb"=" + _BWS + rb"(?:" + _TOKEN + rb"|" + _QSTR + rb"))?)*"
+_CHUNK_LINE_RE = re.compile(rb"^([0-9A-Fa-f]+)" + _CHUNK_EXT + rb"$")
 _TRAILER_FIELD_RE = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+:[\x20\x09\x21-\x7e\x80-\xff]*$")
 
 
@@ -86,12 +91,10 @@ def _iter_resp_bytes_lossless(resp):
                 del buf[:nl + 1]
                 if not line.endswith(b"\r\n"):
                     raise ValueError(f"malformed chunked HTTP body: chunk size missing CRLF: {line!r}")
-                raw_size_line = line[:-2]
-                semi = raw_size_line.find(b";")
-                size_part = raw_size_line[:semi].rstrip(b" \t") if semi != -1 else raw_size_line
-                if not _CHUNK_SIZE_RE.fullmatch(size_part):
-                    raise ValueError(f"malformed chunked HTTP body: invalid chunk size {size_part!r}")
-                chunk_rem = int(size_part, 16)
+                m_chunk = _CHUNK_LINE_RE.fullmatch(line[:-2])
+                if m_chunk is None:
+                    raise ValueError(f"malformed chunked HTTP body: invalid chunk size/ext line {line[:-2]!r}")
+                chunk_rem = int(m_chunk.group(1), 16)
                 state = "TRAILER" if chunk_rem == 0 else "DATA"
             elif state == "DATA":
                 if not buf:

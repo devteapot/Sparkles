@@ -27,7 +27,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -260,7 +259,14 @@ inline JinjaVal::~JinjaVal() {
             return;
         }
         draining = true;
-        struct DrainGuard { bool& f; ~DrainGuard() { f = false; } } dg{draining};
+        struct DrainGuard {
+            bool& f;
+            std::vector<JinjaVal>& p;
+            ~DrainGuard() {
+                std::vector<JinjaVal>().swap(p);
+                f = false;
+            }
+        } dg{draining, pending};
         JinjaVal root;
         root.kind = kind;
         root.lval = std::move(lval);
@@ -1442,7 +1448,13 @@ private:
                        byte_start < cum_ends[hint + 1u]) {
                 idx = hint + 1u;
             } else {
-                auto it = std::upper_bound(cum_ends.begin(), cum_ends.end(), byte_start);
+                size_t probes = 1u;
+                for (size_t t = cum_ends.size(); t > 1u; t >>= 1) ++probes;
+                if (!ctx.charge(probes)) return false;
+                auto begin_it = (hint < cum_ends.size() && byte_start >= cum_ends[hint])
+                                    ? (cum_ends.begin() + (ptrdiff_t)hint)
+                                    : cum_ends.begin();
+                auto it = std::upper_bound(begin_it, cum_ends.end(), byte_start);
                 idx = (size_t)(it - cum_ends.begin());
             }
             while (idx < cum_ends.size()) {
@@ -1740,19 +1752,30 @@ private:
             if (!a.dval || !b.dval || a.dval->entries.size() != b.dval->entries.size()) { res = false; return true; }
             const size_t n = a.dval->entries.size();
             if (n > 16u) {
-                if (!ctx.charge_bytes(n * (sizeof(std::string_view) + sizeof(void*) * 2u))) return false;
-                for (const auto& kv : b.dval->entries) {
-                    if (!ctx.charge(1u + kv.first.size() / 64u)) return false;
-                }
-                std::unordered_map<std::string_view, const JinjaVal*> bmap;
-                bmap.reserve(n);
-                for (const auto& kv : b.dval->entries) bmap.emplace(kv.first, &kv.second);
+                /* Deterministic O(n log n) sort-and-merge (zero hash-collision worst case) */
+                using EntryRef = std::pair<std::string_view, const JinjaVal*>;
+                size_t logn = 1u;
+                for (size_t t = n; t > 1u; t >>= 1) ++logn;
+                if (!ctx.charge_bytes(2u * n * sizeof(EntryRef))) return false;
                 for (const auto& kv : a.dval->entries) {
-                    if (!ctx.charge(1u + kv.first.size() / 64u)) return false;
-                    auto it = bmap.find(kv.first);
-                    if (it == bmap.end()) { res = false; return true; }
+                    if (!ctx.charge(logn * (1u + kv.first.size() / 64u))) return false;
+                }
+                for (const auto& kv : b.dval->entries) {
+                    if (!ctx.charge(logn * (1u + kv.first.size() / 64u))) return false;
+                }
+                std::vector<EntryRef> a_items, b_items;
+                a_items.reserve(n);
+                b_items.reserve(n);
+                for (const auto& kv : a.dval->entries) a_items.emplace_back(kv.first, &kv.second);
+                for (const auto& kv : b.dval->entries) b_items.emplace_back(kv.first, &kv.second);
+                auto key_cmp = [](const EntryRef& x, const EntryRef& y) { return x.first < y.first; };
+                std::sort(a_items.begin(), a_items.end(), key_cmp);
+                std::sort(b_items.begin(), b_items.end(), key_cmp);
+                for (size_t i = 0u; i < n; ++i) {
+                    if (!ctx.charge(1u + std::min(a_items[i].first.size(), b_items[i].first.size()) / 64u)) return false;
+                    if (a_items[i].first != b_items[i].first) { res = false; return true; }
                     bool eq = false;
-                    if (!bounded_jinja_equals(kv.second, *it->second, ctx, eq, depth + 1)) return false;
+                    if (!bounded_jinja_equals(*a_items[i].second, *b_items[i].second, ctx, eq, depth + 1)) return false;
                     if (!eq) { res = false; return true; }
                 }
             } else {
