@@ -254,6 +254,7 @@ struct Qwen4RuntimeOptions {
     uint32_t top_k            = 0;     /* 0 = disabled, 1 = greedy */
     uint64_t seed             = 42;
     std::vector<uint32_t> debug_probe_positions;
+    bool     kv_nvfp4         = false; /* Store QSA K/V cache in QAT-native NVFP4 (VEC16_UE4M3 + FP32 head scale) */
 };
 
 struct Qwen4SamplingParams {

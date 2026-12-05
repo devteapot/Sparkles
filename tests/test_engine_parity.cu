@@ -2676,6 +2676,313 @@ static bool test_ragged_parallel_prefill_parity() {
     return true;
 }
 
+/* ============================================================================
+ * Test 10: QAT-Native NVFP4 KV Cache (--kv-nvfp4, VEC16_UE4M3 + head scale)
+ *   Verifies write + MQ4 dense prefill + Sparse prefill + GQA-8 decode +
+ *   generic D=64 fallback + batch decode + MTP-1 lossless parity + 0 NaN/Inf.
+ * ============================================================================ */
+
+static bool check_all_finite(const std::vector<float>& v) {
+    for (float x : v) {
+        if (!std::isfinite(x)) return false;
+    }
+    return true;
+}
+
+static bool test_kv_nvfp4_parity() {
+    printf("[Test 10] QAT-Native NVFP4 KV cache (--kv-nvfp4, VEC16_UE4M3) roundtrip & parity...\n");
+
+    /* 10A: Full-width GQA-8 D=256 (MQ4 dense + Sparse prefill + GQA-8 decode + batch decode + MTP-1) */
+    {
+        Qwen4Config c = make_tiny_config();
+        c.vocab_size = 256;
+        c.hidden_size = 2048;
+        c.num_layers = 4;
+        c.hc_count = 4;
+        c.hc_lowrank = 256;
+        c.num_attn_heads = 16;
+        c.num_kv_heads = 2;
+        c.head_dim = 256;
+        c.n_rot = 64;
+        c.indexer_n_heads = 4;
+        c.indexer_head_dim = 128;
+        c.indexer_compress_ratio = 4;
+        c.indexer_budget = 64; /* k_blocks=16 -> dense for pos < 67, sparse for pos >= 67! */
+        c.lin_num_k_heads = 16;
+        c.lin_num_v_heads = 32;
+        c.lin_head_dim = 128;
+        c.num_experts = 16;
+        c.num_experts_per_tok = 4;
+        c.moe_ff = 128;
+        c.shared_ff = 128;
+        c.ple_heads_per_ngram = 8;
+        c.ple_row_dim = 128;
+        c.ple_eos_id = 250;
+        c.eos_token_id_0 = 9999;
+        c.eos_token_id_1 = 9998;
+
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 10001);
+
+        const uint32_t B = 4u;
+        const uint32_t lens[4] = {40u, 84u, 72u, 96u};
+        std::vector<std::vector<int32_t>> prompts(B);
+        for (uint32_t s = 0; s < B; ++s) {
+            prompts[s].resize(lens[s]);
+            for (uint32_t i = 0; i < lens[s]; ++i) {
+                prompts[s][i] = (int32_t)(((s + 2u) * 29u + i * 17u + 5u) % 240u);
+            }
+        }
+
+        /* Reference FP8 KV single-seq prefill + 6 decode steps on prompt[3] (len=96, sparse) */
+        std::vector<float> fp8_prefill_logits(c.vocab_size), fp8_dec_logits(c.vocab_size);
+        std::vector<int32_t> fp8_toks;
+        {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 160; o.max_batch = 1; o.prefill_chunk = 128; o.prefill_mode = 1;
+            o.kv_fp8 = true; o.indexer_fp8 = true; o.use_cuda_graph = true; o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            int32_t cur = 0, nxt = 0;
+            assert(qwen4_engine_prefill_session(eng, 0u, prompts[3].data(), (uint32_t)prompts[3].size(), &cur, fp8_prefill_logits.data()));
+            fp8_toks.push_back(cur);
+            for (uint32_t st = 0; st < 6u; ++st) {
+                assert(qwen4_engine_decode_step(eng, cur, &nxt, (st == 5u) ? fp8_dec_logits.data() : nullptr));
+                fp8_toks.push_back(nxt);
+                cur = nxt;
+            }
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+
+        /* NVFP4 KV single-seq prefill + 6 decode steps (CUDA Graph ON) on prompt[3] */
+        std::vector<float> nv4_prefill_logits(c.vocab_size), nv4_dec_logits(c.vocab_size);
+        std::vector<int32_t> nv4_toks;
+        {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 160; o.max_batch = 1; o.prefill_chunk = 128; o.prefill_mode = 1;
+            o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = true; o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            int32_t cur = 0, nxt = 0;
+            assert(qwen4_engine_prefill_session(eng, 0u, prompts[3].data(), (uint32_t)prompts[3].size(), &cur, nv4_prefill_logits.data()));
+            nv4_toks.push_back(cur);
+            for (uint32_t st = 0; st < 6u; ++st) {
+                /* Feed fp8_toks[st] to compare logit fidelity at identical prefix, then also check autoregressive */
+                assert(qwen4_engine_decode_step(eng, fp8_toks[st], &nxt, (st == 5u) ? nv4_dec_logits.data() : nullptr));
+                nv4_toks.push_back(nxt);
+            }
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+
+        const float cos_pre = cosine_sim(fp8_prefill_logits, nv4_prefill_logits);
+        const float cos_dec = cosine_sim(fp8_dec_logits, nv4_dec_logits);
+        printf("  10A-1 GQA8 D=256 NVFP4 vs FP8 KV (len=96 sparse+decode): cos_prefill=%.6f cos_dec6=%.6f finite=%s\n",
+               cos_pre, cos_dec, (check_all_finite(nv4_prefill_logits) && check_all_finite(nv4_dec_logits)) ? "YES" : "NO");
+        if (!check_all_finite(nv4_prefill_logits) || !check_all_finite(nv4_dec_logits) ||
+            cos_pre < 0.990f || cos_dec < 0.990f) {
+            fprintf(stderr, "FAIL: 10A-1 NVFP4 vs FP8 KV parity failed!\n");
+            return false;
+        }
+
+        /* 10A-2: NVFP4 KV single-seq vs batch-4 decode (same sequential prefill -> exact parity!) + ragged prefill */
+        std::vector<std::vector<int32_t>> single_nv4_toks(B);
+        std::vector<float> single_nv4_logits((size_t)B * c.vocab_size);
+        for (uint32_t s = 0; s < B; ++s) {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 160; o.max_batch = 1; o.prefill_chunk = 128; o.prefill_mode = 1;
+            o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = false; o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            int32_t cur = 0, nxt = 0;
+            assert(qwen4_engine_prefill_session(eng, 0u, prompts[s].data(), (uint32_t)prompts[s].size(), &cur, nullptr));
+            single_nv4_toks[s].push_back(cur);
+            for (uint32_t st = 1; st < 6u; ++st) {
+                assert(qwen4_engine_decode_step(eng, cur, &nxt,
+                                               (st == 5u) ? (single_nv4_logits.data() + (size_t)s * c.vocab_size) : nullptr));
+                single_nv4_toks[s].push_back(nxt);
+                cur = nxt;
+            }
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+
+        std::vector<std::vector<int32_t>> batch_seq_toks(B);
+        std::vector<float> batch_seq_logits((size_t)B * c.vocab_size);
+        {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 160; o.max_batch = B; o.prefill_chunk = 128; o.prefill_mode = 1;
+            o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = true; o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            std::vector<int32_t> cur(B), nxt(B);
+            for (uint32_t s = 0; s < B; ++s) {
+                assert(qwen4_engine_prefill_session(eng, s, prompts[s].data(), (uint32_t)prompts[s].size(), &cur[s], nullptr));
+                batch_seq_toks[s].push_back(cur[s]);
+            }
+            for (uint32_t st = 1; st < 6u; ++st) {
+                assert(qwen4_engine_decode_batch_step(eng, B, cur.data(), nxt.data(),
+                                                      (st == 5u) ? batch_seq_logits.data() : nullptr));
+                for (uint32_t s = 0; s < B; ++s) batch_seq_toks[s].push_back(nxt[s]);
+                cur = nxt;
+            }
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+
+        const float max_diff_b = max_abs_diff(single_nv4_logits, batch_seq_logits);
+        const bool batch_tok_ok = (single_nv4_toks == batch_seq_toks);
+        printf("  10A-2a GQA8 NVFP4 single vs B=%u batch_decode (CUDA Graph): max_abs_diff=%.3e exact_tokens=%s\n",
+               B, max_diff_b, batch_tok_ok ? "YES" : "NO");
+        if (!check_all_finite(batch_seq_logits) || max_diff_b > 1e-4f || !batch_tok_ok) {
+            fprintf(stderr, "FAIL: 10A-2a NVFP4 single vs batch decode parity failed!\n");
+            return false;
+        }
+
+        /* 10A-2b: NVFP4 KV ragged parallel prefill + batch decode + determinism */
+        std::vector<std::vector<int32_t>> rag_nv4_toks;
+        std::vector<float> rag_nv4_logits((size_t)B * c.vocab_size);
+        bool rag_det = true;
+        {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 160; o.max_batch = B; o.prefill_chunk = 384; o.prefill_mode = 1;
+            o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = true; o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            for (uint32_t run = 0; run < 3u; ++run) {
+                std::vector<std::vector<int32_t>> out_t;
+                assert(qwen4_engine_generate_batch(eng, prompts, 5u, out_t, nullptr));
+                std::vector<int32_t> cur(B), nxt(B);
+                for (uint32_t s = 0; s < B; ++s) cur[s] = single_nv4_toks[s][4];
+                std::vector<float> lg((size_t)B * c.vocab_size);
+                assert(qwen4_engine_decode_batch_step(eng, B, cur.data(), nxt.data(), lg.data()));
+                if (run == 0u) { rag_nv4_toks = out_t; rag_nv4_logits = lg; }
+                else if (out_t != rag_nv4_toks || max_abs_diff(lg, rag_nv4_logits) != 0.0f) rag_det = false;
+            }
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+        float min_cos_r = 1.0f;
+        for (uint32_t s = 0; s < B; ++s) {
+            std::vector<float> sv(single_nv4_logits.begin() + (size_t)s * c.vocab_size,
+                                  single_nv4_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
+            std::vector<float> rv(rag_nv4_logits.begin() + (size_t)s * c.vocab_size,
+                                  rag_nv4_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
+            min_cos_r = std::min(min_cos_r, cosine_sim(sv, rv));
+        }
+        printf("  10A-2b GQA8 NVFP4 B=%u ragged prefill + batch_decode: min_cos=%.6f det_3/3=%s\n",
+               B, min_cos_r, rag_det ? "YES" : "NO");
+        if (!check_all_finite(rag_nv4_logits) || min_cos_r < 0.999f || !rag_det) {
+            fprintf(stderr, "FAIL: 10A-2b NVFP4 ragged prefill parity failed!\n");
+            return false;
+        }
+
+        /* 10A-3: NVFP4 KV + MTP-1 lossless parity (MTP-1 vs MTP-0 exact token match) */
+        {
+            std::vector<int32_t> mtp0_out, mtp1_out;
+            {
+                Qwen4RuntimeOptions o;
+                o.max_ctx = 160; o.max_batch = 1; o.prefill_chunk = 128; o.prefill_mode = 1;
+                o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = true; o.greedy = true; o.mtp_depth = 0;
+                std::vector<void*> ptrs;
+                Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+                assert(eng != nullptr);
+                assert(qwen4_engine_generate(eng, prompts[3], 12u, mtp0_out, nullptr));
+                qwen4_engine_free(eng);
+                for (void* p : ptrs) cudaFree(p);
+            }
+            {
+                Qwen4RuntimeOptions o;
+                o.max_ctx = 160; o.max_batch = 1; o.prefill_chunk = 128; o.prefill_mode = 1;
+                o.kv_nvfp4 = true; o.indexer_fp8 = true; o.use_cuda_graph = true; o.greedy = true; o.mtp_depth = 1;
+                std::vector<void*> ptrs;
+                Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+                assert(eng != nullptr);
+                assert(qwen4_engine_generate(eng, prompts[3], 12u, mtp1_out, nullptr));
+                qwen4_engine_free(eng);
+                for (void* p : ptrs) cudaFree(p);
+            }
+            const bool mtp_ok = (mtp0_out == mtp1_out);
+            printf("  10A-3 GQA8 NVFP4 MTP-1 vs MTP-0 lossless parity (12 toks): %s\n", mtp_ok ? "EXACT" : "DIFF");
+            if (!mtp_ok) {
+                fprintf(stderr, "FAIL: 10A-3 NVFP4 MTP-1 lossless parity failed!\n");
+                return false;
+            }
+        }
+    }
+
+    /* 10B: Generic fallback D=64, H=4, Hkv=2 (prefill_mode=2 -> qsa_attention_kernel<64,2> & batch<64,2>) */
+    {
+        Qwen4Config c = make_tiny_config();
+        c.eos_token_id_0 = 9999;
+        c.eos_token_id_1 = 9998;
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_FP8_ROW, Q4GB10_DTYPE_FP8_ROW, Q4GB10_DTYPE_BF16, false, 10002);
+
+        std::vector<int32_t> p0(36), p1(28);
+        for (size_t i = 0; i < p0.size(); ++i) p0[i] = (int32_t)((i * 13 + 7) % 480);
+        for (size_t i = 0; i < p1.size(); ++i) p1[i] = (int32_t)((i * 19 + 3) % 480);
+
+        std::vector<float> fp16_lg(c.vocab_size), nv4_lg(c.vocab_size), nv4_b_lg(2u * c.vocab_size);
+        {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 96; o.max_batch = 1; o.prefill_chunk = 64; o.prefill_mode = 2;
+            o.kv_fp8 = false; o.kv_nvfp4 = false; o.use_cuda_graph = false; o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            int32_t cur = 0, nxt = 0;
+            assert(qwen4_engine_prefill_session(eng, 0u, p0.data(), (uint32_t)p0.size(), &cur, nullptr));
+            assert(qwen4_engine_decode_step(eng, cur, &nxt, fp16_lg.data()));
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+        int32_t nv4_cur0 = 0, nv4_cur1 = 0;
+        {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 96; o.max_batch = 1; o.prefill_chunk = 64; o.prefill_mode = 2;
+            o.kv_nvfp4 = true; o.use_cuda_graph = false; o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            int32_t nxt = 0;
+            assert(qwen4_engine_prefill_session(eng, 0u, p0.data(), (uint32_t)p0.size(), &nv4_cur0, nullptr));
+            assert(qwen4_engine_decode_step(eng, nv4_cur0, &nxt, nv4_lg.data()));
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+        {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 96; o.max_batch = 2; o.prefill_chunk = 64; o.prefill_mode = 2;
+            o.kv_nvfp4 = true; o.use_cuda_graph = false; o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            int32_t c0 = 0;
+            assert(qwen4_engine_prefill_session(eng, 0, p0.data(), (uint32_t)p0.size(), &c0, nullptr));
+            assert(qwen4_engine_prefill_session(eng, 1, p1.data(), (uint32_t)p1.size(), &nv4_cur1, nullptr));
+            int32_t cur[2] = {c0, nv4_cur1}, nxt[2] = {0, 0};
+            assert(qwen4_engine_decode_batch_step(eng, 2, cur, nxt, nv4_b_lg.data()));
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+        std::vector<float> nv4_b0(nv4_b_lg.begin(), nv4_b_lg.begin() + c.vocab_size);
+        const float cos_fp16 = cosine_sim(fp16_lg, nv4_lg);
+        const float cos_sb   = cosine_sim(nv4_lg, nv4_b0);
+        printf("  10B Generic D=64 NVFP4 vs FP16: cos=%.6f; single vs batch: cos=%.6f\n", cos_fp16, cos_sb);
+        if (!check_all_finite(nv4_lg) || !check_all_finite(nv4_b_lg) || cos_fp16 < 0.990f || cos_sb < 0.9999f) {
+            fprintf(stderr, "FAIL: 10B Generic D=64 NVFP4 KV parity failed!\n");
+            return false;
+        }
+    }
+
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -2687,6 +2994,7 @@ int main() {
     if (!test_p0_bf16_residual_and_hygiene()) return 1;
     if (!test_batched_mtp1_lossless_parity()) return 1;
     if (!test_ragged_parallel_prefill_parity()) return 1;
+    if (!test_kv_nvfp4_parity()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }

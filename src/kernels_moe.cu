@@ -3814,7 +3814,7 @@ static __global__ void __launch_bounds__(128, 4) moe_reduce_shared_hc_tc_batch_k
             uint2 hi[M_MAX][COL_STRIDE];
             uint2 lo[M_MAX][COL_STRIDE];
         } x;
-        float red[2][2][M_TILES][16][8];
+        float red[2][2][M_TILES][16][9];
     } smem;
 
     const uint32_t tid  = threadIdx.x;
@@ -3922,50 +3922,25 @@ static __global__ void __launch_bounds__(128, 4) moe_reduce_shared_hc_tc_batch_k
     }
     __syncthreads();
 
-    if (kw == 0u) {
-        float sr0, sr1;
-        if constexpr (SH_DTYPE == Q4GB10_DTYPE_FP8_ROW) {
-            sr0 = valid_r0 ? sh_sc[r0] : 0.0f;
-            sr1 = valid_r1 ? sh_sc[r1] : 0.0f;
-        } else {
-            sr0 = sr1 = sh_sc[0];
-        }
+    /* All 4 warps participate with 100% coalesced 128-byte cacheline loads/stores on part & R! */
+    const uint32_t r_col = blockIdx.x * 32u + lane;
+    if (r_col < E) {
+        const uint32_t nw_e = lane >> 4;
+        const uint32_t lr   = lane & 15u;
+        const float sr = (SH_DTYPE == Q4GB10_DTYPE_FP8_ROW) ? sh_sc[r_col] : sh_sc[0];
         const float inv_hc = 1.0f / (float)hc;
-
-        #pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
-            const uint32_t tok0 = (uint32_t)mt * 8u + 2u * t;
-            const uint32_t tok1 = tok0 + 1u;
-
-            if (tok0 < T) {
-                const float sh_g = dev_sigmoid(sh_gate_logit[tok0]);
-                const uint64_t pbase = (uint64_t)tok0 * NS * E;
-                float v0 = (smem.red[0][nw][mt][g][2u * t] + smem.red[1][nw][mt][g][2u * t]) * sr0 * sh_g;
-                float v1 = (smem.red[0][nw][mt][g + 8u][2u * t] + smem.red[1][nw][mt][g + 8u][2u * t]) * sr1 * sh_g;
-                for (uint32_t k = 0; k < NS; ++k) {
-                    if (valid_r0) v0 += part[pbase + (uint64_t)k * E + r0];
-                    if (valid_r1) v1 += part[pbase + (uint64_t)k * E + r1];
-                }
-                for (uint32_t s = 0; s < hc; ++s) {
-                    const float w_inj = 2.0f * dev_sigmoid(inj_logits[(uint64_t)tok0 * hc + s] * inv_hc);
-                    if (valid_r0) R[((uint64_t)tok0 * hc + s) * E + r0] += w_inj * v0;
-                    if (valid_r1) R[((uint64_t)tok0 * hc + s) * E + r1] += w_inj * v1;
-                }
+        for (uint32_t tok = warp; tok < T; tok += 4u) {
+            const uint32_t mt = tok >> 3;
+            const uint32_t lt = tok & 7u;
+            const float sh_g = dev_sigmoid(sh_gate_logit[tok]);
+            float v = (smem.red[0][nw_e][mt][lr][lt] + smem.red[1][nw_e][mt][lr][lt]) * sr * sh_g;
+            const uint64_t pbase = (uint64_t)tok * NS * E + r_col;
+            for (uint32_t k = 0; k < NS; ++k) {
+                v += part[pbase + (uint64_t)k * E];
             }
-            if (tok1 < T) {
-                const float sh_g = dev_sigmoid(sh_gate_logit[tok1]);
-                const uint64_t pbase = (uint64_t)tok1 * NS * E;
-                float v0 = (smem.red[0][nw][mt][g][2u * t + 1u] + smem.red[1][nw][mt][g][2u * t + 1u]) * sr0 * sh_g;
-                float v1 = (smem.red[0][nw][mt][g + 8u][2u * t + 1u] + smem.red[1][nw][mt][g + 8u][2u * t + 1u]) * sr1 * sh_g;
-                for (uint32_t k = 0; k < NS; ++k) {
-                    if (valid_r0) v0 += part[pbase + (uint64_t)k * E + r0];
-                    if (valid_r1) v1 += part[pbase + (uint64_t)k * E + r1];
-                }
-                for (uint32_t s = 0; s < hc; ++s) {
-                    const float w_inj = 2.0f * dev_sigmoid(inj_logits[(uint64_t)tok1 * hc + s] * inv_hc);
-                    if (valid_r0) R[((uint64_t)tok1 * hc + s) * E + r0] += w_inj * v0;
-                    if (valid_r1) R[((uint64_t)tok1 * hc + s) * E + r1] += w_inj * v1;
-                }
+            for (uint32_t s = 0; s < hc; ++s) {
+                const float w_inj = 2.0f * dev_sigmoid(inj_logits[(uint64_t)tok * hc + s] * inv_hc);
+                R[((uint64_t)tok * hc + s) * E + r_col] += w_inj * v;
             }
         }
     }

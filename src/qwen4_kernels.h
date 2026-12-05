@@ -566,7 +566,8 @@ void launch_qsa_attn_prep(
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
     uint32_t pos0, uint32_t T, const DecodeControl* ctrl, float eps, RopeArgs rp,
     uint32_t ik_ring_mask, const uint32_t* d_valid_T, cudaStream_t stream,
-    const int32_t* page_table = nullptr);
+    const int32_t* page_table = nullptr,
+    bool kv_nvfp4 = false, uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr);
 
 void launch_qsa_attn_prep_prefill_f16(
     bool kv_fp8, bool qg_is_bf16,
@@ -577,7 +578,8 @@ void launch_qsa_attn_prep_prefill_f16(
     const float* q_norm, const float* k_norm, const float* idx_q_norm,
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
     uint32_t pos0, uint32_t T, float eps, RopeArgs rp, float q_scale,
-    uint32_t ik_ring_mask, cudaStream_t stream, const int32_t* page_table = nullptr);
+    uint32_t ik_ring_mask, cudaStream_t stream, const int32_t* page_table = nullptr,
+    bool kv_nvfp4 = false, uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr);
 
 void launch_qsa_block_key(
     bool idx_fp8, void* block_key, float* block_key_scale,
@@ -643,7 +645,8 @@ bool launch_qsa_attention_prefill_mq4(
     const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
     const int32_t* d_union_blk, const uint8_t* d_union_mask, const uint32_t* d_union_cnt,
     uint32_t H, uint32_t Hkv, uint32_t pos0, uint32_t T, uint32_t union_stride,
-    cudaStream_t stream, const int32_t* page_table = nullptr);
+    cudaStream_t stream, const int32_t* page_table = nullptr,
+    bool kv_nvfp4 = false, const uint8_t* k_bscale = nullptr, const uint8_t* v_bscale = nullptr);
 
 bool launch_qsa_attention_prefill_sparse_f16(
     bool kv_fp8, __half* d_attn_o_f16,
@@ -651,7 +654,8 @@ bool launch_qsa_attention_prefill_sparse_f16(
     const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
     const int32_t* d_sel_blocks, uint32_t k_blocks,
     uint32_t H, uint32_t Hkv, uint32_t pos0, uint32_t t_off, uint32_t T_sparse,
-    cudaStream_t stream, const int32_t* page_table = nullptr);
+    cudaStream_t stream, const int32_t* page_table = nullptr,
+    bool kv_nvfp4 = false, const uint8_t* k_bscale = nullptr, const uint8_t* v_bscale = nullptr);
 
 bool launch_qsa_attention(
     bool kv_fp8, float* d_attn_o, float* d_attn_part,
@@ -660,7 +664,8 @@ bool launch_qsa_attention(
     const int32_t* d_sel_tokens, const uint32_t* d_n_sel, const uint32_t* d_is_sparse,
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t pos0, uint32_t T,
     const DecodeControl* ctrl, uint32_t sel_stride, uint32_t splits, float scale,
-    cudaStream_t stream, const int32_t* page_table = nullptr);
+    cudaStream_t stream, const int32_t* page_table = nullptr,
+    bool kv_nvfp4 = false, const uint8_t* k_bscale = nullptr, const uint8_t* v_bscale = nullptr);
 
 void launch_qsa_attn_prep_batch_decode(
     bool kv_fp8, float* d_q, float* d_gate, void* k_cache, void* v_cache,
@@ -670,7 +675,8 @@ void launch_qsa_attn_prep_batch_decode(
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
     uint32_t B, const BatchDecodeControl* bctrl, float eps, RopeArgs rp,
     uint32_t ik_ring_mask, uint64_t kv_stride_b, uint64_t kv_scale_stride, uint64_t ik_stride,
-    cudaStream_t stream, const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u);
+    cudaStream_t stream, const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u,
+    bool kv_nvfp4 = false, uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr, uint64_t kv_bscale_stride = 0ull);
 
 void launch_qsa_block_key_batch_decode(
     bool idx_fp8, void* block_key, float* block_key_scale,
@@ -701,7 +707,8 @@ bool launch_qsa_attention_batch_decode(
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t B, const BatchDecodeControl* bctrl,
     uint32_t sel_stride, uint32_t splits, float scale,
     uint64_t kv_stride_b, uint64_t kv_scale_stride, cudaStream_t stream,
-    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u);
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u,
+    bool kv_nvfp4 = false, const uint8_t* k_bscale = nullptr, const uint8_t* v_bscale = nullptr, uint64_t kv_bscale_stride = 0ull);
 
 /* ============================================================================
  * 5. kernels_prefill_hc.cu: HC, Prefill Quant/Epilogue, Embed, MTP, Utils
