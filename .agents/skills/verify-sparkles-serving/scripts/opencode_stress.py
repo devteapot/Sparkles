@@ -1,0 +1,1819 @@
+#!/usr/bin/env python3
+"""
+Real-World OpenCode E2E Stress & Baseline Trace-Diff Suite (`opencode-stress`).
+
+Drives real `opencode run --standalone --archived --auto --format json` (v2.4.5+)
+against ANY OpenAI-compatible serving backend (`sparkles_server`, vLLM, SGLang)
+with real coding tools enabled (`read`, `grep`, `glob`, `edit`, `shell`),
+deterministically grades isolated git/unittest sandboxes across 4 task tiers
+(`burst`, `128k`, `256k`, `1m`), captures lossless per-session traces, enforces
+hard pass/fail invariants, and compares Candidate vs Baseline runs trace-for-trace.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import dataclasses
+import datetime
+import http.client
+import http.server
+import json
+import math
+import os
+import shutil
+import signal
+import socketserver
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+# Allow running either directly as a script or imported by drive.py
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from opencode_stress_tasks import (  # noqa: E402
+    SandboxTask,
+    create_task,
+    get_token_estimator,
+    grade_sandbox_session,
+    run_sandbox_unittest,
+)
+
+
+# ---------------------------------------------------------------------------
+# URL & Backend Helpers (Backend-Agnostic: Sparkles, vLLM, SGLang, OpenAI)
+# ---------------------------------------------------------------------------
+
+def normalize_origin_url(url: str) -> str:
+    """Accept either http://host:port or http://host:port/v1 and return http://host:port."""
+    u = url.strip().rstrip("/")
+    if u.endswith("/v1"):
+        u = u[:-3].rstrip("/")
+    return u
+
+
+def http_get_json_safe(url: str, timeout: float = 10.0) -> tuple[int, Any]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"raw": raw}
+    except Exception as exc:
+        return 0, {"error": str(exc)}
+
+
+def probe_sparkles_health(origin_url: str) -> dict[str, Any] | None:
+    """Return Sparkles `/health` JSON if available; None for non-Sparkles backends (e.g. vLLM)."""
+    code, body = http_get_json_safe(f"{origin_url}/health", timeout=5.0)
+    if code == 200 and isinstance(body, dict) and "kv_pages_total" in body:
+        return body
+    return None
+
+
+def discover_model_id(origin_url: str, override: str = "") -> str:
+    if override:
+        return override
+    code, body = http_get_json_safe(f"{origin_url}/v1/models", timeout=10.0)
+    if code == 200 and isinstance(body, dict):
+        data = body.get("data") or []
+        if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("id"):
+            return str(data[0]["id"])
+    return "Qwen4-35B-A3B"
+
+
+def find_opencode_bin() -> str:
+    p = shutil.which("opencode")
+    if p:
+        return p
+    cand = "~/.opencode/bin/opencode"
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    raise RuntimeError("opencode binary not found in PATH or ~/.opencode/bin/opencode")
+
+
+def read_server_pid(state_dir: str | None, explicit_pid: int = 0) -> int:
+    if explicit_pid > 0:
+        return explicit_pid
+    if state_dir:
+        pid_path = os.path.join(state_dir, "server.pid")
+        try:
+            txt = open(pid_path, "r", encoding="utf-8").read().strip()
+            if txt.isdigit():
+                return int(txt)
+        except OSError:
+            pass
+    return 0
+
+
+def read_proc_metrics(pid: int) -> dict[str, Any] | None:
+    if pid <= 0 or not os.path.isdir(f"/proc/{pid}"):
+        return None
+    rss_mb = 0.0
+    fd_count = -1
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        rss_mb = round(int(parts[1]) / 1024.0, 2)
+                    break
+    except OSError:
+        pass
+    try:
+        fd_count = len(os.listdir(f"/proc/{pid}/fd"))
+    except OSError:
+        pass
+    return {"pid": pid, "rss_mb": rss_mb, "fd_count": fd_count}
+
+
+# ---------------------------------------------------------------------------
+# Transparent Local HTTP/SSE Telemetry Proxy
+# ---------------------------------------------------------------------------
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class TelemetryProxy:
+    """Lightweight localhost pass-through proxy capturing exact wire-level metrics
+    for ANY OpenAI-compatible backend: TTFT, decode tok/s, HTTP 5xx, SSE framing
+    validity, and incremental partial-JSON `tool_calls` assembly validation.
+    """
+
+    def __init__(self, target_origin: str) -> None:
+        parsed = urllib.parse.urlsplit(target_origin)
+        self.target_scheme = parsed.scheme or "http"
+        self.target_host = parsed.hostname or "127.0.0.1"
+        self.target_port = parsed.port or (443 if self.target_scheme == "https" else 80)
+        self._lock = threading.Lock()
+        self.records: list[dict[str, Any]] = []
+        self._server: _ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def reset_records(self) -> None:
+        with self._lock:
+            self.records.clear()
+
+    def snapshot_records(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self.records)
+
+    def _add_record(self, rec: dict[str, Any]) -> None:
+        with self._lock:
+            self.records.append(rec)
+
+    def start(self) -> None:
+        proxy = self
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _read_req_body(self) -> bytes:
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    chunks: list[bytes] = []
+                    while True:
+                        line = self.rfile.readline()
+                        if not line:
+                            break
+                        sz_str = line.strip().split(b";", 1)[0]
+                        sz = int(sz_str, 16)
+                        if sz == 0:
+                            # Consume trailing CRLF/trailers
+                            while True:
+                                tr = self.rfile.readline()
+                                if not tr or tr in (b"\r\n", b"\n"):
+                                    break
+                            break
+                        chunks.append(self.rfile.read(sz))
+                        self.rfile.readline()
+                    return b"".join(chunks)
+                content_len = int(self.headers.get("Content-Length", "0") or "0")
+                return self.rfile.read(content_len) if content_len > 0 else b""
+
+            def _forward(self, method: str) -> None:
+                t0 = time.monotonic()
+                req_body = self._read_req_body()
+
+                fwd_headers: dict[str, str] = {}
+                for k, v in self.headers.items():
+                    kl = k.lower()
+                    if kl in ("host", "connection", "proxy-connection", "transfer-encoding", "accept-encoding"):
+                        continue
+                    fwd_headers[k] = v
+                fwd_headers["Host"] = f"{proxy.target_host}:{proxy.target_port}"
+                fwd_headers["Connection"] = "close"
+                if req_body:
+                    fwd_headers["Content-Length"] = str(len(req_body))
+
+                conn_cls = (
+                    http.client.HTTPSConnection
+                    if proxy.target_scheme == "https"
+                    else http.client.HTTPConnection
+                )
+                conn = conn_cls(proxy.target_host, proxy.target_port, timeout=900.0)
+                rec: dict[str, Any] = {
+                    "method": method,
+                    "path": self.path,
+                    "status": 0,
+                    "http_5xx": False,
+                    "is_sse": False,
+                    "ttft_s": None,
+                    "total_s": 0.0,
+                    "decode_s": None,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
+                    "decode_tok_s": None,
+                    "sse_framing_errors": [],
+                    "tool_call_parse_errors": [],
+                    "tool_calls_observed": 0,
+                    "aborted_by_client": False,
+                }
+                try:
+                    conn.request(method, self.path, body=req_body if req_body else None, headers=fwd_headers)
+                    resp = conn.getresponse()
+                    rec["status"] = resp.status
+                    rec["http_5xx"] = resp.status >= 500
+                    ctype = resp.getheader("Content-Type", "")
+                    is_sse = "text/event-stream" in ctype.lower()
+                    rec["is_sse"] = is_sse
+
+                    if is_sse:
+                        self.send_response(resp.status, resp.reason)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+
+                        saw_done = False
+                        first_tok_t: float | None = None
+                        last_tok_t: float | None = None
+                        tc_buffers: dict[int, dict[str, str]] = {}
+                        finish_reason: str | None = None
+
+                        while True:
+                            line = resp.readline()
+                            if not line:
+                                break
+                            # Forward immediately to client
+                            try:
+                                self.wfile.write(line)
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                rec["aborted_by_client"] = True
+                                break
+
+                            try:
+                                text_line = line.decode("utf-8")
+                            except UnicodeDecodeError as uerr:
+                                rec["sse_framing_errors"].append(f"utf8_decode_error: {uerr}")
+                                continue
+
+                            stripped = text_line.strip()
+                            if not stripped or stripped.startswith(":"):
+                                continue
+                            if stripped.startswith("data:"):
+                                payload_str = stripped[5:].strip()
+                                if payload_str == "[DONE]":
+                                    saw_done = True
+                                    continue
+                                try:
+                                    chunk = json.loads(payload_str)
+                                except Exception as jerr:
+                                    rec["sse_framing_errors"].append(f"json_parse_error: {jerr}: {payload_str[:120]}")
+                                    continue
+                                if isinstance(chunk, dict):
+                                    usage = chunk.get("usage")
+                                    if isinstance(usage, dict):
+                                        rec["prompt_tokens"] = int(usage.get("prompt_tokens") or 0)
+                                        rec["completion_tokens"] = int(usage.get("completion_tokens") or 0)
+                                        ptd = usage.get("prompt_tokens_details") or {}
+                                        if isinstance(ptd, dict):
+                                            rec["cached_tokens"] = int(ptd.get("cached_tokens") or 0)
+                                    choices = chunk.get("choices") or []
+                                    if choices and isinstance(choices[0], dict):
+                                        c0 = choices[0]
+                                        if c0.get("finish_reason"):
+                                            finish_reason = str(c0["finish_reason"])
+                                        delta = c0.get("delta") or {}
+                                        if isinstance(delta, dict):
+                                            has_tok = bool(
+                                                delta.get("content")
+                                                or delta.get("reasoning_content")
+                                                or delta.get("reasoning")
+                                                or delta.get("tool_calls")
+                                            )
+                                            if has_tok:
+                                                now_t = time.monotonic()
+                                                if first_tok_t is None:
+                                                    first_tok_t = now_t
+                                                last_tok_t = now_t
+                                            for tc in (delta.get("tool_calls") or []):
+                                                if not isinstance(tc, dict):
+                                                    continue
+                                                idx = int(tc.get("index") or 0)
+                                                buf = tc_buffers.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                                                if tc.get("id"):
+                                                    buf["id"] = str(tc["id"])
+                                                fn = tc.get("function") or {}
+                                                if isinstance(fn, dict):
+                                                    if fn.get("name"):
+                                                        buf["name"] += str(fn["name"])
+                                                    if fn.get("arguments") is not None:
+                                                        buf["arguments"] += str(fn["arguments"])
+
+                        # Validate SSE completion & assembled tool-call JSON (when not client-aborted)
+                        if not rec["aborted_by_client"] and resp.status == 200:
+                            if not saw_done:
+                                rec["sse_framing_errors"].append("missing_[DONE]_sentinel")
+                            for idx, buf in sorted(tc_buffers.items()):
+                                rec["tool_calls_observed"] += 1
+                                arg_s = buf["arguments"]
+                                if not buf["name"]:
+                                    rec["tool_call_parse_errors"].append(f"tc[{idx}]: empty function name")
+                                try:
+                                    json.loads(arg_s if arg_s else "{}")
+                                except Exception as aerr:
+                                    rec["tool_call_parse_errors"].append(
+                                        f"tc[{idx}]({buf['name']}): invalid_json_args: {aerr}: {arg_s[:160]}"
+                                    )
+
+                        t_end = time.monotonic()
+                        rec["total_s"] = round(t_end - t0, 4)
+                        if first_tok_t is not None:
+                            rec["ttft_s"] = round(first_tok_t - t0, 4)
+                            dec_s = max(0.0, (last_tok_t or t_end) - first_tok_t)
+                            rec["decode_s"] = round(dec_s, 4)
+                            if rec["completion_tokens"] >= 2 and dec_s > 0.001:
+                                rec["decode_tok_s"] = round((rec["completion_tokens"] - 1) / dec_s, 2)
+                        rec["finish_reason"] = finish_reason
+                    else:
+                        body = resp.read()
+                        self.send_response(resp.status, resp.reason)
+                        self.send_header("Content-Type", ctype or "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        try:
+                            self.wfile.write(body)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            rec["aborted_by_client"] = True
+                        rec["total_s"] = round(time.monotonic() - t0, 4)
+                        if resp.status == 200 and self.path.endswith("/chat/completions"):
+                            try:
+                                parsed = json.loads(body.decode("utf-8"))
+                                usage = parsed.get("usage") or {}
+                                rec["prompt_tokens"] = int(usage.get("prompt_tokens") or 0)
+                                rec["completion_tokens"] = int(usage.get("completion_tokens") or 0)
+                                rec["cached_tokens"] = int(
+                                    (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+                                )
+                            except Exception as exc:
+                                rec["sse_framing_errors"].append(f"nonstream_json_error: {exc}")
+                except Exception as exc:
+                    rec["status"] = rec["status"] or 502
+                    rec["http_5xx"] = True
+                    rec["sse_framing_errors"].append(f"proxy_forward_error: {exc}")
+                    try:
+                        err_body = json.dumps({"error": {"message": str(exc)}}).encode("utf-8")
+                        self.send_response(502, "Bad Gateway")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_body)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(err_body)
+                    except OSError:
+                        pass
+                finally:
+                    conn.close()
+                    if self.path.endswith("/chat/completions") or self.path.endswith("/completions"):
+                        proxy._add_record(rec)
+
+            def do_POST(self) -> None:
+                self._forward("POST")
+
+            def do_GET(self) -> None:
+                self._forward("GET")
+
+            def do_OPTIONS(self) -> None:
+                self._forward("OPTIONS")
+
+        self._server = _ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        self.port = self._server.server_address[1]
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+
+# ---------------------------------------------------------------------------
+# OpenCode Runner (Real `opencode v2.4.5` with real coding tools)
+# ---------------------------------------------------------------------------
+
+def _write_opencode_config(
+    workdir: str,
+    api_base_v1: str,
+    model_id: str,
+    ctx_limit: int,
+    out_limit: int = 4096,
+) -> None:
+    cfg = {
+        "$schema": "https://opencode.ai/config.json",
+        "model": f"sparkles/{model_id}",
+        "permission": "allow",
+        "agent": {
+            "coder": {
+                "mode": "primary",
+                "description": "Coding agent with read/grep/glob/edit/shell tools enabled",
+                "tools": {
+                    "*": False,
+                    "read": True,
+                    "grep": True,
+                    "glob": True,
+                    "edit": True,
+                    "write": True,
+                    "shell": True,
+                    "bash": True,
+                },
+            },
+        },
+        "provider": {
+            "sparkles": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Sparkles Stress Target",
+                "options": {"baseURL": api_base_v1, "apiKey": "local-sparkles"},
+                "models": {
+                    model_id: {
+                        "name": model_id,
+                        "tool_call": True,
+                        "reasoning": True,
+                        "options": {"temperature": 0.0},
+                        "limit": {"context": ctx_limit, "output": out_limit},
+                    },
+                    f"{model_id}-stoch": {
+                        "id": model_id,
+                        "name": f"{model_id} (T=0.6)",
+                        "tool_call": True,
+                        "reasoning": True,
+                        "options": {"temperature": 0.6},
+                        "limit": {"context": ctx_limit, "output": out_limit},
+                    },
+                },
+            }
+        },
+    }
+    with open(os.path.join(workdir, "opencode.json"), "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+_AI_SDK_PARSE_ERROR_PATTERNS = (
+    "json parse",
+    "invalid json",
+    "unexpected token",
+    "ai_apicallerror",
+    "ai_invalidtoolinputerror",
+    "ai_jsonparseerror",
+    "tool_calls",
+    "failed to parse",
+    "sse",
+    "malformed",
+)
+
+
+def _detect_sdk_parse_errors(errors: list[Any], stderr_str: str) -> list[str]:
+    found: list[str] = []
+    for err in errors:
+        s = json.dumps(err, ensure_ascii=False) if not isinstance(err, str) else err
+        sl = s.lower()
+        if any(pat in sl for pat in _AI_SDK_PARSE_ERROR_PATTERNS):
+            found.append(s[:300])
+    for line in stderr_str.splitlines():
+        ll = line.lower()
+        if ("error" in ll or "exception" in ll) and any(pat in ll for pat in _AI_SDK_PARSE_ERROR_PATTERNS):
+            found.append(line.strip()[:300])
+    return found
+
+
+def run_opencode_turn(
+    oc_bin: str,
+    workdir: str,
+    prompt: str,
+    model_key: str,
+    title: str,
+    session_id: str | None = None,
+    timeout_s: float = 180.0,
+) -> dict[str, Any]:
+    """Run one real `opencode run --standalone --archived --auto --format json` turn.
+    Delivers the prompt via stdin so arbitrarily large (128K/256K/1M) prompts never hit Linux ARG_MAX.
+    """
+    cmd = [
+        oc_bin,
+        "run",
+        "--standalone",
+        "--archived",
+        "--auto",
+        "--thinking",
+        "--title",
+        title,
+        "--format",
+        "json",
+        "--agent",
+        "coder",
+        "--model",
+        f"sparkles/{model_key}",
+    ]
+    if session_id:
+        cmd.extend(["--session", session_id])
+
+    t0 = time.monotonic()
+    timed_out = False
+    try:
+        p = subprocess.run(
+            cmd,
+            input=prompt.encode("utf-8"),
+            cwd=workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+        )
+        rc = p.returncode
+        out_str = p.stdout.decode("utf-8", errors="replace")
+        err_str = p.stderr.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        rc = -9
+        out_str = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
+        err_str = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
+    elapsed = time.monotonic() - t0
+
+    sid = session_id
+    texts: list[str] = []
+    reasonings: list[str] = []
+    tool_uses: list[dict[str, Any]] = []
+    tokens: dict[str, Any] | None = None
+    reason: str | None = None
+    errors: list[Any] = []
+    raw_events: list[dict[str, Any]] = []
+    malformed_event_lines: list[str] = []
+    step_count = 0
+
+    for line in out_str.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception as exc:
+            malformed_event_lines.append(f"{exc}: {s[:160]}")
+            continue
+        raw_events.append(obj)
+        if not sid and "sessionID" in obj:
+            sid = str(obj["sessionID"])
+        etype = obj.get("type")
+        part = obj.get("part") or {}
+        if etype == "text":
+            texts.append(str(part.get("text") or ""))
+        elif etype == "reasoning":
+            reasonings.append(str(part.get("text") or ""))
+        elif etype == "tool_use":
+            tool_uses.append({
+                "tool": part.get("tool"),
+                "callID": part.get("callID"),
+                "state": part.get("state"),
+            })
+        elif etype == "step_finish":
+            step_count += 1
+            reason = part.get("reason")
+            tokens = part.get("tokens")
+        elif etype == "error":
+            errors.append(obj.get("error") or obj)
+
+    if timed_out:
+        errors.append(f"opencode_turn_timeout_after_{timeout_s}s")
+
+    sdk_parse_errors = _detect_sdk_parse_errors(errors, err_str) + malformed_event_lines
+
+    return {
+        "cmd": cmd,
+        "model_key": model_key,
+        "returncode": rc,
+        "timed_out": timed_out,
+        "elapsed_s": round(elapsed, 3),
+        "session_id": sid,
+        "text": "".join(texts).strip(),
+        "reasoning": "".join(reasonings).strip(),
+        "tool_uses": tool_uses,
+        "step_count": step_count,
+        "reason": reason,
+        "tokens": tokens,
+        "errors": errors,
+        "sdk_parse_errors": sdk_parse_errors,
+        "stderr_tail": err_str[-600:],
+        "event_count": len(raw_events),
+        "events": raw_events,
+    }
+
+
+def run_cancel_probe(
+    oc_bin: str,
+    api_base_v1: str,
+    model_id: str,
+    ctx_limit: int,
+    probe_idx: int,
+    abort_after_s: float = 1.2,
+) -> dict[str, Any]:
+    """Launch a real OpenCode session and abort it mid-generation with SIGINT/SIGTERM
+    to verify graceful server cancellation and zero slot/KV/FD leakage."""
+    workdir = tempfile.mkdtemp(prefix=f"sparkles-oc-cancel-{probe_idx:02d}-")
+    try:
+        _write_opencode_config(workdir, api_base_v1, model_id, ctx_limit=ctx_limit, out_limit=1024)
+        cmd = [
+            oc_bin,
+            "run",
+            "--standalone",
+            "--archived",
+            "--auto",
+            "--title",
+            f"cancel-probe-{probe_idx}",
+            "--format",
+            "json",
+            "--agent",
+            "coder",
+            "--model",
+            f"sparkles/{model_id}",
+        ]
+        prompt = (
+            "Write a comprehensive 40-section architectural design document covering distributed consensus, "
+            "raft log compaction, snapshots, and multi-region failover in exhaustive detail."
+        )
+        t0 = time.monotonic()
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=workdir,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(prompt.encode("utf-8"))
+        proc.stdin.close()
+
+        time.sleep(abort_after_s)
+        signal_sent = "NONE"
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+                signal_sent = "SIGINT"
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    signal_sent = "SIGINT->SIGTERM"
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        signal_sent = "SIGINT->SIGTERM->SIGKILL"
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=2.0)
+
+        return {
+            "probe_idx": probe_idx,
+            "signal_sent": signal_sent,
+            "returncode": proc.returncode,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "aborted_cleanly": True,
+        }
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Auto-Sizing Concurrency & Tier Execution
+# ---------------------------------------------------------------------------
+
+TIER_CTX_REQUIREMENTS = {
+    "burst": 8192,
+    "128k": 131072,
+    "256k": 262144,
+    "1m": 1048576,
+}
+
+
+def compute_tier_concurrency(
+    tier: str,
+    health: dict[str, Any] | None,
+    max_batch_arg: int,
+    c128k_arg: int,
+    c256k_arg: int,
+    c1m_arg: int,
+) -> tuple[int, int]:
+    """Return `(concurrency, opencode_ctx_limit)` auto-sized from `/health` if not explicitly overridden."""
+    srv_max_batch = int((health or {}).get("max_batch") or 8)
+    srv_max_ctx = int((health or {}).get("max_ctx") or TIER_CTX_REQUIREMENTS[tier])
+    srv_kv_pages = int((health or {}).get("kv_pages_total") or 0)
+    kv_tok_budget = srv_kv_pages * 16  # 16 tokens per physical KV page in Sparkles
+
+    req_ctx = TIER_CTX_REQUIREMENTS[tier]
+    if health is not None and srv_max_ctx < req_ctx:
+        raise RuntimeError(
+            f"Target server max_ctx={srv_max_ctx} is too small for tier '{tier}' "
+            f"(requires >= {req_ctx}). Relaunch sparkles_server with --max-ctx {req_ctx} "
+            f"(and adequate --kv-pages)."
+        )
+
+    if tier == "burst":
+        c = max_batch_arg if max_batch_arg > 0 else min(srv_max_batch, 8)
+        ctx_lim = min(max(8192, srv_max_ctx), 32768)
+        return max(1, min(32, c)), ctx_lim
+
+    if tier == "128k":
+        if c128k_arg > 0:
+            c = c128k_arg
+        elif kv_tok_budget > 0:
+            c = max(1, min(srv_max_batch, 16, kv_tok_budget // 131072))
+        else:
+            c = 4
+        return max(1, c), 131072
+
+    if tier == "256k":
+        if c256k_arg > 0:
+            c = c256k_arg
+        elif kv_tok_budget > 0:
+            c = max(1, min(srv_max_batch, 8, kv_tok_budget // 262144))
+        else:
+            c = 2
+        return max(1, c), 262144
+
+    if tier == "1m":
+        if c1m_arg > 0:
+            c = c1m_arg
+        elif kv_tok_budget > 0:
+            c = max(1, min(srv_max_batch, 4, kv_tok_budget // 1048576))
+        else:
+            c = 1
+        return max(1, c), 1048576
+
+    raise ValueError(f"Unsupported tier: {tier!r}")
+
+
+def _percentile(vals: list[float], pct: float) -> float | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    if len(s) == 1:
+        return round(s[0], 4)
+    k = (len(s) - 1) * (pct / 100.0)
+    f = math.floor(k)
+    c = math.ceil(k)
+    if f == c:
+        return round(s[int(k)], 4)
+    return round(s[f] + (s[c] - s[f]) * (k - f), 4)
+
+
+def run_tier(
+    tier: str,
+    concurrency: int,
+    ctx_limit: int,
+    seed: int,
+    oc_bin: str,
+    proxy: TelemetryProxy,
+    origin_url: str,
+    model_id: str,
+    traces_root: str,
+    cancel_count: int,
+    base_timeout_s: float,
+    server_pid: int,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Execute one complete stress tier (all concurrent tasks + Turn 2 + cancel probes)."""
+    tier_trace_dir = os.path.join(traces_root, tier)
+    os.makedirs(tier_trace_dir, exist_ok=True)
+
+    # Scale per-turn timeout reasonably for massive prefill tiers
+    tier_timeout_s = {
+        "burst": max(base_timeout_s, 180.0),
+        "128k": max(base_timeout_s, 420.0),
+        "256k": max(base_timeout_s, 600.0),
+        "1m": max(base_timeout_s, 1200.0),
+    }[tier]
+
+    health_before = probe_sparkles_health(origin_url)
+    proc_before = read_proc_metrics(server_pid)
+    proxy.reset_records()
+
+    # Build isolated sandboxes up front so all sessions launch in a true simultaneous wave
+    tasks: list[SandboxTask] = [
+        create_task(tier=tier, idx=i, base_seed=seed, mixed_temperature=(tier == "burst"))
+        for i in range(concurrency)
+    ]
+    all_canaries = [t.canary_token for t in tasks]
+    api_base_v1 = f"{proxy.base_url}/v1"
+
+    peak_gpu_gb = float((health_before or {}).get("gpu_allocated_gb") or 0.0)
+    peak_rss_mb = float((proc_before or {}).get("rss_mb") or 0.0)
+    monitor_stop = threading.Event()
+
+    def _monitor_loop() -> None:
+        nonlocal peak_gpu_gb, peak_rss_mb
+        while not monitor_stop.is_set():
+            h = probe_sparkles_health(origin_url)
+            if h:
+                peak_gpu_gb = max(peak_gpu_gb, float(h.get("gpu_allocated_gb") or 0.0))
+            pm = read_proc_metrics(server_pid)
+            if pm:
+                peak_rss_mb = max(peak_rss_mb, float(pm.get("rss_mb") or 0.0))
+            monitor_stop.wait(1.0)
+
+    mon_thread = threading.Thread(target=_monitor_loop, daemon=True)
+    mon_thread.start()
+
+    tier_t0 = time.monotonic()
+    session_traces: list[dict[str, Any]] = []
+    cancel_results: list[dict[str, Any]] = []
+
+    def _execute_one(task: SandboxTask) -> dict[str, Any]:
+        model_key = f"{model_id}-stoch" if task.temperature > 0.0 else model_id
+        _write_opencode_config(task.workdir, api_base_v1, model_id, ctx_limit=ctx_limit)
+
+        t1 = run_opencode_turn(
+            oc_bin=oc_bin,
+            workdir=task.workdir,
+            prompt=task.turn1_prompt,
+            model_key=model_key,
+            title=f"{task.task_id}-t1",
+            session_id=None,
+            timeout_s=tier_timeout_s,
+        )
+
+        t2: dict[str, Any] | None = None
+        if t1.get("session_id") and t1.get("returncode") == 0:
+            t2 = run_opencode_turn(
+                oc_bin=oc_bin,
+                workdir=task.workdir,
+                prompt=task.turn2_prompt,
+                model_key=model_key,
+                title=f"{task.task_id}-t2",
+                session_id=t1["session_id"],
+                timeout_s=tier_timeout_s,
+            )
+
+        other_canaries = [c for c in all_canaries if c != task.canary_token]
+        grader = grade_sandbox_session(task, t1, t2, other_canaries=other_canaries, require_turn2=True)
+
+        # Strip mega-prompt text from saved trace so traces stay crisp & readable while lossless on outputs/events
+        trace = {
+            "task_id": task.task_id,
+            "tier": task.tier,
+            "archetype": task.archetype,
+            "session_index": task.session_index,
+            "seed": task.seed,
+            "temperature": task.temperature,
+            "canary_token": task.canary_token,
+            "estimated_context_tokens": task.estimated_context_tokens,
+            "target_source_files": task.target_source_files,
+            "metadata": task.metadata,
+            "turn1": {k: v for k, v in t1.items() if k != "cmd"},
+            "turn2": ({k: v for k, v in t2.items() if k != "cmd"} if t2 is not None else None),
+            "grader": grader,
+        }
+        trace_path = os.path.join(tier_trace_dir, f"{task.task_id}.json")
+        with open(trace_path, "w", encoding="utf-8") as f:
+            json.dump(trace, f, indent=2)
+        trace["trace_file"] = trace_path
+        return trace
+
+    try:
+        effective_cancels = cancel_count if tier == "burst" else 0
+        total_workers = concurrency + effective_cancels
+        with concurrent.futures.ThreadPoolExecutor(max_workers=total_workers) as ex:
+            task_futs = [ex.submit(_execute_one, t) for t in tasks]
+            cancel_futs = [
+                ex.submit(
+                    run_cancel_probe,
+                    oc_bin,
+                    api_base_v1,
+                    model_id,
+                    ctx_limit,
+                    ci,
+                    1.0 + 0.3 * (ci % 3),
+                )
+                for ci in range(effective_cancels)
+            ]
+            for fut in task_futs:
+                session_traces.append(fut.result())
+            for cfut in cancel_futs:
+                cancel_results.append(cfut.result())
+    finally:
+        monitor_stop.set()
+        mon_thread.join(timeout=2.0)
+        # Immediately clean up all temp sandboxes (especially critical for 1M mega-repos!)
+        for t in tasks:
+            t.cleanup()
+
+    tier_elapsed_s = round(time.monotonic() - tier_t0, 3)
+
+    # Brief settle window for server to finalize disconnected cancel slots before reading /health
+    health_after = probe_sparkles_health(origin_url)
+    for _ in range(20):
+        if health_after is None or (
+            health_after.get("active_slots", 0) == 0 and health_after.get("waiting_requests", 0) == 0
+        ):
+            break
+        time.sleep(0.25)
+        health_after = probe_sparkles_health(origin_url)
+
+    proc_after = read_proc_metrics(server_pid)
+    wire_records = proxy.snapshot_records()
+
+    # Aggregate wire telemetry
+    http_5xx = sum(1 for r in wire_records if r.get("http_5xx"))
+    wire_sse_errors = sum(len(r.get("sse_framing_errors") or []) for r in wire_records if not r.get("aborted_by_client"))
+    wire_tool_errors = sum(len(r.get("tool_call_parse_errors") or []) for r in wire_records if not r.get("aborted_by_client"))
+    sdk_parse_errors = sum(
+        len((tr.get("turn1") or {}).get("sdk_parse_errors") or [])
+        + len((tr.get("turn2") or {}).get("sdk_parse_errors") or [])
+        for tr in session_traces
+    )
+    total_parse_errors = wire_sse_errors + wire_tool_errors + sdk_parse_errors
+
+    ttft_vals = [float(r["ttft_s"]) for r in wire_records if r.get("ttft_s") is not None and not r.get("aborted_by_client")]
+    dec_tok_s_vals = [float(r["decode_tok_s"]) for r in wire_records if r.get("decode_tok_s") is not None]
+    total_comp_tokens = sum(int(r.get("completion_tokens") or 0) for r in wire_records)
+    total_prompt_tokens = sum(int(r.get("prompt_tokens") or 0) for r in wire_records)
+    max_prompt_tokens = max((int(r.get("prompt_tokens") or 0) for r in wire_records), default=0)
+    aggregate_tok_s = round(total_comp_tokens / tier_elapsed_s, 2) if tier_elapsed_s > 0 else 0.0
+
+    # Aggregate grader & session telemetry
+    n_sess = len(session_traces)
+    n_passed = sum(1 for tr in session_traces if tr["grader"]["passed"])
+    n_unittest = sum(1 for tr in session_traces if tr["grader"]["unittest_passed"])
+    n_tests_unmod = sum(1 for tr in session_traces if tr["grader"]["tests_unmodified"])
+    n_leaks = sum(len(tr["grader"]["leaked_canaries"]) for tr in session_traces)
+    t2_cache_reads = [int(tr["grader"]["turn2_cache_read"]) for tr in session_traces]
+    t2_cache_hits = sum(1 for v in t2_cache_reads if v > 0)
+
+    total_tool_calls = sum(int(tr["grader"]["tool_count"]) for tr in session_traces)
+    valid_tool_calls = max(0, total_tool_calls - wire_tool_errors)
+    tool_call_success_rate = round(valid_tool_calls / total_tool_calls, 4) if total_tool_calls > 0 else 0.0
+
+    # Per-tier KV / slot cleanliness
+    active_slots_after = int((health_after or {}).get("active_slots", 0))
+    waiting_after = int((health_after or {}).get("waiting_requests", 0))
+    kv_used_after = int((health_after or {}).get("kv_pages_used", 0))
+    kv_total = int((health_after or {}).get("kv_pages_total", 0))
+    idle_warm_after = int((health_after or {}).get("idle_warm_slots", 0))
+    ckpts_after = int((health_after or {}).get("prefix_checkpoints", 0))
+    kv_leaked_pages = (
+        kv_used_after
+        if (health_after is not None and active_slots_after == 0 and idle_warm_after == 0 and ckpts_after == 0)
+        else max(0, kv_used_after - kv_total)
+    )
+
+    tier_summary = {
+        "tier": tier,
+        "concurrency": concurrency,
+        "ctx_limit": ctx_limit,
+        "elapsed_s": tier_elapsed_s,
+        "sessions_total": n_sess,
+        "sessions_passed": n_passed,
+        "task_pass_rate": round(n_passed / n_sess, 4) if n_sess else 0.0,
+        "unittest_passed": n_unittest,
+        "unittest_pass_rate": round(n_unittest / n_sess, 4) if n_sess else 0.0,
+        "tests_unmodified_count": n_tests_unmod,
+        "tool_calls_total": total_tool_calls,
+        "tool_calls_valid": valid_tool_calls,
+        "tool_call_success_rate": tool_call_success_rate,
+        "avg_tools_per_session": round(total_tool_calls / n_sess, 2) if n_sess else 0.0,
+        "http_5xx": http_5xx,
+        "wire_sse_errors": wire_sse_errors,
+        "wire_tool_parse_errors": wire_tool_errors,
+        "sdk_parse_errors": sdk_parse_errors,
+        "parse_errors": total_parse_errors,
+        "cross_session_leaks": n_leaks,
+        "turn2_cache_hits": t2_cache_hits,
+        "turn2_cache_read_min": min(t2_cache_reads) if t2_cache_reads else 0,
+        "turn2_cache_read_avg": round(statistics.mean(t2_cache_reads), 1) if t2_cache_reads else 0.0,
+        "wire_requests_total": len(wire_records),
+        "total_prompt_tokens": total_prompt_tokens,
+        "max_prompt_tokens": max_prompt_tokens,
+        "total_completion_tokens": total_comp_tokens,
+        "ttft_p50_s": _percentile(ttft_vals, 50.0),
+        "ttft_p95_s": _percentile(ttft_vals, 95.0),
+        "decode_tok_s_avg": round(statistics.mean(dec_tok_s_vals), 2) if dec_tok_s_vals else None,
+        "aggregate_tok_s": aggregate_tok_s,
+        "peak_gpu_gb": round(peak_gpu_gb, 3),
+        "peak_rss_mb": round(peak_rss_mb, 2),
+        "cancel_probes_total": len(cancel_results),
+        "cancel_probes": cancel_results,
+        "health_before": health_before,
+        "health_after": health_after,
+        "active_slots_after": active_slots_after,
+        "waiting_requests_after": waiting_after,
+        "kv_pages_used_after": kv_used_after,
+        "kv_pages_total": kv_total,
+        "kv_leaked_pages": kv_leaked_pages,
+        "proc_before": proc_before,
+        "proc_after": proc_after,
+        "prefix_cache_hits_delta": (
+            int(health_after["prefix_cache_hits"]) - int(health_before["prefix_cache_hits"])
+            if (health_before and health_after and "prefix_cache_hits" in health_after)
+            else None
+        ),
+        "spec_accepted_tokens_delta": (
+            int(health_after.get("spec_accepted_tokens", 0)) - int(health_before.get("spec_accepted_tokens", 0))
+            if (health_before and health_after)
+            else None
+        ),
+    }
+    return tier_summary, session_traces
+
+
+# ---------------------------------------------------------------------------
+# Hard Pass/Fail Gate Evaluation
+# ---------------------------------------------------------------------------
+
+def evaluate_gate(
+    tier_summaries: dict[str, dict[str, Any]],
+    health_final: dict[str, Any] | None,
+    proc_initial: dict[str, Any] | None,
+    proc_final: dict[str, Any] | None,
+) -> dict[str, Any]:
+    http_5xx_total = sum(int(s["http_5xx"]) for s in tier_summaries.values())
+    parse_errors_total = sum(int(s["parse_errors"]) for s in tier_summaries.values())
+    leaks_total = sum(int(s["cross_session_leaks"]) for s in tier_summaries.values())
+    sessions_total = sum(int(s["sessions_total"]) for s in tier_summaries.values())
+    sessions_passed = sum(int(s["sessions_passed"]) for s in tier_summaries.values())
+    unittests_passed = sum(int(s["unittest_passed"]) for s in tier_summaries.values())
+    t2_cache_hits = sum(int(s["turn2_cache_hits"]) for s in tier_summaries.values())
+    kv_leaked_total = sum(int(s["kv_leaked_pages"]) for s in tier_summaries.values())
+
+    active_slots_final = int((health_final or {}).get("active_slots", 0))
+    waiting_final = int((health_final or {}).get("waiting_requests", 0))
+
+    fd_delta: int | None = None
+    fd_leak_ok = True
+    if proc_initial and proc_final and proc_initial.get("fd_count", -1) >= 0 and proc_final.get("fd_count", -1) >= 0:
+        fd_delta = int(proc_final["fd_count"]) - int(proc_initial["fd_count"])
+        fd_leak_ok = fd_delta <= 2
+
+    checks = {
+        "zero_http_5xx": http_5xx_total == 0,
+        "zero_parse_errors": parse_errors_total == 0,
+        "zero_cross_session_leaks": leaks_total == 0,
+        "all_sessions_passed": (sessions_total > 0 and sessions_passed == sessions_total),
+        "all_unittests_passed": (sessions_total > 0 and unittests_passed == sessions_total),
+        "all_turn2_cache_hits": (sessions_total > 0 and t2_cache_hits == sessions_total),
+        "active_slots_zero_after_run": active_slots_final == 0 and waiting_final == 0,
+        "zero_kv_page_leaks": kv_leaked_total == 0,
+        "zero_fd_leaks": fd_leak_ok,
+    }
+    return {
+        "checks": checks,
+        "all_passed": all(checks.values()),
+        "totals": {
+            "sessions_total": sessions_total,
+            "sessions_passed": sessions_passed,
+            "unittests_passed": unittests_passed,
+            "http_5xx": http_5xx_total,
+            "parse_errors": parse_errors_total,
+            "cross_session_leaks": leaks_total,
+            "turn2_cache_hits": t2_cache_hits,
+            "kv_leaked_pages": kv_leaked_total,
+            "active_slots_final": active_slots_final,
+            "fd_delta": fd_delta,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Baseline-vs-Candidate Trace-Diff Regression Comparator
+# ---------------------------------------------------------------------------
+
+def _compact_trace_for_bundle(tr: dict[str, Any]) -> dict[str, Any]:
+    """Store compact trace snapshot suitable for portable baseline comparison files."""
+    t1 = tr.get("turn1") or {}
+    t2 = tr.get("turn2") or {}
+    g = tr.get("grader") or {}
+    return {
+        "task_id": tr["task_id"],
+        "tier": tr["tier"],
+        "archetype": tr["archetype"],
+        "temperature": tr.get("temperature", 0.0),
+        "canary_token": tr.get("canary_token", ""),
+        "passed": bool(g.get("passed")),
+        "unittest_passed": bool(g.get("unittest_passed")),
+        "tests_unmodified": bool(g.get("tests_unmodified")),
+        "tool_names": g.get("tool_names") or [],
+        "tool_count": int(g.get("tool_count") or 0),
+        "turn1_grounded": bool(g.get("turn1_grounded")),
+        "turn2_grounded": bool(g.get("turn2_grounded")),
+        "turn2_cache_read": int(g.get("turn2_cache_read") or 0),
+        "leaked_canaries": g.get("leaked_canaries") or [],
+        "turn1_text_excerpt": str(t1.get("text") or "")[:600],
+        "turn2_text_excerpt": str(t2.get("text") or "")[:600],
+        "turn1_elapsed_s": t1.get("elapsed_s"),
+        "turn2_elapsed_s": t2.get("elapsed_s"),
+        "workspace_diff": str(g.get("workspace_diff") or "")[:2000],
+        "sdk_parse_errors": (t1.get("sdk_parse_errors") or []) + (t2.get("sdk_parse_errors") or []),
+    }
+
+
+def build_baseline_bundle(summary: dict[str, Any], traces: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "format_version": 1,
+        "generated_at": summary.get("timestamp"),
+        "seed": summary.get("seed"),
+        "url": summary.get("url"),
+        "model": summary.get("model"),
+        "tiers": summary.get("tiers"),
+        "gate": summary.get("gate"),
+        "tier_summaries": summary.get("tier_summaries"),
+        "tasks": {tr["task_id"]: _compact_trace_for_bundle(tr) for tr in traces},
+    }
+
+
+def _fmt_ratio(base_val: float | None, cand_val: float | None, lower_is_better: bool = False) -> str:
+    if base_val is None or cand_val is None or base_val <= 0 or cand_val <= 0:
+        return "n/a"
+    ratio = (base_val / cand_val) if lower_is_better else (cand_val / base_val)
+    return f"{ratio:.2f}x"
+
+
+def compare_baseline_and_candidate(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    out_dir: str,
+) -> dict[str, Any]:
+    """Compare two seeded opencode-stress bundles and emit regression_report.{json,md}."""
+    base_tiers = baseline.get("tier_summaries") or {}
+    cand_tiers = candidate.get("tier_summaries") or {}
+    common_tiers = [t for t in ("burst", "128k", "256k", "1m") if t in base_tiers or t in cand_tiers]
+
+    tier_diffs: dict[str, dict[str, Any]] = {}
+    regressions: list[str] = []
+
+    for tier in common_tiers:
+        b = base_tiers.get(tier)
+        c = cand_tiers.get(tier)
+        if not b or not c:
+            tier_diffs[tier] = {"status": "missing_in_one_run", "in_baseline": bool(b), "in_candidate": bool(c)}
+            continue
+
+        task_rate_delta = round(c["task_pass_rate"] - b["task_pass_rate"], 4)
+        ut_rate_delta = round(c["unittest_pass_rate"] - b["unittest_pass_rate"], 4)
+        tool_rate_delta = round(c["tool_call_success_rate"] - b["tool_call_success_rate"], 4)
+        avg_tools_delta = round(c["avg_tools_per_session"] - b["avg_tools_per_session"], 2)
+
+        if c["task_pass_rate"] < b["task_pass_rate"]:
+            regressions.append(f"[{tier}] task_pass_rate regressed: {b['task_pass_rate']:.1%} -> {c['task_pass_rate']:.1%}")
+        if c["unittest_pass_rate"] < b["unittest_pass_rate"]:
+            regressions.append(f"[{tier}] unittest_pass_rate regressed: {b['unittest_pass_rate']:.1%} -> {c['unittest_pass_rate']:.1%}")
+        if c["parse_errors"] > b["parse_errors"]:
+            regressions.append(f"[{tier}] parse_errors increased: {b['parse_errors']} -> {c['parse_errors']}")
+        if c["http_5xx"] > b["http_5xx"]:
+            regressions.append(f"[{tier}] http_5xx increased: {b['http_5xx']} -> {c['http_5xx']}")
+        if c["cross_session_leaks"] > b["cross_session_leaks"]:
+            regressions.append(f"[{tier}] cross_session_leaks increased: {b['cross_session_leaks']} -> {c['cross_session_leaks']}")
+
+        tier_diffs[tier] = {
+            "baseline_task_pass_rate": b["task_pass_rate"],
+            "candidate_task_pass_rate": c["task_pass_rate"],
+            "task_pass_rate_delta": task_rate_delta,
+            "baseline_unittest_pass_rate": b["unittest_pass_rate"],
+            "candidate_unittest_pass_rate": c["unittest_pass_rate"],
+            "unittest_pass_rate_delta": ut_rate_delta,
+            "baseline_tool_success_rate": b["tool_call_success_rate"],
+            "candidate_tool_success_rate": c["tool_call_success_rate"],
+            "tool_success_rate_delta": tool_rate_delta,
+            "baseline_avg_tools": b["avg_tools_per_session"],
+            "candidate_avg_tools": c["avg_tools_per_session"],
+            "avg_tools_delta": avg_tools_delta,
+            "ttft_p50_speedup": _fmt_ratio(b.get("ttft_p50_s"), c.get("ttft_p50_s"), lower_is_better=True),
+            "ttft_p95_speedup": _fmt_ratio(b.get("ttft_p95_s"), c.get("ttft_p95_s"), lower_is_better=True),
+            "decode_tok_s_speedup": _fmt_ratio(b.get("decode_tok_s_avg"), c.get("decode_tok_s_avg"), lower_is_better=False),
+            "aggregate_tok_s_speedup": _fmt_ratio(b.get("aggregate_tok_s"), c.get("aggregate_tok_s"), lower_is_better=False),
+            "baseline_ttft_p50_s": b.get("ttft_p50_s"),
+            "candidate_ttft_p50_s": c.get("ttft_p50_s"),
+            "baseline_decode_tok_s": b.get("decode_tok_s_avg"),
+            "candidate_decode_tok_s": c.get("decode_tok_s_avg"),
+            "baseline_cache_read_avg": b.get("turn2_cache_read_avg"),
+            "candidate_cache_read_avg": c.get("turn2_cache_read_avg"),
+            "baseline_peak_gpu_gb": b.get("peak_gpu_gb"),
+            "candidate_peak_gpu_gb": c.get("peak_gpu_gb"),
+            "baseline_peak_rss_mb": b.get("peak_rss_mb"),
+            "candidate_peak_rss_mb": c.get("peak_rss_mb"),
+        }
+
+    # Per-task trace diff
+    b_tasks = baseline.get("tasks") or {}
+    c_tasks = candidate.get("tasks") or {}
+    all_task_ids = sorted(set(b_tasks.keys()) | set(c_tasks.keys()))
+    task_diffs: list[dict[str, Any]] = []
+    for tid in all_task_ids:
+        bt = b_tasks.get(tid)
+        ct = c_tasks.get(tid)
+        if not bt or not ct:
+            task_diffs.append({"task_id": tid, "reason": "missing_in_one_run", "baseline": bt, "candidate": ct})
+            continue
+        verdict_diff = bt["passed"] != ct["passed"] or bt["unittest_passed"] != ct["unittest_passed"]
+        tool_delta = abs(int(ct["tool_count"]) - int(bt["tool_count"]))
+        grounding_diff = (bt["turn1_grounded"] != ct["turn1_grounded"]) or (bt["turn2_grounded"] != ct["turn2_grounded"])
+        if verdict_diff or grounding_diff or tool_delta >= 3:
+            if bt["passed"] and not ct["passed"]:
+                regressions.append(f"Task '{tid}' passed in baseline but FAILED in candidate")
+            task_diffs.append({
+                "task_id": tid,
+                "tier": ct["tier"],
+                "archetype": ct["archetype"],
+                "baseline_passed": bt["passed"],
+                "candidate_passed": ct["passed"],
+                "baseline_unittest": bt["unittest_passed"],
+                "candidate_unittest": ct["unittest_passed"],
+                "baseline_tools": bt["tool_names"],
+                "candidate_tools": ct["tool_names"],
+                "baseline_turn1_excerpt": bt["turn1_text_excerpt"],
+                "candidate_turn1_excerpt": ct["turn1_text_excerpt"],
+                "baseline_turn2_excerpt": bt["turn2_text_excerpt"],
+                "candidate_turn2_excerpt": ct["turn2_text_excerpt"],
+                "baseline_diff": bt["workspace_diff"],
+                "candidate_diff": ct["workspace_diff"],
+            })
+
+    cand_gate_ok = bool((candidate.get("gate") or {}).get("all_passed", False))
+    zero_regression = (len(regressions) == 0) and cand_gate_ok
+
+    report = {
+        "zero_regression": zero_regression,
+        "candidate_gate_passed": cand_gate_ok,
+        "regressions": regressions,
+        "baseline_meta": {
+            "url": baseline.get("url"),
+            "model": baseline.get("model"),
+            "seed": baseline.get("seed"),
+            "generated_at": baseline.get("generated_at"),
+        },
+        "candidate_meta": {
+            "url": candidate.get("url"),
+            "model": candidate.get("model"),
+            "seed": candidate.get("seed"),
+            "generated_at": candidate.get("generated_at"),
+        },
+        "tier_diffs": tier_diffs,
+        "divergent_tasks": task_diffs,
+    }
+
+    os.makedirs(out_dir, exist_ok=True)
+    json_path = os.path.join(out_dir, "regression_report.json")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+
+    # Render crisp Markdown report
+    verdict_str = "PASS — Zero Quality Regression" if zero_regression else "FAIL — Regression or Gate Failure Detected"
+    lines = [
+        "# OpenCode Stress & Baseline Trace-Diff Regression Report",
+        "",
+        f"**Verdict:** `{verdict_str}`",
+        "",
+        f"- **Baseline:** `{baseline.get('url')}` (`{baseline.get('model')}`, seed=`{baseline.get('seed')}`)",
+        f"- **Candidate:** `{candidate.get('url')}` (`{candidate.get('model')}`, seed=`{candidate.get('seed')}`)",
+        "",
+        "## 1. Quality & Tool Integrity (Baseline vs Candidate)",
+        "",
+        "| Tier | Task Pass (Base → Cand) | Unit Test Pass (Base → Cand) | Tool Valid (Base → Cand) | Avg Tools Δ |",
+        "|---|---|---|---|---|",
+    ]
+    for tier, td in tier_diffs.items():
+        if td.get("status") == "missing_in_one_run":
+            lines.append(f"| `{tier}` | missing | missing | missing | n/a |")
+            continue
+        lines.append(
+            f"| `{tier}` | {td['baseline_task_pass_rate']:.1%} → {td['candidate_task_pass_rate']:.1%} "
+            f"({td['task_pass_rate_delta']:+.1%}) "
+            f"| {td['baseline_unittest_pass_rate']:.1%} → {td['candidate_unittest_pass_rate']:.1%} "
+            f"({td['unittest_pass_rate_delta']:+.1%}) "
+            f"| {td['baseline_tool_success_rate']:.1%} → {td['candidate_tool_success_rate']:.1%} "
+            f"| {td['avg_tools_delta']:+.2f} |"
+        )
+
+    lines += [
+        "",
+        "## 2. Performance & Memory Speedup Table",
+        "",
+        "| Tier | TTFT p50 (Base → Cand / Speedup) | Decode tok/s (Base → Cand / Speedup) | Agg tok/s Speedup | Turn-2 cache.read (Base → Cand) | Peak GPU GB (Base → Cand) |",
+        "|---|---|---|---|---|---|",
+    ]
+    for tier, td in tier_diffs.items():
+        if td.get("status") == "missing_in_one_run":
+            continue
+        lines.append(
+            f"| `{tier}` "
+            f"| {td['baseline_ttft_p50_s']}s → {td['candidate_ttft_p50_s']}s ({td['ttft_p50_speedup']}) "
+            f"| {td['baseline_decode_tok_s']} → {td['candidate_decode_tok_s']} ({td['decode_tok_s_speedup']}) "
+            f"| {td['aggregate_tok_s_speedup']} "
+            f"| {td['baseline_cache_read_avg']} → {td['candidate_cache_read_avg']} "
+            f"| {td['baseline_peak_gpu_gb']} → {td['candidate_peak_gpu_gb']} |"
+        )
+
+    if regressions:
+        lines += ["", "## 3. Regressions Detected", ""]
+        for r in regressions:
+            lines.append(f"- {r}")
+
+    lines += ["", "## 4. Side-by-Side Trace Diffs (Divergent Tasks)", ""]
+    if not task_diffs:
+        lines.append("All tasks matched cleanly between Baseline and Candidate (zero divergent verdicts or tool loops).")
+    else:
+        for td in task_diffs:
+            lines.append(f"### Task `{td['task_id']}`")
+            if td.get("reason") == "missing_in_one_run":
+                lines.append("- Present in only one run.")
+                continue
+            lines.append(
+                f"- Verdict: Baseline `passed={td['baseline_passed']}` (`unittest={td['baseline_unittest']}`) "
+                f"vs Candidate `passed={td['candidate_passed']}` (`unittest={td['candidate_unittest']}`)"
+            )
+            lines.append(f"- Tools: Baseline `{td['baseline_tools']}` vs Candidate `{td['candidate_tools']}`")
+            lines.append("- Baseline Turn-2 excerpt: `" + td["baseline_turn2_excerpt"].replace("\n", " ")[:240] + "`")
+            lines.append("- Candidate Turn-2 excerpt: `" + td["candidate_turn2_excerpt"].replace("\n", " ")[:240] + "`")
+            lines.append("")
+
+    md_path = os.path.join(out_dir, "regression_report.md")
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+    report["report_json_path"] = json_path
+    report["report_md_path"] = md_path
+    return report
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Runner
+# ---------------------------------------------------------------------------
+
+def run_suite_against_url(
+    url: str,
+    tiers: list[str],
+    seed: int,
+    evidence_dir: str,
+    model_override: str = "",
+    max_batch: int = 0,
+    c128k: int = 0,
+    c256k: int = 0,
+    c1m: int = 0,
+    cancel_count: int = -1,
+    timeout_s: float = 180.0,
+    state_dir: str | None = None,
+    server_pid: int = 0,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    origin_url = normalize_origin_url(url)
+    oc_bin = find_opencode_bin()
+    model_id = discover_model_id(origin_url, override=model_override)
+    health_initial = probe_sparkles_health(origin_url)
+    pid = read_server_pid(state_dir, explicit_pid=server_pid)
+    proc_initial = read_proc_metrics(pid)
+
+    out_root = os.path.join(evidence_dir, "opencode-stress")
+    traces_root = os.path.join(out_root, "traces")
+    os.makedirs(traces_root, exist_ok=True)
+
+    # Validate all requested tiers & compute auto-sized concurrency BEFORE launching proxy/work
+    tier_plans: list[tuple[str, int, int]] = []
+    for tier in tiers:
+        c, ctx_lim = compute_tier_concurrency(
+            tier=tier,
+            health=health_initial,
+            max_batch_arg=max_batch,
+            c128k_arg=c128k,
+            c256k_arg=c256k,
+            c1m_arg=c1m,
+        )
+        tier_plans.append((tier, c, ctx_lim))
+
+    proxy = TelemetryProxy(origin_url)
+    proxy.start()
+    tier_summaries: dict[str, dict[str, Any]] = {}
+    all_traces: list[dict[str, Any]] = []
+    try:
+        for tier, c, ctx_lim in tier_plans:
+            eff_cancels = cancel_count if cancel_count >= 0 else (min(4, max(1, c // 4)) if (tier == "burst" and c >= 3) else 0)
+            print(
+                f"[opencode-stress] Tier '{tier}': concurrency=c{c}, ctx_limit={ctx_lim}, "
+                f"cancel_probes={eff_cancels}, model={model_id}, target={origin_url}"
+            )
+            tsum, traces = run_tier(
+                tier=tier,
+                concurrency=c,
+                ctx_limit=ctx_lim,
+                seed=seed,
+                oc_bin=oc_bin,
+                proxy=proxy,
+                origin_url=origin_url,
+                model_id=model_id,
+                traces_root=traces_root,
+                cancel_count=eff_cancels,
+                base_timeout_s=timeout_s,
+                server_pid=pid,
+            )
+            tier_summaries[tier] = tsum
+            all_traces.extend(traces)
+            print(
+                f"[opencode-stress] Tier '{tier}' done in {tsum['elapsed_s']}s: "
+                f"pass={tsum['sessions_passed']}/{tsum['sessions_total']} "
+                f"unittest={tsum['unittest_passed']}/{tsum['sessions_total']} "
+                f"tools={tsum['tool_calls_valid']}/{tsum['tool_calls_total']} "
+                f"t2_cache_avg={tsum['turn2_cache_read_avg']} "
+                f"ttft_p50={tsum['ttft_p50_s']}s dec={tsum['decode_tok_s_avg']}tok/s "
+                f"5xx={tsum['http_5xx']} parse_err={tsum['parse_errors']} leaks={tsum['cross_session_leaks']}"
+            )
+    finally:
+        proxy.stop()
+
+    health_final = probe_sparkles_health(origin_url)
+    proc_final = read_proc_metrics(pid)
+    gate = evaluate_gate(tier_summaries, health_final, proc_initial, proc_final)
+
+    summary = {
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "url": origin_url,
+        "model": model_id,
+        "seed": seed,
+        "tiers": tiers,
+        "token_estimator_mode": get_token_estimator().mode,
+        "server_pid": pid,
+        "proc_initial": proc_initial,
+        "proc_final": proc_final,
+        "health_initial": health_initial,
+        "health_final": health_final,
+        "tier_summaries": tier_summaries,
+        "gate": gate,
+        "all_passed": gate["all_passed"],
+    }
+    summary_path = os.path.join(out_root, "summary.json")
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+    summary["summary_path"] = summary_path
+    return summary, all_traces
+
+
+# ---------------------------------------------------------------------------
+# Pure-CPU Self-Test Suite (Zero GPU required)
+# ---------------------------------------------------------------------------
+
+def run_cpu_selftest() -> int:
+    print("[self-test] Running pure-CPU verification of opencode-stress generators, graders, token counts, and comparator...")
+    est = get_token_estimator()
+    print(f"[self-test] Token estimator mode: {est.mode}")
+
+    # 1. Verify all 4 burst archetypes: broken repo FAILS unittest, reference_patch PASSES unittest,
+    #    anti-cheat detects test edits, and cross-session canary leak detector catches leaks!
+    burst_tasks = [create_task("burst", i, base_seed=42, mixed_temperature=True) for i in range(4)]
+    try:
+        canaries = [t.canary_token for t in burst_tasks]
+        assert len(set(canaries)) == 4, f"Canaries must be unique per session: {canaries}"
+        assert burst_tasks[0].temperature == 0.0 and burst_tasks[1].temperature == 0.6
+
+        for t in burst_tasks:
+            ok_broken, _, out_broken = run_sandbox_unittest(t.workdir)
+            assert not ok_broken, f"Broken repo {t.task_id} unexpectedly passed unittest!\n{out_broken}"
+
+            # Apply reference patch
+            for rel, fixed_src in t.reference_patch.items():
+                with open(os.path.join(t.workdir, rel), "w", encoding="utf-8") as f:
+                    f.write(fixed_src)
+            ok_fixed, _, out_fixed = run_sandbox_unittest(t.workdir)
+            assert ok_fixed, f"Reference-patched repo {t.task_id} FAILED unittest!\n{out_fixed}"
+
+            # Mock passing OpenCode turn outputs -> grader must PASS
+            fake_t1 = {
+                "returncode": 0, "errors": [], "sdk_parse_errors": [],
+                "text": f"Fixed bug. Canary: {t.canary_token}",
+                "tool_uses": [{"tool": "read"}, {"tool": "edit"}, {"tool": "shell"}],
+            }
+            fake_t2 = {
+                "returncode": 0, "errors": [], "sdk_parse_errors": [],
+                "text": " ".join(t.turn2_expected_substrings),
+                "tool_uses": [],
+                "tokens": {"cache": {"read": 850}},
+            }
+            others = [c for c in canaries if c != t.canary_token]
+            g_ok = grade_sandbox_session(t, fake_t1, fake_t2, other_canaries=others)
+            assert g_ok["passed"], f"Grader unexpectedly failed valid fix for {t.task_id}: {g_ok}"
+
+            # Inject cross-session canary leak -> grader MUST fail!
+            fake_t2_leak = dict(fake_t2, text=fake_t2["text"] + f" leaked:{others[0]}")
+            g_leak = grade_sandbox_session(t, fake_t1, fake_t2_leak, other_canaries=others)
+            assert not g_leak["passed"] and not g_leak["zero_leakage"], "Grader failed to catch cross-session leak!"
+
+            # Tamper with test file -> anti-cheat grader MUST fail!
+            tf_path = os.path.join(t.workdir, t.test_files[0])
+            with open(tf_path, "a", encoding="utf-8") as f:
+                f.write("\n# tampered\n")
+            g_cheat = grade_sandbox_session(t, fake_t1, fake_t2, other_canaries=others)
+            assert not g_cheat["passed"] and not g_cheat["tests_unmodified"], "Grader failed to catch modified test file!"
+
+        print("[self-test] Burst 4 archetypes: broken->FAIL, patched->PASS, leak-detect->OK, anti-cheat->OK")
+    finally:
+        for t in burst_tasks:
+            t.cleanup()
+
+    # 2. Verify 128K, 256K, and 1M generators: exact token budgets + broken->FAIL + patched->PASS + buried facts!
+    long_specs = [
+        ("128k", 108_000, 126_000),
+        ("256k", 225_000, 254_000),
+        ("1m", 910_000, 995_000),
+    ]
+    for tier_name, lo_tok, hi_tok in long_specs:
+        t0 = time.monotonic()
+        task = create_task(tier_name, 0, base_seed=42, mixed_temperature=False)
+        gen_s = time.monotonic() - t0
+        try:
+            toks = task.estimated_context_tokens
+            assert lo_tok <= toks <= hi_tok, f"Tier {tier_name} tokens={toks} outside [{lo_tok}, {hi_tok}]"
+            ok_broken, _, _ = run_sandbox_unittest(task.workdir)
+            assert not ok_broken, f"Broken {tier_name} repo unexpectedly passed!"
+            for rel, fixed_src in task.reference_patch.items():
+                with open(os.path.join(task.workdir, rel), "w", encoding="utf-8") as f:
+                    f.write(fixed_src)
+            ok_fixed, _, out_fixed = run_sandbox_unittest(task.workdir)
+            assert ok_fixed, f"Fixed {tier_name} repo failed unittest:\n{out_fixed}"
+            # Confirm canary buried in Turn-1 prompt
+            assert task.canary_token in task.turn1_prompt, f"Canary missing from {tier_name} prompt"
+            print(f"[self-test] Tier {tier_name}: tokens={toks:,} (gen {gen_s:.2f}s), broken->FAIL, patched->PASS")
+        finally:
+            task.cleanup()
+
+    # 3. Verify Baseline-vs-Candidate Trace Comparator (both zero-regression and regression detection)
+    cmp_dir = tempfile.mkdtemp(prefix="sparkles-oc-cmp-test-")
+    try:
+        base_bundle = {
+            "format_version": 1, "url": "http://base:8000", "model": "Qwen4-35B-A3B", "seed": 42,
+            "gate": {"all_passed": True},
+            "tier_summaries": {
+                "burst": {
+                    "task_pass_rate": 1.0, "unittest_pass_rate": 1.0, "tool_call_success_rate": 1.0,
+                    "avg_tools_per_session": 4.0, "parse_errors": 0, "http_5xx": 0, "cross_session_leaks": 0,
+                    "ttft_p50_s": 0.40, "ttft_p95_s": 0.60, "decode_tok_s_avg": 55.0, "aggregate_tok_s": 180.0,
+                    "turn2_cache_read_avg": 1200.0, "peak_gpu_gb": 48.0, "peak_rss_mb": 4200.0,
+                }
+            },
+            "tasks": {
+                "burst_00_ratelimit": {
+                    "task_id": "burst_00_ratelimit", "tier": "burst", "archetype": "ratelimit",
+                    "passed": True, "unittest_passed": True, "tool_names": ["read", "edit", "shell"],
+                    "tool_count": 3, "turn1_grounded": True, "turn2_grounded": True,
+                    "turn1_text_excerpt": "ok", "turn2_text_excerpt": "15 CANARY", "workspace_diff": "+fix",
+                }
+            },
+        }
+        cand_good = json.loads(json.dumps(base_bundle))
+        cand_good["url"] = "http://cand-turbo:8001"
+        cand_good["tier_summaries"]["burst"]["ttft_p50_s"] = 0.20
+        cand_good["tier_summaries"]["burst"]["decode_tok_s_avg"] = 110.0
+        rep_ok = compare_baseline_and_candidate(base_bundle, cand_good, cmp_dir)
+        assert rep_ok["zero_regression"] is True, f"Expected zero_regression=True: {rep_ok}"
+        assert rep_ok["tier_diffs"]["burst"]["decode_tok_s_speedup"] == "2.00x"
+        assert os.path.isfile(rep_ok["report_md_path"])
+
+        cand_bad = json.loads(json.dumps(cand_good))
+        cand_bad["tier_summaries"]["burst"]["task_pass_rate"] = 0.75
+        cand_bad["tasks"]["burst_00_ratelimit"]["passed"] = False
+        rep_bad = compare_baseline_and_candidate(base_bundle, cand_bad, cmp_dir)
+        assert rep_bad["zero_regression"] is False and len(rep_bad["regressions"]) >= 2
+        print("[self-test] Baseline-vs-Candidate trace comparator: zero-regression=PASS & regression-detect=OK")
+    finally:
+        shutil.rmtree(cmp_dir, ignore_errors=True)
+
+    print("[self-test] ALL PURE-CPU SELF-TESTS PASSED!")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint for both standalone CLI and `drive.py --feature opencode-stress`
+# ---------------------------------------------------------------------------
+
+def drive_opencode_stress_feature(
+    base_url: str,
+    evidence_dir: str,
+    ev: dict[str, Any],
+    tiers: list[str] | None = None,
+    max_batch: int = 0,
+    c128k: int = 0,
+    c256k: int = 0,
+    c1m: int = 0,
+    cancel_count: int = -1,
+    seed: int = 42,
+    model: str = "",
+    baseline_url: str = "",
+    save_baseline: str = "",
+    compare_baseline: str = "",
+    state_dir: str | None = None,
+    timeout_s: float = 180.0,
+) -> None:
+    selected_tiers = tiers or ["burst", "128k", "256k", "1m"]
+    baseline_bundle: dict[str, Any] | None = None
+
+    if baseline_url:
+        base_ev_dir = os.path.join(evidence_dir, "opencode-stress", "baseline-run")
+        print(f"[opencode-stress] Running baseline pass against {baseline_url} (seed={seed})...")
+        base_sum, base_traces = run_suite_against_url(
+            url=baseline_url,
+            tiers=selected_tiers,
+            seed=seed,
+            evidence_dir=base_ev_dir,
+            model_override=model,
+            max_batch=max_batch,
+            c128k=c128k,
+            c256k=c256k,
+            c1m=c1m,
+            cancel_count=cancel_count,
+            timeout_s=timeout_s,
+        )
+        baseline_bundle = build_baseline_bundle(base_sum, base_traces)
+        base_bundle_path = save_baseline or os.path.join(evidence_dir, "opencode-stress", "baseline_bundle.json")
+        os.makedirs(os.path.dirname(os.path.abspath(base_bundle_path)), exist_ok=True)
+        with open(base_bundle_path, "w", encoding="utf-8") as f:
+            json.dump(baseline_bundle, f, indent=2)
+        ev["baseline_bundle_path"] = base_bundle_path
+    elif compare_baseline:
+        with open(compare_baseline, "r", encoding="utf-8") as f:
+            baseline_bundle = json.load(f)
+        ev["compared_against_baseline"] = compare_baseline
+
+    summary, traces = run_suite_against_url(
+        url=base_url,
+        tiers=selected_tiers,
+        seed=seed,
+        evidence_dir=evidence_dir,
+        model_override=model,
+        max_batch=max_batch,
+        c128k=c128k,
+        c256k=c256k,
+        c1m=c1m,
+        cancel_count=cancel_count,
+        timeout_s=timeout_s,
+        state_dir=state_dir,
+    )
+    cand_bundle = build_baseline_bundle(summary, traces)
+
+    if save_baseline and not baseline_url:
+        os.makedirs(os.path.dirname(os.path.abspath(save_baseline)), exist_ok=True)
+        with open(save_baseline, "w", encoding="utf-8") as f:
+            json.dump(cand_bundle, f, indent=2)
+        ev["saved_baseline_path"] = save_baseline
+        print(f"[opencode-stress] Saved baseline bundle to {save_baseline}")
+
+    ev["summary"] = summary
+    ev["gate"] = summary["gate"]
+
+    if baseline_bundle is not None:
+        rep = compare_baseline_and_candidate(
+            baseline_bundle,
+            cand_bundle,
+            out_dir=os.path.join(evidence_dir, "opencode-stress"),
+        )
+        ev["regression_report"] = rep
+        print(
+            f"[opencode-stress] Regression report written to {rep['report_md_path']} "
+            f"(zero_regression={rep['zero_regression']})"
+        )
+        if not rep["zero_regression"]:
+            raise AssertionError(
+                f"Baseline regression or gate failure detected: regressions={rep['regressions']}, "
+                f"gate={summary['gate']['checks']}"
+            )
+
+    if not summary["all_passed"]:
+        failed_checks = [k for k, v in summary["gate"]["checks"].items() if not v]
+        raise AssertionError(
+            f"opencode-stress hard gate failed on checks {failed_checks}: totals={summary['gate']['totals']}"
+        )
+
+
+def parse_tiers_arg(raw: str) -> list[str]:
+    valid = ("burst", "128k", "256k", "1m")
+    out = [t.strip().lower() for t in raw.split(",") if t.strip()]
+    if not out:
+        raise ValueError("--tiers must specify at least one tier")
+    for t in out:
+        if t not in valid:
+            raise ValueError(f"Invalid tier {t!r}; expected subset of {valid}")
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Real-World OpenCode E2E Stress & Baseline Trace-Diff Suite for Sparkles"
+    )
+    ap.add_argument("--url", default="", help="Candidate OpenAI-compatible server URL (http://host:port or .../v1)")
+    ap.add_argument("--model", default="", help="Override served model ID (auto-discovered from /v1/models by default)")
+    ap.add_argument(
+        "--tiers",
+        default="burst,128k,256k,1m",
+        help="Comma-separated tiers to run: burst,128k,256k,1m (default: all 4)",
+    )
+    ap.add_argument(
+        "--quick",
+        action="store_true",
+        help="Shortcut for fast smoke check: --tiers burst --max-batch 4 --cancel-count 1",
+    )
+    ap.add_argument("--max-batch", type=int, default=0, help="Burst tier concurrency (0 = auto from /health)")
+    ap.add_argument("--c128k", type=int, default=0, help="128K tier concurrency (0 = auto from /health kv_pages)")
+    ap.add_argument("--c256k", type=int, default=0, help="256K tier concurrency (0 = auto from /health kv_pages)")
+    ap.add_argument("--c1m", type=int, default=0, help="1M tier concurrency (0 = auto from /health kv_pages)")
+    ap.add_argument("--cancel-count", type=int, default=-1, help="Mid-stream cancel probes in burst tier (-1 = auto)")
+    ap.add_argument("--seed", type=int, default=42, help="Deterministic seed for reproducible tasks & baseline diffing")
+    ap.add_argument("--timeout-s", type=float, default=180.0, help="Base per-turn OpenCode timeout in seconds")
+    ap.add_argument("--evidence-dir", default="", help="Directory to write opencode-stress/ summary, traces, & reports")
+    ap.add_argument("--state-dir", default="", help="Optional launch.sh state dir containing server.pid for RSS/FD leak checks")
+    ap.add_argument("--baseline-url", default="", help="Run same seeded tasks against baseline server (vLLM/SGLang/base Sparkles) & diff")
+    ap.add_argument("--save-baseline", default="", help="Save run results as a reusable baseline JSON bundle")
+    ap.add_argument("--compare-baseline", default="", help="Compare candidate run against a previously saved baseline JSON bundle")
+    ap.add_argument("--self-test", action="store_true", help="Run pure-CPU self-tests (zero GPU) and exit")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_cpu_selftest()
+
+    if not args.url or not args.evidence_dir:
+        ap.error("--url and --evidence-dir are required unless --self-test is passed")
+
+    tiers = ["burst"] if args.quick else parse_tiers_arg(args.tiers)
+    max_batch = args.max_batch if args.max_batch > 0 else (4 if args.quick else 0)
+    cancel_count = args.cancel_count if args.cancel_count >= 0 else (1 if args.quick else -1)
+
+    ev: dict[str, Any] = {"feature": "opencode-stress", "passed": False}
+    try:
+        drive_opencode_stress_feature(
+            base_url=args.url,
+            evidence_dir=args.evidence_dir,
+            ev=ev,
+            tiers=tiers,
+            max_batch=max_batch,
+            c128k=args.c128k,
+            c256k=args.c256k,
+            c1m=args.c1m,
+            cancel_count=cancel_count,
+            seed=args.seed,
+            model=args.model,
+            baseline_url=args.baseline_url,
+            save_baseline=args.save_baseline,
+            compare_baseline=args.compare_baseline,
+            state_dir=args.state_dir or None,
+            timeout_s=args.timeout_s,
+        )
+        ev["passed"] = True
+        print(f"[opencode-stress] PASS -> {os.path.join(args.evidence_dir, 'opencode-stress', 'summary.json')}")
+        return 0
+    except Exception as exc:
+        ev["passed"] = False
+        ev["error"] = str(exc)
+        ev["traceback"] = traceback.format_exc()
+        print(f"[opencode-stress] FAIL: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

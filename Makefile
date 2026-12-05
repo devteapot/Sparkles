@@ -28,7 +28,7 @@ KERNEL_OBJS  := $(patsubst src/%.cu,$(BUILD_DIR)/%.o,$(KERNEL_SRCS))
 ENGINE_OBJS  := $(BUILD_DIR)/qwen4_engine.o $(BUILD_DIR)/dflash2.o $(KERNEL_OBJS)
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(BUILD_DIR)/qwen4_bpe.o
 
-.PHONY: all server clean test test-serving
+.PHONY: all server clean test test-serving test-opencode-stress test-opencode-stress-quick test-opencode-stress-selftest
 
 all: $(ENGINE) $(SERVER)
 
@@ -81,6 +81,66 @@ test: $(TEST_BIN) $(ENGINE)
 
 test-serving: $(SERVING_TEST_BIN)
 	./$(SERVING_TEST_BIN)
+
+SKILL_DIR       := .agents/skills/verify-sparkles-serving/scripts
+STRESS_TIERS    ?= burst,128k,256k,1m
+STRESS_SEED     ?= 42
+STRESS_ARGS     ?=
+SERVER_ARGS     ?= --max-batch 16 --max-ctx 1048576 --kv-pages 0
+QUICK_SRV_ARGS  ?= --max-batch 8 --max-ctx 16384 --kv-pages 4096
+BASELINE_URL    ?=
+SAVE_BASELINE   ?=
+COMPARE_BASELINE ?=
+EVIDENCE_DIR    ?=
+
+test-opencode-stress-selftest:
+	python3 $(SKILL_DIR)/opencode_stress.py --self-test
+
+test-opencode-stress-quick: $(SERVER)
+	flock /tmp/qwen4_gpu.lock bash -euo pipefail -c '\
+	  RUN_ID="opencode-stress-quick-$$(date +%Y%m%d-%H%M%S)-$$$$"; \
+	  STATE_DIR="/tmp/sparkles-verify-state/$${RUN_ID}"; \
+	  EVID_DIR="$(if $(EVIDENCE_DIR),$(EVIDENCE_DIR),/tmp/sparkles-verify-evidence/$${RUN_ID})"; \
+	  mkdir -p "$${STATE_DIR}" "$${EVID_DIR}"; \
+	  CLEANED=0; \
+	  cleanup() { if [[ "$${CLEANED}" == "0" ]]; then CLEANED=1; $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" || true; fi; }; \
+	  trap cleanup EXIT INT TERM; \
+	  $(SKILL_DIR)/launch.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" $(QUICK_SRV_ARGS); \
+	  URL="$$(cat "$${STATE_DIR}/server.url")"; \
+	  EXTRA=(); \
+	  if [[ -n "$(BASELINE_URL)" ]]; then EXTRA+=(--baseline-url "$(BASELINE_URL)"); fi; \
+	  if [[ -n "$(SAVE_BASELINE)" ]]; then EXTRA+=(--save-baseline "$(SAVE_BASELINE)"); fi; \
+	  if [[ -n "$(COMPARE_BASELINE)" ]]; then EXTRA+=(--compare-baseline "$(COMPARE_BASELINE)"); fi; \
+	  RC=0; \
+	  python3 $(SKILL_DIR)/drive.py --url "$${URL}" --state-dir "$${STATE_DIR}" \
+	    --feature opencode-stress --quick --seed "$(STRESS_SEED)" \
+	    --evidence-dir "$${EVID_DIR}" $${EXTRA[@]+"$${EXTRA[@]}"} $(STRESS_ARGS) || RC=$$?; \
+	  CLEANED=1; \
+	  $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}"; \
+	  exit $${RC}'
+
+test-opencode-stress: $(SERVER)
+	flock /tmp/qwen4_gpu.lock bash -euo pipefail -c '\
+	  RUN_ID="opencode-stress-$$(date +%Y%m%d-%H%M%S)-$$$$"; \
+	  STATE_DIR="/tmp/sparkles-verify-state/$${RUN_ID}"; \
+	  EVID_DIR="$(if $(EVIDENCE_DIR),$(EVIDENCE_DIR),/tmp/sparkles-verify-evidence/$${RUN_ID})"; \
+	  mkdir -p "$${STATE_DIR}" "$${EVID_DIR}"; \
+	  CLEANED=0; \
+	  cleanup() { if [[ "$${CLEANED}" == "0" ]]; then CLEANED=1; $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" || true; fi; }; \
+	  trap cleanup EXIT INT TERM; \
+	  $(SKILL_DIR)/launch.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" $(SERVER_ARGS); \
+	  URL="$$(cat "$${STATE_DIR}/server.url")"; \
+	  EXTRA=(); \
+	  if [[ -n "$(BASELINE_URL)" ]]; then EXTRA+=(--baseline-url "$(BASELINE_URL)"); fi; \
+	  if [[ -n "$(SAVE_BASELINE)" ]]; then EXTRA+=(--save-baseline "$(SAVE_BASELINE)"); fi; \
+	  if [[ -n "$(COMPARE_BASELINE)" ]]; then EXTRA+=(--compare-baseline "$(COMPARE_BASELINE)"); fi; \
+	  RC=0; \
+	  python3 $(SKILL_DIR)/drive.py --url "$${URL}" --state-dir "$${STATE_DIR}" \
+	    --feature opencode-stress --tiers "$(STRESS_TIERS)" --seed "$(STRESS_SEED)" \
+	    --evidence-dir "$${EVID_DIR}" $${EXTRA[@]+"$${EXTRA[@]}"} $(STRESS_ARGS) || RC=$$?; \
+	  CLEANED=1; \
+	  $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}"; \
+	  exit $${RC}'
 
 clean:
 	rm -rf $(BUILD_DIR)
