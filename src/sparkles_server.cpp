@@ -1152,6 +1152,8 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"max_batch\":" << qwen4_engine_max_batch(ctx.engine) << ","
         << "\"max_ctx\":" << qwen4_engine_max_ctx(ctx.engine) << ","
         << "\"paged_kv\":" << (qwen4_engine_is_paged_kv(ctx.engine) ? "true" : "false") << ","
+        << "\"kv_fp8\":" << (qwen4_engine_is_kv_fp8(ctx.engine) ? "true" : "false") << ","
+        << "\"kv_nvfp4\":" << (qwen4_engine_is_kv_nvfp4(ctx.engine) ? "true" : "false") << ","
         << "\"active_slots\":" << st.active_slots << ","
         << "\"decoding_slots\":" << st.decoding_slots << ","
         << "\"prefilling_slots\":" << st.prefilling_slots << ","
@@ -2547,7 +2549,8 @@ static void print_usage(const char* prog) {
         "  --ple-dir <dir>              HF safetensors dir for external PLE shards\n"
         "  --ple-fp8-file <path>        Pre-baked PLEFP8 binary file (~2.7s warm load)\n"
         "  --ple-fp8                    Quantize PLE table on-GPU to FP8 E4M3\n"
-        "  --kv-fp8                     FP8 E4M3 QSA KV cache (recommended)\n"
+        "  --kv-fp8                     FP8 E4M3 QSA KV cache (default)\n"
+        "  --kv-nvfp4                   QAT-native NVFP4 QSA KV cache (~1.76x smaller KV pool, -21%% KL, 1M paged)\n"
         "  --indexer-fp8                FP8 E4M3 QSA indexer pool (recommended)\n"
         "  --gdn-state-bf16             Store GDN recurrent state S in BF16 (saves ~1 GB @ c32, +13-21%% c16-c32)\n"
         "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
@@ -2611,8 +2614,14 @@ int main(int argc, char** argv) {
             opts.ple_fp8 = true;
         } else if (strcmp(a, "--kv-fp8") == 0) {
             opts.kv_fp8 = true;
+            opts.kv_nvfp4 = false;
         } else if (strcmp(a, "--no-kv-fp8") == 0) {
             opts.kv_fp8 = false;
+        } else if (strcmp(a, "--kv-nvfp4") == 0) {
+            opts.kv_nvfp4 = true;
+            opts.kv_fp8 = false;
+        } else if (strcmp(a, "--no-kv-nvfp4") == 0) {
+            opts.kv_nvfp4 = false;
         } else if (strcmp(a, "--indexer-fp8") == 0) {
             opts.indexer_fp8 = true;
         } else if (strcmp(a, "--no-indexer-fp8") == 0) {
@@ -2752,8 +2761,9 @@ int main(int argc, char** argv) {
     }
 
     double load_s = 0.0;
-    fprintf(stderr, "[sparkles_server] Loading model %s (max_batch=%u, max_ctx=%u, paged_kv=%d)...\n",
-            model_path.c_str(), opts.max_batch, opts.max_ctx, opts.paged_kv ? 1 : 0);
+    const char* kv_mode = opts.kv_nvfp4 ? "nvfp4" : (opts.kv_fp8 ? "fp8" : "fp16");
+    fprintf(stderr, "[sparkles_server] Loading model %s (max_batch=%u, max_ctx=%u, paged_kv=%d, kv=%s)...\n",
+            model_path.c_str(), opts.max_batch, opts.max_ctx, opts.paged_kv ? 1 : 0, kv_mode);
     Qwen4Engine* eng = qwen4_engine_load(
         model_path.c_str(),
         ple_dir.empty() ? nullptr : ple_dir.c_str(),

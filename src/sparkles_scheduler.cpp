@@ -225,12 +225,31 @@ struct PageKeyHash {
     }
 };
 
-/* Radix tree node covering one full 16-token KV page (enables O(L/16) exact prefix lookup) */
+/* Radix tree node covering one full 16-token KV page (enables O(L/16) exact prefix lookup).
+ * Uses an explicit iterative destructor so deep 1M-token paths (~65,536 pages) never overflow the thread stack. */
 struct RadixNode {
     int32_t  page_id = -1;
     uint64_t checkpoint_id = 0ull; /* Non-zero if a CheckpointEntry ends at this exact page boundary */
     uint64_t last_used_tick = 0ull;
     std::unordered_map<PageKey, std::unique_ptr<RadixNode>, PageKeyHash> children;
+
+    ~RadixNode() {
+        if (children.empty()) return;
+        std::vector<std::unique_ptr<RadixNode>> stack;
+        stack.reserve(children.size());
+        for (auto& kv : children) {
+            if (kv.second) stack.push_back(std::move(kv.second));
+        }
+        children.clear();
+        while (!stack.empty()) {
+            std::unique_ptr<RadixNode> cur = std::move(stack.back());
+            stack.pop_back();
+            for (auto& kv : cur->children) {
+                if (kv.second) stack.push_back(std::move(kv.second));
+            }
+            cur->children.clear();
+        }
+    }
 };
 
 struct ReuseProbeResult {
@@ -588,23 +607,39 @@ struct SparklesScheduler::Impl {
         sl.state     = SlotState::FREE;
     }
 
-    /* Prune evicted checkpoint from the Radix Tree in O(depth) and delete all empty dead branches */
-    bool prune_radix_path(RadixNode* node, const std::vector<int32_t>& toks,
-                          uint32_t pg, uint32_t full_pages, uint64_t ckpt_id, bool is_root) {
-        if (!node) return true;
-        if (pg == full_pages) {
-            if (node->checkpoint_id == ckpt_id) node->checkpoint_id = 0ull;
-        } else {
+    /* Prune evicted checkpoint from the Radix Tree iteratively in O(depth) time and O(1) call-stack space,
+     * deleting all empty dead branches cleanly even for 1M+ token contexts (~65,536 pages). */
+    void prune_radix_path(RadixNode* root, const std::vector<int32_t>& toks,
+                          uint32_t full_pages, uint64_t ckpt_id) {
+        if (!root) return;
+        std::vector<std::pair<RadixNode*, PageKey>> trail;
+        trail.reserve(full_pages);
+        RadixNode* cur = root;
+        for (uint32_t pg = 0u; pg < full_pages; ++pg) {
             PageKey key{};
             memcpy(key.tok.data(), toks.data() + (size_t)pg * PAGE_TOKENS, PAGE_TOKENS * sizeof(int32_t));
-            auto it = node->children.find(key);
-            if (it != node->children.end()) {
-                if (prune_radix_path(it->second.get(), toks, pg + 1u, full_pages, ckpt_id, false)) {
-                    node->children.erase(it);
-                }
+            auto it = cur->children.find(key);
+            if (it == cur->children.end()) {
+                return;
+            }
+            trail.emplace_back(cur, key);
+            cur = it->second.get();
+        }
+        if (cur && cur->checkpoint_id == ckpt_id) {
+            cur->checkpoint_id = 0ull;
+        }
+        for (size_t idx = trail.size(); idx > 0u; --idx) {
+            RadixNode* parent = trail[idx - 1u].first;
+            const PageKey& key = trail[idx - 1u].second;
+            auto it = parent->children.find(key);
+            if (it == parent->children.end()) break;
+            RadixNode* child = it->second.get();
+            if (child && child->checkpoint_id == 0ull && child->children.empty()) {
+                parent->children.erase(it);
+            } else {
+                break;
             }
         }
-        return !is_root && (node->checkpoint_id == 0ull) && node->children.empty();
     }
 
     /* Evict the single least-recently-used checkpoint (skipping exclude_ckpt_id if pinned!) */
@@ -623,7 +658,7 @@ struct SparklesScheduler::Impl {
         std::shared_ptr<CheckpointEntry> entry = std::move(checkpoints[best_i]);
         checkpoints.erase(checkpoints.begin() + (ptrdiff_t)best_i);
         if ((entry->token_len % PAGE_TOKENS) == 0u && entry->token_len > 0u) {
-            prune_radix_path(&radix_root, entry->tokens, 0u, entry->token_len / PAGE_TOKENS, entry->id, true);
+            prune_radix_path(&radix_root, entry->tokens, entry->token_len / PAGE_TOKENS, entry->id);
         }
         for (int32_t p : entry->pages) page_pool.release(p);
         if (entry->snap) {

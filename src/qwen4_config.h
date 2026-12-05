@@ -396,6 +396,8 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
  * ============================================================================ */
 
 bool     qwen4_engine_is_paged_kv(const Qwen4Engine* eng);
+bool     qwen4_engine_is_kv_fp8(const Qwen4Engine* eng);
+bool     qwen4_engine_is_kv_nvfp4(const Qwen4Engine* eng);
 uint32_t qwen4_engine_kv_pool_pages(const Qwen4Engine* eng);
 uint32_t qwen4_engine_max_pages_per_seq(const Qwen4Engine* eng);
 uint32_t qwen4_engine_max_batch(const Qwen4Engine* eng);

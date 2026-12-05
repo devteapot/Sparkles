@@ -4096,11 +4096,13 @@ dflash2_prep_verify_from_draft_kernel(
 }
 
 __global__ void __launch_bounds__(32)
-dflash2_eval_accept_kernel(DFlash2VerifyState* __restrict__ vst, uint32_t* __restrict__ d_n_acc, uint32_t kd) {
+dflash2_eval_accept_kernel(DFlash2VerifyState* __restrict__ vst, uint32_t* __restrict__ d_n_acc,
+                           uint32_t kd, int32_t eos0, int32_t eos1) {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     uint32_t n_acc = 0u;
     for (uint32_t i = 0; i < kd; ++i) {
-        if (vst->ver_argmax[i] == vst->vtoks[i + 1u]) {
+        const int32_t vt = vst->ver_argmax[i];
+        if (vt == vst->vtoks[i + 1u] && vt != eos0 && vt != eos1) {
             n_acc = i + 1u;
         } else {
             break;
@@ -4487,12 +4489,14 @@ batch_df_gdn_scan_verify_kernel(
 }
 
 __global__ void __launch_bounds__(32)
-batch_df_eval_accept_kernel(DFlash2BatchVerifyState* __restrict__ bvst, uint32_t B, uint32_t kd) {
+batch_df_eval_accept_kernel(DFlash2BatchVerifyState* __restrict__ bvst, uint32_t B, uint32_t kd,
+                            int32_t eos0, int32_t eos1) {
     const uint32_t s = threadIdx.x;
     if (s >= B) return;
     uint32_t n_acc = 0u;
     for (uint32_t d = 0u; d < kd; ++d) {
-        if (bvst->ver_argmax[d * B + s] == bvst->vtoks[(d + 1u) * B + s]) {
+        const int32_t vt = bvst->ver_argmax[d * B + s];
+        if (vt == bvst->vtoks[(d + 1u) * B + s] && vt != eos0 && vt != eos1) {
             n_acc = d + 1u;
         } else {
             break;
@@ -6001,9 +6005,10 @@ void launch_dflash2_gdn_conv_silu_verify(
 }
 
 void launch_dflash2_eval_accept(
-    DFlash2VerifyState* d_vst, uint32_t* d_n_acc, uint32_t kd, cudaStream_t stream)
+    DFlash2VerifyState* d_vst, uint32_t* d_n_acc, uint32_t kd, cudaStream_t stream,
+    int32_t eos0, int32_t eos1)
 {
-    dflash2_eval_accept_kernel<<<1, 32, 0, stream>>>(d_vst, d_n_acc, kd);
+    dflash2_eval_accept_kernel<<<1, 32, 0, stream>>>(d_vst, d_n_acc, kd, eos0, eos1);
 }
 
 bool launch_dflash2_gdn_commit_recovery(
@@ -6137,9 +6142,10 @@ bool launch_batch_df_gdn_scan_verify(
 }
 
 void launch_batch_df_eval_accept(
-    DFlash2BatchVerifyState* d_bvst, uint32_t B, uint32_t kd, cudaStream_t stream)
+    DFlash2BatchVerifyState* d_bvst, uint32_t B, uint32_t kd, cudaStream_t stream,
+    int32_t eos0, int32_t eos1)
 {
-    batch_df_eval_accept_kernel<<<1, 32, 0, stream>>>(d_bvst, B, kd);
+    batch_df_eval_accept_kernel<<<1, 32, 0, stream>>>(d_bvst, B, kd, eos0, eos1);
 }
 
 bool launch_batch_df_gdn_commit_recovery(

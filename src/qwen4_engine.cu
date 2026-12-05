@@ -4660,7 +4660,8 @@ static bool enqueue_batch_df_verify_cycle(
     }
 
     /* 3. On-GPU per-session greedy accept */
-    launch_batch_df_eval_accept(eng->d_batch_df_vst, B, kd, eng->stream);
+    launch_batch_df_eval_accept(eng->d_batch_df_vst, B, kd, eng->stream,
+                                eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
     CUDA_CHECK(cudaGetLastError());
 
     /* 4. Single-launch GDN rank-1 recovery + conv/PLE commit for all B sessions */
@@ -7086,7 +7087,8 @@ static bool ensure_df_verify_graph_captured(
             true, true, false, eng->pruned_ready, eng->d_df_vst->ver_argmax,
             0u, true, record_taps);
         if (ok) {
-            launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, kd, eng->stream);
+            launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, kd, eng->stream,
+                                       eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
             ok = enqueue_df_commit_state(eng);
         }
     }
@@ -7201,7 +7203,8 @@ static bool ensure_df_switch_graph_captured(Qwen4Engine* eng, double* out_captur
                 true, false, false, eng->pruned_ready, eng->d_df_vst->ver_argmax,
                 0u, false, true);
             if (ok) {
-                launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, 0u, eng->stream);
+                launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, 0u, eng->stream,
+                                           eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
             }
         } else {
             ok = enqueue_trunk_forward(
@@ -7209,7 +7212,8 @@ static bool ensure_df_switch_graph_captured(Qwen4Engine* eng, double* out_captur
                 true, true, false, eng->pruned_ready, eng->d_df_vst->ver_argmax,
                 0u, true, true);
             if (ok) {
-                launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, k, eng->stream);
+                launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, k, eng->stream,
+                                           eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
                 ok = enqueue_df_commit_state(eng);
             }
         }
@@ -8059,7 +8063,8 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                         if (dump_fp) fclose(dump_fp);
                         return false;
                     }
-                    launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, kd, eng->stream);
+                    launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, kd, eng->stream,
+                                       eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
                     if (!enqueue_df_commit_state(eng)) {
                         if (dump_fp) fclose(dump_fp);
                         return false;
@@ -9205,6 +9210,8 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
  * ============================================================================ */
 
 bool     qwen4_engine_is_paged_kv(const Qwen4Engine* eng)       { return eng ? eng->opts.paged_kv : false; }
+bool     qwen4_engine_is_kv_fp8(const Qwen4Engine* eng)         { return eng ? (eng->opts.kv_fp8 && !eng->opts.kv_nvfp4) : false; }
+bool     qwen4_engine_is_kv_nvfp4(const Qwen4Engine* eng)       { return eng ? eng->opts.kv_nvfp4 : false; }
 uint32_t qwen4_engine_kv_pool_pages(const Qwen4Engine* eng)     { return eng ? eng->num_kv_pages : 0u; }
 uint32_t qwen4_engine_max_pages_per_seq(const Qwen4Engine* eng) { return eng ? eng->max_pages_per_seq : 0u; }
 uint32_t qwen4_engine_max_batch(const Qwen4Engine* eng)         { return eng ? eng->max_batch : 0u; }
@@ -12030,7 +12037,8 @@ static bool enqueue_serving_batch_df_verify_cycle(
         if (!run_argmax(eng, T, eng->d_batch_df_vst->ver_argmax)) return false;
     }
 
-    launch_batch_df_eval_accept(eng->d_batch_df_vst, B, kd, eng->stream);
+    launch_batch_df_eval_accept(eng->d_batch_df_vst, B, kd, eng->stream,
+                                eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
     CUDA_CHECK(cudaGetLastError());
 
     if (eng->num_gdn_layers > 0u && eng->d_batch_df_gdn_rec_delta != nullptr) {
@@ -12677,7 +12685,8 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                         eng->d_df_vst->ver_argmax, 0u, true, use_df)) {
                     return false;
                 }
-                launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, kd, eng->stream);
+                launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, kd, eng->stream,
+                                       eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
                 if (!enqueue_df_commit_state(eng)) return false;
             }
             CUDA_CHECK(cudaMemcpyAsync(eng->h_df_vst_pinned, eng->d_df_vst,

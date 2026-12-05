@@ -17,6 +17,7 @@ PREFIX_CKPTS="16"
 PREFILL_QUANTUM="256"
 CHAT_TEMPLATE=""
 KV_FP8="1"
+KV_NVFP4="0"
 INDEXER_FP8="1"
 EXTRA_ARGS=()
 
@@ -35,6 +36,8 @@ while [[ $# -gt 0 ]]; do
     --prefill-quantum) PREFILL_QUANTUM="$2"; shift 2 ;;
     --chat-template)   CHAT_TEMPLATE="$2"; shift 2 ;;
     --no-kv-fp8)       KV_FP8="0"; shift 1 ;;
+    --kv-nvfp4)        KV_NVFP4="1"; KV_FP8="0"; shift 1 ;;
+    --no-kv-nvfp4)     KV_NVFP4="0"; shift 1 ;;
     --no-indexer-fp8)  INDEXER_FP8="0"; shift 1 ;;
     --gdn-state-bf16)  EXTRA_ARGS+=(--gdn-state-bf16); shift 1 ;;
     --dflash2)         EXTRA_ARGS+=(--dflash2 "$2"); shift 2 ;;
@@ -109,7 +112,9 @@ CMD=(
   --prefix-cache-slots "${PREFIX_CKPTS}"
   --prefill-quantum "${PREFILL_QUANTUM}"
 )
-if [[ "${KV_FP8}" == "1" ]]; then
+if [[ "${KV_NVFP4}" == "1" ]]; then
+  CMD+=(--kv-nvfp4)
+elif [[ "${KV_FP8}" == "1" ]]; then
   CMD+=(--kv-fp8)
 else
   CMD+=(--no-kv-fp8)

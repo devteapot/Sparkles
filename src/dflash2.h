@@ -276,12 +276,16 @@ void launch_dflash2_gdn_conv_silu_verify(
     uint32_t conv_k,
     cudaStream_t stream);
 
-/* On-GPU greedy accept evaluation for verify T = kd + 1 (kd in 1..7). */
+/* On-GPU greedy accept evaluation for verify T = kd + 1 (kd in 1..7).
+ * When eos0/eos1 >= 0, stops accepting BEFORE committing EOS into KV/GDN state so EOS is always
+ * emitted as the final bonus token (preserving warm multi-turn / tool-call slots 100% of the time!). */
 void launch_dflash2_eval_accept(
     DFlash2VerifyState* d_vst,
     uint32_t* d_n_acc,
     uint32_t kd,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int32_t eos0 = -1,
+    int32_t eos1 = -1);
 
 /* Single-launch GDN rank-one state recovery for T <= 8 (stride = DFLASH2_MAX_BLOCK = 8). */
 bool launch_dflash2_gdn_commit_recovery(
@@ -410,7 +414,9 @@ void launch_batch_df_eval_accept(
     DFlash2BatchVerifyState* d_bvst,
     uint32_t B,
     uint32_t kd,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int32_t eos0 = -1,
+    int32_t eos1 = -1);
 
 bool launch_batch_df_gdn_commit_recovery(
     void* const* d_state_ptrs,
