@@ -61,14 +61,21 @@ static constexpr float INK2_INV_3             = 0.3333333333333333f;   /* 1/sqrt
 using Inkling2SamplingParams  = sparkles::SamplingParams;
 using Inkling2RaggedChunkItem = sparkles::RaggedChunkItem;
 
+enum Inkling2DenseMode : uint8_t {
+    INK2_DENSE_BF16       = 0u, /* Native BF16 dense attn + BF16 LM head (default) */
+    INK2_DENSE_FP8        = 1u, /* On-load per-row FP8 E4M3 attn + FP8 E4M3 LM head */
+    INK2_DENSE_NVFP4_ATTN = 2u  /* On-load NVFP4 blk-16 UE4M3 attn + FP8 E4M3 LM head */
+};
+
 struct Inkling2RuntimeOptions {
-    uint32_t max_batch      = 1u;
-    uint32_t max_ctx        = 16384u;
-    uint32_t prefill_chunk  = 1024u;
-    bool     paged_kv       = false;
-    uint32_t kv_pool_pages  = 0u;
-    bool     use_cuda_graph = true;
-    bool     kv_fp8         = false; /* Phase 0B default BF16 for exact parity */
+    uint32_t          max_batch      = 1u;
+    uint32_t          max_ctx        = 16384u;
+    uint32_t          prefill_chunk  = 1024u;
+    bool              paged_kv       = false;
+    uint32_t          kv_pool_pages  = 0u;
+    bool              use_cuda_graph = true;
+    bool              kv_fp8         = false; /* Phase 0B default BF16 for exact parity */
+    Inkling2DenseMode dense_mode     = INK2_DENSE_BF16;
 };
 
 struct Inkling2Engine;
@@ -88,7 +95,9 @@ uint32_t inkling2_engine_prefill_chunk_cap(const Inkling2Engine* eng);
 bool     inkling2_engine_is_paged_kv(const Inkling2Engine* eng);
 uint32_t inkling2_engine_kv_pool_pages(const Inkling2Engine* eng);
 uint32_t inkling2_engine_max_pages_per_seq(const Inkling2Engine* eng);
-bool     inkling2_engine_is_kv_fp8(const Inkling2Engine* eng);
+bool              inkling2_engine_is_kv_fp8(const Inkling2Engine* eng);
+Inkling2DenseMode inkling2_engine_dense_mode(const Inkling2Engine* eng);
+const char*       inkling2_dense_mode_name(Inkling2DenseMode mode);
 
 /* Stream & session management */
 void     inkling2_engine_sync_stream(Inkling2Engine* eng);

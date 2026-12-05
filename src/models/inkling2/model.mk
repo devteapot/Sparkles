@@ -11,12 +11,14 @@ INK2_HOST_HEADERS := \
 	src/core/sparkles_types.h \
 	src/sparkles_json.h \
 	$(INK2_DIR)/inkling2_config.h \
-	$(INK2_DIR)/inkling2_kernels.h
+	$(INK2_DIR)/inkling2_kernels.h \
+	$(INK2_DIR)/inkling2_dense_quant.h
 
 INK2_KERNEL_HEADERS := \
 	src/core/sm121_primitives.cuh \
 	$(INK2_DIR)/inkling2_config.h \
 	$(INK2_DIR)/inkling2_kernels.h \
+	$(INK2_DIR)/inkling2_dense_quant.h \
 	$(INK2_DIR)/inkling2_common.cuh
 
 INK2_TOKENIZER_HEADERS := \
@@ -36,7 +38,8 @@ INK2_ADAPTER_HEADERS := \
 
 INK2_KERNEL_SRCS := \
 	$(INK2_DIR)/kernels_core.cu \
-	$(INK2_DIR)/kernels_moe.cu
+	$(INK2_DIR)/kernels_moe.cu \
+	$(INK2_DIR)/kernels_dense_quant.cu
 
 INK2_KERNEL_OBJS    := $(patsubst $(INK2_DIR)/%.cu,$(INK2_BUILD)/%.o,$(INK2_KERNEL_SRCS))
 INK2_ENGINE_OBJS    := $(INK2_BUILD)/inkling2_engine.o $(INK2_KERNEL_OBJS)

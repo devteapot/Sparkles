@@ -1,0 +1,136 @@
+#pragma once
+/*
+ * On-Load Quantized Dense Weight Structures & SM121 Kernel Declarations
+ * for thinkingmachines/Inkling-2-Mini (FP8 E4M3 & NVFP4 blk-16 UE4M3).
+ */
+
+#include "inkling2_config.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+namespace sparkles {
+namespace ink2 {
+
+/* Per-row FP8 E4M3 weight matrix [N, K]: W_hat[r, k] = e4m3(data[r, k]) * scale[r] */
+struct DenseFp8Weight {
+    uint8_t* data  = nullptr; /* [N, K] E4M3 */
+    float*   scale = nullptr; /* [N] FP32 = row_amax / 448.0f */
+    uint32_t N     = 0u;
+    uint32_t K     = 0u;
+};
+
+/* Block-16 NVFP4 weight matrix [N, K] (K % 16 == 0):
+ * W_hat[r, 16*b + j] = e2m1(nibble) * ue4m3(scale[r, b]) * outer_scale[r] */
+struct DenseNvfp4Weight {
+    uint8_t* data        = nullptr; /* [N, K / 2] packed E2M1 nibbles (lo=even, hi=odd) */
+    uint8_t* scale       = nullptr; /* [N, K / 16] UE4M3 block-16 scales */
+    float*   outer_scale = nullptr; /* [N] FP32 = row_amax / (6.0f * 448.0f) */
+    uint32_t N           = 0u;
+    uint32_t K           = 0u;
+};
+
+/* 1. Fast On-Load GPU Quantization (BF16 [N, K] -> FP8 / NVFP4) */
+void launch_quantize_bf16_to_fp8(const __nv_bfloat16* d_src,
+                                 uint8_t* d_dst_data,
+                                 float* d_dst_scale,
+                                 uint32_t N, uint32_t K,
+                                 cudaStream_t stream);
+
+void launch_quantize_bf16_to_nvfp4(const __nv_bfloat16* d_src,
+                                   uint8_t* d_dst_data,
+                                   uint8_t* d_dst_scale,
+                                   float* d_dst_outer_scale,
+                                   uint32_t N, uint32_t K,
+                                   cudaStream_t stream);
+
+/* 2. L2-Hot On-The-Fly Dequantization to BF16 Scratch for M > 1 Tensor-Core cuBLAS GEMMs */
+void launch_dequant_fp8_to_bf16(const uint8_t* d_data,
+                                const float* d_scale,
+                                __nv_bfloat16* d_dst,
+                                uint32_t N, uint32_t K,
+                                cudaStream_t stream);
+
+void launch_dequant_nvfp4_to_bf16(const uint8_t* d_data,
+                                  const uint8_t* d_scale,
+                                  const float* d_outer_scale,
+                                  __nv_bfloat16* d_dst,
+                                  uint32_t N, uint32_t K,
+                                  cudaStream_t stream);
+
+/* 3. Decode (M == 1) High-Bandwidth SM121 FP8 GEMV & Fused Attention Projections */
+void launch_fp8_gemv_bf16(const __nv_bfloat16* d_x,
+                          const uint8_t* d_w,
+                          const float* d_scale,
+                          __nv_bfloat16* d_y,
+                          uint32_t M, uint32_t N, uint32_t K,
+                          cudaStream_t stream);
+
+void launch_fp8_gemv_f32(const __nv_bfloat16* d_x,
+                         const uint8_t* d_w,
+                         const float* d_scale,
+                         float* d_y,
+                         uint32_t M, uint32_t N, uint32_t K,
+                         cudaStream_t stream);
+
+/* Fused 4-way (Q+Gate+R+Sink[bf16]) or 6-way (+ K + V) FP8 attention projection for M == 1 */
+void launch_fp8_gemv_attn_fused(const __nv_bfloat16* d_x,
+                                const DenseFp8Weight& wq,
+                                const DenseFp8Weight& wr,
+                                const DenseFp8Weight& wgate,
+                                const __nv_bfloat16* d_wsink,
+                                const DenseFp8Weight* wk,
+                                const DenseFp8Weight* wv,
+                                __nv_bfloat16* d_q_out,
+                                __nv_bfloat16* d_r_out,
+                                __nv_bfloat16* d_gate_out,
+                                float* d_sink_out,
+                                __nv_bfloat16* d_k_out,
+                                __nv_bfloat16* d_v_out,
+                                cudaStream_t stream);
+
+/* Fused K/V(1024, FP8) + dyn_sconv weight_proj(32, BF16->F32) for M == 1 full-attention decode */
+void launch_fp8_gemv_kv_dynw_fused(const __nv_bfloat16* d_x,
+                                   const DenseFp8Weight& wkv,
+                                   const __nv_bfloat16* d_wwp,
+                                   __nv_bfloat16* d_kv_out,
+                                   float* d_dynw_out,
+                                   cudaStream_t stream);
+
+/* 4. Decode (M == 1) High-Bandwidth SM121 NVFP4 GEMV & Fused Attention Projections */
+void launch_nvfp4_gemv_bf16(const __nv_bfloat16* d_x,
+                            const uint8_t* d_w,
+                            const uint8_t* d_scale,
+                            const float* d_outer_scale,
+                            __nv_bfloat16* d_y,
+                            uint32_t M, uint32_t N, uint32_t K,
+                            cudaStream_t stream);
+
+/* Fused 4-way or 6-way NVFP4 attention projection (Sink stays BF16; optional wr in FP8) */
+void launch_nvfp4_gemv_attn_fused(const __nv_bfloat16* d_x,
+                                  const DenseNvfp4Weight& wq,
+                                  const DenseNvfp4Weight* wr_nvfp4,
+                                  const DenseFp8Weight* wr_fp8,
+                                  const DenseNvfp4Weight& wgate,
+                                  const __nv_bfloat16* d_wsink,
+                                  const DenseNvfp4Weight* wk,
+                                  const DenseNvfp4Weight* wv,
+                                  __nv_bfloat16* d_q_out,
+                                  __nv_bfloat16* d_r_out,
+                                  __nv_bfloat16* d_gate_out,
+                                  float* d_sink_out,
+                                  __nv_bfloat16* d_k_out,
+                                  __nv_bfloat16* d_v_out,
+                                  cudaStream_t stream);
+
+/* Fused K/V(1024, NVFP4) + dyn_sconv weight_proj(32, BF16->F32) for M == 1 full-attention decode */
+void launch_nvfp4_gemv_kv_dynw_fused(const __nv_bfloat16* d_x,
+                                     const DenseNvfp4Weight& wkv,
+                                     const __nv_bfloat16* d_wwp,
+                                     __nv_bfloat16* d_kv_out,
+                                     float* d_dynw_out,
+                                     cudaStream_t stream);
+
+} /* namespace ink2 */
+} /* namespace sparkles */

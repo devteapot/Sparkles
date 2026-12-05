@@ -50,6 +50,8 @@ public:
     std::vector<HealthField> extra_health_fields() const override {
         std::vector<HealthField> f;
         f.push_back(HealthField::make_bool("kv_fp8", inkling2_engine_is_kv_fp8(eng_)));
+        f.push_back(HealthField::make_string("dense_mode",
+            inkling2_dense_mode_name(inkling2_engine_dense_mode(eng_))));
         f.push_back(HealthField::make_u64("logical_layers", INK2_N_LOGICAL));
         f.push_back(HealthField::make_u64("loop_passes", INK2_LOOP_PASSES));
         return f;
@@ -131,6 +133,12 @@ static bool parse_inkling2_args(const CommonLoadOptions& common,
             opts.kv_fp8 = true;
         } else if (args[i] == "--kv-bf16") {
             opts.kv_fp8 = false;
+        } else if (args[i] == "--dense-bf16") {
+            opts.dense_mode = INK2_DENSE_BF16;
+        } else if (args[i] == "--dense-fp8") {
+            opts.dense_mode = INK2_DENSE_FP8;
+        } else if (args[i] == "--dense-nvfp4-attn") {
+            opts.dense_mode = INK2_DENSE_NVFP4_ATTN;
         } else {
             err = "Unknown inkling2 option: " + args[i];
             return false;
@@ -155,7 +163,10 @@ public:
         std::fprintf(out,
                      "  [inkling2 backend options]\n"
                      "    --kv-bf16            Use BF16 KV cache (default)\n"
-                     "    --kv-fp8             Use FP8 KV cache (experimental)\n");
+                     "    --kv-fp8             Use FP8 KV cache (experimental)\n"
+                     "    --dense-bf16         Native BF16 dense attention & LM head (default)\n"
+                     "    --dense-fp8          On-load FP8 E4M3 dense attention & LM head\n"
+                     "    --dense-nvfp4-attn   On-load NVFP4 blk-16 attention + FP8 E4M3 LM head\n");
     }
 
     bool validate_options(const std::vector<std::string>& backend_args, std::string& err) const override {

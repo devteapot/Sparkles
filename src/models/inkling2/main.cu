@@ -44,6 +44,7 @@ int main(int argc, char** argv) {
     uint32_t prefill_chunk = 1024u;
     bool greedy = true;
     bool dump_layer_debug = false;
+    Inkling2DenseMode dense_mode = INK2_DENSE_BF16;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -63,6 +64,9 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-chunk" && need_arg(val)) prefill_chunk = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
         else if (a == "--greedy") greedy = true;
         else if (a == "--debug-layers") dump_layer_debug = true;
+        else if (a == "--dense-bf16") dense_mode = INK2_DENSE_BF16;
+        else if (a == "--dense-fp8") dense_mode = INK2_DENSE_FP8;
+        else if (a == "--dense-nvfp4-attn") dense_mode = INK2_DENSE_NVFP4_ATTN;
         else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
             return 2;
@@ -89,6 +93,7 @@ int main(int argc, char** argv) {
     opts.max_ctx = max_ctx;
     opts.prefill_chunk = prefill_chunk;
     opts.paged_kv = false;
+    opts.dense_mode = dense_mode;
 
     double load_s = 0.0;
     Inkling2Engine* eng = inkling2_engine_create(model_dir.c_str(), &opts, &load_s);
