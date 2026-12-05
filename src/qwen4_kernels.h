@@ -76,6 +76,8 @@ struct RadixSamplerState {
     float              part_s[MAX_BATCH_SESSIONS][64];
     float              part_bv[MAX_BATCH_SESSIONS][64];
     int32_t            part_bi[MAX_BATCH_SESSIONS][64];
+    double             part_fsum[MAX_BATCH_SESSIONS][64];
+    uint32_t           part_other[MAX_BATCH_SESSIONS][64];
     uint32_t           prefix[MAX_BATCH_SESSIONS];
     int32_t            remaining[MAX_BATCH_SESSIONS];
     unsigned long long above[MAX_BATCH_SESSIONS];
@@ -86,6 +88,7 @@ struct RadixSamplerState {
     int32_t            has_finite[MAX_BATCH_SESSIONS];
     float              sum[MAX_BATCH_SESSIONS];
     int32_t            nocut[MAX_BATCH_SESSIONS];
+    int32_t            draft_accepted[MAX_BATCH_SESSIONS];
 };
 
 struct BatchMtpCycleInput {
@@ -878,5 +881,27 @@ bool launch_radix_sample_batch(
     RadixSamplerState* d_state,
     uint32_t B, uint32_t vocab_size,
     cudaStream_t stream);
+
+/* Lossless speculative verification sampler for B_rows <= MAX_BATCH_SESSIONS (32).
+ * Supports heterogeneous greedy (T <= 0 or top_k == 1) and stochastic (T > 0) rows in
+ * the same verify wave:
+ *   - Greedy rows emit exact argmax (identical to launch_radix_sample_batch).
+ *   - Stochastic rows with draft token d >= 0 run exact rejection sampling u < p(d)
+ *     against the exact post-(Top-K, Min-P, Top-P) filtered distribution p, and on rejection
+ *     resample via Gumbel-Max from exact normalized residual p'(v) = p(v)/(1-p(d)) for v != d.
+ *   - Stochastic rows with no draft token (d < 0, e.g. bonus row) sample directly from p.
+ * Draft token source: d_explicit_drafts[r] if non-null, else (r < spec_B*spec_kd ? d_vtoks[r+spec_B] : -1). */
+bool launch_radix_sample_spec_verify(
+    int32_t* d_out_tokens,
+    const float* d_logits,
+    const SamplingRowParams* d_params,
+    const SamplingRowParams* h_params,
+    const int32_t* d_vtoks,
+    uint32_t spec_B,
+    uint32_t spec_kd,
+    RadixSamplerState* d_state,
+    uint32_t B_rows, uint32_t vocab_size,
+    cudaStream_t stream,
+    const int32_t* d_explicit_drafts = nullptr);
 
 } /* namespace qwen4 */

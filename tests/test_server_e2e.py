@@ -661,6 +661,115 @@ def run_high_concurrency_abort_e2e() -> None:
         stop_server_clean(proc, "c32-async-sse-abort")
 
 
+def run_mixed_stochastic_spec_e2e() -> None:
+    if not os.path.isdir(DFLASH2_DIR):
+        print(f"  [15] Skipping Mixed T=0.0/T=0.6 Speculative SSE E2E (missing {DFLASH2_DIR})")
+        return
+    proc, base, _ = launch_and_wait_server(
+        [
+            "--max-batch", "8",
+            "--gdn-state-bf16",
+            "--prefix-cache-slots", "0",
+            "--dflash2", DFLASH2_DIR,
+            "--dflash2-adaptive",
+            "--suffix-spec",
+        ],
+        "mixed-stochastic-spec",
+    )
+    try:
+        p_g0 = "Write a concise Python function implementing binary search on a sorted list."
+        p_g1 = "Write a concise C++ function to compute greatest common divisor using Euclid's algorithm."
+        p_s0 = "Write a short Rust function that reverses words in a string slice."
+        p_s1 = "Write a short Go function that checks whether a string is a valid palindrome."
+
+        # 1. Pure greedy c4 baseline (4x T=0.0, same ragged prefill batching!)
+        pure_payloads = [
+            {"model": "Qwen4-35B-A3B", "messages": [{"role": "user", "content": p}],
+             "max_tokens": 96, "temperature": 0.0, "enable_thinking": False, "ignore_eos": True, "stream": True}
+            for p in (p_g0, p_g1, p_s0, p_s1)
+        ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            pure_c4 = [f.result() for f in [ex.submit(http_post_sse, f"{base}/v1/chat/completions", p) for p in pure_payloads]]
+        ref_g0, ref_g1 = pure_c4[0], pure_c4[1]
+        assert ref_g0["saw_done"] and ref_g1["saw_done"]
+
+        # 2. Solo stochastic c1 (T=0.6, top_p=0.95, seed=1234) twice -> live DFlash2 + deterministic reproducibility!
+        h_before_c1 = http_get_json(f"{base}/health")
+        c1_s_a = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": p_s0}],
+            "max_tokens": 96,
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "seed": 1234,
+            "enable_thinking": False,
+            "ignore_eos": True,
+            "stream": True,
+        })
+        h_after_c1 = http_get_json(f"{base}/health")
+        c1_df_steps = h_after_c1["spec_dflash2_steps"] - h_before_c1["spec_dflash2_steps"]
+        c1_acc = h_after_c1["spec_accepted_tokens"] - h_before_c1["spec_accepted_tokens"]
+        assert c1_s_a["saw_done"] and c1_s_a["usage"]["completion_tokens"] == 96
+        assert c1_df_steps > 0 and c1_acc > 0, (
+            f"Expected live c1 T=0.6 DFlash2 speculation: steps={c1_df_steps}, acc={c1_acc}"
+        )
+
+        c1_s_b = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": p_s0}],
+            "max_tokens": 96,
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "seed": 1234,
+            "enable_thinking": False,
+            "ignore_eos": True,
+            "stream": True,
+        })
+        assert c1_s_b["content"] == c1_s_a["content"], (
+            f"Expected deterministic seed=1234 c1 stochastic DFlash2 reproducibility: "
+            f"{c1_s_a['content'][:60]!r} vs {c1_s_b['content'][:60]!r}"
+        )
+
+        # 3. Live c4 mixed greedy (2x T=0.0) + stochastic (2x T=0.6) SSE wave!
+        mix_payloads = [
+            {"model": "Qwen4-35B-A3B", "messages": [{"role": "user", "content": p_g0}],
+             "max_tokens": 96, "temperature": 0.0, "enable_thinking": False, "ignore_eos": True, "stream": True},
+            {"model": "Qwen4-35B-A3B", "messages": [{"role": "user", "content": p_g1}],
+             "max_tokens": 96, "temperature": 0.0, "enable_thinking": False, "ignore_eos": True, "stream": True},
+            {"model": "Qwen4-35B-A3B", "messages": [{"role": "user", "content": p_s0}],
+             "max_tokens": 96, "temperature": 0.6, "top_p": 0.95, "seed": 1234, "enable_thinking": False, "ignore_eos": True, "stream": True},
+            {"model": "Qwen4-35B-A3B", "messages": [{"role": "user", "content": p_s1}],
+             "max_tokens": 96, "temperature": 0.6, "top_p": 0.95, "seed": 5678, "enable_thinking": False, "ignore_eos": True, "stream": True},
+        ]
+
+        def run_mix_c4():
+            h0 = http_get_json(f"{base}/health")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(http_post_sse, f"{base}/v1/chat/completions", p) for p in mix_payloads]
+                res = [f.result() for f in futs]
+            h1 = http_get_json(f"{base}/health")
+            return res, h1["spec_dflash2_steps"] - h0["spec_dflash2_steps"], h1["spec_accepted_tokens"] - h0["spec_accepted_tokens"]
+
+        mix1, mix1_steps, mix1_acc = run_mix_c4()
+        assert mix1_steps > 0 and mix1_acc > 0, (
+            f"Expected live c4 mixed T=0.0/T=0.6 DFlash2 speculation: steps={mix1_steps}, acc={mix1_acc}"
+        )
+        assert mix1[0]["content"] == ref_g0["content"], "Mixed c4 greedy req 0 diverged from solo greedy!"
+        assert mix1[1]["content"] == ref_g1["content"], "Mixed c4 greedy req 1 diverged from solo greedy!"
+        assert mix1[2]["saw_done"] and mix1[3]["saw_done"]
+
+        mix2, _, _ = run_mix_c4()
+        assert mix2[0]["content"] == ref_g0["content"] and mix2[1]["content"] == ref_g1["content"]
+        assert mix2[2]["content"] == mix1[2]["content"] and mix2[3]["content"] == mix1[3]["content"], (
+            "Expected deterministic seed reproducibility in c4 mixed speculative wave!"
+        )
+        print(f"  [15] Live Mixed T=0.0/T=0.6 Speculative SSE OK: "
+              f"c1_T0.6 df_steps={c1_df_steps} acc={c1_acc} (seed=1234 exact), "
+              f"c4_mixed df_steps={mix1_steps} acc={mix1_acc} (2/2 greedy bit-exact + 2/2 seeded exact!)")
+    finally:
+        stop_server_clean(proc, "mixed-stochastic-spec")
+
+
 def main() -> int:
     port = pick_free_port()
     base = f"http://127.0.0.1:{port}"
@@ -960,13 +1069,14 @@ def main() -> int:
     run_gdn_state_bf16_e2e()
     run_dflash2_cold_c4_e2e()
     run_high_concurrency_abort_e2e()
+    run_mixed_stochastic_spec_e2e()
 
     # Verify zero lingering sparkles_server processes after full E2E suite
     pg = subprocess.run(["pgrep", "-x", "sparkles_server"], capture_output=True, text=True)
     assert pg.returncode != 0 or not pg.stdout.strip(), (
         f"Lingering sparkles_server processes detected:\n{pg.stdout}"
     )
-    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (14/14, 0 lingering servers) ===")
+    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (15/15, 0 lingering servers) ===")
     return 0
 
 

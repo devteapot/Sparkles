@@ -473,7 +473,8 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
                                int32_t* next_tokens_out);
 
 /* Dynamic-slot lossless batched MTP-1 step across arbitrary active slot_ids[0..B-1]
- * (B in [2, qwen4_engine_batch_mtp_cap(eng)]). All B slots must be greedy with warm MTP state.
+ * (B in [2, qwen4_engine_batch_mtp_cap(eng)]). Supports pure greedy (sampling_params == nullptr or all greedy)
+ * AND lossless mixed greedy + stochastic (temperature > 0) waves via exact GPU rejection sampling.
  * Writes 1 or 2 emitted tokens per row into out_tok0[i], out_tok1[i], out_count[i] (1 or 2). */
 bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
                                     uint32_t B,
@@ -483,10 +484,12 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
                                     int32_t* out_tok1,
                                     uint32_t* out_count,
                                     uint64_t* out_drafted = nullptr,
-                                    uint64_t* out_accepted = nullptr);
+                                    uint64_t* out_accepted = nullptr,
+                                    const Qwen4SamplingParams* sampling_params = nullptr);
 
 /* Dynamic-slot lossless batched DFlash2 (+ per-slot SuffixIndex) step across arbitrary active
- * slot_ids[0..B-1] (B in [2, qwen4_engine_batch_dflash2_cap(eng)]). All B slots must be greedy.
+ * slot_ids[0..B-1] (B in [2, qwen4_engine_batch_dflash2_cap(eng)]). Supports pure greedy AND
+ * lossless mixed greedy + stochastic (temperature > 0) waves via exact GPU rejection sampling.
  * Writes out_count[i] in [1..8] emitted tokens into out_tokens_8x[i * 8 + k]. */
 bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
                                        uint32_t B,
@@ -498,9 +501,11 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
                                        uint32_t* out_count,
                                        uint64_t* out_drafted = nullptr,
                                        uint64_t* out_accepted = nullptr,
-                                       bool* out_ran_df_verify = nullptr);
+                                       bool* out_ran_df_verify = nullptr,
+                                       const Qwen4SamplingParams* sampling_params = nullptr);
 
-/* Single-user greedy speculative step on slot 0 (DFlash2 / SuffixIndex / MTP). */
+/* Single-user lossless speculative step on slot 0 (DFlash2 / SuffixIndex / MTP).
+ * Supports both greedy (sampling == nullptr or T <= 0) and exact stochastic rejection sampling (T > 0). */
 bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                                   int32_t cur_tok,
                                   uint32_t max_emit,
@@ -508,7 +513,8 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                                   bool allow_dflash2,
                                   std::vector<int32_t>& emitted_out,
                                   uint64_t* out_drafted = nullptr,
-                                  uint64_t* out_accepted = nullptr);
+                                  uint64_t* out_accepted = nullptr,
+                                  const Qwen4SamplingParams* sampling = nullptr);
 
 void qwen4_engine_suffix_reset(Qwen4Engine* eng);
 void qwen4_engine_suffix_observe(Qwen4Engine* eng, int start_pos, const int32_t* tokens, uint32_t n);
@@ -522,3 +528,12 @@ bool qwen4_engine_sample_logits_gpu(Qwen4Engine* eng,
                                     uint32_t B,
                                     const Qwen4SamplingParams* params,
                                     int32_t* out_tokens);
+
+/* Standalone GPU Speculative Rejection Sampler test hook (copies h_logits[B, vocab] + h_draft_tokens[B] -> GPU,
+ * runs exact lossless rejection sampling u < p(draft) + residual Gumbel-Max, returns sampled tokens). */
+bool qwen4_engine_sample_spec_verify_gpu(Qwen4Engine* eng,
+                                         const float* h_logits,
+                                         const int32_t* h_draft_tokens,
+                                         uint32_t B,
+                                         const Qwen4SamplingParams* params,
+                                         int32_t* out_tokens);

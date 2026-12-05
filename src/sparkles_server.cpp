@@ -1162,6 +1162,7 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"kv_pages_used\":" << st.kv_pages_used << ","
         << "\"kv_pages_total\":" << st.kv_pages_total << ","
         << "\"prefix_checkpoints\":" << st.prefix_checkpoints << ","
+        << "\"protected_prefix_checkpoints\":" << st.protected_prefix_checkpoints << ","
         << "\"prefix_cache_hits\":" << st.prefix_cache_hits << ","
         << "\"visible_cache_hits\":" << st.visible_cache_hits << ","
         << "\"slot_affinity_hits\":" << st.slot_affinity_hits << ","

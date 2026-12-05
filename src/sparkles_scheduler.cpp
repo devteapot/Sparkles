@@ -207,6 +207,8 @@ struct CheckpointEntry {
     std::string           rendered_bytes;
     std::string           visible_bytes;
     uint64_t              last_used_tick = 0ull;
+    uint64_t              hit_count      = 0ull; /* 2Q: reuse frequency (>= 1 => protected hot tier) */
+    bool                  is_periodic    = false;/* 2Q: mid-prefill periodic checkpoint (probation tier) */
 };
 
 struct PageKey {
@@ -367,8 +369,9 @@ struct ActiveRequest {
     uint32_t                       prefill_offset    = 0u;
     uint32_t                       cached_tokens     = 0u;
     bool                           visible_hit       = false;
-    uint32_t                       next_ckpt_idx     = 0u;
-    uint32_t                       next_periodic_pos = 0u;
+    uint32_t                       next_ckpt_idx       = 0u;
+    uint32_t                       next_periodic_pos   = 0u;
+    uint32_t                       prefill_skip_waves  = 0u; /* SRPT anti-starvation counter */
 
     int32_t                        cur_token         = 0;
     uint32_t                       generated_count   = 0u;
@@ -642,18 +645,51 @@ struct SparklesScheduler::Impl {
         }
     }
 
-    /* Evict the single least-recently-used checkpoint (skipping exclude_ckpt_id if pinned!) */
+    /* 2Q / Frequency-Weighted Pinned Shared System-Prefix Cache tier classification:
+     *   Tier 2 (Protected-Hot):  hit_count >= 1 (proven reused shared prefix)
+     *   Tier 1 (Protected-Warm): !is_periodic && token_len <= protected_prefix_max_tokens (short system/turn prefix)
+     *   Tier 0 (Probation):      transient single-use periodic checkpoints or long unhit checkpoints */
+    int checkpoint_tier(const CheckpointEntry& cp) const {
+        if (cp.hit_count >= 1ull) return 2;
+        if (!cp.is_periodic && cp.token_len <= cfg.protected_prefix_max_tokens) return 1;
+        return 0;
+    }
+
+    /* Evict one checkpoint using 2Q / frequency-weighted protected-tier policy (skipping exclude_ckpt_id if pinned!).
+     * Transient single-use periodic checkpoints (Tier 0) ALWAYS evict each other before touching hot shared
+     * system prefixes (Tier 2) or short turn anchors (Tier 1), while bounding Tier 2 to protected_prefix_fraction
+     * when the cache contains no transient probation entries. */
     bool evict_one_checkpoint(uint64_t exclude_ckpt_id = 0ull) {
         if (checkpoints.empty()) return false;
-        size_t best_i = checkpoints.size();
-        for (size_t i = 0; i < checkpoints.size(); ++i) {
+        const size_t N = checkpoints.size();
+        const uint32_t cap_slots = std::max<uint32_t>(1u, cfg.max_prefix_checkpoints);
+        const double frac = std::max(0.0, std::min(1.0, cfg.protected_prefix_fraction));
+        const uint32_t protected_cap = std::max<uint32_t>(
+            1u, std::min<uint32_t>(cap_slots, (uint32_t)(frac * (double)cap_slots)));
+
+        size_t lru_t0 = N, lru_t1 = N, lru_t2 = N;
+        uint32_t total_t2 = 0u;
+        for (size_t i = 0; i < N; ++i) {
+            const int tier = checkpoint_tier(*checkpoints[i]);
+            if (tier == 2) ++total_t2;
             if (exclude_ckpt_id != 0ull && checkpoints[i]->id == exclude_ckpt_id) continue;
-            if (best_i == checkpoints.size() ||
-                checkpoints[i]->last_used_tick < checkpoints[best_i]->last_used_tick) {
-                best_i = i;
+            size_t& dst = (tier == 0) ? lru_t0 : ((tier == 1) ? lru_t1 : lru_t2);
+            if (dst == N || checkpoints[i]->last_used_tick < checkpoints[dst]->last_used_tick) {
+                dst = i;
             }
         }
-        if (best_i == checkpoints.size()) return false;
+
+        size_t best_i = N;
+        if (lru_t0 != N) {
+            best_i = lru_t0;
+        } else if (total_t2 > protected_cap && lru_t2 != N) {
+            best_i = lru_t2;
+        } else if (lru_t1 != N) {
+            best_i = lru_t1;
+        } else if (lru_t2 != N) {
+            best_i = lru_t2;
+        }
+        if (best_i == N) return false;
 
         std::shared_ptr<CheckpointEntry> entry = std::move(checkpoints[best_i]);
         checkpoints.erase(checkpoints.begin() + (ptrdiff_t)best_i);
@@ -770,7 +806,9 @@ struct SparklesScheduler::Impl {
     void save_prefix_checkpoint(const Slot& sl,
                                 const std::string& rendered_bytes,
                                 const std::string& visible_bytes,
-                                uint64_t exclude_ckpt_id = 0ull)
+                                uint64_t exclude_ckpt_id = 0ull,
+                                bool is_periodic = false,
+                                bool promote_on_dedup = false)
     {
         if (!paged_kv || cfg.max_prefix_checkpoints == 0u || sl.pos == 0u) return;
         if (sl.live_tokens.size() != sl.pos) return;
@@ -779,14 +817,16 @@ struct SparklesScheduler::Impl {
         for (auto& cp : checkpoints) {
             if (cp->token_len == sl.pos &&
                 memcmp(cp->tokens.data(), sl.live_tokens.data(), (size_t)sl.pos * sizeof(int32_t)) == 0) {
+                if (promote_on_dedup) cp->hit_count += 1ull;
                 cp->last_used_tick = ++lru_tick;
+                if (!is_periodic) cp->is_periodic = false;
                 if (!rendered_bytes.empty() && cp->rendered_bytes.empty()) cp->rendered_bytes = rendered_bytes;
                 if (!visible_bytes.empty()  && cp->visible_bytes.empty())  cp->visible_bytes  = visible_bytes;
                 return;
             }
         }
 
-        /* Acquire a Hybrid Snapshot slot (evicting LRU checkpoint if pool full, never evicting exclude_ckpt_id!) */
+        /* Acquire a Hybrid Snapshot slot (evicting via 2Q policy if pool full, never evicting exclude_ckpt_id!) */
         if (free_snapshots.empty()) {
             if (!evict_one_checkpoint(exclude_ckpt_id)) return;
             if (free_snapshots.empty()) return;
@@ -811,6 +851,8 @@ struct SparklesScheduler::Impl {
         entry->rendered_bytes = rendered_bytes;
         entry->visible_bytes  = visible_bytes;
         entry->last_used_tick = ++lru_tick;
+        entry->hit_count      = 0ull;
+        entry->is_periodic    = is_periodic;
 
         /* Also index full 16-token pages in the exact Radix Tree for fast lookup */
         if ((sl.pos % PAGE_TOKENS) == 0u) {
@@ -896,6 +938,7 @@ struct SparklesScheduler::Impl {
         } else {
             out_res = best_probe;
         }
+        best_cp->hit_count     += 1ull;
         best_cp->last_used_tick = ++lru_tick;
         return best_cp;
     }
@@ -1124,13 +1167,12 @@ struct SparklesScheduler::Impl {
         ReuseProbeResult cp_hit{};
         std::shared_ptr<CheckpointEntry> best_cp = find_best_checkpoint(sp, cp_hit);
 
-        /* Under greedy speculative serving (DFlash2 / Batched MTP-1), restoring a tiny
+        /* Under speculative serving (greedy OR lossless stochastic DFlash2 / Batched MTP-1), restoring a tiny
          * prefix checkpoint (< 64 tokens, e.g. the 13-token default chat header) that lacks
          * preserved speculative KV state saves < 4 ms of prefill while sacrificing 1.3-3x decode
          * throughput. Skip tiny non-speculative checkpoints when speculation can run instead. */
-        const bool req_greedy = (ar->sampling.temperature <= 0.0f) || (ar->sampling.top_k == 1u);
-        const bool need_df_spec = req_greedy && qwen4_engine_has_dflash2(eng);
-        const bool need_mtp_spec = req_greedy && qwen4_engine_has_mtp(eng) &&
+        const bool need_df_spec = qwen4_engine_has_dflash2(eng);
+        const bool need_mtp_spec = qwen4_engine_has_mtp(eng) &&
                                    (sl.slot_id == 0u || qwen4_engine_has_batch_mtp(eng));
         const bool cp_has_spec = best_cp && best_cp->snap &&
                                  ((need_df_spec && qwen4_engine_snapshot_has_dflash2(best_cp->snap)) ||
@@ -1437,10 +1479,10 @@ struct SparklesScheduler::Impl {
                 ar.spec.turn_vis_offsets[ckpt_idx_hit] <= ar.spec.visible_bytes.size()) {
                 vb = ar.spec.visible_bytes.substr(0, ar.spec.turn_vis_offsets[ckpt_idx_hit]);
             }
-            save_prefix_checkpoint(sl, rb, vb);
+            save_prefix_checkpoint(sl, rb, vb, 0ull, false, true /* promote shared turn anchor on concurrent dedup */);
             ar.next_ckpt_idx = ckpt_idx_hit + 1u;
         } else if (save_ckpt_type == 2u) {
-            save_prefix_checkpoint(sl, "", "");
+            save_prefix_checkpoint(sl, "", "", 0ull, true /* is_periodic -> 2Q probation tier */);
             if (cfg.periodic_checkpoint_stride > 0u) {
                 while (ar.next_periodic_pos <= sl.pos) ar.next_periodic_pos += cfg.periodic_checkpoint_stride;
             }
@@ -1524,8 +1566,7 @@ struct SparklesScheduler::Impl {
             return true;
         }
 
-        const bool is_greedy_prefill = (ar.sampling.temperature <= 0.0f || ar.sampling.top_k == 1u);
-        const bool init_spec = (sl.mtp_valid || sl.df_valid) && is_greedy_prefill;
+        const bool init_spec = (sl.mtp_valid || sl.df_valid);
         if (!init_spec) {
             sl.mtp_valid = false;
             sl.df_valid  = false;
@@ -1551,16 +1592,15 @@ struct SparklesScheduler::Impl {
         return true;
     }
 
-    /* Ragged Multi-Request Chunked Prefill Wave (Exp 7-A2):
-     * Packs all concurrent PREFILLING slots (up to solo_prefill_quantum / mixed_prefill_quantum
-     * and engine T_cap) into a single enqueue_trunk_forward_ragged super-batch so model weights
-     * are read ONCE across all concurrent prefilling requests! */
+    /* SRPT (Shortest-Remaining-Prefill-First) Ragged Multi-Request Chunked Prefill Wave (Exp 9-B3):
+     * Prioritizes shortest remaining prefills (e.g. Turn-2 tool continuations and nearest-to-completion
+     * long sessions) with bounded anti-starvation aging (srpt_max_skip_waves), while still packing
+     * multiple slots into one ragged super-batch up to budget so GPU utilization stays at 100%! */
     bool run_prefill_ragged_wave(uint32_t active_decodes) {
         std::vector<uint32_t> cand_slots;
         cand_slots.reserve(max_batch);
-        for (uint32_t k = 0u; k < max_batch; ++k) {
-            const uint32_t idx = (rr_prefill_cursor + k) % max_batch;
-            Slot& sl = slots[idx];
+        for (uint32_t s = 0u; s < max_batch; ++s) {
+            Slot& sl = slots[s];
             if (sl.state != SlotState::PREFILLING) continue;
             if (!sl.req || sl.req->handle->cancelled.load(std::memory_order_acquire)) {
                 finish_slot_request(sl, "cancelled", false);
@@ -1571,10 +1611,11 @@ struct SparklesScheduler::Impl {
                 finish_slot_request(sl, "error", false);
                 continue;
             }
-            cand_slots.push_back(idx);
+            cand_slots.push_back(s);
         }
         if (cand_slots.empty()) return false;
         if (cand_slots.size() == 1u) {
+            slots[cand_slots[0]].req->prefill_skip_waves = 0u;
             rr_prefill_cursor = (cand_slots[0] + 1u) % max_batch;
             return run_prefill_slice(slots[cand_slots[0]], active_decodes);
         }
@@ -1585,49 +1626,71 @@ struct SparklesScheduler::Impl {
                                     : std::max(cfg.mixed_prefill_quantum, 16u);
         const uint32_t budget = (engine_cap > 0u) ? std::min(raw_budget, engine_cap) : raw_budget;
         const uint32_t max_wave_seqs = std::max(1u, (budget >= 64u) ? (budget / 32u) : (budget / 16u));
-        if (cand_slots.size() > max_wave_seqs) {
-            cand_slots.resize(max_wave_seqs);
-        }
-        rr_prefill_cursor = (cand_slots.back() + 1u) % max_batch;
-        if (cand_slots.size() == 1u) {
-            return run_prefill_slice(slots[cand_slots[0]], active_decodes);
-        }
+
+        /* Sort candidates: starved slots first (highest skip_waves), then SRPT (fewest remaining tokens),
+         * then deterministic FIFO request ID tie-breaker. */
+        const uint32_t max_skip = cfg.srpt_max_skip_waves;
+        std::sort(cand_slots.begin(), cand_slots.end(), [&](uint32_t a, uint32_t b) {
+            const ActiveRequest& ra = *slots[a].req;
+            const ActiveRequest& rb = *slots[b].req;
+            const bool sa = (max_skip > 0u) && (ra.prefill_skip_waves >= max_skip);
+            const bool sb = (max_skip > 0u) && (rb.prefill_skip_waves >= max_skip);
+            if (sa != sb) return sa;
+            if (sa && ra.prefill_skip_waves != rb.prefill_skip_waves) {
+                return ra.prefill_skip_waves > rb.prefill_skip_waves;
+            }
+            const uint32_t rem_a = (uint32_t)ra.effective_tokens.size() - ra.prefill_offset;
+            const uint32_t rem_b = (uint32_t)rb.effective_tokens.size() - rb.prefill_offset;
+            if (rem_a != rem_b) return rem_a < rem_b;
+            return ra.id < rb.id;
+        });
 
         const size_t K = cand_slots.size();
         std::vector<uint32_t> rem(K, 0u);
-        uint64_t rem_sum = 0ull;
+        std::vector<bool>     is_starved(K, false);
         for (size_t i = 0u; i < K; ++i) {
             const ActiveRequest& ar = *slots[cand_slots[i]].req;
             rem[i] = (uint32_t)ar.effective_tokens.size() - ar.prefill_offset;
-            rem_sum += rem[i];
+            is_starved[i] = (max_skip > 0u) && (ar.prefill_skip_waves >= max_skip);
         }
 
-        /* Fair WY-aligned token allocation across all K prefilling slots up to budget */
+        /* Greedy SRPT + anti-starvation token budget allocation across sorted candidates */
         std::vector<uint32_t> alloc(K, 0u);
-        if (rem_sum <= (uint64_t)budget) {
-            alloc = rem;
-        } else {
-            uint32_t base = budget / (uint32_t)K;
-            if (base >= 32u) base &= ~31u;
-            if (base == 0u)  base = 1u;
-            uint32_t used = 0u;
-            for (size_t i = 0u; i < K; ++i) {
-                const uint32_t take = std::min(rem[i], base);
-                if (used + take <= budget) {
-                    alloc[i] = take;
-                    used += take;
-                }
+        uint32_t rem_budget = budget;
+        uint32_t active_in_wave = 0u;
+        const uint32_t raw_starve_cap = std::max<uint32_t>(16u, budget / 4u);
+        const uint32_t starve_cap = (raw_starve_cap >= 32u) ? (raw_starve_cap & ~31u) : raw_starve_cap;
+
+        /* Pass 1: Assign bounded progress slice to starved slots (leaving room for short turns in same wave),
+         * then pack non-starved slots greedily in strict SRPT order up to budget & max_wave_seqs.
+         * Partial (non-finishing) slices align to 32-token GDN WY chunks / 16-token KV pages when possible
+         * so tiny <32-token partial slivers never fragment WY chunks or KV pages. */
+        for (size_t i = 0u; i < K && rem_budget > 0u && active_in_wave < max_wave_seqs; ++i) {
+            const uint32_t cap_i = is_starved[i] ? std::min(rem[i], starve_cap) : rem[i];
+            uint32_t take = std::min(cap_i, rem_budget);
+            if (take < rem[i] && (active_in_wave > 0u || take >= 32u)) {
+                take &= ~31u;
             }
-            uint32_t rem_cap = budget - used;
-            for (int pass = 0; pass < 2 && rem_cap > 0u; ++pass) {
-                for (size_t i = 0u; i < K && rem_cap > 0u; ++i) {
-                    const uint32_t avail = rem[i] - alloc[i];
-                    if (avail == 0u) continue;
-                    uint32_t extra = std::min(avail, rem_cap);
-                    if (pass == 0 && extra >= 32u) extra &= ~31u;
-                    else if (pass == 0) continue;
+            if (take > 0u) {
+                alloc[i] = take;
+                rem_budget -= take;
+                ++active_in_wave;
+            }
+        }
+        /* Pass 2: If leftover budget remains (e.g. all short turns fit), top up starved slots so 100% of
+         * GPU prefill budget is utilized without wasting FLOPs. */
+        if (rem_budget > 0u) {
+            for (size_t i = 0u; i < K && rem_budget > 0u; ++i) {
+                if (alloc[i] == 0u) continue;
+                const uint32_t avail = rem[i] - alloc[i];
+                if (avail == 0u) continue;
+                uint32_t extra = std::min(avail, rem_budget);
+                if (alloc[i] + extra < rem[i]) {
+                    extra &= ~31u;
+                }
+                if (extra > 0u) {
                     alloc[i] += extra;
-                    rem_cap -= extra;
+                    rem_budget -= extra;
                 }
             }
         }
@@ -1641,27 +1704,35 @@ struct SparklesScheduler::Impl {
             bool     comp_tok  = false;
         };
         std::vector<WaveEntry> wave;
-        wave.reserve(K);
+        wave.reserve(active_in_wave);
 
-        /* Phase 1: Snap checkpoint boundaries & reserve KV pages (failing only OOM slots) */
+        /* Phase 1: Snap checkpoint boundaries, update SRPT aging counters & reserve KV pages */
         for (size_t i = 0u; i < K; ++i) {
-            if (alloc[i] == 0u) continue;
             Slot& sl = slots[cand_slots[i]];
             ActiveRequest& ar = *sl.req;
+            if (alloc[i] == 0u) {
+                ar.prefill_skip_waves += 1u;
+                continue;
+            }
             WaveEntry we{};
             we.slot_idx = cand_slots[i];
             plan_slot_prefill_chunk(sl, alloc[i], we.chunk, we.ckpt_type, we.ckpt_idx);
-            if (we.chunk == 0u) continue;
+            if (we.chunk == 0u) {
+                ar.prefill_skip_waves += 1u;
+                continue;
+            }
             if (!reserve_slot_pages(sl, sl.pos + we.chunk)) {
                 finish_slot_request(sl, "error", false);
                 continue;
             }
+            ar.prefill_skip_waves = 0u;
             const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
             we.is_last  = (ar.prefill_offset + we.chunk == total_len);
             we.comp_tok = we.is_last && (ar.spec.max_tokens > 0u);
             wave.push_back(we);
         }
         if (wave.empty()) return true;
+        rr_prefill_cursor = (wave.back().slot_idx + 1u) % max_batch;
 
         /* Phase 2: Upload dirty page tables, build ragged items & execute single super-batch */
         for (const WaveEntry& we : wave) {
@@ -1681,8 +1752,7 @@ struct SparklesScheduler::Impl {
             const WaveEntry& we = wave[i];
             Slot& sl = slots[we.slot_idx];
             ActiveRequest& ar = *sl.req;
-            const bool is_greedy_prefill = (ar.sampling.temperature <= 0.0f || ar.sampling.top_k == 1u);
-            const bool init_spec = (sl.mtp_valid || sl.df_valid) && is_greedy_prefill;
+            const bool init_spec = (sl.mtp_valid || sl.df_valid);
             if (!init_spec) {
                 sl.mtp_valid = false;
                 sl.df_valid  = false;
@@ -1733,13 +1803,13 @@ struct SparklesScheduler::Impl {
         const uint32_t B = (uint32_t)active_slots.size();
         const Qwen4Config& c = qwen4_engine_config(eng);
 
-        /* Fast Path A: Single-user greedy speculative decode on slot 0 (MTP / DFlash2 / SuffixIndex) */
+        /* Fast Path A: Single-user lossless speculative decode on slot 0 (MTP / DFlash2 / SuffixIndex).
+         * Supports BOTH greedy (T <= 0) AND exact stochastic rejection sampling (T > 0)! */
         if (B == 1u && active_slots[0] == 0u && !any_prefilling && !any_waiting &&
             qwen4_engine_has_speculation(eng)) {
             Slot& sl = slots[0];
             ActiveRequest& ar = *sl.req;
-            const bool is_greedy = (ar.sampling.temperature <= 0.0f) || (ar.sampling.top_k == 1u);
-            const bool can_spec = is_greedy && (sl.mtp_valid || sl.df_valid || qwen4_engine_has_suffix_spec(eng));
+            const bool can_spec = (sl.mtp_valid || sl.df_valid || qwen4_engine_has_suffix_spec(eng));
             if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx) {
                 const uint32_t rem_emit = ar.spec.max_tokens - ar.generated_count;
                 /* Ensure lookahead KV pages for up to 8 speculative tokens */
@@ -1751,7 +1821,7 @@ struct SparklesScheduler::Impl {
                     const bool ran_df = sl.df_valid && qwen4_engine_has_dflash2(eng);
                     if (!qwen4_engine_spec_step_slot0(
                             eng, ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
-                            &step_drafted, &step_accepted)) {
+                            &step_drafted, &step_accepted, &ar.sampling)) {
                         qwen4_engine_sync_stream(eng);
                         finish_slot_request(sl, "error", false);
                         return true;
@@ -1780,6 +1850,7 @@ struct SparklesScheduler::Impl {
                     EventWakeup* batch_wake = nullptr;
                     for (size_t i = 0; i < emitted.size(); ++i) {
                         const int32_t tok = emitted[i];
+                        ar.sampling.counter += 1ull;
                         ar.generated_count += 1u;
                         ar.generated_tokens.push_back(tok);
                         ar.cur_token = tok;
@@ -1822,19 +1893,17 @@ struct SparklesScheduler::Impl {
         }
 
         /* Fast Path A1.5: Lossless Batched DFlash2 (+ per-slot SuffixIndex) across arbitrary active
-         * slot_ids[0..B-1] (B in [2..4], Exp 7-A3). Runs ONLY when ALL B active slots are greedy
-         * (temperature <= 0 or top_k == 1); any stochastic request or B > 4 cleanly falls through
-         * to Fast Path A2 (Batched MTP-1) / Fast Path B (full LM head + GPU Radix Sampler)! */
+         * slot_ids[0..B-1] (B in [2..4], Exp 7-A3 + Exp 9-B1). Supports pure greedy, pure stochastic,
+         * AND mixed greedy (T=0) + stochastic (T>0) waves via exact GPU rejection sampling! */
         if (qwen4_engine_has_batch_dflash2(eng) && B >= 2u && B <= qwen4_engine_batch_dflash2_cap(eng)) {
-            bool all_greedy_ok  = true;
+            bool all_slots_ok   = true;
             bool all_df_ok      = qwen4_engine_has_dflash2(eng);
             bool any_multi_emit = false;
             for (uint32_t i = 0u; i < B; ++i) {
                 const Slot& sl = slots[active_slots[i]];
                 const ActiveRequest& ar = *sl.req;
-                const bool is_greedy = (ar.sampling.temperature <= 0.0f) || (ar.sampling.top_k == 1u);
-                if (!is_greedy || sl.pos + 2u > max_ctx || ar.generated_count >= ar.spec.max_tokens) {
-                    all_greedy_ok = false;
+                if (sl.pos + 2u > max_ctx || ar.generated_count >= ar.spec.max_tokens) {
+                    all_slots_ok = false;
                     break;
                 }
                 if (ar.spec.max_tokens - ar.generated_count >= 2u) {
@@ -1846,7 +1915,7 @@ struct SparklesScheduler::Impl {
             }
             const bool use_batch_sf_only = !all_df_ok && qwen4_engine_has_suffix_spec(eng) &&
                                            !qwen4_engine_has_batch_mtp(eng);
-            if (all_greedy_ok && any_multi_emit && (all_df_ok || use_batch_sf_only)) {
+            if (all_slots_ok && any_multi_emit && (all_df_ok || use_batch_sf_only)) {
                 bool pages_ok = true;
                 for (uint32_t i = 0u; i < B; ++i) {
                     const uint32_t lookahead = std::min(max_ctx, slots[active_slots[i]].pos + 8u);
@@ -1866,17 +1935,19 @@ struct SparklesScheduler::Impl {
                         }
                     }
 
-                    std::vector<uint32_t> slot_ids(B);
-                    std::vector<int32_t>  in_toks(B);
-                    std::vector<uint32_t> max_emits(B);
-                    std::vector<int32_t>  out_toks_8x((size_t)B * 8u, 0);
-                    std::vector<uint32_t> out_cnt(B, 0u);
+                    std::vector<uint32_t>            slot_ids(B);
+                    std::vector<int32_t>             in_toks(B);
+                    std::vector<uint32_t>            max_emits(B);
+                    std::vector<Qwen4SamplingParams> sp_arr(B);
+                    std::vector<int32_t>             out_toks_8x((size_t)B * 8u, 0);
+                    std::vector<uint32_t>            out_cnt(B, 0u);
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         ActiveRequest& ar = *sl.req;
                         slot_ids[i]  = sl.slot_id;
                         in_toks[i]   = ar.cur_token;
                         max_emits[i] = ar.spec.max_tokens - ar.generated_count;
+                        sp_arr[i]    = ar.sampling;
                     }
 
                     uint64_t step_drafted = 0ull, step_accepted = 0ull;
@@ -1884,7 +1955,7 @@ struct SparklesScheduler::Impl {
                     if (!qwen4_engine_decode_slots_dflash2(
                             eng, B, slot_ids.data(), in_toks.data(), max_emits.data(), all_df_ok,
                             out_toks_8x.data(), out_cnt.data(),
-                            &step_drafted, &step_accepted, &ran_df_verify)) {
+                            &step_drafted, &step_accepted, &ran_df_verify, sp_arr.data())) {
                         qwen4_engine_sync_stream(eng);
                         for (uint32_t i = 0u; i < B; ++i) {
                             finish_slot_request(slots[active_slots[i]], "error", false);
@@ -1928,6 +1999,7 @@ struct SparklesScheduler::Impl {
                         bool finished_req = false;
                         for (uint32_t k = 0u; k < cnt; ++k) {
                             const int32_t tok = out_toks_8x[(size_t)i * 8u + k];
+                            ar.sampling.counter += 1ull;
                             ar.generated_count += 1u;
                             ar.generated_tokens.push_back(tok);
                             ar.cur_token = tok;
@@ -1968,16 +2040,14 @@ struct SparklesScheduler::Impl {
         }
 
         /* Fast Path A2: Lossless Batched MTP-1 across arbitrary active slot_ids[0..B-1] (B in [2..8]).
-         * Enforces 100% lossless sampling parity: runs ONLY when ALL B active slots are greedy
-         * (temperature <= 0 or top_k == 1) with warm synchronized MTP state; any stochastic request
-         * cleanly falls through to Fast Path B (full LM head + GPU Radix Sampler)! */
+         * Supports pure greedy, pure stochastic, AND mixed greedy (T=0) + stochastic (T>0) waves
+         * with warm synchronized MTP state via exact GPU rejection sampling! */
         if (qwen4_engine_has_batch_mtp(eng) && B >= 2u && B <= qwen4_engine_batch_mtp_cap(eng)) {
             bool all_mtp_ok = true;
             for (uint32_t i = 0u; i < B; ++i) {
                 const Slot& sl = slots[active_slots[i]];
                 const ActiveRequest& ar = *sl.req;
-                const bool is_greedy = (ar.sampling.temperature <= 0.0f) || (ar.sampling.top_k == 1u);
-                if (!is_greedy || !sl.mtp_valid || sl.pos == 0u || sl.pos + 2u > max_ctx ||
+                if (!sl.mtp_valid || sl.pos == 0u || sl.pos + 2u > max_ctx ||
                     ar.generated_count >= ar.spec.max_tokens ||
                     qwen4_engine_mtp_slot_pos(eng, sl.slot_id) != sl.pos - 1u) {
                     all_mtp_ok = false;
@@ -2003,15 +2073,17 @@ struct SparklesScheduler::Impl {
                         }
                     }
 
-                    std::vector<uint32_t> slot_ids(B);
-                    std::vector<int32_t>  in_toks(B);
-                    std::vector<int32_t>  out_tok0(B, 0);
-                    std::vector<int32_t>  out_tok1(B, 0);
-                    std::vector<uint32_t> out_cnt(B, 0u);
+                    std::vector<uint32_t>            slot_ids(B);
+                    std::vector<int32_t>             in_toks(B);
+                    std::vector<Qwen4SamplingParams> sp_arr(B);
+                    std::vector<int32_t>             out_tok0(B, 0);
+                    std::vector<int32_t>             out_tok1(B, 0);
+                    std::vector<uint32_t>            out_cnt(B, 0u);
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         slot_ids[i] = sl.slot_id;
                         in_toks[i]  = sl.req->cur_token;
+                        sp_arr[i]   = sl.req->sampling;
                         sl.df_valid = false;
                     }
 
@@ -2019,7 +2091,7 @@ struct SparklesScheduler::Impl {
                     if (!qwen4_engine_decode_slots_mtp1(
                             eng, B, slot_ids.data(), in_toks.data(),
                             out_tok0.data(), out_tok1.data(), out_cnt.data(),
-                            &step_drafted, &step_accepted)) {
+                            &step_drafted, &step_accepted, sp_arr.data())) {
                         qwen4_engine_sync_stream(eng);
                         for (uint32_t i = 0u; i < B; ++i) {
                             finish_slot_request(slots[active_slots[i]], "error", false);
@@ -2055,6 +2127,7 @@ struct SparklesScheduler::Impl {
                         bool finished_req = false;
                         for (uint32_t k = 0u; k < cnt; ++k) {
                             const int32_t tok = toks[k];
+                            ar.sampling.counter += 1ull;
                             ar.generated_count += 1u;
                             ar.generated_tokens.push_back(tok);
                             ar.cur_token = tok;
@@ -2258,14 +2331,19 @@ struct SparklesScheduler::Impl {
             if (sl.state == SlotState::PREFILLING) ++pref;
             if (sl.state == SlotState::IDLE)       ++idle;
         }
+        uint32_t prot_ckpts = 0u;
+        for (const auto& cp : checkpoints) {
+            if (checkpoint_tier(*cp) >= 1) ++prot_ckpts;
+        }
         std::lock_guard<std::mutex> lk(stats_mu);
-        stats.active_slots       = dec + pref;
-        stats.decoding_slots     = dec;
-        stats.prefilling_slots   = pref;
-        stats.idle_warm_slots    = idle;
-        stats.kv_pages_total     = page_pool.total_pages;
-        stats.kv_pages_used      = page_pool.used_pages;
-        stats.prefix_checkpoints = (uint32_t)checkpoints.size();
+        stats.active_slots                 = dec + pref;
+        stats.decoding_slots               = dec;
+        stats.prefilling_slots             = pref;
+        stats.idle_warm_slots              = idle;
+        stats.kv_pages_total               = page_pool.total_pages;
+        stats.kv_pages_used                = page_pool.used_pages;
+        stats.prefix_checkpoints           = (uint32_t)checkpoints.size();
+        stats.protected_prefix_checkpoints = prot_ckpts;
     }
 
     bool has_work_unlocked() {

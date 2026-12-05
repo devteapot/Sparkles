@@ -64,6 +64,22 @@ __device__ __forceinline__ float dev_gumbel_noise(uint64_t seed, uint64_t counte
     return -logf(e);
 }
 
+/* Slot-independent 53-bit Uniform[0, 1) draw domain-separated from dev_gumbel_noise */
+__device__ __forceinline__ double dev_uniform_accept_f64(uint64_t seed, uint64_t counter) {
+    const uint64_t k0 = dev_splitmix64(seed ^ 0xA5A5A5A55A5A5A5AULL ^ (counter * 0x94D049BB133111EBULL));
+    const uint64_t k  = dev_splitmix64(k0 ^ 0xBF58476D1CE4E5B9ULL);
+    return (double)(k >> 11) * (1.0 / 9007199254740992.0);
+}
+
+__device__ __forceinline__ int32_t get_row_draft_token(
+    uint32_t r, const int32_t* d_vtoks, uint32_t spec_B, uint32_t spec_kd,
+    const int32_t* d_explicit_drafts)
+{
+    if (d_explicit_drafts != nullptr) return d_explicit_drafts[r];
+    if (d_vtoks != nullptr && r < spec_B * spec_kd) return d_vtoks[r + spec_B];
+    return -1;
+}
+
 __device__ __forceinline__ bool is_row_greedy(const SamplingRowParams& p) {
     return !(p.temperature > 0.0f) || !isfinite(p.temperature) || (p.top_k == 1u);
 }
@@ -112,6 +128,19 @@ struct SamplerReduce {
     int32_t i[SAMPLER_WARPS];
 };
 
+struct SamplerReduceF64 {
+    double   d[SAMPLER_WARPS];
+    uint32_t u[SAMPLER_WARPS];
+};
+
+__device__ __forceinline__ double warp_sum_f64(double v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    }
+    return v;
+}
+
 __device__ __forceinline__ float block_reduce_sum(float v, SamplerReduce& red) {
     v = warp_sum(v);
     __syncthreads();
@@ -121,6 +150,28 @@ __device__ __forceinline__ float block_reduce_sum(float v, SamplerReduce& red) {
     #pragma unroll
     for (uint32_t w = 0u; w < SAMPLER_WARPS; ++w) out += red.f[w];
     return out;
+}
+
+__device__ __forceinline__ void block_reduce_sum_f64_and_or(
+    double v, uint32_t flag, SamplerReduceF64& red, double& out_sum, uint32_t& out_or)
+{
+    v = warp_sum_f64(v);
+    const uint32_t wf = (__any_sync(0xFFFFFFFFu, flag != 0u) != 0) ? 1u : 0u;
+    __syncthreads();
+    if ((threadIdx.x & 31u) == 0u) {
+        red.d[threadIdx.x >> 5] = v;
+        red.u[threadIdx.x >> 5] = wf;
+    }
+    __syncthreads();
+    double s = 0.0;
+    uint32_t o = 0u;
+    #pragma unroll
+    for (uint32_t w = 0u; w < SAMPLER_WARPS; ++w) {
+        s += red.d[w];
+        o |= red.u[w];
+    }
+    out_sum = s;
+    out_or  = o;
 }
 
 template <typename T>
@@ -184,9 +235,10 @@ static __global__ void __launch_bounds__(256) radix_sampler_init_kernel(
         st->thr_z[r]      = 0u;
         st->xmax[r]       = -CUDART_INF_F;
         st->argmax[r]     = 0;
-        st->has_finite[r] = 0;
-        st->sum[r]        = 1.0f;
-        st->nocut[r]      = 0;
+        st->has_finite[r]     = 0;
+        st->sum[r]            = 1.0f;
+        st->nocut[r]          = 0;
+        st->draft_accepted[r] = 0;
     }
 }
 
@@ -497,10 +549,13 @@ static __global__ void __launch_bounds__(256) radix_topp_reduce_kernel(
     }
 }
 
-/* 5a. Multi-CTA Gumbel-Max selection for stochastic finite rows */
-static __global__ void __launch_bounds__(256) radix_select_part_kernel(
+/* 4.5a. Multi-CTA exact filtered denominator & non-draft support probe for speculative rejection sampling */
+static __global__ void __launch_bounds__(256) radix_spec_accept_part_kernel(
     const float* __restrict__ logits,
     const SamplingRowParams* __restrict__ params,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_kd,
+    const int32_t* __restrict__ d_explicit_drafts,
     uint32_t vocab, uint32_t parts,
     RadixSamplerState* __restrict__ st)
 {
@@ -509,18 +564,121 @@ static __global__ void __launch_bounds__(256) radix_select_part_kernel(
     const SamplingRowParams p = params[r];
     if (is_row_greedy(p) || st->has_finite[r] == 0) return;
 
-    __shared__ SamplerReduce red;
+    const int32_t dtok = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, d_explicit_drafts);
+    if (dtok < 0) return;
+
+    __shared__ SamplerReduceF64 red;
     const float* row     = logits + (uint64_t)r * vocab;
     const float  xmax    = st->xmax[r];
     const float  temp    = p.temperature;
     const uint32_t kth   = st->kth[r];
     const uint32_t thr_z = st->thr_z[r];
-    const uint64_t seed  = p.seed;
-    const uint64_t ctr   = p.counter;
+
+    double local_sum = 0.0;
+    uint32_t local_other = 0u;
+    for_each_vocab_part(row, vocab, parts, b, [&](float x, uint32_t v) {
+        if (!isfinite(x)) return;
+        if (float_order_key(x) < kth) return;
+        const float z = centered_scaled_logit(x, xmax, temp);
+        if (float_order_key(z) >= thr_z) {
+            local_sum += exp((double)z);
+            if ((int32_t)v != dtok) local_other = 1u;
+        }
+    });
+
+    double bs = 0.0;
+    uint32_t bo = 0u;
+    block_reduce_sum_f64_and_or(local_sum, local_other, red, bs, bo);
+    if (threadIdx.x == 0u) {
+        st->part_fsum[r][b]  = bs;
+        st->part_other[r][b] = bo;
+    }
+}
+
+/* 4.5b. Dedicated 1-CTA exact rejection decision u < p(draft_tok) (Grid = B_rows, Block = 256) */
+static __global__ void __launch_bounds__(256) radix_spec_accept_reduce_kernel(
+    int32_t* __restrict__ out_tokens,
+    const float* __restrict__ logits,
+    const SamplingRowParams* __restrict__ params,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_kd,
+    const int32_t* __restrict__ d_explicit_drafts,
+    uint32_t vocab, uint32_t parts,
+    RadixSamplerState* __restrict__ st)
+{
+    const uint32_t r = blockIdx.x;
+    const SamplingRowParams p = params[r];
+    if (is_row_greedy(p) || st->has_finite[r] == 0) return;
+
+    const int32_t dtok = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, d_explicit_drafts);
+    if (dtok < 0) return;
+
+    __shared__ SamplerReduceF64 red;
+    const double   sk = (threadIdx.x < parts) ? st->part_fsum[r][threadIdx.x]  : 0.0;
+    const uint32_t ok = (threadIdx.x < parts) ? st->part_other[r][threadIdx.x] : 0u;
+    double z_filt = 0.0;
+    uint32_t has_other = 0u;
+    block_reduce_sum_f64_and_or(sk, ok, red, z_filt, has_other);
+
+    if (threadIdx.x == 0u) {
+        bool draft_in_supp = false;
+        double exp_draft = 0.0;
+        if ((uint32_t)dtok < vocab) {
+            const float xd = logits[(uint64_t)r * vocab + (uint32_t)dtok];
+            if (isfinite(xd) && float_order_key(xd) >= st->kth[r]) {
+                const float zd = centered_scaled_logit(xd, st->xmax[r], p.temperature);
+                if (float_order_key(zd) >= st->thr_z[r]) {
+                    draft_in_supp = true;
+                    exp_draft = exp((double)zd);
+                }
+            }
+        }
+        bool accept = false;
+        if (draft_in_supp) {
+            if (has_other == 0u) {
+                accept = true;
+            } else if (z_filt > 0.0) {
+                const double p_draft = exp_draft / z_filt;
+                const double u = dev_uniform_accept_f64(p.seed, p.counter);
+                accept = (u < p_draft);
+            }
+        }
+        st->draft_accepted[r] = accept ? 1 : 0;
+        if (accept) {
+            out_tokens[r] = dtok;
+        }
+    }
+}
+
+/* 5a. Multi-CTA Gumbel-Max selection for stochastic finite rows (residual excludes rejected draft token!) */
+static __global__ void __launch_bounds__(256) radix_select_part_kernel(
+    const float* __restrict__ logits,
+    const SamplingRowParams* __restrict__ params,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_kd,
+    const int32_t* __restrict__ d_explicit_drafts,
+    uint32_t vocab, uint32_t parts,
+    RadixSamplerState* __restrict__ st)
+{
+    const uint32_t r = blockIdx.y;
+    const uint32_t b = blockIdx.x;
+    const SamplingRowParams p = params[r];
+    if (is_row_greedy(p) || st->has_finite[r] == 0 || st->draft_accepted[r] != 0) return;
+
+    __shared__ SamplerReduce red;
+    const float* row      = logits + (uint64_t)r * vocab;
+    const float  xmax     = st->xmax[r];
+    const float  temp     = p.temperature;
+    const uint32_t kth    = st->kth[r];
+    const uint32_t thr_z  = st->thr_z[r];
+    const uint64_t seed   = p.seed;
+    const uint64_t ctr    = p.counter;
+    const int32_t excl    = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, d_explicit_drafts);
 
     float bv = -CUDART_INF_F;
     int32_t bi = INT_MAX;
     for_each_vocab_part(row, vocab, parts, b, [&](float x, uint32_t v) {
+        if ((int32_t)v == excl) return;
         if (!isfinite(x)) return;
         if (float_order_key(x) < kth) return;
         const float z = centered_scaled_logit(x, xmax, temp);
@@ -557,7 +715,7 @@ static __global__ void __launch_bounds__(256) radix_select_reduce_kernel(
 {
     const uint32_t r = blockIdx.x;
     const SamplingRowParams p = params[r];
-    if (is_row_greedy(p) || st->has_finite[r] == 0) return;
+    if (is_row_greedy(p) || st->has_finite[r] == 0 || st->draft_accepted[r] != 0) return;
 
     __shared__ SamplerReduce red;
     float fv = (threadIdx.x < parts) ? st->part_bv[r][threadIdx.x] : -CUDART_INF_F;
@@ -581,16 +739,21 @@ static __global__ void __launch_bounds__(256) radix_select_reduce_kernel(
 
 } /* anonymous namespace */
 
-bool launch_radix_sample_batch(
+bool launch_radix_sample_spec_verify(
     int32_t* d_out_tokens,
     const float* d_logits,
     const SamplingRowParams* d_params,
     const SamplingRowParams* h_params,
+    const int32_t* d_vtoks,
+    uint32_t spec_B,
+    uint32_t spec_kd,
     RadixSamplerState* d_state,
-    uint32_t B, uint32_t vocab_size,
-    cudaStream_t stream)
+    uint32_t B_rows, uint32_t vocab_size,
+    cudaStream_t stream,
+    const int32_t* d_explicit_drafts)
 {
-    if (B == 0u || B > MAX_BATCH_SESSIONS || vocab_size == 0u || !d_out_tokens || !d_logits || !d_params || !d_state) {
+    if (B_rows == 0u || B_rows > MAX_BATCH_SESSIONS || vocab_size == 0u ||
+        !d_out_tokens || !d_logits || !d_params || !d_state) {
         return false;
     }
 
@@ -598,7 +761,7 @@ bool launch_radix_sample_batch(
     bool any_topp  = false;
     bool any_stoch = false;
     if (h_params != nullptr) {
-        for (uint32_t r = 0u; r < B; ++r) {
+        for (uint32_t r = 0u; r < B_rows; ++r) {
             const SamplingRowParams& p = h_params[r];
             const bool greedy = !(p.temperature > 0.0f) || !isfinite(p.temperature) || (p.top_k == 1u);
             if (!greedy) {
@@ -611,14 +774,16 @@ bool launch_radix_sample_batch(
         any_stoch = any_topk = any_topp = true;
     }
 
-    const uint32_t parts = (B == 1u) ? 64u : ((B <= 2u) ? 32u : ((B <= 8u) ? 16u : 8u));
-    const dim3 grid(parts, B);
+    const bool has_drafts = (d_explicit_drafts != nullptr) ||
+                            (d_vtoks != nullptr && spec_B > 0u && spec_kd > 0u);
+    const uint32_t parts = (B_rows == 1u) ? 64u : ((B_rows <= 2u) ? 32u : ((B_rows <= 8u) ? 16u : 8u));
+    const dim3 grid(parts, B_rows);
 
-    radix_sampler_init_kernel<<<B, SAMPLER_THREADS, 0, stream>>>(d_params, vocab_size, d_state);
+    radix_sampler_init_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(d_params, vocab_size, d_state);
 
     /* Stage 1: Finite row max & argmax (also writes out_tokens for greedy & non-finite rows) */
     radix_max_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(d_logits, vocab_size, parts, d_state);
-    radix_max_reduce_kernel<<<B, SAMPLER_THREADS, 0, stream>>>(d_out_tokens, d_params, parts, d_state);
+    radix_max_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(d_out_tokens, d_params, parts, d_state);
 
     if (any_stoch) {
         /* Stage 2: Exact Top-K threshold on raw finite logits */
@@ -626,7 +791,7 @@ bool launch_radix_sample_batch(
             for (int shift = 24; shift >= 0; shift -= 8) {
                 radix_topk_hist_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
                     d_logits, d_params, vocab_size, parts, shift, d_state);
-                radix_topk_reduce_kernel<<<B, SAMPLER_THREADS, 0, stream>>>(
+                radix_topk_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
                     d_params, vocab_size, shift, d_state);
             }
         }
@@ -634,23 +799,47 @@ bool launch_radix_sample_batch(
         if (any_topp) {
             radix_sum_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
                 d_logits, d_params, vocab_size, parts, d_state);
-            radix_sum_reduce_kernel<<<B, SAMPLER_THREADS, 0, stream>>>(
+            radix_sum_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
                 d_params, parts, d_state);
             for (int shift = 24; shift >= 0; shift -= 8) {
                 radix_topp_hist_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
                     d_logits, d_params, vocab_size, parts, shift, d_state);
-                radix_topp_reduce_kernel<<<B, SAMPLER_THREADS, 0, stream>>>(
+                radix_topp_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
                     d_params, shift, d_state);
             }
         }
-        /* Stage 5: Centered Gumbel-Max selection over filtered support */
+        /* Stage 4.5: Exact Leviathan rejection test u < p(draft_tok) over exact filtered support */
+        if (has_drafts) {
+            radix_spec_accept_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
+                d_logits, d_params, d_vtoks, spec_B, spec_kd, d_explicit_drafts,
+                vocab_size, parts, d_state);
+            radix_spec_accept_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
+                d_out_tokens, d_logits, d_params, d_vtoks, spec_B, spec_kd, d_explicit_drafts,
+                vocab_size, parts, d_state);
+        }
+        /* Stage 5: Centered Gumbel-Max selection over filtered support (or exact residual on rejection) */
         radix_select_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
-            d_logits, d_params, vocab_size, parts, d_state);
-        radix_select_reduce_kernel<<<B, SAMPLER_THREADS, 0, stream>>>(
+            d_logits, d_params, d_vtoks, spec_B, spec_kd, d_explicit_drafts,
+            vocab_size, parts, d_state);
+        radix_select_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
             d_out_tokens, d_params, parts, d_state);
     }
 
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_radix_sample_batch(
+    int32_t* d_out_tokens,
+    const float* d_logits,
+    const SamplingRowParams* d_params,
+    const SamplingRowParams* h_params,
+    RadixSamplerState* d_state,
+    uint32_t B, uint32_t vocab_size,
+    cudaStream_t stream)
+{
+    return launch_radix_sample_spec_verify(
+        d_out_tokens, d_logits, d_params, h_params,
+        nullptr, 0u, 0u, d_state, B, vocab_size, stream, nullptr);
 }
 
 } /* namespace qwen4 */
