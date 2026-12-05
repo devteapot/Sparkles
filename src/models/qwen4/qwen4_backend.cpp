@@ -40,7 +40,7 @@ public:
 
     std::vector<HealthField> extra_health_fields() const override {
         std::vector<HealthField> fields;
-        fields.reserve(9u);
+        fields.reserve(10u);
         fields.push_back(HealthField::make_bool("kv_fp8", qwen4_engine_is_kv_fp8(eng_)));
         fields.push_back(HealthField::make_bool("kv_nvfp4", qwen4_engine_is_kv_nvfp4(eng_)));
         fields.push_back(HealthField::make_bool("dflash2", qwen4_engine_has_dflash2(eng_)));
@@ -50,11 +50,16 @@ public:
         fields.push_back(HealthField::make_bool("gdn_state_bf16", qwen4_engine_is_gdn_state_bf16(eng_)));
         fields.push_back(HealthField::make_bool("batch_mtp", qwen4_engine_has_batch_mtp(eng_)));
         fields.push_back(HealthField::make_u64("batch_mtp_cap", qwen4_engine_batch_mtp_cap(eng_)));
+        fields.push_back(HealthField::make_u64("lazy_graph_captures", qwen4_engine_lazy_graph_captures(eng_)));
         return fields;
     }
 
     bool warmup_serving_graphs(double* out_warmup_ms) override {
         return qwen4_engine_warmup_serving_graphs(eng_, out_warmup_ms);
+    }
+
+    uint64_t lazy_graph_captures() const override {
+        return qwen4_engine_lazy_graph_captures(eng_);
     }
 
     void sync_stream() override {
@@ -194,6 +199,10 @@ public:
         qwen4_engine_suffix_observe_slot(eng_, sess, start_pos, tokens, n);
     }
 
+    bool suffix_batch_has_match(uint32_t B, const uint32_t* slot_ids) const override {
+        return qwen4_engine_suffix_batch_has_match(eng_, B, slot_ids);
+    }
+
 private:
     void populate_caps() {
         const Qwen4Config& c = qwen4_engine_config(eng_);
@@ -249,6 +258,8 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
     out.opts.indexer_fp8    = true;
 
     bool df_quant_explicit = false;
+    bool mtp_explicit      = false;
+    bool no_mtp_tier       = false;
     for (size_t i = 0u; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto need = [&](const std::string& flag, std::string& val) -> bool {
@@ -290,6 +301,9 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         } else if (a == "--mtp") {
             if (!need(a, v)) return false;
             out.opts.mtp_depth = std::min(3u, (uint32_t)strtoul(v.c_str(), nullptr, 10));
+            mtp_explicit = true;
+        } else if (a == "--no-mtp-tier") {
+            no_mtp_tier = true;
         } else if (a == "--dflash2") {
             if (!need(a, out.opts.dflash2_dir)) return false;
         } else if (a == "--dflash2-nvfp4") {
@@ -319,6 +333,12 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
 
     if (!out.opts.dflash2_dir.empty() && !df_quant_explicit) {
         out.opts.dflash2_nvfp4 = true;
+    }
+    /* Automatic DFlash2 (B=1..4) -> Batched MTP-1 (B=5..8) speculative tiering:
+     * When --dflash2 is active with max_batch >= 5 (and neither --mtp nor --no-mtp-tier was passed),
+     * enable built-in MTP-1 automatically so B=5..8 waves accelerate seamlessly instead of dropping to plain decode! */
+    if (!out.opts.dflash2_dir.empty() && !mtp_explicit && !no_mtp_tier && out.opts.max_batch >= 5u) {
+        out.opts.mtp_depth = 1u;
     }
     return true;
 }
@@ -353,7 +373,8 @@ public:
             "  --indexer-fp8                FP8 E4M3 QSA indexer pool (recommended)\n"
             "  --gdn-state-bf16             Store GDN recurrent state S in BF16 (saves ~1 GB @ c32, +13-21%% c16-c32)\n"
             "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
-            "  --mtp <0..3>                 MTP draft depth (c1 single-user + lossless batched MTP-1 for c2..c8, default: 0)\n"
+            "  --mtp <0..3>                 MTP draft depth (c1 single-user + lossless batched MTP-1 for c2..c8, default: 0, auto=1 with --dflash2 when max-batch>=5)\n"
+            "  --no-mtp-tier                Disable automatic Batched MTP-1 tiering for B=5..8 when --dflash2 is enabled\n"
             "  --dflash2 <dir>              DFlash2 drafter dir for c1 + batched c2..c4 fast path (NVFP4 + SWITCH default on)\n"
             "  --dflash2-nvfp4              Quantize DFlash2 5-layer qkv/o/mlp to NVFP4 (default when --dflash2 set)\n"
             "  --dflash2-fp8                Use FP8 DFlash2 weights instead of NVFP4\n"

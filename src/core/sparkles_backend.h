@@ -88,6 +88,7 @@ public:
         if (out_warmup_ms) *out_warmup_ms = 0.0;
         return true;
     }
+    virtual uint64_t lazy_graph_captures() const { return 0ull; }
     virtual void sync_stream() = 0;
 
     /* ---- 3. Slot & Paged-KV Management ---- */
@@ -176,6 +177,9 @@ public:
     virtual void suffix_reset_slot(uint32_t sess) { (void)sess; }
     virtual void suffix_observe_slot(uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n) {
         (void)sess; (void)start_pos; (void)tokens; (void)n;
+    }
+    virtual bool suffix_batch_has_match(uint32_t B, const uint32_t* slot_ids) const {
+        (void)B; (void)slot_ids; return false;
     }
 };
 

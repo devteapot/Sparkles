@@ -452,8 +452,11 @@ struct SparklesScheduler::Impl {
     std::vector<uint32_t>            scratch_ready_slots;
     std::vector<uint32_t>            scratch_slot_ids;
     std::vector<int32_t>             scratch_in_toks;
+    std::vector<uint32_t>            scratch_max_emits;
     std::vector<SamplingParams>      scratch_sp_arr;
     std::vector<int32_t>             scratch_out_toks;
+    std::vector<int32_t>             scratch_out_toks_8x;
+    std::vector<uint32_t>            scratch_out_cnt;
     std::vector<uint32_t>            deferred_ckpt_slots;
 
     /* Stats */
@@ -1863,7 +1866,9 @@ struct SparklesScheduler::Impl {
                     const uint32_t pos_before = sl.pos;
                     std::vector<int32_t> emitted;
                     uint64_t step_drafted = 0ull, step_accepted = 0ull;
-                    const bool ran_df = sl.df_valid && caps.has_block_spec;
+                    const uint32_t s0 = 0u;
+                    const bool ran_df = (sl.df_valid && caps.has_block_spec) ||
+                                        (caps.has_suffix_spec && backend->suffix_batch_has_match(1u, &s0));
                     if (!backend->spec_step_slot0(
                             ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
                             &step_drafted, &step_accepted, &ar.sampling)) {
@@ -1871,8 +1876,11 @@ struct SparklesScheduler::Impl {
                         finish_slot_request(sl, "error", false);
                         return true;
                     }
-                    if (ran_df) sl.mtp_valid = false;
                     const uint32_t new_pos = backend->session_pos(0u);
+                    if (ran_df) {
+                        sl.mtp_valid = sl.mtp_valid && caps.has_batch_mtp &&
+                                       (new_pos > 0u) && (backend->mtp_slot_pos(0u) == new_pos - 1u);
+                    }
                     const uint32_t consumed = (new_pos > pos_before) ? (new_pos - pos_before) : 0u;
                     /* Record exact consumed input tokens [cur_token, emitted[0..consumed-2]] into live_tokens */
                     if (consumed >= 1u) {
@@ -1938,9 +1946,10 @@ struct SparklesScheduler::Impl {
         }
 
         /* Fast Path A1.5: Lossless Batched Block Speculation (+ per-slot SuffixIndex) across arbitrary
-         * active slot_ids[0..B-1] (Exp 7-A3 + Exp 9-B1). Supports pure greedy, pure stochastic,
+         * active slot_ids[0..B-1] (Exp 7-A3 + Exp 9-B1 + Exp 10-A1). Supports B in [1..batch_block_spec_cap]
+         * (including arbitrary non-zero slot B=1 drain from B=8->4->1!) and pure greedy, pure stochastic,
          * AND mixed greedy (T=0) + stochastic (T>0) waves via exact GPU rejection sampling! */
-        if (caps.has_batch_block_spec && B >= 2u && B <= caps.batch_block_spec_cap) {
+        if (caps.has_batch_block_spec && B >= 1u && B <= caps.batch_block_spec_cap) {
             bool all_slots_ok   = true;
             bool all_df_ok      = caps.has_block_spec;
             bool any_multi_emit = false;
@@ -1958,7 +1967,9 @@ struct SparklesScheduler::Impl {
                     all_df_ok = false;
                 }
             }
-            const bool use_batch_sf_only = !all_df_ok && caps.has_suffix_spec && !caps.has_batch_mtp;
+            const bool use_batch_sf_only =
+                !all_df_ok && caps.has_suffix_spec &&
+                (!caps.has_batch_mtp || backend->suffix_batch_has_match(B, active_slots.data()));
             if (all_slots_ok && any_multi_emit && (all_df_ok || use_batch_sf_only)) {
                 bool pages_ok = true;
                 for (uint32_t i = 0u; i < B; ++i) {
@@ -1979,12 +1990,18 @@ struct SparklesScheduler::Impl {
                         }
                     }
 
-                    std::vector<uint32_t>       slot_ids(B);
-                    std::vector<int32_t>        in_toks(B);
-                    std::vector<uint32_t>       max_emits(B);
-                    std::vector<SamplingParams> sp_arr(B);
-                    std::vector<int32_t>        out_toks_8x((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
-                    std::vector<uint32_t>       out_cnt(B, 0u);
+                    auto& slot_ids    = scratch_slot_ids;
+                    auto& in_toks     = scratch_in_toks;
+                    auto& max_emits   = scratch_max_emits;
+                    auto& sp_arr      = scratch_sp_arr;
+                    auto& out_toks_8x = scratch_out_toks_8x;
+                    auto& out_cnt     = scratch_out_cnt;
+                    slot_ids.resize(B);
+                    in_toks.resize(B);
+                    max_emits.resize(B);
+                    sp_arr.resize(B);
+                    out_toks_8x.assign((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
+                    out_cnt.assign(B, 0u);
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         ActiveRequest& ar = *sl.req;
@@ -2024,12 +2041,6 @@ struct SparklesScheduler::Impl {
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         ActiveRequest& ar = *sl.req;
-                        if (sres.ran_block_verify) {
-                            sl.mtp_valid = false;
-                        } else {
-                            if (!caps.has_batch_mtp) sl.mtp_valid = false;
-                            sl.df_valid = false;
-                        }
                         const uint32_t cnt = out_cnt[i];
                         if (cnt >= 1u) {
                             sl.live_tokens.push_back(in_toks[i]);
@@ -2038,6 +2049,16 @@ struct SparklesScheduler::Impl {
                             }
                         }
                         sl.pos = backend->session_pos(sl.slot_id);
+                        if (sres.ran_block_verify) {
+                            sl.mtp_valid = sl.mtp_valid && caps.has_batch_mtp &&
+                                           (sl.pos > 0u) && (backend->mtp_slot_pos(sl.slot_id) == sl.pos - 1u);
+                        } else {
+                            if (!caps.has_batch_mtp) sl.mtp_valid = false;
+                            else if (sl.mtp_valid) sl.mtp_valid = (sl.pos > 0u) && (backend->mtp_slot_pos(sl.slot_id) == sl.pos - 1u);
+                            if (sl.df_valid && caps.has_block_spec) {
+                                sl.df_valid = backend->block_spec_slot_valid(sl.slot_id);
+                            }
+                        }
                         sl.last_active_ts = now;
 
                         bool finished_req = false;
@@ -2116,17 +2137,21 @@ struct SparklesScheduler::Impl {
                         }
                     }
 
-                    std::vector<uint32_t>       slot_ids(B);
-                    std::vector<int32_t>        in_toks(B);
-                    std::vector<SamplingParams> sp_arr(B);
-                    std::vector<int32_t>        out_toks_8x((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
-                    std::vector<uint32_t>       out_cnt(B, 0u);
+                    auto& slot_ids    = scratch_slot_ids;
+                    auto& in_toks     = scratch_in_toks;
+                    auto& sp_arr      = scratch_sp_arr;
+                    auto& out_toks_8x = scratch_out_toks_8x;
+                    auto& out_cnt     = scratch_out_cnt;
+                    slot_ids.resize(B);
+                    in_toks.resize(B);
+                    sp_arr.resize(B);
+                    out_toks_8x.assign((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
+                    out_cnt.assign(B, 0u);
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         slot_ids[i] = sl.slot_id;
                         in_toks[i]  = sl.req->cur_token;
                         sp_arr[i]   = sl.req->sampling;
-                        sl.df_valid = false;
                     }
 
                     BatchSpecResult sres{};
@@ -2165,6 +2190,9 @@ struct SparklesScheduler::Impl {
                         sl.live_tokens.push_back(in_toks[i]);
                         if (cnt == 2u) sl.live_tokens.push_back(row_toks[0]);
                         sl.pos = backend->session_pos(sl.slot_id);
+                        if (sl.df_valid && caps.has_block_spec) {
+                            sl.df_valid = backend->block_spec_slot_valid(sl.slot_id);
+                        }
                         sl.last_active_ts = now;
 
                         bool finished_req = false;
@@ -2260,11 +2288,14 @@ struct SparklesScheduler::Impl {
             sp_arr[i]   = ar.sampling;
             ar.sampling.counter += 1ull;
             /* When batched MTP is not active, Fast Path B does not maintain MTP KV caches.
-             * When batched MTP IS active, decode_batch advances warm MTP caches in lockstep. */
+             * When batched MTP IS active, decode_batch advances warm MTP caches in lockstep.
+             * Similarly, when block-spec (DFlash2) IS active, decode_batch records per-slot taps! */
             if (!caps.has_batch_mtp) {
                 sl.mtp_valid = false;
             }
-            sl.df_valid = false;
+            if (!caps.has_block_spec) {
+                sl.df_valid = false;
+            }
         }
 
         if (!backend->decode_batch(B_run, slot_ids.data(), in_toks.data(), sp_arr.data(), out_toks.data())) {
@@ -2290,6 +2321,9 @@ struct SparklesScheduler::Impl {
             sl.pos = backend->session_pos(sl.slot_id);
             if (sl.mtp_valid && caps.has_batch_mtp) {
                 sl.mtp_valid = (sl.pos > 0u) && (backend->mtp_slot_pos(sl.slot_id) == sl.pos - 1u);
+            }
+            if (sl.df_valid && caps.has_block_spec) {
+                sl.df_valid = backend->block_spec_slot_valid(sl.slot_id);
             }
             sl.last_active_ts = now;
 

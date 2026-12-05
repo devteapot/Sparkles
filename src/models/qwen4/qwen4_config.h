@@ -475,7 +475,7 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
                                     const Qwen4SamplingParams* sampling_params = nullptr);
 
 /* Dynamic-slot lossless batched DFlash2 (+ per-slot SuffixIndex) step across arbitrary active
- * slot_ids[0..B-1] (B in [2, qwen4_engine_batch_dflash2_cap(eng)]). Supports pure greedy AND
+ * slot_ids[0..B-1] (B in [1, qwen4_engine_batch_dflash2_cap(eng)]). Supports pure greedy AND
  * lossless mixed greedy + stochastic (temperature > 0) waves via exact GPU rejection sampling.
  * Writes out_count[i] in [1..8] emitted tokens into out_tokens_8x[i * 8 + k]. */
 bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
@@ -507,8 +507,10 @@ void qwen4_engine_suffix_reset(Qwen4Engine* eng);
 void qwen4_engine_suffix_observe(Qwen4Engine* eng, int start_pos, const int32_t* tokens, uint32_t n);
 void qwen4_engine_suffix_reset_slot(Qwen4Engine* eng, uint32_t sess);
 void qwen4_engine_suffix_observe_slot(Qwen4Engine* eng, uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n);
+bool qwen4_engine_suffix_batch_has_match(const Qwen4Engine* eng, uint32_t B, const uint32_t* slot_ids);
 void qwen4_engine_sync_stream(Qwen4Engine* eng);
 bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms = nullptr);
+uint64_t qwen4_engine_lazy_graph_captures(const Qwen4Engine* eng);
 
 /* Standalone GPU Radix Sampler test hook (copies h_logits[B, vocab] -> GPU, runs radix sampler, returns tokens). */
 bool qwen4_engine_sample_logits_gpu(Qwen4Engine* eng,
