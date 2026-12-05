@@ -1644,8 +1644,23 @@ DRIVERS = {
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True)
-    ap.add_argument("--feature", required=True, choices=list(DRIVERS.keys()) + ["all"])
+    ap.add_argument("--feature", required=True, choices=list(DRIVERS.keys()) + ["opencode-stress", "all"])
     ap.add_argument("--evidence-dir", required=True)
+    # Optional flags for `--feature opencode-stress`
+    ap.add_argument("--tiers", default="burst,128k,256k,1m", help="opencode-stress tiers (burst,128k,256k,1m)")
+    ap.add_argument("--quick", action="store_true", help="opencode-stress quick smoke shortcut (burst c4)")
+    ap.add_argument("--max-batch", type=int, default=0, help="opencode-stress burst concurrency")
+    ap.add_argument("--c128k", type=int, default=0, help="opencode-stress 128k concurrency")
+    ap.add_argument("--c256k", type=int, default=0, help="opencode-stress 256k concurrency")
+    ap.add_argument("--c1m", type=int, default=0, help="opencode-stress 1m concurrency")
+    ap.add_argument("--cancel-count", type=int, default=-1, help="opencode-stress burst cancel probes")
+    ap.add_argument("--seed", type=int, default=42, help="opencode-stress deterministic seed")
+    ap.add_argument("--model", default="", help="opencode-stress model ID override")
+    ap.add_argument("--baseline-url", default="", help="opencode-stress baseline server URL for live trace-diff")
+    ap.add_argument("--save-baseline", default="", help="opencode-stress path to save reusable baseline bundle")
+    ap.add_argument("--compare-baseline", default="", help="opencode-stress path to saved baseline bundle")
+    ap.add_argument("--state-dir", default="", help="Optional launch.sh state dir for RSS/FD leak tracking")
+    ap.add_argument("--timeout-s", type=float, default=180.0, help="opencode-stress base per-turn timeout")
     args = ap.parse_args()
 
     os.makedirs(args.evidence_dir, exist_ok=True)
@@ -1658,7 +1673,35 @@ def main() -> int:
         out_path = os.path.join(args.evidence_dir, f"{name}.json")
         ev: dict = {"feature": name, "passed": False, "exchanges": []}
         try:
-            DRIVERS[name](base, ev)
+            if name == "opencode-stress":
+                script_dir = os.path.dirname(os.path.abspath(__file__))
+                if script_dir not in sys.path:
+                    sys.path.insert(0, script_dir)
+                import opencode_stress
+
+                tiers = ["burst"] if args.quick else opencode_stress.parse_tiers_arg(args.tiers)
+                max_batch = args.max_batch if args.max_batch > 0 else (4 if args.quick else 0)
+                cancel_count = args.cancel_count if args.cancel_count >= 0 else (1 if args.quick else -1)
+                opencode_stress.drive_opencode_stress_feature(
+                    base_url=base,
+                    evidence_dir=args.evidence_dir,
+                    ev=ev,
+                    tiers=tiers,
+                    max_batch=max_batch,
+                    c128k=args.c128k,
+                    c256k=args.c256k,
+                    c1m=args.c1m,
+                    cancel_count=cancel_count,
+                    seed=args.seed,
+                    model=args.model,
+                    baseline_url=args.baseline_url,
+                    save_baseline=args.save_baseline,
+                    compare_baseline=args.compare_baseline,
+                    state_dir=args.state_dir or None,
+                    timeout_s=args.timeout_s,
+                )
+            else:
+                DRIVERS[name](base, ev)
             ev["passed"] = True
         except Exception as exc:
             ev["passed"] = False

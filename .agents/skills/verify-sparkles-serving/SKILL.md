@@ -89,7 +89,8 @@ Available `--feature` values (1:1 with `features/`):
 - `concurrency-batching` -> `features/continuous-batching-and-interleaving.md`
 - `protocol-hardening` -> `features/protocol-validation-and-lifecycle.md`
 - `opencode-sessions` -> `features/opencode-real-sessions.md`
-- `all` -> runs all six serially against the single live server instance.
+- `opencode-stress` -> `features/opencode-stress.md` (4-tier coding-agent E2E stress & baseline trace-diff gate: `burst`, `128k`, `256k`, `1m`; also exposed via `make test-opencode-stress` and `make test-opencode-stress-quick`)
+- `all` -> runs the 7 standard serving verification features serially against a single live server instance.
 
 ## 4. Evidence
 
@@ -122,7 +123,9 @@ All helper scripts live in `.agents/skills/verify-sparkles-serving/scripts/` and
 - `scripts/launch.sh` — builds/verifies binary, starts isolated `sparkles_server` via `supervisor.py`, waits for `doctor.py` ready (auto-cleans up on timeout/failure)
 - `scripts/supervisor.py` — lightweight launch supervisor recording exact PID, `/proc/<pid>/stat` start time, and real server exit code
 - `scripts/doctor.py` — read-only health/PID/model check
-- `scripts/drive.py` — strict HTTP/SSE behavioral driver & evidence recorder (persists requests, raw transcripts, and pass/fail verdicts) for all 6 features
+- `scripts/drive.py` — strict HTTP/SSE behavioral driver & evidence recorder (persists requests, raw transcripts, and pass/fail verdicts) for all mapped features including `opencode-stress`
+- `scripts/opencode_stress.py` & `scripts/opencode_stress_tasks.py` — modular 4-tier real OpenCode coding-agent stress driver (`burst`, `128k`, `256k`, `1m`), transparent HTTP/SSE telemetry proxy, deterministic sandbox `unittest` grader, and backend-agnostic baseline trace-diff comparator
+- `scripts/run_vllm_baseline.sh` — helper to record reusable baseline bundles against vLLM, SGLang, any OpenAI-compatible URL, or conservative local base `sparkles_server`
 - `scripts/cleanup.sh` — start-time-verified PID-scoped `SIGTERM` teardown, real exit-code capture, and evidence-preservation check
 
 ## 7. Feature Map & Maintenance

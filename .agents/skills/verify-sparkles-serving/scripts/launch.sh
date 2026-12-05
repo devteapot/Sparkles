@@ -16,6 +16,9 @@ KV_PAGES="2048"
 PREFIX_CKPTS="16"
 PREFILL_QUANTUM="256"
 CHAT_TEMPLATE=""
+KV_FP8="1"
+INDEXER_FP8="1"
+EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,6 +34,15 @@ while [[ $# -gt 0 ]]; do
     --prefix-ckpts)    PREFIX_CKPTS="$2"; shift 2 ;;
     --prefill-quantum) PREFILL_QUANTUM="$2"; shift 2 ;;
     --chat-template)   CHAT_TEMPLATE="$2"; shift 2 ;;
+    --no-kv-fp8)       KV_FP8="0"; shift 1 ;;
+    --no-indexer-fp8)  INDEXER_FP8="0"; shift 1 ;;
+    --gdn-state-bf16)  EXTRA_ARGS+=(--gdn-state-bf16); shift 1 ;;
+    --dflash2)         EXTRA_ARGS+=(--dflash2 "$2"); shift 2 ;;
+    --dflash2-adaptive) EXTRA_ARGS+=(--dflash2-adaptive); shift 1 ;;
+    --mtp)             EXTRA_ARGS+=(--mtp "$2"); shift 2 ;;
+    --suffix-spec)     EXTRA_ARGS+=(--suffix-spec); shift 1 ;;
+    --extra-arg)       EXTRA_ARGS+=("$2"); shift 2 ;;
+    --)                shift; EXTRA_ARGS+=("$@"); break ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -96,13 +108,25 @@ CMD=(
   --kv-pages "${KV_PAGES}"
   --prefix-cache-slots "${PREFIX_CKPTS}"
   --prefill-quantum "${PREFILL_QUANTUM}"
-  --kv-fp8 --indexer-fp8
 )
+if [[ "${KV_FP8}" == "1" ]]; then
+  CMD+=(--kv-fp8)
+else
+  CMD+=(--no-kv-fp8)
+fi
+if [[ "${INDEXER_FP8}" == "1" ]]; then
+  CMD+=(--indexer-fp8)
+else
+  CMD+=(--no-indexer-fp8)
+fi
 if [[ -n "${PLE_FP8}" ]]; then
   CMD+=(--ple-fp8-file "${PLE_FP8}")
 fi
 if [[ -n "${CHAT_TEMPLATE}" ]]; then
   CMD+=(--chat-template "${CHAT_TEMPLATE}")
+fi
+if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+  CMD+=("${EXTRA_ARGS[@]}")
 fi
 
 echo "${URL}" > "${STATE_DIR}/server.url"
