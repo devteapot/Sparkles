@@ -1593,7 +1593,7 @@ static bool run_gdn_block_batch_decode(
 
     if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, B, conv_dim, E)) return false;
     if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, B, v_dim,    E)) return false;
-    if (B <= 16u &&
+    if (B <= 32u &&
         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
         !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
         launch_gdn_ab_proj_bf16(

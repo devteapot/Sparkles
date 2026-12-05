@@ -536,7 +536,11 @@ __global__ void __launch_bounds__(128) gdn_ab_proj_bf16_kernel(
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
     const __nv_bfloat16* row = (is_b ? wb_data : wa_data) + (uint64_t)r * K;
-    float* dst = is_b ? gb_out : ga_out;
+    const uint32_t t_base = blockIdx.y * (uint32_t)ROWS;
+    const uint32_t T_loc  = (T > t_base) ? min((uint32_t)ROWS, T - t_base) : 0u;
+    if (T_loc == 0u) return;
+    const float* x_loc = x + (uint64_t)t_base * K;
+    float* dst = (is_b ? gb_out : ga_out) + (uint64_t)t_base * Hv;
 
     float acc[ROWS];
     #pragma unroll
@@ -549,8 +553,8 @@ __global__ void __launch_bounds__(128) gdn_ab_proj_bf16_kernel(
             const float w2 = bf16x2_lo_f32(wv.y), w3 = bf16x2_hi_f32(wv.y);
             #pragma unroll
             for (int t = 0; t < ROWS; ++t) {
-                if (t < (int)T) {
-                    const float4 x0 = *(const float4*)(x + (uint64_t)t * K + k);
+                if (t < (int)T_loc) {
+                    const float4 x0 = *(const float4*)(x_loc + (uint64_t)t * K + k);
                     acc[t] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x0.z, fmaf(w3, x0.w, acc[t]))));
                 }
             }
@@ -558,16 +562,16 @@ __global__ void __launch_bounds__(128) gdn_ab_proj_bf16_kernel(
             const float w6 = bf16x2_lo_f32(wv.w), w7 = bf16x2_hi_f32(wv.w);
             #pragma unroll
             for (int t = 0; t < ROWS; ++t) {
-                if (t < (int)T) {
-                    const float4 x1 = *(const float4*)(x + (uint64_t)t * K + k + 4u);
+                if (t < (int)T_loc) {
+                    const float4 x1 = *(const float4*)(x_loc + (uint64_t)t * K + k + 4u);
                     acc[t] = fmaf(w4, x1.x, fmaf(w5, x1.y, fmaf(w6, x1.z, fmaf(w7, x1.w, acc[t]))));
                 }
             }
         } else {
             #pragma unroll
             for (int t = 0; t < ROWS; ++t) {
-                if (t < (int)T) {
-                    const float* xt = x + (uint64_t)t * K + k;
+                if (t < (int)T_loc) {
+                    const float* xt = x_loc + (uint64_t)t * K + k;
                     acc[t] += bf16_oct_dot(wv, *(const float4*)(xt + 0u), *(const float4*)(xt + 4u));
                 }
             }
@@ -577,19 +581,14 @@ __global__ void __launch_bounds__(128) gdn_ab_proj_bf16_kernel(
     __shared__ float smem[ROWS][4];
     #pragma unroll
     for (int t = 0; t < ROWS; ++t) {
-        if (t < (int)T) {
+        if (t < (int)T_loc) {
             float v = warp_sum(acc[t]);
             if (lane == 0u) smem[t][warp] = v;
         }
     }
     __syncthreads();
-    if (tid == 0u) {
-        #pragma unroll
-        for (int t = 0; t < ROWS; ++t) {
-            if (t < (int)T) {
-                dst[(uint64_t)t * Hv + r] = smem[t][0] + smem[t][1] + smem[t][2] + smem[t][3];
-            }
-        }
+    if (tid < T_loc) {
+        dst[(uint64_t)tid * Hv + r] = smem[tid][0] + smem[tid][1] + smem[tid][2] + smem[tid][3];
     }
 }
 
@@ -3401,10 +3400,8 @@ void launch_gdn_ab_proj_bf16(
     } else if (T <= 16u) {
         gdn_ab_proj_bf16_kernel<16><<<2u * Hv, 128, 0, stream>>>(d_ga, d_gb, w_a, w_b, x, T, Hv, E);
     } else {
-        gdn_ab_proj_bf16_kernel<16><<<2u * Hv, 128, 0, stream>>>(d_ga, d_gb, w_a, w_b, x, 16u, Hv, E);
-        gdn_ab_proj_bf16_kernel<16><<<2u * Hv, 128, 0, stream>>>(
-            d_ga + (uint64_t)16u * Hv, d_gb + (uint64_t)16u * Hv,
-            w_a, w_b, x + (uint64_t)16u * E, T - 16u, Hv, E);
+        gdn_ab_proj_bf16_kernel<16><<<dim3(2u * Hv, (T + 15u) / 16u), 128, 0, stream>>>(
+            d_ga, d_gb, w_a, w_b, x, T, Hv, E);
     }
 }
 
