@@ -63,7 +63,7 @@ void launch_rmsnorm_bf16_to_bf16(const __nv_bfloat16* d_in,
                                  uint32_t M,
                                  cudaStream_t stream);
 
-/* 5. Vectorized BF16 GEMV (row-major W[N, K], X[M, K] -> Y[M, N], M <= 8) */
+/* 5. Vectorized 2-row-per-warp 256-bit L2::evict_first BF16 GEMV & Fused Attention Projections */
 void launch_bf16_gemv_bf16(const __nv_bfloat16* d_x,
                            const __nv_bfloat16* d_w,
                            __nv_bfloat16* d_y,
@@ -75,6 +75,30 @@ void launch_bf16_gemv_f32(const __nv_bfloat16* d_x,
                           float* d_y,
                           uint32_t M, uint32_t N, uint32_t K,
                           cudaStream_t stream);
+
+/* Fused Q(3072)+R(384)+Gate(3072)+Sink(24,f32) [+ optional K(1024)+V(1024) when wk!=nullptr] for M==1 decode */
+void launch_bf16_gemv_attn_fused(const __nv_bfloat16* d_x,
+                                 const __nv_bfloat16* d_wq,
+                                 const __nv_bfloat16* d_wr,
+                                 const __nv_bfloat16* d_wgate,
+                                 const __nv_bfloat16* d_wsink,
+                                 const __nv_bfloat16* d_wk,
+                                 const __nv_bfloat16* d_wv,
+                                 __nv_bfloat16* d_q_out,
+                                 __nv_bfloat16* d_r_out,
+                                 __nv_bfloat16* d_gate_out,
+                                 float* d_sink_out,
+                                 __nv_bfloat16* d_k_out,
+                                 __nv_bfloat16* d_v_out,
+                                 cudaStream_t stream);
+
+/* Fused K/V(1024, bf16) + dyn_sconv weight_proj(32, f32) for M==1 full-attention decode */
+void launch_bf16_gemv_kv_dynw_fused(const __nv_bfloat16* d_x,
+                                    const __nv_bfloat16* d_wkv,
+                                    const __nv_bfloat16* d_wwp,
+                                    __nv_bfloat16* d_kv_out,
+                                    float* d_dynw_out,
+                                    cudaStream_t stream);
 
 /* 6. Static & Dynamic ShortConvolution (k=4):
  *    For prefill (single session, T tokens): updates d_state[3, C] in-place.

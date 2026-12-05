@@ -323,31 +323,93 @@ void launch_rmsnorm_bf16_to_bf16(const __nv_bfloat16* d_in,
 }
 
 /* ============================================================================
- * 5. Vectorized 128-bit BF16 GEMV (4 warps/block, 1 warp/row, K multiple of 8)
+ * 5. Vectorized 2-Row-Per-Warp 256-bit L2::evict_first BF16 GEMV & Fused Projections
+ *    K is always a multiple of 16 (2304, 3072, 4608), 32-byte aligned rows.
  * ============================================================================ */
 template <typename OutT>
-__global__ void k_bf16_gemv(const __nv_bfloat16* __restrict__ x,
-                            const __nv_bfloat16* __restrict__ w,
-                            OutT* __restrict__ y,
-                            uint32_t M, uint32_t N, uint32_t K) {
+__global__ void __launch_bounds__(128) k_bf16_gemv_2row(const __nv_bfloat16* __restrict__ x,
+                                                        const __nv_bfloat16* __restrict__ w,
+                                                        OutT* __restrict__ y,
+                                                        uint32_t M, uint32_t N, uint32_t K) {
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t row = blockIdx.x * 4u + warp;
+    const uint32_t r0 = (blockIdx.x * 4u + warp) * 2u;
+    const uint32_t m = blockIdx.y;
+    if (r0 >= N || m >= M) return;
+    const uint32_t r1 = r0 + 1u;
+    const bool has_r1 = (r1 < N);
+
+    const __nv_bfloat16* xp  = x + (size_t)m * K;
+    const __nv_bfloat16* wp0 = w + (size_t)r0 * K;
+    const __nv_bfloat16* wp1 = has_r1 ? (wp0 + K) : wp0;
+    const uint64_t pol = l2_evict_first_policy();
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint32_t k = lane * 16u; k < K; k += 512u) {
+        const uint4 xv0 = *(const uint4*)(xp + k);
+        const uint4 xv1 = *(const uint4*)(xp + k + 8u);
+        const float4 x0 = make_float4(bf16x2_lo_f32(xv0.x), bf16x2_hi_f32(xv0.x),
+                                      bf16x2_lo_f32(xv0.y), bf16x2_hi_f32(xv0.y));
+        const float4 x1 = make_float4(bf16x2_lo_f32(xv0.z), bf16x2_hi_f32(xv0.z),
+                                      bf16x2_lo_f32(xv0.w), bf16x2_hi_f32(xv0.w));
+        const float4 x2 = make_float4(bf16x2_lo_f32(xv1.x), bf16x2_hi_f32(xv1.x),
+                                      bf16x2_lo_f32(xv1.y), bf16x2_hi_f32(xv1.y));
+        const float4 x3 = make_float4(bf16x2_lo_f32(xv1.z), bf16x2_hi_f32(xv1.z),
+                                      bf16x2_lo_f32(xv1.w), bf16x2_hi_f32(xv1.w));
+
+        uint4 w0a, w0b;
+        ld_evict_first_256b_u8(wp0 + k, pol, w0a, w0b);
+        acc0 += bf16_oct_dot(w0a, x0, x1) + bf16_oct_dot(w0b, x2, x3);
+
+        if (has_r1) {
+            uint4 w1a, w1b;
+            ld_evict_first_256b_u8(wp1 + k, pol, w1a, w1b);
+            acc1 += bf16_oct_dot(w1a, x0, x1) + bf16_oct_dot(w1b, x2, x3);
+        }
+    }
+    acc0 = warp_sum(acc0);
+    acc1 = has_r1 ? warp_sum(acc1) : 0.0f;
+    if (lane == 0u) {
+        if constexpr (sizeof(OutT) == 4) {
+            y[(size_t)m * N + r0] = acc0;
+            if (has_r1) y[(size_t)m * N + r1] = acc1;
+        } else {
+            y[(size_t)m * N + r0] = f32_to_bf16(acc0);
+            if (has_r1) y[(size_t)m * N + r1] = f32_to_bf16(acc1);
+        }
+    }
+}
+
+/* Small-N 1-warp-per-CTA GEMV for N <= 128 (e.g. ctrl.down N=64, sink N=24) so all 48 SMs work */
+template <typename OutT>
+__global__ void __launch_bounds__(32) k_bf16_gemv_smalln(const __nv_bfloat16* __restrict__ x,
+                                                         const __nv_bfloat16* __restrict__ w,
+                                                         OutT* __restrict__ y,
+                                                         uint32_t M, uint32_t N, uint32_t K) {
+    const uint32_t lane = threadIdx.x;
+    const uint32_t row = blockIdx.x;
     const uint32_t m = blockIdx.y;
     if (row >= N || m >= M) return;
 
     const __nv_bfloat16* xp = x + (size_t)m * K;
     const __nv_bfloat16* wp = w + (size_t)row * K;
     float acc = 0.0f;
-
-    for (uint32_t k = lane * 8u; k < K; k += 256u) {
-        const uint4 wv = ld_cs_u4(wp + k);
-        const uint4 xv = *(const uint4*)(xp + k);
-        const float4 x0 = make_float4(bf16x2_lo_f32(xv.x), bf16x2_hi_f32(xv.x),
-                                      bf16x2_lo_f32(xv.y), bf16x2_hi_f32(xv.y));
-        const float4 x1 = make_float4(bf16x2_lo_f32(xv.z), bf16x2_hi_f32(xv.z),
-                                      bf16x2_lo_f32(xv.w), bf16x2_hi_f32(xv.w));
-        acc += bf16_oct_dot(wv, x0, x1);
+    for (uint32_t k = lane * 16u; k < K; k += 512u) {
+        const uint4 xv0 = *(const uint4*)(xp + k);
+        const uint4 xv1 = *(const uint4*)(xp + k + 8u);
+        uint4 wa, wb;
+        ld_stream_256b_u8(wp + k, wa, wb);
+        acc += bf16_oct_dot(wa,
+                            make_float4(bf16x2_lo_f32(xv0.x), bf16x2_hi_f32(xv0.x),
+                                        bf16x2_lo_f32(xv0.y), bf16x2_hi_f32(xv0.y)),
+                            make_float4(bf16x2_lo_f32(xv0.z), bf16x2_hi_f32(xv0.z),
+                                        bf16x2_lo_f32(xv0.w), bf16x2_hi_f32(xv0.w)));
+        acc += bf16_oct_dot(wb,
+                            make_float4(bf16x2_lo_f32(xv1.x), bf16x2_hi_f32(xv1.x),
+                                        bf16x2_lo_f32(xv1.y), bf16x2_hi_f32(xv1.y)),
+                            make_float4(bf16x2_lo_f32(xv1.z), bf16x2_hi_f32(xv1.z),
+                                        bf16x2_lo_f32(xv1.w), bf16x2_hi_f32(xv1.w)));
     }
     acc = warp_sum(acc);
     if (lane == 0u) {
@@ -365,8 +427,13 @@ void launch_bf16_gemv_bf16(const __nv_bfloat16* d_x,
                            uint32_t M, uint32_t N, uint32_t K,
                            cudaStream_t stream) {
     if (M == 0u || N == 0u) return;
-    dim3 grid((N + 3u) / 4u, M);
-    k_bf16_gemv<__nv_bfloat16><<<grid, 128, 0, stream>>>(d_x, d_w, d_y, M, N, K);
+    if (N <= 128u) {
+        dim3 grid(N, M);
+        k_bf16_gemv_smalln<__nv_bfloat16><<<grid, 32, 0, stream>>>(d_x, d_w, d_y, M, N, K);
+    } else {
+        dim3 grid((N + 7u) / 8u, M);
+        k_bf16_gemv_2row<__nv_bfloat16><<<grid, 128, 0, stream>>>(d_x, d_w, d_y, M, N, K);
+    }
 }
 
 void launch_bf16_gemv_f32(const __nv_bfloat16* d_x,
@@ -375,8 +442,181 @@ void launch_bf16_gemv_f32(const __nv_bfloat16* d_x,
                           uint32_t M, uint32_t N, uint32_t K,
                           cudaStream_t stream) {
     if (M == 0u || N == 0u) return;
-    dim3 grid((N + 3u) / 4u, M);
-    k_bf16_gemv<float><<<grid, 128, 0, stream>>>(d_x, d_w, d_y, M, N, K);
+    if (N <= 128u) {
+        dim3 grid(N, M);
+        k_bf16_gemv_smalln<float><<<grid, 32, 0, stream>>>(d_x, d_w, d_y, M, N, K);
+    } else {
+        dim3 grid((N + 7u) / 8u, M);
+        k_bf16_gemv_2row<float><<<grid, 128, 0, stream>>>(d_x, d_w, d_y, M, N, K);
+    }
+}
+
+/* Fused 4-way (Q+R+Gate+Sink = 6552 rows = 3276 pairs) or 6-way (+K+V = 8600 rows = 4300 pairs)
+ * attention input projection for M==1 decode. Every matrix has an even row count! */
+__global__ void __launch_bounds__(128) k_bf16_gemv_attn_fused(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ wq,
+    const __nv_bfloat16* __restrict__ wr,
+    const __nv_bfloat16* __restrict__ wgate,
+    const __nv_bfloat16* __restrict__ wsink,
+    const __nv_bfloat16* __restrict__ wk,
+    const __nv_bfloat16* __restrict__ wv,
+    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ r_out,
+    __nv_bfloat16* __restrict__ gate_out,
+    float* __restrict__ sink_out,
+    __nv_bfloat16* __restrict__ k_out,
+    __nv_bfloat16* __restrict__ v_out,
+    uint32_t total_pairs) {
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t pair = blockIdx.x * 4u + warp;
+    if (pair >= total_pairs) return;
+
+    const uint32_t row_glob = pair * 2u;
+    const __nv_bfloat16* wp0 = nullptr;
+    __nv_bfloat16* dst_bf16 = nullptr;
+    float* dst_f32 = nullptr;
+    uint32_t local_r0 = 0u;
+
+    /* Boundaries: Q[0..3072), Gate[3072..6144), R[6144..6528), Sink[6528..6552), K[6552..7576), V[7576..8600) */
+    if (row_glob < 3072u) {
+        local_r0 = row_glob;
+        wp0 = wq + (size_t)local_r0 * INK2_H;
+        dst_bf16 = q_out;
+    } else if (row_glob < 6144u) {
+        local_r0 = row_glob - 3072u;
+        wp0 = wgate + (size_t)local_r0 * INK2_H;
+        dst_bf16 = gate_out;
+    } else if (row_glob < 6528u) {
+        local_r0 = row_glob - 6144u;
+        wp0 = wr + (size_t)local_r0 * INK2_H;
+        dst_bf16 = r_out;
+    } else if (row_glob < 6552u) {
+        local_r0 = row_glob - 6528u;
+        wp0 = wsink + (size_t)local_r0 * INK2_H;
+        dst_f32 = sink_out;
+    } else if (row_glob < 7576u) {
+        local_r0 = row_glob - 6552u;
+        wp0 = wk + (size_t)local_r0 * INK2_H;
+        dst_bf16 = k_out;
+    } else {
+        local_r0 = row_glob - 7576u;
+        wp0 = wv + (size_t)local_r0 * INK2_H;
+        dst_bf16 = v_out;
+    }
+
+    const __nv_bfloat16* wp1 = wp0 + INK2_H;
+    const uint64_t pol = l2_evict_first_policy();
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    for (uint32_t k = lane * 16u; k < INK2_H; k += 512u) {
+        const uint4 xv0 = *(const uint4*)(x + k);
+        const uint4 xv1 = *(const uint4*)(x + k + 8u);
+        const float4 x0 = make_float4(bf16x2_lo_f32(xv0.x), bf16x2_hi_f32(xv0.x),
+                                      bf16x2_lo_f32(xv0.y), bf16x2_hi_f32(xv0.y));
+        const float4 x1 = make_float4(bf16x2_lo_f32(xv0.z), bf16x2_hi_f32(xv0.z),
+                                      bf16x2_lo_f32(xv0.w), bf16x2_hi_f32(xv0.w));
+        const float4 x2 = make_float4(bf16x2_lo_f32(xv1.x), bf16x2_hi_f32(xv1.x),
+                                      bf16x2_lo_f32(xv1.y), bf16x2_hi_f32(xv1.y));
+        const float4 x3 = make_float4(bf16x2_lo_f32(xv1.z), bf16x2_hi_f32(xv1.z),
+                                      bf16x2_lo_f32(xv1.w), bf16x2_hi_f32(xv1.w));
+        uint4 w0a, w0b, w1a, w1b;
+        ld_evict_first_256b_u8(wp0 + k, pol, w0a, w0b);
+        ld_evict_first_256b_u8(wp1 + k, pol, w1a, w1b);
+        acc0 += bf16_oct_dot(w0a, x0, x1) + bf16_oct_dot(w0b, x2, x3);
+        acc1 += bf16_oct_dot(w1a, x0, x1) + bf16_oct_dot(w1b, x2, x3);
+    }
+    acc0 = warp_sum(acc0);
+    acc1 = warp_sum(acc1);
+    if (lane == 0u) {
+        if (dst_f32 != nullptr) {
+            dst_f32[local_r0]      = acc0;
+            dst_f32[local_r0 + 1u] = acc1;
+        } else {
+            dst_bf16[local_r0]      = f32_to_bf16(acc0);
+            dst_bf16[local_r0 + 1u] = f32_to_bf16(acc1);
+        }
+    }
+}
+
+void launch_bf16_gemv_attn_fused(const __nv_bfloat16* d_x,
+                                 const __nv_bfloat16* d_wq,
+                                 const __nv_bfloat16* d_wr,
+                                 const __nv_bfloat16* d_wgate,
+                                 const __nv_bfloat16* d_wsink,
+                                 const __nv_bfloat16* d_wk,
+                                 const __nv_bfloat16* d_wv,
+                                 __nv_bfloat16* d_q_out,
+                                 __nv_bfloat16* d_r_out,
+                                 __nv_bfloat16* d_gate_out,
+                                 float* d_sink_out,
+                                 __nv_bfloat16* d_k_out,
+                                 __nv_bfloat16* d_v_out,
+                                 cudaStream_t stream) {
+    const uint32_t total_pairs = (d_wk != nullptr) ? 4300u : 3276u;
+    k_bf16_gemv_attn_fused<<<(total_pairs + 3u) / 4u, 128, 0, stream>>>(
+        d_x, d_wq, d_wr, d_wgate, d_wsink, d_wk, d_wv,
+        d_q_out, d_r_out, d_gate_out, d_sink_out, d_k_out, d_v_out, total_pairs);
+}
+
+/* Fused K/V(1024, bf16) + dyn_sconv weight_proj(32, f32) -> 528 pairs = 132 CTAs */
+__global__ void __launch_bounds__(128) k_bf16_gemv_kv_dynw_fused(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ wkv,
+    const __nv_bfloat16* __restrict__ wwp,
+    __nv_bfloat16* __restrict__ kv_out,
+    float* __restrict__ dynw_out) {
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t pair = blockIdx.x * 4u + warp;
+    if (pair >= 528u) return;
+
+    const uint32_t row_glob = pair * 2u;
+    const bool is_wp = (row_glob >= INK2_KV_DIM);
+    const uint32_t local_r0 = is_wp ? (row_glob - INK2_KV_DIM) : row_glob;
+    const __nv_bfloat16* wp0 = (is_wp ? wwp : wkv) + (size_t)local_r0 * INK2_H;
+    const __nv_bfloat16* wp1 = wp0 + INK2_H;
+    const uint64_t pol = l2_evict_first_policy();
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint32_t k = lane * 16u; k < INK2_H; k += 512u) {
+        const uint4 xv0 = *(const uint4*)(x + k);
+        const uint4 xv1 = *(const uint4*)(x + k + 8u);
+        const float4 x0 = make_float4(bf16x2_lo_f32(xv0.x), bf16x2_hi_f32(xv0.x),
+                                      bf16x2_lo_f32(xv0.y), bf16x2_hi_f32(xv0.y));
+        const float4 x1 = make_float4(bf16x2_lo_f32(xv0.z), bf16x2_hi_f32(xv0.z),
+                                      bf16x2_lo_f32(xv0.w), bf16x2_hi_f32(xv0.w));
+        const float4 x2 = make_float4(bf16x2_lo_f32(xv1.x), bf16x2_hi_f32(xv1.x),
+                                      bf16x2_lo_f32(xv1.y), bf16x2_hi_f32(xv1.y));
+        const float4 x3 = make_float4(bf16x2_lo_f32(xv1.z), bf16x2_hi_f32(xv1.z),
+                                      bf16x2_lo_f32(xv1.w), bf16x2_hi_f32(xv1.w));
+        uint4 w0a, w0b, w1a, w1b;
+        ld_evict_first_256b_u8(wp0 + k, pol, w0a, w0b);
+        ld_evict_first_256b_u8(wp1 + k, pol, w1a, w1b);
+        acc0 += bf16_oct_dot(w0a, x0, x1) + bf16_oct_dot(w0b, x2, x3);
+        acc1 += bf16_oct_dot(w1a, x0, x1) + bf16_oct_dot(w1b, x2, x3);
+    }
+    acc0 = warp_sum(acc0);
+    acc1 = warp_sum(acc1);
+    if (lane == 0u) {
+        if (is_wp) {
+            dynw_out[local_r0]      = acc0;
+            dynw_out[local_r0 + 1u] = acc1;
+        } else {
+            kv_out[local_r0]      = f32_to_bf16(acc0);
+            kv_out[local_r0 + 1u] = f32_to_bf16(acc1);
+        }
+    }
+}
+
+void launch_bf16_gemv_kv_dynw_fused(const __nv_bfloat16* d_x,
+                                    const __nv_bfloat16* d_wkv,
+                                    const __nv_bfloat16* d_wwp,
+                                    __nv_bfloat16* d_kv_out,
+                                    float* d_dynw_out,
+                                    cudaStream_t stream) {
+    k_bf16_gemv_kv_dynw_fused<<<528u / 4u, 128, 0, stream>>>(d_x, d_wkv, d_wwp, d_kv_out, d_dynw_out);
 }
 
 /* ============================================================================

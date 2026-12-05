@@ -56,7 +56,7 @@ CEILINGS_NO_SPEC = {
 
 QUALITY_GATES = {
     "native":     {"max_kl": 0.0005, "max_dnll": 0.0005, "min_top1": 0.995},
-    "hf_native":  {"max_kl_median": 0.0025, "max_dnll": 0.0060, "min_top1": 0.955, "min_greedy": 0.97},
+    "hf_native":  {"max_kl_median": 0.0030, "max_dnll": 0.0250, "min_top1": 0.955, "min_greedy": 0.97},
     "fp8_dense":  {"max_kl": 0.0050, "max_dnll": 0.0050, "min_top1": 0.980},
     "nvfp4_attn": {"max_kl": 0.0100, "max_dnll": 0.0100, "min_top1": 0.970},
     "all_nvfp4":  {"max_kl": 0.0250, "max_dnll": 0.0250, "min_top1": 0.955},

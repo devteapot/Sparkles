@@ -314,6 +314,12 @@ struct Inkling2Engine {
     float*         d_logits     = nullptr; /* [max_batch_logits, 200058] */
     uint32_t       max_logits_M = 0u;
 
+    /* Captured CUDA Graphs for decode (B=1 greedy and B=1 logits) */
+    cudaGraph_t     c1_greedy_graph = nullptr;
+    cudaGraphExec_t c1_greedy_exec  = nullptr;
+    cudaGraph_t     c1_logits_graph = nullptr;
+    cudaGraphExec_t c1_logits_exec  = nullptr;
+
     void* alloc_gpu(size_t bytes) {
         if (bytes == 0u) return nullptr;
         void* p = nullptr;
@@ -455,48 +461,86 @@ struct Inkling2Engine {
         const __nv_bfloat16* k_in_ptr = (lw.is_full || has_messages) ? d_k_normed : d_q_normed;
         const __nv_bfloat16* v_in_ptr = (lw.is_full || has_messages) ? d_v_normed : d_q_normed;
 
-        /* 2. Q / K / V / Rel / Sink / Gate projections */
-        if (!gemm_bf16_bf16(d_q_normed, lw.wq_du, d_q_proj, M, INK2_Q_DIM, INK2_H)) return false;
-        if (!gemm_bf16_bf16(k_in_ptr,   lw.wk_dv, d_k_proj, M, INK2_KV_DIM, INK2_H)) return false;
-        if (!gemm_bf16_bf16(v_in_ptr,   lw.wv_dv, d_v_proj, M, INK2_KV_DIM, INK2_H)) return false;
-        if (!gemm_bf16_bf16(d_q_normed, lw.wr_du, d_r_proj, M, INK2_REL_DIM, INK2_H)) return false;
-        if (!gemm_bf16_f32 (d_q_normed, lw.attn_sink_proj, d_sinks, M, INK2_HQ, INK2_H)) return false;
-        if (!gemm_bf16_bf16(d_q_normed, lw.gate_attn, d_attn_gate, M, INK2_Q_DIM, INK2_H)) return false;
-
-        /* 3. K & V short convolutions */
-        if (lw.is_full) {
-            if (!gemm_bf16_f32(k_in_ptr, lw.k_sconv_wp, d_dyn_w, M, INK2_HKV * INK2_CONV_K, INK2_H)) return false;
-            if (is_prefill) {
-                float* st = d_sconv + (size_t)prefill_sess * SCONV_SLOT_FLOATS + sconv_base + SCONV_K_OFF;
-                launch_dynamic_sconv_prefill(d_k_proj, d_dyn_w, lw.k_sconv_sw, st, d_k_conv, M, stream);
-            } else {
-                launch_dynamic_sconv_decode(d_k_proj, d_dyn_w, lw.k_sconv_sw,
-                                            d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_K_OFF,
-                                            d_slot_ids, d_k_conv, M, stream);
-            }
-
-            if (!gemm_bf16_f32(v_in_ptr, lw.v_sconv_wp, d_dyn_w, M, INK2_HKV * INK2_CONV_K, INK2_H)) return false;
-            if (is_prefill) {
-                float* st = d_sconv + (size_t)prefill_sess * SCONV_SLOT_FLOATS + sconv_base + SCONV_V_OFF;
-                launch_dynamic_sconv_prefill(d_v_proj, d_dyn_w, lw.v_sconv_sw, st, d_v_conv, M, stream);
-            } else {
-                launch_dynamic_sconv_decode(d_v_proj, d_dyn_w, lw.v_sconv_sw,
-                                            d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_V_OFF,
-                                            d_slot_ids, d_v_conv, M, stream);
-            }
-        } else {
-            if (is_prefill) {
-                float* sk = d_sconv + (size_t)prefill_sess * SCONV_SLOT_FLOATS + sconv_base + SCONV_K_OFF;
-                float* sv = d_sconv + (size_t)prefill_sess * SCONV_SLOT_FLOATS + sconv_base + SCONV_V_OFF;
-                launch_static_sconv_prefill(d_k_proj, lw.k_sconv_stat, sk, d_k_conv, M, INK2_KV_DIM, stream);
-                launch_static_sconv_prefill(d_v_proj, lw.v_sconv_stat, sv, d_v_conv, M, INK2_KV_DIM, stream);
-            } else {
+        /* 2. Q / K / V / Rel / Sink / Gate projections + K & V short convolutions */
+        if (M == 1u && !is_prefill) {
+            if (!lw.is_full && !has_messages) {
+                /* 6-way fused BF16 GEMV on shared d_q_normed -> 1 launch instead of 6! */
+                launch_bf16_gemv_attn_fused(d_q_normed, lw.wq_du, lw.wr_du, lw.gate_attn, lw.attn_sink_proj,
+                                            lw.wk_dv, lw.wv_dv,
+                                            d_q_proj, d_r_proj, d_attn_gate, d_sinks, d_k_proj, d_v_proj, stream);
                 launch_static_sconv_decode(d_k_proj, lw.k_sconv_stat,
                                            d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_K_OFF,
-                                           d_slot_ids, d_k_conv, M, INK2_KV_DIM, stream);
+                                           d_slot_ids, d_k_conv, 1u, INK2_KV_DIM, stream);
                 launch_static_sconv_decode(d_v_proj, lw.v_sconv_stat,
                                            d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_V_OFF,
-                                           d_slot_ids, d_v_conv, M, INK2_KV_DIM, stream);
+                                           d_slot_ids, d_v_conv, 1u, INK2_KV_DIM, stream);
+            } else {
+                /* 4-way fused Q+R+Gate+Sink on d_q_normed */
+                launch_bf16_gemv_attn_fused(d_q_normed, lw.wq_du, lw.wr_du, lw.gate_attn, lw.attn_sink_proj,
+                                            nullptr, nullptr,
+                                            d_q_proj, d_r_proj, d_attn_gate, d_sinks, nullptr, nullptr, stream);
+                if (lw.is_full) {
+                    launch_bf16_gemv_kv_dynw_fused(k_in_ptr, lw.wk_dv, lw.k_sconv_wp, d_k_proj, d_dyn_w, stream);
+                    launch_dynamic_sconv_decode(d_k_proj, d_dyn_w, lw.k_sconv_sw,
+                                                d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_K_OFF,
+                                                d_slot_ids, d_k_conv, 1u, stream);
+                    launch_bf16_gemv_kv_dynw_fused(v_in_ptr, lw.wv_dv, lw.v_sconv_wp, d_v_proj, d_dyn_w, stream);
+                    launch_dynamic_sconv_decode(d_v_proj, d_dyn_w, lw.v_sconv_sw,
+                                                d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_V_OFF,
+                                                d_slot_ids, d_v_conv, 1u, stream);
+                } else {
+                    if (!gemm_bf16_bf16(k_in_ptr, lw.wk_dv, d_k_proj, 1u, INK2_KV_DIM, INK2_H)) return false;
+                    if (!gemm_bf16_bf16(v_in_ptr, lw.wv_dv, d_v_proj, 1u, INK2_KV_DIM, INK2_H)) return false;
+                    launch_static_sconv_decode(d_k_proj, lw.k_sconv_stat,
+                                               d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_K_OFF,
+                                               d_slot_ids, d_k_conv, 1u, INK2_KV_DIM, stream);
+                    launch_static_sconv_decode(d_v_proj, lw.v_sconv_stat,
+                                               d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_V_OFF,
+                                               d_slot_ids, d_v_conv, 1u, INK2_KV_DIM, stream);
+                }
+            }
+        } else {
+            if (!gemm_bf16_bf16(d_q_normed, lw.wq_du, d_q_proj, M, INK2_Q_DIM, INK2_H)) return false;
+            if (!gemm_bf16_bf16(k_in_ptr,   lw.wk_dv, d_k_proj, M, INK2_KV_DIM, INK2_H)) return false;
+            if (!gemm_bf16_bf16(v_in_ptr,   lw.wv_dv, d_v_proj, M, INK2_KV_DIM, INK2_H)) return false;
+            if (!gemm_bf16_bf16(d_q_normed, lw.wr_du, d_r_proj, M, INK2_REL_DIM, INK2_H)) return false;
+            if (!gemm_bf16_f32 (d_q_normed, lw.attn_sink_proj, d_sinks, M, INK2_HQ, INK2_H)) return false;
+            if (!gemm_bf16_bf16(d_q_normed, lw.gate_attn, d_attn_gate, M, INK2_Q_DIM, INK2_H)) return false;
+
+            if (lw.is_full) {
+                if (!gemm_bf16_f32(k_in_ptr, lw.k_sconv_wp, d_dyn_w, M, INK2_HKV * INK2_CONV_K, INK2_H)) return false;
+                if (is_prefill) {
+                    float* st = d_sconv + (size_t)prefill_sess * SCONV_SLOT_FLOATS + sconv_base + SCONV_K_OFF;
+                    launch_dynamic_sconv_prefill(d_k_proj, d_dyn_w, lw.k_sconv_sw, st, d_k_conv, M, stream);
+                } else {
+                    launch_dynamic_sconv_decode(d_k_proj, d_dyn_w, lw.k_sconv_sw,
+                                                d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_K_OFF,
+                                                d_slot_ids, d_k_conv, M, stream);
+                }
+
+                if (!gemm_bf16_f32(v_in_ptr, lw.v_sconv_wp, d_dyn_w, M, INK2_HKV * INK2_CONV_K, INK2_H)) return false;
+                if (is_prefill) {
+                    float* st = d_sconv + (size_t)prefill_sess * SCONV_SLOT_FLOATS + sconv_base + SCONV_V_OFF;
+                    launch_dynamic_sconv_prefill(d_v_proj, d_dyn_w, lw.v_sconv_sw, st, d_v_conv, M, stream);
+                } else {
+                    launch_dynamic_sconv_decode(d_v_proj, d_dyn_w, lw.v_sconv_sw,
+                                                d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_V_OFF,
+                                                d_slot_ids, d_v_conv, M, stream);
+                }
+            } else {
+                if (is_prefill) {
+                    float* sk = d_sconv + (size_t)prefill_sess * SCONV_SLOT_FLOATS + sconv_base + SCONV_K_OFF;
+                    float* sv = d_sconv + (size_t)prefill_sess * SCONV_SLOT_FLOATS + sconv_base + SCONV_V_OFF;
+                    launch_static_sconv_prefill(d_k_proj, lw.k_sconv_stat, sk, d_k_conv, M, INK2_KV_DIM, stream);
+                    launch_static_sconv_prefill(d_v_proj, lw.v_sconv_stat, sv, d_v_conv, M, INK2_KV_DIM, stream);
+                } else {
+                    launch_static_sconv_decode(d_k_proj, lw.k_sconv_stat,
+                                               d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_K_OFF,
+                                               d_slot_ids, d_k_conv, M, INK2_KV_DIM, stream);
+                    launch_static_sconv_decode(d_v_proj, lw.v_sconv_stat,
+                                               d_sconv, SCONV_SLOT_FLOATS, sconv_base + SCONV_V_OFF,
+                                               d_slot_ids, d_v_conv, M, INK2_KV_DIM, stream);
+                }
             }
         }
 
@@ -1005,6 +1049,10 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
 void inkling2_engine_free(Inkling2Engine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
+    if (eng->c1_greedy_exec)  cudaGraphExecDestroy(eng->c1_greedy_exec);
+    if (eng->c1_greedy_graph) cudaGraphDestroy(eng->c1_greedy_graph);
+    if (eng->c1_logits_exec)  cudaGraphExecDestroy(eng->c1_logits_exec);
+    if (eng->c1_logits_graph) cudaGraphDestroy(eng->c1_logits_graph);
     for (void* p : eng->gpu_allocs) cudaFree(p);
     if (eng->cublas) cublasDestroy(eng->cublas);
     if (eng->stream) cudaStreamDestroy(eng->stream);
@@ -1173,6 +1221,57 @@ bool inkling2_engine_decode_slots(Inkling2Engine* eng,
     CUDA_CHECK(cudaMemcpyAsync(eng->d_slot_in, slot_ids,     B * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
     CUDA_CHECK(cudaMemcpyAsync(eng->d_pos_in,  h_pos.data(), B * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
 
+    bool all_greedy = true;
+    if (sampling_params) {
+        for (uint32_t b = 0u; b < B; ++b) {
+            if (sampling_params[b].temperature > 0.0f && sampling_params[b].top_k != 1u) {
+                all_greedy = false;
+                break;
+            }
+        }
+    }
+
+    if (B == 1u && eng->opts.use_cuda_graph) {
+        if (all_greedy) {
+            if (!eng->c1_greedy_exec) {
+                CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeRelaxed));
+                bool ok = eng->forward_trunk(1u, /*is_prefill=*/false, 0u, 0u, eng->d_slot_in, eng->d_pos_in, false) &&
+                          eng->gemm_bf16_f32(eng->d_h_next, eng->d_unembed, eng->d_logits, 1u, INK2_VOCAB_UNPADDED, INK2_H);
+                if (ok) {
+                    launch_logit_softcap(eng->d_logits, 1u, INK2_VOCAB_UNPADDED, eng->stream);
+                    launch_argmax_f32(eng->d_logits, eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED, eng->stream);
+                }
+                cudaError_t ce = cudaStreamEndCapture(eng->stream, &eng->c1_greedy_graph);
+                if (!ok || ce != cudaSuccess) return false;
+                CUDA_CHECK(cudaGraphInstantiate(&eng->c1_greedy_exec, eng->c1_greedy_graph, 0));
+            }
+            CUDA_CHECK(cudaGraphLaunch(eng->c1_greedy_exec, eng->stream));
+            eng->h_session_pos[slot_ids[0]] = h_pos[0] + 1u;
+            CUDA_CHECK(cudaMemcpyAsync(next_tokens_out, eng->d_tok_out, sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+            return true;
+        } else {
+            if (!eng->c1_logits_exec) {
+                CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeRelaxed));
+                bool ok = eng->forward_trunk(1u, /*is_prefill=*/false, 0u, 0u, eng->d_slot_in, eng->d_pos_in, false) &&
+                          eng->gemm_bf16_f32(eng->d_h_next, eng->d_unembed, eng->d_logits, 1u, INK2_VOCAB_UNPADDED, INK2_H);
+                if (ok) {
+                    launch_logit_softcap(eng->d_logits, 1u, INK2_VOCAB_UNPADDED, eng->stream);
+                }
+                cudaError_t ce = cudaStreamEndCapture(eng->stream, &eng->c1_logits_graph);
+                if (!ok || ce != cudaSuccess) return false;
+                CUDA_CHECK(cudaGraphInstantiate(&eng->c1_logits_exec, eng->c1_logits_graph, 0));
+            }
+            CUDA_CHECK(cudaGraphLaunch(eng->c1_logits_exec, eng->stream));
+            eng->h_session_pos[slot_ids[0]] = h_pos[0] + 1u;
+            std::vector<float> h_logits(INK2_VOCAB_UNPADDED);
+            CUDA_CHECK(cudaMemcpyAsync(h_logits.data(), eng->d_logits, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, eng->stream));
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+            next_tokens_out[0] = eng->sample_from_logits_host(h_logits.data(), &sampling_params[0]);
+            return true;
+        }
+    }
+
     if (!eng->forward_trunk(B, /*is_prefill=*/false, 0u, 0u, eng->d_slot_in, eng->d_pos_in, false)) {
         return false;
     }
@@ -1184,15 +1283,6 @@ bool inkling2_engine_decode_slots(Inkling2Engine* eng,
     if (!eng->gemm_bf16_f32(eng->d_h_next, eng->d_unembed, eng->d_logits, B, INK2_VOCAB_UNPADDED, INK2_H)) return false;
     launch_logit_softcap(eng->d_logits, B, INK2_VOCAB_UNPADDED, eng->stream);
 
-    bool all_greedy = true;
-    if (sampling_params) {
-        for (uint32_t b = 0u; b < B; ++b) {
-            if (sampling_params[b].temperature > 0.0f && sampling_params[b].top_k != 1u) {
-                all_greedy = false;
-                break;
-            }
-        }
-    }
     if (all_greedy) {
         launch_argmax_f32(eng->d_logits, eng->d_tok_out, B, INK2_VOCAB_UNPADDED, eng->stream);
         CUDA_CHECK(cudaMemcpyAsync(next_tokens_out, eng->d_tok_out, B * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
