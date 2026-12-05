@@ -135,6 +135,11 @@ struct SchedulerStats {
     uint64_t total_cached_tokens  = 0u;
     uint64_t total_prefill_tokens = 0u;
     uint64_t total_decode_tokens  = 0u;
+    uint64_t spec_dflash2_steps   = 0u;
+    uint64_t spec_batch_mtp_steps = 0u;
+    uint64_t spec_drafted_tokens  = 0u;
+    uint64_t spec_accepted_tokens = 0u;
+    uint64_t prefix_coalesce_hits = 0u;
 };
 
 class SparklesScheduler {

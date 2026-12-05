@@ -81,6 +81,12 @@ struct BatchMtpCycleInput {
     uint32_t pad1;
 };
 
+struct ServingBatchMtpInput {
+    int32_t  cur_tok[MAX_BATCH_MTP];
+    uint32_t pos0[MAX_BATCH_MTP];
+    uint32_t slot_ids[MAX_BATCH_MTP];
+};
+
 struct BatchMtpCycleState {
     int32_t  vtoks[2u * MAX_BATCH_MTP];      /* [0..B-1] = cur_tok, [B..2B-1] = GPU-written drafts */
     int32_t  ver_argmax[2u * MAX_BATCH_MTP]; /* [0..B-1] = target[cur], [B..2B-1] = target[draft] */
