@@ -1,0 +1,69 @@
+# Bespoke thinkingmachines/Inkling-2-Mini SM121 CUDA backend build rules.
+# Included from the root Makefile when ENABLE_INKLING2=1.
+
+INK2_DIR    := src/models/inkling2
+INK2_BUILD  := $(BUILD_DIR)/models/inkling2
+INK2_INC    := -Isrc/core -I$(INK2_DIR)
+INK2_MK     := $(INK2_DIR)/model.mk
+INK2_ENGINE := $(BUILD_DIR)/inkling2_engine
+
+INK2_HOST_HEADERS := \
+	src/core/sparkles_types.h \
+	src/sparkles_json.h \
+	$(INK2_DIR)/inkling2_config.h \
+	$(INK2_DIR)/inkling2_kernels.h
+
+INK2_KERNEL_HEADERS := \
+	src/core/sm121_primitives.cuh \
+	$(INK2_DIR)/inkling2_config.h \
+	$(INK2_DIR)/inkling2_kernels.h \
+	$(INK2_DIR)/inkling2_common.cuh
+
+INK2_TOKENIZER_HEADERS := \
+	src/core/sparkles_tokenizer.h \
+	src/sparkles_json.h \
+	$(INK2_DIR)/inkling2_tokenizer.h \
+	$(INK2_DIR)/inkling2_unicode_tables.h
+
+INK2_ADAPTER_HEADERS := \
+	src/core/sparkles_types.h \
+	src/core/sparkles_backend.h \
+	src/core/sparkles_tokenizer.h \
+	src/core/sparkles_registry.h \
+	$(INK2_DIR)/inkling2_config.h \
+	$(INK2_DIR)/inkling2_tokenizer.h \
+	$(INK2_DIR)/inkling2_backend.h
+
+INK2_KERNEL_SRCS := \
+	$(INK2_DIR)/kernels_core.cu \
+	$(INK2_DIR)/kernels_moe.cu
+
+INK2_KERNEL_OBJS    := $(patsubst $(INK2_DIR)/%.cu,$(INK2_BUILD)/%.o,$(INK2_KERNEL_SRCS))
+INK2_ENGINE_OBJS    := $(INK2_BUILD)/inkling2_engine.o $(INK2_KERNEL_OBJS)
+INK2_TOKENIZER_OBJS := $(INK2_BUILD)/inkling2_tokenizer.o
+INK2_ADAPTER_OBJS   := $(INK2_BUILD)/inkling2_backend.o
+
+MODEL_BACKEND_OBJS  += $(INK2_ENGINE_OBJS) $(INK2_TOKENIZER_OBJS) $(INK2_ADAPTER_OBJS)
+MODEL_REGISTRY_DEPS += $(INK2_DIR)/inkling2_backend.h
+MODEL_REGISTRY_DEFS += -DSPARKLES_ENABLE_INKLING2=1
+
+$(INK2_BUILD):
+	@mkdir -p $(INK2_BUILD)
+
+$(INK2_BUILD)/kernels_%.o: $(INK2_DIR)/kernels_%.cu $(INK2_KERNEL_HEADERS) Makefile $(INK2_MK) | $(INK2_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(INK2_INC) -c $< -o $@
+
+$(INK2_BUILD)/inkling2_engine.o: $(INK2_DIR)/inkling2_engine.cu $(INK2_HOST_HEADERS) Makefile $(INK2_MK) | $(INK2_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(INK2_INC) -c $< -o $@
+
+$(INK2_BUILD)/main.o: $(INK2_DIR)/main.cu $(INK2_HOST_HEADERS) $(INK2_DIR)/inkling2_tokenizer.h Makefile $(INK2_MK) | $(INK2_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(INK2_INC) -c $< -o $@
+
+$(INK2_BUILD)/inkling2_tokenizer.o: $(INK2_DIR)/inkling2_tokenizer.cpp $(INK2_TOKENIZER_HEADERS) Makefile $(INK2_MK) | $(INK2_BUILD)
+	$(CXX) $(CXXFLAGS) $(INK2_INC) -c $< -o $@
+
+$(INK2_BUILD)/inkling2_backend.o: $(INK2_DIR)/inkling2_backend.cpp $(INK2_ADAPTER_HEADERS) Makefile $(INK2_MK) | $(INK2_BUILD)
+	$(CXX) $(CXXFLAGS) $(INK2_INC) -c $< -o $@
+
+$(INK2_ENGINE): $(INK2_ENGINE_OBJS) $(INK2_TOKENIZER_OBJS) $(INK2_BUILD)/main.o
+	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)

@@ -7,6 +7,9 @@
 #ifdef SPARKLES_ENABLE_QWEN4
 #include "models/qwen4/qwen4_backend.h"
 #endif
+#ifdef SPARKLES_ENABLE_INKLING2
+#include "models/inkling2/inkling2_backend.h"
+#endif
 
 #include <mutex>
 
@@ -99,6 +102,9 @@ void register_builtin_backends() {
         auto& reg = BackendRegistry::instance();
 #ifdef SPARKLES_ENABLE_QWEN4
         reg.register_factory(make_qwen4_backend_factory());
+#endif
+#ifdef SPARKLES_ENABLE_INKLING2
+        reg.register_factory(make_inkling2_backend_factory());
 #endif
     });
 }

@@ -1,0 +1,136 @@
+#pragma once
+/*
+ * Bespoke SM121 Configuration & C Engine API for thinkingmachines/Inkling-2-Mini.
+ */
+
+#include "core/sparkles_types.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Compile-time exact Inkling-2-Mini dimensions */
+static constexpr uint32_t INK2_H              = 2304u;
+static constexpr uint32_t INK2_I              = 1152u;
+static constexpr uint32_t INK2_W13_ROWS       = 2304u; /* 2 * 1152 interleaved [gate_i, up_i] */
+static constexpr uint32_t INK2_HQ             = 24u;
+static constexpr uint32_t INK2_HKV            = 8u;
+static constexpr uint32_t INK2_GQA            = 3u;    /* 24 / 8 */
+static constexpr uint32_t INK2_D              = 128u;
+static constexpr uint32_t INK2_Q_DIM          = 3072u; /* 24 * 128 */
+static constexpr uint32_t INK2_KV_DIM         = 1024u; /* 8 * 128 */
+static constexpr uint32_t INK2_D_REL          = 16u;
+static constexpr uint32_t INK2_REL_DIM        = 384u;  /* 24 * 16 */
+static constexpr uint32_t INK2_REL_EXTENT     = 1024u;
+static constexpr uint32_t INK2_SWA_WINDOW     = 1024u;
+static constexpr uint32_t INK2_CONV_K         = 4u;
+static constexpr uint32_t INK2_CONV_STATE_LEN = 3u;    /* K - 1 previous frames */
+static constexpr uint32_t INK2_N_EXP          = 128u;
+static constexpr uint32_t INK2_TOP_K          = 8u;
+static constexpr uint32_t INK2_GATE_RANK      = 64u;
+static constexpr uint32_t INK2_N_PHYS         = 24u;
+static constexpr uint32_t INK2_LOOP_START     = 6u;
+static constexpr uint32_t INK2_LOOP_END       = 18u;
+static constexpr uint32_t INK2_LOOP_LEN       = 12u;
+static constexpr uint32_t INK2_LOOP_PASSES    = 3u;
+static constexpr uint32_t INK2_N_LOGICAL      = 48u;   /* 6 + 3*12 + 6 */
+static constexpr uint32_t INK2_N_FULL_LOGICAL = 8u;    /* L5, L11x3, L17x3, L23 */
+static constexpr uint32_t INK2_N_SWA_LOGICAL  = 40u;   /* remaining 40 logical layers */
+static constexpr uint32_t INK2_NVFP4_LAYERS   = 20u;   /* L0..19 NVFP4 experts */
+static constexpr uint32_t INK2_MXFP8_START    = 20u;   /* L20..23 MXFP8 experts */
+static constexpr uint32_t INK2_VOCAB_EMBED    = 201024u;
+static constexpr uint32_t INK2_VOCAB_UNPADDED = 200058u;
+static constexpr int32_t  INK2_EOS_ID         = 200006;
+static constexpr int32_t  INK2_PAD_ID         = 199999;
+static constexpr uint32_t INK2_KV_PAGE_TOKENS = 16u;
+static constexpr uint32_t INK2_MAX_BLOCKS     = 5u;    /* up to 4 finalized + 1 partial */
+
+static constexpr float INK2_RMS_EPS           = 1.0e-6f;
+static constexpr float INK2_QK_CLIP_THRESH    = 22.627416997969522f; /* 16 * sqrt(2) */
+static constexpr float INK2_REL_CLIP_THRESH   = 8.0f;
+static constexpr float INK2_LOG_SCALE_FLOOR   = 8192.0f;
+static constexpr float INK2_LOG_SCALE_ALPHA   = 0.1f;
+static constexpr float INK2_GATE_SOFTCAP      = 4.0f;
+static constexpr float INK2_UP_SOFTCAP        = 25.0f;
+static constexpr float INK2_LOGIT_SOFTCAP     = 30.0f;
+static constexpr float INK2_ROUTE_SCALE       = 8.0f;
+static constexpr float INK2_INV_SQRT_D        = 0.08838834764831845f;  /* 1/sqrt(128) */
+static constexpr float INK2_INV_SQRT_H        = 0.020833333333333332f; /* 1/sqrt(2304) = 1/48 */
+static constexpr float INK2_INV_SQRT_5        = 0.4472135954999579f;   /* 1/sqrt(5) */
+static constexpr float INK2_INV_3             = 0.3333333333333333f;   /* 1/sqrt(9) */
+
+using Inkling2SamplingParams  = sparkles::SamplingParams;
+using Inkling2RaggedChunkItem = sparkles::RaggedChunkItem;
+
+struct Inkling2RuntimeOptions {
+    uint32_t max_batch      = 1u;
+    uint32_t max_ctx        = 16384u;
+    uint32_t prefill_chunk  = 1024u;
+    bool     paged_kv       = false;
+    uint32_t kv_pool_pages  = 0u;
+    bool     use_cuda_graph = true;
+    bool     kv_fp8         = false; /* Phase 0B default BF16 for exact parity */
+};
+
+struct Inkling2Engine;
+struct Inkling2StateSnapshot;
+
+/* Lifecycle */
+Inkling2Engine* inkling2_engine_create(const char* model_dir,
+                                       const Inkling2RuntimeOptions* opts,
+                                       double* out_load_s);
+void            inkling2_engine_free(Inkling2Engine* eng);
+
+/* Queries & telemetry */
+double   inkling2_engine_gpu_allocated_gb(const Inkling2Engine* eng);
+uint32_t inkling2_engine_max_batch(const Inkling2Engine* eng);
+uint32_t inkling2_engine_max_ctx(const Inkling2Engine* eng);
+uint32_t inkling2_engine_prefill_chunk_cap(const Inkling2Engine* eng);
+bool     inkling2_engine_is_paged_kv(const Inkling2Engine* eng);
+uint32_t inkling2_engine_kv_pool_pages(const Inkling2Engine* eng);
+uint32_t inkling2_engine_max_pages_per_seq(const Inkling2Engine* eng);
+bool     inkling2_engine_is_kv_fp8(const Inkling2Engine* eng);
+
+/* Stream & session management */
+void     inkling2_engine_sync_stream(Inkling2Engine* eng);
+void     inkling2_engine_reset_session(Inkling2Engine* eng, uint32_t sess);
+uint32_t inkling2_engine_session_pos(const Inkling2Engine* eng, uint32_t sess);
+bool     inkling2_engine_set_session_pages(Inkling2Engine* eng, uint32_t sess,
+                                           const int32_t* pages, uint32_t num_pages);
+bool     inkling2_engine_copy_kv_page(Inkling2Engine* eng, int32_t dst_page, int32_t src_page);
+
+/* State snapshots (sconv + sliding-window KV for exact prefix-cache restore) */
+Inkling2StateSnapshot* inkling2_engine_alloc_snapshot(Inkling2Engine* eng);
+void                   inkling2_engine_free_snapshot(Inkling2StateSnapshot* snap);
+size_t                 inkling2_engine_snapshot_bytes(const Inkling2Engine* eng);
+bool                   inkling2_engine_save_snapshot(Inkling2Engine* eng, uint32_t sess,
+                                                     Inkling2StateSnapshot* snap);
+bool                   inkling2_engine_restore_snapshot(Inkling2Engine* eng, uint32_t sess,
+                                                        const Inkling2StateSnapshot* snap,
+                                                        uint32_t restored_pos);
+
+/* Execution */
+bool inkling2_engine_prefill_chunk(Inkling2Engine* eng,
+                                   uint32_t sess,
+                                   const int32_t* tokens,
+                                   uint32_t T,
+                                   bool compute_next_token,
+                                   const Inkling2SamplingParams* sampling,
+                                   int32_t* next_token_out);
+
+bool inkling2_engine_decode_slots(Inkling2Engine* eng,
+                                  uint32_t B,
+                                  const uint32_t* slot_ids,
+                                  const int32_t* input_tokens,
+                                  const Inkling2SamplingParams* sampling_params,
+                                  int32_t* next_tokens_out);
+
+/* Diagnostic / oracle verification: prefill tokens[0..T-1] on slot 0 and dump FP32 logits
+ * [num_eval, 200058] at eval_positions[0..num_eval-1], optionally dumping 48-layer checkpoints. */
+bool inkling2_engine_eval_logits(Inkling2Engine* eng,
+                                 const int32_t* tokens,
+                                 uint32_t T,
+                                 const uint32_t* eval_positions,
+                                 uint32_t num_eval,
+                                 float* out_logits_host,
+                                 int32_t* out_next_token,
+                                 bool dump_layer_debug);
