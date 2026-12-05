@@ -1476,6 +1476,31 @@ static bool run_gdn_block(
             gdn_z_raw_done    = true;
         }
     }
+    const bool fused_gdn_qkvzab_t1 =
+        (!gdn_qkv_conv_done && T == 1u &&
+         !gdn.in_proj_qkv.diag_scale && !gdn.in_proj_z.diag_scale &&
+         !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale &&
+         gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_FP8_ROW &&
+         (gdn.in_proj_z.dtype == Q4GB10_DTYPE_NVFP4 || gdn.in_proj_z.dtype == Q4GB10_DTYPE_FP8_ROW) &&
+         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 &&
+         gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
+         E >= 512u && (E & 31u) == 0u &&
+         (((uintptr_t)eng->d_mixed & 15u) == 0u) &&
+         (((uintptr_t)gdn.in_proj_qkv.data & 15u) == 0u) &&
+         (((uintptr_t)gdn.in_proj_z.data & 15u) == 0u) &&
+         (((uintptr_t)gdn.in_proj_a.data & 31u) == 0u) &&
+         (((uintptr_t)gdn.in_proj_b.data & 31u) == 0u));
+
+    if (fused_gdn_qkvzab_t1) {
+        const bool z_nv4 = (gdn.in_proj_z.dtype == Q4GB10_DTYPE_NVFP4);
+        const uint32_t z_Kp = (z_nv4 && gdn.in_proj_z.stored_dims[1] > 0) ? (uint32_t)gdn.in_proj_z.stored_dims[1] : E;
+        if (!launch_gdn_fused_qkvzab_t1(
+                z_nv4, eng->d_qkv, eng->d_z, eng->d_ga, eng->d_gb,
+                (const uint8_t*)gdn.in_proj_qkv.data, gdn.in_proj_qkv.scales,
+                (const uint8_t*)gdn.in_proj_z.data, gdn.in_proj_z.block_scales, gdn.in_proj_z.scales, z_Kp,
+                (const __nv_bfloat16*)gdn.in_proj_a.data, (const __nv_bfloat16*)gdn.in_proj_b.data,
+                eng->d_mixed, conv_dim, v_dim, Hv, E, eng->stream)) return false;
+    } else {
     if (!gdn_qkv_conv_done) {
         const bool gdn_reuse_z = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
                                   conv_dim <= eng->max_linear_K && v_dim <= eng->max_linear_K &&
@@ -1502,6 +1527,7 @@ static bool run_gdn_block(
                                   !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale);
         if (!linear_forward(eng, eng->d_ga,  gdn.in_proj_a,   eng->d_mixed, T, Hv,       E, nullptr, gdn_reuse_a)) return false;
         if (!linear_forward(eng, eng->d_gb,  gdn.in_proj_b,   eng->d_mixed, T, Hv,       E, nullptr, gdn_reuse_b)) return false;
+    }
     }
 
     float* rec_k_ptr     = nullptr;

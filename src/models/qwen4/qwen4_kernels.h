@@ -222,6 +222,16 @@ bool launch_qsa_fused_qkvi_t1(
     uint32_t Nq, uint32_t Nk, uint32_t Nv, uint32_t Ni, uint32_t K,
     cudaStream_t stream);
 
+bool launch_gdn_fused_qkvzab_t1(
+    bool z_is_nvfp4,
+    float* d_qkv, float* d_z, float* d_ga, float* d_gb,
+    const uint8_t* qkv_data, const float* qkv_scales,
+    const uint8_t* z_data, const uint8_t* z_bscales, const float* z_scales, uint32_t z_Kp,
+    const __nv_bfloat16* a_data, const __nv_bfloat16* b_data,
+    const float* d_mixed,
+    uint32_t Nqkv, uint32_t Nz, uint32_t Hv, uint32_t K,
+    cudaStream_t stream);
+
 bool launch_hc_down_act_inject_tc_batch(
     float* d_lo, float* d_inj,
     const uint8_t* down_data, const float* down_scales, const __nv_bfloat16* inj_w,
