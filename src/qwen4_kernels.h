@@ -373,7 +373,7 @@ void launch_moe_reduce_hc_prefill(
     uint32_t NS, uint32_t E, uint32_t hc, uint32_t T, uint32_t Tp_hc, float eps,
     bool use_tc_f16, bool fuse_next_hc, cudaStream_t stream,
     int sh_mode = 0, const float* sh_w_scales = nullptr, const float* sh_x_scales = nullptr,
-    bool r_is_bf16 = false, uint32_t part_t0 = 0u, uint32_t part_T_total = 0u);
+    bool r_is_bf16 = false, uint32_t part_t0 = 0u, uint32_t part_T_total = 0u, uint32_t atomic_bias = 0u);
 
 /* ============================================================================
  * 3. kernels_gdn_ple.cu: GDN Linear Attention & PLE N-gram Embeddings

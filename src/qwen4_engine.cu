@@ -2254,7 +2254,8 @@ static bool run_moe_block(
                 part_off, eng->d_weights + (uint64_t)t0 * NS, sh_off, eng->d_sh_gate_logit + t0,
                 next_attn_hc->hc_norm, (const __nv_bfloat16*)next_attn_hc->inject.data,
                 part_reduced ? 0u : NS, E, hc, st_T, st_Tp, eng->cfg.rms_norm_eps, true, true, eng->stream,
-                sh_mode, sh_w_scales, sh_xsc_off, r_is_bf16, part_reduced ? t0 : 0u, part_reduced ? T : 0u);
+                sh_mode, sh_w_scales, sh_xsc_off, r_is_bf16, part_reduced ? t0 : 0u, part_reduced ? T : 0u,
+                part_reduced ? (NS * 0x10000000u) : 0u);
             CUDA_CHECK(cudaGetLastError());
 
             bool down_bf16 = false;
@@ -2293,7 +2294,8 @@ static bool run_moe_block(
         fuse_next_hc ? next_attn_hc->hc_norm : nullptr,
         fuse_next_hc ? (const __nv_bfloat16*)next_attn_hc->inject.data : nullptr,
         part_reduced ? 0u : NS, E, hc, T, Tp_hc, eng->cfg.rms_norm_eps, use_tc_moe, fuse_next_hc, eng->stream,
-        sh_mode, sh_w_scales, sh_x_scales, r_is_bf16);
+        sh_mode, sh_w_scales, sh_x_scales, r_is_bf16, 0u, part_reduced ? T : 0u,
+        part_reduced ? (NS * 0x10000000u) : 0u);
     if (fuse_next_hc && out_next_hc_fused) *out_next_hc_fused = true;
     CUDA_CHECK(cudaGetLastError());
     return true;
