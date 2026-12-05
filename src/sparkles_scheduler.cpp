@@ -889,6 +889,19 @@ struct SparklesScheduler::Impl {
         ReuseProbeResult cp_hit{};
         std::shared_ptr<CheckpointEntry> best_cp = find_best_checkpoint(sp, cp_hit);
 
+        /* Under greedy speculative serving (DFlash2 / Batched MTP-1), restoring a tiny
+         * prefix checkpoint (< 64 tokens, e.g. the 13-token default chat header) saves
+         * < 4 ms of prefill while clearing speculative KV state and sacrificing 1.3-3x decode
+         * throughput. Skip tiny checkpoints when speculative decoding can run instead. */
+        const bool req_greedy = (ar->sampling.temperature <= 0.0f) || (ar->sampling.top_k == 1u);
+        const bool spec_active = req_greedy && (
+            ((sl.slot_id == 0u) && qwen4_engine_has_dflash2(eng)) ||
+            qwen4_engine_has_batch_mtp(eng));
+        if (spec_active && best_cp && cp_hit.cached_tokens < 64u) {
+            best_cp.reset();
+            cp_hit = ReuseProbeResult{};
+        }
+
         const bool use_slot_live =
             (sl.state == SlotState::IDLE) &&
             (slot_hit.cached_tokens > 0u) &&
