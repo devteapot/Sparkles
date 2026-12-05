@@ -455,6 +455,16 @@ void launch_gdn_conv_silu_prep_f16_scaled(
     const float* w_scales, const float* x_scales, float* lin_hist, const float* conv1d_w,
     uint32_t T, uint32_t Hk, uint32_t Hv, cudaStream_t stream);
 
+void launch_gdn_conv_silu_prep_f16_scaled_strip(
+    bool raw_is_bf16, __half* dst_qkv_f16_strip, const void* raw_qkv_seq,
+    const float* w_scales, const float* x_scales_seq, const float* lin_hist, const float* conv1d_w,
+    uint32_t t_strip, uint32_t st_T, uint32_t Hk, uint32_t Hv, cudaStream_t stream);
+
+void launch_gdn_conv_update_hist_k4_scaled_any(
+    bool raw_is_bf16, float* lin_hist, const void* raw_qkv_seq,
+    const float* w_scales, const float* x_scales_seq,
+    uint32_t T_seq, uint32_t conv_dim, cudaStream_t stream);
+
 void launch_gdn_conv_silu_prep_f16_scaled_ragged(
     bool raw_is_bf16, __half* dst_qkv_f16, const void* raw_qkv,
     const float* w_scales, const float* x_scales, float* lin_hist_all, const float* conv1d_w,
@@ -540,6 +550,15 @@ void launch_gdn_out_norm_gate_quant_nvfp4_prefill(
     const void* lin_o, const void* z_raw, const float* z_w_scales, const float* norm_w,
     uint32_t T, uint32_t Tp128, float eps, float g_x, cudaStream_t stream,
     const float* z_x_scales = nullptr, bool o_is_f16 = false);
+
+void launch_gdn_out_norm_gate_quant_nvfp4_prefill_strip(
+    bool z_is_bf16, uint8_t* dst_q, uint8_t* dst_sf,
+    const __half* lin_o_strip, const void* z_raw, const float* z_w_scales, const float* norm_w,
+    uint32_t dst_t0, uint32_t st_T, float eps, float g_x, cudaStream_t stream,
+    const float* z_x_scales = nullptr);
+
+void launch_gdn_zero_pad_nvfp4_rows(
+    uint8_t* dst_q, uint8_t* dst_sf, uint32_t T, uint32_t Tp128, cudaStream_t stream);
 
 void launch_gdn_out_norm_gate(
     float* lin_o, const float* z, const float* norm_w,
