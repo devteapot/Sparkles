@@ -39,6 +39,23 @@ struct BatchDecodeControl {
     uint32_t slot_ids[MAX_BATCH_SESSIONS];
 };
 
+struct RaggedPrefillSeq {
+    uint32_t sess;          /* Session slot in [0, max_batch) */
+    uint32_t tok_offset;    /* Start token index in packed [0, T_tot) buffers */
+    uint32_t tok_len;       /* Token count for this sequence in current super-batch (> 0) */
+    uint32_t pos0;          /* Sequence position before current super-batch */
+    uint32_t wy_chunk_off;  /* Starting 32-token WY chunk offset */
+    uint32_t wy_chunks;     /* (tok_len + 31) >> 5 */
+};
+
+struct RaggedPrefillPlan {
+    uint32_t         n_seqs;
+    uint32_t         T_tot;
+    uint32_t         total_wy_chunks;
+    uint32_t         max_seq_wy_chunks;
+    RaggedPrefillSeq seqs[MAX_BATCH_SESSIONS];
+};
+
 static constexpr uint32_t KV_PAGE_TOKENS = 16u;
 static constexpr uint32_t KV_PAGE_SHIFT  = 4u;
 static constexpr uint32_t KV_PAGE_MASK   = 15u;
@@ -304,7 +321,7 @@ bool launch_moe_down_reduce_hc_decode(
 void launch_moe_build_lists(
     int32_t* d_lists, int32_t* d_counts, const int32_t* d_selected,
     uint32_t total_pairs, uint32_t NE, uint32_t T_cap, cudaStream_t stream,
-    uint32_t* d_exp_meta = nullptr);
+    uint32_t* d_exp_meta = nullptr, uint32_t* d_exp_off = nullptr, uint32_t n_chunk = 0u);
 
 bool launch_moe_prefill_nvfp4_tc(
     uint8_t* d_x_q, uint8_t* d_x_sf, float* d_x_gsc,
@@ -317,7 +334,7 @@ bool launch_moe_prefill_nvfp4_tc(
     uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
     cudaStream_t stream, bool x_nvfp4_ready = false,
     const float* d_router_w = nullptr, bool* out_part_reduced = nullptr,
-    const uint32_t* d_exp_meta = nullptr);
+    const uint32_t* d_exp_meta = nullptr, const uint32_t* d_exp_off = nullptr, uint32_t n_chunk = 0u);
 
 bool launch_moe_prefill_fp16_tc(
     __half* mid_f16, __half* part_f16, const __half* x_f16,
@@ -356,7 +373,7 @@ void launch_moe_reduce_hc_prefill(
     uint32_t NS, uint32_t E, uint32_t hc, uint32_t T, uint32_t Tp_hc, float eps,
     bool use_tc_f16, bool fuse_next_hc, cudaStream_t stream,
     int sh_mode = 0, const float* sh_w_scales = nullptr, const float* sh_x_scales = nullptr,
-    bool r_is_bf16 = false);
+    bool r_is_bf16 = false, uint32_t part_t0 = 0u, uint32_t part_T_total = 0u, uint32_t atomic_bias = 0u);
 
 /* ============================================================================
  * 3. kernels_gdn_ple.cu: GDN Linear Attention & PLE N-gram Embeddings
@@ -404,6 +421,11 @@ void launch_ple_conv_batch_decode(
     const float* conv1d_w, uint32_t B, uint32_t hc_dim, uint32_t conv_k, uint32_t dilation,
     uint64_t hist_stride, cudaStream_t stream, const BatchDecodeControl* bctrl = nullptr);
 
+void launch_ple_conv_ragged(
+    float* R_buf, const float* ple_gated, const float* ple_normed, float* ple_hist_all,
+    const float* conv1d_w, const RaggedPrefillPlan* d_plan, uint32_t n_seqs,
+    uint32_t hc_dim, uint32_t conv_k, uint32_t dilation, uint64_t hist_stride, cudaStream_t stream);
+
 void launch_gdn_ab_proj_bf16(
     float* d_ga, float* d_gb, const __nv_bfloat16* w_a, const __nv_bfloat16* w_b,
     const float* x, uint32_t T, uint32_t Hv, uint32_t E, cudaStream_t stream);
@@ -417,6 +439,18 @@ void launch_gdn_conv_silu_prep_f16_scaled(
     bool raw_is_bf16, __half* dst_qkv_f16, const void* raw_qkv,
     const float* w_scales, const float* x_scales, float* lin_hist, const float* conv1d_w,
     uint32_t T, uint32_t Hk, uint32_t Hv, cudaStream_t stream);
+
+void launch_gdn_conv_silu_prep_f16_scaled_ragged(
+    bool raw_is_bf16, __half* dst_qkv_f16, const void* raw_qkv,
+    const float* w_scales, const float* x_scales, float* lin_hist_all, const float* conv1d_w,
+    const RaggedPrefillPlan* d_plan, uint32_t n_seqs, uint32_t max_seq_wy_chunks,
+    uint32_t Hk, uint32_t Hv, uint64_t hist_stride, cudaStream_t stream);
+
+void launch_gdn_conv_silu_prefill_k4_scaled_ragged(
+    bool raw_is_bf16, float* dst_qkv, const void* raw_qkv,
+    const float* w_scales, const float* x_scales, float* lin_hist_all, const float* conv1d_w,
+    const RaggedPrefillPlan* d_plan, uint32_t n_seqs, uint32_t max_seq_wy_chunks,
+    uint32_t conv_dim, uint64_t hist_stride, cudaStream_t stream);
 
 void launch_gdn_conv_silu_prefill_k4(
     float* dst_qkv, const float* src_qkv, float* lin_hist, const float* conv1d_w,
@@ -455,6 +489,13 @@ void launch_gdn_wy_tc_f16(
     const float* ga_raw, const float* gb_raw, const float* neg_exp_A, const float* dt_bias,
     float* d_gram, __half* d_W, __half* d_U0, __half* d_QK_dec, float* d_G,
     uint32_t wy_chunks, uint32_t T, uint32_t Hk, uint32_t Hv, bool vhead_tiled, cudaStream_t stream);
+
+void launch_gdn_wy_tc_f16_ragged(
+    __half* d_lin_o_f16, float* lin_state_all, const __half* qkv_f16,
+    const float* ga_raw, const float* gb_raw, const float* neg_exp_A, const float* dt_bias,
+    float* d_gram, __half* d_W, __half* d_U0, __half* d_QK_dec, float* d_G,
+    const RaggedPrefillPlan* d_plan, uint32_t s_start, uint32_t s_count, uint32_t c_start, uint32_t c_step,
+    uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t state_stride, cudaStream_t stream);
 
 bool launch_gdn_scan(
     float* d_lin_o, float* lin_state, const float* qkv, const float* ga, const float* gb,
@@ -657,6 +698,10 @@ void launch_f32_to_bf16(
 void launch_bf16_to_f32(
     float* dst, const __nv_bfloat16* src, uint64_t n, cudaStream_t stream);
 
+void launch_gather_rows_to_f32(
+    bool src_is_bf16, float* dst_f32, const void* src,
+    const uint32_t* d_row_indices, uint32_t n_rows, uint32_t row_elems, cudaStream_t stream);
+
 void launch_f32_to_f16_clamped(
     __half* dst, const float* src, uint64_t n, cudaStream_t stream);
 
@@ -723,7 +768,7 @@ void launch_hc_norm_quant_inject_prefill(
     void* d_R, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
     const void* blk_ptr, const float* hc_norm, const __nv_bfloat16* inj_w,
     uint32_t T, uint32_t Tp, float eps, const float* blk_w_scales, cudaStream_t stream,
-    bool r_is_bf16 = false);
+    bool r_is_bf16 = false, const float* blk_x_scales = nullptr);
 
 void launch_hc_down_act_inject(
     float* d_lo, float* d_inj, const uint8_t* down_data, const float* down_scales,
