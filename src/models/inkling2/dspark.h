@@ -162,7 +162,8 @@ bool dspark_draft_block_debug(
     const DSparkDebugOutputs& dbg,
     cudaStream_t stream);
 
-/* Stochastic (`temperature > 0`) 7-token draft cycle with optional draft probability output [7] FP32. */
+/* Stochastic (`temperature > 0`) 7-token draft cycle with optional draft probability output [7] FP32
+ * and optional full post-softcap draft logits output [7, unpadded_vocab_size] FP32. */
 bool dspark_draft_block_stochastic(
     DSparkState* st,
     int32_t anchor_token,
@@ -172,7 +173,8 @@ bool dspark_draft_block_stochastic(
     int32_t top_k,
     uint64_t rng_seed,
     float* d_draft_probs_out,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* d_draft_logits_out = nullptr);
 
 /* Fixed-address device pointer accessors for zero-sync GPU integration & CUDA Graph wiring. */
 DSparkDeviceParams* dspark_params_dev(DSparkState* st);

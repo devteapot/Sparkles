@@ -31,7 +31,10 @@ public:
         caps_.max_pages_per_seq    = inkling2_engine_max_pages_per_seq(eng_);
         caps_.uses_state_snapshots = true; /* sconv (3.83 MB) + 40-layer sliding KV ring */
         caps_.eos_token_ids        = {INK2_EOS_ID};
-        caps_.has_speculation      = false;
+        const bool has_dspark      = inkling2_engine_has_dspark(eng_);
+        caps_.has_speculation      = has_dspark;
+        caps_.has_block_spec       = has_dspark;
+        caps_.max_block_spec_emit  = 8u;
     }
 
     ~Inkling2Backend() override {
@@ -52,6 +55,11 @@ public:
         f.push_back(HealthField::make_bool("kv_fp8", inkling2_engine_is_kv_fp8(eng_)));
         f.push_back(HealthField::make_string("dense_mode",
             inkling2_dense_mode_name(inkling2_engine_dense_mode(eng_))));
+        f.push_back(HealthField::make_bool("dspark", inkling2_engine_has_dspark(eng_)));
+        if (inkling2_engine_has_dspark(eng_)) {
+            f.push_back(HealthField::make_string("dspark_quant",
+                inkling2_dspark_quant_name(inkling2_engine_dspark_quant(eng_))));
+        }
         f.push_back(HealthField::make_u64("logical_layers", INK2_N_LOGICAL));
         f.push_back(HealthField::make_u64("loop_passes", INK2_LOOP_PASSES));
         return f;
@@ -90,15 +98,19 @@ public:
             eng_, sess, static_cast<const Inkling2StateSnapshot*>(snap), restored_pos);
     }
 
+    bool snapshot_has_block_spec(BackendSnapshot /*snap*/) const override {
+        return false;
+    }
+
     bool prefill_chunk(uint32_t sess,
                        const int32_t* tokens,
                        uint32_t T,
                        bool compute_next_token,
                        const SamplingParams* sampling,
                        int32_t* next_token_out,
-                       bool /*init_spec_slot0*/) override {
-        return inkling2_engine_prefill_chunk(
-            eng_, sess, tokens, T, compute_next_token, sampling, next_token_out);
+                       bool init_spec_slot0) override {
+        return inkling2_engine_prefill_chunk_ex(
+            eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0);
     }
 
     bool decode_batch(uint32_t B,
@@ -108,6 +120,39 @@ public:
                       int32_t* next_tokens_out) override {
         return inkling2_engine_decode_slots(
             eng_, B, slot_ids, input_tokens, sampling_params, next_tokens_out);
+    }
+
+    bool block_spec_slot_valid(uint32_t sess) const override {
+        return (sess == 0u) && inkling2_engine_dspark_slot0_valid(eng_);
+    }
+
+    bool spec_step_slot0(int32_t cur_tok,
+                         uint32_t max_emit,
+                         bool /*allow_mtp*/,
+                         bool allow_block_spec,
+                         std::vector<int32_t>& emitted_out,
+                         uint64_t* out_drafted,
+                         uint64_t* out_accepted,
+                         const SamplingParams* sampling) override {
+        if (!allow_block_spec || !inkling2_engine_dspark_slot0_valid(eng_)) {
+            const uint32_t s0 = 0u;
+            int32_t next_tok = 0;
+            if (!inkling2_engine_decode_slots(eng_, 1u, &s0, &cur_tok, sampling, &next_tok)) {
+                return false;
+            }
+            emitted_out.assign(1u, next_tok);
+            if (out_drafted)  *out_drafted  = 0ull;
+            if (out_accepted) *out_accepted = 0ull;
+            return true;
+        }
+        int32_t buf[8] = {};
+        uint32_t cnt = 0u;
+        if (!inkling2_engine_spec_step_slot0(
+                eng_, cur_tok, max_emit, buf, &cnt, out_drafted, out_accepted, sampling)) {
+            return false;
+        }
+        emitted_out.assign(buf, buf + cnt);
+        return true;
     }
 
 private:
@@ -139,6 +184,19 @@ static bool parse_inkling2_args(const CommonLoadOptions& common,
             opts.dense_mode = INK2_DENSE_FP8;
         } else if (args[i] == "--dense-nvfp4-attn") {
             opts.dense_mode = INK2_DENSE_NVFP4_ATTN;
+        } else if (args[i] == "--dense-int8") {
+            opts.dense_mode = INK2_DENSE_INT8;
+        } else if (args[i] == "--dspark") {
+            opts.use_dspark = true;
+        } else if (args[i] == "--dspark-bf16") {
+            opts.use_dspark = true;
+            opts.dspark_quant = INK2_DSPARK_BF16;
+        } else if (args[i] == "--dspark-fp8") {
+            opts.use_dspark = true;
+            opts.dspark_quant = INK2_DSPARK_FP8;
+        } else if (args[i] == "--dspark-nvfp4") {
+            opts.use_dspark = true;
+            opts.dspark_quant = INK2_DSPARK_NVFP4;
         } else {
             err = "Unknown inkling2 option: " + args[i];
             return false;
@@ -166,7 +224,12 @@ public:
                      "    --kv-fp8             Use FP8 KV cache (experimental)\n"
                      "    --dense-bf16         Native BF16 dense attention & LM head (default)\n"
                      "    --dense-fp8          On-load FP8 E4M3 dense attention & LM head\n"
-                     "    --dense-nvfp4-attn   On-load NVFP4 blk-16 attention + FP8 E4M3 LM head\n");
+                     "    --dense-nvfp4-attn   On-load NVFP4 blk-16 attention + FP8 E4M3 LM head\n"
+                     "    --dense-int8         On-load symmetric blk-128 INT8 dense attn & LM head\n"
+                     "    --dspark             Enable lossless M=8 DSpark speculative decoding (FP8 default)\n"
+                     "    --dspark-bf16        Enable DSpark with exact BF16 drafter weights\n"
+                     "    --dspark-fp8         Enable DSpark with FP8 drafter weights\n"
+                     "    --dspark-nvfp4       Enable DSpark with NVFP4 drafter weights\n");
     }
 
     bool validate_options(const std::vector<std::string>& backend_args, std::string& err) const override {

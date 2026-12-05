@@ -43,8 +43,12 @@ int main(int argc, char** argv) {
     uint32_t max_ctx = 16384u;
     uint32_t prefill_chunk = 1024u;
     bool greedy = true;
+    float temperature = 0.0f;
+    uint64_t rng_seed = 42ull;
     bool dump_layer_debug = false;
     Inkling2DenseMode dense_mode = INK2_DENSE_BF16;
+    bool use_dspark = false;
+    Inkling2DSparkQuant dspark_quant = INK2_DSPARK_FP8;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -62,11 +66,21 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens" && need_arg(val)) max_tokens = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
         else if (a == "--max-ctx" && need_arg(val)) max_ctx = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
         else if (a == "--prefill-chunk" && need_arg(val)) prefill_chunk = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
-        else if (a == "--greedy") greedy = true;
+        else if (a == "--greedy") { greedy = true; temperature = 0.0f; }
+        else if (a == "--temperature" && need_arg(val)) {
+            temperature = std::strtof(val.c_str(), nullptr);
+            greedy = (temperature <= 0.0f);
+        }
+        else if (a == "--seed" && need_arg(val)) rng_seed = std::strtoull(val.c_str(), nullptr, 10);
         else if (a == "--debug-layers") dump_layer_debug = true;
         else if (a == "--dense-bf16") dense_mode = INK2_DENSE_BF16;
         else if (a == "--dense-fp8") dense_mode = INK2_DENSE_FP8;
         else if (a == "--dense-nvfp4-attn") dense_mode = INK2_DENSE_NVFP4_ATTN;
+        else if (a == "--dense-int8") dense_mode = INK2_DENSE_INT8;
+        else if (a == "--dspark") use_dspark = true;
+        else if (a == "--dspark-bf16") { use_dspark = true; dspark_quant = INK2_DSPARK_BF16; }
+        else if (a == "--dspark-fp8") { use_dspark = true; dspark_quant = INK2_DSPARK_FP8; }
+        else if (a == "--dspark-nvfp4") { use_dspark = true; dspark_quant = INK2_DSPARK_NVFP4; }
         else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
             return 2;
@@ -94,6 +108,8 @@ int main(int argc, char** argv) {
     opts.prefill_chunk = prefill_chunk;
     opts.paged_kv = false;
     opts.dense_mode = dense_mode;
+    opts.use_dspark = use_dspark;
+    opts.dspark_quant = dspark_quant;
 
     double load_s = 0.0;
     Inkling2Engine* eng = inkling2_engine_create(model_dir.c_str(), &opts, &load_s);
@@ -116,7 +132,8 @@ int main(int argc, char** argv) {
         ofs.close();
     } else {
         Inkling2SamplingParams sp{};
-        sp.temperature = greedy ? 0.0f : 1.0f;
+        sp.temperature = greedy ? 0.0f : temperature;
+        sp.seed = rng_seed;
         if (!inkling2_engine_prefill_chunk(eng, 0u, prompt.data(), (uint32_t)prompt.size(),
                                            true, &sp, &next_tok)) {
             inkling2_engine_free(eng);
@@ -130,23 +147,63 @@ int main(int argc, char** argv) {
     if (max_tokens > 0u) generated.push_back(next_tok);
 
     Inkling2SamplingParams sp{};
-    sp.temperature = greedy ? 0.0f : 1.0f;
+    sp.temperature = greedy ? 0.0f : temperature;
+    sp.seed = rng_seed;
     uint32_t slot0 = 0u;
     auto t_dec0 = std::chrono::steady_clock::now();
     uint32_t decode_steps = 0u;
-    for (uint32_t step = 1u; step < max_tokens; ++step) {
-        if (next_tok == INK2_EOS_ID) break;
-        int32_t cur = next_tok;
-        if (!inkling2_engine_decode_slots(eng, 1u, &slot0, &cur, &sp, &next_tok)) {
-            inkling2_engine_free(eng);
-            return 1;
+    uint64_t spec_cycles = 0ull, spec_drafted = 0ull, spec_accepted = 0ull, spec_emitted = 0ull;
+    double total_draft_ms = 0.0, total_verify_ms = 0.0;
+
+    if (use_dspark) {
+        while (generated.size() < max_tokens && next_tok != INK2_EOS_ID) {
+            const uint32_t rem = max_tokens - (uint32_t)generated.size();
+            int32_t emit_buf[8] = {};
+            uint32_t cnt = 0u;
+            uint64_t sd = 0ull, sa = 0ull;
+            double d_ms = 0.0, v_ms = 0.0;
+            if (!inkling2_engine_spec_step_slot0(eng, next_tok, rem, emit_buf, &cnt, &sd, &sa, &sp, &d_ms, &v_ms)) {
+                inkling2_engine_free(eng);
+                return 1;
+            }
+            if (sd > 0ull) {
+                ++spec_cycles;
+                spec_drafted += sd;
+                spec_accepted += sa;
+                spec_emitted += cnt;
+                total_draft_ms += d_ms;
+                total_verify_ms += v_ms;
+            }
+            bool hit_eos = false;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                generated.push_back(emit_buf[i]);
+                ++decode_steps;
+                sp.counter += 1ull;
+                next_tok = emit_buf[i];
+                if (next_tok == INK2_EOS_ID) { hit_eos = true; break; }
+            }
+            if (hit_eos) break;
         }
-        generated.push_back(next_tok);
-        ++decode_steps;
+        inkling2_engine_sync_stream(eng);
+    } else {
+        for (uint32_t step = 1u; step < max_tokens; ++step) {
+            if (next_tok == INK2_EOS_ID) break;
+            int32_t cur = next_tok;
+            if (!inkling2_engine_decode_slots(eng, 1u, &slot0, &cur, &sp, &next_tok)) {
+                inkling2_engine_free(eng);
+                return 1;
+            }
+            generated.push_back(next_tok);
+            ++decode_steps;
+            sp.counter += 1ull;
+        }
     }
     auto t_dec1 = std::chrono::steady_clock::now();
     double decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
     double gpu_gb = inkling2_engine_gpu_allocated_gb(eng);
+    double avg_acc_cycle = (spec_cycles > 0ull) ? ((double)spec_emitted / (double)spec_cycles) : 0.0;
+    double avg_draft_ms  = (spec_cycles > 0ull) ? (total_draft_ms / (double)spec_cycles) : 0.0;
+    double avg_verify_ms = (spec_cycles > 0ull) ? (total_verify_ms / (double)spec_cycles) : 0.0;
 
     std::printf("load_s: %.4f\n", load_s);
     std::printf("gpu_gb: %.4f\n", gpu_gb);
@@ -154,6 +211,14 @@ int main(int argc, char** argv) {
     std::printf("prefill_ms: %.3f\n", prefill_ms);
     std::printf("decode_tokens: %u\n", decode_steps);
     std::printf("decode_ms: %.3f\n", decode_ms);
+    if (use_dspark) {
+        std::printf("spec_cycles: %llu\n", (unsigned long long)spec_cycles);
+        std::printf("spec_drafted: %llu\n", (unsigned long long)spec_drafted);
+        std::printf("spec_accepted: %llu\n", (unsigned long long)spec_accepted);
+        std::printf("avg_accepted_per_cycle: %.3f\n", avg_acc_cycle);
+        std::printf("draft_ms: %.3f\n", avg_draft_ms);
+        std::printf("verify_ms: %.3f\n", avg_verify_ms);
+    }
     std::printf("generated_token_ids:");
     for (int32_t id : generated) std::printf(" %d", id);
     std::printf("\n");
@@ -166,8 +231,16 @@ int main(int argc, char** argv) {
            << "  \"prefill_tokens\": " << prompt.size() << ",\n"
            << "  \"prefill_ms\": " << prefill_ms << ",\n"
            << "  \"decode_tokens\": " << decode_steps << ",\n"
-           << "  \"decode_ms\": " << decode_ms << ",\n"
-           << "  \"generated_token_ids\": [";
+           << "  \"decode_ms\": " << decode_ms << ",\n";
+        if (use_dspark) {
+            jf << "  \"spec_cycles\": " << spec_cycles << ",\n"
+               << "  \"spec_drafted\": " << spec_drafted << ",\n"
+               << "  \"spec_accepted\": " << spec_accepted << ",\n"
+               << "  \"avg_accepted_per_cycle\": " << avg_acc_cycle << ",\n"
+               << "  \"draft_ms\": " << avg_draft_ms << ",\n"
+               << "  \"verify_ms\": " << avg_verify_ms << ",\n";
+        }
+        jf << "  \"generated_token_ids\": [";
         for (size_t i = 0u; i < generated.size(); ++i) {
             if (i) jf << ", ";
             jf << generated[i];

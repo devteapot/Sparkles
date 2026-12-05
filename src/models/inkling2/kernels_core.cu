@@ -1079,6 +1079,83 @@ void launch_bf16_gemv_f32(const __nv_bfloat16* d_x,
     }
 }
 
+template <typename OutT, uint32_t K_FIXED>
+__global__ void __launch_bounds__(128) k_bf16_gemm_small_u4(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    OutT* __restrict__ y,
+    uint32_t M, uint32_t N)
+{
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r    = blockIdx.x * 4u + warp;
+    if (r >= N) return;
+
+    const __nv_bfloat16* wp = w + (size_t)r * K_FIXED;
+    const uint64_t pol = l2_evict_first_policy();
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    #pragma unroll 1
+    for (uint32_t it = 0u; it < (K_FIXED / 256u); ++it) {
+        const uint32_t k = it * 256u + lane * 8u;
+        const uint4 wv = ld_evict_first_u4(wp + k, pol);
+        #pragma unroll
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            if (m >= M) break;
+            const uint4 xv = __ldg((const uint4*)(x + (size_t)m * K_FIXED + k));
+            const float4 x0 = make_float4(bf16x2_lo_f32(xv.x), bf16x2_hi_f32(xv.x),
+                                          bf16x2_lo_f32(xv.y), bf16x2_hi_f32(xv.y));
+            const float4 x1 = make_float4(bf16x2_lo_f32(xv.z), bf16x2_hi_f32(xv.z),
+                                          bf16x2_lo_f32(xv.w), bf16x2_hi_f32(xv.w));
+            acc[m] += bf16_oct_dot(wv, x0, x1);
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        if (m >= M) break;
+        const float v = warp_sum(acc[m]);
+        if (lane == 0u) {
+            if constexpr (sizeof(OutT) == 4) y[(size_t)m * N + r] = v;
+            else y[(size_t)m * N + r] = f32_to_bf16(v);
+        }
+    }
+}
+
+void launch_bf16_gemm_small_bf16(const __nv_bfloat16* d_x,
+                                 const __nv_bfloat16* d_w,
+                                 __nv_bfloat16* d_y,
+                                 uint32_t M, uint32_t N, uint32_t K,
+                                 cudaStream_t stream) {
+    if (M == 0u || N == 0u) return;
+    if (K == 2304u) {
+        k_bf16_gemm_small_u4<__nv_bfloat16, 2304u><<<(N + 3u) / 4u, 128, 0, stream>>>(d_x, d_w, d_y, M, N);
+    } else if (K == 3072u) {
+        k_bf16_gemm_small_u4<__nv_bfloat16, 3072u><<<(N + 3u) / 4u, 128, 0, stream>>>(d_x, d_w, d_y, M, N);
+    } else if (K == 4608u) {
+        k_bf16_gemm_small_u4<__nv_bfloat16, 4608u><<<(N + 3u) / 4u, 128, 0, stream>>>(d_x, d_w, d_y, M, N);
+    } else {
+        launch_bf16_gemv_bf16(d_x, d_w, d_y, M, N, K, stream);
+    }
+}
+
+void launch_bf16_gemm_small_f32(const __nv_bfloat16* d_x,
+                                const __nv_bfloat16* d_w,
+                                float* d_y,
+                                uint32_t M, uint32_t N, uint32_t K,
+                                cudaStream_t stream) {
+    if (M == 0u || N == 0u) return;
+    if (K == 2304u) {
+        k_bf16_gemm_small_u4<float, 2304u><<<(N + 3u) / 4u, 128, 0, stream>>>(d_x, d_w, d_y, M, N);
+    } else if (K == 3072u) {
+        k_bf16_gemm_small_u4<float, 3072u><<<(N + 3u) / 4u, 128, 0, stream>>>(d_x, d_w, d_y, M, N);
+    } else if (K == 4608u) {
+        k_bf16_gemm_small_u4<float, 4608u><<<(N + 3u) / 4u, 128, 0, stream>>>(d_x, d_w, d_y, M, N);
+    } else {
+        launch_bf16_gemv_f32(d_x, d_w, d_y, M, N, K, stream);
+    }
+}
+
 /* Fused 4-way (1638 quads = 6552 rows) or 6-way (2150 quads = 8600 rows) attention projection:
  *   Full-warp 32-lane, 4 rows/warp (all segment sizes are exact multiples of 4!), 4 warps/CTA = 16 rows/CTA.
  *   128-bit L2::evict_first loads -> 9 EXACT iters (ZERO tail, 512B contiguous warp stream, 237+ GB/s). */
@@ -1273,7 +1350,9 @@ __global__ void k_static_sconv_prefill(const __nv_bfloat16* __restrict__ x,
                                        const float* __restrict__ w,
                                        float* __restrict__ state,
                                        __nv_bfloat16* __restrict__ out,
-                                       uint32_t T, uint32_t C) {
+                                       uint32_t T, uint32_t C,
+                                       int write_state,
+                                       __nv_bfloat16* __restrict__ save_in) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
 
@@ -1283,7 +1362,9 @@ __global__ void k_static_sconv_prefill(const __nv_bfloat16* __restrict__ x,
     float s2 = state[2u * C + c];
 
     for (uint32_t t = 0u; t < T; ++t) {
-        const float cur = bf16_to_f32(x[(size_t)t * C + c]);
+        const __nv_bfloat16 raw = x[(size_t)t * C + c];
+        if (save_in) save_in[(size_t)t * C + c] = raw;
+        const float cur = bf16_to_f32(raw);
         const float conv = fmaf(wv.x, s0, fmaf(wv.y, s1, fmaf(wv.z, s2, wv.w * cur)));
         out[(size_t)t * C + c] = f32_to_bf16((conv + cur) * INK2_INV_SQRT_5);
         s0 = s1;
@@ -1291,9 +1372,11 @@ __global__ void k_static_sconv_prefill(const __nv_bfloat16* __restrict__ x,
         s2 = cur;
     }
 
-    state[0u * C + c] = s0;
-    state[1u * C + c] = s1;
-    state[2u * C + c] = s2;
+    if (write_state) {
+        state[0u * C + c] = s0;
+        state[1u * C + c] = s1;
+        state[2u * C + c] = s2;
+    }
 }
 
 void launch_static_sconv_prefill(const __nv_bfloat16* d_x,
@@ -1301,9 +1384,12 @@ void launch_static_sconv_prefill(const __nv_bfloat16* d_x,
                                  float* d_state,
                                  __nv_bfloat16* d_out,
                                  uint32_t T, uint32_t C,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream,
+                                 bool write_state,
+                                 __nv_bfloat16* d_save_in) {
     if (T == 0u || C == 0u) return;
-    k_static_sconv_prefill<<<(C + 127u) / 128u, 128, 0, stream>>>(d_x, d_w, d_state, d_out, T, C);
+    k_static_sconv_prefill<<<(C + 127u) / 128u, 128, 0, stream>>>(
+        d_x, d_w, d_state, d_out, T, C, write_state ? 1 : 0, d_save_in);
 }
 
 __global__ void __launch_bounds__(64) k_static_sconv_decode(const __nv_bfloat16* __restrict__ x,
@@ -1357,7 +1443,9 @@ __global__ void k_dynamic_sconv_prefill(const __nv_bfloat16* __restrict__ x,
                                         const __nv_bfloat16* __restrict__ stat_w,
                                         float* __restrict__ state,
                                         __nv_bfloat16* __restrict__ out,
-                                        uint32_t T) {
+                                        uint32_t T,
+                                        int write_state,
+                                        __nv_bfloat16* __restrict__ save_in) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= INK2_KV_DIM) return;
     const uint32_t h = c >> 7; /* head 0..7 */
@@ -1372,7 +1460,9 @@ __global__ void k_dynamic_sconv_prefill(const __nv_bfloat16* __restrict__ x,
     float s2 = state[2u * INK2_KV_DIM + c]; /* t-1 */
 
     for (uint32_t t = 0u; t < T; ++t) {
-        const float cur = bf16_to_f32(x[(size_t)t * INK2_KV_DIM + c]);
+        const __nv_bfloat16 raw = x[(size_t)t * INK2_KV_DIM + c];
+        if (save_in) save_in[(size_t)t * INK2_KV_DIM + c] = raw;
+        const float cur = bf16_to_f32(raw);
         const float4 dw = *(const float4*)(dyn_w + ((size_t)t * INK2_HKV + h) * 4u);
         const float conv = fmaf(sw0 + dw.x, cur,
                            fmaf(sw1 + dw.y, s2,
@@ -1383,9 +1473,11 @@ __global__ void k_dynamic_sconv_prefill(const __nv_bfloat16* __restrict__ x,
         s2 = cur;
     }
 
-    state[0u * INK2_KV_DIM + c] = s0;
-    state[1u * INK2_KV_DIM + c] = s1;
-    state[2u * INK2_KV_DIM + c] = s2;
+    if (write_state) {
+        state[0u * INK2_KV_DIM + c] = s0;
+        state[1u * INK2_KV_DIM + c] = s1;
+        state[2u * INK2_KV_DIM + c] = s2;
+    }
 }
 
 void launch_dynamic_sconv_prefill(const __nv_bfloat16* d_x,
@@ -1394,10 +1486,12 @@ void launch_dynamic_sconv_prefill(const __nv_bfloat16* d_x,
                                   float* d_state,
                                   __nv_bfloat16* d_out,
                                   uint32_t T,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream,
+                                  bool write_state,
+                                  __nv_bfloat16* d_save_in) {
     if (T == 0u) return;
     k_dynamic_sconv_prefill<<<(INK2_KV_DIM + 127u) / 128u, 128, 0, stream>>>(
-        d_x, d_dyn_w, d_stat_w, d_state, d_out, T);
+        d_x, d_dyn_w, d_stat_w, d_state, d_out, T, write_state ? 1 : 0, d_save_in);
 }
 
 __global__ void __launch_bounds__(64) k_dynamic_sconv_decode(const __nv_bfloat16* __restrict__ x,
@@ -1938,42 +2032,19 @@ __global__ void __launch_bounds__(256) k_attn_sliding_prefill_mw(
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
-    for (uint32_t kp = k_start + hw; kp < start_pos && kp <= qpos; kp += 16u) {
-        const uint32_t rt = kp & (INK2_SWA_WINDOW - 1u);
-        const size_t kv_off = (((ring_base + rt) * INK2_HKV) + kvh) * INK2_D + hlane * 8u;
-        const uint4 kv_k = *(const uint4*)(ring_k + kv_off);
-        const uint4 kv_v = *(const uint4*)(ring_v + kv_off);
-
-        const float dot = bf16_oct_dot(kv_k,
-            make_float4(bf16x2_lo_f32(q_raw.x), bf16x2_hi_f32(q_raw.x),
-                        bf16x2_lo_f32(q_raw.y), bf16x2_hi_f32(q_raw.y)),
-            make_float4(bf16x2_lo_f32(q_raw.z), bf16x2_hi_f32(q_raw.z),
-                        bf16x2_lo_f32(q_raw.w), bf16x2_hi_f32(q_raw.w)));
-        float score = halfwarp_sum(dot) * INK2_INV_SQRT_D;
-        const uint32_t dist = qpos - kp;
-        if (dist < INK2_REL_EXTENT) score += bf16_to_f32(relp[dist]);
-
-        const float new_max = fmaxf(m_max, score);
-        const float alpha = (l_sum > 0.0f) ? expf(m_max - new_max) : 0.0f;
-        const float p = expf(score - new_max);
-        l_sum = fmaf(l_sum, alpha, p);
-        a0 = fmaf(a0, alpha, p * bf16x2_lo_f32(kv_v.x));
-        a1 = fmaf(a1, alpha, p * bf16x2_hi_f32(kv_v.x));
-        a2 = fmaf(a2, alpha, p * bf16x2_lo_f32(kv_v.y));
-        a3 = fmaf(a3, alpha, p * bf16x2_hi_f32(kv_v.y));
-        a4 = fmaf(a4, alpha, p * bf16x2_lo_f32(kv_v.z));
-        a5 = fmaf(a5, alpha, p * bf16x2_hi_f32(kv_v.z));
-        a6 = fmaf(a6, alpha, p * bf16x2_lo_f32(kv_v.w));
-        a7 = fmaf(a7, alpha, p * bf16x2_hi_f32(kv_v.w));
-        m_max = new_max;
-    }
-
-    const uint32_t c_start = (k_start > start_pos) ? k_start : start_pos;
-    for (uint32_t kp = c_start + hw; kp <= qpos; kp += 16u) {
-        const uint32_t cm = kp - start_pos;
-        const size_t kv_off = ((size_t)cm * INK2_HKV + kvh) * INK2_D + hlane * 8u;
-        const uint4 kv_k = *(const uint4*)(chunk_k + kv_off);
-        const uint4 kv_v = *(const uint4*)(chunk_v + kv_off);
+    for (uint32_t kp = k_start + hw; kp <= qpos; kp += 16u) {
+        uint4 kv_k, kv_v;
+        if (kp < start_pos) {
+            const uint32_t rt = kp & (INK2_SWA_WINDOW - 1u);
+            const size_t kv_off = (((ring_base + rt) * INK2_HKV) + kvh) * INK2_D + hlane * 8u;
+            kv_k = *(const uint4*)(ring_k + kv_off);
+            kv_v = *(const uint4*)(ring_v + kv_off);
+        } else {
+            const uint32_t cm = kp - start_pos;
+            const size_t kv_off = ((size_t)cm * INK2_HKV + kvh) * INK2_D + hlane * 8u;
+            kv_k = *(const uint4*)(chunk_k + kv_off);
+            kv_v = *(const uint4*)(chunk_v + kv_off);
+        }
 
         const float dot = bf16_oct_dot(kv_k,
             make_float4(bf16x2_lo_f32(q_raw.x), bf16x2_hi_f32(q_raw.x),
@@ -2947,6 +3018,126 @@ void launch_copy_kv_page(__nv_bfloat16* d_pool_k,
     cudaMemcpyAsync(d_pool_v + (size_t)dst_page * page_elems,
                     d_pool_v + (size_t)src_page * page_elems,
                     page_bytes, cudaMemcpyDeviceToDevice, stream);
+}
+
+/* ============================================================================
+ * 14. Transactional M=8 DSpark Speculative Verify & Commit Kernels (Slot 0)
+ * ============================================================================ */
+__global__ void __launch_bounds__(32) k_prep_verify_m8_inputs(
+    int32_t anchor_tok,
+    const int32_t* __restrict__ draft_out,
+    uint32_t start_pos,
+    int32_t* __restrict__ tok_in,
+    uint32_t* __restrict__ pos_in,
+    uint32_t* __restrict__ slot_in)
+{
+    const uint32_t i = threadIdx.x;
+    if (i < 8u) {
+        tok_in[i]  = (i == 0u) ? anchor_tok : draft_out[i - 1u];
+        pos_in[i]  = start_pos + i;
+        slot_in[i] = 0u;
+    }
+}
+
+void launch_prep_verify_m8_inputs(int32_t anchor_tok,
+                                  const int32_t* d_draft_out,
+                                  uint32_t start_pos,
+                                  int32_t* d_tok_in,
+                                  uint32_t* d_pos_in,
+                                  uint32_t* d_slot_in,
+                                  cudaStream_t stream) {
+    k_prep_verify_m8_inputs<<<1, 32, 0, stream>>>(
+        anchor_tok, d_draft_out, start_pos, d_tok_in, d_pos_in, d_slot_in);
+}
+
+/* Exact 1-launch in-place sconv state commit for acc in 1..8 across all 48 logical layers.
+ * Per-layer sconv layout (19968 floats): K[3,1024] @ 0, V[3,1024] @ 3072, ATTN[3,2304] @ 6144, MLP[3,2304] @ 13056.
+ * Per-layer verify_in layout (53248 BF16): K[8,1024] @ 0, V[8,1024] @ 8192, ATTN[8,2304] @ 16384, MLP[8,2304] @ 34816. */
+__global__ void __launch_bounds__(128) k_sconv_commit_prefix(
+    float* __restrict__ sconv_slot0,
+    const __nv_bfloat16* __restrict__ verify_in,
+    uint32_t acc)
+{
+    const uint32_t log_idx = blockIdx.y;
+    const uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (log_idx >= INK2_N_LOGICAL || g >= 6656u) return;
+
+    uint32_t state_off, vin_off, C, c;
+    if (g < 1024u) {
+        state_off = 0u;     vin_off = 0u;     C = 1024u; c = g;
+    } else if (g < 2048u) {
+        state_off = 3072u;  vin_off = 8192u;  C = 1024u; c = g - 1024u;
+    } else if (g < 4352u) {
+        state_off = 6144u;  vin_off = 16384u; C = 2304u; c = g - 2048u;
+    } else {
+        state_off = 13056u; vin_off = 34816u; C = 2304u; c = g - 4352u;
+    }
+
+    float* st = sconv_slot0 + (size_t)log_idx * 19968u + state_off;
+    const __nv_bfloat16* vin = verify_in + (size_t)log_idx * 53248u + vin_off;
+
+    const float s1 = st[1u * C + c];
+    const float s2 = st[2u * C + c];
+    float n0, n1, n2;
+    if (acc == 1u) {
+        n0 = s1;
+        n1 = s2;
+        n2 = bf16_to_f32(vin[0u * C + c]);
+    } else if (acc == 2u) {
+        n0 = s2;
+        n1 = bf16_to_f32(vin[0u * C + c]);
+        n2 = bf16_to_f32(vin[1u * C + c]);
+    } else {
+        n0 = bf16_to_f32(vin[(size_t)(acc - 3u) * C + c]);
+        n1 = bf16_to_f32(vin[(size_t)(acc - 2u) * C + c]);
+        n2 = bf16_to_f32(vin[(size_t)(acc - 1u) * C + c]);
+    }
+    st[0u * C + c] = n0;
+    st[1u * C + c] = n1;
+    st[2u * C + c] = n2;
+}
+
+void launch_sconv_commit_prefix(float* d_sconv_slot0,
+                                const __nv_bfloat16* d_verify_in,
+                                uint32_t acc,
+                                cudaStream_t stream) {
+    if (acc == 0u || acc > 8u) return;
+    dim3 grid((6656u + 127u) / 128u, INK2_N_LOGICAL);
+    k_sconv_commit_prefix<<<grid, 128, 0, stream>>>(d_sconv_slot0, d_verify_in, acc);
+}
+
+/* Exact 1-launch sliding-window KV ring commit across all 40 SWA layers for slot 0 */
+__global__ void __launch_bounds__(128) k_swa_verify_commit_all(
+    const __nv_bfloat16* __restrict__ verify_k,
+    const __nv_bfloat16* __restrict__ verify_v,
+    __nv_bfloat16* __restrict__ ring_k,
+    __nv_bfloat16* __restrict__ ring_v,
+    uint32_t start_pos,
+    uint32_t acc)
+{
+    const uint32_t swa_idx = blockIdx.x;
+    const uint32_t i       = blockIdx.y;
+    const uint32_t c       = threadIdx.x; /* 0..127 -> 128 * 8 = 1024 BF16 */
+    if (swa_idx >= INK2_N_SWA_LOGICAL || i >= acc) return;
+
+    const uint32_t rt = (start_pos + i) & (INK2_SWA_WINDOW - 1u);
+    const size_t src_off = ((size_t)swa_idx * 8u + i) * 128u + c;
+    const size_t dst_off = ((size_t)swa_idx * INK2_SWA_WINDOW + rt) * 128u + c;
+    ((uint4*)ring_k)[dst_off] = ((const uint4*)verify_k)[src_off];
+    ((uint4*)ring_v)[dst_off] = ((const uint4*)verify_v)[src_off];
+}
+
+void launch_swa_verify_commit_all(const __nv_bfloat16* d_verify_k,
+                                  const __nv_bfloat16* d_verify_v,
+                                  __nv_bfloat16* d_ring_k,
+                                  __nv_bfloat16* d_ring_v,
+                                  uint32_t start_pos,
+                                  uint32_t acc,
+                                  cudaStream_t stream) {
+    if (acc == 0u || acc > 8u) return;
+    dim3 grid(INK2_N_SWA_LOGICAL, acc);
+    k_swa_verify_commit_all<<<grid, 128, 0, stream>>>(
+        d_verify_k, d_verify_v, d_ring_k, d_ring_v, start_pos, acc);
 }
 
 } /* namespace ink2 */

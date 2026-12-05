@@ -31,7 +31,16 @@ struct DenseNvfp4Weight {
     uint32_t K           = 0u;
 };
 
-/* 1. Fast On-Load GPU Quantization (BF16 [N, K] -> FP8 / NVFP4) */
+/* Symmetric Block-128 INT8 weight matrix [N, K] (K % 128 == 0):
+ * W_hat[r, 128*b + j] = int8(data[r, 128*b + j]) * scale[r, b] */
+struct DenseInt8Weight {
+    int8_t*  data  = nullptr; /* [N, K] symmetric int8 in [-127, 127] */
+    float*   scale = nullptr; /* [N, K / 128] FP32 = blk_amax / 127.0f */
+    uint32_t N     = 0u;
+    uint32_t K     = 0u;
+};
+
+/* 1. Fast On-Load GPU Quantization (BF16 [N, K] -> FP8 / NVFP4 / INT8 blk-128) */
 void launch_quantize_bf16_to_fp8(const __nv_bfloat16* d_src,
                                  uint8_t* d_dst_data,
                                  float* d_dst_scale,
@@ -44,6 +53,12 @@ void launch_quantize_bf16_to_nvfp4(const __nv_bfloat16* d_src,
                                    float* d_dst_outer_scale,
                                    uint32_t N, uint32_t K,
                                    cudaStream_t stream);
+
+void launch_quantize_bf16_to_int8(const __nv_bfloat16* d_src,
+                                  int8_t* d_dst_data,
+                                  float* d_dst_scale,
+                                  uint32_t N, uint32_t K,
+                                  cudaStream_t stream);
 
 /* 2. L2-Hot On-The-Fly Dequantization to BF16 Scratch for M > 1 Tensor-Core cuBLAS GEMMs */
 void launch_dequant_fp8_to_bf16(const uint8_t* d_data,
@@ -58,6 +73,12 @@ void launch_dequant_nvfp4_to_bf16(const uint8_t* d_data,
                                   __nv_bfloat16* d_dst,
                                   uint32_t N, uint32_t K,
                                   cudaStream_t stream);
+
+void launch_dequant_int8_to_bf16(const int8_t* d_data,
+                                 const float* d_scale,
+                                 __nv_bfloat16* d_dst,
+                                 uint32_t N, uint32_t K,
+                                 cudaStream_t stream);
 
 /* 3. Decode (M == 1) High-Bandwidth SM121 FP8 GEMV & Fused Attention Projections */
 void launch_fp8_gemv_bf16(const __nv_bfloat16* d_x,
@@ -131,6 +152,72 @@ void launch_nvfp4_gemv_kv_dynw_fused(const __nv_bfloat16* d_x,
                                      __nv_bfloat16* d_kv_out,
                                      float* d_dynw_out,
                                      cudaStream_t stream);
+
+/* 5. Decode (M == 1) High-Bandwidth SM121 Symmetric Block-128 INT8 GEMV & Fused Attention */
+void launch_int8_gemv_bf16(const __nv_bfloat16* d_x,
+                           const int8_t* d_w,
+                           const float* d_scale,
+                           __nv_bfloat16* d_y,
+                           uint32_t M, uint32_t N, uint32_t K,
+                           cudaStream_t stream);
+
+void launch_int8_gemv_f32(const __nv_bfloat16* d_x,
+                          const int8_t* d_w,
+                          const float* d_scale,
+                          float* d_y,
+                          uint32_t M, uint32_t N, uint32_t K,
+                          cudaStream_t stream);
+
+void launch_int8_gemv_attn_fused(const __nv_bfloat16* d_x,
+                                 const DenseInt8Weight& wq,
+                                 const DenseInt8Weight& wr,
+                                 const DenseInt8Weight& wgate,
+                                 const __nv_bfloat16* d_wsink,
+                                 const DenseInt8Weight* wk,
+                                 const DenseInt8Weight* wv,
+                                 __nv_bfloat16* d_q_out,
+                                 __nv_bfloat16* d_r_out,
+                                 __nv_bfloat16* d_gate_out,
+                                 float* d_sink_out,
+                                 __nv_bfloat16* d_k_out,
+                                 __nv_bfloat16* d_v_out,
+                                 cudaStream_t stream);
+
+void launch_int8_gemv_kv_dynw_fused(const __nv_bfloat16* d_x,
+                                    const DenseInt8Weight& wkv,
+                                    const __nv_bfloat16* d_wwp,
+                                    __nv_bfloat16* d_kv_out,
+                                    float* d_dynw_out,
+                                    cudaStream_t stream);
+
+/* 6. Direct Zero-Scratch Small-Batch (2 <= M <= 8) 256-bit FP8 & INT8 GEMMs (for M=8 DSpark verify) */
+void launch_fp8_gemm_small_bf16(const __nv_bfloat16* d_x,
+                                const uint8_t* d_w,
+                                const float* d_scale,
+                                __nv_bfloat16* d_y,
+                                uint32_t M, uint32_t N, uint32_t K,
+                                cudaStream_t stream);
+
+void launch_fp8_gemm_small_f32(const __nv_bfloat16* d_x,
+                               const uint8_t* d_w,
+                               const float* d_scale,
+                               float* d_y,
+                               uint32_t M, uint32_t N, uint32_t K,
+                               cudaStream_t stream);
+
+void launch_int8_gemm_small_bf16(const __nv_bfloat16* d_x,
+                                 const int8_t* d_w,
+                                 const float* d_scale,
+                                 __nv_bfloat16* d_y,
+                                 uint32_t M, uint32_t N, uint32_t K,
+                                 cudaStream_t stream);
+
+void launch_int8_gemm_small_f32(const __nv_bfloat16* d_x,
+                                const int8_t* d_w,
+                                const float* d_scale,
+                                float* d_y,
+                                uint32_t M, uint32_t N, uint32_t K,
+                                cudaStream_t stream);
 
 } /* namespace ink2 */
 } /* namespace sparkles */

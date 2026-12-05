@@ -101,6 +101,19 @@ void launch_bf16_gemv_f32(const __nv_bfloat16* d_x,
                           uint32_t M, uint32_t N, uint32_t K,
                           cudaStream_t stream);
 
+/* Direct zero-scratch small-batch (2 <= M <= 8) BF16 GEMM matching M=1 reduction order */
+void launch_bf16_gemm_small_bf16(const __nv_bfloat16* d_x,
+                                 const __nv_bfloat16* d_w,
+                                 __nv_bfloat16* d_y,
+                                 uint32_t M, uint32_t N, uint32_t K,
+                                 cudaStream_t stream);
+
+void launch_bf16_gemm_small_f32(const __nv_bfloat16* d_x,
+                                const __nv_bfloat16* d_w,
+                                float* d_y,
+                                uint32_t M, uint32_t N, uint32_t K,
+                                cudaStream_t stream);
+
 /* Fused Q(3072)+R(384)+Gate(3072)+Sink(24,f32) [+ optional K(1024)+V(1024) when wk!=nullptr] for M==1 decode */
 void launch_bf16_gemv_attn_fused(const __nv_bfloat16* d_x,
                                  const __nv_bfloat16* d_wq,
@@ -126,14 +139,17 @@ void launch_bf16_gemv_kv_dynw_fused(const __nv_bfloat16* d_x,
                                     cudaStream_t stream);
 
 /* 6. Static & Dynamic ShortConvolution (k=4):
- *    For prefill (single session, T tokens): updates d_state[3, C] in-place.
+ *    For prefill (single session, T tokens): updates d_state[3, C] in-place (unless write_state == false,
+ *    used by transactional M=8 speculative verify which saves pre-conv inputs to d_save_in).
  *    For batched decode (B slots, 1 token each): updates d_state_base[slot_id * state_stride] in-place. */
 void launch_static_sconv_prefill(const __nv_bfloat16* d_x,  /* [T, C] */
                                  const float* d_w,          /* [C, 4] FP32 (w[0]=t-3..w[3]=t) */
                                  float* d_state,            /* [3, C] FP32 (0=t-3, 1=t-2, 2=t-1) */
                                  __nv_bfloat16* d_out,      /* [T, C] */
                                  uint32_t T, uint32_t C,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream,
+                                 bool write_state = true,
+                                 __nv_bfloat16* d_save_in = nullptr);
 
 void launch_static_sconv_decode(const __nv_bfloat16* d_x,   /* [B, C] */
                                 const float* d_w,           /* [C, 4] FP32 */
@@ -151,7 +167,9 @@ void launch_dynamic_sconv_prefill(const __nv_bfloat16* d_x,    /* [T, 1024] */
                                   float* d_state,              /* [3, 1024] FP32 */
                                   __nv_bfloat16* d_out,        /* [T, 1024] */
                                   uint32_t T,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  bool write_state = true,
+                                  __nv_bfloat16* d_save_in = nullptr);
 
 void launch_dynamic_sconv_decode(const __nv_bfloat16* d_x,     /* [B, 1024] */
                                  const float* d_dyn_w,         /* [B, 8, 4] FP32 */
@@ -336,6 +354,30 @@ void launch_copy_kv_page(__nv_bfloat16* d_pool_k,
                          int32_t dst_page,
                          int32_t src_page,
                          cudaStream_t stream);
+
+/* 14. Transactional M=8 DSpark speculative verify/commit helpers (slot 0) */
+void launch_prep_verify_m8_inputs(int32_t anchor_tok,
+                                  const int32_t* d_draft_out,
+                                  uint32_t start_pos,
+                                  int32_t* d_tok_in,
+                                  uint32_t* d_pos_in,
+                                  uint32_t* d_slot_in,
+                                  cudaStream_t stream);
+
+/* Single-launch exact sconv prefix commit across all 48 logical layers for acc in 1..8 */
+void launch_sconv_commit_prefix(float* d_sconv_slot0,
+                                const __nv_bfloat16* d_verify_in,
+                                uint32_t acc,
+                                cudaStream_t stream);
+
+/* Single-launch exact sliding-window KV ring commit across all 40 SWA layers for acc in 1..8 */
+void launch_swa_verify_commit_all(const __nv_bfloat16* d_verify_k,
+                                  const __nv_bfloat16* d_verify_v,
+                                  __nv_bfloat16* d_ring_k,
+                                  __nv_bfloat16* d_ring_v,
+                                  uint32_t start_pos,
+                                  uint32_t acc,
+                                  cudaStream_t stream);
 
 } /* namespace ink2 */
 } /* namespace sparkles */

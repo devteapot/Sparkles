@@ -12,7 +12,8 @@ INK2_HOST_HEADERS := \
 	src/sparkles_json.h \
 	$(INK2_DIR)/inkling2_config.h \
 	$(INK2_DIR)/inkling2_kernels.h \
-	$(INK2_DIR)/inkling2_dense_quant.h
+	$(INK2_DIR)/inkling2_dense_quant.h \
+	$(INK2_DIR)/dspark.h
 
 INK2_KERNEL_HEADERS := \
 	src/core/sm121_primitives.cuh \
@@ -42,7 +43,7 @@ INK2_KERNEL_SRCS := \
 	$(INK2_DIR)/kernels_dense_quant.cu
 
 INK2_KERNEL_OBJS    := $(patsubst $(INK2_DIR)/%.cu,$(INK2_BUILD)/%.o,$(INK2_KERNEL_SRCS))
-INK2_ENGINE_OBJS    := $(INK2_BUILD)/inkling2_engine.o $(INK2_KERNEL_OBJS)
+INK2_ENGINE_OBJS    := $(INK2_BUILD)/inkling2_engine.o $(INK2_BUILD)/dspark.o $(INK2_KERNEL_OBJS)
 INK2_TOKENIZER_OBJS := $(INK2_BUILD)/inkling2_tokenizer.o
 INK2_ADAPTER_OBJS   := $(INK2_BUILD)/inkling2_backend.o
 
@@ -54,6 +55,9 @@ $(INK2_BUILD):
 	@mkdir -p $(INK2_BUILD)
 
 $(INK2_BUILD)/kernels_%.o: $(INK2_DIR)/kernels_%.cu $(INK2_KERNEL_HEADERS) Makefile $(INK2_MK) | $(INK2_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(INK2_INC) -c $< -o $@
+
+$(INK2_BUILD)/dspark.o: $(INK2_DIR)/dspark.cu $(INK2_DIR)/dspark.h Makefile $(INK2_MK) | $(INK2_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(INK2_INC) -c $< -o $@
 
 $(INK2_BUILD)/inkling2_engine.o: $(INK2_DIR)/inkling2_engine.cu $(INK2_HOST_HEADERS) Makefile $(INK2_MK) | $(INK2_BUILD)
@@ -69,4 +73,10 @@ $(INK2_BUILD)/inkling2_backend.o: $(INK2_DIR)/inkling2_backend.cpp $(INK2_ADAPTE
 	$(CXX) $(CXXFLAGS) $(INK2_INC) -c $< -o $@
 
 $(INK2_ENGINE): $(INK2_ENGINE_OBJS) $(INK2_TOKENIZER_OBJS) $(INK2_BUILD)/main.o
+	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
+
+$(INK2_BUILD)/test_dspark_parity.o: $(INK2_DIR)/test_dspark_parity.cu $(INK2_DIR)/dspark.h Makefile $(INK2_MK) | $(INK2_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(INK2_INC) -c $< -o $@
+
+$(BUILD_DIR)/test_dspark_parity: $(INK2_BUILD)/test_dspark_parity.o $(INK2_BUILD)/dspark.o
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)

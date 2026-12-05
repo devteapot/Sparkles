@@ -64,18 +64,27 @@ using Inkling2RaggedChunkItem = sparkles::RaggedChunkItem;
 enum Inkling2DenseMode : uint8_t {
     INK2_DENSE_BF16       = 0u, /* Native BF16 dense attn + BF16 LM head (default) */
     INK2_DENSE_FP8        = 1u, /* On-load per-row FP8 E4M3 attn + FP8 E4M3 LM head */
-    INK2_DENSE_NVFP4_ATTN = 2u  /* On-load NVFP4 blk-16 UE4M3 attn + FP8 E4M3 LM head */
+    INK2_DENSE_NVFP4_ATTN = 2u, /* On-load NVFP4 blk-16 UE4M3 attn + FP8 E4M3 LM head */
+    INK2_DENSE_INT8       = 3u  /* On-load symmetric blk-128 INT8 attn + blk-128 INT8 LM head */
+};
+
+enum Inkling2DSparkQuant : uint8_t {
+    INK2_DSPARK_BF16  = 0u,
+    INK2_DSPARK_FP8   = 1u,
+    INK2_DSPARK_NVFP4 = 2u
 };
 
 struct Inkling2RuntimeOptions {
-    uint32_t          max_batch      = 1u;
-    uint32_t          max_ctx        = 16384u;
-    uint32_t          prefill_chunk  = 1024u;
-    bool              paged_kv       = false;
-    uint32_t          kv_pool_pages  = 0u;
-    bool              use_cuda_graph = true;
-    bool              kv_fp8         = false; /* Phase 0B default BF16 for exact parity */
-    Inkling2DenseMode dense_mode     = INK2_DENSE_BF16;
+    uint32_t            max_batch      = 1u;
+    uint32_t            max_ctx        = 16384u;
+    uint32_t            prefill_chunk  = 1024u;
+    bool                paged_kv       = false;
+    uint32_t            kv_pool_pages  = 0u;
+    bool                use_cuda_graph = true;
+    bool                kv_fp8         = false; /* Phase 0B default BF16 for exact parity */
+    Inkling2DenseMode   dense_mode     = INK2_DENSE_BF16;
+    bool                use_dspark     = false;
+    Inkling2DSparkQuant dspark_quant   = INK2_DSPARK_FP8;
 };
 
 struct Inkling2Engine;
@@ -95,9 +104,13 @@ uint32_t inkling2_engine_prefill_chunk_cap(const Inkling2Engine* eng);
 bool     inkling2_engine_is_paged_kv(const Inkling2Engine* eng);
 uint32_t inkling2_engine_kv_pool_pages(const Inkling2Engine* eng);
 uint32_t inkling2_engine_max_pages_per_seq(const Inkling2Engine* eng);
-bool              inkling2_engine_is_kv_fp8(const Inkling2Engine* eng);
-Inkling2DenseMode inkling2_engine_dense_mode(const Inkling2Engine* eng);
-const char*       inkling2_dense_mode_name(Inkling2DenseMode mode);
+bool                inkling2_engine_is_kv_fp8(const Inkling2Engine* eng);
+Inkling2DenseMode   inkling2_engine_dense_mode(const Inkling2Engine* eng);
+const char*         inkling2_dense_mode_name(Inkling2DenseMode mode);
+bool                inkling2_engine_has_dspark(const Inkling2Engine* eng);
+Inkling2DSparkQuant inkling2_engine_dspark_quant(const Inkling2Engine* eng);
+const char*         inkling2_dspark_quant_name(Inkling2DSparkQuant q);
+bool                inkling2_engine_dspark_slot0_valid(const Inkling2Engine* eng);
 
 /* Stream & session management */
 void     inkling2_engine_sync_stream(Inkling2Engine* eng);
@@ -126,12 +139,34 @@ bool inkling2_engine_prefill_chunk(Inkling2Engine* eng,
                                    const Inkling2SamplingParams* sampling,
                                    int32_t* next_token_out);
 
+bool inkling2_engine_prefill_chunk_ex(Inkling2Engine* eng,
+                                      uint32_t sess,
+                                      const int32_t* tokens,
+                                      uint32_t T,
+                                      bool compute_next_token,
+                                      const Inkling2SamplingParams* sampling,
+                                      int32_t* next_token_out,
+                                      bool init_spec_slot0);
+
 bool inkling2_engine_decode_slots(Inkling2Engine* eng,
                                   uint32_t B,
                                   const uint32_t* slot_ids,
                                   const int32_t* input_tokens,
                                   const Inkling2SamplingParams* sampling_params,
                                   int32_t* next_tokens_out);
+
+/* Transactional Lossless M=8 DSpark speculative decode step on slot 0.
+ * Emits 1..min(8, max_emit) tokens into out_tokens_8 and updates *out_count. */
+bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
+                                     int32_t cur_tok,
+                                     uint32_t max_emit,
+                                     int32_t* out_tokens_8,
+                                     uint32_t* out_count,
+                                     uint64_t* out_drafted,
+                                     uint64_t* out_accepted,
+                                     const Inkling2SamplingParams* sampling,
+                                     double* out_draft_ms = nullptr,
+                                     double* out_verify_ms = nullptr);
 
 /* Diagnostic / oracle verification: prefill tokens[0..T-1] on slot 0 and dump FP32 logits
  * [num_eval, 200058] at eval_positions[0..num_eval-1], optionally dumping 48-layer checkpoints. */

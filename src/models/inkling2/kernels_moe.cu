@@ -615,6 +615,47 @@ __global__ void __launch_bounds__(288) k_moe_scatter_reduce(
     ((uint4*)(out + (size_t)m * INK2_H))[tid] = make_uint4(lo.x, lo.y, hi.x, hi.y);
 }
 
+/* Exact FP32 weighted scatter-reduce for small-batch grouped8 MoE (matches M=1 FP32 accumulation to 0 ULP!) */
+__global__ void __launch_bounds__(288) k_moe_scatter_reduce_f32(
+    const float* __restrict__ sorted_out_f32,
+    const int32_t* __restrict__ tok_to_sorted,
+    const float* __restrict__ top_w,
+    __nv_bfloat16* __restrict__ out,
+    uint32_t M)
+{
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t tid = threadIdx.x; /* 0..287 -> 8 elems/thread = 2304 elems */
+
+    __shared__ int32_t s_pos[INK2_TOP_K];
+    __shared__ float   s_w[INK2_TOP_K];
+    if (tid < INK2_TOP_K) {
+        const size_t mk = (size_t)m * INK2_TOP_K + tid;
+        s_pos[tid] = tok_to_sorted[mk];
+        s_w[tid]   = top_w[mk];
+    }
+    __syncthreads();
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < INK2_TOP_K; ++k) {
+        const float w = s_w[k];
+        const float* sp = sorted_out_f32 + (size_t)(uint32_t)s_pos[k] * INK2_H + tid * 8u;
+        const float4 v0 = *(const float4*)(sp + 0u);
+        const float4 v1 = *(const float4*)(sp + 4u);
+        a0 = fmaf(w, v0.x, a0); a1 = fmaf(w, v0.y, a1);
+        a2 = fmaf(w, v0.z, a2); a3 = fmaf(w, v0.w, a3);
+        a4 = fmaf(w, v1.x, a4); a5 = fmaf(w, v1.y, a5);
+        a6 = fmaf(w, v1.z, a6); a7 = fmaf(w, v1.w, a7);
+    }
+
+    const uint2 lo = pack_bf16x4(make_float4(a0, a1, a2, a3));
+    const uint2 hi = pack_bf16x4(make_float4(a4, a5, a6, a7));
+    ((uint4*)(out + (size_t)m * INK2_H))[tid] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
 /* ============================================================================
  * 4. Native NVFP4 Experts (L0..19)
  *    - Grouped BF16 Tensor-Core Prefill (M >= 8): BM in {16, 32, 64}, K_TILE=64
@@ -1121,6 +1162,224 @@ static void dispatch_moe_nvfp4_tc(
         g_moe_scratch.d_sorted_out, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
 }
 
+/* Grouped Coalesced 128-bit NVFP4 Experts for small batches (2 <= M <= 8, e.g. M=8 DSpark verify):
+ * Reads each active expert's weights EXACTLY ONCE with 100%-coalesced 256B half-warp L2::evict_first
+ * loads (zero L2::256B stride amplification, zero BM=16 padding waste, STACK:0 LOCAL:0). */
+__global__ void __launch_bounds__(128) k_moe_nvfp4_w13_grouped8(
+    const __nv_bfloat16* __restrict__ d_x,
+    const TileMeta* __restrict__ d_tiles,
+    const uint32_t* __restrict__ d_num_tiles,
+    const int32_t* __restrict__ d_sorted_tok,
+    const uint8_t* __restrict__ d_w13,
+    const uint8_t* __restrict__ d_w13_scale,
+    const float* __restrict__ d_w13_factor,
+    __nv_bfloat16* __restrict__ d_act_buf)
+{
+    const uint32_t tile_id = blockIdx.y;
+    if (tile_id >= d_num_tiles[0]) return;
+
+    const TileMeta tm = d_tiles[tile_id];
+    const uint32_t e = tm.expert;
+    const uint32_t batch = tm.tok_cnt; /* 1..8 */
+    const uint32_t tok_start = tm.tok_start;
+
+    const uint32_t hw = threadIdx.x >> 4;   /* 0..7 */
+    const uint32_t hl = threadIdx.x & 15u;  /* 0..15 */
+    const uint32_t i  = blockIdx.x * 8u + hw;
+    if (i >= INK2_I) return;
+
+    __shared__ uint32_t s_toks[8];
+    if (threadIdx.x < 8u) {
+        s_toks[threadIdx.x] = (threadIdx.x < batch) ? ((uint32_t)d_sorted_tok[tok_start + threadIdx.x] >> 3) : 0u;
+    }
+    __syncthreads();
+
+    const float factor = d_w13_factor[e];
+    const uint64_t pol = l2_evict_first_policy();
+    const size_t g_row = (size_t)e * INK2_W13_ROWS + (2u * i);
+    const size_t u_row = g_row + 1u;
+    const uint8_t* wg = d_w13       + g_row * (INK2_H / 2u);
+    const uint8_t* wu = d_w13       + u_row * (INK2_H / 2u);
+    const uint8_t* sg = d_w13_scale + g_row * (INK2_H / 16u);
+    const uint8_t* su = d_w13_scale + u_row * (INK2_H / 16u);
+
+    float acc_g[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc_u[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    #pragma unroll 1
+    for (uint32_t it = 0u; it < 4u; ++it) {
+        const uint32_t pblk = it * 16u + hl;
+        const uint4 qg = ld_evict_first_u4(wg + pblk * 16u, pol);
+        const uint4 qu = ld_evict_first_u4(wu + pblk * 16u, pol);
+        const float2 sg2 = fp8x2_to_f32x2(ld_nc_u16(sg + pblk * 2u));
+        const float2 su2 = fp8x2_to_f32x2(ld_nc_u16(su + pblk * 2u));
+        const uint32_t xoff = pblk * 32u;
+
+        #pragma unroll
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            if (t >= batch) break;
+            const __nv_bfloat16* xb = d_x + (size_t)s_toks[t] * INK2_H + xoff;
+            {
+                const uint4 xv0 = __ldg((const uint4*)(xb + 0u));
+                const uint4 xv1 = __ldg((const uint4*)(xb + 8u));
+                const float4 x0 = make_float4(bf16x2_lo_f32(xv0.x), bf16x2_hi_f32(xv0.x), bf16x2_lo_f32(xv0.y), bf16x2_hi_f32(xv0.y));
+                const float4 x1 = make_float4(bf16x2_lo_f32(xv0.z), bf16x2_hi_f32(xv0.z), bf16x2_lo_f32(xv0.w), bf16x2_hi_f32(xv0.w));
+                const float4 x2 = make_float4(bf16x2_lo_f32(xv1.x), bf16x2_hi_f32(xv1.x), bf16x2_lo_f32(xv1.y), bf16x2_hi_f32(xv1.y));
+                const float4 x3 = make_float4(bf16x2_lo_f32(xv1.z), bf16x2_hi_f32(xv1.z), bf16x2_lo_f32(xv1.w), bf16x2_hi_f32(xv1.w));
+                acc_g[t] = fmaf(fp4_block16_dot_reg(qg.x, qg.y, x0, x1, x2, x3), sg2.x, acc_g[t]);
+                acc_u[t] = fmaf(fp4_block16_dot_reg(qu.x, qu.y, x0, x1, x2, x3), su2.x, acc_u[t]);
+            }
+            {
+                const uint4 xv2 = __ldg((const uint4*)(xb + 16u));
+                const uint4 xv3 = __ldg((const uint4*)(xb + 24u));
+                const float4 x0 = make_float4(bf16x2_lo_f32(xv2.x), bf16x2_hi_f32(xv2.x), bf16x2_lo_f32(xv2.y), bf16x2_hi_f32(xv2.y));
+                const float4 x1 = make_float4(bf16x2_lo_f32(xv2.z), bf16x2_hi_f32(xv2.z), bf16x2_lo_f32(xv2.w), bf16x2_hi_f32(xv2.w));
+                const float4 x2 = make_float4(bf16x2_lo_f32(xv3.x), bf16x2_hi_f32(xv3.x), bf16x2_lo_f32(xv3.y), bf16x2_hi_f32(xv3.y));
+                const float4 x3 = make_float4(bf16x2_lo_f32(xv3.z), bf16x2_hi_f32(xv3.z), bf16x2_lo_f32(xv3.w), bf16x2_hi_f32(xv3.w));
+                acc_g[t] = fmaf(fp4_block16_dot_reg(qg.z, qg.w, x0, x1, x2, x3), sg2.y, acc_g[t]);
+                acc_u[t] = fmaf(fp4_block16_dot_reg(qu.z, qu.w, x0, x1, x2, x3), su2.y, acc_u[t]);
+            }
+        }
+    }
+
+    {
+        const uint32_t blk = 128u + hl;
+        const uint2 qg = ld_evict_first_u2(wg + blk * 8u, pol);
+        const uint2 qu = ld_evict_first_u2(wu + blk * 8u, pol);
+        const float scg = e4m3_to_f32(sg[blk]);
+        const float scu = e4m3_to_f32(su[blk]);
+        const uint32_t xoff = blk * 16u;
+
+        #pragma unroll
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            if (t >= batch) break;
+            const __nv_bfloat16* xb = d_x + (size_t)s_toks[t] * INK2_H + xoff;
+            const uint4 xv0 = __ldg((const uint4*)(xb + 0u));
+            const uint4 xv1 = __ldg((const uint4*)(xb + 8u));
+            const float4 x0 = make_float4(bf16x2_lo_f32(xv0.x), bf16x2_hi_f32(xv0.x), bf16x2_lo_f32(xv0.y), bf16x2_hi_f32(xv0.y));
+            const float4 x1 = make_float4(bf16x2_lo_f32(xv0.z), bf16x2_hi_f32(xv0.z), bf16x2_lo_f32(xv0.w), bf16x2_hi_f32(xv0.w));
+            const float4 x2 = make_float4(bf16x2_lo_f32(xv1.x), bf16x2_hi_f32(xv1.x), bf16x2_lo_f32(xv1.y), bf16x2_hi_f32(xv1.y));
+            const float4 x3 = make_float4(bf16x2_lo_f32(xv1.z), bf16x2_hi_f32(xv1.z), bf16x2_lo_f32(xv1.w), bf16x2_hi_f32(xv1.w));
+            acc_g[t] = fmaf(fp4_block16_dot_reg(qg.x, qg.y, x0, x1, x2, x3), scg, acc_g[t]);
+            acc_u[t] = fmaf(fp4_block16_dot_reg(qu.x, qu.y, x0, x1, x2, x3), scu, acc_u[t]);
+        }
+    }
+
+    const uint32_t hmask = 0xffffu << (threadIdx.x & 16u);
+    #pragma unroll
+    for (uint32_t t = 0u; t < 8u; ++t) {
+        if (t >= batch) break;
+        const float vg = subwarp_sum16(acc_g[t], hmask) * factor;
+        const float vu = subwarp_sum16(acc_u[t], hmask) * factor;
+        if (hl == 0u) {
+            d_act_buf[(size_t)(tok_start + t) * INK2_I + i] = f32_to_bf16(dev_softcapped_swiglu(vg, vu));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) k_moe_nvfp4_w2_grouped8(
+    const __nv_bfloat16* __restrict__ d_act_buf,
+    const TileMeta* __restrict__ d_tiles,
+    const uint32_t* __restrict__ d_num_tiles,
+    const uint8_t* __restrict__ d_w2,
+    const uint8_t* __restrict__ d_w2_scale,
+    const float* __restrict__ d_w2_factor,
+    float* __restrict__ d_sorted_out_f32)
+{
+    const uint32_t tile_id = blockIdx.y;
+    if (tile_id >= d_num_tiles[0]) return;
+
+    const TileMeta tm = d_tiles[tile_id];
+    const uint32_t e = tm.expert;
+    const uint32_t batch = tm.tok_cnt; /* 1..8 */
+    const uint32_t tok_start = tm.tok_start;
+
+    /* 16 quarter-warps (8 lanes/row, 16 rows/CTA) -> 9 EXACT iters (72 blocks), 0-ULP match to M=1 k_moe_nvfp4_w2! */
+    const uint32_t qw = threadIdx.x >> 3;   /* 0..15 */
+    const uint32_t ql = threadIdx.x & 7u;   /* 0..7 */
+    const uint32_t r  = blockIdx.x * 16u + qw;
+    if (r >= INK2_H) return;
+
+    const float factor = d_w2_factor[e];
+    const uint64_t pol = l2_evict_first_policy();
+    const uint8_t* wr = d_w2       + ((size_t)e * INK2_H + r) * (INK2_I / 2u);
+    const uint8_t* sr = d_w2_scale + ((size_t)e * INK2_H + r) * (INK2_I / 16u);
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    #pragma unroll 1
+    for (uint32_t it = 0u; it < 9u; ++it) {
+        const uint32_t blk = it * 8u + ql;
+        const uint2 q = ld_evict_first_u2(wr + blk * 8u, pol);
+        const float sc = e4m3_to_f32(sr[blk]);
+        const uint32_t xoff = blk * 16u;
+
+        #pragma unroll
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            if (t >= batch) break;
+            const __nv_bfloat16* xb = d_act_buf + (size_t)(tok_start + t) * INK2_I + xoff;
+            const uint4 xv0 = __ldg((const uint4*)(xb + 0u));
+            const uint4 xv1 = __ldg((const uint4*)(xb + 8u));
+            const float4 x0 = make_float4(bf16x2_lo_f32(xv0.x), bf16x2_hi_f32(xv0.x), bf16x2_lo_f32(xv0.y), bf16x2_hi_f32(xv0.y));
+            const float4 x1 = make_float4(bf16x2_lo_f32(xv0.z), bf16x2_hi_f32(xv0.z), bf16x2_lo_f32(xv0.w), bf16x2_hi_f32(xv0.w));
+            const float4 x2 = make_float4(bf16x2_lo_f32(xv1.x), bf16x2_hi_f32(xv1.x), bf16x2_lo_f32(xv1.y), bf16x2_hi_f32(xv1.y));
+            const float4 x3 = make_float4(bf16x2_lo_f32(xv1.z), bf16x2_hi_f32(xv1.z), bf16x2_lo_f32(xv1.w), bf16x2_hi_f32(xv1.w));
+            acc[t] = fmaf(fp4_block16_dot_reg(q.x, q.y, x0, x1, x2, x3), sc, acc[t]);
+        }
+    }
+
+    const uint32_t qmask = 0xffu << (threadIdx.x & 24u);
+    #pragma unroll
+    for (uint32_t t = 0u; t < 8u; ++t) {
+        if (t >= batch) break;
+        const float v = subwarp_sum8(acc[t], qmask) * factor;
+        if (ql == 0u) {
+            d_sorted_out_f32[(size_t)(tok_start + t) * INK2_H + r] = v;
+        }
+    }
+}
+
+static void dispatch_moe_nvfp4_grouped_small(
+    const __nv_bfloat16* d_x,
+    const int32_t* d_top_idx,
+    const float* d_top_w,
+    const uint8_t* d_w13,
+    const uint8_t* d_w13_scale,
+    const float* d_w13_factor,
+    const uint8_t* d_w2,
+    const uint8_t* d_w2_scale,
+    const float* d_w2_factor,
+    __nv_bfloat16* d_act_buf,
+    __nv_bfloat16* d_out,
+    uint32_t M,
+    cudaStream_t stream)
+{
+    const uint32_t P = M * INK2_TOP_K;
+    const uint32_t max_tiles = (P / 8u) + INK2_N_EXP;
+    float* d_sorted_f32 = reinterpret_cast<float*>(g_moe_scratch.d_sorted_out);
+
+    k_moe_build_tiles<8u><<<1, 256, 0, stream>>>(
+        d_top_idx, g_moe_scratch.d_counts, g_moe_scratch.d_offsets,
+        g_moe_scratch.d_write_pos, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, P);
+
+    k_moe_scatter_tokens<<<(P + 255u) / 256u, 256, 0, stream>>>(
+        d_top_idx, g_moe_scratch.d_write_pos, g_moe_scratch.d_sorted_tok,
+        g_moe_scratch.d_tok_to_sorted, P);
+
+    dim3 g_w13((INK2_I + 7u) / 8u, max_tiles);
+    k_moe_nvfp4_w13_grouped8<<<g_w13, 128, 0, stream>>>(
+        d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
+        d_w13, d_w13_scale, d_w13_factor, d_act_buf);
+
+    dim3 g_w2((INK2_H + 15u) / 16u, max_tiles);
+    k_moe_nvfp4_w2_grouped8<<<g_w2, 128, 0, stream>>>(
+        d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
+        d_w2, d_w2_scale, d_w2_factor, d_sorted_f32);
+
+    k_moe_scatter_reduce_f32<<<M, 288, 0, stream>>>(
+        d_sorted_f32, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
+}
+
 void launch_moe_nvfp4(const __nv_bfloat16* d_x,
                       const int32_t* d_top_idx,
                       const float* d_top_w,
@@ -1135,7 +1394,12 @@ void launch_moe_nvfp4(const __nv_bfloat16* d_x,
                       uint32_t M,
                       cudaStream_t stream) {
     if (M == 0u) return;
-    if (M >= 8u && g_moe_scratch.ensure_prefill(M, stream)) {
+    if (M >= 2u && M <= 8u && g_moe_scratch.ensure_prefill(M, stream)) {
+        dispatch_moe_nvfp4_grouped_small(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
+                                         d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
+        return;
+    }
+    if (M > 8u && g_moe_scratch.ensure_prefill(M, stream)) {
         if (M < 128u) {
             dispatch_moe_nvfp4_tc<16u>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
                                        d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
@@ -1622,6 +1886,233 @@ static void dispatch_moe_mxfp8_tc(
         g_moe_scratch.d_sorted_out, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
 }
 
+/* Grouped Coalesced 256-bit MXFP8 Experts for small batches (2 <= M <= 8):
+ * Matches M=1 FP32 FMA reduction order + FP32 scatter-reduce (0-ULP match!) while reading each active expert ONCE. */
+__global__ void __launch_bounds__(128) k_moe_mxfp8_w13_grouped8(
+    const __nv_bfloat16* __restrict__ d_x,
+    const TileMeta* __restrict__ d_tiles,
+    const uint32_t* __restrict__ d_num_tiles,
+    const int32_t* __restrict__ d_sorted_tok,
+    const uint8_t* __restrict__ d_w13,
+    const uint8_t* __restrict__ d_w13_scale,
+    __nv_bfloat16* __restrict__ d_act_buf)
+{
+    const uint32_t tile_id = blockIdx.y;
+    if (tile_id >= d_num_tiles[0]) return;
+
+    const TileMeta tm = d_tiles[tile_id];
+    const uint32_t e = tm.expert;
+    const uint32_t batch = tm.tok_cnt; /* 1..8 */
+    const uint32_t tok_start = tm.tok_start;
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t i    = blockIdx.x * 4u + warp;
+    if (i >= INK2_I) return;
+
+    __shared__ uint32_t s_toks[8];
+    if (threadIdx.x < 8u) {
+        s_toks[threadIdx.x] = (threadIdx.x < batch) ? ((uint32_t)d_sorted_tok[tok_start + threadIdx.x] >> 3) : 0u;
+    }
+    __syncthreads();
+
+    const uint64_t pol = l2_evict_first_policy();
+    const size_t g_row = (size_t)e * INK2_W13_ROWS + (2u * i);
+    const size_t u_row = g_row + 1u;
+    const uint8_t* wg = d_w13       + g_row * INK2_H;
+    const uint8_t* wu = d_w13       + u_row * INK2_H;
+    const uint8_t* sg = d_w13_scale + g_row * (INK2_H / 32u);
+    const uint8_t* su = d_w13_scale + u_row * (INK2_H / 32u);
+
+    float acc_g[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc_u[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    #pragma unroll 1
+    for (uint32_t blk = lane; blk < (INK2_H / 32u); blk += 32u) {
+        const uint32_t xoff = blk * 32u;
+        {
+            uint4 wg0, wg1;
+            ld_evict_first_256b_u8(wg + xoff, pol, wg0, wg1);
+            const float sc_g = ue8m0_to_f32(sg[blk]);
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                if (t >= batch) break;
+                const __nv_bfloat16* xb = d_x + (size_t)s_toks[t] * INK2_H + xoff;
+                float dg;
+                {
+                    const uint4 xv0 = __ldg((const uint4*)(xb + 0u));
+                    const uint4 xv1 = __ldg((const uint4*)(xb + 8u));
+                    dg = fp8_block16_dot_reg(wg0,
+                        make_float4(bf16x2_lo_f32(xv0.x), bf16x2_hi_f32(xv0.x), bf16x2_lo_f32(xv0.y), bf16x2_hi_f32(xv0.y)),
+                        make_float4(bf16x2_lo_f32(xv0.z), bf16x2_hi_f32(xv0.z), bf16x2_lo_f32(xv0.w), bf16x2_hi_f32(xv0.w)),
+                        make_float4(bf16x2_lo_f32(xv1.x), bf16x2_hi_f32(xv1.x), bf16x2_lo_f32(xv1.y), bf16x2_hi_f32(xv1.y)),
+                        make_float4(bf16x2_lo_f32(xv1.z), bf16x2_hi_f32(xv1.z), bf16x2_lo_f32(xv1.w), bf16x2_hi_f32(xv1.w)));
+                }
+                {
+                    const uint4 xv2 = __ldg((const uint4*)(xb + 16u));
+                    const uint4 xv3 = __ldg((const uint4*)(xb + 24u));
+                    dg += fp8_block16_dot_reg(wg1,
+                        make_float4(bf16x2_lo_f32(xv2.x), bf16x2_hi_f32(xv2.x), bf16x2_lo_f32(xv2.y), bf16x2_hi_f32(xv2.y)),
+                        make_float4(bf16x2_lo_f32(xv2.z), bf16x2_hi_f32(xv2.z), bf16x2_lo_f32(xv2.w), bf16x2_hi_f32(xv2.w)),
+                        make_float4(bf16x2_lo_f32(xv3.x), bf16x2_hi_f32(xv3.x), bf16x2_lo_f32(xv3.y), bf16x2_hi_f32(xv3.y)),
+                        make_float4(bf16x2_lo_f32(xv3.z), bf16x2_hi_f32(xv3.z), bf16x2_lo_f32(xv3.w), bf16x2_hi_f32(xv3.w)));
+                }
+                acc_g[t] = fmaf(dg, sc_g, acc_g[t]);
+            }
+        }
+        {
+            uint4 wu0, wu1;
+            ld_evict_first_256b_u8(wu + xoff, pol, wu0, wu1);
+            const float sc_u = ue8m0_to_f32(su[blk]);
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                if (t >= batch) break;
+                const __nv_bfloat16* xb = d_x + (size_t)s_toks[t] * INK2_H + xoff;
+                float du;
+                {
+                    const uint4 xv0 = __ldg((const uint4*)(xb + 0u));
+                    const uint4 xv1 = __ldg((const uint4*)(xb + 8u));
+                    du = fp8_block16_dot_reg(wu0,
+                        make_float4(bf16x2_lo_f32(xv0.x), bf16x2_hi_f32(xv0.x), bf16x2_lo_f32(xv0.y), bf16x2_hi_f32(xv0.y)),
+                        make_float4(bf16x2_lo_f32(xv0.z), bf16x2_hi_f32(xv0.z), bf16x2_lo_f32(xv0.w), bf16x2_hi_f32(xv0.w)),
+                        make_float4(bf16x2_lo_f32(xv1.x), bf16x2_hi_f32(xv1.x), bf16x2_lo_f32(xv1.y), bf16x2_hi_f32(xv1.y)),
+                        make_float4(bf16x2_lo_f32(xv1.z), bf16x2_hi_f32(xv1.z), bf16x2_lo_f32(xv1.w), bf16x2_hi_f32(xv1.w)));
+                }
+                {
+                    const uint4 xv2 = __ldg((const uint4*)(xb + 16u));
+                    const uint4 xv3 = __ldg((const uint4*)(xb + 24u));
+                    du += fp8_block16_dot_reg(wu1,
+                        make_float4(bf16x2_lo_f32(xv2.x), bf16x2_hi_f32(xv2.x), bf16x2_lo_f32(xv2.y), bf16x2_hi_f32(xv2.y)),
+                        make_float4(bf16x2_lo_f32(xv2.z), bf16x2_hi_f32(xv2.z), bf16x2_lo_f32(xv2.w), bf16x2_hi_f32(xv2.w)),
+                        make_float4(bf16x2_lo_f32(xv3.x), bf16x2_hi_f32(xv3.x), bf16x2_lo_f32(xv3.y), bf16x2_hi_f32(xv3.y)),
+                        make_float4(bf16x2_lo_f32(xv3.z), bf16x2_hi_f32(xv3.z), bf16x2_lo_f32(xv3.w), bf16x2_hi_f32(xv3.w)));
+                }
+                acc_u[t] = fmaf(du, sc_u, acc_u[t]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t t = 0u; t < 8u; ++t) {
+        if (t >= batch) break;
+        const float vg = warp_sum(acc_g[t]);
+        const float vu = warp_sum(acc_u[t]);
+        if (lane == 0u) {
+            d_act_buf[(size_t)(tok_start + t) * INK2_I + i] = f32_to_bf16(dev_softcapped_swiglu(vg, vu));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) k_moe_mxfp8_w2_grouped8(
+    const __nv_bfloat16* __restrict__ d_act_buf,
+    const TileMeta* __restrict__ d_tiles,
+    const uint32_t* __restrict__ d_num_tiles,
+    const uint8_t* __restrict__ d_w2,
+    const uint8_t* __restrict__ d_w2_scale,
+    float* __restrict__ d_sorted_out_f32)
+{
+    const uint32_t tile_id = blockIdx.y;
+    if (tile_id >= d_num_tiles[0]) return;
+
+    const TileMeta tm = d_tiles[tile_id];
+    const uint32_t e = tm.expert;
+    const uint32_t batch = tm.tok_cnt; /* 1..8 */
+    const uint32_t tok_start = tm.tok_start;
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r    = blockIdx.x * 4u + warp;
+    if (r >= INK2_H) return;
+
+    const uint64_t pol = l2_evict_first_policy();
+    const uint8_t* wp = d_w2       + ((size_t)e * INK2_H + r) * INK2_I;
+    const uint8_t* sp = d_w2_scale + ((size_t)e * INK2_H + r) * (INK2_I / 32u);
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    #pragma unroll 1
+    for (uint32_t blk = lane; blk < (INK2_I / 32u); blk += 32u) {
+        const uint32_t xoff = blk * 32u;
+        uint4 w0, w1;
+        ld_evict_first_256b_u8(wp + xoff, pol, w0, w1);
+        const float sc = ue8m0_to_f32(sp[blk]);
+
+        #pragma unroll
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            if (t >= batch) break;
+            const __nv_bfloat16* ab = d_act_buf + (size_t)(tok_start + t) * INK2_I + xoff;
+            float d;
+            {
+                const uint4 av0 = __ldg((const uint4*)(ab + 0u));
+                const uint4 av1 = __ldg((const uint4*)(ab + 8u));
+                d = fp8_block16_dot_reg(w0,
+                    make_float4(bf16x2_lo_f32(av0.x), bf16x2_hi_f32(av0.x), bf16x2_lo_f32(av0.y), bf16x2_hi_f32(av0.y)),
+                    make_float4(bf16x2_lo_f32(av0.z), bf16x2_hi_f32(av0.z), bf16x2_lo_f32(av0.w), bf16x2_hi_f32(av0.w)),
+                    make_float4(bf16x2_lo_f32(av1.x), bf16x2_hi_f32(av1.x), bf16x2_lo_f32(av1.y), bf16x2_hi_f32(av1.y)),
+                    make_float4(bf16x2_lo_f32(av1.z), bf16x2_hi_f32(av1.z), bf16x2_lo_f32(av1.w), bf16x2_hi_f32(av1.w)));
+            }
+            {
+                const uint4 av2 = __ldg((const uint4*)(ab + 16u));
+                const uint4 av3 = __ldg((const uint4*)(ab + 24u));
+                d += fp8_block16_dot_reg(w1,
+                    make_float4(bf16x2_lo_f32(av2.x), bf16x2_hi_f32(av2.x), bf16x2_lo_f32(av2.y), bf16x2_hi_f32(av2.y)),
+                    make_float4(bf16x2_lo_f32(av2.z), bf16x2_hi_f32(av2.z), bf16x2_lo_f32(av2.w), bf16x2_hi_f32(av2.w)),
+                    make_float4(bf16x2_lo_f32(av3.x), bf16x2_hi_f32(av3.x), bf16x2_lo_f32(av3.y), bf16x2_hi_f32(av3.y)),
+                    make_float4(bf16x2_lo_f32(av3.z), bf16x2_hi_f32(av3.z), bf16x2_lo_f32(av3.w), bf16x2_hi_f32(av3.w)));
+            }
+            acc[t] = fmaf(d, sc, acc[t]);
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t t = 0u; t < 8u; ++t) {
+        if (t >= batch) break;
+        const float v = warp_sum(acc[t]);
+        if (lane == 0u) {
+            d_sorted_out_f32[(size_t)(tok_start + t) * INK2_H + r] = v;
+        }
+    }
+}
+
+static void dispatch_moe_mxfp8_grouped_small(
+    const __nv_bfloat16* d_x,
+    const int32_t* d_top_idx,
+    const float* d_top_w,
+    const uint8_t* d_w13,
+    const uint8_t* d_w13_scale,
+    const uint8_t* d_w2,
+    const uint8_t* d_w2_scale,
+    __nv_bfloat16* d_act_buf,
+    __nv_bfloat16* d_out,
+    uint32_t M,
+    cudaStream_t stream)
+{
+    const uint32_t P = M * INK2_TOP_K;
+    const uint32_t max_tiles = (P / 8u) + INK2_N_EXP;
+    float* d_sorted_f32 = reinterpret_cast<float*>(g_moe_scratch.d_sorted_out);
+
+    k_moe_build_tiles<8u><<<1, 256, 0, stream>>>(
+        d_top_idx, g_moe_scratch.d_counts, g_moe_scratch.d_offsets,
+        g_moe_scratch.d_write_pos, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, P);
+
+    k_moe_scatter_tokens<<<(P + 255u) / 256u, 256, 0, stream>>>(
+        d_top_idx, g_moe_scratch.d_write_pos, g_moe_scratch.d_sorted_tok,
+        g_moe_scratch.d_tok_to_sorted, P);
+
+    dim3 g_w13((INK2_I + 3u) / 4u, max_tiles);
+    k_moe_mxfp8_w13_grouped8<<<g_w13, 128, 0, stream>>>(
+        d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
+        d_w13, d_w13_scale, d_act_buf);
+
+    dim3 g_w2((INK2_H + 3u) / 4u, max_tiles);
+    k_moe_mxfp8_w2_grouped8<<<g_w2, 128, 0, stream>>>(
+        d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
+        d_w2, d_w2_scale, d_sorted_f32);
+
+    k_moe_scatter_reduce_f32<<<M, 288, 0, stream>>>(
+        d_sorted_f32, g_moe_scratch.d_tok_to_sorted, d_top_w, d_out, M);
+}
+
 void launch_moe_mxfp8(const __nv_bfloat16* d_x,
                       const int32_t* d_top_idx,
                       const float* d_top_w,
@@ -1634,7 +2125,12 @@ void launch_moe_mxfp8(const __nv_bfloat16* d_x,
                       uint32_t M,
                       cudaStream_t stream) {
     if (M == 0u) return;
-    if (M >= 8u && g_moe_scratch.ensure_prefill(M, stream)) {
+    if (M >= 2u && M <= 8u && g_moe_scratch.ensure_prefill(M, stream)) {
+        dispatch_moe_mxfp8_grouped_small(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
+                                         d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
+        return;
+    }
+    if (M > 8u && g_moe_scratch.ensure_prefill(M, stream)) {
         if (M < 128u) {
             dispatch_moe_mxfp8_tc<16u>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
                                        d_w2, d_w2_scale, d_act_buf, d_out, M, stream);

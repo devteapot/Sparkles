@@ -2447,7 +2447,8 @@ static bool enqueue_draft_pipeline(
     float temperature,
     uint64_t rng_seed,
     float* d_draft_probs_out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float* d_draft_logits_out = nullptr)
 {
     const DSparkConfig& c = st->cfg;
     const uint32_t H   = c.hidden_size;
@@ -2584,7 +2585,8 @@ static bool enqueue_draft_pipeline(
             st->d_params, step, R, c.vocab_size);
 
         float* step_logits_row = dbg_logits ? (dbg_logits + (uint64_t)step * V)
-                                            : (stochastic ? st->d_stoch_logits : nullptr);
+                                            : (d_draft_logits_out ? (d_draft_logits_out + (uint64_t)step * V)
+                                                                  : (stochastic ? st->d_stoch_logits : nullptr));
 
         if (st->F_draft.qmode == DSPARK_QUANT_BF16) {
             dspark_markov_logits_argmax_bf16_kernel<<<kArgmaxCtas, 128, 0, stream>>>(
@@ -3109,7 +3111,8 @@ bool dspark_draft_block_stochastic(
     int32_t top_k,
     uint64_t rng_seed,
     float* d_draft_probs_out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float* d_draft_logits_out)
 {
     (void)top_p;
     (void)top_k;
@@ -3117,13 +3120,13 @@ bool dspark_draft_block_stochastic(
     if (temperature <= 0.0f) {
         return dspark_draft_block(st, anchor_token, pos, stream);
     }
-    if (!st->d_stoch_logits) {
+    if (!d_draft_logits_out && !st->d_stoch_logits) {
         const size_t bytes = (size_t)st->cfg.unpadded_vocab_size * sizeof(float);
         if (cudaMalloc(&st->d_stoch_logits, bytes) != cudaSuccess) return false;
         st->gpu_bytes += bytes;
     }
     dspark_set_anchor_pos_kernel<<<1, 32, 0, stream>>>(st->d_params, anchor_token, pos);
-    return enqueue_draft_pipeline(st, nullptr, true, temperature, rng_seed, d_draft_probs_out, stream);
+    return enqueue_draft_pipeline(st, nullptr, true, temperature, rng_seed, d_draft_probs_out, stream, d_draft_logits_out);
 }
 
 DSparkDeviceParams* dspark_params_dev(DSparkState* st)         { return st ? st->d_params : nullptr; }
