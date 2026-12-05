@@ -50,6 +50,37 @@ struct SchedulerConfig {
     double   stale_idle_sec             = 3600.0;/* Evict idle slots older than 1 hr first */
 };
 
+struct EventWakeup {
+    std::atomic<bool> pending{false};
+    int               event_fd = -1;
+
+    void signal();
+    void ack();
+};
+
+enum class FinishCode : uint8_t {
+    NONE = 0,
+    STOP,
+    LENGTH,
+    CANCELLED,
+    ERROR,
+    OVERLOADED
+};
+
+struct FastTokenEvent {
+    static constexpr uint8_t FLAG_IS_TOKEN    = 1u << 0;
+    static constexpr uint8_t FLAG_FINISHED    = 1u << 1;
+    static constexpr uint8_t FLAG_ERROR       = 1u << 2;
+    static constexpr uint8_t FLAG_VISIBLE_HIT = 1u << 3;
+
+    int32_t    token_id          = 0;
+    uint32_t   prompt_tokens     = 0u;
+    uint32_t   cached_tokens     = 0u;
+    uint32_t   completion_tokens = 0u;
+    uint8_t    flags             = 0u;
+    FinishCode finish_code       = FinishCode::NONE;
+};
+
 struct TokenEvent {
     int32_t     token_id           = 0;
     bool        is_token           = false;
@@ -92,9 +123,16 @@ struct RequestSpec {
     /* Optional callbacks for uniform raw suffix tokenization & post-turn visible-key construction */
     SuffixTokenizeFn         tokenize_suffix;
     VisibleTranscriptFn      build_visible_completion;
+
+    /* Optional coalesced eventfd wakeup for dedicated Async SSE I/O worker thread (lock-free SPSC path). */
+    std::shared_ptr<EventWakeup> wakeup;
 };
 
 struct RequestHandle {
+    static constexpr uint32_t SPSC_CAP            = 256u;
+    static constexpr uint32_t SPSC_MASK           = SPSC_CAP - 1u;
+    static constexpr size_t   MAX_OVERFLOW_EVENTS = 4096u;
+
     uint64_t id = 0;
 
     std::mutex              mu;
@@ -103,6 +141,14 @@ struct RequestHandle {
     std::atomic<bool>       cancelled{false};
     std::atomic<bool>       done{false};
     std::atomic<bool>       rejected{false}; /* True ONLY when submit() synchronously rejected admission */
+
+    /* Lock-free SPSC ring + coalesced wakeup used when RequestSpec::wakeup is provided (SSE streaming) */
+    std::shared_ptr<EventWakeup>      wakeup;
+    alignas(64) std::atomic<uint32_t> ring_write{0u};
+    alignas(64) std::atomic<uint32_t> ring_read{0u};
+    std::atomic<bool>                 overflow_nonempty{false};
+    std::unique_ptr<FastTokenEvent[]> ring_buf;
+    std::string                       last_error_message;
 
     uint32_t prompt_tokens     = 0u;
     uint32_t cached_tokens     = 0u;
@@ -114,6 +160,9 @@ struct RequestHandle {
 
     /* Timed wait: returns true if an event was popped, false if done&empty OR timed out (check timed_out). */
     bool pop_event_for(TokenEvent& out, uint32_t timeout_ms, bool& timed_out);
+
+    /* Non-blocking lock-free SPSC pop for Async SSE I/O worker thread. */
+    bool try_pop_fast_event(FastTokenEvent& out, std::string* out_err_msg = nullptr);
 
     /* Non-blocking cancel request (e.g. client disconnected). */
     void cancel();

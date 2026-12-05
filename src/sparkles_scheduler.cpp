@@ -6,9 +6,11 @@
 #include "sparkles_scheduler.h"
 #include "qwen4_tokenizer.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -18,6 +20,47 @@
 namespace sparkles {
 
 static constexpr uint32_t PAGE_TOKENS = 16u; /* Must match qwen4::KV_PAGE_TOKENS */
+
+static FinishCode finish_reason_to_code(const std::string& reason) {
+    if (reason == "stop")       return FinishCode::STOP;
+    if (reason == "length")     return FinishCode::LENGTH;
+    if (reason == "cancelled")  return FinishCode::CANCELLED;
+    if (reason == "error")      return FinishCode::ERROR;
+    if (reason == "overloaded") return FinishCode::OVERLOADED;
+    return FinishCode::NONE;
+}
+
+static FinishCode finish_reason_cstr_to_code(const char* reason) {
+    if (!reason || !*reason) return FinishCode::NONE;
+    if (strcmp(reason, "stop") == 0)       return FinishCode::STOP;
+    if (strcmp(reason, "length") == 0)     return FinishCode::LENGTH;
+    if (strcmp(reason, "cancelled") == 0)  return FinishCode::CANCELLED;
+    if (strcmp(reason, "error") == 0)      return FinishCode::ERROR;
+    if (strcmp(reason, "overloaded") == 0) return FinishCode::OVERLOADED;
+    return FinishCode::NONE;
+}
+
+void EventWakeup::signal() {
+    if (event_fd < 0) return;
+    if (!pending.exchange(true, std::memory_order_seq_cst)) {
+        const uint64_t one = 1ull;
+        ssize_t r;
+        do {
+            r = ::write(event_fd, &one, sizeof(one));
+        } while (r < 0 && errno == EINTR);
+    }
+}
+
+void EventWakeup::ack() {
+    if (event_fd >= 0) {
+        uint64_t val = 0ull;
+        ssize_t r;
+        do {
+            r = ::read(event_fd, &val, sizeof(val));
+        } while (r < 0 && errno == EINTR);
+    }
+    pending.store(false, std::memory_order_seq_cst);
+}
 
 static double mono_sec() {
     struct timespec ts;
@@ -47,6 +90,48 @@ bool RequestHandle::pop_event_for(TokenEvent& out, uint32_t timeout_ms, bool& ti
     }
     if (!ready && !done.load(std::memory_order_acquire)) {
         timed_out = true;
+    }
+    return false;
+}
+
+bool RequestHandle::try_pop_fast_event(FastTokenEvent& out, std::string* out_err_msg) {
+    if (ring_buf) {
+        const uint32_t r = ring_read.load(std::memory_order_relaxed);
+        const uint32_t w = ring_write.load(std::memory_order_acquire);
+        if (r != w) {
+            out = ring_buf[r & SPSC_MASK];
+            ring_read.store(r + 1u, std::memory_order_release);
+            if ((out.flags & FastTokenEvent::FLAG_ERROR) && out_err_msg) {
+                std::lock_guard<std::mutex> lk(mu);
+                *out_err_msg = last_error_message;
+            }
+            return true;
+        }
+    }
+    if (overflow_nonempty.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!events.empty()) {
+            TokenEvent ev = std::move(events.front());
+            events.pop_front();
+            if (events.empty()) {
+                overflow_nonempty.store(false, std::memory_order_release);
+            }
+            out = FastTokenEvent{};
+            out.token_id          = ev.token_id;
+            out.prompt_tokens     = ev.prompt_tokens;
+            out.cached_tokens     = ev.cached_tokens;
+            out.completion_tokens = ev.completion_tokens;
+            out.flags = (ev.is_token ? FastTokenEvent::FLAG_IS_TOKEN : 0u) |
+                        (ev.finished ? FastTokenEvent::FLAG_FINISHED : 0u) |
+                        (ev.error ? FastTokenEvent::FLAG_ERROR : 0u) |
+                        (ev.visible_prefix_hit ? FastTokenEvent::FLAG_VISIBLE_HIT : 0u);
+            out.finish_code = finish_reason_to_code(ev.finish_reason);
+            if (out_err_msg && !ev.error_message.empty()) {
+                *out_err_msg = std::move(ev.error_message);
+            }
+            return true;
+        }
+        overflow_nonempty.store(false, std::memory_order_release);
     }
     return false;
 }
@@ -324,6 +409,15 @@ struct SparklesScheduler::Impl {
     std::atomic<bool>       stop_flag{false};
     std::thread             worker;
 
+    /* Reusable scratch buffers for hot decode loop (zero per-step heap allocs) */
+    std::vector<uint32_t>            scratch_active_slots;
+    std::vector<uint32_t>            scratch_ready_slots;
+    std::vector<uint32_t>            scratch_slot_ids;
+    std::vector<int32_t>             scratch_in_toks;
+    std::vector<Qwen4SamplingParams> scratch_sp_arr;
+    std::vector<int32_t>             scratch_out_toks;
+    std::vector<uint32_t>            deferred_ckpt_slots;
+
     /* Stats */
     std::mutex     stats_mu;
     SchedulerStats stats{};
@@ -358,7 +452,113 @@ struct SparklesScheduler::Impl {
         free_snapshots.clear();
     }
 
-    void push_event(const std::shared_ptr<RequestHandle>& h, TokenEvent ev) {
+    void notify_handle_wakeup(EventWakeup* w, EventWakeup** deferred_wake) {
+        if (!w) return;
+        if (deferred_wake) {
+            if (*deferred_wake == nullptr) {
+                *deferred_wake = w;
+            } else if (*deferred_wake != w) {
+                w->signal();
+            }
+        } else {
+            w->signal();
+        }
+    }
+
+    void push_fast_event(const std::shared_ptr<RequestHandle>& h,
+                         const FastTokenEvent& fe,
+                         const char* finish_reason_cstr = nullptr,
+                         const char* error_msg_cstr = nullptr,
+                         EventWakeup** deferred_wake = nullptr) {
+        const bool is_fin = (fe.flags & FastTokenEvent::FLAG_FINISHED) != 0u;
+        if (h->wakeup && h->ring_buf) {
+            if ((fe.flags & FastTokenEvent::FLAG_ERROR) && error_msg_cstr && *error_msg_cstr) {
+                std::lock_guard<std::mutex> lk(h->mu);
+                h->last_error_message = error_msg_cstr;
+            }
+            if (!h->overflow_nonempty.load(std::memory_order_acquire)) {
+                const uint32_t w = h->ring_write.load(std::memory_order_relaxed);
+                const uint32_t r = h->ring_read.load(std::memory_order_acquire);
+                if ((w - r) < RequestHandle::SPSC_CAP) {
+                    h->ring_buf[w & RequestHandle::SPSC_MASK] = fe;
+                    h->ring_write.store(w + 1u, std::memory_order_release);
+                    if (is_fin) h->done.store(true, std::memory_order_release);
+                    notify_handle_wakeup(h->wakeup.get(), deferred_wake);
+                    return;
+                }
+            }
+            /* Overflow backpressure path (only hit if client socket stalls for > 256 tokens) */
+            {
+                std::lock_guard<std::mutex> lk(h->mu);
+                if (is_fin) h->done.store(true, std::memory_order_release);
+                if (h->events.size() >= RequestHandle::MAX_OVERFLOW_EVENTS) {
+                    h->cancelled.store(true, std::memory_order_release);
+                    if (is_fin) {
+                        TokenEvent ev{};
+                        ev.finished          = true;
+                        ev.error             = (fe.flags & FastTokenEvent::FLAG_ERROR) != 0u;
+                        ev.finish_reason     = finish_reason_cstr ? finish_reason_cstr : "";
+                        ev.error_message     = error_msg_cstr ? error_msg_cstr : "";
+                        ev.prompt_tokens     = fe.prompt_tokens;
+                        ev.cached_tokens     = fe.cached_tokens;
+                        ev.completion_tokens = fe.completion_tokens;
+                        ev.visible_prefix_hit = (fe.flags & FastTokenEvent::FLAG_VISIBLE_HIT) != 0u;
+                        h->events.push_back(std::move(ev));
+                        h->overflow_nonempty.store(true, std::memory_order_release);
+                    }
+                } else {
+                    TokenEvent ev{};
+                    ev.token_id           = fe.token_id;
+                    ev.is_token           = (fe.flags & FastTokenEvent::FLAG_IS_TOKEN) != 0u;
+                    ev.finished           = is_fin;
+                    ev.error              = (fe.flags & FastTokenEvent::FLAG_ERROR) != 0u;
+                    ev.finish_reason      = finish_reason_cstr ? finish_reason_cstr : "";
+                    ev.error_message      = error_msg_cstr ? error_msg_cstr : "";
+                    ev.prompt_tokens      = fe.prompt_tokens;
+                    ev.cached_tokens      = fe.cached_tokens;
+                    ev.completion_tokens  = fe.completion_tokens;
+                    ev.visible_prefix_hit = (fe.flags & FastTokenEvent::FLAG_VISIBLE_HIT) != 0u;
+                    h->events.push_back(std::move(ev));
+                    h->overflow_nonempty.store(true, std::memory_order_release);
+                }
+            }
+            notify_handle_wakeup(h->wakeup.get(), deferred_wake);
+            return;
+        }
+
+        TokenEvent ev{};
+        ev.token_id           = fe.token_id;
+        ev.is_token           = (fe.flags & FastTokenEvent::FLAG_IS_TOKEN) != 0u;
+        ev.finished           = is_fin;
+        ev.error              = (fe.flags & FastTokenEvent::FLAG_ERROR) != 0u;
+        ev.finish_reason      = finish_reason_cstr ? finish_reason_cstr : "";
+        ev.error_message      = error_msg_cstr ? error_msg_cstr : "";
+        ev.prompt_tokens      = fe.prompt_tokens;
+        ev.cached_tokens      = fe.cached_tokens;
+        ev.completion_tokens  = fe.completion_tokens;
+        ev.visible_prefix_hit = (fe.flags & FastTokenEvent::FLAG_VISIBLE_HIT) != 0u;
+        push_event(h, std::move(ev));
+    }
+
+    void push_event(const std::shared_ptr<RequestHandle>& h, TokenEvent ev,
+                    EventWakeup** deferred_wake = nullptr) {
+        if (h->wakeup && h->ring_buf) {
+            FastTokenEvent fe{};
+            fe.token_id          = ev.token_id;
+            fe.prompt_tokens     = ev.prompt_tokens;
+            fe.cached_tokens     = ev.cached_tokens;
+            fe.completion_tokens = ev.completion_tokens;
+            fe.flags = (ev.is_token ? FastTokenEvent::FLAG_IS_TOKEN : 0u) |
+                       (ev.finished ? FastTokenEvent::FLAG_FINISHED : 0u) |
+                       (ev.error ? FastTokenEvent::FLAG_ERROR : 0u) |
+                       (ev.visible_prefix_hit ? FastTokenEvent::FLAG_VISIBLE_HIT : 0u);
+            fe.finish_code = finish_reason_to_code(ev.finish_reason);
+            push_fast_event(h, fe,
+                            ev.finish_reason.empty() ? nullptr : ev.finish_reason.c_str(),
+                            ev.error_message.empty() ? nullptr : ev.error_message.c_str(),
+                            deferred_wake);
+            return;
+        }
         {
             std::lock_guard<std::mutex> lk(h->mu);
             if (ev.finished) {
@@ -560,10 +760,10 @@ struct SparklesScheduler::Impl {
         free_snapshots.pop_back();
 
         if (!qwen4_engine_save_snapshot(eng, sl.slot_id, snap)) {
+            qwen4_engine_sync_stream(eng);
             free_snapshots.push_back(snap);
             return;
         }
-        qwen4_engine_sync_stream(eng);
 
         const uint32_t n_pages = (sl.pos + PAGE_TOKENS - 1u) / PAGE_TOKENS;
         auto entry = std::make_shared<CheckpointEntry>();
@@ -1048,7 +1248,24 @@ struct SparklesScheduler::Impl {
         }
     }
 
-    void finish_slot_request(Slot& sl, const char* finish_reason, bool keep_warm_idle) {
+    void flush_deferred_checkpoints() {
+        if (deferred_ckpt_slots.empty()) return;
+        const size_t n = deferred_ckpt_slots.size();
+        const size_t keep = (cfg.max_prefix_checkpoints > 0u)
+                            ? std::min<size_t>(n, (size_t)cfg.max_prefix_checkpoints)
+                            : 0u;
+        const size_t start = n - keep;
+        for (size_t i = start; i < n; ++i) {
+            const Slot& sl = slots[deferred_ckpt_slots[i]];
+            if (sl.state == SlotState::IDLE && sl.pos >= PAGE_TOKENS) {
+                save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible);
+            }
+        }
+        deferred_ckpt_slots.clear();
+    }
+
+    void finish_slot_request(Slot& sl, const char* finish_reason, bool keep_warm_idle,
+                             bool defer_checkpoint = false, EventWakeup** deferred_wake = nullptr) {
         if (!sl.req) {
             clear_slot(sl);
             return;
@@ -1081,17 +1298,19 @@ struct SparklesScheduler::Impl {
             }
         }
 
-        TokenEvent done_ev{};
-        done_ev.finished           = true;
-        done_ev.error              = (strcmp(finish_reason, "error") == 0);
-        done_ev.finish_reason      = finish_reason;
-        if (done_ev.error) done_ev.error_message = "Inference execution or KV allocation failed";
-        done_ev.prompt_tokens      = (uint32_t)ar.effective_tokens.size();
-        done_ev.cached_tokens      = ar.cached_tokens;
-        done_ev.completion_tokens  = ar.generated_count;
-        done_ev.visible_prefix_hit = ar.visible_hit;
+        const bool is_err = (strcmp(finish_reason, "error") == 0);
+        FastTokenEvent done_fe{};
+        done_fe.flags = FastTokenEvent::FLAG_FINISHED |
+                        (is_err ? FastTokenEvent::FLAG_ERROR : 0u) |
+                        (ar.visible_hit ? FastTokenEvent::FLAG_VISIBLE_HIT : 0u);
+        done_fe.finish_code       = finish_reason_cstr_to_code(finish_reason);
+        done_fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
+        done_fe.cached_tokens     = ar.cached_tokens;
+        done_fe.completion_tokens = ar.generated_count;
         ar.handle->completion_tokens = ar.generated_count;
-        push_event(ar.handle, std::move(done_ev));
+        push_fast_event(ar.handle, done_fe, finish_reason,
+                        is_err ? "Inference execution or KV allocation failed" : nullptr,
+                        deferred_wake);
 
         sl.req.reset();
         sl.last_active_ts = mono_sec();
@@ -1099,7 +1318,11 @@ struct SparklesScheduler::Impl {
             sl.state = SlotState::IDLE;
             /* Archive completed turn checkpoint when paged KV prefix cache is active */
             if (paged_kv && cfg.max_prefix_checkpoints > 0u && sl.pos >= PAGE_TOKENS) {
-                save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible);
+                if (defer_checkpoint) {
+                    deferred_ckpt_slots.push_back(sl.slot_id);
+                } else {
+                    save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible);
+                }
             }
         } else {
             clear_slot(sl);
@@ -1457,8 +1680,9 @@ struct SparklesScheduler::Impl {
 
     /* Run ONE decode step across all active DECODING slots */
     bool run_decode_step(bool any_prefilling, bool any_waiting) {
-        std::vector<uint32_t> active_slots;
-        active_slots.reserve(max_batch);
+        auto& active_slots = scratch_active_slots;
+        active_slots.clear();
+        if (active_slots.capacity() < max_batch) active_slots.reserve(max_batch);
 
         for (uint32_t s = 0u; s < max_batch; ++s) {
             Slot& sl = slots[s];
@@ -1518,6 +1742,7 @@ struct SparklesScheduler::Impl {
                         stats.spec_accepted_tokens += step_accepted;
                     }
 
+                    EventWakeup* batch_wake = nullptr;
                     for (size_t i = 0; i < emitted.size(); ++i) {
                         const int32_t tok = emitted[i];
                         ar.generated_count += 1u;
@@ -1525,32 +1750,37 @@ struct SparklesScheduler::Impl {
                         ar.cur_token = tok;
                         const bool is_eos = !ar.spec.ignore_eos && qwen4_is_eos_token(tok, c.eos_token_id_0, c.eos_token_id_1);
                         if (!is_eos) {
-                            TokenEvent ev{};
-                            ev.token_id          = tok;
-                            ev.is_token          = true;
-                            ev.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
-                            ev.cached_tokens     = ar.cached_tokens;
-                            ev.completion_tokens = ar.generated_count;
-                            ev.visible_prefix_hit = ar.visible_hit;
-                            push_event(ar.handle, std::move(ev));
+                            FastTokenEvent fe{};
+                            fe.token_id          = tok;
+                            fe.flags             = FastTokenEvent::FLAG_IS_TOKEN |
+                                                   (ar.visible_hit ? FastTokenEvent::FLAG_VISIBLE_HIT : 0u);
+                            fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
+                            fe.cached_tokens     = ar.cached_tokens;
+                            fe.completion_tokens = ar.generated_count;
+                            push_fast_event(ar.handle, fe, nullptr, nullptr, &batch_wake);
                         }
                         if (is_eos) {
                             /* Keep warm only if EOS was the last emitted token of the verified block. */
                             const bool exact_eos_end = (i + 1 == emitted.size());
-                            finish_slot_request(sl, "stop", exact_eos_end);
+                            finish_slot_request(sl, "stop", exact_eos_end, true, &batch_wake);
+                            if (batch_wake) batch_wake->signal();
+                            flush_deferred_checkpoints();
                             return true;
                         }
                         if (ar.generated_count >= ar.spec.max_tokens) {
                             const bool exact_end = (i + 1 == emitted.size());
-                            finish_slot_request(sl, "length", exact_end);
+                            finish_slot_request(sl, "length", exact_end, true, &batch_wake);
+                            if (batch_wake) batch_wake->signal();
+                            flush_deferred_checkpoints();
                             return true;
                         }
                     }
                     /* Check context limit ONLY AFTER emitting all verified outputs from this block! */
                     if (sl.pos >= max_ctx) {
-                        finish_slot_request(sl, "length", true);
-                        return true;
+                        finish_slot_request(sl, "length", true, true, &batch_wake);
                     }
+                    if (batch_wake) batch_wake->signal();
+                    flush_deferred_checkpoints();
                     return true;
                 }
             }
@@ -1640,6 +1870,7 @@ struct SparklesScheduler::Impl {
                         }
                     }
 
+                    EventWakeup* batch_wake = nullptr;
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         ActiveRequest& ar = *sl.req;
@@ -1668,32 +1899,34 @@ struct SparklesScheduler::Impl {
                             const bool is_eos = !ar.spec.ignore_eos &&
                                                 qwen4_is_eos_token(tok, c.eos_token_id_0, c.eos_token_id_1);
                             if (!is_eos) {
-                                TokenEvent ev{};
-                                ev.token_id           = tok;
-                                ev.is_token           = true;
-                                ev.prompt_tokens      = (uint32_t)ar.effective_tokens.size();
-                                ev.cached_tokens      = ar.cached_tokens;
-                                ev.completion_tokens  = ar.generated_count;
-                                ev.visible_prefix_hit = ar.visible_hit;
-                                push_event(ar.handle, std::move(ev));
+                                FastTokenEvent fe{};
+                                fe.token_id          = tok;
+                                fe.flags             = FastTokenEvent::FLAG_IS_TOKEN |
+                                                       (ar.visible_hit ? FastTokenEvent::FLAG_VISIBLE_HIT : 0u);
+                                fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
+                                fe.cached_tokens     = ar.cached_tokens;
+                                fe.completion_tokens = ar.generated_count;
+                                push_fast_event(ar.handle, fe, nullptr, nullptr, &batch_wake);
                             }
                             if (is_eos) {
                                 const bool exact_eos_end = (k + 1u == cnt);
-                                finish_slot_request(sl, "stop", exact_eos_end);
+                                finish_slot_request(sl, "stop", exact_eos_end, true, &batch_wake);
                                 finished_req = true;
                                 break;
                             }
                             if (ar.generated_count >= ar.spec.max_tokens) {
                                 const bool exact_end = (k + 1u == cnt);
-                                finish_slot_request(sl, "length", exact_end);
+                                finish_slot_request(sl, "length", exact_end, true, &batch_wake);
                                 finished_req = true;
                                 break;
                             }
                         }
                         if (!finished_req && sl.pos >= max_ctx) {
-                            finish_slot_request(sl, "length", true);
+                            finish_slot_request(sl, "length", true, true, &batch_wake);
                         }
                     }
+                    if (batch_wake) batch_wake->signal();
+                    flush_deferred_checkpoints();
                     return true;
                 }
             }
@@ -1770,6 +2003,7 @@ struct SparklesScheduler::Impl {
                         stats.spec_accepted_tokens += step_accepted;
                     }
 
+                    EventWakeup* batch_wake = nullptr;
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         ActiveRequest& ar = *sl.req;
@@ -1795,32 +2029,34 @@ struct SparklesScheduler::Impl {
                                 if (qwen4_engine_has_suffix_spec(eng)) {
                                     qwen4_engine_suffix_observe_slot(eng, sl.slot_id, (int)(sl.pos - (cnt - 1u - k)), &tok, 1u);
                                 }
-                                TokenEvent ev{};
-                                ev.token_id           = tok;
-                                ev.is_token           = true;
-                                ev.prompt_tokens      = (uint32_t)ar.effective_tokens.size();
-                                ev.cached_tokens      = ar.cached_tokens;
-                                ev.completion_tokens  = ar.generated_count;
-                                ev.visible_prefix_hit = ar.visible_hit;
-                                push_event(ar.handle, std::move(ev));
+                                FastTokenEvent fe{};
+                                fe.token_id          = tok;
+                                fe.flags             = FastTokenEvent::FLAG_IS_TOKEN |
+                                                       (ar.visible_hit ? FastTokenEvent::FLAG_VISIBLE_HIT : 0u);
+                                fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
+                                fe.cached_tokens     = ar.cached_tokens;
+                                fe.completion_tokens = ar.generated_count;
+                                push_fast_event(ar.handle, fe, nullptr, nullptr, &batch_wake);
                             }
                             if (is_eos) {
                                 const bool exact_eos_end = (k + 1u == cnt);
-                                finish_slot_request(sl, "stop", exact_eos_end);
+                                finish_slot_request(sl, "stop", exact_eos_end, true, &batch_wake);
                                 finished_req = true;
                                 break;
                             }
                             if (ar.generated_count >= ar.spec.max_tokens) {
                                 const bool exact_end = (k + 1u == cnt);
-                                finish_slot_request(sl, "length", exact_end);
+                                finish_slot_request(sl, "length", exact_end, true, &batch_wake);
                                 finished_req = true;
                                 break;
                             }
                         }
                         if (!finished_req && sl.pos >= max_ctx) {
-                            finish_slot_request(sl, "length", true);
+                            finish_slot_request(sl, "length", true, true, &batch_wake);
                         }
                     }
+                    if (batch_wake) batch_wake->signal();
+                    flush_deferred_checkpoints();
                     return true;
                 }
             }
@@ -1831,8 +2067,9 @@ struct SparklesScheduler::Impl {
          *   Phase 1: Reserve KV pages for all slots (failing ONLY slots that cannot fit,
          *            without mutating surviving requests' RNG counters or uploading page tables).
          *   Phase 2: Upload dirty page tables, commit RNG counters, and run batched decode. */
-        std::vector<uint32_t> ready_slots;
-        ready_slots.reserve(B);
+        auto& ready_slots = scratch_ready_slots;
+        ready_slots.clear();
+        if (ready_slots.capacity() < B) ready_slots.reserve(B);
 
         for (uint32_t i = 0u; i < B; ++i) {
             Slot& sl = slots[active_slots[i]];
@@ -1845,10 +2082,14 @@ struct SparklesScheduler::Impl {
         if (ready_slots.empty()) return true;
 
         const uint32_t B_run = (uint32_t)ready_slots.size();
-        std::vector<uint32_t>            slot_ids(B_run);
-        std::vector<int32_t>             in_toks(B_run);
-        std::vector<Qwen4SamplingParams> sp_arr(B_run);
-        std::vector<int32_t>             out_toks(B_run, 0);
+        auto& slot_ids = scratch_slot_ids;
+        auto& in_toks  = scratch_in_toks;
+        auto& sp_arr   = scratch_sp_arr;
+        auto& out_toks = scratch_out_toks;
+        slot_ids.resize(B_run);
+        in_toks.resize(B_run);
+        sp_arr.resize(B_run);
+        out_toks.assign(B_run, 0);
 
         for (uint32_t i = 0u; i < B_run; ++i) {
             Slot& sl = slots[ready_slots[i]];
@@ -1891,6 +2132,7 @@ struct SparklesScheduler::Impl {
             stats.total_decode_tokens += B_run;
         }
 
+        EventWakeup* batch_wake = nullptr;
         for (uint32_t i = 0u; i < B_run; ++i) {
             Slot& sl = slots[ready_slots[i]];
             ActiveRequest& ar = *sl.req;
@@ -1912,22 +2154,24 @@ struct SparklesScheduler::Impl {
                 if (qwen4_engine_has_suffix_spec(eng)) {
                     qwen4_engine_suffix_observe_slot(eng, sl.slot_id, (int)sl.pos, &nt, 1u);
                 }
-                TokenEvent ev{};
-                ev.token_id          = nt;
-                ev.is_token          = true;
-                ev.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
-                ev.cached_tokens     = ar.cached_tokens;
-                ev.completion_tokens = ar.generated_count;
-                ev.visible_prefix_hit = ar.visible_hit;
-                push_event(ar.handle, std::move(ev));
+                FastTokenEvent fe{};
+                fe.token_id          = nt;
+                fe.flags             = FastTokenEvent::FLAG_IS_TOKEN |
+                                       (ar.visible_hit ? FastTokenEvent::FLAG_VISIBLE_HIT : 0u);
+                fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
+                fe.cached_tokens     = ar.cached_tokens;
+                fe.completion_tokens = ar.generated_count;
+                push_fast_event(ar.handle, fe, nullptr, nullptr, &batch_wake);
             }
 
             if (is_eos) {
-                finish_slot_request(sl, "stop", true);
+                finish_slot_request(sl, "stop", true, true, &batch_wake);
             } else if (ar.generated_count >= ar.spec.max_tokens || sl.pos >= max_ctx) {
-                finish_slot_request(sl, "length", true);
+                finish_slot_request(sl, "length", true, true, &batch_wake);
             }
         }
+        if (batch_wake) batch_wake->signal();
+        flush_deferred_checkpoints();
         return true;
     }
 
@@ -2004,6 +2248,29 @@ struct SparklesScheduler::Impl {
                 q_cv.wait_for(lk, std::chrono::milliseconds(5), [&]() {
                     return stop_flag.load(std::memory_order_acquire) || !waiting.empty();
                 });
+                /* Adaptive sub-millisecond idle-burst coalescing: when waking from idle on
+                 * a multi-slot server, wait 0.8ms to detect concurrent bursts; if >= 2 requests
+                 * are arriving, coalesce in 0.5ms steps (up to 3.5ms or max_batch) so concurrent
+                 * waves enter ragged prefill and lockstep batched decode together! */
+                if (!stop_flag.load(std::memory_order_acquire) && !waiting.empty() &&
+                    max_batch > 1u && waiting.size() < max_batch) {
+                    const size_t n0 = waiting.size();
+                    q_cv.wait_for(lk, std::chrono::microseconds(800), [&]() {
+                        return stop_flag.load(std::memory_order_acquire) || waiting.size() >= max_batch;
+                    });
+                    if (!stop_flag.load(std::memory_order_acquire) &&
+                        waiting.size() > n0 && waiting.size() < max_batch) {
+                        const double deadline = mono_sec() + 0.0030;
+                        while (!stop_flag.load(std::memory_order_acquire) &&
+                               waiting.size() < max_batch && mono_sec() < deadline) {
+                            const size_t prev_n = waiting.size();
+                            q_cv.wait_for(lk, std::chrono::microseconds(500), [&]() {
+                                return stop_flag.load(std::memory_order_acquire) || waiting.size() >= max_batch;
+                            });
+                            if (waiting.size() == prev_n) break;
+                        }
+                    }
+                }
             }
         }
         /* Drain/cancel any remaining active or waiting requests on shutdown */
@@ -2110,6 +2377,10 @@ std::shared_ptr<RequestHandle> SparklesScheduler::submit(RequestSpec spec) {
             ev.error_message = "Server request queue is full";
             impl_->push_event(handle, std::move(ev));
             return handle;
+        }
+        if (spec.wakeup) {
+            handle->wakeup   = spec.wakeup;
+            handle->ring_buf = std::make_unique<FastTokenEvent[]>(RequestHandle::SPSC_CAP);
         }
         auto ar = std::make_unique<ActiveRequest>();
         ar->id          = handle->id;

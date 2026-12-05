@@ -19,6 +19,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -26,6 +27,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
@@ -148,15 +151,537 @@ private:
     std::unordered_map<std::string, Entry> map_;
 };
 
+class AsyncSseWorker;
+
 struct ServerContext {
     Qwen4Engine*         engine     = nullptr;
     SparklesScheduler*   scheduler  = nullptr;
     Qwen4Tokenizer*      tokenizer  = nullptr;
     ToolReplayCache*     tool_cache = nullptr;
+    AsyncSseWorker*      sse_worker = nullptr;
     const JinjaTemplate* jinja_tpl  = nullptr;
     bool                 use_jinja  = false;
     std::string          model_name = "Qwen4-35B-A3B";
     int64_t              created_ts = 0;
+};
+
+static void append_json_escaped(std::string& out, std::string_view s) {
+    out.push_back('"');
+    size_t start = 0u;
+    for (size_t i = 0u; i < s.size(); ++i) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c >= 0x20u && c != '"' && c != '\\') continue;
+        if (i > start) out.append(s.data() + start, i - start);
+        switch (c) {
+            case '"':  out.append("\\\"", 2u); break;
+            case '\\': out.append("\\\\", 2u); break;
+            case '\b': out.append("\\b", 2u);  break;
+            case '\f': out.append("\\f", 2u);  break;
+            case '\n': out.append("\\n", 2u);  break;
+            case '\r': out.append("\\r", 2u);  break;
+            case '\t': out.append("\\t", 2u);  break;
+            default: {
+                char buf[8];
+                snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                out.append(buf, 6u);
+                break;
+            }
+        }
+        start = i + 1u;
+    }
+    if (start < s.size()) out.append(s.data() + start, s.size() - start);
+    out.push_back('"');
+}
+
+static void append_u32(std::string& out, uint32_t v) {
+    char buf[16];
+    const int n = snprintf(buf, sizeof(buf), "%u", v);
+    if (n > 0) out.append(buf, (size_t)n);
+}
+
+static void append_usage_json(std::string& out, uint32_t prompt_toks, uint32_t comp_toks, uint32_t cached_toks) {
+    out.append("{\"prompt_tokens\":");
+    append_u32(out, prompt_toks);
+    out.append(",\"completion_tokens\":");
+    append_u32(out, comp_toks);
+    out.append(",\"total_tokens\":");
+    append_u32(out, prompt_toks + comp_toks);
+    out.append(",\"prompt_tokens_details\":{\"cached_tokens\":");
+    append_u32(out, cached_toks);
+    out.append("}}");
+}
+
+static const char* finish_code_to_str(FinishCode c) {
+    switch (c) {
+        case FinishCode::STOP:       return "stop";
+        case FinishCode::LENGTH:     return "length";
+        case FinishCode::CANCELLED:  return "cancelled";
+        case FinishCode::ERROR:      return "error";
+        case FinishCode::OVERLOADED: return "overloaded";
+        default:                     return "stop";
+    }
+}
+
+static constexpr const char SSE_HTTP_HEADERS[] =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/event-stream\r\n"
+    "Cache-Control: no-cache\r\n"
+    "X-Accel-Buffering: no\r\n"
+    "Access-Control-Allow-Origin: *\r\n"
+    "Connection: close\r\n\r\n";
+
+struct SseConnection {
+    static constexpr size_t MAX_OUT_BUF_BYTES       = 256u * 1024u;
+    static constexpr double WRITE_STALL_TIMEOUT_SEC = 15.0;
+
+    int                                fd = -1;
+    bool                               is_chat = true;
+    std::shared_ptr<RequestHandle>     handle;
+    std::unique_ptr<StreamTextDecoder> decoder;
+    ToolReplayCache*                   tool_cache = nullptr;
+    ToolChoiceMode                     req_tool_mode = ToolChoiceMode::NONE;
+
+    /* Pre-formatted static chunk prefix (eliminates per-token ostringstream & json_escape!) */
+    std::string                        chunk_prefix;
+    uint32_t                           prompt_toks = 0u;
+    uint32_t                           cached_toks = 0u;
+    uint32_t                           comp_toks   = 0u;
+    std::string                        finish_reason = "stop";
+    bool                               had_error = false;
+    std::string                        err_msg = "Generation failed";
+
+    bool                               stream_finished = false;
+    bool                               epoll_out_armed = false;
+    double                             last_write_ok_ts = 0.0;
+    std::string                        out_buf;
+    size_t                             out_off = 0u;
+
+    size_t pending_bytes() const {
+        return (out_buf.size() > out_off) ? (out_buf.size() - out_off) : 0u;
+    }
+};
+
+/* Dedicated epoll + eventfd Async SSE Formatting & Socket-Write Worker Thread:
+ * Offloads StreamTextDecoder detokenization, SSE JSON serialization, and non-blocking
+ * TCP send() syscalls off the HTTP worker pool & GPU scheduler loop with coalesced
+ * wakeups, bounded per-connection write backpressure, and instant disconnect cleanup. */
+class AsyncSseWorker {
+public:
+    AsyncSseWorker() {
+        epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+        wakeup_   = std::make_shared<EventWakeup>();
+        wakeup_->event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (epoll_fd_ >= 0 && wakeup_->event_fd >= 0) {
+            struct epoll_event ev{};
+            ev.events  = EPOLLIN;
+            ev.data.fd = wakeup_->event_fd;
+            epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wakeup_->event_fd, &ev);
+        }
+        worker_ = std::thread([this]() { worker_main(); });
+    }
+
+    ~AsyncSseWorker() {
+        begin_shutdown();
+        join();
+    }
+
+    std::shared_ptr<EventWakeup> wakeup() const { return wakeup_; }
+
+    /* Transfer exclusive ownership of conn->fd to the async SSE I/O thread.
+     * Returns false ONLY if server is shutting down (caller retains ownership and closes fd). */
+    bool adopt(std::unique_ptr<SseConnection>& conn) {
+        if (!conn || conn->fd < 0 || epoll_fd_ < 0 || wakeup_->event_fd < 0) return false;
+        {
+            std::lock_guard<std::mutex> lk(pending_mu_);
+            if (stopping_.load(std::memory_order_acquire) || g_shutdown.load(std::memory_order_acquire)) return false;
+            pending_add_.push_back(std::move(conn));
+            has_pending_add_.store(true, std::memory_order_release);
+        }
+        wakeup_->signal();
+        return true;
+    }
+
+    void begin_shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(pending_mu_);
+            stopping_.store(true, std::memory_order_release);
+        }
+        if (wakeup_) wakeup_->signal();
+    }
+
+    void join() {
+        if (worker_.joinable()) worker_.join();
+        if (wakeup_ && wakeup_->event_fd >= 0) {
+            close(wakeup_->event_fd);
+            wakeup_->event_fd = -1;
+        }
+        if (epoll_fd_ >= 0) {
+            close(epoll_fd_);
+            epoll_fd_ = -1;
+        }
+    }
+
+private:
+    static void append_chat_delta(SseConnection& c, const StreamTextDecoder::Delta& d) {
+        if (!d.reasoning.empty() || !d.content.empty()) {
+            c.out_buf.append(c.chunk_prefix);
+            bool first_f = true;
+            if (!d.reasoning.empty()) {
+                c.out_buf.append("\"reasoning_content\":");
+                append_json_escaped(c.out_buf, d.reasoning);
+                first_f = false;
+            }
+            if (!d.content.empty()) {
+                if (!first_f) c.out_buf.push_back(',');
+                c.out_buf.append("\"content\":");
+                append_json_escaped(c.out_buf, d.content);
+            }
+            c.out_buf.append("},\"finish_reason\":null}]}\n\n");
+        }
+        for (const auto& tcd : d.tool_call_deltas) {
+            c.out_buf.append(c.chunk_prefix);
+            c.out_buf.append("\"tool_calls\":[{\"index\":");
+            append_u32(c.out_buf, tcd.index);
+            if (tcd.is_open) {
+                c.out_buf.append(",\"id\":");
+                append_json_escaped(c.out_buf, tcd.id);
+                c.out_buf.append(",\"type\":\"function\",\"function\":{\"name\":");
+                append_json_escaped(c.out_buf, tcd.name);
+                c.out_buf.append(",\"arguments\":");
+                append_json_escaped(c.out_buf, tcd.arguments_delta);
+                c.out_buf.push_back('}');
+            } else {
+                c.out_buf.append(",\"function\":{\"arguments\":");
+                append_json_escaped(c.out_buf, tcd.arguments_delta);
+                c.out_buf.push_back('}');
+            }
+            c.out_buf.append("}]},\"finish_reason\":null}]}\n\n");
+        }
+    }
+
+    static void append_completion_text(SseConnection& c, const std::string& txt) {
+        if (txt.empty()) return;
+        c.out_buf.append(c.chunk_prefix);
+        append_json_escaped(c.out_buf, txt);
+        c.out_buf.append(",\"finish_reason\":null}]}\n\n");
+    }
+
+    static void finalize_connection(SseConnection& c) {
+        if (c.stream_finished) return;
+        c.stream_finished = true;
+        if (c.is_chat) {
+            if (!c.had_error) {
+                if ((c.req_tool_mode == ToolChoiceMode::REQUIRED || c.req_tool_mode == ToolChoiceMode::NAMED) &&
+                    !c.decoder->has_tool_calls()) {
+                    c.had_error = true;
+                    c.err_msg = "Model did not produce a required tool call";
+                } else {
+                    if (c.tool_cache) {
+                        for (const auto& cc : c.decoder->completed_tool_calls()) {
+                            c.tool_cache->put(cc.id, cc.name, cc.arguments_json, cc.raw_xml_body);
+                        }
+                    }
+                    if (c.decoder->has_tool_calls() && c.finish_reason == "stop") {
+                        c.finish_reason = "tool_calls";
+                    }
+                }
+            }
+            if (c.had_error) {
+                c.out_buf.append("data: {\"error\":{\"message\":");
+                append_json_escaped(c.out_buf, c.err_msg);
+                c.out_buf.append(",\"type\":\"server_error\"}}\n\n");
+            } else {
+                c.out_buf.append(c.chunk_prefix);
+                c.out_buf.append("},\"finish_reason\":");
+                append_json_escaped(c.out_buf, c.finish_reason);
+                c.out_buf.append("}],\"usage\":");
+                append_usage_json(c.out_buf, c.prompt_toks, c.comp_toks, c.cached_toks);
+                c.out_buf.append("}\n\ndata: [DONE]\n\n");
+            }
+        } else {
+            if (c.had_error) {
+                c.out_buf.append("data: {\"error\":{\"message\":");
+                append_json_escaped(c.out_buf, c.err_msg);
+                c.out_buf.append(",\"type\":\"server_error\"}}\n\n");
+            } else {
+                c.out_buf.append(c.chunk_prefix);
+                c.out_buf.append("\"\",\"finish_reason\":");
+                append_json_escaped(c.out_buf, c.finish_reason);
+                c.out_buf.append("}],\"usage\":");
+                append_usage_json(c.out_buf, c.prompt_toks, c.comp_toks, c.cached_toks);
+                c.out_buf.append("}\n\ndata: [DONE]\n\n");
+            }
+        }
+    }
+
+    void set_epoll_out(SseConnection& c, bool want_out) {
+        if (want_out == c.epoll_out_armed || c.fd < 0 || epoll_fd_ < 0) return;
+        struct epoll_event ev{};
+        ev.events  = (want_out ? EPOLLOUT : 0u) | EPOLLERR | EPOLLHUP;
+        ev.data.fd = c.fd;
+        if (epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, c.fd, &ev) == 0) {
+            c.epoll_out_armed = want_out;
+        }
+    }
+
+    void close_conn_fd(SseConnection& c, bool cancel_handle) {
+        if (cancel_handle && c.handle) {
+            c.handle->cancel();
+        }
+        if (c.fd >= 0) {
+            if (epoll_fd_ >= 0) {
+                epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, c.fd, nullptr);
+            }
+            close(c.fd);
+            c.fd = -1;
+        }
+    }
+
+    bool try_flush(SseConnection& c, double now) {
+        while (c.out_off < c.out_buf.size()) {
+            const ssize_t n = ::send(
+                c.fd,
+                c.out_buf.data() + c.out_off,
+                c.out_buf.size() - c.out_off,
+                MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n > 0) {
+                c.out_off += (size_t)n;
+                c.last_write_ok_ts = now;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if ((now - c.last_write_ok_ts) > SseConnection::WRITE_STALL_TIMEOUT_SEC) {
+                    return false;
+                }
+                set_epoll_out(c, true);
+                if (c.out_off >= 32768u && c.out_off * 2u >= c.out_buf.size()) {
+                    c.out_buf.erase(0u, c.out_off);
+                    c.out_off = 0u;
+                }
+                return true;
+            }
+            return false; /* EPIPE / ECONNRESET / peer closed */
+        }
+        c.out_buf.clear();
+        c.out_off = 0u;
+        set_epoll_out(c, false);
+        return true;
+    }
+
+    /* Drains ready tokens from SPSC ring, formats SSE JSON chunks, and flushes non-blocking.
+     * Returns true to keep connection alive, false when connection is complete or disconnected. */
+    bool drive_connection(SseConnection& c, double now) {
+        while (true) {
+            bool hit_backpressure = false;
+            while (!c.stream_finished) {
+                if (c.pending_bytes() >= SseConnection::MAX_OUT_BUF_BYTES) {
+                    hit_backpressure = true;
+                    break;
+                }
+                FastTokenEvent fe{};
+                std::string emsg;
+                if (!c.handle->try_pop_fast_event(fe, &emsg)) {
+                    if (c.handle->done.load(std::memory_order_acquire)) {
+                        if (!c.handle->try_pop_fast_event(fe, &emsg)) {
+                            auto tail = c.decoder->finish();
+                            if (c.is_chat) {
+                                if (c.decoder->has_tool_error()) {
+                                    c.had_error = true;
+                                    c.err_msg = c.decoder->tool_error();
+                                } else {
+                                    append_chat_delta(c, tail);
+                                }
+                            } else {
+                                append_completion_text(c, tail.content);
+                            }
+                            finalize_connection(c);
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if (fe.prompt_tokens > 0u) c.prompt_toks = fe.prompt_tokens;
+                c.cached_toks = fe.cached_tokens;
+
+                if (fe.flags & FastTokenEvent::FLAG_IS_TOKEN) {
+                    c.comp_toks = fe.completion_tokens;
+                    auto d = c.decoder->push_token(fe.token_id);
+                    if (c.is_chat) {
+                        if (c.decoder->has_tool_error()) {
+                            c.had_error = true;
+                            c.err_msg = c.decoder->tool_error();
+                            c.handle->cancel();
+                            finalize_connection(c);
+                            break;
+                        }
+                        append_chat_delta(c, d);
+                    } else {
+                        append_completion_text(c, d.content);
+                    }
+                    if (d.hit_stop) {
+                        c.finish_reason = "stop";
+                        c.handle->cancel();
+                        finalize_connection(c);
+                        break;
+                    }
+                }
+                if (fe.flags & FastTokenEvent::FLAG_FINISHED) {
+                    c.comp_toks = fe.completion_tokens;
+                    c.had_error = (fe.flags & FastTokenEvent::FLAG_ERROR) != 0u;
+                    if (!emsg.empty()) c.err_msg = std::move(emsg);
+                    c.finish_reason = finish_code_to_str(fe.finish_code);
+                    if (!c.had_error) {
+                        auto tail = c.decoder->finish();
+                        if (c.is_chat) {
+                            if (c.decoder->has_tool_error()) {
+                                c.had_error = true;
+                                c.err_msg = c.decoder->tool_error();
+                            } else {
+                                append_chat_delta(c, tail);
+                            }
+                        } else {
+                            append_completion_text(c, tail.content);
+                        }
+                    }
+                    finalize_connection(c);
+                    break;
+                }
+            }
+
+            if (c.pending_bytes() > 0u) {
+                if (!try_flush(c, now)) {
+                    close_conn_fd(c, !c.stream_finished);
+                    return false;
+                }
+            }
+
+            if (c.stream_finished) {
+                if (c.pending_bytes() == 0u) {
+                    close_conn_fd(c, false);
+                    return false;
+                }
+                return true; /* Waiting for EPOLLOUT to flush final bytes */
+            }
+            if (c.pending_bytes() > 0u) {
+                return true; /* Socket write buffer full; wait for EPOLLOUT */
+            }
+            if (hit_backpressure) continue;
+            return true;
+        }
+    }
+
+    void adopt_pending(double now) {
+        if (!has_pending_add_.load(std::memory_order_acquire)) return;
+        std::deque<std::unique_ptr<SseConnection>> incoming;
+        {
+            std::lock_guard<std::mutex> lk(pending_mu_);
+            incoming.swap(pending_add_);
+            has_pending_add_.store(false, std::memory_order_release);
+        }
+        while (!incoming.empty()) {
+            auto c = std::move(incoming.front());
+            incoming.pop_front();
+            if (!c || c->fd < 0) continue;
+
+            int flags = fcntl(c->fd, F_GETFL, 0);
+            if (flags >= 0) fcntl(c->fd, F_SETFL, flags | O_NONBLOCK);
+            c->last_write_ok_ts = now;
+
+            struct epoll_event ev{};
+            ev.events  = EPOLLERR | EPOLLHUP;
+            ev.data.fd = c->fd;
+            if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, c->fd, &ev) != 0) {
+                close_conn_fd(*c, true);
+                continue;
+            }
+            if (drive_connection(*c, now)) {
+                conns_.push_back(std::move(c));
+            }
+        }
+    }
+
+    void erase_conn_at(size_t idx) {
+        if (idx + 1u < conns_.size()) {
+            conns_[idx] = std::move(conns_.back());
+        }
+        conns_.pop_back();
+    }
+
+    void worker_main() {
+        conns_.reserve(64u);
+        struct epoll_event events[64];
+        while (!stopping_.load(std::memory_order_acquire) &&
+               !g_shutdown.load(std::memory_order_acquire)) {
+            if (wakeup_) wakeup_->ack();
+
+            const double now = mono_sec_now();
+            adopt_pending(now);
+
+            for (size_t i = 0u; i < conns_.size(); ) {
+                if (!drive_connection(*conns_[i], now)) {
+                    erase_conn_at(i);
+                } else {
+                    ++i;
+                }
+            }
+
+            if (stopping_.load(std::memory_order_acquire) ||
+                g_shutdown.load(std::memory_order_acquire)) break;
+            const int timeout_ms = conns_.empty() ? 100 : 50;
+            const int n = (epoll_fd_ >= 0) ? epoll_wait(epoll_fd_, events, 64, timeout_ms) : 0;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) continue;
+
+            const double ev_now = mono_sec_now();
+            for (int i = 0; i < n; ++i) {
+                const int fd = events[i].data.fd;
+                if (wakeup_ && fd == wakeup_->event_fd) continue;
+                for (size_t ci = 0u; ci < conns_.size(); ++ci) {
+                    if (conns_[ci]->fd != fd) continue;
+                    SseConnection& c = *conns_[ci];
+                    if (events[i].events & (EPOLLERR | EPOLLHUP)) {
+                        close_conn_fd(c, !c.stream_finished);
+                        erase_conn_at(ci);
+                    } else if (events[i].events & EPOLLOUT) {
+                        if (!drive_connection(c, ev_now)) {
+                            erase_conn_at(ci);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        /* Clean shutdown teardown: cancel & close every active and pending SSE connection */
+        for (auto& c : conns_) {
+            close_conn_fd(*c, true);
+        }
+        conns_.clear();
+        std::deque<std::unique_ptr<SseConnection>> leftover;
+        {
+            std::lock_guard<std::mutex> lk(pending_mu_);
+            leftover.swap(pending_add_);
+            has_pending_add_.store(false, std::memory_order_release);
+        }
+        while (!leftover.empty()) {
+            close_conn_fd(*leftover.front(), true);
+            leftover.pop_front();
+        }
+    }
+
+    int                                        epoll_fd_ = -1;
+    std::shared_ptr<EventWakeup>               wakeup_;
+    std::mutex                                 pending_mu_;
+    std::atomic<bool>                          stopping_{false};
+    std::atomic<bool>                          has_pending_add_{false};
+    std::deque<std::unique_ptr<SseConnection>> pending_add_;
+    std::vector<std::unique_ptr<SseConnection>> conns_;
+    std::thread                                worker_;
 };
 
 static bool send_all(int fd, const char* data, size_t len) {
@@ -194,31 +719,6 @@ static void send_error(int fd, int status_code, const char* status_text,
     std::string body = "{\"error\":{\"message\":" + json_escape(msg) +
                        ",\"type\":" + json_escape(err_type) + "}}";
     send_json_response(fd, status_code, status_text, body);
-}
-
-static bool send_sse_headers(int fd) {
-    const std::string hdr =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream\r\n"
-        "Cache-Control: no-cache\r\n"
-        "X-Accel-Buffering: no\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n\r\n";
-    return send_str(fd, hdr);
-}
-
-static bool send_sse_data(int fd, const std::string& payload) {
-    std::string msg;
-    msg.reserve(payload.size() + 10u);
-    msg += "data: ";
-    msg += payload;
-    msg += "\n\n";
-    return send_str(fd, msg);
-}
-
-static void send_sse_error(int fd, const std::string& msg) {
-    std::string payload = "{\"error\":{\"message\":" + json_escape(msg) + ",\"type\":\"server_error\"}}";
-    send_sse_data(fd, payload);
 }
 
 /* Non-blocking check for fatal peer disconnect (RST / hangup) while waiting on scheduler events.
@@ -1217,7 +1717,10 @@ static bool render_via_jinja(const ServerContext& ctx,
     return true;
 }
 
-static void handle_chat_completions(int fd, const HttpRequest& req, const ServerContext& ctx) {
+using ReleaseFdFn = std::function<void(int)>;
+
+static void handle_chat_completions(int fd, const HttpRequest& req, const ServerContext& ctx,
+                                    const ReleaseFdFn& release_fd, bool& fd_transferred) {
     JsonValue body;
     std::string jerr;
     if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
@@ -1484,6 +1987,9 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         const std::vector<int32_t>& gen_toks, bool) -> std::string {
         return tok->build_completed_turn_visible_key(vis_pre_gen, gen_toks, think_open);
     };
+    if (stream && ctx.sse_worker) {
+        spec.wakeup = ctx.sse_worker->wakeup();
+    }
 
     auto handle = ctx.scheduler->submit(std::move(spec));
 
@@ -1501,6 +2007,47 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     const std::string cmpl_id = "chatcmpl-" + std::to_string(req_seq);
     const int64_t created = unix_timestamp();
     const ToolChoiceMode req_tool_mode = ptools.policy.mode;
+
+    if (stream && ctx.sse_worker) {
+        auto conn = std::make_unique<SseConnection>();
+        conn->fd            = fd;
+        conn->is_chat       = true;
+        conn->handle        = std::move(handle);
+        conn->decoder       = std::make_unique<StreamTextDecoder>(
+            tok, rendered.thinking_prefilled_open, stop_seqs, true, true,
+            ptools.parse_tool_calls, std::move(ptools.param_types), req_seq,
+            std::move(ptools.policy));
+        conn->tool_cache    = ctx.tool_cache;
+        conn->req_tool_mode = req_tool_mode;
+        conn->prompt_toks   = (uint32_t)rendered.token_ids.size();
+
+        conn->chunk_prefix.reserve(cmpl_id.size() + req_model.size() + 128u);
+        conn->chunk_prefix.append("data: {\"id\":");
+        append_json_escaped(conn->chunk_prefix, cmpl_id);
+        conn->chunk_prefix.append(",\"object\":\"chat.completion.chunk\",\"created\":");
+        conn->chunk_prefix.append(std::to_string(created));
+        conn->chunk_prefix.append(",\"model\":");
+        append_json_escaped(conn->chunk_prefix, req_model);
+        conn->chunk_prefix.append(",\"choices\":[{\"index\":0,\"delta\":{");
+
+        conn->out_buf.reserve(4096u);
+        conn->out_buf.append(SSE_HTTP_HEADERS);
+        /* Initial role chunk */
+        conn->out_buf.append(conn->chunk_prefix);
+        conn->out_buf.append("\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
+
+        /* Atomically detach FD from HttpWorkerPool active set BEFORE handing ownership to AsyncSseWorker */
+        if (release_fd) release_fd(fd);
+        if (ctx.sse_worker->adopt(conn)) {
+            fd_transferred = true;
+        } else {
+            /* Server shutting down during handoff: cancel handle & let caller close fd */
+            if (conn && conn->handle) conn->handle->cancel();
+            fd_transferred = false;
+        }
+        return;
+    }
+
     StreamTextDecoder decoder(tok, rendered.thinking_prefilled_open, stop_seqs, true, true,
                               ptools.parse_tool_calls, std::move(ptools.param_types), req_seq,
                               std::move(ptools.policy));
@@ -1511,156 +2058,6 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             ctx.tool_cache->put(cc.id, cc.name, cc.arguments_json, cc.raw_xml_body);
         }
     };
-
-    if (stream) {
-        if (!send_sse_headers(fd)) {
-            handle->cancel();
-            return;
-        }
-        /* Initial role chunk */
-        {
-            std::ostringstream oss;
-            oss << "{\"id\":" << json_escape(cmpl_id)
-                << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
-                << ",\"model\":" << json_escape(req_model)
-                << ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}";
-            if (!send_sse_data(fd, oss.str())) {
-                handle->cancel();
-                return;
-            }
-        }
-
-        uint32_t prompt_toks = (uint32_t)rendered.token_ids.size();
-        uint32_t cached_toks = 0u;
-        uint32_t comp_toks   = 0u;
-        std::string finish_reason = "stop";
-        bool client_alive = true;
-        bool had_error = false;
-        std::string err_msg = "Generation failed";
-
-        auto emit_delta_chunk = [&](const StreamTextDecoder::Delta& d) -> bool {
-            if (!d.reasoning.empty() || !d.content.empty()) {
-                std::ostringstream oss;
-                oss << "{\"id\":" << json_escape(cmpl_id)
-                    << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
-                    << ",\"model\":" << json_escape(req_model)
-                    << ",\"choices\":[{\"index\":0,\"delta\":{";
-                bool first_f = true;
-                if (!d.reasoning.empty()) {
-                    oss << "\"reasoning_content\":" << json_escape(d.reasoning);
-                    first_f = false;
-                }
-                if (!d.content.empty()) {
-                    if (!first_f) oss << ",";
-                    oss << "\"content\":" << json_escape(d.content);
-                }
-                oss << "},\"finish_reason\":null}]}";
-                if (!send_sse_data(fd, oss.str())) return false;
-            }
-            for (const auto& tcd : d.tool_call_deltas) {
-                std::ostringstream oss;
-                oss << "{\"id\":" << json_escape(cmpl_id)
-                    << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
-                    << ",\"model\":" << json_escape(req_model)
-                    << ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" << tcd.index;
-                if (tcd.is_open) {
-                    oss << ",\"id\":" << json_escape(tcd.id)
-                        << ",\"type\":\"function\""
-                        << ",\"function\":{\"name\":" << json_escape(tcd.name)
-                        << ",\"arguments\":" << json_escape(tcd.arguments_delta) << "}";
-                } else {
-                    oss << ",\"function\":{\"arguments\":" << json_escape(tcd.arguments_delta) << "}";
-                }
-                oss << "}]},\"finish_reason\":null}]}";
-                if (!send_sse_data(fd, oss.str())) return false;
-            }
-            return true;
-        };
-
-        while (true) {
-            TokenEvent ev{};
-            bool timed_out = false;
-            if (!handle->pop_event_for(ev, 200u, timed_out)) {
-                if (timed_out) {
-                    if (g_shutdown.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
-                        client_alive = false;
-                        handle->cancel();
-                        break;
-                    }
-                    continue;
-                }
-                break;
-            }
-            if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
-            cached_toks = ev.cached_tokens;
-            if (ev.is_token) {
-                comp_toks = ev.completion_tokens;
-                auto d = decoder.push_token(ev.token_id);
-                if (decoder.has_tool_error()) {
-                    had_error = true;
-                    err_msg = decoder.tool_error();
-                    handle->cancel();
-                    break;
-                }
-                if (!emit_delta_chunk(d)) {
-                    client_alive = false;
-                    handle->cancel();
-                    break;
-                }
-                if (d.hit_stop) {
-                    finish_reason = "stop";
-                    handle->cancel();
-                    break;
-                }
-            }
-            if (ev.finished) {
-                comp_toks = ev.completion_tokens;
-                had_error = ev.error;
-                if (!ev.error_message.empty()) err_msg = ev.error_message;
-                finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
-                if (!had_error) {
-                    auto tail = decoder.finish();
-                    if (decoder.has_tool_error()) {
-                        had_error = true;
-                        err_msg = decoder.tool_error();
-                    } else if (!emit_delta_chunk(tail)) {
-                        client_alive = false;
-                    }
-                }
-                break;
-            }
-        }
-
-        if (!had_error) {
-            if ((req_tool_mode == ToolChoiceMode::REQUIRED || req_tool_mode == ToolChoiceMode::NAMED) &&
-                !decoder.has_tool_calls()) {
-                had_error = true;
-                err_msg = "Model did not produce a required tool call";
-            } else {
-                record_completed_tools();
-                if (decoder.has_tool_calls() && finish_reason == "stop") {
-                    finish_reason = "tool_calls";
-                }
-            }
-        }
-
-        if (client_alive) {
-            if (had_error) {
-                send_sse_error(fd, err_msg);
-            } else {
-                std::ostringstream oss;
-                oss << "{\"id\":" << json_escape(cmpl_id)
-                    << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
-                    << ",\"model\":" << json_escape(req_model)
-                    << ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" << json_escape(finish_reason) << "}]"
-                    << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks)
-                    << "}";
-                send_sse_data(fd, oss.str());
-                send_sse_data(fd, "[DONE]");
-            }
-        }
-        return;
-    }
 
     /* Non-streaming chat completion */
     std::string full_reasoning;
@@ -1780,7 +2177,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     send_json_response(fd, 200, "OK", oss.str());
 }
 
-static void handle_completions(int fd, const HttpRequest& req, const ServerContext& ctx) {
+static void handle_completions(int fd, const HttpRequest& req, const ServerContext& ctx,
+                               const ReleaseFdFn& release_fd, bool& fd_transferred) {
     JsonValue body;
     std::string jerr;
     if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
@@ -1864,6 +2262,9 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
     const std::string req_model = body.str_or("model", ctx.model_name);
 
     const uint32_t init_prompt_toks = (uint32_t)spec.prompt_tokens.size();
+    if (stream && ctx.sse_worker) {
+        spec.wakeup = ctx.sse_worker->wakeup();
+    }
     auto handle = ctx.scheduler->submit(std::move(spec));
 
     if (handle->rejected.load(std::memory_order_acquire)) {
@@ -1876,85 +2277,45 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
 
     const std::string cmpl_id = "cmpl-" + std::to_string(g_cmpl_counter.fetch_add(1ull));
     const int64_t created = unix_timestamp();
-    /* Explicit non-chat decoding mode: split_think=false so <think> tags & text are NEVER dropped! */
-    StreamTextDecoder decoder(ctx.tokenizer, false, stop_seqs, false, false);
 
-    if (stream) {
-        if (!send_sse_headers(fd)) { handle->cancel(); return; }
-        uint32_t prompt_toks = init_prompt_toks;
-        uint32_t cached_toks = 0u;
-        uint32_t comp_toks   = 0u;
-        std::string finish_reason = "stop";
-        bool client_alive = true;
-        bool had_error = false;
-        std::string err_msg = "Generation failed";
+    if (stream && ctx.sse_worker) {
+        auto conn = std::make_unique<SseConnection>();
+        conn->fd          = fd;
+        conn->is_chat     = false;
+        conn->handle      = std::move(handle);
+        /* Explicit non-chat decoding mode: split_think=false so <think> tags & text are NEVER dropped! */
+        conn->decoder     = std::make_unique<StreamTextDecoder>(ctx.tokenizer, false, stop_seqs, false, false);
+        conn->prompt_toks = init_prompt_toks;
 
-        auto emit_text = [&](const std::string& txt) -> bool {
-            if (txt.empty()) return true;
-            std::ostringstream oss;
-            oss << "{\"id\":" << json_escape(cmpl_id)
-                << ",\"object\":\"text_completion\",\"created\":" << created
-                << ",\"model\":" << json_escape(req_model)
-                << ",\"choices\":[{\"index\":0,\"text\":" << json_escape(txt)
-                << ",\"finish_reason\":null}]}";
-            return send_sse_data(fd, oss.str());
-        };
+        conn->chunk_prefix.reserve(cmpl_id.size() + req_model.size() + 128u);
+        conn->chunk_prefix.append("data: {\"id\":");
+        append_json_escaped(conn->chunk_prefix, cmpl_id);
+        conn->chunk_prefix.append(",\"object\":\"text_completion\",\"created\":");
+        conn->chunk_prefix.append(std::to_string(created));
+        conn->chunk_prefix.append(",\"model\":");
+        append_json_escaped(conn->chunk_prefix, req_model);
+        conn->chunk_prefix.append(",\"choices\":[{\"index\":0,\"text\":");
 
+        conn->out_buf.reserve(4096u);
+        conn->out_buf.append(SSE_HTTP_HEADERS);
         if (echo && !prompt_str.empty()) {
-            if (!emit_text(prompt_str)) { handle->cancel(); return; }
+            conn->out_buf.append(conn->chunk_prefix);
+            append_json_escaped(conn->out_buf, prompt_str);
+            conn->out_buf.append(",\"finish_reason\":null}]}\n\n");
         }
 
-        while (true) {
-            TokenEvent ev{};
-            bool timed_out = false;
-            if (!handle->pop_event_for(ev, 200u, timed_out)) {
-                if (timed_out) {
-                    if (g_shutdown.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
-                        client_alive = false;
-                        handle->cancel();
-                        break;
-                    }
-                    continue;
-                }
-                break;
-            }
-            if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
-            cached_toks = ev.cached_tokens;
-            if (ev.is_token) {
-                comp_toks = ev.completion_tokens;
-                auto d = decoder.push_token(ev.token_id);
-                if (!emit_text(d.content)) { client_alive = false; handle->cancel(); break; }
-                if (d.hit_stop) { finish_reason = "stop"; handle->cancel(); break; }
-            }
-            if (ev.finished) {
-                comp_toks = ev.completion_tokens;
-                had_error = ev.error;
-                if (!ev.error_message.empty()) err_msg = ev.error_message;
-                finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
-                if (!had_error) {
-                    auto tail = decoder.finish();
-                    if (!emit_text(tail.content)) client_alive = false;
-                }
-                break;
-            }
-        }
-        if (client_alive) {
-            if (had_error) {
-                send_sse_error(fd, err_msg);
-            } else {
-                std::ostringstream oss;
-                oss << "{\"id\":" << json_escape(cmpl_id)
-                    << ",\"object\":\"text_completion\",\"created\":" << created
-                    << ",\"model\":" << json_escape(req_model)
-                    << ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":" << json_escape(finish_reason) << "}]"
-                    << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks)
-                    << "}";
-                send_sse_data(fd, oss.str());
-                send_sse_data(fd, "[DONE]");
-            }
+        if (release_fd) release_fd(fd);
+        if (ctx.sse_worker->adopt(conn)) {
+            fd_transferred = true;
+        } else {
+            if (conn && conn->handle) conn->handle->cancel();
+            fd_transferred = false;
         }
         return;
     }
+
+    /* Explicit non-chat decoding mode: split_think=false so <think> tags & text are NEVER dropped! */
+    StreamTextDecoder decoder(ctx.tokenizer, false, stop_seqs, false, false);
 
     std::string full_text = echo ? prompt_str : "";
     uint32_t prompt_toks = init_prompt_toks;
@@ -2020,7 +2381,8 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
     send_json_response(fd, 200, "OK", oss.str());
 }
 
-static void handle_client(int client_fd, const ServerContext* ctx) {
+static bool handle_client(int client_fd, const ServerContext* ctx, const ReleaseFdFn& release_fd) {
+    bool fd_transferred = false;
     int one = 1;
     setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     struct timeval tv{};
@@ -2033,14 +2395,14 @@ static void handle_client(int client_fd, const ServerContext* ctx) {
     HttpReadStatus st = read_http_request(client_fd, req);
     if (st == HttpReadStatus::BAD_REQUEST) {
         send_error(client_fd, 400, "Bad Request", "Malformed HTTP request");
-        return;
+        return false;
     }
     if (st == HttpReadStatus::PAYLOAD_TOO_LARGE) {
         send_error(client_fd, 413, "Payload Too Large", "Request body exceeds 32 MB limit");
-        return;
+        return false;
     }
     if (st != HttpReadStatus::OK) {
-        return;
+        return false;
     }
 
     if (req.method == "OPTIONS") {
@@ -2055,12 +2417,13 @@ static void handle_client(int client_fd, const ServerContext* ctx) {
     } else if (req.method == "GET" && req.path == "/v1/models") {
         handle_models(client_fd, *ctx);
     } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
-        handle_chat_completions(client_fd, req, *ctx);
+        handle_chat_completions(client_fd, req, *ctx, release_fd, fd_transferred);
     } else if (req.method == "POST" && req.path == "/v1/completions") {
-        handle_completions(client_fd, req, *ctx);
+        handle_completions(client_fd, req, *ctx, release_fd, fd_transferred);
     } else {
         send_error(client_fd, 404, "Not Found", "Unknown endpoint: " + req.method + " " + req.path);
     }
+    return fd_transferred;
 }
 
 /* Bounded fixed-size HTTP worker pool with atomic queue->active tracking & clean joinable shutdown */
@@ -2134,13 +2497,19 @@ private:
                 /* Atomic transition queue_ -> active_fds_ under single mu_ (zero shutdown sweep gap!) */
                 active_fds_.insert(fd);
             }
-            handle_client(fd, ctx_);
-            {
-                /* Erase BEFORE close(fd) so an old worker can never erase a newly reused FD! */
+            auto release_fd = [this](int rfd) {
                 std::lock_guard<std::mutex> lk(mu_);
-                active_fds_.erase(fd);
+                active_fds_.erase(rfd);
+            };
+            const bool transferred = handle_client(fd, ctx_, release_fd);
+            if (!transferred) {
+                {
+                    /* Erase BEFORE close(fd) so an old worker can never erase a newly reused FD! */
+                    std::lock_guard<std::mutex> lk(mu_);
+                    active_fds_.erase(fd);
+                }
+                close(fd);
             }
-            close(fd);
         }
     }
 
@@ -2399,12 +2768,14 @@ int main(int argc, char** argv) {
     scheduler.start();
 
     ToolReplayCache tool_cache(4096u);
+    AsyncSseWorker  sse_worker;
 
     ServerContext ctx{};
     ctx.engine     = eng;
     ctx.scheduler  = &scheduler;
     ctx.tokenizer  = &tokenizer;
     ctx.tool_cache = &tool_cache;
+    ctx.sse_worker = &sse_worker;
     ctx.jinja_tpl  = use_jinja ? &jinja_tpl : nullptr;
     ctx.use_jinja  = use_jinja;
     ctx.model_name = model_name;
@@ -2413,7 +2784,9 @@ int main(int argc, char** argv) {
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         perror("socket");
+        sse_worker.begin_shutdown();
         scheduler.stop();
+        sse_worker.join();
         qwen4_engine_free(eng);
         return 1;
     }
@@ -2426,29 +2799,39 @@ int main(int argc, char** argv) {
     if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) <= 0) {
         fprintf(stderr, "[sparkles_server] Invalid bind host: %s\n", host.c_str());
         close(listen_fd);
+        sse_worker.begin_shutdown();
         scheduler.stop();
+        sse_worker.join();
         qwen4_engine_free(eng);
         return 1;
     }
     if (bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
         perror("bind");
         close(listen_fd);
+        sse_worker.begin_shutdown();
         scheduler.stop();
+        sse_worker.join();
         qwen4_engine_free(eng);
         return 1;
     }
     if (listen(listen_fd, 128) < 0) {
         perror("listen");
         close(listen_fd);
+        sse_worker.begin_shutdown();
         scheduler.stop();
+        sse_worker.join();
         qwen4_engine_free(eng);
         return 1;
+    }
+    {
+        int lflags = fcntl(listen_fd, F_GETFL, 0);
+        if (lflags >= 0) fcntl(listen_fd, F_SETFL, lflags | O_NONBLOCK);
     }
 
     const uint32_t num_workers = std::max(16u, std::min(64u, opts.max_batch * 4u));
     HttpWorkerPool pool(num_workers, 128u, &ctx);
 
-    fprintf(stderr, "[sparkles_server] Listening on http://%s:%d (workers=%u, mixed_quantum=%u, solo_chunk=%u, prefix_ckpts=%u)\n",
+    fprintf(stderr, "[sparkles_server] Listening on http://%s:%d (workers=%u, async_sse=1, mixed_quantum=%u, solo_chunk=%u, prefix_ckpts=%u)\n",
             host.c_str(), port, num_workers, scfg.mixed_prefill_quantum, scfg.solo_prefill_quantum, scfg.max_prefix_checkpoints);
     fflush(stderr);
 
@@ -2459,27 +2842,34 @@ int main(int argc, char** argv) {
         int pr = poll(&pfd, 1, 100);
         if (pr <= 0) continue;
 
-        sockaddr_in cli_addr{};
-        socklen_t cli_len = sizeof(cli_addr);
-        int cli_fd = accept(listen_fd, (sockaddr*)&cli_addr, &cli_len);
-        if (cli_fd < 0) continue;
-
-        if (!pool.enqueue(cli_fd)) {
-            send_error(cli_fd, 503, "Service Unavailable", "Server connection queue is full", "server_error");
-            close(cli_fd);
+        while (!g_shutdown.load(std::memory_order_acquire)) {
+            sockaddr_in cli_addr{};
+            socklen_t cli_len = sizeof(cli_addr);
+            int cli_fd = accept(listen_fd, (sockaddr*)&cli_addr, &cli_len);
+            if (cli_fd < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (!pool.enqueue(cli_fd)) {
+                send_error(cli_fd, 503, "Service Unavailable", "Server connection queue is full", "server_error");
+                close(cli_fd);
+            }
         }
     }
 
     /* Ordered, leak-free teardown:
      * 1. Stop accepting new TCP connections
-     * 2. Close scheduler admission & unblock all RequestHandles
-     * 3. Unblock all active client sockets & join ALL worker threads unconditionally
-     * 4. Only after every worker thread has exited, free GPU engine! */
+     * 2. Unblock HTTP workers & AsyncSseWorker and stop scheduler
+     * 3. Join ALL HTTP worker threads and AsyncSseWorker unconditionally
+     * 4. Only after every thread has exited, free GPU engine! */
     fprintf(stderr, "\n[sparkles_server] Shutting down cleanly...\n");
     close(listen_fd);
     pool.begin_shutdown();
+    sse_worker.begin_shutdown();
     scheduler.stop();
     pool.join_all();
+    sse_worker.join();
     qwen4_engine_free(eng);
     fprintf(stderr, "[sparkles_server] Stopped.\n");
     return 0;
