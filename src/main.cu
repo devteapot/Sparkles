@@ -327,12 +327,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (batch_size > 1u && (opts.mtp_depth > 0u || !opts.dflash2_dir.empty() || opts.suffix_spec)) {
+    if (batch_size > 1u && (!opts.dflash2_dir.empty() || opts.suffix_spec)) {
         fprintf(stderr,
-                "Warning: speculative decoding (--mtp / --dflash2 / --suffix-spec) is not supported in "
-                "batched mode (--batch %u > 1); skipping DFlash2 load and disabling MTP/SuffixIndex.\n",
+                "Warning: --dflash2 / --suffix-spec are not supported in batched mode (--batch %u > 1); "
+                "skipping DFlash2 load and disabling SuffixIndex.\n",
                 batch_size);
-        opts.mtp_depth = 0u;
         opts.dflash2_dir.clear();
         opts.dflash2_fp8 = false;
         opts.dflash2_nvfp4 = false;
@@ -340,6 +339,21 @@ int main(int argc, char** argv) {
         opts.dflash2_adaptive = false;
         opts.dflash2_mtp_fallback = 0;
         opts.suffix_spec = false;
+    }
+    if (batch_size > 1u && opts.mtp_depth > 0u) {
+        if (batch_size > 8u) {
+            fprintf(stderr,
+                    "Warning: batched MTP speculative decoding is supported for --batch 2..8 "
+                    "(got --batch %u); disabling --mtp.\n",
+                    batch_size);
+            opts.mtp_depth = 0u;
+        } else if (opts.mtp_depth > 1u) {
+            fprintf(stderr,
+                    "Warning: batched MTP speculative decoding supports --mtp 1 (got --mtp %u); "
+                    "clamping to --mtp 1.\n",
+                    opts.mtp_depth);
+            opts.mtp_depth = 1u;
+        }
     }
 
     double load_s = 0.0;
