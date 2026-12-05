@@ -967,63 +967,26 @@ static __global__ void __launch_bounds__(256) qsa_idx_coarse_score_select_kernel
         rem    -= s_win_excl;
     }
 
-    /* 3. Single ascending compaction pass writing exact QSA_COARSE_K super-block IDs! */
+    /* 3. Zero-barrier warp-batched compaction writing exact QSA_COARSE_K super-block IDs! */
     if (tid == 0u) { s_out_cnt = 0u; s_eq_used = 0u; }
     __syncthreads();
     for (uint32_t base = 0u; base < n_super; base += NT) {
         const uint32_t g = base + tid;
         const uint32_t key = (g < n_super) ? qsa_score_to_key(coarse_scores[g]) : 0u;
-        const bool is_gt = (g < n_super) && (key > thresh);
-        const bool is_eq = (g < n_super) && (key == thresh);
-
-        bool keep = is_gt;
-        if (s_eq_used < rem) {
-            const uint32_t eq_m = __ballot_sync(0xffffffffu, is_eq);
-            const uint32_t eq_r = (uint32_t)__popc(eq_m & ((1u << lane) - 1u));
-            if (lane == 0u) s_warp[warp] = (uint32_t)__popc(eq_m);
-            __syncthreads();
-            if (warp == 0u) {
-                uint32_t v = (lane < 8u) ? s_warp[lane] : 0u;
-                #pragma unroll
-                for (int off = 1; off < 8; off <<= 1) {
-                    const uint32_t nv = __shfl_up_sync(0xffffffffu, v, off);
-                    if (lane >= (uint32_t)off) v += nv;
-                }
-                if (lane < 8u) s_warp[lane] = v;
-            }
-            __syncthreads();
-            const uint32_t w_eq_off = (warp > 0u) ? s_warp[warp - 1u] : 0u;
-            const uint32_t tot_eq   = s_warp[7];
-            const uint32_t eq_pos   = s_eq_used + w_eq_off + eq_r;
-            if (is_eq && eq_pos < rem) keep = true;
-            __syncthreads();
-            if (tid == 0u) s_eq_used += tot_eq;
-            __syncthreads();
+        bool keep = (g < n_super) && (key > thresh);
+        if (!keep && g < n_super && key == thresh) {
+            if (atomicAdd(&s_eq_used, 1u) < rem) keep = true;
         }
-
         const uint32_t kp_m = __ballot_sync(0xffffffffu, keep);
-        const uint32_t kp_r = (uint32_t)__popc(kp_m & ((1u << lane) - 1u));
-        if (lane == 0u) s_warp[warp] = (uint32_t)__popc(kp_m);
-        __syncthreads();
-        if (warp == 0u) {
-            uint32_t v = (lane < 8u) ? s_warp[lane] : 0u;
-            #pragma unroll
-            for (int off = 1; off < 8; off <<= 1) {
-                const uint32_t nv = __shfl_up_sync(0xffffffffu, v, off);
-                if (lane >= (uint32_t)off) v += nv;
+        if (kp_m != 0u) {
+            const uint32_t kp_r = (uint32_t)__popc(kp_m & ((1u << lane) - 1u));
+            uint32_t base_p = 0u;
+            if (lane == 0u) base_p = atomicAdd(&s_out_cnt, (uint32_t)__popc(kp_m));
+            base_p = __shfl_sync(0xffffffffu, base_p, 0);
+            if (keep && (base_p + kp_r) < QSA_COARSE_K) {
+                coarse_sel[base_p + kp_r] = (int32_t)g;
             }
-            if (lane < 8u) s_warp[lane] = v;
         }
-        __syncthreads();
-        const uint32_t w_out_off = (warp > 0u) ? s_warp[warp - 1u] : 0u;
-        const uint32_t tot_out   = s_warp[7];
-        const uint32_t out_pos   = s_out_cnt + w_out_off + kp_r;
-        if (keep && out_pos < QSA_COARSE_K) {
-            coarse_sel[out_pos] = (int32_t)g;
-        }
-        __syncthreads();
-        if (tid == 0u) s_out_cnt += tot_out;
-        __syncthreads();
     }
 }
 
@@ -2787,60 +2750,36 @@ static __global__ void __launch_bounds__(128, 3) qsa_idx_score_select_tiled_fp8_
                 rem    -= s_c_wexcl;
             }
 
-            if (tid == 0u) { s_c_out_cnt = 0u; s_c_eq_used = 0u; }
+            /* Pin sink (0..31) at front and recent (n_super-32..n_super-1) at back for tile_at() fast pruning! */
+            if (tid < QSA_COARSE_SINK) {
+                cta_csel[tid] = (int32_t)tid;
+            } else if (tid < QSA_COARSE_SINK + QSA_COARSE_RECENT) {
+                const uint32_t ridx = tid - QSA_COARSE_SINK;
+                cta_csel[QSA_COARSE_K - QSA_COARSE_RECENT + ridx] = (int32_t)(recent_start + ridx);
+            }
+            if (tid == 0u) { s_c_out_cnt = QSA_COARSE_SINK; s_c_eq_used = 0u; }
             __syncthreads();
-            for (uint32_t base = 0u; base < n_super; base += 128u) {
+            const uint32_t mid_end = recent_start;
+            const uint32_t mid_cap = QSA_COARSE_K - QSA_COARSE_RECENT;
+            for (uint32_t base = QSA_COARSE_SINK; base < mid_end; base += 128u) {
                 const uint32_t g = base + tid;
-                const uint32_t key = (g < n_super) ? qsa_score_to_key(cta_cscores[g]) : 0u;
-                const bool is_gt = (g < n_super) && (key > thresh);
-                const bool is_eq = (g < n_super) && (key == thresh);
-                bool keep = is_gt;
-                if (s_c_eq_used < rem) {
-                    const uint32_t eq_m = __ballot_sync(0xffffffffu, is_eq);
-                    const uint32_t eq_r = (uint32_t)__popc(eq_m & ((1u << lane) - 1u));
-                    if (lane == 0u) s_c_warp[warp] = (uint32_t)__popc(eq_m);
-                    __syncthreads();
-                    if (warp == 0u) {
-                        uint32_t v = (lane < 4u) ? s_c_warp[lane] : 0u;
-                        #pragma unroll
-                        for (int off = 1; off < 4; off <<= 1) {
-                            const uint32_t nv = __shfl_up_sync(0xffffffffu, v, off);
-                            if (lane >= (uint32_t)off) v += nv;
-                        }
-                        if (lane < 4u) s_c_warp[lane] = v;
-                    }
-                    __syncthreads();
-                    const uint32_t w_eq_off = (warp > 0u) ? s_c_warp[warp - 1u] : 0u;
-                    const uint32_t tot_eq   = s_c_warp[3];
-                    if (is_eq && (s_c_eq_used + w_eq_off + eq_r) < rem) keep = true;
-                    __syncthreads();
-                    if (tid == 0u) s_c_eq_used += tot_eq;
-                    __syncthreads();
+                const uint32_t key = (g < mid_end) ? qsa_score_to_key(cta_cscores[g]) : 0u;
+                bool keep = (g < mid_end) && (key > thresh);
+                if (!keep && g < mid_end && key == thresh) {
+                    if (atomicAdd(&s_c_eq_used, 1u) < rem) keep = true;
                 }
                 const uint32_t kp_m = __ballot_sync(0xffffffffu, keep);
-                const uint32_t kp_r = (uint32_t)__popc(kp_m & ((1u << lane) - 1u));
-                if (lane == 0u) s_c_warp[warp] = (uint32_t)__popc(kp_m);
-                __syncthreads();
-                if (warp == 0u) {
-                    uint32_t v = (lane < 4u) ? s_c_warp[lane] : 0u;
-                    #pragma unroll
-                    for (int off = 1; off < 4; off <<= 1) {
-                        const uint32_t nv = __shfl_up_sync(0xffffffffu, v, off);
-                        if (lane >= (uint32_t)off) v += nv;
+                if (kp_m != 0u) {
+                    const uint32_t kp_r = (uint32_t)__popc(kp_m & ((1u << lane) - 1u));
+                    uint32_t base_p = 0u;
+                    if (lane == 0u) base_p = atomicAdd(&s_c_out_cnt, (uint32_t)__popc(kp_m));
+                    base_p = __shfl_sync(0xffffffffu, base_p, 0);
+                    if (keep && (base_p + kp_r) < mid_cap) {
+                        cta_csel[base_p + kp_r] = (int32_t)g;
                     }
-                    if (lane < 4u) s_c_warp[lane] = v;
                 }
-                __syncthreads();
-                const uint32_t w_out_off = (warp > 0u) ? s_c_warp[warp - 1u] : 0u;
-                const uint32_t tot_out   = s_c_warp[3];
-                const uint32_t out_pos   = s_c_out_cnt + w_out_off + kp_r;
-                if (keep && out_pos < QSA_COARSE_K) {
-                    cta_csel[out_pos] = (int32_t)g;
-                }
-                __syncthreads();
-                if (tid == 0u) s_c_out_cnt += tot_out;
-                __syncthreads();
             }
+            __syncthreads();
         }
 
         /* 2. Double-buffered K-tile sweep with sink + recency-first tile order */
