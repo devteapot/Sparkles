@@ -30,17 +30,37 @@ def record_exchange(ev: dict, label: str, request, response) -> None:
     })
 
 
+def _safe_decode_json_body(raw_bytes: bytes) -> tuple[bool, bool, object]:
+    """Safely decode raw HTTP body without ever raising on invalid UTF-8 or invalid JSON."""
+    try:
+        text = raw_bytes.decode("utf-8")
+        utf8_ok = True
+    except UnicodeDecodeError as exc:
+        return False, False, {
+            "utf8_error": str(exc),
+            "raw_lossy": raw_bytes.decode("utf-8", errors="replace"),
+            "raw_hex_preview": raw_bytes[:256].hex(),
+        }
+    try:
+        return True, True, json.loads(text)
+    except Exception as exc:
+        return True, False, {"json_error": str(exc), "raw": text}
+
+
 def http_get_json(url: str, timeout: float = 10.0):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            raw = resp.read()
+            utf8_ok, json_ok, parsed = _safe_decode_json_body(raw)
+            if not (utf8_ok and json_ok):
+                return resp.status, {"malformed_response": True, "detail": parsed}
+            return resp.status, parsed
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(body)
-        except Exception:
-            parsed = {"raw": body}
+        raw = e.read()
+        _, _, parsed = _safe_decode_json_body(raw)
         return e.code, parsed
+    except Exception as exc:
+        return 0, {"transport_error": str(exc)}
 
 
 def http_post_json(url: str, payload, timeout: float = 120.0):
@@ -51,27 +71,37 @@ def http_post_json(url: str, payload, timeout: float = 120.0):
     t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8")
-            return resp.status, json.loads(body), time.monotonic() - t0
+            body_bytes = resp.read()
+            utf8_ok, json_ok, parsed = _safe_decode_json_body(body_bytes)
+            if not (utf8_ok and json_ok):
+                return resp.status, {"malformed_response": True, "detail": parsed}, time.monotonic() - t0
+            return resp.status, parsed, time.monotonic() - t0
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(body)
-        except Exception:
-            parsed = {"raw": body}
+        body_bytes = e.read()
+        _, _, parsed = _safe_decode_json_body(body_bytes)
         return e.code, parsed, time.monotonic() - t0
+    except Exception as exc:
+        return 0, {"transport_error": str(exc)}, time.monotonic() - t0
+
+
+def _has_nonempty_delta_fields(delta: dict) -> bool:
+    for v in delta.values():
+        if v not in (None, "", [], {}):
+            return True
+    return False
 
 
 def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> dict:
-    """Strictly parse an entire SSE stream through EOF, validating blank-line framing
-    and full event ordering (including rejecting frames after [DONE], reasoning after
-    content, and deltas after finish_reason)."""
+    """Strictly parse an entire SSE stream through EOF without raising on malformed
+    UTF-8, malformed JSON, or malformed choice schemas (recording raw bytes/frames so
+    callers always persist lossless diagnostic evidence before asserting)."""
     ttft = None
     first_token_t = None
     reasoning = []
     content = []
     text_chunks = []
     raw_frames = []
+    raw_bytes_buf = bytearray()
     framing_errors = []
     order_violations = []
     usage = None
@@ -80,6 +110,7 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
     done_count = 0
     frames_after_done = 0
     bad_framing_count = 0
+    utf8_error_count = 0
     role_indices = []
     reasoning_indices = []
     content_indices = []
@@ -138,61 +169,98 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
             usage_indices.append(idx)
 
         choices = obj.get("choices", [])
-        if choices:
-            c0 = choices[0]
-            delta = c0.get("delta", {}) if isinstance(c0.get("delta"), dict) else {}
+        if choices is None:
+            choices = []
+        if not isinstance(choices, list):
+            bad_framing_count += 1
+            framing_errors.append(f"non-list choices at frame {idx}: {type(choices).__name__}")
+            return
 
-            if "role" in delta:
-                if delta.get("role") != "assistant" or idx != 0 or role_indices:
-                    order_violations.append(f"unexpected role delta at frame {idx}: {delta!r}")
-                if finish_indices:
-                    order_violations.append(f"role delta after finish_reason at frame {idx}")
-                role_indices.append(idx)
+        for ci, ch in enumerate(choices):
+            if not isinstance(ch, dict):
+                bad_framing_count += 1
+                framing_errors.append(f"non-object choice[{ci}] at frame {idx}: {ch!r}")
+                continue
 
-            rc = delta.get("reasoning_content")
-            if rc:
-                now = time.monotonic()
-                if ttft is None:
-                    ttft = now - t0
-                    first_token_t = now
-                if content_indices:
-                    order_violations.append(f"reasoning_content after content at frame {idx}")
-                if finish_indices:
-                    order_violations.append(f"reasoning_content after finish_reason at frame {idx}")
-                reasoning_indices.append(idx)
-                reasoning.append(rc)
+            raw_delta = ch.get("delta")
+            if raw_delta is not None and not isinstance(raw_delta, dict):
+                bad_framing_count += 1
+                framing_errors.append(f"non-object delta in choice[{ci}] at frame {idx}: {raw_delta!r}")
+                delta = {}
+            else:
+                delta = raw_delta or {}
 
-            ct = delta.get("content")
-            if ct:
-                now = time.monotonic()
-                if ttft is None:
-                    ttft = now - t0
-                    first_token_t = now
-                if finish_indices:
-                    order_violations.append(f"content after finish_reason at frame {idx}")
-                content_indices.append(idx)
-                content.append(ct)
+            # Reject ANY non-empty delta field (content, reasoning_content, refusal, tool_calls,
+            # role, etc.) or text field appearing after finish_reason across ALL choices!
+            if finish_indices:
+                if _has_nonempty_delta_fields(delta):
+                    order_violations.append(
+                        f"non-empty delta after finish_reason in choice[{ci}] at frame {idx}: {delta!r}"
+                    )
+                tx_late = ch.get("text")
+                if tx_late not in (None, ""):
+                    order_violations.append(
+                        f"text after finish_reason in choice[{ci}] at frame {idx}: {tx_late!r}"
+                    )
 
-            tx = c0.get("text")
-            if tx:
-                now = time.monotonic()
-                if ttft is None:
-                    ttft = now - t0
-                    first_token_t = now
-                if finish_indices:
-                    order_violations.append(f"text after finish_reason at frame {idx}")
-                content_indices.append(idx)
-                text_chunks.append(tx)
+            if ci == 0:
+                if "role" in delta:
+                    if delta.get("role") != "assistant" or idx != 0 or role_indices:
+                        order_violations.append(f"unexpected role delta at frame {idx}: {delta!r}")
+                    role_indices.append(idx)
 
-            if c0.get("finish_reason") is not None:
+                rc = delta.get("reasoning_content")
+                if rc:
+                    now = time.monotonic()
+                    if ttft is None:
+                        ttft = now - t0
+                        first_token_t = now
+                    if content_indices:
+                        order_violations.append(f"reasoning_content after content at frame {idx}")
+                    reasoning_indices.append(idx)
+                    reasoning.append(rc)
+
+                ct = delta.get("content")
+                if ct:
+                    now = time.monotonic()
+                    if ttft is None:
+                        ttft = now - t0
+                        first_token_t = now
+                    content_indices.append(idx)
+                    content.append(ct)
+
+                tx = ch.get("text")
+                if tx:
+                    now = time.monotonic()
+                    if ttft is None:
+                        ttft = now - t0
+                        first_token_t = now
+                    content_indices.append(idx)
+                    text_chunks.append(tx)
+
+            if ch.get("finish_reason") is not None:
                 if finish_indices:
-                    order_violations.append(f"duplicate finish_reason at frame {idx}")
-                finish_reason = c0["finish_reason"]
+                    order_violations.append(f"duplicate finish_reason in choice[{ci}] at frame {idx}")
+                if ci == 0:
+                    finish_reason = ch["finish_reason"]
                 finish_indices.append(idx)
 
+    line_no = 0
     for raw_line in lines_iter:
-        # Strict UTF-8 decode (raises UnicodeDecodeError on invalid UTF-8!)
-        line = raw_line.decode("utf-8") if isinstance(raw_line, (bytes, bytearray)) else raw_line
+        line_no += 1
+        if isinstance(raw_line, (bytes, bytearray)):
+            raw_bytes_buf.extend(raw_line)
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                utf8_error_count += 1
+                bad_framing_count += 1
+                framing_errors.append(f"invalid UTF-8 at line {line_no}: {exc}")
+                line = raw_line.decode("utf-8", errors="replace")
+        else:
+            raw_bytes_buf.extend(raw_line.encode("utf-8", errors="replace"))
+            line = raw_line
+
         if line.endswith("\r\n"):
             line = line[:-2]
         elif line.endswith("\n"):
@@ -221,6 +289,7 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
         "done_count": done_count,
         "frames_after_done": frames_after_done,
         "bad_framing_count": bad_framing_count,
+        "utf8_error_count": utf8_error_count,
         "framing_errors": framing_errors,
         "order_violations": order_violations,
         "role_indices": role_indices,
@@ -237,6 +306,8 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
         "done_idx": done_idx,
         "frame_count": len(raw_frames),
         "raw_frames": raw_frames,
+        "raw_bytes_len": len(raw_bytes_buf),
+        "raw_bytes_hex_preview": raw_bytes_buf[:256].hex() if utf8_error_count > 0 else "",
         "sse_error": sse_error,
         "ttft_ms": (ttft if ttft is not None else elapsed) * 1e3,
         "elapsed_s": elapsed,
@@ -252,8 +323,9 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
 
 
 def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
-    """POST JSON to an SSE endpoint, reading to EOF and returning a structured dict
-    even on HTTP errors so callers can record diagnostic evidence before asserting."""
+    """POST JSON to an SSE endpoint, reading to EOF and always returning a structured dict
+    (even on HTTP errors or transport exceptions) so callers record full diagnostic evidence
+    before asserting."""
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url, data=data, headers={"Content-Type": "application/json"}, method="POST"
@@ -273,6 +345,7 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
             "done_count": 0,
             "frames_after_done": 0,
             "bad_framing_count": 1,
+            "utf8_error_count": 0,
             "framing_errors": [f"HTTP {e.code}"],
             "order_violations": [f"HTTP {e.code}"],
             "role_indices": [],
@@ -289,7 +362,50 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
             "done_idx": None,
             "frame_count": 0,
             "raw_frames": [],
+            "raw_bytes_len": len(body.encode("utf-8")),
+            "raw_bytes_hex_preview": "",
             "sse_error": {"http_status": e.code, "body": body},
+            "ttft_ms": (end_t - t0) * 1e3,
+            "elapsed_s": end_t - t0,
+            "start_t": t0,
+            "first_token_t": None,
+            "end_t": end_t,
+            "reasoning": "",
+            "content": "",
+            "text": "",
+            "usage": None,
+            "finish_reason": None,
+        }
+    except Exception as exc:
+        end_t = time.monotonic()
+        return {
+            "status": 0,
+            "content_type": "",
+            "http_error_body": str(exc),
+            "saw_done": False,
+            "done_count": 0,
+            "frames_after_done": 0,
+            "bad_framing_count": 1,
+            "utf8_error_count": 0,
+            "framing_errors": [f"transport error: {exc}"],
+            "order_violations": [f"transport error: {exc}"],
+            "role_indices": [],
+            "reasoning_indices": [],
+            "content_indices": [],
+            "finish_indices": [],
+            "usage_indices": [],
+            "first_role_idx": None,
+            "first_reasoning_idx": None,
+            "last_reasoning_idx": None,
+            "first_content_idx": None,
+            "last_content_idx": None,
+            "finish_idx": None,
+            "done_idx": None,
+            "frame_count": 0,
+            "raw_frames": [],
+            "raw_bytes_len": 0,
+            "raw_bytes_hex_preview": "",
+            "sse_error": {"transport_error": str(exc)},
             "ttft_ms": (end_t - t0) * 1e3,
             "elapsed_s": end_t - t0,
             "start_t": t0,
@@ -742,11 +858,13 @@ def drive_concurrency_batching(base: str, ev: dict) -> None:
         assert len(r["content"].strip()) > 0, f"c4 client {i} returned empty content"
 
     # Intentional mid-stream client disconnect cancellation check:
-    # MUST observe HTTP 200 text/event-stream + >=2 SSE frames (admitted active stream) before disconnect!
+    # MUST observe HTTP 200 text/event-stream + >=2 SSE frames (including real token delta),
+    # NO finish_reason and NO [DONE] before close, AND /health active_slots >= 1 immediately
+    # before closing socket (proving real mid-stream cancellation, not natural completion!).
     disc_req = {
         "model": "Qwen4-35B-A3B",
-        "messages": [{"role": "user", "content": "Write a 500-word essay on compiler design."}],
-        "max_tokens": 256,
+        "messages": [{"role": "user", "content": "Write a detailed 800-word essay on compiler optimization passes."}],
+        "max_tokens": 512,
         "temperature": 0.0,
         "enable_thinking": False,
         "stream": True,
@@ -761,18 +879,29 @@ def drive_concurrency_batching(base: str, ev: dict) -> None:
         f"Disconnect probe did not receive >=2 SSE frames before disconnect: {disc_res['received_sse_frames']!r}"
     )
     assert not any(f == "data: [DONE]" for f in disc_res["received_sse_frames"]), (
-        f"Disconnect probe finished before mid-stream close: {disc_res['received_sse_frames']!r}"
+        f"Disconnect probe received [DONE] before mid-stream close: {disc_res['received_sse_frames']!r}"
     )
-    # Confirm at least one received frame carries an actual generated token delta (proving active decode)
+    # Confirm at least one received frame carries an actual generated token delta AND no frame had finish_reason
     has_token_delta = False
+    saw_finish_before_close = False
     for frame in disc_res["received_sse_frames"]:
         if frame.startswith("data: ") and frame != "data: [DONE]":
             obj = json.loads(frame[6:])
-            delta = (obj.get("choices") or [{}])[0].get("delta", {})
-            if delta.get("content") or delta.get("reasoning_content"):
-                has_token_delta = True
-                break
+            for ch in (obj.get("choices") or []):
+                if isinstance(ch, dict):
+                    if ch.get("finish_reason") is not None:
+                        saw_finish_before_close = True
+                    delta = ch.get("delta") or {}
+                    if isinstance(delta, dict) and (delta.get("content") or delta.get("reasoning_content")):
+                        has_token_delta = True
+    assert not saw_finish_before_close, (
+        f"Disconnect probe already finished (finish_reason present) before socket close: {disc_res['received_sse_frames']!r}"
+    )
     assert has_token_delta, f"Disconnect probe received no token delta before close: {disc_res['received_sse_frames']!r}"
+    h_during = disc_res.get("health_during_stream")
+    assert isinstance(h_during, dict) and h_during.get("active_slots", 0) >= 1, (
+        f"Expected active_slots >= 1 immediately before socket close (proving active decode to cancel), got {h_during}"
+    )
 
     drained = False
     h_after = {}

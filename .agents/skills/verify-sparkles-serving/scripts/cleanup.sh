@@ -2,7 +2,9 @@
 set -euo pipefail
 
 # Verified pidfd-scoped teardown of a sparkles_server verification instance.
-# Opens a kernel pidfd before verifying /proc/<pid>/stat starttime + cmdline + port,
+# Opens a kernel pidfd first, then verifies /proc/<pid>/stat non-zombie state +
+# exact starttime + exact executable + exact NUL-delimited argv (--port <port>)
+# while holding the pidfd open, confirms pidfd still references the live process,
 # signals exclusively via signal.pidfd_send_signal (immune to PID-reuse races),
 # captures the real server exit code, verifies evidence preservation, and exits
 # non-zero whenever shutdown is not clean (clean_sigterm != true) or evidence is lost.
@@ -41,10 +43,48 @@ def read_text(path: str) -> str:
         return ""
 
 
-def open_verified_pidfd(pid: int, want_start: str, must_contain: list[str]) -> int | None:
-    """Open pidfd first, then verify /proc/<pid>/stat starttime, non-zombie state,
-    and cmdline while holding pidfd open, then confirm pidfd still references this
-    live kernel struct pid (zero PID-reuse TOCTOU window)."""
+def parse_proc_argv(raw: bytes) -> list[str]:
+    if not raw:
+        return []
+    parts = raw.split(b"\x00")
+    while parts and parts[-1] == b"":
+        parts.pop()
+    return [p.decode("utf-8", errors="surrogateescape") for p in parts]
+
+
+def match_server_identity(argv: list[str], exe_path: str | None, want_port: str) -> bool:
+    """Require exact executable name 'sparkles_server' and exact NUL-delimited
+    ('--port', want_port) argument pair (refusing missing port or prefix matches)."""
+    if not argv or not want_port or not want_port.isdigit():
+        return False
+    if os.path.basename(argv[0]) != "sparkles_server":
+        return False
+    if exe_path is not None and os.path.basename(exe_path) != "sparkles_server":
+        return False
+    for i in range(1, len(argv) - 1):
+        if argv[i] == "--port" and argv[i + 1] == want_port:
+            return True
+    return False
+
+
+def match_supervisor_identity(argv: list[str], exe_path: str | None, state_dir: str) -> bool:
+    """Require Python executable running supervisor.py for this exact state_dir."""
+    if len(argv) < 3:
+        return False
+    prog = os.path.basename(argv[0])
+    if not prog.startswith("python"):
+        return False
+    if exe_path is not None and not os.path.basename(exe_path).startswith("python"):
+        return False
+    if os.path.basename(argv[1]) != "supervisor.py":
+        return False
+    return os.path.realpath(argv[2]) == os.path.realpath(state_dir)
+
+
+def open_verified_pidfd(pid: int, want_start: str, matcher) -> int | None:
+    """Open pidfd first, then verify /proc/<pid>/stat non-zombie state + exact starttime,
+    /proc/<pid>/exe, and exact NUL-delimited /proc/<pid>/cmdline while holding pidfd open,
+    then confirm pidfd still references this live kernel struct pid."""
     if pid <= 0 or not want_start:
         return None
     try:
@@ -61,11 +101,14 @@ def open_verified_pidfd(pid: int, want_start: str, must_contain: list[str]) -> i
             os.close(pfd)
             return None
         with open(f"/proc/{pid}/cmdline", "rb") as f:
-            cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", errors="replace")
-        for needle in must_contain:
-            if needle and needle not in cmdline:
-                os.close(pfd)
-                return None
+            argv = parse_proc_argv(f.read())
+        try:
+            exe_path = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            exe_path = None
+        if not matcher(argv, exe_path):
+            os.close(pfd)
+            return None
         # Confirm pfd still points to a live process (not reaped/reused during /proc read)
         signal.pidfd_send_signal(pfd, 0)
         return pfd
@@ -147,11 +190,11 @@ def main() -> int:
     supervisor_stopped = False
 
     srv_pid = int(pid_str) if pid_str.isdigit() else 0
-    must_contain = ["sparkles_server"]
-    if want_port:
-        must_contain.append(f"--port {want_port}")
-
-    pfd = open_verified_pidfd(srv_pid, want_start, must_contain)
+    pfd = open_verified_pidfd(
+        srv_pid,
+        want_start,
+        lambda argv, exe: match_server_identity(argv, exe, want_port),
+    )
     if pfd is not None:
         try:
             pid_verified = True
@@ -164,18 +207,22 @@ def main() -> int:
                 )
         finally:
             os.close(pfd)
-    elif sup_pid_str.isdigit():
-        # Server identity was never published (or already exited): if supervisor is still running
-        # without having published server.pid, stop supervisor via verified pidfd so it reaps any child.
+    elif sup_pid_str.isdigit() and not pid_str:
+        # Server identity was never published: stop verified supervisor via pidfd.
+        # Give supervisor 6s (> its 3s internal SIGKILL escalation) to reap any child cleanly;
+        # even if SIGKILL is needed, PR_SET_PDEATHSIG(SIGKILL) kills the child immediately in kernel.
         sup_pid = int(sup_pid_str)
-        if not pid_str:
-            sup_pfd = open_verified_pidfd(sup_pid, sup_start, ["supervisor.py"])
-            if sup_pfd is not None:
-                try:
-                    supervisor_stopped = True
-                    sent_sigkill = signal_and_wait_pidfd(sup_pfd, exit_file, term_timeout_s=5.0)
-                finally:
-                    os.close(sup_pfd)
+        sup_pfd = open_verified_pidfd(
+            sup_pid,
+            sup_start,
+            lambda argv, exe: match_supervisor_identity(argv, exe, state_dir),
+        )
+        if sup_pfd is not None:
+            try:
+                supervisor_stopped = True
+                sent_sigkill = signal_and_wait_pidfd(sup_pfd, exit_file, term_timeout_s=6.0)
+            finally:
+                os.close(sup_pfd)
 
     # Wait briefly for supervisor to flush server.exit after reaping child
     for _ in range(25):
@@ -201,7 +248,8 @@ def main() -> int:
             1 for entry in os.scandir(evidence_dir) if entry.is_file()
         )
 
-    shutil.rmtree(state_dir, ignore_errors=False) if os.path.exists(state_dir) else None
+    if os.path.exists(state_dir):
+        shutil.rmtree(state_dir, ignore_errors=False)
 
     preserved = True
     if evidence_dir:

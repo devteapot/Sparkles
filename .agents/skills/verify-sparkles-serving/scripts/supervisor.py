@@ -1,14 +1,31 @@
 #!/usr/bin/env python3
 """
 Lightweight supervisor helper invoked by launch.sh to spawn sparkles_server,
-retain direct child ownership (reaping/stopping on any startup failure or signal),
-record exact PID + /proc/<pid>/stat start time, and capture the real exit code.
+retain direct child ownership with kernel PR_SET_PDEATHSIG(SIGKILL) so the child
+can NEVER be orphaned even if supervisor stalls or receives SIGKILL, record exact
+PID + /proc/<pid>/stat start time, and capture the real exit code.
 """
+import ctypes
 import os
 import signal
 import subprocess
 import sys
 import time
+
+PR_SET_PDEATHSIG = 1
+
+
+def _make_pdeathsig_preexec(parent_pid: int):
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+    def _preexec():
+        if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+            os._exit(127)
+        # Close the fork-to-prctl race: if parent already died, exit immediately.
+        if os.getppid() != parent_pid:
+            os._exit(127)
+
+    return _preexec
 
 
 def read_proc_starttime(pid: int) -> str:
@@ -26,7 +43,7 @@ def atomic_write(path: str, content: str) -> None:
     os.replace(tmp, path)
 
 
-def stop_and_reap(proc: subprocess.Popen, timeout_s: float = 5.0) -> int:
+def stop_and_reap(proc: subprocess.Popen, timeout_s: float = 3.0) -> int:
     if proc.poll() is None:
         try:
             proc.terminate()
@@ -52,8 +69,8 @@ def main() -> int:
     log_file = sys.argv[2]
     cmd = sys.argv[3:]
 
-    # Put supervisor itself in its own session so launch.sh's terminal signals don't interfere,
-    # while keeping sparkles_server as a direct, non-detached child of supervisor.
+    # Put supervisor itself in its own session while keeping sparkles_server as a direct,
+    # non-detached child bound by PR_SET_PDEATHSIG(SIGKILL).
     try:
         os.setsid()
     except OSError:
@@ -64,6 +81,7 @@ def main() -> int:
     atomic_write(os.path.join(state_dir, "supervisor.pid"), f"{my_pid}\n")
 
     proc: subprocess.Popen | None = None
+    publishing = False
     stop_requested_at: float | None = None
 
     def _on_signal(_signum, _frame):
@@ -75,21 +93,33 @@ def main() -> int:
                 proc.terminate()
             except OSError:
                 pass
+        # If interrupted while publishing startup identity (e.g. stalled I/O before server.pid),
+        # unwind immediately into the BaseException cleanup handler so stop_and_reap runs SIGKILL escalation!
+        if publishing:
+            raise SystemExit(1)
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
     try:
         with open(log_file, "wb") as lf:
-            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
+            publishing = True
+            proc = subprocess.Popen(
+                cmd,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                preexec_fn=_make_pdeathsig_preexec(my_pid),
+            )
             try:
                 if stop_requested_at is not None:
                     raise SystemExit(1)
                 start_time = read_proc_starttime(proc.pid)
                 atomic_write(os.path.join(state_dir, "server.starttime"), start_time + "\n")
                 atomic_write(os.path.join(state_dir, "server.pid"), f"{proc.pid}\n")
+                publishing = False
             except BaseException:
-                rc = stop_and_reap(proc)
+                publishing = False
+                rc = stop_and_reap(proc, timeout_s=3.0)
                 try:
                     atomic_write(os.path.join(state_dir, "server.exit"), f"{rc}\n")
                 except OSError:
@@ -101,7 +131,7 @@ def main() -> int:
                     rc = proc.wait(timeout=0.2)
                     break
                 except subprocess.TimeoutExpired:
-                    if stop_requested_at is not None and (time.monotonic() - stop_requested_at) >= 5.0:
+                    if stop_requested_at is not None and (time.monotonic() - stop_requested_at) >= 3.0:
                         try:
                             proc.kill()
                         except OSError:
@@ -113,7 +143,7 @@ def main() -> int:
             return 0
     except BaseException:
         if proc is not None:
-            rc = stop_and_reap(proc)
+            rc = stop_and_reap(proc, timeout_s=3.0)
             try:
                 atomic_write(os.path.join(state_dir, "server.exit"), f"{rc}\n")
             except OSError:
