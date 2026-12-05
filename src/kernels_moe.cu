@@ -32,7 +32,8 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     const __nv_bfloat16* __restrict__ next_inj_w,
     uint32_t NS, uint32_t T, uint32_t Tp, float eps,
     const float* __restrict__ sh_w_scales = nullptr,
-    const float* __restrict__ sh_x_scales = nullptr)
+    const float* __restrict__ sh_x_scales = nullptr,
+    uint32_t part_t0 = 0u, uint32_t part_T_total = 0u)
 {
     const uint32_t t = blockIdx.x;
     if (t >= Tp) return;
@@ -51,11 +52,12 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     __shared__ float  s_inj[4][16];
 
     /* 1. All 512 threads cooperatively reduce MoE routed + shared outputs ONCE for token t.
-     * NS == 0 indicates part_f16 is already pre-reduced [T, 2048] int32 fixed-point via L2 atomicAdd! */
+     * NS == 0 indicates part_f16 is pre-reduced slice-major [E/128, T_total, 128] int32 fixed-point! */
     {
         float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
         if (NS == 0u) {
-            const int4 p4 = ((const int4*)part_f16)[(uint64_t)t * 512ull + tid];
+            const uint32_t pt_tot = (part_T_total > 0u) ? part_T_total : T;
+            const int4 p4 = ((const int4*)part_f16)[((uint64_t)(tid >> 5) * pt_tot + (part_t0 + t)) * 32ull + (tid & 31u)];
             m0 = (float)p4.x * MOE_ATOMIC_FIXED_INV_SCALE;
             m1 = (float)p4.y * MOE_ATOMIC_FIXED_INV_SCALE;
             m2 = (float)p4.z * MOE_ATOMIC_FIXED_INV_SCALE;
@@ -1808,7 +1810,7 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
     const uint32_t* __restrict__ exp_off,
     const float* __restrict__ router_w,
     const uint8_t* __restrict__ w_data, const uint8_t* __restrict__ w_bs, const float* __restrict__ w_sc,
-    uint32_t NS, uint32_t E, uint32_t FF, uint32_t FFp, uint32_t cap,
+    uint32_t T_total, uint32_t NS, uint32_t E, uint32_t FF, uint32_t FFp, uint32_t cap,
     uint64_t exp_data_stride, uint64_t exp_scale_stride)
 {
     uint32_t e = ATOMIC_REDUCE ? blockIdx.x : blockIdx.y;
@@ -1962,9 +1964,9 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
 
         const float w_gs = CONST_GSCALE ? (w_sc[e] * MOE_MID_NVFP4_GSCALE) : w_sc[e];
         if constexpr (ATOMIC_REDUCE) {
-            /* 100% deterministic L2-resident int32 fixed-point posted red.global.add.s32!
-             * 32-row SMEM staging keeps SMEM = 18.4 KiB <= 32 KiB for full 2 CTAs/SM occupancy! */
-            int32_t* out_i32 = (int32_t*)out_f16;
+            /* 100% deterministic L2-resident slice-major [E/128, T, 128] int32 posted red.global.add.s32!
+             * Contiguous slice layout uses 100% of L2 cache sets (eliminates 16-way 8KB-stride conflict thrash!). */
+            int32_t* slice_out = ((int32_t*)out_f16) + (uint64_t)blockIdx.y * T_total * 128ull;
             for (uint32_t hb = 0u; hb < batch; hb += 32u) {
                 const uint32_t h_cnt = min(32u, batch - hb);
                 const uint32_t ns0 = hb >> 3;
@@ -1991,7 +1993,7 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
                     if (l_loc < h_cnt && (row_base + c1) < E) {
                         const uint32_t pair = (uint32_t)s_pairs[hb + l_loc];
                         const uint32_t tok  = ns_is_8 ? (pair >> 3) : (pair / NS);
-                        red_global_add_s32(out_i32 + (uint64_t)tok * E + row_base + c1, smem.s_out_i32[l_loc][c1]);
+                        red_global_add_s32(slice_out + (uint64_t)tok * 128ull + c1, smem.s_out_i32[l_loc][c1]);
                     }
                 }
                 __syncthreads();
@@ -2341,7 +2343,8 @@ static __global__ void moe_reduce_hc_f16_kernel(
     const float* __restrict__ inj_logits,
     uint32_t NS, uint32_t E, uint32_t hc,
     const float* __restrict__ sh_w_scales = nullptr,
-    const float* __restrict__ sh_x_scales = nullptr)
+    const float* __restrict__ sh_x_scales = nullptr,
+    uint32_t part_t0 = 0u, uint32_t part_T_total = 0u)
 {
     const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t t  = blockIdx.y;
@@ -2349,7 +2352,8 @@ static __global__ void moe_reduce_hc_f16_kernel(
     if (d4 >= E4) return;
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     if (NS == 0u) {
-        const int4 p4 = ((const int4*)part_f16)[(uint64_t)t * E4 + d4];
+        const uint32_t pt_tot = (part_T_total > 0u) ? part_T_total : gridDim.y;
+        const int4 p4 = ((const int4*)part_f16)[((uint64_t)(d4 >> 5) * pt_tot + (part_t0 + t)) * 32ull + (d4 & 31u)];
         v0 = (float)p4.x * MOE_ATOMIC_FIXED_INV_SCALE;
         v1 = (float)p4.y * MOE_ATOMIC_FIXED_INV_SCALE;
         v2 = (float)p4.z * MOE_ATOMIC_FIXED_INV_SCALE;
@@ -4492,12 +4496,12 @@ bool launch_moe_prefill_nvfp4_tc(
         if (cudaMemsetAsync(part_f16, 0, (uint64_t)T * E * sizeof(int32_t), stream) != cudaSuccess) return false;
         moe_prefill_nvfp4_tc_down_kernel<false, true><<<dim3(NE, (E + 127u) / 128u), 256, 0, stream>>>(
             part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, d_exp_meta, mid_exp_off, d_router_w,
-            down_data, down_bs, down_sc, NS, E, FF, FFp, T_cap, d_eds, d_ess);
+            down_data, down_bs, down_sc, T, NS, E, FF, FFp, T_cap, d_eds, d_ess);
         *out_part_reduced = true;
     } else {
         moe_prefill_nvfp4_tc_down_kernel<false, false><<<dim3((E + 127u) / 128u, NE), 256, 0, stream>>>(
             part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, d_exp_meta, nullptr, nullptr,
-            down_data, down_bs, down_sc, NS, E, FF, FFp, T_cap, d_eds, d_ess);
+            down_data, down_bs, down_sc, T, NS, E, FF, FFp, T_cap, d_eds, d_ess);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -4596,7 +4600,7 @@ void launch_moe_reduce_hc_prefill(
     uint32_t NS, uint32_t E, uint32_t hc, uint32_t T, uint32_t Tp_hc, float eps,
     bool use_tc_f16, bool fuse_next_hc, cudaStream_t stream,
     int sh_mode, const float* sh_w_scales, const float* sh_x_scales,
-    bool r_is_bf16)
+    bool r_is_bf16, uint32_t part_t0, uint32_t part_T_total)
 {
     if (use_tc_f16) {
         if (fuse_next_hc) {
@@ -4604,7 +4608,7 @@ void launch_moe_reduce_hc_prefill(
             moe_reduce_hc_norm_quant_inject_prefill_kernel<true, SM, RB><<<Tp_hc, 512, 0, stream>>>( \
                 R_buf, d_xn, d_x_fp8, d_lt_x_scale, d_inj, \
                 (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, \
-                next_hc_norm, next_hc_inject_w, NS, T, Tp_hc, eps, sh_w_scales, sh_x_scales)
+                next_hc_norm, next_hc_inject_w, NS, T, Tp_hc, eps, sh_w_scales, sh_x_scales, part_t0, part_T_total)
             if (r_is_bf16) {
                 if (sh_mode == 1)      LAUNCH_MRH_F(1, true);
                 else if (sh_mode == 2) LAUNCH_MRH_F(2, true);
@@ -4620,7 +4624,7 @@ void launch_moe_reduce_hc_prefill(
 #define LAUNCH_MRH_S(SM, RB) \
             moe_reduce_hc_f16_kernel<SM, RB><<<dim3((E4 + 255u) / 256u, T), 256, 0, stream>>>( \
                 R_buf, (const __half*)d_part, d_weights, d_sh_out, d_sh_gate_logit, d_inj, \
-                NS, E, hc, sh_w_scales, sh_x_scales)
+                NS, E, hc, sh_w_scales, sh_x_scales, part_t0, part_T_total)
             if (r_is_bf16) {
                 if (sh_mode == 1)      LAUNCH_MRH_S(1, true);
                 else if (sh_mode == 2) LAUNCH_MRH_S(2, true);

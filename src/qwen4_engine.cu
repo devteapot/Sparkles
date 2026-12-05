@@ -2242,7 +2242,7 @@ static bool run_moe_block(
                 ? (void*)((__nv_bfloat16*)R_buf + (uint64_t)t0 * 8192ull)
                 : (void*)((float*)R_buf + (uint64_t)t0 * 8192ull);
             const float* part_off = part_reduced
-                ? ((const float*)eng->d_part + (uint64_t)t0 * 2048ull)
+                ? (const float*)eng->d_part
                 : (const float*)((const __half*)eng->d_part + (uint64_t)t0 * NS * 2048ull);
             const void* sh_off = (sh_mode == 1)
                 ? (const void*)((const __nv_bfloat16*)sh_out_ptr + (uint64_t)t0 * 2048ull)
@@ -2254,7 +2254,7 @@ static bool run_moe_block(
                 part_off, eng->d_weights + (uint64_t)t0 * NS, sh_off, eng->d_sh_gate_logit + t0,
                 next_attn_hc->hc_norm, (const __nv_bfloat16*)next_attn_hc->inject.data,
                 part_reduced ? 0u : NS, E, hc, st_T, st_Tp, eng->cfg.rms_norm_eps, true, true, eng->stream,
-                sh_mode, sh_w_scales, sh_xsc_off, r_is_bf16);
+                sh_mode, sh_w_scales, sh_xsc_off, r_is_bf16, part_reduced ? t0 : 0u, part_reduced ? T : 0u);
             CUDA_CHECK(cudaGetLastError());
 
             bool down_bf16 = false;
