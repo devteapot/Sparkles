@@ -1,0 +1,199 @@
+# Sprint 11 Track B audit: `compute-sanitizer` v1.0 hazard certification and CompileIQ PTXAS `.acf` Booster Pack evaluation
+
+## Environment and provenance
+
+- Date: 2026-12-05
+- Base commit: `0cc8e37` (`origin/main`)
+- Branch: `t3/sprint11-compileiq-acf-sanitizer-audit`
+- Hardware: NVIDIA DGX Spark (`NVIDIA GB10`, compute capability `12.1`, `sm_121a`, 128 GB unified LPDDR5X, driver `580.173.02`)
+- Compiler toolchain: `nvcc` and `ptxas` `Cuda compilation tools, release 13.5, V13.5.37` (`/usr/local/cuda-13.5/bin/{nvcc,ptxas}`), forward-compat driver `/usr/local/cuda-13.5/compat/libcuda.so.620.70.10`
+- Sanitizer tool: `/usr/local/cuda-13.0/bin/compute-sanitizer` `Version 2025.3.1.0 (build 36400806)` (`cuda-sanitizer-13-0` `13.0.85-1`; no `cuda-sanitizer-13-5` package installed on host)
+- Booster Pack catalog: `NVIDIA/CompileIQ` release `booster-packs-2026.11.10` (`booster-pack-debug.zip` SHA256 `b53df419c8c74b9a44bc769a298b4b986aac2ab35bbe68ef2ec8b8b7c6d36646`, `booster-pack-helion.zip` verified via `SHA256SUMS.txt`)
+- GPU lease serialization: all GPU runs executed under `/tmp/sparkles_gpu_ctl.py acquire --track qwen4` inside Rex session `sparkles`
+- Baseline binaries: built cleanly from `0cc8e37` with `-gencode arch=compute_121a,code=sm_121a -O3 -lineinfo --ptxas-options=--warn-on-local-memory-usage` (`0` compiler warnings, `0` `ptxas` local-memory spills). Uninstrumented baselines pass `./build/test_engine_parity` (`11/11`, `26s`) and `./build/test_serving_engine` (`18/18`, `5s`).
+
+---
+
+## 1. Exp 11-B1: `compute-sanitizer` v1.0 hazard audit
+
+### Toolchain attachment note
+
+Running `/usr/local/cuda-13.0/bin/compute-sanitizer` directly against CUDA 13.5 binaries fails during `cublasCreate()` (`cuBLAS error src/models/qwen4/qwen4_engine.cu:4968: status=1`, `Target application terminated before first instrumented API call`) because the sanitizer loads host `libcuda.so.1` (driver `580`) while the binary rpath loads `/usr/local/cuda-13.5/compat/libcuda.so.1` (driver `620`). Setting `LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64` resolves the loader mismatch and allows full instrumentation.
+
+Note also that `compute-sanitizer 2025.3.1.0` does not support `--initcheck-address-space` (added in a later toolkit release); standard `--tool initcheck --error-exitcode 1` was used.
+
+### Summary matrix
+
+| Binary | Tool | Command | Runtime | Exit code | Sanitizer error summary | Verdict |
+|---|---|---|---:|---:|---|---|
+| `build/test_engine_parity` | `memcheck` | `compute-sanitizer --tool memcheck --leak-check full --track-stream-ordered-races all --error-exitcode 1 ./build/test_engine_parity` | `72 s` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | PASS (`11/11` tests) |
+| `build/test_engine_parity` | `synccheck` | `compute-sanitizer --tool synccheck --error-exitcode 1 ./build/test_engine_parity` | `42 s` | `0` | `0 errors` | PASS (`11/11` tests) |
+| `build/test_engine_parity` | `initcheck` | `compute-sanitizer --tool initcheck --error-exitcode 1 ./build/test_engine_parity` | `52 s` | `0` | `0 errors` | PASS (`11/11` tests) |
+| `build/test_engine_parity` | `racecheck` (scoped 6 families) | `compute-sanitizer --tool racecheck --racecheck-report analysis --kernel-name kns=<fam> --launch-count 4 --error-exitcode 1 ./build/test_engine_parity` (`gdn`, `moe`, `gemv`, `hc_`, `qsa`, `dflash`) | `44-45 s` each | `0` | `0 hazards (0 errors, 0 warnings)` across all 6 families | PASS (full un-scoped run exceeded 480 s cap) |
+| `build/test_serving_engine` | `initcheck` | `compute-sanitizer --tool initcheck --error-exitcode 1 ./build/test_serving_engine` | `48 s` | `0` | `0 errors` | PASS (`18/18` tests) |
+| `build/test_serving_engine` | `memcheck` | `compute-sanitizer --tool memcheck --leak-check full --track-stream-ordered-races all --error-exitcode 1 ./build/test_serving_engine` | `16 s` | `6` (app `SIGABRT`) | `0 errors`, `0 bytes leaked in 0 allocations` | **App assertion failure in Test 2 (`got_a == ref_a` at `tests/test_serving_engine.cu:566`) caused by P0 race below** |
+| `build/test_serving_engine` | `racecheck` | `compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 1 ./build/test_serving_engine` | `>360 s` (captured before yield) | hazard found | **602 race access frames in 1 kernel (`qsa_idx_select_expand_multiblock_kernel`)** | **FAIL: P0 real `__shared__` data race (see Finding 1)** |
+| `build/test_serving_engine` | `synccheck` | `compute-sanitizer --tool synccheck --error-exitcode 1 ./build/test_serving_engine` | `25 s` | `1` | `19232 errors` (all at single PC `hc_norm_kernel+0x1730` / `block_sum+0x1850`) | **Toolchain false positive proven by SASS (see Finding 2)** |
+
+### Finding 1 (P0 real CUDA hazard for Sprint 11C): missing `__syncthreads()` in `qsa_idx_select_expand_multiblock_kernel`
+
+`racecheck` caught a real shared-memory data race in `qwen4::qsa_idx_select_expand_multiblock_kernel` inside `src/models/qwen4/kernels_qsa.cu` during `test_serving_engine` Test 2 (`test_paged_kv_and_hybrid_prefix_cache`, 2096-token prompt crossing the 2048 QSA sparse threshold). All 602 captured access frames map to 6 lines inside one bitonic sort loop:
+
+- `src/models/qwen4/kernels_qsa.cu:1343` (73 frames, read `s_chosen[i0]`, `s_chosen[j0]`)
+- `src/models/qwen4/kernels_qsa.cu:1345` (163 frames, write `s_chosen[i0]`, `s_chosen[j0]`)
+- `src/models/qwen4/kernels_qsa.cu:1349` (95 frames, read `s_chosen[i1]`, `s_chosen[j1]`)
+- `src/models/qwen4/kernels_qsa.cu:1351` (171 frames, write `s_chosen[i1]`, `s_chosen[j1]`)
+- `src/models/qwen4/kernels_qsa.cu:1359` (50 frames, read `s_chosen[i]`, `s_chosen[j]`)
+- `src/models/qwen4/kernels_qsa.cu:1361` (50 frames, write `s_chosen[i]`, `s_chosen[j]`)
+
+Representative `compute-sanitizer --tool racecheck` excerpt:
+
+```text
+========= Error: Race reported between Read access at qwen4::qsa_idx_select_expand_multiblock_kernel(...)+0x100a0 in kernels_qsa.cu:1359
+=========     and Write access at qwen4::qsa_idx_select_expand_multiblock_kernel(...)+0x10340 in kernels_qsa.cu:1345 [520 hazards]
+=========     and Write access at qwen4::qsa_idx_select_expand_multiblock_kernel(...)+0x10350 in kernels_qsa.cu:1345 [432 hazards]
+=========     and Write access at qwen4::qsa_idx_select_expand_multiblock_kernel(...)+0x10450 in kernels_qsa.cu:1351 [628 hazards]
+=========     and Write access at qwen4::qsa_idx_select_expand_multiblock_kernel(...)+0x10460 in kernels_qsa.cu:1351 [472 hazards]
+========= Error: Race reported between Write access at qwen4::qsa_idx_select_expand_multiblock_kernel(...)+0x100e0 in kernels_qsa.cu:1361
+=========     and Read access at qwen4::qsa_idx_select_expand_multiblock_kernel(...)+0x102b0 in kernels_qsa.cu:1343 [16 hazards]
+=========     and Read access at qwen4::qsa_idx_select_expand_multiblock_kernel(...)+0x103c0 in kernels_qsa.cu:1349 [176 hazards]
+```
+
+**Root cause.** In `src/models/qwen4/kernels_qsa.cu:1334-1367`, the outer loop iterates `size = 2, 4, ..., pad_k` and the inner loop iterates `stride = size >> 1` down to `1`. When `stride < 32u`, each warp sorts its own 64-element slice of `s_chosen[]` and ends line `1354` with `__syncwarp()` only. When that `size` iteration finishes at `stride == 1u`, the next `size` iteration starts at `stride = size >> 1 >= 32u` (entering the cross-warp `else` branch at lines `1356-1364` for `size = 64, 128, 256, 512`) with no `__syncthreads()` between warps. Fast warps enter the cross-warp exchange at lines `1359-1361` and read or overwrite `s_chosen[]` entries belonging to slower warps still executing lines `1343-1351`.
+
+**Impact.** Under `memcheck` instrumentation (which perturbs warp timing), this exact race corrupted `s_chosen[]` in `test_paged_kv_and_hybrid_prefix_cache`, causing `Assertion 'got_a == ref_a' failed` at `tests/test_serving_engine.cu:566` even though `memcheck` reported `0` memory errors and `0` leaks. Under uninstrumented execution on GB10 the race is masked most of the time by near-lockstep warp progress, making it a latent long-context (`pos > 2048`) nondeterminism bug.
+
+**Scope check.** The second bitonic sort in `src/models/qwen4/kernels_qsa.cu:1758-1780` calls `__syncthreads()` on every `stride` step and is race-free. No other occurrences of `stride < 32u` exist in `src/`.
+
+**Recommended 1-line fix for Sprint 11C** (not applied in Track B due to strict `.cu` file boundary): add `if (stride == 1u && size < pad_k) __syncthreads();` (or place `__syncthreads();` after the inner `stride` loop when `size >= 32u && size < pad_k`) at `src/models/qwen4/kernels_qsa.cu:1355`, then re-run `memcheck` and `racecheck` on `build/test_serving_engine` to certify `0` errors across all `18/18` tests.
+
+### Finding 2 (toolchain mismatch false positive): `synccheck` 13.0 on CUDA 13.5 conditional `SWITCH` graph
+
+In `test_serving_engine` Test 11 (`test_serving_batch_dflash2_and_gdn_state_bf16`), `compute-sanitizer 2025.3.1.0 --tool synccheck` reported `Barrier error detected. Divergent thread(s) in warp` inside `cudaGraphLaunch` of the CUDA 13.5 conditional `SWITCH` graph:
+
+```text
+========= Barrier error detected. Divergent thread(s) in warp.
+=========     at sparkles::sm121::block_sum(float, float *)+0x1850 in sm121_primitives.cuh:118
+=========     by thread (64,0,0) in block (0,0,0)
+=========         Device Frame: qwen4::hc_norm_kernel(float *, const float *, const float *, unsigned int, unsigned int, float)+0x1730 in kernels_prefill_hc.cu:622
+=========     Saved host backtrace up to driver entry point at kernel launch time
+=========         Host Frame: cudaGraphLaunch [0x1e9c23] in test_serving_engine
+=========         Host Frame: qwen4_engine_decode_slots_dflash2(...) [0xacdbf] in test_serving_engine
+```
+
+**SASS proof that this is a false positive.** Disassembling `build/models/qwen4/kernels_prefill_hc.o` with `cuobjdump --dump-sass` around PC `+0x1720..+0x1850` of `_ZN5qwen414hc_norm_kernel`:
+
+```sass
+/*1720*/  BSYNC.RECONVERGENT B0 ;
+/*1730*/  SHFL.BFLY PT, R3, R24, 0x10, 0x1f ;
+/*1740*/  LOP3.LUT P0, RZ, R29, 0x1f, RZ, 0xc0, !PT ;
+/*1750*/  HFMA2 R23, -RZ, RZ, 0, 0 ;
+/*1760*/  @!P0 S2R R10, SR_CgaCtaId ;
+/*1770*/  @!P0 MOV R9, 0x400 ;
+/*1780*/  FADD R3, R3, R24 ;
+/*1790*/  SHFL.BFLY PT, R6, R3, 0x8, 0x1f ;
+...
+/*1830*/  FADD R7, R8, R7 ;
+/*1840*/  @!P0 STS [R10], R7 ;
+/*1850*/  BAR.SYNC.DEFER_BLOCKING 0x0 ;
+```
+
+`/*1720*/` executes an unconditional `BSYNC.RECONVERGENT B0`, followed by zero branch instructions before `/*1850*/ BAR.SYNC.DEFER_BLOCKING 0x0` (and `hc_norm_kernel` is always launched with `blockDim.x == 256`). Warp divergence at `+0x1850` is impossible. The identical binary PC passes `synccheck` with `0 errors` across all of `test_engine_parity` (`11/11`) and Tests 1 through 10 of `test_serving_engine`. The false positive occurs solely because `cuda-sanitizer-13-0` (`Version 2025.3.1.0`, built Aug 2025) instruments a CUDA 13.5 (`V13.5.37`, built Oct 2026) `sm_121a` conditional `SWITCH` graph (`cudaGraphConditionalNodeTypeSwitch`) through `cuda-13.5/compat`. Upgrading host `compute-sanitizer` to CUDA 13.5 (`cuda-sanitizer-13-5`) is recommended to re-verify Tests 11 through 18 under `synccheck`.
+
+---
+
+## 2. Exp 11-B2: CompileIQ PTXAS Booster Pack evaluation on CUDA 13.5 `sm_121a`
+
+### Bootstrap and compiler controls verification
+
+- `nvcc --version` and `ptxas --version`: `release 13.5, V13.5.37` (exceeds CUDA 13.3+ requirement).
+- Both `nvcc -Xptxas --apply-controls=<file.acf>` and `nvcc --apply-controls <file.acf>` are accepted on `-gencode arch=compute_121a,code=sm_121a`.
+- `compileiq` Python wheel is not installed on the host, so we downloaded NVIDIA's official `booster-packs-2026.11.10` release (`booster-pack-debug.zip` + `booster-pack-helion.zip` + `SHA256SUMS.txt`, all checksums verified) directly from `NVIDIA/CompileIQ` GitHub Releases and applied each `.acf` via `-Xptxas --apply-controls=<acf>` on fresh per-candidate object builds (zero build-cache reuse). All 24 Helion Booster Pack ACFs declare `compiler_stages: ["ptxas"]`.
+
+### Step 0: mandatory Debug-pack O0/O3 ACF-injection canary
+
+Applied `ptxas_opt0.acf` (SHA256 `cc9c8973a456cdf3f1cacf057f8d97ecb76491eb9ad7d7d8fb502f3ec450a9e9`) and `ptxas_opt3.acf` (SHA256 `1517b34c136d56fb5abf5ded9222c3c1efeae6fcea9f261833cd5188a88442ff`) across all 5 hot TUs (`kernels_gdn_ple.cu`, `kernels_moe.cu`, `kernels_decode.cu`, `kernels_qsa.cu`, `dflash2.cu`) and benchmarked `qwen4_recipe_b_plus.q4gb10` + `qwen4_ple_fp8.bin` (`--kv-nvfp4 --indexer-fp8 --gdn-state-bf16`, `--bench-reps 4` warm median):
+
+| Workload | Baseline (no ACF) | `ptxas_opt0.acf` | `ptxas_opt3.acf` | O0 slowdown | O3 diff vs base | Token parity | Canary verdict |
+|---|---:|---:|---:|---:|---:|---|---|
+| `c1` (`code_cuda`, `max_tokens=64`) | `800.90 ms` (`78.66 tok/s`, prefill `72.55 ms`) | `959.11 ms` (`65.69 tok/s`, prefill `104.41 ms`) | `798.96 ms` (`78.85 tok/s`, prefill `72.47 ms`) | `1.198x` (`1.439x` prefill) | `0.24%` | Exact (`O0`, `O3`) | **PASS** |
+| `c16` (`prompts.json`, `max_tokens=32`) | `1243.74 ms` (`398.80 tok/s`, prefill `258.21 ms`) | `1445.31 ms` (`343.18 tok/s`, prefill `367.17 ms`) | `1246.28 ms` (`397.98 tok/s`, prefill `259.59 ms`) | `1.162x` (`1.422x` prefill) | `0.20%` | Exact (`O0`, `O3`) | **PASS** |
+
+Both workloads satisfy `T_O0 >= 1.05 * T_BASE` and `|T_O3 - T_BASE| / T_BASE <= 0.05`, proving `--apply-controls` reaches `ptxas` inside the `src/models/qwen4/model.mk` build flags.
+
+### Compile-screening matrix: all 24 Helion ACFs across 5 hot `sm_121a` TUs
+
+Every `(TU, ACF)` pair compiled cleanly (`120/120` exit code `0`) and produced distinct `.o` hashes from baseline, but many B200 Helion ACFs induced `ptxas` local-memory spills (`--warn-on-local-memory-usage`) and were rejected at the zero-spill gate:
+
+| Translation unit | Compiled (`rc=0`) | Clean (`0` warnings, `0` spills) | Rejected due to local-memory spills |
+|---|---:|---:|---:|
+| `kernels_gdn_ple.cu` | `24/24` | `20/24` | `4` (`chunk_fwd_o_3`, `chunk_fwd_o_4`, `fp8_group_quant_3`, `fp8_group_quant_4`) |
+| `kernels_moe.cu` | `24/24` | `7/24` | `17` |
+| `kernels_decode.cu` | `24/24` | `4/24` | `20` |
+| `kernels_qsa.cu` | `24/24` | `16/24` | `8` |
+| `dflash2.cu` | `24/24` | `14/24` | `10` |
+| All 5 TUs simultaneously | `24/24` | `2/24` (`chunk_fwd_o_1.acf`, `recompute_w_u_fwd_4.acf`) | `22` |
+
+### Stage 1 GPU screening (20 diverse clean 0-warning/0-spill candidates)
+
+Each candidate was freshly linked (one ACF applied to its target TU or all 5 TUs) and benchmarked against `qwen4_recipe_b_plus.q4gb10` (`--kv-nvfp4 --indexer-fp8 --gdn-state-bf16`, `--bench-reps 4` warm median, exact token-ID check vs baseline).
+
+#### Trunk candidates (`c16` prefill + decode, baseline `398.80 tok/s` decode, `6,189.0 tok/s` prefill)
+
+| Candidate (`TU__ACF`) | ACF SHA256 (prefix) | Decode (`tok/s`) | Decode delta | Prefill (`tok/s`) | Prefill delta | Token parity | Stage 1 disposition |
+|---|---|---:|---:|---:|---:|---|---|
+| `all5__recompute_w_u_fwd_4` | `4056cd25abd8` | `399.01` | `+0.05%` | `6,198.3` | `+0.15%` | Exact | Advance to Stage 2 |
+| `all5__chunk_fwd_o_1` | `ad7704ba8047` | `398.31` | `-0.12%` | `6,140.2` | `-0.79%` | Exact | REJECTED (regression) |
+| `decode__chunk_fwd_o_0` | `18dc12c878ea` | `398.23` | `-0.14%` | `6,133.1` | `-0.90%` | Exact | REJECTED (regression) |
+| `qsa__causal_conv_0` | `56eff38c06a3` | `398.06` | `-0.18%` | `6,178.2` | `-0.17%` | Exact | REJECTED (regression) |
+| `moe__recompute_w_u_fwd_2` | `2b8307c83c25` | `397.93` | `-0.22%` | `6,166.8` | `-0.35%` | Exact | REJECTED (regression) |
+| `qsa__fp8_group_quant_2` | `99f628b9c127` | `397.92` | `-0.22%` | `6,131.8` | `-0.92%` | Exact | REJECTED (regression) |
+| `decode__fp8_group_quant_0` | `aaa014e85066` | `397.89` | `-0.23%` | `6,169.3` | `-0.32%` | Exact | REJECTED (regression) |
+| `qsa__chunk_fwd_o_6` | `1107d82b9e2f` | `397.88` | `-0.23%` | `6,201.4` | `+0.20%` | Exact | Advance to Stage 2 (prefill check) |
+| `gdn__chunk_fwd_o_0` | `18dc12c878ea` | `397.64` | `-0.29%` | `6,154.0` | `-0.56%` | Exact | REJECTED (regression) |
+| `moe__chunk_fwd_o_0` | `18dc12c878ea` | `397.53` | `-0.32%` | `6,161.4` | `-0.44%` | Exact | REJECTED (regression) |
+| `gdn__chunk_fwd_h_0` | `a03940549bb0` | `396.99` | `-0.45%` | `6,150.1` | `-0.62%` | Exact | REJECTED (regression) |
+| `gdn__causal_conv_0` | `56eff38c06a3` | `396.40` | `-0.60%` | `6,124.7` | `-1.03%` | Exact | REJECTED (regression) |
+| `gdn__recompute_w_u_fwd_2` | `2b8307c83c25` | `396.33` | `-0.62%` | `6,145.3` | `-0.70%` | Exact | REJECTED (regression) |
+| `gdn__causal_conv_1` | `856797d19e67` | `396.03` | `-0.69%` | `6,124.7` | `-1.03%` | Exact | REJECTED (regression) |
+| `moe__fp8_group_quant_2` | `99f628b9c127` | `396.02` | `-0.70%` | `5,604.1` | `-9.45%` | Exact | REJECTED (regression) |
+| `moe__chunk_fwd_o_4` | `27ecc1bf9d8b` | `395.03` | `-0.94%` | `5,903.0` | `-4.62%` | Exact | REJECTED (regression) |
+
+#### DFlash2 candidates (`dflash2.cu`, `c1` NVFP4 DFlash2 adaptive, baseline `142.40 tok/s`, `draft_ms = 1.5687 ms`, `avg_acc = 3.1750`)
+
+| Candidate (`TU__ACF`) | ACF SHA256 (prefix) | Decode (`tok/s`) | Decode delta | `draft_ms` | `draft_ms` delta | Token parity | Stage 1 disposition |
+|---|---|---:|---:|---:|---:|---|---|
+| `df2__chunk_fwd_o_1` | `ad7704ba8047` | `142.23` | `-0.12%` | `1.5422` | `+1.72%` | Exact | Advance to Stage 2 |
+| `df2__chunk_fwd_o_0` | `18dc12c878ea` | `142.48` | `+0.06%` | `1.5761` | `-0.47%` | Exact | REJECTED (draft regression) |
+| `df2__causal_conv_0` | `56eff38c06a3` | `142.43` | `+0.02%` | `1.5765` | `-0.49%` | Exact | REJECTED (draft regression) |
+| `df2__fp8_group_quant_5` | `5b673fe62cf0` | `142.22` | `-0.13%` | `1.5799` | `-0.71%` | Exact | REJECTED (regression) |
+
+### Stage 2 rigorous statistical validation (`compileiq-validate-result`: `N=100` trials, `50` warmup)
+
+Following `compileiq-validate-result`, each Stage 2 candidate was freshly linked into `sparkles_server`, warmed up for `50` requests, and timed for `N=100` independent `/v1/completions` trials (`temperature=0`, `seed=42`, exact text parity asserted on every trial). Ship gate requires `p < 0.05`, `Cohen's d > 0.2`, `opt.mean < base.mean`, and no `>25%` `p5..p95` spread inflation.
+
+| Candidate | Workload | Baseline mean +- std (`p5`/`p50`/`p95`) | Candidate mean +- std (`p5`/`p50`/`p95`) | Mean speedup | Welch `t` (`df`) | `p_value` | Cohen's `d` | False-positive flags | Decision |
+|---|---|---|---|---:|---:|---:|---:|---|---|
+| `df2__chunk_fwd_o_1` | `c1` DFlash2 (`32t`, `N=100`) | `221.235 +- 1.231 ms` (`218.88`/`221.13`/`223.08`) | `221.413 +- 2.863 ms` (`219.19`/`221.15`/`223.03`) | `0.9992x` | `-0.570` (`134.4`) | `0.5700` | `-0.081` | none | **REJECTED** (`no_mean_improvement`, `p>=0.05`, `d<=0.2`) |
+| `df2__chunk_fwd_o_1` | `c4` DFlash2 (`128t`, 6 reps) | `419.14 tok/s` (`draft_ms=2.3268 ms`) | `420.31 tok/s` (`draft_ms=2.3360 ms`) | `1.0028x` (`draft -0.40%`) | n/a | n/a | n/a | draft regressed | **REJECTED** (draft slower) |
+| `all5__recompute_w_u_fwd_4` | `c1` plain (`24t`, `N=100`) | `339.322 +- 1.978 ms` (`337.06`/`339.04`/`342.43`) | `339.412 +- 9.033 ms` (`332.44`/`334.64`/`357.35`) | `0.9997x` | `-0.097` (`108.5`) | `0.9228` | `-0.014` | **lucky-min** (`331.16 < 336.90`), **higher-variance** (`24.91 > 6.71 ms`) | **REJECTED** (`lucky_min`, `higher_variance`, `p>=0.05`) |
+| `qsa__chunk_fwd_o_6` | `c1` plain (`24t`, `N=100`) | `339.322 +- 1.978 ms` (`337.06`/`339.04`/`342.43`) | `342.495 +- 7.873 ms` (`337.88`/`339.65`/`363.77`) | `0.9907x` | `-3.909` (`111.4`) | `0.00016` | `-0.553` | **higher-variance** (`25.89 > 6.71 ms`) | **REJECTED** (`-0.93%` regression, `higher_variance`) |
+
+### Decision and engineering takeaway
+
+- **Zero `.acf` files committed; `src/models/qwen4/model.mk` left untouched.**
+- None of the 24 Helion Booster Pack ACFs beat Sparkles's hand-tuned CUDA 13.5 `-O3` `sm_121a` kernels on GB10:
+  1. `booster-pack-helion.zip` was tuned for Helion/Triton codegen on B200 (`sm_100a`), whereas Sparkles uses hand-written CUDA C++ with inline SM121 PTX (`m16n8k64` NVFP4, `m16n8k32` INT8, `m16n8k16` FP8/BF16, 128-bit `float4` loads, explicit PDL, and zero-spill register budgets).
+  2. 20/24 ACFs caused local-memory spills on `kernels_decode.cu` and 17/24 on `kernels_moe.cu`.
+  3. Among zero-spill candidates, Stage 2 `N=100` validation exposed both a classic lucky-min plus higher-variance trap (`all5__recompute_w_u_fwd_4`: faster median `334.64` vs `339.04 ms`, worse mean `339.41` vs `339.32 ms`, `4.6x` wider `p5..p95` spread) and non-reproducing Stage 1 noise (`df2__chunk_fwd_o_1`: `p = 0.57`, `d = -0.081`).
+- If further compiler autotuning is pursued post-v1.0, install the `compileiq` wheel and run a native `sm_121a` `PtxasSearchSpace()` search (`compileiq-run-search`) targeted specifically at compute-bound kernels (`qsa_idx_score_select_tiled_fp8_tc_kernel`, `dflash2.cu` INT8-TC pass-1, `kernels_prefill_hc.cu`).
+
+---
+
+## 3. Exp 11-B3: `unslop` release polish (`README.md` and `docs/HF_MODEL_CARD.md`)
+
+Applied `.agents/skills/unslop/SKILL.md` across `README.md` and `docs/HF_MODEL_CARD.md`:
+
+- Removed decorative emojis (`✨`), all em/en dashes (`—`, `–`), Unicode arrows (`→`, `↔`), exclamation marks in prose, bolding spam on every acronym, filler adjectives, and AI vocabulary.
+- Split the 290-word opening run-on sentence in `README.md` into concise one-idea sentences and a bulleted architecture list, converted headings to sentence case, and fixed the broken `src/q4gb10_format.h` link in `README.md` to `src/models/qwen4/q4gb10_format.h`.
+- Automated verification confirmed `0` missing numeric tokens, `0` missing CLI flags, `0` missing URLs, and `0` remaining `unslop` lint matches (`em_dash=0`, `en_dash=0`, `arrows=0`, `excl=0`, `emoji=0`, `ai_words=[]`) across both documents.
