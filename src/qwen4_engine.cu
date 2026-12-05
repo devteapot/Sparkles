@@ -1057,11 +1057,18 @@ static bool run_hc_mix(
         }
     }
     if (!up_mix_done) {
-        if (T <= 4u && hc == 4u && hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale &&
+        if (T <= 2u && hc == 4u && hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale &&
             rank <= 256u && (rank & 127u) == 0u && (((uintptr_t)hc_w.up.data & 15u) == 0u)) {
             launch_hc_up_mix_fp8(
                 eng->d_mixed, (const uint8_t*)hc_w.up.data, hc_w.up.scales,
                 eng->d_lo, eng->d_xn, T, E, rank, hc, eng->stream);
+            CUDA_CHECK(cudaGetLastError());
+        } else if (T >= 3u && T <= 32u && hc == 4u && rank == 256u &&
+                   hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale &&
+                   (((uintptr_t)hc_w.up.data & 31u) == 0u) && (((uintptr_t)eng->d_lo & 15u) == 0u)) {
+            if (!launch_hc_up_mix_fp8_tc_v8(
+                    eng->d_mixed, (const uint8_t*)hc_w.up.data, hc_w.up.scales,
+                    eng->d_lo, eng->d_xn, T, E, rank, hc, eng->stream)) return false;
             CUDA_CHECK(cudaGetLastError());
         } else {
             if (!linear_forward(eng, eng->d_up, hc_w.up, eng->d_lo, T, hc_dim, rank)) return false;
@@ -1448,13 +1455,21 @@ static bool run_gdn_block_batch_decode(
         if (!linear_forward(eng, eng->d_gb, gdn.in_proj_b, eng->d_mixed, B, Hv, E)) return false;
     }
 
-    launch_gdn_conv_silu_batch_decode(
-        eng->d_qkv, eng->d_lin_hist[il], gdn.conv1d_weight, B, conv_dim, eng->cfg.lin_conv_k, eng->lin_hist_stride, eng->stream, bctrl);
-    CUDA_CHECK(cudaGetLastError());
+    if (eng->cfg.lin_conv_k == 4u && Dl == 128u) {
+        launch_gdn_conv_silu_prep_batch_decode(
+            eng->d_qkv, eng->d_lin_hist[il], gdn.conv1d_weight,
+            eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias,
+            B, Hk, Hv, Dl, eng->lin_hist_stride, eng->stream, bctrl);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        launch_gdn_conv_silu_batch_decode(
+            eng->d_qkv, eng->d_lin_hist[il], gdn.conv1d_weight, B, conv_dim, eng->cfg.lin_conv_k, eng->lin_hist_stride, eng->stream, bctrl);
+        CUDA_CHECK(cudaGetLastError());
 
-    launch_gdn_prep(
-        eng->d_qkv, eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias, B, Hk, Hv, Dl, nullptr, nullptr, eng->stream);
-    CUDA_CHECK(cudaGetLastError());
+        launch_gdn_prep(
+            eng->d_qkv, eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias, B, Hk, Hv, Dl, nullptr, nullptr, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     if (!launch_gdn_scan_batch_decode(
             eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb,
@@ -1932,7 +1947,7 @@ static bool run_moe_block(
         }
 
         /* Main stream: fused router + top-K -> routed gate+up+SwiGLU */
-        if (T <= 4u && NE <= 256u && NS <= 8u && moe.router.dtype == Q4GB10_DTYPE_BF16 &&
+        if (T <= 2u && NE <= 256u && NS <= 8u && moe.router.dtype == Q4GB10_DTYPE_BF16 &&
             !moe.router.diag_scale && (E & 15u) == 0u && (((uintptr_t)moe.router.data & 31u) == 0u) &&
             eng->d_router_done != nullptr) {
             launch_moe_router_bf16_topk_fused(

@@ -2380,6 +2380,69 @@ static __global__ void gdn_conv_silu_batch_decode_kernel(
     x[p] = dev_silu(v);
 }
 
+/* Fused multi-session GDN conv1d(K=4) + SiLU + Q/K L2-norm + ga/gb decay/beta prep for batch decode (Dl=128).
+ * Grid = (2*Hk + Hv, B), Block = 32 (1 warp per 128-dim head, coalesced float4). Eliminates 30 launches/step! */
+static __global__ void __launch_bounds__(32) gdn_conv_silu_prep_batch_decode_kernel(
+    float* __restrict__ qkv,
+    float* __restrict__ history_all,
+    const float* __restrict__ conv_w,
+    float* __restrict__ ga,
+    float* __restrict__ gb,
+    const float* __restrict__ neg_exp_A,
+    const float* __restrict__ dt_bias,
+    const BatchDecodeControl* __restrict__ bctrl,
+    uint32_t B, uint32_t Hk, uint32_t Hv, uint64_t hist_stride)
+{
+    const uint32_t head = blockIdx.x;
+    const uint32_t b    = blockIdx.y;
+    const uint32_t lane = threadIdx.x;
+    if (b >= B) return;
+
+    const uint32_t C    = (2u * Hk + Hv) * 128u;
+    const uint32_t c0   = head * 128u + lane * 4u;
+    const uint32_t slot = bctrl ? bctrl->slot_ids[b] : b;
+    float* history      = history_all + (uint64_t)slot * hist_stride;
+
+    const float4 tw0 = *(const float4*)(conv_w + (uint64_t)(c0 + 0u) * 4u);
+    const float4 tw1 = *(const float4*)(conv_w + (uint64_t)(c0 + 1u) * 4u);
+    const float4 tw2 = *(const float4*)(conv_w + (uint64_t)(c0 + 2u) * 4u);
+    const float4 tw3 = *(const float4*)(conv_w + (uint64_t)(c0 + 3u) * 4u);
+
+    const float4 h0 = *(const float4*)(history + 0ull * C + c0);
+    const float4 h1 = *(const float4*)(history + 1ull * C + c0);
+    const float4 h2 = *(const float4*)(history + 2ull * C + c0);
+
+    const uint64_t p = (uint64_t)b * C + c0;
+    const float4 raw = *(const float4*)(qkv + p);
+
+    float y0 = dev_silu(fmaf(tw0.w, raw.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
+    float y1 = dev_silu(fmaf(tw1.w, raw.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
+    float y2 = dev_silu(fmaf(tw2.w, raw.z, fmaf(tw2.z, h2.z, fmaf(tw2.y, h1.z, tw2.x * h0.z))));
+    float y3 = dev_silu(fmaf(tw3.w, raw.w, fmaf(tw3.z, h2.w, fmaf(tw3.y, h1.w, tw3.x * h0.w))));
+
+    *(float4*)(history + 0ull * C + c0) = h1;
+    *(float4*)(history + 1ull * C + c0) = h2;
+    *(float4*)(history + 2ull * C + c0) = raw;
+
+    const bool is_q = (head < Hk);
+    const bool is_k = (head >= Hk && head < 2u * Hk);
+    constexpr float inv_sqrt_128 = 0.08838834764831844f;
+    if (is_q || is_k) {
+        const float ss = warp_sum(fmaf(y0, y0, fmaf(y1, y1, fmaf(y2, y2, y3 * y3))));
+        const float sc = rsqrtf(ss + 1e-6f) * (is_q ? inv_sqrt_128 : 1.0f);
+        y0 *= sc; y1 *= sc; y2 *= sc; y3 *= sc;
+    }
+    *(float4*)(qkv + p) = make_float4(y0, y1, y2, y3);
+
+    if (head == 2u * Hk) {
+        for (uint32_t j = lane; j < Hv; j += 32u) {
+            const uint64_t ap = (uint64_t)b * Hv + j;
+            ga[ap] = expf(neg_exp_A[j] * dev_softplus(ga[ap] + dt_bias[j]));
+            gb[ap] = dev_sigmoid(gb[ap]);
+        }
+    }
+}
+
 /* Multi-session GDN recurrent state scan (1 token per session b = blockIdx.z, bit-exact to T=1!) */
 template <uint32_t D>
 static __global__ void gdn_scan_batch_decode_kernel(
@@ -2643,6 +2706,18 @@ void launch_gdn_conv_silu_batch_decode(
 {
     gdn_conv_silu_batch_decode_kernel<<<dim3((conv_dim + 255u) / 256u, B), 256, 0, stream>>>(
         qkv, lin_hist, conv1d_w, bctrl, B, conv_dim, conv_k, hist_stride);
+}
+
+void launch_gdn_conv_silu_prep_batch_decode(
+    float* qkv, float* lin_hist, const float* conv1d_w,
+    float* ga, float* gb, const float* neg_exp_A_log, const float* dt_bias,
+    uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, uint64_t hist_stride, cudaStream_t stream,
+    const BatchDecodeControl* bctrl)
+{
+    (void)Dl;
+    const uint32_t n_heads = 2u * Hk + Hv;
+    gdn_conv_silu_prep_batch_decode_kernel<<<dim3(n_heads, B), 32, 0, stream>>>(
+        qkv, lin_hist, conv1d_w, ga, gb, neg_exp_A_log, dt_bias, bctrl, B, Hk, Hv, hist_stride);
 }
 
 void launch_gdn_prep(

@@ -1520,6 +1520,132 @@ static __global__ void __launch_bounds__(128) gemv_hc_up_fp8_tc_v8_kernel(
     }
 }
 
+/* Fused Single-Barrier 256-bit v8.b32 FP8_ROW BF16-TC hc.up + sigmoid-weighted hc_mix (T in [3, 32], K==256, hc==4):
+ * Each CTA computes 16 output columns across all 4 HC streams (warp nw = stream 0..3), multiplies by d_xn,
+ * reduces across the 4 streams in SMEM, and writes d_mixed[T, E] directly (eliminating 81x d_up roundtrips & launches!). */
+template <int M_TILES>
+static __global__ void __launch_bounds__(128) gemv_hc_up_mix_fp8_tc_v8_kernel(
+    float* __restrict__ mixed,
+    const uint8_t* __restrict__ w_data,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ lo,
+    const float* __restrict__ xn,
+    uint32_t T, uint32_t E)
+{
+    constexpr int M_MAX = M_TILES * 8;
+    constexpr uint32_t K_Q4 = 64u;
+    constexpr uint32_t COL_STRIDE = 65u;
+
+    __shared__ uint2 s_x_hi[M_MAX][COL_STRIDE];
+    __shared__ uint2 s_x_lo[M_MAX][COL_STRIDE];
+    __shared__ float s_mix[4][M_MAX][16];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nw   = tid >> 5; /* 0..3 = HC stream */
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2;
+    const uint32_t t    = lane & 3u;
+
+    const uint32_t e0 = blockIdx.x * 16u + g;
+    const uint32_t e1 = e0 + 8u;
+    const bool valid_e0 = (e0 < E);
+    const bool valid_e1 = (e1 < E);
+    const uint32_t r0 = nw * E + e0;
+    const uint32_t r1 = nw * E + e1;
+    const uint32_t hc_dim = 4u * E;
+
+    const uint32_t k0_lane = t * 32u;
+    uint4 w0a = make_uint4(0u, 0u, 0u, 0u), w0b = make_uint4(0u, 0u, 0u, 0u);
+    uint4 w1a = make_uint4(0u, 0u, 0u, 0u), w1b = make_uint4(0u, 0u, 0u, 0u);
+    if (valid_e0) ld_stream_256b_u8(w_data + (uint64_t)r0 * 256ull + k0_lane, w0a, w0b);
+    if (valid_e1) ld_stream_256b_u8(w_data + (uint64_t)r1 * 256ull + k0_lane, w1a, w1b);
+
+    #pragma unroll
+    for (uint32_t idx = tid; idx < (uint32_t)M_MAX * K_Q4; idx += 128u) {
+        const uint32_t tok = idx >> 6;
+        const uint32_t c   = idx & 63u;
+        const uint32_t cs  = c ^ ((c & 48u) >> 2);
+        if (tok < T) {
+            const float4 xv = *(const float4*)(lo + (uint64_t)tok * 256ull + c * 4u);
+            uint2 hi, lo_p;
+            float4_to_bf16x4_hilo(xv, hi, lo_p);
+            s_x_hi[tok][cs] = hi;
+            s_x_lo[tok][cs] = lo_p;
+        } else {
+            s_x_hi[tok][cs] = make_uint2(0u, 0u);
+            s_x_lo[tok][cs] = make_uint2(0u, 0u);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t k1_lane = 128u + t * 32u;
+    uint4 w0c = make_uint4(0u, 0u, 0u, 0u), w0d = make_uint4(0u, 0u, 0u, 0u);
+    uint4 w1c = make_uint4(0u, 0u, 0u, 0u), w1d = make_uint4(0u, 0u, 0u, 0u);
+    if (valid_e0) ld_stream_256b_u8(w_data + (uint64_t)r0 * 256ull + k1_lane, w0c, w0d);
+    if (valid_e1) ld_stream_256b_u8(w_data + (uint64_t)r1 * 256ull + k1_lane, w1c, w1d);
+
+    float d[M_TILES][4];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        d[mt][0] = 0.0f; d[mt][1] = 0.0f; d[mt][2] = 0.0f; d[mt][3] = 0.0f;
+    }
+
+    auto run_half = [&](uint4 wa, uint4 wb, uint4 wc, uint4 wd, uint32_t c_base) {
+        const uint32_t w0_arr[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+        const uint32_t w1_arr[8] = {wc.x, wc.y, wc.z, wc.w, wd.x, wd.y, wd.z, wd.w};
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            uint32_t a0, a2, a1, a3;
+            e4m3x4_to_bf16x2x2_sm121(w0_arr[s], a0, a2);
+            e4m3x4_to_bf16x2x2_sm121(w1_arr[s], a1, a3);
+            const uint32_t c0 = c_base + t * 8u + (uint32_t)s;
+            const uint32_t cs0 = c0 ^ ((c0 & 48u) >> 2);
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const uint32_t tok = (uint32_t)mt * 8u + g;
+                const uint2 xh = s_x_hi[tok][cs0];
+                const uint2 xl = s_x_lo[tok][cs0];
+                mma_m16n8k16_bf16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xh.x, xh.y);
+                mma_m16n8k16_bf16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xl.x, xl.y);
+            }
+        }
+    };
+    run_half(w0a, w0b, w1a, w1b, 0u);
+    run_half(w0c, w0d, w1c, w1d, 32u);
+
+    const float sc0 = valid_e0 ? w_scales[r0] : 0.0f;
+    const float sc1 = valid_e1 ? w_scales[r1] : 0.0f;
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const uint32_t tok0 = (uint32_t)mt * 8u + 2u * t;
+        const uint32_t tok1 = tok0 + 1u;
+        if (valid_e0) {
+            if (tok0 < T) s_mix[nw][tok0][g] = dev_sigmoid(d[mt][0] * sc0);
+            if (tok1 < T) s_mix[nw][tok1][g] = dev_sigmoid(d[mt][1] * sc0);
+        }
+        if (valid_e1) {
+            if (tok0 < T) s_mix[nw][tok0][g + 8u] = dev_sigmoid(d[mt][2] * sc1);
+            if (tok1 < T) s_mix[nw][tok1][g + 8u] = dev_sigmoid(d[mt][3] * sc1);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t total_out = T * 16u;
+    for (uint32_t idx = tid; idx < total_out; idx += 128u) {
+        const uint32_t tok = idx >> 4;
+        const uint32_t le  = idx & 15u;
+        const uint32_t e   = blockIdx.x * 16u + le;
+        if (e < E) {
+            const uint64_t xbase = (uint64_t)tok * hc_dim + e;
+            const float sum = fmaf(s_mix[0][tok][le], xn[xbase + 0u * E],
+                              fmaf(s_mix[1][tok][le], xn[xbase + 1u * E],
+                              fmaf(s_mix[2][tok][le], xn[xbase + 2u * E],
+                                   s_mix[3][tok][le] * xn[xbase + 3u * E])));
+            mixed[(uint64_t)tok * E + e] = sum * 0.25f;
+        }
+    }
+}
+
 /* Zero-Split-K, Zero-Fence 256-bit v8.b32 Coalesced Small-M GEMV for skinny-N projections (T <= 4, K % 256 == 0):
  * Beats split-K TC by -0.133 ms/step at c4 on moe.router [256, 2048], qsa.kv [512, 2048], qsa.idx [640, 2048]! */
 template <uint32_t DTYPE, int ROWS>
@@ -3249,6 +3375,26 @@ bool launch_hc_down_act_inject_tc_batch(
         hc_down_act_inject_tc_batch_kernel<4><<<grid, 128, 0, stream>>>(
             d_lo, d_inj, down_data, down_scales, inj_w, d_xn, d_splitk_part, d_splitk_flags,
             T, rank, hc, K, n_down, sk);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_hc_up_mix_fp8_tc_v8(
+    float* d_mixed, const uint8_t* up_data, const float* up_scales,
+    const float* d_lo, const float* d_xn,
+    uint32_t T, uint32_t E, uint32_t rank, uint32_t hc, cudaStream_t stream)
+{
+    if (rank != 256u || hc != 4u || T == 0u || T > 32u) return false;
+    const uint32_t grid = (E + 15u) / 16u;
+    if (T <= 8u) {
+        gemv_hc_up_mix_fp8_tc_v8_kernel<1><<<grid, 128, 0, stream>>>(
+            d_mixed, up_data, up_scales, d_lo, d_xn, T, E);
+    } else if (T <= 16u) {
+        gemv_hc_up_mix_fp8_tc_v8_kernel<2><<<grid, 128, 0, stream>>>(
+            d_mixed, up_data, up_scales, d_lo, d_xn, T, E);
+    } else {
+        gemv_hc_up_mix_fp8_tc_v8_kernel<4><<<grid, 128, 0, stream>>>(
+            d_mixed, up_data, up_scales, d_lo, d_xn, T, E);
     }
     return cudaGetLastError() == cudaSuccess;
 }

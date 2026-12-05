@@ -180,6 +180,11 @@ bool launch_hc_down_act_inject_tc_batch(
     const float* d_xn, float* d_splitk_part, uint32_t* d_splitk_flags,
     uint32_t T, uint32_t rank, uint32_t hc, uint32_t K, bool want_inject, cudaStream_t stream);
 
+bool launch_hc_up_mix_fp8_tc_v8(
+    float* d_mixed, const uint8_t* up_data, const float* up_scales,
+    const float* d_lo, const float* d_xn,
+    uint32_t T, uint32_t E, uint32_t rank, uint32_t hc, cudaStream_t stream);
+
 bool launch_argmax(
     int32_t* d_dst, MaxPair* d_tmp, const float* d_logits,
     uint32_t vocab_size, uint32_t argmax_blocks, uint32_t T, cudaStream_t stream);
@@ -430,6 +435,12 @@ void launch_gdn_conv_silu(
 void launch_gdn_conv_silu_batch_decode(
     float* qkv, float* lin_hist, const float* conv1d_w,
     uint32_t B, uint32_t conv_dim, uint32_t conv_k, uint64_t hist_stride, cudaStream_t stream,
+    const BatchDecodeControl* bctrl = nullptr);
+
+void launch_gdn_conv_silu_prep_batch_decode(
+    float* qkv, float* lin_hist, const float* conv1d_w,
+    float* ga, float* gb, const float* neg_exp_A_log, const float* dt_bias,
+    uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, uint64_t hist_stride, cudaStream_t stream,
     const BatchDecodeControl* bctrl = nullptr);
 
 void launch_gdn_prep(
