@@ -1192,8 +1192,18 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
         if (tc_state_ == TC_WAIT_FUNC) {
             skip_newlines();
             const std::string prefix = "<function=";
-            if (tc_buf_.size() < prefix.size()) break;
-            if (tc_buf_.compare(0, prefix.size(), prefix) != 0) break;
+            if (tc_buf_.size() < prefix.size()) {
+                if (prefix.compare(0, tc_buf_.size(), tc_buf_) != 0) {
+                    tc_error_ = "Malformed tool call: expected '<function='";
+                    tc_state_ = TC_WAIT_CLOSE;
+                }
+                break;
+            }
+            if (tc_buf_.compare(0, prefix.size(), prefix) != 0) {
+                tc_error_ = "Malformed tool call: expected '<function='";
+                tc_state_ = TC_WAIT_CLOSE;
+                break;
+            }
             size_t gt = tc_buf_.find(">\n", prefix.size());
             size_t gt_len = 2u;
             size_t gt_cr = tc_buf_.find(">\r\n", prefix.size());
@@ -1244,8 +1254,19 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
                 tc_state_ = TC_WAIT_CLOSE;
                 break;
             }
-            if (tc_buf_.size() < p_pfx.size()) break;
-            if (tc_buf_.compare(0, p_pfx.size(), p_pfx) != 0) break;
+            if (tc_buf_.size() < p_pfx.size()) {
+                if (p_pfx.compare(0, tc_buf_.size(), tc_buf_) != 0 &&
+                    f_end.compare(0, std::min(tc_buf_.size(), f_end.size()), tc_buf_, 0, std::min(tc_buf_.size(), f_end.size())) != 0) {
+                    tc_error_ = "Malformed tool call: expected '<parameter=' or '</function>'";
+                    tc_state_ = TC_WAIT_CLOSE;
+                }
+                break;
+            }
+            if (tc_buf_.compare(0, p_pfx.size(), p_pfx) != 0) {
+                tc_error_ = "Malformed tool call: expected '<parameter=' or '</function>'";
+                tc_state_ = TC_WAIT_CLOSE;
+                break;
+            }
             size_t gt = tc_buf_.find(">\n", p_pfx.size());
             size_t gt_len = 2u;
             size_t gt_cr = tc_buf_.find(">\r\n", p_pfx.size());
@@ -1254,8 +1275,13 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
                 gt_len = 3u;
             }
             if (gt == std::string::npos) break;
-            tc_cur_key_ = tc_buf_.substr(p_pfx.size(), gt - p_pfx.size());
+            tc_cur_key_ = trim_whitespace(tc_buf_.substr(p_pfx.size(), gt - p_pfx.size()));
             tc_buf_.erase(0, gt + gt_len);
+            if (tc_cur_key_.empty()) {
+                tc_error_ = "Model emitted empty tool parameter name";
+                tc_state_ = TC_WAIT_CLOSE;
+                break;
+            }
             tc_cur_param_type_ = lookup_param_type(tc_cur_name_, tc_cur_key_);
 
             std::string key_frag = (tc_param_count_ == 0u ? "{" : ",") + json_escape(tc_cur_key_) + ":";
@@ -1310,11 +1336,13 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
     }
 
     if (closing_tag) {
-        /* Require a fully closed <function=...>...</function> call with valid JSON arguments;
-         * NEVER synthesize valid-looking JSON for incomplete or malformed tool calls! */
+        /* Require a fully closed <function=...>...</function> call with no trailing garbage
+         * and valid JSON arguments; NEVER synthesize valid-looking JSON for incomplete calls! */
         if (tc_error_.empty()) {
             if (!tc_opened_ || !tc_closed_) {
                 tc_error_ = "Malformed or incomplete tool call before </tool_call>";
+            } else if (!trim_whitespace(tc_buf_).empty()) {
+                tc_error_ = "Unexpected trailing content after </function> before </tool_call>";
             } else {
                 JsonValue check_jv;
                 if (!JsonParser::parse(tc_cur_args_json_, check_jv) || !check_jv.is_object()) {
@@ -1362,6 +1390,10 @@ StreamTextDecoder::Delta StreamTextDecoder::push_token(int32_t token_id) {
 
     if (parse_tool_calls_ && !(split_think_ && in_think_)) {
         if (token_id == tok_->tool_call_open_id()) {
+            if (tc_state_ != TC_OUTSIDE) {
+                tc_error_ = "Nested <tool_call> inside an unclosed tool call";
+                return d;
+            }
             if (!utf8_buf_.empty()) {
                 pending_content_ += extract_valid_utf8(utf8_buf_, true);
             }
@@ -1376,7 +1408,11 @@ StreamTextDecoder::Delta StreamTextDecoder::push_token(int32_t token_id) {
             tc_closed_ = false;
             return d;
         }
-        if (token_id == tok_->tool_call_close_id() && tc_state_ != TC_OUTSIDE) {
+        if (token_id == tok_->tool_call_close_id()) {
+            if (tc_state_ == TC_OUTSIDE) {
+                tc_error_ = "Unexpected </tool_call> without matching <tool_call>";
+                return d;
+            }
             if (!utf8_buf_.empty()) {
                 std::string tail = extract_valid_utf8(utf8_buf_, true);
                 tc_buf_ += tail;

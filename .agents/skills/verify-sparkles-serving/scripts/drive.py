@@ -51,10 +51,11 @@ def _safe_decode_json_body(raw_bytes: bytes) -> tuple[bool, bool, object]:
 def _check_eof_truncation(resp) -> str | None:
     """Detect premature EOF when HTTPResponse.read1() returns b'' while Content-Length
     bytes or chunked transfer-encoding frames are still owed."""
-    rem = getattr(resp, "length", None)
+    inner = resp.fp if isinstance(resp, urllib.error.HTTPError) and getattr(resp, "fp", None) is not None else resp
+    rem = getattr(inner, "length", None)
     if isinstance(rem, int) and rem > 0:
         return f"truncated HTTP body: {rem} bytes remaining of Content-Length"
-    if getattr(resp, "chunked", False) and not getattr(resp, "isclosed", lambda: True)():
+    if getattr(inner, "chunked", False) and not getattr(inner, "isclosed", lambda: True)():
         return "truncated chunked HTTP body before final zero-length chunk"
     return None
 
@@ -100,8 +101,18 @@ def http_get_json(url: str, timeout: float = 10.0):
                 return status, {"malformed_response": True, "detail": parsed}
             return status, parsed
     except urllib.error.HTTPError as e:
-        raw, _ = _read_resp_bytes_lossless(e)
-        _, _, parsed = _safe_decode_json_body(raw)
+        raw, read_err = _read_resp_bytes_lossless(e)
+        if read_err is not None:
+            return e.code, {
+                "malformed_response": True,
+                "read_error": read_err,
+                "raw_bytes_len": len(raw),
+                "raw_bytes_b64": base64.b64encode(raw).decode("ascii"),
+                "raw_lossy": raw.decode("utf-8", errors="replace"),
+            }
+        utf8_ok, json_ok, parsed = _safe_decode_json_body(raw)
+        if not (utf8_ok and json_ok):
+            return e.code, {"malformed_response": True, "detail": parsed}
         return e.code, parsed
     except Exception as exc:
         return status, {"transport_error": str(exc)}
@@ -131,8 +142,18 @@ def http_post_json(url: str, payload, timeout: float = 120.0):
                 return status, {"malformed_response": True, "detail": parsed}, time.monotonic() - t0
             return status, parsed, time.monotonic() - t0
     except urllib.error.HTTPError as e:
-        body_bytes, _ = _read_resp_bytes_lossless(e)
-        _, _, parsed = _safe_decode_json_body(body_bytes)
+        body_bytes, read_err = _read_resp_bytes_lossless(e)
+        if read_err is not None:
+            return e.code, {
+                "malformed_response": True,
+                "read_error": read_err,
+                "raw_bytes_len": len(body_bytes),
+                "raw_bytes_b64": base64.b64encode(body_bytes).decode("ascii"),
+                "raw_lossy": body_bytes.decode("utf-8", errors="replace"),
+            }, time.monotonic() - t0
+        utf8_ok, json_ok, parsed = _safe_decode_json_body(body_bytes)
+        if not (utf8_ok and json_ok):
+            return e.code, {"malformed_response": True, "detail": parsed}, time.monotonic() - t0
         return e.code, parsed, time.monotonic() - t0
     except Exception as exc:
         return status, {"transport_error": str(exc)}, time.monotonic() - t0
@@ -506,8 +527,12 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
 
             return parse_sse_lines(_iter_raw_lines_lossless(), t0, status, ctype)
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
+        body_bytes, read_err = _read_resp_bytes_lossless(e)
+        body = body_bytes.decode("utf-8", errors="replace")
         end_t = time.monotonic()
+        framing_errs = [f"HTTP {e.code}"]
+        if read_err is not None:
+            framing_errs.append(f"HTTP {e.code} body read error: {read_err}")
         return {
             "status": e.code,
             "content_type": e.headers.get("Content-Type", "") if e.headers else "",
@@ -515,9 +540,10 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
             "saw_done": False,
             "done_count": 0,
             "frames_after_done": 0,
-            "bad_framing_count": 1,
+            "bad_framing_count": 1 + (1 if read_err is not None else 0),
             "utf8_error_count": 0,
-            "framing_errors": [f"HTTP {e.code}"],
+            "stream_read_error": read_err,
+            "framing_errors": framing_errs,
             "order_violations": [f"HTTP {e.code}"],
             "role_indices": [],
             "reasoning_indices": [],
@@ -533,9 +559,9 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
             "done_idx": None,
             "frame_count": 0,
             "raw_frames": [],
-            "raw_bytes_len": len(body.encode("utf-8")),
-            "raw_bytes_hex_preview": "",
-            "sse_error": {"http_status": e.code, "body": body},
+            "raw_bytes_len": len(body_bytes),
+            "raw_bytes_b64": base64.b64encode(body_bytes).decode("ascii"),
+            "sse_error": {"http_status": e.code, "body": body, "read_error": read_err},
             "ttft_ms": (end_t - t0) * 1e3,
             "elapsed_s": end_t - t0,
             "start_t": t0,
@@ -544,6 +570,9 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
             "reasoning": "",
             "content": "",
             "text": "",
+            "tool_calls": [],
+            "tool_arg_chunks": 0,
+            "tool_call_indices": [],
             "usage": None,
             "finish_reason": None,
         }

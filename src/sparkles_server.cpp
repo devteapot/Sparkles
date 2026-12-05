@@ -39,6 +39,7 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -91,20 +92,8 @@ public:
         auto it = map_.find(call_id);
         if (it != map_.end()) {
             total_bytes_ -= it->second.bytes;
-            while (total_bytes_ + ebytes > max_total_bytes_ && !order_.empty()) {
-                const std::string& oldest = order_.front();
-                if (oldest == call_id) { order_.pop_front(); order_.push_back(call_id); break; }
-                auto oit = map_.find(oldest);
-                if (oit != map_.end()) { total_bytes_ -= oit->second.bytes; map_.erase(oit); }
-                order_.pop_front();
-            }
-            if (total_bytes_ + ebytes > max_total_bytes_) {
-                map_.erase(it);
-                return;
-            }
-            it->second = Entry{name, canonical_args_json, raw_xml_body, ebytes};
-            total_bytes_ += ebytes;
-            return;
+            order_.erase(it->second.order_it);
+            map_.erase(it);
         }
         while ((order_.size() >= max_entries_ || total_bytes_ + ebytes > max_total_bytes_) && !order_.empty()) {
             auto oit = map_.find(order_.front());
@@ -115,7 +104,8 @@ public:
             order_.pop_front();
         }
         order_.push_back(call_id);
-        map_.emplace(call_id, Entry{name, canonical_args_json, raw_xml_body, ebytes});
+        auto oit = std::prev(order_.end());
+        map_.emplace(call_id, Entry{name, canonical_args_json, raw_xml_body, ebytes, oit});
         total_bytes_ += ebytes;
     }
 
@@ -147,13 +137,14 @@ private:
         std::string canonical_args_json;
         std::string raw_xml_body;
         size_t      bytes = 0u;
+        std::list<std::string>::iterator order_it;
     };
     size_t max_entries_;
     size_t max_total_bytes_;
     size_t max_entry_bytes_;
     size_t total_bytes_ = 0u;
     mutable std::mutex mu_;
-    std::deque<std::string> order_;
+    std::list<std::string> order_;
     std::unordered_map<std::string, Entry> map_;
 };
 
@@ -969,12 +960,20 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
                 if (it == args_obj.obj.end()) continue;
                 std::string val_s = it->second.is_string() ? it->second.sval : it->second.to_json(true);
                 total_text_bytes += k.size() + val_s.size();
+                if (total_text_bytes > max_prompt_bytes) {
+                    err = "Prompt byte length exceeds context limit";
+                    return false;
+                }
                 tc.arguments.emplace_back(k, std::move(val_s));
             }
         } else {
             for (const auto& kv : args_obj.obj) {
                 std::string val_s = kv.second.is_string() ? kv.second.sval : kv.second.to_json(true);
                 total_text_bytes += kv.first.size() + val_s.size();
+                if (total_text_bytes > max_prompt_bytes) {
+                    err = "Prompt byte length exceeds context limit";
+                    return false;
+                }
                 tc.arguments.emplace_back(kv.first, std::move(val_s));
             }
         }

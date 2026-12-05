@@ -1175,6 +1175,37 @@ static void test_tool_calling_and_jinja() {
             fprintf(stderr, "FAIL Test 5D: truncated tool call was not rejected on finish()!\n");
             exit(1);
         }
+
+        /* Nested <tool_call>, stray </tool_call>, and trailing text after </function> must fail closed */
+        StreamTextDecoder d_nest(&tok, false, {}, true, true, true, schemas, 91ull);
+        for (int32_t tid : tok.encode("<tool_call>\n<function=ping>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>", true)) {
+            d_nest.push_token(tid);
+            if (d_nest.has_tool_error()) break;
+        }
+        if (!d_nest.has_tool_error() || d_nest.has_tool_calls()) {
+            fprintf(stderr, "FAIL Test 5D: nested <tool_call> was not rejected!\n");
+            exit(1);
+        }
+
+        StreamTextDecoder d_stray(&tok, false, {}, true, true, true, schemas, 92ull);
+        for (int32_t tid : tok.encode("hello</tool_call>", true)) {
+            d_stray.push_token(tid);
+            if (d_stray.has_tool_error()) break;
+        }
+        if (!d_stray.has_tool_error()) {
+            fprintf(stderr, "FAIL Test 5D: stray </tool_call> was not rejected!\n");
+            exit(1);
+        }
+
+        StreamTextDecoder d_trail(&tok, false, {}, true, true, true, schemas, 93ull);
+        for (int32_t tid : tok.encode("<tool_call>\n<function=ping>\n</function>\nextra\n</tool_call>", true)) {
+            d_trail.push_token(tid);
+            if (d_trail.has_tool_error()) break;
+        }
+        if (!d_trail.has_tool_error() || d_trail.has_tool_calls()) {
+            fprintf(stderr, "FAIL Test 5D: trailing text after </function> was not rejected!\n");
+            exit(1);
+        }
     }
 
     printf("  PASS (streaming partial JSON deltas: %u chunks for write_file, 2 parallel tool calls exact, "
