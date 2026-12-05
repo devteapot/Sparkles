@@ -771,6 +771,132 @@ def run_mixed_stochastic_spec_e2e() -> None:
         stop_server_clean(proc, "mixed-stochastic-spec")
 
 
+def run_tiered_dflash2_mtp1_and_precapture_e2e() -> None:
+    if not os.path.isdir(DFLASH2_DIR):
+        print(f"  [16] Skipping Automatic DFlash2->MTP-1 Tiering + Cold T=0.6 Pre-Capture E2E (missing {DFLASH2_DIR})")
+        return
+    proc, base, _ = launch_and_wait_server(
+        [
+            "--max-batch", "16",
+            "--kv-nvfp4",
+            "--gdn-state-bf16",
+            "--prefix-cache-slots", "0",
+            "--dflash2", DFLASH2_DIR,
+            "--dflash2-adaptive",
+            "--suffix-spec",
+        ],
+        "tiered-dflash2-mtp1-precapture",
+    )
+    try:
+        h_init = http_get_json(f"{base}/health")
+        assert h_init.get("batch_dflash2") is True and h_init.get("batch_dflash2_cap") == 4, (
+            f"Expected batch_dflash2 cap=4, got {h_init}"
+        )
+        assert h_init.get("batch_mtp") is True and h_init.get("batch_mtp_cap") == 8, (
+            f"Expected automatic Batched MTP-1 tiering cap=8 with --dflash2 & max-batch>=5, got {h_init}"
+        )
+        assert h_init.get("lazy_graph_captures", 0) == 0, f"Expected 0 lazy captures after warmup, got {h_init}"
+
+        prompts_8 = [
+            "Write a concise Python function implementing binary search on a sorted list.",
+            "Write a concise C++17 lock-free SPSC ring buffer class.",
+            "Write a short Rust function that reverses words in a string slice.",
+            "Write a short Go function that checks whether a string is a palindrome.",
+            "Explain how CUDA warp shuffle reductions work in 3 bullet points.",
+            "Write a concise SQL query using window functions for a 7-day rolling average.",
+            "Compare paged attention and linear recurrent attention briefly.",
+            "Write a concise TypeScript debounce helper for async callbacks.",
+        ]
+
+        # 16A: Cold vs Warm T=0.6 c4 DFlash2 speed parity (>= 95% cold/warm, 0 lazy captures!)
+        c4_payloads = [
+            {
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": prompts_8[i]}],
+                "max_tokens": 128,
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "seed": 6100 + i,
+                "enable_thinking": False,
+                "ignore_eos": True,
+                "stream": True,
+            }
+            for i in range(4)
+        ]
+
+        def run_c4_t06():
+            h0 = http_get_json(f"{base}/health")
+            t0 = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(http_post_sse, f"{base}/v1/chat/completions", p) for p in c4_payloads]
+                res = [f.result() for f in futs]
+            wall = time.monotonic() - t0
+            h1 = http_get_json(f"{base}/health")
+            comp = sum(r["usage"]["completion_tokens"] for r in res)
+            max_ttft_s = max(r["ttft_ms"] for r in res) / 1000.0
+            dec_s = max(wall - max_ttft_s, 1e-6)
+            return res, comp / max(wall, 1e-6), (comp - 4) / dec_s, h1["spec_dflash2_steps"] - h0["spec_dflash2_steps"], h1
+
+        cold_res, cold_wall_tps, cold_dec_tps, cold_df, h_after_cold = run_c4_t06()
+        warm_res, warm_wall_tps, warm_dec_tps, warm_df, h_after_warm = run_c4_t06()
+        for i in range(4):
+            assert cold_res[i]["saw_done"] and warm_res[i]["saw_done"]
+            assert cold_res[i]["content"] == warm_res[i]["content"], (
+                f"Expected exact seeded reproducibility on c4 T=0.6 req {i}!"
+            )
+        cold_warm_dec_ratio = cold_dec_tps / max(warm_dec_tps, 1e-6)
+        assert cold_df > 0 and warm_df > 0, f"Expected DFlash2 steps on c4 T=0.6: cold={cold_df}, warm={warm_df}"
+        assert h_after_warm.get("lazy_graph_captures", 0) == 0, (
+            f"Expected 0 lazy graph captures on cold c4 T=0.6, got {h_after_warm}"
+        )
+        assert cold_warm_dec_ratio >= 0.95, (
+            f"Expected cold/warm c4 T=0.6 decode parity >= 95%, got {100.0*cold_warm_dec_ratio:.1f}% "
+            f"(cold={cold_dec_tps:.1f}, warm={warm_dec_tps:.1f} dec tok/s; wall {cold_wall_tps:.1f} vs {warm_wall_tps:.1f})"
+        )
+
+        # 16B: Live c8 mixed T=0.0/T=0.6 wave draining through B=8..5 (Batched MTP-1) into B=4..1 (DFlash2)!
+        c8_payloads = [
+            {
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": prompts_8[i]}],
+                "max_tokens": 128 if i < 4 else 64,
+                "temperature": 0.0 if (i % 2 == 0) else 0.6,
+                **({"top_p": 0.95, "seed": 6200 + i} if (i % 2 == 1) else {}),
+                "enable_thinking": False,
+                "ignore_eos": True,
+                "stream": True,
+            }
+            for i in range(8)
+        ]
+        h0 = http_get_json(f"{base}/health")
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(http_post_sse, f"{base}/v1/chat/completions", p) for p in c8_payloads]
+            c8_res = [f.result() for f in futs]
+        c8_wall = time.monotonic() - t0
+        h1 = http_get_json(f"{base}/health")
+
+        for i, r in enumerate(c8_res):
+            assert r["saw_done"] and r["usage"]["completion_tokens"] == c8_payloads[i]["max_tokens"]
+        c8_comp = sum(r["usage"]["completion_tokens"] for r in c8_res)
+        c8_tps = c8_comp / max(c8_wall, 1e-6)
+        c8_mtp_steps = h1["spec_batch_mtp_steps"] - h0["spec_batch_mtp_steps"]
+        c8_df_steps = h1["spec_dflash2_steps"] - h0["spec_dflash2_steps"]
+        c8_drafted = h1["spec_drafted_tokens"] - h0["spec_drafted_tokens"]
+        c8_acc = h1["spec_accepted_tokens"] - h0["spec_accepted_tokens"]
+        assert c8_mtp_steps > 0, f"Expected Batched MTP-1 on B=8..5 body, got mtp_steps={c8_mtp_steps}"
+        assert c8_df_steps > 0, f"Expected Batched DFlash2 on B=4..1 drain, got df_steps={c8_df_steps}"
+        assert c8_acc > 0 and c8_drafted > 0
+
+        print(f"  [16] Live Automatic DFlash2->MTP-1 Tiering + Pre-Capture E2E OK: "
+              f"c4_T0.6 cold={cold_dec_tps:.1f} vs warm={warm_dec_tps:.1f} dec tok/s "
+              f"({100.0*cold_warm_dec_ratio:.1f}%, wall {cold_wall_tps:.1f}/{warm_wall_tps:.1f}, lazy_cap=0), "
+              f"c8_mixed={c8_tps:.1f} agg tok/s (mtp_steps={c8_mtp_steps}, df_steps={c8_df_steps}, "
+              f"acc={100.0*c8_acc/c8_drafted:.1f}%)")
+    finally:
+        stop_server_clean(proc, "tiered-dflash2-mtp1-precapture")
+
+
 def main() -> int:
     port = pick_free_port()
     base = f"http://127.0.0.1:{port}"
@@ -1071,13 +1197,14 @@ def main() -> int:
     run_dflash2_cold_c4_e2e()
     run_high_concurrency_abort_e2e()
     run_mixed_stochastic_spec_e2e()
+    run_tiered_dflash2_mtp1_and_precapture_e2e()
 
     # Verify zero lingering sparkles_server processes after full E2E suite
     pg = subprocess.run(["pgrep", "-x", "sparkles_server"], capture_output=True, text=True)
     assert pg.returncode != 0 or not pg.stdout.strip(), (
         f"Lingering sparkles_server processes detected:\n{pg.stdout}"
     )
-    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (15/15, 0 lingering servers) ===")
+    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (16/16, 0 lingering servers) ===")
     return 0
 
 

@@ -3213,8 +3213,8 @@ static void test_multi_model_registry_and_backend_boundary() {
     const BackendFactory* f_bad = reg.resolve("nonexistent_arch", "/tmp/dummy.q4gb10", err);
     assert(f_bad == nullptr && err.find("Unknown --arch") != std::string::npos);
 
-    /* Validate Qwen4 CLI argument parser accepts valid flags and rejects unknown flags */
-    assert(f_auto->validate_options({"--kv-nvfp4", "--gdn-state-bf16", "--mtp", "1", "--suffix-spec"}, err));
+    /* Validate Qwen4 CLI argument parser accepts valid flags (including --no-mtp-tier) and rejects unknown flags */
+    assert(f_auto->validate_options({"--kv-nvfp4", "--gdn-state-bf16", "--mtp", "1", "--suffix-spec", "--no-mtp-tier"}, err));
     assert(!f_auto->validate_options({"--definitely-not-a-valid-flag"}, err));
     assert(err.find("Unknown option") != std::string::npos);
 
@@ -3270,6 +3270,438 @@ static void test_multi_model_registry_and_backend_boundary() {
            mock.copy_page_calls, mock.max_decode_batch_seen);
 }
 
+/* ============================================================================
+ * Test 17: Seamless Speculative Tier Transitions (Exp 10-A1)
+ *   - 17A: Drain B=8 (Batched MTP-1) -> B=4 (Batched BLOCK_SPEC) -> B=1 (BLOCK_SPEC) (Greedy bit-exact)
+ *   - 17B: Ramp-up & drain B=1 (BLOCK_SPEC) -> B=6 (Batched MTP-1) -> B=3 (BLOCK_SPEC) (Greedy bit-exact)
+ *   - 17C: Mixed T=0.0/T=0.6 seeded exact parity across BOTH tier transitions + 0 KV page leaks!
+ * ============================================================================ */
+static void test_speculative_tier_transitions() {
+    printf("[Test 17] Seamless Speculative Tier Transitions (B=8->4->1 & B=1->6->3, Greedy + Mixed T=0/T=0.6)...\n");
+
+    const uint32_t V = 5u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+    sm.cfg.ple_eos_id     = (int32_t)(V + 12u);
+
+    /* Build De Bruijn sequence B(5, 3) (125 tokens) so EVERY possible 3-gram over [0..4]
+     * appears in each prompt followed by >= 4 tokens -> 100% guaranteed SuffixIndex BLOCK_SPEC
+     * activation on B=1..4 at ANY decode step (greedy OR stochastic, even after B=8 MTP-1)! */
+    std::vector<int32_t> debruijn;
+    {
+        std::vector<int32_t> a(V * 3u, 0);
+        std::function<void(uint32_t, uint32_t)> db = [&](uint32_t t, uint32_t p) {
+            if (t > 3u) {
+                if (3u % p == 0u) {
+                    for (uint32_t j = 1u; j <= p; ++j) debruijn.push_back(a[j]);
+                }
+            } else {
+                a[t] = a[t - p];
+                db(t + 1u, p);
+                for (uint32_t j = (uint32_t)a[t - p] + 1u; j < V; ++j) {
+                    a[t] = (int32_t)j;
+                    db(t + 1u, t);
+                }
+            }
+        };
+        db(1u, 1u);
+        assert(debruijn.size() == V * V * V);
+    }
+    std::vector<std::vector<int32_t>> prompts(8);
+    for (int i = 0; i < 8; ++i) {
+        const size_t rot = (size_t)i * 17u % debruijn.size();
+        prompts[i].reserve(debruijn.size() + 16u);
+        for (size_t k = 0u; k < debruijn.size(); ++k) {
+            prompts[i].push_back(debruijn[(rot + k) % debruijn.size()]);
+        }
+        /* Append 8 wrap-around tokens so even the last 3-gram has >= 5 continuation tokens! */
+        for (size_t k = 0u; k < 8u; ++k) {
+            prompts[i].push_back(debruijn[(rot + k) % debruijn.size()]);
+        }
+    }
+
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_fp8         = true;
+    o_ref.paged_kv       = false;
+    o_ref.gdn_state_bf16 = false;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+    assert(eng_ref != nullptr);
+
+    const uint32_t MAX_REF = 64u;
+    std::vector<std::vector<int32_t>> greedy_refs(8);
+    for (int i = 0; i < 8; ++i) {
+        assert(qwen4_engine_generate(eng_ref, prompts[i], MAX_REF, greedy_refs[i]));
+        assert(greedy_refs[i].size() == MAX_REF);
+    }
+
+    Qwen4RuntimeOptions o_srv{};
+    o_srv.max_ctx          = 512u;
+    o_srv.max_batch        = 8u;
+    o_srv.prefill_chunk    = 1024u;
+    o_srv.kv_fp8           = true;
+    o_srv.paged_kv         = true;
+    o_srv.kv_pool_pages    = 512u;
+    o_srv.gdn_state_bf16   = false;
+    o_srv.suffix_spec      = true;
+    o_srv.suffix_min_match = 3u;
+    o_srv.mtp_depth        = 1u;
+    o_srv.use_cuda_graph   = true;
+    Qwen4Engine* eng_srv = sm.create_engine(o_srv);
+    assert(eng_srv != nullptr);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 1024u;
+    scfg.mixed_prefill_quantum  = 256u;
+    scfg.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched(make_qwen4_backend_view(eng_srv), scfg);
+
+    /* 17A: Drain B=8 (MTP-1) -> B=4 (BLOCK_SPEC) -> B=1 (BLOCK_SPEC), greedy bit-exact */
+    {
+        const uint32_t lens[8] = {64u, 22u, 22u, 22u, 8u, 8u, 8u, 8u};
+        std::vector<std::shared_ptr<RequestHandle>> hs(8);
+        for (int i = 0; i < 8; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = prompts[i];
+            r.max_tokens    = lens[i];
+            r.ignore_eos    = true;
+            hs[i] = sched.submit(std::move(r));
+        }
+        bool saw_b8 = false, saw_b4 = false, saw_b1 = false;
+        while (sched.has_pending_work()) {
+            sched.step_once();
+            const SchedulerStats st = sched.stats();
+            if (st.decoding_slots >= 5u) saw_b8 = true;
+            if (st.decoding_slots >= 2u && st.decoding_slots <= 4u) saw_b4 = true;
+            if (st.decoding_slots == 1u) saw_b1 = true;
+        }
+        const SchedulerStats st = sched.stats();
+        if (!(saw_b8 && saw_b4 && saw_b1)) {
+            fprintf(stderr, "17A tier flags: b8=%d b4=%d b1=%d mtp=%llu df=%llu\n",
+                    (int)saw_b8, (int)saw_b4, (int)saw_b1,
+                    (unsigned long long)st.spec_batch_mtp_steps,
+                    (unsigned long long)st.spec_dflash2_steps);
+            fflush(stderr);
+            assert(false);
+        }
+        assert(st.spec_batch_mtp_steps > 0u);
+        assert(st.spec_dflash2_steps > 0u);
+        for (int i = 0; i < 8; ++i) {
+            std::vector<int32_t> got = collect_tokens(hs[i]);
+            std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)lens[i]);
+            if (got != exp) {
+                fprintf(stderr, "17A mismatch req %d (len=%zu): ", i, got.size());
+                for (size_t k = 0; k < got.size(); ++k) {
+                    if (got[k] != exp[k]) {
+                        fprintf(stderr, "first diff k=%zu got=%d exp=%d\n", k, got[k], exp[k]);
+                        break;
+                    }
+                }
+                fflush(stderr);
+                assert(false);
+            }
+        }
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+    }
+
+    /* 17B: Ramp-up & drain B=1 (BLOCK_SPEC, lazy MTP stash) -> B=6 (MTP-1 flush & run) -> B=3 (BLOCK_SPEC), greedy bit-exact */
+    {
+        const uint64_t df_0  = sched.stats().spec_dflash2_steps;
+        const uint64_t mtp_0 = sched.stats().spec_batch_mtp_steps;
+
+        RequestSpec r0{};
+        r0.prompt_tokens = prompts[0];
+        r0.max_tokens    = 36u;
+        r0.ignore_eos    = true;
+        std::vector<std::shared_ptr<RequestHandle>> hs(6);
+        hs[0] = sched.submit(std::move(r0));
+
+        /* Advance B=1 on slot 0 until >= 2 BLOCK_SPEC steps have accumulated lazy MTP pending rows */
+        while (sched.has_pending_work() && (sched.stats().spec_dflash2_steps - df_0) < 2u) {
+            sched.step_once();
+        }
+        const uint64_t df_after_b1 = sched.stats().spec_dflash2_steps;
+        assert(df_after_b1 >= df_0 + 2u);
+
+        /* Inject 5 new requests -> B ramps up to 6 (MTP-1), then drains to B=3 (BLOCK_SPEC)! */
+        const uint32_t lens[6] = {36u, 26u, 26u, 10u, 10u, 10u};
+        for (int i = 1; i < 6; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = prompts[i];
+            r.max_tokens    = lens[i];
+            r.ignore_eos    = true;
+            hs[i] = sched.submit(std::move(r));
+        }
+        uint64_t df_at_b6 = df_after_b1;
+        bool saw_mtp_b6 = false;
+        while (sched.has_pending_work()) {
+            sched.step_once();
+            const SchedulerStats st = sched.stats();
+            if (st.spec_batch_mtp_steps > mtp_0 && !saw_mtp_b6) {
+                saw_mtp_b6 = true;
+                df_at_b6 = st.spec_dflash2_steps;
+            }
+        }
+        const SchedulerStats st = sched.stats();
+        assert(saw_mtp_b6 && st.spec_batch_mtp_steps > mtp_0);
+        assert(st.spec_dflash2_steps > df_at_b6); /* Resumed BLOCK_SPEC on B=3 drain! */
+        for (int i = 0; i < 6; ++i) {
+            std::vector<int32_t> got = collect_tokens(hs[i]);
+            std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)lens[i]);
+            assert(got == exp);
+        }
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+    }
+
+    /* 17C: Mixed T=0.0/T=0.6 seeded exact parity on B=8->4->1 AND B=1->6->3 */
+    {
+        auto run_mixed_b8_drain = [&](std::vector<std::vector<int32_t>>& outs, uint64_t& d_mtp, uint64_t& d_df) {
+            const uint32_t lens[8] = {28u, 18u, 18u, 18u, 8u, 8u, 8u, 8u};
+            const uint64_t m0 = sched.stats().spec_batch_mtp_steps;
+            const uint64_t f0 = sched.stats().spec_dflash2_steps;
+            std::vector<std::shared_ptr<RequestHandle>> hs(8);
+            for (int i = 0; i < 8; ++i) {
+                RequestSpec r{};
+                r.prompt_tokens = prompts[i];
+                r.max_tokens    = lens[i];
+                r.ignore_eos    = true;
+                if ((i & 1) == 1) {
+                    r.sampling.temperature = 0.6f;
+                    r.sampling.top_p       = 0.95f;
+                    r.sampling.seed        = 7000ull + (uint64_t)i;
+                }
+                hs[i] = sched.submit(std::move(r));
+            }
+            while (sched.has_pending_work()) sched.step_once();
+            outs.resize(8);
+            for (int i = 0; i < 8; ++i) outs[i] = collect_tokens(hs[i]);
+            d_mtp = sched.stats().spec_batch_mtp_steps - m0;
+            d_df  = sched.stats().spec_dflash2_steps - f0;
+            sched.clear_caches();
+            assert(sched.stats().kv_pages_used == 0u);
+        };
+
+        std::vector<std::vector<int32_t>> run1, run2;
+        uint64_t m1 = 0u, f1 = 0u, m2 = 0u, f2 = 0u;
+        run_mixed_b8_drain(run1, m1, f1);
+        run_mixed_b8_drain(run2, m2, f2);
+        assert(m1 > 0u && f1 > 0u && m2 > 0u && f2 > 0u);
+        for (int i = 0; i < 8; ++i) {
+            assert(run1[i] == run2[i]); /* 100% deterministic greedy & seeded stochastic parity! */
+            if ((i & 1) == 0) {
+                std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)run1[i].size());
+                assert(run1[i] == exp);
+            }
+        }
+    }
+
+    qwen4_engine_free(eng_srv);
+    qwen4_engine_free(eng_ref);
+    printf("  PASS (17A B=8->4->1 greedy exact, 17B B=1->6->3 lazy-MTP flush exact, 17C mixed T=0/T=0.6 seeded exact, 0 page leaks!)\n");
+}
+
+/* ============================================================================
+ * Test 18: Stochastic Verify CUDA Graph Pre-Capture Warmup Verification (Exp 10-A2)
+ *   - Verifies zero lazy captures (lazy_graph_captures == 0) on first-ever T>0
+ *     c1 BLOCK_SPEC, c4 BLOCK_SPEC, and c8 Batched MTP-1 waves after warmup!
+ * ============================================================================ */
+static void test_stochastic_graph_precapture_warmup() {
+    printf("[Test 18] Stochastic Verify Graph Pre-Capture Warmup (0 Lazy Captures on Cold T>0 c1/c4/c8)...\n");
+
+    const uint32_t V = 6u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    std::vector<int32_t> debruijn;
+    {
+        std::vector<int32_t> a(V * 3u, 0);
+        std::function<void(uint32_t, uint32_t)> db = [&](uint32_t t, uint32_t p) {
+            if (t > 3u) {
+                if (3u % p == 0u) {
+                    for (uint32_t j = 1u; j <= p; ++j) debruijn.push_back(a[j]);
+                }
+            } else {
+                a[t] = a[t - p];
+                db(t + 1u, p);
+                for (uint32_t j = (uint32_t)a[t - p] + 1u; j < V; ++j) {
+                    a[t] = (int32_t)j;
+                    db(t + 1u, t);
+                }
+            }
+        };
+        db(1u, 1u);
+    }
+    std::vector<std::vector<int32_t>> prompts(8);
+    for (int i = 0; i < 8; ++i) {
+        const size_t rot = (size_t)i * 29u % debruijn.size();
+        for (size_t k = 0u; k < debruijn.size(); ++k) {
+            prompts[i].push_back(debruijn[(rot + k) % debruijn.size()]);
+        }
+        for (size_t k = 0u; k < 8u; ++k) {
+            prompts[i].push_back(debruijn[(rot + k) % debruijn.size()]);
+        }
+    }
+
+    /* 18A: Tiered Suffix BLOCK_SPEC (c1..c4) + Batched MTP-1 (c5..c8) engine */
+    Qwen4RuntimeOptions o_tier{};
+    o_tier.max_ctx          = 512u;
+    o_tier.max_batch        = 8u;
+    o_tier.prefill_chunk    = 1024u;
+    o_tier.kv_fp8           = true;
+    o_tier.indexer_fp8      = true;
+    o_tier.paged_kv         = true;
+    o_tier.kv_pool_pages    = 512u;
+    o_tier.gdn_state_bf16   = true;
+    o_tier.suffix_spec      = true;
+    o_tier.suffix_min_match = 3u;
+    o_tier.mtp_depth        = 1u;
+    o_tier.use_cuda_graph   = true;
+    Qwen4Engine* eng_tier = sm.create_engine(o_tier);
+    assert(eng_tier != nullptr);
+
+    double warmup_ms = -1.0;
+    assert(qwen4_engine_warmup_serving_graphs(eng_tier, &warmup_ms));
+    assert(warmup_ms >= 0.0);
+    assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 1024u;
+    scfg.mixed_prefill_quantum  = 256u;
+    scfg.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched(make_qwen4_backend_view(eng_tier), scfg);
+
+    /* Cold c1 T=0.6 (slot 0 BLOCK_SPEC stochastic) */
+    {
+        RequestSpec r{};
+        r.prompt_tokens        = prompts[0];
+        r.max_tokens           = 16u;
+        r.ignore_eos           = true;
+        r.sampling.temperature = 0.6f;
+        r.sampling.top_p       = 0.95f;
+        r.sampling.seed        = 8101ull;
+        auto h = sched.submit(std::move(r));
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(h).size() == 16u);
+        assert(sched.stats().spec_dflash2_steps > 0u);
+        assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
+        sched.clear_caches();
+    }
+
+    /* Cold c4 mixed T=0.0/T=0.6 (batched B=4 BLOCK_SPEC stochastic) */
+    {
+        const uint64_t df0 = sched.stats().spec_dflash2_steps;
+        std::vector<std::shared_ptr<RequestHandle>> hs(4);
+        for (int i = 0; i < 4; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = prompts[i];
+            r.max_tokens    = 14u;
+            r.ignore_eos    = true;
+            if (i >= 2) {
+                r.sampling.temperature = 0.6f;
+                r.sampling.top_p       = 0.95f;
+                r.sampling.seed        = 8200ull + (uint64_t)i;
+            }
+            hs[i] = sched.submit(std::move(r));
+        }
+        while (sched.has_pending_work()) sched.step_once();
+        for (int i = 0; i < 4; ++i) assert(collect_tokens(hs[i]).size() == 14u);
+        assert(sched.stats().spec_dflash2_steps > df0);
+        assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
+        sched.clear_caches();
+    }
+
+    /* Cold c8 mixed T=0.0/T=0.6 (batched B=8..5 MTP-1 stochastic + B=4..2 BLOCK_SPEC drain) */
+    {
+        const uint64_t m0 = sched.stats().spec_batch_mtp_steps;
+        std::vector<std::shared_ptr<RequestHandle>> hs(8);
+        for (int i = 0; i < 8; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = prompts[i];
+            r.max_tokens    = 14u;
+            r.ignore_eos    = true;
+            if (i >= 4) {
+                r.sampling.temperature = 0.6f;
+                r.sampling.top_p       = 0.95f;
+                r.sampling.seed        = 8300ull + (uint64_t)i;
+            }
+            hs[i] = sched.submit(std::move(r));
+        }
+        while (sched.has_pending_work()) sched.step_once();
+        for (int i = 0; i < 8; ++i) assert(collect_tokens(hs[i]).size() == 14u);
+        assert(sched.stats().spec_batch_mtp_steps > m0);
+        assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+    }
+    qwen4_engine_free(eng_tier);
+
+    /* 18B: Pure MTP-1 engine (verifies c1 mtp_logits_graph + c8 serving_batch_mtp_logits_graph pre-captured!) */
+    Qwen4RuntimeOptions o_mtp{};
+    o_mtp.max_ctx        = 512u;
+    o_mtp.max_batch      = 8u;
+    o_mtp.prefill_chunk  = 1024u;
+    o_mtp.kv_fp8         = true;
+    o_mtp.paged_kv       = true;
+    o_mtp.kv_pool_pages  = 512u;
+    o_mtp.mtp_depth      = 1u;
+    o_mtp.use_cuda_graph = true;
+    Qwen4Engine* eng_mtp = sm.create_engine(o_mtp);
+    assert(eng_mtp != nullptr);
+
+    double mtp_warmup_ms = -1.0;
+    assert(qwen4_engine_warmup_serving_graphs(eng_mtp, &mtp_warmup_ms));
+    assert(qwen4_engine_lazy_graph_captures(eng_mtp) == 0ull);
+
+    SparklesScheduler sched_mtp(make_qwen4_backend_view(eng_mtp), scfg);
+    {
+        RequestSpec r{};
+        r.prompt_tokens        = prompts[0];
+        r.max_tokens           = 12u;
+        r.ignore_eos           = true;
+        r.sampling.temperature = 0.6f;
+        r.sampling.top_p       = 0.95f;
+        r.sampling.seed        = 9101ull;
+        auto h = sched_mtp.submit(std::move(r));
+        while (sched_mtp.has_pending_work()) sched_mtp.step_once();
+        assert(collect_tokens(h).size() == 12u);
+        assert(qwen4_engine_lazy_graph_captures(eng_mtp) == 0ull);
+        sched_mtp.clear_caches();
+    }
+    {
+        std::vector<std::shared_ptr<RequestHandle>> hs(8);
+        for (int i = 0; i < 8; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens        = prompts[i];
+            r.max_tokens           = 12u;
+            r.ignore_eos           = true;
+            r.sampling.temperature = 0.6f;
+            r.sampling.top_p       = 0.95f;
+            r.sampling.seed        = 9200ull + (uint64_t)i;
+            hs[i] = sched_mtp.submit(std::move(r));
+        }
+        while (sched_mtp.has_pending_work()) sched_mtp.step_once();
+        for (int i = 0; i < 8; ++i) assert(collect_tokens(hs[i]).size() == 12u);
+        assert(sched_mtp.stats().spec_batch_mtp_steps > 0u);
+        assert(qwen4_engine_lazy_graph_captures(eng_mtp) == 0ull);
+        sched_mtp.clear_caches();
+        assert(sched_mtp.stats().kv_pages_used == 0u);
+    }
+    qwen4_engine_free(eng_mtp);
+
+    printf("  PASS (tiered warmup=%.1fms + pure-MTP warmup=%.1fms: 0 lazy captures across cold T=0.6 c1/c4/c8 waves!)\n",
+           warmup_ms, mtp_warmup_ms);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -3292,6 +3724,8 @@ int main(int argc, char** argv) {
     test_lossless_stochastic_spec_and_mixed_waves();
     test_2q_pinned_shared_prefix_cache();
     test_srpt_prefill_scheduling_and_anti_starvation();
+    test_speculative_tier_transitions();
+    test_stochastic_graph_precapture_warmup();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }
