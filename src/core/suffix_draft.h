@@ -1,6 +1,6 @@
 #pragma once
 /*
- * Zero-VRAM CPU SuffixIndex n-gram speculative drafter for Qwen4-35B-A3B.
+ * Zero-VRAM CPU SuffixIndex n-gram speculative drafter (model-agnostic core).
  * Modeled directly on seppia's Tier-1 rolling 3-gram hash chain + majority-vote
  * continuation across up to 16 longest-match ties (< 0.02 ms/lookup, 0 GPU bytes).
  */
@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace qwen4 {
+namespace sparkles {
 
 struct SuffixMatch {
     static constexpr int MAX_TOKENS = 7;
@@ -232,4 +232,9 @@ private:
     std::vector<uint32_t> head_gen_;
 };
 
+} /* namespace sparkles */
+
+namespace qwen4 {
+using sparkles::SuffixMatch;
+using sparkles::SuffixIndex;
 } /* namespace qwen4 */

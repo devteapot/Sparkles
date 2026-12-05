@@ -21,6 +21,8 @@
 #include "qwen4_kernels.h"
 #include "qwen4_tokenizer.h"
 #include "qwen4_bpe.h"
+#include "qwen4_backend.h"
+#include "core/sparkles_registry.h"
 #include "sparkles_jinja.h"
 #include "sparkles_json.h"
 #include "sparkles_scheduler.h"
@@ -45,8 +47,6 @@
 #include <vector>
 
 using namespace sparkles;
-
-bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms = nullptr);
 
 /* ============================================================================
  * Host FP64 Reference Helpers for Radix Sampler & Synthetic Qwen4 Model
@@ -549,7 +549,7 @@ static void test_paged_kv_and_hybrid_prefix_cache() {
     scfg.max_prefix_checkpoints = 8u;
     scfg.periodic_checkpoint_stride = 1024u;
 
-    SparklesScheduler sched(eng_pg, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng_pg), scfg);
 
     /* Submit prompt_a with explicit turn checkpoint at 2096 (past 2048 sparse boundary!) */
     RequestSpec req_a{};
@@ -691,7 +691,7 @@ static void test_continuous_batching_isolation() {
     scfg.mixed_prefill_quantum  = 32u; /* Forces multi-slice chunked prefill interleaved with active decodes! */
     scfg.max_prefix_checkpoints = 4u;
 
-    SparklesScheduler sched(eng_cb, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng_cb), scfg);
 
     /* Staggered arrivals mid-decode! */
     std::vector<std::shared_ptr<RequestHandle>> handles(NREQ);
@@ -820,7 +820,7 @@ static void test_hardened_edge_cases() {
     SchedulerConfig sc_pin{};
     sc_pin.max_prefix_checkpoints = 1u; /* Exactly 1 checkpoint slot -> exercises pinning! */
     sc_pin.periodic_checkpoint_stride = 0u;
-    SparklesScheduler sched_pin(eng_pin, sc_pin);
+    SparklesScheduler sched_pin(make_qwen4_backend_view(eng_pin), sc_pin);
 
     std::vector<int32_t> p1(64), p2(20), p3(48);
     for (int i = 0; i < 64; ++i) p1[i] = 10 + (i % 50);
@@ -1411,7 +1411,7 @@ static void test_paged_gqa8_qsa_and_sparse_fp8_prefill() {
     scfg.solo_prefill_quantum   = 256u;
     scfg.mixed_prefill_quantum  = 64u;
     scfg.max_prefix_checkpoints = 4u;
-    SparklesScheduler sched(eng_pg, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng_pg), scfg);
 
     /* Warm & evict dummy sessions so physical page pool order is thoroughly non-identity */
     for (int d = 0; d < 6; ++d) {
@@ -1579,7 +1579,7 @@ static void test_batch_mtp1_arbitrary_slots_and_stochastic_fallback() {
     scfg.solo_prefill_quantum   = 256u;
     scfg.mixed_prefill_quantum  = 64u;
     scfg.max_prefix_checkpoints = 6u;
-    SparklesScheduler sched(eng_mtp, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng_mtp), scfg);
 
     /* Submit 6 greedy requests (req 0 short so slot 0 finishes early -> remaining {1,2,3,4,5} are non-contiguous!) */
     std::vector<std::shared_ptr<RequestHandle>> handles(NREQ);
@@ -1718,7 +1718,7 @@ static void test_prefix_coalescing_and_burst_stream_decoder() {
     scfg.solo_prefill_quantum   = 256u;
     scfg.mixed_prefill_quantum  = 64u;
     scfg.max_prefix_checkpoints = 8u;
-    SparklesScheduler sched(eng, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng), scfg);
 
     /* Seed Prefix A into the radix prefix cache */
     {
@@ -1913,7 +1913,7 @@ static void test_speculative_checkpoint_preservation() {
     scfg.solo_prefill_quantum   = 256u;
     scfg.mixed_prefill_quantum  = 64u;
     scfg.max_prefix_checkpoints = 8u;
-    SparklesScheduler sched(eng_srv, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng_srv), scfg);
 
     /* 9A. Seed shared system prompt checkpoint at exact non-4-aligned turn anchor pos=73 */
     RequestSpec r_seed{};
@@ -2024,7 +2024,7 @@ static void test_ragged_paged_chunked_prefill() {
     scfg.solo_prefill_quantum   = 256u;
     scfg.mixed_prefill_quantum  = 128u;
     scfg.max_prefix_checkpoints = 6u;
-    SparklesScheduler sched(eng_srv, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng_srv), scfg);
 
     /* Scramble physical page pool first */
     for (int d = 0; d < 4; ++d) {
@@ -2229,7 +2229,7 @@ static void test_serving_batch_dflash2_and_gdn_state_bf16() {
     scfg.solo_prefill_quantum   = 1024u;
     scfg.mixed_prefill_quantum  = 128u;
     scfg.max_prefix_checkpoints = 8u;
-    SparklesScheduler sched(eng_srv, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng_srv), scfg);
 
     /* First run all 3 concurrently via scheduler (greedy) -> Fast Path A1.5 */
     std::vector<std::shared_ptr<RequestHandle>> hs(3);
@@ -2351,7 +2351,7 @@ static void test_serving_warmup_switch_spsc_and_cancel() {
     scfg.solo_prefill_quantum   = 1024u;
     scfg.mixed_prefill_quantum  = 128u;
     scfg.max_prefix_checkpoints = 0u;
-    SparklesScheduler sched(eng_srv, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng_srv), scfg);
 
     std::vector<std::shared_ptr<RequestHandle>> hs(8);
     for (int i = 0; i < 8; ++i) {
@@ -2452,7 +2452,7 @@ static void test_serving_warmup_switch_spsc_and_cancel() {
  * ============================================================================ */
 
 static void test_lossless_stochastic_spec_and_mixed_waves() {
-    printf("[Test 13] Lossless Stochastic Speculation (Chi-Sq / TV Equivalence, Seed Repro & Mixed T=0/T=0.6 Waves)...\n");
+    printf("[Test 14] Lossless Stochastic Speculation (Chi-Sq / TV Equivalence, Seed Repro & Mixed T=0/T=0.6 Waves)...\n");
 
     const uint32_t V = 64u;
     SyntheticModel sm;
@@ -2644,7 +2644,7 @@ static void test_lossless_stochastic_spec_and_mixed_waves() {
         scfg.solo_prefill_quantum   = 1024u;
         scfg.mixed_prefill_quantum  = 128u;
         scfg.max_prefix_checkpoints = 0u;
-        SparklesScheduler sched_mtp(eng_mtp, scfg);
+        SparklesScheduler sched_mtp(make_qwen4_backend_view(eng_mtp), scfg);
 
         auto run_mixed_c4 = [&](SparklesScheduler& sc, std::vector<std::vector<int32_t>>& outs) {
             std::vector<std::shared_ptr<RequestHandle>> hs(4);
@@ -2693,7 +2693,7 @@ static void test_lossless_stochastic_spec_and_mixed_waves() {
         Qwen4Engine* eng_df = sm.create_engine(o_df);
         assert(eng_df != nullptr);
 
-        SparklesScheduler sched_df(eng_df, scfg);
+        SparklesScheduler sched_df(make_qwen4_backend_view(eng_df), scfg);
         std::vector<std::vector<int32_t>> df_run1, df_run2;
         run_mixed_c4(sched_df, df_run1);
         const SchedulerStats df_st = sched_df.stats();
@@ -2719,7 +2719,7 @@ static void test_lossless_stochastic_spec_and_mixed_waves() {
  * ============================================================================ */
 
 static void test_2q_pinned_shared_prefix_cache() {
-    printf("[Test 14] 2Q Pinned Shared System-Prefix Cache under Periodic Long-Prompt Churn...\n");
+    printf("[Test 15] 2Q Pinned Shared System-Prefix Cache under Periodic Long-Prompt Churn...\n");
 
     const uint32_t V = 64u;
     SyntheticModel sm;
@@ -2755,7 +2755,7 @@ static void test_2q_pinned_shared_prefix_cache() {
     scfg.periodic_checkpoint_stride  = 48u; /* Every 48 tok -> long prompts generate 4 periodic checkpoints each! */
     scfg.protected_prefix_max_tokens = 64u; /* Short 32-tok shared system prefix <= 64 -> protected tier! */
     scfg.protected_prefix_fraction   = 0.5;
-    SparklesScheduler sched(eng_srv, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng_srv), scfg);
 
     std::mt19937 rng(141414u);
     std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
@@ -2842,7 +2842,7 @@ static void test_2q_pinned_shared_prefix_cache() {
  * ============================================================================ */
 
 static void test_srpt_prefill_scheduling_and_anti_starvation() {
-    printf("[Test 15] SRPT (Shortest-Remaining-Prefill-First) & Bounded Anti-Starvation Aging...\n");
+    printf("[Test 16] SRPT (Shortest-Remaining-Prefill-First) & Bounded Anti-Starvation Aging...\n");
 
     const uint32_t V = 64u;
     SyntheticModel sm;
@@ -2891,7 +2891,7 @@ static void test_srpt_prefill_scheduling_and_anti_starvation() {
     scfg.max_prefix_checkpoints     = 0u;
     scfg.periodic_checkpoint_stride = 0u;
     scfg.srpt_max_skip_waves        = 3u;
-    SparklesScheduler sched(eng_srv, scfg);
+    SparklesScheduler sched(make_qwen4_backend_view(eng_srv), scfg);
 
     std::vector<std::shared_ptr<RequestHandle>> hs(4);
     for (int i = 0; i < 4; ++i) {
@@ -3094,6 +3094,182 @@ static int run_tokenizer_cli(const std::string& tok_dir, const std::string& mode
     return 1;
 }
 
+/* ============================================================================
+ * Test 13: Multi-Model Registry, CLI Option Validation & Pure Paged-KV Backend
+ * (Verifies SparklesScheduler + BackendRegistry work for non-Qwen4 pure-KV
+ *  models with custom kv_page_tokens=32 and uses_state_snapshots=false!)
+ * ============================================================================ */
+
+namespace {
+
+class MockPagedKvBackend final : public SparklesBackend {
+public:
+    static constexpr int32_t MOCK_EOS = 99;
+
+    MockPagedKvBackend() {
+        caps_.model_arch           = "mock_transformer";
+        caps_.default_model_name   = "Mock-Transformer";
+        caps_.max_batch            = 4u;
+        caps_.max_ctx              = 512u;
+        caps_.vocab_size           = 128u;
+        caps_.prefill_chunk_cap    = 128u;
+        caps_.paged_kv             = true;
+        caps_.kv_page_tokens       = 32u;
+        caps_.kv_pool_pages        = 32u;
+        caps_.max_pages_per_seq    = 16u;
+        caps_.uses_state_snapshots = false;
+        caps_.eos_token_ids        = {MOCK_EOS};
+        pos_.assign(caps_.max_batch, 0u);
+        last_tok_.assign(caps_.max_batch, 0);
+        pages_.resize(caps_.max_batch);
+    }
+
+    const BackendCapabilities& caps() const override { return caps_; }
+    double gpu_allocated_gb() const override { return 0.0; }
+    void sync_stream() override {}
+
+    void reset_session(uint32_t sess) override {
+        pos_[sess] = 0u;
+        last_tok_[sess] = 0;
+        pages_[sess].clear();
+    }
+
+    uint32_t session_pos(uint32_t sess) const override { return pos_[sess]; }
+
+    bool set_session_pages(uint32_t sess, const int32_t* pages, uint32_t num_pages) override {
+        pages_[sess].assign(pages, pages + num_pages);
+        return true;
+    }
+
+    bool copy_kv_page(int32_t dst_page, int32_t src_page) override {
+        (void)dst_page; (void)src_page;
+        ++copy_page_calls;
+        return true;
+    }
+
+    bool restore_snapshot(uint32_t sess, BackendSnapshot snap, uint32_t restored_pos) override {
+        assert(snap == nullptr); /* Pure paged-KV model has no hybrid snapshot buffer */
+        pos_[sess] = restored_pos;
+        ++restore_calls;
+        return true;
+    }
+
+    bool prefill_chunk(uint32_t sess, const int32_t* tokens, uint32_t T,
+                       bool compute_next_token, const SamplingParams*,
+                       int32_t* next_token_out, bool) override {
+        pos_[sess] += T;
+        if (T > 0u) last_tok_[sess] = tokens[T - 1u];
+        if (compute_next_token && next_token_out) {
+            *next_token_out = next_output(sess);
+        }
+        return true;
+    }
+
+    bool decode_batch(uint32_t B, const uint32_t* slot_ids, const int32_t* input_tokens,
+                      const SamplingParams*, int32_t* next_tokens_out) override {
+        if (B > max_decode_batch_seen) max_decode_batch_seen = B;
+        for (uint32_t i = 0u; i < B; ++i) {
+            const uint32_t s = slot_ids[i];
+            pos_[s] += 1u;
+            last_tok_[s] = input_tokens[i];
+            next_tokens_out[i] = next_output(s);
+        }
+        return true;
+    }
+
+    uint32_t copy_page_calls       = 0u;
+    uint32_t restore_calls         = 0u;
+    uint32_t max_decode_batch_seen = 0u;
+
+private:
+    int32_t next_output(uint32_t sess) const {
+        /* Deterministic synthetic next token; emits EOS once pos reaches 45 (during batched decode) */
+        return (pos_[sess] >= 45u) ? MOCK_EOS : (int32_t)((last_tok_[sess] + 1) % 90 + 1);
+    }
+
+    BackendCapabilities               caps_{};
+    std::vector<uint32_t>             pos_;
+    std::vector<int32_t>              last_tok_;
+    std::vector<std::vector<int32_t>> pages_;
+};
+
+} /* anonymous namespace */
+
+static void test_multi_model_registry_and_backend_boundary() {
+    printf("[Test 13] Multi-Model BackendRegistry, CLI Validation & Pure Paged-KV (32-tok page) Scheduler...\n");
+
+    register_builtin_backends();
+    const auto& reg = BackendRegistry::instance();
+    assert(reg.find("qwen4") != nullptr);
+
+    std::string err;
+    const BackendFactory* f_auto = reg.resolve("auto", "/tmp/dummy_model.q4gb10", err);
+    assert(f_auto != nullptr && strcmp(f_auto->arch_name(), "qwen4") == 0);
+    assert(strcmp(f_auto->default_model_name(), "Qwen4-35B-A3B") == 0);
+
+    const BackendFactory* f_explicit = reg.resolve("qwen4", "/tmp/anything", err);
+    assert(f_explicit == f_auto);
+
+    const BackendFactory* f_bad = reg.resolve("nonexistent_arch", "/tmp/dummy.q4gb10", err);
+    assert(f_bad == nullptr && err.find("Unknown --arch") != std::string::npos);
+
+    /* Validate Qwen4 CLI argument parser accepts valid flags and rejects unknown flags */
+    assert(f_auto->validate_options({"--kv-nvfp4", "--gdn-state-bf16", "--mtp", "1", "--suffix-spec"}, err));
+    assert(!f_auto->validate_options({"--definitely-not-a-valid-flag"}, err));
+    assert(err.find("Unknown option") != std::string::npos);
+
+    /* Drive SparklesScheduler with a pure paged-KV (32-tok/page, uses_state_snapshots=false) mock backend */
+    MockPagedKvBackend mock;
+    SchedulerConfig scfg{};
+    scfg.max_prefix_checkpoints = 8u;
+    scfg.mixed_prefill_quantum  = 64u;
+    scfg.solo_prefill_quantum   = 128u;
+    SparklesScheduler sched(&mock, scfg);
+
+    /* Build a 40-token prompt (1 full 32-tok page + 8-tok partial tail) */
+    std::vector<int32_t> base40(40u);
+    for (uint32_t i = 0u; i < 40u; ++i) base40[i] = (int32_t)(10u + i);
+
+    RequestSpec r1{};
+    r1.prompt_tokens = base40;
+    r1.max_tokens = 1u; /* Ends at exact pos=40 (1 full 32-tok page + 8-tok partial tail) */
+    auto h1 = sched.submit(r1);
+    while (sched.has_pending_work()) sched.step_once();
+    assert(h1->done.load());
+
+    /* Submit two concurrent requests sharing base40 prefix (+ distinct suffixes):
+     * - One hits warm IDLE slot 0 directly (CoW copies shared partial tail page!)
+     * - The other restores the archived 40-token checkpoint into slot 1 with snap==nullptr!
+     * - Both decode together in a B=2 batched decode step! */
+    RequestSpec r2{}, r3{};
+    r2.prompt_tokens = base40;
+    r2.prompt_tokens.push_back(71);
+    r2.prompt_tokens.push_back(72);
+    r2.max_tokens = 4u;
+
+    r3.prompt_tokens = base40;
+    r3.prompt_tokens.push_back(81);
+    r3.prompt_tokens.push_back(82);
+    r3.max_tokens = 4u;
+
+    auto h2 = sched.submit(r2);
+    auto h3 = sched.submit(r3);
+    while (sched.has_pending_work()) sched.step_once();
+    assert(h2->done.load() && h3->done.load());
+
+    SchedulerStats st = sched.stats();
+    assert(st.slot_affinity_hits >= 1u);
+    assert(st.prefix_cache_hits >= 2u);
+    assert(mock.restore_calls >= 1u);
+    assert(mock.copy_page_calls >= 1u);
+    assert(mock.max_decode_batch_seen >= 2u);
+
+    printf("  PASS: BackendRegistry dispatch, Qwen4 CLI validation, and pure paged-KV 32-tok backend "
+           "(slot_hits=%llu, ckpt_restores=%u, cow_copies=%u, max_B=%u)\n",
+           (unsigned long long)st.slot_affinity_hits, mock.restore_calls,
+           mock.copy_page_calls, mock.max_decode_batch_seen);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -3112,6 +3288,7 @@ int main(int argc, char** argv) {
     test_ragged_paged_chunked_prefill();
     test_serving_batch_dflash2_and_gdn_state_bf16();
     test_serving_warmup_switch_spsc_and_cancel();
+    test_multi_model_registry_and_backend_boundary();
     test_lossless_stochastic_spec_and_mixed_waves();
     test_2q_pinned_shared_prefix_cache();
     test_srpt_prefill_scheduling_and_anti_starvation();

@@ -1,77 +1,36 @@
 #pragma once
 /*
  * Self-contained, zero-dependency C++17 Qwen4 Tiktoken BPE Tokenizer,
- * Qwen4 Chat Protocol Encoder, and Streaming UTF-8 / <think> Decoder.
+ * Qwen4 Chat Protocol Encoder, and Streaming UTF-8 / <think> / <tool_call> Decoder.
  *
+ * Implements sparkles::SparklesTokenizer and sparkles::SparklesStreamDecoder.
  * Matches HF models/Qwen4-35B-A3B:
  *   - tiktoken.model (248,044 BPE ranks)
  *   - tokenizer_config.json (276 special/reserved slots -> 248,320 vocab)
  *   - tokenization_qwen4.py + encoding_qwen4.py chat protocol
  */
 
+#include "core/sparkles_tokenizer.h"
+
 #include <stdint.h>
 #include <stddef.h>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace sparkles {
 
-struct ChatToolCall {
-    std::string id;
-    std::string name;
-    std::vector<std::pair<std::string, std::string>> arguments; /* ordered (key, rendered_text) */
-    std::string raw_xml_override; /* Optional verified raw XML body from replay cache */
-};
-
-struct ChatMessage {
-    std::string role;              /* "system", "developer", "user", "assistant", "tool" */
-    std::string content;
-    std::string reasoning_content; /* Optional historical reasoning */
-    bool        has_reasoning = false;
-    std::vector<ChatToolCall> tool_calls;
-    std::string               tool_call_id;
-};
-
-struct ChatTemplateOptions {
-    bool        add_generation_prompt = true;
-    int         enable_thinking       = -1;   /* -1 = unset (default), 0 = false, 1 = true */
-    std::string reasoning_effort;             /* "", "xhigh", "high", "low", "off" */
-    bool        preserve_thinking     = true;
-    std::vector<std::string> tools_json;      /* Normalized tool specs serialized as JSON */
-};
-
-struct ProtocolBoundary {
-    uint32_t key_byte_offset = 0u; /* Exact offset in rendered_bytes / visible_bytes */
-    uint32_t token_offset    = 0u; /* Exact offset in token_ids (preserves per-segment allow_special!) */
-};
-
-struct RenderedChat {
-    std::vector<int32_t>          token_ids;
-    std::string                   rendered_bytes;            /* Canonical P/D-framed structural key (exact) */
-    std::string                   visible_bytes;             /* Canonical P/D-framed visible key (<think>-aware) */
-    std::string                   visible_prefix_before_gen; /* Canonical visible key up to "<|im_start|>assistant\n" */
-    std::vector<uint32_t>         turn_token_offsets;        /* Exact token offsets at turn boundaries */
-    std::vector<uint32_t>         turn_byte_offsets;         /* Exact rendered_bytes offsets at turn boundaries */
-    std::vector<uint32_t>         turn_vis_offsets;          /* Exact visible_bytes offsets at turn boundaries */
-    std::vector<ProtocolBoundary> rendered_boundaries;       /* Safe protocol boundaries in rendered_bytes */
-    std::vector<ProtocolBoundary> visible_boundaries;        /* Safe protocol boundaries in visible_bytes */
-    bool                          thinking_prefilled_open = true; /* True if prompt ends with "<think>" (no "</think>") */
-    bool                          truncated_by_limit      = false;
-};
-
-class Qwen4Tokenizer {
+class Qwen4Tokenizer : public SparklesTokenizer {
 public:
     Qwen4Tokenizer() = default;
 
     /* Load tiktoken.model + tokenizer_config.json from tokenizer_dir */
-    bool load(const std::string& tokenizer_dir);
-    bool is_loaded() const { return loaded_; }
+    bool load(const std::string& tokenizer_dir) override;
+    bool is_loaded() const override { return loaded_; }
 
-    uint32_t vocab_size() const { return (uint32_t)decoder_.size(); }
-    int32_t  eos_id() const { return eos_id_; }
+    uint32_t vocab_size() const override { return (uint32_t)decoder_.size(); }
+    int32_t  eos_id() const override { return eos_id_; }
     int32_t  pad_id() const { return pad_id_; }
     int32_t  im_start_id() const { return im_start_id_; }
     int32_t  im_end_id() const { return im_end_id_; }
@@ -80,31 +39,47 @@ public:
     int32_t  tool_call_open_id() const { return tool_call_open_id_; }
     int32_t  tool_call_close_id() const { return tool_call_close_id_; }
 
+    std::string summary_info() const override;
+    const char* native_chat_template_alias() const override { return "qwen4"; }
+    const char* native_chat_mode_name() const override { return "qwen4_native"; }
+    bool        is_valid_reasoning_effort(const std::string& effort) const override {
+        return effort.empty() || effort == "off" || effort == "low" ||
+               effort == "high" || effort == "xhigh";
+    }
+    const char* valid_reasoning_efforts_desc() const override {
+        return "off, low, high, xhigh";
+    }
+
     /* Encode UTF-8 text to token IDs.
      * allow_special == false matches tiktoken disallowed_special=() (anti-injection for data).
      * allow_special == true  matches tiktoken allowed_special="all" (protocol scaffolding). */
-    std::vector<int32_t> encode(std::string_view text, bool allow_special = true) const;
+    std::vector<int32_t> encode(std::string_view text, bool allow_special = true) const override;
 
     /* Bounded encode: appends into out, returning false immediately if out.size() exceeds max_tokens. */
     bool encode_bounded(std::string_view text, bool allow_special, size_t max_tokens,
-                        std::vector<int32_t>& out) const;
+                        std::vector<int32_t>& out) const override;
 
     /* Decode token ID(s) back to raw UTF-8 bytes */
-    std::string decode_token_bytes(int32_t token_id) const;
-    std::string decode(const std::vector<int32_t>& token_ids, bool skip_special = false) const;
-    bool        is_special_token(int32_t token_id) const;
+    std::string decode_token_bytes(int32_t token_id) const override;
+    std::string decode(const std::vector<int32_t>& token_ids, bool skip_special = false) const override;
+    bool        is_special_token(int32_t token_id) const override;
 
     /* Render & tokenize OpenAI chat messages following exact Qwen4ChatEncoder protocol.
      * If max_tokens > 0 and token count exceeds max_tokens, stops early with truncated_by_limit=true. */
     RenderedChat apply_chat_template(const std::vector<ChatMessage>& messages,
                                      const ChatTemplateOptions& opts = ChatTemplateOptions{},
-                                     size_t max_tokens = 0u) const;
+                                     size_t max_tokens = 0u) const override;
+
+    void annotate_jinja_render(RenderedChat& rendered) const override;
 
     /* Build canonical visible transcript key for a completed assistant turn (strips <think>...</think>,
      * trims outer whitespace matching Qwen4ChatEncoder, stops strictly before <|im_end|>). */
     std::string build_completed_turn_visible_key(const std::string& visible_prefix_before_gen,
                                                  const std::vector<int32_t>& generated_tokens,
-                                                 bool thinking_prefilled_open) const;
+                                                 bool thinking_prefilled_open) const override;
+
+    std::unique_ptr<SparklesStreamDecoder> create_stream_decoder(
+        const StreamDecoderOptions& opts) const override;
 
 private:
     bool encode_ordinary_bounded(std::string_view text, size_t max_tokens, std::vector<int32_t>& out) const;
@@ -141,41 +116,11 @@ private:
     std::vector<SpecialEntry> specials_by_first_[256];
 };
 
-/* Map: function_name -> (parameter_name -> JSON Schema type string: "string", "integer", etc.) */
-using ToolParamSchemaMap = std::unordered_map<std::string, std::unordered_map<std::string, std::string>>;
-
-struct ToolCallDelta {
-    uint32_t    index = 0u;
-    std::string id;              /* Non-empty only on opening delta */
-    std::string name;            /* Non-empty only on opening delta */
-    std::string arguments_delta; /* Incremental JSON fragment */
-    bool        is_open = false; /* True on opening chunk */
-};
-
-struct CompletedToolCall {
-    uint32_t    index = 0u;
-    std::string id;
-    std::string name;
-    std::string arguments_json;
-    std::string raw_xml_body;    /* Exact body after leading '\n' inside <tool_call>...</tool_call> */
-};
-
-enum class ToolChoiceMode {
-    NONE = 0,
-    AUTO,
-    REQUIRED,
-    NAMED
-};
-
-struct ToolPolicy {
-    ToolChoiceMode                  mode = ToolChoiceMode::NONE;
-    std::unordered_set<std::string> allowed_names;
-    std::string                     required_name;
-};
-
 /* Streaming UTF-8 + <think>...</think> + Qwen4 <tool_call> Partial JSON + Stop-Sequence processor */
-class StreamTextDecoder {
+class StreamTextDecoder : public SparklesStreamDecoder {
 public:
+    using Delta = StreamDelta;
+
     StreamTextDecoder(const Qwen4Tokenizer* tok,
                       bool start_in_think,
                       std::vector<std::string> stop_seqs,
@@ -186,23 +131,16 @@ public:
                       uint64_t call_id_seed = 0ull,
                       ToolPolicy tool_policy = {});
 
-    struct Delta {
-        std::string                reasoning;
-        std::string                content;
-        std::vector<ToolCallDelta> tool_call_deltas;
-        bool                       hit_stop = false;
-    };
-
     /* Push one generated token ID; emits strictly valid UTF-8 deltas and incremental JSON tool-call deltas. */
-    Delta push_token(int32_t token_id);
+    Delta push_token(int32_t token_id) override;
 
     /* Flush any buffered text at end of generation (replaces incomplete UTF-8 tails with U+FFFD). */
-    Delta finish();
+    Delta finish() override;
 
-    bool has_tool_calls() const { return !completed_calls_.empty(); }
-    bool has_tool_error() const { return !tc_error_.empty(); }
-    const std::string& tool_error() const { return tc_error_; }
-    const std::vector<CompletedToolCall>& completed_tool_calls() const { return completed_calls_; }
+    bool has_tool_calls() const override { return !completed_calls_.empty(); }
+    bool has_tool_error() const override { return !tc_error_.empty(); }
+    const std::string& tool_error() const override { return tc_error_; }
+    const std::vector<CompletedToolCall>& completed_tool_calls() const override { return completed_calls_; }
 
 private:
     enum TcState {

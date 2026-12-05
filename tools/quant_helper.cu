@@ -14,7 +14,7 @@
  *        tools/quant_helper.cu -o build/quant_helper
  */
 
-#include "../src/q4gb10_format.h"
+#include "../src/models/qwen4/q4gb10_format.h"
 
 #include <cuda_runtime.h>
 #include <cuda_fp4.h>

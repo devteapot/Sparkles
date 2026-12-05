@@ -1,18 +1,22 @@
 /*
  * Sparkles Serving Engine — Lightweight OpenAI-Compatible HTTP/1.1 & SSE Server
- * for Qwen/Qwen4-35B-A3B on NVIDIA DGX Spark (GB10, sm_121a).
+ * for bespoke SM121 CUDA model backends on NVIDIA DGX Spark (GB10, sm_121a).
  *
  * Zero heavy external dependencies (pure POSIX sockets + bounded C++17 worker pool).
+ * Model-agnostic outer serving shell operating strictly through SparklesBackend,
+ * SparklesTokenizer, and BackendRegistry (--arch <auto|qwen4|...>).
+ *
  * Endpoints:
  *   - GET  /health
  *   - GET  /v1/models
- *   - POST /v1/chat/completions  (streaming SSE + non-streaming, <think> separation,
+ *   - POST /v1/chat/completions  (streaming SSE + non-streaming, reasoning separation,
  *                                 stop sequences, GPU radix sampling, cached_tokens)
  *   - POST /v1/completions       (streaming SSE + non-streaming, raw non-chat decode)
  */
 
-#include "qwen4_config.h"
-#include "qwen4_bpe.h"
+#include "core/sparkles_backend.h"
+#include "core/sparkles_registry.h"
+#include "core/sparkles_tokenizer.h"
 #include "sparkles_jinja.h"
 #include "sparkles_json.h"
 #include "sparkles_scheduler.h"
@@ -53,8 +57,6 @@
 #include <vector>
 
 using namespace sparkles;
-
-bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms = nullptr);
 
 namespace {
 
@@ -156,14 +158,14 @@ private:
 class AsyncSseWorker;
 
 struct ServerContext {
-    Qwen4Engine*         engine     = nullptr;
+    SparklesBackend*     backend    = nullptr;
     SparklesScheduler*   scheduler  = nullptr;
-    Qwen4Tokenizer*      tokenizer  = nullptr;
+    SparklesTokenizer*   tokenizer  = nullptr;
     ToolReplayCache*     tool_cache = nullptr;
     AsyncSseWorker*      sse_worker = nullptr;
     const JinjaTemplate* jinja_tpl  = nullptr;
     bool                 use_jinja  = false;
-    std::string          model_name = "Qwen4-35B-A3B";
+    std::string          model_name;
     int64_t              created_ts = 0;
 };
 
@@ -238,8 +240,8 @@ struct SseConnection {
 
     int                                fd = -1;
     bool                               is_chat = true;
-    std::shared_ptr<RequestHandle>     handle;
-    std::unique_ptr<StreamTextDecoder> decoder;
+    std::shared_ptr<RequestHandle>         handle;
+    std::unique_ptr<SparklesStreamDecoder> decoder;
     ToolReplayCache*                   tool_cache = nullptr;
     ToolChoiceMode                     req_tool_mode = ToolChoiceMode::NONE;
 
@@ -324,7 +326,7 @@ public:
     }
 
 private:
-    static void append_chat_delta(SseConnection& c, const StreamTextDecoder::Delta& d) {
+    static void append_chat_delta(SseConnection& c, const StreamDelta& d) {
         if (!d.reasoning.empty() || !d.content.empty()) {
             c.out_buf.append(c.chunk_prefix);
             bool first_f = true;
@@ -1031,8 +1033,8 @@ static bool parse_stop_sequences(const JsonValue& root, std::vector<std::string>
     return false;
 }
 
-static bool parse_sampling_params(const JsonValue& root, Qwen4SamplingParams& sp, std::string& err) {
-    sp = Qwen4SamplingParams{};
+static bool parse_sampling_params(const JsonValue& root, SamplingParams& sp, std::string& err) {
+    sp = SamplingParams{};
 
     if (const JsonValue* tv = root.get("temperature")) {
         if (!tv->is_null()) {
@@ -1144,16 +1146,17 @@ static std::string build_usage_json(uint32_t prompt_toks, uint32_t comp_toks, ui
 }
 
 static void handle_health(int fd, const ServerContext& ctx) {
+    const BackendCapabilities& caps = ctx.backend->caps();
     SchedulerStats st = ctx.scheduler->stats();
     std::ostringstream oss;
     oss << "{"
         << "\"status\":\"ok\","
         << "\"model\":" << json_escape(ctx.model_name) << ","
-        << "\"max_batch\":" << qwen4_engine_max_batch(ctx.engine) << ","
-        << "\"max_ctx\":" << qwen4_engine_max_ctx(ctx.engine) << ","
-        << "\"paged_kv\":" << (qwen4_engine_is_paged_kv(ctx.engine) ? "true" : "false") << ","
-        << "\"kv_fp8\":" << (qwen4_engine_is_kv_fp8(ctx.engine) ? "true" : "false") << ","
-        << "\"kv_nvfp4\":" << (qwen4_engine_is_kv_nvfp4(ctx.engine) ? "true" : "false") << ","
+        << "\"model_arch\":" << json_escape(caps.model_arch) << ","
+        << "\"max_batch\":" << caps.max_batch << ","
+        << "\"max_ctx\":" << caps.max_ctx << ","
+        << "\"paged_kv\":" << (caps.paged_kv ? "true" : "false") << ","
+        << "\"kv_page_tokens\":" << caps.kv_page_tokens << ","
         << "\"active_slots\":" << st.active_slots << ","
         << "\"decoding_slots\":" << st.decoding_slots << ","
         << "\"prefilling_slots\":" << st.prefilling_slots << ","
@@ -1171,16 +1174,20 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"spec_batch_mtp_steps\":" << st.spec_batch_mtp_steps << ","
         << "\"spec_drafted_tokens\":" << st.spec_drafted_tokens << ","
         << "\"spec_accepted_tokens\":" << st.spec_accepted_tokens << ","
-        << "\"prefix_coalesce_hits\":" << st.prefix_coalesce_hits << ","
-        << "\"dflash2\":" << (qwen4_engine_has_dflash2(ctx.engine) ? "true" : "false") << ","
-        << "\"dflash2_nvfp4\":" << (qwen4_engine_has_dflash2_nvfp4(ctx.engine) ? "true" : "false") << ","
-        << "\"batch_dflash2\":" << (qwen4_engine_has_batch_dflash2(ctx.engine) ? "true" : "false") << ","
-        << "\"batch_dflash2_cap\":" << qwen4_engine_batch_dflash2_cap(ctx.engine) << ","
-        << "\"gdn_state_bf16\":" << (qwen4_engine_is_gdn_state_bf16(ctx.engine) ? "true" : "false") << ","
-        << "\"batch_mtp\":" << (qwen4_engine_has_batch_mtp(ctx.engine) ? "true" : "false") << ","
-        << "\"batch_mtp_cap\":" << qwen4_engine_batch_mtp_cap(ctx.engine) << ","
-        << "\"chat_template_mode\":" << json_escape(ctx.use_jinja ? "jinja" : "qwen4_native") << ","
-        << "\"gpu_allocated_gb\":" << qwen4_engine_gpu_allocated_gb(ctx.engine)
+        << "\"prefix_coalesce_hits\":" << st.prefix_coalesce_hits << ",";
+    for (const HealthField& hf : ctx.backend->extra_health_fields()) {
+        oss << json_escape(hf.key) << ":";
+        switch (hf.kind) {
+            case HealthField::Kind::BOOL:   oss << (hf.bval ? "true" : "false"); break;
+            case HealthField::Kind::UINT64: oss << hf.uval; break;
+            case HealthField::Kind::DOUBLE: oss << hf.dval; break;
+            case HealthField::Kind::STRING: oss << json_escape(hf.sval); break;
+        }
+        oss << ",";
+    }
+    oss << "\"chat_template_mode\":"
+        << json_escape(ctx.use_jinja ? "jinja" : ctx.tokenizer->native_chat_mode_name()) << ","
+        << "\"gpu_allocated_gb\":" << ctx.backend->gpu_allocated_gb()
         << "}";
     send_json_response(fd, 200, "OK", oss.str());
 }
@@ -1710,15 +1717,8 @@ static bool render_via_jinja(const ServerContext& ctx,
         }
     }
 
-    /* Detect open <think> suffix from trailing template-authored token ID */
-    out.thinking_prefilled_open =
-        (!out.token_ids.empty() && out.token_ids.back() == ctx.tokenizer->think_open_id());
-    const int32_t im_start = ctx.tokenizer->im_start_id();
-    for (size_t i = 1u; i < out.token_ids.size(); ++i) {
-        if (out.token_ids[i] == im_start) {
-            out.turn_token_offsets.push_back((uint32_t)i);
-        }
-    }
+    /* Let the model's tokenizer adapter annotate open reasoning tags & turn boundaries */
+    ctx.tokenizer->annotate_jinja_render(out);
     return true;
 }
 
@@ -1746,7 +1746,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         return;
     }
 
-    const uint32_t max_ctx = qwen4_engine_max_ctx(ctx.engine);
+    const uint32_t max_ctx = ctx.backend->caps().max_ctx;
     const size_t max_prompt_bytes = (size_t)max_ctx * 16u;
     size_t total_text_bytes = 0u;
     for (const auto& tj : ptools.tools_json) total_text_bytes += tj.size();
@@ -1832,9 +1832,10 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
 
     ChatTemplateOptions topts{};
     topts.tools_json = ptools.tools_json;
-    auto valid_effort = [](const std::string& e) -> bool {
-        return e.empty() || e == "off" || e == "low" || e == "high" || e == "xhigh";
+    auto valid_effort = [&](const std::string& e) -> bool {
+        return ctx.tokenizer->is_valid_reasoning_effort(e);
     };
+    const std::string valid_efforts_msg = std::string("must be one of: ") + ctx.tokenizer->valid_reasoning_efforts_desc();
     const JsonValue* ctk = body.get("chat_template_kwargs");
     if (ctk) {
         if (!ctk->is_null()) {
@@ -1859,7 +1860,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
                     }
                     if (!valid_effort(re2->sval)) {
                         send_error(fd, 400, "Bad Request",
-                                   "'chat_template_kwargs.reasoning_effort' must be one of: off, low, high, xhigh");
+                                   "'chat_template_kwargs.reasoning_effort' " + valid_efforts_msg);
                         return;
                     }
                     topts.reasoning_effort = re2->sval;
@@ -1893,7 +1894,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             }
             if (!valid_effort(re->sval)) {
                 send_error(fd, 400, "Bad Request",
-                           "'reasoning_effort' must be one of: off, low, high, xhigh");
+                           "'reasoning_effort' " + valid_efforts_msg);
                 return;
             }
             topts.reasoning_effort = re->sval;
@@ -1915,7 +1916,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         }
     }
 
-    /* Bounded tokenization via Jinja template (when active) or native Qwen4 anti-injection encoder */
+    /* Bounded tokenization via Jinja template (when active) or native model chat encoder */
     RenderedChat rendered{};
     if (ctx.use_jinja && ctx.jinja_tpl) {
         std::string rerr;
@@ -1951,7 +1952,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     }
     max_tokens = std::min(max_tokens, max_ctx);
 
-    Qwen4SamplingParams sp{};
+    SamplingParams sp{};
     if (!parse_sampling_params(body, sp, perr)) {
         send_error(fd, 400, "Bad Request", perr);
         return;
@@ -1985,7 +1986,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     spec.sampling          = sp;
     spec.ignore_eos        = body.bool_or("ignore_eos", false);
 
-    const Qwen4Tokenizer* tok = ctx.tokenizer;
+    const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
     const bool think_open = rendered.thinking_prefilled_open;
     spec.build_visible_completion = [tok, vis_pre_gen, think_open](
@@ -2013,15 +2014,22 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     const int64_t created = unix_timestamp();
     const ToolChoiceMode req_tool_mode = ptools.policy.mode;
 
+    StreamDecoderOptions dopts{};
+    dopts.start_in_think       = rendered.thinking_prefilled_open;
+    dopts.stop_seqs            = stop_seqs;
+    dopts.skip_special_in_text = true;
+    dopts.split_think          = true;
+    dopts.parse_tool_calls     = ptools.parse_tool_calls;
+    dopts.tool_param_types     = std::move(ptools.param_types);
+    dopts.call_id_seed         = req_seq;
+    dopts.tool_policy          = std::move(ptools.policy);
+
     if (stream && ctx.sse_worker) {
         auto conn = std::make_unique<SseConnection>();
         conn->fd            = fd;
         conn->is_chat       = true;
         conn->handle        = std::move(handle);
-        conn->decoder       = std::make_unique<StreamTextDecoder>(
-            tok, rendered.thinking_prefilled_open, stop_seqs, true, true,
-            ptools.parse_tool_calls, std::move(ptools.param_types), req_seq,
-            std::move(ptools.policy));
+        conn->decoder       = tok->create_stream_decoder(dopts);
         conn->tool_cache    = ctx.tool_cache;
         conn->req_tool_mode = req_tool_mode;
         conn->prompt_toks   = (uint32_t)rendered.token_ids.size();
@@ -2053,9 +2061,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         return;
     }
 
-    StreamTextDecoder decoder(tok, rendered.thinking_prefilled_open, stop_seqs, true, true,
-                              ptools.parse_tool_calls, std::move(ptools.param_types), req_seq,
-                              std::move(ptools.policy));
+    std::unique_ptr<SparklesStreamDecoder> decoder_ptr = tok->create_stream_decoder(dopts);
+    SparklesStreamDecoder& decoder = *decoder_ptr;
 
     auto record_completed_tools = [&]() {
         if (!ctx.tool_cache) return;
@@ -2197,7 +2204,7 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
         return;
     }
 
-    const uint32_t max_ctx = qwen4_engine_max_ctx(ctx.engine);
+    const uint32_t max_ctx = ctx.backend->caps().max_ctx;
     const uint32_t vocab_sz = ctx.tokenizer->vocab_size();
     RequestSpec spec{};
     std::string prompt_str;
@@ -2283,13 +2290,20 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
     const std::string cmpl_id = "cmpl-" + std::to_string(g_cmpl_counter.fetch_add(1ull));
     const int64_t created = unix_timestamp();
 
+    /* Explicit non-chat decoding mode: split_think=false so reasoning tags & text are NEVER dropped! */
+    StreamDecoderOptions raw_dopts{};
+    raw_dopts.start_in_think       = false;
+    raw_dopts.stop_seqs            = stop_seqs;
+    raw_dopts.skip_special_in_text = false;
+    raw_dopts.split_think          = false;
+    raw_dopts.parse_tool_calls     = false;
+
     if (stream && ctx.sse_worker) {
         auto conn = std::make_unique<SseConnection>();
         conn->fd          = fd;
         conn->is_chat     = false;
         conn->handle      = std::move(handle);
-        /* Explicit non-chat decoding mode: split_think=false so <think> tags & text are NEVER dropped! */
-        conn->decoder     = std::make_unique<StreamTextDecoder>(ctx.tokenizer, false, stop_seqs, false, false);
+        conn->decoder     = ctx.tokenizer->create_stream_decoder(raw_dopts);
         conn->prompt_toks = init_prompt_toks;
 
         conn->chunk_prefix.reserve(cmpl_id.size() + req_model.size() + 128u);
@@ -2319,8 +2333,8 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
         return;
     }
 
-    /* Explicit non-chat decoding mode: split_think=false so <think> tags & text are NEVER dropped! */
-    StreamTextDecoder decoder(ctx.tokenizer, false, stop_seqs, false, false);
+    std::unique_ptr<SparklesStreamDecoder> decoder_ptr = ctx.tokenizer->create_stream_decoder(raw_dopts);
+    SparklesStreamDecoder& decoder = *decoder_ptr;
 
     std::string full_text = echo ? prompt_str : "";
     uint32_t prompt_toks = init_prompt_toks;
@@ -2529,63 +2543,50 @@ private:
 };
 
 static void print_usage(const char* prog) {
+    const auto& reg = BackendRegistry::instance();
     fprintf(stderr,
-        "Usage: %s --model <path.q4gb10> --tokenizer-dir <hf_dir> [options]\n"
+        "Usage: %s --model <path> [--arch <auto|%s>] [options]\n"
         "Serving Options:\n"
+        "  --arch <name>                Model backend architecture: auto, %s (default: auto)\n"
+        "  --model <path>               Path to model checkpoint file/dir (required)\n"
         "  --host <ip>                  Bind address (default: 127.0.0.1)\n"
         "  --port <port>                TCP listen port (default: 8000)\n"
-        "  --model-name <name>          Served model ID for /v1/models (default: Qwen4-35B-A3B)\n"
-        "  --tokenizer-dir <dir>        HF dir with tiktoken.model + tokenizer_config.json\n"
-        "  --chat-template <arg>        Jinja .jinja file path, 'auto', or 'qwen4' (default: auto)\n"
+        "  --model-name <name>          Served model ID for /v1/models (default: backend default)\n"
+        "  --tokenizer-dir <dir>        Tokenizer directory (default: backend default)\n"
+        "  --chat-template <arg>        Jinja .jinja file path, 'auto', 'native', or backend alias (default: auto)\n"
         "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 16)\n"
         "  --max-ctx <N>                Max context length per request (default: 16384)\n"
         "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256)\n"
         "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: 4096)\n"
-        "  --kv-pages <N>               Physical KV pool pages, 16 tok/page (0 = auto)\n"
-        "  --prefix-cache-slots <N>     Bounded GPU hybrid prefix checkpoints (default: 16, 0 = disable)\n"
+        "  --kv-pages <N>               Physical KV pool pages (0 = auto)\n"
+        "  --prefix-cache-slots <N>     Bounded GPU prefix checkpoints (default: 16, 0 = disable)\n"
         "  --max-queue <N>              Max waiting inference requests (default: 256)\n"
         "  --no-paged-kv                Disable paged KV pool (use static contiguous KV)\n"
-        "Model & Engine Options:\n"
-        "  --model <path>               Path to Q4GB10 v1 model file (required)\n"
-        "  --ple-dir <dir>              HF safetensors dir for external PLE shards\n"
-        "  --ple-fp8-file <path>        Pre-baked PLEFP8 binary file (~2.7s warm load)\n"
-        "  --ple-fp8                    Quantize PLE table on-GPU to FP8 E4M3\n"
-        "  --kv-fp8                     FP8 E4M3 QSA KV cache (default)\n"
-        "  --kv-nvfp4                   QAT-native NVFP4 QSA KV cache (~1.76x smaller KV pool, -21%% KL, 1M paged)\n"
-        "  --indexer-fp8                FP8 E4M3 QSA indexer pool (recommended)\n"
-        "  --gdn-state-bf16             Store GDN recurrent state S in BF16 (saves ~1 GB @ c32, +13-21%% c16-c32)\n"
-        "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
-        "  --mtp <0..3>                 MTP draft depth (c1 single-user + lossless batched MTP-1 for c2..c8, default: 0)\n"
-        "  --dflash2 <dir>              DFlash2 drafter dir for c1 + batched c2..c4 fast path (NVFP4 + SWITCH default on)\n"
-        "  --dflash2-nvfp4              Quantize DFlash2 5-layer qkv/o/mlp to NVFP4 (default when --dflash2 set)\n"
-        "  --dflash2-fp8                Use FP8 DFlash2 weights instead of NVFP4\n"
-        "  --dflash2-bf16               Use BF16 DFlash2 weights instead of NVFP4\n"
-        "  --dflash2-max-draft <N>      Cap DFlash2 verify width (1..7)\n"
-        "  --dflash2-adaptive           Confidence-adaptive DFlash2 verify width (CUDA SWITCH graph)\n"
-        "  --suffix-spec                Zero-VRAM SuffixIndex drafter / hybrid\n"
         "  --no-graph                   Disable CUDA Graph capture\n",
-        prog);
+        prog, reg.available_arches_csv().c_str(), reg.available_arches_csv().c_str());
+    for (const auto& f : reg.all()) {
+        f->print_options_help(stderr);
+    }
 }
 
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
-    std::string model_path;
-    std::string ple_dir;
-    std::string tokenizer_dir;
+    register_builtin_backends();
+
+    std::string arch_arg = "auto";
     std::string chat_template_arg = "auto";
     std::string host = "127.0.0.1";
     int         port = 8000;
-    std::string model_name = "Qwen4-35B-A3B";
+    std::string model_name;
 
-    Qwen4RuntimeOptions opts{};
-    opts.max_batch      = 16u;
-    opts.max_ctx        = 16384u;
-    opts.prefill_chunk  = 4096u;
-    opts.paged_kv       = true;
-    opts.kv_fp8         = true;
-    opts.indexer_fp8    = true;
-    opts.use_cuda_graph = true;
+    CommonLoadOptions common{};
+    common.max_batch      = 16u;
+    common.max_ctx        = 16384u;
+    common.prefill_chunk  = 4096u;
+    common.paged_kv       = true;
+    common.kv_pool_pages  = 0u;
+    common.use_cuda_graph = true;
 
     SchedulerConfig scfg{};
     scfg.mixed_prefill_quantum      = 256u;
@@ -2594,7 +2595,7 @@ int main(int argc, char** argv) {
     scfg.max_prefix_checkpoints     = 16u;
     scfg.max_waiting_requests       = 256u;
 
-    bool df_quant_explicit = false;
+    std::vector<std::string> backend_args;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         auto need = [&](const char* flag) -> const char* {
@@ -2604,33 +2605,12 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (strcmp(a, "--model") == 0) {
-            model_path = need(a);
-        } else if (strcmp(a, "--ple-dir") == 0) {
-            ple_dir = need(a);
-        } else if (strcmp(a, "--ple-fp8-file") == 0) {
-            opts.ple_fp8_file = need(a);
-            opts.ple_fp8 = true;
-        } else if (strcmp(a, "--ple-fp8") == 0) {
-            opts.ple_fp8 = true;
-        } else if (strcmp(a, "--kv-fp8") == 0) {
-            opts.kv_fp8 = true;
-            opts.kv_nvfp4 = false;
-        } else if (strcmp(a, "--no-kv-fp8") == 0) {
-            opts.kv_fp8 = false;
-        } else if (strcmp(a, "--kv-nvfp4") == 0) {
-            opts.kv_nvfp4 = true;
-            opts.kv_fp8 = false;
-        } else if (strcmp(a, "--no-kv-nvfp4") == 0) {
-            opts.kv_nvfp4 = false;
-        } else if (strcmp(a, "--indexer-fp8") == 0) {
-            opts.indexer_fp8 = true;
-        } else if (strcmp(a, "--no-indexer-fp8") == 0) {
-            opts.indexer_fp8 = false;
-        } else if (strcmp(a, "--gdn-state-bf16") == 0) {
-            opts.gdn_state_bf16 = true;
+        if (strcmp(a, "--arch") == 0) {
+            arch_arg = need(a);
+        } else if (strcmp(a, "--model") == 0) {
+            common.model_path = need(a);
         } else if (strcmp(a, "--tokenizer-dir") == 0) {
-            tokenizer_dir = need(a);
+            common.tokenizer_dir = need(a);
         } else if (strcmp(a, "--chat-template") == 0) {
             chat_template_arg = need(a);
         } else if (strcmp(a, "--host") == 0) {
@@ -2640,95 +2620,84 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "--model-name") == 0) {
             model_name = need(a);
         } else if (strcmp(a, "--max-batch") == 0) {
-            opts.max_batch = std::max(1u, std::min(32u, (uint32_t)strtoul(need(a), nullptr, 10)));
+            common.max_batch = std::max(1u, std::min(32u, (uint32_t)strtoul(need(a), nullptr, 10)));
         } else if (strcmp(a, "--max-ctx") == 0) {
-            opts.max_ctx = (uint32_t)strtoul(need(a), nullptr, 10);
+            common.max_ctx = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--prefill-quantum") == 0) {
             scfg.mixed_prefill_quantum = std::max(16u, (uint32_t)strtoul(need(a), nullptr, 10));
         } else if (strcmp(a, "--prefill-chunk") == 0) {
-            opts.prefill_chunk = std::max(64u, (uint32_t)strtoul(need(a), nullptr, 10));
-            scfg.solo_prefill_quantum = opts.prefill_chunk;
-            scfg.periodic_checkpoint_stride = std::max(4096u, opts.prefill_chunk);
+            common.prefill_chunk = std::max(64u, (uint32_t)strtoul(need(a), nullptr, 10));
+            scfg.solo_prefill_quantum = common.prefill_chunk;
+            scfg.periodic_checkpoint_stride = std::max(4096u, common.prefill_chunk);
         } else if (strcmp(a, "--kv-pages") == 0) {
-            opts.kv_pool_pages = (uint32_t)strtoul(need(a), nullptr, 10);
+            common.kv_pool_pages = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--prefix-cache-slots") == 0) {
             scfg.max_prefix_checkpoints = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--max-queue") == 0) {
             scfg.max_waiting_requests = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--no-paged-kv") == 0) {
-            opts.paged_kv = false;
-        } else if (strcmp(a, "--prefill-mode") == 0) {
-            opts.prefill_mode = (uint32_t)strtoul(need(a), nullptr, 10);
-        } else if (strcmp(a, "--mtp") == 0) {
-            opts.mtp_depth = std::min(3u, (uint32_t)strtoul(need(a), nullptr, 10));
-        } else if (strcmp(a, "--dflash2") == 0) {
-            opts.dflash2_dir = need(a);
-        } else if (strcmp(a, "--dflash2-nvfp4") == 0) {
-            opts.dflash2_nvfp4 = true;
-            opts.dflash2_fp8   = false;
-            df_quant_explicit  = true;
-        } else if (strcmp(a, "--dflash2-fp8") == 0) {
-            opts.dflash2_fp8   = true;
-            opts.dflash2_nvfp4 = false;
-            df_quant_explicit  = true;
-        } else if (strcmp(a, "--dflash2-bf16") == 0) {
-            opts.dflash2_fp8   = false;
-            opts.dflash2_nvfp4 = false;
-            df_quant_explicit  = true;
-        } else if (strcmp(a, "--dflash2-max-draft") == 0) {
-            opts.dflash2_max_draft = (uint32_t)strtoul(need(a), nullptr, 10);
-        } else if (strcmp(a, "--dflash2-adaptive") == 0) {
-            opts.dflash2_adaptive = true;
-        } else if (strcmp(a, "--suffix-spec") == 0) {
-            opts.suffix_spec = true;
+            common.paged_kv = false;
         } else if (strcmp(a, "--no-graph") == 0) {
-            opts.use_cuda_graph = false;
+            common.use_cuda_graph = false;
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_usage(argv[0]);
             return 0;
         } else {
-            fprintf(stderr, "Unknown option: %s\n", a);
-            print_usage(argv[0]);
-            return 1;
+            backend_args.emplace_back(a);
         }
     }
 
-    if (!opts.dflash2_dir.empty() && !df_quant_explicit) {
-        opts.dflash2_nvfp4 = true;
+    std::string reg_err;
+    const BackendFactory* factory = BackendRegistry::instance().resolve(arch_arg, common.model_path, reg_err);
+    if (!factory) {
+        fprintf(stderr, "Error: %s\n", reg_err.c_str());
+        print_usage(argv[0]);
+        return 1;
     }
 
-    if (model_path.empty()) {
+    std::string opt_err;
+    if (!factory->validate_options(backend_args, opt_err)) {
+        fprintf(stderr, "%s\n", opt_err.c_str());
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    if (common.model_path.empty()) {
         fprintf(stderr, "Error: --model is required\n");
         print_usage(argv[0]);
         return 1;
     }
-    if (tokenizer_dir.empty()) {
-        if (!ple_dir.empty()) tokenizer_dir = ple_dir;
-        else tokenizer_dir = "models/Qwen4-35B-A3B";
+    if (model_name.empty()) {
+        model_name = factory->default_model_name();
+    }
+    if (common.tokenizer_dir.empty()) {
+        common.tokenizer_dir = factory->default_tokenizer_dir(common, backend_args);
     }
 
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
     signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr, "[sparkles_server] Loading tokenizer from %s...\n", tokenizer_dir.c_str());
-    Qwen4Tokenizer tokenizer;
-    if (!tokenizer.load(tokenizer_dir)) {
-        fprintf(stderr, "[sparkles_server] Failed to load tokenizer from %s\n", tokenizer_dir.c_str());
+    fprintf(stderr, "[sparkles_server] Loading tokenizer (arch=%s) from %s...\n",
+            factory->arch_name(), common.tokenizer_dir.c_str());
+    std::string tok_err;
+    std::unique_ptr<SparklesTokenizer> tokenizer = factory->create_tokenizer(common.tokenizer_dir, tok_err);
+    if (!tokenizer) {
+        fprintf(stderr, "[sparkles_server] %s\n", tok_err.c_str());
         return 1;
     }
-    fprintf(stderr, "[sparkles_server] Tokenizer ready (vocab=%u, eos=%d, think=%d/%d, tool_call=%d/%d)\n",
-            tokenizer.vocab_size(), tokenizer.eos_id(),
-            tokenizer.think_open_id(), tokenizer.think_close_id(),
-            tokenizer.tool_call_open_id(), tokenizer.tool_call_close_id());
+    fprintf(stderr, "[sparkles_server] Tokenizer ready (%s)\n", tokenizer->summary_info().c_str());
 
     JinjaTemplate jinja_tpl;
     bool use_jinja = false;
-    if (chat_template_arg != "qwen4") {
+    const bool force_native_chat =
+        (chat_template_arg == "native") ||
+        (chat_template_arg == tokenizer->native_chat_template_alias());
+    if (!force_native_chat) {
         std::string tpl_src;
         if (chat_template_arg == "auto") {
             /* Auto-load chat_template from tokenizer_config.json if present */
-            std::ifstream cf(tokenizer_dir + "/tokenizer_config.json");
+            std::ifstream cf(common.tokenizer_dir + "/tokenizer_config.json");
             if (cf.is_open()) {
                 std::ostringstream css; css << cf.rdbuf();
                 JsonValue cfg_j;
@@ -2762,37 +2731,32 @@ int main(int argc, char** argv) {
     }
 
     double load_s = 0.0;
-    const char* kv_mode = opts.kv_nvfp4 ? "nvfp4" : (opts.kv_fp8 ? "fp8" : "fp16");
-    fprintf(stderr, "[sparkles_server] Loading model %s (max_batch=%u, max_ctx=%u, paged_kv=%d, kv=%s)...\n",
-            model_path.c_str(), opts.max_batch, opts.max_ctx, opts.paged_kv ? 1 : 0, kv_mode);
-    Qwen4Engine* eng = qwen4_engine_load(
-        model_path.c_str(),
-        ple_dir.empty() ? nullptr : ple_dir.c_str(),
-        opts,
-        &load_s);
-    if (!eng) {
-        fprintf(stderr, "[sparkles_server] Failed to load model\n");
+    std::string load_err;
+    std::unique_ptr<SparklesBackend> backend = factory->create_backend(common, backend_args, &load_s, load_err);
+    if (!backend) {
+        fprintf(stderr, "[sparkles_server] %s\n", load_err.c_str());
         return 1;
     }
     double warmup_ms = 0.0;
-    if (opts.use_cuda_graph) {
-        if (!qwen4_engine_warmup_serving_graphs(eng, &warmup_ms)) {
+    if (common.use_cuda_graph) {
+        if (!backend->warmup_serving_graphs(&warmup_ms)) {
             fprintf(stderr, "[sparkles_server] Warning: serving graph pre-capture failed; continuing with lazy capture\n");
         }
     }
-    fprintf(stderr, "[sparkles_server] Model loaded in %.2f s (graph warmup: %.1f ms, GPU allocated: %.2f GB, kv_pages=%u)\n",
-            load_s, warmup_ms, qwen4_engine_gpu_allocated_gb(eng), qwen4_engine_kv_pool_pages(eng));
+    fprintf(stderr, "[sparkles_server] Model loaded in %.2f s (arch=%s, graph warmup: %.1f ms, GPU allocated: %.2f GB, kv_pages=%u)\n",
+            load_s, backend->caps().model_arch.c_str(), warmup_ms,
+            backend->gpu_allocated_gb(), backend->caps().kv_pool_pages);
 
-    SparklesScheduler scheduler(eng, scfg);
+    SparklesScheduler scheduler(backend.get(), scfg);
     scheduler.start();
 
     ToolReplayCache tool_cache(4096u);
     AsyncSseWorker  sse_worker;
 
     ServerContext ctx{};
-    ctx.engine     = eng;
+    ctx.backend    = backend.get();
     ctx.scheduler  = &scheduler;
-    ctx.tokenizer  = &tokenizer;
+    ctx.tokenizer  = tokenizer.get();
     ctx.tool_cache = &tool_cache;
     ctx.sse_worker = &sse_worker;
     ctx.jinja_tpl  = use_jinja ? &jinja_tpl : nullptr;
@@ -2806,7 +2770,7 @@ int main(int argc, char** argv) {
         sse_worker.begin_shutdown();
         scheduler.stop();
         sse_worker.join();
-        qwen4_engine_free(eng);
+        backend.reset();
         return 1;
     }
     int opt = 1;
@@ -2821,7 +2785,7 @@ int main(int argc, char** argv) {
         sse_worker.begin_shutdown();
         scheduler.stop();
         sse_worker.join();
-        qwen4_engine_free(eng);
+        backend.reset();
         return 1;
     }
     if (bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
@@ -2830,7 +2794,7 @@ int main(int argc, char** argv) {
         sse_worker.begin_shutdown();
         scheduler.stop();
         sse_worker.join();
-        qwen4_engine_free(eng);
+        backend.reset();
         return 1;
     }
     if (listen(listen_fd, 128) < 0) {
@@ -2839,7 +2803,7 @@ int main(int argc, char** argv) {
         sse_worker.begin_shutdown();
         scheduler.stop();
         sse_worker.join();
-        qwen4_engine_free(eng);
+        backend.reset();
         return 1;
     }
     {
@@ -2847,7 +2811,7 @@ int main(int argc, char** argv) {
         if (lflags >= 0) fcntl(listen_fd, F_SETFL, lflags | O_NONBLOCK);
     }
 
-    const uint32_t num_workers = std::max(16u, std::min(64u, opts.max_batch * 4u));
+    const uint32_t num_workers = std::max(16u, std::min(64u, backend->caps().max_batch * 4u));
     HttpWorkerPool pool(num_workers, 128u, &ctx);
 
     fprintf(stderr, "[sparkles_server] Listening on http://%s:%d (workers=%u, async_sse=1, mixed_quantum=%u, solo_chunk=%u, prefix_ckpts=%u)\n",
@@ -2881,7 +2845,7 @@ int main(int argc, char** argv) {
      * 1. Stop accepting new TCP connections
      * 2. Unblock HTTP workers & AsyncSseWorker and stop scheduler
      * 3. Join ALL HTTP worker threads and AsyncSseWorker unconditionally
-     * 4. Only after every thread has exited, free GPU engine! */
+     * 4. Only after every thread has exited, free GPU backend! */
     fprintf(stderr, "\n[sparkles_server] Shutting down cleanly...\n");
     close(listen_fd);
     pool.begin_shutdown();
@@ -2889,7 +2853,7 @@ int main(int argc, char** argv) {
     scheduler.stop();
     pool.join_all();
     sse_worker.join();
-    qwen4_engine_free(eng);
+    backend.reset();
     fprintf(stderr, "[sparkles_server] Stopped.\n");
     return 0;
 }

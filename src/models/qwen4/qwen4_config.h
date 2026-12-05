@@ -10,6 +10,7 @@
 #include <vector>
 #include <string>
 
+#include "core/sparkles_types.h"
 #include "q4gb10_format.h"
 
 struct Qwen4Config {
@@ -257,14 +258,7 @@ struct Qwen4RuntimeOptions {
     bool     kv_nvfp4         = false; /* Store QSA K/V cache in QAT-native NVFP4 (VEC16_UE4M3 + FP32 head scale) */
 };
 
-struct Qwen4SamplingParams {
-    float    temperature = 0.0f; /* <= 0 => greedy argmax */
-    float    top_p       = 1.0f; /* (0, 1], >= 1.0 disables */
-    float    min_p       = 0.0f; /* [0, 1), <= 0.0 disables */
-    uint32_t top_k       = 0u;   /* 0 disables, 1 => greedy */
-    uint64_t seed        = 42ull;
-    uint64_t counter     = 0ull;
-};
+using Qwen4SamplingParams = sparkles::SamplingParams;
 
 struct Qwen4HybridSnapshot;
 
@@ -446,14 +440,7 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
                                 int32_t* next_token_out,
                                 bool init_spec_slot0 = false);
 
-struct Qwen4RaggedChunkItem {
-    uint32_t            sess               = 0u;
-    const int32_t*      tokens             = nullptr;
-    uint32_t            tok_len            = 0u;
-    bool                compute_next_token = false;
-    Qwen4SamplingParams sampling{};
-    bool                init_spec          = false;
-};
+using Qwen4RaggedChunkItem = sparkles::RaggedChunkItem;
 
 /* Ragged multi-request chunked prefill packing multiple active PREFILLING slots up to T_cap
  * into a single enqueue_trunk_forward_ragged super-batch (paged KV + speculative warm support). */
@@ -521,6 +508,7 @@ void qwen4_engine_suffix_observe(Qwen4Engine* eng, int start_pos, const int32_t*
 void qwen4_engine_suffix_reset_slot(Qwen4Engine* eng, uint32_t sess);
 void qwen4_engine_suffix_observe_slot(Qwen4Engine* eng, uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n);
 void qwen4_engine_sync_stream(Qwen4Engine* eng);
+bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms = nullptr);
 
 /* Standalone GPU Radix Sampler test hook (copies h_logits[B, vocab] -> GPU, runs radix sampler, returns tokens). */
 bool qwen4_engine_sample_logits_gpu(Qwen4Engine* eng,

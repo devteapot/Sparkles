@@ -1,6 +1,6 @@
 # Reference repos, downloaded models, and large weight caches
-refs/
-models/
+/refs/
+/models/
 unsloth_compiled_cache/
 *.q4gb10
 *.safetensors
