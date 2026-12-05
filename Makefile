@@ -28,28 +28,28 @@ all: $(ENGINE)
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/kernels_%.o: src/kernels_%.cu $(KERNEL_HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/kernels_%.o: src/kernels_%.cu $(KERNEL_HEADERS) Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.h src/qwen4_config.h $(KERNEL_HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.h src/qwen4_config.h $(KERNEL_HEADERS) Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/qwen4_engine.o: src/qwen4_engine.cu $(HOST_HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/qwen4_engine.o: src/qwen4_engine.cu $(HOST_HEADERS) Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/main.o: src/main.cu src/q4gb10_format.h src/qwen4_config.h src/qwen4_tokenizer.h | $(BUILD_DIR)
+$(BUILD_DIR)/main.o: src/main.cu src/q4gb10_format.h src/qwen4_config.h src/qwen4_tokenizer.h Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(ENGINE): $(ENGINE_OBJS) $(BUILD_DIR)/main.o
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_engine_parity.o: tests/test_engine_parity.cu $(HOST_HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_engine_parity.o: tests/test_engine_parity.cu $(HOST_HEADERS) Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(TEST_BIN): $(BUILD_DIR)/test_engine_parity.o $(ENGINE_OBJS)
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
-test: $(TEST_BIN)
+test: $(TEST_BIN) $(ENGINE)
 	./$(TEST_BIN)
 
 clean:

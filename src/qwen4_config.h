@@ -239,6 +239,7 @@ struct Qwen4RuntimeOptions {
     bool     ple_fp8          = false;
     std::string ple_fp8_file;          /* Optional pre-baked PLEFP8 binary file (--ple-fp8-file) */
     bool     evict_pagecache  = false; /* Force POSIX_FADV_DONTNEED before/during/after load */
+    bool     verify_checksum  = false; /* Opt-in full CRC32 verification of every Q4GB10 record on load */
     bool     kv_fp8           = false;
     bool     indexer_fp8      = false;
     bool     greedy           = true;

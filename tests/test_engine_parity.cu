@@ -27,6 +27,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <vector>
 #include <string>
 #include <random>
@@ -1178,6 +1179,11 @@ static bool write_q4gb10_file(const char* path, const RefModel& m, bool pre_fold
             e.rec.global_or_row_scale_length = e.scales.size();
             off += e.scales.size();
         }
+        uint32_t crc = 0u;
+        if (!e.data.empty())    crc = q4gb10_crc32_update(crc, e.data.data(), e.data.size());
+        if (!e.bscales.empty()) crc = q4gb10_crc32_update(crc, e.bscales.data(), e.bscales.size());
+        if (!e.scales.empty())  crc = q4gb10_crc32_update(crc, e.scales.data(), e.scales.size());
+        e.rec.crc32 = crc;
     }
     uint64_t file_size = q4gb10_align_up(off, Q4GB10_ALIGN);
 
@@ -1941,6 +1947,229 @@ static bool test_batched_multisession_parity() {
     return true;
 }
 
+/* ============================================================================
+ * Test 7: P0 Stale-Residual Prefill Write-Back (T=40 > 32, E=2048, r_bf16_active)
+ *         + Hygiene #2 (max_ctx guard) & Hygiene #3 (Q4GB10 loader + CRC32)
+ * ============================================================================ */
+static bool test_p0_bf16_residual_and_hygiene() {
+    printf("[Test 7] P0 BF16-residual prefill write-back (T=40, E=2048, --eval-positions + MTP warm-up) + Hygiene checks...\n");
+
+    /* 7A: Construct E=2048, hc=4, 4-layer Recipe-B synthetic model so r_bf16_active == true for T > 32! */
+    {
+        Qwen4Config c = make_tiny_config();
+        c.vocab_size = 256;
+        c.hidden_size = 2048;
+        c.num_layers = 4;
+        c.hc_count = 4;
+        c.hc_lowrank = 256;
+        c.num_experts = 16;
+        c.num_experts_per_tok = 4;
+        c.moe_ff = 128;
+        c.shared_ff = 128;
+        c.ple_heads_per_ngram = 8; /* (3-1)*8 = 16 heads * 128 = 2048 == hidden_size */
+        c.ple_row_dim = 128;
+        c.ple_eos_id = 250;
+        c.eos_token_id_0 = 9999;
+        c.eos_token_id_1 = 9998;
+
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 5050);
+
+        /* T=40 > MAX_BATCH_SESSIONS(32) prompt containing PLE EOS reset token */
+        std::vector<int32_t> prompt(40);
+        for (uint32_t i = 0; i < 40u; ++i) {
+            prompt[i] = (i == 9u || i == 27u) ? c.ple_eos_id : (int32_t)((i * 17u + 11u) % 240u);
+        }
+        const std::vector<uint32_t> eval_pos = {0u, 1u, 5u, 19u, 31u, 38u, 39u};
+        const char* ref_logits_path  = "/tmp/test_p0_eval_ref.bin";
+        const char* fast_logits_path = "/tmp/test_p0_eval_fast.bin";
+
+        /* Reference path: prefill_chunk=16, prefill_mode=2 (r_bf16_active == false) */
+        std::vector<float> ref_eval_logits(eval_pos.size() * c.vocab_size);
+        std::vector<float> ref_mtp_logits(c.vocab_size);
+        {
+            Qwen4RuntimeOptions o_ref;
+            o_ref.max_ctx = 128;
+            o_ref.prefill_chunk = 16;
+            o_ref.prefill_mode = 2;
+            o_ref.mtp_depth = 1;
+            o_ref.use_cuda_graph = false;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o_ref, ptrs);
+            assert(eng != nullptr);
+
+            std::vector<int32_t> out0;
+            assert(qwen4_engine_generate(eng, prompt, 0, out0, nullptr, ref_logits_path, false, &eval_pos));
+
+            FILE* fp = fopen(ref_logits_path, "rb");
+            assert(fp != nullptr);
+            assert(fread(ref_eval_logits.data(), sizeof(float), ref_eval_logits.size(), fp) == ref_eval_logits.size());
+            fclose(fp);
+            remove(ref_logits_path);
+
+            int32_t next_tok = 42;
+            int32_t ref_mtp_argmax = -1;
+            assert(qwen4_engine_mtp_step_debug(eng, next_tok, ref_mtp_logits.data(), &ref_mtp_argmax));
+
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+
+        /* Fast BF16-residual path: prefill_chunk=64, prefill_mode=1 (T=40 > 32 => r_bf16_active == true!) */
+        std::vector<float> fast_eval_logits(eval_pos.size() * c.vocab_size);
+        std::vector<float> all_rows_logits((size_t)prompt.size() * c.vocab_size);
+        std::vector<float> fast_mtp_logits(c.vocab_size);
+        std::vector<int32_t> mtp0_out, mtp1_out;
+        {
+            Qwen4RuntimeOptions o_fast;
+            o_fast.max_ctx = 128;
+            o_fast.prefill_chunk = 64;
+            o_fast.prefill_mode = 1;
+            o_fast.mtp_depth = 1;
+            o_fast.use_cuda_graph = false;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o_fast, ptrs);
+            assert(eng != nullptr);
+
+            /* all_logit_rows=true reference on exact same r_bf16_active path */
+            assert(qwen4_engine_forward_tokens(eng, prompt.data(), (uint32_t)prompt.size(), all_rows_logits.data(), true));
+
+            /* qwen4_engine_generate with all_logit_rows=false + eval_positions + MTP warm-up */
+            std::vector<int32_t> out0;
+            assert(qwen4_engine_generate(eng, prompt, 0, out0, nullptr, fast_logits_path, false, &eval_pos));
+
+            FILE* fp = fopen(fast_logits_path, "rb");
+            assert(fp != nullptr);
+            assert(fread(fast_eval_logits.data(), sizeof(float), fast_eval_logits.size(), fp) == fast_eval_logits.size());
+            fclose(fp);
+            remove(fast_logits_path);
+
+            int32_t next_tok = 42;
+            int32_t fast_mtp_argmax = -1;
+            assert(qwen4_engine_mtp_step_debug(eng, next_tok, fast_mtp_logits.data(), &fast_mtp_argmax));
+
+            /* Clean test: compare fresh mtp_depth=1 vs fresh mtp_depth=0 on T=40 */
+            assert(qwen4_engine_generate(eng, prompt, 8, mtp1_out));
+
+            /* Hygiene #2: verify prompt length > max_ctx fails cleanly */
+            std::vector<int32_t> over_prompt(140, 1);
+            std::vector<int32_t> over_out;
+            if (qwen4_engine_generate(eng, over_prompt, 4, over_out)) {
+                fprintf(stderr, "FAIL: Hygiene #2 max_ctx guard did not reject P=140 > max_ctx=128!\n");
+                qwen4_engine_free(eng);
+                for (void* p : ptrs) cudaFree(p);
+                return false;
+            }
+
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+        {
+            Qwen4RuntimeOptions o_m0;
+            o_m0.max_ctx = 128;
+            o_m0.prefill_chunk = 64;
+            o_m0.prefill_mode = 1;
+            o_m0.mtp_depth = 0;
+            o_m0.use_cuda_graph = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o_m0, ptrs);
+            assert(eng != nullptr);
+            assert(qwen4_engine_generate(eng, prompt, 8, mtp0_out));
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+
+        float min_all_rows_cos = 1.0f;
+        float min_eval_cos = 1.0f;
+        for (size_t i = 0; i < eval_pos.size(); ++i) {
+            std::vector<float> rv(ref_eval_logits.begin() + i * c.vocab_size, ref_eval_logits.begin() + (i + 1) * c.vocab_size);
+            std::vector<float> fv(fast_eval_logits.begin() + i * c.vocab_size, fast_eval_logits.begin() + (i + 1) * c.vocab_size);
+            const uint32_t p = eval_pos[i];
+            std::vector<float> av(all_rows_logits.begin() + (size_t)p * c.vocab_size, all_rows_logits.begin() + (size_t)(p + 1u) * c.vocab_size);
+            min_all_rows_cos = std::min(min_all_rows_cos, cosine_sim(fv, av));
+            min_eval_cos = std::min(min_eval_cos, cosine_sim(rv, fv));
+        }
+        float mtp_cos = cosine_sim(ref_mtp_logits, fast_mtp_logits);
+        bool mtp_tok_match = (mtp0_out == mtp1_out);
+        printf("  P0 T=40 (r_bf16_active) eval-pos vs all_rows min_cos = %.6f, vs mode2 min_cos = %.6f, MTP warm-up cos = %.6f, mtp1==mtp0: %s\n",
+               min_all_rows_cos, min_eval_cos, mtp_cos, mtp_tok_match ? "YES" : "NO");
+        if (!mtp_tok_match) {
+            fprintf(stderr, "  mtp0_out: %s\n", qwen4_format_token_ids(mtp0_out).c_str());
+            fprintf(stderr, "  mtp1_out: %s\n", qwen4_format_token_ids(mtp1_out).c_str());
+        }
+        if (min_all_rows_cos < 0.99f || min_eval_cos < 0.99f || mtp_cos < 0.99f || !mtp_tok_match) {
+            fprintf(stderr, "FAIL: P0 stale-residual regression check failed!\n");
+            return false;
+        }
+    }
+
+    /* 7B: Hygiene #3 (.q4gb10 file_size, bounds check, and --verify-checksum CRC32 validation) */
+    {
+        Qwen4Config c = make_tiny_config();
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 6060);
+        const char* fpath = "/tmp/test_qwen4_crc_hygiene.q4gb10";
+        assert(write_q4gb10_file(fpath, rm, true, true));
+
+        Qwen4RuntimeOptions opts;
+        opts.max_ctx = 64;
+        opts.prefill_chunk = 8;
+        opts.verify_checksum = true;
+        Qwen4Engine* eng = qwen4_engine_load(fpath, nullptr, opts, nullptr);
+        if (!eng) {
+            fprintf(stderr, "FAIL: Hygiene #3 valid Q4GB10 failed --verify-checksum load!\n");
+            remove(fpath);
+            return false;
+        }
+        qwen4_engine_free(eng);
+
+        /* Corrupt 1 payload byte -> verify_checksum must reject */
+        {
+            FILE* fp = fopen(fpath, "r+b");
+            assert(fp != nullptr);
+            q4gb10_header_t hdr{};
+            assert(fread(&hdr, sizeof(hdr), 1, fp) == 1);
+            assert(fseek(fp, (long)hdr.data_offset, SEEK_SET) == 0);
+            uint8_t b = 0;
+            assert(fread(&b, 1, 1, fp) == 1);
+            b ^= 0xFFu;
+            assert(fseek(fp, (long)hdr.data_offset, SEEK_SET) == 0);
+            assert(fwrite(&b, 1, 1, fp) == 1);
+            fclose(fp);
+
+            Qwen4Engine* bad_crc = qwen4_engine_load(fpath, nullptr, opts, nullptr);
+            if (bad_crc != nullptr) {
+                fprintf(stderr, "FAIL: Hygiene #3 corrupted byte was NOT caught by --verify-checksum!\n");
+                qwen4_engine_free(bad_crc);
+                remove(fpath);
+                return false;
+            }
+        }
+
+        /* Truncate file by 16 bytes -> fstat size check must reject even with verify_checksum=false */
+        {
+            FILE* fp = fopen(fpath, "rb");
+            assert(fp != nullptr);
+            fseek(fp, 0, SEEK_END);
+            long sz = ftell(fp);
+            fclose(fp);
+            assert(sz > 64);
+            assert(truncate(fpath, sz - 16) == 0);
+
+            opts.verify_checksum = false;
+            Qwen4Engine* bad_sz = qwen4_engine_load(fpath, nullptr, opts, nullptr);
+            if (bad_sz != nullptr) {
+                fprintf(stderr, "FAIL: Hygiene #3 truncated file was NOT caught by fstat file_size check!\n");
+                qwen4_engine_free(bad_sz);
+                remove(fpath);
+                return false;
+            }
+        }
+        remove(fpath);
+        printf("  Hygiene #2 (max_ctx guard) + Hygiene #3 (fstat size + CRC32 checksum): PASS\n");
+    }
+
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -1949,6 +2178,7 @@ int main() {
     if (!test_mtp_parity_and_rollback()) return 1;
     if (!test_external_ple_shards_and_cli()) return 1;
     if (!test_batched_multisession_parity()) return 1;
+    if (!test_p0_bf16_residual_and_hygiene()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }

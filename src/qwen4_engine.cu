@@ -2212,7 +2212,8 @@ static bool enqueue_trunk_forward(
         HcMixFusedOut attn_hc_out{};
         const bool attn_can_skip_f32 =
             (!do_probes && !take_snaps && T > MAX_BATCH_SESSIONS && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
-             E == 2048u && hc == 4u);
+             E == 2048u && hc == 4u &&
+             (lw.is_full_attn || (eng->cfg.lin_num_v_heads == 32u && eng->cfg.lin_head_dim == 128u)));
         if (attn_can_skip_f32) {
             attn_hc_out.want_fp8  = true;
             attn_hc_out.want_bf16 = true;
@@ -2259,7 +2260,7 @@ static bool enqueue_trunk_forward(
         HcMixFusedOut mlp_hc_out{};
         const bool moe_nvfp4_elig =
             (!do_probes && T > MAX_BATCH_SESSIONS && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
-             E == 2048u && hc == 4u &&
+             E == 2048u && hc == 4u && eng->cfg.num_experts > 8u &&
              lw.moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 &&
              lw.moe.exp_up.dtype   == Q4GB10_DTYPE_NVFP4 &&
              lw.moe.exp_down.dtype == Q4GB10_DTYPE_NVFP4);
@@ -2321,14 +2322,7 @@ static bool enqueue_trunk_forward(
     }
 
     if (r_bf16_active) {
-        if (all_logit_rows) {
-            launch_bf16_to_f32(eng->d_R, eng->d_R_bf16, (uint64_t)T * hc_dim, eng->stream);
-        } else {
-            launch_bf16_to_f32(
-                eng->d_R + (uint64_t)(T - 1u) * hc_dim,
-                eng->d_R_bf16 + (uint64_t)(T - 1u) * hc_dim,
-                hc_dim, eng->stream);
-        }
+        launch_bf16_to_f32(eng->d_R, eng->d_R_bf16, (uint64_t)T * hc_dim, eng->stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -3167,11 +3161,127 @@ static bool pread_exact(int fd, void* buf, size_t nbytes, uint64_t off) {
         ssize_t r = pread(fd, p + done, nbytes - done, (off_t)(off + done));
         if (r < 0) {
             if (errno == EINTR) continue;
+            fprintf(stderr, "pread_exact: read error at offset %llu (%zu/%zu bytes read): %s\n",
+                    (unsigned long long)(off + done), done, nbytes, strerror(errno));
             return false;
         }
-        if (r == 0) return false;
+        if (r == 0) {
+            fprintf(stderr, "pread_exact: unexpected EOF at offset %llu (%zu/%zu bytes read)\n",
+                    (unsigned long long)(off + done), done, nbytes);
+            return false;
+        }
         done += (size_t)r;
     }
+    return true;
+}
+
+static uint32_t g_crc32_tbl[8][256];
+static std::once_flag g_crc32_once;
+
+static void init_fast_crc32_tables() {
+    std::call_once(g_crc32_once, []() {
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) {
+                c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1u)));
+            }
+            g_crc32_tbl[0][i] = c;
+        }
+        for (uint32_t t = 1u; t < 8u; ++t) {
+            for (uint32_t i = 0; i < 256u; ++i) {
+                uint32_t c = g_crc32_tbl[t - 1u][i];
+                g_crc32_tbl[t][i] = (c >> 8) ^ g_crc32_tbl[0][c & 0xFFu];
+            }
+        }
+    });
+}
+
+static uint32_t fast_crc32_update(uint32_t crc, const void* buf, size_t len) {
+    init_fast_crc32_tables();
+    const uint8_t* p = (const uint8_t*)buf;
+    crc = ~crc;
+    while (len >= 8u) {
+        uint32_t lo, hi;
+        memcpy(&lo, p, 4);
+        memcpy(&hi, p + 4, 4);
+        lo ^= crc;
+        crc = g_crc32_tbl[7][lo & 0xFFu] ^
+              g_crc32_tbl[6][(lo >> 8) & 0xFFu] ^
+              g_crc32_tbl[5][(lo >> 16) & 0xFFu] ^
+              g_crc32_tbl[4][(lo >> 24) & 0xFFu] ^
+              g_crc32_tbl[3][hi & 0xFFu] ^
+              g_crc32_tbl[2][(hi >> 8) & 0xFFu] ^
+              g_crc32_tbl[1][(hi >> 16) & 0xFFu] ^
+              g_crc32_tbl[0][(hi >> 24) & 0xFFu];
+        p += 8;
+        len -= 8;
+    }
+    while (len--) {
+        crc = (crc >> 8) ^ g_crc32_tbl[0][(crc ^ *p++) & 0xFFu];
+    }
+    return ~crc;
+}
+
+static bool verify_q4gb10_record_crcs(int fd, const std::vector<q4gb10_record_t>& recs, bool evict_cache) {
+    if (recs.empty()) return true;
+    const double t0 = now_sec();
+    init_fast_crc32_tables();
+
+    const size_t n_threads = std::min<size_t>(8u, recs.size());
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+
+    auto worker = [&]() {
+        constexpr size_t CHUNK = 4ull << 20;
+        std::vector<uint8_t> buf(CHUNK);
+        while (!failed.load(std::memory_order_relaxed)) {
+            const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= recs.size()) break;
+            const q4gb10_record_t& r = recs[idx];
+            const struct { uint64_t off; uint64_t len; } regions[3] = {
+                {r.data_offset, r.data_length},
+                {r.block_scale_offset, r.block_scale_length},
+                {r.global_or_row_scale_offset, r.global_or_row_scale_length},
+            };
+            uint32_t crc = 0u;
+            for (const auto& reg : regions) {
+                uint64_t rem = reg.len;
+                uint64_t cur = reg.off;
+                while (rem > 0) {
+                    if (failed.load(std::memory_order_relaxed)) return;
+                    const size_t take = (size_t)std::min<uint64_t>(rem, CHUNK);
+                    if (!pread_exact(fd, buf.data(), take, cur)) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    crc = fast_crc32_update(crc, buf.data(), take);
+                    if (evict_cache) {
+                        posix_fadvise(fd, (off_t)cur, (off_t)take, POSIX_FADV_DONTNEED);
+                    }
+                    cur += take;
+                    rem -= take;
+                }
+            }
+            if (crc != r.crc32) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                std::string rname(r.name, strnlen(r.name, sizeof(r.name)));
+                fprintf(stderr,
+                        "qwen4_engine_load: CRC32 mismatch on record '%s': computed=0x%08x expected=0x%08x\n",
+                        rname.c_str(), crc, r.crc32);
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (size_t t = 0; t < n_threads; ++t) threads.emplace_back(worker);
+    for (auto& th : threads) th.join();
+    if (failed.load()) return false;
+    fprintf(stderr, "qwen4_engine_load: verified CRC32 for %zu records in %.2fs\n",
+            recs.size(), now_sec() - t0);
     return true;
 }
 
@@ -4059,14 +4169,27 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     cudaDeviceSetLimit(cudaLimitStackSize, 0);
     int fd = open(model_path, O_RDONLY);
     if (fd < 0) {
-        fprintf(stderr, "qwen4_engine_load: cannot open %s\n", model_path);
+        fprintf(stderr, "qwen4_engine_load: cannot open %s: %s\n", model_path, strerror(errno));
+        return nullptr;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        fprintf(stderr, "qwen4_engine_load: fstat(%s) failed: %s\n", model_path, strerror(errno));
+        close(fd);
+        return nullptr;
+    }
+    const uint64_t actual_file_size = (st.st_size >= 0) ? (uint64_t)st.st_size : 0ull;
+    if (actual_file_size < sizeof(q4gb10_header_t)) {
+        fprintf(stderr, "qwen4_engine_load: file %s too small (%llu bytes < header %zu bytes)\n",
+                model_path, (unsigned long long)actual_file_size, sizeof(q4gb10_header_t));
+        close(fd);
         return nullptr;
     }
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
     q4gb10_header_t hdr{};
     if (!pread_exact(fd, &hdr, sizeof(hdr), 0)) {
-        fprintf(stderr, "qwen4_engine_load: truncated header in %s\n", model_path);
+        fprintf(stderr, "qwen4_engine_load: failed reading header in %s\n", model_path);
         close(fd);
         return nullptr;
     }
@@ -4076,12 +4199,57 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
         close(fd);
         return nullptr;
     }
-
-    std::vector<q4gb10_record_t> recs(hdr.record_count);
-    if (!pread_exact(fd, recs.data(), (size_t)hdr.record_count * sizeof(q4gb10_record_t), hdr.record_table_offset)) {
-        fprintf(stderr, "qwen4_engine_load: failed to read record table\n");
+    if (actual_file_size != hdr.file_size) {
+        fprintf(stderr, "qwen4_engine_load: file size mismatch in %s (actual=%llu, header=%llu)\n",
+                model_path, (unsigned long long)actual_file_size, (unsigned long long)hdr.file_size);
         close(fd);
         return nullptr;
+    }
+    const uint64_t rec_table_bytes = (uint64_t)hdr.record_count * sizeof(q4gb10_record_t);
+    if (hdr.record_table_offset < hdr.header_size ||
+        hdr.record_table_offset > hdr.file_size ||
+        rec_table_bytes > hdr.file_size - hdr.record_table_offset) {
+        fprintf(stderr,
+                "qwen4_engine_load: record table out of bounds in %s (off=%llu, count=%u, bytes=%llu, file_size=%llu)\n",
+                model_path, (unsigned long long)hdr.record_table_offset, hdr.record_count,
+                (unsigned long long)rec_table_bytes, (unsigned long long)hdr.file_size);
+        close(fd);
+        return nullptr;
+    }
+
+    std::vector<q4gb10_record_t> recs(hdr.record_count);
+    if (!pread_exact(fd, recs.data(), (size_t)rec_table_bytes, hdr.record_table_offset)) {
+        fprintf(stderr, "qwen4_engine_load: failed to read record table in %s\n", model_path);
+        close(fd);
+        return nullptr;
+    }
+
+    auto validate_range = [&](const char* rname, const char* field, uint64_t off, uint64_t len) -> bool {
+        if (len == 0ull) return true;
+        if (off > hdr.file_size || len > hdr.file_size - off) {
+            fprintf(stderr,
+                    "qwen4_engine_load: record '%s' %s range [%llu, +%llu) exceeds file_size %llu\n",
+                    rname, field, (unsigned long long)off, (unsigned long long)len,
+                    (unsigned long long)hdr.file_size);
+            return false;
+        }
+        return true;
+    };
+    for (const auto& r : recs) {
+        std::string rname(r.name, strnlen(r.name, sizeof(r.name)));
+        if (!validate_range(rname.c_str(), "data", r.data_offset, r.data_length) ||
+            !validate_range(rname.c_str(), "block_scale", r.block_scale_offset, r.block_scale_length) ||
+            !validate_range(rname.c_str(), "global_or_row_scale", r.global_or_row_scale_offset, r.global_or_row_scale_length) ||
+            !validate_range(rname.c_str(), "transform", r.transform_offset, r.transform_length)) {
+            close(fd);
+            return nullptr;
+        }
+    }
+    if (opts.verify_checksum) {
+        if (!verify_q4gb10_record_crcs(fd, recs, opts.evict_pagecache)) {
+            close(fd);
+            return nullptr;
+        }
     }
 
     Qwen4Engine* eng = new Qwen4Engine();
@@ -4647,6 +4815,11 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
 {
     if (!eng || prompt_tokens.empty()) return false;
     const uint32_t P = (uint32_t)prompt_tokens.size();
+    if (P > eng->opts.max_ctx) {
+        fprintf(stderr, "qwen4_engine_generate: prompt length %u exceeds max_ctx %u\n",
+                P, eng->opts.max_ctx);
+        return false;
+    }
     const bool has_eval_pos = (eval_positions != nullptr && !eval_positions->empty());
     if (has_eval_pos) {
         for (uint32_t p : *eval_positions) {

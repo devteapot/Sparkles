@@ -70,6 +70,7 @@ static void print_usage(const char* prog) {
         "  --ple-host-mapped        Map PLE table via cudaHostAllocMapped instead of cudaMalloc\n"
         "  --ple-fp8                Quantize resident PLE table on-GPU to FP8 E4M3 + FP16 row scales (-20 GiB RAM)\n"
         "  --evict-pagecache        Force POSIX_FADV_DONTNEED before/during/after load (cold-load test)\n"
+        "  --verify-checksum        Verify full CRC32 checksum of every Q4GB10 tensor record on load\n"
         "  --kv-fp8                 Store QSA K/V cache in FP8 E4M3 + per-head scales (2x smaller KV cache & faster QSA)\n"
         "  --indexer-fp8            Store QSA indexer block-key pool in FP8 E4M3 + per-block scales (2x smaller/faster)\n"
         "  --batch <B>              Number of concurrent sessions (1..32, default: 1)\n"
@@ -148,6 +149,8 @@ int main(int argc, char** argv) {
             opts.ple_fp8 = true;
         } else if (strcmp(a, "--evict-pagecache") == 0) {
             opts.evict_pagecache = true;
+        } else if (strcmp(a, "--verify-checksum") == 0) {
+            opts.verify_checksum = true;
         } else if (strcmp(a, "--kv-fp8") == 0) {
             opts.kv_fp8 = true;
         } else if (strcmp(a, "--indexer-fp8") == 0) {
@@ -312,6 +315,19 @@ int main(int argc, char** argv) {
         } else if (max_prompt_len > 1024u) {
             opts.prefill_chunk = 2048u;
         }
+    }
+
+    if (batch_size > 1u && (opts.mtp_depth > 0u || !opts.dflash2_dir.empty() || opts.suffix_spec)) {
+        fprintf(stderr,
+                "Warning: speculative decoding (--mtp / --dflash2 / --suffix-spec) is not supported in "
+                "batched mode (--batch %u > 1); skipping DFlash2 load and disabling MTP/SuffixIndex.\n",
+                batch_size);
+        opts.mtp_depth = 0u;
+        opts.dflash2_dir.clear();
+        opts.dflash2_fp8 = false;
+        opts.dflash2_max_draft = 0u;
+        opts.dflash2_adaptive = false;
+        opts.suffix_spec = false;
     }
 
     double load_s = 0.0;
