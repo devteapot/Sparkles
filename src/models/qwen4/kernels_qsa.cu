@@ -2283,6 +2283,7 @@ static __device__ __noinline__ uint64_t qsa_idx_compact_top512_warp(
         out_d    = __shfl_sync(0xffffffffu, d_sel, win_l);
         out_need = __shfl_sync(0xffffffffu, rem,   win_l);
         out_eq   = __shfl_sync(0xffffffffu, eq_c,  win_l);
+        __syncwarp();
     };
 
     uint32_t thresh_hi = 0u;
