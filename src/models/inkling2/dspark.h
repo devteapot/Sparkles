@@ -1,0 +1,190 @@
+#pragma once
+/*
+ * DSpark Block-8 RNN Speculative Drafter for thinkingmachines/Inkling-2-Mini
+ * on NVIDIA DGX Spark (GB10, sm_121a, CUDA 13.5).
+ *
+ * Pure host header (ZERO __device__ / __global__ code) so inkling2_engine.cu
+ * compiles cleanly without extra ptxas overhead.
+ *
+ * Implements the verified Inkling-2-Mini DSpark (`rnn_hidden`) drafter:
+ *   - DFlare 4-tap softmax fusion (`fuse_weight [4, 4]`) + plain-w RMSNorm
+ *   - 3-layer Block-8 bidirectional draft transformer (layers 0,2 local W=1024;
+ *     layer 1 full context; GQA 24/8, D=128, NeoX RoPE theta=1e6, SwiGLU I=9216)
+ *   - 1-gate Markov RNN head (`markov_rank=256`) with load-time FP64 folded
+ *     unembed (`F = U @ hidden_out.weight`, `d = U @ hidden_out.bias`)
+ *   - Supports exact BF16, on-load FP8_ROW, and on-load NVFP4 drafter modes
+ *   - Full CUDA Graph capture for 7-token `draft_block()` cycles
+ */
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cublas_v2.h>
+#include <stdint.h>
+#include <stddef.h>
+
+namespace inkling2 {
+
+static constexpr uint32_t DSPARK_BLOCK_SIZE = 8u;
+static constexpr uint32_t DSPARK_NUM_DRAFT  = 7u; /* block_size - 1 */
+static constexpr uint32_t DSPARK_NUM_TAPS   = 4u; /* target_layer_ids = [5, 23, 41, 48] */
+static constexpr uint32_t DSPARK_NUM_LAYERS = 3u;
+
+enum DSparkQuantMode : uint32_t {
+    DSPARK_QUANT_BF16  = 0u,
+    DSPARK_QUANT_FP8   = 1u,
+    DSPARK_QUANT_NVFP4 = 2u
+};
+
+struct DSparkConfig {
+    uint32_t hidden_size         = 2304u;
+    uint32_t intermediate_size   = 9216u;
+    uint32_t num_layers          = 3u;
+    uint32_t num_attention_heads = 24u;
+    uint32_t num_kv_heads        = 8u;
+    uint32_t head_dim            = 128u;
+    uint32_t vocab_size          = 201024u;
+    uint32_t unpadded_vocab_size = 200058u;
+    uint32_t sliding_window_size = 1024u;
+    uint32_t block_size          = 8u;
+    uint32_t markov_rank         = 256u;
+    float    rms_norm_eps        = 1e-6f;
+    float    rope_theta          = 1000000.0f;
+    float    final_logit_softcap = 30.0f;
+    uint32_t target_layer_ids[DSPARK_NUM_TAPS]  = {5u, 23u, 41u, 48u};
+    uint8_t  is_local_layer[DSPARK_NUM_LAYERS]  = {1u, 0u, 1u};
+
+    uint32_t num_draft() const { return block_size > 1u ? block_size - 1u : 0u; }
+    uint32_t q_dim()     const { return num_attention_heads * head_dim; }
+    uint32_t kv_dim()    const { return num_kv_heads * head_dim; }
+};
+
+/* Fixed-address device control block read by the captured CUDA Graph. */
+struct DSparkDeviceParams {
+    int32_t  anchor_token;                /* anchor token ID (slot 0) */
+    int32_t  pos;                         /* committed context length C before anchor */
+    int32_t  draft_out[DSPARK_NUM_DRAFT]; /* drafted token IDs y_1..y_7 */
+    int32_t  _pad0;
+    uint64_t rng_seed;                    /* seed for stochastic sampling mode */
+    float    temperature;                 /* <= 0 => greedy argmax; > 0 => stochastic */
+    float    top_p;                       /* (0, 1] nucleus threshold */
+    int32_t  top_k;                       /* <= 0 => disabled */
+    int32_t  _pad1;
+};
+
+/* Optional diagnostic outputs for eager parity inspection (all nullable). */
+struct DSparkDebugOutputs {
+    __nv_bfloat16* d_layer_out[DSPARK_NUM_LAYERS] = {nullptr, nullptr, nullptr}; /* [8, H] each */
+    __nv_bfloat16* d_final_h    = nullptr; /* [8, H] BF16 */
+    float*         d_rnn_s      = nullptr; /* [7, markov_rank] FP32 */
+    float*         d_rnn_l      = nullptr; /* [7, markov_rank] FP32 */
+    float*         d_base_b     = nullptr; /* [7, V] FP32 (B[i] + d, pre-softcap) */
+    float*         d_logits     = nullptr; /* [7, V] FP32 (post softcap) */
+};
+
+struct DSparkState;
+
+/* Load DSpark checkpoint from <model_dir> (config.json + mtp.safetensors).
+ *
+ * Borrowed non-owning device pointers from the target Inkling-2-Mini engine:
+ *   - d_target_embed      : [vocab_size, hidden_size] BF16 (model.llm.embed.weight)
+ *   - d_target_embed_norm : [hidden_size] BF16             (model.llm.embed_norm.weight)
+ *   - d_target_unembed    : [unpadded_vocab_size, hidden_size] BF16 (model.llm.unembed.weight[:200058])
+ *
+ * Folds F = U @ hidden_out.weight and d = U @ hidden_out.bias in FP64 on load,
+ * optionally quantizes drafter projections + U_draft + F_draft to FP8 or NVFP4,
+ * and captures the full 7-token draft_block() CUDA Graph when use_cuda_graph is true.
+ */
+DSparkState* dspark_load(
+    const char* model_dir,
+    DSparkQuantMode quant_mode,
+    bool use_cuda_graph,
+    uint32_t max_ctx,
+    const __nv_bfloat16* d_target_embed,
+    const __nv_bfloat16* d_target_embed_norm,
+    const __nv_bfloat16* d_target_unembed,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    uint64_t* out_gpu_bytes = nullptr);
+
+void dspark_free(DSparkState* st);
+
+/* Reset context length and f_rnn state for a fresh sequence. */
+void dspark_reset(DSparkState* st, cudaStream_t stream);
+
+const DSparkConfig& dspark_config(const DSparkState* st);
+DSparkQuantMode     dspark_quant_mode(const DSparkState* st);
+uint64_t            dspark_gpu_bytes(const DSparkState* st);
+
+/* Project & append `count` committed target tokens starting at `start_pos` into
+ * DSpark's context KV caches (local ring W=1024 on layers 0 & 2; full cache on layer 1)
+ * and update fixed-address `d_f_rnn` from the last committed token (count - 1).
+ *
+ * d_taps[0..3] each point to `[count, hidden_size]` BF16 hidden states tapped at
+ * target_layer_ids = {5, 23, 41, 48}.
+ * If d_debug_c_out != nullptr, writes DFlare fused outputs `[4, count, hidden_size]` BF16.
+ */
+bool dspark_commit_context_tokens(
+    DSparkState* st,
+    const __nv_bfloat16* const d_taps[DSPARK_NUM_TAPS],
+    uint32_t count,
+    int32_t start_pos,
+    cudaStream_t stream,
+    __nv_bfloat16* d_debug_c_out = nullptr);
+
+/* Packed overload where d_taps_packed has layout `[count, 4, hidden_size]` BF16. */
+bool dspark_commit_context_tokens_packed(
+    DSparkState* st,
+    const __nv_bfloat16* d_taps_packed,
+    uint32_t count,
+    int32_t start_pos,
+    cudaStream_t stream,
+    __nv_bfloat16* d_debug_c_out = nullptr);
+
+/* Run full 7-token greedy DSpark draft cycle for `anchor_token` at context length `pos`.
+ * Uses the captured CUDA Graph when enabled; writes 7 drafted tokens to `dspark_draft_out_dev(st)`. */
+bool dspark_draft_block(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    cudaStream_t stream);
+
+/* Zero-host-sync CUDA-Graphed draft launch when `d_params` (anchor_token, pos) and `d_f_rnn`
+ * were already populated on GPU by the target engine's verify/commit kernel. */
+bool dspark_draft_block_device(
+    DSparkState* st,
+    cudaStream_t stream);
+
+/* Eager draft cycle with optional intermediate tensor dumps for mathematical parity testing. */
+bool dspark_draft_block_debug(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    const DSparkDebugOutputs& dbg,
+    cudaStream_t stream);
+
+/* Stochastic (`temperature > 0`) 7-token draft cycle with optional draft probability output [7] FP32. */
+bool dspark_draft_block_stochastic(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    float temperature,
+    float top_p,
+    int32_t top_k,
+    uint64_t rng_seed,
+    float* d_draft_probs_out,
+    cudaStream_t stream);
+
+/* Fixed-address device pointer accessors for zero-sync GPU integration & CUDA Graph wiring. */
+DSparkDeviceParams* dspark_params_dev(DSparkState* st);
+int32_t*            dspark_anchor_dev(DSparkState* st);
+int32_t*            dspark_pos_dev(DSparkState* st);
+__nv_bfloat16*      dspark_f_rnn_dev(DSparkState* st);
+const int32_t*      dspark_draft_out_dev(const DSparkState* st);
+
+/* Async copy of drafted 7 token IDs to host memory (caller synchronizes stream if needed). */
+bool dspark_copy_drafts_to_host(
+    DSparkState* st,
+    int32_t host_out[DSPARK_NUM_DRAFT],
+    cudaStream_t stream);
+
+} /* namespace inkling2 */
