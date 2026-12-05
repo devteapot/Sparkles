@@ -4318,14 +4318,15 @@ dflash2_topk_merge_kernel(
 }
 
 static __device__ __forceinline__ float df2_tree_cost_ms(uint32_t k, float draft_delta_ms) {
-    /* Calibrated GB10 total cycle cost (draft + verify ms) for T = k + 1 verify rows (k in 0..15).
-     * Linear k=0..7 from Sprint 5A; k=8..15 reflects flat GB10 dense GEMM + ~0.82 ms/tok MoE marginal slope. */
+    /* Empirically measured GB10 total cycle cost (NVFP4 draft + target verify ms) for T = k + 1 rows (k in 0..15),
+     * with 1.25x marginal slope calibrating for top-16 selector softmax overconfidence. */
     const float base_ms[DFLASH2_MAX_TREE] = {
-        15.69f, 19.90f, 21.41f, 23.09f, 24.69f, 25.76f, 26.97f, 27.86f,
-        28.72f, 29.55f, 30.35f, 31.12f, 31.88f, 32.62f, 33.35f, 34.07f
+        14.34f, 18.06f, 19.81f, 20.94f, 21.92f, 22.67f, 23.49f, 24.15f,
+        24.94f, 25.59f, 26.34f, 26.94f, 27.60f, 28.24f, 28.75f, 29.24f
     };
     const uint32_t idx = (k < DFLASH2_MAX_TREE) ? k : (DFLASH2_MAX_TREE - 1u);
-    return fmaxf(12.89f, base_ms[idx] + draft_delta_ms);
+    const float c0 = base_ms[0] + draft_delta_ms;
+    return fmaxf(12.89f, c0 + (base_ms[idx] - base_ms[0]) * 1.25f);
 }
 
 __global__ void __launch_bounds__(512)
@@ -4347,20 +4348,17 @@ dflash2_selector_walk_kernel(
     __shared__ float sm_scores[DFLASH2_MAX_TOPK];
     __shared__ float sm_slot_p[DFLASH2_MAX_BLOCK];
     __shared__ int32_t sm_pred_tok;
-    /* Shared 19-node candidate tree staging (written by tid==0 between barriers) */
+    __shared__ uint32_t sm_do_branch;
+    /* Shared 23-node candidate tree in 2-checkpoint inline-fork DFS order:
+     * 0:a1, 1:c1, 2:c2, 3:c'1, 4:a2, 5:d1, 6:d'1, 7:a3, 8:e1, 9:a4, 10:f1,
+     * 11:a5, 12:g1, 13:a6, 14:h1, 15:a7, 16:b1, 17:b2, 18:b3, 19:b4, 20:b'1, 21:b'2, 22:b''1 */
     __shared__ int32_t sm_ctok[DFLASH2_MAX_TREE_CANDS];
     __shared__ float   sm_cprob[DFLASH2_MAX_TREE_CANDS];
     __shared__ int8_t  sm_cpar[DFLASH2_MAX_TREE_CANDS];
     __shared__ uint8_t sm_cdep[DFLASH2_MAX_TREE_CANDS];
     __shared__ uint8_t sm_cord[DFLASH2_MAX_TREE_CANDS];
-    __shared__ int32_t sm_b_tok[4];
-    __shared__ float   sm_b_p[4];
-    __shared__ int32_t sm_c_tok[2];
-    __shared__ float   sm_c_p[2];
-    __shared__ int32_t sm_d_tok;
-    __shared__ float   sm_d_p;
-    __shared__ int32_t sm_e_tok;
-    __shared__ float   sm_e_p;
+    __shared__ int32_t sm_b_tok[3];
+    __shared__ float   sm_b_p[3];
 
     auto eval_slot = [&](uint32_t slot) {
         __syncthreads();
@@ -4477,13 +4475,10 @@ dflash2_selector_walk_kernel(
             sm_cpar[i]  = -1;
             sm_cdep[i]  = 1u;
         }
-        for (uint32_t i = 0u; i < 4u; ++i) { sm_b_tok[i] = -1; sm_b_p[i] = 0.0f; }
-        sm_c_tok[0] = sm_c_tok[1] = -1; sm_c_p[0] = sm_c_p[1] = 0.0f;
-        sm_d_tok = -1; sm_d_p = 0.0f;
-        sm_e_tok = -1; sm_e_p = 0.0f;
+        for (uint32_t i = 0u; i < 3u; ++i) { sm_b_tok[i] = -1; sm_b_p[i] = 0.0f; }
     }
 
-    /* 1. Main chain walk across slots [0..slots-1] (identical top-1 tokens & probs!) */
+    /* 1. Main chain walk across slots [0..slots-1] + ALL 1-step forks off a1..a6 at ZERO extra eval_slot cost! */
     for (uint32_t slot = 0u; slot < slots; ++slot) {
         eval_slot(slot);
         if (tid == 0u) {
@@ -4493,98 +4488,118 @@ dflash2_selector_walk_kernel(
             params->draft_tokens[slot] = chosen;
             sm_pred_tok = chosen;
 
-            if (slot < 7u) {
-                sm_ctok[slot] = chosen;
-                sm_cpar[slot] = (slot == 0u) ? (int8_t)-1 : (int8_t)(slot - 1u);
-                sm_cdep[slot] = (uint8_t)(slot + 1u);
-                const float par_p = (slot == 0u) ? 1.0f : sm_cprob[slot - 1u];
-                sm_cprob[slot] = par_p * (0.95f * sm_p4[0]);
-            }
             if (slot == 0u) {
-                sm_b_tok[0] = sm_t4[1]; sm_b_p[0] = 0.95f * sm_p4[1]; /* b1 (top-2 @ slot 0) */
-                sm_b_tok[1] = sm_t4[2]; sm_b_p[1] = 0.95f * sm_p4[2]; /* b'1 (top-3 @ slot 0) */
-                sm_b_tok[2] = sm_t4[3]; sm_b_p[2] = 0.95f * sm_p4[3]; /* b''1 (top-4 @ slot 0) */
+                sm_ctok[0]  = chosen;    sm_cpar[0]  = -1; sm_cdep[0]  = 1u; sm_cprob[0]  = 0.95f * sm_p4[0];
+                sm_b_tok[0] = sm_t4[1];  sm_b_p[0]   = 0.95f * sm_p4[1];
+                sm_b_tok[1] = sm_t4[2];  sm_b_p[1]   = 0.95f * sm_p4[2];
+                sm_b_tok[2] = sm_t4[3];  sm_b_p[2]   = 0.95f * sm_p4[3];
             } else if (slot == 1u) {
                 const float pa1 = sm_cprob[0];
-                sm_c_tok[0] = sm_t4[1]; sm_c_p[0] = pa1 * (0.95f * sm_p4[1]); /* c1 (top-2 @ slot 1 | a1) */
-                sm_c_tok[1] = sm_t4[2]; sm_c_p[1] = pa1 * (0.95f * sm_p4[2]); /* c'1 (top-3 @ slot 1 | a1) */
+                sm_ctok[4]  = chosen;    sm_cpar[4]  = 0; sm_cdep[4]  = 2u; sm_cprob[4]  = pa1 * (0.95f * sm_p4[0]);
+                sm_ctok[1]  = sm_t4[1];  sm_cpar[1]  = 0; sm_cdep[1]  = 2u; sm_cprob[1]  = pa1 * (0.95f * sm_p4[1]);
+                sm_ctok[3]  = sm_t4[2];  sm_cpar[3]  = 0; sm_cdep[3]  = 2u; sm_cprob[3]  = pa1 * (0.95f * sm_p4[2]);
             } else if (slot == 2u) {
-                const float pa2 = sm_cprob[1];
-                sm_d_tok = sm_t4[1]; sm_d_p = pa2 * (0.95f * sm_p4[1]); /* d1 (top-2 @ slot 2 | a2) */
+                const float pa2 = sm_cprob[4];
+                sm_ctok[7]  = chosen;    sm_cpar[7]  = 4; sm_cdep[7]  = 3u; sm_cprob[7]  = pa2 * (0.95f * sm_p4[0]);
+                sm_ctok[5]  = sm_t4[1];  sm_cpar[5]  = 4; sm_cdep[5]  = 3u; sm_cprob[5]  = pa2 * (0.95f * sm_p4[1]);
+                sm_ctok[6]  = sm_t4[2];  sm_cpar[6]  = 4; sm_cdep[6]  = 3u; sm_cprob[6]  = pa2 * (0.95f * sm_p4[2]);
             } else if (slot == 3u) {
-                const float pa3 = sm_cprob[2];
-                sm_e_tok = sm_t4[1]; sm_e_p = pa3 * (0.95f * sm_p4[1]); /* e1 (top-2 @ slot 3 | a3) */
+                const float pa3 = sm_cprob[7];
+                sm_ctok[9]  = chosen;    sm_cpar[9]  = 7; sm_cdep[9]  = 4u; sm_cprob[9]  = pa3 * (0.95f * sm_p4[0]);
+                sm_ctok[8]  = sm_t4[1];  sm_cpar[8]  = 7; sm_cdep[8]  = 4u; sm_cprob[8]  = pa3 * (0.95f * sm_p4[1]);
+            } else if (slot == 4u) {
+                const float pa4 = sm_cprob[9];
+                sm_ctok[11] = chosen;    sm_cpar[11] = 9; sm_cdep[11] = 5u; sm_cprob[11] = pa4 * (0.95f * sm_p4[0]);
+                sm_ctok[10] = sm_t4[1];  sm_cpar[10] = 9; sm_cdep[10] = 5u; sm_cprob[10] = pa4 * (0.95f * sm_p4[1]);
+            } else if (slot == 5u) {
+                const float pa5 = sm_cprob[11];
+                sm_ctok[13] = chosen;    sm_cpar[13] = 11; sm_cdep[13] = 6u; sm_cprob[13] = pa5 * (0.95f * sm_p4[0]);
+                sm_ctok[12] = sm_t4[1];  sm_cpar[12] = 11; sm_cdep[12] = 6u; sm_cprob[12] = pa5 * (0.95f * sm_p4[1]);
+            } else if (slot == 6u) {
+                const float pa6 = sm_cprob[13];
+                sm_ctok[15] = chosen;    sm_cpar[15] = 13; sm_cdep[15] = 7u; sm_cprob[15] = pa6 * (0.95f * sm_p4[0]);
+                sm_ctok[14] = sm_t4[1];  sm_cpar[14] = 13; sm_cdep[14] = 7u; sm_cprob[14] = pa6 * (0.95f * sm_p4[1]);
             }
         }
     }
 
-    /* 2. Secondary branch continuations (all L2-hot! 5 extra slot walks -> ~12 us total, uniform control flow) */
+    /* 2. Secondary branch continuations (uniform CTA-gated skip when branch prob < 0.06 -> saves ~60 us on confident tokens!) */
     if (slots >= 2u && top_k >= 2u) {
         /* 2a. Branch B: b1 -> b2 (-> b3 -> b4) */
         if (tid == 0u) {
-            sm_ctok[7]  = sm_b_tok[0]; sm_cprob[7]  = sm_b_p[0]; sm_cpar[7]  = -1; sm_cdep[7]  = 1u;
-            sm_pred_tok = (sm_b_tok[0] >= 0) ? sm_b_tok[0] : params->block_ids[0];
+            sm_ctok[16] = sm_b_tok[0]; sm_cprob[16] = sm_b_p[0]; sm_cpar[16] = -1; sm_cdep[16] = 1u;
+            sm_do_branch = (sm_b_tok[0] >= 0 && sm_b_p[0] >= 0.06f) ? 1u : 0u;
+            sm_pred_tok  = sm_b_tok[0];
         }
-        eval_slot(1u);
-        if (tid == 0u) {
-            pick_top4(1u);
-            sm_ctok[8]  = (sm_b_tok[0] >= 0) ? sm_t4[0] : -1;
-            sm_cprob[8] = (sm_b_tok[0] >= 0) ? (sm_cprob[7] * (0.95f * sm_p4[0])) : 0.0f;
-            sm_cpar[8]  = 7; sm_cdep[8] = 2u;
-            sm_pred_tok = (sm_ctok[8] >= 0) ? sm_ctok[8] : params->block_ids[0];
-        }
-        if (slots >= 3u) {
-            eval_slot(2u);
+        __syncthreads();
+        if (sm_do_branch) {
+            eval_slot(1u);
             if (tid == 0u) {
-                pick_top4(2u);
-                sm_ctok[9]  = (sm_ctok[8] >= 0) ? sm_t4[0] : -1;
-                sm_cprob[9] = (sm_ctok[8] >= 0) ? (sm_cprob[8] * (0.95f * sm_p4[0])) : 0.0f;
-                sm_cpar[9]  = 8; sm_cdep[9] = 3u;
-                sm_pred_tok = (sm_ctok[9] >= 0) ? sm_ctok[9] : params->block_ids[0];
+                pick_top4(1u);
+                sm_ctok[17]  = sm_t4[0];
+                sm_cprob[17] = sm_cprob[16] * (0.95f * sm_p4[0]);
+                sm_cpar[17]  = 16; sm_cdep[17] = 2u;
+                sm_do_branch = (slots >= 3u && sm_ctok[17] >= 0 && sm_cprob[17] >= 0.06f) ? 1u : 0u;
+                sm_pred_tok  = sm_ctok[17];
             }
-        }
-        if (slots >= 4u) {
-            eval_slot(3u);
-            if (tid == 0u) {
-                pick_top4(3u);
-                sm_ctok[10]  = (sm_ctok[9] >= 0) ? sm_t4[0] : -1;
-                sm_cprob[10] = (sm_ctok[9] >= 0) ? (sm_cprob[9] * (0.95f * sm_p4[0])) : 0.0f;
-                sm_cpar[10]  = 9; sm_cdep[10] = 4u;
+            __syncthreads();
+            if (sm_do_branch) {
+                eval_slot(2u);
+                if (tid == 0u) {
+                    pick_top4(2u);
+                    sm_ctok[18]  = sm_t4[0];
+                    sm_cprob[18] = sm_cprob[17] * (0.95f * sm_p4[0]);
+                    sm_cpar[18]  = 17; sm_cdep[18] = 3u;
+                    sm_do_branch = (slots >= 4u && sm_ctok[18] >= 0 && sm_cprob[18] >= 0.06f) ? 1u : 0u;
+                    sm_pred_tok  = sm_ctok[18];
+                }
+                __syncthreads();
+                if (sm_do_branch) {
+                    eval_slot(3u);
+                    if (tid == 0u) {
+                        pick_top4(3u);
+                        sm_ctok[19]  = sm_t4[0];
+                        sm_cprob[19] = sm_cprob[18] * (0.95f * sm_p4[0]);
+                        sm_cpar[19]  = 18; sm_cdep[19] = 4u;
+                    }
+                }
             }
         }
         /* 2b. Branch B': b'1 -> b'2, and leaf b''1 */
         if (top_k >= 3u) {
             if (tid == 0u) {
-                sm_ctok[11] = sm_b_tok[1]; sm_cprob[11] = sm_b_p[1]; sm_cpar[11] = -1; sm_cdep[11] = 1u;
-                sm_pred_tok = (sm_b_tok[1] >= 0) ? sm_b_tok[1] : params->block_ids[0];
+                sm_ctok[20] = sm_b_tok[1]; sm_cprob[20] = sm_b_p[1]; sm_cpar[20] = -1; sm_cdep[20] = 1u;
+                sm_ctok[22] = sm_b_tok[2]; sm_cprob[22] = sm_b_p[2]; sm_cpar[22] = -1; sm_cdep[22] = 1u;
+                sm_do_branch = (sm_b_tok[1] >= 0 && sm_b_p[1] >= 0.06f) ? 1u : 0u;
+                sm_pred_tok  = sm_b_tok[1];
             }
-            eval_slot(1u);
-            if (tid == 0u) {
-                pick_top4(1u);
-                sm_ctok[12]  = (sm_b_tok[1] >= 0) ? sm_t4[0] : -1;
-                sm_cprob[12] = (sm_b_tok[1] >= 0) ? (sm_cprob[11] * (0.95f * sm_p4[0])) : 0.0f;
-                sm_cpar[12]  = 11; sm_cdep[12] = 2u;
-                sm_ctok[13]  = sm_b_tok[2]; sm_cprob[13] = sm_b_p[2]; sm_cpar[13] = -1; sm_cdep[13] = 1u;
+            __syncthreads();
+            if (sm_do_branch) {
+                eval_slot(1u);
+                if (tid == 0u) {
+                    pick_top4(1u);
+                    sm_ctok[21]  = sm_t4[0];
+                    sm_cprob[21] = sm_cprob[20] * (0.95f * sm_p4[0]);
+                    sm_cpar[21]  = 20; sm_cdep[21] = 2u;
+                }
             }
         }
-        /* 2c. Branch C off a1: c1 -> c2, c'1; plus forks d1 off a2 & e1 off a3 */
-        if (tid == 0u) {
-            sm_ctok[14] = sm_c_tok[0]; sm_cprob[14] = sm_c_p[0]; sm_cpar[14] = 0; sm_cdep[14] = 2u;
-            sm_pred_tok = (sm_c_tok[0] >= 0) ? sm_c_tok[0] : params->block_ids[0];
-        }
+        /* 2c. Branch C continuation: c1 -> c2 (off a1) */
         if (slots >= 3u) {
-            eval_slot(2u);
             if (tid == 0u) {
-                pick_top4(2u);
-                sm_ctok[15]  = (sm_c_tok[0] >= 0) ? sm_t4[0] : -1;
-                sm_cprob[15] = (sm_c_tok[0] >= 0) ? (sm_cprob[14] * (0.95f * sm_p4[0])) : 0.0f;
-                sm_cpar[15]  = 14; sm_cdep[15] = 3u;
+                sm_do_branch = (sm_ctok[1] >= 0 && sm_cprob[1] >= 0.06f) ? 1u : 0u;
+                sm_pred_tok  = sm_ctok[1];
             }
-        }
-        if (tid == 0u) {
-            sm_ctok[16] = sm_c_tok[1]; sm_cprob[16] = sm_c_p[1]; sm_cpar[16] = 0; sm_cdep[16] = 2u;
-            sm_ctok[17] = sm_d_tok;    sm_cprob[17] = sm_d_p;    sm_cpar[17] = 1; sm_cdep[17] = 3u;
-            sm_ctok[18] = sm_e_tok;    sm_cprob[18] = sm_e_p;    sm_cpar[18] = 2; sm_cdep[18] = 4u;
+            __syncthreads();
+            if (sm_do_branch) {
+                eval_slot(2u);
+                if (tid == 0u) {
+                    pick_top4(2u);
+                    sm_ctok[2]  = sm_t4[0];
+                    sm_cprob[2] = sm_cprob[1] * (0.95f * sm_p4[0]);
+                    sm_cpar[2]  = 1; sm_cdep[2] = 3u;
+                }
+            }
         }
     }
 
@@ -4643,7 +4658,7 @@ dflash2_selector_walk_kernel(
         params->tree_num_cands = n_valid;
 
         /* Unconstrained optimal tree verify width T in [1..16] */
-        const float p0_top2 = sm_cprob[0] + sm_cprob[7];
+        const float p0_top2 = sm_cprob[0] + sm_cprob[16];
         float tree_exp = 1.0f;
         float tree_best_rate = (p0_top2 < 0.22f) ? (1.0f / c0) : 0.0f;
         uint32_t tree_best_k = (p0_top2 < 0.22f) ? 0u : 1u;
@@ -5606,7 +5621,7 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
 
     const uint32_t k_lo = (t_min > 1u) ? (t_min - 1u) : 0u;
     const uint32_t k_hi = min(n_filt, t_max - 1u);
-    const float p0_top2 = params->tree_cand_prob[0] + params->tree_cand_prob[7];
+    const float p0_top2 = params->tree_cand_prob[0] + params->tree_cand_prob[16];
     const float c0 = df2_tree_cost_ms(0u, draft_delta_ms);
 
     float exp_toks = 1.0f;
@@ -5665,8 +5680,9 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
         }
         tvst->anc_row[row][dep] = (uint8_t)row;
 
-        /* Only root (slot 0), a1 (cid 0 -> slot 1), a2 (cid 1 -> slot 2), a3 (cid 2 -> slot 3) ever branch */
-        tvst->gdn_save_slot[row] = (cid <= 2u) ? (uint8_t)(cid + 1u) : 255u;
+        /* Inline-fork 2-checkpoint DFS order: root -> slot 0; main-chain {a1,a2,a3,a4,a5,a6} -> reuse slot 1! */
+        const bool is_main_fork_pt = (cid == 0u || cid == 4u || cid == 7u || cid == 9u || cid == 11u || cid == 13u);
+        tvst->gdn_save_slot[row] = is_main_fork_pt ? (uint8_t)1u : (uint8_t)255u;
         tvst->gdn_restore_slot[row] =
             ((uint32_t)par_row == row - 1u) ? (int8_t)-1 : (int8_t)tvst->gdn_save_slot[(uint32_t)par_row];
         ++row;
@@ -5878,9 +5894,9 @@ dflash2_tree_gdn_scan_verify_kernel(
         }
     }
 
-    float s0[npt], s1[npt], s2[npt], s3[npt];
+    float s0[npt], s1[npt];
     #pragma unroll
-    for (uint32_t i = 0u; i < npt; ++i) { s0[i] = s1[i] = s2[i] = s3[i] = 0.0f; }
+    for (uint32_t i = 0u; i < npt; ++i) { s0[i] = s1[i] = 0.0f; }
 
     const bool write_k = (dv == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
     for (uint32_t t = 0u; t < T; ++t) {
@@ -5891,12 +5907,6 @@ dflash2_tree_gdn_scan_verify_kernel(
         } else if (rs == 1) {
             #pragma unroll
             for (uint32_t i = 0u; i < npt; ++i) st[i] = s1[i];
-        } else if (rs == 2) {
-            #pragma unroll
-            for (uint32_t i = 0u; i < npt; ++i) st[i] = s2[i];
-        } else if (rs == 3) {
-            #pragma unroll
-            for (uint32_t i = 0u; i < npt; ++i) st[i] = s3[i];
         }
 
         const float* q = qkv + (uint64_t)t * C + kh * D + k0;
@@ -5950,12 +5960,6 @@ dflash2_tree_gdn_scan_verify_kernel(
         } else if (ss == 1u) {
             #pragma unroll
             for (uint32_t i = 0u; i < npt; ++i) s1[i] = st[i];
-        } else if (ss == 2u) {
-            #pragma unroll
-            for (uint32_t i = 0u; i < npt; ++i) s2[i] = st[i];
-        } else if (ss == 3u) {
-            #pragma unroll
-            for (uint32_t i = 0u; i < npt; ++i) s3[i] = st[i];
         }
     }
 }
@@ -7215,7 +7219,7 @@ static bool enqueue_dflash2_draft_pass(DFlash2State* st, cudaStream_t stream) {
 
     /* 5. Selector projection + sequential bilinear walk (16 warps = 1 warp/candidate!) */
     if (!dflash2_linear_forward(st, st->d_h_sel, st->selector_proj, pred_h, num_pred, stream)) return false;
-    const float draft_delta_ms = st->quant_nvfp4 ? -1.45f : -0.70f;
+    const float draft_delta_ms = st->quant_nvfp4 ? 0.0f : 0.75f;
     dflash2_selector_walk_kernel<<<1, 512, 0, stream>>>(
         st->d_cand_ids, st->d_unary_log, st->d_h_sel,
         st->pred_codebook, st->succ_codebook, st->d_params,
@@ -8402,7 +8406,7 @@ void launch_dflash2_tree_switch_select_prep(
     BatchDecodeControl* d_bctrl,
     cudaStream_t stream)
 {
-    const float draft_delta_ms = st->quant_nvfp4 ? -1.45f : -0.70f;
+    const float draft_delta_ms = st->quant_nvfp4 ? 0.0f : 0.75f;
     dflash2_tree_switch_select_prep_kernel<<<1, 32, 0, stream>>>(
         cond_handle, d_tvst, st->d_params, d_sw_in, d_ctrl, d_bctrl, draft_delta_ms);
 }
@@ -8416,7 +8420,7 @@ void launch_dflash2_tree_prep_eager(
     BatchDecodeControl* d_bctrl,
     cudaStream_t stream)
 {
-    const float draft_delta_ms = st->quant_nvfp4 ? -1.45f : -0.70f;
+    const float draft_delta_ms = st->quant_nvfp4 ? 0.0f : 0.75f;
     dflash2_tree_prep_eager_kernel<<<1, 32, 0, stream>>>(
         d_tvst, st->d_params, d_sw_in, d_ctrl, d_bctrl, draft_delta_ms);
 }
