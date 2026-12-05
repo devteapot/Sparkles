@@ -52,14 +52,24 @@ def parse_proc_argv(raw: bytes) -> list[str]:
     return [p.decode("utf-8", errors="surrogateescape") for p in parts]
 
 
+def _clean_exe_basename(exe_path: str | None) -> str | None:
+    if exe_path is None:
+        return None
+    if exe_path.endswith(" (deleted)"):
+        exe_path = exe_path[:-10]
+    return os.path.basename(exe_path)
+
+
 def match_server_identity(argv: list[str], exe_path: str | None, want_port: str) -> bool:
-    """Require exact executable name 'sparkles_server' and exact NUL-delimited
+    """Require exact executable name 'sparkles_server' (allowing Linux ' (deleted)' suffix
+    if the binary was replaced/unlinked while running) and exact NUL-delimited
     ('--port', want_port) argument pair (refusing missing port or prefix matches)."""
     if not argv or not want_port or not want_port.isdigit():
         return False
     if os.path.basename(argv[0]) != "sparkles_server":
         return False
-    if exe_path is not None and os.path.basename(exe_path) != "sparkles_server":
+    exe_base = _clean_exe_basename(exe_path)
+    if exe_base is not None and exe_base != "sparkles_server":
         return False
     for i in range(1, len(argv) - 1):
         if argv[i] == "--port" and argv[i + 1] == want_port:
@@ -74,7 +84,8 @@ def match_supervisor_identity(argv: list[str], exe_path: str | None, state_dir: 
     prog = os.path.basename(argv[0])
     if not prog.startswith("python"):
         return False
-    if exe_path is not None and not os.path.basename(exe_path).startswith("python"):
+    exe_base = _clean_exe_basename(exe_path)
+    if exe_base is not None and not exe_base.startswith("python"):
         return False
     if os.path.basename(argv[1]) != "supervisor.py":
         return False
@@ -207,10 +218,10 @@ def main() -> int:
                 )
         finally:
             os.close(pfd)
-    elif sup_pid_str.isdigit() and not pid_str:
-        # Server identity was never published: stop verified supervisor via pidfd.
-        # Give supervisor 6s (> its 3s internal SIGKILL escalation) to reap any child cleanly;
-        # even if SIGKILL is needed, PR_SET_PDEATHSIG(SIGKILL) kills the child immediately in kernel.
+    elif sup_pid_str.isdigit() and not os.path.exists(exit_file):
+        # Either server identity was never published, or server pid verification failed while
+        # server.exit has not been written: stop verified supervisor via pidfd so it stops/reaps
+        # its child (or PR_SET_PDEATHSIG(SIGKILL) kills it if supervisor needs SIGKILL).
         sup_pid = int(sup_pid_str)
         sup_pfd = open_verified_pidfd(
             sup_pid,
@@ -248,7 +259,15 @@ def main() -> int:
             1 for entry in os.scandir(evidence_dir) if entry.is_file()
         )
 
-    if os.path.exists(state_dir):
+    # Never delete tracking state if a recorded server/supervisor PID was NOT verified/stopped
+    # and no server.exit confirms the server exited!
+    has_unconfirmed_live_state = bool(
+        (pid_str or sup_pid_str)
+        and not os.path.exists(exit_file)
+        and not pid_verified
+        and not supervisor_stopped
+    )
+    if os.path.exists(state_dir) and not has_unconfirmed_live_state:
         shutil.rmtree(state_dir, ignore_errors=False)
 
     preserved = True

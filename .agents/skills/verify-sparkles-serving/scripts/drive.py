@@ -6,6 +6,7 @@ lossless structured evidence JSON artifacts (exact requests, full responses,
 full SSE frame transcripts, and pass/fail verdicts even on failure) to --evidence-dir.
 """
 import argparse
+import base64
 import concurrent.futures
 import json
 import os
@@ -31,15 +32,15 @@ def record_exchange(ev: dict, label: str, request, response) -> None:
 
 
 def _safe_decode_json_body(raw_bytes: bytes) -> tuple[bool, bool, object]:
-    """Safely decode raw HTTP body without ever raising on invalid UTF-8 or invalid JSON."""
+    """Safely decode raw HTTP body without ever raising on invalid UTF-8 or invalid JSON,
+    retaining lossless base64 raw bytes on UTF-8 errors."""
     try:
         text = raw_bytes.decode("utf-8")
-        utf8_ok = True
     except UnicodeDecodeError as exc:
         return False, False, {
             "utf8_error": str(exc),
             "raw_lossy": raw_bytes.decode("utf-8", errors="replace"),
-            "raw_hex_preview": raw_bytes[:256].hex(),
+            "raw_bytes_b64": base64.b64encode(raw_bytes).decode("ascii"),
         }
     try:
         return True, True, json.loads(text)
@@ -102,6 +103,7 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
     text_chunks = []
     raw_frames = []
     raw_bytes_buf = bytearray()
+    invalid_utf8_lines = []
     framing_errors = []
     order_violations = []
     usage = None
@@ -111,6 +113,7 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
     frames_after_done = 0
     bad_framing_count = 0
     utf8_error_count = 0
+    stream_read_error = None
     role_indices = []
     reasoning_indices = []
     content_indices = []
@@ -160,9 +163,8 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
             framing_errors.append(f"non-object JSON at frame {idx}")
             return
 
-        if "error" in obj:
+        if obj.get("error") is not None:
             sse_error = obj["error"]
-            return
 
         if "usage" in obj and obj["usage"] is not None:
             usage = obj["usage"]
@@ -210,7 +212,10 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
                     role_indices.append(idx)
 
                 rc = delta.get("reasoning_content")
-                if rc:
+                if rc is not None and not isinstance(rc, str):
+                    bad_framing_count += 1
+                    framing_errors.append(f"non-string reasoning_content at frame {idx}: {rc!r}")
+                elif rc:
                     now = time.monotonic()
                     if ttft is None:
                         ttft = now - t0
@@ -221,7 +226,10 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
                     reasoning.append(rc)
 
                 ct = delta.get("content")
-                if ct:
+                if ct is not None and not isinstance(ct, str):
+                    bad_framing_count += 1
+                    framing_errors.append(f"non-string content at frame {idx}: {ct!r}")
+                elif ct:
                     now = time.monotonic()
                     if ttft is None:
                         ttft = now - t0
@@ -230,7 +238,10 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
                     content.append(ct)
 
                 tx = ch.get("text")
-                if tx:
+                if tx is not None and not isinstance(tx, str):
+                    bad_framing_count += 1
+                    framing_errors.append(f"non-string text at frame {idx}: {tx!r}")
+                elif tx:
                     now = time.monotonic()
                     if ttft is None:
                         ttft = now - t0
@@ -246,30 +257,36 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
                 finish_indices.append(idx)
 
     line_no = 0
-    for raw_line in lines_iter:
-        line_no += 1
-        if isinstance(raw_line, (bytes, bytearray)):
-            raw_bytes_buf.extend(raw_line)
-            try:
-                line = raw_line.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                utf8_error_count += 1
-                bad_framing_count += 1
-                framing_errors.append(f"invalid UTF-8 at line {line_no}: {exc}")
-                line = raw_line.decode("utf-8", errors="replace")
-        else:
-            raw_bytes_buf.extend(raw_line.encode("utf-8", errors="replace"))
-            line = raw_line
+    try:
+        for raw_line in lines_iter:
+            line_no += 1
+            if isinstance(raw_line, (bytes, bytearray)):
+                raw_bytes_buf.extend(raw_line)
+                try:
+                    line = raw_line.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    utf8_error_count += 1
+                    bad_framing_count += 1
+                    framing_errors.append(f"invalid UTF-8 at line {line_no}: {exc}")
+                    invalid_utf8_lines.append({"line_no": line_no, "raw_hex": bytes(raw_line).hex()})
+                    line = raw_line.decode("utf-8", errors="replace")
+            else:
+                raw_bytes_buf.extend(raw_line.encode("utf-8", errors="replace"))
+                line = raw_line
 
-        if line.endswith("\r\n"):
-            line = line[:-2]
-        elif line.endswith("\n"):
-            line = line[:-1]
-        if line == "":
-            process_block(cur_block)
-            cur_block = []
-        else:
-            cur_block.append(line)
+            if line.endswith("\r\n"):
+                line = line[:-2]
+            elif line.endswith("\n"):
+                line = line[:-1]
+            if line == "":
+                process_block(cur_block)
+                cur_block = []
+            else:
+                cur_block.append(line)
+    except Exception as exc:
+        stream_read_error = str(exc)
+        bad_framing_count += 1
+        framing_errors.append(f"stream read error after {len(raw_frames)} frames: {exc}")
 
     if cur_block:
         # Trailing non-blank-line-terminated data violates SSE framing
@@ -290,6 +307,8 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
         "frames_after_done": frames_after_done,
         "bad_framing_count": bad_framing_count,
         "utf8_error_count": utf8_error_count,
+        "invalid_utf8_lines": invalid_utf8_lines,
+        "stream_read_error": stream_read_error,
         "framing_errors": framing_errors,
         "order_violations": order_violations,
         "role_indices": role_indices,
@@ -307,7 +326,7 @@ def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> di
         "frame_count": len(raw_frames),
         "raw_frames": raw_frames,
         "raw_bytes_len": len(raw_bytes_buf),
-        "raw_bytes_hex_preview": raw_bytes_buf[:256].hex() if utf8_error_count > 0 else "",
+        "raw_bytes_b64": base64.b64encode(bytes(raw_bytes_buf)).decode("ascii") if (utf8_error_count > 0 or bad_framing_count > 0) else "",
         "sse_error": sse_error,
         "ttft_ms": (ttft if ttft is not None else elapsed) * 1e3,
         "elapsed_s": elapsed,
@@ -714,8 +733,19 @@ def _probe_midstream_disconnect(base: str, req_obj: dict, timeout: float = 15.0)
     headers_text = ""
     status_code = 0
     sse_frames: list[str] = []
+    trailing_fragment = ""
+    saw_eof_before_close = False
     health_during: dict | None = None
     deadline = time.monotonic() + timeout
+
+    def _extract_frames() -> tuple[list[str], str]:
+        sep = raw_buf.find(b"\r\n\r\n")
+        if sep == -1:
+            return [], ""
+        body_str = raw_buf[sep + 4:].decode("utf-8", errors="replace").replace("\r\n", "\n")
+        blocks = body_str.split("\n\n")
+        complete = [b.strip() for b in blocks[:-1] if b.strip()]
+        return complete, blocks[-1].strip()
 
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(2.0)
@@ -726,6 +756,7 @@ def _probe_midstream_disconnect(base: str, req_obj: dict, timeout: float = 15.0)
             except socket.timeout:
                 continue
             if not chunk:
+                saw_eof_before_close = True
                 break
             raw_buf.extend(chunk)
             if not header_done:
@@ -737,7 +768,6 @@ def _probe_midstream_disconnect(base: str, req_obj: dict, timeout: float = 15.0)
                     parts = first_line.split(" ")
                     status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
                     if status_code != 200:
-                        # Drain brief error body and stop immediately
                         try:
                             sock.settimeout(0.5)
                             extra = sock.recv(4096)
@@ -747,17 +777,28 @@ def _probe_midstream_disconnect(base: str, req_obj: dict, timeout: float = 15.0)
                             pass
                         break
             if header_done:
-                sep = raw_buf.find(b"\r\n\r\n")
-                body_str = raw_buf[sep + 4:].decode("utf-8", errors="replace").replace("\r\n", "\n")
-                blocks = body_str.split("\n\n")
-                complete = [b.strip() for b in blocks[:-1] if b.strip()]
-                sse_frames = complete
+                sse_frames, trailing_fragment = _extract_frames()
                 if len(sse_frames) >= 2:
                     # Stream is admitted and actively emitting tokens -> sample /health before disconnect!
                     try:
                         _, health_during = http_get_json(f"{base}/health", timeout=3.0)
                     except Exception:
                         health_during = None
+                    # Drain any bytes/EOF that arrived on the SSE socket while /health was in flight
+                    # so a server that finished naturally during /health CANNOT masquerade as a cancellation!
+                    sock.setblocking(False)
+                    while True:
+                        try:
+                            extra = sock.recv(4096)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        if not extra:
+                            saw_eof_before_close = True
+                            break
+                        raw_buf.extend(extra)
+                    sse_frames, trailing_fragment = _extract_frames()
                     break
         # Exiting `with` abruptly closes the TCP socket mid-stream!
 
@@ -765,8 +806,10 @@ def _probe_midstream_disconnect(base: str, req_obj: dict, timeout: float = 15.0)
         "status_code": status_code,
         "headers": headers_text,
         "received_bytes_len": len(raw_buf),
-        "received_preview": raw_buf[:1024].decode("utf-8", errors="replace"),
+        "received_preview": raw_buf[:2048].decode("utf-8", errors="replace"),
         "received_sse_frames": sse_frames,
+        "trailing_fragment": trailing_fragment,
+        "saw_eof_before_close": saw_eof_before_close,
         "health_during_stream": health_during,
     }
 
@@ -875,18 +918,29 @@ def drive_concurrency_batching(base: str, ev: dict) -> None:
 
     assert disc_res["status_code"] == 200, f"Disconnect probe was not admitted (status={disc_res['status_code']}): {disc_res['received_preview']!r}"
     assert "text/event-stream" in disc_res["headers"].lower(), f"Disconnect probe missing SSE content-type: {disc_res['headers']!r}"
-    assert len(disc_res["received_sse_frames"]) >= 2, (
-        f"Disconnect probe did not receive >=2 SSE frames before disconnect: {disc_res['received_sse_frames']!r}"
+    assert not disc_res.get("saw_eof_before_close"), (
+        f"Disconnect probe saw server EOF before socket close (natural completion, not cancellation): {disc_res!r}"
     )
-    assert not any(f == "data: [DONE]" for f in disc_res["received_sse_frames"]), (
-        f"Disconnect probe received [DONE] before mid-stream close: {disc_res['received_sse_frames']!r}"
+    all_seen_frames = list(disc_res["received_sse_frames"])
+    if disc_res.get("trailing_fragment"):
+        all_seen_frames.append(disc_res["trailing_fragment"])
+    assert len(disc_res["received_sse_frames"]) >= 2, (
+        f"Disconnect probe did not receive >=2 SSE frames before disconnect: {all_seen_frames!r}"
+    )
+    assert not any("[DONE]" in f for f in all_seen_frames), (
+        f"Disconnect probe received [DONE] before mid-stream close: {all_seen_frames!r}"
     )
     # Confirm at least one received frame carries an actual generated token delta AND no frame had finish_reason
     has_token_delta = False
     saw_finish_before_close = False
-    for frame in disc_res["received_sse_frames"]:
+    for frame in all_seen_frames:
         if frame.startswith("data: ") and frame != "data: [DONE]":
-            obj = json.loads(frame[6:])
+            try:
+                obj = json.loads(frame[6:])
+            except Exception:
+                if "finish_reason" in frame:
+                    saw_finish_before_close = True
+                continue
             for ch in (obj.get("choices") or []):
                 if isinstance(ch, dict):
                     if ch.get("finish_reason") is not None:
@@ -895,9 +949,9 @@ def drive_concurrency_batching(base: str, ev: dict) -> None:
                     if isinstance(delta, dict) and (delta.get("content") or delta.get("reasoning_content")):
                         has_token_delta = True
     assert not saw_finish_before_close, (
-        f"Disconnect probe already finished (finish_reason present) before socket close: {disc_res['received_sse_frames']!r}"
+        f"Disconnect probe already finished (finish_reason present) before socket close: {all_seen_frames!r}"
     )
-    assert has_token_delta, f"Disconnect probe received no token delta before close: {disc_res['received_sse_frames']!r}"
+    assert has_token_delta, f"Disconnect probe received no token delta before close: {all_seen_frames!r}"
     h_during = disc_res.get("health_during_stream")
     assert isinstance(h_during, dict) and h_during.get("active_slots", 0) >= 1, (
         f"Expected active_slots >= 1 immediately before socket close (proving active decode to cancel), got {h_during}"
