@@ -1044,7 +1044,7 @@ static bool run_hc_mix(
         }
     }
     if (!up_mix_done) {
-        if (T <= 8u && hc == 4u && hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale &&
+        if (T <= 4u && hc == 4u && hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale &&
             rank <= 256u && (rank & 127u) == 0u && (((uintptr_t)hc_w.up.data & 15u) == 0u)) {
             launch_hc_up_mix_fp8(
                 eng->d_mixed, (const uint8_t*)hc_w.up.data, hc_w.up.scales,
@@ -1904,7 +1904,7 @@ static bool run_moe_block(
         }
 
         /* Main stream: fused router + top-K -> routed gate+up+SwiGLU */
-        if (T <= 8u && NE <= 256u && NS <= 8u && moe.router.dtype == Q4GB10_DTYPE_BF16 &&
+        if (T <= 4u && NE <= 256u && NS <= 8u && moe.router.dtype == Q4GB10_DTYPE_BF16 &&
             !moe.router.diag_scale && (E & 15u) == 0u && (((uintptr_t)moe.router.data & 31u) == 0u) &&
             eng->d_router_done != nullptr) {
             launch_moe_router_bf16_topk_fused(
@@ -3394,7 +3394,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
 
         const bool want_mtp_fb = !eng->opts.dflash2_dir.empty() &&
             (eng->opts.dflash2_mtp_fallback == 1 ||
-             (eng->opts.dflash2_mtp_fallback < 0 && eng->opts.dflash2_adaptive));
+             (eng->opts.dflash2_mtp_fallback < 0 && eng->opts.dflash2_adaptive && !eng->opts.dflash2_nvfp4));
         const uint32_t n_snaps = std::min(MAX_MTP_DEPTH, std::max(eng->opts.mtp_depth, want_mtp_fb ? 1u : 0u));
         if (n_snaps > 0u) {
             for (uint32_t s = 0; s < n_snaps; ++s) {
@@ -5642,7 +5642,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
     const bool use_mtp_fallback =
         use_dflash2 && eng->mtp.present && eng->opts.use_cuda_graph &&
         (eng->opts.dflash2_mtp_fallback == 1 ||
-         (eng->opts.dflash2_mtp_fallback < 0 && eng->opts.dflash2_adaptive)) &&
+         (eng->opts.dflash2_mtp_fallback < 0 && eng->opts.dflash2_adaptive && !eng->opts.dflash2_nvfp4)) &&
         P <= 4096u;
     const bool use_mtp     = !use_df_loop && eng->mtp.present && eng->opts.mtp_depth > 0u && is_greedy;
     const uint32_t K = use_mtp ? std::min(eng->opts.mtp_depth, MAX_MTP_DEPTH) : 0u;
