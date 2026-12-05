@@ -1795,6 +1795,20 @@ static bool run_qsa_block(
     } else {
         const uint32_t max_blocks = (pos0 + T) / ratio;
         if (max_blocks > k_blocks) {
+            const uint64_t idx_scratch_bytes = (uint64_t)eng->idx_scores_T * eng->n_block_cap * sizeof(float);
+            const bool use_tiled_fp8_tc = (idx_fp8 && q_raw_done && max_blocks > 1024u &&
+                                           Hi == 4u && Di == 128u && k_blocks == 512u && ratio == 4u &&
+                                           idx_scratch_bytes >= 48ull * 16ull * 1024ull * sizeof(uint64_t));
+            if (use_tiled_fp8_tc) {
+                if (!launch_qsa_idx_score_select_tiled_fp8_tc(
+                        mq4_sel_blocks, eng->d_is_sparse, eng->d_iqn,
+                        (const uint8_t*)block_key, block_key_scale,
+                        eng->d_idx_scores, idx_scratch_bytes,
+                        T, pos0, eng->stream, page_table)) {
+                    fprintf(stderr, "QSA online tiled FP8-TC indexer launch failed\n");
+                    return false;
+                }
+            } else {
             const void*  bk_contig  = block_key;
             const float* bks_contig = block_key_scale;
             if (page_table != nullptr && eng->d_bk_gather != nullptr) {
@@ -1894,6 +1908,7 @@ static bool run_qsa_block(
                     }
                     CUDA_CHECK(cudaGetLastError());
                 }
+            }
             }
         } else {
             if (q_raw_done) {
@@ -3238,6 +3253,20 @@ static bool run_qsa_block_ragged(
 
         const uint32_t max_blocks = (pos0 + tlen) / ratio;
         if (max_blocks > k_blocks) {
+            const uint64_t idx_scratch_bytes = (uint64_t)eng->idx_scores_T * eng->n_block_cap * sizeof(float);
+            const bool use_tiled_fp8_tc = (idx_fp8 && q_raw_done && max_blocks > 1024u &&
+                                           Hi == 4u && Di == 128u && k_blocks == 512u && ratio == 4u &&
+                                           idx_scratch_bytes >= 48ull * 16ull * 1024ull * sizeof(uint64_t));
+            if (use_tiled_fp8_tc) {
+                if (!launch_qsa_idx_score_select_tiled_fp8_tc(
+                        mq4_sel_blocks, eng->d_is_sparse, seq_iqn,
+                        (const uint8_t*)bk, bks,
+                        eng->d_idx_scores, idx_scratch_bytes,
+                        tlen, pos0, eng->stream, pt)) {
+                    fprintf(stderr, "QSA ragged online tiled FP8-TC indexer launch failed\n");
+                    return false;
+                }
+            } else {
             const void*  bk_contig  = bk;
             const float* bks_contig = bks;
             if (pt != nullptr && eng->d_bk_gather != nullptr) {
@@ -3333,6 +3362,7 @@ static bool run_qsa_block_ragged(
                     }
                     CUDA_CHECK(cudaGetLastError());
                 }
+            }
             }
         } else {
             if (q_raw_done) {
