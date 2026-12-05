@@ -43,9 +43,9 @@ namespace sparkles {
 
 struct SchedulerConfig {
     uint32_t mixed_prefill_quantum      = 256u;  /* Prefill slice when active_decodes > 0 */
-    uint32_t solo_prefill_quantum       = 2048u; /* Prefill slice when active_decodes == 0 */
+    uint32_t solo_prefill_quantum       = 4096u; /* Prefill slice when active_decodes == 0 */
     uint32_t max_prefix_checkpoints     = 16u;   /* Bounded GPU Hybrid Checkpoint pool (0 disables) */
-    uint32_t periodic_checkpoint_stride = 1024u; /* Save periodic checkpoints on very long prompts */
+    uint32_t periodic_checkpoint_stride = 4096u; /* Save periodic checkpoints on very long prompts */
     uint32_t max_waiting_requests       = 256u;  /* Bounded admission queue (0 = unlimited) */
     double   stale_idle_sec             = 3600.0;/* Evict idle slots older than 1 hr first */
 };

@@ -669,6 +669,9 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"prefix_coalesce_hits\":" << st.prefix_coalesce_hits << ","
         << "\"dflash2\":" << (qwen4_engine_has_dflash2(ctx.engine) ? "true" : "false") << ","
         << "\"dflash2_nvfp4\":" << (qwen4_engine_has_dflash2_nvfp4(ctx.engine) ? "true" : "false") << ","
+        << "\"batch_dflash2\":" << (qwen4_engine_has_batch_dflash2(ctx.engine) ? "true" : "false") << ","
+        << "\"batch_dflash2_cap\":" << qwen4_engine_batch_dflash2_cap(ctx.engine) << ","
+        << "\"gdn_state_bf16\":" << (qwen4_engine_is_gdn_state_bf16(ctx.engine) ? "true" : "false") << ","
         << "\"batch_mtp\":" << (qwen4_engine_has_batch_mtp(ctx.engine) ? "true" : "false") << ","
         << "\"batch_mtp_cap\":" << qwen4_engine_batch_mtp_cap(ctx.engine) << ","
         << "\"chat_template_mode\":" << json_escape(ctx.use_jinja ? "jinja" : "qwen4_native") << ","
@@ -2163,7 +2166,7 @@ static void print_usage(const char* prog) {
         "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 16)\n"
         "  --max-ctx <N>                Max context length per request (default: 16384)\n"
         "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256)\n"
-        "  --prefill-chunk <N>          Solo-mode full-throughput prefill chunk (default: 2048)\n"
+        "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: 4096)\n"
         "  --kv-pages <N>               Physical KV pool pages, 16 tok/page (0 = auto)\n"
         "  --prefix-cache-slots <N>     Bounded GPU hybrid prefix checkpoints (default: 16, 0 = disable)\n"
         "  --max-queue <N>              Max waiting inference requests (default: 256)\n"
@@ -2175,9 +2178,10 @@ static void print_usage(const char* prog) {
         "  --ple-fp8                    Quantize PLE table on-GPU to FP8 E4M3\n"
         "  --kv-fp8                     FP8 E4M3 QSA KV cache (recommended)\n"
         "  --indexer-fp8                FP8 E4M3 QSA indexer pool (recommended)\n"
+        "  --gdn-state-bf16             Store GDN recurrent state S in BF16 (saves ~1 GB @ c32, +13-21%% c16-c32)\n"
         "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
         "  --mtp <0..3>                 MTP draft depth (c1 single-user + lossless batched MTP-1 for c2..c8, default: 0)\n"
-        "  --dflash2 <dir>              DFlash2 drafter dir for c1 fast path (NVFP4 + SWITCH default on)\n"
+        "  --dflash2 <dir>              DFlash2 drafter dir for c1 + batched c2..c4 fast path (NVFP4 + SWITCH default on)\n"
         "  --dflash2-nvfp4              Quantize DFlash2 5-layer qkv/o/mlp to NVFP4 (default when --dflash2 set)\n"
         "  --dflash2-fp8                Use FP8 DFlash2 weights instead of NVFP4\n"
         "  --dflash2-bf16               Use BF16 DFlash2 weights instead of NVFP4\n"
@@ -2202,17 +2206,18 @@ int main(int argc, char** argv) {
     Qwen4RuntimeOptions opts{};
     opts.max_batch      = 16u;
     opts.max_ctx        = 16384u;
-    opts.prefill_chunk  = 2048u;
+    opts.prefill_chunk  = 4096u;
     opts.paged_kv       = true;
     opts.kv_fp8         = true;
     opts.indexer_fp8    = true;
     opts.use_cuda_graph = true;
 
     SchedulerConfig scfg{};
-    scfg.mixed_prefill_quantum  = 256u;
-    scfg.solo_prefill_quantum   = 2048u;
-    scfg.max_prefix_checkpoints = 16u;
-    scfg.max_waiting_requests   = 256u;
+    scfg.mixed_prefill_quantum      = 256u;
+    scfg.solo_prefill_quantum       = 4096u;
+    scfg.periodic_checkpoint_stride = 4096u;
+    scfg.max_prefix_checkpoints     = 16u;
+    scfg.max_waiting_requests       = 256u;
 
     bool df_quant_explicit = false;
     for (int i = 1; i < argc; ++i) {
@@ -2241,6 +2246,8 @@ int main(int argc, char** argv) {
             opts.indexer_fp8 = true;
         } else if (strcmp(a, "--no-indexer-fp8") == 0) {
             opts.indexer_fp8 = false;
+        } else if (strcmp(a, "--gdn-state-bf16") == 0) {
+            opts.gdn_state_bf16 = true;
         } else if (strcmp(a, "--tokenizer-dir") == 0) {
             tokenizer_dir = need(a);
         } else if (strcmp(a, "--chat-template") == 0) {
@@ -2260,6 +2267,7 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "--prefill-chunk") == 0) {
             opts.prefill_chunk = std::max(64u, (uint32_t)strtoul(need(a), nullptr, 10));
             scfg.solo_prefill_quantum = opts.prefill_chunk;
+            scfg.periodic_checkpoint_stride = std::max(4096u, opts.prefill_chunk);
         } else if (strcmp(a, "--kv-pages") == 0) {
             opts.kv_pool_pages = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--prefix-cache-slots") == 0) {
