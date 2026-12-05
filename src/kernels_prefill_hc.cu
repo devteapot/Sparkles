@@ -966,7 +966,8 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     const float* __restrict__ gamma,
     const __nv_bfloat16* __restrict__ inj_w,
     uint32_t T, uint32_t Tp, float eps,
-    const float* __restrict__ blk_w_scales = nullptr)
+    const float* __restrict__ blk_w_scales = nullptr,
+    const float* __restrict__ blk_x_scales = nullptr)
 {
     const uint32_t t = blockIdx.x;
     if (t >= Tp) return;
@@ -986,7 +987,7 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     const uint32_t lane = tid & 31u;
 
     const float w_inj = (BLK_MODE > 0) ? (2.0f * dev_sigmoid(inj_buf[(uint64_t)t * 4u + s] * 0.25f)) : 0.0f;
-    const float blk_xsc = (BLK_MODE >= 2) ? x_scales[t] : 1.0f;
+    const float blk_xsc = (BLK_MODE >= 2) ? (blk_x_scales ? blk_x_scales[t] : x_scales[t]) : 1.0f;
 
     const uint64_t r_base = ((uint64_t)t * 4u + s) * 2048ull;
     const float4* g4 = (const float4*)(gamma + (uint64_t)s * 2048ull);
@@ -2023,11 +2024,11 @@ void launch_hc_norm_quant_inject_prefill(
     void* d_R, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
     const void* blk_ptr, const float* hc_norm, const __nv_bfloat16* inj_w,
     uint32_t T, uint32_t Tp, float eps, const float* blk_w_scales, cudaStream_t stream,
-    bool r_is_bf16)
+    bool r_is_bf16, const float* blk_x_scales)
 {
 #define LAUNCH_HC_NQI(BM, XB, RB) \
     hc_norm_quant_inject_prefill_kernel<BM, XB, RB><<<Tp, 512, 0, stream>>>( \
-        d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps, blk_w_scales)
+        d_R, d_xn, d_x_fp8, d_lt_x_scale, d_inj, blk_ptr, hc_norm, inj_w, T, Tp, eps, blk_w_scales, blk_x_scales)
     if (r_is_bf16) {
         if (store_bf16) {
             if (blk_mode == 0)      LAUNCH_HC_NQI(0, true, true);

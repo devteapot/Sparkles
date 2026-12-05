@@ -2599,6 +2599,78 @@ static bool test_ragged_parallel_prefill_parity() {
                 return false;
             }
         }
+
+        /* 9C: Verify L2-tiled HC (T_tot = 1120 > HC_L2_STRIP=1024) matches untiled sequential prefill! */
+        {
+            const uint32_t lens_l2[4] = {260u, 290u, 280u, 290u}; /* sum = 1120 > 1024 */
+            std::vector<std::vector<int32_t>> p_l2(4);
+            for (uint32_t s = 0; s < 4u; ++s) {
+                p_l2[s].resize(lens_l2[s]);
+                for (uint32_t i = 0; i < lens_l2[s]; ++i) {
+                    p_l2[s][i] = (int32_t)(((s + 3u) * 37u + i * 23u + 11u) % 240u);
+                }
+            }
+            std::vector<int32_t> seq_t0(4), rag_t0(4);
+            std::vector<float> seq_lg((size_t)4u * c.vocab_size), rag_lg((size_t)4u * c.vocab_size);
+            {
+                Qwen4RuntimeOptions o;
+                o.max_ctx = 384; o.max_batch = 4; o.prefill_chunk = 512; o.prefill_mode = 1;
+                o.kv_fp8 = true; o.indexer_fp8 = true; o.use_cuda_graph = false; o.greedy = true;
+                std::vector<void*> ptrs;
+                Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+                assert(eng != nullptr);
+                for (uint32_t s = 0; s < 4u; ++s) {
+                    assert(qwen4_engine_prefill_session(eng, s, p_l2[s].data(), lens_l2[s], &seq_t0[s],
+                                                        seq_lg.data() + (size_t)s * c.vocab_size));
+                }
+                qwen4_engine_free(eng);
+                for (void* p : ptrs) cudaFree(p);
+            }
+            {
+                Qwen4RuntimeOptions o;
+                o.max_ctx = 384; o.max_batch = 4; o.prefill_chunk = 1280; o.prefill_mode = 1;
+                o.kv_fp8 = true; o.indexer_fp8 = true; o.use_cuda_graph = false; o.greedy = true;
+                std::vector<void*> ptrs;
+                Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+                assert(eng != nullptr);
+                std::vector<std::vector<int32_t>> out;
+                assert(qwen4_engine_generate_batch(eng, p_l2, 1u, out, nullptr));
+                for (uint32_t s = 0; s < 4u; ++s) rag_t0[s] = out[s][0];
+                std::vector<int32_t> nxt(4);
+                assert(qwen4_engine_decode_batch_step(eng, 4u, seq_t0.data(), nxt.data(), rag_lg.data()));
+                qwen4_engine_free(eng);
+                for (void* p : ptrs) cudaFree(p);
+            }
+            /* Compare step-1 logits vs fresh sequential step-1 logits */
+            std::vector<float> seq_lg1((size_t)4u * c.vocab_size);
+            {
+                Qwen4RuntimeOptions o;
+                o.max_ctx = 384; o.max_batch = 4; o.prefill_chunk = 512; o.prefill_mode = 1;
+                o.kv_fp8 = true; o.indexer_fp8 = true; o.use_cuda_graph = false; o.greedy = true;
+                std::vector<void*> ptrs;
+                Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+                assert(eng != nullptr);
+                std::vector<int32_t> cur(4), nxt(4);
+                for (uint32_t s = 0; s < 4u; ++s) {
+                    assert(qwen4_engine_prefill_session(eng, s, p_l2[s].data(), lens_l2[s], &cur[s], nullptr));
+                }
+                assert(qwen4_engine_decode_batch_step(eng, 4u, seq_t0.data(), nxt.data(), seq_lg1.data()));
+                qwen4_engine_free(eng);
+                for (void* p : ptrs) cudaFree(p);
+            }
+            float mc = 1.0f;
+            for (uint32_t s = 0; s < 4u; ++s) {
+                std::vector<float> sv(seq_lg1.begin() + (size_t)s * c.vocab_size, seq_lg1.begin() + (size_t)(s + 1u) * c.vocab_size);
+                std::vector<float> rv(rag_lg.begin() + (size_t)s * c.vocab_size, rag_lg.begin() + (size_t)(s + 1u) * c.vocab_size);
+                mc = std::min(mc, cosine_sim(sv, rv));
+            }
+            printf("  9C L2-Tiled HC (T_tot=1120 > 1024 vs untiled seq): min_cos=%.6f exact_t0=%s\n",
+                   mc, (seq_t0 == rag_t0) ? "YES" : "NO");
+            if (mc < 0.9999f || seq_t0 != rag_t0) {
+                fprintf(stderr, "FAIL: 9C L2-tiled HC parity failed!\n");
+                return false;
+            }
+        }
     }
 
     return true;

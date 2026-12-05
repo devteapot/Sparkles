@@ -768,7 +768,7 @@ void launch_hc_norm_quant_inject_prefill(
     void* d_R, float* d_xn, uint8_t* d_x_fp8, float* d_lt_x_scale, float* d_inj,
     const void* blk_ptr, const float* hc_norm, const __nv_bfloat16* inj_w,
     uint32_t T, uint32_t Tp, float eps, const float* blk_w_scales, cudaStream_t stream,
-    bool r_is_bf16 = false);
+    bool r_is_bf16 = false, const float* blk_x_scales = nullptr);
 
 void launch_hc_down_act_inject(
     float* d_lo, float* d_inj, const uint8_t* down_data, const float* down_scales,
