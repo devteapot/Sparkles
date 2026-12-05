@@ -1661,6 +1661,13 @@ def main() -> int:
     ap.add_argument("--compare-baseline", default="", help="opencode-stress path to saved baseline bundle")
     ap.add_argument("--state-dir", default="", help="Optional launch.sh state dir for RSS/FD leak tracking")
     ap.add_argument("--timeout-s", type=float, default=180.0, help="opencode-stress base per-turn timeout")
+    ap.add_argument("--rex", action="store_true", help="Orchestrate live progress & spotlight OpenCode TUI inside Rex")
+    ap.add_argument("--rex-session", default="sparkles", help="Rex session name (default: sparkles)")
+    ap.add_argument("--watch-tui", dest="watch_tui", action="store_true", default=None, help="Attach live native OpenCode TUI for wave spotlight session (default ON with --rex)")
+    ap.add_argument("--no-watch-tui", dest="watch_tui", action="store_false", help="Disable live OpenCode TUI split even when --rex is set")
+    ap.add_argument("--tui-mode", default="full", choices=["full", "mini"], help="Live OpenCode TUI flavor (full or mini)")
+    ap.add_argument("--keep-open-on-fail", dest="keep_open_on_fail", action="store_true", default=True, help="Keep Rex panes open on failure")
+    ap.add_argument("--no-keep-open-on-fail", dest="keep_open_on_fail", action="store_false", help="Close Rex panes even on failure")
     args = ap.parse_args()
 
     os.makedirs(args.evidence_dir, exist_ok=True)
@@ -1682,6 +1689,7 @@ def main() -> int:
                 tiers = ["burst"] if args.quick else opencode_stress.parse_tiers_arg(args.tiers)
                 max_batch = args.max_batch if args.max_batch > 0 else (4 if args.quick else 0)
                 cancel_count = args.cancel_count if args.cancel_count >= 0 else (1 if args.quick else -1)
+                use_rex = bool(args.rex or (args.watch_tui is True))
                 opencode_stress.drive_opencode_stress_feature(
                     base_url=base,
                     evidence_dir=args.evidence_dir,
@@ -1699,6 +1707,11 @@ def main() -> int:
                     compare_baseline=args.compare_baseline,
                     state_dir=args.state_dir or None,
                     timeout_s=args.timeout_s,
+                    use_rex=use_rex,
+                    rex_session=args.rex_session,
+                    watch_tui=args.watch_tui,
+                    tui_mode=args.tui_mode,
+                    keep_open_on_fail=args.keep_open_on_fail,
                 )
             else:
                 DRIVERS[name](base, ev)

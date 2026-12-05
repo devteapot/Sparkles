@@ -10,20 +10,37 @@
 - **Transparent Local HTTP/SSE Telemetry Proxy** measuring exact wire-level TTFT p50/p95, decode `tok/s`, aggregate `tok/s`, HTTP 5xx count, SSE framing validity, and incremental partial-JSON `tool_calls` assembly on ANY OpenAI-compatible backend (`sparkles_server`, vLLM, SGLang).
 - **Backend-Agnostic Baseline-vs-Candidate Trace Comparator** (`--baseline-url`, `--save-baseline`, `--compare-baseline`) generating `regression_report.md` and `regression_report.json` with task/unittest pass deltas, tool-call integrity & turn-count deltas, speedup tables, and side-by-side trace excerpts on any divergent task.
 
+- **Rex Session Orchestration & Spotlight Live Native OpenCode TUI (`--rex` / `--watch-tui`):**
+  - Orchestrates live visibility inside Rex session `sparkles` (`rex attach sparkles`):
+    - Window `server`: left split runs `sparkles_server` (via `supervisor.py` with `SPARKLES_SUPERVISOR_TEE=1` preserving `server.log` + pidfd teardown), right split runs the 1.5s `/health` + NVIDIA GB10 GPU/unified-RAM ANSI telemetry dashboard (`rex_orch.py watch-health`).
+    - Window `opencode-stress`: left split streams concise 1-line-per-turn progress lines (`[burst_00_ratelimit] ★ T1 read→edit→shell · 118 tok/s · cache.read=4,512`), while the right split attaches the **real live native OpenCode v2.4.5 TUI** (`opencode --server http://127.0.0.1:<P> --session <sid> <sandbox_dir>`, or `opencode mini` via `--tui-mode mini`) to a wave-scoped `opencode serve` instance for the wave's spotlight session (`tasks[0]`).
+    - Spotlight `tasks[0]` runs `opencode run --server http://127.0.0.1:<P> --session <sid> --auto --thinking --format json ...` (omitting `--standalone` and `--archived`), preserving 100% of automated JSON trace capture, wire telemetry, and sandbox grading while rendering live thinking, tool calls, diffs, and responses in Rex. Remaining concurrent workers (`1..N-1`) stay on `--standalone --archived` for clean per-sandbox isolation and zero throughput perturbation.
+    - Clean automatic teardown closes ephemeral Rex panes and stops `opencode serve` / `sparkles_server` on pass; on failure, servers are still stopped cleanly while diagnostic Rex panes stay open (`--keep-open-on-fail`) for inspection.
+
 ## Driving It
 
 ### 1. Via `Makefile` (recommended — includes `flock /tmp/qwen4_gpu.lock` & `trap` cleanup)
 
 ```bash
-# Pure-CPU zero-GPU self-test (validates generators, 128K/256K/1M token budgets, grader, comparator):
+# Pure-CPU zero-GPU self-test (validates generators, 128K/256K/1M token budgets, grader, comparator, and rex_orch):
 make test-opencode-stress-selftest
 
 # Fast burst smoke test (c4 + 1 mid-stream cancel probe, ~2-3 min):
 make test-opencode-stress-quick
 
+# Fast burst smoke test LIVE inside Rex session `sparkles` (server + /health + live native OpenCode TUI):
+make test-opencode-stress-quick-rex
+# (or: make test-opencode-stress-quick REX=1)
+
 # Full 4-tier post-unification gate (burst + 128k + 256k + 1m):
 make test-opencode-stress \
-  SERVER_ARGS="--max-batch 16 --max-ctx 1048576 --kv-pages 65536 --gdn-state-bf16 --dflash2 models/Qwen4-35B-A3B-Dflash2"
+  SERVER_ARGS="--max-batch 16 --max-ctx 1048576 --kv-pages 65536 --kv-nvfp4 --gdn-state-bf16 --dflash2 models/Qwen4-35B-A3B-Dflash2"
+
+# Full 4-tier gate LIVE inside Rex session `sparkles` (attach with: rex attach sparkles):
+make test-opencode-stress-rex \
+  SERVER_ARGS="--max-batch 16 --max-ctx 1048576 --kv-pages 65536 --kv-nvfp4 --gdn-state-bf16 --dflash2 models/Qwen4-35B-A3B-Dflash2"
+# Disable TUI split while keeping Rex server+/health/progress panes: WATCH_TUI=0
+# Switch TUI flavor to compact `opencode mini`: TUI_MODE=mini
 ```
 
 ### 2. Via `scripts/drive.py --feature opencode-stress` (against an already-running server)
@@ -35,6 +52,7 @@ make test-opencode-stress \
   --feature opencode-stress \
   --tiers burst,128k,256k,1m \
   --seed 42 \
+  --rex --rex-session sparkles --watch-tui \
   --evidence-dir "${EVIDENCE_DIR}"
 ```
 

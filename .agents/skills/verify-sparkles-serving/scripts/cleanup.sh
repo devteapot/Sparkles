@@ -11,21 +11,27 @@ set -euo pipefail
 
 STATE_DIR=""
 EVIDENCE_DIR=""
+CALLER_FAILED="0"
+FORCE_CLOSE_REX="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --state-dir)    STATE_DIR="$2"; shift 2 ;;
-    --evidence-dir) EVIDENCE_DIR="$2"; shift 2 ;;
+    --state-dir)       STATE_DIR="$2"; shift 2 ;;
+    --evidence-dir)    EVIDENCE_DIR="$2"; shift 2 ;;
+    --failed)          CALLER_FAILED="1"; shift 1 ;;
+    --force-close-rex) FORCE_CLOSE_REX="1"; shift 1 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 if [[ -z "${STATE_DIR}" ]]; then
-  echo "Usage: $0 --state-dir <dir> [--evidence-dir <dir>]" >&2
+  echo "Usage: $0 --state-dir <dir> [--evidence-dir <dir>] [--failed] [--force-close-rex]" >&2
   exit 2
 fi
 
-python3 - "${STATE_DIR}" "${EVIDENCE_DIR}" <<'PY'
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+python3 - "${STATE_DIR}" "${EVIDENCE_DIR}" "${SCRIPT_DIR}" "${CALLER_FAILED}" "${FORCE_CLOSE_REX}" <<'PY'
 import json
 import os
 import select
@@ -202,6 +208,9 @@ def signal_and_wait_pidfd(pfd: int, exit_check_fn=None, term_timeout_s: float = 
 def main() -> int:
     state_dir = sys.argv[1]
     evidence_dir = sys.argv[2]
+    script_dir = sys.argv[3] if len(sys.argv) > 3 else ""
+    caller_failed = (sys.argv[4] == "1") if len(sys.argv) > 4 else False
+    force_close_rex = (sys.argv[5] == "1") if len(sys.argv) > 5 else False
 
     if evidence_dir and os.path.isdir(state_dir) and os.path.exists(evidence_dir):
         st_real = os.path.realpath(state_dir)
@@ -289,6 +298,23 @@ def main() -> int:
 
     clean_sigterm = bool(was_alive and server_exit_confirmed and not sent_sigkill and exit_code == 0)
 
+    # Tear down tracked Rex panes/window (if launched with --rex) before removing state_dir.
+    rex_cleaned = False
+    rex_state_path = os.path.join(state_dir, "rex.json")
+    if os.path.isfile(rex_state_path) and script_dir:
+        try:
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import rex_orch
+
+            rex_cleaned = rex_orch.cleanup_rex_state(
+                state_dir,
+                failed=(caller_failed or not clean_sigterm),
+                keep_open_on_fail=(False if force_close_rex else None),
+            )
+        except Exception as exc:
+            print(f"[cleanup] WARNING: failed to close Rex panes: {exc}", file=sys.stderr)
+
     evidence_preexisting = False
     evidence_files_before = 0
     if evidence_dir and os.path.isdir(evidence_dir):
@@ -327,6 +353,7 @@ def main() -> int:
             "supervisor_fallback_stopped": supervisor_stopped,
             "exit_code": exit_code,
             "clean_sigterm": clean_sigterm,
+            "rex_cleaned": rex_cleaned,
             "state_dir_removed": not os.path.exists(state_dir),
             "evidence_files_before_cleanup": evidence_files_before,
             "evidence_dir_preserved": preserved,

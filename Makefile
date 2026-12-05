@@ -28,7 +28,7 @@ KERNEL_OBJS  := $(patsubst src/%.cu,$(BUILD_DIR)/%.o,$(KERNEL_SRCS))
 ENGINE_OBJS  := $(BUILD_DIR)/qwen4_engine.o $(BUILD_DIR)/dflash2.o $(KERNEL_OBJS)
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(BUILD_DIR)/qwen4_bpe.o
 
-.PHONY: all server clean test test-serving test-opencode-stress test-opencode-stress-quick test-opencode-stress-selftest
+.PHONY: all server clean test test-serving test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest
 
 all: $(ENGINE) $(SERVER)
 
@@ -92,6 +92,10 @@ BASELINE_URL    ?=
 SAVE_BASELINE   ?=
 COMPARE_BASELINE ?=
 EVIDENCE_DIR    ?=
+REX             ?= 0
+REX_SESSION     ?= sparkles
+WATCH_TUI       ?= 1
+TUI_MODE        ?= full
 
 test-opencode-stress-selftest:
 	python3 $(SKILL_DIR)/opencode_stress.py --self-test
@@ -103,21 +107,39 @@ test-opencode-stress-quick: $(SERVER)
 	  EVID_DIR="$(if $(EVIDENCE_DIR),$(EVIDENCE_DIR),/tmp/sparkles-verify-evidence/$${RUN_ID})"; \
 	  mkdir -p "$${STATE_DIR}" "$${EVID_DIR}"; \
 	  CLEANED=0; \
-	  cleanup() { if [[ "$${CLEANED}" == "0" ]]; then CLEANED=1; $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" || true; fi; }; \
+	  RC=0; \
+	  cleanup() { \
+	    if [[ "$${CLEANED}" == "0" ]]; then \
+	      CLEANED=1; \
+	      CEXTRA=(); \
+	      if [[ "$${RC}" != "0" ]]; then CEXTRA+=(--failed); fi; \
+	      $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" $${CEXTRA[@]+"$${CEXTRA[@]}"} || true; \
+	    fi; \
+	  }; \
 	  trap cleanup EXIT INT TERM; \
-	  $(SKILL_DIR)/launch.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" $(QUICK_SRV_ARGS); \
-	  URL="$$(cat "$${STATE_DIR}/server.url")"; \
+	  LAUNCH_EXTRA=(); \
 	  EXTRA=(); \
+	  if [[ "$(REX)" == "1" ]]; then \
+	    LAUNCH_EXTRA+=(--rex --rex-session "$(REX_SESSION)"); \
+	    EXTRA+=(--rex --rex-session "$(REX_SESSION)" --tui-mode "$(TUI_MODE)"); \
+	    if [[ "$(WATCH_TUI)" == "0" ]]; then EXTRA+=(--no-watch-tui); else EXTRA+=(--watch-tui); fi; \
+	  fi; \
+	  $(SKILL_DIR)/launch.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" $${LAUNCH_EXTRA[@]+"$${LAUNCH_EXTRA[@]}"} $(QUICK_SRV_ARGS); \
+	  URL="$$(cat "$${STATE_DIR}/server.url")"; \
 	  if [[ -n "$(BASELINE_URL)" ]]; then EXTRA+=(--baseline-url "$(BASELINE_URL)"); fi; \
 	  if [[ -n "$(SAVE_BASELINE)" ]]; then EXTRA+=(--save-baseline "$(SAVE_BASELINE)"); fi; \
 	  if [[ -n "$(COMPARE_BASELINE)" ]]; then EXTRA+=(--compare-baseline "$(COMPARE_BASELINE)"); fi; \
-	  RC=0; \
 	  python3 $(SKILL_DIR)/drive.py --url "$${URL}" --state-dir "$${STATE_DIR}" \
 	    --feature opencode-stress --quick --seed "$(STRESS_SEED)" \
 	    --evidence-dir "$${EVID_DIR}" $${EXTRA[@]+"$${EXTRA[@]}"} $(STRESS_ARGS) || RC=$$?; \
 	  CLEANED=1; \
-	  $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}"; \
+	  CEXTRA=(); \
+	  if [[ "$${RC}" != "0" ]]; then CEXTRA+=(--failed); fi; \
+	  $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" $${CEXTRA[@]+"$${CEXTRA[@]}"}; \
 	  exit $${RC}'
+
+test-opencode-stress-quick-rex:
+	$(MAKE) test-opencode-stress-quick REX=1
 
 test-opencode-stress: $(SERVER)
 	flock /tmp/qwen4_gpu.lock bash -euo pipefail -c '\
@@ -126,21 +148,39 @@ test-opencode-stress: $(SERVER)
 	  EVID_DIR="$(if $(EVIDENCE_DIR),$(EVIDENCE_DIR),/tmp/sparkles-verify-evidence/$${RUN_ID})"; \
 	  mkdir -p "$${STATE_DIR}" "$${EVID_DIR}"; \
 	  CLEANED=0; \
-	  cleanup() { if [[ "$${CLEANED}" == "0" ]]; then CLEANED=1; $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" || true; fi; }; \
+	  RC=0; \
+	  cleanup() { \
+	    if [[ "$${CLEANED}" == "0" ]]; then \
+	      CLEANED=1; \
+	      CEXTRA=(); \
+	      if [[ "$${RC}" != "0" ]]; then CEXTRA+=(--failed); fi; \
+	      $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" $${CEXTRA[@]+"$${CEXTRA[@]}"} || true; \
+	    fi; \
+	  }; \
 	  trap cleanup EXIT INT TERM; \
-	  $(SKILL_DIR)/launch.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" $(SERVER_ARGS); \
-	  URL="$$(cat "$${STATE_DIR}/server.url")"; \
+	  LAUNCH_EXTRA=(); \
 	  EXTRA=(); \
+	  if [[ "$(REX)" == "1" ]]; then \
+	    LAUNCH_EXTRA+=(--rex --rex-session "$(REX_SESSION)"); \
+	    EXTRA+=(--rex --rex-session "$(REX_SESSION)" --tui-mode "$(TUI_MODE)"); \
+	    if [[ "$(WATCH_TUI)" == "0" ]]; then EXTRA+=(--no-watch-tui); else EXTRA+=(--watch-tui); fi; \
+	  fi; \
+	  $(SKILL_DIR)/launch.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" $${LAUNCH_EXTRA[@]+"$${LAUNCH_EXTRA[@]}"} $(SERVER_ARGS); \
+	  URL="$$(cat "$${STATE_DIR}/server.url")"; \
 	  if [[ -n "$(BASELINE_URL)" ]]; then EXTRA+=(--baseline-url "$(BASELINE_URL)"); fi; \
 	  if [[ -n "$(SAVE_BASELINE)" ]]; then EXTRA+=(--save-baseline "$(SAVE_BASELINE)"); fi; \
 	  if [[ -n "$(COMPARE_BASELINE)" ]]; then EXTRA+=(--compare-baseline "$(COMPARE_BASELINE)"); fi; \
-	  RC=0; \
 	  python3 $(SKILL_DIR)/drive.py --url "$${URL}" --state-dir "$${STATE_DIR}" \
 	    --feature opencode-stress --tiers "$(STRESS_TIERS)" --seed "$(STRESS_SEED)" \
 	    --evidence-dir "$${EVID_DIR}" $${EXTRA[@]+"$${EXTRA[@]}"} $(STRESS_ARGS) || RC=$$?; \
 	  CLEANED=1; \
-	  $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}"; \
+	  CEXTRA=(); \
+	  if [[ "$${RC}" != "0" ]]; then CEXTRA+=(--failed); fi; \
+	  $(SKILL_DIR)/cleanup.sh --state-dir "$${STATE_DIR}" --evidence-dir "$${EVID_DIR}" $${CEXTRA[@]+"$${CEXTRA[@]}"}; \
 	  exit $${RC}'
+
+test-opencode-stress-rex:
+	$(MAKE) test-opencode-stress REX=1
 
 clean:
 	rm -rf $(BUILD_DIR)
