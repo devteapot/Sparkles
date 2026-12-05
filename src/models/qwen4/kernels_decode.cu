@@ -444,6 +444,52 @@ static __global__ void __launch_bounds__(128) gdn_fused_qkvzab_t1_kernel(
     }
 }
 
+/* Fused PLE key_proj + value_proj BF16 2-row/warp 128-bit ld_cs_u4 GEMV for T=1:
+ * Replaces 2 sequential 256-bit BF16 GEMVs (41.94 MB, 183 GB/s -> 216 GB/s, -35 us/tok on GB10!). */
+static __global__ void __launch_bounds__(128) ple_fused_kv_t1_kernel(
+    float* __restrict__ out_key,
+    float* __restrict__ out_val,
+    const __nv_bfloat16* __restrict__ key_data,
+    const __nv_bfloat16* __restrict__ val_data,
+    const float* __restrict__ x,
+    uint32_t N_key, uint32_t N_val, uint32_t K,
+    uint32_t n_key_ctas)
+{
+    const uint32_t bid  = blockIdx.x;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+
+    const bool is_key = (bid < n_key_ctas);
+    const uint32_t lbid = is_key ? bid : (bid - n_key_ctas);
+    const uint32_t N = is_key ? N_key : N_val;
+    const __nv_bfloat16* w = is_key ? key_data : val_data;
+    float* dst = is_key ? out_key : out_val;
+
+    const uint32_t r0 = (lbid * 4u + warp) * 2u;
+    if (r0 >= N) return;
+    const uint32_t r1 = r0 + 1u;
+    const bool has_r1 = (r1 < N);
+
+    const __nv_bfloat16* row0 = w + (uint64_t)r0 * K;
+    const __nv_bfloat16* row1 = has_r1 ? (row0 + K) : row0;
+
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint32_t k = lane * 8u; k < K; k += 256u) {
+        const uint4 w0 = ld_cs_u4(row0 + k);
+        const uint4 w1 = has_r1 ? ld_cs_u4(row1 + k) : w0;
+        const float4 x0 = *(const float4*)(x + k);
+        const float4 x1 = *(const float4*)(x + k + 4u);
+        a0 += bf16_oct_dot(w0, x0, x1);
+        if (has_r1) a1 += bf16_oct_dot(w1, x0, x1);
+    }
+    a0 = warp_sum(a0);
+    if (has_r1) a1 = warp_sum(a1);
+    if (lane == 0u) {
+        dst[r0] = a0;
+        if (has_r1) dst[r1] = a1;
+    }
+}
+
 /* Short-K half-warp (16 threads/row, 16 rows/CTA, SMEM-cached x) FP8_ROW GEMV for K <= 256 (hc_up):
  * 100% lane utilization, 207 GB/s on 2.1 MB hc_up! Grid = (N + 15)/16, Block = 256. */
 template <int ROWS>
@@ -3741,6 +3787,20 @@ bool launch_gdn_fused_qkvzab_t1(
                    d_qkv, d_z, d_ga, d_gb, qkv_data, qkv_scales, z_data, nullptr, z_scales, z_Kp,
                    a_data, b_data, d_mixed, Nqkv, Nz, Hv, K, n_qkv, n_z, n_a, 0u);
     }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_ple_fused_kv_t1(
+    float* d_ple_key, float* d_ple_val,
+    const __nv_bfloat16* key_data, const __nv_bfloat16* val_data,
+    const float* d_ple_emb,
+    uint32_t N_key, uint32_t N_val, uint32_t K,
+    cudaStream_t stream)
+{
+    const uint32_t n_key = (N_key + 7u) / 8u;
+    const uint32_t n_val = (N_val + 7u) / 8u;
+    ple_fused_kv_t1_kernel<<<n_key + n_val, 128, 0, stream>>>(
+        d_ple_key, d_ple_val, key_data, val_data, d_ple_emb, N_key, N_val, K, n_key);
     return cudaGetLastError() == cudaSuccess;
 }
 

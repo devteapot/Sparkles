@@ -1321,8 +1321,21 @@ static bool run_ple_block(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    if (!linear_forward(eng, eng->d_ple_key, eng->ple.key_proj, eng->d_ple_emb, T, hc_dim, E)) return false;
-    if (!linear_forward(eng, eng->d_ple_val, eng->ple.value_proj, eng->d_ple_emb, T, E, E)) return false;
+    if (T == 1u &&
+        eng->ple.key_proj.dtype == Q4GB10_DTYPE_BF16 && !eng->ple.key_proj.diag_scale &&
+        eng->ple.value_proj.dtype == Q4GB10_DTYPE_BF16 && !eng->ple.value_proj.diag_scale &&
+        (E & 7u) == 0u && (((uintptr_t)eng->d_ple_emb & 15u) == 0u) &&
+        (((uintptr_t)eng->ple.key_proj.data & 15u) == 0u) &&
+        (((uintptr_t)eng->ple.value_proj.data & 15u) == 0u)) {
+        if (!launch_ple_fused_kv_t1(
+                eng->d_ple_key, eng->d_ple_val,
+                (const __nv_bfloat16*)eng->ple.key_proj.data,
+                (const __nv_bfloat16*)eng->ple.value_proj.data,
+                eng->d_ple_emb, hc_dim, E, E, eng->stream)) return false;
+    } else {
+        if (!linear_forward(eng, eng->d_ple_key, eng->ple.key_proj, eng->d_ple_emb, T, hc_dim, E)) return false;
+        if (!linear_forward(eng, eng->d_ple_val, eng->ple.value_proj, eng->d_ple_emb, T, E, E)) return false;
+    }
 
     launch_ple_gate(
         eng->d_ple_gated, eng->d_ple_normed, R_buf, eng->d_ple_key, eng->d_ple_val,
