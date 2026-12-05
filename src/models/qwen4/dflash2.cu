@@ -4317,6 +4317,17 @@ dflash2_topk_merge_kernel(
     }
 }
 
+static __device__ __forceinline__ float df2_tree_cost_ms(uint32_t k, float draft_delta_ms) {
+    /* Calibrated GB10 total cycle cost (draft + verify ms) for T = k + 1 verify rows (k in 0..15).
+     * Linear k=0..7 from Sprint 5A; k=8..15 reflects flat GB10 dense GEMM + ~0.82 ms/tok MoE marginal slope. */
+    const float base_ms[DFLASH2_MAX_TREE] = {
+        15.69f, 19.90f, 21.41f, 23.09f, 24.69f, 25.76f, 26.97f, 27.86f,
+        28.72f, 29.55f, 30.35f, 31.12f, 31.88f, 32.62f, 33.35f, 34.07f
+    };
+    const uint32_t idx = (k < DFLASH2_MAX_TREE) ? k : (DFLASH2_MAX_TREE - 1u);
+    return fmaxf(12.89f, base_ms[idx] + draft_delta_ms);
+}
+
 __global__ void __launch_bounds__(512)
 dflash2_selector_walk_kernel(
     const int32_t* __restrict__ cand_ids,
@@ -4336,10 +4347,22 @@ dflash2_selector_walk_kernel(
     __shared__ float sm_scores[DFLASH2_MAX_TOPK];
     __shared__ float sm_slot_p[DFLASH2_MAX_BLOCK];
     __shared__ int32_t sm_pred_tok;
+    /* Shared 19-node candidate tree staging (written by tid==0 between barriers) */
+    __shared__ int32_t sm_ctok[DFLASH2_MAX_TREE_CANDS];
+    __shared__ float   sm_cprob[DFLASH2_MAX_TREE_CANDS];
+    __shared__ int8_t  sm_cpar[DFLASH2_MAX_TREE_CANDS];
+    __shared__ uint8_t sm_cdep[DFLASH2_MAX_TREE_CANDS];
+    __shared__ uint8_t sm_cord[DFLASH2_MAX_TREE_CANDS];
+    __shared__ int32_t sm_b_tok[4];
+    __shared__ float   sm_b_p[4];
+    __shared__ int32_t sm_c_tok[2];
+    __shared__ float   sm_c_p[2];
+    __shared__ int32_t sm_d_tok;
+    __shared__ float   sm_d_p;
+    __shared__ int32_t sm_e_tok;
+    __shared__ float   sm_e_p;
 
-    if (tid == 0u) sm_pred_tok = params->block_ids[0];
-
-    for (uint32_t slot = 0; slot < slots; ++slot) {
+    auto eval_slot = [&](uint32_t slot) {
         __syncthreads();
         const int32_t pred_tok = sm_pred_tok;
         const uint64_t h_off = (uint64_t)slot * rank;
@@ -4399,44 +4422,184 @@ dflash2_selector_walk_kernel(
             }
         }
         __syncthreads();
-        const uint64_t c_base = (uint64_t)slot * top_k;
+    };
 
-        if (tid == 0u) {
-            uint32_t best_idx = 0u;
-            float best_val = -INFINITY;
-            for (uint32_t c = 0; c < top_k; ++c) {
-                const float v = sm_scores[c];
-                if (v != v) { best_idx = c; break; }
-                if (c == 0u || v > best_val) {
-                    best_val = v;
-                    best_idx = c;
+    __shared__ int32_t sm_idx4[4];
+    __shared__ float   sm_val4[4];
+    __shared__ int32_t sm_t4[4];
+    __shared__ float   sm_p4[4];
+
+    auto pick_top4 = [&](uint32_t slot) {
+        const uint64_t c_base = (uint64_t)slot * top_k;
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            sm_idx4[j] = -1;
+            sm_val4[j] = -INFINITY;
+        }
+        float best_val = -INFINITY;
+        for (uint32_t c = 0u; c < top_k; ++c) {
+            const float v = sm_scores[c];
+            if (v != v) { sm_idx4[0] = (int32_t)c; best_val = 0.0f; break; }
+            if (c == 0u || v > best_val) best_val = v;
+            if (v > sm_val4[3]) {
+                int pos = 3;
+                while (pos > 0 && v > sm_val4[pos - 1]) {
+                    sm_val4[pos] = sm_val4[pos - 1];
+                    sm_idx4[pos] = sm_idx4[pos - 1];
+                    --pos;
                 }
+                sm_val4[pos] = v;
+                sm_idx4[pos] = (int32_t)c;
             }
-            float sum_exp = 0.0f;
-            for (uint32_t c = 0; c < top_k; ++c) {
-                const float v = sm_scores[c];
-                if (v == v) sum_exp += expf(v - best_val);
+        }
+        float sum_exp = 0.0f;
+        for (uint32_t c = 0u; c < top_k; ++c) {
+            const float v = sm_scores[c];
+            if (v == v) sum_exp += expf(v - best_val);
+        }
+        const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (sm_idx4[j] >= 0) {
+                sm_t4[j] = cand_ids[c_base + (uint32_t)sm_idx4[j]];
+                const float v = sm_scores[sm_idx4[j]];
+                sm_p4[j] = (v == v) ? (expf(v - best_val) * inv_sum) : 0.0f;
+            } else {
+                sm_t4[j] = -1;
+                sm_p4[j] = 0.0f;
             }
-            sm_slot_p[slot] = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-            const int32_t chosen = cand_ids[c_base + best_idx];
+        }
+    };
+
+    if (tid == 0u) {
+        sm_pred_tok = params->block_ids[0];
+        for (uint32_t i = 0u; i < DFLASH2_MAX_TREE_CANDS; ++i) {
+            sm_ctok[i]  = -1;
+            sm_cprob[i] = 0.0f;
+            sm_cpar[i]  = -1;
+            sm_cdep[i]  = 1u;
+        }
+        for (uint32_t i = 0u; i < 4u; ++i) { sm_b_tok[i] = -1; sm_b_p[i] = 0.0f; }
+        sm_c_tok[0] = sm_c_tok[1] = -1; sm_c_p[0] = sm_c_p[1] = 0.0f;
+        sm_d_tok = -1; sm_d_p = 0.0f;
+        sm_e_tok = -1; sm_e_p = 0.0f;
+    }
+
+    /* 1. Main chain walk across slots [0..slots-1] (identical top-1 tokens & probs!) */
+    for (uint32_t slot = 0u; slot < slots; ++slot) {
+        eval_slot(slot);
+        if (tid == 0u) {
+            pick_top4(slot);
+            const int32_t chosen = (sm_t4[0] >= 0) ? sm_t4[0] : cand_ids[(uint64_t)slot * top_k];
+            sm_slot_p[slot] = sm_p4[0];
             params->draft_tokens[slot] = chosen;
             sm_pred_tok = chosen;
+
+            if (slot < 7u) {
+                sm_ctok[slot] = chosen;
+                sm_cpar[slot] = (slot == 0u) ? (int8_t)-1 : (int8_t)(slot - 1u);
+                sm_cdep[slot] = (uint8_t)(slot + 1u);
+                const float par_p = (slot == 0u) ? 1.0f : sm_cprob[slot - 1u];
+                sm_cprob[slot] = par_p * (0.95f * sm_p4[0]);
+            }
+            if (slot == 0u) {
+                sm_b_tok[0] = sm_t4[1]; sm_b_p[0] = 0.95f * sm_p4[1]; /* b1 (top-2 @ slot 0) */
+                sm_b_tok[1] = sm_t4[2]; sm_b_p[1] = 0.95f * sm_p4[2]; /* b'1 (top-3 @ slot 0) */
+                sm_b_tok[2] = sm_t4[3]; sm_b_p[2] = 0.95f * sm_p4[3]; /* b''1 (top-4 @ slot 0) */
+            } else if (slot == 1u) {
+                const float pa1 = sm_cprob[0];
+                sm_c_tok[0] = sm_t4[1]; sm_c_p[0] = pa1 * (0.95f * sm_p4[1]); /* c1 (top-2 @ slot 1 | a1) */
+                sm_c_tok[1] = sm_t4[2]; sm_c_p[1] = pa1 * (0.95f * sm_p4[2]); /* c'1 (top-3 @ slot 1 | a1) */
+            } else if (slot == 2u) {
+                const float pa2 = sm_cprob[1];
+                sm_d_tok = sm_t4[1]; sm_d_p = pa2 * (0.95f * sm_p4[1]); /* d1 (top-2 @ slot 2 | a2) */
+            } else if (slot == 3u) {
+                const float pa3 = sm_cprob[2];
+                sm_e_tok = sm_t4[1]; sm_e_p = pa3 * (0.95f * sm_p4[1]); /* e1 (top-2 @ slot 3 | a3) */
+            }
         }
     }
+
+    /* 2. Secondary branch continuations (all L2-hot! 5 extra slot walks -> ~12 us total, uniform control flow) */
+    if (slots >= 2u && top_k >= 2u) {
+        /* 2a. Branch B: b1 -> b2 (-> b3 -> b4) */
+        if (tid == 0u) {
+            sm_ctok[7]  = sm_b_tok[0]; sm_cprob[7]  = sm_b_p[0]; sm_cpar[7]  = -1; sm_cdep[7]  = 1u;
+            sm_pred_tok = (sm_b_tok[0] >= 0) ? sm_b_tok[0] : params->block_ids[0];
+        }
+        eval_slot(1u);
+        if (tid == 0u) {
+            pick_top4(1u);
+            sm_ctok[8]  = (sm_b_tok[0] >= 0) ? sm_t4[0] : -1;
+            sm_cprob[8] = (sm_b_tok[0] >= 0) ? (sm_cprob[7] * (0.95f * sm_p4[0])) : 0.0f;
+            sm_cpar[8]  = 7; sm_cdep[8] = 2u;
+            sm_pred_tok = (sm_ctok[8] >= 0) ? sm_ctok[8] : params->block_ids[0];
+        }
+        if (slots >= 3u) {
+            eval_slot(2u);
+            if (tid == 0u) {
+                pick_top4(2u);
+                sm_ctok[9]  = (sm_ctok[8] >= 0) ? sm_t4[0] : -1;
+                sm_cprob[9] = (sm_ctok[8] >= 0) ? (sm_cprob[8] * (0.95f * sm_p4[0])) : 0.0f;
+                sm_cpar[9]  = 8; sm_cdep[9] = 3u;
+                sm_pred_tok = (sm_ctok[9] >= 0) ? sm_ctok[9] : params->block_ids[0];
+            }
+        }
+        if (slots >= 4u) {
+            eval_slot(3u);
+            if (tid == 0u) {
+                pick_top4(3u);
+                sm_ctok[10]  = (sm_ctok[9] >= 0) ? sm_t4[0] : -1;
+                sm_cprob[10] = (sm_ctok[9] >= 0) ? (sm_cprob[9] * (0.95f * sm_p4[0])) : 0.0f;
+                sm_cpar[10]  = 9; sm_cdep[10] = 4u;
+            }
+        }
+        /* 2b. Branch B': b'1 -> b'2, and leaf b''1 */
+        if (top_k >= 3u) {
+            if (tid == 0u) {
+                sm_ctok[11] = sm_b_tok[1]; sm_cprob[11] = sm_b_p[1]; sm_cpar[11] = -1; sm_cdep[11] = 1u;
+                sm_pred_tok = (sm_b_tok[1] >= 0) ? sm_b_tok[1] : params->block_ids[0];
+            }
+            eval_slot(1u);
+            if (tid == 0u) {
+                pick_top4(1u);
+                sm_ctok[12]  = (sm_b_tok[1] >= 0) ? sm_t4[0] : -1;
+                sm_cprob[12] = (sm_b_tok[1] >= 0) ? (sm_cprob[11] * (0.95f * sm_p4[0])) : 0.0f;
+                sm_cpar[12]  = 11; sm_cdep[12] = 2u;
+                sm_ctok[13]  = sm_b_tok[2]; sm_cprob[13] = sm_b_p[2]; sm_cpar[13] = -1; sm_cdep[13] = 1u;
+            }
+        }
+        /* 2c. Branch C off a1: c1 -> c2, c'1; plus forks d1 off a2 & e1 off a3 */
+        if (tid == 0u) {
+            sm_ctok[14] = sm_c_tok[0]; sm_cprob[14] = sm_c_p[0]; sm_cpar[14] = 0; sm_cdep[14] = 2u;
+            sm_pred_tok = (sm_c_tok[0] >= 0) ? sm_c_tok[0] : params->block_ids[0];
+        }
+        if (slots >= 3u) {
+            eval_slot(2u);
+            if (tid == 0u) {
+                pick_top4(2u);
+                sm_ctok[15]  = (sm_c_tok[0] >= 0) ? sm_t4[0] : -1;
+                sm_cprob[15] = (sm_c_tok[0] >= 0) ? (sm_cprob[14] * (0.95f * sm_p4[0])) : 0.0f;
+                sm_cpar[15]  = 14; sm_cdep[15] = 3u;
+            }
+        }
+        if (tid == 0u) {
+            sm_ctok[16] = sm_c_tok[1]; sm_cprob[16] = sm_c_p[1]; sm_cpar[16] = 0; sm_cdep[16] = 2u;
+            sm_ctok[17] = sm_d_tok;    sm_cprob[17] = sm_d_p;    sm_cpar[17] = 1; sm_cdep[17] = 3u;
+            sm_ctok[18] = sm_e_tok;    sm_cprob[18] = sm_e_p;    sm_cpar[18] = 2; sm_cdep[18] = 4u;
+        }
+    }
+
     if (tid == 0u) {
-        /* Optimal expected-tok/s stopping rule using Sprint 5A measured GB10 cost curve (ms).
-         * Floor removed (allows kd=1..7, plus kd=0 skip when slot0_prob < 0.15). */
-        const float cost_ms[8] = {15.69f, 19.90f, 21.41f, 23.09f, 24.69f, 25.76f, 26.97f, 27.86f};
+        /* 3a. Preserve exact linear policy fields for serving & linear mode */
         float cum_p = 1.0f;
         float exp_toks = 1.0f;
         const float p0 = (slots > 0u) ? sm_slot_p[0] : 0.0f;
-        const float c0 = fmaxf(12.89f, cost_ms[0] + draft_delta_ms);
+        const float c0 = df2_tree_cost_ms(0u, draft_delta_ms);
         float best_rate = (p0 < 0.15f) ? (1.0f / c0) : 0.0f;
         uint32_t best_k = (p0 < 0.15f) ? 0u : 1u;
         for (uint32_t k = 1u; k <= slots && k <= 7u; ++k) {
             cum_p *= (0.95f * sm_slot_p[k - 1u]);
             exp_toks += cum_p;
-            const float ck = fmaxf(12.89f, cost_ms[k] + draft_delta_ms);
+            const float ck = df2_tree_cost_ms(k, draft_delta_ms);
             const float rate = exp_toks / ck;
             if (rate > best_rate) {
                 best_rate = rate;
@@ -4447,6 +4610,54 @@ dflash2_selector_walk_kernel(
         params->recommended_kd = best_k;
         params->slot0_prob     = p0;
         params->best_rate      = best_rate;
+
+        /* 3b. Sort 19 candidate tree nodes by descending joint prob (tie-break: smaller cid => strictly prefix-closed!) */
+        for (uint32_t i = 0u; i < DFLASH2_MAX_TREE_CANDS; ++i) {
+            sm_cord[i] = (uint8_t)i;
+            params->tree_cand_tok[i]  = sm_ctok[i];
+            params->tree_cand_prob[i] = sm_cprob[i];
+            params->tree_cand_par[i]  = sm_cpar[i];
+            params->tree_cand_dep[i]  = sm_cdep[i];
+        }
+        for (uint32_t i = 1u; i < DFLASH2_MAX_TREE_CANDS; ++i) {
+            const uint8_t key = sm_cord[i];
+            const float   kp  = sm_cprob[key];
+            int j = (int)i - 1;
+            while (j >= 0) {
+                const uint8_t cur = sm_cord[j];
+                const float   cp  = sm_cprob[cur];
+                if (kp > cp || (kp == cp && key < cur)) {
+                    sm_cord[j + 1] = cur;
+                    --j;
+                } else {
+                    break;
+                }
+            }
+            sm_cord[j + 1] = key;
+        }
+        uint32_t n_valid = 0u;
+        for (uint32_t i = 0u; i < DFLASH2_MAX_TREE_CANDS; ++i) {
+            params->tree_order[i] = sm_cord[i];
+            if (sm_ctok[sm_cord[i]] >= 0 && sm_cprob[sm_cord[i]] > 0.0f) ++n_valid;
+        }
+        params->tree_num_cands = n_valid;
+
+        /* Unconstrained optimal tree verify width T in [1..16] */
+        const float p0_top2 = sm_cprob[0] + sm_cprob[7];
+        float tree_exp = 1.0f;
+        float tree_best_rate = (p0_top2 < 0.22f) ? (1.0f / c0) : 0.0f;
+        uint32_t tree_best_k = (p0_top2 < 0.22f) ? 0u : 1u;
+        const uint32_t k_lim = min(n_valid, DFLASH2_MAX_TREE - 1u);
+        for (uint32_t k = 1u; k <= k_lim; ++k) {
+            tree_exp += sm_cprob[sm_cord[k - 1u]];
+            const float rate = tree_exp / df2_tree_cost_ms(k, draft_delta_ms);
+            if (rate > tree_best_rate) {
+                tree_best_rate = rate;
+                tree_best_k = k;
+            }
+        }
+        params->tree_opt_T    = tree_best_k + 1u;
+        params->tree_opt_rate = tree_best_rate;
     }
 }
 
@@ -5296,6 +5507,1255 @@ batch_df_commit_conv_ple_kernel(BatchDfCommitArgs a)
     }
 }
 
+/* ============================================================================
+ * Lossless Multi-Branch / Forked Tree Verify, QSA & Commit Kernels (T <= 16)
+ * ============================================================================ */
+
+static __device__ __forceinline__ uint8_t df2_f32x2_to_e2m1x2_rn(float lo, float hi) {
+    return (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(lo, hi), __NV_E2M1, cudaRoundNearest);
+}
+
+static __device__ __forceinline__ void df2_tree_write_kv_nvfp4_warp(
+    void* __restrict__ kc, void* __restrict__ vc,
+    float* __restrict__ k_scale, float* __restrict__ v_scale,
+    uint8_t* __restrict__ k_bscale, uint8_t* __restrict__ v_bscale,
+    const float* __restrict__ k_row, const float* __restrict__ v_src,
+    uint64_t head_slot, uint32_t D, uint32_t lane)
+{
+    float mx_k = 0.0f, mx_v = 0.0f;
+    for (uint32_t i = lane; i < D; i += 32u) {
+        mx_k = fmaxf(mx_k, fabsf(k_row[i]));
+        mx_v = fmaxf(mx_v, fabsf(v_src[i]));
+    }
+    const float gk = fmaxf(warp_max(mx_k) * (1.0f / (6.0f * 448.0f)), 1e-30f);
+    const float gv = fmaxf(warp_max(mx_v) * (1.0f / (6.0f * 448.0f)), 1e-30f);
+    const float inv_6gk = 1.0f / (6.0f * gk);
+    const float inv_6gv = 1.0f / (6.0f * gv);
+    if (lane == 0u) {
+        k_scale[head_slot] = gk;
+        v_scale[head_slot] = gv;
+    }
+    const uint32_t n_blks = D >> 4;
+    uint8_t* kc4 = (uint8_t*)kc + head_slot * (uint64_t)(D >> 1);
+    uint8_t* vc4 = (uint8_t*)vc + head_slot * (uint64_t)(D >> 1);
+    uint8_t* kbs = k_bscale + head_slot * (uint64_t)n_blks;
+    uint8_t* vbs = v_bscale + head_slot * (uint64_t)n_blks;
+    const uint32_t half = lane >> 4;
+    const uint32_t sub  = lane & 15u;
+
+    for (uint32_t b0 = 0u; b0 < n_blks; b0 += 2u) {
+        const uint32_t blk = b0 + half;
+        const bool valid = (blk < n_blks);
+        const uint32_t elem = (blk << 4) + sub;
+        const float kv = valid ? k_row[elem] : 0.0f;
+        const float vv = valid ? v_src[elem] : 0.0f;
+        float bkm = fabsf(kv), bvm = fabsf(vv);
+        #pragma unroll
+        for (int off = 8; off >= 1; off >>= 1) {
+            bkm = fmaxf(bkm, __shfl_xor_sync(0xffffffffu, bkm, off));
+            bvm = fmaxf(bvm, __shfl_xor_sync(0xffffffffu, bvm, off));
+        }
+        const uint8_t sbk_u8 = dev_float_to_ue4m3_rn(bkm * inv_6gk);
+        const uint8_t sbv_u8 = dev_float_to_ue4m3_rn(bvm * inv_6gv);
+        const float sbk_f = e4m3_to_f32(sbk_u8);
+        const float sbv_f = e4m3_to_f32(sbv_u8);
+        const float inv_k = (sbk_f > 0.0f) ? (1.0f / (gk * sbk_f)) : 0.0f;
+        const float inv_v = (sbv_f > 0.0f) ? (1.0f / (gv * sbv_f)) : 0.0f;
+        if (valid && sub == 0u) {
+            kbs[blk] = sbk_u8;
+            vbs[blk] = sbv_u8;
+        }
+        const float kq = kv * inv_k;
+        const float vq = vv * inv_v;
+        const float kq_hi = __shfl_xor_sync(0xffffffffu, kq, 1);
+        const float vq_hi = __shfl_xor_sync(0xffffffffu, vq, 1);
+        if (valid && (sub & 1u) == 0u) {
+            kc4[elem >> 1] = df2_f32x2_to_e2m1x2_rn(kq, kq_hi);
+            vc4[elem >> 1] = df2_f32x2_to_e2m1x2_rn(vq, vq_hi);
+        }
+    }
+}
+
+/* Shared GPU-side optimal tree selection & topological layout (used by BOTH SWITCH graph and eager mode!) */
+static __device__ uint32_t dflash2_tree_select_prep_common(
+    DFlash2TreeVerifyState* __restrict__ tvst,
+    const DFlash2DeviceParams* __restrict__ params,
+    const DFlash2TreeSwitchInput* __restrict__ sw_in,
+    DecodeControl* __restrict__ ctrl,
+    BatchDecodeControl* __restrict__ bctrl,
+    float draft_delta_ms)
+{
+    const uint32_t kd_max = min(sw_in->kd_max, DFLASH2_MAX_DRAFT);
+    const uint32_t t_min  = max(1u, min(sw_in->tree_T_min, DFLASH2_MAX_TREE));
+    const uint32_t t_max  = max(t_min, min(sw_in->tree_T_max, DFLASH2_MAX_TREE));
+
+    /* Filter candidate order by depth <= kd_max (preserves prefix-closedness!) */
+    __shared__ uint8_t filt[DFLASH2_MAX_TREE_CANDS];
+    __shared__ uint8_t chosen[DFLASH2_MAX_TREE_CANDS];
+    __shared__ int8_t  cid_to_row[DFLASH2_MAX_TREE_CANDS];
+    uint32_t n_filt = 0u;
+    for (uint32_t i = 0u; i < DFLASH2_MAX_TREE_CANDS; ++i) {
+        const uint8_t cid = params->tree_order[i];
+        if (cid < DFLASH2_MAX_TREE_CANDS &&
+            params->tree_cand_tok[cid] >= 0 &&
+            params->tree_cand_prob[cid] > 0.0f &&
+            params->tree_cand_dep[cid] <= kd_max) {
+            filt[n_filt++] = cid;
+        }
+    }
+
+    const uint32_t k_lo = (t_min > 1u) ? (t_min - 1u) : 0u;
+    const uint32_t k_hi = min(n_filt, t_max - 1u);
+    const float p0_top2 = params->tree_cand_prob[0] + params->tree_cand_prob[7];
+    const float c0 = df2_tree_cost_ms(0u, draft_delta_ms);
+
+    float exp_toks = 1.0f;
+    float best_rate = (k_lo == 0u && p0_top2 < 0.22f) ? (1.0f / c0) : -1.0f;
+    uint32_t best_k = (k_lo == 0u && p0_top2 < 0.22f) ? 0u : min(max(1u, k_lo), k_hi);
+    if (k_hi == 0u) best_k = 0u;
+
+    for (uint32_t k = 1u; k <= k_hi; ++k) {
+        exp_toks += params->tree_cand_prob[filt[k - 1u]];
+        if (k >= k_lo) {
+            const float rate = exp_toks / df2_tree_cost_ms(k, draft_delta_ms);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_k = k;
+            }
+        }
+    }
+
+    for (uint32_t i = 0u; i < DFLASH2_MAX_TREE_CANDS; ++i) chosen[i] = 0u;
+    for (uint32_t k = 0u; k < best_k; ++k) chosen[filt[k]] = 1u;
+    /* Ensure strict prefix-closedness even under numerical ties */
+    for (uint32_t cid = 0u; cid < DFLASH2_MAX_TREE_CANDS; ++cid) {
+        if (chosen[cid]) {
+            int8_t p = params->tree_cand_par[cid];
+            while (p >= 0) {
+                chosen[(uint32_t)p] = 1u;
+                p = params->tree_cand_par[(uint32_t)p];
+            }
+        }
+    }
+
+    /* Emit root (row 0) + chosen nodes in canonical DFS order (cid 0..18) */
+    for (uint32_t i = 0u; i < DFLASH2_MAX_TREE_CANDS; ++i) cid_to_row[i] = -1;
+
+    tvst->vtoks[0]            = sw_in->anchor_token;
+    tvst->parent[0]           = -1;
+    tvst->depth[0]            = 0u;
+    tvst->anc_row[0][0]       = 0u;
+    tvst->gdn_save_slot[0]    = 0u;
+    tvst->gdn_restore_slot[0] = -1;
+
+    uint32_t row = 1u;
+    for (uint32_t cid = 0u; cid < DFLASH2_MAX_TREE_CANDS && row < t_max; ++cid) {
+        if (!chosen[cid]) continue;
+        const int8_t par_cid = params->tree_cand_par[cid];
+        const int8_t par_row = (par_cid < 0) ? (int8_t)0 : cid_to_row[(uint32_t)par_cid];
+        if (par_row < 0) continue;
+
+        cid_to_row[cid] = (int8_t)row;
+        tvst->vtoks[row]  = params->tree_cand_tok[cid];
+        tvst->parent[row] = par_row;
+        const uint8_t dep = (uint8_t)(tvst->depth[(uint32_t)par_row] + 1u);
+        tvst->depth[row]  = dep;
+        for (uint8_t d = 0u; d < dep; ++d) {
+            tvst->anc_row[row][d] = tvst->anc_row[(uint32_t)par_row][d];
+        }
+        tvst->anc_row[row][dep] = (uint8_t)row;
+
+        /* Only root (slot 0), a1 (cid 0 -> slot 1), a2 (cid 1 -> slot 2), a3 (cid 2 -> slot 3) ever branch */
+        tvst->gdn_save_slot[row] = (cid <= 2u) ? (uint8_t)(cid + 1u) : 255u;
+        tvst->gdn_restore_slot[row] =
+            ((uint32_t)par_row == row - 1u) ? (int8_t)-1 : (int8_t)tvst->gdn_save_slot[(uint32_t)par_row];
+        ++row;
+    }
+
+    tvst->pos0      = sw_in->pos0;
+    tvst->T_tot     = row;
+    tvst->n_acc     = 0u;
+    tvst->bonus_tok = 0;
+
+    ctrl->token_id = sw_in->anchor_token;
+    ctrl->pos      = sw_in->pos0;
+    for (uint32_t r = 0u; r < row; ++r) {
+        bctrl->token_ids[r] = tvst->vtoks[r];
+        bctrl->pos[r]       = sw_in->pos0 + (uint32_t)tvst->depth[r];
+        bctrl->slot_ids[r]  = 0u;
+    }
+    return row;
+}
+
+#if CUDART_VERSION >= 12080
+__global__ void __launch_bounds__(32)
+dflash2_tree_switch_select_prep_kernel(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2TreeVerifyState* __restrict__ tvst,
+    const DFlash2DeviceParams* __restrict__ params,
+    const DFlash2TreeSwitchInput* __restrict__ sw_in,
+    DecodeControl* __restrict__ ctrl,
+    BatchDecodeControl* __restrict__ bctrl,
+    float draft_delta_ms)
+{
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    const uint32_t T_tot = dflash2_tree_select_prep_common(tvst, params, sw_in, ctrl, bctrl, draft_delta_ms);
+    cudaGraphSetConditional(cond_handle, T_tot - 1u);
+}
+#endif
+
+__global__ void __launch_bounds__(32)
+dflash2_tree_prep_eager_kernel(
+    DFlash2TreeVerifyState* __restrict__ tvst,
+    const DFlash2DeviceParams* __restrict__ params,
+    const DFlash2TreeSwitchInput* __restrict__ sw_in,
+    DecodeControl* __restrict__ ctrl,
+    BatchDecodeControl* __restrict__ bctrl,
+    float draft_delta_ms)
+{
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    (void)dflash2_tree_select_prep_common(tvst, params, sw_in, ctrl, bctrl, draft_delta_ms);
+}
+
+__global__ void __launch_bounds__(32)
+dflash2_tree_ple_hash_verify_kernel(
+    uint64_t* __restrict__ row_ids,
+    const int32_t* __restrict__ ple_prev,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ head_offsets,
+    const int64_t* __restrict__ head_vocabs,
+    uint32_t T, uint32_t ngram_size, uint32_t heads_per_ngram, int32_t ple_eos_id)
+{
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    __shared__ int32_t s_ctx[8];
+    const uint32_t n_heads = (ngram_size - 1u) * heads_per_ngram;
+
+    for (uint32_t ti = 0u; ti < T; ++ti) {
+        bool cut = false;
+        s_ctx[0] = tvst->vtoks[ti];
+        int32_t p = (int32_t)tvst->parent[ti];
+        uint32_t hist_i = 0u;
+        for (uint32_t s = 1u; s < ngram_size; ++s) {
+            int32_t t;
+            if (p >= 0) {
+                t = tvst->vtoks[p];
+                p = (int32_t)tvst->parent[p];
+            } else {
+                t = ple_prev[hist_i++];
+            }
+            if (cut) t = ple_eos_id;
+            cut = cut || (t == ple_eos_id);
+            s_ctx[s] = cut ? ple_eos_id : t;
+        }
+        for (uint32_t n = 2u; n <= ngram_size; ++n) {
+            uint64_t mixed = (uint64_t)(int64_t)s_ctx[0] * (uint64_t)multipliers[0];
+            for (uint32_t j = 1u; j < n; ++j) {
+                mixed ^= (uint64_t)(int64_t)s_ctx[j] * (uint64_t)multipliers[j];
+            }
+            for (uint32_t g = 0u; g < heads_per_ngram; ++g) {
+                const uint32_t h = (n - 2u) * heads_per_ngram + g;
+                row_ids[(uint64_t)ti * n_heads + h] =
+                    (mixed % (uint64_t)head_vocabs[h]) + (uint64_t)head_offsets[h];
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dflash2_tree_ple_conv_verify_kernel(
+    float* __restrict__ R,
+    const float* __restrict__ gated,
+    const float* __restrict__ normed,
+    const float* __restrict__ history,
+    float* __restrict__ saved_normed,
+    const float* __restrict__ w,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t T, uint32_t C)
+{
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+
+    const float4 tw = *(const float4*)(w + (uint64_t)c * 4u);
+
+    /* Read-only tree dilated conv (dilation=3, k=4, depth <= 7):
+     * -9 is always history[depth]; -6 is normed[anc[depth-6]] if depth>=6 else history[depth+3];
+     * -3 is normed[anc[depth-3]] if depth>=3 else history[depth+6]. */
+    for (uint32_t t = 0u; t < T; ++t) {
+        const uint64_t p = (uint64_t)t * C + c;
+        const float cur = normed[p];
+        saved_normed[p] = cur;
+        const uint32_t dep = tvst->depth[t];
+        const float x_m9 = history[(uint64_t)dep * C + c];
+        const float x_m6 = (dep >= 6u) ? normed[(uint64_t)tvst->anc_row[t][dep - 6u] * C + c]
+                                       : history[(uint64_t)(dep + 3u) * C + c];
+        const float x_m3 = (dep >= 3u) ? normed[(uint64_t)tvst->anc_row[t][dep - 3u] * C + c]
+                                       : history[(uint64_t)(dep + 6u) * C + c];
+        const float v = fmaf(tw.w, cur, fmaf(tw.z, x_m3, fmaf(tw.y, x_m6, tw.x * x_m9)));
+        R[p] += gated[p] + dev_silu(v);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dflash2_tree_gdn_conv_silu_verify_kernel(
+    float* __restrict__ qkv,
+    const float* __restrict__ history,
+    float* __restrict__ saved_raw,
+    const float* __restrict__ w,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t T, uint32_t C)
+{
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+
+    const float4 tw = *(const float4*)(w + (uint64_t)c * 4u);
+    const float hist0 = history[0ull * C + c];
+    const float hist1 = history[1ull * C + c];
+    const float hist2 = history[2ull * C + c];
+
+    for (uint32_t t = 0u; t < T; ++t) {
+        const uint64_t p = (uint64_t)t * C + c;
+        const float raw = qkv[p];
+        saved_raw[p] = raw;
+
+        const int8_t p1 = tvst->parent[t];
+        const int8_t p2 = (p1 >= 0) ? tvst->parent[(uint32_t)p1] : (int8_t)-1;
+        const int8_t p3 = (p2 >= 0) ? tvst->parent[(uint32_t)p2] : (int8_t)-1;
+        const float h2 = (p1 >= 0) ? saved_raw[(uint64_t)(uint32_t)p1 * C + c] : hist2;
+        const float h1 = (p2 >= 0) ? saved_raw[(uint64_t)(uint32_t)p2 * C + c] : ((p1 >= 0) ? hist2 : hist1);
+        const float h0 = (p3 >= 0) ? saved_raw[(uint64_t)(uint32_t)p3 * C + c] : ((p2 >= 0) ? hist2 : ((p1 >= 0) ? hist1 : hist0));
+
+        const float v = fmaf(tw.w, raw, fmaf(tw.z, h2, fmaf(tw.y, h1, tw.x * h0)));
+        qkv[p] = dev_silu(v);
+    }
+}
+
+template <uint32_t D, bool STATE_BF16 = false>
+__global__ void __launch_bounds__(128)
+dflash2_tree_gdn_scan_verify_kernel(
+    float* __restrict__ out,
+    const void* __restrict__ state,
+    const float* __restrict__ qkv,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ rec_delta_layer, /* [DFLASH2_MAX_TREE, Hv, D] */
+    float* __restrict__ rec_k_layer,     /* [DFLASH2_MAX_TREE, Hk, D] */
+    float* __restrict__ rec_decay_layer, /* [DFLASH2_MAX_TREE, Hv] */
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t T, uint32_t Hk, uint32_t Hv, bool vhead_tiled)
+{
+    const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const uint32_t h  = blockIdx.y;
+    if (dv >= D || h >= Hv) return;
+
+    constexpr uint32_t npt = D >> 5;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t k0      = lane * npt;
+    const uint32_t v_per_k = Hv / Hk;
+    const uint32_t kh      = vhead_tiled ? (h % Hk) : (h / v_per_k);
+    const uint32_t C       = (2u * Hk + Hv) * D;
+    const uint64_t idx     = ((uint64_t)h * D + dv) * D + k0;
+
+    float st[npt];
+    if constexpr (STATE_BF16) {
+        const __nv_bfloat16* sp = (const __nv_bfloat16*)state + idx;
+        if constexpr (npt == 4u) {
+            const uint2 sv = *(const uint2*)sp;
+            st[0] = bf16x2_lo_f32(sv.x); st[1] = bf16x2_hi_f32(sv.x);
+            st[2] = bf16x2_lo_f32(sv.y); st[3] = bf16x2_hi_f32(sv.y);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) st[i] = __bfloat162float(sp[i]);
+        }
+    } else {
+        const float* sp = (const float*)state + idx;
+        if constexpr (npt == 4u) {
+            const float4 sv = *(const float4*)sp;
+            st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) st[i] = sp[i];
+        }
+    }
+
+    float s0[npt], s1[npt], s2[npt], s3[npt];
+    #pragma unroll
+    for (uint32_t i = 0u; i < npt; ++i) { s0[i] = s1[i] = s2[i] = s3[i] = 0.0f; }
+
+    const bool write_k = (dv == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
+    for (uint32_t t = 0u; t < T; ++t) {
+        const int8_t rs = tvst->gdn_restore_slot[t];
+        if (rs == 0) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) st[i] = s0[i];
+        } else if (rs == 1) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) st[i] = s1[i];
+        } else if (rs == 2) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) st[i] = s2[i];
+        } else if (rs == 3) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) st[i] = s3[i];
+        }
+
+        const float* q = qkv + (uint64_t)t * C + kh * D + k0;
+        const float* k = q + Hk * D;
+        const float decay = a[(uint64_t)t * Hv + h];
+        const float beta  = b[(uint64_t)t * Hv + h];
+        float qv[npt], kv[npt];
+        if constexpr (npt == 4u) {
+            const float4 q4 = *(const float4*)q;
+            const float4 k4 = *(const float4*)k;
+            qv[0] = q4.x; qv[1] = q4.y; qv[2] = q4.z; qv[3] = q4.w;
+            kv[0] = k4.x; kv[1] = k4.y; kv[2] = k4.z; kv[3] = k4.w;
+            if (write_k) *(float4*)(rec_k_layer + ((uint64_t)t * Hk + kh) * D + k0) = k4;
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) {
+                qv[i] = q[i]; kv[i] = k[i];
+                if (write_k) rec_k_layer[((uint64_t)t * Hk + kh) * D + k0 + i] = kv[i];
+            }
+        }
+        if (dv == 0u && lane == 0u) rec_decay_layer[(uint64_t)t * Hv + h] = decay;
+
+        const float v = qkv[(uint64_t)t * C + 2u * Hk * D + h * D + dv];
+        float u = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0u; i < npt; ++i) {
+            st[i] = __fmul_rn(st[i], decay);
+            u = fmaf(st[i], kv[i], u);
+        }
+        const float delta = (v - warp_sum(u)) * beta;
+        float o = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0u; i < npt; ++i) {
+            st[i] = fmaf(kv[i], delta, st[i]);
+            o = fmaf(st[i], qv[i], o);
+        }
+        o = warp_sum(o);
+        if (lane == 0u) {
+            out[((uint64_t)t * Hv + h) * D + dv] = o;
+            rec_delta_layer[((uint64_t)t * Hv + h) * D + dv] = delta;
+        }
+        if constexpr (STATE_BF16) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) st[i] = __bfloat162float(__float2bfloat16_rn(st[i]));
+        }
+
+        const uint8_t ss = tvst->gdn_save_slot[t];
+        if (ss == 0u) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) s0[i] = st[i];
+        } else if (ss == 1u) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) s1[i] = st[i];
+        } else if (ss == 2u) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) s2[i] = st[i];
+        } else if (ss == 3u) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) s3[i] = st[i];
+        }
+    }
+}
+
+template <int KV_MODE>
+__global__ void __launch_bounds__(32)
+dflash2_tree_qsa_prep_kernel(
+    float* __restrict__ qout,
+    float* __restrict__ gate,
+    void* __restrict__ tree_k,
+    void* __restrict__ tree_v,
+    float* __restrict__ tree_ks,
+    float* __restrict__ tree_vs,
+    uint8_t* __restrict__ tree_kbs,
+    uint8_t* __restrict__ tree_vbs,
+    float* __restrict__ iqout,
+    float* __restrict__ tree_ik,
+    const float* __restrict__ qg,
+    const float* __restrict__ kp,
+    const float* __restrict__ vp,
+    const float* __restrict__ iqk,
+    const float* __restrict__ gq,
+    const float* __restrict__ gk,
+    const float* __restrict__ giq,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
+    float eps, RopeArgs rp)
+{
+    const uint32_t slot = blockIdx.x;
+    const uint32_t t    = blockIdx.y;
+    const uint32_t pos  = tvst->pos0 + (uint32_t)tvst->depth[t];
+    const uint32_t lane = threadIdx.x;
+    const uint32_t iqk_stride = (Hi + 1u) * Di;
+    __shared__ float row[256];
+
+    if (slot == H + Hkv + Hi) {
+        const float* ik = iqk + (uint64_t)t * iqk_stride + Hi * Di;
+        for (uint32_t i = lane; i < Di; i += 32u) {
+            tree_ik[(uint64_t)t * Di + i] = ik[i];
+        }
+        return;
+    }
+
+    const bool isq = slot < H;
+    const bool isk = !isq && slot < H + Hkv;
+    const uint32_t h   = isq ? slot : (isk ? (slot - H) : (slot - H - Hkv));
+    const uint32_t dim = (isq || isk) ? D : Di;
+    const float* src = isq ? (qg + ((uint64_t)t * H + h) * 2u * D)
+                     : isk ? (kp + ((uint64_t)t * Hkv + h) * D)
+                           : (iqk + (uint64_t)t * iqk_stride + h * Di);
+    const float* gamma = isq ? gq : (isk ? gk : giq);
+
+    float ss = 0.0f;
+    for (uint32_t i = lane; i < dim; i += 32u) {
+        const float v = src[i];
+        ss += v * v;
+    }
+    const float inv = rsqrtf(warp_sum(ss) / (float)dim + eps);
+    for (uint32_t i = lane; i < dim; i += 32u) {
+        row[i] = src[i] * inv * gamma[i];
+    }
+    __syncwarp();
+    apply_rope_warp(row, pos, rp);
+
+    if (isk && KV_MODE == 2) {
+        const float* v_src = vp + ((uint64_t)t * Hkv + h) * D;
+        const uint64_t head_slot = (uint64_t)t * Hkv + h;
+        df2_tree_write_kv_nvfp4_warp(tree_k, tree_v, tree_ks, tree_vs, tree_kbs, tree_vbs, row, v_src, head_slot, D, lane);
+        return;
+    }
+    if (isk && KV_MODE == 1) {
+        const float* v_src = vp + ((uint64_t)t * Hkv + h) * D;
+        float mx_k = 0.0f, mx_v = 0.0f;
+        for (uint32_t i = lane; i < D; i += 32u) {
+            mx_k = fmaxf(mx_k, fabsf(row[i]));
+            mx_v = fmaxf(mx_v, fabsf(v_src[i]));
+        }
+        const float sc_k = fmaxf(warp_max(mx_k) * (1.0f / 448.0f), 1e-30f);
+        const float sc_v = fmaxf(warp_max(mx_v) * (1.0f / 448.0f), 1e-30f);
+        const float inv_k = 1.0f / sc_k;
+        const float inv_v = 1.0f / sc_v;
+        const uint64_t head_slot = (uint64_t)t * Hkv + h;
+        if (lane == 0u) {
+            tree_ks[head_slot] = sc_k;
+            tree_vs[head_slot] = sc_v;
+        }
+        uint8_t* kc8 = (uint8_t*)tree_k + head_slot * D;
+        uint8_t* vc8 = (uint8_t*)tree_v + head_slot * D;
+        for (uint32_t i = lane; i < D; i += 32u) {
+            kc8[i] = dev_float_to_e4m3_rn(row[i] * inv_k);
+            vc8[i] = dev_float_to_e4m3_rn(v_src[i] * inv_v);
+        }
+        return;
+    }
+    for (uint32_t i = lane; i < dim; i += 32u) {
+        if (isq) {
+            qout[((uint64_t)t * H + h) * D + i] = row[i];
+            gate[((uint64_t)t * H + h) * D + i] = src[D + i];
+        } else if (isk) {
+            const uint64_t head_slot = (uint64_t)t * Hkv + h;
+            ((__half*)tree_k)[head_slot * D + i] = __float2half_rn(row[i]);
+            ((__half*)tree_v)[head_slot * D + i] = __float2half_rn(vp[((uint64_t)t * Hkv + h) * D + i]);
+        } else {
+            iqout[((uint64_t)t * Hi + h) * Di + i] = row[i];
+        }
+    }
+}
+
+template <bool IDX_FP8>
+__global__ void __launch_bounds__(32)
+dflash2_tree_qsa_patch_boundary_scores_kernel(
+    float* __restrict__ scores,
+    const float* __restrict__ iq,
+    const float* __restrict__ ik_cache,
+    const float* __restrict__ tree_ik,
+    const float* __restrict__ idx_k_norm,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t score_stride, uint32_t Hi, uint32_t Di,
+    uint32_t ratio, uint32_t k_blocks, uint32_t ik_ring_mask,
+    float eps, RopeArgs rp)
+{
+    const uint32_t t = blockIdx.x;
+    const uint32_t pos0 = tvst->pos0;
+    const uint32_t pos  = pos0 + (uint32_t)tvst->depth[t];
+    const uint32_t n_blocks = (pos + 1u) / ratio;
+    if (n_blocks <= k_blocks) return;
+
+    const uint32_t lane = threadIdx.x;
+    const uint32_t b0 = pos0 / ratio;
+    __shared__ float row[128];
+
+    for (uint32_t b = b0; b < n_blocks; ++b) {
+        float ss = 0.0f;
+        for (uint32_t i = lane; i < Di; i += 32u) {
+            float a = 0.0f;
+            for (uint32_t tt = 0u; tt < ratio; ++tt) {
+                const uint32_t p = b * ratio + tt;
+                if (p < pos0) {
+                    a += ik_cache[(uint64_t)(p & ik_ring_mask) * Di + i];
+                } else {
+                    const uint32_t r = tvst->anc_row[t][p - pos0];
+                    a += tree_ik[(uint64_t)r * Di + i];
+                }
+            }
+            const float m = a / (float)ratio;
+            row[i] = m;
+            ss += m * m;
+        }
+        const float inv = rsqrtf(warp_sum(ss) / (float)Di + eps);
+        for (uint32_t i = lane; i < Di; i += 32u) row[i] = row[i] * inv * idx_k_norm[i];
+        __syncwarp();
+        apply_rope_warp(row, b * ratio, rp);
+
+        float bk_sc = 1.0f;
+        if constexpr (IDX_FP8) {
+            float mx = 0.0f;
+            for (uint32_t i = lane; i < Di; i += 32u) mx = fmaxf(mx, fabsf(row[i]));
+            bk_sc = fmaxf(warp_max(mx) * (1.0f / 448.0f), 1e-30f);
+            const float inv_s = 1.0f / bk_sc;
+            for (uint32_t i = lane; i < Di; i += 32u) row[i] = e4m3_to_f32(dev_float_to_e4m3_rn(row[i] * inv_s));
+        } else {
+            for (uint32_t i = lane; i < Di; i += 32u) row[i] = __half2float(__float2half_rn(row[i]));
+        }
+        __syncwarp();
+
+        float sc = 0.0f;
+        for (uint32_t h = 0u; h < Hi; ++h) {
+            float dot = 0.0f;
+            for (uint32_t i = lane; i < Di; i += 32u) {
+                dot = fmaf(iq[((uint64_t)t * Hi + h) * Di + i], row[i], dot);
+            }
+            sc += fmaxf(warp_sum(dot) * bk_sc, 0.0f);
+        }
+        if (lane == 0u) scores[(uint64_t)t * score_stride + b] = sc;
+    }
+}
+
+template <int KV_MODE>
+__global__ void __launch_bounds__(256, 4)
+dflash2_tree_qsa_attention_gqa8_d256_kernel(
+    float* __restrict__ partial,
+    const float* __restrict__ q,
+    const void* __restrict__ kc,
+    const void* __restrict__ vc,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    const uint8_t* __restrict__ k_bscale,
+    const uint8_t* __restrict__ v_bscale,
+    const void* __restrict__ tree_k,
+    const void* __restrict__ tree_v,
+    const float* __restrict__ tree_ks,
+    const float* __restrict__ tree_vs,
+    const uint8_t* __restrict__ tree_kbs,
+    const uint8_t* __restrict__ tree_vbs,
+    const int32_t* __restrict__ sel,
+    const uint32_t* __restrict__ n_sel,
+    const uint32_t* __restrict__ is_sparse,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t H, uint32_t Hkv, uint32_t sel_stride, uint32_t splits, float scale)
+{
+    const uint32_t kh    = blockIdx.x;
+    const uint32_t t     = blockIdx.y;
+    const uint32_t split = blockIdx.z;
+    const uint32_t warp  = threadIdx.x >> 5;
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t h     = kh * 8u + warp;
+
+    const uint32_t pos0  = tvst->pos0;
+    const uint32_t pos   = pos0 + (uint32_t)tvst->depth[t];
+    const bool sparse    = (is_sparse[t] != 0u);
+    const uint32_t n     = sparse ? n_sel[t] : (pos + 1u);
+    const uint32_t per   = (n + splits - 1u) / splits;
+    const uint32_t j0    = split * per;
+    const uint32_t j1    = min(n, j0 + per);
+
+    if (j0 >= j1) {
+        if (lane == 0u) {
+            float* dst = partial + (((uint64_t)t * H + h) * splits + split) * (256u + 2u);
+            dst[0] = -3e38f;
+            dst[1] = 0.0f;
+        }
+        return;
+    }
+
+    const uint32_t d0 = lane * 8u;
+    const float* q_ptr = q + ((uint64_t)t * H + h) * 256ull + d0;
+    const float4 qa = *(const float4*)(q_ptr + 0u);
+    const float4 qb = *(const float4*)(q_ptr + 4u);
+    const float4 q0 = make_float4(qa.x * scale, qa.y * scale, qa.z * scale, qa.w * scale);
+    const float4 q1 = make_float4(qb.x * scale, qb.y * scale, qb.z * scale, qb.w * scale);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float m = -3e38f;
+    float denom = 0.0f;
+
+    __shared__ uint32_t s_k4[KV_MODE == 2 ? 8 : 1][32];
+    __shared__ uint32_t s_v4[KV_MODE == 2 ? 8 : 1][32];
+    __shared__ float    s_kbs[KV_MODE == 2 ? 8 : 1][16];
+    __shared__ float    s_vbs[KV_MODE == 2 ? 8 : 1][16];
+    __shared__ uint2    s_k8[KV_MODE == 1 ? 8 : 1][32];
+    __shared__ uint2    s_v8[KV_MODE == 1 ? 8 : 1][32];
+    __shared__ uint4    s_k16[KV_MODE == 0 ? 8 : 1][32];
+    __shared__ uint4    s_v16[KV_MODE == 0 ? 8 : 1][32];
+    __shared__ float    s_ksc[8];
+    __shared__ float    s_vsc[8];
+    __shared__ uint32_t s_ok[8];
+
+    for (uint32_t j = j0; j < j1; j += 8u) {
+        const uint32_t jj = j + warp;
+        uint32_t ok = 0u;
+        if (jj < j1) {
+            const uint32_t p = sparse ? (uint32_t)sel[(uint64_t)t * sel_stride + jj] : jj;
+            if (p <= pos) {
+                ok = 1u;
+                const bool in_tree = (p >= pos0);
+                const uint32_t src_idx = in_tree ? (uint32_t)tvst->anc_row[t][p - pos0] : p;
+                const uint64_t head_slot = (uint64_t)src_idx * Hkv + kh;
+                const void* src_kc = in_tree ? tree_k : kc;
+                const void* src_vc = in_tree ? tree_v : vc;
+                if constexpr (KV_MODE == 2) {
+                    const float*   src_ks  = in_tree ? tree_ks  : k_scale;
+                    const float*   src_vs  = in_tree ? tree_vs  : v_scale;
+                    const uint8_t* src_kbs = in_tree ? tree_kbs : k_bscale;
+                    const uint8_t* src_vbs = in_tree ? tree_vbs : v_bscale;
+                    s_k4[warp][lane] = *(const uint32_t*)((const uint8_t*)src_kc + head_slot * 128ull + lane * 4u);
+                    s_v4[warp][lane] = *(const uint32_t*)((const uint8_t*)src_vc + head_slot * 128ull + lane * 4u);
+                    if (lane < 16u) {
+                        const float gk = src_ks[head_slot];
+                        const float gv = src_vs[head_slot];
+                        s_kbs[warp][lane] = e4m3_to_f32(src_kbs[head_slot * 16ull + lane]) * gk;
+                        s_vbs[warp][lane] = e4m3_to_f32(src_vbs[head_slot * 16ull + lane]) * gv;
+                    }
+                } else if constexpr (KV_MODE == 1) {
+                    const float* src_ks = in_tree ? tree_ks : k_scale;
+                    const float* src_vs = in_tree ? tree_vs : v_scale;
+                    s_k8[warp][lane] = *(const uint2*)((const uint8_t*)src_kc + head_slot * 256ull + d0);
+                    s_v8[warp][lane] = *(const uint2*)((const uint8_t*)src_vc + head_slot * 256ull + d0);
+                    if (lane == 0u) {
+                        s_ksc[warp] = src_ks[head_slot];
+                        s_vsc[warp] = src_vs[head_slot];
+                    }
+                } else {
+                    s_k16[warp][lane] = *(const uint4*)((const __half*)src_kc + head_slot * 256ull + d0);
+                    s_v16[warp][lane] = *(const uint4*)((const __half*)src_vc + head_slot * 256ull + d0);
+                }
+            }
+        }
+        if (lane == 0u) s_ok[warp] = ok;
+        __syncthreads();
+
+        const uint32_t n_tok = min(8u, j1 - j);
+        #pragma unroll
+        for (uint32_t u = 0u; u < 8u; ++u) {
+            if (u >= n_tok) break;
+            if (!s_ok[u]) continue;
+            float sc;
+            if constexpr (KV_MODE == 2) {
+                const uint32_t k4 = s_k4[u][lane];
+                const float2 k01 = fp4x2_to_f32x2((uint8_t)(k4));
+                const float2 k23 = fp4x2_to_f32x2((uint8_t)(k4 >> 8));
+                const float2 k45 = fp4x2_to_f32x2((uint8_t)(k4 >> 16));
+                const float2 k67 = fp4x2_to_f32x2((uint8_t)(k4 >> 24));
+                const float dot8 = fmaf(k01.x, q0.x, fmaf(k01.y, q0.y, fmaf(k23.x, q0.z, fmaf(k23.y, q0.w,
+                                   fmaf(k45.x, q1.x, fmaf(k45.y, q1.y, fmaf(k67.x, q1.z, k67.y * q1.w)))))));
+                sc = warp_sum(dot8 * s_kbs[u][lane >> 1]);
+            } else if constexpr (KV_MODE == 1) {
+                const uint2 k8 = s_k8[u][lane];
+                sc = warp_sum(fp8_quad_dot(k8.x, q0) + fp8_quad_dot(k8.y, q1)) * s_ksc[u];
+            } else {
+                const uint4 k16 = s_k16[u][lane];
+                const float2 f0 = __half22float2(*(const __half2*)&k16.x);
+                const float2 f1 = __half22float2(*(const __half2*)&k16.y);
+                const float2 f2 = __half22float2(*(const __half2*)&k16.z);
+                const float2 f3 = __half22float2(*(const __half2*)&k16.w);
+                sc = warp_sum(fmaf(f0.x, q0.x, fmaf(f0.y, q0.y, fmaf(f1.x, q0.z, fmaf(f1.y, q0.w,
+                              fmaf(f2.x, q1.x, fmaf(f2.y, q1.y, fmaf(f3.x, q1.z, f3.y * q1.w))))))));
+            }
+            const float nm = fmaxf(m, sc);
+            const float corr = expf(m - nm);
+            const float w = expf(sc - nm);
+            denom = denom * corr + w;
+            if constexpr (KV_MODE == 2) {
+                const uint32_t v4 = s_v4[u][lane];
+                const float wv = w * s_vbs[u][lane >> 1];
+                const float2 v01 = fp4x2_to_f32x2((uint8_t)(v4));
+                const float2 v23 = fp4x2_to_f32x2((uint8_t)(v4 >> 8));
+                const float2 v45 = fp4x2_to_f32x2((uint8_t)(v4 >> 16));
+                const float2 v67 = fp4x2_to_f32x2((uint8_t)(v4 >> 24));
+                a0 = fmaf(a0, corr, wv * v01.x); a1 = fmaf(a1, corr, wv * v01.y);
+                a2 = fmaf(a2, corr, wv * v23.x); a3 = fmaf(a3, corr, wv * v23.y);
+                a4 = fmaf(a4, corr, wv * v45.x); a5 = fmaf(a5, corr, wv * v45.y);
+                a6 = fmaf(a6, corr, wv * v67.x); a7 = fmaf(a7, corr, wv * v67.y);
+            } else if constexpr (KV_MODE == 1) {
+                const uint2 v8 = s_v8[u][lane];
+                const float wv = w * s_vsc[u];
+                const float4 fv0 = e4m3x4_to_f32x4(v8.x);
+                const float4 fv1 = e4m3x4_to_f32x4(v8.y);
+                a0 = fmaf(a0, corr, wv * fv0.x); a1 = fmaf(a1, corr, wv * fv0.y);
+                a2 = fmaf(a2, corr, wv * fv0.z); a3 = fmaf(a3, corr, wv * fv0.w);
+                a4 = fmaf(a4, corr, wv * fv1.x); a5 = fmaf(a5, corr, wv * fv1.y);
+                a6 = fmaf(a6, corr, wv * fv1.z); a7 = fmaf(a7, corr, wv * fv1.w);
+            } else {
+                const uint4 v16 = s_v16[u][lane];
+                const float2 f0 = __half22float2(*(const __half2*)&v16.x);
+                const float2 f1 = __half22float2(*(const __half2*)&v16.y);
+                const float2 f2 = __half22float2(*(const __half2*)&v16.z);
+                const float2 f3 = __half22float2(*(const __half2*)&v16.w);
+                a0 = fmaf(a0, corr, w * f0.x); a1 = fmaf(a1, corr, w * f0.y);
+                a2 = fmaf(a2, corr, w * f1.x); a3 = fmaf(a3, corr, w * f1.y);
+                a4 = fmaf(a4, corr, w * f2.x); a5 = fmaf(a5, corr, w * f2.y);
+                a6 = fmaf(a6, corr, w * f3.x); a7 = fmaf(a7, corr, w * f3.y);
+            }
+            m = nm;
+        }
+        __syncthreads();
+    }
+
+    float* dst = partial + (((uint64_t)t * H + h) * splits + split) * (256u + 2u);
+    if (lane == 0u) {
+        dst[0] = m;
+        dst[1] = denom;
+    }
+    *(float2*)(dst + 2u + d0 + 0u) = make_float2(a0, a1);
+    *(float2*)(dst + 2u + d0 + 2u) = make_float2(a2, a3);
+    *(float2*)(dst + 2u + d0 + 4u) = make_float2(a4, a5);
+    *(float2*)(dst + 2u + d0 + 6u) = make_float2(a6, a7);
+}
+
+__global__ void __launch_bounds__(256)
+dflash2_tree_qsa_attn_merge_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ partial,
+    const float* __restrict__ gate,
+    uint32_t H, uint32_t D, uint32_t splits)
+{
+    const uint32_t h = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t d = threadIdx.x;
+    if (d >= D) return;
+    const float* p = partial + ((uint64_t)t * H + h) * splits * (D + 2u);
+
+    __shared__ float s_w[64];
+    __shared__ float s_wm[2];
+    __shared__ float s_wd[2];
+    __shared__ float s_inv_denom;
+
+    float my_m = -3e38f;
+    float my_d = 0.0f;
+    if (d < splits) {
+        my_m = p[d * (D + 2u)];
+        my_d = p[d * (D + 2u) + 1u];
+    }
+    if (d < 64u) {
+        const float mv = (d < splits && my_d > 0.0f) ? my_m : -3e38f;
+        const float wm = warp_max(mv);
+        if ((d & 31u) == 0u) s_wm[d >> 5] = wm;
+    }
+    __syncthreads();
+    const float m_max = fmaxf(s_wm[0], s_wm[1]);
+    if (d < 64u) {
+        const float w = (d < splits && my_d > 0.0f) ? expf(my_m - m_max) : 0.0f;
+        if (d < splits) s_w[d] = w;
+        const float wd = warp_sum(my_d * w);
+        if ((d & 31u) == 0u) s_wd[d >> 5] = wd;
+    }
+    __syncthreads();
+    if (d == 0u) {
+        const float denom = s_wd[0] + s_wd[1];
+        s_inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    }
+    __syncthreads();
+    float acc = 0.0f;
+    for (uint32_t s = 0u; s < splits; ++s) {
+        const float w = s_w[s];
+        if (w > 0.0f) acc = fmaf(p[s * (D + 2u) + 2u + d], w, acc);
+    }
+    const uint64_t idx = ((uint64_t)t * H + h) * D + d;
+    out[idx] = (acc * s_inv_denom) * dev_sigmoid(gate[idx]);
+}
+
+__global__ void __launch_bounds__(32)
+dflash2_tree_eval_accept_kernel(
+    DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t* __restrict__ d_n_acc,
+    uint32_t T, int32_t eos0, int32_t eos1)
+{
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    uint32_t cur = 0u;
+    uint32_t n_acc = 0u;
+    tvst->commit_rows[0] = 0u;
+    for (uint32_t step = 0u; step < DFLASH2_MAX_DRAFT; ++step) {
+        const int32_t target_tok = tvst->ver_argmax[cur];
+        tvst->accepted_tokens[step] = target_tok;
+        if (target_tok == eos0 || target_tok == eos1) break;
+        int32_t matched = -1;
+        for (uint32_t r = cur + 1u; r < T; ++r) {
+            if ((uint32_t)tvst->parent[r] == cur && tvst->vtoks[r] == target_tok) {
+                matched = (int32_t)r;
+                break;
+            }
+        }
+        if (matched < 0) break;
+        cur = (uint32_t)matched;
+        ++n_acc;
+        tvst->commit_rows[n_acc] = (uint8_t)cur;
+    }
+    tvst->accepted_tokens[n_acc] = tvst->ver_argmax[cur];
+    tvst->n_acc     = n_acc;
+    tvst->bonus_tok = tvst->ver_argmax[cur];
+    d_n_acc[0]      = n_acc;
+}
+
+template <uint32_t D, bool STATE_BF16 = false>
+__global__ void __launch_bounds__(128)
+dflash2_tree_gdn_commit_recovery_kernel(
+    void* const* __restrict__ state_ptrs,
+    const uint8_t* __restrict__ vhead_tiled_arr,
+    const float* __restrict__ rec_delta, /* [num_gdn_layers, DFLASH2_MAX_TREE, Hv, D] */
+    const float* __restrict__ rec_k,     /* [num_gdn_layers, DFLASH2_MAX_TREE, Hk, D] */
+    const float* __restrict__ rec_decay, /* [num_gdn_layers, DFLASH2_MAX_TREE, Hv] */
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t Hk, uint32_t Hv)
+{
+    const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
+    if (dv >= D) return;
+    const uint32_t g = blockIdx.y / Hv;
+    const uint32_t h = blockIdx.y % Hv;
+    const uint32_t lane = threadIdx.x & 31u;
+    constexpr uint32_t npt = D >> 5;
+    const uint32_t k0 = lane * npt;
+    const uint32_t v_per_k = Hv / Hk;
+    const uint32_t kh = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
+    const uint32_t n_commit = tvst->n_acc + 1u;
+
+    void* state = state_ptrs[g];
+    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+
+    float s[npt];
+    if constexpr (STATE_BF16) {
+        const __nv_bfloat16* sp = (const __nv_bfloat16*)state + idx;
+        if constexpr (npt == 4u) {
+            const uint2 sv = *(const uint2*)sp;
+            s[0] = bf16x2_lo_f32(sv.x); s[1] = bf16x2_hi_f32(sv.x);
+            s[2] = bf16x2_lo_f32(sv.y); s[3] = bf16x2_hi_f32(sv.y);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) s[i] = __bfloat162float(sp[i]);
+        }
+    } else {
+        const float* sp = (const float*)state + idx;
+        if constexpr (npt == 4u) {
+            const float4 sv = *(const float4*)sp;
+            s[0] = sv.x; s[1] = sv.y; s[2] = sv.z; s[3] = sv.w;
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) s[i] = sp[i];
+        }
+    }
+
+    for (uint32_t step = 0u; step < n_commit; ++step) {
+        const uint32_t t = (uint32_t)tvst->commit_rows[step];
+        const float decay = rec_decay[((uint64_t)g * DFLASH2_MAX_TREE + t) * Hv + h];
+        const float delta = rec_delta[(((uint64_t)g * DFLASH2_MAX_TREE + t) * Hv + h) * D + dv];
+        const float* kp   = rec_k + (((uint64_t)g * DFLASH2_MAX_TREE + t) * Hk + kh) * D + k0;
+        if constexpr (npt == 4u) {
+            const float4 kv = *(const float4*)kp;
+            s[0] = fmaf(kv.x, delta, __fmul_rn(s[0], decay));
+            s[1] = fmaf(kv.y, delta, __fmul_rn(s[1], decay));
+            s[2] = fmaf(kv.z, delta, __fmul_rn(s[2], decay));
+            s[3] = fmaf(kv.w, delta, __fmul_rn(s[3], decay));
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) s[i] = fmaf(kp[i], delta, __fmul_rn(s[i], decay));
+        }
+        if constexpr (STATE_BF16) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) s[i] = __bfloat162float(__float2bfloat16_rn(s[i]));
+        }
+    }
+
+    if constexpr (STATE_BF16) {
+        __nv_bfloat16* sp = (__nv_bfloat16*)state + idx;
+        if constexpr (npt == 4u) {
+            *(uint2*)sp = pack_bf16x4(make_float4(s[0], s[1], s[2], s[3]));
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) sp[i] = __float2bfloat16_rn(s[i]);
+        }
+    } else {
+        float* sp = (float*)state + idx;
+        if constexpr (npt == 4u) {
+            *(float4*)sp = make_float4(s[0], s[1], s[2], s[3]);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < npt; ++i) sp[i] = s[i];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dflash2_tree_commit_conv_ple_kernel(
+    float* const* __restrict__ gdn_hist_ptrs,
+    const float* __restrict__ gdn_saved_raw, /* [num_gdn_layers, DFLASH2_MAX_TREE, conv_dim] */
+    uint32_t num_gdn_layers,
+    uint32_t conv_dim,
+    uint32_t lin_hist_frames,
+    float* __restrict__ ple_hist,
+    const float* __restrict__ ple_saved_normed, /* [DFLASH2_MAX_TREE, hc_dim] */
+    uint32_t hc_dim,
+    uint32_t ple_hist_frames,
+    int32_t* __restrict__ ple_prev,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t ple_ngram_size)
+{
+    const uint32_t n_commit = tvst->n_acc + 1u;
+    const uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+
+    const uint64_t total_gdn_c = (uint64_t)num_gdn_layers * conv_dim;
+    for (uint64_t i = tid; i < total_gdn_c; i += stride) {
+        const uint32_t g = (uint32_t)(i / conv_dim);
+        const uint32_t c = (uint32_t)(i % conv_dim);
+        float* hist = gdn_hist_ptrs[g];
+        const float* raw = gdn_saved_raw + (uint64_t)g * DFLASH2_MAX_TREE * conv_dim;
+        for (uint32_t j = 0u; j < lin_hist_frames; ++j) {
+            const uint32_t back = (lin_hist_frames - 1u) - j;
+            hist[(uint64_t)j * conv_dim + c] =
+                (back < n_commit) ? raw[(uint64_t)tvst->commit_rows[n_commit - 1u - back] * conv_dim + c]
+                                  : hist[(uint64_t)(j + n_commit) * conv_dim + c];
+        }
+    }
+
+    if (ple_hist && ple_saved_normed && ple_hist_frames > 0u) {
+        for (uint64_t c = tid; c < (uint64_t)hc_dim; c += stride) {
+            for (uint32_t j = 0u; j < ple_hist_frames; ++j) {
+                const uint32_t back = (ple_hist_frames - 1u) - j;
+                ple_hist[(uint64_t)j * hc_dim + c] =
+                    (back < n_commit) ? ple_saved_normed[(uint64_t)tvst->commit_rows[n_commit - 1u - back] * hc_dim + c]
+                                      : ple_hist[(uint64_t)(j + n_commit) * hc_dim + c];
+            }
+        }
+    }
+
+    __shared__ int32_t s_tmp[8];
+    if (tid == 0u && ple_prev && ple_ngram_size > 0u) {
+        for (uint32_t s = 0u; s < ple_ngram_size; ++s) {
+            s_tmp[s] = (s < n_commit) ? tvst->vtoks[tvst->commit_rows[n_commit - 1u - s]] : ple_prev[s - n_commit];
+        }
+        for (uint32_t s = 0u; s < ple_ngram_size; ++s) ple_prev[s] = s_tmp[s];
+    }
+}
+
+template <int KV_MODE>
+__global__ void __launch_bounds__(256)
+dflash2_tree_qsa_commit_kv_kernel(
+    DFlash2QsaTreeCommitArgs a,
+    const DFlash2TreeVerifyState* __restrict__ tvst)
+{
+    const uint32_t q  = blockIdx.x; /* QSA layer index [0..num_qsa-1] */
+    const uint32_t d  = blockIdx.y; /* accepted step [0..n_acc] */
+    if (q >= a.num_qsa || d > tvst->n_acc) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t row = (uint32_t)tvst->commit_rows[d];
+    const uint32_t pos = tvst->pos0 + d;
+
+    const uint32_t Hkv = a.Hkv;
+    const uint32_t D   = a.D;
+    const uint64_t layer_slots = (uint64_t)DFLASH2_MAX_TREE * Hkv;
+    const uint64_t src_slot0   = (uint64_t)q * layer_slots + (uint64_t)row * Hkv;
+    const uint64_t dst_slot0   = (uint64_t)pos * Hkv;
+
+    if constexpr (KV_MODE == 2) {
+        const uint32_t row_b = D >> 1;
+        const uint32_t total_b = Hkv * row_b;
+        const uint8_t* sk = (const uint8_t*)a.tree_k + src_slot0 * row_b;
+        const uint8_t* sv = (const uint8_t*)a.tree_v + src_slot0 * row_b;
+        uint8_t*       dk = (uint8_t*)a.k_caches[q]  + dst_slot0 * row_b;
+        uint8_t*       dv = (uint8_t*)a.v_caches[q]  + dst_slot0 * row_b;
+        for (uint32_t i = tid; i < total_b; i += 256u) {
+            dk[i] = sk[i];
+            dv[i] = sv[i];
+        }
+        const uint32_t n_blks = Hkv * (D >> 4);
+        if (tid < n_blks) {
+            a.k_bscales[q][dst_slot0 * (D >> 4) + tid] = a.tree_kbs[src_slot0 * (D >> 4) + tid];
+            a.v_bscales[q][dst_slot0 * (D >> 4) + tid] = a.tree_vbs[src_slot0 * (D >> 4) + tid];
+        }
+        if (tid < Hkv) {
+            a.k_scales[q][dst_slot0 + tid] = a.tree_ks[src_slot0 + tid];
+            a.v_scales[q][dst_slot0 + tid] = a.tree_vs[src_slot0 + tid];
+        }
+    } else if constexpr (KV_MODE == 1) {
+        const uint32_t total_b = Hkv * D;
+        const uint8_t* sk = (const uint8_t*)a.tree_k + src_slot0 * D;
+        const uint8_t* sv = (const uint8_t*)a.tree_v + src_slot0 * D;
+        uint8_t*       dk = (uint8_t*)a.k_caches[q]  + dst_slot0 * D;
+        uint8_t*       dv = (uint8_t*)a.v_caches[q]  + dst_slot0 * D;
+        for (uint32_t i = tid; i < total_b; i += 256u) {
+            dk[i] = sk[i];
+            dv[i] = sv[i];
+        }
+        if (tid < Hkv) {
+            a.k_scales[q][dst_slot0 + tid] = a.tree_ks[src_slot0 + tid];
+            a.v_scales[q][dst_slot0 + tid] = a.tree_vs[src_slot0 + tid];
+        }
+    } else {
+        const uint32_t total_h = Hkv * D;
+        const __half* sk = (const __half*)a.tree_k + src_slot0 * D;
+        const __half* sv = (const __half*)a.tree_v + src_slot0 * D;
+        __half*       dk = (__half*)a.k_caches[q]  + dst_slot0 * D;
+        __half*       dv = (__half*)a.v_caches[q]  + dst_slot0 * D;
+        for (uint32_t i = tid; i < total_h; i += 256u) {
+            dk[i] = sk[i];
+            dv[i] = sv[i];
+        }
+    }
+
+    if (tid < a.Di) {
+        const uint32_t ring_pos = pos & a.ik_ring_mask;
+        a.ik_caches[q][(uint64_t)ring_pos * a.Di + tid] =
+            a.tree_ik[((uint64_t)q * DFLASH2_MAX_TREE + row) * a.Di + tid];
+    }
+}
+
+template <bool IDX_FP8>
+__global__ void __launch_bounds__(32)
+dflash2_tree_qsa_commit_bk_kernel(
+    float* const* __restrict__ ik_caches,
+    void* const* __restrict__ block_keys,
+    float* const* __restrict__ block_scales,
+    const float* const* __restrict__ idx_k_norms,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t num_qsa, uint32_t Di, uint32_t ratio, uint32_t ik_ring_mask,
+    float rms_norm_eps, RopeArgs rope)
+{
+    const uint32_t q = blockIdx.x;
+    const uint32_t d = blockIdx.y;
+    if (q >= num_qsa || d > tvst->n_acc) return;
+    const uint32_t pos = tvst->pos0 + d;
+    if (((pos + 1u) % ratio) != 0u) return;
+
+    const uint32_t b = (pos + 1u) / ratio - 1u;
+    const uint32_t lane = threadIdx.x;
+    const float* ik = ik_caches[q];
+    const float* gamma = idx_k_norms[q];
+    __shared__ float row[128];
+
+    float ss = 0.0f;
+    for (uint32_t i = lane; i < Di; i += 32u) {
+        float acc = 0.0f;
+        for (uint32_t tt = 0u; tt < ratio; ++tt) {
+            const uint32_t rp_idx = (b * ratio + tt) & ik_ring_mask;
+            acc += ik[(uint64_t)rp_idx * Di + i];
+        }
+        const float m = acc / (float)ratio;
+        row[i] = m;
+        ss += m * m;
+    }
+    const float inv = rsqrtf(warp_sum(ss) / (float)Di + rms_norm_eps);
+    for (uint32_t i = lane; i < Di; i += 32u) row[i] = row[i] * inv * gamma[i];
+    __syncwarp();
+    apply_rope_warp(row, b * ratio, rope);
+
+    if constexpr (IDX_FP8) {
+        float mx = 0.0f;
+        for (uint32_t i = lane; i < Di; i += 32u) mx = fmaxf(mx, fabsf(row[i]));
+        const float sc = fmaxf(warp_max(mx) * (1.0f / 448.0f), 1e-30f);
+        const float inv_s = 1.0f / sc;
+        if (lane == 0u) block_scales[q][b] = sc;
+        uint8_t* dst = (uint8_t*)block_keys[q] + (uint64_t)b * Di;
+        for (uint32_t i = lane; i < Di; i += 32u) dst[i] = dev_float_to_e4m3_rn(row[i] * inv_s);
+    } else {
+        __half* dst = (__half*)block_keys[q] + (uint64_t)b * Di;
+        for (uint32_t i = lane; i < Di; i += 32u) dst[i] = __float2half_rn(row[i]);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dflash2_gather_tree_taps_kernel(
+    __nv_bfloat16* __restrict__ dst_compact,
+    const __nv_bfloat16* __restrict__ src_taps,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t row_elems)
+{
+    const uint32_t d = blockIdx.x;
+    const uint32_t n_commit = tvst->n_acc + 1u;
+    const uint32_t src_row = (d < n_commit) ? (uint32_t)tvst->commit_rows[d] : 0u;
+    const uint32_t n_u4 = row_elems >> 3;
+    const uint4* src = (const uint4*)(src_taps + (uint64_t)src_row * row_elems);
+    uint4*       dst = (uint4*)(dst_compact + (uint64_t)d * row_elems);
+    for (uint32_t i = threadIdx.x; i < n_u4; i += 256u) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ void __launch_bounds__(128)
+dflash2_neox_rope_tree_devpos_kernel(
+    __nv_bfloat16* __restrict__ k,
+    uint32_t kv_heads, uint32_t head_dim,
+    const DFlash2TreeVerifyState* __restrict__ tvst, DFlash2RopeArgs rope)
+{
+    const uint32_t row = blockIdx.x;
+    if (row > tvst->n_acc) return;
+    const uint32_t kh   = blockIdx.y;
+    const uint32_t half = head_dim >> 1;
+    const uint32_t i    = threadIdx.x;
+    if (i >= half) return;
+
+    const int64_t pos   = (int64_t)tvst->pos0 + (int64_t)row;
+    const float   angle = (float)pos * rope.freq[i];
+    const float   turns = rintf(angle * 0.15915494309189533577f);
+    const float   rem   = fmaf(-turns, 3.019915982909033e-7f,
+                          fmaf(-turns, 6.28318500518798828125f, angle));
+    float sn, cs;
+    __sincosf(rem, &sn, &cs);
+
+    __nv_bfloat16* ptr = k + ((uint64_t)row * kv_heads + kh) * head_dim;
+    const float x0 = __bfloat162float(ptr[i]);
+    const float x1 = __bfloat162float(ptr[i + half]);
+    ptr[i]        = __float2bfloat16_rn(x0 * cs - x1 * sn);
+    ptr[i + half] = __float2bfloat16_rn(x0 * sn + x1 * cs);
+}
+
+__global__ void __launch_bounds__(256)
+dflash2_store_ring_kv_tree_devpos_kernel(
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ k_ring,
+    __nv_bfloat16* __restrict__ v_ring,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    uint32_t ring_slots, uint32_t kv_dim)
+{
+    const uint32_t row = blockIdx.x;
+    if (row > tvst->n_acc) return;
+    const uint32_t col = blockIdx.y * 256u + threadIdx.x;
+    if (col >= kv_dim) return;
+    const int64_t slot = ((int64_t)tvst->pos0 + (int64_t)row) % (int64_t)ring_slots;
+    const uint64_t src = (uint64_t)row * kv_dim + col;
+    const uint64_t dst = (uint64_t)slot * kv_dim + col;
+    k_ring[dst] = k[src];
+    v_ring[dst] = v[src];
+}
+
+__global__ void __launch_bounds__(32)
+dflash2_set_params_from_tvst_kernel(
+    DFlash2DeviceParams* __restrict__ params,
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    int32_t mask_token, uint32_t block_size)
+{
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        params->block_ids[0] = tvst->bonus_tok;
+        params->prefix_len   = (int64_t)tvst->pos0 + (int64_t)tvst->n_acc + 1;
+    } else if (tid < block_size) {
+        params->block_ids[tid] = mask_token;
+    }
+}
+
 } /* anonymous namespace */
 
 /* ============================================================================
@@ -5380,6 +6840,11 @@ struct DFlash2State {
     cudaGraphExec_t commit_vst_graph_exec  = nullptr;
     const DFlash2VerifyState* commit_bound_vst  = nullptr;
     const __nv_bfloat16*      commit_bound_taps = nullptr;
+    __nv_bfloat16*  d_tree_taps_compact    = nullptr; /* [DFLASH2_MAX_BLOCK, num_taps * E] */
+    cudaGraph_t     tree_commit_vst_graph       = nullptr;
+    cudaGraphExec_t tree_commit_vst_graph_exec  = nullptr;
+    const DFlash2TreeVerifyState* tree_commit_bound_tvst = nullptr;
+    const __nv_bfloat16*          tree_commit_bound_taps = nullptr;
 
     /* Owned allocations */
     std::vector<void*> owned_dev;
@@ -6122,7 +7587,11 @@ DFlash2State* dflash2_load(
             __nv_bfloat16* dev = nullptr;
             if (!df_alloc(st, &dev, total_elems)) return false;
             if (cudaMemcpyAsync(dev, h_stage.data(), total_elems * 2ull, cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
-            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            cudaError_t serr = cudaStreamSynchronize(stream);
+            if (serr != cudaSuccess) {
+                fprintf(stderr, "dflash2: sync error %s\n", cudaGetErrorString(serr));
+                return false;
+            }
             out.data = dev;
             out.bscales = nullptr;
             out.scales = nullptr;
@@ -6137,7 +7606,11 @@ DFlash2State* dflash2_load(
             if (!df_alloc(st, &sc_dev, total_N)) return false;
             if (cudaMemcpyAsync(d_stage_bf16, h_stage.data(), total_elems * 2ull, cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
             dflash2_bf16_to_nvfp4_rows_kernel<<<total_N, 256, 0, stream>>>(q_dev, bs_dev, sc_dev, d_stage_bf16, total_N, K);
-            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            cudaError_t serr = cudaStreamSynchronize(stream);
+            if (serr != cudaSuccess) {
+                fprintf(stderr, "dflash2: sync error %s\n", cudaGetErrorString(serr));
+                return false;
+            }
             out.data = q_dev;
             out.bscales = bs_dev;
             out.scales = sc_dev;
@@ -6264,6 +7737,7 @@ DFlash2State* dflash2_load(
     ok = ok && df_alloc(st, &st->d_df_x8,      (size_t)pred_cap_pad * 512u);
     ok = ok && df_alloc(st, &st->d_df_x8_sum,  (size_t)pred_cap_pad);
     ok = ok && df_alloc(st, &st->d_pruned_cands, (size_t)pred_cap * kDfPrunedCTAs * kDfPrunedCtaK);
+    ok = ok && df_alloc(st, &st->d_tree_taps_compact, (size_t)DFLASH2_MAX_BLOCK * tap_cols);
 
     /* Build compact 1-bit sign-only plane0 (63.6 MB) + FP16 meta0 (0.5 MB) for 2x faster Pass-1! */
     if (ok && st->pruned_plane01 != nullptr && st->pruned_meta01 != nullptr &&
@@ -6311,6 +7785,8 @@ DFlash2State* dflash2_load(
 
 void dflash2_free(DFlash2State* st) {
     if (!st) return;
+    if (st->tree_commit_vst_graph_exec) cudaGraphExecDestroy(st->tree_commit_vst_graph_exec);
+    if (st->tree_commit_vst_graph) cudaGraphDestroy(st->tree_commit_vst_graph);
     if (st->commit_vst_graph_exec) cudaGraphExecDestroy(st->commit_vst_graph_exec);
     if (st->commit_vst_graph) cudaGraphDestroy(st->commit_vst_graph);
     if (st->draft_graph_exec) cudaGraphExecDestroy(st->draft_graph_exec);
@@ -6415,7 +7891,11 @@ bool dflash2_propose_batch(
     }
     if (st->use_cuda_graph) {
         if (!st->batch_graph_ready[B]) {
-            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            cudaError_t serr = cudaStreamSynchronize(stream);
+            if (serr != cudaSuccess) {
+                fprintf(stderr, "dflash2: sync error %s\n", cudaGetErrorString(serr));
+                return false;
+            }
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                 bool gok = enqueue_dflash2_draft_pass_batch(st, B, stream);
                 cudaError_t end_err = cudaStreamEndCapture(stream, &st->batch_draft_graph[B]);
@@ -6564,7 +8044,11 @@ bool dflash2_commit_taps_from_vst_and_prep(
                 cudaGraphDestroy(st->commit_vst_graph);
                 st->commit_vst_graph = nullptr;
             }
-            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            cudaError_t serr = cudaStreamSynchronize(stream);
+            if (serr != cudaSuccess) {
+                fprintf(stderr, "dflash2: sync error %s\n", cudaGetErrorString(serr));
+                return false;
+            }
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                 bool gok = enqueue_dflash2_commit_from_vst_and_prep(st, d_vst, d_taps, stream);
                 cudaError_t end_err = cudaStreamEndCapture(stream, &st->commit_vst_graph);
@@ -6902,6 +8386,340 @@ void launch_batch_df_commit_conv_ple(
     args.B                = B;
     args.B_stride         = B_stride;
     batch_df_commit_conv_ple_kernel<<<dim3(blocks, B), 256, 0, stream>>>(args);
+}
+
+/* ============================================================================
+ * Public Lossless Multi-Branch / Forked Tree Verify & Commit Launchers (T <= 16)
+ * ============================================================================ */
+
+#if CUDART_VERSION >= 12080
+void launch_dflash2_tree_switch_select_prep(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2TreeVerifyState* d_tvst,
+    const DFlash2State* st,
+    const DFlash2TreeSwitchInput* d_sw_in,
+    DecodeControl* d_ctrl,
+    BatchDecodeControl* d_bctrl,
+    cudaStream_t stream)
+{
+    const float draft_delta_ms = st->quant_nvfp4 ? -1.45f : -0.70f;
+    dflash2_tree_switch_select_prep_kernel<<<1, 32, 0, stream>>>(
+        cond_handle, d_tvst, st->d_params, d_sw_in, d_ctrl, d_bctrl, draft_delta_ms);
+}
+#endif
+
+void launch_dflash2_tree_prep_eager(
+    DFlash2TreeVerifyState* d_tvst,
+    const DFlash2State* st,
+    const DFlash2TreeSwitchInput* d_sw_in,
+    DecodeControl* d_ctrl,
+    BatchDecodeControl* d_bctrl,
+    cudaStream_t stream)
+{
+    const float draft_delta_ms = st->quant_nvfp4 ? -1.45f : -0.70f;
+    dflash2_tree_prep_eager_kernel<<<1, 32, 0, stream>>>(
+        d_tvst, st->d_params, d_sw_in, d_ctrl, d_bctrl, draft_delta_ms);
+}
+
+void launch_dflash2_tree_ple_hash_gather_verify(
+    bool is_fp8, uint64_t* d_row_ids, float* ple_emb, const int32_t* ple_prev,
+    const void* ple_table, const __half* ple_scales, const DFlash2TreeVerifyState* d_tvst,
+    const int64_t* multipliers, const int64_t* head_offsets, const int64_t* head_vocabs,
+    uint32_t T, uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t n_heads,
+    uint32_t row_dim, int32_t ple_eos_id, cudaStream_t stream)
+{
+    dflash2_tree_ple_hash_verify_kernel<<<1, 32, 0, stream>>>(
+        d_row_ids, ple_prev, d_tvst, multipliers, head_offsets, head_vocabs,
+        T, ngram_size, heads_per_ngram, ple_eos_id);
+    if (is_fp8) {
+        dflash2_ple_gather_verify_kernel<true><<<T, 256, 0, stream>>>(
+            ple_emb, ple_table, ple_scales, d_row_ids, T, n_heads, row_dim);
+    } else {
+        dflash2_ple_gather_verify_kernel<false><<<T, 256, 0, stream>>>(
+            ple_emb, ple_table, nullptr, d_row_ids, T, n_heads, row_dim);
+    }
+}
+
+void launch_dflash2_tree_ple_conv_verify(
+    float* R_buf, const float* ple_gated, const float* ple_normed, const float* ple_hist,
+    float* d_saved_normed, const float* conv1d_w, const DFlash2TreeVerifyState* d_tvst,
+    uint32_t T, uint32_t hc_dim, cudaStream_t stream)
+{
+    dflash2_tree_ple_conv_verify_kernel<<<(hc_dim + 255u) / 256u, 256, 0, stream>>>(
+        R_buf, ple_gated, ple_normed, ple_hist, d_saved_normed, conv1d_w, d_tvst, T, hc_dim);
+}
+
+void launch_dflash2_tree_gdn_conv_silu_verify(
+    float* qkv, const float* lin_hist, float* d_saved_raw, const float* conv1d_w,
+    const DFlash2TreeVerifyState* d_tvst, uint32_t T, uint32_t conv_dim, cudaStream_t stream)
+{
+    dflash2_tree_gdn_conv_silu_verify_kernel<<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
+        qkv, lin_hist, d_saved_raw, conv1d_w, d_tvst, T, conv_dim);
+}
+
+bool launch_dflash2_tree_gdn_scan_verify(
+    float* d_lin_o, const void* d_lin_state, const float* d_qkv,
+    const float* d_ga, const float* d_gb,
+    float* d_rec_delta_layer, float* d_rec_k_layer, float* d_rec_decay_layer,
+    const DFlash2TreeVerifyState* d_tvst, uint32_t T,
+    uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
+    cudaStream_t stream, bool state_bf16)
+{
+    const dim3 grid((Dl + 3u) / 4u, Hv);
+#define DISPATCH_TDF_SCAN(DIM) do { \
+    if (state_bf16) { \
+        dflash2_tree_gdn_scan_verify_kernel<DIM, true><<<grid, 128, 0, stream>>>( \
+            d_lin_o, d_lin_state, d_qkv, d_ga, d_gb, d_rec_delta_layer, d_rec_k_layer, d_rec_decay_layer, \
+            d_tvst, T, Hk, Hv, vhead_tiled); \
+    } else { \
+        dflash2_tree_gdn_scan_verify_kernel<DIM, false><<<grid, 128, 0, stream>>>( \
+            d_lin_o, d_lin_state, d_qkv, d_ga, d_gb, d_rec_delta_layer, d_rec_k_layer, d_rec_decay_layer, \
+            d_tvst, T, Hk, Hv, vhead_tiled); \
+    } } while (0)
+    switch (Dl) {
+        case 32:  DISPATCH_TDF_SCAN(32);  break;
+        case 64:  DISPATCH_TDF_SCAN(64);  break;
+        case 96:  DISPATCH_TDF_SCAN(96);  break;
+        case 128: DISPATCH_TDF_SCAN(128); break;
+        default: return false;
+    }
+#undef DISPATCH_TDF_SCAN
+    return cudaGetLastError() == cudaSuccess;
+}
+
+void launch_dflash2_tree_qsa_prep(
+    int kv_mode, float* qout, float* gate,
+    void* tree_k_layer, void* tree_v_layer,
+    float* tree_ks_layer, float* tree_vs_layer,
+    uint8_t* tree_kbs_layer, uint8_t* tree_vbs_layer,
+    float* iqout, float* tree_ik_layer,
+    const float* qg, const float* kp, const float* vp, const float* iqk,
+    const float* gq, const float* gk, const float* giq,
+    const DFlash2TreeVerifyState* d_tvst,
+    uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
+    uint32_t T, float eps, RopeArgs rp, cudaStream_t stream)
+{
+    const dim3 grid(H + Hkv + Hi + 1u, T);
+    if (kv_mode == 2) {
+        dflash2_tree_qsa_prep_kernel<2><<<grid, 32, 0, stream>>>(
+            qout, gate, tree_k_layer, tree_v_layer, tree_ks_layer, tree_vs_layer, tree_kbs_layer, tree_vbs_layer,
+            iqout, tree_ik_layer, qg, kp, vp, iqk, gq, gk, giq, d_tvst, H, Hkv, D, Hi, Di, eps, rp);
+    } else if (kv_mode == 1) {
+        dflash2_tree_qsa_prep_kernel<1><<<grid, 32, 0, stream>>>(
+            qout, gate, tree_k_layer, tree_v_layer, tree_ks_layer, tree_vs_layer, tree_kbs_layer, tree_vbs_layer,
+            iqout, tree_ik_layer, qg, kp, vp, iqk, gq, gk, giq, d_tvst, H, Hkv, D, Hi, Di, eps, rp);
+    } else {
+        dflash2_tree_qsa_prep_kernel<0><<<grid, 32, 0, stream>>>(
+            qout, gate, tree_k_layer, tree_v_layer, tree_ks_layer, tree_vs_layer, tree_kbs_layer, tree_vbs_layer,
+            iqout, tree_ik_layer, qg, kp, vp, iqk, gq, gk, giq, d_tvst, H, Hkv, D, Hi, Di, eps, rp);
+    }
+}
+
+void launch_dflash2_tree_qsa_patch_boundary_scores(
+    bool idx_fp8, float* scores, const float* iq, const float* ik_cache, const float* tree_ik_layer,
+    const float* idx_k_norm, const DFlash2TreeVerifyState* d_tvst,
+    uint32_t score_stride, uint32_t T, uint32_t Hi, uint32_t Di,
+    uint32_t ratio, uint32_t k_blocks, uint32_t ik_ring_mask, float eps, RopeArgs rp, cudaStream_t stream)
+{
+    if (idx_fp8) {
+        dflash2_tree_qsa_patch_boundary_scores_kernel<true><<<T, 32, 0, stream>>>(
+            scores, iq, ik_cache, tree_ik_layer, idx_k_norm, d_tvst,
+            score_stride, Hi, Di, ratio, k_blocks, ik_ring_mask, eps, rp);
+    } else {
+        dflash2_tree_qsa_patch_boundary_scores_kernel<false><<<T, 32, 0, stream>>>(
+            scores, iq, ik_cache, tree_ik_layer, idx_k_norm, d_tvst,
+            score_stride, Hi, Di, ratio, k_blocks, ik_ring_mask, eps, rp);
+    }
+}
+
+bool launch_dflash2_tree_qsa_attention(
+    int kv_mode, float* out, float* partial, const float* q, const float* gate,
+    const void* kc, const void* vc, const float* k_scale, const float* v_scale,
+    const uint8_t* k_bscale, const uint8_t* v_bscale,
+    const void* tree_k_layer, const void* tree_v_layer,
+    const float* tree_ks_layer, const float* tree_vs_layer,
+    const uint8_t* tree_kbs_layer, const uint8_t* tree_vbs_layer,
+    const int32_t* sel, const uint32_t* n_sel, const uint32_t* is_sparse,
+    const DFlash2TreeVerifyState* d_tvst,
+    uint32_t H, uint32_t Hkv, uint32_t D, uint32_t T,
+    uint32_t sel_stride, uint32_t splits, float scale, cudaStream_t stream)
+{
+    if (D != 256u || H != 8u * Hkv) return false;
+    const dim3 grid(Hkv, T, splits);
+    if (kv_mode == 2) {
+        dflash2_tree_qsa_attention_gqa8_d256_kernel<2><<<grid, 256, 0, stream>>>(
+            partial, q, kc, vc, k_scale, v_scale, k_bscale, v_bscale,
+            tree_k_layer, tree_v_layer, tree_ks_layer, tree_vs_layer, tree_kbs_layer, tree_vbs_layer,
+            sel, n_sel, is_sparse, d_tvst, H, Hkv, sel_stride, splits, scale);
+    } else if (kv_mode == 1) {
+        dflash2_tree_qsa_attention_gqa8_d256_kernel<1><<<grid, 256, 0, stream>>>(
+            partial, q, kc, vc, k_scale, v_scale, k_bscale, v_bscale,
+            tree_k_layer, tree_v_layer, tree_ks_layer, tree_vs_layer, tree_kbs_layer, tree_vbs_layer,
+            sel, n_sel, is_sparse, d_tvst, H, Hkv, sel_stride, splits, scale);
+    } else {
+        dflash2_tree_qsa_attention_gqa8_d256_kernel<0><<<grid, 256, 0, stream>>>(
+            partial, q, kc, vc, k_scale, v_scale, k_bscale, v_bscale,
+            tree_k_layer, tree_v_layer, tree_ks_layer, tree_vs_layer, tree_kbs_layer, tree_vbs_layer,
+            sel, n_sel, is_sparse, d_tvst, H, Hkv, sel_stride, splits, scale);
+    }
+    dflash2_tree_qsa_attn_merge_kernel<<<dim3(H, T), D, 0, stream>>>(out, partial, gate, H, D, splits);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+void launch_dflash2_tree_eval_accept(
+    DFlash2TreeVerifyState* d_tvst, uint32_t* d_n_acc, uint32_t T,
+    cudaStream_t stream, int32_t eos0, int32_t eos1)
+{
+    dflash2_tree_eval_accept_kernel<<<1, 32, 0, stream>>>(d_tvst, d_n_acc, T, eos0, eos1);
+}
+
+bool launch_dflash2_tree_gdn_commit_recovery(
+    void* const* state_ptrs, const uint8_t* vhead_tiled,
+    const float* rec_delta, const float* rec_k, const float* rec_decay,
+    const DFlash2TreeVerifyState* d_tvst, uint32_t num_gdn_layers,
+    uint32_t Hk, uint32_t Hv, uint32_t Dl, cudaStream_t stream, bool state_bf16)
+{
+    const dim3 grid((Dl + 3u) / 4u, num_gdn_layers * Hv);
+#define DISPATCH_TDF_REC(DIM) do { \
+    if (state_bf16) { \
+        dflash2_tree_gdn_commit_recovery_kernel<DIM, true><<<grid, 128, 0, stream>>>( \
+            state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_tvst, Hk, Hv); \
+    } else { \
+        dflash2_tree_gdn_commit_recovery_kernel<DIM, false><<<grid, 128, 0, stream>>>( \
+            state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_tvst, Hk, Hv); \
+    } } while (0)
+    switch (Dl) {
+        case 32:  DISPATCH_TDF_REC(32);  break;
+        case 64:  DISPATCH_TDF_REC(64);  break;
+        case 96:  DISPATCH_TDF_REC(96);  break;
+        case 128: DISPATCH_TDF_REC(128); break;
+        default: return false;
+    }
+#undef DISPATCH_TDF_REC
+    return cudaGetLastError() == cudaSuccess;
+}
+
+void launch_dflash2_tree_commit_conv_ple(
+    float** gdn_hist_ptrs, const float* gdn_saved_raw,
+    uint32_t num_gdn_layers, uint32_t conv_dim, uint32_t lin_conv_k,
+    float* ple_hist, const float* ple_saved_normed, uint32_t hc_dim, uint32_t ple_hist_frames,
+    int32_t* ple_prev, const DFlash2TreeVerifyState* d_tvst, uint32_t ple_ngram_size, cudaStream_t stream)
+{
+    const uint64_t work = std::max<uint64_t>((uint64_t)num_gdn_layers * conv_dim, (uint64_t)hc_dim);
+    const uint32_t blocks = (uint32_t)std::min<uint64_t>(512ull, std::max<uint64_t>(1ull, (work + 255ull) / 256ull));
+    dflash2_tree_commit_conv_ple_kernel<<<blocks, 256, 0, stream>>>(
+        gdn_hist_ptrs, gdn_saved_raw, num_gdn_layers, conv_dim, lin_conv_k - 1u,
+        ple_hist, ple_saved_normed, hc_dim, ple_hist_frames,
+        ple_prev, d_tvst, ple_ngram_size);
+}
+
+void launch_dflash2_tree_qsa_commit_kv(
+    const DFlash2QsaTreeCommitArgs& args,
+    const DFlash2TreeVerifyState* d_tvst,
+    cudaStream_t stream)
+{
+    const dim3 grid_kv(args.num_qsa, DFLASH2_MAX_BLOCK);
+    if (args.kv_mode == 2) {
+        dflash2_tree_qsa_commit_kv_kernel<2><<<grid_kv, 256, 0, stream>>>(args, d_tvst);
+    } else if (args.kv_mode == 1) {
+        dflash2_tree_qsa_commit_kv_kernel<1><<<grid_kv, 256, 0, stream>>>(args, d_tvst);
+    } else {
+        dflash2_tree_qsa_commit_kv_kernel<0><<<grid_kv, 256, 0, stream>>>(args, d_tvst);
+    }
+    if (args.idx_fp8) {
+        dflash2_tree_qsa_commit_bk_kernel<true><<<grid_kv, 32, 0, stream>>>(
+            args.ik_caches, args.block_keys, args.block_scales, args.idx_k_norms, d_tvst,
+            args.num_qsa, args.Di, args.ratio, args.ik_ring_mask, args.rms_norm_eps, args.rope);
+    } else {
+        dflash2_tree_qsa_commit_bk_kernel<false><<<grid_kv, 32, 0, stream>>>(
+            args.ik_caches, args.block_keys, args.block_scales, args.idx_k_norms, d_tvst,
+            args.num_qsa, args.Di, args.ratio, args.ik_ring_mask, args.rms_norm_eps, args.rope);
+    }
+}
+
+static bool enqueue_dflash2_commit_tree_from_vst_and_prep(
+    DFlash2State* st,
+    const DFlash2TreeVerifyState* d_tvst,
+    const __nv_bfloat16* d_taps,
+    cudaStream_t stream)
+{
+    const DFlash2Config& cfg = st->cfg;
+    const uint32_t blk = cfg.block_size;
+    const uint32_t E = cfg.hidden_size;
+    const uint32_t kv_dim = cfg.kv_dim();
+    const uint32_t row_elems = cfg.num_taps() * E;
+
+    dflash2_gather_tree_taps_kernel<<<blk, 256, 0, stream>>>(
+        st->d_tree_taps_compact, d_taps, d_tvst, row_elems);
+
+    if (!dflash2_linear_forward(st, st->d_ctx_proj, st->fc, st->d_tree_taps_compact, blk, stream)) return false;
+    dflash2_rms_norm_kernel<<<blk, 256, 0, stream>>>(
+        st->d_ctx_proj, st->hidden_norm, st->d_ctx_h, E, cfg.rms_norm_eps);
+
+    for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+        const DFlash2LayerWeights& ly = st->layers[l];
+        if (!dflash2_linear_forward(st, st->d_ctx_kv, ly.kv_proj, st->d_ctx_h, blk, stream)) return false;
+        dflash2_split_qkv_kernel<<<dim3(blk, (2u * kv_dim + 255u) / 256u), 256, 0, stream>>>(
+            st->d_ctx_kv, nullptr, st->d_k, st->d_v, 0u, kv_dim);
+        dflash2_rms_norm_kernel<<<blk * cfg.num_kv_heads, 128, 0, stream>>>(
+            st->d_k, ly.k_norm, st->d_k, cfg.head_dim, cfg.rms_norm_eps);
+        dflash2_neox_rope_tree_devpos_kernel<<<dim3(blk, cfg.num_kv_heads), 128, 0, stream>>>(
+            st->d_k, cfg.num_kv_heads, cfg.head_dim, d_tvst, st->rope);
+        dflash2_store_ring_kv_tree_devpos_kernel<<<dim3(blk, (kv_dim + 255u) / 256u), 256, 0, stream>>>(
+            st->d_k, st->d_v, ly.k_ring, ly.v_ring, d_tvst, st->ring_slots, kv_dim);
+    }
+
+    dflash2_set_params_from_tvst_kernel<<<1, 32, 0, stream>>>(
+        st->d_params, d_tvst, cfg.mask_token_id, blk);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool dflash2_commit_taps_tree_from_vst_and_prep(
+    DFlash2State* st,
+    const DFlash2TreeVerifyState* d_tvst,
+    const __nv_bfloat16* d_taps,
+    cudaStream_t stream)
+{
+    if (!st || !d_tvst || !d_taps) return false;
+    if (st->use_cuda_graph) {
+        if (!st->tree_commit_vst_graph_exec ||
+            st->tree_commit_bound_tvst != d_tvst ||
+            st->tree_commit_bound_taps != d_taps)
+        {
+            if (st->tree_commit_vst_graph_exec) {
+                cudaGraphExecDestroy(st->tree_commit_vst_graph_exec);
+                st->tree_commit_vst_graph_exec = nullptr;
+            }
+            if (st->tree_commit_vst_graph) {
+                cudaGraphDestroy(st->tree_commit_vst_graph);
+                st->tree_commit_vst_graph = nullptr;
+            }
+            cudaError_t serr = cudaStreamSynchronize(stream);
+            if (serr != cudaSuccess) {
+                fprintf(stderr, "dflash2: sync error %s\n", cudaGetErrorString(serr));
+                return false;
+            }
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                bool gok = enqueue_dflash2_commit_tree_from_vst_and_prep(st, d_tvst, d_taps, stream);
+                cudaError_t end_err = cudaStreamEndCapture(stream, &st->tree_commit_vst_graph);
+                if (gok && end_err == cudaSuccess &&
+                    cudaGraphInstantiate(&st->tree_commit_vst_graph_exec, st->tree_commit_vst_graph, 0) == cudaSuccess) {
+                    st->tree_commit_bound_tvst = d_tvst;
+                    st->tree_commit_bound_taps = d_taps;
+                } else {
+                    if (st->tree_commit_vst_graph) {
+                        cudaGraphDestroy(st->tree_commit_vst_graph);
+                        st->tree_commit_vst_graph = nullptr;
+                    }
+                    return enqueue_dflash2_commit_tree_from_vst_and_prep(st, d_tvst, d_taps, stream);
+                }
+            } else {
+                return enqueue_dflash2_commit_tree_from_vst_and_prep(st, d_tvst, d_taps, stream);
+            }
+        }
+        return cudaGraphLaunch(st->tree_commit_vst_graph_exec, stream) == cudaSuccess;
+    }
+    return enqueue_dflash2_commit_tree_from_vst_and_prep(st, d_tvst, d_taps, stream);
 }
 
 } /* namespace qwen4 */
