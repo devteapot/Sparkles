@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launch an isolated build/sparkles_server instance for verification and wait until doctor.py passes.
+# Usage:
+#   launch.sh --state-dir <dir> --evidence-dir <dir> [--port <p>] [--model <path>]
+#             [--ple-fp8-file <path>] [--tokenizer-dir <dir>] [--max-batch <B>]
+#             [--max-ctx <N>] [--kv-pages <N>]
+
+STATE_DIR=""
+EVIDENCE_DIR=""
+PORT="0"
+MODEL=""
+PLE_FP8=""
+TOK_DIR="models/Qwen4-35B-A3B"
+MAX_BATCH="8"
+MAX_CTX="8192"
+KV_PAGES="2048"
+PREFIX_CKPTS="16"
+PREFILL_QUANTUM="256"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --state-dir)       STATE_DIR="$2"; shift 2 ;;
+    --evidence-dir)    EVIDENCE_DIR="$2"; shift 2 ;;
+    --port)            PORT="$2"; shift 2 ;;
+    --model)           MODEL="$2"; shift 2 ;;
+    --ple-fp8-file)    PLE_FP8="$2"; shift 2 ;;
+    --tokenizer-dir)   TOK_DIR="$2"; shift 2 ;;
+    --max-batch)       MAX_BATCH="$2"; shift 2 ;;
+    --max-ctx)         MAX_CTX="$2"; shift 2 ;;
+    --kv-pages)        KV_PAGES="$2"; shift 2 ;;
+    --prefix-ckpts)    PREFIX_CKPTS="$2"; shift 2 ;;
+    --prefill-quantum) PREFILL_QUANTUM="$2"; shift 2 ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z "${STATE_DIR}" || -z "${EVIDENCE_DIR}" ]]; then
+  echo "Usage: $0 --state-dir <dir> --evidence-dir <dir> [options]" >&2
+  exit 2
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
+MAIN_REPO="."
+
+if [[ -z "${MODEL}" ]]; then
+  if [[ -f "${REPO_ROOT}/models/qwen4_recipe_b_plus.q4gb10" ]]; then
+    MODEL="${REPO_ROOT}/models/qwen4_recipe_b_plus.q4gb10"
+  elif [[ -f "${MAIN_REPO}/models/qwen4_recipe_b_plus.q4gb10" ]]; then
+    MODEL="${MAIN_REPO}/models/qwen4_recipe_b_plus.q4gb10"
+  else
+    echo "Could not locate qwen4_recipe_b_plus.q4gb10; pass --model" >&2
+    exit 1
+  fi
+fi
+
+if [[ -z "${PLE_FP8}" ]]; then
+  if [[ -f "${REPO_ROOT}/models/qwen4_ple_fp8.bin" ]]; then
+    PLE_FP8="${REPO_ROOT}/models/qwen4_ple_fp8.bin"
+  elif [[ -f "${MAIN_REPO}/models/qwen4_ple_fp8.bin" ]]; then
+    PLE_FP8="${MAIN_REPO}/models/qwen4_ple_fp8.bin"
+  fi
+fi
+
+BIN="${REPO_ROOT}/build/sparkles_server"
+if [[ ! -x "${BIN}" ]]; then
+  echo "[launch] Building ${BIN}..." >&2
+  make -C "${REPO_ROOT}" -j4 server
+fi
+
+mkdir -p "${STATE_DIR}" "${EVIDENCE_DIR}"
+
+if [[ "${PORT}" == "0" ]]; then
+  PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+fi
+
+URL="http://127.0.0.1:${PORT}"
+LOG_FILE="${EVIDENCE_DIR}/server.log"
+PID_FILE="${STATE_DIR}/server.pid"
+URL_FILE="${STATE_DIR}/server.url"
+
+CMD=(
+  "${BIN}"
+  --model "${MODEL}"
+  --tokenizer-dir "${TOK_DIR}"
+  --host 127.0.0.1
+  --port "${PORT}"
+  --max-batch "${MAX_BATCH}"
+  --max-ctx "${MAX_CTX}"
+  --kv-pages "${KV_PAGES}"
+  --prefix-cache-slots "${PREFIX_CKPTS}"
+  --prefill-quantum "${PREFILL_QUANTUM}"
+  --kv-fp8 --indexer-fp8
+)
+if [[ -n "${PLE_FP8}" ]]; then
+  CMD+=(--ple-fp8-file "${PLE_FP8}")
+fi
+
+echo "${URL}" > "${URL_FILE}"
+"${CMD[@]}" > "${LOG_FILE}" 2>&1 &
+PID=$!
+echo "${PID}" > "${PID_FILE}"
+
+# Wait up to 90s for doctor.py to report ready
+for _ in $(seq 1 360); do
+  if ! kill -0 "${PID}" 2>/dev/null; then
+    echo "[launch] sparkles_server (pid=${PID}) exited prematurely; see ${LOG_FILE}" >&2
+    tail -n 30 "${LOG_FILE}" >&2 || true
+    exit 1
+  fi
+  if python3 "${SCRIPT_DIR}/doctor.py" --state-dir "${STATE_DIR}" --out "${EVIDENCE_DIR}/doctor.json" >/dev/null 2>&1; then
+    echo "[launch] Ready: pid=${PID} url=${URL} log=${LOG_FILE}"
+    exit 0
+  fi
+  sleep 0.25
+done
+
+echo "[launch] Timed out waiting for sparkles_server readiness; see ${LOG_FILE}" >&2
+exit 1

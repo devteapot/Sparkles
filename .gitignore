@@ -25,6 +25,7 @@ bench/hw/thermal_stability
 qwen4_engine
 quant_helper
 test_*
+!tests/test_*
 
 # Autoresearch logs & untracked experiment table
 run.log

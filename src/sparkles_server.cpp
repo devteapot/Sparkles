@@ -1,0 +1,1610 @@
+/*
+ * Sparkles Serving Engine — Lightweight OpenAI-Compatible HTTP/1.1 & SSE Server
+ * for Qwen/Qwen4-35B-A3B on NVIDIA DGX Spark (GB10, sm_121a).
+ *
+ * Zero heavy external dependencies (pure POSIX sockets + bounded C++17 worker pool).
+ * Endpoints:
+ *   - GET  /health
+ *   - GET  /v1/models
+ *   - POST /v1/chat/completions  (streaming SSE + non-streaming, <think> separation,
+ *                                 stop sequences, GPU radix sampling, cached_tokens)
+ *   - POST /v1/completions       (streaming SSE + non-streaming, raw non-chat decode)
+ */
+
+#include "qwen4_config.h"
+#include "qwen4_bpe.h"
+#include "sparkles_json.h"
+#include "sparkles_scheduler.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+using namespace sparkles;
+
+namespace {
+
+static std::atomic<bool> g_shutdown{false};
+static std::atomic<uint64_t> g_cmpl_counter{1ull};
+
+static void signal_handler(int) {
+    g_shutdown.store(true, std::memory_order_release);
+}
+
+static int64_t unix_timestamp() {
+    return (int64_t)time(nullptr);
+}
+
+static double mono_sec_now() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+struct ServerContext {
+    Qwen4Engine*       engine     = nullptr;
+    SparklesScheduler* scheduler  = nullptr;
+    Qwen4Tokenizer*    tokenizer  = nullptr;
+    std::string        model_name = "Qwen4-35B-A3B";
+    int64_t            created_ts = 0;
+};
+
+static bool send_all(int fd, const char* data, size_t len) {
+    size_t sent = 0u;
+    while (sent < len) {
+        if (g_shutdown.load(std::memory_order_acquire)) return false;
+        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static bool send_str(int fd, const std::string& s) {
+    return send_all(fd, s.data(), s.size());
+}
+
+static void send_json_response(int fd, int status_code, const char* status_text, const std::string& body) {
+    std::ostringstream oss;
+    oss << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
+        << "Content-Type: application/json\r\n"
+        << "Access-Control-Allow-Origin: *\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: close\r\n\r\n"
+        << body;
+    send_str(fd, oss.str());
+}
+
+static void send_error(int fd, int status_code, const char* status_text,
+                       const std::string& msg, const char* err_type = "invalid_request_error") {
+    std::string body = "{\"error\":{\"message\":" + json_escape(msg) +
+                       ",\"type\":" + json_escape(err_type) + "}}";
+    send_json_response(fd, status_code, status_text, body);
+}
+
+static bool send_sse_headers(int fd) {
+    const std::string hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\n"
+        "X-Accel-Buffering: no\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n";
+    return send_str(fd, hdr);
+}
+
+static bool send_sse_data(int fd, const std::string& payload) {
+    std::string msg;
+    msg.reserve(payload.size() + 10u);
+    msg += "data: ";
+    msg += payload;
+    msg += "\n\n";
+    return send_str(fd, msg);
+}
+
+static void send_sse_error(int fd, const std::string& msg) {
+    std::string payload = "{\"error\":{\"message\":" + json_escape(msg) + ",\"type\":\"server_error\"}}";
+    send_sse_data(fd, payload);
+}
+
+/* Non-blocking check for fatal peer disconnect (RST / hangup) while waiting on scheduler events.
+ * Intentionally does NOT treat read-side EOF / POLLRDHUP as cancellation, because valid HTTP
+ * clients may half-close their write side (shutdown(SHUT_WR)) while reading the response! */
+static bool is_client_disconnected(int fd) {
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLERR | POLLHUP;
+    int pr = poll(&pfd, 1, 0);
+    if (pr < 0) return errno != EINTR;
+    if (pr == 0) return false;
+    return (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+}
+
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::string body;
+};
+
+enum class HttpReadStatus {
+    OK = 0,
+    BAD_REQUEST,
+    PAYLOAD_TOO_LARGE,
+    IO_ERROR
+};
+
+static std::string to_lower_ascii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+    }
+    return s;
+}
+
+static std::string trim_ows(std::string_view s) {
+    size_t a = 0u, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
+    while (b > a && (s[b - 1u] == ' ' || s[b - 1u] == '\t')) --b;
+    return std::string(s.substr(a, b - a));
+}
+
+static bool parse_decimal_size(std::string_view s, size_t max_val, size_t& out) {
+    std::string t = trim_ows(s);
+    if (t.empty()) return false;
+    size_t acc = 0u;
+    for (char c : t) {
+        if (c < '0' || c > '9') return false;
+        const size_t d = (size_t)(c - '0');
+        if (d > max_val || acc > (max_val - d) / 10u) return false;
+        acc = acc * 10u + d;
+    }
+    out = acc;
+    return true;
+}
+
+static bool parse_hex_size(std::string_view s, size_t max_val, size_t& out) {
+    /* Strip optional ;chunk-extension */
+    size_t semi = s.find(';');
+    if (semi != std::string_view::npos) s = s.substr(0, semi);
+    std::string t = trim_ows(s);
+    if (t.empty()) return false;
+    size_t acc = 0u;
+    for (char c : t) {
+        size_t d = 0u;
+        if (c >= '0' && c <= '9') d = (size_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (size_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (size_t)(c - 'A' + 10);
+        else return false;
+        if (d > max_val || acc > (max_val - d) / 16u) return false;
+        acc = acc * 16u + d;
+    }
+    out = acc;
+    return true;
+}
+
+static ssize_t recv_with_deadline(int fd, char* buf, size_t cap, double deadline) {
+    while (true) {
+        if (g_shutdown.load(std::memory_order_acquire)) return -1;
+        const double rem = deadline - mono_sec_now();
+        if (rem <= 0.0) return -1;
+        const int wait_ms = std::max(1, std::min(1000, (int)(rem * 1000.0)));
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) continue;
+        ssize_t n = recv(fd, buf, cap, 0);
+        if (n < 0 && errno == EINTR) continue;
+        return n;
+    }
+}
+
+static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
+    constexpr size_t MAX_HEADER_BYTES = 1u << 20;  /* 1 MB */
+    constexpr size_t MAX_BODY_BYTES   = 32u << 20; /* 32 MB */
+    const double deadline = mono_sec_now() + 30.0; /* 30s total request read deadline */
+
+    std::string buf;
+    buf.reserve(4096);
+    char tmp[4096];
+
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos) {
+        if (buf.size() > MAX_HEADER_BYTES) return HttpReadStatus::BAD_REQUEST;
+        ssize_t n = recv_with_deadline(fd, tmp, sizeof(tmp), deadline);
+        if (n <= 0) return HttpReadStatus::IO_ERROR;
+        buf.append(tmp, (size_t)n);
+        hdr_end = buf.find("\r\n\r\n");
+    }
+
+    const std::string header_block = buf.substr(0, hdr_end);
+    std::string body_part = buf.substr(hdr_end + 4u);
+
+    std::istringstream hs(header_block);
+    std::string req_line;
+    if (!std::getline(hs, req_line)) return HttpReadStatus::BAD_REQUEST;
+    if (!req_line.empty() && req_line.back() == '\r') req_line.pop_back();
+
+    {
+        std::istringstream rl(req_line);
+        std::string version, extra;
+        if (!(rl >> req.method >> req.path >> version) || (rl >> extra)) {
+            return HttpReadStatus::BAD_REQUEST;
+        }
+        size_t q = req.path.find('?');
+        if (q != std::string::npos) req.path.resize(q);
+    }
+
+    bool   has_cl = false;
+    size_t content_length = 0u;
+    bool   has_te = false;
+    bool   chunked = false;
+    bool   expect_100 = false;
+    std::string hline;
+    while (std::getline(hs, hline)) {
+        if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+        if (hline.empty()) continue;
+        size_t col = hline.find(':');
+        if (col == std::string::npos || col == 0u) return HttpReadStatus::BAD_REQUEST;
+        std::string k = to_lower_ascii(hline.substr(0, col));
+        std::string v = trim_ows(std::string_view(hline).substr(col + 1u));
+        if (k == "content-length") {
+            size_t cl_val = 0u;
+            if (!parse_decimal_size(v, std::numeric_limits<size_t>::max(), cl_val)) {
+                return HttpReadStatus::BAD_REQUEST;
+            }
+            if (has_cl && cl_val != content_length) {
+                return HttpReadStatus::BAD_REQUEST; /* Conflicting duplicate Content-Length */
+            }
+            has_cl = true;
+            content_length = cl_val;
+        } else if (k == "transfer-encoding") {
+            has_te = true;
+            std::string lv = to_lower_ascii(v);
+            if (lv == "chunked") {
+                chunked = true;
+            } else {
+                return HttpReadStatus::BAD_REQUEST; /* Unsupported Transfer-Encoding */
+            }
+        } else if (k == "expect" && to_lower_ascii(v).find("100-continue") != std::string::npos) {
+            expect_100 = true;
+        }
+    }
+
+    /* RFC 9112: reject conflicting Content-Length + Transfer-Encoding */
+    if (has_te && has_cl) return HttpReadStatus::BAD_REQUEST;
+    if (!chunked && content_length > MAX_BODY_BYTES) return HttpReadStatus::PAYLOAD_TOO_LARGE;
+
+    if (expect_100) {
+        if (!send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return HttpReadStatus::IO_ERROR;
+    }
+
+    if (chunked) {
+        std::string raw = std::move(body_part);
+        req.body.clear();
+        size_t p = 0u;
+        constexpr size_t MAX_CHUNK_LINE = 1024u;
+        while (true) {
+            size_t crlf = raw.find("\r\n", p);
+            while (crlf == std::string::npos) {
+                if (raw.size() - p > MAX_CHUNK_LINE) return HttpReadStatus::BAD_REQUEST;
+                ssize_t n = recv_with_deadline(fd, tmp, sizeof(tmp), deadline);
+                if (n <= 0) return HttpReadStatus::IO_ERROR;
+                raw.append(tmp, (size_t)n);
+                crlf = raw.find("\r\n", p);
+            }
+            size_t chunk_sz = 0u;
+            const size_t rem_cap = MAX_BODY_BYTES - req.body.size();
+            if (!parse_hex_size(std::string_view(raw).substr(p, crlf - p), rem_cap, chunk_sz)) {
+                /* Distinguish overflow vs malformed hex cleanly */
+                size_t any_sz = 0u;
+                if (parse_hex_size(std::string_view(raw).substr(p, crlf - p),
+                                   std::numeric_limits<size_t>::max(), any_sz)) {
+                    return HttpReadStatus::PAYLOAD_TOO_LARGE;
+                }
+                return HttpReadStatus::BAD_REQUEST;
+            }
+            p = crlf + 2u;
+            if (chunk_sz == 0u) {
+                /* Consume optional trailer headers terminating in empty CRLF line (bounded to 64 KB total) */
+                constexpr size_t MAX_TRAILER_BYTES = 65536u;
+                size_t total_trailer_bytes = 0u;
+                while (true) {
+                    size_t tcrlf = raw.find("\r\n", p);
+                    while (tcrlf == std::string::npos) {
+                        if (raw.size() - p > MAX_TRAILER_BYTES - total_trailer_bytes) {
+                            return HttpReadStatus::BAD_REQUEST;
+                        }
+                        ssize_t n = recv_with_deadline(fd, tmp, sizeof(tmp), deadline);
+                        if (n <= 0) return HttpReadStatus::IO_ERROR;
+                        raw.append(tmp, (size_t)n);
+                        tcrlf = raw.find("\r\n", p);
+                    }
+                    const size_t line_bytes = (tcrlf - p) + 2u;
+                    if (line_bytes > MAX_TRAILER_BYTES - total_trailer_bytes) {
+                        return HttpReadStatus::BAD_REQUEST;
+                    }
+                    total_trailer_bytes += line_bytes;
+                    if (tcrlf == p) {
+                        p = tcrlf + 2u;
+                        break;
+                    }
+                    p = tcrlf + 2u;
+                }
+                break;
+            }
+            /* Subtraction-based check (cannot overflow size_t!) */
+            while (raw.size() - p < chunk_sz || raw.size() - p - chunk_sz < 2u) {
+                ssize_t n = recv_with_deadline(fd, tmp, sizeof(tmp), deadline);
+                if (n <= 0) return HttpReadStatus::IO_ERROR;
+                raw.append(tmp, (size_t)n);
+            }
+            if (raw[p + chunk_sz] != '\r' || raw[p + chunk_sz + 1u] != '\n') {
+                return HttpReadStatus::BAD_REQUEST; /* Missing chunk data CRLF terminator */
+            }
+            req.body.append(raw, p, chunk_sz);
+            p += chunk_sz + 2u;
+            /* Compact consumed prefix to bound raw buffer memory */
+            if (p > 65536u) {
+                raw.erase(0, p);
+                p = 0u;
+            }
+        }
+    } else {
+        while (body_part.size() < content_length) {
+            const size_t want = std::min(sizeof(tmp), content_length - body_part.size());
+            ssize_t n = recv_with_deadline(fd, tmp, want, deadline);
+            if (n <= 0) return HttpReadStatus::IO_ERROR;
+            body_part.append(tmp, (size_t)n);
+        }
+        if (body_part.size() > content_length) body_part.resize(content_length);
+        req.body = std::move(body_part);
+    }
+    return HttpReadStatus::OK;
+}
+
+static bool extract_message_content(const JsonValue* v, std::string& out, std::string& err) {
+    out.clear();
+    if (!v || v->is_null()) return true;
+    if (v->is_string()) { out = v->sval; return true; }
+    if (v->is_array()) {
+        for (const auto& item : v->arr) {
+            if (item.is_string()) {
+                out += item.sval;
+            } else if (item.is_object()) {
+                std::string t = item.str_or("type");
+                if (t == "text") {
+                    const JsonValue* tv = item.get("text");
+                    if (!tv || !tv->is_string()) { err = "content part 'text' must be a string"; return false; }
+                    out += tv->sval;
+                } else {
+                    err = "unsupported message content part type '" + t + "'";
+                    return false;
+                }
+            } else {
+                err = "invalid message content array element";
+                return false;
+            }
+        }
+        return true;
+    }
+    err = "message 'content' must be a string, array, or null";
+    return false;
+}
+
+static bool parse_stop_sequences(const JsonValue& root, std::vector<std::string>& out, std::string& err) {
+    out.clear();
+    const JsonValue* st = root.get("stop");
+    if (!st || st->is_null()) return true;
+    if (st->is_string()) {
+        if (!st->sval.empty()) out.push_back(st->sval);
+        return true;
+    }
+    if (st->is_array()) {
+        if (st->arr.size() > 16u) { err = "'stop' supports at most 16 sequences"; return false; }
+        for (const auto& it : st->arr) {
+            if (!it.is_string()) { err = "each entry in 'stop' must be a string"; return false; }
+            if (!it.sval.empty()) out.push_back(it.sval);
+        }
+        return true;
+    }
+    err = "'stop' must be a string or array of strings";
+    return false;
+}
+
+static bool parse_sampling_params(const JsonValue& root, Qwen4SamplingParams& sp, std::string& err) {
+    sp = Qwen4SamplingParams{};
+
+    if (const JsonValue* tv = root.get("temperature")) {
+        if (!tv->is_null()) {
+            double v = 0.0;
+            if (!tv->try_double(v) || v < 0.0 || v > 100.0) {
+                err = "'temperature' must be a finite number in [0, 100]";
+                return false;
+            }
+            const float fv = (float)v;
+            if (v > 0.0 && !(fv > 0.0f)) {
+                err = "'temperature' is too small to represent as positive float32";
+                return false;
+            }
+            sp.temperature = fv;
+        }
+    }
+    if (const JsonValue* pv = root.get("top_p")) {
+        if (!pv->is_null()) {
+            double v = 1.0;
+            if (!pv->try_double(v) || v <= 0.0 || v > 1.0) {
+                err = "'top_p' must be a finite number in (0, 1]";
+                return false;
+            }
+            const float fv = (float)v;
+            if (!(fv > 0.0f)) {
+                err = "'top_p' is too small to represent as positive float32";
+                return false;
+            }
+            sp.top_p = fv;
+        }
+    }
+    if (const JsonValue* mv = root.get("min_p")) {
+        if (!mv->is_null()) {
+            double v = 0.0;
+            if (!mv->try_double(v) || v < 0.0 || v >= 1.0) {
+                err = "'min_p' must be a finite number in [0, 1)";
+                return false;
+            }
+            const float fv = (float)v;
+            if (!(fv < 1.0f)) {
+                err = "'min_p' rounds to 1.0 in float32 and cannot represent a valid cutoff";
+                return false;
+            }
+            sp.min_p = fv;
+        }
+    }
+    if (const JsonValue* kv = root.get("top_k")) {
+        if (!kv->is_null()) {
+            int64_t v = 0;
+            if (!kv->try_int64(v) || v < 0 || v > (int64_t)std::numeric_limits<uint32_t>::max()) {
+                err = "'top_k' must be a non-negative 32-bit integer";
+                return false;
+            }
+            sp.top_k = (uint32_t)v;
+        }
+    }
+    if (const JsonValue* sv = root.get("seed")) {
+        if (!sv->is_null()) {
+            uint64_t uv = 0ull;
+            int64_t  iv = 0;
+            if (sv->try_uint64(uv)) {
+                sp.seed = uv;
+            } else if (sv->try_int64(iv)) {
+                sp.seed = (uint64_t)iv;
+            } else {
+                err = "'seed' must be a 64-bit integer";
+                return false;
+            }
+        } else {
+            sp.seed = 42ull ^ (g_cmpl_counter.load(std::memory_order_relaxed) * 0x9E3779B97F4A7C15ULL);
+        }
+    } else {
+        sp.seed = 42ull ^ (g_cmpl_counter.load(std::memory_order_relaxed) * 0x9E3779B97F4A7C15ULL);
+    }
+    sp.counter = 0ull;
+    return true;
+}
+
+static bool parse_max_tokens_field(const JsonValue& root, const char* key, bool& found,
+                                   uint32_t max_ctx, uint32_t& out, std::string& err) {
+    found = false;
+    const JsonValue* v = root.get(key);
+    if (!v || v->is_null()) return true;
+    int64_t iv = 0;
+    if (!v->try_int64(iv) || iv < 0) {
+        err = std::string("'") + key + "' must be a non-negative integer";
+        return false;
+    }
+    found = true;
+    out = (uint32_t)std::min<int64_t>(iv, (int64_t)max_ctx);
+    return true;
+}
+
+static std::string build_usage_json(uint32_t prompt_toks, uint32_t comp_toks, uint32_t cached_toks) {
+    std::ostringstream oss;
+    oss << "{\"prompt_tokens\":" << prompt_toks
+        << ",\"completion_tokens\":" << comp_toks
+        << ",\"total_tokens\":" << (prompt_toks + comp_toks)
+        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}}";
+    return oss.str();
+}
+
+static void handle_health(int fd, const ServerContext& ctx) {
+    SchedulerStats st = ctx.scheduler->stats();
+    std::ostringstream oss;
+    oss << "{"
+        << "\"status\":\"ok\","
+        << "\"model\":" << json_escape(ctx.model_name) << ","
+        << "\"max_batch\":" << qwen4_engine_max_batch(ctx.engine) << ","
+        << "\"max_ctx\":" << qwen4_engine_max_ctx(ctx.engine) << ","
+        << "\"paged_kv\":" << (qwen4_engine_is_paged_kv(ctx.engine) ? "true" : "false") << ","
+        << "\"active_slots\":" << st.active_slots << ","
+        << "\"decoding_slots\":" << st.decoding_slots << ","
+        << "\"prefilling_slots\":" << st.prefilling_slots << ","
+        << "\"idle_warm_slots\":" << st.idle_warm_slots << ","
+        << "\"waiting_requests\":" << st.waiting_requests << ","
+        << "\"kv_pages_used\":" << st.kv_pages_used << ","
+        << "\"kv_pages_total\":" << st.kv_pages_total << ","
+        << "\"prefix_checkpoints\":" << st.prefix_checkpoints << ","
+        << "\"prefix_cache_hits\":" << st.prefix_cache_hits << ","
+        << "\"visible_cache_hits\":" << st.visible_cache_hits << ","
+        << "\"slot_affinity_hits\":" << st.slot_affinity_hits << ","
+        << "\"total_cached_tokens\":" << st.total_cached_tokens << ","
+        << "\"gpu_allocated_gb\":" << qwen4_engine_gpu_allocated_gb(ctx.engine)
+        << "}";
+    send_json_response(fd, 200, "OK", oss.str());
+}
+
+static void handle_models(int fd, const ServerContext& ctx) {
+    std::ostringstream oss;
+    oss << "{\"object\":\"list\",\"data\":[{\"id\":" << json_escape(ctx.model_name)
+        << ",\"object\":\"model\",\"created\":" << ctx.created_ts
+        << ",\"owned_by\":\"sparkles\"}]}";
+    send_json_response(fd, 200, "OK", oss.str());
+}
+
+static bool has_nonempty_field(const JsonValue& obj, const char* key) {
+    const JsonValue* v = obj.get(key);
+    if (!v || v->is_null()) return false;
+    if (v->is_array() && v->arr.empty()) return false;
+    if (v->is_string() && v->sval.empty()) return false;
+    return true;
+}
+
+static void handle_chat_completions(int fd, const HttpRequest& req, const ServerContext& ctx) {
+    JsonValue body;
+    std::string jerr;
+    if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
+        send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    /* Explicitly reject unsupported tool-call fields rather than silently losing structure */
+    if (has_nonempty_field(body, "tools") || has_nonempty_field(body, "functions") ||
+        has_nonempty_field(body, "tool_choice") || has_nonempty_field(body, "function_call")) {
+        send_error(fd, 400, "Bad Request",
+                   "Tool definitions / tool_choice are not yet supported on /v1/chat/completions");
+        return;
+    }
+
+    const JsonValue* msgs_v = body.get("messages");
+    if (!msgs_v || !msgs_v->is_array() || msgs_v->arr.empty()) {
+        send_error(fd, 400, "Bad Request", "Field 'messages' must be a non-empty array");
+        return;
+    }
+
+    const uint32_t max_ctx = qwen4_engine_max_ctx(ctx.engine);
+    const size_t max_prompt_bytes = (size_t)max_ctx * 16u;
+    size_t total_text_bytes = 0u;
+
+    std::vector<ChatMessage> messages;
+    messages.reserve(msgs_v->arr.size());
+    for (const auto& mv : msgs_v->arr) {
+        if (!mv.is_object()) {
+            send_error(fd, 400, "Bad Request", "Each message must be an object");
+            return;
+        }
+        const JsonValue* rv_role = mv.get("role");
+        if (!rv_role || !rv_role->is_string()) {
+            send_error(fd, 400, "Bad Request", "Each message must have a string 'role'");
+            return;
+        }
+        const std::string& role = rv_role->sval;
+        if (role == "tool" || role == "function" ||
+            has_nonempty_field(mv, "tool_calls") || has_nonempty_field(mv, "function_call") ||
+            has_nonempty_field(mv, "tool_call_id")) {
+            send_error(fd, 400, "Bad Request",
+                       "Tool messages / tool_calls are not yet supported on /v1/chat/completions");
+            return;
+        }
+        if (role != "system" && role != "developer" && role != "user" && role != "assistant") {
+            send_error(fd, 400, "Bad Request", "Unsupported message role: '" + role + "'");
+            return;
+        }
+
+        ChatMessage m;
+        m.role = role;
+        std::string cerr;
+        if (!extract_message_content(mv.get("content"), m.content, cerr)) {
+            send_error(fd, 400, "Bad Request", cerr);
+            return;
+        }
+        if (const JsonValue* rv = mv.get("reasoning_content")) {
+            if (!rv->is_null()) {
+                if (!rv->is_string()) { send_error(fd, 400, "Bad Request", "'reasoning_content' must be a string"); return; }
+                m.reasoning_content = rv->sval;
+                m.has_reasoning = true;
+            }
+        } else if (const JsonValue* rv2 = mv.get("reasoning")) {
+            if (!rv2->is_null()) {
+                if (!rv2->is_string()) { send_error(fd, 400, "Bad Request", "'reasoning' must be a string"); return; }
+                m.reasoning_content = rv2->sval;
+                m.has_reasoning = true;
+            }
+        }
+        total_text_bytes += m.content.size() + m.reasoning_content.size();
+        if (total_text_bytes > max_prompt_bytes) {
+            send_error(fd, 400, "Bad Request", "Prompt byte length exceeds context limit");
+            return;
+        }
+        messages.push_back(std::move(m));
+    }
+
+    ChatTemplateOptions topts{};
+    if (const JsonValue* et = body.get("enable_thinking")) {
+        if (et->is_bool()) topts.enable_thinking = et->bval ? 1 : 0;
+    } else if (const JsonValue* ctk = body.get("chat_template_kwargs")) {
+        if (const JsonValue* et2 = ctk->get("enable_thinking")) {
+            if (et2->is_bool()) topts.enable_thinking = et2->bval ? 1 : 0;
+        }
+        if (const JsonValue* re2 = ctk->get("reasoning_effort")) {
+            if (re2->is_string()) topts.reasoning_effort = re2->sval;
+        }
+    }
+    if (const JsonValue* re = body.get("reasoning_effort")) {
+        if (!re->is_null()) {
+            if (!re->is_string()) {
+                send_error(fd, 400, "Bad Request", "'reasoning_effort' must be a string");
+                return;
+            }
+            topts.reasoning_effort = re->sval;
+        }
+    }
+    if (!topts.reasoning_effort.empty() &&
+        topts.reasoning_effort != "off" && topts.reasoning_effort != "low" &&
+        topts.reasoning_effort != "high" && topts.reasoning_effort != "xhigh") {
+        send_error(fd, 400, "Bad Request",
+                   "'reasoning_effort' must be one of: off, low, high, xhigh");
+        return;
+    }
+    if ((topts.enable_thinking == 0 && !topts.reasoning_effort.empty() && topts.reasoning_effort != "off") ||
+        (topts.enable_thinking == 1 && topts.reasoning_effort == "off")) {
+        send_error(fd, 400, "Bad Request",
+                   "Conflicting 'enable_thinking' and 'reasoning_effort' settings");
+        return;
+    }
+    if (const JsonValue* pt = body.get("preserve_thinking")) {
+        if (pt->is_bool()) topts.preserve_thinking = pt->bval;
+    }
+
+    /* Bounded tokenization (aborts early if prompt reaches max_ctx) */
+    RenderedChat rendered = ctx.tokenizer->apply_chat_template(messages, topts, (size_t)max_ctx - 1u);
+    if (rendered.truncated_by_limit || rendered.token_ids.size() >= max_ctx) {
+        send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
+        return;
+    }
+    if (rendered.token_ids.empty()) {
+        send_error(fd, 400, "Bad Request", "Empty tokenized prompt");
+        return;
+    }
+
+    std::string perr;
+    uint32_t max_tokens = 512u;
+    bool has_mt = false;
+    if (!parse_max_tokens_field(body, "max_tokens", has_mt, max_ctx, max_tokens, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+    if (!has_mt) {
+        bool has_mct = false;
+        if (!parse_max_tokens_field(body, "max_completion_tokens", has_mct, max_ctx, max_tokens, perr)) {
+            send_error(fd, 400, "Bad Request", perr);
+            return;
+        }
+    }
+    max_tokens = std::min(max_tokens, max_ctx);
+
+    Qwen4SamplingParams sp{};
+    if (!parse_sampling_params(body, sp, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    std::vector<std::string> stop_seqs;
+    if (!parse_stop_sequences(body, stop_seqs, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    const bool stream = body.bool_or("stream", false);
+    const std::string req_model = body.str_or("model", ctx.model_name);
+
+    RequestSpec spec{};
+    spec.prompt_tokens     = rendered.token_ids;
+    spec.rendered_bytes    = rendered.rendered_bytes;
+    spec.visible_bytes     = rendered.visible_bytes;
+    spec.turn_checkpoints  = rendered.turn_token_offsets;
+    spec.turn_byte_offsets = rendered.turn_byte_offsets;
+    spec.turn_vis_offsets  = rendered.turn_vis_offsets;
+    spec.rendered_boundaries.reserve(rendered.rendered_boundaries.size());
+    for (const auto& b : rendered.rendered_boundaries) {
+        spec.rendered_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
+    }
+    spec.visible_boundaries.reserve(rendered.visible_boundaries.size());
+    for (const auto& b : rendered.visible_boundaries) {
+        spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
+    }
+    spec.max_tokens        = max_tokens;
+    spec.sampling          = sp;
+    spec.ignore_eos        = body.bool_or("ignore_eos", false);
+
+    const Qwen4Tokenizer* tok = ctx.tokenizer;
+    const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
+    const bool think_open = rendered.thinking_prefilled_open;
+    spec.build_visible_completion = [tok, vis_pre_gen, think_open](
+        const std::vector<int32_t>& gen_toks, bool) -> std::string {
+        return tok->build_completed_turn_visible_key(vis_pre_gen, gen_toks, think_open);
+    };
+
+    auto handle = ctx.scheduler->submit(std::move(spec));
+
+    /* Check synchronous admission rejection (overloaded / shutting down) via dedicated flag
+     * so a fast 1-token successful generation is NEVER consumed or discarded here! */
+    if (handle->rejected.load(std::memory_order_acquire)) {
+        TokenEvent imm{};
+        std::string msg = "Server unavailable";
+        if (handle->pop_event(imm) && !imm.error_message.empty()) msg = imm.error_message;
+        send_error(fd, 503, "Service Unavailable", msg, "server_error");
+        return;
+    }
+
+    const std::string cmpl_id = "chatcmpl-" + std::to_string(g_cmpl_counter.fetch_add(1ull));
+    const int64_t created = unix_timestamp();
+    StreamTextDecoder decoder(tok, rendered.thinking_prefilled_open, stop_seqs, true, true);
+
+    if (stream) {
+        if (!send_sse_headers(fd)) {
+            handle->cancel();
+            return;
+        }
+        /* Initial role chunk */
+        {
+            std::ostringstream oss;
+            oss << "{\"id\":" << json_escape(cmpl_id)
+                << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
+                << ",\"model\":" << json_escape(req_model)
+                << ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}";
+            if (!send_sse_data(fd, oss.str())) {
+                handle->cancel();
+                return;
+            }
+        }
+
+        uint32_t prompt_toks = (uint32_t)rendered.token_ids.size();
+        uint32_t cached_toks = 0u;
+        uint32_t comp_toks   = 0u;
+        std::string finish_reason = "stop";
+        bool client_alive = true;
+        bool had_error = false;
+        std::string err_msg = "Generation failed";
+
+        auto emit_delta_chunk = [&](const std::string& reasoning, const std::string& content) -> bool {
+            if (reasoning.empty() && content.empty()) return true;
+            std::ostringstream oss;
+            oss << "{\"id\":" << json_escape(cmpl_id)
+                << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
+                << ",\"model\":" << json_escape(req_model)
+                << ",\"choices\":[{\"index\":0,\"delta\":{";
+            bool first_f = true;
+            if (!reasoning.empty()) {
+                oss << "\"reasoning_content\":" << json_escape(reasoning);
+                first_f = false;
+            }
+            if (!content.empty()) {
+                if (!first_f) oss << ",";
+                oss << "\"content\":" << json_escape(content);
+            }
+            oss << "},\"finish_reason\":null}]}";
+            return send_sse_data(fd, oss.str());
+        };
+
+        while (true) {
+            TokenEvent ev{};
+            bool timed_out = false;
+            if (!handle->pop_event_for(ev, 200u, timed_out)) {
+                if (timed_out) {
+                    if (g_shutdown.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
+                        client_alive = false;
+                        handle->cancel();
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
+            cached_toks = ev.cached_tokens;
+            if (ev.is_token) {
+                comp_toks = ev.completion_tokens;
+                auto d = decoder.push_token(ev.token_id);
+                if (!emit_delta_chunk(d.reasoning, d.content)) {
+                    client_alive = false;
+                    handle->cancel();
+                    break;
+                }
+                if (d.hit_stop) {
+                    finish_reason = "stop";
+                    handle->cancel();
+                    break;
+                }
+            }
+            if (ev.finished) {
+                comp_toks = ev.completion_tokens;
+                had_error = ev.error;
+                if (!ev.error_message.empty()) err_msg = ev.error_message;
+                finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
+                if (!had_error) {
+                    auto tail = decoder.finish();
+                    if (!emit_delta_chunk(tail.reasoning, tail.content)) {
+                        client_alive = false;
+                    }
+                }
+                break;
+            }
+        }
+
+        if (client_alive) {
+            if (had_error) {
+                send_sse_error(fd, err_msg);
+            } else {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(cmpl_id)
+                    << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
+                    << ",\"model\":" << json_escape(req_model)
+                    << ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" << json_escape(finish_reason) << "}]"
+                    << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks)
+                    << "}";
+                send_sse_data(fd, oss.str());
+                send_sse_data(fd, "[DONE]");
+            }
+        }
+        return;
+    }
+
+    /* Non-streaming chat completion */
+    std::string full_reasoning;
+    std::string full_content;
+    uint32_t prompt_toks = (uint32_t)rendered.token_ids.size();
+    uint32_t cached_toks = 0u;
+    uint32_t comp_toks   = 0u;
+    std::string finish_reason = "stop";
+    bool had_error = false;
+    bool client_alive = true;
+    std::string err_msg = "Generation failed";
+
+    while (true) {
+        TokenEvent ev{};
+        bool timed_out = false;
+        if (!handle->pop_event_for(ev, 200u, timed_out)) {
+            if (timed_out) {
+                if (g_shutdown.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
+                    client_alive = false;
+                    handle->cancel();
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
+        cached_toks = ev.cached_tokens;
+        if (ev.is_token) {
+            comp_toks = ev.completion_tokens;
+            auto d = decoder.push_token(ev.token_id);
+            full_reasoning += d.reasoning;
+            full_content   += d.content;
+            if (d.hit_stop) {
+                finish_reason = "stop";
+                handle->cancel();
+                break;
+            }
+        }
+        if (ev.finished) {
+            comp_toks = ev.completion_tokens;
+            had_error = ev.error;
+            if (!ev.error_message.empty()) err_msg = ev.error_message;
+            finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
+            if (!had_error) {
+                auto tail = decoder.finish();
+                full_reasoning += tail.reasoning;
+                full_content   += tail.content;
+            }
+            break;
+        }
+    }
+
+    if (!client_alive) return;
+    if (had_error) {
+        const bool overloaded = (finish_reason == "overloaded");
+        send_error(fd, overloaded ? 503 : 500,
+                   overloaded ? "Service Unavailable" : "Internal Server Error",
+                   err_msg, "server_error");
+        return;
+    }
+
+    std::ostringstream oss;
+    oss << "{\"id\":" << json_escape(cmpl_id)
+        << ",\"object\":\"chat.completion\",\"created\":" << created
+        << ",\"model\":" << json_escape(req_model)
+        << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+        << "\"content\":" << json_escape(full_content);
+    if (!full_reasoning.empty()) {
+        oss << ",\"reasoning_content\":" << json_escape(full_reasoning);
+    }
+    oss << "},\"finish_reason\":" << json_escape(finish_reason) << "}]"
+        << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks)
+        << "}";
+    send_json_response(fd, 200, "OK", oss.str());
+}
+
+static void handle_completions(int fd, const HttpRequest& req, const ServerContext& ctx) {
+    JsonValue body;
+    std::string jerr;
+    if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
+        send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    const JsonValue* pv = body.get("prompt");
+    if (!pv || pv->is_null()) {
+        send_error(fd, 400, "Bad Request", "Missing 'prompt' field");
+        return;
+    }
+
+    const uint32_t max_ctx = qwen4_engine_max_ctx(ctx.engine);
+    const uint32_t vocab_sz = ctx.tokenizer->vocab_size();
+    RequestSpec spec{};
+    std::string prompt_str;
+    if (pv->is_string()) {
+        prompt_str = pv->sval;
+        if (prompt_str.size() > (size_t)max_ctx * 16u) {
+            send_error(fd, 400, "Bad Request", "Prompt byte length exceeds context limit");
+            return;
+        }
+        if (!ctx.tokenizer->encode_bounded(prompt_str, false, (size_t)max_ctx - 1u, spec.prompt_tokens)) {
+            send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
+            return;
+        }
+        /* Raw completions use exact token-ID prefix matching (never raw byte-suffix splitting)
+         * so BPE boundary merges across prefix/suffix edges can never alter prompt tokenization. */
+    } else if (pv->is_array()) {
+        if (pv->arr.size() >= max_ctx) {
+            send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
+            return;
+        }
+        spec.prompt_tokens.reserve(pv->arr.size());
+        for (const auto& item : pv->arr) {
+            int64_t tid = -1;
+            if (!item.try_int64(tid) || tid < 0 || tid >= (int64_t)vocab_sz) {
+                send_error(fd, 400, "Bad Request", "Each token ID in 'prompt' must be an integer in [0, vocab_size)");
+                return;
+            }
+            spec.prompt_tokens.push_back((int32_t)tid);
+        }
+    } else {
+        send_error(fd, 400, "Bad Request", "'prompt' must be a string or token ID array");
+        return;
+    }
+
+    if (spec.prompt_tokens.empty()) {
+        send_error(fd, 400, "Bad Request", "Empty prompt");
+        return;
+    }
+    if (spec.prompt_tokens.size() >= max_ctx) {
+        send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
+        return;
+    }
+
+    std::string perr;
+    uint32_t max_tokens = 128u;
+    bool has_mt = false;
+    if (!parse_max_tokens_field(body, "max_tokens", has_mt, max_ctx, max_tokens, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+    spec.max_tokens = std::min(max_tokens, max_ctx);
+
+    if (!parse_sampling_params(body, spec.sampling, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    std::vector<std::string> stop_seqs;
+    if (!parse_stop_sequences(body, stop_seqs, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    spec.ignore_eos = body.bool_or("ignore_eos", false);
+    const bool stream = body.bool_or("stream", false);
+    const bool echo   = body.bool_or("echo", false);
+    const std::string req_model = body.str_or("model", ctx.model_name);
+
+    const uint32_t init_prompt_toks = (uint32_t)spec.prompt_tokens.size();
+    auto handle = ctx.scheduler->submit(std::move(spec));
+
+    if (handle->rejected.load(std::memory_order_acquire)) {
+        TokenEvent imm{};
+        std::string msg = "Server unavailable";
+        if (handle->pop_event(imm) && !imm.error_message.empty()) msg = imm.error_message;
+        send_error(fd, 503, "Service Unavailable", msg, "server_error");
+        return;
+    }
+
+    const std::string cmpl_id = "cmpl-" + std::to_string(g_cmpl_counter.fetch_add(1ull));
+    const int64_t created = unix_timestamp();
+    /* Explicit non-chat decoding mode: split_think=false so <think> tags & text are NEVER dropped! */
+    StreamTextDecoder decoder(ctx.tokenizer, false, stop_seqs, false, false);
+
+    if (stream) {
+        if (!send_sse_headers(fd)) { handle->cancel(); return; }
+        uint32_t prompt_toks = init_prompt_toks;
+        uint32_t cached_toks = 0u;
+        uint32_t comp_toks   = 0u;
+        std::string finish_reason = "stop";
+        bool client_alive = true;
+        bool had_error = false;
+        std::string err_msg = "Generation failed";
+
+        auto emit_text = [&](const std::string& txt) -> bool {
+            if (txt.empty()) return true;
+            std::ostringstream oss;
+            oss << "{\"id\":" << json_escape(cmpl_id)
+                << ",\"object\":\"text_completion\",\"created\":" << created
+                << ",\"model\":" << json_escape(req_model)
+                << ",\"choices\":[{\"index\":0,\"text\":" << json_escape(txt)
+                << ",\"finish_reason\":null}]}";
+            return send_sse_data(fd, oss.str());
+        };
+
+        if (echo && !prompt_str.empty()) {
+            if (!emit_text(prompt_str)) { handle->cancel(); return; }
+        }
+
+        while (true) {
+            TokenEvent ev{};
+            bool timed_out = false;
+            if (!handle->pop_event_for(ev, 200u, timed_out)) {
+                if (timed_out) {
+                    if (g_shutdown.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
+                        client_alive = false;
+                        handle->cancel();
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
+            cached_toks = ev.cached_tokens;
+            if (ev.is_token) {
+                comp_toks = ev.completion_tokens;
+                auto d = decoder.push_token(ev.token_id);
+                if (!emit_text(d.content)) { client_alive = false; handle->cancel(); break; }
+                if (d.hit_stop) { finish_reason = "stop"; handle->cancel(); break; }
+            }
+            if (ev.finished) {
+                comp_toks = ev.completion_tokens;
+                had_error = ev.error;
+                if (!ev.error_message.empty()) err_msg = ev.error_message;
+                finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
+                if (!had_error) {
+                    auto tail = decoder.finish();
+                    if (!emit_text(tail.content)) client_alive = false;
+                }
+                break;
+            }
+        }
+        if (client_alive) {
+            if (had_error) {
+                send_sse_error(fd, err_msg);
+            } else {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(cmpl_id)
+                    << ",\"object\":\"text_completion\",\"created\":" << created
+                    << ",\"model\":" << json_escape(req_model)
+                    << ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":" << json_escape(finish_reason) << "}]"
+                    << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks)
+                    << "}";
+                send_sse_data(fd, oss.str());
+                send_sse_data(fd, "[DONE]");
+            }
+        }
+        return;
+    }
+
+    std::string full_text = echo ? prompt_str : "";
+    uint32_t prompt_toks = init_prompt_toks;
+    uint32_t cached_toks = 0u;
+    uint32_t comp_toks   = 0u;
+    std::string finish_reason = "stop";
+    bool had_error = false;
+    bool client_alive = true;
+    std::string err_msg = "Generation failed";
+
+    while (true) {
+        TokenEvent ev{};
+        bool timed_out = false;
+        if (!handle->pop_event_for(ev, 200u, timed_out)) {
+            if (timed_out) {
+                if (g_shutdown.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
+                    client_alive = false;
+                    handle->cancel();
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
+        cached_toks = ev.cached_tokens;
+        if (ev.is_token) {
+            comp_toks = ev.completion_tokens;
+            auto d = decoder.push_token(ev.token_id);
+            full_text += d.content;
+            if (d.hit_stop) { finish_reason = "stop"; handle->cancel(); break; }
+        }
+        if (ev.finished) {
+            comp_toks = ev.completion_tokens;
+            had_error = ev.error;
+            if (!ev.error_message.empty()) err_msg = ev.error_message;
+            finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
+            if (!had_error) {
+                auto tail = decoder.finish();
+                full_text += tail.content;
+            }
+            break;
+        }
+    }
+
+    if (!client_alive) return;
+    if (had_error) {
+        const bool overloaded = (finish_reason == "overloaded");
+        send_error(fd, overloaded ? 503 : 500,
+                   overloaded ? "Service Unavailable" : "Internal Server Error",
+                   err_msg, "server_error");
+        return;
+    }
+
+    std::ostringstream oss;
+    oss << "{\"id\":" << json_escape(cmpl_id)
+        << ",\"object\":\"text_completion\",\"created\":" << created
+        << ",\"model\":" << json_escape(req_model)
+        << ",\"choices\":[{\"index\":0,\"text\":" << json_escape(full_text)
+        << ",\"finish_reason\":" << json_escape(finish_reason) << "}]"
+        << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks)
+        << "}";
+    send_json_response(fd, 200, "OK", oss.str());
+}
+
+static void handle_client(int client_fd, const ServerContext* ctx) {
+    int one = 1;
+    setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval tv{};
+    tv.tv_sec  = 15;
+    tv.tv_usec = 0;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    HttpRequest req{};
+    HttpReadStatus st = read_http_request(client_fd, req);
+    if (st == HttpReadStatus::BAD_REQUEST) {
+        send_error(client_fd, 400, "Bad Request", "Malformed HTTP request");
+        return;
+    }
+    if (st == HttpReadStatus::PAYLOAD_TOO_LARGE) {
+        send_error(client_fd, 413, "Payload Too Large", "Request body exceeds 32 MB limit");
+        return;
+    }
+    if (st != HttpReadStatus::OK) {
+        return;
+    }
+
+    if (req.method == "OPTIONS") {
+        send_str(client_fd,
+            "HTTP/1.1 204 No Content\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "Connection: close\r\n\r\n");
+    } else if (req.method == "GET" && (req.path == "/health" || req.path == "/healthz")) {
+        handle_health(client_fd, *ctx);
+    } else if (req.method == "GET" && req.path == "/v1/models") {
+        handle_models(client_fd, *ctx);
+    } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
+        handle_chat_completions(client_fd, req, *ctx);
+    } else if (req.method == "POST" && req.path == "/v1/completions") {
+        handle_completions(client_fd, req, *ctx);
+    } else {
+        send_error(client_fd, 404, "Not Found", "Unknown endpoint: " + req.method + " " + req.path);
+    }
+}
+
+/* Bounded fixed-size HTTP worker pool with atomic queue->active tracking & clean joinable shutdown */
+class HttpWorkerPool {
+public:
+    HttpWorkerPool(uint32_t num_workers, size_t max_queue, const ServerContext* ctx)
+        : max_queue_(max_queue), ctx_(ctx)
+    {
+        workers_.reserve(num_workers);
+        for (uint32_t i = 0u; i < num_workers; ++i) {
+            workers_.emplace_back([this]() { worker_main(); });
+        }
+    }
+
+    ~HttpWorkerPool() {
+        shutdown_and_join();
+    }
+
+    bool enqueue(int client_fd) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopping_ || queue_.size() >= max_queue_) return false;
+            queue_.push_back(client_fd);
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    void begin_shutdown() {
+        std::deque<int> queued;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stopping_ = true;
+            queued.swap(queue_);
+            /* Non-blocking shutdown() under mu_ guarantees every FD is still open & owned by us */
+            for (int fd : active_fds_) {
+                ::shutdown(fd, SHUT_RDWR);
+            }
+        }
+        cv_.notify_all();
+        while (!queued.empty()) {
+            int fd = queued.front();
+            queued.pop_front();
+            send_error(fd, 503, "Service Unavailable", "Server is shutting down", "server_error");
+            close(fd);
+        }
+    }
+
+    void join_all() {
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+        workers_.clear();
+    }
+
+    void shutdown_and_join() {
+        begin_shutdown();
+        join_all();
+    }
+
+private:
+    void worker_main() {
+        while (true) {
+            int fd = -1;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stopping_ || !queue_.empty(); });
+                if (stopping_ && queue_.empty()) return;
+                fd = queue_.front();
+                queue_.pop_front();
+                /* Atomic transition queue_ -> active_fds_ under single mu_ (zero shutdown sweep gap!) */
+                active_fds_.insert(fd);
+            }
+            handle_client(fd, ctx_);
+            {
+                /* Erase BEFORE close(fd) so an old worker can never erase a newly reused FD! */
+                std::lock_guard<std::mutex> lk(mu_);
+                active_fds_.erase(fd);
+            }
+            close(fd);
+        }
+    }
+
+    size_t                   max_queue_ = 128u;
+    const ServerContext*     ctx_       = nullptr;
+    std::mutex               mu_;
+    std::condition_variable  cv_;
+    std::deque<int>          queue_;
+    bool                     stopping_  = false;
+    std::unordered_set<int>  active_fds_;
+    std::vector<std::thread> workers_;
+};
+
+static void print_usage(const char* prog) {
+    fprintf(stderr,
+        "Usage: %s --model <path.q4gb10> --tokenizer-dir <hf_dir> [options]\n"
+        "Serving Options:\n"
+        "  --host <ip>                  Bind address (default: 127.0.0.1)\n"
+        "  --port <port>                TCP listen port (default: 8000)\n"
+        "  --model-name <name>          Served model ID for /v1/models (default: Qwen4-35B-A3B)\n"
+        "  --tokenizer-dir <dir>        HF dir with tiktoken.model + tokenizer_config.json\n"
+        "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 16)\n"
+        "  --max-ctx <N>                Max context length per request (default: 16384)\n"
+        "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256)\n"
+        "  --prefill-chunk <N>          Solo-mode full-throughput prefill chunk (default: 2048)\n"
+        "  --kv-pages <N>               Physical KV pool pages, 16 tok/page (0 = auto)\n"
+        "  --prefix-cache-slots <N>     Bounded GPU hybrid prefix checkpoints (default: 16, 0 = disable)\n"
+        "  --max-queue <N>              Max waiting inference requests (default: 256)\n"
+        "  --no-paged-kv                Disable paged KV pool (use static contiguous KV)\n"
+        "Model & Engine Options:\n"
+        "  --model <path>               Path to Q4GB10 v1 model file (required)\n"
+        "  --ple-dir <dir>              HF safetensors dir for external PLE shards\n"
+        "  --ple-fp8-file <path>        Pre-baked PLEFP8 binary file (~2.7s warm load)\n"
+        "  --ple-fp8                    Quantize PLE table on-GPU to FP8 E4M3\n"
+        "  --kv-fp8                     FP8 E4M3 QSA KV cache (recommended)\n"
+        "  --indexer-fp8                FP8 E4M3 QSA indexer pool (recommended)\n"
+        "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
+        "  --mtp <0..3>                 MTP draft depth for single-user fast path (default: 0)\n"
+        "  --dflash2 <dir>              DFlash2 drafter dir for single-user fast path\n"
+        "  --dflash2-fp8                FP8 DFlash2 weights\n"
+        "  --dflash2-max-draft <N>      Cap DFlash2 verify width (1..7)\n"
+        "  --dflash2-adaptive           Confidence-adaptive DFlash2 verify width\n"
+        "  --suffix-spec                Zero-VRAM SuffixIndex drafter\n"
+        "  --no-graph                   Disable CUDA Graph capture\n",
+        prog);
+}
+
+} /* anonymous namespace */
+
+int main(int argc, char** argv) {
+    std::string model_path;
+    std::string ple_dir;
+    std::string tokenizer_dir;
+    std::string host = "127.0.0.1";
+    int         port = 8000;
+    std::string model_name = "Qwen4-35B-A3B";
+
+    Qwen4RuntimeOptions opts{};
+    opts.max_batch      = 16u;
+    opts.max_ctx        = 16384u;
+    opts.prefill_chunk  = 2048u;
+    opts.paged_kv       = true;
+    opts.kv_fp8         = true;
+    opts.indexer_fp8    = true;
+    opts.use_cuda_graph = true;
+
+    SchedulerConfig scfg{};
+    scfg.mixed_prefill_quantum  = 256u;
+    scfg.solo_prefill_quantum   = 2048u;
+    scfg.max_prefix_checkpoints = 16u;
+    scfg.max_waiting_requests   = 256u;
+
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        auto need = [&](const char* flag) -> const char* {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing argument for %s\n", flag);
+                exit(1);
+            }
+            return argv[++i];
+        };
+        if (strcmp(a, "--model") == 0) {
+            model_path = need(a);
+        } else if (strcmp(a, "--ple-dir") == 0) {
+            ple_dir = need(a);
+        } else if (strcmp(a, "--ple-fp8-file") == 0) {
+            opts.ple_fp8_file = need(a);
+            opts.ple_fp8 = true;
+        } else if (strcmp(a, "--ple-fp8") == 0) {
+            opts.ple_fp8 = true;
+        } else if (strcmp(a, "--kv-fp8") == 0) {
+            opts.kv_fp8 = true;
+        } else if (strcmp(a, "--no-kv-fp8") == 0) {
+            opts.kv_fp8 = false;
+        } else if (strcmp(a, "--indexer-fp8") == 0) {
+            opts.indexer_fp8 = true;
+        } else if (strcmp(a, "--no-indexer-fp8") == 0) {
+            opts.indexer_fp8 = false;
+        } else if (strcmp(a, "--tokenizer-dir") == 0) {
+            tokenizer_dir = need(a);
+        } else if (strcmp(a, "--host") == 0) {
+            host = need(a);
+        } else if (strcmp(a, "--port") == 0) {
+            port = atoi(need(a));
+        } else if (strcmp(a, "--model-name") == 0) {
+            model_name = need(a);
+        } else if (strcmp(a, "--max-batch") == 0) {
+            opts.max_batch = std::max(1u, std::min(32u, (uint32_t)strtoul(need(a), nullptr, 10)));
+        } else if (strcmp(a, "--max-ctx") == 0) {
+            opts.max_ctx = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--prefill-quantum") == 0) {
+            scfg.mixed_prefill_quantum = std::max(16u, (uint32_t)strtoul(need(a), nullptr, 10));
+        } else if (strcmp(a, "--prefill-chunk") == 0) {
+            opts.prefill_chunk = std::max(64u, (uint32_t)strtoul(need(a), nullptr, 10));
+            scfg.solo_prefill_quantum = opts.prefill_chunk;
+        } else if (strcmp(a, "--kv-pages") == 0) {
+            opts.kv_pool_pages = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--prefix-cache-slots") == 0) {
+            scfg.max_prefix_checkpoints = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--max-queue") == 0) {
+            scfg.max_waiting_requests = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--no-paged-kv") == 0) {
+            opts.paged_kv = false;
+        } else if (strcmp(a, "--prefill-mode") == 0) {
+            opts.prefill_mode = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--mtp") == 0) {
+            opts.mtp_depth = std::min(3u, (uint32_t)strtoul(need(a), nullptr, 10));
+        } else if (strcmp(a, "--dflash2") == 0) {
+            opts.dflash2_dir = need(a);
+        } else if (strcmp(a, "--dflash2-fp8") == 0) {
+            opts.dflash2_fp8 = true;
+        } else if (strcmp(a, "--dflash2-max-draft") == 0) {
+            opts.dflash2_max_draft = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--dflash2-adaptive") == 0) {
+            opts.dflash2_adaptive = true;
+        } else if (strcmp(a, "--suffix-spec") == 0) {
+            opts.suffix_spec = true;
+        } else if (strcmp(a, "--no-graph") == 0) {
+            opts.use_cuda_graph = false;
+        } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", a);
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (model_path.empty()) {
+        fprintf(stderr, "Error: --model is required\n");
+        print_usage(argv[0]);
+        return 1;
+    }
+    if (tokenizer_dir.empty()) {
+        if (!ple_dir.empty()) tokenizer_dir = ple_dir;
+        else tokenizer_dir = "models/Qwen4-35B-A3B";
+    }
+
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
+    signal(SIGPIPE, SIG_IGN);
+
+    fprintf(stderr, "[sparkles_server] Loading tokenizer from %s...\n", tokenizer_dir.c_str());
+    Qwen4Tokenizer tokenizer;
+    if (!tokenizer.load(tokenizer_dir)) {
+        fprintf(stderr, "[sparkles_server] Failed to load tokenizer from %s\n", tokenizer_dir.c_str());
+        return 1;
+    }
+    fprintf(stderr, "[sparkles_server] Tokenizer ready (vocab=%u, eos=%d, think=%d/%d)\n",
+            tokenizer.vocab_size(), tokenizer.eos_id(), tokenizer.think_open_id(), tokenizer.think_close_id());
+
+    double load_s = 0.0;
+    fprintf(stderr, "[sparkles_server] Loading model %s (max_batch=%u, max_ctx=%u, paged_kv=%d)...\n",
+            model_path.c_str(), opts.max_batch, opts.max_ctx, opts.paged_kv ? 1 : 0);
+    Qwen4Engine* eng = qwen4_engine_load(
+        model_path.c_str(),
+        ple_dir.empty() ? nullptr : ple_dir.c_str(),
+        opts,
+        &load_s);
+    if (!eng) {
+        fprintf(stderr, "[sparkles_server] Failed to load model\n");
+        return 1;
+    }
+    fprintf(stderr, "[sparkles_server] Model loaded in %.2f s (GPU allocated: %.2f GB, kv_pages=%u)\n",
+            load_s, qwen4_engine_gpu_allocated_gb(eng), qwen4_engine_kv_pool_pages(eng));
+
+    SparklesScheduler scheduler(eng, scfg);
+    scheduler.start();
+
+    ServerContext ctx{};
+    ctx.engine     = eng;
+    ctx.scheduler  = &scheduler;
+    ctx.tokenizer  = &tokenizer;
+    ctx.model_name = model_name;
+    ctx.created_ts = unix_timestamp();
+
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        perror("socket");
+        scheduler.stop();
+        qwen4_engine_free(eng);
+        return 1;
+    }
+    int opt = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) <= 0) {
+        fprintf(stderr, "[sparkles_server] Invalid bind host: %s\n", host.c_str());
+        close(listen_fd);
+        scheduler.stop();
+        qwen4_engine_free(eng);
+        return 1;
+    }
+    if (bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        close(listen_fd);
+        scheduler.stop();
+        qwen4_engine_free(eng);
+        return 1;
+    }
+    if (listen(listen_fd, 128) < 0) {
+        perror("listen");
+        close(listen_fd);
+        scheduler.stop();
+        qwen4_engine_free(eng);
+        return 1;
+    }
+
+    const uint32_t num_workers = std::max(16u, std::min(64u, opts.max_batch * 4u));
+    HttpWorkerPool pool(num_workers, 128u, &ctx);
+
+    fprintf(stderr, "[sparkles_server] Listening on http://%s:%d (workers=%u, mixed_quantum=%u, solo_chunk=%u, prefix_ckpts=%u)\n",
+            host.c_str(), port, num_workers, scfg.mixed_prefill_quantum, scfg.solo_prefill_quantum, scfg.max_prefix_checkpoints);
+    fflush(stderr);
+
+    while (!g_shutdown.load(std::memory_order_acquire)) {
+        struct pollfd pfd{};
+        pfd.fd     = listen_fd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, 100);
+        if (pr <= 0) continue;
+
+        sockaddr_in cli_addr{};
+        socklen_t cli_len = sizeof(cli_addr);
+        int cli_fd = accept(listen_fd, (sockaddr*)&cli_addr, &cli_len);
+        if (cli_fd < 0) continue;
+
+        if (!pool.enqueue(cli_fd)) {
+            send_error(cli_fd, 503, "Service Unavailable", "Server connection queue is full", "server_error");
+            close(cli_fd);
+        }
+    }
+
+    /* Ordered, leak-free teardown:
+     * 1. Stop accepting new TCP connections
+     * 2. Close scheduler admission & unblock all RequestHandles
+     * 3. Unblock all active client sockets & join ALL worker threads unconditionally
+     * 4. Only after every worker thread has exited, free GPU engine! */
+    fprintf(stderr, "\n[sparkles_server] Shutting down cleanly...\n");
+    close(listen_fd);
+    pool.begin_shutdown();
+    scheduler.stop();
+    pool.join_all();
+    qwen4_engine_free(eng);
+    fprintf(stderr, "[sparkles_server] Stopped.\n");
+    return 0;
+}

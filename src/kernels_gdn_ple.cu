@@ -375,7 +375,8 @@ static __global__ void ple_hash_gather_batch_decode_kernel(
     __shared__ uint64_t s_rows[32];
     __shared__ int32_t  s_ctx[8];
     const uint32_t n_heads = (ngram_size - 1u) * heads_per_ngram;
-    int32_t* ple_prev = ple_prev_all + (uint64_t)b * ple_prev_stride;
+    const uint32_t slot = bctrl->slot_ids[b];
+    int32_t* ple_prev = ple_prev_all + (uint64_t)slot * ple_prev_stride;
     if (threadIdx.x == 0u) {
         bool cut = false;
         const int32_t tok = bctrl->token_ids[b];
@@ -423,13 +424,15 @@ static __global__ void ple_conv_batch_decode_kernel(
     const float* __restrict__ normed,
     float* __restrict__ history_all,
     const float* __restrict__ w,
+    const BatchDecodeControl* __restrict__ bctrl,
     uint32_t B, uint32_t C, uint32_t K, uint32_t dilation, uint64_t hist_stride)
 {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t b = blockIdx.y;
     if (c >= C || b >= B) return;
 
-    float* history = history_all + (uint64_t)b * hist_stride;
+    const uint32_t slot = bctrl ? bctrl->slot_ids[b] : b;
+    float* history = history_all + (uint64_t)slot * hist_stride;
     const uint64_t p = (uint64_t)b * C + c;
     const float cur = normed[p];
 
@@ -2246,13 +2249,15 @@ static __global__ void gdn_conv_silu_batch_decode_kernel(
     float* __restrict__ x,
     float* __restrict__ history_all,
     const float* __restrict__ w,
+    const BatchDecodeControl* __restrict__ bctrl,
     uint32_t B, uint32_t C, uint32_t K, uint64_t hist_stride)
 {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t b = blockIdx.y;
     if (c >= C || b >= B) return;
 
-    float* history = history_all + (uint64_t)b * hist_stride;
+    const uint32_t slot = bctrl ? bctrl->slot_ids[b] : b;
+    float* history = history_all + (uint64_t)slot * hist_stride;
     const uint64_t p = (uint64_t)b * C + c;
     const float raw = x[p];
 
@@ -2284,6 +2289,7 @@ static __global__ void gdn_scan_batch_decode_kernel(
     const float* __restrict__ qkv,
     const float* __restrict__ a,
     const float* __restrict__ b_arr,
+    const BatchDecodeControl* __restrict__ bctrl,
     uint32_t B, uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t state_stride)
 {
     const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
@@ -2298,7 +2304,8 @@ static __global__ void gdn_scan_batch_decode_kernel(
     const uint32_t kh = vhead_tiled ? (h % Hk) : (h / v_per_k);
     const uint32_t C = (2u * Hk + Hv) * D;
 
-    float* state = state_all + (uint64_t)sess * state_stride;
+    const uint32_t slot = bctrl ? bctrl->slot_ids[sess] : sess;
+    float* state = state_all + (uint64_t)slot * state_stride;
     const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
 
     float s[npt];
@@ -2449,10 +2456,10 @@ void launch_ple_hash_gather_batch_decode(
 void launch_ple_conv_batch_decode(
     float* R_buf, const float* ple_gated, const float* ple_normed, float* ple_hist,
     const float* conv1d_w, uint32_t B, uint32_t hc_dim, uint32_t conv_k, uint32_t dilation,
-    uint64_t hist_stride, cudaStream_t stream)
+    uint64_t hist_stride, cudaStream_t stream, const BatchDecodeControl* bctrl)
 {
     ple_conv_batch_decode_kernel<<<dim3((hc_dim + 255u) / 256u, B), 256, 0, stream>>>(
-        R_buf, ple_gated, ple_normed, ple_hist, conv1d_w, B, hc_dim, conv_k, dilation, hist_stride);
+        R_buf, ple_gated, ple_normed, ple_hist, conv1d_w, bctrl, B, hc_dim, conv_k, dilation, hist_stride);
 }
 
 void launch_gdn_ab_proj_bf16(
@@ -2532,10 +2539,11 @@ void launch_gdn_conv_silu(
 
 void launch_gdn_conv_silu_batch_decode(
     float* qkv, float* lin_hist, const float* conv1d_w,
-    uint32_t B, uint32_t conv_dim, uint32_t conv_k, uint64_t hist_stride, cudaStream_t stream)
+    uint32_t B, uint32_t conv_dim, uint32_t conv_k, uint64_t hist_stride, cudaStream_t stream,
+    const BatchDecodeControl* bctrl)
 {
     gdn_conv_silu_batch_decode_kernel<<<dim3((conv_dim + 255u) / 256u, B), 256, 0, stream>>>(
-        qkv, lin_hist, conv1d_w, B, conv_dim, conv_k, hist_stride);
+        qkv, lin_hist, conv1d_w, bctrl, B, conv_dim, conv_k, hist_stride);
 }
 
 void launch_gdn_prep(
@@ -2606,11 +2614,11 @@ bool launch_gdn_scan(
 bool launch_gdn_scan_batch_decode(
     float* d_lin_o, float* lin_state, const float* qkv, const float* ga, const float* gb,
     uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
-    uint64_t state_stride, cudaStream_t stream)
+    uint64_t state_stride, cudaStream_t stream, const BatchDecodeControl* bctrl)
 {
 #define DISPATCH_GDN_BATCH(DIM) \
     gdn_scan_batch_decode_kernel<DIM><<<dim3((DIM + 3u) / 4u, Hv, B), 128, 0, stream>>>( \
-        d_lin_o, lin_state, qkv, ga, gb, B, Hk, Hv, vhead_tiled, state_stride)
+        d_lin_o, lin_state, qkv, ga, gb, bctrl, B, Hk, Hv, vhead_tiled, state_stride)
     switch (Dl) {
         case 32:  DISPATCH_GDN_BATCH(32);  break;
         case 64:  DISPATCH_GDN_BATCH(64);  break;

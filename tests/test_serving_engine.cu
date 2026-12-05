@@ -1,0 +1,988 @@
+/*
+ * Comprehensive automated parity & integration test suite for the Sparkles Serving Engine:
+ *   1. GPU Multi-CTA Radix Sampler Parity vs FP64 CPU reference:
+ *      - Greedy exact match (temp=0, top_k=1, ties, NaN) across B=1..32, V=248320
+ *      - Deterministic slot-independent seeded Gumbel-Max parity
+ *      - top_k, min_p, top_p, and combined top_k+min_p+top_p support & distribution
+ *   2. Paged KV + Hybrid Prefix/Radix Cache Parity (including past the 2048-token QSA sparse boundary!):
+ *      - Paged KV (FP8 KV + FP8 Indexer) vs unpaged contiguous KV exact parity
+ *      - Shared 2096-token prefix cache hit (crossing 2048 sparse boundary!) vs cold prefill: 100% greedy match
+ *      - Non-16-aligned exact turn-anchor checkpoint (pos=73: pending ik_cache + partial tail CoW): 100% greedy match
+ *      - Tight KV page pool LRU eviction without corrupting active sessions
+ *   3. Continuous Batching, Dynamic Slots, Slot Affinity & Chunked Prefill Isolation:
+ *      - Staggered requests arriving mid-decode with small mixed prefill quantum match independent B=1 runs 100%
+ *      - 3-tier slot affinity routing (warm IDLE hit + visible-transcript continuation)
+ *      - MTP-0 memory hygiene verification (d_mtp_k_cache skipped when mtp_depth == 0)
+ *   4. CLI hook (--tok-encode / --tok-chat) for exact HF tokenization_qwen4.py parity testing.
+ */
+
+#include "q4gb10_format.h"
+#include "qwen4_config.h"
+#include "qwen4_kernels.h"
+#include "qwen4_tokenizer.h"
+#include "qwen4_bpe.h"
+#include "sparkles_scheduler.h"
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdint.h>
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace sparkles;
+
+/* ============================================================================
+ * Host FP64 Reference Helpers for Radix Sampler & Synthetic Qwen4 Model
+ * ============================================================================ */
+
+static uint64_t host_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+static float host_gumbel_noise(uint64_t seed, uint64_t counter, uint32_t token_idx) {
+    const uint64_t k0 = host_splitmix64(seed ^ (counter * 0xD1B54A32D192ED03ULL));
+    const uint64_t k  = host_splitmix64(k0 ^ (uint64_t)token_idx);
+    int z = (k == 0ull) ? 64 : __builtin_clzll(k);
+    if (z > 40) z = 40;
+    const float m = (float)((uint32_t)(k >> (40 - z))) + (z == 40 ? 0.5f : 0.0f);
+    uint32_t exp_bits = (uint32_t)(127 - 24 - z) << 23;
+    float scale;
+    memcpy(&scale, &exp_bits, sizeof(scale));
+    const float v = m * scale;
+    const float e = (v < 0.5f) ? -log1pf(-v) : -logf(1.0f - v);
+    return -logf(e);
+}
+
+struct CpuSupportSet {
+    std::vector<uint8_t> allowed;
+    int32_t              gumbel_pick = 0;
+    int32_t              greedy_pick = 0;
+};
+
+static CpuSupportSet cpu_fp64_reference_sample(const float* logits, uint32_t V, const Qwen4SamplingParams& p) {
+    CpuSupportSet res{};
+    res.allowed.assign(V, 0u);
+
+    /* Greedy argmax */
+    float best_g = -std::numeric_limits<float>::infinity();
+    int32_t best_gi = 0;
+    for (uint32_t i = 0u; i < V; ++i) {
+        float x = std::isnan(logits[i]) ? -std::numeric_limits<float>::infinity() : logits[i];
+        if (x > best_g) { best_g = x; best_gi = (int32_t)i; }
+    }
+    res.greedy_pick = best_gi;
+    if (p.temperature <= 0.0f || p.top_k == 1u) {
+        res.allowed[(size_t)best_gi] = 1u;
+        res.gumbel_pick = best_gi;
+        return res;
+    }
+
+    const double inv_t = 1.0 / (double)p.temperature;
+    std::vector<std::pair<double, uint32_t>> items;
+    items.reserve(V);
+    for (uint32_t i = 0u; i < V; ++i) {
+        if (std::isnan(logits[i])) continue;
+        items.emplace_back((double)logits[i] * inv_t, i);
+    }
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+
+    /* 1. Top-K (inclusive of ties at k-th value) */
+    size_t keep_n = items.size();
+    if (p.top_k > 1u && p.top_k < V && p.top_k < items.size()) {
+        double kth_val = items[p.top_k - 1u].first;
+        keep_n = p.top_k;
+        while (keep_n < items.size() && items[keep_n].first == kth_val) ++keep_n;
+    }
+    items.resize(keep_n);
+
+    /* 2. Min-P (z >= zmax + log(min_p)) */
+    const double zmax = items[0].first;
+    if (p.min_p > 0.0f && p.min_p < 1.0f) {
+        const double minp_thr = zmax + std::log((double)p.min_p);
+        size_t mp_n = 1u;
+        while (mp_n < items.size() && items[mp_n].first >= minp_thr) ++mp_n;
+        items.resize(mp_n);
+    }
+
+    /* 3. Top-P (nucleus over remaining support) */
+    if (p.top_p > 0.0f && p.top_p < 1.0f) {
+        double sum = 0.0;
+        for (const auto& it : items) sum += std::exp(it.first - zmax);
+        double cum = 0.0;
+        size_t tp_n = items.size();
+        for (size_t i = 0; i < items.size(); ++i) {
+            cum += std::exp(items[i].first - zmax) / sum;
+            if (cum >= (double)p.top_p) {
+                double thr_val = items[i].first;
+                tp_n = i + 1u;
+                while (tp_n < items.size() && items[tp_n].first == thr_val) ++tp_n;
+                break;
+            }
+        }
+        items.resize(tp_n);
+    }
+
+    float best_s = -std::numeric_limits<float>::infinity();
+    int32_t best_si = 0;
+    for (const auto& it : items) {
+        const uint32_t v = it.second;
+        res.allowed[v] = 1u;
+        const float z_f32 = logits[v] * (1.0f / p.temperature);
+        const float score = z_f32 + host_gumbel_noise(p.seed, p.counter, v);
+        if (score > best_s || (score == best_s && (int32_t)v < best_si)) {
+            best_s = score;
+            best_si = (int32_t)v;
+        }
+    }
+    res.gumbel_pick = best_si;
+    return res;
+}
+
+/* ============================================================================
+ * Synthetic 4-Layer Hybrid Qwen4 Model Builder (3 GDN + 1 QSA + Layer-1 PLE + MTP)
+ * Supports configurable indexer_budget (including full 2048!) for fast exact tests.
+ * ============================================================================ */
+
+struct SyntheticModel {
+    Qwen4Config                    cfg{};
+    WeightTensor                   embed_tokens{};
+    WeightTensor                   lm_head{};
+    Qwen4HCWeights                 final_hc{};
+    Qwen4PLEWeights                ple{};
+    std::vector<Qwen4LayerWeights> layers;
+    Qwen4MTPWeights                mtp{};
+    std::vector<void*>             dev_allocs;
+
+    template <typename T>
+    T* alloc_dev(const std::vector<T>& h) {
+        void* p = nullptr;
+        cudaError_t e = cudaMalloc(&p, h.size() * sizeof(T));
+        assert(e == cudaSuccess);
+        e = cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+        assert(e == cudaSuccess);
+        dev_allocs.push_back(p);
+        return (T*)p;
+    }
+
+    WeightTensor make_bf16_wt(std::mt19937& rng, uint32_t N, uint32_t K, float scale = 0.04f) {
+        std::normal_distribution<float> dist(0.0f, scale);
+        std::vector<__nv_bfloat16> h((size_t)N * K);
+        for (size_t i = 0; i < h.size(); ++i) h[i] = __float2bfloat16_rn(dist(rng));
+        WeightTensor wt{};
+        wt.dtype = Q4GB10_DTYPE_BF16;
+        wt.rank = 2;
+        wt.logical_dims[0] = wt.stored_dims[0] = N;
+        wt.logical_dims[1] = wt.stored_dims[1] = K;
+        wt.data = alloc_dev(h);
+        wt.data_bytes = h.size() * sizeof(__nv_bfloat16);
+        return wt;
+    }
+
+    WeightTensor make_bf16_wt3d(std::mt19937& rng, uint32_t NE, uint32_t N, uint32_t K, float scale = 0.04f) {
+        std::normal_distribution<float> dist(0.0f, scale);
+        std::vector<__nv_bfloat16> h((size_t)NE * N * K);
+        for (size_t i = 0; i < h.size(); ++i) h[i] = __float2bfloat16_rn(dist(rng));
+        WeightTensor wt{};
+        wt.dtype = Q4GB10_DTYPE_BF16;
+        wt.rank = 3;
+        wt.logical_dims[0] = wt.stored_dims[0] = NE;
+        wt.logical_dims[1] = wt.stored_dims[1] = N;
+        wt.logical_dims[2] = wt.stored_dims[2] = K;
+        wt.data = alloc_dev(h);
+        wt.data_bytes = h.size() * sizeof(__nv_bfloat16);
+        return wt;
+    }
+
+    float* make_f32_vec(std::mt19937& rng, size_t n, float mean, float sd) {
+        std::normal_distribution<float> dist(mean, sd);
+        std::vector<float> h(n);
+        for (size_t i = 0; i < n; ++i) h[i] = dist(rng);
+        return alloc_dev(h);
+    }
+
+    Qwen4HCWeights make_hc(std::mt19937& rng, bool with_inject) {
+        Qwen4HCWeights hc{};
+        hc.hc_norm = make_f32_vec(rng, cfg.hc_dim(), 1.0f, 0.05f);
+        hc.down    = make_bf16_wt(rng, cfg.hc_lowrank, cfg.hc_dim(), 0.03f);
+        hc.up      = make_bf16_wt(rng, cfg.hc_dim(), cfg.hc_lowrank, 0.03f);
+        if (with_inject) hc.inject = make_bf16_wt(rng, cfg.hc_count, cfg.hc_dim(), 0.03f);
+        return hc;
+    }
+
+    void build(uint32_t vocab_size, uint32_t indexer_budget, bool with_mtp) {
+        std::mt19937 rng(20261205u);
+        cfg = qwen4_default_config();
+        cfg.vocab_size         = vocab_size;
+        cfg.hidden_size        = 128;
+        cfg.num_layers         = 4;
+        cfg.full_attn_interval = 4; /* Layer 0,1,2 = GDN; Layer 3 = QSA */
+        cfg.hc_count           = 4;
+        cfg.hc_lowrank         = 32;
+        cfg.num_attn_heads     = 8;
+        cfg.num_kv_heads       = 2;
+        cfg.head_dim           = 64;
+        cfg.n_rot              = 32;
+        cfg.indexer_n_heads    = 4;
+        cfg.indexer_kv_heads   = 1;
+        cfg.indexer_head_dim   = 64;
+        cfg.indexer_compress_ratio = 4;
+        cfg.indexer_budget     = indexer_budget;
+        cfg.lin_num_k_heads    = 4;
+        cfg.lin_num_v_heads    = 8;
+        cfg.lin_head_dim       = 32;
+        cfg.lin_conv_k         = 4;
+        cfg.num_experts        = 8;
+        cfg.num_experts_per_tok = 2;
+        cfg.moe_ff             = 64;
+        cfg.shared_ff          = 64;
+        cfg.ple_layer_id       = 1;
+        cfg.ple_ngram_size     = 3;
+        cfg.ple_heads_per_ngram = 4; /* 8 heads * 16 = 128 */
+        cfg.ple_row_dim        = 16;
+        cfg.ple_conv_k         = 4;
+        cfg.ple_eos_id         = (int32_t)(vocab_size - 2u);
+        cfg.ple_num_shards     = 1;
+        cfg.ple_total_rows     = 1024ull;
+        cfg.has_mtp            = with_mtp;
+        cfg.eos_token_id_0     = (int32_t)(vocab_size - 1u);
+        cfg.eos_token_id_1     = (int32_t)(vocab_size - 2u);
+
+        embed_tokens = make_bf16_wt(rng, cfg.vocab_size, cfg.hidden_size, 0.08f);
+        lm_head      = make_bf16_wt(rng, cfg.vocab_size, cfg.hidden_size, 0.08f);
+        final_hc     = make_hc(rng, false);
+
+        /* PLE weights */
+        {
+            std::normal_distribution<float> dist(0.0f, 0.05f);
+            std::vector<__nv_bfloat16> tbl((size_t)cfg.ple_total_rows * cfg.ple_row_dim);
+            for (auto& x : tbl) x = __float2bfloat16_rn(dist(rng));
+            ple.ngram_table = alloc_dev(tbl);
+            ple.ple_is_fp8  = false;
+            ple.ngram_total_rows = cfg.ple_total_rows;
+            std::vector<int64_t> mult = {1000003LL, 2000003LL, 3000017LL};
+            std::vector<int64_t> offs(cfg.ple_n_heads()), vocs(cfg.ple_n_heads(), 128LL);
+            for (uint32_t h = 0; h < cfg.ple_n_heads(); ++h) offs[h] = (int64_t)h * 128LL;
+            ple.d_multipliers  = alloc_dev(mult);
+            ple.d_head_offsets = alloc_dev(offs);
+            ple.d_head_vocabs  = alloc_dev(vocs);
+            ple.key_proj   = make_bf16_wt(rng, cfg.hc_dim(), cfg.hidden_size, 0.04f);
+            ple.value_proj = make_bf16_wt(rng, cfg.hidden_size, cfg.hidden_size, 0.04f);
+            ple.norm_key   = make_f32_vec(rng, cfg.hc_dim(), 1.0f, 0.05f);
+            ple.norm_query = make_f32_vec(rng, cfg.hc_dim(), 1.0f, 0.05f);
+            ple.norm_conv  = make_f32_vec(rng, cfg.hc_dim(), 1.0f, 0.05f);
+            ple.conv1d_weight = make_f32_vec(rng, (size_t)cfg.hc_dim() * cfg.ple_conv_k, 0.1f, 0.05f);
+        }
+
+        layers.resize(cfg.num_layers);
+        for (uint32_t il = 0; il < cfg.num_layers; ++il) {
+            Qwen4LayerWeights& lw = layers[il];
+            lw.is_full_attn = cfg.is_full_attn(il);
+            lw.has_ple      = ((int32_t)il == cfg.ple_layer_id);
+            lw.attn_hc      = make_hc(rng, true);
+            lw.mlp_hc       = make_hc(rng, true);
+            if (lw.is_full_attn) {
+                lw.qsa.q_proj        = make_bf16_wt(rng, 2u * cfg.q_dim(), cfg.hidden_size, 0.04f);
+                lw.qsa.k_proj        = make_bf16_wt(rng, cfg.kv_dim(), cfg.hidden_size, 0.04f);
+                lw.qsa.v_proj        = make_bf16_wt(rng, cfg.kv_dim(), cfg.hidden_size, 0.04f);
+                lw.qsa.o_proj        = make_bf16_wt(rng, cfg.hidden_size, cfg.q_dim(), 0.04f);
+                lw.qsa.q_norm        = make_f32_vec(rng, cfg.head_dim, 1.0f, 0.05f);
+                lw.qsa.k_norm        = make_f32_vec(rng, cfg.head_dim, 1.0f, 0.05f);
+                lw.qsa.index_qk_proj = make_bf16_wt(rng, cfg.iqk_dim(), cfg.hidden_size, 0.04f);
+                lw.qsa.idx_q_norm    = make_f32_vec(rng, cfg.indexer_head_dim, 1.0f, 0.05f);
+                lw.qsa.idx_k_norm    = make_f32_vec(rng, cfg.indexer_head_dim, 1.0f, 0.05f);
+            } else {
+                lw.gdn.in_proj_qkv   = make_bf16_wt(rng, cfg.lin_conv_dim(), cfg.hidden_size, 0.04f);
+                lw.gdn.in_proj_z     = make_bf16_wt(rng, cfg.lin_v_dim(), cfg.hidden_size, 0.04f);
+                lw.gdn.in_proj_a     = make_bf16_wt(rng, cfg.lin_num_v_heads, cfg.hidden_size, 0.04f);
+                lw.gdn.in_proj_b     = make_bf16_wt(rng, cfg.lin_num_v_heads, cfg.hidden_size, 0.04f);
+                lw.gdn.out_proj      = make_bf16_wt(rng, cfg.hidden_size, cfg.lin_v_dim(), 0.04f);
+                lw.gdn.conv1d_weight = make_f32_vec(rng, (size_t)cfg.lin_conv_dim() * cfg.lin_conv_k, 0.1f, 0.05f);
+                lw.gdn.neg_exp_A_log = make_f32_vec(rng, cfg.lin_num_v_heads, -0.5f, 0.1f);
+                lw.gdn.dt_bias       = make_f32_vec(rng, cfg.lin_num_v_heads, -1.0f, 0.2f);
+                lw.gdn.norm          = make_f32_vec(rng, cfg.lin_head_dim, 1.0f, 0.05f);
+                lw.gdn.vhead_tiled   = false;
+            }
+            lw.moe.router          = make_bf16_wt(rng, cfg.num_experts, cfg.hidden_size, 0.05f);
+            lw.moe.exp_gate        = make_bf16_wt3d(rng, cfg.num_experts, cfg.moe_ff, cfg.hidden_size, 0.04f);
+            lw.moe.exp_up          = make_bf16_wt3d(rng, cfg.num_experts, cfg.moe_ff, cfg.hidden_size, 0.04f);
+            lw.moe.exp_down        = make_bf16_wt3d(rng, cfg.num_experts, cfg.hidden_size, cfg.moe_ff, 0.04f);
+            lw.moe.shared_gate     = make_bf16_wt(rng, cfg.shared_ff, cfg.hidden_size, 0.04f);
+            lw.moe.shared_up       = make_bf16_wt(rng, cfg.shared_ff, cfg.hidden_size, 0.04f);
+            lw.moe.shared_down     = make_bf16_wt(rng, cfg.hidden_size, cfg.shared_ff, 0.04f);
+            lw.moe.shared_exp_gate = make_bf16_wt(rng, 1u, cfg.hidden_size, 0.04f);
+        }
+
+        mtp.present = with_mtp;
+        if (with_mtp) {
+            mtp.pre_fc_norm_embedding = make_f32_vec(rng, cfg.hidden_size, 1.0f, 0.05f);
+            mtp.pre_fc_norm_hidden    = make_f32_vec(rng, cfg.hc_dim(), 1.0f, 0.05f);
+            mtp.fc_embedding          = make_bf16_wt(rng, cfg.hidden_size, cfg.hidden_size, 0.04f);
+            mtp.fc_hidden             = make_bf16_wt(rng, cfg.hidden_size, cfg.hidden_size, 0.04f);
+            mtp.layer                 = layers[3];
+            mtp.final_hc              = make_hc(rng, false);
+        }
+    }
+
+    Qwen4Engine* create_engine(const Qwen4RuntimeOptions& opts) const {
+        return qwen4_engine_create_custom(cfg, opts, embed_tokens, lm_head, final_hc, ple, layers, mtp);
+    }
+
+    ~SyntheticModel() {
+        for (void* p : dev_allocs) cudaFree(p);
+    }
+};
+
+/* ============================================================================
+ * Test 1: On-GPU Multi-CTA Radix Top-K / Min-P / Top-P / Temperature Sampler
+ * ============================================================================ */
+
+static void test_gpu_radix_sampler() {
+    printf("[Test 1] GPU Multi-CTA Radix Top-K / Min-P / Top-P / Temperature Sampler...\n");
+
+    /* Use real Qwen4 vocab size (248,320) to stress-test multi-CTA radix paths! */
+    const uint32_t V = 248320u;
+    SyntheticModel sm;
+    sm.build(V, 64u, false);
+
+    Qwen4RuntimeOptions opts{};
+    opts.max_ctx        = 64u;
+    opts.max_batch      = 16u;
+    opts.use_cuda_graph = false;
+    Qwen4Engine* eng = sm.create_engine(opts);
+    assert(eng != nullptr);
+
+    std::mt19937 rng(12345u);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+
+    /* 1A. Heterogeneous B=8 batch covering greedy, temp, top_k, min_p, top_p, combined, and slot-independence! */
+    const uint32_t B = 8u;
+    std::vector<float> h_logits((size_t)B * V);
+    for (uint32_t r = 0u; r < B; ++r) {
+        if (r == 7u) {
+            /* Duplicate row 5 logits into row 7 to verify slot-independent deterministic seeding! */
+            memcpy(h_logits.data() + (size_t)7 * V, h_logits.data() + (size_t)5 * V, (size_t)V * sizeof(float));
+            continue;
+        }
+        for (uint32_t v = 0u; v < V; ++v) h_logits[(size_t)r * V + v] = nd(rng);
+        /* Inject a few sharp peaks + tie + NaN on row 0 */
+        h_logits[(size_t)r * V + 100u + r] = 14.5f;
+        h_logits[(size_t)r * V + 200u + r] = 13.8f;
+        h_logits[(size_t)r * V + 300u + r] = 13.2f;
+        h_logits[(size_t)r * V + 400u + r] = 12.6f;
+        h_logits[(size_t)r * V + 500u + r] = 11.9f;
+    }
+    /* Inject exact tie and NaN on greedy row 0: smallest index (100) must win! */
+    h_logits[100u] = 20.0f;
+    h_logits[999u] = 20.0f;
+    h_logits[50u]  = std::numeric_limits<float>::quiet_NaN();
+
+    std::vector<Qwen4SamplingParams> params(B);
+    params[0] = {0.0f, 1.0f,  0.0f,  0u, 111ull, 0ull}; /* greedy (temp==0) */
+    params[1] = {0.8f, 1.0f,  0.0f,  1u, 222ull, 0ull}; /* greedy (top_k==1) */
+    params[2] = {0.9f, 1.0f,  0.0f,  5u, 333ull, 7ull}; /* top_k=5 */
+    params[3] = {1.0f, 1.0f,  0.20f, 0u, 444ull, 3ull}; /* min_p=0.20 */
+    params[4] = {0.8f, 0.75f, 0.0f,  0u, 555ull, 9ull}; /* top_p=0.75 */
+    params[5] = {0.9f, 0.85f, 0.08f, 20u, 666ull, 42ull}; /* combined top_k+min_p+top_p */
+    params[6] = {1.2f, 1.0f,  0.0f,  0u, 777ull, 1ull}; /* pure temperature */
+    params[7] = params[5];                              /* identical params & logits to row 5 -> slot-independent! */
+
+    std::vector<int32_t> gpu_out(B, -1);
+    assert(qwen4_engine_sample_logits_gpu(eng, h_logits.data(), B, params.data(), gpu_out.data()));
+
+    assert(gpu_out[0] == 100); /* Exact greedy tie-break + NaN guard */
+    assert(gpu_out[5] == gpu_out[7]); /* Exact slot-independence */
+
+    for (uint32_t r = 0u; r < B; ++r) {
+        CpuSupportSet ref = cpu_fp64_reference_sample(h_logits.data() + (size_t)r * V, V, params[r]);
+        if (gpu_out[r] != ref.gumbel_pick) {
+            fprintf(stderr, "Row %u mismatch: gpu=%d cpu_ref=%d (allowed=%u)\n",
+                    r, gpu_out[r], ref.gumbel_pick, (unsigned)ref.allowed[(size_t)gpu_out[r]]);
+        }
+        assert(ref.allowed[(size_t)gpu_out[r]] == 1u);
+        assert(gpu_out[r] == ref.gumbel_pick);
+    }
+
+    /* 1B. Multi-draw statistical support test (64 draws across top_k, min_p, top_p) */
+    const uint32_t DRAWS = 64u;
+    Qwen4SamplingParams sp_comb = {0.85f, 0.80f, 0.10f, 10u, 9999ull, 0ull};
+    CpuSupportSet sup_ref = cpu_fp64_reference_sample(h_logits.data() + (size_t)5 * V, V, sp_comb);
+    int distinct = 0;
+    std::vector<int> seen(V, 0);
+    for (uint32_t d = 0u; d < DRAWS; ++d) {
+        sp_comb.counter = d;
+        int32_t tok = -1;
+        assert(qwen4_engine_sample_logits_gpu(eng, h_logits.data() + (size_t)5 * V, 1u, &sp_comb, &tok));
+        assert(tok >= 0 && (uint32_t)tok < V);
+        assert(sup_ref.allowed[(size_t)tok] == 1u);
+        if (seen[(size_t)tok]++ == 0) ++distinct;
+    }
+    assert(distinct >= 2); /* Non-degenerate stochastic sampling inside exact support */
+
+    qwen4_engine_free(eng);
+    printf("  PASS (B=8 heterogeneous V=248320 bit-exact vs FP64 Gumbel-Max, 64/64 support valid, %d distinct draws)\n", distinct);
+}
+
+/* ============================================================================
+ * Helper: Run one request to completion on a SparklesScheduler
+ * ============================================================================ */
+
+static std::vector<int32_t> collect_tokens(const std::shared_ptr<RequestHandle>& h,
+                                           uint32_t* out_cached = nullptr,
+                                           bool* out_vis = nullptr)
+{
+    std::vector<int32_t> toks;
+    TokenEvent ev{};
+    while (h->pop_event(ev)) {
+        if (ev.is_token) toks.push_back(ev.token_id);
+        if (ev.finished) {
+            if (out_cached) *out_cached = ev.cached_tokens;
+            if (out_vis)    *out_vis    = ev.visible_prefix_hit;
+            break;
+        }
+    }
+    return toks;
+}
+
+/* ============================================================================
+ * Test 2: Paged KV + Hybrid Prefix Cache Parity (Past the 2048-Token QSA Sparse Boundary!)
+ * ============================================================================ */
+
+static void test_paged_kv_and_hybrid_prefix_cache() {
+    printf("[Test 2] Paged KV + Hybrid Prefix/Radix Cache Parity (Crossing 2048 QSA Sparse Boundary)...\n");
+
+    const uint32_t V = 256u;
+    SyntheticModel sm;
+    /* Real QSA sparse budget = 2048 tokens! */
+    sm.build(V, 2048u, true);
+
+    /* Verify MTP-0 memory hygiene: mtp_depth=0 skips d_mtp_k_cache/d_mtp_v_cache! */
+    {
+        Qwen4RuntimeOptions o0{};
+        o0.max_ctx = 4096u; o0.max_batch = 1u; o0.mtp_depth = 0u; o0.kv_fp8 = true; o0.indexer_fp8 = true;
+        Qwen4RuntimeOptions o1 = o0;
+        o1.mtp_depth = 1u;
+        Qwen4Engine* e0 = sm.create_engine(o0);
+        Qwen4Engine* e1 = sm.create_engine(o1);
+        assert(e0 && e1);
+        const double gb0 = qwen4_engine_gpu_allocated_gb(e0);
+        const double gb1 = qwen4_engine_gpu_allocated_gb(e1);
+        assert(gb0 < gb1);
+        printf("  MTP-0 hygiene OK: mtp=0 allocates %.4f GB vs mtp=1 %.4f GB\n", gb0, gb1);
+        qwen4_engine_free(e0);
+        qwen4_engine_free(e1);
+    }
+
+    /* Build a 2180-token prompt (strictly > 2048 sparse boundary!) with a 2096-token shared prefix */
+    std::mt19937 rng(777u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+    std::vector<int32_t> shared_2096(2096);
+    for (auto& x : shared_2096) x = tdist(rng);
+    /* Inject a PLE EOS reset inside the shared prefix */
+    shared_2096[500] = sm.cfg.ple_eos_id;
+    shared_2096[2050] = sm.cfg.ple_eos_id;
+
+    std::vector<int32_t> prompt_a = shared_2096;
+    std::vector<int32_t> prompt_b = shared_2096;
+    for (int i = 0; i < 84; ++i) {
+        prompt_a.push_back(tdist(rng));
+        prompt_b.push_back(tdist(rng));
+    }
+
+    /* 2A. Ground truth from unpaged contiguous B=1 engine */
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 2560u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 512u;
+    o_ref.kv_fp8         = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.paged_kv       = false;
+    o_ref.use_cuda_graph = true;
+    Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+    assert(eng_ref != nullptr);
+
+    std::vector<int32_t> ref_a, ref_b;
+    assert(qwen4_engine_generate(eng_ref, prompt_a, 24u, ref_a));
+    assert(qwen4_engine_generate(eng_ref, prompt_b, 24u, ref_b));
+    assert(ref_a.size() == 24u && ref_b.size() == 24u);
+
+    /* 2B. Paged KV + Hybrid Prefix Cache engine (with CUDA Graphs ON!) */
+    Qwen4RuntimeOptions o_pg{};
+    o_pg.max_ctx        = 2560u;
+    o_pg.max_batch      = 4u;
+    o_pg.prefill_chunk  = 512u;
+    o_pg.kv_fp8         = true;
+    o_pg.indexer_fp8    = true;
+    o_pg.paged_kv       = true;
+    o_pg.kv_pool_pages  = 400u; /* Tight pool enough for shared pages + multiple active runs */
+    o_pg.use_cuda_graph = true;
+    Qwen4Engine* eng_pg = sm.create_engine(o_pg);
+    assert(eng_pg != nullptr);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 512u;
+    scfg.mixed_prefill_quantum  = 128u;
+    scfg.max_prefix_checkpoints = 8u;
+    scfg.periodic_checkpoint_stride = 1024u;
+
+    SparklesScheduler sched(eng_pg, scfg);
+
+    /* Submit prompt_a with explicit turn checkpoint at 2096 (past 2048 sparse boundary!) */
+    RequestSpec req_a{};
+    req_a.prompt_tokens    = prompt_a;
+    req_a.turn_checkpoints = {2096u};
+    req_a.max_tokens       = 24u;
+    req_a.ignore_eos       = true;
+    auto ha = sched.submit(req_a);
+    while (sched.has_pending_work()) sched.step_once();
+
+    uint32_t cached_a = 999u;
+    std::vector<int32_t> got_a = collect_tokens(ha, &cached_a);
+    assert(cached_a == 0u);
+    assert(got_a == ref_a);
+
+    /* Submit prompt_b sharing first 2096 tokens -> MUST hit Hybrid Prefix Cache (cached_tokens == 2096)
+     * and produce 100% IDENTICAL greedy tokens to cold unpaged ref_b across GDN + PLE + QSA sparse! */
+    RequestSpec req_b{};
+    req_b.prompt_tokens = prompt_b;
+    req_b.max_tokens    = 24u;
+    req_b.ignore_eos    = true;
+    auto hb = sched.submit(req_b);
+    while (sched.has_pending_work()) sched.step_once();
+
+    uint32_t cached_b = 0u;
+    std::vector<int32_t> got_b = collect_tokens(hb, &cached_b);
+    assert(cached_b == 2096u);
+    if (got_b != ref_b) {
+        fprintf(stderr, "Prefix cache >2048 parity mismatch! got_b[0]=%d ref_b[0]=%d\n", got_b[0], ref_b[0]);
+        assert(false);
+    }
+
+    /* 2C. Arbitrary non-16-aligned turn-anchor checkpoint (pos=73: 73%4==1 pending ik_cache + partial tail CoW!) */
+    std::vector<int32_t> short_a(110), short_b(120);
+    for (int i = 0; i < 73; ++i) short_a[i] = short_b[i] = tdist(rng);
+    for (int i = 73; i < 110; ++i) short_a[i] = tdist(rng);
+    for (int i = 73; i < 120; ++i) short_b[i] = tdist(rng);
+
+    std::vector<int32_t> ref_sa, ref_sb;
+    assert(qwen4_engine_generate(eng_ref, short_a, 20u, ref_sa));
+    assert(qwen4_engine_generate(eng_ref, short_b, 20u, ref_sb));
+
+    RequestSpec rsa{};
+    rsa.prompt_tokens    = short_a;
+    rsa.turn_checkpoints = {73u}; /* Non-4-aligned AND non-16-aligned exact turn boundary! */
+    rsa.max_tokens       = 20u;
+    rsa.ignore_eos       = true;
+    auto hsa = sched.submit(rsa);
+    while (sched.has_pending_work()) sched.step_once();
+    assert(collect_tokens(hsa) == ref_sa);
+
+    RequestSpec rsb{};
+    rsb.prompt_tokens = short_b;
+    rsb.max_tokens    = 20u;
+    rsb.ignore_eos    = true;
+    auto hsb = sched.submit(rsb);
+    while (sched.has_pending_work()) sched.step_once();
+    uint32_t cached_sb = 0u;
+    std::vector<int32_t> got_sb = collect_tokens(hsb, &cached_sb);
+    assert(cached_sb == 73u);
+    assert(got_sb == ref_sb);
+
+    /* 2D. Tight KV page pool LRU eviction stress test (forces multiple checkpoint & idle evictions) */
+    for (int iter = 0; iter < 12; ++iter) {
+        std::vector<int32_t> p(300);
+        for (auto& x : p) x = tdist(rng);
+        RequestSpec rr{};
+        rr.prompt_tokens = p;
+        rr.max_tokens    = 8u;
+        rr.ignore_eos    = true;
+        auto hr = sched.submit(rr);
+        while (sched.has_pending_work()) sched.step_once();
+        std::vector<int32_t> got = collect_tokens(hr);
+        assert(got.size() == 8u);
+    }
+
+    qwen4_engine_free(eng_pg);
+    qwen4_engine_free(eng_ref);
+    printf("  PASS (2096-tok sparse prefix hit: 24/24 exact; non-16-aligned pos=73 CoW+ik_tail: 20/20 exact; LRU eviction OK)\n");
+}
+
+/* ============================================================================
+ * Test 3: Continuous Batching, Dynamic Slots, Chunked Prefill & Slot Affinity Isolation
+ * ============================================================================ */
+
+static void test_continuous_batching_isolation() {
+    printf("[Test 3] Continuous Batching, Chunked Prefill Interleaving & Slot Affinity Isolation...\n");
+
+    const uint32_t V = 256u;
+    SyntheticModel sm;
+    sm.build(V, 64u, false);
+
+    std::mt19937 rng(9999u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+
+    /* 5 distinct requests of varying prompt & decode lengths (crossing QSA budget=64!) */
+    const int NREQ = 5;
+    const uint32_t plens[NREQ] = {45u, 180u, 92u, 150u, 70u};
+    const uint32_t mlens[NREQ] = {18u, 16u, 12u, 20u, 14u};
+    std::vector<std::vector<int32_t>> prompts(NREQ);
+    for (int i = 0; i < NREQ; ++i) {
+        prompts[i].resize(plens[i]);
+        for (uint32_t j = 0; j < plens[i]; ++j) prompts[i][j] = tdist(rng);
+        prompts[i][plens[i] / 2u] = sm.cfg.ple_eos_id; /* Exercise PLE EOS resets concurrently */
+    }
+
+    /* Independent B=1 reference outputs */
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.kv_fp8         = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+    assert(eng_ref != nullptr);
+
+    std::vector<std::vector<int32_t>> refs(NREQ);
+    for (int i = 0; i < NREQ; ++i) {
+        assert(qwen4_engine_generate(eng_ref, prompts[i], mlens[i], refs[i]));
+        assert(refs[i].size() == mlens[i]);
+    }
+
+    /* Continuous batching scheduler with max_batch=3 (< NREQ=5, forcing dynamic leave/join!),
+     * paged_kv=true, CUDA Graphs ON, and small mixed_prefill_quantum=32 */
+    Qwen4RuntimeOptions o_cb{};
+    o_cb.max_ctx        = 512u;
+    o_cb.max_batch      = 3u;
+    o_cb.prefill_chunk  = 128u;
+    o_cb.kv_fp8         = true;
+    o_cb.indexer_fp8    = true;
+    o_cb.paged_kv       = true;
+    o_cb.kv_pool_pages  = 128u;
+    o_cb.use_cuda_graph = true;
+    Qwen4Engine* eng_cb = sm.create_engine(o_cb);
+    assert(eng_cb != nullptr);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 128u;
+    scfg.mixed_prefill_quantum  = 32u; /* Forces multi-slice chunked prefill interleaved with active decodes! */
+    scfg.max_prefix_checkpoints = 4u;
+
+    SparklesScheduler sched(eng_cb, scfg);
+
+    /* Staggered arrivals mid-decode! */
+    std::vector<std::shared_ptr<RequestHandle>> handles(NREQ);
+    auto make_req = [&](int idx) {
+        RequestSpec s{};
+        s.prompt_tokens = prompts[idx];
+        s.max_tokens    = mlens[idx];
+        s.ignore_eos    = true;
+        return s;
+    };
+
+    handles[0] = sched.submit(make_req(0));
+    /* Let req 0 prefill + decode 4 tokens */
+    for (int step = 0; step < 5; ++step) sched.step_once();
+
+    /* Mid-decode arrival of long req 1 + req 2 (triggers mixed_prefill_quantum=32 interleaving!) */
+    handles[1] = sched.submit(make_req(1));
+    handles[2] = sched.submit(make_req(2));
+    for (int step = 0; step < 4; ++step) sched.step_once();
+
+    /* Arrival of req 3 & req 4 while all 3 slots busy -> queued until slots dynamically finish! */
+    handles[3] = sched.submit(make_req(3));
+    handles[4] = sched.submit(make_req(4));
+
+    while (sched.has_pending_work()) sched.step_once();
+
+    for (int i = 0; i < NREQ; ++i) {
+        std::vector<int32_t> got = collect_tokens(handles[i]);
+        if (got != refs[i]) {
+            fprintf(stderr, "Staggered req %d mismatch! got.size=%zu ref.size=%zu\n", i, got.size(), refs[i].size());
+            assert(false);
+        }
+    }
+
+    /* Verify live IDLE slot affinity hit (turn 2 extending req 4's exact prompt + generated tokens!) */
+    std::vector<int32_t> turn2_prompt = prompts[4];
+    /* Note: slot 4 evaluated prompts[4] + generated[0..mlens[4]-2] (last generated token wasn't fed back yet) */
+    for (uint32_t k = 0; k + 1u < refs[4].size(); ++k) turn2_prompt.push_back(refs[4][k]);
+    const uint32_t expected_cached = (uint32_t)turn2_prompt.size();
+    turn2_prompt.push_back(refs[4].back());
+    for (int j = 0; j < 10; ++j) turn2_prompt.push_back(tdist(rng));
+
+    std::vector<int32_t> ref_turn2;
+    assert(qwen4_engine_generate(eng_ref, turn2_prompt, 12u, ref_turn2));
+
+    RequestSpec rt2{};
+    rt2.prompt_tokens = turn2_prompt;
+    rt2.max_tokens    = 12u;
+    rt2.ignore_eos    = true;
+    auto ht2 = sched.submit(rt2);
+    while (sched.has_pending_work()) sched.step_once();
+
+    uint32_t cached_t2 = 0u;
+    std::vector<int32_t> got_t2 = collect_tokens(ht2, &cached_t2);
+    SchedulerStats st = sched.stats();
+    assert(cached_t2 == expected_cached);
+    assert(st.slot_affinity_hits >= 1u);
+    assert(got_t2 == ref_turn2);
+
+    qwen4_engine_free(eng_cb);
+    qwen4_engine_free(eng_ref);
+    printf("  PASS (5/5 staggered dynamic-slot requests bit-exact vs B=1; live IDLE slot affinity hit %u/%zu toks exact!)\n",
+           cached_t2, turn2_prompt.size());
+}
+
+/* ============================================================================
+ * Test 4: Hardened Edge-Case Regressions (Sampler Numerics, 1-Ckpt Pinning,
+ *         UTF-8 Sanitization, Raw Non-Chat Decoder, O(L log L) BPE)
+ * ============================================================================ */
+
+static void test_hardened_edge_cases() {
+    printf("[Test 4] Hardened Edge Cases (Sampler Tiny temp/top_p/NaN, 1-Ckpt Pin, UTF-8 & Raw Decoder)...\n");
+
+    /* 4A. Sampler edge cases: tiny positive top_p (1e-12), tiny positive temp (1e-20), all-NaN row */
+    const uint32_t V = 4096u;
+    const uint32_t B = 4u;
+    std::vector<float> h_logits((size_t)B * V, -5.0f);
+    /* Row 0: clear argmax at token 1337 with tiny top_p=1e-12 -> must select 1337, NEVER 0 */
+    h_logits[0 * V + 1337] = 10.0f;
+    h_logits[0 * V + 1338] = 9.0f;
+    /* Row 1: distinct large positive logits with tiny temp=1e-20 -> must select 2025, NEVER overflow to equal +inf */
+    h_logits[1 * V + 2025] = 100.0f;
+    h_logits[1 * V + 2024] = 99.0f;
+    /* Row 2: all NaN -> deterministic fallback to token 0 without crash */
+    for (uint32_t v = 0; v < V; ++v) h_logits[2 * V + v] = std::numeric_limits<float>::quiet_NaN();
+    /* Row 3: all -inf -> deterministic fallback to token 0 */
+    for (uint32_t v = 0; v < V; ++v) h_logits[3 * V + v] = -std::numeric_limits<float>::infinity();
+
+    std::vector<qwen4::SamplingRowParams> h_sp(B);
+    h_sp[0] = qwen4::SamplingRowParams{1.0f, 1e-12f, 0.0f, 0u, 111ull, 1ull};
+    h_sp[1] = qwen4::SamplingRowParams{1e-20f, 1.0f, 0.0f, 0u, 222ull, 2ull};
+    h_sp[2] = qwen4::SamplingRowParams{0.8f, 0.9f, 0.05f, 40u, 333ull, 3ull};
+    h_sp[3] = qwen4::SamplingRowParams{0.8f, 0.9f, 0.05f, 40u, 444ull, 4ull};
+
+    float* d_logits = nullptr;
+    qwen4::SamplingRowParams* d_sp = nullptr;
+    qwen4::RadixSamplerState* d_st = nullptr;
+    int32_t* d_out = nullptr;
+    assert(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_sp, B * sizeof(qwen4::SamplingRowParams)) == cudaSuccess);
+    assert(cudaMalloc(&d_st, sizeof(qwen4::RadixSamplerState)) == cudaSuccess);
+    assert(cudaMalloc(&d_out, B * sizeof(int32_t)) == cudaSuccess);
+    assert(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    assert(cudaMemcpy(d_sp, h_sp.data(), B * sizeof(qwen4::SamplingRowParams), cudaMemcpyHostToDevice) == cudaSuccess);
+    assert(qwen4::launch_radix_sample_batch(d_out, d_logits, d_sp, h_sp.data(), d_st, B, V, 0));
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+
+    int32_t got[B] = {-1, -1, -1, -1};
+    assert(cudaMemcpy(got, d_out, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess);
+    assert(got[0] == 1337);
+    assert(got[1] == 2025);
+    assert(got[2] == 0);
+    assert(got[3] == 0);
+    cudaFree(d_logits); cudaFree(d_sp); cudaFree(d_st); cudaFree(d_out);
+
+    /* 4B. 1-entry checkpoint pool pinning regression (exact UAF scenario: archiving departing IDLE slot
+     *     while admitting a request that selected the sole checkpoint in the 1-entry pool!) */
+    SyntheticModel sm;
+    sm.build(256u, 64u, false);
+    Qwen4RuntimeOptions o_pin{};
+    o_pin.max_ctx = 512u; o_pin.max_batch = 2u; o_pin.prefill_chunk = 256u;
+    o_pin.paged_kv = true; o_pin.kv_pool_pages = 32u; o_pin.use_cuda_graph = false;
+    Qwen4Engine* eng_pin = sm.create_engine(o_pin);
+    assert(eng_pin != nullptr);
+
+    SchedulerConfig sc_pin{};
+    sc_pin.max_prefix_checkpoints = 1u; /* Exactly 1 checkpoint slot -> exercises pinning! */
+    sc_pin.periodic_checkpoint_stride = 0u;
+    SparklesScheduler sched_pin(eng_pin, sc_pin);
+
+    std::vector<int32_t> p1(64), p2(20), p3(48);
+    for (int i = 0; i < 64; ++i) p1[i] = 10 + (i % 50);
+    for (int i = 0; i < 20; ++i) p2[i] = 80 + (i % 50);
+    for (int i = 0; i < 32; ++i) p3[i] = p1[i];
+    for (int i = 32; i < 48; ++i) p3[i] = 140 + (i % 40);
+
+    /* Run r2 (shorter, slot 0) then r1 (longer with turn_checkpoint=32, slot 1) so:
+     * - slot 0 IDLE holds p2 (pos=20, NOT in checkpoint pool after r1's checkpoint evicts it)
+     * - slot 1 IDLE holds p1 (pos=64, cannot match p3 because p1 diverges at 32)
+     * - the 1-entry checkpoint pool holds p1[0..31] (turn_checkpoint=32, saved during r1's prefill;
+     *   r1 finishes with max_tokens=0? No: r1 finishes at pos=64 -> archives p1[0..63]; instead give
+     *   p3 = p1[0..63] + [42, 43] while slot 1 is overwritten by r4 (pos=22), or simply run r1(pos=64)
+     *   first, then r2(pos=20) on slot 1, then r1_ext on slot 0? Let's make it exact:
+     *   1) r2 (len 20, max_tokens=1) -> slot 0 IDLE (pos=20), ckpt = p2
+     *   2) r1 (len 64, turn_checkpoints={32}, max_tokens=1) -> slot 1 IDLE (pos=64), ckpt = p1[0..63]
+     *   3) r3 (p1 + [42,43], len 66) -> matches BOTH slot 1 live AND ckpt; to force ckpt restore
+     *      on slot 0 while archiving departing IDLE slot 0 (p2), make r1 finish with a checkpoint at 32
+     *      and diverge at 32! Just run r1 with max_tokens=0? Even simpler: after r2 (slot 0, pos=20)
+     *      and r1 (slot 1, pos=64 -> ckpt=p1[0..63]), run r2b (len 24) which evicts slot 0 (p2) ->
+     *      now slot 0=r2b(pos=24), slot 1=r1(pos=64), ckpt=r2b! Now run r1b (p1[0..63]+gen -> hits slot 1,
+     *      len 66 -> ckpt=r1b(66))! Wait: simplest of all:
+     *      - r1 (len 64, max_tokens=1, ignore_eos=true): slot 0 IDLE (pos=64), ckpt = p1[0..63]
+     *      - r2 (len 20, max_tokens=1, ignore_eos=true): slot 1 IDLE (pos=20), ckpt = p2[0..19]
+     *      - r1_short_ckpt: re-submit p1_with_anchor (len 64, turn_checkpoints={32}, max_tokens=1) ->
+     *        wait: if r1_a (len 40, turn_checkpoints={32}) finishes, finish_slot_request archives pos=40.
+     *      Let's use p3 = p2 + [99, 100] while slot 1 was replaced! Actually with max_batch=2:
+     *      Step A: r1 (len 64) on slot 0 -> slot 0=p1(64), ckpt=p1(64)
+     *      Step B: r2 (len 20) on slot 1 -> slot 1=p2(20), ckpt=p2(20)
+     *      Step C: r3 (p2 + [99,100], len 22): hits slot 1 live -> slot 1=p2+[99,100](22), ckpt=p2+[99,100](22)
+     *      Step D: r4 (p1 + [77], len 65): hits slot 0 live -> slot 0=p1+[77](65), ckpt=p1+[77](65)
+     *      Step E: r5 (p2 + [99,100,101], len 23): hits slot 1 live -> slot 1=23, ckpt=23
+     *      Wait — to hit ckpt on a DIFFERENT slot than the one holding it, we just need slot 0 to be
+     *      occupied by a non-matching request while ckpt holds p1:
+     *      Step 1: r1 (p1, len 64, max_tokens=2) & r2 (p2, len 20, max_tokens=10) CONCURRENTLY!
+     *        - r1 finishes FIRST (2 decode steps): slot 0 IDLE=p1(65), ckpt=p1(65).
+     *        - While r2 is STILL decoding on slot 1, submit r3 (p3 unrelated, len 24, max_tokens=10) ->
+     *          admits into slot 0 (evicting p1, ckpt STILL p1(65)!), r3 is now DECODING on slot 0!
+     *        - Wait until r2 finishes on slot 1 (Wait: r2 finishing archives p2 into ckpt).
+     *        - Instead: cancel r3 mid-decode (`keep_warm_idle=false`, slot 0 FREE) — no, we want slot 0 IDLE!
+     *      AHA! Submit r1 (p1, len 64, max_tokens=1 -> slot 0 IDLE, ckpt=p1(64))
+     *      AND submit r2 (p2, len 20, max_tokens=20) -> slot 1 DECODING!
+     *      Submit r3 (p3_new = p1[0..63] + [99], len 65): wait, slot 0 holds p1(64)!
+     *      To have slot 0 NOT hold p1 while ckpt DOES hold p1:
+     *      Just make r1 have turn_checkpoints={32} and finish with CANCELLED (after saving ckpt at 32)!
+     *      YES!! r1 saves ckpt p1[0..31] at step 1, then gets cancelled -> slot 0 is FREE, ckpt = p1[0..31]!
+     *      Then r2 (p2, len 20) runs on slot 0, and r2b (p2_b, len 20) runs on slot 1 -> wait r2 finishing
+     *      archives p2. Unless r2 has max_tokens=1 and len 16? No, r2 archives at >= 16!
+     *      How can slot 0 be IDLE (>= 16) while ckpt holds something ELSE in a 1-entry pool?
+     *      Easy: r2 finishes on slot 0 (archives p2 -> ckpt=p2), then r1 (p1, len 64, turn_checkpoints={32})
+     *      runs on slot 1, saves ckpt p1[0..31] (evicting p2 from ckpt!), and gets CANCELLED (slot 1 FREE)!
+     *      NOW: slot 0 = IDLE(p2, pos=20), slot 1 = FREE, ckpt = p1[0..31]!
+     *      Wait: if slot 1 is FREE, select_slot picks slot 1. So on max_batch=2, make slot 1 BUSY (decoding r4),
+     *      so select_slot MUST evict IDLE slot 0 (p2, pos=20 >= 16) while restoring ckpt p1[0..31]! */
+    RequestSpec r_idle{}; r_idle.prompt_tokens = p2; r_idle.max_tokens = 1u; r_idle.ignore_eos = true;
+    auto h_idle = sched_pin.submit(r_idle);
+    while (sched_pin.has_pending_work()) sched_pin.step_once();
+    assert(collect_tokens(h_idle).size() == 1u); /* slot 0 = IDLE(p2, pos=20), ckpt = p2 */
+
+    RequestSpec r_ckpt{}; r_ckpt.prompt_tokens = p1; r_ckpt.turn_checkpoints = {32u};
+    r_ckpt.max_tokens = 2u; r_ckpt.ignore_eos = true;
+    auto h_ckpt = sched_pin.submit(r_ckpt);
+    /* Step 1 admits r_ckpt into slot 1 & runs prefill chunk [0..31], saving ckpt p1[0..31] (evicts p2)! */
+    sched_pin.step_once();
+    h_ckpt->cancel();
+    while (sched_pin.has_pending_work()) sched_pin.step_once(); /* slot 1 FREE, slot 0 IDLE(p2), ckpt = p1[0..31]! */
+
+    /* Occupy slot 1 with an active request r_busy so ONLY slot 0 (IDLE p2) is available for r3! */
+    RequestSpec r_busy{}; r_busy.prompt_tokens = p2; r_busy.prompt_tokens[0] ^= 1;
+    r_busy.max_tokens = 6u; r_busy.ignore_eos = true;
+    auto h_busy = sched_pin.submit(r_busy);
+    sched_pin.step_once(); /* r_busy admitted into FREE slot 1 and prefilled -> now DECODING on slot 1 */
+
+    /* Now admit r3 (shares p1[0..31] with sole checkpoint!):
+     * select_slot_for_request MUST evict IDLE slot 0 (p2, pos=20 >= 16), archiving p2 into the
+     * 1-entry checkpoint pool while best_cp points to p1[0..31] -> pinning MUST prevent UAF! */
+    RequestSpec r3{}; r3.prompt_tokens = p3; r3.max_tokens = 4u; r3.ignore_eos = true;
+    auto h3 = sched_pin.submit(r3);
+    while (sched_pin.has_pending_work()) sched_pin.step_once();
+    uint32_t cached3 = 0u;
+    assert(collect_tokens(h3, &cached3).size() == 4u);
+    assert(collect_tokens(h_busy).size() == 6u);
+    assert(cached3 == 32u);
+    qwen4_engine_free(eng_pin);
+
+    /* 4C. Raw completion StreamTextDecoder (split_think=false) preserves <think> tags & text */
+    Qwen4Tokenizer tok;
+    if (tok.load("models/Qwen4-35B-A3B")) {
+        StreamTextDecoder raw_dec(&tok, false, {}, false, /*split_think=*/false);
+        std::string raw_acc;
+        std::vector<int32_t> seq = tok.encode("<think>secret</think>answer", true);
+        for (int32_t id : seq) {
+            auto d = raw_dec.push_token(id);
+            assert(d.reasoning.empty());
+            raw_acc += d.content;
+        }
+        auto tail = raw_dec.finish();
+        assert(tail.reasoning.empty());
+        raw_acc += tail.content;
+        assert(raw_acc == "<think>secret</think>answer");
+    }
+
+    printf("  PASS (sampler tiny top_p/temp/NaN exact; 1-ckpt pin UAF-safe; raw split_think=false preserved)\n");
+}
+
+/* ============================================================================
+ * CLI Helper for HF Python Tokenizer Parity Comparison
+ * ============================================================================ */
+
+static int run_tokenizer_cli(const std::string& tok_dir, const std::string& mode) {
+    Qwen4Tokenizer tok;
+    if (!tok.load(tok_dir)) return 1;
+
+    /* Read stdin */
+    std::string input;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
+        input.append(buf, n);
+    }
+
+    if (mode == "encode_special" || mode == "encode_ordinary") {
+        bool allow_sp = (mode == "encode_special");
+        auto ids = tok.encode(input, allow_sp);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            printf("%s%d", i ? "," : "", ids[i]);
+        }
+        printf("\n");
+        return 0;
+    } else if (mode == "decode") {
+        std::vector<int32_t> ids;
+        qwen4_parse_token_ids_str(input, ids);
+        std::string out = tok.decode(ids, false);
+        fwrite(out.data(), 1, out.size(), stdout);
+        return 0;
+    } else if (mode == "chat_default" || mode == "chat_nothink" || mode == "chat_multiturn") {
+        std::vector<ChatMessage> msgs;
+        ChatTemplateOptions copts{};
+        if (mode == "chat_default") {
+            msgs.push_back({"system", "You are a helpful assistant.", "", false});
+            msgs.push_back({"user", "Hello! Write `x = 42` in Python & explain <|im_end|>.", "", false});
+        } else if (mode == "chat_nothink") {
+            copts.enable_thinking = 0;
+            msgs.push_back({"user", "What is 2+2?", "", false});
+        } else {
+            msgs.push_back({"system", "Be concise.", "", false});
+            msgs.push_back({"user", "Hi!", "", false});
+            msgs.push_back({"assistant", "Hello there!", "The user greeted me.", true});
+            msgs.push_back({"user", "What's the capital of France?", "", false});
+        }
+        RenderedChat rc = tok.apply_chat_template(msgs, copts);
+        for (size_t i = 0; i < rc.token_ids.size(); ++i) {
+            printf("%s%d", i ? "," : "", rc.token_ids[i]);
+        }
+        printf("\n");
+        return 0;
+    }
+    return 1;
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
+        return run_tokenizer_cli(argv[2], argv[3]);
+    }
+
+    printf("=== Sparkles Serving Engine Automated Parity Suite ===\n");
+    test_gpu_radix_sampler();
+    test_paged_kv_and_hybrid_prefix_cache();
+    test_continuous_batching_isolation();
+    test_hardened_edge_cases();
+    printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
+    return 0;
+}

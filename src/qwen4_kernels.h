@@ -35,6 +35,39 @@ static constexpr uint32_t MAX_BATCH_SESSIONS = 32u;
 struct BatchDecodeControl {
     int32_t  token_ids[MAX_BATCH_SESSIONS];
     uint32_t pos[MAX_BATCH_SESSIONS];
+    uint32_t slot_ids[MAX_BATCH_SESSIONS];
+};
+
+static constexpr uint32_t KV_PAGE_TOKENS = 16u;
+static constexpr uint32_t KV_PAGE_SHIFT  = 4u;
+static constexpr uint32_t KV_PAGE_MASK   = 15u;
+
+struct SamplingRowParams {
+    float    temperature; /* <= 0 => greedy argmax */
+    float    top_p;       /* (0, 1], >= 1.0 disables */
+    float    min_p;       /* [0, 1), <= 0.0 disables */
+    uint32_t top_k;       /* 0 disables, 1 => greedy */
+    uint64_t seed;
+    uint64_t counter;
+};
+
+struct RadixSamplerState {
+    uint32_t           hist[MAX_BATCH_SESSIONS][256];
+    unsigned long long mass[MAX_BATCH_SESSIONS][256];
+    float              part_m[MAX_BATCH_SESSIONS][64];
+    float              part_s[MAX_BATCH_SESSIONS][64];
+    float              part_bv[MAX_BATCH_SESSIONS][64];
+    int32_t            part_bi[MAX_BATCH_SESSIONS][64];
+    uint32_t           prefix[MAX_BATCH_SESSIONS];
+    int32_t            remaining[MAX_BATCH_SESSIONS];
+    unsigned long long above[MAX_BATCH_SESSIONS];
+    uint32_t           kth[MAX_BATCH_SESSIONS];
+    uint32_t           thr_z[MAX_BATCH_SESSIONS];
+    float              xmax[MAX_BATCH_SESSIONS];
+    int32_t            argmax[MAX_BATCH_SESSIONS];
+    int32_t            has_finite[MAX_BATCH_SESSIONS];
+    float              sum[MAX_BATCH_SESSIONS];
+    int32_t            nocut[MAX_BATCH_SESSIONS];
 };
 
 struct MtpCycleInput {
@@ -275,7 +308,7 @@ void launch_ple_hash_gather_batch_decode(
 void launch_ple_conv_batch_decode(
     float* R_buf, const float* ple_gated, const float* ple_normed, float* ple_hist,
     const float* conv1d_w, uint32_t B, uint32_t hc_dim, uint32_t conv_k, uint32_t dilation,
-    uint64_t hist_stride, cudaStream_t stream);
+    uint64_t hist_stride, cudaStream_t stream, const BatchDecodeControl* bctrl = nullptr);
 
 void launch_gdn_ab_proj_bf16(
     float* d_ga, float* d_gb, const __nv_bfloat16* w_a, const __nv_bfloat16* w_b,
@@ -302,7 +335,8 @@ void launch_gdn_conv_silu(
 
 void launch_gdn_conv_silu_batch_decode(
     float* qkv, float* lin_hist, const float* conv1d_w,
-    uint32_t B, uint32_t conv_dim, uint32_t conv_k, uint64_t hist_stride, cudaStream_t stream);
+    uint32_t B, uint32_t conv_dim, uint32_t conv_k, uint64_t hist_stride, cudaStream_t stream,
+    const BatchDecodeControl* bctrl = nullptr);
 
 void launch_gdn_prep(
     float* qkv, float* ga, float* gb,
@@ -329,7 +363,7 @@ bool launch_gdn_scan(
 bool launch_gdn_scan_batch_decode(
     float* d_lin_o, float* lin_state, const float* qkv, const float* ga, const float* gb,
     uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
-    uint64_t state_stride, cudaStream_t stream);
+    uint64_t state_stride, cudaStream_t stream, const BatchDecodeControl* bctrl = nullptr);
 
 void launch_gdn_out_norm_gate_quant_prefill(
     bool z_is_bf16, uint8_t* dst_fp8, float* dst_x_scale,
@@ -371,7 +405,8 @@ void launch_qsa_attn_prep(
     const float* q_norm, const float* k_norm, const float* idx_q_norm,
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
     uint32_t pos0, uint32_t T, const DecodeControl* ctrl, float eps, RopeArgs rp,
-    uint32_t ik_ring_mask, const uint32_t* d_valid_T, cudaStream_t stream);
+    uint32_t ik_ring_mask, const uint32_t* d_valid_T, cudaStream_t stream,
+    const int32_t* page_table = nullptr);
 
 void launch_qsa_attn_prep_prefill_f16(
     bool kv_fp8, bool qg_is_bf16,
@@ -382,20 +417,28 @@ void launch_qsa_attn_prep_prefill_f16(
     const float* q_norm, const float* k_norm, const float* idx_q_norm,
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
     uint32_t pos0, uint32_t T, float eps, RopeArgs rp, float q_scale,
-    uint32_t ik_ring_mask, cudaStream_t stream);
+    uint32_t ik_ring_mask, cudaStream_t stream, const int32_t* page_table = nullptr);
 
 void launch_qsa_block_key(
     bool idx_fp8, void* block_key, float* block_key_scale,
     const float* ik_cache, const float* idx_k_norm,
     uint32_t pos0, uint32_t T, const DecodeControl* ctrl,
     uint32_t ratio, uint32_t Di, float eps, RopeArgs rp,
-    uint32_t ik_ring_mask, const uint32_t* d_valid_T, cudaStream_t stream);
+    uint32_t ik_ring_mask, const uint32_t* d_valid_T, cudaStream_t stream,
+    const int32_t* page_table = nullptr);
+
+void launch_qsa_gather_paged_block_keys(
+    bool idx_fp8, void* dst_bk, float* dst_bks,
+    const void* src_bk, const float* src_bks,
+    const int32_t* page_table, uint32_t n_blocks, uint32_t ratio, uint32_t Di,
+    cudaStream_t stream);
 
 void launch_qsa_idx_score_ctrl(
     bool idx_fp8, float* d_idx_scores, const float* d_iqn,
     const void* block_key, const float* block_key_scale, const DecodeControl* ctrl,
     uint32_t score_blocks, uint32_t n_block_cap, uint32_t T,
-    uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks, cudaStream_t stream);
+    uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks, cudaStream_t stream,
+    const int32_t* page_table = nullptr);
 
 void launch_qsa_idx_relu_sum_fp8(
     bool out_bf16, float* d_idx_scores, const void* d_lt_raw,
@@ -414,7 +457,7 @@ void launch_qsa_idx_score_batch(
     const void* block_key, const float* block_key_scale,
     uint32_t n_block_cap, uint32_t max_blocks, uint32_t st_T,
     uint32_t Hi, uint32_t Di, uint32_t pos_base, uint32_t ratio, uint32_t k_blocks,
-    cudaStream_t stream);
+    cudaStream_t stream, const int32_t* page_table = nullptr);
 
 void launch_qsa_idx_select_expand(
     int32_t* d_sel_tokens, uint32_t* d_n_sel, uint32_t* d_is_sparse,
@@ -439,7 +482,7 @@ bool launch_qsa_attention_prefill_mq4(
     const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
     const int32_t* d_union_blk, const uint8_t* d_union_mask, const uint32_t* d_union_cnt,
     uint32_t H, uint32_t Hkv, uint32_t pos0, uint32_t T, uint32_t union_stride,
-    cudaStream_t stream);
+    cudaStream_t stream, const int32_t* page_table = nullptr);
 
 bool launch_qsa_attention_prefill_sparse_f16(
     bool kv_fp8, __half* d_attn_o_f16,
@@ -447,7 +490,7 @@ bool launch_qsa_attention_prefill_sparse_f16(
     const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
     const int32_t* d_sel_blocks, uint32_t k_blocks,
     uint32_t H, uint32_t Hkv, uint32_t pos0, uint32_t t_off, uint32_t T_sparse,
-    cudaStream_t stream);
+    cudaStream_t stream, const int32_t* page_table = nullptr);
 
 bool launch_qsa_attention(
     bool kv_fp8, float* d_attn_o, float* d_attn_part,
@@ -456,7 +499,7 @@ bool launch_qsa_attention(
     const int32_t* d_sel_tokens, const uint32_t* d_n_sel, const uint32_t* d_is_sparse,
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t pos0, uint32_t T,
     const DecodeControl* ctrl, uint32_t sel_stride, uint32_t splits, float scale,
-    cudaStream_t stream);
+    cudaStream_t stream, const int32_t* page_table = nullptr);
 
 void launch_qsa_attn_prep_batch_decode(
     bool kv_fp8, float* d_q, float* d_gate, void* k_cache, void* v_cache,
@@ -466,21 +509,23 @@ void launch_qsa_attn_prep_batch_decode(
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
     uint32_t B, const BatchDecodeControl* bctrl, float eps, RopeArgs rp,
     uint32_t ik_ring_mask, uint64_t kv_stride_b, uint64_t kv_scale_stride, uint64_t ik_stride,
-    cudaStream_t stream);
+    cudaStream_t stream, const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u);
 
 void launch_qsa_block_key_batch_decode(
     bool idx_fp8, void* block_key, float* block_key_scale,
     const float* ik_cache, const float* idx_k_norm,
     uint32_t B, const BatchDecodeControl* bctrl, uint32_t ratio, uint32_t Di,
     float eps, RopeArgs rp, uint32_t ik_ring_mask,
-    uint64_t bk_stride_b, uint64_t bk_scale_stride, uint64_t ik_stride, cudaStream_t stream);
+    uint64_t bk_stride_b, uint64_t bk_scale_stride, uint64_t ik_stride, cudaStream_t stream,
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u);
 
 void launch_qsa_idx_score_batch_decode(
     bool idx_fp8, float* d_idx_scores, const float* d_iqn,
     const void* block_key, const float* block_key_scale, const BatchDecodeControl* bctrl,
     uint32_t score_blocks, uint32_t B, uint32_t n_block_cap,
     uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks,
-    uint64_t bk_stride_b, uint64_t bk_scale_stride, cudaStream_t stream);
+    uint64_t bk_stride_b, uint64_t bk_scale_stride, cudaStream_t stream,
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u);
 
 void launch_qsa_idx_select_expand_batch_decode(
     int32_t* d_sel_tokens, uint32_t* d_n_sel, uint32_t* d_is_sparse,
@@ -494,7 +539,8 @@ bool launch_qsa_attention_batch_decode(
     const int32_t* d_sel_tokens, const uint32_t* d_n_sel, const uint32_t* d_is_sparse,
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t B, const BatchDecodeControl* bctrl,
     uint32_t sel_stride, uint32_t splits, float scale,
-    uint64_t kv_stride_b, uint64_t kv_scale_stride, cudaStream_t stream);
+    uint64_t kv_stride_b, uint64_t kv_scale_stride, cudaStream_t stream,
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u);
 
 /* ============================================================================
  * 5. kernels_prefill_hc.cu: HC, Prefill Quant/Epilogue, Embed, MTP, Utils
@@ -635,5 +681,18 @@ void launch_mtp_set_verify_ctrl(
 
 void launch_mtp_eval_accept(
     MtpCycleState* st, uint32_t* d_n_acc, uint32_t kd, cudaStream_t stream);
+
+/* ============================================================================
+ * 6. kernels_sampler.cu: Multi-CTA On-GPU Radix Top-K / Min-P / Top-P Sampler
+ * ============================================================================ */
+
+bool launch_radix_sample_batch(
+    int32_t* d_out_tokens,
+    const float* d_logits,
+    const SamplingRowParams* d_params,
+    const SamplingRowParams* h_params,
+    RadixSamplerState* d_state,
+    uint32_t B, uint32_t vocab_size,
+    cudaStream_t stream);
 
 } /* namespace qwen4 */

@@ -80,7 +80,9 @@ static void print_usage(const char* prog) {
         "  --max-tokens <N>         Maximum new tokens to generate (default: 64)\n"
         "  --greedy                 Greedy argmax decoding (default)\n"
         "  --temp <float>           Sampling temperature (0 = greedy)\n"
+        "  --top-k <int>            Top-k sampling cutoff (0 = disabled)\n"
         "  --top-p <float>          Top-p nucleus sampling threshold (default: 1.0)\n"
+        "  --min-p <float>          Min-p relative probability threshold (default: 0.0)\n"
         "  --seed <uint64>          RNG seed (default: 42)\n"
         "  --mtp <0..3>             MTP speculative draft depth (default: 0)\n"
         "  --draft-vocab <N>        Limit MTP draft lm_head to first N vocab rows (0=full)\n"
@@ -175,8 +177,12 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "--temp") == 0) {
             opts.temperature = strtof(need(a), nullptr);
             opts.greedy = (opts.temperature <= 0.0f);
+        } else if (strcmp(a, "--top-k") == 0) {
+            opts.top_k = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--top-p") == 0) {
             opts.top_p = strtof(need(a), nullptr);
+        } else if (strcmp(a, "--min-p") == 0) {
+            opts.min_p = strtof(need(a), nullptr);
         } else if (strcmp(a, "--seed") == 0) {
             opts.seed = strtoull(need(a), nullptr, 10);
         } else if (strcmp(a, "--mtp") == 0) {

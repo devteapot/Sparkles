@@ -241,12 +241,27 @@ struct Qwen4RuntimeOptions {
     bool     evict_pagecache  = false; /* Force POSIX_FADV_DONTNEED before/during/after load */
     bool     kv_fp8           = false;
     bool     indexer_fp8      = false;
+    bool     paged_kv         = false; /* Enable paged QSA KV + indexer block pool (16 tok/page) */
+    uint32_t kv_pool_pages    = 0;     /* Physical pages in pool when paged_kv == true (0 = auto) */
     bool     greedy           = true;
     float    temperature      = 0.0f;
     float    top_p            = 1.0f;
+    float    min_p            = 0.0f;
+    uint32_t top_k            = 0;     /* 0 = disabled, 1 = greedy */
     uint64_t seed             = 42;
     std::vector<uint32_t> debug_probe_positions;
 };
+
+struct Qwen4SamplingParams {
+    float    temperature = 0.0f; /* <= 0 => greedy argmax */
+    float    top_p       = 1.0f; /* (0, 1], >= 1.0 disables */
+    float    min_p       = 0.0f; /* [0, 1), <= 0.0 disables */
+    uint32_t top_k       = 0u;   /* 0 disables, 1 => greedy */
+    uint64_t seed        = 42ull;
+    uint64_t counter     = 0ull;
+};
+
+struct Qwen4HybridSnapshot;
 
 struct Qwen4BenchStats {
     double load_s             = 0.0;
@@ -367,3 +382,76 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
                                  uint32_t max_new_tokens,
                                  std::vector<std::vector<int32_t>>& outputs,
                                  Qwen4BenchStats* stats = nullptr);
+
+/* ============================================================================
+ * Serving Engine Primitives: Paged KV, Hybrid State Snapshots, Dynamic Slots,
+ * Chunked Prefill, On-GPU Radix Sampler, and Single-User Speculation
+ * ============================================================================ */
+
+bool     qwen4_engine_is_paged_kv(const Qwen4Engine* eng);
+uint32_t qwen4_engine_kv_pool_pages(const Qwen4Engine* eng);
+uint32_t qwen4_engine_max_pages_per_seq(const Qwen4Engine* eng);
+uint32_t qwen4_engine_max_batch(const Qwen4Engine* eng);
+uint32_t qwen4_engine_max_ctx(const Qwen4Engine* eng);
+bool     qwen4_engine_has_speculation(const Qwen4Engine* eng);
+bool     qwen4_engine_has_dflash2(const Qwen4Engine* eng);
+bool     qwen4_engine_has_suffix_spec(const Qwen4Engine* eng);
+bool     qwen4_engine_has_mtp(const Qwen4Engine* eng);
+
+bool qwen4_engine_set_session_pages(Qwen4Engine* eng,
+                                    uint32_t sess,
+                                    const int32_t* pages,
+                                    uint32_t num_pages);
+
+bool qwen4_engine_copy_kv_page(Qwen4Engine* eng,
+                               int32_t dst_page,
+                               int32_t src_page);
+
+/* GPU-resident snapshot of synchronized hybrid state:
+ * 30 GDN recurrent states + 30 GDN conv hists + PLE conv hist/prev + <=3 pending QSA ik_cache frames. */
+Qwen4HybridSnapshot* qwen4_engine_alloc_snapshot(Qwen4Engine* eng);
+void                 qwen4_engine_free_snapshot(Qwen4HybridSnapshot* snap);
+size_t               qwen4_engine_snapshot_bytes(const Qwen4Engine* eng);
+bool                 qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnapshot* snap);
+bool                 qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
+                                                   const Qwen4HybridSnapshot* snap, uint32_t restored_pos);
+
+/* Chunked prefill for one session slot (computes logits + samples ONLY when compute_next_token == true). */
+bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
+                                uint32_t sess,
+                                const int32_t* tokens,
+                                uint32_t T,
+                                bool compute_next_token,
+                                const Qwen4SamplingParams* sampling,
+                                int32_t* next_token_out,
+                                bool init_spec_slot0 = false);
+
+/* Dynamic-slot batched decode across arbitrary active slot_ids[0..B-1] (B in [1, max_batch]).
+ * Uses captured CUDA Graphs + Pruned LM Head (when all greedy) or Full LM Head + GPU Radix Sampler. */
+bool qwen4_engine_decode_slots(Qwen4Engine* eng,
+                               uint32_t B,
+                               const uint32_t* slot_ids,
+                               const int32_t* input_tokens,
+                               const Qwen4SamplingParams* sampling_params,
+                               int32_t* next_tokens_out);
+
+/* Single-user greedy speculative step on slot 0 (DFlash2 / SuffixIndex / MTP). */
+bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
+                                  int32_t cur_tok,
+                                  uint32_t max_emit,
+                                  bool allow_mtp,
+                                  bool allow_dflash2,
+                                  std::vector<int32_t>& emitted_out,
+                                  uint64_t* out_drafted = nullptr,
+                                  uint64_t* out_accepted = nullptr);
+
+void qwen4_engine_suffix_reset(Qwen4Engine* eng);
+void qwen4_engine_suffix_observe(Qwen4Engine* eng, int start_pos, const int32_t* tokens, uint32_t n);
+void qwen4_engine_sync_stream(Qwen4Engine* eng);
+
+/* Standalone GPU Radix Sampler test hook (copies h_logits[B, vocab] -> GPU, runs radix sampler, returns tokens). */
+bool qwen4_engine_sample_logits_gpu(Qwen4Engine* eng,
+                                    const float* h_logits,
+                                    uint32_t B,
+                                    const Qwen4SamplingParams* params,
+                                    int32_t* out_tokens);
