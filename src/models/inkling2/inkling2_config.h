@@ -111,6 +111,8 @@ bool                inkling2_engine_has_dspark(const Inkling2Engine* eng);
 Inkling2DSparkQuant inkling2_engine_dspark_quant(const Inkling2Engine* eng);
 const char*         inkling2_dspark_quant_name(Inkling2DSparkQuant q);
 bool                inkling2_engine_dspark_slot0_valid(const Inkling2Engine* eng);
+bool                inkling2_engine_dspark_slot_valid(const Inkling2Engine* eng, uint32_t sess);
+bool                inkling2_engine_warmup_serving_graphs(Inkling2Engine* eng, double* out_warmup_ms);
 
 /* Stream & session management */
 void     inkling2_engine_sync_stream(Inkling2Engine* eng);
@@ -129,6 +131,7 @@ bool                   inkling2_engine_save_snapshot(Inkling2Engine* eng, uint32
 bool                   inkling2_engine_restore_snapshot(Inkling2Engine* eng, uint32_t sess,
                                                         const Inkling2StateSnapshot* snap,
                                                         uint32_t restored_pos);
+bool                   inkling2_snapshot_has_dspark(const Inkling2StateSnapshot* snap);
 
 /* Execution */
 bool inkling2_engine_prefill_chunk(Inkling2Engine* eng,
@@ -167,6 +170,21 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                                      const Inkling2SamplingParams* sampling,
                                      double* out_draft_ms = nullptr,
                                      double* out_verify_ms = nullptr);
+
+/* Transactional Lossless Multi-Slot Batched DSpark (BLOCK_SPEC, B = 1..max_batch).
+ * Splits B > 16 into <= 16-slot verify waves internally so c32 stays 100% on Batched DSpark. */
+bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
+                                     uint32_t B,
+                                     const uint32_t* slot_ids,
+                                     const int32_t* input_tokens,
+                                     const uint32_t* max_emit_per_slot,
+                                     bool allow_block_spec,
+                                     int32_t* out_tokens_stride8,
+                                     uint32_t* out_counts,
+                                     uint64_t* out_drafted,
+                                     uint64_t* out_accepted,
+                                     bool* out_ran_block_verify,
+                                     const Inkling2SamplingParams* sampling_params);
 
 /* Diagnostic / oracle verification: prefill tokens[0..T-1] on slot 0 and dump FP32 logits
  * [num_eval, 200058] at eval_positions[0..num_eval-1], optionally dumping 48-layer checkpoints. */

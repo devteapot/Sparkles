@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     float temperature = 0.0f;
     uint64_t rng_seed = 42ull;
     bool dump_layer_debug = false;
+    bool kv_fp8 = false;
     Inkling2DenseMode dense_mode = INK2_DENSE_BF16;
     bool use_dspark = false;
     Inkling2DSparkQuant dspark_quant = INK2_DSPARK_FP8;
@@ -73,6 +74,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--seed" && need_arg(val)) rng_seed = std::strtoull(val.c_str(), nullptr, 10);
         else if (a == "--debug-layers") dump_layer_debug = true;
+        else if (a == "--kv-fp8") kv_fp8 = true;
+        else if (a == "--kv-bf16") kv_fp8 = false;
         else if (a == "--dense-bf16") dense_mode = INK2_DENSE_BF16;
         else if (a == "--dense-fp8") dense_mode = INK2_DENSE_FP8;
         else if (a == "--dense-nvfp4-attn") dense_mode = INK2_DENSE_NVFP4_ATTN;
@@ -107,6 +110,7 @@ int main(int argc, char** argv) {
     opts.max_ctx = max_ctx;
     opts.prefill_chunk = prefill_chunk;
     opts.paged_kv = false;
+    opts.kv_fp8 = kv_fp8;
     opts.dense_mode = dense_mode;
     opts.use_dspark = use_dspark;
     opts.dspark_quant = dspark_quant;

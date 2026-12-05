@@ -188,7 +188,7 @@ struct MoeScratchState {
         std::lock_guard<std::mutex> lk(mu);
         if (M <= cap_M && d_tiles != nullptr) return true;
         release_prefill_locked();
-        const uint32_t new_cap = (M > 1024u) ? M : 1024u;
+        const uint32_t new_cap = (M > 2048u) ? M : 2048u;
         const size_t cap_P = (size_t)new_cap * INK2_TOP_K;
         const size_t max_tiles = (cap_P / 16u) + INK2_N_EXP + 16u;
         if (cudaMalloc(&d_counts,        INK2_N_EXP * sizeof(uint32_t)) != cudaSuccess ||

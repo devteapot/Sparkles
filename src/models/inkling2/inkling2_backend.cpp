@@ -34,6 +34,8 @@ public:
         const bool has_dspark      = inkling2_engine_has_dspark(eng_);
         caps_.has_speculation      = has_dspark;
         caps_.has_block_spec       = has_dspark;
+        caps_.has_batch_block_spec = has_dspark && (caps_.max_batch >= 2u);
+        caps_.batch_block_spec_cap = has_dspark ? caps_.max_batch : 0u;
         caps_.max_block_spec_emit  = 8u;
     }
 
@@ -63,6 +65,10 @@ public:
         f.push_back(HealthField::make_u64("logical_layers", INK2_N_LOGICAL));
         f.push_back(HealthField::make_u64("loop_passes", INK2_LOOP_PASSES));
         return f;
+    }
+
+    bool warmup_serving_graphs(double* out_warmup_ms = nullptr) override {
+        return inkling2_engine_warmup_serving_graphs(eng_, out_warmup_ms);
     }
 
     void sync_stream() override { inkling2_engine_sync_stream(eng_); }
@@ -98,8 +104,8 @@ public:
             eng_, sess, static_cast<const Inkling2StateSnapshot*>(snap), restored_pos);
     }
 
-    bool snapshot_has_block_spec(BackendSnapshot /*snap*/) const override {
-        return false;
+    bool snapshot_has_block_spec(BackendSnapshot snap) const override {
+        return inkling2_snapshot_has_dspark(static_cast<const Inkling2StateSnapshot*>(snap));
     }
 
     bool prefill_chunk(uint32_t sess,
@@ -123,7 +129,7 @@ public:
     }
 
     bool block_spec_slot_valid(uint32_t sess) const override {
-        return (sess == 0u) && inkling2_engine_dspark_slot0_valid(eng_);
+        return inkling2_engine_dspark_slot_valid(eng_, sess);
     }
 
     bool spec_step_slot0(int32_t cur_tok,
@@ -153,6 +159,22 @@ public:
         }
         emitted_out.assign(buf, buf + cnt);
         return true;
+    }
+
+    bool spec_step_batch(BatchSpecMode mode,
+                         uint32_t B,
+                         const uint32_t* slot_ids,
+                         const int32_t* input_tokens,
+                         const uint32_t* max_emit_per_slot,
+                         bool allow_block_spec,
+                         BatchSpecResult& result,
+                         const SamplingParams* sampling_params = nullptr) override {
+        if (mode != BatchSpecMode::BLOCK_SPEC) return false;
+        return inkling2_engine_spec_step_batch(
+            eng_, B, slot_ids, input_tokens, max_emit_per_slot, allow_block_spec,
+            result.out_tokens_stride8, result.out_counts,
+            &result.drafted, &result.accepted, &result.ran_block_verify,
+            sampling_params);
     }
 
 private:
