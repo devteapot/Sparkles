@@ -3010,6 +3010,7 @@ dflash2_pruned_prep_s8_bf16_kernel(
     if (tid == 0u) s_red[0] = h_max;
     __syncthreads();
     h_max = s_red[0];
+    __syncthreads();
 
     const float sc     = (h_max > 0.0f) ? (h_max * (1.0f / 127.0f)) : 0.0f;
     const float inv_sc = (h_max > 0.0f) ? (127.0f / h_max) : 0.0f;
@@ -3219,6 +3220,7 @@ dflash2_pruned_pass1_topk_c1_1bit_int8tc_kernel(
 
         const float    mm0 = sm.stg.meta[warp][gid];
         const float    mm1 = sm.stg.meta[warp][gid + 8u];
+        __syncwarp();
         const uint32_t gr0 = r0 + gid;
         const uint32_t gr1 = gr0 + 8u;
 
@@ -4566,6 +4568,7 @@ dflash2_selector_walk_kernel(
             }
         }
         /* 2b. Branch B': b'1 -> b'2, and leaf b''1 */
+        __syncthreads();
         if (top_k >= 3u) {
             if (tid == 0u) {
                 sm_ctok[20] = sm_b_tok[1]; sm_cprob[20] = sm_b_p[1]; sm_cpar[20] = -1; sm_cdep[20] = 1u;
@@ -4585,6 +4588,7 @@ dflash2_selector_walk_kernel(
             }
         }
         /* 2c. Branch C continuation: c1 -> c2 (off a1) */
+        __syncthreads();
         if (slots >= 3u) {
             if (tid == 0u) {
                 sm_do_branch = (sm_ctok[1] >= 0 && sm_cprob[1] >= 0.06f) ? 1u : 0u;
