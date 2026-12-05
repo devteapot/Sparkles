@@ -1431,6 +1431,18 @@ def run_tier(
     # Aggregate wire telemetry
     http_5xx = sum(1 for r in wire_records if r.get("http_5xx"))
     wire_sse_errors = sum(len(r.get("sse_framing_errors") or []) for r in wire_records if not r.get("aborted_by_client"))
+    wire_sse_error_samples = [
+        {
+            "status": r.get("status"),
+            "prompt_tokens": r.get("prompt_tokens"),
+            "completion_tokens": r.get("completion_tokens"),
+            "total_s": r.get("total_s"),
+            "finish_reason": r.get("finish_reason"),
+            "errors": r.get("sse_framing_errors"),
+        }
+        for r in wire_records
+        if (r.get("sse_framing_errors") and not r.get("aborted_by_client"))
+    ][:8]
     wire_tool_errors = sum(len(r.get("tool_call_parse_errors") or []) for r in wire_records if not r.get("aborted_by_client"))
     sdk_parse_errors = sum(
         len((tr.get("turn1") or {}).get("sdk_parse_errors") or [])
@@ -1489,6 +1501,7 @@ def run_tier(
         "avg_tools_per_session": round(total_tool_calls / n_sess, 2) if n_sess else 0.0,
         "http_5xx": http_5xx,
         "wire_sse_errors": wire_sse_errors,
+        "wire_sse_error_samples": wire_sse_error_samples,
         "wire_tool_parse_errors": wire_tool_errors,
         "sdk_parse_errors": sdk_parse_errors,
         "parse_errors": total_parse_errors,
