@@ -118,10 +118,11 @@ Tear down ONLY the PID created by this run and remove `${STATE_DIR}` while leavi
 ## 6. Helpers
 
 All helper scripts live in `.agents/skills/verify-sparkles-serving/scripts/` and are executable:
-- `scripts/launch.sh` — builds/verifies binary, starts isolated `sparkles_server`, waits for `doctor.py` ready
+- `scripts/launch.sh` — builds/verifies binary, starts isolated `sparkles_server` via `supervisor.py`, waits for `doctor.py` ready (auto-cleans up on timeout/failure)
+- `scripts/supervisor.py` — lightweight launch supervisor recording exact PID, `/proc/<pid>/stat` start time, and real server exit code
 - `scripts/doctor.py` — read-only health/PID/model check
-- `scripts/drive.py` — HTTP/SSE behavioral driver & evidence recorder for all 5 features
-- `scripts/cleanup.sh` — PID-scoped `SIGTERM` teardown, exit-code capture, and evidence-preservation check
+- `scripts/drive.py` — strict HTTP/SSE behavioral driver & evidence recorder (persists requests, raw transcripts, and pass/fail verdicts) for all 6 features
+- `scripts/cleanup.sh` — start-time-verified PID-scoped `SIGTERM` teardown, real exit-code capture, and evidence-preservation check
 
 ## 7. Feature Map & Maintenance
 

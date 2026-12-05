@@ -1008,6 +1008,7 @@ struct SparklesScheduler::Impl {
             init_spec);
 
         if (!ok) {
+            qwen4_engine_sync_stream(eng);
             finish_slot_request(sl, "error", false);
             return true;
         }

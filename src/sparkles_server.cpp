@@ -474,6 +474,10 @@ static bool parse_sampling_params(const JsonValue& root, Qwen4SamplingParams& sp
                 err = "'top_p' is too small to represent as positive float32";
                 return false;
             }
+            if (v < 1.0 && !(fv < 1.0f)) {
+                err = "'top_p' rounds to 1.0 in float32 and would silently disable cutoff";
+                return false;
+            }
             sp.top_p = fv;
         }
     }
@@ -485,6 +489,10 @@ static bool parse_sampling_params(const JsonValue& root, Qwen4SamplingParams& sp
                 return false;
             }
             const float fv = (float)v;
+            if (v > 0.0 && !(fv > 0.0f)) {
+                err = "'min_p' is too small to represent as positive float32";
+                return false;
+            }
             if (!(fv < 1.0f)) {
                 err = "'min_p' rounds to 1.0 in float32 and cannot represent a valid cutoff";
                 return false;
@@ -670,14 +678,47 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     }
 
     ChatTemplateOptions topts{};
-    if (const JsonValue* et = body.get("enable_thinking")) {
-        if (et->is_bool()) topts.enable_thinking = et->bval ? 1 : 0;
-    } else if (const JsonValue* ctk = body.get("chat_template_kwargs")) {
-        if (const JsonValue* et2 = ctk->get("enable_thinking")) {
-            if (et2->is_bool()) topts.enable_thinking = et2->bval ? 1 : 0;
+    auto valid_effort = [](const std::string& e) -> bool {
+        return e.empty() || e == "off" || e == "low" || e == "high" || e == "xhigh";
+    };
+    if (const JsonValue* ctk = body.get("chat_template_kwargs")) {
+        if (!ctk->is_null()) {
+            if (!ctk->is_object()) {
+                send_error(fd, 400, "Bad Request", "'chat_template_kwargs' must be an object");
+                return;
+            }
+            if (const JsonValue* et2 = ctk->get("enable_thinking")) {
+                if (!et2->is_null()) {
+                    if (!et2->is_bool()) {
+                        send_error(fd, 400, "Bad Request", "'chat_template_kwargs.enable_thinking' must be a boolean");
+                        return;
+                    }
+                    topts.enable_thinking = et2->bval ? 1 : 0;
+                }
+            }
+            if (const JsonValue* re2 = ctk->get("reasoning_effort")) {
+                if (!re2->is_null()) {
+                    if (!re2->is_string()) {
+                        send_error(fd, 400, "Bad Request", "'chat_template_kwargs.reasoning_effort' must be a string");
+                        return;
+                    }
+                    if (!valid_effort(re2->sval)) {
+                        send_error(fd, 400, "Bad Request",
+                                   "'chat_template_kwargs.reasoning_effort' must be one of: off, low, high, xhigh");
+                        return;
+                    }
+                    topts.reasoning_effort = re2->sval;
+                }
+            }
         }
-        if (const JsonValue* re2 = ctk->get("reasoning_effort")) {
-            if (re2->is_string()) topts.reasoning_effort = re2->sval;
+    }
+    if (const JsonValue* et = body.get("enable_thinking")) {
+        if (!et->is_null()) {
+            if (!et->is_bool()) {
+                send_error(fd, 400, "Bad Request", "'enable_thinking' must be a boolean");
+                return;
+            }
+            topts.enable_thinking = et->bval ? 1 : 0;
         }
     }
     if (const JsonValue* re = body.get("reasoning_effort")) {
@@ -686,15 +727,13 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
                 send_error(fd, 400, "Bad Request", "'reasoning_effort' must be a string");
                 return;
             }
+            if (!valid_effort(re->sval)) {
+                send_error(fd, 400, "Bad Request",
+                           "'reasoning_effort' must be one of: off, low, high, xhigh");
+                return;
+            }
             topts.reasoning_effort = re->sval;
         }
-    }
-    if (!topts.reasoning_effort.empty() &&
-        topts.reasoning_effort != "off" && topts.reasoning_effort != "low" &&
-        topts.reasoning_effort != "high" && topts.reasoning_effort != "xhigh") {
-        send_error(fd, 400, "Bad Request",
-                   "'reasoning_effort' must be one of: off, low, high, xhigh");
-        return;
     }
     if ((topts.enable_thinking == 0 && !topts.reasoning_effort.empty() && topts.reasoning_effort != "off") ||
         (topts.enable_thinking == 1 && topts.reasoning_effort == "off")) {
@@ -703,7 +742,13 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         return;
     }
     if (const JsonValue* pt = body.get("preserve_thinking")) {
-        if (pt->is_bool()) topts.preserve_thinking = pt->bval;
+        if (!pt->is_null()) {
+            if (!pt->is_bool()) {
+                send_error(fd, 400, "Bad Request", "'preserve_thinking' must be a boolean");
+                return;
+            }
+            topts.preserve_thinking = pt->bval;
+        }
     }
 
     /* Bounded tokenization (aborts early if prompt reaches max_ctx) */

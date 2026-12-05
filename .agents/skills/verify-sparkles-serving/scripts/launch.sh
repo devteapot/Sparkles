@@ -2,10 +2,7 @@
 set -euo pipefail
 
 # Launch an isolated build/sparkles_server instance for verification and wait until doctor.py passes.
-# Usage:
-#   launch.sh --state-dir <dir> --evidence-dir <dir> [--port <p>] [--model <path>]
-#             [--ple-fp8-file <path>] [--tokenizer-dir <dir>] [--max-batch <B>]
-#             [--max-ctx <N>] [--kv-pages <N>]
+# Automatically cleans up the launched process if startup or readiness times out.
 
 STATE_DIR=""
 EVIDENCE_DIR=""
@@ -45,6 +42,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
 MAIN_REPO="."
 
+mkdir -p "${STATE_DIR}" "${EVIDENCE_DIR}"
+STATE_REAL="$(realpath "${STATE_DIR}")"
+EVID_REAL="$(realpath "${EVIDENCE_DIR}")"
+if [[ "${EVID_REAL}" == "${STATE_REAL}" || "${EVID_REAL}" == "${STATE_REAL}/"* ]]; then
+  echo "[launch] ERROR: --evidence-dir (${EVID_REAL}) must not be inside --state-dir (${STATE_REAL})" >&2
+  exit 2
+fi
+
 if [[ -z "${MODEL}" ]]; then
   if [[ -f "${REPO_ROOT}/models/qwen4_recipe_b_plus.q4gb10" ]]; then
     MODEL="${REPO_ROOT}/models/qwen4_recipe_b_plus.q4gb10"
@@ -70,16 +75,12 @@ if [[ ! -x "${BIN}" ]]; then
   make -C "${REPO_ROOT}" -j4 server
 fi
 
-mkdir -p "${STATE_DIR}" "${EVIDENCE_DIR}"
-
 if [[ "${PORT}" == "0" ]]; then
   PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 fi
 
 URL="http://127.0.0.1:${PORT}"
 LOG_FILE="${EVIDENCE_DIR}/server.log"
-PID_FILE="${STATE_DIR}/server.pid"
-URL_FILE="${STATE_DIR}/server.url"
 
 CMD=(
   "${BIN}"
@@ -98,16 +99,41 @@ if [[ -n "${PLE_FP8}" ]]; then
   CMD+=(--ple-fp8-file "${PLE_FP8}")
 fi
 
-echo "${URL}" > "${URL_FILE}"
-"${CMD[@]}" > "${LOG_FILE}" 2>&1 &
-PID=$!
-echo "${PID}" > "${PID_FILE}"
+echo "${URL}" > "${STATE_DIR}/server.url"
+echo "${PORT}" > "${STATE_DIR}/server.port"
 
-# Wait up to 90s for doctor.py to report ready
+# Lightweight supervisor records exact PID + /proc/<pid>/stat starttime and captures real exit code.
+python3 "${SCRIPT_DIR}/supervisor.py" "${STATE_DIR}" "${LOG_FILE}" "${CMD[@]}" </dev/null >/dev/null 2>&1 &
+SUP_PID=$!
+echo "${SUP_PID}" > "${STATE_DIR}/supervisor.pid"
+
+# Wait up to 5s for supervisor to spawn server and write server.pid + server.starttime
+READY_SPAWN=0
+for _ in $(seq 1 50); do
+  if [[ -f "${STATE_DIR}/server.pid" && -f "${STATE_DIR}/server.starttime" ]]; then
+    READY_SPAWN=1
+    break
+  fi
+  if ! kill -0 "${SUP_PID}" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+
+if [[ "${READY_SPAWN}" != "1" ]]; then
+  echo "[launch] Supervisor failed to start sparkles_server; see ${LOG_FILE}" >&2
+  "${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" >/dev/null 2>&1 || true
+  exit 1
+fi
+
+PID="$(cat "${STATE_DIR}/server.pid")"
+
+# Wait up to 90s for doctor.py to report ready; clean up server on failure/timeout!
 for _ in $(seq 1 360); do
-  if ! kill -0 "${PID}" 2>/dev/null; then
+  if [[ -f "${STATE_DIR}/server.exit" ]] || ! kill -0 "${PID}" 2>/dev/null; then
     echo "[launch] sparkles_server (pid=${PID}) exited prematurely; see ${LOG_FILE}" >&2
     tail -n 30 "${LOG_FILE}" >&2 || true
+    "${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" >/dev/null 2>&1 || true
     exit 1
   fi
   if python3 "${SCRIPT_DIR}/doctor.py" --state-dir "${STATE_DIR}" --out "${EVIDENCE_DIR}/doctor.json" >/dev/null 2>&1; then
@@ -117,5 +143,6 @@ for _ in $(seq 1 360); do
   sleep 0.25
 done
 
-echo "[launch] Timed out waiting for sparkles_server readiness; see ${LOG_FILE}" >&2
+echo "[launch] Timed out waiting for sparkles_server readiness; stopping pid=${PID} (see ${LOG_FILE})" >&2
+"${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" >/dev/null 2>&1 || true
 exit 1

@@ -5907,6 +5907,14 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
     return true;
 }
 
+struct StreamSyncOnFail {
+    cudaStream_t stream = nullptr;
+    bool         ok     = false;
+    ~StreamSyncOnFail() {
+        if (!ok && stream) cudaStreamSynchronize(stream);
+    }
+};
+
 bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
                                 uint32_t sess,
                                 const int32_t* tokens,
@@ -5918,6 +5926,7 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
 {
     if (!eng || !tokens || T == 0u || sess >= eng->max_batch) return false;
     if (eng->session_pos[sess] + T > eng->opts.max_ctx) return false;
+    StreamSyncOnFail sync_guard{eng->stream, false};
 
     Qwen4SamplingParams sp_local{};
     if (sampling) sp_local = *sampling;
@@ -5986,6 +5995,7 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
         if (sess == 0u) eng->pos = eng->session_pos[0];
         off += chunk;
     }
+    sync_guard.ok = true;
     return true;
 }
 
@@ -5997,6 +6007,7 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
                                int32_t* next_tokens_out)
 {
     if (!eng || !slot_ids || !input_tokens || B == 0u || B > eng->max_batch) return false;
+    StreamSyncOnFail sync_guard{eng->stream, false};
 
     bool all_greedy = true;
     for (uint32_t i = 0u; i < B; ++i) {
@@ -6057,6 +6068,7 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
         if (s == 0u) eng->pos = eng->session_pos[0];
         if (next_tokens_out) next_tokens_out[i] = eng->h_argmax_pinned[i];
     }
+    sync_guard.ok = true;
     return true;
 }
 
@@ -6071,6 +6083,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
 {
     emitted_out.clear();
     if (!eng || max_emit == 0u || eng->pos >= eng->opts.max_ctx) return false;
+    StreamSyncOnFail sync_guard{eng->stream, false};
     eng->pos = eng->session_pos[0];
     const uint32_t room = eng->opts.max_ctx - eng->pos;
 
@@ -6150,6 +6163,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
             for (uint32_t i = 0u; i <= n_acc && emitted_out.size() < max_emit; ++i) {
                 emitted_out.push_back(eng->h_df_vst_pinned->ver_argmax[i]);
             }
+            sync_guard.ok = true;
             return true;
         }
     }
@@ -6179,6 +6193,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                 for (uint32_t i = 0u; i <= n_acc && emitted_out.size() < max_emit; ++i) {
                     emitted_out.push_back(eng->h_mtp_cycle_pinned->ver_argmax[i]);
                 }
+                sync_guard.ok = true;
                 return true;
             }
         }
@@ -6191,6 +6206,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
     if (!qwen4_engine_decode_slots(eng, 1u, &s0, &cur_tok, &greedy_sp, &nt)) return false;
     if (use_sf) eng->suffix_index.append_one((int)eng->pos, nt);
     emitted_out.push_back(nt);
+    sync_guard.ok = true;
     return true;
 }
 
