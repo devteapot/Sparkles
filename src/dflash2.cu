@@ -507,6 +507,102 @@ dflash2_dequant_nvfp4_to_bf16_kernel(
 }
 
 __global__ void __launch_bounds__(32)
+dflash2_set_params_from_vst_kernel(
+    DFlash2DeviceParams* __restrict__ params,
+    const DFlash2VerifyState* __restrict__ vst,
+    int32_t mask_token_id,
+    uint32_t block_size)
+{
+    const uint32_t tid = threadIdx.x;
+    if (tid < block_size) {
+        params->block_ids[tid] = (tid == 0u) ? vst->bonus_tok : mask_token_id;
+    }
+    if (tid == 0u) {
+        params->prefix_len  = (int64_t)vst->pos0 + (int64_t)vst->n_acc + 1;
+        params->draft_count = (int32_t)(block_size - 1u);
+    }
+}
+
+__global__ void __launch_bounds__(128)
+dflash2_neox_rope_devpos_kernel(
+    __nv_bfloat16* __restrict__ k,
+    uint32_t kv_heads, uint32_t head_dim,
+    const DFlash2VerifyState* __restrict__ vst,
+    DFlash2RopeArgs rope)
+{
+    const uint32_t tok = blockIdx.x;
+    if (tok >= vst->n_acc + 1u) return;
+    const uint32_t kh = blockIdx.y;
+    if (kh >= kv_heads) return;
+    const uint32_t half = head_dim >> 1;
+    const uint32_t i = threadIdx.x;
+    if (i >= half) return;
+
+    const int64_t pos = (int64_t)vst->pos0 + (int64_t)tok;
+    const float angle = (float)pos * rope.freq[i];
+    const float turns = rintf(angle * 0.15915494309189533577f);
+    const float rem = fmaf(-turns, 3.019915982909033e-7f,
+                      fmaf(-turns, 6.28318500518798828125f, angle));
+    float s, c;
+    __sincosf(rem, &s, &c);
+
+    __nv_bfloat16* ptr = k + ((uint64_t)tok * kv_heads + kh) * head_dim;
+    const float x0 = __bfloat162float(ptr[i]);
+    const float x1 = __bfloat162float(ptr[i + half]);
+    ptr[i]        = __float2bfloat16_rn(x0 * c - x1 * s);
+    ptr[i + half] = __float2bfloat16_rn(x0 * s + x1 * c);
+}
+
+__global__ void __launch_bounds__(256)
+dflash2_store_ring_kv_devpos_kernel(
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ k_ring,
+    __nv_bfloat16* __restrict__ v_ring,
+    const DFlash2VerifyState* __restrict__ vst,
+    uint32_t ring_slots, uint32_t kv_dim)
+{
+    const uint32_t row = blockIdx.x;
+    if (row >= vst->n_acc + 1u) return;
+    const uint32_t col = blockIdx.y * 256u + threadIdx.x;
+    if (col >= kv_dim) return;
+    const int64_t slot = ((int64_t)vst->pos0 + (int64_t)row) % (int64_t)ring_slots;
+    const uint64_t src = (uint64_t)row * kv_dim + col;
+    const uint64_t dst = (uint64_t)slot * kv_dim + col;
+    k_ring[dst] = k[src];
+    v_ring[dst] = v[src];
+}
+
+#if CUDART_VERSION >= 12080
+__global__ void __launch_bounds__(32)
+dflash2_switch_select_prep_kernel(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2VerifyState* __restrict__ vst,
+    const DFlash2DeviceParams* __restrict__ params,
+    const DFlash2SwitchInput* __restrict__ sw_in,
+    DecodeControl* __restrict__ ctrl)
+{
+    const uint32_t tid = threadIdx.x;
+    uint32_t kd = params->recommended_kd;
+    if (kd < sw_in->kd_min) kd = sw_in->kd_min;
+    if (kd > sw_in->kd_max) kd = sw_in->kd_max;
+    if (kd >= DFLASH2_MAX_BLOCK) kd = DFLASH2_MAX_BLOCK - 1u;
+    if (tid == 0u) {
+        vst->vtoks[0]  = sw_in->anchor_token;
+        vst->pos0      = sw_in->pos0;
+        vst->kd        = kd;
+        vst->n_acc     = 0u;
+        vst->bonus_tok = 0;
+        ctrl->token_id = sw_in->anchor_token;
+        ctrl->pos      = sw_in->pos0;
+        cudaGraphSetConditional(cond_handle, kd);
+    } else if (tid <= kd) {
+        vst->vtoks[tid] = params->draft_tokens[tid - 1u];
+    }
+}
+#endif
+
+__global__ void __launch_bounds__(32)
 dflash2_set_params_kernel(
     DFlash2DeviceParams* __restrict__ params,
     int32_t anchor_token,
@@ -2399,10 +2495,14 @@ struct DFlash2State {
     float*         d_df_delta   = nullptr; /* [num_draft] */
     int32_t*       d_pruned_cands = nullptr; /* [num_draft, kDfPrunedCTAs * kDfPrunedCtaK] */
 
-    /* Captured draft CUDA graph */
-    cudaGraph_t     draft_graph      = nullptr;
-    cudaGraphExec_t draft_graph_exec = nullptr;
-    bool            graph_ready      = false;
+    /* Captured draft & device-side tap-commit CUDA graphs */
+    cudaGraph_t     draft_graph            = nullptr;
+    cudaGraphExec_t draft_graph_exec       = nullptr;
+    bool            graph_ready            = false;
+    cudaGraph_t     commit_vst_graph       = nullptr;
+    cudaGraphExec_t commit_vst_graph_exec  = nullptr;
+    const DFlash2VerifyState* commit_bound_vst  = nullptr;
+    const __nv_bfloat16*      commit_bound_taps = nullptr;
 
     /* Owned allocations */
     std::vector<void*> owned_dev;
@@ -2989,6 +3089,8 @@ DFlash2State* dflash2_load(
 
 void dflash2_free(DFlash2State* st) {
     if (!st) return;
+    if (st->commit_vst_graph_exec) cudaGraphExecDestroy(st->commit_vst_graph_exec);
+    if (st->commit_vst_graph) cudaGraphDestroy(st->commit_vst_graph);
     if (st->draft_graph_exec) cudaGraphExecDestroy(st->draft_graph_exec);
     if (st->draft_graph) cudaGraphDestroy(st->draft_graph);
     if (st->h_draft_pinned) cudaFreeHost(st->h_draft_pinned);
@@ -3059,6 +3161,105 @@ bool dflash2_propose(
     }
     return enqueue_dflash2_draft_pass(st, stream);
 }
+
+bool dflash2_launch_draft_only(DFlash2State* st, cudaStream_t stream) {
+    if (!st) return false;
+    if (st->use_cuda_graph && st->graph_ready) {
+        return cudaGraphLaunch(st->draft_graph_exec, stream) == cudaSuccess;
+    }
+    return enqueue_dflash2_draft_pass(st, stream);
+}
+
+static bool enqueue_dflash2_commit_from_vst_and_prep(
+    DFlash2State* st,
+    const DFlash2VerifyState* d_vst,
+    const __nv_bfloat16* d_taps,
+    cudaStream_t stream)
+{
+    const DFlash2Config& cfg = st->cfg;
+    const uint32_t blk = cfg.block_size;
+    const uint32_t E = cfg.hidden_size;
+    const uint32_t kv_dim = cfg.kv_dim();
+
+    if (!dflash2_linear_forward(st, st->d_ctx_proj, st->fc, d_taps, blk, stream)) return false;
+    dflash2_rms_norm_kernel<<<blk, 256, 0, stream>>>(
+        st->d_ctx_proj, st->hidden_norm, st->d_ctx_h, E, cfg.rms_norm_eps);
+
+    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+        const DFlash2LayerWeights& ly = st->layers[l];
+        if (!dflash2_linear_forward(st, st->d_ctx_kv, ly.kv_proj, st->d_ctx_h, blk, stream)) return false;
+        dflash2_split_qkv_kernel<<<dim3(blk, (2u * kv_dim + 255u) / 256u), 256, 0, stream>>>(
+            st->d_ctx_kv, nullptr, st->d_k, st->d_v, 0u, kv_dim);
+        dflash2_rms_norm_kernel<<<blk * cfg.num_kv_heads, 128, 0, stream>>>(
+            st->d_k, ly.k_norm, st->d_k, cfg.head_dim, cfg.rms_norm_eps);
+        dflash2_neox_rope_devpos_kernel<<<dim3(blk, cfg.num_kv_heads), 128, 0, stream>>>(
+            st->d_k, cfg.num_kv_heads, cfg.head_dim, d_vst, st->rope);
+        dflash2_store_ring_kv_devpos_kernel<<<dim3(blk, (kv_dim + 255u) / 256u), 256, 0, stream>>>(
+            st->d_k, st->d_v, ly.k_ring, ly.v_ring, d_vst, st->ring_slots, kv_dim);
+    }
+
+    dflash2_set_params_from_vst_kernel<<<1, 32, 0, stream>>>(
+        st->d_params, d_vst, cfg.mask_token_id, blk);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool dflash2_commit_taps_from_vst_and_prep(
+    DFlash2State* st,
+    const DFlash2VerifyState* d_vst,
+    const __nv_bfloat16* d_taps,
+    cudaStream_t stream)
+{
+    if (!st || !d_vst || !d_taps) return false;
+    if (st->use_cuda_graph) {
+        if (!st->commit_vst_graph_exec ||
+            st->commit_bound_vst != d_vst ||
+            st->commit_bound_taps != d_taps)
+        {
+            if (st->commit_vst_graph_exec) {
+                cudaGraphExecDestroy(st->commit_vst_graph_exec);
+                st->commit_vst_graph_exec = nullptr;
+            }
+            if (st->commit_vst_graph) {
+                cudaGraphDestroy(st->commit_vst_graph);
+                st->commit_vst_graph = nullptr;
+            }
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                bool gok = enqueue_dflash2_commit_from_vst_and_prep(st, d_vst, d_taps, stream);
+                cudaError_t end_err = cudaStreamEndCapture(stream, &st->commit_vst_graph);
+                if (gok && end_err == cudaSuccess &&
+                    cudaGraphInstantiate(&st->commit_vst_graph_exec, st->commit_vst_graph, 0) == cudaSuccess) {
+                    st->commit_bound_vst  = d_vst;
+                    st->commit_bound_taps = d_taps;
+                } else {
+                    if (st->commit_vst_graph) {
+                        cudaGraphDestroy(st->commit_vst_graph);
+                        st->commit_vst_graph = nullptr;
+                    }
+                    return enqueue_dflash2_commit_from_vst_and_prep(st, d_vst, d_taps, stream);
+                }
+            } else {
+                return enqueue_dflash2_commit_from_vst_and_prep(st, d_vst, d_taps, stream);
+            }
+        }
+        return cudaGraphLaunch(st->commit_vst_graph_exec, stream) == cudaSuccess;
+    }
+    return enqueue_dflash2_commit_from_vst_and_prep(st, d_vst, d_taps, stream);
+}
+
+#if CUDART_VERSION >= 12080
+void launch_dflash2_switch_select_prep(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2VerifyState* d_vst,
+    const DFlash2State* st,
+    const DFlash2SwitchInput* d_sw_in,
+    DecodeControl* d_ctrl,
+    cudaStream_t stream)
+{
+    dflash2_switch_select_prep_kernel<<<1, 32, 0, stream>>>(
+        cond_handle, d_vst, st->d_params, d_sw_in, d_ctrl);
+}
+#endif
 
 const int32_t* dflash2_draft_tokens_dev(const DFlash2State* st) {
     return st ? st->d_params->draft_tokens : nullptr;

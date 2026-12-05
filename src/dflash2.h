@@ -88,6 +88,13 @@ struct DFlash2VerifyState {
     int32_t  bonus_tok;                        /* ver_argmax[n_acc] */
 };
 
+struct DFlash2SwitchInput {
+    int32_t  anchor_token;
+    uint32_t pos0;
+    uint32_t kd_min;
+    uint32_t kd_max;
+};
+
 struct DFlash2State;
 
 /* Load DFlash2 checkpoint from <dir> (config.json + model.safetensors) onto GPU.
@@ -132,6 +139,27 @@ const int32_t* dflash2_draft_tokens_dev(const DFlash2State* st);
 bool dflash2_copy_drafts_to_host(DFlash2State* st, int32_t* host_out, uint32_t count, cudaStream_t stream);
 uint32_t dflash2_read_recommended_kd(DFlash2State* st, cudaStream_t stream);
 DFlash2PolicyResult dflash2_read_policy(DFlash2State* st, cudaStream_t stream);
+
+/* Device-side graphed tap commit (n_acc+1 rows from d_vst) + next-round draft params setup (zero host sync!). */
+bool dflash2_commit_taps_from_vst_and_prep(
+    DFlash2State* st,
+    const DFlash2VerifyState* d_vst,
+    const __nv_bfloat16* d_taps,
+    cudaStream_t stream);
+
+/* Launch captured 5-layer draft pass directly (when d_params was already populated on GPU). */
+bool dflash2_launch_draft_only(DFlash2State* st, cudaStream_t stream);
+
+#if CUDART_VERSION >= 12080
+/* Head kernel for CUDA Conditional SWITCH verify graph: clamps recommended_kd, populates d_vst & d_ctrl, sets switch handle. */
+void launch_dflash2_switch_select_prep(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2VerifyState* d_vst,
+    const DFlash2State* st,
+    const DFlash2SwitchInput* d_sw_in,
+    DecodeControl* d_ctrl,
+    cudaStream_t stream);
+#endif
 
 /* ============================================================================
  * Target Engine Tap-Extraction & T<=8 Compact Verify/Rollback Kernels

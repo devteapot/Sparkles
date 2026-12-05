@@ -109,8 +109,9 @@ struct Qwen4Engine {
     cudaStream_t      aux_stream        = nullptr;
     cudaEvent_t       ev_moe_fork       = nullptr;
     cudaEvent_t       ev_moe_join       = nullptr;
-    cudaEvent_t       ev_df_draft_start = nullptr;
-    cudaEvent_t       ev_df_draft_end   = nullptr;
+    cudaEvent_t       ev_df_draft_start[2] = {nullptr, nullptr};
+    cudaEvent_t       ev_df_draft_end[2]   = {nullptr, nullptr};
+    cudaEvent_t       ev_df_verify_done = nullptr;
     cublasHandle_t    cublas            = nullptr;
     cublasLtHandle_t  cublas_lt         = nullptr;
     cudaGraph_t       decode_graph      = nullptr;
@@ -128,6 +129,9 @@ struct Qwen4Engine {
     cudaGraph_t       df_verify_graph[DFLASH2_MAX_BLOCK]            = {};
     cudaGraphExec_t   df_verify_graph_exec[DFLASH2_MAX_BLOCK]       = {};
     bool              df_verify_graph_captured[DFLASH2_MAX_BLOCK]   = {};
+    cudaGraph_t       df_switch_graph                               = nullptr;
+    cudaGraphExec_t   df_switch_graph_exec                          = nullptr;
+    bool              df_switch_graph_captured                      = false;
 
     /* Arena capacities */
     uint32_t max_batch           = 1u;
@@ -339,6 +343,8 @@ struct Qwen4Engine {
     float*               d_df_ple_saved_normed = nullptr; /* [8, hc_dim] */
     DFlash2VerifyState*  d_df_vst             = nullptr;
     DFlash2VerifyState*  h_df_vst_pinned      = nullptr;
+    DFlash2SwitchInput*  d_df_sw_in           = nullptr;
+    DFlash2SwitchInput*  h_df_sw_in_pinned    = nullptr;
     uint32_t*            d_df_n_acc           = nullptr;
     SuffixIndex          suffix_index;
 
@@ -2956,7 +2962,11 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         if (!dev_alloc(eng, &eng->d_df_vst, 1ull, true)) return false;
         CUDA_CHECK(cudaHostAlloc(&eng->h_df_vst_pinned, sizeof(DFlash2VerifyState), cudaHostAllocDefault));
         eng->owned_host_ptrs.push_back(eng->h_df_vst_pinned);
+        if (!dev_alloc(eng, &eng->d_df_sw_in, 1ull, true)) return false;
+        CUDA_CHECK(cudaHostAlloc(&eng->h_df_sw_in_pinned, sizeof(DFlash2SwitchInput), cudaHostAllocDefault));
+        eng->owned_host_ptrs.push_back(eng->h_df_sw_in_pinned);
         if (!dev_alloc(eng, &eng->d_df_n_acc, 1ull, true)) return false;
+        CUDA_CHECK(cudaEventCreateWithFlags(&eng->ev_df_verify_done, cudaEventDisableTiming));
         eng->df_verify_ready = true;
     }
 
@@ -2994,8 +3004,10 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
             eng->dflash2_tap_slot[lid] = (int32_t)s;
         }
         if (!dev_alloc(eng, &eng->d_dflash2_taps, (uint64_t)eng->T_cap * eng->dflash2_num_taps * E, true)) return false;
-        CUDA_CHECK(cudaEventCreate(&eng->ev_df_draft_start));
-        CUDA_CHECK(cudaEventCreate(&eng->ev_df_draft_end));
+        for (int ei = 0; ei < 2; ++ei) {
+            CUDA_CHECK(cudaEventCreate(&eng->ev_df_draft_start[ei]));
+            CUDA_CHECK(cudaEventCreate(&eng->ev_df_draft_end[ei]));
+        }
     }
 
     qwen4_engine_reset(eng);
@@ -3060,11 +3072,16 @@ void qwen4_engine_free(Qwen4Engine* eng) {
         if (eng->df_verify_graph_exec[k]) cudaGraphExecDestroy(eng->df_verify_graph_exec[k]);
         if (eng->df_verify_graph[k]) cudaGraphDestroy(eng->df_verify_graph[k]);
     }
+    if (eng->df_switch_graph_exec) cudaGraphExecDestroy(eng->df_switch_graph_exec);
+    if (eng->df_switch_graph) cudaGraphDestroy(eng->df_switch_graph);
     if (eng->dflash2) dflash2_free(eng->dflash2);
     if (eng->cublas_lt) cublasLtDestroy(eng->cublas_lt);
     if (eng->cublas) cublasDestroy(eng->cublas);
-    if (eng->ev_df_draft_start) cudaEventDestroy(eng->ev_df_draft_start);
-    if (eng->ev_df_draft_end) cudaEventDestroy(eng->ev_df_draft_end);
+    if (eng->ev_df_verify_done) cudaEventDestroy(eng->ev_df_verify_done);
+    for (int ei = 0; ei < 2; ++ei) {
+        if (eng->ev_df_draft_start[ei]) cudaEventDestroy(eng->ev_df_draft_start[ei]);
+        if (eng->ev_df_draft_end[ei]) cudaEventDestroy(eng->ev_df_draft_end[ei]);
+    }
     if (eng->ev_moe_fork) cudaEventDestroy(eng->ev_moe_fork);
     if (eng->ev_moe_join) cudaEventDestroy(eng->ev_moe_join);
     if (eng->aux_stream) cudaStreamDestroy(eng->aux_stream);
@@ -4814,6 +4831,154 @@ static bool ensure_df_verify_graph_captured(
     return true;
 }
 
+static bool ensure_df_switch_graph_captured(Qwen4Engine* eng, double* out_capture_ms = nullptr) {
+#if CUDART_VERSION >= 12080
+    if (!eng->opts.use_cuda_graph || !eng->dflash2 || !eng->d_df_sw_in || eng->df_switch_graph_captured) {
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+    const double t0 = now_sec();
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+    cudaGraph_t graph = nullptr;
+    if (cudaGraphCreate(&graph, 0) != cudaSuccess) {
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true; /* Graceful fallback to per-kd graphs */
+    }
+
+    cudaGraphConditionalHandle handle{};
+    if (cudaGraphConditionalHandleCreate(&handle, graph, 0, 0) != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+
+    cudaGraph_t bodies[DFLASH2_MAX_BLOCK] = {};
+    bool ok = true;
+
+    /* 1. Capture head: GPU-side kd selection + vst/ctrl prep + SWITCH conditional node */
+    if (cudaStreamBeginCaptureToGraph(eng->stream, graph, nullptr, nullptr, 0,
+                                      cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+
+    launch_dflash2_switch_select_prep(
+        handle, eng->d_df_vst, eng->dflash2, eng->d_df_sw_in, eng->d_ctrl, eng->stream);
+
+    cudaStreamCaptureStatus cap_status{};
+    cudaGraph_t cap_g = nullptr;
+    const cudaGraphNode_t* deps = nullptr;
+    size_t dep_count = 0;
+#if CUDART_VERSION >= 13000
+    const cudaGraphEdgeData* edges = nullptr;
+    cudaError_t info_err = cudaStreamGetCaptureInfo(
+        eng->stream, &cap_status, nullptr, &cap_g, &deps, &edges, &dep_count);
+#else
+    cudaError_t info_err = cudaStreamGetCaptureInfo(
+        eng->stream, &cap_status, nullptr, &cap_g, &deps, &dep_count);
+#endif
+    if (info_err != cudaSuccess) {
+        ok = false;
+    } else {
+        cudaGraphNodeParams params{};
+        params.type = cudaGraphNodeTypeConditional;
+        params.conditional.handle = handle;
+        params.conditional.type = cudaGraphCondTypeSwitch;
+        params.conditional.size = DFLASH2_MAX_BLOCK;
+        cudaGraphNode_t node = nullptr;
+#if CUDART_VERSION >= 13000
+        cudaError_t add_err = cudaGraphAddNode(&node, cap_g, deps, edges, dep_count, &params);
+        if (add_err == cudaSuccess) {
+            for (uint32_t k = 0; k < DFLASH2_MAX_BLOCK; ++k) bodies[k] = params.conditional.phGraph_out[k];
+            add_err = cudaStreamUpdateCaptureDependencies(
+                eng->stream, &node, nullptr, 1, cudaStreamSetCaptureDependencies);
+        }
+#else
+        cudaError_t add_err = cudaGraphAddNode(&node, cap_g, deps, dep_count, &params);
+        if (add_err == cudaSuccess) {
+            for (uint32_t k = 0; k < DFLASH2_MAX_BLOCK; ++k) bodies[k] = params.conditional.phGraph_out[k];
+            add_err = cudaStreamUpdateCaptureDependencies(
+                eng->stream, &node, 1, cudaStreamSetCaptureDependencies);
+        }
+#endif
+        if (add_err != cudaSuccess) ok = false;
+    }
+
+    cudaGraph_t out_g = nullptr;
+    cudaError_t end_err = cudaStreamEndCapture(eng->stream, &out_g);
+    if (!ok || end_err != cudaSuccess) {
+        fprintf(stderr, "qwen4_engine: DFlash2 SWITCH head capture failed (%s), using per-kd graphs\n",
+                cudaGetErrorString(end_err));
+        cudaGraphDestroy(graph);
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+
+    /* 2. Capture all 8 verify branches kd in [0..7] directly into SWITCH child graphs */
+    for (uint32_t k = 0; ok && k < DFLASH2_MAX_BLOCK; ++k) {
+        if (cudaStreamBeginCaptureToGraph(eng->stream, bodies[k], nullptr, nullptr, 0,
+                                          cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        if (k == 0u) {
+            ok = enqueue_trunk_forward(
+                eng, 0u, 1u, nullptr, eng->d_ctrl,
+                true, false, false, eng->pruned_ready, eng->d_df_vst->ver_argmax,
+                0u, false, true);
+            if (ok) {
+                launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, 0u, eng->stream);
+            }
+        } else {
+            ok = enqueue_trunk_forward(
+                eng, 0u, k + 1u, eng->d_df_vst->vtoks, eng->d_ctrl,
+                true, true, false, eng->pruned_ready, eng->d_df_vst->ver_argmax,
+                0u, true, true);
+            if (ok) {
+                launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, k, eng->stream);
+                ok = enqueue_df_commit_state(eng);
+            }
+        }
+        cudaGraph_t bout = nullptr;
+        cudaError_t berr = cudaStreamEndCapture(eng->stream, &bout);
+        if (!ok || berr != cudaSuccess) {
+            fprintf(stderr, "qwen4_engine: DFlash2 SWITCH branch k=%u capture failed (%s), using per-kd graphs\n",
+                    k, cudaGetErrorString(berr));
+            ok = false;
+            break;
+        }
+    }
+
+    if (!ok) {
+        cudaGraphDestroy(graph);
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+
+    cudaGraphExec_t exec = nullptr;
+    cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0);
+    if (inst_err != cudaSuccess) {
+        fprintf(stderr, "qwen4_engine: DFlash2 SWITCH instantiate failed (%s), using per-kd graphs\n",
+                cudaGetErrorString(inst_err));
+        cudaGraphDestroy(graph);
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+    CUDA_CHECK(cudaGraphUpload(exec, eng->stream));
+    eng->df_switch_graph = graph;
+    eng->df_switch_graph_exec = exec;
+    eng->df_switch_graph_captured = true;
+    if (out_capture_ms) *out_capture_ms = (now_sec() - t0) * 1e3;
+    return true;
+#else
+    (void)eng;
+    if (out_capture_ms) *out_capture_ms = 0.0;
+    return true;
+#endif
+}
+
 static bool ensure_decode_graph_captured(Qwen4Engine* eng, double* out_capture_ms = nullptr) {
     if (!eng->opts.use_cuda_graph || eng->graph_captured) {
         if (out_capture_ms) *out_capture_ms = 0.0;
@@ -5137,16 +5302,26 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
             return false;
         }
         if (use_dflash2 && max_new_tokens > 1u) {
-            const uint32_t k_start = eng->opts.dflash2_adaptive ? 0u : df_max_draft;
-            const uint32_t k_end   = std::min<uint32_t>(df_max_draft, max_new_tokens - 1u);
-            for (uint32_t kc = k_start; kc <= k_end; ++kc) {
-                if (!eng->df_verify_graph_captured[kc]) {
-                    double ck = 0.0;
-                    if (!ensure_df_verify_graph_captured(eng, kc, true, &ck)) {
-                        if (dump_fp) fclose(dump_fp);
-                        return false;
+            if (!eng->df_switch_graph_captured) {
+                double cs = 0.0;
+                if (!ensure_df_switch_graph_captured(eng, &cs)) {
+                    if (dump_fp) fclose(dump_fp);
+                    return false;
+                }
+                c2 += cs;
+            }
+            if (!eng->df_switch_graph_captured) {
+                const uint32_t k_start = eng->opts.dflash2_adaptive ? 0u : df_max_draft;
+                const uint32_t k_end   = std::min<uint32_t>(df_max_draft, max_new_tokens - 1u);
+                for (uint32_t kc = k_start; kc <= k_end; ++kc) {
+                    if (!eng->df_verify_graph_captured[kc]) {
+                        double ck = 0.0;
+                        if (!ensure_df_verify_graph_captured(eng, kc, true, &ck)) {
+                            if (dump_fp) fclose(dump_fp);
+                            return false;
+                        }
+                        c2 += ck;
                     }
-                    c2 += ck;
                 }
             }
             if (use_mtp_fallback && !eng->mtp_df_graph_captured) {
@@ -5193,6 +5368,9 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
             23.09f + nvfp4_shift, 24.69f + nvfp4_shift, 25.76f + nvfp4_shift,
             26.97f + nvfp4_shift, 27.86f + nvfp4_shift
         };
+        bool     draft_precomputed = false;
+        bool     draft_ev_valid[2] = {false, false};
+        uint32_t draft_ev_idx      = 0u;
         std::vector<float> df_verify_logits;
         while (output_tokens.size() < max_new_tokens && eng->pos < eng->opts.max_ctx) {
             if (qwen4_is_eos_token(cur_tok, eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1)) break;
@@ -5201,6 +5379,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
             const uint32_t kd_max    = std::min({df_max_draft, remaining > 0 ? remaining - 1u : 0u, room > 0 ? room - 1u : 0u});
 
             if (kd_max == 0u) {
+                draft_precomputed = false;
                 int32_t next_tok = 0;
                 const bool want_step_logits = (dump_fp != nullptr && dump_all_steps);
                 if (!qwen4_engine_decode_step(eng, cur_tok, &next_tok, want_step_logits ? host_logits.data() : nullptr)) {
@@ -5286,6 +5465,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
             /* Active MTP-1 fallback window: skip dflash2_propose completely (~18.4 ms/cyc)! */
             if (mtp_fb_active && !suffix_hit && !want_verify_logits &&
                 mtp_fb_remaining > 0u && eng->mtp_df_graph_captured) {
+                draft_precomputed = false;
                 --mtp_fb_remaining;
                 if (mtp_fb_remaining == 0u) was_mtp_probe = true;
                 if (!run_mtp1_fallback_cycle()) {
@@ -5299,6 +5479,164 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                 continue;
             }
 
+            /* Fast CUDA 13.5 Conditional SWITCH Graph + 1-Round-Ahead Async Overlap path! */
+            const bool use_switch =
+                !suffix_hit && use_dflash2 && eng->opts.use_cuda_graph &&
+                !want_verify_logits && eng->df_switch_graph_captured;
+
+            if (use_switch) {
+                if (stats) stats->dflash2_hits += 1u;
+                const uint32_t cur_ev = draft_ev_idx;
+                if (!draft_precomputed) {
+                    if (stats && eng->ev_df_draft_start[cur_ev] && eng->ev_df_draft_end[cur_ev]) {
+                        CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_start[cur_ev], eng->stream));
+                        draft_ev_valid[cur_ev] = true;
+                    }
+                    if (!dflash2_propose(eng->dflash2, cur_tok, (int64_t)pos0, eng->stream)) {
+                        if (dump_fp) fclose(dump_fp);
+                        return false;
+                    }
+                    if (draft_ev_valid[cur_ev]) {
+                        CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_end[cur_ev], eng->stream));
+                    }
+                }
+                draft_precomputed = false;
+
+                /* Enqueue SWITCH verify directly on GPU — ZERO host sync after draft! */
+                eng->h_df_sw_in_pinned->anchor_token = cur_tok;
+                eng->h_df_sw_in_pinned->pos0         = pos0;
+                eng->h_df_sw_in_pinned->kd_min       = eng->opts.dflash2_adaptive ? (mtp_fb_active ? 1u : 0u) : kd_max;
+                eng->h_df_sw_in_pinned->kd_max       = kd_max;
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_df_sw_in, eng->h_df_sw_in_pinned,
+                                           sizeof(DFlash2SwitchInput), cudaMemcpyHostToDevice, eng->stream));
+                CUDA_CHECK(cudaGraphLaunch(eng->df_switch_graph_exec, eng->stream));
+                CUDA_CHECK(cudaMemcpyAsync(eng->h_df_vst_pinned, eng->d_df_vst,
+                                           sizeof(DFlash2VerifyState), cudaMemcpyDeviceToHost, eng->stream));
+                CUDA_CHECK(cudaEventRecord(eng->ev_df_verify_done, eng->stream));
+
+                /* 1-Round-Ahead Async Overlap: enqueue next round's graphed tap commit + draft pass BEFORE CPU sync! */
+                const bool do_overlap =
+                    !mtp_fb_active &&
+                    (remaining > df_max_draft + 1u) &&
+                    (room > df_max_draft + 1u);
+                if (do_overlap) {
+                    if (!dflash2_commit_taps_from_vst_and_prep(
+                            eng->dflash2, eng->d_df_vst, eng->d_dflash2_taps, eng->stream)) {
+                        if (dump_fp) fclose(dump_fp);
+                        return false;
+                    }
+                    const uint32_t next_ev = cur_ev ^ 1u;
+                    if (stats && eng->ev_df_draft_start[next_ev] && eng->ev_df_draft_end[next_ev]) {
+                        CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_start[next_ev], eng->stream));
+                        draft_ev_valid[next_ev] = true;
+                    }
+                    if (!dflash2_launch_draft_only(eng->dflash2, eng->stream)) {
+                        if (dump_fp) fclose(dump_fp);
+                        return false;
+                    }
+                    if (draft_ev_valid[next_ev]) {
+                        CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_end[next_ev], eng->stream));
+                    }
+                    draft_precomputed = true;
+                    draft_ev_idx = next_ev;
+                }
+
+                /* Sync ONLY on verify+D2H event while GPU is already running round r+1's commit+draft! */
+                CUDA_CHECK(cudaEventSynchronize(eng->ev_df_verify_done));
+
+                if (draft_ev_valid[cur_ev]) {
+                    float dms = 0.0f;
+                    if (cudaEventElapsedTime(&dms, eng->ev_df_draft_start[cur_ev], eng->ev_df_draft_end[cur_ev]) == cudaSuccess) {
+                        stats->dflash2_draft_ms += (double)dms;
+                    }
+                    draft_ev_valid[cur_ev] = false;
+                }
+
+                const uint32_t kd    = eng->h_df_vst_pinned->kd;
+                const uint32_t n_acc = (kd == 0u) ? 0u : eng->h_df_vst_pinned->n_acc;
+                if (stats) {
+                    stats->mtp_drafted  += kd;
+                    stats->mtp_accepted += n_acc;
+                    stats->mtp_cycles   += 1u;
+                }
+
+                eng->pos = pos0 + n_acc + 1u;
+                if (use_suffix) {
+                    eng->suffix_index.append((int)(pos0 + 1u), eng->h_df_vst_pinned->ver_argmax, n_acc + 1u);
+                }
+
+                if (mtp_fb_active) {
+                    ++df_cycles_seen;
+                    const float cur_rate = (float)(n_acc + 1u) / df_cost_ms[std::min<uint32_t>(kd, 7u)];
+                    ema_df_rate = 0.80f * ema_df_rate + 0.20f * cur_rate;
+                    if (df_cycles_seen >= 3u && ema_df_rate >= 0.130f) {
+                        mtp_fb_active = false;
+                    } else if (n_acc <= 1u) {
+                        ++low_acc_streak;
+                        const bool enter_fb =
+                            (was_mtp_probe && ema_df_rate < 0.084f) ||
+                            (df_cycles_seen >= 6u && ema_df_rate < 0.080f) ||
+                            (low_acc_streak >= 6u && ema_df_rate < 0.084f);
+                        if (enter_fb) {
+                            mtp_fb_remaining = mtp_fb_window;
+                            mtp_fb_window = std::min<uint32_t>(16u, mtp_fb_window + 2u);
+                            low_acc_streak = 0u;
+                        }
+                    } else {
+                        low_acc_streak = 0u;
+                        mtp_fb_window = 10u;
+                        if (was_mtp_probe) ema_df_rate = std::max(ema_df_rate, 0.096f);
+                    }
+                    was_mtp_probe = false;
+                }
+
+                bool hit_eos = false;
+                for (uint32_t i = 0; i <= n_acc && output_tokens.size() < max_new_tokens; ++i) {
+                    const int32_t tok = eng->h_df_vst_pinned->ver_argmax[i];
+                    output_tokens.push_back(tok);
+                    cur_tok = tok;
+                    if (qwen4_is_eos_token(tok, eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1)) {
+                        hit_eos = true;
+                        break;
+                    }
+                }
+                if (hit_eos || output_tokens.size() >= max_new_tokens || eng->pos >= eng->opts.max_ctx) break;
+
+                if (!do_overlap) {
+                    if (!dflash2_commit_taps_from_vst_and_prep(
+                            eng->dflash2, eng->d_df_vst, eng->d_dflash2_taps, eng->stream)) {
+                        if (dump_fp) fclose(dump_fp);
+                        return false;
+                    }
+                    if (mtp_fb_active && kd > 0u) {
+                        const size_t row_bytes = (size_t)hc_dim * sizeof(float);
+                        const uint32_t n_abs = n_acc + 1u;
+                        CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_absorb_R, eng->d_mtp_tail_R,
+                                                   row_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+                        if (n_acc > 0u) {
+                            CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_absorb_R + hc_dim, eng->d_R,
+                                                       (size_t)n_acc * row_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+                        }
+                        for (uint32_t a_off = 0u; a_off < n_abs; a_off += 4u) {
+                            const uint32_t n_ch = std::min<uint32_t>(4u, n_abs - a_off);
+                            if (!run_mtp_forward(eng, eng->d_mtp_absorb_R + (uint64_t)a_off * hc_dim,
+                                                 eng->h_df_vst_pinned->vtoks + a_off,
+                                                 n_ch, pos0 - 1u + a_off, true, false, nullptr, nullptr)) {
+                                if (dump_fp) fclose(dump_fp);
+                                return false;
+                            }
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_tail_R, eng->d_R + (uint64_t)n_acc * hc_dim,
+                                                   row_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+                    }
+                }
+                continue;
+            }
+
+            /* Fallback / Suffix / Eager / Dump-Logits path */
+            draft_precomputed = false;
+            draft_ev_valid[0] = false;
+            draft_ev_valid[1] = false;
             uint32_t kd = suffix_hit ? (uint32_t)sm.count : kd_max;
             bool timed_draft = false;
 
@@ -5314,8 +5652,8 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                                            sizeof(DFlash2VerifyState), cudaMemcpyHostToDevice, eng->stream));
             } else {
                 if (stats) stats->dflash2_hits += 1u;
-                if (stats && eng->ev_df_draft_start && eng->ev_df_draft_end) {
-                    CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_start, eng->stream));
+                if (stats && eng->ev_df_draft_start[0] && eng->ev_df_draft_end[0]) {
+                    CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_start[0], eng->stream));
                     timed_draft = true;
                 }
                 if (!dflash2_propose(eng->dflash2, cur_tok, (int64_t)pos0, eng->stream)) {
@@ -5323,33 +5661,16 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                     return false;
                 }
                 if (timed_draft) {
-                    CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_end, eng->stream));
+                    CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_end[0], eng->stream));
                 }
                 if (eng->opts.dflash2_adaptive) {
                     const DFlash2PolicyResult pol = dflash2_read_policy(eng->dflash2, eng->stream);
                     if (timed_draft) {
                         float dms = 0.0f;
-                        if (cudaEventElapsedTime(&dms, eng->ev_df_draft_start, eng->ev_df_draft_end) == cudaSuccess) {
+                        if (cudaEventElapsedTime(&dms, eng->ev_df_draft_start[0], eng->ev_df_draft_end[0]) == cudaSuccess) {
                             stats->dflash2_draft_ms += (double)dms;
                         }
                         timed_draft = false;
-                    }
-                    /* Immediate low-confidence MTP-1 fallback when probing or already in sustained low-rate regime */
-                    if (mtp_fb_active && !want_verify_logits && eng->mtp_df_graph_captured &&
-                        pol.slot0_prob < 0.22f && (was_mtp_probe || (df_cycles_seen >= 6u && ema_df_rate < 0.080f))) {
-                        mtp_fb_remaining = mtp_fb_window;
-                        mtp_fb_window = std::min<uint32_t>(16u, mtp_fb_window + 2u);
-                        low_acc_streak = 0u;
-                        was_mtp_probe = false;
-                        if (!run_mtp1_fallback_cycle()) {
-                            if (output_tokens.size() >= max_new_tokens || eng->pos >= eng->opts.max_ctx ||
-                                qwen4_is_eos_token(cur_tok, eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1)) {
-                                break;
-                            }
-                            if (dump_fp) fclose(dump_fp);
-                            return false;
-                        }
-                        continue;
                     }
                     if (pol.recommended_kd < kd) kd = pol.recommended_kd;
                 }
@@ -5408,7 +5729,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
 
             if (timed_draft) {
                 float dms = 0.0f;
-                if (cudaEventElapsedTime(&dms, eng->ev_df_draft_start, eng->ev_df_draft_end) == cudaSuccess) {
+                if (cudaEventElapsedTime(&dms, eng->ev_df_draft_start[0], eng->ev_df_draft_end[0]) == cudaSuccess) {
                     stats->dflash2_draft_ms += (double)dms;
                 }
             }
@@ -5671,6 +5992,9 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
         }
     }
     const double td1 = now_sec();
+    if (use_df_loop) {
+        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+    }
 
     if (dump_fp) fclose(dump_fp);
     if (stats) {
