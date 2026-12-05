@@ -11,6 +11,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 PR_SET_PDEATHSIG = 1
@@ -70,12 +71,14 @@ def main() -> int:
     log_file = sys.argv[2]
     cmd = sys.argv[3:]
 
-    # Put supervisor itself in its own session while keeping sparkles_server as a direct,
-    # non-detached child bound by PR_SET_PDEATHSIG(SIGKILL).
-    try:
-        os.setsid()
-    except OSError:
-        pass
+    tee_stdout = os.environ.get("SPARKLES_SUPERVISOR_TEE", "") == "1"
+
+    # Put supervisor itself in its own session when detached; keep Rex PTY session when teeing.
+    if not tee_stdout:
+        try:
+            os.setsid()
+        except OSError:
+            pass
 
     my_pid = os.getpid()
     atomic_write(os.path.join(state_dir, "supervisor.starttime"), read_proc_starttime(my_pid) + "\n")
@@ -101,21 +104,50 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
+    if tee_stdout:
+        signal.signal(signal.SIGHUP, _on_signal)
 
     def write_exit_record(child_pid: int, child_start: str, rc: int) -> None:
         payload = json.dumps({"pid": child_pid, "starttime": child_start, "exit_code": rc}) + "\n"
         atomic_write(os.path.join(state_dir, "server.exit"), payload)
 
     start_time = ""
+    tee_thread: threading.Thread | None = None
     try:
         with open(log_file, "wb") as lf:
             publishing = True
             proc = subprocess.Popen(
                 cmd,
-                stdout=lf,
+                stdout=(subprocess.PIPE if tee_stdout else lf),
                 stderr=subprocess.STDOUT,
                 preexec_fn=_make_pdeathsig_preexec(my_pid),
             )
+            if tee_stdout and proc.stdout is not None:
+                def _tee_loop(src, dst_file):
+                    out_buf = sys.stdout.buffer
+                    try:
+                        while True:
+                            chunk = src.read1(4096) if hasattr(src, "read1") else src.read(4096)
+                            if not chunk:
+                                break
+                            try:
+                                dst_file.write(chunk)
+                                dst_file.flush()
+                            except OSError:
+                                pass
+                            try:
+                                out_buf.write(chunk)
+                                out_buf.flush()
+                            except OSError:
+                                pass
+                    finally:
+                        try:
+                            src.close()
+                        except OSError:
+                            pass
+
+                tee_thread = threading.Thread(target=_tee_loop, args=(proc.stdout, lf), daemon=True)
+                tee_thread.start()
             try:
                 if stop_requested_at is not None:
                     raise SystemExit(1)
@@ -126,6 +158,8 @@ def main() -> int:
             except BaseException:
                 publishing = False
                 rc = stop_and_reap(proc, timeout_s=3.0)
+                if tee_thread is not None:
+                    tee_thread.join(timeout=1.5)
                 try:
                     write_exit_record(proc.pid, start_time, rc)
                 except OSError:
@@ -145,11 +179,15 @@ def main() -> int:
                         rc = proc.wait()
                         break
 
+            if tee_thread is not None:
+                tee_thread.join(timeout=2.0)
             write_exit_record(proc.pid, start_time, rc)
             return 0
     except BaseException:
         if proc is not None:
             rc = stop_and_reap(proc, timeout_s=3.0)
+            if tee_thread is not None:
+                tee_thread.join(timeout=1.5)
             try:
                 write_exit_record(proc.pid, start_time, rc)
             except OSError:

@@ -20,8 +20,11 @@ import http.server
 import json
 import math
 import os
+import secrets
+import shlex
 import shutil
 import signal
+import socket
 import socketserver
 import statistics
 import subprocess
@@ -47,6 +50,7 @@ from opencode_stress_tasks import (  # noqa: E402
     grade_sandbox_session,
     run_sandbox_unittest,
 )
+import rex_orch  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -535,28 +539,40 @@ def run_opencode_turn(
     title: str,
     session_id: str | None = None,
     timeout_s: float = 180.0,
+    server_url: str | None = None,
+    opencode_password: str | None = None,
 ) -> dict[str, Any]:
-    """Run one real `opencode run --standalone --archived --auto --format json` turn.
+    """Run one real `opencode run` turn (`--format json`).
+
+    Headless workers use `--standalone --archived`. Spotlight sessions pass `server_url`
+    (omitting `--standalone` and `--archived`) so a live native OpenCode TUI can attach
+    to the exact same session on `opencode serve` while preserving 100% of JSON trace capture.
     Delivers the prompt via stdin so arbitrarily large (128K/256K/1M) prompts never hit Linux ARG_MAX.
     """
-    cmd = [
-        oc_bin,
-        "run",
-        "--standalone",
-        "--archived",
+    cmd = [oc_bin, "run"]
+    if server_url:
+        cmd.extend(["--server", server_url])
+    else:
+        cmd.extend(["--standalone", "--archived"])
+    cmd.extend([
         "--auto",
         "--thinking",
-        "--title",
-        title,
         "--format",
         "json",
         "--agent",
         "coder",
         "--model",
         f"sparkles/{model_key}",
-    ]
+    ])
     if session_id:
         cmd.extend(["--session", session_id])
+    else:
+        cmd.extend(["--title", title])
+
+    env: dict[str, str] | None = None
+    if opencode_password:
+        env = os.environ.copy()
+        env["OPENCODE_PASSWORD"] = opencode_password
 
     t0 = time.monotonic()
     timed_out = False
@@ -565,6 +581,7 @@ def run_opencode_turn(
             cmd,
             input=prompt.encode("utf-8"),
             cwd=workdir,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout_s,
@@ -814,6 +831,367 @@ def _percentile(vals: list[float], pct: float) -> float | None:
     return round(s[f] + (s[c] - s[f]) * (k - f), 4)
 
 
+# ---------------------------------------------------------------------------
+# Rex Live Progress Stream & Wave-Scoped Spotlight Native OpenCode TUI
+# ---------------------------------------------------------------------------
+
+_PROGRESS_STOP_MARKER = "__SPARKLES_OPENCODE_STRESS_EOF__"
+
+
+def _pick_free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def format_turn_progress_line(
+    task_id: str,
+    turn_label: str,
+    turn_res: dict[str, Any] | None,
+    *,
+    spotlight: bool = False,
+    grader: dict[str, Any] | None = None,
+) -> str:
+    """Render a concise, low-volume 1-line-per-turn progress summary (zero PTY overhead)."""
+    star = "★ " if spotlight else ""
+    if turn_res is None:
+        return f"[{task_id}] {star}{turn_label} SKIPPED"
+
+    tools = [str(tu.get("tool") or "") for tu in (turn_res.get("tool_uses") or []) if tu.get("tool")]
+    if tools:
+        shown = tools[:6]
+        tool_chain = "→".join(shown) + (f"→+{len(tools) - 6}" if len(tools) > 6 else "")
+    else:
+        tool_chain = "text-only"
+
+    elapsed = float(turn_res.get("elapsed_s") or 0.0)
+    toks = turn_res.get("tokens") or {}
+    out_toks = int(toks.get("output") or 0) + int(toks.get("reasoning") or 0)
+    cache_read = int((toks.get("cache") or {}).get("read") or 0)
+    tok_s_str = f"{(out_toks / elapsed):.0f} tok/s" if (out_toks > 0 and elapsed > 0.05) else f"{elapsed:.1f}s"
+
+    parts = [f"[{task_id}] {star}{turn_label} {tool_chain}"]
+    if grader is not None:
+        ut = "unittest PASS" if grader.get("unittest_passed") else "unittest FAIL"
+        parts.append(ut)
+        if not grader.get("passed"):
+            parts.append("GRADE=FAIL")
+    elif turn_res.get("returncode") != 0 or turn_res.get("errors"):
+        parts.append(f"ERR(rc={turn_res.get('returncode')})")
+    parts.append(tok_s_str)
+    parts.append(f"cache.read={cache_read:,}")
+    return " · ".join(parts)
+
+
+class ProgressLogger:
+    """Thread-safe 1-line-per-turn progress emitter writing to stdout + optional Rex progress pane."""
+
+    def __init__(
+        self,
+        log_path: str,
+        *,
+        orch: rex_orch.RexOrchestrator | None = None,
+        window_label: str = "opencode-stress",
+        keep_open_on_fail: bool = True,
+    ) -> None:
+        self.log_path = log_path
+        self.orch = orch
+        self.window_label = window_label
+        self.keep_open_on_fail = keep_open_on_fail
+        self._lock = threading.Lock()
+        self.window_id: str = ""
+        self.block_id: str = ""
+        self.created_window: bool = False
+        self._fh: Any = None
+
+    def start(self) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(self.log_path)), exist_ok=True)
+        self._fh = open(self.log_path, "w", encoding="utf-8", buffering=1)
+        if self.orch is not None:
+            try:
+                res = self.orch.open_in_window(
+                    self.window_label,
+                    [
+                        sys.executable,
+                        os.path.join(_SCRIPT_DIR, "rex_orch.py"),
+                        "follow-log",
+                        "--file",
+                        self.log_path,
+                        "--stop-marker",
+                        _PROGRESS_STOP_MARKER,
+                    ],
+                    block_label="stress-progress",
+                    split="below",
+                    ratio=50,
+                    keep_open=self.keep_open_on_fail,
+                    focus=False,
+                )
+                self.window_id = str(res.get("window_id") or "")
+                self.block_id = str(res.get("block_id") or "")
+                self.created_window = bool(res.get("created_window"))
+            except Exception as exc:
+                print(f"[opencode-stress] WARNING: failed to open Rex progress pane: {exc}", file=sys.stderr)
+
+    def emit(self, line: str) -> None:
+        with self._lock:
+            print(line, flush=True)
+            if self._fh is not None:
+                try:
+                    self._fh.write(line + "\n")
+                    self._fh.flush()
+                except OSError:
+                    pass
+
+    def stop(self, *, failed: bool = False) -> None:
+        with self._lock:
+            if self._fh is not None:
+                try:
+                    self._fh.write(_PROGRESS_STOP_MARKER + "\n")
+                    self._fh.flush()
+                    self._fh.close()
+                except OSError:
+                    pass
+                self._fh = None
+        if self.orch is not None and self.block_id:
+            if failed and self.keep_open_on_fail:
+                print(
+                    f"[opencode-stress] Preserved Rex panes in session '{self.orch.session}' "
+                    f"window '{self.window_label}' for failure inspection (run: rex attach {self.orch.session})",
+                    file=sys.stderr,
+                )
+                return
+            try:
+                self.orch.close_ephemeral(
+                    [self.block_id],
+                    window_id=self.window_id or None,
+                    created_window=self.created_window,
+                )
+            except Exception:
+                pass
+
+
+class SpotlightSession:
+    """Wave-scoped `opencode serve` + live native OpenCode TUI split in Rex (`--watch-tui`).
+
+    Starts a private localhost `opencode serve` inside `task.workdir` with an ephemeral
+    `OPENCODE_PASSWORD`, pre-creates the spotlight session via `opencode api session.create`,
+    attaches the live OpenCode TUI in a Rex split (`opencode --server <url> --session <sid> <dir>`
+    or `opencode mini --server <url> --session <sid>`), captures live `rex capture` proofs,
+    and guarantees zero orphaned `opencode serve` processes on teardown.
+    """
+
+    def __init__(
+        self,
+        oc_bin: str,
+        task: SandboxTask,
+        tier_trace_dir: str,
+        orch: rex_orch.RexOrchestrator,
+        window_id: str,
+        anchor_block_id: str,
+        *,
+        tui_mode: str = "full",
+        keep_open_on_fail: bool = True,
+    ) -> None:
+        self.oc_bin = oc_bin
+        self.task = task
+        self.tier_trace_dir = tier_trace_dir
+        self.orch = orch
+        self.window_id = window_id
+        self.anchor_block_id = anchor_block_id
+        self.tui_mode = tui_mode
+        self.keep_open_on_fail = keep_open_on_fail
+
+        self.port: int = 0
+        self.server_url: str = ""
+        self.password: str = ""
+        self.session_id: str | None = None
+        self.tui_block_id: str = ""
+        self.serve_proc: subprocess.Popen[bytes] | None = None
+        self.serve_log_path: str = os.path.join(tier_trace_dir, f"spotlight_{task.task_id}_serve.log")
+        self._serve_log_fh: Any = None
+        self._launcher_dir: str = ""
+        self.captures: dict[str, str] = {}
+        self.active: bool = False
+
+    def start(self) -> bool:
+        self.port = _pick_free_local_port()
+        self.server_url = f"http://127.0.0.1:{self.port}"
+        self.password = secrets.token_hex(16)
+        env = os.environ.copy()
+        env["OPENCODE_PASSWORD"] = self.password
+
+        os.makedirs(self.tier_trace_dir, exist_ok=True)
+        self._serve_log_fh = open(self.serve_log_path, "wb")
+        self.serve_proc = subprocess.Popen(
+            [self.oc_bin, "serve", "--hostname", "127.0.0.1", "--port", str(self.port)],
+            cwd=self.task.workdir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=self._serve_log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+        # Wait up to 15s for `opencode serve` TCP listener & auth readiness
+        ready = False
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if self.serve_proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.3):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.15)
+
+        if not ready:
+            self.stop(failed=False)
+            return False
+
+        # Pre-create the spotlight session so the live TUI attaches immediately BEFORE Turn 1 streams!
+        try:
+            r_api = subprocess.run(
+                [
+                    self.oc_bin,
+                    "--server",
+                    self.server_url,
+                    "api",
+                    "session.create",
+                    "-d",
+                    json.dumps({"title": self.task.task_id}),
+                ],
+                cwd=self.task.workdir,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10.0,
+            )
+            if r_api.returncode == 0 and r_api.stdout.strip().startswith("{"):
+                obj = json.loads(r_api.stdout)
+                data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+                if isinstance(data, dict) and data.get("id"):
+                    self.session_id = str(data["id"])
+        except Exception:
+            self.session_id = None
+
+        # Create a private 0700 launcher script OUTSIDE task.workdir so git status/glob stay spotless
+        # and OPENCODE_PASSWORD never appears in `rex` args or process argv.
+        self._launcher_dir = tempfile.mkdtemp(prefix="sparkles-oc-tui-")
+        os.chmod(self._launcher_dir, 0o700)
+        launcher_path = os.path.join(self._launcher_dir, "launch_tui.sh")
+        if self.tui_mode == "mini":
+            tui_argv = [self.oc_bin, "mini", "--server", self.server_url]
+            if self.session_id:
+                tui_argv.extend(["--session", self.session_id])
+        else:
+            tui_argv = [self.oc_bin, "--server", self.server_url]
+            if self.session_id:
+                tui_argv.extend(["--session", self.session_id])
+            tui_argv.append(self.task.workdir)
+
+        script_lines = [
+            "#!/usr/bin/env bash",
+            f"export OPENCODE_PASSWORD={shlex.quote(self.password)}",
+            'export TERM="${TERM:-xterm-256color}"',
+            "exec " + " ".join(shlex.quote(a) for a in tui_argv),
+        ]
+        with open(launcher_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(script_lines) + "\n")
+        os.chmod(launcher_path, 0o700)
+
+        # Open dedicated live TUI split on the right of `opencode-stress` window
+        try:
+            sp = self.orch.split_pane(
+                self.window_id,
+                [launcher_path],
+                split="right",
+                ratio=58,
+                anchor_block_id=self.anchor_block_id or None,
+                label=f"tui-{self.task.tier}",
+                cwd=self.task.workdir,
+                keep_open=self.keep_open_on_fail,
+                focus=False,
+            )
+            self.tui_block_id = str(sp.get("block_id") or "")
+        except Exception:
+            self.stop(failed=False)
+            return False
+
+        # Allow the native TUI ~1.5s to connect and subscribe to the session SSE stream
+        time.sleep(1.5)
+        self.active = True
+        return True
+
+    def capture_snapshot(self, tag: str) -> str:
+        """Capture current live OpenCode TUI screen via `rex capture` and persist to traces dir."""
+        if not self.tui_block_id:
+            return ""
+        text = self.orch.capture(self.tui_block_id, fmt="text", trim=True)
+        out_path = os.path.join(self.tier_trace_dir, f"spotlight_tui_{tag}_capture.txt")
+        try:
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.captures[tag] = out_path
+        except OSError:
+            pass
+        return text
+
+    def stop(self, *, failed: bool = False) -> None:
+        # 1. Close ephemeral TUI pane on pass (or keep open on failure for inspection)
+        if self.tui_block_id:
+            if not (failed and self.keep_open_on_fail):
+                try:
+                    self.orch.close_block(self.tui_block_id)
+                except Exception:
+                    pass
+                self.tui_block_id = ""
+
+        # 2. ALWAYS terminate `opencode serve` process group so zero orphaned servers ever leak!
+        proc = self.serve_proc
+        self.serve_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+
+        if self._serve_log_fh is not None:
+            try:
+                self._serve_log_fh.close()
+            except OSError:
+                pass
+            self._serve_log_fh = None
+
+        if self._launcher_dir:
+            shutil.rmtree(self._launcher_dir, ignore_errors=True)
+            self._launcher_dir = ""
+        self.active = False
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task.task_id,
+            "server_url": self.server_url,
+            "session_id": self.session_id,
+            "tui_mode": self.tui_mode,
+            "serve_log": self.serve_log_path,
+            "captures": dict(self.captures),
+            "attached": bool(self.captures),
+        }
+
+
 def run_tier(
     tier: str,
     concurrency: int,
@@ -827,6 +1205,12 @@ def run_tier(
     cancel_count: int,
     base_timeout_s: float,
     server_pid: int,
+    *,
+    progress: ProgressLogger | None = None,
+    orch: rex_orch.RexOrchestrator | None = None,
+    watch_tui: bool = False,
+    tui_mode: str = "full",
+    keep_open_on_fail: bool = True,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Execute one complete stress tier (all concurrent tasks + Turn 2 + cancel probes)."""
     tier_trace_dir = os.path.join(traces_root, tier)
@@ -874,19 +1258,71 @@ def run_tier(
     session_traces: list[dict[str, Any]] = []
     cancel_results: list[dict[str, Any]] = []
 
-    def _execute_one(task: SandboxTask) -> dict[str, Any]:
-        model_key = f"{model_id}-stoch" if task.temperature > 0.0 else model_id
-        _write_opencode_config(task.workdir, api_base_v1, model_id, ctx_limit=ctx_limit)
-
-        t1 = run_opencode_turn(
+    # Start wave-scoped spotlight `opencode serve` + live OpenCode TUI for tasks[0] when --rex --watch-tui
+    spotlight: SpotlightSession | None = None
+    spotlight_meta: dict[str, Any] | None = None
+    if watch_tui and orch is not None and progress is not None and progress.window_id and tasks:
+        sp_task = tasks[0]
+        _write_opencode_config(sp_task.workdir, api_base_v1, model_id, ctx_limit=ctx_limit)
+        cand_sp = SpotlightSession(
             oc_bin=oc_bin,
-            workdir=task.workdir,
-            prompt=task.turn1_prompt,
-            model_key=model_key,
-            title=f"{task.task_id}-t1",
-            session_id=None,
-            timeout_s=tier_timeout_s,
+            task=sp_task,
+            tier_trace_dir=tier_trace_dir,
+            orch=orch,
+            window_id=progress.window_id,
+            anchor_block_id=progress.block_id,
+            tui_mode=tui_mode,
+            keep_open_on_fail=keep_open_on_fail,
         )
+        if cand_sp.start():
+            spotlight = cand_sp
+            progress.emit(
+                f"=== [{tier}] spotlight LIVE TUI attached · {sp_task.task_id} · "
+                f"server={spotlight.server_url} · session={spotlight.session_id or 'auto'} · mode={tui_mode} ==="
+            )
+        else:
+            progress.emit(
+                f"=== [{tier}] WARNING: spotlight opencode serve failed to start; falling back to headless ==="
+            )
+
+    def _execute_one(task: SandboxTask) -> dict[str, Any]:
+        is_spotlight = (spotlight is not None and spotlight.active and task.task_id == spotlight.task.task_id)
+        model_key = f"{model_id}-stoch" if task.temperature > 0.0 else model_id
+        if not is_spotlight:
+            _write_opencode_config(task.workdir, api_base_v1, model_id, ctx_limit=ctx_limit)
+
+        midrun_stop = threading.Event()
+        midrun_thread: threading.Thread | None = None
+        if is_spotlight and spotlight is not None:
+            def _midrun_capture() -> None:
+                if not midrun_stop.wait(4.5):
+                    spotlight.capture_snapshot("midrun")
+
+            midrun_thread = threading.Thread(target=_midrun_capture, daemon=True)
+            midrun_thread.start()
+
+        try:
+            t1 = run_opencode_turn(
+                oc_bin=oc_bin,
+                workdir=task.workdir,
+                prompt=task.turn1_prompt,
+                model_key=model_key,
+                title=f"{task.task_id}-t1",
+                session_id=(spotlight.session_id if (is_spotlight and spotlight is not None) else None),
+                timeout_s=tier_timeout_s,
+                server_url=(spotlight.server_url if (is_spotlight and spotlight is not None) else None),
+                opencode_password=(spotlight.password if (is_spotlight and spotlight is not None) else None),
+            )
+        finally:
+            midrun_stop.set()
+            if midrun_thread is not None:
+                midrun_thread.join(timeout=2.0)
+
+        if progress is not None:
+            progress.emit(format_turn_progress_line(task.task_id, "T1", t1, spotlight=is_spotlight))
+        if is_spotlight and spotlight is not None:
+            time.sleep(0.4)
+            spotlight.capture_snapshot("turn1")
 
         t2: dict[str, Any] | None = None
         if t1.get("session_id") and t1.get("returncode") == 0:
@@ -898,10 +1334,19 @@ def run_tier(
                 title=f"{task.task_id}-t2",
                 session_id=t1["session_id"],
                 timeout_s=tier_timeout_s,
+                server_url=(spotlight.server_url if (is_spotlight and spotlight is not None) else None),
+                opencode_password=(spotlight.password if (is_spotlight and spotlight is not None) else None),
             )
+
+        if is_spotlight and spotlight is not None:
+            time.sleep(0.4)
+            spotlight.capture_snapshot("final")
 
         other_canaries = [c for c in all_canaries if c != task.canary_token]
         grader = grade_sandbox_session(task, t1, t2, other_canaries=other_canaries, require_turn2=True)
+
+        if progress is not None:
+            progress.emit(format_turn_progress_line(task.task_id, "T2", t2, spotlight=is_spotlight, grader=grader))
 
         # Strip mega-prompt text from saved trace so traces stay crisp & readable while lossless on outputs/events
         trace = {
@@ -912,6 +1357,7 @@ def run_tier(
             "seed": task.seed,
             "temperature": task.temperature,
             "canary_token": task.canary_token,
+            "spotlight": is_spotlight,
             "estimated_context_tokens": task.estimated_context_tokens,
             "target_source_files": task.target_source_files,
             "metadata": task.metadata,
@@ -925,6 +1371,7 @@ def run_tier(
         trace["trace_file"] = trace_path
         return trace
 
+    wave_exc: BaseException | None = None
     try:
         effective_cancels = cancel_count if tier == "burst" else 0
         total_workers = concurrency + effective_cancels
@@ -946,9 +1393,22 @@ def run_tier(
                 session_traces.append(fut.result())
             for cfut in cancel_futs:
                 cancel_results.append(cfut.result())
+    except BaseException as exc:
+        wave_exc = exc
+        raise
     finally:
         monitor_stop.set()
         mon_thread.join(timeout=2.0)
+        if spotlight is not None:
+            wave_failed = (
+                wave_exc is not None
+                or len(session_traces) != len(tasks)
+                or any(not tr.get("grader", {}).get("passed") for tr in session_traces)
+            )
+            if wave_failed and "final" not in spotlight.captures:
+                spotlight.capture_snapshot("fail")
+            spotlight_meta = spotlight.metadata()
+            spotlight.stop(failed=wave_failed)
         # Immediately clean up all temp sandboxes (especially critical for 1M mega-repos!)
         for t in tasks:
             t.cleanup()
@@ -1067,6 +1527,7 @@ def run_tier(
             if (health_before and health_after)
             else None
         ),
+        "spotlight": spotlight_meta,
     }
     return tier_summary, session_traces
 
@@ -1407,6 +1868,11 @@ def run_suite_against_url(
     timeout_s: float = 180.0,
     state_dir: str | None = None,
     server_pid: int = 0,
+    use_rex: bool = False,
+    rex_session: str = rex_orch.DEFAULT_SESSION,
+    watch_tui: bool | None = None,
+    tui_mode: str = "full",
+    keep_open_on_fail: bool = True,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     origin_url = normalize_origin_url(url)
     oc_bin = find_opencode_bin()
@@ -1432,16 +1898,42 @@ def run_suite_against_url(
         )
         tier_plans.append((tier, c, ctx_lim))
 
+    # Effective Rex + spotlight TUI orchestration (`--watch-tui` defaults ON whenever `--rex` is enabled)
+    eff_rex = bool(use_rex)
+    eff_watch_tui = eff_rex if watch_tui is None else (eff_rex and bool(watch_tui))
+    orch: rex_orch.RexOrchestrator | None = None
+    if eff_rex:
+        if rex_orch.rex_available():
+            orch = rex_orch.RexOrchestrator(session=rex_session)
+            orch.ensure_session()
+        else:
+            print(
+                "[opencode-stress] WARNING: --rex requested but `/usr/bin/rex` is unavailable; continuing headless",
+                file=sys.stderr,
+            )
+            eff_rex = False
+            eff_watch_tui = False
+
+    progress = ProgressLogger(
+        log_path=os.path.join(out_root, "live_progress.log"),
+        orch=orch,
+        window_label="opencode-stress",
+        keep_open_on_fail=keep_open_on_fail,
+    )
+    progress.start()
+
     proxy = TelemetryProxy(origin_url)
     proxy.start()
     tier_summaries: dict[str, dict[str, Any]] = {}
     all_traces: list[dict[str, Any]] = []
+    suite_exc: BaseException | None = None
+    gate: dict[str, Any] | None = None
     try:
         for tier, c, ctx_lim in tier_plans:
             eff_cancels = cancel_count if cancel_count >= 0 else (min(4, max(1, c // 4)) if (tier == "burst" and c >= 3) else 0)
-            print(
-                f"[opencode-stress] Tier '{tier}': concurrency=c{c}, ctx_limit={ctx_lim}, "
-                f"cancel_probes={eff_cancels}, model={model_id}, target={origin_url}"
+            progress.emit(
+                f"=== [{tier}] wave start · c{c} · ctx={ctx_lim:,} · cancels={eff_cancels} "
+                f"· model={model_id} · tui={'LIVE' if eff_watch_tui else 'off'} ==="
             )
             tsum, traces = run_tier(
                 tier=tier,
@@ -1456,24 +1948,41 @@ def run_suite_against_url(
                 cancel_count=eff_cancels,
                 base_timeout_s=timeout_s,
                 server_pid=pid,
+                progress=progress,
+                orch=orch,
+                watch_tui=eff_watch_tui,
+                tui_mode=tui_mode,
+                keep_open_on_fail=keep_open_on_fail,
             )
             tier_summaries[tier] = tsum
             all_traces.extend(traces)
-            print(
-                f"[opencode-stress] Tier '{tier}' done in {tsum['elapsed_s']}s: "
-                f"pass={tsum['sessions_passed']}/{tsum['sessions_total']} "
-                f"unittest={tsum['unittest_passed']}/{tsum['sessions_total']} "
-                f"tools={tsum['tool_calls_valid']}/{tsum['tool_calls_total']} "
-                f"t2_cache_avg={tsum['turn2_cache_read_avg']} "
-                f"ttft_p50={tsum['ttft_p50_s']}s dec={tsum['decode_tok_s_avg']}tok/s "
-                f"5xx={tsum['http_5xx']} parse_err={tsum['parse_errors']} leaks={tsum['cross_session_leaks']}"
+            progress.emit(
+                f"=== [{tier}] DONE {tsum['elapsed_s']}s · "
+                f"pass={tsum['sessions_passed']}/{tsum['sessions_total']} · "
+                f"unittest={tsum['unittest_passed']}/{tsum['sessions_total']} · "
+                f"tools={tsum['tool_calls_valid']}/{tsum['tool_calls_total']} · "
+                f"t2_cache_avg={tsum['turn2_cache_read_avg']} · "
+                f"ttft_p50={tsum['ttft_p50_s']}s · dec={tsum['decode_tok_s_avg']} tok/s · "
+                f"5xx={tsum['http_5xx']} · parse_err={tsum['parse_errors']} · leaks={tsum['cross_session_leaks']} ==="
             )
+    except BaseException as exc:
+        suite_exc = exc
+        raise
     finally:
         proxy.stop()
+        if suite_exc is not None:
+            progress.stop(failed=True)
 
     health_final = probe_sparkles_health(origin_url)
     proc_final = read_proc_metrics(pid)
     gate = evaluate_gate(tier_summaries, health_final, proc_initial, proc_final)
+    progress.emit(
+        f"=== [opencode-stress] GATE {'PASS' if gate['all_passed'] else 'FAIL'} · "
+        f"sessions={gate['totals']['sessions_passed']}/{gate['totals']['sessions_total']} · "
+        f"5xx={gate['totals']['http_5xx']} · parse_err={gate['totals']['parse_errors']} · "
+        f"leaks={gate['totals']['cross_session_leaks']} · active_slots={gate['totals']['active_slots_final']} ==="
+    )
+    progress.stop(failed=(not gate["all_passed"]))
 
     summary = {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1481,6 +1990,12 @@ def run_suite_against_url(
         "model": model_id,
         "seed": seed,
         "tiers": tiers,
+        "rex": {
+            "enabled": eff_rex,
+            "session": rex_session if eff_rex else "",
+            "watch_tui": eff_watch_tui,
+            "tui_mode": tui_mode if eff_watch_tui else "",
+        },
         "token_estimator_mode": get_token_estimator().mode,
         "server_pid": pid,
         "proc_initial": proc_initial,
@@ -1626,6 +2141,24 @@ def run_cpu_selftest() -> int:
     finally:
         shutil.rmtree(cmp_dir, ignore_errors=True)
 
+    # 4. Verify live 1-line-per-turn progress formatting & rex_orch pure-CPU + live Rex checks
+    p_line = format_turn_progress_line(
+        "burst_00_ratelimit",
+        "T1",
+        {
+            "returncode": 0,
+            "elapsed_s": 4.0,
+            "tool_uses": [{"tool": "grep"}, {"tool": "read"}, {"tool": "edit"}, {"tool": "shell"}],
+            "tokens": {"output": 400, "reasoning": 72, "cache": {"read": 4512}},
+        },
+        spotlight=True,
+        grader={"passed": True, "unittest_passed": True},
+    )
+    for tok in ("[burst_00_ratelimit]", "★", "grep→read→edit→shell", "unittest PASS", "118 tok/s", "cache.read=4,512"):
+        assert tok in p_line, f"Missing {tok!r} in progress line: {p_line!r}"
+    print(f"[self-test] Live progress line format OK: {p_line}")
+    assert rex_orch.run_selftest() == 0, "rex_orch self-test failed!"
+
     print("[self-test] ALL PURE-CPU SELF-TESTS PASSED!")
     return 0
 
@@ -1651,6 +2184,11 @@ def drive_opencode_stress_feature(
     compare_baseline: str = "",
     state_dir: str | None = None,
     timeout_s: float = 180.0,
+    use_rex: bool = False,
+    rex_session: str = rex_orch.DEFAULT_SESSION,
+    watch_tui: bool | None = None,
+    tui_mode: str = "full",
+    keep_open_on_fail: bool = True,
 ) -> None:
     selected_tiers = tiers or ["burst", "128k", "256k", "1m"]
     baseline_bundle: dict[str, Any] | None = None
@@ -1670,6 +2208,11 @@ def drive_opencode_stress_feature(
             c1m=c1m,
             cancel_count=cancel_count,
             timeout_s=timeout_s,
+            use_rex=use_rex,
+            rex_session=rex_session,
+            watch_tui=watch_tui,
+            tui_mode=tui_mode,
+            keep_open_on_fail=keep_open_on_fail,
         )
         baseline_bundle = build_baseline_bundle(base_sum, base_traces)
         base_bundle_path = save_baseline or os.path.join(evidence_dir, "opencode-stress", "baseline_bundle.json")
@@ -1695,6 +2238,11 @@ def drive_opencode_stress_feature(
         cancel_count=cancel_count,
         timeout_s=timeout_s,
         state_dir=state_dir,
+        use_rex=use_rex,
+        rex_session=rex_session,
+        watch_tui=watch_tui,
+        tui_mode=tui_mode,
+        keep_open_on_fail=keep_open_on_fail,
     )
     cand_bundle = build_baseline_bundle(summary, traces)
 
@@ -1771,6 +2319,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baseline-url", default="", help="Run same seeded tasks against baseline server (vLLM/SGLang/base Sparkles) & diff")
     ap.add_argument("--save-baseline", default="", help="Save run results as a reusable baseline JSON bundle")
     ap.add_argument("--compare-baseline", default="", help="Compare candidate run against a previously saved baseline JSON bundle")
+    ap.add_argument("--rex", action="store_true", help="Orchestrate live progress & spotlight OpenCode TUI inside Rex session")
+    ap.add_argument("--rex-session", default=rex_orch.DEFAULT_SESSION, help=f"Rex session name (default: {rex_orch.DEFAULT_SESSION})")
+    ap.add_argument("--watch-tui", dest="watch_tui", action="store_true", default=None, help="Attach real live native OpenCode TUI for wave spotlight session (default ON with --rex)")
+    ap.add_argument("--no-watch-tui", dest="watch_tui", action="store_false", help="Disable live OpenCode TUI split even when --rex is set")
+    ap.add_argument("--tui-mode", default="full", choices=["full", "mini"], help="Live OpenCode TUI flavor: full (`opencode`) or mini (`opencode mini`)")
+    ap.add_argument("--keep-open-on-fail", dest="keep_open_on_fail", action="store_true", default=True, help="Keep Rex panes open on wave/gate failure for inspection (default: true)")
+    ap.add_argument("--no-keep-open-on-fail", dest="keep_open_on_fail", action="store_false", help="Always close Rex panes even on failure")
     ap.add_argument("--self-test", action="store_true", help="Run pure-CPU self-tests (zero GPU) and exit")
     args = ap.parse_args(argv)
 
@@ -1783,6 +2338,7 @@ def main(argv: list[str] | None = None) -> int:
     tiers = ["burst"] if args.quick else parse_tiers_arg(args.tiers)
     max_batch = args.max_batch if args.max_batch > 0 else (4 if args.quick else 0)
     cancel_count = args.cancel_count if args.cancel_count >= 0 else (1 if args.quick else -1)
+    use_rex = bool(args.rex or (args.watch_tui is True))
 
     ev: dict[str, Any] = {"feature": "opencode-stress", "passed": False}
     try:
@@ -1803,6 +2359,11 @@ def main(argv: list[str] | None = None) -> int:
             compare_baseline=args.compare_baseline,
             state_dir=args.state_dir or None,
             timeout_s=args.timeout_s,
+            use_rex=use_rex,
+            rex_session=args.rex_session,
+            watch_tui=args.watch_tui,
+            tui_mode=args.tui_mode,
+            keep_open_on_fail=args.keep_open_on_fail,
         )
         ev["passed"] = True
         print(f"[opencode-stress] PASS -> {os.path.join(args.evidence_dir, 'opencode-stress', 'summary.json')}")

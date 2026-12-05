@@ -19,6 +19,12 @@ CHAT_TEMPLATE=""
 KV_FP8="1"
 KV_NVFP4="0"
 INDEXER_FP8="1"
+USE_REX="0"
+REX_SESSION="sparkles"
+REX_WINDOW="server"
+REX_HEALTH_PANE="1"
+REX_WATCH_TUI="1"
+REX_KEEP_OPEN_ON_FAIL="1"
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -44,6 +50,15 @@ while [[ $# -gt 0 ]]; do
     --dflash2-adaptive) EXTRA_ARGS+=(--dflash2-adaptive); shift 1 ;;
     --mtp)             EXTRA_ARGS+=(--mtp "$2"); shift 2 ;;
     --suffix-spec)     EXTRA_ARGS+=(--suffix-spec); shift 1 ;;
+    --rex)             USE_REX="1"; shift 1 ;;
+    --rex-session)     REX_SESSION="$2"; USE_REX="1"; shift 2 ;;
+    --rex-window)      REX_WINDOW="$2"; shift 2 ;;
+    --health-pane)     REX_HEALTH_PANE="1"; shift 1 ;;
+    --no-health-pane)  REX_HEALTH_PANE="0"; shift 1 ;;
+    --watch-tui)       REX_WATCH_TUI="1"; shift 1 ;;
+    --no-watch-tui)    REX_WATCH_TUI="0"; shift 1 ;;
+    --keep-open-on-fail) REX_KEEP_OPEN_ON_FAIL="1"; shift 1 ;;
+    --no-keep-open-on-fail) REX_KEEP_OPEN_ON_FAIL="0"; shift 1 ;;
     --extra-arg)       EXTRA_ARGS+=("$2"); shift 2 ;;
     --)                shift; EXTRA_ARGS+=("$@"); break ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -139,12 +154,53 @@ echo "${PORT}" > "${STATE_DIR}/server.port"
 
 # Lightweight supervisor owns sparkles_server as a direct child, records exact PID +
 # /proc/<pid>/stat starttime, reaps on startup failure, and captures the real exit code.
-python3 "${SCRIPT_DIR}/supervisor.py" "${STATE_DIR}" "${LOG_FILE}" "${CMD[@]}" </dev/null >/dev/null 2>&1 &
-SUP_PID=$!
+SUP_PID=""
+REX_WIN_ID=""
+REX_SRV_BID=""
+REX_CREATED_WIN="0"
 
-# Record initial supervisor identity atomically (O_EXCL) as fallback if supervisor stalls before writing its own files
-if [[ ! -f "${STATE_DIR}/supervisor.pid" ]]; then
+if [[ "${USE_REX}" == "1" ]]; then
+  REX_OPEN_ARGS=(
+    python3 "${SCRIPT_DIR}/rex_orch.py" open
+    --session "${REX_SESSION}"
+    --window "${REX_WINDOW}"
+    --label "sparkles-server"
+    --split below
+    --ratio 50
+    --cwd "${REPO_ROOT}"
+  )
+  if [[ "${REX_KEEP_OPEN_ON_FAIL}" == "1" ]]; then
+    REX_OPEN_ARGS+=(--keep-open)
+  fi
+  REX_OPEN_ARGS+=(-- env SPARKLES_SUPERVISOR_TEE=1 python3 "${SCRIPT_DIR}/supervisor.py" "${STATE_DIR}" "${LOG_FILE}" "${CMD[@]}")
+  REX_RES="$("${REX_OPEN_ARGS[@]}")"
+  read -r REX_WIN_ID REX_SRV_BID REX_CREATED_WIN < <(python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+print(d.get("window_id",""), d.get("block_id",""), "1" if d.get("created_window") else "0")
+' "${REX_RES}")
   python3 -c '
+import sys, os
+sys.path.insert(0, sys.argv[1])
+import rex_orch
+rex_orch.save_rex_state(sys.argv[2], {
+    "session": sys.argv[3],
+    "window_label": sys.argv[4],
+    "window_id": sys.argv[5],
+    "created_window": sys.argv[6] == "1",
+    "server_block_id": sys.argv[7],
+    "health_block_id": "",
+    "watch_tui": sys.argv[8] == "1",
+    "keep_open_on_fail": sys.argv[9] == "1",
+})
+' "${SCRIPT_DIR}" "${STATE_DIR}" "${REX_SESSION}" "${REX_WINDOW}" "${REX_WIN_ID}" "${REX_CREATED_WIN}" "${REX_SRV_BID}" "${REX_WATCH_TUI}" "${REX_KEEP_OPEN_ON_FAIL}"
+else
+  python3 "${SCRIPT_DIR}/supervisor.py" "${STATE_DIR}" "${LOG_FILE}" "${CMD[@]}" </dev/null >/dev/null 2>&1 &
+  SUP_PID=$!
+
+  # Record initial supervisor identity atomically (O_EXCL) as fallback if supervisor stalls before writing its own files
+  if [[ ! -f "${STATE_DIR}/supervisor.pid" ]]; then
+    python3 -c '
 import os, sys
 pid, state_dir = int(sys.argv[1]), sys.argv[2]
 def write_if_missing(path, text):
@@ -162,16 +218,17 @@ try:
 except OSError:
     pass
 ' "${SUP_PID}" "${STATE_DIR}"
+  fi
 fi
 
-# Wait up to 5s for supervisor to spawn server and write server.pid + server.starttime
+# Wait up to 10s for supervisor to spawn server and write server.pid + server.starttime
 READY_SPAWN=0
-for _ in $(seq 1 50); do
+for _ in $(seq 1 100); do
   if [[ -f "${STATE_DIR}/server.pid" && -f "${STATE_DIR}/server.starttime" ]]; then
     READY_SPAWN=1
     break
   fi
-  if ! kill -0 "${SUP_PID}" 2>/dev/null; then
+  if [[ -n "${SUP_PID}" ]] && ! kill -0 "${SUP_PID}" 2>/dev/null; then
     break
   fi
   sleep 0.1
@@ -179,7 +236,7 @@ done
 
 if [[ "${READY_SPAWN}" != "1" ]]; then
   echo "[launch] Supervisor failed to start sparkles_server; see ${LOG_FILE}" >&2
-  "${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" --evidence-dir "${EVIDENCE_DIR}" || true
+  "${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" --evidence-dir "${EVIDENCE_DIR}" --failed || true
   exit 1
 fi
 
@@ -190,16 +247,43 @@ for _ in $(seq 1 360); do
   if [[ -f "${STATE_DIR}/server.exit" ]] || ! kill -0 "${PID}" 2>/dev/null; then
     echo "[launch] sparkles_server (pid=${PID}) exited prematurely; see ${LOG_FILE}" >&2
     tail -n 30 "${LOG_FILE}" >&2 || true
-    "${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" --evidence-dir "${EVIDENCE_DIR}" || true
+    "${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" --evidence-dir "${EVIDENCE_DIR}" --failed || true
     exit 1
   fi
   if python3 "${SCRIPT_DIR}/doctor.py" --state-dir "${STATE_DIR}" --out "${EVIDENCE_DIR}/doctor.json" >/dev/null 2>&1; then
-    echo "[launch] Ready: pid=${PID} url=${URL} log=${LOG_FILE}"
+    if [[ "${USE_REX}" == "1" && "${REX_HEALTH_PANE}" == "1" && -n "${REX_WIN_ID}" ]]; then
+      HEALTH_RES="$(python3 "${SCRIPT_DIR}/rex_orch.py" open \
+        --session "${REX_SESSION}" \
+        --window "${REX_WIN_ID}" \
+        --anchor "${REX_SRV_BID}" \
+        --split right \
+        --ratio 42 \
+        --label "sparkles-health" \
+        --cwd "${REPO_ROOT}" \
+        -- python3 "${SCRIPT_DIR}/rex_orch.py" watch-health \
+           --url "${URL}" --state-dir "${STATE_DIR}" --interval 1.5 --exit-on-down || true)"
+      if [[ -n "${HEALTH_RES}" ]]; then
+        python3 -c '
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import rex_orch
+st = rex_orch.load_rex_state(sys.argv[2]) or {}
+d = json.loads(sys.argv[3])
+st["health_block_id"] = d.get("block_id", "")
+rex_orch.save_rex_state(sys.argv[2], st)
+' "${SCRIPT_DIR}" "${STATE_DIR}" "${HEALTH_RES}" || true
+      fi
+    fi
+    if [[ "${USE_REX}" == "1" ]]; then
+      echo "[launch] Ready (Rex '${REX_SESSION}' window '${REX_WINDOW}'): pid=${PID} url=${URL} log=${LOG_FILE}"
+    else
+      echo "[launch] Ready: pid=${PID} url=${URL} log=${LOG_FILE}"
+    fi
     exit 0
   fi
   sleep 0.25
 done
 
 echo "[launch] Timed out waiting for sparkles_server readiness; stopping pid=${PID} (see ${LOG_FILE})" >&2
-"${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" --evidence-dir "${EVIDENCE_DIR}" || true
+"${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" --evidence-dir "${EVIDENCE_DIR}" --failed || true
 exit 1

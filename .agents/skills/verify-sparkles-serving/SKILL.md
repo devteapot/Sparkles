@@ -46,6 +46,20 @@ mkdir -p "${STATE_DIR}" "${EVIDENCE_DIR}"
 
 Override paths if needed via `--model`, `--ple-fp8-file`, `--tokenizer-dir`, or `--port`.
 
+### Rex Live Session Mode (`--rex`)
+
+Pass `--rex` (and optionally `--rex-session sparkles`, `--no-health-pane`, `--no-keep-open-on-fail`) to `launch.sh` to run `sparkles_server` inside Rex session `sparkles` window `server` (left split) with a live `/health` + GB10 GPU/unified-RAM telemetry dashboard (right split, 1.5s cadence):
+
+```bash
+.agents/skills/verify-sparkles-serving/scripts/launch.sh \
+  --rex --rex-session sparkles \
+  --state-dir "${STATE_DIR}" \
+  --evidence-dir "${EVIDENCE_DIR}" \
+  --max-batch 8 --max-ctx 16384 --kv-pages 4096
+```
+
+Attach anytime with `rex attach sparkles`. `cleanup.sh` automatically closes the `/health` and server Rex panes on clean shutdown (preserving the server pane for inspection on failure while still stopping `sparkles_server` cleanly).
+
 ## 2. Doctor
 
 Run the read-only doctor check before the first drive and after any surprising failure:
@@ -120,13 +134,14 @@ Tear down ONLY the PID created by this run and remove `${STATE_DIR}` while leavi
 ## 6. Helpers
 
 All helper scripts live in `.agents/skills/verify-sparkles-serving/scripts/` and are executable:
-- `scripts/launch.sh` — builds/verifies binary, starts isolated `sparkles_server` via `supervisor.py`, waits for `doctor.py` ready (auto-cleans up on timeout/failure)
-- `scripts/supervisor.py` — lightweight launch supervisor recording exact PID, `/proc/<pid>/stat` start time, and real server exit code
+- `scripts/launch.sh` — builds/verifies binary, starts isolated `sparkles_server` via `supervisor.py` (optionally inside Rex session `sparkles` window `server` + `/health` telemetry split via `--rex`), waits for `doctor.py` ready (auto-cleans up on timeout/failure)
+- `scripts/rex_orch.py` — Rex session orchestrator (`sparkles` auto-ensure, labeled windows/splits, blocking `--wait` runs, `rex capture`, clean teardown, and live `/health` + GB10 GPU/RAM ANSI dashboard)
+- `scripts/supervisor.py` — lightweight launch supervisor recording exact PID, `/proc/<pid>/stat` start time, optional Rex PTY teeing (`SPARKLES_SUPERVISOR_TEE=1`), and real server exit code
 - `scripts/doctor.py` — read-only health/PID/model check
-- `scripts/drive.py` — strict HTTP/SSE behavioral driver & evidence recorder (persists requests, raw transcripts, and pass/fail verdicts) for all mapped features including `opencode-stress`
-- `scripts/opencode_stress.py` & `scripts/opencode_stress_tasks.py` — modular 4-tier real OpenCode coding-agent stress driver (`burst`, `128k`, `256k`, `1m`), transparent HTTP/SSE telemetry proxy, deterministic sandbox `unittest` grader, and backend-agnostic baseline trace-diff comparator
+- `scripts/drive.py` — strict HTTP/SSE behavioral driver & evidence recorder (persists requests, raw transcripts, and pass/fail verdicts) for all mapped features including `opencode-stress` (forwards `--rex`, `--rex-session`, `--watch-tui` / `--no-watch-tui`, `--tui-mode`)
+- `scripts/opencode_stress.py` & `scripts/opencode_stress_tasks.py` — modular 4-tier real OpenCode coding-agent stress driver (`burst`, `128k`, `256k`, `1m`), wave-scoped spotlight live native OpenCode TUI (`opencode serve` + `opencode --server ... --session <sid>`), concise 1-line-per-turn progress logging, transparent HTTP/SSE telemetry proxy, deterministic sandbox `unittest` grader, and backend-agnostic baseline trace-diff comparator
 - `scripts/run_vllm_baseline.sh` — helper to record reusable baseline bundles against vLLM, SGLang, any OpenAI-compatible URL, or conservative local base `sparkles_server`
-- `scripts/cleanup.sh` — start-time-verified PID-scoped `SIGTERM` teardown, real exit-code capture, and evidence-preservation check
+- `scripts/cleanup.sh` — start-time-verified PID-scoped `SIGTERM` teardown, Rex pane/window teardown (`rex.json`), real exit-code capture, and evidence-preservation check
 
 ## 7. Feature Map & Maintenance
 
