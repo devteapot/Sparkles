@@ -803,8 +803,8 @@ def run_tiered_dflash2_mtp1_and_precapture_e2e() -> None:
         assert h_init.get("batch_dflash2") is True and h_init.get("batch_dflash2_cap") == 4, (
             f"Expected batch_dflash2 cap=4, got {h_init}"
         )
-        assert h_init.get("batch_mtp") is True and h_init.get("batch_mtp_cap") == 8, (
-            f"Expected automatic Batched MTP-1 tiering cap=8 with --dflash2 & max-batch>=5, got {h_init}"
+        assert h_init.get("batch_mtp") is True and h_init.get("batch_mtp_cap") == 16, (
+            f"Expected automatic Batched MTP-1 tiering cap=16 with --dflash2 & max-batch=16, got {h_init}"
         )
         assert h_init.get("lazy_graph_captures", 0) == 0, f"Expected 0 lazy captures after warmup, got {h_init}"
 
@@ -914,6 +914,72 @@ def run_tiered_dflash2_mtp1_and_precapture_e2e() -> None:
               f"acc={100.0*c8_acc/c8_drafted:.1f}%)")
     finally:
         stop_server_clean(proc, "tiered-dflash2-mtp1-precapture")
+
+
+def run_b16_paged_mtp_e2e() -> None:
+    """Test 17: Live B=9..16 Batched MTP-1 + Paged MTP-1 KV Cache + 0 Lazy Captures (Sprint 11 Track A)."""
+    if not os.path.isdir(DFLASH2_DIR):
+        print(f"  [17] Skipping B=9..16 Paged MTP-1 E2E (missing {DFLASH2_DIR})")
+        return
+
+    proc, base, health = launch_and_wait_server(
+        [
+            "--max-batch", "16",
+            "--max-ctx", "8192",
+            "--kv-pages", "4096",
+            "--kv-nvfp4",
+            "--gdn-state-bf16",
+            "--dflash2", DFLASH2_DIR,
+            "--prefill-chunk", "2048",
+            "--prefix-cache-slots", "8",
+        ],
+        "b16-paged-mtp1",
+    )
+    try:
+        assert health["dflash2"] is True and health["batch_mtp"] is True
+        assert health["batch_mtp_cap"] == 16, f"Expected batch_mtp_cap=16, got {health}"
+        assert health.get("lazy_graph_captures", 0) == 0, f"Expected 0 lazy captures after warmup, got {health}"
+
+        topics = [
+            "Write a short C++17 ring buffer struct with push and pop.",
+            "Explain paged KV cache copy-on-write for shared prefixes.",
+            "Compare NVFP4 block-16 quantization with FP8 E4M3.",
+            "Summarize how speculative rejection sampling stays lossless.",
+        ]
+        c12_payloads = [
+            {
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": f"[c12 req {i}] " + topics[i % len(topics)]}],
+                "max_tokens": 96 if i < 8 else 48,
+                "temperature": 0.0 if (i % 2 == 0) else 0.6,
+                **({"top_p": 0.95, "seed": 7100 + i} if (i % 2 == 1) else {}),
+                "enable_thinking": False,
+                "ignore_eos": True,
+                "stream": True,
+            }
+            for i in range(12)
+        ]
+        h0 = http_get_json(f"{base}/health")
+        t0 = time.monotonic()
+        res = http_post_sse_wave(f"{base}/v1/chat/completions", c12_payloads)
+        wall = time.monotonic() - t0
+        h1 = http_get_json(f"{base}/health")
+
+        for i, r in enumerate(res):
+            assert r["saw_done"] and r["usage"]["completion_tokens"] == c12_payloads[i]["max_tokens"]
+        comp = sum(r["usage"]["completion_tokens"] for r in res)
+        tps = comp / max(wall, 1e-6)
+        mtp_steps = h1["spec_batch_mtp_steps"] - h0["spec_batch_mtp_steps"]
+        acc = h1["spec_accepted_tokens"] - h0["spec_accepted_tokens"]
+        assert mtp_steps > 0, f"Expected Batched MTP-1 on c12 wave, got mtp_steps={mtp_steps}"
+        assert acc > 0, f"Expected accepted tokens on c12 wave, got acc={acc}"
+        assert h1.get("lazy_graph_captures", 0) == 0, f"Expected 0 lazy captures on c12 wave, got {h1}"
+
+        print(f"  [17] Live B=9..16 Paged MTP-1 E2E OK: cap={health['batch_mtp_cap']}, "
+              f"gpu_gb={health['gpu_allocated_gb']:.2f}, c12_mixed={tps:.1f} agg tok/s "
+              f"(mtp_steps={mtp_steps}, acc={acc}, lazy_cap=0)")
+    finally:
+        stop_server_clean(proc, "b16-paged-mtp1")
 
 
 def main() -> int:
@@ -1217,13 +1283,14 @@ def main() -> int:
     run_high_concurrency_abort_e2e()
     run_mixed_stochastic_spec_e2e()
     run_tiered_dflash2_mtp1_and_precapture_e2e()
+    run_b16_paged_mtp_e2e()
 
     # Verify zero lingering sparkles_server processes after full E2E suite
     pg = subprocess.run(["pgrep", "-x", "sparkles_server"], capture_output=True, text=True)
     assert pg.returncode != 0 or not pg.stdout.strip(), (
         f"Lingering sparkles_server processes detected:\n{pg.stdout}"
     )
-    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (16/16, 0 lingering servers) ===")
+    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (17/17, 0 lingering servers) ===")
     return 0
 
 
