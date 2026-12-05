@@ -2170,6 +2170,141 @@ static bool test_p0_bf16_residual_and_hygiene() {
     return true;
 }
 
+/* ============================================================================
+ * Test 8: Batched Speculative Decoding (--batch 4 --mtp 1) Lossless Parity
+ *         vs --batch 4 --mtp 0 (CUDA Graph + Eager, Recipe-B NVFP4/FP8 & BF16,
+ *         exercising both mixed accept n_acc==1 and reject n_acc==0 rollback!)
+ * ============================================================================ */
+static bool test_batched_mtp1_lossless_parity() {
+    printf("[Test 8] Batched --batch 4 --mtp 1 lossless parity vs --batch 4 --mtp 0 (Graph + Eager)...\n");
+
+    auto run_case = [](const char* label, const Qwen4Config& c,
+                       uint32_t dt_exp, uint32_t dt_dense, uint32_t dt_hc_lm,
+                       bool vhead_tiled, bool kv_fp8, bool idx_fp8,
+                       uint32_t seed,
+                       const std::vector<std::vector<int32_t>>& prompts,
+                       uint32_t max_new_tokens,
+                       bool require_mixed_accept) -> bool
+    {
+        RefModel rm = build_synthetic_model(c, dt_exp, dt_dense, dt_hc_lm, vhead_tiled, seed);
+
+        auto make_opts = [&](uint32_t mtp_depth, bool use_graph) {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 128;
+            o.prefill_chunk = 16;
+            o.max_batch = (uint32_t)prompts.size();
+            o.mtp_depth = mtp_depth;
+            o.kv_fp8 = kv_fp8;
+            o.indexer_fp8 = idx_fp8;
+            o.use_cuda_graph = use_graph;
+            o.greedy = true;
+            return o;
+        };
+
+        std::vector<std::vector<int32_t>> ref_out, mtp_graph_out, mtp_eager_out;
+        Qwen4BenchStats st_ref{}, st_graph{}, st_eager{};
+
+        {
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, make_opts(0u, true), ptrs);
+            assert(eng != nullptr);
+            assert(qwen4_engine_generate_batch(eng, prompts, max_new_tokens, ref_out, &st_ref));
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+        {
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, make_opts(1u, true), ptrs);
+            assert(eng != nullptr);
+            assert(qwen4_engine_generate_batch(eng, prompts, max_new_tokens, mtp_graph_out, &st_graph));
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+        {
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, make_opts(1u, false), ptrs);
+            assert(eng != nullptr);
+            assert(qwen4_engine_generate_batch(eng, prompts, max_new_tokens, mtp_eager_out, &st_eager));
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+
+        const bool graph_ok = (ref_out == mtp_graph_out);
+        const bool eager_ok = (ref_out == mtp_eager_out);
+        const bool stats_ok = (st_graph.mtp_cycles > 0 && st_graph.mtp_drafted > 0 &&
+                               st_eager.mtp_cycles > 0 && st_eager.mtp_drafted > 0 &&
+                               st_graph.mtp_accepted == st_eager.mtp_accepted);
+        const bool mixed_ok = (!require_mixed_accept) ||
+                              (st_graph.mtp_accepted > 0 && st_graph.mtp_accepted < st_graph.mtp_drafted);
+
+        printf("  %s: B=%zu max_new=%u graph_match=%s eager_match=%s accepted=%llu/%llu (avg_acc=%.3f)\n",
+               label, prompts.size(), max_new_tokens,
+               graph_ok ? "YES" : "NO",
+               eager_ok ? "YES" : "NO",
+               (unsigned long long)st_graph.mtp_accepted,
+               (unsigned long long)st_graph.mtp_drafted,
+               st_graph.mtp_cycles > 0
+                   ? (double)(st_graph.mtp_accepted + st_graph.mtp_cycles) / (double)st_graph.mtp_cycles
+                   : 0.0);
+
+        if (!graph_ok || !eager_ok || !stats_ok || !mixed_ok) {
+            for (size_t s = 0; s < prompts.size(); ++s) {
+                if (ref_out[s] != mtp_graph_out[s] || ref_out[s] != mtp_eager_out[s]) {
+                    fprintf(stderr, "  MISMATCH session %zu:\n", s);
+                    fprintf(stderr, "    ref  : %s\n", qwen4_format_token_ids(ref_out[s]).c_str());
+                    fprintf(stderr, "    graph: %s\n", qwen4_format_token_ids(mtp_graph_out[s]).c_str());
+                    fprintf(stderr, "    eager: %s\n", qwen4_format_token_ids(mtp_eager_out[s]).c_str());
+                }
+            }
+            if (!mixed_ok) {
+                fprintf(stderr, "  FAIL: expected both accepted and rejected drafts in %s!\n", label);
+            }
+            return false;
+        }
+        return true;
+    };
+
+    /* 8A: Recipe-B NVFP4 + FP8 + FP8 KV/Idx, vhead_tiled=true, heterogeneous prompt lengths
+     *     (len=1, PLE EOS reset, sparse QSA boundary pos>=20) + odd & even max_new_tokens */
+    {
+        Qwen4Config c = make_tiny_config();
+        c.eos_token_id_0 = 9999;
+        c.eos_token_id_1 = 9998;
+        std::vector<std::vector<int32_t>> prompts = {
+            {7},
+            {11, 22, c.ple_eos_id, 33, 44, 55, 66},
+            {3, 14, 15, 92, 65, 35, 89, 79, 32, 38, 46, 26, 43, 38, 32, 79, 50, 28, 84, 19, 71, 69},
+            {101, 202, 303, 404, 12, 23, 34, 45, 56, 67, 78, 89}
+        };
+        if (!run_case("8A-RecipeB-even16", c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW,
+                      true, true, true, 8101, prompts, 16u, false)) return false;
+        if (!run_case("8A-RecipeB-odd15",  c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW,
+                      true, true, true, 8102, prompts, 15u, false)) return false;
+    }
+
+    /* 8B: Small-vocab (V=8) BF16 + Recipe-B mixed-accept stress test:
+     *     guarantees simultaneous n_acc==1 (commit + MTP KV absorb) & n_acc==0 (rollback) within the same batch! */
+    {
+        Qwen4Config c = make_tiny_config();
+        c.vocab_size = 8;
+        c.ple_eos_id = 7;
+        c.eos_token_id_0 = 9999;
+        c.eos_token_id_1 = 9998;
+        std::vector<std::vector<int32_t>> prompts = {
+            {1, 2, 3, 4, 5, 6},
+            {0, 7, 2, 4, 1, 3, 5, 6, 0, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6},
+            {5, 4, 3},
+            {2, 6, 1, 7, 0, 3, 5, 2, 4}
+        };
+        if (!run_case("8B-MixedAcc-BF16", c, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16,
+                      false, false, false, 8201, prompts, 20u, true)) return false;
+        if (!run_case("8B-MixedAcc-RecipeB-FP8KV", c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW,
+                      true, true, true, 8202, prompts, 20u, true)) return false;
+    }
+
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -2179,6 +2314,7 @@ int main() {
     if (!test_external_ple_shards_and_cli()) return 1;
     if (!test_batched_multisession_parity()) return 1;
     if (!test_p0_bf16_residual_and_hygiene()) return 1;
+    if (!test_batched_mtp1_lossless_parity()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }

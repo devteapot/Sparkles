@@ -31,10 +31,28 @@ struct DecodeControl {
 };
 
 static constexpr uint32_t MAX_BATCH_SESSIONS = 32u;
+static constexpr uint32_t MAX_BATCH_MTP      = 8u;
 
 struct BatchDecodeControl {
     int32_t  token_ids[MAX_BATCH_SESSIONS];
     uint32_t pos[MAX_BATCH_SESSIONS];
+};
+
+struct BatchMtpCycleInput {
+    int32_t  cur_tok[MAX_BATCH_MTP];
+    uint32_t pos0[MAX_BATCH_MTP];
+    uint32_t prev_n_acc[MAX_BATCH_MTP];
+    uint32_t has_pending_gdn_commit;
+    uint32_t rec_parity;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+struct BatchMtpCycleState {
+    int32_t  vtoks[2u * MAX_BATCH_MTP];      /* [0..B-1] = cur_tok, [B..2B-1] = GPU-written drafts */
+    int32_t  ver_argmax[2u * MAX_BATCH_MTP]; /* [0..B-1] = target[cur], [B..2B-1] = target[draft] */
+    uint32_t pos0[MAX_BATCH_MTP];            /* starting trunk pos per session */
+    uint32_t n_acc[MAX_BATCH_MTP];           /* accepted draft count per session (0 or 1) */
 };
 
 struct MtpCycleInput {
@@ -134,7 +152,63 @@ bool launch_pruned_lm_head_argmax(
     const uint4* d_plane01, const uint2* d_plane2, const uint2* d_plane3,
     const float4* d_meta01, const float4* d_meta23, const float2* d_r2_wn,
     const float* d_mu, const uint8_t* w_data, const float* w_scales,
-    const float* d_h, uint32_t M, uint32_t V, uint32_t V_full, cudaStream_t stream);
+    const float* d_h, uint32_t M, uint32_t V, uint32_t V_full, cudaStream_t stream,
+    bool force_tc = false);
+
+/* Batched Speculative Decoding (B in [2, 8], MTP-1) CUDA-Graph-safe helpers (in kernels_decode.cu) */
+void launch_batch_mtp_init_cycle(
+    BatchMtpCycleState* st, BatchDecodeControl* bctrl_draft,
+    const BatchMtpCycleInput* in, uint32_t B, cudaStream_t stream);
+
+void launch_batch_mtp_prep_verify_ctrl(
+    BatchDecodeControl* bctrl0, BatchDecodeControl* bctrl1,
+    const BatchMtpCycleState* st, uint32_t B, cudaStream_t stream);
+
+void launch_batch_mtp_ple_hash_gather_verify(
+    bool ple_is_fp8, float* d_ple_emb, int32_t* d_ple_prev_all, int32_t* d_snap_prev_all,
+    const void* ngram_table, const __half* ngram_scales,
+    const int32_t* d_vtoks, const int64_t* d_multipliers, const int64_t* d_head_offsets,
+    const int64_t* d_head_vocabs, uint32_t B, uint32_t ple_prev_stride,
+    uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t row_dim, int32_t ple_eos_id,
+    cudaStream_t stream);
+
+void launch_batch_mtp_ple_conv_verify(
+    float* R_buf, const float* d_ple_gated, const float* d_ple_normed,
+    float* d_ple_hist_all, float* d_snap_hist_all, const float* conv1d_w,
+    uint32_t B, uint32_t hc_dim, uint32_t K, uint32_t dilation, uint64_t ple_hist_stride,
+    cudaStream_t stream);
+
+void launch_batch_mtp_gdn_conv_silu_verify(
+    float* d_qkv, float* d_lin_hist_all, float* d_snap_hist_all, const float* conv1d_w,
+    uint32_t B, uint32_t conv_dim, uint32_t K, uint64_t lin_hist_stride,
+    cudaStream_t stream);
+
+bool launch_batch_mtp_gdn_scan_verify(
+    float* d_lin_o, float* d_lin_state_all,
+    const float* d_qkv, const float* d_ga, const float* d_gb,
+    float* d_rec_delta, float* d_rec_k, float* d_rec_decay,
+    const BatchMtpCycleInput* d_in,
+    uint64_t rec_delta_bank_stride, uint64_t rec_k_bank_stride, uint64_t rec_decay_bank_stride,
+    uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
+    uint64_t lin_state_stride, cudaStream_t stream);
+
+void launch_batch_mtp_eval_accept(
+    BatchMtpCycleState* st, uint32_t B, cudaStream_t stream);
+
+bool launch_batch_mtp_gdn_commit_recovery(
+    float* const* d_state_ptrs, const uint8_t* d_vhead_tiled,
+    const float* d_rec_delta, const float* d_rec_k, const float* d_rec_decay,
+    const uint32_t* d_n_acc, uint32_t B, uint32_t B_stride,
+    uint32_t num_gdn_layers, uint32_t Hk, uint32_t Hv, uint32_t Dl,
+    uint64_t lin_state_stride, cudaStream_t stream);
+
+void launch_batch_mtp_commit_conv_ple_tail(
+    float* const* d_lin_hist_ptrs, const float* d_batch_snap_hist,
+    uint32_t num_gdn_layers, uint32_t lin_hist_elems,
+    float* d_ple_hist_all, const float* d_batch_ple_snap_hist, uint32_t ple_hist_elems,
+    int32_t* d_ple_prev_all, const int32_t* d_batch_ple_snap_prev, uint32_t ple_prev_elems,
+    float* d_mtp_tail_R, const float* d_mtp_saved_R, uint32_t hc_dim,
+    const uint32_t* d_n_acc, uint32_t B, uint32_t B_stride, cudaStream_t stream);
 
 /* ============================================================================
  * 2. kernels_moe.cu: Router, Decode/Batch MoE, SM121 TC Prefill MoE, Reduce+HC
