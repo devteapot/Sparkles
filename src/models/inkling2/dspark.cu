@@ -639,6 +639,171 @@ dspark_ctx_kv_norm_rope_write_kernel(
     v_dst[d] = row_kv[kv_dim + h * 128u + d];
 }
 
+/* ============================================================================
+ * 4B. Multi-Slot Batch Metadata Staging & Batched Context Commit Kernels
+ * ============================================================================ */
+
+struct DSparkBatchMeta32 {
+    uint32_t slot_ids[32];
+    int32_t  vals_a[32];
+    int32_t  start_pos[32];
+};
+
+__global__ void __launch_bounds__(32)
+dspark_stage_batch_meta_kernel(
+    DSparkBatchMeta32 meta,
+    uint32_t B,
+    uint32_t* __restrict__ d_slot_ids,
+    int32_t* __restrict__ d_vals_a,
+    int32_t* __restrict__ d_start_pos)
+{
+    const uint32_t i = threadIdx.x;
+    if (i < B) {
+        d_slot_ids[i]  = meta.slot_ids[i];
+        d_vals_a[i]    = meta.vals_a[i];
+        d_start_pos[i] = meta.start_pos[i];
+    }
+}
+
+/* Batched DFlare 4-tap fusion for B slots, stride 8 tokens per slot (`d_taps_batch [B, 8, 4, H]`):
+ *   Grid: (8, 4, B), Block: 256. */
+__global__ void __launch_bounds__(256)
+dspark_dflare_fuse_batch_kernel(
+    DSparkCtxOutPtrs3 c_out,
+    __nv_bfloat16* __restrict__ d_f_rnn_pool, /* [max_slots, H] */
+    const __nv_bfloat16* __restrict__ taps_batch, /* [B, 8, 4, H] */
+    const uint32_t* __restrict__ d_slot_ids,
+    const uint32_t* __restrict__ d_accept_lens,
+    DSparkAlpha alpha,
+    DSparkNormPtrs4 norms,
+    uint32_t B,
+    uint32_t H,
+    float eps)
+{
+    __shared__ float s_u[kMaxHidden];
+    __shared__ float s_red[8];
+
+    const uint32_t p    = blockIdx.x; /* 0..7 */
+    const uint32_t dest = blockIdx.y; /* 0..3 */
+    const uint32_t b    = blockIdx.z; /* 0..B-1 */
+    if (b >= B || dest >= 4u) return;
+
+    const uint32_t alen = d_accept_lens[b];
+    if (p >= alen) return;
+    const bool is_last_tok = (p + 1u == alen);
+    if (dest == 3u && !is_last_tok) return;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    const __nv_bfloat16* w = nullptr;
+    __nv_bfloat16* c_dst_base = nullptr;
+    switch (dest) {
+        case 0u:
+            a0 = alpha.a[0][0]; a1 = alpha.a[0][1]; a2 = alpha.a[0][2]; a3 = alpha.a[0][3];
+            w = norms.w[0]; c_dst_base = c_out.c[0]; break;
+        case 1u:
+            a0 = alpha.a[1][0]; a1 = alpha.a[1][1]; a2 = alpha.a[1][2]; a3 = alpha.a[1][3];
+            w = norms.w[1]; c_dst_base = c_out.c[1]; break;
+        case 2u:
+            a0 = alpha.a[2][0]; a1 = alpha.a[2][1]; a2 = alpha.a[2][2]; a3 = alpha.a[2][3];
+            w = norms.w[2]; c_dst_base = c_out.c[2]; break;
+        default:
+            a0 = alpha.a[3][0]; a1 = alpha.a[3][1]; a2 = alpha.a[3][2]; a3 = alpha.a[3][3];
+            w = norms.w[3]; c_dst_base = nullptr; break;
+    }
+
+    const uint64_t row_idx = (uint64_t)b * DSPARK_BLOCK_SIZE + p;
+    const __nv_bfloat16* t0 = taps_batch + (row_idx * 4u + 0u) * H;
+    const __nv_bfloat16* t1 = taps_batch + (row_idx * 4u + 1u) * H;
+    const __nv_bfloat16* t2 = taps_batch + (row_idx * 4u + 2u) * H;
+    const __nv_bfloat16* t3 = taps_batch + (row_idx * 4u + 3u) * H;
+
+    float sum_sq = 0.0f;
+    for (uint32_t d = threadIdx.x; d < H; d += blockDim.x) {
+        const float v = fmaf(a0, __bfloat162float(t0[d]),
+                        fmaf(a1, __bfloat162float(t1[d]),
+                        fmaf(a2, __bfloat162float(t2[d]),
+                             a3 * __bfloat162float(t3[d]))));
+        s_u[d] = v;
+        sum_sq += v * v;
+    }
+
+    const float total_sq = block_sum(sum_sq, s_red);
+    const float inv_rms  = rsqrtf(total_sq / (float)H + eps);
+
+    __nv_bfloat16* dst = (c_dst_base != nullptr)
+        ? (c_dst_base + row_idx * H)
+        : (d_f_rnn_pool + (uint64_t)d_slot_ids[b] * H);
+
+    for (uint32_t d = threadIdx.x; d < H; d += blockDim.x) {
+        dst[d] = __float2bfloat16_rn(s_u[d] * inv_rms * __bfloat162float(w[d]));
+    }
+}
+
+/* Batched context KV norm + RoPE + scatter write into per-slot KV caches.
+ * Grid: (8, Hkv, B), Block: 128. */
+__global__ void __launch_bounds__(128)
+dspark_ctx_kv_norm_rope_write_batch_kernel(
+    __nv_bfloat16* __restrict__ k_cache_pool, /* [max_slots, kv_slots, kv_dim] */
+    __nv_bfloat16* __restrict__ v_cache_pool,
+    const __nv_bfloat16* __restrict__ kv_tmp, /* [B * 8, 2 * kv_dim] */
+    const __nv_bfloat16* __restrict__ k_norm_ctx,
+    const uint32_t* __restrict__ d_slot_ids,
+    const uint32_t* __restrict__ d_accept_lens,
+    const int32_t* __restrict__ d_start_positions,
+    DSparkDeviceParams* __restrict__ d_params_pool,
+    DSparkRopeFreqs rope,
+    uint32_t B,
+    uint32_t kv_dim,
+    uint32_t kv_slots,
+    bool is_local,
+    bool update_pos,
+    float eps)
+{
+    __shared__ float s_k[128];
+    __shared__ float s_red[4];
+
+    const uint32_t p = blockIdx.x; /* 0..7 */
+    const uint32_t h = blockIdx.y; /* 0..7 */
+    const uint32_t b = blockIdx.z; /* 0..B-1 */
+    const uint32_t d = threadIdx.x;
+    if (b >= B) return;
+
+    const uint32_t alen = d_accept_lens[b];
+    const uint32_t sid  = d_slot_ids[b];
+    const int32_t  spos = d_start_positions[b];
+
+    if (update_pos && p == 0u && h == 0u && d == 0u) {
+        d_params_pool[sid].pos = spos + (int32_t)alen;
+    }
+    if (p >= alen) return;
+
+    const uint32_t pos    = (uint32_t)(spos + (int32_t)p);
+    const uint32_t kv_idx = is_local ? (pos & (kv_slots - 1u)) : pos;
+    if (kv_idx >= kv_slots) return;
+
+    const uint64_t row_idx = (uint64_t)b * DSPARK_BLOCK_SIZE + p;
+    const __nv_bfloat16* row_kv = kv_tmp + row_idx * (2u * kv_dim);
+    const float kv = __bfloat162float(row_kv[h * 128u + d]);
+    const float total_sq = block_sum(kv * kv, s_red);
+    const float inv_rms  = rsqrtf(total_sq * (1.0f / 128.0f) + eps);
+    s_k[d] = __bfloat162float(__float2bfloat16_rn(kv * inv_rms * __bfloat162float(k_norm_ctx[d])));
+    __syncthreads();
+
+    const uint64_t slot_off = (uint64_t)sid * kv_slots * kv_dim;
+    __nv_bfloat16* k_dst = k_cache_pool + slot_off + (uint64_t)kv_idx * kv_dim + h * 128u;
+    __nv_bfloat16* v_dst = v_cache_pool + slot_off + (uint64_t)kv_idx * kv_dim + h * 128u;
+
+    if (d < 64u) {
+        const float lo = s_k[d];
+        const float hi = s_k[d + 64u];
+        float sv, cv;
+        sincosf((float)pos * rope.freq[d], &sv, &cv);
+        k_dst[d]       = __float2bfloat16_rn(lo * cv - hi * sv);
+        k_dst[d + 64u] = __float2bfloat16_rn(hi * cv + lo * sv);
+    }
+    v_dst[d] = row_kv[kv_dim + h * 128u + d];
+}
+
 __global__ void __launch_bounds__(32)
 dspark_set_pos_kernel(DSparkDeviceParams* params, int32_t new_pos) {
     if (threadIdx.x == 0u) params->pos = new_pos;
@@ -999,6 +1164,377 @@ dspark_attn_block8_merge_kernel(
         }
     }
     out[(uint64_t)tok * (Hq * 128u) + hq * 128u + d] = __float2bfloat16_rn(o_acc / l_all);
+}
+
+/* ============================================================================
+ * 5B. Batched Multi-Slot Draft Transformer & Attention Kernels (B >= 1)
+ * ============================================================================ */
+
+__global__ void __launch_bounds__(256)
+dspark_prep_block_input_batch_kernel(
+    __nv_bfloat16* __restrict__ x_out, /* [B * 8, H] */
+    const int32_t* __restrict__ d_anchor_tokens, /* [B] */
+    const __nv_bfloat16* __restrict__ target_embed,
+    const __nv_bfloat16* __restrict__ target_embed_norm,
+    const __nv_bfloat16* __restrict__ mask_embed,
+    uint32_t B,
+    uint32_t vocab_size,
+    uint32_t H,
+    float eps)
+{
+    __shared__ float s_u[kMaxHidden];
+    __shared__ float s_red[8];
+
+    const uint32_t tok = blockIdx.x; /* 0..7 */
+    const uint32_t b   = blockIdx.y; /* 0..B-1 */
+    if (tok >= DSPARK_BLOCK_SIZE || b >= B) return;
+    __nv_bfloat16* dst = x_out + ((uint64_t)b * DSPARK_BLOCK_SIZE + tok) * H;
+
+    if (tok == 0u) {
+        int32_t aid = d_anchor_tokens[b];
+        if (aid < 0) aid = 0;
+        if ((uint32_t)aid >= vocab_size) aid = (int32_t)(vocab_size - 1u);
+        const __nv_bfloat16* emb = target_embed + (uint64_t)(uint32_t)aid * H;
+        float sum_sq = 0.0f;
+        for (uint32_t d = threadIdx.x; d < H; d += blockDim.x) {
+            const float v = __bfloat162float(emb[d]);
+            s_u[d] = v;
+            sum_sq += v * v;
+        }
+        const float total_sq = block_sum(sum_sq, s_red);
+        const float inv_rms  = rsqrtf(total_sq / (float)H + eps);
+        for (uint32_t d = threadIdx.x; d < H; d += blockDim.x) {
+            dst[d] = __float2bfloat16_rn(s_u[d] * inv_rms * __bfloat162float(target_embed_norm[d]));
+        }
+    } else {
+        const uint4* src4 = (const uint4*)mask_embed;
+        uint4* dst4 = (uint4*)dst;
+        const uint32_t n4 = H >> 3;
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            dst4[i] = src4[i];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dspark_rmsnorm_rows_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ in,
+    const __nv_bfloat16* __restrict__ weight,
+    uint32_t T,
+    uint32_t H,
+    float eps)
+{
+    __shared__ float s_u[kMaxHidden];
+    __shared__ float s_red[8];
+
+    const uint32_t tok = blockIdx.x;
+    if (tok >= T) return;
+    const __nv_bfloat16* x = in  + (uint64_t)tok * H;
+    __nv_bfloat16* y       = out + (uint64_t)tok * H;
+
+    float sum_sq = 0.0f;
+    for (uint32_t d = threadIdx.x; d < H; d += blockDim.x) {
+        const float v = __bfloat162float(x[d]);
+        s_u[d] = v;
+        sum_sq += v * v;
+    }
+    const float total_sq = block_sum(sum_sq, s_red);
+    const float inv_rms  = rsqrtf(total_sq / (float)H + eps);
+    for (uint32_t d = threadIdx.x; d < H; d += blockDim.x) {
+        y[d] = __float2bfloat16_rn(s_u[d] * inv_rms * __bfloat162float(weight[d]));
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dspark_res_add_rmsnorm_rows_kernel(
+    __nv_bfloat16* __restrict__ res_io,
+    __nv_bfloat16* __restrict__ norm_out,
+    const __nv_bfloat16* __restrict__ delta,
+    const __nv_bfloat16* __restrict__ weight,
+    uint32_t T,
+    uint32_t H,
+    float eps)
+{
+    __shared__ float s_u[kMaxHidden];
+    __shared__ float s_red[8];
+
+    const uint32_t tok = blockIdx.x;
+    if (tok >= T) return;
+    __nv_bfloat16* r       = res_io   + (uint64_t)tok * H;
+    __nv_bfloat16* y       = norm_out + (uint64_t)tok * H;
+    const __nv_bfloat16* d = delta    + (uint64_t)tok * H;
+
+    float sum_sq = 0.0f;
+    for (uint32_t i = threadIdx.x; i < H; i += blockDim.x) {
+        const __nv_bfloat16 u_bf = __float2bfloat16_rn(__bfloat162float(r[i]) + __bfloat162float(d[i]));
+        r[i] = u_bf;
+        const float v = __bfloat162float(u_bf);
+        s_u[i] = v;
+        sum_sq += v * v;
+    }
+    const float total_sq = block_sum(sum_sq, s_red);
+    const float inv_rms  = rsqrtf(total_sq / (float)H + eps);
+    for (uint32_t i = threadIdx.x; i < H; i += blockDim.x) {
+        y[i] = __float2bfloat16_rn(s_u[i] * inv_rms * __bfloat162float(weight[i]));
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dspark_swiglu_rows_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ gate_up, /* [T, 2 * I] */
+    uint32_t T,
+    uint32_t I)
+{
+    const uint32_t tok = blockIdx.y;
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tok >= T || idx >= I) return;
+    const __nv_bfloat16* row = gate_up + (uint64_t)tok * (2u * I);
+    const float g = __bfloat162float(row[idx]);
+    const float u = __bfloat162float(row[I + idx]);
+    out[(uint64_t)tok * I + idx] = __float2bfloat16_rn(dev_silu(g) * u);
+}
+
+__global__ void __launch_bounds__(128)
+dspark_qkv_split_norm_rope_batch_kernel(
+    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ k_out,
+    __nv_bfloat16* __restrict__ v_out,
+    const __nv_bfloat16* __restrict__ qkv_in, /* [B * 8, q_dim + 2*kv_dim] */
+    const __nv_bfloat16* __restrict__ q_norm,
+    const __nv_bfloat16* __restrict__ k_norm,
+    const int32_t* __restrict__ d_start_positions, /* [B] */
+    DSparkRopeFreqs rope,
+    uint32_t B,
+    uint32_t Hq,
+    uint32_t Hkv,
+    float eps)
+{
+    __shared__ float s_x[128];
+    __shared__ float s_red[4];
+
+    const uint32_t tok  = blockIdx.x; /* 0..7 */
+    const uint32_t head = blockIdx.y; /* 0..Hq+2*Hkv-1 */
+    const uint32_t b    = blockIdx.z; /* 0..B-1 */
+    const uint32_t d    = threadIdx.x;
+    if (b >= B) return;
+
+    const uint32_t q_dim   = Hq * 128u;
+    const uint32_t kv_dim  = Hkv * 128u;
+    const uint32_t stride  = q_dim + 2u * kv_dim;
+    const uint64_t row_idx = (uint64_t)b * DSPARK_BLOCK_SIZE + tok;
+    const __nv_bfloat16* row = qkv_in + row_idx * stride;
+
+    if (head >= Hq + Hkv) {
+        const uint32_t hv = head - (Hq + Hkv);
+        v_out[row_idx * kv_dim + hv * 128u + d] = row[q_dim + kv_dim + hv * 128u + d];
+        return;
+    }
+
+    const bool is_q = (head < Hq);
+    const uint32_t h_loc = is_q ? head : (head - Hq);
+    const __nv_bfloat16* src = is_q ? (row + h_loc * 128u) : (row + q_dim + h_loc * 128u);
+    const __nv_bfloat16* nw  = is_q ? q_norm : k_norm;
+    __nv_bfloat16* dst       = is_q ? (q_out + row_idx * q_dim + h_loc * 128u)
+                                    : (k_out + row_idx * kv_dim + h_loc * 128u);
+
+    const float val = __bfloat162float(src[d]);
+    const float total_sq = block_sum(val * val, s_red);
+    const float inv_rms  = rsqrtf(total_sq * (1.0f / 128.0f) + eps);
+    s_x[d] = __bfloat162float(__float2bfloat16_rn(val * inv_rms * __bfloat162float(nw[d])));
+    __syncthreads();
+
+    if (d < 64u) {
+        const float pos = (float)(d_start_positions[b] + (int32_t)tok);
+        const float lo  = s_x[d];
+        const float hi  = s_x[d + 64u];
+        float sv, cv;
+        sincosf(pos * rope.freq[d], &sv, &cv);
+        dst[d]       = __float2bfloat16_rn(lo * cv - hi * sv);
+        dst[d + 64u] = __float2bfloat16_rn(hi * cv + lo * sv);
+    }
+}
+
+/* Batched Shared-KV Split-KV Bidirectional Block-8 GQA Attention across B independent slots.
+ * Grid: (Hkv=8, kAttnSplits=8, B), Block: 256. Supports heterogeneous sequence lengths & ring wrap! */
+__global__ void __launch_bounds__(256)
+dspark_attn_block8_splitkv_batch_kernel(
+    float* __restrict__ split_m, /* [B, kAttnSplits, 8, Hq] */
+    float* __restrict__ split_l, /* [B, kAttnSplits, 8, Hq] */
+    float* __restrict__ split_o, /* [B, kAttnSplits, 8, Hq, 128] */
+    const __nv_bfloat16* __restrict__ q_batch,
+    const __nv_bfloat16* __restrict__ k_ctx_pool,
+    const __nv_bfloat16* __restrict__ v_ctx_pool,
+    const __nv_bfloat16* __restrict__ k_blk_batch,
+    const __nv_bfloat16* __restrict__ v_blk_batch,
+    const uint32_t* __restrict__ d_slot_ids,
+    const int32_t* __restrict__ d_start_positions,
+    uint32_t B,
+    uint32_t Hq,
+    uint32_t Hkv,
+    uint32_t kv_slots,
+    bool is_local)
+{
+    __shared__ uint2 s_k[8][32];
+    __shared__ uint2 s_v[8][32];
+
+    const uint32_t hkv  = blockIdx.x; /* 0..7 */
+    const uint32_t sp   = blockIdx.y; /* 0..7 */
+    const uint32_t b    = blockIdx.z; /* 0..B-1 */
+    if (b >= B) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t tok  = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const uint32_t q_dim   = Hq * 128u;
+    const uint32_t kv_dim  = Hkv * 128u;
+    const uint32_t hq_base = hkv * 3u;
+    const float scale = 0.08838834764831844f;
+
+    const uint32_t sid = d_slot_ids[b];
+    const __nv_bfloat16* q     = q_batch     + (uint64_t)b * DSPARK_BLOCK_SIZE * q_dim;
+    const __nv_bfloat16* k_blk = k_blk_batch + (uint64_t)b * DSPARK_BLOCK_SIZE * kv_dim;
+    const __nv_bfloat16* v_blk = v_blk_batch + (uint64_t)b * DSPARK_BLOCK_SIZE * kv_dim;
+    const __nv_bfloat16* k_ctx = k_ctx_pool  + (uint64_t)sid * kv_slots * kv_dim;
+    const __nv_bfloat16* v_ctx = v_ctx_pool  + (uint64_t)sid * kv_slots * kv_dim;
+
+    const __nv_bfloat16* q_tok = q + (uint64_t)tok * q_dim + (uint64_t)hq_base * 128u + lane * 4u;
+    const uint2 qv0 = *(const uint2*)(q_tok + 0u * 128u);
+    const uint2 qv1 = *(const uint2*)(q_tok + 1u * 128u);
+    const uint2 qv2 = *(const uint2*)(q_tok + 2u * 128u);
+
+    const float q0_0 = bf16x2_lo_f32(qv0.x) * scale, q0_1 = bf16x2_hi_f32(qv0.x) * scale;
+    const float q0_2 = bf16x2_lo_f32(qv0.y) * scale, q0_3 = bf16x2_hi_f32(qv0.y) * scale;
+    const float q1_0 = bf16x2_lo_f32(qv1.x) * scale, q1_1 = bf16x2_hi_f32(qv1.x) * scale;
+    const float q1_2 = bf16x2_lo_f32(qv1.y) * scale, q1_3 = bf16x2_hi_f32(qv1.y) * scale;
+    const float q2_0 = bf16x2_lo_f32(qv2.x) * scale, q2_1 = bf16x2_hi_f32(qv2.x) * scale;
+    const float q2_2 = bf16x2_lo_f32(qv2.y) * scale, q2_3 = bf16x2_hi_f32(qv2.y) * scale;
+
+    const int32_t  C_raw = d_start_positions[b];
+    const uint32_t C = (C_raw > 0) ? (uint32_t)C_raw : 0u;
+    const uint32_t ctx_count  = (C > kv_slots) ? kv_slots : C;
+    const uint32_t ctx_start  = (is_local && C > kv_slots) ? (C - kv_slots) : 0u;
+    const uint32_t total_keys = ctx_count + DSPARK_BLOCK_SIZE;
+    const uint32_t mask = kv_slots - 1u;
+
+    const uint32_t chunk = (total_keys + kAttnSplits - 1u) / kAttnSplits;
+    const uint32_t k_beg = sp * chunk;
+    const uint32_t k_end = min(total_keys, k_beg + chunk);
+
+    float m0 = -FLT_MAX, l0 = 0.0f, o0_0 = 0.0f, o0_1 = 0.0f, o0_2 = 0.0f, o0_3 = 0.0f;
+    float m1 = -FLT_MAX, l1 = 0.0f, o1_0 = 0.0f, o1_1 = 0.0f, o1_2 = 0.0f, o1_3 = 0.0f;
+    float m2 = -FLT_MAX, l2 = 0.0f, o2_0 = 0.0f, o2_1 = 0.0f, o2_2 = 0.0f, o2_3 = 0.0f;
+
+    for (uint32_t kb = k_beg; kb < k_end; kb += 8u) {
+        const uint32_t idx = kb + tok;
+        if (idx < k_end) {
+            if (idx < ctx_count) {
+                const uint32_t slot = is_local ? ((ctx_start + idx) & mask) : idx;
+                const uint64_t off  = (uint64_t)slot * kv_dim + hkv * 128u + lane * 4u;
+                s_k[tok][lane] = *(const uint2*)(k_ctx + off);
+                s_v[tok][lane] = *(const uint2*)(v_ctx + off);
+            } else {
+                const uint32_t bt  = idx - ctx_count;
+                const uint64_t off = (uint64_t)bt * kv_dim + hkv * 128u + lane * 4u;
+                s_k[tok][lane] = *(const uint2*)(k_blk + off);
+                s_v[tok][lane] = *(const uint2*)(v_blk + off);
+            }
+        }
+        __syncthreads();
+
+        const uint32_t nu = min(8u, k_end - kb);
+        for (uint32_t u = 0u; u < nu; ++u) {
+            const uint2 kv = s_k[u][lane];
+            const uint2 vv = s_v[u][lane];
+            const float k0 = bf16x2_lo_f32(kv.x), k1 = bf16x2_hi_f32(kv.x);
+            const float k2 = bf16x2_lo_f32(kv.y), k3 = bf16x2_hi_f32(kv.y);
+            const float v0 = bf16x2_lo_f32(vv.x), v1 = bf16x2_hi_f32(vv.x);
+            const float v2 = bf16x2_lo_f32(vv.y), v3 = bf16x2_hi_f32(vv.y);
+
+            {
+                float dot = warp_sum(fmaf(q0_0, k0, fmaf(q0_1, k1, fmaf(q0_2, k2, q0_3 * k3))));
+                const float mn = fmaxf(m0, dot);
+                const float al = (l0 > 0.0f) ? expf(m0 - mn) : 0.0f;
+                const float be = expf(dot - mn);
+                l0 = l0 * al + be; m0 = mn;
+                o0_0 = fmaf(o0_0, al, be * v0); o0_1 = fmaf(o0_1, al, be * v1);
+                o0_2 = fmaf(o0_2, al, be * v2); o0_3 = fmaf(o0_3, al, be * v3);
+            }
+            {
+                float dot = warp_sum(fmaf(q1_0, k0, fmaf(q1_1, k1, fmaf(q1_2, k2, q1_3 * k3))));
+                const float mn = fmaxf(m1, dot);
+                const float al = (l1 > 0.0f) ? expf(m1 - mn) : 0.0f;
+                const float be = expf(dot - mn);
+                l1 = l1 * al + be; m1 = mn;
+                o1_0 = fmaf(o1_0, al, be * v0); o1_1 = fmaf(o1_1, al, be * v1);
+                o1_2 = fmaf(o1_2, al, be * v2); o1_3 = fmaf(o1_3, al, be * v3);
+            }
+            {
+                float dot = warp_sum(fmaf(q2_0, k0, fmaf(q2_1, k1, fmaf(q2_2, k2, q2_3 * k3))));
+                const float mn = fmaxf(m2, dot);
+                const float al = (l2 > 0.0f) ? expf(m2 - mn) : 0.0f;
+                const float be = expf(dot - mn);
+                l2 = l2 * al + be; m2 = mn;
+                o2_0 = fmaf(o2_0, al, be * v0); o2_1 = fmaf(o2_1, al, be * v1);
+                o2_2 = fmaf(o2_2, al, be * v2); o2_3 = fmaf(o2_3, al, be * v3);
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint64_t b_stride = (uint64_t)kAttnSplits * DSPARK_BLOCK_SIZE * Hq;
+    const uint64_t ml_base  = (uint64_t)b * b_stride + ((uint64_t)sp * DSPARK_BLOCK_SIZE + tok) * Hq + hq_base;
+    if (lane == 0u) {
+        split_m[ml_base + 0u] = m0; split_l[ml_base + 0u] = l0;
+        split_m[ml_base + 1u] = m1; split_l[ml_base + 1u] = l1;
+        split_m[ml_base + 2u] = m2; split_l[ml_base + 2u] = l2;
+    }
+    *(float4*)(split_o + (ml_base + 0u) * 128u + lane * 4u) = make_float4(o0_0, o0_1, o0_2, o0_3);
+    *(float4*)(split_o + (ml_base + 1u) * 128u + lane * 4u) = make_float4(o1_0, o1_1, o1_2, o1_3);
+    *(float4*)(split_o + (ml_base + 2u) * 128u + lane * 4u) = make_float4(o2_0, o2_1, o2_2, o2_3);
+}
+
+__global__ void __launch_bounds__(128)
+dspark_attn_block8_merge_batch_kernel(
+    __nv_bfloat16* __restrict__ out_batch,
+    const float* __restrict__ split_m,
+    const float* __restrict__ split_l,
+    const float* __restrict__ split_o,
+    uint32_t B,
+    uint32_t Hq)
+{
+    const uint32_t hq  = blockIdx.x;
+    const uint32_t tok = blockIdx.y;
+    const uint32_t b   = blockIdx.z;
+    const uint32_t d   = threadIdx.x;
+    if (b >= B) return;
+
+    const uint64_t b_stride = (uint64_t)kAttnSplits * DSPARK_BLOCK_SIZE * Hq;
+    const uint64_t b_off    = (uint64_t)b * b_stride;
+
+    float m_all = -FLT_MAX;
+    #pragma unroll
+    for (uint32_t s = 0u; s < kAttnSplits; ++s) {
+        const uint64_t idx = b_off + ((uint64_t)s * DSPARK_BLOCK_SIZE + tok) * Hq + hq;
+        if (split_l[idx] > 0.0f) m_all = fmaxf(m_all, split_m[idx]);
+    }
+
+    float l_all = 0.0f;
+    float o_acc = 0.0f;
+    #pragma unroll
+    for (uint32_t s = 0u; s < kAttnSplits; ++s) {
+        const uint64_t idx = b_off + ((uint64_t)s * DSPARK_BLOCK_SIZE + tok) * Hq + hq;
+        const float ls = split_l[idx];
+        if (ls > 0.0f) {
+            const float w = expf(split_m[idx] - m_all);
+            l_all += ls * w;
+            o_acc = fmaf(w, split_o[idx * 128u + d], o_acc);
+        }
+    }
+    const uint64_t row_idx = (uint64_t)b * DSPARK_BLOCK_SIZE + tok;
+    out_batch[row_idx * (Hq * 128u) + hq * 128u + d] = __float2bfloat16_rn(o_acc / l_all);
 }
 
 /* ============================================================================
@@ -1559,6 +2095,739 @@ dspark_nvfp4_unembed_7row_tc_kernel(
     }
 }
 
+/* ============================================================================
+ * 6B. Weight-Reusing Batched FP8 & NVFP4 Tensor-Core GEMM & Unembed Kernels
+ * ============================================================================ */
+
+template <uint32_t NS, uint32_t BM>
+__device__ __forceinline__ void dspark_fp8_mma_step4_batch(
+    float (&d0)[NS], float (&d1)[NS], float (&d2)[NS], float (&d3)[NS],
+    uint32_t w0, uint32_t w1,
+    const uint2 (&s_x)[BM][33], uint32_t g, uint32_t t, uint32_t p)
+{
+    uint32_t a0, a2, a1, a3;
+    e4m3x4_to_bf16x2x2_sm121(w0, a0, a2);
+    e4m3x4_to_bf16x2x2_sm121(w1, a1, a3);
+    const uint32_t c  = t * 8u + p;
+    const uint32_t cs = c ^ ((c & 24u) >> 1);
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        const uint2 xv = s_x[ns * 8u + g][cs];
+        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, xv.x, xv.y);
+    }
+}
+
+template <uint32_t NS, uint32_t BM>
+__device__ __forceinline__ void dspark_nvfp4_mma_step8_batch_k256(
+    float (&d0)[NS], float (&d1)[NS], float (&d2)[NS], float (&d3)[NS],
+    uint32_t q0, uint32_t q1, uint32_t sc0, uint32_t sc1,
+    const uint2 (&s_x)[BM][65], uint32_t g, uint32_t t, uint32_t p)
+{
+    uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1;
+    e2m1x8_scaled_to_bf16x2x4_sm121(q0, sc0, a0_0, a2_0, a0_1, a2_1);
+    e2m1x8_scaled_to_bf16x2x4_sm121(q1, sc1, a1_0, a3_0, a1_1, a3_1);
+    const uint32_t c0  = t * 16u + p * 2u;
+    const uint32_t cs0 = c0 ^ ((c0 & 48u) >> 2);
+    const uint32_t c1  = c0 + 1u;
+    const uint32_t cs1 = c1 ^ ((c1 & 48u) >> 2);
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        const uint2 xv0 = s_x[ns * 8u + g][cs0];
+        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_0, a1_0, a2_0, a3_0, xv0.x, xv0.y);
+        const uint2 xv1 = s_x[ns * 8u + g][cs1];
+        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_1, a1_1, a2_1, a3_1, xv1.x, xv1.y);
+    }
+}
+
+template <uint32_t NS, uint32_t BM>
+__device__ __forceinline__ void dspark_nvfp4_mma_step8_batch_k128(
+    float (&d0)[NS], float (&d1)[NS], float (&d2)[NS], float (&d3)[NS],
+    uint32_t q0, uint32_t q1, uint32_t sc0, uint32_t sc1,
+    const uint2 (&s_x)[BM][33], uint32_t g, uint32_t t, uint32_t p)
+{
+    uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1;
+    e2m1x8_scaled_to_bf16x2x4_sm121(q0, sc0, a0_0, a2_0, a0_1, a2_1);
+    e2m1x8_scaled_to_bf16x2x4_sm121(q1, sc1, a1_0, a3_0, a1_1, a3_1);
+    const uint32_t c0  = t * 8u + p * 2u;
+    const uint32_t cs0 = c0 ^ ((c0 & 24u) >> 1);
+    const uint32_t c1  = c0 + 1u;
+    const uint32_t cs1 = c1 ^ ((c1 & 24u) >> 1);
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        const uint2 xv0 = s_x[ns * 8u + g][cs0];
+        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_0, a1_0, a2_0, a3_0, xv0.x, xv0.y);
+        const uint2 xv1 = s_x[ns * 8u + g][cs1];
+        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_1, a1_1, a2_1, a3_1, xv1.x, xv1.y);
+    }
+}
+
+template <bool ADD_RESIDUAL, uint32_t BM>
+__global__ void __launch_bounds__(128)
+dspark_fp8_gemm_batch_tc_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ residual,
+    const uint8_t* __restrict__ w_data,
+    const float* __restrict__ w_scales,
+    const __nv_bfloat16* __restrict__ x,
+    uint32_t T, uint32_t N, uint32_t K)
+{
+    constexpr uint32_t NS = BM / 8u;
+    __shared__ uint2 s_x[BM][33];
+
+    const uint32_t t0 = blockIdx.y * BM;
+    if (t0 >= T) return;
+    const uint32_t nt = min(BM, T - t0);
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nw   = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2;
+    const uint32_t t    = lane & 3u;
+
+    const uint32_t r0 = blockIdx.x * 64u + nw * 16u + g;
+    const uint32_t r1 = r0 + 8u;
+    const bool valid_r0 = (r0 < N);
+    const bool valid_r1 = (r1 < N);
+
+    float d0[NS], d1[NS], d2[NS], d3[NS];
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
+    }
+
+    const bool evict = (gridDim.y == 1u);
+    const uint64_t pol = l2_evict_first_policy();
+    for (uint32_t k0 = 0u; k0 < K; k0 += 128u) {
+        const uint32_t k_lane = k0 + t * 32u;
+        uint4 w0a = make_uint4(0u, 0u, 0u, 0u), w0b = make_uint4(0u, 0u, 0u, 0u);
+        uint4 w1a = make_uint4(0u, 0u, 0u, 0u), w1b = make_uint4(0u, 0u, 0u, 0u);
+        if (valid_r0) {
+            const uint8_t* p0 = w_data + (uint64_t)r0 * K + k_lane;
+            if (evict) ld_evict_first_256b_u8(p0, pol, w0a, w0b);
+            else       ld_stream_256b_u8(p0, w0a, w0b);
+        }
+        if (valid_r1) {
+            const uint8_t* p1 = w_data + (uint64_t)r1 * K + k_lane;
+            if (evict) ld_evict_first_256b_u8(p1, pol, w1a, w1b);
+            else       ld_stream_256b_u8(p1, w1a, w1b);
+        }
+
+        #pragma unroll
+        for (uint32_t idx = tid; idx < BM * 32u; idx += 128u) {
+            const uint32_t tok = idx >> 5;
+            const uint32_t c   = idx & 31u;
+            const uint32_t cs  = c ^ ((c & 24u) >> 1);
+            s_x[tok][cs] = (tok < nt)
+                ? *(const uint2*)(x + (uint64_t)(t0 + tok) * K + k0 + c * 4u)
+                : make_uint2(0u, 0u);
+        }
+        __syncthreads();
+
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0a.x, w1a.x, s_x, g, t, 0u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0a.y, w1a.y, s_x, g, t, 1u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0a.z, w1a.z, s_x, g, t, 2u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0a.w, w1a.w, s_x, g, t, 3u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0b.x, w1b.x, s_x, g, t, 4u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0b.y, w1b.y, s_x, g, t, 5u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0b.z, w1b.z, s_x, g, t, 6u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0b.w, w1b.w, s_x, g, t, 7u);
+        __syncthreads();
+    }
+
+    const float sc0 = valid_r0 ? w_scales[r0] : 0.0f;
+    const float sc1 = valid_r1 ? w_scales[r1] : 0.0f;
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        const uint32_t ta = ns * 8u + t * 2u;
+        const uint32_t tb = ta + 1u;
+        if (ta < nt) {
+            const uint64_t row_off = (uint64_t)(t0 + ta) * N;
+            if (valid_r0) {
+                float v = d0[ns] * sc0;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r0]);
+                out[row_off + r0] = __float2bfloat16_rn(v);
+            }
+            if (valid_r1) {
+                float v = d2[ns] * sc1;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r1]);
+                out[row_off + r1] = __float2bfloat16_rn(v);
+            }
+        }
+        if (tb < nt) {
+            const uint64_t row_off = (uint64_t)(t0 + tb) * N;
+            if (valid_r0) {
+                float v = d1[ns] * sc0;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r0]);
+                out[row_off + r0] = __float2bfloat16_rn(v);
+            }
+            if (valid_r1) {
+                float v = d3[ns] * sc1;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r1]);
+                out[row_off + r1] = __float2bfloat16_rn(v);
+            }
+        }
+    }
+}
+
+template <bool ADD_RESIDUAL, uint32_t BM>
+__global__ void __launch_bounds__(128)
+dspark_nvfp4_gemm_batch_tc_k256_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ residual,
+    const uint8_t* __restrict__ w_data,
+    const uint8_t* __restrict__ w_bscales,
+    const float* __restrict__ w_scales,
+    const __nv_bfloat16* __restrict__ x,
+    uint32_t T, uint32_t N, uint32_t K)
+{
+    constexpr uint32_t NS = BM / 8u;
+    __shared__ uint2 s_x[BM][65];
+
+    const uint32_t t0 = blockIdx.y * BM;
+    if (t0 >= T) return;
+    const uint32_t nt = min(BM, T - t0);
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nw   = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2;
+    const uint32_t t    = lane & 3u;
+
+    const uint32_t r0 = blockIdx.x * 64u + nw * 16u + g;
+    const uint32_t r1 = r0 + 8u;
+    const bool valid_r0 = (r0 < N);
+    const bool valid_r1 = (r1 < N);
+
+    float d0[NS], d1[NS], d2[NS], d3[NS];
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
+    }
+
+    const uint64_t rb  = (uint64_t)(K >> 1);
+    const uint64_t J   = (uint64_t)(K >> 4);
+    const bool evict   = (gridDim.y == 1u);
+    const uint64_t pol = l2_evict_first_policy();
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 256u) {
+        const uint32_t k_lane = k0 + t * 64u;
+        uint4 q0a = make_uint4(0u, 0u, 0u, 0u), q0b = make_uint4(0u, 0u, 0u, 0u);
+        uint4 q1a = make_uint4(0u, 0u, 0u, 0u), q1b = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t s0_u32 = 0u, s1_u32 = 0u;
+        if (valid_r0) {
+            const uint8_t* p0 = w_data + (uint64_t)r0 * rb + (k_lane >> 1);
+            if (evict) ld_evict_first_256b_u8(p0, pol, q0a, q0b);
+            else       ld_stream_256b_u8(p0, q0a, q0b);
+            s0_u32 = ld_nc_u32(w_bscales + (uint64_t)r0 * J + (k_lane >> 4));
+        }
+        if (valid_r1) {
+            const uint8_t* p1 = w_data + (uint64_t)r1 * rb + (k_lane >> 1);
+            if (evict) ld_evict_first_256b_u8(p1, pol, q1a, q1b);
+            else       ld_stream_256b_u8(p1, q1a, q1b);
+            s1_u32 = ld_nc_u32(w_bscales + (uint64_t)r1 * J + (k_lane >> 4));
+        }
+
+        #pragma unroll
+        for (uint32_t idx = tid; idx < BM * 64u; idx += 128u) {
+            const uint32_t tok = idx >> 6;
+            const uint32_t c   = idx & 63u;
+            const uint32_t cs  = c ^ ((c & 48u) >> 2);
+            s_x[tok][cs] = (tok < nt)
+                ? *(const uint2*)(x + (uint64_t)(t0 + tok) * K + k0 + c * 4u)
+                : make_uint2(0u, 0u);
+        }
+        __syncthreads();
+
+        uint32_t s0a, s0b, s0c, s0d, s1a, s1b, s1c, s1d;
+        e4m3x4_to_bf16x2_quad_sm121(s0_u32, s0a, s0b, s0c, s0d);
+        e4m3x4_to_bf16x2_quad_sm121(s1_u32, s1a, s1b, s1c, s1d);
+
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0a.x, q1a.x, s0a, s1a, s_x, g, t, 0u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0a.y, q1a.y, s0a, s1a, s_x, g, t, 1u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0a.z, q1a.z, s0b, s1b, s_x, g, t, 2u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0a.w, q1a.w, s0b, s1b, s_x, g, t, 3u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0b.x, q1b.x, s0c, s1c, s_x, g, t, 4u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0b.y, q1b.y, s0c, s1c, s_x, g, t, 5u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0b.z, q1b.z, s0d, s1d, s_x, g, t, 6u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0b.w, q1b.w, s0d, s1d, s_x, g, t, 7u);
+        __syncthreads();
+    }
+
+    const float sc0 = valid_r0 ? w_scales[r0] : 0.0f;
+    const float sc1 = valid_r1 ? w_scales[r1] : 0.0f;
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        const uint32_t ta = ns * 8u + t * 2u;
+        const uint32_t tb = ta + 1u;
+        if (ta < nt) {
+            const uint64_t row_off = (uint64_t)(t0 + ta) * N;
+            if (valid_r0) {
+                float v = d0[ns] * sc0;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r0]);
+                out[row_off + r0] = __float2bfloat16_rn(v);
+            }
+            if (valid_r1) {
+                float v = d2[ns] * sc1;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r1]);
+                out[row_off + r1] = __float2bfloat16_rn(v);
+            }
+        }
+        if (tb < nt) {
+            const uint64_t row_off = (uint64_t)(t0 + tb) * N;
+            if (valid_r0) {
+                float v = d1[ns] * sc0;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r0]);
+                out[row_off + r0] = __float2bfloat16_rn(v);
+            }
+            if (valid_r1) {
+                float v = d3[ns] * sc1;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r1]);
+                out[row_off + r1] = __float2bfloat16_rn(v);
+            }
+        }
+    }
+}
+
+template <bool ADD_RESIDUAL, uint32_t BM>
+__global__ void __launch_bounds__(128)
+dspark_nvfp4_gemm_batch_tc_k128_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ residual,
+    const uint8_t* __restrict__ w_data,
+    const uint8_t* __restrict__ w_bscales,
+    const float* __restrict__ w_scales,
+    const __nv_bfloat16* __restrict__ x,
+    uint32_t T, uint32_t N, uint32_t K)
+{
+    constexpr uint32_t NS = BM / 8u;
+    __shared__ uint2 s_x[BM][33];
+
+    const uint32_t t0 = blockIdx.y * BM;
+    if (t0 >= T) return;
+    const uint32_t nt = min(BM, T - t0);
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nw   = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2;
+    const uint32_t t    = lane & 3u;
+
+    const uint32_t r0 = blockIdx.x * 64u + nw * 16u + g;
+    const uint32_t r1 = r0 + 8u;
+    const bool valid_r0 = (r0 < N);
+    const bool valid_r1 = (r1 < N);
+
+    float d0[NS], d1[NS], d2[NS], d3[NS];
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
+    }
+
+    const uint64_t rb  = (uint64_t)(K >> 1);
+    const uint64_t J   = (uint64_t)(K >> 4);
+    const bool evict   = (gridDim.y == 1u);
+    const uint64_t pol = l2_evict_first_policy();
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 128u) {
+        const uint32_t k_lane = k0 + t * 32u;
+        uint4 q0 = make_uint4(0u, 0u, 0u, 0u), q1 = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t s0_u16 = 0u, s1_u16 = 0u;
+        if (valid_r0) {
+            const uint8_t* p0 = w_data + (uint64_t)r0 * rb + (k_lane >> 1);
+            q0 = evict ? ld_evict_first_u4(p0, pol) : ld_cs_u4(p0);
+            s0_u16 = ld_nc_u16(w_bscales + (uint64_t)r0 * J + (k_lane >> 4));
+        }
+        if (valid_r1) {
+            const uint8_t* p1 = w_data + (uint64_t)r1 * rb + (k_lane >> 1);
+            q1 = evict ? ld_evict_first_u4(p1, pol) : ld_cs_u4(p1);
+            s1_u16 = ld_nc_u16(w_bscales + (uint64_t)r1 * J + (k_lane >> 4));
+        }
+
+        #pragma unroll
+        for (uint32_t idx = tid; idx < BM * 32u; idx += 128u) {
+            const uint32_t tok = idx >> 5;
+            const uint32_t c   = idx & 31u;
+            const uint32_t cs  = c ^ ((c & 24u) >> 1);
+            s_x[tok][cs] = (tok < nt)
+                ? *(const uint2*)(x + (uint64_t)(t0 + tok) * K + k0 + c * 4u)
+                : make_uint2(0u, 0u);
+        }
+        __syncthreads();
+
+        uint32_t s0a, s0b, s1a, s1b;
+        e4m3x2_to_bf16x2_pair_sm121(s0_u16, s0a, s0b);
+        e4m3x2_to_bf16x2_pair_sm121(s1_u16, s1a, s1b);
+
+        dspark_nvfp4_mma_step8_batch_k128(d0, d1, d2, d3, q0.x, q1.x, s0a, s1a, s_x, g, t, 0u);
+        dspark_nvfp4_mma_step8_batch_k128(d0, d1, d2, d3, q0.y, q1.y, s0a, s1a, s_x, g, t, 1u);
+        dspark_nvfp4_mma_step8_batch_k128(d0, d1, d2, d3, q0.z, q1.z, s0b, s1b, s_x, g, t, 2u);
+        dspark_nvfp4_mma_step8_batch_k128(d0, d1, d2, d3, q0.w, q1.w, s0b, s1b, s_x, g, t, 3u);
+        __syncthreads();
+    }
+
+    const float sc0 = valid_r0 ? w_scales[r0] : 0.0f;
+    const float sc1 = valid_r1 ? w_scales[r1] : 0.0f;
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        const uint32_t ta = ns * 8u + t * 2u;
+        const uint32_t tb = ta + 1u;
+        if (ta < nt) {
+            const uint64_t row_off = (uint64_t)(t0 + ta) * N;
+            if (valid_r0) {
+                float v = d0[ns] * sc0;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r0]);
+                out[row_off + r0] = __float2bfloat16_rn(v);
+            }
+            if (valid_r1) {
+                float v = d2[ns] * sc1;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r1]);
+                out[row_off + r1] = __float2bfloat16_rn(v);
+            }
+        }
+        if (tb < nt) {
+            const uint64_t row_off = (uint64_t)(t0 + tb) * N;
+            if (valid_r0) {
+                float v = d1[ns] * sc0;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r0]);
+                out[row_off + r0] = __float2bfloat16_rn(v);
+            }
+            if (valid_r1) {
+                float v = d3[ns] * sc1;
+                if constexpr (ADD_RESIDUAL) v += __bfloat162float(residual[row_off + r1]);
+                out[row_off + r1] = __float2bfloat16_rn(v);
+            }
+        }
+    }
+}
+
+/* Batched FP8 unembed: reads U_fp8 ONCE per BSLOTS slots (4 slots=28 rows -> BM=32; 8 slots=56 rows -> BM=56) */
+template <uint32_t BSLOTS, uint32_t BM>
+__global__ void __launch_bounds__(128)
+dspark_fp8_unembed_batch_tc_kernel(
+    float* __restrict__ b_plus_d,             /* [B, 7, V] FP32 */
+    const uint8_t* __restrict__ u_data,
+    const float* __restrict__ u_scales,
+    const float* __restrict__ d_bias,
+    const __nv_bfloat16* __restrict__ h_final,/* [B, 8, H] BF16 (masks at 1..7) */
+    uint32_t B, uint32_t V, uint32_t K)
+{
+    constexpr uint32_t NS = BM / 8u;
+    __shared__ uint2 s_x[BM][33];
+
+    const uint32_t b0 = blockIdx.y * BSLOTS;
+    if (b0 >= B) return;
+    const uint32_t nb = min(BSLOTS, B - b0);
+    const uint32_t n_rows = nb * DSPARK_NUM_DRAFT;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nw   = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2;
+    const uint32_t t    = lane & 3u;
+
+    const uint32_t r0 = blockIdx.x * 64u + nw * 16u + g;
+    const uint32_t r1 = r0 + 8u;
+    const bool valid_r0 = (r0 < V);
+    const bool valid_r1 = (r1 < V);
+
+    float d0[NS], d1[NS], d2[NS], d3[NS];
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
+    }
+
+    const uint64_t pol = l2_evict_first_policy();
+    for (uint32_t k0 = 0u; k0 < K; k0 += 128u) {
+        const uint32_t k_lane = k0 + t * 32u;
+        uint4 w0a = make_uint4(0u, 0u, 0u, 0u), w0b = make_uint4(0u, 0u, 0u, 0u);
+        uint4 w1a = make_uint4(0u, 0u, 0u, 0u), w1b = make_uint4(0u, 0u, 0u, 0u);
+        if (valid_r0) ld_evict_first_256b_u8(u_data + (uint64_t)r0 * K + k_lane, pol, w0a, w0b);
+        if (valid_r1) ld_evict_first_256b_u8(u_data + (uint64_t)r1 * K + k_lane, pol, w1a, w1b);
+
+        #pragma unroll
+        for (uint32_t idx = tid; idx < BM * 32u; idx += 128u) {
+            const uint32_t rm = idx >> 5;
+            const uint32_t c  = idx & 31u;
+            const uint32_t cs = c ^ ((c & 24u) >> 1);
+            if (rm < n_rows) {
+                const uint32_t b_loc = rm / DSPARK_NUM_DRAFT;
+                const uint32_t s_loc = rm - b_loc * DSPARK_NUM_DRAFT;
+                const uint64_t h_row = (uint64_t)(b0 + b_loc) * DSPARK_BLOCK_SIZE + 1u + s_loc;
+                s_x[rm][cs] = *(const uint2*)(h_final + h_row * K + k0 + c * 4u);
+            } else {
+                s_x[rm][cs] = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0a.x, w1a.x, s_x, g, t, 0u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0a.y, w1a.y, s_x, g, t, 1u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0a.z, w1a.z, s_x, g, t, 2u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0a.w, w1a.w, s_x, g, t, 3u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0b.x, w1b.x, s_x, g, t, 4u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0b.y, w1b.y, s_x, g, t, 5u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0b.z, w1b.z, s_x, g, t, 6u);
+        dspark_fp8_mma_step4_batch(d0, d1, d2, d3, w0b.w, w1b.w, s_x, g, t, 7u);
+        __syncthreads();
+    }
+
+    const float sc0 = valid_r0 ? u_scales[r0] : 0.0f;
+    const float db0 = valid_r0 ? d_bias[r0]   : 0.0f;
+    const float sc1 = valid_r1 ? u_scales[r1] : 0.0f;
+    const float db1 = valid_r1 ? d_bias[r1]   : 0.0f;
+    const uint64_t base_row = (uint64_t)b0 * DSPARK_NUM_DRAFT;
+
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        const uint32_t ra = ns * 8u + t * 2u;
+        const uint32_t rb_ = ra + 1u;
+        if (ra < n_rows) {
+            if (valid_r0) b_plus_d[(base_row + ra) * V + r0] = fmaf(d0[ns], sc0, db0);
+            if (valid_r1) b_plus_d[(base_row + ra) * V + r1] = fmaf(d2[ns], sc1, db1);
+        }
+        if (rb_ < n_rows) {
+            if (valid_r0) b_plus_d[(base_row + rb_) * V + r0] = fmaf(d1[ns], sc0, db0);
+            if (valid_r1) b_plus_d[(base_row + rb_) * V + r1] = fmaf(d3[ns], sc1, db1);
+        }
+    }
+}
+
+/* Batched NVFP4 unembed (BSLOTS=4, BM=32, K_TILE=256 LDG.256) */
+__global__ void __launch_bounds__(128)
+dspark_nvfp4_unembed_batch4_tc_kernel(
+    float* __restrict__ b_plus_d,
+    const uint8_t* __restrict__ u_data,
+    const uint8_t* __restrict__ u_bscales,
+    const float* __restrict__ u_scales,
+    const float* __restrict__ d_bias,
+    const __nv_bfloat16* __restrict__ h_final,
+    uint32_t B, uint32_t V, uint32_t K)
+{
+    constexpr uint32_t BM = 32u;
+    constexpr uint32_t NS = 4u;
+    __shared__ uint2 s_x[BM][65];
+
+    const uint32_t b0 = blockIdx.y * 4u;
+    if (b0 >= B) return;
+    const uint32_t nb = min(4u, B - b0);
+    const uint32_t n_rows = nb * DSPARK_NUM_DRAFT;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nw   = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2;
+    const uint32_t t    = lane & 3u;
+
+    const uint32_t r0 = blockIdx.x * 64u + nw * 16u + g;
+    const uint32_t r1 = r0 + 8u;
+    const bool valid_r0 = (r0 < V);
+    const bool valid_r1 = (r1 < V);
+
+    float d0[NS] = {0.f, 0.f, 0.f, 0.f};
+    float d1[NS] = {0.f, 0.f, 0.f, 0.f};
+    float d2[NS] = {0.f, 0.f, 0.f, 0.f};
+    float d3[NS] = {0.f, 0.f, 0.f, 0.f};
+
+    const uint64_t rb  = (uint64_t)(K >> 1);
+    const uint64_t J   = (uint64_t)(K >> 4);
+    const uint64_t pol = l2_evict_first_policy();
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 256u) {
+        const uint32_t k_lane = k0 + t * 64u;
+        uint4 q0a = make_uint4(0u, 0u, 0u, 0u), q0b = make_uint4(0u, 0u, 0u, 0u);
+        uint4 q1a = make_uint4(0u, 0u, 0u, 0u), q1b = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t s0_u32 = 0u, s1_u32 = 0u;
+        if (valid_r0) {
+            ld_evict_first_256b_u8(u_data + (uint64_t)r0 * rb + (k_lane >> 1), pol, q0a, q0b);
+            s0_u32 = ld_nc_u32(u_bscales + (uint64_t)r0 * J + (k_lane >> 4));
+        }
+        if (valid_r1) {
+            ld_evict_first_256b_u8(u_data + (uint64_t)r1 * rb + (k_lane >> 1), pol, q1a, q1b);
+            s1_u32 = ld_nc_u32(u_bscales + (uint64_t)r1 * J + (k_lane >> 4));
+        }
+
+        #pragma unroll
+        for (uint32_t idx = tid; idx < BM * 64u; idx += 128u) {
+            const uint32_t rm = idx >> 6;
+            const uint32_t c  = idx & 63u;
+            const uint32_t cs = c ^ ((c & 48u) >> 2);
+            if (rm < n_rows) {
+                const uint32_t b_loc = rm / DSPARK_NUM_DRAFT;
+                const uint32_t s_loc = rm - b_loc * DSPARK_NUM_DRAFT;
+                const uint64_t h_row = (uint64_t)(b0 + b_loc) * DSPARK_BLOCK_SIZE + 1u + s_loc;
+                s_x[rm][cs] = *(const uint2*)(h_final + h_row * K + k0 + c * 4u);
+            } else {
+                s_x[rm][cs] = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        uint32_t s0a, s0b, s0c, s0d, s1a, s1b, s1c, s1d;
+        e4m3x4_to_bf16x2_quad_sm121(s0_u32, s0a, s0b, s0c, s0d);
+        e4m3x4_to_bf16x2_quad_sm121(s1_u32, s1a, s1b, s1c, s1d);
+
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0a.x, q1a.x, s0a, s1a, s_x, g, t, 0u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0a.y, q1a.y, s0a, s1a, s_x, g, t, 1u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0a.z, q1a.z, s0b, s1b, s_x, g, t, 2u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0a.w, q1a.w, s0b, s1b, s_x, g, t, 3u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0b.x, q1b.x, s0c, s1c, s_x, g, t, 4u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0b.y, q1b.y, s0c, s1c, s_x, g, t, 5u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0b.z, q1b.z, s0d, s1d, s_x, g, t, 6u);
+        dspark_nvfp4_mma_step8_batch_k256(d0, d1, d2, d3, q0b.w, q1b.w, s0d, s1d, s_x, g, t, 7u);
+        __syncthreads();
+    }
+
+    const float sc0 = valid_r0 ? u_scales[r0] : 0.0f;
+    const float db0 = valid_r0 ? d_bias[r0]   : 0.0f;
+    const float sc1 = valid_r1 ? u_scales[r1] : 0.0f;
+    const float db1 = valid_r1 ? d_bias[r1]   : 0.0f;
+    const uint64_t base_row = (uint64_t)b0 * DSPARK_NUM_DRAFT;
+
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        const uint32_t ra = ns * 8u + t * 2u;
+        const uint32_t rb_ = ra + 1u;
+        if (ra < n_rows) {
+            if (valid_r0) b_plus_d[(base_row + ra) * V + r0] = fmaf(d0[ns], sc0, db0);
+            if (valid_r1) b_plus_d[(base_row + ra) * V + r1] = fmaf(d2[ns], sc1, db1);
+        }
+        if (rb_ < n_rows) {
+            if (valid_r0) b_plus_d[(base_row + rb_) * V + r0] = fmaf(d1[ns], sc0, db0);
+            if (valid_r1) b_plus_d[(base_row + rb_) * V + r1] = fmaf(d3[ns], sc1, db1);
+        }
+    }
+}
+
+/* Batched NVFP4 unembed (BSLOTS=8, BM=56, K_TILE=128 LDG.128 -> reads U_nvfp4 1x for B=8, 2x for B=16!) */
+__global__ void __launch_bounds__(128)
+dspark_nvfp4_unembed_batch8_tc_kernel(
+    float* __restrict__ b_plus_d,
+    const uint8_t* __restrict__ u_data,
+    const uint8_t* __restrict__ u_bscales,
+    const float* __restrict__ u_scales,
+    const float* __restrict__ d_bias,
+    const __nv_bfloat16* __restrict__ h_final,
+    uint32_t B, uint32_t V, uint32_t K)
+{
+    constexpr uint32_t BM = 56u;
+    constexpr uint32_t NS = 7u;
+    __shared__ uint2 s_x[BM][33];
+
+    const uint32_t b0 = blockIdx.y * 8u;
+    if (b0 >= B) return;
+    const uint32_t nb = min(8u, B - b0);
+    const uint32_t n_rows = nb * DSPARK_NUM_DRAFT;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nw   = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2;
+    const uint32_t t    = lane & 3u;
+
+    const uint32_t r0 = blockIdx.x * 64u + nw * 16u + g;
+    const uint32_t r1 = r0 + 8u;
+    const bool valid_r0 = (r0 < V);
+    const bool valid_r1 = (r1 < V);
+
+    float d0[NS], d1[NS], d2[NS], d3[NS];
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
+    }
+
+    const uint64_t rb  = (uint64_t)(K >> 1);
+    const uint64_t J   = (uint64_t)(K >> 4);
+    const uint64_t pol = l2_evict_first_policy();
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 128u) {
+        const uint32_t k_lane = k0 + t * 32u;
+        uint4 q0 = make_uint4(0u, 0u, 0u, 0u), q1 = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t s0_u16 = 0u, s1_u16 = 0u;
+        if (valid_r0) {
+            q0 = ld_evict_first_u4(u_data + (uint64_t)r0 * rb + (k_lane >> 1), pol);
+            s0_u16 = ld_nc_u16(u_bscales + (uint64_t)r0 * J + (k_lane >> 4));
+        }
+        if (valid_r1) {
+            q1 = ld_evict_first_u4(u_data + (uint64_t)r1 * rb + (k_lane >> 1), pol);
+            s1_u16 = ld_nc_u16(u_bscales + (uint64_t)r1 * J + (k_lane >> 4));
+        }
+
+        #pragma unroll
+        for (uint32_t idx = tid; idx < BM * 32u; idx += 128u) {
+            const uint32_t rm = idx >> 5;
+            const uint32_t c  = idx & 31u;
+            const uint32_t cs = c ^ ((c & 24u) >> 1);
+            if (rm < n_rows) {
+                const uint32_t b_loc = rm / DSPARK_NUM_DRAFT;
+                const uint32_t s_loc = rm - b_loc * DSPARK_NUM_DRAFT;
+                const uint64_t h_row = (uint64_t)(b0 + b_loc) * DSPARK_BLOCK_SIZE + 1u + s_loc;
+                s_x[rm][cs] = *(const uint2*)(h_final + h_row * K + k0 + c * 4u);
+            } else {
+                s_x[rm][cs] = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        uint32_t s0a, s0b, s1a, s1b;
+        e4m3x2_to_bf16x2_pair_sm121(s0_u16, s0a, s0b);
+        e4m3x2_to_bf16x2_pair_sm121(s1_u16, s1a, s1b);
+
+        dspark_nvfp4_mma_step8_batch_k128(d0, d1, d2, d3, q0.x, q1.x, s0a, s1a, s_x, g, t, 0u);
+        dspark_nvfp4_mma_step8_batch_k128(d0, d1, d2, d3, q0.y, q1.y, s0a, s1a, s_x, g, t, 1u);
+        dspark_nvfp4_mma_step8_batch_k128(d0, d1, d2, d3, q0.z, q1.z, s0b, s1b, s_x, g, t, 2u);
+        dspark_nvfp4_mma_step8_batch_k128(d0, d1, d2, d3, q0.w, q1.w, s0b, s1b, s_x, g, t, 3u);
+        __syncthreads();
+    }
+
+    const float sc0 = valid_r0 ? u_scales[r0] : 0.0f;
+    const float db0 = valid_r0 ? d_bias[r0]   : 0.0f;
+    const float sc1 = valid_r1 ? u_scales[r1] : 0.0f;
+    const float db1 = valid_r1 ? d_bias[r1]   : 0.0f;
+    const uint64_t base_row = (uint64_t)b0 * DSPARK_NUM_DRAFT;
+
+    #pragma unroll
+    for (uint32_t ns = 0u; ns < NS; ++ns) {
+        const uint32_t ra = ns * 8u + t * 2u;
+        const uint32_t rb_ = ra + 1u;
+        if (ra < n_rows) {
+            if (valid_r0) b_plus_d[(base_row + ra) * V + r0] = fmaf(d0[ns], sc0, db0);
+            if (valid_r1) b_plus_d[(base_row + ra) * V + r1] = fmaf(d2[ns], sc1, db1);
+        }
+        if (rb_ < n_rows) {
+            if (valid_r0) b_plus_d[(base_row + rb_) * V + r0] = fmaf(d1[ns], sc0, db0);
+            if (valid_r1) b_plus_d[(base_row + rb_) * V + r1] = fmaf(d3[ns], sc1, db1);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dspark_broadcast_d_rows_kernel(float* __restrict__ b_plus_d, const float* __restrict__ d_bias, uint32_t n_rows, uint32_t V) {
+    const uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= V) return;
+    const float dv = d_bias[v];
+    for (uint32_t s = 0u; s < n_rows; ++s) {
+        b_plus_d[(uint64_t)s * V + v] = dv;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dspark_gather_h_masks_batch_kernel(
+    __nv_bfloat16* __restrict__ dst_masks,    /* [B * 7, H] */
+    const __nv_bfloat16* __restrict__ h_final,/* [B * 8, H] */
+    uint32_t B, uint32_t H)
+{
+    const uint32_t rm = blockIdx.x; /* 0..B*7-1 */
+    if (rm >= B * DSPARK_NUM_DRAFT) return;
+    const uint32_t b = rm / DSPARK_NUM_DRAFT;
+    const uint32_t s = rm - b * DSPARK_NUM_DRAFT;
+    const uint4* src4 = (const uint4*)(h_final + ((uint64_t)b * DSPARK_BLOCK_SIZE + 1u + s) * H);
+    uint4* dst4       = (uint4*)(dst_masks + (uint64_t)rm * H);
+    const uint32_t n4 = H >> 3;
+    for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+        dst4[i] = src4[i];
+    }
+}
+
 /* Broadcast d [V] FP32 into b_plus_d [7, V] FP32 before cuBLAS beta=1.0 BF16 unembed. */
 __global__ void __launch_bounds__(256)
 dspark_broadcast_d_7row_kernel(float* __restrict__ b_plus_d, const float* __restrict__ d_bias, uint32_t V) {
@@ -1994,6 +3263,548 @@ dspark_argmax_stage2_kernel(
     }
 }
 
+/* ============================================================================
+ * 7B. Batched Markov RNN + Weight-Reusing F @ l_i + Argmax Kernels (B slots)
+ * ============================================================================ */
+
+__global__ void __launch_bounds__(128)
+dspark_rnn_static_proj_batch_kernel(
+    float* __restrict__ static_in,            /* [B, 7, 768] FP32 */
+    const __nv_bfloat16* __restrict__ w_h,    /* [768, 2304] BF16 */
+    const __nv_bfloat16* __restrict__ w_f,    /* [768, 2304] BF16 */
+    const __nv_bfloat16* __restrict__ b_rnn,  /* [768] BF16 */
+    const __nv_bfloat16* __restrict__ h_final,/* [B, 8, 2304] BF16 */
+    const __nv_bfloat16* __restrict__ f_rnn_pool, /* [max_slots, 2304] BF16 */
+    const uint32_t* __restrict__ d_slot_ids,
+    uint32_t B, uint32_t out_dim, uint32_t H)
+{
+    __shared__ float s_hf[8][256];
+
+    const uint32_t b = blockIdx.y;
+    if (b >= B) return;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t r    = blockIdx.x * 4u + warp;
+
+    const __nv_bfloat16* h_masks = h_final + ((uint64_t)b * DSPARK_BLOCK_SIZE + 1u) * H;
+    const __nv_bfloat16* f_rnn   = f_rnn_pool + (uint64_t)d_slot_ids[b] * H;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, accf = 0.0f;
+
+    const __nv_bfloat16* wh_row = (r < out_dim) ? (w_h + (uint64_t)r * H) : nullptr;
+    const __nv_bfloat16* wf_row = (r < out_dim) ? (w_f + (uint64_t)r * H) : nullptr;
+
+    for (uint32_t k0 = 0u; k0 < H; k0 += 256u) {
+        #pragma unroll
+        for (uint32_t idx = tid; idx < 512u; idx += 128u) {
+            const uint32_t slot = idx >> 6;
+            const uint32_t c    = (idx & 63u) * 4u;
+            const __nv_bfloat16* src = (slot < DSPARK_NUM_DRAFT)
+                ? (h_masks + (uint64_t)slot * H + k0 + c)
+                : (f_rnn + k0 + c);
+            const uint2 v = *(const uint2*)src;
+            s_hf[slot][c + 0u] = bf16x2_lo_f32(v.x);
+            s_hf[slot][c + 1u] = bf16x2_hi_f32(v.x);
+            s_hf[slot][c + 2u] = bf16x2_lo_f32(v.y);
+            s_hf[slot][c + 3u] = bf16x2_hi_f32(v.y);
+        }
+        __syncthreads();
+
+        if (r < out_dim) {
+            const uint32_t lc = lane * 8u;
+            const uint4 wh = *(const uint4*)(wh_row + k0 + lc);
+            const uint4 wf = *(const uint4*)(wf_row + k0 + lc);
+
+            acc0 += bf16_oct_dot(wh, *(const float4*)(&s_hf[0][lc]), *(const float4*)(&s_hf[0][lc + 4u]));
+            acc1 += bf16_oct_dot(wh, *(const float4*)(&s_hf[1][lc]), *(const float4*)(&s_hf[1][lc + 4u]));
+            acc2 += bf16_oct_dot(wh, *(const float4*)(&s_hf[2][lc]), *(const float4*)(&s_hf[2][lc + 4u]));
+            acc3 += bf16_oct_dot(wh, *(const float4*)(&s_hf[3][lc]), *(const float4*)(&s_hf[3][lc + 4u]));
+            acc4 += bf16_oct_dot(wh, *(const float4*)(&s_hf[4][lc]), *(const float4*)(&s_hf[4][lc + 4u]));
+            acc5 += bf16_oct_dot(wh, *(const float4*)(&s_hf[5][lc]), *(const float4*)(&s_hf[5][lc + 4u]));
+            acc6 += bf16_oct_dot(wh, *(const float4*)(&s_hf[6][lc]), *(const float4*)(&s_hf[6][lc + 4u]));
+            accf += bf16_oct_dot(wf, *(const float4*)(&s_hf[7][lc]), *(const float4*)(&s_hf[7][lc + 4u]));
+        }
+        __syncthreads();
+    }
+
+    if (r < out_dim) {
+        acc0 = warp_sum(acc0); acc1 = warp_sum(acc1); acc2 = warp_sum(acc2); acc3 = warp_sum(acc3);
+        acc4 = warp_sum(acc4); acc5 = warp_sum(acc5); acc6 = warp_sum(acc6); accf = warp_sum(accf);
+        if (lane == 0u) {
+            const float base = accf + __bfloat162float(b_rnn[r]);
+            float* dst = static_in + (uint64_t)b * DSPARK_NUM_DRAFT * out_dim;
+            dst[0u * out_dim + r] = acc0 + base;
+            dst[1u * out_dim + r] = acc1 + base;
+            dst[2u * out_dim + r] = acc2 + base;
+            dst[3u * out_dim + r] = acc3 + base;
+            dst[4u * out_dim + r] = acc4 + base;
+            dst[5u * out_dim + r] = acc5 + base;
+            dst[6u * out_dim + r] = acc6 + base;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+dspark_rnn_step_batch_kernel(
+    float* __restrict__ d_s_io,                /* [B, 256] FP32 */
+    float* __restrict__ d_l_out,               /* [B, 256] FP32 */
+    const __nv_bfloat16* __restrict__ w_dyn,   /* [768, 512] BF16 */
+    const __nv_bfloat16* __restrict__ markov_w1,
+    const float* __restrict__ static_in,       /* [B, 7, 768] FP32 */
+    const int32_t* __restrict__ d_anchor_tokens, /* [B] */
+    const int32_t* __restrict__ d_out_stride8, /* [B, 8] */
+    uint32_t B, uint32_t step, uint32_t R, uint32_t vocab_size)
+{
+    __shared__ float s_in[2u * kMaxMarkovRank];
+
+    const uint32_t b = blockIdx.y;
+    if (b >= B) return;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    int32_t prev_tok = (step == 0u) ? d_anchor_tokens[b] : d_out_stride8[b * DSPARK_BLOCK_SIZE + step];
+    if (prev_tok < 0) prev_tok = 0;
+    if ((uint32_t)prev_tok >= vocab_size) prev_tok = (int32_t)(vocab_size - 1u);
+    const __nv_bfloat16* emb = markov_w1 + (uint64_t)(uint32_t)prev_tok * R;
+
+    float* s_row = d_s_io  + (uint64_t)b * R;
+    float* l_row = d_l_out + (uint64_t)b * R;
+    for (uint32_t i = tid; i < R; i += blockDim.x) {
+        s_in[i]     = (step == 0u) ? 0.0f : s_row[i];
+        s_in[R + i] = __bfloat162float(emb[i]);
+    }
+    __syncthreads();
+
+    const uint32_t j = blockIdx.x * 4u + warp;
+    if (j >= R) return;
+
+    const uint32_t K = 2u * R;
+    const uint32_t k_off = lane * 16u;
+    const float4 x0 = *(const float4*)(&s_in[k_off + 0u]);
+    const float4 x1 = *(const float4*)(&s_in[k_off + 4u]);
+    const float4 x2 = *(const float4*)(&s_in[k_off + 8u]);
+    const float4 x3 = *(const float4*)(&s_in[k_off + 12u]);
+
+    const uint32_t rg = j;
+    const uint32_t ra = j + R;
+    const uint32_t ro = j + 2u * R;
+
+    const uint4* wg = (const uint4*)(w_dyn + (uint64_t)rg * K + k_off);
+    const uint4* wa = (const uint4*)(w_dyn + (uint64_t)ra * K + k_off);
+    const uint4* wo = (const uint4*)(w_dyn + (uint64_t)ro * K + k_off);
+
+    float dg  = warp_sum(bf16_oct_dot(wg[0], x0, x1) + bf16_oct_dot(wg[1], x2, x3));
+    float da  = warp_sum(bf16_oct_dot(wa[0], x0, x1) + bf16_oct_dot(wa[1], x2, x3));
+    float do_ = warp_sum(bf16_oct_dot(wo[0], x0, x1) + bf16_oct_dot(wo[1], x2, x3));
+
+    if (lane == 0u) {
+        const float* st_row = static_in + ((uint64_t)b * DSPARK_NUM_DRAFT + step) * (3u * R);
+        const float g_val  = dg  + st_row[rg];
+        const float a_val  = da  + st_row[ra];
+        const float o_val  = do_ + st_row[ro];
+        const float z_val  = dev_sigmoid(g_val);
+        const float s_prev = s_in[j];
+        s_row[j] = fmaf(z_val, s_prev, (1.0f - z_val) * tanhf(a_val));
+        l_row[j] = tanhf(o_val);
+    }
+}
+
+/* Weight-reusing batched F @ l_i + B_plus_d + Argmax across B_CHUNK slots (reads F ONCE!):
+ *   - BF16:  16 th/row -> 8 row_w/CTA
+ *   - FP8:    8 th/row -> 16 row_w/CTA
+ *   - NVFP4:  4 th/row -> 32 row_w/CTA
+ *   Uses SMEM s_best_v/s_best_i (only written by sub==0) so ZERO register spills! */
+template <uint32_t B_CHUNK>
+__global__ void __launch_bounds__(128)
+dspark_markov_logits_argmax_bf16_batch_kernel(
+    float* __restrict__ argmax_vals,          /* [B, kArgmaxCtas] */
+    int32_t* __restrict__ argmax_idxs,        /* [B, kArgmaxCtas] */
+    const __nv_bfloat16* __restrict__ f_data, /* [V, 256] */
+    const float* __restrict__ b_plus_d,       /* [B, 7, V] */
+    const float* __restrict__ d_l_batch,      /* [B, 256] */
+    uint32_t b0, uint32_t bc, uint32_t step, uint32_t V)
+{
+    __shared__ float   s_l[B_CHUNK][256];
+    __shared__ float   s_bv[8][B_CHUNK];
+    __shared__ int32_t s_bi[8][B_CHUNK];
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t sub   = tid & 15u; /* 0..15 */
+    const uint32_t row_w = tid >> 4;  /* 0..7 */
+    const uint32_t k0    = sub * 16u;
+
+    for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+        if (b < bc) {
+            s_l[b][tid]        = d_l_batch[(uint64_t)(b0 + b) * 256u + tid];
+            s_l[b][tid + 128u] = d_l_batch[(uint64_t)(b0 + b) * 256u + tid + 128u];
+        } else {
+            s_l[b][tid]        = 0.0f;
+            s_l[b][tid + 128u] = 0.0f;
+        }
+    }
+    if (sub == 0u) {
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+            s_bv[row_w][b] = -FLT_MAX;
+            s_bi[row_w][b] = (int32_t)V;
+        }
+    }
+    __syncthreads();
+
+    const uint64_t pol = l2_evict_first_policy();
+    const uint32_t stride_rows = gridDim.x * 8u;
+    for (uint32_t r_base = blockIdx.x * 8u; r_base < V; r_base += stride_rows) {
+        const uint32_t r = r_base + row_w;
+        float p[B_CHUNK];
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) p[b] = 0.0f;
+
+        if (r < V) {
+            uint4 w0, w1;
+            ld_evict_first_256b_u8(f_data + (uint64_t)r * 256u + k0, pol, w0, w1);
+            const float f0 = bf16x2_lo_f32(w0.x), f1 = bf16x2_hi_f32(w0.x);
+            const float f2 = bf16x2_lo_f32(w0.y), f3 = bf16x2_hi_f32(w0.y);
+            const float f4 = bf16x2_lo_f32(w0.z), f5 = bf16x2_hi_f32(w0.z);
+            const float f6 = bf16x2_lo_f32(w0.w), f7 = bf16x2_hi_f32(w0.w);
+            #pragma unroll
+            for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+                const float4 x0 = *(const float4*)(&s_l[b][k0 + 0u]);
+                const float4 x1 = *(const float4*)(&s_l[b][k0 + 4u]);
+                p[b] = fmaf(f0, x0.x, fmaf(f1, x0.y, fmaf(f2, x0.z, fmaf(f3, x0.w,
+                       fmaf(f4, x1.x, fmaf(f5, x1.y, fmaf(f6, x1.z, f7 * x1.w)))))));
+            }
+            const float f8  = bf16x2_lo_f32(w1.x), f9  = bf16x2_hi_f32(w1.x);
+            const float f10 = bf16x2_lo_f32(w1.y), f11 = bf16x2_hi_f32(w1.y);
+            const float f12 = bf16x2_lo_f32(w1.z), f13 = bf16x2_hi_f32(w1.z);
+            const float f14 = bf16x2_lo_f32(w1.w), f15 = bf16x2_hi_f32(w1.w);
+            #pragma unroll
+            for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+                const float4 x2 = *(const float4*)(&s_l[b][k0 + 8u]);
+                const float4 x3 = *(const float4*)(&s_l[b][k0 + 12u]);
+                p[b] = fmaf(f8, x2.x, fmaf(f9, x2.y, fmaf(f10, x2.z, fmaf(f11, x2.w,
+                       fmaf(f12, x3.x, fmaf(f13, x3.y, fmaf(f14, x3.z, fmaf(f15, x3.w, p[b]))))))));
+            }
+        }
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+            p[b] += __shfl_xor_sync(0xffffffffu, p[b], 1);
+            p[b] += __shfl_xor_sync(0xffffffffu, p[b], 2);
+            p[b] += __shfl_xor_sync(0xffffffffu, p[b], 4);
+            p[b] += __shfl_xor_sync(0xffffffffu, p[b], 8);
+            if (sub == 0u && r < V && b < bc) {
+                const float raw = b_plus_d[((uint64_t)(b0 + b) * DSPARK_NUM_DRAFT + step) * V + r] + p[b];
+                const float bv  = s_bv[row_w][b];
+                const int32_t bi = s_bi[row_w][b];
+                if (raw > bv || (raw == bv && (int32_t)r < bi)) {
+                    s_bv[row_w][b] = raw;
+                    s_bi[row_w][b] = (int32_t)r;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < bc) {
+        const uint32_t b = tid;
+        float   bv = s_bv[0][b];
+        int32_t bi = s_bi[0][b];
+        #pragma unroll
+        for (uint32_t rw = 1u; rw < 8u; ++rw) {
+            const float   v = s_bv[rw][b];
+            const int32_t i = s_bi[rw][b];
+            if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+        }
+        argmax_vals[(uint64_t)(b0 + b) * gridDim.x + blockIdx.x] = bv;
+        argmax_idxs[(uint64_t)(b0 + b) * gridDim.x + blockIdx.x] = bi;
+    }
+}
+
+template <uint32_t B_CHUNK>
+__global__ void __launch_bounds__(128)
+dspark_markov_logits_argmax_fp8_batch_kernel(
+    float* __restrict__ argmax_vals,
+    int32_t* __restrict__ argmax_idxs,
+    const uint8_t* __restrict__ f_data, /* [V, 256] */
+    const float* __restrict__ f_scales, /* [V] */
+    const float* __restrict__ b_plus_d, /* [B, 7, V] */
+    const float* __restrict__ d_l_batch,/* [B, 256] */
+    uint32_t b0, uint32_t bc, uint32_t step, uint32_t V)
+{
+    __shared__ float   s_l[B_CHUNK][256];
+    __shared__ float   s_bv[16][B_CHUNK];
+    __shared__ int32_t s_bi[16][B_CHUNK];
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t sub   = tid & 7u; /* 0..7 */
+    const uint32_t row_w = tid >> 3; /* 0..15 */
+    const uint32_t k0    = sub * 32u;
+
+    for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+        if (b < bc) {
+            s_l[b][tid]        = d_l_batch[(uint64_t)(b0 + b) * 256u + tid];
+            s_l[b][tid + 128u] = d_l_batch[(uint64_t)(b0 + b) * 256u + tid + 128u];
+        } else {
+            s_l[b][tid]        = 0.0f;
+            s_l[b][tid + 128u] = 0.0f;
+        }
+    }
+    if (sub == 0u) {
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+            s_bv[row_w][b] = -FLT_MAX;
+            s_bi[row_w][b] = (int32_t)V;
+        }
+    }
+    __syncthreads();
+
+    auto accum_fp8x4 = [&](uint32_t qw, uint32_t koff, float (&p)[B_CHUNK]) {
+        const float2 f0 = fp8x2_to_f32x2((uint16_t)(qw & 0xffffu));
+        const float2 f1 = fp8x2_to_f32x2((uint16_t)(qw >> 16));
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+            const float4 xv = *(const float4*)(&s_l[b][koff]);
+            p[b] = fmaf(f0.x, xv.x, fmaf(f0.y, xv.y, fmaf(f1.x, xv.z, fmaf(f1.y, xv.w, p[b]))));
+        }
+    };
+
+    const uint64_t pol = l2_evict_first_policy();
+    const uint32_t stride_rows = gridDim.x * 16u;
+    for (uint32_t r_base = blockIdx.x * 16u; r_base < V; r_base += stride_rows) {
+        const uint32_t r = r_base + row_w;
+        float p[B_CHUNK];
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) p[b] = 0.0f;
+
+        if (r < V) {
+            uint4 w0, w1;
+            ld_evict_first_256b_u8(f_data + (uint64_t)r * 256u + k0, pol, w0, w1);
+            accum_fp8x4(w0.x, k0 +  0u, p);
+            accum_fp8x4(w0.y, k0 +  4u, p);
+            accum_fp8x4(w0.z, k0 +  8u, p);
+            accum_fp8x4(w0.w, k0 + 12u, p);
+            accum_fp8x4(w1.x, k0 + 16u, p);
+            accum_fp8x4(w1.y, k0 + 20u, p);
+            accum_fp8x4(w1.z, k0 + 24u, p);
+            accum_fp8x4(w1.w, k0 + 28u, p);
+        }
+        const float fsc = (sub == 0u && r < V) ? f_scales[r] : 0.0f;
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+            p[b] += __shfl_xor_sync(0xffffffffu, p[b], 1);
+            p[b] += __shfl_xor_sync(0xffffffffu, p[b], 2);
+            p[b] += __shfl_xor_sync(0xffffffffu, p[b], 4);
+            if (sub == 0u && r < V && b < bc) {
+                const float raw = fmaf(p[b], fsc, b_plus_d[((uint64_t)(b0 + b) * DSPARK_NUM_DRAFT + step) * V + r]);
+                const float bv  = s_bv[row_w][b];
+                const int32_t bi = s_bi[row_w][b];
+                if (raw > bv || (raw == bv && (int32_t)r < bi)) {
+                    s_bv[row_w][b] = raw;
+                    s_bi[row_w][b] = (int32_t)r;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < bc) {
+        const uint32_t b = tid;
+        float   bv = s_bv[0][b];
+        int32_t bi = s_bi[0][b];
+        #pragma unroll
+        for (uint32_t rw = 1u; rw < 16u; ++rw) {
+            const float   v = s_bv[rw][b];
+            const int32_t i = s_bi[rw][b];
+            if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+        }
+        argmax_vals[(uint64_t)(b0 + b) * gridDim.x + blockIdx.x] = bv;
+        argmax_idxs[(uint64_t)(b0 + b) * gridDim.x + blockIdx.x] = bi;
+    }
+}
+
+template <uint32_t B_CHUNK>
+__global__ void __launch_bounds__(128)
+dspark_markov_logits_argmax_nvfp4_batch_kernel(
+    float* __restrict__ argmax_vals,
+    int32_t* __restrict__ argmax_idxs,
+    const uint8_t* __restrict__ f_data,    /* [V, 128] */
+    const uint8_t* __restrict__ f_bscales, /* [V, 16] */
+    const float* __restrict__ f_scales,    /* [V] */
+    const float* __restrict__ b_plus_d,    /* [B, 7, V] */
+    const float* __restrict__ d_l_batch,   /* [B, 256] */
+    uint32_t b0, uint32_t bc, uint32_t step, uint32_t V)
+{
+    __shared__ float   s_l[B_CHUNK][256];
+    __shared__ float   s_bv[32][B_CHUNK];
+    __shared__ int32_t s_bi[32][B_CHUNK];
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t sub   = tid & 3u; /* 0..3 */
+    const uint32_t row_w = tid >> 2; /* 0..31 */
+    const uint32_t k0    = sub * 64u;
+    const uint32_t b_off = sub * 32u;
+    const uint32_t s_off = sub * 4u;
+
+    for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+        if (b < bc) {
+            s_l[b][tid]        = d_l_batch[(uint64_t)(b0 + b) * 256u + tid];
+            s_l[b][tid + 128u] = d_l_batch[(uint64_t)(b0 + b) * 256u + tid + 128u];
+        } else {
+            s_l[b][tid]        = 0.0f;
+            s_l[b][tid + 128u] = 0.0f;
+        }
+    }
+    if (sub == 0u) {
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+            s_bv[row_w][b] = -FLT_MAX;
+            s_bi[row_w][b] = (int32_t)V;
+        }
+    }
+    __syncthreads();
+
+    auto accum_fp4_word = [&](uint32_t qw, float sc, uint32_t koff, float (&p)[B_CHUNK]) {
+        const float2 w0 = fp4x2_to_f32x2((uint8_t)(qw));
+        const float2 w1 = fp4x2_to_f32x2((uint8_t)(qw >> 8));
+        const float s0 = w0.x * sc, s1 = w0.y * sc, s2 = w1.x * sc, s3 = w1.y * sc;
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+            const float4 x0 = *(const float4*)(&s_l[b][koff + 0u]);
+            p[b] = fmaf(s0, x0.x, fmaf(s1, x0.y, fmaf(s2, x0.z, fmaf(s3, x0.w, p[b]))));
+        }
+        const float2 w2 = fp4x2_to_f32x2((uint8_t)(qw >> 16));
+        const float2 w3 = fp4x2_to_f32x2((uint8_t)(qw >> 24));
+        const float s4 = w2.x * sc, s5 = w2.y * sc, s6 = w3.x * sc, s7 = w3.y * sc;
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+            const float4 x1 = *(const float4*)(&s_l[b][koff + 4u]);
+            p[b] = fmaf(s4, x1.x, fmaf(s5, x1.y, fmaf(s6, x1.z, fmaf(s7, x1.w, p[b]))));
+        }
+    };
+    auto accum_fp4_blk16 = [&](uint32_t qa, uint32_t qb, float sc, uint32_t koff, float (&p)[B_CHUNK]) {
+        accum_fp4_word(qa, sc, koff + 0u, p);
+        accum_fp4_word(qb, sc, koff + 8u, p);
+    };
+
+    const uint64_t pol = l2_evict_first_policy();
+    const uint32_t stride_rows = gridDim.x * 32u;
+    for (uint32_t r_base = blockIdx.x * 32u; r_base < V; r_base += stride_rows) {
+        const uint32_t r = r_base + row_w;
+        float p[B_CHUNK];
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) p[b] = 0.0f;
+
+        if (r < V) {
+            const uint8_t* f_row = f_data + (uint64_t)r * 128u + b_off;
+            const uint32_t sc4 = ld_nc_u32(f_bscales + (uint64_t)r * 16u + s_off);
+            {
+                const uint4 q0 = ld_evict_first_u4(f_row, pol);
+                const float2 sc01 = fp8x2_to_f32x2((uint16_t)(sc4 & 0xffffu));
+                accum_fp4_blk16(q0.x, q0.y, sc01.x, k0 +  0u, p);
+                accum_fp4_blk16(q0.z, q0.w, sc01.y, k0 + 16u, p);
+            }
+            {
+                const uint4 q1 = ld_evict_first_u4(f_row + 16u, pol);
+                const float2 sc23 = fp8x2_to_f32x2((uint16_t)(sc4 >> 16));
+                accum_fp4_blk16(q1.x, q1.y, sc23.x, k0 + 32u, p);
+                accum_fp4_blk16(q1.z, q1.w, sc23.y, k0 + 48u, p);
+            }
+        }
+        const float fsc = (sub == 0u && r < V) ? f_scales[r] : 0.0f;
+        #pragma unroll
+        for (uint32_t b = 0u; b < B_CHUNK; ++b) {
+            p[b] += __shfl_xor_sync(0xffffffffu, p[b], 1);
+            p[b] += __shfl_xor_sync(0xffffffffu, p[b], 2);
+            if (sub == 0u && r < V && b < bc) {
+                const float raw = fmaf(p[b], fsc, b_plus_d[((uint64_t)(b0 + b) * DSPARK_NUM_DRAFT + step) * V + r]);
+                const float bv  = s_bv[row_w][b];
+                const int32_t bi = s_bi[row_w][b];
+                if (raw > bv || (raw == bv && (int32_t)r < bi)) {
+                    s_bv[row_w][b] = raw;
+                    s_bi[row_w][b] = (int32_t)r;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < bc) {
+        const uint32_t b = tid;
+        float   bv = s_bv[0][b];
+        int32_t bi = s_bi[0][b];
+        #pragma unroll
+        for (uint32_t rw = 1u; rw < 32u; ++rw) {
+            const float   v = s_bv[rw][b];
+            const int32_t i = s_bi[rw][b];
+            if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+        }
+        argmax_vals[(uint64_t)(b0 + b) * gridDim.x + blockIdx.x] = bv;
+        argmax_idxs[(uint64_t)(b0 + b) * gridDim.x + blockIdx.x] = bi;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+dspark_argmax_stage2_batch_kernel(
+    int32_t* __restrict__ d_out_stride8,      /* [B, 8] */
+    DSparkDeviceParams* __restrict__ d_params_pool,
+    const uint32_t* __restrict__ d_slot_ids,
+    const int32_t* __restrict__ d_anchor_tokens,
+    const int32_t* __restrict__ d_start_positions,
+    const float* __restrict__ argmax_vals,    /* [B, n_ctas] */
+    const int32_t* __restrict__ argmax_idxs,  /* [B, n_ctas] */
+    uint32_t B, uint32_t n_ctas, uint32_t step)
+{
+    __shared__ float   sm_v[8];
+    __shared__ int32_t sm_i[8];
+
+    const uint32_t b = blockIdx.x;
+    if (b >= B) return;
+
+    const float*   vr = argmax_vals + (uint64_t)b * n_ctas;
+    const int32_t* ir = argmax_idxs + (uint64_t)b * n_ctas;
+
+    float   bv = -FLT_MAX;
+    int32_t bi = 0x7fffffff;
+    for (uint32_t i = threadIdx.x; i < n_ctas; i += blockDim.x) {
+        const float   v  = vr[i];
+        const int32_t id = ir[i];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if ((threadIdx.x & 31u) == 0u) {
+        sm_v[threadIdx.x >> 5] = bv;
+        sm_i[threadIdx.x >> 5] = bi;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        float   fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        const uint32_t sid = d_slot_ids[b];
+        if (step == 0u) {
+            const int32_t anc = d_anchor_tokens[b];
+            d_out_stride8[b * DSPARK_BLOCK_SIZE + 0u] = anc;
+            d_params_pool[sid].anchor_token = anc;
+            d_params_pool[sid].pos          = d_start_positions[b];
+        }
+        d_out_stride8[b * DSPARK_BLOCK_SIZE + 1u + step] = fi;
+        d_params_pool[sid].draft_out[step] = fi;
+    }
+}
+
 /* Optional single-CTA stochastic sampler (temperature > 0) for lossless speculative decoding. */
 __device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ull;
@@ -2324,6 +4135,7 @@ struct DSparkState {
     DSparkQuantMode qmode = DSPARK_QUANT_BF16;
     bool            use_cuda_graph = true;
     uint32_t        max_ctx = 4096u;
+    uint32_t        max_slots = 1u;
     uint64_t        gpu_bytes = 0u;
     cublasHandle_t  cublas = nullptr;
 
@@ -2352,38 +4164,45 @@ struct DSparkState {
     DSparkLinear   F_draft{};                      /* [V, R] */
     float*         d_folded_d           = nullptr; /* [V] FP32 */
 
-    /* Fixed-address device state for zero-sync CUDA Graph */
-    DSparkDeviceParams* d_params     = nullptr;
+    /* Fixed-address device state for zero-sync CUDA Graph (slot 0 at offset 0; [max_slots] pool) */
+    DSparkDeviceParams* d_params     = nullptr; /* [max_slots] */
     DSparkDeviceParams* h_params_pin = nullptr;
-    __nv_bfloat16*      d_f_rnn      = nullptr; /* [H] BF16 */
+    __nv_bfloat16*      d_f_rnn      = nullptr; /* [max_slots, H] BF16 */
 
-    /* Persistent scratch buffers */
-    __nv_bfloat16* d_x          = nullptr; /* [8, H] */
-    __nv_bfloat16* d_xn         = nullptr; /* [8, H] */
-    __nv_bfloat16* d_qkv        = nullptr; /* [8, q_dim + 2*kv_dim] */
-    __nv_bfloat16* d_q          = nullptr; /* [8, q_dim] */
-    __nv_bfloat16* d_k_blk      = nullptr; /* [8, kv_dim] */
-    __nv_bfloat16* d_v_blk      = nullptr; /* [8, kv_dim] */
-    __nv_bfloat16* d_attn_out   = nullptr; /* [8, q_dim] */
-    __nv_bfloat16* d_proj_tmp   = nullptr; /* [8, H] (BF16 o_proj/down_proj temp) */
-    __nv_bfloat16* d_mlp_gu     = nullptr; /* [8, 2*I] (BF16 mode) */
-    __nv_bfloat16* d_mlp_mid    = nullptr; /* [8, I] */
-    __nv_bfloat16* d_h_final    = nullptr; /* [8, H] */
-    __nv_bfloat16* d_ctx_c[3]   = {nullptr, nullptr, nullptr}; /* [kCtxChunkRows, H] each */
-    __nv_bfloat16* d_ctx_kv_tmp = nullptr; /* [kCtxChunkRows, 2*kv_dim] */
+    /* Persistent scratch buffers (scaled by max_slots for batched multi-slot execution) */
+    __nv_bfloat16* d_x          = nullptr; /* [max_slots * 8, H] */
+    __nv_bfloat16* d_xn         = nullptr; /* [max_slots * 8, H] */
+    __nv_bfloat16* d_qkv        = nullptr; /* [max_slots * 8, q_dim + 2*kv_dim] */
+    __nv_bfloat16* d_q          = nullptr; /* [max_slots * 8, q_dim] */
+    __nv_bfloat16* d_k_blk      = nullptr; /* [max_slots * 8, kv_dim] */
+    __nv_bfloat16* d_v_blk      = nullptr; /* [max_slots * 8, kv_dim] */
+    __nv_bfloat16* d_attn_out   = nullptr; /* [max_slots * 8, q_dim] */
+    __nv_bfloat16* d_proj_tmp   = nullptr; /* [max_slots * 8, H] (BF16 o_proj/down_proj temp) */
+    __nv_bfloat16* d_mlp_gu     = nullptr; /* [max_slots * 8, 2*I] (BF16 mode or max_slots > 1) */
+    __nv_bfloat16* d_mlp_mid    = nullptr; /* [max_slots * 8, I] */
+    __nv_bfloat16* d_h_final    = nullptr; /* [max_slots * 8, H] */
+    __nv_bfloat16* d_h_masks_tmp = nullptr;/* [max_slots * 7, H] (BF16 batched unembed gather) */
+    __nv_bfloat16* d_ctx_c[3]   = {nullptr, nullptr, nullptr}; /* [ctx_rows, H] each */
+    __nv_bfloat16* d_ctx_kv_tmp = nullptr; /* [ctx_rows, 2*kv_dim] */
 
-    float*   d_attn_split_m = nullptr; /* [kAttnSplits, 8, Hq] FP32 */
-    float*   d_attn_split_l = nullptr; /* [kAttnSplits, 8, Hq] FP32 */
-    float*   d_attn_split_o = nullptr; /* [kAttnSplits, 8, Hq, 128] FP32 */
-    float*   d_static_in   = nullptr; /* [7, 3*R] FP32 */
-    float*   d_rnn_s       = nullptr; /* [R] FP32 */
-    float*   d_rnn_l       = nullptr; /* [R] FP32 */
-    float*   d_b_plus_d    = nullptr; /* [7, V] FP32 */
-    float*   d_argmax_vals = nullptr; /* [kArgmaxCtas] FP32 */
-    int32_t* d_argmax_idxs = nullptr; /* [kArgmaxCtas] INT32 */
+    float*   d_attn_split_m = nullptr; /* [max_slots, kAttnSplits, 8, Hq] FP32 */
+    float*   d_attn_split_l = nullptr; /* [max_slots, kAttnSplits, 8, Hq] FP32 */
+    float*   d_attn_split_o = nullptr; /* [max_slots, kAttnSplits, 8, Hq, 128] FP32 */
+    float*   d_static_in   = nullptr; /* [max_slots, 7, 3*R] FP32 */
+    float*   d_rnn_s       = nullptr; /* [max_slots, R] FP32 */
+    float*   d_rnn_l       = nullptr; /* [max_slots, R] FP32 */
+    float*   d_b_plus_d    = nullptr; /* [max_slots, 7, V] FP32 */
+    float*   d_argmax_vals = nullptr; /* [max_slots, kArgmaxCtas] FP32 */
+    int32_t* d_argmax_idxs = nullptr; /* [max_slots, kArgmaxCtas] INT32 */
     float*   d_stoch_logits = nullptr; /* [V] FP32 (lazily allocated for stochastic mode) */
 
-    /* Captured CUDA Graph for 7-token greedy draft_block() */
+    /* Async batch metadata staging buffers */
+    uint32_t* d_batch_slots  = nullptr; /* [max_slots] */
+    uint32_t* d_batch_lens   = nullptr; /* [max_slots] */
+    int32_t*  d_batch_anchor = nullptr; /* [max_slots] */
+    int32_t*  d_batch_pos    = nullptr; /* [max_slots] */
+
+    /* Captured CUDA Graph for 7-token greedy single-slot draft_block() (slot 0) */
     cudaGraph_t     graph      = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
 };
@@ -2418,24 +4237,82 @@ static bool launch_linear_block(
         return cs == CUBLAS_STATUS_SUCCESS;
     }
 
-    const dim3 grid((w.N + 15u) / 16u, (T + 7u) / 8u);
-    if (w.qmode == DSPARK_QUANT_FP8) {
+    if (T <= 8u) {
+        const dim3 grid((w.N + 15u) / 16u, 1u);
+        if (w.qmode == DSPARK_QUANT_FP8) {
+            if (d_residual) {
+                dspark_fp8_gemv_tc_kw3_kernel<true><<<grid, 96, 0, stream>>>(
+                    d_out, d_residual, (const uint8_t*)w.data, w.scales, d_x, T, w.N, w.K);
+            } else {
+                dspark_fp8_gemv_tc_kw3_kernel<false><<<grid, 96, 0, stream>>>(
+                    d_out, nullptr, (const uint8_t*)w.data, w.scales, d_x, T, w.N, w.K);
+            }
+            return cudaGetLastError() == cudaSuccess;
+        }
+
         if (d_residual) {
-            dspark_fp8_gemv_tc_kw3_kernel<true><<<grid, 96, 0, stream>>>(
-                d_out, d_residual, (const uint8_t*)w.data, w.scales, d_x, T, w.N, w.K);
+            dspark_nvfp4_gemv_tc_kw3_kernel<true><<<grid, 96, 0, stream>>>(
+                d_out, d_residual, (const uint8_t*)w.data, w.bscales, w.scales, d_x, T, w.N, w.K);
         } else {
-            dspark_fp8_gemv_tc_kw3_kernel<false><<<grid, 96, 0, stream>>>(
-                d_out, nullptr, (const uint8_t*)w.data, w.scales, d_x, T, w.N, w.K);
+            dspark_nvfp4_gemv_tc_kw3_kernel<false><<<grid, 96, 0, stream>>>(
+                d_out, nullptr, (const uint8_t*)w.data, w.bscales, w.scales, d_x, T, w.N, w.K);
         }
         return cudaGetLastError() == cudaSuccess;
     }
 
-    if (d_residual) {
-        dspark_nvfp4_gemv_tc_kw3_kernel<true><<<grid, 96, 0, stream>>>(
-            d_out, d_residual, (const uint8_t*)w.data, w.bscales, w.scales, d_x, T, w.N, w.K);
+    /* Multi-slot / batched path (T > 8): reads weights ONCE per BM=32/64 tokens via SM121 BF16 TC */
+    if (w.qmode == DSPARK_QUANT_FP8) {
+        if (T <= 32u) {
+            const dim3 grid((w.N + 63u) / 64u, (T + 31u) / 32u);
+            if (d_residual) {
+                dspark_fp8_gemm_batch_tc_kernel<true, 32u><<<grid, 128, 0, stream>>>(
+                    d_out, d_residual, (const uint8_t*)w.data, w.scales, d_x, T, w.N, w.K);
+            } else {
+                dspark_fp8_gemm_batch_tc_kernel<false, 32u><<<grid, 128, 0, stream>>>(
+                    d_out, nullptr, (const uint8_t*)w.data, w.scales, d_x, T, w.N, w.K);
+            }
+        } else {
+            const dim3 grid((w.N + 63u) / 64u, (T + 63u) / 64u);
+            if (d_residual) {
+                dspark_fp8_gemm_batch_tc_kernel<true, 64u><<<grid, 128, 0, stream>>>(
+                    d_out, d_residual, (const uint8_t*)w.data, w.scales, d_x, T, w.N, w.K);
+            } else {
+                dspark_fp8_gemm_batch_tc_kernel<false, 64u><<<grid, 128, 0, stream>>>(
+                    d_out, nullptr, (const uint8_t*)w.data, w.scales, d_x, T, w.N, w.K);
+            }
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    /* NVFP4 batched TC GEMM */
+    if (T <= 32u) {
+        const dim3 grid((w.N + 63u) / 64u, (T + 31u) / 32u);
+        if ((w.K & 255u) == 0u) {
+            if (d_residual) {
+                dspark_nvfp4_gemm_batch_tc_k256_kernel<true, 32u><<<grid, 128, 0, stream>>>(
+                    d_out, d_residual, (const uint8_t*)w.data, w.bscales, w.scales, d_x, T, w.N, w.K);
+            } else {
+                dspark_nvfp4_gemm_batch_tc_k256_kernel<false, 32u><<<grid, 128, 0, stream>>>(
+                    d_out, nullptr, (const uint8_t*)w.data, w.bscales, w.scales, d_x, T, w.N, w.K);
+            }
+        } else {
+            if (d_residual) {
+                dspark_nvfp4_gemm_batch_tc_k128_kernel<true, 32u><<<grid, 128, 0, stream>>>(
+                    d_out, d_residual, (const uint8_t*)w.data, w.bscales, w.scales, d_x, T, w.N, w.K);
+            } else {
+                dspark_nvfp4_gemm_batch_tc_k128_kernel<false, 32u><<<grid, 128, 0, stream>>>(
+                    d_out, nullptr, (const uint8_t*)w.data, w.bscales, w.scales, d_x, T, w.N, w.K);
+            }
+        }
     } else {
-        dspark_nvfp4_gemv_tc_kw3_kernel<false><<<grid, 96, 0, stream>>>(
-            d_out, nullptr, (const uint8_t*)w.data, w.bscales, w.scales, d_x, T, w.N, w.K);
+        const dim3 grid((w.N + 63u) / 64u, (T + 63u) / 64u);
+        if (d_residual) {
+            dspark_nvfp4_gemm_batch_tc_k128_kernel<true, 64u><<<grid, 128, 0, stream>>>(
+                d_out, d_residual, (const uint8_t*)w.data, w.bscales, w.scales, d_x, T, w.N, w.K);
+        } else {
+            dspark_nvfp4_gemm_batch_tc_k128_kernel<false, 64u><<<grid, 128, 0, stream>>>(
+                d_out, nullptr, (const uint8_t*)w.data, w.bscales, w.scales, d_x, T, w.N, w.K);
+        }
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -2617,6 +4494,200 @@ static bool enqueue_draft_pipeline(
     return cudaGetLastError() == cudaSuccess;
 }
 
+static bool enqueue_draft_pipeline_batch(
+    DSparkState* st,
+    uint32_t B,
+    const uint32_t* d_slot_ids,
+    const int32_t* d_anchor_tokens,
+    const int32_t* d_start_positions,
+    int32_t* d_out_stride8,
+    cudaStream_t stream)
+{
+    if (!st || B == 0u || B > st->max_slots || !d_slot_ids || !d_anchor_tokens || !d_start_positions || !d_out_stride8) {
+        return false;
+    }
+
+    const DSparkConfig& c = st->cfg;
+    const uint32_t H   = c.hidden_size;
+    const uint32_t I   = c.intermediate_size;
+    const uint32_t Hq  = c.num_attention_heads;
+    const uint32_t Hkv = c.num_kv_heads;
+    const uint32_t V   = c.unpadded_vocab_size;
+    const uint32_t R   = c.markov_rank;
+    const uint32_t T   = B * DSPARK_BLOCK_SIZE;
+
+    /* 1. Prepare block input x[b, 0..7] for all B slots */
+    dspark_prep_block_input_batch_kernel<<<dim3(DSPARK_BLOCK_SIZE, B), 256, 0, stream>>>(
+        st->d_x, d_anchor_tokens, st->d_target_embed, st->d_target_embed_norm,
+        st->d_mask_embed, B, c.vocab_size, H, c.rms_norm_eps);
+
+    /* 2. 3-Layer Batched Draft Transformer */
+    for (uint32_t l = 0u; l < DSPARK_NUM_LAYERS; ++l) {
+        const DSparkLayerWeights& lw = st->layers[l];
+
+        /* 2a. Input RMSNorm across T = B * 8 rows */
+        dspark_rmsnorm_rows_kernel<<<T, 256, 0, stream>>>(
+            st->d_xn, st->d_x, lw.input_norm, T, H, c.rms_norm_eps);
+
+        /* 2b. QKV projection (reads weights ONCE per BM=32/64 rows) */
+        if (!launch_linear_block(st, lw.qkv_proj, st->d_xn, st->d_qkv, nullptr, T, stream))
+            return false;
+
+        /* 2c. Split Q/K/V + per-head Q/K RMSNorm + NeoX RoPE (positions start_pos[b] + 0..7) */
+        dspark_qkv_split_norm_rope_batch_kernel<<<dim3(DSPARK_BLOCK_SIZE, Hq + 2u * Hkv, B), 128, 0, stream>>>(
+            st->d_q, st->d_k_blk, st->d_v_blk, st->d_qkv,
+            lw.q_norm, lw.k_norm, d_start_positions, st->rope, B, Hq, Hkv, c.rms_norm_eps);
+
+        /* 2d. Batched Split-KV Bidirectional Block-8 GQA Attention */
+        dspark_attn_block8_splitkv_batch_kernel<<<dim3(Hkv, kAttnSplits, B), 256, 0, stream>>>(
+            st->d_attn_split_m, st->d_attn_split_l, st->d_attn_split_o,
+            st->d_q, lw.k_cache, lw.v_cache, st->d_k_blk, st->d_v_blk,
+            d_slot_ids, d_start_positions, B, Hq, Hkv, lw.kv_slots, lw.is_local);
+        dspark_attn_block8_merge_batch_kernel<<<dim3(Hq, DSPARK_BLOCK_SIZE, B), 128, 0, stream>>>(
+            st->d_attn_out, st->d_attn_split_m, st->d_attn_split_l, st->d_attn_split_o, B, Hq);
+
+        /* 2e. o_proj + residual add + post_attention_layernorm */
+        if (st->qmode == DSPARK_QUANT_BF16) {
+            if (!launch_linear_block(st, lw.o_proj, st->d_attn_out, st->d_proj_tmp, nullptr, T, stream))
+                return false;
+            dspark_res_add_rmsnorm_rows_kernel<<<T, 256, 0, stream>>>(
+                st->d_x, st->d_xn, st->d_proj_tmp, lw.post_attn_norm, T, H, c.rms_norm_eps);
+        } else {
+            if (!launch_linear_block(st, lw.o_proj, st->d_attn_out, st->d_x, st->d_x, T, stream))
+                return false;
+            dspark_rmsnorm_rows_kernel<<<T, 256, 0, stream>>>(
+                st->d_xn, st->d_x, lw.post_attn_norm, T, H, c.rms_norm_eps);
+        }
+
+        /* 2f. SwiGLU MLP: gate_up_proj + SiLU*up -> down_proj + residual */
+        if (B == 1u && st->qmode == DSPARK_QUANT_FP8) {
+            dspark_fp8_gate_up_swiglu_tc_kw3_kernel<<<(I + 15u) / 16u, 96, 0, stream>>>(
+                st->d_mlp_mid, (const uint8_t*)lw.gate_up_proj.data, lw.gate_up_proj.scales,
+                st->d_xn, DSPARK_BLOCK_SIZE, I, H);
+        } else if (B == 1u && st->qmode == DSPARK_QUANT_NVFP4) {
+            dspark_nvfp4_gate_up_swiglu_tc_kw3_kernel<<<(I + 15u) / 16u, 96, 0, stream>>>(
+                st->d_mlp_mid, (const uint8_t*)lw.gate_up_proj.data, lw.gate_up_proj.bscales,
+                lw.gate_up_proj.scales, st->d_xn, DSPARK_BLOCK_SIZE, I, H);
+        } else {
+            if (!launch_linear_block(st, lw.gate_up_proj, st->d_xn, st->d_mlp_gu, nullptr, T, stream))
+                return false;
+            dspark_swiglu_rows_kernel<<<dim3((I + 255u) / 256u, T), 256, 0, stream>>>(
+                st->d_mlp_mid, st->d_mlp_gu, T, I);
+        }
+
+        if (!launch_linear_block(st, lw.down_proj, st->d_mlp_mid, st->d_x, st->d_x, T, stream))
+            return false;
+    }
+
+    /* 3. Final RMSNorm: h[b, 0..7] = RMSNorm(x, norm.weight) */
+    dspark_rmsnorm_rows_kernel<<<T, 256, 0, stream>>>(
+        st->d_h_final, st->d_x, st->d_final_norm, T, H, c.rms_norm_eps);
+
+    /* 4. Batched static RNN input projection across B slots */
+    dspark_rnn_static_proj_batch_kernel<<<dim3((3u * R + 3u) / 4u, B), 128, 0, stream>>>(
+        st->d_static_in, st->d_rnn_w_h, st->d_rnn_w_f, st->d_rnn_bias,
+        st->d_h_final, st->d_f_rnn, d_slot_ids, B, 3u * R, H);
+
+    /* 5. Batched base logits B_plus_d[B, 7, V] = U @ h_masks + d (reads U ONCE per 4 or 8 slots!) */
+    if (st->U_draft.qmode == DSPARK_QUANT_BF16) {
+        const uint32_t total_mask_rows = B * DSPARK_NUM_DRAFT;
+        dspark_broadcast_d_rows_kernel<<<(V + 255u) / 256u, 256, 0, stream>>>(
+            st->d_b_plus_d, st->d_folded_d, total_mask_rows, V);
+        const __nv_bfloat16* d_hm = st->d_h_final + H;
+        if (B > 1u) {
+            dspark_gather_h_masks_batch_kernel<<<total_mask_rows, 256, 0, stream>>>(
+                st->d_h_masks_tmp, st->d_h_final, B, H);
+            d_hm = st->d_h_masks_tmp;
+        }
+        const float one = 1.0f;
+        cublasSetStream(st->cublas, stream);
+        if (cublasGemmEx(st->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         (int)V, (int)total_mask_rows, (int)H,
+                         &one,
+                         st->U_draft.data, CUDA_R_16BF, (int)H,
+                         d_hm,             CUDA_R_16BF, (int)H,
+                         &one,
+                         st->d_b_plus_d,   CUDA_R_32F,  (int)V,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+            return false;
+        }
+    } else if (st->U_draft.qmode == DSPARK_QUANT_FP8) {
+        if (B == 1u) {
+            dspark_fp8_unembed_7row_tc_kernel<<<(V + 63u) / 64u, 128, 0, stream>>>(
+                st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.scales,
+                st->d_folded_d, st->d_h_final + H, V, H);
+        } else if (B <= 4u) {
+            dspark_fp8_unembed_batch_tc_kernel<4u, 32u><<<dim3((V + 63u) / 64u, (B + 3u) / 4u), 128, 0, stream>>>(
+                st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.scales,
+                st->d_folded_d, st->d_h_final, B, V, H);
+        } else {
+            dspark_fp8_unembed_batch_tc_kernel<8u, 56u><<<dim3((V + 63u) / 64u, (B + 7u) / 8u), 128, 0, stream>>>(
+                st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.scales,
+                st->d_folded_d, st->d_h_final, B, V, H);
+        }
+    } else {
+        if (B == 1u) {
+            dspark_nvfp4_unembed_7row_tc_kernel<<<(V + 63u) / 64u, 128, 0, stream>>>(
+                st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.bscales,
+                st->U_draft.scales, st->d_folded_d, st->d_h_final + H, V, H);
+        } else if (B <= 4u) {
+            dspark_nvfp4_unembed_batch4_tc_kernel<<<dim3((V + 63u) / 64u, (B + 3u) / 4u), 128, 0, stream>>>(
+                st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.bscales,
+                st->U_draft.scales, st->d_folded_d, st->d_h_final, B, V, H);
+        } else {
+            dspark_nvfp4_unembed_batch8_tc_kernel<<<dim3((V + 63u) / 64u, (B + 7u) / 8u), 128, 0, stream>>>(
+                st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.bscales,
+                st->U_draft.scales, st->d_folded_d, st->d_h_final, B, V, H);
+        }
+    }
+
+    /* 6. Serial 7-step batched Markov RNN recurrence + shared-weight F @ l + argmax */
+    auto launch_markov_batch_chunk = [&](auto chunk_tag, uint32_t b0, uint32_t bc, uint32_t step) {
+        constexpr uint32_t BC = decltype(chunk_tag)::value;
+        if (st->F_draft.qmode == DSPARK_QUANT_BF16) {
+            dspark_markov_logits_argmax_bf16_batch_kernel<BC><<<kArgmaxCtas, 128, 0, stream>>>(
+                st->d_argmax_vals, st->d_argmax_idxs,
+                (const __nv_bfloat16*)st->F_draft.data, st->d_b_plus_d, st->d_rnn_l,
+                b0, bc, step, V);
+        } else if (st->F_draft.qmode == DSPARK_QUANT_FP8) {
+            dspark_markov_logits_argmax_fp8_batch_kernel<BC><<<kArgmaxCtas, 128, 0, stream>>>(
+                st->d_argmax_vals, st->d_argmax_idxs,
+                (const uint8_t*)st->F_draft.data, st->F_draft.scales,
+                st->d_b_plus_d, st->d_rnn_l, b0, bc, step, V);
+        } else {
+            dspark_markov_logits_argmax_nvfp4_batch_kernel<BC><<<kArgmaxCtas, 128, 0, stream>>>(
+                st->d_argmax_vals, st->d_argmax_idxs,
+                (const uint8_t*)st->F_draft.data, st->F_draft.bscales, st->F_draft.scales,
+                st->d_b_plus_d, st->d_rnn_l, b0, bc, step, V);
+        }
+    };
+
+    for (uint32_t step = 0u; step < DSPARK_NUM_DRAFT; ++step) {
+        dspark_rnn_step_batch_kernel<<<dim3((R + 3u) / 4u, B), 128, 0, stream>>>(
+            st->d_rnn_s, st->d_rnn_l, st->d_rnn_w_dyn, st->d_markov_w1,
+            st->d_static_in, d_anchor_tokens, d_out_stride8, B, step, R, c.vocab_size);
+
+        if (B == 1u) {
+            launch_markov_batch_chunk(std::integral_constant<uint32_t, 1u>{}, 0u, 1u, step);
+        } else if (B <= 4u) {
+            launch_markov_batch_chunk(std::integral_constant<uint32_t, 4u>{}, 0u, B, step);
+        } else if (B <= 8u) {
+            launch_markov_batch_chunk(std::integral_constant<uint32_t, 8u>{}, 0u, B, step);
+        } else {
+            for (uint32_t b0 = 0u; b0 < B; b0 += 16u) {
+                const uint32_t bc = std::min<uint32_t>(16u, B - b0);
+                launch_markov_batch_chunk(std::integral_constant<uint32_t, 16u>{}, b0, bc, step);
+            }
+        }
+
+        dspark_argmax_stage2_batch_kernel<<<B, 256, 0, stream>>>(
+            d_out_stride8, st->d_params, d_slot_ids, d_anchor_tokens, d_start_positions,
+            st->d_argmax_vals, st->d_argmax_idxs, B, kArgmaxCtas, step);
+    }
+
+    return cudaGetLastError() == cudaSuccess;
+}
+
 /* ============================================================================
  * 10. Public C++ API Implementation
  * ============================================================================ */
@@ -2633,8 +4704,27 @@ DSparkState* dspark_load(
     cudaStream_t stream,
     uint64_t* out_gpu_bytes)
 {
+    return dspark_load_batched(
+        model_dir, quant_mode, use_cuda_graph, max_ctx, 1u,
+        d_target_embed, d_target_embed_norm, d_target_unembed,
+        cublas, stream, out_gpu_bytes);
+}
+
+DSparkState* dspark_load_batched(
+    const char* model_dir,
+    DSparkQuantMode quant_mode,
+    bool use_cuda_graph,
+    uint32_t max_ctx,
+    uint32_t max_slots,
+    const __nv_bfloat16* d_target_embed,
+    const __nv_bfloat16* d_target_embed_norm,
+    const __nv_bfloat16* d_target_unembed,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    uint64_t* out_gpu_bytes)
+{
     if (!model_dir || !d_target_embed || !d_target_embed_norm || !d_target_unembed || !cublas) {
-        fprintf(stderr, "[dspark] invalid null arguments to dspark_load\n");
+        fprintf(stderr, "[dspark] invalid null arguments to dspark_load_batched\n");
         return nullptr;
     }
 
@@ -2642,6 +4732,7 @@ DSparkState* dspark_load(
     st->qmode = quant_mode;
     st->use_cuda_graph = use_cuda_graph;
     st->max_ctx = std::max<uint32_t>(max_ctx, 1024u);
+    st->max_slots = std::max<uint32_t>(max_slots, 1u);
     st->cublas = cublas;
     st->d_target_embed = d_target_embed;
     st->d_target_embed_norm = d_target_embed_norm;
@@ -2705,6 +4796,8 @@ DSparkState* dspark_load(
     const uint32_t kv_dim = c.kv_dim();
     const uint32_t V      = c.unpadded_vocab_size;
     const uint32_t R      = c.markov_rank;
+    const uint32_t S      = st->max_slots;
+    const uint32_t ctx_rows = std::max<uint32_t>(kCtxChunkRows, S * DSPARK_BLOCK_SIZE);
 
     /* 2. Global draft norms & mask_embed */
     if (!alloc_and_upload_bf16(sf, "mask_embed",  &st->d_mask_embed, H, st->gpu_bytes, stream) ||
@@ -2713,7 +4806,7 @@ DSparkState* dspark_load(
         return nullptr;
     }
 
-    /* 3. Load 3 draft transformer layers + allocate context KV caches */
+    /* 3. Load 3 draft transformer layers + allocate per-slot context KV caches */
     for (uint32_t l = 0; l < DSPARK_NUM_LAYERS; ++l) {
         DSparkLayerWeights& lw = st->layers[l];
         const std::string pfx = "layers." + std::to_string(l) + ".";
@@ -2743,7 +4836,7 @@ DSparkState* dspark_load(
 
         lw.is_local = (c.is_local_layer[l] != 0u);
         lw.kv_slots = lw.is_local ? c.sliding_window_size : st->max_ctx;
-        const size_t kv_bytes = (size_t)lw.kv_slots * kv_dim * sizeof(__nv_bfloat16);
+        const size_t kv_bytes = (size_t)S * lw.kv_slots * kv_dim * sizeof(__nv_bfloat16);
         if (cudaMalloc(&lw.k_cache, kv_bytes) != cudaSuccess ||
             cudaMalloc(&lw.v_cache, kv_bytes) != cudaSuccess) {
             dspark_free(st);
@@ -2830,56 +4923,70 @@ DSparkState* dspark_load(
         return nullptr;
     }
 
-    /* 7. Allocate fixed-address params & scratch buffers */
+    /* 7. Allocate fixed-address params & scratch buffers (scaled by max_slots) */
     auto alloc_dev = [&](auto** ptr, size_t bytes) -> bool {
         if (cudaMalloc((void**)ptr, bytes) != cudaSuccess) return false;
         st->gpu_bytes += bytes;
         return true;
     };
 
-    if (!alloc_dev(&st->d_params,     sizeof(DSparkDeviceParams)) ||
+    const size_t max_blk_rows = (size_t)S * DSPARK_BLOCK_SIZE;
+    if (!alloc_dev(&st->d_params,       (size_t)S * sizeof(DSparkDeviceParams)) ||
         cudaMallocHost((void**)&st->h_params_pin, sizeof(DSparkDeviceParams)) != cudaSuccess ||
-        !alloc_dev(&st->d_f_rnn,      (size_t)H * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_x,          (size_t)DSPARK_BLOCK_SIZE * H * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_xn,         (size_t)DSPARK_BLOCK_SIZE * H * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_qkv,        (size_t)DSPARK_BLOCK_SIZE * (q_dim + 2u * kv_dim) * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_q,          (size_t)DSPARK_BLOCK_SIZE * q_dim * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_k_blk,      (size_t)DSPARK_BLOCK_SIZE * kv_dim * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_v_blk,      (size_t)DSPARK_BLOCK_SIZE * kv_dim * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_attn_out,   (size_t)DSPARK_BLOCK_SIZE * q_dim * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_proj_tmp,   (size_t)DSPARK_BLOCK_SIZE * H * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_mlp_mid,    (size_t)DSPARK_BLOCK_SIZE * I * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_h_final,    (size_t)DSPARK_BLOCK_SIZE * H * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_ctx_c[0],   (size_t)kCtxChunkRows * H * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_ctx_c[1],   (size_t)kCtxChunkRows * H * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_ctx_c[2],   (size_t)kCtxChunkRows * H * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_ctx_kv_tmp,  (size_t)kCtxChunkRows * 2u * kv_dim * sizeof(__nv_bfloat16)) ||
-        !alloc_dev(&st->d_attn_split_m,(size_t)kAttnSplits * DSPARK_BLOCK_SIZE * c.num_attention_heads * sizeof(float)) ||
-        !alloc_dev(&st->d_attn_split_l,(size_t)kAttnSplits * DSPARK_BLOCK_SIZE * c.num_attention_heads * sizeof(float)) ||
-        !alloc_dev(&st->d_attn_split_o,(size_t)kAttnSplits * DSPARK_BLOCK_SIZE * q_dim * sizeof(float)) ||
-        !alloc_dev(&st->d_static_in,   (size_t)DSPARK_NUM_DRAFT * 3u * R * sizeof(float)) ||
-        !alloc_dev(&st->d_rnn_s,      (size_t)R * sizeof(float)) ||
-        !alloc_dev(&st->d_rnn_l,      (size_t)R * sizeof(float)) ||
-        !alloc_dev(&st->d_b_plus_d,   (size_t)DSPARK_NUM_DRAFT * V * sizeof(float)) ||
-        !alloc_dev(&st->d_argmax_vals,(size_t)kArgmaxCtas * sizeof(float)) ||
-        !alloc_dev(&st->d_argmax_idxs,(size_t)kArgmaxCtas * sizeof(int32_t))) {
+        !alloc_dev(&st->d_f_rnn,        (size_t)S * H * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_x,            max_blk_rows * H * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_xn,           max_blk_rows * H * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_qkv,          max_blk_rows * (q_dim + 2u * kv_dim) * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_q,            max_blk_rows * q_dim * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_k_blk,        max_blk_rows * kv_dim * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_v_blk,        max_blk_rows * kv_dim * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_attn_out,     max_blk_rows * q_dim * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_proj_tmp,     max_blk_rows * H * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_mlp_mid,      max_blk_rows * I * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_h_final,      max_blk_rows * H * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_ctx_c[0],     (size_t)ctx_rows * H * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_ctx_c[1],     (size_t)ctx_rows * H * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_ctx_c[2],     (size_t)ctx_rows * H * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_ctx_kv_tmp,   (size_t)ctx_rows * 2u * kv_dim * sizeof(__nv_bfloat16)) ||
+        !alloc_dev(&st->d_attn_split_m, (size_t)S * kAttnSplits * DSPARK_BLOCK_SIZE * c.num_attention_heads * sizeof(float)) ||
+        !alloc_dev(&st->d_attn_split_l, (size_t)S * kAttnSplits * DSPARK_BLOCK_SIZE * c.num_attention_heads * sizeof(float)) ||
+        !alloc_dev(&st->d_attn_split_o, (size_t)S * kAttnSplits * DSPARK_BLOCK_SIZE * q_dim * sizeof(float)) ||
+        !alloc_dev(&st->d_static_in,    (size_t)S * DSPARK_NUM_DRAFT * 3u * R * sizeof(float)) ||
+        !alloc_dev(&st->d_rnn_s,        (size_t)S * R * sizeof(float)) ||
+        !alloc_dev(&st->d_rnn_l,        (size_t)S * R * sizeof(float)) ||
+        !alloc_dev(&st->d_b_plus_d,     (size_t)S * DSPARK_NUM_DRAFT * V * sizeof(float)) ||
+        !alloc_dev(&st->d_argmax_vals,  (size_t)S * kArgmaxCtas * sizeof(float)) ||
+        !alloc_dev(&st->d_argmax_idxs,  (size_t)S * kArgmaxCtas * sizeof(int32_t)) ||
+        !alloc_dev(&st->d_batch_slots,  (size_t)S * sizeof(uint32_t)) ||
+        !alloc_dev(&st->d_batch_lens,   (size_t)S * sizeof(uint32_t)) ||
+        !alloc_dev(&st->d_batch_anchor, (size_t)S * sizeof(int32_t)) ||
+        !alloc_dev(&st->d_batch_pos,    (size_t)S * sizeof(int32_t))) {
         dspark_free(st);
         return nullptr;
     }
 
-    if (quant_mode == DSPARK_QUANT_BF16) {
-        if (!alloc_dev(&st->d_mlp_gu, (size_t)DSPARK_BLOCK_SIZE * 2u * I * sizeof(__nv_bfloat16))) {
+    if (quant_mode == DSPARK_QUANT_BF16 || S > 1u) {
+        if (!alloc_dev(&st->d_mlp_gu, max_blk_rows * 2u * I * sizeof(__nv_bfloat16))) {
+            dspark_free(st);
+            return nullptr;
+        }
+    }
+    if (st->U_draft.qmode == DSPARK_QUANT_BF16 && S > 1u) {
+        if (!alloc_dev(&st->d_h_masks_tmp, (size_t)S * DSPARK_NUM_DRAFT * H * sizeof(__nv_bfloat16))) {
             dspark_free(st);
             return nullptr;
         }
     }
 
     memset(st->h_params_pin, 0, sizeof(DSparkDeviceParams));
-    cudaMemsetAsync(st->d_params, 0, sizeof(DSparkDeviceParams), stream);
-    cudaMemsetAsync(st->d_f_rnn,  0, (size_t)H * sizeof(__nv_bfloat16), stream);
+    cudaMemsetAsync(st->d_params,   0, (size_t)S * sizeof(DSparkDeviceParams), stream);
+    cudaMemsetAsync(st->d_f_rnn,    0, (size_t)S * H * sizeof(__nv_bfloat16), stream);
+    cudaMemsetAsync(st->d_ctx_c[0], 0, (size_t)ctx_rows * H * sizeof(__nv_bfloat16), stream);
+    cudaMemsetAsync(st->d_ctx_c[1], 0, (size_t)ctx_rows * H * sizeof(__nv_bfloat16), stream);
+    cudaMemsetAsync(st->d_ctx_c[2], 0, (size_t)ctx_rows * H * sizeof(__nv_bfloat16), stream);
     cudaStreamSynchronize(stream);
 
-    /* 8. Warm up & capture full 7-token draft_block() CUDA Graph */
+    /* 8. Warm up & capture full 7-token single-slot draft_block() CUDA Graph (slot 0) */
     if (use_cuda_graph) {
         if (!enqueue_draft_pipeline(st, nullptr, false, 0.0f, 0ull, nullptr, stream)) {
             fprintf(stderr, "[dspark] warmup before CUDA graph capture failed\n");
@@ -2959,6 +5066,7 @@ void dspark_free(DSparkState* st) {
     if (st->d_mlp_gu)      cudaFree(st->d_mlp_gu);
     if (st->d_mlp_mid)     cudaFree(st->d_mlp_mid);
     if (st->d_h_final)     cudaFree(st->d_h_final);
+    if (st->d_h_masks_tmp) cudaFree(st->d_h_masks_tmp);
     for (uint32_t i = 0; i < 3u; ++i) {
         if (st->d_ctx_c[i]) cudaFree(st->d_ctx_c[i]);
     }
@@ -2973,13 +5081,24 @@ void dspark_free(DSparkState* st) {
     if (st->d_argmax_vals)  cudaFree(st->d_argmax_vals);
     if (st->d_argmax_idxs)  cudaFree(st->d_argmax_idxs);
     if (st->d_stoch_logits) cudaFree(st->d_stoch_logits);
+    if (st->d_batch_slots)  cudaFree(st->d_batch_slots);
+    if (st->d_batch_lens)   cudaFree(st->d_batch_lens);
+    if (st->d_batch_anchor) cudaFree(st->d_batch_anchor);
+    if (st->d_batch_pos)    cudaFree(st->d_batch_pos);
     delete st;
 }
 
+uint32_t dspark_max_slots(const DSparkState* st) { return st ? st->max_slots : 0u; }
+
+void dspark_reset_slot(DSparkState* st, uint32_t slot, cudaStream_t stream) {
+    if (!st || slot >= st->max_slots) return;
+    const uint32_t H = st->cfg.hidden_size;
+    cudaMemsetAsync(st->d_params + slot, 0, sizeof(DSparkDeviceParams), stream);
+    cudaMemsetAsync(st->d_f_rnn + (size_t)slot * H, 0, (size_t)H * sizeof(__nv_bfloat16), stream);
+}
+
 void dspark_reset(DSparkState* st, cudaStream_t stream) {
-    if (!st) return;
-    cudaMemsetAsync(st->d_params, 0, sizeof(DSparkDeviceParams), stream);
-    cudaMemsetAsync(st->d_f_rnn,  0, (size_t)st->cfg.hidden_size * sizeof(__nv_bfloat16), stream);
+    dspark_reset_slot(st, 0u, stream);
 }
 
 const DSparkConfig& dspark_config(const DSparkState* st) { return st->cfg; }
@@ -2988,6 +5107,7 @@ uint64_t            dspark_gpu_bytes(const DSparkState* st) { return st ? st->gp
 
 static bool commit_context_impl(
     DSparkState* st,
+    uint32_t slot,
     bool packed,
     const __nv_bfloat16* const d_taps[DSPARK_NUM_TAPS],
     const __nv_bfloat16* d_taps_packed,
@@ -2996,7 +5116,8 @@ static bool commit_context_impl(
     cudaStream_t stream,
     __nv_bfloat16* d_debug_c_out)
 {
-    if (!st || count == 0u) return true;
+    if (!st || slot >= st->max_slots) return false;
+    if (count == 0u) return true;
     const DSparkConfig& c = st->cfg;
     const uint32_t H      = c.hidden_size;
     const uint32_t kv_dim = c.kv_dim();
@@ -3016,16 +5137,18 @@ static bool commit_context_impl(
     c_out.c[1] = st->d_ctx_c[1];
     c_out.c[2] = st->d_ctx_c[2];
 
+    __nv_bfloat16* d_f_rnn_slot = st->d_f_rnn + (size_t)slot * H;
+
     for (uint32_t off = 0; off < count; off += kCtxChunkRows) {
         const uint32_t nr = std::min<uint32_t>(kCtxChunkRows, count - off);
         const dim3 fuse_grid(nr, 4u);
         if (packed) {
             dspark_dflare_fuse_kernel<true><<<fuse_grid, 256, 0, stream>>>(
-                c_out, st->d_f_rnn, d_debug_c_out, taps, d_taps_packed,
+                c_out, d_f_rnn_slot, d_debug_c_out, taps, d_taps_packed,
                 st->alpha, norms, nr, off, count, H, c.rms_norm_eps);
         } else {
             dspark_dflare_fuse_kernel<false><<<fuse_grid, 256, 0, stream>>>(
-                c_out, st->d_f_rnn, d_debug_c_out, taps, nullptr,
+                c_out, d_f_rnn_slot, d_debug_c_out, taps, nullptr,
                 st->alpha, norms, nr, off, count, H, c.rms_norm_eps);
         }
 
@@ -3035,14 +5158,16 @@ static bool commit_context_impl(
                                      nullptr, nr, stream)) {
                 return false;
             }
+            const size_t slot_kv_off = (size_t)slot * lw.kv_slots * kv_dim;
             const dim3 kv_grid(nr, c.num_kv_heads);
             dspark_ctx_kv_norm_rope_write_kernel<<<kv_grid, 128, 0, stream>>>(
-                lw.k_cache, lw.v_cache, st->d_ctx_kv_tmp, lw.k_norm_ctx, st->rope,
+                lw.k_cache + slot_kv_off, lw.v_cache + slot_kv_off,
+                st->d_ctx_kv_tmp, lw.k_norm_ctx, st->rope,
                 nr, start_pos + (int32_t)off, kv_dim, lw.kv_slots, lw.is_local, c.rms_norm_eps);
         }
     }
 
-    dspark_set_pos_kernel<<<1, 32, 0, stream>>>(st->d_params, start_pos + (int32_t)count);
+    dspark_set_pos_kernel<<<1, 32, 0, stream>>>(st->d_params + slot, start_pos + (int32_t)count);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -3054,7 +5179,7 @@ bool dspark_commit_context_tokens(
     cudaStream_t stream,
     __nv_bfloat16* d_debug_c_out)
 {
-    return commit_context_impl(st, false, d_taps, nullptr, count, start_pos, stream, d_debug_c_out);
+    return commit_context_impl(st, 0u, false, d_taps, nullptr, count, start_pos, stream, d_debug_c_out);
 }
 
 bool dspark_commit_context_tokens_packed(
@@ -3065,7 +5190,257 @@ bool dspark_commit_context_tokens_packed(
     cudaStream_t stream,
     __nv_bfloat16* d_debug_c_out)
 {
-    return commit_context_impl(st, true, nullptr, d_taps_packed, count, start_pos, stream, d_debug_c_out);
+    return commit_context_impl(st, 0u, true, nullptr, d_taps_packed, count, start_pos, stream, d_debug_c_out);
+}
+
+bool dspark_commit_context_tokens_slot(
+    DSparkState* st,
+    uint32_t slot,
+    const __nv_bfloat16* const d_taps[DSPARK_NUM_TAPS],
+    uint32_t count,
+    int32_t start_pos,
+    cudaStream_t stream,
+    __nv_bfloat16* d_debug_c_out)
+{
+    return commit_context_impl(st, slot, false, d_taps, nullptr, count, start_pos, stream, d_debug_c_out);
+}
+
+bool dspark_commit_context_tokens_packed_slot(
+    DSparkState* st,
+    uint32_t slot,
+    const __nv_bfloat16* d_taps_packed,
+    uint32_t count,
+    int32_t start_pos,
+    cudaStream_t stream,
+    __nv_bfloat16* d_debug_c_out)
+{
+    return commit_context_impl(st, slot, true, nullptr, d_taps_packed, count, start_pos, stream, d_debug_c_out);
+}
+
+bool dspark_commit_context_batch_device(
+    DSparkState* st,
+    uint32_t B,
+    const uint32_t* d_slot_ids,
+    const __nv_bfloat16* d_packed_taps_batch,
+    const uint32_t* d_accept_lens,
+    const int32_t* d_start_positions,
+    cudaStream_t stream)
+{
+    if (!st || B == 0u) return true;
+    if (B > st->max_slots || !d_slot_ids || !d_packed_taps_batch || !d_accept_lens || !d_start_positions) {
+        return false;
+    }
+
+    const DSparkConfig& c = st->cfg;
+    const uint32_t H      = c.hidden_size;
+    const uint32_t kv_dim = c.kv_dim();
+
+    DSparkNormPtrs4 norms{};
+    norms.w[0] = st->layers[0].dflare_norm;
+    norms.w[1] = st->layers[1].dflare_norm;
+    norms.w[2] = st->layers[2].dflare_norm;
+    norms.w[3] = st->d_markov_dflare_norm;
+
+    DSparkCtxOutPtrs3 c_out{};
+    c_out.c[0] = st->d_ctx_c[0];
+    c_out.c[1] = st->d_ctx_c[1];
+    c_out.c[2] = st->d_ctx_c[2];
+
+    dspark_dflare_fuse_batch_kernel<<<dim3(DSPARK_BLOCK_SIZE, 4u, B), 256, 0, stream>>>(
+        c_out, st->d_f_rnn, d_packed_taps_batch, d_slot_ids, d_accept_lens,
+        st->alpha, norms, B, H, c.rms_norm_eps);
+
+    const uint32_t T = B * DSPARK_BLOCK_SIZE;
+    for (uint32_t l = 0u; l < DSPARK_NUM_LAYERS; ++l) {
+        const DSparkLayerWeights& lw = st->layers[l];
+        if (!launch_linear_block(st, lw.kv_ctx_proj, st->d_ctx_c[l], st->d_ctx_kv_tmp, nullptr, T, stream)) {
+            return false;
+        }
+        dspark_ctx_kv_norm_rope_write_batch_kernel<<<dim3(DSPARK_BLOCK_SIZE, c.num_kv_heads, B), 128, 0, stream>>>(
+            lw.k_cache, lw.v_cache, st->d_ctx_kv_tmp, lw.k_norm_ctx,
+            d_slot_ids, d_accept_lens, d_start_positions, st->d_params,
+            st->rope, B, kv_dim, lw.kv_slots, lw.is_local, (l + 1u == DSPARK_NUM_LAYERS), c.rms_norm_eps);
+    }
+
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool dspark_commit_context_batch(
+    DSparkState* st,
+    uint32_t B,
+    const uint32_t* slot_ids,
+    const __nv_bfloat16* d_packed_taps_batch,
+    const uint32_t* accept_lens,
+    const int32_t* start_positions,
+    cudaStream_t stream)
+{
+    if (!st || B == 0u) return true;
+    if (B > st->max_slots || !slot_ids || !d_packed_taps_batch || !accept_lens || !start_positions) {
+        return false;
+    }
+
+    if (B <= 32u) {
+        DSparkBatchMeta32 meta{};
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (slot_ids[i] >= st->max_slots || accept_lens[i] > DSPARK_BLOCK_SIZE) return false;
+            meta.slot_ids[i]  = slot_ids[i];
+            meta.vals_a[i]    = (int32_t)accept_lens[i];
+            meta.start_pos[i] = start_positions[i];
+        }
+        dspark_stage_batch_meta_kernel<<<1, 32, 0, stream>>>(
+            meta, B, st->d_batch_slots, (int32_t*)st->d_batch_lens, st->d_batch_pos);
+    } else {
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (slot_ids[i] >= st->max_slots || accept_lens[i] > DSPARK_BLOCK_SIZE) return false;
+        }
+        cudaMemcpyAsync(st->d_batch_slots, slot_ids,        (size_t)B * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(st->d_batch_lens,  accept_lens,     (size_t)B * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(st->d_batch_pos,   start_positions, (size_t)B * sizeof(int32_t),  cudaMemcpyHostToDevice, stream);
+    }
+
+    return dspark_commit_context_batch_device(
+        st, B, st->d_batch_slots, d_packed_taps_batch, st->d_batch_lens, st->d_batch_pos, stream);
+}
+
+bool dspark_draft_block_batch_device(
+    DSparkState* st,
+    uint32_t B,
+    const uint32_t* d_slot_ids,
+    const int32_t* d_anchor_tokens,
+    const int32_t* d_start_positions,
+    int32_t* d_out_draft_tokens_stride8,
+    cudaStream_t stream)
+{
+    return enqueue_draft_pipeline_batch(
+        st, B, d_slot_ids, d_anchor_tokens, d_start_positions, d_out_draft_tokens_stride8, stream);
+}
+
+bool dspark_draft_block_batch(
+    DSparkState* st,
+    uint32_t B,
+    const uint32_t* slot_ids,
+    const int32_t* anchor_tokens,
+    const int32_t* start_positions,
+    int32_t* d_out_draft_tokens_stride8,
+    cudaStream_t stream)
+{
+    if (!st || B == 0u || B > st->max_slots || !slot_ids || !anchor_tokens || !start_positions || !d_out_draft_tokens_stride8) {
+        return false;
+    }
+
+    if (B <= 32u) {
+        DSparkBatchMeta32 meta{};
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (slot_ids[i] >= st->max_slots) return false;
+            meta.slot_ids[i]  = slot_ids[i];
+            meta.vals_a[i]    = anchor_tokens[i];
+            meta.start_pos[i] = start_positions[i];
+        }
+        dspark_stage_batch_meta_kernel<<<1, 32, 0, stream>>>(
+            meta, B, st->d_batch_slots, st->d_batch_anchor, st->d_batch_pos);
+    } else {
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (slot_ids[i] >= st->max_slots) return false;
+        }
+        cudaMemcpyAsync(st->d_batch_slots,  slot_ids,        (size_t)B * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(st->d_batch_anchor, anchor_tokens,   (size_t)B * sizeof(int32_t),  cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(st->d_batch_pos,    start_positions, (size_t)B * sizeof(int32_t),  cudaMemcpyHostToDevice, stream);
+    }
+
+    return enqueue_draft_pipeline_batch(
+        st, B, st->d_batch_slots, st->d_batch_anchor, st->d_batch_pos, d_out_draft_tokens_stride8, stream);
+}
+
+size_t dspark_snapshot_bytes(const DSparkState* st) {
+    if (!st) return 0u;
+    const uint32_t H      = st->cfg.hidden_size;
+    const uint32_t kv_dim = st->cfg.kv_dim();
+    size_t total = 0u;
+    for (uint32_t l = 0u; l < DSPARK_NUM_LAYERS; ++l) {
+        total += 2u * (size_t)st->layers[l].kv_slots * kv_dim * sizeof(__nv_bfloat16);
+    }
+    total += (size_t)H * sizeof(__nv_bfloat16);
+    total += sizeof(DSparkDeviceParams);
+    return total;
+}
+
+bool dspark_save_slot_snapshot(
+    const DSparkState* st,
+    uint32_t slot,
+    void* dst_buf,
+    cudaStream_t stream)
+{
+    if (!st || slot >= st->max_slots || !dst_buf) return false;
+    const uint32_t H      = st->cfg.hidden_size;
+    const uint32_t kv_dim = st->cfg.kv_dim();
+    uint8_t* dst = (uint8_t*)dst_buf;
+
+    for (uint32_t l = 0u; l < DSPARK_NUM_LAYERS; ++l) {
+        const DSparkLayerWeights& lw = st->layers[l];
+        const size_t slot_elems = (size_t)lw.kv_slots * kv_dim;
+        const size_t bytes      = slot_elems * sizeof(__nv_bfloat16);
+        if (cudaMemcpyAsync(dst, lw.k_cache + (size_t)slot * slot_elems, bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            return false;
+        dst += bytes;
+        if (cudaMemcpyAsync(dst, lw.v_cache + (size_t)slot * slot_elems, bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            return false;
+        dst += bytes;
+    }
+
+    const size_t frnn_bytes = (size_t)H * sizeof(__nv_bfloat16);
+    if (cudaMemcpyAsync(dst, st->d_f_rnn + (size_t)slot * H, frnn_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+        return false;
+    dst += frnn_bytes;
+
+    if (cudaMemcpyAsync(dst, st->d_params + slot, sizeof(DSparkDeviceParams), cudaMemcpyDefault, stream) != cudaSuccess)
+        return false;
+    return true;
+}
+
+bool dspark_restore_slot_snapshot(
+    DSparkState* st,
+    uint32_t slot,
+    const void* src_buf,
+    int32_t restored_pos,
+    cudaStream_t stream)
+{
+    if (!st || slot >= st->max_slots || !src_buf) return false;
+    const uint32_t H      = st->cfg.hidden_size;
+    const uint32_t kv_dim = st->cfg.kv_dim();
+    const uint8_t* src = (const uint8_t*)src_buf;
+
+    for (uint32_t l = 0u; l < DSPARK_NUM_LAYERS; ++l) {
+        const DSparkLayerWeights& lw = st->layers[l];
+        const size_t slot_elems = (size_t)lw.kv_slots * kv_dim;
+        const size_t bytes      = slot_elems * sizeof(__nv_bfloat16);
+        if (cudaMemcpyAsync(lw.k_cache + (size_t)slot * slot_elems, src, bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            return false;
+        src += bytes;
+        if (cudaMemcpyAsync(lw.v_cache + (size_t)slot * slot_elems, src, bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            return false;
+        src += bytes;
+    }
+
+    const size_t frnn_bytes = (size_t)H * sizeof(__nv_bfloat16);
+    if (cudaMemcpyAsync(st->d_f_rnn + (size_t)slot * H, src, frnn_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+        return false;
+    src += frnn_bytes;
+
+    if (cudaMemcpyAsync(st->d_params + slot, src, sizeof(DSparkDeviceParams), cudaMemcpyDefault, stream) != cudaSuccess)
+        return false;
+
+    if (restored_pos >= 0) {
+        dspark_set_pos_kernel<<<1, 32, 0, stream>>>(st->d_params + slot, restored_pos);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+DSparkDeviceParams* dspark_slot_params_dev(DSparkState* st, uint32_t slot) {
+    return (st && slot < st->max_slots) ? (st->d_params + slot) : nullptr;
+}
+
+__nv_bfloat16* dspark_slot_f_rnn_dev(DSparkState* st, uint32_t slot) {
+    return (st && slot < st->max_slots) ? (st->d_f_rnn + (size_t)slot * st->cfg.hidden_size) : nullptr;
 }
 
 bool dspark_draft_block(

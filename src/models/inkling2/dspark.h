@@ -189,4 +189,115 @@ bool dspark_copy_drafts_to_host(
     int32_t host_out[DSPARK_NUM_DRAFT],
     cudaStream_t stream);
 
+/* ============================================================================
+ * Multi-Slot Batched DSpark API (100% additive; preserves all single-slot APIs)
+ * ============================================================================ */
+
+/* Load DSpark with per-slot context KV caches & RNN states for up to `max_slots`
+ * concurrent sequences (e.g. 16 or 32). Slot 0 remains 100% compatible with all
+ * single-slot APIs above. */
+DSparkState* dspark_load_batched(
+    const char* model_dir,
+    DSparkQuantMode quant_mode,
+    bool use_cuda_graph,
+    uint32_t max_ctx,
+    uint32_t max_slots,
+    const __nv_bfloat16* d_target_embed,
+    const __nv_bfloat16* d_target_embed_norm,
+    const __nv_bfloat16* d_target_unembed,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    uint64_t* out_gpu_bytes = nullptr);
+
+uint32_t dspark_max_slots(const DSparkState* st);
+
+/* Reset a single slot's context length and f_rnn state. */
+void dspark_reset_slot(DSparkState* st, uint32_t slot, cudaStream_t stream);
+
+/* Per-slot context commit (e.g. after prefill on any slot in 0..max_slots-1). */
+bool dspark_commit_context_tokens_slot(
+    DSparkState* st,
+    uint32_t slot,
+    const __nv_bfloat16* const d_taps[DSPARK_NUM_TAPS],
+    uint32_t count,
+    int32_t start_pos,
+    cudaStream_t stream,
+    __nv_bfloat16* d_debug_c_out = nullptr);
+
+bool dspark_commit_context_tokens_packed_slot(
+    DSparkState* st,
+    uint32_t slot,
+    const __nv_bfloat16* d_taps_packed,
+    uint32_t count,
+    int32_t start_pos,
+    cudaStream_t stream,
+    __nv_bfloat16* d_debug_c_out = nullptr);
+
+/* Batched multi-slot commit after M = B * 8 target verify:
+ *   - `d_packed_taps_batch`: `[B, 8, 4, H]` BF16 (stride 8 tokens per slot)
+ *   - `slot_ids`, `accept_lens` (each in 1..8), `start_positions`: host arrays of length B
+ *     (staged asynchronously via pinned memory). */
+bool dspark_commit_context_batch(
+    DSparkState* st,
+    uint32_t B,
+    const uint32_t* slot_ids,
+    const __nv_bfloat16* d_packed_taps_batch,
+    const uint32_t* accept_lens,
+    const int32_t* start_positions,
+    cudaStream_t stream);
+
+/* Zero-host-sync device-metadata overload of dspark_commit_context_batch. */
+bool dspark_commit_context_batch_device(
+    DSparkState* st,
+    uint32_t B,
+    const uint32_t* d_slot_ids,
+    const __nv_bfloat16* d_packed_taps_batch,
+    const uint32_t* d_accept_lens,
+    const int32_t* d_start_positions,
+    cudaStream_t stream);
+
+/* Batched multi-slot 7-token greedy draft across B concurrent slots in ONE pass:
+ *   - Writes 8-token block `[anchor_tokens[b], y_1..y_7]` to
+ *     `d_out_draft_tokens_stride8[b * 8 .. b * 8 + 7]` (ready for M = B * 8 verify)
+ *   - Also mirrors `y_1..y_7` into `d_params[slot_ids[b]].draft_out`.
+ *   - `slot_ids`, `anchor_tokens`, `start_positions`: host arrays of length B. */
+bool dspark_draft_block_batch(
+    DSparkState* st,
+    uint32_t B,
+    const uint32_t* slot_ids,
+    const int32_t* anchor_tokens,
+    const int32_t* start_positions,
+    int32_t* d_out_draft_tokens_stride8,
+    cudaStream_t stream);
+
+/* Zero-host-sync device-metadata overload of dspark_draft_block_batch. */
+bool dspark_draft_block_batch_device(
+    DSparkState* st,
+    uint32_t B,
+    const uint32_t* d_slot_ids,
+    const int32_t* d_anchor_tokens,
+    const int32_t* d_start_positions,
+    int32_t* d_out_draft_tokens_stride8,
+    cudaStream_t stream);
+
+/* Prefix-cache snapshot support (works with host or device buffers via cudaMemcpyDefault). */
+size_t dspark_snapshot_bytes(const DSparkState* st);
+
+bool dspark_save_slot_snapshot(
+    const DSparkState* st,
+    uint32_t slot,
+    void* dst_buf,
+    cudaStream_t stream);
+
+bool dspark_restore_slot_snapshot(
+    DSparkState* st,
+    uint32_t slot,
+    const void* src_buf,
+    int32_t restored_pos,
+    cudaStream_t stream);
+
+/* Per-slot device pointer accessors. */
+DSparkDeviceParams* dspark_slot_params_dev(DSparkState* st, uint32_t slot);
+__nv_bfloat16*      dspark_slot_f_rnn_dev(DSparkState* st, uint32_t slot);
+
 } /* namespace inkling2 */

@@ -190,7 +190,7 @@ void launch_int8_gemv_kv_dynw_fused(const __nv_bfloat16* d_x,
                                     float* d_dynw_out,
                                     cudaStream_t stream);
 
-/* 6. Direct Zero-Scratch Small-Batch (2 <= M <= 8) 256-bit FP8 & INT8 GEMMs (for M=8 DSpark verify) */
+/* 6. Direct Zero-Scratch Small-Batch (2 <= M <= 16+) SM121 BF16-TC FP8 & INT8 GEMMs */
 void launch_fp8_gemm_small_bf16(const __nv_bfloat16* d_x,
                                 const uint8_t* d_w,
                                 const float* d_scale,
@@ -218,6 +218,55 @@ void launch_int8_gemm_small_f32(const __nv_bfloat16* d_x,
                                 float* d_y,
                                 uint32_t M, uint32_t N, uint32_t K,
                                 cudaStream_t stream);
+
+/* 7. Fused Small-Batch (2 <= M <= 16+) SM121 BF16-TC Attention & KV+DynW Projections */
+void launch_fp8_gemm_small_attn_fused(const __nv_bfloat16* d_x,
+                                      const DenseFp8Weight& wq,
+                                      const DenseFp8Weight& wr,
+                                      const DenseFp8Weight& wgate,
+                                      const __nv_bfloat16* d_wsink,
+                                      const DenseFp8Weight* wk,
+                                      const DenseFp8Weight* wv,
+                                      __nv_bfloat16* d_q_out,
+                                      __nv_bfloat16* d_r_out,
+                                      __nv_bfloat16* d_gate_out,
+                                      float* d_sink_out,
+                                      __nv_bfloat16* d_k_out,
+                                      __nv_bfloat16* d_v_out,
+                                      uint32_t M,
+                                      cudaStream_t stream);
+
+void launch_fp8_gemm_small_kv_dynw_fused(const __nv_bfloat16* d_x,
+                                         const DenseFp8Weight& wkv,
+                                         const __nv_bfloat16* d_wwp,
+                                         __nv_bfloat16* d_kv_out,
+                                         float* d_dynw_out,
+                                         uint32_t M,
+                                         cudaStream_t stream);
+
+void launch_int8_gemm_small_attn_fused(const __nv_bfloat16* d_x,
+                                       const DenseInt8Weight& wq,
+                                       const DenseInt8Weight& wr,
+                                       const DenseInt8Weight& wgate,
+                                       const __nv_bfloat16* d_wsink,
+                                       const DenseInt8Weight* wk,
+                                       const DenseInt8Weight* wv,
+                                       __nv_bfloat16* d_q_out,
+                                       __nv_bfloat16* d_r_out,
+                                       __nv_bfloat16* d_gate_out,
+                                       float* d_sink_out,
+                                       __nv_bfloat16* d_k_out,
+                                       __nv_bfloat16* d_v_out,
+                                       uint32_t M,
+                                       cudaStream_t stream);
+
+void launch_int8_gemm_small_kv_dynw_fused(const __nv_bfloat16* d_x,
+                                          const DenseInt8Weight& wkv,
+                                          const __nv_bfloat16* d_wwp,
+                                          __nv_bfloat16* d_kv_out,
+                                          float* d_dynw_out,
+                                          uint32_t M,
+                                          cudaStream_t stream);
 
 } /* namespace ink2 */
 } /* namespace sparkles */
