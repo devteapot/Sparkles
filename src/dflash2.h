@@ -91,7 +91,8 @@ struct DFlash2VerifyState {
 struct DFlash2State;
 
 /* Load DFlash2 checkpoint from <dir> (config.json + model.safetensors) onto GPU.
- * If quant_fp8 is true, quantizes all 5 layers' dense projections + fc + selector_proj to FP8_ROW on GPU. */
+ * If quant_nvfp4 is true, quantizes all 5 layers' qkv/o/gate_up/down to NVFP4 (and fc/conv/selector to FP8_ROW).
+ * Otherwise if quant_fp8 is true, quantizes all dense projections to FP8_ROW on GPU. */
 DFlash2State* dflash2_load(
     const char* dir_path,
     bool quant_fp8,
@@ -103,7 +104,8 @@ DFlash2State* dflash2_load(
     cudaStream_t stream,
     uint64_t* out_gpu_bytes = nullptr,
     const uint4* pruned_plane01 = nullptr,
-    const float4* pruned_meta01 = nullptr);
+    const float4* pruned_meta01 = nullptr,
+    bool quant_nvfp4 = false);
 
 void dflash2_free(DFlash2State* st);
 void dflash2_reset(DFlash2State* st, cudaStream_t stream);

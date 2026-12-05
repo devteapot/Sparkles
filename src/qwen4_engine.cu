@@ -2975,7 +2975,8 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
             eng->stream,
             &df_gpu_bytes,
             eng->pruned_ready ? eng->d_pruned_plane01 : nullptr,
-            eng->pruned_ready ? eng->d_pruned_meta01  : nullptr);
+            eng->pruned_ready ? eng->d_pruned_meta01  : nullptr,
+            eng->opts.dflash2_nvfp4);
         if (!eng->dflash2) {
             fprintf(stderr, "qwen4_engine: failed to load DFlash2 drafter from %s\n", eng->opts.dflash2_dir.c_str());
             return false;
@@ -5186,7 +5187,12 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
         bool     was_mtp_probe    = false;
         bool     mtp_fb_active    = use_mtp_fallback;
         float    ema_df_rate      = 0.110f; /* tok/ms EMA; initialized above MTP-1 (~0.091) */
-        const float df_cost_ms[8] = {15.69f, 19.90f, 21.41f, 23.09f, 24.69f, 25.76f, 26.97f, 27.86f};
+        const float nvfp4_shift = eng->opts.dflash2_nvfp4 ? -1.00f : 0.0f;
+        const float df_cost_ms[8] = {
+            15.69f + nvfp4_shift, 19.90f + nvfp4_shift, 21.41f + nvfp4_shift,
+            23.09f + nvfp4_shift, 24.69f + nvfp4_shift, 25.76f + nvfp4_shift,
+            26.97f + nvfp4_shift, 27.86f + nvfp4_shift
+        };
         std::vector<float> df_verify_logits;
         while (output_tokens.size() < max_new_tokens && eng->pos < eng->opts.max_ctx) {
             if (qwen4_is_eos_token(cur_tok, eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1)) break;

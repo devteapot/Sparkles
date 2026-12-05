@@ -87,6 +87,7 @@ static void print_usage(const char* prog) {
         "  --draft-vocab <N>        Limit MTP draft lm_head to first N vocab rows (0=full)\n"
         "  --dflash2 <dir>          Enable DFlash2 block-8 parallel drafter from checkpoint dir\n"
         "  --dflash2-fp8            Quantize DFlash2 5-layer dense projections to FP8_ROW on GPU\n"
+        "  --dflash2-nvfp4          Quantize DFlash2 5-layer qkv/o/mlp to NVFP4 + fused SM121 TC kernels\n"
         "  --dflash2-max-draft <N>  Cap DFlash2 verified draft tokens per cycle (1..7, 0=7)\n"
         "  --dflash2-adaptive       Confidence-adaptive verify width kd in [0..max_draft]\n"
         "  --dflash2-mtp-fallback   Enable low-confidence MTP-1 fallback (auto-on with --dflash2-adaptive)\n"
@@ -196,6 +197,9 @@ int main(int argc, char** argv) {
             opts.dflash2_dir = need(a);
         } else if (strcmp(a, "--dflash2-fp8") == 0) {
             opts.dflash2_fp8 = true;
+        } else if (strcmp(a, "--dflash2-nvfp4") == 0) {
+            opts.dflash2_nvfp4 = true;
+            opts.dflash2_fp8 = true; /* FP8 for remaining small projections (fc/conv/selector) */
         } else if (strcmp(a, "--dflash2-max-draft") == 0) {
             opts.dflash2_max_draft = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--dflash2-adaptive") == 0) {
@@ -331,6 +335,7 @@ int main(int argc, char** argv) {
         opts.mtp_depth = 0u;
         opts.dflash2_dir.clear();
         opts.dflash2_fp8 = false;
+        opts.dflash2_nvfp4 = false;
         opts.dflash2_max_draft = 0u;
         opts.dflash2_adaptive = false;
         opts.dflash2_mtp_fallback = 0;
