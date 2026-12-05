@@ -1352,6 +1352,7 @@ static __global__ void __launch_bounds__(256, 2) qsa_idx_select_expand_multibloc
                     }
                 }
                 __syncwarp();
+                if (stride == 1u && size < pad_k) __syncthreads();
             } else {
                 for (uint32_t i = tid; i < pad_k; i += NT) {
                     const uint32_t j = i ^ stride;
@@ -4332,6 +4333,7 @@ static __device__ __forceinline__ void qsa_gqa8_d256_tc_nvfp4_body(
         wsum += __shfl_xor_sync(0xffffffffu, wsum, 2);
         wsum += __shfl_xor_sync(0xffffffffu, wsum, 1);
         s_P[qh_loc][tk_loc] = __float2half_rn(w);
+        __syncwarp();
         if (tk_loc == 0u) {
             s_m[qh_loc]     = nm;
             s_denom[qh_loc] = s_denom[qh_loc] * corr + wsum;
