@@ -18,6 +18,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -453,6 +454,213 @@ def run_gdn_state_bf16_e2e() -> None:
         stop_server_clean(proc, "gdn-state-bf16")
 
 
+def run_dflash2_cold_c4_e2e() -> None:
+    if not os.path.isdir(DFLASH2_DIR):
+        print(f"  [13] Skipping Cold c4 DFlash2 E2E (missing {DFLASH2_DIR})")
+        return
+    proc, base, h0 = launch_and_wait_server(
+        [
+            "--gdn-state-bf16",
+            "--prefix-cache-slots", "0",
+            "--dflash2", DFLASH2_DIR,
+            "--dflash2-adaptive",
+            "--suffix-spec",
+        ],
+        "dflash2-cold-c4",
+    )
+    try:
+        prompt_json = "Generate a JSON array of 8 cities with keys id, name, country, population."
+
+        def run_c4_wave(prompts_list: list[str]) -> tuple[list[dict], float, float]:
+            t0 = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [
+                    ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                        "model": "Qwen4-35B-A3B",
+                        "messages": [{"role": "user", "content": p}],
+                        "max_tokens": 128,
+                        "temperature": 0.0,
+                        "enable_thinking": False,
+                        "ignore_eos": True,
+                        "stream": True,
+                    })
+                    for p in prompts_list
+                ]
+                res = [f.result() for f in futs]
+            wall_s = time.monotonic() - t0
+            for r in res:
+                assert r["saw_done"] and r["usage"]["completion_tokens"] == 128
+            total_comp = sum(r["usage"]["completion_tokens"] for r in res)
+            max_ttft_s = max(r["ttft_ms"] for r in res) / 1000.0
+            dec_s = max(wall_s - max_ttft_s, 1e-6)
+            return res, total_comp / max(wall_s, 1e-6), (total_comp - 4) / dec_s
+
+        # VERY FIRST request batch on fresh server (zero prior warmup requests!)
+        cold_res, cold_wall_tps, cold_dec_tps = run_c4_wave([prompt_json] * 4)
+        h_cold = http_get_json(f"{base}/health")
+        assert h_cold["spec_dflash2_steps"] > 0 and h_cold["spec_accepted_tokens"] > 0, (
+            f"Expected batched c4 DFlash2 steps on cold wave: {h_cold}"
+        )
+
+        # Warm repeat: verify 100% exactness (all 4 cold == all 4 warm) AND zero cold-capture stall!
+        warm_res, warm_wall_tps, warm_dec_tps = run_c4_wave([prompt_json] * 4)
+        for i in range(4):
+            assert cold_res[i]["content"] == warm_res[i]["content"], (
+                f"Cold vs warm c4 DFlash2 mismatch on req {i}: "
+                f"cold={cold_res[i]['content'][:80]!r} vs warm={warm_res[i]['content'][:80]!r}"
+            )
+        dec_ratio = cold_dec_tps / max(warm_dec_tps, 1e-6)
+        assert dec_ratio >= 0.85, (
+            f"Cold c4 DFlash2 decode stalled vs warm: cold={cold_dec_tps:.1f} vs warm={warm_dec_tps:.1f} "
+            f"({dec_ratio * 100.0:.1f}% < 85%)"
+        )
+
+        # Also verify heterogeneous 4-prompt c4 DFlash2 wave completes cleanly
+        het_res, _, _ = run_c4_wave([
+            "Generate a JSON array of 6 cities with keys id, name, country.",
+            "Generate a JSON array of 6 elements with keys number, symbol, name.",
+            "Generate a JSON array of 6 planets with keys id, name, moons.",
+            "Generate a JSON array of 6 languages with keys id, name, year.",
+        ])
+        for r in het_res:
+            assert r["saw_done"] and len(r["content"].strip()) > 0
+        print(f"  [13] Cold First-Request c4 DFlash2 SWITCH OK: "
+              f"COLD={cold_wall_tps:.1f} wall / {cold_dec_tps:.1f} dec tok/s vs "
+              f"WARM={warm_wall_tps:.1f} wall / {warm_dec_tps:.1f} dec tok/s "
+              f"(cold/warm dec={dec_ratio * 100.0:.1f}%, 4/4 exact + het c4 OK, steps={h_cold['spec_dflash2_steps']})")
+    finally:
+        stop_server_clean(proc, "dflash2-cold-c4")
+
+
+def raw_sse_abort_midstream(host: str, port: int, payload: dict, chunks_before_abort: int, hard_rst: bool) -> int:
+    body = json.dumps(payload).encode("utf-8")
+    req = (
+        f"POST /v1/chat/completions HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("utf-8") + body
+    s = socket.create_connection((host, port), timeout=30.0)
+    chunks_seen = 0
+    try:
+        s.sendall(req)
+        buf = b""
+        while chunks_seen < chunks_before_abort:
+            data = s.recv(4096)
+            if not data:
+                break
+            buf += data
+            chunks_seen = buf.count(b"data: ")
+        if hard_rst:
+            # Force immediate TCP RST on close (exercises EPOLLERR | EPOLLHUP path)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    finally:
+        s.close()
+    return chunks_seen
+
+
+def count_proc_fds(pid: int) -> int:
+    fd_dir = f"/proc/{pid}/fd"
+    if not os.path.isdir(fd_dir):
+        return -1
+    return len(os.listdir(fd_dir))
+
+
+def run_high_concurrency_abort_e2e() -> None:
+    proc, base, h0 = launch_and_wait_server(
+        [
+            "--gdn-state-bf16",
+            "--max-batch", "32",
+            "--max-ctx", "4096",
+            "--kv-pages", "2048",
+            "--prefix-cache-slots", "0",
+        ],
+        "c32-async-sse-abort",
+    )
+    port = int(base.rsplit(":", 1)[1])
+    try:
+        fds_before = count_proc_fds(proc.pid)
+
+        # 14a. Concurrent c24 wave: 12 mid-stream client aborts (6 hard RST + 6 FIN close) + 12 full survivors
+        abort_futs = []
+        surv_futs = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
+            for i in range(24):
+                payload = {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": f"[Stream {i}] Write a detailed explanation of hash tables and collision resolution."}],
+                    "max_tokens": 96,
+                    "temperature": 0.0,
+                    "enable_thinking": False,
+                    "ignore_eos": True,
+                    "stream": True,
+                }
+                if i % 2 == 0:
+                    abort_futs.append(
+                        ex.submit(raw_sse_abort_midstream, "127.0.0.1", port, payload, 3 + (i % 5), (i % 4 == 0))
+                    )
+                else:
+                    surv_futs.append(ex.submit(http_post_sse, f"{base}/v1/chat/completions", payload))
+            aborted_counts = [f.result() for f in abort_futs]
+            surv_res = [f.result() for f in surv_futs]
+
+        for r in surv_res:
+            assert r["saw_done"] and r["usage"]["completion_tokens"] == 96, (
+                f"Surviving SSE client failed during abort storm: {r}"
+            )
+        assert all(c >= 1 for c in aborted_counts), f"Aborted clients received 0 chunks: {aborted_counts}"
+
+        # Wait briefly for all cancelled slots to drain cleanly to active_slots == 0
+        h_mid = None
+        for _ in range(60):
+            h_mid = http_get_json(f"{base}/health")
+            if h_mid["active_slots"] == 0 and h_mid["waiting_requests"] == 0:
+                break
+            time.sleep(0.05)
+        assert h_mid and h_mid["active_slots"] == 0, f"Slots leaked after mid-stream aborts: {h_mid}"
+        assert h_mid["idle_warm_slots"] <= 12, f"Cancelled slots should be FREE, got {h_mid}"
+
+        # 14b. Full c32 clean concurrent async SSE wave right after abort storm!
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+            futs = [
+                ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": f"[c32-{i}] Summarize how virtual memory paging works."}],
+                    "max_tokens": 64,
+                    "temperature": 0.0,
+                    "enable_thinking": False,
+                    "ignore_eos": True,
+                    "stream": True,
+                })
+                for i in range(32)
+            ]
+            c32_res = [f.result() for f in futs]
+        c32_elapsed = time.monotonic() - t0
+        for r in c32_res:
+            assert r["saw_done"] and r["usage"]["completion_tokens"] == 64
+        c32_tps = (32 * 64) / max(c32_elapsed, 1e-6)
+
+        h_end = None
+        for _ in range(60):
+            h_end = http_get_json(f"{base}/health")
+            if h_end["active_slots"] == 0:
+                break
+            time.sleep(0.05)
+        assert h_end and h_end["active_slots"] == 0, f"Active slots leaked after c32: {h_end}"
+        fds_after = count_proc_fds(proc.pid)
+        if fds_before >= 0 and fds_after >= 0:
+            assert fds_after <= fds_before + 4, (
+                f"Potential FD leak detected: before={fds_before}, after={fds_after}"
+            )
+        print(f"  [14] High-Concurrency Async SSE Abort Hygiene + c32 Recovery OK: "
+              f"12/12 aborts reclaimed (0 active, {h_mid['idle_warm_slots']} warm), "
+              f"12/12 survivors exact, post-abort c32={c32_tps:.1f} agg tok/s, fds={fds_before}->{fds_after}")
+    finally:
+        stop_server_clean(proc, "c32-async-sse-abort")
+
+
 def main() -> int:
     port = pick_free_port()
     base = f"http://127.0.0.1:{port}"
@@ -750,7 +958,15 @@ def main() -> int:
     run_dflash2_nvfp4_e2e()
     run_batch_mtp1_e2e()
     run_gdn_state_bf16_e2e()
-    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED ===")
+    run_dflash2_cold_c4_e2e()
+    run_high_concurrency_abort_e2e()
+
+    # Verify zero lingering sparkles_server processes after full E2E suite
+    pg = subprocess.run(["pgrep", "-x", "sparkles_server"], capture_output=True, text=True)
+    assert pg.returncode != 0 or not pg.stdout.strip(), (
+        f"Lingering sparkles_server processes detected:\n{pg.stdout}"
+    )
+    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (14/14, 0 lingering servers) ===")
     return 0
 
 

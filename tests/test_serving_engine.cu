@@ -33,6 +33,8 @@
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -43,6 +45,8 @@
 #include <vector>
 
 using namespace sparkles;
+
+bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms = nullptr);
 
 /* ============================================================================
  * Host FP64 Reference Helpers for Radix Sampler & Synthetic Qwen4 Model
@@ -2276,6 +2280,173 @@ static void test_serving_batch_dflash2_and_gdn_state_bf16() {
 }
 
 /* ============================================================================
+ * Test 12: Serving Graph Pre-Capture + CUDA 13.5 SWITCH Parity +
+ *          Lock-Free SPSC EventWakeup Ring + Mid-Stream Cancel & Overflow Hygiene
+ * ============================================================================ */
+static void test_serving_warmup_switch_spsc_and_cancel() {
+    printf("[Test 12] Serving Graph Pre-Capture (SWITCH/MTP/Plain) + Lock-Free SPSC Ring & Cancel Hygiene...\n");
+
+    const uint32_t V = 64u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_fp8         = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.paged_kv       = false;
+    o_ref.gdn_state_bf16 = true;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+    assert(eng_ref != nullptr);
+
+    Qwen4RuntimeOptions o_srv{};
+    o_srv.max_ctx          = 512u;
+    o_srv.max_batch        = 8u;
+    o_srv.prefill_chunk    = 1024u;
+    o_srv.kv_fp8           = true;
+    o_srv.indexer_fp8      = true;
+    o_srv.paged_kv         = true;
+    o_srv.kv_pool_pages    = 256u;
+    o_srv.gdn_state_bf16   = true;
+    o_srv.suffix_spec      = true;
+    o_srv.suffix_min_match = 3u;
+    o_srv.mtp_depth        = 1u;
+    o_srv.use_cuda_graph   = true;
+    Qwen4Engine* eng_srv = sm.create_engine(o_srv);
+    assert(eng_srv != nullptr);
+
+    /* 12A: Eager serving graph pre-capture (plain B=1,2,4,8 + SWITCH B=2,3,4 + MTP B=2,3,4,8) */
+    double warmup_ms = -1.0;
+    assert(qwen4_engine_warmup_serving_graphs(eng_srv, &warmup_ms));
+    assert(warmup_ms >= 0.0);
+
+    /* 12B: Build 8 distinct prompts and verify SPSC ring + mid-stream cancellation of 4/8 requests! */
+    const uint32_t GEN_N = 20u;
+    std::vector<std::vector<int32_t>> prompts(8);
+    std::vector<std::vector<int32_t>> refs(8);
+    for (int i = 0; i < 8; ++i) {
+        const int32_t a = (i * 3 + 1) % (int32_t)V;
+        const int32_t b = (i * 3 + 2) % (int32_t)V;
+        prompts[i].reserve(40u);
+        for (uint32_t k = 0u; k < 24u; ++k) {
+            prompts[i].push_back((int32_t)((k * 7u + (uint32_t)i * 11u) % V));
+        }
+        prompts[i].push_back(a);
+        prompts[i].push_back(b);
+        assert(qwen4_engine_generate(eng_ref, prompts[i], GEN_N, refs[i]));
+        assert(refs[i].size() == GEN_N);
+    }
+
+    auto wake = std::make_shared<EventWakeup>();
+    wake->event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    assert(wake->event_fd >= 0);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 1024u;
+    scfg.mixed_prefill_quantum  = 128u;
+    scfg.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched(eng_srv, scfg);
+
+    std::vector<std::shared_ptr<RequestHandle>> hs(8);
+    for (int i = 0; i < 8; ++i) {
+        RequestSpec r{};
+        r.prompt_tokens = prompts[i];
+        r.max_tokens    = GEN_N;
+        r.ignore_eos    = true;
+        r.wakeup        = wake;
+        hs[i] = sched.submit(std::move(r));
+    }
+
+    std::vector<std::vector<int32_t>> got(8);
+    std::vector<bool> saw_fin(8, false);
+    uint32_t steps = 0u;
+    while (sched.has_pending_work()) {
+        sched.step_once();
+        ++steps;
+        wake->ack();
+        for (int i = 0; i < 8; ++i) {
+            FastTokenEvent fe{};
+            while (hs[i]->try_pop_fast_event(fe)) {
+                if (fe.flags & FastTokenEvent::FLAG_IS_TOKEN) {
+                    got[i].push_back(fe.token_id);
+                }
+                if (fe.flags & FastTokenEvent::FLAG_FINISHED) {
+                    saw_fin[i] = true;
+                }
+            }
+        }
+        /* Cancel odd-indexed requests mid-stream after step 4! */
+        if (steps == 4u) {
+            for (int i = 1; i < 8; i += 2) {
+                hs[i]->cancel();
+            }
+        }
+    }
+    /* Final drain */
+    for (int i = 0; i < 8; ++i) {
+        FastTokenEvent fe{};
+        while (hs[i]->try_pop_fast_event(fe)) {
+            if (fe.flags & FastTokenEvent::FLAG_IS_TOKEN) got[i].push_back(fe.token_id);
+            if (fe.flags & FastTokenEvent::FLAG_FINISHED) saw_fin[i] = true;
+        }
+        assert(saw_fin[i]);
+    }
+    /* Even-indexed survivors must be 100% bit-exact vs unpaged B=1! */
+    for (int i = 0; i < 8; i += 2) {
+        assert(got[i] == refs[i]);
+    }
+    /* Odd-indexed cancelled requests must have stopped early! */
+    for (int i = 1; i < 8; i += 2) {
+        assert(got[i].size() < GEN_N);
+    }
+
+    /* Verify clean slot & KV page reclamation */
+    SchedulerStats st_after = sched.stats();
+    assert(st_after.active_slots == 0u);
+    sched.clear_caches();
+    st_after = sched.stats();
+    assert(st_after.kv_pages_used == 0u);
+
+    /* 12C: SPSC ring overflow (> SPSC_CAP=256 tokens without draining) preserves strict FIFO exactness! */
+    const uint32_t OVERFLOW_N = 300u;
+    std::vector<int32_t> ref_ov;
+    assert(qwen4_engine_generate(eng_ref, prompts[0], OVERFLOW_N, ref_ov));
+    assert(ref_ov.size() == OVERFLOW_N);
+
+    RequestSpec r_ov{};
+    r_ov.prompt_tokens = prompts[0];
+    r_ov.max_tokens    = OVERFLOW_N;
+    r_ov.ignore_eos    = true;
+    r_ov.wakeup        = wake;
+    auto h_ov = sched.submit(std::move(r_ov));
+    /* Do NOT drain until all 300 tokens are generated (> 256 SPSC_CAP -> exercises overflow deque!) */
+    while (sched.has_pending_work()) {
+        sched.step_once();
+    }
+    std::vector<int32_t> got_ov;
+    bool ov_fin = false;
+    FastTokenEvent fe{};
+    while (h_ov->try_pop_fast_event(fe)) {
+        if (fe.flags & FastTokenEvent::FLAG_IS_TOKEN) got_ov.push_back(fe.token_id);
+        if (fe.flags & FastTokenEvent::FLAG_FINISHED) ov_fin = true;
+    }
+    assert(ov_fin && got_ov == ref_ov);
+
+    close(wake->event_fd);
+    wake->event_fd = -1;
+    qwen4_engine_free(eng_srv);
+    qwen4_engine_free(eng_ref);
+    printf("  PASS (warmup=%.1fms, 4/4 survivors bit-exact via SPSC, 4/4 mid-stream cancels reclaimed 0 pages, "
+           "300-tok SPSC overflow FIFO 100%% exact!)\n", warmup_ms);
+}
+
+/* ============================================================================
  * CLI Helper for HF Python Tokenizer Parity Comparison
  * ============================================================================ */
 
@@ -2404,6 +2575,7 @@ int main(int argc, char** argv) {
     test_speculative_checkpoint_preservation();
     test_ragged_paged_chunked_prefill();
     test_serving_batch_dflash2_and_gdn_state_bf16();
+    test_serving_warmup_switch_spsc_and_cancel();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }
