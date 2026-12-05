@@ -1180,7 +1180,7 @@ static bool run_hc_mix(
     return true;
 }
 
-static constexpr uint32_t HC_L2_STRIP = 1024u;
+static constexpr uint32_t HC_L2_STRIP = 768u; /* 6.29 MiB x_fp8 + 12.58 MiB up_raw + 2.10 MiB w_up = 20.97 MiB < 24 MiB L2! */
 
 /* L2-hot micro-tiled HC prefill (T > 512, E=2048, hc=4):
  * Keeps x_fp8 (4 MiB) + up_raw in d_up (8 MiB) + hc.down/up weights (4 MiB) = 16 MiB < 24 MiB L2!

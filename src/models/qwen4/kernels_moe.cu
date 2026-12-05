@@ -14,6 +14,14 @@ static constexpr float    MOE_ATOMIC_FIXED_SCALE     = 16384.0f;
 static constexpr float    MOE_ATOMIC_FIXED_INV_SCALE = 1.0f / 16384.0f;
 static constexpr uint32_t MOE_ATOMIC_U64_BIAS        = 0x10000000u; /* 2^28: keeps NS<=8 packed u32 sums carry-free! */
 
+static __device__ __forceinline__ void moe_hc_st_cs_u2(void* ptr, uint2 v) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(ptr), "r"(v.x), "r"(v.y));
+}
+
+static __device__ __forceinline__ void moe_hc_st_cs_f4(void* ptr, float4 v) {
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+}
+
 /* Fused Prefill MoE FP16 Reduce + HC Combine + Next-Layer Attn-HC Grouped RMSNorm + FP8 Quant + Inject!
  * SH_MODE: 0=FP32 sh_out, 1=raw BF16 sh_out * sh_w_scales * sh_x_scales, 2=raw FP32 sh_out * sh_w_scales * sh_x_scales.
  * Eliminates a full 67 MB d_R read + 38 kernel launches per prefill chunk across layers 1..38!
@@ -54,11 +62,13 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
 
     /* 1. All 512 threads cooperatively reduce MoE routed + shared outputs ONCE for token t.
      * NS == 0 indicates part_f16 is pre-reduced slice-major [E/128, T_total, 128] int32 fixed-point! */
+    const uint64_t ef_pol = l2_evict_first_policy();
     {
         float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
         if (NS == 0u) {
             const uint32_t pt_tot = (part_T_total > 0u) ? part_T_total : T;
-            const uint4 p4 = ((const uint4*)part_f16)[((uint64_t)(tid >> 5) * pt_tot + (part_t0 + t)) * 32ull + (tid & 31u)];
+            const uint4 p4 = ld_evict_first_u4(
+                ((const uint4*)part_f16) + ((uint64_t)(tid >> 5) * pt_tot + (part_t0 + t)) * 32ull + (tid & 31u), ef_pol);
             m0 = (float)(int32_t)(p4.x - atomic_bias) * MOE_ATOMIC_FIXED_INV_SCALE;
             m1 = (float)(int32_t)(p4.y - atomic_bias) * MOE_ATOMIC_FIXED_INV_SCALE;
             m2 = (float)(int32_t)(p4.z - atomic_bias) * MOE_ATOMIC_FIXED_INV_SCALE;
@@ -66,7 +76,7 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
         } else {
             for (uint32_t k = 0; k < NS; ++k) {
                 const float rw = router_w[(uint64_t)t * NS + k];
-                const uint2 p4 = ((const uint2*)part_f16)[((uint64_t)t * NS + k) * 512ull + tid];
+                const uint2 p4 = ld_evict_first_u2(((const uint2*)part_f16) + ((uint64_t)t * NS + k) * 512ull + tid, ef_pol);
                 const float2 a = __half22float2(*(const __half2*)&p4.x);
                 const float2 b = __half22float2(*(const __half2*)&p4.y);
                 m0 = fmaf(rw, a.x, m0); m1 = fmaf(rw, a.y, m1);
@@ -75,7 +85,8 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
         }
         const float sh_g = dev_sigmoid(sh_gate_logit[t]);
         if constexpr (SH_MODE == 0) {
-            const float4 shv = ((const float4*)sh_out)[(uint64_t)t * 512ull + tid];
+            const uint4 u = ld_evict_first_u4(((const uint4*)sh_out) + (uint64_t)t * 512ull + tid, ef_pol);
+            const float4 shv = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
             s_moe[tid] = make_float4(fmaf(sh_g, shv.x, m0), fmaf(sh_g, shv.y, m1),
                                      fmaf(sh_g, shv.z, m2), fmaf(sh_g, shv.w, m3));
         } else {
@@ -83,10 +94,11 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
             const float4 ws = ((const float4*)sh_w_scales)[tid];
             float4 shv;
             if constexpr (SH_MODE == 1) {
-                const uint2 b = ((const uint2*)sh_out)[(uint64_t)t * 512ull + tid];
+                const uint2 b = ld_evict_first_u2(((const uint2*)sh_out) + (uint64_t)t * 512ull + tid, ef_pol);
                 shv = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
             } else {
-                shv = ((const float4*)sh_out)[(uint64_t)t * 512ull + tid];
+                const uint4 u = ld_evict_first_u4(((const uint4*)sh_out) + (uint64_t)t * 512ull + tid, ef_pol);
+                shv = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
             }
             s_moe[tid] = make_float4(fmaf(sh_comb * ws.x, shv.x, m0), fmaf(sh_comb * ws.y, shv.y, m1),
                                      fmaf(sh_comb * ws.z, shv.z, m2), fmaf(sh_comb * ws.w, shv.w, m3));
@@ -115,17 +127,24 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     float4 v0, v1, v2, v3;
     if constexpr (R_BF16) {
         const uint2* Rb = (const uint2*)((const __nv_bfloat16*)R + r_base);
-        const uint2 p0 = Rb[ltid + 0u], p1 = Rb[ltid + 128u], p2 = Rb[ltid + 256u], p3 = Rb[ltid + 384u];
+        const uint2 p0 = ld_evict_first_u2(Rb + ltid + 0u,   ef_pol);
+        const uint2 p1 = ld_evict_first_u2(Rb + ltid + 128u, ef_pol);
+        const uint2 p2 = ld_evict_first_u2(Rb + ltid + 256u, ef_pol);
+        const uint2 p3 = ld_evict_first_u2(Rb + ltid + 384u, ef_pol);
         v0 = make_float4(bf16x2_lo_f32(p0.x), bf16x2_hi_f32(p0.x), bf16x2_lo_f32(p0.y), bf16x2_hi_f32(p0.y));
         v1 = make_float4(bf16x2_lo_f32(p1.x), bf16x2_hi_f32(p1.x), bf16x2_lo_f32(p1.y), bf16x2_hi_f32(p1.y));
         v2 = make_float4(bf16x2_lo_f32(p2.x), bf16x2_hi_f32(p2.x), bf16x2_lo_f32(p2.y), bf16x2_hi_f32(p2.y));
         v3 = make_float4(bf16x2_lo_f32(p3.x), bf16x2_hi_f32(p3.x), bf16x2_lo_f32(p3.y), bf16x2_hi_f32(p3.y));
     } else {
         const float4* R4 = (const float4*)((const float*)R + r_base);
-        v0 = R4[ltid + 0u];
-        v1 = R4[ltid + 128u];
-        v2 = R4[ltid + 256u];
-        v3 = R4[ltid + 384u];
+        const uint4 u0 = ld_evict_first_u4(R4 + ltid + 0u,   ef_pol);
+        const uint4 u1 = ld_evict_first_u4(R4 + ltid + 128u, ef_pol);
+        const uint4 u2 = ld_evict_first_u4(R4 + ltid + 256u, ef_pol);
+        const uint4 u3 = ld_evict_first_u4(R4 + ltid + 384u, ef_pol);
+        v0 = make_float4(__uint_as_float(u0.x), __uint_as_float(u0.y), __uint_as_float(u0.z), __uint_as_float(u0.w));
+        v1 = make_float4(__uint_as_float(u1.x), __uint_as_float(u1.y), __uint_as_float(u1.z), __uint_as_float(u1.w));
+        v2 = make_float4(__uint_as_float(u2.x), __uint_as_float(u2.y), __uint_as_float(u2.z), __uint_as_float(u2.w));
+        v3 = make_float4(__uint_as_float(u3.x), __uint_as_float(u3.y), __uint_as_float(u3.z), __uint_as_float(u3.w));
     }
     const float4 b0 = s_moe[ltid + 0u];
     const float4 b1 = s_moe[ltid + 128u];
@@ -138,16 +157,16 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     v3 = make_float4(fmaf(w_inj, b3.x, v3.x), fmaf(w_inj, b3.y, v3.y), fmaf(w_inj, b3.z, v3.z), fmaf(w_inj, b3.w, v3.w));
     if constexpr (R_BF16) {
         uint2* Rb = (uint2*)((__nv_bfloat16*)R + r_base);
-        Rb[ltid + 0u]   = pack_bf16x4(v0);
-        Rb[ltid + 128u] = pack_bf16x4(v1);
-        Rb[ltid + 256u] = pack_bf16x4(v2);
-        Rb[ltid + 384u] = pack_bf16x4(v3);
+        moe_hc_st_cs_u2(Rb + ltid + 0u,   pack_bf16x4(v0));
+        moe_hc_st_cs_u2(Rb + ltid + 128u, pack_bf16x4(v1));
+        moe_hc_st_cs_u2(Rb + ltid + 256u, pack_bf16x4(v2));
+        moe_hc_st_cs_u2(Rb + ltid + 384u, pack_bf16x4(v3));
     } else {
         float4* R4 = (float4*)((float*)R + r_base);
-        R4[ltid + 0u]   = v0;
-        R4[ltid + 128u] = v1;
-        R4[ltid + 256u] = v2;
-        R4[ltid + 384u] = v3;
+        moe_hc_st_cs_f4(R4 + ltid + 0u,   v0);
+        moe_hc_st_cs_f4(R4 + ltid + 128u, v1);
+        moe_hc_st_cs_f4(R4 + ltid + 256u, v2);
+        moe_hc_st_cs_f4(R4 + ltid + 384u, v3);
     }
 
     float ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)));
