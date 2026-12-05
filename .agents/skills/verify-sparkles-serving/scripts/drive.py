@@ -48,31 +48,101 @@ def _safe_decode_json_body(raw_bytes: bytes) -> tuple[bool, bool, object]:
         return True, False, {"json_error": str(exc), "raw": text}
 
 
-def _check_eof_truncation(resp) -> str | None:
-    """Detect premature EOF when HTTPResponse.read1() returns b'' while Content-Length
-    bytes or chunked transfer-encoding frames are still owed."""
+def _iter_resp_bytes_lossless(resp):
+    """Yield raw decoded HTTP body chunks using single-recv read1() so partial data
+    received before a TCP reset is never swallowed, while strictly enforcing both
+    Content-Length and RFC 9112 chunked transfer-encoding termination (including
+    the mandatory empty trailer CRLF after the zero-length chunk)."""
     inner = resp.fp if isinstance(resp, urllib.error.HTTPError) and getattr(resp, "fp", None) is not None else resp
-    rem = getattr(inner, "length", None)
-    if isinstance(rem, int) and rem > 0:
-        return f"truncated HTTP body: {rem} bytes remaining of Content-Length"
-    if getattr(inner, "chunked", False) and not getattr(inner, "isclosed", lambda: True)():
-        return "truncated chunked HTTP body before final zero-length chunk"
-    return None
+    if getattr(inner, "chunked", False):
+        raw_fp = getattr(inner, "fp", None)
+        if raw_fp is None:
+            raise ValueError("truncated chunked HTTP body: response stream already closed")
+        raw_reader = getattr(raw_fp, "read1", raw_fp.read)
+        buf = bytearray()
+        state = "SIZE"
+        chunk_rem = 0
+
+        def _fill() -> bool:
+            chunk = raw_reader(4096)
+            if not chunk:
+                return False
+            buf.extend(chunk)
+            return True
+
+        while True:
+            if state == "SIZE":
+                nl = buf.find(b"\n")
+                while nl == -1:
+                    if not _fill():
+                        raise ValueError("truncated chunked HTTP body: EOF reading chunk size")
+                    nl = buf.find(b"\n")
+                line = bytes(buf[:nl + 1])
+                del buf[:nl + 1]
+                if not line.endswith(b"\r\n"):
+                    raise ValueError(f"malformed chunked HTTP body: chunk size missing CRLF: {line!r}")
+                size_part = line[:-2].split(b";", 1)[0].strip()
+                try:
+                    chunk_rem = int(size_part, 16)
+                except ValueError as exc:
+                    raise ValueError(f"malformed chunked HTTP body: invalid chunk size {size_part!r}") from exc
+                if chunk_rem < 0:
+                    raise ValueError(f"malformed chunked HTTP body: negative chunk size {chunk_rem}")
+                state = "TRAILER" if chunk_rem == 0 else "DATA"
+            elif state == "DATA":
+                if not buf:
+                    if not _fill():
+                        raise ValueError(f"truncated chunked HTTP body: {chunk_rem} bytes remaining in chunk")
+                take = min(chunk_rem, len(buf))
+                if take > 0:
+                    yield bytes(buf[:take])
+                    del buf[:take]
+                    chunk_rem -= take
+                if chunk_rem == 0:
+                    state = "DATA_CRLF"
+            elif state == "DATA_CRLF":
+                while len(buf) < 2:
+                    if not _fill():
+                        raise ValueError("truncated chunked HTTP body: EOF waiting for chunk CRLF")
+                if buf[:2] != b"\r\n":
+                    raise ValueError(f"malformed chunked HTTP body: expected CRLF after chunk, got {bytes(buf[:2])!r}")
+                del buf[:2]
+                state = "SIZE"
+            elif state == "TRAILER":
+                nl = buf.find(b"\n")
+                while nl == -1:
+                    if not _fill():
+                        raise ValueError("truncated chunked HTTP body: EOF before final trailer CRLF")
+                    nl = buf.find(b"\n")
+                line = bytes(buf[:nl + 1])
+                del buf[:nl + 1]
+                if not line.endswith(b"\r\n"):
+                    raise ValueError(f"malformed chunked HTTP body: trailer missing CRLF: {line!r}")
+                if line == b"\r\n":
+                    close_conn = getattr(inner, "_close_conn", None)
+                    if callable(close_conn):
+                        close_conn()
+                    return
+    else:
+        reader = getattr(inner, "read1", inner.read)
+        while True:
+            chunk = reader(4096)
+            if not chunk:
+                rem = getattr(inner, "length", None)
+                if isinstance(rem, int) and rem > 0:
+                    raise ValueError(f"truncated HTTP body: {rem} bytes remaining of Content-Length")
+                return
+            yield chunk
 
 
 def _read_resp_bytes_lossless(resp) -> tuple[bytes, str | None]:
     """Read HTTP response body using single-recv read1() chunks so any partial body
     received before a mid-read TCP reset/IncompleteRead is never swallowed by BufferedReader,
-    and verify at EOF that no Content-Length/chunked bytes remain owed."""
+    and verify at EOF that no Content-Length/chunked bytes or trailer CRLF remain owed."""
     buf = bytearray()
     err = None
-    reader = getattr(resp, "read1", resp.read)
     try:
-        while True:
-            chunk = reader(4096)
-            if not chunk:
-                err = _check_eof_truncation(resp)
-                break
+        for chunk in _iter_resp_bytes_lossless(resp):
             buf.extend(chunk)
     except Exception as exc:
         partial = getattr(exc, "partial", None)
@@ -494,36 +564,30 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
             ctype = resp.headers.get("Content-Type", "")
 
             def _iter_raw_lines_lossless():
-                """Read raw chunks via single-recv resp.read1(4096) before splitting into lines so even
-                an unterminated partial line received right before ConnectionResetError is yielded!"""
+                """Read raw chunks via single-recv _iter_resp_bytes_lossless before splitting into lines so even
+                an unterminated partial line received right before ConnectionResetError is yielded, and
+                chunked trailer CRLF / Content-Length truncation is strictly enforced!"""
                 pending = bytearray()
-                reader = getattr(resp, "read1", resp.read)
-                while True:
-                    try:
-                        chunk = reader(4096)
-                    except Exception as exc:
-                        partial = getattr(exc, "partial", None)
-                        if isinstance(partial, (bytes, bytearray)) and partial:
-                            pending.extend(partial)
-                        if pending:
-                            yield bytes(pending)
-                            pending.clear()
-                        raise
-                    if not chunk:
-                        if pending:
-                            yield bytes(pending)
-                            pending.clear()
-                        trunc_err = _check_eof_truncation(resp)
-                        if trunc_err is not None:
-                            raise ValueError(trunc_err)
-                        break
-                    pending.extend(chunk)
-                    while True:
-                        nl = pending.find(b"\n")
-                        if nl == -1:
-                            break
-                        yield bytes(pending[:nl + 1])
-                        del pending[:nl + 1]
+                try:
+                    for chunk in _iter_resp_bytes_lossless(resp):
+                        pending.extend(chunk)
+                        while True:
+                            nl = pending.find(b"\n")
+                            if nl == -1:
+                                break
+                            yield bytes(pending[:nl + 1])
+                            del pending[:nl + 1]
+                except Exception as exc:
+                    partial = getattr(exc, "partial", None)
+                    if isinstance(partial, (bytes, bytearray)) and partial:
+                        pending.extend(partial)
+                    if pending:
+                        yield bytes(pending)
+                        pending.clear()
+                    raise
+                if pending:
+                    yield bytes(pending)
+                    pending.clear()
 
             return parse_sse_lines(_iter_raw_lines_lossless(), t0, status, ctype)
     except urllib.error.HTTPError as e:

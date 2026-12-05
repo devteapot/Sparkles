@@ -239,6 +239,7 @@ private:
     uint32_t                 tc_param_count_ = 0u;
     bool                     tc_opened_ = false;
     bool                     tc_closed_ = false;
+    bool                     tc_param_at_start_ = false;
     std::string              tc_buf_;
     std::string              tc_raw_body_;
     std::string              tc_cur_args_json_;

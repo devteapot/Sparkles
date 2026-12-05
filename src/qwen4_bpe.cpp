@@ -1155,8 +1155,10 @@ std::string StreamTextDecoder::decode_typed_param_json(const std::string& raw, c
     return jv.to_json(false);
 }
 
-static size_t find_param_close(const std::string& buf, size_t& close_len) {
-    if (buf.compare(0, 12u, "</parameter>") == 0) {
+static size_t find_param_close(const std::string& buf, bool at_param_start, size_t& close_len) {
+    /* Only allow bare "</parameter>" at offset 0 when NO parameter bytes have been emitted yet
+     * (i.e. genuinely empty parameter `<parameter=k>\n</parameter>`), never after streaming chunks! */
+    if (at_param_start && buf.compare(0, 12u, "</parameter>") == 0) {
         close_len = 12u;
         return 0u;
     }
@@ -1335,9 +1337,11 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
             if (tc_cur_param_type_ == "string") {
                 key_frag.push_back('"');
                 emit_arg_delta(key_frag);
+                tc_param_at_start_ = true;
                 tc_state_ = TC_STREAM_STRING_VAL;
             } else {
                 emit_arg_delta(key_frag);
+                tc_param_at_start_ = true;
                 tc_state_ = TC_BUFFER_TYPED_VAL;
             }
             continue;
@@ -1345,10 +1349,11 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
 
         if (tc_state_ == TC_STREAM_STRING_VAL) {
             size_t clen = 0u;
-            size_t pos = find_param_close(tc_buf_, clen);
+            size_t pos = find_param_close(tc_buf_, tc_param_at_start_, clen);
             if (pos != std::string::npos) {
                 emit_arg_delta(json_escape_inner(std::string_view(tc_buf_.data(), pos)) + "\"");
                 tc_buf_.erase(0, pos + clen);
+                tc_param_at_start_ = false;
                 tc_state_ = TC_WAIT_PARAM;
                 continue;
             }
@@ -1360,6 +1365,7 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
                 if (emit_n > 0u) {
                     emit_arg_delta(json_escape_inner(std::string_view(tc_buf_.data(), emit_n)));
                     tc_buf_.erase(0, emit_n);
+                    tc_param_at_start_ = false;
                 }
             }
             break;
@@ -1367,11 +1373,12 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
 
         if (tc_state_ == TC_BUFFER_TYPED_VAL) {
             size_t clen = 0u;
-            size_t pos = find_param_close(tc_buf_, clen);
+            size_t pos = find_param_close(tc_buf_, tc_param_at_start_, clen);
             if (pos != std::string::npos) {
                 std::string raw_val = tc_buf_.substr(0, pos);
                 tc_buf_.erase(0, pos + clen);
                 emit_arg_delta(decode_typed_param_json(raw_val, tc_cur_param_type_));
+                tc_param_at_start_ = false;
                 tc_state_ = TC_WAIT_PARAM;
                 continue;
             }
@@ -1475,6 +1482,11 @@ StreamTextDecoder::Delta StreamTextDecoder::push_token(int32_t token_id) {
             advance_tool_parser(d, true);
             return d;
         }
+    }
+
+    if (parse_tool_calls_ && tc_state_ != TC_OUTSIDE && tok_->is_special_token(token_id)) {
+        tc_error_ = "Unexpected special token inside an open tool call";
+        return d;
     }
 
     if (skip_special_ && tok_->is_special_token(token_id)) {

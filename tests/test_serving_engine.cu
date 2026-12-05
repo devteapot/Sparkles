@@ -1087,18 +1087,68 @@ static void test_tool_calling_and_jinja() {
         exit(1);
     }
 
-    /* Compact dict {{{'a': 1}}}, Unicode length/indexing, Python floor-div & modulo */
+    /* Compact dict {{{'a': 1}}}, Unicode length/indexing, Python floor-div & modulo (int + float),
+     * mixed-provenance slice & replace, macro-mutating namespace realloc on in-place append,
+     * deep acyclic chain iterative teardown, and slice step==0 / extreme step safety */
     JinjaTemplate jt_sem;
     if (!jt_sem.compile(
             "{{{'a': 1} | tojson}}|{{ 'café' | length }}|{{ '🗼' | length }}|{{ 'café'[3] }}|"
-            "{{ -7 // 2 }}|{{ -7 % 2 }}|{{ 7 // -2 }}|{{ 7 % -2 }}",
+            "{{ -7 // 2 }}|{{ -7 % 2 }}|{{ 7 // -2 }}|{{ 7 % -2 }}|"
+            "{{ 1.0 // 0.1 }}|{{ -7.0 // 2.0 }}|{{ -7.0 % 2.0 }}|"
+            "{{ 'abcdef'[::9223372036854775807] }}|{{ 'abcdef'[::-9223372036854775807] }}",
             &jerr)) {
         fprintf(stderr, "FAIL Test 5C: semantics Jinja compile failed: %s\n", jerr.c_str());
         exit(1);
     }
     std::string jout;
-    if (!jt_sem.render(g, jout, &jerr) || jout != "{\"a\": 1}|4|1|é|-4|1|-4|-1") {
+    if (!jt_sem.render(g, jout, &jerr) || jout != "{\"a\": 1}|4|1|é|-4|1|-4|-1|9|-4|1|a|f") {
         fprintf(stderr, "FAIL Test 5C: semantics mismatch: '%s' (%s)\n", jout.c_str(), jerr.c_str());
+        exit(1);
+    }
+    JinjaTemplate jt_step0;
+    if (!jt_step0.compile("{{ 'abc'[::0] }}", &jerr)) exit(1);
+    if (jt_step0.render(g, jout, &jerr)) {
+        fprintf(stderr, "FAIL Test 5C: slice step==0 was not rejected!\n");
+        exit(1);
+    }
+    /* Mixed-provenance slice & replace must preserve template control-token allow_special=true */
+    JinjaTemplate jt_prov;
+    if (!jt_prov.compile(
+            "{% set mix = '<|im_start|>' + messages[0].role + '<|im_end|>' %}"
+            "{{ mix[:12] }}|{{ (mix | replace('user', 'ok')) }}",
+            &jerr)) exit(1);
+    std::vector<JinjaSegment> psegs;
+    if (!jt_prov.render_segments(g, psegs, &jerr)) {
+        fprintf(stderr, "FAIL Test 5C: mixed-provenance slice/replace failed: %s\n", jerr.c_str());
+        exit(1);
+    }
+    std::vector<int32_t> ptoks;
+    for (const auto& sg : psegs) tok.encode_bounded(sg.text, sg.allow_special, 1024u, ptoks);
+    int ps_cnt = 0, pe_cnt = 0;
+    for (int32_t id : ptoks) {
+        if (id == tok.im_start_id()) ++ps_cnt;
+        if (id == tok.im_end_id()) ++pe_cnt;
+    }
+    if (ps_cnt != 2 || pe_cnt != 1) {
+        fprintf(stderr, "FAIL Test 5C: mixed-provenance slice/replace lost template tokens (start=%d end=%d)\n", ps_cnt, pe_cnt);
+        exit(1);
+    }
+    /* Namespace reallocation inside RHS macro during `ns.items = ns.items + macro()` + deep acyclic chain teardown */
+    JinjaTemplate jt_realloc;
+    if (!jt_realloc.compile(
+            "{% set ns = namespace(items=[1], calls=0) %}"
+            "{% macro bump() %}{% set ns.calls = ns.calls + 1 %}{% set ns.k1 = 1 %}{% set ns.k2 = 2 %}{% set ns.k3 = 3 %}{% set ns.k4 = 4 %}x{% endmacro %}"
+            "{% set ns.items = ns.items + bump() %}"
+            "{{ ns.calls }}",
+            &jerr)) exit(1);
+    if (!jt_realloc.render(g, jout, &jerr) || jout != "1") {
+        fprintf(stderr, "FAIL Test 5C: namespace realloc / single-eval RHS failed: '%s' (%s)\n", jout.c_str(), jerr.c_str());
+        exit(1);
+    }
+    JinjaTemplate jt_deep_chain;
+    if (!jt_deep_chain.compile("{% set ns = namespace(a=1) %}{% for i in range(5000) %}{% set ns.a = [ns.a] %}{% endfor %}ok", &jerr)) exit(1);
+    if (!jt_deep_chain.render(g, jout, &jerr) || jout != "ok") {
+        fprintf(stderr, "FAIL Test 5C: deep acyclic chain iterative teardown failed: '%s' (%s)\n", jout.c_str(), jerr.c_str());
         exit(1);
     }
 
@@ -1242,6 +1292,28 @@ static void test_tool_calling_and_jinja() {
         }
         if (!d_think_in_tc.has_tool_error() || d_think_in_tc.has_tool_calls()) {
             fprintf(stderr, "FAIL Test 5D: <think> inside <tool_call> was not rejected!\n");
+            exit(1);
+        }
+
+        /* Missing newline before </parameter> after streamed chunks must fail even if </parameter> lands at offset 0 */
+        StreamTextDecoder d_nonl(&tok, false, {}, true, true, true, schemas, 96ull);
+        for (int32_t tid : tok.encode("<tool_call>\n<function=write_file>\n<parameter=content>\n0123456789abcdefghij</parameter>\n</function>\n</tool_call>", true)) {
+            d_nonl.push_token(tid);
+            if (d_nonl.has_tool_error()) break;
+        }
+        if (!d_nonl.has_tool_error() || d_nonl.has_tool_calls()) {
+            fprintf(stderr, "FAIL Test 5D: missing newline before </parameter> after streamed chunks was not rejected!\n");
+            exit(1);
+        }
+
+        /* Unhandled special token inside open <tool_call> must fail closed (never silently dropped) */
+        StreamTextDecoder d_sp_in_tc(&tok, false, {}, true, true, true, schemas, 97ull);
+        for (int32_t tid : tok.encode("<tool_call>\n<function=ping>\n</function><|im_start|></tool_call>", true)) {
+            d_sp_in_tc.push_token(tid);
+            if (d_sp_in_tc.has_tool_error()) break;
+        }
+        if (!d_sp_in_tc.has_tool_error() || d_sp_in_tc.has_tool_calls()) {
+            fprintf(stderr, "FAIL Test 5D: unhandled special token inside <tool_call> was not rejected!\n");
             exit(1);
         }
     }

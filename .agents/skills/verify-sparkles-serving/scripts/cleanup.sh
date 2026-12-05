@@ -297,11 +297,14 @@ def main() -> int:
             1 for entry in os.scandir(evidence_dir) if entry.is_file()
         )
 
-    # Require server-specific exit confirmation whenever server.pid exists; if server.pid was
-    # never published, require supervisor exit confirmation (and no late server.pid).
-    if pid_str:
+    # Require server-specific exit confirmation whenever server.pid exists on disk (even if empty,
+    # whitespace-only, or unreadable); if server.pid does not exist, require supervisor exit confirmation
+    # whenever supervisor.pid exists on disk.
+    pid_file_path = os.path.join(state_dir, "server.pid")
+    sup_pid_file_path = os.path.join(state_dir, "supervisor.pid")
+    if os.path.lexists(pid_file_path):
         has_unconfirmed_live_state = not server_exit_confirmed
-    elif sup_pid_str:
+    elif os.path.lexists(sup_pid_file_path):
         has_unconfirmed_live_state = not supervisor_exit_confirmed
     else:
         has_unconfirmed_live_state = False

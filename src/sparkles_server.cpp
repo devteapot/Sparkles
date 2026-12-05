@@ -890,6 +890,91 @@ static bool parse_tools_and_choice(const JsonValue& body, ParsedTools& out, std:
     return true;
 }
 
+static bool serialize_json_bounded(const JsonValue& v, bool python_spacing, size_t max_bytes,
+                                   std::string& out, int depth = 0) {
+    if (depth > 64) return false;
+    auto push_sv = [&](std::string_view sv) -> bool {
+        if (sv.size() > max_bytes || out.size() + sv.size() > max_bytes) return false;
+        out.append(sv.data(), sv.size());
+        return true;
+    };
+    auto push_escaped = [&](std::string_view sv) -> bool {
+        if (!push_sv("\"")) return false;
+        size_t chunk_start = 0u;
+        for (size_t i = 0u; i < sv.size(); ++i) {
+            unsigned char c = (unsigned char)sv[i];
+            if (c >= 0x20u && c != '"' && c != '\\') continue;
+            if (i > chunk_start && !push_sv(sv.substr(chunk_start, i - chunk_start))) return false;
+            switch (c) {
+                case '"':  if (!push_sv("\\\"")) return false; break;
+                case '\\': if (!push_sv("\\\\")) return false; break;
+                case '\b': if (!push_sv("\\b"))  return false; break;
+                case '\f': if (!push_sv("\\f"))  return false; break;
+                case '\n': if (!push_sv("\\n"))  return false; break;
+                case '\r': if (!push_sv("\\r"))  return false; break;
+                case '\t': if (!push_sv("\\t"))  return false; break;
+                default: {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                    if (!push_sv(buf)) return false;
+                    break;
+                }
+            }
+            chunk_start = i + 1u;
+        }
+        if (chunk_start < sv.size() && !push_sv(sv.substr(chunk_start))) return false;
+        return push_sv("\"");
+    };
+
+    const char* item_sep = python_spacing ? ", " : ",";
+    const char* kv_sep   = python_spacing ? ": " : ":";
+    switch (v.type) {
+        case JsonValue::NUL:  return push_sv("null");
+        case JsonValue::BOOL: return push_sv(v.bval ? "true" : "false");
+        case JsonValue::NUMBER: {
+            if (v.has_int64)  return push_sv(std::to_string(v.ival));
+            if (v.has_uint64) return push_sv(std::to_string(v.uval));
+            if (!v.num_raw.empty()) return push_sv(v.num_raw);
+            if (!std::isfinite(v.nval)) return push_sv("null");
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%.17g", v.nval);
+            return push_sv(buf);
+        }
+        case JsonValue::STRING:
+            return push_escaped(v.sval);
+        case JsonValue::ARRAY:
+            if (!push_sv("[")) return false;
+            for (size_t i = 0u; i < v.arr.size(); ++i) {
+                if (i > 0u && !push_sv(item_sep)) return false;
+                if (!serialize_json_bounded(v.arr[i], python_spacing, max_bytes, out, depth + 1)) return false;
+            }
+            return push_sv("]");
+        case JsonValue::OBJECT: {
+            if (!push_sv("{")) return false;
+            bool first = true;
+            if (!v.obj_keys.empty()) {
+                for (const auto& k : v.obj_keys) {
+                    auto it = v.obj.find(k);
+                    if (it == v.obj.end()) continue;
+                    if (!first && !push_sv(item_sep)) return false;
+                    first = false;
+                    if (!push_escaped(k) || !push_sv(kv_sep)) return false;
+                    if (!serialize_json_bounded(it->second, python_spacing, max_bytes, out, depth + 1)) return false;
+                }
+            } else {
+                for (const auto& kv : v.obj) {
+                    if (!first && !push_sv(item_sep)) return false;
+                    first = false;
+                    if (!push_escaped(kv.first) || !push_sv(kv_sep)) return false;
+                    if (!serialize_json_bounded(kv.second, python_spacing, max_bytes, out, depth + 1)) return false;
+                }
+            }
+            return push_sv("}");
+        }
+    }
+    return push_sv("null");
+}
+
 static bool parse_assistant_tool_calls(const JsonValue* tcv,
                                        const ToolReplayCache* replay_cache,
                                        std::vector<ChatToolCall>& out,
@@ -928,70 +1013,93 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
             err = "Each tool call must have a non-empty string function 'name'";
             return false;
         }
+        if (name_v->sval.size() > max_prompt_bytes || tc.id.size() > max_prompt_bytes ||
+            total_text_bytes + name_v->sval.size() + tc.id.size() > max_prompt_bytes) {
+            err = "Prompt byte length exceeds context limit";
+            return false;
+        }
         tc.name = name_v->sval;
         total_text_bytes += tc.name.size() + tc.id.size();
 
-        JsonValue args_obj;
-        args_obj.type = JsonValue::OBJECT;
+        /* Avoid copying *args_v when it is already a JSON object; bound JSON string parsing before allocating */
+        JsonValue parsed_args_obj;
+        parsed_args_obj.type = JsonValue::OBJECT;
+        const JsonValue* args_ptr = &parsed_args_obj;
         if (args_v && !args_v->is_null()) {
             if (args_v->is_string()) {
-                std::string trimmed = args_v->sval;
-                size_t a = 0; while (a < trimmed.size() && (unsigned char)trimmed[a] <= ' ') ++a;
-                size_t b = trimmed.size(); while (b > a && (unsigned char)trimmed[b - 1] <= ' ') --b;
+                const std::string& raw_s = args_v->sval;
+                size_t a = 0; while (a < raw_s.size() && (unsigned char)raw_s[a] <= ' ') ++a;
+                size_t b = raw_s.size(); while (b > a && (unsigned char)raw_s[b - 1] <= ' ') --b;
                 if (b > a) {
+                    if (b - a > max_prompt_bytes - total_text_bytes) {
+                        err = "Prompt byte length exceeds context limit";
+                        return false;
+                    }
                     std::string perr;
-                    if (!JsonParser::parse(trimmed.substr(a, b - a), args_obj, &perr) || !args_obj.is_object()) {
+                    if (!JsonParser::parse(std::string_view(raw_s.data() + a, b - a), parsed_args_obj, &perr) ||
+                        !parsed_args_obj.is_object()) {
                         err = "Tool call 'arguments' string must be a valid JSON object";
                         return false;
                     }
                 }
             } else if (args_v->is_object()) {
-                args_obj = *args_v;
+                args_ptr = args_v;
             } else {
                 err = "Tool call 'arguments' must be a JSON object or JSON object string";
                 return false;
             }
         }
 
-        const auto& keys = args_obj.obj_keys;
+        auto append_arg = [&](const std::string& k, const JsonValue& v) -> bool {
+            if (k.size() > max_prompt_bytes - total_text_bytes) {
+                err = "Prompt byte length exceeds context limit";
+                return false;
+            }
+            const size_t val_budget = (max_prompt_bytes - total_text_bytes) - k.size();
+            std::string val_s;
+            if (v.is_string()) {
+                if (v.sval.size() > val_budget) {
+                    err = "Prompt byte length exceeds context limit";
+                    return false;
+                }
+                val_s = v.sval;
+            } else {
+                if (!serialize_json_bounded(v, true, val_budget, val_s)) {
+                    err = "Prompt byte length exceeds context limit";
+                    return false;
+                }
+            }
+            total_text_bytes += k.size() + val_s.size();
+            tc.arguments.emplace_back(k, std::move(val_s));
+            return true;
+        };
+
+        const auto& keys = args_ptr->obj_keys;
         if (!keys.empty()) {
             for (const auto& k : keys) {
-                auto it = args_obj.obj.find(k);
-                if (it == args_obj.obj.end()) continue;
-                std::string val_s = it->second.is_string() ? it->second.sval : it->second.to_json(true);
-                total_text_bytes += k.size() + val_s.size();
-                if (total_text_bytes > max_prompt_bytes) {
-                    err = "Prompt byte length exceeds context limit";
-                    return false;
-                }
-                tc.arguments.emplace_back(k, std::move(val_s));
+                auto it = args_ptr->obj.find(k);
+                if (it == args_ptr->obj.end()) continue;
+                if (!append_arg(k, it->second)) return false;
             }
         } else {
-            for (const auto& kv : args_obj.obj) {
-                std::string val_s = kv.second.is_string() ? kv.second.sval : kv.second.to_json(true);
-                total_text_bytes += kv.first.size() + val_s.size();
-                if (total_text_bytes > max_prompt_bytes) {
-                    err = "Prompt byte length exceeds context limit";
-                    return false;
-                }
-                tc.arguments.emplace_back(kv.first, std::move(val_s));
+            for (const auto& kv : args_ptr->obj) {
+                if (!append_arg(kv.first, kv.second)) return false;
             }
         }
 
-        if (total_text_bytes > max_prompt_bytes) {
-            err = "Prompt byte length exceeds context limit";
-            return false;
-        }
         if (replay_cache && !tc.id.empty()) {
-            bool exceeded = false;
-            std::string raw_xml;
             const size_t remaining = max_prompt_bytes - total_text_bytes;
-            if (replay_cache->lookup_bounded(tc.id, tc.name, args_obj.to_json(false), remaining, raw_xml, exceeded)) {
-                total_text_bytes += raw_xml.size();
-                tc.raw_xml_override = std::move(raw_xml);
-            } else if (exceeded) {
-                err = "Prompt byte length exceeds context limit";
-                return false;
+            std::string canon_json;
+            if (serialize_json_bounded(*args_ptr, false, std::min<size_t>(max_prompt_bytes, 1u * 1024u * 1024u), canon_json)) {
+                bool exceeded = false;
+                std::string raw_xml;
+                if (replay_cache->lookup_bounded(tc.id, tc.name, canon_json, remaining, raw_xml, exceeded)) {
+                    total_text_bytes += raw_xml.size();
+                    tc.raw_xml_override = std::move(raw_xml);
+                } else if (exceeded) {
+                    err = "Prompt byte length exceeds context limit";
+                    return false;
+                }
             }
         }
         out.push_back(std::move(tc));
