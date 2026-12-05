@@ -305,6 +305,8 @@ struct Inkling2Engine {
     __nv_bfloat16* d_attn_conv  = nullptr; /* [max_M, H] */
 
     __nv_bfloat16* d_mlp_normed = nullptr; /* [max_M, H] */
+    float*         d_r_scores   = nullptr; /* [max_M, 128] */
+    float*         d_r_biased   = nullptr; /* [max_M, 128] */
     int32_t*       d_top_idx    = nullptr; /* [max_M, 8] */
     float*         d_top_w      = nullptr; /* [max_M, 8] */
     __nv_bfloat16* d_moe_act    = nullptr; /* [max_M, 8, 1152] */
@@ -312,6 +314,8 @@ struct Inkling2Engine {
     __nv_bfloat16* d_mlp_conv   = nullptr; /* [max_M, H] */
 
     float*         d_logits     = nullptr; /* [max_batch_logits, 200058] */
+    float*         d_argmax_v   = nullptr; /* [max_batch_logits, 64] */
+    int32_t*       d_argmax_i   = nullptr; /* [max_batch_logits, 64] */
     uint32_t       max_logits_M = 0u;
 
     /* Captured CUDA Graphs for decode (B=1 greedy and B=1 logits) */
@@ -422,40 +426,40 @@ struct Inkling2Engine {
         const uint32_t sconv_base = log_idx * SCONV_LAYER_FLOATS;
         const size_t n_h = (size_t)M * INK2_H;
 
-        /* 1. BlockAttentionResidual for attention input */
+        /* 1. BlockAttentionResidual (+ MessageGate if pass 1/2) + RMSNorm */
         if (L == 0u) {
-            /* Layer 0 has no attention_input */
             launch_rmsnorm_bf16_to_bf16(d_h_cur, lw.attn_norm, d_q_normed, M, stream);
+        } else if (!has_messages) {
+            if (lw.is_full) {
+                launch_block_attn_res_3q_rmsnorm(block_ptrs, num_blocks, d_h_cur, lw.attn_res_q,
+                                                 lw.q_input_norm, lw.k_input_norm, lw.v_input_norm,
+                                                 d_q_normed, d_k_normed, d_v_normed, M, stream);
+            } else {
+                launch_block_attn_res_rmsnorm(block_ptrs, num_blocks, nullptr, d_h_cur,
+                                              lw.attn_res_q, lw.attn_norm, d_q_normed, M, stream);
+            }
         } else {
             const uint32_t nq = lw.is_full ? 3u : 1u;
             launch_block_attn_res(block_ptrs, num_blocks, nullptr, d_h_cur,
                                   lw.attn_res_q, nq, d_attn_in, M, stream);
-            if (has_messages) {
-                const float* q_msg = d_msgs + 0u * n_h;
-                const float* k_msg = d_msgs + 1u * n_h;
-                const float* v_msg = d_msgs + 2u * n_h;
-                const float* q_h = d_attn_in + 0u * n_h;
-                const float* k_h = lw.is_full ? (d_attn_in + 1u * n_h) : q_h;
-                const float* v_h = lw.is_full ? (d_attn_in + 2u * n_h) : q_h;
+            const float* q_msg = d_msgs + 0u * n_h;
+            const float* k_msg = d_msgs + 1u * n_h;
+            const float* v_msg = d_msgs + 2u * n_h;
+            const float* q_h = d_attn_in + 0u * n_h;
+            const float* k_h = lw.is_full ? (d_attn_in + 1u * n_h) : q_h;
+            const float* v_h = lw.is_full ? (d_attn_in + 2u * n_h) : q_h;
 
-                if (!run_message_gate(lw.ctrl[0], q_h, q_msg, d_gate_out, M)) return false;
-                launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.q_input_norm : lw.attn_norm,
-                                           d_q_normed, M, stream);
+            if (!run_message_gate(lw.ctrl[0], q_h, q_msg, d_gate_out, M)) return false;
+            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.q_input_norm : lw.attn_norm,
+                                       d_q_normed, M, stream);
 
-                if (!run_message_gate(lw.ctrl[1], k_h, k_msg, d_gate_out, M)) return false;
-                launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.k_input_norm : lw.attn_norm,
-                                           d_k_normed, M, stream);
+            if (!run_message_gate(lw.ctrl[1], k_h, k_msg, d_gate_out, M)) return false;
+            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.k_input_norm : lw.attn_norm,
+                                       d_k_normed, M, stream);
 
-                if (!run_message_gate(lw.ctrl[2], v_h, v_msg, d_gate_out, M)) return false;
-                launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.v_input_norm : lw.attn_norm,
-                                           d_v_normed, M, stream);
-            } else if (lw.is_full) {
-                launch_rmsnorm_f32_to_bf16(d_attn_in + 0u * n_h, lw.q_input_norm, d_q_normed, M, stream);
-                launch_rmsnorm_f32_to_bf16(d_attn_in + 1u * n_h, lw.k_input_norm, d_k_normed, M, stream);
-                launch_rmsnorm_f32_to_bf16(d_attn_in + 2u * n_h, lw.v_input_norm, d_v_normed, M, stream);
-            } else {
-                launch_rmsnorm_f32_to_bf16(d_attn_in, lw.attn_norm, d_q_normed, M, stream);
-            }
+            if (!run_message_gate(lw.ctrl[2], v_h, v_msg, d_gate_out, M)) return false;
+            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.v_input_norm : lw.attn_norm,
+                                       d_v_normed, M, stream);
         }
 
         const __nv_bfloat16* k_in_ptr = (lw.is_full || has_messages) ? d_k_normed : d_q_normed;
@@ -597,18 +601,20 @@ struct Inkling2Engine {
         }
 
         /* 7. MLP BlockAttentionResidual (+ MessageGate if pass 1/2) + RMSNorm */
-        launch_block_attn_res(block_ptrs, num_blocks, d_res_f32, nullptr,
-                              lw.mlp_res_q, 1u, d_mlp_in, M, stream);
         if (has_messages) {
+            launch_block_attn_res(block_ptrs, num_blocks, d_res_f32, nullptr,
+                                  lw.mlp_res_q, 1u, d_mlp_in, M, stream);
             const float* mlp_msg = d_msgs + 3u * n_h;
             if (!run_message_gate(lw.ctrl[3], d_mlp_in, mlp_msg, d_gate_out, M)) return false;
             launch_rmsnorm_f32_to_bf16(d_gate_out, lw.mlp_norm, d_mlp_normed, M, stream);
         } else {
-            launch_rmsnorm_f32_to_bf16(d_mlp_in, lw.mlp_norm, d_mlp_normed, M, stream);
+            launch_block_attn_res_rmsnorm(block_ptrs, num_blocks, d_res_f32, nullptr,
+                                          lw.mlp_res_q, lw.mlp_norm, d_mlp_normed, M, stream);
         }
 
         /* 8. MoE Router + Native NVFP4 / MXFP8 Experts */
-        launch_moe_router(d_mlp_normed, lw.router_w, lw.router_bias, d_top_idx, d_top_w, M, stream);
+        launch_moe_router(d_mlp_normed, lw.router_w, lw.router_bias,
+                          d_r_scores, d_r_biased, d_top_idx, d_top_w, M, stream);
         if (!lw.is_mxfp8) {
             launch_moe_nvfp4(d_mlp_normed, d_top_idx, d_top_w,
                              lw.w13, lw.w13_scale, lw.w13_factor,
@@ -720,9 +726,9 @@ struct Inkling2Engine {
             }
         }
 
-        /* Final BlockAttentionResidual + final RMSNorm -> d_h_next */
-        launch_block_attn_res(block_ptrs, num_blocks, nullptr, d_h_cur, d_output_res_q, 1u, d_mlp_in, M, stream);
-        launch_rmsnorm_f32_to_bf16(d_mlp_in, d_final_norm, d_h_next, M, stream);
+        /* Final BlockAttentionResidual + final RMSNorm -> d_h_next (fused!) */
+        launch_block_attn_res_rmsnorm(block_ptrs, num_blocks, nullptr, d_h_cur,
+                                      d_output_res_q, d_final_norm, d_h_next, M, stream);
         if (dump_debug) debug_print_hidden(49, "final_norm", d_h_next, M);
         return true;
     }
@@ -1025,12 +1031,16 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
     eng->d_wo_out     = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
     eng->d_attn_conv  = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
     eng->d_mlp_normed = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
+    eng->d_r_scores   = (float*)eng->alloc_gpu((size_t)M * INK2_N_EXP * 4u);
+    eng->d_r_biased   = (float*)eng->alloc_gpu((size_t)M * INK2_N_EXP * 4u);
     eng->d_top_idx    = (int32_t*)eng->alloc_gpu((size_t)M * INK2_TOP_K * 4u);
     eng->d_top_w      = (float*)eng->alloc_gpu((size_t)M * INK2_TOP_K * 4u);
     eng->d_moe_act    = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_TOP_K * INK2_I * 2u);
     eng->d_moe_out    = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
     eng->d_mlp_conv   = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
     eng->d_logits     = (float*)eng->alloc_gpu((size_t)eng->max_logits_M * INK2_VOCAB_UNPADDED * 4u);
+    eng->d_argmax_v   = (float*)eng->alloc_gpu((size_t)eng->max_logits_M * 64u * 4u);
+    eng->d_argmax_i   = (int32_t*)eng->alloc_gpu((size_t)eng->max_logits_M * 64u * 4u);
 
     if (!eng->d_logits || !eng->d_rel_logits || !eng->d_moe_act) {
         inkling2_engine_free(eng.release());
@@ -1188,7 +1198,8 @@ bool inkling2_engine_prefill_chunk(Inkling2Engine* eng,
             if (!eng->gemm_bf16_f32(last_h, eng->d_unembed, eng->d_logits, 1u, INK2_VOCAB_UNPADDED, INK2_H)) return false;
             launch_logit_softcap(eng->d_logits, 1u, INK2_VOCAB_UNPADDED, eng->stream);
             if (!sampling || sampling->temperature <= 0.0f || sampling->top_k == 1u) {
-                launch_argmax_f32(eng->d_logits, eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED, eng->stream);
+                launch_argmax_f32(eng->d_logits, eng->d_argmax_v, eng->d_argmax_i,
+                                  eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED, eng->stream);
                 CUDA_CHECK(cudaMemcpyAsync(next_token_out, eng->d_tok_out, sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
                 CUDA_CHECK(cudaStreamSynchronize(eng->stream));
             } else {
@@ -1238,8 +1249,9 @@ bool inkling2_engine_decode_slots(Inkling2Engine* eng,
                 bool ok = eng->forward_trunk(1u, /*is_prefill=*/false, 0u, 0u, eng->d_slot_in, eng->d_pos_in, false) &&
                           eng->gemm_bf16_f32(eng->d_h_next, eng->d_unembed, eng->d_logits, 1u, INK2_VOCAB_UNPADDED, INK2_H);
                 if (ok) {
-                    launch_logit_softcap(eng->d_logits, 1u, INK2_VOCAB_UNPADDED, eng->stream);
-                    launch_argmax_f32(eng->d_logits, eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED, eng->stream);
+                    /* Softcap 30*tanh(x/30) is strictly monotonic, so greedy argmax skips it! */
+                    launch_argmax_f32(eng->d_logits, eng->d_argmax_v, eng->d_argmax_i,
+                                      eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED, eng->stream);
                 }
                 cudaError_t ce = cudaStreamEndCapture(eng->stream, &eng->c1_greedy_graph);
                 if (!ok || ce != cudaSuccess) return false;
@@ -1284,7 +1296,8 @@ bool inkling2_engine_decode_slots(Inkling2Engine* eng,
     launch_logit_softcap(eng->d_logits, B, INK2_VOCAB_UNPADDED, eng->stream);
 
     if (all_greedy) {
-        launch_argmax_f32(eng->d_logits, eng->d_tok_out, B, INK2_VOCAB_UNPADDED, eng->stream);
+        launch_argmax_f32(eng->d_logits, eng->d_argmax_v, eng->d_argmax_i,
+                          eng->d_tok_out, B, INK2_VOCAB_UNPADDED, eng->stream);
         CUDA_CHECK(cudaMemcpyAsync(next_tokens_out, eng->d_tok_out, B * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
         CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     } else {
@@ -1345,7 +1358,8 @@ bool inkling2_engine_eval_logits(Inkling2Engine* eng,
             const __nv_bfloat16* hp = eng->d_h_next + (size_t)(chunk - 1u) * INK2_H;
             if (!eng->gemm_bf16_f32(hp, eng->d_unembed, eng->d_logits, 1u, INK2_VOCAB_UNPADDED, INK2_H)) return false;
             launch_logit_softcap(eng->d_logits, 1u, INK2_VOCAB_UNPADDED, eng->stream);
-            launch_argmax_f32(eng->d_logits, eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED, eng->stream);
+            launch_argmax_f32(eng->d_logits, eng->d_argmax_v, eng->d_argmax_i,
+                              eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED, eng->stream);
             CUDA_CHECK(cudaMemcpyAsync(out_next_token, eng->d_tok_out, sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
             CUDA_CHECK(cudaStreamSynchronize(eng->stream));
         }

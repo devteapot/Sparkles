@@ -55,91 +55,113 @@ void launch_embed_norm(const int32_t* d_tokens,
 }
 
 /* ============================================================================
- * 2. BlockAttentionResidual & MessageAttentionResidual (FP32, normalized values)
- *    num_blocks <= 4 (total states S = num_blocks + 1 <= 5), num_q <= 4.
+ * 2. 1-Pass Register-Cached BlockAttentionResidual & Fused RMSNorm Variants
+ *    576 threads (18 warps) -> EXACTLY 4 elements/thread for H=2304!
+ *    Reads each of the S<=5 states ONCE into registers -> zero global re-reads!
  * ============================================================================ */
 struct BlockPtrList {
     const __nv_bfloat16* ptr[4];
 };
 
-__global__ void k_block_attn_res(BlockPtrList bptrs,
-                                 uint32_t num_blocks,
-                                 const float* __restrict__ partial_f32,
-                                 const __nv_bfloat16* __restrict__ partial_bf16,
-                                 const float* __restrict__ queries,
-                                 uint32_t num_q,
-                                 float* __restrict__ out,
-                                 uint32_t M) {
+__device__ __forceinline__ float block_sum_576(float v, float* smem18) {
+    v = warp_sum(v);
+    if ((threadIdx.x & 31u) == 0u) smem18[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float tot = 0.0f;
+    if (threadIdx.x < 18u) tot = smem18[threadIdx.x];
+    if (threadIdx.x < 32u) {
+        tot = warp_sum(tot);
+        if (threadIdx.x == 0u) smem18[0] = tot;
+    }
+    __syncthreads();
+    const float res = smem18[0];
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ float4 load_bf16x4_f32(const __nv_bfloat16* p) {
+    const uint2 u = *(const uint2*)p;
+    return make_float4(bf16x2_lo_f32(u.x), bf16x2_hi_f32(u.x),
+                       bf16x2_lo_f32(u.y), bf16x2_hi_f32(u.y));
+}
+
+__device__ __forceinline__ float dot4(const float4& a, const float4& b) {
+    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+}
+
+__global__ void __launch_bounds__(576) k_block_attn_res(BlockPtrList bptrs,
+                                                        uint32_t num_blocks,
+                                                        const float* __restrict__ partial_f32,
+                                                        const __nv_bfloat16* __restrict__ partial_bf16,
+                                                        const float* __restrict__ queries,
+                                                        uint32_t num_q,
+                                                        float* __restrict__ out,
+                                                        uint32_t M) {
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t off4 = tid * 4u;
     const uint32_t S = num_blocks + 1u;
 
-    __shared__ float smem[8];
+    __shared__ float smem[18];
     __shared__ float inv_rms[5];
     __shared__ float weights[4][5];
 
-    /* Step 1: Compute inv_rms for each of the S states */
-    for (uint32_t s = 0u; s < S; ++s) {
-        float sq = 0.0f;
-        if (s < num_blocks) {
-            const __nv_bfloat16* base = (s == 0u) ? bptrs.ptr[0] : (s == 1u) ? bptrs.ptr[1] :
-                                        (s == 2u) ? bptrs.ptr[2] : bptrs.ptr[3];
-            const __nv_bfloat16* p = base + (size_t)m * INK2_H;
-            for (uint32_t i = threadIdx.x; i < INK2_H; i += blockDim.x) {
-                float v = bf16_to_f32(p[i]);
-                sq += v * v;
-            }
-        } else if (partial_f32 != nullptr) {
-            const float* p = partial_f32 + (size_t)m * INK2_H;
-            for (uint32_t i = threadIdx.x; i < INK2_H; i += blockDim.x) {
-                float v = p[i];
-                sq += v * v;
-            }
-        } else {
-            const __nv_bfloat16* p = partial_bf16 + (size_t)m * INK2_H;
-            for (uint32_t i = threadIdx.x; i < INK2_H; i += blockDim.x) {
-                float v = bf16_to_f32(p[i]);
-                sq += v * v;
-            }
-        }
-        float sum_sq = block_sum(sq, smem);
-        if (threadIdx.x == 0u) {
-            inv_rms[s] = rsqrtf(sum_sq * (1.0f / (float)INK2_H) + INK2_RMS_EPS);
-        }
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 v0 = (num_blocks > 0u) ? load_bf16x4_f32(bptrs.ptr[0] + (size_t)m * INK2_H + off4) : z4;
+    float4 v1 = (num_blocks > 1u) ? load_bf16x4_f32(bptrs.ptr[1] + (size_t)m * INK2_H + off4) : z4;
+    float4 v2 = (num_blocks > 2u) ? load_bf16x4_f32(bptrs.ptr[2] + (size_t)m * INK2_H + off4) : z4;
+    float4 v3 = (num_blocks > 3u) ? load_bf16x4_f32(bptrs.ptr[3] + (size_t)m * INK2_H + off4) : z4;
+    float4 vp = (partial_f32 != nullptr)
+                    ? *(const float4*)(partial_f32 + (size_t)m * INK2_H + off4)
+                    : load_bf16x4_f32(partial_bf16 + (size_t)m * INK2_H + off4);
+
+    if (num_blocks > 0u) {
+        float ss = block_sum_576(dot4(v0, v0), smem);
+        if (tid == 0u) inv_rms[0] = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS);
+    }
+    if (num_blocks > 1u) {
+        float ss = block_sum_576(dot4(v1, v1), smem);
+        if (tid == 0u) inv_rms[1] = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS);
+    }
+    if (num_blocks > 2u) {
+        float ss = block_sum_576(dot4(v2, v2), smem);
+        if (tid == 0u) inv_rms[2] = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS);
+    }
+    if (num_blocks > 3u) {
+        float ss = block_sum_576(dot4(v3, v3), smem);
+        if (tid == 0u) inv_rms[3] = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS);
+    }
+    {
+        float ss = block_sum_576(dot4(vp, vp), smem);
+        if (tid == 0u) inv_rms[num_blocks] = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS);
     }
     __syncthreads();
 
-    /* Step 2: For each query, compute dot products and softmax weights */
     for (uint32_t q = 0u; q < num_q; ++q) {
-        const float* qvec = queries + (size_t)q * INK2_H;
-        for (uint32_t s = 0u; s < S; ++s) {
-            float dot = 0.0f;
-            const float ir = inv_rms[s];
-            if (s < num_blocks) {
-                const __nv_bfloat16* base = (s == 0u) ? bptrs.ptr[0] : (s == 1u) ? bptrs.ptr[1] :
-                                            (s == 2u) ? bptrs.ptr[2] : bptrs.ptr[3];
-                const __nv_bfloat16* p = base + (size_t)m * INK2_H;
-                for (uint32_t i = threadIdx.x; i < INK2_H; i += blockDim.x) {
-                    dot = fmaf(qvec[i], bf16_to_f32(p[i]) * ir, dot);
-                }
-            } else if (partial_f32 != nullptr) {
-                const float* p = partial_f32 + (size_t)m * INK2_H;
-                for (uint32_t i = threadIdx.x; i < INK2_H; i += blockDim.x) {
-                    dot = fmaf(qvec[i], p[i] * ir, dot);
-                }
-            } else {
-                const __nv_bfloat16* p = partial_bf16 + (size_t)m * INK2_H;
-                for (uint32_t i = threadIdx.x; i < INK2_H; i += blockDim.x) {
-                    dot = fmaf(qvec[i], bf16_to_f32(p[i]) * ir, dot);
-                }
-            }
-            float tot = block_sum(dot, smem);
-            if (threadIdx.x == 0u) {
-                weights[q][s] = tot * INK2_INV_SQRT_H;
-            }
+        const float4 qv = *(const float4*)(queries + (size_t)q * INK2_H + off4);
+        if (num_blocks > 0u) {
+            float d = block_sum_576(dot4(qv, v0), smem);
+            if (tid == 0u) weights[q][0] = d * inv_rms[0] * INK2_INV_SQRT_H;
+        }
+        if (num_blocks > 1u) {
+            float d = block_sum_576(dot4(qv, v1), smem);
+            if (tid == 0u) weights[q][1] = d * inv_rms[1] * INK2_INV_SQRT_H;
+        }
+        if (num_blocks > 2u) {
+            float d = block_sum_576(dot4(qv, v2), smem);
+            if (tid == 0u) weights[q][2] = d * inv_rms[2] * INK2_INV_SQRT_H;
+        }
+        if (num_blocks > 3u) {
+            float d = block_sum_576(dot4(qv, v3), smem);
+            if (tid == 0u) weights[q][3] = d * inv_rms[3] * INK2_INV_SQRT_H;
+        }
+        {
+            float d = block_sum_576(dot4(qv, vp), smem);
+            if (tid == 0u) weights[q][num_blocks] = d * inv_rms[num_blocks] * INK2_INV_SQRT_H;
         }
         __syncthreads();
-        if (threadIdx.x == 0u) {
+        if (tid == 0u) {
             float mx = weights[q][0];
             for (uint32_t s = 1u; s < S; ++s) mx = fmaxf(mx, weights[q][s]);
             float denom = 0.0f;
@@ -149,32 +171,17 @@ __global__ void k_block_attn_res(BlockPtrList bptrs,
                 denom += e;
             }
             const float inv_d = 1.0f / denom;
-            for (uint32_t s = 0u; s < S; ++s) {
-                /* Fold inv_rms[s] directly into weights[q][s] since values are RMS-normalized! */
-                weights[q][s] = weights[q][s] * inv_d * inv_rms[s];
-            }
+            for (uint32_t s = 0u; s < S; ++s) weights[q][s] *= inv_d * inv_rms[s];
         }
         __syncthreads();
-    }
 
-    /* Step 3: Weighted sum of normalized states -> out[q, m, i] */
-    for (uint32_t i = threadIdx.x; i < INK2_H; i += blockDim.x) {
-        float sv0 = (num_blocks > 0u) ? bf16_to_f32(bptrs.ptr[0][(size_t)m * INK2_H + i]) : 0.0f;
-        float sv1 = (num_blocks > 1u) ? bf16_to_f32(bptrs.ptr[1][(size_t)m * INK2_H + i]) : 0.0f;
-        float sv2 = (num_blocks > 2u) ? bf16_to_f32(bptrs.ptr[2][(size_t)m * INK2_H + i]) : 0.0f;
-        float sv3 = (num_blocks > 3u) ? bf16_to_f32(bptrs.ptr[3][(size_t)m * INK2_H + i]) : 0.0f;
-        float sp  = (partial_f32 != nullptr)
-                        ? partial_f32[(size_t)m * INK2_H + i]
-                        : bf16_to_f32(partial_bf16[(size_t)m * INK2_H + i]);
-
-        for (uint32_t q = 0u; q < num_q; ++q) {
-            float acc = weights[q][num_blocks] * sp;
-            if (num_blocks > 0u) acc = fmaf(weights[q][0], sv0, acc);
-            if (num_blocks > 1u) acc = fmaf(weights[q][1], sv1, acc);
-            if (num_blocks > 2u) acc = fmaf(weights[q][2], sv2, acc);
-            if (num_blocks > 3u) acc = fmaf(weights[q][3], sv3, acc);
-            out[((size_t)q * M + m) * INK2_H + i] = acc;
-        }
+        const float wp = weights[q][num_blocks];
+        float4 acc = make_float4(wp * vp.x, wp * vp.y, wp * vp.z, wp * vp.w);
+        if (num_blocks > 0u) { const float w = weights[q][0]; acc = make_float4(fmaf(w, v0.x, acc.x), fmaf(w, v0.y, acc.y), fmaf(w, v0.z, acc.z), fmaf(w, v0.w, acc.w)); }
+        if (num_blocks > 1u) { const float w = weights[q][1]; acc = make_float4(fmaf(w, v1.x, acc.x), fmaf(w, v1.y, acc.y), fmaf(w, v1.z, acc.z), fmaf(w, v1.w, acc.w)); }
+        if (num_blocks > 2u) { const float w = weights[q][2]; acc = make_float4(fmaf(w, v2.x, acc.x), fmaf(w, v2.y, acc.y), fmaf(w, v2.z, acc.z), fmaf(w, v2.w, acc.w)); }
+        if (num_blocks > 3u) { const float w = weights[q][3]; acc = make_float4(fmaf(w, v3.x, acc.x), fmaf(w, v3.y, acc.y), fmaf(w, v3.z, acc.z), fmaf(w, v3.w, acc.w)); }
+        *(float4*)(out + ((size_t)q * M + m) * INK2_H + off4) = acc;
     }
 }
 
@@ -190,8 +197,191 @@ void launch_block_attn_res(const __nv_bfloat16* const* h_block_ptrs,
     if (M == 0u || num_q == 0u) return;
     BlockPtrList list{};
     for (uint32_t i = 0u; i < num_blocks && i < 4u; ++i) list.ptr[i] = h_block_ptrs[i];
-    k_block_attn_res<<<M, 256, 0, stream>>>(
+    k_block_attn_res<<<M, 576, 0, stream>>>(
         list, num_blocks, d_partial_f32, d_partial_bf16, d_queries, num_q, d_out, M);
+}
+
+/* Fused 1-query BlockAttentionResidual + RMSNorm -> BF16 */
+__global__ void __launch_bounds__(576) k_block_attn_res_rmsnorm(BlockPtrList bptrs,
+                                                                uint32_t num_blocks,
+                                                                const float* __restrict__ partial_f32,
+                                                                const __nv_bfloat16* __restrict__ partial_bf16,
+                                                                const float* __restrict__ query,
+                                                                const __nv_bfloat16* __restrict__ norm_w,
+                                                                __nv_bfloat16* __restrict__ out,
+                                                                uint32_t M) {
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t off4 = tid * 4u;
+    const uint32_t S = num_blocks + 1u;
+
+    __shared__ float smem[18];
+    __shared__ float inv_rms[5];
+    __shared__ float weights[5];
+
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 v0 = (num_blocks > 0u) ? load_bf16x4_f32(bptrs.ptr[0] + (size_t)m * INK2_H + off4) : z4;
+    float4 v1 = (num_blocks > 1u) ? load_bf16x4_f32(bptrs.ptr[1] + (size_t)m * INK2_H + off4) : z4;
+    float4 v2 = (num_blocks > 2u) ? load_bf16x4_f32(bptrs.ptr[2] + (size_t)m * INK2_H + off4) : z4;
+    float4 v3 = (num_blocks > 3u) ? load_bf16x4_f32(bptrs.ptr[3] + (size_t)m * INK2_H + off4) : z4;
+    float4 vp = (partial_f32 != nullptr)
+                    ? *(const float4*)(partial_f32 + (size_t)m * INK2_H + off4)
+                    : load_bf16x4_f32(partial_bf16 + (size_t)m * INK2_H + off4);
+    const float4 qv = *(const float4*)(query + off4);
+
+    if (num_blocks > 0u) {
+        float ss = block_sum_576(dot4(v0, v0), smem);
+        float dp = block_sum_576(dot4(qv, v0), smem);
+        if (tid == 0u) { float ir = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS); inv_rms[0] = ir; weights[0] = dp * ir * INK2_INV_SQRT_H; }
+    }
+    if (num_blocks > 1u) {
+        float ss = block_sum_576(dot4(v1, v1), smem);
+        float dp = block_sum_576(dot4(qv, v1), smem);
+        if (tid == 0u) { float ir = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS); inv_rms[1] = ir; weights[1] = dp * ir * INK2_INV_SQRT_H; }
+    }
+    if (num_blocks > 2u) {
+        float ss = block_sum_576(dot4(v2, v2), smem);
+        float dp = block_sum_576(dot4(qv, v2), smem);
+        if (tid == 0u) { float ir = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS); inv_rms[2] = ir; weights[2] = dp * ir * INK2_INV_SQRT_H; }
+    }
+    if (num_blocks > 3u) {
+        float ss = block_sum_576(dot4(v3, v3), smem);
+        float dp = block_sum_576(dot4(qv, v3), smem);
+        if (tid == 0u) { float ir = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS); inv_rms[3] = ir; weights[3] = dp * ir * INK2_INV_SQRT_H; }
+    }
+    {
+        float ss = block_sum_576(dot4(vp, vp), smem);
+        float dp = block_sum_576(dot4(qv, vp), smem);
+        if (tid == 0u) { float ir = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS); inv_rms[num_blocks] = ir; weights[num_blocks] = dp * ir * INK2_INV_SQRT_H; }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float mx = weights[0];
+        for (uint32_t s = 1u; s < S; ++s) mx = fmaxf(mx, weights[s]);
+        float denom = 0.0f;
+        for (uint32_t s = 0u; s < S; ++s) { float e = expf(weights[s] - mx); weights[s] = e; denom += e; }
+        const float inv_d = 1.0f / denom;
+        for (uint32_t s = 0u; s < S; ++s) weights[s] *= inv_d * inv_rms[s];
+    }
+    __syncthreads();
+
+    const float wp = weights[num_blocks];
+    float4 acc = make_float4(wp * vp.x, wp * vp.y, wp * vp.z, wp * vp.w);
+    if (num_blocks > 0u) { const float w = weights[0]; acc = make_float4(fmaf(w, v0.x, acc.x), fmaf(w, v0.y, acc.y), fmaf(w, v0.z, acc.z), fmaf(w, v0.w, acc.w)); }
+    if (num_blocks > 1u) { const float w = weights[1]; acc = make_float4(fmaf(w, v1.x, acc.x), fmaf(w, v1.y, acc.y), fmaf(w, v1.z, acc.z), fmaf(w, v1.w, acc.w)); }
+    if (num_blocks > 2u) { const float w = weights[2]; acc = make_float4(fmaf(w, v2.x, acc.x), fmaf(w, v2.y, acc.y), fmaf(w, v2.z, acc.z), fmaf(w, v2.w, acc.w)); }
+    if (num_blocks > 3u) { const float w = weights[3]; acc = make_float4(fmaf(w, v3.x, acc.x), fmaf(w, v3.y, acc.y), fmaf(w, v3.z, acc.z), fmaf(w, v3.w, acc.w)); }
+
+    const float ir_out = rsqrtf(block_sum_576(dot4(acc, acc), smem) * (1.0f / (float)INK2_H) + INK2_RMS_EPS);
+    const float4 nw = load_bf16x4_f32(norm_w + off4);
+    *(uint2*)(out + (size_t)m * INK2_H + off4) = pack_bf16x4(make_float4(
+        acc.x * ir_out * nw.x, acc.y * ir_out * nw.y, acc.z * ir_out * nw.z, acc.w * ir_out * nw.w));
+}
+
+void launch_block_attn_res_rmsnorm(const __nv_bfloat16* const* h_block_ptrs,
+                                   uint32_t num_blocks,
+                                   const float* d_partial_f32,
+                                   const __nv_bfloat16* d_partial_bf16,
+                                   const float* d_query,
+                                   const __nv_bfloat16* d_norm_w,
+                                   __nv_bfloat16* d_out,
+                                   uint32_t M,
+                                   cudaStream_t stream) {
+    if (M == 0u) return;
+    BlockPtrList list{};
+    for (uint32_t i = 0u; i < num_blocks && i < 4u; ++i) list.ptr[i] = h_block_ptrs[i];
+    k_block_attn_res_rmsnorm<<<M, 576, 0, stream>>>(
+        list, num_blocks, d_partial_f32, d_partial_bf16, d_query, d_norm_w, d_out, M);
+}
+
+/* Fused 3-query BlockAttentionResidual + 3x RMSNorm for full layers without messages */
+__global__ void __launch_bounds__(576) k_block_attn_res_3q_rmsnorm(BlockPtrList bptrs,
+                                                                   uint32_t num_blocks,
+                                                                   const __nv_bfloat16* __restrict__ partial_bf16,
+                                                                   const float* __restrict__ queries,
+                                                                   const __nv_bfloat16* __restrict__ qw,
+                                                                   const __nv_bfloat16* __restrict__ kw,
+                                                                   const __nv_bfloat16* __restrict__ vw,
+                                                                   __nv_bfloat16* __restrict__ q_out,
+                                                                   __nv_bfloat16* __restrict__ k_out,
+                                                                   __nv_bfloat16* __restrict__ v_out,
+                                                                   uint32_t M) {
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t off4 = tid * 4u;
+    const uint32_t S = num_blocks + 1u;
+
+    __shared__ float smem[18];
+    __shared__ float inv_rms[5];
+    __shared__ float weights[5];
+
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 v0 = (num_blocks > 0u) ? load_bf16x4_f32(bptrs.ptr[0] + (size_t)m * INK2_H + off4) : z4;
+    float4 v1 = (num_blocks > 1u) ? load_bf16x4_f32(bptrs.ptr[1] + (size_t)m * INK2_H + off4) : z4;
+    float4 v2 = (num_blocks > 2u) ? load_bf16x4_f32(bptrs.ptr[2] + (size_t)m * INK2_H + off4) : z4;
+    float4 v3 = (num_blocks > 3u) ? load_bf16x4_f32(bptrs.ptr[3] + (size_t)m * INK2_H + off4) : z4;
+    float4 vp = load_bf16x4_f32(partial_bf16 + (size_t)m * INK2_H + off4);
+
+    if (num_blocks > 0u) { float ss = block_sum_576(dot4(v0, v0), smem); if (tid == 0u) inv_rms[0] = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS); }
+    if (num_blocks > 1u) { float ss = block_sum_576(dot4(v1, v1), smem); if (tid == 0u) inv_rms[1] = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS); }
+    if (num_blocks > 2u) { float ss = block_sum_576(dot4(v2, v2), smem); if (tid == 0u) inv_rms[2] = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS); }
+    if (num_blocks > 3u) { float ss = block_sum_576(dot4(v3, v3), smem); if (tid == 0u) inv_rms[3] = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS); }
+    { float ss = block_sum_576(dot4(vp, vp), smem); if (tid == 0u) inv_rms[num_blocks] = rsqrtf(ss * (1.0f / (float)INK2_H) + INK2_RMS_EPS); }
+    __syncthreads();
+
+    for (uint32_t q = 0u; q < 3u; ++q) {
+        const float4 qv = *(const float4*)(queries + (size_t)q * INK2_H + off4);
+        if (num_blocks > 0u) { float d = block_sum_576(dot4(qv, v0), smem); if (tid == 0u) weights[0] = d * inv_rms[0] * INK2_INV_SQRT_H; }
+        if (num_blocks > 1u) { float d = block_sum_576(dot4(qv, v1), smem); if (tid == 0u) weights[1] = d * inv_rms[1] * INK2_INV_SQRT_H; }
+        if (num_blocks > 2u) { float d = block_sum_576(dot4(qv, v2), smem); if (tid == 0u) weights[2] = d * inv_rms[2] * INK2_INV_SQRT_H; }
+        if (num_blocks > 3u) { float d = block_sum_576(dot4(qv, v3), smem); if (tid == 0u) weights[3] = d * inv_rms[3] * INK2_INV_SQRT_H; }
+        { float d = block_sum_576(dot4(qv, vp), smem); if (tid == 0u) weights[num_blocks] = d * inv_rms[num_blocks] * INK2_INV_SQRT_H; }
+        __syncthreads();
+        if (tid == 0u) {
+            float mx = weights[0];
+            for (uint32_t s = 1u; s < S; ++s) mx = fmaxf(mx, weights[s]);
+            float denom = 0.0f;
+            for (uint32_t s = 0u; s < S; ++s) { float e = expf(weights[s] - mx); weights[s] = e; denom += e; }
+            const float inv_d = 1.0f / denom;
+            for (uint32_t s = 0u; s < S; ++s) weights[s] *= inv_d * inv_rms[s];
+        }
+        __syncthreads();
+
+        const float wp = weights[num_blocks];
+        float4 acc = make_float4(wp * vp.x, wp * vp.y, wp * vp.z, wp * vp.w);
+        if (num_blocks > 0u) { const float w = weights[0]; acc = make_float4(fmaf(w, v0.x, acc.x), fmaf(w, v0.y, acc.y), fmaf(w, v0.z, acc.z), fmaf(w, v0.w, acc.w)); }
+        if (num_blocks > 1u) { const float w = weights[1]; acc = make_float4(fmaf(w, v1.x, acc.x), fmaf(w, v1.y, acc.y), fmaf(w, v1.z, acc.z), fmaf(w, v1.w, acc.w)); }
+        if (num_blocks > 2u) { const float w = weights[2]; acc = make_float4(fmaf(w, v2.x, acc.x), fmaf(w, v2.y, acc.y), fmaf(w, v2.z, acc.z), fmaf(w, v2.w, acc.w)); }
+        if (num_blocks > 3u) { const float w = weights[3]; acc = make_float4(fmaf(w, v3.x, acc.x), fmaf(w, v3.y, acc.y), fmaf(w, v3.z, acc.z), fmaf(w, v3.w, acc.w)); }
+
+        const float ir_out = rsqrtf(block_sum_576(dot4(acc, acc), smem) * (1.0f / (float)INK2_H) + INK2_RMS_EPS);
+        const __nv_bfloat16* nw_ptr = (q == 0u) ? qw : (q == 1u) ? kw : vw;
+        __nv_bfloat16* dst_ptr = (q == 0u) ? q_out : (q == 1u) ? k_out : v_out;
+        const float4 nw = load_bf16x4_f32(nw_ptr + off4);
+        *(uint2*)(dst_ptr + (size_t)m * INK2_H + off4) = pack_bf16x4(make_float4(
+            acc.x * ir_out * nw.x, acc.y * ir_out * nw.y, acc.z * ir_out * nw.z, acc.w * ir_out * nw.w));
+    }
+}
+
+void launch_block_attn_res_3q_rmsnorm(const __nv_bfloat16* const* h_block_ptrs,
+                                      uint32_t num_blocks,
+                                      const __nv_bfloat16* d_partial_bf16,
+                                      const float* d_queries,
+                                      const __nv_bfloat16* d_qw,
+                                      const __nv_bfloat16* d_kw,
+                                      const __nv_bfloat16* d_vw,
+                                      __nv_bfloat16* d_q_out,
+                                      __nv_bfloat16* d_k_out,
+                                      __nv_bfloat16* d_v_out,
+                                      uint32_t M,
+                                      cudaStream_t stream) {
+    if (M == 0u) return;
+    BlockPtrList list{};
+    for (uint32_t i = 0u; i < num_blocks && i < 4u; ++i) list.ptr[i] = h_block_ptrs[i];
+    k_block_attn_res_3q_rmsnorm<<<M, 576, 0, stream>>>(
+        list, num_blocks, d_partial_bf16, d_queries, d_qw, d_kw, d_vw, d_q_out, d_k_out, d_v_out, M);
 }
 
 /* ============================================================================
@@ -1481,15 +1671,22 @@ void launch_logit_softcap(float* d_logits, uint32_t M, uint32_t V, cudaStream_t 
     k_logit_softcap<<<(total + 255u) / 256u, 256, 0, stream>>>(d_logits, total);
 }
 
-__global__ void k_argmax_f32(const float* __restrict__ logits, int32_t* __restrict__ out_tok,
-                             uint32_t M, uint32_t V) {
-    const uint32_t m = blockIdx.x;
+__global__ void __launch_bounds__(256) k_argmax_f32_stage1(const float* __restrict__ logits,
+                                                           float* __restrict__ tmp_vals,
+                                                           int32_t* __restrict__ tmp_idxs,
+                                                           uint32_t M, uint32_t V) {
+    const uint32_t m = blockIdx.y;
+    const uint32_t blk = blockIdx.x; /* 0..63 */
     if (m >= M) return;
     const float* row = logits + (size_t)m * V;
 
+    const uint32_t chunk = (V + 63u) / 64u;
+    const uint32_t start = blk * chunk;
+    const uint32_t end   = (start + chunk < V) ? (start + chunk) : V;
+
     float best_v = -FLT_MAX;
     int32_t best_i = 0;
-    for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
+    for (uint32_t i = start + threadIdx.x; i < end; i += blockDim.x) {
         float v = row[i];
         if (v > best_v) { best_v = v; best_i = (int32_t)i; }
     }
@@ -1501,32 +1698,54 @@ __global__ void k_argmax_f32(const float* __restrict__ logits, int32_t* __restri
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
         int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
     }
-    if ((threadIdx.x & 31u) == 0u) {
-        sv[threadIdx.x >> 5] = best_v;
-        si[threadIdx.x >> 5] = best_i;
-    }
+    if ((threadIdx.x & 31u) == 0u) { sv[threadIdx.x >> 5] = best_v; si[threadIdx.x >> 5] = best_i; }
     __syncthreads();
     if (threadIdx.x == 0u) {
         float bv = sv[0];
         int32_t bi = si[0];
         for (uint32_t w = 1u; w < 8u; ++w) {
-            if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) {
-                bv = sv[w];
-                bi = si[w];
-            }
+            if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
         }
-        out_tok[m] = bi;
+        tmp_vals[(size_t)m * 64u + blk] = bv;
+        tmp_idxs[(size_t)m * 64u + blk] = bi;
     }
 }
 
-void launch_argmax_f32(const float* d_logits, int32_t* d_out_tok, uint32_t M, uint32_t V, cudaStream_t stream) {
+__global__ void __launch_bounds__(64) k_argmax_f32_stage2(const float* __restrict__ tmp_vals,
+                                                          const int32_t* __restrict__ tmp_idxs,
+                                                          int32_t* __restrict__ out_tok,
+                                                          uint32_t M) {
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t tid = threadIdx.x;
+    float best_v = tmp_vals[(size_t)m * 64u + tid];
+    int32_t best_i = tmp_idxs[(size_t)m * 64u + tid];
+    __shared__ float sv[2];
+    __shared__ int32_t si[2];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if ((tid & 31u) == 0u) { sv[tid >> 5] = best_v; si[tid >> 5] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        out_tok[m] = (sv[1] > sv[0] || (sv[1] == sv[0] && si[1] < si[0])) ? si[1] : si[0];
+    }
+}
+
+void launch_argmax_f32(const float* d_logits,
+                       float* d_tmp_vals,
+                       int32_t* d_tmp_idxs,
+                       int32_t* d_out_tok,
+                       uint32_t M, uint32_t V, cudaStream_t stream) {
     if (M == 0u || V == 0u) return;
-    k_argmax_f32<<<M, 256, 0, stream>>>(d_logits, d_out_tok, M, V);
+    dim3 g1(64u, M);
+    k_argmax_f32_stage1<<<g1, 256, 0, stream>>>(d_logits, d_tmp_vals, d_tmp_idxs, M, V);
+    k_argmax_f32_stage2<<<M, 64, 0, stream>>>(d_tmp_vals, d_tmp_idxs, d_out_tok, M);
 }
 
 void launch_copy_kv_page(__nv_bfloat16* d_pool_k,

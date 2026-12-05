@@ -33,6 +33,31 @@ void launch_block_attn_res(const __nv_bfloat16* const* d_block_ptrs,
                            uint32_t M,
                            cudaStream_t stream);
 
+/* Fused single-query BlockAttentionResidual + RMSNorm -> BF16 (eliminates d_attn_in/d_mlp_in write+read) */
+void launch_block_attn_res_rmsnorm(const __nv_bfloat16* const* d_block_ptrs,
+                                   uint32_t num_blocks,
+                                   const float* d_partial_f32,
+                                   const __nv_bfloat16* d_partial_bf16,
+                                   const float* d_query,        /* [H] FP32 */
+                                   const __nv_bfloat16* d_norm_w, /* [H] BF16 */
+                                   __nv_bfloat16* d_out,        /* [M, H] BF16 */
+                                   uint32_t M,
+                                   cudaStream_t stream);
+
+/* Fused 3-query BlockAttentionResidual + 3x RMSNorm for full layers (no messages) */
+void launch_block_attn_res_3q_rmsnorm(const __nv_bfloat16* const* d_block_ptrs,
+                                      uint32_t num_blocks,
+                                      const __nv_bfloat16* d_partial_bf16,
+                                      const float* d_queries,        /* [3, H] FP32 */
+                                      const __nv_bfloat16* d_qw,
+                                      const __nv_bfloat16* d_kw,
+                                      const __nv_bfloat16* d_vw,
+                                      __nv_bfloat16* d_q_out,
+                                      __nv_bfloat16* d_k_out,
+                                      __nv_bfloat16* d_v_out,
+                                      uint32_t M,
+                                      cudaStream_t stream);
+
 /* 3. MessageGate:
  *    y = (1 - tanh(W_f @ z)) * h + tanh(W_g @ z) * m, where z = W_d @ cat(norm(h), norm(m)) */
 void launch_message_gate_prep(const float* d_h,
@@ -259,10 +284,12 @@ void launch_residual_add_f32_bf16_to_bf16(const float* d_res,
                                           uint32_t n_elems,
                                           cudaStream_t stream);
 
-/* 11. MoE Router + Native NVFP4 (L0..19) & MXFP8 (L20..23) Experts */
+/* 11. MoE Router (parallel multi-CTA) + Native NVFP4 (L0..19) & MXFP8 (L20..23) Experts */
 void launch_moe_router(const __nv_bfloat16* d_x,       /* [M, H] */
                        const __nv_bfloat16* d_w,       /* [128, H] */
                        const float* d_bias,            /* [128] */
+                       float* d_router_scores,         /* [M, 128] scratch */
+                       float* d_router_biased,         /* [M, 128] scratch */
                        int32_t* d_top_idx,             /* [M, 8] */
                        float* d_top_w,                 /* [M, 8] */
                        uint32_t M,
@@ -294,10 +321,14 @@ void launch_moe_mxfp8(const __nv_bfloat16* d_x,        /* [M, H] */
                       uint32_t M,
                       cudaStream_t stream);
 
-/* 12. Logit softcap (in-place FP32) + greedy argmax */
+/* 12. Logit softcap (in-place FP32) + parallel 64-CTA greedy argmax */
 void launch_logit_softcap(float* d_logits, uint32_t M, uint32_t V, cudaStream_t stream);
 
-void launch_argmax_f32(const float* d_logits, int32_t* d_out_tok, uint32_t M, uint32_t V, cudaStream_t stream);
+void launch_argmax_f32(const float* d_logits,
+                       float* d_tmp_vals,   /* [M * 64] scratch */
+                       int32_t* d_tmp_idxs, /* [M * 64] scratch */
+                       int32_t* d_out_tok,
+                       uint32_t M, uint32_t V, cudaStream_t stream);
 
 /* 13. Copy a full-attention paged KV page (all 8 full logical layers, 16 tokens) */
 void launch_copy_kv_page(__nv_bfloat16* d_pool_k,
