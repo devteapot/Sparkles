@@ -85,6 +85,19 @@ static inline RopeArgs make_rope_args(uint32_t nrot, float theta) {
     return r;
 }
 
+static constexpr uint32_t QSA_TOPK_MAX_CANDS = 3072u;
+
+struct QsaTopkScratch {
+    uint32_t hist[2048];
+    uint32_t cand_key[QSA_TOPK_MAX_CANDS];
+    int32_t  cand_idx[QSA_TOPK_MAX_CANDS];
+    int32_t  chosen[1024];
+    uint32_t gt_cnt;
+    uint32_t eq_cnt;
+    uint32_t done_ctas;
+    uint32_t pad;
+};
+
 struct MaxPair {
     float   val;
     int32_t idx;
@@ -224,6 +237,11 @@ void launch_moe_router_topk(
     int32_t* d_selected, float* d_weights, const float* d_router,
     uint32_t T, uint32_t NE, uint32_t NS, cudaStream_t stream);
 
+void launch_moe_router_bf16_topk_fused(
+    int32_t* d_selected, float* d_weights, float* d_router, uint32_t* d_done,
+    const __nv_bfloat16* router_w, const float* d_mixed,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, cudaStream_t stream);
+
 bool launch_moe_pack_and_gate_up_batch(
     float* d_mid, const float* d_mixed,
     int32_t* d_active_exp, uint32_t* d_active_off, uint32_t* d_active_flats, uint32_t* d_n_active,
@@ -252,7 +270,8 @@ bool launch_moe_down_reduce_hc_decode(
 
 void launch_moe_build_lists(
     int32_t* d_lists, int32_t* d_counts, const int32_t* d_selected,
-    uint32_t total_pairs, uint32_t NE, uint32_t T_cap, cudaStream_t stream);
+    uint32_t total_pairs, uint32_t NE, uint32_t T_cap, cudaStream_t stream,
+    uint32_t* d_exp_meta = nullptr);
 
 bool launch_moe_prefill_nvfp4_tc(
     uint8_t* d_x_q, uint8_t* d_x_sf, float* d_x_gsc,
@@ -264,7 +283,8 @@ bool launch_moe_prefill_nvfp4_tc(
     uint32_t T, uint32_t NE, uint32_t NS, uint32_t FF, uint32_t E, uint32_t Ep, uint32_t FFp,
     uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
     cudaStream_t stream, bool x_nvfp4_ready = false,
-    const float* d_router_w = nullptr, bool* out_part_reduced = nullptr);
+    const float* d_router_w = nullptr, bool* out_part_reduced = nullptr,
+    const uint32_t* d_exp_meta = nullptr);
 
 bool launch_moe_prefill_fp16_tc(
     __half* mid_f16, __half* part_f16, const __half* x_f16,
@@ -384,6 +404,13 @@ void launch_gdn_prep(
     uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t Dl,
     float* rec_k, float* rec_decay, cudaStream_t stream);
 
+void launch_gdn_conv_silu_prep_decode(
+    float* qkv, float* lin_hist, const float* conv1d_w,
+    float* ga, float* gb, const float* neg_exp_A_log, const float* dt_bias,
+    uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t Dl,
+    float* ch0, float* ch1, float* ch2, float* rec_k, float* rec_decay,
+    cudaStream_t stream);
+
 void launch_gdn_wy_tc(
     float* d_lin_o, float* lin_state, const float* qkv, const float* ga, const float* gb,
     float* d_gram, __half* d_W, __half* d_U0, __half* d_QK_dec, float* d_G,
@@ -469,7 +496,8 @@ void launch_qsa_idx_score_ctrl(
     bool idx_fp8, float* d_idx_scores, const float* d_iqn,
     const void* block_key, const float* block_key_scale, const DecodeControl* ctrl,
     uint32_t score_blocks, uint32_t n_block_cap, uint32_t T,
-    uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks, cudaStream_t stream);
+    uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks, cudaStream_t stream,
+    QsaTopkScratch* d_topk_scratch = nullptr);
 
 void launch_qsa_idx_relu_sum_fp8(
     bool out_bf16, float* d_idx_scores, const void* d_lt_raw,
@@ -494,7 +522,7 @@ void launch_qsa_idx_select_expand(
     int32_t* d_sel_tokens, uint32_t* d_n_sel, uint32_t* d_is_sparse,
     const float* d_idx_scores, uint32_t n_block_cap, uint32_t k_blocks, uint32_t ratio,
     uint32_t pos_base, const DecodeControl* ctrl, uint32_t sel_stride, uint32_t T,
-    cudaStream_t stream);
+    cudaStream_t stream, QsaTopkScratch* d_topk_scratch = nullptr);
 
 void launch_qsa_idx_select_blocks(
     int32_t* d_sel_blocks, uint32_t* d_is_sparse,
@@ -684,6 +712,11 @@ void launch_hc_up_scale_mix_fused(
 void launch_hc_mix_rows(
     float* d_mixed, const float* d_up, const float* d_xn,
     uint32_t E, uint32_t hc, uint32_t T, cudaStream_t stream);
+
+void launch_hc_up_mix_fp8(
+    float* d_mixed, const uint8_t* up_data, const float* up_scales,
+    const float* d_lo, const float* d_xn,
+    uint32_t T, uint32_t E, uint32_t rank, uint32_t hc, cudaStream_t stream);
 
 void launch_hc_combine(
     float* R, const float* blk, const float* inj,

@@ -6,6 +6,13 @@
 
 namespace qwen4 {
 
+/* Fixed-point scale for 100% bit-exact deterministic L2-resident int32 prefill MoE atomicAdd.
+ * Clamping each weighted expert contribution to [-16380, 16380] guarantees sum of <=8 experts
+ * (<= 131,040 * 16384 = 2.147e9 < INT32_MAX) can NEVER overflow int32, while 1/16384 = 6.1e-5
+ * exceeds FP16 precision and int32 addition is strictly associative/commutative! */
+static constexpr float MOE_ATOMIC_FIXED_SCALE     = 16384.0f;
+static constexpr float MOE_ATOMIC_FIXED_INV_SCALE = 1.0f / 16384.0f;
+
 /* Fused Prefill MoE FP16 Reduce + HC Combine + Next-Layer Attn-HC Grouped RMSNorm + FP8 Quant + Inject!
  * SH_MODE: 0=FP32 sh_out, 1=raw BF16 sh_out * sh_w_scales * sh_x_scales, 2=raw FP32 sh_out * sh_w_scales * sh_x_scales.
  * Eliminates a full 67 MB d_R read + 38 kernel launches per prefill chunk across layers 1..38!
@@ -44,12 +51,15 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     __shared__ float  s_inj[4][16];
 
     /* 1. All 512 threads cooperatively reduce MoE routed + shared outputs ONCE for token t.
-     * NS == 0 indicates part_f16 is already pre-reduced [T, 2048] FP32 via L2 atomicAdd! */
+     * NS == 0 indicates part_f16 is already pre-reduced [T, 2048] int32 fixed-point via L2 atomicAdd! */
     {
         float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
         if (NS == 0u) {
-            const float4 p4 = ((const float4*)part_f16)[(uint64_t)t * 512ull + tid];
-            m0 = p4.x; m1 = p4.y; m2 = p4.z; m3 = p4.w;
+            const int4 p4 = ((const int4*)part_f16)[(uint64_t)t * 512ull + tid];
+            m0 = (float)p4.x * MOE_ATOMIC_FIXED_INV_SCALE;
+            m1 = (float)p4.y * MOE_ATOMIC_FIXED_INV_SCALE;
+            m2 = (float)p4.z * MOE_ATOMIC_FIXED_INV_SCALE;
+            m3 = (float)p4.w * MOE_ATOMIC_FIXED_INV_SCALE;
         } else {
             for (uint32_t k = 0; k < NS; ++k) {
                 const float rw = router_w[(uint64_t)t * NS + k];
@@ -306,6 +316,160 @@ static __global__ void __launch_bounds__(32) moe_router_topk_warp_kernel(
         const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
         for (uint32_t s = 0; s < NS; ++s) {
             weights[(uint64_t)t * NS + s] = sel_w[s] * inv_w;
+        }
+    }
+}
+
+/* Fused BF16 Router GEMV + Last-CTA 1-Warp Softmax & Top-K (NE <= 256, NS <= 8, E % 16 == 0).
+ * - 4-warp cooperative row GEMV matching gemv_coop_row<BF16,4> (Grid = NE = 256 CTAs, Block = 128):
+ *   for K=2048, each thread issues ONLY 1x 256-bit ld_stream_256b_u8 load (zero loop latency!).
+ * - Single last CTA (via __threadfence + self-resetting atomicAdd) executes exact softmax + top-K on hot L2 logits!
+ * - Eliminates 40 kernel launches + 40 grid drains per decode step! ZERO spills, 100% CUDA Graph safe! */
+template <int ROWS>
+static __global__ void __launch_bounds__(128) moe_router_bf16_topk_fused_kernel(
+    int32_t* __restrict__ selected,
+    float* __restrict__ weights,
+    float* __restrict__ router_logits,
+    uint32_t* __restrict__ done_ctas,
+    const __nv_bfloat16* __restrict__ w_data,
+    const float* __restrict__ x,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t K,
+    uint32_t zero_opaque = 0u)
+{
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t r    = blockIdx.x;
+
+    __shared__ float s_red[ROWS][4];
+    if (r < NE) {
+        const __nv_bfloat16* row = w_data + (uint64_t)r * K;
+        float acc[ROWS];
+        #pragma unroll
+        for (int t = 0; t < ROWS; ++t) acc[t] = 0.0f;
+
+        if constexpr (ROWS == 1) {
+            const uint32_t k0 = tid * 16u;
+            uint4 w0_0 = make_uint4(0u, 0u, 0u, 0u), w1_0 = make_uint4(0u, 0u, 0u, 0u);
+            if (k0 < K) ld_stream_256b_u8(row + k0, w0_0, w1_0);
+            pdl_wait_fenced(zero_opaque);
+            if (k0 < K) {
+                acc[0] += bf16_oct_dot(w0_0, pdl_load_dep_f4(x + k0),      pdl_load_dep_f4(x + k0 + 4u));
+                acc[0] += bf16_oct_dot(w1_0, pdl_load_dep_f4(x + k0 + 8u), pdl_load_dep_f4(x + k0 + 12u));
+            }
+            for (uint32_t k = k0 + 128u * 16u; k < K; k += 128u * 16u) {
+                uint4 w0, w1;
+                ld_stream_256b_u8(row + k, w0, w1);
+                acc[0] += bf16_oct_dot(w0, pdl_load_dep_f4(x + k),      pdl_load_dep_f4(x + k + 4u));
+                acc[0] += bf16_oct_dot(w1, pdl_load_dep_f4(x + k + 8u), pdl_load_dep_f4(x + k + 12u));
+            }
+        } else {
+            for (uint32_t k = tid * 16u; k < K; k += 128u * 16u) {
+                uint4 w0, w1;
+                ld_stream_256b_u8(row + k, w0, w1);
+                #pragma unroll
+                for (int t = 0; t < ROWS; ++t) {
+                    if (t < (int)T) {
+                        const float* xt = x + (uint64_t)t * K + k;
+                        acc[t] += bf16_oct_dot(w0, *(const float4*)(xt + 0u), *(const float4*)(xt + 4u));
+                        acc[t] += bf16_oct_dot(w1, *(const float4*)(xt + 8u), *(const float4*)(xt + 12u));
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < ROWS; ++t) {
+            if (t < (int)T) {
+                const float v = warp_sum(acc[t]);
+                if (lane == 0u) s_red[t][warp] = v;
+            }
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            #pragma unroll
+            for (int t = 0; t < ROWS; ++t) {
+                if (t < (int)T) {
+                    router_logits[(uint64_t)t * NE + r] = s_red[t][0] + s_red[t][1] + s_red[t][2] + s_red[t][3];
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    __threadfence();
+    __shared__ uint32_t s_is_last;
+    if (tid == 0u) {
+        s_is_last = (atomicAdd(&done_ctas[0], 1u) == (gridDim.x - 1u)) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    if (tid == 0u) done_ctas[0] = 0u;
+
+    /* Each warp t = 0..T-1 runs exact register-only softmax + top-K (for T<=4, all T tokens run in parallel!) */
+    for (uint32_t t = warp; t < T; t += 4u) {
+        const float* row = router_logits + (uint64_t)t * NE;
+        float v[8];
+        float mx = -FLT_MAX;
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t e = lane + i * 32u;
+            const float val = (e < NE) ? row[e] : -FLT_MAX;
+            v[i] = val;
+            mx = fmaxf(mx, val);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+
+        float ps = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t e = lane + i * 32u;
+            const float ev = (e < NE) ? expf(v[i] - mx) : 0.0f;
+            v[i] = ev;
+            ps += ev;
+        }
+        const float inv_tot = 1.0f / warp_sum(ps);
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t e = lane + i * 32u;
+            v[i] = (e < NE) ? (v[i] * inv_tot) : -1.0f;
+        }
+
+        __shared__ float sel_w[4][8];
+        float wsum = 0.0f;
+        for (uint32_t s = 0; s < NS; ++s) {
+            float best = -1.0f;
+            uint32_t id = 0xffffffffu;
+            #pragma unroll
+            for (uint32_t i = 0; i < 8u; ++i) {
+                const uint32_t e = lane + i * 32u;
+                if (v[i] > best) { best = v[i]; id = e; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ob = __shfl_xor_sync(0xffffffffu, best, off);
+                const uint32_t oi = __shfl_xor_sync(0xffffffffu, id, off);
+                if (ob > best || (ob == best && oi < id)) { best = ob; id = oi; }
+            }
+            if ((id & 31u) == lane) {
+                const uint32_t wi = id >> 5;
+                #pragma unroll
+                for (uint32_t i = 0; i < 8u; ++i) {
+                    if (i == wi) v[i] = -1.0f;
+                }
+            }
+            if (lane == 0u) {
+                selected[(uint64_t)t * NS + s] = (int32_t)id;
+                sel_w[warp][s] = best;
+                wsum += best;
+            }
+        }
+        if (lane == 0u) {
+            const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+            for (uint32_t s = 0; s < NS; ++s) {
+                weights[(uint64_t)t * NS + s] = sel_w[warp][s] * inv_w;
+            }
         }
     }
 }
@@ -990,17 +1154,20 @@ __global__ void moe_down_reduce_hc_kernel(
     }
 }
 
-/* Prefill MoE helpers: expert routing lists + grouped expert kernels + reduce+HC */
+/* Prefill MoE helpers: expert routing lists + hot-first descending exp_meta bitonic sort + grouped kernels */
 static __global__ void moe_build_lists_kernel(
     int32_t* __restrict__ lists,
     int32_t* __restrict__ counts,
     const int32_t* __restrict__ selected,
-    uint32_t pairs, uint32_t NE, uint32_t cap)
+    uint32_t pairs, uint32_t NE, uint32_t cap,
+    uint32_t* __restrict__ exp_meta)
 {
     __shared__ uint32_t counters[512];
-    for (uint32_t e = threadIdx.x; e < NE; e += blockDim.x) counters[e] = 0u;
+    __shared__ uint32_t s_sort[256];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t e = tid; e < NE; e += blockDim.x) counters[e] = 0u;
     __syncthreads();
-    for (uint32_t p = threadIdx.x; p < pairs; p += blockDim.x) {
+    for (uint32_t p = tid; p < pairs; p += blockDim.x) {
         const uint32_t e = (uint32_t)selected[p];
         if (e < NE) {
             const uint32_t i = atomicAdd(&counters[e], 1u);
@@ -1008,8 +1175,41 @@ static __global__ void moe_build_lists_kernel(
         }
     }
     __syncthreads();
-    for (uint32_t e = threadIdx.x; e < NE; e += blockDim.x) {
+    for (uint32_t e = tid; e < NE; e += blockDim.x) {
         counts[e] = (int32_t)min(counters[e], cap);
+    }
+    if (exp_meta != nullptr) {
+        if (NE <= 256u) {
+            const uint32_t c = (tid < NE) ? min(counters[tid], cap) : 0u;
+            /* Pack (cnt << 9) | (255 - e): descending sort puts hottest experts first, ascending e on ties! */
+            s_sort[tid] = (tid < NE) ? ((c << 9) | (255u - tid)) : 0u;
+            __syncthreads();
+            for (uint32_t k = 2u; k <= 256u; k <<= 1) {
+                for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                    const uint32_t ixj = tid ^ j;
+                    if (ixj > tid) {
+                        const uint32_t a = s_sort[tid];
+                        const uint32_t b = s_sort[ixj];
+                        const bool desc = ((tid & k) == 0u);
+                        if (desc ? (a < b) : (a > b)) {
+                            s_sort[tid] = b;
+                            s_sort[ixj] = a;
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+            if (tid < NE) {
+                exp_meta[1u + tid] = 255u - (s_sort[tid] & 255u);
+                const uint32_t c_cur = s_sort[tid] >> 9;
+                const uint32_t c_nxt = (tid + 1u < NE) ? (s_sort[tid + 1u] >> 9) : 0u;
+                if (c_cur > 0u && c_nxt == 0u) exp_meta[0] = tid + 1u;
+                else if (tid == 0u && c_cur == 0u) exp_meta[0] = 0u;
+            }
+        } else {
+            if (tid == 0u) exp_meta[0] = NE;
+            for (uint32_t e = tid; e < NE; e += blockDim.x) exp_meta[1u + e] = e;
+        }
     }
 }
 
@@ -1539,12 +1739,17 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
     const float* __restrict__ x_gsc,
     const int32_t* __restrict__ lists,
     const int32_t* __restrict__ counts,
+    const uint32_t* __restrict__ exp_meta,
     const float* __restrict__ router_w,
     const uint8_t* __restrict__ w_data, const uint8_t* __restrict__ w_bs, const float* __restrict__ w_sc,
     uint32_t NS, uint32_t E, uint32_t FF, uint32_t FFp, uint32_t cap,
     uint64_t exp_data_stride, uint64_t exp_scale_stride)
 {
-    const uint32_t e = blockIdx.y;
+    uint32_t e = ATOMIC_REDUCE ? blockIdx.x : blockIdx.y;
+    if (exp_meta != nullptr) {
+        if (e >= exp_meta[0]) return;
+        e = exp_meta[1u + e];
+    }
     const uint32_t cnt = (uint32_t)counts[e];
     if (cnt == 0u) return;
 
@@ -1554,7 +1759,7 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
     const uint32_t gid  = lane >> 2;
     const uint32_t tid4 = lane & 3u;
 
-    const uint32_t row_base = blockIdx.x * 128u;
+    const uint32_t row_base = (ATOMIC_REDUCE ? blockIdx.y : blockIdx.x) * 128u;
     const uint32_t lr0 = warp * 16u + gid;
     const uint32_t lr1 = lr0 + 8u;
     const uint32_t r0 = row_base + lr0;
@@ -1576,7 +1781,8 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
             uint32_t q[128][20];  /* 10.24 KiB (16B aligned, 0-way MMA bank conflicts) */
             uint32_t sf[128][2];  /*  1.02 KiB */
         } x;
-        __half s_out[64][136];    /* 17.41 KiB (16B aligned!) */
+        __half  s_out[64][136];     /* 17.41 KiB (16B aligned!) */
+        int32_t s_out_i32[32][132]; /* 16.90 KiB (0-way bank conflict on write & read!) */
     } smem;
 
     const uint32_t x_row_bytes = FF >> 1;
@@ -1659,60 +1865,83 @@ static __global__ void __launch_bounds__(256, 2) moe_prefill_nvfp4_tc_down_kerne
         }
 
         const float w_gs = CONST_GSCALE ? (w_sc[e] * MOE_MID_NVFP4_GSCALE) : w_sc[e];
-        for (uint32_t hb = 0u; hb < batch; hb += 64u) {
-            const uint32_t h_cnt = min(64u, batch - hb);
-            const uint32_t ns0 = hb >> 3;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int ns = (int)ns0 + k;
-                const uint32_t la = (uint32_t)k * 8u + tid4 * 2u;
-                const uint32_t ta = hb + la;
-                if (la < h_cnt) {
-                    const float sca = (ATOMIC_REDUCE || !CONST_GSCALE) ? (w_gs * s_xsc[ta]) : w_gs;
-                    smem.s_out[la][lr0] = __float2half_rn(fminf(fmaxf(d0[ns] * sca, -65500.0f), 65500.0f));
-                    smem.s_out[la][lr1] = __float2half_rn(fminf(fmaxf(d2[ns] * sca, -65500.0f), 65500.0f));
+        if constexpr (ATOMIC_REDUCE) {
+            /* 100% deterministic L2-resident int32 fixed-point atomicAdd directly from FP32 accumulators!
+             * Swapped grid (NE, (E+127)/128) keeps all 256 experts' atomics inside a 2.0 MB L2 slice! */
+            const bool ns_is_8 = (NS == 8u);
+            int32_t* out_i32 = (int32_t*)out_f16;
+            for (uint32_t hb = 0u; hb < batch; hb += 32u) {
+                const uint32_t h_cnt = min(32u, batch - hb);
+                const uint32_t ns0 = hb >> 3;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int ns = (int)ns0 + k;
+                    const uint32_t la = (uint32_t)k * 8u + tid4 * 2u;
+                    const uint32_t ta = hb + la;
+                    if (la < h_cnt) {
+                        const float sca = w_gs * s_xsc[ta];
+                        smem.s_out_i32[la][lr0] = __float2int_rn(fminf(fmaxf(d0[ns] * sca, -16380.0f), 16380.0f) * MOE_ATOMIC_FIXED_SCALE);
+                        smem.s_out_i32[la][lr1] = __float2int_rn(fminf(fmaxf(d2[ns] * sca, -16380.0f), 16380.0f) * MOE_ATOMIC_FIXED_SCALE);
+                    }
+                    if (la + 1u < h_cnt) {
+                        const float scb = w_gs * s_xsc[ta + 1u];
+                        smem.s_out_i32[la + 1u][lr0] = __float2int_rn(fminf(fmaxf(d1[ns] * scb, -16380.0f), 16380.0f) * MOE_ATOMIC_FIXED_SCALE);
+                        smem.s_out_i32[la + 1u][lr1] = __float2int_rn(fminf(fmaxf(d3[ns] * scb, -16380.0f), 16380.0f) * MOE_ATOMIC_FIXED_SCALE);
+                    }
                 }
-                if (la + 1u < h_cnt) {
-                    const float scb = (ATOMIC_REDUCE || !CONST_GSCALE) ? (w_gs * s_xsc[ta + 1u]) : w_gs;
-                    smem.s_out[la + 1u][lr0] = __float2half_rn(fminf(fmaxf(d1[ns] * scb, -65500.0f), 65500.0f));
-                    smem.s_out[la + 1u][lr1] = __float2half_rn(fminf(fmaxf(d3[ns] * scb, -65500.0f), 65500.0f));
-                }
-            }
-            __syncthreads();
-
-            if constexpr (ATOMIC_REDUCE) {
-                /* Coalesced L2-resident FP32 atomicAdd directly into out_f32[T, E] (8 MB @ T=1024, 1e-7 precision)! */
-                const bool ns_is_8 = (NS == 8u);
-                float* out_f32 = (float*)out_f16;
+                __syncthreads();
                 for (uint32_t base = 0u; base < h_cnt; base += 2u) {
                     const uint32_t l_loc = base + (tid >> 7);
                     const uint32_t c1    = tid & 127u;
                     if (l_loc < h_cnt && (row_base + c1) < E) {
                         const uint32_t pair = (uint32_t)s_pairs[hb + l_loc];
                         const uint32_t tok  = ns_is_8 ? (pair >> 3) : (pair / NS);
-                        atomicAdd(out_f32 + (uint64_t)tok * E + row_base + c1,
-                                  __half2float(smem.s_out[l_loc][c1]));
+                        atomicAdd(out_i32 + (uint64_t)tok * E + row_base + c1, smem.s_out_i32[l_loc][c1]);
                     }
                 }
-            } else if ((E & 7u) == 0u) {
-                for (uint32_t base = 0u; base < h_cnt; base += 16u) {
-                    const uint32_t l_loc = base + (tid >> 4);
-                    const uint32_t c8    = (tid & 15u) * 8u;
-                    if (l_loc < h_cnt && (row_base + c8) < E) {
-                        *(uint4*)(out_f16 + (uint64_t)(uint32_t)s_pairs[hb + l_loc] * E + row_base + c8)
-                            = *(const uint4*)&smem.s_out[l_loc][c8];
-                    }
-                }
-            } else {
-                for (uint32_t base = 0u; base < h_cnt; base += 2u) {
-                    const uint32_t l_loc = base + (tid >> 7);
-                    const uint32_t c1    = tid & 127u;
-                    if (l_loc < h_cnt && (row_base + c1) < E) {
-                        out_f16[(uint64_t)(uint32_t)s_pairs[hb + l_loc] * E + row_base + c1] = smem.s_out[l_loc][c1];
-                    }
-                }
+                __syncthreads();
             }
-            __syncthreads();
+        } else {
+            for (uint32_t hb = 0u; hb < batch; hb += 64u) {
+                const uint32_t h_cnt = min(64u, batch - hb);
+                const uint32_t ns0 = hb >> 3;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const int ns = (int)ns0 + k;
+                    const uint32_t la = (uint32_t)k * 8u + tid4 * 2u;
+                    const uint32_t ta = hb + la;
+                    if (la < h_cnt) {
+                        const float sca = (!CONST_GSCALE) ? (w_gs * s_xsc[ta]) : w_gs;
+                        smem.s_out[la][lr0] = __float2half_rn(fminf(fmaxf(d0[ns] * sca, -65500.0f), 65500.0f));
+                        smem.s_out[la][lr1] = __float2half_rn(fminf(fmaxf(d2[ns] * sca, -65500.0f), 65500.0f));
+                    }
+                    if (la + 1u < h_cnt) {
+                        const float scb = (!CONST_GSCALE) ? (w_gs * s_xsc[ta + 1u]) : w_gs;
+                        smem.s_out[la + 1u][lr0] = __float2half_rn(fminf(fmaxf(d1[ns] * scb, -65500.0f), 65500.0f));
+                        smem.s_out[la + 1u][lr1] = __float2half_rn(fminf(fmaxf(d3[ns] * scb, -65500.0f), 65500.0f));
+                    }
+                }
+                __syncthreads();
+                if ((E & 7u) == 0u) {
+                    for (uint32_t base = 0u; base < h_cnt; base += 16u) {
+                        const uint32_t l_loc = base + (tid >> 4);
+                        const uint32_t c8    = (tid & 15u) * 8u;
+                        if (l_loc < h_cnt && (row_base + c8) < E) {
+                            *(uint4*)(out_f16 + (uint64_t)(uint32_t)s_pairs[hb + l_loc] * E + row_base + c8)
+                                = *(const uint4*)&smem.s_out[l_loc][c8];
+                        }
+                    }
+                } else {
+                    for (uint32_t base = 0u; base < h_cnt; base += 2u) {
+                        const uint32_t l_loc = base + (tid >> 7);
+                        const uint32_t c1    = tid & 127u;
+                        if (l_loc < h_cnt && (row_base + c1) < E) {
+                            out_f16[(uint64_t)(uint32_t)s_pairs[hb + l_loc] * E + row_base + c1] = smem.s_out[l_loc][c1];
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
     }
 }
@@ -2025,8 +2254,11 @@ static __global__ void moe_reduce_hc_f16_kernel(
     if (d4 >= E4) return;
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     if (NS == 0u) {
-        const float4 p4 = ((const float4*)part_f16)[(uint64_t)t * E4 + d4];
-        v0 = p4.x; v1 = p4.y; v2 = p4.z; v3 = p4.w;
+        const int4 p4 = ((const int4*)part_f16)[(uint64_t)t * E4 + d4];
+        v0 = (float)p4.x * MOE_ATOMIC_FIXED_INV_SCALE;
+        v1 = (float)p4.y * MOE_ATOMIC_FIXED_INV_SCALE;
+        v2 = (float)p4.z * MOE_ATOMIC_FIXED_INV_SCALE;
+        v3 = (float)p4.w * MOE_ATOMIC_FIXED_INV_SCALE;
     } else {
         for (uint32_t s = 0; s < NS; ++s) {
             const float rw = router_w[(uint64_t)t * NS + s];
@@ -3863,6 +4095,27 @@ void launch_moe_router_topk(
     }
 }
 
+void launch_moe_router_bf16_topk_fused(
+    int32_t* d_selected, float* d_weights, float* d_router, uint32_t* d_done,
+    const __nv_bfloat16* router_w, const float* d_mixed,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, cudaStream_t stream)
+{
+    const uint32_t grid = NE;
+    if (T == 1u) {
+        pdl_launch(moe_router_bf16_topk_fused_kernel<1>, dim3(grid), dim3(128), 0, stream, true,
+                   d_selected, d_weights, d_router, d_done, router_w, d_mixed, 1u, NE, NS, E, 0u);
+    } else if (T <= 2u) {
+        moe_router_bf16_topk_fused_kernel<2><<<grid, 128, 0, stream>>>(
+            d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E);
+    } else if (T <= 4u) {
+        moe_router_bf16_topk_fused_kernel<4><<<grid, 128, 0, stream>>>(
+            d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E);
+    } else {
+        moe_router_bf16_topk_fused_kernel<8><<<grid, 128, 0, stream>>>(
+            d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E);
+    }
+}
+
 bool launch_moe_pack_and_gate_up_batch(
     float* d_mid, const float* d_mixed,
     int32_t* d_active_exp, uint32_t* d_active_off, uint32_t* d_active_flats, uint32_t* d_n_active,
@@ -4095,9 +4348,10 @@ bool launch_moe_down_reduce_hc_decode(
 
 void launch_moe_build_lists(
     int32_t* d_lists, int32_t* d_counts, const int32_t* d_selected,
-    uint32_t total_pairs, uint32_t NE, uint32_t T_cap, cudaStream_t stream)
+    uint32_t total_pairs, uint32_t NE, uint32_t T_cap, cudaStream_t stream,
+    uint32_t* d_exp_meta)
 {
-    moe_build_lists_kernel<<<1, 256, 0, stream>>>(d_lists, d_counts, d_selected, total_pairs, NE, T_cap);
+    moe_build_lists_kernel<<<1, 256, 0, stream>>>(d_lists, d_counts, d_selected, total_pairs, NE, T_cap, d_exp_meta);
 }
 
 bool launch_moe_prefill_nvfp4_tc(
@@ -4110,7 +4364,8 @@ bool launch_moe_prefill_nvfp4_tc(
     uint32_t T, uint32_t NE, uint32_t NS, uint32_t FF, uint32_t E, uint32_t Ep, uint32_t FFp,
     uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
     cudaStream_t stream, bool x_nvfp4_ready,
-    const float* d_router_w, bool* out_part_reduced)
+    const float* d_router_w, bool* out_part_reduced,
+    const uint32_t* d_exp_meta)
 {
     if (out_part_reduced) *out_part_reduced = false;
     if (!x_nvfp4_ready) {
@@ -4123,12 +4378,13 @@ bool launch_moe_prefill_nvfp4_tc(
     uint8_t* mid_sf   = mid_q + (uint64_t)T_cap * NS * (FF >> 1);
     float*   mid_gsc  = (float*)((uint8_t*)d_mid_raw + (uint64_t)T_cap * NS * FF * 3ull);
     __half*  part_f16 = (__half*)d_part_raw;
-    /* Deterministic non-atomic FP16->FP32 reduction avoids FP16 atomicAdd rounding drift across 40 layers. */
-    const bool use_atomic_reduce = false;
-    (void)d_router_w;
+    /* 100% deterministic L2-resident int32 fixed-point atomicAdd reduction (associative & commutative!).
+     * Eliminates 134 MB/layer FP16 d_part DRAM roundtrip; swapped grid (NE, (E+127)/128) keeps
+     * each 128-col atomic slice in a 2.0 MB L2 working set! */
+    const bool use_atomic_reduce = (d_router_w != nullptr) && (out_part_reduced != nullptr) && (NS > 0u) && (NS <= 8u);
 
     moe_prefill_nvfp4_tc_gate_up_kernel<false><<<dim3((FF + 63u) / 64u, NE), 256, 0, stream>>>(
-        mid_f16, nullptr, nullptr, d_x_q, d_x_sf, d_x_gsc, d_lists, d_counts, nullptr,
+        mid_f16, nullptr, nullptr, d_x_q, d_x_sf, d_x_gsc, d_lists, d_counts, d_exp_meta,
         gate_data, gate_bs, gate_sc, up_data, up_bs, up_sc,
         NS, FF, E, Ep, T_cap, g_eds, g_ess);
     if (cudaGetLastError() != cudaSuccess) return false;
@@ -4138,14 +4394,14 @@ bool launch_moe_prefill_nvfp4_tc(
     if (cudaGetLastError() != cudaSuccess) return false;
 
     if (use_atomic_reduce) {
-        if (cudaMemsetAsync(part_f16, 0, (uint64_t)T * E * sizeof(float), stream) != cudaSuccess) return false;
-        moe_prefill_nvfp4_tc_down_kernel<false, true><<<dim3((E + 127u) / 128u, NE), 256, 0, stream>>>(
-            part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, d_router_w,
+        if (cudaMemsetAsync(part_f16, 0, (uint64_t)T * E * sizeof(int32_t), stream) != cudaSuccess) return false;
+        moe_prefill_nvfp4_tc_down_kernel<false, true><<<dim3(NE, (E + 127u) / 128u), 256, 0, stream>>>(
+            part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, d_exp_meta, d_router_w,
             down_data, down_bs, down_sc, NS, E, FF, FFp, T_cap, d_eds, d_ess);
         *out_part_reduced = true;
     } else {
         moe_prefill_nvfp4_tc_down_kernel<false, false><<<dim3((E + 127u) / 128u, NE), 256, 0, stream>>>(
-            part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, nullptr,
+            part_f16, mid_q, mid_sf, mid_gsc, d_lists, d_counts, d_exp_meta, nullptr,
             down_data, down_bs, down_sc, NS, E, FF, FFp, T_cap, d_eds, d_ess);
     }
     return cudaGetLastError() == cudaSuccess;
