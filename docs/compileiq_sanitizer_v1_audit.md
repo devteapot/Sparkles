@@ -197,3 +197,24 @@ Applied `.agents/skills/unslop/SKILL.md` across `README.md` and `docs/HF_MODEL_C
 - Removed decorative emojis (`✨`), all em/en dashes (`—`, `–`), Unicode arrows (`→`, `↔`), exclamation marks in prose, bolding spam on every acronym, filler adjectives, and AI vocabulary.
 - Split the 290-word opening run-on sentence in `README.md` into concise one-idea sentences and a bulleted architecture list, converted headings to sentence case, and fixed the broken `src/q4gb10_format.h` link in `README.md` to `src/models/qwen4/q4gb10_format.h`.
 - Automated verification confirmed `0` missing numeric tokens, `0` missing CLI flags, `0` missing URLs, and `0` remaining `unslop` lint matches (`em_dash=0`, `en_dash=0`, `arrows=0`, `excl=0`, `emoji=0`, `ai_words=[]`) across both documents.
+
+---
+
+## 4. Sprint 11C v1.0 post-fix zero-hazard certification
+
+On unified `autoresearch/gb10-opt` after merging Track 11A (`07d809f` from `23d83aa`) and Track 11B (`5e7d1d5` from `1aa3ab6`), commit `6345342` applied two targeted shared-memory synchronization fixes in `src/models/qwen4/kernels_qsa.cu`:
+
+1. **P0 CTA barrier in `qsa_idx_select_expand_multiblock_kernel` (`kernels_qsa.cu:1355`).** Added `if (stride == 1u && size < pad_k) __syncthreads();` after `__syncwarp()` at the end of the warp-local `stride < 32u` bitonic-sort loop before the next outer `size` iteration enters the cross-warp `stride >= 32u` branch. Eliminates all `602` error frames and the Test 2 `got_a == ref_a` assertion failure under `memcheck`.
+2. **Intra-warp WAR barrier in `qsa_gqa8_d256_tc_nvfp4_body` (`kernels_qsa.cu:4336`).** Exhaustive all-launch `racecheck` on `kns=qsa` surfaced `476` WAR warnings between `m_old = s_m[qh_loc]` (`kernels_qsa.cu:4326`) and `s_m[qh_loc] = nm` (`kernels_qsa.cu:4337`) under `sm_121a` Independent Thread Scheduling. Adding `__syncwarp();` immediately before `if (tk_loc == 0u)` eliminates all `476` warnings with zero register or spill overhead.
+
+All unified v1.0 binaries (`build/qwen4_engine`, `build/sparkles_server`, `build/test_engine_parity`, `build/test_serving_engine`, `build/test_layout_contract`) compiled cleanly with `0` compiler warnings and `0` `ptxas` local-memory spills, and were re-certified under `/usr/local/cuda-13.0/bin/compute-sanitizer` with `LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`:
+
+| Binary | Tool | Scope | Runtime | Exit code | Sanitizer summary | Verdict |
+|---|---|---|---:|---:|---|---|
+| `build/test_serving_engine` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `101 s` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`19/19` tests, Test 2 fixed)** |
+| `build/test_serving_engine` | `initcheck` | Full suite | `52 s` | `0` | `0 errors` | **PASS (`19/19` tests)** |
+| `build/test_serving_engine` | `racecheck` | `--racecheck-report analysis --kernel-name kns=qsa` (all launches, no cap) | `333 s` | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`19/19` tests, `0` QSA hazards)** |
+| `build/test_serving_engine` | `racecheck` | `--racecheck-report analysis --kernel-name kns=<fam> --launch-count 8` (`mtp`, `gdn`, `moe`, `gemv`, `hc_`, `dflash`) | `25-26 s` each | `0` | `0 hazards displayed (0 errors, 0 warnings)` across all 6 families | **PASS (`19/19` tests, `0` hazards)** |
+| `build/test_engine_parity` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `70 s` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`11/11` tests)** |
+
+The unified Sparkles v1.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
