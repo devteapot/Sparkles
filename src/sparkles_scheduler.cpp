@@ -697,11 +697,11 @@ struct SparklesScheduler::Impl {
             }
         }
 
-        /* Speculative Slot-0 affinity for DFlash2: when no other request is active and no live
+        /* Speculative Slot-0 affinity: when no other request is active and no live
          * prefix hit matched above, prefer reusing an IDLE slot 0 (which will be cleanly archived
          * into the prefix cache before reset) over a FREE slot 1..max_batch-1 so solo requests
-         * consistently get NVFP4 DFlash2 + SWITCH! */
-        if (qwen4_engine_has_dflash2(eng) && slots[0].state == SlotState::IDLE) {
+         * consistently get NVFP4 DFlash2 + SWITCH / MTP-1 / SuffixIndex! */
+        if (qwen4_engine_has_speculation(eng) && slots[0].state == SlotState::IDLE) {
             bool any_active = false;
             for (uint32_t s = 0u; s < max_batch; ++s) {
                 if (slots[s].state == SlotState::PREFILLING || slots[s].state == SlotState::DECODING) {
@@ -890,14 +890,17 @@ struct SparklesScheduler::Impl {
         std::shared_ptr<CheckpointEntry> best_cp = find_best_checkpoint(sp, cp_hit);
 
         /* Under greedy speculative serving (DFlash2 / Batched MTP-1), restoring a tiny
-         * prefix checkpoint (< 64 tokens, e.g. the 13-token default chat header) saves
-         * < 4 ms of prefill while clearing speculative KV state and sacrificing 1.3-3x decode
-         * throughput. Skip tiny checkpoints when speculative decoding can run instead. */
+         * prefix checkpoint (< 64 tokens, e.g. the 13-token default chat header) that lacks
+         * preserved speculative KV state saves < 4 ms of prefill while sacrificing 1.3-3x decode
+         * throughput. Skip tiny non-speculative checkpoints when speculation can run instead. */
         const bool req_greedy = (ar->sampling.temperature <= 0.0f) || (ar->sampling.top_k == 1u);
-        const bool spec_active = req_greedy && (
-            ((sl.slot_id == 0u) && qwen4_engine_has_dflash2(eng)) ||
-            qwen4_engine_has_batch_mtp(eng));
-        if (spec_active && best_cp && cp_hit.cached_tokens < 64u) {
+        const bool need_df_spec = req_greedy && qwen4_engine_has_dflash2(eng);
+        const bool need_mtp_spec = req_greedy && qwen4_engine_has_mtp(eng) &&
+                                   (sl.slot_id == 0u || qwen4_engine_has_batch_mtp(eng));
+        const bool cp_has_spec = best_cp && best_cp->snap &&
+                                 ((need_df_spec && qwen4_engine_snapshot_has_dflash2(best_cp->snap)) ||
+                                  (!need_df_spec && need_mtp_spec && qwen4_engine_snapshot_has_mtp(best_cp->snap)));
+        if ((need_df_spec || need_mtp_spec) && best_cp && cp_hit.cached_tokens < 64u && !cp_has_spec) {
             best_cp.reset();
             cp_hit = ReuseProbeResult{};
         }
@@ -920,11 +923,13 @@ struct SparklesScheduler::Impl {
             }
             ar->prefill_offset = slot_hit.cached_tokens;
             /* Live slot state already resides at sl.pos == cached_tokens!
-             * Preserve sl.mtp_valid ONLY if MTP KV is still strictly synced at sl.pos - 1. */
+             * Preserve speculative state whenever MTP KV and/or DFlash2 tap ring stay strictly synced. */
             const bool mtp_synced = sl.mtp_valid && qwen4_engine_has_mtp(eng) && sl.pos > 0u &&
                                     (qwen4_engine_mtp_slot_pos(eng, sl.slot_id) == sl.pos - 1u);
+            const bool df_synced  = sl.df_valid && qwen4_engine_has_dflash2(eng) &&
+                                    qwen4_engine_df_slot_valid(eng, sl.slot_id);
             sl.mtp_valid = mtp_synced;
-            sl.df_valid  = false;
+            sl.df_valid  = df_synced;
             {
                 std::lock_guard<std::mutex> lk(stats_mu);
                 stats.slot_affinity_hits += 1u;
@@ -942,7 +947,7 @@ struct SparklesScheduler::Impl {
             clear_slot(sl);
 
             if (best_cp != nullptr && best_cp->snap != nullptr && cp_hit.cached_tokens > 0u) {
-                /* Restore Hybrid Checkpoint (shared KV pages + GDN/PLE snapshot) into sl! */
+                /* Restore Hybrid Checkpoint (shared KV pages + GDN/PLE + speculative snapshot) into sl! */
                 ar->cached_tokens = cp_hit.cached_tokens;
                 ar->visible_hit   = cp_hit.is_visible_hit;
                 if (cp_hit.is_byte_hit || cp_hit.is_visible_hit) {
@@ -972,7 +977,18 @@ struct SparklesScheduler::Impl {
                     ar->cached_tokens    = 0u;
                     ar->prefill_offset   = 0u;
                     ar->visible_hit      = false;
+                    sl.mtp_valid = qwen4_engine_has_mtp(eng) &&
+                                   (sl.slot_id == 0u || qwen4_engine_has_batch_mtp(eng));
+                    sl.df_valid  = qwen4_engine_has_dflash2(eng);
                 } else {
+                    sl.mtp_valid = qwen4_engine_has_mtp(eng) &&
+                                   qwen4_engine_snapshot_has_mtp(best_cp->snap) &&
+                                   (sl.slot_id == 0u || qwen4_engine_has_batch_mtp(eng)) &&
+                                   (sl.pos > 0u) &&
+                                   (qwen4_engine_mtp_slot_pos(eng, sl.slot_id) == sl.pos - 1u);
+                    sl.df_valid  = qwen4_engine_has_dflash2(eng) &&
+                                   qwen4_engine_snapshot_has_dflash2(best_cp->snap) &&
+                                   qwen4_engine_df_slot_valid(eng, sl.slot_id);
                     std::lock_guard<std::mutex> lk(stats_mu);
                     stats.prefix_cache_hits   += 1u;
                     if (ar->visible_hit) stats.visible_cache_hits += 1u;
@@ -987,7 +1003,7 @@ struct SparklesScheduler::Impl {
                 ar->visible_hit      = false;
                 sl.mtp_valid = qwen4_engine_has_mtp(eng) &&
                                (sl.slot_id == 0u || qwen4_engine_has_batch_mtp(eng));
-                sl.df_valid  = (sl.slot_id == 0u) && qwen4_engine_has_dflash2(eng);
+                sl.df_valid  = qwen4_engine_has_dflash2(eng);
                 if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
                     qwen4_engine_suffix_reset(eng);
                 }

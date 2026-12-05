@@ -407,6 +407,7 @@ bool     qwen4_engine_has_mtp(const Qwen4Engine* eng);
 bool     qwen4_engine_has_batch_mtp(const Qwen4Engine* eng);
 uint32_t qwen4_engine_batch_mtp_cap(const Qwen4Engine* eng);
 uint32_t qwen4_engine_mtp_slot_pos(const Qwen4Engine* eng, uint32_t sess);
+bool     qwen4_engine_df_slot_valid(const Qwen4Engine* eng, uint32_t sess);
 
 bool qwen4_engine_set_session_pages(Qwen4Engine* eng,
                                     uint32_t sess,
@@ -418,10 +419,13 @@ bool qwen4_engine_copy_kv_page(Qwen4Engine* eng,
                                int32_t src_page);
 
 /* GPU-resident snapshot of synchronized hybrid state:
- * 30 GDN recurrent states + 30 GDN conv hists + PLE conv hist/prev + <=3 pending QSA ik_cache frames. */
+ * 30 GDN recurrent states + 30 GDN conv hists + PLE conv hist/prev + <=3 pending QSA ik_cache frames
+ * + optional compact speculative state (1-layer MTP KV/tail_R and/or DFlash2 tap ring). */
 Qwen4HybridSnapshot* qwen4_engine_alloc_snapshot(Qwen4Engine* eng);
 void                 qwen4_engine_free_snapshot(Qwen4HybridSnapshot* snap);
 size_t               qwen4_engine_snapshot_bytes(const Qwen4Engine* eng);
+bool                 qwen4_engine_snapshot_has_mtp(const Qwen4HybridSnapshot* snap);
+bool                 qwen4_engine_snapshot_has_dflash2(const Qwen4HybridSnapshot* snap);
 bool                 qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnapshot* snap);
 bool                 qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
                                                    const Qwen4HybridSnapshot* snap, uint32_t restored_pos);

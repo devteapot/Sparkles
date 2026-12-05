@@ -415,6 +415,16 @@ struct Qwen4Engine {
     BatchDecodeControl*      d_batch_df_ctrls            = nullptr; /* [DFLASH2_MAX_BLOCK] */
     std::vector<SuffixIndex> batch_suffix_indices;
 
+    /* Serving per-slot DFlash2 tap ring & dynamic lane ownership (checkpoint-preserved + arbitrary slots!) */
+    __nv_bfloat16*           d_df_slot_taps              = nullptr; /* [df_slot_cap, df_tap_ring_slots, df_tap_cols] */
+    uint32_t                 df_slot_cap                 = 0u;
+    uint32_t                 df_tap_ring_slots           = 0u;
+    uint32_t                 df_tap_cols                 = 0u;
+    uint32_t                 df_slot_tap_pos[MAX_BATCH_SESSIONS] = {};
+    int32_t                  df_lane_owner[DFLASH2_MAX_BATCH]    = {-1, -1, -1, -1};
+    uint32_t                 df_lane_pos[DFLASH2_MAX_BATCH]      = {};
+    uint32_t                 spec_snap_df_allocs         = 0u;
+
     /* Tracked device allocations for clean teardown */
     std::vector<void*> owned_dev_ptrs;
     std::vector<void*> owned_host_ptrs;
@@ -5126,6 +5136,18 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
             eng->dflash2_tap_slot[lid] = (int32_t)s;
         }
         if (!dev_alloc(eng, &eng->d_dflash2_taps, (uint64_t)eng->T_cap * eng->dflash2_num_taps * E, true)) return false;
+        eng->df_slot_cap       = eng->max_batch;
+        eng->df_tap_ring_slots = std::min(dfc.ring_slots(eng->opts.max_ctx), 2048u);
+        eng->df_tap_cols       = eng->dflash2_num_taps * (uint32_t)E;
+        if (!dev_alloc(eng, &eng->d_df_slot_taps,
+                       (uint64_t)eng->df_slot_cap * eng->df_tap_ring_slots * eng->df_tap_cols, true)) {
+            return false;
+        }
+        for (uint32_t s = 0u; s < MAX_BATCH_SESSIONS; ++s) eng->df_slot_tap_pos[s] = 0u;
+        for (uint32_t l = 0u; l < DFLASH2_MAX_BATCH; ++l) {
+            eng->df_lane_owner[l] = -1;
+            eng->df_lane_pos[l]   = 0u;
+        }
         for (int ei = 0; ei < 2; ++ei) {
             CUDA_CHECK(cudaEventCreate(&eng->ev_df_draft_start[ei]));
             CUDA_CHECK(cudaEventCreate(&eng->ev_df_draft_end[ei]));
@@ -5160,8 +5182,17 @@ void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess) {
     }
     eng->session_pos[sess] = 0u;
     eng->mtp_session_pos[sess] = 0u;
+    eng->df_slot_tap_pos[sess] = 0u;
+    for (uint32_t l = 0u; l < DFLASH2_MAX_BATCH; ++l) {
+        if (eng->df_lane_owner[l] == (int32_t)sess) {
+            eng->df_lane_owner[l] = -1;
+            eng->df_lane_pos[l]   = 0u;
+        }
+    }
     if (eng->dflash2 && sess < eng->df_batch_cap) {
         dflash2_reset_session(eng->dflash2, sess, eng->stream);
+        eng->df_lane_owner[sess] = -1;
+        eng->df_lane_pos[sess]   = 0u;
     }
     if (sess < eng->batch_suffix_indices.size()) {
         eng->batch_suffix_indices[sess].reset();
@@ -9041,6 +9072,10 @@ uint32_t qwen4_engine_mtp_slot_pos(const Qwen4Engine* eng, uint32_t sess) {
     if (!eng || sess >= MAX_BATCH_SESSIONS) return 0u;
     return eng->mtp_session_pos[sess];
 }
+bool     qwen4_engine_df_slot_valid(const Qwen4Engine* eng, uint32_t sess) {
+    if (!eng || !eng->dflash2 || !eng->d_df_slot_taps || sess >= eng->df_slot_cap) return false;
+    return (eng->session_pos[sess] > 0u) && (eng->df_slot_tap_pos[sess] == eng->session_pos[sess]);
+}
 bool     qwen4_engine_has_speculation(const Qwen4Engine* eng) {
     return qwen4_engine_has_dflash2(eng) || qwen4_engine_has_suffix_spec(eng) || qwen4_engine_has_mtp(eng);
 }
@@ -9141,6 +9176,110 @@ bool qwen4_engine_copy_kv_page(Qwen4Engine* eng,
     return true;
 }
 
+static __global__ void __launch_bounds__(256) df_store_tap_ring_kernel(
+    __nv_bfloat16* __restrict__ ring_dst,
+    const __nv_bfloat16* __restrict__ src_taps,
+    uint32_t rows, uint32_t start_pos, uint32_t ring_slots, uint32_t tap_cols)
+{
+    const uint32_t r = blockIdx.y;
+    if (r >= rows) return;
+    const uint32_t dst_row = (start_pos + r) % ring_slots;
+    if ((tap_cols & 7u) == 0u) {
+        const uint32_t vec_cols = tap_cols >> 3;
+        const uint32_t vc = blockIdx.x * blockDim.x + threadIdx.x;
+        if (vc < vec_cols) {
+            ((uint4*)(ring_dst + (uint64_t)dst_row * tap_cols))[vc] =
+                ((const uint4*)(src_taps + (uint64_t)r * tap_cols))[vc];
+        }
+    } else {
+        const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+        if (c < tap_cols) {
+            ring_dst[(uint64_t)dst_row * tap_cols + c] = src_taps[(uint64_t)r * tap_cols + c];
+        }
+    }
+}
+
+static __global__ void __launch_bounds__(256) df_store_tap_ring_from_vst_kernel(
+    __nv_bfloat16* __restrict__ ring_dst,
+    const __nv_bfloat16* __restrict__ src_taps,
+    const DFlash2VerifyState* __restrict__ d_vst,
+    uint32_t ring_slots, uint32_t tap_cols)
+{
+    const uint32_t r = blockIdx.y;
+    const uint32_t n_commit = ((d_vst->kd == 0u) ? 0u : d_vst->n_acc) + 1u;
+    if (r >= n_commit) return;
+    const uint32_t dst_row = (d_vst->pos0 + r) % ring_slots;
+    if ((tap_cols & 7u) == 0u) {
+        const uint32_t vec_cols = tap_cols >> 3;
+        const uint32_t vc = blockIdx.x * blockDim.x + threadIdx.x;
+        if (vc < vec_cols) {
+            ((uint4*)(ring_dst + (uint64_t)dst_row * tap_cols))[vc] =
+                ((const uint4*)(src_taps + (uint64_t)r * tap_cols))[vc];
+        }
+    } else {
+        const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+        if (c < tap_cols) {
+            ring_dst[(uint64_t)dst_row * tap_cols + c] = src_taps[(uint64_t)r * tap_cols + c];
+        }
+    }
+}
+
+static bool df_record_slot_taps(
+    Qwen4Engine* eng, uint32_t sess, const __nv_bfloat16* d_taps, uint32_t rows, uint32_t start_pos)
+{
+    if (!eng || !eng->d_df_slot_taps || sess >= eng->df_slot_cap || rows == 0u ||
+        eng->df_tap_ring_slots == 0u || eng->df_tap_cols == 0u) {
+        return true;
+    }
+    uint32_t skip = 0u;
+    if (rows > eng->df_tap_ring_slots) skip = rows - eng->df_tap_ring_slots;
+    const uint32_t write_rows = rows - skip;
+    __nv_bfloat16* ring_dst =
+        eng->d_df_slot_taps + (uint64_t)sess * eng->df_tap_ring_slots * eng->df_tap_cols;
+    const __nv_bfloat16* src = d_taps + (uint64_t)skip * eng->df_tap_cols;
+    const uint32_t work_cols = ((eng->df_tap_cols & 7u) == 0u) ? (eng->df_tap_cols >> 3) : eng->df_tap_cols;
+    const dim3 grid((work_cols + 255u) / 256u, write_rows, 1u);
+    df_store_tap_ring_kernel<<<grid, 256, 0, eng->stream>>>(
+        ring_dst, src, write_rows, start_pos + skip, eng->df_tap_ring_slots, eng->df_tap_cols);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool df_sync_lane_from_slot_taps(Qwen4Engine* eng, uint32_t lane, uint32_t sess)
+{
+    if (!eng || !eng->dflash2 || !eng->d_df_slot_taps || lane >= eng->df_batch_cap || sess >= eng->df_slot_cap) {
+        return false;
+    }
+    const uint32_t pos = eng->session_pos[sess];
+    if (pos == 0u || eng->df_slot_tap_pos[sess] != pos) return false;
+    if (eng->df_lane_owner[lane] == (int32_t)sess && eng->df_lane_pos[lane] == pos) {
+        return true; /* Fast path: lane already holds exact KV ring for sess at pos! */
+    }
+    const uint32_t ring = eng->df_tap_ring_slots;
+    const uint32_t cols = eng->df_tap_cols;
+    const uint32_t start_pos = (pos > ring) ? (pos - ring) : 0u;
+    const uint32_t n_rows    = pos - start_pos;
+    const uint32_t r0        = start_pos % ring;
+    const uint32_t n1        = std::min(n_rows, ring - r0);
+    const __nv_bfloat16* ring_src = eng->d_df_slot_taps + (uint64_t)sess * ring * cols;
+
+    dflash2_reset_session(eng->dflash2, lane, eng->stream);
+    if (!dflash2_commit_taps_session(
+            eng->dflash2, lane, ring_src + (uint64_t)r0 * cols, n1, (int64_t)start_pos, eng->stream)) {
+        return false;
+    }
+    if (n1 < n_rows) {
+        if (!dflash2_commit_taps_session(
+                eng->dflash2, lane, ring_src, n_rows - n1, (int64_t)(start_pos + n1), eng->stream)) {
+            return false;
+        }
+    }
+    eng->df_lane_owner[lane] = (int32_t)sess;
+    eng->df_lane_pos[lane]   = pos;
+    if (lane == 0u) eng->df_slot0_draft_precomputed = false;
+    return true;
+}
+
 struct Qwen4HybridSnapshot {
     uint8_t* d_buf             = nullptr;
     size_t   total_bytes       = 0;
@@ -9149,13 +9288,31 @@ struct Qwen4HybridSnapshot {
     size_t   off_ple_hist      = 0;
     size_t   off_ple_prev      = 0;
     size_t   off_ik_tail       = 0;
+    /* Compact Speculative Checkpoint State (Exp 7-A1): 1-layer MTP KV + tail_R & DFlash2 tap ring */
+    size_t   off_mtp_k         = 0;
+    size_t   off_mtp_v         = 0;
+    size_t   off_mtp_ks        = 0;
+    size_t   off_mtp_vs        = 0;
+    size_t   off_mtp_bk        = 0;
+    size_t   off_mtp_bks       = 0;
+    size_t   off_mtp_ik_tail   = 0;
+    size_t   off_mtp_tail_R    = 0;
+    size_t   off_df_taps       = 0;
+    uint32_t mtp_kv_cap        = 0;
+    uint32_t df_tap_cap        = 0;
     uint32_t num_gdn_layers    = 0;
     uint32_t num_qsa_layers    = 0;
     uint32_t saved_pos         = 0;
     uint32_t saved_ik_rem      = 0;
+    bool     has_mtp_state     = false;
+    uint32_t saved_mtp_pos     = 0;
+    uint32_t saved_mtp_ik_rem  = 0;
+    bool     has_df_state      = false;
+    uint32_t saved_df_start    = 0;
+    uint32_t saved_df_count    = 0;
 };
 
-static size_t compute_snapshot_layout(const Qwen4Engine* eng, Qwen4HybridSnapshot* layout) {
+static size_t compute_snapshot_layout(const Qwen4Engine* eng, Qwen4HybridSnapshot* layout, bool allow_df_taps = true) {
     const Qwen4Config& c = eng->cfg;
     uint32_t n_gdn = 0u, n_qsa = 0u;
     for (uint32_t il = 0u; il < c.num_layers; ++il) {
@@ -9174,36 +9331,89 @@ static size_t compute_snapshot_layout(const Qwen4Engine* eng, Qwen4HybridSnapsho
     const size_t lin_hist_b  = (size_t)n_gdn * eng->lin_hist_stride  * sizeof(float);
     const size_t ple_hist_b  = (size_t)eng->ple_hist_stride * sizeof(float);
     const size_t ple_prev_b  = (size_t)eng->ple_prev_stride * sizeof(int32_t);
-    const size_t ik_tail_b   = (size_t)n_qsa * std::max(1u, c.indexer_compress_ratio) * c.indexer_head_dim * sizeof(float);
+    const uint32_t ratio     = std::max(1u, c.indexer_compress_ratio);
+    const size_t ik_tail_b   = (size_t)n_qsa * ratio * c.indexer_head_dim * sizeof(float);
 
     size_t o_ls = take(lin_state_b);
     size_t o_lh = take(lin_hist_b);
     size_t o_ph = take(ple_hist_b);
     size_t o_pp = take(ple_prev_b);
     size_t o_ik = take(ik_tail_b);
+
+    /* Optional bounded MTP-1 snapshot state (<= ~8.8 MB/ckpt for FP8 KV at 8K cap!) */
+    uint32_t mtp_cap = 0u;
+    size_t o_mk = 0, o_mv = 0, o_mks = 0, o_mvs = 0, o_mbk = 0, o_mbks = 0, o_mik = 0, o_mr = 0;
+    if (qwen4_engine_has_mtp(eng)) {
+        mtp_cap = std::min(eng->opts.max_ctx, eng->opts.kv_fp8 ? 8192u : 4096u);
+        const size_t kv_elem_b = eng->opts.kv_fp8 ? sizeof(uint8_t) : sizeof(__half);
+        const size_t bk_elem_b = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
+        const uint32_t m_blks  = (mtp_cap / ratio) + 1u;
+        o_mk   = take((size_t)mtp_cap * c.kv_dim() * kv_elem_b);
+        o_mv   = take((size_t)mtp_cap * c.kv_dim() * kv_elem_b);
+        if (eng->opts.kv_fp8) {
+            o_mks = take((size_t)mtp_cap * c.num_kv_heads * sizeof(float));
+            o_mvs = take((size_t)mtp_cap * c.num_kv_heads * sizeof(float));
+        }
+        o_mbk = take((size_t)m_blks * c.indexer_head_dim * bk_elem_b);
+        if (eng->opts.indexer_fp8) {
+            o_mbks = take((size_t)m_blks * sizeof(float));
+        }
+        o_mik = take((size_t)ratio * c.indexer_head_dim * sizeof(float));
+        o_mr  = take((size_t)c.hc_dim() * sizeof(float));
+    }
+
+    /* Optional bounded DFlash2 tap ring snapshot (sliding_window <= 2048 rows, BF16) */
+    uint32_t df_cap = 0u;
+    size_t o_df = 0;
+    if (allow_df_taps && eng->dflash2 != nullptr && eng->d_df_slot_taps != nullptr && eng->df_tap_ring_slots > 0u) {
+        df_cap = eng->df_tap_ring_slots;
+        o_df   = take((size_t)df_cap * eng->df_tap_cols * sizeof(__nv_bfloat16));
+    }
+
     off = (size_t)q4gb10_align_up(off, 256ull);
 
     if (layout) {
-        layout->off_lin_state  = o_ls;
-        layout->off_lin_hist   = o_lh;
-        layout->off_ple_hist   = o_ph;
-        layout->off_ple_prev   = o_pp;
-        layout->off_ik_tail    = o_ik;
-        layout->num_gdn_layers = n_gdn;
-        layout->num_qsa_layers = n_qsa;
-        layout->total_bytes    = off;
+        layout->off_lin_state   = o_ls;
+        layout->off_lin_hist    = o_lh;
+        layout->off_ple_hist    = o_ph;
+        layout->off_ple_prev    = o_pp;
+        layout->off_ik_tail     = o_ik;
+        layout->off_mtp_k       = o_mk;
+        layout->off_mtp_v       = o_mv;
+        layout->off_mtp_ks      = o_mks;
+        layout->off_mtp_vs      = o_mvs;
+        layout->off_mtp_bk      = o_mbk;
+        layout->off_mtp_bks     = o_mbks;
+        layout->off_mtp_ik_tail = o_mik;
+        layout->off_mtp_tail_R  = o_mr;
+        layout->off_df_taps     = o_df;
+        layout->mtp_kv_cap      = mtp_cap;
+        layout->df_tap_cap      = df_cap;
+        layout->num_gdn_layers  = n_gdn;
+        layout->num_qsa_layers  = n_qsa;
+        layout->total_bytes     = off;
     }
     return off;
 }
 
 size_t qwen4_engine_snapshot_bytes(const Qwen4Engine* eng) {
-    return eng ? compute_snapshot_layout(eng, nullptr) : 0;
+    return eng ? compute_snapshot_layout(eng, nullptr, true) : 0;
+}
+
+bool qwen4_engine_snapshot_has_mtp(const Qwen4HybridSnapshot* snap) {
+    return snap ? snap->has_mtp_state : false;
+}
+
+bool qwen4_engine_snapshot_has_dflash2(const Qwen4HybridSnapshot* snap) {
+    return snap ? snap->has_df_state : false;
 }
 
 Qwen4HybridSnapshot* qwen4_engine_alloc_snapshot(Qwen4Engine* eng) {
     if (!eng) return nullptr;
     Qwen4HybridSnapshot* snap = new Qwen4HybridSnapshot();
-    compute_snapshot_layout(eng, snap);
+    /* Bound total DFlash2 snapshot tap memory cleanly (<= 32 DF-capable checkpoints = <= 1.28 GB) */
+    const bool allow_df = (eng->spec_snap_df_allocs < 32u);
+    compute_snapshot_layout(eng, snap, allow_df);
     if (snap->total_bytes > 0) {
         cudaError_t err = cudaMalloc(&snap->d_buf, snap->total_bytes);
         if (err != cudaSuccess) {
@@ -9213,6 +9423,7 @@ Qwen4HybridSnapshot* qwen4_engine_alloc_snapshot(Qwen4Engine* eng) {
             return nullptr;
         }
     }
+    if (snap->df_tap_cap > 0u) eng->spec_snap_df_allocs += 1u;
     return snap;
 }
 
@@ -9274,6 +9485,104 @@ bool qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnap
             eng->d_ple_prev + (uint64_t)sess * eng->ple_prev_stride,
             (size_t)eng->ple_prev_stride * sizeof(int32_t), cudaMemcpyDeviceToDevice, eng->stream));
     }
+
+    /* Save synchronized MTP-1 KV + pending ik_tail + d_mtp_tail_R when valid & within cap */
+    snap->has_mtp_state    = false;
+    snap->saved_mtp_pos    = 0u;
+    snap->saved_mtp_ik_rem = 0u;
+    if (snap->mtp_kv_cap > 0u && qwen4_engine_has_mtp(eng) && sess < eng->mtp_slot_cap && pos > 0u) {
+        const uint32_t mpos = eng->mtp_session_pos[sess];
+        if (mpos == pos - 1u && mpos <= snap->mtp_kv_cap) {
+            const size_t kv_elem_b = eng->opts.kv_fp8 ? sizeof(uint8_t) : sizeof(__half);
+            const size_t bk_elem_b = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
+            if (mpos > 0u) {
+                const size_t kv_copy_b = (size_t)mpos * c.kv_dim() * kv_elem_b;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    snap->d_buf + snap->off_mtp_k,
+                    (const uint8_t*)eng->d_mtp_k_cache + (uint64_t)sess * eng->kv_cache_stride_b,
+                    kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                CUDA_CHECK(cudaMemcpyAsync(
+                    snap->d_buf + snap->off_mtp_v,
+                    (const uint8_t*)eng->d_mtp_v_cache + (uint64_t)sess * eng->kv_cache_stride_b,
+                    kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                if (eng->opts.kv_fp8 && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
+                    const size_t kvs_copy_b = (size_t)mpos * c.num_kv_heads * sizeof(float);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        snap->d_buf + snap->off_mtp_ks,
+                        eng->d_mtp_k_scale + (uint64_t)sess * eng->kv_scale_stride,
+                        kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        snap->d_buf + snap->off_mtp_vs,
+                        eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride,
+                        kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                }
+                const uint32_t n_mblks = mpos / ratio;
+                if (n_mblks > 0u) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        snap->d_buf + snap->off_mtp_bk,
+                        (const uint8_t*)eng->d_mtp_block_key + (uint64_t)sess * eng->bk_stride_b,
+                        (size_t)n_mblks * Di * bk_elem_b, cudaMemcpyDeviceToDevice, eng->stream));
+                    if (eng->opts.indexer_fp8 && eng->d_mtp_block_key_scale) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            snap->d_buf + snap->off_mtp_bks,
+                            eng->d_mtp_block_key_scale + (uint64_t)sess * eng->bk_scale_stride,
+                            (size_t)n_mblks * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                    }
+                }
+                const uint32_t mrem = mpos % ratio;
+                if (mrem > 0u && eng->d_mtp_ik_cache) {
+                    const float* mik_src = eng->d_mtp_ik_cache + (uint64_t)sess * eng->ik_cache_stride;
+                    float* mik_dst = (float*)(snap->d_buf + snap->off_mtp_ik_tail);
+                    const uint32_t base_mp = mpos - mrem;
+                    for (uint32_t t = 0u; t < mrem; ++t) {
+                        const uint32_t ridx = (base_mp + t) & eng->ik_ring_mask;
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            mik_dst + (size_t)t * Di,
+                            mik_src + (uint64_t)ridx * Di,
+                            (size_t)Di * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                    }
+                }
+                snap->saved_mtp_ik_rem = mrem;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(
+                snap->d_buf + snap->off_mtp_tail_R,
+                eng->d_mtp_tail_R + (uint64_t)sess * c.hc_dim(),
+                (size_t)c.hc_dim() * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+            snap->has_mtp_state = true;
+            snap->saved_mtp_pos = mpos;
+        }
+    }
+
+    /* Save synchronized DFlash2 sliding-window target taps when valid */
+    snap->has_df_state   = false;
+    snap->saved_df_start = 0u;
+    snap->saved_df_count = 0u;
+    if (snap->df_tap_cap > 0u && eng->dflash2 != nullptr && eng->d_df_slot_taps != nullptr &&
+        sess < eng->df_slot_cap && pos > 0u && eng->df_slot_tap_pos[sess] == pos) {
+        const uint32_t ring      = eng->df_tap_ring_slots;
+        const uint32_t cols      = eng->df_tap_cols;
+        const uint32_t cap       = std::min(snap->df_tap_cap, ring);
+        const uint32_t start_pos = (pos > cap) ? (pos - cap) : 0u;
+        const uint32_t n_rows    = pos - start_pos;
+        const uint32_t r0        = start_pos % ring;
+        const uint32_t n1        = std::min(n_rows, ring - r0);
+        const size_t   row_bytes = (size_t)cols * sizeof(__nv_bfloat16);
+        const __nv_bfloat16* ring_src = eng->d_df_slot_taps + (uint64_t)sess * ring * cols;
+        __nv_bfloat16* snap_dst       = (__nv_bfloat16*)(snap->d_buf + snap->off_df_taps);
+
+        CUDA_CHECK(cudaMemcpyAsync(
+            snap_dst, ring_src + (uint64_t)r0 * cols,
+            (size_t)n1 * row_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+        if (n1 < n_rows) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                snap_dst + (uint64_t)n1 * cols, ring_src,
+                (size_t)(n_rows - n1) * row_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+        snap->has_df_state   = true;
+        snap->saved_df_start = start_pos;
+        snap->saved_df_count = n_rows;
+    }
+
     snap->saved_pos    = pos;
     snap->saved_ik_rem = rem;
     sync_guard.ok = true;
@@ -9333,11 +9642,116 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
             snap->d_buf + snap->off_ple_prev,
             (size_t)eng->ple_prev_stride * sizeof(int32_t), cudaMemcpyDeviceToDevice, eng->stream));
     }
+
     eng->session_pos[sess] = restored_pos;
+
+    /* Restore MTP-1 speculative KV + tail_R when present in snapshot */
     eng->mtp_session_pos[sess] = 0u;
+    if (snap->has_mtp_state && snap->mtp_kv_cap > 0u && qwen4_engine_has_mtp(eng) &&
+        sess < eng->mtp_slot_cap && snap->saved_pos == restored_pos && restored_pos > 0u) {
+        const uint32_t mpos = snap->saved_mtp_pos;
+        const size_t kv_elem_b = eng->opts.kv_fp8 ? sizeof(uint8_t) : sizeof(__half);
+        const size_t bk_elem_b = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
+        if (mpos > 0u) {
+            const size_t kv_copy_b = (size_t)mpos * c.kv_dim() * kv_elem_b;
+            CUDA_CHECK(cudaMemcpyAsync(
+                (uint8_t*)eng->d_mtp_k_cache + (uint64_t)sess * eng->kv_cache_stride_b,
+                snap->d_buf + snap->off_mtp_k,
+                kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(
+                (uint8_t*)eng->d_mtp_v_cache + (uint64_t)sess * eng->kv_cache_stride_b,
+                snap->d_buf + snap->off_mtp_v,
+                kv_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+            if (eng->opts.kv_fp8 && eng->d_mtp_k_scale && eng->d_mtp_v_scale) {
+                const size_t kvs_copy_b = (size_t)mpos * c.num_kv_heads * sizeof(float);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    eng->d_mtp_k_scale + (uint64_t)sess * eng->kv_scale_stride,
+                    snap->d_buf + snap->off_mtp_ks,
+                    kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+                CUDA_CHECK(cudaMemcpyAsync(
+                    eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride,
+                    snap->d_buf + snap->off_mtp_vs,
+                    kvs_copy_b, cudaMemcpyDeviceToDevice, eng->stream));
+            }
+            const uint32_t n_mblks = mpos / ratio;
+            if (n_mblks > 0u) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    (uint8_t*)eng->d_mtp_block_key + (uint64_t)sess * eng->bk_stride_b,
+                    snap->d_buf + snap->off_mtp_bk,
+                    (size_t)n_mblks * Di * bk_elem_b, cudaMemcpyDeviceToDevice, eng->stream));
+                if (eng->opts.indexer_fp8 && eng->d_mtp_block_key_scale) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        eng->d_mtp_block_key_scale + (uint64_t)sess * eng->bk_scale_stride,
+                        snap->d_buf + snap->off_mtp_bks,
+                        (size_t)n_mblks * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                }
+            }
+            const uint32_t mrem = snap->saved_mtp_ik_rem;
+            if (mrem > 0u && eng->d_mtp_ik_cache) {
+                float* mik_dst = eng->d_mtp_ik_cache + (uint64_t)sess * eng->ik_cache_stride;
+                const float* mik_src = (const float*)(snap->d_buf + snap->off_mtp_ik_tail);
+                const uint32_t base_mp = mpos - mrem;
+                for (uint32_t t = 0u; t < mrem; ++t) {
+                    const uint32_t ridx = (base_mp + t) & eng->ik_ring_mask;
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        mik_dst + (uint64_t)ridx * Di,
+                        mik_src + (size_t)t * Di,
+                        (size_t)Di * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                }
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            eng->d_mtp_tail_R + (uint64_t)sess * c.hc_dim(),
+            snap->d_buf + snap->off_mtp_tail_R,
+            (size_t)c.hc_dim() * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+        eng->mtp_session_pos[sess] = mpos;
+    }
+
+    /* Restore DFlash2 tap ring (and directly rebuild KV ring on-GPU if sess < df_batch_cap) */
+    eng->df_slot_tap_pos[sess] = 0u;
+    for (uint32_t l = 0u; l < DFLASH2_MAX_BATCH; ++l) {
+        if (eng->df_lane_owner[l] == (int32_t)sess) {
+            eng->df_lane_owner[l] = -1;
+            eng->df_lane_pos[l]   = 0u;
+        }
+    }
+    if (snap->has_df_state && snap->df_tap_cap > 0u && eng->dflash2 != nullptr &&
+        eng->d_df_slot_taps != nullptr && sess < eng->df_slot_cap &&
+        snap->saved_pos == restored_pos && snap->saved_df_count > 0u) {
+        const uint32_t ring      = eng->df_tap_ring_slots;
+        const uint32_t cols      = eng->df_tap_cols;
+        const uint32_t start_pos = snap->saved_df_start;
+        const uint32_t n_rows    = snap->saved_df_count;
+        const uint32_t r0        = start_pos % ring;
+        const uint32_t n1        = std::min(n_rows, ring - r0);
+        const size_t   row_bytes = (size_t)cols * sizeof(__nv_bfloat16);
+        const __nv_bfloat16* snap_src = (const __nv_bfloat16*)(snap->d_buf + snap->off_df_taps);
+        __nv_bfloat16* ring_dst       = eng->d_df_slot_taps + (uint64_t)sess * ring * cols;
+
+        CUDA_CHECK(cudaMemcpyAsync(
+            ring_dst + (uint64_t)r0 * cols, snap_src,
+            (size_t)n1 * row_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+        if (n1 < n_rows) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                ring_dst, snap_src + (uint64_t)n1 * cols,
+                (size_t)(n_rows - n1) * row_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+        eng->df_slot_tap_pos[sess] = restored_pos;
+
+        if (sess < eng->df_batch_cap) {
+            dflash2_reset_session(eng->dflash2, sess, eng->stream);
+            if (!dflash2_commit_taps_session(
+                    eng->dflash2, sess, snap_src, n_rows, (int64_t)start_pos, eng->stream)) {
+                return false;
+            }
+            eng->df_lane_owner[sess] = (int32_t)sess;
+            eng->df_lane_pos[sess]   = restored_pos;
+        }
+    }
+
     if (sess == 0u) {
-        eng->pos = restored_pos;
-        eng->mtp_pos = 0u;
+        eng->pos     = restored_pos;
+        eng->mtp_pos = eng->mtp_session_pos[0];
         eng->df_slot0_draft_precomputed = false;
     }
     sync_guard.ok = true;
@@ -9360,9 +9774,12 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
     Qwen4SamplingParams sp_local{};
     if (sampling) sp_local = *sampling;
     const bool is_greedy = sampling_is_greedy(sp_local);
-    const bool rec_df = init_spec_slot0 && sess == 0u && qwen4_engine_has_dflash2(eng);
+    const bool df_pos_ok = (eng->session_pos[sess] == 0u) || (eng->df_slot_tap_pos[sess] == eng->session_pos[sess]);
+    const bool mtp_pos_ok = (eng->session_pos[sess] == 0u) || (eng->mtp_session_pos[sess] == eng->session_pos[sess] - 1u);
+    const bool rec_df = init_spec_slot0 && qwen4_engine_has_dflash2(eng) &&
+                        sess < eng->df_slot_cap && df_pos_ok;
     const bool use_mtp = init_spec_slot0 && sess < eng->mtp_slot_cap && qwen4_engine_has_mtp(eng) &&
-                         (!rec_df || eng->batch_mtp_ready);
+                         mtp_pos_ok && (!rec_df || eng->batch_mtp_ready);
     const uint32_t hc_dim = eng->cfg.hc_dim();
     if (sess == 0u) eng->df_slot0_draft_precomputed = false;
 
@@ -9392,10 +9809,30 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
             return false;
         }
         if (rec_df) {
-            if (!dflash2_commit_taps(eng->dflash2, eng->d_dflash2_taps, chunk, (int64_t)cur_pos, eng->stream)) {
+            if (sess < eng->df_batch_cap) {
+                if (cur_pos == 0u) {
+                    if (!dflash2_commit_taps_session(eng->dflash2, sess, eng->d_dflash2_taps, chunk, 0, eng->stream)) {
+                        cudaStreamSynchronize(eng->stream);
+                        return false;
+                    }
+                    eng->df_lane_owner[sess] = (int32_t)sess;
+                    eng->df_lane_pos[sess]   = chunk;
+                } else if (eng->df_lane_owner[sess] == (int32_t)sess && eng->df_lane_pos[sess] == cur_pos) {
+                    if (!dflash2_commit_taps_session(eng->dflash2, sess, eng->d_dflash2_taps, chunk, (int64_t)cur_pos, eng->stream)) {
+                        cudaStreamSynchronize(eng->stream);
+                        return false;
+                    }
+                    eng->df_lane_pos[sess] = cur_pos + chunk;
+                } else if (eng->df_lane_owner[sess] == (int32_t)sess) {
+                    eng->df_lane_owner[sess] = -1;
+                    eng->df_lane_pos[sess]   = 0u;
+                }
+            }
+            if (!df_record_slot_taps(eng, sess, eng->d_dflash2_taps, chunk, cur_pos)) {
                 cudaStreamSynchronize(eng->stream);
                 return false;
             }
+            eng->df_slot_tap_pos[sess] = cur_pos + chunk;
         }
         if (use_mtp) {
             if (chunk > 1u) {
@@ -9529,6 +9966,12 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
     for (uint32_t i = 0u; i < B; ++i) {
         const uint32_t s = slot_ids[i];
         if (eng->session_pos[s] < eng->opts.max_ctx) eng->session_pos[s] += 1u;
+        for (uint32_t l = 0u; l < DFLASH2_MAX_BATCH; ++l) {
+            if (eng->df_lane_owner[l] == (int32_t)s) {
+                eng->df_lane_owner[l] = -1;
+                eng->df_lane_pos[l]   = 0u;
+            }
+        }
         if (s == 0u) {
             eng->pos = eng->session_pos[0];
             eng->df_slot0_draft_precomputed = false;
@@ -10481,6 +10924,9 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
         }
         if (suffix_hit || use_df) {
             const uint32_t pos0 = eng->pos;
+            if (use_df) {
+                if (!df_sync_lane_from_slot_taps(eng, 0u, 0u)) return false;
+            }
 
             /* Fast Path: CUDA 13.5 Conditional SWITCH Graph + 1-Round-Ahead Async Overlap! */
             if (!suffix_hit && use_df && eng->opts.use_cuda_graph) {
@@ -10508,6 +10954,13 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
 
                     const bool do_overlap = (max_emit > df_max + 1u) && (room > df_max + 1u);
                     if (do_overlap) {
+                        if (eng->d_df_slot_taps && eng->df_tap_ring_slots > 0u) {
+                            const uint32_t wc = ((eng->df_tap_cols & 7u) == 0u) ? (eng->df_tap_cols >> 3) : eng->df_tap_cols;
+                            df_store_tap_ring_from_vst_kernel<<<dim3((wc + 255u) / 256u, DFLASH2_MAX_BLOCK, 1u), 256, 0, eng->stream>>>(
+                                eng->d_df_slot_taps, eng->d_dflash2_taps, eng->d_df_vst,
+                                eng->df_tap_ring_slots, eng->df_tap_cols);
+                            CUDA_CHECK(cudaGetLastError());
+                        }
                         if (!dflash2_commit_taps_from_vst_and_prep(
                                 eng->dflash2, eng->d_df_vst, eng->d_dflash2_taps, eng->stream)) {
                             return false;
@@ -10533,10 +10986,16 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                         eng->df_slot0_draft_pos         = eng->pos;
                         eng->df_slot0_draft_anchor      = eng->h_df_vst_pinned->ver_argmax[n_acc];
                     } else {
+                        if (!df_record_slot_taps(eng, 0u, eng->d_dflash2_taps, n_acc + 1u, pos0)) {
+                            return false;
+                        }
                         if (!dflash2_commit_taps(eng->dflash2, eng->d_dflash2_taps, n_acc + 1u, (int64_t)pos0, eng->stream)) {
                             return false;
                         }
                     }
+                    eng->df_slot_tap_pos[0] = eng->pos;
+                    eng->df_lane_owner[0]   = 0;
+                    eng->df_lane_pos[0]     = eng->pos;
                     for (uint32_t i = 0u; i <= n_acc && emitted_out.size() < max_emit; ++i) {
                         emitted_out.push_back(eng->h_df_vst_pinned->ver_argmax[i]);
                     }
@@ -10596,9 +11055,15 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                 eng->suffix_index.append((int)(pos0 + 1u), eng->h_df_vst_pinned->ver_argmax, n_acc + 1u);
             }
             if (use_df) {
+                if (!df_record_slot_taps(eng, 0u, eng->d_dflash2_taps, n_acc + 1u, pos0)) {
+                    return false;
+                }
                 if (!dflash2_commit_taps(eng->dflash2, eng->d_dflash2_taps, n_acc + 1u, (int64_t)pos0, eng->stream)) {
                     return false;
                 }
+                eng->df_slot_tap_pos[0] = eng->pos;
+                eng->df_lane_owner[0]   = 0;
+                eng->df_lane_pos[0]     = eng->pos;
             }
             for (uint32_t i = 0u; i <= n_acc && emitted_out.size() < max_emit; ++i) {
                 emitted_out.push_back(eng->h_df_vst_pinned->ver_argmax[i]);

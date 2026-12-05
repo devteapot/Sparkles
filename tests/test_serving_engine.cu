@@ -1843,6 +1843,123 @@ static void test_prefix_coalescing_and_burst_stream_decoder() {
 }
 
 /* ============================================================================
+ * Test 9: Checkpoint-Preserved Speculative KV State (Exp 7-A1)
+ * ============================================================================ */
+
+static void test_speculative_checkpoint_preservation() {
+    printf("[Test 9] Checkpoint-Preserved Speculative KV State (MTP-1 Solo & Batched c2 Prefix Hit)...\n");
+
+    const uint32_t V = 256u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    std::mt19937 rng(90909u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+
+    /* Non-4-aligned & non-16-aligned shared system prompt (pos=73 -> stresses MTP ik_tail + QSA CoW!) */
+    const uint32_t SYS_LEN = 73u;
+    std::vector<int32_t> sys_pfx(SYS_LEN);
+    for (uint32_t i = 0u; i < SYS_LEN; ++i) sys_pfx[i] = tdist(rng);
+    sys_pfx[30] = sm.cfg.ple_eos_id;
+
+    std::vector<int32_t> p_seed = sys_pfx, p_u1 = sys_pfx, p_u2 = sys_pfx, p_u3 = sys_pfx;
+    for (int i = 0; i < 25; ++i) {
+        p_seed.push_back(tdist(rng));
+        p_u1.push_back(tdist(rng));
+        p_u2.push_back(tdist(rng));
+        p_u3.push_back(tdist(rng));
+    }
+
+    /* Ground truth B=1 unpaged mtp=0 */
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_fp8         = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.paged_kv       = false;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+    assert(eng_ref != nullptr);
+
+    std::vector<int32_t> ref_seed, ref_u1, ref_u2, ref_u3;
+    assert(qwen4_engine_generate(eng_ref, p_seed, 16u, ref_seed));
+    assert(qwen4_engine_generate(eng_ref, p_u1,   16u, ref_u1));
+    assert(qwen4_engine_generate(eng_ref, p_u2,   16u, ref_u2));
+    assert(qwen4_engine_generate(eng_ref, p_u3,   16u, ref_u3));
+
+    /* Paged serving engine with MTP-1 + CUDA Graphs ON */
+    Qwen4RuntimeOptions o_srv{};
+    o_srv.max_ctx        = 512u;
+    o_srv.max_batch      = 4u;
+    o_srv.prefill_chunk  = 256u;
+    o_srv.kv_fp8         = true;
+    o_srv.indexer_fp8    = true;
+    o_srv.paged_kv       = true;
+    o_srv.kv_pool_pages  = 160u;
+    o_srv.mtp_depth      = 1u;
+    o_srv.use_cuda_graph = true;
+    Qwen4Engine* eng_srv = sm.create_engine(o_srv);
+    assert(eng_srv != nullptr);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 256u;
+    scfg.mixed_prefill_quantum  = 64u;
+    scfg.max_prefix_checkpoints = 8u;
+    SparklesScheduler sched(eng_srv, scfg);
+
+    /* 9A. Seed shared system prompt checkpoint at exact non-4-aligned turn anchor pos=73 */
+    RequestSpec r_seed{};
+    r_seed.prompt_tokens    = p_seed;
+    r_seed.turn_checkpoints = {SYS_LEN};
+    r_seed.max_tokens       = 16u;
+    r_seed.ignore_eos       = true;
+    auto h_seed = sched.submit(r_seed);
+    while (sched.has_pending_work()) sched.step_once();
+    assert(collect_tokens(h_seed) == ref_seed);
+
+    /* 9B. Solo checkpoint hit on u1 -> MUST hit cached=73 AND run solo MTP-1 (drafted > 0) with exact parity! */
+    const uint64_t drafted_before_solo = sched.stats().spec_drafted_tokens;
+    RequestSpec r_u1{};
+    r_u1.prompt_tokens = p_u1;
+    r_u1.max_tokens    = 16u;
+    r_u1.ignore_eos    = true;
+    auto h_u1 = sched.submit(r_u1);
+    while (sched.has_pending_work()) sched.step_once();
+    uint32_t cached_u1 = 0u;
+    std::vector<int32_t> got_u1 = collect_tokens(h_u1, &cached_u1);
+    assert(cached_u1 == SYS_LEN);
+    assert(got_u1 == ref_u1);
+    const uint64_t drafted_after_solo = sched.stats().spec_drafted_tokens;
+    assert(drafted_after_solo > drafted_before_solo);
+
+    /* 9C. Concurrent c2 checkpoint hit on u2 & u3 -> BOTH MUST hit cached=73 AND run Batched MTP-1! */
+    const uint64_t bmtp_before = sched.stats().spec_batch_mtp_steps;
+    RequestSpec r_u2{}, r_u3{};
+    r_u2.prompt_tokens = p_u2; r_u2.max_tokens = 16u; r_u2.ignore_eos = true;
+    r_u3.prompt_tokens = p_u3; r_u3.max_tokens = 16u; r_u3.ignore_eos = true;
+    auto h_u2 = sched.submit(r_u2);
+    auto h_u3 = sched.submit(r_u3);
+    while (sched.has_pending_work()) sched.step_once();
+    uint32_t cached_u2 = 0u, cached_u3 = 0u;
+    std::vector<int32_t> got_u2 = collect_tokens(h_u2, &cached_u2);
+    std::vector<int32_t> got_u3 = collect_tokens(h_u3, &cached_u3);
+    assert(cached_u2 == SYS_LEN && cached_u3 == SYS_LEN);
+    assert(got_u2 == ref_u2 && got_u3 == ref_u3);
+    const uint64_t bmtp_after = sched.stats().spec_batch_mtp_steps;
+    assert(bmtp_after > bmtp_before);
+
+    qwen4_engine_free(eng_srv);
+    qwen4_engine_free(eng_ref);
+    printf("  PASS (pos=73 non-aligned ckpt: solo MTP-1 drafted +%llu & c2 Batched MTP-1 +%llu steps, 100%% exact!)\n",
+           (unsigned long long)(drafted_after_solo - drafted_before_solo),
+           (unsigned long long)(bmtp_after - bmtp_before));
+}
+
+/* ============================================================================
  * CLI Helper for HF Python Tokenizer Parity Comparison
  * ============================================================================ */
 
@@ -1968,6 +2085,7 @@ int main(int argc, char** argv) {
     test_paged_gqa8_qsa_and_sparse_fp8_prefill();
     test_batch_mtp1_arbitrary_slots_and_stochastic_fallback();
     test_prefix_coalescing_and_burst_stream_decoder();
+    test_speculative_checkpoint_preservation();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }
