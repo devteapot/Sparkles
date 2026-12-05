@@ -321,7 +321,7 @@ bool launch_moe_down_reduce_hc_decode(
 void launch_moe_build_lists(
     int32_t* d_lists, int32_t* d_counts, const int32_t* d_selected,
     uint32_t total_pairs, uint32_t NE, uint32_t T_cap, cudaStream_t stream,
-    uint32_t* d_exp_meta = nullptr);
+    uint32_t* d_exp_meta = nullptr, uint32_t* d_exp_off = nullptr);
 
 bool launch_moe_prefill_nvfp4_tc(
     uint8_t* d_x_q, uint8_t* d_x_sf, float* d_x_gsc,
@@ -334,7 +334,7 @@ bool launch_moe_prefill_nvfp4_tc(
     uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
     cudaStream_t stream, bool x_nvfp4_ready = false,
     const float* d_router_w = nullptr, bool* out_part_reduced = nullptr,
-    const uint32_t* d_exp_meta = nullptr);
+    const uint32_t* d_exp_meta = nullptr, const uint32_t* d_exp_off = nullptr);
 
 bool launch_moe_prefill_fp16_tc(
     __half* mid_f16, __half* part_f16, const __half* x_f16,

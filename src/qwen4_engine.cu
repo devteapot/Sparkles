@@ -2005,9 +2005,10 @@ static bool run_moe_block(
     launch_moe_router_topk(eng->d_selected, eng->d_weights, eng->d_router, T, NE, NS, eng->stream);
     CUDA_CHECK(cudaGetLastError());
 
-    /* Prefill MoE (T > 4): grouped experts + hot-first exp_meta + cuBLAS shared expert + reduce+HC */
+    /* Prefill MoE (T > 4): grouped experts + hot-first exp_meta + expert-contiguous exp_off + cuBLAS shared + reduce+HC */
     uint32_t* moe_exp_meta = (uint32_t*)eng->d_moe_active_off;
-    launch_moe_build_lists(eng->d_moe_lists, eng->d_moe_counts, eng->d_selected, T * NS, NE, eng->T_cap, eng->stream, moe_exp_meta);
+    uint32_t* moe_exp_off  = (uint32_t*)eng->d_moe_active_exp;
+    launch_moe_build_lists(eng->d_moe_lists, eng->d_moe_counts, eng->d_selected, T * NS, NE, eng->T_cap, eng->stream, moe_exp_meta, moe_exp_off);
     CUDA_CHECK(cudaGetLastError());
 
     const uint32_t Ep  = (moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.exp_gate.stored_dims[2] > 0)
@@ -2038,7 +2039,7 @@ static bool run_moe_block(
                 (const uint8_t*)moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales,
                 (const uint8_t*)moe.exp_down.data, moe.exp_down.block_scales, moe.exp_down.scales,
                 T, NE, NS, FF, E, Ep, FFp, eng->T_cap, g_eds, g_ess, d_eds, d_ess, eng->stream,
-                mixed_nvfp4_ready, eng->d_weights, &part_reduced, moe_exp_meta)) return false;
+                mixed_nvfp4_ready, eng->d_weights, &part_reduced, moe_exp_meta, moe_exp_off)) return false;
     } else if (use_tc_moe) {
         __half* x_f16    = (__half*)eng->d_x_bf16;
         __half* mid_f16  = (__half*)eng->d_mid;
