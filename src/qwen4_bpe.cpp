@@ -1156,6 +1156,10 @@ std::string StreamTextDecoder::decode_typed_param_json(const std::string& raw, c
 }
 
 static size_t find_param_close(const std::string& buf, size_t& close_len) {
+    if (buf.compare(0, 12u, "</parameter>") == 0) {
+        close_len = 12u;
+        return 0u;
+    }
     const size_t p_crlf = buf.find("\r\n</parameter>");
     const size_t p_lf   = buf.find("\n</parameter>");
     if (p_crlf != std::string::npos && (p_lf == std::string::npos || p_crlf <= p_lf)) {
@@ -1204,15 +1208,36 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
                 tc_state_ = TC_WAIT_CLOSE;
                 break;
             }
-            size_t gt = tc_buf_.find(">\n", prefix.size());
-            size_t gt_len = 2u;
-            size_t gt_cr = tc_buf_.find(">\r\n", prefix.size());
-            if (gt_cr != std::string::npos && (gt == std::string::npos || gt_cr < gt)) {
-                gt = gt_cr;
-                gt_len = 3u;
+            size_t gt = tc_buf_.find('>', prefix.size());
+            if (gt == std::string::npos) {
+                if (tc_buf_.find('\n', prefix.size()) != std::string::npos ||
+                    tc_buf_.find('\r', prefix.size()) != std::string::npos) {
+                    tc_error_ = "Malformed tool call: unterminated '<function=' header";
+                    tc_state_ = TC_WAIT_CLOSE;
+                }
+                break;
             }
-            if (gt == std::string::npos) break;
-            tc_cur_name_ = trim_whitespace(tc_buf_.substr(prefix.size(), gt - prefix.size()));
+            if (gt + 1u == tc_buf_.size()) break; /* Wait for trailing '\n' or "\r\n" */
+            size_t gt_len = 0u;
+            if (tc_buf_[gt + 1u] == '\n') {
+                gt_len = 2u;
+            } else if (tc_buf_[gt + 1u] == '\r') {
+                if (gt + 2u == tc_buf_.size()) break;
+                if (tc_buf_[gt + 2u] == '\n') gt_len = 3u;
+            }
+            if (gt_len == 0u) {
+                tc_error_ = "Malformed tool call: expected newline after '<function=...>'";
+                tc_state_ = TC_WAIT_CLOSE;
+                break;
+            }
+            std::string raw_fn = tc_buf_.substr(prefix.size(), gt - prefix.size());
+            if (raw_fn.find('\n') != std::string::npos || raw_fn.find('\r') != std::string::npos ||
+                raw_fn.find('<') != std::string::npos) {
+                tc_error_ = "Malformed tool call: invalid characters in function name";
+                tc_state_ = TC_WAIT_CLOSE;
+                break;
+            }
+            tc_cur_name_ = trim_whitespace(raw_fn);
             tc_buf_.erase(0, gt + gt_len);
             if (tc_cur_name_.empty()) {
                 tc_error_ = "Model emitted empty tool function name";
@@ -1267,15 +1292,36 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
                 tc_state_ = TC_WAIT_CLOSE;
                 break;
             }
-            size_t gt = tc_buf_.find(">\n", p_pfx.size());
-            size_t gt_len = 2u;
-            size_t gt_cr = tc_buf_.find(">\r\n", p_pfx.size());
-            if (gt_cr != std::string::npos && (gt == std::string::npos || gt_cr < gt)) {
-                gt = gt_cr;
-                gt_len = 3u;
+            size_t gt = tc_buf_.find('>', p_pfx.size());
+            if (gt == std::string::npos) {
+                if (tc_buf_.find('\n', p_pfx.size()) != std::string::npos ||
+                    tc_buf_.find('\r', p_pfx.size()) != std::string::npos) {
+                    tc_error_ = "Malformed tool call: unterminated '<parameter=' header";
+                    tc_state_ = TC_WAIT_CLOSE;
+                }
+                break;
             }
-            if (gt == std::string::npos) break;
-            tc_cur_key_ = trim_whitespace(tc_buf_.substr(p_pfx.size(), gt - p_pfx.size()));
+            if (gt + 1u == tc_buf_.size()) break;
+            size_t gt_len = 0u;
+            if (tc_buf_[gt + 1u] == '\n') {
+                gt_len = 2u;
+            } else if (tc_buf_[gt + 1u] == '\r') {
+                if (gt + 2u == tc_buf_.size()) break;
+                if (tc_buf_[gt + 2u] == '\n') gt_len = 3u;
+            }
+            if (gt_len == 0u) {
+                tc_error_ = "Malformed tool call: expected newline after '<parameter=...>'";
+                tc_state_ = TC_WAIT_CLOSE;
+                break;
+            }
+            std::string raw_key = tc_buf_.substr(p_pfx.size(), gt - p_pfx.size());
+            if (raw_key.find('\n') != std::string::npos || raw_key.find('\r') != std::string::npos ||
+                raw_key.find('<') != std::string::npos) {
+                tc_error_ = "Malformed tool call: invalid characters in parameter name";
+                tc_state_ = TC_WAIT_CLOSE;
+                break;
+            }
+            tc_cur_key_ = trim_whitespace(raw_key);
             tc_buf_.erase(0, gt + gt_len);
             if (tc_cur_key_.empty()) {
                 tc_error_ = "Model emitted empty tool parameter name";
@@ -1371,6 +1417,10 @@ StreamTextDecoder::Delta StreamTextDecoder::push_token(int32_t token_id) {
 
     if (split_think_) {
         if (token_id == tok_->think_open_id()) {
+            if (parse_tool_calls_ && tc_state_ != TC_OUTSIDE) {
+                tc_error_ = "Unexpected <think> token inside an open tool call";
+                return d;
+            }
             if (!utf8_buf_.empty()) {
                 (in_think_ ? pending_reasoning_ : pending_content_) += extract_valid_utf8(utf8_buf_, true);
             }
@@ -1378,6 +1428,10 @@ StreamTextDecoder::Delta StreamTextDecoder::push_token(int32_t token_id) {
             return d;
         }
         if (token_id == tok_->think_close_id()) {
+            if (parse_tool_calls_ && tc_state_ != TC_OUTSIDE) {
+                tc_error_ = "Unexpected </think> token inside an open tool call";
+                return d;
+            }
             if (!utf8_buf_.empty()) {
                 pending_reasoning_ += extract_valid_utf8(utf8_buf_, true);
             }

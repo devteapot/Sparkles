@@ -1118,6 +1118,24 @@ static void test_tool_calling_and_jinja() {
         fprintf(stderr, "FAIL Test 5C: exponential list doubling DoS was not rejected!\n");
         exit(1);
     }
+    JinjaTemplate jt_dag;
+    if (!jt_dag.compile("{% set ns = namespace(a=[1]) %}{% for i in range(25) %}{% set ns.a = [ns.a, ns.a] %}{% endfor %}{{ ns.a }}", &jerr)) exit(1);
+    if (jt_dag.render(g, jout, &jerr)) {
+        fprintf(stderr, "FAIL Test 5C: exponential DAG output was not rejected!\n");
+        exit(1);
+    }
+    JinjaTemplate jt_dag_eq;
+    if (!jt_dag_eq.compile("{% set ns = namespace(a=[1]) %}{% for i in range(25) %}{% set ns.a = [ns.a, ns.a] %}{% endfor %}{{ ns.a == ns.a }}", &jerr)) exit(1);
+    if (jt_dag_eq.render(g, jout, &jerr)) {
+        fprintf(stderr, "FAIL Test 5C: exponential DAG equality was not rejected!\n");
+        exit(1);
+    }
+    JinjaTemplate jt_cyc;
+    if (!jt_cyc.compile("{% set ns = namespace() %}{% set ns.self = ns %}{{ ns }}", &jerr)) exit(1);
+    if (jt_cyc.render(g, jout, &jerr)) {
+        fprintf(stderr, "FAIL Test 5C: cyclic namespace render was not rejected!\n");
+        exit(1);
+    }
     JinjaTemplate jt_linear;
     if (!jt_linear.compile(
             "{% set ns = namespace(items=[]) %}{% for i in range(500) %}{% set ns.items = ns.items + [i] %}{% endfor %}{{ ns.items | length }}",
@@ -1204,6 +1222,26 @@ static void test_tool_calling_and_jinja() {
         }
         if (!d_trail.has_tool_error() || d_trail.has_tool_calls()) {
             fprintf(stderr, "FAIL Test 5D: trailing text after </function> was not rejected!\n");
+            exit(1);
+        }
+
+        StreamTextDecoder d_badhdr(&tok, false, {}, true, true, true, schemas, 94ull);
+        for (int32_t tid : tok.encode("<tool_call>\n<function=ping>junk\n</function>\n</tool_call>", true)) {
+            d_badhdr.push_token(tid);
+            if (d_badhdr.has_tool_error()) break;
+        }
+        if (!d_badhdr.has_tool_error() || d_badhdr.has_tool_calls()) {
+            fprintf(stderr, "FAIL Test 5D: malformed <function=...>junk header was not rejected!\n");
+            exit(1);
+        }
+
+        StreamTextDecoder d_think_in_tc(&tok, false, {}, true, true, true, schemas, 95ull);
+        for (int32_t tid : tok.encode("<tool_call>\n<function=ping>\n<think>bad</think>\n</function>\n</tool_call>", true)) {
+            d_think_in_tc.push_token(tid);
+            if (d_think_in_tc.has_tool_error()) break;
+        }
+        if (!d_think_in_tc.has_tool_error() || d_think_in_tc.has_tool_calls()) {
+            fprintf(stderr, "FAIL Test 5D: <think> inside <tool_call> was not rejected!\n");
             exit(1);
         }
     }
