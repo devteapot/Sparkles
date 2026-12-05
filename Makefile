@@ -4,33 +4,41 @@ ARCH_FLAG := -gencode arch=compute_121a,code=sm_121a
 NVCCFLAGS := $(ARCH_FLAG) -O3 -lineinfo -std=c++17 --ptxas-options=--warn-on-local-memory-usage -Xcompiler "-Wall -Wextra -Wno-unused-parameter -pthread" -Isrc -I$(CUDA_HOME)/include
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -Xlinker -rpath,$(CUDA_HOME)/compat:$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lpthread
 
-BUILD_DIR := build
-ENGINE    := $(BUILD_DIR)/qwen4_engine
-SERVER    := $(BUILD_DIR)/sparkles_server
-TEST_BIN  := $(BUILD_DIR)/test_engine_parity
+BUILD_DIR        := build
+CORE_BUILD       := $(BUILD_DIR)/core
+ENGINE           := $(BUILD_DIR)/qwen4_engine
+SERVER           := $(BUILD_DIR)/sparkles_server
+TEST_BIN         := $(BUILD_DIR)/test_engine_parity
 SERVING_TEST_BIN := $(BUILD_DIR)/test_serving_engine
-CXX       := g++
-CXXFLAGS  := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Isrc
+CXX              := g++
+CXXFLAGS         := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Isrc
 
-# Per-model bespoke backends (toggleable at build time)
+# Per-model bespoke backends (toggleable at build time; zero shared hot-path abstractions)
 ENABLE_QWEN4 ?= 1
 
 MODEL_BACKEND_OBJS  :=
+MODEL_REGISTRY_DEPS :=
 MODEL_REGISTRY_DEFS :=
 
 ifeq ($(ENABLE_QWEN4),1)
 include src/models/qwen4/model.mk
 endif
 
+CORE_HEADERS := \
+	src/core/sparkles_types.h \
+	src/core/sparkles_backend.h \
+	src/core/sparkles_tokenizer.h \
+	src/core/sparkles_registry.h
+
+# Serving shell headers — strictly model-agnostic (ZERO model-specific includes allowed!)
 SERVING_HEADERS := \
+	$(CORE_HEADERS) \
 	src/sparkles_scheduler.h \
 	src/sparkles_json.h \
-	src/sparkles_jinja.h \
-	$(QWEN4_DIR)/qwen4_config.h \
-	$(QWEN4_DIR)/qwen4_bpe.h \
-	$(QWEN4_DIR)/qwen4_unicode_tables.h
+	src/sparkles_jinja.h
 
-SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o
+CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
+SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)
 
 .PHONY: all server clean test test-serving test-opencode-stress test-opencode-stress-quick test-opencode-stress-selftest
 
@@ -41,11 +49,18 @@ server: $(SERVER)
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h $(QWEN4_DIR)/qwen4_config.h $(QWEN4_DIR)/qwen4_tokenizer.h Makefile | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(QWEN4_INC) -c $< -o $@
+$(CORE_BUILD):
+	@mkdir -p $(CORE_BUILD)
+
+$(CORE_BUILD)/sparkles_registry.o: src/core/sparkles_registry.cpp $(CORE_HEADERS) $(MODEL_REGISTRY_DEPS) Makefile | $(CORE_BUILD)
+	$(CXX) $(CXXFLAGS) $(MODEL_REGISTRY_DEFS) -c $< -o $@
+
+# Compiled with ONLY -Isrc (no -Isrc/models/*) to enforce model-agnostic serving shell isolation!
+$(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/core/sparkles_types.h src/core/sparkles_backend.h Makefile | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/sparkles_server.o: src/sparkles_server.cpp $(SERVING_HEADERS) Makefile | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(QWEN4_INC) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(SERVER): $(MODEL_BACKEND_OBJS) $(SERVING_OBJS) $(BUILD_DIR)/sparkles_server.o
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
@@ -56,7 +71,7 @@ $(BUILD_DIR)/test_engine_parity.o: tests/test_engine_parity.cu $(QWEN4_HOST_HEAD
 $(TEST_BIN): $(BUILD_DIR)/test_engine_parity.o $(QWEN4_ENGINE_OBJS)
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_serving_engine.o: tests/test_serving_engine.cu $(QWEN4_HOST_HEADERS) $(SERVING_HEADERS) Makefile $(QWEN4_MK) | $(BUILD_DIR)
+$(BUILD_DIR)/test_serving_engine.o: tests/test_serving_engine.cu $(QWEN4_HOST_HEADERS) $(QWEN4_ADAPTER_HEADERS) $(SERVING_HEADERS) Makefile $(QWEN4_MK) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
 $(SERVING_TEST_BIN): $(BUILD_DIR)/test_serving_engine.o $(MODEL_BACKEND_OBJS) $(SERVING_OBJS)

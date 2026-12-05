@@ -1,0 +1,180 @@
+#pragma once
+/*
+ * Coarse-Grained Per-Step Backend Boundary for Sparkles Serving Engine.
+ *
+ * Architectural invariant (ds4-style bespoke kernel philosophy):
+ *   - Methods on SparklesBackend are invoked at most ONCE per scheduler tick
+ *     (prefill wave, decode batch, speculative step, or prefix-cache snapshot).
+ *   - NEVER place per-layer, per-op, or tensor-descriptor virtual calls inside
+ *     a model's forward pass. Every backend owns 100% of its compile-time
+ *     specialized SM121 CUDA kernels, memory layout, CUDA 13.5 SWITCH graphs,
+ *     and speculative drafters.
+ */
+
+#include "core/sparkles_types.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace sparkles {
+
+/* Opaque handle for a backend's per-slot recurrent/hybrid/speculative state snapshot.
+ * Backends without recurrent state (pure paged-KV Transformers) set
+ * caps().uses_state_snapshots = false and may ignore snapshot pointers. */
+using BackendSnapshot = void*;
+
+enum class BatchSpecMode : uint8_t {
+    BLOCK_SPEC = 0, /* Multi-token block/suffix drafter (e.g. DFlash2 + SuffixIndex, up to 8 tok/slot) */
+    MTP1       = 1  /* 1-step Multi-Token Prediction (1..2 tok/slot) */
+};
+
+struct BatchSpecResult {
+    static constexpr uint32_t MAX_EMIT_PER_SLOT = 8u;
+
+    /* Caller-allocated buffers: out_tokens_stride8[B * 8], out_counts[B]. */
+    int32_t*  out_tokens_stride8 = nullptr;
+    uint32_t* out_counts         = nullptr;
+    uint64_t  drafted            = 0ull;
+    uint64_t  accepted           = 0ull;
+    bool      ran_block_verify   = false;
+};
+
+struct BackendCapabilities {
+    std::string          model_arch;              /* e.g. "qwen4", "inkling2" */
+    std::string          default_model_name;      /* e.g. "Qwen4-35B-A3B" */
+    uint32_t             max_batch          = 1u;
+    uint32_t             max_ctx            = 4096u;
+    uint32_t             vocab_size         = 0u;
+    uint32_t             prefill_chunk_cap  = 0u; /* 0 = unlimited */
+    bool                 paged_kv           = false;
+    uint32_t             kv_page_tokens     = 16u;
+    uint32_t             kv_pool_pages      = 0u;
+    uint32_t             max_pages_per_seq  = 0u;
+    bool                 uses_state_snapshots = false; /* Hybrid recurrent state (GDN/PLE/Mamba/etc.) */
+    std::vector<int32_t> eos_token_ids;
+
+    /* Speculative decoding capability hints for SparklesScheduler */
+    bool                 has_speculation      = false; /* Single-user slot-0 speculative fast path */
+    bool                 has_block_spec       = false; /* Block/parallel drafter (e.g. DFlash2) */
+    bool                 has_batch_block_spec = false;
+    uint32_t             batch_block_spec_cap = 0u;
+    uint32_t             max_block_spec_emit  = BatchSpecResult::MAX_EMIT_PER_SLOT;
+    bool                 has_mtp              = false; /* Built-in MTP drafter */
+    bool                 has_batch_mtp        = false;
+    uint32_t             batch_mtp_cap        = 0u;
+    bool                 has_suffix_spec      = false; /* Per-slot CPU SuffixIndex n-gram drafter */
+
+    bool is_eos_token(int32_t tok) const {
+        for (int32_t id : eos_token_ids) {
+            if (tok == id) return true;
+        }
+        return false;
+    }
+};
+
+class SparklesBackend {
+public:
+    virtual ~SparklesBackend() = default;
+
+    /* ---- 1. Static / Runtime Capabilities & Telemetry ---- */
+    virtual const BackendCapabilities& caps() const = 0;
+    virtual double gpu_allocated_gb() const = 0;
+    virtual std::vector<HealthField> extra_health_fields() const { return {}; }
+
+    /* ---- 2. Lifecycle, CUDA Graph Warmup & Stream Sync ---- */
+    virtual bool warmup_serving_graphs(double* out_warmup_ms = nullptr) {
+        if (out_warmup_ms) *out_warmup_ms = 0.0;
+        return true;
+    }
+    virtual void sync_stream() = 0;
+
+    /* ---- 3. Slot & Paged-KV Management ---- */
+    virtual void     reset_session(uint32_t sess) = 0;
+    virtual uint32_t session_pos(uint32_t sess) const = 0;
+    virtual bool     set_session_pages(uint32_t sess, const int32_t* pages, uint32_t num_pages) = 0;
+    virtual bool     copy_kv_page(int32_t dst_page, int32_t src_page) = 0;
+
+    /* ---- 4. Opaque Hybrid / Recurrent State Snapshots ----
+     * Pure paged-KV models (uses_state_snapshots == false) need only update
+     * session_pos(sess) = restored_pos in restore_snapshot(). */
+    virtual BackendSnapshot alloc_snapshot() { return nullptr; }
+    virtual void            free_snapshot(BackendSnapshot snap) { (void)snap; }
+    virtual size_t          snapshot_bytes() const { return 0u; }
+    virtual bool            save_snapshot(uint32_t sess, BackendSnapshot snap) {
+        (void)sess; (void)snap; return true;
+    }
+    virtual bool            restore_snapshot(uint32_t sess, BackendSnapshot snap, uint32_t restored_pos) {
+        (void)sess; (void)snap; (void)restored_pos; return false;
+    }
+    virtual bool            snapshot_has_mtp(BackendSnapshot snap) const { (void)snap; return false; }
+    virtual bool            snapshot_has_block_spec(BackendSnapshot snap) const { (void)snap; return false; }
+
+    /* ---- 5. Coarse-Grained Execution Entrypoints (<= 1 call per scheduler tick) ---- */
+    virtual bool prefill_chunk(uint32_t sess,
+                               const int32_t* tokens,
+                               uint32_t T,
+                               bool compute_next_token,
+                               const SamplingParams* sampling,
+                               int32_t* next_token_out,
+                               bool init_spec_slot0 = false) = 0;
+
+    virtual bool prefill_ragged_chunks(uint32_t n_items,
+                                       const RaggedChunkItem* items,
+                                       int32_t* next_tokens_out) {
+        /* Default sequential fallback for backends that have not yet implemented a fused ragged wave. */
+        for (uint32_t i = 0u; i < n_items; ++i) {
+            int32_t tok = 0;
+            if (!prefill_chunk(items[i].sess, items[i].tokens, items[i].tok_len,
+                               items[i].compute_next_token, &items[i].sampling,
+                               items[i].compute_next_token ? &tok : nullptr,
+                               items[i].init_spec)) {
+                return false;
+            }
+            if (next_tokens_out) next_tokens_out[i] = tok;
+        }
+        return true;
+    }
+
+    virtual bool decode_batch(uint32_t B,
+                              const uint32_t* slot_ids,
+                              const int32_t* input_tokens,
+                              const SamplingParams* sampling_params,
+                              int32_t* next_tokens_out) = 0;
+
+    /* ---- 6. Optional Speculative Decoding & Suffix-Spec Hooks ---- */
+    virtual uint32_t mtp_slot_pos(uint32_t sess) const { (void)sess; return 0u; }
+    virtual bool     block_spec_slot_valid(uint32_t sess) const { (void)sess; return false; }
+
+    virtual bool spec_step_slot0(int32_t cur_tok,
+                                 uint32_t max_emit,
+                                 bool allow_mtp,
+                                 bool allow_block_spec,
+                                 std::vector<int32_t>& emitted_out,
+                                 uint64_t* out_drafted = nullptr,
+                                 uint64_t* out_accepted = nullptr) {
+        (void)cur_tok; (void)max_emit; (void)allow_mtp; (void)allow_block_spec;
+        (void)emitted_out; (void)out_drafted; (void)out_accepted;
+        return false;
+    }
+
+    virtual bool spec_step_batch(BatchSpecMode mode,
+                                 uint32_t B,
+                                 const uint32_t* slot_ids,
+                                 const int32_t* input_tokens,
+                                 const uint32_t* max_emit_per_slot,
+                                 bool allow_block_spec,
+                                 BatchSpecResult& result) {
+        (void)mode; (void)B; (void)slot_ids; (void)input_tokens;
+        (void)max_emit_per_slot; (void)allow_block_spec; (void)result;
+        return false;
+    }
+
+    virtual void suffix_reset_slot(uint32_t sess) { (void)sess; }
+    virtual void suffix_observe_slot(uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n) {
+        (void)sess; (void)start_pos; (void)tokens; (void)n;
+    }
+};
+
+} /* namespace sparkles */

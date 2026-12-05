@@ -1,10 +1,9 @@
 /*
  * Sparkles Continuous Batching Scheduler, Paged KV Block Pool, and
- * Hybrid-State Prefix / Radix Cache for Qwen/Qwen4-35B-A3B.
+ * Hybrid-State / Paged-KV Prefix / Radix Cache (Model-Agnostic Serving Shell).
  */
 
 #include "sparkles_scheduler.h"
-#include "qwen4_tokenizer.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -19,7 +18,7 @@
 
 namespace sparkles {
 
-static constexpr uint32_t PAGE_TOKENS = 16u; /* Must match qwen4::KV_PAGE_TOKENS */
+static constexpr uint32_t MAX_RADIX_PAGE_TOKENS = 64u;
 
 static FinishCode finish_reason_to_code(const std::string& reason) {
     if (reason == "stop")       return FinishCode::STOP;
@@ -200,7 +199,7 @@ struct KvPagePool {
 
 struct CheckpointEntry {
     uint64_t              id = 0ull;
-    Qwen4HybridSnapshot*  snap = nullptr;
+    BackendSnapshot       snap = nullptr;
     uint32_t              token_len = 0u;
     std::vector<int32_t>  tokens;
     std::vector<int32_t>  pages; /* All retained in KvPagePool */
@@ -210,15 +209,29 @@ struct CheckpointEntry {
 };
 
 struct PageKey {
-    std::array<int32_t, PAGE_TOKENS> tok{};
-    bool operator==(const PageKey& o) const { return tok == o.tok; }
+    uint32_t len = 0u;
+    std::array<int32_t, MAX_RADIX_PAGE_TOKENS> tok{};
+
+    static PageKey from_slice(const int32_t* ptr, uint32_t n) {
+        PageKey k{};
+        k.len = std::min(n, MAX_RADIX_PAGE_TOKENS);
+        if (k.len > 0u) {
+            memcpy(k.tok.data(), ptr, (size_t)k.len * sizeof(int32_t));
+        }
+        return k;
+    }
+
+    bool operator==(const PageKey& o) const {
+        return len == o.len &&
+               (len == 0u || memcmp(tok.data(), o.tok.data(), (size_t)len * sizeof(int32_t)) == 0);
+    }
 };
 
 struct PageKeyHash {
     size_t operator()(const PageKey& k) const noexcept {
-        uint64_t h = 14695981039346656037ULL;
-        for (int32_t v : k.tok) {
-            h ^= (uint64_t)(uint32_t)v;
+        uint64_t h = 14695981039346656037ULL ^ (uint64_t)k.len;
+        for (uint32_t i = 0u; i < k.len; ++i) {
+            h ^= (uint64_t)(uint32_t)k.tok[i];
             h *= 1099511628211ULL;
         }
         return (size_t)h;
@@ -373,7 +386,7 @@ struct ActiveRequest {
     int32_t                        cur_token         = 0;
     uint32_t                       generated_count   = 0u;
     std::vector<int32_t>           generated_tokens;
-    Qwen4SamplingParams            sampling{};
+    SamplingParams                 sampling{};
 };
 
 struct Slot {
@@ -400,16 +413,19 @@ struct Slot {
 } /* anonymous namespace */
 
 struct SparklesScheduler::Impl {
-    Qwen4Engine*    eng = nullptr;
-    SchedulerConfig cfg{};
-    uint32_t        max_batch = 1u;
-    uint32_t        max_ctx   = 4096u;
-    bool            paged_kv  = false;
+    SparklesBackend*    backend = nullptr;
+    BackendCapabilities caps{};
+    SchedulerConfig     cfg{};
+    uint32_t            max_batch         = 1u;
+    uint32_t            max_ctx           = 4096u;
+    uint32_t            page_tokens       = 16u;
+    uint32_t            max_pages_per_seq = 0u;
+    bool                paged_kv          = false;
 
     KvPagePool      page_pool;
     RadixNode       radix_root;
     std::vector<std::shared_ptr<CheckpointEntry>> checkpoints;
-    std::vector<Qwen4HybridSnapshot*> free_snapshots;
+    std::vector<BackendSnapshot> free_snapshots;
     uint64_t        lru_tick = 1ull;
     uint64_t        next_ckpt_id = 1ull;
 
@@ -433,7 +449,7 @@ struct SparklesScheduler::Impl {
     std::vector<uint32_t>            scratch_ready_slots;
     std::vector<uint32_t>            scratch_slot_ids;
     std::vector<int32_t>             scratch_in_toks;
-    std::vector<Qwen4SamplingParams> scratch_sp_arr;
+    std::vector<SamplingParams>      scratch_sp_arr;
     std::vector<int32_t>             scratch_out_toks;
     std::vector<uint32_t>            deferred_ckpt_slots;
 
@@ -441,23 +457,27 @@ struct SparklesScheduler::Impl {
     std::mutex     stats_mu;
     SchedulerStats stats{};
 
-    Impl(Qwen4Engine* e, const SchedulerConfig& c)
-        : eng(e), cfg(c)
+    Impl(SparklesBackend* b, const SchedulerConfig& c)
+        : backend(b), caps(b->caps()), cfg(c)
     {
-        max_batch = qwen4_engine_max_batch(eng);
-        max_ctx   = qwen4_engine_max_ctx(eng);
-        paged_kv  = qwen4_engine_is_paged_kv(eng);
+        max_batch         = caps.max_batch;
+        max_ctx           = caps.max_ctx;
+        paged_kv          = caps.paged_kv;
+        page_tokens       = (caps.kv_page_tokens > 0u) ? caps.kv_page_tokens : 16u;
+        max_pages_per_seq = caps.max_pages_per_seq;
         slots.resize(max_batch);
         for (uint32_t s = 0u; s < max_batch; ++s) {
             slots[s].slot_id = s;
             slots[s].state   = SlotState::FREE;
         }
         if (paged_kv) {
-            page_pool.init(qwen4_engine_kv_pool_pages(eng));
-            for (uint32_t i = 0u; i < cfg.max_prefix_checkpoints; ++i) {
-                Qwen4HybridSnapshot* snap = qwen4_engine_alloc_snapshot(eng);
-                if (!snap) break;
-                free_snapshots.push_back(snap);
+            page_pool.init(caps.kv_pool_pages);
+            if (caps.uses_state_snapshots) {
+                for (uint32_t i = 0u; i < cfg.max_prefix_checkpoints; ++i) {
+                    BackendSnapshot snap = backend->alloc_snapshot();
+                    if (!snap) break;
+                    free_snapshots.push_back(snap);
+                }
             }
         }
         update_stats_snapshot();
@@ -465,8 +485,10 @@ struct SparklesScheduler::Impl {
 
     ~Impl() {
         clear_all_caches_unlocked();
-        for (Qwen4HybridSnapshot* snap : free_snapshots) {
-            qwen4_engine_free_snapshot(snap);
+        if (caps.uses_state_snapshots) {
+            for (BackendSnapshot snap : free_snapshots) {
+                backend->free_snapshot(snap);
+            }
         }
         free_snapshots.clear();
     }
@@ -616,8 +638,7 @@ struct SparklesScheduler::Impl {
         trail.reserve(full_pages);
         RadixNode* cur = root;
         for (uint32_t pg = 0u; pg < full_pages; ++pg) {
-            PageKey key{};
-            memcpy(key.tok.data(), toks.data() + (size_t)pg * PAGE_TOKENS, PAGE_TOKENS * sizeof(int32_t));
+            PageKey key = PageKey::from_slice(toks.data() + (size_t)pg * page_tokens, page_tokens);
             auto it = cur->children.find(key);
             if (it == cur->children.end()) {
                 return;
@@ -657,11 +678,11 @@ struct SparklesScheduler::Impl {
 
         std::shared_ptr<CheckpointEntry> entry = std::move(checkpoints[best_i]);
         checkpoints.erase(checkpoints.begin() + (ptrdiff_t)best_i);
-        if ((entry->token_len % PAGE_TOKENS) == 0u && entry->token_len > 0u) {
-            prune_radix_path(&radix_root, entry->tokens, entry->token_len / PAGE_TOKENS, entry->id);
+        if ((entry->token_len % page_tokens) == 0u && entry->token_len > 0u && page_tokens <= MAX_RADIX_PAGE_TOKENS) {
+            prune_radix_path(&radix_root, entry->tokens, entry->token_len / page_tokens, entry->id);
         }
         for (int32_t p : entry->pages) page_pool.release(p);
-        if (entry->snap) {
+        if (caps.uses_state_snapshots && entry->snap) {
             free_snapshots.push_back(entry->snap);
             entry->snap = nullptr;
         }
@@ -710,14 +731,14 @@ struct SparklesScheduler::Impl {
      * Tracks persistent sl.page_table_dirty so a failed upload never loses dirtiness on fallback! */
     bool reserve_slot_pages(Slot& sl, uint32_t needed_tokens) {
         if (!paged_kv) return true;
-        const uint32_t need_pages = (needed_tokens + PAGE_TOKENS - 1u) / PAGE_TOKENS;
-        if (need_pages > qwen4_engine_max_pages_per_seq(eng)) return false;
+        const uint32_t need_pages = (needed_tokens + page_tokens - 1u) / page_tokens;
+        if (need_pages > max_pages_per_seq) return false;
 
         auto evict_cb = [&]() -> bool { return evict_for_kv_page((int32_t)sl.slot_id); };
 
         /* Copy-on-write partial tail page if shared with a cached checkpoint before writing into it! */
-        if ((sl.pos & (PAGE_TOKENS - 1u)) != 0u && !sl.pages.empty()) {
-            const uint32_t tail_idx = sl.pos / PAGE_TOKENS;
+        if ((sl.pos % page_tokens) != 0u && !sl.pages.empty()) {
+            const uint32_t tail_idx = sl.pos / page_tokens;
             if (tail_idx < sl.pages.size() && page_pool.refs(sl.pages[tail_idx]) > 1u) {
                 const int32_t old_p = sl.pages[tail_idx];
                 /* Evict until either a free page exists OR old_p becomes exclusively owned (refs == 1) */
@@ -727,8 +748,8 @@ struct SparklesScheduler::Impl {
                 if (page_pool.refs(old_p) > 1u) {
                     int32_t new_p = page_pool.alloc_one(evict_cb);
                     if (new_p < 0) return false;
-                    if (!qwen4_engine_copy_kv_page(eng, new_p, old_p)) {
-                        qwen4_engine_sync_stream(eng);
+                    if (!backend->copy_kv_page(new_p, old_p)) {
+                        backend->sync_stream();
                         page_pool.release(new_p);
                         return false;
                     }
@@ -751,8 +772,8 @@ struct SparklesScheduler::Impl {
     /* Upload dirty page table to GPU; clears page_table_dirty ONLY upon success. */
     bool upload_slot_pages(Slot& sl) {
         if (!paged_kv || !sl.page_table_dirty) return true;
-        if (!qwen4_engine_set_session_pages(eng, sl.slot_id, sl.pages.data(), (uint32_t)sl.pages.size())) {
-            qwen4_engine_sync_stream(eng);
+        if (!backend->set_session_pages(sl.slot_id, sl.pages.data(), (uint32_t)sl.pages.size())) {
+            backend->sync_stream();
             return false;
         }
         sl.page_table_dirty = false;
@@ -787,20 +808,27 @@ struct SparklesScheduler::Impl {
         }
 
         /* Acquire a Hybrid Snapshot slot (evicting LRU checkpoint if pool full, never evicting exclude_ckpt_id!) */
-        if (free_snapshots.empty()) {
-            if (!evict_one_checkpoint(exclude_ckpt_id)) return;
-            if (free_snapshots.empty()) return;
-        }
-        Qwen4HybridSnapshot* snap = free_snapshots.back();
-        free_snapshots.pop_back();
+        BackendSnapshot snap = nullptr;
+        if (caps.uses_state_snapshots) {
+            if (free_snapshots.empty()) {
+                if (!evict_one_checkpoint(exclude_ckpt_id)) return;
+                if (free_snapshots.empty()) return;
+            }
+            snap = free_snapshots.back();
+            free_snapshots.pop_back();
 
-        if (!qwen4_engine_save_snapshot(eng, sl.slot_id, snap)) {
-            qwen4_engine_sync_stream(eng);
-            free_snapshots.push_back(snap);
-            return;
+            if (!backend->save_snapshot(sl.slot_id, snap)) {
+                backend->sync_stream();
+                free_snapshots.push_back(snap);
+                return;
+            }
+        } else {
+            if (checkpoints.size() >= cfg.max_prefix_checkpoints) {
+                if (!evict_one_checkpoint(exclude_ckpt_id)) return;
+            }
         }
 
-        const uint32_t n_pages = (sl.pos + PAGE_TOKENS - 1u) / PAGE_TOKENS;
+        const uint32_t n_pages = (sl.pos + page_tokens - 1u) / page_tokens;
         auto entry = std::make_shared<CheckpointEntry>();
         entry->id             = next_ckpt_id++;
         entry->snap           = snap;
@@ -812,13 +840,12 @@ struct SparklesScheduler::Impl {
         entry->visible_bytes  = visible_bytes;
         entry->last_used_tick = ++lru_tick;
 
-        /* Also index full 16-token pages in the exact Radix Tree for fast lookup */
-        if ((sl.pos % PAGE_TOKENS) == 0u) {
+        /* Also index full pages in the exact Radix Tree for fast lookup */
+        if ((sl.pos % page_tokens) == 0u && page_tokens <= MAX_RADIX_PAGE_TOKENS) {
             RadixNode* cur = &radix_root;
-            const uint32_t full_pages = sl.pos / PAGE_TOKENS;
+            const uint32_t full_pages = sl.pos / page_tokens;
             for (uint32_t pg = 0u; pg < full_pages; ++pg) {
-                PageKey key{};
-                memcpy(key.tok.data(), sl.live_tokens.data() + (size_t)pg * PAGE_TOKENS, PAGE_TOKENS * sizeof(int32_t));
+                PageKey key = PageKey::from_slice(sl.live_tokens.data() + (size_t)pg * page_tokens, page_tokens);
                 auto it = cur->children.find(key);
                 if (it == cur->children.end()) {
                     auto node = std::make_unique<RadixNode>();
@@ -846,12 +873,11 @@ struct SparklesScheduler::Impl {
 
         /* Fast exact Radix Tree walk first to locate the deepest exact page-aligned checkpoint */
         uint64_t radix_best_id = 0ull;
-        if (req.prompt_tokens.size() > PAGE_TOKENS) {
+        if (req.prompt_tokens.size() > page_tokens && page_tokens <= MAX_RADIX_PAGE_TOKENS) {
             RadixNode* cur = &radix_root;
-            const uint32_t max_full = (uint32_t)((req.prompt_tokens.size() - 1u) / PAGE_TOKENS);
+            const uint32_t max_full = (uint32_t)((req.prompt_tokens.size() - 1u) / page_tokens);
             for (uint32_t pg = 0u; pg < max_full; ++pg) {
-                PageKey key{};
-                memcpy(key.tok.data(), req.prompt_tokens.data() + (size_t)pg * PAGE_TOKENS, PAGE_TOKENS * sizeof(int32_t));
+                PageKey key = PageKey::from_slice(req.prompt_tokens.data() + (size_t)pg * page_tokens, page_tokens);
                 auto it = cur->children.find(key);
                 if (it == cur->children.end()) break;
                 cur = it->second.get();
@@ -936,7 +962,7 @@ struct SparklesScheduler::Impl {
          * prefix hit matched above, prefer reusing an IDLE slot 0 (which will be cleanly archived
          * into the prefix cache before reset) over a FREE slot 1..max_batch-1 so solo requests
          * consistently get NVFP4 DFlash2 + SWITCH / MTP-1 / SuffixIndex! */
-        if (qwen4_engine_has_speculation(eng) && slots[0].state == SlotState::IDLE) {
+        if (caps.has_speculation && slots[0].state == SlotState::IDLE) {
             bool any_active = false;
             for (uint32_t s = 0u; s < max_batch; ++s) {
                 if (slots[s].state == SlotState::PREFILLING || slots[s].state == SlotState::DECODING) {
@@ -980,13 +1006,12 @@ struct SparklesScheduler::Impl {
 
     /* Fast O(depth) radix prefix page match counter for prefix-aware batch coalescing */
     uint32_t count_radix_prefix_pages(const std::vector<int32_t>& toks) const {
-        if (!paged_kv || toks.size() <= PAGE_TOKENS) return 0u;
+        if (!paged_kv || toks.size() <= page_tokens || page_tokens > MAX_RADIX_PAGE_TOKENS) return 0u;
         const RadixNode* cur = &radix_root;
-        const uint32_t max_full = (uint32_t)((toks.size() - 1u) / PAGE_TOKENS);
+        const uint32_t max_full = (uint32_t)((toks.size() - 1u) / page_tokens);
         uint32_t matched = 0u;
         for (uint32_t pg = 0u; pg < max_full; ++pg) {
-            PageKey key{};
-            memcpy(key.tok.data(), toks.data() + (size_t)pg * PAGE_TOKENS, PAGE_TOKENS * sizeof(int32_t));
+            PageKey key = PageKey::from_slice(toks.data() + (size_t)pg * page_tokens, page_tokens);
             auto it = cur->children.find(key);
             if (it == cur->children.end()) break;
             cur = it->second.get();
@@ -1064,7 +1089,7 @@ struct SparklesScheduler::Impl {
                         } else if (paged_kv && !checkpoints.empty()) {
                             const uint32_t rpages = count_radix_prefix_pages(cand.spec.prompt_tokens);
                             if (rpages > 0u) {
-                                score += 50000 + (int64_t)std::min<uint32_t>(rpages * PAGE_TOKENS, 32768u);
+                                score += 50000 + (int64_t)std::min<uint32_t>(rpages * page_tokens, 32768u);
                             }
                         }
                         /* Coalesce with active PREFILLING / DECODING wave sharing prompt prefix/domain */
@@ -1129,12 +1154,12 @@ struct SparklesScheduler::Impl {
          * preserved speculative KV state saves < 4 ms of prefill while sacrificing 1.3-3x decode
          * throughput. Skip tiny non-speculative checkpoints when speculation can run instead. */
         const bool req_greedy = (ar->sampling.temperature <= 0.0f) || (ar->sampling.top_k == 1u);
-        const bool need_df_spec = req_greedy && qwen4_engine_has_dflash2(eng);
-        const bool need_mtp_spec = req_greedy && qwen4_engine_has_mtp(eng) &&
-                                   (sl.slot_id == 0u || qwen4_engine_has_batch_mtp(eng));
-        const bool cp_has_spec = best_cp && best_cp->snap &&
-                                 ((need_df_spec && qwen4_engine_snapshot_has_dflash2(best_cp->snap)) ||
-                                  (!need_df_spec && need_mtp_spec && qwen4_engine_snapshot_has_mtp(best_cp->snap)));
+        const bool need_df_spec = req_greedy && caps.has_block_spec;
+        const bool need_mtp_spec = req_greedy && caps.has_mtp &&
+                                   (sl.slot_id == 0u || caps.has_batch_mtp);
+        const bool cp_has_spec = best_cp && (!caps.uses_state_snapshots || best_cp->snap != nullptr) &&
+                                 ((need_df_spec && backend->snapshot_has_block_spec(best_cp->snap)) ||
+                                  (!need_df_spec && need_mtp_spec && backend->snapshot_has_mtp(best_cp->snap)));
         if ((need_df_spec || need_mtp_spec) && best_cp && cp_hit.cached_tokens < 64u && !cp_has_spec) {
             best_cp.reset();
             cp_hit = ReuseProbeResult{};
@@ -1158,11 +1183,11 @@ struct SparklesScheduler::Impl {
             }
             ar->prefill_offset = slot_hit.cached_tokens;
             /* Live slot state already resides at sl.pos == cached_tokens!
-             * Preserve speculative state whenever MTP KV and/or DFlash2 tap ring stay strictly synced. */
-            const bool mtp_synced = sl.mtp_valid && qwen4_engine_has_mtp(eng) && sl.pos > 0u &&
-                                    (qwen4_engine_mtp_slot_pos(eng, sl.slot_id) == sl.pos - 1u);
-            const bool df_synced  = sl.df_valid && qwen4_engine_has_dflash2(eng) &&
-                                    qwen4_engine_df_slot_valid(eng, sl.slot_id);
+             * Preserve speculative state whenever MTP KV and/or block-spec tap ring stay strictly synced. */
+            const bool mtp_synced = sl.mtp_valid && caps.has_mtp && sl.pos > 0u &&
+                                    (backend->mtp_slot_pos(sl.slot_id) == sl.pos - 1u);
+            const bool df_synced  = sl.df_valid && caps.has_block_spec &&
+                                    backend->block_spec_slot_valid(sl.slot_id);
             sl.mtp_valid = mtp_synced;
             sl.df_valid  = df_synced;
             {
@@ -1176,13 +1201,16 @@ struct SparklesScheduler::Impl {
             /* Archive departing IDLE slot into prefix cache before clearing it.
              * Pin best_cp->id so archiving can NEVER evict the checkpoint we are about to restore! */
             const uint64_t pinned_cp_id = best_cp ? best_cp->id : 0ull;
-            if (sl.state == SlotState::IDLE && sl.pos >= PAGE_TOKENS) {
+            if (sl.state == SlotState::IDLE && sl.pos >= page_tokens) {
                 save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible, pinned_cp_id);
             }
             clear_slot(sl);
 
-            if (best_cp != nullptr && best_cp->snap != nullptr && cp_hit.cached_tokens > 0u) {
-                /* Restore Hybrid Checkpoint (shared KV pages + GDN/PLE + speculative snapshot) into sl! */
+            const bool cp_ready = best_cp != nullptr &&
+                                  (!caps.uses_state_snapshots || best_cp->snap != nullptr) &&
+                                  cp_hit.cached_tokens > 0u;
+            if (cp_ready) {
+                /* Restore Checkpoint (shared KV pages + optional recurrent/speculative snapshot) into sl! */
                 ar->cached_tokens = cp_hit.cached_tokens;
                 ar->visible_hit   = cp_hit.is_visible_hit;
                 if (cp_hit.is_byte_hit || cp_hit.is_visible_hit) {
@@ -1201,29 +1229,28 @@ struct SparklesScheduler::Impl {
                 sl.live_visible  = best_cp->visible_bytes;
                 sl.pos           = best_cp->token_len;
 
-                bool ok = qwen4_engine_set_session_pages(eng, sl.slot_id, sl.pages.data(), (uint32_t)sl.pages.size()) &&
-                          qwen4_engine_restore_snapshot(eng, sl.slot_id, best_cp->snap, best_cp->token_len);
-                qwen4_engine_sync_stream(eng);
+                bool ok = backend->set_session_pages(sl.slot_id, sl.pages.data(), (uint32_t)sl.pages.size()) &&
+                          backend->restore_snapshot(sl.slot_id, best_cp->snap, best_cp->token_len);
+                backend->sync_stream();
                 if (!ok) {
                     /* Fallback to cold prefill on error */
                     clear_slot(sl);
-                    qwen4_engine_reset_session(eng, sl.slot_id);
+                    backend->reset_session(sl.slot_id);
                     ar->effective_tokens = sp.prompt_tokens;
                     ar->cached_tokens    = 0u;
                     ar->prefill_offset   = 0u;
                     ar->visible_hit      = false;
-                    sl.mtp_valid = qwen4_engine_has_mtp(eng) &&
-                                   (sl.slot_id == 0u || qwen4_engine_has_batch_mtp(eng));
-                    sl.df_valid  = qwen4_engine_has_dflash2(eng);
+                    sl.mtp_valid = caps.has_mtp && (sl.slot_id == 0u || caps.has_batch_mtp);
+                    sl.df_valid  = caps.has_block_spec;
                 } else {
-                    sl.mtp_valid = qwen4_engine_has_mtp(eng) &&
-                                   qwen4_engine_snapshot_has_mtp(best_cp->snap) &&
-                                   (sl.slot_id == 0u || qwen4_engine_has_batch_mtp(eng)) &&
+                    sl.mtp_valid = caps.has_mtp &&
+                                   backend->snapshot_has_mtp(best_cp->snap) &&
+                                   (sl.slot_id == 0u || caps.has_batch_mtp) &&
                                    (sl.pos > 0u) &&
-                                   (qwen4_engine_mtp_slot_pos(eng, sl.slot_id) == sl.pos - 1u);
-                    sl.df_valid  = qwen4_engine_has_dflash2(eng) &&
-                                   qwen4_engine_snapshot_has_dflash2(best_cp->snap) &&
-                                   qwen4_engine_df_slot_valid(eng, sl.slot_id);
+                                   (backend->mtp_slot_pos(sl.slot_id) == sl.pos - 1u);
+                    sl.df_valid  = caps.has_block_spec &&
+                                   backend->snapshot_has_block_spec(best_cp->snap) &&
+                                   backend->block_spec_slot_valid(sl.slot_id);
                     std::lock_guard<std::mutex> lk(stats_mu);
                     stats.prefix_cache_hits   += 1u;
                     if (ar->visible_hit) stats.visible_cache_hits += 1u;
@@ -1231,16 +1258,15 @@ struct SparklesScheduler::Impl {
                 }
             } else {
                 /* Cold prefill */
-                qwen4_engine_reset_session(eng, sl.slot_id);
+                backend->reset_session(sl.slot_id);
                 ar->effective_tokens = sp.prompt_tokens;
                 ar->cached_tokens    = 0u;
                 ar->prefill_offset   = 0u;
                 ar->visible_hit      = false;
-                sl.mtp_valid = qwen4_engine_has_mtp(eng) &&
-                               (sl.slot_id == 0u || qwen4_engine_has_batch_mtp(eng));
-                sl.df_valid  = qwen4_engine_has_dflash2(eng);
-                if (qwen4_engine_has_suffix_spec(eng)) {
-                    qwen4_engine_suffix_reset_slot(eng, sl.slot_id);
+                sl.mtp_valid = caps.has_mtp && (sl.slot_id == 0u || caps.has_batch_mtp);
+                sl.df_valid  = caps.has_block_spec;
+                if (caps.has_suffix_spec) {
+                    backend->suffix_reset_slot(sl.slot_id);
                 }
             }
         }
@@ -1292,7 +1318,7 @@ struct SparklesScheduler::Impl {
         const size_t start = n - keep;
         for (size_t i = start; i < n; ++i) {
             const Slot& sl = slots[deferred_ckpt_slots[i]];
-            if (sl.state == SlotState::IDLE && sl.pos >= PAGE_TOKENS) {
+            if (sl.state == SlotState::IDLE && sl.pos >= page_tokens) {
                 save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible);
             }
         }
@@ -1352,7 +1378,7 @@ struct SparklesScheduler::Impl {
         if (keep_warm_idle && sl.pos > 0u) {
             sl.state = SlotState::IDLE;
             /* Archive completed turn checkpoint when paged KV prefix cache is active */
-            if (paged_kv && cfg.max_prefix_checkpoints > 0u && sl.pos >= PAGE_TOKENS) {
+            if (paged_kv && cfg.max_prefix_checkpoints > 0u && sl.pos >= page_tokens) {
                 if (defer_checkpoint) {
                     deferred_ckpt_slots.push_back(sl.slot_id);
                 } else {
@@ -1393,7 +1419,7 @@ struct SparklesScheduler::Impl {
             /* 3. Pre-tail 16-aligned checkpoint ONLY for prompts without chat turn anchors
              * (e.g., raw /v1/completions) and only when both sides stay >= 48 tokens (Tensor-Core path). */
             if (save_ckpt_type == 0u && ar.spec.turn_checkpoints.empty() && total_len >= 128u) {
-                const uint32_t pre_tail = ((total_len - 48u) / PAGE_TOKENS) * PAGE_TOKENS;
+                const uint32_t pre_tail = ((total_len - 48u) / page_tokens) * page_tokens;
                 if (pre_tail >= ar.prefill_offset + 48u && pre_tail < total_len &&
                     pre_tail <= ar.prefill_offset + chunk) {
                     chunk = pre_tail - ar.prefill_offset;
@@ -1449,9 +1475,9 @@ struct SparklesScheduler::Impl {
         if (!is_last) return;
 
         /* Prefill finished! Observe full prompt in per-slot SuffixIndex when suffix-spec active */
-        if (qwen4_engine_has_suffix_spec(eng)) {
-            qwen4_engine_suffix_reset_slot(eng, sl.slot_id);
-            qwen4_engine_suffix_observe_slot(eng, sl.slot_id, 0, sl.live_tokens.data(), (uint32_t)sl.live_tokens.size());
+        if (caps.has_suffix_spec) {
+            backend->suffix_reset_slot(sl.slot_id);
+            backend->suffix_observe_slot(sl.slot_id, 0, sl.live_tokens.data(), (uint32_t)sl.live_tokens.size());
         }
 
         if (ar.spec.max_tokens == 0u) {
@@ -1464,8 +1490,7 @@ struct SparklesScheduler::Impl {
         ar.generated_tokens.push_back(first_tok);
         ar.cur_token = first_tok;
 
-        const Qwen4Config& c = qwen4_engine_config(eng);
-        const bool is_eos = !ar.spec.ignore_eos && qwen4_is_eos_token(first_tok, c.eos_token_id_0, c.eos_token_id_1);
+        const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(first_tok);
 
         if (!is_eos) {
             TokenEvent ev{};
@@ -1484,8 +1509,8 @@ struct SparklesScheduler::Impl {
             finish_slot_request(sl, "length", true);
         } else {
             sl.state = SlotState::DECODING;
-            if (qwen4_engine_has_suffix_spec(eng)) {
-                qwen4_engine_suffix_observe_slot(eng, sl.slot_id, (int)sl.pos, &first_tok, 1u);
+            if (caps.has_suffix_spec) {
+                backend->suffix_observe_slot(sl.slot_id, (int)sl.pos, &first_tok, 1u);
             }
         }
     }
@@ -1531,18 +1556,18 @@ struct SparklesScheduler::Impl {
             sl.df_valid  = false;
         }
         int32_t first_tok = 0;
-        Qwen4SamplingParams sp_step = ar.sampling;
+        SamplingParams sp_step = ar.sampling;
         if (compute_first) ar.sampling.counter += 1ull;
 
-        const bool ok = qwen4_engine_prefill_chunk(
-            eng, sl.slot_id,
+        const bool ok = backend->prefill_chunk(
+            sl.slot_id,
             ar.effective_tokens.data() + ar.prefill_offset,
             chunk, compute_first, &sp_step,
             compute_first ? &first_tok : nullptr,
             init_spec);
 
         if (!ok) {
-            qwen4_engine_sync_stream(eng);
+            backend->sync_stream();
             finish_slot_request(sl, "error", false);
             return true;
         }
@@ -1579,7 +1604,7 @@ struct SparklesScheduler::Impl {
             return run_prefill_slice(slots[cand_slots[0]], active_decodes);
         }
 
-        const uint32_t engine_cap = qwen4_engine_prefill_chunk_cap(eng);
+        const uint32_t engine_cap = caps.prefill_chunk_cap;
         const uint32_t raw_budget = (active_decodes == 0u)
                                     ? std::max(cfg.solo_prefill_quantum, 1024u)
                                     : std::max(cfg.mixed_prefill_quantum, 16u);
@@ -1666,7 +1691,7 @@ struct SparklesScheduler::Impl {
         /* Phase 2: Upload dirty page tables, build ragged items & execute single super-batch */
         for (const WaveEntry& we : wave) {
             if (!upload_slot_pages(slots[we.slot_idx])) {
-                qwen4_engine_sync_stream(eng);
+                backend->sync_stream();
                 for (const WaveEntry& wf : wave) {
                     finish_slot_request(slots[wf.slot_idx], "error", false);
                 }
@@ -1675,7 +1700,7 @@ struct SparklesScheduler::Impl {
         }
 
         const uint32_t W = (uint32_t)wave.size();
-        std::vector<Qwen4RaggedChunkItem> items(W);
+        std::vector<RaggedChunkItem> items(W);
         std::vector<int32_t> first_toks(W, 0);
         for (uint32_t i = 0u; i < W; ++i) {
             const WaveEntry& we = wave[i];
@@ -1696,8 +1721,8 @@ struct SparklesScheduler::Impl {
             if (we.comp_tok) ar.sampling.counter += 1ull;
         }
 
-        if (!qwen4_engine_prefill_ragged_chunks(eng, W, items.data(), first_toks.data())) {
-            qwen4_engine_sync_stream(eng);
+        if (!backend->prefill_ragged_chunks(W, items.data(), first_toks.data())) {
+            backend->sync_stream();
             for (const WaveEntry& we : wave) {
                 finish_slot_request(slots[we.slot_idx], "error", false);
             }
@@ -1731,33 +1756,32 @@ struct SparklesScheduler::Impl {
         if (active_slots.empty()) return false;
 
         const uint32_t B = (uint32_t)active_slots.size();
-        const Qwen4Config& c = qwen4_engine_config(eng);
 
-        /* Fast Path A: Single-user greedy speculative decode on slot 0 (MTP / DFlash2 / SuffixIndex) */
+        /* Fast Path A: Single-user greedy speculative decode on slot 0 (MTP / block spec / SuffixIndex) */
         if (B == 1u && active_slots[0] == 0u && !any_prefilling && !any_waiting &&
-            qwen4_engine_has_speculation(eng)) {
+            caps.has_speculation) {
             Slot& sl = slots[0];
             ActiveRequest& ar = *sl.req;
             const bool is_greedy = (ar.sampling.temperature <= 0.0f) || (ar.sampling.top_k == 1u);
-            const bool can_spec = is_greedy && (sl.mtp_valid || sl.df_valid || qwen4_engine_has_suffix_spec(eng));
+            const bool can_spec = is_greedy && (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
             if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx) {
                 const uint32_t rem_emit = ar.spec.max_tokens - ar.generated_count;
-                /* Ensure lookahead KV pages for up to 8 speculative tokens */
-                const uint32_t lookahead = std::min(max_ctx, sl.pos + 8u);
+                /* Ensure lookahead KV pages for up to max_block_spec_emit speculative tokens */
+                const uint32_t lookahead = std::min(max_ctx, sl.pos + std::max(8u, caps.max_block_spec_emit));
                 if (ensure_slot_pages(sl, lookahead)) {
                     const uint32_t pos_before = sl.pos;
                     std::vector<int32_t> emitted;
                     uint64_t step_drafted = 0ull, step_accepted = 0ull;
-                    const bool ran_df = sl.df_valid && qwen4_engine_has_dflash2(eng);
-                    if (!qwen4_engine_spec_step_slot0(
-                            eng, ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
+                    const bool ran_df = sl.df_valid && caps.has_block_spec;
+                    if (!backend->spec_step_slot0(
+                            ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
                             &step_drafted, &step_accepted)) {
-                        qwen4_engine_sync_stream(eng);
+                        backend->sync_stream();
                         finish_slot_request(sl, "error", false);
                         return true;
                     }
                     if (ran_df) sl.mtp_valid = false;
-                    const uint32_t new_pos = qwen4_engine_session_pos(eng, 0u);
+                    const uint32_t new_pos = backend->session_pos(0u);
                     const uint32_t consumed = (new_pos > pos_before) ? (new_pos - pos_before) : 0u;
                     /* Record exact consumed input tokens [cur_token, emitted[0..consumed-2]] into live_tokens */
                     if (consumed >= 1u) {
@@ -1783,7 +1807,7 @@ struct SparklesScheduler::Impl {
                         ar.generated_count += 1u;
                         ar.generated_tokens.push_back(tok);
                         ar.cur_token = tok;
-                        const bool is_eos = !ar.spec.ignore_eos && qwen4_is_eos_token(tok, c.eos_token_id_0, c.eos_token_id_1);
+                        const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
                         if (!is_eos) {
                             FastTokenEvent fe{};
                             fe.token_id          = tok;
@@ -1821,13 +1845,12 @@ struct SparklesScheduler::Impl {
             }
         }
 
-        /* Fast Path A1.5: Lossless Batched DFlash2 (+ per-slot SuffixIndex) across arbitrary active
-         * slot_ids[0..B-1] (B in [2..4], Exp 7-A3). Runs ONLY when ALL B active slots are greedy
-         * (temperature <= 0 or top_k == 1); any stochastic request or B > 4 cleanly falls through
-         * to Fast Path A2 (Batched MTP-1) / Fast Path B (full LM head + GPU Radix Sampler)! */
-        if (qwen4_engine_has_batch_dflash2(eng) && B >= 2u && B <= qwen4_engine_batch_dflash2_cap(eng)) {
+        /* Fast Path A1.5: Lossless Batched Block Speculation (+ per-slot SuffixIndex) across arbitrary
+         * active slot_ids[0..B-1]. Runs ONLY when ALL B active slots are greedy; any stochastic request
+         * cleanly falls through to Fast Path A2 (Batched MTP-1) / Fast Path B (normal batched decode). */
+        if (caps.has_batch_block_spec && B >= 2u && B <= caps.batch_block_spec_cap) {
             bool all_greedy_ok  = true;
-            bool all_df_ok      = qwen4_engine_has_dflash2(eng);
+            bool all_df_ok      = caps.has_block_spec;
             bool any_multi_emit = false;
             for (uint32_t i = 0u; i < B; ++i) {
                 const Slot& sl = slots[active_slots[i]];
@@ -1840,16 +1863,15 @@ struct SparklesScheduler::Impl {
                 if (ar.spec.max_tokens - ar.generated_count >= 2u) {
                     any_multi_emit = true;
                 }
-                if (all_df_ok && (!sl.df_valid || !qwen4_engine_df_slot_valid(eng, sl.slot_id))) {
+                if (all_df_ok && (!sl.df_valid || !backend->block_spec_slot_valid(sl.slot_id))) {
                     all_df_ok = false;
                 }
             }
-            const bool use_batch_sf_only = !all_df_ok && qwen4_engine_has_suffix_spec(eng) &&
-                                           !qwen4_engine_has_batch_mtp(eng);
+            const bool use_batch_sf_only = !all_df_ok && caps.has_suffix_spec && !caps.has_batch_mtp;
             if (all_greedy_ok && any_multi_emit && (all_df_ok || use_batch_sf_only)) {
                 bool pages_ok = true;
                 for (uint32_t i = 0u; i < B; ++i) {
-                    const uint32_t lookahead = std::min(max_ctx, slots[active_slots[i]].pos + 8u);
+                    const uint32_t lookahead = std::min(max_ctx, slots[active_slots[i]].pos + BatchSpecResult::MAX_EMIT_PER_SLOT);
                     if (!reserve_slot_pages(slots[active_slots[i]], lookahead)) {
                         pages_ok = false;
                         break;
@@ -1858,7 +1880,7 @@ struct SparklesScheduler::Impl {
                 if (pages_ok) {
                     for (uint32_t i = 0u; i < B; ++i) {
                         if (!upload_slot_pages(slots[active_slots[i]])) {
-                            qwen4_engine_sync_stream(eng);
+                            backend->sync_stream();
                             for (uint32_t j = 0u; j < B; ++j) {
                                 finish_slot_request(slots[active_slots[j]], "error", false);
                             }
@@ -1869,7 +1891,7 @@ struct SparklesScheduler::Impl {
                     std::vector<uint32_t> slot_ids(B);
                     std::vector<int32_t>  in_toks(B);
                     std::vector<uint32_t> max_emits(B);
-                    std::vector<int32_t>  out_toks_8x((size_t)B * 8u, 0);
+                    std::vector<int32_t>  out_toks_8x((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
                     std::vector<uint32_t> out_cnt(B, 0u);
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
@@ -1879,13 +1901,13 @@ struct SparklesScheduler::Impl {
                         max_emits[i] = ar.spec.max_tokens - ar.generated_count;
                     }
 
-                    uint64_t step_drafted = 0ull, step_accepted = 0ull;
-                    bool ran_df_verify = false;
-                    if (!qwen4_engine_decode_slots_dflash2(
-                            eng, B, slot_ids.data(), in_toks.data(), max_emits.data(), all_df_ok,
-                            out_toks_8x.data(), out_cnt.data(),
-                            &step_drafted, &step_accepted, &ran_df_verify)) {
-                        qwen4_engine_sync_stream(eng);
+                    BatchSpecResult sres{};
+                    sres.out_tokens_stride8 = out_toks_8x.data();
+                    sres.out_counts         = out_cnt.data();
+                    if (!backend->spec_step_batch(
+                            BatchSpecMode::BLOCK_SPEC, B, slot_ids.data(), in_toks.data(),
+                            max_emits.data(), all_df_ok, sres)) {
+                        backend->sync_stream();
                         for (uint32_t i = 0u; i < B; ++i) {
                             finish_slot_request(slots[active_slots[i]], "error", false);
                         }
@@ -1898,10 +1920,10 @@ struct SparklesScheduler::Impl {
                     {
                         std::lock_guard<std::mutex> lk(stats_mu);
                         stats.total_decode_tokens += total_emitted;
-                        if (ran_df_verify) {
+                        if (sres.ran_block_verify) {
                             stats.spec_dflash2_steps    += 1u;
-                            stats.spec_drafted_tokens   += step_drafted;
-                            stats.spec_accepted_tokens  += step_accepted;
+                            stats.spec_drafted_tokens   += sres.drafted;
+                            stats.spec_accepted_tokens  += sres.accepted;
                         }
                     }
 
@@ -1909,30 +1931,29 @@ struct SparklesScheduler::Impl {
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         ActiveRequest& ar = *sl.req;
-                        if (ran_df_verify) {
+                        if (sres.ran_block_verify) {
                             sl.mtp_valid = false;
                         } else {
-                            if (!qwen4_engine_has_batch_mtp(eng)) sl.mtp_valid = false;
+                            if (!caps.has_batch_mtp) sl.mtp_valid = false;
                             sl.df_valid = false;
                         }
                         const uint32_t cnt = out_cnt[i];
                         if (cnt >= 1u) {
                             sl.live_tokens.push_back(in_toks[i]);
                             for (uint32_t k = 0u; k + 1u < cnt; ++k) {
-                                sl.live_tokens.push_back(out_toks_8x[(size_t)i * 8u + k]);
+                                sl.live_tokens.push_back(out_toks_8x[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + k]);
                             }
                         }
-                        sl.pos = qwen4_engine_session_pos(eng, sl.slot_id);
+                        sl.pos = backend->session_pos(sl.slot_id);
                         sl.last_active_ts = now;
 
                         bool finished_req = false;
                         for (uint32_t k = 0u; k < cnt; ++k) {
-                            const int32_t tok = out_toks_8x[(size_t)i * 8u + k];
+                            const int32_t tok = out_toks_8x[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + k];
                             ar.generated_count += 1u;
                             ar.generated_tokens.push_back(tok);
                             ar.cur_token = tok;
-                            const bool is_eos = !ar.spec.ignore_eos &&
-                                                qwen4_is_eos_token(tok, c.eos_token_id_0, c.eos_token_id_1);
+                            const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
                             if (!is_eos) {
                                 FastTokenEvent fe{};
                                 fe.token_id          = tok;
@@ -1967,11 +1988,9 @@ struct SparklesScheduler::Impl {
             }
         }
 
-        /* Fast Path A2: Lossless Batched MTP-1 across arbitrary active slot_ids[0..B-1] (B in [2..8]).
-         * Enforces 100% lossless sampling parity: runs ONLY when ALL B active slots are greedy
-         * (temperature <= 0 or top_k == 1) with warm synchronized MTP state; any stochastic request
-         * cleanly falls through to Fast Path B (full LM head + GPU Radix Sampler)! */
-        if (qwen4_engine_has_batch_mtp(eng) && B >= 2u && B <= qwen4_engine_batch_mtp_cap(eng)) {
+        /* Fast Path A2: Lossless Batched MTP-1 across arbitrary active slot_ids[0..B-1].
+         * Runs ONLY when ALL B active slots are greedy with warm synchronized MTP state. */
+        if (caps.has_batch_mtp && B >= 2u && B <= caps.batch_mtp_cap) {
             bool all_mtp_ok = true;
             for (uint32_t i = 0u; i < B; ++i) {
                 const Slot& sl = slots[active_slots[i]];
@@ -1979,7 +1998,7 @@ struct SparklesScheduler::Impl {
                 const bool is_greedy = (ar.sampling.temperature <= 0.0f) || (ar.sampling.top_k == 1u);
                 if (!is_greedy || !sl.mtp_valid || sl.pos == 0u || sl.pos + 2u > max_ctx ||
                     ar.generated_count >= ar.spec.max_tokens ||
-                    qwen4_engine_mtp_slot_pos(eng, sl.slot_id) != sl.pos - 1u) {
+                    backend->mtp_slot_pos(sl.slot_id) != sl.pos - 1u) {
                     all_mtp_ok = false;
                     break;
                 }
@@ -1995,7 +2014,7 @@ struct SparklesScheduler::Impl {
                 if (pages_ok) {
                     for (uint32_t i = 0u; i < B; ++i) {
                         if (!upload_slot_pages(slots[active_slots[i]])) {
-                            qwen4_engine_sync_stream(eng);
+                            backend->sync_stream();
                             for (uint32_t j = 0u; j < B; ++j) {
                                 finish_slot_request(slots[active_slots[j]], "error", false);
                             }
@@ -2005,8 +2024,7 @@ struct SparklesScheduler::Impl {
 
                     std::vector<uint32_t> slot_ids(B);
                     std::vector<int32_t>  in_toks(B);
-                    std::vector<int32_t>  out_tok0(B, 0);
-                    std::vector<int32_t>  out_tok1(B, 0);
+                    std::vector<int32_t>  out_toks_8x((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
                     std::vector<uint32_t> out_cnt(B, 0u);
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
@@ -2015,12 +2033,13 @@ struct SparklesScheduler::Impl {
                         sl.df_valid = false;
                     }
 
-                    uint64_t step_drafted = 0ull, step_accepted = 0ull;
-                    if (!qwen4_engine_decode_slots_mtp1(
-                            eng, B, slot_ids.data(), in_toks.data(),
-                            out_tok0.data(), out_tok1.data(), out_cnt.data(),
-                            &step_drafted, &step_accepted)) {
-                        qwen4_engine_sync_stream(eng);
+                    BatchSpecResult sres{};
+                    sres.out_tokens_stride8 = out_toks_8x.data();
+                    sres.out_counts         = out_cnt.data();
+                    if (!backend->spec_step_batch(
+                            BatchSpecMode::MTP1, B, slot_ids.data(), in_toks.data(),
+                            nullptr, false, sres)) {
+                        backend->sync_stream();
                         for (uint32_t i = 0u; i < B; ++i) {
                             finish_slot_request(slots[active_slots[i]], "error", false);
                         }
@@ -2034,8 +2053,8 @@ struct SparklesScheduler::Impl {
                         std::lock_guard<std::mutex> lk(stats_mu);
                         stats.total_decode_tokens  += total_emitted;
                         stats.spec_batch_mtp_steps += 1u;
-                        stats.spec_drafted_tokens  += step_drafted;
-                        stats.spec_accepted_tokens += step_accepted;
+                        stats.spec_drafted_tokens  += sres.drafted;
+                        stats.spec_accepted_tokens += sres.accepted;
                     }
 
                     EventWakeup* batch_wake = nullptr;
@@ -2043,26 +2062,25 @@ struct SparklesScheduler::Impl {
                         Slot& sl = slots[active_slots[i]];
                         ActiveRequest& ar = *sl.req;
                         const uint32_t cnt = out_cnt[i];
+                        const int32_t* row_toks = &out_toks_8x[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT];
                         /* Record exact consumed input tokens into sl.live_tokens:
                          * - Always in_toks[i] (evaluated at pos0)
-                         * - Plus out_tok0[i] when cnt == 2 (evaluated at pos0 + 1 and accepted!) */
+                         * - Plus row_toks[0] when cnt == 2 (evaluated at pos0 + 1 and accepted!) */
                         sl.live_tokens.push_back(in_toks[i]);
-                        if (cnt == 2u) sl.live_tokens.push_back(out_tok0[i]);
-                        sl.pos = qwen4_engine_session_pos(eng, sl.slot_id);
+                        if (cnt == 2u) sl.live_tokens.push_back(row_toks[0]);
+                        sl.pos = backend->session_pos(sl.slot_id);
                         sl.last_active_ts = now;
 
-                        const int32_t toks[2] = {out_tok0[i], out_tok1[i]};
                         bool finished_req = false;
                         for (uint32_t k = 0u; k < cnt; ++k) {
-                            const int32_t tok = toks[k];
+                            const int32_t tok = row_toks[k];
                             ar.generated_count += 1u;
                             ar.generated_tokens.push_back(tok);
                             ar.cur_token = tok;
-                            const bool is_eos = !ar.spec.ignore_eos &&
-                                                qwen4_is_eos_token(tok, c.eos_token_id_0, c.eos_token_id_1);
+                            const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
                             if (!is_eos) {
-                                if (qwen4_engine_has_suffix_spec(eng)) {
-                                    qwen4_engine_suffix_observe_slot(eng, sl.slot_id, (int)(sl.pos - (cnt - 1u - k)), &tok, 1u);
+                                if (caps.has_suffix_spec) {
+                                    backend->suffix_observe_slot(sl.slot_id, (int)(sl.pos - (cnt - 1u - k)), &tok, 1u);
                                 }
                                 FastTokenEvent fe{};
                                 fe.token_id          = tok;
@@ -2129,7 +2147,7 @@ struct SparklesScheduler::Impl {
         for (uint32_t i = 0u; i < B_run; ++i) {
             Slot& sl = slots[ready_slots[i]];
             if (!upload_slot_pages(sl)) {
-                qwen4_engine_sync_stream(eng);
+                backend->sync_stream();
                 for (uint32_t j = 0u; j < B_run; ++j) {
                     finish_slot_request(slots[ready_slots[j]], "error", false);
                 }
@@ -2145,16 +2163,15 @@ struct SparklesScheduler::Impl {
             sp_arr[i]   = ar.sampling;
             ar.sampling.counter += 1ull;
             /* When batched MTP is not active, Fast Path B does not maintain MTP KV caches.
-             * When batched MTP IS active, qwen4_engine_decode_slots advances warm MTP caches
-             * in lockstep so sl.mtp_valid stays synchronized for subsequent Batched MTP-1 steps! */
-            if (!qwen4_engine_has_batch_mtp(eng)) {
+             * When batched MTP IS active, decode_batch advances warm MTP caches in lockstep. */
+            if (!caps.has_batch_mtp) {
                 sl.mtp_valid = false;
             }
             sl.df_valid = false;
         }
 
-        if (!qwen4_engine_decode_slots(eng, B_run, slot_ids.data(), in_toks.data(), sp_arr.data(), out_toks.data())) {
-            qwen4_engine_sync_stream(eng);
+        if (!backend->decode_batch(B_run, slot_ids.data(), in_toks.data(), sp_arr.data(), out_toks.data())) {
+            backend->sync_stream();
             for (uint32_t i = 0u; i < B_run; ++i) {
                 finish_slot_request(slots[ready_slots[i]], "error", false);
             }
@@ -2173,9 +2190,9 @@ struct SparklesScheduler::Impl {
             ActiveRequest& ar = *sl.req;
             /* in_toks[i] was just evaluated into slot sl! */
             sl.live_tokens.push_back(in_toks[i]);
-            sl.pos = qwen4_engine_session_pos(eng, sl.slot_id);
-            if (sl.mtp_valid && qwen4_engine_has_batch_mtp(eng)) {
-                sl.mtp_valid = (sl.pos > 0u) && (qwen4_engine_mtp_slot_pos(eng, sl.slot_id) == sl.pos - 1u);
+            sl.pos = backend->session_pos(sl.slot_id);
+            if (sl.mtp_valid && caps.has_batch_mtp) {
+                sl.mtp_valid = (sl.pos > 0u) && (backend->mtp_slot_pos(sl.slot_id) == sl.pos - 1u);
             }
             sl.last_active_ts = now;
 
@@ -2184,10 +2201,10 @@ struct SparklesScheduler::Impl {
             ar.generated_tokens.push_back(nt);
             ar.cur_token = nt;
 
-            const bool is_eos = !ar.spec.ignore_eos && qwen4_is_eos_token(nt, c.eos_token_id_0, c.eos_token_id_1);
+            const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(nt);
             if (!is_eos) {
-                if (qwen4_engine_has_suffix_spec(eng)) {
-                    qwen4_engine_suffix_observe_slot(eng, sl.slot_id, (int)sl.pos, &nt, 1u);
+                if (caps.has_suffix_spec) {
+                    backend->suffix_observe_slot(sl.slot_id, (int)sl.pos, &nt, 1u);
                 }
                 FastTokenEvent fe{};
                 fe.token_id          = nt;
@@ -2338,12 +2355,20 @@ struct SparklesScheduler::Impl {
     }
 };
 
-SparklesScheduler::SparklesScheduler(Qwen4Engine* engine, const SchedulerConfig& cfg)
-    : eng_(engine), impl_(std::make_unique<Impl>(engine, cfg))
+SparklesScheduler::SparklesScheduler(SparklesBackend* backend, const SchedulerConfig& cfg)
+    : backend_(backend), impl_(std::make_unique<Impl>(backend, cfg))
+{}
+
+SparklesScheduler::SparklesScheduler(std::unique_ptr<SparklesBackend> backend, const SchedulerConfig& cfg)
+    : owned_backend_(std::move(backend)),
+      backend_(owned_backend_.get()),
+      impl_(std::make_unique<Impl>(backend_, cfg))
 {}
 
 SparklesScheduler::~SparklesScheduler() {
     stop();
+    impl_.reset();
+    owned_backend_.reset();
 }
 
 void SparklesScheduler::start() {
@@ -2419,8 +2444,8 @@ std::shared_ptr<RequestHandle> SparklesScheduler::submit(RequestSpec spec) {
         }
         auto ar = std::make_unique<ActiveRequest>();
         ar->id          = handle->id;
-        ar->prefix_hash = hash_token_prefix(spec.prompt_tokens, PAGE_TOKENS);
-        ar->domain_hash = hash_token_prefix(spec.prompt_tokens, PAGE_TOKENS * 4u);
+        ar->prefix_hash = hash_token_prefix(spec.prompt_tokens, impl_->page_tokens);
+        ar->domain_hash = hash_token_prefix(spec.prompt_tokens, impl_->page_tokens * 4u);
         ar->enqueue_ts  = mono_sec();
         ar->spec        = std::move(spec);
         ar->handle      = handle;

@@ -1,32 +1,27 @@
 #pragma once
 /*
  * Sparkles Continuous Batching Scheduler, Paged KV Block Pool, and
- * Hybrid-State Prefix / Radix Cache for Qwen/Qwen4-35B-A3B.
+ * Hybrid-State / Paged-KV Prefix / Radix Cache (Model-Agnostic Serving Shell).
  *
- * Implements:
+ * Operates behind the coarse-grained per-step SparklesBackend interface:
  *   1. Dynamic slot lifecycle (0..max_batch-1) with warm IDLE state retention.
- *   2. Paged QSA KV + Indexer block pool (16 tokens / 4 indexer blocks per page)
- *      with zero-copy refcounted sharing and partial-tail copy-on-write.
- *   3. Hybrid-State Prefix / Radix Cache synchronizing:
- *        - QSA KV + indexer pages
- *        - 30 GDN recurrent states + conv histories
- *        - Layer-1 PLE dilated conv history + prev n-gram tokens
- *        - Pending QSA ik_cache tail frames (exact arbitrary turn boundaries!)
+ *   2. Paged KV block pool (kv_page_tokens per page) with zero-copy refcounted
+ *      sharing and partial-tail copy-on-write.
+ *   3. Prefix / Radix Cache synchronizing KV pages + optional opaque backend
+ *      recurrent/speculative state snapshots (e.g., GDN/PLE/MTP/DFlash2 on Qwen4,
+ *      or pure KV-only checkpoints on standard Transformer/MoE backends),
  *      with LRU eviction, bounded pruned Radix Tree, exact token-ID matching,
  *      canonical boundary-validated rendered-byte & visible-transcript matching.
  *   4. Unified 3-tier reuse- & staleness-aware slot affinity routing:
  *        - score > 0: longest live reusable prefix in an IDLE slot (0 ms restore!)
  *        - score == 0: FREE slot (lowest index first -> slot 0 spec affinity)
  *        - score < 0: stale IDLE (>1 hr, oldest first), else shortest live prefix
- *   5. Two-speed adaptive prefill quantum + decode-priority round-robin:
- *        - active_decodes == 0: full-throughput solo chunk (>= 1024..2048 tok)
- *        - active_decodes > 0: small mixed quantum (--prefill-quantum, 128..512 tok),
- *          decode-priority, round-robin across waiting prefills.
- *   6. Automatic single-user speculative fast path (--mtp / --dflash2 / --suffix-spec)
- *      with clean mode transition to CUDA-Graph batched decode (B=1..32).
+ *   5. Two-speed adaptive prefill quantum + decode-priority round-robin + ragged wave.
+ *   6. Automatic single-user and batched speculative fast paths when advertised by
+ *      BackendCapabilities, with clean fallback to batched decode.
  */
 
-#include "qwen4_config.h"
+#include "core/sparkles_backend.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -117,7 +112,7 @@ struct RequestSpec {
     std::vector<KeyBoundary> visible_boundaries;  /* Safe protocol boundaries in visible_bytes (chat) */
 
     uint32_t                 max_tokens = 256u;
-    Qwen4SamplingParams      sampling{};
+    SamplingParams           sampling{};
     bool                     ignore_eos = false;
 
     /* Optional callbacks for uniform raw suffix tokenization & post-turn visible-key construction */
@@ -193,7 +188,8 @@ struct SchedulerStats {
 
 class SparklesScheduler {
 public:
-    SparklesScheduler(Qwen4Engine* engine, const SchedulerConfig& cfg = SchedulerConfig{});
+    explicit SparklesScheduler(SparklesBackend* backend, const SchedulerConfig& cfg = SchedulerConfig{});
+    explicit SparklesScheduler(std::unique_ptr<SparklesBackend> backend, const SchedulerConfig& cfg = SchedulerConfig{});
     ~SparklesScheduler();
 
     SparklesScheduler(const SparklesScheduler&) = delete;
@@ -215,11 +211,12 @@ public:
     void clear_caches();
 
     SchedulerStats stats();
-    const Qwen4Engine* engine() const { return eng_; }
+    const SparklesBackend* backend() const { return backend_; }
 
 private:
     struct Impl;
-    Qwen4Engine* eng_;
+    std::unique_ptr<SparklesBackend> owned_backend_;
+    SparklesBackend* backend_ = nullptr;
     std::unique_ptr<Impl> impl_;
 };
 

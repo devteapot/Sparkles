@@ -1566,4 +1566,38 @@ StreamTextDecoder::Delta StreamTextDecoder::finish() {
     return d;
 }
 
+std::string Qwen4Tokenizer::summary_info() const {
+    char buf[160];
+    snprintf(buf, sizeof(buf), "vocab=%u, eos=%d, think=%d/%d, tool_call=%d/%d",
+             vocab_size(), eos_id(),
+             think_open_id(), think_close_id(),
+             tool_call_open_id(), tool_call_close_id());
+    return std::string(buf);
+}
+
+void Qwen4Tokenizer::annotate_jinja_render(RenderedChat& rendered) const {
+    rendered.thinking_prefilled_open =
+        (!rendered.token_ids.empty() && rendered.token_ids.back() == think_open_id_);
+    for (size_t i = 1u; i < rendered.token_ids.size(); ++i) {
+        if (rendered.token_ids[i] == im_start_id_) {
+            rendered.turn_token_offsets.push_back((uint32_t)i);
+        }
+    }
+}
+
+std::unique_ptr<SparklesStreamDecoder> Qwen4Tokenizer::create_stream_decoder(
+    const StreamDecoderOptions& opts) const
+{
+    return std::make_unique<StreamTextDecoder>(
+        this,
+        opts.start_in_think,
+        opts.stop_seqs,
+        opts.skip_special_in_text,
+        opts.split_think,
+        opts.parse_tool_calls,
+        opts.tool_param_types,
+        opts.call_id_seed,
+        opts.tool_policy);
+}
+
 } /* namespace sparkles */
