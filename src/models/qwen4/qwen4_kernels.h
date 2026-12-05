@@ -668,7 +668,8 @@ bool launch_qsa_idx_score_select_tiled_fp8_tc(
     const float* d_iqn, const uint8_t* block_key, const float* block_key_scale,
     void* d_scratch, uint64_t scratch_bytes,
     uint32_t T, uint32_t pos0, cudaStream_t stream,
-    const int32_t* page_table = nullptr);
+    const int32_t* page_table = nullptr,
+    const uint8_t* coarse_key = nullptr, const float* coarse_scale = nullptr);
 
 void launch_qsa_group_union_blocks(
     int32_t* d_union_blk, uint8_t* d_union_mask, uint32_t* d_union_cnt,

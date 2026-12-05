@@ -1877,7 +1877,9 @@ static bool run_qsa_block(
                         mq4_sel_blocks, eng->d_is_sparse, eng->d_iqn,
                         (const uint8_t*)block_key, block_key_scale,
                         eng->d_idx_scores, idx_scratch_bytes,
-                        T, pos0, eng->stream, page_table)) {
+                        T, pos0, eng->stream, page_table,
+                        (!page_table ? coarse_key : nullptr),
+                        (!page_table ? coarse_scale : nullptr))) {
                     fprintf(stderr, "QSA online tiled FP8-TC indexer launch failed\n");
                     return false;
                 }
