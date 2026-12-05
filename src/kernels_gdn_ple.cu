@@ -2370,17 +2370,20 @@ static __global__ void __launch_bounds__(128, 4) gdn_wy_shared_gram_f16_ragged_k
     float* __restrict__ d_gram,
     const __half* __restrict__ qkv_f16,
     const RaggedPrefillPlan* __restrict__ plan,
+    uint32_t s_start, uint32_t c_start, uint32_t c_step,
     uint32_t Hk, uint32_t Hv)
 {
-    const uint32_t si = blockIdx.z;
+    const uint32_t lsi = blockIdx.z;
+    const uint32_t si  = s_start + lsi;
     if (si >= plan->n_seqs) return;
     const RaggedPrefillSeq seq = plan->seqs[si];
-    const uint32_t c  = blockIdx.x;
+    const uint32_t lc = blockIdx.x;
+    const uint32_t c  = c_start + lc;
     if (c >= seq.wy_chunks) return;
 
     const uint32_t kh   = blockIdx.y;
     const uint32_t t0   = c * 32u;
-    const uint32_t gc   = seq.wy_chunk_off + c;
+    const uint32_t gc   = lsi * c_step + lc;
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -2460,17 +2463,20 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_prep_wu_f16_ragged_kerne
     const float* __restrict__ neg_exp_A,
     const float* __restrict__ dt_bias,
     const RaggedPrefillPlan* __restrict__ plan,
+    uint32_t s_start, uint32_t c_start, uint32_t c_step,
     uint32_t Hk, uint32_t Hv, bool vhead_tiled)
 {
-    const uint32_t si = blockIdx.z;
+    const uint32_t lsi = blockIdx.z;
+    const uint32_t si  = s_start + lsi;
     if (si >= plan->n_seqs) return;
     const RaggedPrefillSeq seq = plan->seqs[si];
-    const uint32_t c  = blockIdx.x;
+    const uint32_t lc = blockIdx.x;
+    const uint32_t c  = c_start + lc;
     if (c >= seq.wy_chunks) return;
 
     const uint32_t h    = blockIdx.y;
     const uint32_t t0   = c * 32u;
-    const uint32_t gc   = seq.wy_chunk_off + c;
+    const uint32_t gc   = lsi * c_step + lc;
     const uint32_t T_seq = seq.tok_len;
     const uint32_t t_base = seq.tok_offset;
     const uint32_t valid = (t0 < T_seq) ? min(32u, T_seq - t0) : 0u;
@@ -2661,15 +2667,17 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_ragged
     const __half* __restrict__ d_QK_dec,
     const float* __restrict__ d_G,
     const RaggedPrefillPlan* __restrict__ plan,
+    uint32_t s_start, uint32_t c_start, uint32_t c_step,
     uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t state_stride)
 {
-    const uint32_t si = blockIdx.z;
+    const uint32_t lsi = blockIdx.z;
+    const uint32_t si  = s_start + lsi;
     if (si >= plan->n_seqs) return;
     const RaggedPrefillSeq seq = plan->seqs[si];
-    const uint32_t T_seq      = seq.tok_len;
-    const uint32_t t_base     = seq.tok_offset;
-    const uint32_t num_chunks = seq.wy_chunks;
-    const uint32_t gc_base    = seq.wy_chunk_off;
+    const uint32_t T_seq  = seq.tok_len;
+    const uint32_t t_base = seq.tok_offset;
+    const uint32_t c_end  = min(seq.wy_chunks, c_start + c_step);
+    if (c_start >= c_end) return;
     float* state = state_all + (uint64_t)seq.sess * state_stride;
 
     const uint32_t v0   = blockIdx.x * 32u;
@@ -2717,9 +2725,9 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_ragged
     const uint32_t ldm_at_row = ((lane >> 4) * 8u) + (lane & 7u);
     const uint32_t ldm_at_c8  = ((lane >> 3) & 1u) * 8u;
 
-    for (uint32_t c = 0u; c < num_chunks; ++c) {
+    for (uint32_t c = c_start; c < c_end; ++c) {
         const uint32_t t0 = c * 32u;
-        const uint32_t gc = gc_base + c;
+        const uint32_t gc = lsi * c_step + (c - c_start);
         const uint32_t valid = min(32u, T_seq - t0);
         const uint64_t ch_off = ((uint64_t)gc * Hv + h) * (32ull * 128ull);
         const __half* W_in  = d_W  + ch_off;
@@ -2854,7 +2862,7 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_ragged
                 mma_m16n8k16_f16_f32(s0[ks], s1[ks], s2[ks], s3[ks], a0, a1, a2, a3, b0, b1);
             }
         }
-        if (c + 1u < num_chunks) __syncthreads();
+        if (c + 1u < c_end) __syncthreads();
     }
 
     #pragma unroll
@@ -3482,18 +3490,18 @@ void launch_gdn_wy_tc_f16_ragged(
     __half* d_lin_o_f16, float* lin_state_all, const __half* qkv_f16,
     const float* ga_raw, const float* gb_raw, const float* neg_exp_A, const float* dt_bias,
     float* d_gram, __half* d_W, __half* d_U0, __half* d_QK_dec, float* d_G,
-    const RaggedPrefillPlan* d_plan, uint32_t n_seqs, uint32_t max_seq_wy_chunks,
+    const RaggedPrefillPlan* d_plan, uint32_t s_start, uint32_t s_count, uint32_t c_start, uint32_t c_step,
     uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t state_stride, cudaStream_t stream)
 {
-    if (n_seqs == 0u || max_seq_wy_chunks == 0u) return;
-    gdn_wy_shared_gram_f16_ragged_kernel<<<dim3(max_seq_wy_chunks, Hk, n_seqs), 128, 0, stream>>>(
-        d_gram, qkv_f16, d_plan, Hk, Hv);
-    gdn_wy_prep_wu_f16_ragged_kernel<<<dim3(max_seq_wy_chunks, Hv, n_seqs), 128, 0, stream>>>(
+    if (s_count == 0u || c_step == 0u) return;
+    gdn_wy_shared_gram_f16_ragged_kernel<<<dim3(c_step, Hk, s_count), 128, 0, stream>>>(
+        d_gram, qkv_f16, d_plan, s_start, c_start, c_step, Hk, Hv);
+    gdn_wy_prep_wu_f16_ragged_kernel<<<dim3(c_step, Hv, s_count), 128, 0, stream>>>(
         d_W, d_U0, d_QK_dec, d_G, d_gram, qkv_f16, ga_raw, gb_raw, neg_exp_A, dt_bias,
-        d_plan, Hk, Hv, vhead_tiled);
-    gdn_wy_recurrence_tc_f16_ragged_kernel<<<dim3(4u, Hv, n_seqs), 128, 0, stream>>>(
+        d_plan, s_start, c_start, c_step, Hk, Hv, vhead_tiled);
+    gdn_wy_recurrence_tc_f16_ragged_kernel<<<dim3(4u, Hv, s_count), 128, 0, stream>>>(
         d_lin_o_f16, lin_state_all, qkv_f16, d_W, d_U0, d_QK_dec, d_G,
-        d_plan, Hk, Hv, vhead_tiled, state_stride);
+        d_plan, s_start, c_start, c_step, Hk, Hv, vhead_tiled, state_stride);
 }
 
 bool launch_gdn_scan(

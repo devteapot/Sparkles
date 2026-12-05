@@ -494,7 +494,7 @@ void launch_gdn_wy_tc_f16_ragged(
     __half* d_lin_o_f16, float* lin_state_all, const __half* qkv_f16,
     const float* ga_raw, const float* gb_raw, const float* neg_exp_A, const float* dt_bias,
     float* d_gram, __half* d_W, __half* d_U0, __half* d_QK_dec, float* d_G,
-    const RaggedPrefillPlan* d_plan, uint32_t n_seqs, uint32_t max_seq_wy_chunks,
+    const RaggedPrefillPlan* d_plan, uint32_t s_start, uint32_t s_count, uint32_t c_start, uint32_t c_step,
     uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t state_stride, cudaStream_t stream);
 
 bool launch_gdn_scan(

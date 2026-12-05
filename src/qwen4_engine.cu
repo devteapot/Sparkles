@@ -1301,12 +1301,14 @@ static bool run_gdn_block(
          ((E & 15u) == 0u) && ((conv_dim & 15u) == 0u) && ((v_dim & 15u) == 0u) &&
          z_ok && qkv_ok && o_ok);
 
+    constexpr uint32_t WY_L2_CHUNKS = 16u; /* 512 tokens -> 11.1 MiB WY scratch + 2 MiB state < 24 MiB L2! */
     const uint32_t wy_chunks = (T + 31u) >> 5;
-    const uint64_t wy_gram_b = (uint64_t)wy_chunks * Hk * 2ull * 1024ull * sizeof(float);
-    const uint64_t wy_W_b    = (uint64_t)wy_chunks * Hv * 32ull * 128ull * sizeof(__half);
+    const uint32_t wy_slots  = std::min(wy_chunks, WY_L2_CHUNKS);
+    const uint64_t wy_gram_b = (uint64_t)wy_slots * Hk * 2ull * 1024ull * sizeof(float);
+    const uint64_t wy_W_b    = (uint64_t)wy_slots * Hv * 32ull * 128ull * sizeof(__half);
     const uint64_t wy_U0_b   = wy_W_b;
-    const uint64_t wy_QK_b   = (uint64_t)wy_chunks * Hv * 1024ull * sizeof(__half);
-    const uint64_t wy_G_b    = (uint64_t)wy_chunks * Hv * 32ull * sizeof(float);
+    const uint64_t wy_QK_b   = (uint64_t)wy_slots * Hv * 1024ull * sizeof(__half);
+    const uint64_t wy_G_b    = (uint64_t)wy_slots * Hv * 32ull * sizeof(float);
     const uint64_t wy_need_b = q4gb10_align_up(wy_gram_b, 256ull) + q4gb10_align_up(wy_W_b, 256ull) +
                                q4gb10_align_up(wy_U0_b, 256ull)   + q4gb10_align_up(wy_QK_b, 256ull) +
                                q4gb10_align_up(wy_G_b, 256ull);
@@ -1456,16 +1458,29 @@ static bool run_gdn_block(
         __half* d_QK_dec = (__half*)base; base += q4gb10_align_up(wy_QK_b, 256ull);
         float*  d_G      = (float*)base;
 
+        const uint32_t strip_toks = WY_L2_CHUNKS * 32u;
         if (gdn_qkv_f16_done) {
-            launch_gdn_wy_tc_f16(
-                (__half*)eng->d_lin_o, lin_state, (const __half*)qkv_buf,
-                eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias,
-                d_gram, d_W, d_U0, d_QK_dec, d_G, wy_chunks, T, Hk, Hv, gdn.vhead_tiled, eng->stream);
+            for (uint32_t t0 = 0u; t0 < T; t0 += strip_toks) {
+                const uint32_t st_T  = std::min(strip_toks, T - t0);
+                const uint32_t st_ch = (st_T + 31u) >> 5;
+                launch_gdn_wy_tc_f16(
+                    (__half*)eng->d_lin_o + (uint64_t)t0 * v_dim, lin_state,
+                    (const __half*)qkv_buf + (uint64_t)t0 * conv_dim,
+                    eng->d_ga + (uint64_t)t0 * Hv, eng->d_gb + (uint64_t)t0 * Hv,
+                    gdn.neg_exp_A_log, gdn.dt_bias,
+                    d_gram, d_W, d_U0, d_QK_dec, d_G, st_ch, st_T, Hk, Hv, gdn.vhead_tiled, eng->stream);
+            }
             lin_o_is_f16 = true;
         } else {
-            launch_gdn_wy_tc(
-                eng->d_lin_o, lin_state, qkv_buf, eng->d_ga, eng->d_gb,
-                d_gram, d_W, d_U0, d_QK_dec, d_G, wy_chunks, T, Hk, Hv, gdn.vhead_tiled, eng->stream);
+            for (uint32_t t0 = 0u; t0 < T; t0 += strip_toks) {
+                const uint32_t st_T  = std::min(strip_toks, T - t0);
+                const uint32_t st_ch = (st_T + 31u) >> 5;
+                launch_gdn_wy_tc(
+                    eng->d_lin_o + (uint64_t)t0 * v_dim, lin_state,
+                    qkv_buf + (uint64_t)t0 * conv_dim,
+                    eng->d_ga + (uint64_t)t0 * Hv, eng->d_gb + (uint64_t)t0 * Hv,
+                    d_gram, d_W, d_U0, d_QK_dec, d_G, st_ch, st_T, Hk, Hv, gdn.vhead_tiled, eng->stream);
+            }
         }
     } else {
         if (!launch_gdn_scan(
@@ -2748,12 +2763,15 @@ static bool run_gdn_block_ragged(
          ((E & 15u) == 0u) && ((conv_dim & 15u) == 0u) && ((v_dim & 15u) == 0u) &&
          z_ok && qkv_ok && o_ok);
 
-    const uint32_t wy_chunks = plan.total_wy_chunks;
-    const uint64_t wy_gram_b = (uint64_t)wy_chunks * Hk * 2ull * 1024ull * sizeof(float);
-    const uint64_t wy_W_b    = (uint64_t)wy_chunks * Hv * 32ull * 128ull * sizeof(__half);
+    /* L2-hot ragged WY micro-tiling: process <=2 seqs x 8 chunks = 16 slots (11.6 MiB WY + 4 MiB state < 24 MiB L2!) */
+    const uint32_t wy_s_step = std::min(plan.n_seqs, 2u);
+    const uint32_t wy_c_step = std::min(plan.max_seq_wy_chunks, (wy_s_step == 1u) ? 16u : 8u);
+    const uint32_t wy_slots  = wy_s_step * wy_c_step;
+    const uint64_t wy_gram_b = (uint64_t)wy_slots * Hk * 2ull * 1024ull * sizeof(float);
+    const uint64_t wy_W_b    = (uint64_t)wy_slots * Hv * 32ull * 128ull * sizeof(__half);
     const uint64_t wy_U0_b   = wy_W_b;
-    const uint64_t wy_QK_b   = (uint64_t)wy_chunks * Hv * 1024ull * sizeof(__half);
-    const uint64_t wy_G_b    = (uint64_t)wy_chunks * Hv * 32ull * sizeof(float);
+    const uint64_t wy_QK_b   = (uint64_t)wy_slots * Hv * 1024ull * sizeof(__half);
+    const uint64_t wy_G_b    = (uint64_t)wy_slots * Hv * 32ull * sizeof(float);
     const uint64_t wy_need_b = q4gb10_align_up(wy_gram_b, 256ull) + q4gb10_align_up(wy_W_b, 256ull) +
                                q4gb10_align_up(wy_U0_b, 256ull)   + q4gb10_align_up(wy_QK_b, 256ull) +
                                q4gb10_align_up(wy_G_b, 256ull);
@@ -2868,12 +2886,22 @@ static bool run_gdn_block_ragged(
         __half* d_QK_dec = (__half*)base; base += q4gb10_align_up(wy_QK_b, 256ull);
         float*  d_G      = (float*)base;
 
-        launch_gdn_wy_tc_f16_ragged(
-            (__half*)eng->d_lin_o, eng->d_lin_state[il], (const __half*)qkv_buf,
-            eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias,
-            d_gram, d_W, d_U0, d_QK_dec, d_G,
-            eng->d_ragged_plan, plan.n_seqs, plan.max_seq_wy_chunks,
-            Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride, eng->stream);
+        for (uint32_t s0 = 0u; s0 < plan.n_seqs; s0 += wy_s_step) {
+            const uint32_t cur_s = std::min(wy_s_step, plan.n_seqs - s0);
+            uint32_t grp_max_ch = 0u;
+            for (uint32_t k = 0u; k < cur_s; ++k) {
+                if (plan.seqs[s0 + k].wy_chunks > grp_max_ch) grp_max_ch = plan.seqs[s0 + k].wy_chunks;
+            }
+            for (uint32_t c0 = 0u; c0 < grp_max_ch; c0 += wy_c_step) {
+                const uint32_t cur_step = std::min(wy_c_step, grp_max_ch - c0);
+                launch_gdn_wy_tc_f16_ragged(
+                    (__half*)eng->d_lin_o, eng->d_lin_state[il], (const __half*)qkv_buf,
+                    eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias,
+                    d_gram, d_W, d_U0, d_QK_dec, d_G,
+                    eng->d_ragged_plan, s0, cur_s, c0, cur_step,
+                    Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride, eng->stream);
+            }
+        }
         lin_o_is_f16 = true;
     } else {
         for (uint32_t si = 0; si < plan.n_seqs; ++si) {
