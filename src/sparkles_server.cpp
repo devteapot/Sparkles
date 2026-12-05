@@ -450,12 +450,12 @@ static bool parse_sampling_params(const JsonValue& root, Qwen4SamplingParams& sp
     if (const JsonValue* tv = root.get("temperature")) {
         if (!tv->is_null()) {
             double v = 0.0;
-            if (!tv->try_double(v) || v < 0.0 || v > 100.0) {
+            if (!tv->try_double(v) || tv->cmp_decimal_uint(0ull) < 0 || tv->cmp_decimal_uint(100ull) > 0) {
                 err = "'temperature' must be a finite number in [0, 100]";
                 return false;
             }
             const float fv = (float)v;
-            if (v > 0.0 && !(fv > 0.0f)) {
+            if (tv->cmp_decimal_uint(0ull) > 0 && !(fv > 0.0f)) {
                 err = "'temperature' is too small to represent as positive float32";
                 return false;
             }
@@ -465,7 +465,7 @@ static bool parse_sampling_params(const JsonValue& root, Qwen4SamplingParams& sp
     if (const JsonValue* pv = root.get("top_p")) {
         if (!pv->is_null()) {
             double v = 1.0;
-            if (!pv->try_double(v) || v <= 0.0 || v > 1.0) {
+            if (!pv->try_double(v) || pv->cmp_decimal_uint(0ull) <= 0 || pv->cmp_decimal_uint(1ull) > 0) {
                 err = "'top_p' must be a finite number in (0, 1]";
                 return false;
             }
@@ -474,7 +474,7 @@ static bool parse_sampling_params(const JsonValue& root, Qwen4SamplingParams& sp
                 err = "'top_p' is too small to represent as positive float32";
                 return false;
             }
-            if (v < 1.0 && !(fv < 1.0f)) {
+            if (pv->cmp_decimal_uint(1ull) < 0 && !(fv < 1.0f)) {
                 err = "'top_p' rounds to 1.0 in float32 and would silently disable cutoff";
                 return false;
             }
@@ -484,12 +484,12 @@ static bool parse_sampling_params(const JsonValue& root, Qwen4SamplingParams& sp
     if (const JsonValue* mv = root.get("min_p")) {
         if (!mv->is_null()) {
             double v = 0.0;
-            if (!mv->try_double(v) || v < 0.0 || v >= 1.0) {
+            if (!mv->try_double(v) || mv->cmp_decimal_uint(0ull) < 0 || mv->cmp_decimal_uint(1ull) >= 0) {
                 err = "'min_p' must be a finite number in [0, 1)";
                 return false;
             }
             const float fv = (float)v;
-            if (v > 0.0 && !(fv > 0.0f)) {
+            if (mv->cmp_decimal_uint(0ull) > 0 && !(fv > 0.0f)) {
                 err = "'min_p' is too small to represent as positive float32";
                 return false;
             }

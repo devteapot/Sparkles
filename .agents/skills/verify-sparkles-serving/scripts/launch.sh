@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Launch an isolated build/sparkles_server instance for verification and wait until doctor.py passes.
-# Automatically cleans up the launched process if startup or readiness times out.
+# Automatically cleans up the launched process (preserving shutdown.json in --evidence-dir) on failure/timeout.
 
 STATE_DIR=""
 EVIDENCE_DIR=""
@@ -81,6 +81,7 @@ fi
 
 URL="http://127.0.0.1:${PORT}"
 LOG_FILE="${EVIDENCE_DIR}/server.log"
+: > "${LOG_FILE}"
 
 CMD=(
   "${BIN}"
@@ -102,10 +103,32 @@ fi
 echo "${URL}" > "${STATE_DIR}/server.url"
 echo "${PORT}" > "${STATE_DIR}/server.port"
 
-# Lightweight supervisor records exact PID + /proc/<pid>/stat starttime and captures real exit code.
+# Lightweight supervisor owns sparkles_server as a direct child, records exact PID +
+# /proc/<pid>/stat starttime, reaps on startup failure, and captures the real exit code.
 python3 "${SCRIPT_DIR}/supervisor.py" "${STATE_DIR}" "${LOG_FILE}" "${CMD[@]}" </dev/null >/dev/null 2>&1 &
 SUP_PID=$!
-echo "${SUP_PID}" > "${STATE_DIR}/supervisor.pid"
+
+# Record initial supervisor identity atomically (O_EXCL) as fallback if supervisor stalls before writing its own files
+if [[ ! -f "${STATE_DIR}/supervisor.pid" ]]; then
+  python3 -c '
+import os, sys
+pid, state_dir = int(sys.argv[1]), sys.argv[2]
+def write_if_missing(path, text):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+    except FileExistsError:
+        pass
+try:
+    s = open(f"/proc/{pid}/stat", "r", encoding="utf-8").read()
+    st = s[s.rfind(")") + 2:].split()[19]
+    write_if_missing(os.path.join(state_dir, "supervisor.starttime"), st + "\n")
+    write_if_missing(os.path.join(state_dir, "supervisor.pid"), f"{pid}\n")
+except OSError:
+    pass
+' "${SUP_PID}" "${STATE_DIR}"
+fi
 
 # Wait up to 5s for supervisor to spawn server and write server.pid + server.starttime
 READY_SPAWN=0
@@ -122,18 +145,18 @@ done
 
 if [[ "${READY_SPAWN}" != "1" ]]; then
   echo "[launch] Supervisor failed to start sparkles_server; see ${LOG_FILE}" >&2
-  "${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" >/dev/null 2>&1 || true
+  "${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" --evidence-dir "${EVIDENCE_DIR}" || true
   exit 1
 fi
 
 PID="$(cat "${STATE_DIR}/server.pid")"
 
-# Wait up to 90s for doctor.py to report ready; clean up server on failure/timeout!
+# Wait up to 90s for doctor.py to report ready; clean up server & preserve shutdown.json on failure/timeout!
 for _ in $(seq 1 360); do
   if [[ -f "${STATE_DIR}/server.exit" ]] || ! kill -0 "${PID}" 2>/dev/null; then
     echo "[launch] sparkles_server (pid=${PID}) exited prematurely; see ${LOG_FILE}" >&2
     tail -n 30 "${LOG_FILE}" >&2 || true
-    "${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" >/dev/null 2>&1 || true
+    "${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" --evidence-dir "${EVIDENCE_DIR}" || true
     exit 1
   fi
   if python3 "${SCRIPT_DIR}/doctor.py" --state-dir "${STATE_DIR}" --out "${EVIDENCE_DIR}/doctor.json" >/dev/null 2>&1; then
@@ -144,5 +167,5 @@ for _ in $(seq 1 360); do
 done
 
 echo "[launch] Timed out waiting for sparkles_server readiness; stopping pid=${PID} (see ${LOG_FILE})" >&2
-"${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" >/dev/null 2>&1 || true
+"${SCRIPT_DIR}/cleanup.sh" --state-dir "${STATE_DIR}" --evidence-dir "${EVIDENCE_DIR}" || true
 exit 1

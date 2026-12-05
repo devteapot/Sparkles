@@ -72,6 +72,7 @@ struct JsonValue {
     int64_t  ival       = 0;
     bool     has_uint64 = false;
     uint64_t uval       = 0ull;
+    std::string num_raw;
     std::string sval;
     std::vector<JsonValue> arr;
     std::map<std::string, JsonValue> obj;
@@ -105,6 +106,69 @@ struct JsonValue {
         if (type != NUMBER || !std::isfinite(nval)) return false;
         out = nval;
         return true;
+    }
+
+    /* Exact decimal comparison of a JSON NUMBER literal against a non-negative integer rhs
+     * without float64 rounding or underflow (e.g. distinguishes 1e-400 > 0, -1e-400 < 0,
+     * 0.99999999999999999 < 1, and 1.00000000000000001 > 1).
+     * Returns -1 if exact value < rhs, 0 if equal, +1 if > rhs. */
+    int cmp_decimal_uint(uint64_t rhs) const {
+        const std::string& s = num_raw;
+        size_t i = 0u;
+        const size_t n = s.size();
+        bool neg = false;
+        if (i < n && s[i] == '-') { neg = true; ++i; }
+
+        std::string digits;
+        digits.reserve(n);
+        size_t frac_len = 0u;
+        while (i < n && s[i] >= '0' && s[i] <= '9') { digits.push_back(s[i++]); }
+        if (i < n && s[i] == '.') {
+            ++i;
+            while (i < n && s[i] >= '0' && s[i] <= '9') { digits.push_back(s[i++]); ++frac_len; }
+        }
+        int64_t exp10 = 0;
+        if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+            ++i;
+            bool exp_neg = false;
+            if (i < n && (s[i] == '+' || s[i] == '-')) { exp_neg = (s[i] == '-'); ++i; }
+            int64_t emag = 0;
+            constexpr int64_t EXP_CLAMP = 1000000000LL;
+            while (i < n && s[i] >= '0' && s[i] <= '9') {
+                if (emag < EXP_CLAMP) emag = emag * 10 + (int64_t)(s[i] - '0');
+                ++i;
+            }
+            exp10 = exp_neg ? -emag : emag;
+        }
+
+        size_t first_nz = 0u;
+        while (first_nz < digits.size() && digits[first_nz] == '0') ++first_nz;
+        if (first_nz == digits.size()) {
+            /* Exact mathematical zero (including -0.0) */
+            return (rhs == 0ull) ? 0 : -1;
+        }
+        size_t last_nz = digits.size();
+        while (last_nz > first_nz && digits[last_nz - 1u] == '0') --last_nz;
+
+        const size_t trimmed_trailing = digits.size() - last_nz;
+        std::string norm = digits.substr(first_nz, last_nz - first_nz);
+        const int64_t scale = exp10 - (int64_t)frac_len + (int64_t)trimmed_trailing;
+        const int64_t msd_pos = (int64_t)norm.size() - 1 + scale;
+
+        if (rhs == 0ull) return neg ? -1 : 1;
+        if (neg) return -1;
+
+        std::string rstr = std::to_string(rhs);
+        size_t r_last = rstr.size();
+        while (r_last > 0u && rstr[r_last - 1u] == '0') --r_last;
+        const int64_t r_msd_pos = (int64_t)rstr.size() - 1;
+        std::string rnorm = rstr.substr(0u, r_last);
+
+        if (msd_pos < r_msd_pos) return -1;
+        if (msd_pos > r_msd_pos) return 1;
+        if (norm < rnorm) return -1;
+        if (norm > rnorm) return 1;
+        return 0;
     }
 
     std::string str_or(const std::string& k, const std::string& def = "") const {
@@ -308,6 +372,7 @@ private:
         out = JsonValue{};
         out.type = JsonValue::NUMBER;
         out.nval = dv;
+        out.num_raw = num_s;
         if (!is_float) {
             errno = 0;
             char* iend = nullptr;

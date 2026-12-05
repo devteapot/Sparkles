@@ -5639,8 +5639,18 @@ void qwen4_engine_suffix_observe(Qwen4Engine* eng, int start_pos, const int32_t*
 }
 
 void qwen4_engine_sync_stream(Qwen4Engine* eng) {
-    if (eng && eng->stream) cudaStreamSynchronize(eng->stream);
+    if (!eng) return;
+    if (eng->stream)     cudaStreamSynchronize(eng->stream);
+    if (eng->aux_stream) cudaStreamSynchronize(eng->aux_stream);
 }
+
+struct StreamSyncOnFail {
+    Qwen4Engine* eng = nullptr;
+    bool         ok  = false;
+    ~StreamSyncOnFail() {
+        if (!ok && eng) qwen4_engine_sync_stream(eng);
+    }
+};
 
 bool qwen4_engine_set_session_pages(Qwen4Engine* eng,
                                     uint32_t sess,
@@ -5669,6 +5679,7 @@ bool qwen4_engine_copy_kv_page(Qwen4Engine* eng,
         (uint32_t)dst_page >= eng->num_kv_pages ||
         (uint32_t)src_page >= eng->num_kv_pages) return false;
     if (dst_page == src_page) return true;
+    StreamSyncOnFail sync_guard{eng, false};
 
     const Qwen4Config& c = eng->cfg;
     const size_t kv_elem_b  = eng->opts.kv_fp8 ? sizeof(uint8_t) : sizeof(__half);
@@ -5710,6 +5721,7 @@ bool qwen4_engine_copy_kv_page(Qwen4Engine* eng,
                 bks_page_b, cudaMemcpyDeviceToDevice, eng->stream));
         }
     }
+    sync_guard.ok = true;
     return true;
 }
 
@@ -5795,6 +5807,7 @@ void qwen4_engine_free_snapshot(Qwen4HybridSnapshot* snap) {
 
 bool qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnapshot* snap) {
     if (!eng || !snap || !snap->d_buf || sess >= eng->max_batch) return false;
+    StreamSyncOnFail sync_guard{eng, false};
     const Qwen4Config& c = eng->cfg;
     const uint32_t pos = eng->session_pos[sess];
     const uint32_t ratio = std::max(1u, c.indexer_compress_ratio);
@@ -5845,6 +5858,7 @@ bool qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnap
     }
     snap->saved_pos    = pos;
     snap->saved_ik_rem = rem;
+    sync_guard.ok = true;
     return true;
 }
 
@@ -5852,6 +5866,7 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
                                    const Qwen4HybridSnapshot* snap, uint32_t restored_pos)
 {
     if (!eng || !snap || !snap->d_buf || sess >= eng->max_batch) return false;
+    StreamSyncOnFail sync_guard{eng, false};
     const Qwen4Config& c = eng->cfg;
     const uint32_t ratio = std::max(1u, c.indexer_compress_ratio);
     const uint32_t rem = snap->saved_ik_rem;
@@ -5904,16 +5919,9 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
         eng->pos = restored_pos;
         eng->mtp_pos = 0u;
     }
+    sync_guard.ok = true;
     return true;
 }
-
-struct StreamSyncOnFail {
-    cudaStream_t stream = nullptr;
-    bool         ok     = false;
-    ~StreamSyncOnFail() {
-        if (!ok && stream) cudaStreamSynchronize(stream);
-    }
-};
 
 bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
                                 uint32_t sess,
@@ -5926,7 +5934,7 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
 {
     if (!eng || !tokens || T == 0u || sess >= eng->max_batch) return false;
     if (eng->session_pos[sess] + T > eng->opts.max_ctx) return false;
-    StreamSyncOnFail sync_guard{eng->stream, false};
+    StreamSyncOnFail sync_guard{eng, false};
 
     Qwen4SamplingParams sp_local{};
     if (sampling) sp_local = *sampling;
@@ -6007,7 +6015,7 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
                                int32_t* next_tokens_out)
 {
     if (!eng || !slot_ids || !input_tokens || B == 0u || B > eng->max_batch) return false;
-    StreamSyncOnFail sync_guard{eng->stream, false};
+    StreamSyncOnFail sync_guard{eng, false};
 
     bool all_greedy = true;
     for (uint32_t i = 0u; i < B; ++i) {
@@ -6083,7 +6091,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
 {
     emitted_out.clear();
     if (!eng || max_emit == 0u || eng->pos >= eng->opts.max_ctx) return false;
-    StreamSyncOnFail sync_guard{eng->stream, false};
+    StreamSyncOnFail sync_guard{eng, false};
     eng->pos = eng->session_pos[0];
     const uint32_t room = eng->opts.max_ctx - eng->pos;
 
@@ -6217,6 +6225,7 @@ bool qwen4_engine_sample_logits_gpu(Qwen4Engine* eng,
                                     int32_t* out_tokens)
 {
     if (!eng || !h_logits || !params || !out_tokens || B == 0u || B > eng->max_batch) return false;
+    StreamSyncOnFail sync_guard{eng, false};
     const uint32_t V = eng->cfg.vocab_size;
     CUDA_CHECK(cudaMemcpyAsync(eng->d_logits, h_logits,
                                (size_t)B * V * sizeof(float), cudaMemcpyHostToDevice, eng->stream));
@@ -6225,5 +6234,6 @@ bool qwen4_engine_sample_logits_gpu(Qwen4Engine* eng,
                                (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     memcpy(out_tokens, eng->h_argmax_pinned, (size_t)B * sizeof(int32_t));
+    sync_guard.ok = true;
     return true;
 }

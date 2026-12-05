@@ -2,8 +2,8 @@
 """
 HTTP/SSE behavioral verification driver for build/sparkles_server.
 Exercises each mapped user-facing feature over real TCP/HTTP/SSE and saves
-structured evidence JSON artifacts (including exact requests, raw transcripts,
-and pass/fail verdicts even on error) to --evidence-dir.
+lossless structured evidence JSON artifacts (exact requests, full responses,
+full SSE frame transcripts, and pass/fail verdicts even on failure) to --evidence-dir.
 """
 import argparse
 import concurrent.futures
@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import urllib.error
@@ -21,9 +22,25 @@ import urllib.parse
 import urllib.request
 
 
+def record_exchange(ev: dict, label: str, request, response) -> None:
+    ev.setdefault("exchanges", []).append({
+        "label": label,
+        "request": request,
+        "response": response,
+    })
+
+
 def http_get_json(url: str, timeout: float = 10.0):
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return resp.status, json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            parsed = {"raw": body}
+        return e.code, parsed
 
 
 def http_post_json(url: str, payload, timeout: float = 120.0):
@@ -45,128 +62,271 @@ def http_post_json(url: str, payload, timeout: float = 120.0):
         return e.code, parsed, time.monotonic() - t0
 
 
-def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
-    """Strictly parse SSE stream verifying blank-line frame separators and event ordering."""
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
-    )
-    t0 = time.monotonic()
+def parse_sse_lines(lines_iter, t0: float, status: int, content_type: str) -> dict:
+    """Strictly parse an entire SSE stream through EOF, validating blank-line framing
+    and full event ordering (including rejecting frames after [DONE], reasoning after
+    content, and deltas after finish_reason)."""
     ttft = None
+    first_token_t = None
     reasoning = []
     content = []
     text_chunks = []
     raw_frames = []
+    framing_errors = []
+    order_violations = []
     usage = None
     finish_reason = None
     saw_done = False
+    done_count = 0
+    frames_after_done = 0
     bad_framing_count = 0
-    first_role_idx = None
-    first_reasoning_idx = None
-    first_content_idx = None
-    finish_idx = None
+    role_indices = []
+    reasoning_indices = []
+    content_indices = []
+    finish_indices = []
+    usage_indices = []
     done_idx = None
     sse_error = None
 
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        status = resp.status
-        content_type = resp.headers.get("Content-Type", "")
-        cur_block = []
+    cur_block: list[str] = []
 
-        def process_block(lines: list[str]):
-            nonlocal ttft, usage, finish_reason, saw_done, bad_framing_count
-            nonlocal first_role_idx, first_reasoning_idx, first_content_idx, finish_idx, done_idx, sse_error
-            if not lines:
-                return
-            if len(lines) != 1 or not lines[0].startswith("data: "):
-                bad_framing_count += 1
-                return
-            body = lines[0][6:]
-            idx = len(raw_frames)
-            raw_frames.append(body)
-            if body == "[DONE]":
-                saw_done = True
-                done_idx = idx
-                return
-            obj = json.loads(body)
-            if "error" in obj:
-                sse_error = obj["error"]
-                return
-            if "usage" in obj and obj["usage"] is not None:
-                usage = obj["usage"]
-            choices = obj.get("choices", [])
-            if choices:
-                c0 = choices[0]
-                if c0.get("finish_reason") is not None:
-                    finish_reason = c0["finish_reason"]
-                    if finish_idx is None:
-                        finish_idx = idx
-                delta = c0.get("delta", {})
-                if delta.get("role") == "assistant" and first_role_idx is None:
-                    first_role_idx = idx
-                rc = delta.get("reasoning_content")
-                if rc:
-                    if ttft is None:
-                        ttft = time.monotonic() - t0
-                    if first_reasoning_idx is None:
-                        first_reasoning_idx = idx
-                    reasoning.append(rc)
-                ct = delta.get("content")
-                if ct:
-                    if ttft is None:
-                        ttft = time.monotonic() - t0
-                    if first_content_idx is None:
-                        first_content_idx = idx
-                    content.append(ct)
-                tx = c0.get("text")
-                if tx:
-                    if ttft is None:
-                        ttft = time.monotonic() - t0
-                    if first_content_idx is None:
-                        first_content_idx = idx
-                    text_chunks.append(tx)
-
-        for raw_line in resp:
-            # Strict UTF-8 decode (raises UnicodeDecodeError on invalid UTF-8!)
-            line = raw_line.decode("utf-8")
-            if line.endswith("\r\n"):
-                line = line[:-2]
-            elif line.endswith("\n"):
-                line = line[:-1]
-            if line == "":
-                process_block(cur_block)
-                cur_block = []
-                if saw_done or sse_error is not None:
-                    break
-            else:
-                cur_block.append(line)
-
-        if cur_block:
-            # Trailing non-blank-line-terminated data violates SSE framing
+    def process_block(lines: list[str]):
+        nonlocal ttft, first_token_t, usage, finish_reason, saw_done, done_count
+        nonlocal frames_after_done, bad_framing_count, done_idx, sse_error
+        if not lines:
+            return
+        idx = len(raw_frames)
+        if saw_done:
+            frames_after_done += 1
+            order_violations.append(f"frame {idx} appeared after [DONE]: {lines!r}")
+        if len(lines) != 1 or not lines[0].startswith("data: "):
             bad_framing_count += 1
+            framing_errors.append(f"malformed block at idx {idx}: {lines!r}")
+            raw_frames.append("\n".join(lines))
+            return
 
-    elapsed = time.monotonic() - t0
+        body = lines[0][6:]
+        raw_frames.append(body)
+
+        if body == "[DONE]":
+            done_count += 1
+            if done_count > 1:
+                order_violations.append(f"duplicate [DONE] at frame {idx}")
+            if done_idx is None:
+                done_idx = idx
+            saw_done = True
+            return
+
+        try:
+            obj = json.loads(body)
+        except Exception as exc:
+            bad_framing_count += 1
+            framing_errors.append(f"invalid JSON at frame {idx}: {exc}")
+            return
+
+        if not isinstance(obj, dict):
+            bad_framing_count += 1
+            framing_errors.append(f"non-object JSON at frame {idx}")
+            return
+
+        if "error" in obj:
+            sse_error = obj["error"]
+            return
+
+        if "usage" in obj and obj["usage"] is not None:
+            usage = obj["usage"]
+            usage_indices.append(idx)
+
+        choices = obj.get("choices", [])
+        if choices:
+            c0 = choices[0]
+            delta = c0.get("delta", {}) if isinstance(c0.get("delta"), dict) else {}
+
+            if "role" in delta:
+                if delta.get("role") != "assistant" or idx != 0 or role_indices:
+                    order_violations.append(f"unexpected role delta at frame {idx}: {delta!r}")
+                if finish_indices:
+                    order_violations.append(f"role delta after finish_reason at frame {idx}")
+                role_indices.append(idx)
+
+            rc = delta.get("reasoning_content")
+            if rc:
+                now = time.monotonic()
+                if ttft is None:
+                    ttft = now - t0
+                    first_token_t = now
+                if content_indices:
+                    order_violations.append(f"reasoning_content after content at frame {idx}")
+                if finish_indices:
+                    order_violations.append(f"reasoning_content after finish_reason at frame {idx}")
+                reasoning_indices.append(idx)
+                reasoning.append(rc)
+
+            ct = delta.get("content")
+            if ct:
+                now = time.monotonic()
+                if ttft is None:
+                    ttft = now - t0
+                    first_token_t = now
+                if finish_indices:
+                    order_violations.append(f"content after finish_reason at frame {idx}")
+                content_indices.append(idx)
+                content.append(ct)
+
+            tx = c0.get("text")
+            if tx:
+                now = time.monotonic()
+                if ttft is None:
+                    ttft = now - t0
+                    first_token_t = now
+                if finish_indices:
+                    order_violations.append(f"text after finish_reason at frame {idx}")
+                content_indices.append(idx)
+                text_chunks.append(tx)
+
+            if c0.get("finish_reason") is not None:
+                if finish_indices:
+                    order_violations.append(f"duplicate finish_reason at frame {idx}")
+                finish_reason = c0["finish_reason"]
+                finish_indices.append(idx)
+
+    for raw_line in lines_iter:
+        # Strict UTF-8 decode (raises UnicodeDecodeError on invalid UTF-8!)
+        line = raw_line.decode("utf-8") if isinstance(raw_line, (bytes, bytearray)) else raw_line
+        if line.endswith("\r\n"):
+            line = line[:-2]
+        elif line.endswith("\n"):
+            line = line[:-1]
+        if line == "":
+            process_block(cur_block)
+            cur_block = []
+        else:
+            cur_block.append(line)
+
+    if cur_block:
+        # Trailing non-blank-line-terminated data violates SSE framing
+        bad_framing_count += 1
+        framing_errors.append(f"unterminated trailing SSE block: {cur_block!r}")
+        if saw_done:
+            frames_after_done += 1
+            order_violations.append(f"unterminated data after [DONE]: {cur_block!r}")
+        raw_frames.append("\n".join(cur_block))
+
+    end_t = time.monotonic()
+    elapsed = end_t - t0
     return {
         "status": status,
         "content_type": content_type,
         "saw_done": saw_done,
+        "done_count": done_count,
+        "frames_after_done": frames_after_done,
         "bad_framing_count": bad_framing_count,
-        "first_role_idx": first_role_idx,
-        "first_reasoning_idx": first_reasoning_idx,
-        "first_content_idx": first_content_idx,
-        "finish_idx": finish_idx,
+        "framing_errors": framing_errors,
+        "order_violations": order_violations,
+        "role_indices": role_indices,
+        "reasoning_indices": reasoning_indices,
+        "content_indices": content_indices,
+        "finish_indices": finish_indices,
+        "usage_indices": usage_indices,
+        "first_role_idx": role_indices[0] if role_indices else None,
+        "first_reasoning_idx": reasoning_indices[0] if reasoning_indices else None,
+        "last_reasoning_idx": reasoning_indices[-1] if reasoning_indices else None,
+        "first_content_idx": content_indices[0] if content_indices else None,
+        "last_content_idx": content_indices[-1] if content_indices else None,
+        "finish_idx": finish_indices[0] if finish_indices else None,
         "done_idx": done_idx,
         "frame_count": len(raw_frames),
-        "raw_frames_sample": raw_frames[:12] + (["..."] + raw_frames[-4:] if len(raw_frames) > 16 else raw_frames[12:]),
+        "raw_frames": raw_frames,
         "sse_error": sse_error,
         "ttft_ms": (ttft if ttft is not None else elapsed) * 1e3,
         "elapsed_s": elapsed,
+        "start_t": t0,
+        "first_token_t": first_token_t,
+        "end_t": end_t,
         "reasoning": "".join(reasoning),
         "content": "".join(content),
         "text": "".join(text_chunks),
         "usage": usage,
         "finish_reason": finish_reason,
     }
+
+
+def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
+    """POST JSON to an SSE endpoint, reading to EOF and returning a structured dict
+    even on HTTP errors so callers can record diagnostic evidence before asserting."""
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return parse_sse_lines(resp, t0, resp.status, resp.headers.get("Content-Type", ""))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        end_t = time.monotonic()
+        return {
+            "status": e.code,
+            "content_type": e.headers.get("Content-Type", "") if e.headers else "",
+            "http_error_body": body,
+            "saw_done": False,
+            "done_count": 0,
+            "frames_after_done": 0,
+            "bad_framing_count": 1,
+            "framing_errors": [f"HTTP {e.code}"],
+            "order_violations": [f"HTTP {e.code}"],
+            "role_indices": [],
+            "reasoning_indices": [],
+            "content_indices": [],
+            "finish_indices": [],
+            "usage_indices": [],
+            "first_role_idx": None,
+            "first_reasoning_idx": None,
+            "last_reasoning_idx": None,
+            "first_content_idx": None,
+            "last_content_idx": None,
+            "finish_idx": None,
+            "done_idx": None,
+            "frame_count": 0,
+            "raw_frames": [],
+            "sse_error": {"http_status": e.code, "body": body},
+            "ttft_ms": (end_t - t0) * 1e3,
+            "elapsed_s": end_t - t0,
+            "start_t": t0,
+            "first_token_t": None,
+            "end_t": end_t,
+            "reasoning": "",
+            "content": "",
+            "text": "",
+            "usage": None,
+            "finish_reason": None,
+        }
+
+
+def assert_valid_sse_stream(r: dict, *, expect_chat: bool, expect_reasoning: bool = False) -> None:
+    assert r["status"] == 200, f"Expected HTTP 200 SSE, got {r['status']}: {r.get('http_error_body', r.get('sse_error'))}"
+    assert "text/event-stream" in r["content_type"], f"Expected text/event-stream, got {r['content_type']!r}"
+    assert r["bad_framing_count"] == 0, f"Malformed SSE framing: {r['framing_errors']}"
+    assert r["sse_error"] is None, f"Unexpected SSE error: {r['sse_error']}"
+    assert not r["order_violations"], f"SSE event order violations: {r['order_violations']}"
+    assert r["saw_done"] and r["done_count"] == 1 and r["frames_after_done"] == 0, (
+        f"Invalid [DONE] termination: saw_done={r['saw_done']} done_count={r['done_count']} after={r['frames_after_done']}"
+    )
+    assert r["done_idx"] == r["frame_count"] - 1, f"[DONE] not final frame: done_idx={r['done_idx']} count={r['frame_count']}"
+    assert len(r["finish_indices"]) == 1 and r["finish_idx"] < r["done_idx"], (
+        f"Expected single finish_reason before [DONE], got {r['finish_indices']} vs done={r['done_idx']}"
+    )
+    if expect_chat:
+        assert r["role_indices"] == [0], f"Expected single role delta at frame 0, got {r['role_indices']}"
+    if expect_reasoning:
+        assert len(r["reasoning"]) > 0 and r["reasoning_indices"], "Expected non-empty reasoning"
+        assert len(r["content"]) > 0 and r["content_indices"], "Expected non-empty content"
+        assert r["last_reasoning_idx"] < r["first_content_idx"], (
+            f"Reasoning overlapped/followed content: last_r={r['last_reasoning_idx']} first_c={r['first_content_idx']}"
+        )
+        assert r["last_content_idx"] < r["finish_idx"], (
+            f"Content did not precede finish_reason: last_c={r['last_content_idx']} finish={r['finish_idx']}"
+        )
 
 
 def raw_tcp_exchange(base_url: str, wire_bytes: bytes, timeout: float = 10.0) -> tuple[int, str]:
@@ -191,7 +351,7 @@ def raw_tcp_exchange(base_url: str, wire_bytes: bytes, timeout: float = 10.0) ->
     return code, resp
 
 
-def drive_chat_sse(base: str) -> dict:
+def drive_chat_sse(base: str, ev: dict) -> None:
     sse_req = {
         "model": "Qwen4-35B-A3B",
         "messages": [
@@ -204,16 +364,31 @@ def drive_chat_sse(base: str) -> dict:
         "stream": True,
     }
     r_sse = http_post_sse(f"{base}/v1/chat/completions", sse_req)
-    assert r_sse["status"] == 200 and "text/event-stream" in r_sse["content_type"]
-    assert r_sse["bad_framing_count"] == 0, f"Malformed SSE framing: {r_sse['bad_framing_count']}"
-    assert r_sse["sse_error"] is None, f"Unexpected SSE error: {r_sse['sse_error']}"
-    assert r_sse["saw_done"] and r_sse["done_idx"] == r_sse["frame_count"] - 1
-    assert r_sse["first_role_idx"] == 0, f"Expected role delta at frame 0, got {r_sse['first_role_idx']}"
-    assert len(r_sse["reasoning"]) > 0 and r_sse["first_reasoning_idx"] is not None, "Expected non-empty reasoning"
-    assert r_sse["first_content_idx"] is not None and r_sse["first_reasoning_idx"] < r_sse["first_content_idx"], (
-        f"Expected reasoning before content: r={r_sse['first_reasoning_idx']} c={r_sse['first_content_idx']}"
-    )
-    assert r_sse["finish_idx"] is not None and r_sse["finish_idx"] > r_sse["first_content_idx"]
+    record_exchange(ev, "chat_sse_thinking", sse_req, r_sse)
+    ev["sse"] = {
+        "status": r_sse["status"],
+        "bad_framing_count": r_sse["bad_framing_count"],
+        "order_violations": r_sse["order_violations"],
+        "done_count": r_sse["done_count"],
+        "frames_after_done": r_sse["frames_after_done"],
+        "event_order": {
+            "role_indices": r_sse["role_indices"],
+            "first_reasoning_idx": r_sse["first_reasoning_idx"],
+            "last_reasoning_idx": r_sse["last_reasoning_idx"],
+            "first_content_idx": r_sse["first_content_idx"],
+            "last_content_idx": r_sse["last_content_idx"],
+            "finish_idx": r_sse["finish_idx"],
+            "done_idx": r_sse["done_idx"],
+        },
+        "usage": r_sse["usage"],
+        "ttft_ms": round(r_sse["ttft_ms"], 2),
+        "tok_s": round(
+            (r_sse["usage"]["completion_tokens"] if r_sse["usage"] else 0) / max(r_sse["elapsed_s"], 1e-6), 2
+        ),
+        "reasoning": r_sse["reasoning"],
+        "content": r_sse["content"],
+    }
+    assert_valid_sse_stream(r_sse, expect_chat=True, expect_reasoning=True)
     assert r_sse["usage"] and r_sse["usage"]["completion_tokens"] > 0
     assert "391" in r_sse["content"], f"Expected 391 in content: {r_sse['content']!r}"
 
@@ -227,43 +402,21 @@ def drive_chat_sse(base: str) -> dict:
         "stream": False,
     }
     st_code, stop_resp, _ = http_post_json(f"{base}/v1/chat/completions", stop_req)
-    assert st_code == 200
+    record_exchange(ev, "chat_nonstream_stop", stop_req, {"status": st_code, "body": stop_resp})
+    ev["stop_nonstream"] = {"status": st_code, "response": stop_resp}
+    assert st_code == 200, f"Expected 200 for stop_nonstream, got {st_code}: {stop_resp}"
     msg = stop_resp["choices"][0]["message"]
     assert "5" not in msg["content"], f"Stop sequence leaked: {msg['content']!r}"
     assert stop_resp["choices"][0]["finish_reason"] == "stop"
     assert not msg.get("reasoning_content"), "enable_thinking=False should not emit reasoning_content"
 
-    return {
-        "feature": "chat-sse",
-        "passed": True,
-        "sse": {
-            "request": sse_req,
-            "status": r_sse["status"],
-            "bad_framing_count": r_sse["bad_framing_count"],
-            "event_order": {
-                "first_role_idx": r_sse["first_role_idx"],
-                "first_reasoning_idx": r_sse["first_reasoning_idx"],
-                "first_content_idx": r_sse["first_content_idx"],
-                "finish_idx": r_sse["finish_idx"],
-                "done_idx": r_sse["done_idx"],
-            },
-            "usage": r_sse["usage"],
-            "ttft_ms": round(r_sse["ttft_ms"], 2),
-            "tok_s": round(r_sse["usage"]["completion_tokens"] / max(r_sse["elapsed_s"], 1e-6), 2),
-            "reasoning": r_sse["reasoning"],
-            "content": r_sse["content"],
-            "raw_frames_sample": r_sse["raw_frames_sample"],
-        },
-        "stop_nonstream": {
-            "request": stop_req,
-            "status": st_code,
-            "response": stop_resp,
-        },
-    }
 
+def drive_prefix_cache(base: str, ev: dict) -> None:
+    st_hb, h_before = http_get_json(f"{base}/health")
+    record_exchange(ev, "health_before", {"method": "GET", "path": "/health"}, {"status": st_hb, "body": h_before})
+    ev["health_before"] = h_before
+    assert st_hb == 200
 
-def drive_prefix_cache(base: str) -> dict:
-    _, h_before = http_get_json(f"{base}/health")
     long_sys = "System architecture specification:\n" + "\n".join(
         f"- Module {i}: handles subsystem {i} with bounded queue depth {16 + i} and CRC32 checks."
         for i in range(36)
@@ -280,7 +433,10 @@ def drive_prefix_cache(base: str) -> dict:
         "stream": True,
     }
     t1 = http_post_sse(f"{base}/v1/chat/completions", req_t1)
-    assert t1["saw_done"] and t1["bad_framing_count"] == 0 and len(t1["content"].strip()) > 0
+    record_exchange(ev, "turn1_cold", req_t1, t1)
+    ev["turn1"] = {"usage": t1["usage"], "ttft_ms": round(t1["ttft_ms"], 2), "content": t1["content"]}
+    assert_valid_sse_stream(t1, expect_chat=True, expect_reasoning=True)
+    assert len(t1["content"].strip()) > 0
 
     req_t2 = {
         "model": "Qwen4-35B-A3B",
@@ -296,20 +452,28 @@ def drive_prefix_cache(base: str) -> dict:
         "stream": True,
     }
     t2 = http_post_sse(f"{base}/v1/chat/completions", req_t2)
-    assert t2["saw_done"] and t2["bad_framing_count"] == 0
-    _, h_after_t2 = http_get_json(f"{base}/health")
+    record_exchange(ev, "turn2_visible_hit", req_t2, t2)
+    st_ht2, h_after_t2 = http_get_json(f"{base}/health")
+    record_exchange(ev, "health_after_t2", {"method": "GET", "path": "/health"}, {"status": st_ht2, "body": h_after_t2})
+    ev["health_after_t2"] = h_after_t2
+    ev["turn2"] = {"usage": t2["usage"], "ttft_ms": round(t2["ttft_ms"], 2), "content": t2["content"]}
+    assert_valid_sse_stream(t2, expect_chat=True, expect_reasoning=False)
 
     cached_t2 = t2["usage"]["prompt_tokens_details"]["cached_tokens"]
     vis_delta = h_after_t2["visible_cache_hits"] - h_before["visible_cache_hits"]
     slot_delta = h_after_t2["slot_affinity_hits"] - h_before["slot_affinity_hits"]
+    ev["ttft_speedup"] = round(t1["ttft_ms"] / max(t2["ttft_ms"], 0.1), 2)
+    ev["turn2_cached_tokens"] = cached_t2
+    ev["visible_hit_delta"] = vis_delta
+    ev["slot_hit_delta"] = slot_delta
     assert cached_t2 > t1["usage"]["prompt_tokens"], (
         f"Expected cached_t2 ({cached_t2}) > t1 prompt ({t1['usage']['prompt_tokens']})"
     )
     assert vis_delta >= 1 and slot_delta >= 1, f"Expected visible+slot hit, got vis={vis_delta}, slot={slot_delta}"
 
-    # Negative test A (exact preserve_thinking=False stripping regression):
-    # Keeps enable_thinking=True IDENTICAL so the leading system turn matches, while passing
-    # preserve_thinking=False + non-empty historical reasoning -> MUST NOT match the \x01D0: visible key!
+    # Negative test A (preserve_thinking=False stripping regression):
+    # Keeps enable_thinking=True IDENTICAL so leading system turn matches, while passing
+    # preserve_thinking=False + non-empty historical reasoning -> MUST NOT match \x01D0: visible key!
     req_t2_strip = {
         "model": "Qwen4-35B-A3B",
         "messages": [
@@ -325,10 +489,16 @@ def drive_prefix_cache(base: str) -> dict:
         "stream": True,
     }
     t2_strip = http_post_sse(f"{base}/v1/chat/completions", req_t2_strip)
-    assert t2_strip["saw_done"] and t2_strip["bad_framing_count"] == 0
-    _, h_after_strip = http_get_json(f"{base}/health")
+    record_exchange(ev, "turn2_preserve_thinking_false", req_t2_strip, t2_strip)
+    st_hs, h_after_strip = http_get_json(f"{base}/health")
+    record_exchange(ev, "health_after_strip", {"method": "GET", "path": "/health"}, {"status": st_hs, "body": h_after_strip})
+    ev["health_after_strip"] = h_after_strip
+    assert_valid_sse_stream(t2_strip, expect_chat=True, expect_reasoning=False)
+
     strip_vis_delta = h_after_strip["visible_cache_hits"] - h_after_t2["visible_cache_hits"]
     strip_cached = t2_strip["usage"]["prompt_tokens_details"]["cached_tokens"]
+    ev["preserve_thinking_false_vis_delta"] = strip_vis_delta
+    ev["preserve_thinking_false_cached"] = strip_cached
     assert strip_vis_delta == 0, f"preserve_thinking=False falsely matched visible key (delta={strip_vis_delta})"
     assert strip_cached <= t1["usage"]["prompt_tokens"], (
         f"preserve_thinking=False restored stripped assistant reasoning state (cached={strip_cached} > {t1['usage']['prompt_tokens']})"
@@ -350,31 +520,18 @@ def drive_prefix_cache(base: str) -> dict:
         "stream": True,
     }
     t2_exp = http_post_sse(f"{base}/v1/chat/completions", req_t2_exp)
-    assert t2_exp["saw_done"]
-    _, h_after_exp = http_get_json(f"{base}/health")
+    record_exchange(ev, "turn2_explicit_reasoning", req_t2_exp, t2_exp)
+    st_he, h_after_exp = http_get_json(f"{base}/health")
+    record_exchange(ev, "health_after_explicit", {"method": "GET", "path": "/health"}, {"status": st_he, "body": h_after_exp})
+    ev["health_after_explicit"] = h_after_exp
+    assert_valid_sse_stream(t2_exp, expect_chat=True, expect_reasoning=False)
+
     exp_vis_delta = h_after_exp["visible_cache_hits"] - h_after_strip["visible_cache_hits"]
+    ev["explicit_reasoning_vis_delta"] = exp_vis_delta
     assert exp_vis_delta == 0, f"Explicit historical reasoning falsely matched visible key (delta={exp_vis_delta})"
 
-    return {
-        "feature": "prefix-cache",
-        "passed": True,
-        "health_before": h_before,
-        "health_after_t2": h_after_t2,
-        "health_after_strip": h_after_strip,
-        "health_after_explicit": h_after_exp,
-        "turn1": {"request_msg_count": len(req_t1["messages"]), "usage": t1["usage"], "ttft_ms": round(t1["ttft_ms"], 2), "content": t1["content"]},
-        "turn2": {"request_msg_count": len(req_t2["messages"]), "usage": t2["usage"], "ttft_ms": round(t2["ttft_ms"], 2), "content": t2["content"]},
-        "ttft_speedup": round(t1["ttft_ms"] / max(t2["ttft_ms"], 0.1), 2),
-        "turn2_cached_tokens": cached_t2,
-        "visible_hit_delta": vis_delta,
-        "slot_hit_delta": slot_delta,
-        "preserve_thinking_false_vis_delta": strip_vis_delta,
-        "preserve_thinking_false_cached": strip_cached,
-        "explicit_reasoning_vis_delta": exp_vis_delta,
-    }
 
-
-def drive_sampling_completions(base: str) -> dict:
+def drive_sampling_completions(base: str, ev: dict) -> None:
     req_a = {
         "model": "Qwen4-35B-A3B",
         "prompt": "The fundamental theorem of calculus states that",
@@ -387,13 +544,16 @@ def drive_sampling_completions(base: str) -> dict:
         "stream": False,
     }
     s1, r1, _ = http_post_json(f"{base}/v1/completions", req_a)
+    record_exchange(ev, "seeded_a_run1", req_a, {"status": s1, "body": r1})
     s2, r2, _ = http_post_json(f"{base}/v1/completions", req_a)
-    assert s1 == 200 and s2 == 200
+    record_exchange(ev, "seeded_a_run2", req_a, {"status": s2, "body": r2})
+    assert s1 == 200 and s2 == 200, f"Expected 200 for seeded runs, got {s1}, {s2}"
     assert r1["choices"][0]["text"] == r2["choices"][0]["text"], "Deterministic seeded sampling diverged"
 
     req_b = dict(req_a, seed=9007199254740994)
     s3, r3, _ = http_post_json(f"{base}/v1/completions", req_b)
-    assert s3 == 200
+    record_exchange(ev, "seeded_b", req_b, {"status": s3, "body": r3})
+    assert s3 == 200, f"Expected 200 for seeded_b, got {s3}: {r3}"
 
     req_toks = {
         "model": "Qwen4-35B-A3B",
@@ -403,7 +563,8 @@ def drive_sampling_completions(base: str) -> dict:
         "stream": False,
     }
     s4, r4, _ = http_post_json(f"{base}/v1/completions", req_toks)
-    assert s4 == 200 and r4["usage"]["prompt_tokens"] == 3
+    record_exchange(ev, "token_array", req_toks, {"status": s4, "body": r4})
+    assert s4 == 200 and r4["usage"]["prompt_tokens"] == 3, f"Token array failed: {s4} {r4}"
 
     req_echo = {
         "model": "Qwen4-35B-A3B",
@@ -414,20 +575,87 @@ def drive_sampling_completions(base: str) -> dict:
         "stream": True,
     }
     r_echo = http_post_sse(f"{base}/v1/completions", req_echo)
-    assert r_echo["status"] == 200 and r_echo["bad_framing_count"] == 0
-    assert r_echo["saw_done"] and r_echo["text"].startswith("Hello ")
+    record_exchange(ev, "stream_echo", req_echo, r_echo)
+    assert_valid_sse_stream(r_echo, expect_chat=False, expect_reasoning=False)
+    assert r_echo["text"].startswith("Hello "), f"Echo did not start with 'Hello ': {r_echo['text']!r}"
+
+
+def _probe_midstream_disconnect(base: str, req_obj: dict, timeout: float = 15.0) -> dict:
+    """Connect over raw TCP, verify HTTP 200 text/event-stream AND read until at least
+    2 SSE frames (role + >=1 generated token delta) arrive proving scheduler admission,
+    sample /health while still connected, then abruptly close socket mid-stream."""
+    parsed = urllib.parse.urlparse(base)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8000
+    body = json.dumps(req_obj).encode("utf-8")
+    wire = (
+        f"POST /v1/chat/completions HTTP/1.1\r\nHost: {host}:{port}\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+    ).encode("utf-8") + body
+
+    raw_buf = bytearray()
+    header_done = False
+    headers_text = ""
+    status_code = 0
+    sse_frames: list[str] = []
+    health_during: dict | None = None
+    deadline = time.monotonic() + timeout
+
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(2.0)
+        sock.sendall(wire)
+        while time.monotonic() < deadline:
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            raw_buf.extend(chunk)
+            if not header_done:
+                sep = raw_buf.find(b"\r\n\r\n")
+                if sep != -1:
+                    header_done = True
+                    headers_text = raw_buf[:sep].decode("utf-8", errors="replace")
+                    first_line = headers_text.split("\r\n", 1)[0]
+                    parts = first_line.split(" ")
+                    status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+                    if status_code != 200:
+                        # Drain brief error body and stop immediately
+                        try:
+                            sock.settimeout(0.5)
+                            extra = sock.recv(4096)
+                            if extra:
+                                raw_buf.extend(extra)
+                        except OSError:
+                            pass
+                        break
+            if header_done:
+                sep = raw_buf.find(b"\r\n\r\n")
+                body_str = raw_buf[sep + 4:].decode("utf-8", errors="replace").replace("\r\n", "\n")
+                blocks = body_str.split("\n\n")
+                complete = [b.strip() for b in blocks[:-1] if b.strip()]
+                sse_frames = complete
+                if len(sse_frames) >= 2:
+                    # Stream is admitted and actively emitting tokens -> sample /health before disconnect!
+                    try:
+                        _, health_during = http_get_json(f"{base}/health", timeout=3.0)
+                    except Exception:
+                        health_during = None
+                    break
+        # Exiting `with` abruptly closes the TCP socket mid-stream!
 
     return {
-        "feature": "sampling-completions",
-        "passed": True,
-        "seeded_a": {"request": req_a, "response": r1},
-        "seeded_b": {"request": req_b, "response": r3},
-        "token_array": {"request": req_toks, "response": r4},
-        "stream_echo": {"request": req_echo, "text": r_echo["text"], "raw_frames_sample": r_echo["raw_frames_sample"]},
+        "status_code": status_code,
+        "headers": headers_text,
+        "received_bytes_len": len(raw_buf),
+        "received_preview": raw_buf[:1024].decode("utf-8", errors="replace"),
+        "received_sse_frames": sse_frames,
+        "health_during_stream": health_during,
     }
 
 
-def drive_concurrency_batching(base: str) -> dict:
+def drive_concurrency_batching(base: str, ev: dict) -> None:
     prompts = [
         "Explain how CUDA warp shuffles work in 3 bullet points.",
         "Write a short C++17 ring buffer class.",
@@ -445,56 +673,139 @@ def drive_concurrency_batching(base: str) -> dict:
         }
         for p in prompts
     ]
-    t0 = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [ex.submit(http_post_sse, f"{base}/v1/chat/completions", r) for r in reqs]
-        results = [f.result() for f in futs]
-    elapsed = time.monotonic() - t0
-    total_comp = sum(r["usage"]["completion_tokens"] for r in results)
-    for r in results:
-        assert r["saw_done"] and r["bad_framing_count"] == 0 and r["usage"]["completion_tokens"] > 0
 
-    # Intentional mid-stream client disconnect cancellation check
-    parsed = urllib.parse.urlparse(base)
-    body = json.dumps({
+    stop_poll = threading.Event()
+    health_samples: list[dict] = []
+    t0 = time.monotonic()
+
+    def poll_health():
+        while not stop_poll.is_set():
+            try:
+                st, h = http_get_json(f"{base}/health", timeout=2.0)
+                if st == 200 and isinstance(h, dict):
+                    health_samples.append({
+                        "t_rel_s": round(time.monotonic() - t0, 3),
+                        "active_slots": h.get("active_slots", 0),
+                        "waiting_requests": h.get("waiting_requests", 0),
+                    })
+            except Exception:
+                pass
+            stop_poll.wait(0.025)
+
+    poller = threading.Thread(target=poll_health, daemon=True)
+    poller.start()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(http_post_sse, f"{base}/v1/chat/completions", r) for r in reqs]
+            results = [f.result() for f in futs]
+    finally:
+        stop_poll.set()
+        poller.join(timeout=2.0)
+    elapsed = time.monotonic() - t0
+
+    for i, (req_i, res_i) in enumerate(zip(reqs, results)):
+        record_exchange(ev, f"c4_client_{i}", req_i, res_i)
+
+    # Compute real server-side overlap and client-side interval overlap
+    max_active = max((s["active_slots"] for s in health_samples), default=0)
+    events = []
+    for r in results:
+        events.append((r["start_t"], +1))
+        events.append((r["end_t"], -1))
+    events.sort(key=lambda x: (x[0], x[1]))
+    cur_ov = 0
+    max_client_overlap = 0
+    for _, d in events:
+        cur_ov += d
+        if cur_ov > max_client_overlap:
+            max_client_overlap = cur_ov
+
+    total_comp = sum((r["usage"]["completion_tokens"] if r["usage"] else 0) for r in results)
+    ev["c4_summary"] = {
+        "total_completion_tokens": total_comp,
+        "elapsed_s": round(elapsed, 3),
+        "agg_tok_s": round(total_comp / max(elapsed, 1e-6), 2),
+        "max_observed_active_slots": max_active,
+        "max_client_overlap": max_client_overlap,
+        "health_poll_count": len(health_samples),
+        "health_samples_peak": [s for s in health_samples if s["active_slots"] >= 2][:10],
+    }
+
+    assert max_active >= 2, (
+        f"Did not observe server-side continuous-batching overlap (max_observed_active_slots={max_active}, "
+        f"samples={len(health_samples)})"
+    )
+    assert max_client_overlap >= 2, f"Expected concurrent client overlap >= 2, got {max_client_overlap}"
+    for i, r in enumerate(results):
+        assert_valid_sse_stream(r, expect_chat=True, expect_reasoning=False)
+        assert r["usage"] and r["usage"]["completion_tokens"] > 0, f"c4 client {i} had 0 completion_tokens"
+        assert len(r["content"].strip()) > 0, f"c4 client {i} returned empty content"
+
+    # Intentional mid-stream client disconnect cancellation check:
+    # MUST observe HTTP 200 text/event-stream + >=2 SSE frames (admitted active stream) before disconnect!
+    disc_req = {
         "model": "Qwen4-35B-A3B",
         "messages": [{"role": "user", "content": "Write a 500-word essay on compiler design."}],
         "max_tokens": 256,
         "temperature": 0.0,
         "enable_thinking": False,
         "stream": True,
-    }).encode("utf-8")
-    wire = (
-        f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
-    ).encode("utf-8") + body
-    with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 8000), timeout=10.0) as sock:
-        sock.sendall(wire)
-        _ = sock.recv(512)
+    }
+    disc_res = _probe_midstream_disconnect(base, disc_req)
+    record_exchange(ev, "midstream_disconnect_probe", disc_req, disc_res)
+    ev["disconnect_probe"] = disc_res
+
+    assert disc_res["status_code"] == 200, f"Disconnect probe was not admitted (status={disc_res['status_code']}): {disc_res['received_preview']!r}"
+    assert "text/event-stream" in disc_res["headers"].lower(), f"Disconnect probe missing SSE content-type: {disc_res['headers']!r}"
+    assert len(disc_res["received_sse_frames"]) >= 2, (
+        f"Disconnect probe did not receive >=2 SSE frames before disconnect: {disc_res['received_sse_frames']!r}"
+    )
+    assert not any(f == "data: [DONE]" for f in disc_res["received_sse_frames"]), (
+        f"Disconnect probe finished before mid-stream close: {disc_res['received_sse_frames']!r}"
+    )
+    # Confirm at least one received frame carries an actual generated token delta (proving active decode)
+    has_token_delta = False
+    for frame in disc_res["received_sse_frames"]:
+        if frame.startswith("data: ") and frame != "data: [DONE]":
+            obj = json.loads(frame[6:])
+            delta = (obj.get("choices") or [{}])[0].get("delta", {})
+            if delta.get("content") or delta.get("reasoning_content"):
+                has_token_delta = True
+                break
+    assert has_token_delta, f"Disconnect probe received no token delta before close: {disc_res['received_sse_frames']!r}"
 
     drained = False
     h_after = {}
-    for _ in range(30):
-        _, h_after = http_get_json(f"{base}/health")
-        if h_after.get("active_slots", 1) == 0:
+    for _ in range(40):
+        st_h, h_after = http_get_json(f"{base}/health")
+        if st_h == 200 and h_after.get("active_slots", 1) == 0 and h_after.get("waiting_requests", 1) == 0:
             drained = True
             break
         time.sleep(0.1)
+    record_exchange(ev, "health_after_disconnect", {"method": "GET", "path": "/health"}, h_after)
+    ev["disconnect_health_after"] = h_after
     assert drained, f"Server did not cancel disconnected client slot cleanly: {h_after}"
 
-    return {
-        "feature": "concurrency-batching",
-        "passed": True,
-        "c4_total_completion_tokens": total_comp,
-        "c4_elapsed_s": round(elapsed, 3),
-        "c4_agg_tok_s": round(total_comp / max(elapsed, 1e-6), 2),
-        "c4_results": [{"usage": r["usage"], "content_preview": r["content"][:120]} for r in results],
-        "disconnect_health_after": h_after,
+    # Follow-up request proves slots & KV pages were cleanly reclaimed and server remains healthy
+    followup_req = {
+        "model": "Qwen4-35B-A3B",
+        "messages": [{"role": "user", "content": "What is 6 * 7? Reply with just the number."}],
+        "max_tokens": 16,
+        "temperature": 0.0,
+        "enable_thinking": False,
+        "stream": False,
     }
+    fu_code, fu_resp, _ = http_post_json(f"{base}/v1/chat/completions", followup_req)
+    record_exchange(ev, "post_disconnect_followup", followup_req, {"status": fu_code, "body": fu_resp})
+    ev["post_disconnect_followup"] = {"status": fu_code, "response": fu_resp}
+    assert fu_code == 200, f"Follow-up request after disconnect failed with {fu_code}: {fu_resp}"
+    fu_content = fu_resp["choices"][0]["message"]["content"]
+    assert "42" in fu_content, f"Expected '42' in post-disconnect follow-up, got {fu_content!r}"
 
 
-def drive_protocol_hardening(base: str) -> dict:
+def drive_protocol_hardening(base: str, ev: dict) -> None:
     checks = {}
+    ev["checks"] = checks
 
     # 1. Valid chunked Transfer-Encoding POST /v1/completions -> 200
     payload = json.dumps({
@@ -512,8 +823,9 @@ def drive_protocol_hardening(base: str) -> dict:
         + b"0\r\n\r\n"
     )
     c_chunked, r_chunked = raw_tcp_exchange(base, chunked_wire)
-    assert c_chunked == 200, f"Expected 200 for valid chunked request, got {c_chunked}"
+    record_exchange(ev, "valid_chunked", chunked_wire.decode("utf-8"), {"status": c_chunked, "raw_response": r_chunked})
     checks["valid_chunked"] = {"status": c_chunked, "response_head": r_chunked[:200]}
+    assert c_chunked == 200, f"Expected 200 for valid chunked request, got {c_chunked}: {r_chunked[:200]}"
 
     # 2. Conflicting Content-Length + Transfer-Encoding -> 400
     bad_framing = (
@@ -521,10 +833,11 @@ def drive_protocol_hardening(base: str) -> dict:
         b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
     )
     c_conflict, r_conflict = raw_tcp_exchange(base, bad_framing)
-    assert c_conflict == 400
+    record_exchange(ev, "conflicting_cl_te", bad_framing.decode("utf-8"), {"status": c_conflict, "raw_response": r_conflict})
     checks["conflicting_cl_te"] = {"status": c_conflict, "response_head": r_conflict[:200]}
+    assert c_conflict == 400, f"Expected 400 for conflicting CL+TE, got {c_conflict}"
 
-    # 3..10: JSON / schema / float32-rounding / nested chat_template_kwargs conflict rejections -> 400
+    # 3..15: JSON / schema / float32+float64 rounding & underflow / nested kwargs conflict rejections -> 400
     bad_cases = [
         ("tools_rejected", "/v1/chat/completions", {
             "model": "Qwen4-35B-A3B",
@@ -539,8 +852,13 @@ def drive_protocol_hardening(base: str) -> dict:
         ("oob_token_id_rejected", "/v1/completions", {"prompt": [9999999]}),
         ("bad_seed_rejected", "/v1/completions", {"prompt": "hi", "seed": 1.5}),
         ("top_p_zero_rejected", "/v1/completions", {"prompt": "hi", "top_p": 0.0}),
-        ("top_p_round_to_1_rejected", "/v1/completions", {"prompt": "hi", "top_p": 0.999999999}),
-        ("min_p_round_to_0_rejected", "/v1/completions", {"prompt": "hi", "min_p": 1e-46}),
+        ("top_p_round_to_1_f32_rejected", "/v1/completions", {"prompt": "hi", "top_p": 0.999999999}),
+        ("top_p_round_to_1_f64_rejected", "/v1/completions", b'{"prompt":"hi","top_p":0.99999999999999999}'),
+        ("top_p_gt_1_f64_rejected", "/v1/completions", b'{"prompt":"hi","top_p":1.00000000000000001}'),
+        ("min_p_round_to_0_f32_rejected", "/v1/completions", {"prompt": "hi", "min_p": 1e-46}),
+        ("min_p_underflow_f64_rejected", "/v1/completions", b'{"prompt":"hi","min_p":1e-400}'),
+        ("temp_underflow_f64_rejected", "/v1/completions", b'{"prompt":"hi","temperature":1e-400}'),
+        ("temp_neg_underflow_f64_rejected", "/v1/completions", b'{"prompt":"hi","temperature":-1e-400}'),
         ("nested_effort_conflict_rejected", "/v1/chat/completions", {
             "model": "Qwen4-35B-A3B",
             "messages": [{"role": "user", "content": "hi"}],
@@ -549,18 +867,20 @@ def drive_protocol_hardening(base: str) -> dict:
         }),
     ]
     for name, path, body in bad_cases:
+        req_rec = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else body
         code, resp_obj, _ = http_post_json(f"{base}{path}", body)
-        assert code == 400, f"Expected 400 for {name}, got {code}: {resp_obj}"
+        record_exchange(ev, name, {"path": path, "body": req_rec}, {"status": code, "body": resp_obj})
         checks[name] = {"status": code, "response": resp_obj}
+        assert code == 400, f"Expected 400 for {name}, got {code}: {resp_obj}"
 
-    # 11. Unknown route -> 404, OPTIONS -> 204
-    c_404, _ = raw_tcp_exchange(base, b"GET /v1/unknown HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-    c_opt, _ = raw_tcp_exchange(base, b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-    assert c_404 == 404 and c_opt == 204
+    # 16. Unknown route -> 404, OPTIONS -> 204
+    c_404, r_404 = raw_tcp_exchange(base, b"GET /v1/unknown HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    record_exchange(ev, "unknown_route_404", "GET /v1/unknown", {"status": c_404, "raw_response": r_404})
+    c_opt, r_opt = raw_tcp_exchange(base, b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    record_exchange(ev, "options_204", "OPTIONS /v1/chat/completions", {"status": c_opt, "raw_response": r_opt})
     checks["unknown_route_404"] = {"status": c_404}
     checks["options_204"] = {"status": c_opt}
-
-    return {"feature": "protocol-hardening", "passed": True, "checks": checks}
+    assert c_404 == 404 and c_opt == 204
 
 
 def _find_opencode_bin() -> str | None:
@@ -585,7 +905,6 @@ def _run_opencode_turn(oc_bin: str, workdir: str, prompt: str, session_id: str |
     elapsed = time.monotonic() - t0
     out_str = p.stdout.decode("utf-8", errors="replace")
     err_str = p.stderr.decode("utf-8", errors="replace")
-    assert p.returncode == 0, f"opencode exited {p.returncode}: stdout={out_str[-400:]!r} stderr={err_str[-400:]!r}"
 
     sid = session_id
     texts = []
@@ -612,19 +931,22 @@ def _run_opencode_turn(oc_bin: str, workdir: str, prompt: str, session_id: str |
             tokens = part.get("tokens")
         elif obj.get("type") == "error":
             errors.append(obj.get("error"))
-    assert not errors, f"opencode emitted error events: {errors}"
     return {
+        "cmd": cmd,
         "prompt": prompt,
+        "returncode": p.returncode,
+        "stderr_tail": err_str[-400:],
         "session_id": sid,
         "text": "".join(texts).strip(),
         "reason": reason,
         "tokens": tokens,
+        "errors": errors,
         "elapsed_s": round(elapsed, 3),
         "raw_events": raw_events,
     }
 
 
-def drive_opencode_sessions(base: str) -> dict:
+def drive_opencode_sessions(base: str, ev: dict) -> None:
     oc_bin = _find_opencode_bin()
     if not oc_bin:
         raise RuntimeError("opencode binary not found in PATH or ~/.opencode/bin/opencode")
@@ -661,8 +983,12 @@ def drive_opencode_sessions(base: str) -> dict:
             json.dump(cfg, f, indent=2)
 
         _, h_before = http_get_json(f"{base}/health")
+        ev["health_before"] = h_before
 
         t1 = _run_opencode_turn(oc_bin, oc_dir, "What is 19 * 21? Reply with just the final number.")
+        record_exchange(ev, "opencode_turn1", t1["prompt"], t1)
+        ev["turn1"] = t1
+        assert t1["returncode"] == 0 and not t1["errors"], f"opencode Turn 1 failed: {t1}"
         assert t1["session_id"] and "399" in t1["text"], f"Expected '399' in Turn 1: {t1}"
 
         t2 = _run_opencode_turn(
@@ -670,8 +996,12 @@ def drive_opencode_sessions(base: str) -> dict:
             "Now add 1 to your previous answer and reply with just the number.",
             session_id=t1["session_id"],
         )
+        record_exchange(ev, "opencode_turn2", t2["prompt"], t2)
+        ev["turn2"] = t2
+        assert t2["returncode"] == 0 and not t2["errors"], f"opencode Turn 2 failed: {t2}"
         assert "400" in t2["text"], f"Expected '400' in Turn 2: {t2}"
         cache_read_t2 = (t2["tokens"] or {}).get("cache", {}).get("read", 0)
+        ev["turn2_cache_read"] = cache_read_t2
         assert cache_read_t2 >= 300, f"Expected OpenCode Turn 2 cache.read >= 300, got {t2['tokens']}"
 
         conc_specs = [
@@ -684,25 +1014,18 @@ def drive_opencode_sessions(base: str) -> dict:
             futs = [ex.submit(_run_opencode_turn, oc_bin, oc_dir, p) for p, _ in conc_specs]
             conc_res = [f.result() for f in futs]
         conc_elapsed = time.monotonic() - t_c0
-        for (prompt, expect), res in zip(conc_specs, conc_res):
+        ev["concurrent_3_elapsed_s"] = round(conc_elapsed, 3)
+        ev["concurrent_results"] = conc_res
+        for i, ((prompt, expect), res) in enumerate(zip(conc_specs, conc_res)):
+            record_exchange(ev, f"opencode_concurrent_{i}", prompt, res)
+            assert res["returncode"] == 0 and not res["errors"], f"Concurrent OpenCode {i} failed: {res}"
             assert expect in res["text"], f"Concurrent OpenCode mismatch for {prompt!r}: got {res['text']!r}"
 
         _, h_after = http_get_json(f"{base}/health")
+        ev["health_after"] = h_after
+        ev["prefix_cache_hits_delta"] = h_after["prefix_cache_hits"] - h_before["prefix_cache_hits"]
         assert h_after["active_slots"] == 0, f"Expected active_slots==0 after OpenCode runs: {h_after}"
         assert h_after["prefix_cache_hits"] > h_before["prefix_cache_hits"]
-
-        return {
-            "feature": "opencode-sessions",
-            "passed": True,
-            "turn1": t1,
-            "turn2": t2,
-            "turn2_cache_read": cache_read_t2,
-            "concurrent_3_elapsed_s": round(conc_elapsed, 3),
-            "concurrent_results": conc_res,
-            "health_before": h_before,
-            "health_after": h_after,
-            "prefix_cache_hits_delta": h_after["prefix_cache_hits"] - h_before["prefix_cache_hits"],
-        }
     finally:
         shutil.rmtree(oc_dir, ignore_errors=True)
 
@@ -732,25 +1055,22 @@ def main() -> int:
     for name in targets:
         print(f"[drive] Running feature '{name}'...")
         out_path = os.path.join(args.evidence_dir, f"{name}.json")
+        ev: dict = {"feature": name, "passed": False, "exchanges": []}
         try:
-            res = DRIVERS[name](base)
+            DRIVERS[name](base, ev)
+            ev["passed"] = True
         except Exception as exc:
-            res = {
-                "feature": name,
-                "passed": False,
-                "error": str(exc),
-                "traceback": traceback.format_exc(),
-            }
+            ev["passed"] = False
+            ev["error"] = str(exc)
+            ev["traceback"] = traceback.format_exc()
             summary["all_passed"] = False
-            with open(out_path, "w", encoding="utf-8") as f:
-                json.dump(res, f, indent=2)
-            summary["features"][name] = res
             print(f"[drive] FAIL '{name}': {exc} -> {out_path}", file=sys.stderr)
-            continue
+        else:
+            print(f"[drive] PASS '{name}' -> {out_path}")
+
         with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(res, f, indent=2)
-        summary["features"][name] = res
-        print(f"[drive] PASS '{name}' -> {out_path}")
+            json.dump(ev, f, indent=2)
+        summary["features"][name] = ev
 
     sum_path = os.path.join(args.evidence_dir, "summary.json")
     with open(sum_path, "w", encoding="utf-8") as f:
