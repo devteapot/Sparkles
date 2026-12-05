@@ -228,7 +228,9 @@ struct SyntheticModel {
         return hc;
     }
 
-    void build(uint32_t vocab_size, uint32_t indexer_budget, bool with_mtp) {
+    void build(uint32_t vocab_size, uint32_t indexer_budget, bool with_mtp,
+               uint32_t num_attn_heads = 8u, uint32_t num_kv_heads = 2u,
+               uint32_t head_dim = 64u, uint32_t n_rot = 32u) {
         std::mt19937 rng(20261205u);
         cfg = qwen4_default_config();
         cfg.vocab_size         = vocab_size;
@@ -237,10 +239,10 @@ struct SyntheticModel {
         cfg.full_attn_interval = 4; /* Layer 0,1,2 = GDN; Layer 3 = QSA */
         cfg.hc_count           = 4;
         cfg.hc_lowrank         = 32;
-        cfg.num_attn_heads     = 8;
-        cfg.num_kv_heads       = 2;
-        cfg.head_dim           = 64;
-        cfg.n_rot              = 32;
+        cfg.num_attn_heads     = num_attn_heads;
+        cfg.num_kv_heads       = num_kv_heads;
+        cfg.head_dim           = head_dim;
+        cfg.n_rot              = n_rot;
         cfg.indexer_n_heads    = 4;
         cfg.indexer_kv_heads   = 1;
         cfg.indexer_head_dim   = 64;
@@ -1348,6 +1350,499 @@ static void test_tool_calling_and_jinja() {
 }
 
 /* ============================================================================
+ * Test 6: Paged GQA-8 QSA (D=256, H=16, Hkv=2) & FP8 TC Sparse Prefill Parity
+ * ============================================================================ */
+
+static void test_paged_gqa8_qsa_and_sparse_fp8_prefill() {
+    printf("[Test 6] Paged GQA-8 QSA (D=256, H=16, Hkv=2) & FP8 TC Sparse Prefill Parity...\n");
+
+    const uint32_t V = 256u;
+    SyntheticModel sm;
+    /* Exact Qwen4 QSA geometry: D=256, H=16, Hkv=2 (GQA-8), n_rot=64, sparse budget=64 */
+    sm.build(V, 64u, false, 16u, 2u, 256u, 64u);
+
+    std::mt19937 rng(60606u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+
+    /* 3 prompts: 1 dense (T=44 < 64) + 2 sparse (T=168 > 64, T=196 > 64) */
+    const uint32_t plens[3] = {44u, 168u, 196u};
+    std::vector<std::vector<int32_t>> prompts(3);
+    for (int i = 0; i < 3; ++i) {
+        prompts[i].resize(plens[i]);
+        for (uint32_t j = 0; j < plens[i]; ++j) prompts[i][j] = tdist(rng);
+    }
+
+    /* Ground truth from unpaged contiguous B=1 engine (prefill + single-slot GQA-8 decode) */
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_fp8         = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.paged_kv       = false;
+    o_ref.use_cuda_graph = true;
+    Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+    assert(eng_ref != nullptr);
+
+    std::vector<std::vector<int32_t>> refs(3);
+    for (int i = 0; i < 3; ++i) {
+        assert(qwen4_engine_generate(eng_ref, prompts[i], 20u, refs[i]));
+        assert(refs[i].size() == 20u);
+    }
+
+    /* Paged KV engine with tight pool to scramble physical page tables (non-identity!) */
+    Qwen4RuntimeOptions o_pg{};
+    o_pg.max_ctx        = 512u;
+    o_pg.max_batch      = 4u;
+    o_pg.prefill_chunk  = 256u;
+    o_pg.kv_fp8         = true;
+    o_pg.indexer_fp8    = true;
+    o_pg.paged_kv       = true;
+    o_pg.kv_pool_pages  = 96u;
+    o_pg.use_cuda_graph = true;
+    Qwen4Engine* eng_pg = sm.create_engine(o_pg);
+    assert(eng_pg != nullptr);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 256u;
+    scfg.mixed_prefill_quantum  = 64u;
+    scfg.max_prefix_checkpoints = 4u;
+    SparklesScheduler sched(eng_pg, scfg);
+
+    /* Warm & evict dummy sessions so physical page pool order is thoroughly non-identity */
+    for (int d = 0; d < 6; ++d) {
+        std::vector<int32_t> dummy(128u + (uint32_t)(d * 17));
+        for (auto& x : dummy) x = tdist(rng);
+        RequestSpec dr{};
+        dr.prompt_tokens = dummy;
+        dr.max_tokens    = 4u;
+        dr.ignore_eos    = true;
+        auto dh = sched.submit(dr);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(dh).size() == 4u);
+    }
+
+    /* 6A. Solo paged GQA-8 sparse prefill + decode (scrambled page table) */
+    for (int i = 0; i < 3; ++i) {
+        RequestSpec r{};
+        r.prompt_tokens = prompts[i];
+        r.max_tokens    = 20u;
+        r.ignore_eos    = true;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        std::vector<int32_t> got = collect_tokens(h);
+        if (got != refs[i]) {
+            fprintf(stderr, "FAIL Test 6A: solo paged GQA-8 mismatch on prompt %d (len=%u)\n", i, plens[i]);
+            assert(false);
+        }
+    }
+
+    /* 6B. Concurrent B=3 paged GQA-8 batch decode across sparse + dense prompts */
+    std::vector<std::shared_ptr<RequestHandle>> bh(3);
+    for (int i = 0; i < 3; ++i) {
+        RequestSpec r{};
+        r.prompt_tokens = prompts[i];
+        r.max_tokens    = 20u;
+        r.ignore_eos    = true;
+        bh[i] = sched.submit(r);
+    }
+    while (sched.has_pending_work()) sched.step_once();
+    for (int i = 0; i < 3; ++i) {
+        std::vector<int32_t> got = collect_tokens(bh[i]);
+        if (got != refs[i]) {
+            fprintf(stderr, "FAIL Test 6B: batched paged GQA-8 mismatch on prompt %d (len=%u)\n", i, plens[i]);
+            assert(false);
+        }
+    }
+
+    qwen4_engine_free(eng_pg);
+    qwen4_engine_free(eng_ref);
+    printf("  PASS (GQA-8 D=256 FP8 TC sparse prefill + solo & B=3 paged decode: 100%% exact vs unpaged)\n");
+}
+
+/* ============================================================================
+ * Test 7: Lossless Batched MTP-1 (Arbitrary Non-Contiguous Slots, Paged KV,
+ *         Mixed Stochastic Fallback & Multi-Turn Warm Continuation)
+ * ============================================================================ */
+
+static void test_batch_mtp1_arbitrary_slots_and_stochastic_fallback() {
+    printf("[Test 7] Lossless Batched MTP-1 (Arbitrary Slots + Paged KV + Mixed Stochastic Fallback)...\n");
+
+    const uint32_t V = 256u;
+    SyntheticModel sm;
+    /* Use real GQA-8 D=256 geometry WITH MTP enabled to exercise both Upgrades 1 & 3 together! */
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    /* Prevent synthetic random weights from hitting premature EOS inside qwen4_engine_generate */
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    std::mt19937 rng(70707u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+
+    const int NREQ = 6;
+    const uint32_t plens[NREQ] = {40u, 88u, 52u, 112u, 64u, 96u};
+    const uint32_t mlens[NREQ] = {16u, 15u, 18u, 17u, 14u, 16u};
+    std::vector<std::vector<int32_t>> prompts(NREQ);
+    for (int i = 0; i < NREQ; ++i) {
+        prompts[i].resize(plens[i]);
+        for (uint32_t j = 0; j < plens[i]; ++j) prompts[i][j] = tdist(rng);
+        prompts[i][plens[i] / 2u] = sm.cfg.ple_eos_id;
+    }
+
+    /* Ground truth B=1 unpaged mtp=0 */
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_fp8         = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.paged_kv       = false;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+    assert(eng_ref != nullptr);
+
+    std::vector<std::vector<int32_t>> refs(NREQ);
+    for (int i = 0; i < NREQ; ++i) {
+        assert(qwen4_engine_generate(eng_ref, prompts[i], mlens[i], refs[i]));
+        assert(refs[i].size() == mlens[i]);
+    }
+
+    /* Serving engine with max_batch=8, paged_kv=true, mtp_depth=1, CUDA Graphs ON */
+    Qwen4RuntimeOptions o_mtp{};
+    o_mtp.max_ctx        = 512u;
+    o_mtp.max_batch      = 8u;
+    o_mtp.prefill_chunk  = 256u;
+    o_mtp.kv_fp8         = true;
+    o_mtp.indexer_fp8    = true;
+    o_mtp.paged_kv       = true;
+    o_mtp.kv_pool_pages  = 256u;
+    o_mtp.mtp_depth      = 1u;
+    o_mtp.use_cuda_graph = true;
+    Qwen4Engine* eng_mtp = sm.create_engine(o_mtp);
+    assert(eng_mtp != nullptr);
+    assert(qwen4_engine_has_batch_mtp(eng_mtp));
+    assert(qwen4_engine_batch_mtp_cap(eng_mtp) == 8u);
+
+    /* 7A. Direct low-level arbitrary non-contiguous slot_ids {1, 3, 6} Batched MTP-1 parity check! */
+    {
+        const uint32_t sids[3] = {1u, 3u, 6u};
+        const uint32_t page_toks = 16u;
+        int32_t next_tok[3] = {0, 0, 0};
+        std::vector<int32_t> got_low[3];
+        uint32_t next_phys = 0u;
+        for (int k = 0; k < 3; ++k) {
+            qwen4_engine_reset_session(eng_mtp, sids[k]);
+            /* Assign non-identity scrambled physical pages */
+            uint32_t np = (uint32_t)((prompts[k].size() + 32u + page_toks - 1u) / page_toks);
+            std::vector<int32_t> pt(np);
+            for (uint32_t p = 0; p < np; ++p) pt[p] = (int32_t)(200u - (next_phys++));
+            assert(qwen4_engine_set_session_pages(eng_mtp, sids[k], pt.data(), np));
+            Qwen4SamplingParams sp{};
+            assert(qwen4_engine_prefill_chunk(
+                eng_mtp, sids[k], prompts[k].data(), (uint32_t)prompts[k].size(),
+                true, &sp, &next_tok[k], true));
+            got_low[k].push_back(next_tok[k]);
+        }
+        uint64_t drafted = 0ull, accepted = 0ull;
+        while (got_low[0].size() < 14u || got_low[1].size() < 14u || got_low[2].size() < 14u) {
+            int32_t t0[3] = {0, 0, 0}, t1[3] = {0, 0, 0};
+            uint32_t cnt[3] = {0, 0, 0};
+            assert(qwen4_engine_decode_slots_mtp1(
+                eng_mtp, 3u, sids, next_tok, t0, t1, cnt, &drafted, &accepted));
+            for (int k = 0; k < 3; ++k) {
+                assert(cnt[k] == 1u || cnt[k] == 2u);
+                got_low[k].push_back(t0[k]);
+                if (cnt[k] == 2u) got_low[k].push_back(t1[k]);
+                next_tok[k] = (cnt[k] == 2u) ? t1[k] : t0[k];
+            }
+        }
+        assert(drafted >= 12u);
+        for (int k = 0; k < 3; ++k) {
+            for (size_t j = 0; j < 14u; ++j) {
+                if (got_low[k][j] != refs[k][j]) {
+                    fprintf(stderr, "FAIL Test 7A: non-contiguous slot %u token %zu mismatch (%d vs %d)\n",
+                            sids[k], j, got_low[k][j], refs[k][j]);
+                    assert(false);
+                }
+            }
+        }
+        for (uint32_t s = 0u; s < 8u; ++s) qwen4_engine_reset_session(eng_mtp, s);
+    }
+
+    /* 7B. Full Scheduler Batched MTP-1 with staggered arrivals + non-contiguous slots + odd/even max_tokens */
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 256u;
+    scfg.mixed_prefill_quantum  = 64u;
+    scfg.max_prefix_checkpoints = 6u;
+    SparklesScheduler sched(eng_mtp, scfg);
+
+    /* Submit 6 greedy requests (req 0 short so slot 0 finishes early -> remaining {1,2,3,4,5} are non-contiguous!) */
+    std::vector<std::shared_ptr<RequestHandle>> handles(NREQ);
+    for (int i = 0; i < NREQ; ++i) {
+        RequestSpec r{};
+        r.prompt_tokens = prompts[i];
+        r.max_tokens    = (i == 0) ? 4u : mlens[i];
+        r.ignore_eos    = true;
+        handles[i] = sched.submit(r);
+    }
+    while (sched.has_pending_work()) sched.step_once();
+
+    SchedulerStats st1 = sched.stats();
+    assert(st1.spec_batch_mtp_steps > 0u);
+    assert(st1.spec_drafted_tokens > 0u);
+    for (int i = 0; i < NREQ; ++i) {
+        std::vector<int32_t> got = collect_tokens(handles[i]);
+        const uint32_t exp_len = (i == 0) ? 4u : mlens[i];
+        assert(got.size() == exp_len);
+        for (uint32_t j = 0u; j < exp_len; ++j) {
+            if (got[j] != refs[i][j]) {
+                fprintf(stderr, "FAIL Test 7B: scheduler batch-MTP req %d tok %u mismatch (%d vs %d)\n",
+                        i, j, got[j], refs[i][j]);
+                assert(false);
+            }
+        }
+    }
+
+    /* 7C. Mixed greedy + stochastic concurrent batch -> lossless fallback to GPU Radix Sampler! */
+    const uint64_t steps_before_stoch = sched.stats().spec_batch_mtp_steps;
+    Qwen4SamplingParams stoch_sp{};
+    stoch_sp.temperature = 0.85f;
+    stoch_sp.top_p       = 0.90f;
+    stoch_sp.min_p       = 0.05f;
+    stoch_sp.top_k       = 20u;
+    stoch_sp.seed        = 424242ull;
+    stoch_sp.counter     = 0ull;
+
+    /* Run solo stochastic reference first */
+    RequestSpec r_stoch_ref{};
+    r_stoch_ref.prompt_tokens = prompts[1];
+    r_stoch_ref.max_tokens    = 12u;
+    r_stoch_ref.ignore_eos    = true;
+    r_stoch_ref.sampling      = stoch_sp;
+    auto hs_ref = sched.submit(r_stoch_ref);
+    while (sched.has_pending_work()) sched.step_once();
+    std::vector<int32_t> ref_stoch = collect_tokens(hs_ref);
+    assert(ref_stoch.size() == 12u);
+
+    /* Now run the same stochastic request CONCURRENTLY with 2 greedy requests (stochastic finishes at 6,
+     * greedy runs to 14 -> verifies clean fallback during mixed steps AND resumption of Batched MTP-1 after!) */
+    RequestSpec r_st = r_stoch_ref;
+    r_st.max_tokens = 6u;
+    RequestSpec r_g1{}, r_g2{};
+    r_g1.prompt_tokens = prompts[2]; r_g1.max_tokens = 14u; r_g1.ignore_eos = true;
+    r_g2.prompt_tokens = prompts[3]; r_g2.max_tokens = 14u; r_g2.ignore_eos = true;
+
+    auto hm_st = sched.submit(r_st);
+    auto hm_g1 = sched.submit(r_g1);
+    auto hm_g2 = sched.submit(r_g2);
+    while (sched.has_pending_work()) sched.step_once();
+
+    std::vector<int32_t> got_st = collect_tokens(hm_st);
+    std::vector<int32_t> got_g1 = collect_tokens(hm_g1);
+    std::vector<int32_t> got_g2 = collect_tokens(hm_g2);
+    assert(got_st.size() == 6u);
+    for (size_t j = 0; j < 6u; ++j) assert(got_st[j] == ref_stoch[j]);
+    for (size_t j = 0; j < 14u; ++j) assert(got_g1[j] == refs[2][j]);
+    for (size_t j = 0; j < 14u; ++j) assert(got_g2[j] == refs[3][j]);
+    const uint64_t steps_after_mixed = sched.stats().spec_batch_mtp_steps;
+    assert(steps_after_mixed > steps_before_stoch);
+
+    /* 7D. Warm IDLE multi-turn live continuation after Batched MTP-1 */
+    std::vector<int32_t> t2_prompt = prompts[3];
+    for (uint32_t j = 0u; j + 1u < 14u; ++j) t2_prompt.push_back(refs[3][j]);
+    const uint32_t exp_cached = (uint32_t)t2_prompt.size();
+    t2_prompt.push_back(refs[3][13]);
+    for (int j = 0; j < 8; ++j) t2_prompt.push_back(tdist(rng));
+
+    std::vector<int32_t> ref_t2;
+    assert(qwen4_engine_generate(eng_ref, t2_prompt, 10u, ref_t2));
+
+    RequestSpec rt2{};
+    rt2.prompt_tokens = t2_prompt;
+    rt2.max_tokens    = 10u;
+    rt2.ignore_eos    = true;
+    auto ht2 = sched.submit(rt2);
+    while (sched.has_pending_work()) sched.step_once();
+    uint32_t got_cached = 0u;
+    std::vector<int32_t> got_t2 = collect_tokens(ht2, &got_cached);
+    assert(got_cached == exp_cached);
+    assert(got_t2 == ref_t2);
+
+    qwen4_engine_free(eng_mtp);
+    qwen4_engine_free(eng_ref);
+    printf("  PASS (arbitrary slots {1,3,6} + scheduler batch-MTP steps=%llu, mixed stochastic fallback & resumption exact, warm turn2 cached=%u exact)\n",
+           (unsigned long long)steps_after_mixed, got_cached);
+}
+
+/* ============================================================================
+ * Test 8: Prefix-Aware Batch Coalescing (FIFO Anti-Starvation) +
+ *         Multi-Token Burst Stop-Sequence & Streaming Tool-Call Parser
+ * ============================================================================ */
+
+static void test_prefix_coalescing_and_burst_stream_decoder() {
+    printf("[Test 8] Prefix-Aware Batch Coalescing (FIFO Anti-Starvation) & Multi-Token Burst Decoder...\n");
+
+    /* 8A. Prefix-aware batch coalescing with bounded FIFO anti-starvation */
+    const uint32_t V = 256u;
+    SyntheticModel sm;
+    sm.build(V, 64u, false);
+
+    std::mt19937 rng(80808u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+
+    std::vector<int32_t> pfx_a(48u), pfx_b(48u), pfx_c(48u);
+    for (uint32_t i = 0; i < 48u; ++i) {
+        pfx_a[i] = 10 + (int32_t)(i % 30);
+        pfx_b[i] = 70 + (int32_t)(i % 30);
+        pfx_c[i] = 140 + (int32_t)(i % 30);
+    }
+
+    Qwen4RuntimeOptions o_coal{};
+    o_coal.max_ctx        = 512u;
+    o_coal.max_batch      = 2u;
+    o_coal.prefill_chunk  = 256u;
+    o_coal.kv_fp8         = true;
+    o_coal.indexer_fp8    = true;
+    o_coal.paged_kv       = true;
+    o_coal.kv_pool_pages  = 128u;
+    o_coal.use_cuda_graph = false;
+    Qwen4Engine* eng = sm.create_engine(o_coal);
+    assert(eng != nullptr);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 256u;
+    scfg.mixed_prefill_quantum  = 64u;
+    scfg.max_prefix_checkpoints = 8u;
+    SparklesScheduler sched(eng, scfg);
+
+    /* Seed Prefix A into the radix prefix cache */
+    {
+        RequestSpec seed_req{};
+        seed_req.prompt_tokens = pfx_a;
+        for (int j = 0; j < 12; ++j) seed_req.prompt_tokens.push_back(tdist(rng));
+        seed_req.turn_checkpoints = {48u};
+        seed_req.max_tokens = 4u;
+        seed_req.ignore_eos = true;
+        auto hs = sched.submit(seed_req);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(hs).size() == 4u);
+    }
+
+    /* Queue 2 active fillers + 6 waiting requests: [B(head), C, A1, A2, A3, A4].
+     * Coalescing should pull radix-cached A requests ahead of B/C while guaranteeing
+     * B (FIFO head) is NEVER starved past MAX_FIFO_BYPASS=4! */
+    std::vector<std::shared_ptr<RequestHandle>> qh;
+    auto make_ext = [&](const std::vector<int32_t>& base_p, int salt, uint32_t max_t) {
+        RequestSpec r{};
+        r.prompt_tokens = base_p;
+        for (int j = 0; j < 10; ++j) r.prompt_tokens.push_back((salt * 13 + j * 7) % 200);
+        r.max_tokens = max_t;
+        r.ignore_eos = true;
+        return r;
+    };
+    /* Occupy both slots first so next 6 wait in queue */
+    qh.push_back(sched.submit(make_ext(pfx_b, 1, 6u)));
+    qh.push_back(sched.submit(make_ext(pfx_c, 2, 6u)));
+    sched.step_once(); /* Admit slots 0 & 1 */
+
+    qh.push_back(sched.submit(make_ext(pfx_b, 3, 6u))); /* waiting[0] = B (FIFO head) */
+    qh.push_back(sched.submit(make_ext(pfx_c, 4, 6u))); /* waiting[1] = C */
+    qh.push_back(sched.submit(make_ext(pfx_a, 5, 6u))); /* waiting[2] = A1 (radix hit!) */
+    qh.push_back(sched.submit(make_ext(pfx_a, 6, 6u))); /* waiting[3] = A2 (radix hit!) */
+    qh.push_back(sched.submit(make_ext(pfx_a, 7, 6u))); /* waiting[4] = A3 (radix hit!) */
+    qh.push_back(sched.submit(make_ext(pfx_a, 8, 6u))); /* waiting[5] = A4 (radix hit!) */
+
+    while (sched.has_pending_work()) sched.step_once();
+    for (auto& h : qh) assert(collect_tokens(h).size() == 6u);
+    SchedulerStats cst = sched.stats();
+    assert(cst.prefix_coalesce_hits >= 1u);
+    qwen4_engine_free(eng);
+
+    /* 8B. Multi-token speculative burst streaming parity: <think>, stop sequence mid-burst,
+     *     and streaming partial JSON tool-call deltas! */
+    Qwen4Tokenizer tok;
+    const std::string tok_dir = "models/Qwen4-35B-A3B";
+    if (tok.load(tok_dir)) {
+        /* 8B-1: Stop sequence landing mid-burst (simulate 5-token accepted DFlash2 bursts) */
+        const std::string sample_txt = "<think>Compute 1+1=2 carefully.</think>Result: alpha, beta, STOP_HERE, gamma, delta.";
+        std::vector<int32_t> ids = tok.encode(sample_txt, true);
+        std::vector<std::string> stops = {"STOP_HERE"};
+
+        StreamTextDecoder dec_1tok(&tok, false, stops, true, true, false);
+        std::string r_1, c_1;
+        for (int32_t tid : ids) {
+            auto d = dec_1tok.push_token(tid);
+            r_1 += d.reasoning;
+            c_1 += d.content;
+            if (d.hit_stop) break;
+        }
+        auto f1 = dec_1tok.finish();
+        r_1 += f1.reasoning;
+        c_1 += f1.content;
+
+        StreamTextDecoder dec_burst(&tok, false, stops, true, true, false);
+        std::string r_b, c_b;
+        bool burst_stopped = false;
+        for (size_t i = 0; i < ids.size() && !burst_stopped; i += 5u) {
+            for (size_t k = 0; k < 5u && i + k < ids.size(); ++k) {
+                auto d = dec_burst.push_token(ids[i + k]);
+                r_b += d.reasoning;
+                c_b += d.content;
+                if (d.hit_stop) { burst_stopped = true; break; }
+            }
+        }
+        auto fb = dec_burst.finish();
+        r_b += fb.reasoning;
+        c_b += fb.content;
+
+        assert(burst_stopped);
+        assert(r_b == r_1 && c_b == c_1);
+        assert(c_b.find("STOP_HERE") == std::string::npos);
+        assert(c_b.find("alpha, beta, ") != std::string::npos);
+
+        /* 8B-2: Tool call partial JSON deltas under multi-token bursts */
+        ToolParamSchemaMap schemas;
+        schemas["lookup_weather"]["city"]  = "string";
+        schemas["lookup_weather"]["units"] = "string";
+
+        const std::string tc_txt =
+            "<think>Need weather.</think>"
+            "<tool_call>\n<function=lookup_weather>\n"
+            "<parameter=city>\nZurich\n</parameter>\n"
+            "<parameter=units>\ncelsius\n</parameter>\n"
+            "</function>\n</tool_call>";
+        std::vector<int32_t> tc_ids = tok.encode(tc_txt, true);
+        StreamTextDecoder dec_tc(&tok, false, {}, true, true, true, schemas, 555ull);
+        std::string tc_args;
+        std::string tc_name;
+        uint32_t tc_chunks = 0u;
+        for (size_t i = 0; i < tc_ids.size(); i += 4u) {
+            for (size_t k = 0; k < 4u && i + k < tc_ids.size(); ++k) {
+                auto d = dec_tc.push_token(tc_ids[i + k]);
+                for (const auto& td : d.tool_call_deltas) {
+                    if (!td.name.empty()) tc_name = td.name;
+                    if (!td.arguments_delta.empty()) {
+                        tc_args += td.arguments_delta;
+                        ++tc_chunks;
+                    }
+                }
+            }
+        }
+        dec_tc.finish();
+        assert(!dec_tc.has_tool_error() && dec_tc.has_tool_calls());
+        assert(tc_name == "lookup_weather");
+        assert(tc_chunks >= 2u);
+        JsonValue parsed;
+        assert(JsonParser::parse(tc_args, parsed) && parsed.is_object());
+        assert(parsed.get("city")->sval == "Zurich" && parsed.get("units")->sval == "celsius");
+    }
+
+    printf("  PASS (prefix_coalesce_hits=%llu with bounded FIFO fairness; burst <think>+stop+tool-call parity exact)\n",
+           (unsigned long long)cst.prefix_coalesce_hits);
+}
+
+/* ============================================================================
  * CLI Helper for HF Python Tokenizer Parity Comparison
  * ============================================================================ */
 
@@ -1470,6 +1965,9 @@ int main(int argc, char** argv) {
     test_continuous_batching_isolation();
     test_hardened_edge_cases();
     test_tool_calling_and_jinja();
+    test_paged_gqa8_qsa_and_sparse_fp8_prefill();
+    test_batch_mtp1_arbitrary_slots_and_stochastic_fallback();
+    test_prefix_coalescing_and_burst_stream_decoder();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

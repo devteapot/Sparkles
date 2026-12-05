@@ -26,6 +26,7 @@ import urllib.request
 MODEL_PATH = "models/qwen4_recipe_b_plus.q4gb10"
 PLE_FP8_PATH = "models/qwen4_ple_fp8.bin"
 TOK_DIR = "models/Qwen4-35B-A3B"
+DFLASH2_DIR = "models/Qwen4-35B-A3B-Dflash2"
 SERVER_BIN = "./build/sparkles_server"
 
 
@@ -118,6 +119,211 @@ def http_post_sse(url: str, payload: dict, timeout: float = 120.0) -> dict:
         "ttft_ms": (ttft * 1000.0) if ttft is not None else (elapsed * 1000.0),
         "elapsed_s": elapsed,
     }
+
+
+def launch_and_wait_server(extra_args: list[str], label: str) -> tuple[subprocess.Popen, str, dict]:
+    port = pick_free_port()
+    base = f"http://127.0.0.1:{port}"
+    cmd = [
+        SERVER_BIN,
+        "--model", MODEL_PATH,
+        "--ple-fp8-file", PLE_FP8_PATH,
+        "--tokenizer-dir", TOK_DIR,
+        "--kv-fp8", "--indexer-fp8",
+        "--max-batch", "8",
+        "--max-ctx", "8192",
+        "--prefill-quantum", "256",
+        "--prefill-chunk", "2048",
+        "--prefix-cache-slots", "8",
+        "--host", "127.0.0.1",
+        "--port", str(port),
+    ] + extra_args
+    print(f"[E2E:{label}] Launching sparkles_server on port {port}...")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    t_start = time.monotonic()
+    while time.monotonic() - t_start < 120.0:
+        if proc.poll() is not None:
+            err = proc.stderr.read()
+            raise RuntimeError(f"Server ({label}) exited early ({proc.returncode}):\n{err}")
+        try:
+            h = http_get_json(f"{base}/health", timeout=2.0)
+            if h.get("status") == "ok":
+                return proc, base, h
+        except Exception:
+            time.sleep(0.25)
+    proc.kill()
+    proc.wait()
+    raise RuntimeError(f"Server ({label}) failed to become healthy")
+
+
+def stop_server_clean(proc: subprocess.Popen, label: str) -> None:
+    proc.send_signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=10.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    print(f"[E2E:{label}] Server terminated cleanly (exit={proc.returncode}).")
+
+
+def run_dflash2_nvfp4_e2e() -> None:
+    if not os.path.isdir(DFLASH2_DIR):
+        print(f"  [10] Skipping DFlash2 NVFP4 E2E (missing {DFLASH2_DIR})")
+        return
+    proc, base, h0 = launch_and_wait_server(
+        ["--dflash2", DFLASH2_DIR, "--dflash2-adaptive", "--suffix-spec"], "dflash2-nvfp4"
+    )
+    try:
+        assert h0.get("dflash2") is True and h0.get("dflash2_nvfp4") is True, (
+            f"Expected dflash2=True & dflash2_nvfp4=True, got {h0}"
+        )
+        # 10a. Solo JSON SSE acceleration + multi-token burst streaming
+        r_json = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": "Generate a JSON array of 6 cities with keys id, name, country."}],
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "enable_thinking": False,
+            "stream": True,
+        })
+        assert r_json["saw_done"] and r_json["usage"]["completion_tokens"] > 20
+
+        # 10b. Stop sequence mid-burst must never leak
+        r_stop = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": "Count from 1 to 10 separated by commas: 1, 2, 3, ..."}],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "enable_thinking": False,
+            "stop": ["5"],
+            "stream": True,
+        })
+        assert r_stop["saw_done"] and "5" not in r_stop["content"], f"DFlash2 stop leaked: {r_stop['content']!r}"
+
+        # 10c. Streaming partial JSON tool-call deltas + <think> under DFlash2
+        tools_spec = [{
+            "type": "function",
+            "function": {
+                "name": "lookup_weather",
+                "description": "Look up current temperature and sky condition for a city.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "units": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                    },
+                    "required": ["city", "units"],
+                },
+            },
+        }]
+        r_tc = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": "Call lookup_weather for city 'Tokyo' in celsius units."}],
+            "tools": tools_spec,
+            "tool_choice": "auto",
+            "max_tokens": 256,
+            "temperature": 0.0,
+            "enable_thinking": True,
+            "stream": True,
+        })
+        assert r_tc["saw_done"] and r_tc["finish_reason"] == "tool_calls", f"DFlash2 tool call failed: {r_tc}"
+        assert len(r_tc["tool_calls"]) >= 1 and r_tc["tool_arg_chunks"] >= 2
+        tc_args = json.loads(r_tc["tool_calls"][0]["function"]["arguments"])
+        assert "tokyo" in tc_args.get("city", "").lower()
+
+        h_mid = http_get_json(f"{base}/health")
+        assert h_mid["spec_dflash2_steps"] > 0 and h_mid["spec_accepted_tokens"] > 0, (
+            f"Expected DFlash2 steps/accepted > 0, got {h_mid}"
+        )
+
+        # 10d. Clean automatic fallback to continuous batching when 2 concurrent requests arrive
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [
+                ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": p}],
+                    "max_tokens": 48,
+                    "temperature": 0.0,
+                    "enable_thinking": False,
+                    "stream": True,
+                })
+                for p in ["Explain quicksort briefly.", "Explain mergesort briefly."]
+            ]
+            cres = [f.result() for f in futs]
+        for r in cres:
+            assert r["saw_done"] and r["usage"]["completion_tokens"] > 0
+
+        print(f"  [10] Live NVFP4 DFlash2 + SWITCH + SuffixIndex SSE OK: "
+              f"steps={h_mid['spec_dflash2_steps']}, acc={h_mid['spec_accepted_tokens']}/{h_mid['spec_drafted_tokens']}, "
+              f"stop+tool_call+c2_fallback OK!")
+    finally:
+        stop_server_clean(proc, "dflash2-nvfp4")
+
+
+def run_batch_mtp1_e2e() -> None:
+    proc, base, h0 = launch_and_wait_server(["--mtp", "1"], "batch-mtp1")
+    try:
+        assert h0.get("batch_mtp") is True and h0.get("batch_mtp_cap", 0) >= 8, (
+            f"Expected batch_mtp=True & cap>=8, got {h0}"
+        )
+        prompts = [
+            "Explain how CUDA warp shuffles work in 3 bullet points.",
+            "Write a short C++17 ring buffer class.",
+            "Compare paged attention and linear recurrent attention.",
+            "Summarize the history of the Apollo 11 mission concisely.",
+        ]
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [
+                ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": p}],
+                    "max_tokens": 96,
+                    "temperature": 0.0,
+                    "enable_thinking": False,
+                    "stream": True,
+                })
+                for p in prompts
+            ]
+            res = [f.result() for f in futs]
+        elapsed = time.monotonic() - t0
+        for r in res:
+            assert r["saw_done"] and r["usage"]["completion_tokens"] > 0
+        total_comp = sum(r["usage"]["completion_tokens"] for r in res)
+        h_mtp = http_get_json(f"{base}/health")
+        assert h_mtp["spec_batch_mtp_steps"] > 0 and h_mtp["spec_accepted_tokens"] > 0, (
+            f"Expected batch MTP-1 steps & accepted > 0, got {h_mtp}"
+        )
+
+        # Mixed greedy + stochastic concurrent requests -> lossless GPU radix sampler fallback
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [
+                ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": "Define entropy in one sentence."}],
+                    "max_tokens": 32, "temperature": 0.0, "enable_thinking": False, "stream": True,
+                }),
+                ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": "Write a haiku about GPUs."}],
+                    "max_tokens": 32, "temperature": 0.7, "top_k": 20, "top_p": 0.9, "seed": 777,
+                    "enable_thinking": False, "stream": True,
+                }),
+                ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": "Define enthalpy in one sentence."}],
+                    "max_tokens": 32, "temperature": 0.0, "enable_thinking": False, "stream": True,
+                }),
+            ]
+            mres = [f.result() for f in futs]
+        for r in mres:
+            assert r["saw_done"] and r["usage"]["completion_tokens"] > 0
+
+        print(f"  [11] Live Lossless Batched MTP-1 c4 SSE OK: {total_comp} toks in {elapsed:.2f}s "
+              f"({total_comp/max(elapsed,1e-6):.1f} agg tok/s), steps={h_mtp['spec_batch_mtp_steps']}, "
+              f"acc={h_mtp['spec_accepted_tokens']}/{h_mtp['spec_drafted_tokens']}, mixed stochastic fallback OK!")
+    finally:
+        stop_server_clean(proc, "batch-mtp1")
 
 
 def main() -> int:
@@ -405,9 +611,6 @@ def main() -> int:
               f"call={tc0['function']['name']}({tc0_args}) in {tc_t1['tool_arg_chunks']} JSON chunks -> "
               f"turn2 cached={cached_tool_t2}/{tc_t2['usage']['prompt_tokens']} toks, "
               f"answer={tc_t2['content'][:60]!r}")
-
-        print("=== LIVE SERVER E2E INTEGRATION TEST PASSED ===")
-        return 0
     finally:
         proc.send_signal(signal.SIGTERM)
         try:
@@ -416,6 +619,11 @@ def main() -> int:
             proc.kill()
             proc.wait()
         print(f"[E2E] Server terminated cleanly (exit={proc.returncode}).")
+
+    run_dflash2_nvfp4_e2e()
+    run_batch_mtp1_e2e()
+    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED ===")
+    return 0
 
 
 if __name__ == "__main__":
