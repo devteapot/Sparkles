@@ -72,6 +72,7 @@ static void print_usage(const char* prog) {
         "  --evict-pagecache        Force POSIX_FADV_DONTNEED before/during/after load (cold-load test)\n"
         "  --verify-checksum        Verify full CRC32 checksum of every Q4GB10 tensor record on load\n"
         "  --kv-fp8                 Store QSA K/V cache in FP8 E4M3 + per-head scales (2x smaller KV cache & faster QSA)\n"
+        "  --kv-nvfp4               Store QSA K/V cache in QAT-native NVFP4 (VEC16_UE4M3 + head scale, ~1.76x smaller than FP8)\n"
         "  --indexer-fp8            Store QSA indexer block-key pool in FP8 E4M3 + per-block scales (2x smaller/faster)\n"
         "  --gdn-state-bf16         Store GDN recurrent state S in BF16 (FP32 math in registers, 2x less state traffic/RAM)\n"
         "  --batch <B>              Number of concurrent sessions (1..32, default: 1)\n"
@@ -159,6 +160,8 @@ int main(int argc, char** argv) {
             opts.verify_checksum = true;
         } else if (strcmp(a, "--kv-fp8") == 0) {
             opts.kv_fp8 = true;
+        } else if (strcmp(a, "--kv-nvfp4") == 0) {
+            opts.kv_nvfp4 = true;
         } else if (strcmp(a, "--indexer-fp8") == 0) {
             opts.indexer_fp8 = true;
         } else if (strcmp(a, "--gdn-state-bf16") == 0) {

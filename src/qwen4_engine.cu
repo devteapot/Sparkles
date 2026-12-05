@@ -176,6 +176,7 @@ struct Qwen4Engine {
     uint64_t ple_prev_stride     = 0ull;
     uint64_t kv_cache_stride_b   = 0ull;
     uint64_t kv_scale_stride     = 0ull;
+    uint64_t kv_bscale_stride    = 0ull;
     uint64_t ik_cache_stride     = 0ull;
     uint64_t bk_stride_b         = 0ull;
     uint64_t bk_scale_stride     = 0ull;
@@ -324,17 +325,21 @@ struct Qwen4Engine {
     std::vector<float*>  d_lin_hist;        /* GDN [(K-1) * conv_dim] F32 */
     std::vector<void*>   d_k_cache;         /* QSA [max_ctx * kv_dim] FP16 or FP8 E4M3 */
     std::vector<void*>   d_v_cache;         /* QSA [max_ctx * kv_dim] FP16 or FP8 E4M3 */
-    std::vector<float*>  d_k_scale;         /* QSA [max_ctx * Hkv] F32 (only when kv_fp8) */
-    std::vector<float*>  d_v_scale;         /* QSA [max_ctx * Hkv] F32 (only when kv_fp8) */
-    std::vector<float*>  d_ik_cache;        /* QSA [ik_ring * Di] F32 ring buffer */
-    std::vector<void*>   d_block_key;       /* QSA [n_block_cap * Di] FP16 or FP8 E4M3 */
-    std::vector<float*>  d_block_key_scale; /* QSA [n_block_cap] F32 (only when indexer_fp8) */
+    std::vector<float*>   d_k_scale;        /* QSA [max_ctx * Hkv] F32 (when kv_fp8 or kv_nvfp4) */
+    std::vector<float*>   d_v_scale;        /* QSA [max_ctx * Hkv] F32 (when kv_fp8 or kv_nvfp4) */
+    std::vector<uint8_t*> d_k_bscale;       /* QSA [max_ctx * Hkv * (D/16)] UE4M3 (only when kv_nvfp4) */
+    std::vector<uint8_t*> d_v_bscale;       /* QSA [max_ctx * Hkv * (D/16)] UE4M3 (only when kv_nvfp4) */
+    std::vector<float*>   d_ik_cache;       /* QSA [ik_ring * Di] F32 ring buffer */
+    std::vector<void*>    d_block_key;      /* QSA [n_block_cap * Di] FP16 or FP8 E4M3 */
+    std::vector<float*>   d_block_key_scale;/* QSA [n_block_cap] F32 (only when indexer_fp8) */
 
     /* MTP KV cache & scratch */
-    void*   d_mtp_k_cache         = nullptr;
-    void*   d_mtp_v_cache         = nullptr;
-    float*  d_mtp_k_scale         = nullptr;
-    float*  d_mtp_v_scale         = nullptr;
+    void*    d_mtp_k_cache         = nullptr;
+    void*    d_mtp_v_cache         = nullptr;
+    float*   d_mtp_k_scale         = nullptr;
+    float*   d_mtp_v_scale         = nullptr;
+    uint8_t* d_mtp_k_bscale        = nullptr;
+    uint8_t* d_mtp_v_bscale        = nullptr;
     float*  d_mtp_ik_cache        = nullptr;
     void*   d_mtp_block_key       = nullptr;
     float*  d_mtp_block_key_scale = nullptr;
@@ -1648,7 +1653,8 @@ static bool run_qsa_block(
     const uint32_t* d_valid_T = nullptr,
     int* out_blk_mode = nullptr, const float** out_blk_w_scales = nullptr,
     bool mixed_fp8_ready = false, bool mixed_bf16_ready = false,
-    const int32_t* page_table = nullptr)
+    const int32_t* page_table = nullptr,
+    uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr)
 {
     if (out_blk_mode) *out_blk_mode = 1;
     if (out_blk_w_scales) *out_blk_w_scales = nullptr;
@@ -1661,8 +1667,9 @@ static bool run_qsa_block(
     const uint32_t ratio = eng->cfg.indexer_compress_ratio;
     const uint32_t k_blocks = eng->cfg.k_blocks();
     const RopeArgs rp = make_rope_args(eng->cfg.n_rot, eng->cfg.rope_theta);
-    const bool kv_fp8  = eng->opts.kv_fp8;
-    const bool idx_fp8 = eng->opts.indexer_fp8;
+    const bool kv_nvfp4 = eng->opts.kv_nvfp4;
+    const bool kv_fp8   = eng->opts.kv_fp8 && !kv_nvfp4;
+    const bool idx_fp8  = eng->opts.indexer_fp8;
 
     const uint32_t Tp = (uint32_t)q4gb10_align_up(T, 16ull);
     const bool qsa_fp8_x = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
@@ -1734,13 +1741,15 @@ static bool run_qsa_block(
             kv_fp8, q_raw_bf16, (__half*)eng->d_q, (__half*)eng->d_gate, k_cache, v_cache,
             k_scale, v_scale, eng->d_iqn, ik_cache, eng->d_qg, q_w_scales, q_x_scales,
             eng->d_kp, eng->d_vp, eng->d_iqk, qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
-            H, Hkv, D, Hi, Di, pos0, T, eng->cfg.rms_norm_eps, rp, scale, eng->ik_ring_mask, eng->stream, page_table);
+            H, Hkv, D, Hi, Di, pos0, T, eng->cfg.rms_norm_eps, rp, scale, eng->ik_ring_mask, eng->stream, page_table,
+            kv_nvfp4, k_bscale, v_bscale);
     } else {
         launch_qsa_attn_prep(
             kv_fp8, eng->d_q, eng->d_gate, k_cache, v_cache, k_scale, v_scale, eng->d_iqn, ik_cache,
             eng->d_qg, eng->d_kp, eng->d_vp, eng->d_iqk,
             qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
-            H, Hkv, D, Hi, Di, pos0, T, ctrl, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, d_valid_T, eng->stream, page_table);
+            H, Hkv, D, Hi, Di, pos0, T, ctrl, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, d_valid_T, eng->stream, page_table,
+            kv_nvfp4, k_bscale, v_bscale);
     }
     CUDA_CHECK(cudaGetLastError());
 
@@ -1892,7 +1901,8 @@ static bool run_qsa_block(
                     kv_fp8, (__half*)eng->d_attn_o, (const __half*)eng->d_q, (const __half*)eng->d_gate,
                     k_cache, v_cache, k_scale, v_scale,
                     nullptr, nullptr, nullptr,
-                    H, Hkv, pos0, T_dense, 0u, eng->stream, page_table)) {
+                    H, Hkv, pos0, T_dense, 0u, eng->stream, page_table,
+                    kv_nvfp4, k_bscale, v_bscale)) {
                 fprintf(stderr, "QSA MQ4 dense prefill attention launch failed\n");
                 return false;
             }
@@ -1902,7 +1912,8 @@ static bool run_qsa_block(
                     kv_fp8, (__half*)eng->d_attn_o, (const __half*)eng->d_q, (const __half*)eng->d_gate,
                     k_cache, v_cache, k_scale, v_scale,
                     mq4_sel_blocks, k_blocks,
-                    H, Hkv, pos0, T_dense, T_sparse, eng->stream, page_table)) {
+                    H, Hkv, pos0, T_dense, T_sparse, eng->stream, page_table,
+                    kv_nvfp4, k_bscale, v_bscale)) {
                 fprintf(stderr, "QSA sparse ldmatrix prefill attention launch failed\n");
                 return false;
             }
@@ -1941,7 +1952,8 @@ static bool run_qsa_block(
             kv_fp8, eng->d_attn_o, eng->d_attn_part, eng->d_q, eng->d_gate,
             k_cache, v_cache, k_scale, v_scale,
             eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
-            H, Hkv, D, pos0, T, ctrl, eng->sel_stride, splits, scale, eng->stream, page_table)) {
+            H, Hkv, D, pos0, T, ctrl, eng->sel_stride, splits, scale, eng->stream, page_table,
+            kv_nvfp4, k_bscale, v_bscale)) {
         fprintf(stderr, "Unsupported QSA head dim %u or attention launch failed\n", D);
         return false;
     }
@@ -1978,8 +1990,9 @@ static bool run_qsa_block_batch_decode(
     const uint32_t ratio = eng->cfg.indexer_compress_ratio;
     const uint32_t k_blocks = eng->cfg.k_blocks();
     const RopeArgs rp = make_rope_args(eng->cfg.n_rot, eng->cfg.rope_theta);
-    const bool kv_fp8  = eng->opts.kv_fp8;
-    const bool idx_fp8 = eng->opts.indexer_fp8;
+    const bool kv_nvfp4 = eng->opts.kv_nvfp4;
+    const bool kv_fp8   = eng->opts.kv_fp8 && !kv_nvfp4;
+    const bool idx_fp8  = eng->opts.indexer_fp8;
 
     if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, B, 2u * H * D,    E)) return false;
     if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, B, Hkv * D,       E)) return false;
@@ -1995,7 +2008,8 @@ static bool run_qsa_block_batch_decode(
         eng->d_qg, eng->d_kp, eng->d_vp, eng->d_iqk,
         qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
         H, Hkv, D, Hi, Di, B, bctrl, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask,
-        eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream, pts, pt_stride);
+        eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream, pts, pt_stride,
+        kv_nvfp4, eng->d_k_bscale[il], eng->d_v_bscale[il], eng->kv_bscale_stride);
     CUDA_CHECK(cudaGetLastError());
 
     launch_qsa_block_key_batch_decode(
@@ -2024,7 +2038,8 @@ static bool run_qsa_block_batch_decode(
             eng->d_k_cache[il], eng->d_v_cache[il], eng->d_k_scale[il], eng->d_v_scale[il],
             eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
             H, Hkv, D, B, bctrl, eng->sel_stride, splits, scale,
-            eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream, pts, pt_stride)) {
+            eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream, pts, pt_stride,
+            kv_nvfp4, eng->d_k_bscale[il], eng->d_v_bscale[il], eng->kv_bscale_stride)) {
         fprintf(stderr, "Unsupported QSA head dim %u or batch attention launch failed\n", D);
         return false;
     }
@@ -2602,6 +2617,8 @@ static bool enqueue_trunk_forward(
             void*  vc  = paged ? eng->d_v_cache[il] : ((uint8_t*)eng->d_v_cache[il] + (uint64_t)sess * eng->kv_cache_stride_b);
             float* ks  = eng->d_k_scale[il] ? (paged ? eng->d_k_scale[il] : (eng->d_k_scale[il] + (uint64_t)sess * eng->kv_scale_stride)) : nullptr;
             float* vs  = eng->d_v_scale[il] ? (paged ? eng->d_v_scale[il] : (eng->d_v_scale[il] + (uint64_t)sess * eng->kv_scale_stride)) : nullptr;
+            uint8_t* kbs = eng->d_k_bscale[il] ? (paged ? eng->d_k_bscale[il] : (eng->d_k_bscale[il] + (uint64_t)sess * eng->kv_bscale_stride)) : nullptr;
+            uint8_t* vbs = eng->d_v_bscale[il] ? (paged ? eng->d_v_bscale[il] : (eng->d_v_bscale[il] + (uint64_t)sess * eng->kv_bscale_stride)) : nullptr;
             float* ikc = eng->d_ik_cache[il] + (uint64_t)sess * eng->ik_cache_stride;
             void*  bk  = paged ? eng->d_block_key[il] : ((uint8_t*)eng->d_block_key[il] + (uint64_t)sess * eng->bk_stride_b);
             float* bks = eng->d_block_key_scale[il] ? (paged ? eng->d_block_key_scale[il] : (eng->d_block_key_scale[il] + (uint64_t)sess * eng->bk_scale_stride)) : nullptr;
@@ -2609,7 +2626,7 @@ static bool enqueue_trunk_forward(
                                pos0, T, ctrl, false, nullptr,
                                fuse_mlp_hc ? &blk_mode : nullptr,
                                fuse_mlp_hc ? &blk_w_scales : nullptr,
-                               attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, pt)) return false;
+                               attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, pt, kbs, vbs)) return false;
         } else {
             if (!run_gdn_block(eng, il, lw.gdn, T, take_snaps, sess,
                                fuse_mlp_hc ? &blk_mode : nullptr,
@@ -3058,8 +3075,9 @@ static bool run_qsa_block_ragged(
     const uint32_t ratio = eng->cfg.indexer_compress_ratio;
     const uint32_t k_blocks = eng->cfg.k_blocks();
     const RopeArgs rp = make_rope_args(eng->cfg.n_rot, eng->cfg.rope_theta);
-    const bool kv_fp8  = eng->opts.kv_fp8;
-    const bool idx_fp8 = eng->opts.indexer_fp8;
+    const bool kv_nvfp4 = eng->opts.kv_nvfp4;
+    const bool kv_fp8   = eng->opts.kv_fp8 && !kv_nvfp4;
+    const bool idx_fp8  = eng->opts.indexer_fp8;
 
     const uint32_t Tp = (uint32_t)q4gb10_align_up(T, 16ull);
     const bool qsa_fp8_x = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
@@ -3140,6 +3158,8 @@ static bool run_qsa_block_ragged(
         void*  vc  = (uint8_t*)eng->d_v_cache[il] + (uint64_t)s * eng->kv_cache_stride_b;
         float* ks  = eng->d_k_scale[il] ? (eng->d_k_scale[il] + (uint64_t)s * eng->kv_scale_stride) : nullptr;
         float* vs  = eng->d_v_scale[il] ? (eng->d_v_scale[il] + (uint64_t)s * eng->kv_scale_stride) : nullptr;
+        uint8_t* kbs = eng->d_k_bscale[il] ? (eng->d_k_bscale[il] + (uint64_t)s * eng->kv_bscale_stride) : nullptr;
+        uint8_t* vbs = eng->d_v_bscale[il] ? (eng->d_v_bscale[il] + (uint64_t)s * eng->kv_bscale_stride) : nullptr;
         float* ikc = eng->d_ik_cache[il] + (uint64_t)s * eng->ik_cache_stride;
         void*  bk  = (uint8_t*)eng->d_block_key[il] + (uint64_t)s * eng->bk_stride_b;
         float* bks = eng->d_block_key_scale[il] ? (eng->d_block_key_scale[il] + (uint64_t)s * eng->bk_scale_stride) : nullptr;
@@ -3155,7 +3175,8 @@ static bool run_qsa_block_ragged(
                 qg_ptr, q_w_scales, q_x_scales ? (q_x_scales + toff) : nullptr,
                 eng->d_kp + toff * Hkv * D, eng->d_vp + toff * Hkv * D, eng->d_iqk + toff * iqk_dim,
                 qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
-                H, Hkv, D, Hi, Di, pos0, tlen, eng->cfg.rms_norm_eps, rp, scale, eng->ik_ring_mask, eng->stream, nullptr);
+                H, Hkv, D, Hi, Di, pos0, tlen, eng->cfg.rms_norm_eps, rp, scale, eng->ik_ring_mask, eng->stream, nullptr,
+                kv_nvfp4, kbs, vbs);
         } else {
             launch_qsa_attn_prep(
                 kv_fp8, eng->d_q + toff * H * D, eng->d_gate + toff * H * D,
@@ -3163,7 +3184,8 @@ static bool run_qsa_block_ragged(
                 eng->d_qg + toff * 2u * H * D, eng->d_kp + toff * Hkv * D, eng->d_vp + toff * Hkv * D,
                 eng->d_iqk + toff * iqk_dim,
                 qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
-                H, Hkv, D, Hi, Di, pos0, tlen, nullptr, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, nullptr, eng->stream, nullptr);
+                H, Hkv, D, Hi, Di, pos0, tlen, nullptr, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, nullptr, eng->stream, nullptr,
+                kv_nvfp4, kbs, vbs);
         }
         CUDA_CHECK(cudaGetLastError());
 
@@ -3187,6 +3209,8 @@ static bool run_qsa_block_ragged(
         void*  vc  = (uint8_t*)eng->d_v_cache[il] + (uint64_t)s * eng->kv_cache_stride_b;
         float* ks  = eng->d_k_scale[il] ? (eng->d_k_scale[il] + (uint64_t)s * eng->kv_scale_stride) : nullptr;
         float* vs  = eng->d_v_scale[il] ? (eng->d_v_scale[il] + (uint64_t)s * eng->kv_scale_stride) : nullptr;
+        const uint8_t* kbs = eng->d_k_bscale[il] ? (eng->d_k_bscale[il] + (uint64_t)s * eng->kv_bscale_stride) : nullptr;
+        const uint8_t* vbs = eng->d_v_bscale[il] ? (eng->d_v_bscale[il] + (uint64_t)s * eng->kv_bscale_stride) : nullptr;
         void*  bk  = (uint8_t*)eng->d_block_key[il] + (uint64_t)s * eng->bk_stride_b;
         float* bks = eng->d_block_key_scale[il] ? (eng->d_block_key_scale[il] + (uint64_t)s * eng->bk_scale_stride) : nullptr;
         const float* seq_iqn = eng->d_iqn + toff * Hi * Di;
@@ -3302,7 +3326,8 @@ static bool run_qsa_block_ragged(
             if (T_dense > 0u) {
                 if (!launch_qsa_attention_prefill_mq4(
                         kv_fp8, seq_o, seq_q, seq_g, kc, vc, ks, vs,
-                        nullptr, nullptr, nullptr, H, Hkv, pos0, T_dense, 0u, eng->stream, nullptr)) {
+                        nullptr, nullptr, nullptr, H, Hkv, pos0, T_dense, 0u, eng->stream, nullptr,
+                        kv_nvfp4, kbs, vbs)) {
                     fprintf(stderr, "QSA MQ4 ragged dense prefill attention launch failed\n");
                     return false;
                 }
@@ -3310,7 +3335,8 @@ static bool run_qsa_block_ragged(
             if (T_sparse > 0u) {
                 if (!launch_qsa_attention_prefill_sparse_f16(
                         kv_fp8, seq_o, seq_q, seq_g, kc, vc, ks, vs,
-                        mq4_sel_blocks, k_blocks, H, Hkv, pos0, T_dense, T_sparse, eng->stream, nullptr)) {
+                        mq4_sel_blocks, k_blocks, H, Hkv, pos0, T_dense, T_sparse, eng->stream, nullptr,
+                        kv_nvfp4, kbs, vbs)) {
                     fprintf(stderr, "QSA ragged sparse prefill attention launch failed\n");
                     return false;
                 }
@@ -3320,7 +3346,8 @@ static bool run_qsa_block_ragged(
                     kv_fp8, eng->d_attn_o + toff * H * D, eng->d_attn_part,
                     eng->d_q + toff * H * D, eng->d_gate + toff * H * D,
                     kc, vc, ks, vs, eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
-                    H, Hkv, D, pos0, tlen, nullptr, eng->sel_stride, 1u, scale, eng->stream, nullptr)) {
+                    H, Hkv, D, pos0, tlen, nullptr, eng->sel_stride, 1u, scale, eng->stream, nullptr,
+                    kv_nvfp4, kbs, vbs)) {
                 fprintf(stderr, "QSA ragged attention launch failed\n");
                 return false;
             }
@@ -3713,7 +3740,9 @@ static bool enqueue_mtp_forward_device(
     if (!run_qsa_block(eng, lw.qsa, eng->d_mtp_k_cache, eng->d_mtp_v_cache,
                        eng->d_mtp_k_scale, eng->d_mtp_v_scale,
                        eng->d_mtp_ik_cache, eng->d_mtp_block_key, eng->d_mtp_block_key_scale,
-                       0u, T, ctrl, cache_only, d_valid_T)) return false;
+                       0u, T, ctrl, cache_only, d_valid_T,
+                       nullptr, nullptr, false, false, nullptr,
+                       eng->d_mtp_k_bscale, eng->d_mtp_v_bscale)) return false;
 
     if (cache_only) return true;
 
@@ -3777,7 +3806,9 @@ static bool run_mtp_forward(
     if (!run_qsa_block(eng, lw.qsa, eng->d_mtp_k_cache, eng->d_mtp_v_cache,
                        eng->d_mtp_k_scale, eng->d_mtp_v_scale,
                        eng->d_mtp_ik_cache, eng->d_mtp_block_key, eng->d_mtp_block_key_scale,
-                       mtp_pos0, T, nullptr, cache_only)) return false;
+                       mtp_pos0, T, nullptr, cache_only, nullptr,
+                       nullptr, nullptr, false, false, nullptr,
+                       eng->d_mtp_k_bscale, eng->d_mtp_v_bscale)) return false;
 
     if (cache_only) {
         eng->mtp_pos = mtp_pos0 + T;
@@ -3886,11 +3917,14 @@ static bool run_mtp_forward_session(
     void*  vc  = (uint8_t*)eng->d_mtp_v_cache   + (uint64_t)sess * eng->kv_cache_stride_b;
     float* ks  = eng->d_mtp_k_scale ? (eng->d_mtp_k_scale + (uint64_t)sess * eng->kv_scale_stride) : nullptr;
     float* vs  = eng->d_mtp_v_scale ? (eng->d_mtp_v_scale + (uint64_t)sess * eng->kv_scale_stride) : nullptr;
+    uint8_t* kbs = eng->d_mtp_k_bscale ? (eng->d_mtp_k_bscale + (uint64_t)sess * eng->kv_bscale_stride) : nullptr;
+    uint8_t* vbs = eng->d_mtp_v_bscale ? (eng->d_mtp_v_bscale + (uint64_t)sess * eng->kv_bscale_stride) : nullptr;
     float* ik  = eng->d_mtp_ik_cache + (uint64_t)sess * eng->ik_cache_stride;
     void*  bk  = (uint8_t*)eng->d_mtp_block_key + (uint64_t)sess * eng->bk_stride_b;
     float* bks = eng->d_mtp_block_key_scale ? (eng->d_mtp_block_key_scale + (uint64_t)sess * eng->bk_scale_stride) : nullptr;
 
-    return run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ik, bk, bks, mtp_pos0, T, nullptr, cache_only);
+    return run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ik, bk, bks, mtp_pos0, T, nullptr, cache_only,
+                         nullptr, nullptr, nullptr, false, false, nullptr, kbs, vbs);
 }
 
 static bool enqueue_batch_mtp_forward_device(
@@ -3914,8 +3948,9 @@ static bool enqueue_batch_mtp_forward_device(
     const uint32_t ratio = eng->cfg.indexer_compress_ratio;
     const uint32_t k_blocks = eng->cfg.k_blocks();
     const RopeArgs rp = make_rope_args(eng->cfg.n_rot, eng->cfg.rope_theta);
-    const bool kv_fp8  = eng->opts.kv_fp8;
-    const bool idx_fp8 = eng->opts.indexer_fp8;
+    const bool kv_nvfp4 = eng->opts.kv_nvfp4;
+    const bool kv_fp8   = eng->opts.kv_fp8 && !kv_nvfp4;
+    const bool idx_fp8  = eng->opts.indexer_fp8;
 
     launch_mtp_prep_norms(
         eng->d_mtp_en, eng->d_mtp_hn,
@@ -3947,7 +3982,8 @@ static bool enqueue_batch_mtp_forward_device(
         eng->d_qg, eng->d_kp, eng->d_vp, eng->d_iqk,
         qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
         H, Hkv, D, Hi, Di, B, bctrl, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask,
-        eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream);
+        eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream,
+        nullptr, 0u, kv_nvfp4, eng->d_mtp_k_bscale, eng->d_mtp_v_bscale, eng->kv_bscale_stride);
     CUDA_CHECK(cudaGetLastError());
 
     launch_qsa_block_key_batch_decode(
@@ -3978,7 +4014,8 @@ static bool enqueue_batch_mtp_forward_device(
             eng->d_mtp_k_cache, eng->d_mtp_v_cache, eng->d_mtp_k_scale, eng->d_mtp_v_scale,
             eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
             H, Hkv, D, B, bctrl, eng->sel_stride, splits, scale,
-            eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream)) {
+            eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream,
+            nullptr, 0u, kv_nvfp4, eng->d_mtp_k_bscale, eng->d_mtp_v_bscale, eng->kv_bscale_stride)) {
         return false;
     }
 
@@ -4115,8 +4152,9 @@ static bool run_qsa_block_batch_verify(
     const uint32_t ratio = eng->cfg.indexer_compress_ratio;
     const uint32_t k_blocks = eng->cfg.k_blocks();
     const RopeArgs rp = make_rope_args(eng->cfg.n_rot, eng->cfg.rope_theta);
-    const bool kv_fp8  = eng->opts.kv_fp8;
-    const bool idx_fp8 = eng->opts.indexer_fp8;
+    const bool kv_nvfp4 = eng->opts.kv_nvfp4;
+    const bool kv_fp8   = eng->opts.kv_fp8 && !kv_nvfp4;
+    const bool idx_fp8  = eng->opts.indexer_fp8;
     const uint32_t T2  = 2u * B;
 
     if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, T2, 2u * H * D,    E)) return false;
@@ -4147,7 +4185,8 @@ static bool run_qsa_block_batch_verify(
             d_qg_p, d_kp_p, d_vp_p, d_iqk_p,
             qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
             H, Hkv, D, Hi, Di, B, ctrls[d], eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask,
-            eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream);
+            eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream,
+            nullptr, 0u, kv_nvfp4, eng->d_k_bscale[il], eng->d_v_bscale[il], eng->kv_bscale_stride);
         CUDA_CHECK(cudaGetLastError());
 
         launch_qsa_block_key_batch_decode(
@@ -4172,7 +4211,8 @@ static bool run_qsa_block_batch_verify(
                 eng->d_k_cache[il], eng->d_v_cache[il], eng->d_k_scale[il], eng->d_v_scale[il],
                 eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
                 H, Hkv, D, B, ctrls[d], eng->sel_stride, splits, scale,
-                eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream)) {
+                eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream,
+                nullptr, 0u, kv_nvfp4, eng->d_k_bscale[il], eng->d_v_bscale[il], eng->kv_bscale_stride)) {
             return false;
         }
     }
@@ -4414,8 +4454,9 @@ static bool run_qsa_block_batch_df_verify(
     const uint32_t ratio = eng->cfg.indexer_compress_ratio;
     const uint32_t k_blocks = eng->cfg.k_blocks();
     const RopeArgs rp  = make_rope_args(eng->cfg.n_rot, eng->cfg.rope_theta);
-    const bool kv_fp8  = eng->opts.kv_fp8;
-    const bool idx_fp8 = eng->opts.indexer_fp8;
+    const bool kv_nvfp4 = eng->opts.kv_nvfp4;
+    const bool kv_fp8   = eng->opts.kv_fp8 && !kv_nvfp4;
+    const bool idx_fp8  = eng->opts.indexer_fp8;
     const uint32_t T   = B * W;
 
     if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, T, 2u * H * D,    E)) return false;
@@ -4446,7 +4487,8 @@ static bool run_qsa_block_batch_df_verify(
             d_qg_p, d_kp_p, d_vp_p, d_iqk_p,
             qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
             H, Hkv, D, Hi, Di, B, ctrl_d, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask,
-            eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream);
+            eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream,
+            nullptr, 0u, kv_nvfp4, eng->d_k_bscale[il], eng->d_v_bscale[il], eng->kv_bscale_stride);
         CUDA_CHECK(cudaGetLastError());
 
         launch_qsa_block_key_batch_decode(
@@ -4471,7 +4513,8 @@ static bool run_qsa_block_batch_df_verify(
                 eng->d_k_cache[il], eng->d_v_cache[il], eng->d_k_scale[il], eng->d_v_scale[il],
                 eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
                 H, Hkv, D, B, ctrl_d, eng->sel_stride, splits, scale,
-                eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream)) {
+                eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream,
+                nullptr, 0u, kv_nvfp4, eng->d_k_bscale[il], eng->d_v_bscale[il], eng->kv_bscale_stride)) {
             return false;
         }
     }
@@ -4705,11 +4748,24 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     eng->lin_hist_stride   = (uint64_t)(c.lin_conv_k - 1u) * c.lin_conv_dim();
     eng->ple_hist_stride   = (c.ple_layer_id >= 0) ? ((uint64_t)c.ple_hist_frames() * hc_dim) : 0ull;
     eng->ple_prev_stride   = (c.ple_layer_id >= 0) ? (uint64_t)c.ple_ngram_size : 0ull;
-    const uint64_t kv_elem_bytes = eng->opts.kv_fp8 ? sizeof(uint8_t) : sizeof(__half);
+    if (eng->opts.kv_nvfp4 && eng->opts.paged_kv) {
+        fprintf(stderr, "qwen4_engine: --kv-nvfp4 is currently supported for standalone unpaged KV cache only\n");
+        return false;
+    }
+    if (eng->opts.kv_nvfp4 && (c.head_dim & 15u) != 0u) {
+        fprintf(stderr, "qwen4_engine: --kv-nvfp4 requires head_dim %% 16 == 0 (got %u)\n", c.head_dim);
+        return false;
+    }
+    const bool kv_nvfp4 = eng->opts.kv_nvfp4;
+    const bool kv_fp8_eff = eng->opts.kv_fp8 && !kv_nvfp4;
+    const uint64_t kv_elem_bytes = kv_fp8_eff ? sizeof(uint8_t) : sizeof(__half);
     const uint64_t bk_elem_bytes = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
     const uint64_t ik_ring_len   = (uint64_t)eng->ik_ring_mask + 1ull;
-    eng->kv_cache_stride_b = (uint64_t)eng->opts.max_ctx * c.kv_dim() * kv_elem_bytes;
+    eng->kv_cache_stride_b = kv_nvfp4
+        ? ((uint64_t)eng->opts.max_ctx * (c.kv_dim() >> 1))
+        : ((uint64_t)eng->opts.max_ctx * c.kv_dim() * kv_elem_bytes);
     eng->kv_scale_stride   = (uint64_t)eng->opts.max_ctx * c.num_kv_heads;
+    eng->kv_bscale_stride  = (uint64_t)eng->opts.max_ctx * c.num_kv_heads * (c.head_dim >> 4);
     eng->ik_cache_stride   = ik_ring_len * c.indexer_head_dim;
     eng->bk_stride_b       = (uint64_t)eng->n_block_cap * c.indexer_head_dim * bk_elem_bytes;
     eng->bk_scale_stride   = (uint64_t)eng->n_block_cap;
@@ -4852,6 +4908,8 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     eng->d_v_cache.assign(c.num_layers, nullptr);
     eng->d_k_scale.assign(c.num_layers, nullptr);
     eng->d_v_scale.assign(c.num_layers, nullptr);
+    eng->d_k_bscale.assign(c.num_layers, nullptr);
+    eng->d_v_bscale.assign(c.num_layers, nullptr);
     eng->d_ik_cache.assign(c.num_layers, nullptr);
     eng->d_block_key.assign(c.num_layers, nullptr);
     eng->d_block_key_scale.assign(c.num_layers, nullptr);
@@ -4863,7 +4921,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
             if (eng->opts.paged_kv) {
                 if (!dev_alloc(eng, (uint8_t**)&eng->d_k_cache[il], paged_kv_tokens * c.kv_dim() * kv_elem_bytes, true)) return false;
                 if (!dev_alloc(eng, (uint8_t**)&eng->d_v_cache[il], paged_kv_tokens * c.kv_dim() * kv_elem_bytes, true)) return false;
-                if (eng->opts.kv_fp8) {
+                if (kv_fp8_eff) {
                     if (!dev_alloc(eng, &eng->d_k_scale[il], paged_kv_tokens * c.num_kv_heads, true)) return false;
                     if (!dev_alloc(eng, &eng->d_v_scale[il], paged_kv_tokens * c.num_kv_heads, true)) return false;
                 }
@@ -4875,9 +4933,13 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
             } else {
                 if (!dev_alloc(eng, (uint8_t**)&eng->d_k_cache[il],   MB * eng->kv_cache_stride_b, true)) return false;
                 if (!dev_alloc(eng, (uint8_t**)&eng->d_v_cache[il],   MB * eng->kv_cache_stride_b, true)) return false;
-                if (eng->opts.kv_fp8) {
+                if (kv_fp8_eff || kv_nvfp4) {
                     if (!dev_alloc(eng, &eng->d_k_scale[il], MB * eng->kv_scale_stride, true)) return false;
                     if (!dev_alloc(eng, &eng->d_v_scale[il], MB * eng->kv_scale_stride, true)) return false;
+                }
+                if (kv_nvfp4) {
+                    if (!dev_alloc(eng, &eng->d_k_bscale[il], MB * eng->kv_bscale_stride, true)) return false;
+                    if (!dev_alloc(eng, &eng->d_v_bscale[il], MB * eng->kv_bscale_stride, true)) return false;
                 }
                 if (!dev_alloc(eng, &eng->d_ik_cache[il],  MB * eng->ik_cache_stride, true)) return false;
                 if (!dev_alloc(eng, (uint8_t**)&eng->d_block_key[il], MB * eng->bk_stride_b, true)) return false;
@@ -4906,9 +4968,13 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         const uint64_t mtp_saved_cap = std::max<uint64_t>(4ull, 2ull * MB_mtp);
         if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_k_cache,   MB_mtp_slots * eng->kv_cache_stride_b, true)) return false;
         if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_v_cache,   MB_mtp_slots * eng->kv_cache_stride_b, true)) return false;
-        if (eng->opts.kv_fp8) {
+        if (kv_fp8_eff || kv_nvfp4) {
             if (!dev_alloc(eng, &eng->d_mtp_k_scale, MB_mtp_slots * eng->kv_scale_stride, true)) return false;
             if (!dev_alloc(eng, &eng->d_mtp_v_scale, MB_mtp_slots * eng->kv_scale_stride, true)) return false;
+        }
+        if (kv_nvfp4) {
+            if (!dev_alloc(eng, &eng->d_mtp_k_bscale, MB_mtp_slots * eng->kv_bscale_stride, true)) return false;
+            if (!dev_alloc(eng, &eng->d_mtp_v_bscale, MB_mtp_slots * eng->kv_bscale_stride, true)) return false;
         }
         if (!dev_alloc(eng, &eng->d_mtp_ik_cache,  MB_mtp_slots * eng->ik_cache_stride, true)) return false;
         if (!dev_alloc(eng, (uint8_t**)&eng->d_mtp_block_key, MB_mtp_slots * eng->bk_stride_b, true)) return false;
