@@ -230,8 +230,10 @@ struct Qwen4RuntimeOptions {
     uint32_t draft_vocab      = 0;     /* 0 = full vocab; >0 = top-N vocab rows for MTP draft head */
     std::string dflash2_dir;           /* Optional DFlash2 block-8 parallel drafter checkpoint dir (--dflash2) */
     bool     dflash2_fp8      = false; /* Quantize DFlash2 dense projections to FP8_ROW on GPU (--dflash2-fp8) */
+    bool     dflash2_nvfp4    = false; /* Quantize DFlash2 5-layer qkv/o/mlp projections to NVFP4 on GPU (--dflash2-nvfp4) */
     uint32_t dflash2_max_draft = 0;    /* Max DFlash2 draft tokens verified per cycle (0=full block_size-1=7, or 1..7) */
-    bool     dflash2_adaptive = false; /* Confidence-adaptive verify width kd in [1..max_draft] (--dflash2-adaptive) */
+    bool     dflash2_adaptive = false; /* Confidence-adaptive verify width kd in [0..max_draft] (--dflash2-adaptive) */
+    int      dflash2_mtp_fallback = -1;/* -1=auto (on with --dflash2-adaptive when MTP loaded), 1=force on, 0=off */
     bool     suffix_spec      = false; /* Enable zero-VRAM CPU SuffixIndex drafter / hybrid (--suffix-spec) */
     uint32_t suffix_min_match = 0;     /* 0 = auto (4 standalone, 6 in DFlash2+Suffix hybrid) */
     bool     use_cuda_graph   = true;
@@ -262,6 +264,8 @@ struct Qwen4BenchStats {
     uint64_t mtp_cycles       = 0;
     uint64_t dflash2_hits     = 0;
     uint64_t suffix_hits      = 0;
+    uint64_t mtp_fallback_hits = 0;
+    double   dflash2_draft_ms = 0.0;
     double peak_gpu_gb        = 0.0;
 };
 

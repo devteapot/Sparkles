@@ -68,7 +68,15 @@ struct DFlash2DeviceParams {
     int64_t  prefix_len;                       /* current KV length before anchor */
     int32_t  draft_tokens[DFLASH2_MAX_BLOCK];  /* output draft tokens [0..num_draft-1] */
     int32_t  draft_count;
-    uint32_t recommended_kd;                   /* confidence-optimal verify width in [1..num_draft] */
+    uint32_t recommended_kd;                   /* confidence-optimal verify width in [0..num_draft] */
+    float    slot0_prob;                       /* top-1 selector softmax probability on draft slot 0 */
+    float    best_rate;                        /* expected tok/ms for recommended_kd */
+};
+
+struct DFlash2PolicyResult {
+    uint32_t recommended_kd = 1u;
+    float    slot0_prob     = 1.0f;
+    float    best_rate      = 0.0f;
 };
 
 struct DFlash2VerifyState {
@@ -80,10 +88,18 @@ struct DFlash2VerifyState {
     int32_t  bonus_tok;                        /* ver_argmax[n_acc] */
 };
 
+struct DFlash2SwitchInput {
+    int32_t  anchor_token;
+    uint32_t pos0;
+    uint32_t kd_min;
+    uint32_t kd_max;
+};
+
 struct DFlash2State;
 
 /* Load DFlash2 checkpoint from <dir> (config.json + model.safetensors) onto GPU.
- * If quant_fp8 is true, quantizes all 5 layers' dense projections + fc + selector_proj to FP8_ROW on GPU. */
+ * If quant_nvfp4 is true, quantizes all 5 layers' qkv/o/gate_up/down to NVFP4 (and fc/conv/selector to FP8_ROW).
+ * Otherwise if quant_fp8 is true, quantizes all dense projections to FP8_ROW on GPU. */
 DFlash2State* dflash2_load(
     const char* dir_path,
     bool quant_fp8,
@@ -95,7 +111,8 @@ DFlash2State* dflash2_load(
     cudaStream_t stream,
     uint64_t* out_gpu_bytes = nullptr,
     const uint4* pruned_plane01 = nullptr,
-    const float4* pruned_meta01 = nullptr);
+    const float4* pruned_meta01 = nullptr,
+    bool quant_nvfp4 = false);
 
 void dflash2_free(DFlash2State* st);
 void dflash2_reset(DFlash2State* st, cudaStream_t stream);
@@ -121,6 +138,28 @@ bool dflash2_propose(
 const int32_t* dflash2_draft_tokens_dev(const DFlash2State* st);
 bool dflash2_copy_drafts_to_host(DFlash2State* st, int32_t* host_out, uint32_t count, cudaStream_t stream);
 uint32_t dflash2_read_recommended_kd(DFlash2State* st, cudaStream_t stream);
+DFlash2PolicyResult dflash2_read_policy(DFlash2State* st, cudaStream_t stream);
+
+/* Device-side graphed tap commit (n_acc+1 rows from d_vst) + next-round draft params setup (zero host sync!). */
+bool dflash2_commit_taps_from_vst_and_prep(
+    DFlash2State* st,
+    const DFlash2VerifyState* d_vst,
+    const __nv_bfloat16* d_taps,
+    cudaStream_t stream);
+
+/* Launch captured 5-layer draft pass directly (when d_params was already populated on GPU). */
+bool dflash2_launch_draft_only(DFlash2State* st, cudaStream_t stream);
+
+#if CUDART_VERSION >= 12080
+/* Head kernel for CUDA Conditional SWITCH verify graph: clamps recommended_kd, populates d_vst & d_ctrl, sets switch handle. */
+void launch_dflash2_switch_select_prep(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2VerifyState* d_vst,
+    const DFlash2State* st,
+    const DFlash2SwitchInput* d_sw_in,
+    DecodeControl* d_ctrl,
+    cudaStream_t stream);
+#endif
 
 /* ============================================================================
  * Target Engine Tap-Extraction & T<=8 Compact Verify/Rollback Kernels
