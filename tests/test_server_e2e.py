@@ -165,6 +165,7 @@ def stop_server_clean(proc: subprocess.Popen, label: str) -> None:
         proc.kill()
         proc.wait()
     print(f"[E2E:{label}] Server terminated cleanly (exit={proc.returncode}).")
+    assert proc.returncode == 0, f"Server ({label}) exited abnormally with code {proc.returncode}"
 
 
 def run_dflash2_nvfp4_e2e() -> None:

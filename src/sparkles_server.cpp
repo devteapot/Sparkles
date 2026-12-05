@@ -2747,15 +2747,15 @@ int main(int argc, char** argv) {
             load_s, backend->caps().model_arch.c_str(), warmup_ms,
             backend->gpu_allocated_gb(), backend->caps().kv_pool_pages);
 
-    SparklesScheduler scheduler(backend.get(), scfg);
-    scheduler.start();
+    auto scheduler = std::make_unique<SparklesScheduler>(backend.get(), scfg);
+    scheduler->start();
 
     ToolReplayCache tool_cache(4096u);
     AsyncSseWorker  sse_worker;
 
     ServerContext ctx{};
     ctx.backend    = backend.get();
-    ctx.scheduler  = &scheduler;
+    ctx.scheduler  = scheduler.get();
     ctx.tokenizer  = tokenizer.get();
     ctx.tool_cache = &tool_cache;
     ctx.sse_worker = &sse_worker;
@@ -2768,8 +2768,9 @@ int main(int argc, char** argv) {
     if (listen_fd < 0) {
         perror("socket");
         sse_worker.begin_shutdown();
-        scheduler.stop();
+        scheduler->stop();
         sse_worker.join();
+        scheduler.reset();
         backend.reset();
         return 1;
     }
@@ -2783,8 +2784,9 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[sparkles_server] Invalid bind host: %s\n", host.c_str());
         close(listen_fd);
         sse_worker.begin_shutdown();
-        scheduler.stop();
+        scheduler->stop();
         sse_worker.join();
+        scheduler.reset();
         backend.reset();
         return 1;
     }
@@ -2792,8 +2794,9 @@ int main(int argc, char** argv) {
         perror("bind");
         close(listen_fd);
         sse_worker.begin_shutdown();
-        scheduler.stop();
+        scheduler->stop();
         sse_worker.join();
+        scheduler.reset();
         backend.reset();
         return 1;
     }
@@ -2801,8 +2804,9 @@ int main(int argc, char** argv) {
         perror("listen");
         close(listen_fd);
         sse_worker.begin_shutdown();
-        scheduler.stop();
+        scheduler->stop();
         sse_worker.join();
+        scheduler.reset();
         backend.reset();
         return 1;
     }
@@ -2845,14 +2849,15 @@ int main(int argc, char** argv) {
      * 1. Stop accepting new TCP connections
      * 2. Unblock HTTP workers & AsyncSseWorker and stop scheduler
      * 3. Join ALL HTTP worker threads and AsyncSseWorker unconditionally
-     * 4. Only after every thread has exited, free GPU backend! */
+     * 4. Destroy scheduler (frees prefix snapshots via backend) BEFORE destroying backend! */
     fprintf(stderr, "\n[sparkles_server] Shutting down cleanly...\n");
     close(listen_fd);
     pool.begin_shutdown();
     sse_worker.begin_shutdown();
-    scheduler.stop();
+    scheduler->stop();
     pool.join_all();
     sse_worker.join();
+    scheduler.reset();
     backend.reset();
     fprintf(stderr, "[sparkles_server] Stopped.\n");
     return 0;
