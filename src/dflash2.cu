@@ -2310,10 +2310,10 @@ dflash2_eval_accept_kernel(DFlash2VerifyState* __restrict__ vst, uint32_t* __res
     d_n_acc[0]     = n_acc;
 }
 
-template <uint32_t D>
+template <uint32_t D, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 dflash2_gdn_commit_recovery_kernel(
-    float* const* __restrict__ state_ptrs,
+    void* const* __restrict__ state_ptrs,
     const uint8_t* __restrict__ vhead_tiled_arr,
     const float* __restrict__ rec_delta, /* [num_gdn_layers, 8, Hv, D] */
     const float* __restrict__ rec_k,     /* [num_gdn_layers, 8, Hk, D] */
@@ -2332,16 +2332,29 @@ dflash2_gdn_commit_recovery_kernel(
     const uint32_t kh = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
     const uint32_t n_commit = d_n_acc[0] + 1u;
 
-    float* state = state_ptrs[g];
+    void* state = state_ptrs[g];
     const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
 
     float s[npt];
-    if constexpr (npt == 4u) {
-        const float4 sv = *(const float4*)(state + idx);
-        s[0] = sv.x; s[1] = sv.y; s[2] = sv.z; s[3] = sv.w;
+    if constexpr (STATE_BF16) {
+        const __nv_bfloat16* sp = (const __nv_bfloat16*)state + idx;
+        if constexpr (npt == 4u) {
+            const uint2 sv = *(const uint2*)sp;
+            s[0] = bf16x2_lo_f32(sv.x); s[1] = bf16x2_hi_f32(sv.x);
+            s[2] = bf16x2_lo_f32(sv.y); s[3] = bf16x2_hi_f32(sv.y);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) s[i] = __bfloat162float(sp[i]);
+        }
     } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) s[i] = state[idx + i];
+        const float* sp = (const float*)state + idx;
+        if constexpr (npt == 4u) {
+            const float4 sv = *(const float4*)sp;
+            s[0] = sv.x; s[1] = sv.y; s[2] = sv.z; s[3] = sv.w;
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) s[i] = sp[i];
+        }
     }
 
     const uint64_t dec_base = (uint64_t)g * DFLASH2_MAX_BLOCK * Hv;
@@ -2364,13 +2377,28 @@ dflash2_gdn_commit_recovery_kernel(
                 s[i] = fmaf(kp[i], delta, __fmul_rn(s[i], decay));
             }
         }
+        if constexpr (STATE_BF16) {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) s[i] = __bfloat162float(__float2bfloat16_rn(s[i]));
+        }
     }
 
-    if constexpr (npt == 4u) {
-        *(float4*)(state + idx) = make_float4(s[0], s[1], s[2], s[3]);
+    if constexpr (STATE_BF16) {
+        __nv_bfloat16* sp = (__nv_bfloat16*)state + idx;
+        if constexpr (npt == 4u) {
+            *(uint2*)sp = pack_bf16x4(make_float4(s[0], s[1], s[2], s[3]));
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) sp[i] = __float2bfloat16_rn(s[i]);
+        }
     } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) state[idx + i] = s[i];
+        float* sp = (float*)state + idx;
+        if constexpr (npt == 4u) {
+            *(float4*)sp = make_float4(s[0], s[1], s[2], s[3]);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) sp[i] = s[i];
+        }
     }
 }
 
@@ -3365,19 +3393,26 @@ void launch_dflash2_eval_accept(
 }
 
 bool launch_dflash2_gdn_commit_recovery(
-    float** state_ptrs, const uint8_t* vhead_tiled,
+    void* const* state_ptrs, const uint8_t* vhead_tiled,
     const float* rec_delta, const float* rec_k, const float* rec_decay,
     const uint32_t* d_n_acc, uint32_t num_gdn_layers, uint32_t Hk, uint32_t Hv, uint32_t Dl,
-    cudaStream_t stream)
+    cudaStream_t stream, bool state_bf16)
 {
     const dim3 grid((Dl + 3u) / 4u, num_gdn_layers * Hv);
+#define DISPATCH_DF_REC(DIM) do { \
+    if (state_bf16) { \
+        dflash2_gdn_commit_recovery_kernel<DIM, true><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); \
+    } else { \
+        dflash2_gdn_commit_recovery_kernel<DIM, false><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); \
+    } } while (0)
     switch (Dl) {
-        case 32:  dflash2_gdn_commit_recovery_kernel<32><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); break;
-        case 64:  dflash2_gdn_commit_recovery_kernel<64><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); break;
-        case 96:  dflash2_gdn_commit_recovery_kernel<96><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); break;
-        case 128: dflash2_gdn_commit_recovery_kernel<128><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); break;
+        case 32:  DISPATCH_DF_REC(32);  break;
+        case 64:  DISPATCH_DF_REC(64);  break;
+        case 96:  DISPATCH_DF_REC(96);  break;
+        case 128: DISPATCH_DF_REC(128); break;
         default: return false;
     }
+#undef DISPATCH_DF_REC
     return cudaGetLastError() == cudaSuccess;
 }
 

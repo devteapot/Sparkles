@@ -3703,10 +3703,57 @@ static __global__ void __launch_bounds__(256) batch_mtp_gdn_conv_silu_verify_ker
  * When d_in->has_pending_gdn_commit != 0: commits the previous cycle's accepted steps from
  * read-only bank (rec_parity ^ 1) into state_all in-place (1R+1W total per cycle instead of 2R+1W!),
  * then runs the current cycle's 2-step scan-verify in registers and records into write-only bank rec_parity. */
-template <uint32_t D>
+template <bool STATE_BF16, uint32_t NPT>
+static __device__ __forceinline__ void batch_gdn_load_state_vec(const void* __restrict__ state_all, uint64_t idx, float (&st)[NPT]) {
+    if constexpr (STATE_BF16) {
+        const __nv_bfloat16* p = (const __nv_bfloat16*)state_all + idx;
+        if constexpr (NPT == 4u) {
+            const uint2 sv = *(const uint2*)p;
+            st[0] = bf16x2_lo_f32(sv.x);
+            st[1] = bf16x2_hi_f32(sv.x);
+            st[2] = bf16x2_lo_f32(sv.y);
+            st[3] = bf16x2_hi_f32(sv.y);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) st[i] = __bfloat162float(p[i]);
+        }
+    } else {
+        const float* p = (const float*)state_all + idx;
+        if constexpr (NPT == 4u) {
+            const float4 sv = *(const float4*)p;
+            st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) st[i] = p[i];
+        }
+    }
+}
+
+template <bool STATE_BF16, uint32_t NPT>
+static __device__ __forceinline__ void batch_gdn_store_state_vec(void* __restrict__ state_all, uint64_t idx, const float (&st)[NPT]) {
+    if constexpr (STATE_BF16) {
+        __nv_bfloat16* p = (__nv_bfloat16*)state_all + idx;
+        if constexpr (NPT == 4u) {
+            *(uint2*)p = pack_bf16x4(make_float4(st[0], st[1], st[2], st[3]));
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) p[i] = __float2bfloat16_rn(st[i]);
+        }
+    } else {
+        float* p = (float*)state_all + idx;
+        if constexpr (NPT == 4u) {
+            *(float4*)p = make_float4(st[0], st[1], st[2], st[3]);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) p[i] = st[i];
+        }
+    }
+}
+
+template <uint32_t D, bool STATE_BF16 = false>
 static __global__ void __launch_bounds__(128) batch_mtp_gdn_scan_verify_kernel(
     float* __restrict__ out,
-    float* __restrict__ state_all,
+    void* __restrict__ state_all,
     const float* __restrict__ qkv,
     const float* __restrict__ a,
     const float* __restrict__ b,
@@ -3728,17 +3775,10 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_scan_verify_kernel(
     const uint32_t v_per_k = Hv / Hk;
     const uint32_t kh = vhead_tiled ? (h % Hk) : (h / v_per_k);
     const uint32_t C  = (2u * Hk + Hv) * D;
-    float* state = state_all + (uint64_t)s * lin_state_stride;
-    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+    const uint64_t idx = (uint64_t)s * lin_state_stride + ((uint64_t)h * D + dv) * D + k0;
 
     float st[npt];
-    if constexpr (npt == 4u) {
-        const float4 sv = *(const float4*)(state + idx);
-        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
-    }
+    batch_gdn_load_state_vec<STATE_BF16, npt>(state_all, idx, st);
 
     const uint32_t wr_bank = d_in->rec_parity & 1u;
     if (d_in->has_pending_gdn_commit) {
@@ -3763,13 +3803,12 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_scan_verify_kernel(
                     st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
                 }
             }
+            if constexpr (STATE_BF16) {
+                #pragma unroll
+                for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(__float2bfloat16_rn(st[i]));
+            }
         }
-        if constexpr (npt == 4u) {
-            *(float4*)(state + idx) = make_float4(st[0], st[1], st[2], st[3]);
-        } else {
-            #pragma unroll
-            for (uint32_t i = 0; i < npt; ++i) state[idx + i] = st[i];
-        }
+        batch_gdn_store_state_vec<STATE_BF16, npt>(state_all, idx, st);
     }
 
     float* wr_delta = rec_delta_layer + (uint64_t)wr_bank * rec_delta_bank_stride;
@@ -3823,6 +3862,10 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_scan_verify_kernel(
             out[((uint64_t)row * Hv + h) * D + dv] = o;
             wr_delta[(((uint64_t)s * 2u + d) * Hv + h) * D + dv] = delta;
         }
+        if constexpr (STATE_BF16) {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(__float2bfloat16_rn(st[i]));
+        }
     }
 }
 
@@ -3834,9 +3877,9 @@ static __global__ void batch_mtp_eval_accept_kernel(
     st->n_acc[s] = (st->ver_argmax[s] == st->vtoks[B + s]) ? 1u : 0u;
 }
 
-template <uint32_t D>
+template <uint32_t D, bool STATE_BF16 = false>
 static __global__ void __launch_bounds__(128) batch_mtp_gdn_commit_recovery_kernel(
-    float* const* __restrict__ state_ptrs,
+    void* const* __restrict__ state_ptrs,
     const uint8_t* __restrict__ vhead_tiled_arr,
     const float* __restrict__ rec_delta, /* [num_gdn_layers, B_stride, 2, Hv, D] */
     const float* __restrict__ rec_k,     /* [num_gdn_layers, B_stride, 2, Hk, D] */
@@ -3857,17 +3900,11 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_commit_recovery_kern
     const uint32_t kh = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
     const uint32_t n_commit = d_n_acc[s] + 1u;
 
-    float* state = state_ptrs[g] + (uint64_t)s * lin_state_stride;
-    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+    void* state_all = state_ptrs[g];
+    const uint64_t idx = (uint64_t)s * lin_state_stride + ((uint64_t)h * D + dv) * D + k0;
 
     float st[npt];
-    if constexpr (npt == 4u) {
-        const float4 sv = *(const float4*)(state + idx);
-        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
-    }
+    batch_gdn_load_state_vec<STATE_BF16, npt>(state_all, idx, st);
 
     const uint64_t gs = (uint64_t)g * B_stride + s;
     const uint64_t dec_base = gs * 2ull * Hv;
@@ -3890,14 +3927,13 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_commit_recovery_kern
                 st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
             }
         }
+        if constexpr (STATE_BF16) {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(__float2bfloat16_rn(st[i]));
+        }
     }
 
-    if constexpr (npt == 4u) {
-        *(float4*)(state + idx) = make_float4(st[0], st[1], st[2], st[3]);
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) state[idx + i] = st[i];
-    }
+    batch_gdn_store_state_vec<STATE_BF16, npt>(state_all, idx, st);
 }
 
 static __global__ void __launch_bounds__(256) batch_mtp_commit_conv_ple_tail_kernel(
@@ -4006,36 +4042,30 @@ void launch_batch_mtp_gdn_conv_silu_verify(
 }
 
 bool launch_batch_mtp_gdn_scan_verify(
-    float* d_lin_o, float* d_lin_state_all,
+    float* d_lin_o, void* d_lin_state_all,
     const float* d_qkv, const float* d_ga, const float* d_gb,
     float* d_rec_delta, float* d_rec_k, float* d_rec_decay,
     const BatchMtpCycleInput* d_in,
     uint64_t rec_delta_bank_stride, uint64_t rec_k_bank_stride, uint64_t rec_decay_bank_stride,
     uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
-    uint64_t lin_state_stride, cudaStream_t stream)
+    uint64_t lin_state_stride, cudaStream_t stream, bool state_bf16)
 {
     const dim3 grid((Dl + 3u) / 4u, Hv, B);
-    if (Dl == 128u) {
-        batch_mtp_gdn_scan_verify_kernel<128u><<<grid, 128, 0, stream>>>(
-            d_lin_o, d_lin_state_all, d_qkv, d_ga, d_gb,
-            d_rec_delta, d_rec_k, d_rec_decay, d_in,
-            rec_delta_bank_stride, rec_k_bank_stride, rec_decay_bank_stride,
-            B, Hk, Hv, vhead_tiled, lin_state_stride);
-    } else if (Dl == 64u) {
-        batch_mtp_gdn_scan_verify_kernel<64u><<<grid, 128, 0, stream>>>(
-            d_lin_o, d_lin_state_all, d_qkv, d_ga, d_gb,
-            d_rec_delta, d_rec_k, d_rec_decay, d_in,
-            rec_delta_bank_stride, rec_k_bank_stride, rec_decay_bank_stride,
-            B, Hk, Hv, vhead_tiled, lin_state_stride);
-    } else if (Dl == 32u) {
-        batch_mtp_gdn_scan_verify_kernel<32u><<<grid, 128, 0, stream>>>(
-            d_lin_o, d_lin_state_all, d_qkv, d_ga, d_gb,
-            d_rec_delta, d_rec_k, d_rec_decay, d_in,
-            rec_delta_bank_stride, rec_k_bank_stride, rec_decay_bank_stride,
-            B, Hk, Hv, vhead_tiled, lin_state_stride);
-    } else {
-        return false;
-    }
+#define DISPATCH_BMTP_SCAN(DIM) do { \
+    if (state_bf16) { \
+        batch_mtp_gdn_scan_verify_kernel<DIM, true><<<grid, 128, 0, stream>>>( \
+            d_lin_o, d_lin_state_all, d_qkv, d_ga, d_gb, d_rec_delta, d_rec_k, d_rec_decay, d_in, \
+            rec_delta_bank_stride, rec_k_bank_stride, rec_decay_bank_stride, B, Hk, Hv, vhead_tiled, lin_state_stride); \
+    } else { \
+        batch_mtp_gdn_scan_verify_kernel<DIM, false><<<grid, 128, 0, stream>>>( \
+            d_lin_o, d_lin_state_all, d_qkv, d_ga, d_gb, d_rec_delta, d_rec_k, d_rec_decay, d_in, \
+            rec_delta_bank_stride, rec_k_bank_stride, rec_decay_bank_stride, B, Hk, Hv, vhead_tiled, lin_state_stride); \
+    } } while (0)
+    if (Dl == 128u)      { DISPATCH_BMTP_SCAN(128u); }
+    else if (Dl == 64u)  { DISPATCH_BMTP_SCAN(64u); }
+    else if (Dl == 32u)  { DISPATCH_BMTP_SCAN(32u); }
+    else return false;
+#undef DISPATCH_BMTP_SCAN
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -4046,28 +4076,28 @@ void launch_batch_mtp_eval_accept(
 }
 
 bool launch_batch_mtp_gdn_commit_recovery(
-    float* const* d_state_ptrs, const uint8_t* d_vhead_tiled,
+    void* const* d_state_ptrs, const uint8_t* d_vhead_tiled,
     const float* d_rec_delta, const float* d_rec_k, const float* d_rec_decay,
     const uint32_t* d_n_acc, uint32_t B, uint32_t B_stride,
     uint32_t num_gdn_layers, uint32_t Hk, uint32_t Hv, uint32_t Dl,
-    uint64_t lin_state_stride, cudaStream_t stream)
+    uint64_t lin_state_stride, cudaStream_t stream, bool state_bf16)
 {
     const dim3 grid((Dl + 3u) / 4u, num_gdn_layers * Hv, B);
-    if (Dl == 128u) {
-        batch_mtp_gdn_commit_recovery_kernel<128u><<<grid, 128, 0, stream>>>(
-            d_state_ptrs, d_vhead_tiled, d_rec_delta, d_rec_k, d_rec_decay,
-            d_n_acc, B, B_stride, Hk, Hv, lin_state_stride);
-    } else if (Dl == 64u) {
-        batch_mtp_gdn_commit_recovery_kernel<64u><<<grid, 128, 0, stream>>>(
-            d_state_ptrs, d_vhead_tiled, d_rec_delta, d_rec_k, d_rec_decay,
-            d_n_acc, B, B_stride, Hk, Hv, lin_state_stride);
-    } else if (Dl == 32u) {
-        batch_mtp_gdn_commit_recovery_kernel<32u><<<grid, 128, 0, stream>>>(
-            d_state_ptrs, d_vhead_tiled, d_rec_delta, d_rec_k, d_rec_decay,
-            d_n_acc, B, B_stride, Hk, Hv, lin_state_stride);
-    } else {
-        return false;
-    }
+#define DISPATCH_BMTP_REC(DIM) do { \
+    if (state_bf16) { \
+        batch_mtp_gdn_commit_recovery_kernel<DIM, true><<<grid, 128, 0, stream>>>( \
+            d_state_ptrs, d_vhead_tiled, d_rec_delta, d_rec_k, d_rec_decay, \
+            d_n_acc, B, B_stride, Hk, Hv, lin_state_stride); \
+    } else { \
+        batch_mtp_gdn_commit_recovery_kernel<DIM, false><<<grid, 128, 0, stream>>>( \
+            d_state_ptrs, d_vhead_tiled, d_rec_delta, d_rec_k, d_rec_decay, \
+            d_n_acc, B, B_stride, Hk, Hv, lin_state_stride); \
+    } } while (0)
+    if (Dl == 128u)      { DISPATCH_BMTP_REC(128u); }
+    else if (Dl == 64u)  { DISPATCH_BMTP_REC(64u); }
+    else if (Dl == 32u)  { DISPATCH_BMTP_REC(32u); }
+    else return false;
+#undef DISPATCH_BMTP_REC
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -231,17 +231,18 @@ void launch_dflash2_eval_accept(
 
 /* Single-launch GDN rank-one state recovery for T <= 8 (stride = DFLASH2_MAX_BLOCK = 8). */
 bool launch_dflash2_gdn_commit_recovery(
-    float** state_ptrs,
+    void* const* state_ptrs,
     const uint8_t* vhead_tiled,
-    const float* rec_delta, /* [num_gdn_layers, 8, Hv, Dl] */
-    const float* rec_k,     /* [num_gdn_layers, 8, Hk, Dl] */
+    const float* rec_delta, /* [num_gdn_layers, 8, Hv, D] */
+    const float* rec_k,     /* [num_gdn_layers, 8, Hk, D] */
     const float* rec_decay, /* [num_gdn_layers, 8, Hv] */
     const uint32_t* d_n_acc,
     uint32_t num_gdn_layers,
     uint32_t Hk,
     uint32_t Hv,
     uint32_t Dl,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool state_bf16 = false);
 
 /* Single-launch slide commit for GDN conv1d histories + PLE conv history + PLE prev tokens (n_commit = n_acc + 1). */
 void launch_dflash2_commit_conv_ple(

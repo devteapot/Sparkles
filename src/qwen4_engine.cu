@@ -301,7 +301,8 @@ struct Qwen4Engine {
     PrunedHeadState* d_pruned_state   = nullptr;
 
     /* Persistent per-layer states & KV caches */
-    std::vector<float*>  d_lin_state;       /* GDN [Hv * Dl * Dl] F32 */
+    std::vector<void*>   d_lin_state;       /* GDN [Hv * Dl * Dl] F32 or BF16 (--gdn-state-bf16) */
+    float*               d_lin_state_f32_tmp = nullptr; /* 2 MiB FP32 prefill WY scratch when gdn_state_bf16 */
     std::vector<float*>  d_lin_hist;        /* GDN [(K-1) * conv_dim] F32 */
     std::vector<void*>   d_k_cache;         /* QSA [max_ctx * kv_dim] FP16 or FP8 E4M3 */
     std::vector<void*>   d_v_cache;         /* QSA [max_ctx * kv_dim] FP16 or FP8 E4M3 */
@@ -332,7 +333,7 @@ struct Qwen4Engine {
     /* MTP compact rank-one GDN recovery & conv/PLE rollback slots (up to MAX_MTP_DEPTH = 3) */
     uint32_t             num_gdn_layers       = 0;
     std::vector<int32_t> gdn_layer_idx;
-    float**              d_gdn_state_ptrs     = nullptr;
+    void**               d_gdn_state_ptrs     = nullptr;
     float**              d_gdn_hist_ptrs      = nullptr;
     float**              d_gdn_snap_hist_ptrs = nullptr; /* [MAX_MTP_DEPTH * num_gdn_layers] */
     float**              d_ple_snap_hist_ptrs = nullptr; /* [MAX_MTP_DEPTH] */
@@ -1195,7 +1196,8 @@ static bool run_gdn_block(
     const uint32_t Dl = eng->cfg.lin_head_dim;
     const uint32_t conv_dim = eng->cfg.lin_conv_dim();
     const uint32_t v_dim = eng->cfg.lin_v_dim();
-    float* lin_state = eng->d_lin_state[il] + (uint64_t)sess * eng->lin_state_stride;
+    const size_t ls_elem_b = eng->opts.gdn_state_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    void*  lin_state = (uint8_t*)eng->d_lin_state[il] + (uint64_t)sess * eng->lin_state_stride * ls_elem_b;
     float* lin_hist  = eng->d_lin_hist[il]  + (uint64_t)sess * eng->lin_hist_stride;
     if (out_blk_mode) *out_blk_mode = 1;
     if (out_blk_w_scales) *out_blk_w_scales = nullptr;
@@ -1367,21 +1369,30 @@ static bool run_gdn_block(
         __half* d_QK_dec = (__half*)base; base += q4gb10_align_up(wy_QK_b, 256ull);
         float*  d_G      = (float*)base;
 
+        float* wy_state = eng->opts.gdn_state_bf16 ? eng->d_lin_state_f32_tmp : (float*)lin_state;
+        if (eng->opts.gdn_state_bf16) {
+            launch_bf16_to_f32(wy_state, (const __nv_bfloat16*)lin_state, eng->lin_state_stride, eng->stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
         if (gdn_qkv_f16_done) {
             launch_gdn_wy_tc_f16(
-                (__half*)eng->d_lin_o, lin_state, (const __half*)qkv_buf,
+                (__half*)eng->d_lin_o, wy_state, (const __half*)qkv_buf,
                 eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias,
                 d_gram, d_W, d_U0, d_QK_dec, d_G, wy_chunks, T, Hk, Hv, gdn.vhead_tiled, eng->stream);
             lin_o_is_f16 = true;
         } else {
             launch_gdn_wy_tc(
-                eng->d_lin_o, lin_state, qkv_buf, eng->d_ga, eng->d_gb,
+                eng->d_lin_o, wy_state, qkv_buf, eng->d_ga, eng->d_gb,
                 d_gram, d_W, d_U0, d_QK_dec, d_G, wy_chunks, T, Hk, Hv, gdn.vhead_tiled, eng->stream);
+        }
+        if (eng->opts.gdn_state_bf16) {
+            launch_f32_to_bf16((__nv_bfloat16*)lin_state, wy_state, eng->lin_state_stride, eng->stream);
         }
     } else {
         if (!launch_gdn_scan(
                 eng->d_lin_o, lin_state, qkv_buf, eng->d_ga, eng->d_gb,
-                T, Hk, Hv, Dl, gdn.vhead_tiled, use_compact_verify, rec_delta_ptr, eng->stream)) {
+                T, Hk, Hv, Dl, gdn.vhead_tiled, use_compact_verify, rec_delta_ptr, eng->stream,
+                eng->opts.gdn_state_bf16)) {
             fprintf(stderr, "Unsupported GDN head dim %u or scan launch failed\n", Dl);
             return false;
         }
@@ -1473,7 +1484,8 @@ static bool run_gdn_block_batch_decode(
 
     if (!launch_gdn_scan_batch_decode(
             eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb,
-            B, Hk, Hv, Dl, gdn.vhead_tiled, eng->lin_state_stride, eng->stream, bctrl)) {
+            B, Hk, Hv, Dl, gdn.vhead_tiled, eng->lin_state_stride, eng->stream, bctrl,
+            eng->opts.gdn_state_bf16)) {
         fprintf(stderr, "Unsupported GDN head dim %u or batch scan launch failed\n", Dl);
         return false;
     }
@@ -2696,7 +2708,8 @@ static bool enqueue_mtp_commit_state(Qwen4Engine* eng, uint32_t kd) {
         if (!launch_gdn_commit_recovery(
                 eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled,
                 eng->d_gdn_rec_delta, eng->d_gdn_rec_k, eng->d_gdn_rec_decay,
-                eng->d_mtp_n_acc, eng->num_gdn_layers, Hk, Hv, Dl, eng->stream)) {
+                eng->d_mtp_n_acc, eng->num_gdn_layers, Hk, Hv, Dl, eng->stream,
+                eng->opts.gdn_state_bf16)) {
             return false;
         }
         CUDA_CHECK(cudaGetLastError());
@@ -2958,7 +2971,8 @@ static bool run_gdn_block_batch_verify(
             eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb,
             rec_delta, rec_k, rec_decay, eng->d_batch_mtp_in,
             bank_delta, bank_k, bank_decay,
-            B, Hk, Hv, Dl, gdn.vhead_tiled, eng->lin_state_stride, eng->stream)) {
+            B, Hk, Hv, Dl, gdn.vhead_tiled, eng->lin_state_stride, eng->stream,
+            eng->opts.gdn_state_bf16)) {
         return false;
     }
     CUDA_CHECK(cudaGetLastError());
@@ -3187,7 +3201,8 @@ static bool enqueue_df_commit_state(Qwen4Engine* eng) {
         if (!launch_dflash2_gdn_commit_recovery(
                 eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled,
                 eng->d_df_gdn_rec_delta, eng->d_df_gdn_rec_k, eng->d_df_gdn_rec_decay,
-                eng->d_df_n_acc, eng->num_gdn_layers, Hk, Hv, Dl, eng->stream)) {
+                eng->d_df_n_acc, eng->num_gdn_layers, Hk, Hv, Dl, eng->stream,
+                eng->opts.gdn_state_bf16)) {
             return false;
         }
         CUDA_CHECK(cudaGetLastError());
@@ -3440,9 +3455,13 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 }
             }
         } else {
-            if (!dev_alloc(eng, &eng->d_lin_state[il], MB * eng->lin_state_stride, true)) return false;
+            const uint64_t ls_elem_b = eng->opts.gdn_state_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+            if (!dev_alloc(eng, (uint8_t**)&eng->d_lin_state[il], MB * eng->lin_state_stride * ls_elem_b, true)) return false;
             if (!dev_alloc(eng, &eng->d_lin_hist[il],  MB * eng->lin_hist_stride, true)) return false;
         }
+    }
+    if (eng->opts.gdn_state_bf16) {
+        if (!dev_alloc(eng, &eng->d_lin_state_f32_tmp, eng->lin_state_stride, true)) return false;
     }
 
     const bool want_mtp_fb = !eng->opts.dflash2_dir.empty() &&
@@ -3512,7 +3531,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 if (!dev_alloc(eng, &eng->d_gdn_rec_k,     (uint64_t)eng->num_gdn_layers * 4ull * c.lin_num_k_heads * c.lin_head_dim, true)) return false;
                 if (!dev_alloc(eng, &eng->d_gdn_rec_decay, (uint64_t)eng->num_gdn_layers * 4ull * c.lin_num_v_heads, true)) return false;
 
-                std::vector<float*>  h_state_ptrs(eng->num_gdn_layers);
+                std::vector<void*>   h_state_ptrs(eng->num_gdn_layers);
                 std::vector<float*>  h_hist_ptrs(eng->num_gdn_layers);
                 std::vector<float*>  h_snap_hist_ptrs((size_t)MAX_MTP_DEPTH * eng->num_gdn_layers, nullptr);
                 std::vector<uint8_t> h_tiled(eng->num_gdn_layers, 0);
@@ -3530,7 +3549,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 if (!dev_alloc(eng, &eng->d_gdn_hist_ptrs,      eng->num_gdn_layers, false)) return false;
                 if (!dev_alloc(eng, &eng->d_gdn_snap_hist_ptrs, (size_t)MAX_MTP_DEPTH * eng->num_gdn_layers, false)) return false;
                 if (!dev_alloc(eng, &eng->d_gdn_vhead_tiled,    eng->num_gdn_layers, false)) return false;
-                CUDA_CHECK(cudaMemcpy(eng->d_gdn_state_ptrs,     h_state_ptrs.data(),     h_state_ptrs.size() * sizeof(float*), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_gdn_state_ptrs,     h_state_ptrs.data(),     h_state_ptrs.size() * sizeof(void*), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(eng->d_gdn_hist_ptrs,      h_hist_ptrs.data(),      h_hist_ptrs.size() * sizeof(float*), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(eng->d_gdn_snap_hist_ptrs, h_snap_hist_ptrs.data(), h_snap_hist_ptrs.size() * sizeof(float*), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(eng->d_gdn_vhead_tiled,    h_tiled.data(),          h_tiled.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
@@ -3579,7 +3598,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         }
         if (eng->num_gdn_layers > 0u) {
             if (!eng->d_gdn_state_ptrs) {
-                std::vector<float*>  h_state_ptrs(eng->num_gdn_layers);
+                std::vector<void*>   h_state_ptrs(eng->num_gdn_layers);
                 std::vector<float*>  h_hist_ptrs(eng->num_gdn_layers);
                 std::vector<uint8_t> h_tiled(eng->num_gdn_layers, 0);
                 for (uint32_t il = 0; il < c.num_layers; ++il) {
@@ -3592,7 +3611,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 if (!dev_alloc(eng, &eng->d_gdn_state_ptrs,  eng->num_gdn_layers, false)) return false;
                 if (!dev_alloc(eng, &eng->d_gdn_hist_ptrs,   eng->num_gdn_layers, false)) return false;
                 if (!dev_alloc(eng, &eng->d_gdn_vhead_tiled, eng->num_gdn_layers, false)) return false;
-                CUDA_CHECK(cudaMemcpy(eng->d_gdn_state_ptrs,  h_state_ptrs.data(), h_state_ptrs.size() * sizeof(float*), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_gdn_state_ptrs,  h_state_ptrs.data(), h_state_ptrs.size() * sizeof(void*), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(eng->d_gdn_hist_ptrs,   h_hist_ptrs.data(),  h_hist_ptrs.size() * sizeof(float*), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(eng->d_gdn_vhead_tiled, h_tiled.data(),      h_tiled.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
             }
@@ -3663,10 +3682,11 @@ void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess) {
     if (!eng || sess >= eng->max_batch) return;
     cudaStreamSynchronize(eng->stream);
     const Qwen4Config& c = eng->cfg;
+    const size_t ls_elem_b = eng->opts.gdn_state_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
     for (uint32_t il = 0; il < c.num_layers; ++il) {
         if (!eng->layers[il].is_full_attn) {
-            cudaMemsetAsync(eng->d_lin_state[il] + (uint64_t)sess * eng->lin_state_stride, 0,
-                            (size_t)eng->lin_state_stride * sizeof(float), eng->stream);
+            cudaMemsetAsync((uint8_t*)eng->d_lin_state[il] + (uint64_t)sess * eng->lin_state_stride * ls_elem_b, 0,
+                            (size_t)eng->lin_state_stride * ls_elem_b, eng->stream);
             cudaMemsetAsync(eng->d_lin_hist[il] + (uint64_t)sess * eng->lin_hist_stride, 0,
                             (size_t)eng->lin_hist_stride * sizeof(float), eng->stream);
         }
@@ -6973,7 +6993,8 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
                     eng->d_batch_gdn_rec_k     + (uint64_t)last_bank * bank_k,
                     eng->d_batch_gdn_rec_decay + (uint64_t)last_bank * bank_decay,
                     eng->d_batch_mtp_cycle->n_acc, B, eng->mtp_batch_cap,
-                    eng->num_gdn_layers, Hk, Hv, Dl, eng->lin_state_stride, eng->stream)) {
+                    eng->num_gdn_layers, Hk, Hv, Dl, eng->lin_state_stride, eng->stream,
+                    eng->opts.gdn_state_bf16)) {
                 return false;
             }
             CUDA_CHECK(cudaGetLastError());
@@ -7248,7 +7269,8 @@ static size_t compute_snapshot_layout(const Qwen4Engine* eng, Qwen4HybridSnapsho
         off += bytes;
         return ret;
     };
-    const size_t lin_state_b = (size_t)n_gdn * eng->lin_state_stride * sizeof(float);
+    const size_t ls_elem_b   = eng->opts.gdn_state_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    const size_t lin_state_b = (size_t)n_gdn * eng->lin_state_stride * ls_elem_b;
     const size_t lin_hist_b  = (size_t)n_gdn * eng->lin_hist_stride  * sizeof(float);
     const size_t ple_hist_b  = (size_t)eng->ple_hist_stride * sizeof(float);
     const size_t ple_prev_b  = (size_t)eng->ple_prev_stride * sizeof(int32_t);
@@ -7309,14 +7331,15 @@ bool qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnap
     const uint32_t rem = pos % ratio;
     const uint32_t Di = c.indexer_head_dim;
 
-    const size_t ls_b = (size_t)eng->lin_state_stride * sizeof(float);
+    const size_t ls_elem_b = eng->opts.gdn_state_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    const size_t ls_b = (size_t)eng->lin_state_stride * ls_elem_b;
     const size_t lh_b = (size_t)eng->lin_hist_stride  * sizeof(float);
     uint32_t gi = 0u, qi = 0u;
     for (uint32_t il = 0u; il < c.num_layers; ++il) {
         if (!eng->layers[il].is_full_attn) {
             CUDA_CHECK(cudaMemcpyAsync(
                 snap->d_buf + snap->off_lin_state + (size_t)gi * ls_b,
-                eng->d_lin_state[il] + (uint64_t)sess * eng->lin_state_stride,
+                (uint8_t*)eng->d_lin_state[il] + (uint64_t)sess * ls_b,
                 ls_b, cudaMemcpyDeviceToDevice, eng->stream));
             CUDA_CHECK(cudaMemcpyAsync(
                 snap->d_buf + snap->off_lin_hist + (size_t)gi * lh_b,
@@ -7367,13 +7390,14 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
     const uint32_t rem = snap->saved_ik_rem;
     const uint32_t Di = c.indexer_head_dim;
 
-    const size_t ls_b = (size_t)eng->lin_state_stride * sizeof(float);
+    const size_t ls_elem_b = eng->opts.gdn_state_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    const size_t ls_b = (size_t)eng->lin_state_stride * ls_elem_b;
     const size_t lh_b = (size_t)eng->lin_hist_stride  * sizeof(float);
     uint32_t gi = 0u, qi = 0u;
     for (uint32_t il = 0u; il < c.num_layers; ++il) {
         if (!eng->layers[il].is_full_attn) {
             CUDA_CHECK(cudaMemcpyAsync(
-                eng->d_lin_state[il] + (uint64_t)sess * eng->lin_state_stride,
+                (uint8_t*)eng->d_lin_state[il] + (uint64_t)sess * ls_b,
                 snap->d_buf + snap->off_lin_state + (size_t)gi * ls_b,
                 ls_b, cudaMemcpyDeviceToDevice, eng->stream));
             CUDA_CHECK(cudaMemcpyAsync(

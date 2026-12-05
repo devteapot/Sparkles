@@ -244,6 +244,7 @@ struct Qwen4RuntimeOptions {
     bool     verify_checksum  = false; /* Opt-in full CRC32 verification of every Q4GB10 record on load */
     bool     kv_fp8           = false;
     bool     indexer_fp8      = false;
+    bool     gdn_state_bf16   = false; /* Store GDN recurrent state S in BF16 (100% FP32 register math, 2x smaller/faster) */
     bool     paged_kv         = false; /* Enable paged QSA KV + indexer block pool (16 tok/page) */
     uint32_t kv_pool_pages    = 0;     /* Physical pages in pool when paged_kv == true (0 = auto) */
     bool     greedy           = true;

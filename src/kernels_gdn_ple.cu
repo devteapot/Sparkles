@@ -899,10 +899,57 @@ static __global__ void gdn_prep_kernel(
  *   - Propagates state in registers across T=K+1 verify tokens.
  *   - Records compact FP32 delta_v = (v - S k) * beta into rec_delta (~491 KB/tok across 30 layers).
  *   - Uses exact __fmul_rn + fmaf matching gdn_commit_recovery_kernel for 0.000e+00 bit-exactness! */
-template <uint32_t ROWS, uint32_t D, bool VERIFY_ONLY = false>
+template <bool STATE_BF16, uint32_t NPT>
+static __device__ __forceinline__ void gdn_load_state_vec(const void* __restrict__ state, uint64_t idx, float (&s)[NPT]) {
+    if constexpr (STATE_BF16) {
+        const __nv_bfloat16* p = (const __nv_bfloat16*)state + idx;
+        if constexpr (NPT == 4u) {
+            const uint2 sv = *(const uint2*)p;
+            s[0] = bf16x2_lo_f32(sv.x);
+            s[1] = bf16x2_hi_f32(sv.x);
+            s[2] = bf16x2_lo_f32(sv.y);
+            s[3] = bf16x2_hi_f32(sv.y);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) s[i] = __bfloat162float(p[i]);
+        }
+    } else {
+        const float* p = (const float*)state + idx;
+        if constexpr (NPT == 4u) {
+            const float4 sv = *(const float4*)p;
+            s[0] = sv.x; s[1] = sv.y; s[2] = sv.z; s[3] = sv.w;
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) s[i] = p[i];
+        }
+    }
+}
+
+template <bool STATE_BF16, uint32_t NPT>
+static __device__ __forceinline__ void gdn_store_state_vec(void* __restrict__ state, uint64_t idx, const float (&s)[NPT]) {
+    if constexpr (STATE_BF16) {
+        __nv_bfloat16* p = (__nv_bfloat16*)state + idx;
+        if constexpr (NPT == 4u) {
+            *(uint2*)p = pack_bf16x4(make_float4(s[0], s[1], s[2], s[3]));
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) p[i] = __float2bfloat16_rn(s[i]);
+        }
+    } else {
+        float* p = (float*)state + idx;
+        if constexpr (NPT == 4u) {
+            *(float4*)p = make_float4(s[0], s[1], s[2], s[3]);
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < NPT; ++i) p[i] = s[i];
+        }
+    }
+}
+
+template <uint32_t ROWS, uint32_t D, bool VERIFY_ONLY = false, bool STATE_BF16 = false>
 __global__ void gdn_scan_kernel(
     float* __restrict__ out,
-    float* __restrict__ state,
+    void* __restrict__ state,
     const float* __restrict__ qkv,
     const float* __restrict__ a,
     const float* __restrict__ b,
@@ -923,15 +970,7 @@ __global__ void gdn_scan_kernel(
     float s[ROWS][npt];
     #pragma unroll
     for (uint32_t r = 0; r < ROWS; ++r) {
-        if constexpr (npt == 4u) {
-            const float4 sv = *(const float4*)(state + idx + (uint64_t)r * D);
-            s[r][0] = sv.x; s[r][1] = sv.y; s[r][2] = sv.z; s[r][3] = sv.w;
-        } else {
-            #pragma unroll
-            for (uint32_t i = 0; i < npt; ++i) {
-                s[r][i] = state[idx + (uint64_t)r * D + i];
-            }
-        }
+        gdn_load_state_vec<STATE_BF16, npt>(state, idx + (uint64_t)r * D, s[r]);
     }
 
     for (uint32_t t = 0; t < T; ++t) {
@@ -972,20 +1011,20 @@ __global__ void gdn_scan_kernel(
                     rec_delta[((uint64_t)t * Hv + h) * D + dv + r] = delta;
                 }
             }
+            if constexpr (VERIFY_ONLY && STATE_BF16) {
+                /* Match sequential T=1 BF16 state round-trip bit-for-bit across speculative verify tokens! */
+                #pragma unroll
+                for (uint32_t i = 0; i < npt; ++i) {
+                    s[r][i] = __bfloat162float(__float2bfloat16_rn(s[r][i]));
+                }
+            }
         }
     }
 
     if constexpr (!VERIFY_ONLY) {
         #pragma unroll
         for (uint32_t r = 0; r < ROWS; ++r) {
-            if constexpr (npt == 4u) {
-                *(float4*)(state + idx + (uint64_t)r * D) = make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
-            } else {
-                #pragma unroll
-                for (uint32_t i = 0; i < npt; ++i) {
-                    state[idx + (uint64_t)r * D + i] = s[r][i];
-                }
-            }
+            gdn_store_state_vec<STATE_BF16, npt>(state, idx + (uint64_t)r * D, s[r]);
         }
     }
 }
@@ -993,9 +1032,9 @@ __global__ void gdn_scan_kernel(
 /* Single-launch multi-layer compact rank-one GDN state commit for MTP (CUDA-Graph safe!).
  * Replays ONLY the accepted prefix t = 0 .. (*d_n_acc) in exact forward order across ALL GDN layers.
  * Grid = (D / 4, num_gdn_layers * Hv), Block = 128 (4 warps = 4 dv rows/CTA). */
-template <uint32_t D>
+template <uint32_t D, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128) gdn_commit_recovery_kernel(
-    float* const* __restrict__ state_ptrs,
+    void* const* __restrict__ state_ptrs,
     const uint8_t* __restrict__ vhead_tiled_arr,
     const float* __restrict__ rec_delta, /* [num_gdn_layers, 4, Hv, D] */
     const float* __restrict__ rec_k,     /* [num_gdn_layers, 4, Hk, D] */
@@ -1014,17 +1053,11 @@ __global__ void __launch_bounds__(128) gdn_commit_recovery_kernel(
     const uint32_t kh = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
     const uint32_t n_commit = d_n_acc[0] + 1u;
 
-    float* state = state_ptrs[g];
+    void* state = state_ptrs[g];
     const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
 
     float s[npt];
-    if constexpr (npt == 4u) {
-        const float4 sv = *(const float4*)(state + idx);
-        s[0] = sv.x; s[1] = sv.y; s[2] = sv.z; s[3] = sv.w;
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) s[i] = state[idx + i];
-    }
+    gdn_load_state_vec<STATE_BF16, npt>(state, idx, s);
 
     const uint64_t dec_base = (uint64_t)g * 4ull * Hv;
     const uint64_t del_base = (uint64_t)g * 4ull * Hv * D;
@@ -1046,14 +1079,15 @@ __global__ void __launch_bounds__(128) gdn_commit_recovery_kernel(
                 s[i] = fmaf(kp[i], delta, __fmul_rn(s[i], decay));
             }
         }
+        if constexpr (STATE_BF16) {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) {
+                s[i] = __bfloat162float(__float2bfloat16_rn(s[i]));
+            }
+        }
     }
 
-    if constexpr (npt == 4u) {
-        *(float4*)(state + idx) = make_float4(s[0], s[1], s[2], s[3]);
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) state[idx + i] = s[i];
-    }
+    gdn_store_state_vec<STATE_BF16, npt>(state, idx, s);
 }
 
 /* Single-launch GPU restore of GDN conv1d history + PLE history/prev + MTP tail_R (CUDA-Graph safe!).
@@ -2444,10 +2478,10 @@ static __global__ void __launch_bounds__(32) gdn_conv_silu_prep_batch_decode_ker
 }
 
 /* Multi-session GDN recurrent state scan (1 token per session b = blockIdx.z, bit-exact to T=1!) */
-template <uint32_t D>
+template <uint32_t D, bool STATE_BF16 = false>
 static __global__ void gdn_scan_batch_decode_kernel(
     float* __restrict__ out,
-    float* __restrict__ state_all,
+    void* __restrict__ state_all,
     const float* __restrict__ qkv,
     const float* __restrict__ a,
     const float* __restrict__ b_arr,
@@ -2467,17 +2501,10 @@ static __global__ void gdn_scan_batch_decode_kernel(
     const uint32_t C = (2u * Hk + Hv) * D;
 
     const uint32_t slot = bctrl ? bctrl->slot_ids[sess] : sess;
-    float* state = state_all + (uint64_t)slot * state_stride;
-    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+    const uint64_t idx = (uint64_t)slot * state_stride + ((uint64_t)h * D + dv) * D + k0;
 
     float s[npt];
-    if constexpr (npt == 4u) {
-        const float4 sv = *(const float4*)(state + idx);
-        s[0] = sv.x; s[1] = sv.y; s[2] = sv.z; s[3] = sv.w;
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) s[i] = state[idx + i];
-    }
+    gdn_load_state_vec<STATE_BF16, npt>(state_all, idx, s);
 
     const float* q = qkv + (uint64_t)sess * C + kh * D + k0;
     const float* k = q + Hk * D;
@@ -2513,12 +2540,7 @@ static __global__ void gdn_scan_batch_decode_kernel(
         out[((uint64_t)sess * Hv + h) * D + dv] = o;
     }
 
-    if constexpr (npt == 4u) {
-        *(float4*)(state + idx) = make_float4(s[0], s[1], s[2], s[3]);
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < npt; ++i) state[idx + i] = s[i];
-    }
+    gdn_store_state_vec<STATE_BF16, npt>(state_all, idx, s);
 }
 
 /* ============================================================================
@@ -2776,13 +2798,18 @@ void launch_gdn_wy_tc_f16(
 }
 
 bool launch_gdn_scan(
-    float* d_lin_o, float* lin_state, const float* qkv, const float* ga, const float* gb,
+    float* d_lin_o, void* lin_state, const float* qkv, const float* ga, const float* gb,
     uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
-    bool compact_verify, float* rec_delta, cudaStream_t stream)
+    bool compact_verify, float* rec_delta, cudaStream_t stream, bool state_bf16)
 {
-#define DISPATCH_GDN(ROWS, DIM, VER) \
-    gdn_scan_kernel<ROWS, DIM, VER><<<dim3((DIM + 4u * ROWS - 1u) / (4u * ROWS), Hv), 128, 0, stream>>>( \
-        d_lin_o, lin_state, qkv, ga, gb, T, Hk, Hv, vhead_tiled, rec_delta)
+#define DISPATCH_GDN(ROWS, DIM, VER) do { \
+    if (state_bf16) { \
+        gdn_scan_kernel<ROWS, DIM, VER, true><<<dim3((DIM + 4u * ROWS - 1u) / (4u * ROWS), Hv), 128, 0, stream>>>( \
+            d_lin_o, lin_state, qkv, ga, gb, T, Hk, Hv, vhead_tiled, rec_delta); \
+    } else { \
+        gdn_scan_kernel<ROWS, DIM, VER, false><<<dim3((DIM + 4u * ROWS - 1u) / (4u * ROWS), Hv), 128, 0, stream>>>( \
+            d_lin_o, lin_state, qkv, ga, gb, T, Hk, Hv, vhead_tiled, rec_delta); \
+    } } while (0)
 
     if (compact_verify) {
         switch (Dl) {
@@ -2806,13 +2833,18 @@ bool launch_gdn_scan(
 }
 
 bool launch_gdn_scan_batch_decode(
-    float* d_lin_o, float* lin_state, const float* qkv, const float* ga, const float* gb,
+    float* d_lin_o, void* lin_state, const float* qkv, const float* ga, const float* gb,
     uint32_t B, uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
-    uint64_t state_stride, cudaStream_t stream, const BatchDecodeControl* bctrl)
+    uint64_t state_stride, cudaStream_t stream, const BatchDecodeControl* bctrl, bool state_bf16)
 {
-#define DISPATCH_GDN_BATCH(DIM) \
-    gdn_scan_batch_decode_kernel<DIM><<<dim3((DIM + 3u) / 4u, Hv, B), 128, 0, stream>>>( \
-        d_lin_o, lin_state, qkv, ga, gb, bctrl, B, Hk, Hv, vhead_tiled, state_stride)
+#define DISPATCH_GDN_BATCH(DIM) do { \
+    if (state_bf16) { \
+        gdn_scan_batch_decode_kernel<DIM, true><<<dim3((DIM + 3u) / 4u, Hv, B), 128, 0, stream>>>( \
+            d_lin_o, lin_state, qkv, ga, gb, bctrl, B, Hk, Hv, vhead_tiled, state_stride); \
+    } else { \
+        gdn_scan_batch_decode_kernel<DIM, false><<<dim3((DIM + 3u) / 4u, Hv, B), 128, 0, stream>>>( \
+            d_lin_o, lin_state, qkv, ga, gb, bctrl, B, Hk, Hv, vhead_tiled, state_stride); \
+    } } while (0)
     switch (Dl) {
         case 32:  DISPATCH_GDN_BATCH(32);  break;
         case 64:  DISPATCH_GDN_BATCH(64);  break;
@@ -2874,19 +2906,26 @@ void launch_gdn_out_norm_gate(
 }
 
 bool launch_gdn_commit_recovery(
-    float** state_ptrs, const uint8_t* vhead_tiled,
+    void* const* state_ptrs, const uint8_t* vhead_tiled,
     const float* rec_delta, const float* rec_k, const float* rec_decay,
     const uint32_t* d_n_acc, uint32_t num_gdn_layers, uint32_t Hk, uint32_t Hv, uint32_t Dl,
-    cudaStream_t stream)
+    cudaStream_t stream, bool state_bf16)
 {
     const dim3 grid((Dl + 3u) / 4u, num_gdn_layers * Hv);
+#define DISPATCH_GDN_REC(DIM) do { \
+    if (state_bf16) { \
+        gdn_commit_recovery_kernel<DIM, true><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); \
+    } else { \
+        gdn_commit_recovery_kernel<DIM, false><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); \
+    } } while (0)
     switch (Dl) {
-        case 32:  gdn_commit_recovery_kernel<32><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); break;
-        case 64:  gdn_commit_recovery_kernel<64><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); break;
-        case 96:  gdn_commit_recovery_kernel<96><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); break;
-        case 128: gdn_commit_recovery_kernel<128><<<grid, 128, 0, stream>>>(state_ptrs, vhead_tiled, rec_delta, rec_k, rec_decay, d_n_acc, Hk, Hv); break;
+        case 32:  DISPATCH_GDN_REC(32);  break;
+        case 64:  DISPATCH_GDN_REC(64);  break;
+        case 96:  DISPATCH_GDN_REC(96);  break;
+        case 128: DISPATCH_GDN_REC(128); break;
         default: return false;
     }
+#undef DISPATCH_GDN_REC
     return cudaGetLastError() == cudaSuccess;
 }
 
