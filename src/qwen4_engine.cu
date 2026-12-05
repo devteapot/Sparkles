@@ -2224,6 +2224,19 @@ static bool enqueue_trunk_forward(
                         attn_can_skip_f32 ? &attn_hc_out : nullptr, r_bf16_active)) return false;
         next_attn_hc_fused = false;
 
+        /* DFlash2 tap capture: feed layer (il-1)'s post-MLP HC-mixed hidden state (layer il's attn_hc d_mixed,
+         * which applies hc_norm + learned Hyper-Connection gating across the 4 streams; +36..41% over 4-stream mean!). */
+        if (record_df_taps && eng->d_dflash2_taps && il > 0u && (il - 1u) < eng->dflash2_tap_slot.size()) {
+            const int32_t slot = eng->dflash2_tap_slot[il - 1u];
+            if (slot >= 0) {
+                const void* src = attn_hc_out.bf16_ready ? (const void*)eng->d_x_bf16 : (const void*)eng->d_mixed;
+                launch_dflash2_hc_contract_to_tap(
+                    src, eng->d_dflash2_taps, T, E, 1u,
+                    eng->dflash2_num_taps, (uint32_t)slot, eng->stream, attn_hc_out.bf16_ready);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+
         /* Fused Attention HC residual combine + MLP HC grouped RMSNorm (+ FP8 quant + inject in prefill!) */
         const uint32_t Tp_hc = (uint32_t)q4gb10_align_up(T, 16ull);
         const bool fuse_mlp_hc =
@@ -2303,7 +2316,8 @@ static bool enqueue_trunk_forward(
                            mlp_hc_out.fp8_ready, mlp_hc_out.bf16_ready,
                            mlp_hc_out.nvfp4_ready, mlp_hc_out.sh_gate_ready, r_bf16_active)) return false;
 
-        if (record_df_taps && eng->d_dflash2_taps && il < eng->dflash2_tap_slot.size()) {
+        /* Fallback only if a checkpoint taps the final layer (num_layers - 1) where no next attn_hc exists */
+        if (record_df_taps && eng->d_dflash2_taps && (il + 1u) == eng->cfg.num_layers && il < eng->dflash2_tap_slot.size()) {
             const int32_t slot = eng->dflash2_tap_slot[il];
             if (slot >= 0) {
                 launch_dflash2_hc_contract_to_tap(
