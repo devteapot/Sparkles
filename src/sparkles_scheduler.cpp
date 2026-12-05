@@ -1557,7 +1557,32 @@ struct SparklesScheduler::Impl {
         }
     }
 
-    /* Run ONE chunked prefill slice for slot sl (with adaptive solo vs mixed quantum) */
+    /* Adaptive Three-Speed Prefill Quantum (Solo / Interactive-Mixed / Long-Context Backlog):
+     * - solo (active_decodes == 0): full-throughput TC prefill chunk (solo_prefill_quantum, e.g. 4096)
+     * - mixed with interactive backlog (< 8K rem): small mixed_prefill_quantum (256) so active ITL stays smooth
+     * - mixed with massive long-context backlog (>= 8K..32K rem, e.g. 128k c8 / 256k c4 under SRPT):
+     *   scales chunk smoothly up toward solo_prefill_quantum so MoE weight reads stay at peak Tensor-Core
+     *   efficiency instead of thrashing tiny 256-token chunks across hundreds of thousands of tokens! */
+    uint32_t compute_prefill_budget(uint32_t active_decodes, uint64_t total_prefill_rem) const {
+        const uint32_t solo_q  = std::max(cfg.solo_prefill_quantum, 1024u);
+        const uint32_t mixed_q = std::max(cfg.mixed_prefill_quantum, 16u);
+        uint32_t raw_budget = solo_q;
+        if (active_decodes > 0u) {
+            uint32_t target_q = mixed_q;
+            if (total_prefill_rem >= 32768ull) {
+                target_q = solo_q;
+            } else if (total_prefill_rem >= 16384ull) {
+                target_q = std::min(solo_q, std::max(mixed_q, 2048u));
+            } else if (total_prefill_rem >= 8192ull) {
+                target_q = std::min(solo_q, std::max(mixed_q, 1024u));
+            }
+            raw_budget = std::min(solo_q, target_q);
+        }
+        const uint32_t engine_cap = caps.prefill_chunk_cap;
+        return (engine_cap > 0u) ? std::min(raw_budget, engine_cap) : raw_budget;
+    }
+
+    /* Run ONE chunked prefill slice for slot sl (with adaptive solo vs backlog-aware mixed quantum) */
     bool run_prefill_slice(Slot& sl, uint32_t active_decodes) {
         if (!sl.req || sl.state != SlotState::PREFILLING) return false;
         ActiveRequest& ar = *sl.req;
@@ -1574,12 +1599,7 @@ struct SparklesScheduler::Impl {
             return true;
         }
 
-        /* Two-speed adaptive prefill quantum:
-         * - solo (active_decodes == 0): full-throughput TC prefill chunk (>= 1024..4096 tok)
-         * - mixed (active_decodes > 0): small quantum (128..512 tok) so active decodes never stall */
-        const uint32_t quantum = (active_decodes == 0u)
-                                 ? std::max(cfg.solo_prefill_quantum, 1024u)
-                                 : std::max(cfg.mixed_prefill_quantum, 16u);
+        const uint32_t quantum = compute_prefill_budget(active_decodes, (uint64_t)remaining);
         uint32_t chunk = 0u, save_ckpt_type = 0u, ckpt_idx_hit = 0u;
         plan_slot_prefill_chunk(sl, quantum, chunk, save_ckpt_type, ckpt_idx_hit);
 
@@ -1645,11 +1665,12 @@ struct SparklesScheduler::Impl {
             return run_prefill_slice(slots[cand_slots[0]], active_decodes);
         }
 
-        const uint32_t engine_cap = caps.prefill_chunk_cap;
-        const uint32_t raw_budget = (active_decodes == 0u)
-                                    ? std::max(cfg.solo_prefill_quantum, 1024u)
-                                    : std::max(cfg.mixed_prefill_quantum, 16u);
-        const uint32_t budget = (engine_cap > 0u) ? std::min(raw_budget, engine_cap) : raw_budget;
+        uint64_t total_prefill_rem = 0ull;
+        for (uint32_t s : cand_slots) {
+            const ActiveRequest& ar = *slots[s].req;
+            total_prefill_rem += (uint64_t)((uint32_t)ar.effective_tokens.size() - ar.prefill_offset);
+        }
+        const uint32_t budget = compute_prefill_budget(active_decodes, total_prefill_rem);
         const uint32_t max_wave_seqs = std::max(1u, (budget >= 64u) ? (budget / 32u) : (budget / 16u));
 
         /* Sort candidates: starved slots first (highest skip_waves), then SRPT (fewest remaining tokens),
