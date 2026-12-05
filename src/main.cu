@@ -321,12 +321,21 @@ int main(int argc, char** argv) {
     }
 
     size_t max_prompt_len = prompt_tokens.size();
-    for (const auto& bp : batch_prompts) max_prompt_len = std::max(max_prompt_len, bp.size());
+    size_t total_batch_prompt_tokens = 0u;
+    for (const auto& bp : batch_prompts) {
+        max_prompt_len = std::max(max_prompt_len, bp.size());
+        total_batch_prompt_tokens += bp.size();
+    }
     if (max_prompt_len + max_tokens > opts.max_ctx) {
         opts.max_ctx = (uint32_t)(max_prompt_len + max_tokens + 64u);
     }
     if (!prefill_chunk_explicit) {
-        if (max_prompt_len >= 3072u) {
+        if (batch_size > 1u && total_batch_prompt_tokens > 1024u) {
+            /* Pack multi-request prompts into one ragged super-batch up to 16K (or 8K at >64K ctx) */
+            const size_t max_super = (opts.max_ctx > 65536u) ? 8192u : 16384u;
+            const size_t aligned = ((total_batch_prompt_tokens + 1023u) / 1024u) * 1024u;
+            opts.prefill_chunk = (uint32_t)std::min(max_super, std::max<size_t>(2048u, aligned));
+        } else if (max_prompt_len >= 3072u) {
             opts.prefill_chunk = (opts.max_ctx > 131072u) ? 2048u : 4096u;
         } else if (max_prompt_len > 1024u) {
             opts.prefill_chunk = 2048u;

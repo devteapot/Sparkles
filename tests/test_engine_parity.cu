@@ -2305,6 +2305,305 @@ static bool test_batched_mtp1_lossless_parity() {
     return true;
 }
 
+/* ============================================================================
+ * Test 9: Ragged Multi-Request Parallel Prefill Parity vs Sequential Prefill
+ *         (Heterogeneous lengths, PLE EOS resets, QSA dense->sparse, multi-round
+ *          super-batch chunking, E=2048 r_bf16_active + FP16 WY TC + NVFP4 MoE
+ *          + 5/5 bit-exact determinism!)
+ * ============================================================================ */
+static bool test_ragged_parallel_prefill_parity() {
+    printf("[Test 9] Ragged Multi-Request Parallel Prefill parity vs sequential prefill...\n");
+
+    /* 9A: Heterogeneous tiny-config B=4 & B=8 (BF16 mode-2 and Recipe-B FP8 KV+Idx, single & multi-round) */
+    {
+        Qwen4Config c = make_tiny_config();
+        c.eos_token_id_0 = 9999;
+        c.eos_token_id_1 = 9998;
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, true, 9001);
+
+        std::vector<std::vector<int32_t>> all_prompts(8);
+        const uint32_t lens[8] = {1u, 3u, 11u, 25u, 7u, 19u, 29u, 14u};
+        for (uint32_t s = 0; s < 8u; ++s) {
+            all_prompts[s].resize(lens[s]);
+            for (uint32_t i = 0; i < lens[s]; ++i) {
+                if (lens[s] > 5u && i == (s % 4u) + 2u) {
+                    all_prompts[s][i] = c.ple_eos_id;
+                } else {
+                    all_prompts[s][i] = (int32_t)(((s + 2u) * 41u + i * 17u + 3u) % (c.vocab_size - 4u));
+                }
+            }
+        }
+
+        const uint32_t N_STEPS = 6u;
+        for (uint32_t B : {4u, 8u}) {
+            for (uint32_t chunk : {32u, 128u}) {
+                std::vector<std::vector<int32_t>> prompts(all_prompts.begin(), all_prompts.begin() + B);
+
+                /* Sequential reference via qwen4_engine_prefill_session + qwen4_engine_decode_batch_step */
+                std::vector<std::vector<int32_t>> seq_toks(B);
+                std::vector<float> seq_step0_logits((size_t)B * c.vocab_size);
+                std::vector<float> seq_post_logits((size_t)B * c.vocab_size);
+                {
+                    Qwen4RuntimeOptions o;
+                    o.max_ctx = 64;
+                    o.max_batch = B;
+                    o.prefill_chunk = chunk;
+                    o.prefill_mode = 2;
+                    o.kv_fp8 = true;
+                    o.indexer_fp8 = true;
+                    o.use_cuda_graph = false;
+                    o.greedy = true;
+                    std::vector<void*> ptrs;
+                    Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+                    assert(eng != nullptr);
+                    std::vector<int32_t> cur(B), nxt(B);
+                    for (uint32_t s = 0; s < B; ++s) {
+                        assert(qwen4_engine_prefill_session(eng, s, prompts[s].data(), (uint32_t)prompts[s].size(),
+                                                            &cur[s], seq_step0_logits.data() + (size_t)s * c.vocab_size));
+                        seq_toks[s].push_back(cur[s]);
+                    }
+                    for (uint32_t step = 1u; step < N_STEPS; ++step) {
+                        assert(qwen4_engine_decode_batch_step(eng, B, cur.data(), nxt.data(),
+                                                              (step + 1u == N_STEPS) ? seq_post_logits.data() : nullptr));
+                        for (uint32_t s = 0; s < B; ++s) seq_toks[s].push_back(nxt[s]);
+                        cur = nxt;
+                    }
+                    qwen4_engine_free(eng);
+                    for (void* p : ptrs) cudaFree(p);
+                }
+
+                /* Ragged parallel prefill (mode=2 exact activation parity vs sequential short-prompt FP32 decode) */
+                std::vector<std::vector<int32_t>> rag_toks;
+                std::vector<float> rag_post_logits((size_t)B * c.vocab_size);
+                {
+                    Qwen4RuntimeOptions o;
+                    o.max_ctx = 64;
+                    o.max_batch = B;
+                    o.prefill_chunk = chunk;
+                    o.prefill_mode = 2;
+                    o.kv_fp8 = true;
+                    o.indexer_fp8 = true;
+                    o.use_cuda_graph = false;
+                    o.greedy = true;
+                    std::vector<void*> ptrs;
+                    Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+                    assert(eng != nullptr);
+                    assert(qwen4_engine_generate_batch(eng, prompts, N_STEPS - 1u, rag_toks, nullptr));
+                    std::vector<int32_t> cur(B), nxt(B);
+                    for (uint32_t s = 0; s < B; ++s) cur[s] = rag_toks[s].back();
+                    assert(qwen4_engine_decode_batch_step(eng, B, cur.data(), nxt.data(), rag_post_logits.data()));
+                    for (uint32_t s = 0; s < B; ++s) rag_toks[s].push_back(nxt[s]);
+                    qwen4_engine_free(eng);
+                    for (void* p : ptrs) cudaFree(p);
+                }
+
+                float min_cos = 1.0f;
+                float max_diff = 0.0f;
+                bool tok_ok = (seq_toks == rag_toks);
+                for (uint32_t s = 0; s < B; ++s) {
+                    std::vector<float> sv(seq_post_logits.begin() + (size_t)s * c.vocab_size,
+                                          seq_post_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
+                    std::vector<float> rv(rag_post_logits.begin() + (size_t)s * c.vocab_size,
+                                          rag_post_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
+                    min_cos = std::min(min_cos, cosine_sim(sv, rv));
+                    max_diff = std::max(max_diff, max_abs_diff(sv, rv));
+                }
+                printf("  9A Recipe-B B=%u chunk=%-3u (mode2): min_cos=%.6f max_abs_diff=%.3e exact_tokens=%s\n",
+                       B, chunk, min_cos, max_diff, tok_ok ? "YES" : "NO");
+                if (!tok_ok || min_cos < 0.9999f) {
+                    fprintf(stderr, "FAIL: 9A ragged parallel prefill parity failed for B=%u chunk=%u!\n", B, chunk);
+                    return false;
+                }
+
+                /* Also verify mode=1 (FP8/NVFP4 TC) step-1 post-prefill logit cosine when T_tot > 32 */
+                if (chunk == 128u) {
+                    Qwen4RuntimeOptions o1;
+                    o1.max_ctx = 64;
+                    o1.max_batch = B;
+                    o1.prefill_chunk = chunk;
+                    o1.prefill_mode = 1;
+                    o1.kv_fp8 = true;
+                    o1.indexer_fp8 = true;
+                    o1.use_cuda_graph = false;
+                    o1.greedy = true;
+                    std::vector<void*> ptrs1;
+                    Qwen4Engine* eng1 = upload_ref_model(rm, o1, ptrs1);
+                    assert(eng1 != nullptr);
+                    std::vector<std::vector<int32_t>> rag1_toks;
+                    assert(qwen4_engine_generate_batch(eng1, prompts, 1u, rag1_toks, nullptr));
+                    /* Feed the EXACT same seq_toks[s][0] into decode step 1 so we measure pure prefill state parity! */
+                    std::vector<int32_t> cur1(B), nxt1(B);
+                    for (uint32_t s = 0; s < B; ++s) cur1[s] = seq_toks[s][0];
+                    std::vector<float> rag1_step1_logits((size_t)B * c.vocab_size);
+                    assert(qwen4_engine_decode_batch_step(eng1, B, cur1.data(), nxt1.data(), rag1_step1_logits.data()));
+                    /* Compare against fresh sequential engine at step 1 */
+                    std::vector<float> seq_step1_logits((size_t)B * c.vocab_size);
+                    {
+                        std::vector<void*> ptrs_r;
+                        Qwen4Engine* engr = upload_ref_model(rm, o1, ptrs_r);
+                        assert(engr != nullptr);
+                        std::vector<int32_t> cr(B), nr(B);
+                        for (uint32_t s = 0; s < B; ++s) {
+                            assert(qwen4_engine_prefill_session(engr, s, prompts[s].data(), (uint32_t)prompts[s].size(), &cr[s], nullptr));
+                        }
+                        assert(qwen4_engine_decode_batch_step(engr, B, cur1.data(), nr.data(), seq_step1_logits.data()));
+                        qwen4_engine_free(engr);
+                        for (void* p : ptrs_r) cudaFree(p);
+                    }
+                    float mc1 = 1.0f;
+                    for (uint32_t s = 0; s < B; ++s) {
+                        std::vector<float> sv(seq_step1_logits.begin() + (size_t)s * c.vocab_size,
+                                              seq_step1_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
+                        std::vector<float> rv(rag1_step1_logits.begin() + (size_t)s * c.vocab_size,
+                                              rag1_step1_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
+                        mc1 = std::min(mc1, cosine_sim(sv, rv));
+                    }
+                    printf("  9A Recipe-B B=%u chunk=%-3u (mode1 vs FP32-seq state): min_cos=%.6f\n", B, chunk, mc1);
+                    qwen4_engine_free(eng1);
+                    for (void* p : ptrs1) cudaFree(p);
+                    if (mc1 < 0.995f) {
+                        fprintf(stderr, "FAIL: 9A mode1 ragged state parity failed for B=%u!\n", B);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 9B: Full-width Qwen4 prefill fast path (E=2048, hc=4, Hv=32, Dl=128, D=256, H=16, Hkv=2)
+     *     Exercises r_bf16_active, fused HC, ragged FP16 WY TC, MQ4+Sparse QSA, NVFP4 int32 MoE,
+     *     multi-round chunking, AND 5/5 bit-exact determinism! */
+    {
+        Qwen4Config c = make_tiny_config();
+        c.vocab_size = 256;
+        c.hidden_size = 2048;
+        c.num_layers = 4;
+        c.hc_count = 4;
+        c.hc_lowrank = 256;
+        c.num_attn_heads = 16;
+        c.num_kv_heads = 2;
+        c.head_dim = 256;
+        c.n_rot = 64;
+        c.indexer_n_heads = 4;
+        c.indexer_head_dim = 128;
+        c.indexer_compress_ratio = 4;
+        c.indexer_budget = 64; /* k_blocks=16 -> dense for pos < 67, sparse for pos >= 67! */
+        c.lin_num_k_heads = 16;
+        c.lin_num_v_heads = 32;
+        c.lin_head_dim = 128;
+        c.num_experts = 16;
+        c.num_experts_per_tok = 4;
+        c.moe_ff = 128;
+        c.shared_ff = 128;
+        c.ple_heads_per_ngram = 8;
+        c.ple_row_dim = 128;
+        c.ple_eos_id = 250;
+        c.eos_token_id_0 = 9999;
+        c.eos_token_id_1 = 9998;
+
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 9002);
+
+        const uint32_t B = 4u;
+        const uint32_t lens[4] = {40u, 75u, 64u, 80u}; /* sum = 259; crosses WY=32 & QSA sparse@67! */
+        std::vector<std::vector<int32_t>> prompts(B);
+        for (uint32_t s = 0; s < B; ++s) {
+            prompts[s].resize(lens[s]);
+            for (uint32_t i = 0; i < lens[s]; ++i) {
+                if (i == 13u + s * 5u) prompts[s][i] = c.ple_eos_id;
+                else prompts[s][i] = (int32_t)(((s + 1u) * 31u + i * 19u + 7u) % 240u);
+            }
+        }
+
+        /* Sequential reference (chunk=128) */
+        std::vector<std::vector<int32_t>> seq_toks(B);
+        std::vector<float> seq_logits((size_t)B * c.vocab_size);
+        {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 128;
+            o.max_batch = B;
+            o.prefill_chunk = 128;
+            o.prefill_mode = 1;
+            o.kv_fp8 = true;
+            o.indexer_fp8 = true;
+            o.use_cuda_graph = false;
+            o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            std::vector<int32_t> cur(B), nxt(B);
+            for (uint32_t s = 0; s < B; ++s) {
+                assert(qwen4_engine_prefill_session(eng, s, prompts[s].data(), (uint32_t)prompts[s].size(), &cur[s], nullptr));
+                seq_toks[s].push_back(cur[s]);
+            }
+            for (uint32_t step = 1u; step < 5u; ++step) {
+                assert(qwen4_engine_decode_batch_step(eng, B, cur.data(), nxt.data(),
+                                                      (step == 4u) ? seq_logits.data() : nullptr));
+                for (uint32_t s = 0; s < B; ++s) seq_toks[s].push_back(nxt[s]);
+                cur = nxt;
+            }
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        }
+
+        /* Ragged parallel prefill: test both multi-round (chunk=160) & single-round (chunk=384) + 5/5 determinism */
+        for (uint32_t chunk : {160u, 384u}) {
+            Qwen4RuntimeOptions o;
+            o.max_ctx = 128;
+            o.max_batch = B;
+            o.prefill_chunk = chunk;
+            o.prefill_mode = 1;
+            o.kv_fp8 = true;
+            o.indexer_fp8 = true;
+            o.use_cuda_graph = false;
+            o.greedy = true;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+
+            std::vector<std::vector<int32_t>> ref_rag_toks;
+            std::vector<float> ref_rag_logits((size_t)B * c.vocab_size);
+            bool det_exact = true;
+            for (uint32_t run = 0; run < 5u; ++run) {
+                std::vector<std::vector<int32_t>> rag_toks;
+                assert(qwen4_engine_generate_batch(eng, prompts, 4u, rag_toks, nullptr));
+                std::vector<int32_t> cur(B), nxt(B);
+                for (uint32_t s = 0; s < B; ++s) cur[s] = rag_toks[s].back();
+                std::vector<float> cur_logits((size_t)B * c.vocab_size);
+                assert(qwen4_engine_decode_batch_step(eng, B, cur.data(), nxt.data(), cur_logits.data()));
+                for (uint32_t s = 0; s < B; ++s) rag_toks[s].push_back(nxt[s]);
+                if (run == 0u) {
+                    ref_rag_toks = rag_toks;
+                    ref_rag_logits = cur_logits;
+                } else {
+                    if (rag_toks != ref_rag_toks || max_abs_diff(cur_logits, ref_rag_logits) != 0.0f) {
+                        det_exact = false;
+                    }
+                }
+            }
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+
+            float min_cos = 1.0f;
+            bool tok_ok = (seq_toks == ref_rag_toks);
+            for (uint32_t s = 0; s < B; ++s) {
+                std::vector<float> sv(seq_logits.begin() + (size_t)s * c.vocab_size,
+                                      seq_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
+                std::vector<float> rv(ref_rag_logits.begin() + (size_t)s * c.vocab_size,
+                                      ref_rag_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
+                min_cos = std::min(min_cos, cosine_sim(sv, rv));
+            }
+            printf("  9B Full-Width E=2048 B=%u chunk=%-3u (WY+MQ4+NVFP4MoE): min_cos=%.6f exact_tokens=%s det_5/5=%s\n",
+                   B, chunk, min_cos, tok_ok ? "YES" : "NO", det_exact ? "YES" : "NO");
+            if (!tok_ok || min_cos < 0.9999f || !det_exact) {
+                fprintf(stderr, "FAIL: 9B full-width ragged parallel prefill parity failed for chunk=%u!\n", chunk);
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -2315,6 +2614,7 @@ int main() {
     if (!test_batched_multisession_parity()) return 1;
     if (!test_p0_bf16_residual_and_hygiene()) return 1;
     if (!test_batched_mtp1_lossless_parity()) return 1;
+    if (!test_ragged_parallel_prefill_parity()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }

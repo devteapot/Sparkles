@@ -1685,6 +1685,43 @@ static __global__ void mul_diag_scale_kernel(
     if (i < n) out[i] = x[i] * dscale[i % K];
 }
 
+template <bool SRC_IS_BF16>
+static __global__ void gather_rows_to_f32_kernel(
+    float* __restrict__ dst_f32,
+    const void* __restrict__ src,
+    const uint32_t* __restrict__ row_indices,
+    uint32_t row_elems)
+{
+    const uint32_t r = blockIdx.y;
+    const uint32_t src_row = row_indices[r];
+    const uint32_t c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t n4 = row_elems >> 2;
+    if (c4 < n4) {
+        const uint64_t src_off4 = (uint64_t)src_row * n4 + c4;
+        const uint64_t dst_off4 = (uint64_t)r * n4 + c4;
+        if constexpr (SRC_IS_BF16) {
+            const uint2 b = ((const uint2*)src)[src_off4];
+            ((float4*)dst_f32)[dst_off4] = make_float4(
+                bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x),
+                bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
+        } else {
+            ((float4*)dst_f32)[dst_off4] = ((const float4*)src)[src_off4];
+        }
+    }
+    const uint32_t tail_base = n4 << 2;
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tail_base + tid < row_elems) {
+        const uint32_t c = tail_base + tid;
+        const uint64_t src_off = (uint64_t)src_row * row_elems + c;
+        const uint64_t dst_off = (uint64_t)r * row_elems + c;
+        if constexpr (SRC_IS_BF16) {
+            dst_f32[dst_off] = __bfloat162float(((const __nv_bfloat16*)src)[src_off]);
+        } else {
+            dst_f32[dst_off] = ((const float*)src)[src_off];
+        }
+    }
+}
+
 /* ============================================================================
  * Host Launchers (kernels_prefill_hc.cu)
  * ============================================================================ */
@@ -1706,6 +1743,20 @@ void launch_bf16_to_f32(
     float* dst, const __nv_bfloat16* src, uint64_t n, cudaStream_t stream)
 {
     bf16_to_f32_kernel<<<((n >> 2) + 256ull) / 256ull, 256, 0, stream>>>(dst, src, n);
+}
+
+void launch_gather_rows_to_f32(
+    bool src_is_bf16, float* dst_f32, const void* src,
+    const uint32_t* d_row_indices, uint32_t n_rows, uint32_t row_elems, cudaStream_t stream)
+{
+    if (n_rows == 0u || row_elems == 0u) return;
+    const uint32_t n4 = std::max(1u, (row_elems + 3u) >> 2);
+    const dim3 grid((n4 + 255u) / 256u, n_rows);
+    if (src_is_bf16) {
+        gather_rows_to_f32_kernel<true><<<grid, 256, 0, stream>>>(dst_f32, src, d_row_indices, row_elems);
+    } else {
+        gather_rows_to_f32_kernel<false><<<grid, 256, 0, stream>>>(dst_f32, src, d_row_indices, row_elems);
+    }
 }
 
 void launch_f32_to_f16_clamped(
