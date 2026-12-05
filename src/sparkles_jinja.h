@@ -110,6 +110,13 @@ struct JinjaVal {
     std::shared_ptr<JinjaDict> dval;
     const JinjaMacroDef* macro = nullptr;
 
+    JinjaVal() = default;
+    JinjaVal(const JinjaVal&) = default;
+    JinjaVal(JinjaVal&&) noexcept = default;
+    JinjaVal& operator=(const JinjaVal&) = default;
+    JinjaVal& operator=(JinjaVal&&) noexcept = default;
+    inline ~JinjaVal();
+
     static JinjaVal make_undef() { return JinjaVal{}; }
     static JinjaVal make_none()  { JinjaVal v; v.kind = NONE; return v; }
     static JinjaVal make_bool(bool b) { JinjaVal v; v.kind = BOOL; v.bval = b; return v; }
@@ -235,6 +242,52 @@ inline void JinjaDict::set(const std::string& k, JinjaVal v) {
         if (kv.first == k) { kv.second = std::move(v); return; }
     }
     entries.emplace_back(k, std::move(v));
+}
+
+/* Non-recursive iterative destructor so dropping ANY JinjaVal (locals, FOR sequence temporaries,
+ * overwritten attributes, or scope teardown) destroys arbitrarily deep chains in O(1) stack space. */
+inline JinjaVal::~JinjaVal() {
+    if ((kind == LIST && lval && lval.use_count() == 1) ||
+        ((kind == DICT || kind == NAMESPACE) && dval && dval.use_count() == 1)) {
+        static thread_local bool draining = false;
+        static thread_local std::vector<JinjaVal> pending;
+        if (draining) {
+            JinjaVal deferred;
+            deferred.kind = kind;
+            deferred.lval = std::move(lval);
+            deferred.dval = std::move(dval);
+            pending.push_back(std::move(deferred));
+            return;
+        }
+        draining = true;
+        struct DrainGuard { bool& f; ~DrainGuard() { f = false; } } dg{draining};
+        JinjaVal root;
+        root.kind = kind;
+        root.lval = std::move(lval);
+        root.dval = std::move(dval);
+        pending.push_back(std::move(root));
+        while (!pending.empty()) {
+            JinjaVal v = std::move(pending.back());
+            pending.pop_back();
+            if (v.kind == LIST && v.lval && v.lval.use_count() == 1) {
+                auto lp = std::move(v.lval);
+                for (auto& el : *lp) {
+                    if (el.kind == LIST || el.kind == DICT || el.kind == NAMESPACE) {
+                        pending.push_back(std::move(el));
+                    }
+                }
+                lp->clear();
+            } else if ((v.kind == DICT || v.kind == NAMESPACE) && v.dval && v.dval.use_count() == 1) {
+                auto dp = std::move(v.dval);
+                for (auto& kv : dp->entries) {
+                    if (kv.second.kind == LIST || kv.second.kind == DICT || kv.second.kind == NAMESPACE) {
+                        pending.push_back(std::move(kv.second));
+                    }
+                }
+                dp->entries.clear();
+            }
+        }
+    }
 }
 
 /* AST nodes */
@@ -1264,95 +1317,25 @@ private:
         static constexpr size_t MAX_LIST_LEN    = 100000u;
 
         std::vector<JinjaDict> scopes;
-        /* Track containers mutated during evaluation to break any self-referential cycles on exit */
-        std::vector<std::shared_ptr<std::vector<JinjaVal>>> mutated_lists;
-        std::vector<std::shared_ptr<JinjaDict>>             mutated_dicts;
+        /* Track mutated containers via weak_ptr (never bumps use_count(), preserving O(1) unique append
+         * while still breaking any self-referential cycles on teardown!) */
+        std::vector<std::weak_ptr<std::vector<JinjaVal>>> mutated_lists;
+        std::vector<std::weak_ptr<JinjaDict>>             mutated_dicts;
         size_t work = 0u;
         size_t alloc_bytes = 0u;
         int    depth = 0;
         std::string err;
 
-        static void drain_val_iteratively(JinjaVal root) {
-            if (root.kind != JinjaVal::LIST && root.kind != JinjaVal::DICT && root.kind != JinjaVal::NAMESPACE) return;
-            std::vector<JinjaVal> work;
-            work.push_back(std::move(root));
-            while (!work.empty()) {
-                JinjaVal v = std::move(work.back());
-                work.pop_back();
-                if (v.kind == JinjaVal::LIST && v.lval && v.lval.use_count() == 1) {
-                    for (auto& el : *v.lval) {
-                        if (el.kind == JinjaVal::LIST || el.kind == JinjaVal::DICT || el.kind == JinjaVal::NAMESPACE) {
-                            work.push_back(std::move(el));
-                        }
-                    }
-                    v.lval->clear();
-                } else if ((v.kind == JinjaVal::DICT || v.kind == JinjaVal::NAMESPACE) && v.dval && v.dval.use_count() == 1) {
-                    for (auto& kv : v.dval->entries) {
-                        if (kv.second.kind == JinjaVal::LIST || kv.second.kind == JinjaVal::DICT ||
-                            kv.second.kind == JinjaVal::NAMESPACE) {
-                            work.push_back(std::move(kv.second));
-                        }
-                    }
-                    v.dval->entries.clear();
-                }
-            }
-        }
-
         ~EvalCtx() {
-            std::vector<JinjaVal> work;
-            for (auto& lp : mutated_lists) {
-                if (lp) {
-                    for (auto& el : *lp) {
-                        if (el.kind == JinjaVal::LIST || el.kind == JinjaVal::DICT || el.kind == JinjaVal::NAMESPACE) {
-                            work.push_back(std::move(el));
-                        }
-                    }
-                    lp->clear();
-                }
+            for (auto& wp : mutated_lists) {
+                if (auto lp = wp.lock()) lp->clear();
             }
             mutated_lists.clear();
-            for (auto& dp : mutated_dicts) {
-                if (dp) {
-                    for (auto& kv : dp->entries) {
-                        if (kv.second.kind == JinjaVal::LIST || kv.second.kind == JinjaVal::DICT ||
-                            kv.second.kind == JinjaVal::NAMESPACE) {
-                            work.push_back(std::move(kv.second));
-                        }
-                    }
-                    dp->entries.clear();
-                }
+            for (auto& wp : mutated_dicts) {
+                if (auto dp = wp.lock()) dp->entries.clear();
             }
             mutated_dicts.clear();
-            for (auto& sc : scopes) {
-                for (auto& kv : sc.entries) {
-                    if (kv.second.kind == JinjaVal::LIST || kv.second.kind == JinjaVal::DICT ||
-                        kv.second.kind == JinjaVal::NAMESPACE) {
-                        work.push_back(std::move(kv.second));
-                    }
-                }
-                sc.entries.clear();
-            }
             scopes.clear();
-            while (!work.empty()) {
-                JinjaVal v = std::move(work.back());
-                work.pop_back();
-                if (v.kind == JinjaVal::LIST && v.lval && v.lval.use_count() == 1) {
-                    for (auto& el : *v.lval) {
-                        if (el.kind == JinjaVal::LIST || el.kind == JinjaVal::DICT || el.kind == JinjaVal::NAMESPACE) {
-                            work.push_back(std::move(el));
-                        }
-                    }
-                    v.lval->clear();
-                } else if ((v.kind == JinjaVal::DICT || v.kind == JinjaVal::NAMESPACE) && v.dval && v.dval.use_count() == 1) {
-                    for (auto& kv : v.dval->entries) {
-                        if (kv.second.kind == JinjaVal::LIST || kv.second.kind == JinjaVal::DICT ||
-                            kv.second.kind == JinjaVal::NAMESPACE) {
-                            work.push_back(std::move(kv.second));
-                        }
-                    }
-                    v.dval->entries.clear();
-                }
-            }
         }
 
         bool charge(size_t units = 1u) {
@@ -1388,22 +1371,11 @@ private:
         }
 
         void set_local(const std::string& name, JinjaVal v) {
-            if (JinjaVal* existing = scopes.back().find_mut(name)) {
-                JinjaVal old = std::move(*existing);
-                *existing = std::move(v);
-                drain_val_iteratively(std::move(old));
-                return;
-            }
             scopes.back().set(name, std::move(v));
         }
 
         void pop_scope() {
-            if (scopes.empty()) return;
-            JinjaDict dead = std::move(scopes.back());
-            scopes.pop_back();
-            for (auto& kv : dead.entries) {
-                drain_val_iteratively(std::move(kv.second));
-            }
+            if (!scopes.empty()) scopes.pop_back();
         }
     };
 
@@ -1427,45 +1399,101 @@ private:
         return true;
     }
 
-    /* Extract exact byte range [byte_start, byte_start + byte_len) from a JinjaVal string
-     * preserving per-segment allow_special provenance even on mixed-provenance strings. */
-    static void append_jinja_byte_range(const JinjaVal& src, size_t byte_start, size_t byte_len,
-                                        std::vector<JinjaSegment>& dst) {
-        if (byte_len == 0u || src.kind != JinjaVal::STR) return;
-        const size_t byte_end = std::min(src.sval.size(), byte_start + byte_len);
-        if (byte_start >= byte_end) return;
-        if (src.str_segs.empty()) {
-            append_jinja_seg(dst, std::string_view(src.sval.data() + byte_start, byte_end - byte_start),
-                             src.str_allow_special);
-            return;
-        }
-        size_t off = 0u;
-        for (const auto& sg : src.str_segs) {
-            const size_t sg_end = off + sg.text.size();
-            if (sg_end > byte_start && off < byte_end) {
-                const size_t lo = std::max(off, byte_start);
-                const size_t hi = std::min(sg_end, byte_end);
-                append_jinja_seg(dst, std::string_view(sg.text.data() + (lo - off), hi - lo), sg.allow_special);
+    /* Pre-indexed view over a JinjaVal string's provenance segments:
+     * O(1) amortized for monotonic forward scans via `hint`, O(log S) via binary search otherwise,
+     * and every visited segment is charged against EvalCtx. */
+    struct JinjaSegIndex {
+        const JinjaVal* src = nullptr;
+        std::vector<size_t> cum_ends;
+        size_t hint = 0u;
+
+        bool init(const JinjaVal& v, EvalCtx& ctx) {
+            src = &v;
+            cum_ends.clear();
+            hint = 0u;
+            if (v.kind != JinjaVal::STR || v.str_segs.empty()) return true;
+            const size_t ns = v.str_segs.size();
+            if (!ctx.charge(ns) || !ctx.charge_bytes(ns * sizeof(size_t))) return false;
+            cum_ends.reserve(ns);
+            size_t acc = 0u;
+            for (const auto& sg : v.str_segs) {
+                acc += sg.text.size();
+                cum_ends.push_back(acc);
             }
-            off = sg_end;
-            if (off >= byte_end) break;
+            return true;
         }
-    }
 
-    static JinjaVal slice_jinja_str_val(const JinjaVal& src, size_t byte_start, size_t byte_len) {
-        std::vector<JinjaSegment> segs;
-        append_jinja_byte_range(src, byte_start, byte_len, segs);
-        return JinjaVal::make_segmented_str(std::move(segs));
-    }
+        bool append_range(size_t byte_start, size_t byte_len, std::vector<JinjaSegment>& dst, EvalCtx& ctx) {
+            if (byte_len == 0u || !src || src->kind != JinjaVal::STR) return true;
+            const size_t byte_end = std::min(src->sval.size(), byte_start + byte_len);
+            if (byte_start >= byte_end) return true;
+            if (src->str_segs.empty()) {
+                append_jinja_seg(dst, std::string_view(src->sval.data() + byte_start, byte_end - byte_start),
+                                 src->str_allow_special);
+                return true;
+            }
+            size_t idx = 0u;
+            if (hint < cum_ends.size() &&
+                byte_start < cum_ends[hint] &&
+                (hint == 0u || byte_start >= cum_ends[hint - 1u])) {
+                idx = hint;
+            } else if (hint + 1u < cum_ends.size() &&
+                       byte_start >= cum_ends[hint] &&
+                       byte_start < cum_ends[hint + 1u]) {
+                idx = hint + 1u;
+            } else {
+                auto it = std::upper_bound(cum_ends.begin(), cum_ends.end(), byte_start);
+                idx = (size_t)(it - cum_ends.begin());
+            }
+            while (idx < cum_ends.size()) {
+                if (!ctx.charge(1u)) return false;
+                const size_t seg_start = (idx == 0u) ? 0u : cum_ends[idx - 1u];
+                const size_t seg_end   = cum_ends[idx];
+                if (seg_start >= byte_end) break;
+                const size_t lo = std::max(seg_start, byte_start);
+                const size_t hi = std::min(seg_end, byte_end);
+                if (hi > lo) {
+                    const auto& sg = src->str_segs[idx];
+                    append_jinja_seg(dst, std::string_view(sg.text.data() + (lo - seg_start), hi - lo),
+                                     sg.allow_special);
+                }
+                hint = idx;
+                if (seg_end >= byte_end) break;
+                ++idx;
+            }
+            return true;
+        }
 
+        bool slice_val(size_t byte_start, size_t byte_len, JinjaVal& out, EvalCtx& ctx) {
+            std::vector<JinjaSegment> segs;
+            if (!append_range(byte_start, byte_len, segs, ctx)) return false;
+            out = JinjaVal::make_segmented_str(std::move(segs));
+            return true;
+        }
+    };
+
+    /* Exact CPython float_divmod semantics for // and % including +/-inf, NaN, and signed zeros */
     static bool python_float_divmod(double vx, double wx, double& floordiv, double& mod, std::string& err) {
         if (wx == 0.0) {
             err = "division by zero in Jinja";
             return false;
         }
-        if (!std::isfinite(vx) || !std::isfinite(wx)) {
+        if (std::isnan(vx) || std::isnan(wx) || std::isinf(vx)) {
             floordiv = std::numeric_limits<double>::quiet_NaN();
             mod      = std::numeric_limits<double>::quiet_NaN();
+            return true;
+        }
+        if (std::isinf(wx)) {
+            if (vx == 0.0) {
+                floordiv = std::copysign(0.0, vx / wx);
+                mod      = std::copysign(0.0, wx);
+            } else if ((wx < 0.0) == (vx < 0.0)) {
+                floordiv = 0.0;
+                mod      = vx;
+            } else {
+                floordiv = -1.0;
+                mod      = wx;
+            }
             return true;
         }
         double m = std::fmod(vx, wx);
@@ -1712,14 +1740,15 @@ private:
             if (!a.dval || !b.dval || a.dval->entries.size() != b.dval->entries.size()) { res = false; return true; }
             const size_t n = a.dval->entries.size();
             if (n > 16u) {
-                if (!ctx.charge(n) || !ctx.charge_bytes(n * (sizeof(std::string_view) + sizeof(void*) * 2u))) {
-                    return false;
+                if (!ctx.charge_bytes(n * (sizeof(std::string_view) + sizeof(void*) * 2u))) return false;
+                for (const auto& kv : b.dval->entries) {
+                    if (!ctx.charge(1u + kv.first.size() / 64u)) return false;
                 }
                 std::unordered_map<std::string_view, const JinjaVal*> bmap;
                 bmap.reserve(n);
                 for (const auto& kv : b.dval->entries) bmap.emplace(kv.first, &kv.second);
                 for (const auto& kv : a.dval->entries) {
-                    if (!ctx.charge(1u)) return false;
+                    if (!ctx.charge(1u + kv.first.size() / 64u)) return false;
                     auto it = bmap.find(kv.first);
                     if (it == bmap.end()) { res = false; return true; }
                     bool eq = false;
@@ -1728,8 +1757,11 @@ private:
                 }
             } else {
                 for (const auto& kv : a.dval->entries) {
-                    if (!ctx.charge(1u + n)) return false;
-                    const JinjaVal* bv = b.dval->find(kv.first);
+                    const JinjaVal* bv = nullptr;
+                    for (const auto& bkv : b.dval->entries) {
+                        if (!ctx.charge(1u + std::min(kv.first.size(), bkv.first.size()) / 64u)) return false;
+                        if (bkv.first == kv.first) { bv = &bkv.second; break; }
+                    }
                     if (!bv) { res = false; return true; }
                     bool eq = false;
                     if (!bounded_jinja_equals(kv.second, *bv, ctx, eq, depth + 1)) return false;
@@ -1933,6 +1965,9 @@ private:
                         if (!ctx.charge(n)) return false;
                         for (const auto& kv : seq.dval->entries) {
                             if (!ctx.charge_bytes(sizeof(JinjaVal) + kv.first.size())) return false;
+                        }
+                        items.reserve(n);
+                        for (const auto& kv : seq.dval->entries) {
                             items.push_back(JinjaVal::make_str(kv.first, false));
                         }
                     } else if (seq.kind == JinjaVal::STR) {
@@ -1944,9 +1979,13 @@ private:
                             return false;
                         }
                         if (!ctx.charge(ncp) || !ctx.charge_bytes(seq.sval.size() + ncp * sizeof(JinjaVal))) return false;
+                        JinjaSegIndex seg_idx;
+                        if (!seg_idx.init(seq, ctx)) return false;
                         items.reserve(ncp);
                         for (size_t i = 0u; i < ncp; ++i) {
-                            items.push_back(slice_jinja_str_val(seq, offs[i], offs[i + 1u] - offs[i]));
+                            JinjaVal ch;
+                            if (!seg_idx.slice_val(offs[i], offs[i + 1u] - offs[i], ch, ctx)) return false;
+                            items.push_back(std::move(ch));
                         }
                     }
                     if (items.empty()) {
@@ -2012,13 +2051,7 @@ private:
                         if (nv.kind == JinjaVal::LIST || nv.kind == JinjaVal::DICT || nv.kind == JinjaVal::NAMESPACE) {
                             ctx.mutated_dicts.push_back(obj_dval);
                         }
-                        if (JinjaVal* cur = obj_dval->find_mut(st->target2)) {
-                            JinjaVal old = std::move(*cur);
-                            *cur = std::move(nv);
-                            EvalCtx::drain_val_iteratively(std::move(old));
-                        } else {
-                            obj_dval->set(st->target2, std::move(nv));
-                        }
+                        obj_dval->set(st->target2, std::move(nv));
                     };
                     /* Safe O(1) append fast path for `{% set ns.attr = ns.attr + rhs %}` */
                     if (st->expr->kind == JinjaExpr::BINARY && st->expr->op == "+" &&
@@ -2149,9 +2182,11 @@ private:
             if ((val.kind == JinjaVal::DICT || val.kind == JinjaVal::NAMESPACE) && val.dval) {
                 const size_t n = val.dval->entries.size();
                 if (!ctx.charge(n)) return false;
-                pairs.reserve(n);
                 for (const auto& kv : val.dval->entries) {
                     if (!ctx.charge_bytes(sizeof(JinjaVal) * 2u + kv.first.size() + val_shallow_bytes(kv.second))) return false;
+                }
+                pairs.reserve(n);
+                for (const auto& kv : val.dval->entries) {
                     pairs.push_back(JinjaVal::make_list({JinjaVal::make_str(kv.first, false), kv.second}));
                 }
             }
@@ -2169,19 +2204,25 @@ private:
                     return false;
                 }
                 if (!ctx.charge(ncp) || !ctx.charge_bytes(val.sval.size() + ncp * sizeof(JinjaVal))) return false;
+                JinjaSegIndex seg_idx;
+                if (!seg_idx.init(val, ctx)) return false;
                 std::vector<JinjaVal> cs;
                 cs.reserve(ncp);
                 for (size_t i = 0u; i < ncp; ++i) {
-                    cs.push_back(slice_jinja_str_val(val, offs[i], offs[i + 1u] - offs[i]));
+                    JinjaVal ch;
+                    if (!seg_idx.slice_val(offs[i], offs[i + 1u] - offs[i], ch, ctx)) return false;
+                    cs.push_back(std::move(ch));
                 }
                 out = JinjaVal::make_list(std::move(cs));
             } else if (val.kind == JinjaVal::DICT && val.dval) {
                 const size_t n = val.dval->entries.size();
                 if (!ctx.charge(n)) return false;
+                for (const auto& kv : val.dval->entries) {
+                    if (!ctx.charge_bytes(sizeof(JinjaVal) + kv.first.size())) return false;
+                }
                 std::vector<JinjaVal> ks;
                 ks.reserve(n);
                 for (const auto& kv : val.dval->entries) {
-                    if (!ctx.charge_bytes(sizeof(JinjaVal) + kv.first.size())) return false;
                     ks.push_back(JinjaVal::make_str(kv.first, false));
                 }
                 out = JinjaVal::make_list(std::move(ks));
@@ -2210,7 +2251,9 @@ private:
             if (val.kind == JinjaVal::LIST && val.lval && !val.lval->empty()) out = (*val.lval)[0];
             else if (val.kind == JinjaVal::STR && !val.sval.empty()) {
                 size_t slen = utf8_valid_seq_len(val.sval, 0u);
-                out = slice_jinja_str_val(val, 0u, slen ? slen : 1u);
+                JinjaSegIndex seg_idx;
+                if (!seg_idx.init(val, ctx)) return false;
+                if (!seg_idx.slice_val(0u, slen ? slen : 1u, out, ctx)) return false;
             } else out = JinjaVal::make_undef();
             return true;
         }
@@ -2224,7 +2267,9 @@ private:
                     size_t slen = utf8_valid_seq_len(val.sval, i);
                     i += (slen > 0u) ? slen : 1u;
                 }
-                out = slice_jinja_str_val(val, last_start, n - last_start);
+                JinjaSegIndex seg_idx;
+                if (!seg_idx.init(val, ctx)) return false;
+                if (!seg_idx.slice_val(last_start, n - last_start, out, ctx)) return false;
             } else out = JinjaVal::make_undef();
             return true;
         }
@@ -2240,12 +2285,17 @@ private:
                 std::vector<size_t> offs;
                 if (!bounded_utf8_offsets(s, ctx, offs)) return false;
                 if (!ctx.charge_bytes(s.size())) return false;
+                JinjaSegIndex seg_idx;
+                if (val.kind == JinjaVal::STR && !seg_idx.init(val, ctx)) return false;
                 std::vector<JinjaSegment> res_segs;
                 for (size_t k = offs.size() - 1u; k > 0u; --k) {
                     const size_t lo = offs[k - 1u];
                     const size_t len = offs[k] - lo;
-                    if (val.kind == JinjaVal::STR) append_jinja_byte_range(val, lo, len, res_segs);
-                    else append_jinja_seg(res_segs, std::string_view(s.data() + lo, len), false);
+                    if (val.kind == JinjaVal::STR) {
+                        if (!seg_idx.append_range(lo, len, res_segs, ctx)) return false;
+                    } else {
+                        append_jinja_seg(res_segs, std::string_view(s.data() + lo, len), false);
+                    }
                 }
                 out = JinjaVal::make_segmented_str(std::move(res_segs));
             }
@@ -2304,10 +2354,13 @@ private:
             int64_t max_count = -1;
             if (pargs.size() >= 3 && pargs[2].kind == JinjaVal::INT) max_count = pargs[2].ival;
 
-            auto emit_src_span = [&](size_t start, size_t len, std::vector<JinjaSegment>& dst) {
-                if (len == 0u) return;
-                if (val.kind == JinjaVal::STR) append_jinja_byte_range(val, start, len, dst);
-                else append_jinja_seg(dst, std::string_view(s.data() + start, len), false);
+            JinjaSegIndex seg_idx;
+            if (val.kind == JinjaVal::STR && !seg_idx.init(val, ctx)) return false;
+            auto emit_src_span = [&](size_t start, size_t len, std::vector<JinjaSegment>& dst) -> bool {
+                if (len == 0u) return true;
+                if (val.kind == JinjaVal::STR) return seg_idx.append_range(start, len, dst, ctx);
+                append_jinja_seg(dst, std::string_view(s.data() + start, len), false);
+                return true;
             };
 
             std::vector<JinjaSegment> res_segs;
@@ -2335,7 +2388,7 @@ private:
                             if (ctx.err.empty()) ctx.err = "Jinja replace output exceeded maximum size";
                             return false;
                         }
-                        emit_src_span(offs[i], clen, res_segs);
+                        if (!emit_src_span(offs[i], clen, res_segs)) return false;
                         res_len += clen;
                     }
                 }
@@ -2351,7 +2404,7 @@ private:
                             if (ctx.err.empty()) ctx.err = "Jinja replace output exceeded maximum size";
                             return false;
                         }
-                        emit_src_span(pos, tail_len, res_segs);
+                        if (!emit_src_span(pos, tail_len, res_segs)) return false;
                         res_len += tail_len;
                         break;
                     }
@@ -2361,7 +2414,7 @@ private:
                         if (ctx.err.empty()) ctx.err = "Jinja replace output exceeded maximum size";
                         return false;
                     }
-                    emit_src_span(pos, chunk_len, res_segs);
+                    if (!emit_src_span(pos, chunk_len, res_segs)) return false;
                     append_jinja_segs(res_segs, b_segs);
                     res_len += chunk_len + b_len;
                     pos = hit + a.size();
@@ -2665,8 +2718,9 @@ private:
                             size_t slen = utf8_valid_seq_len(obj.sval, pos);
                             size_t step = (slen > 0u) ? slen : 1u;
                             if (cur == (size_t)i) {
-                                out = slice_jinja_str_val(obj, pos, step);
-                                return true;
+                                JinjaSegIndex seg_idx;
+                                if (!seg_idx.init(obj, ctx)) return false;
+                                return seg_idx.slice_val(pos, step, out, ctx);
                             }
                             pos += step;
                             ++cur;
@@ -2723,16 +2777,17 @@ private:
                     const size_t cnt = (size_t)cnt128;
                     if (obj.kind == JinjaVal::LIST && obj.lval) {
                         if (!ctx.charge(cnt)) return false;
+                        for (__int128 i = a; i < b; i += step) {
+                            if (!ctx.charge_bytes(val_shallow_bytes((*obj.lval)[(size_t)i]))) return false;
+                        }
                         std::vector<JinjaVal> res;
                         res.reserve(cnt);
-                        for (__int128 i = a; i < b; i += step) {
-                            const JinjaVal& el = (*obj.lval)[(size_t)i];
-                            if (!ctx.charge_bytes(val_shallow_bytes(el))) return false;
-                            res.push_back(el);
-                        }
+                        for (__int128 i = a; i < b; i += step) res.push_back((*obj.lval)[(size_t)i]);
                         out = JinjaVal::make_list(std::move(res));
                     } else if (obj.kind == JinjaVal::STR) {
                         if (!ctx.charge(cnt)) return false;
+                        JinjaSegIndex seg_idx;
+                        if (!seg_idx.init(obj, ctx)) return false;
                         std::vector<JinjaSegment> res_segs;
                         size_t res_len = 0u;
                         for (__int128 i = a; i < b; i += step) {
@@ -2742,7 +2797,7 @@ private:
                                 if (ctx.err.empty()) ctx.err = "Jinja slice exceeded maximum size";
                                 return false;
                             }
-                            append_jinja_byte_range(obj, lo, slen, res_segs);
+                            if (!seg_idx.append_range(lo, slen, res_segs, ctx)) return false;
                             res_len += slen;
                         }
                         out = JinjaVal::make_segmented_str(std::move(res_segs));
@@ -2755,16 +2810,17 @@ private:
                     const size_t cnt = (size_t)cnt128;
                     if (obj.kind == JinjaVal::LIST && obj.lval) {
                         if (!ctx.charge(cnt)) return false;
+                        for (__int128 i = a; i > b; i += step) {
+                            if (!ctx.charge_bytes(val_shallow_bytes((*obj.lval)[(size_t)i]))) return false;
+                        }
                         std::vector<JinjaVal> res;
                         res.reserve(cnt);
-                        for (__int128 i = a; i > b; i += step) {
-                            const JinjaVal& el = (*obj.lval)[(size_t)i];
-                            if (!ctx.charge_bytes(val_shallow_bytes(el))) return false;
-                            res.push_back(el);
-                        }
+                        for (__int128 i = a; i > b; i += step) res.push_back((*obj.lval)[(size_t)i]);
                         out = JinjaVal::make_list(std::move(res));
                     } else if (obj.kind == JinjaVal::STR) {
                         if (!ctx.charge(cnt)) return false;
+                        JinjaSegIndex seg_idx;
+                        if (!seg_idx.init(obj, ctx)) return false;
                         std::vector<JinjaSegment> res_segs;
                         size_t res_len = 0u;
                         for (__int128 i = a; i > b; i += step) {
@@ -2774,7 +2830,7 @@ private:
                                 if (ctx.err.empty()) ctx.err = "Jinja slice exceeded maximum size";
                                 return false;
                             }
-                            append_jinja_byte_range(obj, lo, slen, res_segs);
+                            if (!seg_idx.append_range(lo, slen, res_segs, ctx)) return false;
                             res_len += slen;
                         }
                         out = JinjaVal::make_segmented_str(std::move(res_segs));
@@ -2819,10 +2875,12 @@ private:
                         if (m == "keys") {
                             const size_t n = obj.dval->entries.size();
                             if (!ctx.charge(n)) return false;
+                            for (const auto& kv : obj.dval->entries) {
+                                if (!ctx.charge_bytes(sizeof(JinjaVal) + kv.first.size())) return false;
+                            }
                             std::vector<JinjaVal> ks;
                             ks.reserve(n);
                             for (const auto& kv : obj.dval->entries) {
-                                if (!ctx.charge_bytes(sizeof(JinjaVal) + kv.first.size())) return false;
                                 ks.push_back(JinjaVal::make_str(kv.first, false));
                             }
                             out = JinjaVal::make_list(std::move(ks));
@@ -2831,10 +2889,12 @@ private:
                         if (m == "values") {
                             const size_t n = obj.dval->entries.size();
                             if (!ctx.charge(n)) return false;
+                            for (const auto& kv : obj.dval->entries) {
+                                if (!ctx.charge_bytes(val_shallow_bytes(kv.second))) return false;
+                            }
                             std::vector<JinjaVal> vs;
                             vs.reserve(n);
                             for (const auto& kv : obj.dval->entries) {
-                                if (!ctx.charge_bytes(val_shallow_bytes(kv.second))) return false;
                                 vs.push_back(kv.second);
                             }
                             out = JinjaVal::make_list(std::move(vs));
@@ -2886,6 +2946,8 @@ private:
                                 if (!ctx.charge_bytes(obj.sval.size() + sizeof(JinjaVal))) return false;
                                 parts.push_back(obj);
                             } else {
+                                JinjaSegIndex seg_idx;
+                                if (!seg_idx.init(obj, ctx)) return false;
                                 size_t pos = 0, p = 0;
                                 while ((p = obj.sval.find(sep, pos)) != std::string::npos) {
                                     const size_t piece_len = p - pos;
@@ -2894,12 +2956,16 @@ private:
                                         if (ctx.err.empty()) ctx.err = "Jinja split exceeded maximum list length";
                                         return false;
                                     }
-                                    parts.push_back(slice_jinja_str_val(obj, pos, piece_len));
+                                    JinjaVal piece;
+                                    if (!seg_idx.slice_val(pos, piece_len, piece, ctx)) return false;
+                                    parts.push_back(std::move(piece));
                                     pos = p + sep.size();
                                 }
                                 const size_t tail_len = obj.sval.size() - pos;
                                 if (!ctx.charge_bytes(tail_len + sizeof(JinjaVal))) return false;
-                                parts.push_back(slice_jinja_str_val(obj, pos, tail_len));
+                                JinjaVal tail;
+                                if (!seg_idx.slice_val(pos, tail_len, tail, ctx)) return false;
+                                parts.push_back(std::move(tail));
                             }
                             out = JinjaVal::make_list(std::move(parts));
                             return true;

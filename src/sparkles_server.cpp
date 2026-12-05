@@ -992,10 +992,11 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
             return false;
         }
         ChatToolCall tc{};
+        const std::string* id_ptr = nullptr;
         if (const JsonValue* idv = item.get("id")) {
             if (!idv->is_null()) {
                 if (!idv->is_string()) { err = "'tool_calls[].id' must be a string"; return false; }
-                tc.id = idv->sval;
+                id_ptr = &idv->sval;
             }
         }
         const JsonValue* fn_obj = item.get("function");
@@ -1013,13 +1014,16 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
             err = "Each tool call must have a non-empty string function 'name'";
             return false;
         }
-        if (name_v->sval.size() > max_prompt_bytes || tc.id.size() > max_prompt_bytes ||
-            total_text_bytes + name_v->sval.size() + tc.id.size() > max_prompt_bytes) {
+        const size_t id_len = id_ptr ? id_ptr->size() : 0u;
+        const size_t name_len = name_v->sval.size();
+        const size_t avail_hdr = max_prompt_bytes - total_text_bytes;
+        if (id_len > avail_hdr || name_len > avail_hdr - id_len) {
             err = "Prompt byte length exceeds context limit";
             return false;
         }
+        if (id_ptr) tc.id = *id_ptr;
         tc.name = name_v->sval;
-        total_text_bytes += tc.name.size() + tc.id.size();
+        total_text_bytes += name_len + id_len;
 
         /* Avoid copying *args_v when it is already a JSON object; bound JSON string parsing before allocating */
         JsonValue parsed_args_obj;

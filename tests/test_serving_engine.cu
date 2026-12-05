@@ -1146,9 +1146,33 @@ static void test_tool_calling_and_jinja() {
         exit(1);
     }
     JinjaTemplate jt_deep_chain;
-    if (!jt_deep_chain.compile("{% set ns = namespace(a=1) %}{% for i in range(5000) %}{% set ns.a = [ns.a] %}{% endfor %}ok", &jerr)) exit(1);
+    if (!jt_deep_chain.compile(
+            "{% set ns = namespace(a=1) %}{% for i in range(5000) %}{% set ns.a = [ns.a] %}{% endfor %}"
+            "{% for x in ns.a %}{% set ns.a = 0 %}{% endfor %}ok",
+            &jerr)) exit(1);
     if (!jt_deep_chain.render(g, jout, &jerr) || jout != "ok") {
-        fprintf(stderr, "FAIL Test 5C: deep acyclic chain iterative teardown failed: '%s' (%s)\n", jout.c_str(), jerr.c_str());
+        fprintf(stderr, "FAIL Test 5C: deep acyclic chain FOR-temp teardown failed: '%s' (%s)\n", jout.c_str(), jerr.c_str());
+        exit(1);
+    }
+    /* Container-element in-place append MUST stay O(1) amortized (5000 dicts would exceed budget if quadratic!) */
+    JinjaTemplate jt_o1_dicts;
+    if (!jt_o1_dicts.compile(
+            "{% set ns = namespace(items=[]) %}{% for i in range(5000) %}{% set ns.items = ns.items + [{'i': i}] %}{% endfor %}{{ ns.items | length }}",
+            &jerr)) exit(1);
+    if (!jt_o1_dicts.render(g, jout, &jerr) || jout != "5000") {
+        fprintf(stderr, "FAIL Test 5C: 5000-dict O(1) append failed: '%s' (%s)\n", jout.c_str(), jerr.c_str());
+        exit(1);
+    }
+    /* Infinite float divisor CPython semantics (1.0 // inf == 0, 1.0 % inf == 1, -1.0 // inf == -1) */
+    JinjaTemplate jt_inf;
+    if (!jt_inf.compile("{{ 1.0 // inf }}|{{ 1.0 % inf }}|{{ -1.0 // inf }}|{{ 1.0 // -inf }}", &jerr)) {
+        fprintf(stderr, "FAIL Test 5C: jt_inf compile failed: %s\n", jerr.c_str());
+        exit(1);
+    }
+    JinjaDict g_inf;
+    g_inf.set("inf", JinjaVal::make_float(std::numeric_limits<double>::infinity()));
+    if (!jt_inf.render(g_inf, jout, &jerr) || jout != "0|1|-1|-1") {
+        fprintf(stderr, "FAIL Test 5C: infinite float // or %% mismatch: '%s' (%s)\n", jout.c_str(), jerr.c_str());
         exit(1);
     }
 
