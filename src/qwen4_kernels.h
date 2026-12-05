@@ -67,6 +67,19 @@ static inline RopeArgs make_rope_args(uint32_t nrot, float theta) {
     return r;
 }
 
+static constexpr uint32_t QSA_TOPK_MAX_CANDS = 3072u;
+
+struct QsaTopkScratch {
+    uint32_t hist[2048];
+    uint32_t cand_key[QSA_TOPK_MAX_CANDS];
+    int32_t  cand_idx[QSA_TOPK_MAX_CANDS];
+    int32_t  chosen[1024];
+    uint32_t gt_cnt;
+    uint32_t eq_cnt;
+    uint32_t done_ctas;
+    uint32_t pad;
+};
+
 struct MaxPair {
     float   val;
     int32_t idx;
@@ -395,7 +408,8 @@ void launch_qsa_idx_score_ctrl(
     bool idx_fp8, float* d_idx_scores, const float* d_iqn,
     const void* block_key, const float* block_key_scale, const DecodeControl* ctrl,
     uint32_t score_blocks, uint32_t n_block_cap, uint32_t T,
-    uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks, cudaStream_t stream);
+    uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks, cudaStream_t stream,
+    QsaTopkScratch* d_topk_scratch = nullptr);
 
 void launch_qsa_idx_relu_sum_fp8(
     bool out_bf16, float* d_idx_scores, const void* d_lt_raw,
@@ -420,7 +434,7 @@ void launch_qsa_idx_select_expand(
     int32_t* d_sel_tokens, uint32_t* d_n_sel, uint32_t* d_is_sparse,
     const float* d_idx_scores, uint32_t n_block_cap, uint32_t k_blocks, uint32_t ratio,
     uint32_t pos_base, const DecodeControl* ctrl, uint32_t sel_stride, uint32_t T,
-    cudaStream_t stream);
+    cudaStream_t stream, QsaTopkScratch* d_topk_scratch = nullptr);
 
 void launch_qsa_idx_select_blocks(
     int32_t* d_sel_blocks, uint32_t* d_is_sparse,

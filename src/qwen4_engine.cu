@@ -208,6 +208,8 @@ struct Qwen4Engine {
     int32_t*  d_sel_tokens  = nullptr;
     uint32_t* d_n_sel       = nullptr;
     uint32_t* d_is_sparse   = nullptr;
+    QsaTopkScratch* d_qsa_topk_scratch = nullptr;
+    uint32_t  qsa_topk_scratch_cap = 0;
 
     /* MoE scratch */
     float*   d_router        = nullptr;
@@ -1523,14 +1525,15 @@ static bool run_qsa_block(
 
     /* Indexer score + exact top-K selection */
     if (ctrl) {
-        const uint32_t score_blocks = std::min(192u, std::max(1u, (eng->n_block_cap + 3u) / 4u));
+        const uint32_t score_blocks = std::min(192u, std::max(1u, (eng->n_block_cap + 15u) / 16u));
+        QsaTopkScratch* topk_sc = (T <= eng->qsa_topk_scratch_cap) ? eng->d_qsa_topk_scratch : nullptr;
         launch_qsa_idx_score_ctrl(
             idx_fp8, eng->d_idx_scores, eng->d_iqn, block_key, block_key_scale,
-            ctrl, score_blocks, eng->n_block_cap, T, Hi, Di, ratio, k_blocks, eng->stream);
+            ctrl, score_blocks, eng->n_block_cap, T, Hi, Di, ratio, k_blocks, eng->stream, topk_sc);
         CUDA_CHECK(cudaGetLastError());
         launch_qsa_idx_select_expand(
             eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
-            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, 0u, ctrl, eng->sel_stride, T, eng->stream);
+            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, 0u, ctrl, eng->sel_stride, T, eng->stream, topk_sc);
         CUDA_CHECK(cudaGetLastError());
     } else {
         const uint32_t max_blocks = (pos0 + T) / ratio;
@@ -1693,7 +1696,7 @@ static bool run_qsa_block(
         return false;
     }
 
-    const uint32_t splits = (T <= 4u) ? ATTN_DECODE_SPLITS : ((ctrl != nullptr && T <= DFLASH2_MAX_BLOCK) ? 8u : 1u);
+    const uint32_t splits = (T == 1u) ? 48u : ((T <= 4u) ? 24u : ((ctrl != nullptr && T <= DFLASH2_MAX_BLOCK) ? 12u : 1u));
     if (!launch_qsa_attention(
             kv_fp8, eng->d_attn_o, eng->d_attn_part, eng->d_q, eng->d_gate,
             k_cache, v_cache, k_scale, v_scale,
@@ -2734,7 +2737,10 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     if (!dev_alloc(eng, &eng->d_gate,       T * c.q_dim(), true)) return false;
     if (!dev_alloc(eng, &eng->d_iqn,        T * c.iq_dim(), true)) return false;
     if (!dev_alloc(eng, &eng->d_attn_o,     T * c.q_dim(), true)) return false;
-    if (!dev_alloc(eng, &eng->d_attn_part,  (uint64_t)B_cap * c.num_attn_heads * ATTN_DECODE_SPLITS * (c.head_dim + 2u), true)) return false;
+    const uint64_t attn_part_slots = std::max<uint64_t>((uint64_t)B_cap * ATTN_DECODE_SPLITS, 96ull);
+    if (!dev_alloc(eng, &eng->d_attn_part,  attn_part_slots * c.num_attn_heads * (c.head_dim + 2u), true)) return false;
+    eng->qsa_topk_scratch_cap = std::max<uint32_t>(B_cap, DFLASH2_MAX_BLOCK);
+    if (!dev_alloc(eng, &eng->d_qsa_topk_scratch, eng->qsa_topk_scratch_cap, true)) return false;
     {
         const uint64_t idx_score_budget = 64ull << 20; /* 64 MB cap even at 1M ctx */
         const uint32_t max_score_T = (uint32_t)std::max<uint64_t>(B_cap, idx_score_budget / ((uint64_t)eng->n_block_cap * sizeof(float)));
