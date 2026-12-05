@@ -177,6 +177,9 @@ def run_dflash2_nvfp4_e2e() -> None:
         assert h0.get("dflash2") is True and h0.get("dflash2_nvfp4") is True, (
             f"Expected dflash2=True & dflash2_nvfp4=True, got {h0}"
         )
+        assert h0.get("batch_dflash2") is True and h0.get("batch_dflash2_cap", 0) >= 4, (
+            f"Expected batch_dflash2=True & cap>=4, got {h0}"
+        )
         # 10a. Solo JSON SSE acceleration + multi-token burst streaming
         r_json = http_post_sse(f"{base}/v1/chat/completions", {
             "model": "Qwen4-35B-A3B",
@@ -236,26 +239,84 @@ def run_dflash2_nvfp4_e2e() -> None:
             f"Expected DFlash2 steps/accepted > 0, got {h_mid}"
         )
 
-        # 10d. Clean automatic fallback to continuous batching when 2 concurrent requests arrive
+        # 10d. Live Lossless Batched c2 DFlash2 (+ per-slot SuffixIndex) SSE acceleration!
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             futs = [
                 ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
                     "model": "Qwen4-35B-A3B",
                     "messages": [{"role": "user", "content": p}],
-                    "max_tokens": 48,
+                    "max_tokens": 64,
                     "temperature": 0.0,
                     "enable_thinking": False,
                     "stream": True,
                 })
-                for p in ["Explain quicksort briefly.", "Explain mergesort briefly."]
+                for p in [
+                    "Generate a JSON array of 6 European cities with keys id, name, country.",
+                    "Generate a JSON array of 6 programming languages with keys id, name, year.",
+                ]
             ]
             cres = [f.result() for f in futs]
         for r in cres:
             assert r["saw_done"] and r["usage"]["completion_tokens"] > 0
+        h_c2 = http_get_json(f"{base}/health")
+        assert h_c2["spec_dflash2_steps"] > h_mid["spec_dflash2_steps"], (
+            f"Expected batched c2 DFlash2 steps to increment: before={h_mid} after={h_c2}"
+        )
 
-        print(f"  [10] Live NVFP4 DFlash2 + SWITCH + SuffixIndex SSE OK: "
-              f"steps={h_mid['spec_dflash2_steps']}, acc={h_mid['spec_accepted_tokens']}/{h_mid['spec_drafted_tokens']}, "
-              f"stop+tool_call+c2_fallback OK!")
+        # 10e. Checkpoint-Preserved Shared-System-Prompt DFlash2 (TTFT prefix hit + Turn-2 DFlash2 decode!)
+        shared_sys = "\n".join(
+            f"Rule {i:03d}: Service S{i} enforces timeout {100 + i}ms and retry budget {2 + (i % 4)}."
+            for i in range(40)
+        )
+        r_s1 = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": "List Rule 001 to Rule 004 as JSON."},
+            ],
+            "max_tokens": 64, "temperature": 0.0, "enable_thinking": False, "stream": True,
+        })
+        assert r_s1["saw_done"]
+        h_s1 = http_get_json(f"{base}/health")
+        r_s2 = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": "List Rule 010 to Rule 014 as JSON."},
+            ],
+            "max_tokens": 64, "temperature": 0.0, "enable_thinking": False, "stream": True,
+        })
+        assert r_s2["saw_done"]
+        h_s2 = http_get_json(f"{base}/health")
+        s2_cached = r_s2["usage"]["prompt_tokens_details"]["cached_tokens"]
+        assert s2_cached >= 200, f"Expected shared-system checkpoint hit >= 200 toks, got {s2_cached}"
+        assert h_s2["spec_dflash2_steps"] > h_s1["spec_dflash2_steps"], (
+            f"Expected DFlash2 steps on Turn-2 checkpoint hit: before={h_s1} after={h_s2}"
+        )
+
+        # 10f. Mixed greedy + stochastic concurrent wave cleanly falls back without error
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [
+                ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": "Define entropy briefly."}],
+                    "max_tokens": 32, "temperature": 0.0, "enable_thinking": False, "stream": True,
+                }),
+                ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": "Write a haiku about caches."}],
+                    "max_tokens": 32, "temperature": 0.7, "top_p": 0.9, "seed": 42,
+                    "enable_thinking": False, "stream": True,
+                }),
+            ]
+            mres = [f.result() for f in futs]
+        for r in mres:
+            assert r["saw_done"] and r["usage"]["completion_tokens"] > 0
+
+        print(f"  [10] Live NVFP4 DFlash2 + SWITCH + Batched c2 + Checkpoint-Preserved SSE OK: "
+              f"c2_steps=+{h_c2['spec_dflash2_steps'] - h_mid['spec_dflash2_steps']}, "
+              f"ckpt_hit={s2_cached}toks (steps=+{h_s2['spec_dflash2_steps'] - h_s1['spec_dflash2_steps']}), "
+              f"stop+tool_call+stochastic_fallback OK!")
     finally:
         stop_server_clean(proc, "dflash2-nvfp4")
 
@@ -319,11 +380,77 @@ def run_batch_mtp1_e2e() -> None:
         for r in mres:
             assert r["saw_done"] and r["usage"]["completion_tokens"] > 0
 
-        print(f"  [11] Live Lossless Batched MTP-1 c4 SSE OK: {total_comp} toks in {elapsed:.2f}s "
-              f"({total_comp/max(elapsed,1e-6):.1f} agg tok/s), steps={h_mtp['spec_batch_mtp_steps']}, "
+        # Checkpoint-preserved Batched MTP-1 on shared system prompt c2 wave
+        shared_sys = "\n".join(
+            f"Policy {i:03d}: Queue Q{i} allows burst {32 + i} and rate {100 + i * 5} req/s."
+            for i in range(40)
+        )
+        r_seed = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": "Summarize Policy 001 briefly."},
+            ],
+            "max_tokens": 24, "temperature": 0.0, "enable_thinking": False, "stream": True,
+        })
+        assert r_seed["saw_done"]
+        h_before_c2 = http_get_json(f"{base}/health")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [
+                ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [
+                        {"role": "system", "content": shared_sys},
+                        {"role": "user", "content": q},
+                    ],
+                    "max_tokens": 48, "temperature": 0.0, "enable_thinking": False, "stream": True,
+                })
+                for q in ["List Policy 005 to 008 as JSON.", "List Policy 015 to 018 as JSON."]
+            ]
+            c2_ckpt = [f.result() for f in futs]
+        h_after_c2 = http_get_json(f"{base}/health")
+        for r in c2_ckpt:
+            assert r["saw_done"] and r["usage"]["prompt_tokens_details"]["cached_tokens"] >= 200
+        assert h_after_c2["spec_batch_mtp_steps"] > h_before_c2["spec_batch_mtp_steps"], (
+            f"Expected Batched MTP-1 on shared-system checkpoint hit: before={h_before_c2} after={h_after_c2}"
+        )
+
+        print(f"  [11] Live Lossless Batched MTP-1 c4 + Checkpoint-Preserved c2 SSE OK: {total_comp} toks in {elapsed:.2f}s "
+              f"({total_comp/max(elapsed,1e-6):.1f} agg tok/s), c2_ckpt_steps=+{h_after_c2['spec_batch_mtp_steps'] - h_before_c2['spec_batch_mtp_steps']}, "
               f"acc={h_mtp['spec_accepted_tokens']}/{h_mtp['spec_drafted_tokens']}, mixed stochastic fallback OK!")
     finally:
         stop_server_clean(proc, "batch-mtp1")
+
+
+def run_gdn_state_bf16_e2e() -> None:
+    proc, base, h0 = launch_and_wait_server(["--gdn-state-bf16"], "gdn-state-bf16")
+    try:
+        assert h0.get("gdn_state_bf16") is True, f"Expected gdn_state_bf16=True, got {h0}"
+        prompts = [
+            "What is 17 * 23? Answer briefly.",
+            "Name the capital of Japan in one word.",
+            "Explain a hash table in two sentences.",
+            "Write a 3-line Python function to reverse a string.",
+        ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [
+                ex.submit(http_post_sse, f"{base}/v1/chat/completions", {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": p}],
+                    "max_tokens": 48, "temperature": 0.0, "enable_thinking": False, "stream": True,
+                })
+                for p in prompts
+            ]
+            res = [f.result() for f in futs]
+        for r in res:
+            assert r["saw_done"] and r["usage"]["completion_tokens"] > 0
+        assert "391" in res[0]["content"] and "tokyo" in res[1]["content"].lower(), (
+            f"Unexpected --gdn-state-bf16 outputs: {[r['content'] for r in res[:2]]}"
+        )
+        print(f"  [12] Live --gdn-state-bf16 c4 SSE OK: gpu={h0['gpu_allocated_gb']:.2f}GB, "
+              f"17*23={res[0]['content'][:30]!r}, capital={res[1]['content'][:20]!r}")
+    finally:
+        stop_server_clean(proc, "gdn-state-bf16")
 
 
 def main() -> int:
@@ -622,6 +749,7 @@ def main() -> int:
 
     run_dflash2_nvfp4_e2e()
     run_batch_mtp1_e2e()
+    run_gdn_state_bf16_e2e()
     print("=== LIVE SERVER E2E INTEGRATION TEST PASSED ===")
     return 0
 

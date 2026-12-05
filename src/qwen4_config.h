@@ -402,6 +402,9 @@ uint32_t qwen4_engine_max_ctx(const Qwen4Engine* eng);
 bool     qwen4_engine_has_speculation(const Qwen4Engine* eng);
 bool     qwen4_engine_has_dflash2(const Qwen4Engine* eng);
 bool     qwen4_engine_has_dflash2_nvfp4(const Qwen4Engine* eng);
+bool     qwen4_engine_has_batch_dflash2(const Qwen4Engine* eng);
+uint32_t qwen4_engine_batch_dflash2_cap(const Qwen4Engine* eng);
+bool     qwen4_engine_is_gdn_state_bf16(const Qwen4Engine* eng);
 bool     qwen4_engine_has_suffix_spec(const Qwen4Engine* eng);
 bool     qwen4_engine_has_mtp(const Qwen4Engine* eng);
 bool     qwen4_engine_has_batch_mtp(const Qwen4Engine* eng);
@@ -479,6 +482,21 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
                                     uint64_t* out_drafted = nullptr,
                                     uint64_t* out_accepted = nullptr);
 
+/* Dynamic-slot lossless batched DFlash2 (+ per-slot SuffixIndex) step across arbitrary active
+ * slot_ids[0..B-1] (B in [2, qwen4_engine_batch_dflash2_cap(eng)]). All B slots must be greedy.
+ * Writes out_count[i] in [1..8] emitted tokens into out_tokens_8x[i * 8 + k]. */
+bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
+                                       uint32_t B,
+                                       const uint32_t* slot_ids,
+                                       const int32_t* input_tokens,
+                                       const uint32_t* max_emit_per_slot,
+                                       bool allow_dflash2,
+                                       int32_t* out_tokens_8x,
+                                       uint32_t* out_count,
+                                       uint64_t* out_drafted = nullptr,
+                                       uint64_t* out_accepted = nullptr,
+                                       bool* out_ran_df_verify = nullptr);
+
 /* Single-user greedy speculative step on slot 0 (DFlash2 / SuffixIndex / MTP). */
 bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                                   int32_t cur_tok,
@@ -491,6 +509,8 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
 
 void qwen4_engine_suffix_reset(Qwen4Engine* eng);
 void qwen4_engine_suffix_observe(Qwen4Engine* eng, int start_pos, const int32_t* tokens, uint32_t n);
+void qwen4_engine_suffix_reset_slot(Qwen4Engine* eng, uint32_t sess);
+void qwen4_engine_suffix_observe_slot(Qwen4Engine* eng, uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n);
 void qwen4_engine_sync_stream(Qwen4Engine* eng);
 
 /* Standalone GPU Radix Sampler test hook (copies h_logits[B, vocab] -> GPU, runs radix sampler, returns tokens). */

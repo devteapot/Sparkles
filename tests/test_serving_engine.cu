@@ -2058,6 +2058,224 @@ static void test_ragged_paged_chunked_prefill() {
 }
 
 /* ============================================================================
+ * Test 11: Serving Batched DFlash2/SuffixIndex (Arbitrary Slots + Paged KV)
+ *          & --gdn-state-bf16 Hybrid Snapshots + Stochastic Fallback (Exp 7-A3)
+ * ============================================================================ */
+
+static void test_serving_batch_dflash2_and_gdn_state_bf16() {
+    printf("[Test 11] Serving Batched DFlash2/SuffixIndex (Non-Contiguous Slots {1,3,5}, Paged KV) & --gdn-state-bf16...\n");
+
+    const uint32_t V = 64u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    /* 11A: Verify --gdn-state-bf16 flag & compact snapshot sizing */
+    Qwen4RuntimeOptions o_fp32{};
+    o_fp32.max_ctx        = 512u;
+    o_fp32.max_batch      = 1u;
+    o_fp32.paged_kv       = true;
+    o_fp32.kv_pool_pages  = 64u;
+    o_fp32.gdn_state_bf16 = false;
+    o_fp32.use_cuda_graph = false;
+    Qwen4Engine* eng_fp32 = sm.create_engine(o_fp32);
+    assert(eng_fp32 != nullptr);
+    assert(!qwen4_engine_is_gdn_state_bf16(eng_fp32));
+    const size_t snap_bytes_fp32 = qwen4_engine_snapshot_bytes(eng_fp32);
+    qwen4_engine_free(eng_fp32);
+
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_fp8         = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.paged_kv       = false;
+    o_ref.gdn_state_bf16 = true;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+    assert(eng_ref != nullptr);
+    assert(qwen4_engine_is_gdn_state_bf16(eng_ref));
+
+    /* Build 3 distinct prompts containing all 3-grams [a_i, b_i, t] (t in 0..V-1) and ending in [a_i, b_i],
+     * guaranteeing a SuffixIndex 3-gram hit on ALL 3 slots on step 0 regardless of first_tok! */
+    const uint32_t GEN_N = 18u;
+    std::vector<std::vector<int32_t>> prompts(3);
+    for (int i = 0; i < 3; ++i) {
+        const int32_t a = i * 5 + 1;
+        const int32_t b = i * 5 + 3;
+        prompts[i].reserve(V * 3u + 16u);
+        for (uint32_t t = 0u; t < V; ++t) {
+            prompts[i].push_back(a);
+            prompts[i].push_back(b);
+            prompts[i].push_back((int32_t)((t + (uint32_t)i * 7u) % V));
+        }
+        /* Trailing padding so even the last entry has >= 7 continuation tokens, then end with [a, b] */
+        for (uint32_t k = 0u; k < 8u; ++k) prompts[i].push_back((int32_t)((k + (uint32_t)i) % V));
+        prompts[i].push_back(a);
+        prompts[i].push_back(b);
+    }
+    /* Compute B=1 unpaged gdn_state_bf16 ground truth (matching both single-chunk and 144-tok checkpoint split) */
+    std::vector<std::vector<int32_t>> refs(3);
+    for (int i = 0; i < 3; ++i) {
+        assert(qwen4_engine_generate(eng_ref, prompts[i], GEN_N, refs[i]));
+        assert(refs[i].size() == GEN_N);
+    }
+
+    /* 11B: Direct engine test on arbitrary non-contiguous slots {1, 3, 5} with scrambled paged KV */
+    Qwen4RuntimeOptions o_srv{};
+    o_srv.max_ctx          = 512u;
+    o_srv.max_batch        = 6u;
+    o_srv.prefill_chunk    = 1024u;
+    o_srv.kv_fp8           = true;
+    o_srv.indexer_fp8      = true;
+    o_srv.paged_kv         = true;
+    o_srv.kv_pool_pages    = 256u;
+    o_srv.gdn_state_bf16   = true;
+    o_srv.suffix_spec      = true;
+    o_srv.suffix_min_match = 3u;
+    o_srv.mtp_depth        = 0u;
+    o_srv.use_cuda_graph   = true;
+    Qwen4Engine* eng_srv = sm.create_engine(o_srv);
+    assert(eng_srv != nullptr);
+    assert(qwen4_engine_is_gdn_state_bf16(eng_srv));
+    assert(qwen4_engine_has_batch_dflash2(eng_srv));
+    assert(qwen4_engine_batch_dflash2_cap(eng_srv) == 4u);
+    const size_t snap_bytes_bf16 = qwen4_engine_snapshot_bytes(eng_srv);
+    assert(snap_bytes_bf16 < snap_bytes_fp32);
+
+    const uint32_t noncontig_slots[3] = {1u, 3u, 5u};
+    std::vector<int32_t> cur_toks(3, 0);
+    std::vector<std::vector<int32_t>> direct_got(3);
+    Qwen4SamplingParams greedy_sp{};
+
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const uint32_t s = noncontig_slots[i];
+        qwen4_engine_reset_session(eng_srv, s);
+        /* Assign scrambled physical pages (non-contiguous high-to-low) */
+        std::vector<int32_t> pages(16u);
+        for (uint32_t p = 0u; p < 16u; ++p) {
+            pages[p] = (int32_t)(250u - i * 20u - p * 3u);
+        }
+        assert(qwen4_engine_set_session_pages(eng_srv, s, pages.data(), (uint32_t)pages.size()));
+        int32_t first_tok = 0;
+        assert(qwen4_engine_prefill_chunk(eng_srv, s, prompts[i].data(), (uint32_t)prompts[i].size(),
+                                          true, &greedy_sp, &first_tok, false));
+        qwen4_engine_suffix_reset_slot(eng_srv, s);
+        qwen4_engine_suffix_observe_slot(eng_srv, s, 0, prompts[i].data(), (uint32_t)prompts[i].size());
+        qwen4_engine_suffix_observe_slot(eng_srv, s, (int)prompts[i].size(), &first_tok, 1u);
+        cur_toks[i] = first_tok;
+        direct_got[i].push_back(first_tok);
+    }
+
+    uint64_t total_drafted = 0ull, total_accepted = 0ull, verify_steps = 0ull;
+    while (direct_got[0].size() < GEN_N || direct_got[1].size() < GEN_N || direct_got[2].size() < GEN_N) {
+        uint32_t max_emits[3];
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            max_emits[i] = (direct_got[i].size() < GEN_N) ? (GEN_N - (uint32_t)direct_got[i].size()) : 1u;
+        }
+        int32_t out_8x[3 * 8] = {};
+        uint32_t out_cnt[3] = {};
+        bool ran_verify = false;
+        assert(qwen4_engine_decode_slots_dflash2(
+            eng_srv, 3u, noncontig_slots, cur_toks.data(), max_emits, false,
+            out_8x, out_cnt, &total_drafted, &total_accepted, &ran_verify));
+        if (ran_verify) ++verify_steps;
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            assert(out_cnt[i] >= 1u && out_cnt[i] <= 8u);
+            for (uint32_t k = 0u; k < out_cnt[i]; ++k) {
+                const int32_t tok = out_8x[i * 8u + k];
+                if (direct_got[i].size() < GEN_N) direct_got[i].push_back(tok);
+                cur_toks[i] = tok;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (direct_got[i] != refs[i]) {
+            fprintf(stderr, "FAIL Test 11B: non-contiguous slot %u mismatch vs unpaged B=1!\n", noncontig_slots[i]);
+            assert(false);
+        }
+    }
+    assert(verify_steps > 0ull && total_drafted > 0ull);
+
+    /* 11C: SparklesScheduler Fast Path A1.5 + BF16 GDN prefix checkpoint restore + mixed stochastic fallback.
+     * Pre-tail checkpoint splits at 144 tokens, so compute chunked B=1 ground truth at the same 144-tok
+     * BF16 GDN state boundary to verify 100% bit-exact BF16 snapshot + Fast Path A1.5 + fallback parity! */
+    std::vector<std::vector<int32_t>> refs_ckpt(3);
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t split = ((uint32_t)(prompts[i].size() - 48u) / 16u) * 16u;
+        qwen4_engine_reset_session(eng_ref, 0u);
+        assert(qwen4_engine_prefill_chunk(eng_ref, 0u, prompts[i].data(), split, false, nullptr, nullptr, false));
+        int32_t cur = 0;
+        assert(qwen4_engine_prefill_chunk(eng_ref, 0u, prompts[i].data() + split,
+                                          (uint32_t)prompts[i].size() - split, true, &greedy_sp, &cur, false));
+        refs_ckpt[i].push_back(cur);
+        for (uint32_t t = 1u; t < GEN_N; ++t) {
+            const uint32_t s0 = 0u;
+            int32_t nt = 0;
+            assert(qwen4_engine_decode_slots(eng_ref, 1u, &s0, &cur, &greedy_sp, &nt));
+            refs_ckpt[i].push_back(nt);
+            cur = nt;
+        }
+    }
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 1024u;
+    scfg.mixed_prefill_quantum  = 128u;
+    scfg.max_prefix_checkpoints = 8u;
+    SparklesScheduler sched(eng_srv, scfg);
+
+    /* First run all 3 concurrently via scheduler (greedy) -> Fast Path A1.5 */
+    std::vector<std::shared_ptr<RequestHandle>> hs(3);
+    for (int i = 0; i < 3; ++i) {
+        RequestSpec r{};
+        r.prompt_tokens = prompts[i];
+        r.max_tokens    = GEN_N;
+        r.ignore_eos    = true;
+        hs[i] = sched.submit(r);
+    }
+    while (sched.has_pending_work()) sched.step_once();
+    for (int i = 0; i < 3; ++i) {
+        std::vector<int32_t> got = collect_tokens(hs[i]);
+        if (got != refs_ckpt[i]) {
+            fprintf(stderr, "Test 11C mismatch req %d (got.size=%zu, df_steps=%llu)\n",
+                    i, got.size(), (unsigned long long)sched.stats().spec_dflash2_steps);
+            assert(false);
+        }
+    }
+    assert(sched.stats().spec_dflash2_steps > 0u);
+
+    /* Now submit a mixed wave: 2 greedy (hitting BF16 GDN prefix cache!) + 1 stochastic (temp=0.8) */
+    std::vector<std::shared_ptr<RequestHandle>> hm(3);
+    for (int i = 0; i < 3; ++i) {
+        RequestSpec r{};
+        r.prompt_tokens = prompts[i];
+        r.max_tokens    = GEN_N;
+        r.ignore_eos    = true;
+        if (i == 2) {
+            r.sampling.temperature = 0.8f;
+            r.sampling.top_p       = 0.9f;
+            r.sampling.seed        = 777ull;
+        }
+        hm[i] = sched.submit(r);
+    }
+    while (sched.has_pending_work()) sched.step_once();
+    assert(collect_tokens(hm[0]) == refs_ckpt[0]);
+    assert(collect_tokens(hm[1]) == refs_ckpt[1]);
+    assert(collect_tokens(hm[2]).size() == GEN_N);
+    assert(hm[0]->cached_tokens > 0u && hm[1]->cached_tokens > 0u);
+
+    qwen4_engine_free(eng_srv);
+    qwen4_engine_free(eng_ref);
+    printf("  PASS (slots {1,3,5} paged verify_steps=%llu drafted=%llu acc=%llu, snap BF16 %zu < FP32 %zu B, "
+           "Fast Path A1.5 + mixed stochastic fallback 100%% exact!)\n",
+           (unsigned long long)verify_steps, (unsigned long long)total_drafted,
+           (unsigned long long)total_accepted, snap_bytes_bf16, snap_bytes_fp32);
+}
+
+/* ============================================================================
  * CLI Helper for HF Python Tokenizer Parity Comparison
  * ============================================================================ */
 
@@ -2185,6 +2403,7 @@ int main(int argc, char** argv) {
     test_prefix_coalescing_and_burst_stream_decoder();
     test_speculative_checkpoint_preservation();
     test_ragged_paged_chunked_prefill();
+    test_serving_batch_dflash2_and_gdn_state_bf16();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

@@ -142,6 +142,9 @@ struct Qwen4Engine {
     cudaGraph_t       batch_df_verify_graph[DFLASH2_MAX_BATCH + 1u][DFLASH2_MAX_BLOCK]          = {};
     cudaGraphExec_t   batch_df_verify_graph_exec[DFLASH2_MAX_BATCH + 1u][DFLASH2_MAX_BLOCK]     = {};
     bool              batch_df_verify_graph_captured[DFLASH2_MAX_BATCH + 1u][DFLASH2_MAX_BLOCK] = {};
+    cudaGraph_t       serving_batch_df_verify_graph[2][DFLASH2_MAX_BATCH + 1u][DFLASH2_MAX_BLOCK]          = {};
+    cudaGraphExec_t   serving_batch_df_verify_graph_exec[2][DFLASH2_MAX_BATCH + 1u][DFLASH2_MAX_BLOCK]     = {};
+    bool              serving_batch_df_verify_graph_captured[2][DFLASH2_MAX_BATCH + 1u][DFLASH2_MAX_BLOCK] = {};
     cudaGraph_t       df_switch_graph                               = nullptr;
     cudaGraphExec_t   df_switch_graph_exec                          = nullptr;
     bool              df_switch_graph_captured                      = false;
@@ -413,6 +416,11 @@ struct Qwen4Engine {
     DFlash2BatchVerifyState* d_batch_df_vst              = nullptr;
     DFlash2BatchVerifyState* h_batch_df_vst_pinned       = nullptr;
     BatchDecodeControl*      d_batch_df_ctrls            = nullptr; /* [DFLASH2_MAX_BLOCK] */
+    struct ServingBatchDfInput {
+        uint32_t slot_ids[DFLASH2_MAX_BATCH];
+    };
+    ServingBatchDfInput*     d_serving_batch_df_in        = nullptr;
+    ServingBatchDfInput*     h_serving_batch_df_in_pinned = nullptr;
     std::vector<SuffixIndex> batch_suffix_indices;
 
     /* Serving per-slot DFlash2 tap ring & dynamic lane ownership (checkpoint-preserved + arbitrary slots!) */
@@ -4679,12 +4687,11 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
 
     eng->max_batch = std::max(1u, std::min(MAX_BATCH_SESSIONS, eng->opts.max_batch));
     const bool want_df_verify = (!eng->opts.dflash2_dir.empty() || eng->opts.suffix_spec);
-    const bool want_batch_df  = (want_df_verify && !eng->opts.paged_kv &&
-                                 eng->max_batch > 1u && eng->max_batch <= DFLASH2_MAX_BATCH);
+    const bool want_batch_df  = (want_df_verify && eng->max_batch > 1u);
     const bool want_batch_mtp = (eng->mtp.present && eng->max_batch > 1u && eng->opts.mtp_depth > 0u);
     eng->mtp_batch_cap = want_batch_mtp ? std::min(eng->max_batch, MAX_BATCH_MTP) : 1u;
     eng->mtp_slot_cap  = want_batch_mtp ? eng->max_batch : 1u;
-    eng->df_batch_cap  = want_batch_df  ? eng->max_batch : 1u;
+    eng->df_batch_cap  = want_batch_df  ? std::min(eng->max_batch, DFLASH2_MAX_BATCH) : 1u;
     const uint32_t B_cap = std::max({want_df_verify ? DFLASH2_MAX_BLOCK : 4u,
                                      eng->max_batch,
                                      want_batch_mtp ? (2u * eng->mtp_batch_cap) : 0u,
@@ -4774,7 +4781,9 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     CUDA_CHECK(cudaHostAlloc(&eng->h_argmax_pinned, (size_t)B_cap * sizeof(int32_t), cudaHostAllocDefault));
     eng->owned_host_ptrs.push_back(eng->h_argmax_pinned);
     if (!dev_alloc(eng, &eng->d_argmax_tmp, (uint64_t)B_cap * eng->argmax_blocks, true)) return false;
-    const uint64_t splitk_m = std::max<uint64_t>(8, q4gb10_align_up((uint64_t)B_cap, 8ull));
+    /* linear_forward() & launch_hc_down_act_inject_tc_batch() use d_splitk_part for any T <= MAX_BATCH_SESSIONS (32),
+     * including short prefill chunks when max_batch < 32, so always size splitk_m >= MAX_BATCH_SESSIONS! */
+    const uint64_t splitk_m = std::max<uint64_t>(MAX_BATCH_SESSIONS, q4gb10_align_up((uint64_t)B_cap, 8ull));
     if (!dev_alloc(eng, &eng->d_splitk_part,  splitk_m * 16384ull, true)) return false;
     if (!dev_alloc(eng, &eng->d_splitk_flags, 128ull, true)) return false;
 
@@ -5107,8 +5116,12 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
             CUDA_CHECK(cudaHostAlloc(&eng->h_batch_df_vst_pinned, sizeof(DFlash2BatchVerifyState), cudaHostAllocDefault));
             eng->owned_host_ptrs.push_back(eng->h_batch_df_vst_pinned);
             if (!dev_alloc(eng, &eng->d_batch_df_ctrls, DFLASH2_MAX_BLOCK, true)) return false;
+            if (!dev_alloc(eng, &eng->d_serving_batch_df_in, 1ull, true)) return false;
+            CUDA_CHECK(cudaHostAlloc(&eng->h_serving_batch_df_in_pinned,
+                                     sizeof(Qwen4Engine::ServingBatchDfInput), cudaHostAllocDefault));
+            eng->owned_host_ptrs.push_back(eng->h_serving_batch_df_in_pinned);
             if (eng->opts.suffix_spec) {
-                eng->batch_suffix_indices.resize(eng->df_batch_cap);
+                eng->batch_suffix_indices.resize(eng->max_batch);
             }
             eng->batch_df_ready = true;
         }
@@ -5260,6 +5273,14 @@ void qwen4_engine_free(Qwen4Engine* eng) {
         for (uint32_t k = 0; k < DFLASH2_MAX_BLOCK; ++k) {
             if (eng->batch_df_verify_graph_exec[b][k]) cudaGraphExecDestroy(eng->batch_df_verify_graph_exec[b][k]);
             if (eng->batch_df_verify_graph[b][k]) cudaGraphDestroy(eng->batch_df_verify_graph[b][k]);
+            for (uint32_t m = 0; m < 2u; ++m) {
+                if (eng->serving_batch_df_verify_graph_exec[m][b][k]) {
+                    cudaGraphExecDestroy(eng->serving_batch_df_verify_graph_exec[m][b][k]);
+                }
+                if (eng->serving_batch_df_verify_graph[m][b][k]) {
+                    cudaGraphDestroy(eng->serving_batch_df_verify_graph[m][b][k]);
+                }
+            }
         }
     }
     if (eng->df_switch_graph_exec) cudaGraphExecDestroy(eng->df_switch_graph_exec);
@@ -9077,6 +9098,12 @@ uint32_t qwen4_engine_max_batch(const Qwen4Engine* eng)         { return eng ? e
 uint32_t qwen4_engine_max_ctx(const Qwen4Engine* eng)           { return eng ? eng->opts.max_ctx : 0u; }
 bool     qwen4_engine_has_dflash2(const Qwen4Engine* eng)       { return eng && eng->dflash2 != nullptr && eng->df_verify_ready; }
 bool     qwen4_engine_has_dflash2_nvfp4(const Qwen4Engine* eng) { return qwen4_engine_has_dflash2(eng) && eng->opts.dflash2_nvfp4; }
+bool     qwen4_engine_has_batch_dflash2(const Qwen4Engine* eng) {
+    return eng && eng->batch_df_ready && eng->df_batch_cap >= 2u &&
+           (eng->dflash2 != nullptr || eng->opts.suffix_spec);
+}
+uint32_t qwen4_engine_batch_dflash2_cap(const Qwen4Engine* eng) { return qwen4_engine_has_batch_dflash2(eng) ? eng->df_batch_cap : 0u; }
+bool     qwen4_engine_is_gdn_state_bf16(const Qwen4Engine* eng) { return eng ? eng->opts.gdn_state_bf16 : false; }
 bool     qwen4_engine_has_suffix_spec(const Qwen4Engine* eng)   { return eng && eng->opts.suffix_spec && eng->df_verify_ready; }
 bool     qwen4_engine_has_mtp(const Qwen4Engine* eng)           { return eng && eng->mtp.present && eng->opts.mtp_depth > 0u && eng->d_mtp_k_cache != nullptr; }
 bool     qwen4_engine_has_batch_mtp(const Qwen4Engine* eng)     { return eng && eng->batch_mtp_ready && eng->opts.mtp_depth > 0u && eng->mtp_batch_cap >= 2u; }
@@ -9094,12 +9121,27 @@ bool     qwen4_engine_has_speculation(const Qwen4Engine* eng) {
 }
 
 void qwen4_engine_suffix_reset(Qwen4Engine* eng) {
-    if (eng) eng->suffix_index.reset();
+    if (!eng) return;
+    eng->suffix_index.reset();
+    if (!eng->batch_suffix_indices.empty()) eng->batch_suffix_indices[0].reset();
 }
 
 void qwen4_engine_suffix_observe(Qwen4Engine* eng, int start_pos, const int32_t* tokens, uint32_t n) {
     if (!eng || !tokens || n == 0u) return;
     eng->suffix_index.append(start_pos, tokens, n);
+    if (!eng->batch_suffix_indices.empty()) eng->batch_suffix_indices[0].append(start_pos, tokens, n);
+}
+
+void qwen4_engine_suffix_reset_slot(Qwen4Engine* eng, uint32_t sess) {
+    if (!eng) return;
+    if (sess == 0u) eng->suffix_index.reset();
+    if (sess < eng->batch_suffix_indices.size()) eng->batch_suffix_indices[sess].reset();
+}
+
+void qwen4_engine_suffix_observe_slot(Qwen4Engine* eng, uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n) {
+    if (!eng || !tokens || n == 0u) return;
+    if (sess == 0u) eng->suffix_index.append(start_pos, tokens, n);
+    if (sess < eng->batch_suffix_indices.size()) eng->batch_suffix_indices[sess].append(start_pos, tokens, n);
 }
 
 void qwen4_engine_sync_stream(Qwen4Engine* eng) {
@@ -11097,6 +11139,1033 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
     return true;
 }
 
+/* ============================================================================
+ * Serving Dynamic-Slot Lossless Batched DFlash2 + Per-Slot SuffixIndex
+ * (B in [2..4], Arbitrary slot_ids, Paged KV, BF16/FP32 GDN, CUDA Graph)
+ * ============================================================================ */
+
+static __global__ void serving_batch_df_prep_verify_ctrls_kernel(
+    BatchDecodeControl* __restrict__ d_bctrls,
+    const DFlash2BatchVerifyState* __restrict__ d_bvst,
+    const Qwen4Engine::ServingBatchDfInput* __restrict__ in,
+    uint32_t B, uint32_t kd)
+{
+    const uint32_t tid = threadIdx.x;
+    const uint32_t W = kd + 1u;
+    if (tid >= B * W) return;
+    const uint32_t d = tid / B;
+    const uint32_t s = tid % B;
+    const uint32_t slot = in->slot_ids[s];
+    d_bctrls[d].token_ids[s] = d_bvst->vtoks[d * B + s];
+    d_bctrls[d].pos[s]       = d_bvst->pos0[s] + d;
+    d_bctrls[d].slot_ids[s]  = slot;
+}
+
+template <bool IS_FP8>
+static __global__ void __launch_bounds__(256) serving_batch_df_ple_hash_gather_verify_kernel(
+    float* __restrict__ ple_emb,
+    const int32_t* __restrict__ ple_prev_all,
+    const void* __restrict__ ple_table,
+    const __half* __restrict__ ple_scales,
+    const int32_t* __restrict__ vtoks,
+    const Qwen4Engine::ServingBatchDfInput* __restrict__ in,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ head_offsets,
+    const int64_t* __restrict__ head_vocabs,
+    uint32_t B, uint32_t W, uint32_t ple_prev_stride,
+    uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t row_dim, int32_t ple_eos_id)
+{
+    const uint32_t s = blockIdx.x;
+    if (s >= B) return;
+    const uint32_t n_heads = (ngram_size - 1u) * heads_per_ngram;
+    __shared__ int32_t  s_prev[8];
+    __shared__ int32_t  s_ctx[8];
+    __shared__ uint64_t s_rids[DFLASH2_MAX_BLOCK][32];
+
+    if (threadIdx.x == 0u) {
+        const uint32_t slot = in->slot_ids[s];
+        const int32_t* ple_prev = ple_prev_all + (uint64_t)slot * ple_prev_stride;
+        for (uint32_t k = 0; k < ngram_size; ++k) s_prev[k] = ple_prev[k];
+
+        for (uint32_t d = 0u; d < W; ++d) {
+            const int32_t tok = vtoks[d * B + s];
+            bool cut = false;
+            s_ctx[0] = tok;
+            for (uint32_t k = 1u; k < ngram_size; ++k) {
+                const int32_t t = cut ? ple_eos_id : s_prev[k - 1u];
+                cut = cut || (t == ple_eos_id);
+                s_ctx[k] = cut ? ple_eos_id : t;
+            }
+            for (uint32_t n = 2u; n <= ngram_size; ++n) {
+                uint64_t mixed = (uint64_t)(int64_t)s_ctx[0] * (uint64_t)multipliers[0];
+                for (uint32_t j = 1u; j < n; ++j) {
+                    mixed ^= (uint64_t)(int64_t)s_ctx[j] * (uint64_t)multipliers[j];
+                }
+                for (uint32_t g = 0u; g < heads_per_ngram; ++g) {
+                    const uint32_t h = (n - 2u) * heads_per_ngram + g;
+                    s_rids[d][h] = (mixed % (uint64_t)head_vocabs[h]) + (uint64_t)head_offsets[h];
+                }
+            }
+            for (int k = (int)ngram_size - 1; k > 0; --k) s_prev[k] = s_prev[k - 1];
+            s_prev[0] = tok;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t E = n_heads * row_dim;
+    for (uint32_t i = threadIdx.x; i < E; i += blockDim.x) {
+        const uint32_t h = i / row_dim;
+        const uint32_t c = i % row_dim;
+        for (uint32_t d = 0u; d < W; ++d) {
+            const uint64_t rid = s_rids[d][h];
+            const uint64_t dst = (uint64_t)(d * B + s) * E + i;
+            if constexpr (IS_FP8) {
+                const float sc = __half2float(ple_scales[rid]);
+                ple_emb[dst] = srv_e4m3_to_f32(((const uint8_t*)ple_table)[rid * row_dim + c]) * sc;
+            } else {
+                ple_emb[dst] = __bfloat162float(((const __nv_bfloat16*)ple_table)[rid * row_dim + c]);
+            }
+        }
+    }
+}
+
+static __global__ void __launch_bounds__(256) serving_batch_df_ple_conv_verify_kernel(
+    float* __restrict__ R,
+    const float* __restrict__ gated,
+    const float* __restrict__ normed,
+    const float* __restrict__ hist_all,
+    float* __restrict__ d_saved_normed,
+    const float* __restrict__ w,
+    const Qwen4Engine::ServingBatchDfInput* __restrict__ in,
+    uint32_t B, uint32_t W, uint32_t C, uint32_t K, uint32_t dilation, uint64_t hist_stride)
+{
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t s = blockIdx.y;
+    if (c >= C || s >= B) return;
+
+    const uint32_t slot = in->slot_ids[s];
+    const float* history = hist_all + (uint64_t)slot * hist_stride;
+    float* saved = d_saved_normed + (uint64_t)s * DFLASH2_MAX_BLOCK * C;
+
+    if (K == 4u && dilation == 3u) {
+        const float4 tw = *(const float4*)(w + (uint64_t)c * 4u);
+        for (uint32_t d = 0u; d < W; ++d) {
+            const uint64_t p = (uint64_t)(d * B + s) * C + c;
+            const float cur = normed[p];
+            saved[(uint64_t)d * C + c] = cur;
+            const float tap0 = history[(uint64_t)d * C + c];
+            const float tap1 = (d < 6u)
+                ? history[(uint64_t)(d + 3u) * C + c]
+                : normed[(uint64_t)((d - 6u) * B + s) * C + c];
+            const float tap2 = (d < 3u)
+                ? history[(uint64_t)(d + 6u) * C + c]
+                : normed[(uint64_t)((d - 3u) * B + s) * C + c];
+            const float v = fmaf(tw.w, cur, fmaf(tw.z, tap2, fmaf(tw.y, tap1, tw.x * tap0)));
+            R[p] += gated[p] + srv_silu(v);
+        }
+        return;
+    }
+
+    const uint32_t H = (K - 1u) * dilation;
+    for (uint32_t d = 0u; d < W; ++d) {
+        const uint64_t p = (uint64_t)(d * B + s) * C + c;
+        const float cur = normed[p];
+        saved[(uint64_t)d * C + c] = cur;
+        float v = w[(uint64_t)c * K + (K - 1u)] * cur;
+        for (uint32_t i = 0u; i + 1u < K; ++i) {
+            const uint32_t back = (K - 1u - i) * dilation;
+            const float tap = (d >= back)
+                ? normed[(uint64_t)((d - back) * B + s) * C + c]
+                : history[(uint64_t)(H + d - back) * C + c];
+            v += w[(uint64_t)c * K + i] * tap;
+        }
+        R[p] += gated[p] + srv_silu(v);
+    }
+}
+
+static __global__ void __launch_bounds__(256) serving_batch_df_gdn_conv_silu_verify_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ hist_all,
+    float* __restrict__ d_saved_raw_layer,
+    const float* __restrict__ w,
+    const Qwen4Engine::ServingBatchDfInput* __restrict__ in,
+    uint32_t B, uint32_t W, uint32_t C, uint32_t K, uint64_t hist_stride)
+{
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t s = blockIdx.y;
+    if (c >= C || s >= B) return;
+
+    const uint32_t slot = in->slot_ids[s];
+    const float* history = hist_all + (uint64_t)slot * hist_stride;
+    float* saved = d_saved_raw_layer + (uint64_t)s * DFLASH2_MAX_BLOCK * C;
+
+    if (K == 4u) {
+        const float4 tw = *(const float4*)(w + (uint64_t)c * 4u);
+        float h0 = history[0ull * C + c];
+        float h1 = history[1ull * C + c];
+        float h2 = history[2ull * C + c];
+        for (uint32_t d = 0u; d < W; ++d) {
+            const uint64_t p = (uint64_t)(d * B + s) * C + c;
+            const float raw = x[p];
+            saved[(uint64_t)d * C + c] = raw;
+            const float v = fmaf(tw.w, raw, fmaf(tw.z, h2, fmaf(tw.y, h1, tw.x * h0)));
+            h0 = h1; h1 = h2; h2 = raw;
+            x[p] = srv_silu(v);
+        }
+        return;
+    }
+
+    const uint32_t H = K - 1u;
+    for (uint32_t d = 0u; d < W; ++d) {
+        const uint64_t p = (uint64_t)(d * B + s) * C + c;
+        const float raw = x[p];
+        saved[(uint64_t)d * C + c] = raw;
+        float v = w[(uint64_t)c * K + (K - 1u)] * raw;
+        for (uint32_t i = 0u; i < H; ++i) {
+            const uint32_t back = H - i;
+            const float tap = (d >= back)
+                ? saved[(uint64_t)(d - back) * C + c]
+                : history[(uint64_t)(H + d - back) * C + c];
+            v += w[(uint64_t)c * K + i] * tap;
+        }
+        x[p] = srv_silu(v);
+    }
+}
+
+template <uint32_t D, bool STATE_BF16 = false>
+static __global__ void __launch_bounds__(128) serving_batch_df_gdn_scan_verify_kernel(
+    float* __restrict__ out,
+    const void* __restrict__ state_all,
+    const float* __restrict__ qkv,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ wr_delta,
+    float* __restrict__ wr_k,
+    float* __restrict__ wr_decay,
+    const Qwen4Engine::ServingBatchDfInput* __restrict__ in,
+    uint32_t B, uint32_t W, uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t lin_state_stride)
+{
+    const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const uint32_t h  = blockIdx.y;
+    const uint32_t s  = blockIdx.z;
+    if (dv >= D || h >= Hv || s >= B) return;
+
+    constexpr uint32_t npt = D >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t k0   = lane * npt;
+    const uint32_t v_per_k = Hv / Hk;
+    const uint32_t kh = vhead_tiled ? (h % Hk) : (h / v_per_k);
+    const uint32_t C  = (2u * Hk + Hv) * D;
+    const uint32_t slot = in->slot_ids[s];
+    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+
+    float st[npt];
+    if constexpr (STATE_BF16) {
+        const __nv_bfloat16* state = (const __nv_bfloat16*)state_all + (uint64_t)slot * lin_state_stride;
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(state[idx + i]);
+    } else if constexpr (npt == 4u) {
+        const float* state = (const float*)state_all + (uint64_t)slot * lin_state_stride;
+        const float4 sv = *(const float4*)(state + idx);
+        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
+    } else {
+        const float* state = (const float*)state_all + (uint64_t)slot * lin_state_stride;
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
+    }
+
+    const bool write_k = (dv == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
+
+    for (uint32_t d = 0u; d < W; ++d) {
+        const uint32_t row = d * B + s;
+        const float* q = qkv + (uint64_t)row * C + kh * D + k0;
+        const float* k = q + Hk * D;
+        const float decay = a[(uint64_t)row * Hv + h];
+        const float beta  = b[(uint64_t)row * Hv + h];
+        float qv[npt], kv[npt];
+        if constexpr (npt == 4u) {
+            const float4 q4 = *(const float4*)q;
+            const float4 k4 = *(const float4*)k;
+            qv[0] = q4.x; qv[1] = q4.y; qv[2] = q4.z; qv[3] = q4.w;
+            kv[0] = k4.x; kv[1] = k4.y; kv[2] = k4.z; kv[3] = k4.w;
+            if (write_k) {
+                *(float4*)(wr_k + (((uint64_t)s * DFLASH2_MAX_BLOCK + d) * Hk + kh) * D + k0) = k4;
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) {
+                qv[i] = q[i];
+                kv[i] = k[i];
+                if (write_k) wr_k[(((uint64_t)s * DFLASH2_MAX_BLOCK + d) * Hk + kh) * D + k0 + i] = kv[i];
+            }
+        }
+        if (dv == 0u && lane == 0u) {
+            wr_decay[((uint64_t)s * DFLASH2_MAX_BLOCK + d) * Hv + h] = decay;
+        }
+
+        const float v = qkv[(uint64_t)row * C + 2u * Hk * D + h * D + dv];
+        float u = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) {
+            st[i] = __fmul_rn(st[i], decay);
+            u = fmaf(st[i], kv[i], u);
+        }
+        const float delta = (v - srv_warp_sum(u)) * beta;
+        float o = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) {
+            st[i] = fmaf(kv[i], delta, st[i]);
+            o = fmaf(st[i], qv[i], o);
+        }
+        o = srv_warp_sum(o);
+        if (lane == 0u) {
+            out[((uint64_t)row * Hv + h) * D + dv] = o;
+            wr_delta[(((uint64_t)s * DFLASH2_MAX_BLOCK + d) * Hv + h) * D + dv] = delta;
+        }
+    }
+}
+
+template <uint32_t D, bool STATE_BF16 = false>
+static __global__ void __launch_bounds__(128) serving_batch_df_gdn_commit_recovery_kernel(
+    void* const* __restrict__ state_ptrs,
+    const uint8_t* __restrict__ vhead_tiled_arr,
+    const float* __restrict__ rec_delta,
+    const float* __restrict__ rec_k,
+    const float* __restrict__ rec_decay,
+    const uint32_t* __restrict__ d_n_acc,
+    const Qwen4Engine::ServingBatchDfInput* __restrict__ in,
+    uint32_t B, uint32_t B_stride, uint32_t Hk, uint32_t Hv, uint64_t lin_state_stride)
+{
+    const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const uint32_t g  = blockIdx.y / Hv;
+    const uint32_t h  = blockIdx.y % Hv;
+    const uint32_t s  = blockIdx.z;
+    if (dv >= D || s >= B) return;
+
+    constexpr uint32_t npt = D >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t k0   = lane * npt;
+    const uint32_t v_per_k = Hv / Hk;
+    const uint32_t kh = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
+    const uint32_t n_commit = d_n_acc[s] + 1u;
+    const uint32_t slot = in->slot_ids[s];
+    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+
+    float st[npt];
+    if constexpr (STATE_BF16) {
+        const __nv_bfloat16* state = (const __nv_bfloat16*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(state[idx + i]);
+    } else if constexpr (npt == 4u) {
+        const float* state = (const float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
+        const float4 sv = *(const float4*)(state + idx);
+        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
+    } else {
+        const float* state = (const float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
+    }
+
+    const uint64_t gs = (uint64_t)g * B_stride + s;
+    const uint64_t dec_base = gs * (uint64_t)DFLASH2_MAX_BLOCK * Hv;
+    const uint64_t del_base = gs * (uint64_t)DFLASH2_MAX_BLOCK * Hv * D;
+    const uint64_t k_base   = gs * (uint64_t)DFLASH2_MAX_BLOCK * Hk * D;
+
+    for (uint32_t d = 0u; d < n_commit; ++d) {
+        const float decay = rec_decay[dec_base + (uint64_t)d * Hv + h];
+        const float delta = rec_delta[del_base + ((uint64_t)d * Hv + h) * D + dv];
+        const float* kp   = rec_k + k_base + ((uint64_t)d * Hk + kh) * D + k0;
+        if constexpr (npt == 4u) {
+            const float4 kv = *(const float4*)kp;
+            st[0] = fmaf(kv.x, delta, __fmul_rn(st[0], decay));
+            st[1] = fmaf(kv.y, delta, __fmul_rn(st[1], decay));
+            st[2] = fmaf(kv.z, delta, __fmul_rn(st[2], decay));
+            st[3] = fmaf(kv.w, delta, __fmul_rn(st[3], decay));
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) {
+                st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
+            }
+        }
+    }
+
+    if constexpr (STATE_BF16) {
+        __nv_bfloat16* state = (__nv_bfloat16*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) state[idx + i] = __float2bfloat16_rn(st[i]);
+    } else if constexpr (npt == 4u) {
+        float* state = (float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
+        *(float4*)(state + idx) = make_float4(st[0], st[1], st[2], st[3]);
+    } else {
+        float* state = (float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) state[idx + i] = st[i];
+    }
+}
+
+static __global__ void __launch_bounds__(256) serving_batch_df_commit_conv_ple_kernel(
+    float* const* __restrict__ gdn_hist_ptrs,
+    const float* __restrict__ gdn_saved_raw,
+    uint32_t num_gdn_layers, uint32_t conv_dim, uint32_t lin_conv_k, uint64_t lin_hist_stride,
+    float* __restrict__ ple_hist_all,
+    const float* __restrict__ ple_saved_normed, uint32_t hc_dim, uint32_t ple_hist_frames, uint64_t ple_hist_stride,
+    int32_t* __restrict__ ple_prev_all,
+    const int32_t* __restrict__ d_vtoks, uint32_t ple_ngram_size, uint64_t ple_prev_stride,
+    const uint32_t* __restrict__ d_n_acc,
+    const Qwen4Engine::ServingBatchDfInput* __restrict__ in,
+    uint32_t B, uint32_t B_stride)
+{
+    const uint32_t s = blockIdx.y;
+    if (s >= B) return;
+    const uint32_t slot     = in->slot_ids[s];
+    const uint32_t n_commit = d_n_acc[s] + 1u; /* >= 1 -> forward shift j + n_commit > j is strictly in-place safe! */
+    const uint64_t tid      = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t stride   = (uint64_t)gridDim.x * blockDim.x;
+
+    const uint32_t H_lin = (lin_conv_k > 1u) ? (lin_conv_k - 1u) : 0u;
+    if (H_lin > 0u && num_gdn_layers > 0u) {
+        const uint64_t total_gdn_ch = (uint64_t)num_gdn_layers * conv_dim;
+        for (uint64_t idx = tid; idx < total_gdn_ch; idx += stride) {
+            const uint32_t g = (uint32_t)(idx / conv_dim);
+            const uint32_t c = (uint32_t)(idx % conv_dim);
+            float* hist = gdn_hist_ptrs[g] + (uint64_t)slot * lin_hist_stride;
+            const float* saved = gdn_saved_raw + ((uint64_t)g * B_stride + s) * DFLASH2_MAX_BLOCK * conv_dim;
+            for (uint32_t j = 0u; j < H_lin; ++j) {
+                const uint32_t src = j + n_commit;
+                hist[(uint64_t)j * conv_dim + c] = (src < H_lin)
+                    ? hist[(uint64_t)src * conv_dim + c]
+                    : saved[(uint64_t)(src - H_lin) * conv_dim + c];
+            }
+        }
+    }
+
+    if (ple_hist_all && ple_saved_normed && ple_hist_frames > 0u) {
+        float* ph = ple_hist_all + (uint64_t)slot * ple_hist_stride;
+        const float* ps = ple_saved_normed + (uint64_t)s * DFLASH2_MAX_BLOCK * hc_dim;
+        for (uint64_t c = tid; c < (uint64_t)hc_dim; c += stride) {
+            for (uint32_t j = 0u; j < ple_hist_frames; ++j) {
+                const uint32_t src = j + n_commit;
+                ph[(uint64_t)j * hc_dim + c] = (src < ple_hist_frames)
+                    ? ph[(uint64_t)src * hc_dim + c]
+                    : ps[(uint64_t)(src - ple_hist_frames) * hc_dim + c];
+            }
+        }
+    }
+
+    if (tid == 0ull && ple_prev_all && ple_ngram_size > 0u) {
+        int32_t* pp = ple_prev_all + (uint64_t)slot * ple_prev_stride;
+        for (uint32_t d = 0u; d < n_commit; ++d) {
+            const int32_t tok = d_vtoks[d * B + s];
+            for (int k = (int)ple_ngram_size - 1; k > 0; --k) pp[k] = pp[k - 1];
+            pp[0] = tok;
+        }
+    }
+}
+
+static __global__ void __launch_bounds__(256) serving_batch_df_store_slot_taps_kernel(
+    __nv_bfloat16* __restrict__ d_slot_taps_all,
+    const __nv_bfloat16* __restrict__ d_taps_step_major,
+    const DFlash2BatchVerifyState* __restrict__ d_bvst,
+    const Qwen4Engine::ServingBatchDfInput* __restrict__ in,
+    uint32_t B, uint32_t ring_slots, uint32_t tap_cols)
+{
+    const uint32_t s = blockIdx.z;
+    const uint32_t r = blockIdx.y;
+    if (s >= B) return;
+    const uint32_t n_commit = d_bvst->n_acc[s] + 1u;
+    if (r >= n_commit) return;
+    const uint32_t slot    = in->slot_ids[s];
+    const uint32_t dst_row = (d_bvst->pos0[s] + r) % ring_slots;
+    const uint32_t src_row = r * B + s;
+    __nv_bfloat16* dst = d_slot_taps_all + ((uint64_t)slot * ring_slots + dst_row) * tap_cols;
+    const __nv_bfloat16* src = d_taps_step_major + (uint64_t)src_row * tap_cols;
+    if ((tap_cols & 7u) == 0u) {
+        const uint32_t vc = blockIdx.x * blockDim.x + threadIdx.x;
+        if (vc < (tap_cols >> 3)) ((uint4*)dst)[vc] = ((const uint4*)src)[vc];
+    } else {
+        const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+        if (c < tap_cols) dst[c] = src[c];
+    }
+}
+
+static bool run_ple_block_serving_batch_df_verify(
+    Qwen4Engine* eng, float* R_buf, uint32_t B, uint32_t W, const int32_t* d_vtoks)
+{
+    const uint32_t E = eng->cfg.hidden_size;
+    const uint32_t hc = eng->cfg.hc_count;
+    const uint32_t hc_dim = eng->cfg.hc_dim();
+    const uint32_t T = B * W;
+
+    if (eng->ple.ple_is_fp8) {
+        serving_batch_df_ple_hash_gather_verify_kernel<true><<<B, 256, 0, eng->stream>>>(
+            eng->d_ple_emb, eng->d_ple_prev,
+            eng->ple.ngram_table, (const __half*)eng->ple.ngram_row_scales,
+            d_vtoks, eng->d_serving_batch_df_in,
+            eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
+            B, W, (uint32_t)eng->ple_prev_stride,
+            eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram,
+            eng->cfg.ple_row_dim, eng->cfg.ple_eos_id);
+    } else {
+        serving_batch_df_ple_hash_gather_verify_kernel<false><<<B, 256, 0, eng->stream>>>(
+            eng->d_ple_emb, eng->d_ple_prev,
+            eng->ple.ngram_table, nullptr,
+            d_vtoks, eng->d_serving_batch_df_in,
+            eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
+            B, W, (uint32_t)eng->ple_prev_stride,
+            eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram,
+            eng->cfg.ple_row_dim, eng->cfg.ple_eos_id);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    if (!linear_forward(eng, eng->d_ple_key, eng->ple.key_proj,   eng->d_ple_emb, T, hc_dim, E)) return false;
+    if (!linear_forward(eng, eng->d_ple_val, eng->ple.value_proj, eng->d_ple_emb, T, E,      E)) return false;
+
+    launch_ple_gate(
+        eng->d_ple_gated, eng->d_ple_normed, R_buf, eng->d_ple_key, eng->d_ple_val,
+        eng->ple.norm_key, eng->ple.norm_query, eng->ple.norm_conv,
+        E, hc, T, eng->cfg.rms_norm_eps, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    serving_batch_df_ple_conv_verify_kernel<<<dim3((hc_dim + 255u) / 256u, B, 1u), 256, 0, eng->stream>>>(
+        R_buf, eng->d_ple_gated, eng->d_ple_normed, eng->d_ple_hist, eng->d_batch_df_ple_saved_normed,
+        eng->ple.conv1d_weight, eng->d_serving_batch_df_in,
+        B, W, hc_dim, eng->cfg.ple_conv_k, eng->cfg.ple_ngram_size, eng->ple_hist_stride);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool run_gdn_block_serving_batch_df_verify(
+    Qwen4Engine* eng, uint32_t il, const Qwen4GDNWeights& gdn, uint32_t B, uint32_t W)
+{
+    const uint32_t E  = eng->cfg.hidden_size;
+    const uint32_t Hk = eng->cfg.lin_num_k_heads;
+    const uint32_t Hv = eng->cfg.lin_num_v_heads;
+    const uint32_t Dl = eng->cfg.lin_head_dim;
+    const uint32_t conv_dim = eng->cfg.lin_conv_dim();
+    const uint32_t v_dim    = eng->cfg.lin_v_dim();
+    const uint32_t T  = B * W;
+    const uint32_t g  = (uint32_t)eng->gdn_layer_idx[il];
+    const uint64_t MB_df = eng->df_batch_cap;
+
+    if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, T, conv_dim, E)) return false;
+    if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E)) return false;
+    if (T <= 32u &&
+        gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
+        !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
+        launch_gdn_ab_proj_bf16(
+            eng->d_ga, eng->d_gb, (const __nv_bfloat16*)gdn.in_proj_a.data,
+            (const __nv_bfloat16*)gdn.in_proj_b.data, eng->d_mixed, T, Hv, E, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        if (!linear_forward(eng, eng->d_ga, gdn.in_proj_a, eng->d_mixed, T, Hv, E)) return false;
+        if (!linear_forward(eng, eng->d_gb, gdn.in_proj_b, eng->d_mixed, T, Hv, E)) return false;
+    }
+
+    float* saved_raw = eng->d_batch_df_gdn_saved_raw + (uint64_t)g * MB_df * DFLASH2_MAX_BLOCK * conv_dim;
+    serving_batch_df_gdn_conv_silu_verify_kernel<<<dim3((conv_dim + 255u) / 256u, B, 1u), 256, 0, eng->stream>>>(
+        eng->d_qkv, eng->d_lin_hist[il], saved_raw, gdn.conv1d_weight,
+        eng->d_serving_batch_df_in, B, W, conv_dim, eng->cfg.lin_conv_k, eng->lin_hist_stride);
+    CUDA_CHECK(cudaGetLastError());
+
+    launch_gdn_prep(
+        eng->d_qkv, eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias, T, Hk, Hv, Dl,
+        nullptr, nullptr, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    float* rec_delta = eng->d_batch_df_gdn_rec_delta + (uint64_t)g * MB_df * DFLASH2_MAX_BLOCK * Hv * Dl;
+    float* rec_k     = eng->d_batch_df_gdn_rec_k     + (uint64_t)g * MB_df * DFLASH2_MAX_BLOCK * Hk * Dl;
+    float* rec_decay = eng->d_batch_df_gdn_rec_decay + (uint64_t)g * MB_df * DFLASH2_MAX_BLOCK * Hv;
+    const dim3 grid((Dl + 3u) / 4u, Hv, B);
+#define LAUNCH_SRV_DF_GDN_VERIFY(DIM) do { \
+    if (eng->opts.gdn_state_bf16) { \
+        serving_batch_df_gdn_scan_verify_kernel<DIM, true><<<grid, 128, 0, eng->stream>>>( \
+            eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb, \
+            rec_delta, rec_k, rec_decay, eng->d_serving_batch_df_in, \
+            B, W, Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride); \
+    } else { \
+        serving_batch_df_gdn_scan_verify_kernel<DIM, false><<<grid, 128, 0, eng->stream>>>( \
+            eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb, \
+            rec_delta, rec_k, rec_decay, eng->d_serving_batch_df_in, \
+            B, W, Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride); \
+    } } while (0)
+    if (Dl == 128u) {
+        LAUNCH_SRV_DF_GDN_VERIFY(128u);
+    } else if (Dl == 64u) {
+        LAUNCH_SRV_DF_GDN_VERIFY(64u);
+    } else if (Dl == 32u) {
+        LAUNCH_SRV_DF_GDN_VERIFY(32u);
+    } else {
+        return false;
+    }
+#undef LAUNCH_SRV_DF_GDN_VERIFY
+    CUDA_CHECK(cudaGetLastError());
+
+    launch_gdn_out_norm_gate(
+        eng->d_lin_o, eng->d_z, gdn.norm, Hv, Dl, T, eng->cfg.rms_norm_eps, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    return linear_forward(eng, eng->d_blk, gdn.out_proj, eng->d_lin_o, T, E, v_dim);
+}
+
+static bool run_qsa_block_serving_batch_df_verify(
+    Qwen4Engine* eng, uint32_t il, const Qwen4QSAWeights& qsa,
+    uint32_t B, uint32_t W, const BatchDecodeControl* d_bctrls)
+{
+    const uint32_t E   = eng->cfg.hidden_size;
+    const uint32_t H   = eng->cfg.num_attn_heads;
+    const uint32_t Hkv = eng->cfg.num_kv_heads;
+    const uint32_t D   = eng->cfg.head_dim;
+    const uint32_t Hi  = eng->cfg.indexer_n_heads;
+    const uint32_t Di  = eng->cfg.indexer_head_dim;
+    const uint32_t ratio = eng->cfg.indexer_compress_ratio;
+    const uint32_t k_blocks = eng->cfg.k_blocks();
+    const RopeArgs rp  = make_rope_args(eng->cfg.n_rot, eng->cfg.rope_theta);
+    const bool kv_fp8  = eng->opts.kv_fp8;
+    const bool idx_fp8 = eng->opts.indexer_fp8;
+    const uint32_t T   = B * W;
+
+    if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, T, 2u * H * D,    E)) return false;
+    if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, T, Hkv * D,       E)) return false;
+    if (!linear_forward(eng, eng->d_vp,  qsa.v_proj,        eng->d_mixed, T, Hkv * D,       E)) return false;
+    if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, T, (Hi + 1u) * Di, E)) return false;
+
+    const int32_t* pts = eng->opts.paged_kv ? eng->d_page_tables : nullptr;
+    const uint32_t pt_stride = eng->opts.paged_kv ? eng->max_pages_per_seq : 0u;
+    const uint32_t max_score_ctas = (B >= 8u) ? 64u : 128u;
+    const uint32_t score_blocks = std::min(max_score_ctas, std::max(1u, (eng->n_block_cap + 3u) / 4u));
+    const uint32_t splits = (B <= 4u) ? ATTN_DECODE_SPLITS : 8u;
+    const float scale = rsqrtf((float)D);
+
+    for (uint32_t d = 0u; d < W; ++d) {
+        const BatchDecodeControl* ctrl_d = d_bctrls + d;
+        const uint64_t row_off = (uint64_t)d * B;
+        float* d_q_p    = eng->d_q      + row_off * H * D;
+        float* d_g_p    = eng->d_gate   + row_off * H * D;
+        float* d_iqn_p  = eng->d_iqn    + row_off * Hi * Di;
+        float* d_qg_p   = eng->d_qg     + row_off * 2u * H * D;
+        float* d_kp_p   = eng->d_kp     + row_off * Hkv * D;
+        float* d_vp_p   = eng->d_vp     + row_off * Hkv * D;
+        float* d_iqk_p  = eng->d_iqk    + row_off * (Hi + 1u) * Di;
+        float* d_ao_p   = eng->d_attn_o + row_off * H * D;
+
+        launch_qsa_attn_prep_batch_decode(
+            kv_fp8, d_q_p, d_g_p, eng->d_k_cache[il], eng->d_v_cache[il],
+            eng->d_k_scale[il], eng->d_v_scale[il], d_iqn_p, eng->d_ik_cache[il],
+            d_qg_p, d_kp_p, d_vp_p, d_iqk_p,
+            qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
+            H, Hkv, D, Hi, Di, B, ctrl_d, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask,
+            eng->kv_cache_stride_b, eng->kv_scale_stride, eng->ik_cache_stride, eng->stream, pts, pt_stride);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_qsa_block_key_batch_decode(
+            idx_fp8, eng->d_block_key[il], eng->d_block_key_scale[il], eng->d_ik_cache[il],
+            qsa.idx_k_norm, B, ctrl_d, ratio, Di, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask,
+            eng->bk_stride_b, eng->bk_scale_stride, eng->ik_cache_stride, eng->stream, pts, pt_stride);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_qsa_idx_score_batch_decode(
+            idx_fp8, eng->d_idx_scores, d_iqn_p, eng->d_block_key[il], eng->d_block_key_scale[il],
+            ctrl_d, score_blocks, B, eng->n_block_cap, Hi, Di, ratio, k_blocks,
+            eng->bk_stride_b, eng->bk_scale_stride, eng->stream, pts, pt_stride);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_qsa_idx_select_expand_batch_decode(
+            eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
+            eng->d_idx_scores, B, eng->n_block_cap, k_blocks, ratio, ctrl_d, eng->sel_stride, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        if (!launch_qsa_attention_batch_decode(
+                kv_fp8, d_ao_p, eng->d_attn_part, d_q_p, d_g_p,
+                eng->d_k_cache[il], eng->d_v_cache[il], eng->d_k_scale[il], eng->d_v_scale[il],
+                eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
+                H, Hkv, D, B, ctrl_d, eng->sel_stride, splits, scale,
+                eng->kv_cache_stride_b, eng->kv_scale_stride, eng->stream, pts, pt_stride)) {
+            return false;
+        }
+    }
+
+    return linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, T, E, H * D);
+}
+
+static bool enqueue_serving_batch_df_verify_cycle(
+    Qwen4Engine* eng, uint32_t B, uint32_t kd, bool record_df_taps)
+{
+    const uint32_t E  = eng->cfg.hidden_size;
+    const uint32_t hc = eng->cfg.hc_count;
+    const uint32_t W  = kd + 1u;
+    const uint32_t T  = B * W;
+
+    serving_batch_df_prep_verify_ctrls_kernel<<<1, 32, 0, eng->stream>>>(
+        eng->d_batch_df_ctrls, eng->d_batch_df_vst, eng->d_serving_batch_df_in, B, kd);
+    CUDA_CHECK(cudaGetLastError());
+
+    launch_embed_gather_hc(
+        eng->d_R, (const __nv_bfloat16*)eng->embed_tokens.data, eng->d_batch_df_vst->vtoks, nullptr,
+        T, E, hc, eng->cfg.vocab_size, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    for (uint32_t il = 0u; il < eng->cfg.num_layers; ++il) {
+        const Qwen4LayerWeights& lw = eng->layers[il];
+
+        if (lw.has_ple && eng->ple.ngram_table != nullptr) {
+            if (!run_ple_block_serving_batch_df_verify(eng, eng->d_R, B, W, eng->d_batch_df_vst->vtoks)) return false;
+        }
+
+        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T, true, false)) return false;
+
+        if (record_df_taps && eng->d_dflash2_taps && il > 0u && (il - 1u) < eng->dflash2_tap_slot.size()) {
+            const int32_t slot = eng->dflash2_tap_slot[il - 1u];
+            if (slot >= 0) {
+                launch_dflash2_hc_contract_to_tap(
+                    eng->d_mixed, eng->d_dflash2_taps, T, E, 1u,
+                    eng->dflash2_num_taps, (uint32_t)slot, eng->stream, false);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+
+        if (lw.is_full_attn) {
+            if (!run_qsa_block_serving_batch_df_verify(eng, il, lw.qsa, B, W, eng->d_batch_df_ctrls)) return false;
+        } else {
+            if (!run_gdn_block_serving_batch_df_verify(eng, il, lw.gdn, B, W)) return false;
+        }
+
+        launch_hc_combine_and_norm(
+            eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
+            E, hc, T, eng->cfg.rms_norm_eps, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true)) return false;
+        if (!run_moe_block(eng, eng->d_R, lw.moe, T)) return false;
+
+        if (record_df_taps && eng->d_dflash2_taps && (il + 1u) == eng->cfg.num_layers && il < eng->dflash2_tap_slot.size()) {
+            const int32_t slot = eng->dflash2_tap_slot[il];
+            if (slot >= 0) {
+                launch_dflash2_hc_contract_to_tap(
+                    eng->d_R, eng->d_dflash2_taps, T, E, hc,
+                    eng->dflash2_num_taps, (uint32_t)slot, eng->stream, false);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+    }
+
+    if (!run_hc_mix(eng, eng->final_hc, eng->d_R, T, false, false)) return false;
+    if (eng->pruned_ready && T <= eng->pruned_cap) {
+        if (!run_pruned_lm_head_argmax(eng, eng->d_mixed, eng->d_batch_df_vst->ver_argmax, T)) return false;
+    } else {
+        if (!linear_forward(eng, eng->d_logits, eng->lm_head, eng->d_mixed, T, eng->cfg.vocab_size, E)) return false;
+        if (!run_argmax(eng, T, eng->d_batch_df_vst->ver_argmax)) return false;
+    }
+
+    launch_batch_df_eval_accept(eng->d_batch_df_vst, B, kd, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (eng->num_gdn_layers > 0u && eng->d_batch_df_gdn_rec_delta != nullptr) {
+        const uint32_t Hk = eng->cfg.lin_num_k_heads;
+        const uint32_t Hv = eng->cfg.lin_num_v_heads;
+        const uint32_t Dl = eng->cfg.lin_head_dim;
+        const dim3 grid((Dl + 3u) / 4u, eng->num_gdn_layers * Hv, B);
+#define LAUNCH_SRV_DF_GDN_COMMIT(DIM) do { \
+        if (eng->opts.gdn_state_bf16) { \
+            serving_batch_df_gdn_commit_recovery_kernel<DIM, true><<<grid, 128, 0, eng->stream>>>( \
+                eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled, \
+                eng->d_batch_df_gdn_rec_delta, eng->d_batch_df_gdn_rec_k, eng->d_batch_df_gdn_rec_decay, \
+                eng->d_batch_df_vst->n_acc, eng->d_serving_batch_df_in, \
+                B, eng->df_batch_cap, Hk, Hv, eng->lin_state_stride); \
+        } else { \
+            serving_batch_df_gdn_commit_recovery_kernel<DIM, false><<<grid, 128, 0, eng->stream>>>( \
+                eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled, \
+                eng->d_batch_df_gdn_rec_delta, eng->d_batch_df_gdn_rec_k, eng->d_batch_df_gdn_rec_decay, \
+                eng->d_batch_df_vst->n_acc, eng->d_serving_batch_df_in, \
+                B, eng->df_batch_cap, Hk, Hv, eng->lin_state_stride); \
+        } } while (0)
+        if (Dl == 128u) {
+            LAUNCH_SRV_DF_GDN_COMMIT(128u);
+        } else if (Dl == 64u) {
+            LAUNCH_SRV_DF_GDN_COMMIT(64u);
+        } else if (Dl == 32u) {
+            LAUNCH_SRV_DF_GDN_COMMIT(32u);
+        } else {
+            return false;
+        }
+#undef LAUNCH_SRV_DF_GDN_COMMIT
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    const uint32_t ple_hist_frames = (eng->cfg.ple_layer_id >= 0) ? eng->cfg.ple_hist_frames() : 0u;
+    const uint32_t ple_ngram_size  = (eng->cfg.ple_layer_id >= 0) ? eng->cfg.ple_ngram_size : 0u;
+    serving_batch_df_commit_conv_ple_kernel<<<dim3(128u, B, 1u), 256, 0, eng->stream>>>(
+        eng->d_gdn_hist_ptrs, eng->d_batch_df_gdn_saved_raw,
+        eng->num_gdn_layers, eng->cfg.lin_conv_dim(), eng->cfg.lin_conv_k, eng->lin_hist_stride,
+        eng->d_ple_hist, eng->d_batch_df_ple_saved_normed, eng->cfg.hc_dim(), ple_hist_frames, eng->ple_hist_stride,
+        eng->d_ple_prev, eng->d_batch_df_vst->vtoks, ple_ngram_size, eng->ple_prev_stride,
+        eng->d_batch_df_vst->n_acc, eng->d_serving_batch_df_in, B, eng->df_batch_cap);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (record_df_taps && eng->dflash2 != nullptr) {
+        if (eng->d_df_slot_taps && eng->df_tap_ring_slots > 0u) {
+            const uint32_t wc = ((eng->df_tap_cols & 7u) == 0u) ? (eng->df_tap_cols >> 3) : eng->df_tap_cols;
+            serving_batch_df_store_slot_taps_kernel<<<dim3((wc + 255u) / 256u, DFLASH2_MAX_BLOCK, B), 256, 0, eng->stream>>>(
+                eng->d_df_slot_taps, eng->d_dflash2_taps, eng->d_batch_df_vst,
+                eng->d_serving_batch_df_in, B, eng->df_tap_ring_slots, eng->df_tap_cols);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        if (!dflash2_commit_taps_batch_from_vst(
+                eng->dflash2, eng->d_batch_df_vst, eng->d_dflash2_taps, B, kd, eng->stream)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ensure_serving_batch_df_verify_graph_captured(
+    Qwen4Engine* eng, uint32_t B, uint32_t kd, bool record_df_taps)
+{
+    const uint32_t mode = record_df_taps ? 1u : 0u;
+    if (!eng->opts.use_cuda_graph || !eng->batch_df_ready ||
+        B < 2u || B > eng->df_batch_cap || kd < 1u || kd >= DFLASH2_MAX_BLOCK ||
+        eng->serving_batch_df_verify_graph_captured[mode][B][kd]) {
+        return true;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+    CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
+    bool ok = enqueue_serving_batch_df_verify_cycle(eng, B, kd, record_df_taps);
+    cudaError_t end_err = cudaStreamEndCapture(eng->stream, &eng->serving_batch_df_verify_graph[mode][B][kd]);
+    if (!ok || end_err != cudaSuccess) {
+        fprintf(stderr, "qwen4_engine: Serving Batch DFlash2 Verify CUDA Graph capture (B=%u, kd=%u) failed (%s)\n",
+                B, kd, cudaGetErrorString(end_err));
+        return false;
+    }
+    CUDA_CHECK(cudaGraphInstantiate(
+        &eng->serving_batch_df_verify_graph_exec[mode][B][kd],
+        eng->serving_batch_df_verify_graph[mode][B][kd], 0));
+    eng->serving_batch_df_verify_graph_captured[mode][B][kd] = true;
+    return true;
+}
+
+bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
+                                       uint32_t B,
+                                       const uint32_t* slot_ids,
+                                       const int32_t* input_tokens,
+                                       const uint32_t* max_emit_per_slot,
+                                       bool allow_dflash2,
+                                       int32_t* out_tokens_8x,
+                                       uint32_t* out_count,
+                                       uint64_t* out_drafted,
+                                       uint64_t* out_accepted,
+                                       bool* out_ran_df_verify)
+{
+    if (out_ran_df_verify) *out_ran_df_verify = false;
+    if (!eng || !slot_ids || !input_tokens || !max_emit_per_slot || !out_tokens_8x || !out_count) return false;
+    if (!eng->batch_df_ready || B < 2u || B > eng->df_batch_cap) return false;
+    StreamSyncOnFail sync_guard{eng, false};
+
+    uint32_t max_rem  = 0u;
+    uint32_t min_room = eng->opts.max_ctx;
+    for (uint32_t i = 0u; i < B; ++i) {
+        const uint32_t s = slot_ids[i];
+        if (s >= eng->max_batch || eng->session_pos[s] >= eng->opts.max_ctx) return false;
+        if (max_emit_per_slot[i] > max_rem) max_rem = max_emit_per_slot[i];
+        const uint32_t rm = eng->opts.max_ctx - eng->session_pos[s];
+        if (rm < min_room) min_room = rm;
+    }
+
+    const bool use_df = allow_dflash2 && (eng->dflash2 != nullptr);
+    const bool use_sf = eng->opts.suffix_spec && (eng->batch_suffix_indices.size() >= eng->max_batch);
+    if (!use_df && !use_sf) return false;
+
+    const uint32_t df_cfg = use_df ? dflash2_config(eng->dflash2).num_draft() : DFLASH2_MAX_DRAFT;
+    const uint32_t df_max = (eng->opts.dflash2_max_draft > 0u && eng->opts.dflash2_max_draft < df_cfg)
+                            ? eng->opts.dflash2_max_draft : df_cfg;
+    const uint32_t kd_max = std::min({
+        df_max,
+        (max_rem > 0u) ? (max_rem - 1u) : 0u,
+        (min_room > 0u) ? (min_room - 1u) : 0u
+    });
+    if (kd_max == 0u) {
+        std::vector<Qwen4SamplingParams> greedy_sps(B);
+        std::vector<int32_t> nt(B, 0);
+        if (!qwen4_engine_decode_slots(eng, B, slot_ids, input_tokens, greedy_sps.data(), nt.data())) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < B; ++i) {
+            out_tokens_8x[i * DFLASH2_MAX_BLOCK] = nt[i];
+            out_count[i] = 1u;
+            if (use_sf) {
+                qwen4_engine_suffix_observe_slot(eng, slot_ids[i], (int)eng->session_pos[slot_ids[i]], &nt[i], 1u);
+            }
+        }
+        sync_guard.ok = true;
+        return true;
+    }
+
+    /* 1. Per-slot zero-VRAM SuffixIndex lookup */
+    const uint32_t sf_thresh = (eng->opts.suffix_min_match > 0u)
+                               ? eng->opts.suffix_min_match
+                               : (use_df ? 8u : 4u);
+    SuffixMatch sm[DFLASH2_MAX_BATCH];
+    bool has_suffix[DFLASH2_MAX_BATCH] = {};
+    bool all_active_suffix = use_sf;
+    uint32_t max_suf_cnt = 0u;
+    for (uint32_t i = 0u; i < B; ++i) {
+        if (use_sf) {
+            sm[i] = eng->batch_suffix_indices[slot_ids[i]].lookup((int)kd_max);
+            if (sm[i].count > 0 && sm[i].match_len >= (int)sf_thresh) {
+                has_suffix[i] = true;
+                if ((uint32_t)sm[i].count > max_suf_cnt) max_suf_cnt = (uint32_t)sm[i].count;
+            } else {
+                all_active_suffix = false;
+            }
+        } else {
+            all_active_suffix = false;
+        }
+    }
+
+    if (!all_active_suffix && !use_df) {
+        /* Standalone --suffix-spec without a full-batch match: fall back to 1-step greedy decode */
+        std::vector<Qwen4SamplingParams> greedy_sps(B);
+        std::vector<int32_t> nt(B, 0);
+        if (!qwen4_engine_decode_slots(eng, B, slot_ids, input_tokens, greedy_sps.data(), nt.data())) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < B; ++i) {
+            out_tokens_8x[i * DFLASH2_MAX_BLOCK] = nt[i];
+            out_count[i] = 1u;
+            qwen4_engine_suffix_observe_slot(eng, slot_ids[i], (int)eng->session_pos[slot_ids[i]], &nt[i], 1u);
+        }
+        sync_guard.ok = true;
+        return true;
+    }
+
+    /* 2. Dynamic DFlash2 lane binding (0 ns no-op in steady state, ~0.3ms on wave membership change) */
+    const uint32_t blk = use_df ? dflash2_config(eng->dflash2).block_size : DFLASH2_MAX_BLOCK;
+    DFlash2BatchParams h_bparams{};
+    bool ran_dflash2 = false;
+    if (use_df) {
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (!df_sync_lane_from_slot_taps(eng, i, slot_ids[i])) return false;
+        }
+        if (!all_active_suffix) {
+            int64_t pfx_lens[DFLASH2_MAX_BATCH] = {};
+            for (uint32_t i = 0u; i < B; ++i) pfx_lens[i] = (int64_t)eng->session_pos[slot_ids[i]];
+            if (!dflash2_propose_batch(eng->dflash2, B, input_tokens, pfx_lens, eng->stream)) return false;
+            if (!dflash2_read_batch_drafts_and_policy(eng->dflash2, B, &h_bparams, eng->stream)) return false;
+            ran_dflash2 = true;
+        }
+    }
+
+    /* 3. Confidence-adaptive unified verify width kd in [1, kd_max] */
+    uint32_t kd = kd_max;
+    if (all_active_suffix) {
+        kd = std::max(1u, std::min(kd_max, max_suf_cnt));
+    } else if (eng->opts.dflash2_adaptive && ran_dflash2) {
+        const float cost_b2[8] = {15.5f, 21.5f, 24.5f, 27.5f, 30.5f, 33.5f, 36.5f, 39.5f};
+        const float cost_b4[8] = {20.0f, 29.0f, 33.5f, 36.5f, 41.5f, 44.5f, 47.5f, 50.0f};
+        const float* cost_ms   = (B <= 2u) ? cost_b2 : cost_b4;
+        float best_rate = -1.0f;
+        uint32_t best_k = 1u;
+        for (uint32_t k = 1u; k <= kd_max && k <= 7u; ++k) {
+            float total_exp = 0.0f;
+            for (uint32_t i = 0u; i < B; ++i) {
+                float cum_p = 1.0f;
+                float exp_s = 1.0f;
+                for (uint32_t j = 0u; j < k; ++j) {
+                    const float pj = (has_suffix[i] && j < (uint32_t)sm[i].count)
+                                     ? 0.96f
+                                     : (0.95f * h_bparams.slot_prob[i * blk + j]);
+                    cum_p *= pj;
+                    exp_s += cum_p;
+                }
+                total_exp += exp_s;
+            }
+            const float rate = total_exp / cost_ms[k];
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_k = k;
+            }
+        }
+        kd = std::max(1u, std::min(kd_max, best_k));
+    }
+
+    /* 4. Populate step-major DFlash2BatchVerifyState + arbitrary slot_ids */
+    const uint32_t pos_lim = (eng->opts.max_ctx > kd) ? (eng->opts.max_ctx - kd - 1u) : 0u;
+    eng->h_batch_df_vst_pinned->B  = B;
+    eng->h_batch_df_vst_pinned->kd = kd;
+    for (uint32_t i = 0u; i < B; ++i) {
+        const uint32_t s = slot_ids[i];
+        eng->h_serving_batch_df_in_pinned->slot_ids[i] = s;
+        eng->h_batch_df_vst_pinned->pos0[i]  = std::min(eng->session_pos[s], pos_lim);
+        eng->h_batch_df_vst_pinned->n_acc[i] = 0u;
+        eng->h_batch_df_vst_pinned->vtoks[i] = input_tokens[i];
+        for (uint32_t d = 0u; d < kd; ++d) {
+            int32_t dt = input_tokens[i];
+            if (has_suffix[i] && d < (uint32_t)sm[i].count) {
+                dt = sm[i].tokens[d];
+            } else if (ran_dflash2) {
+                dt = h_bparams.draft_tokens[i * blk + d];
+            }
+            eng->h_batch_df_vst_pinned->vtoks[(d + 1u) * B + i] = dt;
+        }
+    }
+
+    const uint32_t mode = use_df ? 1u : 0u;
+    if (eng->opts.use_cuda_graph && !eng->serving_batch_df_verify_graph_captured[mode][B][kd]) {
+        if (!ensure_serving_batch_df_verify_graph_captured(eng, B, kd, use_df)) {
+            cudaStreamSynchronize(eng->stream);
+            return false;
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_serving_batch_df_in, eng->h_serving_batch_df_in_pinned,
+                               sizeof(Qwen4Engine::ServingBatchDfInput), cudaMemcpyHostToDevice, eng->stream));
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_batch_df_vst, eng->h_batch_df_vst_pinned,
+                               sizeof(DFlash2BatchVerifyState), cudaMemcpyHostToDevice, eng->stream));
+
+    if (eng->opts.use_cuda_graph && eng->serving_batch_df_verify_graph_captured[mode][B][kd]) {
+        CUDA_CHECK(cudaGraphLaunch(eng->serving_batch_df_verify_graph_exec[mode][B][kd], eng->stream));
+    } else {
+        if (!enqueue_serving_batch_df_verify_cycle(eng, B, kd, use_df)) {
+            cudaStreamSynchronize(eng->stream);
+            return false;
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(eng->h_batch_df_vst_pinned, eng->d_batch_df_vst,
+                               sizeof(DFlash2BatchVerifyState), cudaMemcpyDeviceToHost, eng->stream));
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+    uint64_t acc_sum = 0ull;
+    for (uint32_t i = 0u; i < B; ++i) {
+        const uint32_t s = slot_ids[i];
+        const uint32_t acc = eng->h_batch_df_vst_pinned->n_acc[i];
+        const uint32_t cnt = acc + 1u;
+        const uint32_t p0  = eng->session_pos[s];
+        acc_sum += acc;
+        out_count[i] = cnt;
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            const int32_t tok = eng->h_batch_df_vst_pinned->ver_argmax[j * B + i];
+            out_tokens_8x[i * DFLASH2_MAX_BLOCK + j] = tok;
+            if (use_sf) {
+                qwen4_engine_suffix_observe_slot(eng, s, (int)(p0 + 1u + j), &tok, 1u);
+            }
+        }
+        eng->session_pos[s] = std::min(eng->opts.max_ctx, p0 + cnt);
+        if (use_df) {
+            eng->df_slot_tap_pos[s] = eng->session_pos[s];
+            eng->df_lane_owner[i]   = (int32_t)s;
+            eng->df_lane_pos[i]     = eng->session_pos[s];
+        }
+    }
+    eng->pos = eng->session_pos[0];
+    eng->df_slot0_draft_precomputed = false;
+
+    if (out_drafted)       *out_drafted       += (uint64_t)B * kd;
+    if (out_accepted)      *out_accepted      += acc_sum;
+    if (out_ran_df_verify) *out_ran_df_verify  = true;
+
+    sync_guard.ok = true;
+    return true;
+}
+
 bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                                   int32_t cur_tok,
                                   uint32_t max_emit,
@@ -11187,7 +12256,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                     eng->pos = pos0 + n_acc + 1u;
                     eng->session_pos[0] = eng->pos;
                     if (use_sf) {
-                        eng->suffix_index.append((int)(pos0 + 1u), eng->h_df_vst_pinned->ver_argmax, n_acc + 1u);
+                        qwen4_engine_suffix_observe_slot(eng, 0u, (int)(pos0 + 1u), eng->h_df_vst_pinned->ver_argmax, n_acc + 1u);
                     }
                     if (do_overlap) {
                         eng->df_slot0_draft_precomputed = true;
@@ -11260,7 +12329,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
             eng->pos = pos0 + n_acc + 1u;
             eng->session_pos[0] = eng->pos;
             if (use_sf) {
-                eng->suffix_index.append((int)(pos0 + 1u), eng->h_df_vst_pinned->ver_argmax, n_acc + 1u);
+                qwen4_engine_suffix_observe_slot(eng, 0u, (int)(pos0 + 1u), eng->h_df_vst_pinned->ver_argmax, n_acc + 1u);
             }
             if (use_df) {
                 if (!df_record_slot_taps(eng, 0u, eng->d_dflash2_taps, n_acc + 1u, pos0)) {
@@ -11318,7 +12387,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
     const uint32_t s0 = 0u;
     Qwen4SamplingParams greedy_sp{};
     if (!qwen4_engine_decode_slots(eng, 1u, &s0, &cur_tok, &greedy_sp, &nt)) return false;
-    if (use_sf) eng->suffix_index.append_one((int)eng->pos, nt);
+    if (use_sf) qwen4_engine_suffix_observe_slot(eng, 0u, (int)eng->pos, &nt, 1u);
     emitted_out.push_back(nt);
     sync_guard.ok = true;
     return true;

@@ -1004,8 +1004,8 @@ struct SparklesScheduler::Impl {
                 sl.mtp_valid = qwen4_engine_has_mtp(eng) &&
                                (sl.slot_id == 0u || qwen4_engine_has_batch_mtp(eng));
                 sl.df_valid  = qwen4_engine_has_dflash2(eng);
-                if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
-                    qwen4_engine_suffix_reset(eng);
+                if (qwen4_engine_has_suffix_spec(eng)) {
+                    qwen4_engine_suffix_reset_slot(eng, sl.slot_id);
                 }
             }
         }
@@ -1190,10 +1190,10 @@ struct SparklesScheduler::Impl {
 
         if (!is_last) return;
 
-        /* Prefill finished! Observe prompt in SuffixIndex if slot 0 & suffix-spec active */
-        if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
-            qwen4_engine_suffix_reset(eng);
-            qwen4_engine_suffix_observe(eng, 0, sl.live_tokens.data(), (uint32_t)sl.live_tokens.size());
+        /* Prefill finished! Observe full prompt in per-slot SuffixIndex when suffix-spec active */
+        if (qwen4_engine_has_suffix_spec(eng)) {
+            qwen4_engine_suffix_reset_slot(eng, sl.slot_id);
+            qwen4_engine_suffix_observe_slot(eng, sl.slot_id, 0, sl.live_tokens.data(), (uint32_t)sl.live_tokens.size());
         }
 
         if (ar.spec.max_tokens == 0u) {
@@ -1226,8 +1226,8 @@ struct SparklesScheduler::Impl {
             finish_slot_request(sl, "length", true);
         } else {
             sl.state = SlotState::DECODING;
-            if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
-                qwen4_engine_suffix_observe(eng, (int)sl.pos, &first_tok, 1u);
+            if (qwen4_engine_has_suffix_spec(eng)) {
+                qwen4_engine_suffix_observe_slot(eng, sl.slot_id, (int)sl.pos, &first_tok, 1u);
             }
         }
     }
@@ -1556,6 +1556,149 @@ struct SparklesScheduler::Impl {
             }
         }
 
+        /* Fast Path A1.5: Lossless Batched DFlash2 (+ per-slot SuffixIndex) across arbitrary active
+         * slot_ids[0..B-1] (B in [2..4], Exp 7-A3). Runs ONLY when ALL B active slots are greedy
+         * (temperature <= 0 or top_k == 1); any stochastic request or B > 4 cleanly falls through
+         * to Fast Path A2 (Batched MTP-1) / Fast Path B (full LM head + GPU Radix Sampler)! */
+        if (qwen4_engine_has_batch_dflash2(eng) && B >= 2u && B <= qwen4_engine_batch_dflash2_cap(eng)) {
+            bool all_greedy_ok  = true;
+            bool all_df_ok      = qwen4_engine_has_dflash2(eng);
+            bool any_multi_emit = false;
+            for (uint32_t i = 0u; i < B; ++i) {
+                const Slot& sl = slots[active_slots[i]];
+                const ActiveRequest& ar = *sl.req;
+                const bool is_greedy = (ar.sampling.temperature <= 0.0f) || (ar.sampling.top_k == 1u);
+                if (!is_greedy || sl.pos + 2u > max_ctx || ar.generated_count >= ar.spec.max_tokens) {
+                    all_greedy_ok = false;
+                    break;
+                }
+                if (ar.spec.max_tokens - ar.generated_count >= 2u) {
+                    any_multi_emit = true;
+                }
+                if (all_df_ok && (!sl.df_valid || !qwen4_engine_df_slot_valid(eng, sl.slot_id))) {
+                    all_df_ok = false;
+                }
+            }
+            const bool use_batch_sf_only = !all_df_ok && qwen4_engine_has_suffix_spec(eng) &&
+                                           !qwen4_engine_has_batch_mtp(eng);
+            if (all_greedy_ok && any_multi_emit && (all_df_ok || use_batch_sf_only)) {
+                bool pages_ok = true;
+                for (uint32_t i = 0u; i < B; ++i) {
+                    const uint32_t lookahead = std::min(max_ctx, slots[active_slots[i]].pos + 8u);
+                    if (!reserve_slot_pages(slots[active_slots[i]], lookahead)) {
+                        pages_ok = false;
+                        break;
+                    }
+                }
+                if (pages_ok) {
+                    for (uint32_t i = 0u; i < B; ++i) {
+                        if (!upload_slot_pages(slots[active_slots[i]])) {
+                            qwen4_engine_sync_stream(eng);
+                            for (uint32_t j = 0u; j < B; ++j) {
+                                finish_slot_request(slots[active_slots[j]], "error", false);
+                            }
+                            return true;
+                        }
+                    }
+
+                    std::vector<uint32_t> slot_ids(B);
+                    std::vector<int32_t>  in_toks(B);
+                    std::vector<uint32_t> max_emits(B);
+                    std::vector<int32_t>  out_toks_8x((size_t)B * 8u, 0);
+                    std::vector<uint32_t> out_cnt(B, 0u);
+                    for (uint32_t i = 0u; i < B; ++i) {
+                        Slot& sl = slots[active_slots[i]];
+                        ActiveRequest& ar = *sl.req;
+                        slot_ids[i]  = sl.slot_id;
+                        in_toks[i]   = ar.cur_token;
+                        max_emits[i] = ar.spec.max_tokens - ar.generated_count;
+                    }
+
+                    uint64_t step_drafted = 0ull, step_accepted = 0ull;
+                    bool ran_df_verify = false;
+                    if (!qwen4_engine_decode_slots_dflash2(
+                            eng, B, slot_ids.data(), in_toks.data(), max_emits.data(), all_df_ok,
+                            out_toks_8x.data(), out_cnt.data(),
+                            &step_drafted, &step_accepted, &ran_df_verify)) {
+                        qwen4_engine_sync_stream(eng);
+                        for (uint32_t i = 0u; i < B; ++i) {
+                            finish_slot_request(slots[active_slots[i]], "error", false);
+                        }
+                        return true;
+                    }
+
+                    const double now = mono_sec();
+                    uint64_t total_emitted = 0ull;
+                    for (uint32_t i = 0u; i < B; ++i) total_emitted += out_cnt[i];
+                    {
+                        std::lock_guard<std::mutex> lk(stats_mu);
+                        stats.total_decode_tokens += total_emitted;
+                        if (ran_df_verify) {
+                            stats.spec_dflash2_steps    += 1u;
+                            stats.spec_drafted_tokens   += step_drafted;
+                            stats.spec_accepted_tokens  += step_accepted;
+                        }
+                    }
+
+                    for (uint32_t i = 0u; i < B; ++i) {
+                        Slot& sl = slots[active_slots[i]];
+                        ActiveRequest& ar = *sl.req;
+                        if (ran_df_verify) {
+                            sl.mtp_valid = false;
+                        } else {
+                            if (!qwen4_engine_has_batch_mtp(eng)) sl.mtp_valid = false;
+                            sl.df_valid = false;
+                        }
+                        const uint32_t cnt = out_cnt[i];
+                        if (cnt >= 1u) {
+                            sl.live_tokens.push_back(in_toks[i]);
+                            for (uint32_t k = 0u; k + 1u < cnt; ++k) {
+                                sl.live_tokens.push_back(out_toks_8x[(size_t)i * 8u + k]);
+                            }
+                        }
+                        sl.pos = qwen4_engine_session_pos(eng, sl.slot_id);
+                        sl.last_active_ts = now;
+
+                        bool finished_req = false;
+                        for (uint32_t k = 0u; k < cnt; ++k) {
+                            const int32_t tok = out_toks_8x[(size_t)i * 8u + k];
+                            ar.generated_count += 1u;
+                            ar.generated_tokens.push_back(tok);
+                            ar.cur_token = tok;
+                            const bool is_eos = !ar.spec.ignore_eos &&
+                                                qwen4_is_eos_token(tok, c.eos_token_id_0, c.eos_token_id_1);
+                            if (!is_eos) {
+                                TokenEvent ev{};
+                                ev.token_id           = tok;
+                                ev.is_token           = true;
+                                ev.prompt_tokens      = (uint32_t)ar.effective_tokens.size();
+                                ev.cached_tokens      = ar.cached_tokens;
+                                ev.completion_tokens  = ar.generated_count;
+                                ev.visible_prefix_hit = ar.visible_hit;
+                                push_event(ar.handle, std::move(ev));
+                            }
+                            if (is_eos) {
+                                const bool exact_eos_end = (k + 1u == cnt);
+                                finish_slot_request(sl, "stop", exact_eos_end);
+                                finished_req = true;
+                                break;
+                            }
+                            if (ar.generated_count >= ar.spec.max_tokens) {
+                                const bool exact_end = (k + 1u == cnt);
+                                finish_slot_request(sl, "length", exact_end);
+                                finished_req = true;
+                                break;
+                            }
+                        }
+                        if (!finished_req && sl.pos >= max_ctx) {
+                            finish_slot_request(sl, "length", true);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
         /* Fast Path A2: Lossless Batched MTP-1 across arbitrary active slot_ids[0..B-1] (B in [2..8]).
          * Enforces 100% lossless sampling parity: runs ONLY when ALL B active slots are greedy
          * (temperature <= 0 or top_k == 1) with warm synchronized MTP state; any stochastic request
@@ -1601,7 +1744,7 @@ struct SparklesScheduler::Impl {
                         Slot& sl = slots[active_slots[i]];
                         slot_ids[i] = sl.slot_id;
                         in_toks[i]  = sl.req->cur_token;
-                        if (sl.slot_id == 0u) sl.df_valid = false;
+                        sl.df_valid = false;
                     }
 
                     uint64_t step_drafted = 0ull, step_accepted = 0ull;
@@ -1649,8 +1792,8 @@ struct SparklesScheduler::Impl {
                             const bool is_eos = !ar.spec.ignore_eos &&
                                                 qwen4_is_eos_token(tok, c.eos_token_id_0, c.eos_token_id_1);
                             if (!is_eos) {
-                                if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
-                                    qwen4_engine_suffix_observe(eng, (int)(sl.pos - (cnt - 1u - k)), &tok, 1u);
+                                if (qwen4_engine_has_suffix_spec(eng)) {
+                                    qwen4_engine_suffix_observe_slot(eng, sl.slot_id, (int)(sl.pos - (cnt - 1u - k)), &tok, 1u);
                                 }
                                 TokenEvent ev{};
                                 ev.token_id           = tok;
@@ -1731,7 +1874,7 @@ struct SparklesScheduler::Impl {
             if (!qwen4_engine_has_batch_mtp(eng)) {
                 sl.mtp_valid = false;
             }
-            if (sl.slot_id == 0u) sl.df_valid = false;
+            sl.df_valid = false;
         }
 
         if (!qwen4_engine_decode_slots(eng, B_run, slot_ids.data(), in_toks.data(), sp_arr.data(), out_toks.data())) {
@@ -1766,8 +1909,8 @@ struct SparklesScheduler::Impl {
 
             const bool is_eos = !ar.spec.ignore_eos && qwen4_is_eos_token(nt, c.eos_token_id_0, c.eos_token_id_1);
             if (!is_eos) {
-                if (sl.slot_id == 0u && qwen4_engine_has_suffix_spec(eng)) {
-                    qwen4_engine_suffix_observe(eng, (int)sl.pos, &nt, 1u);
+                if (qwen4_engine_has_suffix_spec(eng)) {
+                    qwen4_engine_suffix_observe_slot(eng, sl.slot_id, (int)sl.pos, &nt, 1u);
                 }
                 TokenEvent ev{};
                 ev.token_id          = nt;

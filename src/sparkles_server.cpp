@@ -669,6 +669,9 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"prefix_coalesce_hits\":" << st.prefix_coalesce_hits << ","
         << "\"dflash2\":" << (qwen4_engine_has_dflash2(ctx.engine) ? "true" : "false") << ","
         << "\"dflash2_nvfp4\":" << (qwen4_engine_has_dflash2_nvfp4(ctx.engine) ? "true" : "false") << ","
+        << "\"batch_dflash2\":" << (qwen4_engine_has_batch_dflash2(ctx.engine) ? "true" : "false") << ","
+        << "\"batch_dflash2_cap\":" << qwen4_engine_batch_dflash2_cap(ctx.engine) << ","
+        << "\"gdn_state_bf16\":" << (qwen4_engine_is_gdn_state_bf16(ctx.engine) ? "true" : "false") << ","
         << "\"batch_mtp\":" << (qwen4_engine_has_batch_mtp(ctx.engine) ? "true" : "false") << ","
         << "\"batch_mtp_cap\":" << qwen4_engine_batch_mtp_cap(ctx.engine) << ","
         << "\"chat_template_mode\":" << json_escape(ctx.use_jinja ? "jinja" : "qwen4_native") << ","
@@ -2175,9 +2178,10 @@ static void print_usage(const char* prog) {
         "  --ple-fp8                    Quantize PLE table on-GPU to FP8 E4M3\n"
         "  --kv-fp8                     FP8 E4M3 QSA KV cache (recommended)\n"
         "  --indexer-fp8                FP8 E4M3 QSA indexer pool (recommended)\n"
+        "  --gdn-state-bf16             Store GDN recurrent state S in BF16 (saves ~1 GB @ c32, +13-21%% c16-c32)\n"
         "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
         "  --mtp <0..3>                 MTP draft depth (c1 single-user + lossless batched MTP-1 for c2..c8, default: 0)\n"
-        "  --dflash2 <dir>              DFlash2 drafter dir for c1 fast path (NVFP4 + SWITCH default on)\n"
+        "  --dflash2 <dir>              DFlash2 drafter dir for c1 + batched c2..c4 fast path (NVFP4 + SWITCH default on)\n"
         "  --dflash2-nvfp4              Quantize DFlash2 5-layer qkv/o/mlp to NVFP4 (default when --dflash2 set)\n"
         "  --dflash2-fp8                Use FP8 DFlash2 weights instead of NVFP4\n"
         "  --dflash2-bf16               Use BF16 DFlash2 weights instead of NVFP4\n"
@@ -2242,6 +2246,8 @@ int main(int argc, char** argv) {
             opts.indexer_fp8 = true;
         } else if (strcmp(a, "--no-indexer-fp8") == 0) {
             opts.indexer_fp8 = false;
+        } else if (strcmp(a, "--gdn-state-bf16") == 0) {
+            opts.gdn_state_bf16 = true;
         } else if (strcmp(a, "--tokenizer-dir") == 0) {
             tokenizer_dir = need(a);
         } else if (strcmp(a, "--chat-template") == 0) {
