@@ -212,6 +212,16 @@ bool launch_gemv_tuned(
     const float* x, float* d_splitk_part, uint32_t* d_splitk_flags,
     uint32_t T, uint32_t N, uint32_t K, uint32_t Kp, cudaStream_t stream);
 
+bool launch_qsa_fused_qkvi_t1(
+    float* d_qg, float* d_kp, float* d_vp, float* d_iqk,
+    const uint8_t* q_data, const uint8_t* q_bscales, const float* q_scales, uint32_t q_Kp,
+    const uint8_t* k_data, const float* k_scales,
+    const uint8_t* v_data, const float* v_scales,
+    const __nv_bfloat16* i_data,
+    const float* d_mixed,
+    uint32_t Nq, uint32_t Nk, uint32_t Nv, uint32_t Ni, uint32_t K,
+    cudaStream_t stream);
+
 bool launch_hc_down_act_inject_tc_batch(
     float* d_lo, float* d_inj,
     const uint8_t* down_data, const float* down_scales, const __nv_bfloat16* inj_w,

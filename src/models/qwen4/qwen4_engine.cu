@@ -1766,6 +1766,31 @@ static bool run_qsa_block(
     bool q_raw_bf16  = false;
     const float* q_w_scales = nullptr;
     const float* q_x_scales = mixed_fp8_ready ? eng->d_mixed_fp8_sc : eng->d_lt_x_scale;
+    const bool fused_qkvi_t1 =
+        (T == 1u && !cache_only && !use_mq4_qsa &&
+         !qsa.q_proj.diag_scale && !qsa.k_proj.diag_scale &&
+         !qsa.v_proj.diag_scale && !qsa.index_qk_proj.diag_scale &&
+         qsa.q_proj.dtype == Q4GB10_DTYPE_NVFP4 &&
+         qsa.k_proj.dtype == Q4GB10_DTYPE_FP8_ROW &&
+         qsa.v_proj.dtype == Q4GB10_DTYPE_FP8_ROW &&
+         qsa.index_qk_proj.dtype == Q4GB10_DTYPE_BF16 &&
+         E >= 512u && (E & 31u) == 0u &&
+         (((uintptr_t)eng->d_mixed & 15u) == 0u) &&
+         (((uintptr_t)qsa.k_proj.data & 15u) == 0u) &&
+         (((uintptr_t)qsa.v_proj.data & 15u) == 0u) &&
+         (((uintptr_t)qsa.index_qk_proj.data & 31u) == 0u));
+
+    if (fused_qkvi_t1) {
+        const uint32_t q_Kp = (qsa.q_proj.stored_dims[1] > 0) ? (uint32_t)qsa.q_proj.stored_dims[1] : E;
+        if (!launch_qsa_fused_qkvi_t1(
+                eng->d_qg, eng->d_kp, eng->d_vp, eng->d_iqk,
+                (const uint8_t*)qsa.q_proj.data, qsa.q_proj.block_scales, qsa.q_proj.scales, q_Kp,
+                (const uint8_t*)qsa.k_proj.data, qsa.k_proj.scales,
+                (const uint8_t*)qsa.v_proj.data, qsa.v_proj.scales,
+                (const __nv_bfloat16*)qsa.index_qk_proj.data,
+                eng->d_mixed,
+                2u * H * D, Hkv * D, Hkv * D, (Hi + 1u) * Di, E, eng->stream)) return false;
+    } else {
     if (!cache_only) {
         if (use_mq4_qsa) {
             const uint8_t* q_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
@@ -1802,6 +1827,7 @@ static bool run_qsa_block(
     x_fp8_ready = x_fp8_ready || (qsa_fp8_x && v_is_fp8 && ((Hkv * D) <= eng->max_linear_K));
     const bool idx_reuse_bf16 = (mixed_bf16_ready && !i_is_fp8 && qsa.index_qk_proj.dtype == Q4GB10_DTYPE_BF16 && !qsa.index_qk_proj.diag_scale);
     if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, T, (Hi + 1u) * Di, E, nullptr, (x_fp8_ready && i_is_fp8) || idx_reuse_bf16, xov, sov)) return false;
+    }
 
     const float scale = rsqrtf((float)D);
     if (q_raw_done) {
