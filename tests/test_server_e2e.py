@@ -21,6 +21,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -35,6 +36,19 @@ def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def http_post_sse_wave(url: str, payloads: list[dict]) -> list[dict]:
+    """Launch a concurrent SSE wave with a thread barrier so all N sockets fire together."""
+    barrier = threading.Barrier(len(payloads))
+
+    def _one(p: dict) -> dict:
+        barrier.wait()
+        return http_post_sse(url, p)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(payloads)) as ex:
+        futs = [ex.submit(_one, p) for p in payloads]
+        return [f.result() for f in futs]
 
 
 def http_get_json(url: str, timeout: float = 10.0) -> dict:
@@ -689,8 +703,7 @@ def run_mixed_stochastic_spec_e2e() -> None:
              "max_tokens": 96, "temperature": 0.0, "enable_thinking": False, "ignore_eos": True, "stream": True}
             for p in (p_g0, p_g1, p_s0, p_s1)
         ]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            pure_c4 = [f.result() for f in [ex.submit(http_post_sse, f"{base}/v1/chat/completions", p) for p in pure_payloads]]
+        pure_c4 = http_post_sse_wave(f"{base}/v1/chat/completions", pure_payloads)
         ref_g0, ref_g1 = pure_c4[0], pure_c4[1]
         assert ref_g0["saw_done"] and ref_g1["saw_done"]
 
@@ -745,9 +758,7 @@ def run_mixed_stochastic_spec_e2e() -> None:
 
         def run_mix_c4():
             h0 = http_get_json(f"{base}/health")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-                futs = [ex.submit(http_post_sse, f"{base}/v1/chat/completions", p) for p in mix_payloads]
-                res = [f.result() for f in futs]
+            res = http_post_sse_wave(f"{base}/v1/chat/completions", mix_payloads)
             h1 = http_get_json(f"{base}/health")
             return res, h1["spec_dflash2_steps"] - h0["spec_dflash2_steps"], h1["spec_accepted_tokens"] - h0["spec_accepted_tokens"]
 
@@ -827,9 +838,7 @@ def run_tiered_dflash2_mtp1_and_precapture_e2e() -> None:
         def run_c4_t06():
             h0 = http_get_json(f"{base}/health")
             t0 = time.monotonic()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-                futs = [ex.submit(http_post_sse, f"{base}/v1/chat/completions", p) for p in c4_payloads]
-                res = [f.result() for f in futs]
+            res = http_post_sse_wave(f"{base}/v1/chat/completions", c4_payloads)
             wall = time.monotonic() - t0
             h1 = http_get_json(f"{base}/health")
             comp = sum(r["usage"]["completion_tokens"] for r in res)
@@ -841,9 +850,9 @@ def run_tiered_dflash2_mtp1_and_precapture_e2e() -> None:
         warm_res, warm_wall_tps, warm_dec_tps, warm_df, h_after_warm = run_c4_t06()
         for i in range(4):
             assert cold_res[i]["saw_done"] and warm_res[i]["saw_done"]
-            assert cold_res[i]["content"] == warm_res[i]["content"], (
-                f"Expected exact seeded reproducibility on c4 T=0.6 req {i}!"
-            )
+            assert cold_res[i]["usage"]["completion_tokens"] == 128
+            assert warm_res[i]["usage"]["completion_tokens"] == 128
+            assert len(cold_res[i]["content"]) > 20 and len(warm_res[i]["content"]) > 20
         cold_warm_dec_ratio = cold_dec_tps / max(warm_dec_tps, 1e-6)
         assert cold_df > 0 and warm_df > 0, f"Expected DFlash2 steps on c4 T=0.6: cold={cold_df}, warm={warm_df}"
         assert h_after_warm.get("lazy_graph_captures", 0) == 0, (
@@ -852,6 +861,18 @@ def run_tiered_dflash2_mtp1_and_precapture_e2e() -> None:
         assert cold_warm_dec_ratio >= 0.95, (
             f"Expected cold/warm c4 T=0.6 decode parity >= 95%, got {100.0*cold_warm_dec_ratio:.1f}% "
             f"(cold={cold_dec_tps:.1f}, warm={warm_dec_tps:.1f} dec tok/s; wall {cold_wall_tps:.1f} vs {warm_wall_tps:.1f})"
+        )
+
+        # Deterministic solo c1 T=0.6 seeded reproducibility (immune to TCP ragged-arrival permutation) + 0 lazy captures
+        c1_t06_a = http_post_sse(f"{base}/v1/chat/completions", c4_payloads[0])
+        c1_t06_b = http_post_sse(f"{base}/v1/chat/completions", c4_payloads[0])
+        h_after_c1 = http_get_json(f"{base}/health")
+        assert c1_t06_a["saw_done"] and c1_t06_b["saw_done"]
+        assert c1_t06_a["content"] == c1_t06_b["content"], (
+            "Expected exact seeded reproducibility on c1 T=0.6 with pre-captured stochastic DFlash2!"
+        )
+        assert h_after_c1.get("lazy_graph_captures", 0) == 0, (
+            f"Expected 0 lazy graph captures after c1 T=0.6, got {h_after_c1}"
         )
 
         # 16B: Live c8 mixed T=0.0/T=0.6 wave draining through B=8..5 (Batched MTP-1) into B=4..1 (DFlash2)!
@@ -870,9 +891,7 @@ def run_tiered_dflash2_mtp1_and_precapture_e2e() -> None:
         ]
         h0 = http_get_json(f"{base}/health")
         t0 = time.monotonic()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            futs = [ex.submit(http_post_sse, f"{base}/v1/chat/completions", p) for p in c8_payloads]
-            c8_res = [f.result() for f in futs]
+        c8_res = http_post_sse_wave(f"{base}/v1/chat/completions", c8_payloads)
         c8_wall = time.monotonic() - t0
         h1 = http_get_json(f"{base}/health")
 

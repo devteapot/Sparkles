@@ -270,7 +270,8 @@ bool launch_batch_mtp_gdn_scan_verify(
     uint64_t lin_state_stride, cudaStream_t stream, bool state_bf16 = false);
 
 void launch_batch_mtp_eval_accept(
-    BatchMtpCycleState* st, uint32_t B, cudaStream_t stream);
+    BatchMtpCycleState* st, uint32_t B, cudaStream_t stream,
+    int32_t eos0 = -1, int32_t eos1 = -1);
 
 bool launch_batch_mtp_gdn_commit_recovery(
     void* const* d_state_ptrs, const uint8_t* d_vhead_tiled,
@@ -867,7 +868,8 @@ void launch_mtp_set_verify_ctrl(
     DecodeControl* ctrl, const MtpCycleState* st, cudaStream_t stream);
 
 void launch_mtp_eval_accept(
-    MtpCycleState* st, uint32_t* d_n_acc, uint32_t kd, cudaStream_t stream);
+    MtpCycleState* st, uint32_t* d_n_acc, uint32_t kd, cudaStream_t stream,
+    int32_t eos0 = -1, int32_t eos1 = -1);
 
 /* ============================================================================
  * 6. kernels_sampler.cu: Multi-CTA On-GPU Radix Top-K / Min-P / Top-P Sampler

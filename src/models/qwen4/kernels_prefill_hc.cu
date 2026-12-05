@@ -1665,10 +1665,14 @@ static __global__ void mtp_set_verify_ctrl_kernel(
 static __global__ void mtp_eval_accept_kernel(
     MtpCycleState* __restrict__ st,
     uint32_t* __restrict__ d_n_acc,
-    uint32_t kd)
+    uint32_t kd,
+    int32_t eos0,
+    int32_t eos1)
 {
     uint32_t na = 0u;
     while (na < kd && st->ver_argmax[na] == st->vtoks[na + 1u]) {
+        const int32_t t = st->ver_argmax[na];
+        if ((eos0 >= 0 && t == eos0) || (eos1 >= 0 && t == eos1)) break;
         ++na;
     }
     st->n_acc  = na;
@@ -2219,8 +2223,9 @@ void launch_mtp_set_verify_ctrl(DecodeControl* ctrl, const MtpCycleState* st, cu
     mtp_set_verify_ctrl_kernel<<<1, 1, 0, stream>>>(ctrl, st);
 }
 
-void launch_mtp_eval_accept(MtpCycleState* st, uint32_t* d_n_acc, uint32_t kd, cudaStream_t stream) {
-    mtp_eval_accept_kernel<<<1, 1, 0, stream>>>(st, d_n_acc, kd);
+void launch_mtp_eval_accept(
+    MtpCycleState* st, uint32_t* d_n_acc, uint32_t kd, cudaStream_t stream, int32_t eos0, int32_t eos1) {
+    mtp_eval_accept_kernel<<<1, 1, 0, stream>>>(st, d_n_acc, kd, eos0, eos1);
 }
 
 } /* namespace qwen4 */
