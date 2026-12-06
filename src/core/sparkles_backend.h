@@ -181,6 +181,27 @@ public:
     virtual bool suffix_batch_has_match(uint32_t B, const uint32_t* slot_ids) const {
         (void)B; (void)slot_ids; return false;
     }
+
+    /* ---- 7. Optional Runtime Activation Steering (.svec) ---- */
+    virtual const std::vector<SteeringVectorInfo>& steering_vectors() const {
+        static const std::vector<SteeringVectorInfo> empty;
+        return empty;
+    }
+    virtual int32_t find_steering_vector(const std::string& name) const {
+        for (const auto& v : steering_vectors()) {
+            if (v.name == name) return v.id;
+        }
+        return -1;
+    }
+    virtual void set_slot_steering(uint32_t sess,
+                                   int32_t vector_id,
+                                   float proj_scale,
+                                   float add_scale,
+                                   bool active,
+                                   bool prefill_active = false) {
+        (void)sess; (void)vector_id; (void)proj_scale; (void)add_scale;
+        (void)active; (void)prefill_active;
+    }
 };
 
 } /* namespace sparkles */

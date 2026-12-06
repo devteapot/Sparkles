@@ -1520,15 +1520,146 @@ def main() -> int:
     run_b16_paged_mtp_e2e()
     run_dflash2_tree_c1_sse_e2e()
     run_zero_flag_and_mixed_ctx_e2e()
+    run_svec_steering_e2e()
 
     # Verify zero lingering sparkles_server processes after full E2E suite
     pg = subprocess.run(["pgrep", "-x", "sparkles_server"], capture_output=True, text=True)
     assert pg.returncode != 0 or not pg.stdout.strip(), (
         f"Lingering sparkles_server processes detected:\n{pg.stdout}"
     )
-    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (21/21, 0 lingering servers) ===")
+    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (22/22, 0 lingering servers) ===")
     return 0
 
 
+def run_svec_steering_e2e() -> None:
+    """Test 22: Live sparkles_server with synthetic .svec preloaded:
+    - /health lists loaded steering_vectors
+    - unsteered request matches no-.svec baseline bit-exact
+    - steered extra_body.steering deterministically changes output tokens
+    - invalid vector / out-of-range scale returns HTTP 400
+    - lazy_graph_captures == 0 & 0 lingering servers."""
+    import random
+    import tempfile
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+    import pack_svec
+
+    print("\n=== [22] Live Sparkles-Native .svec Runtime Activation Steering E2E ===")
+    rng = random.Random(20261206)
+    tensor = [[[rng.gauss(0.0, 1.0) for _ in range(2048)]] for _ in range(40)]
+    mid_layers = list(range(12, 28))
+
+    prompt_msgs = [
+        {"role": "user", "content": "List three facts about Jupiter in one short sentence each."},
+    ]
+    base_payload = {
+        "model": "Qwen4-35B-A3B",
+        "messages": prompt_msgs,
+        "max_tokens": 40,
+        "temperature": 0.0,
+        "enable_thinking": False,
+        "stream": False,
+    }
+
+    with tempfile.TemporaryDirectory(prefix="sparkles_svec_e2e_") as td:
+        svec_path = os.path.join(td, "synth_e2e.svec")
+        pack_svec.pack_svec(
+            svec_path, tensor, None, mid_layers, [], 40, 2048, 1, "synth_e2e", orthonormalize=True
+        )
+        ver = pack_svec.verify_svec(svec_path)
+        assert ver["name"] == "synth_e2e" and len(ver["ffn_layers"]) == 16
+
+        # 22A: Capture unsteered baseline with NO --steering-vec
+        base_args = [
+            "--max-batch", "4",
+            "--max-ctx", "4096",
+            "--kv-pages", "256",
+            "--no-dflash2",
+        ]
+        proc_b, url_b, h_b = launch_and_wait_server(base_args, "svec_baseline")
+        try:
+            assert h_b.get("steering_vectors") == [], f"Expected empty steering_vectors, got {h_b.get('steering_vectors')}"
+            resp_base, _ = http_post_json(f"{url_b}/v1/chat/completions", base_payload)
+            base_text = resp_base["choices"][0]["message"]["content"]
+        finally:
+            proc_b.send_signal(signal.SIGTERM)
+            try:
+                proc_b.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                proc_b.kill()
+                proc_b.wait()
+
+        # 22B: Launch server WITH --steering-vec synth_e2e.svec
+        steer_args = base_args + ["--steering-vec", svec_path]
+        proc_s, url_s, h_s = launch_and_wait_server(steer_args, "svec_steered")
+        try:
+            assert h_s.get("steering_vectors") == ["synth_e2e"], f"Expected ['synth_e2e'], got {h_s.get('steering_vectors')}"
+
+            # (i) Unsteered request on steered server MUST match no-svec baseline bit-exact!
+            resp_un, _ = http_post_json(f"{url_s}/v1/chat/completions", base_payload)
+            un_text = resp_un["choices"][0]["message"]["content"]
+            assert un_text == base_text, f"Unsteered mismatch!\n  base={base_text!r}\n  got ={un_text!r}"
+
+            # (ii) Steered request (proj + additive) deterministically changes tokens!
+            steered_payload = dict(base_payload)
+            steered_payload["steering"] = {
+                "vector": "synth_e2e",
+                "proj_scale": 0.9,
+                "add_scale": 2.5,
+                "tool_safe": True,
+                "think_safe": False,
+                "decode_only": True,
+            }
+            resp_st1, _ = http_post_json(f"{url_s}/v1/chat/completions", steered_payload)
+            resp_st2, _ = http_post_json(f"{url_s}/v1/chat/completions", steered_payload)
+            st_text1 = resp_st1["choices"][0]["message"]["content"]
+            st_text2 = resp_st2["choices"][0]["message"]["content"]
+            assert st_text1 == st_text2, f"Steered output non-deterministic:\n  1={st_text1!r}\n  2={st_text2!r}"
+            assert st_text1 != base_text, f"Expected steered output to differ from baseline: {st_text1!r}"
+
+            # (iii) Invalid vector name & out-of-range scale return HTTP 400
+            for label, bad_steer in (
+                ("unknown_vector", {"vector": "no_such_vec", "proj_scale": 0.5}),
+                ("bad_proj_range", {"vector": "synth_e2e", "proj_scale": 99.0}),
+                ("bad_type", "not_an_object"),
+            ):
+                bad_p = dict(base_payload)
+                bad_p["steering"] = bad_steer
+                req = urllib.request.Request(
+                    f"{url_s}/v1/chat/completions",
+                    data=json.dumps(bad_p).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                code = 0
+                try:
+                    with urllib.request.urlopen(req, timeout=15.0) as r:
+                        code = r.status
+                except urllib.error.HTTPError as e:
+                    code = e.code
+                assert code == 400, f"Expected HTTP 400 for {label}, got {code}"
+
+            # (iv) Verify lazy_graph_captures == 0!
+            h_after = http_get_json(f"{url_s}/health")
+            assert h_after.get("lazy_graph_captures", -1) == 0, f"Expected lazy_graph_captures==0, got {h_after}"
+            print(
+                f"  [22] Live .svec E2E OK: /health={h_s['steering_vectors']}, "
+                f"unsteered=BIT-EXACT, steered deterministic & distinct, HTTP 400 checks OK, "
+                f"lazy_graph_captures={h_after['lazy_graph_captures']}"
+            )
+        finally:
+            proc_s.send_signal(signal.SIGTERM)
+            try:
+                proc_s.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                proc_s.kill()
+                proc_s.wait()
+
+
 if __name__ == "__main__":
+    if "--only-svec" in sys.argv:
+        run_svec_steering_e2e()
+        pg = subprocess.run(["pgrep", "-x", "sparkles_server"], capture_output=True, text=True)
+        assert pg.returncode != 0 or not pg.stdout.strip(), f"Lingering servers:\n{pg.stdout}"
+        print("=== LIVE .SVEC E2E TEST PASSED (0 lingering servers) ===")
+        sys.exit(0)
     sys.exit(main())

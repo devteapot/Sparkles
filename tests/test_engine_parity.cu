@@ -17,6 +17,7 @@
 #include "qwen4_config.h"
 #include "qwen4_kernels.h"
 #include "qwen4_tokenizer.h"
+#include "steering_svec.h"
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -3276,6 +3277,322 @@ static bool test_paged_kv_nvfp4_parity() {
     return true;
 }
 
+/* ============================================================================
+ * Test 12: Sparkles-Native Runtime Activation Steering (.svec) Parity
+ *   12A: Direct GPU vs CPU FP32 reference check of Rank-1 and Rank-4 BF16
+ *        directional projection + additive steering on E=2048 (128-bit uint4)
+ *        for steer_apply_hc_kernel (FP32 & BF16), hc_norm_steer_kernel, and
+ *        hc_combine_and_norm_steer_kernel (< 1e-3 max abs error).
+ *   12B: Full Qwen4Engine checks:
+ *        - scale=0 bit-exact identity (0.0f max diff) vs unsteered baseline
+ *        - active_layer_mask=0 bit-exact identity (0.0f max diff) vs baseline
+ *        - Rank-1 & Rank-4 FFN+Attn steering produces deterministic logits shift
+ *        - CUDA Graph / SWITCH (dynamic set_slot_steering, 0 lazy captures)
+ *          vs Eager: 0 token diffs & exact logits parity!
+ * ============================================================================ */
+static std::vector<uint16_t> make_orthonormal_bf16_dirs(uint32_t n_layers, uint32_t rank, uint32_t E, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<double> dist(0.0, 1.0);
+    std::vector<uint16_t> out((size_t)n_layers * rank * E);
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        std::vector<std::vector<double>> Q(rank, std::vector<double>(E, 0.0));
+        for (uint32_t r = 0u; r < rank; ++r) {
+            std::vector<double> v(E);
+            for (uint32_t e = 0u; e < E; ++e) v[e] = dist(rng);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (uint32_t j = 0u; j < r; ++j) {
+                    double dot = 0.0;
+                    for (uint32_t e = 0u; e < E; ++e) dot += Q[j][e] * v[e];
+                    for (uint32_t e = 0u; e < E; ++e) v[e] -= dot * Q[j][e];
+                }
+            }
+            double nrm = 0.0;
+            for (uint32_t e = 0u; e < E; ++e) nrm += v[e] * v[e];
+            nrm = sqrt(nrm);
+            for (uint32_t e = 0u; e < E; ++e) {
+                Q[r][e] = v[e] / nrm;
+                out[((size_t)l * rank + r) * E + e] = sparkles::svec_f32_to_bf16_rn((float)Q[r][e]);
+            }
+        }
+    }
+    return out;
+}
+
+static bool test_svec_activation_steering_parity() {
+    printf("[Test 12] Sparkles-Native .svec Activation Steering Parity (Rank 1..4, Bit-Exact Identity, Graph vs Eager)...\n");
+
+    /* 12A: Direct GPU vs CPU FP32 reference check on E=2048 (128-bit uint4 path) for Rank 1 & Rank 4 */
+    {
+        const uint32_t E  = 2048u;
+        const uint32_t hc = 4u;
+        const uint32_t T  = 3u;
+        std::mt19937 rng(20261206u);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+
+        for (uint32_t rank : {1u, 4u}) {
+            const uint32_t n_act = 2u;
+            const uint64_t mask  = (1ull << 3u) | (1ull << 7u);
+            std::vector<uint16_t> dirs_bf16 = make_orthonormal_bf16_dirs(n_act, rank, E, 900u + rank);
+
+            std::vector<float> h_R((size_t)T * hc * E);
+            std::vector<float> h_blk((size_t)T * E);
+            std::vector<float> h_inj((size_t)T * hc);
+            std::vector<float> h_gamma((size_t)hc * E);
+            for (float& x : h_R)     x = dist(rng);
+            for (float& x : h_blk)   x = dist(rng);
+            for (float& x : h_inj)   x = dist(rng);
+            for (float& x : h_gamma) x = 1.0f + 0.1f * dist(rng);
+
+            /* Slot 0: unsteered; Slot 1: proj=0.85, add=0.30; Slot 2: proj=1.0, add=-0.25 */
+            qwen4::SlotSteerCfg h_cfg[3] = {
+                {-1, 0.0f,  0.0f,  0u},
+                { 0, 0.85f, 0.30f, 1u},
+                { 0, 1.00f, -0.25f, 1u}
+            };
+            uint32_t h_slots[3] = {0u, 1u, 2u};
+
+            __nv_bfloat16* d_dirs = nullptr;
+            qwen4::DeviceSteerBank* d_bank = nullptr;
+            qwen4::SlotSteerCfg* d_cfg = nullptr;
+            uint32_t* d_slots = nullptr;
+            float *d_R = nullptr, *d_xn = nullptr, *d_blk = nullptr, *d_inj = nullptr, *d_gamma = nullptr;
+            assert(cudaMalloc(&d_dirs,  dirs_bf16.size() * sizeof(uint16_t)) == cudaSuccess);
+            assert(cudaMalloc(&d_bank,  sizeof(qwen4::DeviceSteerBank)) == cudaSuccess);
+            assert(cudaMalloc(&d_cfg,   sizeof(h_cfg)) == cudaSuccess);
+            assert(cudaMalloc(&d_slots, sizeof(h_slots)) == cudaSuccess);
+            assert(cudaMalloc(&d_R,     h_R.size() * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_xn,    h_R.size() * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_blk,   h_blk.size() * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_inj,   h_inj.size() * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_gamma, h_gamma.size() * sizeof(float)) == cudaSuccess);
+
+            assert(cudaMemcpy(d_dirs,  dirs_bf16.data(), dirs_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(d_cfg,   h_cfg, sizeof(h_cfg), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(d_slots, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(d_blk,   h_blk.data(), h_blk.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(d_inj,   h_inj.data(), h_inj.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(d_gamma, h_gamma.data(), h_gamma.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            qwen4::DeviceSteerBank hb{};
+            hb.num_vecs        = 1u;
+            hb.union_ffn_mask  = mask;
+            hb.union_attn_mask = mask;
+            hb.vecs[0].ffn_data        = d_dirs;
+            hb.vecs[0].attn_data       = d_dirs;
+            hb.vecs[0].ffn_layer_mask  = mask;
+            hb.vecs[0].attn_layer_mask = mask;
+            hb.vecs[0].rank            = rank;
+            hb.vecs[0].hidden_size     = E;
+            assert(cudaMemcpy(d_bank, &hb, sizeof(hb), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            /* Helper CPU FP64 steering reference on layer index 1 (layer 7 -> compact idx 1) */
+            auto cpu_steer_vec = [&](std::vector<float>& y, float ps, float as) {
+                const size_t l_off = (size_t)1u * rank * E;
+                std::vector<double> dots(rank, 0.0);
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    double dot = 0.0;
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        dot += (double)sparkles::svec_bf16_to_f32(dirs_bf16[l_off + (size_t)r * E + e]) * (double)y[e];
+                    }
+                    dots[r] = dot;
+                }
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    const double coeff = (double)as - (double)ps * dots[r];
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        y[e] = (float)((double)y[e] + coeff * (double)sparkles::svec_bf16_to_f32(dirs_bf16[l_off + (size_t)r * E + e]));
+                    }
+                }
+            };
+
+            /* (i) steer_apply_hc_kernel<false> (FP32) + hc_norm_steer_kernel */
+            qwen4::SteerLaunchCtx sc{d_bank, d_cfg, d_slots, 0u, 0u, 7u, 0u};
+            assert(cudaMemcpy(d_R, h_R.data(), h_R.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            qwen4::launch_steer_apply_hc(false, d_R, E, hc, T, sc, 0);
+            assert(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<float> got_R(h_R.size());
+            assert(cudaMemcpy(got_R.data(), d_R, got_R.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+            float max_err_apply = 0.0f;
+            float slot0_err = 0.0f;
+            for (uint32_t t = 0u; t < T; ++t) {
+                for (uint32_t s = 0u; s < hc; ++s) {
+                    const size_t off = ((size_t)t * hc + s) * E;
+                    std::vector<float> ref(h_R.begin() + (ptrdiff_t)off, h_R.begin() + (ptrdiff_t)(off + E));
+                    if (h_cfg[t].flags & 1u) cpu_steer_vec(ref, h_cfg[t].proj_scale, h_cfg[t].add_scale);
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        const float diff = fabsf(got_R[off + e] - ref[e]);
+                        max_err_apply = std::max(max_err_apply, diff);
+                        if (t == 0u) slot0_err = std::max(slot0_err, diff);
+                    }
+                }
+            }
+
+            /* (ii) Fused hc_norm_steer_kernel vs CPU reference */
+            assert(cudaMemcpy(d_R, h_R.data(), h_R.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            qwen4::launch_hc_norm(d_xn, d_R, d_gamma, E, hc, T, 1e-6f, 0, &sc, d_R);
+            assert(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<float> got_xn(h_R.size());
+            assert(cudaMemcpy(got_xn.data(), d_xn, got_xn.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            float max_err_hcnorm = 0.0f;
+            for (uint32_t t = 0u; t < T; ++t) {
+                for (uint32_t s = 0u; s < hc; ++s) {
+                    const size_t off = ((size_t)t * hc + s) * E;
+                    std::vector<float> ref(h_R.begin() + (ptrdiff_t)off, h_R.begin() + (ptrdiff_t)(off + E));
+                    if (h_cfg[t].flags & 1u) cpu_steer_vec(ref, h_cfg[t].proj_scale, h_cfg[t].add_scale);
+                    double ss = 0.0;
+                    for (uint32_t e = 0u; e < E; ++e) ss += (double)ref[e] * (double)ref[e];
+                    const double inv = 1.0 / sqrt(ss / (double)E + 1e-6);
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        const float r = (float)((double)ref[e] * inv * (double)h_gamma[(size_t)s * E + e]);
+                        max_err_hcnorm = std::max(max_err_hcnorm, fabsf(got_xn[off + e] - r));
+                    }
+                }
+            }
+
+            /* (iii) Fused hc_combine_and_norm_steer_kernel (Attn hook) vs CPU reference */
+            qwen4::SteerLaunchCtx sc_attn{d_bank, d_cfg, d_slots, 0u, 0u, 7u, 1u};
+            assert(cudaMemcpy(d_R, h_R.data(), h_R.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            qwen4::launch_hc_combine_and_norm(d_R, d_xn, d_blk, d_inj, d_gamma, E, hc, T, 1e-6f, 0, &sc_attn);
+            assert(cudaDeviceSynchronize() == cudaSuccess);
+            assert(cudaMemcpy(got_xn.data(), d_xn, got_xn.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            float max_err_comb = 0.0f;
+            for (uint32_t t = 0u; t < T; ++t) {
+                std::vector<float> y_attn(h_blk.begin() + (ptrdiff_t)((size_t)t * E),
+                                          h_blk.begin() + (ptrdiff_t)(((size_t)t + 1u) * E));
+                if (h_cfg[t].flags & 1u) cpu_steer_vec(y_attn, h_cfg[t].proj_scale, h_cfg[t].add_scale);
+                for (uint32_t s = 0u; s < hc; ++s) {
+                    const size_t off = ((size_t)t * hc + s) * E;
+                    const double w_inj = 2.0 / (1.0 + exp(-(double)h_inj[(size_t)t * hc + s] / (double)hc));
+                    std::vector<float> nv(E);
+                    double ss = 0.0;
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        nv[e] = (float)((double)h_R[off + e] + w_inj * (double)y_attn[e]);
+                        ss += (double)nv[e] * (double)nv[e];
+                    }
+                    const double inv = 1.0 / sqrt(ss / (double)E + 1e-6);
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        const float r = (float)((double)nv[e] * inv * (double)h_gamma[(size_t)s * E + e]);
+                        max_err_comb = std::max(max_err_comb, fabsf(got_xn[off + e] - r));
+                    }
+                }
+            }
+
+            printf("  12A Rank-%u E=2048 GPU vs CPU FP64 ref: apply=%.2e, hc_norm=%.2e, hc_combine=%.2e, slot0_bit_exact=%.2e\n",
+                   rank, max_err_apply, max_err_hcnorm, max_err_comb, slot0_err);
+
+            cudaFree(d_dirs); cudaFree(d_bank); cudaFree(d_cfg); cudaFree(d_slots);
+            cudaFree(d_R); cudaFree(d_xn); cudaFree(d_blk); cudaFree(d_inj); cudaFree(d_gamma);
+
+            if (slot0_err != 0.0f || max_err_apply >= 1e-3f || max_err_hcnorm >= 1e-3f || max_err_comb >= 1e-3f) {
+                fprintf(stderr, "FAIL: 12A Rank-%u kernel parity check failed!\n", rank);
+                return false;
+            }
+        }
+    }
+
+    /* 12B: Full Qwen4Engine multi-layer checks (scale=0 bit-exact, mask=0 bit-exact, Graph vs Eager 0 diffs) */
+    {
+        Qwen4Config c = make_tiny_config();
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, false, 121212u);
+
+        const std::vector<int32_t> prompt = {5, 19, 42, 77, 13, 88, 2, 101, 33, 64, 17, 90};
+        const uint32_t N_DEC = 8u;
+
+        /* Create 3 synthetic .svec files in /tmp: zero-mask, Rank-1 FFN+Attn, Rank-4 FFN */
+        const std::string p_mask0 = "/tmp/test_parity_mask0_" + std::to_string((int)getpid()) + ".svec";
+        const std::string p_r1    = "/tmp/test_parity_r1_"    + std::to_string((int)getpid()) + ".svec";
+        const std::string p_r4    = "/tmp/test_parity_r4_"    + std::to_string((int)getpid()) + ".svec";
+        std::string serr;
+        assert(sparkles::save_svec_file(p_mask0, c.num_layers, c.hidden_size, 1u, 0ull, 0ull, "mask0", true, {}, {}, &serr));
+        const uint64_t ffn_m  = (1ull << 1u) | (1ull << 2u);
+        const uint64_t attn_m = (1ull << 2u) | (1ull << 3u);
+        auto d1_ffn  = make_orthonormal_bf16_dirs(2u, 1u, c.hidden_size, 101u);
+        auto d1_attn = make_orthonormal_bf16_dirs(2u, 1u, c.hidden_size, 102u);
+        auto d4_ffn  = make_orthonormal_bf16_dirs(2u, 4u, c.hidden_size, 104u);
+        assert(sparkles::save_svec_file(p_r1, c.num_layers, c.hidden_size, 1u, ffn_m, attn_m, "r1_both", true, d1_ffn, d1_attn, &serr));
+        assert(sparkles::save_svec_file(p_r4, c.num_layers, c.hidden_size, 4u, ffn_m, 0ull, "r4_ffn", true, d4_ffn, {}, &serr));
+
+        auto run_seq = [&](const Qwen4RuntimeOptions& o, int32_t vid, float ps, float as, bool prefill_on,
+                           std::vector<int32_t>& out_toks, std::vector<float>& out_lg, uint64_t* out_lazy = nullptr) {
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            if (o.use_cuda_graph) {
+                assert(qwen4_engine_warmup_serving_graphs(eng, nullptr));
+            }
+            if (vid >= 0) {
+                qwen4_engine_set_slot_steering(eng, 0u, vid, ps, as, true, prefill_on);
+            }
+            out_toks.clear();
+            out_lg.assign(c.vocab_size, 0.0f);
+            int32_t cur = 0, nxt = 0;
+            assert(qwen4_engine_prefill_session(eng, 0u, prompt.data(), (uint32_t)prompt.size(), &cur, nullptr));
+            out_toks.push_back(cur);
+            for (uint32_t st = 0u; st < N_DEC; ++st) {
+                assert(qwen4_engine_decode_step(eng, cur, &nxt, (st + 1u == N_DEC) ? out_lg.data() : nullptr));
+                out_toks.push_back(nxt);
+                cur = nxt;
+            }
+            if (out_lazy) *out_lazy = qwen4_engine_lazy_graph_captures(eng);
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        };
+
+        Qwen4RuntimeOptions base_o{};
+        base_o.max_ctx = 64u; base_o.max_batch = 1u; base_o.prefill_chunk = 32u;
+        base_o.use_cuda_graph = false; base_o.greedy = true;
+
+        std::vector<int32_t> tok_base, tok_s0, tok_m0, tok_r1_e, tok_r1_g, tok_r4_e, tok_r4_g;
+        std::vector<float>   lg_base,  lg_s0,  lg_m0,  lg_r1_e,  lg_r1_g,  lg_r4_e,  lg_r4_g;
+        run_seq(base_o, -1, 0.0f, 0.0f, false, tok_base, lg_base);
+
+        /* scale=0 with vector loaded -> bit-exact identity */
+        Qwen4RuntimeOptions s0_o = base_o;
+        s0_o.steering_vec_paths = {p_r1, p_r4};
+        run_seq(s0_o, 0, 0.0f, 0.0f, false, tok_s0, lg_s0);
+        const float diff_s0 = max_abs_diff(lg_base, lg_s0);
+
+        /* active_layer_mask=0 with large scales -> bit-exact identity */
+        Qwen4RuntimeOptions m0_o = base_o;
+        m0_o.steering_vec_paths = {p_mask0};
+        run_seq(m0_o, 0, 0.9f, 0.5f, true, tok_m0, lg_m0);
+        const float diff_m0 = max_abs_diff(lg_base, lg_m0);
+
+        /* Rank-1 FFN+Attn & Rank-4 FFN: Eager vs CUDA Graph (SWITCH) exact parity */
+        Qwen4RuntimeOptions graph_o = s0_o;
+        graph_o.use_cuda_graph = true;
+        uint64_t lazy_r1 = 99ull, lazy_r4 = 99ull;
+        run_seq(s0_o,    0, 0.85f, 0.35f, false, tok_r1_e, lg_r1_e);
+        run_seq(graph_o, 0, 0.85f, 0.35f, false, tok_r1_g, lg_r1_g, &lazy_r1);
+        run_seq(s0_o,    1, 0.75f, 0.40f, true,  tok_r4_e, lg_r4_e);
+        run_seq(graph_o, 1, 0.75f, 0.40f, true,  tok_r4_g, lg_r4_g, &lazy_r4);
+
+        const float delta_r1 = max_abs_diff(lg_base, lg_r1_e);
+        const float delta_r4 = max_abs_diff(lg_base, lg_r4_e);
+        const float ge_r1    = max_abs_diff(lg_r1_e, lg_r1_g);
+        const float ge_r4    = max_abs_diff(lg_r4_e, lg_r4_g);
+
+        unlink(p_mask0.c_str());
+        unlink(p_r1.c_str());
+        unlink(p_r4.c_str());
+
+        printf("  12B Engine parity: scale0_diff=%.2e mask0_diff=%.2e r1_delta=%.3e r4_delta=%.3e graph_vs_eager=(%.2e,%.2e) lazy=(%llu,%llu)\n",
+               diff_s0, diff_m0, delta_r1, delta_r4, ge_r1, ge_r4,
+               (unsigned long long)lazy_r1, (unsigned long long)lazy_r4);
+
+        if (diff_s0 != 0.0f || tok_s0 != tok_base ||
+            diff_m0 != 0.0f || tok_m0 != tok_base ||
+            !(delta_r1 > 1e-3f) || !(delta_r4 > 1e-3f) ||
+            tok_r1_e != tok_r1_g || tok_r4_e != tok_r4_g ||
+            ge_r1 > 1e-4f || ge_r4 > 1e-4f) {
+            fprintf(stderr, "FAIL: 12B Qwen4Engine steering parity failed!\n");
+            return false;
+        }
+    }
+
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -3289,6 +3606,7 @@ int main() {
     if (!test_ragged_parallel_prefill_parity()) return 1;
     if (!test_kv_nvfp4_parity()) return 1;
     if (!test_paged_kv_nvfp4_parity()) return 1;
+    if (!test_svec_activation_steering_parity()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }

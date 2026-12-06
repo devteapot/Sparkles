@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -208,6 +210,7 @@ struct CheckpointEntry {
     uint64_t              last_used_tick = 0ull;
     uint64_t              hit_count      = 0ull; /* 2Q: reuse frequency (>= 1 => protected hot tier) */
     bool                  is_periodic    = false;/* 2Q: mid-prefill periodic checkpoint (probation tier) */
+    SteeringParams::PrefillCacheKey steer_key{}; /* Isolates steered prefill checkpoints (decode_only=false) */
 };
 
 struct PageKey {
@@ -390,6 +393,8 @@ struct ActiveRequest {
     uint32_t                       generated_count   = 0u;
     std::vector<int32_t>           generated_tokens;
     SamplingParams                 sampling{};
+    bool                           in_tool_call      = false;
+    bool                           in_think          = false;
 };
 
 struct Slot {
@@ -406,6 +411,7 @@ struct Slot {
     double                last_active_ts = 0.0;
     uint64_t              prefix_hash    = 0ull;
     uint64_t              domain_hash    = 0ull;
+    SteeringParams::PrefillCacheKey live_steer_key{};
 
     /* Speculative drafter state validity & persistent page-table commit state */
     bool                  mtp_valid        = false;
@@ -427,6 +433,7 @@ struct SparklesScheduler::Impl {
 
     KvPagePool      page_pool;
     RadixNode       radix_root;
+    std::map<std::tuple<int32_t, int32_t, int32_t>, std::unique_ptr<RadixNode>> steered_radix_roots;
     std::vector<std::shared_ptr<CheckpointEntry>> checkpoints;
     std::vector<BackendSnapshot> free_snapshots;
     uint64_t        lru_tick = 1ull;
@@ -616,6 +623,47 @@ struct SparklesScheduler::Impl {
         h->cv.notify_one();
     }
 
+    RadixNode* radix_root_for(const SteeringParams::PrefillCacheKey& sk, bool create) {
+        if (!sk.is_steered()) return &radix_root;
+        const auto k = std::make_tuple(sk.vector_id, sk.q_proj, sk.q_add);
+        auto it = steered_radix_roots.find(k);
+        if (it != steered_radix_roots.end()) return it->second.get();
+        if (!create) return nullptr;
+        auto node = std::make_unique<RadixNode>();
+        RadixNode* ptr = node.get();
+        steered_radix_roots.emplace(k, std::move(node));
+        return ptr;
+    }
+
+    const RadixNode* radix_root_for_const(const SteeringParams::PrefillCacheKey& sk) const {
+        if (!sk.is_steered()) return &radix_root;
+        const auto k = std::make_tuple(sk.vector_id, sk.q_proj, sk.q_add);
+        auto it = steered_radix_roots.find(k);
+        return (it != steered_radix_roots.end()) ? it->second.get() : nullptr;
+    }
+
+    void observe_phase_token(ActiveRequest& ar, int32_t tok) const {
+        if (cfg.tool_call_open_id  >= 0 && tok == cfg.tool_call_open_id)  ar.in_tool_call = true;
+        if (cfg.tool_call_close_id >= 0 && tok == cfg.tool_call_close_id) ar.in_tool_call = false;
+        if (cfg.think_open_id      >= 0 && tok == cfg.think_open_id)      ar.in_think     = true;
+        if (cfg.think_close_id     >= 0 && tok == cfg.think_close_id)     ar.in_think     = false;
+    }
+
+    void apply_slot_steering(const Slot& sl) {
+        if (backend->steering_vectors().empty()) return;
+        if (!sl.req) {
+            backend->set_slot_steering(sl.slot_id, -1, 0.0f, 0.0f, false, false);
+            return;
+        }
+        const ActiveRequest& ar = *sl.req;
+        const SteeringParams& st = ar.spec.steering;
+        bool active = st.is_enabled();
+        if (active && st.tool_safe  && ar.in_tool_call) active = false;
+        if (active && st.think_safe && ar.in_think)     active = false;
+        backend->set_slot_steering(sl.slot_id, st.vector_id, st.proj_scale, st.add_scale,
+                                   active, active && !st.decode_only);
+    }
+
     /* Release all physical KV pages held by a slot and mark it FREE */
     void clear_slot(Slot& sl) {
         if (paged_kv) {
@@ -628,11 +676,15 @@ struct SparklesScheduler::Impl {
         sl.pos              = 0u;
         sl.prefix_hash      = 0ull;
         sl.domain_hash      = 0ull;
+        sl.live_steer_key   = SteeringParams::PrefillCacheKey{};
         sl.mtp_valid        = false;
         sl.df_valid         = false;
         sl.page_table_dirty = false;
         sl.req.reset();
         sl.state     = SlotState::FREE;
+        if (!backend->steering_vectors().empty()) {
+            backend->set_slot_steering(sl.slot_id, -1, 0.0f, 0.0f, false, false);
+        }
     }
 
     /* Prune evicted checkpoint from the Radix Tree iteratively in O(depth) time and O(1) call-stack space,
@@ -718,7 +770,9 @@ struct SparklesScheduler::Impl {
         std::shared_ptr<CheckpointEntry> entry = std::move(checkpoints[best_i]);
         checkpoints.erase(checkpoints.begin() + (ptrdiff_t)best_i);
         if ((entry->token_len % page_tokens) == 0u && entry->token_len > 0u && page_tokens <= MAX_RADIX_PAGE_TOKENS) {
-            prune_radix_path(&radix_root, entry->tokens, entry->token_len / page_tokens, entry->id);
+            if (RadixNode* root = radix_root_for(entry->steer_key, false)) {
+                prune_radix_path(root, entry->tokens, entry->token_len / page_tokens, entry->id);
+            }
         }
         for (int32_t p : entry->pages) page_pool.release(p);
         if (caps.uses_state_snapshots && entry->snap) {
@@ -845,9 +899,9 @@ struct SparklesScheduler::Impl {
         if (!paged_kv || cfg.max_prefix_checkpoints == 0u || sl.pos == 0u) return;
         if (sl.live_tokens.size() != sl.pos) return;
 
-        /* Deduplicate if exact same token sequence is already cached */
+        /* Deduplicate if exact same token sequence & steering cache key is already cached */
         for (auto& cp : checkpoints) {
-            if (cp->token_len == sl.pos &&
+            if (cp->steer_key == sl.live_steer_key && cp->token_len == sl.pos &&
                 memcmp(cp->tokens.data(), sl.live_tokens.data(), (size_t)sl.pos * sizeof(int32_t)) == 0) {
                 if (promote_on_dedup) cp->hit_count += 1ull;
                 cp->last_used_tick = ++lru_tick;
@@ -892,10 +946,11 @@ struct SparklesScheduler::Impl {
         entry->last_used_tick = ++lru_tick;
         entry->hit_count      = 0ull;
         entry->is_periodic    = is_periodic;
+        entry->steer_key      = sl.live_steer_key;
 
         /* Also index full pages in the exact Radix Tree for fast lookup */
         if ((sl.pos % page_tokens) == 0u && page_tokens <= MAX_RADIX_PAGE_TOKENS) {
-            RadixNode* cur = &radix_root;
+            RadixNode* cur = radix_root_for(entry->steer_key, true);
             const uint32_t full_pages = sl.pos / page_tokens;
             for (uint32_t pg = 0u; pg < full_pages; ++pg) {
                 PageKey key = PageKey::from_slice(sl.live_tokens.data() + (size_t)pg * page_tokens, page_tokens);
@@ -924,12 +979,14 @@ struct SparklesScheduler::Impl {
         std::shared_ptr<CheckpointEntry> best_cp;
         ReuseProbeResult best_probe{};
 
+        const auto req_sk = req.steering.prefill_cache_key();
+
         /* Fast exact Radix Tree walk first to locate the deepest exact page-aligned checkpoint */
         uint64_t radix_best_id = 0ull;
         if (req.prompt_tokens.size() > page_tokens && page_tokens <= MAX_RADIX_PAGE_TOKENS) {
-            RadixNode* cur = &radix_root;
+            RadixNode* cur = radix_root_for(req_sk, false);
             const uint32_t max_full = (uint32_t)((req.prompt_tokens.size() - 1u) / page_tokens);
-            for (uint32_t pg = 0u; pg < max_full; ++pg) {
+            for (uint32_t pg = 0u; cur != nullptr && pg < max_full; ++pg) {
                 PageKey key = PageKey::from_slice(req.prompt_tokens.data() + (size_t)pg * page_tokens, page_tokens);
                 auto it = cur->children.find(key);
                 if (it == cur->children.end()) break;
@@ -939,7 +996,7 @@ struct SparklesScheduler::Impl {
         }
         if (radix_best_id != 0ull) {
             for (auto& cp : checkpoints) {
-                if (cp->id == radix_best_id && cp->token_len < req.prompt_tokens.size()) {
+                if (cp->id == radix_best_id && cp->steer_key == req_sk && cp->token_len < req.prompt_tokens.size()) {
                     best_cp = cp;
                     best_probe.cached_tokens  = cp->token_len;
                     best_probe.is_byte_hit    = false;
@@ -952,6 +1009,7 @@ struct SparklesScheduler::Impl {
         /* Also scan bounded checkpoint pool for exact non-16-aligned turn anchors,
          * rendered-byte prefix matches, and visible-transcript (<think>-stripped) matches! */
         for (auto& cp : checkpoints) {
+            if (cp->steer_key != req_sk) continue;
             if (cp->token_len <= best_probe.cached_tokens && !best_probe.is_visible_hit) {
                 continue;
             }
@@ -986,11 +1044,13 @@ struct SparklesScheduler::Impl {
         const double now = mono_sec();
 
         /* Tier 1 (score > 0): IDLE slot with longest live reusable prefix (0 ms restore!) */
+        const auto req_sk = req.steering.prefill_cache_key();
         int32_t best_hit_slot = -1;
         ReuseProbeResult best_hit{};
         for (uint32_t s = 0u; s < max_batch; ++s) {
             const Slot& sl = slots[s];
             if (sl.state != SlotState::IDLE || sl.pos == 0u) continue;
+            if (sl.live_steer_key != req_sk) continue;
             ReuseProbeResult r = probe_reuse_candidate(req, sl.live_tokens, sl.live_rendered, sl.live_visible, false);
             if (r.cached_tokens == 0u) continue;
             const bool better =
@@ -1059,9 +1119,11 @@ struct SparklesScheduler::Impl {
     }
 
     /* Fast O(depth) radix prefix page match counter for prefix-aware batch coalescing */
-    uint32_t count_radix_prefix_pages(const std::vector<int32_t>& toks) const {
+    uint32_t count_radix_prefix_pages(const std::vector<int32_t>& toks,
+                                      const SteeringParams::PrefillCacheKey& sk) const {
         if (!paged_kv || toks.size() <= page_tokens || page_tokens > MAX_RADIX_PAGE_TOKENS) return 0u;
-        const RadixNode* cur = &radix_root;
+        const RadixNode* cur = radix_root_for_const(sk);
+        if (!cur) return 0u;
         const uint32_t max_full = (uint32_t)((toks.size() - 1u) / page_tokens);
         uint32_t matched = 0u;
         for (uint32_t pg = 0u; pg < max_full; ++pg) {
@@ -1141,7 +1203,8 @@ struct SparklesScheduler::Impl {
                         if (rp.cached_tokens > 0u) {
                             score += 100000 + (int64_t)std::min<uint32_t>(rp.cached_tokens, 65536u);
                         } else if (paged_kv && !checkpoints.empty()) {
-                            const uint32_t rpages = count_radix_prefix_pages(cand.spec.prompt_tokens);
+                            const uint32_t rpages = count_radix_prefix_pages(
+                                cand.spec.prompt_tokens, cand.spec.steering.prefill_cache_key());
                             if (rpages > 0u) {
                                 score += 50000 + (int64_t)std::min<uint32_t>(rpages * page_tokens, 32768u);
                             }
@@ -1335,7 +1398,9 @@ struct SparklesScheduler::Impl {
             return;
         }
 
-        ar->sampling = sp.sampling;
+        ar->sampling     = sp.sampling;
+        ar->in_tool_call = false;
+        ar->in_think     = sp.start_in_think;
         ar->handle->prompt_tokens = (uint32_t)ar->effective_tokens.size();
         ar->handle->cached_tokens = ar->cached_tokens;
         ar->handle->visible_hit   = ar->visible_hit;
@@ -1352,9 +1417,11 @@ struct SparklesScheduler::Impl {
 
         sl.prefix_hash    = ar->prefix_hash;
         sl.domain_hash    = ar->domain_hash;
+        sl.live_steer_key = sp.steering.prefill_cache_key();
         sl.req            = std::move(ar);
         sl.state          = SlotState::PREFILLING;
         sl.last_active_ts = mono_sec();
+        apply_slot_steering(sl);
 
         {
             std::lock_guard<std::mutex> lk(stats_mu);
@@ -1426,8 +1493,20 @@ struct SparklesScheduler::Impl {
                         is_err ? "Inference execution or KV allocation failed" : nullptr,
                         deferred_wake);
 
+        /* If steered decode tokens were written past the prompt boundary, isolate the post-turn
+         * live slot & checkpoint key so unsteered follow-ups never inherit steered decode states! */
+        if (keep_warm_idle && ar.spec.steering.is_enabled() &&
+            sl.pos > ar.effective_tokens.size()) {
+            SteeringParams tmp_st = ar.spec.steering;
+            tmp_st.decode_only = false;
+            sl.live_steer_key = tmp_st.prefill_cache_key();
+        }
+
         sl.req.reset();
         sl.last_active_ts = mono_sec();
+        if (!backend->steering_vectors().empty()) {
+            backend->set_slot_steering(sl.slot_id, -1, 0.0f, 0.0f, false, false);
+        }
         if (keep_warm_idle && sl.pos > 0u) {
             sl.state = SlotState::IDLE;
             /* Archive completed turn checkpoint when paged KV prefix cache is active */
@@ -1542,6 +1621,7 @@ struct SparklesScheduler::Impl {
         ar.generated_count = 1u;
         ar.generated_tokens.push_back(first_tok);
         ar.cur_token = first_tok;
+        observe_phase_token(ar, first_tok);
 
         const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(first_tok);
 
@@ -1630,6 +1710,7 @@ struct SparklesScheduler::Impl {
         int32_t first_tok = 0;
         SamplingParams sp_step = ar.sampling;
         if (compute_first) ar.sampling.counter += 1ull;
+        apply_slot_steering(sl);
 
         const bool ok = backend->prefill_chunk(
             sl.slot_id,
@@ -1821,6 +1902,7 @@ struct SparklesScheduler::Impl {
             items[i].sampling           = ar.sampling;
             items[i].init_spec          = init_spec;
             if (we.comp_tok) ar.sampling.counter += 1ull;
+            apply_slot_steering(sl);
         }
 
         if (!backend->prefill_ragged_chunks(W, items.data(), first_toks.data())) {
@@ -1877,6 +1959,7 @@ struct SparklesScheduler::Impl {
                     const uint32_t s0 = 0u;
                     const bool ran_df = (sl.df_valid && caps.has_block_spec) ||
                                         (caps.has_suffix_spec && backend->suffix_batch_has_match(1u, &s0));
+                    apply_slot_steering(sl);
                     if (!backend->spec_step_slot0(
                             ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
                             &step_drafted, &step_accepted, &ar.sampling)) {
@@ -1915,6 +1998,7 @@ struct SparklesScheduler::Impl {
                         ar.generated_count += 1u;
                         ar.generated_tokens.push_back(tok);
                         ar.cur_token = tok;
+                        observe_phase_token(ar, tok);
                         const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
                         if (!is_eos) {
                             FastTokenEvent fe{};
@@ -2017,6 +2101,7 @@ struct SparklesScheduler::Impl {
                         in_toks[i]   = ar.cur_token;
                         max_emits[i] = ar.spec.max_tokens - ar.generated_count;
                         sp_arr[i]    = ar.sampling;
+                        apply_slot_steering(sl);
                     }
 
                     BatchSpecResult sres{};
@@ -2076,6 +2161,7 @@ struct SparklesScheduler::Impl {
                             ar.generated_count += 1u;
                             ar.generated_tokens.push_back(tok);
                             ar.cur_token = tok;
+                            observe_phase_token(ar, tok);
                             const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
                             if (!is_eos) {
                                 FastTokenEvent fe{};
@@ -2160,6 +2246,7 @@ struct SparklesScheduler::Impl {
                         slot_ids[i] = sl.slot_id;
                         in_toks[i]  = sl.req->cur_token;
                         sp_arr[i]   = sl.req->sampling;
+                        apply_slot_steering(sl);
                     }
 
                     BatchSpecResult sres{};
@@ -2210,6 +2297,7 @@ struct SparklesScheduler::Impl {
                             ar.generated_count += 1u;
                             ar.generated_tokens.push_back(tok);
                             ar.cur_token = tok;
+                            observe_phase_token(ar, tok);
                             const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(tok);
                             if (!is_eos) {
                                 if (caps.has_suffix_spec) {
@@ -2304,6 +2392,7 @@ struct SparklesScheduler::Impl {
             if (!caps.has_block_spec) {
                 sl.df_valid = false;
             }
+            apply_slot_steering(sl);
         }
 
         if (!backend->decode_batch(B_run, slot_ids.data(), in_toks.data(), sp_arr.data(), out_toks.data())) {
@@ -2339,6 +2428,7 @@ struct SparklesScheduler::Impl {
             ar.generated_count += 1u;
             ar.generated_tokens.push_back(nt);
             ar.cur_token = nt;
+            observe_phase_token(ar, nt);
 
             const bool is_eos = !ar.spec.ignore_eos && caps.is_eos_token(nt);
             if (!is_eos) {
@@ -2495,6 +2585,7 @@ struct SparklesScheduler::Impl {
         while (evict_one_checkpoint()) {}
         radix_root.children.clear();
         radix_root.checkpoint_id = 0ull;
+        steered_radix_roots.clear();
         update_stats_snapshot();
     }
 };
