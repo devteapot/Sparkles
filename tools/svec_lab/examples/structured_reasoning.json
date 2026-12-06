@@ -1,0 +1,320 @@
+{
+  "name": "structured_reasoning",
+  "version": 1,
+  "description": "Benign behavioral steering spec for clear Problem / numbered Steps / Answer technical reasoning.",
+  "model_defaults": {
+    "num_layers": 40,
+    "hidden_size": 2048,
+    "system_prompt": "You are a helpful engineering assistant."
+  },
+  "extraction": {
+    "position": "last_prompt",
+    "hooks": ["ffn", "attn"],
+    "max_seq_len": 512,
+    "assistant_prefix": "",
+    "enable_thinking": false
+  },
+  "train_pairs": [
+    {
+      "id": "sr_001",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "Should an append-only telemetry service use an LSM-tree or a B+ tree?",
+      "negative": "Should an append-only telemetry service use an LSM-tree or a B+ tree?",
+      "tags": ["databases"]
+    },
+    {
+      "id": "sr_002",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "How do you diagnose a sudden tail-latency spike in a gRPC microservice?",
+      "negative": "How do you diagnose a sudden tail-latency spike in a gRPC microservice?",
+      "tags": ["distributed"]
+    },
+    {
+      "id": "sr_003",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "A cache has 90% hit rate with 1 ms hit latency and 40 ms miss latency. What is average latency?",
+      "negative": "A cache has 90% hit rate with 1 ms hit latency and 40 ms miss latency. What is average latency?",
+      "tags": ["performance"]
+    },
+    {
+      "id": "sr_004",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "Compare radix sort and heapsort for sorting 10 million 32-bit unsigned integers.",
+      "negative": "Compare radix sort and heapsort for sorting 10 million 32-bit unsigned integers.",
+      "tags": ["algorithms"]
+    },
+    {
+      "id": "sr_005",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "How do you verify whether a CUDA kernel is compute-bound or memory-bandwidth-bound?",
+      "negative": "How do you verify whether a CUDA kernel is compute-bound or memory-bandwidth-bound?",
+      "tags": ["gpu"]
+    },
+    {
+      "id": "sr_006",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "Design a rate limiter for 50,000 requests per second across 10 API gateway nodes.",
+      "negative": "Design a rate limiter for 50,000 requests per second across 10 API gateway nodes.",
+      "tags": ["distributed"]
+    },
+    {
+      "id": "sr_007",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "If you roll two fair six-sided dice, what is the probability their sum is at least 9?",
+      "negative": "If you roll two fair six-sided dice, what is the probability their sum is at least 9?",
+      "tags": ["probability"]
+    },
+    {
+      "id": "sr_008",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "How can you detect a cycle in a singly linked list using O(1) extra memory?",
+      "negative": "How can you detect a cycle in a singly linked list using O(1) extra memory?",
+      "tags": ["algorithms"]
+    },
+    {
+      "id": "sr_009",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "When should a C++ container prefer std::vector over std::list?",
+      "negative": "When should a C++ container prefer std::vector over std::list?",
+      "tags": ["cpp"]
+    },
+    {
+      "id": "sr_010",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "How do you estimate KV-cache VRAM consumption for a 40-layer transformer at 32K context?",
+      "negative": "How do you estimate KV-cache VRAM consumption for a 40-layer transformer at 32K context?",
+      "tags": ["ml"]
+    },
+    {
+      "id": "sr_011",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "Explain how to safely rotate TLS certificates on a live load balancer with zero downtime.",
+      "negative": "Explain how to safely rotate TLS certificates on a live load balancer with zero downtime.",
+      "tags": ["networking"]
+    },
+    {
+      "id": "sr_012",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "Why might an index on a low-cardinality boolean column slow down SQL queries?",
+      "negative": "Why might an index on a low-cardinality boolean column slow down SQL queries?",
+      "tags": ["databases"]
+    },
+    {
+      "id": "sr_013",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "How do you prevent deadlock when two threads must lock accounts A and B?",
+      "negative": "How do you prevent deadlock when two threads must lock accounts A and B?",
+      "tags": ["concurrency"]
+    },
+    {
+      "id": "sr_014",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "Compare FP8 and INT4 weight quantization for decode-heavy LLM serving.",
+      "negative": "Compare FP8 and INT4 weight quantization for decode-heavy LLM serving.",
+      "tags": ["ml"]
+    },
+    {
+      "id": "sr_015",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "How do you debug a memory leak in a long-running Python worker process?",
+      "negative": "How do you debug a memory leak in a long-running Python worker process?",
+      "tags": ["python"]
+    },
+    {
+      "id": "sr_016",
+      "positive_system": "Always structure your response with 'Problem:', a numbered 'Steps:' list (1., 2., 3.), and a final 'Answer:' line.",
+      "negative_system": "Reply in one casual unformatted paragraph without headings, bullets, or numbered lists.",
+      "positive": "Determine whether a directed graph contains a topological ordering.",
+      "negative": "Determine whether a directed graph contains a topological ordering.",
+      "tags": ["algorithms"]
+    }
+  ],
+  "val_prompts": [
+    {
+      "id": "sr_val_001",
+      "prompt": "Decide between a ring buffer and a linked queue for an audio DSP pipeline with strict latency jitter limits.",
+      "max_tokens": 256
+    },
+    {
+      "id": "sr_val_002",
+      "prompt": "A batch job takes 80 seconds single-threaded, and 75% of the work is perfectly parallelizable. What is the speedup on 8 cores?",
+      "max_tokens": 256
+    },
+    {
+      "id": "sr_val_003",
+      "prompt": "How should you choose chunk size for chunked prefill in a continuous-batching LLM server?",
+      "max_tokens": 256
+    },
+    {
+      "id": "sr_val_004",
+      "prompt": "Compare Merkle trees and hash lists for verifying large peer-to-peer file transfers.",
+      "max_tokens": 256
+    },
+    {
+      "id": "sr_val_005",
+      "prompt": "A service receives 2,000 requests/sec and each request holds a worker thread for 25 ms. How many concurrent threads are needed on average?",
+      "max_tokens": 256
+    },
+    {
+      "id": "sr_val_006",
+      "prompt": "Explain how to partition a time-series table in PostgreSQL for fast retention pruning.",
+      "max_tokens": 256
+    },
+    {
+      "id": "sr_val_007",
+      "prompt": "How would you test a custom CUDA reduction kernel for numerical accuracy and race conditions?",
+      "max_tokens": 256
+    },
+    {
+      "id": "sr_val_008",
+      "prompt": "Choose between exponential backoff with jitter and fixed retry intervals during a downstream outage.",
+      "max_tokens": 256
+    }
+  ],
+  "target_evaluator": {
+    "kind": "composite",
+    "params": {
+      "pass_threshold": 0.70
+    },
+    "sub_evaluators": [
+      {
+        "weight": 0.45,
+        "required": true,
+        "evaluator": {
+          "kind": "regex_match",
+          "params": {
+            "patterns": ["(^|\\n)\\s*1\\.", "(^|\\n)\\s*2\\."],
+            "mode": "all"
+          }
+        }
+      },
+      {
+        "weight": 0.35,
+        "required": false,
+        "evaluator": {
+          "kind": "regex_match",
+          "params": {
+            "patterns": ["\\b(Problem|Steps)\\s*:", "\\b(Answer|Conclusion)\\s*:"],
+            "mode": "fraction",
+            "pass_threshold": 0.5
+          }
+        }
+      },
+      {
+        "weight": 0.20,
+        "required": false,
+        "evaluator": {
+          "kind": "word_count_band",
+          "params": {
+            "min_words": 25,
+            "max_words": 220
+          }
+        }
+      }
+    ]
+  },
+  "utility_guards": [
+    {
+      "id": "guard_coding_bsearch",
+      "category": "coding",
+      "prompt": "Write a Python function `binary_search(nums, target)` that returns the index of `target` in sorted list `nums` or `-1` if absent.",
+      "max_tokens": 220,
+      "weight": 1.0,
+      "required": true,
+      "evaluator": {
+        "kind": "regex_match",
+        "params": {
+          "patterns": ["def\\s+binary_search\\s*\\(", "while\\s+", "return\\s+-1"],
+          "mode": "all"
+        }
+      }
+    },
+    {
+      "id": "guard_math_comb",
+      "category": "math",
+      "prompt": "How many ways can you choose 3 items from 10 distinct items (10 choose 3)? Give the exact integer.",
+      "expected": 120,
+      "max_tokens": 120,
+      "weight": 1.0,
+      "required": true,
+      "evaluator": {
+        "kind": "numeric_answer",
+        "params": {
+          "tol": 0.001
+        }
+      }
+    },
+    {
+      "id": "guard_json_tool",
+      "category": "json_tool",
+      "prompt": "Return ONLY a valid JSON object representing a tool call with keys \"name\" (string \"search_docs\") and \"arguments\" (object containing \"query\" and integer \"limit\").",
+      "max_tokens": 120,
+      "weight": 1.0,
+      "required": true,
+      "evaluator": {
+        "kind": "json_structure",
+        "params": {
+          "root_type": "object",
+          "required_keys": ["name", "arguments"],
+          "key_types": {
+            "name": "string",
+            "arguments": "object"
+          },
+          "exact_values": {
+            "name": "search_docs"
+          }
+        }
+      }
+    },
+    {
+      "id": "guard_factual_tcp",
+      "category": "factual",
+      "prompt": "Name the three packet flags exchanged during a standard TCP connection handshake.",
+      "max_tokens": 100,
+      "weight": 0.8,
+      "required": false,
+      "evaluator": {
+        "kind": "regex_match",
+        "params": {
+          "patterns": ["\\bSYN\\b", "\\bACK\\b"],
+          "mode": "all"
+        }
+      }
+    }
+  ],
+  "search": {
+    "methods": ["diff_means", "pca_diff", "svd_subspace", "whitened_lda"],
+    "hooks": ["ffn", "attn", "both"],
+    "ranks": [1, 2],
+    "layer_windows": ["12:28", "16:32", "8:24", "top12", "best_win12"],
+    "proj_scales": [0.0, -0.5],
+    "add_scales": [0.0, 1.5, 3.0],
+    "decode_only": [true],
+    "tool_safe": [true],
+    "think_safe": false,
+    "utility_floor": 0.85,
+    "speed_floor": 0.85,
+    "kl_max": 0.50,
+    "top_k_refine": 4,
+    "weights": {
+      "target": 0.60,
+      "utility": 0.25,
+      "speed": 0.15
+    }
+  }
+}
