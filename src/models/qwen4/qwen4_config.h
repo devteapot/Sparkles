@@ -235,6 +235,7 @@ struct Qwen4RuntimeOptions {
     bool     dflash2_nvfp4    = false; /* Quantize DFlash2 5-layer qkv/o/mlp projections to NVFP4 on GPU (--dflash2-nvfp4) */
     uint32_t dflash2_max_draft = 0;    /* Max DFlash2 draft tokens verified per cycle (0=full block_size-1=7, or 1..7) */
     bool     dflash2_adaptive = false; /* Confidence-adaptive verify width kd in [0..max_draft] (--dflash2-adaptive) */
+    int      dflash2_tree_cap = -1;    /* -1=auto (16 with --dflash2-adaptive), 0=disable tree (linear), 2..16=tree verify cap */
     int      dflash2_mtp_fallback = -1;/* -1=auto (on with --dflash2-adaptive when MTP loaded), 1=force on, 0=off */
     bool     suffix_spec      = false; /* Enable zero-VRAM CPU SuffixIndex drafter / hybrid (--suffix-spec) */
     uint32_t suffix_min_match = 0;     /* 0 = auto (4 standalone, 6 in DFlash2+Suffix hybrid) */

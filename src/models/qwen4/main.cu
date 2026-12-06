@@ -94,6 +94,8 @@ static void print_usage(const char* prog) {
         "  --dflash2-nvfp4          Quantize DFlash2 5-layer qkv/o/mlp to NVFP4 + fused SM121 TC kernels\n"
         "  --dflash2-max-draft <N>  Cap DFlash2 verified draft tokens per cycle (1..7, 0=7)\n"
         "  --dflash2-adaptive       Confidence-adaptive verify width kd in [0..max_draft]\n"
+        "  --dflash2-tree-cap <N>   Max total tokens in forked tree verify (0=off, 2..16, auto=16 w/ adaptive)\n"
+        "  --no-dflash2-tree        Disable forked tree verification (linear chain only)\n"
         "  --dflash2-mtp-fallback   Enable low-confidence MTP-1 fallback (auto-on with --dflash2-adaptive)\n"
         "  --no-dflash2-mtp-fallback Disable automatic MTP-1 fallback with --dflash2-adaptive\n"
         "  --suffix-spec            Enable zero-VRAM SuffixIndex n-gram drafter (standalone or hybrid)\n"
@@ -216,6 +218,10 @@ int main(int argc, char** argv) {
             opts.dflash2_max_draft = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--dflash2-adaptive") == 0) {
             opts.dflash2_adaptive = true;
+        } else if (strcmp(a, "--dflash2-tree-cap") == 0) {
+            opts.dflash2_tree_cap = (int)strtol(need(a), nullptr, 10);
+        } else if (strcmp(a, "--no-dflash2-tree") == 0) {
+            opts.dflash2_tree_cap = 0;
         } else if (strcmp(a, "--dflash2-mtp-fallback") == 0) {
             opts.dflash2_mtp_fallback = 1;
         } else if (strcmp(a, "--no-dflash2-mtp-fallback") == 0) {

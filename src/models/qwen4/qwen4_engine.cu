@@ -170,6 +170,9 @@ struct Qwen4Engine {
     cudaGraph_t       df_switch_graph                               = nullptr;
     cudaGraphExec_t   df_switch_graph_exec                          = nullptr;
     bool              df_switch_graph_captured                      = false;
+    cudaGraph_t       df_tree_switch_graph                          = nullptr;
+    cudaGraphExec_t   df_tree_switch_graph_exec                     = nullptr;
+    bool              df_tree_switch_graph_captured                 = false;
     cudaGraph_t       df_logits_switch_graph[2]                     = {};
     cudaGraphExec_t   df_logits_switch_graph_exec[2]                = {};
     bool              df_logits_switch_graph_captured[2]            = {};
@@ -450,6 +453,32 @@ struct Qwen4Engine {
     DFlash2SwitchInput*  d_df_sw_in           = nullptr;
     DFlash2SwitchInput*  h_df_sw_in_pinned    = nullptr;
     uint32_t*            d_df_n_acc           = nullptr;
+    /* Lossless multi-branch / forked tree verify state & per-QSA-layer staging (standalone c1 only) */
+    DFlash2TreeVerifyState*  d_df_tvst              = nullptr;
+    DFlash2TreeVerifyState*  h_df_tvst_pinned       = nullptr;
+    DFlash2TreeSwitchInput*  d_df_tree_sw_in        = nullptr;
+    DFlash2TreeSwitchInput*  h_df_tree_sw_in_pinned = nullptr;
+    BatchDecodeControl*      d_df_tree_bctrl        = nullptr;
+    uint32_t                 num_qsa_layers         = 0u;
+    std::vector<int32_t>     qsa_layer_idx;
+    void*                    d_df_tree_k            = nullptr;
+    void*                    d_df_tree_v            = nullptr;
+    float*                   d_df_tree_ks           = nullptr;
+    float*                   d_df_tree_vs           = nullptr;
+    uint8_t*                 d_df_tree_kbs          = nullptr;
+    uint8_t*                 d_df_tree_vbs          = nullptr;
+    float*                   d_df_tree_ik           = nullptr;
+    void**                   d_qsa_k_caches         = nullptr;
+    void**                   d_qsa_v_caches         = nullptr;
+    float**                  d_qsa_k_scales         = nullptr;
+    float**                  d_qsa_v_scales         = nullptr;
+    uint8_t**                d_qsa_k_bscales        = nullptr;
+    uint8_t**                d_qsa_v_bscales        = nullptr;
+    float**                  d_qsa_ik_caches        = nullptr;
+    void**                   d_qsa_block_keys       = nullptr;
+    float**                  d_qsa_block_scales     = nullptr;
+    const float**            d_qsa_idx_k_norms      = nullptr;
+    DFlash2QsaTreeCommitArgs df_qsa_tree_commit_args{};
     SuffixIndex          suffix_index;
 
     /* Batched B in [2, 4] DFlash2 + per-session SuffixIndex verify/rollback arenas */
@@ -1275,7 +1304,8 @@ static bool run_hc_mix_l2_tiled(
 static bool run_ple_block(
     Qwen4Engine* eng, float* R_buf, uint32_t T,
     const int32_t* d_tokens, const DecodeControl* ctrl,
-    bool take_snaps, uint32_t sess = 0u, bool df_verify = false)
+    bool take_snaps, uint32_t sess = 0u, bool df_verify = false,
+    const DFlash2TreeVerifyState* df_tvst = nullptr)
 {
     const uint32_t E = eng->cfg.hidden_size;
     const uint32_t hc = eng->cfg.hc_count;
@@ -1284,7 +1314,15 @@ static bool run_ple_block(
     float*   ple_hist = eng->d_ple_hist + (uint64_t)sess * eng->ple_hist_stride;
     int32_t* ple_prev = eng->d_ple_prev + (uint64_t)sess * eng->ple_prev_stride;
 
-    if (df_verify) {
+    if (df_tvst != nullptr) {
+        launch_dflash2_tree_ple_hash_gather_verify(
+            eng->ple.ple_is_fp8, eng->d_ple_row_ids, eng->d_ple_emb, ple_prev,
+            eng->ple.ngram_table, (const __half*)eng->ple.ngram_row_scales, df_tvst,
+            eng->ple.d_multipliers, eng->ple.d_head_offsets, eng->ple.d_head_vocabs,
+            T, eng->cfg.ple_ngram_size, eng->cfg.ple_heads_per_ngram, n_heads,
+            eng->cfg.ple_row_dim, eng->cfg.ple_eos_id, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (df_verify) {
         launch_dflash2_ple_hash_gather_verify(
             eng->ple.ple_is_fp8, eng->d_ple_row_ids, eng->d_ple_emb, ple_prev,
             eng->ple.ngram_table, (const __half*)eng->ple.ngram_row_scales, d_tokens,
@@ -1322,7 +1360,12 @@ static bool run_ple_block(
         E, hc, T, eng->cfg.rms_norm_eps, eng->stream);
     CUDA_CHECK(cudaGetLastError());
 
-    if (df_verify) {
+    if (df_tvst != nullptr) {
+        launch_dflash2_tree_ple_conv_verify(
+            R_buf, eng->d_ple_gated, eng->d_ple_normed, ple_hist,
+            eng->d_df_ple_saved_normed, eng->ple.conv1d_weight,
+            df_tvst, T, hc_dim, eng->stream);
+    } else if (df_verify) {
         launch_dflash2_ple_conv_verify(
             R_buf, eng->d_ple_gated, eng->d_ple_normed, ple_hist,
             eng->d_df_ple_saved_normed, eng->ple.conv1d_weight,
@@ -1376,7 +1419,8 @@ static bool run_ple_block_batch_decode(
 static bool run_gdn_block(
     Qwen4Engine* eng, uint32_t il, const Qwen4GDNWeights& gdn, uint32_t T, bool take_snaps, uint32_t sess = 0u,
     int* out_blk_mode = nullptr, const float** out_blk_w_scales = nullptr,
-    bool mixed_fp8_ready = false, bool mixed_bf16_ready = false, bool df_verify = false)
+    bool mixed_fp8_ready = false, bool mixed_bf16_ready = false, bool df_verify = false,
+    const DFlash2TreeVerifyState* df_tvst = nullptr)
 {
     const uint32_t E = eng->cfg.hidden_size;
     const uint32_t Hk = eng->cfg.lin_num_k_heads;
@@ -1414,8 +1458,9 @@ static bool run_gdn_block(
                                q4gb10_align_up(wy_U0_b, 256ull)   + q4gb10_align_up(wy_QK_b, 256ull) +
                                q4gb10_align_up(wy_G_b, 256ull);
     const uint64_t lt_raw_cap_b = (uint64_t)eng->Tp_cap * eng->max_linear_K * sizeof(float);
-    const bool use_df_compact = (df_verify && eng->d_df_gdn_rec_delta != nullptr && T <= DFLASH2_MAX_BLOCK);
-    const bool use_compact_verify = use_df_compact || (take_snaps && eng->d_gdn_rec_delta != nullptr && T <= 4u);
+    const bool use_df_tree    = (df_tvst != nullptr && eng->d_df_gdn_rec_delta != nullptr && T <= DFLASH2_MAX_TREE);
+    const bool use_df_compact = (!use_df_tree && df_verify && eng->d_df_gdn_rec_delta != nullptr && T <= DFLASH2_MAX_BLOCK);
+    const bool use_compact_verify = use_df_tree || use_df_compact || (take_snaps && eng->d_gdn_rec_delta != nullptr && T <= 4u);
     const bool use_wy_tc = (!use_compact_verify && !take_snaps && Dl == 128u && T >= 64u &&
                             eng->d_lt_raw_f32 != nullptr && wy_need_b <= lt_raw_cap_b);
 
@@ -1531,7 +1576,12 @@ static bool run_gdn_block(
     float* rec_k_ptr     = nullptr;
     float* rec_decay_ptr = nullptr;
     float* rec_delta_ptr = nullptr;
-    if (use_df_compact) {
+    if (use_df_tree) {
+        const uint32_t g = (uint32_t)eng->gdn_layer_idx[il];
+        rec_k_ptr     = eng->d_df_gdn_rec_k     + (uint64_t)g * DFLASH2_MAX_TREE * Hk * Dl;
+        rec_decay_ptr = eng->d_df_gdn_rec_decay + (uint64_t)g * DFLASH2_MAX_TREE * Hv;
+        rec_delta_ptr = eng->d_df_gdn_rec_delta + (uint64_t)g * DFLASH2_MAX_TREE * Hv * Dl;
+    } else if (use_df_compact) {
         const uint32_t g = (uint32_t)eng->gdn_layer_idx[il];
         rec_k_ptr     = eng->d_df_gdn_rec_k     + (uint64_t)g * DFLASH2_MAX_BLOCK * Hk * Dl;
         rec_decay_ptr = eng->d_df_gdn_rec_decay + (uint64_t)g * DFLASH2_MAX_BLOCK * Hv;
@@ -1545,7 +1595,13 @@ static bool run_gdn_block(
 
     bool gdn_prep_done = gdn_qkv_f16_done;
     if (!gdn_qkv_conv_done) {
-        if (df_verify) {
+        if (use_df_tree) {
+            const uint32_t g = (uint32_t)eng->gdn_layer_idx[il];
+            float* raw_dst = eng->d_df_gdn_saved_raw + (uint64_t)g * DFLASH2_MAX_TREE * conv_dim;
+            launch_dflash2_tree_gdn_conv_silu_verify(
+                eng->d_qkv, lin_hist, raw_dst, gdn.conv1d_weight,
+                df_tvst, T, conv_dim, eng->stream);
+        } else if (df_verify) {
             const uint32_t g = (uint32_t)eng->gdn_layer_idx[il];
             float* raw_dst = eng->d_df_gdn_saved_raw + (uint64_t)g * DFLASH2_MAX_BLOCK * conv_dim;
             launch_dflash2_gdn_conv_silu_verify(
@@ -1578,7 +1634,7 @@ static bool run_gdn_block(
     if (!gdn_prep_done) {
         launch_gdn_prep(
             qkv_buf, eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias, T, Hk, Hv, Dl,
-            rec_k_ptr, rec_decay_ptr, eng->stream);
+            use_df_tree ? nullptr : rec_k_ptr, use_df_tree ? nullptr : rec_decay_ptr, eng->stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1675,6 +1731,14 @@ static bool run_gdn_block(
         }
         if (eng->opts.gdn_state_bf16) {
             launch_f32_to_bf16((__nv_bfloat16*)lin_state, wy_state, eng->lin_state_stride, eng->stream);
+        }
+    } else if (use_df_tree) {
+        if (!launch_dflash2_tree_gdn_scan_verify(
+                eng->d_lin_o, lin_state, qkv_buf, eng->d_ga, eng->d_gb,
+                rec_delta_ptr, rec_k_ptr, rec_decay_ptr, df_tvst,
+                T, Hk, Hv, Dl, gdn.vhead_tiled, eng->stream, eng->opts.gdn_state_bf16)) {
+            fprintf(stderr, "Unsupported GDN head dim %u or tree scan launch failed\n", Dl);
+            return false;
         }
     } else {
         if (!launch_gdn_scan(
@@ -1798,7 +1862,9 @@ static bool run_qsa_block(
     int* out_blk_mode = nullptr, const float** out_blk_w_scales = nullptr,
     bool mixed_fp8_ready = false, bool mixed_bf16_ready = false,
     const int32_t* page_table = nullptr,
-    uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr)
+    uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr,
+    uint32_t il = 0u,
+    const DFlash2TreeVerifyState* df_tvst = nullptr)
 {
     if (out_blk_mode) *out_blk_mode = 1;
     if (out_blk_w_scales) *out_blk_w_scales = nullptr;
@@ -1880,6 +1946,59 @@ static bool run_qsa_block(
     if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, T, (Hi + 1u) * Di, E, nullptr, (x_fp8_ready && i_is_fp8) || idx_reuse_bf16, xov, sov)) return false;
 
     const float scale = rsqrtf((float)D);
+    if (df_tvst != nullptr) {
+        const uint32_t q = (uint32_t)eng->qsa_layer_idx[il];
+        const int kv_mode = kv_nvfp4 ? 2 : (kv_fp8 ? 1 : 0);
+        const uint64_t kv_row_b = kv_nvfp4 ? (D >> 1) : (kv_fp8 ? D : (D * sizeof(__half)));
+        const uint64_t layer_slots = (uint64_t)DFLASH2_MAX_TREE * Hkv;
+        void*    tk   = (uint8_t*)eng->d_df_tree_k + (uint64_t)q * layer_slots * kv_row_b;
+        void*    tv   = (uint8_t*)eng->d_df_tree_v + (uint64_t)q * layer_slots * kv_row_b;
+        float*   tks  = eng->d_df_tree_ks ? (eng->d_df_tree_ks + (uint64_t)q * layer_slots) : nullptr;
+        float*   tvs  = eng->d_df_tree_vs ? (eng->d_df_tree_vs + (uint64_t)q * layer_slots) : nullptr;
+        uint8_t* tkbs = eng->d_df_tree_kbs ? (eng->d_df_tree_kbs + (uint64_t)q * layer_slots * (D >> 4)) : nullptr;
+        uint8_t* tvbs = eng->d_df_tree_vbs ? (eng->d_df_tree_vbs + (uint64_t)q * layer_slots * (D >> 4)) : nullptr;
+        float*   tik  = eng->d_df_tree_ik + (uint64_t)q * DFLASH2_MAX_TREE * Di;
+
+        launch_dflash2_tree_qsa_prep(
+            kv_mode, eng->d_q, eng->d_gate, tk, tv, tks, tvs, tkbs, tvbs,
+            eng->d_iqn, tik, eng->d_qg, eng->d_kp, eng->d_vp, eng->d_iqk,
+            qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
+            df_tvst, H, Hkv, D, Hi, Di, T, eng->cfg.rms_norm_eps, rp, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        const uint32_t max_score_ctas = (T >= 8u) ? 64u : 128u;
+        const uint32_t score_blocks = std::min(max_score_ctas, std::max(1u, (eng->n_block_cap + 3u) / 4u));
+        launch_qsa_idx_score_batch_decode(
+            idx_fp8, eng->d_idx_scores, eng->d_iqn, block_key, block_key_scale,
+            eng->d_df_tree_bctrl, score_blocks, T, eng->n_block_cap, Hi, Di, ratio, k_blocks,
+            eng->bk_stride_b, eng->bk_scale_stride, eng->stream, nullptr, 0u);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_dflash2_tree_qsa_patch_boundary_scores(
+            idx_fp8, eng->d_idx_scores, eng->d_iqn, ik_cache, tik, qsa.idx_k_norm,
+            df_tvst, eng->n_block_cap, T, Hi, Di, ratio, k_blocks, eng->ik_ring_mask,
+            eng->cfg.rms_norm_eps, rp, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_qsa_idx_select_expand_batch_decode(
+            eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
+            eng->d_idx_scores, T, eng->n_block_cap, k_blocks, ratio, eng->d_df_tree_bctrl,
+            eng->sel_stride, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        const uint32_t splits = (T <= 8u) ? 12u : 8u;
+        if (!launch_dflash2_tree_qsa_attention(
+                kv_mode, eng->d_attn_o, eng->d_attn_part, eng->d_q, eng->d_gate,
+                k_cache, v_cache, k_scale, v_scale, k_bscale, v_bscale,
+                tk, tv, tks, tvs, tkbs, tvbs,
+                eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse, df_tvst,
+                H, Hkv, D, T, eng->sel_stride, splits, scale, eng->stream)) {
+            fprintf(stderr, "Unsupported QSA head dim %u or tree attention launch failed\n", D);
+            return false;
+        }
+        if (!linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, T, E, H * D)) return false;
+        return true;
+    }
     if (q_raw_done) {
         launch_qsa_attn_prep_prefill_f16(
             kv_fp8, q_raw_bf16, (__half*)eng->d_q, (__half*)eng->d_gate, k_cache, v_cache,
@@ -2652,7 +2771,8 @@ static bool enqueue_trunk_forward(
     bool record_df_taps = false,
     bool compute_argmax = true,
     bool keep_r_bf16 = false,
-    bool* out_r_is_bf16 = nullptr)
+    bool* out_r_is_bf16 = nullptr,
+    const DFlash2TreeVerifyState* df_tvst = nullptr)
 {
     if (out_r_is_bf16) *out_r_is_bf16 = false;
     const uint32_t E = eng->cfg.hidden_size;
@@ -2700,7 +2820,7 @@ static bool enqueue_trunk_forward(
                 CUDA_CHECK(cudaMemcpyAsync(d_r_before, eng->d_R, (size_t)T * hc_dim * sizeof(float),
                                            cudaMemcpyDeviceToDevice, eng->stream));
             }
-            if (!run_ple_block(eng, eng->d_R, T, d_tokens, ctrl, take_snaps, sess, df_verify)) {
+            if (!run_ple_block(eng, eng->d_R, T, d_tokens, ctrl, take_snaps, sess, df_verify, df_tvst)) {
                 if (d_r_before) cudaFree(d_r_before);
                 return false;
             }
@@ -2790,12 +2910,13 @@ static bool enqueue_trunk_forward(
                                pos0, T, ctrl, false, nullptr,
                                fuse_mlp_hc ? &blk_mode : nullptr,
                                fuse_mlp_hc ? &blk_w_scales : nullptr,
-                               attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, pt, kbs, vbs)) return false;
+                               attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, pt, kbs, vbs,
+                               il, df_tvst)) return false;
         } else {
             if (!run_gdn_block(eng, il, lw.gdn, T, take_snaps, sess,
                                fuse_mlp_hc ? &blk_mode : nullptr,
                                fuse_mlp_hc ? &blk_w_scales : nullptr,
-                               attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, df_verify)) return false;
+                               attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, df_verify, df_tvst)) return false;
         }
 
         HcMixFusedOut mlp_hc_out{};
@@ -5470,6 +5591,38 @@ static bool enqueue_df_commit_state(Qwen4Engine* eng) {
     return true;
 }
 
+static bool enqueue_df_tree_commit_state(Qwen4Engine* eng) {
+    const uint32_t Hk = eng->cfg.lin_num_k_heads;
+    const uint32_t Hv = eng->cfg.lin_num_v_heads;
+    const uint32_t Dl = eng->cfg.lin_head_dim;
+
+    if (eng->num_gdn_layers > 0u && eng->d_df_gdn_rec_delta != nullptr) {
+        if (!launch_dflash2_tree_gdn_commit_recovery(
+                eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled,
+                eng->d_df_gdn_rec_delta, eng->d_df_gdn_rec_k, eng->d_df_gdn_rec_decay,
+                eng->d_df_tvst, eng->num_gdn_layers, Hk, Hv, Dl, eng->stream,
+                eng->opts.gdn_state_bf16)) {
+            return false;
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    const uint32_t ple_hist_frames = (eng->cfg.ple_layer_id >= 0) ? eng->cfg.ple_hist_frames() : 0u;
+    const uint32_t ple_ngram_size  = (eng->cfg.ple_layer_id >= 0) ? eng->cfg.ple_ngram_size : 0u;
+    launch_dflash2_tree_commit_conv_ple(
+        eng->d_gdn_hist_ptrs, eng->d_df_gdn_saved_raw,
+        eng->num_gdn_layers, eng->cfg.lin_conv_dim(), eng->cfg.lin_conv_k,
+        eng->d_ple_hist, eng->d_df_ple_saved_normed, eng->cfg.hc_dim(), ple_hist_frames,
+        eng->d_ple_prev, eng->d_df_tvst, ple_ngram_size, eng->stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (eng->num_qsa_layers > 0u && eng->d_df_tree_k != nullptr) {
+        launch_dflash2_tree_qsa_commit_kv(eng->df_qsa_tree_commit_args, eng->d_df_tvst, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    return true;
+}
+
 /* ============================================================================
  * Arena Initialization & Teardown
  * ============================================================================ */
@@ -5487,6 +5640,8 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
 
     eng->max_batch = std::max(1u, std::min(MAX_BATCH_SESSIONS, eng->opts.max_batch));
     const bool want_df_verify = (!eng->opts.dflash2_dir.empty() || eng->opts.suffix_spec);
+    const bool want_df_tree   = (want_df_verify && !eng->opts.paged_kv &&
+                                 c.head_dim == 256u && c.num_attn_heads == 8u * c.num_kv_heads);
     const bool want_batch_df  = (want_df_verify && eng->max_batch > 1u);
     const bool want_batch_mtp = (eng->mtp.present && eng->max_batch > 1u && eng->opts.mtp_depth > 0u);
     const uint32_t cfg_mtp_cap = (eng->opts.batch_mtp_cap > 0u)
@@ -5495,7 +5650,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     eng->mtp_batch_cap = want_batch_mtp ? std::min(eng->max_batch, cfg_mtp_cap) : 1u;
     eng->mtp_slot_cap  = want_batch_mtp ? eng->max_batch : 1u;
     eng->df_batch_cap  = want_batch_df  ? std::min(eng->max_batch, DFLASH2_MAX_BATCH) : 1u;
-    const uint32_t B_cap = std::max({want_df_verify ? DFLASH2_MAX_BLOCK : 4u,
+    const uint32_t B_cap = std::max({want_df_verify ? (want_df_tree ? DFLASH2_MAX_TREE : DFLASH2_MAX_BLOCK) : 4u,
                                      eng->max_batch,
                                      want_batch_mtp ? (2u * eng->mtp_batch_cap) : 0u,
                                      want_batch_df  ? (eng->df_batch_cap * DFLASH2_MAX_BLOCK) : 0u});
@@ -5956,13 +6111,15 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 CUDA_CHECK(cudaMemcpy(eng->d_gdn_hist_ptrs,   h_hist_ptrs.data(),  h_hist_ptrs.size() * sizeof(float*), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(eng->d_gdn_vhead_tiled, h_tiled.data(),      h_tiled.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
             }
-            if (!dev_alloc(eng, &eng->d_df_gdn_rec_delta, (uint64_t)eng->num_gdn_layers * DFLASH2_MAX_BLOCK * c.lin_num_v_heads * c.lin_head_dim, true)) return false;
-            if (!dev_alloc(eng, &eng->d_df_gdn_rec_k,     (uint64_t)eng->num_gdn_layers * DFLASH2_MAX_BLOCK * c.lin_num_k_heads * c.lin_head_dim, true)) return false;
-            if (!dev_alloc(eng, &eng->d_df_gdn_rec_decay, (uint64_t)eng->num_gdn_layers * DFLASH2_MAX_BLOCK * c.lin_num_v_heads, true)) return false;
-            if (!dev_alloc(eng, &eng->d_df_gdn_saved_raw, (uint64_t)eng->num_gdn_layers * DFLASH2_MAX_BLOCK * c.lin_conv_dim(), true)) return false;
+            const uint64_t df_rec_rows = want_df_tree ? DFLASH2_MAX_TREE : DFLASH2_MAX_BLOCK;
+            if (!dev_alloc(eng, &eng->d_df_gdn_rec_delta, (uint64_t)eng->num_gdn_layers * df_rec_rows * c.lin_num_v_heads * c.lin_head_dim, true)) return false;
+            if (!dev_alloc(eng, &eng->d_df_gdn_rec_k,     (uint64_t)eng->num_gdn_layers * df_rec_rows * c.lin_num_k_heads * c.lin_head_dim, true)) return false;
+            if (!dev_alloc(eng, &eng->d_df_gdn_rec_decay, (uint64_t)eng->num_gdn_layers * df_rec_rows * c.lin_num_v_heads, true)) return false;
+            if (!dev_alloc(eng, &eng->d_df_gdn_saved_raw, (uint64_t)eng->num_gdn_layers * df_rec_rows * c.lin_conv_dim(), true)) return false;
         }
         if (c.ple_layer_id >= 0) {
-            if (!dev_alloc(eng, &eng->d_df_ple_saved_normed, (uint64_t)DFLASH2_MAX_BLOCK * hc_dim, true)) return false;
+            const uint64_t df_rec_rows = want_df_tree ? DFLASH2_MAX_TREE : DFLASH2_MAX_BLOCK;
+            if (!dev_alloc(eng, &eng->d_df_ple_saved_normed, df_rec_rows * hc_dim, true)) return false;
         }
         if (!dev_alloc(eng, &eng->d_df_vst, 1ull, true)) return false;
         CUDA_CHECK(cudaHostAlloc(&eng->h_df_vst_pinned, sizeof(DFlash2VerifyState), cudaHostAllocDefault));
@@ -5973,6 +6130,111 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         if (!dev_alloc(eng, &eng->d_df_n_acc, 1ull, true)) return false;
         CUDA_CHECK(cudaEventCreateWithFlags(&eng->ev_df_verify_done, cudaEventDisableTiming));
         eng->df_verify_ready = true;
+
+        if (want_df_tree) {
+            if (!dev_alloc(eng, &eng->d_df_tvst, 1ull, true)) return false;
+            CUDA_CHECK(cudaHostAlloc(&eng->h_df_tvst_pinned, sizeof(DFlash2TreeVerifyState), cudaHostAllocDefault));
+            eng->owned_host_ptrs.push_back(eng->h_df_tvst_pinned);
+            if (!dev_alloc(eng, &eng->d_df_tree_sw_in, 1ull, true)) return false;
+            CUDA_CHECK(cudaHostAlloc(&eng->h_df_tree_sw_in_pinned, sizeof(DFlash2TreeSwitchInput), cudaHostAllocDefault));
+            eng->owned_host_ptrs.push_back(eng->h_df_tree_sw_in_pinned);
+            if (!dev_alloc(eng, &eng->d_df_tree_bctrl, 1ull, true)) return false;
+
+            eng->qsa_layer_idx.assign(c.num_layers, -1);
+            eng->num_qsa_layers = 0u;
+            for (uint32_t il = 0; il < c.num_layers; ++il) {
+                if (eng->layers[il].is_full_attn) {
+                    eng->qsa_layer_idx[il] = (int32_t)(eng->num_qsa_layers++);
+                }
+            }
+            if (eng->num_qsa_layers > 0u) {
+                const uint64_t kv_row_b    = kv_nvfp4 ? (c.head_dim >> 1)
+                                           : (kv_fp8_eff ? c.head_dim : (c.head_dim * sizeof(__half)));
+                const uint64_t total_slots = (uint64_t)eng->num_qsa_layers * DFLASH2_MAX_TREE * c.num_kv_heads;
+                if (!dev_alloc(eng, (uint8_t**)&eng->d_df_tree_k, total_slots * kv_row_b, true)) return false;
+                if (!dev_alloc(eng, (uint8_t**)&eng->d_df_tree_v, total_slots * kv_row_b, true)) return false;
+                if (kv_fp8_eff || kv_nvfp4) {
+                    if (!dev_alloc(eng, &eng->d_df_tree_ks, total_slots, true)) return false;
+                    if (!dev_alloc(eng, &eng->d_df_tree_vs, total_slots, true)) return false;
+                }
+                if (kv_nvfp4) {
+                    if (!dev_alloc(eng, &eng->d_df_tree_kbs, total_slots * (c.head_dim >> 4), true)) return false;
+                    if (!dev_alloc(eng, &eng->d_df_tree_vbs, total_slots * (c.head_dim >> 4), true)) return false;
+                }
+                if (!dev_alloc(eng, &eng->d_df_tree_ik, (uint64_t)eng->num_qsa_layers * DFLASH2_MAX_TREE * c.indexer_head_dim, true)) return false;
+
+                std::vector<void*>        h_kc(eng->num_qsa_layers), h_vc(eng->num_qsa_layers);
+                std::vector<float*>       h_ks(eng->num_qsa_layers, nullptr), h_vs(eng->num_qsa_layers, nullptr);
+                std::vector<uint8_t*>     h_kbs(eng->num_qsa_layers, nullptr), h_vbs(eng->num_qsa_layers, nullptr);
+                std::vector<float*>       h_ik(eng->num_qsa_layers);
+                std::vector<void*>        h_bk(eng->num_qsa_layers);
+                std::vector<float*>       h_bks(eng->num_qsa_layers, nullptr);
+                std::vector<const float*> h_ikn(eng->num_qsa_layers);
+                for (uint32_t il = 0; il < c.num_layers; ++il) {
+                    const int32_t q = eng->qsa_layer_idx[il];
+                    if (q < 0) continue;
+                    h_kc[q]  = eng->d_k_cache[il];
+                    h_vc[q]  = eng->d_v_cache[il];
+                    h_ks[q]  = eng->d_k_scale[il];
+                    h_vs[q]  = eng->d_v_scale[il];
+                    h_kbs[q] = eng->d_k_bscale[il];
+                    h_vbs[q] = eng->d_v_bscale[il];
+                    h_ik[q]  = eng->d_ik_cache[il];
+                    h_bk[q]  = eng->d_block_key[il];
+                    h_bks[q] = eng->d_block_key_scale[il];
+                    h_ikn[q] = eng->layers[il].qsa.idx_k_norm;
+                }
+                if (!dev_alloc(eng, &eng->d_qsa_k_caches,     eng->num_qsa_layers, false)) return false;
+                if (!dev_alloc(eng, &eng->d_qsa_v_caches,     eng->num_qsa_layers, false)) return false;
+                if (!dev_alloc(eng, &eng->d_qsa_k_scales,     eng->num_qsa_layers, false)) return false;
+                if (!dev_alloc(eng, &eng->d_qsa_v_scales,     eng->num_qsa_layers, false)) return false;
+                if (!dev_alloc(eng, &eng->d_qsa_k_bscales,    eng->num_qsa_layers, false)) return false;
+                if (!dev_alloc(eng, &eng->d_qsa_v_bscales,    eng->num_qsa_layers, false)) return false;
+                if (!dev_alloc(eng, &eng->d_qsa_ik_caches,    eng->num_qsa_layers, false)) return false;
+                if (!dev_alloc(eng, &eng->d_qsa_block_keys,   eng->num_qsa_layers, false)) return false;
+                if (!dev_alloc(eng, &eng->d_qsa_block_scales, eng->num_qsa_layers, false)) return false;
+                if (!dev_alloc(eng, &eng->d_qsa_idx_k_norms,  eng->num_qsa_layers, false)) return false;
+                CUDA_CHECK(cudaMemcpy(eng->d_qsa_k_caches,     h_kc.data(),  h_kc.size()  * sizeof(void*),        cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_qsa_v_caches,     h_vc.data(),  h_vc.size()  * sizeof(void*),        cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_qsa_k_scales,     h_ks.data(),  h_ks.size()  * sizeof(float*),       cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_qsa_v_scales,     h_vs.data(),  h_vs.size()  * sizeof(float*),       cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_qsa_k_bscales,    h_kbs.data(), h_kbs.size() * sizeof(uint8_t*),     cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_qsa_v_bscales,    h_vbs.data(), h_vbs.size() * sizeof(uint8_t*),     cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_qsa_ik_caches,    h_ik.data(),  h_ik.size()  * sizeof(float*),       cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_qsa_block_keys,   h_bk.data(),  h_bk.size()  * sizeof(void*),        cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_qsa_block_scales, h_bks.data(), h_bks.size() * sizeof(float*),       cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng->d_qsa_idx_k_norms,  h_ikn.data(), h_ikn.size() * sizeof(const float*), cudaMemcpyHostToDevice));
+
+                DFlash2QsaTreeCommitArgs& qa = eng->df_qsa_tree_commit_args;
+                qa.k_caches     = eng->d_qsa_k_caches;
+                qa.v_caches     = eng->d_qsa_v_caches;
+                qa.k_scales     = eng->d_qsa_k_scales;
+                qa.v_scales     = eng->d_qsa_v_scales;
+                qa.k_bscales    = eng->d_qsa_k_bscales;
+                qa.v_bscales    = eng->d_qsa_v_bscales;
+                qa.ik_caches    = eng->d_qsa_ik_caches;
+                qa.block_keys   = eng->d_qsa_block_keys;
+                qa.block_scales = eng->d_qsa_block_scales;
+                qa.idx_k_norms  = eng->d_qsa_idx_k_norms;
+                qa.tree_k       = eng->d_df_tree_k;
+                qa.tree_v       = eng->d_df_tree_v;
+                qa.tree_ks      = eng->d_df_tree_ks;
+                qa.tree_vs      = eng->d_df_tree_vs;
+                qa.tree_kbs     = eng->d_df_tree_kbs;
+                qa.tree_vbs     = eng->d_df_tree_vbs;
+                qa.tree_ik      = eng->d_df_tree_ik;
+                qa.num_qsa      = eng->num_qsa_layers;
+                qa.Hkv          = c.num_kv_heads;
+                qa.D            = c.head_dim;
+                qa.Di           = c.indexer_head_dim;
+                qa.ratio        = c.indexer_compress_ratio;
+                qa.ik_ring_mask = eng->ik_ring_mask;
+                qa.kv_mode      = kv_nvfp4 ? 2 : (kv_fp8_eff ? 1 : 0);
+                qa.idx_fp8      = eng->opts.indexer_fp8;
+                qa.rms_norm_eps = c.rms_norm_eps;
+                qa.rope         = make_rope_args(c.n_rot, c.rope_theta);
+            }
+        }
 
         if (want_batch_df) {
             const uint64_t MB_df = eng->df_batch_cap;
@@ -6189,6 +6451,8 @@ void qwen4_engine_free(Qwen4Engine* eng) {
             }
         }
     }
+    if (eng->df_tree_switch_graph_exec) cudaGraphExecDestroy(eng->df_tree_switch_graph_exec);
+    if (eng->df_tree_switch_graph) cudaGraphDestroy(eng->df_tree_switch_graph);
     if (eng->df_switch_graph_exec) cudaGraphExecDestroy(eng->df_switch_graph_exec);
     if (eng->df_switch_graph) cudaGraphDestroy(eng->df_switch_graph);
     if (eng->dflash2) dflash2_free(eng->dflash2);
@@ -8328,6 +8592,159 @@ static bool ensure_df_switch_graph_captured(Qwen4Engine* eng, double* out_captur
 #endif
 }
 
+static bool ensure_df_tree_switch_graph_captured(Qwen4Engine* eng, double* out_capture_ms = nullptr) {
+#if CUDART_VERSION >= 12080
+    if (!eng->opts.use_cuda_graph || !eng->dflash2 || !eng->d_df_tvst || !eng->d_df_tree_sw_in ||
+        eng->df_tree_switch_graph_captured) {
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+    const double t0 = now_sec();
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+    cudaGraph_t graph = nullptr;
+    if (cudaGraphCreate(&graph, 0) != cudaSuccess) {
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+
+    cudaGraphConditionalHandle handle{};
+    if (cudaGraphConditionalHandleCreate(&handle, graph, 0, 0) != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+
+    cudaGraph_t bodies[DFLASH2_MAX_TREE] = {};
+    bool ok = true;
+
+    if (cudaStreamBeginCaptureToGraph(eng->stream, graph, nullptr, nullptr, 0,
+                                      cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+
+    launch_dflash2_tree_switch_select_prep(
+        handle, eng->d_df_tvst, eng->dflash2, eng->d_df_tree_sw_in,
+        eng->d_ctrl, eng->d_df_tree_bctrl, eng->stream);
+
+    cudaStreamCaptureStatus cap_status{};
+    cudaGraph_t cap_g = nullptr;
+    const cudaGraphNode_t* deps = nullptr;
+    size_t dep_count = 0;
+#if CUDART_VERSION >= 13000
+    const cudaGraphEdgeData* edges = nullptr;
+    cudaError_t info_err = cudaStreamGetCaptureInfo(
+        eng->stream, &cap_status, nullptr, &cap_g, &deps, &edges, &dep_count);
+#else
+    cudaError_t info_err = cudaStreamGetCaptureInfo(
+        eng->stream, &cap_status, nullptr, &cap_g, &deps, &dep_count);
+#endif
+    if (info_err != cudaSuccess) {
+        ok = false;
+    } else {
+        cudaGraphNodeParams params{};
+        params.type = cudaGraphNodeTypeConditional;
+        params.conditional.handle = handle;
+        params.conditional.type = cudaGraphCondTypeSwitch;
+        params.conditional.size = DFLASH2_MAX_TREE;
+        cudaGraphNode_t node = nullptr;
+#if CUDART_VERSION >= 13000
+        cudaError_t add_err = cudaGraphAddNode(&node, cap_g, deps, edges, dep_count, &params);
+        if (add_err == cudaSuccess) {
+            for (uint32_t b = 0; b < DFLASH2_MAX_TREE; ++b) bodies[b] = params.conditional.phGraph_out[b];
+            add_err = cudaStreamUpdateCaptureDependencies(
+                eng->stream, &node, nullptr, 1, cudaStreamSetCaptureDependencies);
+        }
+#else
+        cudaError_t add_err = cudaGraphAddNode(&node, cap_g, deps, dep_count, &params);
+        if (add_err == cudaSuccess) {
+            for (uint32_t b = 0; b < DFLASH2_MAX_TREE; ++b) bodies[b] = params.conditional.phGraph_out[b];
+            add_err = cudaStreamUpdateCaptureDependencies(
+                eng->stream, &node, 1, cudaStreamSetCaptureDependencies);
+        }
+#endif
+        if (add_err != cudaSuccess) ok = false;
+    }
+
+    cudaGraph_t out_g = nullptr;
+    cudaError_t end_err = cudaStreamEndCapture(eng->stream, &out_g);
+    if (!ok || end_err != cudaSuccess) {
+        fprintf(stderr, "qwen4_engine: DFlash2 Tree SWITCH head capture failed (%s), falling back to linear\n",
+                cudaGetErrorString(end_err));
+        cudaGraphDestroy(graph);
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+
+    /* Capture all 16 verify branches T in [1..16] directly into SWITCH child graphs */
+    for (uint32_t b = 0; ok && b < DFLASH2_MAX_TREE; ++b) {
+        if (cudaStreamBeginCaptureToGraph(eng->stream, bodies[b], nullptr, nullptr, 0,
+                                          cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        if (b == 0u) {
+            ok = enqueue_trunk_forward(
+                eng, 0u, 1u, nullptr, eng->d_ctrl,
+                true, false, false, eng->pruned_ready, eng->d_df_tvst->ver_argmax,
+                0u, false, true);
+            if (ok) {
+                launch_dflash2_tree_eval_accept(eng->d_df_tvst, eng->d_df_n_acc, 1u, eng->stream,
+                                                eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
+            }
+        } else {
+            const uint32_t T_br = b + 1u;
+            ok = enqueue_trunk_forward(
+                eng, 0u, T_br, eng->d_df_tvst->vtoks, eng->d_ctrl,
+                true, true, false, eng->pruned_ready, eng->d_df_tvst->ver_argmax,
+                0u, true, true, true, false, nullptr, eng->d_df_tvst);
+            if (ok) {
+                launch_dflash2_tree_eval_accept(eng->d_df_tvst, eng->d_df_n_acc, T_br, eng->stream,
+                                                eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
+                ok = enqueue_df_tree_commit_state(eng);
+            }
+        }
+        cudaGraph_t bout = nullptr;
+        cudaError_t berr = cudaStreamEndCapture(eng->stream, &bout);
+        if (!ok || berr != cudaSuccess) {
+            fprintf(stderr, "qwen4_engine: DFlash2 Tree SWITCH branch T=%u capture failed (%s), falling back to linear\n",
+                    b + 1u, cudaGetErrorString(berr));
+            ok = false;
+            break;
+        }
+    }
+
+    if (!ok) {
+        cudaGraphDestroy(graph);
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+
+    cudaGraphExec_t exec = nullptr;
+    cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0);
+    if (inst_err != cudaSuccess) {
+        fprintf(stderr, "qwen4_engine: DFlash2 Tree SWITCH instantiate failed (%s), falling back to linear\n",
+                cudaGetErrorString(inst_err));
+        cudaGraphDestroy(graph);
+        if (out_capture_ms) *out_capture_ms = 0.0;
+        return true;
+    }
+    CUDA_CHECK(cudaGraphUpload(exec, eng->stream));
+    eng->df_tree_switch_graph = graph;
+    eng->df_tree_switch_graph_exec = exec;
+    eng->df_tree_switch_graph_captured = true;
+    if (!eng->in_warmup_capture) eng->lazy_graph_captures += 1ull;
+    if (out_capture_ms) *out_capture_ms = (now_sec() - t0) * 1e3;
+    return true;
+#else
+    (void)eng;
+    if (out_capture_ms) *out_capture_ms = 0.0;
+    return true;
+#endif
+}
+
 static bool ensure_decode_graph_captured(Qwen4Engine* eng, double* out_capture_ms = nullptr) {
     if (!eng->opts.use_cuda_graph || eng->graph_captured) {
         if (out_capture_ms) *out_capture_ms = 0.0;
@@ -8747,6 +9164,15 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
 
     /* Pre-capture CUDA Graph before timed decode interval (capture records ops without mutating state) */
     const bool want_dump_decode_logits = (dump_fp != nullptr && dump_all_steps);
+    const bool use_tree =
+        use_dflash2 && !use_mtp_fallback && !eng->opts.paged_kv &&
+        eng->cfg.head_dim == 256u && eng->cfg.num_attn_heads == 8u * eng->cfg.num_kv_heads &&
+        eng->d_df_tvst != nullptr &&
+        (eng->opts.dflash2_tree_cap > 0 || (eng->opts.dflash2_tree_cap < 0 && eng->opts.dflash2_adaptive));
+    const uint32_t tree_T_cap =
+        (eng->opts.dflash2_tree_cap > 0)
+        ? std::min<uint32_t>((uint32_t)eng->opts.dflash2_tree_cap, DFLASH2_MAX_TREE)
+        : DFLASH2_MAX_TREE;
     if (eng->opts.use_cuda_graph && !use_mtp && !use_df_loop && max_new_tokens > 1u && !eng->graph_captured) {
         double cap_ms = 0.0;
         if (!ensure_decode_graph_captured(eng, &cap_ms)) {
@@ -8761,7 +9187,15 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
             return false;
         }
         if (use_dflash2 && max_new_tokens > 1u) {
-            if (!eng->df_switch_graph_captured) {
+            if (use_tree && !eng->df_tree_switch_graph_captured) {
+                double ct = 0.0;
+                if (!ensure_df_tree_switch_graph_captured(eng, &ct)) {
+                    if (dump_fp) fclose(dump_fp);
+                    return false;
+                }
+                c2 += ct;
+            }
+            if (!use_tree && !eng->df_switch_graph_captured) {
                 double cs = 0.0;
                 if (!ensure_df_switch_graph_captured(eng, &cs)) {
                     if (dump_fp) fclose(dump_fp);
@@ -8769,7 +9203,8 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                 }
                 c2 += cs;
             }
-            if (!eng->df_switch_graph_captured) {
+            if ((!use_tree && !eng->df_switch_graph_captured) ||
+                (use_tree && !eng->df_tree_switch_graph_captured)) {
                 const uint32_t k_start = eng->opts.dflash2_adaptive ? 0u : df_max_draft;
                 const uint32_t k_end   = std::min<uint32_t>(df_max_draft, max_new_tokens - 1u);
                 for (uint32_t kc = k_start; kc <= k_end; ++kc) {
@@ -8936,6 +9371,214 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                     return false;
                 }
                 continue;
+            }
+
+            /* Lossless Multi-Branch / Forked Tree Verify (CUDA 13.5 Conditional SWITCH + 1-Round-Ahead Overlap, or Eager!) */
+            const bool use_tree_round =
+                use_tree && !suffix_hit && !want_verify_logits &&
+                (!eng->opts.use_cuda_graph || eng->df_tree_switch_graph_captured);
+            if (use_tree_round) {
+                if (stats) stats->dflash2_hits += 1u;
+                const uint32_t tree_T_min = eng->opts.dflash2_adaptive ? 1u : tree_T_cap;
+                if (eng->opts.use_cuda_graph && eng->df_tree_switch_graph_captured) {
+                    const uint32_t cur_ev = draft_ev_idx;
+                    if (!draft_precomputed) {
+                        if (stats && eng->ev_df_draft_start[cur_ev] && eng->ev_df_draft_end[cur_ev]) {
+                            CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_start[cur_ev], eng->stream));
+                            draft_ev_valid[cur_ev] = true;
+                        }
+                        if (!dflash2_propose(eng->dflash2, cur_tok, (int64_t)pos0, eng->stream)) {
+                            if (dump_fp) fclose(dump_fp);
+                            return false;
+                        }
+                        if (draft_ev_valid[cur_ev]) {
+                            CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_end[cur_ev], eng->stream));
+                        }
+                    }
+                    draft_precomputed = false;
+
+                    eng->h_df_tree_sw_in_pinned->anchor_token = cur_tok;
+                    eng->h_df_tree_sw_in_pinned->pos0         = pos0;
+                    eng->h_df_tree_sw_in_pinned->kd_max       = kd_max;
+                    eng->h_df_tree_sw_in_pinned->tree_T_min   = tree_T_min;
+                    eng->h_df_tree_sw_in_pinned->tree_T_max   = tree_T_cap;
+                    CUDA_CHECK(cudaMemcpyAsync(eng->d_df_tree_sw_in, eng->h_df_tree_sw_in_pinned,
+                                               sizeof(DFlash2TreeSwitchInput), cudaMemcpyHostToDevice, eng->stream));
+                    CUDA_CHECK(cudaGraphLaunch(eng->df_tree_switch_graph_exec, eng->stream));
+                    CUDA_CHECK(cudaMemcpyAsync(eng->h_df_tvst_pinned, eng->d_df_tvst,
+                                               sizeof(DFlash2TreeVerifyState), cudaMemcpyDeviceToHost, eng->stream));
+                    CUDA_CHECK(cudaEventRecord(eng->ev_df_verify_done, eng->stream));
+
+                    const bool do_overlap =
+                        (remaining > df_max_draft + 1u) &&
+                        (room > df_max_draft + 1u);
+                    if (do_overlap) {
+                        if (!dflash2_commit_taps_tree_from_vst_and_prep(
+                                eng->dflash2, eng->d_df_tvst, eng->d_dflash2_taps, eng->stream)) {
+                            if (dump_fp) fclose(dump_fp);
+                            return false;
+                        }
+                        const uint32_t next_ev = cur_ev ^ 1u;
+                        if (stats && eng->ev_df_draft_start[next_ev] && eng->ev_df_draft_end[next_ev]) {
+                            CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_start[next_ev], eng->stream));
+                            draft_ev_valid[next_ev] = true;
+                        }
+                        if (!dflash2_launch_draft_only(eng->dflash2, eng->stream)) {
+                            if (dump_fp) fclose(dump_fp);
+                            return false;
+                        }
+                        if (draft_ev_valid[next_ev]) {
+                            CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_end[next_ev], eng->stream));
+                        }
+                        draft_precomputed = true;
+                        draft_ev_idx = next_ev;
+                    }
+
+                    CUDA_CHECK(cudaEventSynchronize(eng->ev_df_verify_done));
+
+                    if (draft_ev_valid[cur_ev]) {
+                        float dms = 0.0f;
+                        if (cudaEventElapsedTime(&dms, eng->ev_df_draft_start[cur_ev], eng->ev_df_draft_end[cur_ev]) == cudaSuccess) {
+                            stats->dflash2_draft_ms += (double)dms;
+                        }
+                        draft_ev_valid[cur_ev] = false;
+                    }
+
+                    const uint32_t T_tot = eng->h_df_tvst_pinned->T_tot;
+                    const uint32_t n_acc = eng->h_df_tvst_pinned->n_acc;
+                    if (stats) {
+                        stats->mtp_drafted  += (T_tot > 0u) ? (T_tot - 1u) : 0u;
+                        stats->mtp_accepted += n_acc;
+                        stats->mtp_cycles   += 1u;
+                    }
+
+                    eng->pos = pos0 + n_acc + 1u;
+                    if (use_suffix) {
+                        eng->suffix_index.append((int)(pos0 + 1u), eng->h_df_tvst_pinned->accepted_tokens, n_acc + 1u);
+                    }
+
+                    bool hit_eos = false;
+                    for (uint32_t i = 0; i <= n_acc && output_tokens.size() < max_new_tokens; ++i) {
+                        const int32_t tok = eng->h_df_tvst_pinned->accepted_tokens[i];
+                        output_tokens.push_back(tok);
+                        cur_tok = tok;
+                        if (qwen4_is_eos_token(tok, eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1)) {
+                            hit_eos = true;
+                            break;
+                        }
+                    }
+                    if (hit_eos || output_tokens.size() >= max_new_tokens || eng->pos >= eng->opts.max_ctx) break;
+
+                    if (!do_overlap) {
+                        if (!dflash2_commit_taps_tree_from_vst_and_prep(
+                                eng->dflash2, eng->d_df_tvst, eng->d_dflash2_taps, eng->stream)) {
+                            if (dump_fp) fclose(dump_fp);
+                            return false;
+                        }
+                    }
+                    continue;
+                } else {
+                    /* Eager tree verify (identical GPU math to SWITCH tree for 0-diff parity!) */
+                    draft_precomputed = false;
+                    draft_ev_valid[0] = false;
+                    draft_ev_valid[1] = false;
+                    bool timed_draft_t = false;
+                    if (stats && eng->ev_df_draft_start[0] && eng->ev_df_draft_end[0]) {
+                        CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_start[0], eng->stream));
+                        timed_draft_t = true;
+                    }
+                    if (!dflash2_propose(eng->dflash2, cur_tok, (int64_t)pos0, eng->stream)) {
+                        if (dump_fp) fclose(dump_fp);
+                        return false;
+                    }
+                    if (timed_draft_t) {
+                        CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_end[0], eng->stream));
+                    }
+
+                    eng->h_df_tree_sw_in_pinned->anchor_token = cur_tok;
+                    eng->h_df_tree_sw_in_pinned->pos0         = pos0;
+                    eng->h_df_tree_sw_in_pinned->kd_max       = kd_max;
+                    eng->h_df_tree_sw_in_pinned->tree_T_min   = tree_T_min;
+                    eng->h_df_tree_sw_in_pinned->tree_T_max   = tree_T_cap;
+                    CUDA_CHECK(cudaMemcpyAsync(eng->d_df_tree_sw_in, eng->h_df_tree_sw_in_pinned,
+                                               sizeof(DFlash2TreeSwitchInput), cudaMemcpyHostToDevice, eng->stream));
+                    launch_dflash2_tree_prep_eager(
+                        eng->d_df_tvst, eng->dflash2, eng->d_df_tree_sw_in,
+                        eng->d_ctrl, eng->d_df_tree_bctrl, eng->stream);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaMemcpyAsync(eng->h_df_tvst_pinned, eng->d_df_tvst,
+                                               sizeof(DFlash2TreeVerifyState), cudaMemcpyDeviceToHost, eng->stream));
+                    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+                    if (timed_draft_t) {
+                        float dms = 0.0f;
+                        if (cudaEventElapsedTime(&dms, eng->ev_df_draft_start[0], eng->ev_df_draft_end[0]) == cudaSuccess) {
+                            stats->dflash2_draft_ms += (double)dms;
+                        }
+                    }
+
+                    const uint32_t T_tot = eng->h_df_tvst_pinned->T_tot;
+                    if (T_tot <= 1u) {
+                        if (!enqueue_trunk_forward(
+                                eng, 0u, 1u, nullptr, eng->d_ctrl,
+                                true, false, false, eng->pruned_ready, eng->d_df_tvst->ver_argmax,
+                                0u, false, true)) {
+                            if (dump_fp) fclose(dump_fp);
+                            return false;
+                        }
+                        launch_dflash2_tree_eval_accept(eng->d_df_tvst, eng->d_df_n_acc, 1u, eng->stream,
+                                                        eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
+                    } else {
+                        if (!enqueue_trunk_forward(
+                                eng, 0u, T_tot, eng->d_df_tvst->vtoks, eng->d_ctrl,
+                                true, true, false, eng->pruned_ready, eng->d_df_tvst->ver_argmax,
+                                0u, true, true, true, false, nullptr, eng->d_df_tvst)) {
+                            if (dump_fp) fclose(dump_fp);
+                            return false;
+                        }
+                        launch_dflash2_tree_eval_accept(eng->d_df_tvst, eng->d_df_n_acc, T_tot, eng->stream,
+                                                        eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1);
+                        if (!enqueue_df_tree_commit_state(eng)) {
+                            if (dump_fp) fclose(dump_fp);
+                            return false;
+                        }
+                    }
+
+                    CUDA_CHECK(cudaMemcpyAsync(eng->h_df_tvst_pinned, eng->d_df_tvst,
+                                               sizeof(DFlash2TreeVerifyState), cudaMemcpyDeviceToHost, eng->stream));
+                    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+                    const uint32_t n_acc = eng->h_df_tvst_pinned->n_acc;
+                    if (stats) {
+                        stats->mtp_drafted  += (T_tot > 0u) ? (T_tot - 1u) : 0u;
+                        stats->mtp_accepted += n_acc;
+                        stats->mtp_cycles   += 1u;
+                    }
+
+                    eng->pos = pos0 + n_acc + 1u;
+                    if (use_suffix) {
+                        eng->suffix_index.append((int)(pos0 + 1u), eng->h_df_tvst_pinned->accepted_tokens, n_acc + 1u);
+                    }
+
+                    bool hit_eos = false;
+                    for (uint32_t i = 0; i <= n_acc && output_tokens.size() < max_new_tokens; ++i) {
+                        const int32_t tok = eng->h_df_tvst_pinned->accepted_tokens[i];
+                        output_tokens.push_back(tok);
+                        cur_tok = tok;
+                        if (qwen4_is_eos_token(tok, eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1)) {
+                            hit_eos = true;
+                            break;
+                        }
+                    }
+                    if (hit_eos || output_tokens.size() >= max_new_tokens || eng->pos >= eng->opts.max_ctx) break;
+
+                    if (!dflash2_commit_taps_tree_from_vst_and_prep(
+                            eng->dflash2, eng->d_df_tvst, eng->d_dflash2_taps, eng->stream)) {
+                        if (dump_fp) fclose(dump_fp);
+                        return false;
+                    }
+                    continue;
+                }
             }
 
             /* Fast CUDA 13.5 Conditional SWITCH Graph + 1-Round-Ahead Async Overlap path! */
