@@ -9760,15 +9760,11 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
 
                     const uint32_t T_tot = eng->h_df_tvst_pinned->T_tot;
                     const uint32_t n_acc = eng->h_df_tvst_pinned->n_acc;
-                    if (!suffix_hit && eng->h_df_tvst_pinned->pred_exp_acc >= 0.45f) {
+                    if (!suffix_hit && eng->h_df_tvst_pinned->pred_exp_acc >= 0.40f) {
                         ++tree_cycles_seen;
                         tree_ewma_acc = 0.85f * tree_ewma_acc + 0.15f * (float)n_acc;
-                        if (tree_cycles_seen >= 8u && tree_ewma_acc < 1.45f) {
-                            const float ratio = std::max(0.68f, std::min(1.00f, (float)n_acc / (0.65f * eng->h_df_tvst_pinned->pred_exp_acc)));
-                            tree_prob_cal = std::max(0.75f, std::min(1.00f, 0.85f * tree_prob_cal + 0.15f * ratio));
-                        } else {
-                            tree_prob_cal = std::min(1.00f, tree_prob_cal + 0.05f);
-                        }
+                        const float ratio = std::max(0.68f, std::min(1.00f, ((float)n_acc + 0.35f) / (eng->h_df_tvst_pinned->pred_exp_acc + 0.35f)));
+                        tree_prob_cal = std::max(0.72f, std::min(1.00f, 0.85f * tree_prob_cal + 0.15f * ratio));
                     }
                     if (stats) {
                         stats->mtp_drafted  += (T_tot > 0u) ? (T_tot - 1u) : 0u;
@@ -9887,15 +9883,11 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
 
                     const uint32_t n_acc = eng->h_df_tvst_pinned->n_acc;
-                    if (!suffix_hit && eng->h_df_tvst_pinned->pred_exp_acc >= 0.45f) {
+                    if (!suffix_hit && eng->h_df_tvst_pinned->pred_exp_acc >= 0.40f) {
                         ++tree_cycles_seen;
                         tree_ewma_acc = 0.85f * tree_ewma_acc + 0.15f * (float)n_acc;
-                        if (tree_cycles_seen >= 8u && tree_ewma_acc < 1.45f) {
-                            const float ratio = std::max(0.68f, std::min(1.00f, (float)n_acc / (0.65f * eng->h_df_tvst_pinned->pred_exp_acc)));
-                            tree_prob_cal = std::max(0.75f, std::min(1.00f, 0.85f * tree_prob_cal + 0.15f * ratio));
-                        } else {
-                            tree_prob_cal = std::min(1.00f, tree_prob_cal + 0.05f);
-                        }
+                        const float ratio = std::max(0.68f, std::min(1.00f, ((float)n_acc + 0.35f) / (eng->h_df_tvst_pinned->pred_exp_acc + 0.35f)));
+                        tree_prob_cal = std::max(0.72f, std::min(1.00f, 0.85f * tree_prob_cal + 0.15f * ratio));
                     }
                     if (stats) {
                         stats->mtp_drafted  += (T_tot > 0u) ? (T_tot - 1u) : 0u;
@@ -11147,8 +11139,8 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
                     }
                 }
                 if (!all_active_suffix && eng->h_batch_df_vst_pinned->pred_exp_acc >= 0.8f) {
-                    const float ratio = std::max(0.85f, std::min(1.05f, (float)sum_acc_active / (0.75f * eng->h_batch_df_vst_pinned->pred_exp_acc)));
-                    batch_prob_cal = std::max(0.90f, std::min(1.00f, 0.85f * batch_prob_cal + 0.15f * ratio));
+                    const float ratio = std::max(0.78f, std::min(1.00f, ((float)sum_acc_active + 0.50f) / (eng->h_batch_df_vst_pinned->pred_exp_acc + 0.50f)));
+                    batch_prob_cal = std::max(0.82f, std::min(1.00f, 0.85f * batch_prob_cal + 0.15f * ratio));
                 }
                 eng->pos = eng->session_pos[0];
                 continue;
@@ -11199,8 +11191,8 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
             if (all_active_suffix) {
                 kd = std::max(1u, std::min(kd_max, max_suf_cnt));
             } else if (eng->opts.dflash2_adaptive && ran_dflash2) {
-                const float cost_b2[8] = {15.0f, 20.5f, 23.5f, 26.5f, 29.5f, 32.5f, 35.5f, 38.0f};
-                const float cost_b4[8] = {18.5f, 23.8f, 27.8f, 31.2f, 35.2f, 38.5f, 40.5f, 42.2f};
+                const float cost_b2[8] = {14.50f, 19.60f, 21.80f, 24.80f, 27.60f, 30.20f, 32.60f, 34.90f};
+                const float cost_b4[8] = {18.00f, 23.15f, 24.81f, 29.19f, 31.90f, 34.73f, 36.55f, 38.89f};
                 const float* cost_ms   = (B <= 2u) ? cost_b2 : cost_b4;
                 float best_rate = -1.0f;
                 uint32_t best_k = 1u;
@@ -15231,8 +15223,8 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
         }
         kd = std::max(1u, std::min(kd_max, b1_rec_kd));
     } else if (eng->opts.dflash2_adaptive && ran_dflash2) {
-        const float cost_b2[8] = {15.0f, 20.5f, 23.5f, 26.5f, 29.5f, 32.5f, 35.5f, 38.0f};
-        const float cost_b4[8] = {18.5f, 23.8f, 27.8f, 31.2f, 35.2f, 38.5f, 40.5f, 42.2f};
+        const float cost_b2[8] = {14.50f, 19.60f, 21.80f, 24.80f, 27.60f, 30.20f, 32.60f, 34.90f};
+        const float cost_b4[8] = {18.00f, 23.15f, 24.81f, 29.19f, 31.90f, 34.73f, 36.55f, 38.89f};
         const float* cost_ms   = (B <= 2u) ? cost_b2 : cost_b4;
         float best_rate = -1.0f;
         uint32_t best_k = 1u;
@@ -15656,15 +15648,11 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
 
                     const uint32_t T_tot = eng->h_df_tvst_pinned->T_tot;
                     const uint32_t n_acc = eng->h_df_tvst_pinned->n_acc;
-                    if (!suffix_hit && eng->h_df_tvst_pinned->pred_exp_acc >= 0.45f) {
+                    if (!suffix_hit && eng->h_df_tvst_pinned->pred_exp_acc >= 0.40f) {
                         ++eng->slot0_tree_cycles;
                         eng->slot0_tree_ewma_acc = 0.85f * eng->slot0_tree_ewma_acc + 0.15f * (float)n_acc;
-                        if (eng->slot0_tree_cycles >= 8u && eng->slot0_tree_ewma_acc < 1.45f) {
-                            const float ratio = std::max(0.68f, std::min(1.00f, (float)n_acc / (0.65f * eng->h_df_tvst_pinned->pred_exp_acc)));
-                            eng->slot0_tree_prob_cal = std::max(0.75f, std::min(1.00f, 0.85f * eng->slot0_tree_prob_cal + 0.15f * ratio));
-                        } else {
-                            eng->slot0_tree_prob_cal = std::min(1.00f, eng->slot0_tree_prob_cal + 0.05f);
-                        }
+                        const float ratio = std::max(0.68f, std::min(1.00f, ((float)n_acc + 0.35f) / (eng->h_df_tvst_pinned->pred_exp_acc + 0.35f)));
+                        eng->slot0_tree_prob_cal = std::max(0.72f, std::min(1.00f, 0.85f * eng->slot0_tree_prob_cal + 0.15f * ratio));
                     }
                     if (out_drafted)  *out_drafted  += (T_tot > 0u) ? (T_tot - 1u) : 0u;
                     if (out_accepted) *out_accepted += n_acc;

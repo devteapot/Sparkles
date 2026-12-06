@@ -795,11 +795,11 @@ dflash2_batch_switch_select_prep_kernel(
     const uint32_t amask  = sw_in->active_mask;
     const float    pcal   = (sw_in->prob_cal > 0.25f) ? sw_in->prob_cal : 1.0f;
 
-    /* Empirically calibrated GB10 batch round cost (draft + verify + commit ms) */
-    const float cost_b2_bf16[8] = {15.0f, 20.5f, 23.5f, 26.5f, 29.5f, 32.5f, 35.5f, 38.0f};
-    const float cost_b4_bf16[8] = {18.5f, 23.8f, 27.8f, 31.2f, 35.2f, 38.5f, 40.5f, 42.2f};
-    const float cost_b2_fp32[8] = {15.5f, 21.5f, 24.5f, 27.5f, 30.5f, 33.5f, 36.5f, 39.5f};
-    const float cost_b4_fp32[8] = {20.0f, 29.0f, 33.5f, 36.5f, 41.5f, 44.5f, 47.5f, 50.0f};
+    /* Empirically measured GB10 batch round cost (draft + verify + commit ms, kMoeNvfp4MinT=384) */
+    const float cost_b2_bf16[8] = {14.50f, 19.60f, 21.80f, 24.80f, 27.60f, 30.20f, 32.60f, 34.90f};
+    const float cost_b4_bf16[8] = {18.00f, 23.15f, 24.81f, 29.19f, 31.90f, 34.73f, 36.55f, 38.89f};
+    const float cost_b2_fp32[8] = {15.10f, 20.40f, 22.70f, 25.80f, 28.70f, 31.40f, 33.90f, 36.30f};
+    const float cost_b4_fp32[8] = {19.20f, 25.20f, 27.10f, 31.80f, 34.80f, 37.90f, 40.00f, 42.60f};
     const float* cost_ms = (B <= 2u)
         ? (sw_in->gdn_state_bf16 ? cost_b2_bf16 : cost_b2_fp32)
         : (sw_in->gdn_state_bf16 ? cost_b4_bf16 : cost_b4_fp32);
@@ -810,21 +810,24 @@ dflash2_batch_switch_select_prep_kernel(
         float best_rate = -1.0f;
         best_k = kd_lo;
         for (uint32_t k = kd_lo; k <= kd_hi; ++k) {
+            float total_cal_acc = 0.0f;
             float total_raw_acc = 0.0f;
             float total_base    = 0.0f;
             for (uint32_t s = 0u; s < B; ++s) {
                 if ((amask & (1u << s)) == 0u) continue;
                 total_base += 1.0f;
-                float cum_p = 1.0f;
+                float cum_raw = 1.0f;
+                float cum_cal = 1.0f;
                 for (uint32_t j = 0u; j < k; ++j) {
-                    const float pj = (sw_in->has_suffix[s] && j < sw_in->suffix_cnt[s])
-                                     ? 0.96f
-                                     : (0.95f * bparams->slot_prob[s * blk + j]);
-                    cum_p *= pj;
-                    total_raw_acc += cum_p;
+                    const bool is_suf = (sw_in->has_suffix[s] && j < sw_in->suffix_cnt[s]);
+                    const float pj = is_suf ? 0.96f : (0.95f * bparams->slot_prob[s * blk + j]);
+                    cum_raw *= pj;
+                    cum_cal *= is_suf ? pj : (pcal * pj);
+                    total_raw_acc += cum_raw;
+                    total_cal_acc += cum_cal;
                 }
             }
-            const float rate = (total_base + pcal * total_raw_acc) / cost_ms[k];
+            const float rate = (total_base + total_cal_acc) / cost_ms[k];
             if (rate > best_rate) {
                 best_rate    = rate;
                 best_k       = k;
@@ -4852,16 +4855,22 @@ dflash2_topk_merge_kernel(
 }
 
 static __device__ __forceinline__ float df2_tree_cost_ms(uint32_t k, float draft_delta_ms, bool gdn_bf16 = false) {
-    (void)gdn_bf16;
-    /* Empirically measured GB10 total cycle cost (NVFP4 draft + target verify ms) for T = k + 1 rows (k in 0..15),
-     * with 1.25x marginal slope calibrating for top-16 selector softmax overconfidence (proven optimal on GB10). */
-    const float base_ms[DFLASH2_MAX_TREE] = {
-        14.34f, 18.06f, 19.81f, 20.94f, 21.92f, 22.67f, 23.49f, 24.15f,
-        24.94f, 25.59f, 26.34f, 26.94f, 27.60f, 28.24f, 28.75f, 29.24f
+    /* Empirically measured GB10 total cycle cost (NVFP4 draft + target verify + commit ms)
+     * for T = k + 1 rows (k in 0..15) on H2 with kMoeNvfp4MinT=384:
+     * captures T=1 fast plain path (13.55 ms), T=3->4 near-free TC step (20.82->20.87 ms),
+     * and T=8->9 MMA M-tile cliff (+1.30 ms). */
+    const float base_bf16[DFLASH2_MAX_TREE] = {
+        13.55f, 17.87f, 20.82f, 20.87f, 21.40f, 22.77f, 23.55f, 24.25f,
+        25.55f, 26.35f, 27.02f, 27.70f, 28.35f, 29.00f, 29.65f, 30.30f
     };
+    const float base_fp32[DFLASH2_MAX_TREE] = {
+        14.00f, 18.45f, 21.40f, 21.50f, 22.10f, 23.50f, 24.30f, 25.05f,
+        26.40f, 27.20f, 27.90f, 28.60f, 29.25f, 29.90f, 30.55f, 31.20f
+    };
+    const float* base_ms = gdn_bf16 ? base_bf16 : base_fp32;
     const uint32_t idx = (k < DFLASH2_MAX_TREE) ? k : (DFLASH2_MAX_TREE - 1u);
     const float c0 = base_ms[0] + draft_delta_ms;
-    return fmaxf(12.89f, c0 + (base_ms[idx] - base_ms[0]) * 1.25f);
+    return fmaxf(12.50f, c0 + (base_ms[idx] - base_ms[0]) * 1.08f);
 }
 
 __global__ void __launch_bounds__(512)
@@ -4985,10 +4994,17 @@ dflash2_selector_walk_kernel(
             }
         }
         float sum_exp = 0.0f;
+        float min_val = best_val;
         for (uint32_t c = 0u; c < top_k; ++c) {
             const float v = sm_scores[c];
-            if (v == v) sum_exp += expf(v - best_val);
+            if (v == v) {
+                sum_exp += expf(v - best_val);
+                if (v < min_val) min_val = v;
+            }
         }
+        /* Truncated top-16 softmax tail-mass correction: negligible on peaked code/JSON tokens,
+         * prevents flat prose/chat distributions from over-speculating deep leaves! */
+        sum_exp += 16.0f * expf(min_val - best_val);
         const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
         for (uint32_t j = 0u; j < 4u; ++j) {
             if (sm_idx4[j] >= 0) {
@@ -5270,10 +5286,15 @@ dflash2_selector_walk_batch_kernel(
                 if (c == 0u || v > best_val) { best_val = v; best_idx = c; }
             }
             float sum_exp = 0.0f;
+            float min_val = best_val;
             for (uint32_t c = 0; c < top_k; ++c) {
                 const float v = sm_scores[c];
-                if (v == v) sum_exp += expf(v - best_val);
+                if (v == v) {
+                    sum_exp += expf(v - best_val);
+                    if (v < min_val) min_val = v;
+                }
             }
+            sum_exp += 16.0f * expf(min_val - best_val);
             sm_slot_p[slot] = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
             const int32_t chosen = cand_ids[c_base + best_idx];
             bparams->draft_tokens[s * blk + slot] = chosen;
@@ -6178,10 +6199,18 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
 
     const uint32_t kd_max = min(sw_in->kd_max, DFLASH2_MAX_DRAFT);
     const bool gdn_bf16   = (sw_in->gdn_state_bf16 != 0u);
-    const float pcal      = (sw_in->prob_cal > 0.25f) ? sw_in->prob_cal : 1.0f;
+    const float pcal      = (sw_in->prob_cal > 0.25f) ? fminf(1.00f, sw_in->prob_cal) : 1.0f;
 
-    /* Filter candidate order by depth <= kd_max (preserves prefix-closedness!) */
+    __shared__ float pcal_pow[DFLASH2_MAX_DRAFT + 1u];
+    pcal_pow[0] = 1.0f;
+    for (uint32_t d = 1u; d <= DFLASH2_MAX_DRAFT; ++d) {
+        pcal_pow[d] = pcal_pow[d - 1u] * pcal;
+    }
+
+    /* Filter candidate order by depth <= kd_max and re-sort by geometric depth-calibrated joint prob
+     * (pcal <= 1.0 guarantees cal_prob(child) <= cal_prob(parent) -> strictly prefix-closed!). */
     __shared__ uint8_t filt[DFLASH2_MAX_TREE_CANDS];
+    __shared__ float   filt_p[DFLASH2_MAX_TREE_CANDS];
     __shared__ uint8_t chosen[DFLASH2_MAX_TREE_CANDS];
     __shared__ int8_t  cid_to_row[DFLASH2_MAX_TREE_CANDS];
     uint32_t n_filt = 0u;
@@ -6191,24 +6220,43 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
             params->tree_cand_tok[cid] >= 0 &&
             params->tree_cand_prob[cid] > 0.0f &&
             params->tree_cand_dep[cid] <= kd_max) {
-            filt[n_filt++] = cid;
+            const uint32_t dep = min((uint32_t)params->tree_cand_dep[cid], DFLASH2_MAX_DRAFT);
+            filt[n_filt]   = cid;
+            filt_p[n_filt] = params->tree_cand_prob[cid] * pcal_pow[dep];
+            ++n_filt;
+        }
+    }
+    if (pcal < 0.999f) {
+        for (uint32_t i = 1u; i < n_filt; ++i) {
+            const uint8_t key = filt[i];
+            const float   kp  = filt_p[i];
+            int j = (int)i - 1;
+            while (j >= 0 && (kp > filt_p[j] || (kp == filt_p[j] && key < filt[j]))) {
+                filt[j + 1]   = filt[j];
+                filt_p[j + 1] = filt_p[j];
+                --j;
+            }
+            filt[j + 1]   = key;
+            filt_p[j + 1] = kp;
         }
     }
 
     const uint32_t k_lo = (t_min > 1u) ? (t_min - 1u) : 0u;
     const uint32_t k_hi = min(n_filt, t_max - 1u);
-    const float p0_top2 = (params->tree_cand_prob[0] + params->tree_cand_prob[16]) * pcal;
     const float c0 = df2_tree_cost_ms(0u, draft_delta_ms, gdn_bf16);
 
+    /* Unconstrained marginal ROI maximization: T=1 (k=0) competes directly on tok/ms against T=2..16! */
     float raw_sum = 0.0f;
+    float cal_sum = 0.0f;
     float best_raw_sum = 0.0f;
-    float best_rate = (k_lo == 0u && p0_top2 < 0.22f) ? (1.0f / c0) : -1.0f;
-    uint32_t best_k = (k_lo == 0u && p0_top2 < 0.22f) ? 0u : min(max(1u, k_lo), k_hi);
+    float best_rate = (k_lo == 0u) ? (1.0f / c0) : -1.0f;
+    uint32_t best_k = (k_lo == 0u) ? 0u : min(max(1u, k_lo), k_hi);
     if (k_hi == 0u) best_k = 0u;
 
     for (uint32_t k = 1u; k <= k_hi; ++k) {
         raw_sum += params->tree_cand_prob[filt[k - 1u]];
-        const float exp_toks = 1.0f + pcal * raw_sum;
+        cal_sum += filt_p[k - 1u];
+        const float exp_toks = 1.0f + cal_sum;
         if (k >= k_lo) {
             const float rate = exp_toks / df2_tree_cost_ms(k, draft_delta_ms, gdn_bf16);
             if (rate > best_rate) {
