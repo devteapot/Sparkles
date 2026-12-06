@@ -659,5 +659,364 @@ void launch_attn_full_verify_batch_fp8(const __nv_bfloat16* d_q,             /* 
                                        uint32_t B,
                                        cudaStream_t stream);
 
+/* ============================================================================
+ * 17. Group-32 (4 x __half scales per D=128) Dynamic FP8 E4M3 KV Cache Kernels
+ *     Full paged KV: data  [num_pages, 8_full, 16_page, 8_hkv, 128] (__nv_fp8_e4m3)
+ *                    scale [num_pages, 8_full, 16_page, 8_hkv, 4]   (__half)
+ *     Sliding ring:  data  [max_batch, 40_swa, 1024_win, 8_hkv, 128] (__nv_fp8_e4m3)
+ *                    scale [max_batch, 40_swa, 1024_win, 8_hkv, 4]   (__half)
+ * ============================================================================ */
+
+void launch_kv_norm_store_full_fp8_g32(const __nv_bfloat16* d_k_in,     /* [M, 8, 128] */
+                                       const __nv_bfloat16* d_v_in,     /* [M, 8, 128] */
+                                       __nv_fp8_e4m3* d_pool_k_fp8,     /* [num_pages, 8_full, 16, 8, 128] */
+                                       __nv_fp8_e4m3* d_pool_v_fp8,
+                                       __half* d_pool_k_scale,          /* [num_pages, 8_full, 16, 8, 4] */
+                                       __half* d_pool_v_scale,
+                                       uint32_t full_idx,
+                                       const int32_t* d_page_tables,    /* [max_batch, max_pages_per_seq] */
+                                       uint32_t max_pages_per_seq,
+                                       const uint32_t* d_slot_ids,      /* [M] (or nullptr -> slot0) */
+                                       const uint32_t* d_pos,           /* [M] */
+                                       uint32_t M,
+                                       cudaStream_t stream);
+
+void launch_kv_norm_store_sliding_fp8_g32(const __nv_bfloat16* d_k_in,  /* [M, 8, 128] */
+                                          const __nv_bfloat16* d_v_in,  /* [M, 8, 128] */
+                                          __nv_fp8_e4m3* d_ring_k_fp8,  /* [max_batch, 40, 1024, 8, 128] */
+                                          __nv_fp8_e4m3* d_ring_v_fp8,
+                                          __half* d_ring_k_scale,       /* [max_batch, 40, 1024, 8, 4] */
+                                          __half* d_ring_v_scale,
+                                          uint32_t swa_idx,
+                                          const uint32_t* d_slot_ids,   /* [M] (or nullptr -> slot0) */
+                                          const uint32_t* d_pos,        /* [M] */
+                                          uint32_t M,
+                                          cudaStream_t stream);
+
+void launch_kv_ring_commit_sliding_fp8_g32(const __nv_bfloat16* d_k_norm, /* [M, 8, 128] */
+                                           const __nv_bfloat16* d_v_norm, /* [M, 8, 128] */
+                                           __nv_fp8_e4m3* d_ring_k_fp8,   /* [max_batch, 40, 1024, 8, 128] */
+                                           __nv_fp8_e4m3* d_ring_v_fp8,
+                                           __half* d_ring_k_scale,        /* [max_batch, 40, 1024, 8, 4] */
+                                           __half* d_ring_v_scale,
+                                           uint32_t swa_idx,
+                                           uint32_t sess,
+                                           uint32_t start_pos,
+                                           uint32_t M,
+                                           cudaStream_t stream);
+
+void launch_attn_full_fp8_g32(const __nv_bfloat16* d_q,             /* [M, 24, 128] */
+                              const __nv_fp8_e4m3* d_pool_k_fp8,    /* [num_pages, 8_full, 16, 8, 128] */
+                              const __nv_fp8_e4m3* d_pool_v_fp8,
+                              const __half* d_pool_k_scale,         /* [num_pages, 8_full, 16, 8, 4] */
+                              const __half* d_pool_v_scale,
+                              uint32_t full_idx,
+                              const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                              uint32_t max_pages_per_seq,
+                              const __nv_bfloat16* d_rel_logits,    /* [M, 24, 1024] */
+                              const float* d_sinks,                 /* [M, 24] */
+                              const __nv_bfloat16* d_gate,          /* [M, 3072] */
+                              const uint32_t* d_slot_ids,           /* [M] (or nullptr -> slot0) */
+                              const uint32_t* d_pos,                /* [M] */
+                              __nv_bfloat16* d_out,                 /* [M, 3072] (gated!) */
+                              uint32_t M,
+                              bool is_prefill,
+                              cudaStream_t stream);
+
+void launch_attn_sliding_fp8_g32(const __nv_bfloat16* d_q,          /* [M, 24, 128] */
+                                 const __nv_fp8_e4m3* d_ring_k_fp8, /* [max_batch, 40, 1024, 8, 128] */
+                                 const __nv_fp8_e4m3* d_ring_v_fp8,
+                                 const __half* d_ring_k_scale,      /* [max_batch, 40, 1024, 8, 4] */
+                                 const __half* d_ring_v_scale,
+                                 uint32_t swa_idx,
+                                 const __nv_bfloat16* d_rel_logits, /* [M, 24, 1024] */
+                                 const float* d_sinks,              /* [M, 24] */
+                                 const __nv_bfloat16* d_gate,       /* [M, 3072] */
+                                 const uint32_t* d_slot_ids,        /* [M] (or nullptr -> slot0) */
+                                 const uint32_t* d_pos,             /* [M] */
+                                 __nv_bfloat16* d_out,              /* [M, 3072] (gated!) */
+                                 uint32_t M,
+                                 cudaStream_t stream);
+
+void launch_attn_sliding_prefill_fp8_g32(const __nv_bfloat16* d_q,          /* [M, 24, 128] */
+                                         const __nv_fp8_e4m3* d_ring_k_fp8, /* [max_batch, 40, 1024, 8, 128] */
+                                         const __nv_fp8_e4m3* d_ring_v_fp8,
+                                         const __half* d_ring_k_scale,      /* [max_batch, 40, 1024, 8, 4] */
+                                         const __half* d_ring_v_scale,
+                                         const __nv_bfloat16* d_chunk_k,    /* [M, 8, 128] normalized BF16 */
+                                         const __nv_bfloat16* d_chunk_v,    /* [M, 8, 128] normalized BF16 */
+                                         uint32_t swa_idx,
+                                         uint32_t sess,
+                                         uint32_t start_pos,
+                                         const __nv_bfloat16* d_rel_logits, /* [M, 24, 1024] */
+                                         const float* d_sinks,              /* [M, 24] */
+                                         const __nv_bfloat16* d_gate,       /* [M, 3072] */
+                                         __nv_bfloat16* d_out,              /* [M, 3072] (gated!) */
+                                         uint32_t M,
+                                         cudaStream_t stream);
+
+void launch_attn_full_verify_batch_fp8_g32(const __nv_bfloat16* d_q,             /* [B * 8, 24, 128] */
+                                           const __nv_fp8_e4m3* d_pool_k_fp8,    /* [num_pages, 8_full, 16, 8, 128] */
+                                           const __nv_fp8_e4m3* d_pool_v_fp8,
+                                           const __half* d_pool_k_scale,         /* [num_pages, 8_full, 16, 8, 4] */
+                                           const __half* d_pool_v_scale,
+                                           uint32_t full_idx,
+                                           const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                                           uint32_t max_pages_per_seq,
+                                           const __nv_bfloat16* d_rel_logits,    /* [B * 8, 24, 1024] */
+                                           const float* d_sinks,                 /* [B * 8, 24] */
+                                           const __nv_bfloat16* d_gate,          /* [B * 8, 3072] */
+                                           const uint32_t* d_slot_ids,           /* [B] */
+                                           const uint32_t* d_base_pos,           /* [B] */
+                                           __nv_bfloat16* d_out,                 /* [B * 8, 3072] (gated!) */
+                                           uint32_t B,
+                                           cudaStream_t stream);
+
+void launch_attn_sliding_verify_batch_fp8_g32(const __nv_bfloat16* d_q,          /* [B * 8, 24, 128] */
+                                              const __nv_fp8_e4m3* d_ring_k_fp8, /* [max_batch, 40, 1024, 8, 128] */
+                                              const __nv_fp8_e4m3* d_ring_v_fp8,
+                                              const __half* d_ring_k_scale,      /* [max_batch, 40, 1024, 8, 4] */
+                                              const __half* d_ring_v_scale,
+                                              const __nv_bfloat16* d_verify_k,   /* [B * 8, 8, 128] normalized BF16 */
+                                              const __nv_bfloat16* d_verify_v,   /* [B * 8, 8, 128] normalized BF16 */
+                                              uint32_t swa_idx,
+                                              const uint32_t* d_slot_ids,        /* [B] */
+                                              const uint32_t* d_base_pos,        /* [B] */
+                                              const __nv_bfloat16* d_rel_logits, /* [B * 8, 24, 1024] */
+                                              const float* d_sinks,              /* [B * 8, 24] */
+                                              const __nv_bfloat16* d_gate,       /* [B * 8, 3072] */
+                                              __nv_bfloat16* d_out,              /* [B * 8, 3072] (gated!) */
+                                              uint32_t B,
+                                              cudaStream_t stream);
+
+void launch_swa_verify_commit_batch_fp8_g32(const __nv_bfloat16* d_verify_k,
+                                            const __nv_bfloat16* d_verify_v,
+                                            uint32_t verify_max_batch,
+                                            __nv_fp8_e4m3* d_ring_k_fp8,
+                                            __nv_fp8_e4m3* d_ring_v_fp8,
+                                            __half* d_ring_k_scale,
+                                            __half* d_ring_v_scale,
+                                            const uint32_t* d_slot_ids,          /* [B] */
+                                            const uint32_t* d_base_pos,          /* [B] */
+                                            const uint32_t* d_accept_lens,       /* [B], each in 1..8 */
+                                            uint32_t B,
+                                            cudaStream_t stream);
+
+void launch_copy_kv_page_fp8_g32(__nv_fp8_e4m3* d_pool_k_fp8,
+                                 __nv_fp8_e4m3* d_pool_v_fp8,
+                                 __half* d_pool_k_scale,
+                                 __half* d_pool_v_scale,
+                                 int32_t dst_page,
+                                 int32_t src_page,
+                                 cudaStream_t stream);
+
+/* ============================================================================
+ * 18. Fused Ragged Multi-Session Prefill Kernels (M = sum_s seg_len[s], N_seg >= 1)
+ *     Per-segment arrays [N_seg]: d_seg_slot, d_seg_start_m, d_seg_len, d_seg_start_pos
+ *     Per-token arrays   [M]:     d_slot_ids, d_pos, d_tok_seg, d_tok_local_idx
+ * ============================================================================ */
+
+void launch_static_sconv_ragged(const __nv_bfloat16* d_x,       /* [M, C] */
+                                const float* d_w,               /* [C, 4] FP32 */
+                                float* d_state_pool,            /* [max_batch, state_stride] */
+                                uint32_t state_stride,
+                                uint32_t state_offset,
+                                const uint32_t* d_seg_slot,     /* [N_seg] */
+                                const uint32_t* d_seg_start_m,  /* [N_seg] */
+                                const uint32_t* d_seg_len,      /* [N_seg] */
+                                __nv_bfloat16* d_out,           /* [M, C] */
+                                uint32_t N_seg, uint32_t C,
+                                cudaStream_t stream);
+
+void launch_dynamic_sconv_ragged(const __nv_bfloat16* d_x,      /* [M, 1024] */
+                                 const float* d_dyn_w,          /* [M, 8, 4] FP32 */
+                                 const __nv_bfloat16* d_stat_w, /* [4, 1024] BF16 */
+                                 float* d_state_pool,           /* [max_batch, state_stride] */
+                                 uint32_t state_stride,
+                                 uint32_t state_offset,
+                                 const uint32_t* d_seg_slot,    /* [N_seg] */
+                                 const uint32_t* d_seg_start_m, /* [N_seg] */
+                                 const uint32_t* d_seg_len,     /* [N_seg] */
+                                 __nv_bfloat16* d_out,          /* [M, 1024] */
+                                 uint32_t N_seg,
+                                 cudaStream_t stream);
+
+/* Unified ragged sconv wrapper: dispatches to dynamic when d_dyn_w != nullptr, else static. */
+void launch_sconv_ragged(const __nv_bfloat16* d_x,              /* [M, C] */
+                         const float* d_static_w,               /* [C, 4] FP32 (static) or nullptr */
+                         const float* d_dyn_w,                  /* [M, 8, 4] FP32 (dynamic) or nullptr */
+                         const __nv_bfloat16* d_dyn_stat_w,     /* [4, 1024] BF16 (dynamic) or nullptr */
+                         float* d_state_pool,                   /* [max_batch, state_stride] */
+                         uint32_t state_stride,
+                         uint32_t state_offset,
+                         const uint32_t* d_seg_slot,            /* [N_seg] */
+                         const uint32_t* d_seg_start_m,         /* [N_seg] */
+                         const uint32_t* d_seg_len,             /* [N_seg] */
+                         __nv_bfloat16* d_out,                  /* [M, C] */
+                         uint32_t N_seg, uint32_t C,
+                         cudaStream_t stream);
+
+/* Race-free ragged sliding ring commit across all M tokens (skips overwritten tokens if seg_len > 1024). */
+void launch_kv_ring_commit_sliding_ragged(const __nv_bfloat16* d_k_norm,   /* [M, 8, 128] */
+                                          const __nv_bfloat16* d_v_norm,   /* [M, 8, 128] */
+                                          __nv_bfloat16* d_ring_k,         /* [max_batch, 40, 1024, 8, 128] */
+                                          __nv_bfloat16* d_ring_v,
+                                          uint32_t swa_idx,
+                                          const uint32_t* d_slot_ids,      /* [M] */
+                                          const uint32_t* d_pos,           /* [M] */
+                                          const uint32_t* d_tok_seg,       /* [M] (optional) */
+                                          const uint32_t* d_tok_local_idx, /* [M] (optional) */
+                                          const uint32_t* d_seg_len,       /* [N_seg] (optional) */
+                                          uint32_t M,
+                                          cudaStream_t stream);
+
+void launch_kv_ring_commit_sliding_ragged_fp8(const __nv_bfloat16* d_k_norm,   /* [M, 8, 128] */
+                                              const __nv_bfloat16* d_v_norm,   /* [M, 8, 128] */
+                                              __nv_fp8_e4m3* d_ring_k_fp8,     /* [max_batch, 40, 1024, 8, 128] */
+                                              __nv_fp8_e4m3* d_ring_v_fp8,
+                                              float* d_ring_k_scale,           /* [max_batch, 40, 1024, 8] */
+                                              float* d_ring_v_scale,
+                                              uint32_t swa_idx,
+                                              const uint32_t* d_slot_ids,      /* [M] */
+                                              const uint32_t* d_pos,           /* [M] */
+                                              const uint32_t* d_tok_seg,       /* [M] (optional) */
+                                              const uint32_t* d_tok_local_idx, /* [M] (optional) */
+                                              const uint32_t* d_seg_len,       /* [N_seg] (optional) */
+                                              uint32_t M,
+                                              cudaStream_t stream);
+
+void launch_kv_ring_commit_sliding_ragged_fp8_g32(const __nv_bfloat16* d_k_norm,   /* [M, 8, 128] */
+                                                  const __nv_bfloat16* d_v_norm,   /* [M, 8, 128] */
+                                                  __nv_fp8_e4m3* d_ring_k_fp8,     /* [max_batch, 40, 1024, 8, 128] */
+                                                  __nv_fp8_e4m3* d_ring_v_fp8,
+                                                  __half* d_ring_k_scale,          /* [max_batch, 40, 1024, 8, 4] */
+                                                  __half* d_ring_v_scale,
+                                                  uint32_t swa_idx,
+                                                  const uint32_t* d_slot_ids,      /* [M] */
+                                                  const uint32_t* d_pos,           /* [M] */
+                                                  const uint32_t* d_tok_seg,       /* [M] (optional) */
+                                                  const uint32_t* d_tok_local_idx, /* [M] (optional) */
+                                                  const uint32_t* d_seg_len,       /* [N_seg] (optional) */
+                                                  uint32_t M,
+                                                  cudaStream_t stream);
+
+/* Exact-FP32 SMEM-tiled ragged sliding-window prefill attention (BF16, FP8 g128, FP8 g32). */
+void launch_attn_sliding_ragged(const __nv_bfloat16* d_q,          /* [M, 24, 128] */
+                                const __nv_bfloat16* d_ring_k,     /* [max_batch, 40, 1024, 8, 128] */
+                                const __nv_bfloat16* d_ring_v,
+                                const __nv_bfloat16* d_chunk_k,    /* [M, 8, 128] normalized BF16 */
+                                const __nv_bfloat16* d_chunk_v,    /* [M, 8, 128] normalized BF16 */
+                                uint32_t swa_idx,
+                                const uint32_t* d_seg_slot,        /* [N_seg] */
+                                const uint32_t* d_seg_start_m,     /* [N_seg] */
+                                const uint32_t* d_seg_len,         /* [N_seg] */
+                                const uint32_t* d_seg_start_pos,   /* [N_seg] */
+                                const __nv_bfloat16* d_rel_logits, /* [M, 24, 1024] */
+                                const float* d_sinks,              /* [M, 24] */
+                                const __nv_bfloat16* d_gate,       /* [M, 3072] */
+                                __nv_bfloat16* d_out,              /* [M, 3072] (gated!) */
+                                uint32_t N_seg,
+                                uint32_t max_seg_len,
+                                cudaStream_t stream);
+
+void launch_attn_sliding_ragged_fp8(const __nv_bfloat16* d_q,          /* [M, 24, 128] */
+                                    const __nv_fp8_e4m3* d_ring_k_fp8, /* [max_batch, 40, 1024, 8, 128] */
+                                    const __nv_fp8_e4m3* d_ring_v_fp8,
+                                    const float* d_ring_k_scale,       /* [max_batch, 40, 1024, 8] */
+                                    const float* d_ring_v_scale,
+                                    const __nv_bfloat16* d_chunk_k,    /* [M, 8, 128] normalized BF16 */
+                                    const __nv_bfloat16* d_chunk_v,    /* [M, 8, 128] normalized BF16 */
+                                    uint32_t swa_idx,
+                                    const uint32_t* d_seg_slot,        /* [N_seg] */
+                                    const uint32_t* d_seg_start_m,     /* [N_seg] */
+                                    const uint32_t* d_seg_len,         /* [N_seg] */
+                                    const uint32_t* d_seg_start_pos,   /* [N_seg] */
+                                    const __nv_bfloat16* d_rel_logits, /* [M, 24, 1024] */
+                                    const float* d_sinks,              /* [M, 24] */
+                                    const __nv_bfloat16* d_gate,       /* [M, 3072] */
+                                    __nv_bfloat16* d_out,              /* [M, 3072] (gated!) */
+                                    uint32_t N_seg,
+                                    uint32_t max_seg_len,
+                                    cudaStream_t stream);
+
+void launch_attn_sliding_ragged_fp8_g32(const __nv_bfloat16* d_q,          /* [M, 24, 128] */
+                                        const __nv_fp8_e4m3* d_ring_k_fp8, /* [max_batch, 40, 1024, 8, 128] */
+                                        const __nv_fp8_e4m3* d_ring_v_fp8,
+                                        const __half* d_ring_k_scale,      /* [max_batch, 40, 1024, 8, 4] */
+                                        const __half* d_ring_v_scale,
+                                        const __nv_bfloat16* d_chunk_k,    /* [M, 8, 128] normalized BF16 */
+                                        const __nv_bfloat16* d_chunk_v,    /* [M, 8, 128] normalized BF16 */
+                                        uint32_t swa_idx,
+                                        const uint32_t* d_seg_slot,        /* [N_seg] */
+                                        const uint32_t* d_seg_start_m,     /* [N_seg] */
+                                        const uint32_t* d_seg_len,         /* [N_seg] */
+                                        const uint32_t* d_seg_start_pos,   /* [N_seg] */
+                                        const __nv_bfloat16* d_rel_logits, /* [M, 24, 1024] */
+                                        const float* d_sinks,              /* [M, 24] */
+                                        const __nv_bfloat16* d_gate,       /* [M, 3072] */
+                                        __nv_bfloat16* d_out,              /* [M, 3072] (gated!) */
+                                        uint32_t N_seg,
+                                        uint32_t max_seg_len,
+                                        cudaStream_t stream);
+
+/* Exact-FP32 SMEM-tiled ragged full paged prefill attention (BF16, FP8 g128, FP8 g32). */
+void launch_attn_full_ragged(const __nv_bfloat16* d_q,             /* [M, 24, 128] */
+                             const __nv_bfloat16* d_pool_k,        /* [num_pages, 8_full, 16, 8, 128] */
+                             const __nv_bfloat16* d_pool_v,
+                             uint32_t full_idx,
+                             const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                             uint32_t max_pages_per_seq,
+                             const uint32_t* d_seg_slot,           /* [N_seg] */
+                             const uint32_t* d_seg_start_m,        /* [N_seg] */
+                             const uint32_t* d_seg_len,            /* [N_seg] */
+                             const uint32_t* d_seg_start_pos,      /* [N_seg] */
+                             const __nv_bfloat16* d_rel_logits,    /* [M, 24, 1024] */
+                             const float* d_sinks,                 /* [M, 24] */
+                             const __nv_bfloat16* d_gate,          /* [M, 3072] */
+                             __nv_bfloat16* d_out,                 /* [M, 3072] (gated!) */
+                             uint32_t N_seg,
+                             uint32_t max_seg_len,
+                             cudaStream_t stream);
+
+void launch_attn_full_ragged_fp8(const __nv_bfloat16* d_q,             /* [M, 24, 128] */
+                                 const __nv_fp8_e4m3* d_pool_k_fp8,    /* [num_pages, 8_full, 16, 8, 128] */
+                                 const __nv_fp8_e4m3* d_pool_v_fp8,
+                                 const float* d_pool_k_scale,          /* [num_pages, 8_full, 16, 8] */
+                                 const float* d_pool_v_scale,
+                                 uint32_t full_idx,
+                                 const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                                 uint32_t max_pages_per_seq,
+                                 const uint32_t* d_seg_slot,           /* [N_seg] */
+                                 const uint32_t* d_seg_start_m,        /* [N_seg] */
+                                 const uint32_t* d_seg_len,            /* [N_seg] */
+                                 const uint32_t* d_seg_start_pos,      /* [N_seg] */
+                                 const __nv_bfloat16* d_rel_logits,    /* [M, 24, 1024] */
+                                 const float* d_sinks,                 /* [M, 24] */
+                                 const __nv_bfloat16* d_gate,          /* [M, 3072] */
+                                 __nv_bfloat16* d_out,                 /* [M, 3072] (gated!) */
+                                 uint32_t N_seg,
+                                 uint32_t max_seg_len,
+                                 cudaStream_t stream);
+
+void launch_attn_full_ragged_fp8_g32(const __nv_bfloat16* d_q,             /* [M, 24, 128] */
+                                     const __nv_fp8_e4m3* d_pool_k_fp8,    /* [num_pages, 8_full, 16, 8, 128] */
+                                     const __nv_fp8_e4m3* d_pool_v_fp8,
+                                     const __half* d_pool_k_scale,         /* [num_pages, 8_full, 16, 8, 4] */
+                                     const __half* d_pool_v_scale,
+                                     uint32_t full_idx,
+                                     const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                                     uint32_t max_pages_per_seq,
+                                     const uint32_t* d_seg_slot,           /* [N_seg] */
+                                     const uint32_t* d_seg_start_m,        /* [N_seg] */
+                                     const uint32_t* d_seg_len,            /* [N_seg] */
+                                     const uint32_t* d_seg_start_pos,      /* [N_seg] */
+                                     const __nv_bfloat16* d_rel_logits,    /* [M, 24, 1024] */
+                                     const float* d_sinks,                 /* [M, 24] */
+                                     const __nv_bfloat16* d_gate,          /* [M, 3072] */
+                                     __nv_bfloat16* d_out,                 /* [M, 3072] (gated!) */
+                                     uint32_t N_seg,
+                                     uint32_t max_seg_len,
+                                     cudaStream_t stream);
+
 } /* namespace ink2 */
 } /* namespace sparkles */
