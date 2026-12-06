@@ -200,58 +200,72 @@ static __global__ void __launch_bounds__(128) qsa_fused_qkvi_t1_kernel(
     } else if (bid < n_q_ctas + n_k_ctas + n_v_ctas) {
         const bool is_v = (bid >= n_q_ctas + n_k_ctas);
         const uint32_t lbid = is_v ? (bid - n_q_ctas - n_k_ctas) : (bid - n_q_ctas);
-        const uint32_t r = lbid * 4u + warp;
+        const uint32_t r0 = (lbid * 4u + warp) * 2u;
         const uint32_t N = is_v ? Nv : Nk;
-        if (r >= N) return;
-        const uint8_t* row = (is_v ? v_data : k_data) + (uint64_t)r * K;
-        const float rscale = (is_v ? v_scales : k_scales)[r];
+        if (r0 >= N) return;
+        const uint32_t r1 = r0 + 1u;
+        const bool has_r1 = (r1 < N);
+        const uint8_t* row0 = (is_v ? v_data : k_data) + (uint64_t)r0 * K;
+        const uint8_t* row1 = has_r1 ? (row0 + K) : row0;
+        const float rs0 = (is_v ? v_scales : k_scales)[r0];
+        const float rs1 = has_r1 ? (is_v ? v_scales : k_scales)[r1] : 0.0f;
         float* dst = is_v ? out_v : out_k;
 
         const uint32_t k0 = lane * 16u;
-        const uint4 wv0 = (k0 < K) ? ld_cs_u4(row + k0) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 w0p = (k0 < K) ? ld_cs_u4(row0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 w1p = (k0 < K && has_r1) ? ld_cs_u4(row1 + k0) : make_uint4(0u, 0u, 0u, 0u);
         pdl_wait_fenced(zero_opaque);
 
-        float acc = 0.0f;
+        float acc0 = 0.0f, acc1 = 0.0f;
         if (k0 < K) {
             const float* xt = x + k0;
-            acc += fp8_quad_dot(wv0.x, pdl_load_dep_f4(xt + 0u))
-                 + fp8_quad_dot(wv0.y, pdl_load_dep_f4(xt + 4u))
-                 + fp8_quad_dot(wv0.z, pdl_load_dep_f4(xt + 8u))
-                 + fp8_quad_dot(wv0.w, pdl_load_dep_f4(xt + 12u));
+            const float4 x0 = pdl_load_dep_f4(xt + 0u),  x1 = pdl_load_dep_f4(xt + 4u);
+            const float4 x2 = pdl_load_dep_f4(xt + 8u),  x3 = pdl_load_dep_f4(xt + 12u);
+            acc0 += fp8_quad_dot(w0p.x, x0) + fp8_quad_dot(w0p.y, x1)
+                  + fp8_quad_dot(w0p.z, x2) + fp8_quad_dot(w0p.w, x3);
+            if (has_r1) {
+                acc1 += fp8_quad_dot(w1p.x, x0) + fp8_quad_dot(w1p.y, x1)
+                      + fp8_quad_dot(w1p.z, x2) + fp8_quad_dot(w1p.w, x3);
+            }
         }
         for (uint32_t k = k0 + 512u; k < K; k += 512u) {
-            const uint4 wv = ld_cs_u4(row + k);
+            const uint4 w0 = ld_cs_u4(row0 + k);
+            const uint4 w1 = has_r1 ? ld_cs_u4(row1 + k) : w0;
             const float* xt = x + k;
-            acc += fp8_quad_dot(wv.x, pdl_load_dep_f4(xt + 0u))
-                 + fp8_quad_dot(wv.y, pdl_load_dep_f4(xt + 4u))
-                 + fp8_quad_dot(wv.z, pdl_load_dep_f4(xt + 8u))
-                 + fp8_quad_dot(wv.w, pdl_load_dep_f4(xt + 12u));
+            const float4 x0 = pdl_load_dep_f4(xt + 0u),  x1 = pdl_load_dep_f4(xt + 4u);
+            const float4 x2 = pdl_load_dep_f4(xt + 8u),  x3 = pdl_load_dep_f4(xt + 12u);
+            acc0 += fp8_quad_dot(w0.x, x0) + fp8_quad_dot(w0.y, x1)
+                  + fp8_quad_dot(w0.z, x2) + fp8_quad_dot(w0.w, x3);
+            if (has_r1) {
+                acc1 += fp8_quad_dot(w1.x, x0) + fp8_quad_dot(w1.y, x1)
+                      + fp8_quad_dot(w1.z, x2) + fp8_quad_dot(w1.w, x3);
+            }
         }
-        const float v = warp_sum(acc) * rscale;
-        if (lane == 0u) dst[r] = v;
+        const float v0 = warp_sum(acc0) * rs0;
+        const float v1 = has_r1 ? (warp_sum(acc1) * rs1) : 0.0f;
+        if (lane == 0u) {
+            dst[r0] = v0;
+            if (has_r1) dst[r1] = v1;
+        }
     } else {
         const uint32_t lbid = bid - n_q_ctas - n_k_ctas - n_v_ctas;
         const uint32_t r = lbid * 4u + warp;
         if (r >= Ni) return;
         const __nv_bfloat16* row = i_data + (uint64_t)r * K;
 
-        const uint32_t k0 = lane * 16u;
-        uint4 w0p = make_uint4(0u, 0u, 0u, 0u), w1p = make_uint4(0u, 0u, 0u, 0u);
-        if (k0 < K) ld_stream_256b_u8(row + k0, w0p, w1p);
+        const uint32_t k0 = lane * 8u;
+        const uint4 w0p = (k0 < K) ? ld_cs_u4(row + k0) : make_uint4(0u, 0u, 0u, 0u);
         pdl_wait_fenced(zero_opaque);
 
         float acc = 0.0f;
         if (k0 < K) {
             const float* xt = x + k0;
-            acc += bf16_oct_dot(w0p, pdl_load_dep_f4(xt + 0u), pdl_load_dep_f4(xt + 4u))
-                 + bf16_oct_dot(w1p, pdl_load_dep_f4(xt + 8u), pdl_load_dep_f4(xt + 12u));
+            acc += bf16_oct_dot(w0p, pdl_load_dep_f4(xt + 0u), pdl_load_dep_f4(xt + 4u));
         }
-        for (uint32_t k = k0 + 512u; k < K; k += 512u) {
-            uint4 w0, w1;
-            ld_stream_256b_u8(row + k, w0, w1);
+        for (uint32_t k = k0 + 256u; k < K; k += 256u) {
+            const uint4 w0 = ld_cs_u4(row + k);
             const float* xt = x + k;
-            acc += bf16_oct_dot(w0, pdl_load_dep_f4(xt + 0u), pdl_load_dep_f4(xt + 4u))
-                 + bf16_oct_dot(w1, pdl_load_dep_f4(xt + 8u), pdl_load_dep_f4(xt + 12u));
+            acc += bf16_oct_dot(w0, pdl_load_dep_f4(xt + 0u), pdl_load_dep_f4(xt + 4u));
         }
         const float v = warp_sum(acc);
         if (lane == 0u) out_i[r] = v;
@@ -285,32 +299,50 @@ static __global__ void __launch_bounds__(128) gdn_fused_qkvzab_t1_kernel(
     const uint32_t lane = threadIdx.x & 31u;
 
     if (bid < n_qkv_ctas) {
-        const uint32_t r = bid * 4u + warp;
-        if (r >= Nqkv) return;
-        const uint8_t* row = qkv_data + (uint64_t)r * K;
-        const float rscale = qkv_scales[r];
+        const uint32_t r0 = (bid * 4u + warp) * 2u;
+        if (r0 >= Nqkv) return;
+        const uint32_t r1 = r0 + 1u;
+        const bool has_r1 = (r1 < Nqkv);
+        const uint8_t* row0 = qkv_data + (uint64_t)r0 * K;
+        const uint8_t* row1 = has_r1 ? (row0 + K) : row0;
+        const float rs0 = qkv_scales[r0];
+        const float rs1 = has_r1 ? qkv_scales[r1] : 0.0f;
         const uint32_t k0 = lane * 16u;
-        const uint4 wv0 = (k0 < K) ? ld_cs_u4(row + k0) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 w0p = (k0 < K) ? ld_cs_u4(row0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 w1p = (k0 < K && has_r1) ? ld_cs_u4(row1 + k0) : make_uint4(0u, 0u, 0u, 0u);
         pdl_wait_fenced(zero_opaque);
 
-        float acc = 0.0f;
+        float acc0 = 0.0f, acc1 = 0.0f;
         if (k0 < K) {
             const float* xt = x + k0;
-            acc += fp8_quad_dot(wv0.x, pdl_load_dep_f4(xt + 0u))
-                 + fp8_quad_dot(wv0.y, pdl_load_dep_f4(xt + 4u))
-                 + fp8_quad_dot(wv0.z, pdl_load_dep_f4(xt + 8u))
-                 + fp8_quad_dot(wv0.w, pdl_load_dep_f4(xt + 12u));
+            const float4 x0 = pdl_load_dep_f4(xt + 0u),  x1 = pdl_load_dep_f4(xt + 4u);
+            const float4 x2 = pdl_load_dep_f4(xt + 8u),  x3 = pdl_load_dep_f4(xt + 12u);
+            acc0 += fp8_quad_dot(w0p.x, x0) + fp8_quad_dot(w0p.y, x1)
+                  + fp8_quad_dot(w0p.z, x2) + fp8_quad_dot(w0p.w, x3);
+            if (has_r1) {
+                acc1 += fp8_quad_dot(w1p.x, x0) + fp8_quad_dot(w1p.y, x1)
+                      + fp8_quad_dot(w1p.z, x2) + fp8_quad_dot(w1p.w, x3);
+            }
         }
         for (uint32_t k = k0 + 512u; k < K; k += 512u) {
-            const uint4 wv = ld_cs_u4(row + k);
+            const uint4 w0 = ld_cs_u4(row0 + k);
+            const uint4 w1 = has_r1 ? ld_cs_u4(row1 + k) : w0;
             const float* xt = x + k;
-            acc += fp8_quad_dot(wv.x, pdl_load_dep_f4(xt + 0u))
-                 + fp8_quad_dot(wv.y, pdl_load_dep_f4(xt + 4u))
-                 + fp8_quad_dot(wv.z, pdl_load_dep_f4(xt + 8u))
-                 + fp8_quad_dot(wv.w, pdl_load_dep_f4(xt + 12u));
+            const float4 x0 = pdl_load_dep_f4(xt + 0u),  x1 = pdl_load_dep_f4(xt + 4u);
+            const float4 x2 = pdl_load_dep_f4(xt + 8u),  x3 = pdl_load_dep_f4(xt + 12u);
+            acc0 += fp8_quad_dot(w0.x, x0) + fp8_quad_dot(w0.y, x1)
+                  + fp8_quad_dot(w0.z, x2) + fp8_quad_dot(w0.w, x3);
+            if (has_r1) {
+                acc1 += fp8_quad_dot(w1.x, x0) + fp8_quad_dot(w1.y, x1)
+                      + fp8_quad_dot(w1.z, x2) + fp8_quad_dot(w1.w, x3);
+            }
         }
-        const float v = warp_sum(acc) * rscale;
-        if (lane == 0u) out_qkv[r] = v;
+        const float v0 = warp_sum(acc0) * rs0;
+        const float v1 = has_r1 ? (warp_sum(acc1) * rs1) : 0.0f;
+        if (lane == 0u) {
+            out_qkv[r0] = v0;
+            if (has_r1) out_qkv[r1] = v1;
+        }
     } else if (bid < n_qkv_ctas + n_z_ctas) {
         const uint32_t lbid = bid - n_qkv_ctas;
         if constexpr (Z_IS_NVFP4) {
@@ -385,32 +417,50 @@ static __global__ void __launch_bounds__(128) gdn_fused_qkvzab_t1_kernel(
                 if (has_r1) out_z[r1] = v1;
             }
         } else {
-            const uint32_t r = lbid * 4u + warp;
-            if (r >= Nz) return;
-            const uint8_t* row = z_data + (uint64_t)r * K;
-            const float rscale = z_scales[r];
+            const uint32_t r0 = (lbid * 4u + warp) * 2u;
+            if (r0 >= Nz) return;
+            const uint32_t r1 = r0 + 1u;
+            const bool has_r1 = (r1 < Nz);
+            const uint8_t* row0 = z_data + (uint64_t)r0 * K;
+            const uint8_t* row1 = has_r1 ? (row0 + K) : row0;
+            const float rs0 = z_scales[r0];
+            const float rs1 = has_r1 ? z_scales[r1] : 0.0f;
             const uint32_t k0 = lane * 16u;
-            const uint4 wv0 = (k0 < K) ? ld_cs_u4(row + k0) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w0p = (k0 < K) ? ld_cs_u4(row0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w1p = (k0 < K && has_r1) ? ld_cs_u4(row1 + k0) : make_uint4(0u, 0u, 0u, 0u);
             pdl_wait_fenced(zero_opaque);
 
-            float acc = 0.0f;
+            float acc0 = 0.0f, acc1 = 0.0f;
             if (k0 < K) {
                 const float* xt = x + k0;
-                acc += fp8_quad_dot(wv0.x, pdl_load_dep_f4(xt + 0u))
-                     + fp8_quad_dot(wv0.y, pdl_load_dep_f4(xt + 4u))
-                     + fp8_quad_dot(wv0.z, pdl_load_dep_f4(xt + 8u))
-                     + fp8_quad_dot(wv0.w, pdl_load_dep_f4(xt + 12u));
+                const float4 x0 = pdl_load_dep_f4(xt + 0u),  x1 = pdl_load_dep_f4(xt + 4u);
+                const float4 x2 = pdl_load_dep_f4(xt + 8u),  x3 = pdl_load_dep_f4(xt + 12u);
+                acc0 += fp8_quad_dot(w0p.x, x0) + fp8_quad_dot(w0p.y, x1)
+                      + fp8_quad_dot(w0p.z, x2) + fp8_quad_dot(w0p.w, x3);
+                if (has_r1) {
+                    acc1 += fp8_quad_dot(w1p.x, x0) + fp8_quad_dot(w1p.y, x1)
+                          + fp8_quad_dot(w1p.z, x2) + fp8_quad_dot(w1p.w, x3);
+                }
             }
             for (uint32_t k = k0 + 512u; k < K; k += 512u) {
-                const uint4 wv = ld_cs_u4(row + k);
+                const uint4 w0 = ld_cs_u4(row0 + k);
+                const uint4 w1 = has_r1 ? ld_cs_u4(row1 + k) : w0;
                 const float* xt = x + k;
-                acc += fp8_quad_dot(wv.x, pdl_load_dep_f4(xt + 0u))
-                     + fp8_quad_dot(wv.y, pdl_load_dep_f4(xt + 4u))
-                     + fp8_quad_dot(wv.z, pdl_load_dep_f4(xt + 8u))
-                     + fp8_quad_dot(wv.w, pdl_load_dep_f4(xt + 12u));
+                const float4 x0 = pdl_load_dep_f4(xt + 0u),  x1 = pdl_load_dep_f4(xt + 4u);
+                const float4 x2 = pdl_load_dep_f4(xt + 8u),  x3 = pdl_load_dep_f4(xt + 12u);
+                acc0 += fp8_quad_dot(w0.x, x0) + fp8_quad_dot(w0.y, x1)
+                      + fp8_quad_dot(w0.z, x2) + fp8_quad_dot(w0.w, x3);
+                if (has_r1) {
+                    acc1 += fp8_quad_dot(w1.x, x0) + fp8_quad_dot(w1.y, x1)
+                          + fp8_quad_dot(w1.z, x2) + fp8_quad_dot(w1.w, x3);
+                }
             }
-            const float v = warp_sum(acc) * rscale;
-            if (lane == 0u) out_z[r] = v;
+            const float v0 = warp_sum(acc0) * rs0;
+            const float v1 = has_r1 ? (warp_sum(acc1) * rs1) : 0.0f;
+            if (lane == 0u) {
+                out_z[r0] = v0;
+                if (has_r1) out_z[r1] = v1;
+            }
         }
     } else {
         const bool is_b = (bid >= n_qkv_ctas + n_z_ctas + n_a_ctas);
@@ -421,23 +471,19 @@ static __global__ void __launch_bounds__(128) gdn_fused_qkvzab_t1_kernel(
         const __nv_bfloat16* row = (is_b ? b_data : a_data) + (uint64_t)r * K;
         float* dst = is_b ? out_b : out_a;
 
-        const uint32_t k0 = lane * 16u;
-        uint4 w0p = make_uint4(0u, 0u, 0u, 0u), w1p = make_uint4(0u, 0u, 0u, 0u);
-        if (k0 < K) ld_stream_256b_u8(row + k0, w0p, w1p);
+        const uint32_t k0 = lane * 8u;
+        const uint4 w0p = (k0 < K) ? ld_cs_u4(row + k0) : make_uint4(0u, 0u, 0u, 0u);
         pdl_wait_fenced(zero_opaque);
 
         float acc = 0.0f;
         if (k0 < K) {
             const float* xt = x + k0;
-            acc += bf16_oct_dot(w0p, pdl_load_dep_f4(xt + 0u), pdl_load_dep_f4(xt + 4u))
-                 + bf16_oct_dot(w1p, pdl_load_dep_f4(xt + 8u), pdl_load_dep_f4(xt + 12u));
+            acc += bf16_oct_dot(w0p, pdl_load_dep_f4(xt + 0u), pdl_load_dep_f4(xt + 4u));
         }
-        for (uint32_t k = k0 + 512u; k < K; k += 512u) {
-            uint4 w0, w1;
-            ld_stream_256b_u8(row + k, w0, w1);
+        for (uint32_t k = k0 + 256u; k < K; k += 256u) {
+            const uint4 w0 = ld_cs_u4(row + k);
             const float* xt = x + k;
-            acc += bf16_oct_dot(w0, pdl_load_dep_f4(xt + 0u), pdl_load_dep_f4(xt + 4u))
-                 + bf16_oct_dot(w1, pdl_load_dep_f4(xt + 8u), pdl_load_dep_f4(xt + 12u));
+            acc += bf16_oct_dot(w0, pdl_load_dep_f4(xt + 0u), pdl_load_dep_f4(xt + 4u));
         }
         const float v = warp_sum(acc);
         if (lane == 0u) dst[r] = v;
@@ -3781,8 +3827,8 @@ bool launch_qsa_fused_qkvi_t1(
     cudaStream_t stream)
 {
     const uint32_t n_q = (Nq + 7u) / 8u;
-    const uint32_t n_k = (Nk + 3u) / 4u;
-    const uint32_t n_v = (Nv + 3u) / 4u;
+    const uint32_t n_k = (Nk + 7u) / 8u;
+    const uint32_t n_v = (Nv + 7u) / 8u;
     const uint32_t n_i = (Ni + 3u) / 4u;
     pdl_launch(qsa_fused_qkvi_t1_kernel, dim3(n_q + n_k + n_v + n_i), dim3(128), 0, stream, true,
                d_qg, d_kp, d_vp, d_iqk,
@@ -3802,8 +3848,8 @@ bool launch_gdn_fused_qkvzab_t1(
     uint32_t Nqkv, uint32_t Nz, uint32_t Hv, uint32_t K,
     cudaStream_t stream)
 {
-    const uint32_t n_qkv = (Nqkv + 3u) / 4u;
-    const uint32_t n_z   = z_is_nvfp4 ? ((Nz + 7u) / 8u) : ((Nz + 3u) / 4u);
+    const uint32_t n_qkv = (Nqkv + 7u) / 8u;
+    const uint32_t n_z   = (Nz + 7u) / 8u;
     const uint32_t n_a   = (Hv + 3u) / 4u;
     const uint32_t n_b   = (Hv + 3u) / 4u;
     if (z_is_nvfp4) {

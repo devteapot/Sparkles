@@ -127,7 +127,8 @@ __device__ __forceinline__ float block_sum(float v, float* smem) {
 
 __device__ __forceinline__ float dev_sigmoid(float x) {
     const float e = expf(-fabsf(x));
-    return x >= 0.0f ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+    const float inv = __fdividef(1.0f, 1.0f + e);
+    return x >= 0.0f ? inv : (e * inv);
 }
 
 __device__ __forceinline__ float dev_silu(float x) {
@@ -463,6 +464,23 @@ __device__ __forceinline__ uint32_t e2m1x2_scaled_f16x2_sm121(uint8_t qbyte, uin
     const __half2 s = *(const __half2*)&sc_f16x2;
     const __half2 p = __hmul2(v, s);
     return *(const uint32_t*)&p;
+}
+
+/* Native SM121 16x NVFP4 (E2M1) + UE4M3 block scale -> 16x FP8 E4M3 (pre-scaled by 0.125f = 2^-3).
+ * |e2m1| <= 6, 0 <= bscale <= 448 -> |e2m1 * bscale * 0.125f| <= 336 <= 448 (ZERO saturation!).
+ * Exact power-of-2 shift avoids mantissa rounding loss; caller multiplies outer scale by 8.0f. */
+__device__ __forceinline__ uint4 e2m1x16_scaled_to_e4m3x16_sm121(uint2 q16, uint8_t bscale_u8) {
+    const uint16_t pair = (uint16_t)bscale_u8 | ((uint16_t)bscale_u8 << 8);
+    const __half2_raw bs_r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)pair, __NV_E4M3);
+    const __half2 sc = __hmul2(__half2(bs_r), __float2half2_rn(0.125f));
+    auto cvt4 = [&](uint32_t w) -> uint32_t {
+        const __half2 h0 = __hmul2(__half2(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(w & 0xFFu), __NV_E2M1)), sc);
+        const __half2 h1 = __hmul2(__half2(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)((w >> 8) & 0xFFu), __NV_E2M1)), sc);
+        const uint16_t e0 = (uint16_t)__nv_cvt_halfraw2_to_fp8x2(static_cast<__half2_raw>(h0), __NV_SATFINITE, __NV_E4M3);
+        const uint16_t e1 = (uint16_t)__nv_cvt_halfraw2_to_fp8x2(static_cast<__half2_raw>(h1), __NV_SATFINITE, __NV_E4M3);
+        return (uint32_t)e0 | ((uint32_t)e1 << 16);
+    };
+    return make_uint4(cvt4(q16.x), cvt4(q16.x >> 16), cvt4(q16.y), cvt4(q16.y >> 16));
 }
 
 __device__ __forceinline__ void mma_m16n8k16_f16_f32(
