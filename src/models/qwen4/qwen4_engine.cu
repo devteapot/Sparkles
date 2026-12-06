@@ -292,6 +292,12 @@ struct Qwen4Engine {
     uint32_t* d_is_sparse   = nullptr;
     QsaTopkScratch* d_qsa_topk_scratch = nullptr;
     uint32_t  qsa_topk_scratch_cap = 0;
+    QsaCoarseScratch* d_qsa_coarse_scratch = nullptr;
+    float*    d_coarse_scores = nullptr;
+    int32_t*  d_coarse_sel    = nullptr;
+    uint32_t  n_coarse_cap    = 0;
+    uint64_t  coarse_stride_b = 0;
+    uint64_t  coarse_scale_stride = 0;
 
     /* MoE scratch */
     float*   d_router        = nullptr;
@@ -368,6 +374,8 @@ struct Qwen4Engine {
     std::vector<float*>   d_ik_cache;       /* QSA [ik_ring * Di] F32 ring buffer */
     std::vector<void*>    d_block_key;      /* QSA [n_block_cap * Di] FP16 or FP8 E4M3 */
     std::vector<float*>   d_block_key_scale;/* QSA [n_block_cap] F32 (only when indexer_fp8) */
+    std::vector<uint8_t*> d_coarse_key;     /* QSA [n_coarse_cap * 128] FP8 E4M3 (>128K unpaged) */
+    std::vector<float*>   d_coarse_scale;   /* QSA [n_coarse_cap] F32 (>128K unpaged) */
 
     /* MTP KV cache & scratch */
     void*    d_mtp_k_cache         = nullptr;
@@ -1351,8 +1359,21 @@ static bool run_ple_block(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    if (!linear_forward(eng, eng->d_ple_key, eng->ple.key_proj, eng->d_ple_emb, T, hc_dim, E)) return false;
-    if (!linear_forward(eng, eng->d_ple_val, eng->ple.value_proj, eng->d_ple_emb, T, E, E)) return false;
+    if (T == 1u &&
+        eng->ple.key_proj.dtype == Q4GB10_DTYPE_BF16 && !eng->ple.key_proj.diag_scale &&
+        eng->ple.value_proj.dtype == Q4GB10_DTYPE_BF16 && !eng->ple.value_proj.diag_scale &&
+        (E & 7u) == 0u && (((uintptr_t)eng->d_ple_emb & 15u) == 0u) &&
+        (((uintptr_t)eng->ple.key_proj.data & 15u) == 0u) &&
+        (((uintptr_t)eng->ple.value_proj.data & 15u) == 0u)) {
+        if (!launch_ple_fused_kv_t1(
+                eng->d_ple_key, eng->d_ple_val,
+                (const __nv_bfloat16*)eng->ple.key_proj.data,
+                (const __nv_bfloat16*)eng->ple.value_proj.data,
+                eng->d_ple_emb, hc_dim, E, E, eng->stream)) return false;
+    } else {
+        if (!linear_forward(eng, eng->d_ple_key, eng->ple.key_proj, eng->d_ple_emb, T, hc_dim, E)) return false;
+        if (!linear_forward(eng, eng->d_ple_val, eng->ple.value_proj, eng->d_ple_emb, T, E, E)) return false;
+    }
 
     launch_ple_gate(
         eng->d_ple_gated, eng->d_ple_normed, R_buf, eng->d_ple_key, eng->d_ple_val,
@@ -1545,6 +1566,31 @@ static bool run_gdn_block(
             }
         }
     }
+    const bool fused_gdn_qkvzab_t1 =
+        (!gdn_qkv_conv_done && T == 1u &&
+         !gdn.in_proj_qkv.diag_scale && !gdn.in_proj_z.diag_scale &&
+         !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale &&
+         gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_FP8_ROW &&
+         (gdn.in_proj_z.dtype == Q4GB10_DTYPE_NVFP4 || gdn.in_proj_z.dtype == Q4GB10_DTYPE_FP8_ROW) &&
+         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 &&
+         gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
+         E >= 512u && (E & 31u) == 0u &&
+         (((uintptr_t)eng->d_mixed & 15u) == 0u) &&
+         (((uintptr_t)gdn.in_proj_qkv.data & 15u) == 0u) &&
+         (((uintptr_t)gdn.in_proj_z.data & 15u) == 0u) &&
+         (((uintptr_t)gdn.in_proj_a.data & 31u) == 0u) &&
+         (((uintptr_t)gdn.in_proj_b.data & 31u) == 0u));
+
+    if (fused_gdn_qkvzab_t1) {
+        const bool z_nv4 = (gdn.in_proj_z.dtype == Q4GB10_DTYPE_NVFP4);
+        const uint32_t z_Kp = (z_nv4 && gdn.in_proj_z.stored_dims[1] > 0) ? (uint32_t)gdn.in_proj_z.stored_dims[1] : E;
+        if (!launch_gdn_fused_qkvzab_t1(
+                z_nv4, eng->d_qkv, eng->d_z, eng->d_ga, eng->d_gb,
+                (const uint8_t*)gdn.in_proj_qkv.data, gdn.in_proj_qkv.scales,
+                (const uint8_t*)gdn.in_proj_z.data, gdn.in_proj_z.block_scales, gdn.in_proj_z.scales, z_Kp,
+                (const __nv_bfloat16*)gdn.in_proj_a.data, (const __nv_bfloat16*)gdn.in_proj_b.data,
+                eng->d_mixed, conv_dim, v_dim, Hv, E, eng->stream)) return false;
+    } else {
     if (!gdn_qkv_conv_done) {
         const bool gdn_reuse_z = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
                                   conv_dim <= eng->max_linear_K && v_dim <= eng->max_linear_K &&
@@ -1571,6 +1617,7 @@ static bool run_gdn_block(
                                   !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale);
         if (!linear_forward(eng, eng->d_ga,  gdn.in_proj_a,   eng->d_mixed, T, Hv,       E, nullptr, gdn_reuse_a)) return false;
         if (!linear_forward(eng, eng->d_gb,  gdn.in_proj_b,   eng->d_mixed, T, Hv,       E, nullptr, gdn_reuse_b)) return false;
+    }
     }
 
     float* rec_k_ptr     = nullptr;
@@ -1864,7 +1911,8 @@ static bool run_qsa_block(
     const int32_t* page_table = nullptr,
     uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr,
     uint32_t il = 0u,
-    const DFlash2TreeVerifyState* df_tvst = nullptr)
+    const DFlash2TreeVerifyState* df_tvst = nullptr,
+    uint8_t* coarse_key = nullptr, float* coarse_scale = nullptr)
 {
     if (out_blk_mode) *out_blk_mode = 1;
     if (out_blk_w_scales) *out_blk_w_scales = nullptr;
@@ -1908,6 +1956,31 @@ static bool run_qsa_block(
     bool q_raw_bf16  = false;
     const float* q_w_scales = nullptr;
     const float* q_x_scales = mixed_fp8_ready ? eng->d_mixed_fp8_sc : eng->d_lt_x_scale;
+    const bool fused_qkvi_t1 =
+        (T == 1u && !cache_only && !use_mq4_qsa &&
+         !qsa.q_proj.diag_scale && !qsa.k_proj.diag_scale &&
+         !qsa.v_proj.diag_scale && !qsa.index_qk_proj.diag_scale &&
+         qsa.q_proj.dtype == Q4GB10_DTYPE_NVFP4 &&
+         qsa.k_proj.dtype == Q4GB10_DTYPE_FP8_ROW &&
+         qsa.v_proj.dtype == Q4GB10_DTYPE_FP8_ROW &&
+         qsa.index_qk_proj.dtype == Q4GB10_DTYPE_BF16 &&
+         E >= 512u && (E & 31u) == 0u &&
+         (((uintptr_t)eng->d_mixed & 15u) == 0u) &&
+         (((uintptr_t)qsa.k_proj.data & 15u) == 0u) &&
+         (((uintptr_t)qsa.v_proj.data & 15u) == 0u) &&
+         (((uintptr_t)qsa.index_qk_proj.data & 31u) == 0u));
+
+    if (fused_qkvi_t1) {
+        const uint32_t q_Kp = (qsa.q_proj.stored_dims[1] > 0) ? (uint32_t)qsa.q_proj.stored_dims[1] : E;
+        if (!launch_qsa_fused_qkvi_t1(
+                eng->d_qg, eng->d_kp, eng->d_vp, eng->d_iqk,
+                (const uint8_t*)qsa.q_proj.data, qsa.q_proj.block_scales, qsa.q_proj.scales, q_Kp,
+                (const uint8_t*)qsa.k_proj.data, qsa.k_proj.scales,
+                (const uint8_t*)qsa.v_proj.data, qsa.v_proj.scales,
+                (const __nv_bfloat16*)qsa.index_qk_proj.data,
+                eng->d_mixed,
+                2u * H * D, Hkv * D, Hkv * D, (Hi + 1u) * Di, E, eng->stream)) return false;
+    } else {
     if (!cache_only) {
         if (use_mq4_qsa) {
             const uint8_t* q_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
@@ -1944,6 +2017,7 @@ static bool run_qsa_block(
     x_fp8_ready = x_fp8_ready || (qsa_fp8_x && v_is_fp8 && ((Hkv * D) <= eng->max_linear_K));
     const bool idx_reuse_bf16 = (mixed_bf16_ready && !i_is_fp8 && qsa.index_qk_proj.dtype == Q4GB10_DTYPE_BF16 && !qsa.index_qk_proj.diag_scale);
     if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, T, (Hi + 1u) * Di, E, nullptr, (x_fp8_ready && i_is_fp8) || idx_reuse_bf16, xov, sov)) return false;
+    }
 
     const float scale = rsqrtf((float)D);
     if (df_tvst != nullptr) {
@@ -2022,21 +2096,43 @@ static bool run_qsa_block(
         pos0, T, ctrl, ratio, Di, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, d_valid_T, eng->stream, page_table);
     CUDA_CHECK(cudaGetLastError());
 
+    if (idx_fp8 && !page_table && coarse_key && coarse_scale) {
+        launch_qsa_coarse_key_update(
+            coarse_key, coarse_scale, (const uint8_t*)block_key, block_key_scale,
+            pos0, T, ctrl, ratio, Di, d_valid_T, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     if (cache_only) return true;
 
     int32_t* mq4_sel_blocks = q_raw_done ? eng->d_sel_tokens : nullptr;
 
-    /* Indexer score + exact top-K selection */
+    /* Indexer score + exact top-K selection (with 2-level coarse-to-fine pruning at >128K decode!) */
     if (ctrl) {
-        const uint32_t score_blocks = std::min(192u, std::max(1u, (eng->n_block_cap + 15u) / 16u));
+        const bool use_coarse = (idx_fp8 && T == 1u && !page_table &&
+                                 coarse_key != nullptr && coarse_scale != nullptr &&
+                                 eng->d_coarse_sel != nullptr && eng->d_coarse_scores != nullptr &&
+                                 eng->d_qsa_coarse_scratch != nullptr);
+        const int32_t* coarse_sel_ptr = nullptr;
+        if (use_coarse) {
+            launch_qsa_idx_coarse_score_select(
+                eng->d_coarse_sel, eng->d_coarse_scores, eng->d_iqn,
+                coarse_key, coarse_scale, ctrl, ratio, eng->d_qsa_coarse_scratch, eng->stream);
+            CUDA_CHECK(cudaGetLastError());
+            coarse_sel_ptr = eng->d_coarse_sel;
+        }
+        const uint32_t eff_blocks_cap = use_coarse ? (QSA_COARSE_MIN_BLOCKS + QSA_COARSE_G) : eng->n_block_cap;
+        const uint32_t score_blocks = std::min(192u, std::max(1u, (eff_blocks_cap + 15u) / 16u));
         QsaTopkScratch* topk_sc = (T <= eng->qsa_topk_scratch_cap) ? eng->d_qsa_topk_scratch : nullptr;
         launch_qsa_idx_score_ctrl(
             idx_fp8, eng->d_idx_scores, eng->d_iqn, block_key, block_key_scale,
-            ctrl, score_blocks, eng->n_block_cap, T, Hi, Di, ratio, k_blocks, eng->stream, topk_sc, page_table);
+            ctrl, score_blocks, eng->n_block_cap, T, Hi, Di, ratio, k_blocks, eng->stream,
+            topk_sc, page_table, coarse_sel_ptr);
         CUDA_CHECK(cudaGetLastError());
         launch_qsa_idx_select_expand(
             eng->d_sel_tokens, eng->d_n_sel, eng->d_is_sparse,
-            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, 0u, ctrl, eng->sel_stride, T, eng->stream, topk_sc);
+            eng->d_idx_scores, eng->n_block_cap, k_blocks, ratio, 0u, ctrl, eng->sel_stride, T, eng->stream,
+            topk_sc, coarse_sel_ptr);
         CUDA_CHECK(cudaGetLastError());
     } else {
         const uint32_t max_blocks = (pos0 + T) / ratio;
@@ -2050,7 +2146,9 @@ static bool run_qsa_block(
                         mq4_sel_blocks, eng->d_is_sparse, eng->d_iqn,
                         (const uint8_t*)block_key, block_key_scale,
                         eng->d_idx_scores, idx_scratch_bytes,
-                        T, pos0, eng->stream, page_table)) {
+                        T, pos0, eng->stream, page_table,
+                        (!page_table ? coarse_key : nullptr),
+                        (!page_table ? coarse_scale : nullptr))) {
                     fprintf(stderr, "QSA online tiled FP8-TC indexer launch failed\n");
                     return false;
                 }
@@ -2906,12 +3004,14 @@ static bool enqueue_trunk_forward(
             float* ikc = eng->d_ik_cache[il] + (uint64_t)sess * eng->ik_cache_stride;
             void*  bk  = paged ? eng->d_block_key[il] : ((uint8_t*)eng->d_block_key[il] + (uint64_t)sess * eng->bk_stride_b);
             float* bks = eng->d_block_key_scale[il] ? (paged ? eng->d_block_key_scale[il] : (eng->d_block_key_scale[il] + (uint64_t)sess * eng->bk_scale_stride)) : nullptr;
+            uint8_t* ck  = (!paged && eng->d_coarse_key[il])   ? (eng->d_coarse_key[il]   + (uint64_t)sess * eng->coarse_stride_b)     : nullptr;
+            float*   cks = (!paged && eng->d_coarse_scale[il]) ? (eng->d_coarse_scale[il] + (uint64_t)sess * eng->coarse_scale_stride) : nullptr;
             if (!run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ikc, bk, bks,
                                pos0, T, ctrl, false, nullptr,
                                fuse_mlp_hc ? &blk_mode : nullptr,
                                fuse_mlp_hc ? &blk_w_scales : nullptr,
                                attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, pt, kbs, vbs,
-                               il, df_tvst)) return false;
+                               il, df_tvst, ck, cks)) return false;
         } else {
             if (!run_gdn_block(eng, il, lw.gdn, T, take_snaps, sess,
                                fuse_mlp_hc ? &blk_mode : nullptr,
@@ -5794,6 +5894,17 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     if (!dev_alloc(eng, &eng->d_attn_part,  attn_part_slots * c.num_attn_heads * (c.head_dim + 2u), true)) return false;
     eng->qsa_topk_scratch_cap = std::max<uint32_t>(B_cap, DFLASH2_MAX_BLOCK);
     if (!dev_alloc(eng, &eng->d_qsa_topk_scratch, eng->qsa_topk_scratch_cap, true)) return false;
+    const bool enable_coarse_idx = (eng->opts.indexer_fp8 && !eng->opts.paged_kv &&
+                                    eng->n_block_cap > QSA_COARSE_MIN_BLOCKS &&
+                                    c.indexer_head_dim == 128u && c.indexer_compress_ratio == 4u);
+    if (enable_coarse_idx) {
+        eng->n_coarse_cap = eng->n_block_cap / QSA_COARSE_G;
+        eng->coarse_stride_b = (uint64_t)eng->n_coarse_cap * 128ull;
+        eng->coarse_scale_stride = (uint64_t)eng->n_coarse_cap;
+        if (!dev_alloc(eng, &eng->d_qsa_coarse_scratch, 1ull, true)) return false;
+        if (!dev_alloc(eng, &eng->d_coarse_scores, (uint64_t)eng->n_coarse_cap, true)) return false;
+        if (!dev_alloc(eng, &eng->d_coarse_sel, (uint64_t)QSA_COARSE_K, true)) return false;
+    }
     {
         const uint64_t idx_score_budget = 64ull << 20; /* 64 MB cap even at 1M ctx */
         const uint32_t max_score_T = (uint32_t)std::max<uint64_t>(B_cap, idx_score_budget / ((uint64_t)eng->n_block_cap * sizeof(float)));
@@ -5857,6 +5968,8 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     eng->d_ik_cache.assign(c.num_layers, nullptr);
     eng->d_block_key.assign(c.num_layers, nullptr);
     eng->d_block_key_scale.assign(c.num_layers, nullptr);
+    eng->d_coarse_key.assign(c.num_layers, nullptr);
+    eng->d_coarse_scale.assign(c.num_layers, nullptr);
 
     const uint64_t paged_kv_tokens = (uint64_t)eng->num_kv_pages * KV_PAGE_TOKENS;
     const uint64_t paged_bk_blocks = (uint64_t)eng->num_kv_pages * (KV_PAGE_TOKENS / std::max(1u, c.indexer_compress_ratio));
@@ -5897,6 +6010,10 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 if (!dev_alloc(eng, (uint8_t**)&eng->d_block_key[il], MB * eng->bk_stride_b, true)) return false;
                 if (eng->opts.indexer_fp8) {
                     if (!dev_alloc(eng, &eng->d_block_key_scale[il], MB * eng->bk_scale_stride, true)) return false;
+                }
+                if (enable_coarse_idx) {
+                    if (!dev_alloc(eng, &eng->d_coarse_key[il], MB * eng->coarse_stride_b, true)) return false;
+                    if (!dev_alloc(eng, &eng->d_coarse_scale[il], MB * eng->coarse_scale_stride, true)) return false;
                 }
             }
         } else {

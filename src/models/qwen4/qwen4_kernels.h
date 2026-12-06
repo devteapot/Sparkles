@@ -157,6 +157,18 @@ struct QsaTopkScratch {
     uint32_t pad;
 };
 
+static constexpr uint32_t QSA_COARSE_G          = 16u;    /* 16 fine blocks = 64 tokens per super-block */
+static constexpr uint32_t QSA_COARSE_K          = 2048u;  /* Top-2048 super-blocks = 32,768 fine blocks */
+static constexpr uint32_t QSA_COARSE_SINK       = 32u;    /* First 32 super-blocks (2,048 tok) always kept */
+static constexpr uint32_t QSA_COARSE_RECENT     = 32u;    /* Last 32 super-blocks (2,048 tok) always kept */
+static constexpr uint32_t QSA_COARSE_MIN_BLOCKS = QSA_COARSE_K * QSA_COARSE_G; /* 32,768 blocks = 128K */
+
+struct QsaCoarseScratch {
+    uint32_t hist[2048];
+    uint32_t done_ctas;
+    uint32_t pad[3];
+};
+
 struct MaxPair {
     float   val;
     int32_t idx;
@@ -199,6 +211,33 @@ bool launch_gemv_tuned(
     float* out, const void* w_data, const uint8_t* w_bscales, const float* w_scales,
     const float* x, float* d_splitk_part, uint32_t* d_splitk_flags,
     uint32_t T, uint32_t N, uint32_t K, uint32_t Kp, cudaStream_t stream);
+
+bool launch_qsa_fused_qkvi_t1(
+    float* d_qg, float* d_kp, float* d_vp, float* d_iqk,
+    const uint8_t* q_data, const uint8_t* q_bscales, const float* q_scales, uint32_t q_Kp,
+    const uint8_t* k_data, const float* k_scales,
+    const uint8_t* v_data, const float* v_scales,
+    const __nv_bfloat16* i_data,
+    const float* d_mixed,
+    uint32_t Nq, uint32_t Nk, uint32_t Nv, uint32_t Ni, uint32_t K,
+    cudaStream_t stream);
+
+bool launch_gdn_fused_qkvzab_t1(
+    bool z_is_nvfp4,
+    float* d_qkv, float* d_z, float* d_ga, float* d_gb,
+    const uint8_t* qkv_data, const float* qkv_scales,
+    const uint8_t* z_data, const uint8_t* z_bscales, const float* z_scales, uint32_t z_Kp,
+    const __nv_bfloat16* a_data, const __nv_bfloat16* b_data,
+    const float* d_mixed,
+    uint32_t Nqkv, uint32_t Nz, uint32_t Hv, uint32_t K,
+    cudaStream_t stream);
+
+bool launch_ple_fused_kv_t1(
+    float* d_ple_key, float* d_ple_val,
+    const __nv_bfloat16* key_data, const __nv_bfloat16* val_data,
+    const float* d_ple_emb,
+    uint32_t N_key, uint32_t N_val, uint32_t K,
+    cudaStream_t stream);
 
 bool launch_hc_down_act_inject_tc_batch(
     float* d_lo, float* d_inj,
@@ -618,13 +657,26 @@ void launch_qsa_gather_paged_block_keys(
     const int32_t* page_table, uint32_t n_blocks, uint32_t ratio, uint32_t Di,
     cudaStream_t stream);
 
+void launch_qsa_coarse_key_update(
+    uint8_t* coarse_key, float* coarse_scale,
+    const uint8_t* block_key, const float* block_key_scale,
+    uint32_t pos0, uint32_t T, const DecodeControl* ctrl,
+    uint32_t ratio, uint32_t Di, const uint32_t* d_valid_T, cudaStream_t stream);
+
+void launch_qsa_idx_coarse_score_select(
+    int32_t* d_coarse_sel, float* d_coarse_scores,
+    const float* d_iqn, const uint8_t* coarse_key, const float* coarse_scale,
+    const DecodeControl* ctrl, uint32_t ratio, QsaCoarseScratch* d_coarse_scratch,
+    cudaStream_t stream);
+
 void launch_qsa_idx_score_ctrl(
     bool idx_fp8, float* d_idx_scores, const float* d_iqn,
     const void* block_key, const float* block_key_scale, const DecodeControl* ctrl,
     uint32_t score_blocks, uint32_t n_block_cap, uint32_t T,
     uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks, cudaStream_t stream,
     QsaTopkScratch* d_topk_scratch = nullptr,
-    const int32_t* page_table = nullptr);
+    const int32_t* page_table = nullptr,
+    const int32_t* d_coarse_sel = nullptr);
 
 void launch_qsa_idx_relu_sum_fp8(
     bool out_bf16, float* d_idx_scores, const void* d_lt_raw,
@@ -649,7 +701,8 @@ void launch_qsa_idx_select_expand(
     int32_t* d_sel_tokens, uint32_t* d_n_sel, uint32_t* d_is_sparse,
     const float* d_idx_scores, uint32_t n_block_cap, uint32_t k_blocks, uint32_t ratio,
     uint32_t pos_base, const DecodeControl* ctrl, uint32_t sel_stride, uint32_t T,
-    cudaStream_t stream, QsaTopkScratch* d_topk_scratch = nullptr);
+    cudaStream_t stream, QsaTopkScratch* d_topk_scratch = nullptr,
+    const int32_t* d_coarse_sel = nullptr);
 
 void launch_qsa_idx_select_blocks(
     int32_t* d_sel_blocks, uint32_t* d_is_sparse,
@@ -661,7 +714,8 @@ bool launch_qsa_idx_score_select_tiled_fp8_tc(
     const float* d_iqn, const uint8_t* block_key, const float* block_key_scale,
     void* d_scratch, uint64_t scratch_bytes,
     uint32_t T, uint32_t pos0, cudaStream_t stream,
-    const int32_t* page_table = nullptr);
+    const int32_t* page_table = nullptr,
+    const uint8_t* coarse_key = nullptr, const float* coarse_scale = nullptr);
 
 void launch_qsa_group_union_blocks(
     int32_t* d_union_blk, uint8_t* d_union_mask, uint32_t* d_union_cnt,
