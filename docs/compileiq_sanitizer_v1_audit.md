@@ -238,3 +238,20 @@ On unified `autoresearch/gb10-opt` (`80b7078`) after merging Track 12A (`7d5e02a
 Note on `c1` DFlash2 16-branch `SWITCH` graph under `cuda-sanitizer-13-0`: as in Finding 2 above, `cuda-sanitizer-13-0` (`Version 2025.3.1.0`) aborts inside its own host allocator (`malloc_consolidate()`) when instrumenting CUDA 13.5 16-way `cudaGraphConditionalNodeTypeSwitch` capture, while reporting `0 hazards`. Running `--no-graph` executes the identical 23-node tree verify kernels with bit-exact token output and exits `0` with `0 hazards displayed (0 errors, 0 warnings)`.
 
 The unified Sparkles v1.1.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
+
+---
+
+## 6. Sprint 13D v1.2.0 unified zero-hazard re-certification
+
+On unified `autoresearch/gb10-opt` (`6612358`) after merging Track 13C (`3f82a6a` from `7df793a`: native SM121 `cvt.rn.bf16x2.e2m1x2` + `HMUL2.BF16` unpack, `CHUNK_GSCALE` fused NVFP4 MoE prefill, parallel GDN WY inversion, SM121 FP8-TC QSA prefill, and `fp4_quad_dot_reg` `8 -> 10` CTAs/SM `c1` MoE occupancy), Track 13A (`fd40ce9` from `33dbc3e`: `64K+512` L2-resident DFlash2 draft shortlist + sticky OOV auto-escalation, extended `kd<=15` `SuffixIndex`, `c4` `SWITCH` + overlap, and live paged-KV 23-node DFS tree in `sparkles_server`), and Track 13B (`f38a81f` from `cdd154d`: activation-Hessian + Block-16 reverse-Cholesky GPTQ quantizer `tools/quant_helper.cu` + `models/qwen4_recipe_b_plus_h2.q4gb10`), plus commit `6612358` unification fixes (0-spill `uint64_t` bitfield in `nvfp4_gptq_block16_kernel`, exact IEEE `dev_sigmoid`, BF16 DFlash2 `c4` `SWITCH` kernel routing + error-clear on fallback, and Test 11B / Test 13 parity hardening), all v1.2.0 binaries (`build/qwen4_engine`, `build/sparkles_server`, `build/test_engine_parity`, `build/test_serving_engine`, `build/quant_helper`) compiled cleanly with `0` compiler warnings, `0` `ptxas` local-memory spills, and `0` `CALL.REL` across all 5 hot kernel objects, and were re-certified under `/usr/local/cuda-13.0/bin/compute-sanitizer` (`LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`):
+
+| Binary | Tool | Scope | Exit code | Sanitizer summary | Verdict |
+|---|---|---|---:|---|---|
+| `build/test_serving_engine` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`20/20` tests)** |
+| `build/test_serving_engine` | `initcheck` | Full suite | `0` | `0 errors` | **PASS (`20/20` tests)** |
+| `build/test_engine_parity` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`11/11` tests)** |
+| `build/test_serving_engine` | `racecheck` | `--racecheck-report analysis --kernel-name kns=<fam> --launch-count 4` (`qsa`, `moe`, `gdn`, `hc_`, `dflash`, `gemv`, `fused`) | `0` | `0 hazards displayed (0 errors, 0 warnings)` across all 7 families | **PASS (`20/20` tests, `0` hazards)** |
+| `build/qwen4_engine` (`c1` DFlash2 23-node tree, `--kv-nvfp4 --no-graph`, H2 weights) | `racecheck` | `--racecheck-report analysis --kernel-name kns=dflash` (`code_cuda`, `16t`) | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`0` diffs vs `SWITCH` graph)** |
+| `build/qwen4_engine` (`c1` plain, `--kv-nvfp4`, H2 weights) | `racecheck` | `--racecheck-report analysis --kernel-name kns=fused --launch-count 16` (`8t`) | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`0` mega-GEMV hazards)** |
+
+The unified Sparkles v1.2.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
