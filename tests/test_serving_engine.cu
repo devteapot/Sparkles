@@ -4153,6 +4153,60 @@ static void test_serving_paged_tree_verify_and_ext_suffix() {
     printf("  PASS (20A scrambled paged NVFP4+FP8 BF16-GDN tree SWITCH kd<=15 bit-exact + 0 lazy caps, 20B/C scheduler lookahead=16 + Turn-2 prefix hit exact!)\n");
 }
 
+/* Test 21: Zero-Flag Canonical Opt-Out CLI Validation & Smart --max-ctx / --max-batch KV Auto-Sizing */
+static void test_zero_flag_defaults_and_smart_kv_autosizing() {
+    printf("[Test 21] Canonical Flagship CLI Opt-Outs & Smart --max-ctx / --max-batch KV Auto-Sizing...\n");
+
+    const auto& reg = BackendRegistry::instance();
+    std::string err;
+    const BackendFactory* q4 = reg.resolve("qwen4", "", err);
+    assert(q4 != nullptr);
+    assert(q4->validate_options({}, err));
+    assert(q4->validate_options({
+        "--kv-fp8", "--gdn-state-fp32", "--no-dflash2", "--no-dflash2-tree",
+        "--no-suffix-spec", "--no-ple-fp8", "--no-indexer-fp8", "--no-dflash2-adaptive"
+    }, err));
+    assert(q4->validate_options({"--kv-nvfp4", "--gdn-state-bf16", "--suffix-spec"}, err));
+
+    SyntheticModel model;
+    model.build(256u, 64u, false);
+
+    auto load_auto = [&](uint32_t max_batch, uint32_t max_ctx) -> uint32_t {
+        Qwen4RuntimeOptions o{};
+        o.max_batch      = max_batch;
+        o.max_ctx        = max_ctx;
+        o.prefill_chunk  = std::min(max_ctx, 256u);
+        o.paged_kv       = true;
+        o.kv_pool_pages  = 0u; /* smart auto-size */
+        o.kv_nvfp4       = true;
+        o.kv_fp8         = false;
+        o.indexer_fp8    = true;
+        o.gdn_state_bf16 = true;
+        o.use_cuda_graph = false;
+        Qwen4Engine* eng = model.create_engine(o);
+        assert(eng != nullptr);
+        const uint32_t pages = qwen4_engine_kv_pool_pages(eng);
+        const uint32_t seq_p = qwen4_engine_max_pages_per_seq(eng);
+        assert(pages >= seq_p + 16u);
+        assert(qwen4_engine_is_kv_nvfp4(eng));
+        assert(qwen4_engine_is_gdn_state_bf16(eng));
+        qwen4_engine_free(eng);
+        return pages;
+    };
+
+    const uint32_t p_small   = load_auto(4u,  256u);    /* 16 + 3*16 + 16 = 80 */
+    const uint32_t p_med_b4  = load_auto(4u,  8192u);   /* 512 + 3*512 + 128 = 2176 */
+    const uint32_t p_med_b32 = load_auto(32u, 8192u);   /* 512 + 31*512 + 128 = 16512 */
+    const uint32_t p_ctx32k  = load_auto(32u, 32768u);  /* 2048 + 31*512 + 512 = 18432 */
+    assert(p_small < p_med_b4);
+    assert(p_med_b4 < p_med_b32);
+    assert(p_med_b32 < p_ctx32k);
+    assert(p_ctx32k == 18432u);
+
+    printf("  PASS (CLI opt-outs validated; auto KV pages scaled cleanly: b4/256=%u < b4/8K=%u < b32/8K=%u < b32/32K=%u)\n",
+           p_small, p_med_b4, p_med_b32, p_ctx32k);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -4179,6 +4233,7 @@ int main(int argc, char** argv) {
     test_stochastic_graph_precapture_warmup();
     test_paged_mtp_kv_cow_and_b16_parity();
     test_serving_paged_tree_verify_and_ext_suffix();
+    test_zero_flag_defaults_and_smart_kv_autosizing();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

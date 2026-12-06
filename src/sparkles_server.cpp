@@ -2554,11 +2554,11 @@ static void print_usage(const char* prog) {
         "  --model-name <name>          Served model ID for /v1/models (default: backend default)\n"
         "  --tokenizer-dir <dir>        Tokenizer directory (default: backend default)\n"
         "  --chat-template <arg>        Jinja .jinja file path, 'auto', 'native', or backend alias (default: auto)\n"
-        "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 16)\n"
-        "  --max-ctx <N>                Max context length per request (default: 16384)\n"
+        "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 32)\n"
+        "  --max-ctx <N>                Max context length per request (default: 1048576)\n"
         "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256)\n"
-        "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: 4096)\n"
-        "  --kv-pages <N>               Physical KV pool pages (0 = auto)\n"
+        "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: min(max_ctx, 4096))\n"
+        "  --kv-pages <N>               Physical KV pool pages (0 = smart memory-aware auto)\n"
         "  --prefix-cache-slots <N>     Bounded GPU prefix checkpoints (default: 16, 0 = disable)\n"
         "  --max-queue <N>              Max waiting inference requests (default: 256)\n"
         "  --no-paged-kv                Disable paged KV pool (use static contiguous KV)\n"
@@ -2581,8 +2581,8 @@ int main(int argc, char** argv) {
     std::string model_name;
 
     CommonLoadOptions common{};
-    common.max_batch      = 16u;
-    common.max_ctx        = 16384u;
+    common.max_batch      = 32u;
+    common.max_ctx        = 1048576u;
     common.prefill_chunk  = 4096u;
     common.paged_kv       = true;
     common.kv_pool_pages  = 0u;
@@ -2594,6 +2594,7 @@ int main(int argc, char** argv) {
     scfg.periodic_checkpoint_stride = 4096u;
     scfg.max_prefix_checkpoints     = 16u;
     scfg.max_waiting_requests       = 256u;
+    bool prefill_chunk_explicit     = false;
 
     std::vector<std::string> backend_args;
     for (int i = 1; i < argc; ++i) {
@@ -2627,6 +2628,7 @@ int main(int argc, char** argv) {
             scfg.mixed_prefill_quantum = std::max(16u, (uint32_t)strtoul(need(a), nullptr, 10));
         } else if (strcmp(a, "--prefill-chunk") == 0) {
             common.prefill_chunk = std::max(64u, (uint32_t)strtoul(need(a), nullptr, 10));
+            prefill_chunk_explicit = true;
             scfg.solo_prefill_quantum = common.prefill_chunk;
             scfg.periodic_checkpoint_stride = std::max(4096u, common.prefill_chunk);
         } else if (strcmp(a, "--kv-pages") == 0) {
@@ -2645,6 +2647,12 @@ int main(int argc, char** argv) {
         } else {
             backend_args.emplace_back(a);
         }
+    }
+
+    if (!prefill_chunk_explicit) {
+        common.prefill_chunk = std::min<uint32_t>(std::max<uint32_t>(64u, common.max_ctx), 4096u);
+        scfg.solo_prefill_quantum = common.prefill_chunk;
+        scfg.periodic_checkpoint_stride = (common.max_ctx > 262144u) ? 8192u : 4096u;
     }
 
     std::string reg_err;

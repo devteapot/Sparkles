@@ -99,7 +99,8 @@ if [[ "${BACKEND}" == "sparkles-base" ]]; then
     --port "${PORT}" \
     --max-batch "${MAX_BATCH}" \
     --max-ctx "${MAX_CTX}" \
-    --kv-pages "${KV_PAGES}"
+    --kv-pages "${KV_PAGES}" \
+    --kv-fp8 --gdn-state-fp32 --no-dflash2 --no-suffix-spec
 
   URL="$(cat "${STATE_DIR}/server.url")"
   python3 "${SCRIPT_DIR}/opencode_stress.py" \

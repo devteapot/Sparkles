@@ -145,6 +145,7 @@ def launch_and_wait_server(extra_args: list[str], label: str) -> tuple[subproces
         "--ple-fp8-file", PLE_FP8_PATH,
         "--tokenizer-dir", TOK_DIR,
         "--kv-fp8", "--indexer-fp8",
+        "--gdn-state-fp32", "--no-dflash2", "--no-suffix-spec",
         "--max-batch", "8",
         "--max-ctx", "8192",
         "--prefill-quantum", "256",
@@ -682,10 +683,12 @@ def run_mixed_stochastic_spec_e2e() -> None:
     if not os.path.isdir(DFLASH2_DIR):
         print(f"  [15] Skipping Mixed T=0.0/T=0.6 Speculative SSE E2E (missing {DFLASH2_DIR})")
         return
+    # Use FP32 GDN state here so adaptive-kd verify chunk boundary shifts between pure & mixed waves
+    # have zero BF16 commit-rounding ULP drift (BF16 GDN is verified live in Tests 12, 17, 18, 19-21).
     proc, base, _ = launch_and_wait_server(
         [
             "--max-batch", "8",
-            "--gdn-state-bf16",
+            "--gdn-state-fp32",
             "--prefix-cache-slots", "0",
             "--dflash2", DFLASH2_DIR,
             "--dflash2-adaptive",
@@ -1062,6 +1065,156 @@ def run_dflash2_tree_c1_sse_e2e() -> None:
         stop_server_clean(proc, "dflash2-tree-c1")
 
 
+def launch_raw_and_wait_server(cmd_args: list[str], label: str) -> tuple[subprocess.Popen, str, dict]:
+    port = pick_free_port()
+    base = f"http://127.0.0.1:{port}"
+    cmd = [SERVER_BIN] + cmd_args + ["--host", "127.0.0.1", "--port", str(port)]
+    print(f"[E2E:{label}] Launching sparkles_server on port {port}: {' '.join(cmd)}")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    t_start = time.monotonic()
+    while time.monotonic() - t_start < 120.0:
+        if proc.poll() is not None:
+            err = proc.stderr.read()
+            raise RuntimeError(f"Server ({label}) exited early ({proc.returncode}):\n{err}")
+        try:
+            h = http_get_json(f"{base}/health", timeout=2.0)
+            if h.get("status") == "ok":
+                return proc, base, h
+        except Exception:
+            time.sleep(0.25)
+    proc.kill()
+    proc.wait()
+    raise RuntimeError(f"Server ({label}) failed to become healthy")
+
+
+def run_zero_flag_and_mixed_ctx_e2e() -> None:
+    """[19-21] Zero-flag canonical startup, simultaneous mixed-context (32K + 1K) wave,
+    and smart --max-ctx 32768 auto-sizing RAM reduction."""
+    if not os.path.isdir(DFLASH2_DIR):
+        print(f"  [19-21] Skipping zero-flag canonical E2E (missing {DFLASH2_DIR})")
+        return
+
+    # [19] Zero-flag canonical startup: ONLY --model (plus --host/--port for ephemeral E2E port)
+    proc_1m, base_1m, h_1m = launch_raw_and_wait_server(["--model", MODEL_PATH], "zero-flag-1m")
+    try:
+        assert h_1m.get("kv_nvfp4") is True, f"Expected kv_nvfp4=True by default, got {h_1m}"
+        assert h_1m.get("gdn_state_bf16") is True, f"Expected gdn_state_bf16=True by default, got {h_1m}"
+        assert h_1m.get("dflash2") is True and h_1m.get("dflash2_nvfp4") is True, f"Expected dflash2=True, got {h_1m}"
+        assert h_1m.get("dflash2_tree") is True, f"Expected dflash2_tree=True by default, got {h_1m}"
+        assert h_1m.get("batch_dflash2") is True and h_1m.get("batch_dflash2_cap") == 4, f"Expected batch_dflash2, got {h_1m}"
+        assert h_1m.get("batch_mtp") is True and h_1m.get("batch_mtp_cap") == 16, f"Expected batch_mtp cap=16, got {h_1m}"
+        assert h_1m.get("max_batch") == 32, f"Expected default max_batch=32, got {h_1m}"
+        assert h_1m.get("max_ctx") == 1048576, f"Expected default max_ctx=1048576, got {h_1m}"
+        assert h_1m.get("kv_pages_total", 0) >= 80000, f"Expected ~90K auto KV pages at 1M, got {h_1m}"
+        assert h_1m.get("gpu_allocated_gb", 999.0) <= 68.0, f"Expected <=68 GB UMA at 1M, got {h_1m}"
+        assert h_1m.get("lazy_graph_captures") == 0, f"Expected 0 lazy captures at warmup, got {h_1m}"
+
+        r_solo = http_post_sse(f"{base_1m}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": "Write a concise CUDA kernel that computes vector addition C = A + B."}],
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "enable_thinking": False,
+            "stream": True,
+        })
+        assert r_solo["saw_done"] and r_solo["usage"]["completion_tokens"] >= 32
+        h_after_solo = http_get_json(f"{base_1m}/health")
+        assert h_after_solo["lazy_graph_captures"] == 0, f"Unexpected lazy captures: {h_after_solo}"
+        assert h_after_solo["spec_dflash2_steps"] > 0 and h_after_solo["spec_accepted_tokens"] > 0
+        print(f"  [19] Zero-Flag Canonical Default Startup OK: max_batch={h_1m['max_batch']}, "
+              f"max_ctx={h_1m['max_ctx']}, kv_pages={h_1m['kv_pages_total']}, "
+              f"gpu={h_1m['gpu_allocated_gb']:.2f}GB, kv_nvfp4=True, gdn_bf16=True, "
+              f"dflash2_tree=True, lazy_caps={h_after_solo['lazy_graph_captures']}")
+
+        # [20] Simultaneous mixed-context concurrent sessions on the SAME zero-flag universal server:
+        # 2 long ~32K-token needle prompts + 2 short ~1K-token prompts in one concurrent wave!
+        filler_line = "System telemetry archive record: node=gb10-spark subsystem=kv-pager status=nominal checksum=0x4a7f91c2.\n"
+        long_half = filler_line * 720
+        long_prompt_a = (
+            "Read the archive below and return ONLY the exact 8-character passkey.\n"
+            + long_half
+            + "CRITICAL PASSKEY FOR ARCHIVE ALPHA: ZQ7K4M9R\n"
+            + long_half
+            + "Question: What is the exact 8-character passkey for Archive Alpha?"
+        )
+        long_prompt_b = (
+            "Read the archive below and return ONLY the exact 8-character passkey.\n"
+            + long_half
+            + "CRITICAL PASSKEY FOR ARCHIVE BETA: W3N8V2PX\n"
+            + long_half
+            + "Question: What is the exact 8-character passkey for Archive Beta?"
+        )
+        short_pad = "Short reference note: entry verifies chunked prefill fairness across mixed lengths.\n" * 40
+        short_prompt_a = short_pad + "Compute 29 * 13 and reply with just the integer."
+        short_prompt_b = short_pad + "Name the capital of France in one word."
+
+        mixed_payloads = [
+            {
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": long_prompt_a}],
+                "max_tokens": 32, "temperature": 0.0, "enable_thinking": False, "stream": True,
+            },
+            {
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": long_prompt_b}],
+                "max_tokens": 32, "temperature": 0.0, "enable_thinking": False, "stream": True,
+            },
+            {
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": short_prompt_a}],
+                "max_tokens": 24, "temperature": 0.0, "enable_thinking": False, "stream": True,
+            },
+            {
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": short_prompt_b}],
+                "max_tokens": 24, "temperature": 0.0, "enable_thinking": False, "stream": True,
+            },
+        ]
+        mres = http_post_sse_wave(f"{base_1m}/v1/chat/completions", mixed_payloads)
+        for idx, r in enumerate(mres):
+            assert r["saw_done"], f"Mixed-context req {idx} did not finish cleanly: {r}"
+        assert mres[0]["usage"]["prompt_tokens"] >= 24000, f"Expected long prompt A >=24K toks, got {mres[0]['usage']}"
+        assert mres[1]["usage"]["prompt_tokens"] >= 24000, f"Expected long prompt B >=24K toks, got {mres[1]['usage']}"
+        assert "ZQ7K4M9R" in mres[0]["content"], f"Long needle A missed: {mres[0]['content']!r}"
+        assert "W3N8V2PX" in mres[1]["content"], f"Long needle B missed: {mres[1]['content']!r}"
+        assert "377" in mres[2]["content"], f"Short math missed: {mres[2]['content']!r}"
+        assert "paris" in mres[3]["content"].lower(), f"Short capital missed: {mres[3]['content']!r}"
+        short_max_ttft = max(mres[2]["ttft_ms"], mres[3]["ttft_ms"])
+        long_min_ttft = min(mres[0]["ttft_ms"], mres[1]["ttft_ms"])
+        assert short_max_ttft < long_min_ttft, (
+            f"Expected SRPT/chunked prefill short TTFT ({short_max_ttft:.1f}ms) < long TTFT ({long_min_ttft:.1f}ms)"
+        )
+        h_after_mixed = http_get_json(f"{base_1m}/health")
+        assert h_after_mixed["lazy_graph_captures"] == 0, f"Unexpected lazy captures in mixed wave: {h_after_mixed}"
+        print(f"  [20] Simultaneous Mixed-Context Wave OK: 2x~{mres[0]['usage']['prompt_tokens']}t needles PASS "
+              f"(ttft={mres[0]['ttft_ms']:.0f}/{mres[1]['ttft_ms']:.0f}ms) + 2x~{mres[2]['usage']['prompt_tokens']}t short PASS "
+              f"(ttft={mres[2]['ttft_ms']:.0f}/{mres[3]['ttft_ms']:.0f}ms, lazy_caps=0)")
+        pages_1m = h_1m["kv_pages_total"]
+        gpu_1m = h_1m["gpu_allocated_gb"]
+    finally:
+        stop_server_clean(proc_1m, "zero-flag-1m")
+
+    # [21] Smart --max-ctx 32768 auto-sizing shrinks KV pages & GPU RAM cleanly
+    proc_32k, base_32k, h_32k = launch_raw_and_wait_server(
+        ["--model", MODEL_PATH, "--max-ctx", "32768"], "autosize-32k"
+    )
+    try:
+        assert h_32k.get("kv_nvfp4") is True and h_32k.get("gdn_state_bf16") is True
+        assert h_32k.get("dflash2") is True and h_32k.get("dflash2_tree") is True
+        assert h_32k.get("max_ctx") == 32768
+        assert h_32k["kv_pages_total"] < pages_1m // 3, (
+            f"Expected 32K auto kv_pages ({h_32k['kv_pages_total']}) << 1M ({pages_1m})"
+        )
+        ram_saved_gb = gpu_1m - h_32k["gpu_allocated_gb"]
+        assert ram_saved_gb >= 6.0, (
+            f"Expected --max-ctx 32768 to save >= 6 GB GPU RAM vs 1M (1M={gpu_1m:.2f}GB, 32K={h_32k['gpu_allocated_gb']:.2f}GB)"
+        )
+        print(f"  [21] Smart --max-ctx 32768 Auto-Sizing OK: kv_pages {pages_1m} -> {h_32k['kv_pages_total']}, "
+              f"GPU RAM {gpu_1m:.2f}GB -> {h_32k['gpu_allocated_gb']:.2f}GB (-{ram_saved_gb:.2f}GB saved!)")
+    finally:
+        stop_server_clean(proc_32k, "autosize-32k")
+
+
 def main() -> int:
     port = pick_free_port()
     base = f"http://127.0.0.1:{port}"
@@ -1071,6 +1224,7 @@ def main() -> int:
         "--ple-fp8-file", PLE_FP8_PATH,
         "--tokenizer-dir", TOK_DIR,
         "--kv-fp8", "--indexer-fp8",
+        "--gdn-state-fp32", "--no-dflash2", "--no-suffix-spec",
         "--max-batch", "8",
         "--max-ctx", "8192",
         "--prefill-quantum", "256",
@@ -1365,13 +1519,14 @@ def main() -> int:
     run_tiered_dflash2_mtp1_and_precapture_e2e()
     run_b16_paged_mtp_e2e()
     run_dflash2_tree_c1_sse_e2e()
+    run_zero_flag_and_mixed_ctx_e2e()
 
     # Verify zero lingering sparkles_server processes after full E2E suite
     pg = subprocess.run(["pgrep", "-x", "sparkles_server"], capture_output=True, text=True)
     assert pg.returncode != 0 or not pg.stdout.strip(), (
         f"Lingering sparkles_server processes detected:\n{pg.stdout}"
     )
-    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (18/18, 0 lingering servers) ===")
+    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (21/21, 0 lingering servers) ===")
     return 0
 
 

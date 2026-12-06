@@ -5931,11 +5931,52 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         if (eng->opts.kv_pool_pages > 0u) {
             eng->num_kv_pages = std::max(4u, eng->opts.kv_pool_pages);
         } else {
-            const uint64_t static_pages = (uint64_t)eng->max_batch * eng->max_pages_per_seq;
-            const uint64_t target_pages = std::max<uint64_t>(
-                (uint64_t)eng->max_pages_per_seq + 16ull,
-                std::min<uint64_t>(static_pages, std::max<uint64_t>(512ull, (uint64_t)eng->max_batch * 256ull)));
-            eng->num_kv_pages = (uint32_t)target_pages;
+            uint32_t n_full_attn = 0u;
+            for (uint32_t il = 0u; il < c.num_layers; ++il) {
+                if (eng->layers[il].is_full_attn) ++n_full_attn;
+            }
+            const bool kv_nvfp4_sz    = eng->opts.kv_nvfp4;
+            const bool kv_fp8_sz      = eng->opts.kv_fp8 && !kv_nvfp4_sz;
+            const uint64_t kv_eb_sz   = kv_fp8_sz ? sizeof(uint8_t) : sizeof(__half);
+            const uint64_t bk_eb_sz   = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
+            const bool want_mtp_fb_sz = !eng->opts.dflash2_dir.empty() &&
+                (eng->opts.dflash2_mtp_fallback == 1 ||
+                 (eng->opts.dflash2_mtp_fallback < 0 && eng->opts.dflash2_adaptive && !eng->opts.dflash2_nvfp4));
+            const bool has_mtp_kv_sz  = eng->mtp.present && (eng->opts.mtp_depth > 0u || want_mtp_fb_sz);
+            const uint64_t kv_layer_page_b =
+                (kv_nvfp4_sz ? ((uint64_t)KV_PAGE_TOKENS * c.kv_dim())
+                             : ((uint64_t)KV_PAGE_TOKENS * 2ull * c.kv_dim() * kv_eb_sz)) +
+                ((kv_fp8_sz || kv_nvfp4_sz) ? ((uint64_t)KV_PAGE_TOKENS * 2ull * c.num_kv_heads * sizeof(float)) : 0ull) +
+                (kv_nvfp4_sz ? ((uint64_t)KV_PAGE_TOKENS * 2ull * c.num_kv_heads * (c.head_dim >> 4)) : 0ull);
+            const uint64_t bk_per_page = KV_PAGE_TOKENS / std::max(1u, c.indexer_compress_ratio);
+            const uint64_t bk_layer_page_b =
+                bk_per_page * c.indexer_head_dim * bk_eb_sz +
+                (eng->opts.indexer_fp8 ? bk_per_page * sizeof(float) : 0ull);
+            const uint64_t bytes_per_page =
+                (uint64_t)n_full_attn * (kv_layer_page_b + bk_layer_page_b) +
+                (has_mtp_kv_sz ? kv_layer_page_b : 0ull);
+
+            const uint64_t P_seq = eng->max_pages_per_seq;
+            const uint64_t prefix_headroom = std::max<uint64_t>(16ull, std::min<uint64_t>(8192ull, P_seq / 4ull));
+            const uint64_t min_pages = P_seq + std::min<uint64_t>(1024ull, prefix_headroom);
+            const uint64_t conc_pages = (uint64_t)(eng->max_batch - 1u) * std::min<uint64_t>(P_seq, 512ull);
+            uint64_t desired_pages = P_seq + conc_pages + prefix_headroom;
+            uint64_t budget_bytes = 10ull * 1024ull * 1024ull * 1024ull; /* 10 GiB soft cap (~90K NVFP4 pages) */
+            size_t free_b = 0u, total_b = 0u;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0u) {
+                /* On UMA (GB10), clean file page cache depresses free_b right after model load;
+                 * use total_b - already_allocated as the reproducible upper bound (still safe on small GPUs). */
+                const uint64_t head_b = (total_b > eng->gpu_allocated_bytes)
+                    ? ((uint64_t)total_b - eng->gpu_allocated_bytes)
+                    : (uint64_t)free_b;
+                const uint64_t cap_b = head_b / 3ull;
+                if (cap_b < budget_bytes) budget_bytes = cap_b;
+            }
+            if (bytes_per_page > 0ull) {
+                const uint64_t cap_pages = std::max<uint64_t>(min_pages, budget_bytes / bytes_per_page);
+                desired_pages = std::min<uint64_t>(desired_pages, cap_pages);
+            }
+            eng->num_kv_pages = (uint32_t)std::max<uint64_t>(min_pages, desired_pages);
         }
     } else {
         eng->num_kv_pages = 0u;

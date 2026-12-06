@@ -6,6 +6,7 @@
 #include "models/qwen4/qwen4_config.h"
 #include "models/qwen4/qwen4_bpe.h"
 
+#include <sys/stat.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -245,23 +246,88 @@ struct Qwen4ParsedArgs {
     int                 dflash_shortlist = -1;
 };
 
+static bool path_is_file(const std::string& p) {
+    if (p.empty()) return false;
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static bool path_is_dir(const std::string& p) {
+    if (p.empty()) return false;
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static std::string parent_dir_of(const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos) return ".";
+    if (slash == 0u) return "/";
+    return path.substr(0u, slash);
+}
+
+static std::string discover_ple_fp8_file(const std::string& model_path) {
+    if (!model_path.empty()) {
+        const std::string cand = parent_dir_of(model_path) + "/qwen4_ple_fp8.bin";
+        if (path_is_file(cand)) return cand;
+    }
+    if (path_is_file("models/qwen4_ple_fp8.bin")) return "models/qwen4_ple_fp8.bin";
+    return {};
+}
+
+static std::string discover_dflash2_dir(const std::string& model_path) {
+    auto ok_dir = [](const std::string& d) -> bool {
+        return path_is_dir(d) && path_is_file(d + "/config.json");
+    };
+    if (!model_path.empty()) {
+        const std::string cand = parent_dir_of(model_path) + "/Qwen4-35B-A3B-Dflash2";
+        if (ok_dir(cand)) return cand;
+    }
+    if (ok_dir("models/Qwen4-35B-A3B-Dflash2")) return "models/Qwen4-35B-A3B-Dflash2";
+    if (ok_dir("models/Qwen4-35B-A3B-Dflash2")) return "models/Qwen4-35B-A3B-Dflash2";
+    return {};
+}
+
+static std::string discover_tokenizer_dir(const std::string& model_path) {
+    auto ok_tok = [](const std::string& d) -> bool {
+        return path_is_dir(d) && path_is_file(d + "/tokenizer.json");
+    };
+    if (!model_path.empty()) {
+        const std::string cand = parent_dir_of(model_path) + "/Qwen4-35B-A3B";
+        if (ok_tok(cand)) return cand;
+    }
+    if (ok_tok("models/Qwen4-35B-A3B")) return "models/Qwen4-35B-A3B";
+    return "models/Qwen4-35B-A3B";
+}
+
 static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
                                      const std::vector<std::string>& args,
                                      Qwen4ParsedArgs& out,
                                      std::string& err) {
     out = Qwen4ParsedArgs{};
-    out.opts.max_batch      = std::max(1u, std::min(32u, common.max_batch));
-    out.opts.max_ctx        = common.max_ctx;
-    out.opts.prefill_chunk  = common.prefill_chunk;
-    out.opts.paged_kv       = common.paged_kv;
-    out.opts.kv_pool_pages  = common.kv_pool_pages;
-    out.opts.use_cuda_graph = common.use_cuda_graph;
-    out.opts.kv_fp8         = true;
-    out.opts.indexer_fp8    = true;
+    out.opts.max_batch        = std::max(1u, std::min(32u, common.max_batch));
+    out.opts.max_ctx          = common.max_ctx;
+    out.opts.prefill_chunk    = common.prefill_chunk;
+    out.opts.paged_kv         = common.paged_kv;
+    out.opts.kv_pool_pages    = common.kv_pool_pages;
+    out.opts.use_cuda_graph   = common.use_cuda_graph;
+
+    /* Canonical v1.3.0 flagship defaults ON out-of-the-box:
+     * NVFP4 KV + FP8 indexer + BF16 GDN state + DFlash2 NVFP4 + adaptive 23-node tree + SuffixIndex. */
+    out.opts.kv_nvfp4         = true;
+    out.opts.kv_fp8           = false;
+    out.opts.indexer_fp8      = true;
+    out.opts.gdn_state_bf16   = true;
+    out.opts.dflash2_nvfp4    = true;
+    out.opts.dflash2_adaptive = true;
+    out.opts.dflash2_tree_cap = -1;
+    out.opts.suffix_spec      = true;
 
     bool df_quant_explicit = false;
     bool mtp_explicit      = false;
     bool no_mtp_tier       = false;
+    bool no_dflash2        = false;
+    bool no_ple_fp8        = false;
+    bool suffix_explicit   = false;
     for (size_t i = 0u; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto need = [&](const std::string& flag, std::string& val) -> bool {
@@ -279,24 +345,34 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         } else if (a == "--ple-fp8-file") {
             if (!need(a, out.opts.ple_fp8_file)) return false;
             out.opts.ple_fp8 = true;
+            no_ple_fp8 = false;
         } else if (a == "--ple-fp8") {
             out.opts.ple_fp8 = true;
+            no_ple_fp8 = false;
+        } else if (a == "--no-ple-fp8") {
+            out.opts.ple_fp8 = false;
+            out.opts.ple_fp8_file.clear();
+            no_ple_fp8 = true;
         } else if (a == "--kv-fp8") {
             out.opts.kv_fp8 = true;
             out.opts.kv_nvfp4 = false;
         } else if (a == "--no-kv-fp8") {
             out.opts.kv_fp8 = false;
+            out.opts.kv_nvfp4 = false;
         } else if (a == "--kv-nvfp4") {
             out.opts.kv_nvfp4 = true;
             out.opts.kv_fp8 = false;
         } else if (a == "--no-kv-nvfp4") {
             out.opts.kv_nvfp4 = false;
+            out.opts.kv_fp8 = true;
         } else if (a == "--indexer-fp8") {
             out.opts.indexer_fp8 = true;
         } else if (a == "--no-indexer-fp8") {
             out.opts.indexer_fp8 = false;
         } else if (a == "--gdn-state-bf16") {
             out.opts.gdn_state_bf16 = true;
+        } else if (a == "--gdn-state-fp32" || a == "--no-gdn-state-bf16") {
+            out.opts.gdn_state_bf16 = false;
         } else if (a == "--prefill-mode") {
             if (!need(a, v)) return false;
             out.opts.prefill_mode = (uint32_t)strtoul(v.c_str(), nullptr, 10);
@@ -312,6 +388,10 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
             no_mtp_tier = true;
         } else if (a == "--dflash2") {
             if (!need(a, out.opts.dflash2_dir)) return false;
+            no_dflash2 = false;
+        } else if (a == "--no-dflash2") {
+            out.opts.dflash2_dir.clear();
+            no_dflash2 = true;
         } else if (a == "--dflash2-nvfp4") {
             out.opts.dflash2_nvfp4 = true;
             out.opts.dflash2_fp8   = false;
@@ -329,6 +409,8 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
             out.opts.dflash2_max_draft = (uint32_t)strtoul(v.c_str(), nullptr, 10);
         } else if (a == "--dflash2-adaptive") {
             out.opts.dflash2_adaptive = true;
+        } else if (a == "--no-dflash2-adaptive") {
+            out.opts.dflash2_adaptive = false;
         } else if (a == "--dflash2-tree-cap") {
             if (!need(a, v)) return false;
             out.opts.dflash2_tree_cap = (int)strtol(v.c_str(), nullptr, 10);
@@ -341,18 +423,37 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
             out.dflash_shortlist = (int)strtol(v.c_str(), nullptr, 10);
         } else if (a == "--suffix-spec") {
             out.opts.suffix_spec = true;
+            suffix_explicit = true;
+        } else if (a == "--no-suffix-spec") {
+            out.opts.suffix_spec = false;
+            suffix_explicit = true;
         } else {
             err = "Unknown option: " + a;
             return false;
         }
     }
 
+    /* Auto-discover companion PLE FP8 & DFlash2 assets next to --model (or models/) unless opted out */
+    if (!no_ple_fp8 && out.opts.ple_fp8_file.empty() && out.ple_dir.empty()) {
+        const std::string ple_fp8 = discover_ple_fp8_file(common.model_path);
+        if (!ple_fp8.empty()) {
+            out.opts.ple_fp8_file = ple_fp8;
+            out.opts.ple_fp8 = true;
+        }
+    }
+    if (!no_dflash2 && out.opts.dflash2_dir.empty()) {
+        out.opts.dflash2_dir = discover_dflash2_dir(common.model_path);
+    }
+    if (no_dflash2 && !suffix_explicit) {
+        out.opts.suffix_spec = false;
+    }
+
     if (!out.opts.dflash2_dir.empty() && !df_quant_explicit) {
         out.opts.dflash2_nvfp4 = true;
     }
-    /* Automatic DFlash2 (B=1..4) -> Batched MTP-1 (B=5..8) speculative tiering:
-     * When --dflash2 is active with max_batch >= 5 (and neither --mtp nor --no-mtp-tier was passed),
-     * enable built-in MTP-1 automatically so B=5..8 waves accelerate seamlessly instead of dropping to plain decode! */
+    /* Automatic DFlash2 (B=1..4) -> Batched MTP-1 (B=5..16) speculative tiering:
+     * When DFlash2 is active with max_batch >= 5 (and neither --mtp nor --no-mtp-tier was passed),
+     * enable built-in MTP-1 automatically so B=5..16 waves accelerate seamlessly! */
     if (!out.opts.dflash2_dir.empty() && !mtp_explicit && !no_mtp_tier && out.opts.max_batch >= 5u) {
         out.opts.mtp_depth = 1u;
     }
@@ -380,29 +481,26 @@ public:
 
     void print_options_help(FILE* out) const override {
         fprintf(out,
-            "Qwen4 Backend Options (--arch qwen4):\n"
+            "Qwen4 Backend Options (--arch qwen4, canonical flagship stack ON by default):\n"
             "  --ple-dir <dir>              HF safetensors dir for external PLE shards\n"
-            "  --ple-fp8-file <path>        Pre-baked PLEFP8 binary file (~2.7s warm load)\n"
-            "  --ple-fp8                    Quantize PLE table on-GPU to FP8 E4M3\n"
-            "  --kv-fp8                     FP8 E4M3 QSA KV cache (default)\n"
-            "  --kv-nvfp4                   QAT-native NVFP4 QSA KV cache (~1.76x smaller KV pool, -21%% KL, 1M paged)\n"
-            "  --indexer-fp8                FP8 E4M3 QSA indexer pool (recommended)\n"
-            "  --gdn-state-bf16             Store GDN recurrent state S in BF16 (saves ~1 GB @ c32, +13-21%% c16-c32)\n"
+            "  --ple-fp8-file <path>        Pre-baked PLEFP8 binary file (auto-discovered next to --model / models/)\n"
+            "  --ple-fp8 / --no-ple-fp8     Enable/disable FP8 E4M3 PLE table\n"
+            "  --kv-nvfp4 / --no-kv-nvfp4   QAT-native NVFP4 QSA KV cache (default: ON)\n"
+            "  --kv-fp8 / --no-kv-fp8       Switch to FP8 E4M3 KV cache (or FP16 with --no-kv-fp8)\n"
+            "  --indexer-fp8 / --no-indexer-fp8  FP8 E4M3 QSA indexer pool (default: ON)\n"
+            "  --gdn-state-bf16 / --gdn-state-fp32  BF16 (default: ON) or FP32 GDN recurrent state S\n"
             "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
-            "  --mtp <0..3>                 MTP draft depth (c1 single-user + lossless batched MTP-1 up to c16, default: 0, auto=1 with --dflash2 when max-batch>=5)\n"
+            "  --mtp <0..3>                 MTP draft depth (auto=1 when DFlash2 active & max-batch>=5)\n"
             "  --batch-mtp-cap <N>          Max concurrent batch size for Batched MTP-1 (2..16, 0=auto)\n"
-            "  --no-mtp-tier                Disable automatic Batched MTP-1 tiering when --dflash2 is enabled\n"
-            "  --dflash2 <dir>              DFlash2 drafter dir for c1 + batched c2..c4 fast path (NVFP4 + SWITCH default on)\n"
-            "  --dflash2-nvfp4              Quantize DFlash2 5-layer qkv/o/mlp to NVFP4 (default when --dflash2 set)\n"
-            "  --dflash2-fp8                Use FP8 DFlash2 weights instead of NVFP4\n"
-            "  --dflash2-bf16               Use BF16 DFlash2 weights instead of NVFP4\n"
+            "  --no-mtp-tier                Disable automatic Batched MTP-1 tiering\n"
+            "  --dflash2 <dir> / --no-dflash2  DFlash2 drafter dir (auto-discovered next to --model / models/)\n"
+            "  --dflash2-nvfp4 / --dflash2-fp8 / --dflash2-bf16  DFlash2 weight precision (default: NVFP4)\n"
             "  --dflash2-max-draft <N>      Cap DFlash2 verify width (1..7)\n"
-            "  --dflash2-adaptive           Confidence-adaptive DFlash2 verify width (CUDA SWITCH graph)\n"
-            "  --dflash2-tree-cap <N>       Max total tokens in forked c1 tree verify (0=off, 2..16, auto=16 w/ adaptive)\n"
-            "  --no-dflash2-tree            Disable c1 forked DFS tree verification (linear chain only)\n"
+            "  --dflash2-adaptive / --no-dflash2-adaptive  Confidence-adaptive verify width (default: ON)\n"
+            "  --dflash2-tree-cap <N> / --no-dflash2-tree  Forked c1 paged DFS tree verify (default: 23-node auto)\n"
             "  --dflash-full-head           Force full 248K DFlash2 draft lm_head (disables L2 shortlist+supp)\n"
             "  --dflash-shortlist <N>       Set DFlash2 static shortlist vocab size (default: 65536, 0=full 248K)\n"
-            "  --suffix-spec                Zero-VRAM SuffixIndex drafter / hybrid\n");
+            "  --suffix-spec / --no-suffix-spec  Zero-VRAM SuffixIndex drafter / hybrid (default: ON)\n");
     }
 
     bool validate_options(const std::vector<std::string>& backend_args,
@@ -419,7 +517,7 @@ public:
         if (parse_qwen4_backend_args(common, backend_args, parsed, ignore_err) && !parsed.ple_dir.empty()) {
             return parsed.ple_dir;
         }
-        return "models/Qwen4-35B-A3B";
+        return discover_tokenizer_dir(common.model_path);
     }
 
     std::unique_ptr<SparklesTokenizer> create_tokenizer(
@@ -446,9 +544,15 @@ public:
             qwen4::dflash2_set_default_shortlist_vocab((uint32_t)parsed.dflash_shortlist);
         }
         const char* kv_mode = parsed.opts.kv_nvfp4 ? "nvfp4" : (parsed.opts.kv_fp8 ? "fp8" : "fp16");
-        fprintf(stderr, "[sparkles_server] Loading model %s (arch=qwen4, max_batch=%u, max_ctx=%u, paged_kv=%d, kv=%s)...\n",
+        fprintf(stderr,
+                "[sparkles_server] Loading model %s (arch=qwen4, max_batch=%u, max_ctx=%u, paged_kv=%d, "
+                "kv=%s, idx_fp8=%d, gdn=%s, dflash2=%d, tree=%d, suffix=%d, mtp=%u)...\n",
                 common.model_path.c_str(), parsed.opts.max_batch, parsed.opts.max_ctx,
-                parsed.opts.paged_kv ? 1 : 0, kv_mode);
+                parsed.opts.paged_kv ? 1 : 0, kv_mode, parsed.opts.indexer_fp8 ? 1 : 0,
+                parsed.opts.gdn_state_bf16 ? "bf16" : "fp32",
+                !parsed.opts.dflash2_dir.empty() ? 1 : 0,
+                (!parsed.opts.dflash2_dir.empty() && parsed.opts.dflash2_tree_cap != 0) ? 1 : 0,
+                parsed.opts.suffix_spec ? 1 : 0, parsed.opts.mtp_depth);
         Qwen4Engine* eng = qwen4_engine_load(
             common.model_path.c_str(),
             parsed.ple_dir.empty() ? nullptr : parsed.ple_dir.c_str(),
