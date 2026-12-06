@@ -192,6 +192,18 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_
                  :: "r"(saddr), "l"(gmem_src), "r"(src_size) : "memory");
 }
 
+__device__ __forceinline__ void cp_async_cg_16_hint(void* smem_dst, const void* gmem_src, int src_size, uint64_t l2_pol) {
+    const uint32_t saddr = (uint32_t)__cvta_generic_to_shared(smem_dst);
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
+                 :: "r"(saddr), "l"(gmem_src), "r"(src_size), "l"(l2_pol) : "memory");
+}
+
+__device__ __forceinline__ void cp_async_ca_8_hint(void* smem_dst, const void* gmem_src, int src_size, uint64_t l2_pol) {
+    const uint32_t saddr = (uint32_t)__cvta_generic_to_shared(smem_dst);
+    asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2, %3;\n"
+                 :: "r"(saddr), "l"(gmem_src), "r"(src_size), "l"(l2_pol) : "memory");
+}
+
 __device__ __forceinline__ void cp_async_ca_8(void* smem_dst, const void* gmem_src, int src_size) {
     const uint32_t saddr = (uint32_t)__cvta_generic_to_shared(smem_dst);
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
