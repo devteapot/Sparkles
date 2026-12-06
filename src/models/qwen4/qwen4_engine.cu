@@ -2587,10 +2587,10 @@ static bool run_moe_block(
                              moe.exp_down.dtype == Q4GB10_DTYPE_NVFP4 &&
                              (E & 127u) == 0u && (Ep & 127u) == 0u &&
                              (FF & 127u) == 0u && (FFp & 127u) == 0u);
-    static constexpr uint32_t kMoeNvfp4MinT = 384u;
+    const uint32_t moe_nvfp4_min_t = std::min<uint32_t>(384u, std::max<uint32_t>(16u, (NE * 24u) / std::max(1u, NS)));
     const uint32_t Tp_moe = (uint32_t)q4gb10_align_up(T, 16ull);
     const bool use_nvfp4_moe = use_tc_moe && (eng->opts.prefill_mode != 2u) &&
-                               (T >= kMoeNvfp4MinT) && (Tp_moe <= eng->Tp_cap) && (E <= eng->max_linear_K);
+                               (T >= moe_nvfp4_min_t) && (Tp_moe <= eng->Tp_cap) && (E <= eng->max_linear_K);
     uint32_t* moe_exp_meta = (uint32_t*)eng->d_moe_active_off;
     uint32_t* moe_exp_off  = (uint32_t*)eng->d_moe_active_exp;
     uint32_t moe_n_chunk = (use_nvfp4_moe && NE <= 256u && T >= 1024u) ? ((T >= 8192u) ? 512u : 256u) : 0u;
@@ -3032,8 +3032,10 @@ static bool enqueue_trunk_forward(
         }
 
         HcMixFusedOut mlp_hc_out{};
+        const uint32_t moe_nvfp4_min_t = std::min<uint32_t>(
+            384u, std::max<uint32_t>(16u, (eng->cfg.num_experts * 24u) / std::max(1u, eng->cfg.num_experts_per_tok)));
         const bool moe_nvfp4_elig =
-            (!do_probes && T >= 384u && T > MAX_BATCH_SESSIONS && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
+            (!do_probes && T >= moe_nvfp4_min_t && T > MAX_BATCH_SESSIONS && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
              E == 2048u && hc == 4u && eng->cfg.num_experts > 8u &&
              lw.moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 &&
              lw.moe.exp_up.dtype   == Q4GB10_DTYPE_NVFP4 &&
@@ -4075,8 +4077,10 @@ static bool enqueue_trunk_forward_ragged(
 
         /* MLP HC mix ONCE on packed T_tot */
         HcMixFusedOut mlp_hc_out{};
+        const uint32_t moe_nvfp4_min_t = std::min<uint32_t>(
+            384u, std::max<uint32_t>(16u, (eng->cfg.num_experts * 24u) / std::max(1u, eng->cfg.num_experts_per_tok)));
         const bool moe_nvfp4_elig =
-            (T >= 384u && T > MAX_BATCH_SESSIONS && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
+            (T >= moe_nvfp4_min_t && T > MAX_BATCH_SESSIONS && eng->cublas_lt && eng->opts.prefill_mode == 1u &&
              E == 2048u && hc == 4u && eng->cfg.num_experts > 8u &&
              lw.moe.exp_gate.dtype == Q4GB10_DTYPE_NVFP4 &&
              lw.moe.exp_up.dtype   == Q4GB10_DTYPE_NVFP4 &&
