@@ -168,7 +168,27 @@ make serve
 
 The server auto-discovers `qwen4_ple_fp8.bin`, `Qwen4-35B-A3B`, and `Qwen4-35B-A3B-Dflash2` next to `--model` or in `models/`, auto-scales `solo_prefill_quantum = min(max_ctx, 4096)` and `periodic_checkpoint_stride = (max_ctx > 262144 ? 8192 : 4096)`, and preserves explicit opt-outs (`--kv-fp8`, `--gdn-state-fp32`, `--no-dflash2`, `--no-dflash2-tree`, `--no-suffix-spec`, `--no-ple-fp8`, `--no-indexer-fp8`, `--no-mtp-tier`). It exposes `/v1/chat/completions` (streaming SSE and non-streaming, `<think>` reasoning separation, streaming partial JSON tool-call deltas, `stream_options.include_usage`), `/v1/completions`, `/v1/models`, and `/health`.
 
-### 5. Run standalone CLI benchmarks (`build/qwen4_engine`)
+### 5. Runtime activation steering (`.svec`) and generic auto-research (`tools/svec_lab`)
+
+Sparkles supports zero-overhead runtime activation steering via compact BF16 `.svec` binaries (`SVEC0001`, `164 KB` for 40x2048 Rank-1, Rank 1 to 4 orthonormal directional projection and additive steering fused into the Qwen4 Hyper-Connection epilogue with `active_layer_mask` skipping, per-slot OpenAI `extra_body.steering`, `<tool_call>` phase-gating, `decode_only` Radix prefix-cache sharing, and `lazy_graph_captures == 0`):
+
+```bash
+# Pack any .npy, .safetensors, or flat f32 direction file into .svec
+python3 tools/pack_svec.py --in dir.npy --out vectors/concise.svec --name concise --layers 12:28 --hook ffn
+
+# Preload up to 8 named .svec vectors into sparkles_server (0.0% overhead on unsteered slots)
+./build/sparkles_server --model models/qwen4_recipe_b_plus_h2.q4gb10 --steering-vec vectors/concise.svec
+
+# Or create and tune any .svec automatically via the generic Pareto auto-research loop (local GB10 or remote Colab G4)
+.venv-ref/bin/python -m tools.svec_lab.extract --spec tools/svec_lab/examples/concise.json --model models/Qwen4-35B-A3B --out runs/concise/activations.npz --gpu-lock
+# Remote Colab G4 extraction (zero local GB10 contention):
+tools/svec_lab/run_colab.sh --spec tools/svec_lab/examples/concise.json --out runs/concise/activations.npz --gpu G4
+.venv-ref/bin/python -m tools.svec_lab.autoresearch --spec tools/svec_lab/examples/concise.json --cache runs/concise/activations.npz --out-dir runs/concise_run --server-url http://127.0.0.1:8000
+```
+
+See [`docs/SVEC_AUTORESEARCH.md`](docs/SVEC_AUTORESEARCH.md) for the behavior specification schema, all four synthesis methods (`diff_means`, `pca_diff`, `svd_subspace`, OAS `whitened_lda`), utility/KL retention guards, and Pareto frontier selection.
+
+### 6. Run standalone CLI benchmarks (`build/qwen4_engine`)
 
 ```bash
 # QAT-native --kv-nvfp4 (-21.1% KL vs FP8) + --gdn-state-bf16 + NVFP4 DFlash2 23-node tree SWITCH (164.15 tok/s 6p mean)
@@ -226,14 +246,14 @@ The server auto-discovers `qwen4_ple_fp8.bin`, `Qwen4-35B-A3B`, and `Qwen4-35B-A
 
 ## Repository layout
 
-- [`src/core/`](src/core/): Model-agnostic serving interfaces (`sparkles_backend.h`, `sparkles_tokenizer.h`, `sparkles_registry.{h,cpp}`, `sparkles_types.h`, `sm121_primitives.cuh`, `suffix_draft.h`; see [`docs/MULTI_MODEL_ARCHITECTURE.md`](docs/MULTI_MODEL_ARCHITECTURE.md)).
+- [`src/core/`](src/core/): Model-agnostic serving interfaces (`sparkles_backend.h`, `sparkles_tokenizer.h`, `sparkles_registry.{h,cpp}`, `sparkles_types.h`, `steering_svec.h`, `sm121_primitives.cuh`, `suffix_draft.h`; see [`docs/MULTI_MODEL_ARCHITECTURE.md`](docs/MULTI_MODEL_ARCHITECTURE.md)).
 - [`src/models/qwen4/`](src/models/qwen4/): Self-contained `Qwen4-35B-A3B` SM121a backend (`model.mk`, `ENABLE_QWEN4=1`):
   - `q4gb10_format.h`, `qwen4_config.h`, `qwen4_common.cuh`, `qwen4_kernels.h`: `Q4GB10` v1 and `PLEFP8` v1 binary formats, options, and kernel declarations.
   - `kernels_decode.cu`, `kernels_moe.cu`, `kernels_gdn_ple.cu`, `kernels_qsa.cu`, `kernels_prefill_hc.cu`, `kernels_sampler.cu`: SM121a NVFP4/FP8/BF16-TC kernels, tiled FP8-TC indexer, paged `--kv-nvfp4`, GPU radix sampler, and lossless stochastic rejection-sampling verification.
   - `dflash2.{cu,h}`, `qwen4_engine.cu`, `qwen4_backend.{h,cpp}`, `qwen4_bpe.{h,cpp}`, `main.cu`: NVFP4 DFlash2 parallel drafter, CUDA 13.5 `SWITCH` graphs, `Qwen4Backend` adapter, BPE tokenizer, and standalone CLI.
 - [`src/sparkles_server.cpp`](src/sparkles_server.cpp), [`src/sparkles_scheduler.{h,cpp}`](src/sparkles_scheduler.cpp), [`src/sparkles_jinja.h`](src/sparkles_jinja.h), [`src/sparkles_json.h`](src/sparkles_json.h): Model-agnostic (`-Isrc`-only, zero model includes) OpenAI HTTP/SSE server, `AsyncSseWorker`, 2Q pinned prefix cache, backlog-aware SRPT ragged scheduler, Jinja engine, and JSON parser.
 - [`tests/test_engine_parity.cu`](tests/test_engine_parity.cu), [`tests/test_serving_engine.cu`](tests/test_serving_engine.cu), [`tests/test_tokenizer_parity.py`](tests/test_tokenizer_parity.py), [`tests/test_server_e2e.py`](tests/test_server_e2e.py): Automated engine parity (`11/11`), serving parity (`21/21`), tokenizer parity (`14/14`), and live E2E (`21/21`) suites, plus `tools/quant_helper.cu` (`7/7` self-tests) and the live Rex 4-tier OpenCode stress suite (`make test-opencode-stress-rex`).
-- [`tools/quantize_q4gb10.py`](tools/quantize_q4gb10.py) and [`tools/quant_helper.cu`](tools/quant_helper.cu): GPU-accelerated MSE, Block-16 GPTQ, Block-16 Coordinate Descent, and Empirical-Bayes shrunk MoE NVFP4 and `FP8_ROW` quantizer.
+- [`tools/quantize_q4gb10.py`](tools/quantize_q4gb10.py), [`tools/quant_helper.cu`](tools/quant_helper.cu), [`tools/pack_svec.py`](tools/pack_svec.py), and [`tools/svec_lab/`](tools/svec_lab/): GPU-accelerated NVFP4/`FP8_ROW` quantizer (`7/7` self-tests), `.svec` packer, and generic `.svec` Pareto auto-research pipeline (`13/13` unit tests; see [`docs/SVEC_AUTORESEARCH.md`](docs/SVEC_AUTORESEARCH.md)).
 - [`docs/HF_MODEL_CARD.md`](docs/HF_MODEL_CARD.md), [`docs/MULTI_MODEL_ARCHITECTURE.md`](docs/MULTI_MODEL_ARCHITECTURE.md), [`docs/compileiq_sanitizer_v1_audit.md`](docs/compileiq_sanitizer_v1_audit.md), [`docs/quantization_v2_ablation.md`](docs/quantization_v2_ablation.md), [`docs/quantization_v3_ablation.md`](docs/quantization_v3_ablation.md), and [`docs/results_full.tsv`](docs/results_full.tsv): Hugging Face model card, multi-model backend guide, `compute-sanitizer` v1.0 through v1.3.0 zero-hazard certifications, v2 and v3 quantization ablations, and full Sprint 1 through 14D autoresearch ledger.
 
 ---
