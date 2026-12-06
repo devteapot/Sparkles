@@ -194,7 +194,7 @@ Following `compileiq-validate-result`, each Stage 2 candidate was freshly linked
 
 Applied `.agents/skills/unslop/SKILL.md` across `README.md` and `docs/HF_MODEL_CARD.md`:
 
-- Removed decorative emojis (`✨`), all em/en dashes (`—`, `–`), Unicode arrows (`→`, `↔`), exclamation marks in prose, bolding spam on every acronym, filler adjectives, and AI vocabulary.
+- Removed decorative emojis, all em and en dashes, Unicode arrows, exclamation marks in prose, bolding spam on every acronym, filler adjectives, and AI vocabulary.
 - Split the 290-word opening run-on sentence in `README.md` into concise one-idea sentences and a bulleted architecture list, converted headings to sentence case, and fixed the broken `src/q4gb10_format.h` link in `README.md` to `src/models/qwen4/q4gb10_format.h`.
 - Automated verification confirmed `0` missing numeric tokens, `0` missing CLI flags, `0` missing URLs, and `0` remaining `unslop` lint matches (`em_dash=0`, `en_dash=0`, `arrows=0`, `excl=0`, `emoji=0`, `ai_words=[]`) across both documents.
 
@@ -218,3 +218,23 @@ All unified v1.0 binaries (`build/qwen4_engine`, `build/sparkles_server`, `build
 | `build/test_engine_parity` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `70 s` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`11/11` tests)** |
 
 The unified Sparkles v1.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
+
+---
+
+## 5. Sprint 12D v1.1.0 unified zero-hazard re-certification
+
+On unified `autoresearch/gb10-opt` (`80b7078`) after merging Track 12A (`7d5e02a` from `5af0103`: Block=512 double-buffered SM121 `OMMA.SF.16864` W4A4 MoE prefill, 256-token L2-resident GDN prefill strip + `ldmatrix` Gram, `HC_L2_STRIP=768` + 256-bit `hc_up_scale_mix_fused` + L2 `evict_first`/`st.cs` pinning), Track 12B (`b770960` from `7c903d0`: 1-bit sign-plane INT8-TC Pass-1, high-occupancy Stage-2, 23-node inline-fork DFS tree verify + 16-branch CUDA 13.5 `SWITCH` graph, and CTA/warp barrier fixes in `prep_s8`, 1-bit pass-1, and `selector_walk`), and Track 12C (`80b7078` from `82cc318`: 2-level `G=16` FP8 coarse-to-fine `>128K` indexer with `__syncwarp` fix and `T=1` PDL mega-GEMV fusions `qsa_fused_qkvi_t1`, `gdn_fused_qkvzab_t1`, `ple_fused_kv_t1`), all v1.1.0 binaries compiled cleanly with `0` compiler warnings and `0` `ptxas` local-memory spills and were re-certified under `/usr/local/cuda-13.0/bin/compute-sanitizer` (`LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`):
+
+| Binary | Tool | Scope | Runtime | Exit code | Sanitizer summary | Verdict |
+|---|---|---|---:|---:|---|---|
+| `build/test_serving_engine` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `100 s` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`19/19` tests)** |
+| `build/test_serving_engine` | `initcheck` | Full suite | `52 s` | `0` | `0 errors` | **PASS (`19/19` tests)** |
+| `build/test_engine_parity` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `69 s` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`11/11` tests)** |
+| `build/test_serving_engine` | `racecheck` | `--racecheck-report analysis --kernel-name kns=qsa` (all launches, no cap) | `334 s` | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`19/19` tests, `0` QSA hazards)** |
+| `build/test_serving_engine` | `racecheck` | `--racecheck-report analysis --kernel-name kns=<fam> --launch-count 8` (`moe`, `gdn`, `hc_`, `dflash`, `mtp`, `fused`) | `25-26 s` each | `0` | `0 hazards displayed (0 errors, 0 warnings)` across all 6 families | **PASS (`19/19` tests, `0` hazards)** |
+| `build/qwen4_engine` (`c1` DFlash2 23-node tree, `--kv-nvfp4 --no-graph`) | `racecheck` | `--racecheck-report analysis --kernel-name kns=dflash` (all launches on `code_cuda`, `16t`) | `14 s` | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (bit-exact vs `SWITCH` graph)** |
+| `build/qwen4_engine` (`c1` plain, `--kv-nvfp4`) | `racecheck` | `--racecheck-report analysis --kernel-name kns=fused --launch-count 16` | `9 s` | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`0` mega-GEMV hazards)** |
+
+Note on `c1` DFlash2 16-branch `SWITCH` graph under `cuda-sanitizer-13-0`: as in Finding 2 above, `cuda-sanitizer-13-0` (`Version 2025.3.1.0`) aborts inside its own host allocator (`malloc_consolidate()`) when instrumenting CUDA 13.5 16-way `cudaGraphConditionalNodeTypeSwitch` capture, while reporting `0 hazards`. Running `--no-graph` executes the identical 23-node tree verify kernels with bit-exact token output and exits `0` with `0 hazards displayed (0 errors, 0 warnings)`.
+
+The unified Sparkles v1.1.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
