@@ -280,6 +280,58 @@ bool dspark_draft_block_batch_device(
     int32_t* d_out_draft_tokens_stride8,
     cudaStream_t stream);
 
+/* Variable-K (`1 <= num_draft <= 7`, e.g. num_draft=3 for K_ver=4) batched multi-slot greedy draft:
+ *   - Runs the 3-layer Block-8 draft transformer + `num_draft`-token unembed + `num_draft` Markov RNN steps
+ *     (exact 100% token prefix match to num_draft=7 across BF16/FP8/NVFP4!).
+ *   - Writes `num_draft + 1` tokens `[anchor_tokens[b], y_1..y_{num_draft}]` into stride-8 slots
+ *     `d_out_draft_tokens_stride8[b * 8 .. b * 8 + num_draft]`.
+ *   - Mirrors `y_1..y_{num_draft}` into `d_params[slot_ids[b]].draft_out[0..num_draft-1]`.
+ *   - Supports B up to st->max_slots (including B = 32 with zero-sync DSparkBatchMeta32 staging). */
+bool dspark_draft_block_batch_k(
+    DSparkState* st,
+    uint32_t B,
+    uint32_t num_draft,
+    const uint32_t* slot_ids,
+    const int32_t* anchor_tokens,
+    const int32_t* start_positions,
+    int32_t* d_out_draft_tokens_stride8,
+    cudaStream_t stream);
+
+/* Zero-host-sync device-metadata overload of dspark_draft_block_batch_k. */
+bool dspark_draft_block_batch_k_device(
+    DSparkState* st,
+    uint32_t B,
+    uint32_t num_draft,
+    const uint32_t* d_slot_ids,
+    const int32_t* d_anchor_tokens,
+    const int32_t* d_start_positions,
+    int32_t* d_out_draft_tokens_stride8,
+    cudaStream_t stream);
+
+/* Variable-stride batched commit for `K_ver = tap_stride` (`1 <= tap_stride <= 8`, e.g. 4 for K_draft=3):
+ *   - `d_packed_taps_batch`: `[B, tap_stride, 4, H]` BF16
+ *   - `accept_lens[b]` in `0..tap_stride` (e.g. 1..4 when K_ver=4). */
+bool dspark_commit_context_batch_k(
+    DSparkState* st,
+    uint32_t B,
+    uint32_t tap_stride,
+    const uint32_t* slot_ids,
+    const __nv_bfloat16* d_packed_taps_batch,
+    const uint32_t* accept_lens,
+    const int32_t* start_positions,
+    cudaStream_t stream);
+
+/* Zero-host-sync device-metadata overload of dspark_commit_context_batch_k. */
+bool dspark_commit_context_batch_k_device(
+    DSparkState* st,
+    uint32_t B,
+    uint32_t tap_stride,
+    const uint32_t* d_slot_ids,
+    const __nv_bfloat16* d_packed_taps_batch,
+    const uint32_t* d_accept_lens,
+    const int32_t* d_start_positions,
+    cudaStream_t stream);
+
 /* Prefix-cache snapshot support (works with host or device buffers via cudaMemcpyDefault). */
 size_t dspark_snapshot_bytes(const DSparkState* st);
 

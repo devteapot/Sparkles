@@ -837,48 +837,88 @@ __global__ void __launch_bounds__(288) k_moe_scatter_reduce_f32(
  *    - Tail-Free 100%-Util 128-bit Decode (M == 1)
  * ============================================================================ */
 
-template <uint32_t NS, uint32_t BM, uint32_t SX_STRIDE>
+/* Zero-bank-conflict uint4 SMEM swizzles for SM121 LDS.128 & STS.128:
+ *   - K=256 (32 uint4s/row): quarter-warp reads c8 = t*8 + p (t=0..3, g&1=0..1) -> all 8 bank groups!
+ *   - K=128 (16 uint4s/row): quarter-warp reads c8 = t*4 + p (t=0..3, g&1=0..1) -> all 8 bank groups! */
+__device__ __forceinline__ uint32_t swiz_k256_u4(uint32_t tok, uint32_t c8) {
+    return c8 ^ ((c8 >> 3) & 3u) ^ ((tok & 1u) << 2);
+}
+
+__device__ __forceinline__ uint32_t swiz_k128_u4(uint32_t tok, uint32_t c8) {
+    return c8 ^ ((c8 & 8u) >> 2) ^ (tok & 1u);
+}
+
+template <uint32_t NS_RUN, uint32_t NS, uint32_t BM>
 __device__ __forceinline__ void moe_nvfp4_mma_step8_k256(
     float (&d0)[NS], float (&d1)[NS], float (&d2)[NS], float (&d3)[NS],
     uint32_t q0, uint32_t q1, uint32_t sc0, uint32_t sc1,
-    const uint2 (&s_x)[BM][SX_STRIDE], uint32_t g, uint32_t t, uint32_t p)
+    const uint4 (&s_x)[BM][32], uint32_t g, uint32_t t, uint32_t p)
 {
     uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1;
     e2m1x8_scaled_to_bf16x2x4_sm121(q0, sc0, a0_0, a2_0, a0_1, a2_1);
     e2m1x8_scaled_to_bf16x2x4_sm121(q1, sc1, a1_0, a3_0, a1_1, a3_1);
-    const uint32_t c0  = t * 16u + p * 2u;
-    const uint32_t cs0 = c0 ^ ((c0 & 48u) >> 2);
-    const uint32_t c1  = c0 + 1u;
-    const uint32_t cs1 = c1 ^ ((c1 & 48u) >> 2);
+    const uint32_t c8 = t * 8u + p;
+    const uint32_t cs = swiz_k256_u4(g, c8);
     #pragma unroll
-    for (uint32_t ns = 0u; ns < NS; ++ns) {
-        const uint2 xv0 = s_x[ns * 8u + g][cs0];
-        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_0, a1_0, a2_0, a3_0, xv0.x, xv0.y);
-        const uint2 xv1 = s_x[ns * 8u + g][cs1];
-        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_1, a1_1, a2_1, a3_1, xv1.x, xv1.y);
+    for (uint32_t ns = 0u; ns < NS_RUN; ++ns) {
+        const uint4 xv = s_x[ns * 8u + g][cs];
+        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
+        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
     }
 }
 
-template <uint32_t NS, uint32_t BM, uint32_t SX_STRIDE>
+template <uint32_t NS_RUN, uint32_t NS, uint32_t BM, uint32_t SX_COLS>
 __device__ __forceinline__ void moe_nvfp4_mma_step8_k128(
     float (&d0)[NS], float (&d1)[NS], float (&d2)[NS], float (&d3)[NS],
     uint32_t q0, uint32_t q1, uint32_t sc0, uint32_t sc1,
-    const uint2 (&s_x)[BM][SX_STRIDE], uint32_t g, uint32_t t, uint32_t p)
+    const uint4 (&s_x)[BM][SX_COLS], uint32_t g, uint32_t t, uint32_t p)
 {
     uint32_t a0_0, a2_0, a0_1, a2_1, a1_0, a3_0, a1_1, a3_1;
     e2m1x8_scaled_to_bf16x2x4_sm121(q0, sc0, a0_0, a2_0, a0_1, a2_1);
     e2m1x8_scaled_to_bf16x2x4_sm121(q1, sc1, a1_0, a3_0, a1_1, a3_1);
-    const uint32_t c0  = t * 8u + p * 2u;
-    const uint32_t cs0 = c0 ^ ((c0 & 24u) >> 1);
-    const uint32_t c1  = c0 + 1u;
-    const uint32_t cs1 = c1 ^ ((c1 & 24u) >> 1);
+    const uint32_t c8 = t * 4u + p;
+    const uint32_t cs = swiz_k128_u4(g, c8);
     #pragma unroll
-    for (uint32_t ns = 0u; ns < NS; ++ns) {
-        const uint2 xv0 = s_x[ns * 8u + g][cs0];
-        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_0, a1_0, a2_0, a3_0, xv0.x, xv0.y);
-        const uint2 xv1 = s_x[ns * 8u + g][cs1];
-        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_1, a1_1, a2_1, a3_1, xv1.x, xv1.y);
+    for (uint32_t ns = 0u; ns < NS_RUN; ++ns) {
+        const uint4 xv = s_x[ns * 8u + g][cs];
+        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_0, a1_0, a2_0, a3_0, xv.x, xv.y);
+        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0_1, a1_1, a2_1, a3_1, xv.z, xv.w);
     }
+}
+
+template <uint32_t NS_RUN, uint32_t NS, uint32_t BM>
+__device__ __forceinline__ void moe_nvfp4_mma_block_k256(
+    float (&d0)[NS], float (&d1)[NS], float (&d2)[NS], float (&d3)[NS],
+    const uint4& q0a, const uint4& q0b, const uint4& q1a, const uint4& q1b,
+    uint32_t raw_sc0, uint32_t raw_sc1,
+    const uint4 (&s_x)[BM][32], uint32_t g, uint32_t t)
+{
+    uint32_t s0a, s0b, s0c, s0d, s1a, s1b, s1c, s1d;
+    e4m3x4_to_bf16x2_quad_sm121(raw_sc0, s0a, s0b, s0c, s0d);
+    e4m3x4_to_bf16x2_quad_sm121(raw_sc1, s1a, s1b, s1c, s1d);
+    moe_nvfp4_mma_step8_k256<NS_RUN>(d0, d1, d2, d3, q0a.x, q1a.x, s0a, s1a, s_x, g, t, 0u);
+    moe_nvfp4_mma_step8_k256<NS_RUN>(d0, d1, d2, d3, q0a.y, q1a.y, s0a, s1a, s_x, g, t, 1u);
+    moe_nvfp4_mma_step8_k256<NS_RUN>(d0, d1, d2, d3, q0a.z, q1a.z, s0b, s1b, s_x, g, t, 2u);
+    moe_nvfp4_mma_step8_k256<NS_RUN>(d0, d1, d2, d3, q0a.w, q1a.w, s0b, s1b, s_x, g, t, 3u);
+    moe_nvfp4_mma_step8_k256<NS_RUN>(d0, d1, d2, d3, q0b.x, q1b.x, s0c, s1c, s_x, g, t, 4u);
+    moe_nvfp4_mma_step8_k256<NS_RUN>(d0, d1, d2, d3, q0b.y, q1b.y, s0c, s1c, s_x, g, t, 5u);
+    moe_nvfp4_mma_step8_k256<NS_RUN>(d0, d1, d2, d3, q0b.z, q1b.z, s0d, s1d, s_x, g, t, 6u);
+    moe_nvfp4_mma_step8_k256<NS_RUN>(d0, d1, d2, d3, q0b.w, q1b.w, s0d, s1d, s_x, g, t, 7u);
+}
+
+template <uint32_t NS_RUN, uint32_t NS, uint32_t BM, uint32_t SX_COLS>
+__device__ __forceinline__ void moe_nvfp4_mma_block_k128(
+    float (&d0)[NS], float (&d1)[NS], float (&d2)[NS], float (&d3)[NS],
+    const uint4& q0, const uint4& q1, uint16_t raw_sc0, uint16_t raw_sc1,
+    const uint4 (&s_x)[BM][SX_COLS], uint32_t g, uint32_t t)
+{
+    uint32_t s0a, s0b, s1a, s1b;
+    e4m3x2_to_bf16x2_pair_sm121(raw_sc0, s0a, s0b);
+    e4m3x2_to_bf16x2_pair_sm121(raw_sc1, s1a, s1b);
+    moe_nvfp4_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, q0.x, q1.x, s0a, s1a, s_x, g, t, 0u);
+    moe_nvfp4_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, q0.y, q1.y, s0a, s1a, s_x, g, t, 1u);
+    moe_nvfp4_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, q0.z, q1.z, s0b, s1b, s_x, g, t, 2u);
+    moe_nvfp4_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, q0.w, q1.w, s0b, s1b, s_x, g, t, 3u);
 }
 
 template <uint32_t BM, bool EVICT_FIRST>
@@ -919,7 +959,7 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k256(
     const float factor = d_w13_factor[e];
 
     __shared__ uint32_t s_toks[BM];
-    __shared__ uint2    s_x[BM][65];
+    __shared__ uint4    s_x[BM][32];
 
     if (tid < BM) {
         s_toks[tid] = (tid < batch) ? ((uint32_t)d_sorted_tok[tok_start + tid] >> 3) : 0u;
@@ -933,6 +973,8 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k256(
     }
 
     const uint64_t pol = l2_evict_first_policy();
+    const uint32_t c8_load = tid & 31u;
+    const uint32_t row_off = tid >> 5; /* 0..3 */
     /* INK2_H = 2304 = 9 * 256 exact! */
     for (uint32_t k0 = 0u; k0 < INK2_H; k0 += 256u) {
         const uint32_t k_lane = k0 + t * 64u;
@@ -948,28 +990,37 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k256(
         const uint32_t raw_sc1 = ld_nc_u32(sr1 + (k_lane >> 4));
 
         #pragma unroll
-        for (uint32_t idx = tid; idx < BM * 64u; idx += 128u) {
-            const uint32_t tok = idx >> 6;
-            const uint32_t c   = idx & 63u;
-            const uint32_t cs  = c ^ ((c & 48u) >> 2);
+        for (uint32_t rb = 0u; rb < BM; rb += 4u) {
+            if constexpr (NS == 2u) {
+                if (rb >= 8u && batch <= 8u) break;
+            } else if constexpr (NS == 4u) {
+                if (rb >= 16u && batch <= 16u) break;
+            }
+            const uint32_t tok = rb + row_off;
+            const uint32_t cs  = swiz_k256_u4(tok, c8_load);
             s_x[tok][cs] = (tok < batch)
-                ? *(const uint2*)(d_x + (size_t)s_toks[tok] * INK2_H + k0 + c * 4u)
-                : make_uint2(0u, 0u);
+                ? *(const uint4*)(d_x + (size_t)s_toks[tok] * INK2_H + k0 + c8_load * 8u)
+                : make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 
-        uint32_t s0a, s0b, s0c, s0d, s1a, s1b, s1c, s1d;
-        e4m3x4_to_bf16x2_quad_sm121(raw_sc0, s0a, s0b, s0c, s0d);
-        e4m3x4_to_bf16x2_quad_sm121(raw_sc1, s1a, s1b, s1c, s1d);
-
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0a.x, q1a.x, s0a, s1a, s_x, g, t, 0u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0a.y, q1a.y, s0a, s1a, s_x, g, t, 1u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0a.z, q1a.z, s0b, s1b, s_x, g, t, 2u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0a.w, q1a.w, s0b, s1b, s_x, g, t, 3u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0b.x, q1b.x, s0c, s1c, s_x, g, t, 4u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0b.y, q1b.y, s0c, s1c, s_x, g, t, 5u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0b.z, q1b.z, s0d, s1d, s_x, g, t, 6u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0b.w, q1b.w, s0d, s1d, s_x, g, t, 7u);
+        if constexpr (NS == 1u) {
+            moe_nvfp4_mma_block_k256<1u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+        } else if constexpr (NS == 2u) {
+            if (batch <= 8u) {
+                moe_nvfp4_mma_block_k256<1u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+            } else {
+                moe_nvfp4_mma_block_k256<2u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+            }
+        } else if constexpr (NS == 4u) {
+            if (batch <= 16u) {
+                moe_nvfp4_mma_block_k256<2u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+            } else {
+                moe_nvfp4_mma_block_k256<4u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+            }
+        } else {
+            moe_nvfp4_mma_block_k256<NS>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+        }
         __syncthreads();
     }
 
@@ -979,6 +1030,7 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k256(
 
     #pragma unroll
     for (uint32_t ns = 0u; ns < NS; ++ns) {
+        if (ns > 0u && ns * 8u >= batch) break;
         const float v0 = d0[ns] * factor;
         const float v1 = d1[ns] * factor;
         const float v2 = d2[ns] * factor;
@@ -1040,7 +1092,7 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
     const uint8_t* sr1 = d_w2_scale + ((size_t)e * INK2_H + r1) * (INK2_I / 16u);
     const float factor = d_w2_factor[e];
 
-    __shared__ uint2 s_x[BM][65];
+    __shared__ uint4 s_x[BM][32];
 
     float d0[NS], d1[NS], d2[NS], d3[NS];
     #pragma unroll
@@ -1049,6 +1101,8 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
     }
 
     const uint64_t pol = l2_evict_first_policy();
+    const uint32_t c8_load = tid & 31u;
+    const uint32_t row_off = tid >> 5; /* 0..3 */
     /* INK2_I = 1152 = 4 * 256 + 128 */
     for (uint32_t k0 = 0u; k0 < 1024u; k0 += 256u) {
         const uint32_t k_lane = k0 + t * 64u;
@@ -1064,28 +1118,37 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
         const uint32_t raw_sc1 = ld_nc_u32(sr1 + (k_lane >> 4));
 
         #pragma unroll
-        for (uint32_t idx = tid; idx < BM * 64u; idx += 128u) {
-            const uint32_t tok = idx >> 6;
-            const uint32_t c   = idx & 63u;
-            const uint32_t cs  = c ^ ((c & 48u) >> 2);
+        for (uint32_t rb = 0u; rb < BM; rb += 4u) {
+            if constexpr (NS == 2u) {
+                if (rb >= 8u && batch <= 8u) break;
+            } else if constexpr (NS == 4u) {
+                if (rb >= 16u && batch <= 16u) break;
+            }
+            const uint32_t tok = rb + row_off;
+            const uint32_t cs  = swiz_k256_u4(tok, c8_load);
             s_x[tok][cs] = (tok < batch)
-                ? *(const uint2*)(d_act_buf + (size_t)(tok_start + tok) * INK2_I + k0 + c * 4u)
-                : make_uint2(0u, 0u);
+                ? *(const uint4*)(d_act_buf + (size_t)(tok_start + tok) * INK2_I + k0 + c8_load * 8u)
+                : make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 
-        uint32_t s0a, s0b, s0c, s0d, s1a, s1b, s1c, s1d;
-        e4m3x4_to_bf16x2_quad_sm121(raw_sc0, s0a, s0b, s0c, s0d);
-        e4m3x4_to_bf16x2_quad_sm121(raw_sc1, s1a, s1b, s1c, s1d);
-
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0a.x, q1a.x, s0a, s1a, s_x, g, t, 0u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0a.y, q1a.y, s0a, s1a, s_x, g, t, 1u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0a.z, q1a.z, s0b, s1b, s_x, g, t, 2u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0a.w, q1a.w, s0b, s1b, s_x, g, t, 3u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0b.x, q1b.x, s0c, s1c, s_x, g, t, 4u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0b.y, q1b.y, s0c, s1c, s_x, g, t, 5u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0b.z, q1b.z, s0d, s1d, s_x, g, t, 6u);
-        moe_nvfp4_mma_step8_k256(d0, d1, d2, d3, q0b.w, q1b.w, s0d, s1d, s_x, g, t, 7u);
+        if constexpr (NS == 1u) {
+            moe_nvfp4_mma_block_k256<1u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+        } else if constexpr (NS == 2u) {
+            if (batch <= 8u) {
+                moe_nvfp4_mma_block_k256<1u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+            } else {
+                moe_nvfp4_mma_block_k256<2u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+            }
+        } else if constexpr (NS == 4u) {
+            if (batch <= 16u) {
+                moe_nvfp4_mma_block_k256<2u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+            } else {
+                moe_nvfp4_mma_block_k256<4u>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+            }
+        } else {
+            moe_nvfp4_mma_block_k256<NS>(d0, d1, d2, d3, q0a, q0b, q1a, q1b, raw_sc0, raw_sc1, s_x, g, t);
+        }
         __syncthreads();
     }
 
@@ -1098,29 +1161,45 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
         const uint16_t raw_sc0 = ld_nc_u16(sr0 + (k_lane >> 4));
         const uint16_t raw_sc1 = ld_nc_u16(sr1 + (k_lane >> 4));
 
+        const uint32_t c8_t = tid & 15u;
+        const uint32_t ro_t = tid >> 4; /* 0..7 */
         #pragma unroll
-        for (uint32_t idx = tid; idx < BM * 32u; idx += 128u) {
-            const uint32_t tok = idx >> 5;
-            const uint32_t c   = idx & 31u;
-            const uint32_t cs  = c ^ ((c & 24u) >> 1);
+        for (uint32_t rb = 0u; rb < BM; rb += 8u) {
+            if constexpr (NS == 2u) {
+                if (rb >= 8u && batch <= 8u) break;
+            } else if constexpr (NS == 4u) {
+                if (rb >= 16u && batch <= 16u) break;
+            }
+            const uint32_t tok = rb + ro_t;
+            const uint32_t cs  = swiz_k128_u4(tok, c8_t);
             s_x[tok][cs] = (tok < batch)
-                ? *(const uint2*)(d_act_buf + (size_t)(tok_start + tok) * INK2_I + k0 + c * 4u)
-                : make_uint2(0u, 0u);
+                ? *(const uint4*)(d_act_buf + (size_t)(tok_start + tok) * INK2_I + k0 + c8_t * 8u)
+                : make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 
-        uint32_t s0a, s0b, s1a, s1b;
-        e4m3x2_to_bf16x2_pair_sm121(raw_sc0, s0a, s0b);
-        e4m3x2_to_bf16x2_pair_sm121(raw_sc1, s1a, s1b);
-
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.x, q1.x, s0a, s1a, s_x, g, t, 0u);
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.y, q1.y, s0a, s1a, s_x, g, t, 1u);
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.z, q1.z, s0b, s1b, s_x, g, t, 2u);
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.w, q1.w, s0b, s1b, s_x, g, t, 3u);
+        if constexpr (NS == 1u) {
+            moe_nvfp4_mma_block_k128<1u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+        } else if constexpr (NS == 2u) {
+            if (batch <= 8u) {
+                moe_nvfp4_mma_block_k128<1u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            } else {
+                moe_nvfp4_mma_block_k128<2u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            }
+        } else if constexpr (NS == 4u) {
+            if (batch <= 16u) {
+                moe_nvfp4_mma_block_k128<2u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            } else {
+                moe_nvfp4_mma_block_k128<4u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            }
+        } else {
+            moe_nvfp4_mma_block_k128<NS>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+        }
     }
 
     #pragma unroll
     for (uint32_t ns = 0u; ns < NS; ++ns) {
+        if (ns > 0u && ns * 8u >= batch) break;
         const uint32_t ta = ns * 8u + t * 2u;
         const uint32_t tb = ta + 1u;
         if constexpr (OUT_F32) {
@@ -1151,8 +1230,8 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k256(
     }
 }
 
-/* Large-batch (BM=64) K_TILE=128 zero-shuffle NVFP4 TC kernels (16.9 KiB SMEM, 0 tail on 2304 & 1152!) */
-template <uint32_t BM>
+/* Medium/Large-batch (BM=32/64) K_TILE=128 zero-shuffle NVFP4 TC kernels (0 tail on 2304 & 1152, low REG!) */
+template <uint32_t BM, bool EVICT_FIRST>
 __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k128(
     const __nv_bfloat16* __restrict__ d_x,
     const TileMeta* __restrict__ d_tiles,
@@ -1190,7 +1269,7 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k128(
     const float factor = d_w13_factor[e];
 
     __shared__ uint32_t s_toks[BM];
-    __shared__ uint2    s_x[BM][33];
+    __shared__ uint4    s_x[BM][16];
 
     if (tid < BM) {
         s_toks[tid] = (tid < batch) ? ((uint32_t)d_sorted_tok[tok_start + tid] >> 3) : 0u;
@@ -1203,32 +1282,48 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k128(
         d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
     }
 
+    const uint64_t pol = l2_evict_first_policy();
+    const uint32_t c8_load = tid & 15u;
+    const uint32_t row_off = tid >> 4; /* 0..7 */
     for (uint32_t k0 = 0u; k0 < INK2_H; k0 += 128u) {
         const uint32_t k_lane = k0 + t * 32u;
-        const uint4 q0 = ld_cs_u4(wr0 + (k_lane >> 1));
-        const uint4 q1 = ld_cs_u4(wr1 + (k_lane >> 1));
+        const uint4 q0 = EVICT_FIRST ? ld_evict_first_u4(wr0 + (k_lane >> 1), pol) : ld_cs_u4(wr0 + (k_lane >> 1));
+        const uint4 q1 = EVICT_FIRST ? ld_evict_first_u4(wr1 + (k_lane >> 1), pol) : ld_cs_u4(wr1 + (k_lane >> 1));
         const uint16_t raw_sc0 = ld_nc_u16(sr0 + (k_lane >> 4));
         const uint16_t raw_sc1 = ld_nc_u16(sr1 + (k_lane >> 4));
 
         #pragma unroll
-        for (uint32_t idx = tid; idx < BM * 32u; idx += 128u) {
-            const uint32_t tok = idx >> 5;
-            const uint32_t c   = idx & 31u;
-            const uint32_t cs  = c ^ ((c & 24u) >> 1);
+        for (uint32_t rb = 0u; rb < BM; rb += 8u) {
+            if constexpr (NS == 2u) {
+                if (rb >= 8u && batch <= 8u) break;
+            } else if constexpr (NS == 4u) {
+                if (rb >= 16u && batch <= 16u) break;
+            }
+            const uint32_t tok = rb + row_off;
+            const uint32_t cs  = swiz_k128_u4(tok, c8_load);
             s_x[tok][cs] = (tok < batch)
-                ? *(const uint2*)(d_x + (size_t)s_toks[tok] * INK2_H + k0 + c * 4u)
-                : make_uint2(0u, 0u);
+                ? *(const uint4*)(d_x + (size_t)s_toks[tok] * INK2_H + k0 + c8_load * 8u)
+                : make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 
-        uint32_t s0a, s0b, s1a, s1b;
-        e4m3x2_to_bf16x2_pair_sm121(raw_sc0, s0a, s0b);
-        e4m3x2_to_bf16x2_pair_sm121(raw_sc1, s1a, s1b);
-
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.x, q1.x, s0a, s1a, s_x, g, t, 0u);
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.y, q1.y, s0a, s1a, s_x, g, t, 1u);
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.z, q1.z, s0b, s1b, s_x, g, t, 2u);
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.w, q1.w, s0b, s1b, s_x, g, t, 3u);
+        if constexpr (NS == 1u) {
+            moe_nvfp4_mma_block_k128<1u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+        } else if constexpr (NS == 2u) {
+            if (batch <= 8u) {
+                moe_nvfp4_mma_block_k128<1u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            } else {
+                moe_nvfp4_mma_block_k128<2u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            }
+        } else if constexpr (NS == 4u) {
+            if (batch <= 16u) {
+                moe_nvfp4_mma_block_k128<2u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            } else {
+                moe_nvfp4_mma_block_k128<4u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            }
+        } else {
+            moe_nvfp4_mma_block_k128<NS>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+        }
         __syncthreads();
     }
 
@@ -1238,6 +1333,7 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k128(
 
     #pragma unroll
     for (uint32_t ns = 0u; ns < NS; ++ns) {
+        if (ns > 0u && ns * 8u >= batch) break;
         const float v0 = d0[ns] * factor;
         const float v1 = d1[ns] * factor;
         const float v2 = d2[ns] * factor;
@@ -1263,7 +1359,7 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w13_tc_k128(
     }
 }
 
-template <uint32_t BM>
+template <uint32_t BM, bool EVICT_FIRST>
 __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k128(
     const __nv_bfloat16* __restrict__ d_act_buf,
     const TileMeta* __restrict__ d_tiles,
@@ -1299,7 +1395,7 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k128(
     const uint8_t* sr1 = d_w2_scale + ((size_t)e * INK2_H + r1) * (INK2_I / 16u);
     const float factor = d_w2_factor[e];
 
-    __shared__ uint2 s_x[BM][33];
+    __shared__ uint4 s_x[BM][16];
 
     float d0[NS], d1[NS], d2[NS], d3[NS];
     #pragma unroll
@@ -1307,37 +1403,54 @@ __global__ void __launch_bounds__(128) k_moe_nvfp4_w2_tc_k128(
         d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
     }
 
+    const uint64_t pol = l2_evict_first_policy();
+    const uint32_t c8_load = tid & 15u;
+    const uint32_t row_off = tid >> 4; /* 0..7 */
     for (uint32_t k0 = 0u; k0 < INK2_I; k0 += 128u) {
         const uint32_t k_lane = k0 + t * 32u;
-        const uint4 q0 = ld_cs_u4(wr0 + (k_lane >> 1));
-        const uint4 q1 = ld_cs_u4(wr1 + (k_lane >> 1));
+        const uint4 q0 = EVICT_FIRST ? ld_evict_first_u4(wr0 + (k_lane >> 1), pol) : ld_cs_u4(wr0 + (k_lane >> 1));
+        const uint4 q1 = EVICT_FIRST ? ld_evict_first_u4(wr1 + (k_lane >> 1), pol) : ld_cs_u4(wr1 + (k_lane >> 1));
         const uint16_t raw_sc0 = ld_nc_u16(sr0 + (k_lane >> 4));
         const uint16_t raw_sc1 = ld_nc_u16(sr1 + (k_lane >> 4));
 
         #pragma unroll
-        for (uint32_t idx = tid; idx < BM * 32u; idx += 128u) {
-            const uint32_t tok = idx >> 5;
-            const uint32_t c   = idx & 31u;
-            const uint32_t cs  = c ^ ((c & 24u) >> 1);
+        for (uint32_t rb = 0u; rb < BM; rb += 8u) {
+            if constexpr (NS == 2u) {
+                if (rb >= 8u && batch <= 8u) break;
+            } else if constexpr (NS == 4u) {
+                if (rb >= 16u && batch <= 16u) break;
+            }
+            const uint32_t tok = rb + row_off;
+            const uint32_t cs  = swiz_k128_u4(tok, c8_load);
             s_x[tok][cs] = (tok < batch)
-                ? *(const uint2*)(d_act_buf + (size_t)(tok_start + tok) * INK2_I + k0 + c * 4u)
-                : make_uint2(0u, 0u);
+                ? *(const uint4*)(d_act_buf + (size_t)(tok_start + tok) * INK2_I + k0 + c8_load * 8u)
+                : make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 
-        uint32_t s0a, s0b, s1a, s1b;
-        e4m3x2_to_bf16x2_pair_sm121(raw_sc0, s0a, s0b);
-        e4m3x2_to_bf16x2_pair_sm121(raw_sc1, s1a, s1b);
-
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.x, q1.x, s0a, s1a, s_x, g, t, 0u);
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.y, q1.y, s0a, s1a, s_x, g, t, 1u);
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.z, q1.z, s0b, s1b, s_x, g, t, 2u);
-        moe_nvfp4_mma_step8_k128(d0, d1, d2, d3, q0.w, q1.w, s0b, s1b, s_x, g, t, 3u);
+        if constexpr (NS == 1u) {
+            moe_nvfp4_mma_block_k128<1u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+        } else if constexpr (NS == 2u) {
+            if (batch <= 8u) {
+                moe_nvfp4_mma_block_k128<1u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            } else {
+                moe_nvfp4_mma_block_k128<2u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            }
+        } else if constexpr (NS == 4u) {
+            if (batch <= 16u) {
+                moe_nvfp4_mma_block_k128<2u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            } else {
+                moe_nvfp4_mma_block_k128<4u>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+            }
+        } else {
+            moe_nvfp4_mma_block_k128<NS>(d0, d1, d2, d3, q0, q1, raw_sc0, raw_sc1, s_x, g, t);
+        }
         __syncthreads();
     }
 
     #pragma unroll
     for (uint32_t ns = 0u; ns < NS; ++ns) {
+        if (ns > 0u && ns * 8u >= batch) break;
         const uint32_t ta = ns * 8u + t * 2u;
         const uint32_t tb = ta + 1u;
         if (ta < batch) {
@@ -1588,7 +1701,7 @@ static void dispatch_moe_nvfp4_tc(
     const uint32_t k_max = (P < INK2_N_EXP) ? P : INK2_N_EXP;
     const uint32_t max_tiles = k_max + (P - k_max) / BM;
 
-    if (P <= 512u) {
+    if (P <= 1024u) {
         k_moe_build_and_scatter<BM><<<1, 256, 0, stream>>>(
             d_top_idx, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
             g_moe_scratch.d_sorted_tok, g_moe_scratch.d_tok_to_sorted, P);
@@ -1614,11 +1727,11 @@ static void dispatch_moe_nvfp4_tc(
             d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
             d_w2, d_w2_scale, d_w2_factor, g_moe_scratch.d_sorted_out);
     } else {
-        k_moe_nvfp4_w13_tc_k128<BM><<<g_w13, 128, 0, stream>>>(
+        k_moe_nvfp4_w13_tc_k128<BM, EVICT_FIRST><<<g_w13, 128, 0, stream>>>(
             d_x, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles, g_moe_scratch.d_sorted_tok,
             d_w13, d_w13_scale, d_w13_factor, d_act_buf);
 
-        k_moe_nvfp4_w2_tc_k128<BM><<<g_w2, 128, 0, stream>>>(
+        k_moe_nvfp4_w2_tc_k128<BM, EVICT_FIRST><<<g_w2, 128, 0, stream>>>(
             d_act_buf, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
             d_w2, d_w2_scale, d_w2_factor, g_moe_scratch.d_sorted_out);
     }
@@ -1651,11 +1764,11 @@ void launch_moe_nvfp4(const __nv_bfloat16* d_x,
         if (M <= 8u) {
             dispatch_moe_nvfp4_tc<8u, true, true>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
                                                   d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
-        } else if (M <= 16u) {
-            dispatch_moe_nvfp4_tc<8u, true, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
-                                                   d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
-        } else if (M <= 96u) {
+        } else if (M <= 40u) {
             dispatch_moe_nvfp4_tc<16u, true, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
+                                                    d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
+        } else if (M <= 96u) {
+            dispatch_moe_nvfp4_tc<32u, true, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
                                                     d_w2, d_w2_scale, d_w2_factor, d_act_buf, d_out, M, stream);
         } else if (M < 384u) {
             dispatch_moe_nvfp4_tc<32u, false, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale, d_w13_factor,
@@ -1680,26 +1793,56 @@ void launch_moe_nvfp4(const __nv_bfloat16* d_x,
  *    - 256-bit Full-Warp Low-Register Decode (M == 1)
  * ============================================================================ */
 
-template <uint32_t NS, uint32_t BM>
-__device__ __forceinline__ void moe_mxfp8_mma_step4_k128(
+template <uint32_t NS_RUN, uint32_t NS, uint32_t BM>
+__device__ __forceinline__ void moe_mxfp8_mma_step8_k128(
     float (&d0)[NS], float (&d1)[NS], float (&d2)[NS], float (&d3)[NS],
-    uint32_t qw0, uint32_t qw1, uint32_t sc0, uint32_t sc1,
-    const uint2 (&s_x)[BM][33], uint32_t g, uint32_t t, uint32_t p)
+    uint32_t qw0a, uint32_t qw1a, uint32_t qw0b, uint32_t qw1b,
+    uint32_t sc0, uint32_t sc1,
+    const uint4 (&s_x)[BM][16], uint32_t g, uint32_t t, uint32_t p8)
 {
-    uint32_t b0, b1, b2, b3;
-    e4m3x4_to_bf16x2x2_sm121(qw0, b0, b1);
-    e4m3x4_to_bf16x2x2_sm121(qw1, b2, b3);
-    const uint32_t a0 = mul_bf16x2_sm121(b0, sc0);
-    const uint32_t a2 = mul_bf16x2_sm121(b1, sc0);
-    const uint32_t a1 = mul_bf16x2_sm121(b2, sc1);
-    const uint32_t a3 = mul_bf16x2_sm121(b3, sc1);
-    const uint32_t c  = t * 8u + p;
-    const uint32_t cs = c ^ ((c & 24u) >> 1);
-    #pragma unroll
-    for (uint32_t ns = 0u; ns < NS; ++ns) {
-        const uint2 xv = s_x[ns * 8u + g][cs];
-        mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, xv.x, xv.y);
+    const uint32_t c8 = t * 4u + p8;
+    const uint32_t cs = swiz_k128_u4(g, c8);
+    {
+        uint32_t b0, b1, b2, b3;
+        e4m3x4_to_bf16x2x2_sm121(qw0a, b0, b1);
+        e4m3x4_to_bf16x2x2_sm121(qw1a, b2, b3);
+        const uint32_t a0 = mul_bf16x2_sm121(b0, sc0);
+        const uint32_t a2 = mul_bf16x2_sm121(b1, sc0);
+        const uint32_t a1 = mul_bf16x2_sm121(b2, sc1);
+        const uint32_t a3 = mul_bf16x2_sm121(b3, sc1);
+        #pragma unroll
+        for (uint32_t ns = 0u; ns < NS_RUN; ++ns) {
+            const uint2 xv0 = *(const uint2*)(&s_x[ns * 8u + g][cs].x);
+            mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, xv0.x, xv0.y);
+        }
     }
+    {
+        uint32_t b0, b1, b2, b3;
+        e4m3x4_to_bf16x2x2_sm121(qw0b, b0, b1);
+        e4m3x4_to_bf16x2x2_sm121(qw1b, b2, b3);
+        const uint32_t a0 = mul_bf16x2_sm121(b0, sc0);
+        const uint32_t a2 = mul_bf16x2_sm121(b1, sc0);
+        const uint32_t a1 = mul_bf16x2_sm121(b2, sc1);
+        const uint32_t a3 = mul_bf16x2_sm121(b3, sc1);
+        #pragma unroll
+        for (uint32_t ns = 0u; ns < NS_RUN; ++ns) {
+            const uint2 xv1 = *(const uint2*)(&s_x[ns * 8u + g][cs].z);
+            mma_m16n8k16_bf16_f32(d0[ns], d1[ns], d2[ns], d3[ns], a0, a1, a2, a3, xv1.x, xv1.y);
+        }
+    }
+}
+
+template <uint32_t NS_RUN, uint32_t NS, uint32_t BM>
+__device__ __forceinline__ void moe_mxfp8_mma_block_k128(
+    float (&d0)[NS], float (&d1)[NS], float (&d2)[NS], float (&d3)[NS],
+    const uint4& w0a, const uint4& w0b, const uint4& w1a, const uint4& w1b,
+    uint32_t sc0, uint32_t sc1,
+    const uint4 (&s_x)[BM][16], uint32_t g, uint32_t t)
+{
+    moe_mxfp8_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, w0a.x, w1a.x, w0a.y, w1a.y, sc0, sc1, s_x, g, t, 0u);
+    moe_mxfp8_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, w0a.z, w1a.z, w0a.w, w1a.w, sc0, sc1, s_x, g, t, 1u);
+    moe_mxfp8_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, w0b.x, w1b.x, w0b.y, w1b.y, sc0, sc1, s_x, g, t, 2u);
+    moe_mxfp8_mma_step8_k128<NS_RUN>(d0, d1, d2, d3, w0b.z, w1b.z, w0b.w, w1b.w, sc0, sc1, s_x, g, t, 3u);
 }
 
 template <uint32_t BM, bool EVICT_FIRST>
@@ -1738,7 +1881,7 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w13_tc(
     const uint8_t* sr1 = d_w13_scale + ((size_t)e * INK2_W13_ROWS + r1) * (INK2_H / 32u);
 
     __shared__ uint32_t s_toks[BM];
-    __shared__ uint2    s_x[BM][33];
+    __shared__ uint4    s_x[BM][16];
 
     if (tid < BM) {
         s_toks[tid] = (tid < batch) ? ((uint32_t)d_sorted_tok[tok_start + tid] >> 3) : 0u;
@@ -1752,6 +1895,8 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w13_tc(
     }
 
     const uint64_t pol = l2_evict_first_policy();
+    const uint32_t c8_load = tid & 15u;
+    const uint32_t row_off = tid >> 4; /* 0..7 */
     /* INK2_H = 2304 = 18 * 128 exact! */
     for (uint32_t k0 = 0u; k0 < INK2_H; k0 += 128u) {
         const uint32_t k_lane = k0 + t * 32u;
@@ -1767,27 +1912,32 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w13_tc(
         const uint8_t s1_b = __ldg(sr1 + (k_lane >> 5));
 
         #pragma unroll
-        for (uint32_t idx = tid; idx < BM * 32u; idx += 128u) {
-            const uint32_t tok = idx >> 5;
-            const uint32_t c   = idx & 31u;
-            const uint32_t cs  = c ^ ((c & 24u) >> 1);
+        for (uint32_t rb = 0u; rb < BM; rb += 8u) {
+            if constexpr (NS == 2u) {
+                if (rb >= 8u && batch <= 8u) break;
+            }
+            const uint32_t tok = rb + row_off;
+            const uint32_t cs  = swiz_k128_u4(tok, c8_load);
             s_x[tok][cs] = (tok < batch)
-                ? *(const uint2*)(d_x + (size_t)s_toks[tok] * INK2_H + k0 + c * 4u)
-                : make_uint2(0u, 0u);
+                ? *(const uint4*)(d_x + (size_t)s_toks[tok] * INK2_H + k0 + c8_load * 8u)
+                : make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 
         const uint32_t sc0 = ue8m0_to_bf16x2(s0_b);
         const uint32_t sc1 = ue8m0_to_bf16x2(s1_b);
 
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0a.x, w1a.x, sc0, sc1, s_x, g, t, 0u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0a.y, w1a.y, sc0, sc1, s_x, g, t, 1u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0a.z, w1a.z, sc0, sc1, s_x, g, t, 2u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0a.w, w1a.w, sc0, sc1, s_x, g, t, 3u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0b.x, w1b.x, sc0, sc1, s_x, g, t, 4u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0b.y, w1b.y, sc0, sc1, s_x, g, t, 5u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0b.z, w1b.z, sc0, sc1, s_x, g, t, 6u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0b.w, w1b.w, sc0, sc1, s_x, g, t, 7u);
+        if constexpr (NS == 1u) {
+            moe_mxfp8_mma_block_k128<1u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+        } else if constexpr (NS == 2u) {
+            if (batch <= 8u) {
+                moe_mxfp8_mma_block_k128<1u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+            } else {
+                moe_mxfp8_mma_block_k128<2u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+            }
+        } else {
+            moe_mxfp8_mma_block_k128<NS>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+        }
         __syncthreads();
     }
 
@@ -1797,6 +1947,7 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w13_tc(
 
     #pragma unroll
     for (uint32_t ns = 0u; ns < NS; ++ns) {
+        if (ns > 0u && ns * 8u >= batch) break;
         const float v0 = d0[ns];
         const float v1 = d1[ns];
         const float v2 = d2[ns];
@@ -1856,7 +2007,7 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w2_tc(
     const uint8_t* sr0 = d_w2_scale + ((size_t)e * INK2_H + r0) * (INK2_I / 32u);
     const uint8_t* sr1 = d_w2_scale + ((size_t)e * INK2_H + r1) * (INK2_I / 32u);
 
-    __shared__ uint2 s_x[BM][33];
+    __shared__ uint4 s_x[BM][16];
 
     float d0[NS], d1[NS], d2[NS], d3[NS];
     #pragma unroll
@@ -1865,6 +2016,8 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w2_tc(
     }
 
     const uint64_t pol = l2_evict_first_policy();
+    const uint32_t c8_load = tid & 15u;
+    const uint32_t row_off = tid >> 4; /* 0..7 */
     /* INK2_I = 1152 = 9 * 128 exact! */
     for (uint32_t k0 = 0u; k0 < INK2_I; k0 += 128u) {
         const uint32_t k_lane = k0 + t * 32u;
@@ -1880,32 +2033,38 @@ __global__ void __launch_bounds__(128) k_moe_mxfp8_w2_tc(
         const uint8_t s1_b = __ldg(sr1 + (k_lane >> 5));
 
         #pragma unroll
-        for (uint32_t idx = tid; idx < BM * 32u; idx += 128u) {
-            const uint32_t tok = idx >> 5;
-            const uint32_t c   = idx & 31u;
-            const uint32_t cs  = c ^ ((c & 24u) >> 1);
+        for (uint32_t rb = 0u; rb < BM; rb += 8u) {
+            if constexpr (NS == 2u) {
+                if (rb >= 8u && batch <= 8u) break;
+            }
+            const uint32_t tok = rb + row_off;
+            const uint32_t cs  = swiz_k128_u4(tok, c8_load);
             s_x[tok][cs] = (tok < batch)
-                ? *(const uint2*)(d_act_buf + (size_t)(tok_start + tok) * INK2_I + k0 + c * 4u)
-                : make_uint2(0u, 0u);
+                ? *(const uint4*)(d_act_buf + (size_t)(tok_start + tok) * INK2_I + k0 + c8_load * 8u)
+                : make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 
         const uint32_t sc0 = ue8m0_to_bf16x2(s0_b);
         const uint32_t sc1 = ue8m0_to_bf16x2(s1_b);
 
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0a.x, w1a.x, sc0, sc1, s_x, g, t, 0u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0a.y, w1a.y, sc0, sc1, s_x, g, t, 1u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0a.z, w1a.z, sc0, sc1, s_x, g, t, 2u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0a.w, w1a.w, sc0, sc1, s_x, g, t, 3u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0b.x, w1b.x, sc0, sc1, s_x, g, t, 4u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0b.y, w1b.y, sc0, sc1, s_x, g, t, 5u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0b.z, w1b.z, sc0, sc1, s_x, g, t, 6u);
-        moe_mxfp8_mma_step4_k128(d0, d1, d2, d3, w0b.w, w1b.w, sc0, sc1, s_x, g, t, 7u);
+        if constexpr (NS == 1u) {
+            moe_mxfp8_mma_block_k128<1u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+        } else if constexpr (NS == 2u) {
+            if (batch <= 8u) {
+                moe_mxfp8_mma_block_k128<1u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+            } else {
+                moe_mxfp8_mma_block_k128<2u>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+            }
+        } else {
+            moe_mxfp8_mma_block_k128<NS>(d0, d1, d2, d3, w0a, w0b, w1a, w1b, sc0, sc1, s_x, g, t);
+        }
         __syncthreads();
     }
 
     #pragma unroll
     for (uint32_t ns = 0u; ns < NS; ++ns) {
+        if (ns > 0u && ns * 8u >= batch) break;
         const uint32_t ta = ns * 8u + t * 2u;
         const uint32_t tb = ta + 1u;
         if constexpr (OUT_F32) {
@@ -2108,7 +2267,7 @@ static void dispatch_moe_mxfp8_tc(
     const uint32_t k_max = (P < INK2_N_EXP) ? P : INK2_N_EXP;
     const uint32_t max_tiles = k_max + (P - k_max) / BM;
 
-    if (P <= 512u) {
+    if (P <= 1024u) {
         k_moe_build_and_scatter<BM><<<1, 256, 0, stream>>>(
             d_top_idx, g_moe_scratch.d_tiles, g_moe_scratch.d_num_tiles,
             g_moe_scratch.d_sorted_tok, g_moe_scratch.d_tok_to_sorted, P);
@@ -2158,11 +2317,11 @@ void launch_moe_mxfp8(const __nv_bfloat16* d_x,
         if (M <= 8u) {
             dispatch_moe_mxfp8_tc<8u, true, true>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
                                                   d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
-        } else if (M <= 16u) {
-            dispatch_moe_mxfp8_tc<8u, true, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
-                                                   d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
-        } else if (M <= 96u) {
+        } else if (M <= 40u) {
             dispatch_moe_mxfp8_tc<16u, true, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
+                                                    d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
+        } else if (M <= 96u) {
+            dispatch_moe_mxfp8_tc<32u, true, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,
                                                     d_w2, d_w2_scale, d_act_buf, d_out, M, stream);
         } else if (M < 384u) {
             dispatch_moe_mxfp8_tc<32u, false, false>(d_x, d_top_idx, d_top_w, d_w13, d_w13_scale,

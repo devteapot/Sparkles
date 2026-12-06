@@ -190,7 +190,7 @@ void launch_int8_gemv_kv_dynw_fused(const __nv_bfloat16* d_x,
                                     float* d_dynw_out,
                                     cudaStream_t stream);
 
-/* 6. Direct Zero-Scratch Small-Batch (2 <= M <= 16+) SM121 BF16-TC FP8 & INT8 GEMMs */
+/* 6. Direct Zero-Scratch Small/Medium-Batch (2 <= M <= 128+) SM121 BF16-TC FP8 & INT8 GEMMs */
 void launch_fp8_gemm_small_bf16(const __nv_bfloat16* d_x,
                                 const uint8_t* d_w,
                                 const float* d_scale,
@@ -219,7 +219,7 @@ void launch_int8_gemm_small_f32(const __nv_bfloat16* d_x,
                                 uint32_t M, uint32_t N, uint32_t K,
                                 cudaStream_t stream);
 
-/* 7. Fused Small-Batch (2 <= M <= 16+) SM121 BF16-TC Attention & KV+DynW Projections */
+/* 7. Fused Small/Medium-Batch (2 <= M <= 128+) SM121 BF16-TC Attention & KV+DynW Projections */
 void launch_fp8_gemm_small_attn_fused(const __nv_bfloat16* d_x,
                                       const DenseFp8Weight& wq,
                                       const DenseFp8Weight& wr,

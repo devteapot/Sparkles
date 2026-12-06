@@ -218,13 +218,13 @@ static double bench_commit_ms(DSparkState* st, const __nv_bfloat16* const d_taps
     return (double)times[times.size() / 2];
 }
 
-static double bench_draft_batch_ms(
-    DSparkState* st, uint32_t B,
+static double bench_draft_batch_k_ms(
+    DSparkState* st, uint32_t B, uint32_t num_draft,
     const uint32_t* slot_ids, const int32_t* anchors, const int32_t* positions,
-    int32_t* d_out_s8, int warmup, int iters, cudaStream_t stream)
+    int32_t* d_out_sk, int warmup, int iters, cudaStream_t stream)
 {
     for (int i = 0; i < warmup; ++i) {
-        if (!dspark_draft_block_batch(st, B, slot_ids, anchors, positions, d_out_s8, stream)) return -1.0;
+        if (!dspark_draft_block_batch_k(st, B, num_draft, slot_ids, anchors, positions, d_out_sk, stream)) return -1.0;
     }
     cudaStreamSynchronize(stream);
 
@@ -235,7 +235,7 @@ static double bench_draft_batch_ms(
     times.reserve((size_t)iters);
     for (int i = 0; i < iters; ++i) {
         cudaEventRecord(ev0, stream);
-        dspark_draft_block_batch(st, B, slot_ids, anchors, positions, d_out_s8, stream);
+        dspark_draft_block_batch_k(st, B, num_draft, slot_ids, anchors, positions, d_out_sk, stream);
         cudaEventRecord(ev1, stream);
         cudaEventSynchronize(ev1);
         float ms = 0.0f;
@@ -248,14 +248,14 @@ static double bench_draft_batch_ms(
     return (double)times[times.size() / 2];
 }
 
-static double bench_commit_batch_ms(
-    DSparkState* st, uint32_t B,
+static double bench_commit_batch_k_ms(
+    DSparkState* st, uint32_t B, uint32_t tap_stride,
     const uint32_t* slot_ids, const __nv_bfloat16* d_taps_batch,
     const uint32_t* accept_lens, const int32_t* start_positions,
     int warmup, int iters, cudaStream_t stream)
 {
     for (int i = 0; i < warmup; ++i) {
-        if (!dspark_commit_context_batch(st, B, slot_ids, d_taps_batch, accept_lens, start_positions, stream)) return -1.0;
+        if (!dspark_commit_context_batch_k(st, B, tap_stride, slot_ids, d_taps_batch, accept_lens, start_positions, stream)) return -1.0;
     }
     cudaStreamSynchronize(stream);
 
@@ -266,7 +266,7 @@ static double bench_commit_batch_ms(
     times.reserve((size_t)iters);
     for (int i = 0; i < iters; ++i) {
         cudaEventRecord(ev0, stream);
-        dspark_commit_context_batch(st, B, slot_ids, d_taps_batch, accept_lens, start_positions, stream);
+        dspark_commit_context_batch_k(st, B, tap_stride, slot_ids, d_taps_batch, accept_lens, start_positions, stream);
         cudaEventRecord(ev1, stream);
         cudaEventSynchronize(ev1);
         float ms = 0.0f;
@@ -289,27 +289,35 @@ static bool run_batch_parity_and_bench(
     cublasHandle_t cublas,
     cudaStream_t stream)
 {
-    constexpr uint32_t kMaxB = 16u;
+    constexpr uint32_t kMaxB = 32u;
     const uint32_t H = 2304u;
     const uint32_t eff_max_ctx = std::max<uint32_t>(max_ctx, 4096u);
 
-    /* Heterogeneous base lengths including exact W=1024 boundary & ring wrap C=1100..2040 */
+    /* Heterogeneous base lengths including exact W=1024 boundary & ring wrap C=1100..2041 */
     const uint32_t base_lens[kMaxB] = {
         16u, 48u, 64u, 128u, 255u, 512u, 768u, 1020u,
-        1023u, 1024u, 1031u, 1100u, 1200u, 1400u, 1600u, 2040u
+        1023u, 1024u, 1031u, 1100u, 1200u, 1400u, 1600u, 2040u,
+        24u, 72u, 192u, 320u, 448u, 640u, 896u, 1019u,
+        1022u, 1025u, 1040u, 1150u, 1300u, 1500u, 1750u, 2036u
     };
     const uint32_t accept_lens[kMaxB] = {
         1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u,
-        8u, 7u, 6u, 5u, 4u, 3u, 2u, 1u
+        8u, 7u, 6u, 5u, 4u, 3u, 2u, 1u,
+        2u, 4u, 6u, 8u, 1u, 3u, 5u, 7u,
+        4u, 3u, 2u, 1u, 8u, 7u, 6u, 5u
     };
-    /* Non-trivial permutation of slot IDs to verify arbitrary slot indirection */
+    /* Non-trivial permutation of slot IDs 0..31 to verify arbitrary slot indirection */
     const uint32_t slot_ids[kMaxB] = {
-        3u, 11u, 0u, 15u, 7u, 2u, 14u, 5u,
-        9u, 1u, 12u, 6u, 10u, 4u, 13u, 8u
+        3u, 27u, 0u, 31u, 7u, 18u, 14u, 21u,
+        9u, 1u, 28u, 6u, 26u, 4u, 29u, 8u,
+        19u, 11u, 16u, 15u, 23u, 2u, 30u, 5u,
+        25u, 17u, 12u, 22u, 10u, 20u, 13u, 24u
     };
     const int32_t anchors[kMaxB] = {
         42, 101, 517, 2048, 9999, 12345, 777, 8888,
-        31415, 27182, 4096, 65535, 19, 8080, 1234, 54321
+        31415, 27182, 4096, 65535, 19, 8080, 1234, 54321,
+        137, 256, 1024, 3333, 7777, 11111, 22222, 44444,
+        55555, 66666, 77777, 88888, 99999, 100001, 150000, 199999
     };
 
     /* Packed deterministic taps pool [2400, 4, H] BF16 (~44 MiB) sliced at distinct offsets per slot */
@@ -320,18 +328,25 @@ static bool run_batch_parity_and_bench(
     if (!check_cuda(cudaMalloc(&d_pool, h_pool.size() * 2u), "batch d_pool")) return false;
     cudaMemcpyAsync(d_pool, h_pool.data(), h_pool.size() * 2u, cudaMemcpyHostToDevice, stream);
 
-    /* Staged [kMaxB, 8, 4, H] BF16 taps for dspark_commit_context_batch */
+    /* Staged [kMaxB, 8, 4, H] BF16 taps for dspark_commit_context_batch + [kMaxB, 4, 4, H] for stride=4 */
     const size_t batch_taps_elems = (size_t)kMaxB * DSPARK_BLOCK_SIZE * DSPARK_NUM_TAPS * H;
+    const size_t batch_taps4_elems = (size_t)kMaxB * 4u * DSPARK_NUM_TAPS * H;
     __nv_bfloat16* d_batch_taps = nullptr;
+    __nv_bfloat16* d_batch_taps4 = nullptr;
     int32_t* d_out_s8 = nullptr;
     if (!check_cuda(cudaMalloc(&d_batch_taps, batch_taps_elems * 2u), "d_batch_taps") ||
+        !check_cuda(cudaMalloc(&d_batch_taps4, batch_taps4_elems * 2u), "d_batch_taps4") ||
         !check_cuda(cudaMalloc(&d_out_s8, (size_t)kMaxB * DSPARK_BLOCK_SIZE * sizeof(int32_t)), "d_out_s8")) {
+        cudaFree(d_batch_taps);
+        cudaFree(d_batch_taps4);
         cudaFree(d_pool);
         return false;
     }
     cudaMemsetAsync(d_batch_taps, 0, batch_taps_elems * 2u, stream);
+    cudaMemsetAsync(d_batch_taps4, 0, batch_taps4_elems * 2u, stream);
 
     uint32_t slot_pool_off[kMaxB];
+    uint32_t accept_lens4[kMaxB];
     for (uint32_t b = 0u; b < kMaxB; ++b) {
         slot_pool_off[b] = (b * 19u) % (pool_rows - base_lens[b] - accept_lens[b]);
         const __nv_bfloat16* src_accept = d_pool + (size_t)(slot_pool_off[b] + base_lens[b]) * DSPARK_NUM_TAPS * H;
@@ -339,17 +354,24 @@ static bool run_batch_parity_and_bench(
         cudaMemcpyAsync(dst_accept, src_accept,
                         (size_t)accept_lens[b] * DSPARK_NUM_TAPS * H * sizeof(__nv_bfloat16),
                         cudaMemcpyDeviceToDevice, stream);
+        accept_lens4[b] = std::min<uint32_t>(accept_lens[b], 4u);
+        __nv_bfloat16* dst_accept4 = d_batch_taps4 + (size_t)b * 4u * DSPARK_NUM_TAPS * H;
+        cudaMemcpyAsync(dst_accept4, src_accept,
+                        (size_t)accept_lens4[b] * DSPARK_NUM_TAPS * H * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, stream);
     }
     cudaStreamSynchronize(stream);
 
     int32_t start_pos_commit[kMaxB];
     int32_t final_pos[kMaxB];
+    int32_t final_pos4[kMaxB];
     for (uint32_t b = 0u; b < kMaxB; ++b) {
         start_pos_commit[b] = (int32_t)base_lens[b];
         final_pos[b] = (int32_t)(base_lens[b] + accept_lens[b]);
+        final_pos4[b] = (int32_t)(base_lens[b] + accept_lens4[b]);
     }
 
-    printf("\n=== Multi-Slot Batched DSpark Parity & Latency Test (B=1, 4, 8, 16; ring wrap C=1100..2041) ===\n");
+    printf("\n=== Multi-Slot Batched & Variable-K DSpark Parity & Latency Test (B=1, 4, 8, 16, 32; K_draft=3 & 7; ring wrap C=1100..2041) ===\n");
     bool all_ok = true;
 
     for (DSparkQuantMode qm : modes) {
@@ -366,7 +388,7 @@ static bool run_batch_parity_and_bench(
             break;
         }
 
-        /* 1. Compute ground-truth single-slot reference draft tokens for all 16 sequences */
+        /* 1. Compute ground-truth single-slot reference draft tokens for all 32 sequences */
         int32_t ref_tokens[kMaxB][DSPARK_NUM_DRAFT];
         for (uint32_t b = 0u; b < kMaxB; ++b) {
             dspark_reset(ref, stream);
@@ -383,7 +405,7 @@ static bool run_batch_parity_and_bench(
             cudaStreamSynchronize(stream);
         }
 
-        /* 2. Populate multi-slot batched state: per-slot base commit + ONE batched accept commit */
+        /* 2. Populate multi-slot batched state: per-slot base commit + ONE batched accept commit (B=32) */
         for (uint32_t b = 0u; b < kMaxB; ++b) {
             dspark_reset_slot(bat, slot_ids[b], stream);
             const __nv_bfloat16* p_base = d_pool + (size_t)slot_pool_off[b] * DSPARK_NUM_TAPS * H;
@@ -394,85 +416,118 @@ static bool run_batch_parity_and_bench(
             }
         }
         if (!dspark_commit_context_batch(bat, kMaxB, slot_ids, d_batch_taps, accept_lens, start_pos_commit, stream)) {
-            fprintf(stderr, "[test_dspark] commit_context_batch failed (%s)\n", quant_name(qm));
+            fprintf(stderr, "[test_dspark] commit_context_batch(B=32) failed (%s)\n", quant_name(qm));
             all_ok = false;
         }
 
-        /* 3. Verify B=4 batched draft parity */
-        int32_t h_out_b4[4u * DSPARK_BLOCK_SIZE] = {};
-        if (!dspark_draft_block_batch(bat, 4u, slot_ids, anchors, final_pos, d_out_s8, stream)) {
-            fprintf(stderr, "[test_dspark] draft_block_batch(B=4) failed (%s)\n", quant_name(qm));
-            all_ok = false;
-        }
-        cudaMemcpyAsync(h_out_b4, d_out_s8, sizeof(h_out_b4), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-
-        int match_b4 = 0;
-        for (uint32_t b = 0u; b < 4u; ++b) {
-            if (h_out_b4[b * DSPARK_BLOCK_SIZE + 0u] != anchors[b]) {
-                fprintf(stderr, "[test_dspark] B=4 anchor mismatch on b=%u\n", b);
+        /* 3. Verify B=4, B=16, B=32 num_draft=7 parity vs single-slot ref */
+        auto verify_batch_vs_ref = [&](uint32_t B_chk, int32_t* h_out_buf, int& match_cnt, int& hard_mm) {
+            match_cnt = 0;
+            hard_mm = 0;
+            if (!dspark_draft_block_batch(bat, B_chk, slot_ids, anchors, final_pos, d_out_s8, stream)) {
+                fprintf(stderr, "[test_dspark] draft_block_batch(B=%u) failed (%s)\n", B_chk, quant_name(qm));
                 all_ok = false;
+                return;
             }
-            for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
-                if (h_out_b4[b * DSPARK_BLOCK_SIZE + 1u + k] == ref_tokens[b][k]) ++match_b4;
-            }
-        }
-
-        /* 4. Verify B=16 batched draft parity (including C=1100..2041 ring wrap!) */
-        int32_t h_out_b16[kMaxB * DSPARK_BLOCK_SIZE] = {};
-        if (!dspark_draft_block_batch(bat, kMaxB, slot_ids, anchors, final_pos, d_out_s8, stream)) {
-            fprintf(stderr, "[test_dspark] draft_block_batch(B=16) failed (%s)\n", quant_name(qm));
-            all_ok = false;
-        }
-        cudaMemcpyAsync(h_out_b16, d_out_s8, sizeof(h_out_b16), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-
-        int match_b16 = 0;
-        int hard_mismatch_b16 = 0;
-        for (uint32_t b = 0u; b < kMaxB; ++b) {
-            if (h_out_b16[b * DSPARK_BLOCK_SIZE + 0u] != anchors[b]) {
-                fprintf(stderr, "[test_dspark] B=16 anchor mismatch on b=%u\n", b);
-                all_ok = false;
-            }
-            bool slot_has_diff = false;
-            for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
-                if (h_out_b16[b * DSPARK_BLOCK_SIZE + 1u + k] == ref_tokens[b][k]) {
-                    ++match_b16;
-                } else {
-                    slot_has_diff = true;
+            cudaMemcpyAsync(h_out_buf, d_out_s8, (size_t)B_chk * DSPARK_BLOCK_SIZE * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            for (uint32_t b = 0u; b < B_chk; ++b) {
+                if (h_out_buf[b * DSPARK_BLOCK_SIZE + 0u] != anchors[b]) {
+                    fprintf(stderr, "[test_dspark] B=%u anchor mismatch on b=%u\n", B_chk, b);
+                    all_ok = false;
                 }
-            }
-            if (slot_has_diff) {
-                /* Measure exact ref logit margin on the first differing draft step */
-                const uint32_t V = dspark_config(ref).unpadded_vocab_size;
-                float* d_dbg_logits = nullptr;
-                cudaMalloc(&d_dbg_logits, (size_t)DSPARK_NUM_DRAFT * V * sizeof(float));
-                DSparkDebugOutputs dbg{};
-                dbg.d_logits = d_dbg_logits;
-                dspark_reset(ref, stream);
-                const __nv_bfloat16* p_base = d_pool + (size_t)slot_pool_off[b] * DSPARK_NUM_TAPS * H;
-                const __nv_bfloat16* p_acc  = p_base + (size_t)base_lens[b] * DSPARK_NUM_TAPS * H;
-                dspark_commit_context_tokens_packed(ref, p_base, base_lens[b], 0, stream);
-                dspark_commit_context_tokens_packed(ref, p_acc, accept_lens[b], (int32_t)base_lens[b], stream);
-                dspark_draft_block_debug(ref, anchors[b], final_pos[b], dbg, stream);
-                cudaStreamSynchronize(stream);
+                bool slot_has_diff = false;
                 for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
-                    const int32_t bt = h_out_b16[b * DSPARK_BLOCK_SIZE + 1u + k];
-                    const int32_t rt = ref_tokens[b][k];
-                    if (bt != rt) {
-                        float lr = 0.0f, lb = 0.0f;
-                        cudaMemcpy(&lr, d_dbg_logits + (size_t)k * V + (size_t)rt, sizeof(float), cudaMemcpyDeviceToHost);
-                        cudaMemcpy(&lb, d_dbg_logits + (size_t)k * V + (size_t)bt, sizeof(float), cudaMemcpyDeviceToHost);
-                        const float gap = lr - lb;
-                        printf("  [note] (%s) b=%u (slot=%u C=%d) first diff at k=%u: bat=%d ref=%d | ref_logit_gap=%.4f\n",
-                               quant_name(qm), b, slot_ids[b], final_pos[b], k, bt, rt, gap);
-                        if (qm == DSPARK_QUANT_BF16 || gap > 0.25f) {
-                            ++hard_mismatch_b16;
-                        }
-                        break; /* Markov RNN is autoregressive; subsequent steps depend on k */
+                    if (h_out_buf[b * DSPARK_BLOCK_SIZE + 1u + k] == ref_tokens[b][k]) {
+                        ++match_cnt;
+                    } else {
+                        slot_has_diff = true;
                     }
                 }
-                cudaFree(d_dbg_logits);
+                if (slot_has_diff) {
+                    const uint32_t V = dspark_config(ref).unpadded_vocab_size;
+                    float* d_dbg_logits = nullptr;
+                    cudaMalloc(&d_dbg_logits, (size_t)DSPARK_NUM_DRAFT * V * sizeof(float));
+                    DSparkDebugOutputs dbg{};
+                    dbg.d_logits = d_dbg_logits;
+                    dspark_reset(ref, stream);
+                    const __nv_bfloat16* p_base = d_pool + (size_t)slot_pool_off[b] * DSPARK_NUM_TAPS * H;
+                    const __nv_bfloat16* p_acc  = p_base + (size_t)base_lens[b] * DSPARK_NUM_TAPS * H;
+                    dspark_commit_context_tokens_packed(ref, p_base, base_lens[b], 0, stream);
+                    dspark_commit_context_tokens_packed(ref, p_acc, accept_lens[b], (int32_t)base_lens[b], stream);
+                    dspark_draft_block_debug(ref, anchors[b], final_pos[b], dbg, stream);
+                    cudaStreamSynchronize(stream);
+                    for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+                        const int32_t bt = h_out_buf[b * DSPARK_BLOCK_SIZE + 1u + k];
+                        const int32_t rt = ref_tokens[b][k];
+                        if (bt != rt) {
+                            float lr = 0.0f, lb = 0.0f;
+                            cudaMemcpy(&lr, d_dbg_logits + (size_t)k * V + (size_t)rt, sizeof(float), cudaMemcpyDeviceToHost);
+                            cudaMemcpy(&lb, d_dbg_logits + (size_t)k * V + (size_t)bt, sizeof(float), cudaMemcpyDeviceToHost);
+                            const float gap = lr - lb;
+                            printf("  [note] (%s) B=%u b=%u (slot=%u C=%d) first diff at k=%u: bat=%d ref=%d | ref_logit_gap=%.4f\n",
+                                   quant_name(qm), B_chk, b, slot_ids[b], final_pos[b], k, bt, rt, gap);
+                            if (qm == DSPARK_QUANT_BF16 || gap > 0.25f) {
+                                ++hard_mm;
+                            }
+                            break;
+                        }
+                    }
+                    cudaFree(d_dbg_logits);
+                }
+            }
+        };
+
+        int32_t h_out_b4[4u * DSPARK_BLOCK_SIZE] = {};
+        int32_t h_out_b16[16u * DSPARK_BLOCK_SIZE] = {};
+        int32_t h_out_b32[kMaxB * DSPARK_BLOCK_SIZE] = {};
+        int match_b4 = 0, hard_b4 = 0;
+        int match_b16 = 0, hard_b16 = 0;
+        int match_b32 = 0, hard_b32 = 0;
+        verify_batch_vs_ref(4u, h_out_b4, match_b4, hard_b4);
+        verify_batch_vs_ref(16u, h_out_b16, match_b16, hard_b16);
+        verify_batch_vs_ref(32u, h_out_b32, match_b32, hard_b32);
+
+        /* 4. Variable-K exact prefix parity: num_draft=3 vs num_draft=7 across B in {1, 4, 16, 32} */
+        const uint32_t vk_bs[4] = {1u, 4u, 16u, 32u};
+        int vk_match[4] = {0, 0, 0, 0};
+        for (int vi = 0; vi < 4; ++vi) {
+            const uint32_t B_vk = vk_bs[vi];
+            std::vector<int32_t> h_k7((size_t)B_vk * DSPARK_BLOCK_SIZE, 0);
+            std::vector<int32_t> h_k3((size_t)B_vk * DSPARK_BLOCK_SIZE, 0);
+            if (!dspark_draft_block_batch_k(bat, B_vk, 7u, slot_ids, anchors, final_pos, d_out_s8, stream)) {
+                fprintf(stderr, "[test_dspark] draft_block_batch_k(B=%u, K=7) failed (%s)\n", B_vk, quant_name(qm));
+                all_ok = false;
+                continue;
+            }
+            cudaMemcpyAsync(h_k7.data(), d_out_s8, h_k7.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaMemsetAsync(d_out_s8, 0, h_k3.size() * sizeof(int32_t), stream);
+            if (!dspark_draft_block_batch_k(bat, B_vk, 3u, slot_ids, anchors, final_pos, d_out_s8, stream)) {
+                fprintf(stderr, "[test_dspark] draft_block_batch_k(B=%u, K=3) failed (%s)\n", B_vk, quant_name(qm));
+                all_ok = false;
+                continue;
+            }
+            cudaMemcpyAsync(h_k3.data(), d_out_s8, h_k3.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            for (uint32_t b = 0u; b < B_vk; ++b) {
+                if (h_k3[b * DSPARK_BLOCK_SIZE + 0u] != anchors[b] ||
+                    h_k3[b * DSPARK_BLOCK_SIZE + 0u] != h_k7[b * DSPARK_BLOCK_SIZE + 0u]) {
+                    fprintf(stderr, "[test_dspark] K=3 anchor mismatch B=%u b=%u\n", B_vk, b);
+                    all_ok = false;
+                }
+                for (uint32_t k = 0u; k < 3u; ++k) {
+                    if (h_k3[b * DSPARK_BLOCK_SIZE + 1u + k] == h_k7[b * DSPARK_BLOCK_SIZE + 1u + k]) {
+                        ++vk_match[vi];
+                    } else {
+                        fprintf(stderr, "[test_dspark] (%s) K=3 vs K=7 prefix mismatch B=%u b=%u k=%u: k3=%d k7=%d\n",
+                                quant_name(qm), B_vk, b, k,
+                                h_k3[b * DSPARK_BLOCK_SIZE + 1u + k], h_k7[b * DSPARK_BLOCK_SIZE + 1u + k]);
+                    }
+                }
+            }
+            if (vk_match[vi] != (int)(B_vk * 3u)) {
+                all_ok = false;
             }
         }
 
@@ -505,35 +560,81 @@ static bool run_batch_parity_and_bench(
             if (h_out_snap[1u + k] == ref_tokens[snap_b][k]) ++match_snap;
         }
 
-        /* 6. Benchmark batched draft & commit latencies at B in {1, 4, 8, 16} (C=256 per slot) */
+        /* 5b. Verify dspark_commit_context_batch_k(tap_stride=4) parity vs stride=8 on B=32 */
+        for (uint32_t b = 0u; b < kMaxB; ++b) {
+            dspark_reset_slot(bat, slot_ids[b], stream);
+            const __nv_bfloat16* p_base = d_pool + (size_t)slot_pool_off[b] * DSPARK_NUM_TAPS * H;
+            dspark_commit_context_tokens_packed_slot(bat, slot_ids[b], p_base, base_lens[b], 0, stream);
+        }
+        dspark_commit_context_batch(bat, kMaxB, slot_ids, d_batch_taps, accept_lens4, start_pos_commit, stream);
+        std::vector<int32_t> h_c8_k3((size_t)kMaxB * DSPARK_BLOCK_SIZE, 0);
+        dspark_draft_block_batch_k(bat, kMaxB, 3u, slot_ids, anchors, final_pos4, d_out_s8, stream);
+        cudaMemcpyAsync(h_c8_k3.data(), d_out_s8, h_c8_k3.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        for (uint32_t b = 0u; b < kMaxB; ++b) {
+            dspark_reset_slot(bat, slot_ids[b], stream);
+            const __nv_bfloat16* p_base = d_pool + (size_t)slot_pool_off[b] * DSPARK_NUM_TAPS * H;
+            dspark_commit_context_tokens_packed_slot(bat, slot_ids[b], p_base, base_lens[b], 0, stream);
+        }
+        dspark_commit_context_batch_k(bat, kMaxB, 4u, slot_ids, d_batch_taps4, accept_lens4, start_pos_commit, stream);
+        std::vector<int32_t> h_c4_k3((size_t)kMaxB * DSPARK_BLOCK_SIZE, 0);
+        dspark_draft_block_batch_k(bat, kMaxB, 3u, slot_ids, anchors, final_pos4, d_out_s8, stream);
+        cudaMemcpyAsync(h_c4_k3.data(), d_out_s8, h_c4_k3.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        int match_commit_k4 = 0;
+        for (uint32_t b = 0u; b < kMaxB; ++b) {
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                if (h_c4_k3[b * DSPARK_BLOCK_SIZE + 1u + k] == h_c8_k3[b * DSPARK_BLOCK_SIZE + 1u + k]) ++match_commit_k4;
+            }
+        }
+        if (match_commit_k4 != (int)(kMaxB * 3u)) {
+            fprintf(stderr, "[test_dspark] (%s) commit_batch_k(stride=4) mismatch: %d/%u\n",
+                    quant_name(qm), match_commit_k4, kMaxB * 3u);
+            all_ok = false;
+        }
+
+        /* 6. Benchmark batched draft & commit latencies at B in {1, 4, 8, 16, 32} (C=256 per slot) for K_draft=7 and K_draft=3 */
         int32_t bench_pos[kMaxB];
-        uint32_t bench_alen[kMaxB];
+        uint32_t bench_alen8[kMaxB];
+        uint32_t bench_alen4[kMaxB];
         for (uint32_t b = 0u; b < kMaxB; ++b) {
             bench_pos[b] = 256;
-            bench_alen[b] = 8u;
+            bench_alen8[b] = 8u;
+            bench_alen4[b] = 4u;
             dspark_commit_context_tokens_packed_slot(bat, slot_ids[b], d_pool, 256u, 0, stream);
         }
         cudaStreamSynchronize(stream);
 
-        const uint32_t b_list[4] = {1u, 4u, 8u, 16u};
-        double d_ms[4] = {}, c_ms[4] = {};
-        for (int bi = 0; bi < 4; ++bi) {
-            d_ms[bi] = bench_draft_batch_ms(bat, b_list[bi], slot_ids, anchors, bench_pos, d_out_s8, 8, 30, stream);
-            c_ms[bi] = bench_commit_batch_ms(bat, b_list[bi], slot_ids, d_batch_taps, bench_alen, bench_pos, 5, 20, stream);
+        const uint32_t b_list[5] = {1u, 4u, 8u, 16u, 32u};
+        double d7_ms[5] = {}, d3_ms[5] = {}, c8_ms[5] = {}, c4_ms[5] = {};
+        for (int bi = 0; bi < 5; ++bi) {
+            d7_ms[bi] = bench_draft_batch_k_ms(bat, b_list[bi], 7u, slot_ids, anchors, bench_pos, d_out_s8, 6, 25, stream);
+            d3_ms[bi] = bench_draft_batch_k_ms(bat, b_list[bi], 3u, slot_ids, anchors, bench_pos, d_out_s8, 6, 25, stream);
+            c8_ms[bi] = bench_commit_batch_k_ms(bat, b_list[bi], 8u, slot_ids, d_batch_taps, bench_alen8, bench_pos, 4, 15, stream);
+            c4_ms[bi] = bench_commit_batch_k_ms(bat, b_list[bi], 4u, slot_ids, d_batch_taps4, bench_alen4, bench_pos, 4, 15, stream);
         }
 
-        printf("[%s] VRAM(16-slot)=%.1f MiB (ref=%.1f MiB) | Snapshot=%.2f MiB\n",
+        printf("[%s] VRAM(32-slot)=%.1f MiB (ref=%.1f MiB) | Snapshot=%.2f MiB\n",
                quant_name(qm), (double)bat_vram / (1024.0 * 1024.0),
                (double)ref_vram / (1024.0 * 1024.0), (double)snap_nb / (1024.0 * 1024.0));
-        printf("  Parity vs single-slot: B=4 %d/28 | B=16 %d/112 | Snapshot@C=1105 %d/7\n",
-               match_b4, match_b16, match_snap);
-        printf("  Draft(C=256)  : B=1 %.3f ms | B=4 %.3f ms (%.3f/slot) | B=8 %.3f ms (%.3f/slot) | B=16 %.3f ms (%.3f/slot)\n",
-               d_ms[0], d_ms[1], d_ms[1] / 4.0, d_ms[2], d_ms[2] / 8.0, d_ms[3], d_ms[3] / 16.0);
-        printf("  Commit(len=8) : B=1 %.3f ms | B=4 %.3f ms | B=8 %.3f ms | B=16 %.3f ms\n",
-               c_ms[0], c_ms[1], c_ms[2], c_ms[3]);
+        printf("  Parity vs single-slot: B=4 %d/28 | B=16 %d/112 | B=32 %d/224 | Snapshot@C=1105 %d/7\n",
+               match_b4, match_b16, match_b32, match_snap);
+        printf("  Var-K prefix (K=3 vs K=7): B=1 %d/3 | B=4 %d/12 | B=16 %d/48 | B=32 %d/96 | Commit(stride=4) %d/96\n",
+               vk_match[0], vk_match[1], vk_match[2], vk_match[3], match_commit_k4);
+        printf("  Draft K=7 (C=256): B=1 %.3f | B=4 %.3f (%.3f/s) | B=8 %.3f (%.3f/s) | B=16 %.3f (%.3f/s) | B=32 %.3f (%.3f/s) ms\n",
+               d7_ms[0], d7_ms[1], d7_ms[1] / 4.0, d7_ms[2], d7_ms[2] / 8.0,
+               d7_ms[3], d7_ms[3] / 16.0, d7_ms[4], d7_ms[4] / 32.0);
+        printf("  Draft K=3 (C=256): B=1 %.3f | B=4 %.3f (%.3f/s) | B=8 %.3f (%.3f/s) | B=16 %.3f (%.3f/s) | B=32 %.3f (%.3f/s) ms\n",
+               d3_ms[0], d3_ms[1], d3_ms[1] / 4.0, d3_ms[2], d3_ms[2] / 8.0,
+               d3_ms[3], d3_ms[3] / 16.0, d3_ms[4], d3_ms[4] / 32.0);
+        printf("  Commit(len=8)    : B=1 %.3f | B=4 %.3f | B=8 %.3f | B=16 %.3f | B=32 %.3f ms\n",
+               c8_ms[0], c8_ms[1], c8_ms[2], c8_ms[3], c8_ms[4]);
+        printf("  Commit(len=4)    : B=1 %.3f | B=4 %.3f | B=8 %.3f | B=16 %.3f | B=32 %.3f ms\n",
+               c4_ms[0], c4_ms[1], c4_ms[2], c4_ms[3], c4_ms[4]);
 
-        if (match_b4 != 28 || match_snap != 7 || hard_mismatch_b16 != 0 ||
-            (qm == DSPARK_QUANT_BF16 && match_b16 != 112)) {
+        if (hard_b4 != 0 || hard_b16 != 0 || hard_b32 != 0 || match_snap != 7 ||
+            (qm == DSPARK_QUANT_BF16 && (match_b4 != 28 || match_b16 != 112 || match_b32 != 224))) {
             all_ok = false;
         }
 
@@ -542,6 +643,7 @@ static bool run_batch_parity_and_bench(
     }
 
     cudaFree(d_out_s8);
+    cudaFree(d_batch_taps4);
     cudaFree(d_batch_taps);
     cudaFree(d_pool);
     return all_ok;
