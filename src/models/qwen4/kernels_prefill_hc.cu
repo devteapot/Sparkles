@@ -876,12 +876,13 @@ __global__ void __launch_bounds__(256) hc_down_act_inject_kernel(
             const uint32_t k0 = tid * 16u;
             const uint4 qw0 = (k0 + 16u <= K) ? ld_evict_first_u4(row + k0, pol) : make_uint4(0u, 0u, 0u, 0u);
             pdl_wait_fenced(zero_opaque);
+            pdl_launch_dependents();
             if (k0 + 16u <= K) {
                 const float* xt = xn + k0;
-                acc[0] += fp8_quad_dot(qw0.x, pdl_load_dep_f4(xt + 0u))
-                        + fp8_quad_dot(qw0.y, pdl_load_dep_f4(xt + 4u))
-                        + fp8_quad_dot(qw0.z, pdl_load_dep_f4(xt + 8u))
-                        + fp8_quad_dot(qw0.w, pdl_load_dep_f4(xt + 12u));
+                acc[0] += fp8_quad_dot(qw0.x, pdl_load_dep_f4(xt + 0u));
+                acc[0] += fp8_quad_dot(qw0.y, pdl_load_dep_f4(xt + 4u));
+                acc[0] += fp8_quad_dot(qw0.z, pdl_load_dep_f4(xt + 8u));
+                acc[0] += fp8_quad_dot(qw0.w, pdl_load_dep_f4(xt + 12u));
             } else if (k0 < K) {
                 for (uint32_t k = k0; k < K; k += 4u) {
                     const uint32_t qw = ld_evict_first_u32(row + k, pol);
@@ -891,10 +892,10 @@ __global__ void __launch_bounds__(256) hc_down_act_inject_kernel(
             for (uint32_t k = k0 + 256u * 16u; k + 16u <= K; k += 256u * 16u) {
                 const uint4 qw = ld_evict_first_u4(row + k, pol);
                 const float* xt = xn + k;
-                acc[0] += fp8_quad_dot(qw.x, pdl_load_dep_f4(xt + 0u))
-                        + fp8_quad_dot(qw.y, pdl_load_dep_f4(xt + 4u))
-                        + fp8_quad_dot(qw.z, pdl_load_dep_f4(xt + 8u))
-                        + fp8_quad_dot(qw.w, pdl_load_dep_f4(xt + 12u));
+                acc[0] += fp8_quad_dot(qw.x, pdl_load_dep_f4(xt + 0u));
+                acc[0] += fp8_quad_dot(qw.y, pdl_load_dep_f4(xt + 4u));
+                acc[0] += fp8_quad_dot(qw.z, pdl_load_dep_f4(xt + 8u));
+                acc[0] += fp8_quad_dot(qw.w, pdl_load_dep_f4(xt + 12u));
             }
         } else {
             for (uint32_t k = tid * 4u; k < K; k += 256u * 4u) {
@@ -918,7 +919,6 @@ __global__ void __launch_bounds__(256) hc_down_act_inject_kernel(
             }
         }
         __syncthreads();
-        if constexpr (ROWS == 1) pdl_launch_dependents();
         if (tid == 0u) {
             const float inv_hc = 1.0f / (float)hc;
             #pragma unroll
@@ -1483,10 +1483,9 @@ static __global__ void __launch_bounds__(256) hc_up_mix_fp8_kernel(
     if constexpr (ROWS == 1) {
         const bool valid_d = (d < E);
         const uint32_t r = valid_d ? (s * E + d) : 0u;
-        const uint8_t* row = w_data + (uint64_t)r * rank;
         const uint64_t pol = l2_evict_first_policy();
         /* Prefetch 100% of K=128 FP8 weights & row scale BEFORE pdl_wait_fenced! */
-        const uint4 wv0 = valid_d ? ld_evict_first_u4(row + lane8 * 16u, pol) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 wv0 = valid_d ? ld_evict_first_u4(w_data + (uint64_t)r * rank + lane8 * 16u, pol) : make_uint4(0u, 0u, 0u, 0u);
         const float rscale = valid_d ? w_scales[r] : 0.0f;
 
         pdl_wait_fenced(zero_opaque);
@@ -1494,20 +1493,25 @@ static __global__ void __launch_bounds__(256) hc_up_mix_fp8_kernel(
             s_lo[0][k] = pdl_load_dep_f32(lo + k);
         }
         __syncthreads();
+        pdl_launch_dependents();
         if (!valid_d) return;
 
         const float* xt0 = s_lo[0] + lane8 * 16u;
-        float v = fp8_quad_dot(wv0.x, *(const float4*)(xt0 + 0u))
-                + fp8_quad_dot(wv0.y, *(const float4*)(xt0 + 4u))
-                + fp8_quad_dot(wv0.z, *(const float4*)(xt0 + 8u))
-                + fp8_quad_dot(wv0.w, *(const float4*)(xt0 + 12u));
-        for (uint32_t k = lane8 * 16u + 128u; k < rank; k += 128u) {
-            const uint4 wv = ld_evict_first_u4(row + k, pol);
-            const float* xt = s_lo[0] + k;
-            v += fp8_quad_dot(wv.x, *(const float4*)(xt + 0u));
-            v += fp8_quad_dot(wv.y, *(const float4*)(xt + 4u));
-            v += fp8_quad_dot(wv.z, *(const float4*)(xt + 8u));
-            v += fp8_quad_dot(wv.w, *(const float4*)(xt + 12u));
+        float v = fp8_quad_dot(wv0.x, *(const float4*)(xt0 + 0u));
+        v += fp8_quad_dot(wv0.y, *(const float4*)(xt0 + 4u));
+        v += fp8_quad_dot(wv0.z, *(const float4*)(xt0 + 8u));
+        v += fp8_quad_dot(wv0.w, *(const float4*)(xt0 + 12u));
+        if (rank > 128u) {
+            const uint8_t* row = w_data + (uint64_t)r * rank;
+            const uint64_t pol2 = l2_evict_first_policy();
+            for (uint32_t k = lane8 * 16u + 128u; k < rank; k += 128u) {
+                const uint4 wv = ld_evict_first_u4(row + k, pol2);
+                const float* xt = s_lo[0] + k;
+                v += fp8_quad_dot(wv.x, *(const float4*)(xt + 0u));
+                v += fp8_quad_dot(wv.y, *(const float4*)(xt + 4u));
+                v += fp8_quad_dot(wv.z, *(const float4*)(xt + 8u));
+                v += fp8_quad_dot(wv.w, *(const float4*)(xt + 12u));
+            }
         }
         #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {
@@ -1516,7 +1520,6 @@ static __global__ void __launch_bounds__(256) hc_up_mix_fp8_kernel(
         float contrib = (lane8 == 0u) ? (dev_sigmoid(v * rscale) * xn[(uint64_t)s * E + d]) : 0.0f;
         contrib += __shfl_xor_sync(0xffffffffu, contrib, 8);
         contrib += __shfl_xor_sync(0xffffffffu, contrib, 16);
-        pdl_launch_dependents();
         if (lane == 0u) {
             mixed[d] = contrib * 0.25f;
         }

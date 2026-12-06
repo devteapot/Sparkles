@@ -174,13 +174,6 @@ __device__ __forceinline__ uint4 ld_evict_first_u4(const void* ptr, uint64_t pol
     return v;
 }
 
-__device__ __forceinline__ void ld_nc_256b_u8(const void* ptr, uint4& lo, uint4& hi) {
-    asm volatile("ld.global.nc.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
-                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
-                 : "l"(ptr));
-}
-
 __device__ __forceinline__ void ld_stream_256b_u8(const void* ptr, uint4& lo, uint4& hi) {
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
                  : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
@@ -370,6 +363,26 @@ __device__ __forceinline__ void e2m1x8_to_bf16x2x4_sm121(
         "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
         "}"
         : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3) : "r"(packed8));
+}
+
+/* Streaming FP4 quad (4-element) dot helper against a single float4 activation (4 live x regs -> high occupancy!).
+ * Uses native SM121 cvt.rn.bf16x2.e2m1x2 + zero-FMA-pipe BF16->F32 shift/mask (100% bit-exact!). */
+__device__ __forceinline__ float fp4_quad_dot_reg(uint32_t q16, const float4& x0) {
+    uint32_t w0, w1;
+    asm("{\n\t"
+        ".reg .b8 b0, b1;\n\t"
+        ".reg .b32 t1;\n\t"
+        "shr.u32 t1, %2, 8;\n\t"
+        "cvt.u8.u32 b0, %2;\n\t"
+        "cvt.u8.u32 b1, t1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "}" : "=r"(w0), "=r"(w1) : "r"(q16));
+    float p = bf16x2_hi_f32(w0) * x0.y;
+    p = fmaf(bf16x2_lo_f32(w0), x0.x, p);
+    p = fmaf(bf16x2_hi_f32(w1), x0.w, p);
+    p = fmaf(bf16x2_lo_f32(w1), x0.z, p);
+    return p;
 }
 
 /* Streaming FP4 block-16 dot helper against preloaded float4 activation registers.

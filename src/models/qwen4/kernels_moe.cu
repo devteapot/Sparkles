@@ -575,7 +575,7 @@ __device__ __forceinline__ void compact_unique_experts_32(
 
 /* Dual-ILP Fused NVFP4 Gate + Up + SwiGLU for T=1:
  * Loads activation x ONCE into float4 registers and interleaves gate + up FP4 weight loads & FMAs! */
-static __global__ void __launch_bounds__(128) moe_gate_up_swiglu_nvfp4_t1_kernel(
+static __global__ void __launch_bounds__(128, 10) moe_gate_up_swiglu_nvfp4_t1_kernel(
     float* __restrict__ mid,
     const float* __restrict__ x,
     const int32_t* __restrict__ selected,
@@ -611,15 +611,21 @@ static __global__ void __launch_bounds__(128) moe_gate_up_swiglu_nvfp4_t1_kernel
         const float2 su = fp8x2_to_f32x2(ld_nc_u16(u_sb + sc_off));
 
         const float* xt = x + k;
-        const float4 xa0 = *(const float4*)(xt + 0u),  xa1 = *(const float4*)(xt + 4u);
-        const float4 xa2 = *(const float4*)(xt + 8u),  xa3 = *(const float4*)(xt + 12u);
-        ag = fmaf(fp4_block16_dot_reg(qg.x, qg.y, xa0, xa1, xa2, xa3), sg.x, ag);
-        au = fmaf(fp4_block16_dot_reg(qu.x, qu.y, xa0, xa1, xa2, xa3), su.x, au);
+        float pg_a = 0.0f, pu_a = 0.0f;
+        { const float4 xv = *(const float4*)(xt + 0u);  pg_a += fp4_quad_dot_reg(qg.x, xv);       pu_a += fp4_quad_dot_reg(qu.x, xv); }
+        { const float4 xv = *(const float4*)(xt + 4u);  pg_a += fp4_quad_dot_reg(qg.x >> 16, xv); pu_a += fp4_quad_dot_reg(qu.x >> 16, xv); }
+        { const float4 xv = *(const float4*)(xt + 8u);  pg_a += fp4_quad_dot_reg(qg.y, xv);       pu_a += fp4_quad_dot_reg(qu.y, xv); }
+        { const float4 xv = *(const float4*)(xt + 12u); pg_a += fp4_quad_dot_reg(qg.y >> 16, xv); pu_a += fp4_quad_dot_reg(qu.y >> 16, xv); }
+        ag = fmaf(pg_a, sg.x, ag);
+        au = fmaf(pu_a, su.x, au);
 
-        const float4 xb0 = *(const float4*)(xt + 16u), xb1 = *(const float4*)(xt + 20u);
-        const float4 xb2 = *(const float4*)(xt + 24u), xb3 = *(const float4*)(xt + 28u);
-        ag = fmaf(fp4_block16_dot_reg(qg.z, qg.w, xb0, xb1, xb2, xb3), sg.y, ag);
-        au = fmaf(fp4_block16_dot_reg(qu.z, qu.w, xb0, xb1, xb2, xb3), su.y, au);
+        float pg_b = 0.0f, pu_b = 0.0f;
+        { const float4 xv = *(const float4*)(xt + 16u); pg_b += fp4_quad_dot_reg(qg.z, xv);       pu_b += fp4_quad_dot_reg(qu.z, xv); }
+        { const float4 xv = *(const float4*)(xt + 20u); pg_b += fp4_quad_dot_reg(qg.z >> 16, xv); pu_b += fp4_quad_dot_reg(qu.z >> 16, xv); }
+        { const float4 xv = *(const float4*)(xt + 24u); pg_b += fp4_quad_dot_reg(qg.w, xv);       pu_b += fp4_quad_dot_reg(qu.w, xv); }
+        { const float4 xv = *(const float4*)(xt + 28u); pg_b += fp4_quad_dot_reg(qg.w >> 16, xv); pu_b += fp4_quad_dot_reg(qu.w >> 16, xv); }
+        ag = fmaf(pg_b, sg.y, ag);
+        au = fmaf(pu_b, su.y, au);
     }
 
     ag = warp_sum(ag) * g_gs;
@@ -951,7 +957,7 @@ __global__ void moe_shared_gate_up_swiglu_kernel(
  * and overlapping next-expert weight prefetch with current-expert FMA!
  * Grid = (E + 7) / 8, Block = 128. */
 template <uint32_t SH_DTYPE>
-static __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_t1_kernel(
+static __global__ void __launch_bounds__(128, 10) moe_down_reduce_hc_nvfp4_t1_kernel(
     float* __restrict__ R,
     const float* __restrict__ mid,
     const float* __restrict__ sh_mid,
@@ -992,8 +998,6 @@ static __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_t1_kernel
 
     for (uint32_t slot = 0; slot < NS; ++slot) {
         const float* mt = mid + (uint64_t)slot * FF + k;
-        const float4 x0 = *(const float4*)(mt + 0u),  x1 = *(const float4*)(mt + 4u);
-        const float4 x2 = *(const float4*)(mt + 8u),  x3 = *(const float4*)(mt + 12u);
 
         /* Software-prefetch next slot while computing current slot */
         uint2 nq0 = q0, nq1 = q1;
@@ -1009,10 +1013,13 @@ static __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_t1_kernel
         }
 
         const float w_scale = rw * gs;
-        tot0 = fmaf(fp4_block16_dot_reg(q0.x, q0.y, x0, x1, x2, x3), s0 * w_scale, tot0);
-        if (has_r1) {
-            tot1 = fmaf(fp4_block16_dot_reg(q1.x, q1.y, x0, x1, x2, x3), s1 * w_scale, tot1);
-        }
+        float p0 = 0.0f, p1 = 0.0f;
+        { const float4 xv = *(const float4*)(mt + 0u);  p0 += fp4_quad_dot_reg(q0.x, xv);       if (has_r1) p1 += fp4_quad_dot_reg(q1.x, xv); }
+        { const float4 xv = *(const float4*)(mt + 4u);  p0 += fp4_quad_dot_reg(q0.x >> 16, xv); if (has_r1) p1 += fp4_quad_dot_reg(q1.x >> 16, xv); }
+        { const float4 xv = *(const float4*)(mt + 8u);  p0 += fp4_quad_dot_reg(q0.y, xv);       if (has_r1) p1 += fp4_quad_dot_reg(q1.y, xv); }
+        { const float4 xv = *(const float4*)(mt + 12u); p0 += fp4_quad_dot_reg(q0.y >> 16, xv); if (has_r1) p1 += fp4_quad_dot_reg(q1.y >> 16, xv); }
+        tot0 = fmaf(p0, s0 * w_scale, tot0);
+        if (has_r1) tot1 = fmaf(p1, s1 * w_scale, tot1);
         q0 = nq0; q1 = nq1; s0 = ns0; s1 = ns1; gs = ngs; rw = nrw;
     }
 
@@ -1020,8 +1027,6 @@ static __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_t1_kernel
     {
         const float sh_g = dev_sigmoid(sh_gate_logit[0]);
         const float* smt = sh_mid + k;
-        const float4 x0 = *(const float4*)(smt + 0u),  x1 = *(const float4*)(smt + 4u);
-        const float4 x2 = *(const float4*)(smt + 8u),  x3 = *(const float4*)(smt + 12u);
         if constexpr (SH_DTYPE == Q4GB10_DTYPE_NVFP4) {
             const uint64_t sh_J = sh_FFp >> 4;
             const uint64_t sh_rb = sh_FFp >> 1;
@@ -1030,19 +1035,23 @@ static __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_t1_kernel
             const float ss0 = e4m3_to_f32(sh_bs[q4gb10_nvfp4_scale_offset(r0, j0, sh_J)]);
             const float ss1 = has_r1 ? e4m3_to_f32(sh_bs[q4gb10_nvfp4_scale_offset(r1, j0, sh_J)]) : 0.0f;
             const float sh_w = sh_g * sh_sc[0];
-            tot0 = fmaf(fp4_block16_dot_reg(sq0.x, sq0.y, x0, x1, x2, x3), ss0 * sh_w, tot0);
-            if (has_r1) tot1 = fmaf(fp4_block16_dot_reg(sq1.x, sq1.y, x0, x1, x2, x3), ss1 * sh_w, tot1);
+            float p0 = 0.0f, p1 = 0.0f;
+            { const float4 xv = *(const float4*)(smt + 0u);  p0 += fp4_quad_dot_reg(sq0.x, xv);       if (has_r1) p1 += fp4_quad_dot_reg(sq1.x, xv); }
+            { const float4 xv = *(const float4*)(smt + 4u);  p0 += fp4_quad_dot_reg(sq0.x >> 16, xv); if (has_r1) p1 += fp4_quad_dot_reg(sq1.x >> 16, xv); }
+            { const float4 xv = *(const float4*)(smt + 8u);  p0 += fp4_quad_dot_reg(sq0.y, xv);       if (has_r1) p1 += fp4_quad_dot_reg(sq1.y, xv); }
+            { const float4 xv = *(const float4*)(smt + 12u); p0 += fp4_quad_dot_reg(sq0.y >> 16, xv); if (has_r1) p1 += fp4_quad_dot_reg(sq1.y >> 16, xv); }
+            tot0 = fmaf(p0, ss0 * sh_w, tot0);
+            if (has_r1) tot1 = fmaf(p1, ss1 * sh_w, tot1);
         } else if constexpr (SH_DTYPE == Q4GB10_DTYPE_FP8_ROW) {
             const uint4 sq0 = ld_cs_u4(sh_data + (uint64_t)r0 * FF + k);
             const uint4 sq1 = has_r1 ? ld_cs_u4(sh_data + (uint64_t)r1 * FF + k) : sq0;
-            const float d0 = fp8_quad_dot(sq0.x, x0) + fp8_quad_dot(sq0.y, x1) +
-                             fp8_quad_dot(sq0.z, x2) + fp8_quad_dot(sq0.w, x3);
+            float d0 = 0.0f, d1 = 0.0f;
+            { const float4 xv = *(const float4*)(smt + 0u);  d0 += fp8_quad_dot(sq0.x, xv); if (has_r1) d1 += fp8_quad_dot(sq1.x, xv); }
+            { const float4 xv = *(const float4*)(smt + 4u);  d0 += fp8_quad_dot(sq0.y, xv); if (has_r1) d1 += fp8_quad_dot(sq1.y, xv); }
+            { const float4 xv = *(const float4*)(smt + 8u);  d0 += fp8_quad_dot(sq0.z, xv); if (has_r1) d1 += fp8_quad_dot(sq1.z, xv); }
+            { const float4 xv = *(const float4*)(smt + 12u); d0 += fp8_quad_dot(sq0.w, xv); if (has_r1) d1 += fp8_quad_dot(sq1.w, xv); }
             tot0 = fmaf(d0, sh_g * sh_sc[r0], tot0);
-            if (has_r1) {
-                const float d1 = fp8_quad_dot(sq1.x, x0) + fp8_quad_dot(sq1.y, x1) +
-                                 fp8_quad_dot(sq1.z, x2) + fp8_quad_dot(sq1.w, x3);
-                tot1 = fmaf(d1, sh_g * sh_sc[r1], tot1);
-            }
+            if (has_r1) tot1 = fmaf(d1, sh_g * sh_sc[r1], tot1);
         }
     }
 
