@@ -5775,6 +5775,7 @@ static bool ensure_batch_df_switch_graph_captured(
     }
 
     if (!ok) {
+        (void)cudaGetLastError();
         cudaGraphDestroy(graph);
         if (out_capture_ms) *out_capture_ms = 0.0;
         return true;
@@ -5782,6 +5783,7 @@ static bool ensure_batch_df_switch_graph_captured(
 
     cudaGraphExec_t exec = nullptr;
     if (cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
         cudaGraphDestroy(graph);
         if (out_capture_ms) *out_capture_ms = 0.0;
         return true;

@@ -7590,7 +7590,7 @@ static bool dflash2_linear_forward(
                 out, (const uint8_t*)w.data, w.scales, x, T, N, K);
             return cudaGetLastError() == cudaSuccess;
         }
-        /* Small-N FP8/BF16 projections (conv_proj, selector_proj, kv_proj): single 2D-grid launch (L2-hot!) */
+        /* Small-N FP8/BF16 projections (conv_proj, selector_proj, kv_proj) & BF16 T<=32 (fc inside SWITCH graphs) */
         if (N <= 1024u && K <= 4096u) {
             if (w.qmode == DF2_QUANT_FP8) {
                 if ((K & 127u) == 0u) {
@@ -7609,6 +7609,15 @@ static bool dflash2_linear_forward(
                     dflash2_gemv_bf16_kernel<8u><<<grid, 128, 0, stream>>>(
                         out + (uint64_t)t0 * N, (const __nv_bfloat16*)w.data, x + (uint64_t)t0 * K, nt, N, K);
                 }
+            }
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (w.qmode == DF2_QUANT_BF16 && (K & 7u) == 0u) {
+            const uint32_t grid = (N + 3u) >> 2;
+            for (uint32_t t0 = 0u; t0 < T; t0 += 8u) {
+                const uint32_t nt = std::min(8u, T - t0);
+                dflash2_gemv_bf16_kernel<8u><<<grid, 128, 0, stream>>>(
+                    out + (uint64_t)t0 * N, (const __nv_bfloat16*)w.data, x + (uint64_t)t0 * K, nt, N, K);
             }
             return cudaGetLastError() == cudaSuccess;
         }

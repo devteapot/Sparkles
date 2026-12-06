@@ -127,8 +127,7 @@ __device__ __forceinline__ float block_sum(float v, float* smem) {
 
 __device__ __forceinline__ float dev_sigmoid(float x) {
     const float e = expf(-fabsf(x));
-    const float inv = __fdividef(1.0f, 1.0f + e);
-    return x >= 0.0f ? inv : (e * inv);
+    return x >= 0.0f ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
 }
 
 __device__ __forceinline__ float dev_silu(float x) {

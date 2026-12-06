@@ -517,12 +517,14 @@ def run_dflash2_cold_c4_e2e() -> None:
             f"Expected batched c4 DFlash2 steps on cold wave: {h_cold}"
         )
 
-        # Warm repeat: verify 100% exactness (all 4 cold == all 4 warm) AND zero cold-capture stall!
+        # Warm repeat: verify 100% cold-vs-warm exactness (immune to TCP ragged-arrival permutation across the 4 slots) AND zero cold-capture stall!
         warm_res, warm_wall_tps, warm_dec_tps = run_c4_wave([prompt_json] * 4)
+        cold_sorted = sorted(r["content"] for r in cold_res)
+        warm_sorted = sorted(r["content"] for r in warm_res)
         for i in range(4):
-            assert cold_res[i]["content"] == warm_res[i]["content"], (
-                f"Cold vs warm c4 DFlash2 mismatch on req {i}: "
-                f"cold={cold_res[i]['content'][:80]!r} vs warm={warm_res[i]['content'][:80]!r}"
+            assert cold_sorted[i] == warm_sorted[i], (
+                f"Cold vs warm c4 DFlash2 mismatch on sorted slot {i}: "
+                f"cold={cold_sorted[i][:80]!r} vs warm={warm_sorted[i][:80]!r}"
             )
         dec_ratio = cold_dec_tps / max(warm_dec_tps, 1e-6)
         assert dec_ratio >= 0.85, (

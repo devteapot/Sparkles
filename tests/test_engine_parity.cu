@@ -3146,7 +3146,7 @@ static bool test_paged_kv_nvfp4_parity() {
         const float diff_11b_seq = max_abs_diff(unpaged_b_lg, paged_b_lg);
         const bool  tok_11b_seq = (unpaged_b_toks == paged_b_toks);
 
-        /* Now reset & run ragged paged prefill + dynamic slot decode */
+        /* Now reset & run ragged paged prefill + dynamic slot decode vs unpaged ragged reference */
         for (uint32_t s = 0; s < B; ++s) qwen4_engine_reset_session(eng, s);
         Qwen4RaggedChunkItem items[4];
         for (uint32_t s = 0; s < B; ++s) {
@@ -3167,7 +3167,24 @@ static bool test_paged_kv_nvfp4_parity() {
             for (uint32_t s = 0; s < B; ++s) rag_toks[s].push_back(rag_nxt[s]);
             rag_cur = rag_nxt;
         }
-        const bool tok_11b_rag = (unpaged_b_toks == rag_toks);
+        Qwen4RuntimeOptions o_ur = o;
+        o_ur.paged_kv = false;
+        o_ur.kv_pool_pages = 0;
+        std::vector<void*> ur_ptrs;
+        Qwen4Engine* eng_ur = upload_ref_model(rm, o_ur, ur_ptrs);
+        assert(eng_ur != nullptr);
+        std::vector<int32_t> ur_cur(B), ur_nxt(B);
+        assert(qwen4_engine_prefill_ragged_chunks(eng_ur, B, items, ur_cur.data()));
+        std::vector<std::vector<int32_t>> ur_toks(B);
+        for (uint32_t s = 0; s < B; ++s) ur_toks[s].push_back(ur_cur[s]);
+        for (uint32_t st = 1; st < 6u; ++st) {
+            assert(qwen4_engine_decode_slots(eng_ur, B, slot_ids, ur_cur.data(), greedy_sp, ur_nxt.data()));
+            for (uint32_t s = 0; s < B; ++s) ur_toks[s].push_back(ur_nxt[s]);
+            ur_cur = ur_nxt;
+        }
+        qwen4_engine_free(eng_ur);
+        for (void* p : ur_ptrs) cudaFree(p);
+        const bool tok_11b_rag = (ur_toks == rag_toks);
         printf("  11B Paged NVFP4 B=%u batch_decode: cos=%.6f max_diff=%.2e exact=%s; ragged+decode_slots exact=%s\n",
                B, cos_11b_seq, diff_11b_seq, tok_11b_seq ? "YES" : "NO", tok_11b_rag ? "YES" : "NO");
         qwen4_engine_free(eng);

@@ -683,7 +683,7 @@ __global__ void nvfp4_gptq_block16_kernel(
 
         const float g = d_g[e];
         uint8_t best_sc = 0u;
-        uint8_t out_nibs[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+        uint64_t packed64 = 0ull;
         float* e_out = d_E_blk + (uint64_t)row_flat * 16;
 
         if (blk_amax == 0.0f) {
@@ -763,7 +763,7 @@ __global__ void nvfp4_gptq_block16_kernel(
                 float ad = fabsf((float)diff);
                 if (ad > my_max_err) my_max_err = ad;
 
-                out_nibs[s_olane[i]] = nib;
+                packed64 |= (uint64_t)(nib & 0x0Fu) << ((unsigned)s_olane[i] * 4u);
                 #pragma unroll
                 for (int k = i + 1; k < 16; ++k) {
                     w[k] = fmaf(-err, s_U[i][k], w[k]);
@@ -771,15 +771,8 @@ __global__ void nvfp4_gptq_block16_kernel(
             }
         }
 
-        uint8_t packed_bytes[8];
-        #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            packed_bytes[p] = (uint8_t)((out_nibs[2 * p] & 0x0Fu) | ((out_nibs[2 * p + 1] & 0x0Fu) << 4));
-        }
         uint64_t q_slice = (uint64_t)Np * (uint64_t)(Kp >> 1);
         uint8_t* dst_q = d_Q + (uint64_t)e * q_slice + (uint64_t)r * (uint64_t)(Kp >> 1) + (uint64_t)orig_b * 8;
-        uint64_t packed64;
-        memcpy(&packed64, packed_bytes, 8);
         *reinterpret_cast<uint64_t*>(dst_q) = packed64;
 
         const int J = Kp >> 4;
