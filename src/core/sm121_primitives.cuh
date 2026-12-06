@@ -528,6 +528,22 @@ __device__ __forceinline__ uint4 e2m1x16_scaled_to_e4m3x16_sm121(uint2 q16, uint
     return make_uint4(cvt4(q16.x), cvt4(q16.x >> 16), cvt4(q16.y), cvt4(q16.y >> 16));
 }
 
+/* Native Blackwell SM121 16x E2M1 * UE4M3 -> 16x E5M2 exact-range unpack (ZERO 0.125f downscale!):
+ * |e2m1| in {0, 0.5..6}, bscale in [2^-9, 448] -> |e2m1 * bscale| in [2^-10, 2688], which lies 100%
+ * inside E5M2's normal range [2^-14, 57344] with ZERO underflow, ZERO saturation, and 1 fewer HMUL2! */
+__device__ __forceinline__ uint4 e2m1x16_scaled_to_e5m2x16_sm121(uint2 q16, uint8_t bscale_u8) {
+    const uint16_t pair = (uint16_t)bscale_u8 | ((uint16_t)bscale_u8 << 8);
+    const __half2 sc = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)pair, __NV_E4M3));
+    auto cvt4 = [&](uint32_t w) -> uint32_t {
+        const __half2 h0 = __hmul2(__half2(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(w & 0xFFu), __NV_E2M1)), sc);
+        const __half2 h1 = __hmul2(__half2(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)((w >> 8) & 0xFFu), __NV_E2M1)), sc);
+        const uint16_t e0 = (uint16_t)__nv_cvt_halfraw2_to_fp8x2(static_cast<__half2_raw>(h0), __NV_SATFINITE, __NV_E5M2);
+        const uint16_t e1 = (uint16_t)__nv_cvt_halfraw2_to_fp8x2(static_cast<__half2_raw>(h1), __NV_SATFINITE, __NV_E5M2);
+        return (uint32_t)e0 | ((uint32_t)e1 << 16);
+    };
+    return make_uint4(cvt4(q16.x), cvt4(q16.x >> 16), cvt4(q16.y), cvt4(q16.y >> 16));
+}
+
 __device__ __forceinline__ void mma_m16n8k16_f16_f32(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -544,6 +560,23 @@ __device__ __forceinline__ uint2 pack_bf16x4(const float4& v) {
     const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(v.x, v.y));
     const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(v.z, v.w));
     return make_uint2(*(const uint32_t*)&b0, *(const uint32_t*)&b1);
+}
+
+__device__ __forceinline__ float fast_rcp_f32(float x) {
+    float r;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    r = fmaf(fmaf(-x, r, 1.0f), r, r); /* 1-step NR -> full 24-bit IEEE FP32 accuracy, 0 CALL.REL! */
+    return r;
+}
+
+__device__ __forceinline__ float fast_sigmoid_f32(float x) {
+    const float e = expf(-fabsf(x));   /* Always in [0, 1]: exact IEEE exp, 0 overflow, 0 CALL.REL! */
+    const float r = fast_rcp_f32(1.0f + e);
+    return (x >= 0.0f) ? r : (e * r);
+}
+
+__device__ __forceinline__ float fast_silu_f32(float x) {
+    return x * fast_sigmoid_f32(x);
 }
 
 __device__ __forceinline__ uint32_t pack_f16x2_clamped(float a, float b) {

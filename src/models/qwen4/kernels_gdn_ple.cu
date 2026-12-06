@@ -775,7 +775,7 @@ static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_k
  * - Writes L2-resident out_f16_strip[0..st_T-1] (4.19 MiB at st_T=256) at offset 0 -> 0 DRAM writeback!
  * - Read-only on `history` (updated once after all strips by gdn_conv_update_hist_k4_scaled_any_kernel). */
 template <bool IN_IS_BF16>
-static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_strip_kernel(
+static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_strip_kernel(
     __half* __restrict__ out_f16_strip,
     const void* __restrict__ in_raw_seq,
     const float* __restrict__ w_scales,
@@ -784,14 +784,13 @@ static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_s
     const float* __restrict__ w,
     uint32_t t_strip, uint32_t st_T, uint32_t Hk, uint32_t Hv)
 {
-    const uint32_t warp = threadIdx.x >> 5;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t head = blockIdx.x * 4u + warp;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t head = blockIdx.x;
     const uint32_t n_heads = 2u * Hk + Hv;
-    const uint32_t lt0 = blockIdx.y * 32u;
+    const uint32_t lt0 = blockIdx.y * 16u;
     if (head >= n_heads || lt0 >= st_T) return;
 
-    const uint32_t lt1 = min(st_T, lt0 + 32u);
+    const uint32_t lt1 = min(st_T, lt0 + 16u);
     const uint32_t t0  = t_strip + lt0;
     const uint32_t C   = n_heads * 128u;
     const uint32_t c0  = head * 128u + lane * 4u;
@@ -803,15 +802,19 @@ static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_s
     const float4 ws  = *(const float4*)(w_scales + c0);
     const uint64_t ef_pol = l2_evict_first_policy();
 
+    auto fast_silu_f16 = [](float x) __attribute__((always_inline)) -> float {
+        return fast_silu_f32(x);
+    };
+
     auto load_in4 = [&](uint32_t ti) -> float4 {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
-        const float xs = x_scales_seq[ti];
+        const float xs = __ldg(x_scales_seq + ti);
         float4 r;
         if constexpr (IN_IS_BF16) {
-            const uint2 b = ld_evict_first_u2(((const uint2*)in_raw_seq) + p4, ef_pol);
+            const uint2 b = __ldg(((const uint2*)in_raw_seq) + p4);
             r = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
         } else {
-            const uint4 u = ld_evict_first_u4(((const uint4*)in_raw_seq) + p4, ef_pol);
+            const uint4 u = __ldg(((const uint4*)in_raw_seq) + p4);
             r = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
         }
         return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
@@ -825,14 +828,17 @@ static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_s
     const bool is_k = (head >= Hk && head < 2u * Hk);
     constexpr float inv_sqrt_128 = 0.08838834764831844f;
 
-    /* Software-pipeline next-token raw load behind 4x dev_silu + warp_sum + store! */
-    auto load_raw = [&](uint32_t ti, uint2& b_out, uint4& u_out, float& xs_out) {
+    /* Software-pipeline next-token raw load behind 4x fast_silu_f16 + warp_sum + store!
+     * Keep last 3 tokens L2-cached for adjacent chunk's h0..h2, evict earlier tokens from L2! */
+    auto load_raw = [&](uint32_t ti, bool keep_l2, uint2& b_out, uint4& u_out, float& xs_out) {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
         xs_out = __ldg(x_scales_seq + ti);
         if constexpr (IN_IS_BF16) {
-            b_out = ld_evict_first_u2(((const uint2*)in_raw_seq) + p4, ef_pol);
+            b_out = keep_l2 ? __ldg(((const uint2*)in_raw_seq) + p4)
+                            : ld_evict_first_u2(((const uint2*)in_raw_seq) + p4, ef_pol);
         } else {
-            u_out = ld_evict_first_u4(((const uint4*)in_raw_seq) + p4, ef_pol);
+            u_out = keep_l2 ? __ldg(((const uint4*)in_raw_seq) + p4)
+                            : ld_evict_first_u4(((const uint4*)in_raw_seq) + p4, ef_pol);
         }
     };
     auto decode_raw = [&](const uint2& b, const uint4& u, float xs) -> float4 {
@@ -848,15 +854,15 @@ static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_s
     uint2 b_cur = make_uint2(0u, 0u);
     uint4 u_cur = make_uint4(0u, 0u, 0u, 0u);
     float xs_cur = 0.0f;
-    if (lt0 < lt1) load_raw(t_strip + lt0, b_cur, u_cur, xs_cur);
+    if (lt0 < lt1) load_raw(t_strip + lt0, (lt0 + 3u >= lt1), b_cur, u_cur, xs_cur);
 
     for (uint32_t lt = lt0; lt < lt1; ++lt) {
         const float4 cur = decode_raw(b_cur, u_cur, xs_cur);
-        if (lt + 1u < lt1) load_raw(t_strip + lt + 1u, b_cur, u_cur, xs_cur);
-        float y0 = dev_silu(fmaf(tw0.w, cur.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
-        float y1 = dev_silu(fmaf(tw1.w, cur.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
-        float y2 = dev_silu(fmaf(tw2.w, cur.z, fmaf(tw2.z, h2.z, fmaf(tw2.y, h1.z, tw2.x * h0.z))));
-        float y3 = dev_silu(fmaf(tw3.w, cur.w, fmaf(tw3.z, h2.w, fmaf(tw3.y, h1.w, tw3.x * h0.w))));
+        if (lt + 1u < lt1) load_raw(t_strip + lt + 1u, (lt + 4u >= lt1), b_cur, u_cur, xs_cur);
+        float y0 = fast_silu_f16(fmaf(tw0.w, cur.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
+        float y1 = fast_silu_f16(fmaf(tw1.w, cur.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
+        float y2 = fast_silu_f16(fmaf(tw2.w, cur.z, fmaf(tw2.z, h2.z, fmaf(tw2.y, h1.z, tw2.x * h0.z))));
+        float y3 = fast_silu_f16(fmaf(tw3.w, cur.w, fmaf(tw3.z, h2.w, fmaf(tw3.y, h1.w, tw3.x * h0.w))));
         h0 = h1; h1 = h2; h2 = cur;
 
         if (is_q || is_k) {
@@ -2145,6 +2151,8 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_prep_wu_f16_kernel(
     __shared__ float  s_G[32];
     __shared__ float  s_beta[32];
     __shared__ float  s_beta_expG[32];
+    __shared__ float  s_expG[32];
+    __shared__ float  s_invExpG[32];
     __shared__ union {
         float  s_A[32][33];                  /* 4.2 KiB (steps 2-3) */
         alignas(16) __half s_out[32][136];   /* 8.7 KiB (coalesced uint4 W_out/U0_out staging!) */
@@ -2165,35 +2173,59 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_prep_wu_f16_kernel(
         if (tid < valid) {
             const uint64_t p = (uint64_t)(t0 + tid) * Hv + h;
             cg = fmaxf(neg_exp_A[h] * dev_softplus(a_raw[p] + dt_bias[h]), -69.07755279f);
-            bt = dev_sigmoid(b_raw[p]);
+            bt = fast_sigmoid_f32(b_raw[p]);
         }
         #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
             const float prev = __shfl_up_sync(0xffffffffu, cg, off);
             if (lane >= (uint32_t)off) cg += prev;
         }
+        const float eg = expf(cg);
         s_G[tid]         = cg;
         s_beta[tid]      = bt;
-        s_beta_expG[tid] = bt * expf(cg);
+        s_expG[tid]      = eg;
+        s_invExpG[tid]   = (cg > -80.0f) ? fast_rcp_f32(eg) : 0.0f;
+        s_beta_expG[tid] = bt * eg;
         d_G[((uint64_t)c * Hv + h) * 32ull + tid] = cg;
     }
     __syncthreads();
 
-    /* 2. Build strictly-lower A[i][j] and output decayed QK_dec[i][j] */
+    /* 2. Build strictly-lower A[i][j] and output decayed QK_dec[i][j] (vectorized float4/uint2 + 16x fewer expf!) */
     const float* kk_in = d_gram + ((uint64_t)(c * Hk + kh) * 2ull + 0ull) * 1024ull;
     const float* qk_in = d_gram + ((uint64_t)(c * Hk + kh) * 2ull + 1ull) * 1024ull;
     __half* qk_dec_out = d_QK_dec + ((uint64_t)c * Hv + h) * 1024ull;
+    const bool fast_ed = (valid > 0u && s_G[valid - 1u] > -80.0f);
 
-    for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
-        const uint32_t i = idx >> 5;
-        const uint32_t j = idx & 31u;
-        if (i < valid && j <= i) {
-            const float ed = expf(s_G[i] - s_G[j]);
-            u_ao.s_A[i][j] = (j < i) ? (s_beta[i] * ed * kk_in[idx]) : 0.0f;
-            qk_dec_out[idx] = __float2half_rn(fminf(fmaxf(qk_in[idx] * ed, -65500.0f), 65500.0f));
+    #pragma unroll
+    for (uint32_t idx4 = tid; idx4 < 256u; idx4 += 128u) {
+        const uint32_t i  = idx4 >> 3;
+        const uint32_t j0 = (idx4 & 7u) * 4u;
+        if (i < valid && j0 <= i) {
+            const float4 kkv = ((const float4*)kk_in)[idx4];
+            const float4 qkv = ((const float4*)qk_in)[idx4];
+            const float bi = s_beta[i];
+            const float gi = s_G[i];
+            const float egi = s_expG[i];
+            auto calc_ed = [&](uint32_t j) -> float {
+                return fast_ed ? (egi * s_invExpG[j]) : expf(gi - s_G[j]);
+            };
+            const float ed0 = calc_ed(j0 + 0u);
+            const float ed1 = (j0 + 1u <= i) ? calc_ed(j0 + 1u) : 0.0f;
+            const float ed2 = (j0 + 2u <= i) ? calc_ed(j0 + 2u) : 0.0f;
+            const float ed3 = (j0 + 3u <= i) ? calc_ed(j0 + 3u) : 0.0f;
+            u_ao.s_A[i][j0 + 0u] = (j0 + 0u < i) ? (bi * ed0 * kkv.x) : 0.0f;
+            u_ao.s_A[i][j0 + 1u] = (j0 + 1u < i) ? (bi * ed1 * kkv.y) : 0.0f;
+            u_ao.s_A[i][j0 + 2u] = (j0 + 2u < i) ? (bi * ed2 * kkv.z) : 0.0f;
+            u_ao.s_A[i][j0 + 3u] = (j0 + 3u < i) ? (bi * ed3 * kkv.w) : 0.0f;
+            const uint32_t p01 = pack_f16x2_clamped(qkv.x * ed0, (j0 + 1u <= i) ? (qkv.y * ed1) : 0.0f);
+            const uint32_t p23 = pack_f16x2_clamped((j0 + 2u <= i) ? (qkv.z * ed2) : 0.0f, (j0 + 3u <= i) ? (qkv.w * ed3) : 0.0f);
+            ((uint2*)qk_dec_out)[idx4] = make_uint2(p01, p23);
         } else {
-            u_ao.s_A[i][j] = 0.0f;
-            qk_dec_out[idx] = __float2half_rn(0.0f);
+            u_ao.s_A[i][j0 + 0u] = 0.0f;
+            u_ao.s_A[i][j0 + 1u] = 0.0f;
+            u_ao.s_A[i][j0 + 2u] = 0.0f;
+            u_ao.s_A[i][j0 + 3u] = 0.0f;
+            ((uint2*)qk_dec_out)[idx4] = make_uint2(0u, 0u);
         }
     }
     __syncthreads();
@@ -3363,7 +3395,7 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_nvfp4_pref
     const uint32_t lane4 = lane & 3u;
     const uint32_t sub_j = lane >> 2;
     const float zxs      = (z_wscales && z_xscales) ? z_xscales[t] : 1.0f;
-    const float inv_6g   = 1.0f / (6.0f * g_x);
+    const float inv_6g   = fast_rcp_f32(6.0f * g_x);
     const float4 nw      = ((const float4*)norm_w)[lane];
 
     #pragma unroll
@@ -3450,7 +3482,7 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_nvfp4_pref
     const uint32_t lane4 = lane & 3u;
     const uint32_t sub_j = lane >> 2;
     const float zxs      = (z_wscales && z_xscales) ? z_xscales[gt] : 1.0f;
-    const float inv_6g   = 1.0f / (6.0f * g_x);
+    const float inv_6g   = fast_rcp_f32(6.0f * g_x);
     const float4 nw      = ((const float4*)norm_w)[lane];
     const uint64_t ef_pol = l2_evict_first_policy();
     uint2* qrow = (uint2*)(dst_q + (uint64_t)gt * 2048ull);
@@ -3479,10 +3511,10 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_nvfp4_pref
             zv = make_float4(zv.x * ws.x * zxs, zv.y * ws.y * zxs, zv.z * ws.z * zxs, zv.w * ws.w * zxs);
         }
         const float4 v = make_float4(
-            ov.x * r * nw.x * dev_sigmoid(zv.x),
-            ov.y * r * nw.y * dev_sigmoid(zv.y),
-            ov.z * r * nw.z * dev_sigmoid(zv.z),
-            ov.w * r * nw.w * dev_sigmoid(zv.w));
+            ov.x * r * nw.x * fast_sigmoid_f32(zv.x),
+            ov.y * r * nw.y * fast_sigmoid_f32(zv.y),
+            ov.z * r * nw.z * fast_sigmoid_f32(zv.z),
+            ov.w * r * nw.w * fast_sigmoid_f32(zv.w));
 
         float bmax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
         bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
@@ -3493,7 +3525,7 @@ static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_nvfp4_pref
         if (bmax > 0.0f) {
             sc = dev_float_to_ue4m3_rn(bmax * inv_6g);
             if (sc == 0u) sc = 1u;
-            const float inv_gs = 1.0f / (g_x * e4m3_to_f32(sc));
+            const float inv_gs = fast_rcp_f32(g_x * e4m3_to_f32(sc));
             const uint32_t b0 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(v.x * inv_gs, v.y * inv_gs), __NV_E2M1, cudaRoundNearest);
             const uint32_t b1 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(v.z * inv_gs, v.w * inv_gs), __NV_E2M1, cudaRoundNearest);
             q16 = b0 | (b1 << 8);
@@ -3885,12 +3917,12 @@ void launch_gdn_conv_silu_prep_f16_scaled_strip(
 {
     if (st_T == 0u) return;
     const uint32_t n_heads = 2u * Hk + Hv;
-    const dim3 grid((n_heads + 3u) / 4u, (st_T + 31u) / 32u);
+    const dim3 grid(n_heads, (st_T + 15u) / 16u);
     if (raw_is_bf16) {
-        gdn_conv_silu_prep_f16_scaled_strip_kernel<true><<<grid, 128, 0, stream>>>(
+        gdn_conv_silu_prep_f16_scaled_strip_kernel<true><<<grid, 32, 0, stream>>>(
             dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
     } else {
-        gdn_conv_silu_prep_f16_scaled_strip_kernel<false><<<grid, 128, 0, stream>>>(
+        gdn_conv_silu_prep_f16_scaled_strip_kernel<false><<<grid, 32, 0, stream>>>(
             dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
     }
 }
