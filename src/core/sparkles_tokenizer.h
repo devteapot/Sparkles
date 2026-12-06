@@ -140,6 +140,10 @@ public:
 
     virtual uint32_t vocab_size() const = 0;
     virtual int32_t  eos_id() const = 0;
+    virtual int32_t  think_open_id() const { return -1; }
+    virtual int32_t  think_close_id() const { return -1; }
+    virtual int32_t  tool_call_open_id() const { return -1; }
+    virtual int32_t  tool_call_close_id() const { return -1; }
 
     /* Human-readable startup log summary, e.g. "vocab=248320, eos=248046, ..." */
     virtual std::string summary_info() const = 0;

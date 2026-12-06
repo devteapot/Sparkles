@@ -103,6 +103,11 @@ static void print_usage(const char* prog) {
         "  --no-dflash2-mtp-fallback Disable automatic MTP-1 fallback with --dflash2-adaptive\n"
         "  --suffix-spec            Enable zero-VRAM SuffixIndex n-gram drafter (standalone or hybrid)\n"
         "  --suffix-min-match <N>   Minimum suffix match length (0=auto: 4 standalone, 6 hybrid)\n"
+        "  --steering-vec <path>    Preload compact BF16 .svec activation steering vector (repeatable, up to 8)\n"
+        "  --steering-proj <float>  Default directional projection scale (default: 0.0)\n"
+        "  --steering-add <float>   Default additive steering scale (default: 0.0)\n"
+        "  --steering-decode-only   Apply steering during decode/verify only (default: ON)\n"
+        "  --no-steering-decode-only Also apply steering during prompt prefill\n"
         "  --no-graph               Disable CUDA Graph capture (run eager)\n"
         "  --max-ctx <N>            Maximum context length (default: 4096)\n"
         "  --prefill-chunk <N>      Prefill chunk size (default: 1024)\n"
@@ -237,6 +242,20 @@ int main(int argc, char** argv) {
             opts.suffix_spec = true;
         } else if (strcmp(a, "--suffix-min-match") == 0) {
             opts.suffix_min_match = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--steering-vec") == 0) {
+            if (opts.steering_vec_paths.size() >= 8u) {
+                fprintf(stderr, "At most 8 --steering-vec files may be preloaded\n");
+                return 1;
+            }
+            opts.steering_vec_paths.emplace_back(need(a));
+        } else if (strcmp(a, "--steering-proj") == 0) {
+            opts.steering_default_proj = strtof(need(a), nullptr);
+        } else if (strcmp(a, "--steering-add") == 0) {
+            opts.steering_default_add = strtof(need(a), nullptr);
+        } else if (strcmp(a, "--steering-decode-only") == 0) {
+            opts.steering_decode_only = true;
+        } else if (strcmp(a, "--no-steering-decode-only") == 0) {
+            opts.steering_decode_only = false;
         } else if (strcmp(a, "--no-graph") == 0) {
             opts.use_cuda_graph = false;
         } else if (strcmp(a, "--max-ctx") == 0) {

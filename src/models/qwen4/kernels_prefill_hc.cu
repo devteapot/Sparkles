@@ -710,6 +710,455 @@ static __global__ void hc_combine_and_norm_kernel(
     }
 }
 
+static __device__ __forceinline__ bool steer_resolve_active(
+    const SteerLaunchCtx& sc, uint32_t t, uint32_t E,
+    const __nv_bfloat16*& d_base_out, uint32_t& rank_out,
+    float& proj_out, float& add_out)
+{
+    if (!sc.bank || !sc.slot_cfg) return false;
+    uint32_t slot = sc.fixed_slot;
+    if (sc.slot_ids != nullptr) {
+        const uint32_t idx = (sc.slot_mod > 0u) ? (t % sc.slot_mod) : t;
+        slot = sc.slot_ids[idx];
+    } else if (sc.slot_mod > 0u) {
+        slot = t % sc.slot_mod;
+    }
+    const SlotSteerCfg cfg = sc.slot_cfg[slot];
+    if ((cfg.flags & 1u) == 0u || cfg.vector_id < 0) return false;
+    const uint32_t vid = (uint32_t)cfg.vector_id;
+    if (vid >= sc.bank->num_vecs) return false;
+    if (cfg.proj_scale == 0.0f && cfg.add_scale == 0.0f) return false;
+
+    const DeviceSteerVecDesc& vd = sc.bank->vecs[vid];
+    if (vd.rank == 0u || vd.rank > STEER_MAX_RANK || vd.hidden_size != E) return false;
+    const uint64_t lmask = sc.is_attn ? vd.attn_layer_mask : vd.ffn_layer_mask;
+    const uint64_t lbit  = 1ull << sc.layer;
+    if ((lmask & lbit) == 0ull) return false;
+    const __nv_bfloat16* payload = sc.is_attn ? vd.attn_data : vd.ffn_data;
+    if (!payload) return false;
+
+    const uint32_t lidx = (uint32_t)__popcll(lmask & (lbit - 1ull));
+    d_base_out = payload + (uint64_t)lidx * vd.rank * vd.hidden_size;
+    rank_out   = vd.rank;
+    proj_out   = cfg.proj_scale;
+    add_out    = cfg.add_scale;
+    return true;
+}
+
+static __device__ __forceinline__ void steer_fma_bf16x8(
+    float4& y0, float4& y1, uint4 d_u4, float coeff)
+{
+    y0.x = fmaf(coeff, bf16x2_lo_f32(d_u4.x), y0.x);
+    y0.y = fmaf(coeff, bf16x2_hi_f32(d_u4.x), y0.y);
+    y0.z = fmaf(coeff, bf16x2_lo_f32(d_u4.y), y0.z);
+    y0.w = fmaf(coeff, bf16x2_hi_f32(d_u4.y), y0.w);
+    y1.x = fmaf(coeff, bf16x2_lo_f32(d_u4.z), y1.x);
+    y1.y = fmaf(coeff, bf16x2_hi_f32(d_u4.z), y1.y);
+    y1.z = fmaf(coeff, bf16x2_lo_f32(d_u4.w), y1.z);
+    y1.w = fmaf(coeff, bf16x2_hi_f32(d_u4.w), y1.w);
+}
+
+static __device__ __forceinline__ void steer_apply_2048_inreg(
+    float4& y0, float4& y1,
+    const __nv_bfloat16* d_base, uint32_t rank,
+    float proj_scale, float add_scale,
+    uint32_t tid, float s_dot[4][8])
+{
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col8 = tid * 8u;
+
+    if (rank == 1u) {
+        const uint4 d_u4 = __ldg((const uint4*)(d_base + col8));
+        const float p = warp_sum(bf16_oct_dot(d_u4, y0, y1));
+        if (lane == 0u) s_dot[0][warp] = p;
+        __syncthreads();
+        const float dot = s_dot[0][0] + s_dot[0][1] + s_dot[0][2] + s_dot[0][3]
+                        + s_dot[0][4] + s_dot[0][5] + s_dot[0][6] + s_dot[0][7];
+        const float coeff = add_scale - proj_scale * dot;
+        steer_fma_bf16x8(y0, y1, d_u4, coeff);
+    } else {
+        #pragma unroll 1
+        for (uint32_t r = 0u; r < rank; ++r) {
+            const uint4 d_u4 = __ldg((const uint4*)(d_base + (uint64_t)r * 2048ull + col8));
+            const float p = warp_sum(bf16_oct_dot(d_u4, y0, y1));
+            if (lane == 0u) s_dot[r][warp] = p;
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (uint32_t r = 0u; r < rank; ++r) {
+            const float dot = s_dot[r][0] + s_dot[r][1] + s_dot[r][2] + s_dot[r][3]
+                            + s_dot[r][4] + s_dot[r][5] + s_dot[r][6] + s_dot[r][7];
+            const float coeff = add_scale - proj_scale * dot;
+            const uint4 d_u4 = __ldg((const uint4*)(d_base + (uint64_t)r * 2048ull + col8));
+            steer_fma_bf16x8(y0, y1, d_u4, coeff);
+        }
+    }
+}
+
+/* Fused Post-FFN Activation Steering + Grouped HC RMSNorm (zero extra launches on L1..L38).
+ * Inactive slots execute the exact bit-identical reduction path as hc_norm_kernel! */
+static __global__ void __launch_bounds__(256) hc_norm_steer_kernel(
+    float* __restrict__ xn,
+    float* __restrict__ R,
+    const float* __restrict__ gamma,
+    uint32_t E, uint32_t hc, float eps,
+    SteerLaunchCtx sc)
+{
+    const uint32_t s   = blockIdx.x;
+    const uint32_t t   = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t base = ((uint64_t)t * hc + s) * E;
+    __shared__ float red[32];
+    __shared__ float s_dot[4][8];
+    __shared__ float s_coeff[STEER_MAX_RANK];
+
+    const __nv_bfloat16* d_base = nullptr;
+    uint32_t rank = 0u;
+    float proj_scale = 0.0f, add_scale = 0.0f;
+    const bool active = steer_resolve_active(sc, t, E, d_base, rank, proj_scale, add_scale);
+
+    if (E == 2048u && blockDim.x == 256u) {
+        float4* R4 = (float4*)(R + base);
+        const float4* g4 = (const float4*)(gamma + (uint64_t)s * E);
+        float4* x4 = (float4*)(xn + base);
+        if (!active) {
+            const float4 v0 = R4[tid];
+            const float4 v1 = R4[tid + 256u];
+            float ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)));
+            ss = fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, fmaf(v1.w, v1.w, ss))));
+            const float inv = rsqrtf(block_sum(ss, red) * (1.0f / 2048.0f) + eps);
+            const float4 g0 = g4[tid];
+            const float4 g1 = g4[tid + 256u];
+            pdl_launch_dependents();
+            x4[tid]        = make_float4(v0.x * inv * g0.x, v0.y * inv * g0.y, v0.z * inv * g0.z, v0.w * inv * g0.w);
+            x4[tid + 256u] = make_float4(v1.x * inv * g1.x, v1.y * inv * g1.y, v1.z * inv * g1.z, v1.w * inv * g1.w);
+        } else {
+            const uint32_t i0 = tid * 2u;
+            const uint32_t i1 = i0 + 1u;
+            float4 v0 = R4[i0];
+            float4 v1 = R4[i1];
+            steer_apply_2048_inreg(v0, v1, d_base, rank, proj_scale, add_scale, tid, s_dot);
+            R4[i0] = v0;
+            R4[i1] = v1;
+            float ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)));
+            ss = fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, fmaf(v1.w, v1.w, ss))));
+            const float inv = rsqrtf(block_sum(ss, red) * (1.0f / 2048.0f) + eps);
+            const float4 g0 = g4[i0];
+            const float4 g1 = g4[i1];
+            pdl_launch_dependents();
+            x4[i0] = make_float4(v0.x * inv * g0.x, v0.y * inv * g0.y, v0.z * inv * g0.z, v0.w * inv * g0.w);
+            x4[i1] = make_float4(v1.x * inv * g1.x, v1.y * inv * g1.y, v1.z * inv * g1.z, v1.w * inv * g1.w);
+        }
+    } else if ((E & 7u) == 0u) {
+        const uint32_t E4 = E >> 2;
+        const uint32_t E8 = E >> 3;
+        float4* R4 = (float4*)(R + base);
+        const float4* g4 = (const float4*)(gamma + (uint64_t)s * E);
+        float4* x4 = (float4*)(xn + base);
+        if (active) {
+            const uint32_t warp = tid >> 5;
+            const uint32_t lane = tid & 31u;
+            #pragma unroll 1
+            for (uint32_t r = 0u; r < rank; ++r) {
+                float p = 0.0f;
+                const __nv_bfloat16* drow = d_base + (uint64_t)r * E;
+                for (uint32_t c8 = tid; c8 < E8; c8 += blockDim.x) {
+                    const uint4 d_u4 = __ldg((const uint4*)(drow + (uint64_t)c8 * 8u));
+                    p += bf16_oct_dot(d_u4, R4[c8 * 2u], R4[c8 * 2u + 1u]);
+                }
+                p = warp_sum(p);
+                if (lane == 0u) s_dot[r][warp] = p;
+            }
+            __syncthreads();
+            const uint32_t nwarps = blockDim.x >> 5;
+            if (tid < rank) {
+                float dot = 0.0f;
+                for (uint32_t w = 0u; w < nwarps; ++w) dot += s_dot[tid][w];
+                s_coeff[tid] = add_scale - proj_scale * dot;
+            }
+            __syncthreads();
+            for (uint32_t c8 = tid; c8 < E8; c8 += blockDim.x) {
+                float4 y0 = R4[c8 * 2u];
+                float4 y1 = R4[c8 * 2u + 1u];
+                #pragma unroll 1
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    const uint4 d_u4 = __ldg((const uint4*)(d_base + (uint64_t)r * E + (uint64_t)c8 * 8u));
+                    steer_fma_bf16x8(y0, y1, d_u4, s_coeff[r]);
+                }
+                R4[c8 * 2u]      = y0;
+                R4[c8 * 2u + 1u] = y1;
+            }
+            __syncthreads();
+        }
+        float ss = 0.0f;
+        for (uint32_t i = tid; i < E4; i += blockDim.x) {
+            const float4 v = R4[i];
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+        }
+        const float inv = rsqrtf(block_sum(ss, red) / (float)E + eps);
+        for (uint32_t i = tid; i < E4; i += blockDim.x) {
+            const float4 v = R4[i];
+            const float4 g = g4[i];
+            x4[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w);
+        }
+    }
+}
+
+/* Fused Post-Attn Activation Steering + HC Residual Combine + Grouped RMSNorm.
+ * Inactive slots execute the exact bit-identical path as hc_combine_and_norm_kernel! */
+static __global__ void __launch_bounds__(256) hc_combine_and_norm_steer_kernel(
+    float* __restrict__ R,
+    float* __restrict__ xn,
+    const float* __restrict__ blk,
+    const float* __restrict__ inj_logits,
+    const float* __restrict__ gamma,
+    uint32_t E, uint32_t hc, float eps,
+    SteerLaunchCtx sc)
+{
+    const uint32_t s   = blockIdx.x;
+    const uint32_t t   = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t base = ((uint64_t)t * hc + s) * E;
+    const float w_inj = 2.0f * dev_sigmoid(inj_logits[(uint64_t)t * hc + s] / (float)hc);
+    __shared__ float red[32];
+    __shared__ float s_dot[4][8];
+    __shared__ float s_coeff[STEER_MAX_RANK];
+
+    const __nv_bfloat16* d_base = nullptr;
+    uint32_t rank = 0u;
+    float proj_scale = 0.0f, add_scale = 0.0f;
+    const bool active = steer_resolve_active(sc, t, E, d_base, rank, proj_scale, add_scale);
+
+    if (E == 2048u && blockDim.x == 256u) {
+        float4* R4 = (float4*)(R + base);
+        const float4* b4 = (const float4*)(blk + (uint64_t)t * E);
+        const float4* g4 = (const float4*)(gamma + (uint64_t)s * E);
+        float4* x4 = (float4*)(xn + base);
+        if (!active) {
+            const float4 rv0 = R4[tid],        bv0 = b4[tid];
+            const float4 rv1 = R4[tid + 256u], bv1 = b4[tid + 256u];
+            const float4 nv0 = make_float4(fmaf(w_inj, bv0.x, rv0.x), fmaf(w_inj, bv0.y, rv0.y),
+                                           fmaf(w_inj, bv0.z, rv0.z), fmaf(w_inj, bv0.w, rv0.w));
+            const float4 nv1 = make_float4(fmaf(w_inj, bv1.x, rv1.x), fmaf(w_inj, bv1.y, rv1.y),
+                                           fmaf(w_inj, bv1.z, rv1.z), fmaf(w_inj, bv1.w, rv1.w));
+            R4[tid]        = nv0;
+            R4[tid + 256u] = nv1;
+            float ss = fmaf(nv0.x, nv0.x, fmaf(nv0.y, nv0.y, fmaf(nv0.z, nv0.z, nv0.w * nv0.w)));
+            ss = fmaf(nv1.x, nv1.x, fmaf(nv1.y, nv1.y, fmaf(nv1.z, nv1.z, fmaf(nv1.w, nv1.w, ss))));
+            const float inv = rsqrtf(block_sum(ss, red) * (1.0f / 2048.0f) + eps);
+            const float4 g0 = g4[tid];
+            const float4 g1 = g4[tid + 256u];
+            pdl_launch_dependents();
+            x4[tid]        = make_float4(nv0.x * inv * g0.x, nv0.y * inv * g0.y, nv0.z * inv * g0.z, nv0.w * inv * g0.w);
+            x4[tid + 256u] = make_float4(nv1.x * inv * g1.x, nv1.y * inv * g1.y, nv1.z * inv * g1.z, nv1.w * inv * g1.w);
+        } else {
+            const uint32_t i0 = tid * 2u;
+            const uint32_t i1 = i0 + 1u;
+            float4 bv0 = b4[i0];
+            float4 bv1 = b4[i1];
+            steer_apply_2048_inreg(bv0, bv1, d_base, rank, proj_scale, add_scale, tid, s_dot);
+            const float4 rv0 = R4[i0];
+            const float4 rv1 = R4[i1];
+            const float4 nv0 = make_float4(fmaf(w_inj, bv0.x, rv0.x), fmaf(w_inj, bv0.y, rv0.y),
+                                           fmaf(w_inj, bv0.z, rv0.z), fmaf(w_inj, bv0.w, rv0.w));
+            const float4 nv1 = make_float4(fmaf(w_inj, bv1.x, rv1.x), fmaf(w_inj, bv1.y, rv1.y),
+                                           fmaf(w_inj, bv1.z, rv1.z), fmaf(w_inj, bv1.w, rv1.w));
+            R4[i0] = nv0;
+            R4[i1] = nv1;
+            float ss = fmaf(nv0.x, nv0.x, fmaf(nv0.y, nv0.y, fmaf(nv0.z, nv0.z, nv0.w * nv0.w)));
+            ss = fmaf(nv1.x, nv1.x, fmaf(nv1.y, nv1.y, fmaf(nv1.z, nv1.z, fmaf(nv1.w, nv1.w, ss))));
+            const float inv = rsqrtf(block_sum(ss, red) * (1.0f / 2048.0f) + eps);
+            const float4 g0 = g4[i0];
+            const float4 g1 = g4[i1];
+            pdl_launch_dependents();
+            x4[i0] = make_float4(nv0.x * inv * g0.x, nv0.y * inv * g0.y, nv0.z * inv * g0.z, nv0.w * inv * g0.w);
+            x4[i1] = make_float4(nv1.x * inv * g1.x, nv1.y * inv * g1.y, nv1.z * inv * g1.z, nv1.w * inv * g1.w);
+        }
+    } else if ((E & 7u) == 0u) {
+        const uint32_t E4 = E >> 2;
+        const uint32_t E8 = E >> 3;
+        float4* R4 = (float4*)(R + base);
+        const float4* b4 = (const float4*)(blk + (uint64_t)t * E);
+        const float4* g4 = (const float4*)(gamma + (uint64_t)s * E);
+        float4* x4 = (float4*)(xn + base);
+        if (active) {
+            const uint32_t warp = tid >> 5;
+            const uint32_t lane = tid & 31u;
+            #pragma unroll 1
+            for (uint32_t r = 0u; r < rank; ++r) {
+                float p = 0.0f;
+                const __nv_bfloat16* drow = d_base + (uint64_t)r * E;
+                for (uint32_t c8 = tid; c8 < E8; c8 += blockDim.x) {
+                    const uint4 d_u4 = __ldg((const uint4*)(drow + (uint64_t)c8 * 8u));
+                    p += bf16_oct_dot(d_u4, b4[c8 * 2u], b4[c8 * 2u + 1u]);
+                }
+                p = warp_sum(p);
+                if (lane == 0u) s_dot[r][warp] = p;
+            }
+            __syncthreads();
+            const uint32_t nwarps = blockDim.x >> 5;
+            if (tid < rank) {
+                float dot = 0.0f;
+                for (uint32_t w = 0u; w < nwarps; ++w) dot += s_dot[tid][w];
+                s_coeff[tid] = add_scale - proj_scale * dot;
+            }
+            __syncthreads();
+        }
+        float ss = 0.0f;
+        if (!active) {
+            for (uint32_t i = tid; i < E4; i += blockDim.x) {
+                const float4 rv = R4[i];
+                const float4 bv = b4[i];
+                const float4 nv = make_float4(fmaf(w_inj, bv.x, rv.x), fmaf(w_inj, bv.y, rv.y),
+                                              fmaf(w_inj, bv.z, rv.z), fmaf(w_inj, bv.w, rv.w));
+                R4[i] = nv;
+                ss = fmaf(nv.x, nv.x, fmaf(nv.y, nv.y, fmaf(nv.z, nv.z, fmaf(nv.w, nv.w, ss))));
+            }
+        } else {
+            for (uint32_t c8 = tid; c8 < E8; c8 += blockDim.x) {
+                float4 bv0 = b4[c8 * 2u];
+                float4 bv1 = b4[c8 * 2u + 1u];
+                #pragma unroll 1
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    const uint4 d_u4 = __ldg((const uint4*)(d_base + (uint64_t)r * E + (uint64_t)c8 * 8u));
+                    steer_fma_bf16x8(bv0, bv1, d_u4, s_coeff[r]);
+                }
+                const float4 rv0 = R4[c8 * 2u];
+                const float4 rv1 = R4[c8 * 2u + 1u];
+                const float4 nv0 = make_float4(fmaf(w_inj, bv0.x, rv0.x), fmaf(w_inj, bv0.y, rv0.y),
+                                               fmaf(w_inj, bv0.z, rv0.z), fmaf(w_inj, bv0.w, rv0.w));
+                const float4 nv1 = make_float4(fmaf(w_inj, bv1.x, rv1.x), fmaf(w_inj, bv1.y, rv1.y),
+                                               fmaf(w_inj, bv1.z, rv1.z), fmaf(w_inj, bv1.w, rv1.w));
+                R4[c8 * 2u]      = nv0;
+                R4[c8 * 2u + 1u] = nv1;
+                ss = fmaf(nv0.x, nv0.x, fmaf(nv0.y, nv0.y, fmaf(nv0.z, nv0.z, fmaf(nv0.w, nv0.w, ss))));
+                ss = fmaf(nv1.x, nv1.x, fmaf(nv1.y, nv1.y, fmaf(nv1.z, nv1.z, fmaf(nv1.w, nv1.w, ss))));
+            }
+        }
+        const float inv = rsqrtf(block_sum(ss, red) / (float)E + eps);
+        for (uint32_t i = tid; i < E4; i += blockDim.x) {
+            const float4 nv = R4[i];
+            const float4 g  = g4[i];
+            x4[i] = make_float4(nv.x * inv * g.x, nv.y * inv * g.y, nv.z * inv * g.z, nv.w * inv * g.w);
+        }
+    }
+}
+
+/* Standalone in-place Activation Steering on HC residual streams R[T, hc, E] (FP32 or BF16).
+ * Used for boundary layers (L0 before PLE, L39 before taps/final_hc), steered prefill (decode_only=false),
+ * and direct unit parity tests. Inactive slots return immediately with 0 memory writes! */
+template <bool R_BF16>
+static __global__ void __launch_bounds__(256) steer_apply_hc_kernel(
+    void* __restrict__ R_ptr,
+    uint32_t E, uint32_t hc,
+    SteerLaunchCtx sc)
+{
+    const uint32_t s   = blockIdx.x;
+    const uint32_t t   = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+
+    const __nv_bfloat16* d_base = nullptr;
+    uint32_t rank = 0u;
+    float proj_scale = 0.0f, add_scale = 0.0f;
+    if (!steer_resolve_active(sc, t, E, d_base, rank, proj_scale, add_scale)) {
+        return;
+    }
+
+    const uint64_t base = ((uint64_t)t * hc + s) * E;
+    __shared__ float s_dot[4][8];
+    __shared__ float s_coeff[STEER_MAX_RANK];
+
+    auto pack_bf16x8 = [](float4 a, float4 b) -> uint4 {
+        const __nv_bfloat162_raw a0 = __float22bfloat162_rn(make_float2(a.x, a.y));
+        const __nv_bfloat162_raw a1 = __float22bfloat162_rn(make_float2(a.z, a.w));
+        const __nv_bfloat162_raw b0 = __float22bfloat162_rn(make_float2(b.x, b.y));
+        const __nv_bfloat162_raw b1 = __float22bfloat162_rn(make_float2(b.z, b.w));
+        return make_uint4((uint32_t)a0.x | ((uint32_t)a0.y << 16),
+                          (uint32_t)a1.x | ((uint32_t)a1.y << 16),
+                          (uint32_t)b0.x | ((uint32_t)b0.y << 16),
+                          (uint32_t)b1.x | ((uint32_t)b1.y << 16));
+    };
+
+    if (E == 2048u && blockDim.x == 256u) {
+        float4 y0, y1;
+        if constexpr (R_BF16) {
+            const uint4 u = ((const uint4*)((const __nv_bfloat16*)R_ptr + base))[tid];
+            y0 = make_float4(bf16x2_lo_f32(u.x), bf16x2_hi_f32(u.x), bf16x2_lo_f32(u.y), bf16x2_hi_f32(u.y));
+            y1 = make_float4(bf16x2_lo_f32(u.z), bf16x2_hi_f32(u.z), bf16x2_lo_f32(u.w), bf16x2_hi_f32(u.w));
+        } else {
+            const float4* R4 = (const float4*)((const float*)R_ptr + base);
+            y0 = R4[tid * 2u];
+            y1 = R4[tid * 2u + 1u];
+        }
+        steer_apply_2048_inreg(y0, y1, d_base, rank, proj_scale, add_scale, tid, s_dot);
+        if constexpr (R_BF16) {
+            ((uint4*)((__nv_bfloat16*)R_ptr + base))[tid] = pack_bf16x8(y0, y1);
+        } else {
+            float4* R4 = (float4*)((float*)R_ptr + base);
+            R4[tid * 2u]      = y0;
+            R4[tid * 2u + 1u] = y1;
+        }
+    } else if ((E & 7u) == 0u) {
+        const uint32_t E8   = E >> 3;
+        const uint32_t warp = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        #pragma unroll 1
+        for (uint32_t r = 0u; r < rank; ++r) {
+            float p = 0.0f;
+            const __nv_bfloat16* drow = d_base + (uint64_t)r * E;
+            for (uint32_t c8 = tid; c8 < E8; c8 += blockDim.x) {
+                float4 y0, y1;
+                if constexpr (R_BF16) {
+                    const uint4 u = ((const uint4*)((const __nv_bfloat16*)R_ptr + base))[c8];
+                    y0 = make_float4(bf16x2_lo_f32(u.x), bf16x2_hi_f32(u.x), bf16x2_lo_f32(u.y), bf16x2_hi_f32(u.y));
+                    y1 = make_float4(bf16x2_lo_f32(u.z), bf16x2_hi_f32(u.z), bf16x2_lo_f32(u.w), bf16x2_hi_f32(u.w));
+                } else {
+                    const float4* R4 = (const float4*)((const float*)R_ptr + base);
+                    y0 = R4[c8 * 2u];
+                    y1 = R4[c8 * 2u + 1u];
+                }
+                const uint4 d_u4 = __ldg((const uint4*)(drow + (uint64_t)c8 * 8u));
+                p += bf16_oct_dot(d_u4, y0, y1);
+            }
+            p = warp_sum(p);
+            if (lane == 0u) s_dot[r][warp] = p;
+        }
+        __syncthreads();
+        const uint32_t nwarps = blockDim.x >> 5;
+        if (tid < rank) {
+            float dot = 0.0f;
+            for (uint32_t w = 0u; w < nwarps; ++w) dot += s_dot[tid][w];
+            s_coeff[tid] = add_scale - proj_scale * dot;
+        }
+        __syncthreads();
+        for (uint32_t c8 = tid; c8 < E8; c8 += blockDim.x) {
+            float4 y0, y1;
+            if constexpr (R_BF16) {
+                const uint4 u = ((const uint4*)((const __nv_bfloat16*)R_ptr + base))[c8];
+                y0 = make_float4(bf16x2_lo_f32(u.x), bf16x2_hi_f32(u.x), bf16x2_lo_f32(u.y), bf16x2_hi_f32(u.y));
+                y1 = make_float4(bf16x2_lo_f32(u.z), bf16x2_hi_f32(u.z), bf16x2_lo_f32(u.w), bf16x2_hi_f32(u.w));
+            } else {
+                const float4* R4 = (const float4*)((const float*)R_ptr + base);
+                y0 = R4[c8 * 2u];
+                y1 = R4[c8 * 2u + 1u];
+            }
+            #pragma unroll 1
+            for (uint32_t r = 0u; r < rank; ++r) {
+                const uint4 d_u4 = __ldg((const uint4*)(d_base + (uint64_t)r * E + (uint64_t)c8 * 8u));
+                steer_fma_bf16x8(y0, y1, d_u4, s_coeff[r]);
+            }
+            if constexpr (R_BF16) {
+                ((uint4*)((__nv_bfloat16*)R_ptr + base))[c8] = pack_bf16x8(y0, y1);
+            } else {
+                float4* R4 = (float4*)((float*)R_ptr + base);
+                R4[c8 * 2u]      = y0;
+                R4[c8 * 2u + 1u] = y1;
+            }
+        }
+    }
+}
+
 static __global__ void hc_lo_act_kernel(float* __restrict__ lo, uint64_t n, uint32_t hc) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -2058,16 +2507,41 @@ void launch_embed_gather_hc_batch_ctrl(
 
 void launch_hc_norm(
     float* d_xn, const float* R_in, const float* hc_norm,
-    uint32_t E, uint32_t hc, uint32_t T, float eps, cudaStream_t stream)
+    uint32_t E, uint32_t hc, uint32_t T, float eps, cudaStream_t stream,
+    const SteerLaunchCtx* steer_ctx, float* R_mut)
 {
+    if (steer_ctx != nullptr && steer_ctx->bank != nullptr && R_mut != nullptr) {
+        hc_norm_steer_kernel<<<dim3(hc, T), 256, 0, stream>>>(
+            d_xn, R_mut, hc_norm, E, hc, eps, *steer_ctx);
+        return;
+    }
     hc_norm_kernel<<<dim3(hc, T), 256, 0, stream>>>(d_xn, R_in, hc_norm, E, hc, eps);
 }
 
 void launch_hc_combine_and_norm(
     float* d_R, float* d_xn, const float* d_blk, const float* d_inj, const float* hc_norm,
-    uint32_t E, uint32_t hc, uint32_t T, float eps, cudaStream_t stream)
+    uint32_t E, uint32_t hc, uint32_t T, float eps, cudaStream_t stream,
+    const SteerLaunchCtx* steer_ctx)
 {
+    if (steer_ctx != nullptr && steer_ctx->bank != nullptr) {
+        hc_combine_and_norm_steer_kernel<<<dim3(hc, T), 256, 0, stream>>>(
+            d_R, d_xn, d_blk, d_inj, hc_norm, E, hc, eps, *steer_ctx);
+        return;
+    }
     hc_combine_and_norm_kernel<<<dim3(hc, T), 256, 0, stream>>>(d_R, d_xn, d_blk, d_inj, hc_norm, E, hc, eps);
+}
+
+void launch_steer_apply_hc(
+    bool r_is_bf16, void* d_R,
+    uint32_t E, uint32_t hc, uint32_t T,
+    const SteerLaunchCtx& steer_ctx, cudaStream_t stream)
+{
+    if (!steer_ctx.bank || T == 0u || hc == 0u) return;
+    if (r_is_bf16) {
+        steer_apply_hc_kernel<true><<<dim3(hc, T), 256, 0, stream>>>(d_R, E, hc, steer_ctx);
+    } else {
+        steer_apply_hc_kernel<false><<<dim3(hc, T), 256, 0, stream>>>(d_R, E, hc, steer_ctx);
+    }
 }
 
 void launch_hc_norm_quant_inject_prefill(

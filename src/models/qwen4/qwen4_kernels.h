@@ -39,6 +39,47 @@ struct BatchDecodeControl {
     uint32_t slot_ids[MAX_BATCH_SESSIONS];
 };
 
+/* ============================================================================
+ * Runtime Activation Steering (.svec) GPU Control & Bank Descriptors
+ * ============================================================================ */
+
+static constexpr uint32_t STEER_MAX_VECS = 8u;
+static constexpr uint32_t STEER_MAX_RANK = 4u;
+
+struct alignas(16) SlotSteerCfg {
+    int32_t  vector_id;   /* -1 = inactive/unsteered, 0..STEER_MAX_VECS-1 */
+    float    proj_scale;  /* s_proj (0.0f disables directional projection) */
+    float    add_scale;   /* s_add  (0.0f disables additive steering) */
+    uint32_t flags;       /* bit 0 = active_flag (1 = active, 0 = paused) */
+};
+
+struct DeviceSteerVecDesc {
+    const __nv_bfloat16* ffn_data;        /* [popcount(ffn_layer_mask),  rank, hidden_size] */
+    const __nv_bfloat16* attn_data;       /* [popcount(attn_layer_mask), rank, hidden_size] */
+    uint64_t             ffn_layer_mask;
+    uint64_t             attn_layer_mask;
+    uint32_t             rank;            /* 1..4 */
+    uint32_t             hidden_size;     /* E (2048 for Qwen4) */
+};
+
+struct DeviceSteerBank {
+    uint32_t           num_vecs;
+    uint32_t           pad;
+    uint64_t           union_ffn_mask;
+    uint64_t           union_attn_mask;
+    DeviceSteerVecDesc vecs[STEER_MAX_VECS];
+};
+
+struct SteerLaunchCtx {
+    const DeviceSteerBank* bank;       /* nullptr => zero-overhead unsteered path */
+    const SlotSteerCfg*    slot_cfg;   /* device [max_batch] */
+    const uint32_t*        slot_ids;   /* optional device slot_id array */
+    uint32_t               slot_mod;   /* 0 => direct, >0 => t % slot_mod */
+    uint32_t               fixed_slot; /* used when slot_ids == nullptr && slot_mod == 0 */
+    uint32_t               layer;      /* layer index 0..63 */
+    uint32_t               is_attn;    /* 0 = FFN hook, 1 = Attn hook */
+};
+
 struct RaggedPrefillSeq {
     uint32_t sess;          /* Session slot in [0, max_batch) */
     uint32_t tok_offset;    /* Start token index in packed [0, T_tot) buffers */
@@ -866,11 +907,18 @@ void launch_embed_gather_hc_batch_ctrl(
 
 void launch_hc_norm(
     float* d_xn, const float* R_in, const float* hc_norm,
-    uint32_t E, uint32_t hc, uint32_t T, float eps, cudaStream_t stream);
+    uint32_t E, uint32_t hc, uint32_t T, float eps, cudaStream_t stream,
+    const SteerLaunchCtx* steer_ctx = nullptr, float* R_mut = nullptr);
 
 void launch_hc_combine_and_norm(
     float* d_R, float* d_xn, const float* d_blk, const float* d_inj, const float* hc_norm,
-    uint32_t E, uint32_t hc, uint32_t T, float eps, cudaStream_t stream);
+    uint32_t E, uint32_t hc, uint32_t T, float eps, cudaStream_t stream,
+    const SteerLaunchCtx* steer_ctx = nullptr);
+
+void launch_steer_apply_hc(
+    bool r_is_bf16, void* d_R,
+    uint32_t E, uint32_t hc, uint32_t T,
+    const SteerLaunchCtx& steer_ctx, cudaStream_t stream);
 
 void launch_hc_norm_quant_inject_prefill(
     int blk_mode, bool store_bf16,

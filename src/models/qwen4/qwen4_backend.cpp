@@ -205,6 +205,19 @@ public:
         return qwen4_engine_suffix_batch_has_match(eng_, B, slot_ids);
     }
 
+    const std::vector<SteeringVectorInfo>& steering_vectors() const override {
+        return qwen4_engine_steering_vectors(eng_);
+    }
+
+    void set_slot_steering(uint32_t sess,
+                           int32_t vector_id,
+                           float proj_scale,
+                           float add_scale,
+                           bool active,
+                           bool prefill_active) override {
+        qwen4_engine_set_slot_steering(eng_, sess, vector_id, proj_scale, add_scale, active, prefill_active);
+    }
+
 private:
     void populate_caps() {
         const Qwen4Config& c = qwen4_engine_config(eng_);
@@ -310,6 +323,7 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
     out.opts.paged_kv         = common.paged_kv;
     out.opts.kv_pool_pages    = common.kv_pool_pages;
     out.opts.use_cuda_graph   = common.use_cuda_graph;
+    out.opts.steering_vec_paths = common.steering_vec_paths;
 
     /* Canonical v1.3.0 flagship defaults ON out-of-the-box:
      * NVFP4 KV + FP8 indexer + BF16 GDN state + DFlash2 NVFP4 + adaptive 23-node tree + SuffixIndex. */

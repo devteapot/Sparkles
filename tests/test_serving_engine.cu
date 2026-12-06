@@ -23,6 +23,7 @@
 #include "qwen4_bpe.h"
 #include "qwen4_backend.h"
 #include "core/sparkles_registry.h"
+#include "core/steering_svec.h"
 #include "sparkles_jinja.h"
 #include "sparkles_json.h"
 #include "sparkles_scheduler.h"
@@ -4207,6 +4208,275 @@ static void test_zero_flag_defaults_and_smart_kv_autosizing() {
            p_small, p_med_b4, p_med_b32, p_ctx32k);
 }
 
+/* Test 22: Sparkles-Native Runtime Activation Steering (.svec) in SparklesScheduler:
+ *   22A: Concurrent multi-slot steering parity:
+ *        - Slot 0 unsteered matches unsteered baseline bit-exact
+ *        - Slot 1 steered with Vector A (proj=0.85, add=0.30) & Slot 2 with Vector B (add=0.45)
+ *          in the exact same batched wave match solo steered runs, with lazy_graph_captures == 0!
+ *   22B: <tool_call> phase-gating check (tool_safe=true auto-pauses steering inside <tool_call>...</tool_call>)
+ *   22C: Radix prefix-cache sharing (decode_only=true shares unsteered checkpoints) vs
+ *        Radix prefix-cache isolation (decode_only=false never hits or contaminates unsteered checkpoints!) */
+static void test_svec_serving_steering_and_isolation() {
+    printf("[Test 22] Runtime .svec Multi-Slot Steering, Zero Lazy Captures, <tool_call> Phase Gating & Radix Isolation...\n");
+
+    SyntheticModel model;
+    model.build(256u, 64u, false);
+    const Qwen4Config& cfg = model.cfg;
+
+    auto build_synth_svec = [&](const std::string& path, const std::string& name,
+                                uint32_t rank, uint64_t ffn_m, uint64_t attn_m, uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<double> dist(0.0, 1.0);
+        auto make_payload = [&](uint64_t mask) {
+            const uint32_t nl = sparkles::svec_popcount64(mask);
+            std::vector<uint16_t> out((size_t)nl * rank * cfg.hidden_size);
+            for (uint32_t l = 0u; l < nl; ++l) {
+                std::vector<std::vector<double>> Q(rank, std::vector<double>(cfg.hidden_size, 0.0));
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    std::vector<double> v(cfg.hidden_size);
+                    for (uint32_t e = 0u; e < cfg.hidden_size; ++e) v[e] = dist(rng);
+                    for (uint32_t j = 0u; j < r; ++j) {
+                        double dot = 0.0;
+                        for (uint32_t e = 0u; e < cfg.hidden_size; ++e) dot += Q[j][e] * v[e];
+                        for (uint32_t e = 0u; e < cfg.hidden_size; ++e) v[e] -= dot * Q[j][e];
+                    }
+                    double nrm = 0.0;
+                    for (uint32_t e = 0u; e < cfg.hidden_size; ++e) nrm += v[e] * v[e];
+                    nrm = sqrt(nrm);
+                    for (uint32_t e = 0u; e < cfg.hidden_size; ++e) {
+                        Q[r][e] = v[e] / nrm;
+                        out[((size_t)l * rank + r) * cfg.hidden_size + e] =
+                            sparkles::svec_f32_to_bf16_rn((float)Q[r][e]);
+                    }
+                }
+            }
+            return out;
+        };
+        std::string err;
+        assert(sparkles::save_svec_file(
+            path, cfg.num_layers, cfg.hidden_size, rank, ffn_m, attn_m, name, true,
+            make_payload(ffn_m), make_payload(attn_m), &err));
+    };
+
+    const std::string p_vecA = "/tmp/test_srv_svec_a_" + std::to_string((int)getpid()) + ".svec";
+    const std::string p_vecB = "/tmp/test_srv_svec_b_" + std::to_string((int)getpid()) + ".svec";
+    const uint64_t mask_all_ffn = (1ull << 1u) | (1ull << 2u) | (1ull << 3u);
+    build_synth_svec(p_vecA, "vec_a", 1u, mask_all_ffn, (1ull << 2u), 7771u);
+    build_synth_svec(p_vecB, "vec_b", 4u, mask_all_ffn, 0ull,         7772u);
+
+    auto make_prompt = [](uint32_t len, uint32_t base_seed) {
+        std::vector<int32_t> p(len);
+        for (uint32_t i = 0u; i < len; ++i) p[i] = (int32_t)((base_seed + i * 17u) % 200u) + 3;
+        return p;
+    };
+    const std::vector<int32_t> p0 = make_prompt(36u, 11u);
+    const std::vector<int32_t> p1 = make_prompt(36u, 41u);
+    const std::vector<int32_t> p2 = make_prompt(36u, 71u);
+
+    /* Unsteered baseline engine (NO .svec loaded at all!) */
+    std::vector<int32_t> base_toks_p0;
+    {
+        Qwen4RuntimeOptions ob{};
+        ob.max_batch = 1u; ob.max_ctx = 128u; ob.prefill_chunk = 64u;
+        ob.paged_kv = true; ob.kv_pool_pages = 32u; ob.use_cuda_graph = true;
+        Qwen4Engine* eng_b = model.create_engine(ob);
+        assert(eng_b != nullptr);
+        assert(!qwen4_engine_has_steering(eng_b));
+        assert(qwen4_engine_warmup_serving_graphs(eng_b, nullptr));
+        SparklesScheduler sb(make_qwen4_backend_view(eng_b));
+        RequestSpec r{};
+        r.prompt_tokens = p0; r.max_tokens = 12u; r.ignore_eos = true;
+        auto h = sb.submit(r);
+        while (sb.has_pending_work()) sb.step_once();
+        base_toks_p0 = collect_tokens(h);
+        assert(qwen4_engine_lazy_graph_captures(eng_b) == 0ull);
+        sb.clear_caches();
+        qwen4_engine_free(eng_b);
+    }
+
+    /* Steered serving engine with BOTH vec_a & vec_b preloaded + CUDA graphs pre-warmed */
+    Qwen4RuntimeOptions os{};
+    os.max_batch = 4u; os.max_ctx = 128u; os.prefill_chunk = 128u;
+    os.paged_kv = true; os.kv_pool_pages = 64u; os.use_cuda_graph = true;
+    os.steering_vec_paths = {p_vecA, p_vecB};
+    Qwen4Engine* eng = model.create_engine(os);
+    assert(eng != nullptr);
+    assert(qwen4_engine_has_steering(eng) && qwen4_engine_num_steering_vectors(eng) == 2u);
+    assert(qwen4_engine_warmup_serving_graphs(eng, nullptr));
+    assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+
+    auto backend = make_qwen4_backend_view(eng);
+    assert(backend->find_steering_vector("vec_a") == 0);
+    assert(backend->find_steering_vector("vec_b") == 1);
+    assert(backend->find_steering_vector("nonexistent") == -1);
+
+    SchedulerConfig scfg{};
+    scfg.max_prefix_checkpoints = 8u;
+    SparklesScheduler sched(backend.get(), scfg);
+
+    /* 22A: Concurrent 3-slot wave (slot 0 unsteered, slot 1 vec_a, slot 2 vec_b) */
+    RequestSpec r0{}; r0.prompt_tokens = p0; r0.max_tokens = 12u; r0.ignore_eos = true;
+    RequestSpec r1{}; r1.prompt_tokens = p1; r1.max_tokens = 12u; r1.ignore_eos = true;
+    r1.steering.vector_id = 0; r1.steering.proj_scale = 0.85f; r1.steering.add_scale = 0.80f; r1.steering.decode_only = true;
+    RequestSpec r2{}; r2.prompt_tokens = p2; r2.max_tokens = 12u; r2.ignore_eos = true;
+    r2.steering.vector_id = 1; r2.steering.proj_scale = 0.0f;  r2.steering.add_scale = 1.20f; r2.steering.decode_only = true;
+
+    /* Solo references for p1 (unsteered vs steered vec_a) and p2 (steered vec_b) */
+    RequestSpec r1_unsteered{}; r1_unsteered.prompt_tokens = p1; r1_unsteered.max_tokens = 12u; r1_unsteered.ignore_eos = true;
+    auto h1_un = sched.submit(r1_unsteered);
+    while (sched.has_pending_work()) sched.step_once();
+    const std::vector<int32_t> solo_p1_unsteered = collect_tokens(h1_un);
+    sched.clear_caches();
+
+    auto h1_solo = sched.submit(r1);
+    while (sched.has_pending_work()) sched.step_once();
+    const std::vector<int32_t> solo_p1_steered = collect_tokens(h1_solo);
+    assert(solo_p1_steered != solo_p1_unsteered);
+    sched.clear_caches();
+
+    auto h2_solo = sched.submit(r2);
+    while (sched.has_pending_work()) sched.step_once();
+    const std::vector<int32_t> solo_p2_steered = collect_tokens(h2_solo);
+    sched.clear_caches();
+
+    /* Launch all 3 concurrently in the exact same batched steps! */
+    auto hc0 = sched.submit(r0);
+    auto hc1 = sched.submit(r1);
+    auto hc2 = sched.submit(r2);
+    while (sched.has_pending_work()) sched.step_once();
+    const std::vector<int32_t> conc_0 = collect_tokens(hc0);
+    const std::vector<int32_t> conc_1 = collect_tokens(hc1);
+    const std::vector<int32_t> conc_2 = collect_tokens(hc2);
+    assert(conc_0 == base_toks_p0);       /* Slot 0 unsteered bit-exact vs unsteered baseline! */
+    assert(conc_1 == solo_p1_steered);    /* Slot 1 vec_a exact match vs solo steered! */
+    assert(conc_2 == solo_p2_steered);    /* Slot 2 vec_b exact match vs solo steered! */
+    assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+    sched.clear_caches();
+
+    /* 22B: <tool_call> phase-gating verification!
+     * Configure tool_call_open_id to equal the EXACT first token emitted by p1!
+     * With tool_safe=true, steering immediately pauses after token 1 -> subsequent tokens match solo_p1_unsteered!
+     * With tool_safe=false, steering remains active -> subsequent tokens match solo_p1_steered! */
+    {
+        const int32_t fake_tc_open = solo_p1_unsteered[0]; /* First token emitted from unsteered prefill of p1 */
+        SchedulerConfig tc_cfg{};
+        tc_cfg.max_prefix_checkpoints = 4u;
+        tc_cfg.tool_call_open_id  = fake_tc_open;
+        tc_cfg.tool_call_close_id = 250; /* never emitted */
+        SparklesScheduler tc_sched(backend.get(), tc_cfg);
+
+        RequestSpec r_safe = r1;
+        r_safe.steering.tool_safe = true;
+        auto hs = tc_sched.submit(r_safe);
+        while (tc_sched.has_pending_work()) tc_sched.step_once();
+        const std::vector<int32_t> got_safe = collect_tokens(hs);
+        tc_sched.clear_caches();
+
+        RequestSpec r_unsafe = r1;
+        r_unsafe.steering.tool_safe = false;
+        auto hu = tc_sched.submit(r_unsafe);
+        while (tc_sched.has_pending_work()) tc_sched.step_once();
+        const std::vector<int32_t> got_unsafe = collect_tokens(hu);
+        tc_sched.clear_caches();
+
+        assert(got_safe == solo_p1_unsteered);
+        assert(got_unsafe == solo_p1_steered);
+        assert(got_safe != got_unsafe);
+    }
+
+    /* 22C: Radix Prefix-Cache sharing (decode_only=true) vs strict isolation (decode_only=false)! */
+    {
+        std::vector<int32_t> shared_pfx = make_prompt(32u, 100u);
+        std::vector<int32_t> req_a_toks = shared_pfx;
+        req_a_toks.insert(req_a_toks.end(), {11, 12, 13, 14});
+        std::vector<int32_t> req_b_toks = shared_pfx;
+        req_b_toks.insert(req_b_toks.end(), {21, 22, 23, 24});
+
+        /* Step 1: Prime unsteered turn-anchor checkpoint at offset 32 */
+        RequestSpec prime{};
+        prime.prompt_tokens = req_a_toks;
+        prime.turn_checkpoints = {32u};
+        prime.max_tokens = 2u;
+        prime.ignore_eos = true;
+        auto hp = sched.submit(prime);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hp);
+
+        /* Step 2: Steered request with decode_only=true MUST hit the unsteered 32-tok checkpoint! */
+        RequestSpec dec_only{};
+        dec_only.prompt_tokens = req_b_toks;
+        dec_only.max_tokens = 2u;
+        dec_only.ignore_eos = true;
+        dec_only.steering.vector_id = 0; dec_only.steering.proj_scale = 0.8f;
+        dec_only.steering.add_scale = 0.5f; dec_only.steering.decode_only = true;
+        uint32_t cached_dec_only = 0u;
+        auto hd = sched.submit(dec_only);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hd, &cached_dec_only);
+        assert(cached_dec_only == 32u);
+
+        /* Step 3: Steered request with decode_only=false MUST NOT hit unsteered checkpoint (cached == 0)!
+         * And it saves its OWN steered checkpoint at offset 32! */
+        RequestSpec full_steer{};
+        full_steer.prompt_tokens = req_b_toks;
+        full_steer.turn_checkpoints = {32u};
+        full_steer.max_tokens = 2u;
+        full_steer.ignore_eos = true;
+        full_steer.steering.vector_id = 0; full_steer.steering.proj_scale = 0.8f;
+        full_steer.steering.add_scale = 0.5f; full_steer.steering.decode_only = false;
+        uint32_t cached_full1 = 999u;
+        auto hf1 = sched.submit(full_steer);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hf1, &cached_full1);
+        assert(cached_full1 == 0u);
+
+        /* Step 4: Second steered request with IDENTICAL (vec, proj, add, decode_only=false) MUST hit its own steered checkpoint! */
+        std::vector<int32_t> req_c_toks = shared_pfx;
+        req_c_toks.insert(req_c_toks.end(), {31, 32, 33, 34});
+        RequestSpec full_steer2 = full_steer;
+        full_steer2.prompt_tokens = req_c_toks;
+        full_steer2.turn_checkpoints.clear();
+        uint32_t cached_full2 = 0u;
+        auto hf2 = sched.submit(full_steer2);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hf2, &cached_full2);
+        assert(cached_full2 == 32u);
+
+        /* Step 5: Steered request with DIFFERENT scale (decode_only=false) MUST NOT collide (cached == 0)! */
+        RequestSpec full_steer_diff = full_steer2;
+        full_steer_diff.steering.proj_scale = 0.4f;
+        uint32_t cached_diff = 999u;
+        auto hf3 = sched.submit(full_steer_diff);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hf3, &cached_diff);
+        assert(cached_diff == 0u);
+
+        /* Step 6: Clear caches, prime ONLY steered (decode_only=false) checkpoint, verify unsteered gets cached == 0! */
+        sched.clear_caches();
+        auto hf_only = sched.submit(full_steer);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hf_only);
+
+        RequestSpec un_check{};
+        un_check.prompt_tokens = req_c_toks;
+        un_check.max_tokens = 2u;
+        un_check.ignore_eos = true;
+        uint32_t cached_un = 999u;
+        auto hu_c = sched.submit(un_check);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hu_c, &cached_un);
+        assert(cached_un == 0u);
+    }
+
+    assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+    sched.clear_caches();
+    assert(sched.stats().kv_pages_used == 0u);
+    qwen4_engine_free(eng);
+    unlink(p_vecA.c_str());
+    unlink(p_vecB.c_str());
+    printf("  PASS (22A multi-slot bit-exact + 0 lazy captures, 22B <tool_call> phase-gating exact, 22C Radix cache share/isolate exact!)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -4234,6 +4504,7 @@ int main(int argc, char** argv) {
     test_paged_mtp_kv_cow_and_b16_parity();
     test_serving_paged_tree_verify_and_ext_suffix();
     test_zero_flag_defaults_and_smart_kv_autosizing();
+    test_svec_serving_steering_and_isolation();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

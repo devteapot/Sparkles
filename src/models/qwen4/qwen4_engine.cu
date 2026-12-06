@@ -17,6 +17,7 @@
 #include "qwen4_tokenizer.h"
 #include "dflash2.h"
 #include "suffix_draft.h"
+#include "steering_svec.h"
 
 #include <cuda_runtime.h>
 #include <cuda_fp8.h>
@@ -525,6 +526,20 @@ struct Qwen4Engine {
     uint32_t                 df_lane_pos[DFLASH2_MAX_BATCH]      = {};
     uint32_t                 spec_snap_df_allocs         = 0u;
 
+    /* Runtime Activation Steering (.svec) GPU bank & per-slot control (CUDA-Graph safe) */
+    bool                                      steer_bank_ready = false;
+    DeviceSteerBank                           h_steer_bank{};
+    DeviceSteerBank*                          d_steer_bank = nullptr;
+    std::vector<sparkles::SteeringVectorInfo> steer_vec_infos;
+    SlotSteerCfg                              h_slot_steer_decode[MAX_BATCH_SESSIONS]  = {};
+    SlotSteerCfg                              h_slot_steer_prefill[MAX_BATCH_SESSIONS] = {};
+    SlotSteerCfg*                             h_slot_steer_pinned  = nullptr;
+    SlotSteerCfg*                             d_slot_steer         = nullptr;
+    uint32_t*                                 h_ragged_tok_slot_pinned = nullptr;
+    uint32_t*                                 d_ragged_tok_slot    = nullptr;
+    bool                                      slot_steer_dirty     = false;
+    bool                                      slot_steer_is_prefill_mode = false;
+
     /* Tracked device allocations for clean teardown */
     std::vector<void*> owned_dev_ptrs;
     std::vector<void*> owned_host_ptrs;
@@ -552,6 +567,69 @@ static bool dev_alloc(Qwen4Engine* eng, T** out, size_t count, bool zero = false
     eng->owned_dev_ptrs.push_back(p);
     eng->gpu_allocated_bytes += bytes;
     *out = (T*)p;
+    return true;
+}
+
+/* ============================================================================
+ * Runtime Activation Steering (.svec) Helpers (Zero Overhead When Unloaded)
+ * ============================================================================ */
+
+static inline SteerLaunchCtx make_steer_ctx(
+    const Qwen4Engine* eng, uint32_t layer, uint32_t is_attn,
+    const uint32_t* d_slot_ids, uint32_t slot_mod, uint32_t fixed_slot,
+    bool allow_steer)
+{
+    SteerLaunchCtx ctx{};
+    if (!allow_steer || !eng || !eng->steer_bank_ready || !eng->d_steer_bank || !eng->d_slot_steer) {
+        return ctx;
+    }
+    if (layer >= 64u) return ctx;
+    const uint64_t umask = is_attn ? eng->h_steer_bank.union_attn_mask : eng->h_steer_bank.union_ffn_mask;
+    if ((umask & (1ull << layer)) == 0ull) {
+        return ctx;
+    }
+    ctx.bank       = eng->d_steer_bank;
+    ctx.slot_cfg   = eng->d_slot_steer;
+    ctx.slot_ids   = d_slot_ids;
+    ctx.slot_mod   = slot_mod;
+    ctx.fixed_slot = fixed_slot;
+    ctx.layer      = layer;
+    ctx.is_attn    = is_attn;
+    return ctx;
+}
+
+static inline bool sync_slot_steering_async(Qwen4Engine* eng, bool for_prefill) {
+    if (!eng || !eng->steer_bank_ready || !eng->d_slot_steer || !eng->h_slot_steer_pinned) {
+        return false;
+    }
+    const uint32_t n = std::min(eng->max_batch, MAX_BATCH_SESSIONS);
+    if (for_prefill) {
+        bool any_active = false;
+        for (uint32_t s = 0u; s < n; ++s) {
+            const SlotSteerCfg& c = eng->h_slot_steer_prefill[s];
+            if ((c.flags & 1u) != 0u && c.vector_id >= 0 &&
+                (c.proj_scale != 0.0f || c.add_scale != 0.0f)) {
+                any_active = true;
+                break;
+            }
+        }
+        if (!any_active) return false;
+        if (eng->slot_steer_dirty || !eng->slot_steer_is_prefill_mode) {
+            memcpy(eng->h_slot_steer_pinned, eng->h_slot_steer_prefill, (size_t)n * sizeof(SlotSteerCfg));
+            cudaMemcpyAsync(eng->d_slot_steer, eng->h_slot_steer_pinned,
+                            (size_t)n * sizeof(SlotSteerCfg), cudaMemcpyHostToDevice, eng->stream);
+            eng->slot_steer_dirty = false;
+            eng->slot_steer_is_prefill_mode = true;
+        }
+        return true;
+    }
+    if (eng->slot_steer_dirty || eng->slot_steer_is_prefill_mode) {
+        memcpy(eng->h_slot_steer_pinned, eng->h_slot_steer_decode, (size_t)n * sizeof(SlotSteerCfg));
+        cudaMemcpyAsync(eng->d_slot_steer, eng->h_slot_steer_pinned,
+                        (size_t)n * sizeof(SlotSteerCfg), cudaMemcpyHostToDevice, eng->stream);
+        eng->slot_steer_dirty = false;
+        eng->slot_steer_is_prefill_mode = false;
+    }
     return true;
 }
 
@@ -1070,7 +1148,8 @@ static bool run_hc_mix(
     Qwen4Engine* eng, const Qwen4HCWeights& hc_w,
     const void* R_in, uint32_t T, bool compute_inject, bool norm_already_done,
     bool x_fp8_and_inj_ready = false, bool xn_is_bf16 = false,
-    HcMixFusedOut* fused_out = nullptr, bool r_is_bf16 = false)
+    HcMixFusedOut* fused_out = nullptr, bool r_is_bf16 = false,
+    const SteerLaunchCtx* ffn_steer_ctx = nullptr)
 {
     const uint32_t E = eng->cfg.hidden_size;
     const uint32_t hc = eng->cfg.hc_count;
@@ -1081,6 +1160,7 @@ static bool run_hc_mix(
 
     const bool can_fuse_prefill_norm =
         (!norm_already_done) &&
+        (ffn_steer_ctx == nullptr || ffn_steer_ctx->bank == nullptr) &&
         (T > MAX_BATCH_SESSIONS) && (Tp <= eng->Tp_cap) &&
         (E == 2048u) && (hc == 4u) &&
         (eng->cublas_lt && eng->opts.prefill_mode != 2u) &&
@@ -1098,7 +1178,8 @@ static bool run_hc_mix(
         CUDA_CHECK(cudaGetLastError());
         x_fp8_and_inj_ready = true;
     } else if (!norm_already_done) {
-        launch_hc_norm(eng->d_xn, (const float*)R_in, hc_w.hc_norm, E, hc, T, eng->cfg.rms_norm_eps, eng->stream);
+        launch_hc_norm(eng->d_xn, (const float*)R_in, hc_w.hc_norm, E, hc, T, eng->cfg.rms_norm_eps, eng->stream,
+                       ffn_steer_ctx, const_cast<float*>((const float*)R_in));
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -2882,13 +2963,15 @@ static bool enqueue_trunk_forward(
     bool compute_argmax = true,
     bool keep_r_bf16 = false,
     bool* out_r_is_bf16 = nullptr,
-    const DFlash2TreeVerifyState* df_tvst = nullptr)
+    const DFlash2TreeVerifyState* df_tvst = nullptr,
+    bool allow_steer = true)
 {
     if (out_r_is_bf16) *out_r_is_bf16 = false;
     const uint32_t E = eng->cfg.hidden_size;
     const uint32_t hc = eng->cfg.hc_count;
     const uint32_t hc_dim = eng->cfg.hc_dim();
     const bool do_probes = (!ctrl && sess == 0u && !eng->opts.debug_probe_positions.empty());
+    const bool steer_on = allow_steer && eng->steer_bank_ready;
 
     launch_embed_gather_hc(
         eng->d_R, (const __nv_bfloat16*)eng->embed_tokens.data, d_tokens, ctrl,
@@ -2898,6 +2981,7 @@ static bool enqueue_trunk_forward(
 
     bool use_r_bf16_prefill =
         (!do_probes && !take_snaps && T > MAX_BATCH_SESSIONS && eng->d_R_bf16 != nullptr &&
+         !(steer_on && eng->h_steer_bank.union_attn_mask != 0ull) &&
          E == 2048u && hc == 4u && eng->cublas_lt && eng->opts.prefill_mode != 2u &&
          ((uint32_t)q4gb10_align_up(T, 16ull) <= eng->Tp_cap) && eng->cfg.num_layers > 2u);
     if (use_r_bf16_prefill) {
@@ -2970,9 +3054,15 @@ static bool enqueue_trunk_forward(
                     0, nullptr, nullptr, nullptr, &attn_hc_out);
             }
             if (!tiled_attn_ok) {
+                SteerLaunchCtx prev_ffn_sc{};
+                if (steer_on && T <= MAX_BATCH_SESSIONS && il > 0u &&
+                    !(lw.has_ple && eng->ple.ngram_table != nullptr)) {
+                    prev_ffn_sc = make_steer_ctx(eng, il - 1u, 0u, nullptr, 0u, sess, true);
+                }
                 if (!run_hc_mix(eng, lw.attn_hc, R_cur, T, true, next_attn_hc_fused,
                                 next_attn_hc_fused, next_attn_hc_fused,
-                                attn_can_skip_f32 ? &attn_hc_out : nullptr, r_bf16_active)) return false;
+                                attn_can_skip_f32 ? &attn_hc_out : nullptr, r_bf16_active,
+                                prev_ffn_sc.bank ? &prev_ffn_sc : nullptr)) return false;
             }
         }
         next_attn_hc_fused = false;
@@ -2992,8 +3082,10 @@ static bool enqueue_trunk_forward(
         }
 
         /* Fused Attention HC residual combine + MLP HC grouped RMSNorm (+ FP8 quant + inject in prefill!) */
+        const SteerLaunchCtx attn_sc = make_steer_ctx(eng, il, 1u, nullptr, 0u, sess, steer_on);
         const uint32_t Tp_hc = (uint32_t)q4gb10_align_up(T, 16ull);
         const bool fuse_mlp_hc =
+            (attn_sc.bank == nullptr) &&
             (T > MAX_BATCH_SESSIONS) && (Tp_hc <= eng->Tp_cap) &&
             (E == 2048u) && (hc == 4u) &&
             (eng->cublas_lt && eng->opts.prefill_mode != 2u) &&
@@ -3071,7 +3163,8 @@ static bool enqueue_trunk_forward(
         } else {
             launch_hc_combine_and_norm(
                 eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
-                E, hc, T, eng->cfg.rms_norm_eps, eng->stream);
+                E, hc, T, eng->cfg.rms_norm_eps, eng->stream,
+                attn_sc.bank ? &attn_sc : nullptr);
             CUDA_CHECK(cudaGetLastError());
 
             /* MLP HC mix (norm already fused above!) */
@@ -3079,8 +3172,13 @@ static bool enqueue_trunk_forward(
         }
 
         /* MoE (fuses MLP HC residual combine + L2-tiled next-layer Attn HC when eligible!) */
+        const SteerLaunchCtx ffn_sc = make_steer_ctx(eng, il, 0u, nullptr, 0u, sess, steer_on);
+        const bool ffn_steer_standalone =
+            (ffn_sc.bank != nullptr) &&
+            ((T > MAX_BATCH_SESSIONS) || ((il + 1u) == eng->cfg.num_layers) ||
+             (eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr));
         const Qwen4HCWeights* next_hc =
-            (!do_probes && (il + 1u) < eng->cfg.num_layers &&
+            (!do_probes && !ffn_steer_standalone && (il + 1u) < eng->cfg.num_layers &&
              !(eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr))
             ? &eng->layers[il + 1u].attn_hc : nullptr;
         next_attn_hc_saved = HcMixFusedOut{};
@@ -3098,6 +3196,10 @@ static bool enqueue_trunk_forward(
                            mlp_hc_out.nvfp4_ready, mlp_hc_out.sh_gate_ready, r_bf16_active,
                            next_can_tile ? &next_attn_hc_saved : nullptr,
                            next_can_tile ? &next_attn_hc_done  : nullptr)) return false;
+        if (ffn_steer_standalone) {
+            launch_steer_apply_hc(r_bf16_active, R_cur, E, hc, T, ffn_sc, eng->stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
 
         /* Fallback only if a checkpoint taps the final layer (num_layers - 1) where no next attn_hc exists */
         if (record_df_taps && eng->d_dflash2_taps && (il + 1u) == eng->cfg.num_layers && il < eng->dflash2_tap_slot.size()) {
@@ -3959,13 +4061,25 @@ static bool enqueue_trunk_forward_ragged(
     bool need_full_logits,
     bool need_full_R_f32,
     bool* out_r_f32_ready = nullptr,
-    bool record_df_taps = false)
+    bool record_df_taps = false,
+    bool allow_steer = false)
 {
     const uint32_t T      = plan.T_tot;
     const uint32_t E      = eng->cfg.hidden_size;
     const uint32_t hc     = eng->cfg.hc_count;
     const uint32_t hc_dim = eng->cfg.hc_dim();
     if (out_r_f32_ready) *out_r_f32_ready = false;
+    const bool steer_on = allow_steer && eng->steer_bank_ready && eng->d_ragged_tok_slot != nullptr;
+    if (steer_on) {
+        for (uint32_t si = 0u; si < plan.n_seqs; ++si) {
+            const RaggedPrefillSeq& sq = plan.seqs[si];
+            for (uint32_t k = 0u; k < sq.tok_len; ++k) {
+                eng->h_ragged_tok_slot_pinned[sq.tok_offset + k] = sq.sess;
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_ragged_tok_slot, eng->h_ragged_tok_slot_pinned,
+                                   (size_t)T * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
+    }
 
     launch_embed_gather_hc(
         eng->d_R, (const __nv_bfloat16*)eng->embed_tokens.data, d_tokens, nullptr,
@@ -3974,6 +4088,7 @@ static bool enqueue_trunk_forward_ragged(
 
     bool use_r_bf16_prefill =
         (T > MAX_BATCH_SESSIONS && eng->d_R_bf16 != nullptr &&
+         !(steer_on && eng->h_steer_bank.union_attn_mask != 0ull) &&
          E == 2048u && hc == 4u && eng->cublas_lt && eng->opts.prefill_mode != 2u &&
          ((uint32_t)q4gb10_align_up(T, 16ull) <= eng->Tp_cap) && eng->cfg.num_layers > 2u);
     if (use_r_bf16_prefill) {
@@ -4033,9 +4148,15 @@ static bool enqueue_trunk_forward_ragged(
                     0, nullptr, nullptr, nullptr, &attn_hc_out);
             }
             if (!tiled_attn_ok) {
+                SteerLaunchCtx prev_ffn_sc{};
+                if (steer_on && T <= MAX_BATCH_SESSIONS && il > 0u &&
+                    !(lw.has_ple && eng->ple.ngram_table != nullptr)) {
+                    prev_ffn_sc = make_steer_ctx(eng, il - 1u, 0u, eng->d_ragged_tok_slot, 0u, 0u, true);
+                }
                 if (!run_hc_mix(eng, lw.attn_hc, R_cur, T, true, next_attn_hc_fused,
                                 next_attn_hc_fused, next_attn_hc_fused,
-                                attn_can_skip_f32 ? &attn_hc_out : nullptr, r_bf16_active)) return false;
+                                attn_can_skip_f32 ? &attn_hc_out : nullptr, r_bf16_active,
+                                prev_ffn_sc.bank ? &prev_ffn_sc : nullptr)) return false;
             }
         }
         next_attn_hc_fused = false;
@@ -4052,8 +4173,10 @@ static bool enqueue_trunk_forward_ragged(
             }
         }
 
+        const SteerLaunchCtx attn_sc = make_steer_ctx(eng, il, 1u, eng->d_ragged_tok_slot, 0u, 0u, steer_on);
         const uint32_t Tp_hc = (uint32_t)q4gb10_align_up(T, 16ull);
         const bool fuse_mlp_hc =
+            (attn_sc.bank == nullptr) &&
             (T > MAX_BATCH_SESSIONS) && (Tp_hc <= eng->Tp_cap) &&
             (E == 2048u) && (hc == 4u) &&
             (eng->cublas_lt && eng->opts.prefill_mode != 2u) &&
@@ -4116,14 +4239,20 @@ static bool enqueue_trunk_forward_ragged(
         } else {
             launch_hc_combine_and_norm(
                 eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
-                E, hc, T, eng->cfg.rms_norm_eps, eng->stream);
+                E, hc, T, eng->cfg.rms_norm_eps, eng->stream,
+                attn_sc.bank ? &attn_sc : nullptr);
             CUDA_CHECK(cudaGetLastError());
             if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true, false, false)) return false;
         }
 
         /* 256-expert MoE runs ONCE across ALL packed T_tot tokens (+ L2-tiled next Attn HC!) */
+        const SteerLaunchCtx ffn_sc = make_steer_ctx(eng, il, 0u, eng->d_ragged_tok_slot, 0u, 0u, steer_on);
+        const bool ffn_steer_standalone =
+            (ffn_sc.bank != nullptr) &&
+            ((T > MAX_BATCH_SESSIONS) || ((il + 1u) == eng->cfg.num_layers) ||
+             (eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr));
         const Qwen4HCWeights* next_hc =
-            ((il + 1u) < eng->cfg.num_layers &&
+            (!ffn_steer_standalone && (il + 1u) < eng->cfg.num_layers &&
              !(eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr))
             ? &eng->layers[il + 1u].attn_hc : nullptr;
         next_attn_hc_saved = HcMixFusedOut{};
@@ -4141,6 +4270,10 @@ static bool enqueue_trunk_forward_ragged(
                            mlp_hc_out.nvfp4_ready, mlp_hc_out.sh_gate_ready, r_bf16_active,
                            next_can_tile ? &next_attn_hc_saved : nullptr,
                            next_can_tile ? &next_attn_hc_done  : nullptr)) return false;
+        if (ffn_steer_standalone) {
+            launch_steer_apply_hc(r_bf16_active, R_cur, E, hc, T, ffn_sc, eng->stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
 
         if (record_df_taps && eng->d_dflash2_taps && (il + 1u) == eng->cfg.num_layers && il < eng->dflash2_tap_slot.size()) {
             const int32_t slot = eng->dflash2_tap_slot[il];
@@ -4242,7 +4375,12 @@ static bool enqueue_batch_decode_forward(
             if (!run_ple_block_batch_decode(eng, eng->d_R, B, bctrl)) return false;
         }
 
-        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, B, true, false)) return false;
+        SteerLaunchCtx prev_ffn_sc{};
+        if (eng->steer_bank_ready && il > 0u && !(lw.has_ple && eng->ple.ngram_table != nullptr)) {
+            prev_ffn_sc = make_steer_ctx(eng, il - 1u, 0u, bctrl->slot_ids, 0u, 0u, true);
+        }
+        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, B, true, false, false, false, nullptr, false,
+                        prev_ffn_sc.bank ? &prev_ffn_sc : nullptr)) return false;
 
         if (record_df_taps && il > 0u && (il - 1u) < eng->dflash2_tap_slot.size()) {
             const int32_t slot = eng->dflash2_tap_slot[il - 1u];
@@ -4260,13 +4398,24 @@ static bool enqueue_batch_decode_forward(
             if (!run_gdn_block_batch_decode(eng, il, lw.gdn, B, bctrl)) return false;
         }
 
+        const SteerLaunchCtx attn_sc = make_steer_ctx(eng, il, 1u, bctrl->slot_ids, 0u, 0u, true);
         launch_hc_combine_and_norm(
             eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
-            E, hc, B, eng->cfg.rms_norm_eps, eng->stream);
+            E, hc, B, eng->cfg.rms_norm_eps, eng->stream,
+            attn_sc.bank ? &attn_sc : nullptr);
         CUDA_CHECK(cudaGetLastError());
 
         if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, B, true, true)) return false;
         if (!run_moe_block(eng, eng->d_R, lw.moe, B)) return false;
+        if (eng->steer_bank_ready &&
+            (((il + 1u) == eng->cfg.num_layers) ||
+             (eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr))) {
+            const SteerLaunchCtx ffn_sc = make_steer_ctx(eng, il, 0u, bctrl->slot_ids, 0u, 0u, true);
+            if (ffn_sc.bank) {
+                launch_steer_apply_hc(false, eng->d_R, E, hc, B, ffn_sc, eng->stream);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
 
         if (record_df_taps && (il + 1u) == eng->cfg.num_layers && il < eng->dflash2_tap_slot.size()) {
             const int32_t slot = eng->dflash2_tap_slot[il];
@@ -5291,7 +5440,12 @@ static bool enqueue_batch_mtp_verify_forward(
             if (!run_ple_block_batch_verify(eng, eng->d_R, B, st->vtoks)) return false;
         }
 
-        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T2, true, false)) return false;
+        SteerLaunchCtx prev_ffn_sc{};
+        if (eng->steer_bank_ready && il > 0u && !(lw.has_ple && eng->ple.ngram_table != nullptr)) {
+            prev_ffn_sc = make_steer_ctx(eng, il - 1u, 0u, nullptr, B, 0u, true);
+        }
+        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T2, true, false, false, false, nullptr, false,
+                        prev_ffn_sc.bank ? &prev_ffn_sc : nullptr)) return false;
 
         if (lw.is_full_attn) {
             if (!run_qsa_block_batch_verify(eng, il, lw.qsa, B, bctrl0, bctrl1)) return false;
@@ -5299,13 +5453,24 @@ static bool enqueue_batch_mtp_verify_forward(
             if (!run_gdn_block_batch_verify(eng, il, lw.gdn, B)) return false;
         }
 
+        const SteerLaunchCtx attn_sc = make_steer_ctx(eng, il, 1u, nullptr, B, 0u, true);
         launch_hc_combine_and_norm(
             eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
-            E, hc, T2, eng->cfg.rms_norm_eps, eng->stream);
+            E, hc, T2, eng->cfg.rms_norm_eps, eng->stream,
+            attn_sc.bank ? &attn_sc : nullptr);
         CUDA_CHECK(cudaGetLastError());
 
         if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T2, true, true)) return false;
         if (!run_moe_block(eng, eng->d_R, lw.moe, T2)) return false;
+        if (eng->steer_bank_ready &&
+            (((il + 1u) == eng->cfg.num_layers) ||
+             (eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr))) {
+            const SteerLaunchCtx ffn_sc = make_steer_ctx(eng, il, 0u, nullptr, B, 0u, true);
+            if (ffn_sc.bank) {
+                launch_steer_apply_hc(false, eng->d_R, E, hc, T2, ffn_sc, eng->stream);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
     }
 
     /* Save pre-final-mixer R[0..2B-1] for MTP tail_R update & KV absorb */
@@ -5594,7 +5759,12 @@ static bool enqueue_batch_df_verify_cycle(
             if (!run_ple_block_batch_df_verify(eng, eng->d_R, B, W, eng->d_batch_df_vst->vtoks)) return false;
         }
 
-        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T, true, false)) return false;
+        SteerLaunchCtx prev_ffn_sc{};
+        if (eng->steer_bank_ready && il > 0u && !(lw.has_ple && eng->ple.ngram_table != nullptr)) {
+            prev_ffn_sc = make_steer_ctx(eng, il - 1u, 0u, nullptr, B, 0u, true);
+        }
+        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T, true, false, false, false, nullptr, false,
+                        prev_ffn_sc.bank ? &prev_ffn_sc : nullptr)) return false;
 
         /* Post-MLP attn_hc d_mixed tap extraction (identical to c1 DFlash2!) */
         if (record_df_taps && eng->d_dflash2_taps && il > 0u && (il - 1u) < eng->dflash2_tap_slot.size()) {
@@ -5613,13 +5783,24 @@ static bool enqueue_batch_df_verify_cycle(
             if (!run_gdn_block_batch_df_verify(eng, il, lw.gdn, B, W)) return false;
         }
 
+        const SteerLaunchCtx attn_sc = make_steer_ctx(eng, il, 1u, nullptr, B, 0u, true);
         launch_hc_combine_and_norm(
             eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
-            E, hc, T, eng->cfg.rms_norm_eps, eng->stream);
+            E, hc, T, eng->cfg.rms_norm_eps, eng->stream,
+            attn_sc.bank ? &attn_sc : nullptr);
         CUDA_CHECK(cudaGetLastError());
 
         if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true)) return false;
         if (!run_moe_block(eng, eng->d_R, lw.moe, T)) return false;
+        if (eng->steer_bank_ready &&
+            (((il + 1u) == eng->cfg.num_layers) ||
+             (eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr))) {
+            const SteerLaunchCtx ffn_sc = make_steer_ctx(eng, il, 0u, nullptr, B, 0u, true);
+            if (ffn_sc.bank) {
+                launch_steer_apply_hc(false, eng->d_R, E, hc, T, ffn_sc, eng->stream);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
 
         if (record_df_taps && eng->d_dflash2_taps && (il + 1u) == eng->cfg.num_layers && il < eng->dflash2_tap_slot.size()) {
             const int32_t slot = eng->dflash2_tap_slot[il];
@@ -6646,7 +6827,32 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         }
     }
 
+    for (uint32_t s = 0u; s < MAX_BATCH_SESSIONS; ++s) {
+        eng->h_slot_steer_decode[s]  = SlotSteerCfg{-1, 0.0f, 0.0f, 0u};
+        eng->h_slot_steer_prefill[s] = SlotSteerCfg{-1, 0.0f, 0.0f, 0u};
+    }
+
     qwen4_engine_reset(eng);
+
+    if (!eng->opts.steering_vec_paths.empty()) {
+        for (const std::string& sp : eng->opts.steering_vec_paths) {
+            std::string serr;
+            if (!qwen4_engine_load_steering_vec(eng, sp.c_str(), &serr)) {
+                fprintf(stderr, "qwen4_engine: failed to load steering vector '%s': %s\n",
+                        sp.c_str(), serr.c_str());
+                return false;
+            }
+        }
+        if (eng->opts.steering_default_proj != 0.0f || eng->opts.steering_default_add != 0.0f) {
+            const bool prefill_on = !eng->opts.steering_decode_only;
+            for (uint32_t s = 0u; s < eng->max_batch; ++s) {
+                qwen4_engine_set_slot_steering(eng, s, 0,
+                                               eng->opts.steering_default_proj,
+                                               eng->opts.steering_default_add,
+                                               true, prefill_on);
+            }
+        }
+    }
     return true;
 }
 
@@ -8320,6 +8526,7 @@ bool qwen4_engine_forward_tokens(Qwen4Engine* eng,
                                  bool all_rows)
 {
     if (!eng || T == 0u || eng->pos + T > eng->opts.max_ctx) return false;
+    const bool steer_prefill = sync_slot_steering_async(eng, true);
 
     uint32_t off = 0u;
     while (off < T) {
@@ -8332,7 +8539,9 @@ bool qwen4_engine_forward_tokens(Qwen4Engine* eng,
                                    chunk * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
 
         if (!enqueue_trunk_forward(eng, eng->pos, chunk, eng->d_tokens, nullptr,
-                                   want_logits, all_rows, false)) return false;
+                                   want_logits, all_rows, false,
+                                   false, nullptr, 0u, false, false, true, false, nullptr, nullptr,
+                                   steer_prefill)) return false;
 
         if (want_logits) {
             const uint32_t nrows = all_rows ? chunk : 1u;
@@ -9185,6 +9394,7 @@ bool qwen4_engine_decode_step(Qwen4Engine* eng,
                               float* logits_out)
 {
     if (!eng || eng->pos >= eng->opts.max_ctx) return false;
+    sync_slot_steering_async(eng, false);
 
     eng->h_ctrl_pinned->token_id = input_token;
     eng->h_ctrl_pinned->pos      = eng->pos;
@@ -9323,6 +9533,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
     }
 
     /* 1. Prefill */
+    const bool steer_prefill = sync_slot_steering_async(eng, true);
     const double tp0 = now_sec();
     uint32_t off = 0u;
     while (off < P) {
@@ -9336,7 +9547,8 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
         if (!enqueue_trunk_forward(eng, eng->pos, chunk, eng->d_tokens, nullptr,
                                    trunk_compute_last_head, false, false,
                                    !need_final_prefill_logits && eng->pruned_ready,
-                                   nullptr, 0u, false, rec_df_taps)) {
+                                   nullptr, 0u, false, rec_df_taps, true, false, nullptr, nullptr,
+                                   steer_prefill)) {
             if (dump_fp) fclose(dump_fp);
             return false;
         }
@@ -9483,6 +9695,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
         stats->mtp_fallback_hits = 0;
         stats->dflash2_draft_ms = 0.0;
     }
+    sync_slot_steering_async(eng, false);
     if (use_suffix) {
         eng->suffix_index.append(0, prompt_tokens.data(), P);
     }
@@ -9578,6 +9791,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
     }
 
     /* 2. Decode loop */
+    sync_slot_steering_async(eng, false);
     const double td0 = now_sec();
     if (use_df_loop) {
         /* DFlash2 Block-8 Parallel Drafter + SuffixIndex Hybrid speculative decode loop */
@@ -10575,6 +10789,7 @@ bool qwen4_engine_prefill_session(Qwen4Engine* eng,
     const uint32_t df_ring_slots = warm_df ? dflash2_config(eng->dflash2).ring_slots(eng->opts.max_ctx) : 0u;
     const uint32_t df_keep_from  = (warm_df && T > df_ring_slots) ? (T - df_ring_slots) : 0u;
 
+    const bool steer_prefill = sync_slot_steering_async(eng, true);
     uint32_t off = 0u;
     while (off < T) {
         const uint32_t chunk = std::min(T - off, eng->T_cap);
@@ -10586,7 +10801,8 @@ bool qwen4_engine_prefill_session(Qwen4Engine* eng,
                                    chunk * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
         if (!enqueue_trunk_forward(eng, eng->session_pos[sess], chunk, eng->d_tokens, nullptr,
                                    compute_head, false, false,
-                                   !need_full_logits && eng->pruned_ready, nullptr, sess, false, rec_df_taps)) {
+                                   !need_full_logits && eng->pruned_ready, nullptr, sess, false, rec_df_taps,
+                                   true, false, nullptr, nullptr, steer_prefill)) {
             return false;
         }
         if (eng->dflash2 != nullptr && sess < eng->df_batch_cap) {
@@ -10643,6 +10859,7 @@ bool qwen4_engine_decode_batch_step(Qwen4Engine* eng,
     if (B == 1u) {
         return qwen4_engine_decode_step(eng, input_tokens[0], next_tokens_out, logits_out);
     }
+    sync_slot_steering_async(eng, false);
 
     for (uint32_t s = 0; s < B; ++s) {
         eng->h_batch_ctrl_pinned->token_ids[s] = input_tokens[s];
@@ -10824,10 +11041,12 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
         CUDA_CHECK(cudaMemcpyAsync(eng->d_ragged_plan, eng->h_ragged_plan_pinned,
                                    sizeof(RaggedPrefillPlan), cudaMemcpyHostToDevice, eng->stream));
 
+        const bool steer_prefill = sync_slot_steering_async(eng, true);
         bool r_f32_ready = false;
         if (!enqueue_trunk_forward_ragged(
                 eng, plan, eng->d_tokens, n_fin, fin_rows, fin_sess,
-                need_head_prefill, need_full_logits_prefill, any_warm_mtp, &r_f32_ready, any_warm_df)) {
+                need_head_prefill, need_full_logits_prefill, any_warm_mtp, &r_f32_ready, any_warm_df,
+                steer_prefill)) {
             return false;
         }
 
@@ -10918,6 +11137,7 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
         stats->mtp_fallback_hits = 0;
         stats->dflash2_draft_ms = 0.0;
     }
+    sync_slot_steering_async(eng, false);
 
     if (max_new_tokens <= 1u) {
         if (stats) {
@@ -12439,11 +12659,12 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
             if (sess == 0u) eng->mtp_pos = cur_pos;
         }
 
+        const bool steer_prefill = sync_slot_steering_async(eng, true);
         bool r_is_bf16 = false;
         if (!enqueue_trunk_forward(eng, cur_pos, chunk, eng->d_tokens, nullptr,
                                    want_head, false, false,
                                    is_greedy && eng->pruned_ready, nullptr, sess, false, rec_df,
-                                   true, true, &r_is_bf16)) {
+                                   true, true, &r_is_bf16, nullptr, steer_prefill)) {
             cudaStreamSynchronize(eng->stream);
             return false;
         }
@@ -12640,12 +12861,13 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
         }
     }
 
+    const bool steer_prefill = sync_slot_steering_async(eng, true);
     const bool need_full_logits = (n_fin > 0u) && !all_fin_greedy;
     bool r_f32_ready = false;
     /* Keep trunk residual in BF16 (need_full_R_f32 = false): packed BF16-R MTP reads d_R_bf16 directly! */
     if (!enqueue_trunk_forward_ragged(
             eng, plan, eng->d_tokens, n_fin, fin_rows, fin_sess,
-            n_fin > 0u, need_full_logits, false, &r_f32_ready, any_df)) {
+            n_fin > 0u, need_full_logits, false, &r_f32_ready, any_df, steer_prefill)) {
         return false;
     }
 
@@ -12758,6 +12980,7 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
 {
     if (!eng || !slot_ids || !input_tokens || B == 0u || B > eng->max_batch) return false;
     StreamSyncOnFail sync_guard{eng, false};
+    sync_slot_steering_async(eng, false);
 
     bool all_greedy = true;
     const bool use_lazy_mtp = (eng->d_mtp_pending_R != nullptr && eng->mtp_pending_cap > 0u &&
@@ -13613,7 +13836,12 @@ static bool enqueue_serving_batch_mtp_verify_forward(
             if (!run_ple_block_serving_batch_verify(eng, eng->d_R, B, st->vtoks)) return false;
         }
 
-        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T2, true, false)) return false;
+        SteerLaunchCtx prev_ffn_sc{};
+        if (eng->steer_bank_ready && il > 0u && !(lw.has_ple && eng->ple.ngram_table != nullptr)) {
+            prev_ffn_sc = make_steer_ctx(eng, il - 1u, 0u, bctrl0->slot_ids, B, 0u, true);
+        }
+        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T2, true, false, false, false, nullptr, false,
+                        prev_ffn_sc.bank ? &prev_ffn_sc : nullptr)) return false;
 
         if (record_df_taps && il > 0u && (il - 1u) < eng->dflash2_tap_slot.size()) {
             const int32_t slot = eng->dflash2_tap_slot[il - 1u];
@@ -13631,13 +13859,24 @@ static bool enqueue_serving_batch_mtp_verify_forward(
             if (!run_gdn_block_serving_batch_verify(eng, il, lw.gdn, B)) return false;
         }
 
+        const SteerLaunchCtx attn_sc = make_steer_ctx(eng, il, 1u, bctrl0->slot_ids, B, 0u, true);
         launch_hc_combine_and_norm(
             eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
-            E, hc, T2, eng->cfg.rms_norm_eps, eng->stream);
+            E, hc, T2, eng->cfg.rms_norm_eps, eng->stream,
+            attn_sc.bank ? &attn_sc : nullptr);
         CUDA_CHECK(cudaGetLastError());
 
         if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T2, true, true)) return false;
         if (!run_moe_block(eng, eng->d_R, lw.moe, T2)) return false;
+        if (eng->steer_bank_ready &&
+            (((il + 1u) == eng->cfg.num_layers) ||
+             (eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr))) {
+            const SteerLaunchCtx ffn_sc = make_steer_ctx(eng, il, 0u, bctrl0->slot_ids, B, 0u, true);
+            if (ffn_sc.bank) {
+                launch_steer_apply_hc(false, eng->d_R, E, hc, T2, ffn_sc, eng->stream);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
 
         if (record_df_taps && (il + 1u) == eng->cfg.num_layers && il < eng->dflash2_tap_slot.size()) {
             const int32_t slot = eng->dflash2_tap_slot[il];
@@ -13837,6 +14076,7 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
     if (!eng || !slot_ids || !input_tokens || !out_tok0 || !out_tok1 || !out_count) return false;
     if (!eng->batch_mtp_ready || eng->opts.mtp_depth == 0u || B < 2u || B > eng->mtp_batch_cap) return false;
     StreamSyncOnFail sync_guard{eng, false};
+    sync_slot_steering_async(eng, false);
 
     bool all_greedy = true;
     for (uint32_t i = 0u; i < B; ++i) {
@@ -14630,7 +14870,12 @@ static bool enqueue_serving_batch_df_verify_trunk(
             if (!run_ple_block_serving_batch_df_verify(eng, eng->d_R, B, W, eng->d_batch_df_vst->vtoks)) return false;
         }
 
-        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T, true, false)) return false;
+        SteerLaunchCtx prev_ffn_sc{};
+        if (eng->steer_bank_ready && il > 0u && !(lw.has_ple && eng->ple.ngram_table != nullptr)) {
+            prev_ffn_sc = make_steer_ctx(eng, il - 1u, 0u, eng->d_serving_batch_df_in->slot_ids, B, 0u, true);
+        }
+        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, T, true, false, false, false, nullptr, false,
+                        prev_ffn_sc.bank ? &prev_ffn_sc : nullptr)) return false;
 
         if (record_df_taps && eng->d_dflash2_taps && il > 0u && (il - 1u) < eng->dflash2_tap_slot.size()) {
             const int32_t slot = eng->dflash2_tap_slot[il - 1u];
@@ -14648,13 +14893,24 @@ static bool enqueue_serving_batch_df_verify_trunk(
             if (!run_gdn_block_serving_batch_df_verify(eng, il, lw.gdn, B, W)) return false;
         }
 
+        const SteerLaunchCtx attn_sc = make_steer_ctx(eng, il, 1u, eng->d_serving_batch_df_in->slot_ids, B, 0u, true);
         launch_hc_combine_and_norm(
             eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
-            E, hc, T, eng->cfg.rms_norm_eps, eng->stream);
+            E, hc, T, eng->cfg.rms_norm_eps, eng->stream,
+            attn_sc.bank ? &attn_sc : nullptr);
         CUDA_CHECK(cudaGetLastError());
 
         if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, T, true, true)) return false;
         if (!run_moe_block(eng, eng->d_R, lw.moe, T)) return false;
+        if (eng->steer_bank_ready &&
+            (((il + 1u) == eng->cfg.num_layers) ||
+             (eng->layers[il + 1u].has_ple && eng->ple.ngram_table != nullptr))) {
+            const SteerLaunchCtx ffn_sc = make_steer_ctx(eng, il, 0u, eng->d_serving_batch_df_in->slot_ids, B, 0u, true);
+            if (ffn_sc.bank) {
+                launch_steer_apply_hc(false, eng->d_R, E, hc, T, ffn_sc, eng->stream);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
 
         if (record_df_taps && eng->d_dflash2_taps && (il + 1u) == eng->cfg.num_layers && il < eng->dflash2_tap_slot.size()) {
             const int32_t slot = eng->dflash2_tap_slot[il];
@@ -15138,6 +15394,7 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
     if (!eng || !slot_ids || !input_tokens || !max_emit_per_slot || !out_tokens_8x || !out_count) return false;
     if (!eng->batch_df_ready || B < 1u || B > eng->df_batch_cap) return false;
     StreamSyncOnFail sync_guard{eng, false};
+    sync_slot_steering_async(eng, false);
 
     bool all_greedy = true;
     uint32_t max_rem  = 0u;
@@ -15520,6 +15777,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
     emitted_out.clear();
     if (!eng || max_emit == 0u || eng->pos >= eng->opts.max_ctx) return false;
     StreamSyncOnFail sync_guard{eng, false};
+    sync_slot_steering_async(eng, false);
     eng->pos = eng->session_pos[0];
     const uint32_t room = eng->opts.max_ctx - eng->pos;
     const bool is_greedy = (!sampling) || sampling_is_greedy(*sampling);
@@ -16361,4 +16619,144 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
     if (out_warmup_ms) *out_warmup_ms = (now_sec() - t0) * 1e3;
     sync_guard.ok = true;
     return true;
+}
+
+/* ============================================================================
+ * Public Runtime Activation Steering (.svec) APIs
+ * ============================================================================ */
+
+bool qwen4_engine_has_steering(const Qwen4Engine* eng) {
+    return eng && eng->steer_bank_ready && eng->h_steer_bank.num_vecs > 0u;
+}
+
+uint32_t qwen4_engine_num_steering_vectors(const Qwen4Engine* eng) {
+    return (eng && eng->steer_bank_ready) ? eng->h_steer_bank.num_vecs : 0u;
+}
+
+const std::vector<sparkles::SteeringVectorInfo>& qwen4_engine_steering_vectors(const Qwen4Engine* eng) {
+    static const std::vector<sparkles::SteeringVectorInfo> empty;
+    return eng ? eng->steer_vec_infos : empty;
+}
+
+bool qwen4_engine_load_steering_vec(Qwen4Engine* eng, const char* svec_path, std::string* err) {
+    auto fail = [&](const std::string& msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+    if (!eng || !svec_path || !svec_path[0]) return fail("Invalid engine or .svec path");
+    if (eng->h_steer_bank.num_vecs >= STEER_MAX_VECS) {
+        return fail("Maximum preloaded .svec vectors reached (" + std::to_string(STEER_MAX_VECS) + ")");
+    }
+
+    sparkles::SvecFile sf{};
+    std::string lerr;
+    if (!sparkles::load_svec_file(svec_path, sf, &lerr)) {
+        return fail(lerr);
+    }
+    if (sf.header.num_layers != eng->cfg.num_layers) {
+        return fail("Steering vector '" + sf.name + "' num_layers=" + std::to_string(sf.header.num_layers) +
+                    " != model num_layers=" + std::to_string(eng->cfg.num_layers));
+    }
+    if (sf.header.hidden_size != eng->cfg.hidden_size) {
+        return fail("Steering vector '" + sf.name + "' hidden_size=" + std::to_string(sf.header.hidden_size) +
+                    " != model hidden_size=" + std::to_string(eng->cfg.hidden_size));
+    }
+    for (const auto& ex : eng->steer_vec_infos) {
+        if (ex.name == sf.name) {
+            return fail("Duplicate steering vector name '" + sf.name + "'");
+        }
+    }
+
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+    /* Allocate device steering bank & per-slot control buffers lazily on first .svec load */
+    if (!eng->d_steer_bank) {
+        if (!dev_alloc(eng, &eng->d_steer_bank, 1u, true)) return fail("OOM allocating DeviceSteerBank");
+    }
+    if (!eng->d_slot_steer) {
+        if (!dev_alloc(eng, &eng->d_slot_steer, MAX_BATCH_SESSIONS, true)) return fail("OOM allocating d_slot_steer");
+    }
+    if (!eng->h_slot_steer_pinned) {
+        if (cudaMallocHost(&eng->h_slot_steer_pinned, MAX_BATCH_SESSIONS * sizeof(SlotSteerCfg)) != cudaSuccess) {
+            return fail("OOM allocating pinned h_slot_steer_pinned");
+        }
+        eng->owned_host_ptrs.push_back(eng->h_slot_steer_pinned);
+        for (uint32_t s = 0u; s < MAX_BATCH_SESSIONS; ++s) {
+            eng->h_slot_steer_pinned[s] = eng->h_slot_steer_decode[s];
+        }
+        CUDA_CHECK(cudaMemcpy(eng->d_slot_steer, eng->h_slot_steer_pinned,
+                              MAX_BATCH_SESSIONS * sizeof(SlotSteerCfg), cudaMemcpyHostToDevice));
+    }
+    if (!eng->d_ragged_tok_slot && eng->T_cap > 0u) {
+        if (!dev_alloc(eng, &eng->d_ragged_tok_slot, eng->T_cap, true)) return fail("OOM allocating d_ragged_tok_slot");
+    }
+    if (!eng->h_ragged_tok_slot_pinned && eng->T_cap > 0u) {
+        if (cudaMallocHost(&eng->h_ragged_tok_slot_pinned, (size_t)eng->T_cap * sizeof(uint32_t)) != cudaSuccess) {
+            return fail("OOM allocating pinned h_ragged_tok_slot_pinned");
+        }
+        eng->owned_host_ptrs.push_back(eng->h_ragged_tok_slot_pinned);
+    }
+
+    __nv_bfloat16* d_ffn = nullptr;
+    __nv_bfloat16* d_attn = nullptr;
+    if (!sf.ffn_bf16.empty()) {
+        if (!dev_alloc(eng, &d_ffn, sf.ffn_bf16.size(), false)) return fail("OOM allocating .svec FFN payload");
+        CUDA_CHECK(cudaMemcpy(d_ffn, sf.ffn_bf16.data(), sf.ffn_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    }
+    if (!sf.attn_bf16.empty()) {
+        if (!dev_alloc(eng, &d_attn, sf.attn_bf16.size(), false)) return fail("OOM allocating .svec Attn payload");
+        CUDA_CHECK(cudaMemcpy(d_attn, sf.attn_bf16.data(), sf.attn_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    }
+
+    const uint32_t vid = eng->h_steer_bank.num_vecs;
+    DeviceSteerVecDesc& vd = eng->h_steer_bank.vecs[vid];
+    vd.ffn_data        = d_ffn;
+    vd.attn_data       = d_attn;
+    vd.ffn_layer_mask  = sf.header.ffn_layer_mask;
+    vd.attn_layer_mask = sf.header.attn_layer_mask;
+    vd.rank            = sf.header.rank;
+    vd.hidden_size     = sf.header.hidden_size;
+
+    eng->h_steer_bank.union_ffn_mask  |= sf.header.ffn_layer_mask;
+    eng->h_steer_bank.union_attn_mask |= sf.header.attn_layer_mask;
+    eng->h_steer_bank.num_vecs         = vid + 1u;
+    CUDA_CHECK(cudaMemcpy(eng->d_steer_bank, &eng->h_steer_bank, sizeof(DeviceSteerBank), cudaMemcpyHostToDevice));
+
+    sparkles::SteeringVectorInfo info{};
+    info.id              = (int32_t)vid;
+    info.name            = sf.name;
+    info.num_layers      = sf.header.num_layers;
+    info.hidden_size     = sf.header.hidden_size;
+    info.rank            = sf.header.rank;
+    info.ffn_layer_mask  = sf.header.ffn_layer_mask;
+    info.attn_layer_mask = sf.header.attn_layer_mask;
+    info.orthonormalized = (sf.header.flags & sparkles::SVEC_FLAG_ORTHONORMALIZED) != 0u;
+    eng->steer_vec_infos.push_back(std::move(info));
+
+    eng->steer_bank_ready = true;
+    eng->slot_steer_dirty = true;
+    return true;
+}
+
+void qwen4_engine_set_slot_steering(Qwen4Engine* eng,
+                                    uint32_t sess,
+                                    int32_t vector_id,
+                                    float proj_scale,
+                                    float add_scale,
+                                    bool active,
+                                    bool prefill_active)
+{
+    if (!eng || sess >= MAX_BATCH_SESSIONS) return;
+    const SlotSteerCfg dec{vector_id, proj_scale, add_scale, active ? 1u : 0u};
+    const SlotSteerCfg pre{vector_id, proj_scale, add_scale, (active && prefill_active) ? 1u : 0u};
+    const SlotSteerCfg& od = eng->h_slot_steer_decode[sess];
+    const SlotSteerCfg& op = eng->h_slot_steer_prefill[sess];
+    if (od.vector_id != dec.vector_id || od.proj_scale != dec.proj_scale ||
+        od.add_scale != dec.add_scale || od.flags != dec.flags ||
+        op.vector_id != pre.vector_id || op.proj_scale != pre.proj_scale ||
+        op.add_scale != pre.add_scale || op.flags != pre.flags) {
+        eng->h_slot_steer_decode[sess]  = dec;
+        eng->h_slot_steer_prefill[sess] = pre;
+        eng->slot_steer_dirty = true;
+    }
 }

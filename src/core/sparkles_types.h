@@ -4,6 +4,7 @@
  * (sparkles_scheduler, sparkles_server) and every bespoke model backend.
  */
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -16,6 +17,55 @@ struct SamplingParams {
     uint32_t top_k       = 0u;   /* 0 disables, 1 => greedy */
     uint64_t seed        = 42ull;
     uint64_t counter     = 0ull;
+};
+
+/* Per-request runtime activation steering control (.svec). */
+struct SteeringParams {
+    int32_t vector_id   = -1;    /* -1 = unsteered, 0..7 = preloaded .svec index */
+    float   proj_scale  = 0.0f;  /* directional projection scale (0 disables) */
+    float   add_scale   = 0.0f;  /* additive steering scale (0 disables) */
+    bool    tool_safe   = true;  /* auto-pause steering inside <tool_call>...</tool_call> */
+    bool    think_safe  = false; /* auto-pause steering inside <think>...</think> */
+    bool    decode_only = true;  /* true: keep prompt prefill unsteered for 100% Radix cache sharing */
+
+    bool is_enabled() const {
+        return vector_id >= 0 && (proj_scale != 0.0f || add_scale != 0.0f);
+    }
+
+    /* Compact key isolating Radix prefix-cache entries when decode_only == false.
+     * Unsteered and decode_only==true requests all map to SteeringPrefillKey{}. */
+    struct PrefillCacheKey {
+        int32_t vector_id = -1;
+        int32_t q_proj    = 0; /* round(proj_scale * 10000) */
+        int32_t q_add     = 0; /* round(add_scale  * 10000) */
+
+        bool operator==(const PrefillCacheKey& o) const {
+            return vector_id == o.vector_id && q_proj == o.q_proj && q_add == o.q_add;
+        }
+        bool operator!=(const PrefillCacheKey& o) const { return !(*this == o); }
+        bool is_steered() const { return vector_id >= 0 && (q_proj != 0 || q_add != 0); }
+    };
+
+    PrefillCacheKey prefill_cache_key() const {
+        if (!is_enabled() || decode_only) return PrefillCacheKey{};
+        PrefillCacheKey k{};
+        k.vector_id = vector_id;
+        k.q_proj    = (int32_t)std::llround((double)proj_scale * 10000.0);
+        k.q_add     = (int32_t)std::llround((double)add_scale  * 10000.0);
+        if (k.q_proj == 0 && k.q_add == 0) return PrefillCacheKey{};
+        return k;
+    }
+};
+
+struct SteeringVectorInfo {
+    int32_t     id              = -1;
+    std::string name;
+    uint32_t    num_layers      = 0u;
+    uint32_t    hidden_size     = 0u;
+    uint32_t    rank            = 0u;
+    uint64_t    ffn_layer_mask  = 0ull;
+    uint64_t    attn_layer_mask = 0ull;
+    bool        orthonormalized = false;
 };
 
 struct RaggedChunkItem {

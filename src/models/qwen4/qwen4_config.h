@@ -258,6 +258,11 @@ struct Qwen4RuntimeOptions {
     uint64_t seed             = 42;
     std::vector<uint32_t> debug_probe_positions;
     bool     kv_nvfp4         = false; /* Store QSA K/V cache in QAT-native NVFP4 (VEC16_UE4M3 + FP32 head scale) */
+    /* Runtime Activation Steering (.svec) */
+    std::vector<std::string> steering_vec_paths;   /* Up to 8 preloaded .svec files */
+    float                    steering_default_proj = 0.0f;
+    float                    steering_default_add  = 0.0f;
+    bool                     steering_decode_only  = true;
 };
 
 using Qwen4SamplingParams = sparkles::SamplingParams;
@@ -529,3 +534,16 @@ bool qwen4_engine_sample_spec_verify_gpu(Qwen4Engine* eng,
                                          uint32_t B,
                                          const Qwen4SamplingParams* params,
                                          int32_t* out_tokens);
+
+/* Runtime Activation Steering (.svec) APIs */
+bool     qwen4_engine_has_steering(const Qwen4Engine* eng);
+uint32_t qwen4_engine_num_steering_vectors(const Qwen4Engine* eng);
+const std::vector<sparkles::SteeringVectorInfo>& qwen4_engine_steering_vectors(const Qwen4Engine* eng);
+bool     qwen4_engine_load_steering_vec(Qwen4Engine* eng, const char* svec_path, std::string* err = nullptr);
+void     qwen4_engine_set_slot_steering(Qwen4Engine* eng,
+                                        uint32_t sess,
+                                        int32_t vector_id,
+                                        float proj_scale,
+                                        float add_scale,
+                                        bool active,
+                                        bool prefill_active = false);
