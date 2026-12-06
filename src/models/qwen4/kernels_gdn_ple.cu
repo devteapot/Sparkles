@@ -2151,8 +2151,6 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_prep_wu_f16_kernel(
     __shared__ float  s_G[32];
     __shared__ float  s_beta[32];
     __shared__ float  s_beta_expG[32];
-    __shared__ float  s_expG[32];
-    __shared__ float  s_invExpG[32];
     __shared__ union {
         float  s_A[32][33];                  /* 4.2 KiB (steps 2-3) */
         alignas(16) __half s_out[32][136];   /* 8.7 KiB (coalesced uint4 W_out/U0_out staging!) */
@@ -2180,52 +2178,28 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_prep_wu_f16_kernel(
             const float prev = __shfl_up_sync(0xffffffffu, cg, off);
             if (lane >= (uint32_t)off) cg += prev;
         }
-        const float eg = expf(cg);
         s_G[tid]         = cg;
         s_beta[tid]      = bt;
-        s_expG[tid]      = eg;
-        s_invExpG[tid]   = (cg > -80.0f) ? fast_rcp_f32(eg) : 0.0f;
-        s_beta_expG[tid] = bt * eg;
+        s_beta_expG[tid] = bt * expf(cg);
         d_G[((uint64_t)c * Hv + h) * 32ull + tid] = cg;
     }
     __syncthreads();
 
-    /* 2. Build strictly-lower A[i][j] and output decayed QK_dec[i][j] (vectorized float4/uint2 + 16x fewer expf!) */
+    /* 2. Build strictly-lower A[i][j] and output decayed QK_dec[i][j] */
     const float* kk_in = d_gram + ((uint64_t)(c * Hk + kh) * 2ull + 0ull) * 1024ull;
     const float* qk_in = d_gram + ((uint64_t)(c * Hk + kh) * 2ull + 1ull) * 1024ull;
     __half* qk_dec_out = d_QK_dec + ((uint64_t)c * Hv + h) * 1024ull;
-    const bool fast_ed = (valid > 0u && s_G[valid - 1u] > -80.0f);
 
-    #pragma unroll
-    for (uint32_t idx4 = tid; idx4 < 256u; idx4 += 128u) {
-        const uint32_t i  = idx4 >> 3;
-        const uint32_t j0 = (idx4 & 7u) * 4u;
-        if (i < valid && j0 <= i) {
-            const float4 kkv = ((const float4*)kk_in)[idx4];
-            const float4 qkv = ((const float4*)qk_in)[idx4];
-            const float bi = s_beta[i];
-            const float gi = s_G[i];
-            const float egi = s_expG[i];
-            auto calc_ed = [&](uint32_t j) -> float {
-                return fast_ed ? (egi * s_invExpG[j]) : expf(gi - s_G[j]);
-            };
-            const float ed0 = calc_ed(j0 + 0u);
-            const float ed1 = (j0 + 1u <= i) ? calc_ed(j0 + 1u) : 0.0f;
-            const float ed2 = (j0 + 2u <= i) ? calc_ed(j0 + 2u) : 0.0f;
-            const float ed3 = (j0 + 3u <= i) ? calc_ed(j0 + 3u) : 0.0f;
-            u_ao.s_A[i][j0 + 0u] = (j0 + 0u < i) ? (bi * ed0 * kkv.x) : 0.0f;
-            u_ao.s_A[i][j0 + 1u] = (j0 + 1u < i) ? (bi * ed1 * kkv.y) : 0.0f;
-            u_ao.s_A[i][j0 + 2u] = (j0 + 2u < i) ? (bi * ed2 * kkv.z) : 0.0f;
-            u_ao.s_A[i][j0 + 3u] = (j0 + 3u < i) ? (bi * ed3 * kkv.w) : 0.0f;
-            const uint32_t p01 = pack_f16x2_clamped(qkv.x * ed0, (j0 + 1u <= i) ? (qkv.y * ed1) : 0.0f);
-            const uint32_t p23 = pack_f16x2_clamped((j0 + 2u <= i) ? (qkv.z * ed2) : 0.0f, (j0 + 3u <= i) ? (qkv.w * ed3) : 0.0f);
-            ((uint2*)qk_dec_out)[idx4] = make_uint2(p01, p23);
+    for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
+        const uint32_t i = idx >> 5;
+        const uint32_t j = idx & 31u;
+        if (i < valid && j <= i) {
+            const float ed = expf(s_G[i] - s_G[j]);
+            u_ao.s_A[i][j] = (j < i) ? (s_beta[i] * ed * kk_in[idx]) : 0.0f;
+            qk_dec_out[idx] = __float2half_rn(fminf(fmaxf(qk_in[idx] * ed, -65500.0f), 65500.0f));
         } else {
-            u_ao.s_A[i][j0 + 0u] = 0.0f;
-            u_ao.s_A[i][j0 + 1u] = 0.0f;
-            u_ao.s_A[i][j0 + 2u] = 0.0f;
-            u_ao.s_A[i][j0 + 3u] = 0.0f;
-            ((uint2*)qk_dec_out)[idx4] = make_uint2(0u, 0u);
+            u_ao.s_A[i][j] = 0.0f;
+            qk_dec_out[idx] = __float2half_rn(0.0f);
         }
     }
     __syncthreads();

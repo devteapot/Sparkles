@@ -2181,12 +2181,12 @@ static __global__ void __launch_bounds__(128) gemv_hc_up_mix_fp8_tc_v8_kernel(
         const uint32_t tok0 = (uint32_t)mt * 8u + 2u * t;
         const uint32_t tok1 = tok0 + 1u;
         if (valid_e0) {
-            if (tok0 < T) smem.mix[nw][tok0][g] = dev_sigmoid(d[mt][0] * sc0);
-            if (tok1 < T) smem.mix[nw][tok1][g] = dev_sigmoid(d[mt][1] * sc0);
+            if (tok0 < T) smem.mix[nw][tok0][g] = fast_sigmoid_f32(d[mt][0] * sc0);
+            if (tok1 < T) smem.mix[nw][tok1][g] = fast_sigmoid_f32(d[mt][1] * sc0);
         }
         if (valid_e1) {
-            if (tok0 < T) smem.mix[nw][tok0][g + 8u] = dev_sigmoid(d[mt][2] * sc1);
-            if (tok1 < T) smem.mix[nw][tok1][g + 8u] = dev_sigmoid(d[mt][3] * sc1);
+            if (tok0 < T) smem.mix[nw][tok0][g + 8u] = fast_sigmoid_f32(d[mt][2] * sc1);
+            if (tok1 < T) smem.mix[nw][tok1][g + 8u] = fast_sigmoid_f32(d[mt][3] * sc1);
         }
     }
     __syncthreads();
@@ -2474,7 +2474,7 @@ static __global__ void __launch_bounds__(128) hc_down_act_inject_tc_batch_k256_k
 
     if (s_is_last) {
         const uint64_t bbase = (uint64_t)bid * split_k * slot_elems;
-        const float inv_hc = 1.0f / (float)hc;
+        const float inv_hc = fast_rcp_f32((float)hc);
         for (uint32_t idx = tid; idx < (uint32_t)M_MAX * 32u; idx += 128u) {
             const uint32_t r_loc = idx & 31u;
             const uint32_t tok   = idx >> 5;
@@ -2485,7 +2485,7 @@ static __global__ void __launch_bounds__(128) hc_down_act_inject_tc_batch_k256_k
                     total += partials[bbase + (uint64_t)s * slot_elems + idx];
                 }
                 if (!is_inj) {
-                    lo_out[(uint64_t)tok * rank + r] = dev_silu(total * down_scales[r] * inv_hc);
+                    lo_out[(uint64_t)tok * rank + r] = fast_silu_f32(total * down_scales[r] * inv_hc);
                 } else if (inj_out != nullptr) {
                     inj_out[(uint64_t)tok * hc + r] = total;
                 }
@@ -2645,7 +2645,7 @@ static __global__ void __launch_bounds__(128) hc_down_act_inject_tc_batch_kernel
 
     if (s_is_last) {
         const uint64_t bbase = (uint64_t)bid * split_k * slot_elems;
-        const float inv_hc = 1.0f / (float)hc;
+        const float inv_hc = fast_rcp_f32((float)hc);
         for (uint32_t idx = tid; idx < (uint32_t)M_MAX * 64u; idx += 128u) {
             const uint32_t r_loc = idx & 63u;
             const uint32_t tok   = idx >> 6;
@@ -2656,7 +2656,7 @@ static __global__ void __launch_bounds__(128) hc_down_act_inject_tc_batch_kernel
                     total += partials[bbase + (uint64_t)s * slot_elems + idx];
                 }
                 if (!is_inj) {
-                    lo_out[(uint64_t)tok * rank + r] = dev_silu(total * down_scales[r] * inv_hc);
+                    lo_out[(uint64_t)tok * rank + r] = fast_silu_f32(total * down_scales[r] * inv_hc);
                 } else if (inj_out != nullptr) {
                     inj_out[(uint64_t)tok * hc + r] = total;
                 }
