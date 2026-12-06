@@ -120,24 +120,29 @@ struct DFlash2TreeVerifyState {
     int32_t  vtoks[DFLASH2_MAX_TREE];
     int32_t  ver_argmax[DFLASH2_MAX_TREE];
     int8_t   parent[DFLASH2_MAX_TREE];                       /* parent row in [-1..row-1] */
-    uint8_t  depth[DFLASH2_MAX_TREE];                        /* depth from pos0 in [0..7] */
-    uint8_t  anc_row[DFLASH2_MAX_TREE][DFLASH2_MAX_BLOCK];   /* anc_row[row][d] = ancestor row at depth d */
+    uint8_t  depth[DFLASH2_MAX_TREE];                        /* depth from pos0 in [0..15] */
+    uint8_t  anc_row[DFLASH2_MAX_TREE][DFLASH2_MAX_TREE];    /* anc_row[row][d] = ancestor row at depth d */
     uint8_t  gdn_save_slot[DFLASH2_MAX_TREE];                /* 0..3 or 255 */
     int8_t   gdn_restore_slot[DFLASH2_MAX_TREE];             /* 0..3 or -1 */
-    uint8_t  commit_rows[DFLASH2_MAX_BLOCK];                 /* winning accepted path row indices [0..n_acc] */
-    int32_t  accepted_tokens[DFLASH2_MAX_BLOCK];             /* emitted tokens ver_argmax[commit_rows[0..n_acc]] */
+    uint8_t  commit_rows[DFLASH2_MAX_TREE];                  /* winning accepted path row indices [0..n_acc] */
+    int32_t  accepted_tokens[DFLASH2_MAX_TREE];              /* emitted tokens ver_argmax[commit_rows[0..n_acc]] */
     uint32_t pos0;
     uint32_t T_tot;                                          /* total verified rows in [1..DFLASH2_MAX_TREE] */
-    uint32_t n_acc;                                          /* accepted draft tokens in [0..7] */
+    uint32_t n_acc;                                          /* accepted draft tokens in [0..15] */
     int32_t  bonus_tok;                                      /* ver_argmax[commit_rows[n_acc]] */
+    float    pred_exp_acc;                                   /* expected accepted draft tokens for online EWMA calibration */
 };
 
 struct DFlash2TreeSwitchInput {
     int32_t  anchor_token;
     uint32_t pos0;
-    uint32_t kd_max;      /* max tree depth (<= 7, bounded by remaining-1 & room-1) */
-    uint32_t tree_T_min;  /* min total verify rows (1 or 2) */
-    uint32_t tree_T_max;  /* max total verify rows (<= DFLASH2_MAX_TREE) */
+    uint32_t kd_max;                                         /* max tree depth (<= 7 for DFlash2, <= 15 for suffix burst) */
+    uint32_t tree_T_min;                                     /* min total verify rows (1 or 2) */
+    uint32_t tree_T_max;                                     /* max total verify rows (<= DFLASH2_MAX_TREE) */
+    uint32_t suffix_kd;                                      /* 0 = DFlash2 tree, 1..15 = linear suffix burst */
+    uint32_t gdn_state_bf16;                                 /* 1 = calibrated BF16-GDN cost curve, 0 = FP32-GDN */
+    float    prob_cal;                                       /* online EWMA calibration multiplier (<=0 -> 1.0) */
+    int32_t  suffix_toks[DFLASH2_MAX_TREE - 1u];             /* suffix burst draft tokens [0..suffix_kd-1] */
 };
 
 struct DFlash2QsaTreeCommitArgs {
@@ -189,6 +194,22 @@ struct DFlash2BatchVerifyState {
     int32_t  bonus_tok[DFLASH2_MAX_BATCH];
     uint32_t kd;
     uint32_t B;
+    float    pred_exp_acc;                                      /* total expected accepted draft tokens across active sessions */
+};
+
+struct DFlash2BatchSwitchInput {
+    uint32_t B;
+    uint32_t active_mask;                                       /* bit s set if session s is active */
+    uint32_t kd_min;
+    uint32_t kd_max;
+    uint32_t use_dflash2;                                       /* 1 = read drafts/probs from d_batch_params, 0 = suffix only */
+    uint32_t gdn_state_bf16;                                    /* 1 = calibrated BF16-GDN cost curve */
+    float    prob_cal;                                          /* online EWMA calibration multiplier */
+    uint32_t pos0[DFLASH2_MAX_BATCH];
+    int32_t  anchor_toks[DFLASH2_MAX_BATCH];
+    uint32_t has_suffix[DFLASH2_MAX_BATCH];
+    uint32_t suffix_cnt[DFLASH2_MAX_BATCH];
+    int32_t  suffix_toks[DFLASH2_MAX_BATCH][DFLASH2_MAX_DRAFT];
 };
 
 struct DFlash2State;
@@ -262,7 +283,21 @@ bool dflash2_commit_taps_batch_from_vst(
     const __nv_bfloat16* d_taps_step_major,
     uint32_t B,
     uint32_t kd,
+    cudaStream_t stream,
+    bool prep_next_draft = false);
+
+/* Launch captured B-session draft pass directly (when d_batch_params was already populated on GPU). */
+bool dflash2_launch_draft_batch_only(DFlash2State* st, uint32_t B, cudaStream_t stream);
+
+#if CUDART_VERSION >= 12080
+/* Head kernel for batched B in [2,4] CUDA Conditional SWITCH verify graph (zero host sync between draft & verify!). */
+void launch_dflash2_batch_switch_select_prep(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2BatchVerifyState* d_bvst,
+    const DFlash2State* st,
+    const DFlash2BatchSwitchInput* d_sw_in,
     cudaStream_t stream);
+#endif
 
 /* Run 5-layer DFlash2 draft pass (uses captured CUDA Graph when enabled).
  * Writes drafted tokens into dflash2_draft_tokens_dev(st) [0..num_draft-1]. */

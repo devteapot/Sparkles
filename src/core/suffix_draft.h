@@ -14,7 +14,7 @@
 namespace sparkles {
 
 struct SuffixMatch {
-    static constexpr int MAX_TOKENS = 7;
+    static constexpr int MAX_TOKENS = 15;
     int32_t tokens[MAX_TOKENS] = {};
     int count = 0;
     int match_len = 0;
