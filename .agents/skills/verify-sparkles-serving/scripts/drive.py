@@ -1665,7 +1665,12 @@ def main() -> int:
     ap.add_argument("--rex-session", default="sparkles", help="Rex session name (default: sparkles)")
     ap.add_argument("--watch-tui", dest="watch_tui", action="store_true", default=None, help="Attach live native OpenCode TUI for wave spotlight session (default ON with --rex)")
     ap.add_argument("--no-watch-tui", dest="watch_tui", action="store_false", help="Disable live OpenCode TUI split even when --rex is set")
-    ap.add_argument("--tui-mode", default="full", choices=["full", "mini"], help="Live OpenCode TUI flavor (full or mini)")
+    ap.add_argument(
+        "--tui-mode",
+        default="grid",
+        choices=["grid", "full", "compact", "mini"],
+        help="Live Rex TUI mode (grid, full, compact, or mini)",
+    )
     ap.add_argument("--keep-open-on-fail", dest="keep_open_on_fail", action="store_true", default=True, help="Keep Rex panes open on failure")
     ap.add_argument("--no-keep-open-on-fail", dest="keep_open_on_fail", action="store_false", help="Close Rex panes even on failure")
     args = ap.parse_args()

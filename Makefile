@@ -40,7 +40,7 @@ SERVING_HEADERS := \
 CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)
 
-.PHONY: all server serve clean test test-serving test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest
+.PHONY: all server serve clean test test-serving test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase
 
 CANONICAL_MODEL ?= models/qwen4_recipe_b_plus_h2.q4gb10
 
@@ -104,7 +104,12 @@ EVIDENCE_DIR    ?=
 REX             ?= 0
 REX_SESSION     ?= sparkles
 WATCH_TUI       ?= 1
-TUI_MODE        ?= full
+TUI_MODE        ?= grid
+SHOWCASE_URL    ?= http://127.0.0.1:8000
+SHOWCASE_ARGS   ?=
+
+rex-showcase:
+	python3 tools/rex_showcase.py --server-url $(SHOWCASE_URL) $(SHOWCASE_ARGS)
 
 test-opencode-stress-selftest:
 	python3 $(SKILL_DIR)/opencode_stress.py --self-test
