@@ -1868,8 +1868,8 @@ struct SparklesScheduler::Impl {
             const bool can_spec = (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
             if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx) {
                 const uint32_t rem_emit = ar.spec.max_tokens - ar.generated_count;
-                /* Ensure lookahead KV pages for up to max_block_spec_emit speculative tokens */
-                const uint32_t lookahead = std::min(max_ctx, sl.pos + std::max(8u, caps.max_block_spec_emit));
+                /* Ensure lookahead KV pages for up to max_block_spec_emit / extended suffix burst (<=16) tokens */
+                const uint32_t lookahead = std::min(max_ctx, sl.pos + std::max(16u, caps.max_block_spec_emit));
                 if (ensure_slot_pages(sl, lookahead)) {
                     const uint32_t pos_before = sl.pos;
                     std::vector<int32_t> emitted;

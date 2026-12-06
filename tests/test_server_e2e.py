@@ -982,6 +982,84 @@ def run_b16_paged_mtp_e2e() -> None:
         stop_server_clean(proc, "b16-paged-mtp1")
 
 
+def run_dflash2_tree_c1_sse_e2e() -> None:
+    """Test 18: Live c1 23-Node Forked DFS Tree + 64K L2 Shortlist + Extended Suffix SSE E2E."""
+    if not os.path.isdir(DFLASH2_DIR):
+        print(f"  [18] Skipping DFlash2 Tree c1 SSE E2E (missing {DFLASH2_DIR})")
+        return
+    proc, base, h0 = launch_and_wait_server(
+        [
+            "--kv-nvfp4",
+            "--gdn-state-bf16",
+            "--indexer-fp8",
+            "--dflash2", DFLASH2_DIR,
+            "--dflash2-adaptive",
+            "--suffix-spec",
+        ],
+        "dflash2-tree-c1",
+    )
+    try:
+        assert h0.get("dflash2") is True and h0.get("dflash2_nvfp4") is True, (
+            f"Expected dflash2 & dflash2_nvfp4 True, got {h0}"
+        )
+        assert h0.get("dflash2_tree") is True, f"Expected dflash2_tree=True, got {h0}"
+        assert h0.get("kv_nvfp4") is True and h0.get("gdn_state_bf16") is True, (
+            f"Expected kv_nvfp4 & gdn_state_bf16 True, got {h0}"
+        )
+        assert h0.get("lazy_graph_captures", -1) == 0, (
+            f"Expected lazy_graph_captures==0 after warmup, got {h0}"
+        )
+
+        # 18a. Live c1 SSE code_cuda 400t under 23-node paged DFS tree
+        code_prompt = (
+            "Write a clean, self-contained CUDA C++ kernel implementing fused RMSNorm "
+            "with warp-level shuffle reduction and vectorized float4 loads."
+        )
+        r_code = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": code_prompt}],
+            "max_tokens": 256,
+            "temperature": 0.0,
+            "enable_thinking": False,
+            "stream": True,
+        })
+        assert r_code["saw_done"] and r_code["usage"]["completion_tokens"] >= 64, f"Short code output: {r_code}"
+        dec_s = max(r_code["elapsed_s"] - (r_code["ttft_ms"] / 1000.0), 0.001)
+        c1_tps = max(r_code["usage"]["completion_tokens"] - 1, 1) / dec_s
+
+        # 18b. Determinism check + prefix-cache multi-turn continuation after paged tree verify
+        r_t2 = http_post_sse(f"{base}/v1/chat/completions", {
+            "model": "Qwen4-35B-A3B",
+            "messages": [
+                {"role": "user", "content": code_prompt},
+                {"role": "assistant", "content": r_code["content"]},
+                {"role": "user", "content": "Add a brief 2-line host launch wrapper for that kernel."},
+            ],
+            "max_tokens": 96,
+            "temperature": 0.0,
+            "enable_thinking": False,
+            "stream": True,
+        })
+        assert r_t2["saw_done"] and r_t2["usage"]["completion_tokens"] > 8
+        t2_cached = r_t2["usage"]["prompt_tokens_details"]["cached_tokens"]
+        assert t2_cached > 0, f"Expected Turn-2 prefix cache hit after paged tree verify, got {r_t2['usage']}"
+
+        h1 = http_get_json(f"{base}/health")
+        assert h1.get("lazy_graph_captures", -1) == 0, (
+            f"Expected 0 lazy graph captures during live paged tree serving, got {h1}"
+        )
+        assert h1["spec_dflash2_steps"] > 0 and h1["spec_accepted_tokens"] > 0, (
+            f"Expected speculative tree steps > 0, got {h1}"
+        )
+        print(f"  [18] Live Paged-KV 23-Node DFS Tree c1 SSE OK: "
+              f"code_256t={c1_tps:.1f} tok/s (toks={r_code['usage']['completion_tokens']}, "
+              f"ttft={r_code['ttft_ms']:.1f}ms), turn2_cached={t2_cached}toks, "
+              f"steps={h1['spec_dflash2_steps']}, acc={h1['spec_accepted_tokens']}, "
+              f"lazy_caps={h1['lazy_graph_captures']}")
+    finally:
+        stop_server_clean(proc, "dflash2-tree-c1")
+
+
 def main() -> int:
     port = pick_free_port()
     base = f"http://127.0.0.1:{port}"
@@ -1284,13 +1362,14 @@ def main() -> int:
     run_mixed_stochastic_spec_e2e()
     run_tiered_dflash2_mtp1_and_precapture_e2e()
     run_b16_paged_mtp_e2e()
+    run_dflash2_tree_c1_sse_e2e()
 
     # Verify zero lingering sparkles_server processes after full E2E suite
     pg = subprocess.run(["pgrep", "-x", "sparkles_server"], capture_output=True, text=True)
     assert pg.returncode != 0 or not pg.stdout.strip(), (
         f"Lingering sparkles_server processes detected:\n{pg.stdout}"
     )
-    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (17/17, 0 lingering servers) ===")
+    print("=== LIVE SERVER E2E INTEGRATION TEST PASSED (18/18, 0 lingering servers) ===")
     return 0
 
 

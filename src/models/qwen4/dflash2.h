@@ -173,6 +173,7 @@ struct DFlash2QsaTreeCommitArgs {
     bool                idx_fp8;
     float               rms_norm_eps;
     RopeArgs            rope;
+    const int32_t*      page_table;    /* slot-0 physical page table when paged_kv, else nullptr */
 };
 
 struct DFlash2BatchParams {
@@ -735,7 +736,8 @@ bool launch_dflash2_tree_qsa_attention(
     uint32_t sel_stride,
     uint32_t splits,
     float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* page_table = nullptr);
 
 void launch_dflash2_tree_eval_accept(
     DFlash2TreeVerifyState* d_tvst,

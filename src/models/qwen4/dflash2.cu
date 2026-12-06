@@ -6719,6 +6719,22 @@ dflash2_tree_qsa_patch_boundary_scores_kernel(
     }
 }
 
+static __device__ __forceinline__ uint32_t df2_kv_phys_pos(
+    const int32_t* __restrict__ page_table, uint32_t p)
+{
+    if (!page_table) return p;
+    return ((uint32_t)page_table[p >> KV_PAGE_SHIFT] << KV_PAGE_SHIFT) | (p & KV_PAGE_MASK);
+}
+
+static __device__ __forceinline__ uint32_t df2_bk_phys_idx(
+    const int32_t* __restrict__ page_table, uint32_t b, uint32_t ratio)
+{
+    if (!page_table) return b;
+    const uint32_t bpp = KV_PAGE_TOKENS / ratio;
+    if (bpp == 4u) return ((uint32_t)page_table[b >> 2] << 2) | (b & 3u);
+    return (uint32_t)page_table[b / bpp] * bpp + (b % bpp);
+}
+
 template <int KV_MODE>
 __global__ void __launch_bounds__(256, 4)
 dflash2_tree_qsa_attention_gqa8_d256_kernel(
@@ -6740,7 +6756,8 @@ dflash2_tree_qsa_attention_gqa8_d256_kernel(
     const uint32_t* __restrict__ n_sel,
     const uint32_t* __restrict__ is_sparse,
     const DFlash2TreeVerifyState* __restrict__ tvst,
-    uint32_t H, uint32_t Hkv, uint32_t sel_stride, uint32_t splits, float scale)
+    uint32_t H, uint32_t Hkv, uint32_t sel_stride, uint32_t splits, float scale,
+    const int32_t* __restrict__ page_table = nullptr)
 {
     const uint32_t kh    = blockIdx.x;
     const uint32_t t     = blockIdx.y;
@@ -6798,7 +6815,8 @@ dflash2_tree_qsa_attention_gqa8_d256_kernel(
             if (p <= pos) {
                 ok = 1u;
                 const bool in_tree = (p >= pos0);
-                const uint32_t src_idx = in_tree ? (uint32_t)tvst->anc_row[t][p - pos0] : p;
+                const uint32_t src_idx = in_tree ? (uint32_t)tvst->anc_row[t][p - pos0]
+                                                 : df2_kv_phys_pos(page_table, p);
                 const uint64_t head_slot = (uint64_t)src_idx * Hkv + kh;
                 const void* src_kc = in_tree ? tree_k : kc;
                 const void* src_vc = in_tree ? tree_v : vc;
@@ -7152,9 +7170,10 @@ dflash2_tree_qsa_commit_kv_kernel(
 
     const uint32_t Hkv = a.Hkv;
     const uint32_t D   = a.D;
+    const uint32_t phys_pos    = df2_kv_phys_pos(a.page_table, pos);
     const uint64_t layer_slots = (uint64_t)DFLASH2_MAX_TREE * Hkv;
     const uint64_t src_slot0   = (uint64_t)q * layer_slots + (uint64_t)row * Hkv;
-    const uint64_t dst_slot0   = (uint64_t)pos * Hkv;
+    const uint64_t dst_slot0   = (uint64_t)phys_pos * Hkv;
 
     if constexpr (KV_MODE == 2) {
         const uint32_t row_b = D >> 1;
@@ -7218,7 +7237,8 @@ dflash2_tree_qsa_commit_bk_kernel(
     const float* const* __restrict__ idx_k_norms,
     const DFlash2TreeVerifyState* __restrict__ tvst,
     uint32_t num_qsa, uint32_t Di, uint32_t ratio, uint32_t ik_ring_mask,
-    float rms_norm_eps, RopeArgs rope)
+    float rms_norm_eps, RopeArgs rope,
+    const int32_t* __restrict__ page_table = nullptr)
 {
     const uint32_t q = blockIdx.x;
     const uint32_t d = blockIdx.y;
@@ -7227,6 +7247,7 @@ dflash2_tree_qsa_commit_bk_kernel(
     if (((pos + 1u) % ratio) != 0u) return;
 
     const uint32_t b = (pos + 1u) / ratio - 1u;
+    const uint32_t phys_b = df2_bk_phys_idx(page_table, b, ratio);
     const uint32_t lane = threadIdx.x;
     const float* ik = ik_caches[q];
     const float* gamma = idx_k_norms[q];
@@ -7253,11 +7274,11 @@ dflash2_tree_qsa_commit_bk_kernel(
         for (uint32_t i = lane; i < Di; i += 32u) mx = fmaxf(mx, fabsf(row[i]));
         const float sc = fmaxf(warp_max(mx) * (1.0f / 448.0f), 1e-30f);
         const float inv_s = 1.0f / sc;
-        if (lane == 0u) block_scales[q][b] = sc;
-        uint8_t* dst = (uint8_t*)block_keys[q] + (uint64_t)b * Di;
+        if (lane == 0u) block_scales[q][phys_b] = sc;
+        uint8_t* dst = (uint8_t*)block_keys[q] + (uint64_t)phys_b * Di;
         for (uint32_t i = lane; i < Di; i += 32u) dst[i] = dev_float_to_e4m3_rn(row[i] * inv_s);
     } else {
-        __half* dst = (__half*)block_keys[q] + (uint64_t)b * Di;
+        __half* dst = (__half*)block_keys[q] + (uint64_t)phys_b * Di;
         for (uint32_t i = lane; i < Di; i += 32u) dst[i] = __float2half_rn(row[i]);
     }
 }
@@ -9180,9 +9201,9 @@ void launch_dflash2_tree_switch_select_prep(
     BatchDecodeControl* d_bctrl,
     cudaStream_t stream)
 {
-    const float draft_delta_ms = st->quant_nvfp4 ? 0.0f : 0.75f;
+    const float draft_delta_ms = (st && !st->quant_nvfp4) ? 0.75f : 0.0f;
     dflash2_tree_switch_select_prep_kernel<<<1, 32, 0, stream>>>(
-        cond_handle, d_tvst, st->d_params, d_sw_in, d_ctrl, d_bctrl, draft_delta_ms);
+        cond_handle, d_tvst, st ? st->d_params : nullptr, d_sw_in, d_ctrl, d_bctrl, draft_delta_ms);
 }
 #endif
 
@@ -9194,9 +9215,9 @@ void launch_dflash2_tree_prep_eager(
     BatchDecodeControl* d_bctrl,
     cudaStream_t stream)
 {
-    const float draft_delta_ms = st->quant_nvfp4 ? 0.0f : 0.75f;
+    const float draft_delta_ms = (st && !st->quant_nvfp4) ? 0.75f : 0.0f;
     dflash2_tree_prep_eager_kernel<<<1, 32, 0, stream>>>(
-        d_tvst, st->d_params, d_sw_in, d_ctrl, d_bctrl, draft_delta_ms);
+        d_tvst, st ? st->d_params : nullptr, d_sw_in, d_ctrl, d_bctrl, draft_delta_ms);
 }
 
 void launch_dflash2_tree_ple_hash_gather_verify(
@@ -9320,7 +9341,8 @@ bool launch_dflash2_tree_qsa_attention(
     const int32_t* sel, const uint32_t* n_sel, const uint32_t* is_sparse,
     const DFlash2TreeVerifyState* d_tvst,
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t T,
-    uint32_t sel_stride, uint32_t splits, float scale, cudaStream_t stream)
+    uint32_t sel_stride, uint32_t splits, float scale, cudaStream_t stream,
+    const int32_t* page_table)
 {
     if (D != 256u || H != 8u * Hkv) return false;
     const dim3 grid(Hkv, T, splits);
@@ -9328,17 +9350,17 @@ bool launch_dflash2_tree_qsa_attention(
         dflash2_tree_qsa_attention_gqa8_d256_kernel<2><<<grid, 256, 0, stream>>>(
             partial, q, kc, vc, k_scale, v_scale, k_bscale, v_bscale,
             tree_k_layer, tree_v_layer, tree_ks_layer, tree_vs_layer, tree_kbs_layer, tree_vbs_layer,
-            sel, n_sel, is_sparse, d_tvst, H, Hkv, sel_stride, splits, scale);
+            sel, n_sel, is_sparse, d_tvst, H, Hkv, sel_stride, splits, scale, page_table);
     } else if (kv_mode == 1) {
         dflash2_tree_qsa_attention_gqa8_d256_kernel<1><<<grid, 256, 0, stream>>>(
             partial, q, kc, vc, k_scale, v_scale, k_bscale, v_bscale,
             tree_k_layer, tree_v_layer, tree_ks_layer, tree_vs_layer, tree_kbs_layer, tree_vbs_layer,
-            sel, n_sel, is_sparse, d_tvst, H, Hkv, sel_stride, splits, scale);
+            sel, n_sel, is_sparse, d_tvst, H, Hkv, sel_stride, splits, scale, page_table);
     } else {
         dflash2_tree_qsa_attention_gqa8_d256_kernel<0><<<grid, 256, 0, stream>>>(
             partial, q, kc, vc, k_scale, v_scale, k_bscale, v_bscale,
             tree_k_layer, tree_v_layer, tree_ks_layer, tree_vs_layer, tree_kbs_layer, tree_vbs_layer,
-            sel, n_sel, is_sparse, d_tvst, H, Hkv, sel_stride, splits, scale);
+            sel, n_sel, is_sparse, d_tvst, H, Hkv, sel_stride, splits, scale, page_table);
     }
     dflash2_tree_qsa_attn_merge_kernel<<<dim3(H, T), D, 0, stream>>>(out, partial, gate, H, D, splits);
     return cudaGetLastError() == cudaSuccess;
@@ -9407,11 +9429,11 @@ void launch_dflash2_tree_qsa_commit_kv(
     if (args.idx_fp8) {
         dflash2_tree_qsa_commit_bk_kernel<true><<<grid_kv, 32, 0, stream>>>(
             args.ik_caches, args.block_keys, args.block_scales, args.idx_k_norms, d_tvst,
-            args.num_qsa, args.Di, args.ratio, args.ik_ring_mask, args.rms_norm_eps, args.rope);
+            args.num_qsa, args.Di, args.ratio, args.ik_ring_mask, args.rms_norm_eps, args.rope, args.page_table);
     } else {
         dflash2_tree_qsa_commit_bk_kernel<false><<<grid_kv, 32, 0, stream>>>(
             args.ik_caches, args.block_keys, args.block_scales, args.idx_k_norms, d_tvst,
-            args.num_qsa, args.Di, args.ratio, args.ik_ring_mask, args.rms_norm_eps, args.rope);
+            args.num_qsa, args.Di, args.ratio, args.ik_ring_mask, args.rms_norm_eps, args.rope, args.page_table);
     }
 }
 
