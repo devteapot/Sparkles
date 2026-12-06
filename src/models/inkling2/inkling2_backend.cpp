@@ -55,6 +55,10 @@ public:
     std::vector<HealthField> extra_health_fields() const override {
         std::vector<HealthField> f;
         f.push_back(HealthField::make_bool("kv_fp8", inkling2_engine_is_kv_fp8(eng_)));
+        if (inkling2_engine_is_kv_fp8(eng_)) {
+            f.push_back(HealthField::make_u64("kv_fp8_group_size", 32ull));
+        }
+        f.push_back(HealthField::make_bool("fused_ragged_prefill", true));
         f.push_back(HealthField::make_string("dense_mode",
             inkling2_dense_mode_name(inkling2_engine_dense_mode(eng_))));
         f.push_back(HealthField::make_bool("dspark", inkling2_engine_has_dspark(eng_)));
@@ -117,6 +121,12 @@ public:
                        bool init_spec_slot0) override {
         return inkling2_engine_prefill_chunk_ex(
             eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0);
+    }
+
+    bool prefill_ragged_chunks(uint32_t n_items,
+                               const RaggedChunkItem* items,
+                               int32_t* next_tokens_out) override {
+        return inkling2_engine_prefill_ragged(eng_, n_items, items, next_tokens_out);
     }
 
     bool decode_batch(uint32_t B,

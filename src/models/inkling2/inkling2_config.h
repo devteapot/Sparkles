@@ -151,6 +151,11 @@ bool inkling2_engine_prefill_chunk_ex(Inkling2Engine* eng,
                                       int32_t* next_token_out,
                                       bool init_spec_slot0);
 
+bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
+                                    uint32_t n_items,
+                                    const Inkling2RaggedChunkItem* items,
+                                    int32_t* next_tokens_out);
+
 bool inkling2_engine_decode_slots(Inkling2Engine* eng,
                                   uint32_t B,
                                   const uint32_t* slot_ids,
@@ -185,6 +190,10 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                                      uint64_t* out_accepted,
                                      bool* out_ran_block_verify,
                                      const Inkling2SamplingParams* sampling_params);
+
+/* Adaptive batched speculation (B >= 8) state inspection & deterministic testing controls */
+float inkling2_engine_batch_spec_ema_emit(const Inkling2Engine* eng);
+void  inkling2_engine_set_batch_spec_adaptive_state(Inkling2Engine* eng, float ema_emit, uint32_t probe_ctr);
 
 /* Diagnostic / oracle verification: prefill tokens[0..T-1] on slot 0 and dump FP32 logits
  * [num_eval, 200058] at eval_positions[0..num_eval-1], optionally dumping 48-layer checkpoints. */
