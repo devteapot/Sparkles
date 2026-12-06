@@ -59,29 +59,69 @@ __global__ void __launch_bounds__(128) gemv_nvfp4_2row_kernel(
     #pragma unroll
     for (int t = 0; t < ROWS; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
 
-    for (uint32_t k = lane * 32u; k < K; k += 1024u) {
-        const uint64_t j0 = k >> 4;
-        const uint4 q0 = ld_cs_u4(rq0 + (k >> 1));
-        const float2 s0 = fp8x2_to_f32x2(ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r0, j0, J)));
-        uint4 q1 = q0;
-        float2 s1 = s0;
-        if (has_r1) {
-            q1 = ld_cs_u4(rq1 + (k >> 1));
-            s1 = fp8x2_to_f32x2(ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r1, j0, J)));
+    if constexpr (ROWS >= 4) {
+        /* Hoist SM121 native cvt.rn.bf16x2.e2m1x2 + HMUL2 unpack ONCE across all ROWS tokens! */
+        for (uint32_t k = lane * 32u; k < K; k += 1024u) {
+            const uint64_t j0 = k >> 4;
+            const uint4 q0 = ld_cs_u4(rq0 + (k >> 1));
+            const uint16_t s0_u = ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r0, j0, J));
+            uint4 q1 = q0;
+            uint16_t s1_u = s0_u;
+            if (has_r1) {
+                q1 = ld_cs_u4(rq1 + (k >> 1));
+                s1_u = ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r1, j0, J));
+            }
+            uint32_t s0a, s0b, s1a, s1b;
+            e4m3x2_to_bf16x2_pair_sm121(s0_u, s0a, s0b);
+            e4m3x2_to_bf16x2_pair_sm121(s1_u, s1a, s1b);
+            auto accum_row = [&](uint32_t qw, uint32_t sc, float (&acc)[ROWS], uint32_t koff) {
+                uint32_t w0, w1, w2, w3;
+                e2m1x8_scaled_to_bf16x2x4_sm121(qw, sc, w0, w1, w2, w3);
+                const uint4 wv = make_uint4(w0, w1, w2, w3);
+                #pragma unroll
+                for (int t = 0; t < ROWS; ++t) {
+                    if (t < (int)T) {
+                        const float* xt = x + (uint64_t)t * K + k + koff;
+                        acc[t] += bf16_oct_dot(wv, *(const float4*)(xt + 0u), *(const float4*)(xt + 4u));
+                    }
+                }
+            };
+            accum_row(q0.x, s0a, acc0, 0u);
+            accum_row(q0.y, s0a, acc0, 8u);
+            accum_row(q0.z, s0b, acc0, 16u);
+            accum_row(q0.w, s0b, acc0, 24u);
+            if (has_r1) {
+                accum_row(q1.x, s1a, acc1, 0u);
+                accum_row(q1.y, s1a, acc1, 8u);
+                accum_row(q1.z, s1b, acc1, 16u);
+                accum_row(q1.w, s1b, acc1, 24u);
+            }
         }
-        #pragma unroll
-        for (int t = 0; t < ROWS; ++t) {
-            if (t < (int)T) {
-                const float* xt = x + (uint64_t)t * K + k;
-                const float4 xa0 = *(const float4*)(xt + 0u),  xa1 = *(const float4*)(xt + 4u);
-                const float4 xa2 = *(const float4*)(xt + 8u),  xa3 = *(const float4*)(xt + 12u);
-                const float4 xb0 = *(const float4*)(xt + 16u), xb1 = *(const float4*)(xt + 20u);
-                const float4 xb2 = *(const float4*)(xt + 24u), xb3 = *(const float4*)(xt + 28u);
-                acc0[t] = fmaf(fp4_block16_dot_reg(q0.x, q0.y, xa0, xa1, xa2, xa3), s0.x, acc0[t]);
-                acc0[t] = fmaf(fp4_block16_dot_reg(q0.z, q0.w, xb0, xb1, xb2, xb3), s0.y, acc0[t]);
-                if (has_r1) {
-                    acc1[t] = fmaf(fp4_block16_dot_reg(q1.x, q1.y, xa0, xa1, xa2, xa3), s1.x, acc1[t]);
-                    acc1[t] = fmaf(fp4_block16_dot_reg(q1.z, q1.w, xb0, xb1, xb2, xb3), s1.y, acc1[t]);
+    } else {
+        for (uint32_t k = lane * 32u; k < K; k += 1024u) {
+            const uint64_t j0 = k >> 4;
+            const uint4 q0 = ld_cs_u4(rq0 + (k >> 1));
+            const float2 s0 = fp8x2_to_f32x2(ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r0, j0, J)));
+            uint4 q1 = q0;
+            float2 s1 = s0;
+            if (has_r1) {
+                q1 = ld_cs_u4(rq1 + (k >> 1));
+                s1 = fp8x2_to_f32x2(ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r1, j0, J)));
+            }
+            #pragma unroll
+            for (int t = 0; t < ROWS; ++t) {
+                if (t < (int)T) {
+                    const float* xt = x + (uint64_t)t * K + k;
+                    const float4 xa0 = *(const float4*)(xt + 0u),  xa1 = *(const float4*)(xt + 4u);
+                    const float4 xa2 = *(const float4*)(xt + 8u),  xa3 = *(const float4*)(xt + 12u);
+                    const float4 xb0 = *(const float4*)(xt + 16u), xb1 = *(const float4*)(xt + 20u);
+                    const float4 xb2 = *(const float4*)(xt + 24u), xb3 = *(const float4*)(xt + 28u);
+                    acc0[t] = fmaf(fp4_block16_dot_reg(q0.x, q0.y, xa0, xa1, xa2, xa3), s0.x, acc0[t]);
+                    acc0[t] = fmaf(fp4_block16_dot_reg(q0.z, q0.w, xb0, xb1, xb2, xb3), s0.y, acc0[t]);
+                    if (has_r1) {
+                        acc1[t] = fmaf(fp4_block16_dot_reg(q1.x, q1.y, xa0, xa1, xa2, xa3), s1.x, acc1[t]);
+                        acc1[t] = fmaf(fp4_block16_dot_reg(q1.z, q1.w, xb0, xb1, xb2, xb3), s1.y, acc1[t]);
+                    }
                 }
             }
         }
