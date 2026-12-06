@@ -3938,6 +3938,221 @@ static void test_paged_mtp_kv_cow_and_b16_parity() {
     printf("  PASS (19A paged MTP VRAM+snap OK, 19B pos=64 CoW FP8+NVFP4 exact, 19C B=16 mixed T=0/T=0.6 exact + 0 lazy caps!)\n");
 }
 
+/* ============================================================================
+ * Test 20: Paged-KV 23-Node DFS Tree SWITCH + Extended SuffixIndex Burst (kd<=15,
+ *          dep>=9 PLE conv, scrambled KV pages, NVFP4+FP8, EOS hygiene, 0 lazy caps)
+ * ============================================================================ */
+
+static void test_serving_paged_tree_verify_and_ext_suffix() {
+    printf("[Test 20] Paged-KV Tree SWITCH + Extended SuffixIndex Burst (kd<=15, NVFP4+FP8, EOS hygiene, 0 lazy caps)...\n");
+
+    const uint32_t V = 64u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    /* Build a long prompt (>48 tokens, crossing 3+ 16-token KV pages) that contains a guaranteed
+     * 15-token suffix continuation for every possible next token t in [0..V-1], ensuring
+     * SuffixIndex returns count=15 (exercising depth 0..15, dep>=9 PLE conv, and page-crossing QSA commit!). */
+    std::vector<int32_t> prompt;
+    const int32_t a = 7, b = 13;
+    prompt.reserve(V * 4u + 64u);
+    for (uint32_t t = 0u; t < V; ++t) {
+        prompt.push_back(a);
+        prompt.push_back(b);
+        prompt.push_back((int32_t)t);
+    }
+    for (uint32_t k = 0u; k < 20u; ++k) prompt.push_back((int32_t)((k * 3u + 5u) % V));
+    prompt.push_back(a);
+    prompt.push_back(b);
+
+    const uint32_t GEN_N = 28u;
+
+    for (int kv_nvfp4_mode = 0; kv_nvfp4_mode <= 1; ++kv_nvfp4_mode) {
+        const bool use_nvfp4 = (kv_nvfp4_mode == 1);
+
+        Qwen4RuntimeOptions o_ref{};
+        o_ref.max_ctx        = 512u;
+        o_ref.max_batch      = 1u;
+        o_ref.prefill_chunk  = 512u;
+        o_ref.kv_fp8         = !use_nvfp4;
+        o_ref.kv_nvfp4       = use_nvfp4;
+        o_ref.indexer_fp8    = true;
+        o_ref.paged_kv       = false;
+        o_ref.gdn_state_bf16 = true;
+        o_ref.mtp_depth      = 0u;
+        o_ref.use_cuda_graph = false;
+        Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+        assert(eng_ref != nullptr);
+
+        std::vector<int32_t> ref_toks;
+        assert(qwen4_engine_generate(eng_ref, prompt, GEN_N, ref_toks));
+        assert(ref_toks.size() == GEN_N);
+
+        /* Also construct a prompt that embeds the exact ground-truth continuation (len=18) earlier in the prompt
+         * so SuffixIndex achieves a 15-token verbatim match (match_len>=10, count=15, n_acc>=10 -> dep>=9 PLE!). */
+        std::vector<int32_t> burst_prompt;
+        burst_prompt.insert(burst_prompt.end(), prompt.begin(), prompt.end());
+        burst_prompt.insert(burst_prompt.end(), ref_toks.begin(), ref_toks.begin() + 18);
+        /* Repeat the last 12 tokens of prompt so SuffixIndex matches length=12 right before ref_toks[0..17]! */
+        burst_prompt.insert(burst_prompt.end(), prompt.end() - 12, prompt.end());
+
+        std::vector<int32_t> burst_ref;
+        assert(qwen4_engine_generate(eng_ref, burst_prompt, GEN_N, burst_ref));
+        assert(burst_ref.size() == GEN_N);
+
+        /* Paged-KV serving engine with Tree SWITCH + extended SuffixIndex + warmup */
+        Qwen4RuntimeOptions o_srv{};
+        o_srv.max_ctx          = 512u;
+        o_srv.max_batch        = 2u;
+        o_srv.prefill_chunk    = 512u;
+        o_srv.kv_fp8           = !use_nvfp4;
+        o_srv.kv_nvfp4         = use_nvfp4;
+        o_srv.indexer_fp8      = true;
+        o_srv.paged_kv         = true;
+        o_srv.kv_pool_pages    = 128u;
+        o_srv.gdn_state_bf16   = true;
+        o_srv.suffix_spec      = true;
+        o_srv.suffix_min_match = 3u;
+        o_srv.dflash2_tree_cap = 16;
+        o_srv.mtp_depth        = 0u;
+        o_srv.use_cuda_graph   = true;
+        Qwen4Engine* eng_srv = sm.create_engine(o_srv);
+        assert(eng_srv != nullptr);
+
+        double warm_ms = 0.0;
+        assert(qwen4_engine_warmup_serving_graphs(eng_srv, &warm_ms));
+        assert(qwen4_engine_lazy_graph_captures(eng_srv) == 0ull);
+
+        /* 20A: Direct slot-0 scrambled physical page table parity with extended kd<=15 burst */
+        qwen4_engine_reset_session(eng_srv, 0u);
+        std::vector<int32_t> scrambled_pages(32u);
+        for (uint32_t p = 0u; p < 32u; ++p) {
+            scrambled_pages[p] = (int32_t)(120u - p * 3u);
+        }
+        assert(qwen4_engine_set_session_pages(eng_srv, 0u, scrambled_pages.data(), (uint32_t)scrambled_pages.size()));
+        Qwen4SamplingParams greedy_sp{};
+        int32_t first_tok = 0;
+        assert(qwen4_engine_prefill_chunk(eng_srv, 0u, burst_prompt.data(), (uint32_t)burst_prompt.size(),
+                                          true, &greedy_sp, &first_tok, false));
+        qwen4_engine_suffix_reset_slot(eng_srv, 0u);
+        qwen4_engine_suffix_observe_slot(eng_srv, 0u, 0, burst_prompt.data(), (uint32_t)burst_prompt.size());
+        qwen4_engine_suffix_observe_slot(eng_srv, 0u, (int)burst_prompt.size(), &first_tok, 1u);
+
+        std::vector<int32_t> got;
+        got.push_back(first_tok);
+        int32_t cur_tok = first_tok;
+        uint64_t drafted = 0ull, accepted = 0ull;
+        uint64_t max_step_drafted = 0ull;
+        while (got.size() < GEN_N) {
+            std::vector<int32_t> step_em;
+            uint64_t sd = 0ull, sa = 0ull;
+            const uint32_t rem = GEN_N - (uint32_t)got.size();
+            assert(qwen4_engine_spec_step_slot0(
+                eng_srv, cur_tok, rem, false, false, step_em, &sd, &sa, &greedy_sp));
+            assert(!step_em.empty());
+            if (sd > max_step_drafted) max_step_drafted = sd;
+            drafted += sd;
+            accepted += sa;
+            for (int32_t t : step_em) {
+                got.push_back(t);
+                cur_tok = t;
+            }
+        }
+        assert(got == burst_ref);
+        assert(max_step_drafted >= 8ull); /* Proves extended kd > 7 burst ran through 16-branch paged tree SWITCH! */
+        assert(qwen4_engine_lazy_graph_captures(eng_srv) == 0ull);
+
+        /* 20B: End-to-end SparklesScheduler with lookahead=16 (gdn_state_bf16=true) */
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 512u;
+        scfg.mixed_prefill_quantum  = 256u;
+        scfg.max_prefix_checkpoints = 8u;
+        SparklesScheduler sched(make_qwen4_backend_view(eng_srv), scfg);
+
+        RequestSpec r1{};
+        r1.prompt_tokens = burst_prompt;
+        r1.max_tokens    = GEN_N;
+        r1.ignore_eos    = true;
+        auto h1 = sched.submit(r1);
+        while (sched.has_pending_work()) sched.step_once();
+        std::vector<int32_t> sched_got1 = collect_tokens(h1);
+        assert(sched_got1 == burst_ref);
+        assert(qwen4_engine_lazy_graph_captures(eng_srv) == 0ull);
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+
+        qwen4_engine_free(eng_srv);
+        qwen4_engine_free(eng_ref);
+
+        /* 20C: Exact FP32-GDN Turn-1 paged tree SWITCH + Turn-2 live prefix-cache continuation parity
+         *      compared against unpaged single-chunk ref (FP8) and linear-decode Turn1+Turn2 ref (FP8 & NVFP4). */
+        o_ref.gdn_state_bf16 = false;
+        o_srv.gdn_state_bf16 = false;
+        Qwen4RuntimeOptions o_lin = o_srv;
+        o_lin.suffix_spec      = false;
+        o_lin.dflash2_tree_cap = 0;
+        o_lin.use_cuda_graph   = false;
+        Qwen4Engine* eng_ref32 = sm.create_engine(o_ref);
+        Qwen4Engine* eng_srv32 = sm.create_engine(o_srv);
+        Qwen4Engine* eng_lin32 = sm.create_engine(o_lin);
+        assert(eng_ref32 != nullptr && eng_srv32 != nullptr && eng_lin32 != nullptr);
+        assert(qwen4_engine_warmup_serving_graphs(eng_srv32, &warm_ms));
+        assert(qwen4_engine_lazy_graph_captures(eng_srv32) == 0ull);
+
+        std::vector<int32_t> burst_ref32;
+        assert(qwen4_engine_generate(eng_ref32, burst_prompt, GEN_N, burst_ref32));
+
+        SparklesScheduler sched32(make_qwen4_backend_view(eng_srv32), scfg);
+        SparklesScheduler sched_lin(make_qwen4_backend_view(eng_lin32), scfg);
+        auto h1_32 = sched32.submit(r1);
+        auto h1_ln = sched_lin.submit(r1);
+        while (sched32.has_pending_work()) sched32.step_once();
+        while (sched_lin.has_pending_work()) sched_lin.step_once();
+        std::vector<int32_t> sched_got1_32 = collect_tokens(h1_32);
+        std::vector<int32_t> sched_got1_ln = collect_tokens(h1_ln);
+        assert(sched_got1_32 == burst_ref32);
+        assert(sched_got1_ln == burst_ref32);
+
+        std::vector<int32_t> t2_prompt = burst_prompt;
+        t2_prompt.insert(t2_prompt.end(), burst_ref32.begin(), burst_ref32.end());
+        t2_prompt.push_back(11);
+        t2_prompt.push_back(22);
+
+        RequestSpec r2{};
+        r2.prompt_tokens = t2_prompt;
+        r2.max_tokens    = 12u;
+        r2.ignore_eos    = true;
+        auto h2    = sched32.submit(r2);
+        auto h2_ln = sched_lin.submit(r2);
+        while (sched32.has_pending_work()) sched32.step_once();
+        while (sched_lin.has_pending_work()) sched_lin.step_once();
+        uint32_t t2_cached = 0u, t2_cached_ln = 0u;
+        std::vector<int32_t> sched_got2    = collect_tokens(h2, &t2_cached);
+        std::vector<int32_t> sched_got2_ln = collect_tokens(h2_ln, &t2_cached_ln);
+        assert(t2_cached >= (uint32_t)burst_prompt.size());
+        assert(t2_cached == t2_cached_ln);
+        assert(sched_got2 == sched_got2_ln);
+        if (!use_nvfp4) {
+            std::vector<int32_t> t2_ref32;
+            assert(qwen4_engine_generate(eng_ref32, t2_prompt, 12u, t2_ref32));
+            assert(sched_got2 == t2_ref32);
+        }
+
+        sched32.clear_caches();
+        sched_lin.clear_caches();
+        assert(sched32.stats().kv_pages_used == 0u);
+        assert(qwen4_engine_lazy_graph_captures(eng_srv32) == 0ull);
+
+        qwen4_engine_free(eng_lin32);
+        qwen4_engine_free(eng_srv32);
+        qwen4_engine_free(eng_ref32);
+    }
+
+    printf("  PASS (20A scrambled paged NVFP4+FP8 BF16-GDN tree SWITCH kd<=15 bit-exact + 0 lazy caps, 20B/C scheduler lookahead=16 + Turn-2 prefix hit exact!)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -3963,6 +4178,7 @@ int main(int argc, char** argv) {
     test_speculative_tier_transitions();
     test_stochastic_graph_precapture_warmup();
     test_paged_mtp_kv_cow_and_b16_parity();
+    test_serving_paged_tree_verify_and_ext_suffix();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

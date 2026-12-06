@@ -40,11 +40,12 @@ public:
 
     std::vector<HealthField> extra_health_fields() const override {
         std::vector<HealthField> fields;
-        fields.reserve(10u);
+        fields.reserve(11u);
         fields.push_back(HealthField::make_bool("kv_fp8", qwen4_engine_is_kv_fp8(eng_)));
         fields.push_back(HealthField::make_bool("kv_nvfp4", qwen4_engine_is_kv_nvfp4(eng_)));
         fields.push_back(HealthField::make_bool("dflash2", qwen4_engine_has_dflash2(eng_)));
         fields.push_back(HealthField::make_bool("dflash2_nvfp4", qwen4_engine_has_dflash2_nvfp4(eng_)));
+        fields.push_back(HealthField::make_bool("dflash2_tree", qwen4_engine_has_dflash2_tree(eng_)));
         fields.push_back(HealthField::make_bool("batch_dflash2", qwen4_engine_has_batch_dflash2(eng_)));
         fields.push_back(HealthField::make_u64("batch_dflash2_cap", qwen4_engine_batch_dflash2_cap(eng_)));
         fields.push_back(HealthField::make_bool("gdn_state_bf16", qwen4_engine_is_gdn_state_bf16(eng_)));
@@ -241,6 +242,7 @@ private:
 struct Qwen4ParsedArgs {
     Qwen4RuntimeOptions opts{};
     std::string         ple_dir;
+    int                 dflash_shortlist = -1;
 };
 
 static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
@@ -327,6 +329,16 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
             out.opts.dflash2_max_draft = (uint32_t)strtoul(v.c_str(), nullptr, 10);
         } else if (a == "--dflash2-adaptive") {
             out.opts.dflash2_adaptive = true;
+        } else if (a == "--dflash2-tree-cap") {
+            if (!need(a, v)) return false;
+            out.opts.dflash2_tree_cap = (int)strtol(v.c_str(), nullptr, 10);
+        } else if (a == "--no-dflash2-tree") {
+            out.opts.dflash2_tree_cap = 0;
+        } else if (a == "--dflash-full-head") {
+            out.dflash_shortlist = 0;
+        } else if (a == "--dflash-shortlist") {
+            if (!need(a, v)) return false;
+            out.dflash_shortlist = (int)strtol(v.c_str(), nullptr, 10);
         } else if (a == "--suffix-spec") {
             out.opts.suffix_spec = true;
         } else {
@@ -386,6 +398,10 @@ public:
             "  --dflash2-bf16               Use BF16 DFlash2 weights instead of NVFP4\n"
             "  --dflash2-max-draft <N>      Cap DFlash2 verify width (1..7)\n"
             "  --dflash2-adaptive           Confidence-adaptive DFlash2 verify width (CUDA SWITCH graph)\n"
+            "  --dflash2-tree-cap <N>       Max total tokens in forked c1 tree verify (0=off, 2..16, auto=16 w/ adaptive)\n"
+            "  --no-dflash2-tree            Disable c1 forked DFS tree verification (linear chain only)\n"
+            "  --dflash-full-head           Force full 248K DFlash2 draft lm_head (disables L2 shortlist+supp)\n"
+            "  --dflash-shortlist <N>       Set DFlash2 static shortlist vocab size (default: 65536, 0=full 248K)\n"
             "  --suffix-spec                Zero-VRAM SuffixIndex drafter / hybrid\n");
     }
 
@@ -425,6 +441,9 @@ public:
         Qwen4ParsedArgs parsed{};
         if (!parse_qwen4_backend_args(common, backend_args, parsed, err)) {
             return nullptr;
+        }
+        if (parsed.dflash_shortlist >= 0) {
+            qwen4::dflash2_set_default_shortlist_vocab((uint32_t)parsed.dflash_shortlist);
         }
         const char* kv_mode = parsed.opts.kv_nvfp4 ? "nvfp4" : (parsed.opts.kv_fp8 ? "fp8" : "fp16");
         fprintf(stderr, "[sparkles_server] Loading model %s (arch=qwen4, max_batch=%u, max_ctx=%u, paged_kv=%d, kv=%s)...\n",
