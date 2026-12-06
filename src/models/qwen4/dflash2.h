@@ -28,6 +28,14 @@ static constexpr uint32_t DFLASH2_MAX_TOPK       = 32u;
 static constexpr uint32_t DFLASH2_MAX_BATCH      = 4u;
 static constexpr uint32_t DFLASH2_MAX_TREE       = 16u; /* Max total rows in forked tree verify (anchor + 15 nodes) */
 static constexpr uint32_t DFLASH2_MAX_TREE_CANDS = 23u; /* 23 candidate tree nodes (inline-fork 2-ckpt DFS order) */
+static constexpr uint32_t DFLASH2_DEFAULT_SHORTLIST = 65536u; /* L2-resident static BPE shortlist (16.8 MB 1-bit plane0 < 24 MiB L2) */
+static constexpr uint32_t DFLASH2_MAX_SUPP          = 512u;   /* Per-sequence dynamic rare/CJK/code/needle supplement */
+static constexpr uint32_t DFLASH2_SPECIAL_START     = 248044u;
+static constexpr uint32_t DFLASH2_SPECIAL_END       = 248077u;
+
+/* Configure default draft shortlist vocab for newly loaded DFlash2 instances (0 = full 248K head). */
+void     dflash2_set_default_shortlist_vocab(uint32_t vocab_limit);
+uint32_t dflash2_get_default_shortlist_vocab();
 
 struct DFlash2Config {
     uint32_t hidden_size         = 2048u;
@@ -83,6 +91,7 @@ struct DFlash2DeviceParams {
     uint32_t tree_num_cands;                        /* valid entries in tree_cand_* (<= 19) */
     uint32_t tree_opt_T;                            /* unconstrained optimal tree verify T in [1..DFLASH2_MAX_TREE] */
     float    tree_opt_rate;
+    uint32_t active_vocab;                          /* active Pass-1 vocab bound (shortlist or full 248K escalation) */
 };
 
 struct DFlash2PolicyResult {
@@ -169,6 +178,7 @@ struct DFlash2BatchParams {
     uint32_t recommended_kd[DFLASH2_MAX_BATCH];                    /* [B] */
     float    slot0_prob[DFLASH2_MAX_BATCH];                        /* [B] */
     float    best_rate[DFLASH2_MAX_BATCH];                         /* [B] */
+    uint32_t active_vocab;                                         /* active Pass-1 vocab bound for batch draft */
 };
 
 struct DFlash2BatchVerifyState {
@@ -205,6 +215,15 @@ void dflash2_free(DFlash2State* st);
 void dflash2_reset(DFlash2State* st, cudaStream_t stream);
 void dflash2_reset_session(DFlash2State* st, uint32_t sess, cudaStream_t stream);
 const DFlash2Config& dflash2_config(const DFlash2State* st);
+uint32_t dflash2_shortlist_vocab(const DFlash2State* st);
+
+/* Observe device-resident prompt/accepted tokens into session's 512-token dynamic supplement. */
+void dflash2_observe_tokens_session(
+    DFlash2State* st,
+    uint32_t sess,
+    const int32_t* d_tokens,
+    uint32_t count,
+    cudaStream_t stream);
 
 /* Commit target hidden-state taps [rows, num_taps * hidden] BF16 into DFlash2 KV ring starting at start_pos. */
 bool dflash2_commit_taps(

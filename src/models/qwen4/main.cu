@@ -4,6 +4,7 @@
 
 #include "qwen4_config.h"
 #include "qwen4_tokenizer.h"
+#include "dflash2.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,6 +97,8 @@ static void print_usage(const char* prog) {
         "  --dflash2-adaptive       Confidence-adaptive verify width kd in [0..max_draft]\n"
         "  --dflash2-tree-cap <N>   Max total tokens in forked tree verify (0=off, 2..16, auto=16 w/ adaptive)\n"
         "  --no-dflash2-tree        Disable forked tree verification (linear chain only)\n"
+        "  --dflash-full-head       Force full 248K DFlash2 draft lm_head (disables L2 shortlist+supp)\n"
+        "  --dflash-shortlist <N>   Set DFlash2 static shortlist vocab size (default: 65536, 0=full 248K)\n"
         "  --dflash2-mtp-fallback   Enable low-confidence MTP-1 fallback (auto-on with --dflash2-adaptive)\n"
         "  --no-dflash2-mtp-fallback Disable automatic MTP-1 fallback with --dflash2-adaptive\n"
         "  --suffix-spec            Enable zero-VRAM SuffixIndex n-gram drafter (standalone or hybrid)\n"
@@ -222,6 +225,10 @@ int main(int argc, char** argv) {
             opts.dflash2_tree_cap = (int)strtol(need(a), nullptr, 10);
         } else if (strcmp(a, "--no-dflash2-tree") == 0) {
             opts.dflash2_tree_cap = 0;
+        } else if (strcmp(a, "--dflash-full-head") == 0) {
+            qwen4::dflash2_set_default_shortlist_vocab(0u);
+        } else if (strcmp(a, "--dflash-shortlist") == 0) {
+            qwen4::dflash2_set_default_shortlist_vocab((uint32_t)strtoul(need(a), nullptr, 10));
         } else if (strcmp(a, "--dflash2-mtp-fallback") == 0) {
             opts.dflash2_mtp_fallback = 1;
         } else if (strcmp(a, "--no-dflash2-mtp-fallback") == 0) {

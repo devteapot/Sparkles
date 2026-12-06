@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -37,6 +38,17 @@ namespace {
 static constexpr uint32_t kCtxChunkRows = 256u;
 static constexpr uint32_t kTopkBlocks   = 128u;
 static constexpr uint32_t kMaxSelRank   = 512u;
+static constexpr uint32_t kDfShortCTAs        = 96u; /* 2.00 exact waves on 48-SM GB10 */
+static constexpr uint32_t kDfShortStage2S_c1  = 14u; /* 14 Stage-2 + 2 Supplement = 16 chunks (16*16 = 256 fast merge!) */
+static constexpr uint32_t kDfShortStage2S_b   = 8u;  /* 8 Stage-2 + 2 Supplement = 10 chunks (10*16 = 160 fast merge!) */
+static constexpr uint32_t kDfSuppChunks       = 2u;  /* 2 CTAs x 4 warps = 8 warps for <=512 dynamic supplement rows */
+
+static __device__ __forceinline__ uint32_t df2_short_cta_k(uint32_t V) {
+    /* 96 CTAs x cta_k: 288 cands @32K (0.88%), 384 @64K (0.59%), 768 @248K escalation (exact full recall!) */
+    return (V <= 32768u) ? 3u : ((V <= 65536u) ? 4u : 8u);
+}
+
+static std::atomic<uint32_t> g_df2_default_shortlist_vocab{DFLASH2_DEFAULT_SHORTLIST};
 
 /* ============================================================================
  * Minimal Self-Contained JSON & Safetensors Parsing Helpers
@@ -506,12 +518,168 @@ dflash2_dequant_nvfp4_to_bf16_kernel(
     dst[(uint64_t)r * K + 2u * c2 + 1u] = __float2bfloat16_rn(f2.y * sc);
 }
 
+/* ============================================================================
+ * Per-Sequence 512-Token Dynamic Supplement Helpers (1-warp, zero SMEM, graph-safe)
+ * ============================================================================ */
+
+static __device__ __forceinline__ uint32_t df2_supp_pinned_count(uint32_t shortlist_vocab, uint32_t full_vocab) {
+    if (shortlist_vocab == 0u || shortlist_vocab >= full_vocab) return 0u;
+    const uint32_t lo = max(shortlist_vocab, DFLASH2_SPECIAL_START);
+    const uint32_t hi = min(full_vocab, DFLASH2_SPECIAL_END);
+    return (hi > lo) ? min(hi - lo, DFLASH2_MAX_SUPP) : 0u;
+}
+
+__global__ void __launch_bounds__(32)
+dflash2_supp_reset_session_kernel(
+    int32_t* __restrict__ supp_ids_all,
+    uint32_t* __restrict__ supp_meta_all,
+    DFlash2DeviceParams* __restrict__ params,
+    DFlash2BatchParams* __restrict__ bparams,
+    uint32_t sess,
+    uint32_t shortlist_vocab,
+    uint32_t full_vocab)
+{
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    int32_t*  s_ids  = supp_ids_all  + (uint64_t)sess * DFLASH2_MAX_SUPP;
+    uint32_t* s_meta = supp_meta_all + (uint64_t)sess * 4u;
+    const bool use_short = (shortlist_vocab > 0u && shortlist_vocab < full_vocab);
+    uint32_t n_pin = 0u;
+    if (use_short) {
+        const uint32_t lo = max(shortlist_vocab, DFLASH2_SPECIAL_START);
+        const uint32_t hi = min(full_vocab, DFLASH2_SPECIAL_END);
+        for (uint32_t t = lo; t < hi && n_pin < DFLASH2_MAX_SUPP; ++t) {
+            s_ids[n_pin++] = (int32_t)t;
+        }
+    }
+    const uint32_t init_v = use_short ? shortlist_vocab : full_vocab;
+    s_meta[0] = n_pin;
+    s_meta[1] = n_pin;
+    s_meta[2] = init_v;
+    s_meta[3] = 0u; /* float 0.0f miss_ewma */
+    if (sess == 0u && params != nullptr) {
+        params->active_vocab = init_v;
+    }
+    if (bparams != nullptr) {
+        bparams->active_vocab = init_v;
+    }
+}
+
+/* 1-warp (32-lane) cooperative token observer into per-sequence 512-token dynamic supplement. */
+static __device__ __forceinline__ void df2_supp_observe_one_warp(
+    int32_t tok,
+    int32_t* __restrict__ s_ids,
+    uint32_t* __restrict__ s_meta,
+    uint32_t shortlist_vocab,
+    uint32_t full_vocab,
+    bool update_ewma)
+{
+    if (shortlist_vocab == 0u || shortlist_vocab >= full_vocab) return;
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t n_pin = df2_supp_pinned_count(shortlist_vocab, full_vocab);
+    uint32_t count = (lane == 0u) ? s_meta[0] : 0u;
+    count = __shfl_sync(0xFFFFFFFFu, count, 0);
+    if (count > DFLASH2_MAX_SUPP) count = DFLASH2_MAX_SUPP;
+
+    bool is_oov_miss = false;
+    bool is_oov_non_special = false;
+    if (tok >= 0 && (uint32_t)tok >= shortlist_vocab && (uint32_t)tok < full_vocab) {
+        const uint32_t ut = (uint32_t)tok;
+        is_oov_non_special = !(ut >= DFLASH2_SPECIAL_START && ut < DFLASH2_SPECIAL_END);
+        bool hit = false;
+        for (uint32_t i = lane; i < count; i += 32u) {
+            if (s_ids[i] == tok) {
+                hit = true;
+                break;
+            }
+        }
+        const bool found = (__ballot_sync(0xFFFFFFFFu, hit) != 0u);
+        if (!found) {
+            is_oov_miss = is_oov_non_special;
+            if (lane == 0u) {
+                uint32_t wpos = s_meta[1];
+                if (wpos < n_pin || wpos >= DFLASH2_MAX_SUPP) wpos = n_pin;
+                if (wpos < DFLASH2_MAX_SUPP) {
+                    s_ids[wpos] = tok;
+                    uint32_t next_w = wpos + 1u;
+                    if (next_w >= DFLASH2_MAX_SUPP) next_w = n_pin;
+                    s_meta[1] = next_w;
+                    if (count < DFLASH2_MAX_SUPP) s_meta[0] = count + 1u;
+                }
+            }
+            __syncwarp();
+        }
+    }
+
+    if (update_ewma && lane == 0u) {
+        float ewma = __uint_as_float(s_meta[3]);
+        uint32_t av = s_meta[2];
+        if (av >= full_vocab) {
+            /* Escalated: slow decay & count ANY non-special OOV token (even if cached in supplement)
+             * so multilingual responses with ASCII formatting/headers never oscillate back to shortlist! */
+            ewma = fmaf(0.975f, ewma, is_oov_non_special ? 0.025f : 0.0f);
+            if (ewma < 0.025f) av = shortlist_vocab;
+        } else {
+            /* Shortlist mode: fast escalation on sustained unseen OOV misses (3+ misses in ~6 tokens -> 248K!) */
+            ewma = fmaf(0.82f, ewma, is_oov_miss ? 0.18f : 0.0f);
+            if (ewma > 0.28f) {
+                av = full_vocab;
+                ewma = fmaxf(ewma, 0.35f);
+            }
+        }
+        s_meta[2] = av;
+        s_meta[3] = __float_as_uint(ewma);
+    }
+    __syncwarp();
+}
+
+__global__ void __launch_bounds__(32)
+dflash2_supp_observe_tokens_kernel(
+    int32_t* __restrict__ supp_ids_all,
+    uint32_t* __restrict__ supp_meta_all,
+    const int32_t* __restrict__ tokens,
+    uint32_t n_tokens,
+    uint32_t sess,
+    uint32_t shortlist_vocab,
+    uint32_t full_vocab)
+{
+    if (shortlist_vocab == 0u || shortlist_vocab >= full_vocab || n_tokens == 0u) return;
+    int32_t*  s_ids  = supp_ids_all  + (uint64_t)sess * DFLASH2_MAX_SUPP;
+    uint32_t* s_meta = supp_meta_all + (uint64_t)sess * 4u;
+    uint32_t n_non_special = 0u;
+    uint32_t n_oov = 0u;
+    for (uint32_t i = 0u; i < n_tokens; ++i) {
+        const int32_t tok = tokens[i];
+        if (tok >= 0 && (uint32_t)tok < full_vocab) {
+            const uint32_t ut = (uint32_t)tok;
+            const bool is_spec = (ut >= DFLASH2_SPECIAL_START && ut < DFLASH2_SPECIAL_END);
+            if (!is_spec) {
+                ++n_non_special;
+                if (ut >= shortlist_vocab) ++n_oov;
+            }
+            if (ut >= shortlist_vocab) {
+                df2_supp_observe_one_warp(tok, s_ids, s_meta, shortlist_vocab, full_vocab, false);
+            }
+        }
+    }
+    if (threadIdx.x == 0u && n_non_special >= 16u) {
+        const float oov_frac = (float)n_oov / (float)n_non_special;
+        if (oov_frac >= 0.20f) {
+            s_meta[2] = full_vocab;
+            s_meta[3] = __float_as_uint(fmaxf(0.28f, oov_frac));
+        }
+    }
+}
+
 __global__ void __launch_bounds__(32)
 dflash2_set_params_from_vst_kernel(
     DFlash2DeviceParams* __restrict__ params,
     const DFlash2VerifyState* __restrict__ vst,
     int32_t mask_token_id,
-    uint32_t block_size)
+    uint32_t block_size,
+    int32_t* __restrict__ supp_ids0,
+    uint32_t* __restrict__ supp_meta0,
+    uint32_t shortlist_vocab,
+    uint32_t full_vocab)
 {
     const uint32_t tid = threadIdx.x;
     if (tid < block_size) {
@@ -520,6 +688,17 @@ dflash2_set_params_from_vst_kernel(
     if (tid == 0u) {
         params->prefix_len  = (int64_t)vst->pos0 + (int64_t)vst->n_acc + 1;
         params->draft_count = (int32_t)(block_size - 1u);
+    }
+    if (supp_ids0 != nullptr && supp_meta0 != nullptr &&
+        shortlist_vocab > 0u && shortlist_vocab < full_vocab) {
+        const uint32_t n_commit = min(vst->n_acc + 1u, DFLASH2_MAX_BLOCK);
+        for (uint32_t i = 0u; i < n_commit; ++i) {
+            df2_supp_observe_one_warp(
+                vst->ver_argmax[i], supp_ids0, supp_meta0, shortlist_vocab, full_vocab, true);
+        }
+        if (tid == 0u) params->active_vocab = supp_meta0[2];
+    } else if (tid == 0u) {
+        params->active_vocab = full_vocab;
     }
 }
 
@@ -608,7 +787,11 @@ dflash2_set_params_kernel(
     int32_t anchor_token,
     int32_t mask_token_id,
     uint32_t block_size,
-    int64_t prefix_len)
+    int64_t prefix_len,
+    int32_t* __restrict__ supp_ids0,
+    uint32_t* __restrict__ supp_meta0,
+    uint32_t shortlist_vocab,
+    uint32_t full_vocab)
 {
     const uint32_t tid = threadIdx.x;
     if (tid < block_size) {
@@ -617,6 +800,61 @@ dflash2_set_params_kernel(
     if (tid == 0u) {
         params->prefix_len = prefix_len;
         params->draft_count = (int32_t)(block_size - 1u);
+    }
+    if (supp_ids0 != nullptr && supp_meta0 != nullptr &&
+        shortlist_vocab > 0u && shortlist_vocab < full_vocab) {
+        df2_supp_observe_one_warp(anchor_token, supp_ids0, supp_meta0, shortlist_vocab, full_vocab, false);
+        if (tid == 0u) params->active_vocab = supp_meta0[2];
+    } else if (tid == 0u) {
+        params->active_vocab = full_vocab;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+dflash2_batch_prep_supp_kernel(
+    DFlash2BatchParams* __restrict__ bparams,
+    int32_t* __restrict__ supp_ids_all,
+    uint32_t* __restrict__ supp_meta_all,
+    uint32_t B,
+    uint32_t blk,
+    uint32_t shortlist_vocab,
+    uint32_t full_vocab)
+{
+    const uint32_t tid = threadIdx.x;
+    if (supp_ids_all != nullptr && supp_meta_all != nullptr &&
+        shortlist_vocab > 0u && shortlist_vocab < full_vocab) {
+        uint32_t max_av = shortlist_vocab;
+        for (uint32_t s = 0u; s < B; ++s) {
+            int32_t*  s_ids  = supp_ids_all  + (uint64_t)s * DFLASH2_MAX_SUPP;
+            uint32_t* s_meta = supp_meta_all + (uint64_t)s * 4u;
+            df2_supp_observe_one_warp(bparams->block_ids[s * blk], s_ids, s_meta, shortlist_vocab, full_vocab, false);
+            if (tid == 0u && s_meta[2] > max_av) max_av = s_meta[2];
+        }
+        if (tid == 0u) bparams->active_vocab = max_av;
+    } else if (tid == 0u) {
+        bparams->active_vocab = full_vocab;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+dflash2_batch_observe_from_vst_kernel(
+    const DFlash2BatchVerifyState* __restrict__ bvst,
+    int32_t* __restrict__ supp_ids_all,
+    uint32_t* __restrict__ supp_meta_all,
+    uint32_t B,
+    uint32_t shortlist_vocab,
+    uint32_t full_vocab)
+{
+    if (supp_ids_all == nullptr || supp_meta_all == nullptr ||
+        shortlist_vocab == 0u || shortlist_vocab >= full_vocab) return;
+    for (uint32_t s = 0u; s < B; ++s) {
+        int32_t*  s_ids  = supp_ids_all  + (uint64_t)s * DFLASH2_MAX_SUPP;
+        uint32_t* s_meta = supp_meta_all + (uint64_t)s * 4u;
+        const uint32_t n_commit = min(bvst->n_acc[s] + 1u, DFLASH2_MAX_BLOCK);
+        for (uint32_t d = 0u; d < n_commit; ++d) {
+            df2_supp_observe_one_warp(
+                bvst->ver_argmax[d * B + s], s_ids, s_meta, shortlist_vocab, full_vocab, true);
+        }
     }
 }
 
@@ -1166,7 +1404,8 @@ dflash2_block_attention_d128_gqa8_tc_kernel(
     __nv_bfloat16* __restrict__ out,
     uint32_t block_size, uint32_t q_heads, uint32_t kv_heads,
     const int64_t* __restrict__ prefix_len_dev,
-    uint32_t ring_slots, uint32_t sliding_window, bool is_causal)
+    uint32_t ring_slots, uint32_t sliding_window, bool is_causal,
+    size_t session_kv_ring_elems = 0u)
 {
     constexpr uint32_t kHeadDim = 128u;
     constexpr uint32_t kWarps   = 8u;
@@ -1181,6 +1420,7 @@ dflash2_block_attention_d128_gqa8_tc_kernel(
 
     const uint32_t kvh     = blockIdx.x;
     const uint32_t qi_base = blockIdx.y * 2u;
+    const uint32_t s_idx   = blockIdx.z;
     const uint32_t qh_base = kvh * 8u;
     const uint32_t tid     = threadIdx.x;
     const uint32_t warp    = tid >> 5;
@@ -1192,6 +1432,15 @@ dflash2_block_attention_d128_gqa8_tc_kernel(
     const uint32_t kv_dim = kv_heads * kHeadDim;
     const uint32_t ring_mask = ring_slots - 1u;
 
+    if (s_idx > 0u) {
+        q      += (uint64_t)s_idx * block_size * q_dim;
+        k_blk  += (uint64_t)s_idx * block_size * kv_dim;
+        v_blk  += (uint64_t)s_idx * block_size * kv_dim;
+        out    += (uint64_t)s_idx * block_size * q_dim;
+        k_ring += (size_t)s_idx * session_kv_ring_elems;
+        v_ring += (size_t)s_idx * session_kv_ring_elems;
+    }
+
     /* Load Q[16, 128] into XOR-swizzled s_q (256 threads x 1 uint4 each = 100% coalesced!) */
     {
         const uint32_t r   = tid >> 4;   /* 0..15: 0..7 = qi0, 8..15 = qi1 */
@@ -1201,7 +1450,7 @@ dflash2_block_attention_d128_gqa8_tc_kernel(
         s_q[r][c ^ (r & 7u)] = *(const uint4*)(q + (uint64_t)qi * q_dim + (uint64_t)qh * kHeadDim + c * 8u);
     }
 
-    const int64_t prefix_len = *prefix_len_dev;
+    const int64_t prefix_len = prefix_len_dev[s_idx];
     const int64_t q_pos0 = prefix_len + (int64_t)qi_base;
     const int64_t q_pos1 = q_pos0 + 1;
     int64_t k_min0 = 0, k_min1 = 0;
@@ -3067,9 +3316,12 @@ dflash2_pruned_pass1_topk_c1_1bit_int8tc_kernel(
     const float* __restrict__ d_sum,      /* [8] */
     const uint4* __restrict__ plane0,     /* [V, 16] uint4 */
     const __half* __restrict__ meta0,     /* [V] FP16 */
-    uint32_t M, uint32_t V,
-    int32_t* __restrict__ cands_out)      /* [M, kDfPrunedBatchCTAs * kDfPrunedC1CtaK] */
+    uint32_t M, uint32_t V_max,
+    int32_t* __restrict__ cands_out,      /* [M, gridDim.x * kDfPrunedC1CtaK] */
+    const uint32_t* __restrict__ d_active_vocab = nullptr)
 {
+    const uint32_t V = d_active_vocab ? min(V_max, *d_active_vocab) : V_max;
+    const bool l2_hot = (V <= 65536u);
     __shared__ float s_sum[8];
     __shared__ union {
         struct {
@@ -3145,7 +3397,13 @@ dflash2_pruned_pass1_topk_c1_1bit_int8tc_kernel(
                 const uint32_t gr  = r0 + rr;
                 if (gr < V) {
                     uint4 lo, hi;
-                    ld_evict_first_256b_u8(plane0 + (uint64_t)gr * 16u + j0 + ll2, pol, lo, hi);
+                    const uint4* p_ptr = plane0 + (uint64_t)gr * 16u + j0 + ll2;
+                    if (l2_hot) {
+                        lo = __ldg(p_ptr);
+                        hi = __ldg(p_ptr + 1u);
+                    } else {
+                        ld_evict_first_256b_u8(p_ptr, pol, lo, hi);
+                    }
                     sm.stg.p0[warp][rr][ll2]      = lo;
                     sm.stg.p0[warp][rr][ll2 + 1u] = hi;
                 } else {
@@ -3243,6 +3501,7 @@ dflash2_pruned_pass1_topk_c1_1bit_int8tc_kernel(
     sm.merge.v[m_odd][warp][gid][2]  = ov2; sm.merge.i[m_odd][warp][gid][2]  = oi2;
     __syncthreads();
 
+    const uint32_t cta_k = d_active_vocab ? df2_short_cta_k(V) : kDfPrunedC1CtaK;
     const uint32_t w_src = lane >> 3;
     const uint32_t g_src = lane & 7u;
     for (uint32_t m = warp; m < M; m += 4u) {
@@ -3253,9 +3512,8 @@ dflash2_pruned_pass1_topk_c1_1bit_int8tc_kernel(
         int32_t i1 = sm.merge.i[m][w_src][g_src][1];
         int32_t i2 = sm.merge.i[m][w_src][g_src][2];
 
-        const uint64_t base = ((uint64_t)m * kDfPrunedBatchCTAs + blockIdx.x) * kDfPrunedC1CtaK;
-        #pragma unroll
-        for (uint32_t k = 0u; k < kDfPrunedC1CtaK; ++k) {
+        const uint64_t base = ((uint64_t)m * gridDim.x + blockIdx.x) * cta_k;
+        for (uint32_t k = 0u; k < cta_k; ++k) {
             float    bv = v0;
             int32_t  bi = i0;
             uint32_t bl = lane;
@@ -3287,9 +3545,12 @@ dflash2_pruned_pass1_topk_batch_1bit_kernel(
     const float* __restrict__ d_sum,      /* [M] */
     const uint4* __restrict__ plane0,     /* [V, 16] uint4 */
     const __half* __restrict__ meta0,     /* [V] FP16 */
-    uint32_t M, uint32_t V,
-    int32_t* __restrict__ cands_out)
+    uint32_t M, uint32_t V_max,
+    int32_t* __restrict__ cands_out,
+    const uint32_t* __restrict__ d_active_vocab = nullptr)
 {
+    const uint32_t V = d_active_vocab ? min(V_max, *d_active_vocab) : V_max;
+    const bool l2_hot = (V <= 65536u);
     constexpr uint32_t kNumGroups = (MAX_M + 7u) / 8u;
     constexpr uint32_t kPadM      = kNumGroups * 8u;
     constexpr uint32_t kThreads   = kNumGroups * 32u;
@@ -3302,8 +3563,8 @@ dflash2_pruned_pass1_topk_batch_1bit_kernel(
         struct {
             float   v[kPadM][8][kLaneK];
             int32_t i[kPadM][8][kLaneK];
-            float   cv[kPadM][kDfPrunedBatchCtaK];
-            int32_t ci[kPadM][kDfPrunedBatchCtaK];
+            float   cv[kPadM][8];
+            int32_t ci[kPadM][8];
         } merge;
     } sm;
 
@@ -3362,7 +3623,13 @@ dflash2_pruned_pass1_topk_batch_1bit_kernel(
             const uint32_t gr  = r0 + rr;
             if (gr < V) {
                 uint4 lo, hi;
-                ld_evict_first_256b_u8(plane0 + (uint64_t)gr * 16u + ll2, pol, lo, hi);
+                const uint4* p_ptr = plane0 + (uint64_t)gr * 16u + ll2;
+                if (l2_hot) {
+                    lo = __ldg(p_ptr);
+                    hi = __ldg(p_ptr + 1u);
+                } else {
+                    ld_evict_first_256b_u8(p_ptr, pol, lo, hi);
+                }
                 sm.p0[rr][ll2]      = lo;
                 sm.p0[rr][ll2 + 1u] = hi;
             } else {
@@ -3461,11 +3728,11 @@ dflash2_pruned_pass1_topk_batch_1bit_kernel(
     __syncthreads();
 
     if (tid < M) {
+        const uint32_t cta_k = d_active_vocab ? df2_short_cta_k(V) : kDfPrunedBatchCtaK;
         const uint32_t m = tid;
         float*   cv = sm.merge.cv[m];
         int32_t* ci = sm.merge.ci[m];
-        #pragma unroll
-        for (uint32_t k = 0; k < kDfPrunedBatchCtaK; ++k) {
+        for (uint32_t k = 0u; k < cta_k; ++k) {
             cv[k] = -INFINITY;
             ci[k] = 0x7FFFFFFF;
         }
@@ -3474,13 +3741,12 @@ dflash2_pruned_pass1_topk_batch_1bit_kernel(
             for (uint32_t k = 0; k < kLaneK; ++k) {
                 const int32_t id = sm.merge.i[m][g][k];
                 if (id != 0x7FFFFFFF) {
-                    insert_topk_desc(cv, ci, (int)kDfPrunedBatchCtaK, sm.merge.v[m][g][k], id);
+                    insert_topk_desc(cv, ci, (int)cta_k, sm.merge.v[m][g][k], id);
                 }
             }
         }
-        const uint64_t base = ((uint64_t)m * kDfPrunedBatchCTAs + blockIdx.x) * kDfPrunedBatchCtaK;
-        #pragma unroll
-        for (uint32_t k = 0; k < kDfPrunedBatchCtaK; ++k) {
+        const uint64_t base = ((uint64_t)m * gridDim.x + blockIdx.x) * cta_k;
+        for (uint32_t k = 0u; k < cta_k; ++k) {
             cands_out[base + k] = ci[k];
         }
     }
@@ -3685,6 +3951,7 @@ dflash2_pruned_pass1_topk_c1_int8tc_kernel(
     sm.merge.v[m_odd][warp][gid][2]  = ov2; sm.merge.i[m_odd][warp][gid][2]  = oi2;
     __syncthreads();
 
+    const uint32_t cta_k = kDfPrunedC1CtaK;
     const uint32_t w_src = lane >> 3;
     const uint32_t g_src = lane & 7u;
     for (uint32_t m = warp; m < M; m += 4u) {
@@ -3695,9 +3962,8 @@ dflash2_pruned_pass1_topk_c1_int8tc_kernel(
         int32_t i1 = sm.merge.i[m][w_src][g_src][1];
         int32_t i2 = sm.merge.i[m][w_src][g_src][2];
 
-        const uint64_t base = ((uint64_t)m * kDfPrunedBatchCTAs + blockIdx.x) * kDfPrunedC1CtaK;
-        #pragma unroll
-        for (uint32_t k = 0u; k < kDfPrunedC1CtaK; ++k) {
+        const uint64_t base = ((uint64_t)m * gridDim.x + blockIdx.x) * cta_k;
+        for (uint32_t k = 0u; k < cta_k; ++k) {
             float    bv = v0;
             int32_t  bi = i0;
             uint32_t bl = lane;
@@ -3919,11 +4185,11 @@ dflash2_pruned_pass1_topk_batch_kernel(
     __syncthreads();
 
     if (tid < M) {
+        const uint32_t cta_k = kDfPrunedBatchCtaK;
         const uint32_t m = tid;
         float*   cv = sm.merge.cv[m];
         int32_t* ci = sm.merge.ci[m];
-        #pragma unroll
-        for (uint32_t k = 0; k < kDfPrunedBatchCtaK; ++k) {
+        for (uint32_t k = 0u; k < cta_k; ++k) {
             cv[k] = -INFINITY;
             ci[k] = 0x7FFFFFFF;
         }
@@ -3932,13 +4198,12 @@ dflash2_pruned_pass1_topk_batch_kernel(
             for (uint32_t k = 0; k < kLaneK; ++k) {
                 const int32_t id = sm.merge.i[m][g][k];
                 if (id != 0x7FFFFFFF) {
-                    insert_topk_desc(cv, ci, (int)kDfPrunedBatchCtaK, sm.merge.v[m][g][k], id);
+                    insert_topk_desc(cv, ci, (int)cta_k, sm.merge.v[m][g][k], id);
                 }
             }
         }
-        const uint64_t base = ((uint64_t)m * kDfPrunedBatchCTAs + blockIdx.x) * kDfPrunedBatchCtaK;
-        #pragma unroll
-        for (uint32_t k = 0; k < kDfPrunedBatchCtaK; ++k) {
+        const uint64_t base = ((uint64_t)m * gridDim.x + blockIdx.x) * cta_k;
+        for (uint32_t k = 0u; k < cta_k; ++k) {
             cands_out[base + k] = ci[k];
         }
     }
@@ -3949,11 +4214,16 @@ dflash2_pruned_exact_fp8_stage1_kernel(
     const __nv_bfloat16* __restrict__ pred_h, /* [M, 2048] */
     const uint8_t* __restrict__ w_data,
     const float* __restrict__ w_scales,
-    const int32_t* __restrict__ cands_in,     /* [M, kDfPrunedCTAs * kDfPrunedCtaK] */
-    uint32_t total_cands, uint32_t top_k,
-    float* __restrict__ stage_vals,           /* [M, kDfPrunedStage2S, top_k] */
-    int32_t* __restrict__ stage_ids)
+    const int32_t* __restrict__ cands_in,     /* [M, total_cands] */
+    uint32_t total_cands_or_ctas, uint32_t top_k,
+    float* __restrict__ stage_vals,           /* [M, out_stride, top_k] */
+    int32_t* __restrict__ stage_ids,
+    uint32_t stage_chunks_stride = 0u,
+    const uint32_t* __restrict__ d_active_vocab = nullptr)
 {
+    const uint32_t total_cands = d_active_vocab
+        ? (total_cands_or_ctas * df2_short_cta_k(*d_active_vocab))
+        : total_cands_or_ctas;
     constexpr uint32_t kWarps = 4u;
     constexpr uint32_t kMaxK  = 16u;
     __shared__ uint4   sm_x[256]; /* 4 KiB: 2048 BF16s packed as 256 uint4 -> 2x smaller SMEM & higher occupancy! */
@@ -4030,10 +4300,161 @@ dflash2_pruned_exact_fp8_stage1_kernel(
                 }
             }
         }
-        const uint64_t base = ((uint64_t)m * stage2_s + s) * top_k;
+        const uint32_t out_stride = (stage_chunks_stride > 0u) ? stage_chunks_stride : stage2_s;
+        const uint64_t base = ((uint64_t)m * out_stride + s) * top_k;
         for (uint32_t k = 0; k < top_k; ++k) {
             stage_vals[base + k] = sm_vals[0][k];
             stage_ids[base + k]  = sm_ids[0][k];
+        }
+    }
+}
+
+/* Weight-shared Exact FP8 Dynamic Supplement Top-K kernel (per-sequence <=512 rare/special/needle rows).
+ * Loads each supplement FP8 row ONCE and dots against all num_pred (<=7) slots of session s in SMEM,
+ * writing into chunks [stage2_s .. stage2_s + kDfSuppChunks - 1] with strict (r >= V_scan) disjointness. */
+__global__ void __launch_bounds__(128)
+dflash2_supp_exact_fp8_kernel(
+    const __nv_bfloat16* __restrict__ pred_h, /* [B * num_pred, 2048] */
+    const uint8_t* __restrict__ w_data,
+    const float* __restrict__ w_scales,
+    const int32_t* __restrict__ supp_ids_all, /* [B, DFLASH2_MAX_SUPP] */
+    const uint32_t* __restrict__ supp_meta_all, /* [B, 4] */
+    const uint32_t* __restrict__ d_active_vocab,
+    uint32_t num_pred, uint32_t full_V, uint32_t top_k,
+    uint32_t stage2_s, uint32_t total_chunks,
+    float* __restrict__ stage_vals,           /* [B * num_pred, total_chunks, top_k] */
+    int32_t* __restrict__ stage_ids)
+{
+    constexpr uint32_t kK     = 2048u;
+    constexpr uint32_t kWarps = 4u;
+    constexpr uint32_t kMaxM  = 7u;
+    constexpr uint32_t kMaxK  = 16u;
+
+    const uint32_t s   = blockIdx.x;
+    const uint32_t ch  = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+
+    const uint32_t V_scan = d_active_vocab ? min(full_V, *d_active_vocab) : full_V;
+    const uint32_t n_supp = min(supp_meta_all[(uint64_t)s * 4u + 0u], DFLASH2_MAX_SUPP);
+    const uint32_t n_ch   = gridDim.y;
+    const uint32_t per    = (n_supp + n_ch - 1u) / n_ch;
+    const uint32_t i0     = ch * per;
+    const uint32_t i1     = min(n_supp, i0 + per);
+
+    if (V_scan >= full_V || i0 >= i1) {
+        if (tid < num_pred) {
+            const uint32_t m_glob = s * num_pred + tid;
+            const uint64_t base = ((uint64_t)m_glob * total_chunks + (stage2_s + ch)) * top_k;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                stage_vals[base + k] = -INFINITY;
+                stage_ids[base + k]  = 0x7FFFFFFF;
+            }
+        }
+        return;
+    }
+
+    __shared__ __nv_bfloat16 sm_x[kMaxM][kK];
+    __shared__ float   sm_vals[kWarps][kMaxM][kMaxK];
+    __shared__ int32_t sm_ids[kWarps][kMaxM][kMaxK];
+    __shared__ float   sm_kth[kWarps][kMaxM];
+    __shared__ int32_t sm_kth_id[kWarps][kMaxM];
+
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const uint32_t total_u4 = (num_pred * kK) >> 3;
+    const uint4* src_u4 = (const uint4*)(pred_h + (uint64_t)s * num_pred * kK);
+    uint4* dst_u4 = (uint4*)&sm_x[0][0];
+    for (uint32_t i = tid; i < total_u4; i += 128u) {
+        dst_u4[i] = src_u4[i];
+    }
+
+    for (uint32_t m = 0u; m < num_pred; ++m) {
+        if (lane < top_k) {
+            sm_vals[warp][m][lane] = -INFINITY;
+            sm_ids[warp][m][lane]  = 0x7FFFFFFF;
+        }
+        if (lane == 0u) {
+            sm_kth[warp][m]    = -INFINITY;
+            sm_kth_id[warp][m] = 0x7FFFFFFF;
+        }
+    }
+    __syncthreads();
+
+    const int32_t* s_ids = supp_ids_all + (uint64_t)s * DFLASH2_MAX_SUPP;
+    for (uint32_t idx = i0 + warp; idx < i1; idx += kWarps) {
+        const int32_t r = s_ids[idx];
+        if (r < 0 || (uint32_t)r < V_scan || (uint32_t)r >= full_V) continue;
+        float acc[kMaxM];
+        #pragma unroll
+        for (uint32_t m = 0u; m < kMaxM; ++m) acc[m] = 0.0f;
+
+        const uint4* w_row = (const uint4*)(w_data + (uint64_t)r * kK);
+        #pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            const uint32_t k16 = it * 32u + lane;
+            const uint4 wv = __ldg(w_row + k16);
+            const float4 fw0 = e4m3x4_to_f32x4(wv.x);
+            const float4 fw1 = e4m3x4_to_f32x4(wv.y);
+            const float4 fw2 = e4m3x4_to_f32x4(wv.z);
+            const float4 fw3 = e4m3x4_to_f32x4(wv.w);
+            const uint32_t k_off = k16 << 1;
+            #pragma unroll
+            for (uint32_t m = 0u; m < kMaxM; ++m) {
+                if (m < num_pred) {
+                    const uint4* xp = (const uint4*)&sm_x[m][0] + k_off;
+                    const uint4 xa = xp[0];
+                    const uint4 xb = xp[1];
+                    float p = fmaf(fw0.x, bf16x2_lo_f32(xa.x),
+                              fmaf(fw0.y, bf16x2_hi_f32(xa.x),
+                              fmaf(fw0.z, bf16x2_lo_f32(xa.y),
+                              fmaf(fw0.w, bf16x2_hi_f32(xa.y),
+                              fmaf(fw1.x, bf16x2_lo_f32(xa.z),
+                              fmaf(fw1.y, bf16x2_hi_f32(xa.z),
+                              fmaf(fw1.z, bf16x2_lo_f32(xa.w),
+                                   fw1.w * bf16x2_hi_f32(xa.w))))))));
+                    p = fmaf(fw2.x, bf16x2_lo_f32(xb.x),
+                        fmaf(fw2.y, bf16x2_hi_f32(xb.x),
+                        fmaf(fw2.z, bf16x2_lo_f32(xb.y),
+                        fmaf(fw2.w, bf16x2_hi_f32(xb.y),
+                        fmaf(fw3.x, bf16x2_lo_f32(xb.z),
+                        fmaf(fw3.y, bf16x2_hi_f32(xb.z),
+                        fmaf(fw3.z, bf16x2_lo_f32(xb.w),
+                        fmaf(fw3.w, bf16x2_hi_f32(xb.w), p))))))));
+                    acc[m] += p;
+                }
+            }
+        }
+        const float sc = w_scales[r];
+        #pragma unroll
+        for (uint32_t m = 0u; m < kMaxM; ++m) {
+            if (m < num_pred) {
+                const float val = warp_sum(acc[m]) * sc;
+                if (lane == 0u && topk_better(val, r, sm_kth[warp][m], sm_kth_id[warp][m])) {
+                    insert_topk_desc(sm_vals[warp][m], sm_ids[warp][m], (int)top_k, val, r);
+                    sm_kth[warp][m]    = sm_vals[warp][m][top_k - 1u];
+                    sm_kth_id[warp][m] = sm_ids[warp][m][top_k - 1u];
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < num_pred) {
+        const uint32_t m = tid;
+        for (uint32_t w = 1u; w < kWarps; ++w) {
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                const int32_t id = sm_ids[w][m][k];
+                if (id != 0x7FFFFFFF) {
+                    insert_topk_desc(sm_vals[0][m], sm_ids[0][m], (int)top_k, sm_vals[w][m][k], id);
+                }
+            }
+        }
+        const uint32_t m_glob = s * num_pred + m;
+        const uint64_t base = ((uint64_t)m_glob * total_chunks + (stage2_s + ch)) * top_k;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            stage_vals[base + k] = sm_vals[0][m][k];
+            stage_ids[base + k]  = sm_ids[0][m][k];
         }
     }
 }
@@ -6753,7 +7174,11 @@ __global__ void __launch_bounds__(32)
 dflash2_set_params_from_tvst_kernel(
     DFlash2DeviceParams* __restrict__ params,
     const DFlash2TreeVerifyState* __restrict__ tvst,
-    int32_t mask_token, uint32_t block_size)
+    int32_t mask_token, uint32_t block_size,
+    int32_t* __restrict__ supp_ids0,
+    uint32_t* __restrict__ supp_meta0,
+    uint32_t shortlist_vocab,
+    uint32_t full_vocab)
 {
     const uint32_t tid = threadIdx.x;
     if (tid == 0u) {
@@ -6761,6 +7186,17 @@ dflash2_set_params_from_tvst_kernel(
         params->prefix_len   = (int64_t)tvst->pos0 + (int64_t)tvst->n_acc + 1;
     } else if (tid < block_size) {
         params->block_ids[tid] = mask_token;
+    }
+    if (supp_ids0 != nullptr && supp_meta0 != nullptr &&
+        shortlist_vocab > 0u && shortlist_vocab < full_vocab) {
+        const uint32_t n_commit = min(tvst->n_acc + 1u, DFLASH2_MAX_BLOCK);
+        for (uint32_t i = 0u; i < n_commit; ++i) {
+            df2_supp_observe_one_warp(
+                tvst->accepted_tokens[i], supp_ids0, supp_meta0, shortlist_vocab, full_vocab, true);
+        }
+        if (tid == 0u) params->active_vocab = supp_meta0[2];
+    } else if (tid == 0u) {
+        params->active_vocab = full_vocab;
     }
 }
 
@@ -6786,6 +7222,11 @@ struct DFlash2State {
     const float4*  pruned_meta01  = nullptr;
     uint4*         d_df_plane0    = nullptr; /* Owned 1-bit sign-only plane0 (63.6 MB) */
     __half*        d_df_meta0     = nullptr; /* Owned FP16 alpha0 (0.5 MB) */
+
+    /* L2-resident shortlist + per-sequence 512-token dynamic supplement */
+    uint32_t       shortlist_vocab = 0u;     /* 0 = full 248K, >0 = static shortlist (e.g. 32768) */
+    int32_t*       d_supp_ids      = nullptr;/* [max_batch, DFLASH2_MAX_SUPP] */
+    uint32_t*      d_supp_meta     = nullptr;/* [max_batch, 4]: count, wpos, active_vocab, miss_ewma_bits */
 
     /* DFlash2 weights */
     DFlash2Linear fc{};
@@ -7183,25 +7624,50 @@ static bool enqueue_dflash2_draft_pass(DFlash2State* st, cudaStream_t stream) {
         (st->pruned_plane01 != nullptr && st->pruned_meta01 != nullptr &&
          st->target_lm_head.dtype == Q4GB10_DTYPE_FP8_ROW && E == 2048u && num_pred <= 7u);
     if (use_pruned_draft_head) {
-        const uint32_t total_cands = kDfPrunedBatchCTAs * kDfPrunedC1CtaK;
+        const bool use_shortlist =
+            (st->shortlist_vocab > 0u && st->shortlist_vocab < cfg.vocab_size &&
+             st->d_df_plane0 != nullptr && st->d_df_meta0 != nullptr &&
+             st->d_supp_ids != nullptr && st->d_supp_meta != nullptr);
         const uint32_t M_pad = (num_pred + 7u) & ~7u;
         dflash2_pruned_prep_s8_bf16_kernel<<<M_pad, 256, 0, stream>>>(
             st->d_df_x8, st->d_df_delta, st->d_df_x8_sum, pred_h, num_pred);
-        if (st->d_df_plane0 != nullptr && st->d_df_meta0 != nullptr) {
-            dflash2_pruned_pass1_topk_c1_1bit_int8tc_kernel<<<kDfPrunedBatchCTAs, 128, 0, stream>>>(
+        if (use_shortlist) {
+            const uint32_t pass1_ctas   = kDfShortCTAs;
+            const uint32_t stage2_s     = kDfShortStage2S_c1;
+            const uint32_t total_chunks = stage2_s + kDfSuppChunks;
+            dflash2_pruned_pass1_topk_c1_1bit_int8tc_kernel<<<pass1_ctas, 128, 0, stream>>>(
                 st->d_df_x8, st->d_df_x8_sum, st->d_df_plane0, st->d_df_meta0,
-                num_pred, cfg.vocab_size, st->d_pruned_cands);
+                num_pred, cfg.vocab_size, st->d_pruned_cands, &st->d_params->active_vocab);
+            dflash2_pruned_exact_fp8_stage1_kernel<<<dim3(num_pred, stage2_s), 128, 0, stream>>>(
+                pred_h, (const uint8_t*)st->target_lm_head.data, st->target_lm_head.scales,
+                st->d_pruned_cands, pass1_ctas, top_k, st->d_stage_vals, st->d_stage_ids,
+                total_chunks, &st->d_params->active_vocab);
+            dflash2_supp_exact_fp8_kernel<<<dim3(1u, kDfSuppChunks), 128, 0, stream>>>(
+                pred_h, (const uint8_t*)st->target_lm_head.data, st->target_lm_head.scales,
+                st->d_supp_ids, st->d_supp_meta, &st->d_params->active_vocab,
+                num_pred, cfg.vocab_size, top_k, stage2_s, total_chunks,
+                st->d_stage_vals, st->d_stage_ids);
+            dflash2_topk_merge_kernel<<<num_pred, 256, 0, stream>>>(
+                st->d_stage_vals, st->d_stage_ids, total_chunks, top_k,
+                cfg.output_multiplier, cfg.final_logit_softcap, st->d_cand_ids, st->d_unary_log);
         } else {
-            dflash2_pruned_pass1_topk_c1_int8tc_kernel<<<kDfPrunedBatchCTAs, 128, 0, stream>>>(
-                st->d_df_x8, st->d_df_delta, st->d_df_x8_sum, st->pruned_plane01, st->pruned_meta01,
-                num_pred, cfg.vocab_size, st->d_pruned_cands);
+            const uint32_t total_cands = kDfPrunedBatchCTAs * kDfPrunedC1CtaK;
+            if (st->d_df_plane0 != nullptr && st->d_df_meta0 != nullptr) {
+                dflash2_pruned_pass1_topk_c1_1bit_int8tc_kernel<<<kDfPrunedBatchCTAs, 128, 0, stream>>>(
+                    st->d_df_x8, st->d_df_x8_sum, st->d_df_plane0, st->d_df_meta0,
+                    num_pred, cfg.vocab_size, st->d_pruned_cands);
+            } else {
+                dflash2_pruned_pass1_topk_c1_int8tc_kernel<<<kDfPrunedBatchCTAs, 128, 0, stream>>>(
+                    st->d_df_x8, st->d_df_delta, st->d_df_x8_sum, st->pruned_plane01, st->pruned_meta01,
+                    num_pred, cfg.vocab_size, st->d_pruned_cands);
+            }
+            dflash2_pruned_exact_fp8_stage1_kernel<<<dim3(num_pred, kDfPrunedStage2S_c1), 128, 0, stream>>>(
+                pred_h, (const uint8_t*)st->target_lm_head.data, st->target_lm_head.scales,
+                st->d_pruned_cands, total_cands, top_k, st->d_stage_vals, st->d_stage_ids);
+            dflash2_topk_merge_kernel<<<num_pred, 256, 0, stream>>>(
+                st->d_stage_vals, st->d_stage_ids, kDfPrunedStage2S_c1, top_k,
+                cfg.output_multiplier, cfg.final_logit_softcap, st->d_cand_ids, st->d_unary_log);
         }
-        dflash2_pruned_exact_fp8_stage1_kernel<<<dim3(num_pred, kDfPrunedStage2S_c1), 128, 0, stream>>>(
-            pred_h, (const uint8_t*)st->target_lm_head.data, st->target_lm_head.scales,
-            st->d_pruned_cands, total_cands, top_k, st->d_stage_vals, st->d_stage_ids);
-        dflash2_topk_merge_kernel<<<num_pred, 256, 0, stream>>>(
-            st->d_stage_vals, st->d_stage_ids, kDfPrunedStage2S_c1, top_k,
-            cfg.output_multiplier, cfg.final_logit_softcap, st->d_cand_ids, st->d_unary_log);
     } else if (st->target_lm_head.dtype == Q4GB10_DTYPE_FP8_ROW) {
         dflash2_lm_head_topk_d2048_kernel<true><<<kTopkBlocks, 128, 0, stream>>>(
             pred_h, st->target_lm_head.data, st->target_lm_head.scales,
@@ -7309,10 +7775,19 @@ static bool enqueue_dflash2_draft_pass_batch(DFlash2State* st, uint32_t B, cudaS
                 st->d_batch_params->prefix_len, st->rope);
         }
 
-        dflash2_block_attention_d128_gqa4x2_batch_kernel<<<dim3(cfg.num_attention_heads >> 2, blk >> 1, B), 256, 0, stream>>>(
-            st->d_q, st->d_k, st->d_v, ly.k_ring, ly.v_ring, st->session_kv_ring_elems, st->d_attn_out,
-            blk, cfg.num_attention_heads, cfg.num_kv_heads, st->d_batch_params->prefix_len,
-            st->ring_slots, sliding, cfg.is_causal);
+        if (blk == 8u && cfg.head_dim == 128u &&
+            cfg.num_attention_heads == cfg.num_kv_heads * 8u &&
+            (st->ring_slots & (st->ring_slots - 1u)) == 0u) {
+            dflash2_block_attention_d128_gqa8_tc_kernel<<<dim3(cfg.num_kv_heads, blk >> 1, B), 256, 0, stream>>>(
+                st->d_q, st->d_k, st->d_v, ly.k_ring, ly.v_ring, st->d_attn_out,
+                blk, cfg.num_attention_heads, cfg.num_kv_heads, st->d_batch_params->prefix_len,
+                st->ring_slots, sliding, cfg.is_causal, st->session_kv_ring_elems);
+        } else {
+            dflash2_block_attention_d128_gqa4x2_batch_kernel<<<dim3(cfg.num_attention_heads >> 2, blk >> 1, B), 256, 0, stream>>>(
+                st->d_q, st->d_k, st->d_v, ly.k_ring, ly.v_ring, st->session_kv_ring_elems, st->d_attn_out,
+                blk, cfg.num_attention_heads, cfg.num_kv_heads, st->d_batch_params->prefix_len,
+                st->ring_slots, sliding, cfg.is_causal);
+        }
 
         if (!dflash2_linear_forward(st, st->d_sub_out, ly.o_proj, st->d_attn_out, T, stream)) return false;
         if (conv_taps > 0u && E <= 2048u) {
@@ -7390,43 +7865,78 @@ static bool enqueue_dflash2_draft_pass_batch(DFlash2State* st, uint32_t B, cudaS
         (st->pruned_plane01 != nullptr && st->pruned_meta01 != nullptr &&
          st->target_lm_head.dtype == Q4GB10_DTYPE_FP8_ROW && E == 2048u && num_pred <= 7u);
     if (use_pruned_draft_head) {
-        const uint32_t total_cands = kDfPrunedBatchCTAs * kDfPrunedBatchCtaK;
+        const bool use_shortlist =
+            (st->shortlist_vocab > 0u && st->shortlist_vocab < cfg.vocab_size &&
+             st->d_df_plane0 != nullptr && st->d_df_meta0 != nullptr &&
+             st->d_supp_ids != nullptr && st->d_supp_meta != nullptr);
         const uint32_t M_pad = (M_pred + 7u) & ~7u;
         dflash2_pruned_prep_s8_bf16_kernel<<<M_pad, 256, 0, stream>>>(
             st->d_df_x8, st->d_df_delta, st->d_df_x8_sum, st->d_pred_h, M_pred);
-        if (st->d_df_plane0 != nullptr && st->d_df_meta0 != nullptr) {
+        if (use_shortlist) {
+            const uint32_t pass1_ctas   = kDfShortCTAs;
+            const uint32_t stage2_s     = kDfShortStage2S_b;
+            const uint32_t total_chunks = stage2_s + kDfSuppChunks;
             if (M_pred <= 14u) {
-                dflash2_pruned_pass1_topk_batch_1bit_kernel<14u><<<kDfPrunedBatchCTAs, 64, 0, stream>>>(
+                dflash2_pruned_pass1_topk_batch_1bit_kernel<14u><<<pass1_ctas, 64, 0, stream>>>(
                     st->d_df_x8, st->d_df_x8_sum, st->d_df_plane0, st->d_df_meta0,
+                    M_pred, cfg.vocab_size, st->d_pruned_cands, &st->d_batch_params->active_vocab);
+            } else if (M_pred <= 21u) {
+                dflash2_pruned_pass1_topk_batch_1bit_kernel<21u><<<pass1_ctas, 96, 0, stream>>>(
+                    st->d_df_x8, st->d_df_x8_sum, st->d_df_plane0, st->d_df_meta0,
+                    M_pred, cfg.vocab_size, st->d_pruned_cands, &st->d_batch_params->active_vocab);
+            } else {
+                dflash2_pruned_pass1_topk_batch_1bit_kernel<28u><<<pass1_ctas, 128, 0, stream>>>(
+                    st->d_df_x8, st->d_df_x8_sum, st->d_df_plane0, st->d_df_meta0,
+                    M_pred, cfg.vocab_size, st->d_pruned_cands, &st->d_batch_params->active_vocab);
+            }
+            dflash2_pruned_exact_fp8_stage1_kernel<<<dim3(M_pred, stage2_s), 128, 0, stream>>>(
+                st->d_pred_h, (const uint8_t*)st->target_lm_head.data, st->target_lm_head.scales,
+                st->d_pruned_cands, pass1_ctas, top_k, st->d_stage_vals, st->d_stage_ids,
+                total_chunks, &st->d_batch_params->active_vocab);
+            dflash2_supp_exact_fp8_kernel<<<dim3(B, kDfSuppChunks), 128, 0, stream>>>(
+                st->d_pred_h, (const uint8_t*)st->target_lm_head.data, st->target_lm_head.scales,
+                st->d_supp_ids, st->d_supp_meta, &st->d_batch_params->active_vocab,
+                num_pred, cfg.vocab_size, top_k, stage2_s, total_chunks,
+                st->d_stage_vals, st->d_stage_ids);
+            dflash2_topk_merge_kernel<<<M_pred, 256, 0, stream>>>(
+                st->d_stage_vals, st->d_stage_ids, total_chunks, top_k,
+                cfg.output_multiplier, cfg.final_logit_softcap, st->d_cand_ids, st->d_unary_log);
+        } else {
+            const uint32_t total_cands = kDfPrunedBatchCTAs * kDfPrunedBatchCtaK;
+            if (st->d_df_plane0 != nullptr && st->d_df_meta0 != nullptr) {
+                if (M_pred <= 14u) {
+                    dflash2_pruned_pass1_topk_batch_1bit_kernel<14u><<<kDfPrunedBatchCTAs, 64, 0, stream>>>(
+                        st->d_df_x8, st->d_df_x8_sum, st->d_df_plane0, st->d_df_meta0,
+                        M_pred, cfg.vocab_size, st->d_pruned_cands);
+                } else if (M_pred <= 21u) {
+                    dflash2_pruned_pass1_topk_batch_1bit_kernel<21u><<<kDfPrunedBatchCTAs, 96, 0, stream>>>(
+                        st->d_df_x8, st->d_df_x8_sum, st->d_df_plane0, st->d_df_meta0,
+                        M_pred, cfg.vocab_size, st->d_pruned_cands);
+                } else {
+                    dflash2_pruned_pass1_topk_batch_1bit_kernel<28u><<<kDfPrunedBatchCTAs, 128, 0, stream>>>(
+                        st->d_df_x8, st->d_df_x8_sum, st->d_df_plane0, st->d_df_meta0,
+                        M_pred, cfg.vocab_size, st->d_pruned_cands);
+                }
+            } else if (M_pred <= 14u) {
+                dflash2_pruned_pass1_topk_batch_kernel<14u><<<kDfPrunedBatchCTAs, 64, 0, stream>>>(
+                    st->d_df_x8, st->d_df_delta, st->d_df_x8_sum, st->pruned_plane01, st->pruned_meta01,
                     M_pred, cfg.vocab_size, st->d_pruned_cands);
             } else if (M_pred <= 21u) {
-                dflash2_pruned_pass1_topk_batch_1bit_kernel<21u><<<kDfPrunedBatchCTAs, 96, 0, stream>>>(
-                    st->d_df_x8, st->d_df_x8_sum, st->d_df_plane0, st->d_df_meta0,
+                dflash2_pruned_pass1_topk_batch_kernel<21u><<<kDfPrunedBatchCTAs, 96, 0, stream>>>(
+                    st->d_df_x8, st->d_df_delta, st->d_df_x8_sum, st->pruned_plane01, st->pruned_meta01,
                     M_pred, cfg.vocab_size, st->d_pruned_cands);
             } else {
-                dflash2_pruned_pass1_topk_batch_1bit_kernel<28u><<<kDfPrunedBatchCTAs, 128, 0, stream>>>(
-                    st->d_df_x8, st->d_df_x8_sum, st->d_df_plane0, st->d_df_meta0,
+                dflash2_pruned_pass1_topk_batch_kernel<28u><<<kDfPrunedBatchCTAs, 128, 0, stream>>>(
+                    st->d_df_x8, st->d_df_delta, st->d_df_x8_sum, st->pruned_plane01, st->pruned_meta01,
                     M_pred, cfg.vocab_size, st->d_pruned_cands);
             }
-        } else if (M_pred <= 14u) {
-            dflash2_pruned_pass1_topk_batch_kernel<14u><<<kDfPrunedBatchCTAs, 64, 0, stream>>>(
-                st->d_df_x8, st->d_df_delta, st->d_df_x8_sum, st->pruned_plane01, st->pruned_meta01,
-                M_pred, cfg.vocab_size, st->d_pruned_cands);
-        } else if (M_pred <= 21u) {
-            dflash2_pruned_pass1_topk_batch_kernel<21u><<<kDfPrunedBatchCTAs, 96, 0, stream>>>(
-                st->d_df_x8, st->d_df_delta, st->d_df_x8_sum, st->pruned_plane01, st->pruned_meta01,
-                M_pred, cfg.vocab_size, st->d_pruned_cands);
-        } else {
-            dflash2_pruned_pass1_topk_batch_kernel<28u><<<kDfPrunedBatchCTAs, 128, 0, stream>>>(
-                st->d_df_x8, st->d_df_delta, st->d_df_x8_sum, st->pruned_plane01, st->pruned_meta01,
-                M_pred, cfg.vocab_size, st->d_pruned_cands);
+            dflash2_pruned_exact_fp8_stage1_kernel<<<dim3(M_pred, kDfPrunedStage2S), 128, 0, stream>>>(
+                st->d_pred_h, (const uint8_t*)st->target_lm_head.data, st->target_lm_head.scales,
+                st->d_pruned_cands, total_cands, top_k, st->d_stage_vals, st->d_stage_ids);
+            dflash2_topk_merge_kernel<<<M_pred, 256, 0, stream>>>(
+                st->d_stage_vals, st->d_stage_ids, kDfPrunedStage2S, top_k,
+                cfg.output_multiplier, cfg.final_logit_softcap, st->d_cand_ids, st->d_unary_log);
         }
-        dflash2_pruned_exact_fp8_stage1_kernel<<<dim3(M_pred, kDfPrunedStage2S), 128, 0, stream>>>(
-            st->d_pred_h, (const uint8_t*)st->target_lm_head.data, st->target_lm_head.scales,
-            st->d_pruned_cands, total_cands, top_k, st->d_stage_vals, st->d_stage_ids);
-        dflash2_topk_merge_kernel<<<M_pred, 256, 0, stream>>>(
-            st->d_stage_vals, st->d_stage_ids, kDfPrunedStage2S, top_k,
-            cfg.output_multiplier, cfg.final_logit_softcap, st->d_cand_ids, st->d_unary_log);
     } else {
         /* Fallback per-session 7-row exact topk when pruned planes unavailable */
         for (uint32_t s = 0u; s < B; ++s) {
@@ -7462,6 +7972,14 @@ static bool enqueue_dflash2_draft_pass_batch(DFlash2State* st, uint32_t B, cudaS
 /* ============================================================================
  * Public DFlash2 Loader, Reset, Commit, Propose & Teardown
  * ============================================================================ */
+
+void dflash2_set_default_shortlist_vocab(uint32_t vocab_limit) {
+    g_df2_default_shortlist_vocab.store(vocab_limit, std::memory_order_relaxed);
+}
+
+uint32_t dflash2_get_default_shortlist_vocab() {
+    return g_df2_default_shortlist_vocab.load(std::memory_order_relaxed);
+}
 
 DFlash2State* dflash2_load(
     const char* dir_path,
@@ -7746,6 +8264,18 @@ DFlash2State* dflash2_load(
     ok = ok && df_alloc(st, &st->d_df_x8_sum,  (size_t)pred_cap_pad);
     ok = ok && df_alloc(st, &st->d_pruned_cands, (size_t)pred_cap * kDfPrunedCTAs * kDfPrunedCtaK);
     ok = ok && df_alloc(st, &st->d_tree_taps_compact, (size_t)DFLASH2_MAX_BLOCK * tap_cols);
+    ok = ok && df_alloc(st, &st->d_supp_ids,  (size_t)MB * DFLASH2_MAX_SUPP, true);
+    ok = ok && df_alloc(st, &st->d_supp_meta, (size_t)MB * 4u, true);
+
+    const uint32_t req_short = g_df2_default_shortlist_vocab.load(std::memory_order_relaxed);
+    st->shortlist_vocab = (req_short > 0u && req_short < cfg.vocab_size) ? req_short : 0u;
+    if (ok) {
+        for (uint32_t s = 0u; s < MB; ++s) {
+            dflash2_supp_reset_session_kernel<<<1, 32, 0, stream>>>(
+                st->d_supp_ids, st->d_supp_meta, st->d_params, st->d_batch_params,
+                s, st->shortlist_vocab, cfg.vocab_size);
+        }
+    }
 
     /* Build compact 1-bit sign-only plane0 (63.6 MB) + FP16 meta0 (0.5 MB) for 2x faster Pass-1! */
     if (ok && st->pruned_plane01 != nullptr && st->pruned_meta01 != nullptr &&
@@ -7767,7 +8297,9 @@ DFlash2State* dflash2_load(
 
     /* Warm up and capture draft CUDA Graph */
     if (use_cuda_graph) {
-        dflash2_set_params_kernel<<<1, 32, 0, stream>>>(st->d_params, 0, cfg.mask_token_id, blk, 0);
+        dflash2_set_params_kernel<<<1, 32, 0, stream>>>(
+            st->d_params, 0, cfg.mask_token_id, blk, 0,
+            st->d_supp_ids, st->d_supp_meta, st->shortlist_vocab, cfg.vocab_size);
         if (!enqueue_dflash2_draft_pass(st, stream) || cudaStreamSynchronize(stream) != cudaSuccess) {
             dflash2_free(st);
             return nullptr;
@@ -7784,6 +8316,11 @@ DFlash2State* dflash2_load(
             }
         }
         cudaMemsetAsync(st->kv_ring_base, 0, st->kv_ring_bytes, stream);
+        for (uint32_t s = 0u; s < MB; ++s) {
+            dflash2_supp_reset_session_kernel<<<1, 32, 0, stream>>>(
+                st->d_supp_ids, st->d_supp_meta, st->d_params, st->d_batch_params,
+                s, st->shortlist_vocab, cfg.vocab_size);
+        }
         cudaStreamSynchronize(stream);
     }
 
@@ -7812,6 +8349,13 @@ void dflash2_free(DFlash2State* st) {
 void dflash2_reset(DFlash2State* st, cudaStream_t stream) {
     if (!st) return;
     cudaMemsetAsync(st->kv_ring_base, 0, st->kv_ring_bytes, stream);
+    if (st->d_supp_ids && st->d_supp_meta) {
+        for (uint32_t s = 0u; s < st->max_batch; ++s) {
+            dflash2_supp_reset_session_kernel<<<1, 32, 0, stream>>>(
+                st->d_supp_ids, st->d_supp_meta, st->d_params, st->d_batch_params,
+                s, st->shortlist_vocab, st->cfg.vocab_size);
+        }
+    }
 }
 
 void dflash2_reset_session(DFlash2State* st, uint32_t sess, cudaStream_t stream) {
@@ -7819,9 +8363,32 @@ void dflash2_reset_session(DFlash2State* st, uint32_t sess, cudaStream_t stream)
     cudaMemsetAsync(
         st->kv_ring_base + (size_t)sess * st->session_kv_ring_elems,
         0, st->session_kv_ring_elems * sizeof(__nv_bfloat16), stream);
+    if (st->d_supp_ids && st->d_supp_meta) {
+        dflash2_supp_reset_session_kernel<<<1, 32, 0, stream>>>(
+            st->d_supp_ids, st->d_supp_meta, st->d_params, st->d_batch_params,
+            sess, st->shortlist_vocab, st->cfg.vocab_size);
+    }
 }
 
 const DFlash2Config& dflash2_config(const DFlash2State* st) { return st->cfg; }
+uint32_t dflash2_shortlist_vocab(const DFlash2State* st) { return st ? st->shortlist_vocab : 0u; }
+
+void dflash2_observe_tokens_session(
+    DFlash2State* st,
+    uint32_t sess,
+    const int32_t* d_tokens,
+    uint32_t count,
+    cudaStream_t stream)
+{
+    if (!st || !d_tokens || count == 0u || sess >= st->max_batch ||
+        st->shortlist_vocab == 0u || st->shortlist_vocab >= st->cfg.vocab_size ||
+        !st->d_supp_ids || !st->d_supp_meta) {
+        return;
+    }
+    dflash2_supp_observe_tokens_kernel<<<1, 32, 0, stream>>>(
+        st->d_supp_ids, st->d_supp_meta, d_tokens, count, sess,
+        st->shortlist_vocab, st->cfg.vocab_size);
+}
 
 bool dflash2_commit_taps_session(
     DFlash2State* st,
@@ -7897,6 +8464,9 @@ bool dflash2_propose_batch(
                         sizeof(DFlash2BatchParams), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         return false;
     }
+    dflash2_batch_prep_supp_kernel<<<1, 32, 0, stream>>>(
+        st->d_batch_params, st->d_supp_ids, st->d_supp_meta,
+        B, blk, st->shortlist_vocab, st->cfg.vocab_size);
     if (st->use_cuda_graph) {
         if (!st->batch_graph_ready[B]) {
             cudaError_t serr = cudaStreamSynchronize(stream);
@@ -7973,6 +8543,11 @@ bool dflash2_commit_taps_batch_from_vst(
             st->d_k, st->d_v, ly.k_ring, ly.v_ring, st->session_kv_ring_elems,
             d_bvst, B, st->ring_slots, kv_dim);
     }
+    if (st->shortlist_vocab > 0u && st->shortlist_vocab < cfg.vocab_size &&
+        st->d_supp_ids && st->d_supp_meta) {
+        dflash2_batch_observe_from_vst_kernel<<<1, 32, 0, stream>>>(
+            d_bvst, st->d_supp_ids, st->d_supp_meta, B, st->shortlist_vocab, cfg.vocab_size);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -7984,7 +8559,8 @@ bool dflash2_propose(
 {
     if (!st) return false;
     dflash2_set_params_kernel<<<1, 32, 0, stream>>>(
-        st->d_params, anchor_token, st->cfg.mask_token_id, st->cfg.block_size, prefix_len);
+        st->d_params, anchor_token, st->cfg.mask_token_id, st->cfg.block_size, prefix_len,
+        st->d_supp_ids, st->d_supp_meta, st->shortlist_vocab, st->cfg.vocab_size);
     if (st->use_cuda_graph && st->graph_ready) {
         return cudaGraphLaunch(st->draft_graph_exec, stream) == cudaSuccess;
     }
@@ -8028,7 +8604,8 @@ static bool enqueue_dflash2_commit_from_vst_and_prep(
     }
 
     dflash2_set_params_from_vst_kernel<<<1, 32, 0, stream>>>(
-        st->d_params, d_vst, cfg.mask_token_id, blk);
+        st->d_params, d_vst, cfg.mask_token_id, blk,
+        st->d_supp_ids, st->d_supp_meta, st->shortlist_vocab, cfg.vocab_size);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -8678,7 +9255,8 @@ static bool enqueue_dflash2_commit_tree_from_vst_and_prep(
     }
 
     dflash2_set_params_from_tvst_kernel<<<1, 32, 0, stream>>>(
-        st->d_params, d_tvst, cfg.mask_token_id, blk);
+        st->d_params, d_tvst, cfg.mask_token_id, blk,
+        st->d_supp_ids, st->d_supp_meta, st->shortlist_vocab, cfg.vocab_size);
     return cudaGetLastError() == cudaSuccess;
 }
 

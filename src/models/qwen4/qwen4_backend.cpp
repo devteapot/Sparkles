@@ -241,6 +241,7 @@ private:
 struct Qwen4ParsedArgs {
     Qwen4RuntimeOptions opts{};
     std::string         ple_dir;
+    int                 dflash_shortlist = -1;
 };
 
 static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
@@ -327,6 +328,11 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
             out.opts.dflash2_max_draft = (uint32_t)strtoul(v.c_str(), nullptr, 10);
         } else if (a == "--dflash2-adaptive") {
             out.opts.dflash2_adaptive = true;
+        } else if (a == "--dflash-full-head") {
+            out.dflash_shortlist = 0;
+        } else if (a == "--dflash-shortlist") {
+            if (!need(a, v)) return false;
+            out.dflash_shortlist = (int)strtol(v.c_str(), nullptr, 10);
         } else if (a == "--suffix-spec") {
             out.opts.suffix_spec = true;
         } else {
@@ -386,6 +392,8 @@ public:
             "  --dflash2-bf16               Use BF16 DFlash2 weights instead of NVFP4\n"
             "  --dflash2-max-draft <N>      Cap DFlash2 verify width (1..7)\n"
             "  --dflash2-adaptive           Confidence-adaptive DFlash2 verify width (CUDA SWITCH graph)\n"
+            "  --dflash-full-head           Force full 248K DFlash2 draft lm_head (disables L2 shortlist+supp)\n"
+            "  --dflash-shortlist <N>       Set DFlash2 static shortlist vocab size (default: 65536, 0=full 248K)\n"
             "  --suffix-spec                Zero-VRAM SuffixIndex drafter / hybrid\n");
     }
 
@@ -425,6 +433,9 @@ public:
         Qwen4ParsedArgs parsed{};
         if (!parse_qwen4_backend_args(common, backend_args, parsed, err)) {
             return nullptr;
+        }
+        if (parsed.dflash_shortlist >= 0) {
+            qwen4::dflash2_set_default_shortlist_vocab((uint32_t)parsed.dflash_shortlist);
         }
         const char* kv_mode = parsed.opts.kv_nvfp4 ? "nvfp4" : (parsed.opts.kv_fp8 ? "fp8" : "fp16");
         fprintf(stderr, "[sparkles_server] Loading model %s (arch=qwen4, max_batch=%u, max_ctx=%u, paged_kv=%d, kv=%s)...\n",

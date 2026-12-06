@@ -9122,6 +9122,9 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
             if (dump_fp) fclose(dump_fp);
             return false;
         }
+        if (use_dflash2) {
+            dflash2_observe_tokens_session(eng->dflash2, 0u, eng->d_tokens, chunk, eng->stream);
+        }
         if (rec_df_taps) {
             if (!dflash2_commit_taps(eng->dflash2, eng->d_dflash2_taps, chunk, (int64_t)eng->pos, eng->stream)) {
                 if (dump_fp) fclose(dump_fp);
@@ -10315,6 +10318,9 @@ bool qwen4_engine_prefill_session(Qwen4Engine* eng,
                                    !need_full_logits && eng->pruned_ready, nullptr, sess, false, rec_df_taps)) {
             return false;
         }
+        if (eng->dflash2 != nullptr && sess < eng->df_batch_cap) {
+            dflash2_observe_tokens_session(eng->dflash2, sess, eng->d_tokens, chunk, eng->stream);
+        }
         if (rec_df_taps) {
             if (!dflash2_commit_taps_session(eng->dflash2, sess, eng->d_dflash2_taps, chunk,
                                              (int64_t)eng->session_pos[sess], eng->stream)) {
@@ -10560,6 +10566,8 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
             for (uint32_t si = 0; si < plan.n_seqs; ++si) {
                 const RaggedPrefillSeq& sq = plan.seqs[si];
                 if (sq.sess >= eng->df_batch_cap) continue;
+                dflash2_observe_tokens_session(
+                    eng->dflash2, sq.sess, eng->d_tokens + sq.tok_offset, sq.tok_len, eng->stream);
                 const uint32_t df_keep_from = (seq_len[sq.sess] > df_ring_slots) ? (seq_len[sq.sess] - df_ring_slots) : 0u;
                 if (seq_off[sq.sess] + sq.tok_len > df_keep_from) {
                     if (!dflash2_commit_taps_session(
@@ -12008,6 +12016,8 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
         if (rec_df) {
             if (sess < eng->df_batch_cap) {
                 if (cur_pos == 0u) {
+                    dflash2_reset_session(eng->dflash2, sess, eng->stream);
+                    dflash2_observe_tokens_session(eng->dflash2, sess, eng->d_tokens, chunk, eng->stream);
                     if (!dflash2_commit_taps_session(eng->dflash2, sess, eng->d_dflash2_taps, chunk, 0, eng->stream)) {
                         cudaStreamSynchronize(eng->stream);
                         return false;
@@ -12015,6 +12025,7 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
                     eng->df_lane_owner[sess] = (int32_t)sess;
                     eng->df_lane_pos[sess]   = chunk;
                 } else if (eng->df_lane_owner[sess] == (int32_t)sess && eng->df_lane_pos[sess] == cur_pos) {
+                    dflash2_observe_tokens_session(eng->dflash2, sess, eng->d_tokens, chunk, eng->stream);
                     if (!dflash2_commit_taps_session(eng->dflash2, sess, eng->d_dflash2_taps, chunk, (int64_t)cur_pos, eng->stream)) {
                         cudaStreamSynchronize(eng->stream);
                         return false;
@@ -12212,12 +12223,15 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
             const __nv_bfloat16* seq_taps = eng->d_dflash2_taps + (uint64_t)sq.tok_offset * eng->df_tap_cols;
             if (s < eng->df_batch_cap) {
                 if (sq.pos0 == 0u) {
+                    dflash2_reset_session(eng->dflash2, s, eng->stream);
+                    dflash2_observe_tokens_session(eng->dflash2, s, eng->d_tokens + sq.tok_offset, sq.tok_len, eng->stream);
                     if (!dflash2_commit_taps_session(eng->dflash2, s, seq_taps, sq.tok_len, 0, eng->stream)) {
                         return false;
                     }
                     eng->df_lane_owner[s] = (int32_t)s;
                     eng->df_lane_pos[s]   = sq.tok_len;
                 } else if (eng->df_lane_owner[s] == (int32_t)s && eng->df_lane_pos[s] == sq.pos0) {
+                    dflash2_observe_tokens_session(eng->dflash2, s, eng->d_tokens + sq.tok_offset, sq.tok_len, eng->stream);
                     if (!dflash2_commit_taps_session(eng->dflash2, s, seq_taps, sq.tok_len, (int64_t)sq.pos0, eng->stream)) {
                         return false;
                     }

@@ -15,6 +15,11 @@
 
 struct Qwen4Engine;
 
+namespace qwen4 {
+void     dflash2_set_default_shortlist_vocab(uint32_t vocab_limit);
+uint32_t dflash2_get_default_shortlist_vocab();
+} /* namespace qwen4 */
+
 namespace sparkles {
 
 /* Wrap an already-created Qwen4Engine* into a SparklesBackend.
