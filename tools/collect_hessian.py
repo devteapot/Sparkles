@@ -938,6 +938,144 @@ resources:
         ),
     ])
 
+    # --- Additional Math & Reasoning (v3 expansion for 131K+ corpus diversity) ---
+    domains["math"].extend([
+        _chat(
+            "Prove Jensen's inequality for a twice-differentiable convex function f: R -> R and use it to derive the AM-GM inequality for positive real numbers.",
+            """Let $f: \\mathbb{R} \\to \\mathbb{R}$ be twice differentiable with $f''(x) \\ge 0$ everywhere. For any point $\\mu \\in \\mathbb{R}$, Taylor's theorem gives
+$$f(x) = f(\\mu) + f'(\\mu)(x - \\mu) + \\frac{1}{2} f''(\\xi)(x - \\mu)^2 \\ge f(\\mu) + f'(\\mu)(x - \\mu)$$
+for every $x \\in \\mathbb{R}$, since $f''(\\xi) \\ge 0$. Now let $X$ be a random variable with finite expectation $\\mu = \\mathbb{E}[X]$. Substituting $X$ for $x$ and taking expectations on both sides yields
+$$\\mathbb{E}[f(X)] \\ge f(\\mu) + f'(\\mu)\\mathbb{E}[X - \\mu] = f(\\mathbb{E}[X]).$$
+To obtain AM-GM for $a_1, \\dots, a_n > 0$ with weights $p_i > 0$, $\\sum_{i=1}^n p_i = 1$, apply Jensen's inequality to the strictly convex function $f(x) = -\\ln x$ on $(0, \\infty)$:
+$$-\\sum_{i=1}^n p_i \\ln a_i \\ge -\\ln\\!\\left(\\sum_{i=1}^n p_i a_i\\right) \\implies \\prod_{i=1}^n a_i^{p_i} \\le \\sum_{i=1}^n p_i a_i,$$
+with equality if and only if all $a_i$ are equal. $\\blacksquare$""",
+            think="Use the supporting tangent line f(x) >= f(mu) + f'(mu)(x - mu) from convexity, take expectations, then apply to f(x) = -ln(x).",
+        ),
+        _chat(
+            "Solve the second-order linear recurrence a_n = 5 a_{n-1} - 6 a_{n-2} + 4^n with initial conditions a_0 = 1, a_1 = 2.",
+            """First solve the homogeneous recurrence $a_n^{(h)} - 5 a_{n-1}^{(h)} + 6 a_{n-2}^{(h)} = 0$. Its characteristic polynomial is
+$$r^2 - 5r + 6 = (r - 2)(r - 3) = 0,$$
+giving the homogeneous solution $a_n^{(h)} = A \\cdot 2^n + B \\cdot 3^n$.
+
+For a particular solution matching the forcing term $4^n$ (which is not a root of the characteristic equation), try $a_n^{(p)} = C \\cdot 4^n$:
+$$C \\cdot 4^n - 5 C \\cdot 4^{n-1} + 6 C \\cdot 4^{n-2} = 4^n \\implies C(16 - 20 + 6) = 16 \\implies 2C = 16 \\implies C = 8.$$
+Thus the general solution is $a_n = A \\cdot 2^n + B \\cdot 3^n + 8 \\cdot 4^n$. Applying $a_0 = 1$ and $a_1 = 2$:
+$$A + B + 8 = 1 \\implies A + B = -7,$$
+$$2A + 3B + 32 = 2 \\implies 2A + 3B = -30.$$
+Subtracting twice the first equation from the second gives $B = -16$, so $A = 9$. Checking $n = 2$: $9(4) - 16(9) + 8(16) = 36 - 144 + 128 = 20$, while $5(2) - 6(1) + 16 = 20$. Therefore
+$$a_n = 9 \\cdot 2^n - 16 \\cdot 3^n + 8 \\cdot 4^n.$$""",
+            think="Characteristic roots are 2 and 3. Particular solution C*4^n gives C(16-20+6)=16 so C=8. Solve A+B=-7 and 2A+3B=-30 to get B=-16, A=9.",
+        ),
+        _chat(
+            "Compute the determinant and eigenvalues of an n x n matrix M = (a - b) I + b J where J is the all-ones matrix, and prove M is positive definite iff a > b and a + (n - 1)b > 0.",
+            """Observe that $J = \\mathbf{1}\\mathbf{1}^T$ is a real symmetric rank-1 matrix. Its eigenvector $\\mathbf{1}$ has eigenvalue $n$ because $J \\mathbf{1} = n \\mathbf{1}$, and its orthogonal complement $\\mathbf{1}^\\perp$ has dimension $n - 1$ with eigenvalue $0$.
+
+Since $M = (a - b) I + b J$ shares the exact same eigenvectors:
+1. On $\\operatorname{span}(\\mathbf{1})$ (multiplicity $1$), the eigenvalue is $\\lambda_1 = (a - b) + n b = a + (n - 1)b$.
+2. On $\\mathbf{1}^\\perp$ (multiplicity $n - 1$), every vector satisfies $J v = 0$, so the eigenvalue is $\\lambda_2 = a - b$.
+
+Therefore the determinant is the product of all $n$ eigenvalues:
+$$\\det(M) = \\bigl(a + (n - 1)b\\bigr)(a - b)^{n-1}.$$
+Because $M$ is real symmetric, it is positive definite if and only if all of its eigenvalues are strictly positive, which holds if and only if $a - b > 0$ (i.e., $a > b$) and $a + (n - 1)b > 0$. $\\blacksquare$""",
+        ),
+    ])
+
+    # --- Additional Structured JSON / YAML / SQL / Tool-Calling (v3 expansion) ---
+    domains["tool_json"].extend([
+        _chat(
+            "Design a JSON Schema Draft 2020-12 specification for a financial ledger transfer event with idempotency, multi-currency minor units, and audit metadata, plus a sample valid payload.",
+            """```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.example.net/ledger/transfer-event.v3.json",
+  "title": "LedgerTransferEvent",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["event_id", "idempotency_key", "posted_at", "currency", "entries"],
+  "properties": {
+    "event_id": {"type": "string", "format": "uuid"},
+    "idempotency_key": {"type": "string", "minLength": 16, "maxLength": 128},
+    "posted_at": {"type": "string", "format": "date-time"},
+    "currency": {"type": "string", "pattern": "^[A-Z]{3}$"},
+    "entries": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["account_id", "direction", "amount_minor"],
+        "properties": {
+          "account_id": {"type": "string", "pattern": "^acct_[a-z0-9]{12}$"},
+          "direction": {"type": "string", "enum": ["DEBIT", "CREDIT"]},
+          "amount_minor": {"type": "integer", "minimum": 1}
+        }
+      }
+    },
+    "metadata": {"type": "object", "additionalProperties": {"type": "string"}}
+  }
+}
+```
+Sample payload:
+```json
+{
+  "event_id": "9f21c8a0-41be-4c11-9b5a-3d218a9001fe",
+  "idempotency_key": "payout-2026-11-30-batch-00491",
+  "posted_at": "2026-11-30T18:42:11Z",
+  "currency": "EUR",
+  "entries": [
+    {"account_id": "acct_0091ab34cd56", "direction": "DEBIT", "amount_minor": 125000},
+    {"account_id": "acct_7782ef10ab34", "direction": "CREDIT", "amount_minor": 125000}
+  ],
+  "metadata": {"initiated_by": "settlement-worker-04", "region": "eu-central-1"}
+}
+```""",
+        ),
+        _chat(
+            "Diagnose high disk write latency on a ClickHouse analytics cluster using metric query tools and propose a table MergeTree partitioning and TTL configuration.",
+            """<tool_call>
+{"name": "query_prometheus", "arguments": {"expr": "rate(clickhouse_profile_events_MergedRows[5m])", "window": "1h"}}
+</tool_call>
+<tool_response>
+{"series": [{"host": "ch-node-01", "avg": 18420000, "p99": 44100000}, {"host": "ch-node-02", "avg": 17910000, "p99": 41800000}]}
+</tool_response>
+<tool_call>
+{"name": "run_sql", "arguments": {"cluster": "analytics", "query": "SELECT table, count() AS parts, sum(bytes_on_disk) AS bytes FROM system.parts WHERE active GROUP BY table ORDER BY parts DESC LIMIT 5"}}
+</tool_call>
+<tool_response>
+{"rows": [{"table": "telemetry_raw", "parts": 4812, "bytes": 1920411800210}, {"table": "session_spans", "parts": 214, "bytes": 412008441200}]}
+</tool_response>
+`telemetry_raw` has 4,812 active parts because inserts arrive per-event with hourly partitions rather than batched into monthly partitions. Batch client inserts to 50,000+ rows per block (or enable `async_insert=1`), switch partitioning to `toYYYYMM(ts)`, and attach cold-tier TTL movement:
+```sql
+ALTER TABLE telemetry_raw
+  MODIFY TTL ts + INTERVAL 14 DAY TO VOLUME 'cold_s3',
+             ts + INTERVAL 90 DAY DELETE;
+```""",
+            system="You are a database reliability agent with query_prometheus and run_sql tools.",
+        ),
+    ])
+
+    # --- Additional Multi-Turn Dialogue (v3 expansion) ---
+    domains["dialogue"].extend([
+        (
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+            "<|im_start|>user\nMy sourdough loaves have great flavor but spread flat during baking instead of springing upward in the oven. I ferment at 26 C for 5 hours with 78% hydration. What should I adjust?<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>At 26 C, a five-hour bulk fermentation combined with 78% hydration usually over-proofs the dough and degrades the gluten network before it reaches the oven. Try three targeted changes:\n"
+            "1. **Cut bulk time to 3 to 3.5 hours**: judge readiness by a 40% to 50% volume rise rather than doubling, since warm dough continues fermenting for another hour inside the fridge.\n"
+            "2. **Lower hydration to 70% to 72%** until you dial in tension during shaping; lower-hydration dough holds a tight skin much more reliably.\n"
+            "3. **Build strength early**: perform three coil folds spaced 30 minutes apart in the first two hours, then preshape tightly and cold-retard overnight at 4 C.<|im_end|>\n"
+            "<|im_start|>user\nShould I preheat my Dutch oven at 250 C and drop the temperature when the lid comes off?<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>Yes. Preheat the cast-iron pot for 45 minutes at 250 C, score the cold dough straight from the refrigerator, and bake covered for 20 minutes to trap steam while the crust stays supple enough to expand. Once you remove the lid, drop the oven to 220 C for another 18 to 22 minutes so the crust caramelizes deeply without scorching the bottom.<|im_end|>\n"
+        ),
+        (
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+            "<|im_start|>user\nWe are choosing between gRPC over HTTP/2 and NATS JetStream for internal order-processing microservices. When does a message broker beat direct RPC?<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>Use direct gRPC when the caller needs an immediate synchronous answer, strict request-response latency budgets, or strong backpressure from downstream capacity. Switch to a durable broker like NATS JetStream when work must survive downstream outages, fan out to multiple independent consumers (billing, inventory, fraud scoring), or smooth bursty traffic spikes via work queues.\n"
+            "Many production systems pair both: synchronous gRPC at the edge to validate and accept the order into an outbox table, followed by JetStream streams for asynchronous fulfillment.<|im_end|>\n"
+            "<|im_start|>user\nHow do we prevent duplicate charges if a JetStream consumer crashes right after calling our payment gateway but before sending the ACK?<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>JetStream guarantees at-least-once delivery, so redelivery after a crash is inevitable. Pass a deterministic idempotency key derived from the order ID (for example `charge_<order_id>_v1`) to the payment gateway and record a unique constraint on `(order_id, attempt_type)` in your local database. When the redelivered message arrives on another worker, the gateway returns the original charge receipt instead of billing twice.<|im_end|>\n"
+        ),
+    ])
+
     return domains
 
 
@@ -1225,30 +1363,27 @@ class HessianAccumulator:
         self.dense_stats: dict[str, dict] = {}
         # MoE experts (indexed by layer_idx 0..39)
         self.mlp_in_diag = [torch.zeros(self.hidden_size, dtype=torch.float64, device="cuda") for _ in range(self.num_layers)]
+        self.mlp_in_mean = [torch.zeros(self.hidden_size, dtype=torch.float64, device="cuda") for _ in range(self.num_layers)]
         self.mlp_in_n = [0 for _ in range(self.num_layers)]
         self.mlp_in_full = (
             [torch.zeros((self.hidden_size, self.hidden_size), dtype=torch.float32, device="cuda") for _ in range(self.num_layers)]
             if collect_full else None
         )
 
-        # Keep ALL compact per-expert diagonal accumulators on GPU (~100 MB total -> ZERO per-expert syncs!)
+        # Keep ALL compact per-expert diagonal/mean accumulators on GPU (~180 MB total -> ZERO per-expert syncs!)
         self.gu_diag = torch.zeros((self.num_layers, self.num_experts, self.hidden_size), dtype=torch.float32, device="cuda")
+        self.gu_mean = torch.zeros((self.num_layers, self.num_experts, self.hidden_size), dtype=torch.float32, device="cuda")
         self.down_diag = torch.zeros((self.num_layers, self.num_experts, self.inter_size), dtype=torch.float32, device="cuda")
         self.expert_counts = torch.zeros((self.num_layers, self.num_experts), dtype=torch.int64, device="cuda")
         self.expert_sum_w2 = torch.zeros((self.num_layers, self.num_experts), dtype=torch.float64, device="cuda")
+        self.expert_sum_w4 = torch.zeros((self.num_layers, self.num_experts), dtype=torch.float64, device="cuda")
 
         self.down_full = None
-        self._layer_down_full_gpu = None
         if collect_down_full:
-            # 40 * 256 * 512 * 512 * 4B = 10.0 GiB on CPU + 1 reusable 256 MiB GPU staging buffer
-            log("Allocating 10.0 GiB FP32 buffer for exact per-expert down_proj full Hessians...")
+            # 40 * 256 * 512 * 512 * 4B = 10.0 GiB directly on GPU (GB10 unified memory: zero CPU copy/add overhead!)
+            log("Allocating 10.0 GiB FP32 GPU buffer for exact per-expert down_proj full Hessians...")
             self.down_full = torch.zeros(
                 (self.num_layers, self.num_experts, self.inter_size, self.inter_size),
-                dtype=torch.float32,
-                device="cpu",
-            )
-            self._layer_down_full_gpu = torch.empty(
-                (self.num_experts, self.inter_size, self.inter_size),
                 dtype=torch.float32,
                 device="cuda",
             )
@@ -1314,6 +1449,7 @@ class HessianAccumulator:
                     # Layer-global MLP input stats (GPU-resident)
                     xf_all = hidden_states.float()
                     self.mlp_in_diag[l_idx].add_((xf_all * xf_all).sum(dim=0, dtype=torch.float64))
+                    self.mlp_in_mean[l_idx].add_(xf_all.sum(dim=0, dtype=torch.float64))
                     self.mlp_in_n[l_idx] += int(T)
                     if self.mlp_in_full is not None:
                         self.mlp_in_full[l_idx].addmm_(xf_all.T, xf_all)
@@ -1328,18 +1464,20 @@ class HessianAccumulator:
                     s_rw = flat_rw[order]
                     s_rw2 = s_rw * s_rw
 
-                    # Vectorized per-expert counts, sum_w2, and gate_up_proj diagonal H in 3 GPU ops!
+                    # Vectorized per-expert counts, sum_w2, sum_w4, and gate_up_proj diag/mean in GPU ops!
                     counts = torch.bincount(s_exp, minlength=E)
                     self.expert_counts[l_idx].add_(counts)
-                    self.expert_sum_w2[l_idx].index_add_(0, s_exp, s_rw2.double())
-                    # Compute x^2 * rw^2 for all active assignments and scatter-add into gu_diag[l_idx]
-                    x2_all = xf_all * xf_all
-                    self.gu_diag[l_idx].index_add_(0, s_exp, x2_all[s_tok] * s_rw2.unsqueeze(-1))
+                    s_rw2_d = s_rw2.double()
+                    self.expert_sum_w2[l_idx].index_add_(0, s_exp, s_rw2_d)
+                    self.expert_sum_w4[l_idx].index_add_(0, s_exp, s_rw2_d * s_rw2_d)
+                    # Compute x^2 * rw^2 and x * rw^2 for all active assignments and scatter-add
+                    x_gathered = xf_all[s_tok]
+                    rw2_col = s_rw2.unsqueeze(-1)
+                    self.gu_diag[l_idx].index_add_(0, s_exp, (x_gathered * x_gathered) * rw2_col)
+                    self.gu_mean[l_idx].index_add_(0, s_exp, x_gathered * rw2_col)
 
                     # Single 256-int host transfer per layer to drive active expert GEMMs
                     counts_cpu = counts.tolist()
-                    if self._layer_down_full_gpu is not None:
-                        self._layer_down_full_gpu.zero_()
 
                     final_hidden_states = torch.zeros_like(hidden_states)
                     s_x = hidden_states[s_tok]  # gather once contiguously!
@@ -1359,16 +1497,14 @@ class HessianAccumulator:
                         # Weighted intermediate activation for down_proj: r_{t,e} * a_{t,e}
                         a_w = mid.float() * s_rw_f32[off:end]
                         self.down_diag[l_idx, e_idx].add_((a_w * a_w).sum(dim=0))
-                        if self._layer_down_full_gpu is not None:
-                            self._layer_down_full_gpu[e_idx].addmm_(a_w.T, a_w)
+                        if self.down_full is not None:
+                            self.down_full[l_idx, e_idx].addmm_(a_w.T, a_w)
 
                         out_e = nn.functional.linear(mid, mod.down_proj[e_idx])
                         s_out[off:end] = out_e * s_rw_bf16[off:end]
                         off = end
 
                     final_hidden_states.index_add_(0, s_tok, s_out)
-                    if self.down_full is not None and self._layer_down_full_gpu is not None:
-                        self.down_full[l_idx].add_(self._layer_down_full_gpu.cpu())
                     return final_hidden_states
                 return _wrapped_forward
 
@@ -1608,10 +1744,20 @@ def main() -> int:
     if args.diagnose:
         run_sensitivity_diagnostic(model, acc, damp=args.damp)
 
+    # Free 65 GiB BF16 model before copying full Hessians to CPU & writing .h2bin
+    del model
+    acc.model = None
+    gc.collect()
+    torch.cuda.empty_cache()
+
     # Copy GPU-resident compact MoE accumulators to CPU once
     counts_np = acc.expert_counts.cpu().numpy()
     sum_w2_np = acc.expert_sum_w2.cpu().numpy()
+    sum_w4_np = acc.expert_sum_w4.cpu().numpy()
+    # Kish effective sample size: N_eff = (sum w)^2 / sum(w^2) where w = r_{t,e}^2
+    neff_np = np.where(sum_w4_np > 1e-30, (sum_w2_np * sum_w2_np) / np.maximum(sum_w4_np, 1e-30), 0.0)
     gu_diag_np = acc.gu_diag.cpu().numpy().astype(np.float64)
+    gu_mean_np = acc.gu_mean.cpu().numpy().astype(np.float64)
     down_diag_np = acc.down_diag.cpu().numpy().astype(np.float64)
 
     zero_experts = int((counts_np == 0).sum())
@@ -1619,7 +1765,7 @@ def main() -> int:
     log(f"MoE expert coverage across {counts_np.size} experts: "
         f"min={counts_np.min()}, p5={int(np.percentile(counts_np, 5))}, "
         f"median={int(np.median(counts_np))}, mean={counts_np.mean():.1f}, max={counts_np.max()}, "
-        f"zero={zero_experts}, <16={low_experts}")
+        f"zero={zero_experts}, <16={low_experts} | Kish N_eff p5={np.percentile(neff_np, 5):.1f}, med={np.median(neff_np):.1f}")
 
     # Finalize normalized diagonal Hessians (.h2bin)
     diag_arrays: list[tuple[str, str, np.ndarray]] = []
@@ -1679,11 +1825,20 @@ def main() -> int:
             for l in range(acc.num_layers):
                 n_l = max(acc.mlp_in_n[l], 1)
                 H = (acc.mlp_in_full[l] / float(n_l)).cpu().numpy().astype(np.float32)
+                mu_l = (acc.mlp_in_mean[l] / float(n_l)).cpu().numpy().astype(np.float32)
+                w2_e = sum_w2_np[l][:, None]
+                gu_d_raw = np.where(w2_e > 1e-12, gu_diag_np[l] / np.maximum(w2_e, 1e-12), 0.0).astype(np.float32)
+                gu_m_raw = np.where(w2_e > 1e-12, gu_mean_np[l] / np.maximum(w2_e, 1e-12), 0.0).astype(np.float32)
                 base = f"model.language_model.layers.{l}.mlp.experts."
                 full_arrays.append((base + "gate_up_proj", "full", H))
+                full_arrays.append((base + "mlp_in_mean", "meta", mu_l))
+                full_arrays.append((base + "gu_diag_raw", "meta", gu_d_raw))
+                full_arrays.append((base + "gu_mean_raw", "meta", gu_m_raw))
+                full_arrays.append((base + "expert_counts", "meta", counts_np[l].astype(np.float32)))
+                full_arrays.append((base + "expert_neff", "meta", neff_np[l].astype(np.float32)))
         if acc.down_full is not None:
             for l in range(acc.num_layers):
-                H_e = acc.down_full[l].numpy()  # [256, 512, 512] float32
+                H_e = acc.down_full[l].cpu().numpy()  # [256, 512, 512] float32
                 for e in range(acc.num_experts):
                     sw = float(sum_w2_np[l, e])
                     if sw > 1e-12:
@@ -1692,6 +1847,8 @@ def main() -> int:
                         H_e[e] = np.eye(acc.inter_size, dtype=np.float32)
                 base = f"model.language_model.layers.{l}.mlp.experts."
                 full_arrays.append((base + "down_proj", "full", H_e))
+            acc.down_full = None
+            torch.cuda.empty_cache()
         write_h2bin(args.full_out, meta, full_arrays)
 
     log(f"All Hessian collection complete in {time.monotonic() - t0:.1f}s.")
