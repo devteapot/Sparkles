@@ -724,10 +724,6 @@ static __device__ __forceinline__ void hc_st_cs_u4(void* ptr, uint4 v) {
     asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 
-static __device__ __forceinline__ void hc_st_cs_u2(void* ptr, uint2 v) {
-    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(ptr), "r"(v.x), "r"(v.y));
-}
-
 static __device__ __forceinline__ void hc_st_cs_f4(void* ptr, float4 v) {
     asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
 }
@@ -1039,7 +1035,7 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     const uint32_t warp = tid >> 5;      /* warp 0..15 within CTA */
     const uint32_t lane = tid & 31u;
 
-    const float w_inj = (BLK_MODE > 0) ? (2.0f * dev_sigmoid(inj_buf[(uint64_t)t * 4u + s] * 0.25f)) : 0.0f;
+    const float w_inj = (BLK_MODE > 0) ? (2.0f * fast_sigmoid_f32(inj_buf[(uint64_t)t * 4u + s] * 0.25f)) : 0.0f;
     const float blk_xsc = (BLK_MODE >= 2) ? (blk_x_scales ? blk_x_scales[t] : x_scales[t]) : 1.0f;
 
     const uint64_t r_base = ((uint64_t)t * 4u + s) * 2048ull;
@@ -1200,23 +1196,21 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
     }
     __syncthreads();
 
-    if (tid == 0u) {
-        float bmx = s_mx[0];
-        #pragma unroll
-        for (uint32_t w = 1; w < 16u; ++w) bmx = fmaxf(bmx, s_mx[w]);
-        const float sc = bmx * (1.0f / 448.0f);
-        s_mx[0] = (sc > 1e-30f) ? sc : 1.0f;
-        x_scales[t] = s_mx[0];
-    }
     if (inj_w && inj_buf && tid < 4u) {
         float sum = 0.0f;
         #pragma unroll
         for (uint32_t w = 0; w < 16u; ++w) sum += s_inj[tid][w];
         inj_buf[(uint64_t)t * 4u + tid] = sum;
     }
-    __syncthreads();
 
-    const float inv_s = 1.0f / s_mx[0];
+    float bmx = s_mx[lane & 15u];
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) bmx = fmaxf(bmx, __shfl_xor_sync(0xffffffffu, bmx, off));
+    const float sc = bmx * (1.0f / 448.0f);
+    const float safe_sc = (sc > 1e-30f) ? sc : 1.0f;
+    if (tid == 0u) x_scales[t] = safe_sc;
+
+    const float inv_s = fast_rcp_f32(safe_sc);
     const uint32_t q0 = dev_float4_to_e4m3x4_rn(make_float4(v0.x * inv_s, v0.y * inv_s, v0.z * inv_s, v0.w * inv_s));
     const uint32_t q1 = dev_float4_to_e4m3x4_rn(make_float4(v1.x * inv_s, v1.y * inv_s, v1.z * inv_s, v1.w * inv_s));
     const uint32_t q2 = dev_float4_to_e4m3x4_rn(make_float4(v2.x * inv_s, v2.y * inv_s, v2.z * inv_s, v2.w * inv_s));
@@ -1344,25 +1338,25 @@ static __global__ void __launch_bounds__(128, 4) hc_up_scale_mix_fused_kernel(
             r3 = make_float4(__uint_as_float(a3.x), __uint_as_float(a3.y), __uint_as_float(a3.z), __uint_as_float(a3.w));
         }
 
-        m0.x = fmaf(dev_sigmoid(r0.x * w0.x * xs), x0.x, m0.x);
-        m0.y = fmaf(dev_sigmoid(r0.y * w0.y * xs), x0.y, m0.y);
-        m0.z = fmaf(dev_sigmoid(r0.z * w0.z * xs), x0.z, m0.z);
-        m0.w = fmaf(dev_sigmoid(r0.w * w0.w * xs), x0.w, m0.w);
+        m0.x = fmaf(fast_sigmoid_f32(r0.x * w0.x * xs), x0.x, m0.x);
+        m0.y = fmaf(fast_sigmoid_f32(r0.y * w0.y * xs), x0.y, m0.y);
+        m0.z = fmaf(fast_sigmoid_f32(r0.z * w0.z * xs), x0.z, m0.z);
+        m0.w = fmaf(fast_sigmoid_f32(r0.w * w0.w * xs), x0.w, m0.w);
 
-        m1.x = fmaf(dev_sigmoid(r1.x * w1.x * xs), x1.x, m1.x);
-        m1.y = fmaf(dev_sigmoid(r1.y * w1.y * xs), x1.y, m1.y);
-        m1.z = fmaf(dev_sigmoid(r1.z * w1.z * xs), x1.z, m1.z);
-        m1.w = fmaf(dev_sigmoid(r1.w * w1.w * xs), x1.w, m1.w);
+        m1.x = fmaf(fast_sigmoid_f32(r1.x * w1.x * xs), x1.x, m1.x);
+        m1.y = fmaf(fast_sigmoid_f32(r1.y * w1.y * xs), x1.y, m1.y);
+        m1.z = fmaf(fast_sigmoid_f32(r1.z * w1.z * xs), x1.z, m1.z);
+        m1.w = fmaf(fast_sigmoid_f32(r1.w * w1.w * xs), x1.w, m1.w);
 
-        m2.x = fmaf(dev_sigmoid(r2.x * w2.x * xs), x2.x, m2.x);
-        m2.y = fmaf(dev_sigmoid(r2.y * w2.y * xs), x2.y, m2.y);
-        m2.z = fmaf(dev_sigmoid(r2.z * w2.z * xs), x2.z, m2.z);
-        m2.w = fmaf(dev_sigmoid(r2.w * w2.w * xs), x2.w, m2.w);
+        m2.x = fmaf(fast_sigmoid_f32(r2.x * w2.x * xs), x2.x, m2.x);
+        m2.y = fmaf(fast_sigmoid_f32(r2.y * w2.y * xs), x2.y, m2.y);
+        m2.z = fmaf(fast_sigmoid_f32(r2.z * w2.z * xs), x2.z, m2.z);
+        m2.w = fmaf(fast_sigmoid_f32(r2.w * w2.w * xs), x2.w, m2.w);
 
-        m3.x = fmaf(dev_sigmoid(r3.x * w3.x * xs), x3.x, m3.x);
-        m3.y = fmaf(dev_sigmoid(r3.y * w3.y * xs), x3.y, m3.y);
-        m3.z = fmaf(dev_sigmoid(r3.z * w3.z * xs), x3.z, m3.z);
-        m3.w = fmaf(dev_sigmoid(r3.w * w3.w * xs), x3.w, m3.w);
+        m3.x = fmaf(fast_sigmoid_f32(r3.x * w3.x * xs), x3.x, m3.x);
+        m3.y = fmaf(fast_sigmoid_f32(r3.y * w3.y * xs), x3.y, m3.y);
+        m3.z = fmaf(fast_sigmoid_f32(r3.z * w3.z * xs), x3.z, m3.z);
+        m3.w = fmaf(fast_sigmoid_f32(r3.w * w3.w * xs), x3.w, m3.w);
     }
 
     m0 = make_float4(m0.x * out_sc, m0.y * out_sc, m0.z * out_sc, m0.w * out_sc);
@@ -1381,8 +1375,8 @@ static __global__ void __launch_bounds__(128, 4) hc_up_scale_mix_fused_kernel(
             return (uint32_t)r.x | ((uint32_t)r.y << 16);
         };
         uint4* bd = (uint4*)(dst_bf16 + (uint64_t)t * 2048ull + (uint64_t)tid * 16ull);
-        hc_st_cs_u4(bd + 0, make_uint4(cvt2(m0.x, m0.y), cvt2(m0.z, m0.w), cvt2(m1.x, m1.y), cvt2(m1.z, m1.w)));
-        hc_st_cs_u4(bd + 1, make_uint4(cvt2(m2.x, m2.y), cvt2(m2.z, m2.w), cvt2(m3.x, m3.y), cvt2(m3.z, m3.w)));
+        bd[0] = make_uint4(cvt2(m0.x, m0.y), cvt2(m0.z, m0.w), cvt2(m1.x, m1.y), cvt2(m1.z, m1.w));
+        bd[1] = make_uint4(cvt2(m2.x, m2.y), cvt2(m2.z, m2.w), cvt2(m3.x, m3.y), cvt2(m3.z, m3.w));
     }
 
     float bmax = fmaxf(fmaxf(fabsf(m0.x), fabsf(m0.y)), fmaxf(fabsf(m0.z), fabsf(m0.w)));
@@ -1407,26 +1401,21 @@ static __global__ void __launch_bounds__(128, 4) hc_up_scale_mix_fused_kernel(
     }
     __syncthreads();
 
-    if (tid == 0u) {
-        const float mx = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
-        s_max[0] = mx;
-        if constexpr (WANT_SH_GATE) {
-            dst_sh_gate_logit[t] = s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3];
-        }
+    if constexpr (WANT_SH_GATE) {
+        if (tid == 0u) dst_sh_gate_logit[t] = s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3];
     }
-    __syncthreads();
-    const float mx = s_max[0];
+    const float mx = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
 
     if (dst_fp8) {
         const float sc_fp8 = mx * (1.0f / 448.0f);
         const float fp8_sc = (sc_fp8 > 1e-30f) ? sc_fp8 : 1.0f;
         if (tid == 0u) dst_fp8_sc[t] = fp8_sc;
-        const float inv_s = 1.0f / fp8_sc;
+        const float inv_s = fast_rcp_f32(fp8_sc);
         const uint32_t q0 = dev_float4_to_e4m3x4_rn(make_float4(m0.x * inv_s, m0.y * inv_s, m0.z * inv_s, m0.w * inv_s));
         const uint32_t q1 = dev_float4_to_e4m3x4_rn(make_float4(m1.x * inv_s, m1.y * inv_s, m1.z * inv_s, m1.w * inv_s));
         const uint32_t q2 = dev_float4_to_e4m3x4_rn(make_float4(m2.x * inv_s, m2.y * inv_s, m2.z * inv_s, m2.w * inv_s));
         const uint32_t q3 = dev_float4_to_e4m3x4_rn(make_float4(m3.x * inv_s, m3.y * inv_s, m3.z * inv_s, m3.w * inv_s));
-        hc_st_cs_u4(((uint4*)(dst_fp8 + (uint64_t)t * 2048ull)) + tid, make_uint4(q0, q1, q2, q3));
+        ((uint4*)(dst_fp8 + (uint64_t)t * 2048ull))[tid] = make_uint4(q0, q1, q2, q3);
     }
 
     if constexpr (WANT_NVFP4) {
@@ -1439,10 +1428,10 @@ static __global__ void __launch_bounds__(128, 4) hc_up_scale_mix_fused_kernel(
             sfrow[tid] = 0u;
             qrow[tid] = make_uint2(0u, 0u);
         } else {
-            uint8_t sc = dev_float_to_ue4m3_rn((bmax * (1.0f / 6.0f)) / g_x);
+            uint8_t sc = dev_float_to_ue4m3_rn(bmax * fast_rcp_f32(6.0f * g_x));
             if (sc == 0u) sc = 1u;
             sfrow[tid] = sc;
-            const float inv_gs = 1.0f / (g_x * e4m3_to_f32(sc));
+            const float inv_gs = fast_rcp_f32(g_x * e4m3_to_f32(sc));
             const uint32_t b0 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m0.x * inv_gs, m0.y * inv_gs), __NV_E2M1, cudaRoundNearest);
             const uint32_t b1 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m0.z * inv_gs, m0.w * inv_gs), __NV_E2M1, cudaRoundNearest);
             const uint32_t b2 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m1.x * inv_gs, m1.y * inv_gs), __NV_E2M1, cudaRoundNearest);
@@ -1451,8 +1440,8 @@ static __global__ void __launch_bounds__(128, 4) hc_up_scale_mix_fused_kernel(
             const uint32_t b5 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m2.z * inv_gs, m2.w * inv_gs), __NV_E2M1, cudaRoundNearest);
             const uint32_t b6 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m3.x * inv_gs, m3.y * inv_gs), __NV_E2M1, cudaRoundNearest);
             const uint32_t b7 = (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(m3.z * inv_gs, m3.w * inv_gs), __NV_E2M1, cudaRoundNearest);
-            hc_st_cs_u2(qrow + tid, make_uint2(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24),
-                                               b4 | (b5 << 8) | (b6 << 16) | (b7 << 24)));
+            qrow[tid] = make_uint2(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24),
+                                   b4 | (b5 << 8) | (b6 << 16) | (b7 << 24));
         }
     }
 }
