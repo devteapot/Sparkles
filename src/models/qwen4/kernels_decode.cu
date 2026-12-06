@@ -647,12 +647,22 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_coop_row_kernel(
         post_scale = w_scales[0];
         for (uint32_t k = tid * 16u; k < K; k += NTHREADS * 16u) {
             const uint2 q8 = ld_stream_256b_u2(row_q + (k >> 1));
-            const float s0 = e4m3_to_f32(w_bscales[q4gb10_nvfp4_scale_offset(r, k >> 4, J)]);
-            #pragma unroll
-            for (int t = 0; t < ROWS; ++t) {
-                if (t < (int)T) {
-                    acc[t] = fmaf(fp4_block16_dot(q8.x, q8.y, x + (uint64_t)t * K + k), s0, acc[t]);
+            if constexpr (ROWS >= 2) {
+                const uint32_t sc_bf = e4m3_to_bf16x2_sm121(w_bscales[q4gb10_nvfp4_scale_offset(r, k >> 4, J)]);
+                uint4 wa, wb;
+                e2m1x8_scaled_to_bf16x2x4_sm121(q8.x, sc_bf, wa.x, wa.y, wa.z, wa.w);
+                e2m1x8_scaled_to_bf16x2x4_sm121(q8.y, sc_bf, wb.x, wb.y, wb.z, wb.w);
+                #pragma unroll
+                for (int t = 0; t < ROWS; ++t) {
+                    if (t < (int)T) {
+                        const float* xt = x + (uint64_t)t * K + k;
+                        acc[t] += bf16_oct_dot(wa, *(const float4*)(xt + 0u), *(const float4*)(xt + 4u))
+                                + bf16_oct_dot(wb, *(const float4*)(xt + 8u), *(const float4*)(xt + 12u));
+                    }
                 }
+            } else {
+                const float s0 = e4m3_to_f32(w_bscales[q4gb10_nvfp4_scale_offset(r, k >> 4, J)]);
+                acc[0] = fmaf(fp4_block16_dot(q8.x, q8.y, x + k), s0, acc[0]);
             }
         }
     }
@@ -1053,9 +1063,11 @@ static __global__ void __launch_bounds__(128) gemv_tc_batch_kernel(
         const uint32_t k_warp = k0 + kw * K_PER_WARP;
         const uint32_t c_warp = kw * (K_PER_WARP >> 2);
 
-        /* Prefetch FP8_ROW weights via 256-bit v8.b32 BEFORE X staging & __syncthreads()! */
+        /* Prefetch FP8_ROW & NVFP4 weights BEFORE X staging & __syncthreads() to hide DRAM latency! */
         uint4 fw0a = make_uint4(0u, 0u, 0u, 0u), fw0b = make_uint4(0u, 0u, 0u, 0u);
         uint4 fw1a = make_uint4(0u, 0u, 0u, 0u), fw1b = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t nv_s0_u16 = 0u, nv_s1_u16 = 0u;
+        uint8_t  nv_s0_u8  = 0u, nv_s1_u8  = 0u;
         if constexpr (DTYPE == Q4GB10_DTYPE_FP8_ROW) {
             if constexpr (K_PER_WARP == 128u) {
                 const uint32_t k_lane = k_warp + t * 32u;
@@ -1065,6 +1077,30 @@ static __global__ void __launch_bounds__(128) gemv_tc_batch_kernel(
                 const uint32_t k_lane = k_warp + t * 16u;
                 if (valid_r0) fw0a = ld_cs_u4(w_u8 + (uint64_t)r0 * K + k_lane);
                 if (valid_r1) fw1a = ld_cs_u4(w_u8 + (uint64_t)r1 * K + k_lane);
+            }
+        } else if constexpr (DTYPE == Q4GB10_DTYPE_NVFP4) {
+            if constexpr (K_PER_WARP == 128u) {
+                const uint32_t k_lane = k_warp + t * 32u;
+                if (valid_r0) {
+                    fw0a = ld_cs_u4(w_u8 + (uint64_t)r0 * nvfp4_rb + (k_lane >> 1));
+                    nv_s0_u16 = ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r0, k_lane >> 4, J));
+                }
+                if (valid_r1) {
+                    fw1a = ld_cs_u4(w_u8 + (uint64_t)r1 * nvfp4_rb + (k_lane >> 1));
+                    nv_s1_u16 = ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r1, k_lane >> 4, J));
+                }
+            } else {
+                const uint32_t k_lane = k_warp + t * 16u;
+                if (valid_r0) {
+                    const uint2 q0 = ld_stream_256b_u2(w_u8 + (uint64_t)r0 * nvfp4_rb + (k_lane >> 1));
+                    fw0a.x = q0.x; fw0a.y = q0.y;
+                    nv_s0_u8 = w_bscales[q4gb10_nvfp4_scale_offset(r0, k_lane >> 4, J)];
+                }
+                if (valid_r1) {
+                    const uint2 q1 = ld_stream_256b_u2(w_u8 + (uint64_t)r1 * nvfp4_rb + (k_lane >> 1));
+                    fw1a.x = q1.x; fw1a.y = q1.y;
+                    nv_s1_u8 = w_bscales[q4gb10_nvfp4_scale_offset(r1, k_lane >> 4, J)];
+                }
             }
         }
 
@@ -1089,17 +1125,12 @@ static __global__ void __launch_bounds__(128) gemv_tc_batch_kernel(
 
         if constexpr (DTYPE == Q4GB10_DTYPE_NVFP4) {
             if constexpr (K_PER_WARP == 128u) {
-                const uint32_t k_lane = k_warp + t * 32u;
-                const uint4 q0 = valid_r0 ? ld_cs_u4(w_u8 + (uint64_t)r0 * nvfp4_rb + (k_lane >> 1)) : make_uint4(0u, 0u, 0u, 0u);
-                const uint4 q1 = valid_r1 ? ld_cs_u4(w_u8 + (uint64_t)r1 * nvfp4_rb + (k_lane >> 1)) : make_uint4(0u, 0u, 0u, 0u);
-                const uint16_t s0_u16 = valid_r0 ? ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r0, k_lane >> 4, J)) : 0u;
-                const uint16_t s1_u16 = valid_r1 ? ld_nc_u16(w_bscales + q4gb10_nvfp4_scale_offset(r1, k_lane >> 4, J)) : 0u;
                 uint32_t sc0a, sc0b, sc1a, sc1b;
-                e4m3x2_to_bf16x2_pair_sm121(s0_u16, sc0a, sc0b);
-                e4m3x2_to_bf16x2_pair_sm121(s1_u16, sc1a, sc1b);
+                e4m3x2_to_bf16x2_pair_sm121(nv_s0_u16, sc0a, sc0b);
+                e4m3x2_to_bf16x2_pair_sm121(nv_s1_u16, sc1a, sc1b);
 
-                const uint32_t q0_arr[4] = {q0.x, q0.y, q0.z, q0.w};
-                const uint32_t q1_arr[4] = {q1.x, q1.y, q1.z, q1.w};
+                const uint32_t q0_arr[4] = {fw0a.x, fw0a.y, fw0a.z, fw0a.w};
+                const uint32_t q1_arr[4] = {fw1a.x, fw1a.y, fw1a.z, fw1a.w};
                 const uint32_t sc0_arr[4] = {sc0a, sc0a, sc0b, sc0b};
                 const uint32_t sc1_arr[4] = {sc1a, sc1a, sc1b, sc1b};
 
@@ -1128,13 +1159,10 @@ static __global__ void __launch_bounds__(128) gemv_tc_batch_kernel(
                     }
                 }
             } else {
-                const uint32_t k_lane = k_warp + t * 16u;
-                const uint2 q0 = valid_r0 ? ld_stream_256b_u2(w_u8 + (uint64_t)r0 * nvfp4_rb + (k_lane >> 1)) : make_uint2(0u, 0u);
-                const uint2 q1 = valid_r1 ? ld_stream_256b_u2(w_u8 + (uint64_t)r1 * nvfp4_rb + (k_lane >> 1)) : make_uint2(0u, 0u);
-                const uint32_t sc0 = valid_r0 ? e4m3_to_bf16x2_sm121(w_bscales[q4gb10_nvfp4_scale_offset(r0, k_lane >> 4, J)]) : 0u;
-                const uint32_t sc1 = valid_r1 ? e4m3_to_bf16x2_sm121(w_bscales[q4gb10_nvfp4_scale_offset(r1, k_lane >> 4, J)]) : 0u;
-                const uint32_t q0_arr[2] = {q0.x, q0.y};
-                const uint32_t q1_arr[2] = {q1.x, q1.y};
+                const uint32_t sc0 = valid_r0 ? e4m3_to_bf16x2_sm121(nv_s0_u8) : 0u;
+                const uint32_t sc1 = valid_r1 ? e4m3_to_bf16x2_sm121(nv_s1_u8) : 0u;
+                const uint32_t q0_arr[2] = {fw0a.x, fw0a.y};
+                const uint32_t q1_arr[2] = {fw1a.x, fw1a.y};
                 #pragma unroll
                 for (int p = 0; p < 2; ++p) {
                     uint32_t a0_0, a2_0, a0_1, a2_1;

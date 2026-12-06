@@ -797,37 +797,38 @@ __global__ void __launch_bounds__(128) moe_shared_gate_up_swiglu_nvfp4_kernel(
         const uint64_t sc_off = q4gb10_nvfp4_scale_offset(r, j0, J);
         const uint4 qg = ld_evict_first_u4(g_row + (k >> 1), l2_pol);
         const uint4 qu = ld_evict_first_u4(u_row + (k >> 1), l2_pol);
-        const float2 sg = fp8x2_to_f32x2(ld_nc_u16(gate_bs + sc_off));
-        const float2 su = fp8x2_to_f32x2(ld_nc_u16(up_bs + sc_off));
+        const uint16_t sg_u16 = ld_nc_u16(gate_bs + sc_off);
+        const uint16_t su_u16 = ld_nc_u16(up_bs + sc_off);
 
         if constexpr (ROWS >= 4) {
-            auto accum_half = [&](uint32_t qw, float sc, float (&a)[ROWS], uint32_t koff) {
-                const float2 w0 = fp4x2_to_f32x2((uint8_t)(qw));
-                const float2 w1 = fp4x2_to_f32x2((uint8_t)(qw >> 8));
-                const float2 w2 = fp4x2_to_f32x2((uint8_t)(qw >> 16));
-                const float2 w3 = fp4x2_to_f32x2((uint8_t)(qw >> 24));
-                const float f0 = w0.x * sc, f1 = w0.y * sc, f2 = w1.x * sc, f3 = w1.y * sc;
-                const float f4 = w2.x * sc, f5 = w2.y * sc, f6 = w3.x * sc, f7 = w3.y * sc;
+            uint32_t sg0, sg1, su0, su1;
+            e4m3x2_to_bf16x2_pair_sm121(sg_u16, sg0, sg1);
+            e4m3x2_to_bf16x2_pair_sm121(su_u16, su0, su1);
+            auto accum_half = [&](uint32_t qw, uint32_t sc_bf16x2, float (&a)[ROWS], uint32_t koff) {
+                uint32_t w0, w1, w2, w3;
+                e2m1x8_scaled_to_bf16x2x4_sm121(qw, sc_bf16x2, w0, w1, w2, w3);
+                const uint4 wv = make_uint4(w0, w1, w2, w3);
                 #pragma unroll
                 for (int t = 0; t < ROWS; ++t) {
                     if (t < (int)T) {
                         const float* xt = x + (uint64_t)t * E + k + koff;
                         const float4 x0 = *(const float4*)(xt + 0u);
                         const float4 x1 = *(const float4*)(xt + 4u);
-                        a[t] = fmaf(f0, x0.x, fmaf(f1, x0.y, fmaf(f2, x0.z, fmaf(f3, x0.w,
-                               fmaf(f4, x1.x, fmaf(f5, x1.y, fmaf(f6, x1.z, fmaf(f7, x1.w, a[t]))))))));
+                        a[t] += bf16_oct_dot(wv, x0, x1);
                     }
                 }
             };
-            accum_half(qg.x, sg.x, ag, 0u);
-            accum_half(qg.y, sg.x, ag, 8u);
-            accum_half(qg.z, sg.y, ag, 16u);
-            accum_half(qg.w, sg.y, ag, 24u);
-            accum_half(qu.x, su.x, au, 0u);
-            accum_half(qu.y, su.x, au, 8u);
-            accum_half(qu.z, su.y, au, 16u);
-            accum_half(qu.w, su.y, au, 24u);
+            accum_half(qg.x, sg0, ag, 0u);
+            accum_half(qg.y, sg0, ag, 8u);
+            accum_half(qg.z, sg1, ag, 16u);
+            accum_half(qg.w, sg1, ag, 24u);
+            accum_half(qu.x, su0, au, 0u);
+            accum_half(qu.y, su0, au, 8u);
+            accum_half(qu.z, su1, au, 16u);
+            accum_half(qu.w, su1, au, 24u);
         } else {
+            const float2 sg = fp8x2_to_f32x2(sg_u16);
+            const float2 su = fp8x2_to_f32x2(su_u16);
             #pragma unroll
             for (int t = 0; t < ROWS; ++t) {
                 if (t < (int)T) {
@@ -851,6 +852,60 @@ __global__ void __launch_bounds__(128) moe_shared_gate_up_swiglu_nvfp4_kernel(
         if (t < (int)T) {
             const float gv = warp_sum(ag[t]) * g_gs;
             const float uv = warp_sum(au[t]) * u_gs;
+            if (lane == 0u) sh_mid[(uint64_t)t * FF + r] = dev_silu(gv) * uv;
+        }
+    }
+}
+
+/* Dual-ILP Fused Shared Expert FP8_ROW Gate + Up + SwiGLU (T=1..3):
+ * Reads activation x ONCE per K-step into registers and interleaves gate + up 128-bit ld_cs_u4 loads
+ * with native Blackwell BF16 E4M3 unpack (replaces sequential 2-pass warp_row_dot_multi!). */
+template <int ROWS>
+static __global__ void __launch_bounds__(128) moe_shared_gate_up_swiglu_fp8_kernel(
+    float* __restrict__ sh_mid,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ gate_data, const float* __restrict__ gate_sc,
+    const uint8_t* __restrict__ up_data,   const float* __restrict__ up_sc,
+    uint32_t T, uint32_t FF, uint32_t E)
+{
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r = blockIdx.x * 4u + warp;
+    if (r >= FF) return;
+
+    const uint8_t* g_row = gate_data + (uint64_t)r * E;
+    const uint8_t* u_row = up_data   + (uint64_t)r * E;
+    const float g_rs = gate_sc[r];
+    const float u_rs = up_sc[r];
+
+    float ag[ROWS], au[ROWS];
+    #pragma unroll
+    for (int t = 0; t < ROWS; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
+
+    for (uint32_t k = lane * 16u; k < E; k += 512u) {
+        const uint4 wg = ld_cs_u4(g_row + k);
+        const uint4 wu = ld_cs_u4(u_row + k);
+        #pragma unroll
+        for (int t = 0; t < ROWS; ++t) {
+            if (t < (int)T) {
+                const float* xt = x + (uint64_t)t * E + k;
+                const float4 x0 = *(const float4*)(xt + 0u);
+                const float4 x1 = *(const float4*)(xt + 4u);
+                const float4 x2 = *(const float4*)(xt + 8u);
+                const float4 x3 = *(const float4*)(xt + 12u);
+                ag[t] += fp8_quad_dot(wg.x, x0) + fp8_quad_dot(wg.y, x1) +
+                         fp8_quad_dot(wg.z, x2) + fp8_quad_dot(wg.w, x3);
+                au[t] += fp8_quad_dot(wu.x, x0) + fp8_quad_dot(wu.y, x1) +
+                         fp8_quad_dot(wu.z, x2) + fp8_quad_dot(wu.w, x3);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < ROWS; ++t) {
+        if (t < (int)T) {
+            const float gv = warp_sum(ag[t]) * g_rs;
+            const float uv = warp_sum(au[t]) * u_rs;
             if (lane == 0u) sh_mid[(uint64_t)t * FF + r] = dev_silu(gv) * uv;
         }
     }
@@ -1060,10 +1115,8 @@ __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_dedup_kernel(
                 const uint32_t t = flat / NS;
                 const float rw = router_w[flat];
                 const float* mt = mid + (uint64_t)flat * FF + k;
-                const float4 x0 = *(const float4*)(mt + 0u),  x1 = *(const float4*)(mt + 4u);
-                const float4 x2 = *(const float4*)(mt + 8u),  x3 = *(const float4*)(mt + 12u);
-                const float d0 = fp4_block16_dot_reg(q0.x, q0.y, x0, x1, x2, x3) * (s0 * rw);
-                const float d1 = has_r1 ? (fp4_block16_dot_reg(q1.x, q1.y, x0, x1, x2, x3) * (s1 * rw)) : 0.0f;
+                const float d0 = fp4_block16_dot(q0.x, q0.y, mt) * (s0 * rw);
+                const float d1 = has_r1 ? (fp4_block16_dot(q1.x, q1.y, mt) * (s1 * rw)) : 0.0f;
                 #pragma unroll
                 for (int ti = 0; ti < ROWS; ++ti) {
                     if ((uint32_t)ti == t) { tot0[ti] += d0; tot1[ti] += d1; }
@@ -1094,22 +1147,31 @@ __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_dedup_kernel(
         }
     } else if constexpr (SH_DTYPE == Q4GB10_DTYPE_FP8_ROW) {
         const uint4 sq0 = ld_cs_u4(sh_data + (uint64_t)r0 * FF + k);
-        const uint4 sq1 = has_r1 ? ld_cs_u4(sh_data + (uint64_t)r1 * FF + k) : sq0;
         const float sr0 = sh_sc[r0];
-        const float sr1 = has_r1 ? sh_sc[r1] : 0.0f;
         #pragma unroll
         for (int t = 0; t < ROWS; ++t) {
             if (t < (int)T) {
                 const float sh_g = dev_sigmoid(sh_gate_logit[t]);
                 const float* smt = sh_mid + (uint64_t)t * FF + k;
-                const float4 x0 = *(const float4*)(smt + 0u),  x1 = *(const float4*)(smt + 4u);
-                const float4 x2 = *(const float4*)(smt + 8u),  x3 = *(const float4*)(smt + 12u);
-                const float d0 = fp8_quad_dot(sq0.x, x0) + fp8_quad_dot(sq0.y, x1) +
-                                 fp8_quad_dot(sq0.z, x2) + fp8_quad_dot(sq0.w, x3);
+                const float d0 = fp8_quad_dot(sq0.x, *(const float4*)(smt + 0u))
+                               + fp8_quad_dot(sq0.y, *(const float4*)(smt + 4u))
+                               + fp8_quad_dot(sq0.z, *(const float4*)(smt + 8u))
+                               + fp8_quad_dot(sq0.w, *(const float4*)(smt + 12u));
                 tot0[t] = fmaf(d0, sr0 * sh_g, tot0[t]);
-                if (has_r1) {
-                    const float d1 = fp8_quad_dot(sq1.x, x0) + fp8_quad_dot(sq1.y, x1) +
-                                     fp8_quad_dot(sq1.z, x2) + fp8_quad_dot(sq1.w, x3);
+            }
+        }
+        if (has_r1) {
+            const uint4 sq1 = ld_cs_u4(sh_data + (uint64_t)r1 * FF + k);
+            const float sr1 = sh_sc[r1];
+            #pragma unroll
+            for (int t = 0; t < ROWS; ++t) {
+                if (t < (int)T) {
+                    const float sh_g = dev_sigmoid(sh_gate_logit[t]);
+                    const float* smt = sh_mid + (uint64_t)t * FF + k;
+                    const float d1 = fp8_quad_dot(sq1.x, *(const float4*)(smt + 0u))
+                                   + fp8_quad_dot(sq1.y, *(const float4*)(smt + 4u))
+                                   + fp8_quad_dot(sq1.z, *(const float4*)(smt + 8u))
+                                   + fp8_quad_dot(sq1.w, *(const float4*)(smt + 12u));
                     tot1[t] = fmaf(d1, sr1 * sh_g, tot1[t]);
                 }
             }
@@ -4325,7 +4387,23 @@ bool launch_moe_shared_gate_up_swiglu(
         return cudaGetLastError() == cudaSuccess;
     }
     const dim3 sgrid((FF + 3u) / 4u, 1u, 1u);
-    if (T <= 16u && gate_dtype == Q4GB10_DTYPE_NVFP4 && up_dtype == Q4GB10_DTYPE_NVFP4 && (E & 31u) == 0u) {
+    if (T <= 3u && gate_dtype == Q4GB10_DTYPE_FP8_ROW && up_dtype == Q4GB10_DTYPE_FP8_ROW &&
+        (E & 15u) == 0u && (((uintptr_t)gate_data & 15u) == 0u) &&
+        (((uintptr_t)up_data & 15u) == 0u) && (((uintptr_t)d_mixed & 15u) == 0u)) {
+        if (T == 1u) {
+            moe_shared_gate_up_swiglu_fp8_kernel<1><<<sgrid, 128, 0, stream>>>(
+                d_sh_mid, d_mixed, (const uint8_t*)gate_data, gate_sc,
+                (const uint8_t*)up_data, up_sc, 1u, FF, E);
+        } else if (T == 2u) {
+            moe_shared_gate_up_swiglu_fp8_kernel<2><<<sgrid, 128, 0, stream>>>(
+                d_sh_mid, d_mixed, (const uint8_t*)gate_data, gate_sc,
+                (const uint8_t*)up_data, up_sc, 2u, FF, E);
+        } else {
+            moe_shared_gate_up_swiglu_fp8_kernel<3><<<sgrid, 128, 0, stream>>>(
+                d_sh_mid, d_mixed, (const uint8_t*)gate_data, gate_sc,
+                (const uint8_t*)up_data, up_sc, T, FF, E);
+        }
+    } else if (T <= 16u && gate_dtype == Q4GB10_DTYPE_NVFP4 && up_dtype == Q4GB10_DTYPE_NVFP4 && (E & 31u) == 0u) {
         if (T == 1u) {
             moe_shared_gate_up_swiglu_nvfp4_kernel<1><<<sgrid, 128, 0, stream>>>(
                 d_sh_mid, d_mixed, (const uint8_t*)gate_data, gate_bs, gate_sc,
