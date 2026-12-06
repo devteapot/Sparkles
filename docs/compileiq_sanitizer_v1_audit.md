@@ -255,3 +255,20 @@ On unified `autoresearch/gb10-opt` (`6612358`) after merging Track 13C (`3f82a6a
 | `build/qwen4_engine` (`c1` plain, `--kv-nvfp4`, H2 weights) | `racecheck` | `--racecheck-report analysis --kernel-name kns=fused --launch-count 16` (`8t`) | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`0` mega-GEMV hazards)** |
 
 The unified Sparkles v1.2.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
+
+---
+
+## 7. Sprint 14D v1.3.0 unified zero-hazard re-certification
+
+On unified `autoresearch/gb10-opt` after merging Track 14C (`70d2f3d` from `55137d4`: SM121 `E5M2 x E4M3` NVFP4-KV QSA prefill, `cp.async` `L2::evict_first` MoE/QSA prefill, `M_STAGE=16` `T=17..32` verify GEMVs, unified `tb+=8` `REG<=96` batched MoE verify), Track 14A (`eeac7ba` from `130a777`: short-prompt `T < 384` W4A16 MoE prefill routing, calibrated GB10 `L(T)` cost-aware tree pruning, fused DFlash2 embed+norm, 128-bit conv/selector, weight-shared batched FP8 and 32-row NVFP4 TC draft kernels), and Track 14B (`5e6996d` from `5966158`: 131K balanced Hessian, Block-16 Coordinate Descent, Empirical-Bayes shrunk early-MoE GPTQ in `tools/quant_helper.cu` `7/7` self-tests), plus Sprint 14D zero-flag canonical defaults, UMA-safe smart `--max-ctx` / `--max-batch` KV auto-sizing, and XML tool-tag whitespace tolerance in `qwen4_bpe.cpp`, all v1.3.0 binaries (`build/qwen4_engine`, `build/sparkles_server`, `build/test_engine_parity`, `build/test_serving_engine`, `build/quant_helper`) compiled cleanly with `0` compiler warnings, `0` `ptxas` local-memory spills, and `0` ABI `CALL.REL` across all 11 Qwen4 object files, and were re-certified under `/usr/local/cuda-13.0/bin/compute-sanitizer` (`LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`):
+
+| Binary | Tool | Scope | Exit code | Sanitizer summary | Verdict |
+|---|---|---|---:|---|---|
+| `build/test_serving_engine` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`21/21` tests)** |
+| `build/test_serving_engine` | `initcheck` | Full suite | `0` | `0 errors` | **PASS (`21/21` tests)** |
+| `build/test_engine_parity` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`11/11` tests)** |
+| `build/test_serving_engine` | `racecheck` | `--racecheck-report analysis --kernel-name kns=<fam> --launch-count 4` (`qsa`, `moe`, `gdn`, `hc_`, `dflash`, `gemv`, `fused`) | `0` | `0 hazards displayed (0 errors, 0 warnings)` across all 7 families | **PASS (`21/21` tests, `0` hazards)** |
+| `build/qwen4_engine` (`c1` DFlash2 23-node tree, `--kv-nvfp4 --no-graph`) | `racecheck` | `--racecheck-report analysis --kernel-name kns=dflash` (`code_cuda`, `16t`) | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`0` diffs vs `SWITCH` graph)** |
+| `build/qwen4_engine` (`c1` plain, `--kv-nvfp4`) | `racecheck` | `--racecheck-report analysis --kernel-name kns=fused --launch-count 16` (`8t`) | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`0` mega-GEMV hazards)** |
+
+The unified Sparkles v1.3.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
