@@ -4,6 +4,7 @@
  */
 
 #include "sparkles_scheduler.h"
+#include "core/kv_disk_store.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -439,6 +440,10 @@ struct SparklesScheduler::Impl {
     uint64_t        lru_tick = 1ull;
     uint64_t        next_ckpt_id = 1ull;
 
+    /* Model-agnostic disk-persisted prefix/KV cache (--kv-disk-dir) */
+    KvDiskStore       disk_store;
+    std::atomic<bool> shutdown_flushed{false};
+
     std::vector<Slot> slots;
     uint32_t          rr_prefill_cursor = 0u;
     int32_t           last_prefill_slot = -1;
@@ -492,11 +497,31 @@ struct SparklesScheduler::Impl {
                     free_snapshots.push_back(snap);
                 }
             }
+            if (!cfg.kv_disk_dir.empty()) {
+                const uint64_t fp = backend->snapshot_fingerprint();
+                if (fp != 0ull) {
+                    const uint64_t max_bytes = (cfg.kv_disk_max_bytes > 0ull)
+                        ? cfg.kv_disk_max_bytes
+                        : (std::max<uint64_t>(1ull, cfg.kv_disk_max_gb) * 1024ull * 1024ull * 1024ull);
+                    if (disk_store.open(cfg.kv_disk_dir, max_bytes, fp)) {
+                        const KvDiskStats ds = disk_store.stats();
+                        fprintf(stderr,
+                                "[sparkles_scheduler] KV disk cache ready at %s "
+                                "(budget=%.2f GB, indexed=%u entries, used=%.1f MB, fp=0x%016llx)\n",
+                                cfg.kv_disk_dir.c_str(),
+                                (double)max_bytes / (1024.0 * 1024.0 * 1024.0),
+                                ds.entries,
+                                (double)ds.used_bytes / (1024.0 * 1024.0),
+                                (unsigned long long)fp);
+                    }
+                }
+            }
         }
         update_stats_snapshot();
     }
 
     ~Impl() {
+        flush_to_disk_on_shutdown();
         clear_all_caches_unlocked();
         if (caps.uses_state_snapshots) {
             for (BackendSnapshot snap : free_snapshots) {
@@ -732,11 +757,46 @@ struct SparklesScheduler::Impl {
         return 0;
     }
 
+    /* Serialize a RAM CheckpointEntry (D2H) and hand off to KvDiskStore's async spill thread. */
+    bool spill_checkpoint_to_disk(const CheckpointEntry& cp, bool blocking, uint64_t* out_payload_bytes = nullptr) {
+        if (!disk_store.enabled() || cp.token_len < cfg.kv_disk_min_tokens || cp.pages.empty()) return false;
+        if (caps.uses_state_snapshots && !cp.snap) return false;
+
+        const uint64_t ph = skv_hash_tokens(cp.tokens);
+        const uint64_t rh = skv_hash_bytes(cp.rendered_bytes.data(), cp.rendered_bytes.size());
+        const uint64_t vh = skv_hash_bytes(cp.visible_bytes.data(), cp.visible_bytes.size());
+        const std::string hex_key = skv_make_hex_key(
+            disk_store.model_fingerprint(), cp.steer_key, cp.token_len, ph, rh, vh);
+        if (disk_store.has_entry_or_pending(hex_key)) return true;
+        if (!blocking && !disk_store.can_accept_spill()) return false;
+
+        std::vector<uint8_t> payload;
+        if (!backend->serialize_checkpoint(
+                cp.snap, cp.pages.data(), (uint32_t)cp.pages.size(), cp.token_len, payload) ||
+            payload.empty()) {
+            return false;
+        }
+        if (out_payload_bytes) *out_payload_bytes = (uint64_t)payload.size();
+
+        KvDiskSpillJob job{};
+        job.hex_key        = hex_key;
+        job.tokens         = cp.tokens;
+        job.rendered_bytes = cp.rendered_bytes;
+        job.visible_bytes  = cp.visible_bytes;
+        job.steer_key      = cp.steer_key;
+        job.flags          = (backend->snapshot_has_mtp(cp.snap) ? SKV_FLAG_HAS_MTP : 0u) |
+                             (backend->snapshot_has_block_spec(cp.snap) ? SKV_FLAG_HAS_BLOCK : 0u) |
+                             (cp.is_periodic ? SKV_FLAG_IS_PERIODIC : 0u);
+        job.hit_count      = (uint32_t)std::min<uint64_t>(cp.hit_count, UINT32_MAX);
+        job.payload        = std::move(payload);
+        return disk_store.enqueue_spill(std::move(job), blocking);
+    }
+
     /* Evict one checkpoint using 2Q / frequency-weighted protected-tier policy (skipping exclude_ckpt_id if pinned!).
      * Transient single-use periodic checkpoints (Tier 0) ALWAYS evict each other before touching hot shared
      * system prefixes (Tier 2) or short turn anchors (Tier 1), while bounding Tier 2 to protected_prefix_fraction
      * when the cache contains no transient probation entries. */
-    bool evict_one_checkpoint(uint64_t exclude_ckpt_id = 0ull) {
+    bool evict_one_checkpoint(uint64_t exclude_ckpt_id = 0ull, bool allow_disk_spill = true) {
         if (checkpoints.empty()) return false;
         const size_t N = checkpoints.size();
         const uint32_t cap_slots = std::max<uint32_t>(1u, cfg.max_prefix_checkpoints);
@@ -774,6 +834,11 @@ struct SparklesScheduler::Impl {
             if (RadixNode* root = radix_root_for(entry->steer_key, false)) {
                 prune_radix_path(root, entry->tokens, entry->token_len / page_tokens, entry->id);
             }
+        }
+        if (allow_disk_spill && disk_store.enabled() &&
+            entry->token_len >= cfg.kv_disk_min_tokens &&
+            (!caps.uses_state_snapshots || entry->snap != nullptr)) {
+            spill_checkpoint_to_disk(*entry, /*blocking=*/false);
         }
         for (int32_t p : entry->pages) page_pool.release(p);
         if (caps.uses_state_snapshots && entry->snap) {
@@ -889,6 +954,110 @@ struct SparklesScheduler::Impl {
         return upload_slot_pages(sl);
     }
 
+    void register_radix_checkpoint(const std::shared_ptr<CheckpointEntry>& entry) {
+        if (!entry || (entry->token_len % page_tokens) != 0u || entry->token_len == 0u ||
+            page_tokens > MAX_RADIX_PAGE_TOKENS) {
+            return;
+        }
+        RadixNode* cur = radix_root_for(entry->steer_key, true);
+        const uint32_t full_pages = entry->token_len / page_tokens;
+        for (uint32_t pg = 0u; pg < full_pages && pg < entry->pages.size(); ++pg) {
+            PageKey key = PageKey::from_slice(entry->tokens.data() + (size_t)pg * page_tokens, page_tokens);
+            auto it = cur->children.find(key);
+            if (it == cur->children.end()) {
+                auto node = std::make_unique<RadixNode>();
+                node->page_id = entry->pages[pg];
+                node->last_used_tick = entry->last_used_tick;
+                it = cur->children.emplace(key, std::move(node)).first;
+            } else {
+                it->second->last_used_tick = entry->last_used_tick;
+            }
+            cur = it->second.get();
+        }
+        cur->checkpoint_id = entry->id;
+    }
+
+    /* Restore a verified checkpoint from KvDiskStore into freshly allocated GPU KV pages + snapshot,
+     * registering it in the RAM Radix cache so future requests hit RAM directly. */
+    std::shared_ptr<CheckpointEntry> restore_disk_checkpoint_to_ram(
+        const std::string& hex_key, uint64_t exclude_ckpt_id)
+    {
+        if (!disk_store.enabled() || !paged_kv || cfg.max_prefix_checkpoints == 0u) return nullptr;
+        const double t0 = mono_sec();
+
+        std::vector<uint8_t> payload;
+        KvDiskEntryMeta meta{};
+        if (!disk_store.load_verified_payload(hex_key, payload, meta)) {
+            return nullptr;
+        }
+        if (meta.token_count == 0u || meta.token_count >= max_ctx || meta.tokens.size() != meta.token_count) {
+            disk_store.purge_corrupt_entry(hex_key);
+            return nullptr;
+        }
+        const uint32_t n_pages = (meta.token_count + page_tokens - 1u) / page_tokens;
+        if (n_pages == 0u || n_pages > max_pages_per_seq || n_pages > page_pool.total_pages) {
+            return nullptr;
+        }
+
+        BackendSnapshot dst_snap = nullptr;
+        if (caps.uses_state_snapshots) {
+            if (free_snapshots.empty()) {
+                if (!evict_one_checkpoint(exclude_ckpt_id, true)) return nullptr;
+                if (free_snapshots.empty()) return nullptr;
+            }
+            dst_snap = free_snapshots.back();
+            free_snapshots.pop_back();
+        } else if (checkpoints.size() >= cfg.max_prefix_checkpoints) {
+            if (!evict_one_checkpoint(exclude_ckpt_id, true)) return nullptr;
+        }
+
+        std::vector<int32_t> dst_pages;
+        dst_pages.reserve(n_pages);
+        auto evict_cb = [&]() -> bool {
+            if (evict_one_checkpoint(exclude_ckpt_id, true)) return true;
+            return evict_one_idle_slot(-1);
+        };
+        for (uint32_t i = 0u; i < n_pages; ++i) {
+            const int32_t p = page_pool.alloc_one(evict_cb);
+            if (p < 0) {
+                for (int32_t rp : dst_pages) page_pool.release(rp);
+                if (caps.uses_state_snapshots && dst_snap) free_snapshots.push_back(dst_snap);
+                return nullptr;
+            }
+            dst_pages.push_back(p);
+        }
+
+        if (!backend->deserialize_checkpoint(
+                payload.data(), payload.size(), dst_snap,
+                dst_pages.data(), n_pages, meta.token_count)) {
+            backend->sync_stream();
+            for (int32_t rp : dst_pages) page_pool.release(rp);
+            if (caps.uses_state_snapshots && dst_snap) free_snapshots.push_back(dst_snap);
+            disk_store.purge_corrupt_entry(hex_key);
+            return nullptr;
+        }
+
+        auto entry = std::make_shared<CheckpointEntry>();
+        entry->id             = next_ckpt_id++;
+        entry->snap           = dst_snap;
+        entry->token_len      = meta.token_count;
+        entry->tokens         = std::move(meta.tokens);
+        entry->pages          = std::move(dst_pages);
+        entry->rendered_bytes = std::move(meta.rendered_bytes);
+        entry->visible_bytes  = std::move(meta.visible_bytes);
+        entry->last_used_tick = ++lru_tick;
+        entry->hit_count      = 1ull;
+        entry->is_periodic    = meta.is_periodic();
+        entry->steer_key      = meta.steer_key;
+
+        register_radix_checkpoint(entry);
+        checkpoints.push_back(entry);
+
+        const double restore_ms = (mono_sec() - t0) * 1000.0;
+        disk_store.record_restore_hit(hex_key, restore_ms);
+        return entry;
+    }
+
     /* Insert a Hybrid Checkpoint for slot's current exact state [0..sl.pos-1] */
     void save_prefix_checkpoint(const Slot& sl,
                                 const std::string& rendered_bytes,
@@ -950,32 +1119,17 @@ struct SparklesScheduler::Impl {
         entry->steer_key      = sl.live_steer_key;
 
         /* Also index full pages in the exact Radix Tree for fast lookup */
-        if ((sl.pos % page_tokens) == 0u && page_tokens <= MAX_RADIX_PAGE_TOKENS) {
-            RadixNode* cur = radix_root_for(entry->steer_key, true);
-            const uint32_t full_pages = sl.pos / page_tokens;
-            for (uint32_t pg = 0u; pg < full_pages; ++pg) {
-                PageKey key = PageKey::from_slice(sl.live_tokens.data() + (size_t)pg * page_tokens, page_tokens);
-                auto it = cur->children.find(key);
-                if (it == cur->children.end()) {
-                    auto node = std::make_unique<RadixNode>();
-                    node->page_id = entry->pages[pg];
-                    node->last_used_tick = entry->last_used_tick;
-                    it = cur->children.emplace(key, std::move(node)).first;
-                } else {
-                    it->second->last_used_tick = entry->last_used_tick;
-                }
-                cur = it->second.get();
-            }
-            cur->checkpoint_id = entry->id;
-        }
+        register_radix_checkpoint(entry);
 
         checkpoints.push_back(std::move(entry));
     }
 
-    /* Probe HybridPrefixCache for the best matching checkpoint for req */
-    std::shared_ptr<CheckpointEntry> find_best_checkpoint(const RequestSpec& req, ReuseProbeResult& out_res) {
+    /* Probe HybridPrefixCache (+ KvDiskStore fallback/override) for the best matching checkpoint for req */
+    std::shared_ptr<CheckpointEntry> find_best_checkpoint(
+        const RequestSpec& req, ReuseProbeResult& out_res, uint32_t live_slot_cached_tokens = 0u)
+    {
         out_res = ReuseProbeResult{};
-        if (!paged_kv || checkpoints.empty()) return nullptr;
+        if (!paged_kv || (checkpoints.empty() && !disk_store.enabled())) return nullptr;
 
         std::shared_ptr<CheckpointEntry> best_cp;
         ReuseProbeResult best_probe{};
@@ -984,7 +1138,7 @@ struct SparklesScheduler::Impl {
 
         /* Fast exact Radix Tree walk first to locate the deepest exact page-aligned checkpoint */
         uint64_t radix_best_id = 0ull;
-        if (req.prompt_tokens.size() > page_tokens && page_tokens <= MAX_RADIX_PAGE_TOKENS) {
+        if (!checkpoints.empty() && req.prompt_tokens.size() > page_tokens && page_tokens <= MAX_RADIX_PAGE_TOKENS) {
             RadixNode* cur = radix_root_for(req_sk, false);
             const uint32_t max_full = (uint32_t)((req.prompt_tokens.size() - 1u) / page_tokens);
             for (uint32_t pg = 0u; cur != nullptr && pg < max_full; ++pg) {
@@ -1025,6 +1179,48 @@ struct SparklesScheduler::Impl {
             }
         }
 
+        /* Disk-persisted prefix cache lookup: restore when RAM has no match OR disk has a
+         * strictly longer match than RAM/live-slot by >= kv_disk_min_tokens (default 512). */
+        bool restored_from_disk = false;
+        if (disk_store.enabled() && cfg.max_prefix_checkpoints > 0u) {
+            const uint32_t ram_best_tokens = std::max(best_probe.cached_tokens, live_slot_cached_tokens);
+            struct DiskCand {
+                std::string      hex_key;
+                ReuseProbeResult probe{};
+                uint32_t         hit_count = 0u;
+            };
+            std::vector<DiskCand> cands;
+            disk_store.for_each_matching([&](const KvDiskEntryMeta& e) {
+                if (e.steer_key != req_sk) return;
+                if (ram_best_tokens > 0u && e.token_count < ram_best_tokens + cfg.kv_disk_min_tokens) return;
+                ReuseProbeResult r = probe_reuse_candidate(req, e.tokens, e.rendered_bytes, e.visible_bytes, false);
+                if (r.cached_tokens == 0u) return;
+                if (ram_best_tokens > 0u && r.cached_tokens < ram_best_tokens + cfg.kv_disk_min_tokens) return;
+                cands.push_back(DiskCand{e.hex_key, r, e.hit_count});
+            });
+            if (!cands.empty()) {
+                std::sort(cands.begin(), cands.end(), [](const DiskCand& a, const DiskCand& b) {
+                    if (a.probe.cached_tokens != b.probe.cached_tokens) {
+                        return a.probe.cached_tokens > b.probe.cached_tokens;
+                    }
+                    if (a.probe.is_visible_hit != b.probe.is_visible_hit) {
+                        return !a.probe.is_visible_hit;
+                    }
+                    return a.hit_count > b.hit_count;
+                });
+                const uint64_t fallback_id = best_cp ? best_cp->id : 0ull;
+                for (const DiskCand& dc : cands) {
+                    auto restored = restore_disk_checkpoint_to_ram(dc.hex_key, fallback_id);
+                    if (restored) {
+                        best_cp            = std::move(restored);
+                        best_probe         = dc.probe;
+                        restored_from_disk = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         if (!best_cp) return nullptr;
 
         /* Re-run probe with suffix extraction if it was a byte/visible hit */
@@ -1034,7 +1230,9 @@ struct SparklesScheduler::Impl {
         } else {
             out_res = best_probe;
         }
-        best_cp->hit_count     += 1ull;
+        if (!restored_from_disk) {
+            best_cp->hit_count += 1ull;
+        }
         best_cp->last_used_tick = ++lru_tick;
         return best_cp;
     }
@@ -1263,9 +1461,9 @@ struct SparklesScheduler::Impl {
             return;
         }
 
-        /* Check if HybridPrefixCache has an even longer hit than the slot_hit */
+        /* Check if HybridPrefixCache (or KvDiskStore) has an even longer hit than the slot_hit */
         ReuseProbeResult cp_hit{};
-        std::shared_ptr<CheckpointEntry> best_cp = find_best_checkpoint(sp, cp_hit);
+        std::shared_ptr<CheckpointEntry> best_cp = find_best_checkpoint(sp, cp_hit, slot_hit.cached_tokens);
 
         /* Under speculative serving (greedy OR lossless stochastic DFlash2 / Batched MTP-1), restoring a tiny
          * prefix checkpoint (< 64 tokens, e.g. the 13-token default chat header) that lacks
@@ -2901,13 +3099,62 @@ struct SparklesScheduler::Impl {
         }
     }
 
+    void flush_to_disk_on_shutdown() {
+        if (shutdown_flushed.exchange(true, std::memory_order_acq_rel)) return;
+        if (!disk_store.enabled()) return;
+
+        /* Archive any warm IDLE slots with valuable prefixes into RAM checkpoints first */
+        if (paged_kv && cfg.max_prefix_checkpoints > 0u) {
+            for (const Slot& sl : slots) {
+                if (sl.state == SlotState::IDLE && sl.pos >= cfg.kv_disk_min_tokens) {
+                    save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible);
+                }
+            }
+        }
+
+        /* Collect valuable checkpoints and flush top entries up to a fast shutdown budget */
+        std::vector<std::shared_ptr<CheckpointEntry>> cands;
+        cands.reserve(checkpoints.size());
+        for (const auto& cp : checkpoints) {
+            if (cp->token_len >= cfg.kv_disk_min_tokens &&
+                (!caps.uses_state_snapshots || cp->snap != nullptr)) {
+                cands.push_back(cp);
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const std::shared_ptr<CheckpointEntry>& a,
+                                                 const std::shared_ptr<CheckpointEntry>& b) {
+            const int ha = (a->hit_count > 0ull) ? 1 : 0;
+            const int hb = (b->hit_count > 0ull) ? 1 : 0;
+            if (ha != hb) return ha > hb;
+            if (a->token_len != b->token_len) return a->token_len > b->token_len;
+            if (a->is_periodic != b->is_periodic) return !a->is_periodic;
+            return a->last_used_tick > b->last_used_tick;
+        });
+
+        constexpr size_t   MAX_SHUTDOWN_FLUSH       = 8u;
+        constexpr uint64_t SHUTDOWN_FLUSH_BUDGET_B  = 4ull * 1024ull * 1024ull * 1024ull; /* 4 GiB */
+        size_t   flushed_cnt   = 0u;
+        uint64_t flushed_bytes = 0ull;
+        for (const auto& cp : cands) {
+            if (flushed_cnt >= MAX_SHUTDOWN_FLUSH) break;
+            if (flushed_cnt >= 2u && flushed_bytes >= SHUTDOWN_FLUSH_BUDGET_B) break;
+            uint64_t pb = 0ull;
+            if (spill_checkpoint_to_disk(*cp, /*blocking=*/true, &pb)) {
+                ++flushed_cnt;
+                flushed_bytes += pb;
+            }
+        }
+        disk_store.flush_and_stop();
+        update_stats_snapshot();
+    }
+
     void clear_all_caches_unlocked() {
         for (Slot& sl : slots) {
             if (sl.state == SlotState::IDLE || sl.state == SlotState::FREE) {
                 clear_slot(sl);
             }
         }
-        while (evict_one_checkpoint()) {}
+        while (evict_one_checkpoint(0ull, false)) {}
         radix_root.children.clear();
         radix_root.checkpoint_id = 0ull;
         steered_radix_roots.clear();
@@ -2970,6 +3217,9 @@ void SparklesScheduler::stop() {
         ev.finish_reason = "cancelled";
         impl_->push_event(ar->handle, std::move(ev));
     }
+
+    /* Flush top warm/protected checkpoints to --kv-disk-dir and drain async spill thread */
+    impl_->flush_to_disk_on_shutdown();
 }
 
 std::shared_ptr<RequestHandle> SparklesScheduler::submit(RequestSpec spec) {
@@ -3027,6 +3277,11 @@ void SparklesScheduler::clear_caches() {
     impl_->clear_all_caches_unlocked();
 }
 
+void SparklesScheduler::flush_disk_cache() {
+    impl_->disk_store.flush_pending();
+    impl_->update_stats_snapshot();
+}
+
 SchedulerStats SparklesScheduler::stats() {
     SchedulerStats out{};
     {
@@ -3037,6 +3292,13 @@ SchedulerStats SparklesScheduler::stats() {
         std::lock_guard<std::mutex> lk(impl_->q_mu);
         out.waiting_requests = (uint32_t)impl_->waiting.size();
     }
+    const KvDiskStats ds = impl_->disk_store.stats();
+    out.kv_disk_enabled         = ds.enabled;
+    out.kv_disk_entries         = ds.entries;
+    out.kv_disk_used_mb         = (double)ds.used_bytes / (1024.0 * 1024.0);
+    out.kv_disk_hits            = ds.hits;
+    out.kv_disk_spills          = ds.spills;
+    out.kv_disk_restore_ms_last = ds.restore_ms_last;
     return out;
 }
 

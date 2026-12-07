@@ -1273,7 +1273,13 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"spec_batch_mtp_steps\":" << st.spec_batch_mtp_steps << ","
         << "\"spec_drafted_tokens\":" << st.spec_drafted_tokens << ","
         << "\"spec_accepted_tokens\":" << st.spec_accepted_tokens << ","
-        << "\"prefix_coalesce_hits\":" << st.prefix_coalesce_hits << ",";
+        << "\"prefix_coalesce_hits\":" << st.prefix_coalesce_hits << ","
+        << "\"kv_disk_enabled\":" << (st.kv_disk_enabled ? "true" : "false") << ","
+        << "\"kv_disk_entries\":" << st.kv_disk_entries << ","
+        << "\"kv_disk_used_mb\":" << st.kv_disk_used_mb << ","
+        << "\"kv_disk_hits\":" << st.kv_disk_hits << ","
+        << "\"kv_disk_spills\":" << st.kv_disk_spills << ","
+        << "\"kv_disk_restore_ms_last\":" << st.kv_disk_restore_ms_last << ",";
     for (const HealthField& hf : ctx.backend->extra_health_fields()) {
         oss << json_escape(hf.key) << ":";
         switch (hf.kind) {
@@ -2679,6 +2685,8 @@ static void print_usage(const char* prog) {
         "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: min(max_ctx, 4096))\n"
         "  --kv-pages <N>               Physical KV pool pages (0 = smart memory-aware auto)\n"
         "  --prefix-cache-slots <N>     Bounded GPU prefix checkpoints (default: 16, 0 = disable)\n"
+        "  --kv-disk-dir <dir>          Directory for persistent disk prefix/KV cache (default: off)\n"
+        "  --kv-disk-max-gb <GB>        Max disk budget in GiB for --kv-disk-dir (default: 32)\n"
         "  --max-queue <N>              Max waiting inference requests (default: 256)\n"
         "  --no-paged-kv                Disable paged KV pool (use static contiguous KV)\n"
         "  --no-graph                   Disable CUDA Graph capture\n"
@@ -2767,6 +2775,10 @@ int main(int argc, char** argv) {
             common.kv_pool_pages = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--prefix-cache-slots") == 0) {
             scfg.max_prefix_checkpoints = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--kv-disk-dir") == 0) {
+            scfg.kv_disk_dir = need(a);
+        } else if (strcmp(a, "--kv-disk-max-gb") == 0) {
+            scfg.kv_disk_max_gb = std::max<uint64_t>(1ull, (uint64_t)strtoull(need(a), nullptr, 10));
         } else if (strcmp(a, "--max-queue") == 0) {
             scfg.max_waiting_requests = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--no-paged-kv") == 0) {

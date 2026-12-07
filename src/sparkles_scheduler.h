@@ -50,6 +50,10 @@ struct SchedulerConfig {
     int32_t  think_close_id              = -1;
     int32_t  tool_call_open_id           = -1;
     int32_t  tool_call_close_id          = -1;
+    std::string kv_disk_dir;                      /* Empty = disabled; directory for persistent .skv checkpoints */
+    uint64_t kv_disk_max_gb              = 32ull; /* Max disk budget in GiB when kv_disk_dir is set */
+    uint64_t kv_disk_max_bytes           = 0ull;  /* Optional exact byte cap override (0 => kv_disk_max_gb * 1 GiB) */
+    uint32_t kv_disk_min_tokens          = 512u;  /* Min checkpoint tokens eligible for disk spill/override */
 };
 
 struct EventWakeup {
@@ -196,6 +200,12 @@ struct SchedulerStats {
     uint64_t prefix_coalesce_hits = 0u;
     uint64_t mixed_piggyback_waves         = 0u;
     uint64_t mixed_piggyback_decode_tokens = 0u;
+    bool     kv_disk_enabled               = false;
+    uint32_t kv_disk_entries               = 0u;
+    double   kv_disk_used_mb               = 0.0;
+    uint64_t kv_disk_hits                  = 0u;
+    uint64_t kv_disk_spills                = 0u;
+    double   kv_disk_restore_ms_last       = 0.0;
 };
 
 class SparklesScheduler {
@@ -221,6 +231,9 @@ public:
 
     /* Clear all warm idle slots and prefix cache entries (used between isolated test cases). */
     void clear_caches();
+
+    /* Block until all currently queued async disk spill jobs finish writing cleanly. */
+    void flush_disk_cache();
 
     SchedulerStats stats();
     const SparklesBackend* backend() const { return backend_; }
