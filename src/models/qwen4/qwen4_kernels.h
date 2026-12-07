@@ -102,12 +102,19 @@ static constexpr uint32_t KV_PAGE_SHIFT  = 4u;
 static constexpr uint32_t KV_PAGE_MASK   = 15u;
 
 struct SamplingRowParams {
-    float    temperature; /* <= 0 => greedy argmax */
-    float    top_p;       /* (0, 1], >= 1.0 disables */
-    float    min_p;       /* [0, 1), <= 0.0 disables */
-    uint32_t top_k;       /* 0 disables, 1 => greedy */
+    float    temperature;                     /* <= 0 => greedy argmax */
+    float    top_p;                           /* (0, 1], >= 1.0 disables */
+    float    min_p;                           /* [0, 1), <= 0.0 disables */
+    uint32_t top_k;                           /* 0 disables, 1 => greedy */
     uint64_t seed;
     uint64_t counter;
+    float    presence_penalty = 0.0f;         /* [-2.0, 2.0], 0.0 disables */
+    uint32_t presence_slot    = 0xFFFFFFFFu;  /* Slot index into d_presence_bits [0..MAX_BATCH_SESSIONS-1] or UINT32_MAX */
+};
+
+struct PresenceTokenUpdate {
+    uint32_t slot;
+    int32_t  token;
 };
 
 struct RadixSamplerState {
@@ -1000,6 +1007,14 @@ void launch_mtp_eval_accept(
  * 6. kernels_sampler.cu: Multi-CTA On-GPU Radix Top-K / Min-P / Top-P Sampler
  * ============================================================================ */
 
+void launch_presence_set_tokens(
+    uint32_t* d_presence_bits,
+    uint32_t presence_words,
+    uint32_t vocab_size,
+    const PresenceTokenUpdate* d_updates,
+    uint32_t n_updates,
+    cudaStream_t stream);
+
 bool launch_radix_sample_batch(
     int32_t* d_out_tokens,
     const float* d_logits,
@@ -1007,17 +1022,21 @@ bool launch_radix_sample_batch(
     const SamplingRowParams* h_params,
     RadixSamplerState* d_state,
     uint32_t B, uint32_t vocab_size,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint32_t* d_presence_bits = nullptr,
+    uint32_t presence_words = 0u);
 
 /* Lossless speculative verification sampler for B_rows <= MAX_BATCH_SESSIONS (32).
  * Supports heterogeneous greedy (T <= 0 or top_k == 1) and stochastic (T > 0) rows in
- * the same verify wave:
+ * the same verify wave, with optional per-slot GPU presence_penalty bitset + in-step
+ * speculative draft prefix tracking so multi-token DFlash2/MTP verification remains
+ * 100% mathematically lossless even when presence_penalty != 0.0f:
  *   - Greedy rows emit exact argmax (identical to launch_radix_sample_batch).
  *   - Stochastic rows with draft token d >= 0 run exact rejection sampling u < p(d)
  *     against the exact post-(Top-K, Min-P, Top-P) filtered distribution p, and on rejection
  *     resample via Gumbel-Max from exact normalized residual p'(v) = p(v)/(1-p(d)) for v != d.
  *   - Stochastic rows with no draft token (d < 0, e.g. bonus row) sample directly from p.
- * Draft token source: d_explicit_drafts[r] if non-null, else (r < spec_B*spec_kd ? d_vtoks[r+spec_B] : -1). */
+ * Draft token source: d_explicit_drafts[r] if non-null, else (gr < spec_B*spec_kd ? d_vtoks[gr+spec_B] : -1). */
 bool launch_radix_sample_spec_verify(
     int32_t* d_out_tokens,
     const float* d_logits,
@@ -1029,6 +1048,9 @@ bool launch_radix_sample_spec_verify(
     RadixSamplerState* d_state,
     uint32_t B_rows, uint32_t vocab_size,
     cudaStream_t stream,
-    const int32_t* d_explicit_drafts = nullptr);
+    const int32_t* d_explicit_drafts = nullptr,
+    const uint32_t* d_presence_bits = nullptr,
+    uint32_t presence_words = 0u,
+    uint32_t spec_row_base = 0u);
 
 } /* namespace qwen4 */

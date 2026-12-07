@@ -73,12 +73,80 @@ __device__ __forceinline__ double dev_uniform_accept_f64(uint64_t seed, uint64_t
 
 __device__ __forceinline__ int32_t get_row_draft_token(
     uint32_t r, const int32_t* d_vtoks, uint32_t spec_B, uint32_t spec_kd,
-    const int32_t* d_explicit_drafts)
+    uint32_t spec_row_base, const int32_t* d_explicit_drafts)
 {
     if (d_explicit_drafts != nullptr) return d_explicit_drafts[r];
-    if (d_vtoks != nullptr && r < spec_B * spec_kd) return d_vtoks[r + spec_B];
+    const uint32_t gr = r + spec_row_base;
+    if (d_vtoks != nullptr && spec_B > 0u && gr < spec_B * spec_kd) return d_vtoks[gr + spec_B];
     return -1;
 }
+
+/* Register-only per-row presence_penalty context (zero local memory, zero spills).
+ * Tracks both the slot's GPU presence bitset and up to 8 earlier accepted draft tokens
+ * within the current multi-token speculative verification step (vtoks[1..step_k]). */
+struct PresenceCtx {
+    float           pen;
+    const uint32_t* pbits;
+    int32_t         p0, p1, p2, p3;
+    int32_t         p4, p5, p6, p7;
+
+    __device__ __forceinline__ static PresenceCtx make(
+        const SamplingRowParams& p,
+        uint32_t r,
+        const int32_t* __restrict__ d_vtoks,
+        uint32_t spec_B,
+        uint32_t spec_row_base,
+        const uint32_t* __restrict__ d_presence_bits,
+        uint32_t presence_words)
+    {
+        PresenceCtx c;
+        c.p0 = c.p1 = c.p2 = c.p3 = -1;
+        c.p4 = c.p5 = c.p6 = c.p7 = -1;
+        if (d_presence_bits != nullptr && presence_words > 0u &&
+            p.presence_slot < MAX_BATCH_SESSIONS &&
+            isfinite(p.presence_penalty) && p.presence_penalty != 0.0f) {
+            c.pen   = p.presence_penalty;
+            c.pbits = d_presence_bits + (size_t)p.presence_slot * presence_words;
+            if (d_vtoks != nullptr && spec_B > 0u) {
+                const uint32_t gr     = r + spec_row_base;
+                const uint32_t step_k = gr / spec_B;
+                const uint32_t lane_i = gr - step_k * spec_B;
+                if (step_k > 0u) c.p0 = d_vtoks[1u * spec_B + lane_i];
+                if (step_k > 1u) c.p1 = d_vtoks[2u * spec_B + lane_i];
+                if (step_k > 2u) c.p2 = d_vtoks[3u * spec_B + lane_i];
+                if (step_k > 3u) c.p3 = d_vtoks[4u * spec_B + lane_i];
+                if (step_k > 4u) c.p4 = d_vtoks[5u * spec_B + lane_i];
+                if (step_k > 5u) c.p5 = d_vtoks[6u * spec_B + lane_i];
+                if (step_k > 6u) c.p6 = d_vtoks[7u * spec_B + lane_i];
+                if (step_k > 7u) c.p7 = d_vtoks[8u * spec_B + lane_i];
+            }
+        } else {
+            c.pen   = 0.0f;
+            c.pbits = nullptr;
+        }
+        return c;
+    }
+
+    __device__ __forceinline__ bool in_prefix(int32_t iv) const {
+        if (p0 < 0) return false;
+        return (iv == p0) || (iv == p1) || (iv == p2) || (iv == p3) ||
+               (iv == p4) || (iv == p5) || (iv == p6) || (iv == p7);
+    }
+
+    __device__ __forceinline__ float apply_scalar(float x, uint32_t v) const {
+        if (pen == 0.0f || !isfinite(x)) return x;
+        bool seen = ((pbits[v >> 5] >> (v & 31u)) & 1u) != 0u;
+        if (!seen) seen = in_prefix((int32_t)v);
+        return seen ? (x - pen) : x;
+    }
+
+    __device__ __forceinline__ float apply_with_word(float x, uint32_t v, uint32_t word) const {
+        if (!isfinite(x)) return x;
+        bool seen = ((word >> (v & 31u)) & 1u) != 0u;
+        if (!seen) seen = in_prefix((int32_t)v);
+        return seen ? (x - pen) : x;
+    }
+};
 
 __device__ __forceinline__ bool is_row_greedy(const SamplingRowParams& p) {
     return !(p.temperature > 0.0f) || !isfinite(p.temperature) || (p.top_k == 1u);
@@ -186,32 +254,80 @@ __device__ __forceinline__ void radix_run_add(uint32_t bin, T delta, T* h, uint3
 
 template <typename Fn>
 __device__ __forceinline__ void for_each_vocab_part(
-    const float* __restrict__ row, uint32_t vocab, uint32_t parts, uint32_t part_id, Fn&& fn)
+    const float* __restrict__ row, uint32_t vocab, uint32_t parts, uint32_t part_id,
+    const PresenceCtx& pctx, Fn&& fn)
 {
-    if ((((uintptr_t)row) & 15u) == 0u) {
-        const float4* row4 = (const float4*)row;
-        const uint32_t v4 = vocab >> 2;
-        const uint32_t chunk4 = (v4 + parts - 1u) / parts;
-        const uint32_t q0 = part_id * chunk4;
-        const uint32_t q1 = min(v4, q0 + chunk4);
-        for (uint32_t q = q0 + threadIdx.x; q < q1; q += SAMPLER_THREADS) {
-            const float4 f = row4[q];
-            const uint32_t base = q << 2;
-            fn(f.x, base + 0u);
-            fn(f.y, base + 1u);
-            fn(f.z, base + 2u);
-            fn(f.w, base + 3u);
-        }
-        if (part_id == parts - 1u) {
-            const uint32_t tv = (v4 << 2) + threadIdx.x;
-            if (tv < vocab) fn(row[tv], tv);
+    if (pctx.pen == 0.0f) {
+        if ((((uintptr_t)row) & 15u) == 0u) {
+            const float4* row4 = (const float4*)row;
+            const uint32_t v4 = vocab >> 2;
+            const uint32_t chunk4 = (v4 + parts - 1u) / parts;
+            const uint32_t q0 = part_id * chunk4;
+            const uint32_t q1 = min(v4, q0 + chunk4);
+            for (uint32_t q = q0 + threadIdx.x; q < q1; q += SAMPLER_THREADS) {
+                const float4 f = row4[q];
+                const uint32_t base = q << 2;
+                fn(f.x, base + 0u);
+                fn(f.y, base + 1u);
+                fn(f.z, base + 2u);
+                fn(f.w, base + 3u);
+            }
+            if (part_id == parts - 1u) {
+                const uint32_t tv = (v4 << 2) + threadIdx.x;
+                if (tv < vocab) fn(row[tv], tv);
+            }
+        } else {
+            const uint32_t chunk = (vocab + parts - 1u) / parts;
+            const uint32_t v0 = part_id * chunk;
+            const uint32_t v1 = min(vocab, v0 + chunk);
+            for (uint32_t v = v0 + threadIdx.x; v < v1; v += SAMPLER_THREADS) {
+                fn(row[v], v);
+            }
         }
     } else {
-        const uint32_t chunk = (vocab + parts - 1u) / parts;
-        const uint32_t v0 = part_id * chunk;
-        const uint32_t v1 = min(vocab, v0 + chunk);
-        for (uint32_t v = v0 + threadIdx.x; v < v1; v += SAMPLER_THREADS) {
-            fn(row[v], v);
+        if ((((uintptr_t)row) & 15u) == 0u) {
+            const float4* row4 = (const float4*)row;
+            const uint32_t v4 = vocab >> 2;
+            const uint32_t chunk4 = (v4 + parts - 1u) / parts;
+            const uint32_t q0 = part_id * chunk4;
+            const uint32_t q1 = min(v4, q0 + chunk4);
+            for (uint32_t q = q0 + threadIdx.x; q < q1; q += SAMPLER_THREADS) {
+                const float4 f = row4[q];
+                const uint32_t base = q << 2;
+                /* base is a multiple of 4 => base+0..3 always fall in one 32-bit bitset word */
+                const uint32_t word = pctx.pbits[base >> 5];
+                fn(pctx.apply_with_word(f.x, base + 0u, word), base + 0u);
+                fn(pctx.apply_with_word(f.y, base + 1u, word), base + 1u);
+                fn(pctx.apply_with_word(f.z, base + 2u, word), base + 2u);
+                fn(pctx.apply_with_word(f.w, base + 3u, word), base + 3u);
+            }
+            if (part_id == parts - 1u) {
+                const uint32_t tv = (v4 << 2) + threadIdx.x;
+                if (tv < vocab) fn(pctx.apply_scalar(row[tv], tv), tv);
+            }
+        } else {
+            const uint32_t chunk = (vocab + parts - 1u) / parts;
+            const uint32_t v0 = part_id * chunk;
+            const uint32_t v1 = min(vocab, v0 + chunk);
+            for (uint32_t v = v0 + threadIdx.x; v < v1; v += SAMPLER_THREADS) {
+                fn(pctx.apply_scalar(row[v], v), v);
+            }
+        }
+    }
+}
+
+static __global__ void __launch_bounds__(256) presence_set_tokens_kernel(
+    uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
+    uint32_t vocab_size,
+    const PresenceTokenUpdate* __restrict__ d_updates,
+    uint32_t n_updates)
+{
+    for (uint32_t i = threadIdx.x; i < n_updates; i += blockDim.x) {
+        const PresenceTokenUpdate u = d_updates[i];
+        if (u.slot < MAX_BATCH_SESSIONS && u.token >= 0 && (uint32_t)u.token < vocab_size) {
+            const uint32_t tok = (uint32_t)u.token;
+            atomicOr(&d_presence_bits[(size_t)u.slot * presence_words + (tok >> 5)], 1u << (tok & 31u));
         }
     }
 }
@@ -245,6 +361,11 @@ static __global__ void __launch_bounds__(256) radix_sampler_init_kernel(
 /* 1a. Multi-CTA finite row-max & argmax (also solves greedy rows in 1 pass!) */
 static __global__ void __launch_bounds__(256) radix_max_part_kernel(
     const float* __restrict__ logits,
+    const SamplingRowParams* __restrict__ params,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_row_base,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
     uint32_t vocab, uint32_t parts,
     RadixSamplerState* __restrict__ st)
 {
@@ -252,10 +373,12 @@ static __global__ void __launch_bounds__(256) radix_max_part_kernel(
     const uint32_t b = blockIdx.x;
     __shared__ SamplerReduce red;
     const float* row = logits + (uint64_t)r * vocab;
+    const PresenceCtx pctx = PresenceCtx::make(
+        params[r], r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
 
     float bv = -CUDART_INF_F;
     int32_t bi = INT_MAX;
-    for_each_vocab_part(row, vocab, parts, b, [&](float x, uint32_t v) {
+    for_each_vocab_part(row, vocab, parts, b, pctx, [&](float x, uint32_t v) {
         if (isfinite(x)) {
             update_best_pair(x, (int32_t)v, bv, bi);
         }
@@ -331,6 +454,10 @@ static __global__ void __launch_bounds__(256) radix_max_reduce_kernel(
 static __global__ void __launch_bounds__(256) radix_topk_hist_kernel(
     const float* __restrict__ logits,
     const SamplingRowParams* __restrict__ params,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_row_base,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
     uint32_t vocab, uint32_t parts, int shift,
     RadixSamplerState* __restrict__ st)
 {
@@ -344,12 +471,14 @@ static __global__ void __launch_bounds__(256) radix_topk_hist_kernel(
     __syncthreads();
 
     const float* row = logits + (uint64_t)r * vocab;
+    const PresenceCtx pctx = PresenceCtx::make(
+        p, r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
     const uint32_t prefix = st->prefix[r];
     const uint32_t mask   = radix_pass_mask(shift);
     uint32_t run_bin = 256u;
     uint32_t run = 0u;
 
-    for_each_vocab_part(row, vocab, parts, b, [&](float x, uint32_t) {
+    for_each_vocab_part(row, vocab, parts, b, pctx, [&](float x, uint32_t) {
         if (!isfinite(x)) return;
         const uint32_t key = float_order_key(x);
         if ((key & mask) == prefix) {
@@ -411,6 +540,10 @@ static __global__ void __launch_bounds__(256) radix_topk_reduce_kernel(
 static __global__ void __launch_bounds__(256) radix_sum_part_kernel(
     const float* __restrict__ logits,
     const SamplingRowParams* __restrict__ params,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_row_base,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
     uint32_t vocab, uint32_t parts,
     RadixSamplerState* __restrict__ st)
 {
@@ -421,13 +554,15 @@ static __global__ void __launch_bounds__(256) radix_sum_part_kernel(
 
     __shared__ SamplerReduce red;
     const float* row     = logits + (uint64_t)r * vocab;
+    const PresenceCtx pctx = PresenceCtx::make(
+        p, r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
     const float  xmax    = st->xmax[r];
     const float  temp    = p.temperature;
     const uint32_t kth   = st->kth[r];
     const uint32_t thr_z = st->thr_z[r];
 
     float s = 0.0f;
-    for_each_vocab_part(row, vocab, parts, b, [&](float x, uint32_t) {
+    for_each_vocab_part(row, vocab, parts, b, pctx, [&](float x, uint32_t) {
         if (!isfinite(x)) return;
         if (float_order_key(x) < kth) return;
         const float z = centered_scaled_logit(x, xmax, temp);
@@ -464,6 +599,10 @@ static __global__ void __launch_bounds__(256) radix_sum_reduce_kernel(
 static __global__ void __launch_bounds__(256) radix_topp_hist_kernel(
     const float* __restrict__ logits,
     const SamplingRowParams* __restrict__ params,
+    const int32_t* __restrict__ d_vtoks,
+    uint32_t spec_B, uint32_t spec_row_base,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
     uint32_t vocab, uint32_t parts, int shift,
     RadixSamplerState* __restrict__ st)
 {
@@ -477,6 +616,8 @@ static __global__ void __launch_bounds__(256) radix_topp_hist_kernel(
     __syncthreads();
 
     const float* row      = logits + (uint64_t)r * vocab;
+    const PresenceCtx pctx = PresenceCtx::make(
+        p, r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
     const float  xmax     = st->xmax[r];
     const float  temp     = p.temperature;
     const uint32_t prefix = st->prefix[r];
@@ -487,7 +628,7 @@ static __global__ void __launch_bounds__(256) radix_topp_hist_kernel(
     uint32_t run_bin = 256u;
     unsigned long long run = 0ULL;
 
-    for_each_vocab_part(row, vocab, parts, b, [&](float x, uint32_t) {
+    for_each_vocab_part(row, vocab, parts, b, pctx, [&](float x, uint32_t) {
         if (!isfinite(x)) return;
         if (float_order_key(x) < kth) return;
         const float z = centered_scaled_logit(x, xmax, temp);
@@ -556,8 +697,10 @@ static __global__ void __launch_bounds__(256) radix_spec_accept_part_kernel(
     const float* __restrict__ logits,
     const SamplingRowParams* __restrict__ params,
     const int32_t* __restrict__ d_vtoks,
-    uint32_t spec_B, uint32_t spec_kd,
+    uint32_t spec_B, uint32_t spec_kd, uint32_t spec_row_base,
     const int32_t* __restrict__ d_explicit_drafts,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
     uint32_t vocab, uint32_t parts,
     RadixSamplerState* __restrict__ st)
 {
@@ -566,11 +709,13 @@ static __global__ void __launch_bounds__(256) radix_spec_accept_part_kernel(
     const SamplingRowParams p = params[r];
     if (is_row_greedy(p) || st->has_finite[r] == 0) return;
 
-    const int32_t dtok = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, d_explicit_drafts);
+    const int32_t dtok = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts);
     if (dtok < 0) return;
 
     __shared__ SamplerReduceF64 red;
     const float* row     = logits + (uint64_t)r * vocab;
+    const PresenceCtx pctx = PresenceCtx::make(
+        p, r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
     const float  xmax    = st->xmax[r];
     const float  temp    = p.temperature;
     const uint32_t kth   = st->kth[r];
@@ -578,7 +723,7 @@ static __global__ void __launch_bounds__(256) radix_spec_accept_part_kernel(
 
     double local_sum = 0.0;
     uint32_t local_other = 0u;
-    for_each_vocab_part(row, vocab, parts, b, [&](float x, uint32_t v) {
+    for_each_vocab_part(row, vocab, parts, b, pctx, [&](float x, uint32_t v) {
         if (!isfinite(x)) return;
         if (float_order_key(x) < kth) return;
         const float z = centered_scaled_logit(x, xmax, temp);
@@ -603,8 +748,10 @@ static __global__ void __launch_bounds__(256) radix_spec_accept_reduce_kernel(
     const float* __restrict__ logits,
     const SamplingRowParams* __restrict__ params,
     const int32_t* __restrict__ d_vtoks,
-    uint32_t spec_B, uint32_t spec_kd,
+    uint32_t spec_B, uint32_t spec_kd, uint32_t spec_row_base,
     const int32_t* __restrict__ d_explicit_drafts,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
     uint32_t vocab, uint32_t parts,
     RadixSamplerState* __restrict__ st)
 {
@@ -612,7 +759,7 @@ static __global__ void __launch_bounds__(256) radix_spec_accept_reduce_kernel(
     const SamplingRowParams p = params[r];
     if (is_row_greedy(p) || st->has_finite[r] == 0) return;
 
-    const int32_t dtok = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, d_explicit_drafts);
+    const int32_t dtok = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts);
     if (dtok < 0) return;
 
     __shared__ SamplerReduceF64 red;
@@ -626,7 +773,9 @@ static __global__ void __launch_bounds__(256) radix_spec_accept_reduce_kernel(
         bool draft_in_supp = false;
         double exp_draft = 0.0;
         if ((uint32_t)dtok < vocab) {
-            const float xd = logits[(uint64_t)r * vocab + (uint32_t)dtok];
+            const PresenceCtx pctx = PresenceCtx::make(
+                p, r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
+            const float xd = pctx.apply_scalar(logits[(uint64_t)r * vocab + (uint32_t)dtok], (uint32_t)dtok);
             if (isfinite(xd) && float_order_key(xd) >= st->kth[r]) {
                 const float zd = centered_scaled_logit(xd, st->xmax[r], p.temperature);
                 if (float_order_key(zd) >= st->thr_z[r]) {
@@ -657,8 +806,10 @@ static __global__ void __launch_bounds__(256) radix_select_part_kernel(
     const float* __restrict__ logits,
     const SamplingRowParams* __restrict__ params,
     const int32_t* __restrict__ d_vtoks,
-    uint32_t spec_B, uint32_t spec_kd,
+    uint32_t spec_B, uint32_t spec_kd, uint32_t spec_row_base,
     const int32_t* __restrict__ d_explicit_drafts,
+    const uint32_t* __restrict__ d_presence_bits,
+    uint32_t presence_words,
     uint32_t vocab, uint32_t parts,
     RadixSamplerState* __restrict__ st)
 {
@@ -669,17 +820,19 @@ static __global__ void __launch_bounds__(256) radix_select_part_kernel(
 
     __shared__ SamplerReduce red;
     const float* row      = logits + (uint64_t)r * vocab;
+    const PresenceCtx pctx = PresenceCtx::make(
+        p, r, d_vtoks, spec_B, spec_row_base, d_presence_bits, presence_words);
     const float  xmax     = st->xmax[r];
     const float  temp     = p.temperature;
     const uint32_t kth    = st->kth[r];
     const uint32_t thr_z  = st->thr_z[r];
     const uint64_t seed   = p.seed;
     const uint64_t ctr    = p.counter;
-    const int32_t excl    = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, d_explicit_drafts);
+    const int32_t excl    = get_row_draft_token(r, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts);
 
     float bv = -CUDART_INF_F;
     int32_t bi = INT_MAX;
-    for_each_vocab_part(row, vocab, parts, b, [&](float x, uint32_t v) {
+    for_each_vocab_part(row, vocab, parts, b, pctx, [&](float x, uint32_t v) {
         if ((int32_t)v == excl) return;
         if (!isfinite(x)) return;
         if (float_order_key(x) < kth) return;
@@ -741,6 +894,20 @@ static __global__ void __launch_bounds__(256) radix_select_reduce_kernel(
 
 } /* anonymous namespace */
 
+void launch_presence_set_tokens(
+    uint32_t* d_presence_bits,
+    uint32_t presence_words,
+    uint32_t vocab_size,
+    const PresenceTokenUpdate* d_updates,
+    uint32_t n_updates,
+    cudaStream_t stream)
+{
+    if (!d_presence_bits || !d_updates || presence_words == 0u || vocab_size == 0u || n_updates == 0u) return;
+    const uint32_t threads = (n_updates < 256u) ? ((n_updates + 31u) & ~31u) : 256u;
+    presence_set_tokens_kernel<<<1u, threads, 0, stream>>>(
+        d_presence_bits, presence_words, vocab_size, d_updates, n_updates);
+}
+
 bool launch_radix_sample_spec_verify(
     int32_t* d_out_tokens,
     const float* d_logits,
@@ -752,7 +919,10 @@ bool launch_radix_sample_spec_verify(
     RadixSamplerState* d_state,
     uint32_t B_rows, uint32_t vocab_size,
     cudaStream_t stream,
-    const int32_t* d_explicit_drafts)
+    const int32_t* d_explicit_drafts,
+    const uint32_t* d_presence_bits,
+    uint32_t presence_words,
+    uint32_t spec_row_base)
 {
     if (B_rows == 0u || B_rows > MAX_BATCH_SESSIONS || vocab_size == 0u ||
         !d_out_tokens || !d_logits || !d_params || !d_state) {
@@ -777,14 +947,17 @@ bool launch_radix_sample_spec_verify(
     }
 
     const bool has_drafts = (d_explicit_drafts != nullptr) ||
-                            (d_vtoks != nullptr && spec_B > 0u && spec_kd > 0u);
+                            (d_vtoks != nullptr && spec_B > 0u && spec_kd > 0u &&
+                             spec_row_base < spec_B * spec_kd);
     const uint32_t parts = (B_rows == 1u) ? 64u : ((B_rows <= 2u) ? 32u : ((B_rows <= 8u) ? 16u : 8u));
     const dim3 grid(parts, B_rows);
 
     radix_sampler_init_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(d_params, vocab_size, d_state);
 
     /* Stage 1: Finite row max & argmax (also writes out_tokens for greedy & non-finite rows) */
-    radix_max_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(d_logits, vocab_size, parts, d_state);
+    radix_max_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
+        d_logits, d_params, d_vtoks, spec_B, spec_row_base,
+        d_presence_bits, presence_words, vocab_size, parts, d_state);
     radix_max_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(d_out_tokens, d_params, parts, d_state);
 
     if (any_stoch) {
@@ -792,7 +965,8 @@ bool launch_radix_sample_spec_verify(
         if (any_topk) {
             for (int shift = 24; shift >= 0; shift -= 8) {
                 radix_topk_hist_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
-                    d_logits, d_params, vocab_size, parts, shift, d_state);
+                    d_logits, d_params, d_vtoks, spec_B, spec_row_base,
+                    d_presence_bits, presence_words, vocab_size, parts, shift, d_state);
                 radix_topk_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
                     d_params, vocab_size, shift, d_state);
             }
@@ -800,12 +974,14 @@ bool launch_radix_sample_spec_verify(
         /* Stage 3 & 4: Softmax sum over (Top-K & Min-P) + 4-pass 64-bit fixed-point Top-P */
         if (any_topp) {
             radix_sum_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
-                d_logits, d_params, vocab_size, parts, d_state);
+                d_logits, d_params, d_vtoks, spec_B, spec_row_base,
+                d_presence_bits, presence_words, vocab_size, parts, d_state);
             radix_sum_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
                 d_params, parts, d_state);
             for (int shift = 24; shift >= 0; shift -= 8) {
                 radix_topp_hist_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
-                    d_logits, d_params, vocab_size, parts, shift, d_state);
+                    d_logits, d_params, d_vtoks, spec_B, spec_row_base,
+                    d_presence_bits, presence_words, vocab_size, parts, shift, d_state);
                 radix_topp_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
                     d_params, shift, d_state);
             }
@@ -813,16 +989,16 @@ bool launch_radix_sample_spec_verify(
         /* Stage 4.5: Exact Leviathan rejection test u < p(draft_tok) over exact filtered support */
         if (has_drafts) {
             radix_spec_accept_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
-                d_logits, d_params, d_vtoks, spec_B, spec_kd, d_explicit_drafts,
-                vocab_size, parts, d_state);
+                d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts,
+                d_presence_bits, presence_words, vocab_size, parts, d_state);
             radix_spec_accept_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
-                d_out_tokens, d_logits, d_params, d_vtoks, spec_B, spec_kd, d_explicit_drafts,
-                vocab_size, parts, d_state);
+                d_out_tokens, d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts,
+                d_presence_bits, presence_words, vocab_size, parts, d_state);
         }
         /* Stage 5: Centered Gumbel-Max selection over filtered support (or exact residual on rejection) */
         radix_select_part_kernel<<<grid, SAMPLER_THREADS, 0, stream>>>(
-            d_logits, d_params, d_vtoks, spec_B, spec_kd, d_explicit_drafts,
-            vocab_size, parts, d_state);
+            d_logits, d_params, d_vtoks, spec_B, spec_kd, spec_row_base, d_explicit_drafts,
+            d_presence_bits, presence_words, vocab_size, parts, d_state);
         radix_select_reduce_kernel<<<B_rows, SAMPLER_THREADS, 0, stream>>>(
             d_out_tokens, d_params, parts, d_state);
     }
@@ -837,11 +1013,14 @@ bool launch_radix_sample_batch(
     const SamplingRowParams* h_params,
     RadixSamplerState* d_state,
     uint32_t B, uint32_t vocab_size,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const uint32_t* d_presence_bits,
+    uint32_t presence_words)
 {
     return launch_radix_sample_spec_verify(
         d_out_tokens, d_logits, d_params, h_params,
-        nullptr, 0u, 0u, d_state, B, vocab_size, stream, nullptr);
+        nullptr, 0u, 0u, d_state, B, vocab_size, stream, nullptr,
+        d_presence_bits, presence_words, 0u);
 }
 
 } /* namespace qwen4 */
