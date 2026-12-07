@@ -34,3 +34,7 @@ results.tsv
 *.sqlite
 __pycache__/
 *.pyc
+
+# Eval dataset caches and raw per-question baseline generations
+bench/eval_datasets/*.jsonl
+bench/baselines/*.jsonl
