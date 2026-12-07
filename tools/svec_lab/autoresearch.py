@@ -826,12 +826,14 @@ def run_autoresearch(
     max_round1_trials: int = 24,
     max_round2_trials: int = 24,
     quiet: bool = False,
+    board: Any | None = None,
 ) -> dict[str, Any]:
     """Execute full two-round Pareto auto-research loop and promote champion `.svec`."""
     out_p = Path(out_dir)
     cand_dir = out_p / "candidates"
     cand_dir.mkdir(parents=True, exist_ok=True)
     ledger_path = out_p / "results_svec.tsv"
+    t_run0 = time.monotonic()
 
     ref_arr = cache["pos_ffn"] if "pos_ffn" in cache else cache["pos_attn"]
     num_layers = int(ref_arr.shape[1])
@@ -848,6 +850,106 @@ def run_autoresearch(
         if snr_attn_rep
         else np.ones(num_layers, dtype=np.float64)
     )
+
+    def _emit_snr_bars(active_layers: set[int] | None = None, subtitle: str = "FFN Fisher SNR") -> None:
+        if board is None:
+            return
+        act = active_layers or set()
+        items = [
+            {
+                "key": f"L{il:02d}",
+                "label": f"L{il:02d}",
+                "value": float(snr_ffn[il]),
+                "color": "gold" if il in act else None,
+                "tag": "ACT" if il in act else "",
+            }
+            for il in range(num_layers)
+        ]
+        board.emit_bars(items, unit=" SNR", clear=True, subtitle=subtitle)
+
+    def _emit_trial_to_board(
+        rec: TrialRecord,
+        *,
+        done_trials: int,
+        est_total: int,
+        base_preview: str,
+        cand_preview: str,
+        best_comp: float,
+        pareto_count: int,
+        is_new_best: bool,
+    ) -> None:
+        if board is None:
+            return
+        badge_map = {
+            "baseline": "BASE",
+            "pass": "PASS",
+            "reject_utility": "REJ",
+            "reject_kl": "REJ",
+            "reject_speed": "REJ",
+            "error": "ERR",
+        }
+        badge = badge_map.get(rec.status, rec.status.upper()[:6])
+        lbl = f"#{rec.trial_id:02d} {rec.method[:6]} {rec.hook} r{rec.rank}"
+        board.emit_row(
+            f"t{rec.trial_id:02d}",
+            lbl,
+            badge=badge,
+            highlight=(rec.status == "pass" and is_new_best),
+            sort_key=rec.composite_score if rec.status == "pass" else (rec.composite_score - 2.0),
+            metrics={
+                "tgt": f"{rec.target_score:.3f}",
+                "utl": f"{rec.utility_score:.3f}",
+                "spd": f"{rec.speed_retention:.2f}",
+                "cmp": f"{rec.composite_score:.3f}",
+            },
+        )
+        elapsed = max(1e-6, time.monotonic() - t_run0)
+        rem_trials = max(0, est_total - done_trials)
+        eta_s = (elapsed / max(1, done_trials)) * rem_trials if done_trials > 0 else None
+        board.emit_header(
+            title=f"SVEC Autoresearch: {spec.name}",
+            state="RUNNING",
+            done=done_trials,
+            total=max(est_total, done_trials),
+            elapsed_s=elapsed,
+            eta_s=eta_s,
+            spark=rec.composite_score,
+            kpis=[
+                {"label": "rnd", "value": f"R{rec.round_num}", "color": "cyan"},
+                {"label": "best", "value": f"{best_comp:.3f}", "color": "gold"},
+                {"label": "pareto", "value": str(pareto_count), "color": "purple"},
+                {"label": "tok/s", "value": f"{rec.tok_s:.1f}", "color": "green"},
+            ],
+            subtitle=f"#{rec.trial_id:02d} {rec.method} {rec.hook} L={rec.layers_label} proj={rec.proj_scale:+.2f} add={rec.add_scale:+.2f}",
+        )
+        if is_new_best and rec.layers:
+            _emit_snr_bars(set(rec.layers), subtitle=f"Best #{rec.trial_id:02d} ({len(rec.layers)}L)")
+        if cand_preview:
+            st_pill = "PASS" if rec.status in ("pass", "baseline") else "REJ"
+            board.emit_stream(
+                f"Trial #{rec.trial_id:02d} (R{rec.round_num}) [{rec.status}] "
+                f"{rec.method} {rec.hook} r={rec.rank} L={rec.layers_label} "
+                f"proj={rec.proj_scale:+.2f} add={rec.add_scale:+.2f}\n"
+                f"target={rec.target_score:.3f}  util={rec.utility_score:.3f}  "
+                f"speed={rec.speed_retention:.3f}  comp={rec.composite_score:.3f}\n",
+                kind="label",
+                state=st_pill,
+                subtitle=f"Best comp {best_comp:.3f} | Pareto {pareto_count}",
+                clear=True,
+            )
+            if base_preview:
+                board.emit_stream(f"\n[BASELINE]\n{base_preview[:420]}\n", kind="diff_base")
+            board.emit_stream(f"\n[CANDIDATE #{rec.trial_id:02d}]\n{cand_preview[:420]}\n", kind="diff_cand")
+
+    if board is not None:
+        board.emit_header(
+            title=f"SVEC Autoresearch: {spec.name}",
+            state="RUNNING",
+            done=0,
+            total=1 + max_round1_trials + max_round2_trials,
+            subtitle="Initializing Round 0 baseline",
+        )
+        _emit_snr_bars()
 
     def log(msg: str) -> None:
         if not quiet:
@@ -1058,7 +1160,8 @@ def run_autoresearch(
         trials.append(rec)
         _write_tsv(ledger_path, trials)
 
-        # Store baseline outputs on round 0
+        # Store baseline outputs on round 0 and first validation preview for live diffing
+        rec._val_preview = val_res[0].text if val_res else ""  # type: ignore[attr-defined]
         if baseline_ctx is None:
             rec._baseline_payload = {  # type: ignore[attr-defined]
                 "val_texts": [r.text for r in val_res],
@@ -1086,6 +1189,18 @@ def run_autoresearch(
     )
     base_trial = evaluate_candidate(base_cfg, round_num=0, baseline_ctx=None)
     baseline_ctx: dict[str, Any] = getattr(base_trial, "_baseline_payload")
+    base_preview = baseline_ctx["val_texts"][0] if baseline_ctx.get("val_texts") else ""
+    best_pass_comp = base_trial.composite_score
+    _emit_trial_to_board(
+        base_trial,
+        done_trials=1,
+        est_total=1 + max_round1_trials + max_round2_trials,
+        base_preview="",
+        cand_preview=base_preview,
+        best_comp=best_pass_comp,
+        pareto_count=0,
+        is_new_best=False,
+    )
     log(
         f"Baseline: target={base_trial.target_score:.3f}, utility={base_trial.utility_score:.3f}, "
         f"tok/s={base_trial.tok_s:.1f}, accept={base_trial.accept_ratio:.3f}"
@@ -1142,9 +1257,23 @@ def run_autoresearch(
         round1_cfgs = [round1_cfgs[i] for i in dict.fromkeys(idxs)]
 
     log(f"Running Round 1 broad screen ({len(round1_cfgs)} candidates)...")
+    est_total_trials = 1 + len(round1_cfgs) + max_round2_trials
     backend.prepare_batch(round1_cfgs)
     for cfg in round1_cfgs:
         rec = evaluate_candidate(cfg, round_num=1, baseline_ctx=baseline_ctx)
+        is_new_best = rec.status == "pass" and rec.composite_score > best_pass_comp
+        if is_new_best:
+            best_pass_comp = rec.composite_score
+        _emit_trial_to_board(
+            rec,
+            done_trials=len(trials),
+            est_total=est_total_trials,
+            base_preview=base_preview,
+            cand_preview=str(getattr(rec, "_val_preview", "")),
+            best_comp=best_pass_comp,
+            pareto_count=len(compute_pareto_frontier(trials)),
+            is_new_best=is_new_best,
+        )
         log(
             f"  [R1 #{rec.trial_id:02d}] {rec.status:14s} {rec.method:12s} {rec.hook:4s} r={rec.rank} "
             f"L={rec.layers_label:8s} proj={rec.proj_scale:+.2f} add={rec.add_scale:+.2f} -> "
@@ -1250,9 +1379,23 @@ def run_autoresearch(
         round2_cfgs = round2_cfgs[:max_round2_trials]
 
     log(f"Running Round 2 refinement & layer ablation ({len(round2_cfgs)} candidates from {len(survivors)} survivors)...")
+    exact_total_trials = 1 + len(round1_cfgs) + len(round2_cfgs)
     backend.prepare_batch(round2_cfgs)
     for cfg in round2_cfgs:
         rec = evaluate_candidate(cfg, round_num=2, baseline_ctx=baseline_ctx)
+        is_new_best = rec.status == "pass" and rec.composite_score > best_pass_comp
+        if is_new_best:
+            best_pass_comp = rec.composite_score
+        _emit_trial_to_board(
+            rec,
+            done_trials=len(trials),
+            est_total=exact_total_trials,
+            base_preview=base_preview,
+            cand_preview=str(getattr(rec, "_val_preview", "")),
+            best_comp=best_pass_comp,
+            pareto_count=len(compute_pareto_frontier(trials)),
+            is_new_best=is_new_best,
+        )
         log(
             f"  [R2 #{rec.trial_id:02d}] {rec.status:14s} {rec.method:12s} {rec.hook:4s} r={rec.rank} "
             f"L={rec.layers_label:12s} proj={rec.proj_scale:+.2f} add={rec.add_scale:+.2f} -> "
@@ -1320,6 +1463,32 @@ def run_autoresearch(
 
     champ_cfg_path.write_text(json.dumps(champ_config, indent=2) + "\n", encoding="utf-8")
 
+    if board is not None:
+        for rank_i, t in enumerate(pareto, start=1):
+            board.emit_row(
+                f"t{t.trial_id:02d}",
+                f"#{t.trial_id:02d} {t.method[:6]} {t.hook} r{t.rank}",
+                badge="CHAMP" if rank_i == 1 else "PARETO",
+                rank=rank_i,
+                highlight=(rank_i == 1),
+                metrics={
+                    "tgt": f"{t.target_score:.3f}",
+                    "utl": f"{t.utility_score:.3f}",
+                    "spd": f"{t.speed_retention:.2f}",
+                    "cmp": f"{t.composite_score:.3f}",
+                },
+            )
+        if champion is not None:
+            _emit_snr_bars(set(champion.layers), subtitle=f"Champion #{champion.trial_id:02d} ({len(champion.layers)}L)")
+            summary = (
+                f"Champion #{champion.trial_id:02d} ({champion.method} {champion.hook} r={champion.rank}) "
+                f"comp={champion.composite_score:.3f} ({len(pareto)} Pareto / {len(trials)} trials)"
+            )
+            board.emit_stream(f"\n=== CHAMPION PROMOTED ===\n{summary}\n", kind="ok", state="PASS")
+            board.finish(ok=True, summary=summary)
+        else:
+            board.finish(ok=True, summary=f"Finished {len(trials)} trials (0 Pareto survivors)")
+
     if not quiet:
         print("\n=== Pareto Frontier ===", flush=True)
         if not pareto:
@@ -1380,6 +1549,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gpu-lock", action="store_true", help="Acquire GB10 GPU lease if --extract-model runs")
     ap.add_argument("--seed", type=int, default=42, help="RNG seed for --mock mode")
     ap.add_argument("--quiet", action="store_true", help="Reduce stdout logging")
+    ap.add_argument("--rex", action="store_true", help="Launch live native Rex autoresearch board")
+    ap.add_argument("--rex-session", default="sparkles", help="Rex session name for --rex board (default: sparkles)")
+    ap.add_argument(
+        "--board-dir",
+        default=None,
+        help="Optional directory for board.jsonl telemetry (defaults to <out-dir>/rex_board when --rex is set)",
+    )
     args = ap.parse_args(argv)
 
     spec = load_spec(args.spec)
@@ -1434,16 +1610,41 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     try:
-        run_autoresearch(
-            spec,
-            cache,
-            backend,
-            out_p,
-            kl_guard=args.kl_guard,
-            max_round1_trials=args.max_round1_trials,
-            max_round2_trials=args.max_round2_trials,
-            quiet=args.quiet,
-        )
+        if args.rex or args.board_dir:
+            from tools.rex_board import RexBoardContext
+
+            bdir = Path(args.board_dir) if args.board_dir else (out_p / "rex_board")
+            with RexBoardContext(
+                name=f"svec-{spec.name}",
+                preset="autoresearch",
+                board_dir=bdir,
+                enabled=bool(args.rex),
+                session=args.rex_session,
+                title=f"SVEC Autoresearch: {spec.name}",
+                query_gpu=(not args.mock),
+            ) as board:
+                run_autoresearch(
+                    spec,
+                    cache,
+                    backend,
+                    out_p,
+                    kl_guard=args.kl_guard,
+                    max_round1_trials=args.max_round1_trials,
+                    max_round2_trials=args.max_round2_trials,
+                    quiet=args.quiet,
+                    board=board,
+                )
+        else:
+            run_autoresearch(
+                spec,
+                cache,
+                backend,
+                out_p,
+                kl_guard=args.kl_guard,
+                max_round1_trials=args.max_round1_trials,
+                max_round2_trials=args.max_round2_trials,
+                quiet=args.quiet,
+            )
     finally:
         backend.close()
     return 0
