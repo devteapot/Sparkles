@@ -3985,6 +3985,176 @@ static bool test_chained_dflash2_parity() {
     return true;
 }
 
+static bool test_ple_disk_demand_paged_parity() {
+    printf("[Test 14] Opt-in --ple-disk demand-paged FP8 PLE vs resident --ple-fp8-file (0.000e+00 prefill/decode/batch/ragged/serving)...\n");
+    Qwen4Config c = make_tiny_config();
+    c.eos_token_id_0 = 9999;
+    c.eos_token_id_1 = 9998;
+    RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 16161);
+
+    const char* fpath    = "/tmp/test_qwen4_ple_disk.q4gb10";
+    const char* ple_dir  = "/tmp/test_qwen4_ple_disk_dir";
+    const char* ple_fp8  = "/tmp/test_qwen4_ple_disk.plefp8";
+    assert(write_q4gb10_file(fpath, rm, false, false));
+
+    /* Convert model header to Q4GB10_HFLAG_PLE_EXTERNAL so loader uses --ple-fp8-file */
+    {
+        FILE* fp = fopen(fpath, "r+b");
+        assert(fp != nullptr);
+        q4gb10_header_t hdr{};
+        assert(fread(&hdr, sizeof(hdr), 1, fp) == 1);
+        hdr.flags = Q4GB10_HFLAG_PLE_EXTERNAL | Q4GB10_HFLAG_HAS_MTP;
+        fseeko(fp, 0, SEEK_SET);
+        assert(fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
+        for (uint32_t i = 0; i < hdr.record_count; ++i) {
+            q4gb10_record_t r{};
+            fseeko(fp, (off_t)(hdr.record_table_offset + (uint64_t)i * sizeof(r)), SEEK_SET);
+            assert(fread(&r, sizeof(r), 1, fp) == 1);
+            if (strstr(r.name, "ngram_embedding.weight") != nullptr) {
+                strncpy(r.name, "ignored.ple.table", sizeof(r.name) - 1);
+                fseeko(fp, (off_t)(hdr.record_table_offset + (uint64_t)i * sizeof(r)), SEEK_SET);
+                assert(fwrite(&r, sizeof(r), 1, fp) == 1);
+            }
+        }
+        fclose(fp);
+    }
+
+    /* Write 2 BF16 PLE safetensors shards and convert once on GPU to PLEFP8 binary */
+    assert(system("mkdir -p /tmp/test_qwen4_ple_disk_dir") == 0);
+    const uint64_t half_rows = c.ple_total_rows / 2ull;
+    const std::string n0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    const std::string n1 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight";
+    assert(write_safetensors_file("/tmp/test_qwen4_ple_disk_dir/shard0.safetensors", n0, half_rows, c.ple_row_dim,
+                                  rm.ple.table_bf16.data()));
+    assert(write_safetensors_file("/tmp/test_qwen4_ple_disk_dir/shard1.safetensors", n1, c.ple_total_rows - half_rows, c.ple_row_dim,
+                                  rm.ple.table_bf16.data() + half_rows * c.ple_row_dim));
+    {
+        FILE* fp = fopen("/tmp/test_qwen4_ple_disk_dir/model.safetensors.index.json", "wb");
+        assert(fp != nullptr);
+        fprintf(fp, "{\"weight_map\":{\"%s\":\"shard0.safetensors\",\"%s\":\"shard1.safetensors\"}}\n",
+                n0.c_str(), n1.c_str());
+        fclose(fp);
+    }
+    assert(qwen4_convert_ple_to_fp8_file(ple_dir, ple_fp8, c.ple_layer_id, c.ple_row_dim));
+
+    /* 24-token prompt across 3 chunks (chunk=8) with duplicates + PLE EOS reset (500) */
+    std::vector<int32_t> prompt = {
+        5, 17, 500, 42, 99, 123, 7, 88,
+        5, 17, 42, 99, 200, 300, 500, 11,
+        22, 33, 44, 55, 5, 17, 66, 77
+    };
+    std::vector<int32_t> dec_toks = {13, 27, 500, 41, 89, 102, 13, 27};
+
+    /* 14A: Resident FP8 PLE vs --ple-disk multi-chunk prefill + decode (eager & CUDA Graph) */
+    std::vector<float> res_pre(c.vocab_size), disk_pre(c.vocab_size);
+    std::vector<std::vector<float>> res_dec(dec_toks.size(), std::vector<float>(c.vocab_size));
+    std::vector<std::vector<float>> disk_dec_e(dec_toks.size(), std::vector<float>(c.vocab_size));
+    std::vector<std::vector<float>> disk_dec_g(dec_toks.size(), std::vector<float>(c.vocab_size));
+    std::vector<int32_t> res_gen, disk_gen;
+    double res_gb = 0.0, disk_gb = 0.0;
+
+    for (int mode = 0; mode < 3; ++mode) {
+        /* mode 0: resident graph, mode 1: ple_disk eager, mode 2: ple_disk graph */
+        Qwen4RuntimeOptions opts{};
+        opts.max_ctx        = 128u;
+        opts.prefill_chunk  = 8u;
+        opts.use_cuda_graph = (mode != 1);
+        opts.greedy         = true;
+        opts.ple_fp8        = true;
+        opts.ple_fp8_file   = ple_fp8;
+        opts.ple_disk       = (mode != 0);
+
+        Qwen4Engine* eng = qwen4_engine_load(fpath, nullptr, opts, nullptr);
+        assert(eng != nullptr);
+        assert(qwen4_engine_is_ple_disk(eng) == (mode != 0));
+        if (mode == 0) res_gb  = qwen4_engine_gpu_allocated_gb(eng);
+        if (mode == 2) disk_gb = qwen4_engine_gpu_allocated_gb(eng);
+
+        auto& pl = (mode == 0) ? res_pre : disk_pre;
+        auto& dl = (mode == 0) ? res_dec : ((mode == 1) ? disk_dec_e : disk_dec_g);
+        assert(qwen4_engine_forward_tokens(eng, prompt.data(), (uint32_t)prompt.size(), pl.data(), false));
+        for (size_t i = 0; i < dec_toks.size(); ++i) {
+            int32_t nt = -1;
+            assert(qwen4_engine_decode_step(eng, dec_toks[i], &nt, dl[i].data()));
+            assert(nt == cpu_argmax(dl[i]));
+        }
+        if (mode == 0 || mode == 2) {
+            auto& out = (mode == 0) ? res_gen : disk_gen;
+            assert(qwen4_engine_generate(eng, prompt, 10u, out, nullptr));
+        }
+        qwen4_engine_free(eng);
+    }
+
+    const float pre_diff = max_abs_diff(res_pre, disk_pre);
+    float dec_e_diff = 0.0f, dec_g_diff = 0.0f;
+    for (size_t i = 0; i < dec_toks.size(); ++i) {
+        dec_e_diff = std::max(dec_e_diff, max_abs_diff(res_dec[i], disk_dec_e[i]));
+        dec_g_diff = std::max(dec_g_diff, max_abs_diff(res_dec[i], disk_dec_g[i]));
+    }
+    printf("  c1 3-chunk prefill diff=%.3e, decode eager diff=%.3e, decode graph diff=%.3e, gen_toks=%s (GPU %.4f -> %.4f GB)\n",
+           pre_diff, dec_e_diff, dec_g_diff, (res_gen == disk_gen) ? "EXACT" : "DIFF", res_gb, disk_gb);
+    if (pre_diff != 0.0f || dec_e_diff != 0.0f || dec_g_diff != 0.0f || res_gen != disk_gen || !(disk_gb < res_gb)) {
+        fprintf(stderr, "FAIL: Test 14A c1 --ple-disk parity failed!\n");
+        return false;
+    }
+
+    /* 14B: B=4 batched decode + ragged prefill + serving warmup (0 lazy captures) parity */
+    std::vector<std::vector<int32_t>> bprompts = {
+        {5, 17, 500, 42, 99, 123, 7, 88, 19, 21},
+        {11, 22, 33, 44, 55, 66, 77, 88},
+        {500, 12, 34, 56, 78, 90, 111, 222, 333, 444, 15, 25},
+        {7, 7, 7, 13, 17, 19, 23, 29, 31}
+    };
+    std::vector<std::vector<int32_t>> b_res_out, b_disk_out;
+    std::vector<float> b_res_logits(4u * c.vocab_size), b_disk_logits(4u * c.vocab_size);
+    uint64_t disk_lazy = 99ull;
+    for (int is_disk = 0; is_disk < 2; ++is_disk) {
+        Qwen4RuntimeOptions opts{};
+        opts.max_ctx        = 128u;
+        opts.max_batch      = 4u;
+        opts.prefill_chunk  = 16u;
+        opts.use_cuda_graph = true;
+        opts.greedy         = true;
+        opts.ple_fp8        = true;
+        opts.ple_fp8_file   = ple_fp8;
+        opts.ple_disk       = (is_disk == 1);
+        opts.mtp_depth      = 1u;
+
+        Qwen4Engine* eng = qwen4_engine_load(fpath, nullptr, opts, nullptr);
+        assert(eng != nullptr);
+        double wms = 0.0;
+        assert(qwen4_engine_warmup_serving_graphs(eng, &wms));
+        assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+
+        /* Prefill 4 sessions individually & run 1 batched decode step checking FP32 logits == 0.000e+00 */
+        int32_t next0[4] = {};
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            assert(qwen4_engine_prefill_session(eng, s, bprompts[s].data(), (uint32_t)bprompts[s].size(), &next0[s], nullptr));
+        }
+        int32_t next1[4] = {};
+        auto& bl = is_disk ? b_disk_logits : b_res_logits;
+        assert(qwen4_engine_decode_batch_step(eng, 4u, next0, next1, bl.data()));
+
+        /* Also exercise ragged multi-request prefill + batched decode via generate_batch */
+        auto& bo = is_disk ? b_disk_out : b_res_out;
+        assert(qwen4_engine_generate_batch(eng, bprompts, 8u, bo, nullptr));
+        if (is_disk) disk_lazy = qwen4_engine_lazy_graph_captures(eng);
+        qwen4_engine_free(eng);
+    }
+    const float b_logit_diff = max_abs_diff(b_res_logits, b_disk_logits);
+    printf("  B=4 batch decode logits diff=%.3e, ragged+batch_gen=%s, lazy_graph_captures=%llu\n",
+           b_logit_diff, (b_res_out == b_disk_out) ? "EXACT" : "DIFF", (unsigned long long)disk_lazy);
+    if (b_logit_diff != 0.0f || b_res_out != b_disk_out || disk_lazy != 0ull) {
+        fprintf(stderr, "FAIL: Test 14B B=4 --ple-disk parity failed!\n");
+        return false;
+    }
+
+    remove(fpath);
+    remove(ple_fp8);
+    assert(system("rm -rf /tmp/test_qwen4_ple_disk_dir") == 0);
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -4000,6 +4170,7 @@ int main() {
     if (!test_paged_kv_nvfp4_parity()) return 1;
     if (!test_svec_activation_steering_parity()) return 1;
     if (!test_chained_dflash2_parity()) return 1;
+    if (!test_ple_disk_demand_paged_parity()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }
