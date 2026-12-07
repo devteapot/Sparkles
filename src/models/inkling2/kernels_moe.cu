@@ -205,11 +205,20 @@ struct MoeScratchState {
         cap_M = new_cap;
         return true;
     }
+    void release_all() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (d_router_done) { cudaFree(d_router_done); d_router_done = nullptr; }
+        release_prefill_locked();
+    }
 };
 
 static MoeScratchState g_moe_scratch;
 
 } /* anonymous namespace */
+
+void release_moe_scratch() {
+    g_moe_scratch.release_all();
+}
 
 /* ============================================================================
  * 2. MoE Router Kernels (M=1 Fused Single-Kernel, M>=128 BF16-TC, M=2..127 Vec)

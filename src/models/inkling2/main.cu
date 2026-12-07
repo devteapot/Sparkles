@@ -50,6 +50,8 @@ int main(int argc, char** argv) {
     Inkling2DenseMode dense_mode = INK2_DENSE_BF16;
     bool use_dspark = false;
     Inkling2DSparkQuant dspark_quant = INK2_DSPARK_FP8;
+    bool use_suffix = true;
+    bool force_suffix_loop = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -84,6 +86,8 @@ int main(int argc, char** argv) {
         else if (a == "--dspark-bf16") { use_dspark = true; dspark_quant = INK2_DSPARK_BF16; }
         else if (a == "--dspark-fp8") { use_dspark = true; dspark_quant = INK2_DSPARK_FP8; }
         else if (a == "--dspark-nvfp4") { use_dspark = true; dspark_quant = INK2_DSPARK_NVFP4; }
+        else if (a == "--suffix-spec") { use_suffix = true; force_suffix_loop = true; }
+        else if (a == "--no-suffix") { use_suffix = false; }
         else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
             return 2;
@@ -114,6 +118,7 @@ int main(int argc, char** argv) {
     opts.dense_mode = dense_mode;
     opts.use_dspark = use_dspark;
     opts.dspark_quant = dspark_quant;
+    opts.use_suffix = use_suffix;
 
     double load_s = 0.0;
     Inkling2Engine* eng = inkling2_engine_create(model_dir.c_str(), &opts, &load_s);
@@ -159,14 +164,18 @@ int main(int argc, char** argv) {
     uint64_t spec_cycles = 0ull, spec_drafted = 0ull, spec_accepted = 0ull, spec_emitted = 0ull;
     double total_draft_ms = 0.0, total_verify_ms = 0.0;
 
-    if (use_dspark) {
+    if (use_dspark || force_suffix_loop) {
+        if (use_suffix) {
+            inkling2_engine_suffix_reset_slot(eng, 0u);
+            inkling2_engine_suffix_observe_slot(eng, 0u, 0, prompt.data(), (uint32_t)prompt.size());
+        }
         while (generated.size() < max_tokens && next_tok != INK2_EOS_ID) {
             const uint32_t rem = max_tokens - (uint32_t)generated.size();
-            int32_t emit_buf[8] = {};
+            int32_t emit_buf[16] = {};
             uint32_t cnt = 0u;
             uint64_t sd = 0ull, sa = 0ull;
             double d_ms = 0.0, v_ms = 0.0;
-            if (!inkling2_engine_spec_step_slot0(eng, next_tok, rem, emit_buf, &cnt, &sd, &sa, &sp, &d_ms, &v_ms)) {
+            if (!inkling2_engine_spec_step_slot0(eng, next_tok, rem, emit_buf, &cnt, &sd, &sa, &sp, &d_ms, &v_ms, use_dspark)) {
                 inkling2_engine_free(eng);
                 return 1;
             }
@@ -215,13 +224,15 @@ int main(int argc, char** argv) {
     std::printf("prefill_ms: %.3f\n", prefill_ms);
     std::printf("decode_tokens: %u\n", decode_steps);
     std::printf("decode_ms: %.3f\n", decode_ms);
-    if (use_dspark) {
+    if (use_dspark || force_suffix_loop) {
         std::printf("spec_cycles: %llu\n", (unsigned long long)spec_cycles);
         std::printf("spec_drafted: %llu\n", (unsigned long long)spec_drafted);
         std::printf("spec_accepted: %llu\n", (unsigned long long)spec_accepted);
         std::printf("avg_accepted_per_cycle: %.3f\n", avg_acc_cycle);
         std::printf("draft_ms: %.3f\n", avg_draft_ms);
         std::printf("verify_ms: %.3f\n", avg_verify_ms);
+        std::printf("suffix_cycles: %llu\n", (unsigned long long)inkling2_engine_slot0_suffix_cycles(eng));
+        std::printf("chained16_cycles: %llu\n", (unsigned long long)inkling2_engine_slot0_chained16_cycles(eng));
     }
     std::printf("generated_token_ids:");
     for (int32_t id : generated) std::printf(" %d", id);
@@ -236,13 +247,15 @@ int main(int argc, char** argv) {
            << "  \"prefill_ms\": " << prefill_ms << ",\n"
            << "  \"decode_tokens\": " << decode_steps << ",\n"
            << "  \"decode_ms\": " << decode_ms << ",\n";
-        if (use_dspark) {
+        if (use_dspark || force_suffix_loop) {
             jf << "  \"spec_cycles\": " << spec_cycles << ",\n"
                << "  \"spec_drafted\": " << spec_drafted << ",\n"
                << "  \"spec_accepted\": " << spec_accepted << ",\n"
                << "  \"avg_accepted_per_cycle\": " << avg_acc_cycle << ",\n"
                << "  \"draft_ms\": " << avg_draft_ms << ",\n"
-               << "  \"verify_ms\": " << avg_verify_ms << ",\n";
+               << "  \"verify_ms\": " << avg_verify_ms << ",\n"
+               << "  \"suffix_cycles\": " << inkling2_engine_slot0_suffix_cycles(eng) << ",\n"
+               << "  \"chained16_cycles\": " << inkling2_engine_slot0_chained16_cycles(eng) << ",\n";
         }
         jf << "  \"generated_token_ids\": [";
         for (size_t i = 0u; i < generated.size(); ++i) {

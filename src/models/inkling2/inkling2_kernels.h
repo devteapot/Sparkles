@@ -340,6 +340,9 @@ void launch_moe_mxfp8(const __nv_bfloat16* d_x,        /* [M, H] */
                       uint32_t M,
                       cudaStream_t stream);
 
+/* Release process-global MoE scratch workspace on engine teardown (zero leak under memcheck --leak-check full) */
+void release_moe_scratch();
+
 /* 12. Logit softcap (in-place FP32) + parallel 64-CTA greedy argmax */
 void launch_logit_softcap(float* d_logits, uint32_t M, uint32_t V, cudaStream_t stream);
 

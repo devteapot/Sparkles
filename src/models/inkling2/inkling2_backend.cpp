@@ -32,11 +32,12 @@ public:
         caps_.uses_state_snapshots = true; /* sconv (3.83 MB) + 40-layer sliding KV ring */
         caps_.eos_token_ids        = {INK2_EOS_ID};
         const bool has_dspark      = inkling2_engine_has_dspark(eng_);
-        caps_.has_speculation      = has_dspark;
+        caps_.has_speculation      = true;
         caps_.has_block_spec       = has_dspark;
         caps_.has_batch_block_spec = has_dspark && (caps_.max_batch >= 2u);
         caps_.batch_block_spec_cap = has_dspark ? caps_.max_batch : 0u;
-        caps_.max_block_spec_emit  = 8u;
+        caps_.max_block_spec_emit  = 16u;
+        caps_.has_suffix_spec      = true;
     }
 
     ~Inkling2Backend() override {
@@ -68,11 +69,17 @@ public:
         }
         f.push_back(HealthField::make_u64("logical_layers", INK2_N_LOGICAL));
         f.push_back(HealthField::make_u64("loop_passes", INK2_LOOP_PASSES));
+        f.push_back(HealthField::make_bool("suffix_spec", true));
+        f.push_back(HealthField::make_u64("lazy_graph_captures", inkling2_engine_lazy_graph_captures(eng_)));
         return f;
     }
 
     bool warmup_serving_graphs(double* out_warmup_ms = nullptr) override {
         return inkling2_engine_warmup_serving_graphs(eng_, out_warmup_ms);
+    }
+
+    uint64_t lazy_graph_captures() const override {
+        return inkling2_engine_lazy_graph_captures(eng_);
     }
 
     void sync_stream() override { inkling2_engine_sync_stream(eng_); }
@@ -150,21 +157,11 @@ public:
                          uint64_t* out_drafted,
                          uint64_t* out_accepted,
                          const SamplingParams* sampling) override {
-        if (!allow_block_spec || !inkling2_engine_dspark_slot0_valid(eng_)) {
-            const uint32_t s0 = 0u;
-            int32_t next_tok = 0;
-            if (!inkling2_engine_decode_slots(eng_, 1u, &s0, &cur_tok, sampling, &next_tok)) {
-                return false;
-            }
-            emitted_out.assign(1u, next_tok);
-            if (out_drafted)  *out_drafted  = 0ull;
-            if (out_accepted) *out_accepted = 0ull;
-            return true;
-        }
-        int32_t buf[8] = {};
+        int32_t buf[16] = {};
         uint32_t cnt = 0u;
         if (!inkling2_engine_spec_step_slot0(
-                eng_, cur_tok, max_emit, buf, &cnt, out_drafted, out_accepted, sampling)) {
+                eng_, cur_tok, max_emit, buf, &cnt, out_drafted, out_accepted,
+                sampling, nullptr, nullptr, allow_block_spec)) {
             return false;
         }
         emitted_out.assign(buf, buf + cnt);
@@ -185,6 +182,18 @@ public:
             result.out_tokens_stride8, result.out_counts,
             &result.drafted, &result.accepted, &result.ran_block_verify,
             sampling_params);
+    }
+
+    void suffix_reset_slot(uint32_t sess) override {
+        inkling2_engine_suffix_reset_slot(eng_, sess);
+    }
+
+    void suffix_observe_slot(uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n) override {
+        inkling2_engine_suffix_observe_slot(eng_, sess, start_pos, tokens, n);
+    }
+
+    bool suffix_batch_has_match(uint32_t B, const uint32_t* slot_ids) const override {
+        return inkling2_engine_suffix_batch_has_match(eng_, B, slot_ids);
     }
 
 private:

@@ -85,6 +85,7 @@ struct Inkling2RuntimeOptions {
     Inkling2DenseMode   dense_mode     = INK2_DENSE_BF16;
     bool                use_dspark     = false;
     Inkling2DSparkQuant dspark_quant   = INK2_DSPARK_FP8;
+    bool                use_suffix     = true;
 };
 
 struct Inkling2Engine;
@@ -113,6 +114,14 @@ const char*         inkling2_dspark_quant_name(Inkling2DSparkQuant q);
 bool                inkling2_engine_dspark_slot0_valid(const Inkling2Engine* eng);
 bool                inkling2_engine_dspark_slot_valid(const Inkling2Engine* eng, uint32_t sess);
 bool                inkling2_engine_warmup_serving_graphs(Inkling2Engine* eng, double* out_warmup_ms);
+uint64_t            inkling2_engine_lazy_graph_captures(const Inkling2Engine* eng);
+void                inkling2_engine_suffix_reset_slot(Inkling2Engine* eng, uint32_t sess);
+void                inkling2_engine_suffix_observe_slot(Inkling2Engine* eng, uint32_t sess,
+                                                      int start_pos, const int32_t* tokens, uint32_t n);
+bool                inkling2_engine_suffix_batch_has_match(const Inkling2Engine* eng,
+                                                           uint32_t B, const uint32_t* slot_ids);
+uint64_t            inkling2_engine_slot0_suffix_cycles(const Inkling2Engine* eng);
+uint64_t            inkling2_engine_slot0_chained16_cycles(const Inkling2Engine* eng);
 
 /* Stream & session management */
 void     inkling2_engine_sync_stream(Inkling2Engine* eng);
@@ -163,18 +172,19 @@ bool inkling2_engine_decode_slots(Inkling2Engine* eng,
                                   const Inkling2SamplingParams* sampling_params,
                                   int32_t* next_tokens_out);
 
-/* Transactional Lossless M=8 DSpark speculative decode step on slot 0.
- * Emits 1..min(8, max_emit) tokens into out_tokens_8 and updates *out_count. */
+/* Transactional Lossless Slot-0 Speculative Decode (SuffixIndex K_ver=16/8, Chained-16 DSpark, M=8 DSpark).
+ * Emits 1..min(16, max_emit) tokens into out_tokens_16 and updates *out_count. */
 bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                                      int32_t cur_tok,
                                      uint32_t max_emit,
-                                     int32_t* out_tokens_8,
+                                     int32_t* out_tokens_16,
                                      uint32_t* out_count,
                                      uint64_t* out_drafted,
                                      uint64_t* out_accepted,
                                      const Inkling2SamplingParams* sampling,
                                      double* out_draft_ms = nullptr,
-                                     double* out_verify_ms = nullptr);
+                                     double* out_verify_ms = nullptr,
+                                     bool allow_block_spec = true);
 
 /* Transactional Lossless Multi-Slot Batched DSpark (BLOCK_SPEC, B = 1..max_batch).
  * Splits B > 16 into <= 16-slot verify waves internally so c32 stays 100% on Batched DSpark. */
