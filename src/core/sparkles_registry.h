@@ -29,6 +29,7 @@ struct CommonLoadOptions {
     bool        paged_kv       = true;
     uint32_t    kv_pool_pages  = 0u;
     bool        use_cuda_graph = true;
+    std::vector<std::string> steering_vec_paths; /* Up to 8 preloaded .svec files */
 };
 
 class BackendFactory {

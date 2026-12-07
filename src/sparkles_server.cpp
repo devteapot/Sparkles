@@ -167,6 +167,7 @@ struct ServerContext {
     bool                 use_jinja  = false;
     std::string          model_name;
     int64_t              created_ts = 0;
+    SteeringParams       default_steering{};
 };
 
 static void append_json_escaped(std::string& out, std::string_view s) {
@@ -1136,6 +1137,104 @@ static bool parse_max_tokens_field(const JsonValue& root, const char* key, bool&
     return true;
 }
 
+static bool parse_steering_params(const JsonValue& root, const ServerContext& ctx,
+                                  SteeringParams& out, std::string& err) {
+    out = ctx.default_steering;
+    const JsonValue* sv = root.get("steering");
+    if (!sv) {
+        if (const JsonValue* eb = root.get("extra_body")) {
+            if (eb->is_object()) {
+                sv = eb->get("steering");
+            }
+        }
+    }
+    if (!sv || sv->is_null()) return true;
+    if (!sv->is_object()) {
+        err = "Field 'steering' must be a JSON object";
+        return false;
+    }
+
+    bool vector_explicit_null = false;
+    if (const JsonValue* vv = sv->get("vector")) {
+        if (vv->is_null()) {
+            out.vector_id  = -1;
+            out.proj_scale = 0.0f;
+            out.add_scale  = 0.0f;
+            vector_explicit_null = true;
+        } else if (vv->is_string()) {
+            const int32_t vid = ctx.backend->find_steering_vector(vv->sval);
+            if (vid < 0) {
+                err = "Unknown steering vector '" + vv->sval + "'";
+                return false;
+            }
+            out.vector_id = vid;
+        } else {
+            err = "'steering.vector' must be a string or null";
+            return false;
+        }
+    } else if (out.vector_id < 0 && !ctx.backend->steering_vectors().empty()) {
+        out.vector_id = 0;
+    }
+
+    if (const JsonValue* pv = sv->get("proj_scale")) {
+        if (!pv->is_null()) {
+            double v = 0.0;
+            if (!pv->try_double(v) || !std::isfinite(v) || v < -8.0 || v > 8.0) {
+                err = "'steering.proj_scale' must be a finite number in [-8, 8]";
+                return false;
+            }
+            out.proj_scale = (float)v;
+        }
+    }
+
+    if (const JsonValue* av = sv->get("add_scale")) {
+        if (!av->is_null()) {
+            double v = 0.0;
+            if (!av->try_double(v) || !std::isfinite(v) || v < -64.0 || v > 64.0) {
+                err = "'steering.add_scale' must be a finite number in [-64, 64]";
+                return false;
+            }
+            out.add_scale = (float)v;
+        }
+    }
+
+    if (const JsonValue* tv = sv->get("tool_safe")) {
+        if (!tv->is_null()) {
+            if (!tv->is_bool()) {
+                err = "'steering.tool_safe' must be a boolean";
+                return false;
+            }
+            out.tool_safe = tv->bval;
+        }
+    }
+
+    if (const JsonValue* thv = sv->get("think_safe")) {
+        if (!thv->is_null()) {
+            if (!thv->is_bool()) {
+                err = "'steering.think_safe' must be a boolean";
+                return false;
+            }
+            out.think_safe = thv->bval;
+        }
+    }
+
+    if (const JsonValue* dv = sv->get("decode_only")) {
+        if (!dv->is_null()) {
+            if (!dv->is_bool()) {
+                err = "'steering.decode_only' must be a boolean";
+                return false;
+            }
+            out.decode_only = dv->bval;
+        }
+    }
+
+    if (!vector_explicit_null && out.vector_id < 0 && (out.proj_scale != 0.0f || out.add_scale != 0.0f)) {
+        err = "No steering vectors are loaded on this server";
+        return false;
+    }
+    return true;
+}
+
 static std::string build_usage_json(uint32_t prompt_toks, uint32_t comp_toks, uint32_t cached_toks) {
     std::ostringstream oss;
     oss << "{\"prompt_tokens\":" << prompt_toks
@@ -1185,7 +1284,14 @@ static void handle_health(int fd, const ServerContext& ctx) {
         }
         oss << ",";
     }
-    oss << "\"chat_template_mode\":"
+    oss << "\"steering_vectors\":[";
+    const auto& svecs = ctx.backend->steering_vectors();
+    for (size_t i = 0u; i < svecs.size(); ++i) {
+        if (i > 0u) oss << ",";
+        oss << json_escape(svecs[i].name);
+    }
+    oss << "],"
+        << "\"chat_template_mode\":"
         << json_escape(ctx.use_jinja ? "jinja" : ctx.tokenizer->native_chat_mode_name()) << ","
         << "\"gpu_allocated_gb\":" << ctx.backend->gpu_allocated_gb()
         << "}";
@@ -1964,6 +2070,12 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         return;
     }
 
+    SteeringParams steer_p{};
+    if (!parse_steering_params(body, ctx, steer_p, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
     const bool stream = body.bool_or("stream", false);
     const std::string req_model = body.str_or("model", ctx.model_name);
 
@@ -1984,6 +2096,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     }
     spec.max_tokens        = max_tokens;
     spec.sampling          = sp;
+    spec.steering          = steer_p;
+    spec.start_in_think    = rendered.thinking_prefilled_open;
     spec.ignore_eos        = body.bool_or("ignore_eos", false);
 
     const SparklesTokenizer* tok = ctx.tokenizer;
@@ -2264,6 +2378,11 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
 
     std::vector<std::string> stop_seqs;
     if (!parse_stop_sequences(body, stop_seqs, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    if (!parse_steering_params(body, ctx, spec.steering, perr)) {
         send_error(fd, 400, "Bad Request", perr);
         return;
     }
@@ -2554,15 +2673,20 @@ static void print_usage(const char* prog) {
         "  --model-name <name>          Served model ID for /v1/models (default: backend default)\n"
         "  --tokenizer-dir <dir>        Tokenizer directory (default: backend default)\n"
         "  --chat-template <arg>        Jinja .jinja file path, 'auto', 'native', or backend alias (default: auto)\n"
-        "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 16)\n"
-        "  --max-ctx <N>                Max context length per request (default: 16384)\n"
+        "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 32)\n"
+        "  --max-ctx <N>                Max context length per request (default: 1048576)\n"
         "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256)\n"
-        "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: 4096)\n"
-        "  --kv-pages <N>               Physical KV pool pages (0 = auto)\n"
+        "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: min(max_ctx, 4096))\n"
+        "  --kv-pages <N>               Physical KV pool pages (0 = smart memory-aware auto)\n"
         "  --prefix-cache-slots <N>     Bounded GPU prefix checkpoints (default: 16, 0 = disable)\n"
         "  --max-queue <N>              Max waiting inference requests (default: 256)\n"
         "  --no-paged-kv                Disable paged KV pool (use static contiguous KV)\n"
-        "  --no-graph                   Disable CUDA Graph capture\n",
+        "  --no-graph                   Disable CUDA Graph capture\n"
+        "  --steering-vec <path>        Preload .svec activation steering vector (repeatable, up to 8)\n"
+        "  --steering-proj <float>      Server default directional projection scale (default: 0.0)\n"
+        "  --steering-add <float>       Server default additive steering scale (default: 0.0)\n"
+        "  --steering-tool-safe / --no-steering-tool-safe    Auto-pause inside <tool_call> (default: ON)\n"
+        "  --steering-decode-only / --no-steering-decode-only Steer decode/verify only (default: ON)\n",
         prog, reg.available_arches_csv().c_str(), reg.available_arches_csv().c_str());
     for (const auto& f : reg.all()) {
         f->print_options_help(stderr);
@@ -2581,8 +2705,8 @@ int main(int argc, char** argv) {
     std::string model_name;
 
     CommonLoadOptions common{};
-    common.max_batch      = 16u;
-    common.max_ctx        = 16384u;
+    common.max_batch      = 32u;
+    common.max_ctx        = 1048576u;
     common.prefill_chunk  = 4096u;
     common.paged_kv       = true;
     common.kv_pool_pages  = 0u;
@@ -2594,6 +2718,15 @@ int main(int argc, char** argv) {
     scfg.periodic_checkpoint_stride = 4096u;
     scfg.max_prefix_checkpoints     = 16u;
     scfg.max_waiting_requests       = 256u;
+    bool prefill_chunk_explicit     = false;
+
+    SteeringParams default_steering{};
+    default_steering.vector_id   = -1;
+    default_steering.proj_scale  = 0.0f;
+    default_steering.add_scale   = 0.0f;
+    default_steering.tool_safe   = true;
+    default_steering.think_safe  = false;
+    default_steering.decode_only = true;
 
     std::vector<std::string> backend_args;
     for (int i = 1; i < argc; ++i) {
@@ -2627,6 +2760,7 @@ int main(int argc, char** argv) {
             scfg.mixed_prefill_quantum = std::max(16u, (uint32_t)strtoul(need(a), nullptr, 10));
         } else if (strcmp(a, "--prefill-chunk") == 0) {
             common.prefill_chunk = std::max(64u, (uint32_t)strtoul(need(a), nullptr, 10));
+            prefill_chunk_explicit = true;
             scfg.solo_prefill_quantum = common.prefill_chunk;
             scfg.periodic_checkpoint_stride = std::max(4096u, common.prefill_chunk);
         } else if (strcmp(a, "--kv-pages") == 0) {
@@ -2639,12 +2773,36 @@ int main(int argc, char** argv) {
             common.paged_kv = false;
         } else if (strcmp(a, "--no-graph") == 0) {
             common.use_cuda_graph = false;
+        } else if (strcmp(a, "--steering-vec") == 0) {
+            if (common.steering_vec_paths.size() >= 8u) {
+                fprintf(stderr, "Error: at most 8 --steering-vec files may be preloaded\n");
+                return 1;
+            }
+            common.steering_vec_paths.emplace_back(need(a));
+        } else if (strcmp(a, "--steering-proj") == 0) {
+            default_steering.proj_scale = strtof(need(a), nullptr);
+        } else if (strcmp(a, "--steering-add") == 0) {
+            default_steering.add_scale = strtof(need(a), nullptr);
+        } else if (strcmp(a, "--steering-tool-safe") == 0) {
+            default_steering.tool_safe = true;
+        } else if (strcmp(a, "--no-steering-tool-safe") == 0) {
+            default_steering.tool_safe = false;
+        } else if (strcmp(a, "--steering-decode-only") == 0) {
+            default_steering.decode_only = true;
+        } else if (strcmp(a, "--no-steering-decode-only") == 0) {
+            default_steering.decode_only = false;
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_usage(argv[0]);
             return 0;
         } else {
             backend_args.emplace_back(a);
         }
+    }
+
+    if (!prefill_chunk_explicit) {
+        common.prefill_chunk = std::min<uint32_t>(std::max<uint32_t>(64u, common.max_ctx), 4096u);
+        scfg.solo_prefill_quantum = common.prefill_chunk;
+        scfg.periodic_checkpoint_stride = (common.max_ctx > 262144u) ? 8192u : 4096u;
     }
 
     std::string reg_err;
@@ -2747,6 +2905,16 @@ int main(int argc, char** argv) {
             load_s, backend->caps().model_arch.c_str(), warmup_ms,
             backend->gpu_allocated_gb(), backend->caps().kv_pool_pages);
 
+    scfg.think_open_id      = tokenizer->think_open_id();
+    scfg.think_close_id     = tokenizer->think_close_id();
+    scfg.tool_call_open_id  = tokenizer->tool_call_open_id();
+    scfg.tool_call_close_id = tokenizer->tool_call_close_id();
+
+    if (!backend->steering_vectors().empty() &&
+        (default_steering.proj_scale != 0.0f || default_steering.add_scale != 0.0f)) {
+        default_steering.vector_id = 0;
+    }
+
     auto scheduler = std::make_unique<SparklesScheduler>(backend.get(), scfg);
     scheduler->start();
 
@@ -2754,15 +2922,16 @@ int main(int argc, char** argv) {
     AsyncSseWorker  sse_worker;
 
     ServerContext ctx{};
-    ctx.backend    = backend.get();
-    ctx.scheduler  = scheduler.get();
-    ctx.tokenizer  = tokenizer.get();
-    ctx.tool_cache = &tool_cache;
-    ctx.sse_worker = &sse_worker;
-    ctx.jinja_tpl  = use_jinja ? &jinja_tpl : nullptr;
-    ctx.use_jinja  = use_jinja;
-    ctx.model_name = model_name;
-    ctx.created_ts = unix_timestamp();
+    ctx.backend          = backend.get();
+    ctx.scheduler        = scheduler.get();
+    ctx.tokenizer        = tokenizer.get();
+    ctx.tool_cache       = &tool_cache;
+    ctx.sse_worker       = &sse_worker;
+    ctx.jinja_tpl        = use_jinja ? &jinja_tpl : nullptr;
+    ctx.use_jinja        = use_jinja;
+    ctx.model_name       = model_name;
+    ctx.created_ts       = unix_timestamp();
+    ctx.default_steering = default_steering;
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {

@@ -17,6 +17,7 @@
 #include "qwen4_config.h"
 #include "qwen4_kernels.h"
 #include "qwen4_tokenizer.h"
+#include "steering_svec.h"
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -3146,7 +3147,7 @@ static bool test_paged_kv_nvfp4_parity() {
         const float diff_11b_seq = max_abs_diff(unpaged_b_lg, paged_b_lg);
         const bool  tok_11b_seq = (unpaged_b_toks == paged_b_toks);
 
-        /* Now reset & run ragged paged prefill + dynamic slot decode */
+        /* Now reset & run ragged paged prefill + dynamic slot decode vs unpaged ragged reference */
         for (uint32_t s = 0; s < B; ++s) qwen4_engine_reset_session(eng, s);
         Qwen4RaggedChunkItem items[4];
         for (uint32_t s = 0; s < B; ++s) {
@@ -3167,7 +3168,24 @@ static bool test_paged_kv_nvfp4_parity() {
             for (uint32_t s = 0; s < B; ++s) rag_toks[s].push_back(rag_nxt[s]);
             rag_cur = rag_nxt;
         }
-        const bool tok_11b_rag = (unpaged_b_toks == rag_toks);
+        Qwen4RuntimeOptions o_ur = o;
+        o_ur.paged_kv = false;
+        o_ur.kv_pool_pages = 0;
+        std::vector<void*> ur_ptrs;
+        Qwen4Engine* eng_ur = upload_ref_model(rm, o_ur, ur_ptrs);
+        assert(eng_ur != nullptr);
+        std::vector<int32_t> ur_cur(B), ur_nxt(B);
+        assert(qwen4_engine_prefill_ragged_chunks(eng_ur, B, items, ur_cur.data()));
+        std::vector<std::vector<int32_t>> ur_toks(B);
+        for (uint32_t s = 0; s < B; ++s) ur_toks[s].push_back(ur_cur[s]);
+        for (uint32_t st = 1; st < 6u; ++st) {
+            assert(qwen4_engine_decode_slots(eng_ur, B, slot_ids, ur_cur.data(), greedy_sp, ur_nxt.data()));
+            for (uint32_t s = 0; s < B; ++s) ur_toks[s].push_back(ur_nxt[s]);
+            ur_cur = ur_nxt;
+        }
+        qwen4_engine_free(eng_ur);
+        for (void* p : ur_ptrs) cudaFree(p);
+        const bool tok_11b_rag = (ur_toks == rag_toks);
         printf("  11B Paged NVFP4 B=%u batch_decode: cos=%.6f max_diff=%.2e exact=%s; ragged+decode_slots exact=%s\n",
                B, cos_11b_seq, diff_11b_seq, tok_11b_seq ? "YES" : "NO", tok_11b_rag ? "YES" : "NO");
         qwen4_engine_free(eng);
@@ -3259,6 +3277,714 @@ static bool test_paged_kv_nvfp4_parity() {
     return true;
 }
 
+/* ============================================================================
+ * Test 12: Sparkles-Native Runtime Activation Steering (.svec) Parity
+ *   12A: Direct GPU vs CPU FP32 reference check of Rank-1 and Rank-4 BF16
+ *        directional projection + additive steering on E=2048 (128-bit uint4)
+ *        for steer_apply_hc_kernel (FP32 & BF16), hc_norm_steer_kernel, and
+ *        hc_combine_and_norm_steer_kernel (< 1e-3 max abs error).
+ *   12B: Full Qwen4Engine checks:
+ *        - scale=0 bit-exact identity (0.0f max diff) vs unsteered baseline
+ *        - active_layer_mask=0 bit-exact identity (0.0f max diff) vs baseline
+ *        - Rank-1 & Rank-4 FFN+Attn steering produces deterministic logits shift
+ *        - CUDA Graph / SWITCH (dynamic set_slot_steering, 0 lazy captures)
+ *          vs Eager: 0 token diffs & exact logits parity!
+ * ============================================================================ */
+static std::vector<uint16_t> make_orthonormal_bf16_dirs(uint32_t n_layers, uint32_t rank, uint32_t E, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<double> dist(0.0, 1.0);
+    std::vector<uint16_t> out((size_t)n_layers * rank * E);
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        std::vector<std::vector<double>> Q(rank, std::vector<double>(E, 0.0));
+        for (uint32_t r = 0u; r < rank; ++r) {
+            std::vector<double> v(E);
+            for (uint32_t e = 0u; e < E; ++e) v[e] = dist(rng);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (uint32_t j = 0u; j < r; ++j) {
+                    double dot = 0.0;
+                    for (uint32_t e = 0u; e < E; ++e) dot += Q[j][e] * v[e];
+                    for (uint32_t e = 0u; e < E; ++e) v[e] -= dot * Q[j][e];
+                }
+            }
+            double nrm = 0.0;
+            for (uint32_t e = 0u; e < E; ++e) nrm += v[e] * v[e];
+            nrm = sqrt(nrm);
+            for (uint32_t e = 0u; e < E; ++e) {
+                Q[r][e] = v[e] / nrm;
+                out[((size_t)l * rank + r) * E + e] = sparkles::svec_f32_to_bf16_rn((float)Q[r][e]);
+            }
+        }
+    }
+    return out;
+}
+
+static bool test_svec_activation_steering_parity() {
+    printf("[Test 12] Sparkles-Native .svec Activation Steering Parity (Rank 1..4, Bit-Exact Identity, Graph vs Eager)...\n");
+
+    /* 12A: Direct GPU vs CPU FP32 reference check on E=2048 (128-bit uint4 path) for Rank 1 & Rank 4 */
+    {
+        const uint32_t E  = 2048u;
+        const uint32_t hc = 4u;
+        const uint32_t T  = 3u;
+        std::mt19937 rng(20261206u);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+
+        for (uint32_t rank : {1u, 4u}) {
+            const uint32_t n_act = 2u;
+            const uint64_t mask  = (1ull << 3u) | (1ull << 7u);
+            std::vector<uint16_t> dirs_bf16 = make_orthonormal_bf16_dirs(n_act, rank, E, 900u + rank);
+
+            std::vector<float> h_R((size_t)T * hc * E);
+            std::vector<float> h_blk((size_t)T * E);
+            std::vector<float> h_inj((size_t)T * hc);
+            std::vector<float> h_gamma((size_t)hc * E);
+            for (float& x : h_R)     x = dist(rng);
+            for (float& x : h_blk)   x = dist(rng);
+            for (float& x : h_inj)   x = dist(rng);
+            for (float& x : h_gamma) x = 1.0f + 0.1f * dist(rng);
+
+            /* Slot 0: unsteered; Slot 1: proj=0.85, add=0.30; Slot 2: proj=1.0, add=-0.25 */
+            qwen4::SlotSteerCfg h_cfg[3] = {
+                {-1, 0.0f,  0.0f,  0u},
+                { 0, 0.85f, 0.30f, 1u},
+                { 0, 1.00f, -0.25f, 1u}
+            };
+            uint32_t h_slots[3] = {0u, 1u, 2u};
+
+            __nv_bfloat16* d_dirs = nullptr;
+            qwen4::DeviceSteerBank* d_bank = nullptr;
+            qwen4::SlotSteerCfg* d_cfg = nullptr;
+            uint32_t* d_slots = nullptr;
+            float *d_R = nullptr, *d_xn = nullptr, *d_blk = nullptr, *d_inj = nullptr, *d_gamma = nullptr;
+            assert(cudaMalloc(&d_dirs,  dirs_bf16.size() * sizeof(uint16_t)) == cudaSuccess);
+            assert(cudaMalloc(&d_bank,  sizeof(qwen4::DeviceSteerBank)) == cudaSuccess);
+            assert(cudaMalloc(&d_cfg,   sizeof(h_cfg)) == cudaSuccess);
+            assert(cudaMalloc(&d_slots, sizeof(h_slots)) == cudaSuccess);
+            assert(cudaMalloc(&d_R,     h_R.size() * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_xn,    h_R.size() * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_blk,   h_blk.size() * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_inj,   h_inj.size() * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_gamma, h_gamma.size() * sizeof(float)) == cudaSuccess);
+
+            assert(cudaMemcpy(d_dirs,  dirs_bf16.data(), dirs_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(d_cfg,   h_cfg, sizeof(h_cfg), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(d_slots, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(d_blk,   h_blk.data(), h_blk.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(d_inj,   h_inj.data(), h_inj.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            assert(cudaMemcpy(d_gamma, h_gamma.data(), h_gamma.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            qwen4::DeviceSteerBank hb{};
+            hb.num_vecs        = 1u;
+            hb.union_ffn_mask  = mask;
+            hb.union_attn_mask = mask;
+            hb.vecs[0].ffn_data        = d_dirs;
+            hb.vecs[0].attn_data       = d_dirs;
+            hb.vecs[0].ffn_layer_mask  = mask;
+            hb.vecs[0].attn_layer_mask = mask;
+            hb.vecs[0].rank            = rank;
+            hb.vecs[0].hidden_size     = E;
+            assert(cudaMemcpy(d_bank, &hb, sizeof(hb), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            /* Helper CPU FP64 steering reference on layer index 1 (layer 7 -> compact idx 1) */
+            auto cpu_steer_vec = [&](std::vector<float>& y, float ps, float as) {
+                const size_t l_off = (size_t)1u * rank * E;
+                std::vector<double> dots(rank, 0.0);
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    double dot = 0.0;
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        dot += (double)sparkles::svec_bf16_to_f32(dirs_bf16[l_off + (size_t)r * E + e]) * (double)y[e];
+                    }
+                    dots[r] = dot;
+                }
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    const double coeff = (double)as - (double)ps * dots[r];
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        y[e] = (float)((double)y[e] + coeff * (double)sparkles::svec_bf16_to_f32(dirs_bf16[l_off + (size_t)r * E + e]));
+                    }
+                }
+            };
+
+            /* (i) steer_apply_hc_kernel<false> (FP32) + hc_norm_steer_kernel */
+            qwen4::SteerLaunchCtx sc{d_bank, d_cfg, d_slots, 0u, 0u, 7u, 0u};
+            assert(cudaMemcpy(d_R, h_R.data(), h_R.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            qwen4::launch_steer_apply_hc(false, d_R, E, hc, T, sc, 0);
+            assert(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<float> got_R(h_R.size());
+            assert(cudaMemcpy(got_R.data(), d_R, got_R.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+            float max_err_apply = 0.0f;
+            float slot0_err = 0.0f;
+            for (uint32_t t = 0u; t < T; ++t) {
+                for (uint32_t s = 0u; s < hc; ++s) {
+                    const size_t off = ((size_t)t * hc + s) * E;
+                    std::vector<float> ref(h_R.begin() + (ptrdiff_t)off, h_R.begin() + (ptrdiff_t)(off + E));
+                    if (h_cfg[t].flags & 1u) cpu_steer_vec(ref, h_cfg[t].proj_scale, h_cfg[t].add_scale);
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        const float diff = fabsf(got_R[off + e] - ref[e]);
+                        max_err_apply = std::max(max_err_apply, diff);
+                        if (t == 0u) slot0_err = std::max(slot0_err, diff);
+                    }
+                }
+            }
+
+            /* (ii) Fused hc_norm_steer_kernel vs CPU reference */
+            assert(cudaMemcpy(d_R, h_R.data(), h_R.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            qwen4::launch_hc_norm(d_xn, d_R, d_gamma, E, hc, T, 1e-6f, 0, &sc, d_R);
+            assert(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<float> got_xn(h_R.size());
+            assert(cudaMemcpy(got_xn.data(), d_xn, got_xn.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            float max_err_hcnorm = 0.0f;
+            for (uint32_t t = 0u; t < T; ++t) {
+                for (uint32_t s = 0u; s < hc; ++s) {
+                    const size_t off = ((size_t)t * hc + s) * E;
+                    std::vector<float> ref(h_R.begin() + (ptrdiff_t)off, h_R.begin() + (ptrdiff_t)(off + E));
+                    if (h_cfg[t].flags & 1u) cpu_steer_vec(ref, h_cfg[t].proj_scale, h_cfg[t].add_scale);
+                    double ss = 0.0;
+                    for (uint32_t e = 0u; e < E; ++e) ss += (double)ref[e] * (double)ref[e];
+                    const double inv = 1.0 / sqrt(ss / (double)E + 1e-6);
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        const float r = (float)((double)ref[e] * inv * (double)h_gamma[(size_t)s * E + e]);
+                        max_err_hcnorm = std::max(max_err_hcnorm, fabsf(got_xn[off + e] - r));
+                    }
+                }
+            }
+
+            /* (iii) Fused hc_combine_and_norm_steer_kernel (Attn hook) vs CPU reference */
+            qwen4::SteerLaunchCtx sc_attn{d_bank, d_cfg, d_slots, 0u, 0u, 7u, 1u};
+            assert(cudaMemcpy(d_R, h_R.data(), h_R.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            qwen4::launch_hc_combine_and_norm(d_R, d_xn, d_blk, d_inj, d_gamma, E, hc, T, 1e-6f, 0, &sc_attn);
+            assert(cudaDeviceSynchronize() == cudaSuccess);
+            assert(cudaMemcpy(got_xn.data(), d_xn, got_xn.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            float max_err_comb = 0.0f;
+            for (uint32_t t = 0u; t < T; ++t) {
+                std::vector<float> y_attn(h_blk.begin() + (ptrdiff_t)((size_t)t * E),
+                                          h_blk.begin() + (ptrdiff_t)(((size_t)t + 1u) * E));
+                if (h_cfg[t].flags & 1u) cpu_steer_vec(y_attn, h_cfg[t].proj_scale, h_cfg[t].add_scale);
+                for (uint32_t s = 0u; s < hc; ++s) {
+                    const size_t off = ((size_t)t * hc + s) * E;
+                    const double w_inj = 2.0 / (1.0 + exp(-(double)h_inj[(size_t)t * hc + s] / (double)hc));
+                    std::vector<float> nv(E);
+                    double ss = 0.0;
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        nv[e] = (float)((double)h_R[off + e] + w_inj * (double)y_attn[e]);
+                        ss += (double)nv[e] * (double)nv[e];
+                    }
+                    const double inv = 1.0 / sqrt(ss / (double)E + 1e-6);
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        const float r = (float)((double)nv[e] * inv * (double)h_gamma[(size_t)s * E + e]);
+                        max_err_comb = std::max(max_err_comb, fabsf(got_xn[off + e] - r));
+                    }
+                }
+            }
+
+            printf("  12A Rank-%u E=2048 GPU vs CPU FP64 ref: apply=%.2e, hc_norm=%.2e, hc_combine=%.2e, slot0_bit_exact=%.2e\n",
+                   rank, max_err_apply, max_err_hcnorm, max_err_comb, slot0_err);
+
+            cudaFree(d_dirs); cudaFree(d_bank); cudaFree(d_cfg); cudaFree(d_slots);
+            cudaFree(d_R); cudaFree(d_xn); cudaFree(d_blk); cudaFree(d_inj); cudaFree(d_gamma);
+
+            if (slot0_err != 0.0f || max_err_apply >= 1e-3f || max_err_hcnorm >= 1e-3f || max_err_comb >= 1e-3f) {
+                fprintf(stderr, "FAIL: 12A Rank-%u kernel parity check failed!\n", rank);
+                return false;
+            }
+        }
+    }
+
+    /* 12B: Full Qwen4Engine multi-layer checks (scale=0 bit-exact, mask=0 bit-exact, Graph vs Eager 0 diffs) */
+    {
+        Qwen4Config c = make_tiny_config();
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, false, 121212u);
+
+        const std::vector<int32_t> prompt = {5, 19, 42, 77, 13, 88, 2, 101, 33, 64, 17, 90};
+        const uint32_t N_DEC = 8u;
+
+        /* Create 3 synthetic .svec files in /tmp: zero-mask, Rank-1 FFN+Attn, Rank-4 FFN */
+        const std::string p_mask0 = "/tmp/test_parity_mask0_" + std::to_string((int)getpid()) + ".svec";
+        const std::string p_r1    = "/tmp/test_parity_r1_"    + std::to_string((int)getpid()) + ".svec";
+        const std::string p_r4    = "/tmp/test_parity_r4_"    + std::to_string((int)getpid()) + ".svec";
+        std::string serr;
+        assert(sparkles::save_svec_file(p_mask0, c.num_layers, c.hidden_size, 1u, 0ull, 0ull, "mask0", true, {}, {}, &serr));
+        const uint64_t ffn_m  = (1ull << 1u) | (1ull << 2u);
+        const uint64_t attn_m = (1ull << 2u) | (1ull << 3u);
+        auto d1_ffn  = make_orthonormal_bf16_dirs(2u, 1u, c.hidden_size, 101u);
+        auto d1_attn = make_orthonormal_bf16_dirs(2u, 1u, c.hidden_size, 102u);
+        auto d4_ffn  = make_orthonormal_bf16_dirs(2u, 4u, c.hidden_size, 104u);
+        assert(sparkles::save_svec_file(p_r1, c.num_layers, c.hidden_size, 1u, ffn_m, attn_m, "r1_both", true, d1_ffn, d1_attn, &serr));
+        assert(sparkles::save_svec_file(p_r4, c.num_layers, c.hidden_size, 4u, ffn_m, 0ull, "r4_ffn", true, d4_ffn, {}, &serr));
+
+        auto run_seq = [&](const Qwen4RuntimeOptions& o, int32_t vid, float ps, float as, bool prefill_on,
+                           std::vector<int32_t>& out_toks, std::vector<float>& out_lg, uint64_t* out_lazy = nullptr) {
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(rm, o, ptrs);
+            assert(eng != nullptr);
+            if (o.use_cuda_graph) {
+                assert(qwen4_engine_warmup_serving_graphs(eng, nullptr));
+            }
+            if (vid >= 0) {
+                qwen4_engine_set_slot_steering(eng, 0u, vid, ps, as, true, prefill_on);
+            }
+            out_toks.clear();
+            out_lg.assign(c.vocab_size, 0.0f);
+            int32_t cur = 0, nxt = 0;
+            assert(qwen4_engine_prefill_session(eng, 0u, prompt.data(), (uint32_t)prompt.size(), &cur, nullptr));
+            out_toks.push_back(cur);
+            for (uint32_t st = 0u; st < N_DEC; ++st) {
+                assert(qwen4_engine_decode_step(eng, cur, &nxt, (st + 1u == N_DEC) ? out_lg.data() : nullptr));
+                out_toks.push_back(nxt);
+                cur = nxt;
+            }
+            if (out_lazy) *out_lazy = qwen4_engine_lazy_graph_captures(eng);
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        };
+
+        Qwen4RuntimeOptions base_o{};
+        base_o.max_ctx = 64u; base_o.max_batch = 1u; base_o.prefill_chunk = 32u;
+        base_o.use_cuda_graph = false; base_o.greedy = true;
+
+        std::vector<int32_t> tok_base, tok_s0, tok_m0, tok_r1_e, tok_r1_g, tok_r4_e, tok_r4_g;
+        std::vector<float>   lg_base,  lg_s0,  lg_m0,  lg_r1_e,  lg_r1_g,  lg_r4_e,  lg_r4_g;
+        run_seq(base_o, -1, 0.0f, 0.0f, false, tok_base, lg_base);
+
+        /* scale=0 with vector loaded -> bit-exact identity */
+        Qwen4RuntimeOptions s0_o = base_o;
+        s0_o.steering_vec_paths = {p_r1, p_r4};
+        run_seq(s0_o, 0, 0.0f, 0.0f, false, tok_s0, lg_s0);
+        const float diff_s0 = max_abs_diff(lg_base, lg_s0);
+
+        /* active_layer_mask=0 with large scales -> bit-exact identity */
+        Qwen4RuntimeOptions m0_o = base_o;
+        m0_o.steering_vec_paths = {p_mask0};
+        run_seq(m0_o, 0, 0.9f, 0.5f, true, tok_m0, lg_m0);
+        const float diff_m0 = max_abs_diff(lg_base, lg_m0);
+
+        /* Rank-1 FFN+Attn & Rank-4 FFN: Eager vs CUDA Graph (SWITCH) exact parity */
+        Qwen4RuntimeOptions graph_o = s0_o;
+        graph_o.use_cuda_graph = true;
+        uint64_t lazy_r1 = 99ull, lazy_r4 = 99ull;
+        run_seq(s0_o,    0, 0.85f, 0.35f, false, tok_r1_e, lg_r1_e);
+        run_seq(graph_o, 0, 0.85f, 0.35f, false, tok_r1_g, lg_r1_g, &lazy_r1);
+        run_seq(s0_o,    1, 0.75f, 0.40f, true,  tok_r4_e, lg_r4_e);
+        run_seq(graph_o, 1, 0.75f, 0.40f, true,  tok_r4_g, lg_r4_g, &lazy_r4);
+
+        const float delta_r1 = max_abs_diff(lg_base, lg_r1_e);
+        const float delta_r4 = max_abs_diff(lg_base, lg_r4_e);
+        const float ge_r1    = max_abs_diff(lg_r1_e, lg_r1_g);
+        const float ge_r4    = max_abs_diff(lg_r4_e, lg_r4_g);
+
+        unlink(p_mask0.c_str());
+        unlink(p_r1.c_str());
+        unlink(p_r4.c_str());
+
+        printf("  12B Engine parity: scale0_diff=%.2e mask0_diff=%.2e r1_delta=%.3e r4_delta=%.3e graph_vs_eager=(%.2e,%.2e) lazy=(%llu,%llu)\n",
+               diff_s0, diff_m0, delta_r1, delta_r4, ge_r1, ge_r4,
+               (unsigned long long)lazy_r1, (unsigned long long)lazy_r4);
+
+        if (diff_s0 != 0.0f || tok_s0 != tok_base ||
+            diff_m0 != 0.0f || tok_m0 != tok_base ||
+            !(delta_r1 > 1e-3f) || !(delta_r4 > 1e-3f) ||
+            tok_r1_e != tok_r1_g || tok_r4_e != tok_r4_g ||
+            ge_r1 > 1e-4f || ge_r4 > 1e-4f) {
+            fprintf(stderr, "FAIL: 12B Qwen4Engine steering parity failed!\n");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/* ============================================================================
+ * Test 13: Chained 2-Step Adaptive DFlash2 Drafting (kd=10..15, T<=16) Parity
+ *   Verifies:
+ *     - c1 16-branch Tree SWITCH Graph + CUDA 13.5 Conditional IF Step-2
+ *       is 100% bit-exact vs plain T=1 decode, unchained DFlash2, and Eager.
+ *     - Step-2 extends draft horizon past kd=7 (T > 8, drafted/cycle > 7)
+ *       without polluting persistent DFlash2 kv_ring across rejections.
+ *     - Paged-KV serving c1 (qwen4_engine_spec_step_slot0) has 0 lazy graph
+ *       captures, 100% greedy parity, and exact Graph vs Eager stochastic
+ *       rejection sampling parity.
+ *     - Batched B=2 chained DFlash2 (kd <= 14) has 100% bit-exact parity
+ *       vs plain T=1 decode in both CUDA Graph SWITCH and Eager modes.
+ * ============================================================================ */
+static bool write_synthetic_dflash2_dir(
+    const std::string& dir,
+    uint32_t E, uint32_t V,
+    const std::vector<uint32_t>& target_layer_ids,
+    uint32_t seed)
+{
+    std::string mk_cmd = "mkdir -p " + dir;
+    if (system(mk_cmd.c_str()) != 0) return false;
+
+    const uint32_t num_layers = 2u;
+    const uint32_t inter      = 256u;
+    const uint32_t q_heads    = 16u;
+    const uint32_t kv_heads   = 2u;
+    const uint32_t head_dim   = 128u;
+    const uint32_t q_dim      = q_heads * head_dim;
+    const uint32_t kv_dim     = kv_heads * head_dim;
+    const uint32_t block_size = 8u;
+    const uint32_t mask_id    = V - 7u;
+    const uint32_t conv_k     = 2u;
+    const uint32_t conv_grp   = 16u;
+    const uint32_t conv_out   = 2u * conv_k * (E / conv_grp);
+    const uint32_t sel_rank   = 16u;
+    const uint32_t sel_topk   = 16u;
+    const uint32_t tap_cols   = (uint32_t)target_layer_ids.size() * E;
+
+    /* 1. Write config.json */
+    {
+        FILE* fp = fopen((dir + "/config.json").c_str(), "wb");
+        if (!fp) return false;
+        fprintf(fp,
+            "{\n"
+            "  \"hidden_size\": %u,\n"
+            "  \"intermediate_size\": %u,\n"
+            "  \"num_hidden_layers\": %u,\n"
+            "  \"num_attention_heads\": %u,\n"
+            "  \"num_key_value_heads\": %u,\n"
+            "  \"head_dim\": %u,\n"
+            "  \"vocab_size\": %u,\n"
+            "  \"sliding_window\": 128,\n"
+            "  \"use_sliding_window\": true,\n"
+            "  \"is_causal\": true,\n"
+            "  \"rms_norm_eps\": 1e-6,\n"
+            "  \"rope_theta\": 10000000.0,\n"
+            "  \"block_size\": %u,\n"
+            "  \"dflash_config\": {\n"
+            "    \"block_size\": %u,\n"
+            "    \"mask_token_id\": %u,\n"
+            "    \"conv_kernel_size\": %u,\n"
+            "    \"conv_group_size\": %u,\n"
+            "    \"selector_rank\": %u,\n"
+            "    \"selector_top_k\": %u,\n"
+            "    \"output_multiplier\": 200.0,\n"
+            "    \"final_logit_softcapping\": 0.0,\n"
+            "    \"shift_label\": false,\n"
+            "    \"target_layer_ids\": [",
+            E, inter, num_layers, q_heads, kv_heads, head_dim, V,
+            block_size, block_size, mask_id, conv_k, conv_grp, sel_rank, sel_topk);
+        for (size_t i = 0; i < target_layer_ids.size(); ++i) {
+            fprintf(fp, "%s%u", i ? ", " : "", target_layer_ids[i]);
+        }
+        fprintf(fp, "]\n  }\n}\n");
+        fclose(fp);
+    }
+
+    /* 2. Build multi-tensor BF16 model.safetensors */
+    struct TensorRec {
+        std::string name;
+        std::vector<uint64_t> shape;
+        std::vector<uint16_t> data;
+    };
+    std::vector<TensorRec> recs;
+    std::mt19937 rng(seed);
+
+    auto add_rand = [&](const std::string& name, std::vector<uint64_t> shape, float scale) {
+        size_t n = 1;
+        for (uint64_t d : shape) n *= (size_t)d;
+        std::vector<float> vf = rand_vec(rng, n, scale);
+        TensorRec r{name, shape, std::vector<uint16_t>(n)};
+        for (size_t i = 0; i < n; ++i) r.data[i] = f32_to_bf16_bits(vf[i]);
+        recs.push_back(std::move(r));
+    };
+    auto add_const = [&](const std::string& name, std::vector<uint64_t> shape, float val) {
+        size_t n = 1;
+        for (uint64_t d : shape) n *= (size_t)d;
+        uint16_t bv = f32_to_bf16_bits(val);
+        recs.push_back(TensorRec{name, shape, std::vector<uint16_t>(n, bv)});
+    };
+
+    add_rand("fc.weight", {E, tap_cols}, 1.0f / sqrtf((float)tap_cols));
+    add_const("hidden_norm.weight", {E}, 1.0f);
+    /* Boost final norm so synthetic DFlash2 logits are sharp (top-1 p > 0.90),
+     * ensuring Step-2 triggers naturally and adaptive selector chooses kd > 7! */
+    add_const("norm.weight", {E}, 2.0f);
+    add_rand("candidate_selector.hidden_projection.weight", {sel_rank, E}, 0.25f / sqrtf((float)E));
+    add_rand("candidate_selector.predecessor_codebook", {V, sel_rank}, 0.25f);
+    add_rand("candidate_selector.successor_codebook",   {V, sel_rank}, 0.25f);
+
+    for (uint32_t l = 0; l < num_layers; ++l) {
+        const std::string pfx = "layers." + std::to_string(l) + ".";
+        add_const(pfx + "input_layernorm.weight", {E}, 1.0f);
+        add_const(pfx + "post_attention_layernorm.weight", {E}, 1.0f);
+        add_const(pfx + "self_attn.q_norm.weight", {head_dim}, 1.0f);
+        add_const(pfx + "self_attn.k_norm.weight", {head_dim}, 1.0f);
+        add_rand(pfx + "self_attn.q_proj.weight", {q_dim, E},  0.5f / sqrtf((float)E));
+        add_rand(pfx + "self_attn.k_proj.weight", {kv_dim, E}, 0.5f / sqrtf((float)E));
+        add_rand(pfx + "self_attn.v_proj.weight", {kv_dim, E}, 0.5f / sqrtf((float)E));
+        add_rand(pfx + "self_attn.o_proj.weight", {E, q_dim},  0.5f / sqrtf((float)q_dim));
+        add_rand(pfx + "mlp.gate_proj.weight", {inter, E}, 0.5f / sqrtf((float)E));
+        add_rand(pfx + "mlp.up_proj.weight",   {inter, E}, 0.5f / sqrtf((float)E));
+        add_rand(pfx + "mlp.down_proj.weight", {E, inter}, 0.5f / sqrtf((float)inter));
+        add_rand(pfx + "attention_conv.base_kernel", {2u, conv_k, E}, 0.1f);
+        add_rand(pfx + "attention_conv.kernel_projection.weight", {conv_out, E}, 0.1f / sqrtf((float)E));
+        add_rand(pfx + "mlp_conv.base_kernel", {2u, conv_k, E}, 0.1f);
+        add_rand(pfx + "mlp_conv.kernel_projection.weight", {conv_out, E}, 0.1f / sqrtf((float)E));
+    }
+
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < recs.size(); ++i) {
+        const auto& r = recs[i];
+        const uint64_t nbytes = (uint64_t)r.data.size() * 2ull;
+        if (i > 0) hdr += ",";
+        hdr += "\"" + r.name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t d = 0; d < r.shape.size(); ++d) {
+            if (d > 0) hdr += ",";
+            hdr += std::to_string(r.shape[d]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+        off += nbytes;
+    }
+    hdr += "}";
+
+    FILE* fp = fopen((dir + "/model.safetensors").c_str(), "wb");
+    if (!fp) return false;
+    uint64_t hlen = (uint64_t)hdr.size();
+    bool ok = (fwrite(&hlen, 8, 1, fp) == 1) && (fwrite(hdr.data(), 1, hdr.size(), fp) == hdr.size());
+    for (const auto& r : recs) {
+        if (!ok) break;
+        ok = (fwrite(r.data.data(), 2, r.data.size(), fp) == r.data.size());
+    }
+    fclose(fp);
+    return ok;
+}
+
+static bool test_chained_dflash2_parity() {
+    printf("[13] Chained 2-Step Adaptive DFlash2 (kd=10..15, T<=16) parity...\n");
+
+    Qwen4Config c = make_tiny_config();
+    /* Production E=2048 width (matches DFlash2 d2048 lm_head) + GQA8 D=256 (16-branch Tree SWITCH) */
+    c.hidden_size    = 2048u;
+    c.hc_lowrank     = 64u;
+    c.num_attn_heads = 8u;
+    c.num_kv_heads   = 1u;
+    c.head_dim       = 256u;
+    c.n_rot          = 64u;
+    c.num_experts    = 8u;
+    c.num_experts_per_tok = 2u;
+    c.moe_ff         = 128u;
+    c.shared_ff      = 128u;
+    c.ple_layer_id        = 1;
+    c.ple_heads_per_ngram = 16u; /* 2 * 16 = 32 heads * 64 = 2048 = E */
+    c.ple_row_dim         = 64u;
+    c.has_mtp        = false;
+    c.eos_token_id_0 = 510;
+    c.eos_token_id_1 = 511;
+
+    RefModel m = build_synthetic_model(c, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, true, 1515u);
+    const std::string df_dir = "/tmp/test_chained_dflash2_" + std::to_string((int)getpid());
+    assert(write_synthetic_dflash2_dir(df_dir, c.hidden_size, c.vocab_size, {0u, 3u}, 1516u));
+
+    const std::vector<int32_t> prompt0 = {5, 17, 42, 99, 123, 7, 88, 201, 13, 77, 31, 64};
+    const std::vector<int32_t> prompt1 = {19, 3, 144, 55, 29, 81, 210, 4, 62, 18, 95, 11};
+    const uint32_t N_GEN = 24u;
+
+    /* 13A. Ground truth plain T=1 decode (no DFlash2, eager) */
+    std::vector<int32_t> ref_out0, ref_out1;
+    {
+        Qwen4RuntimeOptions o{};
+        o.max_ctx = 256u; o.max_batch = 1u; o.prefill_chunk = 64u;
+        o.use_cuda_graph = false; o.greedy = true;
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(m, o, ptrs);
+        assert(eng != nullptr);
+        assert(qwen4_engine_generate(eng, prompt0, N_GEN, ref_out0));
+        assert(qwen4_engine_generate(eng, prompt1, N_GEN, ref_out1));
+        assert(ref_out0.size() == N_GEN && ref_out1.size() == N_GEN);
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+    }
+
+    auto run_c1_df = [&](bool chain_on, bool use_graph, const std::vector<int32_t>& pr,
+                         std::vector<int32_t>& out, Qwen4BenchStats& st_out) {
+        setenv("SPARKLES_DFLASH2_CHAIN", chain_on ? "1" : "0", 1);
+        setenv("SPARKLES_DFLASH2_CHAIN_THRESH", "0.0", 1);
+        Qwen4RuntimeOptions o{};
+        o.max_ctx          = 256u;
+        o.max_batch        = 1u;
+        o.prefill_chunk    = 64u;
+        o.use_cuda_graph   = use_graph;
+        o.greedy           = true;
+        o.dflash2_dir          = df_dir;
+        o.dflash2_adaptive     = true;
+        o.dflash2_tree_cap     = 16;
+        o.dflash2_mtp_fallback = 0;
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(m, o, ptrs);
+        assert(eng != nullptr);
+        /* Run twice to also verify zero persistent kv_ring pollution across resets/rejections */
+        std::vector<int32_t> out_first;
+        assert(qwen4_engine_generate(eng, pr, N_GEN, out_first, &st_out));
+        assert(qwen4_engine_generate(eng, pr, N_GEN, out, &st_out));
+        assert(out_first == out);
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+    };
+
+    auto cleanup_df_dir = [&]() {
+        unlink((df_dir + "/config.json").c_str());
+        unlink((df_dir + "/model.safetensors").c_str());
+        rmdir(df_dir.c_str());
+    };
+
+    /* 13B. c1 Unchained vs Chained (Eager + CUDA 13.5 IF/SWITCH Graph) bit-exact parity */
+    std::vector<int32_t> out_unchain, out_chain_eager, out_chain_graph;
+    Qwen4BenchStats st_unchain{}, st_eager{}, st_graph{};
+    run_c1_df(false, true,  prompt0, out_unchain,     st_unchain);
+    run_c1_df(true,  false, prompt0, out_chain_eager, st_eager);
+    run_c1_df(true,  true,  prompt0, out_chain_graph, st_graph);
+
+    const double avg_draft_unchain = st_unchain.mtp_cycles > 0 ? (double)st_unchain.mtp_drafted / (double)st_unchain.mtp_cycles : 0.0;
+    const double avg_draft_graph   = st_graph.mtp_cycles > 0 ? (double)st_graph.mtp_drafted / (double)st_graph.mtp_cycles : 0.0;
+    printf("  c1 Tree SWITCH: unchained=%s (%.2f/cyc) chain_eager=%s chain_graph=%s (%.2f/cyc, cycles=%llu)\n",
+           (out_unchain == ref_out0) ? "EXACT" : "DIFF", avg_draft_unchain,
+           (out_chain_eager == ref_out0) ? "EXACT" : "DIFF",
+           (out_chain_graph == ref_out0) ? "EXACT" : "DIFF",
+           avg_draft_graph, (unsigned long long)st_graph.mtp_cycles);
+    if (out_unchain != ref_out0 || out_chain_eager != ref_out0 || out_chain_graph != ref_out0) {
+        fprintf(stderr, "FAIL: c1 chained DFlash2 greedy parity mismatch!\n");
+        cleanup_df_dir();
+        return false;
+    }
+    if (!(st_graph.mtp_drafted > st_unchain.mtp_drafted)) {
+        fprintf(stderr, "FAIL: expected chained Step-2 to extend drafted tokens beyond unchained (%llu vs %llu)\n",
+                (unsigned long long)st_graph.mtp_drafted, (unsigned long long)st_unchain.mtp_drafted);
+        cleanup_df_dir();
+        return false;
+    }
+
+    /* 13C. Paged-KV serving c1 (qwen4_engine_spec_step_slot0): 0 lazy captures, exact greedy + stochastic parity */
+    {
+        setenv("SPARKLES_DFLASH2_CHAIN", "1", 1);
+        setenv("SPARKLES_DFLASH2_CHAIN_THRESH", "0.0", 1);
+        auto run_srv_c1 = [&](bool use_graph, const Qwen4SamplingParams& sp,
+                              std::vector<int32_t>& out_toks, uint64_t* out_lazy, uint64_t* out_max_d) {
+            Qwen4RuntimeOptions o{};
+            o.max_ctx          = 256u;
+            o.max_batch        = 2u;
+            o.prefill_chunk    = 64u;
+            o.paged_kv         = true;
+            o.kv_pool_pages    = 64u;
+            o.use_cuda_graph   = use_graph;
+            o.greedy           = (sp.temperature <= 0.0f);
+            o.dflash2_dir          = df_dir;
+            o.dflash2_adaptive     = true;
+            o.dflash2_tree_cap     = 16;
+            o.dflash2_mtp_fallback = 0;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(m, o, ptrs);
+            assert(eng != nullptr);
+            if (use_graph) {
+                double wms = 0.0;
+                assert(qwen4_engine_warmup_serving_graphs(eng, &wms));
+                assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+            }
+            qwen4_engine_reset_session(eng, 0u);
+            std::vector<int32_t> pages = {31, 17, 45, 9, 23, 51, 12, 38, 6, 40, 19, 27, 3, 55, 14, 29};
+            assert(qwen4_engine_set_session_pages(eng, 0u, pages.data(), (uint32_t)pages.size()));
+            int32_t cur = 0;
+            assert(qwen4_engine_prefill_chunk(eng, 0u, prompt0.data(), (uint32_t)prompt0.size(), true, &sp, &cur, true));
+            out_toks.clear();
+            out_toks.push_back(cur);
+            uint64_t max_d = 0ull;
+            while (out_toks.size() < N_GEN) {
+                std::vector<int32_t> step_em;
+                uint64_t sd = 0ull, sa = 0ull;
+                const uint32_t rem = N_GEN - (uint32_t)out_toks.size();
+                assert(qwen4_engine_spec_step_slot0(eng, cur, rem, false, true, step_em, &sd, &sa, &sp));
+                assert(!step_em.empty());
+                if (sd > max_d) max_d = sd;
+                for (int32_t t : step_em) {
+                    out_toks.push_back(t);
+                    cur = t;
+                }
+            }
+            if (out_lazy)  *out_lazy  = qwen4_engine_lazy_graph_captures(eng);
+            if (out_max_d) *out_max_d = max_d;
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        };
+
+        Qwen4SamplingParams sp_greedy{};
+        sp_greedy.temperature = 0.0f;
+        std::vector<int32_t> srv_greedy;
+        uint64_t lazy_g = 99ull, max_d_g = 0ull;
+        run_srv_c1(true, sp_greedy, srv_greedy, &lazy_g, &max_d_g);
+
+        Qwen4SamplingParams sp_stoch{};
+        sp_stoch.temperature = 0.8f;
+        sp_stoch.top_p       = 0.95f;
+        sp_stoch.seed        = 12345ull;
+        std::vector<int32_t> srv_stoch_e, srv_stoch_g;
+        uint64_t lazy_s = 99ull;
+        run_srv_c1(false, sp_stoch, srv_stoch_e, nullptr, nullptr);
+        run_srv_c1(true,  sp_stoch, srv_stoch_g, &lazy_s, nullptr);
+
+        printf("  c1 Paged-KV serving: greedy=%s max_drafted=%llu lazy_g=%llu stoch_graph_vs_eager=%s lazy_s=%llu\n",
+               (srv_greedy == ref_out0) ? "EXACT" : "DIFF",
+               (unsigned long long)max_d_g, (unsigned long long)lazy_g,
+               (srv_stoch_e == srv_stoch_g) ? "EXACT" : "DIFF",
+               (unsigned long long)lazy_s);
+        if (srv_greedy != ref_out0 || lazy_g != 0ull || max_d_g <= 7ull ||
+            srv_stoch_e != srv_stoch_g || lazy_s != 0ull) {
+            fprintf(stderr, "FAIL: c1 paged-KV serving chained DFlash2 check failed!\n");
+            cleanup_df_dir();
+            return false;
+        }
+    }
+
+    /* 13D. Batched B=2 Chained DFlash2 (kd <= 14, T <= 30) Graph SWITCH vs Eager vs T=1 parity */
+    {
+        setenv("SPARKLES_DFLASH2_CHAIN", "1", 1);
+        setenv("SPARKLES_DFLASH2_CHAIN_THRESH", "0.0", 1);
+        auto run_b2 = [&](bool use_df, bool chain_on, bool use_graph, std::vector<std::vector<int32_t>>& outs, Qwen4BenchStats& bst) {
+            setenv("SPARKLES_DFLASH2_CHAIN", chain_on ? "1" : "0", 1);
+            setenv("SPARKLES_DFLASH2_CHAIN_THRESH", "0.0", 1);
+            Qwen4RuntimeOptions o{};
+            o.max_ctx              = 256u;
+            o.max_batch            = 2u;
+            o.prefill_chunk        = 64u;
+            o.use_cuda_graph       = use_graph;
+            o.greedy               = true;
+            o.dflash2_dir          = use_df ? df_dir : "";
+            o.dflash2_adaptive     = false; /* Force kd=14 (T=30) on B=2 to stress full chained horizon */
+            o.dflash2_mtp_fallback = 0;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(m, o, ptrs);
+            assert(eng != nullptr);
+            std::vector<std::vector<int32_t>> prompts = {prompt0, prompt1};
+            assert(qwen4_engine_generate_batch(eng, prompts, N_GEN, outs, &bst));
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        };
+
+        std::vector<std::vector<int32_t>> b2_plain, b2_unchain, b2_eager, b2_graph;
+        Qwen4BenchStats bst_p{}, bst_u{}, bst_e{}, bst_g{};
+        run_b2(false, false, false, b2_plain,   bst_p);
+        run_b2(true,  false, true,  b2_unchain, bst_u);
+        run_b2(true,  true,  false, b2_eager,   bst_e);
+        run_b2(true,  true,  true,  b2_graph,   bst_g);
+        const double b2_draft_cyc = bst_g.mtp_cycles > 0 ? (double)bst_g.mtp_drafted / (double)bst_g.mtp_cycles : 0.0;
+        const bool ok_e = (b2_eager.size() == 2u && b2_eager == b2_plain);
+        const bool ok_g = (b2_graph.size() == 2u && b2_graph == b2_plain && b2_graph == b2_unchain);
+        printf("  B=2 Chained SWITCH: vs_b2plain=%s vs_b2unchain=%s eager_vs_graph=%s drafted/cyc=%.2f\n",
+               (b2_graph == b2_plain) ? "EXACT" : "DIFF",
+               (b2_graph == b2_unchain) ? "EXACT" : "DIFF",
+               (b2_eager == b2_graph) ? "EXACT" : "DIFF", b2_draft_cyc);
+        if (!ok_e || !ok_g || !(b2_draft_cyc > 7.5)) {
+            fprintf(stderr, "FAIL: B=2 chained DFlash2 parity/horizon check failed!\n");
+            cleanup_df_dir();
+            return false;
+        }
+    }
+
+    unsetenv("SPARKLES_DFLASH2_CHAIN");
+    unsetenv("SPARKLES_DFLASH2_CHAIN_THRESH");
+    cleanup_df_dir();
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -3272,6 +3998,8 @@ int main() {
     if (!test_ragged_parallel_prefill_parity()) return 1;
     if (!test_kv_nvfp4_parity()) return 1;
     if (!test_paged_kv_nvfp4_parity()) return 1;
+    if (!test_svec_activation_steering_parity()) return 1;
+    if (!test_chained_dflash2_parity()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }

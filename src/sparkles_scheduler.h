@@ -46,6 +46,10 @@ struct SchedulerConfig {
     uint32_t protected_prefix_max_tokens = 8192u; /* 2Q: short non-periodic system/turn prefix threshold */
     double   protected_prefix_fraction   = 0.5;   /* 2Q: protected-hit tier cap as fraction of max_prefix_checkpoints */
     uint32_t srpt_max_skip_waves         = 16u;   /* SRPT: bounded anti-starvation skip-wave threshold (0 disables aging) */
+    int32_t  think_open_id               = -1;    /* Model-agnostic special token IDs for steering phase gating */
+    int32_t  think_close_id              = -1;
+    int32_t  tool_call_open_id           = -1;
+    int32_t  tool_call_close_id          = -1;
 };
 
 struct EventWakeup {
@@ -116,6 +120,8 @@ struct RequestSpec {
 
     uint32_t                 max_tokens = 256u;
     SamplingParams           sampling{};
+    SteeringParams           steering{};
+    bool                     start_in_think = false;
     bool                     ignore_eos = false;
 
     /* Optional callbacks for uniform raw suffix tokenization & post-turn visible-key construction */
@@ -188,6 +194,8 @@ struct SchedulerStats {
     uint64_t spec_drafted_tokens  = 0u;
     uint64_t spec_accepted_tokens = 0u;
     uint64_t prefix_coalesce_hits = 0u;
+    uint64_t mixed_piggyback_waves         = 0u;
+    uint64_t mixed_piggyback_decode_tokens = 0u;
 };
 
 class SparklesScheduler {

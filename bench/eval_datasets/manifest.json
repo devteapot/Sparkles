@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "seed": 42,
+  "created_at": "2026-12-06T21:41:10Z",
+  "datasets": {
+    "humaneval": {
+      "file": "humaneval_164.jsonl",
+      "count": 164,
+      "sha256": "dfb57d3f0ec95ecafd4523b4f47696cbddec7be1ed8da252f2292fe8ba94157f",
+      "source": "openai/openai_humaneval:test"
+    },
+    "gsm8k": {
+      "file": "gsm8k_200.jsonl",
+      "count": 200,
+      "sha256": "df33d58cee1f7cc96658261e223fe57b6bbf0cc9527b880e088d2f8905bc2fab",
+      "source": "openai/gsm8k:main:test (stratified 4 length quartiles x 50)"
+    },
+    "mmlu_pro": {
+      "file": "mmlu_pro_280.jsonl",
+      "count": 280,
+      "sha256": "1d0b1820617aa443f29ae8f971a96c1f44980889fff60cf0ea2061cf18e14414",
+      "source": "TIGER-Lab/MMLU-Pro:test (20/subject x 14 subjects)"
+    },
+    "ifeval": {
+      "file": "ifeval_200.jsonl",
+      "count": 200,
+      "sha256": "6fd97eeb7de50dfa139772e52776e3745340a6089a5dd23b58cb4b2cd9f0de70",
+      "source": "google/IFEval:train (200 stratified by instruction count)"
+    }
+  }
+}

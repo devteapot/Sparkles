@@ -14,6 +14,12 @@
 #include <memory>
 
 struct Qwen4Engine;
+bool qwen4_engine_has_dflash2_tree(const Qwen4Engine* eng);
+
+namespace qwen4 {
+void     dflash2_set_default_shortlist_vocab(uint32_t vocab_limit);
+uint32_t dflash2_get_default_shortlist_vocab();
+} /* namespace qwen4 */
 
 namespace sparkles {
 

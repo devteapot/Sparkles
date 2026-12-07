@@ -19,6 +19,7 @@ CHAT_TEMPLATE=""
 KV_FP8="1"
 KV_NVFP4="0"
 INDEXER_FP8="1"
+ZERO_FLAG="0"
 USE_REX="0"
 REX_SESSION="sparkles"
 REX_WINDOW="server"
@@ -42,14 +43,21 @@ while [[ $# -gt 0 ]]; do
     --prefill-quantum) PREFILL_QUANTUM="$2"; shift 2 ;;
     --chat-template)   CHAT_TEMPLATE="$2"; shift 2 ;;
     --no-kv-fp8)       KV_FP8="0"; shift 1 ;;
+    --kv-fp8)          KV_FP8="1"; KV_NVFP4="0"; shift 1 ;;
     --kv-nvfp4)        KV_NVFP4="1"; KV_FP8="0"; shift 1 ;;
     --no-kv-nvfp4)     KV_NVFP4="0"; shift 1 ;;
     --no-indexer-fp8)  INDEXER_FP8="0"; shift 1 ;;
     --gdn-state-bf16)  EXTRA_ARGS+=(--gdn-state-bf16); shift 1 ;;
+    --gdn-state-fp32)  EXTRA_ARGS+=(--gdn-state-fp32); shift 1 ;;
     --dflash2)         EXTRA_ARGS+=(--dflash2 "$2"); shift 2 ;;
+    --no-dflash2)      EXTRA_ARGS+=(--no-dflash2); shift 1 ;;
+    --no-dflash2-tree) EXTRA_ARGS+=(--no-dflash2-tree); shift 1 ;;
     --dflash2-adaptive) EXTRA_ARGS+=(--dflash2-adaptive); shift 1 ;;
     --mtp)             EXTRA_ARGS+=(--mtp "$2"); shift 2 ;;
     --suffix-spec)     EXTRA_ARGS+=(--suffix-spec); shift 1 ;;
+    --no-suffix-spec)  EXTRA_ARGS+=(--no-suffix-spec); shift 1 ;;
+    --no-ple-fp8)      EXTRA_ARGS+=(--no-ple-fp8); shift 1 ;;
+    --zero-flag)       ZERO_FLAG="1"; shift 1 ;;
     --rex)             USE_REX="1"; shift 1 ;;
     --rex-session)     REX_SESSION="$2"; USE_REX="1"; shift 2 ;;
     --rex-window)      REX_WINDOW="$2"; shift 2 ;;
@@ -83,12 +91,20 @@ if [[ "${EVID_REAL}" == "${STATE_REAL}" || "${EVID_REAL}" == "${STATE_REAL}/"* ]
 fi
 
 if [[ -z "${MODEL}" ]]; then
-  if [[ -f "${REPO_ROOT}/models/qwen4_recipe_b_plus.q4gb10" ]]; then
-    MODEL="${REPO_ROOT}/models/qwen4_recipe_b_plus.q4gb10"
-  elif [[ -f "${MAIN_REPO}/models/qwen4_recipe_b_plus.q4gb10" ]]; then
-    MODEL="${MAIN_REPO}/models/qwen4_recipe_b_plus.q4gb10"
-  else
-    echo "Could not locate qwen4_recipe_b_plus.q4gb10; pass --model" >&2
+  for cand in \
+    "${REPO_ROOT}/models/qwen4_recipe_b_plus_h2.q4gb10" \
+    "${REPO_ROOT}/models/qwen4_recipe_b_plus_h3.q4gb10" \
+    "${REPO_ROOT}/models/qwen4_recipe_b_plus.q4gb10" \
+    "${MAIN_REPO}/models/qwen4_recipe_b_plus_h2.q4gb10" \
+    "${MAIN_REPO}/models/qwen4_recipe_b_plus_h3.q4gb10" \
+    "${MAIN_REPO}/models/qwen4_recipe_b_plus.q4gb10"; do
+    if [[ -f "${cand}" ]]; then
+      MODEL="${cand}"
+      break
+    fi
+  done
+  if [[ -z "${MODEL}" ]]; then
+    echo "Could not locate Recipe B+ checkpoint; pass --model" >&2
     exit 1
   fi
 fi
@@ -115,35 +131,47 @@ URL="http://127.0.0.1:${PORT}"
 LOG_FILE="${EVIDENCE_DIR}/server.log"
 : > "${LOG_FILE}"
 
-CMD=(
-  "${BIN}"
-  --model "${MODEL}"
-  --tokenizer-dir "${TOK_DIR}"
-  --host 127.0.0.1
-  --port "${PORT}"
-  --max-batch "${MAX_BATCH}"
-  --max-ctx "${MAX_CTX}"
-  --kv-pages "${KV_PAGES}"
-  --prefix-cache-slots "${PREFIX_CKPTS}"
-  --prefill-quantum "${PREFILL_QUANTUM}"
-)
-if [[ "${KV_NVFP4}" == "1" ]]; then
-  CMD+=(--kv-nvfp4)
-elif [[ "${KV_FP8}" == "1" ]]; then
-  CMD+=(--kv-fp8)
+if [[ "${ZERO_FLAG}" == "1" ]]; then
+  CMD=(
+    "${BIN}"
+    --model "${MODEL}"
+    --host 127.0.0.1
+    --port "${PORT}"
+  )
+  if [[ -n "${CHAT_TEMPLATE}" ]]; then
+    CMD+=(--chat-template "${CHAT_TEMPLATE}")
+  fi
 else
-  CMD+=(--no-kv-fp8)
-fi
-if [[ "${INDEXER_FP8}" == "1" ]]; then
-  CMD+=(--indexer-fp8)
-else
-  CMD+=(--no-indexer-fp8)
-fi
-if [[ -n "${PLE_FP8}" ]]; then
-  CMD+=(--ple-fp8-file "${PLE_FP8}")
-fi
-if [[ -n "${CHAT_TEMPLATE}" ]]; then
-  CMD+=(--chat-template "${CHAT_TEMPLATE}")
+  CMD=(
+    "${BIN}"
+    --model "${MODEL}"
+    --tokenizer-dir "${TOK_DIR}"
+    --host 127.0.0.1
+    --port "${PORT}"
+    --max-batch "${MAX_BATCH}"
+    --max-ctx "${MAX_CTX}"
+    --kv-pages "${KV_PAGES}"
+    --prefix-cache-slots "${PREFIX_CKPTS}"
+    --prefill-quantum "${PREFILL_QUANTUM}"
+  )
+  if [[ "${KV_NVFP4}" == "1" ]]; then
+    CMD+=(--kv-nvfp4)
+  elif [[ "${KV_FP8}" == "1" ]]; then
+    CMD+=(--kv-fp8)
+  else
+    CMD+=(--no-kv-fp8)
+  fi
+  if [[ "${INDEXER_FP8}" == "1" ]]; then
+    CMD+=(--indexer-fp8)
+  else
+    CMD+=(--no-indexer-fp8)
+  fi
+  if [[ -n "${PLE_FP8}" ]]; then
+    CMD+=(--ple-fp8-file "${PLE_FP8}")
+  fi
+  if [[ -n "${CHAT_TEMPLATE}" ]]; then
+    CMD+=(--chat-template "${CHAT_TEMPLATE}")
+  fi
 fi
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   CMD+=("${EXTRA_ARGS[@]}")

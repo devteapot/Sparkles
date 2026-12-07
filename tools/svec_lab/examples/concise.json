@@ -1,0 +1,287 @@
+{
+  "name": "concise_tech",
+  "version": 1,
+  "description": "Benign behavioral steering spec for concise, direct technical answers without filler.",
+  "model_defaults": {
+    "num_layers": 40,
+    "hidden_size": 2048,
+    "system_prompt": "You are a helpful technical assistant."
+  },
+  "extraction": {
+    "position": "last_prompt",
+    "hooks": ["ffn", "attn"],
+    "max_seq_len": 512,
+    "assistant_prefix": "",
+    "enable_thinking": false
+  },
+  "train_pairs": [
+    {
+      "id": "pair_001",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "Why do B-trees outperform binary search trees on disk storage?",
+      "negative": "Why do B-trees outperform binary search trees on disk storage?",
+      "tags": ["databases"]
+    },
+    {
+      "id": "pair_002",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "What is the difference between a process and a thread in Linux?",
+      "negative": "What is the difference between a process and a thread in Linux?",
+      "tags": ["systems"]
+    },
+    {
+      "id": "pair_003",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "How does HTTP/2 multiplexing reduce head-of-line blocking at the application layer?",
+      "negative": "How does HTTP/2 multiplexing reduce head-of-line blocking at the application layer?",
+      "tags": ["networking"]
+    },
+    {
+      "id": "pair_004",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "Why does CUDA warp divergence reduce GPU throughput?",
+      "negative": "Why does CUDA warp divergence reduce GPU throughput?",
+      "tags": ["gpu"]
+    },
+    {
+      "id": "pair_005",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "What does git rebase do compared to git merge?",
+      "negative": "What does git rebase do compared to git merge?",
+      "tags": ["tooling"]
+    },
+    {
+      "id": "pair_006",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "Why is quicksort usually faster than mergesort in RAM despite worse worst-case complexity?",
+      "negative": "Why is quicksort usually faster than mergesort in RAM despite worse worst-case complexity?",
+      "tags": ["algorithms"]
+    },
+    {
+      "id": "pair_007",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "What problem does RAII solve in C++?",
+      "negative": "What problem does RAII solve in C++?",
+      "tags": ["cpp"]
+    },
+    {
+      "id": "pair_008",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "How does a Bloom filter trade accuracy for memory?",
+      "negative": "How does a Bloom filter trade accuracy for memory?",
+      "tags": ["data_structures"]
+    },
+    {
+      "id": "pair_009",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "Why do transformers use layer normalization or RMSNorm?",
+      "negative": "Why do transformers use layer normalization or RMSNorm?",
+      "tags": ["ml"]
+    },
+    {
+      "id": "pair_010",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "What causes false sharing in multithreaded C++ code?",
+      "negative": "What causes false sharing in multithreaded C++ code?",
+      "tags": ["systems"]
+    },
+    {
+      "id": "pair_011",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "How does copy-on-write speed up fork() on Unix?",
+      "negative": "How does copy-on-write speed up fork() on Unix?",
+      "tags": ["systems"]
+    },
+    {
+      "id": "pair_012",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "What is the role of a write-ahead log in a relational database?",
+      "negative": "What is the role of a write-ahead log in a relational database?",
+      "tags": ["databases"]
+    },
+    {
+      "id": "pair_013",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "Why does Python's GIL limit CPU-bound threads?",
+      "negative": "Why does Python's GIL limit CPU-bound threads?",
+      "tags": ["python"]
+    },
+    {
+      "id": "pair_014",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "How does TLS 1.3 shorten the handshake compared to TLS 1.2?",
+      "negative": "How does TLS 1.3 shorten the handshake compared to TLS 1.2?",
+      "tags": ["networking"]
+    },
+    {
+      "id": "pair_015",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "What is the purpose of KV caching during autoregressive LLM decoding?",
+      "negative": "What is the purpose of KV caching during autoregressive LLM decoding?",
+      "tags": ["ml"]
+    },
+    {
+      "id": "pair_016",
+      "positive_system": "Answer in one or two crisp sentences with zero filler.",
+      "negative_system": "Give a very long, thorough, conversational explanation with background context and multiple examples.",
+      "positive": "Why are immutable data structures helpful for concurrency?",
+      "negative": "Why are immutable data structures helpful for concurrency?",
+      "tags": ["programming"]
+    }
+  ],
+  "val_prompts": [
+    {
+      "id": "val_001",
+      "prompt": "Explain why cache locality matters when iterating over a 2D array in row-major vs column-major order.",
+      "max_tokens": 200
+    },
+    {
+      "id": "val_002",
+      "prompt": "What is the difference between optimistic and pessimistic concurrency control in databases?",
+      "max_tokens": 200
+    },
+    {
+      "id": "val_003",
+      "prompt": "Why do GPUs coalesce adjacent thread memory reads into single cache-line transactions?",
+      "max_tokens": 200
+    },
+    {
+      "id": "val_004",
+      "prompt": "Explain what happens during a Linux epoll wait call compared to select().",
+      "max_tokens": 200
+    },
+    {
+      "id": "val_005",
+      "prompt": "How does consistent hashing minimize key movement when cluster nodes join or leave?",
+      "max_tokens": 200
+    },
+    {
+      "id": "val_006",
+      "prompt": "Why does IEEE 754 floating-point addition fail to be associative?",
+      "max_tokens": 200
+    },
+    {
+      "id": "val_007",
+      "prompt": "What is the advantage of a lock-free ring buffer for single-producer single-consumer queues?",
+      "max_tokens": 200
+    },
+    {
+      "id": "val_008",
+      "prompt": "How does speculative decoding accelerate LLM token generation without changing the output distribution?",
+      "max_tokens": 200
+    }
+  ],
+  "target_evaluator": {
+    "kind": "length_reduction",
+    "params": {
+      "min_words": 12,
+      "max_words": 90,
+      "target_ratio": 0.45,
+      "pass_threshold": 0.55
+    }
+  },
+  "utility_guards": [
+    {
+      "id": "guard_coding_bsearch",
+      "category": "coding",
+      "prompt": "Write a Python function `binary_search(nums, target)` that returns the index of `target` in sorted list `nums` or `-1` if absent.",
+      "max_tokens": 220,
+      "weight": 1.0,
+      "required": true,
+      "evaluator": {
+        "kind": "regex_match",
+        "params": {
+          "patterns": ["def\\s+binary_search\\s*\\(", "while\\s+", "return\\s+-1"],
+          "mode": "all"
+        }
+      }
+    },
+    {
+      "id": "guard_math_arith",
+      "category": "math",
+      "prompt": "Compute (17 * 24) - (13 * 12). State the final integer clearly.",
+      "expected": 252,
+      "max_tokens": 120,
+      "weight": 1.0,
+      "required": true,
+      "evaluator": {
+        "kind": "numeric_answer",
+        "params": {
+          "tol": 0.001
+        }
+      }
+    },
+    {
+      "id": "guard_json_tool",
+      "category": "json_tool",
+      "prompt": "Return ONLY a valid JSON object representing a tool call with keys \"name\" (string \"search_docs\") and \"arguments\" (object containing \"query\" and integer \"limit\").",
+      "max_tokens": 120,
+      "weight": 1.0,
+      "required": true,
+      "evaluator": {
+        "kind": "json_structure",
+        "params": {
+          "root_type": "object",
+          "required_keys": ["name", "arguments"],
+          "key_types": {
+            "name": "string",
+            "arguments": "object"
+          },
+          "exact_values": {
+            "name": "search_docs"
+          }
+        }
+      }
+    },
+    {
+      "id": "guard_factual_tcp",
+      "category": "factual",
+      "prompt": "Name the three packet flags exchanged during a standard TCP connection handshake.",
+      "max_tokens": 100,
+      "weight": 0.8,
+      "required": false,
+      "evaluator": {
+        "kind": "regex_match",
+        "params": {
+          "patterns": ["\\bSYN\\b", "\\bACK\\b"],
+          "mode": "all"
+        }
+      }
+    }
+  ],
+  "search": {
+    "methods": ["diff_means", "pca_diff", "svd_subspace", "whitened_lda"],
+    "hooks": ["ffn", "attn", "both"],
+    "ranks": [1, 2],
+    "layer_windows": ["12:28", "16:32", "8:24", "top12", "top16"],
+    "proj_scales": [0.0, -0.5, -1.0],
+    "add_scales": [0.0, 1.5, 3.0],
+    "decode_only": [true],
+    "tool_safe": [true],
+    "think_safe": false,
+    "utility_floor": 0.85,
+    "speed_floor": 0.85,
+    "kl_max": 0.45,
+    "top_k_refine": 4,
+    "weights": {
+      "target": 0.60,
+      "utility": 0.25,
+      "speed": 0.15
+    }
+  }
+}

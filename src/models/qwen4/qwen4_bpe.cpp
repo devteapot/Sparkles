@@ -1190,7 +1190,10 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
 
     auto skip_newlines = [&]() {
         size_t i = 0u;
-        while (i < tc_buf_.size() && (tc_buf_[i] == '\r' || tc_buf_[i] == '\n')) ++i;
+        while (i < tc_buf_.size() &&
+               (tc_buf_[i] == '\r' || tc_buf_[i] == '\n' || tc_buf_[i] == ' ' || tc_buf_[i] == '\t')) {
+            ++i;
+        }
         if (i > 0u) tc_buf_.erase(0, i);
     };
 

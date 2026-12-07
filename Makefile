@@ -45,11 +45,16 @@ SERVING_HEADERS := \
 CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)
 
-.PHONY: all server clean test test-serving test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest
+.PHONY: all server serve clean test test-serving test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase
+
+CANONICAL_MODEL ?= models/qwen4_recipe_b_plus_h2.q4gb10
 
 all: $(ENGINE) $(SERVER)
 
 server: $(SERVER)
+
+serve: $(SERVER)
+	./$(SERVER) --model $(CANONICAL_MODEL)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -82,6 +87,9 @@ $(BUILD_DIR)/test_serving_engine.o: tests/test_serving_engine.cu $(QWEN4_HOST_HE
 $(SERVING_TEST_BIN): $(BUILD_DIR)/test_serving_engine.o $(MODEL_BACKEND_OBJS) $(SERVING_OBJS)
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
+$(BUILD_DIR)/quant_helper: tools/quant_helper.cu src/models/qwen4/q4gb10_format.h Makefile | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
+
 test: $(TEST_BIN) $(ENGINE)
 	./$(TEST_BIN)
 
@@ -92,8 +100,8 @@ SKILL_DIR       := .agents/skills/verify-sparkles-serving/scripts
 STRESS_TIERS    ?= burst,128k,256k,1m
 STRESS_SEED     ?= 42
 STRESS_ARGS     ?=
-SERVER_ARGS     ?= --max-batch 16 --max-ctx 1048576 --kv-pages 0
-QUICK_SRV_ARGS  ?= --max-batch 8 --max-ctx 16384 --kv-pages 4096
+SERVER_ARGS     ?= --zero-flag
+QUICK_SRV_ARGS  ?= --max-batch 8 --max-ctx 16384 --kv-pages 0
 BASELINE_URL    ?=
 SAVE_BASELINE   ?=
 COMPARE_BASELINE ?=
@@ -101,10 +109,16 @@ EVIDENCE_DIR    ?=
 REX             ?= 0
 REX_SESSION     ?= sparkles
 WATCH_TUI       ?= 1
-TUI_MODE        ?= full
+TUI_MODE        ?= grid
+SHOWCASE_URL    ?= http://127.0.0.1:8000
+SHOWCASE_ARGS   ?=
+
+rex-showcase:
+	python3 tools/rex_showcase.py --server-url $(SHOWCASE_URL) $(SHOWCASE_ARGS)
 
 test-opencode-stress-selftest:
 	python3 $(SKILL_DIR)/opencode_stress.py --self-test
+	python3 $(SKILL_DIR)/rex_orch.py --self-test
 
 test-opencode-stress-quick: $(SERVER)
 	flock /tmp/qwen4_gpu.lock bash -euo pipefail -c '\

@@ -228,12 +228,14 @@ struct Qwen4RuntimeOptions {
     uint32_t prefill_chunk    = 1024;
     uint32_t prefill_mode     = 1;     /* 0 = native FP8+NVFP4 W4A4, 1 = native FP8+W4A8 (default, lossless!), 2 = BF16 legacy */
     uint32_t mtp_depth        = 0;     /* 0..3 */
+    uint32_t batch_mtp_cap    = 0;     /* 0 = auto (MAX_BATCH_MTP), or explicit cap 2..32 (--batch-mtp-cap) */
     uint32_t draft_vocab      = 0;     /* 0 = full vocab; >0 = top-N vocab rows for MTP draft head */
     std::string dflash2_dir;           /* Optional DFlash2 block-8 parallel drafter checkpoint dir (--dflash2) */
     bool     dflash2_fp8      = false; /* Quantize DFlash2 dense projections to FP8_ROW on GPU (--dflash2-fp8) */
     bool     dflash2_nvfp4    = false; /* Quantize DFlash2 5-layer qkv/o/mlp projections to NVFP4 on GPU (--dflash2-nvfp4) */
     uint32_t dflash2_max_draft = 0;    /* Max DFlash2 draft tokens verified per cycle (0=full block_size-1=7, or 1..7) */
     bool     dflash2_adaptive = false; /* Confidence-adaptive verify width kd in [0..max_draft] (--dflash2-adaptive) */
+    int      dflash2_tree_cap = -1;    /* -1=auto (16 with --dflash2-adaptive), 0=disable tree (linear), 2..16=tree verify cap */
     int      dflash2_mtp_fallback = -1;/* -1=auto (on with --dflash2-adaptive when MTP loaded), 1=force on, 0=off */
     bool     suffix_spec      = false; /* Enable zero-VRAM CPU SuffixIndex drafter / hybrid (--suffix-spec) */
     uint32_t suffix_min_match = 0;     /* 0 = auto (4 standalone, 6 in DFlash2+Suffix hybrid) */
@@ -256,6 +258,11 @@ struct Qwen4RuntimeOptions {
     uint64_t seed             = 42;
     std::vector<uint32_t> debug_probe_positions;
     bool     kv_nvfp4         = false; /* Store QSA K/V cache in QAT-native NVFP4 (VEC16_UE4M3 + FP32 head scale) */
+    /* Runtime Activation Steering (.svec) */
+    std::vector<std::string> steering_vec_paths;   /* Up to 8 preloaded .svec files */
+    float                    steering_default_proj = 0.0f;
+    float                    steering_default_add  = 0.0f;
+    bool                     steering_decode_only  = true;
 };
 
 using Qwen4SamplingParams = sparkles::SamplingParams;
@@ -475,7 +482,7 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
                                     const Qwen4SamplingParams* sampling_params = nullptr);
 
 /* Dynamic-slot lossless batched DFlash2 (+ per-slot SuffixIndex) step across arbitrary active
- * slot_ids[0..B-1] (B in [2, qwen4_engine_batch_dflash2_cap(eng)]). Supports pure greedy AND
+ * slot_ids[0..B-1] (B in [1, qwen4_engine_batch_dflash2_cap(eng)]). Supports pure greedy AND
  * lossless mixed greedy + stochastic (temperature > 0) waves via exact GPU rejection sampling.
  * Writes out_count[i] in [1..8] emitted tokens into out_tokens_8x[i * 8 + k]. */
 bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
@@ -507,8 +514,10 @@ void qwen4_engine_suffix_reset(Qwen4Engine* eng);
 void qwen4_engine_suffix_observe(Qwen4Engine* eng, int start_pos, const int32_t* tokens, uint32_t n);
 void qwen4_engine_suffix_reset_slot(Qwen4Engine* eng, uint32_t sess);
 void qwen4_engine_suffix_observe_slot(Qwen4Engine* eng, uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n);
+bool qwen4_engine_suffix_batch_has_match(const Qwen4Engine* eng, uint32_t B, const uint32_t* slot_ids);
 void qwen4_engine_sync_stream(Qwen4Engine* eng);
 bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms = nullptr);
+uint64_t qwen4_engine_lazy_graph_captures(const Qwen4Engine* eng);
 
 /* Standalone GPU Radix Sampler test hook (copies h_logits[B, vocab] -> GPU, runs radix sampler, returns tokens). */
 bool qwen4_engine_sample_logits_gpu(Qwen4Engine* eng,
@@ -525,3 +534,16 @@ bool qwen4_engine_sample_spec_verify_gpu(Qwen4Engine* eng,
                                          uint32_t B,
                                          const Qwen4SamplingParams* params,
                                          int32_t* out_tokens);
+
+/* Runtime Activation Steering (.svec) APIs */
+bool     qwen4_engine_has_steering(const Qwen4Engine* eng);
+uint32_t qwen4_engine_num_steering_vectors(const Qwen4Engine* eng);
+const std::vector<sparkles::SteeringVectorInfo>& qwen4_engine_steering_vectors(const Qwen4Engine* eng);
+bool     qwen4_engine_load_steering_vec(Qwen4Engine* eng, const char* svec_path, std::string* err = nullptr);
+void     qwen4_engine_set_slot_steering(Qwen4Engine* eng,
+                                        uint32_t sess,
+                                        int32_t vector_id,
+                                        float proj_scale,
+                                        float add_scale,
+                                        bool active,
+                                        bool prefill_active = false);

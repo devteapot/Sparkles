@@ -566,6 +566,24 @@ def build_plan(
 
 
 # ============================================================================
+# .h2bin Hessian Index Reader (stdlib only)
+# ============================================================================
+
+H2BIN_MAGIC = b"Q4H2BIN\x00"
+
+
+def load_h2bin_index(path: Path) -> tuple[dict, dict[str, dict]]:
+    with path.open("rb") as f:
+        magic = f.read(8)
+        if magic != H2BIN_MAGIC:
+            raise ValueError(f"Bad .h2bin magic in {path}: {magic!r}")
+        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+    tensors = hdr.pop("tensors", {})
+    return hdr, tensors
+
+
+# ============================================================================
 # Persistent CUDA Helper RPC Client
 # ============================================================================
 
@@ -599,6 +617,14 @@ class QuantHelperClient:
               q_off: int, sf_off: int, g_off: int, mode: str) -> dict:
         return self._rpc(f"NVFP4 {src_path} {src_off} {E} {N} {K} {q_off} {sf_off} {g_off} {mode}")["stats"]
 
+    def nvfp4_h(self, src_path: Path, src_off: int, E: int, N: int, K: int,
+                q_off: int, sf_off: int, g_off: int, mode: str,
+                h_path: Path, h_off: int, h_damp: float, h_power: float = 1.0) -> dict:
+        return self._rpc(
+            f"NVFP4_H {src_path} {src_off} {E} {N} {K} {q_off} {sf_off} {g_off} "
+            f"{mode} {h_path} {h_off} {h_damp:.9g} {h_power:.9g}"
+        )["stats"]
+
     def nvfp4_split(self, src_path: Path, src_off: int, E: int, N_half: int, K: int,
                     gq: int, gsf: int, gg: int, uq: int, usf: int, ug: int, mode: str) -> tuple[dict, dict]:
         d = self._rpc(
@@ -606,6 +632,71 @@ class QuantHelperClient:
             f"{gq} {gsf} {gg} {uq} {usf} {ug} {mode}"
         )
         return d["gate"], d["up"]
+
+    def nvfp4_split_h(self, src_path: Path, src_off: int, E: int, N_half: int, K: int,
+                      gq: int, gsf: int, gg: int, uq: int, usf: int, ug: int, mode: str,
+                      h_path: Path, h_off: int, h_damp: float, h_power: float = 1.0) -> tuple[dict, dict]:
+        d = self._rpc(
+            f"NVFP4_SPLIT_H {src_path} {src_off} {E} {N_half} {K} "
+            f"{gq} {gsf} {gg} {uq} {usf} {ug} {mode} {h_path} {h_off} {h_damp:.9g} {h_power:.9g}"
+        )
+        return d["gate"], d["up"]
+
+    def nvfp4_gptq(self, src_path: Path, src_off: int, E: int, N: int, K: int,
+                   q_off: int, sf_off: int, g_off: int, mode: str,
+                   h_path: Path, h_off: int, h_shared: bool, h_damp: float, g_headroom: float) -> dict:
+        return self._rpc(
+            f"NVFP4_GPTQ {src_path} {src_off} {E} {N} {K} {q_off} {sf_off} {g_off} "
+            f"{mode} {h_path} {h_off} {1 if h_shared else 0} {h_damp:.9g} {g_headroom:.9g}"
+        )["stats"]
+
+    def nvfp4_split_gptq(self, src_path: Path, src_off: int, E: int, N_half: int, K: int,
+                         gq: int, gsf: int, gg: int, uq: int, usf: int, ug: int, mode: str,
+                         h_path: Path, h_off: int, h_damp: float, g_headroom: float) -> tuple[dict, dict]:
+        d = self._rpc(
+            f"NVFP4_SPLIT_GPTQ {src_path} {src_off} {E} {N_half} {K} "
+            f"{gq} {gsf} {gg} {uq} {usf} {ug} {mode} {h_path} {h_off} {h_damp:.9g} {g_headroom:.9g}"
+        )
+        return d["gate"], d["up"]
+
+    def nvfp4_gptq_adapt(self, src_path: Path, src_off: int, E: int, N: int, K: int,
+                         q_off: int, sf_off: int, g_off: int, mode: str,
+                         h_path: Path, h_off: int, base_damp: float, g_headroom: float,
+                         cd_passes: int, max_err_cap: float, max_snr_drop: float) -> tuple[dict, float]:
+        d = self._rpc(
+            f"NVFP4_GPTQ_ADAPT {src_path} {src_off} {E} {N} {K} {q_off} {sf_off} {g_off} "
+            f"{mode} {h_path} {h_off} {base_damp:.9g} {g_headroom:.9g} {cd_passes} "
+            f"{max_err_cap:.9g} {max_snr_drop:.9g}"
+        )
+        return d["stats"], float(d["chosen_damp"])
+
+    def nvfp4_gptq_eb(self, src_path: Path, src_off: int, E: int, N: int, K: int,
+                      q_off: int, sf_off: int, g_off: int, mode: str,
+                      h_path: Path, h_off: int, neff_off: int,
+                      eb_n0: float, eb_min_n: float, h_damp: float, g_headroom: float,
+                      cd_passes: int, max_err_cap: float, max_snr_drop: float,
+                      diag_cap: float = 0.0) -> tuple[dict, int]:
+        d = self._rpc(
+            f"NVFP4_GPTQ_EB {src_path} {src_off} {E} {N} {K} {q_off} {sf_off} {g_off} "
+            f"{mode} {h_path} {h_off} {neff_off} {eb_n0:.9g} {eb_min_n:.9g} "
+            f"{h_damp:.9g} {g_headroom:.9g} {cd_passes} {max_err_cap:.9g} {max_snr_drop:.9g} {diag_cap:.9g}"
+        )
+        return d["stats"], int(d.get("mse_fallbacks", 0))
+
+    def nvfp4_split_cd_eb(self, src_path: Path, src_off: int, E: int, N_half: int, K: int,
+                          gq: int, gsf: int, gg: int, uq: int, usf: int, ug: int, mode: str,
+                          h_path: Path, h_layer_off: int, mu_layer_off: int,
+                          gu_diag_off: int, gu_mean_off: int, neff_off: int,
+                          eb_n0: float, eb_min_n: float, h_damp: float, g_headroom: float,
+                          cd_passes: int, corr_weight: float = 1.0, diag_cap: float = 0.0) -> tuple[dict, dict, int]:
+        d = self._rpc(
+            f"NVFP4_SPLIT_CD_EB {src_path} {src_off} {E} {N_half} {K} "
+            f"{gq} {gsf} {gg} {uq} {usf} {ug} {mode} {h_path} "
+            f"{h_layer_off} {mu_layer_off} {gu_diag_off} {gu_mean_off} {neff_off} "
+            f"{eb_n0:.9g} {eb_min_n:.9g} {h_damp:.9g} {g_headroom:.9g} {cd_passes} "
+            f"{corr_weight:.9g} {diag_cap:.9g}"
+        )
+        return d["gate"], d["up"], int(d.get("mse_fallbacks", 0))
 
     def fp8_row(self, src_path: Path, src_off: int, N: int, K: int,
                 q_off: int, grow_off: int) -> dict:
@@ -667,10 +758,48 @@ def convert_checkpoint(args: argparse.Namespace) -> None:
     ple_embedded = bool(args.ple_embedded)
     include_mtp = not bool(args.no_mtp)
 
+    h_diag_path = Path(args.hessian_diag).resolve() if args.hessian_diag else None
+    h_full_path = Path(args.hessian_full).resolve() if args.hessian_full else None
+    h_diag_meta: dict = {}
+    h_diag_idx: dict[str, dict] = {}
+    h_full_meta: dict = {}
+    h_full_idx: dict[str, dict] = {}
+    if h_diag_path is not None:
+        h_diag_meta, h_diag_idx = load_h2bin_index(h_diag_path)
+    if h_full_path is not None:
+        h_full_meta, h_full_idx = load_h2bin_index(h_full_path)
+
     print(f"[Q4GB10] Source:  {src_dir}", flush=True)
     print(f"[Q4GB10] Output:  {out_path}", flush=True)
     print(f"[Q4GB10] Recipe:  {recipe.upper()} (nvfp4_mode={args.nvfp4_mode}, "
           f"ple={'embedded' if ple_embedded else 'external'}, mtp={include_mtp})", flush=True)
+    if h_diag_path is not None:
+        print(f"[Q4GB10] H-Diag:  {h_diag_path} ({len(h_diag_idx)} entries, damp={args.hessian_damp}, "
+              f"cal_tokens={h_diag_meta.get('total_tokens', '?')})", flush=True)
+    if h_full_path is not None:
+        print(f"[Q4GB10] H-Full:  {h_full_path} ({len(h_full_idx)} entries, scope={args.gptq_scope}, "
+              f"damp={args.gptq_damp}, gu_damp={args.gptq_gu_damp}, down_damp={args.gptq_down_damp}, "
+              f"headroom={args.gptq_headroom}, cd={args.gptq_cd_passes}, gu_cd={args.gptq_gu_cd_passes}, "
+              f"eb_n0=({args.eb_n0_gu},{args.eb_n0_down}), min_n={args.eb_min_n}, "
+              f"adapt_caps=({args.gptq_max_err_cap},{args.gptq_max_snr_drop}))", flush=True)
+
+    def _layer_idx_of(tname: str) -> int | None:
+        marker = ".layers."
+        pos = tname.find(marker)
+        if pos < 0:
+            return None
+        rest = tname[pos + len(marker):]
+        dot = rest.find(".")
+        if dot <= 0:
+            return None
+        try:
+            return int(rest[:dot])
+        except ValueError:
+            return None
+
+    dense_mode = args.dense_nvfp4_mode or args.nvfp4_mode
+    chosen_damps: list[tuple[str, float]] = []
+    total_eb_fallbacks = 0
 
     src_tensors, shards = load_safetensors_index(src_dir)
     records, ple_shards, data_offset, file_size = build_plan(
@@ -702,23 +831,30 @@ def convert_checkpoint(args: argparse.Namespace) -> None:
     # Stats aggregation per family
     fam_stats: dict[str, dict[str, float]] = defaultdict(lambda: {
         "tensors": 0, "params": 0, "bytes": 0,
-        "sum_w2": 0.0, "sum_err2": 0.0, "max_abs_err": 0.0,
+        "sum_w2": 0.0, "sum_err2": 0.0, "sum_hw2": 0.0, "sum_herr2": 0.0,
+        "max_abs_err": 0.0,
         "zero_count": 0, "max_code_count": 0, "clipped_count": 0,
-        "quant_elems": 0,
+        "quant_elems": 0, "h_diag_hits": 0, "gptq_hits": 0,
     })
 
-    def record_quant_stats(rec: PlannedRecord, st: dict):
+    def record_quant_stats(rec: PlannedRecord, st: dict, used_mode: str = "unweighted"):
         fs = fam_stats[rec.family]
         fs["tensors"] += 1
         fs["params"] += prod(rec.logical_dims)
         fs["bytes"] += rec.data_length + rec.block_scale_length + rec.global_or_row_scale_length
         fs["sum_w2"] += float(st["sum_w2"])
         fs["sum_err2"] += float(st["sum_err2"])
+        fs["sum_hw2"] += float(st.get("sum_hw2", 0.0))
+        fs["sum_herr2"] += float(st.get("sum_herr2", 0.0))
         fs["max_abs_err"] = max(fs["max_abs_err"], float(st["max_abs_err"]))
         fs["zero_count"] += int(st["zero_count"])
         fs["max_code_count"] += int(st["max_code_count"])
         fs["clipped_count"] += int(st["clipped_count"])
         fs["quant_elems"] += int(st["n_elems"])
+        if used_mode == "diag":
+            fs["h_diag_hits"] += 1
+        elif used_mode == "gptq":
+            fs["gptq_hits"] += 1
 
     def record_plain_stats(rec: PlannedRecord):
         fs = fam_stats[rec.family]
@@ -768,16 +904,85 @@ def convert_checkpoint(args: argparse.Namespace) -> None:
                         rg, ru = recs[0], recs[1]
                         E, N_half, K = rg.logical_dims
                         if rg.dtype == Q4GB10_DTYPE_NVFP4:
-                            sg, su = helper.nvfp4_split(
-                                st.path, st.file_offset, E, N_half, K,
-                                rg.data_offset, rg.block_scale_offset, rg.global_or_row_scale_offset,
-                                ru.data_offset, ru.block_scale_offset, ru.global_or_row_scale_offset,
-                                args.nvfp4_mode,
+                            l_idx = _layer_idx_of(src_name)
+                            in_moe_range = (l_idx is not None and args.moe_min_layer <= l_idx <= args.moe_max_layer)
+                            base_prefix = src_name[:-len("gate_up_proj")]
+                            use_gu_eb = (
+                                h_full_path is not None
+                                and in_moe_range
+                                and args.gptq_scope in ("all_eb", "dense_gu_eb")
+                                and src_name in h_full_idx
+                                and (base_prefix + "mlp_in_mean") in h_full_idx
+                                and (base_prefix + "gu_diag_raw") in h_full_idx
+                                and (base_prefix + "gu_mean_raw") in h_full_idx
+                                and (base_prefix + "expert_neff") in h_full_idx
                             )
+                            use_gptq = (
+                                not use_gu_eb
+                                and h_full_path is not None
+                                and in_moe_range
+                                and args.gptq_scope in ("all", "dense_gu")
+                                and src_name in h_full_idx
+                                and h_full_idx[src_name].get("shape") == [K, K]
+                            )
+                            use_diag = (
+                                not use_gu_eb
+                                and not use_gptq
+                                and h_diag_path is not None
+                                and src_name in h_diag_idx
+                                and h_diag_idx[src_name].get("shape") == [E, K]
+                            )
+                            if use_gu_eb:
+                                sg, su, fb = helper.nvfp4_split_cd_eb(
+                                    st.path, st.file_offset, E, N_half, K,
+                                    rg.data_offset, rg.block_scale_offset, rg.global_or_row_scale_offset,
+                                    ru.data_offset, ru.block_scale_offset, ru.global_or_row_scale_offset,
+                                    args.nvfp4_mode, h_full_path,
+                                    int(h_full_idx[src_name]["offset"]),
+                                    int(h_full_idx[base_prefix + "mlp_in_mean"]["offset"]),
+                                    int(h_full_idx[base_prefix + "gu_diag_raw"]["offset"]),
+                                    int(h_full_idx[base_prefix + "gu_mean_raw"]["offset"]),
+                                    int(h_full_idx[base_prefix + "expert_neff"]["offset"]),
+                                    args.eb_n0_gu, args.eb_min_n,
+                                    args.gptq_gu_damp if args.gptq_gu_damp is not None else args.gptq_damp,
+                                    args.gptq_headroom, args.gptq_gu_cd_passes,
+                                    args.eb_gu_corr_weight, args.eb_diag_cap,
+                                )
+                                total_eb_fallbacks += fb
+                                used_m = "gptq"
+                            elif use_gptq:
+                                sg, su = helper.nvfp4_split_gptq(
+                                    st.path, st.file_offset, E, N_half, K,
+                                    rg.data_offset, rg.block_scale_offset, rg.global_or_row_scale_offset,
+                                    ru.data_offset, ru.block_scale_offset, ru.global_or_row_scale_offset,
+                                    args.nvfp4_mode,
+                                    h_full_path, int(h_full_idx[src_name]["offset"]),
+                                    args.gptq_gu_damp if args.gptq_gu_damp is not None else args.gptq_damp,
+                                    args.gptq_headroom,
+                                )
+                                used_m = "gptq"
+                            elif use_diag:
+                                sg, su = helper.nvfp4_split_h(
+                                    st.path, st.file_offset, E, N_half, K,
+                                    rg.data_offset, rg.block_scale_offset, rg.global_or_row_scale_offset,
+                                    ru.data_offset, ru.block_scale_offset, ru.global_or_row_scale_offset,
+                                    args.nvfp4_mode,
+                                    h_diag_path, int(h_diag_idx[src_name]["offset"]),
+                                    args.hessian_damp, args.hessian_power,
+                                )
+                                used_m = "diag"
+                            else:
+                                sg, su = helper.nvfp4_split(
+                                    st.path, st.file_offset, E, N_half, K,
+                                    rg.data_offset, rg.block_scale_offset, rg.global_or_row_scale_offset,
+                                    ru.data_offset, ru.block_scale_offset, ru.global_or_row_scale_offset,
+                                    args.nvfp4_mode,
+                                )
+                                used_m = "unweighted"
                             rg.crc32 = int(sg["crc32"])
                             ru.crc32 = int(su["crc32"])
-                            record_quant_stats(rg, sg)
-                            record_quant_stats(ru, su)
+                            record_quant_stats(rg, sg, used_m)
+                            record_quant_stats(ru, su, used_m)
                         else:
                             gc, uc = helper.copy_split_bf16(
                                 st.path, st.file_offset, E, N_half, K,
@@ -798,13 +1003,99 @@ def convert_checkpoint(args: argparse.Namespace) -> None:
                         else:
                             E = 1
                             N, K = rec.logical_dims
-                        qst = helper.nvfp4(
-                            st.path, st.file_offset, E, N, K,
-                            rec.data_offset, rec.block_scale_offset, rec.global_or_row_scale_offset,
-                            args.nvfp4_mode,
+                        f_entry = h_full_idx.get(rec.name) if h_full_path is not None else None
+                        d_entry = h_diag_idx.get(rec.name) if h_diag_path is not None else None
+                        l_idx = _layer_idx_of(rec.name)
+                        in_moe_range = (l_idx is not None and args.moe_min_layer <= l_idx <= args.moe_max_layer)
+                        want_dense_adapt = (
+                            f_entry is not None
+                            and rec.rank == 2
+                            and f_entry.get("shape") == [K, K]
+                            and (
+                                args.gptq_scope in ("dense_adapt", "dense_eb", "dense_gu_eb", "all_eb")
+                                or args.gptq_cd_passes > 0
+                                or args.gptq_max_err_cap > 0.0
+                                or args.gptq_max_snr_drop > 0.0
+                            )
                         )
+                        want_down_eb = (
+                            f_entry is not None
+                            and rec.rank == 3
+                            and in_moe_range
+                            and f_entry.get("shape") == [E, K, K]
+                            and args.gptq_scope in ("dense_eb", "all_eb")
+                            and (rec.name[:-len("down_proj")] + "expert_neff") in h_full_idx
+                        )
+                        want_gptq = (
+                            not want_dense_adapt
+                            and not want_down_eb
+                            and f_entry is not None
+                            and (
+                                (rec.rank == 2 and args.gptq_scope in ("all", "dense", "dense_gu"))
+                                or (rec.rank == 3 and in_moe_range and args.gptq_scope == "all")
+                            )
+                        )
+                        if want_dense_adapt:
+                            qst, cdamp = helper.nvfp4_gptq_adapt(
+                                st.path, st.file_offset, E, N, K,
+                                rec.data_offset, rec.block_scale_offset, rec.global_or_row_scale_offset,
+                                dense_mode, h_full_path, int(f_entry["offset"]),
+                                args.gptq_damp, args.gptq_headroom, args.gptq_cd_passes,
+                                args.gptq_max_err_cap, args.gptq_max_snr_drop,
+                            )
+                            chosen_damps.append((rec.name, cdamp))
+                            used_m = "gptq"
+                        elif want_down_eb:
+                            neff_key = rec.name[:-len("down_proj")] + "expert_neff"
+                            qst, fb = helper.nvfp4_gptq_eb(
+                                st.path, st.file_offset, E, N, K,
+                                rec.data_offset, rec.block_scale_offset, rec.global_or_row_scale_offset,
+                                args.nvfp4_mode, h_full_path, int(f_entry["offset"]),
+                                int(h_full_idx[neff_key]["offset"]),
+                                args.eb_n0_down, args.eb_min_n, args.gptq_down_damp,
+                                args.gptq_headroom, args.gptq_down_cd_passes,
+                                args.gptq_down_max_err_cap, args.gptq_down_max_snr_drop,
+                                args.eb_diag_cap,
+                            )
+                            total_eb_fallbacks += fb
+                            used_m = "gptq"
+                        elif want_gptq:
+                            f_shape = f_entry.get("shape")
+                            if f_shape == [K, K]:
+                                qst = helper.nvfp4_gptq(
+                                    st.path, st.file_offset, E, N, K,
+                                    rec.data_offset, rec.block_scale_offset, rec.global_or_row_scale_offset,
+                                    args.nvfp4_mode, h_full_path, int(f_entry["offset"]),
+                                    True, args.gptq_damp, args.gptq_headroom,
+                                )
+                                used_m = "gptq"
+                            elif f_shape == [E, K, K]:
+                                qst = helper.nvfp4_gptq(
+                                    st.path, st.file_offset, E, N, K,
+                                    rec.data_offset, rec.block_scale_offset, rec.global_or_row_scale_offset,
+                                    args.nvfp4_mode, h_full_path, int(f_entry["offset"]),
+                                    False, args.gptq_down_damp, args.gptq_headroom,
+                                )
+                                used_m = "gptq"
+                            else:
+                                raise ValueError(f"Unexpected H_full shape {f_shape} for {rec.name} (E={E}, K={K})")
+                        elif d_entry is not None and d_entry.get("shape") in ([K], [E, K]):
+                            qst = helper.nvfp4_h(
+                                st.path, st.file_offset, E, N, K,
+                                rec.data_offset, rec.block_scale_offset, rec.global_or_row_scale_offset,
+                                args.nvfp4_mode, h_diag_path, int(d_entry["offset"]),
+                                args.hessian_damp, args.hessian_power,
+                            )
+                            used_m = "diag"
+                        else:
+                            qst = helper.nvfp4(
+                                st.path, st.file_offset, E, N, K,
+                                rec.data_offset, rec.block_scale_offset, rec.global_or_row_scale_offset,
+                                args.nvfp4_mode,
+                            )
+                            used_m = "unweighted"
                         rec.crc32 = int(qst["crc32"])
-                        record_quant_stats(rec, qst)
+                        record_quant_stats(rec, qst, used_m)
                     elif rec.dtype == Q4GB10_DTYPE_FP8_ROW:
                         N, K = rec.logical_dims
                         qst = helper.fp8_row(
@@ -882,7 +1173,19 @@ def convert_checkpoint(args: argparse.Namespace) -> None:
     hflags = Q4GB10_HFLAG_PLE_EMBEDDED if ple_embedded else Q4GB10_HFLAG_PLE_EXTERNAL
     if include_mtp:
         hflags |= Q4GB10_HFLAG_HAS_MTP
-    cal_id = f"q4gb10-v1:recipe={recipe}:nvfp4_mode={args.nvfp4_mode}:weight-only".encode("utf-8")
+    cal_desc = "weight-only"
+    if h_full_path is not None:
+        cal_desc = (
+            f"gptq({args.gptq_scope},d={args.gptq_damp},gd={args.gptq_gu_damp},dd={args.gptq_down_damp},"
+            f"hr={args.gptq_headroom},cd={args.gptq_cd_passes},gcd={args.gptq_gu_cd_passes},"
+            f"dcd={args.gptq_down_cd_passes},n0={args.eb_n0_gu}/{args.eb_n0_down},"
+            f"cap={args.gptq_max_err_cap}/{args.gptq_max_snr_drop})"
+        )
+        if h_diag_path is not None:
+            cal_desc += f"+hdiag(d={args.hessian_damp})"
+    elif h_diag_path is not None:
+        cal_desc = f"hdiag(d={args.hessian_damp},tok={h_diag_meta.get('total_tokens', 0)})"
+    cal_id = f"q4gb10-v1:recipe={recipe}:nvfp4_mode={args.nvfp4_mode}:{cal_desc}".encode("utf-8")
     header_bytes = HEADER_STRUCT.pack(
         Q4GB10_MAGIC,
         Q4GB10_VERSION,
@@ -915,8 +1218,8 @@ def convert_checkpoint(args: argparse.Namespace) -> None:
           f"({file_size / (1024**3):.3f} GiB / {file_size / 1e9:.3f} GB) | Wall={wall:.2f}s")
     print("=" * 96)
     print(f"{'Family':10s} {'Recs':>5s} {'Dtype':>8s} {'Params':>15s} {'Stored MB':>10s} "
-          f"{'SNR(dB)':>9s} {'MaxErr':>10s} {'Zero%':>7s} {'Clip%':>7s}")
-    print("-" * 96)
+          f"{'SNR(dB)':>9s} {'H-SNR':>8s} {'MaxErr':>10s} {'Zero%':>7s} {'Clip%':>7s} {'Cal':>8s}")
+    print("-" * 112)
 
     dtype_by_fam: dict[str, set[str]] = defaultdict(set)
     for r in records:
@@ -930,17 +1233,33 @@ def convert_checkpoint(args: argparse.Namespace) -> None:
         if fs["quant_elems"] > 0 and fs["sum_err2"] > 0.0:
             snr = 10.0 * math.log10(fs["sum_w2"] / fs["sum_err2"])
             snr_s = f"{snr:9.3f}"
+            if fs["sum_hw2"] > 0.0 and fs["sum_herr2"] > 0.0:
+                hsnr_s = f"{10.0 * math.log10(fs['sum_hw2'] / fs['sum_herr2']):8.3f}"
+            else:
+                hsnr_s = "       -"
             me_s = f"{fs['max_abs_err']:10.5f}"
             zf_s = f"{100.0 * fs['zero_count'] / fs['quant_elems']:6.2f}%"
             cf_s = f"{100.0 * fs['clipped_count'] / fs['quant_elems']:6.2f}%"
+            cal_s = f"G{int(fs['gptq_hits'])}/H{int(fs['h_diag_hits'])}"
         else:
             snr_s = "    exact"
+            hsnr_s = "       -"
             me_s = "         0"
             zf_s = "      -"
             cf_s = "      -"
+            cal_s = "       -"
         print(f"{fam:10s} {int(fs['tensors']):5d} {dt_str:>8s} {int(fs['params']):15,d} "
-              f"{fs['bytes'] / 1e6:10.2f} {snr_s} {me_s} {zf_s} {cf_s}")
-    print("=" * 96, flush=True)
+              f"{fs['bytes'] / 1e6:10.2f} {snr_s} {hsnr_s} {me_s} {zf_s} {cf_s} {cal_s:>8s}")
+    print("=" * 112, flush=True)
+    if chosen_damps:
+        d_vals = [d for _, d in chosen_damps]
+        bumped = [(n.replace("model.language_model.", ""), d) for n, d in chosen_damps if d > args.gptq_damp * 1.01]
+        print(f"[ADAPTIVE DAMP] {len(chosen_damps)} dense matrices: min={min(d_vals):.4g}, "
+              f"med={sorted(d_vals)[len(d_vals)//2]:.4g}, max={max(d_vals):.4g}, bumped={len(bumped)}", flush=True)
+        for bn, bd in bumped[:12]:
+            print(f"  bumped {bn:44s} -> damp={bd:.4g}", flush=True)
+    if total_eb_fallbacks > 0:
+        print(f"[EB SHRINKAGE] total rare-expert unweighted MSE fallbacks: {total_eb_fallbacks}", flush=True)
 
 
 # ============================================================================
@@ -1121,6 +1440,47 @@ def main() -> int:
     ap.add_argument("--out", help="Output .q4gb10 file path")
     ap.add_argument("--recipe", default="c", choices=["c", "b_plus", "b_plus_safe", "b", "a", "bf16"], help="Quantization recipe")
     ap.add_argument("--nvfp4-mode", default="mse", choices=["mse", "exact", "amax6"], help="NVFP4 scale search mode")
+    ap.add_argument("--hessian-diag", default=None, help="Path to diagonal activation-Hessian .h2bin file")
+    ap.add_argument("--hessian-full", default=None, help="Path to full activation-Hessian .h2bin file (enables Block-16 GPTQ)")
+    ap.add_argument("--hessian-damp", type=float, default=0.01, help="Diagonal Hessian damping ratio (added after mean=1 norm)")
+    ap.add_argument("--hessian-power", type=float, default=1.0, help="Exponent applied to normalized diagonal Hessian (e.g. 0.5 for sqrt(H))")
+    ap.add_argument("--gptq-damp", type=float, default=0.01, help="GPTQ Cholesky damping ratio for dense / layer-shared Hessians")
+    ap.add_argument("--gptq-gu-damp", type=float, default=None, help="Optional separate GPTQ damping ratio for MoE gate_up_proj (defaults to --gptq-damp)")
+    ap.add_argument("--gptq-down-damp", type=float, default=0.05, help="GPTQ Cholesky damping ratio for per-expert MoE down_proj Hessians")
+    ap.add_argument("--gptq-headroom", type=float, default=1.10, help="NVFP4 global scale headroom multiplier for GPTQ weight updates")
+    ap.add_argument("--gptq-scope", default="all",
+                    choices=["all", "dense", "dense_gu", "dense_adapt", "dense_eb", "dense_gu_eb", "all_eb"],
+                    help="Which NVFP4 tensors use full-Hessian GPTQ/CD when --hessian-full is supplied")
+    ap.add_argument("--dense-nvfp4-mode", default=None, choices=["mse", "exact", "amax6"],
+                    help="Optional NVFP4 scale search mode override for dense 2D tensors")
+    ap.add_argument("--gptq-cd-passes", type=int, default=0,
+                    help="Post-GPTQ Block-16 Coordinate Descent refinement passes for dense 2D tensors")
+    ap.add_argument("--gptq-gu-cd-passes", type=int, default=2,
+                    help="Block-16 Coordinate Descent passes for EB-shrunk MoE gate_up_proj")
+    ap.add_argument("--gptq-down-cd-passes", type=int, default=0,
+                    help="Post-GPTQ Block-16 Coordinate Descent passes for EB-shrunk MoE down_proj")
+    ap.add_argument("--gptq-max-err-cap", type=float, default=0.0,
+                    help="Adaptive dense GPTQ max_abs_err cap (0 = disabled)")
+    ap.add_argument("--gptq-max-snr-drop", type=float, default=0.0,
+                    help="Adaptive dense GPTQ max weight-SNR drop in dB vs unweighted MSE (0 = disabled)")
+    ap.add_argument("--gptq-down-max-err-cap", type=float, default=0.0,
+                    help="Adaptive down_proj EB-GPTQ max_abs_err cap (0 = disabled)")
+    ap.add_argument("--gptq-down-max-snr-drop", type=float, default=0.0,
+                    help="Adaptive down_proj EB-GPTQ max weight-SNR drop in dB (0 = disabled)")
+    ap.add_argument("--eb-n0-down", type=float, default=512.0,
+                    help="Empirical-Bayes shrinkage prior N_0 (Kish N_eff) for MoE down_proj")
+    ap.add_argument("--eb-n0-gu", type=float, default=512.0,
+                    help="Empirical-Bayes shrinkage prior N_0 (Kish N_eff) for MoE gate_up_proj")
+    ap.add_argument("--eb-min-n", type=float, default=16.0,
+                    help="Minimum Kish N_eff below which experts fall back to unweighted MSE")
+    ap.add_argument("--eb-gu-corr-weight", type=float, default=1.0,
+                    help="Weight on layer-global off-diagonal correlation C_layer in gate_up EB-CD (0.0 = pure per-expert mean+diag)")
+    ap.add_argument("--eb-diag-cap", type=float, default=0.0,
+                    help="PSD congruence winsorization cap on normalized diagonal Hessian entries (e.g. 16.0; 0 = disabled)")
+    ap.add_argument("--moe-min-layer", type=int, default=0,
+                    help="Minimum MoE layer index (0..39) to calibrate with GPTQ/EB")
+    ap.add_argument("--moe-max-layer", type=int, default=39,
+                    help="Maximum MoE layer index (0..39) to calibrate with GPTQ/EB")
     ple_grp = ap.add_mutually_exclusive_group()
     ple_grp.add_argument("--ple-external", action="store_true", default=True,
                          help="Keep 40.96 GB PLE ngram table external in HF safetensors shards (default)")

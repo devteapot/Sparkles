@@ -23,6 +23,7 @@
 #include "qwen4_bpe.h"
 #include "qwen4_backend.h"
 #include "core/sparkles_registry.h"
+#include "core/steering_svec.h"
 #include "sparkles_jinja.h"
 #include "sparkles_json.h"
 #include "sparkles_scheduler.h"
@@ -3213,8 +3214,8 @@ static void test_multi_model_registry_and_backend_boundary() {
     const BackendFactory* f_bad = reg.resolve("nonexistent_arch", "/tmp/dummy.q4gb10", err);
     assert(f_bad == nullptr && err.find("Unknown --arch") != std::string::npos);
 
-    /* Validate Qwen4 CLI argument parser accepts valid flags and rejects unknown flags */
-    assert(f_auto->validate_options({"--kv-nvfp4", "--gdn-state-bf16", "--mtp", "1", "--suffix-spec"}, err));
+    /* Validate Qwen4 CLI argument parser accepts valid flags (including --no-mtp-tier) and rejects unknown flags */
+    assert(f_auto->validate_options({"--kv-nvfp4", "--gdn-state-bf16", "--mtp", "1", "--suffix-spec", "--no-mtp-tier"}, err));
     assert(!f_auto->validate_options({"--definitely-not-a-valid-flag"}, err));
     assert(err.find("Unknown option") != std::string::npos);
 
@@ -3270,6 +3271,1565 @@ static void test_multi_model_registry_and_backend_boundary() {
            mock.copy_page_calls, mock.max_decode_batch_seen);
 }
 
+/* ============================================================================
+ * Test 17: Seamless Speculative Tier Transitions (Exp 10-A1)
+ *   - 17A: Drain B=8 (Batched MTP-1) -> B=4 (Batched BLOCK_SPEC) -> B=1 (BLOCK_SPEC) (Greedy bit-exact)
+ *   - 17B: Ramp-up & drain B=1 (BLOCK_SPEC) -> B=6 (Batched MTP-1) -> B=3 (BLOCK_SPEC) (Greedy bit-exact)
+ *   - 17C: Mixed T=0.0/T=0.6 seeded exact parity across BOTH tier transitions + 0 KV page leaks!
+ * ============================================================================ */
+static void test_speculative_tier_transitions() {
+    printf("[Test 17] Seamless Speculative Tier Transitions (B=8->4->1 & B=1->6->3, Greedy + Mixed T=0/T=0.6)...\n");
+
+    const uint32_t V = 5u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+    sm.cfg.ple_eos_id     = (int32_t)(V + 12u);
+
+    /* Build De Bruijn sequence B(5, 3) (125 tokens) so EVERY possible 3-gram over [0..4]
+     * appears in each prompt followed by >= 4 tokens -> 100% guaranteed SuffixIndex BLOCK_SPEC
+     * activation on B=1..4 at ANY decode step (greedy OR stochastic, even after B=8 MTP-1)! */
+    std::vector<int32_t> debruijn;
+    {
+        std::vector<int32_t> a(V * 3u, 0);
+        std::function<void(uint32_t, uint32_t)> db = [&](uint32_t t, uint32_t p) {
+            if (t > 3u) {
+                if (3u % p == 0u) {
+                    for (uint32_t j = 1u; j <= p; ++j) debruijn.push_back(a[j]);
+                }
+            } else {
+                a[t] = a[t - p];
+                db(t + 1u, p);
+                for (uint32_t j = (uint32_t)a[t - p] + 1u; j < V; ++j) {
+                    a[t] = (int32_t)j;
+                    db(t + 1u, t);
+                }
+            }
+        };
+        db(1u, 1u);
+        assert(debruijn.size() == V * V * V);
+    }
+    std::vector<std::vector<int32_t>> prompts(8);
+    for (int i = 0; i < 8; ++i) {
+        const size_t rot = (size_t)i * 17u % debruijn.size();
+        prompts[i].reserve(debruijn.size() + 16u);
+        for (size_t k = 0u; k < debruijn.size(); ++k) {
+            prompts[i].push_back(debruijn[(rot + k) % debruijn.size()]);
+        }
+        /* Append 8 wrap-around tokens so even the last 3-gram has >= 5 continuation tokens! */
+        for (size_t k = 0u; k < 8u; ++k) {
+            prompts[i].push_back(debruijn[(rot + k) % debruijn.size()]);
+        }
+    }
+
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_fp8         = true;
+    o_ref.paged_kv       = false;
+    o_ref.gdn_state_bf16 = false;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+    assert(eng_ref != nullptr);
+
+    const uint32_t MAX_REF = 64u;
+    std::vector<std::vector<int32_t>> greedy_refs(8);
+    for (int i = 0; i < 8; ++i) {
+        assert(qwen4_engine_generate(eng_ref, prompts[i], MAX_REF, greedy_refs[i]));
+        assert(greedy_refs[i].size() == MAX_REF);
+    }
+
+    Qwen4RuntimeOptions o_srv{};
+    o_srv.max_ctx          = 512u;
+    o_srv.max_batch        = 8u;
+    o_srv.prefill_chunk    = 1024u;
+    o_srv.kv_fp8           = true;
+    o_srv.paged_kv         = true;
+    o_srv.kv_pool_pages    = 512u;
+    o_srv.gdn_state_bf16   = false;
+    o_srv.suffix_spec      = true;
+    o_srv.suffix_min_match = 3u;
+    o_srv.mtp_depth        = 1u;
+    o_srv.use_cuda_graph   = true;
+    Qwen4Engine* eng_srv = sm.create_engine(o_srv);
+    assert(eng_srv != nullptr);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 1024u;
+    scfg.mixed_prefill_quantum  = 256u;
+    scfg.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched(make_qwen4_backend_view(eng_srv), scfg);
+
+    /* 17A: Drain B=8 (MTP-1) -> B=4 (BLOCK_SPEC) -> B=1 (BLOCK_SPEC), greedy bit-exact */
+    {
+        const uint32_t lens[8] = {64u, 22u, 22u, 22u, 8u, 8u, 8u, 8u};
+        std::vector<std::shared_ptr<RequestHandle>> hs(8);
+        for (int i = 0; i < 8; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = prompts[i];
+            r.max_tokens    = lens[i];
+            r.ignore_eos    = true;
+            hs[i] = sched.submit(std::move(r));
+        }
+        bool saw_b8 = false, saw_b4 = false, saw_b1 = false;
+        while (sched.has_pending_work()) {
+            sched.step_once();
+            const SchedulerStats st = sched.stats();
+            if (st.decoding_slots >= 5u) saw_b8 = true;
+            if (st.decoding_slots >= 2u && st.decoding_slots <= 4u) saw_b4 = true;
+            if (st.decoding_slots == 1u) saw_b1 = true;
+        }
+        const SchedulerStats st = sched.stats();
+        if (!(saw_b8 && saw_b4 && saw_b1)) {
+            fprintf(stderr, "17A tier flags: b8=%d b4=%d b1=%d mtp=%llu df=%llu\n",
+                    (int)saw_b8, (int)saw_b4, (int)saw_b1,
+                    (unsigned long long)st.spec_batch_mtp_steps,
+                    (unsigned long long)st.spec_dflash2_steps);
+            fflush(stderr);
+            assert(false);
+        }
+        assert(st.spec_batch_mtp_steps > 0u);
+        assert(st.spec_dflash2_steps > 0u);
+        for (int i = 0; i < 8; ++i) {
+            std::vector<int32_t> got = collect_tokens(hs[i]);
+            std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)lens[i]);
+            if (got != exp) {
+                fprintf(stderr, "17A mismatch req %d (len=%zu): ", i, got.size());
+                for (size_t k = 0; k < got.size(); ++k) {
+                    if (got[k] != exp[k]) {
+                        fprintf(stderr, "first diff k=%zu got=%d exp=%d\n", k, got[k], exp[k]);
+                        break;
+                    }
+                }
+                fflush(stderr);
+                assert(false);
+            }
+        }
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+    }
+
+    /* 17B: Ramp-up & drain B=1 (BLOCK_SPEC, lazy MTP stash) -> B=6 (MTP-1 flush & run) -> B=3 (BLOCK_SPEC), greedy bit-exact */
+    {
+        const uint64_t df_0  = sched.stats().spec_dflash2_steps;
+        const uint64_t mtp_0 = sched.stats().spec_batch_mtp_steps;
+
+        RequestSpec r0{};
+        r0.prompt_tokens = prompts[0];
+        r0.max_tokens    = 36u;
+        r0.ignore_eos    = true;
+        std::vector<std::shared_ptr<RequestHandle>> hs(6);
+        hs[0] = sched.submit(std::move(r0));
+
+        /* Advance B=1 on slot 0 until >= 2 BLOCK_SPEC steps have accumulated lazy MTP pending rows */
+        while (sched.has_pending_work() && (sched.stats().spec_dflash2_steps - df_0) < 2u) {
+            sched.step_once();
+        }
+        const uint64_t df_after_b1 = sched.stats().spec_dflash2_steps;
+        assert(df_after_b1 >= df_0 + 2u);
+
+        /* Inject 5 new requests -> B ramps up to 6 (MTP-1), then drains to B=3 (BLOCK_SPEC)! */
+        const uint32_t lens[6] = {36u, 26u, 26u, 10u, 10u, 10u};
+        for (int i = 1; i < 6; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = prompts[i];
+            r.max_tokens    = lens[i];
+            r.ignore_eos    = true;
+            hs[i] = sched.submit(std::move(r));
+        }
+        uint64_t df_at_b6 = df_after_b1;
+        bool saw_mtp_b6 = false;
+        while (sched.has_pending_work()) {
+            sched.step_once();
+            const SchedulerStats st = sched.stats();
+            if (st.spec_batch_mtp_steps > mtp_0 && !saw_mtp_b6) {
+                saw_mtp_b6 = true;
+                df_at_b6 = st.spec_dflash2_steps;
+            }
+        }
+        const SchedulerStats st = sched.stats();
+        assert(saw_mtp_b6 && st.spec_batch_mtp_steps > mtp_0);
+        assert(st.spec_dflash2_steps > df_at_b6); /* Resumed BLOCK_SPEC on B=3 drain! */
+        for (int i = 0; i < 6; ++i) {
+            std::vector<int32_t> got = collect_tokens(hs[i]);
+            std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)lens[i]);
+            assert(got == exp);
+        }
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+    }
+
+    /* 17C: Mixed T=0.0/T=0.6 seeded exact parity on B=8->4->1 AND B=1->6->3 */
+    {
+        auto run_mixed_b8_drain = [&](std::vector<std::vector<int32_t>>& outs, uint64_t& d_mtp, uint64_t& d_df) {
+            const uint32_t lens[8] = {28u, 18u, 18u, 18u, 8u, 8u, 8u, 8u};
+            const uint64_t m0 = sched.stats().spec_batch_mtp_steps;
+            const uint64_t f0 = sched.stats().spec_dflash2_steps;
+            std::vector<std::shared_ptr<RequestHandle>> hs(8);
+            for (int i = 0; i < 8; ++i) {
+                RequestSpec r{};
+                r.prompt_tokens = prompts[i];
+                r.max_tokens    = lens[i];
+                r.ignore_eos    = true;
+                if ((i & 1) == 1) {
+                    r.sampling.temperature = 0.6f;
+                    r.sampling.top_p       = 0.95f;
+                    r.sampling.seed        = 7000ull + (uint64_t)i;
+                }
+                hs[i] = sched.submit(std::move(r));
+            }
+            while (sched.has_pending_work()) sched.step_once();
+            outs.resize(8);
+            for (int i = 0; i < 8; ++i) outs[i] = collect_tokens(hs[i]);
+            d_mtp = sched.stats().spec_batch_mtp_steps - m0;
+            d_df  = sched.stats().spec_dflash2_steps - f0;
+            sched.clear_caches();
+            assert(sched.stats().kv_pages_used == 0u);
+        };
+
+        std::vector<std::vector<int32_t>> run1, run2;
+        uint64_t m1 = 0u, f1 = 0u, m2 = 0u, f2 = 0u;
+        run_mixed_b8_drain(run1, m1, f1);
+        run_mixed_b8_drain(run2, m2, f2);
+        assert(m1 > 0u && f1 > 0u && m2 > 0u && f2 > 0u);
+        for (int i = 0; i < 8; ++i) {
+            assert(run1[i] == run2[i]); /* 100% deterministic greedy & seeded stochastic parity! */
+            if ((i & 1) == 0) {
+                std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)run1[i].size());
+                assert(run1[i] == exp);
+            }
+        }
+    }
+
+    qwen4_engine_free(eng_srv);
+    qwen4_engine_free(eng_ref);
+    printf("  PASS (17A B=8->4->1 greedy exact, 17B B=1->6->3 lazy-MTP flush exact, 17C mixed T=0/T=0.6 seeded exact, 0 page leaks!)\n");
+}
+
+/* ============================================================================
+ * Test 18: Stochastic Verify CUDA Graph Pre-Capture Warmup Verification (Exp 10-A2)
+ *   - Verifies zero lazy captures (lazy_graph_captures == 0) on first-ever T>0
+ *     c1 BLOCK_SPEC, c4 BLOCK_SPEC, and c8 Batched MTP-1 waves after warmup!
+ * ============================================================================ */
+static void test_stochastic_graph_precapture_warmup() {
+    printf("[Test 18] Stochastic Verify Graph Pre-Capture Warmup (0 Lazy Captures on Cold T>0 c1/c4/c8)...\n");
+
+    const uint32_t V = 6u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    std::vector<int32_t> debruijn;
+    {
+        std::vector<int32_t> a(V * 3u, 0);
+        std::function<void(uint32_t, uint32_t)> db = [&](uint32_t t, uint32_t p) {
+            if (t > 3u) {
+                if (3u % p == 0u) {
+                    for (uint32_t j = 1u; j <= p; ++j) debruijn.push_back(a[j]);
+                }
+            } else {
+                a[t] = a[t - p];
+                db(t + 1u, p);
+                for (uint32_t j = (uint32_t)a[t - p] + 1u; j < V; ++j) {
+                    a[t] = (int32_t)j;
+                    db(t + 1u, t);
+                }
+            }
+        };
+        db(1u, 1u);
+    }
+    std::vector<std::vector<int32_t>> prompts(8);
+    for (int i = 0; i < 8; ++i) {
+        const size_t rot = (size_t)i * 29u % debruijn.size();
+        for (size_t k = 0u; k < debruijn.size(); ++k) {
+            prompts[i].push_back(debruijn[(rot + k) % debruijn.size()]);
+        }
+        for (size_t k = 0u; k < 8u; ++k) {
+            prompts[i].push_back(debruijn[(rot + k) % debruijn.size()]);
+        }
+    }
+
+    /* 18A: Tiered Suffix BLOCK_SPEC (c1..c4) + Batched MTP-1 (c5..c8) engine */
+    Qwen4RuntimeOptions o_tier{};
+    o_tier.max_ctx          = 512u;
+    o_tier.max_batch        = 8u;
+    o_tier.prefill_chunk    = 1024u;
+    o_tier.kv_fp8           = true;
+    o_tier.indexer_fp8      = true;
+    o_tier.paged_kv         = true;
+    o_tier.kv_pool_pages    = 512u;
+    o_tier.gdn_state_bf16   = true;
+    o_tier.suffix_spec      = true;
+    o_tier.suffix_min_match = 3u;
+    o_tier.mtp_depth        = 1u;
+    o_tier.use_cuda_graph   = true;
+    Qwen4Engine* eng_tier = sm.create_engine(o_tier);
+    assert(eng_tier != nullptr);
+
+    double warmup_ms = -1.0;
+    assert(qwen4_engine_warmup_serving_graphs(eng_tier, &warmup_ms));
+    assert(warmup_ms >= 0.0);
+    assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 1024u;
+    scfg.mixed_prefill_quantum  = 256u;
+    scfg.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched(make_qwen4_backend_view(eng_tier), scfg);
+
+    /* Cold c1 T=0.6 (slot 0 BLOCK_SPEC stochastic) */
+    {
+        RequestSpec r{};
+        r.prompt_tokens        = prompts[0];
+        r.max_tokens           = 16u;
+        r.ignore_eos           = true;
+        r.sampling.temperature = 0.6f;
+        r.sampling.top_p       = 0.95f;
+        r.sampling.seed        = 8101ull;
+        auto h = sched.submit(std::move(r));
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(h).size() == 16u);
+        assert(sched.stats().spec_dflash2_steps > 0u);
+        assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
+        sched.clear_caches();
+    }
+
+    /* Cold c4 mixed T=0.0/T=0.6 (batched B=4 BLOCK_SPEC stochastic) */
+    {
+        const uint64_t df0 = sched.stats().spec_dflash2_steps;
+        std::vector<std::shared_ptr<RequestHandle>> hs(4);
+        for (int i = 0; i < 4; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = prompts[i];
+            r.max_tokens    = 14u;
+            r.ignore_eos    = true;
+            if (i >= 2) {
+                r.sampling.temperature = 0.6f;
+                r.sampling.top_p       = 0.95f;
+                r.sampling.seed        = 8200ull + (uint64_t)i;
+            }
+            hs[i] = sched.submit(std::move(r));
+        }
+        while (sched.has_pending_work()) sched.step_once();
+        for (int i = 0; i < 4; ++i) assert(collect_tokens(hs[i]).size() == 14u);
+        assert(sched.stats().spec_dflash2_steps > df0);
+        assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
+        sched.clear_caches();
+    }
+
+    /* Cold c8 mixed T=0.0/T=0.6 (batched B=8..5 MTP-1 stochastic + B=4..2 BLOCK_SPEC drain) */
+    {
+        const uint64_t m0 = sched.stats().spec_batch_mtp_steps;
+        std::vector<std::shared_ptr<RequestHandle>> hs(8);
+        for (int i = 0; i < 8; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = prompts[i];
+            r.max_tokens    = 14u;
+            r.ignore_eos    = true;
+            if (i >= 4) {
+                r.sampling.temperature = 0.6f;
+                r.sampling.top_p       = 0.95f;
+                r.sampling.seed        = 8300ull + (uint64_t)i;
+            }
+            hs[i] = sched.submit(std::move(r));
+        }
+        while (sched.has_pending_work()) sched.step_once();
+        for (int i = 0; i < 8; ++i) assert(collect_tokens(hs[i]).size() == 14u);
+        assert(sched.stats().spec_batch_mtp_steps > m0);
+        assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+    }
+    qwen4_engine_free(eng_tier);
+
+    /* 18B: Pure MTP-1 engine (verifies c1 mtp_logits_graph + c8 serving_batch_mtp_logits_graph pre-captured!) */
+    Qwen4RuntimeOptions o_mtp{};
+    o_mtp.max_ctx        = 512u;
+    o_mtp.max_batch      = 8u;
+    o_mtp.prefill_chunk  = 1024u;
+    o_mtp.kv_fp8         = true;
+    o_mtp.paged_kv       = true;
+    o_mtp.kv_pool_pages  = 512u;
+    o_mtp.mtp_depth      = 1u;
+    o_mtp.use_cuda_graph = true;
+    Qwen4Engine* eng_mtp = sm.create_engine(o_mtp);
+    assert(eng_mtp != nullptr);
+
+    double mtp_warmup_ms = -1.0;
+    assert(qwen4_engine_warmup_serving_graphs(eng_mtp, &mtp_warmup_ms));
+    assert(qwen4_engine_lazy_graph_captures(eng_mtp) == 0ull);
+
+    SparklesScheduler sched_mtp(make_qwen4_backend_view(eng_mtp), scfg);
+    {
+        RequestSpec r{};
+        r.prompt_tokens        = prompts[0];
+        r.max_tokens           = 12u;
+        r.ignore_eos           = true;
+        r.sampling.temperature = 0.6f;
+        r.sampling.top_p       = 0.95f;
+        r.sampling.seed        = 9101ull;
+        auto h = sched_mtp.submit(std::move(r));
+        while (sched_mtp.has_pending_work()) sched_mtp.step_once();
+        assert(collect_tokens(h).size() == 12u);
+        assert(qwen4_engine_lazy_graph_captures(eng_mtp) == 0ull);
+        sched_mtp.clear_caches();
+    }
+    {
+        std::vector<std::shared_ptr<RequestHandle>> hs(8);
+        for (int i = 0; i < 8; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens        = prompts[i];
+            r.max_tokens           = 12u;
+            r.ignore_eos           = true;
+            r.sampling.temperature = 0.6f;
+            r.sampling.top_p       = 0.95f;
+            r.sampling.seed        = 9200ull + (uint64_t)i;
+            hs[i] = sched_mtp.submit(std::move(r));
+        }
+        while (sched_mtp.has_pending_work()) sched_mtp.step_once();
+        for (int i = 0; i < 8; ++i) assert(collect_tokens(hs[i]).size() == 12u);
+        assert(sched_mtp.stats().spec_batch_mtp_steps > 0u);
+        assert(qwen4_engine_lazy_graph_captures(eng_mtp) == 0ull);
+        sched_mtp.clear_caches();
+        assert(sched_mtp.stats().kv_pages_used == 0u);
+    }
+    qwen4_engine_free(eng_mtp);
+
+    printf("  PASS (tiered warmup=%.1fms + pure-MTP warmup=%.1fms: 0 lazy captures across cold T=0.6 c1/c4/c8 waves!)\n",
+           warmup_ms, mtp_warmup_ms);
+}
+
+/* ============================================================================
+ * Test 19: Paged MTP-1 KV Cache, Page-Aligned CoW & B=9..16 Batched MTP-1 Parity
+ *   - 19A: Paged MTP-1 KV scales with kv_pool_pages (not max_batch*max_ctx) &
+ *          zero-copy Qwen4HybridSnapshot (no MTP KV memcpy!)
+ *   - 19B: Page-aligned (pos=64, pos%16==0) shared checkpoint CoW isolation across
+ *          diverging branches under BOTH --kv-fp8 and --kv-nvfp4
+ *   - 19C: B=16 Batched MTP-1 (batch_mtp_cap==16, 0 lazy captures, greedy bit-exact
+ *          + mixed T=0/T=0.6 seeded deterministic parity, 0 page leaks)
+ * ============================================================================ */
+static void test_paged_mtp_kv_cow_and_b16_parity() {
+    printf("[Test 19] Paged MTP-1 KV Cache, Page-Aligned CoW (FP8+NVFP4) & B=16 Batched MTP-1 Parity...\n");
+
+    const uint32_t V = 64u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    /* 19A: Paged MTP-1 KV allocation & zero-copy snapshot savings */
+    {
+        Qwen4RuntimeOptions o_unpg{};
+        o_unpg.max_ctx        = 4096u;
+        o_unpg.max_batch      = 8u;
+        o_unpg.prefill_chunk  = 256u;
+        o_unpg.kv_nvfp4       = true;
+        o_unpg.indexer_fp8    = true;
+        o_unpg.paged_kv       = false;
+        o_unpg.mtp_depth      = 1u;
+        o_unpg.use_cuda_graph = false;
+
+        Qwen4RuntimeOptions o_pg = o_unpg;
+        o_pg.paged_kv      = true;
+        o_pg.kv_pool_pages = 64u; /* 1024 tokens total vs 8*4096 = 32768 contiguous */
+
+        Qwen4Engine* e_unpg = sm.create_engine(o_unpg);
+        Qwen4Engine* e_pg   = sm.create_engine(o_pg);
+        assert(e_unpg != nullptr && e_pg != nullptr);
+        const double gb_unpg = qwen4_engine_gpu_allocated_gb(e_unpg);
+        const double gb_pg   = qwen4_engine_gpu_allocated_gb(e_pg);
+        const size_t sn_unpg = qwen4_engine_snapshot_bytes(e_unpg);
+        const size_t sn_pg   = qwen4_engine_snapshot_bytes(e_pg);
+        assert(gb_pg < gb_unpg);
+        assert(sn_pg < sn_unpg);
+        qwen4_engine_free(e_pg);
+        qwen4_engine_free(e_unpg);
+    }
+
+    /* 19B: Page-aligned (pos=64) shared checkpoint CoW isolation under BOTH FP8 and NVFP4 KV */
+    std::mt19937 rng(191919u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+    std::vector<int32_t> shared_pfx(64u);
+    for (auto& x : shared_pfx) x = tdist(rng);
+
+    std::vector<int32_t> br_a = shared_pfx;
+    std::vector<int32_t> br_b = shared_pfx;
+    std::vector<int32_t> br_c = shared_pfx;
+    for (int k = 0; k < 20; ++k) {
+        br_a.push_back((int32_t)((k * 3 + 1) % (int)(V - 4u)));
+        br_b.push_back((int32_t)((k * 5 + 7) % (int)(V - 4u)));
+        br_c.push_back((int32_t)((k * 7 + 11) % (int)(V - 4u)));
+    }
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool use_nvfp4 = (mode == 1);
+        Qwen4RuntimeOptions o_ref{};
+        o_ref.max_ctx        = 512u;
+        o_ref.max_batch      = 1u;
+        o_ref.prefill_chunk  = 256u;
+        o_ref.kv_fp8         = !use_nvfp4;
+        o_ref.kv_nvfp4       = use_nvfp4;
+        o_ref.indexer_fp8    = true;
+        o_ref.paged_kv       = false;
+        o_ref.mtp_depth      = 0u;
+        o_ref.use_cuda_graph = false;
+        Qwen4Engine* e_ref = sm.create_engine(o_ref);
+        assert(e_ref != nullptr);
+
+        std::vector<int32_t> ref_a, ref_b, ref_c;
+        assert(qwen4_engine_generate(e_ref, br_a, 14u, ref_a));
+        assert(qwen4_engine_generate(e_ref, br_b, 14u, ref_b));
+        assert(qwen4_engine_generate(e_ref, br_c, 14u, ref_c));
+
+        Qwen4RuntimeOptions o_srv{};
+        o_srv.max_ctx        = 512u;
+        o_srv.max_batch      = 4u;
+        o_srv.prefill_chunk  = 256u;
+        o_srv.kv_fp8         = !use_nvfp4;
+        o_srv.kv_nvfp4       = use_nvfp4;
+        o_srv.indexer_fp8    = true;
+        o_srv.paged_kv       = true;
+        o_srv.kv_pool_pages  = 128u;
+        o_srv.mtp_depth      = 1u;
+        o_srv.use_cuda_graph = true;
+        Qwen4Engine* e_srv = sm.create_engine(o_srv);
+        assert(e_srv != nullptr);
+
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 256u;
+        scfg.mixed_prefill_quantum  = 128u;
+        scfg.max_prefix_checkpoints = 8u;
+        SparklesScheduler sched(make_qwen4_backend_view(e_srv), scfg);
+
+        /* Warm exact page-aligned pos=64 checkpoint (turn_checkpoint at 64!) */
+        {
+            RequestSpec rw{};
+            rw.prompt_tokens    = br_a;
+            rw.turn_checkpoints = {64u};
+            rw.max_tokens       = 14u;
+            rw.ignore_eos       = true;
+            auto hw = sched.submit(rw);
+            while (sched.has_pending_work()) sched.step_once();
+            assert(collect_tokens(hw) == ref_a);
+        }
+
+        /* Now launch br_b + br_c concurrently from the SAME page-aligned pos=64 checkpoint! */
+        const uint64_t hits0 = sched.stats().prefix_cache_hits;
+        const uint64_t mtp0  = sched.stats().spec_batch_mtp_steps;
+        RequestSpec rb{}; rb.prompt_tokens = br_b; rb.max_tokens = 14u; rb.ignore_eos = true;
+        RequestSpec rc{}; rc.prompt_tokens = br_c; rc.max_tokens = 14u; rc.ignore_eos = true;
+        auto hb = sched.submit(rb);
+        auto hc = sched.submit(rc);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t cb = 0u, cc = 0u;
+        std::vector<int32_t> got_b = collect_tokens(hb, &cb);
+        std::vector<int32_t> got_c = collect_tokens(hc, &cc);
+        assert(cb == 64u && cc == 64u);
+        assert(got_b == ref_b && got_c == ref_c);
+        assert(sched.stats().prefix_cache_hits >= hits0 + 2u);
+        assert(sched.stats().spec_batch_mtp_steps > mtp0);
+
+        /* Verify checkpoint at pos=64 was NOT corrupted by br_b/br_c writes: run solo br_a again! */
+        RequestSpec ra2{}; ra2.prompt_tokens = br_a; ra2.max_tokens = 14u; ra2.ignore_eos = true;
+        auto ha2 = sched.submit(ra2);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(ha2) == ref_a);
+
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+        qwen4_engine_free(e_srv);
+        qwen4_engine_free(e_ref);
+    }
+
+    /* 19C: B=16 Batched MTP-1 (batch_mtp_cap==16, 0 lazy captures, greedy + mixed T=0/T=0.6 exact) */
+    {
+        std::vector<std::vector<int32_t>> p16(16);
+        for (int i = 0; i < 16; ++i) {
+            p16[i].resize(36u + (uint32_t)(i % 5) * 7u);
+            for (auto& x : p16[i]) x = tdist(rng);
+        }
+
+        Qwen4RuntimeOptions o_ref{};
+        o_ref.max_ctx        = 512u;
+        o_ref.max_batch      = 1u;
+        o_ref.prefill_chunk  = 256u;
+        o_ref.kv_nvfp4       = true;
+        o_ref.indexer_fp8    = true;
+        o_ref.gdn_state_bf16 = true;
+        o_ref.paged_kv       = false;
+        o_ref.mtp_depth      = 0u;
+        o_ref.use_cuda_graph = false;
+        Qwen4Engine* e_ref = sm.create_engine(o_ref);
+        assert(e_ref != nullptr);
+
+        std::vector<std::vector<int32_t>> greedy_refs(16);
+        for (int i = 0; i < 16; i += 2) {
+            assert(qwen4_engine_generate(e_ref, p16[i], 14u, greedy_refs[i]));
+        }
+
+        Qwen4RuntimeOptions o_b16{};
+        o_b16.max_ctx        = 512u;
+        o_b16.max_batch      = 16u;
+        o_b16.prefill_chunk  = 1024u;
+        o_b16.kv_nvfp4       = true;
+        o_b16.indexer_fp8    = true;
+        o_b16.gdn_state_bf16 = true;
+        o_b16.paged_kv       = true;
+        o_b16.kv_pool_pages  = 256u;
+        o_b16.mtp_depth      = 1u;
+        o_b16.use_cuda_graph = true;
+        Qwen4Engine* e_b16 = sm.create_engine(o_b16);
+        assert(e_b16 != nullptr);
+        assert(qwen4_engine_batch_mtp_cap(e_b16) == 16u);
+
+        double wms = -1.0;
+        assert(qwen4_engine_warmup_serving_graphs(e_b16, &wms));
+        assert(qwen4_engine_lazy_graph_captures(e_b16) == 0ull);
+
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 1024u;
+        scfg.mixed_prefill_quantum  = 256u;
+        scfg.max_prefix_checkpoints = 0u;
+        SparklesScheduler sched(make_qwen4_backend_view(e_b16), scfg);
+
+        auto run_c16_mixed = [&](std::vector<std::vector<int32_t>>& outs, uint64_t& mtp_steps) {
+            const uint64_t m0 = sched.stats().spec_batch_mtp_steps;
+            std::vector<std::shared_ptr<RequestHandle>> hs(16);
+            for (int i = 0; i < 16; ++i) {
+                RequestSpec r{};
+                r.prompt_tokens = p16[i];
+                r.max_tokens    = (i < 12) ? 14u : 8u; /* drains B=16 -> B=12 -> B=1 */
+                r.ignore_eos    = true;
+                if ((i & 1) == 1) {
+                    r.sampling.temperature = 0.6f;
+                    r.sampling.top_p       = 0.95f;
+                    r.sampling.seed        = 19000ull + (uint64_t)i;
+                }
+                hs[i] = sched.submit(std::move(r));
+            }
+            while (sched.has_pending_work()) sched.step_once();
+            outs.resize(16);
+            for (int i = 0; i < 16; ++i) outs[i] = collect_tokens(hs[i]);
+            mtp_steps = sched.stats().spec_batch_mtp_steps - m0;
+            sched.clear_caches();
+            assert(sched.stats().kv_pages_used == 0u);
+        };
+
+        std::vector<std::vector<int32_t>> run1, run2;
+        uint64_t m1 = 0u, m2 = 0u;
+        run_c16_mixed(run1, m1);
+        run_c16_mixed(run2, m2);
+        assert(m1 > 0u && m2 > 0u);
+        assert(qwen4_engine_lazy_graph_captures(e_b16) == 0ull);
+        for (int i = 0; i < 16; ++i) {
+            assert(run1[i] == run2[i]);
+            if ((i & 1) == 0) {
+                std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)run1[i].size());
+                assert(run1[i] == exp);
+            }
+        }
+        qwen4_engine_free(e_b16);
+        qwen4_engine_free(e_ref);
+    }
+
+    printf("  PASS (19A paged MTP VRAM+snap OK, 19B pos=64 CoW FP8+NVFP4 exact, 19C B=16 mixed T=0/T=0.6 exact + 0 lazy caps!)\n");
+}
+
+/* ============================================================================
+ * Test 20: Paged-KV 23-Node DFS Tree SWITCH + Extended SuffixIndex Burst (kd<=15,
+ *          dep>=9 PLE conv, scrambled KV pages, NVFP4+FP8, EOS hygiene, 0 lazy caps)
+ * ============================================================================ */
+
+static void test_serving_paged_tree_verify_and_ext_suffix() {
+    printf("[Test 20] Paged-KV Tree SWITCH + Extended SuffixIndex Burst (kd<=15, NVFP4+FP8, EOS hygiene, 0 lazy caps)...\n");
+
+    const uint32_t V = 64u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    /* Build a long prompt (>48 tokens, crossing 3+ 16-token KV pages) that contains a guaranteed
+     * 15-token suffix continuation for every possible next token t in [0..V-1], ensuring
+     * SuffixIndex returns count=15 (exercising depth 0..15, dep>=9 PLE conv, and page-crossing QSA commit!). */
+    std::vector<int32_t> prompt;
+    const int32_t a = 7, b = 13;
+    prompt.reserve(V * 4u + 64u);
+    for (uint32_t t = 0u; t < V; ++t) {
+        prompt.push_back(a);
+        prompt.push_back(b);
+        prompt.push_back((int32_t)t);
+    }
+    for (uint32_t k = 0u; k < 20u; ++k) prompt.push_back((int32_t)((k * 3u + 5u) % V));
+    prompt.push_back(a);
+    prompt.push_back(b);
+
+    const uint32_t GEN_N = 28u;
+
+    for (int kv_nvfp4_mode = 0; kv_nvfp4_mode <= 1; ++kv_nvfp4_mode) {
+        const bool use_nvfp4 = (kv_nvfp4_mode == 1);
+
+        Qwen4RuntimeOptions o_ref{};
+        o_ref.max_ctx        = 512u;
+        o_ref.max_batch      = 1u;
+        o_ref.prefill_chunk  = 512u;
+        o_ref.kv_fp8         = !use_nvfp4;
+        o_ref.kv_nvfp4       = use_nvfp4;
+        o_ref.indexer_fp8    = true;
+        o_ref.paged_kv       = false;
+        o_ref.gdn_state_bf16 = true;
+        o_ref.mtp_depth      = 0u;
+        o_ref.use_cuda_graph = false;
+        Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+        assert(eng_ref != nullptr);
+
+        std::vector<int32_t> ref_toks;
+        assert(qwen4_engine_generate(eng_ref, prompt, GEN_N, ref_toks));
+        assert(ref_toks.size() == GEN_N);
+
+        /* Also construct a prompt that embeds the exact ground-truth continuation (len=18) earlier in the prompt
+         * so SuffixIndex achieves a 15-token verbatim match (match_len>=10, count=15, n_acc>=10 -> dep>=9 PLE!). */
+        std::vector<int32_t> burst_prompt;
+        burst_prompt.insert(burst_prompt.end(), prompt.begin(), prompt.end());
+        burst_prompt.insert(burst_prompt.end(), ref_toks.begin(), ref_toks.begin() + 18);
+        /* Repeat the last 12 tokens of prompt so SuffixIndex matches length=12 right before ref_toks[0..17]! */
+        burst_prompt.insert(burst_prompt.end(), prompt.end() - 12, prompt.end());
+
+        std::vector<int32_t> burst_ref;
+        assert(qwen4_engine_generate(eng_ref, burst_prompt, GEN_N, burst_ref));
+        assert(burst_ref.size() == GEN_N);
+
+        /* Paged-KV serving engine with Tree SWITCH + extended SuffixIndex + warmup */
+        Qwen4RuntimeOptions o_srv{};
+        o_srv.max_ctx          = 512u;
+        o_srv.max_batch        = 2u;
+        o_srv.prefill_chunk    = 512u;
+        o_srv.kv_fp8           = !use_nvfp4;
+        o_srv.kv_nvfp4         = use_nvfp4;
+        o_srv.indexer_fp8      = true;
+        o_srv.paged_kv         = true;
+        o_srv.kv_pool_pages    = 128u;
+        o_srv.gdn_state_bf16   = true;
+        o_srv.suffix_spec      = true;
+        o_srv.suffix_min_match = 3u;
+        o_srv.dflash2_tree_cap = 16;
+        o_srv.mtp_depth        = 0u;
+        o_srv.use_cuda_graph   = true;
+        Qwen4Engine* eng_srv = sm.create_engine(o_srv);
+        assert(eng_srv != nullptr);
+
+        double warm_ms = 0.0;
+        assert(qwen4_engine_warmup_serving_graphs(eng_srv, &warm_ms));
+        assert(qwen4_engine_lazy_graph_captures(eng_srv) == 0ull);
+
+        /* 20A: Direct slot-0 scrambled physical page table parity with extended kd<=15 burst */
+        qwen4_engine_reset_session(eng_srv, 0u);
+        std::vector<int32_t> scrambled_pages(32u);
+        for (uint32_t p = 0u; p < 32u; ++p) {
+            scrambled_pages[p] = (int32_t)(120u - p * 3u);
+        }
+        assert(qwen4_engine_set_session_pages(eng_srv, 0u, scrambled_pages.data(), (uint32_t)scrambled_pages.size()));
+        Qwen4SamplingParams greedy_sp{};
+        int32_t first_tok = 0;
+        assert(qwen4_engine_prefill_chunk(eng_srv, 0u, burst_prompt.data(), (uint32_t)burst_prompt.size(),
+                                          true, &greedy_sp, &first_tok, false));
+        qwen4_engine_suffix_reset_slot(eng_srv, 0u);
+        qwen4_engine_suffix_observe_slot(eng_srv, 0u, 0, burst_prompt.data(), (uint32_t)burst_prompt.size());
+        qwen4_engine_suffix_observe_slot(eng_srv, 0u, (int)burst_prompt.size(), &first_tok, 1u);
+
+        std::vector<int32_t> got;
+        got.push_back(first_tok);
+        int32_t cur_tok = first_tok;
+        uint64_t drafted = 0ull, accepted = 0ull;
+        uint64_t max_step_drafted = 0ull;
+        while (got.size() < GEN_N) {
+            std::vector<int32_t> step_em;
+            uint64_t sd = 0ull, sa = 0ull;
+            const uint32_t rem = GEN_N - (uint32_t)got.size();
+            assert(qwen4_engine_spec_step_slot0(
+                eng_srv, cur_tok, rem, false, false, step_em, &sd, &sa, &greedy_sp));
+            assert(!step_em.empty());
+            if (sd > max_step_drafted) max_step_drafted = sd;
+            drafted += sd;
+            accepted += sa;
+            for (int32_t t : step_em) {
+                got.push_back(t);
+                cur_tok = t;
+            }
+        }
+        assert(got == burst_ref);
+        assert(max_step_drafted >= 8ull); /* Proves extended kd > 7 burst ran through 16-branch paged tree SWITCH! */
+        assert(qwen4_engine_lazy_graph_captures(eng_srv) == 0ull);
+
+        /* 20B: End-to-end SparklesScheduler with lookahead=16 (gdn_state_bf16=true) */
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 512u;
+        scfg.mixed_prefill_quantum  = 256u;
+        scfg.max_prefix_checkpoints = 8u;
+        SparklesScheduler sched(make_qwen4_backend_view(eng_srv), scfg);
+
+        RequestSpec r1{};
+        r1.prompt_tokens = burst_prompt;
+        r1.max_tokens    = GEN_N;
+        r1.ignore_eos    = true;
+        auto h1 = sched.submit(r1);
+        while (sched.has_pending_work()) sched.step_once();
+        std::vector<int32_t> sched_got1 = collect_tokens(h1);
+        assert(sched_got1 == burst_ref);
+        assert(qwen4_engine_lazy_graph_captures(eng_srv) == 0ull);
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+
+        qwen4_engine_free(eng_srv);
+        qwen4_engine_free(eng_ref);
+
+        /* 20C: Exact FP32-GDN Turn-1 paged tree SWITCH + Turn-2 live prefix-cache continuation parity
+         *      compared against unpaged single-chunk ref (FP8) and linear-decode Turn1+Turn2 ref (FP8 & NVFP4). */
+        o_ref.gdn_state_bf16 = false;
+        o_srv.gdn_state_bf16 = false;
+        Qwen4RuntimeOptions o_lin = o_srv;
+        o_lin.suffix_spec      = false;
+        o_lin.dflash2_tree_cap = 0;
+        o_lin.use_cuda_graph   = false;
+        Qwen4Engine* eng_ref32 = sm.create_engine(o_ref);
+        Qwen4Engine* eng_srv32 = sm.create_engine(o_srv);
+        Qwen4Engine* eng_lin32 = sm.create_engine(o_lin);
+        assert(eng_ref32 != nullptr && eng_srv32 != nullptr && eng_lin32 != nullptr);
+        assert(qwen4_engine_warmup_serving_graphs(eng_srv32, &warm_ms));
+        assert(qwen4_engine_lazy_graph_captures(eng_srv32) == 0ull);
+
+        std::vector<int32_t> burst_ref32;
+        assert(qwen4_engine_generate(eng_ref32, burst_prompt, GEN_N, burst_ref32));
+
+        SparklesScheduler sched32(make_qwen4_backend_view(eng_srv32), scfg);
+        SparklesScheduler sched_lin(make_qwen4_backend_view(eng_lin32), scfg);
+        auto h1_32 = sched32.submit(r1);
+        auto h1_ln = sched_lin.submit(r1);
+        while (sched32.has_pending_work()) sched32.step_once();
+        while (sched_lin.has_pending_work()) sched_lin.step_once();
+        std::vector<int32_t> sched_got1_32 = collect_tokens(h1_32);
+        std::vector<int32_t> sched_got1_ln = collect_tokens(h1_ln);
+        assert(sched_got1_32 == burst_ref32);
+        assert(sched_got1_ln == burst_ref32);
+
+        std::vector<int32_t> t2_prompt = burst_prompt;
+        t2_prompt.insert(t2_prompt.end(), burst_ref32.begin(), burst_ref32.end());
+        t2_prompt.push_back(11);
+        t2_prompt.push_back(22);
+
+        RequestSpec r2{};
+        r2.prompt_tokens = t2_prompt;
+        r2.max_tokens    = 12u;
+        r2.ignore_eos    = true;
+        auto h2    = sched32.submit(r2);
+        auto h2_ln = sched_lin.submit(r2);
+        while (sched32.has_pending_work()) sched32.step_once();
+        while (sched_lin.has_pending_work()) sched_lin.step_once();
+        uint32_t t2_cached = 0u, t2_cached_ln = 0u;
+        std::vector<int32_t> sched_got2    = collect_tokens(h2, &t2_cached);
+        std::vector<int32_t> sched_got2_ln = collect_tokens(h2_ln, &t2_cached_ln);
+        assert(t2_cached >= (uint32_t)burst_prompt.size());
+        assert(t2_cached == t2_cached_ln);
+        assert(sched_got2 == sched_got2_ln);
+        if (!use_nvfp4) {
+            std::vector<int32_t> t2_ref32;
+            assert(qwen4_engine_generate(eng_ref32, t2_prompt, 12u, t2_ref32));
+            assert(sched_got2 == t2_ref32);
+        }
+
+        sched32.clear_caches();
+        sched_lin.clear_caches();
+        assert(sched32.stats().kv_pages_used == 0u);
+        assert(qwen4_engine_lazy_graph_captures(eng_srv32) == 0ull);
+
+        qwen4_engine_free(eng_lin32);
+        qwen4_engine_free(eng_srv32);
+        qwen4_engine_free(eng_ref32);
+    }
+
+    printf("  PASS (20A scrambled paged NVFP4+FP8 BF16-GDN tree SWITCH kd<=15 bit-exact + 0 lazy caps, 20B/C scheduler lookahead=16 + Turn-2 prefix hit exact!)\n");
+}
+
+/* Test 21: Zero-Flag Canonical Opt-Out CLI Validation & Smart --max-ctx / --max-batch KV Auto-Sizing */
+static void test_zero_flag_defaults_and_smart_kv_autosizing() {
+    printf("[Test 21] Canonical Flagship CLI Opt-Outs & Smart --max-ctx / --max-batch KV Auto-Sizing...\n");
+
+    const auto& reg = BackendRegistry::instance();
+    std::string err;
+    const BackendFactory* q4 = reg.resolve("qwen4", "", err);
+    assert(q4 != nullptr);
+    assert(q4->validate_options({}, err));
+    assert(q4->validate_options({
+        "--kv-fp8", "--gdn-state-fp32", "--no-dflash2", "--no-dflash2-tree",
+        "--no-suffix-spec", "--no-ple-fp8", "--no-indexer-fp8", "--no-dflash2-adaptive"
+    }, err));
+    assert(q4->validate_options({"--kv-nvfp4", "--gdn-state-bf16", "--suffix-spec"}, err));
+
+    SyntheticModel model;
+    model.build(256u, 64u, false);
+
+    auto load_auto = [&](uint32_t max_batch, uint32_t max_ctx) -> uint32_t {
+        Qwen4RuntimeOptions o{};
+        o.max_batch      = max_batch;
+        o.max_ctx        = max_ctx;
+        o.prefill_chunk  = std::min(max_ctx, 256u);
+        o.paged_kv       = true;
+        o.kv_pool_pages  = 0u; /* smart auto-size */
+        o.kv_nvfp4       = true;
+        o.kv_fp8         = false;
+        o.indexer_fp8    = true;
+        o.gdn_state_bf16 = true;
+        o.use_cuda_graph = false;
+        Qwen4Engine* eng = model.create_engine(o);
+        assert(eng != nullptr);
+        const uint32_t pages = qwen4_engine_kv_pool_pages(eng);
+        const uint32_t seq_p = qwen4_engine_max_pages_per_seq(eng);
+        assert(pages >= seq_p + 16u);
+        assert(qwen4_engine_is_kv_nvfp4(eng));
+        assert(qwen4_engine_is_gdn_state_bf16(eng));
+        qwen4_engine_free(eng);
+        return pages;
+    };
+
+    const uint32_t p_small   = load_auto(4u,  256u);    /* 16 + 3*16 + 16 = 80 */
+    const uint32_t p_med_b4  = load_auto(4u,  8192u);   /* 512 + 3*512 + 128 = 2176 */
+    const uint32_t p_med_b32 = load_auto(32u, 8192u);   /* 512 + 31*512 + 128 = 16512 */
+    const uint32_t p_ctx32k  = load_auto(32u, 32768u);  /* 2048 + 31*512 + 512 = 18432 */
+    assert(p_small < p_med_b4);
+    assert(p_med_b4 < p_med_b32);
+    assert(p_med_b32 < p_ctx32k);
+    assert(p_ctx32k == 18432u);
+
+    printf("  PASS (CLI opt-outs validated; auto KV pages scaled cleanly: b4/256=%u < b4/8K=%u < b32/8K=%u < b32/32K=%u)\n",
+           p_small, p_med_b4, p_med_b32, p_ctx32k);
+}
+
+/* Test 22: Sparkles-Native Runtime Activation Steering (.svec) in SparklesScheduler:
+ *   22A: Concurrent multi-slot steering parity:
+ *        - Slot 0 unsteered matches unsteered baseline bit-exact
+ *        - Slot 1 steered with Vector A (proj=0.85, add=0.30) & Slot 2 with Vector B (add=0.45)
+ *          in the exact same batched wave match solo steered runs, with lazy_graph_captures == 0!
+ *   22B: <tool_call> phase-gating check (tool_safe=true auto-pauses steering inside <tool_call>...</tool_call>)
+ *   22C: Radix prefix-cache sharing (decode_only=true shares unsteered checkpoints) vs
+ *        Radix prefix-cache isolation (decode_only=false never hits or contaminates unsteered checkpoints!) */
+static void test_svec_serving_steering_and_isolation() {
+    printf("[Test 22] Runtime .svec Multi-Slot Steering, Zero Lazy Captures, <tool_call> Phase Gating & Radix Isolation...\n");
+
+    SyntheticModel model;
+    model.build(256u, 64u, false);
+    const Qwen4Config& cfg = model.cfg;
+
+    auto build_synth_svec = [&](const std::string& path, const std::string& name,
+                                uint32_t rank, uint64_t ffn_m, uint64_t attn_m, uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<double> dist(0.0, 1.0);
+        auto make_payload = [&](uint64_t mask) {
+            const uint32_t nl = sparkles::svec_popcount64(mask);
+            std::vector<uint16_t> out((size_t)nl * rank * cfg.hidden_size);
+            for (uint32_t l = 0u; l < nl; ++l) {
+                std::vector<std::vector<double>> Q(rank, std::vector<double>(cfg.hidden_size, 0.0));
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    std::vector<double> v(cfg.hidden_size);
+                    for (uint32_t e = 0u; e < cfg.hidden_size; ++e) v[e] = dist(rng);
+                    for (uint32_t j = 0u; j < r; ++j) {
+                        double dot = 0.0;
+                        for (uint32_t e = 0u; e < cfg.hidden_size; ++e) dot += Q[j][e] * v[e];
+                        for (uint32_t e = 0u; e < cfg.hidden_size; ++e) v[e] -= dot * Q[j][e];
+                    }
+                    double nrm = 0.0;
+                    for (uint32_t e = 0u; e < cfg.hidden_size; ++e) nrm += v[e] * v[e];
+                    nrm = sqrt(nrm);
+                    for (uint32_t e = 0u; e < cfg.hidden_size; ++e) {
+                        Q[r][e] = v[e] / nrm;
+                        out[((size_t)l * rank + r) * cfg.hidden_size + e] =
+                            sparkles::svec_f32_to_bf16_rn((float)Q[r][e]);
+                    }
+                }
+            }
+            return out;
+        };
+        std::string err;
+        assert(sparkles::save_svec_file(
+            path, cfg.num_layers, cfg.hidden_size, rank, ffn_m, attn_m, name, true,
+            make_payload(ffn_m), make_payload(attn_m), &err));
+    };
+
+    const std::string p_vecA = "/tmp/test_srv_svec_a_" + std::to_string((int)getpid()) + ".svec";
+    const std::string p_vecB = "/tmp/test_srv_svec_b_" + std::to_string((int)getpid()) + ".svec";
+    const uint64_t mask_all_ffn = (1ull << 1u) | (1ull << 2u) | (1ull << 3u);
+    build_synth_svec(p_vecA, "vec_a", 1u, mask_all_ffn, (1ull << 2u), 7771u);
+    build_synth_svec(p_vecB, "vec_b", 4u, mask_all_ffn, 0ull,         7772u);
+
+    auto make_prompt = [](uint32_t len, uint32_t base_seed) {
+        std::vector<int32_t> p(len);
+        for (uint32_t i = 0u; i < len; ++i) p[i] = (int32_t)((base_seed + i * 17u) % 200u) + 3;
+        return p;
+    };
+    const std::vector<int32_t> p0 = make_prompt(36u, 11u);
+    const std::vector<int32_t> p1 = make_prompt(36u, 41u);
+    const std::vector<int32_t> p2 = make_prompt(36u, 71u);
+
+    /* Unsteered baseline engine (NO .svec loaded at all!) */
+    std::vector<int32_t> base_toks_p0;
+    {
+        Qwen4RuntimeOptions ob{};
+        ob.max_batch = 1u; ob.max_ctx = 128u; ob.prefill_chunk = 64u;
+        ob.paged_kv = true; ob.kv_pool_pages = 32u; ob.use_cuda_graph = true;
+        Qwen4Engine* eng_b = model.create_engine(ob);
+        assert(eng_b != nullptr);
+        assert(!qwen4_engine_has_steering(eng_b));
+        assert(qwen4_engine_warmup_serving_graphs(eng_b, nullptr));
+        SparklesScheduler sb(make_qwen4_backend_view(eng_b));
+        RequestSpec r{};
+        r.prompt_tokens = p0; r.max_tokens = 12u; r.ignore_eos = true;
+        auto h = sb.submit(r);
+        while (sb.has_pending_work()) sb.step_once();
+        base_toks_p0 = collect_tokens(h);
+        assert(qwen4_engine_lazy_graph_captures(eng_b) == 0ull);
+        sb.clear_caches();
+        qwen4_engine_free(eng_b);
+    }
+
+    /* Steered serving engine with BOTH vec_a & vec_b preloaded + CUDA graphs pre-warmed */
+    Qwen4RuntimeOptions os{};
+    os.max_batch = 4u; os.max_ctx = 128u; os.prefill_chunk = 128u;
+    os.paged_kv = true; os.kv_pool_pages = 64u; os.use_cuda_graph = true;
+    os.steering_vec_paths = {p_vecA, p_vecB};
+    Qwen4Engine* eng = model.create_engine(os);
+    assert(eng != nullptr);
+    assert(qwen4_engine_has_steering(eng) && qwen4_engine_num_steering_vectors(eng) == 2u);
+    assert(qwen4_engine_warmup_serving_graphs(eng, nullptr));
+    assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+
+    auto backend = make_qwen4_backend_view(eng);
+    assert(backend->find_steering_vector("vec_a") == 0);
+    assert(backend->find_steering_vector("vec_b") == 1);
+    assert(backend->find_steering_vector("nonexistent") == -1);
+
+    SchedulerConfig scfg{};
+    scfg.max_prefix_checkpoints = 8u;
+    SparklesScheduler sched(backend.get(), scfg);
+
+    /* 22A: Concurrent 3-slot wave (slot 0 unsteered, slot 1 vec_a, slot 2 vec_b) */
+    RequestSpec r0{}; r0.prompt_tokens = p0; r0.max_tokens = 12u; r0.ignore_eos = true;
+    RequestSpec r1{}; r1.prompt_tokens = p1; r1.max_tokens = 12u; r1.ignore_eos = true;
+    r1.steering.vector_id = 0; r1.steering.proj_scale = 0.85f; r1.steering.add_scale = 0.80f; r1.steering.decode_only = true;
+    RequestSpec r2{}; r2.prompt_tokens = p2; r2.max_tokens = 12u; r2.ignore_eos = true;
+    r2.steering.vector_id = 1; r2.steering.proj_scale = 0.0f;  r2.steering.add_scale = 1.20f; r2.steering.decode_only = true;
+
+    /* Solo references for p1 (unsteered vs steered vec_a) and p2 (steered vec_b) */
+    RequestSpec r1_unsteered{}; r1_unsteered.prompt_tokens = p1; r1_unsteered.max_tokens = 12u; r1_unsteered.ignore_eos = true;
+    auto h1_un = sched.submit(r1_unsteered);
+    while (sched.has_pending_work()) sched.step_once();
+    const std::vector<int32_t> solo_p1_unsteered = collect_tokens(h1_un);
+    sched.clear_caches();
+
+    auto h1_solo = sched.submit(r1);
+    while (sched.has_pending_work()) sched.step_once();
+    const std::vector<int32_t> solo_p1_steered = collect_tokens(h1_solo);
+    assert(solo_p1_steered != solo_p1_unsteered);
+    sched.clear_caches();
+
+    auto h2_solo = sched.submit(r2);
+    while (sched.has_pending_work()) sched.step_once();
+    const std::vector<int32_t> solo_p2_steered = collect_tokens(h2_solo);
+    sched.clear_caches();
+
+    /* Launch all 3 concurrently in the exact same batched steps! */
+    auto hc0 = sched.submit(r0);
+    auto hc1 = sched.submit(r1);
+    auto hc2 = sched.submit(r2);
+    while (sched.has_pending_work()) sched.step_once();
+    const std::vector<int32_t> conc_0 = collect_tokens(hc0);
+    const std::vector<int32_t> conc_1 = collect_tokens(hc1);
+    const std::vector<int32_t> conc_2 = collect_tokens(hc2);
+    assert(conc_0 == base_toks_p0);       /* Slot 0 unsteered bit-exact vs unsteered baseline! */
+    assert(conc_1 == solo_p1_steered);    /* Slot 1 vec_a exact match vs solo steered! */
+    assert(conc_2 == solo_p2_steered);    /* Slot 2 vec_b exact match vs solo steered! */
+    assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+    sched.clear_caches();
+
+    /* 22B: <tool_call> phase-gating verification!
+     * Configure tool_call_open_id to equal the EXACT first token emitted by p1!
+     * With tool_safe=true, steering immediately pauses after token 1 -> subsequent tokens match solo_p1_unsteered!
+     * With tool_safe=false, steering remains active -> subsequent tokens match solo_p1_steered! */
+    {
+        const int32_t fake_tc_open = solo_p1_unsteered[0]; /* First token emitted from unsteered prefill of p1 */
+        SchedulerConfig tc_cfg{};
+        tc_cfg.max_prefix_checkpoints = 4u;
+        tc_cfg.tool_call_open_id  = fake_tc_open;
+        tc_cfg.tool_call_close_id = 250; /* never emitted */
+        SparklesScheduler tc_sched(backend.get(), tc_cfg);
+
+        RequestSpec r_safe = r1;
+        r_safe.steering.tool_safe = true;
+        auto hs = tc_sched.submit(r_safe);
+        while (tc_sched.has_pending_work()) tc_sched.step_once();
+        const std::vector<int32_t> got_safe = collect_tokens(hs);
+        tc_sched.clear_caches();
+
+        RequestSpec r_unsafe = r1;
+        r_unsafe.steering.tool_safe = false;
+        auto hu = tc_sched.submit(r_unsafe);
+        while (tc_sched.has_pending_work()) tc_sched.step_once();
+        const std::vector<int32_t> got_unsafe = collect_tokens(hu);
+        tc_sched.clear_caches();
+
+        assert(got_safe == solo_p1_unsteered);
+        assert(got_unsafe == solo_p1_steered);
+        assert(got_safe != got_unsafe);
+    }
+
+    /* 22C: Radix Prefix-Cache sharing (decode_only=true) vs strict isolation (decode_only=false)! */
+    {
+        std::vector<int32_t> shared_pfx = make_prompt(32u, 100u);
+        std::vector<int32_t> req_a_toks = shared_pfx;
+        req_a_toks.insert(req_a_toks.end(), {11, 12, 13, 14});
+        std::vector<int32_t> req_b_toks = shared_pfx;
+        req_b_toks.insert(req_b_toks.end(), {21, 22, 23, 24});
+
+        /* Step 1: Prime unsteered turn-anchor checkpoint at offset 32 */
+        RequestSpec prime{};
+        prime.prompt_tokens = req_a_toks;
+        prime.turn_checkpoints = {32u};
+        prime.max_tokens = 2u;
+        prime.ignore_eos = true;
+        auto hp = sched.submit(prime);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hp);
+
+        /* Step 2: Steered request with decode_only=true MUST hit the unsteered 32-tok checkpoint! */
+        RequestSpec dec_only{};
+        dec_only.prompt_tokens = req_b_toks;
+        dec_only.max_tokens = 2u;
+        dec_only.ignore_eos = true;
+        dec_only.steering.vector_id = 0; dec_only.steering.proj_scale = 0.8f;
+        dec_only.steering.add_scale = 0.5f; dec_only.steering.decode_only = true;
+        uint32_t cached_dec_only = 0u;
+        auto hd = sched.submit(dec_only);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hd, &cached_dec_only);
+        assert(cached_dec_only == 32u);
+
+        /* Step 3: Steered request with decode_only=false MUST NOT hit unsteered checkpoint (cached == 0)!
+         * And it saves its OWN steered checkpoint at offset 32! */
+        RequestSpec full_steer{};
+        full_steer.prompt_tokens = req_b_toks;
+        full_steer.turn_checkpoints = {32u};
+        full_steer.max_tokens = 2u;
+        full_steer.ignore_eos = true;
+        full_steer.steering.vector_id = 0; full_steer.steering.proj_scale = 0.8f;
+        full_steer.steering.add_scale = 0.5f; full_steer.steering.decode_only = false;
+        uint32_t cached_full1 = 999u;
+        auto hf1 = sched.submit(full_steer);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hf1, &cached_full1);
+        assert(cached_full1 == 0u);
+
+        /* Step 4: Second steered request with IDENTICAL (vec, proj, add, decode_only=false) MUST hit its own steered checkpoint! */
+        std::vector<int32_t> req_c_toks = shared_pfx;
+        req_c_toks.insert(req_c_toks.end(), {31, 32, 33, 34});
+        RequestSpec full_steer2 = full_steer;
+        full_steer2.prompt_tokens = req_c_toks;
+        full_steer2.turn_checkpoints.clear();
+        uint32_t cached_full2 = 0u;
+        auto hf2 = sched.submit(full_steer2);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hf2, &cached_full2);
+        assert(cached_full2 == 32u);
+
+        /* Step 5: Steered request with DIFFERENT scale (decode_only=false) MUST NOT collide (cached == 0)! */
+        RequestSpec full_steer_diff = full_steer2;
+        full_steer_diff.steering.proj_scale = 0.4f;
+        uint32_t cached_diff = 999u;
+        auto hf3 = sched.submit(full_steer_diff);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hf3, &cached_diff);
+        assert(cached_diff == 0u);
+
+        /* Step 6: Clear caches, prime ONLY steered (decode_only=false) checkpoint, verify unsteered gets cached == 0! */
+        sched.clear_caches();
+        auto hf_only = sched.submit(full_steer);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hf_only);
+
+        RequestSpec un_check{};
+        un_check.prompt_tokens = req_c_toks;
+        un_check.max_tokens = 2u;
+        un_check.ignore_eos = true;
+        uint32_t cached_un = 999u;
+        auto hu_c = sched.submit(un_check);
+        while (sched.has_pending_work()) sched.step_once();
+        collect_tokens(hu_c, &cached_un);
+        assert(cached_un == 0u);
+    }
+
+    assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+    sched.clear_caches();
+    assert(sched.stats().kv_pages_used == 0u);
+    qwen4_engine_free(eng);
+    unlink(p_vecA.c_str());
+    unlink(p_vecB.c_str());
+    printf("  PASS (22A multi-slot bit-exact + 0 lazy captures, 22B <tool_call> phase-gating exact, 22C Radix cache share/isolate exact!)\n");
+}
+
+/* ============================================================================
+ * Test 23: Sarathi Mixed Prefill + Decode Piggybacking Parity, MTP Sync &
+ *          Per-Slot decode_only=true Steering Isolation (Sprint 15 Track 15B)
+ * ============================================================================ */
+
+static void test_mixed_prefill_decode_piggybacking_and_steering() {
+    printf("[Test 23] Mixed Prefill + Decode Piggybacking Parity, MTP Sync & decode_only Steering Isolation...\n");
+
+    const uint32_t V = 256u;
+    SyntheticModel sm;
+    sm.build(V, 128u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+    const Qwen4Config& cfg = sm.cfg;
+
+    /* Create a Rank-1 .svec vector with strong add_scale for decode_only steering isolation test */
+    const std::string p_vec = "/tmp/test_srv_t23_svec_" + std::to_string((int)getpid()) + ".svec";
+    {
+        std::mt19937 srng(232323u);
+        std::normal_distribution<double> dist(0.0, 1.0);
+        const uint64_t ffn_m  = (1ull << 1u) | (1ull << 2u) | (1ull << 3u);
+        const uint64_t attn_m = (1ull << 2u);
+        auto make_u = [&](uint64_t mask) {
+            const uint32_t nl = sparkles::svec_popcount64(mask);
+            std::vector<uint16_t> out((size_t)nl * cfg.hidden_size);
+            for (uint32_t l = 0u; l < nl; ++l) {
+                std::vector<double> v(cfg.hidden_size);
+                double n2 = 0.0;
+                for (uint32_t e = 0u; e < cfg.hidden_size; ++e) { v[e] = dist(srng); n2 += v[e] * v[e]; }
+                const double inv = 1.0 / sqrt(n2);
+                for (uint32_t e = 0u; e < cfg.hidden_size; ++e) {
+                    out[(size_t)l * cfg.hidden_size + e] = sparkles::svec_f32_to_bf16_rn((float)(v[e] * inv));
+                }
+            }
+            return out;
+        };
+        std::string err;
+        assert(sparkles::save_svec_file(
+            p_vec, cfg.num_layers, cfg.hidden_size, 1u, ffn_m, attn_m, "t23_vec", true,
+            make_u(ffn_m), make_u(attn_m), &err));
+    }
+
+    std::mt19937 rng(230715u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+    auto make_prompt = [&](uint32_t len) {
+        std::vector<int32_t> p(len);
+        for (uint32_t i = 0u; i < len; ++i) p[i] = tdist(rng);
+        return p;
+    };
+    std::vector<int32_t> p_d0 = make_prompt(24u);
+    std::vector<int32_t> p_d1 = make_prompt(28u);
+    std::vector<int32_t> p_l0 = make_prompt(160u);
+    std::vector<int32_t> p_l1 = make_prompt(144u);
+
+    /* Standalone B=1 unpaged ground truth */
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_nvfp4       = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.gdn_state_bf16 = true;
+    o_ref.paged_kv       = false;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* e_ref = sm.create_engine(o_ref);
+    assert(e_ref != nullptr);
+
+    std::vector<int32_t> ref_d0, ref_d1, ref_l0, ref_l1;
+    assert(qwen4_engine_generate(e_ref, p_d0, 16u, ref_d0));
+    assert(qwen4_engine_generate(e_ref, p_d1, 16u, ref_d1));
+    assert(qwen4_engine_generate(e_ref, p_l0, 12u, ref_l0));
+    assert(qwen4_engine_generate(e_ref, p_l1, 12u, ref_l1));
+
+    /* Serving engine with paged NVFP4 KV, BF16 GDN, MTP-1, CUDA Graphs, steering bank */
+    Qwen4RuntimeOptions o_srv{};
+    o_srv.max_ctx            = 512u;
+    o_srv.max_batch          = 8u;
+    o_srv.prefill_chunk      = 256u;
+    o_srv.kv_nvfp4           = true;
+    o_srv.indexer_fp8        = true;
+    o_srv.gdn_state_bf16     = true;
+    o_srv.paged_kv           = true;
+    o_srv.kv_pool_pages      = 256u;
+    o_srv.mtp_depth          = 1u;
+    o_srv.use_cuda_graph     = true;
+    o_srv.steering_vec_paths = {p_vec};
+    Qwen4Engine* e_srv = sm.create_engine(o_srv);
+    assert(e_srv != nullptr);
+
+    double wms = -1.0;
+    assert(qwen4_engine_warmup_serving_graphs(e_srv, &wms));
+    assert(qwen4_engine_lazy_graph_captures(e_srv) == 0ull);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 256u;
+    scfg.mixed_prefill_quantum  = 64u;
+    scfg.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched(make_qwen4_backend_view(e_srv), scfg);
+
+    /* 23A: Mixed greedy + stochastic piggybacking parity & MTP resumption */
+    std::vector<int32_t> stoch_run1, stoch_run2;
+    uint64_t waves_23a = 0ull, dec_toks_23a = 0ull, mtp_23a = 0ull;
+    for (int rep = 0; rep < 2; ++rep) {
+        const SchedulerStats st0 = sched.stats();
+        RequestSpec rd0{}; rd0.prompt_tokens = p_d0; rd0.max_tokens = 16u; rd0.ignore_eos = true;
+        RequestSpec rd1{}; rd1.prompt_tokens = p_d1; rd1.max_tokens = 16u; rd1.ignore_eos = true;
+        rd1.sampling.temperature = 0.6f;
+        rd1.sampling.top_p       = 0.95f;
+        rd1.sampling.seed        = 23001ull;
+        auto hd0 = sched.submit(std::move(rd0));
+        auto hd1 = sched.submit(std::move(rd1));
+        /* Step once so d0 & d1 finish their short prefill and enter DECODING */
+        sched.step_once();
+
+        /* Inject two long prefill requests while d0 & d1 are actively DECODING -> forces piggybacking! */
+        RequestSpec rl0{}; rl0.prompt_tokens = p_l0; rl0.max_tokens = 12u; rl0.ignore_eos = true;
+        RequestSpec rl1{}; rl1.prompt_tokens = p_l1; rl1.max_tokens = 12u; rl1.ignore_eos = true;
+        auto hl0 = sched.submit(std::move(rl0));
+        auto hl1 = sched.submit(std::move(rl1));
+        while (sched.has_pending_work()) sched.step_once();
+
+        std::vector<int32_t> gd0 = collect_tokens(hd0);
+        std::vector<int32_t> gd1 = collect_tokens(hd1);
+        std::vector<int32_t> gl0 = collect_tokens(hl0);
+        std::vector<int32_t> gl1 = collect_tokens(hl1);
+
+        assert(gd0 == ref_d0);
+        assert(gl0 == ref_l0);
+        assert(gl1 == ref_l1);
+        if (rep == 0) stoch_run1 = gd1;
+        else          stoch_run2 = gd1;
+
+        const SchedulerStats st1 = sched.stats();
+        waves_23a    = st1.mixed_piggyback_waves - st0.mixed_piggyback_waves;
+        dec_toks_23a = st1.mixed_piggyback_decode_tokens - st0.mixed_piggyback_decode_tokens;
+        mtp_23a      = st1.spec_batch_mtp_steps - st0.spec_batch_mtp_steps;
+        assert(waves_23a >= 3u);
+        assert(dec_toks_23a >= 6u);
+        assert(mtp_23a > 0u);
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+    }
+    assert(stoch_run1 == stoch_run2);
+
+    /* 23B: Per-slot steering (decode_only=true) isolation during mixed prefill+decode waves */
+    {
+        SteeringParams st_dec_only{};
+        st_dec_only.vector_id   = 0;
+        st_dec_only.proj_scale  = 0.0f;
+        st_dec_only.add_scale   = 2.0f;
+        st_dec_only.decode_only = true;
+
+        /* Solo references on the same scheduler */
+        auto run_solo = [&](const std::vector<int32_t>& pr, uint32_t max_t, const SteeringParams* st) {
+            RequestSpec r{};
+            r.prompt_tokens = pr;
+            r.max_tokens    = max_t;
+            r.ignore_eos    = true;
+            if (st) r.steering = *st;
+            auto h = sched.submit(std::move(r));
+            while (sched.has_pending_work()) sched.step_once();
+            return collect_tokens(h);
+        };
+        std::vector<int32_t> solo_d0_steered = run_solo(p_d0, 14u, &st_dec_only);
+        std::vector<int32_t> solo_d1_unsteer = run_solo(p_d1, 14u, nullptr);
+        std::vector<int32_t> solo_l0_steered = run_solo(p_l0, 10u, &st_dec_only);
+        assert(solo_d0_steered != std::vector<int32_t>(ref_d0.begin(), ref_d0.begin() + 14));
+        assert(solo_l0_steered != std::vector<int32_t>(ref_l0.begin(), ref_l0.begin() + 10));
+
+        /* Concurrent mixed wave: steered d0 (DECODING) + unsteered d1 (DECODING) + steered l0 (PREFILLING decode_only=true) */
+        const uint64_t w0 = sched.stats().mixed_piggyback_waves;
+        RequestSpec rd0{}; rd0.prompt_tokens = p_d0; rd0.max_tokens = 14u; rd0.ignore_eos = true; rd0.steering = st_dec_only;
+        RequestSpec rd1{}; rd1.prompt_tokens = p_d1; rd1.max_tokens = 14u; rd1.ignore_eos = true;
+        auto hd0 = sched.submit(std::move(rd0));
+        auto hd1 = sched.submit(std::move(rd1));
+        sched.step_once();
+
+        RequestSpec rl0{}; rl0.prompt_tokens = p_l0; rl0.max_tokens = 10u; rl0.ignore_eos = true; rl0.steering = st_dec_only;
+        auto hl0 = sched.submit(std::move(rl0));
+        while (sched.has_pending_work()) sched.step_once();
+
+        assert(sched.stats().mixed_piggyback_waves >= w0 + 2u);
+        assert(collect_tokens(hd0) == solo_d0_steered);
+        assert(collect_tokens(hd1) == solo_d1_unsteer);
+        assert(collect_tokens(hl0) == solo_l0_steered);
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+    }
+
+    assert(qwen4_engine_lazy_graph_captures(e_srv) == 0ull);
+    qwen4_engine_free(e_srv);
+    qwen4_engine_free(e_ref);
+    unlink(p_vec.c_str());
+    printf("  PASS (23A piggyback waves=%llu dec_toks=%llu mtp=%llu greedy+stoch exact, 23B decode_only steering isolation exact, 0 lazy caps!)\n",
+           (unsigned long long)waves_23a, (unsigned long long)dec_toks_23a, (unsigned long long)mtp_23a);
+}
+
+/* ============================================================================
+ * Test 24: B=24 & B=32 Batched MTP-1 Coverage, 2-Pass Chunked Stochastic
+ *          Rejection Sampling, Pre-Capture Warmup & Drain Parity (Track 15B)
+ * ============================================================================ */
+
+static void test_batch32_mtp1_coverage_and_parity() {
+    printf("[Test 24] B=24 & B=32 Batched MTP-1 Coverage, 2-Pass Stochastic Verify & Zero Lazy Captures...\n");
+
+    const uint32_t V = 256u;
+    SyntheticModel sm;
+    sm.build(V, 128u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    std::mt19937 rng(243232u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+    std::vector<std::vector<int32_t>> p32(32);
+    for (int i = 0; i < 32; ++i) {
+        p32[i].resize(36u + (uint32_t)(i % 4) * 4u);
+        for (auto& x : p32[i]) x = tdist(rng);
+    }
+
+    /* Ground truth B=24 / B=32 mtp=0 (plain decode_slots, zero speculation) for 100% bit-exact lossless check */
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 32u;
+    o_ref.prefill_chunk  = 1536u;
+    o_ref.kv_nvfp4       = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.gdn_state_bf16 = true;
+    o_ref.paged_kv       = true;
+    o_ref.kv_pool_pages  = 512u;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* e_ref = sm.create_engine(o_ref);
+    assert(e_ref != nullptr);
+
+    SchedulerConfig scfg_ref{};
+    scfg_ref.solo_prefill_quantum   = 1536u;
+    scfg_ref.mixed_prefill_quantum  = 512u;
+    scfg_ref.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched_ref(make_qwen4_backend_view(e_ref), scfg_ref);
+
+    auto run_ref_batch = [&](int B, uint64_t seed_base, std::vector<std::vector<int32_t>>& outs) {
+        std::vector<std::shared_ptr<RequestHandle>> hs(B);
+        for (int i = 0; i < B; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = p32[i];
+            r.max_tokens    = (i < (B * 3) / 4) ? 12u : 8u;
+            r.ignore_eos    = true;
+            if ((i & 1) == 1) {
+                r.sampling.temperature = 0.6f;
+                r.sampling.top_p       = 0.95f;
+                r.sampling.seed        = seed_base + (uint64_t)i;
+            }
+            hs[i] = sched_ref.submit(std::move(r));
+        }
+        while (sched_ref.has_pending_work()) sched_ref.step_once();
+        outs.resize(B);
+        for (int i = 0; i < B; ++i) outs[i] = collect_tokens(hs[i]);
+        sched_ref.clear_caches();
+        assert(sched_ref.stats().kv_pages_used == 0u);
+    };
+
+    std::vector<std::vector<int32_t>> ref_b24, ref_b32;
+    run_ref_batch(24, 24000ull, ref_b24);
+    run_ref_batch(32, 32000ull, ref_b32);
+
+    /* Full B=32 serving engine with default zero-flag batch_mtp_cap == 32 */
+    Qwen4RuntimeOptions o_b32{};
+    o_b32.max_ctx        = 512u;
+    o_b32.max_batch      = 32u;
+    o_b32.prefill_chunk  = 1536u;
+    o_b32.kv_nvfp4       = true;
+    o_b32.indexer_fp8    = true;
+    o_b32.gdn_state_bf16 = true;
+    o_b32.paged_kv       = true;
+    o_b32.kv_pool_pages  = 512u;
+    o_b32.mtp_depth      = 1u;
+    o_b32.use_cuda_graph = true;
+    Qwen4Engine* e_b32 = sm.create_engine(o_b32);
+    assert(e_b32 != nullptr);
+    assert(qwen4_engine_batch_mtp_cap(e_b32) == 32u);
+
+    double wms = -1.0;
+    assert(qwen4_engine_warmup_serving_graphs(e_b32, &wms));
+    assert(qwen4_engine_lazy_graph_captures(e_b32) == 0ull);
+
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 1536u;
+    scfg.mixed_prefill_quantum  = 512u;
+    scfg.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched(make_qwen4_backend_view(e_b32), scfg);
+
+    auto run_mixed_batch = [&](int B, uint64_t seed_base, std::vector<std::vector<int32_t>>& outs, uint64_t& mtp_steps) {
+        const uint64_t m0 = sched.stats().spec_batch_mtp_steps;
+        std::vector<std::shared_ptr<RequestHandle>> hs(B);
+        for (int i = 0; i < B; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = p32[i];
+            r.max_tokens    = (i < (B * 3) / 4) ? 12u : 8u; /* exercises B -> 3B/4 -> ... -> 1 drain */
+            r.ignore_eos    = true;
+            if ((i & 1) == 1) {
+                r.sampling.temperature = 0.6f;
+                r.sampling.top_p       = 0.95f;
+                r.sampling.seed        = seed_base + (uint64_t)i;
+            }
+            hs[i] = sched.submit(std::move(r));
+        }
+        while (sched.has_pending_work()) sched.step_once();
+        outs.resize(B);
+        for (int i = 0; i < B; ++i) outs[i] = collect_tokens(hs[i]);
+        mtp_steps = sched.stats().spec_batch_mtp_steps - m0;
+        sched.clear_caches();
+        assert(sched.stats().kv_pages_used == 0u);
+    };
+
+    /* 24A: B=24 mixed greedy + stochastic wave */
+    std::vector<std::vector<int32_t>> b24_r1, b24_r2;
+    uint64_t m24_1 = 0u, m24_2 = 0u;
+    run_mixed_batch(24, 24000ull, b24_r1, m24_1);
+    run_mixed_batch(24, 24000ull, b24_r2, m24_2);
+    assert(m24_1 > 0u && m24_2 > 0u);
+    assert(qwen4_engine_lazy_graph_captures(e_b32) == 0ull);
+    for (int i = 0; i < 24; ++i) {
+        assert(b24_r1[i] == b24_r2[i]);
+        const size_t elen = b24_r1[i].size();
+        assert(elen == ((i < 18) ? 12u : 8u));
+        if ((i & 1) == 0) {
+            assert(b24_r1[i] == ref_b24[i]);
+        }
+    }
+
+    /* 24B: B=32 full-capacity mixed greedy + stochastic wave (exercises 2-pass 64-row verify sampler!) */
+    std::vector<std::vector<int32_t>> b32_r1, b32_r2;
+    uint64_t m32_1 = 0u, m32_2 = 0u;
+    run_mixed_batch(32, 32000ull, b32_r1, m32_1);
+    run_mixed_batch(32, 32000ull, b32_r2, m32_2);
+    assert(m32_1 > 0u && m32_2 > 0u);
+    assert(qwen4_engine_lazy_graph_captures(e_b32) == 0ull);
+    for (int i = 0; i < 32; ++i) {
+        assert(b32_r1[i] == b32_r2[i]);
+        const size_t elen = b32_r1[i].size();
+        assert(elen == ((i < 24) ? 12u : 8u));
+        if ((i & 1) == 0) {
+            assert(b32_r1[i] == ref_b32[i]);
+        }
+    }
+
+    qwen4_engine_free(e_b32);
+    qwen4_engine_free(e_ref);
+    printf("  PASS (warmup=%.1fms, cap=32, B=24 mtp_steps=%llu + B=32 mtp_steps=%llu greedy+stoch exact, 0 lazy caps, 0 page leaks!)\n",
+           wms, (unsigned long long)m24_1, (unsigned long long)m32_1);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -3292,6 +4852,14 @@ int main(int argc, char** argv) {
     test_lossless_stochastic_spec_and_mixed_waves();
     test_2q_pinned_shared_prefix_cache();
     test_srpt_prefill_scheduling_and_anti_starvation();
+    test_speculative_tier_transitions();
+    test_stochastic_graph_precapture_warmup();
+    test_paged_mtp_kv_cow_and_b16_parity();
+    test_serving_paged_tree_verify_and_ext_suffix();
+    test_zero_flag_defaults_and_smart_kv_autosizing();
+    test_svec_serving_steering_and_isolation();
+    test_mixed_prefill_decode_piggybacking_and_steering();
+    test_batch32_mtp1_coverage_and_parity();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

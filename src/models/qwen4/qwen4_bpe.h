@@ -34,10 +34,10 @@ public:
     int32_t  pad_id() const { return pad_id_; }
     int32_t  im_start_id() const { return im_start_id_; }
     int32_t  im_end_id() const { return im_end_id_; }
-    int32_t  think_open_id() const { return think_open_id_; }
-    int32_t  think_close_id() const { return think_close_id_; }
-    int32_t  tool_call_open_id() const { return tool_call_open_id_; }
-    int32_t  tool_call_close_id() const { return tool_call_close_id_; }
+    int32_t  think_open_id() const override { return think_open_id_; }
+    int32_t  think_close_id() const override { return think_close_id_; }
+    int32_t  tool_call_open_id() const override { return tool_call_open_id_; }
+    int32_t  tool_call_close_id() const override { return tool_call_close_id_; }
 
     std::string summary_info() const override;
     const char* native_chat_template_alias() const override { return "qwen4"; }

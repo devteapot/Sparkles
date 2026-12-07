@@ -431,7 +431,7 @@ static __global__ void __launch_bounds__(256) radix_sum_part_kernel(
         if (!isfinite(x)) return;
         if (float_order_key(x) < kth) return;
         const float z = centered_scaled_logit(x, xmax, temp);
-        if (float_order_key(z) >= thr_z) {
+        if (z >= -32.0f && float_order_key(z) >= thr_z) {
             s += expf(z);
         }
     });
@@ -491,6 +491,8 @@ static __global__ void __launch_bounds__(256) radix_topp_hist_kernel(
         if (!isfinite(x)) return;
         if (float_order_key(x) < kth) return;
         const float z = centered_scaled_logit(x, xmax, temp);
+        /* inv_sum <= 1.0f since xmax contributes expf(0)=1, so z < -30 => expf(z)*inv_sum*2^40 < 0.103 => q == 0ULL */
+        if (z < -30.0f) return;
         const uint32_t key = float_order_key(z);
         if (key < thr_z || (key & mask) != prefix) return;
         const unsigned long long q = fixed_mass_u64(expf(z) * inv_sum);
@@ -581,8 +583,8 @@ static __global__ void __launch_bounds__(256) radix_spec_accept_part_kernel(
         if (float_order_key(x) < kth) return;
         const float z = centered_scaled_logit(x, xmax, temp);
         if (float_order_key(z) >= thr_z) {
-            local_sum += exp((double)z);
             if ((int32_t)v != dtok) local_other = 1u;
+            if (z >= -40.0f) local_sum += exp((double)z);
         }
     });
 
