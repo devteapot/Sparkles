@@ -2429,7 +2429,8 @@ __global__ void __launch_bounds__(96) k_fp8_gemm_small_tc_kw3(
     }
 }
 
-/* Large-N (unembed N=200058) INT8 blk-128 BF16-TC GEMM: 64 rows/CTA (4 N-warps), K_TILE=128 (BM in {8,16,32}) */
+/* Large-N (unembed N=200058) INT8 blk-128 BF16-TC GEMM: 64 rows/CTA (4 N-warps), K_TILE=128 (BM in {8,16,32})
+ * Preloads 64 x NBLKS scales via coalesced L2::evict_first into SMEM + double-buffers s_x for BM<=16 (halves syncs!). */
 template <typename OutT, uint32_t BM, uint32_t K_FIXED>
 __global__ void __launch_bounds__(128) k_int8_gemm_small_tc_nw4(
     const __nv_bfloat16* __restrict__ x,
@@ -2440,6 +2441,7 @@ __global__ void __launch_bounds__(128) k_int8_gemm_small_tc_nw4(
 {
     constexpr uint32_t NS    = BM / 8u;
     constexpr uint32_t NBLKS = K_FIXED / 128u;
+    constexpr uint32_t NBUF  = (BM <= 16u) ? 2u : 1u;
     const uint32_t m0 = blockIdx.y * BM;
     if (m0 >= M) return;
     const uint32_t nm = (M - m0 < BM) ? (M - m0) : BM;
@@ -2450,12 +2452,36 @@ __global__ void __launch_bounds__(128) k_int8_gemm_small_tc_nw4(
     const uint32_t g    = lane >> 2;
     const uint32_t t    = lane & 3u;
 
-    const uint32_t r0 = blockIdx.x * 64u + nw * 16u + g;
-    const uint32_t r1 = r0 + 8u;
+    const uint32_t bn0 = blockIdx.x * 64u;
+    const uint32_t r0_loc = nw * 16u + g;
+    const uint32_t r1_loc = r0_loc + 8u;
+    const uint32_t r0 = bn0 + r0_loc;
+    const uint32_t r1 = bn0 + r1_loc;
     const bool valid_r0 = (r0 < N);
     const bool valid_r1 = (r1 < N);
 
-    __shared__ uint2 s_x[BM][33];
+    __shared__ uint2 s_x[NBUF][BM][33];
+    __shared__ float s_sc[64][NBLKS];
+
+    const bool evict = (gridDim.y == 1u);
+    const uint64_t pol = l2_evict_first_policy();
+
+    /* Coalesced L2::evict_first preload of all 64 * NBLKS scales into SMEM (zero scale DRAM traffic in K-loop!) */
+    if (bn0 + 64u <= N) {
+        const uint4* src_v4 = reinterpret_cast<const uint4*>(scale + (size_t)bn0 * NBLKS);
+        uint4* dst_v4 = reinterpret_cast<uint4*>(&s_sc[0][0]);
+        constexpr uint32_t NV4 = (64u * NBLKS) / 4u;
+        for (uint32_t idx = tid; idx < NV4; idx += 128u) {
+            dst_v4[idx] = evict ? ld_evict_first_u4(src_v4 + idx, pol) : ld_cs_u4(src_v4 + idx);
+        }
+    } else {
+        for (uint32_t idx = tid; idx < 64u * NBLKS; idx += 128u) {
+            const uint32_t lr = idx / NBLKS;
+            const uint32_t lb = idx % NBLKS;
+            const uint32_t gr = bn0 + lr;
+            s_sc[lr][lb] = (gr < N) ? __ldg(scale + (size_t)gr * NBLKS + lb) : 0.0f;
+        }
+    }
 
     float d0[NS], d1[NS], d2[NS], d3[NS];
     #pragma unroll
@@ -2463,46 +2489,43 @@ __global__ void __launch_bounds__(128) k_int8_gemm_small_tc_nw4(
         d0[ns] = 0.0f; d1[ns] = 0.0f; d2[ns] = 0.0f; d3[ns] = 0.0f;
     }
 
-    const bool evict = (gridDim.y == 1u);
-    const uint64_t pol = l2_evict_first_policy();
     const uint8_t* wp0 = valid_r0 ? (const uint8_t*)(w + (size_t)r0 * K_FIXED) : nullptr;
     const uint8_t* wp1 = valid_r1 ? (const uint8_t*)(w + (size_t)r1 * K_FIXED) : nullptr;
-    const float*   sp0 = valid_r0 ? (scale + (size_t)r0 * NBLKS) : nullptr;
-    const float*   sp1 = valid_r1 ? (scale + (size_t)r1 * NBLKS) : nullptr;
 
     for (uint32_t k0 = 0u; k0 < K_FIXED; k0 += 128u) {
         const uint32_t blk    = k0 >> 7;
+        const uint32_t buf    = (NBUF == 2u) ? (blk & 1u) : 0u;
         const uint32_t k_lane = k0 + t * 32u;
         uint4 w0a = make_uint4(0u, 0u, 0u, 0u), w0b = make_uint4(0u, 0u, 0u, 0u);
         uint4 w1a = make_uint4(0u, 0u, 0u, 0u), w1b = make_uint4(0u, 0u, 0u, 0u);
-        float sc0 = 0.0f, sc1 = 0.0f;
         if (valid_r0) {
             if (evict) ld_evict_first_256b_u8(wp0 + k_lane, pol, w0a, w0b);
             else       ld_stream_256b_u8(wp0 + k_lane, w0a, w0b);
-            sc0 = __ldg(sp0 + blk);
         }
         if (valid_r1) {
             if (evict) ld_evict_first_256b_u8(wp1 + k_lane, pol, w1a, w1b);
             else       ld_stream_256b_u8(wp1 + k_lane, w1a, w1b);
-            sc1 = __ldg(sp1 + blk);
         }
 
-        load_sx_k128_u4<BM, 128u, K_FIXED>(s_x, x, m0, nm, k0, tid);
+        load_sx_k128_u4<BM, 128u, K_FIXED>(s_x[buf], x, m0, nm, k0, tid);
         __syncthreads();
+
+        const float sc0 = s_sc[r0_loc][blk];
+        const float sc1 = s_sc[r1_loc][blk];
 
         float b0[NS], b1[NS], b2[NS], b3[NS];
         #pragma unroll
         for (uint32_t ns = 0u; ns < NS; ++ns) {
             b0[ns] = 0.0f; b1[ns] = 0.0f; b2[ns] = 0.0f; b3[ns] = 0.0f;
         }
-        dense_int8_mma_step4(b0, b1, b2, b3, w0a.x, w1a.x, s_x, g, t, 0u);
-        dense_int8_mma_step4(b0, b1, b2, b3, w0a.y, w1a.y, s_x, g, t, 1u);
-        dense_int8_mma_step4(b0, b1, b2, b3, w0a.z, w1a.z, s_x, g, t, 2u);
-        dense_int8_mma_step4(b0, b1, b2, b3, w0a.w, w1a.w, s_x, g, t, 3u);
-        dense_int8_mma_step4(b0, b1, b2, b3, w0b.x, w1b.x, s_x, g, t, 4u);
-        dense_int8_mma_step4(b0, b1, b2, b3, w0b.y, w1b.y, s_x, g, t, 5u);
-        dense_int8_mma_step4(b0, b1, b2, b3, w0b.z, w1b.z, s_x, g, t, 6u);
-        dense_int8_mma_step4(b0, b1, b2, b3, w0b.w, w1b.w, s_x, g, t, 7u);
+        dense_int8_mma_step4(b0, b1, b2, b3, w0a.x, w1a.x, s_x[buf], g, t, 0u);
+        dense_int8_mma_step4(b0, b1, b2, b3, w0a.y, w1a.y, s_x[buf], g, t, 1u);
+        dense_int8_mma_step4(b0, b1, b2, b3, w0a.z, w1a.z, s_x[buf], g, t, 2u);
+        dense_int8_mma_step4(b0, b1, b2, b3, w0a.w, w1a.w, s_x[buf], g, t, 3u);
+        dense_int8_mma_step4(b0, b1, b2, b3, w0b.x, w1b.x, s_x[buf], g, t, 4u);
+        dense_int8_mma_step4(b0, b1, b2, b3, w0b.y, w1b.y, s_x[buf], g, t, 5u);
+        dense_int8_mma_step4(b0, b1, b2, b3, w0b.z, w1b.z, s_x[buf], g, t, 6u);
+        dense_int8_mma_step4(b0, b1, b2, b3, w0b.w, w1b.w, s_x[buf], g, t, 7u);
         #pragma unroll
         for (uint32_t ns = 0u; ns < NS; ++ns) {
             d0[ns] = fmaf(b0[ns], sc0, d0[ns]);
@@ -2510,7 +2533,9 @@ __global__ void __launch_bounds__(128) k_int8_gemm_small_tc_nw4(
             d2[ns] = fmaf(b2[ns], sc1, d2[ns]);
             d3[ns] = fmaf(b3[ns], sc1, d3[ns]);
         }
-        __syncthreads();
+        if constexpr (NBUF == 1u) {
+            __syncthreads();
+        }
     }
 
     #pragma unroll

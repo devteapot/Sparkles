@@ -24,10 +24,13 @@
 
 namespace inkling2 {
 
-static constexpr uint32_t DSPARK_BLOCK_SIZE = 8u;
-static constexpr uint32_t DSPARK_NUM_DRAFT  = 7u; /* block_size - 1 */
-static constexpr uint32_t DSPARK_NUM_TAPS   = 4u; /* target_layer_ids = [5, 23, 41, 48] */
-static constexpr uint32_t DSPARK_NUM_LAYERS = 3u;
+static constexpr uint32_t DSPARK_BLOCK_SIZE         = 8u;
+static constexpr uint32_t DSPARK_NUM_DRAFT          = 7u;  /* block_size - 1 */
+static constexpr uint32_t DSPARK_NUM_TAPS           = 4u;  /* target_layer_ids = [5, 23, 41, 48] */
+static constexpr uint32_t DSPARK_NUM_LAYERS         = 3u;
+static constexpr uint32_t DSPARK_MAX_COMMIT_STRIDE  = 16u; /* max tap_stride / accept_len for K_ver <= 16 */
+static constexpr uint32_t DSPARK_CHAINED_BLOCK_SIZE = 16u; /* anchor + 15 chained draft tokens */
+static constexpr uint32_t DSPARK_CHAINED_NUM_DRAFT  = 15u; /* 7 (block 1) + 8 (block 2) */
 
 enum DSparkQuantMode : uint32_t {
     DSPARK_QUANT_BF16  = 0u,
@@ -308,9 +311,9 @@ bool dspark_draft_block_batch_k_device(
     int32_t* d_out_draft_tokens_stride8,
     cudaStream_t stream);
 
-/* Variable-stride batched commit for `K_ver = tap_stride` (`1 <= tap_stride <= 8`, e.g. 4 for K_draft=3):
+/* Variable-stride batched commit for `K_ver = tap_stride` (`1 <= tap_stride <= 16`, e.g. 4, 8, or 16):
  *   - `d_packed_taps_batch`: `[B, tap_stride, 4, H]` BF16
- *   - `accept_lens[b]` in `0..tap_stride` (e.g. 1..4 when K_ver=4). */
+ *   - `accept_lens[b]` in `0..tap_stride` (e.g. 1..16 when K_ver=16). */
 bool dspark_commit_context_batch_k(
     DSparkState* st,
     uint32_t B,
@@ -351,5 +354,34 @@ bool dspark_restore_slot_snapshot(
 /* Per-slot device pointer accessors. */
 DSparkDeviceParams* dspark_slot_params_dev(DSparkState* st, uint32_t slot);
 __nv_bfloat16*      dspark_slot_f_rnn_dev(DSparkState* st, uint32_t slot);
+
+/* ============================================================================
+ * Chained 2-Step DSpark API (K_ver = 16: anchor + 15 draft tokens, 100% additive)
+ * ============================================================================
+ * Block 1 produces [anchor, d0..d6] (100% bit-exact identical to dspark_draft_block).
+ * Block 2 produces [d7..d14] WITHOUT mutating committed context KV caches.
+ * Output buffer `dspark_chained16_out_dev(st)` holds 16 INT32s: [anchor, d0..d14].
+ * `dspark_draft_out_dev(st)` also remains populated with Block 1's [d0..d6]. */
+
+bool dspark_draft_block_chained16(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    cudaStream_t stream);
+
+/* Zero-host-sync CUDA-Graphed Chained-16 launch when `d_params` (anchor_token, pos)
+ * and `d_f_rnn` were already populated on GPU by the target engine. */
+bool dspark_draft_block_chained16_device(
+    DSparkState* st,
+    cudaStream_t stream);
+
+/* Fixed-address [16] INT32 device output: [anchor, d0..d14]. */
+const int32_t* dspark_chained16_out_dev(const DSparkState* st);
+
+/* Async copy of 16 tokens [anchor, d0..d14] to host memory. */
+bool dspark_copy_chained16_to_host(
+    DSparkState* st,
+    int32_t host_out[DSPARK_CHAINED_BLOCK_SIZE],
+    cudaStream_t stream);
 
 } /* namespace inkling2 */
