@@ -1145,5 +1145,298 @@ void launch_attn_full_verify_slot0_k_fp8_g32(const __nv_bfloat16* d_q,          
                                              uint32_t K_ver,
                                              cudaStream_t stream);
 
+/* ============================================================================
+ * 20. Parameterized Multi-Slot Batched Verify (B <= 32, K_ver in {4, 8},
+ *     M = B * K_ver <= 128) & On-Device Greedy Speculative Acceptance
+ *     Enables single-wave B=32 x K_ver=4 (M=128) verification & zero-host-sync
+ *     verify -> accept -> sconv/SWA/DSpark commit chaining.
+ * ============================================================================ */
+
+/* Zero-sync GPU input prep packing k=0..K_ver-1 from stride-8 d_draft_out_stride8[b * 8 + k]
+ * into compact M = B * K_ver rows (safe for in-place d_tok_in == d_draft_out_stride8 when M <= 256).
+ * For k == 0, reads d_anchor_toks[b] when d_anchor_toks != nullptr, else d_draft_out_stride8[b * 8 + 0]. */
+void launch_prep_verify_batch_inputs_k(const int32_t* d_anchor_toks,       /* [B] (optional; nullptr -> read stride8[b*8+0]) */
+                                       const int32_t* d_draft_out_stride8, /* [B * 8] */
+                                       const uint32_t* d_base_pos,         /* [B] */
+                                       const uint32_t* d_batch_slots,      /* [B] (or nullptr -> slot0) */
+                                       int32_t* d_tok_in,                  /* [B * K_ver] */
+                                       uint32_t* d_pos_in,                 /* [B * K_ver] */
+                                       uint32_t* d_slot_in,                /* [B * K_ver] */
+                                       uint32_t B,
+                                       uint32_t K_ver,
+                                       cudaStream_t stream);
+
+/* Unified read-only static/dynamic ShortConvolution across B <= 32 slots x K_ver in {4, 8} tokens
+ * (zero state mutation; dispatches to dynamic sconv when d_dyn_w != nullptr, else static sconv).
+ * Saves pre-conv inputs linearly to d_save_in[b * K_ver + k, c] when d_save_in != nullptr. */
+void launch_sconv_verify_batch_k(const __nv_bfloat16* d_x,           /* [B * K_ver, C] */
+                                 const float* d_static_w,            /* [C, 4] FP32 (static) or nullptr */
+                                 const float* d_dyn_w,               /* [B * K_ver, 8, 4] FP32 (dynamic) or nullptr */
+                                 const __nv_bfloat16* d_dyn_stat_w,  /* [4, 1024] BF16 (dynamic) or nullptr */
+                                 const float* d_state_pool,          /* [max_batch, state_stride] */
+                                 uint32_t state_stride,
+                                 uint32_t state_offset,
+                                 const uint32_t* d_slot_ids,         /* [B] (or nullptr -> slot0) */
+                                 __nv_bfloat16* d_out,               /* [B * K_ver, C] */
+                                 __nv_bfloat16* d_save_in,           /* [B * K_ver, C] (optional) */
+                                 uint32_t B,
+                                 uint32_t K_ver,
+                                 uint32_t C,
+                                 cudaStream_t stream);
+
+/* Single-launch exact sconv prefix commit across all 48 logical layers and B <= 32 slots
+ * for accept_lens[b] in 1..K_ver.
+ * Per-layer d_verify_in layout (stride vin_max_rows * 6656 BF16 per logical layer, vin_max_rows >= B * K_ver;
+ * matches existing d_sconv_verify_in with vin_max_rows = verify_wave_cap * 8, e.g. 128):
+ *   K    at +0                     [vin_max_rows, 1024] (slot b at +b * K_ver * 1024)
+ *   V    at +vin_max_rows * 1024   [vin_max_rows, 1024] (slot b at +b * K_ver * 1024)
+ *   ATTN at +vin_max_rows * 2048   [vin_max_rows, 2304] (slot b at +b * K_ver * 2304)
+ *   MLP  at +vin_max_rows * 4352   [vin_max_rows, 2304] (slot b at +b * K_ver * 2304) */
+void launch_sconv_commit_prefix_batch_k(float* d_sconv_pool,             /* [max_batch, state_stride] */
+                                        uint32_t state_stride,
+                                        const __nv_bfloat16* d_verify_in,/* [48, vin_max_rows * 6656] BF16 */
+                                        uint32_t vin_max_rows,           /* >= B * K_ver (e.g. verify_wave_cap * 8 = 128) */
+                                        const uint32_t* d_slot_ids,      /* [B] (or nullptr -> slot0) */
+                                        const uint32_t* d_accept_lens,   /* [B], each in 1..K_ver */
+                                        uint32_t B,
+                                        uint32_t K_ver,
+                                        cudaStream_t stream);
+
+/* Causal-within-block-K sliding-window verify attention across B <= 32 slots x K_ver in {4, 8} tokens
+ * (SM121 BF16 Tensor-Core GQA=3 SMEM; ZERO ring mutation during verify; BF16 & FP8-g32 rings). */
+void launch_attn_sliding_verify_batch_k(const __nv_bfloat16* d_q,          /* [B * K_ver, 24, 128] */
+                                        const __nv_bfloat16* d_ring_k,     /* [max_batch, 40, 1024, 8, 128] */
+                                        const __nv_bfloat16* d_ring_v,
+                                        const __nv_bfloat16* d_verify_k,   /* [B * K_ver, 8, 128] normalized BF16 */
+                                        const __nv_bfloat16* d_verify_v,   /* [B * K_ver, 8, 128] normalized BF16 */
+                                        uint32_t swa_idx,
+                                        const uint32_t* d_slot_ids,        /* [B] (or nullptr -> slot0) */
+                                        const uint32_t* d_base_pos,        /* [B] */
+                                        const __nv_bfloat16* d_rel_logits, /* [B * K_ver, 24, 1024] */
+                                        const float* d_sinks,              /* [B * K_ver, 24] */
+                                        const __nv_bfloat16* d_gate,       /* [B * K_ver, 3072] */
+                                        __nv_bfloat16* d_out,              /* [B * K_ver, 3072] (gated!) */
+                                        uint32_t B,
+                                        uint32_t K_ver,
+                                        cudaStream_t stream);
+
+void launch_attn_sliding_verify_batch_k_fp8_g32(const __nv_bfloat16* d_q,          /* [B * K_ver, 24, 128] */
+                                                const __nv_fp8_e4m3* d_ring_k_fp8, /* [max_batch, 40, 1024, 8, 128] */
+                                                const __nv_fp8_e4m3* d_ring_v_fp8,
+                                                const __half* d_ring_k_scale,      /* [max_batch, 40, 1024, 8, 4] */
+                                                const __half* d_ring_v_scale,
+                                                const __nv_bfloat16* d_verify_k,   /* [B * K_ver, 8, 128] normalized BF16 */
+                                                const __nv_bfloat16* d_verify_v,   /* [B * K_ver, 8, 128] normalized BF16 */
+                                                uint32_t swa_idx,
+                                                const uint32_t* d_slot_ids,        /* [B] (or nullptr -> slot0) */
+                                                const uint32_t* d_base_pos,        /* [B] */
+                                                const __nv_bfloat16* d_rel_logits, /* [B * K_ver, 24, 1024] */
+                                                const float* d_sinks,              /* [B * K_ver, 24] */
+                                                const __nv_bfloat16* d_gate,       /* [B * K_ver, 3072] */
+                                                __nv_bfloat16* d_out,              /* [B * K_ver, 3072] (gated!) */
+                                                uint32_t B,
+                                                uint32_t K_ver,
+                                                cudaStream_t stream);
+
+/* Single-launch exact sliding-window KV ring commit across all 40 SWA layers and B <= 32 slots
+ * for accept_lens[b] in 1..K_ver (BF16 & FP8-g32 rings).
+ * d_verify_k / d_verify_v layout: [40_swa, verify_max_rows, 8_hkv, 128_D] BF16
+ * (verify_max_rows >= B * K_ver; matches existing d_swa_verify_k/v with verify_max_rows = verify_wave_cap * 8). */
+void launch_swa_verify_commit_batch_k(const __nv_bfloat16* d_verify_k,
+                                      const __nv_bfloat16* d_verify_v,
+                                      uint32_t verify_max_rows,
+                                      __nv_bfloat16* d_ring_k,
+                                      __nv_bfloat16* d_ring_v,
+                                      const uint32_t* d_slot_ids,      /* [B] (or nullptr -> slot0) */
+                                      const uint32_t* d_base_pos,      /* [B] */
+                                      const uint32_t* d_accept_lens,   /* [B], each in 1..K_ver */
+                                      uint32_t B,
+                                      uint32_t K_ver,
+                                      cudaStream_t stream);
+
+void launch_swa_verify_commit_batch_k_fp8_g32(const __nv_bfloat16* d_verify_k,
+                                              const __nv_bfloat16* d_verify_v,
+                                              uint32_t verify_max_rows,
+                                              __nv_fp8_e4m3* d_ring_k_fp8,
+                                              __nv_fp8_e4m3* d_ring_v_fp8,
+                                              __half* d_ring_k_scale,
+                                              __half* d_ring_v_scale,
+                                              const uint32_t* d_slot_ids,      /* [B] (or nullptr -> slot0) */
+                                              const uint32_t* d_base_pos,      /* [B] */
+                                              const uint32_t* d_accept_lens,   /* [B], each in 1..K_ver */
+                                              uint32_t B,
+                                              uint32_t K_ver,
+                                              cudaStream_t stream);
+
+/* Causal full-attention verify across B <= 32 slots x K_ver in {4, 8} tokens
+ * (22 KiB SMEM GQA=3 BF16 Tensor-Core; Split-K for B <= 12, direct fused output for B >= 13). */
+void launch_attn_full_verify_batch_k(const __nv_bfloat16* d_q,             /* [B * K_ver, 24, 128] */
+                                     const __nv_bfloat16* d_pool_k,        /* [num_pages, 8_full, 16, 8, 128] */
+                                     const __nv_bfloat16* d_pool_v,
+                                     uint32_t full_idx,
+                                     const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                                     uint32_t max_pages_per_seq,
+                                     const __nv_bfloat16* d_rel_logits,    /* [B * K_ver, 24, 1024] */
+                                     const float* d_sinks,                 /* [B * K_ver, 24] */
+                                     const __nv_bfloat16* d_gate,          /* [B * K_ver, 3072] */
+                                     const uint32_t* d_slot_ids,           /* [B] (or nullptr -> slot0) */
+                                     const uint32_t* d_base_pos,           /* [B] */
+                                     __nv_bfloat16* d_out,                 /* [B * K_ver, 3072] (gated!) */
+                                     uint32_t B,
+                                     uint32_t K_ver,
+                                     cudaStream_t stream);
+
+void launch_attn_full_verify_batch_k_fp8_g32(const __nv_bfloat16* d_q,             /* [B * K_ver, 24, 128] */
+                                             const __nv_fp8_e4m3* d_pool_k_fp8,    /* [num_pages, 8_full, 16, 8, 128] */
+                                             const __nv_fp8_e4m3* d_pool_v_fp8,
+                                             const __half* d_pool_k_scale,         /* [num_pages, 8_full, 16, 8, 4] */
+                                             const __half* d_pool_v_scale,
+                                             uint32_t full_idx,
+                                             const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                                             uint32_t max_pages_per_seq,
+                                             const __nv_bfloat16* d_rel_logits,    /* [B * K_ver, 24, 1024] */
+                                             const float* d_sinks,                 /* [B * K_ver, 24] */
+                                             const __nv_bfloat16* d_gate,          /* [B * K_ver, 3072] */
+                                             const uint32_t* d_slot_ids,           /* [B] (or nullptr -> slot0) */
+                                             const uint32_t* d_base_pos,           /* [B] */
+                                             __nv_bfloat16* d_out,                 /* [B * K_ver, 3072] (gated!) */
+                                             uint32_t B,
+                                             uint32_t K_ver,
+                                             cudaStream_t stream);
+
+/* Zero-sync 1-CTA on-device greedy speculative acceptance kernel (B=1 K<=16 or B<=32 K in {4, 8}).
+ * Emits 1..min(K_ver, max_emit[b]) tokens per slot without stripping EOS. */
+void launch_spec_accept_greedy_k(const int32_t* d_draft_toks,      /* [B * draft_stride], row b has [anchor, d0..d_{K-2}] */
+                                 uint32_t draft_stride,            /* 8 for batch, 16 for slot0 K<=16 */
+                                 const int32_t* d_target_argmax,   /* [B * K_ver], row b has target argmax at pos+0..pos+K_ver-1 */
+                                 const uint32_t* d_max_emit,       /* [B], max tokens allowed to emit per slot (<= K_ver) */
+                                 int32_t* d_out_tokens,            /* [B * out_stride], emitted tokens per slot */
+                                 uint32_t out_stride,              /* 8 for batch, 16 for slot0 */
+                                 uint32_t* d_accept_lens,          /* [B], emitted count in [1..min(K_ver, max_emit[b])] */
+                                 uint32_t* d_total_drafted_acc,    /* [2] optional: [0]=sum(checked_drafts), [1]=sum(accepted_drafts) */
+                                 uint32_t B,
+                                 uint32_t K_ver,
+                                 cudaStream_t stream);
+
+/* ============================================================================
+ * 21. Zero-D2H GPU Stochastic + Presence-Penalty Sampler, Mixed Batch
+ *     Speculative Rejection, and Runtime .svec Activation Steering Kernels
+ * ============================================================================ */
+
+static constexpr uint32_t INK2_PRESENCE_WORDS = (INK2_VOCAB_UNPADDED + 31u) / 32u; /* 6252 uint32_t words */
+static constexpr uint32_t INK2_STEER_MAX_VECS = 8u; /* matches sparkles::SVEC_MAX_VECTORS */
+
+/* Per-slot GPU sampling parameters (48-byte POD, CUDA-Graph safe) */
+struct Ink2GpuSamplingParam {
+    float    temperature;      /* <= 0.0f or top_k == 1 => exact greedy argmax */
+    float    top_p;            /* (0, 1), >= 1.0f or <= 0.0f disables */
+    float    min_p;            /* (0, 1), <= 0.0f or >= 1.0f disables */
+    float    presence_penalty; /* 0.0f disables; subtracted once per seen token */
+    uint32_t top_k;            /* 0 disables, 1 => greedy, >= 2 => exact top-K */
+    uint32_t slot_id;          /* physical session slot indexing d_presence_bits */
+    uint64_t seed;             /* Philox-4x32-10 key */
+    uint64_t counter;          /* Philox-4x32-10 base counter */
+    uint8_t  presence_reset;   /* non-zero => clear d_presence_bits[slot_id] before sampling */
+    uint8_t  pad[7];
+};
+
+/* 21A. GPU Presence-Penalty Bitset Operations (6252 uint32_t words per slot) */
+void launch_presence_clear_slots(uint32_t* d_presence_bits,
+                                 uint32_t words_per_slot,
+                                 const uint32_t* d_slot_ids,
+                                 const uint8_t* d_reset_flags,
+                                 uint32_t B,
+                                 cudaStream_t stream);
+
+void launch_presence_mark_tokens(uint32_t* d_presence_bits,
+                                 uint32_t words_per_slot,
+                                 const uint32_t* d_slot_ids,
+                                 const int32_t* d_tokens,
+                                 const uint32_t* d_counts,
+                                 uint32_t tok_stride,
+                                 uint32_t B,
+                                 uint32_t vocab_size,
+                                 cudaStream_t stream);
+
+/* 21B. Zero-D2H GPU Unified Sampler (softcap + presence + greedy / top-k / min-p / top-p + Philox-4x32-10) */
+void launch_sample_logits_gpu(const float* d_logits,               /* [B, V] */
+                              const Ink2GpuSamplingParam* d_params,/* [B] */
+                              uint32_t* d_presence_bits,           /* [max_batch * words_per_slot] or nullptr */
+                              uint32_t words_per_slot,
+                              int32_t* d_out_tokens,               /* [B] */
+                              uint32_t B,
+                              uint32_t V,
+                              bool apply_softcap,
+                              bool mark_presence,
+                              cudaStream_t stream);
+
+/* 21C. Zero-D2H GPU Mixed Speculative Acceptance & Rejection (B in [1..32], K_ver in [1..16]).
+ * Supports heterogeneous greedy + stochastic rows, softcap, reply presence bitset + progressive
+ * wave-accepted presence, Philox-4x32-10 (counter+2k accept, counter+2k+1 residual, counter+2*checked bonus),
+ * and writes wave totals [0]=sum(checked), [1]=sum(accepted) matching launch_spec_accept_greedy_k.
+ * Updates d_presence_bits[slot_id] ONLY for emitted tokens (never rejected drafts). */
+void launch_spec_accept_mixed_gpu(const float* d_logits,               /* [B * K_ver, V] */
+                                  const int32_t* d_draft_toks,         /* [B * draft_stride] */
+                                  uint32_t draft_stride,               /* 8 or 16 */
+                                  const Ink2GpuSamplingParam* d_params,/* [B] */
+                                  const uint32_t* d_max_emit,          /* [B] (optional; nullptr -> K_ver) */
+                                  uint32_t* d_presence_bits,           /* [max_batch * words_per_slot] or nullptr */
+                                  uint32_t words_per_slot,
+                                  int32_t* d_out_tokens,               /* [B * out_stride] */
+                                  uint32_t out_stride,                 /* 8 or 16 */
+                                  uint32_t* d_accept_lens,             /* [B] */
+                                  uint32_t* d_total_drafted_acc,       /* [2] optional */
+                                  uint32_t B,
+                                  uint32_t K_ver,
+                                  uint32_t V,
+                                  bool apply_softcap,
+                                  cudaStream_t stream);
+
+/* 21D. Zero-Overhead Runtime .svec Activation Steering Kernels (matches src/core/steering_svec.h) */
+struct alignas(16) Ink2SlotSteeringDev {
+    int32_t vector_id;   /* -1 = inactive, 0..INK2_STEER_MAX_VECS-1 */
+    float   proj_scale;  /* directional projection scale (0.0f disables) */
+    float   add_scale;   /* additive steering scale (0.0f disables) */
+    uint8_t active;      /* 1 = active, 0 = paused/inactive */
+    uint8_t pad[3];
+};
+
+struct Ink2SteerVecDesc {
+    const __nv_bfloat16* ffn_data;        /* [popcount(ffn_layer_mask),  rank, INK2_H] BF16 */
+    const __nv_bfloat16* attn_data;       /* [popcount(attn_layer_mask), rank, INK2_H] BF16 */
+    uint64_t             ffn_layer_mask;  /* bit l => logical layer l in [0..47] */
+    uint64_t             attn_layer_mask; /* bit l => logical layer l in [0..47] */
+    uint32_t             rank;            /* >= 1 (supports 1, 4, 8, ...) */
+    uint32_t             pad;
+};
+
+struct Ink2SteerBank {
+    uint32_t         num_vecs;
+    uint32_t         pad;
+    uint64_t         union_ffn_mask;
+    uint64_t         union_attn_mask;
+    Ink2SteerVecDesc vecs[INK2_STEER_MAX_VECS];
+};
+
+/* Applies h <- h + sum_{r=0}^{rank-1} (add_scale - proj_scale * <h, U_r>) * U_r in FP32.
+ * Inactive slots or untargeted layers return immediately with zero global writes. */
+void launch_svec_steer_bf16(__nv_bfloat16* d_h,                    /* [M, INK2_H] in-place */
+                            const uint32_t* d_slot_ids,            /* [M] (or nullptr -> slot 0) */
+                            const Ink2SlotSteeringDev* d_slot_cfg, /* [max_batch] */
+                            const Ink2SteerBank* d_bank,           /* device bank (nullptr -> no-op) */
+                            uint32_t layer_idx,                    /* logical layer 0..47 */
+                            bool is_attn,                          /* false = FFN hook, true = Attn hook */
+                            uint32_t M,
+                            cudaStream_t stream);
+
+void launch_svec_steer_f32(float* d_h,                             /* [M, INK2_H] in-place */
+                           const uint32_t* d_slot_ids,             /* [M] (or nullptr -> slot 0) */
+                           const Ink2SlotSteeringDev* d_slot_cfg,  /* [max_batch] */
+                           const Ink2SteerBank* d_bank,            /* device bank (nullptr -> no-op) */
+                           uint32_t layer_idx,                     /* logical layer 0..47 */
+                           bool is_attn,                           /* false = FFN hook, true = Attn hook */
+                           uint32_t M,
+                           cudaStream_t stream);
+
 } /* namespace ink2 */
 } /* namespace sparkles */

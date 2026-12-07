@@ -190,7 +190,7 @@ void launch_int8_gemv_kv_dynw_fused(const __nv_bfloat16* d_x,
                                     float* d_dynw_out,
                                     cudaStream_t stream);
 
-/* 6. Direct Zero-Scratch Small/Medium-Batch (2 <= M <= 128+) SM121 BF16-TC FP8 & INT8 GEMMs */
+/* 6. Direct Zero-Scratch Small/Medium/Prefill-Batch (2 <= M <= 1024) SM121 BF16-TC FP8 & INT8 GEMMs */
 void launch_fp8_gemm_small_bf16(const __nv_bfloat16* d_x,
                                 const uint8_t* d_w,
                                 const float* d_scale,
@@ -219,7 +219,7 @@ void launch_int8_gemm_small_f32(const __nv_bfloat16* d_x,
                                 uint32_t M, uint32_t N, uint32_t K,
                                 cudaStream_t stream);
 
-/* 7. Fused Small/Medium-Batch (2 <= M <= 128+) SM121 BF16-TC Attention & KV+DynW Projections */
+/* 7. Fused Small/Medium/Prefill-Batch (2 <= M <= 1024) SM121 BF16-TC Attention & KV+DynW Projections */
 void launch_fp8_gemm_small_attn_fused(const __nv_bfloat16* d_x,
                                       const DenseFp8Weight& wq,
                                       const DenseFp8Weight& wr,
@@ -267,6 +267,34 @@ void launch_int8_gemm_small_kv_dynw_fused(const __nv_bfloat16* d_x,
                                           float* d_dynw_out,
                                           uint32_t M,
                                           cudaStream_t stream);
+
+/* 8. Empirical GB10 SM121 Direct-TC vs Dequant+cuBLAS Crossover Predicates (Sprint 7B):
+ *    - FP8:  Direct SM121 BF16-TC (BN=64, BM=128, LDG.256, 2-stage cp.async) beats dequant+cuBLAS
+ *            across M <= 1024 on QKVRSG (1.29x @ M=1024) & O_proj (1.48x @ M=1024), and M <= 256 on K/V (N=1024).
+ *    - INT8: Direct SM121 BF16-TC beats dequant+cuBLAS across M <= 1024 on O_proj (1.12x @ M=1024),
+ *            M <= 768 on fused QKVRSG (1.34x @ M=512, tie @ M=1024), and M <= 256 on standalone K/V (N=1024). */
+static constexpr uint32_t INK2_DENSE_FP8_DIRECT_TC_MAX_M       = 1024u;
+static constexpr uint32_t INK2_DENSE_INT8_DIRECT_TC_MAX_M      = 1024u;
+static constexpr uint32_t INK2_DENSE_INT8_ATTN_DIRECT_TC_MAX_M = 768u;
+static constexpr uint32_t INK2_DENSE_KV_DIRECT_TC_MAX_M        = 256u;
+
+static inline bool ink2_prefer_direct_fp8_tc(uint32_t M, uint32_t N) {
+    if (M <= 1u) return false;
+    return (N <= 1024u) ? (M <= INK2_DENSE_KV_DIRECT_TC_MAX_M) : (M <= INK2_DENSE_FP8_DIRECT_TC_MAX_M);
+}
+
+static inline bool ink2_prefer_direct_int8_tc(uint32_t M, uint32_t N) {
+    if (M <= 1u) return false;
+    return (N <= 1024u) ? (M <= INK2_DENSE_KV_DIRECT_TC_MAX_M) : (M <= INK2_DENSE_INT8_DIRECT_TC_MAX_M);
+}
+
+static inline bool ink2_prefer_direct_fp8_attn_tc(uint32_t M) {
+    return M >= 2u && M <= INK2_DENSE_FP8_DIRECT_TC_MAX_M;
+}
+
+static inline bool ink2_prefer_direct_int8_attn_tc(uint32_t M) {
+    return M >= 2u && M <= INK2_DENSE_INT8_ATTN_DIRECT_TC_MAX_M;
+}
 
 } /* namespace ink2 */
 } /* namespace sparkles */

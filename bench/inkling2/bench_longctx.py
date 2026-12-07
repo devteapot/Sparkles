@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Standalone Long-Context (8K / 32K / 128K) Prefill/Decode & Needle-in-a-Haystack
+"""Standalone Long-Context (8K / 32K / 128K / 512K) Prefill/Decode & Needle-in-a-Haystack
 Benchmark for thinkingmachines/Inkling-2-Mini on NVIDIA DGX Spark (GB10, sm_121a).
 
 Examples:
   python3 bench/inkling2/bench_longctx.py --ctx-lens 8192,32768,131072 --kv-fp8 --dense-int8 --dspark-nvfp4 --needle
-  python3 bench/inkling2/bench_longctx.py --ctx-lens 8192,32768 --needle --max-tokens 64
+  python3 bench/inkling2/bench_longctx.py --ctx-lens 524288 --kv-fp8 --dense-int8 --dspark-nvfp4 --needle --max-tokens 192
 """
 from __future__ import annotations
 
@@ -244,6 +244,11 @@ class InklingTokenizer:
                 break
         return ids
 
+    def encode_batch(self, texts: list[str]) -> list[list[int]]:
+        if self._rust_tok is not None:
+            return [list(enc.ids) for enc in self._rust_tok.encode_batch(texts, add_special_tokens=False)]
+        return [self.encode(t) for t in texts]
+
     def decode(self, ids: list[int]) -> str:
         if self._rust_tok is not None:
             return self._rust_tok.decode(ids, skip_special_tokens=False)
@@ -290,11 +295,14 @@ def build_longctx_prompt(
     footer_ids = tok.encode(footer)
 
     codes = gen_codes(rng, num_needles) if needle_mode else []
-    depths = (
-        [0.15 + (0.70 * i / max(1, num_needles - 1)) for i in range(num_needles)]
-        if needle_mode and num_needles > 1
-        else ([0.20] if needle_mode else [])
-    )
+    if not needle_mode:
+        depths = []
+    elif num_needles == 3:
+        depths = [0.10, 0.50, 0.88]
+    elif num_needles > 1:
+        depths = [0.10 + (0.78 * i / (num_needles - 1)) for i in range(num_needles)]
+    else:
+        depths = [0.50]
 
     needle_id_blocks = [
         tok.encode(
@@ -306,10 +314,11 @@ def build_longctx_prompt(
     needle_tok_total = sum(len(b) for b in needle_id_blocks)
 
     # Pre-tokenize 16 diverse template entries with a counter prefix for fast O(N) assembly
-    # (even at 128K tokens, this takes < 0.2s in pure Python!).
+    # (even at 512K tokens, this takes < 0.5s with Rust tokenizers!).
     entry_body_ids = [tok.encode(f"] {s}\n") for s in HAYSTACK_SENTENCES]
     prefix_open = tok.encode("[Entry ")
-    digit_ids = [tok.encode(f"{i:05d}") for i in range(6000)]
+    num_digits = max(6000, min(40000, (target_ctx // 14) + 256))
+    digit_ids = tok.encode_batch([f"{i:05d}" for i in range(num_digits)])
 
     budget = max(64, target_ctx - len(header_ids) - len(footer_ids) - needle_tok_total)
     body_ids: list[int] = []
@@ -395,7 +404,7 @@ def parse_engine_output(stdout: str, bench_json_path: Path) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Long-context (8K/32K/128K) prefill/decode & Needle-in-a-Haystack benchmark for Inkling-2-Mini"
+        description="Long-context (8K/32K/128K/512K) prefill/decode & Needle-in-a-Haystack benchmark for Inkling-2-Mini"
     )
     ap.add_argument("--ctx-lens", type=str, default="8192,32768,131072",
                     help="Comma-separated target prompt context lengths (default: 8192,32768,131072)")
@@ -495,12 +504,29 @@ def main() -> int:
                 "--bench-json", str(bj),
             ] + engine_flags
 
+            tot_gib, avail_gib = read_meminfo_gib()
+            used_gib = max(0.0, tot_gib - avail_gib)
+            if used_gib >= args.mem_cap_gib:
+                log(f"  ABORT ctx={ctx}: pre-run unified RAM {used_gib:.2f} GiB >= cap {args.mem_cap_gib:.2f} GiB")
+                all_ok = False
+                results.append({
+                    "target_ctx": ctx,
+                    "actual_tokens": len(ids),
+                    "rc": -2,
+                    "mem_breached": True,
+                    "peak_unified_gib": round(used_gib, 3),
+                    "ok": False,
+                })
+                continue
+
+            ctx_timeout_s = max(args.timeout_s, 1200.0) if ctx >= 262144 else args.timeout_s
             log(
                 f"Running ctx={ctx} (actual_T={len(ids)}, build={t_build1 - t_build0:.2f}s, "
-                f"flags={' '.join(engine_flags)}) ..."
+                f"uma_used={used_gib:.1f}/{tot_gib:.1f} GiB, cap={args.mem_cap_gib:.1f} GiB, "
+                f"timeout={ctx_timeout_s:.0f}s, flags={' '.join(engine_flags)}) ..."
             )
             rc, out, err, peak_ram_gib, breached = run_engine_cmd(
-                cmd, cap_gib=args.mem_cap_gib, timeout_s=args.timeout_s
+                cmd, cap_gib=args.mem_cap_gib, timeout_s=ctx_timeout_s
             )
 
             row: dict = {

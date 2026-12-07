@@ -32,12 +32,13 @@ public:
         caps_.uses_state_snapshots = true; /* sconv (3.83 MB) + 40-layer sliding KV ring */
         caps_.eos_token_ids        = {INK2_EOS_ID};
         const bool has_dspark      = inkling2_engine_has_dspark(eng_);
-        caps_.has_speculation      = true;
+        const bool has_suffix      = inkling2_engine_use_suffix(eng_);
+        caps_.has_speculation      = has_dspark || has_suffix;
         caps_.has_block_spec       = has_dspark;
-        caps_.has_batch_block_spec = has_dspark && (caps_.max_batch >= 2u);
-        caps_.batch_block_spec_cap = has_dspark ? caps_.max_batch : 0u;
+        caps_.has_batch_block_spec = (has_dspark || has_suffix) && (caps_.max_batch >= 2u);
+        caps_.batch_block_spec_cap = (has_dspark || has_suffix) ? caps_.max_batch : 0u;
         caps_.max_block_spec_emit  = 16u;
-        caps_.has_suffix_spec      = true;
+        caps_.has_suffix_spec      = has_suffix;
     }
 
     ~Inkling2Backend() override {
@@ -69,8 +70,14 @@ public:
         }
         f.push_back(HealthField::make_u64("logical_layers", INK2_N_LOGICAL));
         f.push_back(HealthField::make_u64("loop_passes", INK2_LOOP_PASSES));
-        f.push_back(HealthField::make_bool("suffix_spec", true));
+        f.push_back(HealthField::make_bool("suffix_spec", inkling2_engine_use_suffix(eng_)));
         f.push_back(HealthField::make_u64("lazy_graph_captures", inkling2_engine_lazy_graph_captures(eng_)));
+        const auto& svecs = inkling2_engine_steering_vectors(eng_);
+        if (!svecs.empty()) {
+            f.push_back(HealthField::make_u64("steering_num_layers", svecs[0].num_layers));
+            f.push_back(HealthField::make_u64("steering_hidden_size", svecs[0].hidden_size));
+            f.push_back(HealthField::make_u64("steering_rank", svecs[0].rank));
+        }
         return f;
     }
 
@@ -117,6 +124,32 @@ public:
 
     bool snapshot_has_block_spec(BackendSnapshot snap) const override {
         return inkling2_snapshot_has_dspark(static_cast<const Inkling2StateSnapshot*>(snap));
+    }
+
+    uint64_t snapshot_fingerprint() const override {
+        return inkling2_engine_snapshot_fingerprint(eng_);
+    }
+
+    bool serialize_checkpoint(BackendSnapshot snap,
+                              const int32_t* pages,
+                              uint32_t num_pages,
+                              uint32_t token_len,
+                              std::vector<uint8_t>& out_payload) override {
+        return inkling2_engine_serialize_checkpoint(
+            eng_, static_cast<const Inkling2StateSnapshot*>(snap),
+            pages, num_pages, token_len, out_payload);
+    }
+
+    bool deserialize_checkpoint(const uint8_t* payload,
+                                size_t payload_bytes,
+                                BackendSnapshot dst_snap,
+                                const int32_t* dst_pages,
+                                uint32_t num_pages,
+                                uint32_t expected_token_len) override {
+        return inkling2_engine_deserialize_checkpoint(
+            eng_, payload, payload_bytes,
+            static_cast<Inkling2StateSnapshot*>(dst_snap),
+            dst_pages, num_pages, expected_token_len);
     }
 
     bool prefill_chunk(uint32_t sess,
@@ -196,6 +229,20 @@ public:
         return inkling2_engine_suffix_batch_has_match(eng_, B, slot_ids);
     }
 
+    const std::vector<SteeringVectorInfo>& steering_vectors() const override {
+        return inkling2_engine_steering_vectors(eng_);
+    }
+
+    void set_slot_steering(uint32_t sess,
+                           int32_t vector_id,
+                           float proj_scale,
+                           float add_scale,
+                           bool active,
+                           bool prefill_active = false) override {
+        inkling2_engine_set_slot_steering(eng_, sess, vector_id, proj_scale, add_scale,
+                                          active, prefill_active);
+    }
+
 private:
     Inkling2Engine*     eng_         = nullptr;
     bool                owns_engine_ = true;
@@ -207,12 +254,13 @@ static bool parse_inkling2_args(const CommonLoadOptions& common,
                                 Inkling2RuntimeOptions& opts,
                                 std::string& err) {
     opts = Inkling2RuntimeOptions{};
-    opts.max_batch      = std::max(1u, std::min(32u, common.max_batch));
-    opts.max_ctx        = common.max_ctx;
-    opts.prefill_chunk  = std::min(2048u, std::max(64u, common.prefill_chunk));
-    opts.paged_kv       = common.paged_kv;
-    opts.kv_pool_pages  = common.kv_pool_pages;
-    opts.use_cuda_graph = common.use_cuda_graph;
+    opts.max_batch          = std::max(1u, std::min(32u, common.max_batch));
+    opts.max_ctx            = common.max_ctx;
+    opts.prefill_chunk      = std::min(2048u, std::max(64u, common.prefill_chunk));
+    opts.paged_kv           = common.paged_kv;
+    opts.kv_pool_pages      = common.kv_pool_pages;
+    opts.use_cuda_graph     = common.use_cuda_graph;
+    opts.steering_vec_paths = common.steering_vec_paths;
 
     for (size_t i = 0u; i < args.size(); ++i) {
         if (args[i] == "--kv-fp8") {
@@ -238,6 +286,8 @@ static bool parse_inkling2_args(const CommonLoadOptions& common,
         } else if (args[i] == "--dspark-nvfp4") {
             opts.use_dspark = true;
             opts.dspark_quant = INK2_DSPARK_NVFP4;
+        } else if (args[i] == "--no-suffix-spec" || args[i] == "--no-suffix") {
+            opts.use_suffix = false;
         } else {
             err = "Unknown inkling2 option: " + args[i];
             return false;
@@ -270,7 +320,8 @@ public:
                      "    --dspark             Enable lossless M=8 DSpark speculative decoding (FP8 default)\n"
                      "    --dspark-bf16        Enable DSpark with exact BF16 drafter weights\n"
                      "    --dspark-fp8         Enable DSpark with FP8 drafter weights\n"
-                     "    --dspark-nvfp4       Enable DSpark with NVFP4 drafter weights\n");
+                     "    --dspark-nvfp4       Enable DSpark with NVFP4 drafter weights\n"
+                     "    --no-suffix-spec     Disable per-slot CPU SuffixIndex n-gram speculation\n");
     }
 
     bool validate_options(const std::vector<std::string>& backend_args, std::string& err) const override {
