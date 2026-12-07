@@ -355,6 +355,63 @@ static __global__ void ple_conv_kernel(
     }
 }
 
+/* 2D-tiled spill-free dilated PLE conv for prefill (K=4, dilation=3, H=9).
+ * Reads history read-only on tile 0 and normed[t0-9..t0-1] directly on tiles > 0 (zero halo alloc).
+ * Exact same fmaf evaluation order as ple_conv_kernel; history is updated in a separate kernel. */
+static constexpr uint32_t PLE_CONV_TILE_T = 64u;
+
+static __global__ void __launch_bounds__(128) ple_conv_tiled_k4d3_kernel(
+    float* __restrict__ R,
+    const float* __restrict__ gated,
+    const float* __restrict__ normed,
+    const float* __restrict__ history,
+    const float* __restrict__ w,
+    uint32_t T, uint32_t C)
+{
+    const uint32_t c = blockIdx.x * 128u + threadIdx.x;
+    if (c >= C) return;
+    const uint32_t t0 = blockIdx.y * PLE_CONV_TILE_T;
+    if (t0 >= T) return;
+    const uint32_t t1 = min(T, t0 + PLE_CONV_TILE_T);
+
+    const float4 tw = *(const float4*)(w + (uint64_t)c * 4u);
+    float s0, s1, s2, s3, s4, s5, s6, s7, s8;
+    if (t0 == 0u) {
+        s0 = history[0ull * C + c]; s1 = history[1ull * C + c]; s2 = history[2ull * C + c];
+        s3 = history[3ull * C + c]; s4 = history[4ull * C + c]; s5 = history[5ull * C + c];
+        s6 = history[6ull * C + c]; s7 = history[7ull * C + c]; s8 = history[8ull * C + c];
+    } else {
+        const uint64_t hb = (uint64_t)(t0 - 9u) * C + c;
+        s0 = normed[hb + 0ull * C]; s1 = normed[hb + 1ull * C]; s2 = normed[hb + 2ull * C];
+        s3 = normed[hb + 3ull * C]; s4 = normed[hb + 4ull * C]; s5 = normed[hb + 5ull * C];
+        s6 = normed[hb + 6ull * C]; s7 = normed[hb + 7ull * C]; s8 = normed[hb + 8ull * C];
+    }
+
+    #pragma unroll 4
+    for (uint32_t t = t0; t < t1; ++t) {
+        const uint64_t p = (uint64_t)t * C + c;
+        const float cur = normed[p];
+        const float v = fmaf(tw.w, cur, fmaf(tw.z, s6, fmaf(tw.y, s3, tw.x * s0)));
+        s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; s7 = s8; s8 = cur;
+        R[p] += gated[p] + dev_silu(v);
+    }
+}
+
+/* Finalize PLE conv history[0..8] after 2D-tiled prefill (requires T >= 9, K=4, dilation=3). */
+static __global__ void __launch_bounds__(128) ple_conv_update_hist_k4d3_kernel(
+    float* __restrict__ history,
+    const float* __restrict__ normed,
+    uint32_t T, uint32_t C)
+{
+    const uint32_t c = blockIdx.x * 128u + threadIdx.x;
+    if (c >= C) return;
+    const uint64_t hb = (uint64_t)(T - 9u) * C + c;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 9u; ++i) {
+        history[(uint64_t)i * C + c] = normed[hb + (uint64_t)i * C];
+    }
+}
+
 /* Multi-session PLE hash + gather (1 CTA per session b, independent ple_prev[b], ZERO spills!) */
 template <bool IS_FP8 = false>
 static __global__ void ple_hash_gather_batch_decode_kernel(
@@ -1331,6 +1388,7 @@ __global__ void gdn_scan_kernel(
         gdn_load_state_vec<STATE_BF16, npt>(state, idx + (uint64_t)r * D, s[r]);
     }
 
+    #pragma unroll 1
     for (uint32_t t = 0; t < T; ++t) {
         const float* q = qkv + (uint64_t)t * C + kh * D + k0;
         const float* k = q + Hk * D;
@@ -3784,7 +3842,18 @@ void launch_ple_conv(
     const float* conv1d_w, uint32_t T, uint32_t hc_dim, uint32_t conv_k, uint32_t dilation,
     float* h0, float* h1, float* h2, cudaStream_t stream)
 {
-    ple_conv_kernel<<<(hc_dim + 255u) / 256u, 256, 0, stream>>>(
+    if (T == 0u || hc_dim == 0u) return;
+    const uint32_t tiles = (T + PLE_CONV_TILE_T - 1u) / PLE_CONV_TILE_T;
+    if (tiles > 1u && tiles <= 65535u && conv_k == 4u && dilation == 3u &&
+        !h0 && !h1 && !h2) {
+        const uint32_t c_blocks = (hc_dim + 127u) / 128u;
+        ple_conv_tiled_k4d3_kernel<<<dim3(c_blocks, tiles), 128, 0, stream>>>(
+            R_buf, ple_gated, ple_normed, ple_hist, conv1d_w, T, hc_dim);
+        ple_conv_update_hist_k4d3_kernel<<<c_blocks, 128, 0, stream>>>(
+            ple_hist, ple_normed, T, hc_dim);
+        return;
+    }
+    ple_conv_kernel<<<(hc_dim + 127u) / 128u, 128, 0, stream>>>(
         R_buf, ple_gated, ple_normed, ple_hist, conv1d_w, T, hc_dim, conv_k, dilation, h0, h1, h2);
 }
 
@@ -4103,7 +4172,7 @@ bool launch_gdn_scan(
             case 32:  if (T > 8u) { DISPATCH_GDN(4, 32,  false); } else { DISPATCH_GDN(1, 32,  false); } break;
             case 64:  if (T > 8u) { DISPATCH_GDN(4, 64,  false); } else { DISPATCH_GDN(1, 64,  false); } break;
             case 96:  if (T > 8u) { DISPATCH_GDN(4, 96,  false); } else { DISPATCH_GDN(1, 96,  false); } break;
-            case 128: if (T > 8u) { DISPATCH_GDN(4, 128, false); } else { DISPATCH_GDN(1, 128, false); } break;
+            case 128: if (T > 8u) { DISPATCH_GDN(2, 128, false); } else { DISPATCH_GDN(1, 128, false); } break;
             default: return false;
         }
     }
