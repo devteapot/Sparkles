@@ -272,3 +272,20 @@ On unified `autoresearch/gb10-opt` after merging Track 14C (`70d2f3d` from `5513
 | `build/qwen4_engine` (`c1` plain, `--kv-nvfp4`) | `racecheck` | `--racecheck-report analysis --kernel-name kns=fused --launch-count 16` (`8t`) | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`0` mega-GEMV hazards)** |
 
 The unified Sparkles v1.3.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
+
+---
+
+## 8. Sprint 15E v1.4.0 unified zero-hazard re-certification and native `sm_121a` CompileIQ search
+
+On unified `autoresearch/gb10-opt` after merging Track 15C (`fa07220`: 2-level `G=16` coarse-to-fine FP8 prefill indexer for `>48K`, KV-head-major L2-shared MQ4 sparse prefill attention with pre-existing `s_wbase` intra-warp WAR fix, 16-CTA parallel coarse/fine decode selectors, and 1-RTT 6-array parallel NVFP4 QSA decode gathers), Track 15B (`43a7bbe`: Sarathi-style mixed prefill and decode piggybacking in `sparkles_scheduler.cpp` with `decode_only` steering isolation, plus raising zero-flag `batch_mtp_cap` from `16` to `32` with direct NVFP4 TC + `aux_stream` shared-expert overlap and 2-pass stochastic verify), Track 15A (`fa8e981`: CUDA 13.5 conditional `IF` graph chained 2-step adaptive DFlash2 drafting up to `kd=14` / `T<=16` with read-only live-K/V non-polluting Step-2 and 37-node 2-checkpoint inline-fork DFS tree packing), and Track 15D (`845341b`: native CUDA 13.5 `sm_121a` CompileIQ `PtxasSearchSpace` search across `660` evaluations on `kernels_moe.cu`, `kernels_qsa.cu` `att`, and `dflash2.cu`, confirming zero-spill `-O3` matches or beats all candidates under `N=50` interleaved Welch t-tests; see `docs/compileiq_sm121a_search_v1_4.md`), all v1.4.0 binaries compiled cleanly with `0` compiler warnings, `0` `ptxas` local-memory spills, `0` ABI `CALL.REL` across all 11 Qwen4 object files, and strict `-Isrc`-only serving shell isolation, and were re-certified under `/usr/local/cuda-13.0/bin/compute-sanitizer` (`LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`):
+
+| Binary | Tool | Scope | Exit code | Sanitizer summary | Verdict |
+|---|---|---|---:|---|---|
+| `build/test_serving_engine` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`24/24` tests)** |
+| `build/test_serving_engine` | `initcheck` | Full suite | `0` | `0 errors` | **PASS (`24/24` tests)** |
+| `build/test_engine_parity` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`13/13` tests)** |
+| `build/test_engine_parity` | `initcheck` | Full suite | `0` | `0 errors` | **PASS (`13/13` tests)** |
+| `build/test_serving_engine` | `racecheck` | `--racecheck-report analysis --kernel-name kns=qsa --launch-count 8` | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`24/24` tests, `0` QSA hazards)** |
+| `build/qwen4_engine` (`c1` chained DFlash2 Step-2, `--kv-nvfp4 --no-graph`, H2 weights) | `racecheck` | `--racecheck-report analysis --kernel-name kns=dflash` (`tool_json`, `24t`, `66.7%` chain trigger rate) | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`0` chained DFlash2 hazards)** |
+
+The unified Sparkles v1.4.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
