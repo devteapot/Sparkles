@@ -112,6 +112,30 @@ public:
     virtual bool            snapshot_has_mtp(BackendSnapshot snap) const { (void)snap; return false; }
     virtual bool            snapshot_has_block_spec(BackendSnapshot snap) const { (void)snap; return false; }
 
+    /* ---- 4b. Optional Disk Persistence Serialization Hooks (--kv-disk-dir) ----
+     * Backends supporting persistent disk prefix/KV caching override these methods
+     * to provide a 64-bit model/config fingerprint and serialize/deserialize a
+     * complete checkpoint (recurrent/speculative snapshot + paged KV pages). */
+    virtual uint64_t snapshot_fingerprint() const { return 0ull; }
+    virtual bool     serialize_checkpoint(BackendSnapshot snap,
+                                          const int32_t* pages,
+                                          uint32_t num_pages,
+                                          uint32_t token_len,
+                                          std::vector<uint8_t>& out_payload) {
+        (void)snap; (void)pages; (void)num_pages; (void)token_len; (void)out_payload;
+        return false;
+    }
+    virtual bool     deserialize_checkpoint(const uint8_t* payload,
+                                            size_t payload_bytes,
+                                            BackendSnapshot dst_snap,
+                                            const int32_t* dst_pages,
+                                            uint32_t num_pages,
+                                            uint32_t expected_token_len) {
+        (void)payload; (void)payload_bytes; (void)dst_snap;
+        (void)dst_pages; (void)num_pages; (void)expected_token_len;
+        return false;
+    }
+
     /* ---- 5. Coarse-Grained Execution Entrypoints (<= 1 call per scheduler tick) ---- */
     virtual bool prefill_chunk(uint32_t sess,
                                const int32_t* tokens,

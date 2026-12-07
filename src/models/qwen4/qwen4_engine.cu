@@ -239,6 +239,7 @@ struct Qwen4Engine {
     uint32_t session_pos[MAX_BATCH_SESSIONS]     = {};
     uint32_t mtp_session_pos[MAX_BATCH_SESSIONS] = {};
     uint64_t gpu_allocated_bytes = 0;
+    uint64_t checkpoint_header_hash = 0ull; /* 64-bit Q4GB10/custom checkpoint identity hash */
 
     /* Device control & pinned host staging */
     DecodeControl*      d_ctrl              = nullptr;
@@ -9001,6 +9002,15 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     eng->cfg = qwen4_default_config();
     eng->opts = opts;
     eng->owns_weights = true;
+    {
+        uint64_t h = 14695981039346656037ULL;
+        const uint8_t* hp = reinterpret_cast<const uint8_t*>(&hdr);
+        for (size_t i = 0u; i < sizeof(hdr); ++i) {
+            h ^= (uint64_t)hp[i];
+            h *= 1099511628211ULL;
+        }
+        eng->checkpoint_header_hash = (h == 0ull) ? 1ull : h;
+    }
 
     /* 2-pass dimension inference from record table so both full 35B-A3B and custom Q4GB10 files load cleanly */
     uint32_t max_layer = 0;
@@ -9291,6 +9301,22 @@ Qwen4Engine* qwen4_engine_create_custom(const Qwen4Config& cfg,
     eng->ple = ple;
     eng->layers = layers;
     eng->mtp = mtp;
+    {
+        uint64_t h = 0x9e3779b97f4a7c15ULL;
+        auto mix64 = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix64((uint64_t)embed_tokens.dtype);
+        mix64(embed_tokens.data_bytes);
+        mix64((uint64_t)lm_head.dtype);
+        mix64(lm_head.data_bytes);
+        mix64((uint64_t)ple.ple_is_fp8);
+        mix64(ple.ngram_total_rows);
+        mix64((uint64_t)layers.size());
+        mix64((uint64_t)mtp.present);
+        eng->checkpoint_header_hash = (h == 0ull) ? 1ull : h;
+    }
     if (!init_engine_arenas(eng)) {
         qwen4_engine_free(eng);
         return nullptr;
@@ -13598,6 +13624,553 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
         eng->mtp_pos = eng->mtp_session_pos[0];
         eng->df_slot0_draft_precomputed = false;
     }
+    sync_guard.ok = true;
+    return true;
+}
+
+/* ============================================================================
+ * Disk-Persisted Hybrid Checkpoint Serialization Helpers (Sprint 16B)
+ * Strictly isolated from PLE/DFlash2/QSA forward passes; uses run-length
+ * coalesced async D2H/H2D transfers with explicit stream sync.
+ * ============================================================================ */
+
+namespace {
+
+static constexpr uint32_t QWEN4_DISK_PAYLOAD_MAGIC   = 0x5134534Bu; /* "Q4SK" */
+static constexpr uint32_t QWEN4_DISK_PAYLOAD_VERSION = 1u;
+
+static constexpr uint32_t Q4DP_FLAG_KV_NVFP4     = 1u << 0;
+static constexpr uint32_t Q4DP_FLAG_KV_FP8       = 1u << 1;
+static constexpr uint32_t Q4DP_FLAG_INDEXER_FP8  = 1u << 2;
+static constexpr uint32_t Q4DP_FLAG_GDN_BF16     = 1u << 3;
+static constexpr uint32_t Q4DP_FLAG_HAS_MTP_KV   = 1u << 4;
+static constexpr uint32_t Q4DP_FLAG_HAS_MTP_ST   = 1u << 5;
+static constexpr uint32_t Q4DP_FLAG_HAS_DF_ST    = 1u << 6;
+
+struct __attribute__((packed)) Qwen4DiskPayloadHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t token_len;
+    uint32_t num_pages;
+    uint32_t num_gdn_layers;
+    uint32_t num_qsa_layers;
+    uint32_t saved_ik_rem;
+    uint32_t flags;
+    uint32_t saved_mtp_pos;
+    uint32_t saved_mtp_ik_rem;
+    uint32_t saved_df_start;
+    uint32_t saved_df_count;
+    uint32_t df_tap_cols;
+    uint32_t kv_page_tokens;
+    uint64_t gdn_state_bytes;
+    uint64_t gdn_hist_bytes;
+    uint64_t ple_hist_bytes;
+    uint64_t ple_prev_bytes;
+    uint64_t ik_tail_bytes;
+    uint64_t mtp_state_bytes;
+    uint64_t df_taps_bytes;
+    uint64_t qsa_pages_bytes;
+    uint64_t mtp_pages_bytes;
+};
+
+struct Qwen4PageRun {
+    uint32_t logical_start;
+    uint32_t phys_start;
+    uint32_t count;
+};
+
+static bool build_page_runs(const int32_t* pages,
+                            uint32_t num_pages,
+                            uint32_t num_kv_pages,
+                            std::vector<Qwen4PageRun>& out_runs) {
+    out_runs.clear();
+    if (num_pages == 0u) return true;
+    if (!pages) return false;
+    for (uint32_t i = 0u; i < num_pages; ++i) {
+        if (pages[i] < 0 || (uint32_t)pages[i] >= num_kv_pages) return false;
+        const uint32_t p = (uint32_t)pages[i];
+        if (!out_runs.empty() &&
+            out_runs.back().phys_start + out_runs.back().count == p) {
+            out_runs.back().count += 1u;
+        } else {
+            out_runs.push_back(Qwen4PageRun{i, p, 1u});
+        }
+    }
+    return true;
+}
+
+} /* anonymous namespace */
+
+uint64_t qwen4_engine_snapshot_fingerprint(const Qwen4Engine* eng) {
+    if (!eng || !eng->opts.paged_kv) return 0ull;
+    const Qwen4Config& c = eng->cfg;
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u64 = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    auto mix_f32 = [&](float f) {
+        uint32_t bits = 0u;
+        memcpy(&bits, &f, sizeof(bits));
+        mix_u64((uint64_t)bits);
+    };
+
+    /* Format & arch identity */
+    mix_u64(0x7177656e34736b76ULL); /* "qwen4skv" */
+    mix_u64((uint64_t)QWEN4_DISK_PAYLOAD_VERSION);
+    mix_u64(eng->checkpoint_header_hash);
+
+    /* Model architecture dimensions */
+    mix_u64(c.vocab_size);
+    mix_u64(c.hidden_size);
+    mix_u64(c.num_layers);
+    mix_u64(c.full_attn_interval);
+    mix_u64(c.hc_count);
+    mix_u64(c.hc_lowrank);
+    mix_u64(c.num_attn_heads);
+    mix_u64(c.num_kv_heads);
+    mix_u64(c.head_dim);
+    mix_u64(c.n_rot);
+    mix_f32(c.rope_theta);
+    mix_u64(c.indexer_n_heads);
+    mix_u64(c.indexer_kv_heads);
+    mix_u64(c.indexer_head_dim);
+    mix_u64(c.indexer_compress_ratio);
+    mix_u64(c.indexer_budget);
+    mix_u64(c.lin_num_k_heads);
+    mix_u64(c.lin_num_v_heads);
+    mix_u64(c.lin_head_dim);
+    mix_u64(c.lin_conv_k);
+    mix_u64(c.num_experts);
+    mix_u64(c.num_experts_per_tok);
+    mix_u64(c.moe_ff);
+    mix_u64(c.shared_ff);
+    mix_u64((uint64_t)(int64_t)c.ple_layer_id);
+    mix_u64(c.ple_ngram_size);
+    mix_u64(c.ple_heads_per_ngram);
+    mix_u64(c.ple_row_dim);
+    mix_u64(c.ple_conv_k);
+    mix_u64((uint64_t)(int64_t)c.ple_eos_id);
+    mix_u64(c.ple_total_rows);
+    mix_f32(c.rms_norm_eps);
+
+    /* KV / indexer / GDN / PLE dtypes & paging geometry */
+    const bool kv_nvfp4   = eng->opts.kv_nvfp4;
+    const bool kv_fp8_eff = eng->opts.kv_fp8 && !kv_nvfp4;
+    mix_u64((uint64_t)KV_PAGE_TOKENS);
+    mix_u64((uint64_t)(kv_nvfp4 ? 2u : (kv_fp8_eff ? 1u : 0u)));
+    mix_u64((uint64_t)(eng->opts.indexer_fp8 ? 1u : 0u));
+    mix_u64((uint64_t)(eng->opts.gdn_state_bf16 ? 1u : 0u));
+    mix_u64((uint64_t)(eng->ple.ple_is_fp8 ? 1u : 0u));
+    mix_u64((uint64_t)(qwen4_engine_has_mtp(eng) ? 1u : 0u));
+
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return (h == 0ull) ? 1ull : h;
+}
+
+bool qwen4_engine_serialize_checkpoint(Qwen4Engine* eng,
+                                       const Qwen4HybridSnapshot* snap,
+                                       const int32_t* pages,
+                                       uint32_t num_pages,
+                                       uint32_t token_len,
+                                       std::vector<uint8_t>& out_payload)
+{
+    out_payload.clear();
+    if (!eng || !eng->opts.paged_kv || !snap || !snap->d_buf || token_len == 0u) return false;
+    const uint32_t expected_pages = (token_len + KV_PAGE_TOKENS - 1u) / KV_PAGE_TOKENS;
+    if (num_pages != expected_pages || snap->saved_pos != token_len) return false;
+
+    std::vector<Qwen4PageRun> runs;
+    if (!build_page_runs(pages, num_pages, eng->num_kv_pages, runs)) return false;
+
+    const Qwen4Config& c = eng->cfg;
+    const bool   kv_nvfp4    = eng->opts.kv_nvfp4;
+    const bool   kv_fp8_eff  = eng->opts.kv_fp8 && !kv_nvfp4;
+    const size_t kv_elem_b   = kv_fp8_eff ? sizeof(uint8_t) : sizeof(__half);
+    const size_t bk_elem_b   = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
+    const size_t ls_elem_b   = eng->opts.gdn_state_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    const uint32_t ratio     = std::max(1u, c.indexer_compress_ratio);
+
+    const size_t kv_page_b   = kv_nvfp4
+        ? ((size_t)KV_PAGE_TOKENS * (c.kv_dim() >> 1))
+        : ((size_t)KV_PAGE_TOKENS * c.kv_dim() * kv_elem_b);
+    const size_t kvs_page_b  = (kv_fp8_eff || kv_nvfp4)
+        ? ((size_t)KV_PAGE_TOKENS * c.num_kv_heads * sizeof(float)) : 0u;
+    const size_t kvbs_page_b = kv_nvfp4
+        ? ((size_t)KV_PAGE_TOKENS * c.num_kv_heads * (c.head_dim >> 4)) : 0u;
+    const size_t bpp         = KV_PAGE_TOKENS / ratio;
+    const size_t bk_page_b   = bpp * c.indexer_head_dim * bk_elem_b;
+    const size_t bks_page_b  = eng->opts.indexer_fp8 ? (bpp * sizeof(float)) : 0u;
+
+    const size_t gdn_state_b = (size_t)snap->num_gdn_layers * eng->lin_state_stride * ls_elem_b;
+    const size_t gdn_hist_b  = (size_t)snap->num_gdn_layers * eng->lin_hist_stride  * sizeof(float);
+    const size_t ple_hist_b  = (size_t)eng->ple_hist_stride * sizeof(float);
+    const size_t ple_prev_b  = (size_t)eng->ple_prev_stride * sizeof(int32_t);
+    const size_t ik_tail_b   = (size_t)snap->num_qsa_layers * ratio * c.indexer_head_dim * sizeof(float);
+
+    const bool has_mtp_st    = snap->has_mtp_state && qwen4_engine_has_mtp(eng);
+    const bool has_mtp_kv    = has_mtp_st && eng->d_mtp_k_cache != nullptr && eng->d_mtp_v_cache != nullptr;
+    const size_t mtp_ik_b    = (size_t)ratio * c.indexer_head_dim * sizeof(float);
+    const size_t mtp_tail_b  = (size_t)c.hc_dim() * sizeof(float);
+    const size_t mtp_state_b = has_mtp_st ? (mtp_ik_b + mtp_tail_b) : 0u;
+
+    const bool has_df_st     = snap->has_df_state && snap->df_tap_cap > 0u &&
+                               snap->saved_df_count > 0u && snap->saved_df_count <= snap->df_tap_cap &&
+                               eng->df_tap_cols > 0u;
+    const size_t df_taps_b   = has_df_st
+        ? ((size_t)snap->saved_df_count * eng->df_tap_cols * sizeof(__nv_bfloat16)) : 0u;
+
+    const size_t one_layer_pages_b =
+        (size_t)num_pages * (2u * kv_page_b + 2u * kvs_page_b + 2u * kvbs_page_b + bk_page_b + bks_page_b);
+    const size_t qsa_pages_b = (size_t)snap->num_qsa_layers * one_layer_pages_b;
+    const size_t mtp_pages_b = has_mtp_kv ? one_layer_pages_b : 0u;
+
+    Qwen4DiskPayloadHeader hdr{};
+    hdr.magic            = QWEN4_DISK_PAYLOAD_MAGIC;
+    hdr.version          = QWEN4_DISK_PAYLOAD_VERSION;
+    hdr.token_len        = token_len;
+    hdr.num_pages        = num_pages;
+    hdr.num_gdn_layers   = snap->num_gdn_layers;
+    hdr.num_qsa_layers   = snap->num_qsa_layers;
+    hdr.saved_ik_rem     = snap->saved_ik_rem;
+    hdr.flags            = (kv_nvfp4 ? Q4DP_FLAG_KV_NVFP4 : 0u) |
+                           (kv_fp8_eff ? Q4DP_FLAG_KV_FP8 : 0u) |
+                           (eng->opts.indexer_fp8 ? Q4DP_FLAG_INDEXER_FP8 : 0u) |
+                           (eng->opts.gdn_state_bf16 ? Q4DP_FLAG_GDN_BF16 : 0u) |
+                           (has_mtp_kv ? Q4DP_FLAG_HAS_MTP_KV : 0u) |
+                           (has_mtp_st ? Q4DP_FLAG_HAS_MTP_ST : 0u) |
+                           (has_df_st  ? Q4DP_FLAG_HAS_DF_ST  : 0u);
+    hdr.saved_mtp_pos    = has_mtp_st ? snap->saved_mtp_pos : 0u;
+    hdr.saved_mtp_ik_rem = has_mtp_st ? snap->saved_mtp_ik_rem : 0u;
+    hdr.saved_df_start   = has_df_st  ? snap->saved_df_start : 0u;
+    hdr.saved_df_count   = has_df_st  ? snap->saved_df_count : 0u;
+    hdr.df_tap_cols      = has_df_st  ? eng->df_tap_cols : 0u;
+    hdr.kv_page_tokens   = KV_PAGE_TOKENS;
+    hdr.gdn_state_bytes  = gdn_state_b;
+    hdr.gdn_hist_bytes   = gdn_hist_b;
+    hdr.ple_hist_bytes   = ple_hist_b;
+    hdr.ple_prev_bytes   = ple_prev_b;
+    hdr.ik_tail_bytes    = ik_tail_b;
+    hdr.mtp_state_bytes  = mtp_state_b;
+    hdr.df_taps_bytes    = df_taps_b;
+    hdr.qsa_pages_bytes  = qsa_pages_b;
+    hdr.mtp_pages_bytes  = mtp_pages_b;
+
+    const size_t total_bytes = sizeof(hdr) + gdn_state_b + gdn_hist_b + ple_hist_b + ple_prev_b +
+                               ik_tail_b + mtp_state_b + df_taps_b + qsa_pages_b + mtp_pages_b;
+    try {
+        out_payload.resize(total_bytes);
+    } catch (...) {
+        return false;
+    }
+
+    StreamSyncOnFail sync_guard{eng, false};
+    uint8_t* dst = out_payload.data();
+    size_t off = 0u;
+    memcpy(dst + off, &hdr, sizeof(hdr));
+    off += sizeof(hdr);
+
+    auto copy_d2h = [&](const void* dev_src, size_t nbytes) -> bool {
+        if (nbytes == 0u) return true;
+        if (!dev_src) return false;
+        CUDA_CHECK(cudaMemcpyAsync(dst + off, dev_src, nbytes, cudaMemcpyDeviceToHost, eng->stream));
+        off += nbytes;
+        return true;
+    };
+
+    auto copy_pages_d2h = [&](const void* dev_base, size_t page_b) -> bool {
+        if (page_b == 0u) return true;
+        if (!dev_base) return false;
+        for (const Qwen4PageRun& r : runs) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                dst + off + (size_t)r.logical_start * page_b,
+                (const uint8_t*)dev_base + (size_t)r.phys_start * page_b,
+                (size_t)r.count * page_b,
+                cudaMemcpyDeviceToHost, eng->stream));
+        }
+        off += (size_t)num_pages * page_b;
+        return true;
+    };
+
+    /* 1. Recurrent & speculative snapshot sections */
+    if (!copy_d2h(snap->d_buf + snap->off_lin_state, gdn_state_b)) return false;
+    if (!copy_d2h(snap->d_buf + snap->off_lin_hist,  gdn_hist_b))  return false;
+    if (!copy_d2h(snap->d_buf + snap->off_ple_hist,  ple_hist_b))  return false;
+    if (!copy_d2h(snap->d_buf + snap->off_ple_prev,  ple_prev_b))  return false;
+    if (!copy_d2h(snap->d_buf + snap->off_ik_tail,   ik_tail_b))   return false;
+    if (has_mtp_st) {
+        if (!copy_d2h(snap->d_buf + snap->off_mtp_ik_tail, mtp_ik_b))   return false;
+        if (!copy_d2h(snap->d_buf + snap->off_mtp_tail_R,  mtp_tail_b)) return false;
+    }
+    if (has_df_st) {
+        if (!copy_d2h(snap->d_buf + snap->off_df_taps, df_taps_b)) return false;
+    }
+
+    /* 2. Paged QSA KV + scales + block scales + indexer block keys & scales */
+    for (uint32_t il = 0u; il < c.num_layers; ++il) {
+        if (!eng->layers[il].is_full_attn) continue;
+        if (!copy_pages_d2h(eng->d_k_cache[il], kv_page_b)) return false;
+        if (!copy_pages_d2h(eng->d_v_cache[il], kv_page_b)) return false;
+        if (kvs_page_b > 0u) {
+            if (!copy_pages_d2h(eng->d_k_scale[il], kvs_page_b)) return false;
+            if (!copy_pages_d2h(eng->d_v_scale[il], kvs_page_b)) return false;
+        }
+        if (kvbs_page_b > 0u) {
+            if (!copy_pages_d2h(eng->d_k_bscale[il], kvbs_page_b)) return false;
+            if (!copy_pages_d2h(eng->d_v_bscale[il], kvbs_page_b)) return false;
+        }
+        if (!copy_pages_d2h(eng->d_block_key[il], bk_page_b)) return false;
+        if (bks_page_b > 0u) {
+            if (!copy_pages_d2h(eng->d_block_key_scale[il], bks_page_b)) return false;
+        }
+    }
+
+    /* 3. Optional paged MTP-1 KV + indexer pages */
+    if (has_mtp_kv) {
+        if (!copy_pages_d2h(eng->d_mtp_k_cache, kv_page_b)) return false;
+        if (!copy_pages_d2h(eng->d_mtp_v_cache, kv_page_b)) return false;
+        if (kvs_page_b > 0u) {
+            if (!copy_pages_d2h(eng->d_mtp_k_scale, kvs_page_b)) return false;
+            if (!copy_pages_d2h(eng->d_mtp_v_scale, kvs_page_b)) return false;
+        }
+        if (kvbs_page_b > 0u) {
+            if (!copy_pages_d2h(eng->d_mtp_k_bscale, kvbs_page_b)) return false;
+            if (!copy_pages_d2h(eng->d_mtp_v_bscale, kvbs_page_b)) return false;
+        }
+        if (!copy_pages_d2h(eng->d_mtp_block_key, bk_page_b)) return false;
+        if (bks_page_b > 0u) {
+            if (!copy_pages_d2h(eng->d_mtp_block_key_scale, bks_page_b)) return false;
+        }
+    }
+
+    if (off != total_bytes) return false;
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+    sync_guard.ok = true;
+    return true;
+}
+
+bool qwen4_engine_deserialize_checkpoint(Qwen4Engine* eng,
+                                         const uint8_t* payload,
+                                         size_t payload_bytes,
+                                         Qwen4HybridSnapshot* dst_snap,
+                                         const int32_t* dst_pages,
+                                         uint32_t num_pages,
+                                         uint32_t expected_token_len)
+{
+    if (!eng || !eng->opts.paged_kv || !payload || !dst_snap || !dst_snap->d_buf || expected_token_len == 0u) {
+        return false;
+    }
+    if (payload_bytes < sizeof(Qwen4DiskPayloadHeader)) return false;
+
+    Qwen4DiskPayloadHeader hdr{};
+    memcpy(&hdr, payload, sizeof(hdr));
+    if (hdr.magic != QWEN4_DISK_PAYLOAD_MAGIC || hdr.version != QWEN4_DISK_PAYLOAD_VERSION) return false;
+    if (hdr.kv_page_tokens != KV_PAGE_TOKENS) return false;
+    if (hdr.token_len != expected_token_len) return false;
+    const uint32_t expected_pages = (expected_token_len + KV_PAGE_TOKENS - 1u) / KV_PAGE_TOKENS;
+    if (hdr.num_pages != expected_pages || num_pages != expected_pages) return false;
+    if (hdr.num_gdn_layers != dst_snap->num_gdn_layers || hdr.num_qsa_layers != dst_snap->num_qsa_layers) {
+        return false;
+    }
+
+    const Qwen4Config& c = eng->cfg;
+    const bool   kv_nvfp4    = eng->opts.kv_nvfp4;
+    const bool   kv_fp8_eff  = eng->opts.kv_fp8 && !kv_nvfp4;
+    const uint32_t dtype_mask = Q4DP_FLAG_KV_NVFP4 | Q4DP_FLAG_KV_FP8 |
+                                Q4DP_FLAG_INDEXER_FP8 | Q4DP_FLAG_GDN_BF16;
+    const uint32_t exp_dtype  = (kv_nvfp4 ? Q4DP_FLAG_KV_NVFP4 : 0u) |
+                                (kv_fp8_eff ? Q4DP_FLAG_KV_FP8 : 0u) |
+                                (eng->opts.indexer_fp8 ? Q4DP_FLAG_INDEXER_FP8 : 0u) |
+                                (eng->opts.gdn_state_bf16 ? Q4DP_FLAG_GDN_BF16 : 0u);
+    if ((hdr.flags & dtype_mask) != exp_dtype) return false;
+
+    const size_t kv_elem_b   = kv_fp8_eff ? sizeof(uint8_t) : sizeof(__half);
+    const size_t bk_elem_b   = eng->opts.indexer_fp8 ? sizeof(uint8_t) : sizeof(__half);
+    const size_t ls_elem_b   = eng->opts.gdn_state_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    const uint32_t ratio     = std::max(1u, c.indexer_compress_ratio);
+    if (hdr.saved_ik_rem >= ratio) return false;
+
+    const size_t kv_page_b   = kv_nvfp4
+        ? ((size_t)KV_PAGE_TOKENS * (c.kv_dim() >> 1))
+        : ((size_t)KV_PAGE_TOKENS * c.kv_dim() * kv_elem_b);
+    const size_t kvs_page_b  = (kv_fp8_eff || kv_nvfp4)
+        ? ((size_t)KV_PAGE_TOKENS * c.num_kv_heads * sizeof(float)) : 0u;
+    const size_t kvbs_page_b = kv_nvfp4
+        ? ((size_t)KV_PAGE_TOKENS * c.num_kv_heads * (c.head_dim >> 4)) : 0u;
+    const size_t bpp         = KV_PAGE_TOKENS / ratio;
+    const size_t bk_page_b   = bpp * c.indexer_head_dim * bk_elem_b;
+    const size_t bks_page_b  = eng->opts.indexer_fp8 ? (bpp * sizeof(float)) : 0u;
+
+    const size_t exp_gdn_state_b = (size_t)dst_snap->num_gdn_layers * eng->lin_state_stride * ls_elem_b;
+    const size_t exp_gdn_hist_b  = (size_t)dst_snap->num_gdn_layers * eng->lin_hist_stride  * sizeof(float);
+    const size_t exp_ple_hist_b  = (size_t)eng->ple_hist_stride * sizeof(float);
+    const size_t exp_ple_prev_b  = (size_t)eng->ple_prev_stride * sizeof(int32_t);
+    const size_t exp_ik_tail_b   = (size_t)dst_snap->num_qsa_layers * ratio * c.indexer_head_dim * sizeof(float);
+    const size_t one_layer_pages_b =
+        (size_t)num_pages * (2u * kv_page_b + 2u * kvs_page_b + 2u * kvbs_page_b + bk_page_b + bks_page_b);
+    const size_t exp_qsa_pages_b = (size_t)dst_snap->num_qsa_layers * one_layer_pages_b;
+
+    if (hdr.gdn_state_bytes != exp_gdn_state_b ||
+        hdr.gdn_hist_bytes  != exp_gdn_hist_b  ||
+        hdr.ple_hist_bytes  != exp_ple_hist_b  ||
+        hdr.ple_prev_bytes  != exp_ple_prev_b  ||
+        hdr.ik_tail_bytes   != exp_ik_tail_b   ||
+        hdr.qsa_pages_bytes != exp_qsa_pages_b) {
+        return false;
+    }
+
+    const bool has_mtp_st_in = (hdr.flags & Q4DP_FLAG_HAS_MTP_ST) != 0u;
+    const bool has_mtp_kv_in = (hdr.flags & Q4DP_FLAG_HAS_MTP_KV) != 0u;
+    const bool has_df_st_in  = (hdr.flags & Q4DP_FLAG_HAS_DF_ST)  != 0u;
+    const size_t mtp_ik_b    = (size_t)ratio * c.indexer_head_dim * sizeof(float);
+    const size_t mtp_tail_b  = (size_t)c.hc_dim() * sizeof(float);
+    if (has_mtp_st_in) {
+        if (hdr.mtp_state_bytes != mtp_ik_b + mtp_tail_b || hdr.saved_mtp_ik_rem >= ratio) return false;
+    } else if (hdr.mtp_state_bytes != 0ull) {
+        return false;
+    }
+    if (has_mtp_kv_in) {
+        if (hdr.mtp_pages_bytes != one_layer_pages_b) return false;
+    } else if (hdr.mtp_pages_bytes != 0ull) {
+        return false;
+    }
+    if (has_df_st_in) {
+        const uint64_t exp_df_b = (uint64_t)hdr.saved_df_count * hdr.df_tap_cols * sizeof(__nv_bfloat16);
+        if (hdr.df_taps_bytes != exp_df_b) return false;
+    } else if (hdr.df_taps_bytes != 0ull) {
+        return false;
+    }
+
+    /* Validate exact total byte size (overflow-safe) */
+    uint64_t expected_total = sizeof(hdr);
+    const uint64_t parts[9] = {
+        hdr.gdn_state_bytes, hdr.gdn_hist_bytes, hdr.ple_hist_bytes, hdr.ple_prev_bytes,
+        hdr.ik_tail_bytes, hdr.mtp_state_bytes, hdr.df_taps_bytes,
+        hdr.qsa_pages_bytes, hdr.mtp_pages_bytes
+    };
+    for (uint64_t p : parts) {
+        if (UINT64_MAX - expected_total < p) return false;
+        expected_total += p;
+    }
+    if (expected_total != (uint64_t)payload_bytes) return false;
+
+    std::vector<Qwen4PageRun> runs;
+    if (!build_page_runs(dst_pages, num_pages, eng->num_kv_pages, runs)) return false;
+
+    StreamSyncOnFail sync_guard{eng, false};
+    size_t off = sizeof(hdr);
+
+    auto copy_h2d = [&](void* dev_dst, size_t nbytes) -> bool {
+        if (nbytes == 0u) return true;
+        if (!dev_dst || off + nbytes > payload_bytes) return false;
+        CUDA_CHECK(cudaMemcpyAsync(dev_dst, payload + off, nbytes, cudaMemcpyHostToDevice, eng->stream));
+        off += nbytes;
+        return true;
+    };
+
+    auto copy_pages_h2d = [&](void* dev_base, size_t page_b) -> bool {
+        if (page_b == 0u) return true;
+        const size_t total_b = (size_t)num_pages * page_b;
+        if (!dev_base || off + total_b > payload_bytes) return false;
+        for (const Qwen4PageRun& r : runs) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                (uint8_t*)dev_base + (size_t)r.phys_start * page_b,
+                payload + off + (size_t)r.logical_start * page_b,
+                (size_t)r.count * page_b,
+                cudaMemcpyHostToDevice, eng->stream));
+        }
+        off += total_b;
+        return true;
+    };
+
+    /* 1. Recurrent state */
+    if (!copy_h2d(dst_snap->d_buf + dst_snap->off_lin_state, (size_t)hdr.gdn_state_bytes)) return false;
+    if (!copy_h2d(dst_snap->d_buf + dst_snap->off_lin_hist,  (size_t)hdr.gdn_hist_bytes))  return false;
+    if (!copy_h2d(dst_snap->d_buf + dst_snap->off_ple_hist,  (size_t)hdr.ple_hist_bytes))  return false;
+    if (!copy_h2d(dst_snap->d_buf + dst_snap->off_ple_prev,  (size_t)hdr.ple_prev_bytes))  return false;
+    if (!copy_h2d(dst_snap->d_buf + dst_snap->off_ik_tail,   (size_t)hdr.ik_tail_bytes))   return false;
+
+    /* 2. Optional MTP state */
+    const bool restore_mtp = has_mtp_st_in && has_mtp_kv_in &&
+                             qwen4_engine_has_mtp(eng) && dst_snap->mtp_kv_cap > 0u &&
+                             eng->d_mtp_k_cache != nullptr && eng->d_mtp_v_cache != nullptr;
+    if (has_mtp_st_in) {
+        if (restore_mtp) {
+            if (!copy_h2d(dst_snap->d_buf + dst_snap->off_mtp_ik_tail, mtp_ik_b))   return false;
+            if (!copy_h2d(dst_snap->d_buf + dst_snap->off_mtp_tail_R,  mtp_tail_b)) return false;
+        } else {
+            off += (size_t)hdr.mtp_state_bytes;
+        }
+    }
+
+    /* 3. Optional DFlash2 tap ring */
+    const bool restore_df = has_df_st_in && dst_snap->df_tap_cap > 0u &&
+                            eng->dflash2 != nullptr && eng->df_tap_cols == hdr.df_tap_cols &&
+                            hdr.saved_df_count > 0u && hdr.saved_df_count <= dst_snap->df_tap_cap;
+    if (has_df_st_in) {
+        if (restore_df) {
+            if (!copy_h2d(dst_snap->d_buf + dst_snap->off_df_taps, (size_t)hdr.df_taps_bytes)) return false;
+        } else {
+            off += (size_t)hdr.df_taps_bytes;
+        }
+    }
+
+    /* 4. Paged QSA KV + scales + block scales + indexer block keys & scales */
+    for (uint32_t il = 0u; il < c.num_layers; ++il) {
+        if (!eng->layers[il].is_full_attn) continue;
+        if (!copy_pages_h2d(eng->d_k_cache[il], kv_page_b)) return false;
+        if (!copy_pages_h2d(eng->d_v_cache[il], kv_page_b)) return false;
+        if (kvs_page_b > 0u) {
+            if (!copy_pages_h2d(eng->d_k_scale[il], kvs_page_b)) return false;
+            if (!copy_pages_h2d(eng->d_v_scale[il], kvs_page_b)) return false;
+        }
+        if (kvbs_page_b > 0u) {
+            if (!copy_pages_h2d(eng->d_k_bscale[il], kvbs_page_b)) return false;
+            if (!copy_pages_h2d(eng->d_v_bscale[il], kvbs_page_b)) return false;
+        }
+        if (!copy_pages_h2d(eng->d_block_key[il], bk_page_b)) return false;
+        if (bks_page_b > 0u) {
+            if (!copy_pages_h2d(eng->d_block_key_scale[il], bks_page_b)) return false;
+        }
+    }
+
+    /* 5. Optional paged MTP-1 KV + indexer pages */
+    if (has_mtp_kv_in) {
+        if (restore_mtp) {
+            if (!copy_pages_h2d(eng->d_mtp_k_cache, kv_page_b)) return false;
+            if (!copy_pages_h2d(eng->d_mtp_v_cache, kv_page_b)) return false;
+            if (kvs_page_b > 0u) {
+                if (!copy_pages_h2d(eng->d_mtp_k_scale, kvs_page_b)) return false;
+                if (!copy_pages_h2d(eng->d_mtp_v_scale, kvs_page_b)) return false;
+            }
+            if (kvbs_page_b > 0u) {
+                if (!copy_pages_h2d(eng->d_mtp_k_bscale, kvbs_page_b)) return false;
+                if (!copy_pages_h2d(eng->d_mtp_v_bscale, kvbs_page_b)) return false;
+            }
+            if (!copy_pages_h2d(eng->d_mtp_block_key, bk_page_b)) return false;
+            if (bks_page_b > 0u) {
+                if (!copy_pages_h2d(eng->d_mtp_block_key_scale, bks_page_b)) return false;
+            }
+        } else {
+            off += (size_t)hdr.mtp_pages_bytes;
+        }
+    }
+
+    if (off != payload_bytes) return false;
+    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+    dst_snap->saved_pos        = hdr.token_len;
+    dst_snap->saved_ik_rem     = hdr.saved_ik_rem;
+    dst_snap->has_mtp_state    = restore_mtp;
+    dst_snap->saved_mtp_pos    = restore_mtp ? hdr.saved_mtp_pos : 0u;
+    dst_snap->saved_mtp_ik_rem = restore_mtp ? hdr.saved_mtp_ik_rem : 0u;
+    dst_snap->has_df_state     = restore_df;
+    dst_snap->saved_df_start   = restore_df ? hdr.saved_df_start : 0u;
+    dst_snap->saved_df_count   = restore_df ? hdr.saved_df_count : 0u;
     sync_guard.ok = true;
     return true;
 }

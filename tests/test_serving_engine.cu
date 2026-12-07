@@ -27,6 +27,10 @@
 #include "sparkles_jinja.h"
 #include "sparkles_json.h"
 #include "sparkles_scheduler.h"
+#include "core/kv_disk_store.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -4830,6 +4834,398 @@ static void test_batch32_mtp1_coverage_and_parity() {
            wms, (unsigned long long)m24_1, (unsigned long long)m32_1);
 }
 
+static void rm_rf_skv_dir(const std::string& dir) {
+    DIR* d = opendir(dir.c_str());
+    if (d) {
+        struct dirent* de = nullptr;
+        while ((de = readdir(d)) != nullptr) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            std::string p = dir + "/" + de->d_name;
+            unlink(p.c_str());
+        }
+        closedir(d);
+    }
+    rmdir(dir.c_str());
+}
+
+static void test_disk_persisted_prefix_kv_cache() {
+    printf("[Test 25] Disk-Persisted Hybrid Prefix / KV Cache (--kv-disk-dir, Restart Parity, CRC32, Fingerprint, Eviction)...\n");
+
+    const uint32_t V = 256u;
+    SyntheticModel sm;
+    /* Sparse QSA budget = 256 so 528-token checkpoints cross the sparse boundary! */
+    sm.build(V, 256u, true);
+
+    std::mt19937 rng(25025u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+    auto make_seq = [&](uint32_t n) {
+        std::vector<int32_t> v(n);
+        for (uint32_t i = 0u; i < n; ++i) v[i] = tdist(rng);
+        return v;
+    };
+
+    std::vector<int32_t> shared_528 = make_seq(528u);
+    shared_528[123] = sm.cfg.ple_eos_id; /* Exercise PLE EOS reset inside cached prefix */
+    shared_528[400] = sm.cfg.ple_eos_id;
+
+    std::vector<int32_t> suf1 = make_seq(48u);
+    std::vector<int32_t> suf2 = make_seq(48u);
+    std::vector<int32_t> p_seed = shared_528;
+    p_seed.insert(p_seed.end(), suf1.begin(), suf1.end());
+    std::vector<int32_t> p_query = shared_528;
+    p_query.insert(p_query.end(), suf2.begin(), suf2.end());
+
+    /* Distractor prompts to force RAM checkpoint eviction */
+    std::vector<int32_t> d1 = make_seq(544u);
+    std::vector<int32_t> d2 = make_seq(544u);
+    std::vector<int32_t> d3 = make_seq(544u);
+    std::vector<int32_t> d4 = make_seq(544u);
+
+    Qwen4RuntimeOptions opts{};
+    opts.max_ctx        = 1024u;
+    opts.max_batch      = 4u;
+    opts.prefill_chunk  = 512u;
+    opts.kv_nvfp4       = true;
+    opts.indexer_fp8    = true;
+    opts.gdn_state_bf16 = true;
+    opts.paged_kv       = true;
+    opts.kv_pool_pages  = 256u;
+    opts.mtp_depth      = 1u;
+    opts.use_cuda_graph = true;
+
+    const std::string tmp_dir = "/tmp/sparkles_test25_kv_disk_" + std::to_string((long)getpid());
+    const std::string tmp_dir_evict = tmp_dir + "_evict";
+    rm_rf_skv_dir(tmp_dir);
+    rm_rf_skv_dir(tmp_dir_evict);
+
+    const uint32_t GEN_N = 16u;
+    SamplingParams stoch_sp{};
+    stoch_sp.temperature = 0.7f;
+    stoch_sp.top_p       = 0.9f;
+    stoch_sp.seed        = 2512345ull;
+
+    /* 25A: Ground-truth RAM-hit baseline (NVFP4 KV + FP8 indexer + BF16 GDN + MTP-1) */
+    std::vector<int32_t> ref_greedy;
+    std::vector<int32_t> ref_stoch;
+    uint64_t fp_expected = 0ull;
+    {
+        Qwen4Engine* e1 = sm.create_engine(opts);
+        assert(e1 != nullptr);
+        double wms = -1.0;
+        assert(qwen4_engine_warmup_serving_graphs(e1, &wms));
+        assert(qwen4_engine_lazy_graph_captures(e1) == 0ull);
+
+        auto b1 = make_qwen4_backend_view(e1);
+        fp_expected = b1->snapshot_fingerprint();
+        assert(fp_expected != 0ull);
+
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 512u;
+        scfg.mixed_prefill_quantum  = 256u;
+        scfg.max_prefix_checkpoints = 4u;
+        SparklesScheduler sched_ref(std::move(b1), scfg);
+
+        auto run_req = [&](const std::vector<int32_t>& prompt,
+                           const std::vector<uint32_t>& anchors,
+                           const SamplingParams& sp,
+                           uint32_t* out_cached) {
+            RequestSpec r{};
+            r.prompt_tokens    = prompt;
+            r.turn_checkpoints = anchors;
+            r.max_tokens       = GEN_N;
+            r.sampling         = sp;
+            r.ignore_eos       = true;
+            auto h = sched_ref.submit(std::move(r));
+            while (sched_ref.has_pending_work()) sched_ref.step_once();
+            return collect_tokens(h, out_cached);
+        };
+
+        uint32_t c0 = 0u, c1 = 0u, c2 = 0u;
+        (void)run_req(p_seed, {528u}, SamplingParams{}, &c0);
+        ref_greedy = run_req(p_query, {}, SamplingParams{}, &c1);
+        ref_stoch  = run_req(p_query, {}, stoch_sp, &c2);
+        assert(c1 == 528u && c2 == 528u);
+        assert(ref_greedy.size() == GEN_N && ref_stoch.size() == GEN_N);
+        assert(qwen4_engine_lazy_graph_captures(e1) == 0ull);
+        sched_ref.clear_caches();
+        assert(sched_ref.stats().kv_pages_used == 0u);
+        qwen4_engine_free(e1);
+    }
+
+    /* 25B: RAM Eviction -> Async Disk Spill -> Fresh Engine & Scheduler Restart -> Bit-Exact Disk Restore */
+    {
+        Qwen4Engine* e_s1 = sm.create_engine(opts);
+        assert(e_s1 != nullptr);
+        assert(qwen4_engine_warmup_serving_graphs(e_s1, nullptr));
+
+        SchedulerConfig scfg1{};
+        scfg1.solo_prefill_quantum   = 512u;
+        scfg1.mixed_prefill_quantum  = 256u;
+        scfg1.max_prefix_checkpoints = 2u; /* Tight RAM pool to force eviction -> async disk spill! */
+        scfg1.kv_disk_dir            = tmp_dir;
+        scfg1.kv_disk_max_gb         = 1ull;
+        scfg1.kv_disk_min_tokens     = 512u;
+        SparklesScheduler sched1(make_qwen4_backend_view(e_s1), scfg1);
+        assert(sched1.stats().kv_disk_enabled);
+
+        auto run1 = [&](const std::vector<int32_t>& prompt, const std::vector<uint32_t>& anchors) {
+            RequestSpec r{};
+            r.prompt_tokens    = prompt;
+            r.turn_checkpoints = anchors;
+            r.max_tokens       = 4u;
+            r.ignore_eos       = true;
+            auto h = sched1.submit(std::move(r));
+            while (sched1.has_pending_work()) sched1.step_once();
+            assert(collect_tokens(h).size() == 4u);
+        };
+
+        /* Seed anchor at 528, then push 3 distinct prompts to evict it from the 2-slot RAM cache -> disk! */
+        run1(p_seed, {528u});
+        run1(d1, {});
+        run1(d2, {});
+        run1(d3, {});
+        sched1.flush_disk_cache();
+
+        const SchedulerStats st1 = sched1.stats();
+        assert(st1.kv_disk_spills >= 1ull);
+        assert(st1.kv_disk_entries >= 1u);
+        assert(st1.kv_disk_used_mb > 0.0);
+
+        /* Clean shutdown flush & teardown (simulating Server #1 shutdown) */
+        sched1.stop();
+        sched1.clear_caches();
+        assert(sched1.stats().kv_pages_used == 0u);
+        qwen4_engine_free(e_s1);
+    }
+
+    /* Fresh Server #2 instance (completely new Qwen4Engine + SparklesScheduler, empty RAM!) */
+    {
+        Qwen4Engine* e_s2 = sm.create_engine(opts);
+        assert(e_s2 != nullptr);
+        assert(qwen4_engine_warmup_serving_graphs(e_s2, nullptr));
+        assert(qwen4_engine_lazy_graph_captures(e_s2) == 0ull);
+
+        SchedulerConfig scfg2{};
+        scfg2.solo_prefill_quantum   = 512u;
+        scfg2.mixed_prefill_quantum  = 256u;
+        scfg2.max_prefix_checkpoints = 4u;
+        scfg2.kv_disk_dir            = tmp_dir;
+        scfg2.kv_disk_max_gb         = 1ull;
+        scfg2.kv_disk_min_tokens     = 512u;
+        SparklesScheduler sched2(make_qwen4_backend_view(e_s2), scfg2);
+
+        const SchedulerStats st2_init = sched2.stats();
+        assert(st2_init.kv_disk_enabled);
+        assert(st2_init.kv_disk_entries >= 1u);
+        assert(st2_init.kv_disk_used_mb > 0.0);
+        assert(st2_init.prefix_checkpoints == 0u); /* RAM is completely cold! */
+
+        /* Greedy continuation restored directly from disk */
+        RequestSpec rg{};
+        rg.prompt_tokens = p_query;
+        rg.max_tokens    = GEN_N;
+        rg.ignore_eos    = true;
+        auto hg = sched2.submit(std::move(rg));
+        while (sched2.has_pending_work()) sched2.step_once();
+        uint32_t cached_g = 0u;
+        std::vector<int32_t> got_g = collect_tokens(hg, &cached_g);
+        assert(cached_g == 528u);
+        assert(got_g == ref_greedy);
+
+        const SchedulerStats st2_after_g = sched2.stats();
+        assert(st2_after_g.kv_disk_hits == 1ull);
+        assert(st2_after_g.kv_disk_restore_ms_last > 0.0);
+        assert(st2_after_g.prefix_checkpoints >= 1u); /* Registered in RAM Radix cache! */
+
+        /* Stochastic continuation on fresh RAM (clear RAM only, restore directly from disk again!) */
+        sched2.clear_caches();
+        assert(sched2.stats().prefix_checkpoints == 0u);
+
+        RequestSpec rs{};
+        rs.prompt_tokens = p_query;
+        rs.max_tokens    = GEN_N;
+        rs.sampling      = stoch_sp;
+        rs.ignore_eos    = true;
+        auto hs = sched2.submit(std::move(rs));
+        while (sched2.has_pending_work()) sched2.step_once();
+        uint32_t cached_s = 0u;
+        std::vector<int32_t> got_s = collect_tokens(hs, &cached_s);
+        assert(cached_s == 528u);
+        assert(got_s == ref_stoch);
+        assert(sched2.stats().kv_disk_hits == 2ull);
+        assert(qwen4_engine_lazy_graph_captures(e_s2) == 0ull);
+
+        sched2.stop();
+        sched2.clear_caches();
+        assert(sched2.stats().kv_pages_used == 0u);
+        qwen4_engine_free(e_s2);
+    }
+
+    /* 25C: Model-Fingerprint Mismatch Rejection (different KV/GDN dtype MUST NEVER load!) */
+    {
+        Qwen4RuntimeOptions opts_mm = opts;
+        opts_mm.kv_nvfp4       = false;
+        opts_mm.kv_fp8         = true;
+        opts_mm.gdn_state_bf16 = false;
+        Qwen4Engine* e_mm = sm.create_engine(opts_mm);
+        assert(e_mm != nullptr);
+        auto b_mm = make_qwen4_backend_view(e_mm);
+        assert(b_mm->snapshot_fingerprint() != fp_expected);
+
+        SchedulerConfig scfg_mm{};
+        scfg_mm.solo_prefill_quantum   = 512u;
+        scfg_mm.mixed_prefill_quantum  = 256u;
+        scfg_mm.max_prefix_checkpoints = 4u;
+        scfg_mm.kv_disk_dir            = tmp_dir;
+        scfg_mm.kv_disk_max_gb         = 1ull;
+        scfg_mm.kv_disk_min_tokens     = 512u;
+        SparklesScheduler sched_mm(std::move(b_mm), scfg_mm);
+
+        /* Foreign files must NOT be indexed as matching entries */
+        assert(sched_mm.stats().kv_disk_enabled);
+        assert(sched_mm.stats().kv_disk_entries == 0u);
+
+        RequestSpec rmm{};
+        rmm.prompt_tokens = p_query;
+        rmm.max_tokens    = 4u;
+        rmm.ignore_eos    = true;
+        auto hmm = sched_mm.submit(std::move(rmm));
+        while (sched_mm.has_pending_work()) sched_mm.step_once();
+        uint32_t cached_mm = 0u;
+        assert(collect_tokens(hmm, &cached_mm).size() == 4u);
+        assert(cached_mm == 0u);
+        assert(sched_mm.stats().kv_disk_hits == 0ull);
+
+        sched_mm.clear_caches();
+        sched_mm.stop();
+        qwen4_engine_free(e_mm);
+    }
+
+    /* 25D: CRC32 Corruption Rejection & Seamless Fallback to Prefill */
+    {
+        size_t corrupted_files = 0u;
+        DIR* d = opendir(tmp_dir.c_str());
+        assert(d != nullptr);
+        struct dirent* de = nullptr;
+        while ((de = readdir(d)) != nullptr) {
+            const size_t nlen = strlen(de->d_name);
+            if (nlen != 36u || strcmp(de->d_name + 32, ".skv") != 0) continue;
+            std::string fpath = tmp_dir + "/" + de->d_name;
+            int fd = open(fpath.c_str(), O_RDWR);
+            assert(fd >= 0);
+            struct stat st{};
+            assert(fstat(fd, &st) == 0 && st.st_size > 256);
+            /* Flip a byte inside the payload region (last 16 bytes) */
+            const off_t flip_off = st.st_size - 16;
+            uint8_t byte_val = 0u;
+            assert(pread(fd, &byte_val, 1u, flip_off) == 1);
+            byte_val ^= 0x5Au;
+            assert(pwrite(fd, &byte_val, 1u, flip_off) == 1);
+            close(fd);
+            ++corrupted_files;
+        }
+        closedir(d);
+        assert(corrupted_files >= 1u);
+
+        Qwen4Engine* e_cor = sm.create_engine(opts);
+        assert(e_cor != nullptr);
+        assert(qwen4_engine_warmup_serving_graphs(e_cor, nullptr));
+
+        SchedulerConfig scfg_cor{};
+        scfg_cor.solo_prefill_quantum   = 512u;
+        scfg_cor.mixed_prefill_quantum  = 256u;
+        scfg_cor.max_prefix_checkpoints = 4u;
+        scfg_cor.kv_disk_dir            = tmp_dir;
+        scfg_cor.kv_disk_max_gb         = 1ull;
+        scfg_cor.kv_disk_min_tokens     = 512u;
+        SparklesScheduler sched_cor(make_qwen4_backend_view(e_cor), scfg_cor);
+
+        RequestSpec rc{};
+        rc.prompt_tokens = p_query;
+        rc.max_tokens    = GEN_N;
+        rc.ignore_eos    = true;
+        auto hc = sched_cor.submit(std::move(rc));
+        while (sched_cor.has_pending_work()) sched_cor.step_once();
+        uint32_t cached_c = 0u;
+        std::vector<int32_t> got_c = collect_tokens(hc, &cached_c);
+        /* Corrupt file must be rejected & unlinked, falling back cleanly to bit-exact cold prefill! */
+        assert(cached_c == 0u);
+        assert(sched_cor.stats().kv_disk_hits == 0ull);
+        assert(got_c == ref_greedy);
+
+        sched_cor.clear_caches();
+        sched_cor.stop();
+        qwen4_engine_free(e_cor);
+    }
+
+    /* 25E: Time-Decayed Hit-Density Eviction Enforcing Max Disk Budget */
+    {
+        Qwen4Engine* e_ev = sm.create_engine(opts);
+        assert(e_ev != nullptr);
+        assert(qwen4_engine_warmup_serving_graphs(e_ev, nullptr));
+
+        /* Measure exact single-checkpoint file size first, then cap disk store at 2.4x single file size */
+        uint64_t one_file_bytes = 0ull;
+        {
+            SchedulerConfig scfg_probe{};
+            scfg_probe.solo_prefill_quantum   = 512u;
+            scfg_probe.mixed_prefill_quantum  = 256u;
+            scfg_probe.max_prefix_checkpoints = 1u;
+            scfg_probe.kv_disk_dir            = tmp_dir_evict;
+            scfg_probe.kv_disk_max_gb         = 1ull;
+            scfg_probe.kv_disk_min_tokens     = 512u;
+            SparklesScheduler sched_p(make_qwen4_backend_view(e_ev), scfg_probe);
+
+            RequestSpec r1{};
+            r1.prompt_tokens = d1; r1.max_tokens = 2u; r1.ignore_eos = true;
+            auto h1 = sched_p.submit(std::move(r1));
+            while (sched_p.has_pending_work()) sched_p.step_once();
+            (void)collect_tokens(h1);
+            sched_p.stop();
+            const SchedulerStats stp = sched_p.stats();
+            assert(stp.kv_disk_entries == 1u && stp.kv_disk_used_mb > 0.0);
+            one_file_bytes = (uint64_t)(stp.kv_disk_used_mb * 1024.0 * 1024.0);
+            sched_p.clear_caches();
+        }
+        rm_rf_skv_dir(tmp_dir_evict);
+        assert(one_file_bytes > 0ull);
+
+        const uint64_t tight_budget = one_file_bytes * 2ull + one_file_bytes / 2ull;
+        SchedulerConfig scfg_ev{};
+        scfg_ev.solo_prefill_quantum   = 512u;
+        scfg_ev.mixed_prefill_quantum  = 256u;
+        scfg_ev.max_prefix_checkpoints = 1u;
+        scfg_ev.kv_disk_dir            = tmp_dir_evict;
+        scfg_ev.kv_disk_max_bytes      = tight_budget;
+        scfg_ev.kv_disk_min_tokens     = 512u;
+        SparklesScheduler sched_ev(make_qwen4_backend_view(e_ev), scfg_ev);
+
+        const std::vector<int32_t>* seqs[4] = {&d1, &d2, &d3, &d4};
+        for (int k = 0; k < 4; ++k) {
+            RequestSpec rk{};
+            rk.prompt_tokens = *seqs[k];
+            rk.max_tokens    = 2u;
+            rk.ignore_eos    = true;
+            auto hk = sched_ev.submit(std::move(rk));
+            while (sched_ev.has_pending_work()) sched_ev.step_once();
+            (void)collect_tokens(hk);
+            sched_ev.flush_disk_cache();
+        }
+        sched_ev.stop();
+        const SchedulerStats stev = sched_ev.stats();
+        assert(stev.kv_disk_spills >= 4ull);
+        assert(stev.kv_disk_entries <= 2u);
+        assert(stev.kv_disk_used_mb * 1024.0 * 1024.0 <= (double)tight_budget + 4096.0);
+        sched_ev.clear_caches();
+        assert(sched_ev.stats().kv_pages_used == 0u);
+        qwen4_engine_free(e_ev);
+    }
+
+    rm_rf_skv_dir(tmp_dir);
+    rm_rf_skv_dir(tmp_dir_evict);
+    printf("  PASS (RAM-evict->disk-spill, fresh-restart greedy+stoch+MTP-1 bit-exact, fingerprint reject, CRC32 reject, budget eviction, 0 lazy caps, 0 leaks!)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -4860,6 +5256,7 @@ int main(int argc, char** argv) {
     test_svec_serving_steering_and_isolation();
     test_mixed_prefill_decode_piggybacking_and_steering();
     test_batch32_mtp1_coverage_and_parity();
+    test_disk_persisted_prefix_kv_cache();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

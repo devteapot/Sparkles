@@ -6,6 +6,22 @@
 #include "models/qwen4/qwen4_config.h"
 #include "models/qwen4/qwen4_bpe.h"
 
+/* Disk checkpoint serialization helpers implemented in qwen4_engine.cu */
+uint64_t qwen4_engine_snapshot_fingerprint(const Qwen4Engine* eng);
+bool     qwen4_engine_serialize_checkpoint(Qwen4Engine* eng,
+                                           const Qwen4HybridSnapshot* snap,
+                                           const int32_t* pages,
+                                           uint32_t num_pages,
+                                           uint32_t token_len,
+                                           std::vector<uint8_t>& out_payload);
+bool     qwen4_engine_deserialize_checkpoint(Qwen4Engine* eng,
+                                             const uint8_t* payload,
+                                             size_t payload_bytes,
+                                             Qwen4HybridSnapshot* dst_snap,
+                                             const int32_t* dst_pages,
+                                             uint32_t num_pages,
+                                             uint32_t expected_token_len);
+
 #include <sys/stat.h>
 #include <algorithm>
 #include <cstdio>
@@ -112,6 +128,31 @@ public:
 
     bool snapshot_has_block_spec(BackendSnapshot snap) const override {
         return qwen4_engine_snapshot_has_dflash2(static_cast<const Qwen4HybridSnapshot*>(snap));
+    }
+
+    uint64_t snapshot_fingerprint() const override {
+        return qwen4_engine_snapshot_fingerprint(eng_);
+    }
+
+    bool serialize_checkpoint(BackendSnapshot snap,
+                              const int32_t* pages,
+                              uint32_t num_pages,
+                              uint32_t token_len,
+                              std::vector<uint8_t>& out_payload) override {
+        return qwen4_engine_serialize_checkpoint(
+            eng_, static_cast<const Qwen4HybridSnapshot*>(snap),
+            pages, num_pages, token_len, out_payload);
+    }
+
+    bool deserialize_checkpoint(const uint8_t* payload,
+                                size_t payload_bytes,
+                                BackendSnapshot dst_snap,
+                                const int32_t* dst_pages,
+                                uint32_t num_pages,
+                                uint32_t expected_token_len) override {
+        return qwen4_engine_deserialize_checkpoint(
+            eng_, payload, payload_bytes, static_cast<Qwen4HybridSnapshot*>(dst_snap),
+            dst_pages, num_pages, expected_token_len);
     }
 
     bool prefill_chunk(uint32_t sess,
