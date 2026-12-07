@@ -289,3 +289,22 @@ On unified `autoresearch/gb10-opt` after merging Track 15C (`fa07220`: 2-level `
 | `build/qwen4_engine` (`c1` chained DFlash2 Step-2, `--kv-nvfp4 --no-graph`, H2 weights) | `racecheck` | `--racecheck-report analysis --kernel-name kns=dflash` (`tool_json`, `24t`, `66.7%` chain trigger rate) | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`0` chained DFlash2 hazards)** |
 
 The unified Sparkles v1.4.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
+
+---
+
+## 9. Sprint 16 (`v1.5.0`) Grand Unification Certification (`--ple-disk`, `--kv-disk-dir`, Parallel Batched QSA / Tiled PLE, GPU `presence_penalty` + `/v1/messages` + `/v1/responses`)
+
+On unified `autoresearch/gb10-opt` after merging Track 16A (`84d7493`: opt-in `--ple-disk` demand-paged FP8 PLE with 16-thread sorted/deduped `pread`, ping-pong pinned staging, and Layer-0 overlap saving `20.47 GB` UMA), Track 16B (`99b4a55`: `-Isrc`-only `src/core/kv_disk_store.h` persistent disk prefix/KV cache `--kv-disk-dir` with CRC32, model/dtype fingerprint, async atomic spill, and time-decayed budget eviction), Track 16C (`69f65be`: warp-shuffle parallel `qsa_idx_select_blocks_kernel` + 1024-thread and multi-block batched QSA top-K selectors, 2D-tiled `ple_conv_tiled_k4d3_kernel`, and `ROWS=2` non-WY GDN scan), and Track 16D (`904613e`: per-slot GPU `presence_penalty` bitset with lossless DFlash2/MTP draft-prefix tracking, `--qwen4-card-defaults`, Anthropic `/v1/messages`, and OpenAI `/v1/responses`), an initial `initcheck` run on `test_serving_engine` (`Test 25`) caught uninitialized device memory reads in `qwen4_engine_serialize_checkpoint` (`cudaMemcpyAsync` copying unwritten tail tokens/blocks in partial final pages and unwritten `ik_tail` rows). `qwen4_engine_serialize_checkpoint` was fixed to zero-fill host padding bytes (making `.skv` CRC32 deterministic) and D2H only initialized tokens, indexer blocks, and `saved_ik_rem` rows.
+
+All `v1.5.0` binaries compiled cleanly with `0` compiler warnings, `0` `ptxas` local-memory spills, `0` ABI `CALL.REL` across all 11 Qwen4 object files, and strict `-Isrc`-only serving shell isolation, and were certified under `/usr/local/cuda-13.0/bin/compute-sanitizer` (`LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`):
+
+| Binary | Tool | Scope | Exit code | Sanitizer summary | Verdict |
+|---|---|---|---:|---|---|
+| `build/test_serving_engine` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`25/25` tests)** |
+| `build/test_serving_engine` | `initcheck` | Full suite | `0` | `0 errors` | **PASS (`25/25` tests)** |
+| `build/test_engine_parity` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `0` | `0 errors`, `0 bytes leaked in 0 allocations` | **PASS (`14/14` tests)** |
+| `build/test_engine_parity` | `initcheck` | Full suite | `0` | `0 errors` | **PASS (`14/14` tests)** |
+| `build/test_serving_engine` | `racecheck` | `--racecheck-report analysis --kernel-name kns=qsa --launch-count 8` | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`25/25` tests, `0` QSA hazards)** |
+| `build/test_serving_engine` | `racecheck` | `--racecheck-report analysis --kernel-name kns=ple_conv --launch-count 8` | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`25/25` tests, `0` PLE conv hazards)** |
+
+The unified Sparkles v1.5.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.

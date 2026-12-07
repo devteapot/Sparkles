@@ -14,6 +14,7 @@ QWEN4_HOST_HEADERS := \
 	$(QWEN4_DIR)/qwen4_kernels.h \
 	$(QWEN4_DIR)/qwen4_tokenizer.h \
 	$(QWEN4_DIR)/dflash2.h \
+	$(QWEN4_DIR)/ple_disk.h \
 	src/core/suffix_draft.h
 
 QWEN4_KERNEL_HEADERS := \

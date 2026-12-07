@@ -28,7 +28,8 @@ CORE_HEADERS := \
 	src/core/sparkles_types.h \
 	src/core/sparkles_backend.h \
 	src/core/sparkles_tokenizer.h \
-	src/core/sparkles_registry.h
+	src/core/sparkles_registry.h \
+	src/core/kv_disk_store.h
 
 # Serving shell headers — strictly model-agnostic (ZERO model-specific includes allowed!)
 SERVING_HEADERS := \
@@ -62,7 +63,7 @@ $(CORE_BUILD)/sparkles_registry.o: src/core/sparkles_registry.cpp $(CORE_HEADERS
 	$(CXX) $(CXXFLAGS) $(MODEL_REGISTRY_DEFS) -c $< -o $@
 
 # Compiled with ONLY -Isrc (no -Isrc/models/*) to enforce model-agnostic serving shell isolation!
-$(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/core/sparkles_types.h src/core/sparkles_backend.h Makefile | $(BUILD_DIR)
+$(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/core/sparkles_types.h src/core/sparkles_backend.h src/core/kv_disk_store.h Makefile | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/sparkles_server.o: src/sparkles_server.cpp $(SERVING_HEADERS) Makefile | $(BUILD_DIR)

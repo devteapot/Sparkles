@@ -13926,7 +13926,8 @@ bool qwen4_engine_serialize_checkpoint(Qwen4Engine* eng,
     const size_t total_bytes = sizeof(hdr) + gdn_state_b + gdn_hist_b + ple_hist_b + ple_prev_b +
                                ik_tail_b + mtp_state_b + df_taps_b + qsa_pages_b + mtp_pages_b;
     try {
-        out_payload.resize(total_bytes);
+        /* Zero-fill padding/unwritten tail slots for deterministic CRC32 and initcheck cleanliness */
+        out_payload.assign(total_bytes, 0u);
     } catch (...) {
         return false;
     }
@@ -13945,15 +13946,32 @@ bool qwen4_engine_serialize_checkpoint(Qwen4Engine* eng,
         return true;
     };
 
-    auto copy_pages_d2h = [&](const void* dev_base, size_t page_b) -> bool {
+    auto copy_pages_d2h = [&](const void* dev_base, size_t page_b,
+                              uint32_t valid_items, uint32_t items_per_page) -> bool {
         if (page_b == 0u) return true;
         if (!dev_base) return false;
+        const uint32_t full_pages = (items_per_page > 0u) ? (valid_items / items_per_page) : 0u;
+        const uint32_t tail_items = (items_per_page > 0u) ? (valid_items % items_per_page) : 0u;
+        const size_t   item_b     = (items_per_page > 0u) ? (page_b / items_per_page) : 0u;
         for (const Qwen4PageRun& r : runs) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                dst + off + (size_t)r.logical_start * page_b,
-                (const uint8_t*)dev_base + (size_t)r.phys_start * page_b,
-                (size_t)r.count * page_b,
-                cudaMemcpyDeviceToHost, eng->stream));
+            const uint32_t run_end = r.logical_start + r.count;
+            if (r.logical_start < full_pages) {
+                const uint32_t f_end = std::min(run_end, full_pages);
+                const uint32_t f_cnt = f_end - r.logical_start;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    dst + off + (size_t)r.logical_start * page_b,
+                    (const uint8_t*)dev_base + (size_t)r.phys_start * page_b,
+                    (size_t)f_cnt * page_b,
+                    cudaMemcpyDeviceToHost, eng->stream));
+            }
+            if (tail_items > 0u && full_pages >= r.logical_start && full_pages < run_end) {
+                const uint32_t phys_pg = r.phys_start + (full_pages - r.logical_start);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    dst + off + (size_t)full_pages * page_b,
+                    (const uint8_t*)dev_base + (size_t)phys_pg * page_b,
+                    (size_t)tail_items * item_b,
+                    cudaMemcpyDeviceToHost, eng->stream));
+            }
         }
         off += (size_t)num_pages * page_b;
         return true;
@@ -13964,9 +13982,26 @@ bool qwen4_engine_serialize_checkpoint(Qwen4Engine* eng,
     if (!copy_d2h(snap->d_buf + snap->off_lin_hist,  gdn_hist_b))  return false;
     if (!copy_d2h(snap->d_buf + snap->off_ple_hist,  ple_hist_b))  return false;
     if (!copy_d2h(snap->d_buf + snap->off_ple_prev,  ple_prev_b))  return false;
-    if (!copy_d2h(snap->d_buf + snap->off_ik_tail,   ik_tail_b))   return false;
+    /* Only D2H the initialized rem rows per QSA layer (unwritten rows remain zero in out_payload) */
+    if (snap->saved_ik_rem > 0u) {
+        const size_t layer_stride_b = (size_t)ratio * c.indexer_head_dim * sizeof(float);
+        const size_t valid_row_b    = (size_t)snap->saved_ik_rem * c.indexer_head_dim * sizeof(float);
+        for (uint32_t qi = 0u; qi < snap->num_qsa_layers; ++qi) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                dst + off + (size_t)qi * layer_stride_b,
+                snap->d_buf + snap->off_ik_tail + (size_t)qi * layer_stride_b,
+                valid_row_b, cudaMemcpyDeviceToHost, eng->stream));
+        }
+    }
+    off += ik_tail_b;
     if (has_mtp_st) {
-        if (!copy_d2h(snap->d_buf + snap->off_mtp_ik_tail, mtp_ik_b))   return false;
+        if (snap->saved_mtp_ik_rem > 0u) {
+            const size_t valid_mik_b = (size_t)snap->saved_mtp_ik_rem * c.indexer_head_dim * sizeof(float);
+            CUDA_CHECK(cudaMemcpyAsync(
+                dst + off, snap->d_buf + snap->off_mtp_ik_tail,
+                valid_mik_b, cudaMemcpyDeviceToHost, eng->stream));
+        }
+        off += mtp_ik_b;
         if (!copy_d2h(snap->d_buf + snap->off_mtp_tail_R,  mtp_tail_b)) return false;
     }
     if (has_df_st) {
@@ -13974,39 +14009,42 @@ bool qwen4_engine_serialize_checkpoint(Qwen4Engine* eng,
     }
 
     /* 2. Paged QSA KV + scales + block scales + indexer block keys & scales */
+    const uint32_t valid_qsa_blks = token_len / ratio;
     for (uint32_t il = 0u; il < c.num_layers; ++il) {
         if (!eng->layers[il].is_full_attn) continue;
-        if (!copy_pages_d2h(eng->d_k_cache[il], kv_page_b)) return false;
-        if (!copy_pages_d2h(eng->d_v_cache[il], kv_page_b)) return false;
+        if (!copy_pages_d2h(eng->d_k_cache[il], kv_page_b, token_len, KV_PAGE_TOKENS)) return false;
+        if (!copy_pages_d2h(eng->d_v_cache[il], kv_page_b, token_len, KV_PAGE_TOKENS)) return false;
         if (kvs_page_b > 0u) {
-            if (!copy_pages_d2h(eng->d_k_scale[il], kvs_page_b)) return false;
-            if (!copy_pages_d2h(eng->d_v_scale[il], kvs_page_b)) return false;
+            if (!copy_pages_d2h(eng->d_k_scale[il], kvs_page_b, token_len, KV_PAGE_TOKENS)) return false;
+            if (!copy_pages_d2h(eng->d_v_scale[il], kvs_page_b, token_len, KV_PAGE_TOKENS)) return false;
         }
         if (kvbs_page_b > 0u) {
-            if (!copy_pages_d2h(eng->d_k_bscale[il], kvbs_page_b)) return false;
-            if (!copy_pages_d2h(eng->d_v_bscale[il], kvbs_page_b)) return false;
+            if (!copy_pages_d2h(eng->d_k_bscale[il], kvbs_page_b, token_len, KV_PAGE_TOKENS)) return false;
+            if (!copy_pages_d2h(eng->d_v_bscale[il], kvbs_page_b, token_len, KV_PAGE_TOKENS)) return false;
         }
-        if (!copy_pages_d2h(eng->d_block_key[il], bk_page_b)) return false;
+        if (!copy_pages_d2h(eng->d_block_key[il], bk_page_b, valid_qsa_blks, (uint32_t)bpp)) return false;
         if (bks_page_b > 0u) {
-            if (!copy_pages_d2h(eng->d_block_key_scale[il], bks_page_b)) return false;
+            if (!copy_pages_d2h(eng->d_block_key_scale[il], bks_page_b, valid_qsa_blks, (uint32_t)bpp)) return false;
         }
     }
 
     /* 3. Optional paged MTP-1 KV + indexer pages */
     if (has_mtp_kv) {
-        if (!copy_pages_d2h(eng->d_mtp_k_cache, kv_page_b)) return false;
-        if (!copy_pages_d2h(eng->d_mtp_v_cache, kv_page_b)) return false;
+        const uint32_t valid_mtp_toks = std::min(snap->saved_mtp_pos, token_len);
+        const uint32_t valid_mtp_blks = valid_mtp_toks / ratio;
+        if (!copy_pages_d2h(eng->d_mtp_k_cache, kv_page_b, valid_mtp_toks, KV_PAGE_TOKENS)) return false;
+        if (!copy_pages_d2h(eng->d_mtp_v_cache, kv_page_b, valid_mtp_toks, KV_PAGE_TOKENS)) return false;
         if (kvs_page_b > 0u) {
-            if (!copy_pages_d2h(eng->d_mtp_k_scale, kvs_page_b)) return false;
-            if (!copy_pages_d2h(eng->d_mtp_v_scale, kvs_page_b)) return false;
+            if (!copy_pages_d2h(eng->d_mtp_k_scale, kvs_page_b, valid_mtp_toks, KV_PAGE_TOKENS)) return false;
+            if (!copy_pages_d2h(eng->d_mtp_v_scale, kvs_page_b, valid_mtp_toks, KV_PAGE_TOKENS)) return false;
         }
         if (kvbs_page_b > 0u) {
-            if (!copy_pages_d2h(eng->d_mtp_k_bscale, kvbs_page_b)) return false;
-            if (!copy_pages_d2h(eng->d_mtp_v_bscale, kvbs_page_b)) return false;
+            if (!copy_pages_d2h(eng->d_mtp_k_bscale, kvbs_page_b, valid_mtp_toks, KV_PAGE_TOKENS)) return false;
+            if (!copy_pages_d2h(eng->d_mtp_v_bscale, kvbs_page_b, valid_mtp_toks, KV_PAGE_TOKENS)) return false;
         }
-        if (!copy_pages_d2h(eng->d_mtp_block_key, bk_page_b)) return false;
+        if (!copy_pages_d2h(eng->d_mtp_block_key, bk_page_b, valid_mtp_blks, (uint32_t)bpp)) return false;
         if (bks_page_b > 0u) {
-            if (!copy_pages_d2h(eng->d_mtp_block_key_scale, bks_page_b)) return false;
+            if (!copy_pages_d2h(eng->d_mtp_block_key_scale, bks_page_b, valid_mtp_blks, (uint32_t)bpp)) return false;
         }
     }
 
