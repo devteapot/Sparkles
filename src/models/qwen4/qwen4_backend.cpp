@@ -397,7 +397,7 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         } else if (a == "--batch-mtp-cap") {
             if (!need(a, v)) return false;
             const uint32_t cap = (uint32_t)strtoul(v.c_str(), nullptr, 10);
-            out.opts.batch_mtp_cap = (cap == 0u) ? 0u : std::max(2u, std::min(16u, cap));
+            out.opts.batch_mtp_cap = (cap == 0u) ? 0u : std::max(2u, std::min(32u, cap));
         } else if (a == "--no-mtp-tier") {
             no_mtp_tier = true;
         } else if (a == "--dflash2") {
@@ -465,9 +465,9 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
     if (!out.opts.dflash2_dir.empty() && !df_quant_explicit) {
         out.opts.dflash2_nvfp4 = true;
     }
-    /* Automatic DFlash2 (B=1..4) -> Batched MTP-1 (B=5..16) speculative tiering:
+    /* Automatic DFlash2 (B=1..4) -> Batched MTP-1 (B=5..32) speculative tiering:
      * When DFlash2 is active with max_batch >= 5 (and neither --mtp nor --no-mtp-tier was passed),
-     * enable built-in MTP-1 automatically so B=5..16 waves accelerate seamlessly! */
+     * enable built-in MTP-1 automatically so B=5..32 waves accelerate seamlessly! */
     if (!out.opts.dflash2_dir.empty() && !mtp_explicit && !no_mtp_tier && out.opts.max_batch >= 5u) {
         out.opts.mtp_depth = 1u;
     }
@@ -505,7 +505,7 @@ public:
             "  --gdn-state-bf16 / --gdn-state-fp32  BF16 (default: ON) or FP32 GDN recurrent state S\n"
             "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
             "  --mtp <0..3>                 MTP draft depth (auto=1 when DFlash2 active & max-batch>=5)\n"
-            "  --batch-mtp-cap <N>          Max concurrent batch size for Batched MTP-1 (2..16, 0=auto)\n"
+            "  --batch-mtp-cap <N>          Max concurrent batch size for Batched MTP-1 (2..32, 0=auto)\n"
             "  --no-mtp-tier                Disable automatic Batched MTP-1 tiering\n"
             "  --dflash2 <dir> / --no-dflash2  DFlash2 drafter dir (auto-discovered next to --model / models/)\n"
             "  --dflash2-nvfp4 / --dflash2-fp8 / --dflash2-bf16  DFlash2 weight precision (default: NVFP4)\n"

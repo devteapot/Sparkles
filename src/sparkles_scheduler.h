@@ -194,6 +194,8 @@ struct SchedulerStats {
     uint64_t spec_drafted_tokens  = 0u;
     uint64_t spec_accepted_tokens = 0u;
     uint64_t prefix_coalesce_hits = 0u;
+    uint64_t mixed_piggyback_waves         = 0u;
+    uint64_t mixed_piggyback_decode_tokens = 0u;
 };
 
 class SparklesScheduler {

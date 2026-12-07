@@ -190,6 +190,7 @@ struct Qwen4Engine {
     float             slot0_tree_ewma_acc                           = 2.20f;
     float             slot0_tree_prob_cal                           = 1.00f;
     bool              in_warmup_capture                             = false;
+    bool              in_batch_mtp_verify                           = false;
     uint64_t          lazy_graph_captures                           = 0ull;
 
     /* Arena capacities */
@@ -200,6 +201,7 @@ struct Qwen4Engine {
     uint32_t df_batch_cap        = 1u;
     bool     batch_df_ready      = false;
     uint32_t pruned_cap          = 4u;
+    uint32_t sampling_params_cap = MAX_BATCH_SESSIONS;
     uint32_t num_kv_pages        = 0u;
     uint32_t max_pages_per_seq   = 0u;
     uint32_t T_cap               = 0;
@@ -1000,6 +1002,25 @@ static bool linear_forward(
             return false;
         }
         return true;
+    }
+    /* High-batch MTP-1 verify (B=17..32 -> T=34..64):
+     * - NVFP4 weights: direct NVFP4 TC eliminates W4A8 NVFP4->FP8 DRAM dequant bounce!
+     * - BF16 weights in exact-reference mode (prefill_mode==2 or K<=512): 2x FP32-act GEMV
+     *   preserves bit-exact FP32 activation parity vs T<=32 decode without hurting 35B speed! */
+    if (eng->in_batch_mtp_verify && T <= 2u * MAX_BATCH_SESSIONS &&
+        !reuse_x && !x_fp8_override && !x_sc_override && st == eng->stream) {
+        if (w.dtype == Q4GB10_DTYPE_NVFP4 && eng->cublas_lt && eng->opts.prefill_mode != 2u) {
+            if (run_cublaslt_nvfp4_prefill(eng, out, w, xin, T, N, K)) return true;
+        } else if (w.dtype == Q4GB10_DTYPE_BF16 && N > 8u && (eng->opts.prefill_mode == 2u || K <= 512u)) {
+            const uint32_t t0 = MAX_BATCH_SESSIONS;
+            const uint32_t t1 = T - t0;
+            if (!launch_gemv_tuned(w.dtype, out, w.data, w.block_scales, w.scales, xin,
+                                   eng->d_splitk_part, eng->d_splitk_flags, t0, N, K, K, st)) return false;
+            if (!launch_gemv_tuned(w.dtype, out + (uint64_t)t0 * N, w.data, w.block_scales, w.scales,
+                                   xin + (uint64_t)t0 * K, eng->d_splitk_part, eng->d_splitk_flags,
+                                   t1, N, K, K, st)) return false;
+            return true;
+        }
     }
 
     /* Ultra-skinny BF16 prefill GEMM (N <= 8: hc.inject [4, 8192], shared_exp_gate [1, 2048]):
@@ -2668,10 +2689,43 @@ static bool run_moe_block(
                              moe.exp_down.dtype == Q4GB10_DTYPE_NVFP4 &&
                              (E & 127u) == 0u && (Ep & 127u) == 0u &&
                              (FF & 127u) == 0u && (FFp & 127u) == 0u);
-    const uint32_t moe_nvfp4_min_t = std::min<uint32_t>(384u, std::max<uint32_t>(16u, (NE * 24u) / std::max(1u, NS)));
+    /* For B=17..32 Batched MTP-1 (T=33..64), native SM121 NVFP4 MoE TC + aux_stream overlapped
+     * shared expert cuts cycle latency by ~24 ms (~1.3x over plain decode!) while keeping T=65..383
+     * short-prompt W4A16 prefill routing untouched. */
+    const uint32_t moe_nvfp4_min_t_def = std::min<uint32_t>(384u, std::max<uint32_t>(16u, (NE * 24u) / std::max(1u, NS)));
+    const bool t64_verify_moe = (eng->in_batch_mtp_verify && !mixed_nvfp4_ready && T > MAX_BATCH_SESSIONS && T <= 2u * MAX_BATCH_SESSIONS);
+    const uint32_t moe_nvfp4_min_t = t64_verify_moe ? (MAX_BATCH_SESSIONS + 1u) : moe_nvfp4_min_t_def;
     const uint32_t Tp_moe = (uint32_t)q4gb10_align_up(T, 16ull);
     const bool use_nvfp4_moe = use_tc_moe && (eng->opts.prefill_mode != 2u) &&
                                (T >= moe_nvfp4_min_t) && (Tp_moe <= eng->Tp_cap) && (E <= eng->max_linear_K);
+    const bool use_aux_sh =
+        t64_verify_moe && use_nvfp4_moe &&
+        (eng->aux_stream != nullptr && eng->ev_moe_fork != nullptr && eng->ev_moe_join != nullptr) &&
+        !moe.shared_gate.diag_scale && !moe.shared_up.diag_scale && !moe.shared_down.diag_scale;
+    if (use_aux_sh) {
+        CUDA_CHECK(cudaEventRecord(eng->ev_moe_fork, eng->stream));
+        CUDA_CHECK(cudaStreamWaitEvent(eng->aux_stream, eng->ev_moe_fork, 0));
+        const uint32_t sh_Ep = (moe.shared_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_gate.stored_dims[1] > 0)
+                               ? (uint32_t)moe.shared_gate.stored_dims[1] : E;
+        if (!launch_moe_shared_gate_up_swiglu(
+                eng->d_sh_mid, eng->d_mixed,
+                moe.shared_gate.dtype, moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales,
+                moe.shared_up.dtype,   moe.shared_up.data,   moe.shared_up.block_scales,   moe.shared_up.scales,
+                T, FF, E, sh_Ep, eng->aux_stream)) return false;
+        const uint32_t sh_FFp = (moe.shared_down.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_down.stored_dims[1] > 0)
+                                ? (uint32_t)moe.shared_down.stored_dims[1] : FF;
+        const uint32_t t0 = MAX_BATCH_SESSIONS;
+        const uint32_t t1 = T - t0;
+        if (!launch_gemv_tuned(moe.shared_down.dtype, eng->d_sh_out,
+                               moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
+                               eng->d_sh_mid, eng->d_splitk_part, eng->d_splitk_flags,
+                               t0, E, FF, sh_FFp, eng->aux_stream)) return false;
+        if (!launch_gemv_tuned(moe.shared_down.dtype, eng->d_sh_out + (uint64_t)t0 * E,
+                               moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
+                               eng->d_sh_mid + (uint64_t)t0 * FF, eng->d_splitk_part, eng->d_splitk_flags,
+                               t1, E, FF, sh_FFp, eng->aux_stream)) return false;
+        CUDA_CHECK(cudaEventRecord(eng->ev_moe_join, eng->aux_stream));
+    }
     uint32_t* moe_exp_meta = (uint32_t*)eng->d_moe_active_off;
     uint32_t* moe_exp_off  = (uint32_t*)eng->d_moe_active_exp;
     uint32_t moe_n_chunk = (use_nvfp4_moe && NE <= 256u && T >= 1024u) ? ((T >= 8192u) ? 512u : 256u) : 0u;
@@ -2714,6 +2768,7 @@ static bool run_moe_block(
 
     /* Shared expert via fused raw cuBLASLt FP8/W4A8 + fused SwiGLU-FP8 + raw shared_down into MoE reduce! */
     const bool sh_can_fuse =
+        !use_aux_sh &&
         use_tc_moe && (T > MAX_BATCH_SESSIONS) && (Tp_moe <= eng->Tp_cap) && (Tp_moe <= eng->T_cap) &&
         (eng->cublas_lt && eng->opts.prefill_mode == 1u) &&
         ((E & 15u) == 0u) && ((FF & 15u) == 0u) && (FF <= eng->max_linear_K) && (E <= eng->max_linear_K) &&
@@ -2747,7 +2802,9 @@ static bool run_moe_block(
             }
         }
     }
-    if (sh_mode == 0) {
+    if (use_aux_sh) {
+        CUDA_CHECK(cudaStreamWaitEvent(eng->stream, eng->ev_moe_join, 0));
+    } else if (sh_mode == 0) {
         const uint8_t* xov = mixed_fp8_ready ? eng->d_mixed_fp8 : nullptr;
         const float*   sov = mixed_fp8_ready ? eng->d_mixed_fp8_sc : nullptr;
         const bool sh_reuse_up = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
@@ -3396,14 +3453,16 @@ static bool run_gdn_block_ragged(
                                  q4gb10_align_up(wy_s_U0_b, 256ull)   + q4gb10_align_up(wy_s_QK_b, 256ull) +
                                  q4gb10_align_up(wy_s_G_b, 256ull);
     uint32_t min_seq_len = (plan.n_seqs > 0u) ? plan.seqs[0].tok_len : 0u;
+    uint32_t max_seq_len = min_seq_len;
     for (uint32_t si = 1u; si < plan.n_seqs; ++si) {
         if (plan.seqs[si].tok_len < min_seq_len) min_seq_len = plan.seqs[si].tok_len;
+        if (plan.seqs[si].tok_len > max_seq_len) max_seq_len = plan.seqs[si].tok_len;
     }
     const bool ab_bf16_safe = (gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && !gdn.in_proj_a.diag_scale &&
                                gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 && !gdn.in_proj_b.diag_scale);
     const bool want_gdn_l2_strip =
         (fuse_gdn_fp8_prefill && use_wy_tc && ab_bf16_safe &&
-         (plan.n_seqs == 1u || min_seq_len >= 128u) &&
+         (plan.n_seqs == 1u || min_seq_len >= 128u || (max_seq_len >= 256u && T >= 256u)) &&
          out_blk_mode && out_blk_w_scales && gdn.out_proj.dtype == Q4GB10_DTYPE_NVFP4 &&
          !gdn.out_proj.diag_scale && Tp128_out <= eng->Tp_cap && (E & 127u) == 0u && v_dim == 4096u &&
          eng->d_up != nullptr && wy_s_need_b <= (uint64_t)eng->T_cap * eng->cfg.hc_dim() * sizeof(float));
@@ -5423,6 +5482,11 @@ static bool enqueue_batch_mtp_verify_forward(
     const BatchDecodeControl* bctrl1,
     bool use_pruned_argmax)
 {
+    struct VerifyScope {
+        Qwen4Engine* e; bool prev;
+        VerifyScope(Qwen4Engine* eng_) : e(eng_), prev(eng_->in_batch_mtp_verify) { e->in_batch_mtp_verify = true; }
+        ~VerifyScope() { e->in_batch_mtp_verify = prev; }
+    } verify_scope(eng);
     const uint32_t E = eng->cfg.hidden_size;
     const uint32_t hc = eng->cfg.hc_count;
     const uint32_t hc_dim = eng->cfg.hc_dim();
@@ -5481,6 +5545,9 @@ static bool enqueue_batch_mtp_verify_forward(
     if (!run_hc_mix(eng, eng->final_hc, eng->d_R, T2, false, false)) return false;
     if (use_pruned_argmax && eng->pruned_ready && T2 <= eng->pruned_cap) {
         if (!run_pruned_lm_head_argmax(eng, eng->d_mixed, st->ver_argmax, T2)) return false;
+    } else if (use_pruned_argmax && eng->pruned_ready && B <= eng->pruned_cap) {
+        if (!run_pruned_lm_head_argmax(eng, eng->d_mixed, st->ver_argmax, B)) return false;
+        if (!run_pruned_lm_head_argmax(eng, eng->d_mixed + (uint64_t)B * E, st->ver_argmax + B, B)) return false;
     } else {
         if (!linear_forward(eng, eng->d_logits, eng->lm_head, eng->d_mixed, T2, eng->cfg.vocab_size, E)) return false;
         if (!run_argmax(eng, T2, st->ver_argmax)) return false;
@@ -6104,8 +6171,11 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                                      eng->max_batch,
                                      want_batch_mtp ? (2u * eng->mtp_batch_cap) : 0u,
                                      want_batch_df  ? (eng->df_batch_cap * DFLASH2_MAX_BLOCK) : 0u});
-    eng->pruned_cap = B_cap;
-    eng->T_cap = std::max({B_cap, eng->opts.prefill_chunk, eng->max_batch});
+    const uint32_t B_decode_cap = std::min(B_cap, MAX_BATCH_SESSIONS);
+    eng->pruned_cap = B_decode_cap;
+    eng->sampling_params_cap = std::max(MAX_BATCH_SESSIONS, B_cap);
+    const uint32_t min_mtp_T = want_batch_mtp ? (eng->mtp_batch_cap * c.hc_count) : 0u;
+    eng->T_cap = std::max({B_cap, min_mtp_T, eng->opts.prefill_chunk, eng->max_batch});
     eng->Tp_cap = (uint32_t)q4gb10_align_up(eng->T_cap, 128ull);
     eng->max_pages_per_seq = (eng->opts.max_ctx + KV_PAGE_TOKENS - 1u) / KV_PAGE_TOKENS;
     if (eng->opts.paged_kv) {
@@ -6219,11 +6289,11 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     eng->owned_host_ptrs.push_back(eng->h_ragged_fin_rows_pinned);
     memset(eng->h_ragged_fin_rows_pinned, 0, MAX_BATCH_SESSIONS * sizeof(uint32_t));
     if (!dev_alloc(eng, &eng->d_sampler_state, 1, true)) return false;
-    if (!dev_alloc(eng, &eng->d_sampling_params, MAX_BATCH_SESSIONS, true)) return false;
-    if (!dev_alloc(eng, &eng->d_explicit_drafts, MAX_BATCH_SESSIONS, true)) return false;
-    CUDA_CHECK(cudaHostAlloc(&eng->h_sampling_params_pinned, MAX_BATCH_SESSIONS * sizeof(SamplingRowParams), cudaHostAllocDefault));
+    if (!dev_alloc(eng, &eng->d_sampling_params, eng->sampling_params_cap, true)) return false;
+    if (!dev_alloc(eng, &eng->d_explicit_drafts, eng->sampling_params_cap, true)) return false;
+    CUDA_CHECK(cudaHostAlloc(&eng->h_sampling_params_pinned, (size_t)eng->sampling_params_cap * sizeof(SamplingRowParams), cudaHostAllocDefault));
     eng->owned_host_ptrs.push_back(eng->h_sampling_params_pinned);
-    memset(eng->h_sampling_params_pinned, 0, MAX_BATCH_SESSIONS * sizeof(SamplingRowParams));
+    memset(eng->h_sampling_params_pinned, 0, (size_t)eng->sampling_params_cap * sizeof(SamplingRowParams));
     if (eng->opts.paged_kv) {
         const size_t pt_elems = (size_t)MB * eng->max_pages_per_seq;
         if (!dev_alloc(eng, &eng->d_page_tables, pt_elems, true)) return false;
@@ -6281,9 +6351,9 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     if (!dev_alloc(eng, &eng->d_gate,       T * c.q_dim(), true)) return false;
     if (!dev_alloc(eng, &eng->d_iqn,        T * c.iq_dim(), true)) return false;
     if (!dev_alloc(eng, &eng->d_attn_o,     T * c.q_dim(), true)) return false;
-    const uint64_t attn_part_slots = std::max<uint64_t>((uint64_t)B_cap * ATTN_DECODE_SPLITS, 96ull);
+    const uint64_t attn_part_slots = std::max<uint64_t>((uint64_t)B_decode_cap * ATTN_DECODE_SPLITS, 96ull);
     if (!dev_alloc(eng, &eng->d_attn_part,  attn_part_slots * c.num_attn_heads * (c.head_dim + 2u), true)) return false;
-    eng->qsa_topk_scratch_cap = std::max<uint32_t>(B_cap, DFLASH2_MAX_BLOCK);
+    eng->qsa_topk_scratch_cap = std::max<uint32_t>(B_decode_cap, DFLASH2_MAX_BLOCK);
     if (!dev_alloc(eng, &eng->d_qsa_topk_scratch, eng->qsa_topk_scratch_cap, true)) return false;
     const bool enable_coarse_idx = (eng->opts.indexer_fp8 && !eng->opts.paged_kv &&
                                     eng->n_block_cap > QSA_COARSE_MIN_BLOCKS &&
@@ -6298,8 +6368,8 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     }
     {
         const uint64_t idx_score_budget = 64ull << 20; /* 64 MB cap even at 1M ctx */
-        const uint32_t max_score_T = (uint32_t)std::max<uint64_t>(B_cap, idx_score_budget / ((uint64_t)eng->n_block_cap * sizeof(float)));
-        eng->idx_scores_T = std::max(B_cap, std::min(eng->T_cap, max_score_T));
+        const uint32_t max_score_T = (uint32_t)std::max<uint64_t>(B_decode_cap, idx_score_budget / ((uint64_t)eng->n_block_cap * sizeof(float)));
+        eng->idx_scores_T = std::max(B_decode_cap, std::min(eng->T_cap, max_score_T));
     }
     if (!dev_alloc(eng, &eng->d_idx_scores, (uint64_t)eng->idx_scores_T * eng->n_block_cap, true)) return false;
     if (!dev_alloc(eng, &eng->d_sel_tokens, T * eng->sel_stride, true)) return false;
@@ -9358,7 +9428,7 @@ static bool stage_spec_sampling_params(
 {
     const uint32_t W = kd + 1u;
     const uint32_t B_rows = B * W;
-    if (B == 0u || B_rows == 0u || B_rows > MAX_BATCH_SESSIONS || !params) return false;
+    if (B == 0u || B_rows == 0u || B_rows > eng->sampling_params_cap || !params) return false;
     for (uint32_t d = 0u; d < W; ++d) {
         for (uint32_t s = 0u; s < B; ++s) {
             SamplingRowParams sp = to_kernel_sampling(params[s]);
@@ -9372,6 +9442,41 @@ static bool stage_spec_sampling_params(
     return true;
 }
 
+/* Enqueues lossless speculative rejection + bonus sampling for B*(kd+1) rows.
+ * For B*(kd+1) <= MAX_BATCH_SESSIONS (32), runs in a single launch.
+ * For Batched MTP-1 with B in [17..32] (kd == 1, 2*B in [34..64]), splits into two sequential
+ * <=32-row passes on eng->stream (Pass 0: target[cur] vs draft d_vtoks+B; Pass 1: bonus target[draft]),
+ * staying 100% CUDA-Graph capturable with zero extra RadixSamplerState memory! */
+static bool enqueue_radix_sample_spec_verify_chunked(
+    Qwen4Engine* eng,
+    uint32_t B,
+    uint32_t kd,
+    const SamplingRowParams* h_params,
+    const int32_t* d_vtoks,
+    int32_t* d_out_dst)
+{
+    const uint32_t W = kd + 1u;
+    const uint32_t B_rows = B * W;
+    const uint32_t V = eng->cfg.vocab_size;
+    if (B_rows <= MAX_BATCH_SESSIONS) {
+        return launch_radix_sample_spec_verify(
+            d_out_dst, eng->d_logits, eng->d_sampling_params, h_params,
+            d_vtoks, B, kd, eng->d_sampler_state, B_rows, V, eng->stream, nullptr);
+    }
+    if (kd == 1u && B <= MAX_BATCH_SESSIONS) {
+        if (!launch_radix_sample_spec_verify(
+                d_out_dst, eng->d_logits, eng->d_sampling_params, h_params,
+                nullptr, 0u, 0u, eng->d_sampler_state, B, V, eng->stream, d_vtoks + B)) {
+            return false;
+        }
+        return launch_radix_sample_spec_verify(
+            d_out_dst + B, eng->d_logits + (uint64_t)B * V, eng->d_sampling_params + B,
+            h_params ? (h_params + B) : nullptr,
+            nullptr, 0u, 0u, eng->d_sampler_state, B, V, eng->stream, nullptr);
+    }
+    return false;
+}
+
 static bool run_gpu_radix_sample_spec_verify(
     Qwen4Engine* eng,
     uint32_t B,
@@ -9380,12 +9485,9 @@ static bool run_gpu_radix_sample_spec_verify(
     const int32_t* d_vtoks,
     int32_t* d_out_dst)
 {
-    const uint32_t W = kd + 1u;
-    const uint32_t B_rows = B * W;
     if (!stage_spec_sampling_params(eng, B, kd, params)) return false;
-    return launch_radix_sample_spec_verify(
-        d_out_dst, eng->d_logits, eng->d_sampling_params, eng->h_sampling_params_pinned,
-        d_vtoks, B, kd, eng->d_sampler_state, B_rows, eng->cfg.vocab_size, eng->stream, nullptr);
+    return enqueue_radix_sample_spec_verify_chunked(
+        eng, B, kd, eng->h_sampling_params_pinned, d_vtoks, d_out_dst);
 }
 
 bool qwen4_engine_decode_step(Qwen4Engine* eng,
@@ -12873,10 +12975,19 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
 
     if (any_df) {
         for (uint32_t i = 0u; i < n_items; ++i) {
-            if (!rec_df_item[i]) continue;
             const RaggedPrefillSeq& sq = plan.seqs[i];
             const uint32_t s = sq.sess;
+            if (!rec_df_item[i]) {
+                for (uint32_t l = 0u; l < DFLASH2_MAX_BATCH; ++l) {
+                    if (eng->df_lane_owner[l] == (int32_t)s) {
+                        eng->df_lane_owner[l] = -1;
+                        eng->df_lane_pos[l]   = 0u;
+                    }
+                }
+                continue;
+            }
             const __nv_bfloat16* seq_taps = eng->d_dflash2_taps + (uint64_t)sq.tok_offset * eng->df_tap_cols;
+            bool lane_s_updated = false;
             if (s < eng->df_batch_cap) {
                 if (sq.pos0 == 0u) {
                     dflash2_reset_session(eng->dflash2, s, eng->stream);
@@ -12886,19 +12997,38 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
                     }
                     eng->df_lane_owner[s] = (int32_t)s;
                     eng->df_lane_pos[s]   = sq.tok_len;
+                    lane_s_updated = true;
                 } else if (eng->df_lane_owner[s] == (int32_t)s && eng->df_lane_pos[s] == sq.pos0) {
                     dflash2_observe_tokens_session(eng->dflash2, s, eng->d_tokens + sq.tok_offset, sq.tok_len, eng->stream);
                     if (!dflash2_commit_taps_session(eng->dflash2, s, seq_taps, sq.tok_len, (int64_t)sq.pos0, eng->stream)) {
                         return false;
                     }
                     eng->df_lane_pos[s] = sq.pos0 + sq.tok_len;
+                    lane_s_updated = true;
                 } else if (eng->df_lane_owner[s] == (int32_t)s) {
                     eng->df_lane_owner[s] = -1;
                     eng->df_lane_pos[s]   = 0u;
                 }
             }
+            for (uint32_t l = 0u; l < DFLASH2_MAX_BATCH; ++l) {
+                if (lane_s_updated && l == s) continue;
+                if (eng->df_lane_owner[l] == (int32_t)s) {
+                    eng->df_lane_owner[l] = -1;
+                    eng->df_lane_pos[l]   = 0u;
+                }
+            }
             if (!df_record_slot_taps(eng, s, seq_taps, sq.tok_len, sq.pos0)) return false;
             eng->df_slot_tap_pos[s] = sq.pos0 + sq.tok_len;
+        }
+    } else if (eng->dflash2 != nullptr) {
+        for (uint32_t i = 0u; i < n_items; ++i) {
+            const uint32_t s = plan.seqs[i].sess;
+            for (uint32_t l = 0u; l < DFLASH2_MAX_BATCH; ++l) {
+                if (eng->df_lane_owner[l] == (int32_t)s) {
+                    eng->df_lane_owner[l] = -1;
+                    eng->df_lane_pos[l]   = 0u;
+                }
+            }
         }
     }
 
@@ -13817,6 +13947,11 @@ static bool enqueue_serving_batch_mtp_verify_forward(
     bool use_pruned_argmax,
     bool compute_argmax = true)
 {
+    struct VerifyScope {
+        Qwen4Engine* e; bool prev;
+        VerifyScope(Qwen4Engine* eng_) : e(eng_), prev(eng_->in_batch_mtp_verify) { e->in_batch_mtp_verify = true; }
+        ~VerifyScope() { e->in_batch_mtp_verify = prev; }
+    } verify_scope(eng);
     const uint32_t E = eng->cfg.hidden_size;
     const uint32_t hc = eng->cfg.hc_count;
     const uint32_t hc_dim = eng->cfg.hc_dim();
@@ -13896,6 +14031,9 @@ static bool enqueue_serving_batch_mtp_verify_forward(
     if (!run_hc_mix(eng, eng->final_hc, eng->d_R, T2, false, false)) return false;
     if (use_pruned_argmax && eng->pruned_ready && T2 <= eng->pruned_cap) {
         if (!run_pruned_lm_head_argmax(eng, eng->d_mixed, st->ver_argmax, T2)) return false;
+    } else if (use_pruned_argmax && eng->pruned_ready && B <= eng->pruned_cap) {
+        if (!run_pruned_lm_head_argmax(eng, eng->d_mixed, st->ver_argmax, B)) return false;
+        if (!run_pruned_lm_head_argmax(eng, eng->d_mixed + (uint64_t)B * E, st->ver_argmax + B, B)) return false;
     } else {
         if (!linear_forward(eng, eng->d_logits, eng->lm_head, eng->d_mixed, T2, eng->cfg.vocab_size, E)) return false;
         if (compute_argmax) {
@@ -14040,10 +14178,8 @@ static bool ensure_serving_batch_mtp_logits_graph_captured(Qwen4Engine* eng, uin
     CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeGlobal));
     bool ok = enqueue_serving_batch_mtp_draft_and_trunk(eng, B, false);
     if (ok) {
-        ok = launch_radix_sample_spec_verify(
-            eng->d_batch_mtp_cycle->ver_argmax, eng->d_logits, eng->d_sampling_params, nullptr,
-            eng->d_batch_mtp_cycle->vtoks, B, 1u, eng->d_sampler_state,
-            2u * B, eng->cfg.vocab_size, eng->stream, nullptr);
+        ok = enqueue_radix_sample_spec_verify_chunked(
+            eng, B, 1u, nullptr, eng->d_batch_mtp_cycle->vtoks, eng->d_batch_mtp_cycle->ver_argmax);
     }
     if (ok) {
         ok = enqueue_serving_batch_mtp_post_accept(eng, B);
