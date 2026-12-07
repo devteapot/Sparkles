@@ -40,6 +40,7 @@ import random
 import struct
 import sys
 import time
+from typing import Any
 
 import numpy as np
 import torch
@@ -57,6 +58,7 @@ DEFAULT_PROMPTS_GUARD = ROOT / "bench" / "prompts.json"
 
 H2BIN_MAGIC = b"Q4H2BIN\x00"
 H2BIN_ALIGN = 64
+_ACTIVE_BOARD: Any | None = None
 
 
 def get_mem_available_gib() -> float:
@@ -80,7 +82,13 @@ def log(msg: str) -> None:
     avail_gib = get_mem_available_gib()
     rss_gib = get_process_rss_gib()
     ts = time.strftime("%H:%M:%S")
-    print(f"[{ts}] {msg} (gpu={gpu_gib:.2f} GiB, rss={rss_gib:.2f} GiB, avail={avail_gib:.2f} GiB)", flush=True)
+    line = f"[{ts}] {msg} (gpu={gpu_gib:.2f} GiB, rss={rss_gib:.2f} GiB, avail={avail_gib:.2f} GiB)"
+    print(line, flush=True)
+    if _ACTIVE_BOARD is not None:
+        try:
+            _ACTIVE_BOARD.emit_stream(line + "\n", kind="text")
+        except Exception:
+            pass
 
 
 # ============================================================================
@@ -205,6 +213,17 @@ def load_text_only_bf16_model(model_dir: Path, device: str = "cuda") -> Qwen4Moe
         if shard_i % 8 == 0 or shard_i == len(by_shard):
             gc.collect()
             log(f"  loaded {loaded}/{total_keys} tensors ({shard_i}/{len(by_shard)} shards)")
+            if _ACTIVE_BOARD is not None:
+                try:
+                    _ACTIVE_BOARD.emit_header(
+                        title="Hessian Calibration",
+                        state="RUNNING",
+                        done=shard_i,
+                        total=len(by_shard),
+                        subtitle=f"Loading BF16 shards {shard_i}/{len(by_shard)}",
+                    )
+                except Exception:
+                    pass
 
     meta_left = [n for n, p in list(model.named_parameters()) + list(model.named_buffers()) if p.device.type == "meta"]
     if meta_left:
@@ -1690,6 +1709,21 @@ def run_sensitivity_diagnostic(model: Qwen4MoeForCausalLM, acc: HessianAccumulat
     mean_u = sum(r[2] for r in rows) / max(len(rows), 1)
     mean_h = sum(r[3] for r in rows) / max(len(rows), 1)
     log(f"Mean dense NVFP4 H-SNR across {len(rows)} tensors: {mean_u:.2f} dB -> {mean_h:.2f} dB (+{mean_h-mean_u:.2f} dB)")
+    if _ACTIVE_BOARD is not None and rows:
+        try:
+            bar_items = [
+                {
+                    "key": canon,
+                    "label": canon.replace("model.language_model.layers.", "L").replace(".weight", "")[:12],
+                    "value": round(snr_h, 2),
+                    "color": "green" if (snr_h - snr_u) >= 0.5 else "cyan",
+                    "tag": f"+{snr_h - snr_u:.1f}",
+                }
+                for _ru, _rh, snr_u, snr_h, _hr, canon in rows[:20]
+            ]
+            _ACTIVE_BOARD.emit_bars(bar_items, unit=" dB", clear=True, subtitle=f"Dense NVFP4 H-SNR (mean {mean_h:.2f} dB)")
+        except Exception:
+            pass
 
 
 def main() -> int:
@@ -1705,154 +1739,246 @@ def main() -> int:
     ap.add_argument("--prior-tokens", type=float, default=16.0, help="Empirical-Bayes shrinkage prior strength (in equivalent tokens) for rare MoE experts")
     ap.add_argument("--damp", type=float, default=0.01, help="Diagnostic damping ratio")
     ap.add_argument("--diagnose", action="store_true", help="Run per-layer sensitivity diagnostic before exiting")
+    ap.add_argument("--rex", action="store_true", help="Launch live native Rex calibration board")
+    ap.add_argument("--rex-session", default="sparkles", help="Rex session name for --rex board (default: sparkles)")
+    ap.add_argument(
+        "--board-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for board.jsonl telemetry (defaults to <out_dir>/rex_board_hessian when --rex is set)",
+    )
     args = ap.parse_args()
 
-    t0 = time.monotonic()
-    tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir), trust_remote_code=True)
-    sequences = build_calibration_sequences(
-        tokenizer, num_seqs=args.num_seqs, seq_len=args.seq_len, seed=args.seed, prompts_guard_path=DEFAULT_PROMPTS_GUARD
-    )
+    global _ACTIVE_BOARD
+    board_ctx = None
+    if args.rex or args.board_dir is not None:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from tools.rex_board import RexBoardContext
 
-    model = load_text_only_bf16_model(args.model_dir, device="cuda")
-    collect_full = args.full_out is not None
-    acc = HessianAccumulator(model, collect_full=collect_full, collect_down_full=bool(args.collect_down_full and collect_full))
+        bdir = args.board_dir if args.board_dir is not None else (args.out.parent / "rex_board_hessian")
+        board_ctx = RexBoardContext(
+            name="hessian-cal",
+            preset="calibration",
+            board_dir=bdir,
+            enabled=bool(args.rex),
+            session=args.rex_session,
+            title="Hessian Calibration",
+        )
 
-    bs = max(1, int(args.batch_size))
-    log(f"Running {len(sequences)} BF16 calibration sequences (batch={bs}, seq_len={args.seq_len}, "
-        f"collect_full={collect_full}, down_full={args.collect_down_full})...")
-    t_cal = time.monotonic()
-    with torch.no_grad():
-        done = 0
-        for start in range(0, len(sequences), bs):
-            avail = get_mem_available_gib()
-            if avail < 10.0:
-                raise RuntimeError(f"Stopping before OOM: MemAvailable={avail:.2f} GiB at seq {start}")
-            batch_seqs = sequences[start : start + bs]
-            input_ids = torch.tensor(batch_seqs, dtype=torch.long, device="cuda")
-            _ = model(input_ids=input_ids, use_cache=False, logits_to_keep=1)
-            del input_ids
-            done += len(batch_seqs)
-            elapsed = time.monotonic() - t_cal
-            toks = done * args.seq_len
-            log(f"  [{done:3d}/{len(sequences)}] {toks:,d} tokens processed in {elapsed:.1f}s ({toks/elapsed:.1f} tok/s)")
+    def _run_collection(board: Any | None) -> int:
+        global _ACTIVE_BOARD
+        _ACTIVE_BOARD = board
+        try:
+            t0 = time.monotonic()
+            if board is not None:
+                board.emit_header(
+                    title="Hessian Calibration",
+                    state="RUNNING",
+                    done=0,
+                    total=args.num_seqs,
+                    subtitle="Building calibration corpus",
+                )
+            tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir), trust_remote_code=True)
+            sequences = build_calibration_sequences(
+                tokenizer, num_seqs=args.num_seqs, seq_len=args.seq_len, seed=args.seed, prompts_guard_path=DEFAULT_PROMPTS_GUARD
+            )
 
-    acc.remove_hooks()
-    ple_emb = model.model.layers[1].ple.ple_embedding.ngram_embedding
-    if hasattr(ple_emb, "close"):
-        ple_emb.close()
+            model = load_text_only_bf16_model(args.model_dir, device="cuda")
+            collect_full = args.full_out is not None
+            acc = HessianAccumulator(model, collect_full=collect_full, collect_down_full=bool(args.collect_down_full and collect_full))
 
-    if args.diagnose:
-        run_sensitivity_diagnostic(model, acc, damp=args.damp)
+            bs = max(1, int(args.batch_size))
+            log(f"Running {len(sequences)} BF16 calibration sequences (batch={bs}, seq_len={args.seq_len}, "
+                f"collect_full={collect_full}, down_full={args.collect_down_full})...")
+            t_cal = time.monotonic()
+            with torch.no_grad():
+                done = 0
+                for start in range(0, len(sequences), bs):
+                    avail = get_mem_available_gib()
+                    if avail < 10.0:
+                        raise RuntimeError(f"Stopping before OOM: MemAvailable={avail:.2f} GiB at seq {start}")
+                    batch_seqs = sequences[start : start + bs]
+                    input_ids = torch.tensor(batch_seqs, dtype=torch.long, device="cuda")
+                    _ = model(input_ids=input_ids, use_cache=False, logits_to_keep=1)
+                    del input_ids
+                    done += len(batch_seqs)
+                    elapsed = max(1e-6, time.monotonic() - t_cal)
+                    toks = done * args.seq_len
+                    tok_s = toks / elapsed
+                    log(f"  [{done:3d}/{len(sequences)}] {toks:,d} tokens processed in {elapsed:.1f}s ({tok_s:.1f} tok/s)")
+                    if board is not None:
+                        gpu_gib = torch.cuda.memory_allocated() / (1024 ** 3) if torch.cuda.is_available() else 0.0
+                        rss_gib = get_process_rss_gib()
+                        rem_seqs = max(0, len(sequences) - done)
+                        eta_s = (elapsed / max(1, done)) * rem_seqs
+                        covered_per_layer = (acc.expert_counts > 0).sum(dim=1).tolist()
+                        total_cov = sum(covered_per_layer)
+                        total_exp = acc.num_layers * acc.num_experts
+                        board.emit_header(
+                            title="Hessian Calibration",
+                            state="RUNNING",
+                            done=done,
+                            total=len(sequences),
+                            elapsed_s=time.monotonic() - t0,
+                            eta_s=eta_s,
+                            spark=tok_s,
+                            kpis=[
+                                {"label": "tok/s", "value": f"{tok_s:.0f}", "color": "green"},
+                                {"label": "gpu", "value": f"{gpu_gib:.1f}G", "color": "cyan"},
+                                {"label": "avail", "value": f"{avail:.1f}G", "color": "gold"},
+                                {"label": "exp", "value": f"{100.0 * total_cov / max(1, total_exp):.1f}%", "color": "purple"},
+                            ],
+                            subtitle=f"Batch {done}/{len(sequences)} ({toks:,d} tok, rss={rss_gib:.1f}G)",
+                        )
+                        bar_items = [
+                            {
+                                "key": f"L{l_i:02d}",
+                                "label": f"L{l_i:02d}",
+                                "value": float(cov),
+                                "color": "green" if cov >= acc.num_experts else "cyan",
+                                "tag": f"/{acc.num_experts}",
+                            }
+                            for l_i, cov in enumerate(covered_per_layer)
+                        ]
+                        board.emit_bars(
+                            bar_items,
+                            max_value=float(acc.num_experts),
+                            unit="",
+                            clear=True,
+                            subtitle=f"Active MoE experts per layer ({total_cov}/{total_exp})",
+                        )
 
-    # Free 65 GiB BF16 model before copying full Hessians to CPU & writing .h2bin
-    del model
-    acc.model = None
-    gc.collect()
-    torch.cuda.empty_cache()
+            acc.remove_hooks()
+            ple_emb = model.model.layers[1].ple.ple_embedding.ngram_embedding
+            if hasattr(ple_emb, "close"):
+                ple_emb.close()
 
-    # Copy GPU-resident compact MoE accumulators to CPU once
-    counts_np = acc.expert_counts.cpu().numpy()
-    sum_w2_np = acc.expert_sum_w2.cpu().numpy()
-    sum_w4_np = acc.expert_sum_w4.cpu().numpy()
-    # Kish effective sample size: N_eff = (sum w)^2 / sum(w^2) where w = r_{t,e}^2
-    neff_np = np.where(sum_w4_np > 1e-30, (sum_w2_np * sum_w2_np) / np.maximum(sum_w4_np, 1e-30), 0.0)
-    gu_diag_np = acc.gu_diag.cpu().numpy().astype(np.float64)
-    gu_mean_np = acc.gu_mean.cpu().numpy().astype(np.float64)
-    down_diag_np = acc.down_diag.cpu().numpy().astype(np.float64)
+            if args.diagnose:
+                run_sensitivity_diagnostic(model, acc, damp=args.damp)
 
-    zero_experts = int((counts_np == 0).sum())
-    low_experts = int((counts_np < 16).sum())
-    log(f"MoE expert coverage across {counts_np.size} experts: "
-        f"min={counts_np.min()}, p5={int(np.percentile(counts_np, 5))}, "
-        f"median={int(np.median(counts_np))}, mean={counts_np.mean():.1f}, max={counts_np.max()}, "
-        f"zero={zero_experts}, <16={low_experts} | Kish N_eff p5={np.percentile(neff_np, 5):.1f}, med={np.median(neff_np):.1f}")
+            # Free 65 GiB BF16 model before copying full Hessians to CPU & writing .h2bin
+            del model
+            acc.model = None
+            gc.collect()
+            torch.cuda.empty_cache()
 
-    # Finalize normalized diagonal Hessians (.h2bin)
-    diag_arrays: list[tuple[str, str, np.ndarray]] = []
-    for canon, st in sorted(acc.dense_stats.items()):
-        if st["n"] > 0:
-            arr = (st["diag"] / float(st["n"])).cpu().numpy().astype(np.float32)
-            diag_arrays.append((canon, "diag", arr))
+            # Copy GPU-resident compact MoE accumulators to CPU once
+            counts_np = acc.expert_counts.cpu().numpy()
+            sum_w2_np = acc.expert_sum_w2.cpu().numpy()
+            sum_w4_np = acc.expert_sum_w4.cpu().numpy()
+            # Kish effective sample size: N_eff = (sum w)^2 / sum(w^2) where w = r_{t,e}^2
+            neff_np = np.where(sum_w4_np > 1e-30, (sum_w2_np * sum_w2_np) / np.maximum(sum_w4_np, 1e-30), 0.0)
+            gu_diag_np = acc.gu_diag.cpu().numpy().astype(np.float64)
+            gu_mean_np = acc.gu_mean.cpu().numpy().astype(np.float64)
+            down_diag_np = acc.down_diag.cpu().numpy().astype(np.float64)
 
-    for l in range(acc.num_layers):
-        n_l = max(acc.mlp_in_n[l], 1)
-        h_global = (acc.mlp_in_diag[l] / float(n_l)).cpu().numpy()  # [2048] fp64
-        tot_cnt = float(counts_np[l].sum())
-        tot_w2 = float(sum_w2_np[l].sum())
-        mean_w2_per_tok = tot_w2 / max(tot_cnt, 1.0)
-        prior_w2 = args.prior_tokens * mean_w2_per_tok
+            zero_experts = int((counts_np == 0).sum())
+            low_experts = int((counts_np < 16).sum())
+            log(f"MoE expert coverage across {counts_np.size} experts: "
+                f"min={counts_np.min()}, p5={int(np.percentile(counts_np, 5))}, "
+                f"median={int(np.median(counts_np))}, mean={counts_np.mean():.1f}, max={counts_np.max()}, "
+                f"zero={zero_experts}, <16={low_experts} | Kish N_eff p5={np.percentile(neff_np, 5):.1f}, med={np.median(neff_np):.1f}")
 
-        gu_raw = gu_diag_np[l]  # [256, 2048] fp64
-        w2_e = sum_w2_np[l][:, None]  # [256, 1]
-        gu_shrunk = ((gu_raw + prior_w2 * h_global[None, :]) / np.maximum(w2_e + prior_w2, 1e-30)).astype(np.float32)
+            # Finalize normalized diagonal Hessians (.h2bin)
+            diag_arrays: list[tuple[str, str, np.ndarray]] = []
+            for canon, st in sorted(acc.dense_stats.items()):
+                if st["n"] > 0:
+                    arr = (st["diag"] / float(st["n"])).cpu().numpy().astype(np.float32)
+                    diag_arrays.append((canon, "diag", arr))
 
-        base = f"model.language_model.layers.{l}.mlp.experts."
-        diag_arrays.append((base + "gate_up_proj", "diag", gu_shrunk))
-        diag_arrays.append((base + "mlp_in_global", "meta", h_global.astype(np.float32)))
-        diag_arrays.append((base + "expert_counts", "meta", counts_np[l].astype(np.float32)))
-
-        dn_raw = down_diag_np[l]  # [256, 512] fp64
-        dn_norm = np.ones((acc.num_experts, acc.inter_size), dtype=np.float32)
-        for e in range(acc.num_experts):
-            sw = float(sum_w2_np[l, e])
-            if sw > 1e-12:
-                v = dn_raw[e] / sw
-                cnt = float(counts_np[l, e])
-                if cnt < args.prior_tokens:
-                    alpha = cnt / args.prior_tokens
-                    v = alpha * v + (1.0 - alpha) * float(v.mean())
-                dn_norm[e] = v.astype(np.float32)
-        diag_arrays.append((base + "down_proj", "diag", dn_norm))
-
-    meta = {
-        "model_dir": str(args.model_dir),
-        "num_seqs": len(sequences),
-        "seq_len": args.seq_len,
-        "total_tokens": len(sequences) * args.seq_len,
-        "seed": args.seed,
-        "prior_tokens": args.prior_tokens,
-    }
-    write_h2bin(args.out, meta, diag_arrays)
-
-    # Optionally write full Hessians (.h2bin) for GPTQ
-    if args.full_out is not None:
-        full_arrays: list[tuple[str, str, np.ndarray]] = []
-        for canon, st in sorted(acc.dense_stats.items()):
-            if st["full"] is not None and st["n"] > 0:
-                H = (st["full"] / float(st["n"])).cpu().numpy().astype(np.float32)
-                full_arrays.append((canon, "full", H))
-        if acc.mlp_in_full is not None:
             for l in range(acc.num_layers):
                 n_l = max(acc.mlp_in_n[l], 1)
-                H = (acc.mlp_in_full[l] / float(n_l)).cpu().numpy().astype(np.float32)
-                mu_l = (acc.mlp_in_mean[l] / float(n_l)).cpu().numpy().astype(np.float32)
-                w2_e = sum_w2_np[l][:, None]
-                gu_d_raw = np.where(w2_e > 1e-12, gu_diag_np[l] / np.maximum(w2_e, 1e-12), 0.0).astype(np.float32)
-                gu_m_raw = np.where(w2_e > 1e-12, gu_mean_np[l] / np.maximum(w2_e, 1e-12), 0.0).astype(np.float32)
+                h_global = (acc.mlp_in_diag[l] / float(n_l)).cpu().numpy()  # [2048] fp64
+                tot_cnt = float(counts_np[l].sum())
+                tot_w2 = float(sum_w2_np[l].sum())
+                mean_w2_per_tok = tot_w2 / max(tot_cnt, 1.0)
+                prior_w2 = args.prior_tokens * mean_w2_per_tok
+
+                gu_raw = gu_diag_np[l]  # [256, 2048] fp64
+                w2_e = sum_w2_np[l][:, None]  # [256, 1]
+                gu_shrunk = ((gu_raw + prior_w2 * h_global[None, :]) / np.maximum(w2_e + prior_w2, 1e-30)).astype(np.float32)
+
                 base = f"model.language_model.layers.{l}.mlp.experts."
-                full_arrays.append((base + "gate_up_proj", "full", H))
-                full_arrays.append((base + "mlp_in_mean", "meta", mu_l))
-                full_arrays.append((base + "gu_diag_raw", "meta", gu_d_raw))
-                full_arrays.append((base + "gu_mean_raw", "meta", gu_m_raw))
-                full_arrays.append((base + "expert_counts", "meta", counts_np[l].astype(np.float32)))
-                full_arrays.append((base + "expert_neff", "meta", neff_np[l].astype(np.float32)))
-        if acc.down_full is not None:
-            for l in range(acc.num_layers):
-                H_e = acc.down_full[l].cpu().numpy()  # [256, 512, 512] float32
+                diag_arrays.append((base + "gate_up_proj", "diag", gu_shrunk))
+                diag_arrays.append((base + "mlp_in_global", "meta", h_global.astype(np.float32)))
+                diag_arrays.append((base + "expert_counts", "meta", counts_np[l].astype(np.float32)))
+
+                dn_raw = down_diag_np[l]  # [256, 512] fp64
+                dn_norm = np.ones((acc.num_experts, acc.inter_size), dtype=np.float32)
                 for e in range(acc.num_experts):
                     sw = float(sum_w2_np[l, e])
                     if sw > 1e-12:
-                        H_e[e] /= sw
-                    else:
-                        H_e[e] = np.eye(acc.inter_size, dtype=np.float32)
-                base = f"model.language_model.layers.{l}.mlp.experts."
-                full_arrays.append((base + "down_proj", "full", H_e))
-            acc.down_full = None
-            torch.cuda.empty_cache()
-        write_h2bin(args.full_out, meta, full_arrays)
+                        v = dn_raw[e] / sw
+                        cnt = float(counts_np[l, e])
+                        if cnt < args.prior_tokens:
+                            alpha = cnt / args.prior_tokens
+                            v = alpha * v + (1.0 - alpha) * float(v.mean())
+                        dn_norm[e] = v.astype(np.float32)
+                diag_arrays.append((base + "down_proj", "diag", dn_norm))
 
-    log(f"All Hessian collection complete in {time.monotonic() - t0:.1f}s.")
-    return 0
+            meta = {
+                "model_dir": str(args.model_dir),
+                "num_seqs": len(sequences),
+                "seq_len": args.seq_len,
+                "total_tokens": len(sequences) * args.seq_len,
+                "seed": args.seed,
+                "prior_tokens": args.prior_tokens,
+            }
+            write_h2bin(args.out, meta, diag_arrays)
+
+            # Optionally write full Hessians (.h2bin) for GPTQ
+            if args.full_out is not None:
+                full_arrays: list[tuple[str, str, np.ndarray]] = []
+                for canon, st in sorted(acc.dense_stats.items()):
+                    if st["full"] is not None and st["n"] > 0:
+                        H = (st["full"] / float(st["n"])).cpu().numpy().astype(np.float32)
+                        full_arrays.append((canon, "full", H))
+                if acc.mlp_in_full is not None:
+                    for l in range(acc.num_layers):
+                        n_l = max(acc.mlp_in_n[l], 1)
+                        H = (acc.mlp_in_full[l] / float(n_l)).cpu().numpy().astype(np.float32)
+                        mu_l = (acc.mlp_in_mean[l] / float(n_l)).cpu().numpy().astype(np.float32)
+                        w2_e = sum_w2_np[l][:, None]
+                        gu_d_raw = np.where(w2_e > 1e-12, gu_diag_np[l] / np.maximum(w2_e, 1e-12), 0.0).astype(np.float32)
+                        gu_m_raw = np.where(w2_e > 1e-12, gu_mean_np[l] / np.maximum(w2_e, 1e-12), 0.0).astype(np.float32)
+                        base = f"model.language_model.layers.{l}.mlp.experts."
+                        full_arrays.append((base + "gate_up_proj", "full", H))
+                        full_arrays.append((base + "mlp_in_mean", "meta", mu_l))
+                        full_arrays.append((base + "gu_diag_raw", "meta", gu_d_raw))
+                        full_arrays.append((base + "gu_mean_raw", "meta", gu_m_raw))
+                        full_arrays.append((base + "expert_counts", "meta", counts_np[l].astype(np.float32)))
+                        full_arrays.append((base + "expert_neff", "meta", neff_np[l].astype(np.float32)))
+                if acc.down_full is not None:
+                    for l in range(acc.num_layers):
+                        H_e = acc.down_full[l].cpu().numpy()  # [256, 512, 512] float32
+                        for e in range(acc.num_experts):
+                            sw = float(sum_w2_np[l, e])
+                            if sw > 1e-12:
+                                H_e[e] /= sw
+                            else:
+                                H_e[e] = np.eye(acc.inter_size, dtype=np.float32)
+                        base = f"model.language_model.layers.{l}.mlp.experts."
+                        full_arrays.append((base + "down_proj", "full", H_e))
+                    acc.down_full = None
+                    torch.cuda.empty_cache()
+                write_h2bin(args.full_out, meta, full_arrays)
+
+            total_elapsed = time.monotonic() - t0
+            log(f"All Hessian collection complete in {total_elapsed:.1f}s.")
+            if board is not None:
+                board.finish(
+                    ok=True,
+                    summary=f"Collected {len(sequences) * args.seq_len:,d} tok in {total_elapsed:.1f}s (zero_exp={zero_experts})",
+                )
+            return 0
+        finally:
+            _ACTIVE_BOARD = None
+
+    if board_ctx is not None:
+        with board_ctx as board:
+            return _run_collection(board)
+    return _run_collection(None)
 
 
 if __name__ == "__main__":
