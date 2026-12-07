@@ -11455,5 +11455,1903 @@ void launch_spec_accept_greedy_k(const int32_t* d_draft_toks,
         B, K_ver);
 }
 
+/* ============================================================================
+ * 21. Zero-D2H GPU Stochastic + Presence-Penalty Sampler, Mixed Batch
+ *     Speculative Rejection, and Runtime .svec Activation Steering Kernels
+ *     (STACK:0 LOCAL:0 across 100% of kernels; CUDA-Graph safe)
+ * ============================================================================ */
+
+static constexpr uint32_t S21_THREADS       = 256u;
+static constexpr uint32_t S21_WARPS         = 8u;
+static constexpr uint32_t S21_MAX_CAND      = 1024u;
+static constexpr uint32_t S21_SPEC_MAX_ROWS = 512u; /* up to B=32 x K_ver=16 */
+static constexpr int32_t  S21_INT_MAX       = 0x7FFFFFFF;
+static constexpr double   S21_MASS_ONE      = 1099511627776.0; /* 2^40 */
+
+/* Module-scope static device scratch for mixed speculative row results (2.5 KiB, zero leak) */
+static __device__ int32_t g_s21_spec_row_tok[S21_SPEC_MAX_ROWS];
+static __device__ uint8_t g_s21_spec_row_acc[S21_SPEC_MAX_ROWS];
+
+/* --- 21.0 Shared Device Primitives (100% register / SMEM, zero local memory) --- */
+
+static __device__ __forceinline__ float s21_neg_inf() {
+    return __uint_as_float(0xFF800000u);
+}
+
+static __device__ __forceinline__ uint32_t s21_float_order_key(float x) {
+    if (isnan(x)) x = s21_neg_inf();
+    const uint32_t u = __float_as_uint(x);
+    const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+static __device__ __forceinline__ float s21_order_key_to_float(uint32_t key) {
+    const uint32_t mask = (key & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return __uint_as_float(key ^ mask);
+}
+
+static __device__ __forceinline__ uint32_t s21_radix_pass_mask(int shift) {
+    return (shift == 24) ? 0u : ~((1u << (shift + 8)) - 1u);
+}
+
+static __device__ __forceinline__ unsigned long long s21_fixed_mass_u64(float p) {
+    if (p <= 0.0f || isnan(p)) return 0ULL;
+    const double scaled = (double)p * S21_MASS_ONE;
+    return (scaled >= (double)(1ULL << 62)) ? (1ULL << 62) : (unsigned long long)scaled;
+}
+
+/* Textbook Philox-4x32-10 PRNG (Salmon et al., SC '11) */
+static __device__ __forceinline__ uint4 s21_philox4x32_10(uint64_t seed, uint64_t counter) {
+    constexpr uint32_t M0 = 0xD2511F53u;
+    constexpr uint32_t M1 = 0xCD9E8D57u;
+    constexpr uint32_t W0 = 0x9E3779B9u;
+    constexpr uint32_t W1 = 0xBB67AE85u;
+
+    uint32_t c0 = (uint32_t)(counter & 0xFFFFFFFFull);
+    uint32_t c1 = (uint32_t)(counter >> 32);
+    uint32_t c2 = 0u;
+    uint32_t c3 = 0u;
+    uint32_t k0 = (uint32_t)(seed & 0xFFFFFFFFull);
+    uint32_t k1 = (uint32_t)(seed >> 32);
+
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint32_t hi0 = __umulhi(M0, c0);
+        const uint32_t lo0 = M0 * c0;
+        const uint32_t hi1 = __umulhi(M1, c2);
+        const uint32_t lo1 = M1 * c2;
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += W0;
+        k1 += W1;
+    }
+    return make_uint4(c0, c1, c2, c3);
+}
+
+static __device__ __forceinline__ double s21_philox_u01_f64(uint64_t seed, uint64_t counter) {
+    const uint4 r = s21_philox4x32_10(seed, counter);
+    const uint64_t bits = ((uint64_t)r.x) | (((uint64_t)r.y) << 32);
+    return (double)(bits >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static __device__ __forceinline__ bool s21_is_greedy(const Ink2GpuSamplingParam& p) {
+    return !(p.temperature > 0.0f) || !isfinite(p.temperature) || (p.top_k == 1u);
+}
+
+static __device__ __forceinline__ bool s21_is_topk(const Ink2GpuSamplingParam& p, uint32_t V) {
+    return !s21_is_greedy(p) && (p.top_k > 1u) && (p.top_k < V);
+}
+
+static __device__ __forceinline__ bool s21_is_minp(const Ink2GpuSamplingParam& p) {
+    return !s21_is_greedy(p) && isfinite(p.min_p) && (p.min_p > 0.0f) && (p.min_p < 1.0f);
+}
+
+static __device__ __forceinline__ bool s21_is_topp(const Ink2GpuSamplingParam& p) {
+    return !s21_is_greedy(p) && isfinite(p.top_p) && (p.top_p > 0.0f) && (p.top_p < 1.0f);
+}
+
+static __device__ __forceinline__ float s21_centered_scaled(float x, float xmax, float temp) {
+    const float diff = x - xmax;
+    if (diff == 0.0f) return 0.0f;
+    return diff / temp;
+}
+
+static __device__ __forceinline__ bool s21_better_pair(float v, int32_t idx, float bv, int32_t bi) {
+    return (v > bv) || (v == bv && idx < bi);
+}
+
+static __device__ __forceinline__ void s21_update_best(float v, int32_t idx, float& bv, int32_t& bi) {
+    if (s21_better_pair(v, idx, bv, bi)) {
+        bv = v;
+        bi = idx;
+    }
+}
+
+static __device__ __forceinline__ void s21_warp_argmax(float& v, int32_t& idx) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov   = __shfl_xor_sync(0xFFFFFFFFu, v, o);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, o);
+        s21_update_best(ov, oi, v, idx);
+    }
+}
+
+static __device__ __forceinline__ double s21_warp_sum_f64(double v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ uint32_t s21_warp_sum_u32(uint32_t v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    }
+    return v;
+}
+
+struct S21SamplerSmem {
+    union {
+        struct {
+            float   cand_x[S21_MAX_CAND];
+            int32_t cand_id[S21_MAX_CAND];
+        } c;
+        struct {
+            uint32_t           hist32[256];
+            unsigned long long hist64[256];
+            double             thr_sum[S21_THREADS];
+        } r;
+    } u;
+    float    red_f[S21_WARPS];
+    int32_t  red_i[S21_WARPS];
+    double   red_d[S21_WARPS];
+    uint32_t red_u[S21_WARPS];
+    int32_t  wave_toks[16];
+    uint32_t cand_cnt;
+    uint32_t overflow;
+    float    cur_xmax;
+    float    z_lo;
+    float    final_xmax;
+    int32_t  final_argmax;
+    uint32_t has_finite;
+    double   z_all;
+    uint32_t kth_key;
+    uint32_t kth_max_vid;
+    uint32_t minp_z_key;
+    uint32_t topp_z_key;
+    uint32_t topp_max_vid;
+    uint32_t topp_nocut;
+    uint32_t fast_done;
+    uint32_t win_tid;
+    double   win_rem;
+    int32_t  out_tok;
+    uint8_t  out_acc;
+};
+
+static __device__ __forceinline__ void s21_block_argmax(
+    float bv, int32_t bi, S21SamplerSmem& sm, float& out_v, int32_t& out_i)
+{
+    s21_warp_argmax(bv, bi);
+    if ((threadIdx.x & 31u) == 0u) {
+        sm.red_f[threadIdx.x >> 5] = bv;
+        sm.red_i[threadIdx.x >> 5] = bi;
+    }
+    __syncthreads();
+    float cbv   = sm.red_f[0];
+    int32_t cbi = sm.red_i[0];
+    #pragma unroll
+    for (uint32_t w = 1u; w < S21_WARPS; ++w) {
+        s21_update_best(sm.red_f[w], sm.red_i[w], cbv, cbi);
+    }
+    out_v = cbv;
+    out_i = cbi;
+}
+
+static __device__ __forceinline__ double s21_block_sum_f64(double v, S21SamplerSmem& sm) {
+    v = s21_warp_sum_f64(v);
+    if ((threadIdx.x & 31u) == 0u) sm.red_d[threadIdx.x >> 5] = v;
+    __syncthreads();
+    double s = 0.0;
+    #pragma unroll
+    for (uint32_t w = 0u; w < S21_WARPS; ++w) s += sm.red_d[w];
+    return s;
+}
+
+static __device__ __forceinline__ uint32_t s21_block_sum_u32(uint32_t v, S21SamplerSmem& sm) {
+    v = s21_warp_sum_u32(v);
+    if ((threadIdx.x & 31u) == 0u) sm.red_u[threadIdx.x >> 5] = v;
+    __syncthreads();
+    uint32_t s = 0u;
+    #pragma unroll
+    for (uint32_t w = 0u; w < S21_WARPS; ++w) s += sm.red_u[w];
+    return s;
+}
+
+static __device__ __forceinline__ uint32_t s21_block_excl_scan_u32(uint32_t v, S21SamplerSmem& sm, uint32_t& total_out) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    uint32_t x = v;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t n = __shfl_up_sync(0xFFFFFFFFu, x, off);
+        if (lane >= (uint32_t)off) x += n;
+    }
+    if (lane == 31u) sm.red_u[warp] = x;
+    __syncthreads();
+    uint32_t warp_off = 0u;
+    uint32_t tot      = 0u;
+    #pragma unroll
+    for (uint32_t w = 0u; w < S21_WARPS; ++w) {
+        if (w < warp) warp_off += sm.red_u[w];
+        tot += sm.red_u[w];
+    }
+    total_out = tot;
+    return warp_off + (x - v);
+}
+
+/* Presence helper with O(1) 64-bit bloom filter over wave-accepted tokens */
+struct S21PresenceView {
+    const uint32_t* pbits;
+    uint32_t        words;
+    float           pen;
+    const int32_t*  s_wave;
+    uint32_t        n_wave;
+    uint64_t        wave_bloom;
+
+    __device__ __forceinline__ uint32_t word_for(uint32_t word_idx) const {
+        uint32_t w = (pbits != nullptr && word_idx < words) ? pbits[word_idx] : 0u;
+        if (n_wave > 0u && ((wave_bloom >> (word_idx & 63u)) & 1ull) != 0ull) {
+            for (uint32_t i = 0u; i < n_wave; ++i) {
+                const int32_t t = s_wave[i];
+                if (t >= 0 && ((uint32_t)t >> 5) == word_idx) {
+                    w |= (1u << ((uint32_t)t & 31u));
+                }
+            }
+        }
+        return w;
+    }
+
+    template <bool APPLY_SOFTCAP>
+    __device__ __forceinline__ float eval_with_word(float raw, uint32_t v, uint32_t word) const {
+        float x = APPLY_SOFTCAP ? dev_softcap(raw, INK2_LOGIT_SOFTCAP) : raw;
+        if (pen != 0.0f && isfinite(x)) {
+            if (((word >> (v & 31u)) & 1u) != 0u) x -= pen;
+        }
+        return x;
+    }
+
+    template <bool APPLY_SOFTCAP>
+    __device__ __forceinline__ float eval_scalar(float raw, uint32_t v) const {
+        float x = APPLY_SOFTCAP ? dev_softcap(raw, INK2_LOGIT_SOFTCAP) : raw;
+        if (pen != 0.0f && isfinite(x)) {
+            const uint32_t word = word_for(v >> 5);
+            if (((word >> (v & 31u)) & 1u) != 0u) x -= pen;
+        }
+        return x;
+    }
+};
+
+/* Alignment-safe quad load at 4-aligned element offset `idx` (row can be 16B, 8B, or 4B aligned) */
+static __device__ __forceinline__ float4 s21_load_quad_full(const float* __restrict__ row, uint32_t idx, uint32_t align_mode) {
+    if (align_mode == 2u) {
+        return *(const float4*)(row + idx);
+    } else if (align_mode == 1u) {
+        const float2 a = *(const float2*)(row + idx);
+        const float2 b = *(const float2*)(row + idx + 2u);
+        return make_float4(a.x, a.y, b.x, b.y);
+    } else {
+        return make_float4(row[idx + 0u], row[idx + 1u], row[idx + 2u], row[idx + 3u]);
+    }
+}
+
+static __device__ __forceinline__ float4 s21_load_quad_partial(const float* __restrict__ row, uint32_t idx, uint32_t V) {
+    const float ninf = s21_neg_inf();
+    return make_float4((idx + 0u < V) ? row[idx + 0u] : ninf,
+                       (idx + 1u < V) ? row[idx + 1u] : ninf,
+                       (idx + 2u < V) ? row[idx + 2u] : ninf,
+                       (idx + 3u < V) ? row[idx + 3u] : ninf);
+}
+
+template <bool APPLY_SOFTCAP>
+static __device__ __forceinline__ float4 s21_apply_quad(
+    float4 raw, uint32_t base, uint32_t V, const S21PresenceView& pv, bool full_quad)
+{
+    const float ninf = s21_neg_inf();
+    const uint32_t word = (pv.pen != 0.0f) ? pv.word_for(base >> 5) : 0u;
+    float4 out;
+    out.x = (full_quad || base + 0u < V) ? pv.eval_with_word<APPLY_SOFTCAP>(raw.x, base + 0u, word) : ninf;
+    out.y = (full_quad || base + 1u < V) ? pv.eval_with_word<APPLY_SOFTCAP>(raw.y, base + 1u, word) : ninf;
+    out.z = (full_quad || base + 2u < V) ? pv.eval_with_word<APPLY_SOFTCAP>(raw.z, base + 2u, word) : ninf;
+    out.w = (full_quad || base + 3u < V) ? pv.eval_with_word<APPLY_SOFTCAP>(raw.w, base + 3u, word) : ninf;
+    return out;
+}
+
+/* In-place SMEM compaction of u.c.cand_x/id[0..cand_cnt) keeping z >= z_cut (zero local memory!) */
+static __device__ __forceinline__ void s21_compact_cands(S21SamplerSmem& sm, float xmax, float temp, float z_cut) {
+    const uint32_t n   = sm.cand_cnt;
+    const uint32_t tid = threadIdx.x;
+
+    float   kx0 = 0.0f, kx1 = 0.0f, kx2 = 0.0f, kx3 = 0.0f;
+    int32_t ki0 = 0,    ki1 = 0,    ki2 = 0,    ki3 = 0;
+    uint32_t cnt = 0u;
+
+    auto check_slot = [&](uint32_t idx) {
+        if (idx < n) {
+            const float x = sm.u.c.cand_x[idx];
+            if (s21_centered_scaled(x, xmax, temp) >= z_cut) {
+                const int32_t id = sm.u.c.cand_id[idx];
+                if (cnt == 0u)      { kx0 = x; ki0 = id; }
+                else if (cnt == 1u) { kx1 = x; ki1 = id; }
+                else if (cnt == 2u) { kx2 = x; ki2 = id; }
+                else                { kx3 = x; ki3 = id; }
+                ++cnt;
+            }
+        }
+    };
+    check_slot(tid + 0u);
+    check_slot(tid + 256u);
+    check_slot(tid + 512u);
+    check_slot(tid + 768u);
+
+    uint32_t new_n = 0u;
+    const uint32_t off = s21_block_excl_scan_u32(cnt, sm, new_n);
+    __syncthreads();
+
+    if (cnt > 0u) { sm.u.c.cand_x[off + 0u] = kx0; sm.u.c.cand_id[off + 0u] = ki0; }
+    if (cnt > 1u) { sm.u.c.cand_x[off + 1u] = kx1; sm.u.c.cand_id[off + 1u] = ki1; }
+    if (cnt > 2u) { sm.u.c.cand_x[off + 2u] = kx2; sm.u.c.cand_id[off + 2u] = ki2; }
+    if (cnt > 3u) { sm.u.c.cand_x[off + 3u] = kx3; sm.u.c.cand_id[off + 3u] = ki3; }
+    if (tid == 0u) sm.cand_cnt = new_n;
+    __syncthreads();
+}
+
+/* Parallel bitonic sort of u.c.cand_x/id[0..n-1] descending by value, ascending by token id */
+static __device__ __forceinline__ void s21_bitonic_sort_cands(S21SamplerSmem& sm, uint32_t n) {
+    if (n <= 1u) return;
+    uint32_t np2 = 1u;
+    while (np2 < n) np2 <<= 1;
+
+    const float ninf = s21_neg_inf();
+    for (uint32_t i = n + threadIdx.x; i < np2; i += S21_THREADS) {
+        sm.u.c.cand_x[i]  = ninf;
+        sm.u.c.cand_id[i] = S21_INT_MAX;
+    }
+    __syncthreads();
+
+    const uint32_t half = np2 >> 1;
+    for (uint32_t k = 2u; k <= np2; k <<= 1) {
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            for (uint32_t pair = threadIdx.x; pair < half; pair += S21_THREADS) {
+                const uint32_t block = pair / j;
+                const uint32_t rem   = pair - block * j;
+                const uint32_t i     = (block * 2u) * j + rem;
+                const uint32_t ixj   = i + j;
+                const float   xa = sm.u.c.cand_x[i];
+                const int32_t ia = sm.u.c.cand_id[i];
+                const float   xb = sm.u.c.cand_x[ixj];
+                const int32_t ib = sm.u.c.cand_id[ixj];
+                const bool want_desc = ((i & k) == 0u);
+                const bool b_better  = s21_better_pair(xb, ib, xa, ia);
+                if (want_desc ? b_better : !b_better) {
+                    sm.u.c.cand_x[i]   = xb;
+                    sm.u.c.cand_id[i]  = ib;
+                    sm.u.c.cand_x[ixj] = xa;
+                    sm.u.c.cand_id[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+/* Helper: find exact nth smallest token index v among all finite tokens matching predicate */
+template <bool APPLY_SOFTCAP, typename PredFn>
+static __device__ __forceinline__ uint32_t s21_radix_nth_vid(
+    const float* __restrict__ row, uint32_t V, uint32_t align_mode,
+    const S21PresenceView& pv, S21SamplerSmem& sm, uint32_t nth, PredFn pred)
+{
+    uint32_t prefix = 0u;
+    uint32_t rem    = nth;
+    for (int shift = 16; shift >= 0; shift -= 8) {
+        sm.u.r.hist32[threadIdx.x] = 0u;
+        __syncthreads();
+        const uint32_t mask = (shift == 16) ? 0u : ~((1u << (shift + 8)) - 1u);
+        uint32_t run_bin = 256u;
+        uint32_t run_cnt = 0u;
+        for (uint32_t base = threadIdx.x << 2; base < V; base += S21_THREADS << 2) {
+            const bool full = (base + 4u <= V);
+            const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
+                                    : s21_load_quad_partial(row, base, V);
+            const float4 q   = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, full);
+            auto proc = [&](float x, uint32_t v) {
+                if (v < V && isfinite(x) && pred(x, v) && (v & mask) == prefix) {
+                    const uint32_t bin = (v >> shift) & 255u;
+                    if (bin != run_bin) {
+                        if (run_cnt != 0u) atomicAdd(&sm.u.r.hist32[run_bin], run_cnt);
+                        run_bin = bin;
+                        run_cnt = 0u;
+                    }
+                    ++run_cnt;
+                }
+            };
+            proc(q.x, base + 0u);
+            proc(q.y, base + 1u);
+            proc(q.z, base + 2u);
+            proc(q.w, base + 3u);
+        }
+        if (run_cnt != 0u) atomicAdd(&sm.u.r.hist32[run_bin], run_cnt);
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            uint32_t r_cur = rem;
+            uint32_t chosen = 255u;
+            for (uint32_t d = 0u; d < 256u; ++d) {
+                const uint32_t c = sm.u.r.hist32[d];
+                if (c >= r_cur) {
+                    chosen = d;
+                    break;
+                }
+                r_cur -= c;
+            }
+            sm.red_u[0] = prefix | (chosen << shift);
+            sm.red_u[1] = r_cur;
+        }
+        __syncthreads();
+        prefix = sm.red_u[0];
+        rem    = sm.red_u[1];
+    }
+    return prefix;
+}
+
+/* Unified single-row sampler & speculative accept/reject evaluator (1 CTA = 256 threads).
+ * Fast path: 1 single DRAM pass via register-tiled online gather + auto-tightening + SMEM bitonic sort.
+ * Exact fallback: in-CTA SMEM 8-bit radix Top-K + Top-P + exact tie-break + Philox-4x32-10 inverse-CDF. */
+template <bool APPLY_SOFTCAP, bool SPEC_MODE>
+static __device__ __forceinline__ void s21_eval_row(
+    const float* __restrict__ row,
+    uint32_t V,
+    const Ink2GpuSamplingParam& p,
+    const S21PresenceView& pv,
+    int32_t draft_cand,   /* SPEC_MODE only: draft[k+1] or -1 for bonus row */
+    uint64_t ctr_accept,  /* sample counter (non-spec / bonus) or accept counter (spec) */
+    uint64_t ctr_corr,    /* residual correction counter (spec reject) */
+    S21SamplerSmem& sm)
+{
+    const uint32_t tid = threadIdx.x;
+    const uintptr_t addr = (uintptr_t)row;
+    const uint32_t align_mode = ((addr & 15u) == 0u) ? 2u : (((addr & 7u) == 0u) ? 1u : 0u);
+
+    const bool greedy  = s21_is_greedy(p);
+    const bool is_topk = s21_is_topk(p, V);
+    const bool is_minp = s21_is_minp(p);
+    const bool is_topp = s21_is_topp(p);
+
+    /* ---------- Fast Path A: Greedy (single streaming pass, zero tile barriers!) ---------- */
+    if (greedy) {
+        float bv = s21_neg_inf();
+        int32_t bi = S21_INT_MAX;
+        for (uint32_t base = tid << 2; base < V; base += S21_THREADS << 2) {
+            const bool full = (base + 4u <= V);
+            const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
+                                    : s21_load_quad_partial(row, base, V);
+            const float4 q   = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, full);
+            if (isfinite(q.x)) s21_update_best(q.x, (int32_t)(base + 0u), bv, bi);
+            if (isfinite(q.y)) s21_update_best(q.y, (int32_t)(base + 1u), bv, bi);
+            if (isfinite(q.z)) s21_update_best(q.z, (int32_t)(base + 2u), bv, bi);
+            if (isfinite(q.w)) s21_update_best(q.w, (int32_t)(base + 3u), bv, bi);
+        }
+        float final_v = s21_neg_inf();
+        int32_t final_i = S21_INT_MAX;
+        s21_block_argmax(bv, bi, sm, final_v, final_i);
+        if (tid == 0u) {
+            const int32_t tok = (final_i == S21_INT_MAX) ? 0 : final_i;
+            sm.out_tok = tok;
+            if (SPEC_MODE) {
+                sm.out_acc = (draft_cand < 0 || tok == draft_cand) ? 1u : 0u;
+            }
+        }
+        __syncthreads();
+        return;
+    }
+
+    /* ---------- Stochastic Path: Pass 1 (1-Pass Register-Tiled Online Gather + Exact Softmax) ---------- */
+    const float temp              = p.temperature;
+    const float z_minp            = is_minp ? fminf(logf(p.min_p), 0.0f) : -1e30f;
+    const float z_lo_orig         = is_minp ? z_minp : -12.0f;
+    const bool  can_tight         = !is_minp;
+    const bool  allow_fast_gather = is_minp || !is_topk || (p.top_k <= S21_MAX_CAND) || is_topp;
+    const bool  need_online_zall  = !is_minp;
+
+    if (tid == 0u) {
+        sm.cand_cnt  = 0u;
+        sm.overflow  = allow_fast_gather ? 0u : 1u;
+        sm.cur_xmax  = s21_neg_inf();
+        sm.z_lo      = z_lo_orig;
+        sm.fast_done = 0u;
+    }
+    __syncthreads();
+
+    float   best_v = s21_neg_inf();
+    int32_t best_i = S21_INT_MAX;
+    double  my_Z   = 0.0;
+    float   m_prev = s21_neg_inf();
+
+    for (uint32_t tile = 0u; tile < V; tile += 4096u) {
+        const uint32_t i0 = tile + (tid << 2) + 0u;
+        const uint32_t i1 = tile + (tid << 2) + 1024u;
+        const uint32_t i2 = tile + (tid << 2) + 2048u;
+        const uint32_t i3 = tile + (tid << 2) + 3072u;
+
+        const bool full_tile = (tile + 4096u <= V);
+        const float4 r0 = full_tile ? s21_load_quad_full(row, i0, align_mode) : s21_load_quad_partial(row, i0, V);
+        const float4 r1 = full_tile ? s21_load_quad_full(row, i1, align_mode) : s21_load_quad_partial(row, i1, V);
+        const float4 r2 = full_tile ? s21_load_quad_full(row, i2, align_mode) : s21_load_quad_partial(row, i2, V);
+        const float4 r3 = full_tile ? s21_load_quad_full(row, i3, align_mode) : s21_load_quad_partial(row, i3, V);
+
+        const float4 q0 = s21_apply_quad<APPLY_SOFTCAP>(r0, i0, V, pv, full_tile);
+        const float4 q1 = s21_apply_quad<APPLY_SOFTCAP>(r1, i1, V, pv, full_tile);
+        const float4 q2 = s21_apply_quad<APPLY_SOFTCAP>(r2, i2, V, pv, full_tile);
+        const float4 q3 = s21_apply_quad<APPLY_SOFTCAP>(r3, i3, V, pv, full_tile);
+
+        float   tmax = s21_neg_inf();
+        int32_t tidx = S21_INT_MAX;
+        auto upd_q = [&](const float4& q, uint32_t b) {
+            if (isfinite(q.x)) s21_update_best(q.x, (int32_t)(b + 0u), tmax, tidx);
+            if (isfinite(q.y)) s21_update_best(q.y, (int32_t)(b + 1u), tmax, tidx);
+            if (isfinite(q.z)) s21_update_best(q.z, (int32_t)(b + 2u), tmax, tidx);
+            if (isfinite(q.w)) s21_update_best(q.w, (int32_t)(b + 3u), tmax, tidx);
+        };
+        upd_q(q0, i0);
+        upd_q(q1, i1);
+        upd_q(q2, i2);
+        upd_q(q3, i3);
+
+        if (tidx != S21_INT_MAX) s21_update_best(tmax, tidx, best_v, best_i);
+
+        /* Fast hardware BAR.RED.OR: skip block argmax reduction & online rescaling when no thread beats m_prev! */
+        const bool beats_m = (tidx != S21_INT_MAX) && (m_prev == s21_neg_inf() || tmax > m_prev);
+        float m_new = m_prev;
+        if (__syncthreads_or(beats_m ? 1 : 0) != 0) {
+            float   tile_bv = s21_neg_inf();
+            int32_t tile_bi = S21_INT_MAX;
+            s21_block_argmax(tmax, tidx, sm, tile_bv, tile_bi);
+            if (tile_bi != S21_INT_MAX) {
+                const float m_old = m_prev;
+                m_new = (m_old == s21_neg_inf()) ? tile_bv : fmaxf(m_old, tile_bv);
+                if (need_online_zall && m_old != s21_neg_inf() && m_new > m_old && my_Z > 0.0) {
+                    const double dz = ((double)m_old - (double)m_new) / (double)temp;
+                    my_Z = (dz > -700.0) ? (my_Z * exp(dz)) : 0.0;
+                }
+                if (tid == 0u) {
+                    sm.cur_xmax = m_new;
+                    /* Exact mid-pass recovery: if m_old is strictly below z_lo_orig relative to m_new,
+                     * then ZERO tokens in tiles 0..t-1 can ever pass z_lo_orig! Safely restore z_lo_orig! */
+                    if (allow_fast_gather && (sm.overflow != 0u || sm.z_lo > z_lo_orig) &&
+                        m_old != s21_neg_inf() &&
+                        s21_centered_scaled(m_old, m_new, temp) < z_lo_orig - 1e-3f) {
+                        sm.overflow = 0u;
+                        sm.cand_cnt = 0u;
+                        sm.z_lo     = z_lo_orig;
+                    }
+                }
+                m_prev = m_new;
+                __syncthreads();
+            }
+        }
+
+        if (m_new != s21_neg_inf()) {
+            if (need_online_zall) {
+                float tile_zsum = 0.0f;
+                const float z_thresh_exp = m_new - 32.0f * temp;
+                auto acc_z = [&](const float4& q) {
+                    if (isfinite(q.x) && q.x >= z_thresh_exp) { const float z = s21_centered_scaled(q.x, m_new, temp); if (z >= -32.0f) tile_zsum += expf(z); }
+                    if (isfinite(q.y) && q.y >= z_thresh_exp) { const float z = s21_centered_scaled(q.y, m_new, temp); if (z >= -32.0f) tile_zsum += expf(z); }
+                    if (isfinite(q.z) && q.z >= z_thresh_exp) { const float z = s21_centered_scaled(q.z, m_new, temp); if (z >= -32.0f) tile_zsum += expf(z); }
+                    if (isfinite(q.w) && q.w >= z_thresh_exp) { const float z = s21_centered_scaled(q.w, m_new, temp); if (z >= -32.0f) tile_zsum += expf(z); }
+                };
+                acc_z(q0);
+                acc_z(q1);
+                acc_z(q2);
+                acc_z(q3);
+                my_Z += (double)tile_zsum;
+            }
+
+            if (sm.overflow == 0u) {
+                float z_cut = sm.z_lo - 1e-3f;
+                auto my_qual_cnt = [&](float zc) -> uint32_t {
+                    uint32_t c = 0u;
+                    auto cq = [&](const float4& q) {
+                        if (isfinite(q.x) && s21_centered_scaled(q.x, m_new, temp) >= zc) ++c;
+                        if (isfinite(q.y) && s21_centered_scaled(q.y, m_new, temp) >= zc) ++c;
+                        if (isfinite(q.z) && s21_centered_scaled(q.z, m_new, temp) >= zc) ++c;
+                        if (isfinite(q.w) && s21_centered_scaled(q.w, m_new, temp) >= zc) ++c;
+                    };
+                    cq(q0); cq(q1); cq(q2); cq(q3);
+                    return c;
+                };
+
+                const uint32_t my_c = my_qual_cnt(z_cut);
+                if (__syncthreads_or(my_c != 0u ? 1 : 0) != 0) {
+                    uint32_t t_qual = s21_block_sum_u32(my_c, sm);
+                    while (sm.cand_cnt + t_qual > S21_MAX_CAND && sm.overflow == 0u) {
+                        const uint32_t prev_cnt = sm.cand_cnt;
+                        s21_compact_cands(sm, m_new, temp, z_cut);
+                        if (sm.cand_cnt + t_qual <= S21_MAX_CAND) break;
+                        if (!can_tight || sm.z_lo >= -1e-4f) {
+                            if (tid == 0u) sm.overflow = 1u;
+                            __syncthreads();
+                            break;
+                        }
+                        const float next_zlo = sm.z_lo * 0.5f;
+                        if (tid == 0u) sm.z_lo = next_zlo;
+                        __syncthreads();
+                        z_cut = next_zlo - 1e-3f;
+                        if (prev_cnt > 0u) s21_compact_cands(sm, m_new, temp, z_cut);
+                        t_qual = s21_block_sum_u32(my_qual_cnt(z_cut), sm);
+                    }
+
+                    if (sm.overflow == 0u && t_qual > 0u) {
+                        auto push_q = [&](const float4& q, uint32_t b) {
+                            if (isfinite(q.x) && s21_centered_scaled(q.x, m_new, temp) >= z_cut) {
+                                const uint32_t pos = atomicAdd(&sm.cand_cnt, 1u);
+                                if (pos < S21_MAX_CAND) { sm.u.c.cand_x[pos] = q.x; sm.u.c.cand_id[pos] = (int32_t)(b + 0u); }
+                            }
+                            if (isfinite(q.y) && s21_centered_scaled(q.y, m_new, temp) >= z_cut) {
+                                const uint32_t pos = atomicAdd(&sm.cand_cnt, 1u);
+                                if (pos < S21_MAX_CAND) { sm.u.c.cand_x[pos] = q.y; sm.u.c.cand_id[pos] = (int32_t)(b + 1u); }
+                            }
+                            if (isfinite(q.z) && s21_centered_scaled(q.z, m_new, temp) >= z_cut) {
+                                const uint32_t pos = atomicAdd(&sm.cand_cnt, 1u);
+                                if (pos < S21_MAX_CAND) { sm.u.c.cand_x[pos] = q.z; sm.u.c.cand_id[pos] = (int32_t)(b + 2u); }
+                            }
+                            if (isfinite(q.w) && s21_centered_scaled(q.w, m_new, temp) >= z_cut) {
+                                const uint32_t pos = atomicAdd(&sm.cand_cnt, 1u);
+                                if (pos < S21_MAX_CAND) { sm.u.c.cand_x[pos] = q.w; sm.u.c.cand_id[pos] = (int32_t)(b + 3u); }
+                            }
+                        };
+                        push_q(q0, i0);
+                        push_q(q1, i1);
+                        push_q(q2, i2);
+                        push_q(q3, i3);
+                        __syncthreads();
+                    }
+                }
+            }
+        }
+    }
+
+    /* Final block argmax and Z_all reduction */
+    float final_xmax = s21_neg_inf();
+    int32_t final_argmax = S21_INT_MAX;
+    s21_block_argmax(best_v, best_i, sm, final_xmax, final_argmax);
+    const double Z_all = need_online_zall ? s21_block_sum_f64(my_Z, sm) : 0.0;
+
+    if (tid == 0u) {
+        const bool finite = (final_argmax != S21_INT_MAX);
+        sm.has_finite   = finite ? 1u : 0u;
+        sm.final_xmax   = finite ? final_xmax : s21_neg_inf();
+        sm.final_argmax = finite ? final_argmax : 0;
+        sm.z_all        = Z_all;
+        if (!finite) {
+            sm.out_tok   = 0;
+            sm.out_acc   = SPEC_MODE ? ((draft_cand < 0 || draft_cand == 0) ? 1u : 0u) : 0u;
+            sm.fast_done = 1u;
+        }
+    }
+    __syncthreads();
+    if (sm.fast_done != 0u) return;
+
+    /* Fast L2-cached single-pass re-gather if Pass 1 overflowed or over-tightened before seeing final_xmax */
+    if (allow_fast_gather && (sm.overflow != 0u || (sm.z_lo > z_lo_orig && sm.cand_cnt < 64u))) {
+        const float xmax = sm.final_xmax;
+        if (tid == 0u) {
+            sm.cand_cnt = 0u;
+            sm.overflow = 0u;
+            sm.z_lo     = z_lo_orig;
+        }
+        __syncthreads();
+        const float z_cut = z_lo_orig - 1e-3f;
+        for (uint32_t base = tid << 2; base < V; base += S21_THREADS << 2) {
+            if (sm.overflow != 0u) break;
+            const bool full = (base + 4u <= V);
+            const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
+                                    : s21_load_quad_partial(row, base, V);
+            const float4 q   = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, full);
+            auto push1 = [&](float x, uint32_t v) {
+                if (v < V && isfinite(x) && s21_centered_scaled(x, xmax, temp) >= z_cut) {
+                    const uint32_t pos = atomicAdd(&sm.cand_cnt, 1u);
+                    if (pos < S21_MAX_CAND) {
+                        sm.u.c.cand_x[pos]  = x;
+                        sm.u.c.cand_id[pos] = (int32_t)v;
+                    } else {
+                        sm.overflow = 1u;
+                    }
+                }
+            };
+            push1(q.x, base + 0u);
+            push1(q.y, base + 1u);
+            push1(q.z, base + 2u);
+            push1(q.w, base + 3u);
+        }
+        __syncthreads();
+        if (sm.cand_cnt > S21_MAX_CAND) {
+            if (tid == 0u) sm.overflow = 1u;
+            __syncthreads();
+        }
+    }
+
+    /* ---------- Fast Path B: Exact In-SMEM Bitonic Sort & Sample (0 extra DRAM reads!) ---------- */
+    if (sm.overflow == 0u && sm.cand_cnt > 0u && sm.cand_cnt <= S21_MAX_CAND) {
+        const float z_lo_final = sm.z_lo;
+        s21_compact_cands(sm, sm.final_xmax, temp, z_lo_final);
+        const uint32_t n_cand = sm.cand_cnt;
+
+        if (n_cand > 0u) {
+            s21_bitonic_sort_cands(sm, n_cand);
+
+            if (tid == 0u) {
+                const float xmax = sm.final_xmax;
+                bool cert_ok = false;
+                uint32_t keep = n_cand;
+                double Z_keep = 0.0;
+
+                if (is_minp) {
+                    /* can_tight was false => z_lo_final == z_minp => 100% of min_p tokens are in cand!
+                     * Even if is_topk && n_cand < top_k, every token outside cand fails min_p anyway! */
+                    if (is_topk && p.top_k < keep) keep = p.top_k;
+                    uint32_t mk = 1u;
+                    while (mk < keep && s21_centered_scaled(sm.u.c.cand_x[mk], xmax, temp) >= z_minp) ++mk;
+                    keep = mk;
+                    double Z_km = 0.0;
+                    for (uint32_t i = 0u; i < keep; ++i) {
+                        const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                        if (z >= -40.0f) Z_km += (double)expf(z);
+                    }
+                    if (is_topp && Z_km > 0.0) {
+                        const double target_mass = (double)p.top_p * Z_km;
+                        double cum = 0.0;
+                        uint32_t pk = keep;
+                        for (uint32_t i = 0u; i < keep; ++i) {
+                            const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                            if (z >= -40.0f) cum += (double)expf(z);
+                            if (cum >= target_mass) { pk = i + 1u; break; }
+                        }
+                        keep   = pk;
+                        Z_keep = cum;
+                    } else {
+                        Z_keep = Z_km;
+                    }
+                    cert_ok = true;
+                } else if (is_topk && n_cand >= p.top_k) {
+                    /* Exact Top-K is guaranteed inside cand[0..p.top_k-1] */
+                    keep = p.top_k;
+                    double Z_km = 0.0;
+                    for (uint32_t i = 0u; i < keep; ++i) {
+                        const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                        if (z >= -40.0f) Z_km += (double)expf(z);
+                    }
+                    if (is_topp && Z_km > 0.0) {
+                        const double target_mass = (double)p.top_p * Z_km;
+                        double cum = 0.0;
+                        uint32_t pk = keep;
+                        for (uint32_t i = 0u; i < keep; ++i) {
+                            const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                            if (z >= -40.0f) cum += (double)expf(z);
+                            if (cum >= target_mass) { pk = i + 1u; break; }
+                        }
+                        keep   = pk;
+                        Z_keep = cum;
+                    } else {
+                        Z_keep = Z_km;
+                    }
+                    cert_ok = true;
+                } else if (is_topk && is_topp && n_cand < p.top_k) {
+                    /* Provably exact sandwich check: Z_topk in [Z_cand, Z_topk_ub]!
+                     * If Top-P cuts at identical index pk for both endpoints, result is 100% exact! */
+                    double Z_cand = 0.0;
+                    for (uint32_t i = 0u; i < keep; ++i) {
+                        const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                        if (z >= -40.0f) Z_cand += (double)expf(z);
+                    }
+                    const double miss_ub = (double)(p.top_k - n_cand) * (double)expf(z_lo_final);
+                    const double zall_diff = fmax(0.0, sm.z_all - Z_cand);
+                    const double tail_ub = fmin(zall_diff, miss_ub);
+                    const double Z_ub = Z_cand + tail_ub;
+                    const double t_lo = (double)p.top_p * Z_cand;
+                    const double t_hi = (double)p.top_p * Z_ub * (1.0 + 1e-6);
+                    if (Z_cand >= t_hi) {
+                        double cum = 0.0;
+                        uint32_t pk_lo = keep + 1u, pk_hi = keep + 1u;
+                        double Z_at_pk = Z_cand;
+                        for (uint32_t i = 0u; i < keep; ++i) {
+                            const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                            if (z >= -40.0f) cum += (double)expf(z);
+                            if (pk_lo > keep && cum >= t_lo) pk_lo = i + 1u;
+                            if (pk_hi > keep && cum >= t_hi) { pk_hi = i + 1u; Z_at_pk = cum; break; }
+                        }
+                        if (pk_lo <= keep && pk_lo == pk_hi) {
+                            keep    = pk_lo;
+                            Z_keep  = Z_at_pk;
+                            cert_ok = true;
+                        }
+                    }
+                } else if (!is_topk && is_topp) {
+                    /* Exact Top-P iff cand mass strictly exceeds top_p * Z_all (with safety margin) */
+                    double Z_cand = 0.0;
+                    for (uint32_t i = 0u; i < keep; ++i) {
+                        const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                        if (z >= -40.0f) Z_cand += (double)expf(z);
+                    }
+                    const double target_mass = (double)p.top_p * sm.z_all;
+                    if (sm.z_all > 0.0 && Z_cand >= target_mass * (1.0 + 1e-6)) {
+                        double cum = 0.0;
+                        uint32_t pk = keep;
+                        for (uint32_t i = 0u; i < keep; ++i) {
+                            const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                            if (z >= -40.0f) cum += (double)expf(z);
+                            if (cum >= target_mass) { pk = i + 1u; break; }
+                        }
+                        keep    = pk;
+                        Z_keep  = cum;
+                        cert_ok = true;
+                    }
+                } else if (!is_topk && !is_topp) {
+                    /* Pure temperature softmax (no Top-K, no Min-P, no Top-P):
+                     * Exact if sampled target falls inside cand (or spec accept hits cand)! */
+                    double Z_cand = 0.0;
+                    for (uint32_t i = 0u; i < keep; ++i) {
+                        const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                        if (z >= -40.0f) Z_cand += (double)expf(z);
+                    }
+                    const double Z_tot = (sm.z_all > Z_cand) ? sm.z_all : Z_cand;
+                    if (Z_tot > 0.0) {
+                        if (!SPEC_MODE || draft_cand < 0) {
+                            const double u = s21_philox_u01_f64(p.seed, ctr_accept);
+                            const double target = u * Z_tot;
+                            if (target < Z_cand) {
+                                double acc = 0.0;
+                                int32_t picked = sm.u.c.cand_id[keep - 1u];
+                                for (uint32_t i = 0u; i < keep; ++i) {
+                                    const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                    if (z >= -40.0f) acc += (double)expf(z);
+                                    if (acc > target) { picked = sm.u.c.cand_id[i]; break; }
+                                }
+                                sm.out_tok   = picked;
+                                sm.out_acc   = SPEC_MODE ? 1u : 0u;
+                                sm.fast_done = 1u;
+                            }
+                        } else {
+                            double w_cand = 0.0;
+                            bool cand_valid = false;
+                            if ((uint32_t)draft_cand < V) {
+                                const float xc = pv.eval_scalar<APPLY_SOFTCAP>(row[(uint32_t)draft_cand], (uint32_t)draft_cand);
+                                if (isfinite(xc)) {
+                                    cand_valid = true;
+                                    const float zc = s21_centered_scaled(xc, xmax, temp);
+                                    w_cand = (zc >= -40.0f) ? (double)expf(zc) : 0.0;
+                                }
+                            }
+                            const double p_cand = cand_valid ? (w_cand / Z_tot) : 0.0;
+                            const double u_acc  = s21_philox_u01_f64(p.seed, ctr_accept);
+                            if (cand_valid && (u_acc < p_cand || (V == 1u))) {
+                                sm.out_tok   = draft_cand;
+                                sm.out_acc   = 1u;
+                                sm.fast_done = 1u;
+                            } else {
+                                double Z_cand_excl = 0.0;
+                                int32_t first_other = -1;
+                                for (uint32_t i = 0u; i < keep; ++i) {
+                                    if (sm.u.c.cand_id[i] == draft_cand) continue;
+                                    if (first_other < 0) first_other = sm.u.c.cand_id[i];
+                                    const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                    if (z >= -40.0f) Z_cand_excl += (double)expf(z);
+                                }
+                                const double Z_rem = Z_tot - w_cand;
+                                if (Z_rem <= 0.0) {
+                                    sm.out_tok   = (first_other >= 0) ? first_other : sm.final_argmax;
+                                    sm.out_acc   = 0u;
+                                    sm.fast_done = 1u;
+                                } else {
+                                    const double u_corr = s21_philox_u01_f64(p.seed, ctr_corr);
+                                    const double target = u_corr * Z_rem;
+                                    if (target < Z_cand_excl && first_other >= 0) {
+                                        double acc = 0.0;
+                                        int32_t picked = first_other;
+                                        for (uint32_t i = 0u; i < keep; ++i) {
+                                            if (sm.u.c.cand_id[i] == draft_cand) continue;
+                                            picked = sm.u.c.cand_id[i];
+                                            const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                            if (z >= -40.0f) acc += (double)expf(z);
+                                            if (acc > target) break;
+                                        }
+                                        sm.out_tok   = picked;
+                                        sm.out_acc   = 0u;
+                                        sm.fast_done = 1u;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (cert_ok && sm.fast_done == 0u) {
+                    if (!SPEC_MODE || draft_cand < 0) {
+                        const double u = s21_philox_u01_f64(p.seed, ctr_accept);
+                        const double target = u * Z_keep;
+                        double acc = 0.0;
+                        int32_t picked = sm.u.c.cand_id[keep - 1u];
+                        for (uint32_t i = 0u; i < keep; ++i) {
+                            const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                            if (z >= -40.0f) acc += (double)expf(z);
+                            if (acc > target) { picked = sm.u.c.cand_id[i]; break; }
+                        }
+                        sm.out_tok   = picked;
+                        sm.out_acc   = SPEC_MODE ? 1u : 0u;
+                        sm.fast_done = 1u;
+                    } else {
+                        int32_t cand_pos = -1;
+                        double  w_cand   = 0.0;
+                        for (uint32_t i = 0u; i < keep; ++i) {
+                            if (sm.u.c.cand_id[i] == draft_cand) {
+                                cand_pos = (int32_t)i;
+                                const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                w_cand = (z >= -40.0f) ? (double)expf(z) : 0.0;
+                                break;
+                            }
+                        }
+                        const bool has_other = (cand_pos < 0) ? (keep > 0u) : (keep > 1u);
+                        bool accept = false;
+                        if (cand_pos >= 0) {
+                            if (!has_other) {
+                                accept = true;
+                            } else if (Z_keep > 0.0) {
+                                const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
+                                accept = (u_acc < (w_cand / Z_keep));
+                            }
+                        }
+                        if (accept) {
+                            sm.out_tok   = draft_cand;
+                            sm.out_acc   = 1u;
+                            sm.fast_done = 1u;
+                        } else {
+                            double Z_rem = 0.0;
+                            int32_t fallback_tok = sm.final_argmax;
+                            bool got_first = false;
+                            for (uint32_t i = 0u; i < keep; ++i) {
+                                if ((int32_t)i == cand_pos) continue;
+                                if (!got_first) { fallback_tok = sm.u.c.cand_id[i]; got_first = true; }
+                                const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                if (z >= -40.0f) Z_rem += (double)expf(z);
+                            }
+                            if (Z_rem <= 0.0 || !got_first) {
+                                sm.out_tok = fallback_tok;
+                            } else {
+                                const double u_corr = s21_philox_u01_f64(p.seed, ctr_corr);
+                                const double target = u_corr * Z_rem;
+                                double acc = 0.0;
+                                int32_t picked = fallback_tok;
+                                for (uint32_t i = 0u; i < keep; ++i) {
+                                    if ((int32_t)i == cand_pos) continue;
+                                    picked = sm.u.c.cand_id[i];
+                                    const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                    if (z >= -40.0f) acc += (double)expf(z);
+                                    if (acc > target) break;
+                                }
+                                sm.out_tok = picked;
+                            }
+                            sm.out_acc   = 0u;
+                            sm.fast_done = 1u;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (sm.fast_done != 0u) return;
+        }
+    }
+
+    /* ---------- Exact Fallback Path: In-CTA SMEM Radix Top-K / Min-P / Top-P + Inverse-CDF ---------- */
+    const float xmax = sm.final_xmax;
+    const uint32_t z0_key = s21_float_order_key(0.0f);
+    if (tid == 0u) {
+        sm.kth_key      = 0u;
+        sm.kth_max_vid  = 0xFFFFFFFFu;
+        sm.minp_z_key   = is_minp ? min(s21_float_order_key(z_minp), z0_key) : 0u;
+        sm.topp_z_key   = 0u;
+        sm.topp_max_vid = 0xFFFFFFFFu;
+        sm.topp_nocut   = is_topp ? 0u : 1u;
+    }
+    __syncthreads();
+
+    /* 1. Exact Radix Top-K (run-length coalesced SMEM histogram + exact lowest-id tie-breaking) */
+    if (is_topk) {
+        uint32_t prefix = 0u;
+        uint32_t rem    = p.top_k;
+        uint32_t found_all = 1u;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            sm.u.r.hist32[tid] = 0u;
+            __syncthreads();
+            const uint32_t mask = s21_radix_pass_mask(shift);
+            uint32_t run_bin = 256u;
+            uint32_t run_cnt = 0u;
+            for (uint32_t base = tid << 2; base < V; base += S21_THREADS << 2) {
+                const bool full = (base + 4u <= V);
+                const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
+                                        : s21_load_quad_partial(row, base, V);
+                const float4 q   = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, full);
+                auto hadd = [&](float x) {
+                    if (isfinite(x)) {
+                        const uint32_t key = s21_float_order_key(x);
+                        if ((key & mask) == prefix) {
+                            const uint32_t bin = (key >> shift) & 255u;
+                            if (bin != run_bin) {
+                                if (run_cnt != 0u) atomicAdd(&sm.u.r.hist32[run_bin], run_cnt);
+                                run_bin = bin;
+                                run_cnt = 0u;
+                            }
+                            ++run_cnt;
+                        }
+                    }
+                };
+                hadd(q.x); hadd(q.y); hadd(q.z); hadd(q.w);
+            }
+            if (run_cnt != 0u) atomicAdd(&sm.u.r.hist32[run_bin], run_cnt);
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t r_cur = rem;
+                int d = 255;
+                bool hit = false;
+                for (; d >= 0; --d) {
+                    const uint32_t c = sm.u.r.hist32[d];
+                    if (c >= r_cur) { hit = true; break; }
+                    r_cur -= c;
+                }
+                if (!hit) {
+                    sm.red_u[0] = 0u;
+                    sm.red_u[1] = 0u;
+                    sm.red_u[2] = 0u;
+                    sm.red_u[3] = 0u;
+                } else {
+                    sm.red_u[0] = prefix | ((uint32_t)d << shift);
+                    sm.red_u[1] = r_cur;
+                    sm.red_u[2] = 1u;
+                    sm.red_u[3] = sm.u.r.hist32[d];
+                }
+            }
+            __syncthreads();
+            prefix    = sm.red_u[0];
+            rem       = sm.red_u[1];
+            found_all = sm.red_u[2];
+            if (found_all == 0u) break;
+        }
+        if (found_all != 0u) {
+            const uint32_t tie_cnt = sm.red_u[3];
+            if (tid == 0u) sm.kth_key = prefix;
+            __syncthreads();
+            if (tie_cnt > rem && rem > 0u) {
+                const uint32_t kkey = prefix;
+                const uint32_t max_vid = s21_radix_nth_vid<APPLY_SOFTCAP>(
+                    row, V, align_mode, pv, sm, rem,
+                    [kkey](float x, uint32_t) { return s21_float_order_key(x) == kkey; });
+                if (tid == 0u) sm.kth_max_vid = max_vid;
+                __syncthreads();
+            }
+        }
+    }
+
+    const uint32_t kth_key     = sm.kth_key;
+    const uint32_t kth_max_vid = sm.kth_max_vid;
+    const uint32_t minp_z_key  = sm.minp_z_key;
+
+    auto pass_km = [&](float x, uint32_t v, float& z_out, uint32_t& zk_out) -> bool {
+        if (!isfinite(x)) return false;
+        const uint32_t xk = s21_float_order_key(x);
+        if (xk < kth_key || (xk == kth_key && v > kth_max_vid)) return false;
+        z_out  = s21_centered_scaled(x, xmax, temp);
+        zk_out = s21_float_order_key(z_out);
+        return (zk_out >= minp_z_key);
+    };
+
+    /* 2. Exact Radix Top-P (run-length coalesced SMEM histogram + exact lowest-id tie-breaking) */
+    if (is_topp) {
+        double km_sum = 0.0;
+        for (uint32_t base = tid << 2; base < V; base += S21_THREADS << 2) {
+            const bool full = (base + 4u <= V);
+            const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
+                                    : s21_load_quad_partial(row, base, V);
+            const float4 q   = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, full);
+            float tsum = 0.0f;
+            auto acc_km = [&](float x, uint32_t v) {
+                float z; uint32_t zk;
+                if (v < V && pass_km(x, v, z, zk) && z >= -32.0f) tsum += expf(z);
+            };
+            acc_km(q.x, base + 0u);
+            acc_km(q.y, base + 1u);
+            acc_km(q.z, base + 2u);
+            acc_km(q.w, base + 3u);
+            km_sum += (double)tsum;
+        }
+        const double Z_km = s21_block_sum_f64(km_sum, sm);
+        if (Z_km > 0.0) {
+            const float inv_zkm = (float)(1.0 / Z_km);
+            const unsigned long long raw_lim = (unsigned long long)ceil((double)p.top_p * S21_MASS_ONE);
+            const unsigned long long limit64 = (raw_lim == 0ULL) ? 1ULL : raw_lim;
+
+            uint32_t prefix = 0u;
+            unsigned long long above64 = 0ULL;
+            bool hit_topp = true;
+            uint32_t last_bin_cnt = 0u;
+
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                sm.u.r.hist64[tid] = 0ULL;
+                sm.u.r.hist32[tid] = 0u;
+                __syncthreads();
+                const uint32_t mask = s21_radix_pass_mask(shift);
+                uint32_t run_bin = 256u;
+                unsigned long long run_m64 = 0ULL;
+                uint32_t run_cnt = 0u;
+                for (uint32_t base = tid << 2; base < V; base += S21_THREADS << 2) {
+                    const bool full = (base + 4u <= V);
+                    const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
+                                            : s21_load_quad_partial(row, base, V);
+                    const float4 q   = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, full);
+                    auto hadd = [&](float x, uint32_t v) {
+                        float z; uint32_t zk;
+                        if (v < V && pass_km(x, v, z, zk) && z >= -30.0f && (zk & mask) == prefix) {
+                            const unsigned long long m64 = s21_fixed_mass_u64(expf(z) * inv_zkm);
+                            if (m64 != 0ULL) {
+                                const uint32_t bin = (zk >> shift) & 255u;
+                                if (bin != run_bin) {
+                                    if (run_m64 != 0ULL) {
+                                        atomicAdd(&sm.u.r.hist64[run_bin], run_m64);
+                                        if (shift == 0) atomicAdd(&sm.u.r.hist32[run_bin], run_cnt);
+                                    }
+                                    run_bin = bin;
+                                    run_m64 = 0ULL;
+                                    run_cnt = 0u;
+                                }
+                                run_m64 += m64;
+                                ++run_cnt;
+                            }
+                        }
+                    };
+                    hadd(q.x, base + 0u);
+                    hadd(q.y, base + 1u);
+                    hadd(q.z, base + 2u);
+                    hadd(q.w, base + 3u);
+                }
+                if (run_m64 != 0ULL) {
+                    atomicAdd(&sm.u.r.hist64[run_bin], run_m64);
+                    if (shift == 0) atomicAdd(&sm.u.r.hist32[run_bin], run_cnt);
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    unsigned long long a = above64;
+                    int d = 255;
+                    bool hit = false;
+                    for (; d >= 0; --d) {
+                        if (a + sm.u.r.hist64[d] >= limit64) { hit = true; break; }
+                        a += sm.u.r.hist64[d];
+                    }
+                    if (!hit) {
+                        sm.red_u[0] = 0u;
+                        sm.red_u[1] = 0u;
+                        sm.red_u[2] = 0u;
+                    } else {
+                        sm.red_u[0] = prefix | ((uint32_t)d << shift);
+                        sm.red_u[1] = 1u;
+                        sm.red_u[2] = (shift == 0) ? sm.u.r.hist32[d] : 0u;
+                        sm.red_d[0] = (double)a;
+                    }
+                }
+                __syncthreads();
+                prefix       = sm.red_u[0];
+                hit_topp     = (sm.red_u[1] != 0u);
+                last_bin_cnt = sm.red_u[2];
+                above64      = (unsigned long long)sm.red_d[0];
+                if (!hit_topp) break;
+            }
+
+            if (!hit_topp) {
+                if (tid == 0u) sm.topp_nocut = 1u;
+                __syncthreads();
+            } else {
+                const uint32_t clamped_zk = min(prefix, z0_key);
+                if (tid == 0u) sm.topp_z_key = clamped_zk;
+                __syncthreads();
+
+                if (last_bin_cnt > 1u && clamped_zk == prefix) {
+                    /* Compute exact strict-above mass in FP64 to resolve exact tie cutoff */
+                    double strict_sum = 0.0;
+                    for (uint32_t base = tid << 2; base < V; base += S21_THREADS << 2) {
+                        const bool full = (base + 4u <= V);
+                        const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
+                                                : s21_load_quad_partial(row, base, V);
+                        const float4 q   = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, full);
+                        float tsum = 0.0f;
+                        auto acc_s = [&](float x, uint32_t v) {
+                            float z; uint32_t zk;
+                            if (v < V && pass_km(x, v, z, zk) && zk > clamped_zk && z >= -32.0f) tsum += expf(z);
+                        };
+                        acc_s(q.x, base + 0u); acc_s(q.y, base + 1u);
+                        acc_s(q.z, base + 2u); acc_s(q.w, base + 3u);
+                        strict_sum += (double)tsum;
+                    }
+                    const double tot_strict = s21_block_sum_f64(strict_sum, sm);
+                    const double tie_w = (double)expf(s21_order_key_to_float(clamped_zk));
+                    const double deficit = (double)p.top_p * Z_km - tot_strict;
+                    uint32_t need = 1u;
+                    if (tie_w > 0.0 && deficit > 0.0) {
+                        const double dn = ceil(deficit / tie_w);
+                        need = (dn >= (double)last_bin_cnt) ? last_bin_cnt : ((dn < 1.0) ? 1u : (uint32_t)dn);
+                    }
+                    if (need < last_bin_cnt) {
+                        const uint32_t max_vid = s21_radix_nth_vid<APPLY_SOFTCAP>(
+                            row, V, align_mode, pv, sm, need,
+                            [&](float x, uint32_t v) {
+                                float z; uint32_t zk;
+                                return pass_km(x, v, z, zk) && (zk == clamped_zk);
+                            });
+                        if (tid == 0u) {
+                            uint32_t mv = max_vid;
+                            if (clamped_zk == z0_key && mv < (uint32_t)sm.final_argmax) mv = (uint32_t)sm.final_argmax;
+                            sm.topp_max_vid = mv;
+                        }
+                        __syncthreads();
+                    }
+                }
+            }
+        } else {
+            if (tid == 0u) sm.topp_nocut = 1u;
+            __syncthreads();
+        }
+    }
+
+    const uint32_t topp_z_key   = sm.topp_z_key;
+    const uint32_t topp_max_vid = sm.topp_max_vid;
+    const bool     topp_active  = (sm.topp_nocut == 0u);
+
+    auto in_final_support = [&](float x, uint32_t v, float& z_out) -> bool {
+        uint32_t zk;
+        if (!pass_km(x, v, z_out, zk)) return false;
+        if (!topp_active) return true;
+        return (zk > topp_z_key) || (zk == topp_z_key && v <= topp_max_vid);
+    };
+
+    /* 3. Exact per-thread filtered sum over final support S (plus non-draft probe for SPEC_MODE) */
+    double my_fsum = 0.0;
+    uint32_t my_has_other = 0u;
+    for (uint32_t base = tid << 2; base < V; base += S21_THREADS << 2) {
+        const bool full = (base + 4u <= V);
+        const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
+                                : s21_load_quad_partial(row, base, V);
+        const float4 q   = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, full);
+        float tsum = 0.0f;
+        auto acc_f = [&](float x, uint32_t v) {
+            float z;
+            if (v < V && in_final_support(x, v, z)) {
+                if (SPEC_MODE && draft_cand >= 0 && (int32_t)v != draft_cand) my_has_other = 1u;
+                if (z >= -36.0f) tsum += expf(z);
+            }
+        };
+        acc_f(q.x, base + 0u);
+        acc_f(q.y, base + 1u);
+        acc_f(q.z, base + 2u);
+        acc_f(q.w, base + 3u);
+        my_fsum += (double)tsum;
+    }
+
+    sm.u.r.thr_sum[tid] = my_fsum;
+    const uint32_t any_other = SPEC_MODE ? s21_block_sum_u32(my_has_other, sm) : 1u;
+    __syncthreads();
+
+    int32_t excl_tok = -1;
+    if (tid == 0u) {
+        double Z_S = 0.0;
+        for (uint32_t t = 0u; t < S21_THREADS; ++t) Z_S += sm.u.r.thr_sum[t];
+
+        bool decided = false;
+        double sample_u = 0.0;
+
+        if (SPEC_MODE && draft_cand >= 0) {
+            bool cand_in = false;
+            double w_cand = 0.0;
+            if ((uint32_t)draft_cand < V) {
+                const float xc = pv.eval_scalar<APPLY_SOFTCAP>(row[(uint32_t)draft_cand], (uint32_t)draft_cand);
+                float zc = 0.0f;
+                if (in_final_support(xc, (uint32_t)draft_cand, zc)) {
+                    cand_in = true;
+                    w_cand  = (zc >= -36.0f) ? (double)expf(zc) : 0.0;
+                }
+            }
+            bool accept = false;
+            if (cand_in) {
+                if (any_other == 0u) {
+                    accept = true;
+                } else if (Z_S > 0.0) {
+                    const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
+                    accept = (u_acc < (w_cand / Z_S));
+                }
+            }
+            if (accept) {
+                sm.out_tok = draft_cand;
+                sm.out_acc = 1u;
+                sm.win_tid = S21_THREADS;
+                decided = true;
+            } else {
+                sm.out_acc = 0u;
+                if (cand_in) {
+                    const uint32_t ctid = ((uint32_t)draft_cand >> 2) & (S21_THREADS - 1u);
+                    sm.u.r.thr_sum[ctid] = fmax(0.0, sm.u.r.thr_sum[ctid] - w_cand);
+                    Z_S = fmax(0.0, Z_S - w_cand);
+                }
+                excl_tok = draft_cand;
+                sample_u = s21_philox_u01_f64(p.seed, ctr_corr);
+            }
+        } else {
+            sm.out_acc = SPEC_MODE ? 1u : 0u;
+            sample_u = s21_philox_u01_f64(p.seed, ctr_accept);
+        }
+
+        if (!decided) {
+            if (Z_S <= 0.0) {
+                sm.out_tok = sm.final_argmax;
+                sm.win_tid = S21_THREADS;
+            } else {
+                const double target = sample_u * Z_S;
+                double acc = 0.0;
+                uint32_t wt = 0u;
+                uint32_t last_nz = 0u;
+                double rem = target;
+                bool found = false;
+                for (uint32_t t = 0u; t < S21_THREADS; ++t) {
+                    const double ts = sm.u.r.thr_sum[t];
+                    if (ts > 0.0) last_nz = t;
+                    if (acc + ts > target) {
+                        wt    = t;
+                        rem   = target - acc;
+                        found = true;
+                        break;
+                    }
+                    acc += ts;
+                }
+                if (!found) {
+                    wt  = last_nz;
+                    rem = sm.u.r.thr_sum[last_nz];
+                }
+                sm.win_tid = wt;
+                sm.win_rem = rem;
+                sm.red_i[0] = excl_tok;
+            }
+        }
+    }
+    __syncthreads();
+
+    /* 4. Winning thread locates exact token in its stride-256 slice (L2-warm, ~2 us) */
+    const uint32_t win_tid = sm.win_tid;
+    if (win_tid < S21_THREADS && tid == win_tid) {
+        const double rem_target = sm.win_rem;
+        const int32_t excl = sm.red_i[0];
+        double acc = 0.0;
+        int32_t picked = sm.final_argmax;
+        bool done = false;
+        for (uint32_t base = tid << 2; base < V && !done; base += S21_THREADS << 2) {
+            const bool full = (base + 4u <= V);
+            const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
+                                    : s21_load_quad_partial(row, base, V);
+            const float4 q   = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, full);
+            auto step = [&](float x, uint32_t v) {
+                if (done || v >= V || (int32_t)v == excl) return;
+                float z;
+                if (in_final_support(x, v, z)) {
+                    const double w = (z >= -36.0f) ? (double)expf(z) : 0.0;
+                    if (w > 0.0) {
+                        picked = (int32_t)v;
+                        acc += w;
+                        if (acc > rem_target) done = true;
+                    }
+                }
+            };
+            step(q.x, base + 0u);
+            step(q.y, base + 1u);
+            step(q.z, base + 2u);
+            step(q.w, base + 3u);
+        }
+        sm.out_tok = picked;
+    }
+    __syncthreads();
+}
+
+/* --- 21A. GPU Presence-Penalty Bitset Kernels --- */
+
+static __global__ void __launch_bounds__(256) k_s21_presence_clear_slots(
+    uint32_t* __restrict__ presence_bits,
+    uint32_t words_per_slot,
+    const uint32_t* __restrict__ slot_ids,
+    const uint8_t* __restrict__ reset_flags)
+{
+    const uint32_t b = blockIdx.x;
+    if (reset_flags != nullptr && reset_flags[b] == 0u) return;
+    const uint32_t slot = (slot_ids != nullptr) ? slot_ids[b] : b;
+    uint32_t* dst = presence_bits + (size_t)slot * words_per_slot;
+
+    if ((((uintptr_t)dst) & 15u) == 0u) {
+        const uint32_t n4 = words_per_slot >> 2;
+        uint4* dst4 = (uint4*)dst;
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) dst4[i] = z4;
+        const uint32_t tail = (n4 << 2) + threadIdx.x;
+        if (tail < words_per_slot) dst[tail] = 0u;
+    } else {
+        for (uint32_t i = threadIdx.x; i < words_per_slot; i += blockDim.x) dst[i] = 0u;
+    }
+}
+
+static __global__ void __launch_bounds__(256) k_s21_presence_clear_from_params(
+    uint32_t* __restrict__ presence_bits,
+    uint32_t words_per_slot,
+    const Ink2GpuSamplingParam* __restrict__ params)
+{
+    const uint32_t b = blockIdx.x;
+    if (params[b].presence_reset == 0u) return;
+    const uint32_t slot = params[b].slot_id;
+    uint32_t* dst = presence_bits + (size_t)slot * words_per_slot;
+
+    if ((((uintptr_t)dst) & 15u) == 0u) {
+        const uint32_t n4 = words_per_slot >> 2;
+        uint4* dst4 = (uint4*)dst;
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) dst4[i] = z4;
+        const uint32_t tail = (n4 << 2) + threadIdx.x;
+        if (tail < words_per_slot) dst[tail] = 0u;
+    } else {
+        for (uint32_t i = threadIdx.x; i < words_per_slot; i += blockDim.x) dst[i] = 0u;
+    }
+}
+
+static __global__ void __launch_bounds__(32) k_s21_presence_mark_tokens(
+    uint32_t* __restrict__ presence_bits,
+    uint32_t words_per_slot,
+    const uint32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ tokens,
+    const uint32_t* __restrict__ counts,
+    uint32_t tok_stride,
+    uint32_t vocab_size)
+{
+    const uint32_t b    = blockIdx.x;
+    const uint32_t slot = (slot_ids != nullptr) ? slot_ids[b] : b;
+    const uint32_t cnt  = (counts   != nullptr) ? counts[b]   : 1u;
+    uint32_t* dst = presence_bits + (size_t)slot * words_per_slot;
+    const int32_t* src = tokens + (size_t)b * tok_stride;
+    for (uint32_t k = threadIdx.x; k < cnt; k += 32u) {
+        const int32_t tok = src[k];
+        if (tok >= 0 && (uint32_t)tok < vocab_size) {
+            const uint32_t w = (uint32_t)tok >> 5;
+            if (w < words_per_slot) {
+                atomicOr(&dst[w], 1u << ((uint32_t)tok & 31u));
+            }
+        }
+    }
+}
+
+void launch_presence_clear_slots(uint32_t* d_presence_bits,
+                                 uint32_t words_per_slot,
+                                 const uint32_t* d_slot_ids,
+                                 const uint8_t* d_reset_flags,
+                                 uint32_t B,
+                                 cudaStream_t stream) {
+    if (!d_presence_bits || words_per_slot == 0u || B == 0u) return;
+    k_s21_presence_clear_slots<<<B, 256, 0, stream>>>(
+        d_presence_bits, words_per_slot, d_slot_ids, d_reset_flags);
+}
+
+void launch_presence_mark_tokens(uint32_t* d_presence_bits,
+                                 uint32_t words_per_slot,
+                                 const uint32_t* d_slot_ids,
+                                 const int32_t* d_tokens,
+                                 const uint32_t* d_counts,
+                                 uint32_t tok_stride,
+                                 uint32_t B,
+                                 uint32_t vocab_size,
+                                 cudaStream_t stream) {
+    if (!d_presence_bits || !d_tokens || words_per_slot == 0u || B == 0u || vocab_size == 0u) return;
+    k_s21_presence_mark_tokens<<<B, 32, 0, stream>>>(
+        d_presence_bits, words_per_slot, d_slot_ids, d_tokens, d_counts, tok_stride, vocab_size);
+}
+
+/* --- 21B. Zero-D2H GPU Unified Sampler Kernel --- */
+
+template <bool APPLY_SOFTCAP>
+static __global__ void __launch_bounds__(S21_THREADS, 2) k_s21_sample_logits_gpu(
+    const float* __restrict__ logits,
+    const Ink2GpuSamplingParam* __restrict__ params,
+    uint32_t* __restrict__ presence_bits,
+    uint32_t words_per_slot,
+    int32_t* __restrict__ out_tokens,
+    uint32_t V,
+    bool mark_presence)
+{
+    __shared__ S21SamplerSmem sm;
+    const uint32_t b = blockIdx.x;
+    const Ink2GpuSamplingParam p = params[b];
+
+    S21PresenceView pv{};
+    if (presence_bits != nullptr && words_per_slot > 0u &&
+        isfinite(p.presence_penalty) && p.presence_penalty != 0.0f) {
+        pv.pbits      = presence_bits + (size_t)p.slot_id * words_per_slot;
+        pv.words      = words_per_slot;
+        pv.pen        = p.presence_penalty;
+        pv.s_wave     = nullptr;
+        pv.n_wave     = 0u;
+        pv.wave_bloom = 0ull;
+    }
+
+    const float* row = logits + (size_t)b * V;
+    s21_eval_row<APPLY_SOFTCAP, false>(row, V, p, pv, -1, p.counter, p.counter, sm);
+
+    if (threadIdx.x == 0u) {
+        const int32_t tok = sm.out_tok;
+        out_tokens[b] = tok;
+        if (mark_presence && presence_bits != nullptr && words_per_slot > 0u &&
+            tok >= 0 && (uint32_t)tok < V) {
+            const uint32_t w = (uint32_t)tok >> 5;
+            if (w < words_per_slot) {
+                atomicOr(&presence_bits[(size_t)p.slot_id * words_per_slot + w],
+                         1u << ((uint32_t)tok & 31u));
+            }
+        }
+    }
+}
+
+void launch_sample_logits_gpu(const float* d_logits,
+                              const Ink2GpuSamplingParam* d_params,
+                              uint32_t* d_presence_bits,
+                              uint32_t words_per_slot,
+                              int32_t* d_out_tokens,
+                              uint32_t B,
+                              uint32_t V,
+                              bool apply_softcap,
+                              bool mark_presence,
+                              cudaStream_t stream) {
+    if (!d_logits || !d_params || !d_out_tokens || B == 0u || V == 0u) return;
+    if (d_presence_bits != nullptr && words_per_slot > 0u) {
+        k_s21_presence_clear_from_params<<<B, 256, 0, stream>>>(
+            d_presence_bits, words_per_slot, d_params);
+    }
+    if (apply_softcap) {
+        k_s21_sample_logits_gpu<true><<<B, S21_THREADS, 0, stream>>>(
+            d_logits, d_params, d_presence_bits, words_per_slot, d_out_tokens, V, mark_presence);
+    } else {
+        k_s21_sample_logits_gpu<false><<<B, S21_THREADS, 0, stream>>>(
+            d_logits, d_params, d_presence_bits, words_per_slot, d_out_tokens, V, mark_presence);
+    }
+}
+
+/* --- 21C. Zero-D2H GPU Mixed Speculative Acceptance & Rejection Kernels --- */
+
+template <bool APPLY_SOFTCAP>
+static __global__ void __launch_bounds__(S21_THREADS, 2) k_s21_spec_eval_rows(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ draft_toks,
+    uint32_t draft_stride,
+    const Ink2GpuSamplingParam* __restrict__ params,
+    const uint32_t* __restrict__ max_emit,
+    const uint32_t* __restrict__ presence_bits,
+    uint32_t words_per_slot,
+    uint32_t K_ver,
+    uint32_t V)
+{
+    __shared__ S21SamplerSmem sm;
+    const uint32_t r = blockIdx.x;
+    const uint32_t b = r / K_ver;
+    const uint32_t k = r - b * K_ver;
+
+    uint32_t limit = K_ver;
+    if (max_emit != nullptr) {
+        const uint32_t me = max_emit[b];
+        if (me < limit) limit = me;
+    }
+    if (limit < 1u) limit = 1u;
+    if (k >= limit) return;
+
+    const uint32_t checked = limit - 1u;
+    const bool     is_bonus = (k == checked);
+    const Ink2GpuSamplingParam p = params[b];
+    const int32_t* d_row = draft_toks + (size_t)b * draft_stride;
+    const int32_t  cand  = is_bonus ? -1 : d_row[k + 1u];
+
+    const bool has_pen = isfinite(p.presence_penalty) && (p.presence_penalty != 0.0f);
+    const uint32_t n_wave = (has_pen && k > 0u) ? ((k < 16u) ? k : 15u) : 0u;
+    if (n_wave > 0u && threadIdx.x < n_wave) {
+        sm.wave_toks[threadIdx.x] = d_row[1u + threadIdx.x];
+    }
+    if (n_wave > 0u) __syncthreads();
+
+    S21PresenceView pv{};
+    if (has_pen) {
+        pv.pbits      = (presence_bits != nullptr && words_per_slot > 0u)
+                            ? (presence_bits + (size_t)p.slot_id * words_per_slot)
+                            : nullptr;
+        pv.words      = words_per_slot;
+        pv.pen        = p.presence_penalty;
+        pv.s_wave     = sm.wave_toks;
+        pv.n_wave     = n_wave;
+        uint64_t bloom = 0ull;
+        for (uint32_t i = 0u; i < n_wave; ++i) {
+            const int32_t t = sm.wave_toks[i];
+            if (t >= 0 && (uint32_t)t < V) {
+                bloom |= (1ull << (((uint32_t)t >> 5) & 63u));
+            }
+        }
+        pv.wave_bloom = bloom;
+    }
+
+    const uint64_t ctr_accept = p.counter + (uint64_t)k * 2ull;
+    const uint64_t ctr_corr   = ctr_accept + 1ull;
+    const float* row = logits + (size_t)r * V;
+
+    s21_eval_row<APPLY_SOFTCAP, true>(row, V, p, pv, cand, ctr_accept, ctr_corr, sm);
+
+    if (threadIdx.x == 0u) {
+        g_s21_spec_row_tok[r] = sm.out_tok;
+        g_s21_spec_row_acc[r] = sm.out_acc;
+    }
+}
+
+static __global__ void __launch_bounds__(32) k_s21_spec_finalize_mixed(
+    const Ink2GpuSamplingParam* __restrict__ params,
+    const uint32_t* __restrict__ max_emit,
+    uint32_t* __restrict__ presence_bits,
+    uint32_t words_per_slot,
+    int32_t* __restrict__ out_tokens,
+    uint32_t out_stride,
+    uint32_t* __restrict__ accept_lens,
+    uint32_t* __restrict__ total_drafted_acc,
+    uint32_t B,
+    uint32_t K_ver,
+    uint32_t V)
+{
+    const uint32_t lane = threadIdx.x;
+    uint32_t sum_checked  = 0u;
+    uint32_t sum_accepted = 0u;
+
+    for (uint32_t b = lane; b < B; b += 32u) {
+        uint32_t limit = K_ver;
+        if (max_emit != nullptr) {
+            const uint32_t me = max_emit[b];
+            if (me < limit) limit = me;
+        }
+        if (limit < 1u) limit = 1u;
+
+        const uint32_t checked = limit - 1u;
+        const uint32_t r_base  = b * K_ver;
+        int32_t* o_row = out_tokens + (size_t)b * out_stride;
+
+        uint32_t accepted    = 0u;
+        uint32_t emit_len    = 0u;
+        bool     matched_all = true;
+
+        for (uint32_t k = 0u; k < checked; ++k) {
+            const int32_t tok = g_s21_spec_row_tok[r_base + k];
+            o_row[k] = tok;
+            if (g_s21_spec_row_acc[r_base + k] != 0u) {
+                ++accepted;
+            } else {
+                emit_len    = k + 1u;
+                matched_all = false;
+                break;
+            }
+        }
+        if (matched_all) {
+            o_row[checked] = g_s21_spec_row_tok[r_base + checked];
+            emit_len       = checked + 1u;
+        }
+
+        accept_lens[b] = emit_len;
+
+        /* Mark ONLY the emit_len emitted tokens in d_presence_bits[slot_id] (zero leak on rejected drafts!) */
+        if (presence_bits != nullptr && words_per_slot > 0u) {
+            const uint32_t slot = params[b].slot_id;
+            uint32_t* dst = presence_bits + (size_t)slot * words_per_slot;
+            for (uint32_t k = 0u; k < emit_len; ++k) {
+                const int32_t tok = o_row[k];
+                if (tok >= 0 && (uint32_t)tok < V) {
+                    const uint32_t w = (uint32_t)tok >> 5;
+                    if (w < words_per_slot) {
+                        atomicOr(&dst[w], 1u << ((uint32_t)tok & 31u));
+                    }
+                }
+            }
+        }
+
+        sum_checked  += checked;
+        sum_accepted += accepted;
+    }
+
+    if (total_drafted_acc != nullptr) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_checked  += __shfl_down_sync(0xFFFFFFFFu, sum_checked,  off);
+            sum_accepted += __shfl_down_sync(0xFFFFFFFFu, sum_accepted, off);
+        }
+        if (lane == 0u) {
+            total_drafted_acc[0] = sum_checked;
+            total_drafted_acc[1] = sum_accepted;
+        }
+    }
+}
+
+void launch_spec_accept_mixed_gpu(const float* d_logits,
+                                  const int32_t* d_draft_toks,
+                                  uint32_t draft_stride,
+                                  const Ink2GpuSamplingParam* d_params,
+                                  const uint32_t* d_max_emit,
+                                  uint32_t* d_presence_bits,
+                                  uint32_t words_per_slot,
+                                  int32_t* d_out_tokens,
+                                  uint32_t out_stride,
+                                  uint32_t* d_accept_lens,
+                                  uint32_t* d_total_drafted_acc,
+                                  uint32_t B,
+                                  uint32_t K_ver,
+                                  uint32_t V,
+                                  bool apply_softcap,
+                                  cudaStream_t stream) {
+    if (!d_logits || !d_draft_toks || !d_params || !d_out_tokens || !d_accept_lens ||
+        B == 0u || K_ver == 0u || V == 0u || (size_t)B * K_ver > S21_SPEC_MAX_ROWS) {
+        return;
+    }
+    if (d_presence_bits != nullptr && words_per_slot > 0u) {
+        k_s21_presence_clear_from_params<<<B, 256, 0, stream>>>(
+            d_presence_bits, words_per_slot, d_params);
+    }
+    const uint32_t total_rows = B * K_ver;
+    if (apply_softcap) {
+        k_s21_spec_eval_rows<true><<<total_rows, S21_THREADS, 0, stream>>>(
+            d_logits, d_draft_toks, draft_stride, d_params, d_max_emit,
+            d_presence_bits, words_per_slot, K_ver, V);
+    } else {
+        k_s21_spec_eval_rows<false><<<total_rows, S21_THREADS, 0, stream>>>(
+            d_logits, d_draft_toks, draft_stride, d_params, d_max_emit,
+            d_presence_bits, words_per_slot, K_ver, V);
+    }
+    k_s21_spec_finalize_mixed<<<1, 32, 0, stream>>>(
+        d_params, d_max_emit, d_presence_bits, words_per_slot,
+        d_out_tokens, out_stride, d_accept_lens, d_total_drafted_acc,
+        B, K_ver, V);
+}
+
+/* --- 21D. Zero-Overhead Runtime .svec Activation Steering Kernels (288 threads = 9 warps, H=2304 exact) --- */
+
+static __device__ __forceinline__ void s21_steer_fma_bf16x8(
+    float4& y0, float4& y1, const uint4& u_u4, float coeff)
+{
+    y0.x = fmaf(coeff, bf16x2_lo_f32(u_u4.x), y0.x);
+    y0.y = fmaf(coeff, bf16x2_hi_f32(u_u4.x), y0.y);
+    y0.z = fmaf(coeff, bf16x2_lo_f32(u_u4.y), y0.z);
+    y0.w = fmaf(coeff, bf16x2_hi_f32(u_u4.y), y0.w);
+    y1.x = fmaf(coeff, bf16x2_lo_f32(u_u4.z), y1.x);
+    y1.y = fmaf(coeff, bf16x2_hi_f32(u_u4.z), y1.y);
+    y1.z = fmaf(coeff, bf16x2_lo_f32(u_u4.w), y1.z);
+    y1.w = fmaf(coeff, bf16x2_hi_f32(u_u4.w), y1.w);
+}
+
+template <bool IS_BF16, typename T>
+static __global__ void __launch_bounds__(288) k_s21_svec_steer(
+    T* __restrict__ h_buf,
+    const uint32_t* __restrict__ slot_ids,
+    const Ink2SlotSteeringDev* __restrict__ slot_cfg,
+    const Ink2SteerBank* __restrict__ bank,
+    uint32_t layer_idx,
+    bool is_attn)
+{
+    const uint32_t m    = blockIdx.x;
+    const uint32_t slot = (slot_ids != nullptr) ? slot_ids[m] : 0u;
+    const Ink2SlotSteeringDev cfg = slot_cfg[slot];
+    if (cfg.active == 0u || cfg.vector_id < 0 ||
+        (cfg.proj_scale == 0.0f && cfg.add_scale == 0.0f)) {
+        return;
+    }
+    const uint32_t vid = (uint32_t)cfg.vector_id;
+    if (vid >= bank->num_vecs || vid >= INK2_STEER_MAX_VECS || layer_idx >= 64u) {
+        return;
+    }
+    const Ink2SteerVecDesc& vd = bank->vecs[vid];
+    if (vd.rank == 0u) return;
+    const uint64_t lmask = is_attn ? vd.attn_layer_mask : vd.ffn_layer_mask;
+    const uint64_t lbit  = 1ull << layer_idx;
+    if ((lmask & lbit) == 0ull) return;
+    const __nv_bfloat16* payload = is_attn ? vd.attn_data : vd.ffn_data;
+    if (!payload) return;
+
+    const uint32_t lidx = (uint32_t)__popcll(lmask & (lbit - 1ull));
+    const __nv_bfloat16* u_base = payload + (size_t)lidx * vd.rank * INK2_H;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col8 = tid * 8u;
+
+    __shared__ float s_dot[8][9];
+
+    float4 orig0, orig1;
+    T* row_ptr = h_buf + (size_t)m * INK2_H + col8;
+    if constexpr (IS_BF16) {
+        load_bf16x8_f32(row_ptr, orig0, orig1);
+    } else {
+        orig0 = *(const float4*)(row_ptr);
+        orig1 = *(const float4*)(row_ptr + 4u);
+    }
+
+    float4 out0 = orig0;
+    float4 out1 = orig1;
+
+    if (vd.rank == 1u) {
+        const uint4 u_u4 = __ldg((const uint4*)(u_base + col8));
+        const float p = warp_sum(bf16_oct_dot(u_u4, orig0, orig1));
+        if (lane == 0u) s_dot[0][warp] = p;
+        __syncthreads();
+        const float dot   = sum9(s_dot[0]);
+        const float coeff = cfg.add_scale - cfg.proj_scale * dot;
+        s21_steer_fma_bf16x8(out0, out1, u_u4, coeff);
+    } else {
+        for (uint32_t r0 = 0u; r0 < vd.rank; r0 += 8u) {
+            const uint32_t r_end = (r0 + 8u < vd.rank) ? (r0 + 8u) : vd.rank;
+            const uint32_t r_cnt = r_end - r0;
+            #pragma unroll 1
+            for (uint32_t k = 0u; k < r_cnt; ++k) {
+                const uint4 u_u4 = __ldg((const uint4*)(u_base + (size_t)(r0 + k) * INK2_H + col8));
+                const float p = warp_sum(bf16_oct_dot(u_u4, orig0, orig1));
+                if (lane == 0u) s_dot[k][warp] = p;
+            }
+            __syncthreads();
+            #pragma unroll 1
+            for (uint32_t k = 0u; k < r_cnt; ++k) {
+                const float dot   = sum9(s_dot[k]);
+                const float coeff = cfg.add_scale - cfg.proj_scale * dot;
+                const uint4 u_u4  = __ldg((const uint4*)(u_base + (size_t)(r0 + k) * INK2_H + col8));
+                s21_steer_fma_bf16x8(out0, out1, u_u4, coeff);
+            }
+            if (r_end < vd.rank) __syncthreads();
+        }
+    }
+
+    if constexpr (IS_BF16) {
+        *(uint4*)row_ptr = pack_bf16x8(out0, out1);
+    } else {
+        *(float4*)(row_ptr)      = out0;
+        *(float4*)(row_ptr + 4u) = out1;
+    }
+}
+
+void launch_svec_steer_bf16(__nv_bfloat16* d_h,
+                            const uint32_t* d_slot_ids,
+                            const Ink2SlotSteeringDev* d_slot_cfg,
+                            const Ink2SteerBank* d_bank,
+                            uint32_t layer_idx,
+                            bool is_attn,
+                            uint32_t M,
+                            cudaStream_t stream) {
+    if (!d_h || !d_slot_cfg || !d_bank || M == 0u || layer_idx >= 64u) return;
+    k_s21_svec_steer<true><<<M, 288, 0, stream>>>(
+        d_h, d_slot_ids, d_slot_cfg, d_bank, layer_idx, is_attn);
+}
+
+void launch_svec_steer_f32(float* d_h,
+                           const uint32_t* d_slot_ids,
+                           const Ink2SlotSteeringDev* d_slot_cfg,
+                           const Ink2SteerBank* d_bank,
+                           uint32_t layer_idx,
+                           bool is_attn,
+                           uint32_t M,
+                           cudaStream_t stream) {
+    if (!d_h || !d_slot_cfg || !d_bank || M == 0u || layer_idx >= 64u) return;
+    k_s21_svec_steer<false><<<M, 288, 0, stream>>>(
+        d_h, d_slot_ids, d_slot_cfg, d_bank, layer_idx, is_attn);
+}
+
 } /* namespace ink2 */
 } /* namespace sparkles */

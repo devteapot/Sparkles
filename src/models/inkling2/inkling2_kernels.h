@@ -1318,5 +1318,125 @@ void launch_spec_accept_greedy_k(const int32_t* d_draft_toks,      /* [B * draft
                                  uint32_t K_ver,
                                  cudaStream_t stream);
 
+/* ============================================================================
+ * 21. Zero-D2H GPU Stochastic + Presence-Penalty Sampler, Mixed Batch
+ *     Speculative Rejection, and Runtime .svec Activation Steering Kernels
+ * ============================================================================ */
+
+static constexpr uint32_t INK2_PRESENCE_WORDS = (INK2_VOCAB_UNPADDED + 31u) / 32u; /* 6252 uint32_t words */
+static constexpr uint32_t INK2_STEER_MAX_VECS = 8u; /* matches sparkles::SVEC_MAX_VECTORS */
+
+/* Per-slot GPU sampling parameters (48-byte POD, CUDA-Graph safe) */
+struct Ink2GpuSamplingParam {
+    float    temperature;      /* <= 0.0f or top_k == 1 => exact greedy argmax */
+    float    top_p;            /* (0, 1), >= 1.0f or <= 0.0f disables */
+    float    min_p;            /* (0, 1), <= 0.0f or >= 1.0f disables */
+    float    presence_penalty; /* 0.0f disables; subtracted once per seen token */
+    uint32_t top_k;            /* 0 disables, 1 => greedy, >= 2 => exact top-K */
+    uint32_t slot_id;          /* physical session slot indexing d_presence_bits */
+    uint64_t seed;             /* Philox-4x32-10 key */
+    uint64_t counter;          /* Philox-4x32-10 base counter */
+    uint8_t  presence_reset;   /* non-zero => clear d_presence_bits[slot_id] before sampling */
+    uint8_t  pad[7];
+};
+
+/* 21A. GPU Presence-Penalty Bitset Operations (6252 uint32_t words per slot) */
+void launch_presence_clear_slots(uint32_t* d_presence_bits,
+                                 uint32_t words_per_slot,
+                                 const uint32_t* d_slot_ids,
+                                 const uint8_t* d_reset_flags,
+                                 uint32_t B,
+                                 cudaStream_t stream);
+
+void launch_presence_mark_tokens(uint32_t* d_presence_bits,
+                                 uint32_t words_per_slot,
+                                 const uint32_t* d_slot_ids,
+                                 const int32_t* d_tokens,
+                                 const uint32_t* d_counts,
+                                 uint32_t tok_stride,
+                                 uint32_t B,
+                                 uint32_t vocab_size,
+                                 cudaStream_t stream);
+
+/* 21B. Zero-D2H GPU Unified Sampler (softcap + presence + greedy / top-k / min-p / top-p + Philox-4x32-10) */
+void launch_sample_logits_gpu(const float* d_logits,               /* [B, V] */
+                              const Ink2GpuSamplingParam* d_params,/* [B] */
+                              uint32_t* d_presence_bits,           /* [max_batch * words_per_slot] or nullptr */
+                              uint32_t words_per_slot,
+                              int32_t* d_out_tokens,               /* [B] */
+                              uint32_t B,
+                              uint32_t V,
+                              bool apply_softcap,
+                              bool mark_presence,
+                              cudaStream_t stream);
+
+/* 21C. Zero-D2H GPU Mixed Speculative Acceptance & Rejection (B in [1..32], K_ver in [1..16]).
+ * Supports heterogeneous greedy + stochastic rows, softcap, reply presence bitset + progressive
+ * wave-accepted presence, Philox-4x32-10 (counter+2k accept, counter+2k+1 residual, counter+2*checked bonus),
+ * and writes wave totals [0]=sum(checked), [1]=sum(accepted) matching launch_spec_accept_greedy_k.
+ * Updates d_presence_bits[slot_id] ONLY for emitted tokens (never rejected drafts). */
+void launch_spec_accept_mixed_gpu(const float* d_logits,               /* [B * K_ver, V] */
+                                  const int32_t* d_draft_toks,         /* [B * draft_stride] */
+                                  uint32_t draft_stride,               /* 8 or 16 */
+                                  const Ink2GpuSamplingParam* d_params,/* [B] */
+                                  const uint32_t* d_max_emit,          /* [B] (optional; nullptr -> K_ver) */
+                                  uint32_t* d_presence_bits,           /* [max_batch * words_per_slot] or nullptr */
+                                  uint32_t words_per_slot,
+                                  int32_t* d_out_tokens,               /* [B * out_stride] */
+                                  uint32_t out_stride,                 /* 8 or 16 */
+                                  uint32_t* d_accept_lens,             /* [B] */
+                                  uint32_t* d_total_drafted_acc,       /* [2] optional */
+                                  uint32_t B,
+                                  uint32_t K_ver,
+                                  uint32_t V,
+                                  bool apply_softcap,
+                                  cudaStream_t stream);
+
+/* 21D. Zero-Overhead Runtime .svec Activation Steering Kernels (matches src/core/steering_svec.h) */
+struct alignas(16) Ink2SlotSteeringDev {
+    int32_t vector_id;   /* -1 = inactive, 0..INK2_STEER_MAX_VECS-1 */
+    float   proj_scale;  /* directional projection scale (0.0f disables) */
+    float   add_scale;   /* additive steering scale (0.0f disables) */
+    uint8_t active;      /* 1 = active, 0 = paused/inactive */
+    uint8_t pad[3];
+};
+
+struct Ink2SteerVecDesc {
+    const __nv_bfloat16* ffn_data;        /* [popcount(ffn_layer_mask),  rank, INK2_H] BF16 */
+    const __nv_bfloat16* attn_data;       /* [popcount(attn_layer_mask), rank, INK2_H] BF16 */
+    uint64_t             ffn_layer_mask;  /* bit l => logical layer l in [0..47] */
+    uint64_t             attn_layer_mask; /* bit l => logical layer l in [0..47] */
+    uint32_t             rank;            /* >= 1 (supports 1, 4, 8, ...) */
+    uint32_t             pad;
+};
+
+struct Ink2SteerBank {
+    uint32_t         num_vecs;
+    uint32_t         pad;
+    uint64_t         union_ffn_mask;
+    uint64_t         union_attn_mask;
+    Ink2SteerVecDesc vecs[INK2_STEER_MAX_VECS];
+};
+
+/* Applies h <- h + sum_{r=0}^{rank-1} (add_scale - proj_scale * <h, U_r>) * U_r in FP32.
+ * Inactive slots or untargeted layers return immediately with zero global writes. */
+void launch_svec_steer_bf16(__nv_bfloat16* d_h,                    /* [M, INK2_H] in-place */
+                            const uint32_t* d_slot_ids,            /* [M] (or nullptr -> slot 0) */
+                            const Ink2SlotSteeringDev* d_slot_cfg, /* [max_batch] */
+                            const Ink2SteerBank* d_bank,           /* device bank (nullptr -> no-op) */
+                            uint32_t layer_idx,                    /* logical layer 0..47 */
+                            bool is_attn,                          /* false = FFN hook, true = Attn hook */
+                            uint32_t M,
+                            cudaStream_t stream);
+
+void launch_svec_steer_f32(float* d_h,                             /* [M, INK2_H] in-place */
+                           const uint32_t* d_slot_ids,             /* [M] (or nullptr -> slot 0) */
+                           const Ink2SlotSteeringDev* d_slot_cfg,  /* [max_batch] */
+                           const Ink2SteerBank* d_bank,            /* device bank (nullptr -> no-op) */
+                           uint32_t layer_idx,                     /* logical layer 0..47 */
+                           bool is_attn,                           /* false = FFN hook, true = Attn hook */
+                           uint32_t M,
+                           cudaStream_t stream);
+
 } /* namespace ink2 */
 } /* namespace sparkles */
