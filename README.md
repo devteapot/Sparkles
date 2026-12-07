@@ -9,27 +9,38 @@ Sparkles is a zero-dependency C++17 and CUDA 13.5 inference engine and HTTP/SSE 
 
 ---
 
-## Performance at a glance (`v1.5.0` on DGX Spark GB10)
+## Metrics at a glance (`v1.5.0` on DGX Spark GB10)
 
-### Measurement conditions
+Measured uncontested on NVIDIA DGX Spark GB10 (`sm_121a`, 48 SMs, 119.6 GiB unified LPDDR5X, `255 to 259 GB/s` DRAM, CUDA 13.5) with canonical Block-16 GPTQ checkpoint `qwen4_recipe_b_plus_h2.q4gb10` (`21.7 GB`, `2.60 GB` active/token, `~100.3 tok/s` DRAM ceiling) and zero-flag defaults (`temperature = 0.0` unless noted).
 
-- **Hardware**: NVIDIA DGX Spark GB10 (`sm_121a`, 48 SMs, 24 MiB L2, 119.6 GiB unified LPDDR5X, measured `255 to 259 GB/s` `cudaMalloc` DRAM bandwidth, CUDA 13.5, cuBLASLt 13.10).
-- **Checkpoint and active bytes**: Canonical Block-16 reverse-Cholesky GPTQ checkpoint `qwen4_recipe_b_plus_h2.q4gb10` (`21.7 GB`) with zero-flag defaults (`--kv-nvfp4 --indexer-fp8 --gdn-state-bf16`, FP8 PLE, chained 2-step DFlash2, `B=32` Batched MTP-1). Active weights and state read per decoded token total `2.60 GB`, placing the GB10 physical DRAM bandwidth ceiling at `~100.3 tok/s`.
-- **Protocol**: Uncontested single-process measurements with greedy decoding (`temperature = 0.0`) unless noted, exact prompt and output lengths listed per row, plus live multi-turn HTTP/SSE agentic runs (`seed = 42`).
+### Throughput and scaling (`tok/s`)
 
-### Headline metrics
+| Workload | Plain | Speculative (`DFlash2` / `MTP-1`) | Reference or notes |
+|---|---:|---:|---|
+| `c1` decode (`128t` to `400t`) | `81.3` (`81.1%` DRAM) | `98.0` prose / `175.4` code / `182.6` math / `261.9` JSON | `52.9` vLLM, `178.7` SGLang, `33.9 to 66.2` `ds4` |
+| `c4` concurrent decode (`400t`) | - | `216` prose / `461` code / `776` JSON | Chained 2-step DFlash2 (`B=1..4`) |
+| `c4` / `c8` at `128K` context | `232.6` / `352.6` agg | - | Multi-block parallel QSA top-K (`3.4x` kernel) |
+| `c32` concurrent decode (`64t`) | - | `627.2` HTTP / `700.3` engine / `753.4` E2E | Batched MTP-1 (`B=5..32`), `lazy_graph_captures = 0` |
+| Prefill (`8K` / `128K` / `512K` / `1M`) | `8,359` / `8,767` / `8,620` / `8,604` | - | `1,047,000` tok in `121.7 s` (`-1.86%` `128K` to `1M`) |
+| `1M` decode (`c1`) | `73.6` | `136.9` (live OpenCode) | `4/4` needles PASS (`M9X4V7KP` at `1M`) |
 
-| Dimension | Sparkles `v1.5.0` | Context and reference comparison |
+### Latency, memory, and startup
+
+| Metric | Sparkles `v1.5.0` | Baseline or trade-off |
 |---|---|---|
-| Plain decode (`c1`, `128t`, spec off) | `81.3 tok/s` (`81.1%` physical DRAM) | `52.9` vLLM (MTP-1), `33.9 to 36.7` `ds4` |
-| Speculative decode (`c1`, chained DFlash2) | `98.0` prose, `108.2` multilingual, `112.7` chat, `175.4` code (`400t`), `182.6` math (`256t`), `261.9` JSON | Full domain range (not JSON only); `56.9` vLLM, `178.7` SGLang, `44.6 to 66.2` `ds4` |
-| Concurrent decode (`c4` to `c32`, 1 server) | `c4` `216` prose / `461` code / `776` JSON; `128K` `c4` `232.6` / `c8` `352.6`; `c32` `627.2` live HTTP / `700.3` engine / `753.4` E2E | Single server with automatic `DFlash2` (`B=1..4`) and `MTP-1` (`B=5..32`), `lazy_graph_captures = 0` |
-| Long-context prefill (`128K` to `1M`, `c8192`) | `8,767` (`128K`), `8,682` (`256K`), `8,620` (`512K`), `8,604 tok/s` (`1,047,000` tok in `121.69 s`) | Only `1.86%` drop across `8x` context; `73.6 tok/s` `1M` plain decode; `4/4` needles PASS (`M9X4V7KP` at `1M`) |
-| Mixed prefill and decode (`2x58.7K + 4dec + 1 short`) | `415.6 ms` short TTFT, `297.0 ms` ITL p99 | `-53.3%` TTFT and `-46.2%` ITL p99 via Sarathi-style piggybacking |
-| Disk prefix cache (`--kv-disk-dir`) across restart | `32K` TTFT `4.01 s` to `0.51 s` (`7.86x`); `128K` TTFT `18.83 s` to `1.09 s` (`17.33x`) | Full server restart with CRC32 verification and `100%` exact output parity |
-| Memory footprint and startup (resident vs `--ple-disk`) | Resident: `60.75 GB` (`1M`, `c32`) / `52.88 GB` (`32K`), `~3.5 s` warm (`18.31 s` cold). `--ple-disk`: `40.28 GB` (`-20.47 GB`), `9.02 s` cold (`2.03x`) | `--ple-disk` stays within `0.7%` prefill and `2.6%` DFlash2 decode (`170.7` code, `0.000e+00` max logit diff); SGLang `~90 GiB` / `~525 s`, vLLM `~110 s` |
-| Paired quality vs 110 GB BF16 (`344` items, greedy) | `88.37%` pooled (`304/344`): HumanEval `95.12%`, GSM8K `95.00%`, MMLU-Pro `77.14%`, IFEval `74.00%` | BF16 reference: `86.63%` (`298/344`: `92.07%`, `98.33%`, `75.71%`, `70.00%`), McNemar `p = 0.3616`, `~20x` faster (`307 to 326` vs `15.27 tok/s`) |
-| Real 4-tier OpenCode agentic gate (`seed = 42`) | `24/24` coding tasks pass `unittest`, `219/219` valid tool calls, `136.9 tok/s` `1M` decode (`179.4 s` wall) | Single zero-flag server across `burst c8`, `128k c10`, `256k c5`, `1m c1` with `0` restarts, `0` HTTP 5xx, and `0` leaks |
+| Mixed prefill + decode (`2x58.7K + 4dec`) | `415.6 ms` short TTFT / `297.0 ms` ITL p99 | `-53.3%` TTFT and `-46.2%` ITL p99 (Sarathi piggybacking) |
+| Disk prefix cache restart (`--kv-disk-dir`) | `0.51 s` (`32K`) / `1.09 s` (`128K`) TTFT | `7.86x` / `17.33x` faster than cold prefill (`100%` exact) |
+| Resident server UMA (`1M` / `32K`, `c32`) | `60.75 GB` / `52.88 GB`, `~3.5 s` warm (`18.3 s` cold) | SGLang `~90 GiB` / `~525 s`, vLLM `~110 s` |
+| Low-memory `--ple-disk` (`1M`, `c32`) | `40.28 GB`, `9.02 s` cold boot (`2.03x`) | `-20.47 GB` UMA, `170.7` code DFlash2 (`0.000e+00` logit diff) |
+
+### Quality and reliability
+
+| Gate | Sparkles `v1.5.0` (H2 NVFP4) | Reference or requirement |
+|---|---|---|
+| Paired quality (`344` items, greedy) | `88.37%` pooled (`304/344`) | `86.63%` 110 GB BF16 (`p = 0.3616`, `~20x` faster) |
+| Per-suite parity (HumanEval / GSM8K / MMLU-Pro / IFEval) | `95.1%` / `95.0%` / `77.1%` / `74.0%` | BF16: `92.1%` / `98.3%` / `75.7%` / `70.0%` |
+| 4-tier live OpenCode gate (`burst`, `128k`, `256k`, `1m`) | `24/24` `unittest`, `219/219` valid tools | Single zero-flag server, `0` restarts, `0` 5xx, `0` leaks |
+| Build and `compute-sanitizer` certification | `0` warnings, `0` spills, `0` ABI `CALL.REL` | `0` errors/leaks (`memcheck`, `initcheck`, `racecheck`) |
 
 Full cross-engine tables, per-prompt breakdowns, Sprint 16 micro-benchmarks, and reproducible CLI commands are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
