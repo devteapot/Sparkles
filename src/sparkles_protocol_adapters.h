@@ -11,6 +11,8 @@
  *      and incremental SSE state machine.
  */
 
+#include "core/sparkles_backend.h"
+#include "core/sparkles_image.h"
 #include "core/sparkles_tokenizer.h"
 #include "core/sparkles_types.h"
 #include "sparkles_json.h"
@@ -41,6 +43,109 @@ using ToolReplayLookupFn = std::function<bool(const std::string& call_id,
                                               size_t remaining_bytes,
                                               std::string& out_xml,
                                               bool& budget_exceeded)>;
+
+/* Safe multimodal request limits (raw base64 strings are NEVER counted against total_text_bytes). */
+static constexpr size_t MAX_IMAGES_PER_REQUEST  = 16u;
+static constexpr size_t MAX_IMAGE_DECODED_BYTES = 24u * 1024u * 1024u; /* 24 MB */
+
+static inline bool extract_image_url_field(const JsonValue& item,
+                                           bool allow_bare_url,
+                                           std::string& out_url,
+                                           std::string& err) {
+    out_url.clear();
+    const JsonValue* iu = item.get("image_url");
+    if (iu && !iu->is_null()) {
+        if (iu->is_string()) {
+            out_url = iu->sval;
+            return true;
+        }
+        if (iu->is_object()) {
+            const JsonValue* uv = iu->get("url");
+            if (uv && uv->is_string()) {
+                out_url = uv->sval;
+                return true;
+            }
+            err = "'image_url.url' must be a string";
+            return false;
+        }
+        err = "'image_url' must be a string or an object with a string 'url'";
+        return false;
+    }
+    if (allow_bare_url) {
+        const JsonValue* uv = item.get("url");
+        if (uv && uv->is_string()) {
+            out_url = uv->sval;
+            return true;
+        }
+    }
+    err = allow_bare_url
+        ? "Image content part requires 'image_url' or 'url'"
+        : "Image content part requires 'image_url'";
+    return false;
+}
+
+static inline bool prepare_image_from_data_uri(const std::string& uri,
+                                               const SparklesBackend* backend,
+                                               size_t& image_count,
+                                               ImageSpanPayload& out_payload,
+                                               std::string& err) {
+    if (!backend || !backend->caps().has_vision) {
+        err = "This model does not support image inputs";
+        return false;
+    }
+    if (image_count >= MAX_IMAGES_PER_REQUEST) {
+        err = "Request exceeds maximum of 16 images";
+        return false;
+    }
+    std::vector<uint8_t> raw;
+    std::string mime;
+    if (!sparkles::parse_image_data_uri(uri, raw, mime, MAX_IMAGE_DECODED_BYTES, err)) {
+        return false;
+    }
+    if (!backend->prepare_image(raw.data(), raw.size(), out_payload, err)) {
+        return false;
+    }
+    ++image_count;
+    return true;
+}
+
+static inline bool prepare_image_from_base64(const std::string& b64_data,
+                                             const std::string& media_type,
+                                             const SparklesBackend* backend,
+                                             size_t& image_count,
+                                             ImageSpanPayload& out_payload,
+                                             std::string& err) {
+    if (!backend || !backend->caps().has_vision) {
+        err = "This model does not support image inputs";
+        return false;
+    }
+    if (image_count >= MAX_IMAGES_PER_REQUEST) {
+        err = "Request exceeds maximum of 16 images";
+        return false;
+    }
+    std::string lower_mt;
+    lower_mt.reserve(media_type.size());
+    for (char c : media_type) {
+        lower_mt.push_back((c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c);
+    }
+    if (lower_mt.size() <= 6u || lower_mt.compare(0u, 6u, "image/") != 0) {
+        err = "Unsupported image media_type (expected image/*)";
+        return false;
+    }
+    std::vector<uint8_t> raw;
+    if (!sparkles::decode_base64(b64_data, raw, MAX_IMAGE_DECODED_BYTES, err)) {
+        return false;
+    }
+    if (raw.empty()) {
+        err = "Empty base64 image data";
+        return false;
+    }
+    if (!backend->prepare_image(raw.data(), raw.size(), out_payload, err)) {
+        return false;
+    }
+    ++image_count;
+    return true;
+}
 
 /* ============================================================================
  * 1. JSON & Sampling Preset Helpers
@@ -360,14 +465,39 @@ public:
 private:
     static size_t estimate_bytes(const StoredResponseHistory& h) {
         size_t b = h.response_id.size() + h.model.size() + h.instructions.size() + 256u;
+        size_t img_bytes = 0u;
         for (const auto& m : h.messages) {
             b += m.role.size() + m.content.size() + m.reasoning_content.size() + m.tool_call_id.size() + 64u;
             for (const auto& tc : m.tool_calls) {
                 b += tc.id.size() + tc.name.size() + tc.raw_xml_override.size() + 32u;
                 for (const auto& kv : tc.arguments) b += kv.first.size() + kv.second.size();
             }
+            for (const auto& p : m.parts) {
+                b += p.text.size() + 64u;
+                if (p.kind == ChatContentPart::Kind::IMAGE) {
+                    const uint64_t grid_patches =
+                        (uint64_t)p.image.meta.grid_t *
+                        (uint64_t)p.image.meta.grid_h *
+                        (uint64_t)p.image.meta.grid_w;
+                    const uint64_t patch_bytes = (grid_patches > 0ull)
+                        ? (grid_patches * 1536ull * sizeof(float))
+                        : ((uint64_t)p.image.meta.tok_len * 24576ull);
+                    const uint64_t per_img = patch_bytes + sizeof(ImageSpanPayload);
+                    if (per_img > std::numeric_limits<size_t>::max() - img_bytes) {
+                        return std::numeric_limits<size_t>::max();
+                    }
+                    img_bytes += (size_t)per_img;
+                }
+            }
         }
-        return b * 2u; /* conservative accounting including jinja_messages mirror */
+        if (b > std::numeric_limits<size_t>::max() / 2u) {
+            return std::numeric_limits<size_t>::max();
+        }
+        const size_t text_total = b * 2u; /* conservative accounting including jinja_messages mirror */
+        if (img_bytes > std::numeric_limits<size_t>::max() - text_total) {
+            return std::numeric_limits<size_t>::max();
+        }
+        return text_total + img_bytes;
     }
 
     struct Entry {
@@ -425,6 +555,7 @@ struct AnthropicParsedRequest {
     bool                     stream = false;
     bool                     ignore_eos = false;
     bool                     use_card_defaults = false;
+    bool                     has_images = false;
 };
 
 static inline bool parse_anthropic_tools_and_choice(const JsonValue& body,
@@ -596,7 +727,8 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                                                     bool server_card_defaults,
                                                     const ToolReplayLookupFn& replay_lookup,
                                                     AnthropicParsedRequest& out,
-                                                    std::string& err) {
+                                                    std::string& err,
+                                                    const SparklesBackend* backend = nullptr) {
     out = AnthropicParsedRequest{};
     out.jinja_msgs.type = JsonValue::ARRAY;
     out.model = body.str_or("model", default_model);
@@ -632,11 +764,36 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
 
     const size_t max_prompt_bytes = (size_t)max_ctx * 16u;
     size_t total_text_bytes = 0u;
+    size_t image_count = 0u;
     for (const auto& tj : out.tools_json) total_text_bytes += tj.size();
     if (total_text_bytes > max_prompt_bytes) {
         err = "Tool definitions byte length exceeds context limit";
         return false;
     }
+
+    auto parse_anthropic_image_block = [&](const JsonValue& blk, ImageSpanPayload& out_payload) -> bool {
+        const JsonValue* src = blk.get("source");
+        if (!src || !src->is_object()) {
+            err = "'image' block requires object 'source'";
+            return false;
+        }
+        const JsonValue* st = src->get("type");
+        if (!st || !st->is_string() || st->sval != "base64") {
+            err = "Only base64 image sources (source.type='base64') are supported";
+            return false;
+        }
+        const JsonValue* mt = src->get("media_type");
+        if (!mt || !mt->is_string() || mt->sval.empty()) {
+            err = "'image.source.media_type' must be a non-empty string";
+            return false;
+        }
+        const JsonValue* dv = src->get("data");
+        if (!dv || !dv->is_string() || dv->sval.empty()) {
+            err = "'image.source.data' must be a non-empty base64 string";
+            return false;
+        }
+        return prepare_image_from_base64(dv->sval, mt->sval, backend, image_count, out_payload, err);
+    };
 
     /* Optional system prompt (string or array of text blocks) */
     if (const JsonValue* sysv = body.get("system")) {
@@ -799,9 +956,11 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
             out.jinja_msgs.arr.push_back(make_jinja_message(cm, &jinja_tcs));
             out.messages.push_back(std::move(cm));
         } else {
-            /* User message: may contain tool_result blocks and/or text blocks */
+            /* User message: may contain tool_result, text, and/or image blocks */
             std::vector<ChatMessage> tool_msgs;
             std::string user_text;
+            std::vector<ChatContentPart> user_parts;
+            bool user_has_image = false;
             for (const auto& blk : content_v->arr) {
                 if (!blk.is_object()) {
                     err = "Content block must be an object";
@@ -821,6 +980,24 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                     total_text_bytes += tv->sval.size();
                     if (!user_text.empty() && !tv->sval.empty()) user_text += "\n";
                     user_text += tv->sval;
+                    if (!user_parts.empty() && user_parts.back().kind == ChatContentPart::Kind::TEXT) {
+                        if (!user_parts.back().text.empty() && !tv->sval.empty()) user_parts.back().text += "\n";
+                        user_parts.back().text += tv->sval;
+                    } else {
+                        ChatContentPart p{};
+                        p.kind = ChatContentPart::Kind::TEXT;
+                        p.text = tv->sval;
+                        user_parts.push_back(std::move(p));
+                    }
+                } else if (bt == "image") {
+                    ImageSpanPayload payload{};
+                    if (!parse_anthropic_image_block(blk, payload)) return false;
+                    ChatContentPart p{};
+                    p.kind  = ChatContentPart::Kind::IMAGE;
+                    p.image = std::move(payload);
+                    user_parts.push_back(std::move(p));
+                    user_has_image = true;
+                    out.has_images = true;
                 } else if (bt == "tool_result") {
                     const JsonValue* tid = blk.get("tool_use_id");
                     if (!tid || !tid->is_string() || tid->sval.empty()) {
@@ -828,6 +1005,8 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                         return false;
                     }
                     std::string res_text;
+                    std::vector<ChatContentPart> tr_parts;
+                    bool tr_has_image = false;
                     if (const JsonValue* rc = blk.get("content")) {
                         if (rc->is_string()) {
                             res_text = rc->sval;
@@ -841,8 +1020,34 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                                     }
                                     if (!res_text.empty() && !stv->sval.empty()) res_text += "\n";
                                     res_text += stv->sval;
+                                    if (!tr_parts.empty() && tr_parts.back().kind == ChatContentPart::Kind::TEXT) {
+                                        if (!tr_parts.back().text.empty() && !stv->sval.empty()) tr_parts.back().text += "\n";
+                                        tr_parts.back().text += stv->sval;
+                                    } else {
+                                        ChatContentPart p{};
+                                        p.kind = ChatContentPart::Kind::TEXT;
+                                        p.text = stv->sval;
+                                        tr_parts.push_back(std::move(p));
+                                    }
+                                } else if (sub.is_object() && sub.str_or("type") == "image") {
+                                    ImageSpanPayload payload{};
+                                    if (!parse_anthropic_image_block(sub, payload)) return false;
+                                    ChatContentPart p{};
+                                    p.kind  = ChatContentPart::Kind::IMAGE;
+                                    p.image = std::move(payload);
+                                    tr_parts.push_back(std::move(p));
+                                    tr_has_image   = true;
+                                    out.has_images = true;
                                 } else if (sub.is_string()) {
                                     res_text += sub.sval;
+                                    if (!tr_parts.empty() && tr_parts.back().kind == ChatContentPart::Kind::TEXT) {
+                                        tr_parts.back().text += sub.sval;
+                                    } else {
+                                        ChatContentPart p{};
+                                        p.kind = ChatContentPart::Kind::TEXT;
+                                        p.text = sub.sval;
+                                        tr_parts.push_back(std::move(p));
+                                    }
                                 } else {
                                     err = "Unsupported block inside 'tool_result.content'";
                                     return false;
@@ -852,8 +1057,20 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                             res_text = rc->to_json(false);
                         }
                     }
-                    if (blk.bool_or("is_error", false) && !res_text.empty()) {
-                        res_text = "Error: " + res_text;
+                    if (blk.bool_or("is_error", false)) {
+                        if (!res_text.empty()) {
+                            res_text = "Error: " + res_text;
+                        }
+                        if (tr_has_image) {
+                            if (!tr_parts.empty() && tr_parts[0].kind == ChatContentPart::Kind::TEXT) {
+                                tr_parts[0].text = "Error: " + tr_parts[0].text;
+                            } else {
+                                ChatContentPart ep{};
+                                ep.kind = ChatContentPart::Kind::TEXT;
+                                ep.text = "Error: ";
+                                tr_parts.insert(tr_parts.begin(), std::move(ep));
+                            }
+                        }
                     }
                     if (tid->sval.size() + res_text.size() > max_prompt_bytes - total_text_bytes) {
                         err = "Prompt byte length exceeds context limit";
@@ -864,6 +1081,7 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                     tm.role = "tool";
                     tm.tool_call_id = tid->sval;
                     tm.content = std::move(res_text);
+                    if (tr_has_image) tm.parts = std::move(tr_parts);
                     tool_msgs.push_back(std::move(tm));
                 } else {
                     err = "Unsupported user content block type: '" + bt + "'";
@@ -874,10 +1092,11 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
                 out.jinja_msgs.arr.push_back(make_jinja_message(tm));
                 out.messages.push_back(std::move(tm));
             }
-            if (!user_text.empty() || tool_msgs.empty()) {
+            if (!user_text.empty() || user_has_image || tool_msgs.empty()) {
                 ChatMessage um{};
                 um.role = "user";
                 um.content = std::move(user_text);
+                if (user_has_image) um.parts = std::move(user_parts);
                 out.jinja_msgs.arr.push_back(make_jinja_message(um));
                 out.messages.push_back(std::move(um));
             }
@@ -1191,16 +1410,39 @@ struct ResponsesParsedRequest {
     bool                     stream = false;
     bool                     ignore_eos = false;
     bool                     use_card_defaults = false;
+    bool                     has_images = false;
 };
 
-static inline bool extract_responses_item_text(const JsonValue* cv, std::string& out, std::string& err) {
-    out.clear();
+static inline bool extract_responses_item_content(const JsonValue* cv,
+                                                  const SparklesBackend* backend,
+                                                  size_t& image_count,
+                                                  std::string& out_text,
+                                                  std::vector<ChatContentPart>& out_parts,
+                                                  bool& out_has_image,
+                                                  std::string& err,
+                                                  bool allow_images = true) {
+    out_text.clear();
+    out_parts.clear();
+    out_has_image = false;
     if (!cv || cv->is_null()) return true;
-    if (cv->is_string()) { out = cv->sval; return true; }
+    if (cv->is_string()) { out_text = cv->sval; return true; }
     if (cv->is_array()) {
+        std::vector<ChatContentPart> parts;
+        bool has_img = false;
+        auto push_text_part = [&](const std::string& s) {
+            out_text += s;
+            if (!parts.empty() && parts.back().kind == ChatContentPart::Kind::TEXT) {
+                parts.back().text += s;
+            } else {
+                ChatContentPart p{};
+                p.kind = ChatContentPart::Kind::TEXT;
+                p.text = s;
+                parts.push_back(std::move(p));
+            }
+        };
         for (const auto& part : cv->arr) {
             if (part.is_string()) {
-                out += part.sval;
+                push_text_part(part.sval);
             } else if (part.is_object()) {
                 const std::string pt = part.str_or("type");
                 if (pt == "input_text" || pt == "output_text" || pt == "text" || pt == "summary_text") {
@@ -1209,7 +1451,25 @@ static inline bool extract_responses_item_text(const JsonValue* cv, std::string&
                         err = "Responses content part '" + pt + "' requires string 'text'";
                         return false;
                     }
-                    out += tv->sval;
+                    push_text_part(tv->sval);
+                } else if (pt == "input_image" || pt == "image_url" || pt == "image") {
+                    if (!allow_images) {
+                        err = "Image content parts are not supported in assistant messages";
+                        return false;
+                    }
+                    std::string url;
+                    if (!extract_image_url_field(part, pt != "image_url", url, err)) {
+                        return false;
+                    }
+                    ImageSpanPayload payload{};
+                    if (!prepare_image_from_data_uri(url, backend, image_count, payload, err)) {
+                        return false;
+                    }
+                    ChatContentPart p{};
+                    p.kind  = ChatContentPart::Kind::IMAGE;
+                    p.image = std::move(payload);
+                    parts.push_back(std::move(p));
+                    has_img = true;
                 } else {
                     err = "Unsupported Responses content part type: '" + pt + "'";
                     return false;
@@ -1218,6 +1478,10 @@ static inline bool extract_responses_item_text(const JsonValue* cv, std::string&
                 err = "Invalid element in message 'content' array";
                 return false;
             }
+        }
+        if (has_img) {
+            out_parts = std::move(parts);
+            out_has_image = true;
         }
         return true;
     }
@@ -1370,7 +1634,8 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
                                                   const ResponseContinuationStore* cont_store,
                                                   const ToolReplayLookupFn& replay_lookup,
                                                   ResponsesParsedRequest& out,
-                                                  std::string& err) {
+                                                  std::string& err,
+                                                  const SparklesBackend* backend = nullptr) {
     out = ResponsesParsedRequest{};
     out.jinja_msgs.type = JsonValue::ARRAY;
     out.model = body.str_or("model", default_model);
@@ -1386,10 +1651,13 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
 
     const size_t max_prompt_bytes = (size_t)max_ctx * 16u;
     size_t total_text_bytes = 0u;
-    for (const auto& tj : out.tools_json) total_text_bytes += tj.size();
-    if (total_text_bytes > max_prompt_bytes) {
-        err = "Tool definitions byte length exceeds context limit";
-        return false;
+    size_t image_count = 0u;
+    for (const auto& tj : out.tools_json) {
+        if (tj.size() > max_prompt_bytes - total_text_bytes) {
+            err = "Tool definitions byte length exceeds context limit";
+            return false;
+        }
+        total_text_bytes += tj.size();
     }
 
     /* Optional previous_response_id continuation */
@@ -1409,7 +1677,26 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
             out.messages = std::move(prev.messages);
             out.jinja_msgs.arr = std::move(prev.jinja_messages);
             for (const auto& m : out.messages) {
-                total_text_bytes += m.content.size() + m.reasoning_content.size() + m.tool_call_id.size();
+                const size_t parts_sz[3] = {
+                    m.content.size(), m.reasoning_content.size(), m.tool_call_id.size()
+                };
+                for (size_t sz : parts_sz) {
+                    if (sz > max_prompt_bytes - total_text_bytes) {
+                        err = "Prompt byte length exceeds context limit";
+                        return false;
+                    }
+                    total_text_bytes += sz;
+                }
+                for (const auto& p : m.parts) {
+                    if (p.kind == ChatContentPart::Kind::IMAGE) {
+                        ++image_count;
+                        out.has_images = true;
+                    }
+                }
+            }
+            if (total_text_bytes > max_prompt_bytes) {
+                err = "Prompt byte length exceeds context limit";
+                return false;
             }
         }
     }
@@ -1433,8 +1720,14 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
                 sm.content = out.instructions;
                 JsonValue jsm = make_jinja_message(sm);
                 if (!out.messages.empty() && out.messages[0].role == "system") {
+                    for (const auto& p : out.messages[0].parts) {
+                        if (p.kind == ChatContentPart::Kind::IMAGE && image_count > 0u) {
+                            --image_count;
+                        }
+                    }
                     out.messages[0] = std::move(sm);
                     if (!out.jinja_msgs.arr.empty()) out.jinja_msgs.arr[0] = std::move(jsm);
+                    out.has_images = (image_count > 0u);
                 } else {
                     out.messages.insert(out.messages.begin(), std::move(sm));
                     out.jinja_msgs.arr.insert(out.jinja_msgs.arr.begin(), std::move(jsm));
@@ -1587,9 +1880,18 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
                     return false;
                 }
                 std::string text;
-                if (!extract_responses_item_text(item.get("content"), text, err)) {
+                std::vector<ChatContentPart> parts;
+                bool msg_has_image = false;
+                if (!extract_responses_item_content(item.get("content"), backend, image_count,
+                                                    text, parts, msg_has_image, err,
+                                                    role != "assistant")) {
                     return false;
                 }
+                if (msg_has_image && role == "assistant") {
+                    err = "Image content parts are not supported in assistant messages";
+                    return false;
+                }
+                if (msg_has_image) out.has_images = true;
                 if (text.size() > max_prompt_bytes - total_text_bytes) {
                     err = "Prompt byte length exceeds context limit";
                     return false;
@@ -1606,6 +1908,7 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
                     ChatMessage cm{};
                     cm.role = role;
                     cm.content = std::move(text);
+                    if (msg_has_image) cm.parts = std::move(parts);
                     out.jinja_msgs.arr.push_back(make_jinja_message(cm));
                     out.messages.push_back(std::move(cm));
                 }

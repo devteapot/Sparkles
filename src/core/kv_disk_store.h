@@ -51,6 +51,7 @@ static constexpr uint32_t SKV_FORMAT_VERSION   = 1u;
 static constexpr uint32_t SKV_FLAG_HAS_MTP     = 1u << 0;
 static constexpr uint32_t SKV_FLAG_HAS_BLOCK   = 1u << 1;
 static constexpr uint32_t SKV_FLAG_IS_PERIODIC = 1u << 2;
+static constexpr uint32_t SKV_FLAG_HAS_MEDIA   = 1u << 3;
 
 static constexpr double   SKV_HIT_HALF_LIFE_SEC      = 6.0 * 3600.0; /* 6 hours */
 static constexpr double   SKV_MIN_EFFECTIVE_HITS     = 0.01;
@@ -79,7 +80,17 @@ struct __attribute__((packed)) SkvFileHeader {
     int32_t  steer_vector_id;     /* 100: -1 if unsteered */
     int32_t  steer_q_proj;        /* 104: quantized proj scale */
     int32_t  steer_q_add;         /* 108: quantized add scale */
-    uint32_t reserved[4];         /* 112..127: zero-filled */
+    uint32_t reserved[4];         /* 112..127: [0..1]=media_hash (u64 LE), [2]=image_count (u32), [3]=0 */
+
+    uint64_t get_media_hash() const {
+        return (uint64_t)reserved[0] | ((uint64_t)reserved[1] << 32u);
+    }
+    void set_media_hash(uint64_t h) {
+        reserved[0] = (uint32_t)(h & 0xFFFFFFFFull);
+        reserved[1] = (uint32_t)(h >> 32u);
+    }
+    uint32_t get_image_count() const { return reserved[2]; }
+    void set_image_count(uint32_t n) { reserved[2] = n; }
 };
 static_assert(sizeof(SkvFileHeader) == 128u, "SkvFileHeader must be 128 bytes");
 
@@ -164,12 +175,36 @@ inline uint64_t skv_hash_tokens(const std::vector<int32_t>& tokens) {
     return skv_hash_bytes(tokens.data(), tokens.size() * sizeof(int32_t), 0xcbf29ce484222325ULL);
 }
 
+/* Produce a padding-zeroed copy of ImageSpanMeta[] for deterministic hashing & CRC32 serialization. */
+inline std::vector<ImageSpanMeta> skv_normalize_images(const std::vector<ImageSpanMeta>& imgs) {
+    std::vector<ImageSpanMeta> out(imgs.size());
+    if (!out.empty()) {
+        std::memset(static_cast<void*>(out.data()), 0, out.size() * sizeof(ImageSpanMeta));
+        for (size_t i = 0u; i < imgs.size(); ++i) {
+            out[i].tok_offset   = imgs[i].tok_offset;
+            out[i].tok_len      = imgs[i].tok_len;
+            out[i].grid_t       = imgs[i].grid_t;
+            out[i].grid_h       = imgs[i].grid_h;
+            out[i].grid_w       = imgs[i].grid_w;
+            out[i].content_hash = imgs[i].content_hash;
+        }
+    }
+    return out;
+}
+
+inline uint64_t skv_hash_images(const std::vector<ImageSpanMeta>& imgs) {
+    if (imgs.empty()) return 0ull;
+    const auto norm = skv_normalize_images(imgs);
+    return skv_hash_bytes(norm.data(), norm.size() * sizeof(ImageSpanMeta), 0x517cc1b727220a95ULL);
+}
+
 inline std::string skv_make_hex_key(uint64_t model_fingerprint,
                                     const SteeringParams::PrefillCacheKey& steer_key,
                                     uint32_t token_count,
                                     uint64_t prefix_hash,
                                     uint64_t rendered_hash,
-                                    uint64_t visible_hash) {
+                                    uint64_t visible_hash,
+                                    uint64_t media_hash = 0ull) {
     struct KeyInput {
         uint64_t fp;
         uint64_t ph;
@@ -183,8 +218,19 @@ inline std::string skv_make_hex_key(uint64_t model_fingerprint,
         model_fingerprint, prefix_hash, rendered_hash, visible_hash,
         token_count, steer_key.vector_id, steer_key.q_proj, steer_key.q_add
     };
-    const uint64_t hi = skv_hash_bytes(&ki, sizeof(ki), 0x9e3779b97f4a7c15ULL);
-    const uint64_t lo = skv_hash_bytes(&ki, sizeof(ki), 0xbf58476d1ce4e5b9ULL);
+    uint64_t hi = 0ull;
+    uint64_t lo = 0ull;
+    if (media_hash == 0ull) {
+        hi = skv_hash_bytes(&ki, sizeof(ki), 0x9e3779b97f4a7c15ULL);
+        lo = skv_hash_bytes(&ki, sizeof(ki), 0xbf58476d1ce4e5b9ULL);
+    } else {
+        struct KeyInputMedia {
+            KeyInput base;
+            uint64_t mh;
+        } kim{ki, media_hash};
+        hi = skv_hash_bytes(&kim, sizeof(kim), 0x9e3779b97f4a7c15ULL);
+        lo = skv_hash_bytes(&kim, sizeof(kim), 0xbf58476d1ce4e5b9ULL);
+    }
     char buf[33];
     std::snprintf(buf, sizeof(buf), "%016llx%016llx",
                   (unsigned long long)hi, (unsigned long long)lo);
@@ -201,6 +247,7 @@ struct KvDiskEntryMeta {
     uint64_t                         prefix_hash       = 0ull;
     uint64_t                         rendered_hash     = 0ull;
     uint64_t                         visible_hash      = 0ull;
+    uint64_t                         media_hash        = 0ull;
     uint64_t                         payload_bytes     = 0ull;
     uint32_t                         payload_crc32     = 0u;
     uint32_t                         meta_crc32        = 0u;
@@ -214,10 +261,12 @@ struct KvDiskEntryMeta {
     std::vector<int32_t>             tokens;
     std::string                      rendered_bytes;
     std::string                      visible_bytes;
+    std::vector<ImageSpanMeta>       images;
 
     bool has_mtp() const { return (flags & SKV_FLAG_HAS_MTP) != 0u; }
     bool has_block_spec() const { return (flags & SKV_FLAG_HAS_BLOCK) != 0u; }
     bool is_periodic() const { return (flags & SKV_FLAG_IS_PERIODIC) != 0u; }
+    bool has_media() const { return (flags & SKV_FLAG_HAS_MEDIA) != 0u || !images.empty(); }
 };
 
 struct KvDiskSpillJob {
@@ -225,6 +274,7 @@ struct KvDiskSpillJob {
     std::vector<int32_t>            tokens;
     std::string                     rendered_bytes;
     std::string                     visible_bytes;
+    std::vector<ImageSpanMeta>      images;
     SteeringParams::PrefillCacheKey steer_key{};
     uint32_t                        flags      = 0u;
     uint32_t                        hit_count  = 0u;
@@ -322,8 +372,10 @@ public:
      * When blocking == false, drops immediately if the bounded queue is full (never stalls GPU!). */
     bool enqueue_spill(KvDiskSpillJob job, bool blocking = false) {
         if (!enabled() || job.tokens.empty() || job.payload.empty()) return false;
+        if (job.images.size() > 1024u) return false;
         const uint64_t meta_bytes = (uint64_t)job.tokens.size() * sizeof(int32_t) +
-                                    job.rendered_bytes.size() + job.visible_bytes.size();
+                                    job.rendered_bytes.size() + job.visible_bytes.size() +
+                                    (uint64_t)job.images.size() * sizeof(ImageSpanMeta);
         const uint64_t est_file_bytes = sizeof(SkvFileHeader) + meta_bytes + job.payload.size();
         if (est_file_bytes > max_bytes_) return false;
 
@@ -331,8 +383,9 @@ public:
             const uint64_t ph = skv_hash_tokens(job.tokens);
             const uint64_t rh = skv_hash_bytes(job.rendered_bytes.data(), job.rendered_bytes.size());
             const uint64_t vh = skv_hash_bytes(job.visible_bytes.data(), job.visible_bytes.size());
+            const uint64_t mh = skv_hash_images(job.images);
             job.hex_key = skv_make_hex_key(
-                model_fingerprint_, job.steer_key, (uint32_t)job.tokens.size(), ph, rh, vh);
+                model_fingerprint_, job.steer_key, (uint32_t)job.tokens.size(), ph, rh, vh, mh);
         }
 
         const uint64_t job_bytes = job.payload.size();
@@ -452,12 +505,15 @@ public:
         }
 
         /* Re-read and verify metadata CRC32 */
+        const uint32_t img_cnt = hdr.get_image_count();
         std::vector<int32_t> toks(hdr.token_count);
         std::string rbytes(hdr.rendered_bytes_len, '\0');
         std::string vbytes(hdr.visible_bytes_len, '\0');
+        std::vector<ImageSpanMeta> imgs(img_cnt);
         if ((hdr.token_count > 0u && !read_exact(fd, toks.data(), (size_t)hdr.token_count * sizeof(int32_t))) ||
             (hdr.rendered_bytes_len > 0u && !read_exact(fd, &rbytes[0], hdr.rendered_bytes_len)) ||
-            (hdr.visible_bytes_len > 0u && !read_exact(fd, &vbytes[0], hdr.visible_bytes_len))) {
+            (hdr.visible_bytes_len > 0u && !read_exact(fd, &vbytes[0], hdr.visible_bytes_len)) ||
+            (img_cnt > 0u && !read_exact(fd, imgs.data(), (size_t)img_cnt * sizeof(ImageSpanMeta)))) {
             ::close(fd);
             remove_index_entry(hex_key, true);
             return false;
@@ -466,6 +522,7 @@ public:
         if (!toks.empty())   mcrc = SkvCrc32::update(mcrc, toks.data(), toks.size() * sizeof(int32_t));
         if (!rbytes.empty()) mcrc = SkvCrc32::update(mcrc, rbytes.data(), rbytes.size());
         if (!vbytes.empty()) mcrc = SkvCrc32::update(mcrc, vbytes.data(), vbytes.size());
+        if (!imgs.empty())   mcrc = SkvCrc32::update(mcrc, imgs.data(), imgs.size() * sizeof(ImageSpanMeta));
         if (mcrc != hdr.meta_crc32) {
             std::fprintf(stderr, "[kv_disk_store] Corrupt metadata CRC32 in %s (got=0x%08x exp=0x%08x); unlinking\n",
                          path.c_str(), mcrc, hdr.meta_crc32);
@@ -501,6 +558,8 @@ public:
         out_meta.tokens         = std::move(toks);
         out_meta.rendered_bytes = std::move(rbytes);
         out_meta.visible_bytes  = std::move(vbytes);
+        out_meta.images         = std::move(imgs);
+        out_meta.media_hash     = hdr.get_media_hash();
         out_meta.token_count    = hdr.token_count;
         out_meta.flags          = hdr.flags;
         out_meta.payload_bytes  = hdr.payload_bytes;
@@ -630,6 +689,9 @@ private:
         if (hdr.token_count > 4u * 1024u * 1024u) return false;
         if (hdr.rendered_bytes_len > 64u * 1024u * 1024u) return false;
         if (hdr.visible_bytes_len > 64u * 1024u * 1024u) return false;
+        const uint32_t img_cnt = hdr.get_image_count();
+        if (img_cnt > 1024u) return false;
+        if (((hdr.flags & SKV_FLAG_HAS_MEDIA) != 0u) != (img_cnt > 0u)) return false;
         return true;
     }
 
@@ -639,8 +701,11 @@ private:
         const uint64_t tok_b = (uint64_t)hdr.token_count * sizeof(int32_t);
         const uint64_t r_b   = (uint64_t)hdr.rendered_bytes_len;
         const uint64_t v_b   = (uint64_t)hdr.visible_bytes_len;
-        if (UINT64_MAX - tok_b < r_b || UINT64_MAX - tok_b - r_b < v_b) return false;
-        out_meta_bytes = tok_b + r_b + v_b;
+        const uint64_t img_b = (uint64_t)hdr.get_image_count() * sizeof(ImageSpanMeta);
+        if (UINT64_MAX - tok_b < r_b ||
+            UINT64_MAX - tok_b - r_b < v_b ||
+            UINT64_MAX - tok_b - r_b - v_b < img_b) return false;
+        out_meta_bytes = tok_b + r_b + v_b + img_b;
         const uint64_t fixed = sizeof(SkvFileHeader);
         if (UINT64_MAX - fixed < out_meta_bytes ||
             UINT64_MAX - fixed - out_meta_bytes < hdr.payload_bytes) {
@@ -733,6 +798,7 @@ private:
             e.prefix_hash          = hdr.prefix_hash;
             e.rendered_hash        = hdr.rendered_hash;
             e.visible_hash         = hdr.visible_hash;
+            e.media_hash           = hdr.get_media_hash();
             e.payload_bytes        = hdr.payload_bytes;
             e.payload_crc32        = hdr.payload_crc32;
             e.meta_crc32           = hdr.meta_crc32;
@@ -745,13 +811,16 @@ private:
             e.steer_key.q_add      = hdr.steer_q_add;
 
             if (e.fingerprint_match) {
+                const uint32_t img_cnt = hdr.get_image_count();
                 e.tokens.resize(hdr.token_count);
                 e.rendered_bytes.resize(hdr.rendered_bytes_len);
                 e.visible_bytes.resize(hdr.visible_bytes_len);
+                e.images.resize(img_cnt);
                 const bool meta_ok =
                     (hdr.token_count == 0u || read_exact(fd, e.tokens.data(), (size_t)hdr.token_count * sizeof(int32_t))) &&
                     (hdr.rendered_bytes_len == 0u || read_exact(fd, &e.rendered_bytes[0], hdr.rendered_bytes_len)) &&
-                    (hdr.visible_bytes_len == 0u || read_exact(fd, &e.visible_bytes[0], hdr.visible_bytes_len));
+                    (hdr.visible_bytes_len == 0u || read_exact(fd, &e.visible_bytes[0], hdr.visible_bytes_len)) &&
+                    (img_cnt == 0u || read_exact(fd, e.images.data(), (size_t)img_cnt * sizeof(ImageSpanMeta)));
                 ::close(fd);
                 if (!meta_ok) {
                     ::unlink(full_path.c_str());
@@ -761,6 +830,7 @@ private:
                 if (!e.tokens.empty())         mcrc = SkvCrc32::update(mcrc, e.tokens.data(), e.tokens.size() * sizeof(int32_t));
                 if (!e.rendered_bytes.empty()) mcrc = SkvCrc32::update(mcrc, e.rendered_bytes.data(), e.rendered_bytes.size());
                 if (!e.visible_bytes.empty())  mcrc = SkvCrc32::update(mcrc, e.visible_bytes.data(), e.visible_bytes.size());
+                if (!e.images.empty())         mcrc = SkvCrc32::update(mcrc, e.images.data(), e.images.size() * sizeof(ImageSpanMeta));
                 if (mcrc != hdr.meta_crc32) {
                     ::unlink(full_path.c_str());
                     continue;
@@ -823,15 +893,21 @@ private:
     }
 
     void write_spill_job(KvDiskSpillJob&& job) {
-        if (job.tokens.empty() || job.payload.empty()) return;
+        if (job.tokens.empty() || job.payload.empty() || job.images.size() > 1024u) return;
 
         const uint64_t now_ts = (uint64_t)::time(nullptr);
+        const std::vector<ImageSpanMeta> norm_imgs = skv_normalize_images(job.images);
         const uint64_t ph = skv_hash_tokens(job.tokens);
         const uint64_t rh = skv_hash_bytes(job.rendered_bytes.data(), job.rendered_bytes.size());
         const uint64_t vh = skv_hash_bytes(job.visible_bytes.data(), job.visible_bytes.size());
+        const uint64_t mh = norm_imgs.empty()
+            ? 0ull
+            : skv_hash_bytes(norm_imgs.data(), norm_imgs.size() * sizeof(ImageSpanMeta), 0x517cc1b727220a95ULL);
+        if (!norm_imgs.empty()) job.flags |= SKV_FLAG_HAS_MEDIA;
+        else                    job.flags &= ~SKV_FLAG_HAS_MEDIA;
         if (job.hex_key.empty()) {
             job.hex_key = skv_make_hex_key(
-                model_fingerprint_, job.steer_key, (uint32_t)job.tokens.size(), ph, rh, vh);
+                model_fingerprint_, job.steer_key, (uint32_t)job.tokens.size(), ph, rh, vh, mh);
         }
 
         uint32_t mcrc = 0u;
@@ -841,6 +917,9 @@ private:
         }
         if (!job.visible_bytes.empty()) {
             mcrc = SkvCrc32::update(mcrc, job.visible_bytes.data(), job.visible_bytes.size());
+        }
+        if (!norm_imgs.empty()) {
+            mcrc = SkvCrc32::update(mcrc, norm_imgs.data(), norm_imgs.size() * sizeof(ImageSpanMeta));
         }
         const uint32_t pcrc = SkvCrc32::compute(job.payload.data(), job.payload.size());
 
@@ -865,6 +944,8 @@ private:
         hdr.steer_vector_id    = job.steer_key.vector_id;
         hdr.steer_q_proj       = job.steer_key.q_proj;
         hdr.steer_q_add        = job.steer_key.q_add;
+        hdr.set_media_hash(mh);
+        hdr.set_image_count((uint32_t)norm_imgs.size());
 
         uint64_t meta_bytes = 0ull, file_size = 0ull;
         if (!compute_file_sizes(hdr, meta_bytes, file_size) || file_size > max_bytes_) return;
@@ -895,6 +976,7 @@ private:
                   write_exact(fd, job.tokens.data(), job.tokens.size() * sizeof(int32_t)) &&
                   (job.rendered_bytes.empty() || write_exact(fd, job.rendered_bytes.data(), job.rendered_bytes.size())) &&
                   (job.visible_bytes.empty() || write_exact(fd, job.visible_bytes.data(), job.visible_bytes.size())) &&
+                  (norm_imgs.empty() || write_exact(fd, norm_imgs.data(), norm_imgs.size() * sizeof(ImageSpanMeta))) &&
                   write_exact(fd, job.payload.data(), job.payload.size());
         if (::close(fd) != 0) ok = false;
         if (!ok || ::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
@@ -912,6 +994,7 @@ private:
         e.prefix_hash       = ph;
         e.rendered_hash     = rh;
         e.visible_hash      = vh;
+        e.media_hash        = mh;
         e.payload_bytes     = hdr.payload_bytes;
         e.payload_crc32     = pcrc;
         e.meta_crc32        = mcrc;
@@ -923,6 +1006,7 @@ private:
         e.tokens            = std::move(job.tokens);
         e.rendered_bytes    = std::move(job.rendered_bytes);
         e.visible_bytes     = std::move(job.visible_bytes);
+        e.images            = norm_imgs;
 
         std::lock_guard<std::mutex> lk(index_mu_);
         auto it = entries_.find(e.hex_key);

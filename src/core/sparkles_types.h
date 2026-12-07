@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace sparkles {
@@ -70,13 +71,30 @@ struct SteeringVectorInfo {
     bool        orthonormalized = false;
 };
 
+struct ImageSpanMeta {
+    uint32_t tok_offset   = 0u;
+    uint32_t tok_len      = 0u;
+    uint32_t grid_t       = 1u;
+    uint32_t grid_h       = 0u;
+    uint32_t grid_w       = 0u;
+    uint64_t content_hash = 0ull;
+};
+
+struct ImageSpanPayload {
+    ImageSpanMeta               meta{};
+    std::shared_ptr<const void> backend_data;
+};
+
 struct RaggedChunkItem {
-    uint32_t       sess               = 0u;
-    const int32_t* tokens             = nullptr;
-    uint32_t       tok_len            = 0u;
-    bool           compute_next_token = false;
-    SamplingParams sampling{};
-    bool           init_spec          = false;
+    uint32_t                sess               = 0u;
+    const int32_t*          tokens             = nullptr;
+    uint32_t                tok_len            = 0u;
+    bool                    compute_next_token = false;
+    SamplingParams          sampling{};
+    bool                    init_spec          = false;
+    const ImageSpanPayload* images             = nullptr;
+    uint32_t                num_images         = 0u;
+    uint32_t                prompt_tok_offset  = 0u;
 };
 
 /* Backend-specific telemetry/capability field emitted into GET /health JSON. */

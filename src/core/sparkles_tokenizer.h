@@ -10,6 +10,8 @@
  * streaming reasoning / tool-call parsing.
  */
 
+#include "core/sparkles_types.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -29,13 +31,24 @@ struct ChatToolCall {
     std::string raw_xml_override; /* Optional verified raw body from replay cache */
 };
 
+struct ChatContentPart {
+    enum class Kind : uint8_t {
+        TEXT  = 0,
+        IMAGE = 1
+    };
+    Kind             kind = Kind::TEXT;
+    std::string      text;
+    ImageSpanPayload image;
+};
+
 struct ChatMessage {
     std::string role;              /* "system", "developer", "user", "assistant", "tool" */
     std::string content;
     std::string reasoning_content; /* Optional historical reasoning */
     bool        has_reasoning = false;
-    std::vector<ChatToolCall> tool_calls;
-    std::string               tool_call_id;
+    std::vector<ChatToolCall>    tool_calls;
+    std::string                  tool_call_id;
+    std::vector<ChatContentPart> parts; /* Non-empty for multimodal content-array messages */
 };
 
 struct ChatTemplateOptions {
@@ -63,6 +76,7 @@ struct RenderedChat {
     std::vector<ProtocolBoundary> visible_boundaries;        /* Safe protocol boundaries in visible_bytes */
     bool                          thinking_prefilled_open = false;
     bool                          truncated_by_limit      = false;
+    std::vector<ImageSpanPayload> images;                    /* Image spans aligned with token_ids */
 };
 
 /* Map: function_name -> (parameter_name -> JSON Schema type string: "string", "integer", etc.) */

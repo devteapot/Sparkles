@@ -15,6 +15,7 @@
 #include "qwen4_config.h"
 #include "qwen4_kernels.h"
 #include "qwen4_tokenizer.h"
+#include "qwen4_vision.h"
 #include "dflash2.h"
 #include "ple_disk.h"
 #include "suffix_draft.h"
@@ -31,6 +32,7 @@
 #include <float.h>
 #include <time.h>
 #include <algorithm>
+#include <array>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -570,6 +572,32 @@ struct Qwen4Engine {
     uint32_t*                                 d_ragged_tok_slot    = nullptr;
     bool                                      slot_steer_dirty     = false;
     bool                                      slot_steer_is_prefill_mode = false;
+
+    /* Lazy Multimodal Vision Encoder & Per-Slot 3D M-RoPE State (zero overhead when text-only) */
+    Qwen4VisionEncoder        vision_enc{};
+    bool                      vision_loaded = false;
+    int32_t                   session_mrope_delta[MAX_BATCH_SESSIONS]            = {};
+    int32_t                   session_turn_rope_origin[MAX_BATCH_SESSIONS]       = {};
+    std::array<int32_t, 3>    session_pending_ik_pos3d[MAX_BATCH_SESSIONS]       = {};
+    uint8_t                   session_has_pending_ik_pos3d[MAX_BATCH_SESSIONS]   = {};
+    std::array<int32_t, 3>    session_mtp_pending_ik_pos3d[MAX_BATCH_SESSIONS]   = {};
+    uint8_t                   session_mtp_has_pending_ik_pos3d[MAX_BATCH_SESSIONS] = {};
+    std::array<int32_t, 3>    session_mtp_tail_pos3d[MAX_BATCH_SESSIONS]         = {};
+    uint8_t                   session_mtp_has_tail_pos3d[MAX_BATCH_SESSIONS]     = {};
+    int32_t*                  d_pos3d                   = nullptr; /* [T_cap * 3] */
+    int32_t*                  h_pos3d_pinned            = nullptr; /* [T_cap * 3] */
+    int32_t*                  d_bk_pos3d                = nullptr; /* [(T_cap + 4) * 3] */
+    int32_t*                  h_bk_pos3d_pinned         = nullptr; /* [(T_cap + 4) * 3] */
+    int32_t*                  d_mtp_pos3d               = nullptr; /* [T_cap * 3] */
+    int32_t*                  h_mtp_pos3d_pinned        = nullptr; /* [T_cap * 3] */
+    int32_t*                  d_mtp_bk_pos3d            = nullptr; /* [(T_cap + 4) * 3] */
+    int32_t*                  h_mtp_bk_pos3d_pinned     = nullptr; /* [(T_cap + 4) * 3] */
+    int32_t*                  d_mtp_vis_map             = nullptr; /* [T_cap] */
+    int32_t*                  h_mtp_vis_map_pinned      = nullptr; /* [T_cap] */
+    uint32_t*                 d_vis_scatter_rows        = nullptr; /* [T_cap] */
+    uint32_t*                 h_vis_scatter_rows_pinned = nullptr; /* [T_cap] */
+    __nv_bfloat16*            d_vis_packed_emb          = nullptr; /* [vis_packed_cap_rows, E] */
+    size_t                    vis_packed_cap_rows       = 0u;
 
     /* Tracked device allocations for clean teardown */
     std::vector<void*> owned_dev_ptrs;
@@ -2585,7 +2613,10 @@ static bool run_qsa_block(
     uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr,
     uint32_t il = 0u,
     const DFlash2TreeVerifyState* df_tvst = nullptr,
-    uint8_t* coarse_key = nullptr, float* coarse_scale = nullptr)
+    uint8_t* coarse_key = nullptr, float* coarse_scale = nullptr,
+    const int32_t* d_pos3d = nullptr,
+    const int32_t* d_bk_pos3d = nullptr,
+    int32_t rope_delta = 0)
 {
     if (out_blk_mode) *out_blk_mode = 1;
     if (out_blk_w_scales) *out_blk_w_scales = nullptr;
@@ -2754,7 +2785,7 @@ static bool run_qsa_block(
             k_scale, v_scale, eng->d_iqn, ik_cache, eng->d_qg, q_w_scales, q_x_scales,
             eng->d_kp, eng->d_vp, eng->d_iqk, qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
             H, Hkv, D, Hi, Di, pos0, T, eng->cfg.rms_norm_eps, rp, scale, eng->ik_ring_mask, eng->stream, page_table,
-            kv_nvfp4, k_bscale, v_bscale);
+            kv_nvfp4, k_bscale, v_bscale, d_pos3d, rope_delta);
     } else {
         launch_qsa_attn_prep(
             kv_fp8, cache_only ? nullptr : eng->d_q, cache_only ? nullptr : eng->d_gate,
@@ -2762,13 +2793,14 @@ static bool run_qsa_block(
             eng->d_qg, eng->d_kp, eng->d_vp, eng->d_iqk,
             qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
             H, Hkv, D, Hi, Di, pos0, T, ctrl, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, d_valid_T, eng->stream, page_table,
-            kv_nvfp4, k_bscale, v_bscale);
+            kv_nvfp4, k_bscale, v_bscale, d_pos3d, rope_delta);
     }
     CUDA_CHECK(cudaGetLastError());
 
     launch_qsa_block_key(
         idx_fp8, block_key, block_key_scale, ik_cache, qsa.idx_k_norm,
-        pos0, T, ctrl, ratio, Di, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, d_valid_T, eng->stream, page_table);
+        pos0, T, ctrl, ratio, Di, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, d_valid_T, eng->stream, page_table,
+        d_bk_pos3d, rope_delta);
     CUDA_CHECK(cudaGetLastError());
 
     if (idx_fp8 && !page_table && coarse_key && coarse_scale) {
@@ -3584,7 +3616,13 @@ static bool enqueue_trunk_forward(
     bool keep_r_bf16 = false,
     bool* out_r_is_bf16 = nullptr,
     const DFlash2TreeVerifyState* df_tvst = nullptr,
-    bool allow_steer = true)
+    bool allow_steer = true,
+    const __nv_bfloat16* d_vis_emb = nullptr,
+    const uint32_t* d_vis_scatter_rows = nullptr,
+    uint32_t n_vis_rows = 0u,
+    const int32_t* d_pos3d = nullptr,
+    const int32_t* d_bk_pos3d = nullptr,
+    int32_t rope_delta = 0)
 {
     if (out_r_is_bf16) *out_r_is_bf16 = false;
     const uint32_t E = eng->cfg.hidden_size;
@@ -3597,6 +3635,11 @@ static bool enqueue_trunk_forward(
         eng->d_R, (const __nv_bfloat16*)eng->embed_tokens.data, d_tokens, ctrl,
         T, E, hc, eng->cfg.vocab_size, eng->stream);
     CUDA_CHECK(cudaGetLastError());
+    if (d_vis_emb != nullptr && n_vis_rows > 0u) {
+        launch_scatter_vision_embed_hc(
+            eng->d_R, d_vis_emb, d_vis_scatter_rows, n_vis_rows, 0u, 0u, E, hc, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
     if (do_probes) maybe_dump_probe(eng, "embed_tokens", eng->d_R, pos0, T, hc_dim, E);
 
     /* --ple-disk Layer-0 overlap: compute PLE row IDs & kick off 16-thread pread + H2D on ple_io_stream
@@ -3769,7 +3812,8 @@ static bool enqueue_trunk_forward(
                                fuse_mlp_hc ? &blk_mode : nullptr,
                                fuse_mlp_hc ? &blk_w_scales : nullptr,
                                attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, pt, kbs, vbs,
-                               il, df_tvst, ck, cks)) return false;
+                               il, df_tvst, ck, cks,
+                               d_pos3d, d_bk_pos3d, rope_delta)) return false;
         } else {
             if (!run_gdn_block(eng, il, lw.gdn, T, take_snaps, sess,
                                fuse_mlp_hc ? &blk_mode : nullptr,
@@ -4364,7 +4408,9 @@ static bool run_gdn_block_ragged(
 static bool run_qsa_block_ragged(
     Qwen4Engine* eng, uint32_t il, const Qwen4QSAWeights& qsa, const RaggedPrefillPlan& plan,
     int* out_blk_mode = nullptr, const float** out_blk_w_scales = nullptr,
-    bool mixed_fp8_ready = false, bool mixed_bf16_ready = false)
+    bool mixed_fp8_ready = false, bool mixed_bf16_ready = false,
+    const int32_t* const* seq_d_pos3d = nullptr,
+    const int32_t* const* seq_d_bk_pos3d = nullptr)
 {
     if (out_blk_mode) *out_blk_mode = 1;
     if (out_blk_w_scales) *out_blk_w_scales = nullptr;
@@ -4469,6 +4515,10 @@ static bool run_qsa_block_ragged(
         void*  bk  = paged ? eng->d_block_key[il] : ((uint8_t*)eng->d_block_key[il] + (uint64_t)s * eng->bk_stride_b);
         float* bks = eng->d_block_key_scale[il] ? (paged ? eng->d_block_key_scale[il] : (eng->d_block_key_scale[il] + (uint64_t)s * eng->bk_scale_stride)) : nullptr;
 
+        const int32_t* s_pos3d    = seq_d_pos3d    ? seq_d_pos3d[si]    : nullptr;
+        const int32_t* s_bk_pos3d = seq_d_bk_pos3d ? seq_d_bk_pos3d[si] : nullptr;
+        const int32_t  s_delta    = seq.rope_delta;
+
         if (q_raw_done) {
             const void* qg_ptr = q_raw_bf16
                 ? (const void*)((const __nv_bfloat16*)eng->d_qg + toff * 2u * H * D)
@@ -4481,7 +4531,7 @@ static bool run_qsa_block_ragged(
                 eng->d_kp + toff * Hkv * D, eng->d_vp + toff * Hkv * D, eng->d_iqk + toff * iqk_dim,
                 qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
                 H, Hkv, D, Hi, Di, pos0, tlen, eng->cfg.rms_norm_eps, rp, scale, eng->ik_ring_mask, eng->stream, pt,
-                kv_nvfp4, kbs, vbs);
+                kv_nvfp4, kbs, vbs, s_pos3d, s_delta);
         } else {
             launch_qsa_attn_prep(
                 kv_fp8, eng->d_q + toff * H * D, eng->d_gate + toff * H * D,
@@ -4490,13 +4540,14 @@ static bool run_qsa_block_ragged(
                 eng->d_iqk + toff * iqk_dim,
                 qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
                 H, Hkv, D, Hi, Di, pos0, tlen, nullptr, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, nullptr, eng->stream, pt,
-                kv_nvfp4, kbs, vbs);
+                kv_nvfp4, kbs, vbs, s_pos3d, s_delta);
         }
         CUDA_CHECK(cudaGetLastError());
 
         launch_qsa_block_key(
             idx_fp8, bk, bks, ikc, qsa.idx_k_norm,
-            pos0, tlen, nullptr, ratio, Di, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, nullptr, eng->stream, pt);
+            pos0, tlen, nullptr, ratio, Di, eng->cfg.rms_norm_eps, rp, eng->ik_ring_mask, nullptr, eng->stream, pt,
+            s_bk_pos3d, s_delta);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -4743,7 +4794,12 @@ static bool enqueue_trunk_forward_ragged(
     bool need_full_R_f32,
     bool* out_r_f32_ready = nullptr,
     bool record_df_taps = false,
-    bool allow_steer = false)
+    bool allow_steer = false,
+    const __nv_bfloat16* d_vis_emb = nullptr,
+    const uint32_t* d_vis_scatter_rows = nullptr,
+    uint32_t n_vis_rows = 0u,
+    const int32_t* const* seq_d_pos3d = nullptr,
+    const int32_t* const* seq_d_bk_pos3d = nullptr)
 {
     const uint32_t T      = plan.T_tot;
     const uint32_t E      = eng->cfg.hidden_size;
@@ -4766,6 +4822,11 @@ static bool enqueue_trunk_forward_ragged(
         eng->d_R, (const __nv_bfloat16*)eng->embed_tokens.data, d_tokens, nullptr,
         T, E, hc, eng->cfg.vocab_size, eng->stream);
     CUDA_CHECK(cudaGetLastError());
+    if (d_vis_emb != nullptr && n_vis_rows > 0u) {
+        launch_scatter_vision_embed_hc(
+            eng->d_R, d_vis_emb, d_vis_scatter_rows, n_vis_rows, 0u, 0u, E, hc, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     bool use_r_bf16_prefill =
         (T > MAX_BATCH_SESSIONS && eng->d_R_bf16 != nullptr &&
@@ -4871,7 +4932,8 @@ static bool enqueue_trunk_forward_ragged(
             if (!run_qsa_block_ragged(eng, il, lw.qsa, plan,
                                       fuse_mlp_hc ? &blk_mode : nullptr,
                                       fuse_mlp_hc ? &blk_w_scales : nullptr,
-                                      attn_hc_out.fp8_ready, attn_hc_out.bf16_ready)) return false;
+                                      attn_hc_out.fp8_ready, attn_hc_out.bf16_ready,
+                                      seq_d_pos3d, seq_d_bk_pos3d)) return false;
         } else {
             if (!run_gdn_block_ragged(eng, il, lw.gdn, plan,
                                       fuse_mlp_hc ? &blk_mode : nullptr,
@@ -5252,7 +5314,9 @@ static bool run_mtp_forward(
                        eng->d_mtp_ik_cache, eng->d_mtp_block_key, eng->d_mtp_block_key_scale,
                        mtp_pos0, T, nullptr, cache_only, nullptr,
                        nullptr, nullptr, false, false, pt0,
-                       eng->d_mtp_k_bscale, eng->d_mtp_v_bscale)) return false;
+                       eng->d_mtp_k_bscale, eng->d_mtp_v_bscale,
+                       0u, nullptr, nullptr, nullptr, nullptr, nullptr,
+                       eng->session_mrope_delta[0])) return false;
 
     if (cache_only) {
         eng->mtp_pos = mtp_pos0 + T;
@@ -5333,7 +5397,9 @@ static __global__ void __launch_bounds__(256) mtp_prep_norms_bf16_kernel(
     const __nv_bfloat16* __restrict__ R_pre_bf16,
     const float* __restrict__ ge,
     const float* __restrict__ gh,
-    uint32_t E, uint32_t hc, uint32_t vocab_size, float eps)
+    uint32_t E, uint32_t hc, uint32_t vocab_size, float eps,
+    const __nv_bfloat16* __restrict__ vis_emb = nullptr,
+    const int32_t* __restrict__ vis_row_map = nullptr)
 {
     const uint32_t is_hid = blockIdx.x;
     const uint32_t t = blockIdx.y;
@@ -5343,9 +5409,15 @@ static __global__ void __launch_bounds__(256) mtp_prep_norms_bf16_kernel(
     __shared__ float red[8];
 
     if (!is_hid) {
-        int32_t tok = next_tokens[t];
-        if (tok < 0 || (uint32_t)tok >= vocab_size) tok = 0;
-        const __nv_bfloat16* erow = embed + (uint64_t)(uint32_t)tok * E;
+        const __nv_bfloat16* erow = nullptr;
+        const int32_t vr = (vis_emb && vis_row_map) ? vis_row_map[t] : -1;
+        if (vr >= 0) {
+            erow = vis_emb + (uint64_t)(uint32_t)vr * E;
+        } else {
+            int32_t tok = next_tokens[t];
+            if (tok < 0 || (uint32_t)tok >= vocab_size) tok = 0;
+            erow = embed + (uint64_t)(uint32_t)tok * E;
+        }
         float ss = 0.0f;
         for (uint32_t i = tid; i < E; i += 256u) {
             const float v = __bfloat162float(erow[i]);
@@ -5393,12 +5465,16 @@ static __global__ void __launch_bounds__(256) mtp_prep_norms_bf16_kernel(
 }
 
 struct MtpPrefillSlice {
-    uint32_t       sess;
-    uint32_t       mtp_pos0;
-    uint32_t       len;
-    const void*    d_R_pre;   /* [len, hc_dim] FP32 or BF16 */
-    bool           r_is_bf16;
-    const int32_t* d_toks;    /* [len] on GPU */
+    uint32_t             sess;
+    uint32_t             mtp_pos0;
+    uint32_t             len;
+    const void*          d_R_pre;       /* [len, hc_dim] FP32 or BF16 */
+    bool                 r_is_bf16;
+    const int32_t*       d_toks;        /* [len] on GPU */
+    const __nv_bfloat16* d_vis_emb     = nullptr;
+    const int32_t*       d_vis_row_map = nullptr; /* [len] index into d_vis_emb or -1 */
+    const int32_t*       d_pos3d       = nullptr; /* [len * 3] */
+    const int32_t*       d_bk_pos3d    = nullptr; /* [n_blocks * 3] for [mtp_pos0/ratio, (mtp_pos0+len)/ratio) */
 };
 
 static bool stage_mtp_tokens_pinned(
@@ -5461,13 +5537,17 @@ static bool run_mtp_prefill_packed(
     float* R_buf  = eng->d_mtp_R;
 
     struct SubSlice {
-        uint32_t       sess;
-        uint32_t       mtp_pos0;
-        uint32_t       off;
-        uint32_t       len;
-        const void*    d_R_pre;
-        bool           r_is_bf16;
-        const int32_t* d_toks;
+        uint32_t             sess;
+        uint32_t             mtp_pos0;
+        uint32_t             off;
+        uint32_t             len;
+        const void*          d_R_pre;
+        bool                 r_is_bf16;
+        const int32_t*       d_toks;
+        const __nv_bfloat16* d_vis_emb;
+        const int32_t*       d_vis_row_map;
+        const int32_t*       d_pos3d;
+        const int32_t*       d_bk_pos3d;
     };
     std::vector<SubSlice> pack;
     pack.reserve(n_slices);
@@ -5485,8 +5565,15 @@ static bool run_mtp_prefill_packed(
             const void* r_ptr = sl.r_is_bf16
                 ? (const void*)((const __nv_bfloat16*)sl.d_R_pre + (uint64_t)s_off * hc_dim)
                 : (const void*)((const float*)sl.d_R_pre + (uint64_t)s_off * hc_dim);
+            const uint32_t sub_pos0 = sl.mtp_pos0 + s_off;
+            const uint32_t sl_b0    = sl.mtp_pos0 / ratio;
+            const uint32_t sub_b0   = sub_pos0 / ratio;
             pack.push_back(SubSlice{
-                sl.sess, sl.mtp_pos0 + s_off, T_pack, take, r_ptr, sl.r_is_bf16, sl.d_toks + s_off
+                sl.sess, sub_pos0, T_pack, take, r_ptr, sl.r_is_bf16, sl.d_toks + s_off,
+                sl.d_vis_emb,
+                sl.d_vis_row_map ? (sl.d_vis_row_map + s_off) : nullptr,
+                sl.d_pos3d ? (sl.d_pos3d + 3u * s_off) : nullptr,
+                sl.d_bk_pos3d ? (sl.d_bk_pos3d + 3u * (sub_b0 - sl_b0)) : nullptr
             });
             T_pack += take;
             s_off  += take;
@@ -5503,7 +5590,8 @@ static bool run_mtp_prefill_packed(
                     sub.d_toks,
                     (const __nv_bfloat16*)sub.d_R_pre,
                     eng->mtp.pre_fc_norm_embedding, eng->mtp.pre_fc_norm_hidden,
-                    E, hc, eng->cfg.vocab_size, eng->cfg.rms_norm_eps);
+                    E, hc, eng->cfg.vocab_size, eng->cfg.rms_norm_eps,
+                    sub.d_vis_emb, sub.d_vis_row_map);
             } else {
                 launch_mtp_prep_norms(
                     en_buf + (uint64_t)sub.off * E,
@@ -5512,7 +5600,8 @@ static bool run_mtp_prefill_packed(
                     sub.d_toks,
                     (const float*)sub.d_R_pre,
                     eng->mtp.pre_fc_norm_embedding, eng->mtp.pre_fc_norm_hidden,
-                    sub.len, E, hc, eng->cfg.vocab_size, eng->cfg.rms_norm_eps, eng->stream);
+                    sub.len, E, hc, eng->cfg.vocab_size, eng->cfg.rms_norm_eps, eng->stream,
+                    sub.d_vis_emb, sub.d_vis_row_map);
             }
             CUDA_CHECK(cudaGetLastError());
         }
@@ -5563,6 +5652,7 @@ static bool run_mtp_prefill_packed(
             void*    bk  = paged ? eng->d_mtp_block_key : ((uint8_t*)eng->d_mtp_block_key + (uint64_t)s * eng->bk_stride_b);
             float*   bks = eng->d_mtp_block_key_scale ? (paged ? eng->d_mtp_block_key_scale : (eng->d_mtp_block_key_scale + (uint64_t)s * eng->bk_scale_stride)) : nullptr;
 
+            const int32_t s_delta = eng->session_mrope_delta[s];
             launch_qsa_attn_prep(
                 kv_fp8, nullptr, nullptr, kc, vc, ks, vs, nullptr, ik,
                 nullptr,
@@ -5571,13 +5661,15 @@ static bool run_mtp_prefill_packed(
                 eng->d_iqk + (uint64_t)sub.off * (Hi + 1u) * Di,
                 qsa.q_norm, qsa.k_norm, qsa.idx_q_norm,
                 H, Hkv, D, Hi, Di, sub.mtp_pos0, sub.len, nullptr, eng->cfg.rms_norm_eps, rp,
-                eng->ik_ring_mask, nullptr, eng->stream, pt, kv_nvfp4, kbs, vbs);
+                eng->ik_ring_mask, nullptr, eng->stream, pt, kv_nvfp4, kbs, vbs,
+                sub.d_pos3d, s_delta);
             CUDA_CHECK(cudaGetLastError());
 
             launch_qsa_block_key(
                 idx_fp8, bk, bks, ik, qsa.idx_k_norm,
                 sub.mtp_pos0, sub.len, nullptr, ratio, Di, eng->cfg.rms_norm_eps, rp,
-                eng->ik_ring_mask, nullptr, eng->stream, pt);
+                eng->ik_ring_mask, nullptr, eng->stream, pt,
+                sub.d_bk_pos3d, s_delta);
             CUDA_CHECK(cudaGetLastError());
         }
     }
@@ -5636,7 +5728,9 @@ static bool run_mtp_forward_session(
     float* bks = eng->d_mtp_block_key_scale ? (paged ? eng->d_mtp_block_key_scale : (eng->d_mtp_block_key_scale + (uint64_t)sess * eng->bk_scale_stride)) : nullptr;
 
     return run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ik, bk, bks, mtp_pos0, T, nullptr, cache_only,
-                         nullptr, nullptr, nullptr, false, false, pt, kbs, vbs);
+                         nullptr, nullptr, nullptr, false, false, pt, kbs, vbs,
+                         0u, nullptr, nullptr, nullptr, nullptr, nullptr,
+                         eng->session_mrope_delta[sess]);
 }
 
 static __global__ void __launch_bounds__(256) mtp_stash_pending_R_slot0_kernel(
@@ -7390,6 +7484,14 @@ void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess) {
     }
     eng->session_pos[sess] = 0u;
     eng->mtp_session_pos[sess] = 0u;
+    eng->session_mrope_delta[sess] = 0;
+    eng->session_turn_rope_origin[sess] = 0;
+    eng->session_pending_ik_pos3d[sess] = {0, 0, 0};
+    eng->session_has_pending_ik_pos3d[sess] = 0u;
+    eng->session_mtp_pending_ik_pos3d[sess] = {0, 0, 0};
+    eng->session_mtp_has_pending_ik_pos3d[sess] = 0u;
+    eng->session_mtp_tail_pos3d[sess] = {0, 0, 0};
+    eng->session_mtp_has_tail_pos3d[sess] = 0u;
     if (sess < eng->mtp_pending_count.size()) {
         eng->mtp_pending_count[sess] = 0u;
         eng->mtp_pending_toks[sess].clear();
@@ -7517,6 +7619,15 @@ void qwen4_engine_free(Qwen4Engine* eng) {
     if (eng->df_switch_graph_exec) cudaGraphExecDestroy(eng->df_switch_graph_exec);
     if (eng->df_switch_graph) cudaGraphDestroy(eng->df_switch_graph);
     if (eng->dflash2) dflash2_free(eng->dflash2);
+    if (eng->vision_loaded) {
+        qwen4_vision_free(&eng->vision_enc);
+        eng->vision_loaded = false;
+    }
+    if (eng->d_vis_packed_emb) {
+        cudaFree(eng->d_vis_packed_emb);
+        eng->d_vis_packed_emb = nullptr;
+        eng->vis_packed_cap_rows = 0u;
+    }
     if (eng->cublas_lt) cublasLtDestroy(eng->cublas_lt);
     if (eng->cublas) cublasDestroy(eng->cublas);
     if (eng->ev_df_verify_done) cudaEventDestroy(eng->ev_df_verify_done);
@@ -9042,6 +9153,17 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     }
 
     if (ok) ok = init_engine_arenas(eng);
+    if (ok && !eng->opts.vision_weights_path.empty()) {
+        std::string verr;
+        if (!qwen4_vision_load(&eng->vision_enc, eng->opts.vision_weights_path.c_str(), eng->cublas, &verr, eng->cublas_lt)) {
+            fprintf(stderr, "qwen4_engine_load: failed to load vision weights '%s': %s\n",
+                    eng->opts.vision_weights_path.c_str(), verr.c_str());
+            ok = false;
+        } else {
+            eng->vision_loaded = true;
+            eng->gpu_allocated_bytes += eng->vision_enc.weight_slab_bytes;
+        }
+    }
     if (!ok) {
         qwen4_engine_free(eng);
         return nullptr;
@@ -9124,7 +9246,8 @@ bool qwen4_engine_forward_tokens(Qwen4Engine* eng,
         if (!enqueue_trunk_forward(eng, eng->pos, chunk, eng->d_tokens, nullptr,
                                    want_logits, all_rows, false,
                                    false, nullptr, 0u, false, false, true, false, nullptr, nullptr,
-                                   steer_prefill)) {
+                                   steer_prefill, nullptr, nullptr, 0u, nullptr, nullptr,
+                                   eng->session_mrope_delta[0])) {
             ple_disk_prefill_disarm(eng);
             return false;
         }
@@ -10119,8 +10242,9 @@ bool qwen4_engine_decode_step(Qwen4Engine* eng,
     if (!eng || eng->pos >= eng->opts.max_ctx) return false;
     sync_slot_steering_async(eng, false);
 
-    eng->h_ctrl_pinned->token_id = input_token;
-    eng->h_ctrl_pinned->pos      = eng->pos;
+    eng->h_ctrl_pinned->token_id   = input_token;
+    eng->h_ctrl_pinned->pos        = eng->pos;
+    eng->h_ctrl_pinned->rope_delta = eng->session_mrope_delta[0];
     CUDA_CHECK(cudaMemcpyAsync(eng->d_ctrl, eng->h_ctrl_pinned,
                                sizeof(DecodeControl), cudaMemcpyHostToDevice, eng->stream));
 
@@ -10622,8 +10746,9 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
             /* Helper lambda to execute one MTP-1 fallback cycle (with DFlash2 tap recording & sync!) */
             auto run_mtp1_fallback_cycle = [&]() -> bool {
                 if (stats) stats->mtp_fallback_hits += 1u;
-                eng->h_mtp_in_pinned->cur_tok = cur_tok;
-                eng->h_mtp_in_pinned->pos0    = pos0;
+                eng->h_mtp_in_pinned->cur_tok    = cur_tok;
+                eng->h_mtp_in_pinned->pos0       = pos0;
+                eng->h_mtp_in_pinned->rope_delta = eng->session_mrope_delta[0];
                 CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_in, eng->h_mtp_in_pinned,
                                            sizeof(MtpCycleInput), cudaMemcpyHostToDevice, eng->stream));
                 CUDA_CHECK(cudaGraphLaunch(eng->mtp_df_graph_exec, eng->stream));
@@ -10722,6 +10847,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                     eng->h_df_tree_sw_in_pinned->suffix_kd      = suf_kd;
                     eng->h_df_tree_sw_in_pinned->gdn_state_bf16 = eng->opts.gdn_state_bf16 ? 1u : 0u;
                     eng->h_df_tree_sw_in_pinned->prob_cal       = tree_prob_cal;
+                    eng->h_df_tree_sw_in_pinned->rope_delta     = eng->session_mrope_delta[0];
                     for (uint32_t si = 0u; si < suf_kd; ++si) {
                         eng->h_df_tree_sw_in_pinned->suffix_toks[si] = sm.tokens[si];
                     }
@@ -10871,6 +10997,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                     eng->h_df_tree_sw_in_pinned->suffix_kd      = suf_kd;
                     eng->h_df_tree_sw_in_pinned->gdn_state_bf16 = eng->opts.gdn_state_bf16 ? 1u : 0u;
                     eng->h_df_tree_sw_in_pinned->prob_cal       = tree_prob_cal;
+                    eng->h_df_tree_sw_in_pinned->rope_delta     = eng->session_mrope_delta[0];
                     for (uint32_t si = 0u; si < suf_kd; ++si) {
                         eng->h_df_tree_sw_in_pinned->suffix_toks[si] = sm.tokens[si];
                     }
@@ -11003,6 +11130,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                 eng->h_df_sw_in_pinned->pos0         = pos0;
                 eng->h_df_sw_in_pinned->kd_min       = eng->opts.dflash2_adaptive ? (mtp_fb_active ? 1u : 0u) : kd_max;
                 eng->h_df_sw_in_pinned->kd_max       = kd_max;
+                eng->h_df_sw_in_pinned->rope_delta   = eng->session_mrope_delta[0];
                 CUDA_CHECK(cudaMemcpyAsync(eng->d_df_sw_in, eng->h_df_sw_in_pinned,
                                            sizeof(DFlash2SwitchInput), cudaMemcpyHostToDevice, eng->stream));
                 CUDA_CHECK(cudaGraphLaunch(eng->df_switch_graph_exec, eng->stream));
@@ -11141,9 +11269,10 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                 low_acc_streak = 0u;
                 eng->h_df_vst_pinned->vtoks[0] = cur_tok;
                 for (uint32_t i = 0; i < kd; ++i) eng->h_df_vst_pinned->vtoks[i + 1u] = sm.tokens[i];
-                eng->h_df_vst_pinned->pos0  = pos0;
-                eng->h_df_vst_pinned->kd    = kd;
-                eng->h_df_vst_pinned->n_acc = 0u;
+                eng->h_df_vst_pinned->pos0       = pos0;
+                eng->h_df_vst_pinned->kd         = kd;
+                eng->h_df_vst_pinned->n_acc      = 0u;
+                eng->h_df_vst_pinned->rope_delta = eng->session_mrope_delta[0];
                 CUDA_CHECK(cudaMemcpyAsync(eng->d_df_vst, eng->h_df_vst_pinned,
                                            sizeof(DFlash2VerifyState), cudaMemcpyHostToDevice, eng->stream));
             } else {
@@ -11172,7 +11301,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                 }
                 launch_dflash2_prep_verify_from_draft(
                     eng->d_df_vst, dflash2_draft_tokens_dev(eng->dflash2),
-                    cur_tok, pos0, kd, eng->stream);
+                    cur_tok, pos0, kd, eng->stream, eng->session_mrope_delta[0]);
                 CUDA_CHECK(cudaGetLastError());
             }
 
@@ -11365,8 +11494,9 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
             const bool want_verify_logits = (dump_fp != nullptr && dump_all_steps);
             if (eng->opts.use_cuda_graph && !want_verify_logits && kd == K && eng->mtp_graph_captured[kd - 1u]) {
                 const uint32_t pos0 = eng->pos;
-                eng->h_mtp_in_pinned->cur_tok = cur_tok;
-                eng->h_mtp_in_pinned->pos0    = pos0;
+                eng->h_mtp_in_pinned->cur_tok    = cur_tok;
+                eng->h_mtp_in_pinned->pos0       = pos0;
+                eng->h_mtp_in_pinned->rope_delta = eng->session_mrope_delta[0];
                 CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_in, eng->h_mtp_in_pinned,
                                            sizeof(MtpCycleInput), cudaMemcpyHostToDevice, eng->stream));
                 CUDA_CHECK(cudaGraphLaunch(eng->mtp_graph_exec[kd - 1u], eng->stream));
@@ -11606,7 +11736,9 @@ bool qwen4_engine_prefill_session(Qwen4Engine* eng,
         if (!enqueue_trunk_forward(eng, eng->session_pos[sess], chunk, eng->d_tokens, nullptr,
                                    compute_head, false, false,
                                    !need_full_logits && eng->pruned_ready, nullptr, sess, false, rec_df_taps,
-                                   true, false, nullptr, nullptr, steer_prefill)) {
+                                   true, false, nullptr, nullptr, steer_prefill,
+                                   nullptr, nullptr, 0u, nullptr, nullptr,
+                                   eng->session_mrope_delta[sess])) {
             ple_disk_prefill_disarm(eng);
             return false;
         }
@@ -11673,6 +11805,7 @@ bool qwen4_engine_decode_batch_step(Qwen4Engine* eng,
         eng->h_batch_ctrl_pinned->pos[s] = (eng->session_pos[s] < eng->opts.max_ctx)
                                            ? eng->session_pos[s] : (eng->opts.max_ctx - 1u);
         eng->h_batch_ctrl_pinned->slot_ids[s] = s;
+        eng->h_batch_ctrl_pinned->rope_delta[s] = eng->session_mrope_delta[s];
     }
     CUDA_CHECK(cudaMemcpyAsync(eng->d_batch_ctrl, eng->h_batch_ctrl_pinned,
                                sizeof(BatchDecodeControl), cudaMemcpyHostToDevice, eng->stream));
@@ -11829,6 +11962,7 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
             sq.pos0         = eng->session_pos[s];
             sq.wy_chunk_off = plan.total_wy_chunks;
             sq.wy_chunks    = (slice[s] + 31u) >> 5;
+            sq.rope_delta   = eng->session_mrope_delta[s];
             plan.T_tot += slice[s];
             plan.total_wy_chunks += sq.wy_chunks;
             if (sq.wy_chunks > plan.max_seq_wy_chunks) plan.max_seq_wy_chunks = sq.wy_chunks;
@@ -12153,6 +12287,7 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
                     sw->anchor_toks[s] = cur_toks[s];
                     sw->has_suffix[s]  = has_suffix[s] ? 1u : 0u;
                     sw->suffix_cnt[s]  = has_suffix[s] ? (uint32_t)std::min<int>(sm[s].count, (int)DFLASH2_MAX_BATCH_DRAFT) : 0u;
+                    sw->rope_delta[s]  = eng->session_mrope_delta[s];
                     for (uint32_t d = 0u; d < sw->suffix_cnt[s]; ++d) {
                         sw->suffix_toks[s][d] = sm[s].tokens[d];
                     }
@@ -12891,6 +13026,13 @@ struct Qwen4HybridSnapshot {
     bool     has_df_state      = false;
     uint32_t saved_df_start    = 0;
     uint32_t saved_df_count    = 0;
+    int32_t  saved_mrope_delta = 0;
+    uint8_t  saved_has_pending_ik_pos3d     = 0u;
+    int32_t  saved_pending_ik_pos3d[3]      = {0, 0, 0};
+    uint8_t  saved_has_mtp_pending_ik_pos3d = 0u;
+    int32_t  saved_mtp_pending_ik_pos3d[3]  = {0, 0, 0};
+    uint8_t  saved_has_mtp_tail_pos3d       = 0u;
+    int32_t  saved_mtp_tail_pos3d[3]        = {0, 0, 0};
 };
 
 static size_t compute_snapshot_layout(const Qwen4Engine* eng, Qwen4HybridSnapshot* layout, bool allow_df_taps = true) {
@@ -13084,6 +13226,13 @@ bool qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnap
     }
 
     /* Save synchronized MTP-1 KV + pending ik_tail + d_mtp_tail_R when valid & within cap */
+    snap->saved_mrope_delta              = eng->session_mrope_delta[sess];
+    snap->saved_has_pending_ik_pos3d     = eng->session_has_pending_ik_pos3d[sess];
+    for (int k = 0; k < 3; ++k) snap->saved_pending_ik_pos3d[k] = eng->session_pending_ik_pos3d[sess][k];
+    snap->saved_has_mtp_pending_ik_pos3d = eng->session_mtp_has_pending_ik_pos3d[sess];
+    for (int k = 0; k < 3; ++k) snap->saved_mtp_pending_ik_pos3d[k] = eng->session_mtp_pending_ik_pos3d[sess][k];
+    snap->saved_has_mtp_tail_pos3d       = eng->session_mtp_has_tail_pos3d[sess];
+    for (int k = 0; k < 3; ++k) snap->saved_mtp_tail_pos3d[k] = eng->session_mtp_tail_pos3d[sess][k];
     snap->has_mtp_state    = false;
     snap->saved_mtp_pos    = 0u;
     snap->saved_mtp_ik_rem = 0u;
@@ -13259,7 +13408,15 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
             (size_t)eng->ple_prev_stride * sizeof(int32_t), cudaMemcpyDeviceToDevice, eng->stream));
     }
 
-    eng->session_pos[sess] = restored_pos;
+    eng->session_pos[sess]                  = restored_pos;
+    eng->session_mrope_delta[sess]          = snap->saved_mrope_delta;
+    eng->session_turn_rope_origin[sess]     = 0;
+    eng->session_has_pending_ik_pos3d[sess] = snap->saved_has_pending_ik_pos3d;
+    for (int k = 0; k < 3; ++k) eng->session_pending_ik_pos3d[sess][k] = snap->saved_pending_ik_pos3d[k];
+    eng->session_mtp_has_pending_ik_pos3d[sess] = snap->saved_has_mtp_pending_ik_pos3d;
+    for (int k = 0; k < 3; ++k) eng->session_mtp_pending_ik_pos3d[sess][k] = snap->saved_mtp_pending_ik_pos3d[k];
+    eng->session_mtp_has_tail_pos3d[sess]       = snap->saved_has_mtp_tail_pos3d;
+    for (int k = 0; k < 3; ++k) eng->session_mtp_tail_pos3d[sess][k] = snap->saved_mtp_tail_pos3d[k];
 
     /* Restore MTP-1 speculative KV + tail_R when present in snapshot */
     eng->mtp_session_pos[sess] = 0u;
@@ -13403,8 +13560,9 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
 
 namespace {
 
-static constexpr uint32_t QWEN4_DISK_PAYLOAD_MAGIC   = 0x5134534Bu; /* "Q4SK" */
-static constexpr uint32_t QWEN4_DISK_PAYLOAD_VERSION = 1u;
+static constexpr uint32_t QWEN4_DISK_PAYLOAD_MAGIC      = 0x5134534Bu; /* "Q4SK" */
+static constexpr uint32_t QWEN4_DISK_PAYLOAD_VERSION_V1 = 1u;
+static constexpr uint32_t QWEN4_DISK_PAYLOAD_VERSION    = 2u;
 
 static constexpr uint32_t Q4DP_FLAG_KV_NVFP4     = 1u << 0;
 static constexpr uint32_t Q4DP_FLAG_KV_FP8       = 1u << 1;
@@ -13438,7 +13596,12 @@ struct __attribute__((packed)) Qwen4DiskPayloadHeader {
     uint64_t df_taps_bytes;
     uint64_t qsa_pages_bytes;
     uint64_t mtp_pages_bytes;
+    int32_t  saved_mrope_delta;
+    uint32_t reserved_v2;
 };
+
+static constexpr size_t QWEN4_DISK_HEADER_V1_BYTES =
+    sizeof(Qwen4DiskPayloadHeader) - sizeof(int32_t) - sizeof(uint32_t);
 
 struct Qwen4PageRun {
     uint32_t logical_start;
@@ -13624,8 +13787,10 @@ bool qwen4_engine_serialize_checkpoint(Qwen4Engine* eng,
     hdr.ik_tail_bytes    = ik_tail_b;
     hdr.mtp_state_bytes  = mtp_state_b;
     hdr.df_taps_bytes    = df_taps_b;
-    hdr.qsa_pages_bytes  = qsa_pages_b;
-    hdr.mtp_pages_bytes  = mtp_pages_b;
+    hdr.qsa_pages_bytes   = qsa_pages_b;
+    hdr.mtp_pages_bytes   = mtp_pages_b;
+    hdr.saved_mrope_delta = snap->saved_mrope_delta;
+    hdr.reserved_v2       = 0u;
 
     const size_t total_bytes = sizeof(hdr) + gdn_state_b + gdn_hist_b + ple_hist_b + ple_prev_b +
                                ik_tail_b + mtp_state_b + df_taps_b + qsa_pages_b + mtp_pages_b;
@@ -13769,11 +13934,23 @@ bool qwen4_engine_deserialize_checkpoint(Qwen4Engine* eng,
     if (!eng || !eng->opts.paged_kv || !payload || !dst_snap || !dst_snap->d_buf || expected_token_len == 0u) {
         return false;
     }
-    if (payload_bytes < sizeof(Qwen4DiskPayloadHeader)) return false;
+    if (payload_bytes < QWEN4_DISK_HEADER_V1_BYTES) return false;
 
     Qwen4DiskPayloadHeader hdr{};
-    memcpy(&hdr, payload, sizeof(hdr));
-    if (hdr.magic != QWEN4_DISK_PAYLOAD_MAGIC || hdr.version != QWEN4_DISK_PAYLOAD_VERSION) return false;
+    memcpy(&hdr, payload, QWEN4_DISK_HEADER_V1_BYTES);
+    if (hdr.magic != QWEN4_DISK_PAYLOAD_MAGIC) return false;
+    size_t hdr_bytes = 0u;
+    if (hdr.version == QWEN4_DISK_PAYLOAD_VERSION) {
+        if (payload_bytes < sizeof(Qwen4DiskPayloadHeader)) return false;
+        memcpy(&hdr, payload, sizeof(Qwen4DiskPayloadHeader));
+        hdr_bytes = sizeof(Qwen4DiskPayloadHeader);
+    } else if (hdr.version == QWEN4_DISK_PAYLOAD_VERSION_V1) {
+        hdr.saved_mrope_delta = 0;
+        hdr.reserved_v2       = 0u;
+        hdr_bytes = QWEN4_DISK_HEADER_V1_BYTES;
+    } else {
+        return false;
+    }
     if (hdr.kv_page_tokens != KV_PAGE_TOKENS) return false;
     if (hdr.token_len != expected_token_len) return false;
     const uint32_t expected_pages = (expected_token_len + KV_PAGE_TOKENS - 1u) / KV_PAGE_TOKENS;
@@ -13851,7 +14028,7 @@ bool qwen4_engine_deserialize_checkpoint(Qwen4Engine* eng,
     }
 
     /* Validate exact total byte size (overflow-safe) */
-    uint64_t expected_total = sizeof(hdr);
+    uint64_t expected_total = hdr_bytes;
     const uint64_t parts[9] = {
         hdr.gdn_state_bytes, hdr.gdn_hist_bytes, hdr.ple_hist_bytes, hdr.ple_prev_bytes,
         hdr.ik_tail_bytes, hdr.mtp_state_bytes, hdr.df_taps_bytes,
@@ -13867,7 +14044,7 @@ bool qwen4_engine_deserialize_checkpoint(Qwen4Engine* eng,
     if (!build_page_runs(dst_pages, num_pages, eng->num_kv_pages, runs)) return false;
 
     StreamSyncOnFail sync_guard{eng, false};
-    size_t off = sizeof(hdr);
+    size_t off = hdr_bytes;
 
     auto copy_h2d = [&](void* dev_dst, size_t nbytes) -> bool {
         if (nbytes == 0u) return true;
@@ -13976,6 +14153,10 @@ bool qwen4_engine_deserialize_checkpoint(Qwen4Engine* eng,
     dst_snap->has_df_state     = restore_df;
     dst_snap->saved_df_start   = restore_df ? hdr.saved_df_start : 0u;
     dst_snap->saved_df_count   = restore_df ? hdr.saved_df_count : 0u;
+    dst_snap->saved_mrope_delta = hdr.saved_mrope_delta;
+    dst_snap->saved_has_pending_ik_pos3d     = 0u;
+    dst_snap->saved_has_mtp_pending_ik_pos3d = 0u;
+    dst_snap->saved_has_mtp_tail_pos3d       = 0u;
     sync_guard.ok = true;
     return true;
 }
@@ -14043,7 +14224,9 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
         if (!enqueue_trunk_forward(eng, cur_pos, chunk, eng->d_tokens, nullptr,
                                    want_head, false, false,
                                    is_greedy && eng->pruned_ready, nullptr, sess, false, rec_df,
-                                   true, true, &r_is_bf16, nullptr, steer_prefill)) {
+                                   true, true, &r_is_bf16, nullptr, steer_prefill,
+                                   nullptr, nullptr, 0u, nullptr, nullptr,
+                                   eng->session_mrope_delta[sess])) {
             ple_disk_prefill_disarm(eng);
             cudaStreamSynchronize(eng->stream);
             return false;
@@ -14126,18 +14309,632 @@ uint32_t qwen4_engine_prefill_chunk_cap(const Qwen4Engine* eng) {
     return eng ? eng->T_cap : 0u;
 }
 
+/* ============================================================================
+ * Multimodal Vision Prefill & 3D Interleaved M-RoPE Helpers
+ * ============================================================================ */
+
+static bool ensure_multimodal_staging(Qwen4Engine* eng, size_t min_vis_rows) {
+    if (!eng) return false;
+    const size_t T_cap       = std::max<size_t>(1u, eng->T_cap);
+    const size_t bk_cap      = T_cap + (size_t)MAX_BATCH_SESSIONS * 4u;
+    const size_t mtp_pos_cap = T_cap + (size_t)MAX_BATCH_SESSIONS;
+    if (!eng->d_pos3d) {
+        if (!dev_alloc(eng, &eng->d_pos3d, T_cap * 3u, true)) return false;
+        CUDA_CHECK(cudaHostAlloc(&eng->h_pos3d_pinned, T_cap * 3u * sizeof(int32_t), cudaHostAllocDefault));
+        eng->owned_host_ptrs.push_back(eng->h_pos3d_pinned);
+    }
+    if (!eng->d_bk_pos3d) {
+        if (!dev_alloc(eng, &eng->d_bk_pos3d, bk_cap * 3u, true)) return false;
+        CUDA_CHECK(cudaHostAlloc(&eng->h_bk_pos3d_pinned, bk_cap * 3u * sizeof(int32_t), cudaHostAllocDefault));
+        eng->owned_host_ptrs.push_back(eng->h_bk_pos3d_pinned);
+    }
+    if (!eng->d_mtp_pos3d) {
+        if (!dev_alloc(eng, &eng->d_mtp_pos3d, mtp_pos_cap * 3u, true)) return false;
+        CUDA_CHECK(cudaHostAlloc(&eng->h_mtp_pos3d_pinned, mtp_pos_cap * 3u * sizeof(int32_t), cudaHostAllocDefault));
+        eng->owned_host_ptrs.push_back(eng->h_mtp_pos3d_pinned);
+    }
+    if (!eng->d_mtp_bk_pos3d) {
+        if (!dev_alloc(eng, &eng->d_mtp_bk_pos3d, bk_cap * 3u, true)) return false;
+        CUDA_CHECK(cudaHostAlloc(&eng->h_mtp_bk_pos3d_pinned, bk_cap * 3u * sizeof(int32_t), cudaHostAllocDefault));
+        eng->owned_host_ptrs.push_back(eng->h_mtp_bk_pos3d_pinned);
+    }
+    if (!eng->d_mtp_vis_map) {
+        if (!dev_alloc(eng, &eng->d_mtp_vis_map, T_cap, true)) return false;
+        CUDA_CHECK(cudaHostAlloc(&eng->h_mtp_vis_map_pinned, T_cap * sizeof(int32_t), cudaHostAllocDefault));
+        eng->owned_host_ptrs.push_back(eng->h_mtp_vis_map_pinned);
+    }
+    if (!eng->d_vis_scatter_rows) {
+        if (!dev_alloc(eng, &eng->d_vis_scatter_rows, T_cap, true)) return false;
+        CUDA_CHECK(cudaHostAlloc(&eng->h_vis_scatter_rows_pinned, T_cap * sizeof(uint32_t), cudaHostAllocDefault));
+        eng->owned_host_ptrs.push_back(eng->h_vis_scatter_rows_pinned);
+    }
+    const size_t want_rows = std::max(min_vis_rows, T_cap);
+    if (want_rows > eng->vis_packed_cap_rows) {
+        if (eng->d_vis_packed_emb) {
+            cudaFree(eng->d_vis_packed_emb);
+            eng->d_vis_packed_emb = nullptr;
+            eng->vis_packed_cap_rows = 0u;
+        }
+        const size_t bytes = want_rows * (size_t)eng->cfg.hidden_size * sizeof(__nv_bfloat16);
+        CUDA_CHECK(cudaMalloc(&eng->d_vis_packed_emb, bytes));
+        eng->vis_packed_cap_rows = want_rows;
+    }
+    return true;
+}
+
+static bool encode_or_lookup_vision_span(
+    Qwen4Engine* eng,
+    const Qwen4VisionSpan& sp,
+    VisionCachedEmbed* out_view)
+{
+    if (!eng || !eng->vision_loaded || !out_view) {
+        fprintf(stderr, "qwen4_engine: vision weights not loaded\n");
+        return false;
+    }
+    const uint32_t merge_area = eng->vision_enc.cfg.merge_area();
+    const uint64_t expected_patches = (uint64_t)sp.grid_t * sp.grid_h * sp.grid_w;
+    if (expected_patches == 0ull || (expected_patches % merge_area) != 0ull ||
+        (expected_patches / merge_area) != (uint64_t)sp.tok_len) {
+        fprintf(stderr, "qwen4_engine: invalid Qwen4VisionSpan grid [%u,%u,%u] vs tok_len=%u\n",
+                sp.grid_t, sp.grid_h, sp.grid_w, sp.tok_len);
+        return false;
+    }
+    uint64_t key = sp.content_hash;
+    if (key == 0ull) {
+        if (!sp.patches_f32 || sp.num_patches != expected_patches) {
+            fprintf(stderr, "qwen4_engine: missing patches_f32 for unhashed vision span\n");
+            return false;
+        }
+        key = qwen4_vision_hash_patches(
+            sp.grid_t, sp.grid_h, sp.grid_w, sp.patches_f32,
+            (size_t)sp.num_patches * eng->vision_enc.cfg.patch_dim());
+    }
+    if (eng->vision_enc.cache.lookup(key, out_view)) {
+        if (out_view->num_tokens == sp.tok_len &&
+            out_view->out_hidden_size == eng->cfg.hidden_size) {
+            return true;
+        }
+    }
+    if (!sp.patches_f32 || sp.num_patches != expected_patches) {
+        fprintf(stderr, "qwen4_engine: vision cache miss with missing/mismatched patches_f32\n");
+        return false;
+    }
+    __nv_bfloat16* d_slot = eng->vision_enc.cache.alloc_slot(
+        key, sp.grid_t, sp.grid_h, sp.grid_w,
+        sp.tok_len, eng->cfg.hidden_size, out_view);
+    if (!d_slot) {
+        fprintf(stderr, "qwen4_engine: VisionEmbedCache alloc_slot failed\n");
+        return false;
+    }
+    std::string verr;
+    bool ok = qwen4_vision_encode(
+        &eng->vision_enc, sp.patches_f32, sp.grid_t, sp.grid_h, sp.grid_w,
+        d_slot, eng->stream, nullptr, &verr);
+    if (!ok) {
+        eng->vision_enc.cache.erase(key);
+        fprintf(stderr, "qwen4_engine: vision encode failed: %s\n", verr.c_str());
+        return false;
+    }
+    return true;
+}
+
+static void compute_mm_chunk_pos3d(
+    Qwen4Engine* eng,
+    uint32_t sess,
+    uint32_t cur_pos,
+    uint32_t chunk_len,
+    uint32_t prompt_tok_offset,
+    const std::vector<Qwen4VisionSpan>& sorted_imgs,
+    int32_t* h_pos3d_out,
+    int32_t* h_bk_pos3d_out,
+    uint32_t* out_n_blks,
+    int32_t* out_new_delta,
+    bool* out_has_new_delta)
+{
+    if (prompt_tok_offset == 0u) {
+        eng->session_turn_rope_origin[sess] = (int32_t)cur_pos + eng->session_mrope_delta[sess];
+    }
+    const uint32_t chunk_begin = prompt_tok_offset;
+    const uint32_t chunk_end   = prompt_tok_offset + chunk_len;
+    int32_t cur = eng->session_turn_rope_origin[sess];
+    uint32_t p = 0u;
+    size_t img_i = 0u;
+    while (p < chunk_end) {
+        while (img_i < sorted_imgs.size() &&
+               sorted_imgs[img_i].tok_offset + sorted_imgs[img_i].tok_len <= p) {
+            ++img_i;
+        }
+        if (img_i < sorted_imgs.size() && p == sorted_imgs[img_i].tok_offset) {
+            const Qwen4VisionSpan& sp = sorted_imgs[img_i];
+            const uint32_t llm_t = sp.grid_t;
+            const uint32_t llm_h = sp.grid_h / 2u;
+            const uint32_t llm_w = sp.grid_w / 2u;
+            const uint32_t span_end = sp.tok_offset + sp.tok_len;
+            const uint32_t ov_lo = std::max(p, chunk_begin);
+            const uint32_t ov_hi = std::min(span_end, chunk_end);
+            const uint32_t hw = llm_h * llm_w;
+            for (uint32_t q = ov_lo; q < ov_hi; ++q) {
+                const uint32_t idx = q - sp.tok_offset;
+                const uint32_t ti  = (hw > 0u) ? (idx / hw) : 0u;
+                const uint32_t rem = (hw > 0u) ? (idx % hw) : 0u;
+                const uint32_t hi  = (llm_w > 0u) ? (rem / llm_w) : 0u;
+                const uint32_t wi  = (llm_w > 0u) ? (rem % llm_w) : 0u;
+                const uint32_t t_loc = q - chunk_begin;
+                h_pos3d_out[3u * t_loc + 0u] = cur + (int32_t)ti;
+                h_pos3d_out[3u * t_loc + 1u] = cur + (int32_t)hi;
+                h_pos3d_out[3u * t_loc + 2u] = cur + (int32_t)wi;
+            }
+            const uint32_t step = std::max(llm_t, std::max(llm_h, llm_w));
+            cur += (int32_t)step;
+            p = span_end;
+            ++img_i;
+        } else {
+            uint32_t next_stop = chunk_end;
+            if (img_i < sorted_imgs.size() && sorted_imgs[img_i].tok_offset < next_stop) {
+                next_stop = sorted_imgs[img_i].tok_offset;
+            }
+            const uint32_t ov_lo = std::max(p, chunk_begin);
+            const uint32_t ov_hi = std::min(next_stop, chunk_end);
+            for (uint32_t q = ov_lo; q < ov_hi; ++q) {
+                const int32_t c = cur + (int32_t)(q - p);
+                const uint32_t t_loc = q - chunk_begin;
+                h_pos3d_out[3u * t_loc + 0u] = c;
+                h_pos3d_out[3u * t_loc + 1u] = c;
+                h_pos3d_out[3u * t_loc + 2u] = c;
+            }
+            cur += (int32_t)(next_stop - p);
+            p = next_stop;
+        }
+    }
+
+    const uint32_t ratio = std::max(1u, eng->cfg.indexer_compress_ratio);
+    const uint32_t b0 = cur_pos / ratio;
+    const uint32_t b1 = (cur_pos + chunk_len) / ratio;
+    uint32_t n_blks = (b1 > b0) ? (b1 - b0) : 0u;
+    for (uint32_t bi = 0u; bi < n_blks; ++bi) {
+        const uint32_t tok_b = (b0 + bi) * ratio;
+        if (tok_b < cur_pos) {
+            if (eng->session_has_pending_ik_pos3d[sess]) {
+                h_bk_pos3d_out[3u * bi + 0u] = eng->session_pending_ik_pos3d[sess][0];
+                h_bk_pos3d_out[3u * bi + 1u] = eng->session_pending_ik_pos3d[sess][1];
+                h_bk_pos3d_out[3u * bi + 2u] = eng->session_pending_ik_pos3d[sess][2];
+            } else {
+                const int32_t c = (int32_t)tok_b + eng->session_mrope_delta[sess];
+                h_bk_pos3d_out[3u * bi + 0u] = c;
+                h_bk_pos3d_out[3u * bi + 1u] = c;
+                h_bk_pos3d_out[3u * bi + 2u] = c;
+            }
+        } else {
+            const uint32_t t_loc = tok_b - cur_pos;
+            h_bk_pos3d_out[3u * bi + 0u] = h_pos3d_out[3u * t_loc + 0u];
+            h_bk_pos3d_out[3u * bi + 1u] = h_pos3d_out[3u * t_loc + 1u];
+            h_bk_pos3d_out[3u * bi + 2u] = h_pos3d_out[3u * t_loc + 2u];
+        }
+    }
+    const uint32_t end_pos = cur_pos + chunk_len;
+    const uint32_t rem = end_pos % ratio;
+    if (rem == 0u) {
+        eng->session_has_pending_ik_pos3d[sess] = 0u;
+    } else {
+        const uint32_t first_tok = end_pos - rem;
+        if (first_tok >= cur_pos) {
+            const uint32_t t_loc = first_tok - cur_pos;
+            eng->session_pending_ik_pos3d[sess] = {
+                h_pos3d_out[3u * t_loc + 0u],
+                h_pos3d_out[3u * t_loc + 1u],
+                h_pos3d_out[3u * t_loc + 2u]
+            };
+            eng->session_has_pending_ik_pos3d[sess] = 1u;
+        }
+    }
+    if (out_n_blks) *out_n_blks = n_blks;
+    if (out_has_new_delta) *out_has_new_delta = (p == chunk_end);
+    if (out_new_delta) *out_new_delta = cur - (int32_t)(cur_pos + chunk_len);
+}
+
+static bool pack_mm_chunk_vision(
+    Qwen4Engine* eng,
+    uint32_t prompt_tok_offset,
+    uint32_t chunk_len,
+    uint32_t global_tok_offset,
+    const std::vector<Qwen4VisionSpan>& sorted_imgs,
+    uint32_t* io_packed_vis_rows,
+    uint32_t* h_scatter_rows,
+    int32_t* h_mtp_vis_map)
+{
+    const uint32_t E = eng->cfg.hidden_size;
+    const uint32_t chunk_begin = prompt_tok_offset;
+    const uint32_t chunk_end   = prompt_tok_offset + chunk_len;
+    for (uint32_t t = 0u; t < chunk_len; ++t) {
+        h_mtp_vis_map[global_tok_offset + t] = -1;
+    }
+    for (const Qwen4VisionSpan& sp : sorted_imgs) {
+        const uint32_t span_begin = sp.tok_offset;
+        const uint32_t span_end   = sp.tok_offset + sp.tok_len;
+        if (span_end <= chunk_begin || span_begin >= chunk_end) continue;
+        VisionCachedEmbed view{};
+        if (!encode_or_lookup_vision_span(eng, sp, &view)) return false;
+        const uint32_t ov_lo = std::max(span_begin, chunk_begin);
+        const uint32_t ov_hi = std::min(span_end, chunk_end);
+        const uint32_t ov_len = ov_hi - ov_lo;
+        const uint32_t src_off = ov_lo - span_begin;
+        const uint32_t dst_tok0 = global_tok_offset + (ov_lo - chunk_begin);
+        const uint32_t pack_base = *io_packed_vis_rows;
+        if (!ensure_multimodal_staging(eng, (size_t)pack_base + ov_len)) return false;
+        CUDA_CHECK(cudaMemcpyAsync(
+            eng->d_vis_packed_emb + (uint64_t)pack_base * E,
+            view.d_embeds + (uint64_t)src_off * E,
+            (size_t)ov_len * E * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, eng->stream));
+        for (uint32_t k = 0u; k < ov_len; ++k) {
+            h_scatter_rows[pack_base + k] = dst_tok0 + k;
+            h_mtp_vis_map[dst_tok0 + k]   = (int32_t)(pack_base + k);
+        }
+        *io_packed_vis_rows = pack_base + ov_len;
+    }
+    return true;
+}
+
+bool qwen4_engine_has_vision(const Qwen4Engine* eng) {
+    return eng != nullptr && eng->vision_loaded;
+}
+
+int32_t qwen4_engine_session_mrope_delta(const Qwen4Engine* eng, uint32_t sess) {
+    if (!eng || sess >= MAX_BATCH_SESSIONS) return 0;
+    return eng->session_mrope_delta[sess];
+}
+
+bool qwen4_engine_prefill_multimodal(Qwen4Engine* eng,
+                                     uint32_t sess,
+                                     const int32_t* tokens,
+                                     uint32_t n_tokens,
+                                     const Qwen4VisionSpan* images,
+                                     uint32_t num_images,
+                                     uint32_t prompt_tok_offset,
+                                     int32_t* next_token_out,
+                                     float* logits_out,
+                                     bool compute_logits,
+                                     const Qwen4SamplingParams* sampling,
+                                     bool init_spec)
+{
+    if (!eng || !tokens || n_tokens == 0u || sess >= eng->max_batch) return false;
+    if (eng->session_pos[sess] + n_tokens > eng->opts.max_ctx) return false;
+    if (num_images > 0u && !images) return false;
+    StreamSyncOnFail sync_guard{eng, false};
+
+    std::vector<Qwen4VisionSpan> sorted_imgs;
+    if (num_images > 0u) {
+        sorted_imgs.assign(images, images + num_images);
+        std::sort(sorted_imgs.begin(), sorted_imgs.end(),
+                  [](const Qwen4VisionSpan& a, const Qwen4VisionSpan& b) {
+                      return a.tok_offset < b.tok_offset;
+                  });
+        if (!ensure_multimodal_staging(eng, eng->T_cap)) return false;
+    }
+
+    Qwen4SamplingParams sp_local{};
+    if (sampling) {
+        sp_local = *sampling;
+    } else {
+        sp_local = opts_to_sampling(eng);
+    }
+    const bool is_greedy = sampling_is_greedy(sp_local);
+    const bool need_full_logits = (logits_out != nullptr) || !is_greedy;
+
+    if (init_spec && eng->session_pos[sess] > 0u && sess < eng->mtp_pending_count.size() &&
+        eng->mtp_pending_count[sess] > 0u) {
+        if (!flush_mtp_pending_slot(eng, sess)) return false;
+    }
+    const bool df_pos_ok  = (eng->session_pos[sess] == 0u) || (eng->df_slot_tap_pos[sess] == eng->session_pos[sess]);
+    const bool mtp_pos_ok = (eng->session_pos[sess] == 0u) || (eng->mtp_session_pos[sess] == eng->session_pos[sess] - 1u);
+    const bool rec_df = init_spec && qwen4_engine_has_dflash2(eng) &&
+                        sess < eng->df_slot_cap && df_pos_ok;
+    const bool use_mtp = init_spec && sess < eng->mtp_slot_cap && qwen4_engine_has_mtp(eng) &&
+                         mtp_pos_ok && (!rec_df || eng->batch_mtp_ready);
+    const uint32_t hc_dim = eng->cfg.hc_dim();
+    const uint32_t ratio  = std::max(1u, eng->cfg.indexer_compress_ratio);
+    const uint32_t V      = eng->cfg.vocab_size;
+    if (sess == 0u) eng->df_slot0_draft_precomputed = false;
+
+    if (!ple_disk_prefill_kick_first(eng, sess, eng->session_pos[sess], tokens, std::min(n_tokens, eng->T_cap))) {
+        return false;
+    }
+
+    uint32_t off = 0u;
+    uint32_t chunk_idx = 0u;
+    while (off < n_tokens) {
+        const uint32_t chunk      = std::min(n_tokens - off, eng->T_cap);
+        const bool     is_last    = (off + chunk == n_tokens);
+        const bool     want_head  = is_last && (compute_logits || logits_out != nullptr || next_token_out != nullptr);
+        const uint32_t cur_pos    = eng->session_pos[sess];
+        const uint32_t sub_poff   = prompt_tok_offset + off;
+        const uint32_t next_off   = off + chunk;
+        const uint32_t next_chunk = (next_off < n_tokens) ? std::min(n_tokens - next_off, eng->T_cap) : 0u;
+        ple_disk_prefill_arm_chunk(eng, chunk_idx & 1u, chunk,
+                                   (next_chunk > 0u) ? (tokens + next_off) : nullptr, next_chunk);
+
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_tokens, tokens + off,
+                                   chunk * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+
+        const int32_t* d_chunk_pos3d    = nullptr;
+        const int32_t* d_chunk_bk_pos3d = nullptr;
+        uint32_t packed_vis_rows = 0u;
+        int32_t  new_delta = eng->session_mrope_delta[sess];
+        bool     has_new_delta = false;
+
+        if (!sorted_imgs.empty()) {
+            uint32_t n_blks = 0u;
+            compute_mm_chunk_pos3d(
+                eng, sess, cur_pos, chunk, sub_poff, sorted_imgs,
+                eng->h_pos3d_pinned, eng->h_bk_pos3d_pinned,
+                &n_blks, &new_delta, &has_new_delta);
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_pos3d, eng->h_pos3d_pinned,
+                                       (size_t)chunk * 3u * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, eng->stream));
+            d_chunk_pos3d = eng->d_pos3d;
+            if (n_blks > 0u) {
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_bk_pos3d, eng->h_bk_pos3d_pinned,
+                                           (size_t)n_blks * 3u * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, eng->stream));
+                d_chunk_bk_pos3d = eng->d_bk_pos3d;
+            }
+            if (!pack_mm_chunk_vision(
+                    eng, sub_poff, chunk, 0u, sorted_imgs,
+                    &packed_vis_rows, eng->h_vis_scatter_rows_pinned, eng->h_mtp_vis_map_pinned)) {
+                ple_disk_prefill_disarm(eng);
+                return false;
+            }
+            if (packed_vis_rows > 0u) {
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_vis_scatter_rows, eng->h_vis_scatter_rows_pinned,
+                                           (size_t)packed_vis_rows * sizeof(uint32_t),
+                                           cudaMemcpyHostToDevice, eng->stream));
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_vis_map, eng->h_mtp_vis_map_pinned,
+                                           (size_t)chunk * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, eng->stream));
+            }
+        }
+
+        /* Cross-chunk MTP bridge: absorb prior chunk's tail R with this chunk's token[0] (vision + M-RoPE aware!) */
+        if (use_mtp && cur_pos > 0u && eng->mtp_session_pos[sess] == cur_pos - 1u) {
+            const uint32_t bridge_pos = cur_pos - 1u;
+            const int32_t* br_pos3d    = nullptr;
+            const int32_t* br_bk_pos3d = nullptr;
+            if (!sorted_imgs.empty() && eng->session_mtp_has_tail_pos3d[sess]) {
+                eng->h_mtp_pos3d_pinned[0] = eng->session_mtp_tail_pos3d[sess][0];
+                eng->h_mtp_pos3d_pinned[1] = eng->session_mtp_tail_pos3d[sess][1];
+                eng->h_mtp_pos3d_pinned[2] = eng->session_mtp_tail_pos3d[sess][2];
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_pos3d, eng->h_mtp_pos3d_pinned,
+                                           3u * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+                br_pos3d = eng->d_mtp_pos3d;
+                const uint32_t br_b0 = bridge_pos / ratio;
+                const uint32_t br_b1 = (bridge_pos + 1u) / ratio;
+                if (br_b1 > br_b0) {
+                    const uint32_t tok_b = br_b0 * ratio;
+                    if (tok_b < bridge_pos && eng->session_mtp_has_pending_ik_pos3d[sess]) {
+                        eng->h_mtp_bk_pos3d_pinned[0] = eng->session_mtp_pending_ik_pos3d[sess][0];
+                        eng->h_mtp_bk_pos3d_pinned[1] = eng->session_mtp_pending_ik_pos3d[sess][1];
+                        eng->h_mtp_bk_pos3d_pinned[2] = eng->session_mtp_pending_ik_pos3d[sess][2];
+                    } else {
+                        eng->h_mtp_bk_pos3d_pinned[0] = eng->session_mtp_tail_pos3d[sess][0];
+                        eng->h_mtp_bk_pos3d_pinned[1] = eng->session_mtp_tail_pos3d[sess][1];
+                        eng->h_mtp_bk_pos3d_pinned[2] = eng->session_mtp_tail_pos3d[sess][2];
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_bk_pos3d, eng->h_mtp_bk_pos3d_pinned,
+                                               3u * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+                    br_bk_pos3d = eng->d_mtp_bk_pos3d;
+                    eng->session_mtp_has_pending_ik_pos3d[sess] = 0u;
+                } else if ((bridge_pos % ratio) == 0u) {
+                    eng->session_mtp_pending_ik_pos3d[sess] = eng->session_mtp_tail_pos3d[sess];
+                    eng->session_mtp_has_pending_ik_pos3d[sess] = 1u;
+                }
+            }
+            MtpPrefillSlice br{
+                sess, bridge_pos, 1u,
+                eng->d_mtp_tail_R + (uint64_t)sess * hc_dim, false, eng->d_tokens,
+                (packed_vis_rows > 0u) ? eng->d_vis_packed_emb : nullptr,
+                (packed_vis_rows > 0u) ? eng->d_mtp_vis_map : nullptr,
+                br_pos3d, br_bk_pos3d
+            };
+            if (!run_mtp_prefill_packed(eng, &br, 1u)) {
+                ple_disk_prefill_disarm(eng);
+                return false;
+            }
+            eng->mtp_session_pos[sess] = cur_pos;
+            if (sess == 0u) eng->mtp_pos = cur_pos;
+        }
+
+        const bool steer_prefill = sync_slot_steering_async(eng, true);
+        bool r_is_bf16 = false;
+        if (!enqueue_trunk_forward(eng, cur_pos, chunk, eng->d_tokens, nullptr,
+                                   want_head, false, false,
+                                   !need_full_logits && eng->pruned_ready, nullptr, sess, false, rec_df,
+                                   true, true, &r_is_bf16, nullptr, steer_prefill,
+                                   (packed_vis_rows > 0u) ? eng->d_vis_packed_emb : nullptr,
+                                   (packed_vis_rows > 0u) ? eng->d_vis_scatter_rows : nullptr,
+                                   packed_vis_rows,
+                                   d_chunk_pos3d, d_chunk_bk_pos3d,
+                                   eng->session_mrope_delta[sess])) {
+            ple_disk_prefill_disarm(eng);
+            cudaStreamSynchronize(eng->stream);
+            return false;
+        }
+        if (rec_df) {
+            if (sess < eng->df_batch_cap) {
+                if (cur_pos == 0u) {
+                    dflash2_reset_session(eng->dflash2, sess, eng->stream);
+                    dflash2_observe_tokens_session(eng->dflash2, sess, eng->d_tokens, chunk, eng->stream);
+                    if (!dflash2_commit_taps_session(eng->dflash2, sess, eng->d_dflash2_taps, chunk, 0, eng->stream)) {
+                        cudaStreamSynchronize(eng->stream);
+                        return false;
+                    }
+                    eng->df_lane_owner[sess] = (int32_t)sess;
+                    eng->df_lane_pos[sess]   = chunk;
+                } else if (eng->df_lane_owner[sess] == (int32_t)sess && eng->df_lane_pos[sess] == cur_pos) {
+                    dflash2_observe_tokens_session(eng->dflash2, sess, eng->d_tokens, chunk, eng->stream);
+                    if (!dflash2_commit_taps_session(eng->dflash2, sess, eng->d_dflash2_taps, chunk, (int64_t)cur_pos, eng->stream)) {
+                        cudaStreamSynchronize(eng->stream);
+                        return false;
+                    }
+                    eng->df_lane_pos[sess] = cur_pos + chunk;
+                } else if (eng->df_lane_owner[sess] == (int32_t)sess) {
+                    eng->df_lane_owner[sess] = -1;
+                    eng->df_lane_pos[sess]   = 0u;
+                }
+            }
+            if (!df_record_slot_taps(eng, sess, eng->d_dflash2_taps, chunk, cur_pos)) {
+                cudaStreamSynchronize(eng->stream);
+                return false;
+            }
+            eng->df_slot_tap_pos[sess] = cur_pos + chunk;
+        }
+        if (want_head) {
+            if (logits_out != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(logits_out, eng->d_logits,
+                                           (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, eng->stream));
+            }
+            if (sp_local.presence_reset && sampling_has_presence_penalty(sp_local)) {
+                presence_clear_slot_async(eng, sess);
+            }
+            if (!is_greedy) {
+                if (!run_gpu_radix_sample(eng, 1u, &sp_local, eng->d_argmax_out, &sess)) {
+                    cudaStreamSynchronize(eng->stream);
+                    return false;
+                }
+            }
+            if (next_token_out != nullptr || sampling_has_presence_penalty(sp_local)) {
+                CUDA_CHECK(cudaMemcpyAsync(eng->h_argmax_pinned, eng->d_argmax_out,
+                                           sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
+            }
+        }
+        if (use_mtp) {
+            if (chunk > 1u) {
+                const uint32_t mtp_len = chunk - 1u;
+                const int32_t* mtp_bk_pos3d = nullptr;
+                if (!sorted_imgs.empty()) {
+                    const uint32_t mb0 = cur_pos / ratio;
+                    const uint32_t mb1 = (cur_pos + mtp_len) / ratio;
+                    const uint32_t n_mblks = (mb1 > mb0) ? (mb1 - mb0) : 0u;
+                    for (uint32_t bi = 0u; bi < n_mblks; ++bi) {
+                        const uint32_t tok_b = (mb0 + bi) * ratio;
+                        if (tok_b < cur_pos) {
+                            if (eng->session_mtp_has_pending_ik_pos3d[sess]) {
+                                eng->h_mtp_bk_pos3d_pinned[3u * bi + 0u] = eng->session_mtp_pending_ik_pos3d[sess][0];
+                                eng->h_mtp_bk_pos3d_pinned[3u * bi + 1u] = eng->session_mtp_pending_ik_pos3d[sess][1];
+                                eng->h_mtp_bk_pos3d_pinned[3u * bi + 2u] = eng->session_mtp_pending_ik_pos3d[sess][2];
+                            } else {
+                                const int32_t c = (int32_t)tok_b + eng->session_mrope_delta[sess];
+                                eng->h_mtp_bk_pos3d_pinned[3u * bi + 0u] = c;
+                                eng->h_mtp_bk_pos3d_pinned[3u * bi + 1u] = c;
+                                eng->h_mtp_bk_pos3d_pinned[3u * bi + 2u] = c;
+                            }
+                        } else {
+                            const uint32_t t_loc = tok_b - cur_pos;
+                            eng->h_mtp_bk_pos3d_pinned[3u * bi + 0u] = eng->h_pos3d_pinned[3u * t_loc + 0u];
+                            eng->h_mtp_bk_pos3d_pinned[3u * bi + 1u] = eng->h_pos3d_pinned[3u * t_loc + 1u];
+                            eng->h_mtp_bk_pos3d_pinned[3u * bi + 2u] = eng->h_pos3d_pinned[3u * t_loc + 2u];
+                        }
+                    }
+                    if (n_mblks > 0u) {
+                        CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_bk_pos3d, eng->h_mtp_bk_pos3d_pinned,
+                                                   (size_t)n_mblks * 3u * sizeof(int32_t),
+                                                   cudaMemcpyHostToDevice, eng->stream));
+                        mtp_bk_pos3d = eng->d_mtp_bk_pos3d;
+                    }
+                    const uint32_t mend = cur_pos + mtp_len;
+                    const uint32_t mrem = mend % ratio;
+                    if (mrem == 0u) {
+                        eng->session_mtp_has_pending_ik_pos3d[sess] = 0u;
+                    } else {
+                        const uint32_t first_tok = mend - mrem;
+                        if (first_tok >= cur_pos) {
+                            const uint32_t t_loc = first_tok - cur_pos;
+                            eng->session_mtp_pending_ik_pos3d[sess] = {
+                                eng->h_pos3d_pinned[3u * t_loc + 0u],
+                                eng->h_pos3d_pinned[3u * t_loc + 1u],
+                                eng->h_pos3d_pinned[3u * t_loc + 2u]
+                            };
+                            eng->session_mtp_has_pending_ik_pos3d[sess] = 1u;
+                        }
+                    }
+                }
+                const void* r_src = r_is_bf16 ? (const void*)eng->d_R_bf16 : (const void*)eng->d_R;
+                MtpPrefillSlice sl{
+                    sess, cur_pos, mtp_len, r_src, r_is_bf16, eng->d_tokens + 1u,
+                    (packed_vis_rows > 0u) ? eng->d_vis_packed_emb : nullptr,
+                    (packed_vis_rows > 0u) ? (eng->d_mtp_vis_map + 1u) : nullptr,
+                    d_chunk_pos3d, mtp_bk_pos3d
+                };
+                if (!run_mtp_prefill_packed(eng, &sl, 1u)) {
+                    cudaStreamSynchronize(eng->stream);
+                    return false;
+                }
+            }
+            if (!sorted_imgs.empty()) {
+                const uint32_t last_loc = chunk - 1u;
+                eng->session_mtp_tail_pos3d[sess] = {
+                    eng->h_pos3d_pinned[3u * last_loc + 0u],
+                    eng->h_pos3d_pinned[3u * last_loc + 1u],
+                    eng->h_pos3d_pinned[3u * last_loc + 2u]
+                };
+                eng->session_mtp_has_tail_pos3d[sess] = 1u;
+            }
+            eng->mtp_session_pos[sess] = cur_pos + chunk - 1u;
+            if (sess == 0u) eng->mtp_pos = eng->mtp_session_pos[0];
+        }
+        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+        eng->mtp_tok_cursor = 0u;
+        if (want_head) {
+            if (next_token_out) *next_token_out = eng->h_argmax_pinned[0];
+            if (sampling_has_presence_penalty(sp_local)) {
+                PresenceTokenUpdate pu{sess, eng->h_argmax_pinned[0]};
+                if (!presence_observe_batch_async(eng, &pu, 1u)) return false;
+            }
+        }
+
+        if (has_new_delta) {
+            eng->session_mrope_delta[sess] = new_delta;
+        }
+        eng->session_pos[sess] += chunk;
+        if (sess == 0u) eng->pos = eng->session_pos[0];
+        off += chunk;
+        chunk_idx += 1u;
+    }
+    ple_disk_prefill_disarm(eng);
+    sync_guard.ok = true;
+    return true;
+}
+
 bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
                                         uint32_t n_items,
                                         const Qwen4RaggedChunkItem* items,
                                         int32_t* next_tokens_out)
 {
+    return qwen4_engine_prefill_ragged_chunks_mm(eng, n_items, items, nullptr, next_tokens_out);
+}
+
+bool qwen4_engine_prefill_ragged_chunks_mm(Qwen4Engine* eng,
+                                           uint32_t n_items,
+                                           const Qwen4RaggedChunkItem* items,
+                                           const Qwen4RaggedVisionSlice* vision_slices,
+                                           int32_t* next_tokens_out)
+{
     if (!eng || !items || n_items == 0u || n_items > eng->max_batch) return false;
     if (n_items == 1u) {
         int32_t tok = 0;
-        bool ok = qwen4_engine_prefill_chunk(
-            eng, items[0].sess, items[0].tokens, items[0].tok_len,
-            items[0].compute_next_token, &items[0].sampling,
-            items[0].compute_next_token ? &tok : nullptr, items[0].init_spec);
+        const bool has_vis = (vision_slices != nullptr && vision_slices[0].num_images > 0u);
+        bool ok = false;
+        if (has_vis) {
+            ok = qwen4_engine_prefill_multimodal(
+                eng, items[0].sess, items[0].tokens, items[0].tok_len,
+                vision_slices[0].images, vision_slices[0].num_images, vision_slices[0].prompt_tok_offset,
+                items[0].compute_next_token ? &tok : nullptr, nullptr,
+                items[0].compute_next_token, &items[0].sampling, items[0].init_spec);
+        } else {
+            ok = qwen4_engine_prefill_chunk(
+                eng, items[0].sess, items[0].tokens, items[0].tok_len,
+                items[0].compute_next_token, &items[0].sampling,
+                items[0].compute_next_token ? &tok : nullptr, items[0].init_spec);
+        }
         if (ok && items[0].compute_next_token && next_tokens_out) next_tokens_out[0] = tok;
         return ok;
     }
@@ -14199,6 +14996,7 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
         sq.pos0         = pos0;
         sq.wy_chunk_off = plan.total_wy_chunks;
         sq.wy_chunks    = (it.tok_len + 31u) >> 5;
+        sq.rope_delta   = eng->session_mrope_delta[s];
         plan.T_tot += it.tok_len;
         plan.total_wy_chunks += sq.wy_chunks;
         if (sq.wy_chunks > plan.max_seq_wy_chunks) plan.max_seq_wy_chunks = sq.wy_chunks;
@@ -14223,6 +15021,73 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
         }
     }
 
+    bool any_vision = false;
+    if (vision_slices != nullptr) {
+        for (uint32_t i = 0u; i < n_items; ++i) {
+            if (vision_slices[i].num_images > 0u) {
+                if (!vision_slices[i].images) return false;
+                any_vision = true;
+            }
+        }
+    }
+
+    const int32_t* seq_d_pos3d[MAX_BATCH_SESSIONS]    = {};
+    const int32_t* seq_d_bk_pos3d[MAX_BATCH_SESSIONS] = {};
+    bool           seq_has_mm[MAX_BATCH_SESSIONS]     = {};
+    bool           seq_has_new_delta[MAX_BATCH_SESSIONS] = {};
+    int32_t        seq_new_delta[MAX_BATCH_SESSIONS]  = {};
+    uint32_t       packed_vis_rows = 0u;
+    uint32_t       total_bk_blks   = 0u;
+    const uint32_t ratio = std::max(1u, eng->cfg.indexer_compress_ratio);
+
+    if (any_vision) {
+        if (!ensure_multimodal_staging(eng, eng->T_cap)) return false;
+        for (uint32_t t = 0u; t < plan.T_tot; ++t) eng->h_mtp_vis_map_pinned[t] = -1;
+        for (uint32_t i = 0u; i < n_items; ++i) {
+            const RaggedPrefillSeq& sq = plan.seqs[i];
+            if (vision_slices[i].num_images == 0u) continue;
+            seq_has_mm[i] = true;
+            std::vector<Qwen4VisionSpan> sorted_imgs(
+                vision_slices[i].images, vision_slices[i].images + vision_slices[i].num_images);
+            std::sort(sorted_imgs.begin(), sorted_imgs.end(),
+                      [](const Qwen4VisionSpan& a, const Qwen4VisionSpan& b) {
+                          return a.tok_offset < b.tok_offset;
+                      });
+            uint32_t n_blks = 0u;
+            compute_mm_chunk_pos3d(
+                eng, sq.sess, sq.pos0, sq.tok_len, vision_slices[i].prompt_tok_offset, sorted_imgs,
+                eng->h_pos3d_pinned + 3u * sq.tok_offset,
+                eng->h_bk_pos3d_pinned + 3u * total_bk_blks,
+                &n_blks, &seq_new_delta[i], &seq_has_new_delta[i]);
+            seq_d_pos3d[i] = eng->d_pos3d + 3u * sq.tok_offset;
+            if (n_blks > 0u) {
+                seq_d_bk_pos3d[i] = eng->d_bk_pos3d + 3u * total_bk_blks;
+                total_bk_blks += n_blks;
+            }
+            if (!pack_mm_chunk_vision(
+                    eng, vision_slices[i].prompt_tok_offset, sq.tok_len, sq.tok_offset, sorted_imgs,
+                    &packed_vis_rows, eng->h_vis_scatter_rows_pinned, eng->h_mtp_vis_map_pinned)) {
+                return false;
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_pos3d, eng->h_pos3d_pinned,
+                                   (size_t)plan.T_tot * 3u * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, eng->stream));
+        if (total_bk_blks > 0u) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_bk_pos3d, eng->h_bk_pos3d_pinned,
+                                       (size_t)total_bk_blks * 3u * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, eng->stream));
+        }
+        if (packed_vis_rows > 0u) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_vis_scatter_rows, eng->h_vis_scatter_rows_pinned,
+                                       (size_t)packed_vis_rows * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, eng->stream));
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_vis_map, eng->h_mtp_vis_map_pinned,
+                                       (size_t)plan.T_tot * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, eng->stream));
+        }
+    }
+
     if (!ple_disk_start_ragged_prefill(eng, plan, h_packed_tokens.data())) return false;
     CUDA_CHECK(cudaMemcpyAsync(eng->d_tokens, h_packed_tokens.data(),
                                (size_t)plan.T_tot * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
@@ -14233,18 +15098,63 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
     if (any_mtp) {
         std::vector<MtpPrefillSlice> bridges;
         bridges.reserve(n_items);
+        uint32_t br_pos_cnt = 0u;
+        uint32_t br_bk_cnt  = 0u;
         for (uint32_t i = 0u; i < n_items; ++i) {
             if (!use_mtp_item[i]) continue;
             const RaggedPrefillSeq& sq = plan.seqs[i];
             if (sq.pos0 > 0u && eng->mtp_session_pos[sq.sess] == sq.pos0 - 1u) {
+                const uint32_t bridge_pos = sq.pos0 - 1u;
+                const int32_t* br_pos3d    = nullptr;
+                const int32_t* br_bk_pos3d = nullptr;
+                if (seq_has_mm[i] && eng->session_mtp_has_tail_pos3d[sq.sess]) {
+                    eng->h_mtp_pos3d_pinned[3u * br_pos_cnt + 0u] = eng->session_mtp_tail_pos3d[sq.sess][0];
+                    eng->h_mtp_pos3d_pinned[3u * br_pos_cnt + 1u] = eng->session_mtp_tail_pos3d[sq.sess][1];
+                    eng->h_mtp_pos3d_pinned[3u * br_pos_cnt + 2u] = eng->session_mtp_tail_pos3d[sq.sess][2];
+                    br_pos3d = eng->d_mtp_pos3d + 3u * br_pos_cnt;
+                    br_pos_cnt++;
+                    const uint32_t br_b0 = bridge_pos / ratio;
+                    const uint32_t br_b1 = (bridge_pos + 1u) / ratio;
+                    if (br_b1 > br_b0) {
+                        const uint32_t tok_b = br_b0 * ratio;
+                        if (tok_b < bridge_pos && eng->session_mtp_has_pending_ik_pos3d[sq.sess]) {
+                            eng->h_mtp_bk_pos3d_pinned[3u * br_bk_cnt + 0u] = eng->session_mtp_pending_ik_pos3d[sq.sess][0];
+                            eng->h_mtp_bk_pos3d_pinned[3u * br_bk_cnt + 1u] = eng->session_mtp_pending_ik_pos3d[sq.sess][1];
+                            eng->h_mtp_bk_pos3d_pinned[3u * br_bk_cnt + 2u] = eng->session_mtp_pending_ik_pos3d[sq.sess][2];
+                        } else {
+                            eng->h_mtp_bk_pos3d_pinned[3u * br_bk_cnt + 0u] = eng->session_mtp_tail_pos3d[sq.sess][0];
+                            eng->h_mtp_bk_pos3d_pinned[3u * br_bk_cnt + 1u] = eng->session_mtp_tail_pos3d[sq.sess][1];
+                            eng->h_mtp_bk_pos3d_pinned[3u * br_bk_cnt + 2u] = eng->session_mtp_tail_pos3d[sq.sess][2];
+                        }
+                        br_bk_pos3d = eng->d_mtp_bk_pos3d + 3u * br_bk_cnt;
+                        br_bk_cnt++;
+                        eng->session_mtp_has_pending_ik_pos3d[sq.sess] = 0u;
+                    } else if ((bridge_pos % ratio) == 0u) {
+                        eng->session_mtp_pending_ik_pos3d[sq.sess] = eng->session_mtp_tail_pos3d[sq.sess];
+                        eng->session_mtp_has_pending_ik_pos3d[sq.sess] = 1u;
+                    }
+                }
                 bridges.push_back(MtpPrefillSlice{
-                    sq.sess, sq.pos0 - 1u, 1u,
+                    sq.sess, bridge_pos, 1u,
                     eng->d_mtp_tail_R + (uint64_t)sq.sess * hc_dim, false,
-                    eng->d_tokens + sq.tok_offset
+                    eng->d_tokens + sq.tok_offset,
+                    (packed_vis_rows > 0u) ? eng->d_vis_packed_emb : nullptr,
+                    (packed_vis_rows > 0u) ? (eng->d_mtp_vis_map + sq.tok_offset) : nullptr,
+                    br_pos3d, br_bk_pos3d
                 });
                 eng->mtp_session_pos[sq.sess] = sq.pos0;
                 if (sq.sess == 0u) eng->mtp_pos = sq.pos0;
             }
+        }
+        if (br_pos_cnt > 0u) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_pos3d, eng->h_mtp_pos3d_pinned,
+                                       (size_t)br_pos_cnt * 3u * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, eng->stream));
+        }
+        if (br_bk_cnt > 0u) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_bk_pos3d, eng->h_mtp_bk_pos3d_pinned,
+                                       (size_t)br_bk_cnt * 3u * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, eng->stream));
         }
         if (!bridges.empty()) {
             if (!run_mtp_prefill_packed(eng, bridges.data(), (uint32_t)bridges.size())) {
@@ -14260,7 +15170,12 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
     /* Keep trunk residual in BF16 (need_full_R_f32 = false): packed BF16-R MTP reads d_R_bf16 directly! */
     if (!enqueue_trunk_forward_ragged(
             eng, plan, eng->d_tokens, n_fin, fin_rows, fin_sess,
-            n_fin > 0u, need_full_logits, false, &r_f32_ready, any_df, steer_prefill)) {
+            n_fin > 0u, need_full_logits, false, &r_f32_ready, any_df, steer_prefill,
+            (packed_vis_rows > 0u) ? eng->d_vis_packed_emb : nullptr,
+            (packed_vis_rows > 0u) ? eng->d_vis_scatter_rows : nullptr,
+            packed_vis_rows,
+            any_vision ? seq_d_pos3d : nullptr,
+            any_vision ? seq_d_bk_pos3d : nullptr)) {
         ple_disk_prefill_disarm(eng);
         return false;
     }
@@ -14342,6 +15257,7 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
         const size_t row_bytes = (size_t)hc_dim * sizeof(float);
         std::vector<MtpPrefillSlice> mtp_slices;
         mtp_slices.reserve(n_items);
+        uint32_t mtp_bk_cnt = 0u;
         for (uint32_t i = 0u; i < n_items; ++i) {
             if (!use_mtp_item[i]) continue;
             const RaggedPrefillSeq& sq = plan.seqs[i];
@@ -14361,16 +15277,79 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
                     row_bytes, cudaMemcpyDeviceToDevice, eng->stream));
             }
             if (sq.tok_len > 1u) {
+                const uint32_t mtp_len = sq.tok_len - 1u;
+                const int32_t* mtp_bk_pos3d = nullptr;
+                if (seq_has_mm[i]) {
+                    const uint32_t mb0 = sq.pos0 / ratio;
+                    const uint32_t mb1 = (sq.pos0 + mtp_len) / ratio;
+                    const uint32_t n_mblks = (mb1 > mb0) ? (mb1 - mb0) : 0u;
+                    const int32_t* seq_h_pos3d = eng->h_pos3d_pinned + 3u * sq.tok_offset;
+                    for (uint32_t bi = 0u; bi < n_mblks; ++bi) {
+                        const uint32_t tok_b = (mb0 + bi) * ratio;
+                        const uint32_t dst_b = mtp_bk_cnt + bi;
+                        if (tok_b < sq.pos0) {
+                            if (eng->session_mtp_has_pending_ik_pos3d[s]) {
+                                eng->h_mtp_bk_pos3d_pinned[3u * dst_b + 0u] = eng->session_mtp_pending_ik_pos3d[s][0];
+                                eng->h_mtp_bk_pos3d_pinned[3u * dst_b + 1u] = eng->session_mtp_pending_ik_pos3d[s][1];
+                                eng->h_mtp_bk_pos3d_pinned[3u * dst_b + 2u] = eng->session_mtp_pending_ik_pos3d[s][2];
+                            } else {
+                                const int32_t c = (int32_t)tok_b + eng->session_mrope_delta[s];
+                                eng->h_mtp_bk_pos3d_pinned[3u * dst_b + 0u] = c;
+                                eng->h_mtp_bk_pos3d_pinned[3u * dst_b + 1u] = c;
+                                eng->h_mtp_bk_pos3d_pinned[3u * dst_b + 2u] = c;
+                            }
+                        } else {
+                            const uint32_t t_loc = tok_b - sq.pos0;
+                            eng->h_mtp_bk_pos3d_pinned[3u * dst_b + 0u] = seq_h_pos3d[3u * t_loc + 0u];
+                            eng->h_mtp_bk_pos3d_pinned[3u * dst_b + 1u] = seq_h_pos3d[3u * t_loc + 1u];
+                            eng->h_mtp_bk_pos3d_pinned[3u * dst_b + 2u] = seq_h_pos3d[3u * t_loc + 2u];
+                        }
+                    }
+                    if (n_mblks > 0u) {
+                        mtp_bk_pos3d = eng->d_mtp_bk_pos3d + 3u * mtp_bk_cnt;
+                        mtp_bk_cnt += n_mblks;
+                    }
+                    const uint32_t mend = sq.pos0 + mtp_len;
+                    const uint32_t mrem = mend % ratio;
+                    if (mrem == 0u) {
+                        eng->session_mtp_has_pending_ik_pos3d[s] = 0u;
+                    } else {
+                        const uint32_t first_tok = mend - mrem;
+                        if (first_tok >= sq.pos0) {
+                            const uint32_t t_loc = first_tok - sq.pos0;
+                            eng->session_mtp_pending_ik_pos3d[s] = {
+                                seq_h_pos3d[3u * t_loc + 0u],
+                                seq_h_pos3d[3u * t_loc + 1u],
+                                seq_h_pos3d[3u * t_loc + 2u]
+                            };
+                            eng->session_mtp_has_pending_ik_pos3d[s] = 1u;
+                        }
+                    }
+                }
                 const void* r_ptr = r_is_bf16
                     ? (const void*)(eng->d_R_bf16 + (uint64_t)sq.tok_offset * hc_dim)
                     : (const void*)(eng->d_R + (uint64_t)sq.tok_offset * hc_dim);
                 mtp_slices.push_back(MtpPrefillSlice{
-                    s, sq.pos0, sq.tok_len - 1u, r_ptr, r_is_bf16,
-                    eng->d_tokens + sq.tok_offset + 1u
+                    s, sq.pos0, mtp_len, r_ptr, r_is_bf16,
+                    eng->d_tokens + sq.tok_offset + 1u,
+                    (packed_vis_rows > 0u) ? eng->d_vis_packed_emb : nullptr,
+                    (packed_vis_rows > 0u) ? (eng->d_mtp_vis_map + sq.tok_offset + 1u) : nullptr,
+                    seq_has_mm[i] ? seq_d_pos3d[i] : nullptr,
+                    mtp_bk_pos3d
                 });
+            }
+            if (seq_has_mm[i]) {
+                const int32_t* last_p = eng->h_pos3d_pinned + 3u * (sq.tok_offset + sq.tok_len - 1u);
+                eng->session_mtp_tail_pos3d[s] = {last_p[0], last_p[1], last_p[2]};
+                eng->session_mtp_has_tail_pos3d[s] = 1u;
             }
             eng->mtp_session_pos[s] = sq.pos0 + sq.tok_len - 1u;
             if (s == 0u) eng->mtp_pos = eng->mtp_session_pos[0];
+        }
+        if (mtp_bk_cnt > 0u) {
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_bk_pos3d, eng->h_mtp_bk_pos3d_pinned,
+                                       (size_t)mtp_bk_cnt * 3u * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, eng->stream));
         }
         if (!mtp_slices.empty()) {
             if (!run_mtp_prefill_packed(eng, mtp_slices.data(), (uint32_t)mtp_slices.size())) {
@@ -14384,6 +15363,9 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
 
     for (uint32_t i = 0u; i < n_items; ++i) {
         const RaggedPrefillSeq& sq = plan.seqs[i];
+        if (seq_has_new_delta[i]) {
+            eng->session_mrope_delta[sq.sess] = seq_new_delta[i];
+        }
         eng->session_pos[sq.sess] += sq.tok_len;
     }
     eng->pos = eng->session_pos[0];
@@ -14457,6 +15439,7 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
         eng->h_batch_ctrl_pinned->pos[i] = (p0 < eng->opts.max_ctx)
                                            ? p0 : (eng->opts.max_ctx - 1u);
         eng->h_batch_ctrl_pinned->slot_ids[i] = s;
+        eng->h_batch_ctrl_pinned->rope_delta[i] = eng->session_mrope_delta[s];
         if (sampling_params && !sampling_is_greedy(sampling_params[i])) {
             all_greedy = false;
         }
@@ -14618,9 +15601,10 @@ static __global__ void serving_batch_mtp_init_cycle_kernel(
     }
     st->pos0[s]  = p0;
     st->n_acc[s] = 0u;
-    bctrl_draft0->token_ids[s] = tok;
-    bctrl_draft0->pos[s]       = (p0 > 0u) ? (p0 - 1u) : 0u;
-    bctrl_draft0->slot_ids[s]  = slot;
+    bctrl_draft0->token_ids[s]  = tok;
+    bctrl_draft0->pos[s]        = (p0 > 0u) ? (p0 - 1u) : 0u;
+    bctrl_draft0->slot_ids[s]   = slot;
+    bctrl_draft0->rope_delta[s] = in->rope_delta[s];
 }
 
 static __global__ void serving_batch_mtp_prep_draft_ctrl_kernel(
@@ -14633,9 +15617,10 @@ static __global__ void serving_batch_mtp_prep_draft_ctrl_kernel(
     if (s >= B) return;
     const uint32_t p0   = st->pos0[s];
     const uint32_t slot = in->slot_ids[s];
-    bctrl_d->token_ids[s] = st->vtoks[step_d * B + s];
-    bctrl_d->pos[s]       = ((p0 > 0u) ? (p0 - 1u) : 0u) + step_d;
-    bctrl_d->slot_ids[s]  = slot;
+    bctrl_d->token_ids[s]  = st->vtoks[step_d * B + s];
+    bctrl_d->pos[s]        = ((p0 > 0u) ? (p0 - 1u) : 0u) + step_d;
+    bctrl_d->slot_ids[s]   = slot;
+    bctrl_d->rope_delta[s] = in->rope_delta[s];
 }
 
 static __global__ void __launch_bounds__(256) serving_batch_mtp_gather_tail_R_kernel(
@@ -14664,23 +15649,28 @@ static __global__ void serving_batch_mtp_prep_verify_ctrl_kernel(
     if (s >= B) return;
     const uint32_t p0   = st->pos0[s];
     const uint32_t slot = in->slot_ids[s];
-    bctrl0->token_ids[s] = st->vtoks[s];
-    bctrl0->pos[s]       = p0;
-    bctrl0->slot_ids[s]  = slot;
+    const int32_t  rd   = in->rope_delta[s];
+    bctrl0->token_ids[s]  = st->vtoks[s];
+    bctrl0->pos[s]        = p0;
+    bctrl0->slot_ids[s]   = slot;
+    bctrl0->rope_delta[s] = rd;
     if (kd >= 1u) {
-        bctrl1->token_ids[s] = st->vtoks[B + s];
-        bctrl1->pos[s]       = p0 + 1u;
-        bctrl1->slot_ids[s]  = slot;
+        bctrl1->token_ids[s]  = st->vtoks[B + s];
+        bctrl1->pos[s]        = p0 + 1u;
+        bctrl1->slot_ids[s]   = slot;
+        bctrl1->rope_delta[s] = rd;
     }
     if (kd >= 2u) {
-        bctrl2->token_ids[s] = st->vtoks[2u * B + s];
-        bctrl2->pos[s]       = p0 + 2u;
-        bctrl2->slot_ids[s]  = slot;
+        bctrl2->token_ids[s]  = st->vtoks[2u * B + s];
+        bctrl2->pos[s]        = p0 + 2u;
+        bctrl2->slot_ids[s]   = slot;
+        bctrl2->rope_delta[s] = rd;
     }
     if (kd >= 3u) {
-        bctrl3->token_ids[s] = st->vtoks[3u * B + s];
-        bctrl3->pos[s]       = p0 + 3u;
-        bctrl3->slot_ids[s]  = slot;
+        bctrl3->token_ids[s]  = st->vtoks[3u * B + s];
+        bctrl3->pos[s]        = p0 + 3u;
+        bctrl3->slot_ids[s]   = slot;
+        bctrl3->rope_delta[s] = rd;
     }
 }
 
@@ -15626,9 +16616,10 @@ bool qwen4_engine_decode_slots_mtp(Qwen4Engine* eng,
     if (!flush_mtp_pending_slots(eng, slot_ids, B)) return false;
     for (uint32_t i = 0u; i < B; ++i) {
         const uint32_t s = slot_ids[i];
-        eng->h_serving_batch_mtp_in_pinned->cur_tok[i]  = input_tokens[i];
-        eng->h_serving_batch_mtp_in_pinned->pos0[i]     = eng->session_pos[s];
-        eng->h_serving_batch_mtp_in_pinned->slot_ids[i] = s;
+        eng->h_serving_batch_mtp_in_pinned->cur_tok[i]    = input_tokens[i];
+        eng->h_serving_batch_mtp_in_pinned->pos0[i]       = eng->session_pos[s];
+        eng->h_serving_batch_mtp_in_pinned->slot_ids[i]   = s;
+        eng->h_serving_batch_mtp_in_pinned->rope_delta[i] = eng->session_mrope_delta[s];
         if (sampling_params && !sampling_is_greedy(sampling_params[i])) {
             all_greedy = false;
         }
@@ -15788,9 +16779,10 @@ static __global__ void serving_batch_df_prep_verify_ctrls_kernel(
     const uint32_t d = tid / B;
     const uint32_t s = tid % B;
     const uint32_t slot = in->slot_ids[s];
-    d_bctrls[d].token_ids[s] = d_bvst->vtoks[d * B + s];
-    d_bctrls[d].pos[s]       = d_bvst->pos0[s] + d;
-    d_bctrls[d].slot_ids[s]  = slot;
+    d_bctrls[d].token_ids[s]  = d_bvst->vtoks[d * B + s];
+    d_bctrls[d].pos[s]        = d_bvst->pos0[s] + d;
+    d_bctrls[d].slot_ids[s]   = slot;
+    d_bctrls[d].rope_delta[s] = d_bvst->rope_delta[s];
 }
 
 template <bool IS_FP8>
@@ -17191,8 +18183,9 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
                 eng->mtp_pending_toks[s].clear();
             }
         }
-        eng->h_batch_df_vst_pinned->pos0[i]  = std::min(p0, pos_lim);
-        eng->h_batch_df_vst_pinned->n_acc[i] = 0u;
+        eng->h_batch_df_vst_pinned->pos0[i]       = std::min(p0, pos_lim);
+        eng->h_batch_df_vst_pinned->rope_delta[i] = eng->session_mrope_delta[s];
+        eng->h_batch_df_vst_pinned->n_acc[i]      = 0u;
         eng->h_batch_df_vst_pinned->vtoks[i] = input_tokens[i];
         for (uint32_t d = 0u; d < kd; ++d) {
             int32_t dt = input_tokens[i];
@@ -17491,6 +18484,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                     eng->h_df_tree_sw_in_pinned->suffix_kd      = suf_kd;
                     eng->h_df_tree_sw_in_pinned->gdn_state_bf16 = eng->opts.gdn_state_bf16 ? 1u : 0u;
                     eng->h_df_tree_sw_in_pinned->prob_cal       = eng->slot0_tree_prob_cal;
+                    eng->h_df_tree_sw_in_pinned->rope_delta     = eng->session_mrope_delta[0];
                     for (uint32_t si = 0u; si < suf_kd; ++si) {
                         eng->h_df_tree_sw_in_pinned->suffix_toks[si] = sm.tokens[si];
                     }
@@ -17649,6 +18643,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                     eng->h_df_sw_in_pinned->pos0         = pos0;
                     eng->h_df_sw_in_pinned->kd_min       = eng->opts.dflash2_adaptive ? 0u : kd_max;
                     eng->h_df_sw_in_pinned->kd_max       = kd_max;
+                    eng->h_df_sw_in_pinned->rope_delta   = eng->session_mrope_delta[0];
                     CUDA_CHECK(cudaMemcpyAsync(eng->d_df_sw_in, eng->h_df_sw_in_pinned,
                                                sizeof(DFlash2SwitchInput), cudaMemcpyHostToDevice, eng->stream));
                     CUDA_CHECK(cudaGraphLaunch(eng->df_switch_graph_exec, eng->stream));
@@ -17746,7 +18741,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                 if (!stage_spec_sampling_params(eng, 1u, kd, sampling)) return false;
                 launch_dflash2_prep_verify_from_draft(
                     eng->d_df_vst, dflash2_draft_tokens_dev(eng->dflash2),
-                    cur_tok, pos0, kd, eng->stream);
+                    cur_tok, pos0, kd, eng->stream, eng->session_mrope_delta[0]);
                 CUDA_CHECK(cudaGetLastError());
                 CUDA_CHECK(cudaGraphLaunch(
                     use_df_lsw ? eng->df_logits_switch_graph_exec[1u]
@@ -17830,9 +18825,10 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
             if (suffix_hit) {
                 eng->h_df_vst_pinned->vtoks[0] = cur_tok;
                 for (uint32_t i = 0; i < kd; ++i) eng->h_df_vst_pinned->vtoks[i + 1u] = sm.tokens[i];
-                eng->h_df_vst_pinned->pos0  = pos0;
-                eng->h_df_vst_pinned->kd    = kd;
-                eng->h_df_vst_pinned->n_acc = 0u;
+                eng->h_df_vst_pinned->pos0       = pos0;
+                eng->h_df_vst_pinned->kd         = kd;
+                eng->h_df_vst_pinned->n_acc      = 0u;
+                eng->h_df_vst_pinned->rope_delta = eng->session_mrope_delta[0];
                 CUDA_CHECK(cudaMemcpyAsync(eng->d_df_vst, eng->h_df_vst_pinned,
                                            sizeof(DFlash2VerifyState), cudaMemcpyHostToDevice, eng->stream));
             } else {
@@ -17843,7 +18839,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                 }
                 launch_dflash2_prep_verify_from_draft(
                     eng->d_df_vst, dflash2_draft_tokens_dev(eng->dflash2),
-                    cur_tok, pos0, kd, eng->stream);
+                    cur_tok, pos0, kd, eng->stream, eng->session_mrope_delta[0]);
                 CUDA_CHECK(cudaGetLastError());
             }
             const uint32_t df_mode = use_df ? 1u : 0u;
@@ -17990,8 +18986,9 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                 if (!eng->mtp_graph_captured[K - 1u]) {
                     if (!ensure_mtp_graph_captured(eng, K, nullptr)) return false;
                 }
-                eng->h_mtp_in_pinned->cur_tok = cur_tok;
-                eng->h_mtp_in_pinned->pos0    = pos0;
+                eng->h_mtp_in_pinned->cur_tok    = cur_tok;
+                eng->h_mtp_in_pinned->pos0       = pos0;
+                eng->h_mtp_in_pinned->rope_delta = eng->session_mrope_delta[0];
                 CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_in, eng->h_mtp_in_pinned,
                                            sizeof(MtpCycleInput), cudaMemcpyHostToDevice, eng->stream));
                 CUDA_CHECK(cudaGraphLaunch(eng->mtp_graph_exec[K - 1u], eng->stream));
@@ -18015,8 +19012,9 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                 if (eng->opts.use_cuda_graph && !eng->mtp_logits_graph_captured[K - 1u]) {
                     if (!ensure_mtp_logits_graph_captured(eng, K)) return false;
                 }
-                eng->h_mtp_in_pinned->cur_tok = cur_tok;
-                eng->h_mtp_in_pinned->pos0    = pos0;
+                eng->h_mtp_in_pinned->cur_tok    = cur_tok;
+                eng->h_mtp_in_pinned->pos0       = pos0;
+                eng->h_mtp_in_pinned->rope_delta = eng->session_mrope_delta[0];
                 CUDA_CHECK(cudaMemcpyAsync(eng->d_mtp_in, eng->h_mtp_in_pinned,
                                            sizeof(MtpCycleInput), cudaMemcpyHostToDevice, eng->stream));
                 if (eng->opts.use_cuda_graph && eng->mtp_logits_graph_captured[K - 1u]) {

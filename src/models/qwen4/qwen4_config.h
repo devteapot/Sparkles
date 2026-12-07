@@ -264,6 +264,8 @@ struct Qwen4RuntimeOptions {
     float                    steering_default_proj = 0.0f;
     float                    steering_default_add  = 0.0f;
     bool                     steering_decode_only  = true;
+    /* Multimodal Vision Encoder (Q4VIS1 sidecar; lazy-loaded only when non-empty) */
+    std::string              vision_weights_path;
 };
 
 using Qwen4SamplingParams = sparkles::SamplingParams;
@@ -564,3 +566,41 @@ void     qwen4_engine_set_slot_steering(Qwen4Engine* eng,
                                         float add_scale,
                                         bool active,
                                         bool prefill_active = false);
+
+/* Multimodal Vision Prefill & 3D Interleaved M-RoPE APIs */
+struct Qwen4VisionSpan {
+    uint32_t     tok_offset   = 0u;
+    uint32_t     tok_len      = 0u;
+    uint32_t     grid_t       = 0u;
+    uint32_t     grid_h       = 0u;
+    uint32_t     grid_w       = 0u;
+    uint64_t     content_hash = 0ull;
+    const float* patches_f32  = nullptr;
+    uint32_t     num_patches  = 0u;
+};
+
+struct Qwen4RaggedVisionSlice {
+    const Qwen4VisionSpan* images            = nullptr;
+    uint32_t               num_images        = 0u;
+    uint32_t               prompt_tok_offset = 0u;
+};
+
+bool    qwen4_engine_has_vision(const Qwen4Engine* eng);
+int32_t qwen4_engine_session_mrope_delta(const Qwen4Engine* eng, uint32_t sess);
+bool    qwen4_engine_prefill_multimodal(Qwen4Engine* eng,
+                                        uint32_t sess,
+                                        const int32_t* tokens,
+                                        uint32_t n_tokens,
+                                        const Qwen4VisionSpan* images,
+                                        uint32_t num_images,
+                                        uint32_t prompt_tok_offset,
+                                        int32_t* next_token_out,
+                                        float* logits_out,
+                                        bool compute_logits = true,
+                                        const Qwen4SamplingParams* sampling = nullptr,
+                                        bool init_spec = true);
+bool    qwen4_engine_prefill_ragged_chunks_mm(Qwen4Engine* eng,
+                                              uint32_t n_items,
+                                              const Qwen4RaggedChunkItem* items,
+                                              const Qwen4RaggedVisionSlice* vision_slices,
+                                              int32_t* next_tokens_out);

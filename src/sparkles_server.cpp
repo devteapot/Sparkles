@@ -19,6 +19,7 @@
  */
 
 #include "core/sparkles_backend.h"
+#include "core/sparkles_image.h"
 #include "core/sparkles_registry.h"
 #include "core/sparkles_tokenizer.h"
 #include "sparkles_jinja.h"
@@ -1030,20 +1031,60 @@ static HttpReadStatus read_http_request(int fd, HttpRequest& req) {
     return HttpReadStatus::OK;
 }
 
-static bool extract_message_content(const JsonValue* v, std::string& out, std::string& err) {
-    out.clear();
+static bool extract_message_content(const JsonValue* v,
+                                    const SparklesBackend* backend,
+                                    size_t& image_count,
+                                    std::string& out_text,
+                                    std::vector<ChatContentPart>& out_parts,
+                                    bool& out_has_image,
+                                    std::string& err,
+                                    bool allow_images = true) {
+    out_text.clear();
+    out_parts.clear();
+    out_has_image = false;
     if (!v || v->is_null()) return true;
-    if (v->is_string()) { out = v->sval; return true; }
+    if (v->is_string()) { out_text = v->sval; return true; }
     if (v->is_array()) {
+        std::vector<ChatContentPart> parts;
+        bool has_img = false;
+        auto push_text_part = [&](const std::string& s) {
+            out_text += s;
+            if (!parts.empty() && parts.back().kind == ChatContentPart::Kind::TEXT) {
+                parts.back().text += s;
+            } else {
+                ChatContentPart p{};
+                p.kind = ChatContentPart::Kind::TEXT;
+                p.text = s;
+                parts.push_back(std::move(p));
+            }
+        };
         for (const auto& item : v->arr) {
             if (item.is_string()) {
-                out += item.sval;
+                push_text_part(item.sval);
             } else if (item.is_object()) {
                 std::string t = item.str_or("type");
-                if (t == "text") {
+                if (t == "text" || t == "input_text") {
                     const JsonValue* tv = item.get("text");
                     if (!tv || !tv->is_string()) { err = "content part 'text' must be a string"; return false; }
-                    out += tv->sval;
+                    push_text_part(tv->sval);
+                } else if (t == "image_url" || t == "image") {
+                    if (!allow_images) {
+                        err = "Image content parts are not supported in assistant messages";
+                        return false;
+                    }
+                    std::string url;
+                    if (!proto::extract_image_url_field(item, t == "image", url, err)) {
+                        return false;
+                    }
+                    ImageSpanPayload payload{};
+                    if (!proto::prepare_image_from_data_uri(url, backend, image_count, payload, err)) {
+                        return false;
+                    }
+                    ChatContentPart p{};
+                    p.kind  = ChatContentPart::Kind::IMAGE;
+                    p.image = std::move(payload);
+                    parts.push_back(std::move(p));
+                    has_img = true;
                 } else {
                     err = "unsupported message content part type '" + t + "'";
                     return false;
@@ -1052,6 +1093,10 @@ static bool extract_message_content(const JsonValue* v, std::string& out, std::s
                 err = "invalid message content array element";
                 return false;
             }
+        }
+        if (has_img) {
+            out_parts = std::move(parts);
+            out_has_image = true;
         }
         return true;
     }
@@ -1310,6 +1355,7 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"max_batch\":" << caps.max_batch << ","
         << "\"max_ctx\":" << caps.max_ctx << ","
         << "\"paged_kv\":" << (caps.paged_kv ? "true" : "false") << ","
+        << "\"has_vision\":" << (caps.has_vision ? "true" : "false") << ","
         << "\"kv_page_tokens\":" << caps.kv_page_tokens << ","
         << "\"active_slots\":" << st.active_slots << ","
         << "\"decoding_slots\":" << st.decoding_slots << ","
@@ -1925,6 +1971,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
 
     std::vector<ChatMessage> messages;
     messages.reserve(msgs_v->arr.size());
+    size_t req_image_count = 0u;
+    bool any_image = false;
     for (const auto& mv : msgs_v->arr) {
         if (!mv.is_object()) {
             send_error(fd, 400, "Bad Request", "Each message must be an object");
@@ -1958,10 +2006,18 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         ChatMessage m;
         m.role = role;
         std::string cerr;
-        if (!extract_message_content(mv.get("content"), m.content, cerr)) {
+        bool msg_has_image = false;
+        if (!extract_message_content(mv.get("content"), ctx.backend, req_image_count,
+                                     m.content, m.parts, msg_has_image, cerr,
+                                     role != "assistant")) {
             send_error(fd, 400, "Bad Request", cerr);
             return;
         }
+        if (msg_has_image && role == "assistant") {
+            send_error(fd, 400, "Bad Request", "Image content parts are not supported in assistant messages");
+            return;
+        }
+        if (msg_has_image) any_image = true;
         if (role == "tool") {
             if (const JsonValue* cid = mv.get("tool_call_id")) {
                 if (!cid->is_null()) {
@@ -2084,9 +2140,9 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         }
     }
 
-    /* Bounded tokenization via Jinja template (when active) or native model chat encoder */
+    /* Bounded tokenization via Jinja template (when active and text-only) or native model chat encoder */
     RenderedChat rendered{};
-    if (ctx.use_jinja && ctx.jinja_tpl) {
+    if (ctx.use_jinja && ctx.jinja_tpl && !any_image) {
         std::string rerr;
         if (!render_via_jinja(ctx, *msgs_v, ptools, topts, ctk, max_ctx, rendered, rerr)) {
             send_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
@@ -2165,6 +2221,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     for (const auto& b : rendered.visible_boundaries) {
         spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
     }
+    spec.images            = std::move(rendered.images);
     spec.max_tokens        = max_tokens;
     spec.sampling          = sp;
     spec.steering          = steer_p;
@@ -2619,7 +2676,7 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
     std::string perr;
     if (!proto::parse_anthropic_messages_request(
             body, ctx.model_name, max_ctx, ctx.qwen4_card_defaults,
-            make_tool_replay_lookup(ctx.tool_cache), areq, perr)) {
+            make_tool_replay_lookup(ctx.tool_cache), areq, perr, ctx.backend)) {
         send_anthropic_error(fd, 400, "Bad Request", perr);
         return;
     }
@@ -2645,7 +2702,7 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
     ptools.parse_tool_calls = areq.parse_tool_calls;
 
     RenderedChat rendered{};
-    if (ctx.use_jinja && ctx.jinja_tpl) {
+    if (ctx.use_jinja && ctx.jinja_tpl && !areq.has_images) {
         std::string rerr;
         if (!render_via_jinja(ctx, areq.jinja_msgs, ptools, areq.topts, nullptr, max_ctx, rendered, rerr)) {
             send_anthropic_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
@@ -2682,6 +2739,7 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
     for (const auto& b : rendered.visible_boundaries) {
         spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
     }
+    spec.images            = std::move(rendered.images);
     spec.max_tokens        = areq.max_tokens;
     spec.sampling          = sp;
     spec.steering          = steer_p;
@@ -2861,7 +2919,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
     if (!proto::parse_openai_responses_request(
             body, ctx.model_name, max_ctx, ctx.qwen4_card_defaults,
             ctx.tokenizer, ctx.resp_store, make_tool_replay_lookup(ctx.tool_cache),
-            rreq, perr)) {
+            rreq, perr, ctx.backend)) {
         send_error(fd, 400, "Bad Request", perr);
         return;
     }
@@ -2887,7 +2945,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
     ptools.parse_tool_calls = rreq.parse_tool_calls;
 
     RenderedChat rendered{};
-    if (ctx.use_jinja && ctx.jinja_tpl) {
+    if (ctx.use_jinja && ctx.jinja_tpl && !rreq.has_images) {
         std::string rerr;
         if (!render_via_jinja(ctx, rreq.jinja_msgs, ptools, rreq.topts, nullptr, max_ctx, rendered, rerr)) {
             send_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
@@ -2924,6 +2982,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
     for (const auto& b : rendered.visible_boundaries) {
         spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
     }
+    spec.images            = std::move(rendered.images);
     spec.max_tokens        = rreq.max_output_tokens;
     spec.sampling          = sp;
     spec.steering          = steer_p;

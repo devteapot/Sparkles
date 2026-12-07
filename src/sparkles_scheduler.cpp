@@ -201,26 +201,156 @@ struct KvPagePool {
 };
 
 struct CheckpointEntry {
-    uint64_t              id = 0ull;
-    BackendSnapshot       snap = nullptr;
-    uint32_t              token_len = 0u;
-    std::vector<int32_t>  tokens;
-    std::vector<int32_t>  pages; /* All retained in KvPagePool */
-    std::string           rendered_bytes;
-    std::string           visible_bytes;
-    uint64_t              last_used_tick = 0ull;
-    uint64_t              hit_count      = 0ull; /* 2Q: reuse frequency (>= 1 => protected hot tier) */
-    bool                  is_periodic    = false;/* 2Q: mid-prefill periodic checkpoint (probation tier) */
+    uint64_t                   id = 0ull;
+    BackendSnapshot            snap = nullptr;
+    uint32_t                   token_len = 0u;
+    std::vector<int32_t>       tokens;
+    std::vector<int32_t>       pages; /* All retained in KvPagePool */
+    std::string                rendered_bytes;
+    std::string                visible_bytes;
+    std::vector<ImageSpanMeta> images; /* Multimodal image spans in [0..token_len) */
+    uint64_t                   last_used_tick = 0ull;
+    uint64_t                   hit_count      = 0ull; /* 2Q: reuse frequency (>= 1 => protected hot tier) */
+    bool                       is_periodic    = false;/* 2Q: mid-prefill periodic checkpoint (probation tier) */
     SteeringParams::PrefillCacheKey steer_key{}; /* Isolates steered prefill checkpoints (decode_only=false) */
 };
 
+static inline void mix_media_u64(uint64_t& h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+}
+
+static inline bool image_span_meta_equal(const ImageSpanMeta& a, const ImageSpanMeta& b) {
+    return a.tok_offset   == b.tok_offset &&
+           a.tok_len      == b.tok_len &&
+           a.grid_t       == b.grid_t &&
+           a.grid_h       == b.grid_h &&
+           a.grid_w       == b.grid_w &&
+           a.content_hash == b.content_hash;
+}
+
+static uint64_t page_media_hash(const std::vector<ImageSpanMeta>& imgs,
+                                uint32_t tok0, uint32_t page_tokens) {
+    if (imgs.empty()) return 0ull;
+    const uint32_t tok1 = tok0 + page_tokens;
+    uint64_t h = 0ull;
+    for (const auto& m : imgs) {
+        const uint32_t span_end = m.tok_offset + m.tok_len;
+        if (m.tok_offset < tok1 && span_end > tok0) {
+            if (h == 0ull) h = 14695981039346656037ULL;
+            mix_media_u64(h, m.content_hash);
+            mix_media_u64(h, ((uint64_t)m.tok_offset << 32u) | (uint64_t)m.tok_len);
+            mix_media_u64(h, ((uint64_t)m.grid_t << 32u) | (uint64_t)m.grid_h);
+            mix_media_u64(h, (uint64_t)m.grid_w);
+        }
+    }
+    if (h == 0ull) return 0ull;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (h == 0ull) ? 1ull : h;
+}
+
+static uint64_t page_media_hash(const std::vector<ImageSpanPayload>& imgs,
+                                uint32_t tok0, uint32_t page_tokens) {
+    if (imgs.empty()) return 0ull;
+    const uint32_t tok1 = tok0 + page_tokens;
+    uint64_t h = 0ull;
+    for (const auto& p : imgs) {
+        const ImageSpanMeta& m = p.meta;
+        const uint32_t span_end = m.tok_offset + m.tok_len;
+        if (m.tok_offset < tok1 && span_end > tok0) {
+            if (h == 0ull) h = 14695981039346656037ULL;
+            mix_media_u64(h, m.content_hash);
+            mix_media_u64(h, ((uint64_t)m.tok_offset << 32u) | (uint64_t)m.tok_len);
+            mix_media_u64(h, ((uint64_t)m.grid_t << 32u) | (uint64_t)m.grid_h);
+            mix_media_u64(h, (uint64_t)m.grid_w);
+        }
+    }
+    if (h == 0ull) return 0ull;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (h == 0ull) ? 1ull : h;
+}
+
+static bool media_prefix_equal(const std::vector<ImageSpanMeta>& a,
+                               const std::vector<ImageSpanMeta>& b,
+                               uint32_t prefix_len) {
+    size_t ia = 0u, ib = 0u;
+    while (true) {
+        while (ia < a.size() && a[ia].tok_offset >= prefix_len) ++ia;
+        while (ib < b.size() && b[ib].tok_offset >= prefix_len) ++ib;
+        if (ia >= a.size() && ib >= b.size()) return true;
+        if (ia >= a.size() || ib >= b.size()) return false;
+        if (a[ia].tok_offset + a[ia].tok_len > prefix_len) return false;
+        if (b[ib].tok_offset + b[ib].tok_len > prefix_len) return false;
+        if (!image_span_meta_equal(a[ia], b[ib])) return false;
+        ++ia;
+        ++ib;
+    }
+}
+
+static bool media_prefix_equal(const std::vector<ImageSpanPayload>& a,
+                               const std::vector<ImageSpanMeta>& b,
+                               uint32_t prefix_len) {
+    size_t ia = 0u, ib = 0u;
+    while (true) {
+        while (ia < a.size() && a[ia].meta.tok_offset >= prefix_len) ++ia;
+        while (ib < b.size() && b[ib].tok_offset >= prefix_len) ++ib;
+        if (ia >= a.size() && ib >= b.size()) return true;
+        if (ia >= a.size() || ib >= b.size()) return false;
+        if (a[ia].meta.tok_offset + a[ia].meta.tok_len > prefix_len) return false;
+        if (b[ib].tok_offset + b[ib].tok_len > prefix_len) return false;
+        if (!image_span_meta_equal(a[ia].meta, b[ib])) return false;
+        ++ia;
+        ++ib;
+    }
+}
+
+static uint32_t snap_prefix_before_image(const std::vector<ImageSpanPayload>& imgs, uint32_t pos) {
+    for (const auto& img : imgs) {
+        const uint32_t s = img.meta.tok_offset;
+        const uint32_t e = s + img.meta.tok_len;
+        if (pos > s && pos < e) {
+            return s;
+        }
+    }
+    return pos;
+}
+
+static bool cuts_inside_image(const std::vector<ImageSpanMeta>& imgs, uint32_t pos) {
+    for (const auto& m : imgs) {
+        if (pos > m.tok_offset && pos < m.tok_offset + m.tok_len) return true;
+    }
+    return false;
+}
+
+static uint32_t snap_pos_past_image(const std::vector<ImageSpanPayload>& imgs, uint32_t pos) {
+    bool moved = true;
+    while (moved) {
+        moved = false;
+        for (const auto& img : imgs) {
+            const uint32_t s = img.meta.tok_offset;
+            const uint32_t e = s + img.meta.tok_len;
+            if (pos > s && pos < e) {
+                pos = e;
+                moved = true;
+            }
+        }
+    }
+    return pos;
+}
+
 struct PageKey {
-    uint32_t len = 0u;
+    uint32_t len        = 0u;
+    uint64_t media_hash = 0ull;
     std::array<int32_t, MAX_RADIX_PAGE_TOKENS> tok{};
 
-    static PageKey from_slice(const int32_t* ptr, uint32_t n) {
+    static PageKey from_slice(const int32_t* ptr, uint32_t n, uint64_t mhash = 0ull) {
         PageKey k{};
-        k.len = std::min(n, MAX_RADIX_PAGE_TOKENS);
+        k.len        = std::min(n, MAX_RADIX_PAGE_TOKENS);
+        k.media_hash = mhash;
         if (k.len > 0u) {
             memcpy(k.tok.data(), ptr, (size_t)k.len * sizeof(int32_t));
         }
@@ -229,6 +359,7 @@ struct PageKey {
 
     bool operator==(const PageKey& o) const {
         return len == o.len &&
+               media_hash == o.media_hash &&
                (len == 0u || memcmp(tok.data(), o.tok.data(), (size_t)len * sizeof(int32_t)) == 0);
     }
 };
@@ -236,6 +367,10 @@ struct PageKey {
 struct PageKeyHash {
     size_t operator()(const PageKey& k) const noexcept {
         uint64_t h = 14695981039346656037ULL ^ (uint64_t)k.len;
+        if (k.media_hash != 0ull) {
+            h ^= k.media_hash;
+            h *= 1099511628211ULL;
+        }
         for (uint32_t i = 0u; i < k.len; ++i) {
             h ^= (uint64_t)(uint32_t)k.tok[i];
             h *= 1099511628211ULL;
@@ -273,6 +408,7 @@ struct RadixNode {
 
 struct ReuseProbeResult {
     uint32_t             cached_tokens  = 0u;
+    uint32_t             suffix_tok_off = 0u; /* Token offset in req.prompt_tokens where suffix starts */
     bool                 is_visible_hit = false;
     bool                 is_byte_hit    = false;
     std::vector<int32_t> suffix_tokens; /* Only populated if is_byte_hit || is_visible_hit */
@@ -291,22 +427,29 @@ static bool find_boundary_token_offset(
 }
 
 /* Unified reuse probe used identically for BOTH slot affinity routing AND cache lookup!
- * Preserves exact prompt semantics & per-segment allow_special anti-injection rules. */
+ * Preserves exact prompt semantics, multimodal image span collision freedom, and
+ * per-segment allow_special anti-injection rules. */
 static ReuseProbeResult probe_reuse_candidate(
     const RequestSpec& req,
     const std::vector<int32_t>& cand_tokens,
     const std::string& cand_rendered,
     const std::string& cand_visible,
+    const std::vector<ImageSpanMeta>& cand_images,
     bool compute_suffix_tokens)
 {
     ReuseProbeResult best{};
     const uint32_t L = (uint32_t)cand_tokens.size();
     if (L == 0u) return best;
 
-    /* 1. Exact token-ID prefix match (requires L < prompt_tokens.size() so >= 1 token runs) */
-    if (L < req.prompt_tokens.size() &&
-        memcmp(cand_tokens.data(), req.prompt_tokens.data(), (size_t)L * sizeof(int32_t)) == 0) {
+    /* 1. Exact token-ID prefix match (requires L < prompt_tokens.size() so >= 1 token runs,
+     *    never cuts mid-image, and requires identical multimodal image spans in [0..L)). */
+    const uint32_t snapped_L = req.images.empty() ? L : snap_prefix_before_image(req.images, L);
+    if (snapped_L == L &&
+        L < req.prompt_tokens.size() &&
+        memcmp(cand_tokens.data(), req.prompt_tokens.data(), (size_t)L * sizeof(int32_t)) == 0 &&
+        media_prefix_equal(req.images, cand_images, L)) {
         best.cached_tokens  = L;
+        best.suffix_tok_off = L;
         best.is_visible_hit = false;
         best.is_byte_hit    = false;
         return best;
@@ -322,8 +465,10 @@ static ReuseProbeResult probe_reuse_candidate(
         req.rendered_bytes.compare(0, cand_rendered.size(), cand_rendered) == 0) {
         uint32_t tok_off = 0u;
         if (find_boundary_token_offset(req.rendered_boundaries, cand_rendered.size(), tok_off) &&
-            tok_off < req.prompt_tokens.size()) {
+            tok_off < req.prompt_tokens.size() &&
+            snap_prefix_before_image(req.images, tok_off) == tok_off) {
             best.cached_tokens  = L;
+            best.suffix_tok_off = tok_off;
             best.is_byte_hit    = true;
             best.is_visible_hit = false;
             if (compute_suffix_tokens) {
@@ -344,8 +489,10 @@ static ReuseProbeResult probe_reuse_candidate(
         req.visible_bytes.compare(0, cand_visible.size(), cand_visible) == 0) {
         uint32_t tok_off = 0u;
         if (find_boundary_token_offset(req.visible_boundaries, cand_visible.size(), tok_off) &&
-            tok_off < req.prompt_tokens.size()) {
+            tok_off < req.prompt_tokens.size() &&
+            snap_prefix_before_image(req.images, tok_off) == tok_off) {
             best.cached_tokens  = L;
+            best.suffix_tok_off = tok_off;
             best.is_byte_hit    = true;
             best.is_visible_hit = true;
             if (compute_suffix_tokens) {
@@ -383,6 +530,8 @@ struct ActiveRequest {
 
     /* Resolved effective token sequence (may differ from spec.prompt_tokens on byte/visible suffix hit) */
     std::vector<int32_t>           effective_tokens;
+    std::vector<ImageSpanPayload>  images;                /* Full effective_tokens coordinates [0..effective_tokens.size()) */
+    std::vector<ImageSpanPayload>  suffix_prefill_images; /* Uncached suffix spans shifted by -cached_tokens for backend M-RoPE */
     uint32_t                       prefill_offset    = 0u;
     uint32_t                       cached_tokens     = 0u;
     bool                           visible_hit       = false;
@@ -406,9 +555,10 @@ struct Slot {
     /* Live resident state in this physical slot (valid in PREFILLING, DECODING, and warm IDLE!) */
     uint32_t              pos = 0u;
     std::vector<int32_t>  pages;          /* Physical KV pages currently mapped to this slot */
-    std::vector<int32_t>  live_tokens;    /* Exact tokens evaluated into this slot [0..pos-1] */
-    std::string           live_rendered;  /* Exact rendered UTF-8 bytes up to pos (if available) */
-    std::string           live_visible;   /* Visible transcript UTF-8 bytes up to pos (if available) */
+    std::vector<int32_t>       live_tokens;    /* Exact tokens evaluated into this slot [0..pos-1] */
+    std::string                live_rendered;  /* Exact rendered UTF-8 bytes up to pos (if available) */
+    std::string                live_visible;   /* Visible transcript UTF-8 bytes up to pos (if available) */
+    std::vector<ImageSpanMeta> live_images;    /* Multimodal image spans evaluated into this slot */
     double                last_active_ts = 0.0;
     uint64_t              prefix_hash    = 0ull;
     uint64_t              domain_hash    = 0ull;
@@ -699,6 +849,7 @@ struct SparklesScheduler::Impl {
         sl.live_tokens.clear();
         sl.live_rendered.clear();
         sl.live_visible.clear();
+        sl.live_images.clear();
         sl.pos              = 0u;
         sl.prefix_hash      = 0ull;
         sl.domain_hash      = 0ull;
@@ -716,13 +867,15 @@ struct SparklesScheduler::Impl {
     /* Prune evicted checkpoint from the Radix Tree iteratively in O(depth) time and O(1) call-stack space,
      * deleting all empty dead branches cleanly even for 1M+ token contexts (~65,536 pages). */
     void prune_radix_path(RadixNode* root, const std::vector<int32_t>& toks,
+                          const std::vector<ImageSpanMeta>& imgs,
                           uint32_t full_pages, uint64_t ckpt_id) {
         if (!root) return;
         std::vector<std::pair<RadixNode*, PageKey>> trail;
         trail.reserve(full_pages);
         RadixNode* cur = root;
         for (uint32_t pg = 0u; pg < full_pages; ++pg) {
-            PageKey key = PageKey::from_slice(toks.data() + (size_t)pg * page_tokens, page_tokens);
+            const uint64_t mhash = page_media_hash(imgs, pg * page_tokens, page_tokens);
+            PageKey key = PageKey::from_slice(toks.data() + (size_t)pg * page_tokens, page_tokens, mhash);
             auto it = cur->children.find(key);
             if (it == cur->children.end()) {
                 return;
@@ -765,8 +918,9 @@ struct SparklesScheduler::Impl {
         const uint64_t ph = skv_hash_tokens(cp.tokens);
         const uint64_t rh = skv_hash_bytes(cp.rendered_bytes.data(), cp.rendered_bytes.size());
         const uint64_t vh = skv_hash_bytes(cp.visible_bytes.data(), cp.visible_bytes.size());
+        const uint64_t mh = skv_hash_images(cp.images);
         const std::string hex_key = skv_make_hex_key(
-            disk_store.model_fingerprint(), cp.steer_key, cp.token_len, ph, rh, vh);
+            disk_store.model_fingerprint(), cp.steer_key, cp.token_len, ph, rh, vh, mh);
         if (disk_store.has_entry_or_pending(hex_key)) return true;
         if (!blocking && !disk_store.can_accept_spill()) return false;
 
@@ -783,10 +937,12 @@ struct SparklesScheduler::Impl {
         job.tokens         = cp.tokens;
         job.rendered_bytes = cp.rendered_bytes;
         job.visible_bytes  = cp.visible_bytes;
+        job.images         = cp.images;
         job.steer_key      = cp.steer_key;
         job.flags          = (backend->snapshot_has_mtp(cp.snap) ? SKV_FLAG_HAS_MTP : 0u) |
                              (backend->snapshot_has_block_spec(cp.snap) ? SKV_FLAG_HAS_BLOCK : 0u) |
-                             (cp.is_periodic ? SKV_FLAG_IS_PERIODIC : 0u);
+                             (cp.is_periodic ? SKV_FLAG_IS_PERIODIC : 0u) |
+                             (!cp.images.empty() ? SKV_FLAG_HAS_MEDIA : 0u);
         job.hit_count      = (uint32_t)std::min<uint64_t>(cp.hit_count, UINT32_MAX);
         job.payload        = std::move(payload);
         return disk_store.enqueue_spill(std::move(job), blocking);
@@ -832,7 +988,7 @@ struct SparklesScheduler::Impl {
         checkpoints.erase(checkpoints.begin() + (ptrdiff_t)best_i);
         if ((entry->token_len % page_tokens) == 0u && entry->token_len > 0u && page_tokens <= MAX_RADIX_PAGE_TOKENS) {
             if (RadixNode* root = radix_root_for(entry->steer_key, false)) {
-                prune_radix_path(root, entry->tokens, entry->token_len / page_tokens, entry->id);
+                prune_radix_path(root, entry->tokens, entry->images, entry->token_len / page_tokens, entry->id);
             }
         }
         if (allow_disk_spill && disk_store.enabled() &&
@@ -962,7 +1118,8 @@ struct SparklesScheduler::Impl {
         RadixNode* cur = radix_root_for(entry->steer_key, true);
         const uint32_t full_pages = entry->token_len / page_tokens;
         for (uint32_t pg = 0u; pg < full_pages && pg < entry->pages.size(); ++pg) {
-            PageKey key = PageKey::from_slice(entry->tokens.data() + (size_t)pg * page_tokens, page_tokens);
+            const uint64_t mhash = page_media_hash(entry->images, pg * page_tokens, page_tokens);
+            PageKey key = PageKey::from_slice(entry->tokens.data() + (size_t)pg * page_tokens, page_tokens, mhash);
             auto it = cur->children.find(key);
             if (it == cur->children.end()) {
                 auto node = std::make_unique<RadixNode>();
@@ -1045,6 +1202,7 @@ struct SparklesScheduler::Impl {
         entry->pages          = std::move(dst_pages);
         entry->rendered_bytes = std::move(meta.rendered_bytes);
         entry->visible_bytes  = std::move(meta.visible_bytes);
+        entry->images         = std::move(meta.images);
         entry->last_used_tick = ++lru_tick;
         entry->hit_count      = 1ull;
         entry->is_periodic    = meta.is_periodic();
@@ -1068,11 +1226,13 @@ struct SparklesScheduler::Impl {
     {
         if (!paged_kv || cfg.max_prefix_checkpoints == 0u || sl.pos == 0u) return;
         if (sl.live_tokens.size() != sl.pos) return;
+        if (cuts_inside_image(sl.live_images, sl.pos)) return;
 
-        /* Deduplicate if exact same token sequence & steering cache key is already cached */
+        /* Deduplicate if exact same token sequence, steering cache key, & media spans are already cached */
         for (auto& cp : checkpoints) {
             if (cp->steer_key == sl.live_steer_key && cp->token_len == sl.pos &&
-                memcmp(cp->tokens.data(), sl.live_tokens.data(), (size_t)sl.pos * sizeof(int32_t)) == 0) {
+                memcmp(cp->tokens.data(), sl.live_tokens.data(), (size_t)sl.pos * sizeof(int32_t)) == 0 &&
+                media_prefix_equal(cp->images, sl.live_images, sl.pos)) {
                 if (promote_on_dedup) cp->hit_count += 1ull;
                 cp->last_used_tick = ++lru_tick;
                 if (!is_periodic) cp->is_periodic = false;
@@ -1113,6 +1273,7 @@ struct SparklesScheduler::Impl {
         for (int32_t p : entry->pages) page_pool.retain(p);
         entry->rendered_bytes = rendered_bytes;
         entry->visible_bytes  = visible_bytes;
+        entry->images         = sl.live_images;
         entry->last_used_tick = ++lru_tick;
         entry->hit_count      = 0ull;
         entry->is_periodic    = is_periodic;
@@ -1142,18 +1303,26 @@ struct SparklesScheduler::Impl {
             RadixNode* cur = radix_root_for(req_sk, false);
             const uint32_t max_full = (uint32_t)((req.prompt_tokens.size() - 1u) / page_tokens);
             for (uint32_t pg = 0u; cur != nullptr && pg < max_full; ++pg) {
-                PageKey key = PageKey::from_slice(req.prompt_tokens.data() + (size_t)pg * page_tokens, page_tokens);
+                const uint64_t mhash = page_media_hash(req.images, pg * page_tokens, page_tokens);
+                PageKey key = PageKey::from_slice(req.prompt_tokens.data() + (size_t)pg * page_tokens, page_tokens, mhash);
                 auto it = cur->children.find(key);
                 if (it == cur->children.end()) break;
                 cur = it->second.get();
-                if (cur->checkpoint_id != 0ull) radix_best_id = cur->checkpoint_id;
+                const uint32_t end_tok = (pg + 1u) * page_tokens;
+                if (cur->checkpoint_id != 0ull &&
+                    (req.images.empty() || snap_prefix_before_image(req.images, end_tok) == end_tok)) {
+                    radix_best_id = cur->checkpoint_id;
+                }
             }
         }
         if (radix_best_id != 0ull) {
             for (auto& cp : checkpoints) {
-                if (cp->id == radix_best_id && cp->steer_key == req_sk && cp->token_len < req.prompt_tokens.size()) {
+                if (cp->id == radix_best_id && cp->steer_key == req_sk &&
+                    cp->token_len < req.prompt_tokens.size() &&
+                    media_prefix_equal(req.images, cp->images, cp->token_len)) {
                     best_cp = cp;
                     best_probe.cached_tokens  = cp->token_len;
+                    best_probe.suffix_tok_off = cp->token_len;
                     best_probe.is_byte_hit    = false;
                     best_probe.is_visible_hit = false;
                     break;
@@ -1168,7 +1337,8 @@ struct SparklesScheduler::Impl {
             if (cp->token_len <= best_probe.cached_tokens && !best_probe.is_visible_hit) {
                 continue;
             }
-            ReuseProbeResult r = probe_reuse_candidate(req, cp->tokens, cp->rendered_bytes, cp->visible_bytes, false);
+            ReuseProbeResult r = probe_reuse_candidate(
+                req, cp->tokens, cp->rendered_bytes, cp->visible_bytes, cp->images, false);
             if (r.cached_tokens == 0u) continue;
             const bool strictly_better =
                 (r.cached_tokens > best_probe.cached_tokens) ||
@@ -1193,7 +1363,8 @@ struct SparklesScheduler::Impl {
             disk_store.for_each_matching([&](const KvDiskEntryMeta& e) {
                 if (e.steer_key != req_sk) return;
                 if (ram_best_tokens > 0u && e.token_count < ram_best_tokens + cfg.kv_disk_min_tokens) return;
-                ReuseProbeResult r = probe_reuse_candidate(req, e.tokens, e.rendered_bytes, e.visible_bytes, false);
+                ReuseProbeResult r = probe_reuse_candidate(
+                    req, e.tokens, e.rendered_bytes, e.visible_bytes, e.images, false);
                 if (r.cached_tokens == 0u) return;
                 if (ram_best_tokens > 0u && r.cached_tokens < ram_best_tokens + cfg.kv_disk_min_tokens) return;
                 cands.push_back(DiskCand{e.hex_key, r, e.hit_count});
@@ -1225,7 +1396,8 @@ struct SparklesScheduler::Impl {
 
         /* Re-run probe with suffix extraction if it was a byte/visible hit */
         if (best_probe.is_byte_hit || best_probe.is_visible_hit) {
-            out_res = probe_reuse_candidate(req, best_cp->tokens, best_cp->rendered_bytes, best_cp->visible_bytes, true);
+            out_res = probe_reuse_candidate(
+                req, best_cp->tokens, best_cp->rendered_bytes, best_cp->visible_bytes, best_cp->images, true);
             if (out_res.cached_tokens == 0u) return nullptr;
         } else {
             out_res = best_probe;
@@ -1250,7 +1422,8 @@ struct SparklesScheduler::Impl {
             const Slot& sl = slots[s];
             if (sl.state != SlotState::IDLE || sl.pos == 0u) continue;
             if (sl.live_steer_key != req_sk) continue;
-            ReuseProbeResult r = probe_reuse_candidate(req, sl.live_tokens, sl.live_rendered, sl.live_visible, false);
+            ReuseProbeResult r = probe_reuse_candidate(
+                req, sl.live_tokens, sl.live_rendered, sl.live_visible, sl.live_images, false);
             if (r.cached_tokens == 0u) continue;
             const bool better =
                 (r.cached_tokens > best_hit.cached_tokens) ||
@@ -1263,7 +1436,8 @@ struct SparklesScheduler::Impl {
         if (best_hit_slot >= 0) {
             const Slot& sl = slots[(size_t)best_hit_slot];
             if (best_hit.is_byte_hit || best_hit.is_visible_hit) {
-                out_slot_hit = probe_reuse_candidate(req, sl.live_tokens, sl.live_rendered, sl.live_visible, true);
+                out_slot_hit = probe_reuse_candidate(
+                    req, sl.live_tokens, sl.live_rendered, sl.live_visible, sl.live_images, true);
                 if (out_slot_hit.cached_tokens > 0u) return best_hit_slot;
             } else {
                 out_slot_hit = best_hit;
@@ -1319,6 +1493,7 @@ struct SparklesScheduler::Impl {
 
     /* Fast O(depth) radix prefix page match counter for prefix-aware batch coalescing */
     uint32_t count_radix_prefix_pages(const std::vector<int32_t>& toks,
+                                      const std::vector<ImageSpanPayload>& imgs,
                                       const SteeringParams::PrefillCacheKey& sk) const {
         if (!paged_kv || toks.size() <= page_tokens || page_tokens > MAX_RADIX_PAGE_TOKENS) return 0u;
         const RadixNode* cur = radix_root_for_const(sk);
@@ -1326,7 +1501,8 @@ struct SparklesScheduler::Impl {
         const uint32_t max_full = (uint32_t)((toks.size() - 1u) / page_tokens);
         uint32_t matched = 0u;
         for (uint32_t pg = 0u; pg < max_full; ++pg) {
-            PageKey key = PageKey::from_slice(toks.data() + (size_t)pg * page_tokens, page_tokens);
+            const uint64_t mhash = page_media_hash(imgs, pg * page_tokens, page_tokens);
+            PageKey key = PageKey::from_slice(toks.data() + (size_t)pg * page_tokens, page_tokens, mhash);
             auto it = cur->children.find(key);
             if (it == cur->children.end()) break;
             cur = it->second.get();
@@ -1403,7 +1579,8 @@ struct SparklesScheduler::Impl {
                             score += 100000 + (int64_t)std::min<uint32_t>(rp.cached_tokens, 65536u);
                         } else if (paged_kv && !checkpoints.empty()) {
                             const uint32_t rpages = count_radix_prefix_pages(
-                                cand.spec.prompt_tokens, cand.spec.steering.prefill_cache_key());
+                                cand.spec.prompt_tokens, cand.spec.images,
+                                cand.spec.steering.prefill_cache_key());
                             if (rpages > 0u) {
                                 score += 50000 + (int64_t)std::min<uint32_t>(rpages * page_tokens, 32768u);
                             }
@@ -1485,6 +1662,17 @@ struct SparklesScheduler::Impl {
             (slot_hit.cached_tokens > 0u) &&
             (slot_hit.cached_tokens >= cp_hit.cached_tokens);
 
+        auto build_rebased_suffix_images = [&](const ReuseProbeResult& hit) {
+            ar->images.clear();
+            for (const auto& img : sp.images) {
+                if (img.meta.tok_offset >= hit.suffix_tok_off) {
+                    ImageSpanPayload adj = img;
+                    adj.meta.tok_offset = (img.meta.tok_offset - hit.suffix_tok_off) + hit.cached_tokens;
+                    ar->images.push_back(std::move(adj));
+                }
+            }
+        };
+
         if (use_slot_live) {
             /* Zero-copy, zero-restore in-slot live hit! */
             ar->cached_tokens = slot_hit.cached_tokens;
@@ -1493,8 +1681,10 @@ struct SparklesScheduler::Impl {
                 ar->effective_tokens = sl.live_tokens;
                 ar->effective_tokens.insert(ar->effective_tokens.end(),
                                             slot_hit.suffix_tokens.begin(), slot_hit.suffix_tokens.end());
+                build_rebased_suffix_images(slot_hit);
             } else {
                 ar->effective_tokens = sp.prompt_tokens;
+                ar->images           = sp.images;
             }
             ar->prefill_offset = slot_hit.cached_tokens;
             /* Live slot state already resides at sl.pos == cached_tokens!
@@ -1532,8 +1722,10 @@ struct SparklesScheduler::Impl {
                     ar->effective_tokens = best_cp->tokens;
                     ar->effective_tokens.insert(ar->effective_tokens.end(),
                                                 cp_hit.suffix_tokens.begin(), cp_hit.suffix_tokens.end());
+                    build_rebased_suffix_images(cp_hit);
                 } else {
                     ar->effective_tokens = sp.prompt_tokens;
+                    ar->images           = sp.images;
                 }
                 ar->prefill_offset = cp_hit.cached_tokens;
 
@@ -1542,6 +1734,7 @@ struct SparklesScheduler::Impl {
                 sl.live_tokens   = best_cp->tokens;
                 sl.live_rendered = best_cp->rendered_bytes;
                 sl.live_visible  = best_cp->visible_bytes;
+                sl.live_images   = best_cp->images;
                 sl.pos           = best_cp->token_len;
 
                 bool ok = backend->set_session_pages(sl.slot_id, sl.pages.data(), (uint32_t)sl.pages.size()) &&
@@ -1552,6 +1745,7 @@ struct SparklesScheduler::Impl {
                     clear_slot(sl);
                     backend->reset_session(sl.slot_id);
                     ar->effective_tokens = sp.prompt_tokens;
+                    ar->images           = sp.images;
                     ar->cached_tokens    = 0u;
                     ar->prefill_offset   = 0u;
                     ar->visible_hit      = false;
@@ -1575,6 +1769,7 @@ struct SparklesScheduler::Impl {
                 /* Cold prefill */
                 backend->reset_session(sl.slot_id);
                 ar->effective_tokens = sp.prompt_tokens;
+                ar->images           = sp.images;
                 ar->cached_tokens    = 0u;
                 ar->prefill_offset   = 0u;
                 ar->visible_hit      = false;
@@ -1583,6 +1778,19 @@ struct SparklesScheduler::Impl {
                 if (caps.has_suffix_spec) {
                     backend->suffix_reset_slot(sl.slot_id);
                 }
+            }
+        }
+
+        /* Build uncached suffix-relative image spans ONCE after cached_tokens is finalized.
+         * Keeps ar->images in full effective_tokens coordinates for live_images / checkpointing /
+         * snap_pos_past_image, while backend multimodal prefill receives prompt_tok_offset = 0 on
+         * the first uncached suffix chunk (anchoring M-RoPE to cur_pos + session_mrope_delta!). */
+        ar->suffix_prefill_images.clear();
+        for (const auto& img : ar->images) {
+            if (img.meta.tok_offset >= ar->cached_tokens) {
+                ImageSpanPayload rel = img;
+                rel.meta.tok_offset -= ar->cached_tokens;
+                ar->suffix_prefill_images.push_back(std::move(rel));
             }
         }
 
@@ -1742,16 +1950,24 @@ struct SparklesScheduler::Impl {
                     ckpt_idx_hit = ar.next_ckpt_idx;
                 }
             }
-            /* 2. Periodic long-prompt checkpoint */
-            if (save_ckpt_type == 0u && ar.next_periodic_pos > ar.prefill_offset &&
-                ar.next_periodic_pos < total_len && ar.next_periodic_pos <= ar.prefill_offset + chunk) {
-                chunk = ar.next_periodic_pos - ar.prefill_offset;
-                save_ckpt_type = 2u;
+            /* 2. Periodic long-prompt checkpoint (never scheduled mid-image) */
+            if (save_ckpt_type == 0u && ar.next_periodic_pos > ar.prefill_offset) {
+                const uint32_t ppos = ar.images.empty()
+                    ? ar.next_periodic_pos
+                    : snap_pos_past_image(ar.images, ar.next_periodic_pos);
+                if (ppos > ar.prefill_offset && ppos < total_len && ppos <= ar.prefill_offset + chunk) {
+                    chunk = ppos - ar.prefill_offset;
+                    save_ckpt_type = 2u;
+                }
             }
             /* 3. Pre-tail 16-aligned checkpoint ONLY for prompts without chat turn anchors
-             * (e.g., raw /v1/completions) and only when both sides stay >= 48 tokens (Tensor-Core path). */
+             * (e.g., raw /v1/completions) and only when both sides stay >= 48 tokens (Tensor-Core path),
+             * never mid-image. */
             if (save_ckpt_type == 0u && ar.spec.turn_checkpoints.empty() && total_len >= 128u) {
-                const uint32_t pre_tail = ((total_len - 48u) / page_tokens) * page_tokens;
+                uint32_t pre_tail = ((total_len - 48u) / page_tokens) * page_tokens;
+                if (!ar.images.empty()) {
+                    pre_tail = snap_pos_past_image(ar.images, pre_tail);
+                }
                 if (pre_tail >= ar.prefill_offset + 48u && pre_tail < total_len &&
                     pre_tail <= ar.prefill_offset + chunk) {
                     chunk = pre_tail - ar.prefill_offset;
@@ -1771,7 +1987,27 @@ struct SparklesScheduler::Impl {
         ActiveRequest& ar = *sl.req;
         const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
 
-        /* Advance slot tracking */
+        /* Advance slot tracking (including any multimodal image spans overlapping this chunk) */
+        if (!ar.images.empty()) {
+            const uint32_t chunk_start = ar.prefill_offset;
+            const uint32_t chunk_end   = chunk_start + chunk;
+            for (const auto& img : ar.images) {
+                const uint32_t s = img.meta.tok_offset;
+                const uint32_t e = s + img.meta.tok_len;
+                if (s < chunk_end && e > chunk_start) {
+                    bool already = false;
+                    for (const auto& ex : sl.live_images) {
+                        if (image_span_meta_equal(ex, img.meta)) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!already) {
+                        sl.live_images.push_back(img.meta);
+                    }
+                }
+            }
+        }
         sl.live_tokens.insert(sl.live_tokens.end(),
                               ar.effective_tokens.begin() + (ptrdiff_t)ar.prefill_offset,
                               ar.effective_tokens.begin() + (ptrdiff_t)(ar.prefill_offset + chunk));
@@ -1799,8 +2035,17 @@ struct SparklesScheduler::Impl {
             ar.next_ckpt_idx = ckpt_idx_hit + 1u;
         } else if (save_ckpt_type == 2u) {
             save_prefix_checkpoint(sl, "", "", 0ull, true /* is_periodic -> 2Q probation tier */);
-            if (cfg.periodic_checkpoint_stride > 0u) {
-                while (ar.next_periodic_pos <= sl.pos) ar.next_periodic_pos += cfg.periodic_checkpoint_stride;
+        }
+
+        /* Always advance next_periodic_pos past sl.pos so periodic checkpointing never stalls
+         * after a large image straddling a checkpoint stride or a turn-anchor checkpoint. */
+        if (cfg.periodic_checkpoint_stride > 0u && ar.next_periodic_pos > 0u) {
+            while (ar.next_periodic_pos <= sl.pos) {
+                if (ar.next_periodic_pos > std::numeric_limits<uint32_t>::max() - cfg.periodic_checkpoint_stride) {
+                    ar.next_periodic_pos = 0u;
+                    break;
+                }
+                ar.next_periodic_pos += cfg.periodic_checkpoint_stride;
             }
         }
 
@@ -1914,12 +2159,24 @@ struct SparklesScheduler::Impl {
         if (compute_first) ar.sampling.counter += 1ull;
         apply_slot_steering(sl);
 
-        const bool ok = backend->prefill_chunk(
-            sl.slot_id,
-            ar.effective_tokens.data() + ar.prefill_offset,
-            chunk, compute_first, &sp_step,
-            compute_first ? &first_tok : nullptr,
-            init_spec);
+        const uint32_t suffix_poff = ar.prefill_offset - ar.cached_tokens;
+        const bool ok = !ar.suffix_prefill_images.empty()
+            ? backend->prefill_chunk_multimodal(
+                  sl.slot_id,
+                  ar.effective_tokens.data() + ar.prefill_offset,
+                  chunk,
+                  ar.suffix_prefill_images.data(),
+                  (uint32_t)ar.suffix_prefill_images.size(),
+                  suffix_poff,
+                  compute_first, &sp_step,
+                  compute_first ? &first_tok : nullptr,
+                  init_spec)
+            : backend->prefill_chunk(
+                  sl.slot_id,
+                  ar.effective_tokens.data() + ar.prefill_offset,
+                  chunk, compute_first, &sp_step,
+                  compute_first ? &first_tok : nullptr,
+                  init_spec);
 
         if (!ok) {
             backend->sync_stream();
@@ -2103,6 +2360,9 @@ struct SparklesScheduler::Impl {
             items[i].compute_next_token = we.comp_tok;
             items[i].sampling           = ar.sampling;
             items[i].init_spec          = init_spec;
+            items[i].images             = ar.suffix_prefill_images.empty() ? nullptr : ar.suffix_prefill_images.data();
+            items[i].num_images         = (uint32_t)ar.suffix_prefill_images.size();
+            items[i].prompt_tok_offset  = ar.suffix_prefill_images.empty() ? 0u : (ar.prefill_offset - ar.cached_tokens);
             if (we.comp_tok) ar.sampling.counter += 1ull;
             apply_slot_steering(sl);
         }
@@ -2351,6 +2611,9 @@ struct SparklesScheduler::Impl {
             items[i].compute_next_token = we.comp_tok;
             items[i].sampling           = ar.sampling;
             items[i].init_spec          = init_spec;
+            items[i].images             = ar.suffix_prefill_images.empty() ? nullptr : ar.suffix_prefill_images.data();
+            items[i].num_images         = (uint32_t)ar.suffix_prefill_images.size();
+            items[i].prompt_tok_offset  = ar.suffix_prefill_images.empty() ? 0u : (ar.prefill_offset - ar.cached_tokens);
             if (we.comp_tok) ar.sampling.counter += 1ull;
             apply_slot_steering(sl);
         }
@@ -3261,6 +3524,18 @@ std::shared_ptr<RequestHandle> SparklesScheduler::submit(RequestSpec spec) {
         ar->id          = handle->id;
         ar->prefix_hash = hash_token_prefix(spec.prompt_tokens, impl_->page_tokens);
         ar->domain_hash = hash_token_prefix(spec.prompt_tokens, impl_->page_tokens * 4u);
+        if (!spec.images.empty()) {
+            const uint64_t pmh = page_media_hash(spec.images, 0u, impl_->page_tokens);
+            const uint64_t dmh = page_media_hash(spec.images, 0u, impl_->page_tokens * 4u);
+            if (pmh != 0ull) {
+                mix_media_u64(ar->prefix_hash, pmh);
+                if (ar->prefix_hash == 0ull) ar->prefix_hash = 1ull;
+            }
+            if (dmh != 0ull) {
+                mix_media_u64(ar->domain_hash, dmh);
+                if (ar->domain_hash == 0ull) ar->domain_hash = 1ull;
+            }
+        }
         ar->enqueue_ts  = mono_sec();
         ar->spec        = std::move(spec);
         ar->handle      = handle;

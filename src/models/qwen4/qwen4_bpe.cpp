@@ -414,10 +414,13 @@ bool Qwen4Tokenizer::load(const std::string& tokenizer_dir) {
         if (text == "<|im_end|>")    { eos_id_ = (int32_t)tid; im_end_id_ = (int32_t)tid; }
         if (text == "<|endoftext|>") { pad_id_ = (int32_t)tid; }
         if (text == "<|im_start|>")  { im_start_id_ = (int32_t)tid; }
-        if (text == "<think>")       { think_open_id_ = (int32_t)tid; }
-        if (text == "</think>")      { think_close_id_ = (int32_t)tid; }
-        if (text == "<tool_call>")   { tool_call_open_id_ = (int32_t)tid; }
-        if (text == "</tool_call>")  { tool_call_close_id_ = (int32_t)tid; }
+        if (text == "<think>")          { think_open_id_ = (int32_t)tid; }
+        if (text == "</think>")         { think_close_id_ = (int32_t)tid; }
+        if (text == "<tool_call>")      { tool_call_open_id_ = (int32_t)tid; }
+        if (text == "</tool_call>")     { tool_call_close_id_ = (int32_t)tid; }
+        if (text == "<|vision_start|>") { vision_start_id_ = (int32_t)tid; }
+        if (text == "<|vision_end|>")   { vision_end_id_ = (int32_t)tid; }
+        if (text == "<|image_pad|>")    { image_pad_id_ = (int32_t)tid; }
     }
 
     /* Sort each bucket longest-first so longest special token matches first */
@@ -797,6 +800,43 @@ RenderedChat Qwen4Tokenizer::apply_chat_template(
         }
     }
 
+    auto emit_msg_content = [&](const ChatMessage& m) -> bool {
+        if (m.parts.empty()) {
+            return emit_seg(m.content, false, true);
+        }
+        for (const auto& part : m.parts) {
+            if (part.kind == ChatContentPart::Kind::TEXT) {
+                if (!emit_seg(part.text, false, true)) return false;
+            } else if (part.kind == ChatContentPart::Kind::IMAGE) {
+                const size_t img_toks = 2u + (size_t)part.image.meta.tok_len;
+                if (max_tokens > 0u && res.token_ids.size() + img_toks > max_tokens) {
+                    res.truncated_by_limit = true;
+                    return false;
+                }
+                res.token_ids.push_back(vision_start_id_);
+                ImageSpanPayload span = part.image;
+                span.meta.tok_offset = (uint32_t)res.token_ids.size();
+                if (span.meta.tok_len > 0u) {
+                    res.token_ids.insert(res.token_ids.end(), span.meta.tok_len, image_pad_id_);
+                }
+                res.token_ids.push_back(vision_end_id_);
+                char mbuf[96];
+                const int mn = snprintf(mbuf, sizeof(mbuf), "\x01I%u:%016llx:%ux%ux%u",
+                                        span.meta.tok_len,
+                                        (unsigned long long)span.meta.content_hash,
+                                        span.meta.grid_t,
+                                        span.meta.grid_h,
+                                        span.meta.grid_w);
+                if (mn > 0) {
+                    res.rendered_bytes.append(mbuf, (size_t)mn);
+                    res.visible_bytes.append(mbuf, (size_t)mn);
+                }
+                res.images.push_back(std::move(span));
+            }
+        }
+        return true;
+    };
+
     /* 2. Render each conversation message with strict anti-injection (data uses allow_special=false).
      * Canonical P/D length framing guarantees protocol delimiters can NEVER collide with user data,
      * and explicit historical reasoning is preserved in visible_bytes so it is never silently ignored. */
@@ -805,12 +845,12 @@ RenderedChat Qwen4Tokenizer::apply_chat_template(
         std::string role = (m.role == "developer") ? "system" : m.role;
         if (role == "system" || role == "user") {
             if (!emit_seg("<|im_start|>" + role + "\n", true)) return res;
-            if (!emit_seg(m.content, false, true)) return res;
+            if (!emit_msg_content(m)) return res;
             if (!emit_seg("<|im_end|>\n", true)) return res;
             record_turn_anchor();
         } else if (role == "tool") {
             if (!emit_seg("<|im_start|>tool\n", true)) return res;
-            if (!emit_seg(m.content, false, true)) return res;
+            if (!emit_msg_content(m)) return res;
             if (!emit_seg("\n<|im_end|>\n", true)) return res;
             record_turn_anchor();
         } else if (role == "assistant") {

@@ -768,13 +768,15 @@ dflash2_switch_select_prep_kernel(
     if (kd > sw_in->kd_max) kd = sw_in->kd_max;
     if (kd >= DFLASH2_MAX_BLOCK) kd = DFLASH2_MAX_BLOCK - 1u;
     if (tid == 0u) {
-        vst->vtoks[0]  = sw_in->anchor_token;
-        vst->pos0      = sw_in->pos0;
-        vst->kd        = kd;
-        vst->n_acc     = 0u;
-        vst->bonus_tok = 0;
-        ctrl->token_id = sw_in->anchor_token;
-        ctrl->pos      = sw_in->pos0;
+        vst->vtoks[0]    = sw_in->anchor_token;
+        vst->pos0        = sw_in->pos0;
+        vst->kd          = kd;
+        vst->n_acc       = 0u;
+        vst->bonus_tok   = 0;
+        vst->rope_delta  = sw_in->rope_delta;
+        ctrl->token_id   = sw_in->anchor_token;
+        ctrl->pos        = sw_in->pos0;
+        ctrl->rope_delta = sw_in->rope_delta;
         cudaGraphSetConditional(cond_handle, kd);
     } else if (tid <= kd) {
         vst->vtoks[tid] = params->draft_tokens[tid - 1u];
@@ -873,9 +875,10 @@ dflash2_batch_switch_select_prep_kernel(
     bvst->kd           = best_k;
     bvst->pred_exp_acc = best_raw_acc;
     for (uint32_t s = 0u; s < B; ++s) {
-        bvst->pos0[s]   = sw_in->pos0[s];
-        bvst->n_acc[s]  = 0u;
-        bvst->vtoks[s]  = sw_in->anchor_toks[s];
+        bvst->pos0[s]       = sw_in->pos0[s];
+        bvst->rope_delta[s] = sw_in->rope_delta[s];
+        bvst->n_acc[s]      = 0u;
+        bvst->vtoks[s]      = sw_in->anchor_toks[s];
         for (uint32_t d = 0u; d < best_k; ++d) {
             int32_t dt = sw_in->anchor_toks[s];
             if (sw_in->has_suffix[s] && d < sw_in->suffix_cnt[s]) {
@@ -6214,8 +6217,9 @@ dflash2_gdn_conv_silu_verify_kernel(
 __global__ void __launch_bounds__(32)
 dflash2_set_verify_ctrl_kernel(DecodeControl* __restrict__ ctrl, const DFlash2VerifyState* __restrict__ vst) {
     if (threadIdx.x == 0u && blockIdx.x == 0u) {
-        ctrl->token_id = vst->vtoks[0];
-        ctrl->pos      = vst->pos0;
+        ctrl->token_id   = vst->vtoks[0];
+        ctrl->pos        = vst->pos0;
+        ctrl->rope_delta = vst->rope_delta;
     }
 }
 
@@ -6223,14 +6227,15 @@ __global__ void __launch_bounds__(32)
 dflash2_prep_verify_from_draft_kernel(
     DFlash2VerifyState* __restrict__ vst,
     const int32_t* __restrict__ draft_tokens,
-    int32_t anchor_token, uint32_t pos0, uint32_t kd)
+    int32_t anchor_token, uint32_t pos0, uint32_t kd, int32_t rope_delta)
 {
     const uint32_t tid = threadIdx.x;
     if (tid == 0u) {
-        vst->vtoks[0] = anchor_token;
-        vst->pos0     = pos0;
-        vst->kd       = kd;
-        vst->n_acc    = 0u;
+        vst->vtoks[0]   = anchor_token;
+        vst->pos0       = pos0;
+        vst->kd         = kd;
+        vst->n_acc      = 0u;
+        vst->rope_delta = rope_delta;
     } else if (tid <= kd) {
         vst->vtoks[tid] = draft_tokens[tid - 1u];
     }
@@ -6418,9 +6423,10 @@ batch_df_prep_verify_ctrls_kernel(
     for (uint32_t tid = threadIdx.x; tid < tot; tid += 32u) {
         const uint32_t d = tid / B;
         const uint32_t s = tid % B;
-        bctrls[d].token_ids[s] = bvst->vtoks[tid];
-        bctrls[d].pos[s]       = bvst->pos0[s] + d;
-        bctrls[d].slot_ids[s]  = s;
+        bctrls[d].token_ids[s]  = bvst->vtoks[tid];
+        bctrls[d].pos[s]        = bvst->pos0[s] + d;
+        bctrls[d].slot_ids[s]   = s;
+        bctrls[d].rope_delta[s] = bvst->rope_delta[s];
     }
 }
 
@@ -6912,13 +6918,16 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
         tvst->n_acc        = 0u;
         tvst->bonus_tok    = 0;
         tvst->pred_exp_acc = 0.0f;
+        tvst->rope_delta   = sw_in->rope_delta;
 
-        ctrl->token_id = sw_in->anchor_token;
-        ctrl->pos      = sw_in->pos0;
+        ctrl->token_id   = sw_in->anchor_token;
+        ctrl->pos        = sw_in->pos0;
+        ctrl->rope_delta = sw_in->rope_delta;
         for (uint32_t r = 0u; r < row; ++r) {
-            bctrl->token_ids[r] = tvst->vtoks[r];
-            bctrl->pos[r]       = sw_in->pos0 + r;
-            bctrl->slot_ids[r]  = 0u;
+            bctrl->token_ids[r]  = tvst->vtoks[r];
+            bctrl->pos[r]        = sw_in->pos0 + r;
+            bctrl->slot_ids[r]   = 0u;
+            bctrl->rope_delta[r] = sw_in->rope_delta;
         }
         return row;
     }
@@ -7048,13 +7057,16 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
     tvst->n_acc        = 0u;
     tvst->bonus_tok    = 0;
     tvst->pred_exp_acc = best_raw_sum;
+    tvst->rope_delta   = sw_in->rope_delta;
 
-    ctrl->token_id = sw_in->anchor_token;
-    ctrl->pos      = sw_in->pos0;
+    ctrl->token_id   = sw_in->anchor_token;
+    ctrl->pos        = sw_in->pos0;
+    ctrl->rope_delta = sw_in->rope_delta;
     for (uint32_t r = 0u; r < row; ++r) {
-        bctrl->token_ids[r] = tvst->vtoks[r];
-        bctrl->pos[r]       = sw_in->pos0 + (uint32_t)tvst->depth[r];
-        bctrl->slot_ids[r]  = 0u;
+        bctrl->token_ids[r]  = tvst->vtoks[r];
+        bctrl->pos[r]        = sw_in->pos0 + (uint32_t)tvst->depth[r];
+        bctrl->slot_ids[r]   = 0u;
+        bctrl->rope_delta[r] = sw_in->rope_delta;
     }
     return row;
 }
@@ -7380,7 +7392,7 @@ dflash2_tree_qsa_prep_kernel(
         row[i] = src[i] * inv * gamma[i];
     }
     __syncwarp();
-    apply_rope_warp(row, pos, rp);
+    apply_rope_warp(row, (uint32_t)((int32_t)pos + tvst->rope_delta), rp);
 
     if (isk && KV_MODE == 2) {
         const float* v_src = vp + ((uint64_t)t * Hkv + h) * D;
@@ -7469,7 +7481,7 @@ dflash2_tree_qsa_patch_boundary_scores_kernel(
         const float inv = rsqrtf(warp_sum(ss) / (float)Di + eps);
         for (uint32_t i = lane; i < Di; i += 32u) row[i] = row[i] * inv * idx_k_norm[i];
         __syncwarp();
-        apply_rope_warp(row, b * ratio, rp);
+        apply_rope_warp(row, (uint32_t)((int32_t)(b * ratio) + tvst->rope_delta), rp);
 
         float bk_sc = 1.0f;
         if constexpr (IDX_FP8) {
@@ -8043,7 +8055,7 @@ dflash2_tree_qsa_commit_bk_kernel(
     const float inv = rsqrtf(warp_sum(ss) / (float)Di + rms_norm_eps);
     for (uint32_t i = lane; i < Di; i += 32u) row[i] = row[i] * inv * gamma[i];
     __syncwarp();
-    apply_rope_warp(row, b * ratio, rope);
+    apply_rope_warp(row, (uint32_t)((int32_t)(b * ratio) + tvst->rope_delta), rope);
 
     if constexpr (IDX_FP8) {
         float mx = 0.0f;
@@ -10795,9 +10807,9 @@ void launch_dflash2_set_verify_ctrl(
 
 void launch_dflash2_prep_verify_from_draft(
     DFlash2VerifyState* d_vst, const int32_t* d_draft_tokens,
-    int32_t anchor_token, uint32_t pos0, uint32_t kd, cudaStream_t stream)
+    int32_t anchor_token, uint32_t pos0, uint32_t kd, cudaStream_t stream, int32_t rope_delta)
 {
-    dflash2_prep_verify_from_draft_kernel<<<1, 32, 0, stream>>>(d_vst, d_draft_tokens, anchor_token, pos0, kd);
+    dflash2_prep_verify_from_draft_kernel<<<1, 32, 0, stream>>>(d_vst, d_draft_tokens, anchor_token, pos0, kd, rope_delta);
 }
 
 /* ============================================================================

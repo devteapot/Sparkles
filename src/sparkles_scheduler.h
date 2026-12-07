@@ -119,8 +119,9 @@ struct RequestSpec {
     std::vector<uint32_t>    turn_checkpoints;    /* Exact token offsets of turn anchors (<|im_start|>user/asst) */
     std::vector<uint32_t>    turn_byte_offsets;   /* Matching rendered_bytes offsets for turn_checkpoints */
     std::vector<uint32_t>    turn_vis_offsets;    /* Matching visible_bytes offsets for turn_checkpoints */
-    std::vector<KeyBoundary> rendered_boundaries; /* Safe protocol boundaries in rendered_bytes (chat) */
-    std::vector<KeyBoundary> visible_boundaries;  /* Safe protocol boundaries in visible_bytes (chat) */
+    std::vector<KeyBoundary>      rendered_boundaries; /* Safe protocol boundaries in rendered_bytes (chat) */
+    std::vector<KeyBoundary>      visible_boundaries;  /* Safe protocol boundaries in visible_bytes (chat) */
+    std::vector<ImageSpanPayload> images;              /* Multimodal image spans aligned with prompt_tokens */
 
     uint32_t                 max_tokens = 256u;
     SamplingParams           sampling{};

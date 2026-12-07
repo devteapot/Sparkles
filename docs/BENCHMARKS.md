@@ -69,6 +69,42 @@ Measured on `sparkles_server --max-ctx 8192 --max-batch 32 --no-dflash2` (`128t`
 | `code_json` | `c16` | `468.4` | `462.5` | `502.0` | `505.7` | `MTP-2`: `+7.2%`; `MTP-3`: `+8.0%` (`55.1%` acc) |
 | `code_json` | `c32` | `683.9` | `674.9` | `703.5` | `699.0` | `MTP-2`: `+2.9%` (`65.7%` acc) |
 
+## Qwen4 vision and multimodal benchmarks
+
+Sparkles runs native CUDA Qwen4 vision encoding from a standalone `Q4VIS1` BF16 sidecar (`models/qwen4_vision.bin`, `851.81 MiB`, `333/333` CRC32 verified, packed from `models/Qwen4-35B-A3B` via `tools/pack_qwen4_vision.py`). Loading the sidecar adds `+0.89 GB` UMA (`47.97 GB` to `48.87 GB`). Passing `--no-vision` disables vision with `0` extra RAM and `0.0%` text-only overhead.
+
+The 27-layer CUDA ViT (`hidden=1152`, `heads=16`, `head_dim=72`, `depth=27`, `MLP=4304` `gelu_pytorch_tanh`, pre-concat `LayerNorm` plus exact erf `GELU` 2x2 spatial merger projecting to `2048` hidden) pairs SM121 BF16 Tensor Core MMA FlashAttention (`BR=64, BC=64, HD_PAD=80`, `mma_m16n8k16_bf16_f32`, software-pipelined `cp.async`, `0` spills) with `cublasLt` BF16-out fused epilogues (`BIAS`, `GELU_BIAS`, `beta=1.0` residual fusion), 1-pass `uint4` vectorized LayerNorm, packed 288-thread 2D RoPE, an 8-entry LRU shape-keyed CUDA Graph cache, and GPU LRU `VisionEmbedCache`.
+
+### GB10 (`sm_121a`) ViT encode latency (`--bench-vit`, 100% BF16 lossless)
+
+Measured with CUDA events as the median of 5 warm repetitions on `models/qwen4_vision.bin`.
+
+| Resolution | ViT patches | Output tokens | Naive CUDA baseline | SM121 optimized CUDA | Speedup |
+|---|---:|---:|---:|---:|---:|
+| `384x192` | `288` | `72` | `15.19 ms` | `6.54 ms` | `2.32x` |
+| `768x768` | `2,304` | `576` | `539.49 ms` | `40.32 ms` | `13.38x` |
+| `1024x1024` | `4,096` | `1,024` | `1,654.31 ms` | `82.59 ms` | `20.03x` |
+| `1536x1536` | `9,216` | `2,304` | `8,227.44 ms` | `278.24 ms` | `29.57x` |
+
+### HF PyTorch BF16 reference parity and 35B E2E validation
+
+Verified in `tests/test_qwen4_vision.cu` (Mode 2 and Mode 3) against HF PyTorch BF16 and full 35B multimodal generation (`--kv-nvfp4 --indexer-fp8 --gdn-state-bf16 --mtp 1`) with exact interleaved 3D M-RoPE (`mrope_section=[11, 11, 10]`, `axis = lane % 3` across `64` rotary dims) on both QSA main `Q/K` and QSA indexer `idx_q` plus group-start 4-token compressed `idx_k` (with cross-chunk `pending_ik_pos3d` tracking).
+
+| Check | Result | Notes |
+|---|---|---|
+| CPU RGB preprocessor (`smart_resize` + PIL antialiased bicubic) | `cos = 1.000000`, `max_abs = 0.000000` | Bit-exact on all 4 images (including `275x197` to `320x224`) |
+| 27-layer CUDA ViT + 2x2 merger (`small_grid`) | `cos = 0.999640`, `0` NaNs | vs HF PyTorch BF16 |
+| 27-layer CUDA ViT + 2x2 merger (`ocr_banner`) | `cos = 0.995256`, `0` NaNs | vs HF PyTorch BF16 |
+| 27-layer CUDA ViT + 2x2 merger (`non_multiple`) | `cos = 0.999597`, `0` NaNs | `275x197` resized to `320x224`, vs HF PyTorch BF16 |
+| 27-layer CUDA ViT + 2x2 merger (`chart_bars`) | `cos = 0.998741`, `0` NaNs | vs HF PyTorch BF16 |
+| 35B E2E `ocr_banner` (`--mtp 1`) | Reads `SPARKLES 2026 GB10 CODE: 48291` | Exact `mrope_delta` (`-60`, `-12`, `-70`), `10/10` MTP-1 lossless |
+| 35B E2E `chart_bars` (`--mtp 1`) | Matches HF `#1` token (`1919`) | `15/16` MTP-1 lossless |
+| 35B E2E `small_grid` (`--mtp 1`) | Identifies all 4 colored quadrants | `14/17` MTP-1 lossless |
+| Mid-image non-4-aligned chunked prefill | `cos = 1.000000` | Cross-chunk `pending_ik_pos3d` tracking |
+| Text-only regression gate | `80.91 tok/s` `c1` plain (`0.0%` regression) | `test_engine_parity` `14/14`, `test_serving_engine` `26/26`, `lazy_graph_captures = 0` |
+| Zero-dep C++17 image decoder (`src/core/sparkles_image.h`) | `max_err = 0` vs PIL/libjpeg-turbo | PNG, Baseline and Progressive JPEG, BMP, PPM; `8192x8192` progressive JPEG SOS bombs rejected in `0.011 ms` |
+| Live multimodal E2E (`tests/test_vision_server_e2e.py`) | All suites PASS | OpenAI `/v1/chat/completions`, `/v1/responses`, Anthropic `/v1/messages`, Turn-2 RAM and `--kv-disk-dir` prefix hits, same-resolution anti-collision, mixed `c4`, HTTP 400 validation, `--no-vision`, `lazy_graph_captures = 0` |
+
 ## Sprint 16 (`v1.5.0`) additions on canonical H2
 
 | Feature or kernel benchmark | Baseline (`v1.4.0` / cold) | Sparkles `v1.5.0` | Delta |
@@ -200,4 +236,7 @@ Exact paired evaluation across 344 items (non-thinking, unsteered, greedy) compa
   --batch 32 --mtp 3 \
   --token-ids-file prompt_ids.txt \
   --max-tokens 128 --bench-reps 2 --bench
+
+# Native CUDA Qwen4 27-layer ViT encode latency benchmark (5 warm reps)
+./build/test_qwen4_vision --vision-weights models/qwen4_vision.bin --bench-vit
 ```

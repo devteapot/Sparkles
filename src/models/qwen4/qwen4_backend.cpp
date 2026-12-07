@@ -2,9 +2,45 @@
  * Thin Qwen4-35B-A3B SparklesBackend & BackendFactory implementation.
  */
 
+#include "core/sparkles_image.h"
 #include "models/qwen4/qwen4_backend.h"
 #include "models/qwen4/qwen4_config.h"
 #include "models/qwen4/qwen4_bpe.h"
+
+/* Pure-CPU vision preprocessing types & entrypoint implemented in qwen4_vision.cu
+ * (kept layout-identical to qwen4_vision.h so qwen4_backend.cpp compiles with plain g++
+ * without CUDA include paths). */
+struct Qwen4VisionPreprocessConfig {
+    uint64_t min_pixels       = 65536ull;
+    uint64_t max_pixels       = 16777216ull;
+    uint32_t patch_size       = 16u;
+    uint32_t temporal_patch   = 2u;
+    uint32_t spatial_merge    = 2u;
+    uint32_t in_channels      = 3u;
+    double   max_aspect_ratio = 200.0;
+};
+
+struct Qwen4VisionPreprocessedImage {
+    uint32_t src_width      = 0u;
+    uint32_t src_height     = 0u;
+    uint32_t resized_width  = 0u;
+    uint32_t resized_height = 0u;
+    uint32_t grid_t         = 0u;
+    uint32_t grid_h         = 0u;
+    uint32_t grid_w         = 0u;
+    uint32_t num_patches    = 0u;
+    uint32_t num_tokens     = 0u;
+    uint64_t content_hash   = 0ull;
+    std::vector<float> patches_f32;
+};
+
+bool qwen4_vision_preprocess_rgb(
+    const uint8_t* rgb,
+    uint32_t width,
+    uint32_t height,
+    Qwen4VisionPreprocessedImage* out,
+    const Qwen4VisionPreprocessConfig* cfg = nullptr,
+    std::string* err = nullptr);
 
 /* Disk checkpoint serialization helpers implemented in qwen4_engine.cu */
 uint64_t qwen4_engine_snapshot_fingerprint(const Qwen4Engine* eng);
@@ -57,7 +93,7 @@ public:
 
     std::vector<HealthField> extra_health_fields() const override {
         std::vector<HealthField> fields;
-        fields.reserve(12u);
+        fields.reserve(14u);
         fields.push_back(HealthField::make_bool("kv_fp8", qwen4_engine_is_kv_fp8(eng_)));
         fields.push_back(HealthField::make_bool("kv_nvfp4", qwen4_engine_is_kv_nvfp4(eng_)));
         fields.push_back(HealthField::make_bool("ple_disk", qwen4_engine_is_ple_disk(eng_)));
@@ -71,6 +107,7 @@ public:
         fields.push_back(HealthField::make_u64("batch_mtp_cap", qwen4_engine_batch_mtp_cap(eng_)));
         fields.push_back(HealthField::make_u64("batch_mtp_depth", qwen4_engine_batch_mtp_depth(eng_)));
         fields.push_back(HealthField::make_u64("lazy_graph_captures", qwen4_engine_lazy_graph_captures(eng_)));
+        fields.push_back(HealthField::make_bool("vision_loaded", qwen4_engine_has_vision(eng_)));
         return fields;
     }
 
@@ -156,6 +193,33 @@ public:
             dst_pages, num_pages, expected_token_len);
     }
 
+    bool prepare_image(const uint8_t* raw_bytes,
+                       size_t len,
+                       ImageSpanPayload& out,
+                       std::string& err) const override {
+        if (!caps_.has_vision) {
+            err = "vision encoder is not loaded";
+            return false;
+        }
+        uint32_t w = 0u, h = 0u;
+        std::vector<uint8_t> rgb;
+        if (!decode_image_rgb(raw_bytes, len, w, h, rgb, err, 16384u, 20000000ull)) {
+            return false;
+        }
+        auto holder = std::make_shared<Qwen4VisionPreprocessedImage>();
+        if (!qwen4_vision_preprocess_rgb(rgb.data(), w, h, holder.get(), nullptr, &err)) {
+            return false;
+        }
+        out.meta.tok_offset   = 0u;
+        out.meta.tok_len      = holder->num_tokens;
+        out.meta.grid_t       = holder->grid_t;
+        out.meta.grid_h       = holder->grid_h;
+        out.meta.grid_w       = holder->grid_w;
+        out.meta.content_hash = holder->content_hash;
+        out.backend_data      = std::move(holder);
+        return true;
+    }
+
     bool prefill_chunk(uint32_t sess,
                        const int32_t* tokens,
                        uint32_t T,
@@ -167,10 +231,60 @@ public:
             eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0);
     }
 
+    bool prefill_chunk_multimodal(uint32_t sess,
+                                  const int32_t* tokens,
+                                  uint32_t T,
+                                  const ImageSpanPayload* images,
+                                  uint32_t num_images,
+                                  uint32_t prompt_tok_offset,
+                                  bool compute_next_token,
+                                  const SamplingParams* sampling,
+                                  int32_t* next_token_out,
+                                  bool init_spec_slot0) override {
+        if (num_images == 0u || images == nullptr) {
+            return qwen4_engine_prefill_chunk(
+                eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0);
+        }
+        std::vector<Qwen4VisionSpan> spans;
+        if (!build_vision_spans(images, num_images, spans)) {
+            return false;
+        }
+        return qwen4_engine_prefill_multimodal(
+            eng_, sess, tokens, T,
+            spans.data(), static_cast<uint32_t>(spans.size()), prompt_tok_offset,
+            compute_next_token ? next_token_out : nullptr, nullptr,
+            compute_next_token, sampling, init_spec_slot0);
+    }
+
     bool prefill_ragged_chunks(uint32_t n_items,
                                const RaggedChunkItem* items,
                                int32_t* next_tokens_out) override {
-        return qwen4_engine_prefill_ragged_chunks(eng_, n_items, items, next_tokens_out);
+        bool any_images = false;
+        if (items != nullptr) {
+            for (uint32_t i = 0u; i < n_items; ++i) {
+                if (items[i].num_images > 0u) {
+                    if (items[i].images == nullptr) return false;
+                    any_images = true;
+                }
+            }
+        }
+        if (!any_images) {
+            return qwen4_engine_prefill_ragged_chunks(eng_, n_items, items, next_tokens_out);
+        }
+        std::vector<std::vector<Qwen4VisionSpan>> per_item_spans(n_items);
+        std::vector<Qwen4RaggedVisionSlice> slices(n_items);
+        for (uint32_t i = 0u; i < n_items; ++i) {
+            if (items[i].num_images > 0u) {
+                if (!build_vision_spans(items[i].images, items[i].num_images, per_item_spans[i])) {
+                    return false;
+                }
+                slices[i].images            = per_item_spans[i].data();
+                slices[i].num_images        = static_cast<uint32_t>(per_item_spans[i].size());
+                slices[i].prompt_tok_offset = items[i].prompt_tok_offset;
+            }
+        }
+        return qwen4_engine_prefill_ragged_chunks_mm(
+            eng_, n_items, items, slices.data(), next_tokens_out);
     }
 
     bool decode_batch(uint32_t B,
@@ -257,6 +371,33 @@ public:
     }
 
 private:
+    static bool build_vision_spans(const ImageSpanPayload* images,
+                                   uint32_t num_images,
+                                   std::vector<Qwen4VisionSpan>& out_spans) {
+        out_spans.clear();
+        if (num_images == 0u) return true;
+        if (!images) return false;
+        out_spans.reserve(num_images);
+        for (uint32_t i = 0u; i < num_images; ++i) {
+            const auto* prep =
+                static_cast<const Qwen4VisionPreprocessedImage*>(images[i].backend_data.get());
+            if (!prep || prep->patches_f32.empty() || prep->num_patches == 0u) {
+                return false;
+            }
+            Qwen4VisionSpan sp{};
+            sp.tok_offset   = images[i].meta.tok_offset;
+            sp.tok_len      = images[i].meta.tok_len;
+            sp.grid_t       = images[i].meta.grid_t;
+            sp.grid_h       = images[i].meta.grid_h;
+            sp.grid_w       = images[i].meta.grid_w;
+            sp.content_hash = images[i].meta.content_hash;
+            sp.patches_f32  = prep->patches_f32.data();
+            sp.num_patches  = prep->num_patches;
+            out_spans.push_back(sp);
+        }
+        return true;
+    }
+
     void populate_caps() {
         const Qwen4Config& c = qwen4_engine_config(eng_);
         caps_.model_arch           = "qwen4";
@@ -285,6 +426,9 @@ private:
         caps_.batch_mtp_cap        = qwen4_engine_batch_mtp_cap(eng_);
         caps_.batch_mtp_depth      = qwen4_engine_batch_mtp_depth(eng_);
         caps_.has_suffix_spec      = qwen4_engine_has_suffix_spec(eng_);
+        caps_.has_vision           = qwen4_engine_has_vision(eng_);
+        caps_.image_token_id       = caps_.has_vision ? 248056 : -1;
+        caps_.vision_spatial_merge = 2u;
     }
 
     Qwen4Engine*        eng_         = nullptr;
@@ -339,6 +483,14 @@ static std::string discover_dflash2_dir(const std::string& model_path) {
     return {};
 }
 
+static std::string discover_vision_weights_file(const std::string& model_path) {
+    if (!model_path.empty()) {
+        const std::string cand = parent_dir_of(model_path) + "/qwen4_vision.bin";
+        if (path_is_file(cand)) return cand;
+    }
+    return {};
+}
+
 static std::string discover_tokenizer_dir(const std::string& model_path) {
     auto ok_tok = [](const std::string& d) -> bool {
         return path_is_dir(d) && path_is_file(d + "/tokenizer.json");
@@ -380,6 +532,7 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
     bool no_mtp_tier       = false;
     bool no_dflash2        = false;
     bool no_ple_fp8        = false;
+    bool no_vision         = false;
     bool suffix_explicit   = false;
     for (size_t i = 0u; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -487,13 +640,19 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         } else if (a == "--no-suffix-spec") {
             out.opts.suffix_spec = false;
             suffix_explicit = true;
+        } else if (a == "--vision-weights") {
+            if (!need(a, out.opts.vision_weights_path)) return false;
+            no_vision = false;
+        } else if (a == "--no-vision") {
+            out.opts.vision_weights_path.clear();
+            no_vision = true;
         } else {
             err = "Unknown option: " + a;
             return false;
         }
     }
 
-    /* Auto-discover companion PLE FP8 & DFlash2 assets next to --model (or models/) unless opted out */
+    /* Auto-discover companion PLE FP8, DFlash2 & Vision assets next to --model unless opted out */
     if (!no_ple_fp8 && out.opts.ple_fp8_file.empty() && out.ple_dir.empty()) {
         const std::string ple_fp8 = discover_ple_fp8_file(common.model_path);
         if (!ple_fp8.empty()) {
@@ -503,6 +662,9 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
     }
     if (!no_dflash2 && out.opts.dflash2_dir.empty()) {
         out.opts.dflash2_dir = discover_dflash2_dir(common.model_path);
+    }
+    if (!no_vision && out.opts.vision_weights_path.empty()) {
+        out.opts.vision_weights_path = discover_vision_weights_file(common.model_path);
     }
     if (no_dflash2 && !suffix_explicit) {
         out.opts.suffix_spec = false;
@@ -561,7 +723,8 @@ public:
             "  --dflash2-tree-cap <N> / --no-dflash2-tree  Forked c1 paged DFS tree verify (default: 23-node auto)\n"
             "  --dflash-full-head           Force full 248K DFlash2 draft lm_head (disables L2 shortlist+supp)\n"
             "  --dflash-shortlist <N>       Set DFlash2 static shortlist vocab size (default: 65536, 0=full 248K)\n"
-            "  --suffix-spec / --no-suffix-spec  Zero-VRAM SuffixIndex drafter / hybrid (default: ON)\n");
+            "  --suffix-spec / --no-suffix-spec  Zero-VRAM SuffixIndex drafter / hybrid (default: ON)\n"
+            "  --vision-weights <path> / --no-vision  Q4VIS1 vision encoder sidecar (auto-discovered next to --model)\n");
     }
 
     bool validate_options(const std::vector<std::string>& backend_args,
@@ -607,14 +770,15 @@ public:
         const char* kv_mode = parsed.opts.kv_nvfp4 ? "nvfp4" : (parsed.opts.kv_fp8 ? "fp8" : "fp16");
         fprintf(stderr,
                 "[sparkles_server] Loading model %s (arch=qwen4, max_batch=%u, max_ctx=%u, paged_kv=%d, "
-                "kv=%s, idx_fp8=%d, gdn=%s, ple_disk=%d, dflash2=%d, tree=%d, suffix=%d, mtp=%u)...\n",
+                "kv=%s, idx_fp8=%d, gdn=%s, ple_disk=%d, dflash2=%d, tree=%d, suffix=%d, mtp=%u, vision=%d)...\n",
                 common.model_path.c_str(), parsed.opts.max_batch, parsed.opts.max_ctx,
                 parsed.opts.paged_kv ? 1 : 0, kv_mode, parsed.opts.indexer_fp8 ? 1 : 0,
                 parsed.opts.gdn_state_bf16 ? "bf16" : "fp32",
                 parsed.opts.ple_disk ? 1 : 0,
                 !parsed.opts.dflash2_dir.empty() ? 1 : 0,
                 (!parsed.opts.dflash2_dir.empty() && parsed.opts.dflash2_tree_cap != 0) ? 1 : 0,
-                parsed.opts.suffix_spec ? 1 : 0, parsed.opts.mtp_depth);
+                parsed.opts.suffix_spec ? 1 : 0, parsed.opts.mtp_depth,
+                !parsed.opts.vision_weights_path.empty() ? 1 : 0);
         Qwen4Engine* eng = qwen4_engine_load(
             common.model_path.c_str(),
             parsed.ple_dir.empty() ? nullptr : parsed.ple_dir.c_str(),

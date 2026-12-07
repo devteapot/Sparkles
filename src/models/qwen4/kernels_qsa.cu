@@ -202,7 +202,9 @@ static __global__ void qsa_attn_prep_kernel(
     const uint32_t* __restrict__ d_valid_T = nullptr,
     const int32_t* __restrict__ page_table = nullptr,
     uint8_t* __restrict__ k_bscale = nullptr,
-    uint8_t* __restrict__ v_bscale = nullptr)
+    uint8_t* __restrict__ v_bscale = nullptr,
+    const int32_t* __restrict__ d_pos3d = nullptr,
+    int32_t rope_delta = 0)
 {
     const uint32_t slot = qout ? blockIdx.x : ((blockIdx.x < Hkv) ? (H + blockIdx.x) : (H + Hkv + Hi));
     const uint32_t t    = blockIdx.y;
@@ -240,7 +242,12 @@ static __global__ void qsa_attn_prep_kernel(
         row[i] = src[i] * inv * gamma[i];
     }
     __syncwarp();
-    apply_rope_warp(row, pos, rp);
+    if (d_pos3d) {
+        apply_mrope_warp(row, d_pos3d[3u * t], d_pos3d[3u * t + 1u], d_pos3d[3u * t + 2u], rp);
+    } else {
+        const int32_t eff_delta = ctrl ? ctrl->rope_delta : rope_delta;
+        apply_rope_warp(row, (uint32_t)((int32_t)pos + eff_delta), rp);
+    }
     if (isk && KV_MODE == 2) {
         const float* v_src = vp + ((uint64_t)t * Hkv + h) * D;
         const uint32_t phys_pos = kv_phys_pos(page_table, pos);
@@ -313,7 +320,9 @@ static __global__ void __launch_bounds__(128, 4) qsa_attn_prep_prefill_f16_kerne
     uint32_t pos0, float eps, RopeArgs rp, float q_scale, uint32_t ik_ring_mask,
     const int32_t* __restrict__ page_table = nullptr,
     uint8_t* __restrict__ k_bscale = nullptr,
-    uint8_t* __restrict__ v_bscale = nullptr)
+    uint8_t* __restrict__ v_bscale = nullptr,
+    const int32_t* __restrict__ d_pos3d = nullptr,
+    int32_t rope_delta = 0)
 {
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
@@ -371,7 +380,11 @@ static __global__ void __launch_bounds__(128, 4) qsa_attn_prep_prefill_f16_kerne
             *(float4*)(row + i0)      = make_float4(v0.x * inv * g0.x, v0.y * inv * g0.y, v0.z * inv * g0.z, v0.w * inv * g0.w);
             *(float4*)(row + i0 + 4u) = make_float4(v1.x * inv * g1.x, v1.y * inv * g1.y, v1.z * inv * g1.z, v1.w * inv * g1.w);
             __syncwarp();
-            apply_rope_warp(row, pos, rp);
+            if (d_pos3d) {
+                apply_mrope_warp(row, d_pos3d[3u * t], d_pos3d[3u * t + 1u], d_pos3d[3u * t + 2u], rp);
+            } else {
+                apply_rope_warp(row, (uint32_t)((int32_t)pos + rope_delta), rp);
+            }
             const float4 r0 = *(const float4*)(row + i0);
             const float4 r1 = *(const float4*)(row + i0 + 4u);
             *(uint4*)(qout_f16 + out_base + i0) = make_uint4(
@@ -418,7 +431,11 @@ static __global__ void __launch_bounds__(128, 4) qsa_attn_prep_prefill_f16_kerne
             row[i] = row[i] * inv * gq[i];
         }
         __syncwarp();
-        apply_rope_warp(row, pos, rp);
+        if (d_pos3d) {
+            apply_mrope_warp(row, d_pos3d[3u * t], d_pos3d[3u * t + 1u], d_pos3d[3u * t + 2u], rp);
+        } else {
+            apply_rope_warp(row, (uint32_t)((int32_t)pos + rope_delta), rp);
+        }
         for (uint32_t i = lane; i < D; i += 32u) {
             qout_f16[out_base + i] = __float2half_rn(fminf(fmaxf(row[i] * q_scale, -65500.0f), 65500.0f));
             float graw;
@@ -448,7 +465,11 @@ static __global__ void __launch_bounds__(128, 4) qsa_attn_prep_prefill_f16_kerne
         row[i] = src[i] * inv * gamma[i];
     }
     __syncwarp();
-    apply_rope_warp(row, pos, rp);
+    if (d_pos3d) {
+        apply_mrope_warp(row, d_pos3d[3u * t], d_pos3d[3u * t + 1u], d_pos3d[3u * t + 2u], rp);
+    } else {
+        apply_rope_warp(row, (uint32_t)((int32_t)pos + rope_delta), rp);
+    }
     if (isk && KV_MODE == 2) {
         const float* v_src = vp + ((uint64_t)t * Hkv + h) * D;
         const uint32_t phys_pos = kv_phys_pos(page_table, pos);
@@ -499,7 +520,9 @@ static __global__ void qsa_block_key_batch_kernel(
     const float* __restrict__ ik,
     const float* __restrict__ gamma,
     uint32_t block0, uint32_t ratio, uint32_t Di, float eps, RopeArgs rp, uint32_t ik_ring_mask,
-    const int32_t* __restrict__ page_table = nullptr)
+    const int32_t* __restrict__ page_table = nullptr,
+    const int32_t* __restrict__ d_bk_pos3d = nullptr,
+    int32_t rope_delta = 0)
 {
     const uint32_t b = block0 + blockIdx.x;
     const uint32_t phys_b = bk_phys_idx(page_table, b, ratio);
@@ -522,7 +545,12 @@ static __global__ void qsa_block_key_batch_kernel(
         row[i] = row[i] * inv * gamma[i];
     }
     __syncwarp();
-    apply_rope_warp(row, b * ratio, rp);
+    if (d_bk_pos3d) {
+        const uint32_t bi = blockIdx.x;
+        apply_mrope_warp(row, d_bk_pos3d[3u * bi], d_bk_pos3d[3u * bi + 1u], d_bk_pos3d[3u * bi + 2u], rp);
+    } else {
+        apply_rope_warp(row, (uint32_t)((int32_t)(b * ratio) + rope_delta), rp);
+    }
     if constexpr (IDX_FP8) {
         float mx = 0.0f;
         for (uint32_t i = lane; i < Di; i += 32u) mx = fmaxf(mx, fabsf(row[i]));
@@ -571,7 +599,7 @@ static __global__ void qsa_block_key_decode_kernel(
         row[i] = row[i] * inv * gamma[i];
     }
     __syncwarp();
-    apply_rope_warp(row, b * ratio, rp);
+    apply_rope_warp(row, (uint32_t)((int32_t)(b * ratio) + ctrl->rope_delta), rp);
     if constexpr (IDX_FP8) {
         float mx = 0.0f;
         for (uint32_t i = lane; i < Di; i += 32u) mx = fmaxf(mx, fabsf(row[i]));
@@ -623,7 +651,7 @@ static __global__ void qsa_block_key_ctrl_batch_kernel(
         row[i] = row[i] * inv * gamma[i];
     }
     __syncwarp();
-    apply_rope_warp(row, b * ratio, rp);
+    apply_rope_warp(row, (uint32_t)((int32_t)(b * ratio) + ctrl->rope_delta), rp);
     if constexpr (IDX_FP8) {
         float mx = 0.0f;
         for (uint32_t i = lane; i < Di; i += 32u) mx = fmaxf(mx, fabsf(row[i]));
@@ -7032,7 +7060,7 @@ static __global__ void qsa_attn_prep_batch_decode_kernel(
         row[i] = src[i] * inv * gamma[i];
     }
     __syncwarp();
-    apply_rope_warp(row, pos, rp);
+    apply_rope_warp(row, (uint32_t)((int32_t)pos + bctrl->rope_delta[b]), rp);
     if (isk && KV_MODE == 2) {
         const float* v_src = vp + ((uint64_t)b * Hkv + h) * D;
         const int32_t* pt = page_tables ? (page_tables + (uint64_t)sess * page_table_stride) : nullptr;
@@ -7131,7 +7159,7 @@ static __global__ void qsa_block_key_batch_decode_kernel(
         row[i] = row[i] * inv * gamma[i];
     }
     __syncwarp();
-    apply_rope_warp(row, blk * ratio, rp);
+    apply_rope_warp(row, (uint32_t)((int32_t)(blk * ratio) + bctrl->rope_delta[b_idx]), rp);
     if constexpr (IDX_FP8) {
         float mx = 0.0f;
         for (uint32_t i = lane; i < Di; i += 32u) mx = fmaxf(mx, fabsf(row[i]));
@@ -8588,7 +8616,8 @@ void launch_qsa_attn_prep(
     uint32_t pos0, uint32_t T, const DecodeControl* ctrl, float eps, RopeArgs rp,
     uint32_t ik_ring_mask, const uint32_t* d_valid_T, cudaStream_t stream,
     const int32_t* page_table,
-    bool kv_nvfp4, uint8_t* k_bscale, uint8_t* v_bscale)
+    bool kv_nvfp4, uint8_t* k_bscale, uint8_t* v_bscale,
+    const int32_t* d_pos3d, int32_t rope_delta)
 {
     const uint32_t grid_x = d_q ? (H + Hkv + Hi + 1u) : (Hkv + 1u);
     if (kv_nvfp4) {
@@ -8596,17 +8625,19 @@ void launch_qsa_attn_prep(
             d_q, d_gate, k_cache, v_cache, k_scale, v_scale, d_iqn, ik_cache,
             d_qg, d_kp, d_vp, d_iqk, q_norm, k_norm, idx_q_norm,
             H, Hkv, D, Hi, Di, pos0, ctrl, eps, rp, ik_ring_mask, d_valid_T, page_table,
-            k_bscale, v_bscale);
+            k_bscale, v_bscale, d_pos3d, rope_delta);
     } else if (kv_fp8) {
         qsa_attn_prep_kernel<1><<<dim3(grid_x, T), 32, 0, stream>>>(
             d_q, d_gate, k_cache, v_cache, k_scale, v_scale, d_iqn, ik_cache,
             d_qg, d_kp, d_vp, d_iqk, q_norm, k_norm, idx_q_norm,
-            H, Hkv, D, Hi, Di, pos0, ctrl, eps, rp, ik_ring_mask, d_valid_T, page_table);
+            H, Hkv, D, Hi, Di, pos0, ctrl, eps, rp, ik_ring_mask, d_valid_T, page_table,
+            nullptr, nullptr, d_pos3d, rope_delta);
     } else {
         qsa_attn_prep_kernel<0><<<dim3(grid_x, T), 32, 0, stream>>>(
             d_q, d_gate, k_cache, v_cache, nullptr, nullptr, d_iqn, ik_cache,
             d_qg, d_kp, d_vp, d_iqk, q_norm, k_norm, idx_q_norm,
-            H, Hkv, D, Hi, Di, pos0, ctrl, eps, rp, ik_ring_mask, d_valid_T, page_table);
+            H, Hkv, D, Hi, Di, pos0, ctrl, eps, rp, ik_ring_mask, d_valid_T, page_table,
+            nullptr, nullptr, d_pos3d, rope_delta);
     }
 }
 
@@ -8620,7 +8651,8 @@ void launch_qsa_attn_prep_prefill_f16(
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
     uint32_t pos0, uint32_t T, float eps, RopeArgs rp, float q_scale,
     uint32_t ik_ring_mask, cudaStream_t stream, const int32_t* page_table,
-    bool kv_nvfp4, uint8_t* k_bscale, uint8_t* v_bscale)
+    bool kv_nvfp4, uint8_t* k_bscale, uint8_t* v_bscale,
+    const int32_t* d_pos3d, int32_t rope_delta)
 {
     const dim3 grid((H + Hkv + Hi + 4u) / 4u, T);
 #define LAUNCH_QSA_PREP_F16(KM, QB) \
@@ -8628,7 +8660,7 @@ void launch_qsa_attn_prep_prefill_f16(
         d_q_f16, d_gate_f16, k_cache, v_cache, (KM != 0) ? k_scale : nullptr, (KM != 0) ? v_scale : nullptr, \
         d_iqn, ik_cache, d_qg_raw, q_w_scales, q_x_scales, d_kp, d_vp, d_iqk, \
         q_norm, k_norm, idx_q_norm, H, Hkv, D, Hi, Di, pos0, eps, rp, q_scale, ik_ring_mask, page_table, \
-        (KM == 2) ? k_bscale : nullptr, (KM == 2) ? v_bscale : nullptr)
+        (KM == 2) ? k_bscale : nullptr, (KM == 2) ? v_bscale : nullptr, d_pos3d, rope_delta)
     if (kv_nvfp4 && qg_is_bf16)       LAUNCH_QSA_PREP_F16(2, true);
     else if (kv_nvfp4 && !qg_is_bf16) LAUNCH_QSA_PREP_F16(2, false);
     else if (kv_fp8 && qg_is_bf16)    LAUNCH_QSA_PREP_F16(1, true);
@@ -8644,7 +8676,8 @@ void launch_qsa_block_key(
     uint32_t pos0, uint32_t T, const DecodeControl* ctrl,
     uint32_t ratio, uint32_t Di, float eps, RopeArgs rp,
     uint32_t ik_ring_mask, const uint32_t* d_valid_T, cudaStream_t stream,
-    const int32_t* page_table)
+    const int32_t* page_table,
+    const int32_t* d_bk_pos3d, int32_t rope_delta)
 {
     if (ctrl) {
         if (T == 1u && d_valid_T == nullptr) {
@@ -8670,10 +8703,12 @@ void launch_qsa_block_key(
         if (b1 > b0) {
             if (idx_fp8) {
                 qsa_block_key_batch_kernel<true><<<b1 - b0, 32, 0, stream>>>(
-                    block_key, block_key_scale, ik_cache, idx_k_norm, b0, ratio, Di, eps, rp, ik_ring_mask, page_table);
+                    block_key, block_key_scale, ik_cache, idx_k_norm, b0, ratio, Di, eps, rp, ik_ring_mask, page_table,
+                    d_bk_pos3d, rope_delta);
             } else {
                 qsa_block_key_batch_kernel<false><<<b1 - b0, 32, 0, stream>>>(
-                    block_key, nullptr, ik_cache, idx_k_norm, b0, ratio, Di, eps, rp, ik_ring_mask, page_table);
+                    block_key, nullptr, ik_cache, idx_k_norm, b0, ratio, Di, eps, rp, ik_ring_mask, page_table,
+                    d_bk_pos3d, rope_delta);
             }
         }
     }

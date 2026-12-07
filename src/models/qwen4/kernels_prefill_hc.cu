@@ -579,6 +579,23 @@ static __global__ void embed_gather_hc_batch_ctrl_kernel(
     }
 }
 
+static __global__ void scatter_vision_embed_hc_kernel(
+    float* __restrict__ R,
+    const __nv_bfloat16* __restrict__ vis_emb,
+    const uint32_t* __restrict__ dst_rows,
+    uint32_t n_rows, uint32_t dst_row_offset, uint32_t src_row_offset,
+    uint32_t E, uint32_t hc)
+{
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t i = blockIdx.y;
+    if (d >= E || i >= n_rows) return;
+    const uint32_t row = dst_rows ? dst_rows[i] : (dst_row_offset + i);
+    const float v = __bfloat162float(vis_emb[(uint64_t)(src_row_offset + i) * E + d]);
+    for (uint32_t s = 0; s < hc; ++s) {
+        R[((uint64_t)row * hc + s) * E + d] = v;
+    }
+}
+
 /* ============================================================================
  * 5. Hyper-Connections (HC) Kernels (128-bit float4 Vectorized + Fused Pack)
  * ============================================================================ */
@@ -2082,7 +2099,9 @@ static __global__ void mtp_prep_norms_kernel(
     const float* __restrict__ R_pre,
     const float* __restrict__ ge,
     const float* __restrict__ gh,
-    uint32_t E, uint32_t hc, uint32_t vocab_size, float eps)
+    uint32_t E, uint32_t hc, uint32_t vocab_size, float eps,
+    const __nv_bfloat16* __restrict__ vis_emb = nullptr,
+    const int32_t* __restrict__ vis_row_map = nullptr)
 {
     const uint32_t is_hid = blockIdx.x;
     const uint32_t t = blockIdx.y;
@@ -2090,9 +2109,15 @@ static __global__ void mtp_prep_norms_kernel(
     __shared__ float red[32];
 
     if (!is_hid) {
-        int32_t tok = next_tokens[t];
-        if (tok < 0 || (uint32_t)tok >= vocab_size) tok = 0;
-        const __nv_bfloat16* erow = embed + (uint64_t)(uint32_t)tok * E;
+        const __nv_bfloat16* erow = nullptr;
+        const int32_t vr = (vis_emb && vis_row_map) ? vis_row_map[t] : -1;
+        if (vr >= 0) {
+            erow = vis_emb + (uint64_t)(uint32_t)vr * E;
+        } else {
+            int32_t tok = next_tokens[t];
+            if (tok < 0 || (uint32_t)tok >= vocab_size) tok = 0;
+            erow = embed + (uint64_t)(uint32_t)tok * E;
+        }
         float ss = 0.0f;
         for (uint32_t i = tid; i < E; i += blockDim.x) {
             const float v = __bfloat162float(erow[i]);
@@ -2136,9 +2161,10 @@ static __global__ void mtp_init_cycle_kernel(
     MtpCycleState* __restrict__ st,
     const MtpCycleInput* __restrict__ in)
 {
-    st->vtoks[0] = in->cur_tok;
-    st->pos0     = in->pos0;
-    st->n_acc    = 0u;
+    st->vtoks[0]   = in->cur_tok;
+    st->pos0       = in->pos0;
+    st->n_acc      = 0u;
+    st->rope_delta = in->rope_delta;
 }
 
 static __global__ void mtp_set_draft_ctrl_kernel(
@@ -2146,16 +2172,18 @@ static __global__ void mtp_set_draft_ctrl_kernel(
     const MtpCycleState* __restrict__ st,
     uint32_t d)
 {
-    ctrl->token_id = st->vtoks[d];
-    ctrl->pos      = st->pos0 - 1u + d;
+    ctrl->token_id   = st->vtoks[d];
+    ctrl->pos        = st->pos0 - 1u + d;
+    ctrl->rope_delta = st->rope_delta;
 }
 
 static __global__ void mtp_set_verify_ctrl_kernel(
     DecodeControl* __restrict__ ctrl,
     const MtpCycleState* __restrict__ st)
 {
-    ctrl->token_id = st->vtoks[0];
-    ctrl->pos      = st->pos0;
+    ctrl->token_id   = st->vtoks[0];
+    ctrl->pos        = st->pos0;
+    ctrl->rope_delta = st->rope_delta;
 }
 
 static __global__ void mtp_eval_accept_kernel(
@@ -2505,6 +2533,16 @@ void launch_embed_gather_hc_batch_ctrl(
         d_R, embed_w, bctrl, B, E, hc, vocab_size);
 }
 
+void launch_scatter_vision_embed_hc(
+    float* d_R, const __nv_bfloat16* d_vis_emb, const uint32_t* d_dst_rows,
+    uint32_t n_rows, uint32_t dst_row_offset, uint32_t src_row_offset,
+    uint32_t E, uint32_t hc, cudaStream_t stream)
+{
+    if (n_rows == 0u || !d_vis_emb) return;
+    scatter_vision_embed_hc_kernel<<<dim3((E + 255u) / 256u, n_rows), 256, 0, stream>>>(
+        d_R, d_vis_emb, d_dst_rows, n_rows, dst_row_offset, src_row_offset, E, hc);
+}
+
 void launch_hc_norm(
     float* d_xn, const float* R_in, const float* hc_norm,
     uint32_t E, uint32_t hc, uint32_t T, float eps, cudaStream_t stream,
@@ -2718,10 +2756,12 @@ void launch_hc_combine(
 void launch_mtp_prep_norms(
     float* d_en, float* d_hn, const __nv_bfloat16* embed_w, const int32_t* d_tokens,
     const float* d_R_pre, const float* norm_emb, const float* norm_hid,
-    uint32_t T, uint32_t E, uint32_t hc, uint32_t vocab_size, float eps, cudaStream_t stream)
+    uint32_t T, uint32_t E, uint32_t hc, uint32_t vocab_size, float eps, cudaStream_t stream,
+    const __nv_bfloat16* d_vis_emb, const int32_t* d_vis_row_map)
 {
     mtp_prep_norms_kernel<<<dim3(2, T), 256, 0, stream>>>(
-        d_en, d_hn, embed_w, d_tokens, d_R_pre, norm_emb, norm_hid, E, hc, vocab_size, eps);
+        d_en, d_hn, embed_w, d_tokens, d_R_pre, norm_emb, norm_hid, E, hc, vocab_size, eps,
+        d_vis_emb, d_vis_row_map);
 }
 
 void launch_mtp_combine_streams(

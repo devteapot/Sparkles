@@ -38,6 +38,9 @@ public:
     int32_t  think_close_id() const override { return think_close_id_; }
     int32_t  tool_call_open_id() const override { return tool_call_open_id_; }
     int32_t  tool_call_close_id() const override { return tool_call_close_id_; }
+    int32_t  vision_start_id() const { return vision_start_id_; }
+    int32_t  vision_end_id() const { return vision_end_id_; }
+    int32_t  image_pad_id() const { return image_pad_id_; }
 
     std::string summary_info() const override;
     const char* native_chat_template_alias() const override { return "qwen4"; }
@@ -96,6 +99,9 @@ private:
     int32_t think_close_id_     = 248069;
     int32_t tool_call_open_id_  = 248058;
     int32_t tool_call_close_id_ = 248059;
+    int32_t vision_start_id_    = 248053;
+    int32_t vision_end_id_      = 248054;
+    int32_t image_pad_id_       = 248056;
 
     /* Compact flat hash table for zero-alloc O(1) string_view BPE lookup in C++17 */
     std::vector<uint8_t>  vocab_arena_;

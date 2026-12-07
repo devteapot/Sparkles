@@ -67,6 +67,11 @@ struct BackendCapabilities {
     uint32_t             batch_mtp_depth      = 0u;    /* Draft depth kd in [1..3] for Batched MTP */
     bool                 has_suffix_spec      = false; /* Per-slot CPU SuffixIndex n-gram drafter */
 
+    /* Multimodal / vision capability hints */
+    bool                 has_vision           = false;
+    int32_t              image_token_id       = -1;
+    uint32_t             vision_spatial_merge = 2u;
+
     bool is_eos_token(int32_t tok) const {
         for (int32_t id : eos_token_ids) {
             if (tok == id) return true;
@@ -137,6 +142,16 @@ public:
         return false;
     }
 
+    /* ---- 4c. Optional Multimodal / Vision Input Preparation ---- */
+    virtual bool prepare_image(const uint8_t* raw_bytes,
+                               size_t len,
+                               ImageSpanPayload& out,
+                               std::string& err) const {
+        (void)raw_bytes; (void)len; (void)out;
+        err = "this model backend does not support image inputs";
+        return false;
+    }
+
     /* ---- 5. Coarse-Grained Execution Entrypoints (<= 1 call per scheduler tick) ---- */
     virtual bool prefill_chunk(uint32_t sess,
                                const int32_t* tokens,
@@ -146,16 +161,42 @@ public:
                                int32_t* next_token_out,
                                bool init_spec_slot0 = false) = 0;
 
+    virtual bool prefill_chunk_multimodal(uint32_t sess,
+                                          const int32_t* tokens,
+                                          uint32_t T,
+                                          const ImageSpanPayload* images,
+                                          uint32_t num_images,
+                                          uint32_t prompt_tok_offset,
+                                          bool compute_next_token,
+                                          const SamplingParams* sampling,
+                                          int32_t* next_token_out,
+                                          bool init_spec_slot0 = false) {
+        if (num_images == 0u || images == nullptr) {
+            return prefill_chunk(sess, tokens, T, compute_next_token, sampling,
+                                 next_token_out, init_spec_slot0);
+        }
+        (void)prompt_tok_offset;
+        return false;
+    }
+
     virtual bool prefill_ragged_chunks(uint32_t n_items,
                                        const RaggedChunkItem* items,
                                        int32_t* next_tokens_out) {
         /* Default sequential fallback for backends that have not yet implemented a fused ragged wave. */
         for (uint32_t i = 0u; i < n_items; ++i) {
             int32_t tok = 0;
-            if (!prefill_chunk(items[i].sess, items[i].tokens, items[i].tok_len,
-                               items[i].compute_next_token, &items[i].sampling,
-                               items[i].compute_next_token ? &tok : nullptr,
-                               items[i].init_spec)) {
+            const bool has_imgs = (items[i].num_images > 0u && items[i].images != nullptr);
+            const bool ok = has_imgs
+                ? prefill_chunk_multimodal(items[i].sess, items[i].tokens, items[i].tok_len,
+                                           items[i].images, items[i].num_images, items[i].prompt_tok_offset,
+                                           items[i].compute_next_token, &items[i].sampling,
+                                           items[i].compute_next_token ? &tok : nullptr,
+                                           items[i].init_spec)
+                : prefill_chunk(items[i].sess, items[i].tokens, items[i].tok_len,
+                                items[i].compute_next_token, &items[i].sampling,
+                                items[i].compute_next_token ? &tok : nullptr,
+                                items[i].init_spec);
+            if (!ok) {
                 return false;
             }
             if (next_tokens_out) next_tokens_out[i] = tok;

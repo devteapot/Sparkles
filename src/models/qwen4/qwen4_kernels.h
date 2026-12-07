@@ -26,7 +26,7 @@ namespace qwen4 {
 struct DecodeControl {
     int32_t  token_id;
     uint32_t pos;
-    uint32_t pad0;
+    int32_t  rope_delta;
     uint32_t pad1;
 };
 
@@ -38,6 +38,7 @@ struct BatchDecodeControl {
     int32_t  token_ids[MAX_BATCH_SESSIONS];
     uint32_t pos[MAX_BATCH_SESSIONS];
     uint32_t slot_ids[MAX_BATCH_SESSIONS];
+    int32_t  rope_delta[MAX_BATCH_SESSIONS];
 };
 
 /* ============================================================================
@@ -88,6 +89,8 @@ struct RaggedPrefillSeq {
     uint32_t pos0;          /* Sequence position before current super-batch */
     uint32_t wy_chunk_off;  /* Starting 32-token WY chunk offset */
     uint32_t wy_chunks;     /* (tok_len + 31) >> 5 */
+    int32_t  rope_delta;    /* Signed M-RoPE offset for post-image turns (0 for text-only) */
+    uint32_t pad0;
 };
 
 struct RaggedPrefillPlan {
@@ -154,6 +157,7 @@ struct ServingBatchMtpInput {
     int32_t  cur_tok[MAX_BATCH_MTP];
     uint32_t pos0[MAX_BATCH_MTP];
     uint32_t slot_ids[MAX_BATCH_MTP];
+    int32_t  rope_delta[MAX_BATCH_MTP];
 };
 
 struct BatchMtpCycleState {
@@ -166,7 +170,7 @@ struct BatchMtpCycleState {
 struct MtpCycleInput {
     int32_t  cur_tok;
     uint32_t pos0;
-    uint32_t pad0;
+    int32_t  rope_delta;
     uint32_t pad1;
 };
 
@@ -175,7 +179,7 @@ struct MtpCycleState {
     int32_t  ver_argmax[4]; /* [0..kd] = GPU-written target verify argmax */
     uint32_t pos0;          /* starting trunk pos for this cycle */
     uint32_t n_acc;         /* accepted draft count [0..kd] */
-    uint32_t pad0;
+    int32_t  rope_delta;
     uint32_t pad1;
 };
 
@@ -682,7 +686,8 @@ void launch_qsa_attn_prep(
     uint32_t pos0, uint32_t T, const DecodeControl* ctrl, float eps, RopeArgs rp,
     uint32_t ik_ring_mask, const uint32_t* d_valid_T, cudaStream_t stream,
     const int32_t* page_table = nullptr,
-    bool kv_nvfp4 = false, uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr);
+    bool kv_nvfp4 = false, uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr,
+    const int32_t* d_pos3d = nullptr, int32_t rope_delta = 0);
 
 void launch_qsa_attn_prep_prefill_f16(
     bool kv_fp8, bool qg_is_bf16,
@@ -694,7 +699,8 @@ void launch_qsa_attn_prep_prefill_f16(
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
     uint32_t pos0, uint32_t T, float eps, RopeArgs rp, float q_scale,
     uint32_t ik_ring_mask, cudaStream_t stream, const int32_t* page_table = nullptr,
-    bool kv_nvfp4 = false, uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr);
+    bool kv_nvfp4 = false, uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr,
+    const int32_t* d_pos3d = nullptr, int32_t rope_delta = 0);
 
 void launch_qsa_block_key(
     bool idx_fp8, void* block_key, float* block_key_scale,
@@ -702,7 +708,8 @@ void launch_qsa_block_key(
     uint32_t pos0, uint32_t T, const DecodeControl* ctrl,
     uint32_t ratio, uint32_t Di, float eps, RopeArgs rp,
     uint32_t ik_ring_mask, const uint32_t* d_valid_T, cudaStream_t stream,
-    const int32_t* page_table = nullptr);
+    const int32_t* page_table = nullptr,
+    const int32_t* d_bk_pos3d = nullptr, int32_t rope_delta = 0);
 
 void launch_qsa_gather_paged_block_keys(
     bool idx_fp8, void* dst_bk, float* dst_bks,
@@ -917,6 +924,13 @@ void launch_embed_gather_hc_batch_ctrl(
     float* d_R, const __nv_bfloat16* embed_w, const BatchDecodeControl* bctrl,
     uint32_t B, uint32_t E, uint32_t hc, uint32_t vocab_size, cudaStream_t stream);
 
+/* Overwrite d_R[row, 0..hc-1, 0..E-1] with BF16 vision embeddings (converted to FP32).
+ * If d_dst_rows != nullptr, row = d_dst_rows[i]; otherwise row = dst_row_offset + i. */
+void launch_scatter_vision_embed_hc(
+    float* d_R, const __nv_bfloat16* d_vis_emb, const uint32_t* d_dst_rows,
+    uint32_t n_rows, uint32_t dst_row_offset, uint32_t src_row_offset,
+    uint32_t E, uint32_t hc, cudaStream_t stream);
+
 void launch_hc_norm(
     float* d_xn, const float* R_in, const float* hc_norm,
     uint32_t E, uint32_t hc, uint32_t T, float eps, cudaStream_t stream,
@@ -985,7 +999,8 @@ void launch_hc_combine(
 void launch_mtp_prep_norms(
     float* d_en, float* d_hn, const __nv_bfloat16* embed_w, const int32_t* d_tokens,
     const float* d_R_pre, const float* norm_emb, const float* norm_hid,
-    uint32_t T, uint32_t E, uint32_t hc, uint32_t vocab_size, float eps, cudaStream_t stream);
+    uint32_t T, uint32_t E, uint32_t hc, uint32_t vocab_size, float eps, cudaStream_t stream,
+    const __nv_bfloat16* d_vis_emb = nullptr, const int32_t* d_vis_row_map = nullptr);
 
 void launch_mtp_combine_streams(
     float* d_mtp_R, const float* d_ep, const float* d_hp,

@@ -325,3 +325,28 @@ Verification suites passed cleanly: `test_engine_parity` `14/14` PASS (including
 | `build/test_serving_engine` | `racecheck` | `--kernel-name kns=batch_mtp` | `0` | `0 hazards (0 errors, 0 warnings)` | **PASS (`26/26` tests, `0` `batch_mtp` hazards)** |
 
 The Batched `MTP-2/3` and tiled FP8 `lm_head` binaries are certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
+
+---
+
+## 11. Qwen4 vision encoder, 3D M-RoPE, and zero-dependency image decoder certification
+
+Native CUDA Qwen4 vision encoding (`src/models/qwen4/qwen4_vision.{h,cu}`, standalone `Q4VIS1` BF16 sidecar `models/qwen4_vision.bin`, `851.81 MiB`, `333/333` CRC32 verified), exact interleaved 3D M-RoPE (`mrope_section=[11, 11, 10]`, `axis = lane % 3` across `64` rotary dims on main QSA `Q/K`, indexer `idx_q`, and group-start 4-token compressed `idx_k` with cross-chunk `pending_ik_pos3d` tracking and per-slot signed `session_mrope_delta`), and the pure C++17 image decoder (`src/core/sparkles_image.h`) compiled cleanly with `0` compiler warnings and `0` `ptxas` local-memory spills across all `q4vis_*` and engine kernels.
+
+### Sanitizer and host safety certification
+
+| Binary or test | Tool | Scope | Exit code | Sanitizer summary | Verdict |
+|---|---|---|---:|---|---|
+| `build/test_qwen4_vision` | `memcheck` | `--leak-check full` | `0` | `0 errors`, `0 bytes leaked` | **PASS** |
+| `build/test_qwen4_vision` | `initcheck` | Full suite | `0` | `0 errors` | **PASS** |
+| `build/test_qwen4_vision` | `racecheck` | `--kernel-name kns=q4vis` | `0` | `0 hazards (0 errors, 0 warnings)` | **PASS (`0` `q4vis` hazards)** |
+| `build/test_serving_engine` | `memcheck` | `--leak-check full` | `0` | `0 errors`, `0 bytes leaked` | **PASS (`26/26` tests)** |
+| `tests/test_sparkles_image.cpp` | ASan + UBSan (`-Werror`) | Host C++17 PNG, JPEG, BMP, and PPM decoder | `0` | `0 errors`, bit-exact `max_err = 0` vs PIL/libjpeg-turbo, `8192x8192` progressive JPEG SOS bombs rejected in `0.011 ms` | **PASS** |
+
+### Parity, non-regression, and live multimodal E2E certification
+
+- **HF PyTorch BF16 reference parity (`tests/test_qwen4_vision.cu`, Mode 2 and Mode 3).** The CPU RGB preprocessor (`smart_resize` plus PIL antialiased bicubic) matched bit-exact (`cos = 1.000000`, `max_abs = 0.000000`) on all 4 images, including `275x197` resized to `320x224`. The 27-layer CUDA ViT plus 2x2 spatial merger matched HF BF16 with `small_grid` `cos = 0.999640`, `ocr_banner` `cos = 0.995256`, `non_multiple` `cos = 0.999597`, `chart_bars` `cos = 0.998741`, and `0` NaNs.
+- **Full 35B E2E multimodal parity (`--kv-nvfp4 --indexer-fp8 --gdn-state-bf16 --mtp 1`).** Exact `mrope_delta` (`-60`, `-12`, `-70`); `ocr_banner` reads `SPARKLES 2026 GB10 CODE: 48291` (`10/10` MTP-1 lossless); `chart_bars` matches HF `#1` token `1919` (`15/16` MTP-1 lossless); `small_grid` identifies all 4 colored quadrants (`14/17` MTP-1 lossless); mid-image non-4-aligned chunked prefill achieves `cos = 1.000000`.
+- **Zero text-only regression.** Plain `c1` decode measures `80.91 tok/s` (`0.0%` regression), `test_engine_parity` passes `14/14`, and `test_serving_engine` passes `26/26`.
+- **Live multimodal E2E (`tests/test_vision_server_e2e.py`).** Verified OpenAI `/v1/chat/completions` (`image_url` base64 data URI), OpenAI `/v1/responses` (`input_image` plus `previous_response_id`), Anthropic `/v1/messages` (`type: "image"` in user and `tool_result` blocks), multi-turn RAM and `--kv-disk-dir` prefix hits (`PageKey::media_hash` and `SKV_FLAG_HAS_MEDIA`, Turn-2 `cached_tokens` hit skipping ViT), same-resolution anti-collision, mixed `c4`, HTTP 400 validation, `--no-vision` (`0` extra RAM), and `lazy_graph_captures = 0`.
+
+The Qwen4 vision encoder, 3D M-RoPE engine paths, and zero-dependency image decoder are certified zero-error, zero-warning, and zero-leak across `compute-sanitizer`, ASan, and UBSan.

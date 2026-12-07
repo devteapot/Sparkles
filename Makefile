@@ -10,6 +10,7 @@ ENGINE           := $(BUILD_DIR)/qwen4_engine
 SERVER           := $(BUILD_DIR)/sparkles_server
 TEST_BIN         := $(BUILD_DIR)/test_engine_parity
 SERVING_TEST_BIN := $(BUILD_DIR)/test_serving_engine
+VISION_TEST_BIN  := $(BUILD_DIR)/test_qwen4_vision
 CXX              := g++
 CXXFLAGS         := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Isrc
 
@@ -87,6 +88,12 @@ $(BUILD_DIR)/test_serving_engine.o: tests/test_serving_engine.cu $(QWEN4_HOST_HE
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
 $(SERVING_TEST_BIN): $(BUILD_DIR)/test_serving_engine.o $(MODEL_BACKEND_OBJS) $(SERVING_OBJS)
+	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/test_qwen4_vision.o: tests/test_qwen4_vision.cu $(QWEN4_HOST_HEADERS) $(QWEN4_TOKENIZER_HEADERS) src/sparkles_json.h Makefile $(QWEN4_MK) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
+
+$(VISION_TEST_BIN): $(BUILD_DIR)/test_qwen4_vision.o $(QWEN4_ENGINE_OBJS) $(QWEN4_TOKENIZER_OBJS)
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/quant_helper: tools/quant_helper.cu src/models/qwen4/q4gb10_format.h Makefile | $(BUILD_DIR)

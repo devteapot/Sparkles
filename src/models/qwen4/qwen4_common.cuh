@@ -36,6 +36,31 @@ __device__ __forceinline__ void apply_rope_warp(float* row, uint32_t pos, RopeAr
     __syncwarp();
 }
 
+/* 3D Interleaved M-RoPE (Qwen4 [11, 11, 10] over lane = 0..31 for n_rot = 64):
+ * lane % 3 == 0 -> T (11), lane % 3 == 1 -> H (11), lane % 3 == 2 -> W (10).
+ * Bit-identical to apply_rope_warp when pt == ph == pw. */
+__device__ __forceinline__ void apply_mrope_warp(
+    float* row, int32_t pt, int32_t ph, int32_t pw, RopeArgs r)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t half = r.nrot >> 1;
+    if (lane < half) {
+        const uint32_t ax = lane % 3u;
+        const int32_t  p  = (ax == 0u) ? pt : ((ax == 1u) ? ph : pw);
+        const float angle = (float)p * r.freq[lane];
+        const float turns = rintf(angle * 0.15915494309189533577f);
+        const float rem   = fmaf(-turns, 3.019915982909033e-7f,
+                            fmaf(-turns, 6.28318500518798828125f, angle));
+        float s, c;
+        __sincosf(rem, &s, &c);
+        const float a = row[lane];
+        const float b = row[lane + half];
+        row[lane]        = a * c - b * s;
+        row[lane + half] = a * s + b * c;
+    }
+    __syncwarp();
+}
+
 /* ============================================================================
  * Unified Q4GB10 Weight Dot-Product Device Helpers (BF16 / FP8_ROW / NVFP4)
  * ============================================================================ */
