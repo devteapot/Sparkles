@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <vector>
 
 /* Compile-time exact Inkling-2-Mini dimensions */
 static constexpr uint32_t INK2_H              = 2304u;
@@ -109,6 +110,7 @@ bool                inkling2_engine_is_kv_fp8(const Inkling2Engine* eng);
 Inkling2DenseMode   inkling2_engine_dense_mode(const Inkling2Engine* eng);
 const char*         inkling2_dense_mode_name(Inkling2DenseMode mode);
 bool                inkling2_engine_has_dspark(const Inkling2Engine* eng);
+bool                inkling2_engine_use_suffix(const Inkling2Engine* eng);
 Inkling2DSparkQuant inkling2_engine_dspark_quant(const Inkling2Engine* eng);
 const char*         inkling2_dspark_quant_name(Inkling2DSparkQuant q);
 bool                inkling2_engine_dspark_slot0_valid(const Inkling2Engine* eng);
@@ -141,6 +143,20 @@ bool                   inkling2_engine_restore_snapshot(Inkling2Engine* eng, uin
                                                         const Inkling2StateSnapshot* snap,
                                                         uint32_t restored_pos);
 bool                   inkling2_snapshot_has_dspark(const Inkling2StateSnapshot* snap);
+uint64_t               inkling2_engine_snapshot_fingerprint(const Inkling2Engine* eng);
+bool                   inkling2_engine_serialize_checkpoint(Inkling2Engine* eng,
+                                                            const Inkling2StateSnapshot* snap,
+                                                            const int32_t* pages,
+                                                            uint32_t num_pages,
+                                                            uint32_t token_len,
+                                                            std::vector<uint8_t>& out_payload);
+bool                   inkling2_engine_deserialize_checkpoint(Inkling2Engine* eng,
+                                                              const uint8_t* payload,
+                                                              size_t payload_bytes,
+                                                              Inkling2StateSnapshot* dst_snap,
+                                                              const int32_t* dst_pages,
+                                                              uint32_t num_pages,
+                                                              uint32_t expected_token_len);
 
 /* Execution */
 bool inkling2_engine_prefill_chunk(Inkling2Engine* eng,
@@ -186,8 +202,8 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                                      double* out_verify_ms = nullptr,
                                      bool allow_block_spec = true);
 
-/* Transactional Lossless Multi-Slot Batched DSpark (BLOCK_SPEC, B = 1..max_batch).
- * Splits B > 16 into <= 16-slot verify waves internally so c32 stays 100% on Batched DSpark. */
+/* Transactional Lossless Multi-Slot Batched DSpark + SuffixIndex (BLOCK_SPEC, B = 1..max_batch).
+ * Single-wave B <= 16 x K_ver=8 and single-wave 17 <= B <= 32 x K_ver=4 with on-device greedy accept. */
 bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                                      uint32_t B,
                                      const uint32_t* slot_ids,

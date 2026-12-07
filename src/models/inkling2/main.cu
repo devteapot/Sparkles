@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
         else if (a == "--dspark-fp8") { use_dspark = true; dspark_quant = INK2_DSPARK_FP8; }
         else if (a == "--dspark-nvfp4") { use_dspark = true; dspark_quant = INK2_DSPARK_NVFP4; }
         else if (a == "--suffix-spec") { use_suffix = true; force_suffix_loop = true; }
-        else if (a == "--no-suffix") { use_suffix = false; }
+        else if (a == "--no-suffix" || a == "--no-suffix-spec") { use_suffix = false; }
         else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
             return 2;
