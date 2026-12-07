@@ -1744,6 +1744,37 @@ def run_evaluation(args: argparse.Namespace) -> int:
             bk, cnt_s = tok_spec.split(":", 1)
             strat_counts[bk.strip()] = int(cnt_s.strip())
 
+    rex_ctx = None
+    board = None
+    if getattr(args, "rex", False) or getattr(args, "board_dir", ""):
+        from tools.rex_board import RexBoardContext
+
+        bdir = Path(args.board_dir) if getattr(args, "board_dir", "") else (
+            (Path(args.out_summary).parent if args.out_summary else Path("/tmp/sparkles_eval_board"))
+            / "rex_board"
+        )
+        run_label = args.label or model_name
+        rex_ctx = RexBoardContext(
+            name=f"eval-{backend_name}",
+            preset="eval",
+            board_dir=bdir,
+            enabled=bool(getattr(args, "rex", False)),
+            session=getattr(args, "rex_session", "sparkles"),
+            title=f"Sparkles Eval: {run_label}",
+            query_gpu=True,
+        )
+        board = rex_ctx.__enter__()
+        board.emit_header(
+            title=f"Sparkles Eval: {run_label}",
+            state="RUNNING",
+            done=0,
+            total=len(benchmarks),
+            kpis={"backend": backend_name, "effort": reasoning_effort},
+        )
+        for b in benchmarks:
+            board.emit_row(b, b, done=0, total=1, badge="PENDING")
+
+    eval_ok = False
     try:
         if backend_name == "hf_bf16":
             # Load model once across all requested benchmarks
@@ -1756,6 +1787,11 @@ def run_evaluation(args: argparse.Namespace) -> int:
                 )
                 by_bench_items[b] = b_items
                 all_items.extend(b_items)
+                if board is not None:
+                    board.emit_row(b, b, done=0, total=len(b_items), badge="PENDING")
+            if board is not None:
+                board.emit_header(done=len(existing_by_id), total=len(all_items), state="RUNNING")
+                board.emit_stream(f"Loading BF16 model {args.hf_bf16_model} for {len(all_items)} items...", kind="log", state="RUNNING")
             log(f"Running BF16 PyTorch eval on {len(all_items)} items across {benchmarks} (batch_size={args.batch_size}, effort={reasoning_effort})...")
             t0 = time.perf_counter()
             all_recs = run_hf_bf16_generation(
@@ -1776,17 +1812,37 @@ def run_evaluation(args: argparse.Namespace) -> int:
                 b_wall = sum(float(r.get("latency_s") or 0.0) for r in b_recs)
                 bench_summaries[b] = aggregate_benchmark_results(b, b_recs, b_wall if b_wall > 0 else wall_all)
                 log(f"  [{b}] {bench_summaries[b]['passed']}/{bench_summaries[b]['total']} = {bench_summaries[b]['accuracy_pct']:.2f}%")
+                if board is not None:
+                    bs = bench_summaries[b]
+                    board.emit_row(b, b, done=bs["total"], total=bs["total"], badge="DONE", metrics={"acc": f"{bs['accuracy_pct']:.2f}%", "pass": f"{bs['passed']}/{bs['total']}"})
         else:
+            grand_total = 0
+            per_bench_items: dict[str, list[dict[str, Any]]] = {}
             for b in benchmarks:
                 cap = strat_counts.get(b, args.limit)
-                items = load_benchmark_items(
+                b_items = load_benchmark_items(
                     datasets_dir, b, limit=cap, stratified=(b in strat_counts), seed=args.seed
                 )
+                per_bench_items[b] = b_items
+                grand_total += len(b_items)
+                if board is not None:
+                    pre_done = sum(1 for it in b_items if it["id"] in existing_by_id)
+                    board.emit_row(b, b, done=pre_done, total=len(b_items), badge="PENDING")
+            grand_done = sum(
+                1 for b in benchmarks for it in per_bench_items[b] if it["id"] in existing_by_id
+            )
+            if board is not None:
+                board.emit_header(done=grand_done, total=grand_total, state="RUNNING")
+
+            for b in benchmarks:
+                items = per_bench_items[b]
                 pending = [it for it in items if it["id"] not in existing_by_id]
                 log(
                     f"Running [{b}] ({len(items)} items, {len(pending)} pending, "
                     f"concurrency={args.concurrency}, effort={reasoning_effort}, max_tokens={args.max_tokens})..."
                 )
+                if board is not None:
+                    board.emit_stream(f"[{b}] Starting {len(pending)}/{len(items)} items (c={args.concurrency})", kind="log", state="RUNNING")
                 t0 = time.perf_counter()
                 results_map: dict[str, dict[str, Any]] = {
                     it["id"]: existing_by_id[it["id"]] for it in items if it["id"] in existing_by_id
@@ -1824,15 +1880,35 @@ def run_evaluation(args: argparse.Namespace) -> int:
                     }
 
                 done = len(results_map)
+                comp_toks_b = sum(int(r.get("completion_tokens") or 0) for r in results_map.values())
                 with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
                     futs = [pool.submit(_eval_one, it) for it in pending]
                     for fut in as_completed(futs):
                         rec = fut.result()
                         results_map[rec["id"]] = rec
+                        comp_toks_b += int(rec.get("completion_tokens") or 0)
                         if jsonl_fh is not None:
                             jsonl_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                             jsonl_fh.flush()
                         done += 1
+                        grand_done += 1
+                        if board is not None and (done % 4 == 0 or done == len(items)):
+                            cur_pass = sum(1 for r in results_map.values() if r["passed"])
+                            el = max(1e-3, time.perf_counter() - t0)
+                            tps = comp_toks_b / el
+                            eta = (time.perf_counter() - t_total_0) * max(0, grand_total - grand_done) / max(1, grand_done)
+                            board.emit_row(
+                                b,
+                                b,
+                                done=done,
+                                total=len(items),
+                                badge="RUN",
+                                metrics={"acc": f"{100.0 * cur_pass / done:.1f}%", "pass": f"{cur_pass}/{done}", "tok/s": f"{tps:.0f}"},
+                            )
+                            board.emit_header(done=grand_done, total=grand_total, eta_s=eta, spark=tps, kpis={"active": b, "tok/s": f"{tps:.0f}"})
+                            tag = "PASS" if rec["passed"] else f"FAIL({rec['grade'].get('reason', 'err')})"
+                            snippet = (rec.get("content") or "").replace("\n", " ")[:120]
+                            board.emit_stream(f"[{rec['id']}] {tag} ({rec['completion_tokens']}t): {snippet}", kind="log", state="RUNNING")
                         if done % 40 == 0 or done == len(items):
                             cur_pass = sum(1 for r in results_map.values() if r["passed"])
                             log(f"  [{b}] {done}/{len(items)} done ({cur_pass}/{done} = {100.0 * cur_pass / done:.1f}%)")
@@ -1851,9 +1927,26 @@ def run_evaluation(args: argparse.Namespace) -> int:
                     f"  [{b}] DONE: {bs['passed']}/{bs['total']} = {bs['accuracy_pct']:.2f}%{extra} | "
                     f"{bs['completion_tokens']} tok in {wall:.1f}s ({bs['throughput_tok_s']:.1f} agg tok/s) | errs={bs['errors']}"
                 )
+                if board is not None:
+                    board.emit_row(
+                        b,
+                        b,
+                        done=bs["total"],
+                        total=bs["total"],
+                        badge="PASS" if bs["errors"] == 0 else "WARN",
+                        metrics={"acc": f"{bs['accuracy_pct']:.2f}%", "pass": f"{bs['passed']}/{bs['total']}", "tok/s": f"{bs['throughput_tok_s']:.0f}"},
+                    )
+        eval_ok = True
     finally:
         if jsonl_fh is not None:
             jsonl_fh.close()
+        if rex_ctx is not None:
+            if board is not None and eval_ok:
+                tot_p = sum(bs["passed"] for bs in bench_summaries.values())
+                tot_n = sum(bs["total"] for bs in bench_summaries.values())
+                pct = (100.0 * tot_p / tot_n) if tot_n else 0.0
+                board.emit_header(state="DONE", done=tot_n, total=tot_n, kpis={"pooled": f"{pct:.2f}%", "pass": f"{tot_p}/{tot_n}"})
+            rex_ctx.__exit__(None if eval_ok else RuntimeError, None, None)
 
     total_wall = time.perf_counter() - t_total_0
     if backend_name == "openai_http":
@@ -2095,6 +2188,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--compare-baseline", type=str, default="", help="Reference summary JSON for McNemar comparison")
     ap.add_argument("--candidate", type=str, default="", help="Candidate summary JSON for McNemar comparison")
     ap.add_argument("--compare-out", type=str, default="", help="Optional JSON output path for comparison report")
+
+    # Live Rex board telemetry
+    ap.add_argument("--rex", action="store_true", help="Open a live native Rex 'eval' telemetry board in --rex-session")
+    ap.add_argument("--rex-session", type=str, default="sparkles", help="Target Rex session for --rex (default: sparkles)")
+    ap.add_argument("--board-dir", type=str, default="", help="Optional directory to record board.jsonl for --replay")
     return ap.parse_args(argv)
 
 
