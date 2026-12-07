@@ -27,7 +27,9 @@ static constexpr uint32_t DFLASH2_MAX_TAPS       = 8u;
 static constexpr uint32_t DFLASH2_MAX_TOPK       = 32u;
 static constexpr uint32_t DFLASH2_MAX_BATCH      = 4u;
 static constexpr uint32_t DFLASH2_MAX_TREE       = 16u; /* Max total rows in forked tree verify (anchor + 15 nodes) */
-static constexpr uint32_t DFLASH2_MAX_TREE_CANDS = 23u; /* 23 candidate tree nodes (inline-fork 2-ckpt DFS order) */
+static constexpr uint32_t DFLASH2_MAX_BATCH_W    = 16u; /* Max verify width W=kd+1 for chained batched B=2..4 (kd<=14) */
+static constexpr uint32_t DFLASH2_MAX_BATCH_DRAFT = 14u; /* 7 Step-1 + 7 chained Step-2 drafts for batched B=2..4 */
+static constexpr uint32_t DFLASH2_MAX_TREE_CANDS = 37u; /* 23 Step-1 + 14 chained Step-2 nodes (2-ckpt inline-fork DFS order) */
 static constexpr uint32_t DFLASH2_DEFAULT_SHORTLIST = 65536u; /* L2-resident static BPE shortlist (16.8 MB 1-bit plane0 < 24 MiB L2) */
 static constexpr uint32_t DFLASH2_MAX_SUPP          = 512u;   /* Per-sequence dynamic rare/CJK/code/needle supplement */
 static constexpr uint32_t DFLASH2_SPECIAL_START     = 248044u;
@@ -82,16 +84,24 @@ struct DFlash2DeviceParams {
     uint32_t recommended_kd;                   /* confidence-optimal verify width in [0..num_draft] */
     float    slot0_prob;                       /* top-1 selector softmax probability on draft slot 0 */
     float    best_rate;                        /* expected tok/ms for recommended_kd */
-    /* Multi-branch forked candidate tree (19 nodes in canonical DFS order, sorted by joint prob in tree_order) */
+    /* Multi-branch forked candidate tree (37 nodes in canonical DFS order, sorted by joint prob in tree_order) */
     int32_t  tree_cand_tok[DFLASH2_MAX_TREE_CANDS];
     float    tree_cand_prob[DFLASH2_MAX_TREE_CANDS];
-    int8_t   tree_cand_par[DFLASH2_MAX_TREE_CANDS]; /* parent cid in [-1..18] (-1 = root anchor) */
-    uint8_t  tree_cand_dep[DFLASH2_MAX_TREE_CANDS]; /* depth from root in [1..7] */
+    int8_t   tree_cand_par[DFLASH2_MAX_TREE_CANDS]; /* parent cid in [-1..36] (-1 = root anchor) */
+    uint8_t  tree_cand_dep[DFLASH2_MAX_TREE_CANDS]; /* depth from root in [1..14] */
     uint8_t  tree_order[DFLASH2_MAX_TREE_CANDS];    /* cid permutation sorted by descending joint prob */
-    uint32_t tree_num_cands;                        /* valid entries in tree_cand_* (<= 19) */
+    uint32_t tree_num_cands;                        /* valid entries in tree_cand_* (<= 37) */
     uint32_t tree_opt_T;                            /* unconstrained optimal tree verify T in [1..DFLASH2_MAX_TREE] */
     float    tree_opt_rate;
     uint32_t active_vocab;                          /* active Pass-1 vocab bound (shortlist or full 248K escalation) */
+    /* Chained 2-Step Adaptive DFlash2 (kd = 8..14 inside existing 16-row tree verify) */
+    int32_t  chain_block_ids[DFLASH2_MAX_TREE];     /* [anchor, a1..a7, MASK..MASK] (16 rows for Step-2) */
+    uint32_t chain_allowed;                         /* 1 = tree mode allows Step-2 chaining, 0 = disabled/linear */
+    uint32_t chain_triggered;                       /* 1 = Step-2 ran this cycle, 0 = skipped */
+    float    step1_chain_prob;                      /* Step-1 joint prob P(a1..a7) */
+    float    step1_min_slot_p;                      /* min_{i=0..6} Step-1 slot softmax prob */
+    uint64_t chain_trigger_count;                   /* cumulative Step-2 triggers (device counter) */
+    uint64_t chain_eval_count;                      /* cumulative Step-1 evals with chain_allowed==1 */
 };
 
 struct DFlash2PolicyResult {
@@ -177,40 +187,46 @@ struct DFlash2QsaTreeCommitArgs {
 };
 
 struct DFlash2BatchParams {
-    int32_t  block_ids[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK];     /* [B, 8]: s*8 + [anchor, mask..mask] */
-    int64_t  prefix_len[DFLASH2_MAX_BATCH];                        /* [B] current KV length before anchor */
-    int32_t  draft_tokens[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK];  /* [B, 8]: output draft tokens [s*8 + 0..6] */
-    float    slot_prob[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK];     /* [B, 8]: selector top-1 prob per slot */
-    uint32_t recommended_kd[DFLASH2_MAX_BATCH];                    /* [B] */
-    float    slot0_prob[DFLASH2_MAX_BATCH];                        /* [B] */
-    float    best_rate[DFLASH2_MAX_BATCH];                         /* [B] */
-    uint32_t active_vocab;                                         /* active Pass-1 vocab bound for batch draft */
+    int32_t  block_ids[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK];        /* [B, 8]: s*8 + [anchor, mask..mask] */
+    int64_t  prefix_len[DFLASH2_MAX_BATCH];                           /* [B] current KV length before anchor */
+    int32_t  draft_tokens[DFLASH2_MAX_BATCH * DFLASH2_MAX_BATCH_W];   /* [B, 16]: s*16 + [0..6] Step-1, [7..13] Step-2 */
+    float    slot_prob[DFLASH2_MAX_BATCH * DFLASH2_MAX_BATCH_W];      /* [B, 16]: selector top-1 prob per slot */
+    uint32_t recommended_kd[DFLASH2_MAX_BATCH];                       /* [B] */
+    float    slot0_prob[DFLASH2_MAX_BATCH];                           /* [B] */
+    float    best_rate[DFLASH2_MAX_BATCH];                            /* [B] */
+    uint32_t active_vocab;                                            /* active Pass-1 vocab bound for batch draft */
+    /* Chained 2-Step Adaptive Batched DFlash2 (kd = 8..14 for CLI B=2..4) */
+    int32_t  chain_block_ids[DFLASH2_MAX_BATCH * DFLASH2_MAX_BATCH_W];/* [B, 16]: s*16 + [anchor, a1..a7, MASK*8] */
+    uint32_t chain_allowed;                                           /* 1 = allow batched Step-2, 0 = kd<=7 only */
+    uint32_t chain_triggered;                                         /* 1 = batched Step-2 ran this cycle */
+    uint64_t chain_trigger_count;
+    uint64_t chain_eval_count;
 };
 
 struct DFlash2BatchVerifyState {
-    int32_t  vtoks[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK];      /* step-major: [d * B + s] */
-    int32_t  ver_argmax[DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK]; /* step-major: [d * B + s] */
+    int32_t  vtoks[DFLASH2_MAX_BATCH * DFLASH2_MAX_BATCH_W];          /* step-major: [d * B + s], d in [0..14] */
+    int32_t  ver_argmax[DFLASH2_MAX_BATCH * DFLASH2_MAX_BATCH_W];     /* step-major: [d * B + s] */
     uint32_t pos0[DFLASH2_MAX_BATCH];
     uint32_t n_acc[DFLASH2_MAX_BATCH];
     int32_t  bonus_tok[DFLASH2_MAX_BATCH];
     uint32_t kd;
     uint32_t B;
-    float    pred_exp_acc;                                      /* total expected accepted draft tokens across active sessions */
+    float    pred_exp_acc;                                            /* total expected accepted draft tokens across active sessions */
 };
 
 struct DFlash2BatchSwitchInput {
     uint32_t B;
-    uint32_t active_mask;                                       /* bit s set if session s is active */
+    uint32_t active_mask;                                             /* bit s set if session s is active */
     uint32_t kd_min;
     uint32_t kd_max;
-    uint32_t use_dflash2;                                       /* 1 = read drafts/probs from d_batch_params, 0 = suffix only */
-    uint32_t gdn_state_bf16;                                    /* 1 = calibrated BF16-GDN cost curve */
-    float    prob_cal;                                          /* online EWMA calibration multiplier */
+    uint32_t use_dflash2;                                             /* 1 = read drafts/probs from d_batch_params, 0 = suffix only */
+    uint32_t gdn_state_bf16;                                          /* 1 = calibrated BF16-GDN cost curve */
+    float    prob_cal;                                                /* online EWMA calibration multiplier */
     uint32_t pos0[DFLASH2_MAX_BATCH];
     int32_t  anchor_toks[DFLASH2_MAX_BATCH];
     uint32_t has_suffix[DFLASH2_MAX_BATCH];
     uint32_t suffix_cnt[DFLASH2_MAX_BATCH];
-    int32_t  suffix_toks[DFLASH2_MAX_BATCH][DFLASH2_MAX_DRAFT];
+    int32_t  suffix_toks[DFLASH2_MAX_BATCH][DFLASH2_MAX_BATCH_DRAFT];
 };
 
 struct DFlash2State;
@@ -263,12 +279,20 @@ bool dflash2_commit_taps_session(
     int64_t start_pos,
     cudaStream_t stream);
 
-/* Batched B in [2, 4] DFlash2 draft pass (weight-shared SM121 TC + CUDA Graph). */
+/* Batched B in [2, 4] DFlash2 draft pass (weight-shared SM121 TC + CUDA Graph).
+ * When allow_chain is true, conditionally executes chained Step-2 on GPU via CUDA 13.5 IF graph. */
 bool dflash2_propose_batch(
     DFlash2State* st,
     uint32_t B,
     const int32_t* h_anchor_tokens,
     const int64_t* h_prefix_lens,
+    cudaStream_t stream,
+    bool allow_chain = false);
+
+void dflash2_get_batch_chain_stats(
+    DFlash2State* st,
+    uint64_t* out_triggers,
+    uint64_t* out_evals,
     cudaStream_t stream);
 
 bool dflash2_read_batch_drafts_and_policy(
@@ -285,7 +309,8 @@ bool dflash2_commit_taps_batch_from_vst(
     uint32_t B,
     uint32_t kd,
     cudaStream_t stream,
-    bool prep_next_draft = false);
+    bool prep_next_draft = false,
+    bool allow_chain = false);
 
 /* Launch captured B-session draft pass directly (when d_batch_params was already populated on GPU). */
 bool dflash2_launch_draft_batch_only(DFlash2State* st, uint32_t B, cudaStream_t stream);
@@ -301,12 +326,23 @@ void launch_dflash2_batch_switch_select_prep(
 #endif
 
 /* Run 5-layer DFlash2 draft pass (uses captured CUDA Graph when enabled).
- * Writes drafted tokens into dflash2_draft_tokens_dev(st) [0..num_draft-1]. */
+ * Writes drafted tokens into dflash2_draft_tokens_dev(st) [0..num_draft-1].
+ * When allow_chain is true and chained 2-step drafting is enabled, conditionally runs Step-2 on GPU. */
 bool dflash2_propose(
     DFlash2State* st,
     int32_t anchor_token,
     int64_t prefix_len,
+    cudaStream_t stream,
+    bool allow_chain = false);
+
+/* Query chained 2-step DFlash2 enablement & cumulative GPU trigger counters. */
+bool dflash2_chain_enabled(const DFlash2State* st);
+void dflash2_get_chain_stats(
+    DFlash2State* st,
+    uint64_t* out_triggers,
+    uint64_t* out_evals,
     cudaStream_t stream);
+void dflash2_reset_chain_stats(DFlash2State* st, cudaStream_t stream);
 
 /* Access device pointer to drafted tokens [DFLASH2_MAX_BLOCK] and host pinned readback helpers. */
 const int32_t* dflash2_draft_tokens_dev(const DFlash2State* st);

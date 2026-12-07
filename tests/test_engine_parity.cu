@@ -3593,6 +3593,398 @@ static bool test_svec_activation_steering_parity() {
     return true;
 }
 
+/* ============================================================================
+ * Test 13: Chained 2-Step Adaptive DFlash2 Drafting (kd=10..15, T<=16) Parity
+ *   Verifies:
+ *     - c1 16-branch Tree SWITCH Graph + CUDA 13.5 Conditional IF Step-2
+ *       is 100% bit-exact vs plain T=1 decode, unchained DFlash2, and Eager.
+ *     - Step-2 extends draft horizon past kd=7 (T > 8, drafted/cycle > 7)
+ *       without polluting persistent DFlash2 kv_ring across rejections.
+ *     - Paged-KV serving c1 (qwen4_engine_spec_step_slot0) has 0 lazy graph
+ *       captures, 100% greedy parity, and exact Graph vs Eager stochastic
+ *       rejection sampling parity.
+ *     - Batched B=2 chained DFlash2 (kd <= 14) has 100% bit-exact parity
+ *       vs plain T=1 decode in both CUDA Graph SWITCH and Eager modes.
+ * ============================================================================ */
+static bool write_synthetic_dflash2_dir(
+    const std::string& dir,
+    uint32_t E, uint32_t V,
+    const std::vector<uint32_t>& target_layer_ids,
+    uint32_t seed)
+{
+    std::string mk_cmd = "mkdir -p " + dir;
+    if (system(mk_cmd.c_str()) != 0) return false;
+
+    const uint32_t num_layers = 2u;
+    const uint32_t inter      = 256u;
+    const uint32_t q_heads    = 16u;
+    const uint32_t kv_heads   = 2u;
+    const uint32_t head_dim   = 128u;
+    const uint32_t q_dim      = q_heads * head_dim;
+    const uint32_t kv_dim     = kv_heads * head_dim;
+    const uint32_t block_size = 8u;
+    const uint32_t mask_id    = V - 7u;
+    const uint32_t conv_k     = 2u;
+    const uint32_t conv_grp   = 16u;
+    const uint32_t conv_out   = 2u * conv_k * (E / conv_grp);
+    const uint32_t sel_rank   = 16u;
+    const uint32_t sel_topk   = 16u;
+    const uint32_t tap_cols   = (uint32_t)target_layer_ids.size() * E;
+
+    /* 1. Write config.json */
+    {
+        FILE* fp = fopen((dir + "/config.json").c_str(), "wb");
+        if (!fp) return false;
+        fprintf(fp,
+            "{\n"
+            "  \"hidden_size\": %u,\n"
+            "  \"intermediate_size\": %u,\n"
+            "  \"num_hidden_layers\": %u,\n"
+            "  \"num_attention_heads\": %u,\n"
+            "  \"num_key_value_heads\": %u,\n"
+            "  \"head_dim\": %u,\n"
+            "  \"vocab_size\": %u,\n"
+            "  \"sliding_window\": 128,\n"
+            "  \"use_sliding_window\": true,\n"
+            "  \"is_causal\": true,\n"
+            "  \"rms_norm_eps\": 1e-6,\n"
+            "  \"rope_theta\": 10000000.0,\n"
+            "  \"block_size\": %u,\n"
+            "  \"dflash_config\": {\n"
+            "    \"block_size\": %u,\n"
+            "    \"mask_token_id\": %u,\n"
+            "    \"conv_kernel_size\": %u,\n"
+            "    \"conv_group_size\": %u,\n"
+            "    \"selector_rank\": %u,\n"
+            "    \"selector_top_k\": %u,\n"
+            "    \"output_multiplier\": 200.0,\n"
+            "    \"final_logit_softcapping\": 0.0,\n"
+            "    \"shift_label\": false,\n"
+            "    \"target_layer_ids\": [",
+            E, inter, num_layers, q_heads, kv_heads, head_dim, V,
+            block_size, block_size, mask_id, conv_k, conv_grp, sel_rank, sel_topk);
+        for (size_t i = 0; i < target_layer_ids.size(); ++i) {
+            fprintf(fp, "%s%u", i ? ", " : "", target_layer_ids[i]);
+        }
+        fprintf(fp, "]\n  }\n}\n");
+        fclose(fp);
+    }
+
+    /* 2. Build multi-tensor BF16 model.safetensors */
+    struct TensorRec {
+        std::string name;
+        std::vector<uint64_t> shape;
+        std::vector<uint16_t> data;
+    };
+    std::vector<TensorRec> recs;
+    std::mt19937 rng(seed);
+
+    auto add_rand = [&](const std::string& name, std::vector<uint64_t> shape, float scale) {
+        size_t n = 1;
+        for (uint64_t d : shape) n *= (size_t)d;
+        std::vector<float> vf = rand_vec(rng, n, scale);
+        TensorRec r{name, shape, std::vector<uint16_t>(n)};
+        for (size_t i = 0; i < n; ++i) r.data[i] = f32_to_bf16_bits(vf[i]);
+        recs.push_back(std::move(r));
+    };
+    auto add_const = [&](const std::string& name, std::vector<uint64_t> shape, float val) {
+        size_t n = 1;
+        for (uint64_t d : shape) n *= (size_t)d;
+        uint16_t bv = f32_to_bf16_bits(val);
+        recs.push_back(TensorRec{name, shape, std::vector<uint16_t>(n, bv)});
+    };
+
+    add_rand("fc.weight", {E, tap_cols}, 1.0f / sqrtf((float)tap_cols));
+    add_const("hidden_norm.weight", {E}, 1.0f);
+    /* Boost final norm so synthetic DFlash2 logits are sharp (top-1 p > 0.90),
+     * ensuring Step-2 triggers naturally and adaptive selector chooses kd > 7! */
+    add_const("norm.weight", {E}, 2.0f);
+    add_rand("candidate_selector.hidden_projection.weight", {sel_rank, E}, 0.25f / sqrtf((float)E));
+    add_rand("candidate_selector.predecessor_codebook", {V, sel_rank}, 0.25f);
+    add_rand("candidate_selector.successor_codebook",   {V, sel_rank}, 0.25f);
+
+    for (uint32_t l = 0; l < num_layers; ++l) {
+        const std::string pfx = "layers." + std::to_string(l) + ".";
+        add_const(pfx + "input_layernorm.weight", {E}, 1.0f);
+        add_const(pfx + "post_attention_layernorm.weight", {E}, 1.0f);
+        add_const(pfx + "self_attn.q_norm.weight", {head_dim}, 1.0f);
+        add_const(pfx + "self_attn.k_norm.weight", {head_dim}, 1.0f);
+        add_rand(pfx + "self_attn.q_proj.weight", {q_dim, E},  0.5f / sqrtf((float)E));
+        add_rand(pfx + "self_attn.k_proj.weight", {kv_dim, E}, 0.5f / sqrtf((float)E));
+        add_rand(pfx + "self_attn.v_proj.weight", {kv_dim, E}, 0.5f / sqrtf((float)E));
+        add_rand(pfx + "self_attn.o_proj.weight", {E, q_dim},  0.5f / sqrtf((float)q_dim));
+        add_rand(pfx + "mlp.gate_proj.weight", {inter, E}, 0.5f / sqrtf((float)E));
+        add_rand(pfx + "mlp.up_proj.weight",   {inter, E}, 0.5f / sqrtf((float)E));
+        add_rand(pfx + "mlp.down_proj.weight", {E, inter}, 0.5f / sqrtf((float)inter));
+        add_rand(pfx + "attention_conv.base_kernel", {2u, conv_k, E}, 0.1f);
+        add_rand(pfx + "attention_conv.kernel_projection.weight", {conv_out, E}, 0.1f / sqrtf((float)E));
+        add_rand(pfx + "mlp_conv.base_kernel", {2u, conv_k, E}, 0.1f);
+        add_rand(pfx + "mlp_conv.kernel_projection.weight", {conv_out, E}, 0.1f / sqrtf((float)E));
+    }
+
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < recs.size(); ++i) {
+        const auto& r = recs[i];
+        const uint64_t nbytes = (uint64_t)r.data.size() * 2ull;
+        if (i > 0) hdr += ",";
+        hdr += "\"" + r.name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t d = 0; d < r.shape.size(); ++d) {
+            if (d > 0) hdr += ",";
+            hdr += std::to_string(r.shape[d]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+        off += nbytes;
+    }
+    hdr += "}";
+
+    FILE* fp = fopen((dir + "/model.safetensors").c_str(), "wb");
+    if (!fp) return false;
+    uint64_t hlen = (uint64_t)hdr.size();
+    bool ok = (fwrite(&hlen, 8, 1, fp) == 1) && (fwrite(hdr.data(), 1, hdr.size(), fp) == hdr.size());
+    for (const auto& r : recs) {
+        if (!ok) break;
+        ok = (fwrite(r.data.data(), 2, r.data.size(), fp) == r.data.size());
+    }
+    fclose(fp);
+    return ok;
+}
+
+static bool test_chained_dflash2_parity() {
+    printf("[13] Chained 2-Step Adaptive DFlash2 (kd=10..15, T<=16) parity...\n");
+
+    Qwen4Config c = make_tiny_config();
+    /* Production E=2048 width (matches DFlash2 d2048 lm_head) + GQA8 D=256 (16-branch Tree SWITCH) */
+    c.hidden_size    = 2048u;
+    c.hc_lowrank     = 64u;
+    c.num_attn_heads = 8u;
+    c.num_kv_heads   = 1u;
+    c.head_dim       = 256u;
+    c.n_rot          = 64u;
+    c.num_experts    = 8u;
+    c.num_experts_per_tok = 2u;
+    c.moe_ff         = 128u;
+    c.shared_ff      = 128u;
+    c.ple_layer_id        = 1;
+    c.ple_heads_per_ngram = 16u; /* 2 * 16 = 32 heads * 64 = 2048 = E */
+    c.ple_row_dim         = 64u;
+    c.has_mtp        = false;
+    c.eos_token_id_0 = 510;
+    c.eos_token_id_1 = 511;
+
+    RefModel m = build_synthetic_model(c, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, true, 1515u);
+    const std::string df_dir = "/tmp/test_chained_dflash2_" + std::to_string((int)getpid());
+    assert(write_synthetic_dflash2_dir(df_dir, c.hidden_size, c.vocab_size, {0u, 3u}, 1516u));
+
+    const std::vector<int32_t> prompt0 = {5, 17, 42, 99, 123, 7, 88, 201, 13, 77, 31, 64};
+    const std::vector<int32_t> prompt1 = {19, 3, 144, 55, 29, 81, 210, 4, 62, 18, 95, 11};
+    const uint32_t N_GEN = 24u;
+
+    /* 13A. Ground truth plain T=1 decode (no DFlash2, eager) */
+    std::vector<int32_t> ref_out0, ref_out1;
+    {
+        Qwen4RuntimeOptions o{};
+        o.max_ctx = 256u; o.max_batch = 1u; o.prefill_chunk = 64u;
+        o.use_cuda_graph = false; o.greedy = true;
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(m, o, ptrs);
+        assert(eng != nullptr);
+        assert(qwen4_engine_generate(eng, prompt0, N_GEN, ref_out0));
+        assert(qwen4_engine_generate(eng, prompt1, N_GEN, ref_out1));
+        assert(ref_out0.size() == N_GEN && ref_out1.size() == N_GEN);
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+    }
+
+    auto run_c1_df = [&](bool chain_on, bool use_graph, const std::vector<int32_t>& pr,
+                         std::vector<int32_t>& out, Qwen4BenchStats& st_out) {
+        setenv("SPARKLES_DFLASH2_CHAIN", chain_on ? "1" : "0", 1);
+        setenv("SPARKLES_DFLASH2_CHAIN_THRESH", "0.0", 1);
+        Qwen4RuntimeOptions o{};
+        o.max_ctx          = 256u;
+        o.max_batch        = 1u;
+        o.prefill_chunk    = 64u;
+        o.use_cuda_graph   = use_graph;
+        o.greedy           = true;
+        o.dflash2_dir          = df_dir;
+        o.dflash2_adaptive     = true;
+        o.dflash2_tree_cap     = 16;
+        o.dflash2_mtp_fallback = 0;
+        std::vector<void*> ptrs;
+        Qwen4Engine* eng = upload_ref_model(m, o, ptrs);
+        assert(eng != nullptr);
+        /* Run twice to also verify zero persistent kv_ring pollution across resets/rejections */
+        std::vector<int32_t> out_first;
+        assert(qwen4_engine_generate(eng, pr, N_GEN, out_first, &st_out));
+        assert(qwen4_engine_generate(eng, pr, N_GEN, out, &st_out));
+        assert(out_first == out);
+        qwen4_engine_free(eng);
+        for (void* p : ptrs) cudaFree(p);
+    };
+
+    auto cleanup_df_dir = [&]() {
+        unlink((df_dir + "/config.json").c_str());
+        unlink((df_dir + "/model.safetensors").c_str());
+        rmdir(df_dir.c_str());
+    };
+
+    /* 13B. c1 Unchained vs Chained (Eager + CUDA 13.5 IF/SWITCH Graph) bit-exact parity */
+    std::vector<int32_t> out_unchain, out_chain_eager, out_chain_graph;
+    Qwen4BenchStats st_unchain{}, st_eager{}, st_graph{};
+    run_c1_df(false, true,  prompt0, out_unchain,     st_unchain);
+    run_c1_df(true,  false, prompt0, out_chain_eager, st_eager);
+    run_c1_df(true,  true,  prompt0, out_chain_graph, st_graph);
+
+    const double avg_draft_unchain = st_unchain.mtp_cycles > 0 ? (double)st_unchain.mtp_drafted / (double)st_unchain.mtp_cycles : 0.0;
+    const double avg_draft_graph   = st_graph.mtp_cycles > 0 ? (double)st_graph.mtp_drafted / (double)st_graph.mtp_cycles : 0.0;
+    printf("  c1 Tree SWITCH: unchained=%s (%.2f/cyc) chain_eager=%s chain_graph=%s (%.2f/cyc, cycles=%llu)\n",
+           (out_unchain == ref_out0) ? "EXACT" : "DIFF", avg_draft_unchain,
+           (out_chain_eager == ref_out0) ? "EXACT" : "DIFF",
+           (out_chain_graph == ref_out0) ? "EXACT" : "DIFF",
+           avg_draft_graph, (unsigned long long)st_graph.mtp_cycles);
+    if (out_unchain != ref_out0 || out_chain_eager != ref_out0 || out_chain_graph != ref_out0) {
+        fprintf(stderr, "FAIL: c1 chained DFlash2 greedy parity mismatch!\n");
+        cleanup_df_dir();
+        return false;
+    }
+    if (!(st_graph.mtp_drafted > st_unchain.mtp_drafted)) {
+        fprintf(stderr, "FAIL: expected chained Step-2 to extend drafted tokens beyond unchained (%llu vs %llu)\n",
+                (unsigned long long)st_graph.mtp_drafted, (unsigned long long)st_unchain.mtp_drafted);
+        cleanup_df_dir();
+        return false;
+    }
+
+    /* 13C. Paged-KV serving c1 (qwen4_engine_spec_step_slot0): 0 lazy captures, exact greedy + stochastic parity */
+    {
+        setenv("SPARKLES_DFLASH2_CHAIN", "1", 1);
+        setenv("SPARKLES_DFLASH2_CHAIN_THRESH", "0.0", 1);
+        auto run_srv_c1 = [&](bool use_graph, const Qwen4SamplingParams& sp,
+                              std::vector<int32_t>& out_toks, uint64_t* out_lazy, uint64_t* out_max_d) {
+            Qwen4RuntimeOptions o{};
+            o.max_ctx          = 256u;
+            o.max_batch        = 2u;
+            o.prefill_chunk    = 64u;
+            o.paged_kv         = true;
+            o.kv_pool_pages    = 64u;
+            o.use_cuda_graph   = use_graph;
+            o.greedy           = (sp.temperature <= 0.0f);
+            o.dflash2_dir          = df_dir;
+            o.dflash2_adaptive     = true;
+            o.dflash2_tree_cap     = 16;
+            o.dflash2_mtp_fallback = 0;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(m, o, ptrs);
+            assert(eng != nullptr);
+            if (use_graph) {
+                double wms = 0.0;
+                assert(qwen4_engine_warmup_serving_graphs(eng, &wms));
+                assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+            }
+            qwen4_engine_reset_session(eng, 0u);
+            std::vector<int32_t> pages = {31, 17, 45, 9, 23, 51, 12, 38, 6, 40, 19, 27, 3, 55, 14, 29};
+            assert(qwen4_engine_set_session_pages(eng, 0u, pages.data(), (uint32_t)pages.size()));
+            int32_t cur = 0;
+            assert(qwen4_engine_prefill_chunk(eng, 0u, prompt0.data(), (uint32_t)prompt0.size(), true, &sp, &cur, true));
+            out_toks.clear();
+            out_toks.push_back(cur);
+            uint64_t max_d = 0ull;
+            while (out_toks.size() < N_GEN) {
+                std::vector<int32_t> step_em;
+                uint64_t sd = 0ull, sa = 0ull;
+                const uint32_t rem = N_GEN - (uint32_t)out_toks.size();
+                assert(qwen4_engine_spec_step_slot0(eng, cur, rem, false, true, step_em, &sd, &sa, &sp));
+                assert(!step_em.empty());
+                if (sd > max_d) max_d = sd;
+                for (int32_t t : step_em) {
+                    out_toks.push_back(t);
+                    cur = t;
+                }
+            }
+            if (out_lazy)  *out_lazy  = qwen4_engine_lazy_graph_captures(eng);
+            if (out_max_d) *out_max_d = max_d;
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        };
+
+        Qwen4SamplingParams sp_greedy{};
+        sp_greedy.temperature = 0.0f;
+        std::vector<int32_t> srv_greedy;
+        uint64_t lazy_g = 99ull, max_d_g = 0ull;
+        run_srv_c1(true, sp_greedy, srv_greedy, &lazy_g, &max_d_g);
+
+        Qwen4SamplingParams sp_stoch{};
+        sp_stoch.temperature = 0.8f;
+        sp_stoch.top_p       = 0.95f;
+        sp_stoch.seed        = 12345ull;
+        std::vector<int32_t> srv_stoch_e, srv_stoch_g;
+        uint64_t lazy_s = 99ull;
+        run_srv_c1(false, sp_stoch, srv_stoch_e, nullptr, nullptr);
+        run_srv_c1(true,  sp_stoch, srv_stoch_g, &lazy_s, nullptr);
+
+        printf("  c1 Paged-KV serving: greedy=%s max_drafted=%llu lazy_g=%llu stoch_graph_vs_eager=%s lazy_s=%llu\n",
+               (srv_greedy == ref_out0) ? "EXACT" : "DIFF",
+               (unsigned long long)max_d_g, (unsigned long long)lazy_g,
+               (srv_stoch_e == srv_stoch_g) ? "EXACT" : "DIFF",
+               (unsigned long long)lazy_s);
+        if (srv_greedy != ref_out0 || lazy_g != 0ull || max_d_g <= 7ull ||
+            srv_stoch_e != srv_stoch_g || lazy_s != 0ull) {
+            fprintf(stderr, "FAIL: c1 paged-KV serving chained DFlash2 check failed!\n");
+            cleanup_df_dir();
+            return false;
+        }
+    }
+
+    /* 13D. Batched B=2 Chained DFlash2 (kd <= 14, T <= 30) Graph SWITCH vs Eager vs T=1 parity */
+    {
+        setenv("SPARKLES_DFLASH2_CHAIN", "1", 1);
+        setenv("SPARKLES_DFLASH2_CHAIN_THRESH", "0.0", 1);
+        auto run_b2 = [&](bool use_df, bool chain_on, bool use_graph, std::vector<std::vector<int32_t>>& outs, Qwen4BenchStats& bst) {
+            setenv("SPARKLES_DFLASH2_CHAIN", chain_on ? "1" : "0", 1);
+            setenv("SPARKLES_DFLASH2_CHAIN_THRESH", "0.0", 1);
+            Qwen4RuntimeOptions o{};
+            o.max_ctx              = 256u;
+            o.max_batch            = 2u;
+            o.prefill_chunk        = 64u;
+            o.use_cuda_graph       = use_graph;
+            o.greedy               = true;
+            o.dflash2_dir          = use_df ? df_dir : "";
+            o.dflash2_adaptive     = false; /* Force kd=14 (T=30) on B=2 to stress full chained horizon */
+            o.dflash2_mtp_fallback = 0;
+            std::vector<void*> ptrs;
+            Qwen4Engine* eng = upload_ref_model(m, o, ptrs);
+            assert(eng != nullptr);
+            std::vector<std::vector<int32_t>> prompts = {prompt0, prompt1};
+            assert(qwen4_engine_generate_batch(eng, prompts, N_GEN, outs, &bst));
+            qwen4_engine_free(eng);
+            for (void* p : ptrs) cudaFree(p);
+        };
+
+        std::vector<std::vector<int32_t>> b2_plain, b2_unchain, b2_eager, b2_graph;
+        Qwen4BenchStats bst_p{}, bst_u{}, bst_e{}, bst_g{};
+        run_b2(false, false, false, b2_plain,   bst_p);
+        run_b2(true,  false, true,  b2_unchain, bst_u);
+        run_b2(true,  true,  false, b2_eager,   bst_e);
+        run_b2(true,  true,  true,  b2_graph,   bst_g);
+        const double b2_draft_cyc = bst_g.mtp_cycles > 0 ? (double)bst_g.mtp_drafted / (double)bst_g.mtp_cycles : 0.0;
+        const bool ok_e = (b2_eager.size() == 2u && b2_eager == b2_plain);
+        const bool ok_g = (b2_graph.size() == 2u && b2_graph == b2_plain && b2_graph == b2_unchain);
+        printf("  B=2 Chained SWITCH: vs_b2plain=%s vs_b2unchain=%s eager_vs_graph=%s drafted/cyc=%.2f\n",
+               (b2_graph == b2_plain) ? "EXACT" : "DIFF",
+               (b2_graph == b2_unchain) ? "EXACT" : "DIFF",
+               (b2_eager == b2_graph) ? "EXACT" : "DIFF", b2_draft_cyc);
+        if (!ok_e || !ok_g || !(b2_draft_cyc > 7.5)) {
+            fprintf(stderr, "FAIL: B=2 chained DFlash2 parity/horizon check failed!\n");
+            cleanup_df_dir();
+            return false;
+        }
+    }
+
+    unsetenv("SPARKLES_DFLASH2_CHAIN");
+    unsetenv("SPARKLES_DFLASH2_CHAIN_THRESH");
+    cleanup_df_dir();
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -3607,6 +3999,7 @@ int main() {
     if (!test_kv_nvfp4_parity()) return 1;
     if (!test_paged_kv_nvfp4_parity()) return 1;
     if (!test_svec_activation_steering_parity()) return 1;
+    if (!test_chained_dflash2_parity()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }
