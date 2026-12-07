@@ -41,9 +41,10 @@ public:
 
     std::vector<HealthField> extra_health_fields() const override {
         std::vector<HealthField> fields;
-        fields.reserve(11u);
+        fields.reserve(12u);
         fields.push_back(HealthField::make_bool("kv_fp8", qwen4_engine_is_kv_fp8(eng_)));
         fields.push_back(HealthField::make_bool("kv_nvfp4", qwen4_engine_is_kv_nvfp4(eng_)));
+        fields.push_back(HealthField::make_bool("ple_disk", qwen4_engine_is_ple_disk(eng_)));
         fields.push_back(HealthField::make_bool("dflash2", qwen4_engine_has_dflash2(eng_)));
         fields.push_back(HealthField::make_bool("dflash2_nvfp4", qwen4_engine_has_dflash2_nvfp4(eng_)));
         fields.push_back(HealthField::make_bool("dflash2_tree", qwen4_engine_has_dflash2_tree(eng_)));
@@ -363,8 +364,15 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         } else if (a == "--ple-fp8") {
             out.opts.ple_fp8 = true;
             no_ple_fp8 = false;
+        } else if (a == "--ple-disk") {
+            out.opts.ple_disk = true;
+            out.opts.ple_fp8 = true;
+            no_ple_fp8 = false;
+        } else if (a == "--no-ple-disk") {
+            out.opts.ple_disk = false;
         } else if (a == "--no-ple-fp8") {
             out.opts.ple_fp8 = false;
+            out.opts.ple_disk = false;
             out.opts.ple_fp8_file.clear();
             no_ple_fp8 = true;
         } else if (a == "--kv-fp8") {
@@ -498,6 +506,7 @@ public:
             "Qwen4 Backend Options (--arch qwen4, canonical flagship stack ON by default):\n"
             "  --ple-dir <dir>              HF safetensors dir for external PLE shards\n"
             "  --ple-fp8-file <path>        Pre-baked PLEFP8 binary file (auto-discovered next to --model / models/)\n"
+            "  --ple-disk / --no-ple-disk   Stream FP8 PLE rows on demand from disk (-20.5 GiB UMA, default: OFF)\n"
             "  --ple-fp8 / --no-ple-fp8     Enable/disable FP8 E4M3 PLE table\n"
             "  --kv-nvfp4 / --no-kv-nvfp4   QAT-native NVFP4 QSA KV cache (default: ON)\n"
             "  --kv-fp8 / --no-kv-fp8       Switch to FP8 E4M3 KV cache (or FP16 with --no-kv-fp8)\n"
@@ -560,10 +569,11 @@ public:
         const char* kv_mode = parsed.opts.kv_nvfp4 ? "nvfp4" : (parsed.opts.kv_fp8 ? "fp8" : "fp16");
         fprintf(stderr,
                 "[sparkles_server] Loading model %s (arch=qwen4, max_batch=%u, max_ctx=%u, paged_kv=%d, "
-                "kv=%s, idx_fp8=%d, gdn=%s, dflash2=%d, tree=%d, suffix=%d, mtp=%u)...\n",
+                "kv=%s, idx_fp8=%d, gdn=%s, ple_disk=%d, dflash2=%d, tree=%d, suffix=%d, mtp=%u)...\n",
                 common.model_path.c_str(), parsed.opts.max_batch, parsed.opts.max_ctx,
                 parsed.opts.paged_kv ? 1 : 0, kv_mode, parsed.opts.indexer_fp8 ? 1 : 0,
                 parsed.opts.gdn_state_bf16 ? "bf16" : "fp32",
+                parsed.opts.ple_disk ? 1 : 0,
                 !parsed.opts.dflash2_dir.empty() ? 1 : 0,
                 (!parsed.opts.dflash2_dir.empty() && parsed.opts.dflash2_tree_cap != 0) ? 1 : 0,
                 parsed.opts.suffix_spec ? 1 : 0, parsed.opts.mtp_depth);

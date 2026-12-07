@@ -67,6 +67,7 @@ static void print_usage(const char* prog) {
         "  --model <path>           Path to Q4GB10 v1 model file (required)\n"
         "  --ple-dir <dir>          HF safetensors directory for external PLE shards\n"
         "  --ple-fp8-file <path>    Pre-baked PLEFP8 binary file (skips BF16 shards & GPU quant)\n"
+        "  --ple-disk               Stream FP8 PLE rows on demand from --ple-fp8-file (-20.5 GiB UMA)\n"
         "  --save-ple-fp8 <path>    Convert BF16 PLE shards in --ple-dir once on GPU to PLEFP8 file\n"
         "  --ple-host-mapped        Map PLE table via cudaHostAllocMapped instead of cudaMalloc\n"
         "  --ple-fp8                Quantize resident PLE table on-GPU to FP8 E4M3 + FP16 row scales (-20 GiB RAM)\n"
@@ -157,6 +158,9 @@ int main(int argc, char** argv) {
             ple_dir = need(a);
         } else if (strcmp(a, "--ple-fp8-file") == 0) {
             opts.ple_fp8_file = need(a);
+            opts.ple_fp8 = true;
+        } else if (strcmp(a, "--ple-disk") == 0) {
+            opts.ple_disk = true;
             opts.ple_fp8 = true;
         } else if (strcmp(a, "--save-ple-fp8") == 0) {
             save_ple_fp8_path = need(a);
