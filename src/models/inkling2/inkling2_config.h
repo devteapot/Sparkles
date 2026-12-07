@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string>
 #include <vector>
 
 /* Compile-time exact Inkling-2-Mini dimensions */
@@ -76,17 +77,18 @@ enum Inkling2DSparkQuant : uint8_t {
 };
 
 struct Inkling2RuntimeOptions {
-    uint32_t            max_batch      = 1u;
-    uint32_t            max_ctx        = 16384u;
-    uint32_t            prefill_chunk  = 1024u;
-    bool                paged_kv       = false;
-    uint32_t            kv_pool_pages  = 0u;
-    bool                use_cuda_graph = true;
-    bool                kv_fp8         = false; /* Phase 0B default BF16 for exact parity */
-    Inkling2DenseMode   dense_mode     = INK2_DENSE_BF16;
-    bool                use_dspark     = false;
-    Inkling2DSparkQuant dspark_quant   = INK2_DSPARK_FP8;
-    bool                use_suffix     = true;
+    uint32_t                 max_batch      = 1u;
+    uint32_t                 max_ctx        = 16384u;
+    uint32_t                 prefill_chunk  = 1024u;
+    bool                     paged_kv       = false;
+    uint32_t                 kv_pool_pages  = 0u;
+    bool                     use_cuda_graph = true;
+    bool                     kv_fp8         = false; /* Phase 0B default BF16 for exact parity */
+    Inkling2DenseMode        dense_mode     = INK2_DENSE_BF16;
+    bool                     use_dspark     = false;
+    Inkling2DSparkQuant      dspark_quant   = INK2_DSPARK_FP8;
+    bool                     use_suffix     = true;
+    std::vector<std::string> steering_vec_paths; /* Up to 8 preloaded .svec files (num_layers=48, H=2304) */
 };
 
 struct Inkling2Engine;
@@ -220,6 +222,17 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
 /* Adaptive batched speculation (B >= 8) state inspection & deterministic testing controls */
 float inkling2_engine_batch_spec_ema_emit(const Inkling2Engine* eng);
 void  inkling2_engine_set_batch_spec_adaptive_state(Inkling2Engine* eng, float ema_emit, uint32_t probe_ctr);
+
+/* Runtime .svec activation steering (num_layers=48, H=2304) */
+const std::vector<sparkles::SteeringVectorInfo>& inkling2_engine_steering_vectors(const Inkling2Engine* eng);
+bool inkling2_engine_load_steering_vec(Inkling2Engine* eng, const char* svec_path, std::string* err = nullptr);
+void inkling2_engine_set_slot_steering(Inkling2Engine* eng,
+                                       uint32_t sess,
+                                       int32_t vector_id,
+                                       float proj_scale,
+                                       float add_scale,
+                                       bool active,
+                                       bool prefill_active = false);
 
 /* Diagnostic / oracle verification: prefill tokens[0..T-1] on slot 0 and dump FP32 logits
  * [num_eval, 200058] at eval_positions[0..num_eval-1], optionally dumping 48-layer checkpoints. */

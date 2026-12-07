@@ -72,6 +72,12 @@ public:
         f.push_back(HealthField::make_u64("loop_passes", INK2_LOOP_PASSES));
         f.push_back(HealthField::make_bool("suffix_spec", inkling2_engine_use_suffix(eng_)));
         f.push_back(HealthField::make_u64("lazy_graph_captures", inkling2_engine_lazy_graph_captures(eng_)));
+        const auto& svecs = inkling2_engine_steering_vectors(eng_);
+        if (!svecs.empty()) {
+            f.push_back(HealthField::make_u64("steering_num_layers", svecs[0].num_layers));
+            f.push_back(HealthField::make_u64("steering_hidden_size", svecs[0].hidden_size));
+            f.push_back(HealthField::make_u64("steering_rank", svecs[0].rank));
+        }
         return f;
     }
 
@@ -223,6 +229,20 @@ public:
         return inkling2_engine_suffix_batch_has_match(eng_, B, slot_ids);
     }
 
+    const std::vector<SteeringVectorInfo>& steering_vectors() const override {
+        return inkling2_engine_steering_vectors(eng_);
+    }
+
+    void set_slot_steering(uint32_t sess,
+                           int32_t vector_id,
+                           float proj_scale,
+                           float add_scale,
+                           bool active,
+                           bool prefill_active = false) override {
+        inkling2_engine_set_slot_steering(eng_, sess, vector_id, proj_scale, add_scale,
+                                          active, prefill_active);
+    }
+
 private:
     Inkling2Engine*     eng_         = nullptr;
     bool                owns_engine_ = true;
@@ -234,12 +254,13 @@ static bool parse_inkling2_args(const CommonLoadOptions& common,
                                 Inkling2RuntimeOptions& opts,
                                 std::string& err) {
     opts = Inkling2RuntimeOptions{};
-    opts.max_batch      = std::max(1u, std::min(32u, common.max_batch));
-    opts.max_ctx        = common.max_ctx;
-    opts.prefill_chunk  = std::min(2048u, std::max(64u, common.prefill_chunk));
-    opts.paged_kv       = common.paged_kv;
-    opts.kv_pool_pages  = common.kv_pool_pages;
-    opts.use_cuda_graph = common.use_cuda_graph;
+    opts.max_batch          = std::max(1u, std::min(32u, common.max_batch));
+    opts.max_ctx            = common.max_ctx;
+    opts.prefill_chunk      = std::min(2048u, std::max(64u, common.prefill_chunk));
+    opts.paged_kv           = common.paged_kv;
+    opts.kv_pool_pages      = common.kv_pool_pages;
+    opts.use_cuda_graph     = common.use_cuda_graph;
+    opts.steering_vec_paths = common.steering_vec_paths;
 
     for (size_t i = 0u; i < args.size(); ++i) {
         if (args[i] == "--kv-fp8") {

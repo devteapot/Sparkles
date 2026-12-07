@@ -44,6 +44,7 @@ int main(int argc, char** argv) {
     uint32_t prefill_chunk = 1024u;
     bool greedy = true;
     float temperature = 0.0f;
+    float presence_penalty = 0.0f;
     uint64_t rng_seed = 42ull;
     bool dump_layer_debug = false;
     bool kv_fp8 = false;
@@ -52,6 +53,10 @@ int main(int argc, char** argv) {
     Inkling2DSparkQuant dspark_quant = INK2_DSPARK_FP8;
     bool use_suffix = true;
     bool force_suffix_loop = false;
+    std::vector<std::string> steering_vec_paths;
+    float steer_proj = 0.0f;
+    float steer_add = 0.0f;
+    bool steer_prefill = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -74,7 +79,12 @@ int main(int argc, char** argv) {
             temperature = std::strtof(val.c_str(), nullptr);
             greedy = (temperature <= 0.0f);
         }
+        else if (a == "--presence-penalty" && need_arg(val)) presence_penalty = std::strtof(val.c_str(), nullptr);
         else if (a == "--seed" && need_arg(val)) rng_seed = std::strtoull(val.c_str(), nullptr, 10);
+        else if (a == "--steering-vec" && need_arg(val)) steering_vec_paths.push_back(val);
+        else if (a == "--steering-proj" && need_arg(val)) steer_proj = std::strtof(val.c_str(), nullptr);
+        else if (a == "--steering-add" && need_arg(val)) steer_add = std::strtof(val.c_str(), nullptr);
+        else if (a == "--steering-prefill") steer_prefill = true;
         else if (a == "--debug-layers") dump_layer_debug = true;
         else if (a == "--kv-fp8") kv_fp8 = true;
         else if (a == "--kv-bf16") kv_fp8 = false;
@@ -119,10 +129,14 @@ int main(int argc, char** argv) {
     opts.use_dspark = use_dspark;
     opts.dspark_quant = dspark_quant;
     opts.use_suffix = use_suffix;
+    opts.steering_vec_paths = steering_vec_paths;
 
     double load_s = 0.0;
     Inkling2Engine* eng = inkling2_engine_create(model_dir.c_str(), &opts, &load_s);
     if (!eng) return 1;
+    if (!steering_vec_paths.empty() && (steer_proj != 0.0f || steer_add != 0.0f)) {
+        inkling2_engine_set_slot_steering(eng, 0u, 0, steer_proj, steer_add, true, steer_prefill);
+    }
 
     std::vector<uint32_t> eval_pos = parse_csv_u32(eval_pos_csv);
     int32_t next_tok = 0;
@@ -142,6 +156,8 @@ int main(int argc, char** argv) {
     } else {
         Inkling2SamplingParams sp{};
         sp.temperature = greedy ? 0.0f : temperature;
+        sp.presence_penalty = presence_penalty;
+        sp.presence_reset = true;
         sp.seed = rng_seed;
         if (!inkling2_engine_prefill_chunk(eng, 0u, prompt.data(), (uint32_t)prompt.size(),
                                            true, &sp, &next_tok)) {
@@ -157,7 +173,10 @@ int main(int argc, char** argv) {
 
     Inkling2SamplingParams sp{};
     sp.temperature = greedy ? 0.0f : temperature;
+    sp.presence_penalty = presence_penalty;
+    sp.presence_reset = false;
     sp.seed = rng_seed;
+    sp.counter = 1ull;
     uint32_t slot0 = 0u;
     auto t_dec0 = std::chrono::steady_clock::now();
     uint32_t decode_steps = 0u;

@@ -29,16 +29,19 @@ import argparse
 import atexit
 import glob
 import json
+import math
 import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -335,7 +338,7 @@ def run_presence_penalty_tests(base: str, label: str) -> dict:
         "messages": [
             {
                 "role": "user",
-                "content": "Write 6 short bullet points describing a rainy day in London.",
+                "content": "Write 8 short lines where each line starts with 'The rain falls on' and names a place in London.",
             }
         ],
         "reasoning_effort": "none",
@@ -376,14 +379,42 @@ def run_presence_penalty_tests(base: str, label: str) -> dict:
     assert su15 > su0, f"Expected stochastic presence_penalty=1.5 to increase unique-word ratio ({su15:.3f} not > {su0:.3f})"
     print(f"  [PASS] Seeded stochastic presence_penalty=1.5 suppressed repeats & raised lexical diversity ({su0:.3f} -> {su15:.3f})")
 
-    # 1e. presence_reset across turns & negative boundary (-1.5) accepted
+    # 1e. presence_reset across turns (including reused-slot nonzero presence_penalty=+1.5!) & negative boundary (-1.5)
     r_rep0_again = http_post_json(f"{base}/v1/chat/completions", {**rep_prompt, "presence_penalty": 0.0})
     assert _combined_msg_text(r_rep0_again["choices"][0]["message"]) == t0, (
         "Follow-up turn pp=0.0 diverged from baseline (presence_reset failed)!"
     )
+    # Reused-slot nonzero presence_reset: pollute slot bitset with a different prompt, then re-run pp=+1.5
+    # (both greedy and seeded stochastic) and assert bit-exact parity vs fresh-slot pp=+1.5!
+    pollute_prompt = {
+        "messages": [
+            {
+                "role": "user",
+                "content": "Write 6 bullet points about umbrellas, puddles, rain, London streets, clouds, and fog.",
+            }
+        ],
+        "reasoning_effort": "none",
+        "max_tokens": 160,
+        "temperature": 0.0,
+        "presence_penalty": 0.0,
+    }
+    _ = http_post_json(f"{base}/v1/chat/completions", pollute_prompt)
+    r_rep15_reused = http_post_json(f"{base}/v1/chat/completions", {**rep_prompt, "presence_penalty": 1.5})
+    t15_reused = _combined_msg_text(r_rep15_reused["choices"][0]["message"])
+    assert t15_reused == t15, (
+        f"Reused-slot greedy presence_penalty=+1.5 diverged from fresh slot (GPU presence_reset bug)!\n"
+        f"FRESH:  {t15!r}\nREUSED: {t15_reused!r}"
+    )
+    _ = http_post_json(f"{base}/v1/chat/completions", pollute_prompt)
+    rs_rep15_reused = http_post_json(f"{base}/v1/chat/completions", {**rep_stoch, "presence_penalty": 1.5})
+    st15_reused = _combined_msg_text(rs_rep15_reused["choices"][0]["message"])
+    assert st15_reused == st15, (
+        f"Reused-slot stochastic presence_penalty=+1.5 diverged from fresh slot (GPU presence_reset bug)!\n"
+        f"FRESH:  {st15!r}\nREUSED: {st15_reused!r}"
+    )
     r_neg = http_post_json(f"{base}/v1/chat/completions", {**p_base, "presence_penalty": -1.5})
     assert len(_combined_msg_text(r_neg["choices"][0]["message"]).strip()) > 0
-    print("  [PASS] presence_reset across turns & negative penalty (-1.5) verified")
+    print("  [PASS] presence_reset across turns (fresh vs reused slot @ pp=+1.5 greedy & stochastic) & pp=-1.5 verified")
 
     # 1f. Signed range [-2.0, 2.0] validation -> 400
     code_hi, err_hi = http_post_raw(f"{base}/v1/chat/completions", {**p_base, "presence_penalty": 2.5})
@@ -1091,11 +1122,245 @@ def run_initcheck_gate(server_bin: str, model_path: str, disk_dir: Path) -> None
             print("  [PASS] initcheck restore: ERROR SUMMARY: 0 errors", flush=True)
 
 
+def write_synthetic_svec(
+    path: Path,
+    name: str = "s7c_probe",
+    num_layers: int = 48,
+    hidden_size: int = 2304,
+    rank: int = 1,
+    ffn_mask: int = 0x0000_00F0_00F0,
+    attn_mask: int = 0x0000_0030_0030,
+) -> Path:
+    """Create a valid CRC32-verified .svec binary file matching src/core/steering_svec.h."""
+    def f32_to_bf16_u16(val: float) -> int:
+        u = struct.unpack("<I", struct.pack("<f", val))[0]
+        lsb = (u >> 16) & 1
+        u = (u + 0x7FFF + lsb) & 0xFFFFFFFF
+        return (u >> 16) & 0xFFFF
+
+    def make_unit_payload(n_layers_active: int, phase_seed: int) -> bytes:
+        out = bytearray()
+        for li in range(n_layers_active):
+            for r in range(rank):
+                raw = [math.sin((li + 1) * 1.37 + (r + 1) * 0.71 + (d + phase_seed) * 0.13) for d in range(hidden_size)]
+                norm = math.sqrt(sum(v * v for v in raw)) or 1.0
+                for v in raw:
+                    out += struct.pack("<H", f32_to_bf16_u16(v / norm))
+        return bytes(out)
+
+    n_ffn = bin(ffn_mask).count("1")
+    n_attn = bin(attn_mask).count("1")
+    ffn_bytes = make_unit_payload(n_ffn, 17)
+    attn_bytes = make_unit_payload(n_attn, 53)
+
+    flags = 1  # SVEC_FLAG_ORTHONORMALIZED
+    if ffn_mask:
+        flags |= (1 << 2)  # SVEC_FLAG_HAS_FFN
+    if attn_mask:
+        flags |= (1 << 1)  # SVEC_FLAG_HAS_ATTN
+
+    name_bytes = name.encode("utf-8")[:63]
+    name_padded = name_bytes + b"\x00" * (64 - len(name_bytes))
+    hdr_no_crc = struct.pack(
+        "<8s6I2Q64sI3I",
+        b"SVEC0001",
+        1,  # version
+        num_layers,
+        hidden_size,
+        rank,
+        1,  # SVEC_DTYPE_BF16
+        flags,
+        ffn_mask,
+        attn_mask,
+        name_padded,
+        0,  # crc32 placeholder
+        0, 0, 0,
+    )
+    assert len(hdr_no_crc) == 128
+    crc = zlib.crc32(hdr_no_crc + ffn_bytes + attn_bytes) & 0xFFFFFFFF
+    hdr = struct.pack(
+        "<8s6I2Q64sI3I",
+        b"SVEC0001",
+        1,
+        num_layers,
+        hidden_size,
+        rank,
+        1,
+        flags,
+        ffn_mask,
+        attn_mask,
+        name_padded,
+        crc,
+        0, 0, 0,
+    )
+    path.write_bytes(hdr + ffn_bytes + attn_bytes)
+    return path
+
+
+def run_steering_and_reused_slot_tests(server_bin: str, model_path: str) -> dict:
+    print("\n=== 6. Runtime .svec Steering (48L, H=2304) & Strict Reused-Slot Presence Reset Tests ===", flush=True)
+    svec_path = Path(tempfile.gettempdir()) / f"ink2_s7c_probe_{os.getpid()}.svec"
+    write_synthetic_svec(svec_path, name="s7c_probe", num_layers=48, hidden_size=2304, rank=1)
+
+    proc = None
+    try:
+        # max_batch=1 forces 100% deterministic physical slot-0 reuse on every single request!
+        proc, base, h = launch_server(
+            server_bin,
+            model_path,
+            ["--kv-fp8", "--dense-int8", "--dspark-nvfp4", "--steering-vec", str(svec_path)],
+            "svec-steer",
+            max_batch=1,
+            max_ctx=8192,
+            kv_pages=512,
+        )
+        svecs = h.get("steering_vectors") or []
+        assert "s7c_probe" in svecs, f"Expected 's7c_probe' in /health steering_vectors: {h}"
+        assert int(h.get("steering_num_layers", 0)) == 48, f"Expected steering_num_layers=48: {h}"
+        assert int(h.get("steering_hidden_size", 0)) == 2304, f"Expected steering_hidden_size=2304: {h}"
+        assert int(h.get("steering_rank", 0)) == 1, f"Expected steering_rank=1: {h}"
+        assert int(h.get("lazy_graph_captures", -1)) == 0, f"Expected 0 lazy_graph_captures after warmup: {h}"
+        print(
+            f"  [PASS] /health steering_vectors={svecs} "
+            f"(num_layers={h.get('steering_num_layers')}, hidden_size={h.get('steering_hidden_size')}, rank={h.get('steering_rank')})",
+            flush=True,
+        )
+
+        # 6a. Strict max_batch=1 physical slot-0 reused-slot nonzero presence_reset test!
+        p_pp = {
+            "messages": [{"role": "user", "content": "Write 6 short bullet points describing a rainy day in London."}],
+            "reasoning_effort": "none",
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "presence_penalty": 1.5,
+        }
+        r_fresh = http_post_json(f"{base}/v1/chat/completions", p_pp)
+        txt_fresh = _combined_msg_text(r_fresh["choices"][0]["message"])
+        assert len(txt_fresh.strip()) > 0
+        # Pollute physical slot 0's d_presence_bits with overlapping vocabulary
+        _ = http_post_json(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Write 6 short bullet points describing rain, umbrellas, puddles, and clouds in London."}],
+                "reasoning_effort": "none",
+                "max_tokens": 128,
+                "temperature": 0.0,
+                "presence_penalty": 0.0,
+            },
+        )
+        r_reused = http_post_json(f"{base}/v1/chat/completions", p_pp)
+        txt_reused = _combined_msg_text(r_reused["choices"][0]["message"])
+        assert txt_reused == txt_fresh, (
+            f"Strict slot-0 reused presence_penalty=+1.5 mismatch!\nFRESH:  {txt_fresh!r}\nREUSED: {txt_reused!r}"
+        )
+        print("  [PASS] Strict max_batch=1 slot-0 reused nonzero presence_reset (pp=+1.5) bit-exact!", flush=True)
+
+        # 6b. Unsteered baseline vs zero-scale steering (proj_scale=0, add_scale=0) -> bit-exact + lazy_graph_captures==0!
+        p_steer = {
+            "messages": [{"role": "user", "content": "Write 2 concise sentences explaining how a binary search tree works."}],
+            "reasoning_effort": "none",
+            "max_tokens": 96,
+            "temperature": 0.0,
+        }
+        r_base = http_post_json(f"{base}/v1/chat/completions", p_steer)
+        base_msg = r_base["choices"][0]["message"]
+        base_txt = _combined_msg_text(base_msg)
+        assert len(base_txt.strip()) > 0
+        assert_no_structural_leak(base_txt, "steering baseline")
+
+        r_zero = http_post_json(
+            f"{base}/v1/chat/completions",
+            {**p_steer, "steering": {"vector": "s7c_probe", "proj_scale": 0.0, "add_scale": 0.0}},
+        )
+        zero_msg = r_zero["choices"][0]["message"]
+        assert zero_msg.get("content") == base_msg.get("content") and zero_msg.get("reasoning_content") == base_msg.get("reasoning_content"), (
+            f"Zero-scale steering diverged from unsteered baseline!\nBASE: {base_msg!r}\nZERO: {zero_msg!r}"
+        )
+        h_unsteered = http_get_json(f"{base}/health")
+        assert int(h_unsteered.get("lazy_graph_captures", -1)) == 0, (
+            f"Unsteered requests triggered lazy graph captures: {h_unsteered}"
+        )
+        print("  [PASS] Zero-scale steering (proj=0, add=0) bit-exact vs baseline & lazy_graph_captures == 0", flush=True)
+
+        # 6c. Active decode-only steering (add_scale=12.0, proj_scale=0.5) cleanly changes output!
+        r_active = http_post_json(
+            f"{base}/v1/chat/completions",
+            {
+                **p_steer,
+                "steering": {
+                    "vector": "s7c_probe",
+                    "proj_scale": 0.5,
+                    "add_scale": 12.0,
+                    "decode_only": True,
+                },
+            },
+        )
+        act_txt = _combined_msg_text(r_active["choices"][0]["message"])
+        assert len(act_txt.strip()) > 0, f"Active steered output is empty: {r_active}"
+        assert_no_structural_leak(act_txt, "steering active decode_only")
+        assert act_txt != base_txt, "Active steering (proj=0.5, add=12.0) had zero effect on output!"
+        print(f"  [PASS] Active decode_only steering cleanly altered output ({len(act_txt)} chars)", flush=True)
+
+        # 6d. Active prefill+decode steering (decode_only=False) completes cleanly
+        r_pref = http_post_json(
+            f"{base}/v1/chat/completions",
+            {
+                **p_steer,
+                "steering": {
+                    "vector": "s7c_probe",
+                    "proj_scale": 0.25,
+                    "add_scale": 6.0,
+                    "decode_only": False,
+                },
+            },
+        )
+        pref_txt = _combined_msg_text(r_pref["choices"][0]["message"])
+        assert len(pref_txt.strip()) > 0, f"Prefill+decode steered output is empty: {r_pref}"
+        assert_no_structural_leak(pref_txt, "steering prefill+decode")
+        print(f"  [PASS] Active prefill+decode steering (decode_only=false) succeeded ({len(pref_txt)} chars)", flush=True)
+
+        # 6e. Subsequent unsteered request on reused slot 0 matches baseline bit-for-bit (zero sticky state leak!)
+        r_after = http_post_json(f"{base}/v1/chat/completions", p_steer)
+        after_msg = r_after["choices"][0]["message"]
+        assert after_msg.get("content") == base_msg.get("content") and after_msg.get("reasoning_content") == base_msg.get("reasoning_content"), (
+            f"Post-steering unsteered request diverged (sticky slot steering leak)!\nBASE:  {base_msg!r}\nAFTER: {after_msg!r}"
+        )
+
+        # 6f. Unknown steering vector -> HTTP 400
+        code_bad, err_bad = http_post_raw(
+            f"{base}/v1/chat/completions",
+            {**p_steer, "steering": {"vector": "nonexistent_vec", "add_scale": 1.0}},
+        )
+        assert code_bad == 400, f"Expected HTTP 400 for unknown steering vector, got {code_bad}: {err_bad}"
+
+        h_end = http_get_json(f"{base}/health")
+        assert int(h_end.get("lazy_graph_captures", -1)) == 0, f"Final steering lazy_graph_captures != 0: {h_end}"
+        print("  [PASS] Post-steering cleanup bit-exact, HTTP 400 unknown vector validated, lazy_graph_captures == 0", flush=True)
+        return {
+            "steering_vectors": svecs,
+            "num_layers": int(h.get("steering_num_layers", 0)),
+            "hidden_size": int(h.get("steering_hidden_size", 0)),
+            "rank": int(h.get("steering_rank", 0)),
+            "reused_slot_pp15_exact": True,
+            "zero_scale_bit_exact": True,
+            "active_changed_output": True,
+            "lazy_graph_captures": int(h_end.get("lazy_graph_captures", -1)),
+        }
+    finally:
+        if proc is not None:
+            stop_server(proc, "svec-steer")
+        try:
+            if svec_path.exists():
+                svec_path.unlink()
+        except OSError:
+            pass
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Sprint 6C Inkling-2-Mini v1.5.0 Serving Certification")
+    ap = argparse.ArgumentParser(description="Sprint 7C Inkling-2-Mini v1.5.0 Serving Certification")
     ap.add_argument("--server", default=DEFAULT_SERVER)
     ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--mode", choices=["all", "protocols", "kvdisk", "initcheck"], default="all")
+    ap.add_argument("--mode", choices=["all", "protocols", "kvdisk", "steering", "initcheck"], default="all")
     ap.add_argument("--kv-disk-dir", default="/tmp/ink2_s6_kvdisk")
     args = ap.parse_args()
 
@@ -1125,6 +1390,11 @@ def main() -> int:
             if proc is not None:
                 stop_server(proc, "v15-protocols")
 
+    if args.mode in ("all", "steering"):
+        summary["steering_and_reused_presence"] = run_steering_and_reused_slot_tests(
+            args.server, args.model
+        )
+
     if args.mode in ("all", "kvdisk"):
         summary["kv_disk"] = run_kv_disk_persistence_tests(
             args.server, args.model, Path(args.kv_disk_dir)
@@ -1134,9 +1404,9 @@ def main() -> int:
         run_initcheck_gate(args.server, args.model, Path(args.kv_disk_dir + "_initcheck"))
         summary["initcheck"] = "PASS (0 errors spill + restore)"
 
-    print("\n=== SPRINT 6C v1.5.0 CERTIFICATION SUMMARY ===", flush=True)
+    print("\n=== SPRINT 7C v1.5.0 CERTIFICATION SUMMARY ===", flush=True)
     print(json.dumps(summary, indent=2), flush=True)
-    print("ALL REQUESTED SPRINT 6C v1.5.0 TESTS PASSED!", flush=True)
+    print("ALL REQUESTED SPRINT 7C v1.5.0 TESTS PASSED!", flush=True)
     return 0
 
 
