@@ -60,6 +60,25 @@ Pass `--rex` (and optionally `--rex-session sparkles`, `--no-health-pane`, `--no
 
 Attach anytime with `rex attach sparkles`. `cleanup.sh` automatically closes the `/health` and server Rex panes on clean shutdown (preserving the server pane for inspection on failure while still stopping `sparkles_server` cleanly).
 
+### Multi-pane Rex grid visualizer (`TUI_MODE=grid`)
+
+`make test-opencode-stress-rex` and `make test-opencode-stress-quick-rex` default to `TUI_MODE=grid`. Each multi-session wave opens a dedicated Rex window in one `session.new_window` RPC with a top telemetry bar (`ratio=0.09`) over a balanced grid of live agent panes:
+
+- `1m` with `c == 1`: uses the single-session native OpenCode spotlight TUI.
+- `256k` or `c <= 4`: opens a `2x2` grid (5 blocks total).
+- `128k` or `c <= 8`: opens a `2x4` grid (9 blocks total).
+- `burst` or `c > 8` (including `c32`): opens a `4x4` grid (17 blocks total) and recycles slots as sessions finish.
+
+Pass `TUI_MODE=full` or `TUI_MODE=compact` to override the grid mode with the single-session OpenCode spotlight TUI. On wave pass, the orchestrator closes the grid window and focuses `overview`. On failure, the orchestrator keeps the grid window open for inspection.
+
+Every stress wave records `meta.json` and `events.jsonl` in its trace directory (`<evidence_dir>/opencode-stress/traces/<tier>/`). Replay any completed wave at 1.0x speed inside Rex:
+
+```bash
+python3 tools/rex_showcase.py --replay <trace_dir> --wait-key
+```
+
+Run the standalone concurrent streaming tool directly against a running `sparkles_server` on `http://127.0.0.1:8000` with `make rex-showcase`, or test layout and recording on CPU only with `python3 tools/rex_showcase.py --mock --headless`.
+
 ## 2. Doctor
 
 Run the read-only doctor check before the first drive and after any surprising failure:
@@ -135,11 +154,11 @@ Tear down ONLY the PID created by this run and remove `${STATE_DIR}` while leavi
 
 All helper scripts live in `.agents/skills/verify-sparkles-serving/scripts/` and are executable:
 - `scripts/launch.sh` — builds/verifies binary, starts isolated `sparkles_server` via `supervisor.py` (optionally inside Rex session `sparkles` window `server` + `/health` telemetry split via `--rex`), waits for `doctor.py` ready (auto-cleans up on timeout/failure)
-- `scripts/rex_orch.py` — Rex session orchestrator (`sparkles` auto-ensure, labeled windows/splits, blocking `--wait` runs, `rex capture`, clean teardown, and live `/health` + GB10 GPU/RAM ANSI dashboard)
+- `scripts/rex_orch.py` — Rex session orchestrator (`sparkles` auto-ensure, labeled windows/splits, atomic 1-RPC `session.new_window` grid layout builder, resize-safe `grid-header`/`grid-pane` renderers, blocking `--wait` runs, `rex capture`, clean teardown, and live `/health` + GB10 GPU/RAM ANSI dashboard)
 - `scripts/supervisor.py` — lightweight launch supervisor recording exact PID, `/proc/<pid>/stat` start time, optional Rex PTY teeing (`SPARKLES_SUPERVISOR_TEE=1`), and real server exit code
 - `scripts/doctor.py` — read-only health/PID/model check
-- `scripts/drive.py` — strict HTTP/SSE behavioral driver & evidence recorder (persists requests, raw transcripts, and pass/fail verdicts) for all mapped features including `opencode-stress` (forwards `--rex`, `--rex-session`, `--watch-tui` / `--no-watch-tui`, `--tui-mode`)
-- `scripts/opencode_stress.py` & `scripts/opencode_stress_tasks.py` — modular 4-tier real OpenCode coding-agent stress driver (`burst`, `128k`, `256k`, `1m`), wave-scoped spotlight live native OpenCode TUI (`opencode serve` + `opencode --server ... --session <sid>`), concise 1-line-per-turn progress logging, transparent HTTP/SSE telemetry proxy, deterministic sandbox `unittest` grader, and backend-agnostic baseline trace-diff comparator
+- `scripts/drive.py` — strict HTTP/SSE behavioral driver & evidence recorder (persists requests, raw transcripts, and pass/fail verdicts) for all mapped features including `opencode-stress` (forwards `--rex`, `--rex-session`, `--watch-tui` / `--no-watch-tui`, `--tui-mode grid|full|compact`)
+- `scripts/opencode_stress.py` & `scripts/opencode_stress_tasks.py` — modular 4-tier real OpenCode coding-agent stress driver (`burst`, `128k`, `256k`, `1m`), native Rex multi-pane `TUI_MODE=grid` visualizer + per-slot `events.jsonl` bus, wave-scoped spotlight live native OpenCode TUI (`opencode serve` + `opencode --server ... --session <sid>`), concise 1-line-per-turn progress logging, transparent HTTP/SSE telemetry proxy, deterministic sandbox `unittest` grader, and backend-agnostic baseline trace-diff comparator
 - `scripts/run_vllm_baseline.sh` — helper to record reusable baseline bundles against vLLM, SGLang, any OpenAI-compatible URL, or conservative local base `sparkles_server`
 - `scripts/cleanup.sh` — start-time-verified PID-scoped `SIGTERM` teardown, Rex pane/window teardown (`rex.json`), real exit-code capture, and evidence-preservation check
 

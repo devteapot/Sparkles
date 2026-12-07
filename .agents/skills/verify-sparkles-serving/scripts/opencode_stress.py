@@ -170,9 +170,14 @@ class TelemetryProxy:
         self._inflight: int = 0
         self._request_seq: int = 0
         self.records: list[dict[str, Any]] = []
+        self._event_bus: Any = None
         self._server: _ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.port: int = 0
+
+    def set_event_bus(self, bus: Any | None) -> None:
+        with self._lock:
+            self._event_bus = bus
 
     @property
     def base_url(self) -> str:
@@ -272,10 +277,21 @@ class TelemetryProxy:
             def _forward(self, method: str) -> None:
                 req_seq = proxy._begin_request()
                 t0 = time.monotonic()
+                session_key: str | None = None
+                upstream_path = self.path
+                if self.path.startswith("/s/"):
+                    rest = self.path[3:]
+                    slash_idx = rest.find("/")
+                    if slash_idx > 0:
+                        session_key = urllib.parse.unquote(rest[:slash_idx])
+                        upstream_path = rest[slash_idx:]
+                bus = proxy._event_bus
+                is_chat_req = upstream_path.endswith("/chat/completions") or upstream_path.endswith("/completions")
                 rec: dict[str, Any] = {
                     "request_seq": req_seq,
+                    "session_key": session_key,
                     "method": method,
-                    "path": self.path,
+                    "path": upstream_path,
                     "status": 0,
                     "http_5xx": False,
                     "is_sse": False,
@@ -296,6 +312,8 @@ class TelemetryProxy:
                 conn: http.client.HTTPConnection | None = None
                 try:
                     req_body = self._read_req_body()
+                    if bus is not None and session_key and is_chat_req:
+                        bus.on_request_start(session_key)
 
                     fwd_headers: dict[str, str] = {}
                     for k, v in self.headers.items():
@@ -314,7 +332,7 @@ class TelemetryProxy:
                         else http.client.HTTPConnection
                     )
                     conn = conn_cls(proxy.target_host, proxy.target_port, timeout=900.0)
-                    conn.request(method, self.path, body=req_body if req_body else None, headers=fwd_headers)
+                    conn.request(method, upstream_path, body=req_body if req_body else None, headers=fwd_headers)
                     resp = conn.getresponse()
                     rec["status"] = resp.status
                     rec["http_5xx"] = resp.status >= 500
@@ -333,6 +351,7 @@ class TelemetryProxy:
                         first_tok_t: float | None = None
                         last_tok_t: float | None = None
                         tc_buffers: dict[int, dict[str, str]] = {}
+                        announced_tc_names: set[int] = set()
                         finish_reason: str | None = None
 
                         while True:
@@ -383,18 +402,23 @@ class TelemetryProxy:
                                             finish_reason = str(c0["finish_reason"])
                                         delta = c0.get("delta") or {}
                                         if isinstance(delta, dict):
-                                            has_tok = bool(
-                                                delta.get("content")
-                                                or delta.get("reasoning_content")
-                                                or delta.get("reasoning")
-                                                or delta.get("tool_calls")
-                                            )
+                                            r_txt = str(delta.get("reasoning_content") or delta.get("reasoning") or "")
+                                            c_txt = str(delta.get("content") or "")
+                                            tc_list = delta.get("tool_calls") or []
+                                            has_tok = bool(r_txt or c_txt or tc_list)
                                             if has_tok:
                                                 now_t = time.monotonic()
                                                 if first_tok_t is None:
                                                     first_tok_t = now_t
                                                 last_tok_t = now_t
-                                            for tc in (delta.get("tool_calls") or []):
+                                                if bus is not None and session_key and (r_txt or c_txt):
+                                                    bus.on_sse_delta(
+                                                        session_key,
+                                                        reasoning=r_txt,
+                                                        content=c_txt,
+                                                        ttft_ms=(first_tok_t - t0) * 1000.0,
+                                                    )
+                                            for tc in tc_list:
                                                 if not isinstance(tc, dict):
                                                     continue
                                                 idx = int(tc.get("index") or 0)
@@ -405,24 +429,33 @@ class TelemetryProxy:
                                                 if isinstance(fn, dict):
                                                     if fn.get("name"):
                                                         buf["name"] += str(fn["name"])
+                                                        if bus is not None and session_key and idx not in announced_tc_names:
+                                                            announced_tc_names.add(idx)
+                                                            bus.on_tool_start(session_key, buf["name"])
                                                     if fn.get("arguments") is not None:
                                                         buf["arguments"] += str(fn["arguments"])
 
                         # Validate SSE completion & assembled tool-call JSON (when not client-aborted)
+                        valid_tcs = 0
                         if not rec["aborted_by_client"] and resp.status == 200:
                             if not saw_done:
                                 rec["sse_framing_errors"].append("missing_[DONE]_sentinel")
                             for idx, buf in sorted(tc_buffers.items()):
                                 rec["tool_calls_observed"] += 1
                                 arg_s = buf["arguments"]
+                                tc_ok = True
                                 if not buf["name"]:
                                     rec["tool_call_parse_errors"].append(f"tc[{idx}]: empty function name")
+                                    tc_ok = False
                                 try:
                                     json.loads(arg_s if arg_s else "{}")
                                 except Exception as aerr:
                                     rec["tool_call_parse_errors"].append(
                                         f"tc[{idx}]({buf['name']}): invalid_json_args: {aerr}: {arg_s[:160]}"
                                     )
+                                    tc_ok = False
+                                if tc_ok:
+                                    valid_tcs += 1
 
                         t_end = time.monotonic()
                         rec["total_s"] = round(t_end - t0, 4)
@@ -433,6 +466,17 @@ class TelemetryProxy:
                             if rec["completion_tokens"] >= 2 and dec_s > 0.001:
                                 rec["decode_tok_s"] = round((rec["completion_tokens"] - 1) / dec_s, 2)
                         rec["finish_reason"] = finish_reason
+                        if bus is not None and session_key and is_chat_req:
+                            if rec["aborted_by_client"]:
+                                bus.on_session_cancelled(session_key)
+                            else:
+                                bus.on_request_done(
+                                    session_key,
+                                    completion_tokens=rec["completion_tokens"],
+                                    decode_tok_s=rec["decode_tok_s"],
+                                    valid_tools=valid_tcs,
+                                    total_tools=rec["tool_calls_observed"],
+                                )
                     else:
                         body = resp.read()
                         self.send_response(resp.status, resp.reason)
@@ -446,7 +490,7 @@ class TelemetryProxy:
                         except (BrokenPipeError, ConnectionResetError, OSError):
                             rec["aborted_by_client"] = True
                         rec["total_s"] = round(time.monotonic() - t0, 4)
-                        if resp.status == 200 and self.path.endswith("/chat/completions"):
+                        if resp.status == 200 and upstream_path.endswith("/chat/completions"):
                             try:
                                 parsed = json.loads(body.decode("utf-8"))
                                 usage = parsed.get("usage") or {}
@@ -474,11 +518,7 @@ class TelemetryProxy:
                 finally:
                     if conn is not None:
                         conn.close()
-                    record_to_store = (
-                        rec
-                        if (self.path.endswith("/chat/completions") or self.path.endswith("/completions"))
-                        else None
-                    )
+                    record_to_store = rec if is_chat_req else None
                     proxy._finish_request(record_to_store)
 
             def do_POST(self) -> None:
@@ -1299,7 +1339,7 @@ class SpotlightSession:
         self._launcher_dir = tempfile.mkdtemp(prefix="sparkles-oc-tui-")
         os.chmod(self._launcher_dir, 0o700)
         launcher_path = os.path.join(self._launcher_dir, "launch_tui.sh")
-        if self.tui_mode == "mini":
+        if self.tui_mode in ("mini", "compact"):
             tui_argv = [self.oc_bin, "mini", "--server", self.server_url]
             if self.session_id:
                 tui_argv.extend(["--session", self.session_id])
@@ -1410,6 +1450,745 @@ class SpotlightSession:
         }
 
 
+# ---------------------------------------------------------------------------
+# Live Per-Slot Telemetry Event Bus & Native Rex Grid Visualizer (TUI_MODE=grid)
+# ---------------------------------------------------------------------------
+
+_GRID_TERMINAL_STATES = frozenset({"PASS", "FAIL", "CANCELLED", "DONE", "ERROR"})
+_GRID_ACTIVE_STATES = frozenset({"PREFILL", "THINKING", "STREAMING", "TOOL", "UNITTEST"})
+
+
+def _atomic_write_json_file(path: str, payload: dict[str, Any]) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def _append_jsonl_atomic(path: str, record: dict[str, Any]) -> None:
+    line = (json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+class GridEventBus:
+    """Lightweight per-slot telemetry bus recording replayable `events.jsonl` + atomic header state.
+
+    Handles both 1:1 mappings (`2x2` for c<=4, `2x4` for c<=8) and dynamic FIFO/active slot
+    recycling (`c32 -> 4x4` 16 panes) while maintaining exact wave-wide aggregate telemetry across
+    all sessions.
+    """
+
+    def __init__(
+        self,
+        trace_dir: str,
+        *,
+        tier: str,
+        concurrency: int,
+        rows: int,
+        cols: int,
+        model_label: str,
+        hw_label: str = "DGX Spark GB10 · 128 GB · 273 GB/s",
+        rex_session: str = rex_orch.DEFAULT_SESSION,
+        window_label: str = "",
+        ipc_dir: str = "",
+        health_initial: dict[str, Any] | None = None,
+    ) -> None:
+        self.trace_dir = trace_dir
+        self.ipc_dir = ipc_dir or os.path.join(trace_dir, ".grid_ipc")
+        os.makedirs(self.trace_dir, exist_ok=True)
+        os.makedirs(self.ipc_dir, exist_ok=True)
+
+        self.tier = tier
+        self.concurrency = max(1, int(concurrency))
+        self.rows = max(1, int(rows))
+        self.cols = max(1, int(cols))
+        self.num_slots = self.rows * self.cols
+        self.model_label = model_label
+        self.hw_label = hw_label
+        self.rex_session = rex_session
+        self.window_label = window_label or f"stress-{tier}-c{self.concurrency}"
+        self.events_path = os.path.join(self.trace_dir, "events.jsonl")
+        self.meta_path = os.path.join(self.trace_dir, "meta.json")
+        self.header_state_path = os.path.join(self.ipc_dir, "header_state.json")
+
+        # Truncate any previous events file in this trace dir so replays start cleanly at t=0
+        open(self.events_path, "wb").close()
+
+        self._lock = threading.Lock()
+        self._t0 = time.monotonic()
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._session_to_slot: dict[str, int] = {}
+        self._slot_owner: list[str | None] = [None] * self.num_slots
+        self._slot_bind_count: int = 0
+        self._agg_history: list[tuple[float, int]] = []
+        self._peak_agg_tps: float = 0.0
+        self._total_tokens: int = 0
+        self._valid_tools: int = 0
+        self._total_tools: int = 0
+        self._health_t0: dict[str, Any] = dict(health_initial or {})
+        self._health_cur: dict[str, Any] = dict(health_initial or {})
+        self._last_header_flush: float = 0.0
+        self._done: bool = False
+        self._prompts: list[list[str]] = [
+            [f"{tier} #{i + 1:02d}", f"{tier} concurrent session slot #{i + 1}"]
+            for i in range(self.num_slots)
+        ]
+        self._write_meta()
+        self._flush_header_locked(time.monotonic(), force=True)
+
+    def _rel_t(self, now: float | None = None) -> float:
+        return round(max(0.0, (now if now is not None else time.monotonic()) - self._t0), 4)
+
+    def _write_meta(self) -> None:
+        meta = {
+            "mode": "opencode_stress",
+            "tier": self.tier,
+            "api_model": self.model_label,
+            "model_label": self.model_label,
+            "hw_label": self.hw_label,
+            "concurrency": self.concurrency,
+            "rows": self.rows,
+            "cols": self.cols,
+            "max_tokens": 0,
+            "temperature": 0.0,
+            "thinking": True,
+            "prompts": self._prompts,
+            "rex_session": self.rex_session,
+            "window_label": self.window_label,
+        }
+        _atomic_write_json_file(self.meta_path, meta)
+
+    def register_sessions(self, session_specs: list[tuple[str, str]]) -> None:
+        """Register initial wave sessions; pre-bind first `num_slots` directly to grid panes."""
+        now = time.monotonic()
+        with self._lock:
+            for idx, (sess_key, title) in enumerate(session_specs):
+                s = self._get_or_create_session_locked(sess_key, title=title, now=now)
+                if idx < self.num_slots and self._slot_owner[idx] is None:
+                    self._bind_slot_locked(sess_key, idx, now=now, emit_event=True)
+                    self._prompts[idx] = [title, f"OpenCode stress session {sess_key}"]
+                else:
+                    s["state"] = "PENDING"
+            self._write_meta()
+            self._flush_header_locked(now, force=True)
+
+    def _get_or_create_session_locked(self, sess_key: str, *, title: str = "", now: float) -> dict[str, Any]:
+        s = self._sessions.get(sess_key)
+        if s is None:
+            s = {
+                "session": sess_key,
+                "title": title or sess_key,
+                "state": "PENDING",
+                "turn": "",
+                "tokens": 0,
+                "think_tokens": 0,
+                "ans_tokens": 0,
+                "tool_count": 0,
+                "tps": 0.0,
+                "peak_tps": 0.0,
+                "ttft_ms": None,
+                "recent": [],
+                "updated_t": now,
+                "finished_t": None,
+                "is_cancel_probe": sess_key.startswith("cancel_"),
+            }
+            self._sessions[sess_key] = s
+        elif title:
+            s["title"] = title
+        return s
+
+    def _bind_slot_locked(self, sess_key: str, slot: int, *, now: float, emit_event: bool) -> None:
+        prev = self._slot_owner[slot]
+        if prev == sess_key:
+            return
+        if prev is not None and self._session_to_slot.get(prev) == slot:
+            del self._session_to_slot[prev]
+        self._slot_owner[slot] = sess_key
+        self._session_to_slot[sess_key] = slot
+        self._slot_bind_count += 1
+        s = self._sessions[sess_key]
+        if emit_event:
+            _append_jsonl_atomic(self.events_path, {
+                "t": self._rel_t(now),
+                "ev": "slot_bind",
+                "slot": slot,
+                "session": sess_key,
+                "title": s["title"],
+                "turn": s["turn"],
+                "st": s["state"],
+                "n": s["tokens"],
+                "rn": s["think_tokens"],
+                "an": s["ans_tokens"],
+                "tools": s["tool_count"],
+                "tps": round(s["tps"], 2),
+                "pk": round(s["peak_tps"], 2),
+                "ttft": round(s["ttft_ms"], 1) if s["ttft_ms"] is not None else None,
+            })
+
+    def _ensure_slot_locked(self, sess_key: str, *, now: float, prefer_active: bool = False) -> int | None:
+        existing = self._session_to_slot.get(sess_key)
+        if existing is not None:
+            return existing
+
+        # 1. Free slot
+        for i, owner in enumerate(self._slot_owner):
+            if owner is None:
+                self._bind_slot_locked(sess_key, i, now=now, emit_event=True)
+                return i
+
+        # 2. Recycle earliest-finished terminal slot (FIFO recycling for c32 -> 16 panes)
+        best_term_slot: int | None = None
+        best_term_t = float("inf")
+        for i, owner in enumerate(self._slot_owner):
+            if owner is None:
+                continue
+            osess = self._sessions.get(owner)
+            if osess and osess["state"] in _GRID_TERMINAL_STATES:
+                ft = float(osess.get("finished_t") or osess.get("updated_t") or 0.0)
+                if ft < best_term_t:
+                    best_term_t = ft
+                    best_term_slot = i
+        if best_term_slot is not None:
+            self._bind_slot_locked(sess_key, best_term_slot, now=now, emit_event=True)
+            return best_term_slot
+
+        # 3. If incoming session is actively streaming tokens/tools, recycle an idle PENDING/PREFILL (0 tok) slot
+        if prefer_active:
+            best_idle_slot: int | None = None
+            best_idle_t = float("inf")
+            for i, owner in enumerate(self._slot_owner):
+                if owner is None:
+                    continue
+                osess = self._sessions.get(owner)
+                if osess and osess["state"] in ("PENDING", "PREFILL") and osess["tokens"] == 0:
+                    ut = float(osess.get("updated_t") or 0.0)
+                    if ut < best_idle_t:
+                        best_idle_t = ut
+                        best_idle_slot = i
+            if best_idle_slot is not None:
+                self._bind_slot_locked(sess_key, best_idle_slot, now=now, emit_event=True)
+                return best_idle_slot
+
+        return None
+
+    def _flush_header_locked(self, now: float, *, force: bool = False) -> None:
+        if not force and (now - self._last_header_flush) < 0.09:
+            return
+        self._last_header_flush = now
+        elapsed = max(0.0, now - self._t0)
+
+        if not self._done:
+            self._agg_history.append((now, self._total_tokens))
+            cutoff = now - 1.0
+            while len(self._agg_history) > 2 and self._agg_history[0][0] < cutoff:
+                self._agg_history.pop(0)
+            if len(self._agg_history) >= 2 and (now - self._agg_history[0][0]) >= 0.12:
+                live_agg = (self._total_tokens - self._agg_history[0][1]) / (now - self._agg_history[0][0])
+            else:
+                live_agg = sum(
+                    s["tps"] for s in self._sessions.values()
+                    if s["state"] in _GRID_ACTIVE_STATES
+                )
+            if self._total_tokens >= 8 and live_agg > self._peak_agg_tps:
+                self._peak_agg_tps = live_agg
+        else:
+            live_agg = (self._total_tokens / elapsed) if elapsed > 0.05 else 0.0
+
+        state_counts: dict[str, int] = {}
+        n_pass = 0
+        n_fail = 0
+        n_canc = 0
+        n_active = 0
+        for s in self._sessions.values():
+            st = s["state"]
+            state_counts[st] = state_counts.get(st, 0) + 1
+            if s.get("is_cancel_probe"):
+                if st == "CANCELLED":
+                    n_canc += 1
+                continue
+            if st == "PASS":
+                n_pass += 1
+            elif st in ("FAIL", "ERROR"):
+                n_fail += 1
+            elif st == "CANCELLED":
+                n_canc += 1
+            elif st in _GRID_ACTIVE_STATES:
+                n_active += 1
+
+        h0 = self._health_t0
+        hc = self._health_cur
+        payload = {
+            "tier": self.tier,
+            "sessions_total": self.concurrency,
+            "grid_slots": self.num_slots,
+            "slot_bindings": self._slot_bind_count,
+            "live_agg_tps": round(live_agg, 2),
+            "peak_agg_tps": round(self._peak_agg_tps, 2),
+            "total_tokens": self._total_tokens,
+            "elapsed_s": round(elapsed, 2),
+            "valid_tools": self._valid_tools,
+            "total_tools": self._total_tools,
+            "passed": n_pass,
+            "failed": n_fail,
+            "cancelled": n_canc,
+            "active": n_active,
+            "done": self._done,
+            "state_counts": state_counts,
+            "kv_pages_used": int(hc.get("kv_pages_used") or 0),
+            "kv_pages_total": int(hc.get("kv_pages_total") or 0),
+            "kv_page_tokens": int(hc.get("kv_page_tokens") or 16),
+            "df2_steps": max(0, int(hc.get("spec_dflash2_steps") or 0) - int(h0.get("spec_dflash2_steps") or 0)),
+            "mtp_steps": max(0, int(hc.get("spec_batch_mtp_steps") or 0) - int(h0.get("spec_batch_mtp_steps") or 0)),
+            "drafted_tokens": max(0, int(hc.get("spec_drafted_tokens") or 0) - int(h0.get("spec_drafted_tokens") or 0)),
+            "accepted_tokens": max(0, int(hc.get("spec_accepted_tokens") or 0) - int(h0.get("spec_accepted_tokens") or 0)),
+            "prefix_cache_hits": max(0, int(hc.get("prefix_cache_hits") or 0) - int(h0.get("prefix_cache_hits") or 0)),
+            "protected_checkpoints": int(hc.get("protected_prefix_checkpoints") or 0),
+            "gpu_allocated_gb": hc.get("gpu_allocated_gb"),
+        }
+        _atomic_write_json_file(self.header_state_path, payload)
+
+    # ---- Lifecycle & Proxy Event Hooks -------------------------------------
+
+    def on_turn_start(self, sess_key: str, turn_label: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            s = self._get_or_create_session_locked(sess_key, now=now)
+            s["turn"] = turn_label
+            s["state"] = "PREFILL"
+            s["updated_t"] = now
+            slot = self._ensure_slot_locked(sess_key, now=now, prefer_active=False)
+            if slot is not None:
+                _append_jsonl_atomic(self.events_path, {
+                    "t": self._rel_t(now),
+                    "ev": "state",
+                    "slot": slot,
+                    "session": sess_key,
+                    "turn": turn_label,
+                    "st": "PREFILL",
+                    "n": s["tokens"],
+                    "tools": s["tool_count"],
+                    "tps": round(s["tps"], 2),
+                    "pk": round(s["peak_tps"], 2),
+                    "msg": f"▶ {turn_label} prefill...",
+                })
+            self._flush_header_locked(now)
+
+    def on_request_start(self, sess_key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            s = self._get_or_create_session_locked(sess_key, now=now)
+            if s["state"] not in _GRID_TERMINAL_STATES:
+                s["state"] = "PREFILL"
+            s["updated_t"] = now
+            slot = self._ensure_slot_locked(sess_key, now=now, prefer_active=False)
+            if slot is not None:
+                _append_jsonl_atomic(self.events_path, {
+                    "t": self._rel_t(now),
+                    "ev": "state",
+                    "slot": slot,
+                    "session": sess_key,
+                    "turn": s["turn"],
+                    "st": s["state"],
+                    "n": s["tokens"],
+                    "tools": s["tool_count"],
+                    "tps": round(s["tps"], 2),
+                    "pk": round(s["peak_tps"], 2),
+                })
+            self._flush_header_locked(now)
+
+    def on_sse_delta(
+        self,
+        sess_key: str,
+        *,
+        reasoning: str = "",
+        content: str = "",
+        ttft_ms: float | None = None,
+    ) -> None:
+        if not reasoning and not content:
+            return
+        now = time.monotonic()
+        with self._lock:
+            s = self._get_or_create_session_locked(sess_key, now=now)
+            if ttft_ms is not None and s["ttft_ms"] is None:
+                s["ttft_ms"] = float(ttft_ms)
+            inc = 0
+            if reasoning:
+                s["state"] = "THINKING"
+                s["think_tokens"] += 1
+                inc += 1
+            if content:
+                s["state"] = "STREAMING"
+                s["ans_tokens"] += 1
+                inc += 1
+            s["tokens"] += inc
+            self._total_tokens += inc
+            s["updated_t"] = now
+
+            recent: list[tuple[float, int]] = s["recent"]
+            recent.append((now, s["tokens"]))
+            cutoff = now - 1.2
+            while len(recent) > 2 and recent[0][0] < cutoff:
+                recent.pop(0)
+            if len(recent) >= 2 and (now - recent[0][0]) >= 0.08:
+                s["tps"] = (s["tokens"] - recent[0][1]) / (now - recent[0][0])
+            if s["tokens"] >= 6 and s["tps"] > s["peak_tps"]:
+                s["peak_tps"] = s["tps"]
+
+            slot = self._ensure_slot_locked(sess_key, now=now, prefer_active=True)
+            if slot is not None:
+                _append_jsonl_atomic(self.events_path, {
+                    "t": self._rel_t(now),
+                    "ev": "tok",
+                    "slot": slot,
+                    "session": sess_key,
+                    "turn": s["turn"],
+                    "st": s["state"],
+                    "r": reasoning,
+                    "c": content,
+                    "n": s["tokens"],
+                    "rn": s["think_tokens"],
+                    "an": s["ans_tokens"],
+                    "tools": s["tool_count"],
+                    "tps": round(s["tps"], 2),
+                    "pk": round(s["peak_tps"], 2),
+                    "ttft": round(s["ttft_ms"], 1) if s["ttft_ms"] is not None else None,
+                })
+            self._flush_header_locked(now)
+
+    def on_tool_start(self, sess_key: str, tool_name: str, args_preview: str = "") -> None:
+        now = time.monotonic()
+        with self._lock:
+            s = self._get_or_create_session_locked(sess_key, now=now)
+            s["state"] = "TOOL"
+            s["tool_count"] += 1
+            s["updated_t"] = now
+            slot = self._ensure_slot_locked(sess_key, now=now, prefer_active=True)
+            if slot is not None:
+                _append_jsonl_atomic(self.events_path, {
+                    "t": self._rel_t(now),
+                    "ev": "tool",
+                    "slot": slot,
+                    "session": sess_key,
+                    "turn": s["turn"],
+                    "st": "TOOL",
+                    "tool": tool_name,
+                    "args": args_preview[:80],
+                    "tools": s["tool_count"],
+                })
+            self._flush_header_locked(now)
+
+    def on_request_done(
+        self,
+        sess_key: str,
+        *,
+        completion_tokens: int = 0,
+        decode_tok_s: float | None = None,
+        valid_tools: int = 0,
+        total_tools: int = 0,
+    ) -> None:
+        now = time.monotonic()
+        with self._lock:
+            s = self._get_or_create_session_locked(sess_key, now=now)
+            if decode_tok_s is not None and decode_tok_s > 0.0:
+                s["tps"] = float(decode_tok_s)
+                if s["tps"] > s["peak_tps"]:
+                    s["peak_tps"] = s["tps"]
+            self._valid_tools += max(0, int(valid_tools))
+            self._total_tools += max(0, int(total_tools))
+            s["updated_t"] = now
+            self._flush_header_locked(now)
+
+    def on_unittest_start(self, sess_key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            s = self._get_or_create_session_locked(sess_key, now=now)
+            s["state"] = "UNITTEST"
+            s["updated_t"] = now
+            slot = self._ensure_slot_locked(sess_key, now=now, prefer_active=True)
+            if slot is not None:
+                _append_jsonl_atomic(self.events_path, {
+                    "t": self._rel_t(now),
+                    "ev": "state",
+                    "slot": slot,
+                    "session": sess_key,
+                    "turn": s["turn"],
+                    "st": "UNITTEST",
+                    "n": s["tokens"],
+                    "tools": s["tool_count"],
+                    "tps": round(s["tps"], 2),
+                    "pk": round(s["peak_tps"], 2),
+                    "msg": "Running sandbox unittest...",
+                })
+            self._flush_header_locked(now, force=True)
+
+    def on_session_complete(
+        self,
+        sess_key: str,
+        *,
+        passed: bool,
+        unittest_passed: bool = False,
+        tool_count: int | None = None,
+        msg: str = "",
+    ) -> None:
+        now = time.monotonic()
+        with self._lock:
+            s = self._get_or_create_session_locked(sess_key, now=now)
+            st = "PASS" if passed else "FAIL"
+            s["state"] = st
+            s["updated_t"] = now
+            s["finished_t"] = now
+            if tool_count is not None and tool_count > s["tool_count"]:
+                s["tool_count"] = int(tool_count)
+            slot = self._ensure_slot_locked(sess_key, now=now, prefer_active=False)
+            verdict_msg = msg or ("unittest PASS · grade PASS" if passed else f"unittest={'PASS' if unittest_passed else 'FAIL'} · grade FAIL")
+            if slot is not None:
+                _append_jsonl_atomic(self.events_path, {
+                    "t": self._rel_t(now),
+                    "ev": "done",
+                    "slot": slot,
+                    "session": sess_key,
+                    "turn": s["turn"],
+                    "st": st,
+                    "n": s["tokens"],
+                    "rn": s["think_tokens"],
+                    "an": s["ans_tokens"],
+                    "tools": s["tool_count"],
+                    "tps": round(s["tps"], 2),
+                    "pk": round(s["peak_tps"], 2),
+                    "ttft": round(s["ttft_ms"], 1) if s["ttft_ms"] is not None else None,
+                    "msg": verdict_msg,
+                })
+            self._flush_header_locked(now, force=True)
+
+    def on_session_cancelled(self, sess_key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            s = self._get_or_create_session_locked(sess_key, now=now)
+            if s["state"] in _GRID_TERMINAL_STATES:
+                return
+            s["state"] = "CANCELLED"
+            s["updated_t"] = now
+            s["finished_t"] = now
+            slot = self._session_to_slot.get(sess_key)
+            if slot is not None:
+                _append_jsonl_atomic(self.events_path, {
+                    "t": self._rel_t(now),
+                    "ev": "done",
+                    "slot": slot,
+                    "session": sess_key,
+                    "turn": s["turn"],
+                    "st": "CANCELLED",
+                    "n": s["tokens"],
+                    "rn": s["think_tokens"],
+                    "an": s["ans_tokens"],
+                    "tools": s["tool_count"],
+                    "tps": round(s["tps"], 2),
+                    "pk": round(s["peak_tps"], 2),
+                    "msg": "Client cancelled mid-stream",
+                })
+            self._flush_header_locked(now, force=True)
+
+    def publish_health(self, health: dict[str, Any] | None) -> None:
+        if not health:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if not self._health_t0:
+                self._health_t0 = dict(health)
+            self._health_cur = dict(health)
+            h0 = self._health_t0
+            n_pass = sum(1 for s in self._sessions.values() if not s.get("is_cancel_probe") and s["state"] == "PASS")
+            n_fail = sum(1 for s in self._sessions.values() if not s.get("is_cancel_probe") and s["state"] in ("FAIL", "ERROR"))
+            _append_jsonl_atomic(self.events_path, {
+                "t": self._rel_t(now),
+                "ev": "health",
+                "gpu_gb": health.get("gpu_allocated_gb"),
+                "kv_used": health.get("kv_pages_used"),
+                "kv_total": health.get("kv_pages_total"),
+                "phits": max(0, int(health.get("prefix_cache_hits") or 0) - int(h0.get("prefix_cache_hits") or 0)),
+                "df2": max(0, int(health.get("spec_dflash2_steps") or 0) - int(h0.get("spec_dflash2_steps") or 0)),
+                "mtp": max(0, int(health.get("spec_batch_mtp_steps") or 0) - int(h0.get("spec_batch_mtp_steps") or 0)),
+                "drafted": max(0, int(health.get("spec_drafted_tokens") or 0) - int(h0.get("spec_drafted_tokens") or 0)),
+                "accepted": max(0, int(health.get("spec_accepted_tokens") or 0) - int(h0.get("spec_accepted_tokens") or 0)),
+                "total_tokens": self._total_tokens,
+                "valid_tools": self._valid_tools,
+                "passed": n_pass,
+                "failed": n_fail,
+            })
+            self._flush_header_locked(now, force=True)
+
+    def finalize(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            self._done = True
+            self._flush_header_locked(now, force=True)
+            elapsed = max(0.01, now - self._t0)
+            n_pass = sum(1 for s in self._sessions.values() if not s.get("is_cancel_probe") and s["state"] == "PASS")
+            n_fail = sum(1 for s in self._sessions.values() if not s.get("is_cancel_probe") and s["state"] in ("FAIL", "ERROR"))
+            summary = {
+                "tier": self.tier,
+                "concurrency": self.concurrency,
+                "rows": self.rows,
+                "cols": self.cols,
+                "grid_slots": self.num_slots,
+                "slot_bindings": self._slot_bind_count,
+                "total_tokens": self._total_tokens,
+                "elapsed_s": round(elapsed, 3),
+                "wall_avg_tps": round(self._total_tokens / elapsed, 2),
+                "peak_agg_tps": round(self._peak_agg_tps, 2),
+                "valid_tools": self._valid_tools,
+                "total_tools": self._total_tools,
+                "passed": n_pass,
+                "failed": n_fail,
+                "events_file": self.events_path,
+                "meta_file": self.meta_path,
+            }
+            _atomic_write_json_file(os.path.join(self.trace_dir, "summary.json"), summary)
+            return summary
+
+    def slot_owner_snapshot(self) -> list[str | None]:
+        with self._lock:
+            return list(self._slot_owner)
+
+
+class GridWaveVisualizer:
+    """Atomic 1-RPC Native Rex Multi-Pane Grid window for one concurrent `opencode-stress` wave."""
+
+    def __init__(
+        self,
+        orch: rex_orch.RexOrchestrator,
+        bus: GridEventBus,
+        *,
+        keep_open_on_fail: bool = True,
+    ) -> None:
+        self.orch = orch
+        self.bus = bus
+        self.keep_open_on_fail = keep_open_on_fail
+        self.session_id: str = ""
+        self.window_id: str = ""
+        self.block_ids: list[str] = []
+        self.header_capture_path: str = ""
+        self.active: bool = False
+
+    def start(self) -> bool:
+        rex_orch_py = os.path.join(_SCRIPT_DIR, "rex_orch.py")
+        header_cmd = [
+            sys.executable,
+            rex_orch_py,
+            "grid-header",
+            "--run-dir",
+            self.bus.trace_dir,
+            "--ipc-dir",
+            self.bus.ipc_dir,
+        ]
+        pane_specs: list[tuple[str, list[str]]] = []
+        for idx in range(self.bus.num_slots):
+            title = self.bus._prompts[idx][0] if idx < len(self.bus._prompts) else f"slot-{idx + 1:02d}"
+            lbl = f"#{idx + 1:02d} {title[:18]}"
+            cmd = [
+                sys.executable,
+                rex_orch_py,
+                "grid-pane",
+                "--run-dir",
+                self.bus.trace_dir,
+                "--slot",
+                str(idx),
+                "--ipc-dir",
+                self.bus.ipc_dir,
+            ]
+            pane_specs.append((lbl, cmd))
+
+        try:
+            res = self.orch.create_grid_window(
+                window_label=self.bus.window_label,
+                rows=self.bus.rows,
+                cols=self.bus.cols,
+                header_cmd=header_cmd,
+                pane_specs=pane_specs,
+                header_label=f"Sparkles {self.bus.tier.upper()} c{self.bus.concurrency}",
+                header_ratio=0.09,
+                focus=True,
+            )
+            self.session_id = str(res.get("session_id") or "")
+            self.window_id = str(res.get("window_id") or "")
+            self.block_ids = list(res.get("block_ids") or [])
+        except Exception:
+            return False
+
+        # Wait briefly for panes to report ready so initial frames render before requests fire
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            ready = sum(
+                1 for i in range(self.bus.num_slots)
+                if os.path.exists(os.path.join(self.bus.ipc_dir, f"pane_{i:02d}.ready"))
+            )
+            if ready == self.bus.num_slots and os.path.exists(os.path.join(self.bus.ipc_dir, "header.ready")):
+                break
+            time.sleep(0.05)
+
+        self.active = True
+        return True
+
+    def capture_header(self) -> str:
+        if not self.block_ids:
+            return ""
+        text = self.orch.capture(self.block_ids[0], fmt="text", trim=True)
+        out_path = os.path.join(self.bus.trace_dir, "grid_header_capture.txt")
+        try:
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.header_capture_path = out_path
+        except OSError:
+            pass
+        return text
+
+    def stop(self, *, failed: bool = False) -> None:
+        if not self.active:
+            return
+        self.active = False
+        if failed and self.keep_open_on_fail:
+            print(
+                f"[opencode-stress] Preserved Rex grid window '{self.bus.window_label}' ({self.window_id}) "
+                f"in session '{self.orch.session}' for failure inspection (attach via: rex attach {self.orch.session})",
+                file=sys.stderr,
+            )
+            return
+
+        stop_path = os.path.join(self.bus.ipc_dir, "stop.flag")
+        try:
+            with open(stop_path, "w", encoding="utf-8") as sf:
+                sf.write("stop\n")
+        except OSError:
+            pass
+        time.sleep(0.3)
+        if self.window_id:
+            try:
+                self.orch.close_grid_window(
+                    self.window_id,
+                    session_id=self.session_id or None,
+                    return_to_overview=True,
+                )
+            except Exception:
+                pass
+        shutil.rmtree(self.bus.ipc_dir, ignore_errors=True)
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "window_label": self.bus.window_label,
+            "window_id": self.window_id,
+            "rows": self.bus.rows,
+            "cols": self.bus.cols,
+            "blocks": len(self.block_ids),
+            "events_file": self.bus.events_path,
+            "meta_file": self.bus.meta_path,
+            "header_capture": self.header_capture_path,
+        }
+
+
 def _health_delta(
     health_before: dict[str, Any] | None,
     health_after: dict[str, Any] | None,
@@ -1498,7 +2277,7 @@ def run_tier(
     progress: ProgressLogger | None = None,
     orch: rex_orch.RexOrchestrator | None = None,
     watch_tui: bool = False,
-    tui_mode: str = "full",
+    tui_mode: str = "grid",
     keep_open_on_fail: bool = True,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Execute one complete stress tier (all concurrent tasks + Turn 2 + cancel probes)."""
@@ -1525,6 +2304,23 @@ def run_tier(
     all_canaries = [t.canary_token for t in tasks]
     api_base_v1 = f"{proxy.base_url}/v1"
 
+    # Always record a replayable per-wave GridEventBus (`events.jsonl` + `meta.json`) in tier_trace_dir
+    grid_dims = rex_orch.select_grid_dimensions(concurrency, tier=tier)
+    bus_rows, bus_cols = grid_dims if grid_dims is not None else (1, 1)
+    event_bus = GridEventBus(
+        tier_trace_dir,
+        tier=tier,
+        concurrency=concurrency,
+        rows=bus_rows,
+        cols=bus_cols,
+        model_label=model_id,
+        rex_session=(orch.session if orch is not None else rex_orch.DEFAULT_SESSION),
+        window_label=f"stress-{tier}-c{concurrency}",
+        health_initial=health_before,
+    )
+    event_bus.register_sessions([(t.task_id, t.task_id) for t in tasks])
+    proxy.set_event_bus(event_bus)
+
     peak_gpu_gb = float((health_before or {}).get("gpu_allocated_gb") or 0.0)
     peak_rss_mb = float((proc_before or {}).get("rss_mb") or 0.0)
     monitor_stop = threading.Event()
@@ -1535,6 +2331,7 @@ def run_tier(
             h = probe_sparkles_health(origin_url)
             if h:
                 peak_gpu_gb = max(peak_gpu_gb, float(h.get("gpu_allocated_gb") or 0.0))
+                event_bus.publish_health(h)
             pm = read_proc_metrics(server_pid)
             if pm:
                 peak_rss_mb = max(peak_rss_mb, float(pm.get("rss_mb") or 0.0))
@@ -1547,12 +2344,34 @@ def run_tier(
     session_traces: list[dict[str, Any]] = []
     cancel_results: list[dict[str, Any]] = []
 
-    # Start wave-scoped spotlight `opencode serve` + live OpenCode TUI for tasks[0] when --rex --watch-tui
+    # Visual mode selection:
+    # - `tui_mode == "grid"` + multi-session (`c > 1`): atomic 1-RPC Native Rex Multi-Pane Grid (`2x2`/`2x4`/`4x4`)
+    # - `tui_mode == "grid"` + `c == 1` (`1m c1`): seamlessly uses existing single-session native OpenCode spotlight TUI
+    # - `tui_mode in ("full", "compact", "mini")`: uses native OpenCode spotlight TUI
+    grid_vis: GridWaveVisualizer | None = None
+    grid_meta: dict[str, Any] | None = None
     spotlight: SpotlightSession | None = None
     spotlight_meta: dict[str, Any] | None = None
-    if watch_tui and orch is not None and progress is not None and progress.window_id and tasks:
+
+    use_grid_tui = bool(watch_tui and orch is not None and tui_mode == "grid" and grid_dims is not None)
+    if use_grid_tui and orch is not None:
+        cand_grid = GridWaveVisualizer(orch=orch, bus=event_bus, keep_open_on_fail=keep_open_on_fail)
+        if cand_grid.start():
+            grid_vis = cand_grid
+            if progress is not None:
+                progress.emit(
+                    f"=== [{tier}] native Rex GRID attached · {bus_rows}x{bus_cols} ({bus_rows * bus_cols + 1} panes) "
+                    f"· window={event_bus.window_label} · replay={tier_trace_dir} ==="
+                )
+        elif progress is not None:
+            progress.emit(
+                f"=== [{tier}] WARNING: native Rex grid window failed to open; falling back to headless ==="
+            )
+    elif watch_tui and orch is not None and progress is not None and progress.window_id and tasks:
         sp_task = tasks[0]
-        _write_opencode_config(sp_task.workdir, api_base_v1, model_id, ctx_limit=ctx_limit)
+        sp_api_v1 = f"{proxy.base_url}/s/{urllib.parse.quote(sp_task.task_id, safe='')}/v1"
+        _write_opencode_config(sp_task.workdir, sp_api_v1, model_id, ctx_limit=ctx_limit)
+        eff_sp_mode = "full" if tui_mode == "grid" else tui_mode
         cand_sp = SpotlightSession(
             oc_bin=oc_bin,
             task=sp_task,
@@ -1560,14 +2379,14 @@ def run_tier(
             orch=orch,
             window_id=progress.window_id,
             anchor_block_id=progress.block_id,
-            tui_mode=tui_mode,
+            tui_mode=eff_sp_mode,
             keep_open_on_fail=keep_open_on_fail,
         )
         if cand_sp.start():
             spotlight = cand_sp
             progress.emit(
                 f"=== [{tier}] spotlight LIVE TUI attached · {sp_task.task_id} · "
-                f"server={spotlight.server_url} · session={spotlight.session_id or 'auto'} · mode={tui_mode} ==="
+                f"server={spotlight.server_url} · session={spotlight.session_id or 'auto'} · mode={eff_sp_mode} ==="
             )
         else:
             progress.emit(
@@ -1577,8 +2396,9 @@ def run_tier(
     def _execute_one(task: SandboxTask) -> dict[str, Any]:
         is_spotlight = (spotlight is not None and spotlight.active and task.task_id == spotlight.task.task_id)
         model_key = f"{model_id}-stoch" if task.temperature > 0.0 else model_id
+        task_api_v1 = f"{proxy.base_url}/s/{urllib.parse.quote(task.task_id, safe='')}/v1"
         if not is_spotlight:
-            _write_opencode_config(task.workdir, api_base_v1, model_id, ctx_limit=ctx_limit)
+            _write_opencode_config(task.workdir, task_api_v1, model_id, ctx_limit=ctx_limit)
 
         midrun_stop = threading.Event()
         midrun_thread: threading.Thread | None = None
@@ -1590,6 +2410,7 @@ def run_tier(
             midrun_thread = threading.Thread(target=_midrun_capture, daemon=True)
             midrun_thread.start()
 
+        event_bus.on_turn_start(task.task_id, "T1")
         try:
             t1 = run_opencode_turn(
                 oc_bin=oc_bin,
@@ -1615,6 +2436,7 @@ def run_tier(
 
         t2: dict[str, Any] | None = None
         if t1.get("session_id") and t1.get("returncode") == 0:
+            event_bus.on_turn_start(task.task_id, "T2")
             t2 = run_opencode_turn(
                 oc_bin=oc_bin,
                 workdir=task.workdir,
@@ -1631,8 +2453,15 @@ def run_tier(
             time.sleep(0.4)
             spotlight.capture_snapshot("final")
 
+        event_bus.on_unittest_start(task.task_id)
         other_canaries = [c for c in all_canaries if c != task.canary_token]
         grader = grade_sandbox_session(task, t1, t2, other_canaries=other_canaries, require_turn2=True)
+        event_bus.on_session_complete(
+            task.task_id,
+            passed=bool(grader.get("passed")),
+            unittest_passed=bool(grader.get("unittest_passed")),
+            tool_count=int(grader.get("tool_count") or 0),
+        )
 
         if progress is not None:
             progress.emit(format_turn_progress_line(task.task_id, "T2", t2, spotlight=is_spotlight, grader=grader))
@@ -1676,7 +2505,7 @@ def run_tier(
                 ex.submit(
                     run_cancel_probe,
                     oc_bin,
-                    api_base_v1,
+                    f"{proxy.base_url}/s/cancel_{ci:02d}/v1",
                     model_id,
                     ctx_limit,
                     ci,
@@ -1687,7 +2516,9 @@ def run_tier(
             for fut in task_futs:
                 session_traces.append(fut.result())
             for cfut in cancel_futs:
-                cancel_results.append(cfut.result())
+                cres = cfut.result()
+                cancel_results.append(cres)
+                event_bus.on_session_cancelled(f"cancel_{cres['probe_idx']:02d}")
     except BaseException as exc:
         wave_exc = exc
         raise
@@ -1703,12 +2534,20 @@ def run_tier(
             "wait_s": round(time.monotonic() - drain_t0, 3),
             "inflight_after_drain": proxy.inflight_count,
         }
+        proxy.set_event_bus(None)
+        event_bus.finalize()
+        wave_failed = (
+            wave_exc is not None
+            or len(session_traces) != len(tasks)
+            or any(not tr.get("grader", {}).get("passed") for tr in session_traces)
+        )
+        if grid_vis is not None:
+            grid_vis.capture_header()
+            grid_meta = grid_vis.metadata()
+            grid_vis.stop(failed=wave_failed)
+        else:
+            shutil.rmtree(event_bus.ipc_dir, ignore_errors=True)
         if spotlight is not None:
-            wave_failed = (
-                wave_exc is not None
-                or len(session_traces) != len(tasks)
-                or any(not tr.get("grader", {}).get("passed") for tr in session_traces)
-            )
             if wave_failed and "final" not in spotlight.captures:
                 spotlight.capture_snapshot("fail")
             spotlight_meta = spotlight.metadata()
@@ -1877,6 +2716,8 @@ def run_tier(
         "prefix_cache_hits_delta": spec_cache["prefix_cache_hits_delta"],
         "spec_cache_breakdown": spec_cache,
         "spotlight": spotlight_meta,
+        "grid_visualizer": grid_meta,
+        "events_file": event_bus.events_path,
         "health_dashboard_capture": health_dashboard_capture_path,
     }
     return tier_summary, session_traces
@@ -2275,7 +3116,7 @@ def run_suite_against_url(
     use_rex: bool = False,
     rex_session: str = rex_orch.DEFAULT_SESSION,
     watch_tui: bool | None = None,
-    tui_mode: str = "full",
+    tui_mode: str = "grid",
     keep_open_on_fail: bool = True,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     origin_url = normalize_origin_url(url)
@@ -2759,6 +3600,170 @@ def run_cpu_selftest() -> int:
     for tok in ("[burst_00_ratelimit]", "★", "grep→read→edit→shell", "unittest PASS", "118 tok/s", "cache.read=4,512"):
         assert tok in p_line, f"Missing {tok!r} in progress line: {p_line!r}"
     print(f"[self-test] Live progress line format OK: {p_line}")
+
+    # 7. Verify GridEventBus c32 -> 16-pane slot recycling + TelemetryProxy session routing + events.jsonl replay
+    bus_dir = tempfile.mkdtemp(prefix="sparkles-grid-bus-test-")
+    try:
+        bus = GridEventBus(
+            bus_dir,
+            tier="burst",
+            concurrency=32,
+            rows=4,
+            cols=4,
+            model_label="Qwen4-35B-A3B",
+            health_initial={"kv_pages_total": 90000, "kv_pages_used": 100, "kv_page_tokens": 16, "prefix_cache_hits": 0},
+        )
+        sess_specs = [(f"burst_{i:02d}_task", f"burst_{i:02d}") for i in range(32)]
+        bus.register_sessions(sess_specs)
+        owners_initial = bus.slot_owner_snapshot()
+        assert owners_initial == [f"burst_{i:02d}_task" for i in range(16)], f"Unexpected initial slot owners: {owners_initial}"
+
+        # Drive first 16 sessions through full lifecycle -> terminal PASS/FAIL
+        for i in range(16):
+            sk = f"burst_{i:02d}_task"
+            bus.on_turn_start(sk, "T1")
+            bus.on_sse_delta(sk, reasoning="checking bug ", ttft_ms=42.0)
+            bus.on_tool_start(sk, "read", "app.py")
+            bus.on_sse_delta(sk, content="fixed cleanly", ttft_ms=42.0)
+            bus.on_request_done(sk, completion_tokens=20, decode_tok_s=115.0, valid_tools=1, total_tools=1)
+            bus.on_unittest_start(sk)
+            bus.on_session_complete(sk, passed=(i != 15), unittest_passed=(i != 15), tool_count=1)
+
+        # Drive next 16 sessions (16..31) -> must recycle all 16 panes cleanly!
+        for i in range(16, 32):
+            sk = f"burst_{i:02d}_task"
+            bus.on_turn_start(sk, "T1")
+            bus.on_sse_delta(sk, reasoning="wave2 think ", ttft_ms=35.0)
+            bus.on_sse_delta(sk, content="wave2 patch ", ttft_ms=35.0)
+            bus.on_request_done(sk, completion_tokens=18, decode_tok_s=120.0, valid_tools=1, total_tools=1)
+            bus.on_session_complete(sk, passed=True, unittest_passed=True, tool_count=1)
+
+        bus.on_session_cancelled("cancel_00")
+        bus.publish_health({
+            "kv_pages_total": 90000,
+            "kv_pages_used": 2048,
+            "kv_page_tokens": 16,
+            "prefix_cache_hits": 24,
+            "protected_prefix_checkpoints": 4,
+            "spec_dflash2_steps": 5,
+            "spec_batch_mtp_steps": 60,
+            "spec_drafted_tokens": 500,
+            "spec_accepted_tokens": 350,
+            "gpu_allocated_gb": 47.2,
+        })
+        bus_summary = bus.finalize()
+        owners_final = bus.slot_owner_snapshot()
+        assert set(owners_final) == {f"burst_{i:02d}_task" for i in range(16, 32)}, (
+            f"Expected slots 0..15 recycled to sessions 16..31, got {owners_final}"
+        )
+        assert bus_summary["slot_bindings"] >= 32, f"Expected >=32 slot bindings, got {bus_summary}"
+        assert bus_summary["passed"] == 31 and bus_summary["failed"] == 1
+        assert bus_summary["valid_tools"] == 32 and bus_summary["total_tools"] == 32
+
+        ev_lines = [
+            json.loads(ln)
+            for ln in open(bus.events_path, "r", encoding="utf-8").read().splitlines()
+            if ln.strip()
+        ]
+        ev_types = {e["ev"] for e in ev_lines}
+        for req_ev in ("slot_bind", "state", "tok", "tool", "done", "health"):
+            assert req_ev in ev_types, f"Missing event type {req_ev!r} in events.jsonl: {ev_types}"
+        slot_vals = {e["slot"] for e in ev_lines if "slot" in e}
+        assert slot_vals == set(range(16)), f"Expected slot ids 0..15, got {slot_vals}"
+
+        # Test TelemetryProxy `/s/<session_key>/v1/chat/completions` live SSE hook routing
+        seen_upstream_paths: list[str] = []
+
+        class _HookSSEHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                seen_upstream_paths.append(self.path)
+                cl = int(self.headers.get("Content-Length", "0") or "0")
+                if cl > 0:
+                    self.rfile.read(cl)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"reasoning_content": "plan "}}]},
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "read", "arguments": "{\"path\":\"a.py\"}"}}]}}]},
+                    {"choices": [{"index": 0, "delta": {"content": "done"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 4}},
+                ]
+                for ch in chunks:
+                    self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        hook_srv = _ThreadingHTTPServer(("127.0.0.1", 0), _HookSSEHandler)
+        hook_port = hook_srv.server_address[1]
+        hook_thr = threading.Thread(target=hook_srv.serve_forever, daemon=True)
+        hook_thr.start()
+        hook_proxy = TelemetryProxy(f"http://127.0.0.1:{hook_port}")
+        hook_bus_dir = tempfile.mkdtemp(prefix="sparkles-proxy-bus-test-")
+        hook_proxy.start()
+        try:
+            hbus = GridEventBus(hook_bus_dir, tier="256k", concurrency=4, rows=2, cols=2, model_label="Qwen4-35B-A3B")
+            hbus.register_sessions([("sess_alpha", "sess_alpha")])
+            hook_proxy.set_event_bus(hbus)
+            req = urllib.request.Request(
+                f"{hook_proxy.base_url}/s/sess_alpha/v1/chat/completions",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                resp.read()
+            assert hook_proxy.wait_quiescent(timeout_s=2.0, quiet_s=0.05)
+            hbus_sum = hbus.finalize()
+            assert seen_upstream_paths == ["/v1/chat/completions"], f"Prefix not stripped: {seen_upstream_paths}"
+            hrecs = hook_proxy.snapshot_records()
+            assert len(hrecs) == 1 and hrecs[0]["session_key"] == "sess_alpha"
+            assert hbus_sum["total_tokens"] == 2 and hbus_sum["valid_tools"] == 1
+        finally:
+            hook_proxy.set_event_bus(None)
+            hook_proxy.stop()
+            hook_srv.shutdown()
+            hook_srv.server_close()
+            hook_thr.join(timeout=2.0)
+            shutil.rmtree(hook_bus_dir, ignore_errors=True)
+
+        # Replay recorded c32 -> 16-pane trace through tools/rex_showcase.py --replay --headless
+        repo_root = os.path.abspath(os.path.join(_SCRIPT_DIR, "..", "..", "..", ".."))
+        showcase_py = os.path.join(repo_root, "tools", "rex_showcase.py")
+        if os.path.isfile(showcase_py):
+            rp = subprocess.run(
+                [
+                    sys.executable,
+                    showcase_py,
+                    "--replay",
+                    bus_dir,
+                    "--headless",
+                    "--speed",
+                    "50",
+                    "--pre-delay",
+                    "0",
+                    "--hold-seconds",
+                    "0",
+                    "--timeout",
+                    "30",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=35.0,
+            )
+            assert rp.returncode == 0, (
+                f"rex_showcase.py --replay --headless failed (rc={rp.returncode}):\n"
+                f"stdout={rp.stdout}\nstderr={rp.stderr}"
+            )
+        print("[self-test] GridEventBus c32->16 recycling + TelemetryProxy routing + rex_showcase --replay: PASS")
+    finally:
+        shutil.rmtree(bus_dir, ignore_errors=True)
+
     assert rex_orch.run_selftest() == 0, "rex_orch self-test failed!"
 
     print("[self-test] ALL PURE-CPU SELF-TESTS PASSED!")
@@ -2789,7 +3794,7 @@ def drive_opencode_stress_feature(
     use_rex: bool = False,
     rex_session: str = rex_orch.DEFAULT_SESSION,
     watch_tui: bool | None = None,
-    tui_mode: str = "full",
+    tui_mode: str = "grid",
     keep_open_on_fail: bool = True,
 ) -> None:
     selected_tiers = tiers or ["burst", "128k", "256k", "1m"]
@@ -2925,7 +3930,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rex-session", default=rex_orch.DEFAULT_SESSION, help=f"Rex session name (default: {rex_orch.DEFAULT_SESSION})")
     ap.add_argument("--watch-tui", dest="watch_tui", action="store_true", default=None, help="Attach real live native OpenCode TUI for wave spotlight session (default ON with --rex)")
     ap.add_argument("--no-watch-tui", dest="watch_tui", action="store_false", help="Disable live OpenCode TUI split even when --rex is set")
-    ap.add_argument("--tui-mode", default="full", choices=["full", "mini"], help="Live OpenCode TUI flavor: full (`opencode`) or mini (`opencode mini`)")
+    ap.add_argument(
+        "--tui-mode",
+        default="grid",
+        choices=["grid", "full", "compact", "mini"],
+        help="Live Rex TUI mode: grid (multi-pane 2x2/2x4/4x4, c1 auto-spotlight), full (`opencode`), or compact/mini (`opencode mini`)",
+    )
     ap.add_argument("--keep-open-on-fail", dest="keep_open_on_fail", action="store_true", default=True, help="Keep Rex panes open on wave/gate failure for inspection (default: true)")
     ap.add_argument("--no-keep-open-on-fail", dest="keep_open_on_fail", action="store_false", help="Always close Rex panes even on failure")
     ap.add_argument("--self-test", action="store_true", help="Run pure-CPU self-tests (zero GPU) and exit")
