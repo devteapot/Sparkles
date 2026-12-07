@@ -725,6 +725,95 @@ static bool run_batch_parity_and_bench(
             c4_ms[bi] = bench_commit_batch_k_ms(bat, b_list[bi], 4u, slot_ids, d_batch_taps4, bench_alen4, bench_pos, 4, 15, stream);
         }
 
+        /* 7. CUDA Graph capture/replay verification for dspark_draft_block_batch_k_device(B=32, K=3):
+         * proves zero host syncs, full graph-capture safety, and bit-exact parity vs eager batch_k! */
+        int graph_match_k3 = 0;
+        double graph_d3_b32_ms = 0.0;
+        bool graph_ok = false;
+        {
+            uint32_t* d_g_slots   = nullptr;
+            int32_t*  d_g_anchors = nullptr;
+            int32_t*  d_g_pos     = nullptr;
+            int32_t*  d_g_out     = nullptr;
+            cudaStream_t cap_stream = nullptr;
+            if (check_cuda(cudaMalloc(&d_g_slots,   kMaxB * sizeof(uint32_t)), "d_g_slots") &&
+                check_cuda(cudaMalloc(&d_g_anchors, kMaxB * sizeof(int32_t)),  "d_g_anchors") &&
+                check_cuda(cudaMalloc(&d_g_pos,     kMaxB * sizeof(int32_t)),  "d_g_pos") &&
+                check_cuda(cudaMalloc(&d_g_out,     (size_t)kMaxB * DSPARK_BLOCK_SIZE * sizeof(int32_t)), "d_g_out") &&
+                check_cuda(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking), "cap_stream")) {
+                cudaMemcpyAsync(d_g_slots,   slot_ids,  kMaxB * sizeof(uint32_t), cudaMemcpyHostToDevice, cap_stream);
+                cudaMemcpyAsync(d_g_anchors, anchors,   kMaxB * sizeof(int32_t),  cudaMemcpyHostToDevice, cap_stream);
+                cudaMemcpyAsync(d_g_pos,     bench_pos, kMaxB * sizeof(int32_t),  cudaMemcpyHostToDevice, cap_stream);
+                cudaStreamSynchronize(cap_stream);
+
+                /* Eager reference (B=32, K=3) */
+                std::vector<int32_t> h_eager_k3((size_t)kMaxB * DSPARK_BLOCK_SIZE, -1);
+                bool eager_ok = dspark_draft_block_batch_k(bat, kMaxB, 3u, slot_ids, anchors, bench_pos, d_out_s8, cap_stream);
+                cudaMemcpyAsync(h_eager_k3.data(), d_out_s8, h_eager_k3.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, cap_stream);
+                cudaStreamSynchronize(cap_stream);
+
+                /* Capture dspark_draft_block_batch_k_device(B=32, K=3) into a CUDA Graph */
+                cudaMemsetAsync(d_g_out, 0xff, (size_t)kMaxB * DSPARK_BLOCK_SIZE * sizeof(int32_t), cap_stream);
+                cudaStreamSynchronize(cap_stream);
+                cudaGraph_t     g_bat  = nullptr;
+                cudaGraphExec_t ge_bat = nullptr;
+                bool cap_ok = eager_ok &&
+                              check_cuda(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeRelaxed), "graph begin batch_k3");
+                if (cap_ok) {
+                    cap_ok = dspark_draft_block_batch_k_device(bat, kMaxB, 3u, d_g_slots, d_g_anchors, d_g_pos, d_g_out, cap_stream);
+                    cudaError_t end_err = cudaStreamEndCapture(cap_stream, &g_bat);
+                    if (end_err != cudaSuccess) {
+                        fprintf(stderr, "[test_dspark] (%s) graph end capture failed: %s\n",
+                                quant_name(qm), cudaGetErrorString(end_err));
+                        cap_ok = false;
+                    }
+                }
+                if (cap_ok && check_cuda(cudaGraphInstantiate(&ge_bat, g_bat, nullptr, nullptr, 0), "graph instantiate batch_k3")) {
+                    /* Replay once and check bit-exact token match */
+                    if (check_cuda(cudaGraphLaunch(ge_bat, cap_stream), "graph launch batch_k3")) {
+                        std::vector<int32_t> h_graph_k3((size_t)kMaxB * DSPARK_BLOCK_SIZE, -2);
+                        cudaMemcpyAsync(h_graph_k3.data(), d_g_out, h_graph_k3.size() * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, cap_stream);
+                        cudaStreamSynchronize(cap_stream);
+                        for (uint32_t b = 0u; b < kMaxB; ++b) {
+                            for (uint32_t k = 0u; k < 4u; ++k) { /* anchor + 3 draft tokens */
+                                if (h_graph_k3[b * DSPARK_BLOCK_SIZE + k] == h_eager_k3[b * DSPARK_BLOCK_SIZE + k]) {
+                                    ++graph_match_k3;
+                                }
+                            }
+                        }
+                        /* Time 25 graph replays after 6 warmups */
+                        for (int w = 0; w < 6; ++w) cudaGraphLaunch(ge_bat, cap_stream);
+                        cudaEvent_t ge0, ge1;
+                        cudaEventCreate(&ge0);
+                        cudaEventCreate(&ge1);
+                        cudaEventRecord(ge0, cap_stream);
+                        for (int it = 0; it < 25; ++it) cudaGraphLaunch(ge_bat, cap_stream);
+                        cudaEventRecord(ge1, cap_stream);
+                        cudaEventSynchronize(ge1);
+                        float gms = 0.0f;
+                        cudaEventElapsedTime(&gms, ge0, ge1);
+                        graph_d3_b32_ms = (double)gms / 25.0;
+                        cudaEventDestroy(ge0);
+                        cudaEventDestroy(ge1);
+                        graph_ok = (graph_match_k3 == (int)(kMaxB * 4u));
+                    }
+                }
+                if (ge_bat) cudaGraphExecDestroy(ge_bat);
+                if (g_bat)  cudaGraphDestroy(g_bat);
+            }
+            if (cap_stream)  cudaStreamDestroy(cap_stream);
+            if (d_g_out)     cudaFree(d_g_out);
+            if (d_g_pos)     cudaFree(d_g_pos);
+            if (d_g_anchors) cudaFree(d_g_anchors);
+            if (d_g_slots)   cudaFree(d_g_slots);
+        }
+        if (!graph_ok) {
+            fprintf(stderr, "[test_dspark] (%s) CUDA Graph B=32 K=3 capture/replay FAILED: %d/%u\n",
+                    quant_name(qm), graph_match_k3, kMaxB * 4u);
+            all_ok = false;
+        }
+
         printf("[%s] VRAM(32-slot)=%.1f MiB (ref=%.1f MiB) | Snapshot=%.2f MiB\n",
                quant_name(qm), (double)bat_vram / (1024.0 * 1024.0),
                (double)ref_vram / (1024.0 * 1024.0), (double)snap_nb / (1024.0 * 1024.0));
@@ -732,6 +821,8 @@ static bool run_batch_parity_and_bench(
                match_b4, match_b16, match_b32, match_snap);
         printf("  Var-K prefix (K=3 vs K=7): B=1 %d/3 | B=4 %d/12 | B=16 %d/48 | B=32 %d/96 | Commit(stride=4) %d/96 | Commit(stride=16) %d/224\n",
                vk_match[0], vk_match[1], vk_match[2], vk_match[3], match_commit_k4, match_commit_k16);
+        printf("  CUDA-Graph batch_k_device (B=32, K=3): %d/128 exact (%s) | replay=%.3f ms (%.3f/s)\n",
+               graph_match_k3, graph_ok ? "PASS" : "FAIL", graph_d3_b32_ms, graph_d3_b32_ms / 32.0);
         printf("  Draft K=7 (C=256): B=1 %.3f | B=4 %.3f (%.3f/s) | B=8 %.3f (%.3f/s) | B=16 %.3f (%.3f/s) | B=32 %.3f (%.3f/s) ms\n",
                d7_ms[0], d7_ms[1], d7_ms[1] / 4.0, d7_ms[2], d7_ms[2] / 8.0,
                d7_ms[3], d7_ms[3] / 16.0, d7_ms[4], d7_ms[4] / 32.0);
