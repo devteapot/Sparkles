@@ -11,12 +11,14 @@
 namespace sparkles {
 
 struct SamplingParams {
-    float    temperature = 0.0f; /* <= 0 => greedy argmax */
-    float    top_p       = 1.0f; /* (0, 1], >= 1.0 disables */
-    float    min_p       = 0.0f; /* [0, 1), <= 0.0 disables */
-    uint32_t top_k       = 0u;   /* 0 disables, 1 => greedy */
-    uint64_t seed        = 42ull;
-    uint64_t counter     = 0ull;
+    float    temperature      = 0.0f; /* <= 0 => greedy argmax */
+    float    top_p            = 1.0f; /* (0, 1], >= 1.0 disables */
+    float    min_p            = 0.0f; /* [0, 1), <= 0.0 disables */
+    uint32_t top_k            = 0u;   /* 0 disables, 1 => greedy */
+    uint64_t seed             = 42ull;
+    uint64_t counter          = 0ull;
+    float    presence_penalty = 0.0f; /* [-2.0, 2.0], 0.0 disables (zero overhead) */
+    bool     presence_reset   = false;/* true on first sample of a new assistant reply */
 };
 
 /* Per-request runtime activation steering control (.svec). */

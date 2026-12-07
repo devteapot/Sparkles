@@ -35,7 +35,8 @@ SERVING_HEADERS := \
 	$(CORE_HEADERS) \
 	src/sparkles_scheduler.h \
 	src/sparkles_json.h \
-	src/sparkles_jinja.h
+	src/sparkles_jinja.h \
+	src/sparkles_protocol_adapters.h
 
 CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)

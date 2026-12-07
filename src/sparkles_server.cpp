@@ -12,6 +12,10 @@
  *   - POST /v1/chat/completions  (streaming SSE + non-streaming, reasoning separation,
  *                                 stop sequences, GPU radix sampling, cached_tokens)
  *   - POST /v1/completions       (streaming SSE + non-streaming, raw non-chat decode)
+ *   - POST /v1/messages          (Anthropic Messages API: streaming SSE + non-streaming,
+ *                                 thinking blocks, tool_use/tool_result, cache_read_input_tokens)
+ *   - POST /v1/responses         (OpenAI Responses API: streaming SSE + non-streaming,
+ *                                 function calling, previous_response_id continuations)
  */
 
 #include "core/sparkles_backend.h"
@@ -19,6 +23,7 @@
 #include "core/sparkles_tokenizer.h"
 #include "sparkles_jinja.h"
 #include "sparkles_json.h"
+#include "sparkles_protocol_adapters.h"
 #include "sparkles_scheduler.h"
 
 #include <arpa/inet.h>
@@ -158,16 +163,18 @@ private:
 class AsyncSseWorker;
 
 struct ServerContext {
-    SparklesBackend*     backend    = nullptr;
-    SparklesScheduler*   scheduler  = nullptr;
-    SparklesTokenizer*   tokenizer  = nullptr;
-    ToolReplayCache*     tool_cache = nullptr;
-    AsyncSseWorker*      sse_worker = nullptr;
-    const JinjaTemplate* jinja_tpl  = nullptr;
-    bool                 use_jinja  = false;
-    std::string          model_name;
-    int64_t              created_ts = 0;
-    SteeringParams       default_steering{};
+    SparklesBackend*                 backend             = nullptr;
+    SparklesScheduler*               scheduler           = nullptr;
+    SparklesTokenizer*               tokenizer           = nullptr;
+    ToolReplayCache*                 tool_cache          = nullptr;
+    proto::ResponseContinuationStore* resp_store         = nullptr;
+    AsyncSseWorker*                  sse_worker          = nullptr;
+    const JinjaTemplate*             jinja_tpl           = nullptr;
+    bool                             use_jinja           = false;
+    bool                             qwen4_card_defaults = false;
+    std::string                      model_name;
+    int64_t                          created_ts          = 0;
+    SteeringParams                   default_steering{};
 };
 
 static void append_json_escaped(std::string& out, std::string_view s) {
@@ -235,12 +242,19 @@ static constexpr const char SSE_HTTP_HEADERS[] =
     "Access-Control-Allow-Origin: *\r\n"
     "Connection: close\r\n\r\n";
 
+enum class SseProtocol : uint8_t {
+    OPENAI_CHAT = 0,
+    OPENAI_COMPLETIONS,
+    ANTHROPIC_MESSAGES,
+    OPENAI_RESPONSES
+};
+
 struct SseConnection {
     static constexpr size_t MAX_OUT_BUF_BYTES       = 256u * 1024u;
     static constexpr double WRITE_STALL_TIMEOUT_SEC = 15.0;
 
     int                                fd = -1;
-    bool                               is_chat = true;
+    SseProtocol                        proto = SseProtocol::OPENAI_CHAT;
     std::shared_ptr<RequestHandle>         handle;
     std::unique_ptr<SparklesStreamDecoder> decoder;
     ToolReplayCache*                   tool_cache = nullptr;
@@ -248,6 +262,8 @@ struct SseConnection {
 
     /* Pre-formatted static chunk prefix (eliminates per-token ostringstream & json_escape!) */
     std::string                        chunk_prefix;
+    proto::AnthropicSseState           anthropic{};
+    proto::ResponsesSseState           responses{};
     uint32_t                           prompt_toks = 0u;
     uint32_t                           cached_toks = 0u;
     uint32_t                           comp_toks   = 0u;
@@ -371,37 +387,66 @@ private:
         c.out_buf.append(",\"finish_reason\":null}]}\n\n");
     }
 
+    static void append_protocol_delta(SseConnection& c, const StreamDelta& d) {
+        switch (c.proto) {
+            case SseProtocol::OPENAI_CHAT:
+                append_chat_delta(c, d);
+                break;
+            case SseProtocol::OPENAI_COMPLETIONS:
+                append_completion_text(c, d.content);
+                break;
+            case SseProtocol::ANTHROPIC_MESSAGES:
+                c.anthropic.emit_delta(c.out_buf, d, c.prompt_toks, c.cached_toks);
+                break;
+            case SseProtocol::OPENAI_RESPONSES:
+                c.responses.emit_delta(c.out_buf, d);
+                break;
+        }
+    }
+
+    static bool is_chat_like(SseProtocol p) {
+        return p != SseProtocol::OPENAI_COMPLETIONS;
+    }
+
     static void finalize_connection(SseConnection& c) {
         if (c.stream_finished) return;
         c.stream_finished = true;
-        if (c.is_chat) {
+        if (is_chat_like(c.proto)) {
             if (!c.had_error) {
                 if ((c.req_tool_mode == ToolChoiceMode::REQUIRED || c.req_tool_mode == ToolChoiceMode::NAMED) &&
                     !c.decoder->has_tool_calls()) {
                     c.had_error = true;
                     c.err_msg = "Model did not produce a required tool call";
-                } else {
-                    if (c.tool_cache) {
-                        for (const auto& cc : c.decoder->completed_tool_calls()) {
-                            c.tool_cache->put(cc.id, cc.name, cc.arguments_json, cc.raw_xml_body);
-                        }
-                    }
-                    if (c.decoder->has_tool_calls() && c.finish_reason == "stop") {
-                        c.finish_reason = "tool_calls";
+                } else if (c.tool_cache) {
+                    for (const auto& cc : c.decoder->completed_tool_calls()) {
+                        c.tool_cache->put(cc.id, cc.name, cc.arguments_json, cc.raw_xml_body);
                     }
                 }
             }
-            if (c.had_error) {
-                c.out_buf.append("data: {\"error\":{\"message\":");
-                append_json_escaped(c.out_buf, c.err_msg);
-                c.out_buf.append(",\"type\":\"server_error\"}}\n\n");
-            } else {
-                c.out_buf.append(c.chunk_prefix);
-                c.out_buf.append("},\"finish_reason\":");
-                append_json_escaped(c.out_buf, c.finish_reason);
-                c.out_buf.append("}],\"usage\":");
-                append_usage_json(c.out_buf, c.prompt_toks, c.comp_toks, c.cached_toks);
-                c.out_buf.append("}\n\ndata: [DONE]\n\n");
+            if (c.proto == SseProtocol::OPENAI_CHAT) {
+                if (!c.had_error && c.decoder->has_tool_calls() && c.finish_reason == "stop") {
+                    c.finish_reason = "tool_calls";
+                }
+                if (c.had_error) {
+                    c.out_buf.append("data: {\"error\":{\"message\":");
+                    append_json_escaped(c.out_buf, c.err_msg);
+                    c.out_buf.append(",\"type\":\"server_error\"}}\n\n");
+                } else {
+                    c.out_buf.append(c.chunk_prefix);
+                    c.out_buf.append("},\"finish_reason\":");
+                    append_json_escaped(c.out_buf, c.finish_reason);
+                    c.out_buf.append("}],\"usage\":");
+                    append_usage_json(c.out_buf, c.prompt_toks, c.comp_toks, c.cached_toks);
+                    c.out_buf.append("}\n\ndata: [DONE]\n\n");
+                }
+            } else if (c.proto == SseProtocol::ANTHROPIC_MESSAGES) {
+                c.anthropic.emit_finalize(
+                    c.out_buf, c.finish_reason, c.decoder->has_tool_calls(),
+                    c.had_error, c.err_msg, c.prompt_toks, c.comp_toks, c.cached_toks);
+            } else if (c.proto == SseProtocol::OPENAI_RESPONSES) {
+                c.responses.emit_finalize(
+                    c.out_buf, c.decoder->completed_tool_calls(), c.finish_reason,
+                    c.had_error, c.err_msg, c.prompt_toks, c.comp_toks, c.cached_toks);
             }
         } else {
             if (c.had_error) {
@@ -490,12 +535,12 @@ private:
                     if (c.handle->done.load(std::memory_order_acquire)) {
                         if (!c.handle->try_pop_fast_event(fe, &emsg)) {
                             auto tail = c.decoder->finish();
-                            if (c.is_chat) {
+                            if (is_chat_like(c.proto)) {
                                 if (c.decoder->has_tool_error()) {
                                     c.had_error = true;
                                     c.err_msg = c.decoder->tool_error();
                                 } else {
-                                    append_chat_delta(c, tail);
+                                    append_protocol_delta(c, tail);
                                 }
                             } else {
                                 append_completion_text(c, tail.content);
@@ -513,7 +558,7 @@ private:
                 if (fe.flags & FastTokenEvent::FLAG_IS_TOKEN) {
                     c.comp_toks = fe.completion_tokens;
                     auto d = c.decoder->push_token(fe.token_id);
-                    if (c.is_chat) {
+                    if (is_chat_like(c.proto)) {
                         if (c.decoder->has_tool_error()) {
                             c.had_error = true;
                             c.err_msg = c.decoder->tool_error();
@@ -521,7 +566,7 @@ private:
                             finalize_connection(c);
                             break;
                         }
-                        append_chat_delta(c, d);
+                        append_protocol_delta(c, d);
                     } else {
                         append_completion_text(c, d.content);
                     }
@@ -539,12 +584,12 @@ private:
                     c.finish_reason = finish_code_to_str(fe.finish_code);
                     if (!c.had_error) {
                         auto tail = c.decoder->finish();
-                        if (c.is_chat) {
+                        if (is_chat_like(c.proto)) {
                             if (c.decoder->has_tool_error()) {
                                 c.had_error = true;
                                 c.err_msg = c.decoder->tool_error();
                             } else {
-                                append_chat_delta(c, tail);
+                                append_protocol_delta(c, tail);
                             }
                         } else {
                             append_completion_text(c, tail.content);
@@ -1034,8 +1079,10 @@ static bool parse_stop_sequences(const JsonValue& root, std::vector<std::string>
     return false;
 }
 
-static bool parse_sampling_params(const JsonValue& root, SamplingParams& sp, std::string& err) {
+static bool parse_sampling_params(const JsonValue& root, SamplingParams& sp, std::string& err,
+                                  proto::SamplingPresenceFlags* out_flags = nullptr) {
     sp = SamplingParams{};
+    proto::SamplingPresenceFlags flags{};
 
     if (const JsonValue* tv = root.get("temperature")) {
         if (!tv->is_null()) {
@@ -1050,6 +1097,7 @@ static bool parse_sampling_params(const JsonValue& root, SamplingParams& sp, std
                 return false;
             }
             sp.temperature = fv;
+            flags.has_temperature = true;
         }
     }
     if (const JsonValue* pv = root.get("top_p")) {
@@ -1069,6 +1117,7 @@ static bool parse_sampling_params(const JsonValue& root, SamplingParams& sp, std
                 return false;
             }
             sp.top_p = fv;
+            flags.has_top_p = true;
         }
     }
     if (const JsonValue* mv = root.get("min_p")) {
@@ -1088,6 +1137,7 @@ static bool parse_sampling_params(const JsonValue& root, SamplingParams& sp, std
                 return false;
             }
             sp.min_p = fv;
+            flags.has_min_p = true;
         }
     }
     if (const JsonValue* kv = root.get("top_k")) {
@@ -1098,7 +1148,11 @@ static bool parse_sampling_params(const JsonValue& root, SamplingParams& sp, std
                 return false;
             }
             sp.top_k = (uint32_t)v;
+            flags.has_top_k = true;
         }
+    }
+    if (!proto::parse_presence_penalty(root, sp.presence_penalty, flags.has_presence_penalty, err)) {
+        return false;
     }
     if (const JsonValue* sv = root.get("seed")) {
         if (!sv->is_null()) {
@@ -1119,6 +1173,7 @@ static bool parse_sampling_params(const JsonValue& root, SamplingParams& sp, std
         sp.seed = 42ull ^ (g_cmpl_counter.load(std::memory_order_relaxed) * 0x9E3779B97F4A7C15ULL);
     }
     sp.counter = 0ull;
+    if (out_flags) *out_flags = flags;
     return true;
 }
 
@@ -1291,6 +1346,7 @@ static void handle_health(int fd, const ServerContext& ctx) {
         oss << json_escape(svecs[i].name);
     }
     oss << "],"
+        << "\"qwen4_card_defaults\":" << (ctx.qwen4_card_defaults ? "true" : "false") << ","
         << "\"chat_template_mode\":"
         << json_escape(ctx.use_jinja ? "jinja" : ctx.tokenizer->native_chat_mode_name()) << ","
         << "\"gpu_allocated_gb\":" << ctx.backend->gpu_allocated_gb()
@@ -2059,9 +2115,18 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     max_tokens = std::min(max_tokens, max_ctx);
 
     SamplingParams sp{};
-    if (!parse_sampling_params(body, sp, perr)) {
+    proto::SamplingPresenceFlags sp_flags{};
+    if (!parse_sampling_params(body, sp, perr, &sp_flags)) {
         send_error(fd, 400, "Bad Request", perr);
         return;
+    }
+    bool use_card_defaults = false;
+    if (!proto::parse_sampling_preset_flag(body, ctx.qwen4_card_defaults, use_card_defaults, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+    if (use_card_defaults) {
+        proto::apply_qwen4_card_defaults(sp, sp_flags, rendered.thinking_prefilled_open);
     }
 
     std::vector<std::string> stop_seqs;
@@ -2141,7 +2206,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     if (stream && ctx.sse_worker) {
         auto conn = std::make_unique<SseConnection>();
         conn->fd            = fd;
-        conn->is_chat       = true;
+        conn->proto         = SseProtocol::OPENAI_CHAT;
         conn->handle        = std::move(handle);
         conn->decoder       = tok->create_stream_decoder(dopts);
         conn->tool_cache    = ctx.tool_cache;
@@ -2420,7 +2485,7 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
     if (stream && ctx.sse_worker) {
         auto conn = std::make_unique<SseConnection>();
         conn->fd          = fd;
-        conn->is_chat     = false;
+        conn->proto       = SseProtocol::OPENAI_COMPLETIONS;
         conn->handle      = std::move(handle);
         conn->decoder     = ctx.tokenizer->create_stream_decoder(raw_dopts);
         conn->prompt_toks = init_prompt_toks;
@@ -2519,6 +2584,517 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
     send_json_response(fd, 200, "OK", oss.str());
 }
 
+static void send_anthropic_error(int fd, int code, const char* status,
+                                 const std::string& msg,
+                                 const std::string& err_type = "invalid_request_error") {
+    send_json_response(fd, code, status, proto::format_anthropic_error_json(err_type, msg));
+}
+
+static proto::ToolReplayLookupFn make_tool_replay_lookup(const ToolReplayCache* cache) {
+    return [cache](const std::string& call_id, const std::string& name,
+                   const std::string& canon_args, size_t remaining,
+                   std::string& out_xml, bool& exceeded) -> bool {
+        if (!cache) return false;
+        return cache->lookup_bounded(call_id, name, canon_args, remaining, out_xml, exceeded);
+    };
+}
+
+static void handle_anthropic_messages(int fd, const HttpRequest& req, const ServerContext& ctx,
+                                      const ReleaseFdFn& release_fd, bool& fd_transferred) {
+    JsonValue body;
+    std::string jerr;
+    if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
+        send_anthropic_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    const uint32_t max_ctx = ctx.backend->caps().max_ctx;
+    proto::AnthropicParsedRequest areq{};
+    std::string perr;
+    if (!proto::parse_anthropic_messages_request(
+            body, ctx.model_name, max_ctx, ctx.qwen4_card_defaults,
+            make_tool_replay_lookup(ctx.tool_cache), areq, perr)) {
+        send_anthropic_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    SamplingParams sp{};
+    proto::SamplingPresenceFlags sp_flags{};
+    if (!parse_sampling_params(body, sp, perr, &sp_flags)) {
+        send_anthropic_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    SteeringParams steer_p{};
+    if (!parse_steering_params(body, ctx, steer_p, perr)) {
+        send_anthropic_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    ParsedTools ptools{};
+    ptools.normalized_tools = std::move(areq.normalized_tools);
+    ptools.tools_json       = std::move(areq.tools_json);
+    ptools.param_types      = std::move(areq.param_types);
+    ptools.policy           = std::move(areq.policy);
+    ptools.parse_tool_calls = areq.parse_tool_calls;
+
+    RenderedChat rendered{};
+    if (ctx.use_jinja && ctx.jinja_tpl) {
+        std::string rerr;
+        if (!render_via_jinja(ctx, areq.jinja_msgs, ptools, areq.topts, nullptr, max_ctx, rendered, rerr)) {
+            send_anthropic_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
+            return;
+        }
+    } else {
+        rendered = ctx.tokenizer->apply_chat_template(areq.messages, areq.topts, (size_t)max_ctx - 1u);
+    }
+    if (rendered.truncated_by_limit || rendered.token_ids.size() >= max_ctx) {
+        send_anthropic_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
+        return;
+    }
+    if (rendered.token_ids.empty()) {
+        send_anthropic_error(fd, 400, "Bad Request", "Empty tokenized prompt");
+        return;
+    }
+
+    if (areq.use_card_defaults) {
+        proto::apply_qwen4_card_defaults(sp, sp_flags, rendered.thinking_prefilled_open);
+    }
+
+    RequestSpec spec{};
+    spec.prompt_tokens     = rendered.token_ids;
+    spec.rendered_bytes    = rendered.rendered_bytes;
+    spec.visible_bytes     = rendered.visible_bytes;
+    spec.turn_checkpoints  = rendered.turn_token_offsets;
+    spec.turn_byte_offsets = rendered.turn_byte_offsets;
+    spec.turn_vis_offsets  = rendered.turn_vis_offsets;
+    spec.rendered_boundaries.reserve(rendered.rendered_boundaries.size());
+    for (const auto& b : rendered.rendered_boundaries) {
+        spec.rendered_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
+    }
+    spec.visible_boundaries.reserve(rendered.visible_boundaries.size());
+    for (const auto& b : rendered.visible_boundaries) {
+        spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
+    }
+    spec.max_tokens        = areq.max_tokens;
+    spec.sampling          = sp;
+    spec.steering          = steer_p;
+    spec.start_in_think    = rendered.thinking_prefilled_open;
+    spec.ignore_eos        = areq.ignore_eos;
+
+    const SparklesTokenizer* tok = ctx.tokenizer;
+    const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
+    const bool think_open = rendered.thinking_prefilled_open;
+    spec.build_visible_completion = [tok, vis_pre_gen, think_open](
+        const std::vector<int32_t>& gen_toks, bool) -> std::string {
+        return tok->build_completed_turn_visible_key(vis_pre_gen, gen_toks, think_open);
+    };
+    if (areq.stream && ctx.sse_worker) {
+        spec.wakeup = ctx.sse_worker->wakeup();
+    }
+
+    auto handle = ctx.scheduler->submit(std::move(spec));
+    if (handle->rejected.load(std::memory_order_acquire)) {
+        TokenEvent imm{};
+        std::string msg = "Server unavailable";
+        if (handle->pop_event(imm) && !imm.error_message.empty()) msg = imm.error_message;
+        send_anthropic_error(fd, 503, "Service Unavailable", msg, "overloaded_error");
+        return;
+    }
+
+    const uint64_t req_seq = g_cmpl_counter.fetch_add(1ull);
+    const std::string msg_id = "msg_" + std::to_string(req_seq);
+    const ToolChoiceMode req_tool_mode = ptools.policy.mode;
+
+    StreamDecoderOptions dopts{};
+    dopts.start_in_think       = rendered.thinking_prefilled_open;
+    dopts.stop_seqs            = std::move(areq.stop_seqs);
+    dopts.skip_special_in_text = true;
+    dopts.split_think          = true;
+    dopts.parse_tool_calls     = ptools.parse_tool_calls;
+    dopts.tool_param_types     = std::move(ptools.param_types);
+    dopts.call_id_seed         = req_seq;
+    dopts.tool_policy          = std::move(ptools.policy);
+
+    if (areq.stream && ctx.sse_worker) {
+        auto conn = std::make_unique<SseConnection>();
+        conn->fd              = fd;
+        conn->proto           = SseProtocol::ANTHROPIC_MESSAGES;
+        conn->handle          = std::move(handle);
+        conn->decoder         = tok->create_stream_decoder(dopts);
+        conn->tool_cache      = ctx.tool_cache;
+        conn->req_tool_mode   = req_tool_mode;
+        conn->prompt_toks     = (uint32_t)rendered.token_ids.size();
+        conn->anthropic.msg_id = msg_id;
+        conn->anthropic.model  = areq.model;
+
+        conn->out_buf.reserve(4096u);
+        conn->out_buf.append(SSE_HTTP_HEADERS);
+
+        if (release_fd) release_fd(fd);
+        if (ctx.sse_worker->adopt(conn)) {
+            fd_transferred = true;
+        } else {
+            if (conn && conn->handle) conn->handle->cancel();
+            fd_transferred = false;
+        }
+        return;
+    }
+
+    std::unique_ptr<SparklesStreamDecoder> decoder_ptr = tok->create_stream_decoder(dopts);
+    SparklesStreamDecoder& decoder = *decoder_ptr;
+
+    std::string full_reasoning;
+    std::string full_content;
+    uint32_t prompt_toks = (uint32_t)rendered.token_ids.size();
+    uint32_t cached_toks = 0u;
+    uint32_t comp_toks   = 0u;
+    std::string finish_reason = "stop";
+    bool hit_stop_seq = false;
+    bool had_error = false;
+    bool client_alive = true;
+    std::string err_msg = "Generation failed";
+
+    while (true) {
+        TokenEvent ev{};
+        bool timed_out = false;
+        if (!handle->pop_event_for(ev, 200u, timed_out)) {
+            if (timed_out) {
+                if (g_shutdown.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
+                    client_alive = false;
+                    handle->cancel();
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
+        cached_toks = ev.cached_tokens;
+        if (ev.is_token) {
+            comp_toks = ev.completion_tokens;
+            auto d = decoder.push_token(ev.token_id);
+            if (decoder.has_tool_error()) {
+                had_error = true;
+                finish_reason = "tool_error";
+                err_msg = decoder.tool_error();
+                handle->cancel();
+                break;
+            }
+            full_reasoning += d.reasoning;
+            full_content   += d.content;
+            if (d.hit_stop) {
+                hit_stop_seq = true;
+                finish_reason = "stop";
+                handle->cancel();
+                break;
+            }
+        }
+        if (ev.finished) {
+            comp_toks = ev.completion_tokens;
+            had_error = ev.error;
+            if (!ev.error_message.empty()) err_msg = ev.error_message;
+            finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
+            if (!had_error) {
+                auto tail = decoder.finish();
+                if (decoder.has_tool_error()) {
+                    had_error = true;
+                    finish_reason = "tool_error";
+                    err_msg = decoder.tool_error();
+                } else {
+                    full_reasoning += tail.reasoning;
+                    full_content   += tail.content;
+                }
+            }
+            break;
+        }
+    }
+
+    if (!client_alive) return;
+    if (!had_error &&
+        (req_tool_mode == ToolChoiceMode::REQUIRED || req_tool_mode == ToolChoiceMode::NAMED) &&
+        !decoder.has_tool_calls()) {
+        had_error = true;
+        finish_reason = "tool_error";
+        err_msg = "Model did not produce a required tool call";
+    }
+    if (had_error) {
+        const bool overloaded = (finish_reason == "overloaded");
+        const bool tool_err   = (finish_reason == "tool_error");
+        send_anthropic_error(fd, overloaded ? 503 : (tool_err ? 502 : 500),
+                             overloaded ? "Service Unavailable" : (tool_err ? "Bad Gateway" : "Internal Server Error"),
+                             err_msg, overloaded ? "overloaded_error" : "api_error");
+        return;
+    }
+
+    if (ctx.tool_cache) {
+        for (const auto& cc : decoder.completed_tool_calls()) {
+            ctx.tool_cache->put(cc.id, cc.name, cc.arguments_json, cc.raw_xml_body);
+        }
+    }
+
+    std::string resp_json = proto::format_anthropic_message_response(
+        msg_id, areq.model, full_reasoning, full_content,
+        decoder.completed_tool_calls(), finish_reason, hit_stop_seq,
+        prompt_toks, comp_toks, cached_toks);
+    send_json_response(fd, 200, "OK", resp_json);
+}
+
+static void handle_openai_responses(int fd, const HttpRequest& req, const ServerContext& ctx,
+                                    const ReleaseFdFn& release_fd, bool& fd_transferred) {
+    JsonValue body;
+    std::string jerr;
+    if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
+        send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    const uint32_t max_ctx = ctx.backend->caps().max_ctx;
+    proto::ResponsesParsedRequest rreq{};
+    std::string perr;
+    if (!proto::parse_openai_responses_request(
+            body, ctx.model_name, max_ctx, ctx.qwen4_card_defaults,
+            ctx.tokenizer, ctx.resp_store, make_tool_replay_lookup(ctx.tool_cache),
+            rreq, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    SamplingParams sp{};
+    proto::SamplingPresenceFlags sp_flags{};
+    if (!parse_sampling_params(body, sp, perr, &sp_flags)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    SteeringParams steer_p{};
+    if (!parse_steering_params(body, ctx, steer_p, perr)) {
+        send_error(fd, 400, "Bad Request", perr);
+        return;
+    }
+
+    ParsedTools ptools{};
+    ptools.normalized_tools = std::move(rreq.normalized_tools);
+    ptools.tools_json       = std::move(rreq.tools_json);
+    ptools.param_types      = std::move(rreq.param_types);
+    ptools.policy           = std::move(rreq.policy);
+    ptools.parse_tool_calls = rreq.parse_tool_calls;
+
+    RenderedChat rendered{};
+    if (ctx.use_jinja && ctx.jinja_tpl) {
+        std::string rerr;
+        if (!render_via_jinja(ctx, rreq.jinja_msgs, ptools, rreq.topts, nullptr, max_ctx, rendered, rerr)) {
+            send_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
+            return;
+        }
+    } else {
+        rendered = ctx.tokenizer->apply_chat_template(rreq.messages, rreq.topts, (size_t)max_ctx - 1u);
+    }
+    if (rendered.truncated_by_limit || rendered.token_ids.size() >= max_ctx) {
+        send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
+        return;
+    }
+    if (rendered.token_ids.empty()) {
+        send_error(fd, 400, "Bad Request", "Empty tokenized prompt");
+        return;
+    }
+
+    if (rreq.use_card_defaults) {
+        proto::apply_qwen4_card_defaults(sp, sp_flags, rendered.thinking_prefilled_open);
+    }
+
+    RequestSpec spec{};
+    spec.prompt_tokens     = rendered.token_ids;
+    spec.rendered_bytes    = rendered.rendered_bytes;
+    spec.visible_bytes     = rendered.visible_bytes;
+    spec.turn_checkpoints  = rendered.turn_token_offsets;
+    spec.turn_byte_offsets = rendered.turn_byte_offsets;
+    spec.turn_vis_offsets  = rendered.turn_vis_offsets;
+    spec.rendered_boundaries.reserve(rendered.rendered_boundaries.size());
+    for (const auto& b : rendered.rendered_boundaries) {
+        spec.rendered_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
+    }
+    spec.visible_boundaries.reserve(rendered.visible_boundaries.size());
+    for (const auto& b : rendered.visible_boundaries) {
+        spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
+    }
+    spec.max_tokens        = rreq.max_output_tokens;
+    spec.sampling          = sp;
+    spec.steering          = steer_p;
+    spec.start_in_think    = rendered.thinking_prefilled_open;
+    spec.ignore_eos        = rreq.ignore_eos;
+
+    const SparklesTokenizer* tok = ctx.tokenizer;
+    const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
+    const bool think_open = rendered.thinking_prefilled_open;
+    spec.build_visible_completion = [tok, vis_pre_gen, think_open](
+        const std::vector<int32_t>& gen_toks, bool) -> std::string {
+        return tok->build_completed_turn_visible_key(vis_pre_gen, gen_toks, think_open);
+    };
+    if (rreq.stream && ctx.sse_worker) {
+        spec.wakeup = ctx.sse_worker->wakeup();
+    }
+
+    auto handle = ctx.scheduler->submit(std::move(spec));
+    if (handle->rejected.load(std::memory_order_acquire)) {
+        TokenEvent imm{};
+        std::string msg = "Server unavailable";
+        if (handle->pop_event(imm) && !imm.error_message.empty()) msg = imm.error_message;
+        send_error(fd, 503, "Service Unavailable", msg, "server_error");
+        return;
+    }
+
+    const uint64_t req_seq = g_cmpl_counter.fetch_add(1ull);
+    const std::string resp_id = "resp_" + std::to_string(req_seq);
+    const int64_t created_at = unix_timestamp();
+    const ToolChoiceMode req_tool_mode = ptools.policy.mode;
+
+    StreamDecoderOptions dopts{};
+    dopts.start_in_think       = rendered.thinking_prefilled_open;
+    dopts.stop_seqs            = std::move(rreq.stop_seqs);
+    dopts.skip_special_in_text = true;
+    dopts.split_think          = true;
+    dopts.parse_tool_calls     = ptools.parse_tool_calls;
+    dopts.tool_param_types     = std::move(ptools.param_types);
+    dopts.call_id_seed         = req_seq;
+    dopts.tool_policy          = std::move(ptools.policy);
+
+    if (rreq.stream && ctx.sse_worker) {
+        auto conn = std::make_unique<SseConnection>();
+        conn->fd                             = fd;
+        conn->proto                          = SseProtocol::OPENAI_RESPONSES;
+        conn->handle                         = std::move(handle);
+        conn->decoder                        = tok->create_stream_decoder(dopts);
+        conn->tool_cache                     = ctx.tool_cache;
+        conn->req_tool_mode                  = req_tool_mode;
+        conn->prompt_toks                    = (uint32_t)rendered.token_ids.size();
+        conn->responses.resp_id              = resp_id;
+        conn->responses.model                = rreq.model;
+        conn->responses.created_at           = created_at;
+        conn->responses.previous_response_id = rreq.previous_response_id;
+        conn->responses.store                = rreq.store;
+        conn->responses.instructions         = std::move(rreq.instructions);
+        conn->responses.base_messages        = std::move(rreq.messages);
+        conn->responses.base_jinja_msgs      = std::move(rreq.jinja_msgs.arr);
+        conn->responses.cont_store           = ctx.resp_store;
+
+        conn->out_buf.reserve(4096u);
+        conn->out_buf.append(SSE_HTTP_HEADERS);
+        conn->responses.ensure_created(conn->out_buf);
+
+        if (release_fd) release_fd(fd);
+        if (ctx.sse_worker->adopt(conn)) {
+            fd_transferred = true;
+        } else {
+            if (conn && conn->handle) conn->handle->cancel();
+            fd_transferred = false;
+        }
+        return;
+    }
+
+    std::unique_ptr<SparklesStreamDecoder> decoder_ptr = tok->create_stream_decoder(dopts);
+    SparklesStreamDecoder& decoder = *decoder_ptr;
+
+    std::string full_reasoning;
+    std::string full_content;
+    uint32_t prompt_toks = (uint32_t)rendered.token_ids.size();
+    uint32_t cached_toks = 0u;
+    uint32_t comp_toks   = 0u;
+    std::string finish_reason = "stop";
+    bool had_error = false;
+    bool client_alive = true;
+    std::string err_msg = "Generation failed";
+
+    while (true) {
+        TokenEvent ev{};
+        bool timed_out = false;
+        if (!handle->pop_event_for(ev, 200u, timed_out)) {
+            if (timed_out) {
+                if (g_shutdown.load(std::memory_order_acquire) || is_client_disconnected(fd)) {
+                    client_alive = false;
+                    handle->cancel();
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
+        cached_toks = ev.cached_tokens;
+        if (ev.is_token) {
+            comp_toks = ev.completion_tokens;
+            auto d = decoder.push_token(ev.token_id);
+            if (decoder.has_tool_error()) {
+                had_error = true;
+                finish_reason = "tool_error";
+                err_msg = decoder.tool_error();
+                handle->cancel();
+                break;
+            }
+            full_reasoning += d.reasoning;
+            full_content   += d.content;
+            if (d.hit_stop) {
+                finish_reason = "stop";
+                handle->cancel();
+                break;
+            }
+        }
+        if (ev.finished) {
+            comp_toks = ev.completion_tokens;
+            had_error = ev.error;
+            if (!ev.error_message.empty()) err_msg = ev.error_message;
+            finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
+            if (!had_error) {
+                auto tail = decoder.finish();
+                if (decoder.has_tool_error()) {
+                    had_error = true;
+                    finish_reason = "tool_error";
+                    err_msg = decoder.tool_error();
+                } else {
+                    full_reasoning += tail.reasoning;
+                    full_content   += tail.content;
+                }
+            }
+            break;
+        }
+    }
+
+    if (!client_alive) return;
+    if (!had_error &&
+        (req_tool_mode == ToolChoiceMode::REQUIRED || req_tool_mode == ToolChoiceMode::NAMED) &&
+        !decoder.has_tool_calls()) {
+        had_error = true;
+        finish_reason = "tool_error";
+        err_msg = "Model did not produce a required tool call";
+    }
+    if (had_error) {
+        const bool overloaded = (finish_reason == "overloaded");
+        const bool tool_err   = (finish_reason == "tool_error");
+        send_error(fd, overloaded ? 503 : (tool_err ? 502 : 500),
+                   overloaded ? "Service Unavailable" : (tool_err ? "Bad Gateway" : "Internal Server Error"),
+                   err_msg, tool_err ? "tool_call_error" : "server_error");
+        return;
+    }
+
+    const auto& ccalls = decoder.completed_tool_calls();
+    if (ctx.tool_cache) {
+        for (const auto& cc : ccalls) {
+            ctx.tool_cache->put(cc.id, cc.name, cc.arguments_json, cc.raw_xml_body);
+        }
+    }
+    if (rreq.store && ctx.resp_store) {
+        ctx.resp_store->put(proto::build_stored_response_history(
+            resp_id, rreq.model, rreq.instructions, rreq.messages, rreq.jinja_msgs.arr,
+            full_reasoning, full_content, ccalls));
+    }
+
+    std::string resp_json = proto::format_openai_responses_response(
+        resp_id, rreq.model, created_at, rreq.previous_response_id,
+        full_reasoning, full_content, ccalls, finish_reason, false,
+        prompt_toks, comp_toks, cached_toks);
+    send_json_response(fd, 200, "OK", resp_json);
+}
+
 static bool handle_client(int client_fd, const ServerContext* ctx, const ReleaseFdFn& release_fd) {
     bool fd_transferred = false;
     int one = 1;
@@ -2548,7 +3124,7 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
             "Connection: close\r\n\r\n");
     } else if (req.method == "GET" && (req.path == "/health" || req.path == "/healthz")) {
         handle_health(client_fd, *ctx);
@@ -2558,6 +3134,10 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
         handle_chat_completions(client_fd, req, *ctx, release_fd, fd_transferred);
     } else if (req.method == "POST" && req.path == "/v1/completions") {
         handle_completions(client_fd, req, *ctx, release_fd, fd_transferred);
+    } else if (req.method == "POST" && req.path == "/v1/messages") {
+        handle_anthropic_messages(client_fd, req, *ctx, release_fd, fd_transferred);
+    } else if (req.method == "POST" && req.path == "/v1/responses") {
+        handle_openai_responses(client_fd, req, *ctx, release_fd, fd_transferred);
     } else {
         send_error(client_fd, 404, "Not Found", "Unknown endpoint: " + req.method + " " + req.path);
     }
@@ -2682,6 +3262,7 @@ static void print_usage(const char* prog) {
         "  --max-queue <N>              Max waiting inference requests (default: 256)\n"
         "  --no-paged-kv                Disable paged KV pool (use static contiguous KV)\n"
         "  --no-graph                   Disable CUDA Graph capture\n"
+        "  --qwen4-card-defaults        Default omitted sampling params to Qwen4 model card (Think vs Non-think)\n"
         "  --steering-vec <path>        Preload .svec activation steering vector (repeatable, up to 8)\n"
         "  --steering-proj <float>      Server default directional projection scale (default: 0.0)\n"
         "  --steering-add <float>       Server default additive steering scale (default: 0.0)\n"
@@ -2719,6 +3300,7 @@ int main(int argc, char** argv) {
     scfg.max_prefix_checkpoints     = 16u;
     scfg.max_waiting_requests       = 256u;
     bool prefill_chunk_explicit     = false;
+    bool qwen4_card_defaults        = false;
 
     SteeringParams default_steering{};
     default_steering.vector_id   = -1;
@@ -2773,6 +3355,8 @@ int main(int argc, char** argv) {
             common.paged_kv = false;
         } else if (strcmp(a, "--no-graph") == 0) {
             common.use_cuda_graph = false;
+        } else if (strcmp(a, "--qwen4-card-defaults") == 0) {
+            qwen4_card_defaults = true;
         } else if (strcmp(a, "--steering-vec") == 0) {
             if (common.steering_vec_paths.size() >= 8u) {
                 fprintf(stderr, "Error: at most 8 --steering-vec files may be preloaded\n");
@@ -2919,19 +3503,22 @@ int main(int argc, char** argv) {
     scheduler->start();
 
     ToolReplayCache tool_cache(4096u);
+    proto::ResponseContinuationStore resp_store(512u);
     AsyncSseWorker  sse_worker;
 
     ServerContext ctx{};
-    ctx.backend          = backend.get();
-    ctx.scheduler        = scheduler.get();
-    ctx.tokenizer        = tokenizer.get();
-    ctx.tool_cache       = &tool_cache;
-    ctx.sse_worker       = &sse_worker;
-    ctx.jinja_tpl        = use_jinja ? &jinja_tpl : nullptr;
-    ctx.use_jinja        = use_jinja;
-    ctx.model_name       = model_name;
-    ctx.created_ts       = unix_timestamp();
-    ctx.default_steering = default_steering;
+    ctx.backend             = backend.get();
+    ctx.scheduler           = scheduler.get();
+    ctx.tokenizer           = tokenizer.get();
+    ctx.tool_cache          = &tool_cache;
+    ctx.resp_store          = &resp_store;
+    ctx.sse_worker          = &sse_worker;
+    ctx.jinja_tpl           = use_jinja ? &jinja_tpl : nullptr;
+    ctx.use_jinja           = use_jinja;
+    ctx.qwen4_card_defaults = qwen4_card_defaults;
+    ctx.model_name          = model_name;
+    ctx.created_ts          = unix_timestamp();
+    ctx.default_steering    = default_steering;
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {

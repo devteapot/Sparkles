@@ -1399,7 +1399,8 @@ struct SparklesScheduler::Impl {
             return;
         }
 
-        ar->sampling     = sp.sampling;
+        ar->sampling                = sp.sampling;
+        ar->sampling.presence_reset = true;
         ar->in_tool_call = false;
         ar->in_think     = sp.start_in_think;
         ar->handle->prompt_tokens = (uint32_t)ar->effective_tokens.size();
@@ -1606,6 +1607,7 @@ struct SparklesScheduler::Impl {
         }
 
         if (!is_last) return;
+        ar.sampling.presence_reset = false;
 
         /* Prefill finished! Observe full prompt in per-slot SuffixIndex when suffix-spec active */
         if (caps.has_suffix_spec) {

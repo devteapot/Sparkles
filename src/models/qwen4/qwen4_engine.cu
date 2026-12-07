@@ -250,6 +250,10 @@ struct Qwen4Engine {
     SamplingRowParams*  d_sampling_params    = nullptr;
     SamplingRowParams*  h_sampling_params_pinned = nullptr;
     int32_t*            d_explicit_drafts    = nullptr;
+    uint32_t*           d_presence_bits      = nullptr; /* [MAX_BATCH_SESSIONS * presence_words] */
+    uint32_t            presence_words       = 0u;
+    PresenceTokenUpdate* d_presence_updates        = nullptr;
+    PresenceTokenUpdate* h_presence_updates_pinned = nullptr;
     uint64_t            sampler_counter      = 0ull;
     int32_t*       d_tokens        = nullptr;
     int32_t*       d_argmax_out    = nullptr;
@@ -6304,7 +6308,16 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     if (!dev_alloc(eng, &eng->d_explicit_drafts, eng->sampling_params_cap, true)) return false;
     CUDA_CHECK(cudaHostAlloc(&eng->h_sampling_params_pinned, (size_t)eng->sampling_params_cap * sizeof(SamplingRowParams), cudaHostAllocDefault));
     eng->owned_host_ptrs.push_back(eng->h_sampling_params_pinned);
-    memset(eng->h_sampling_params_pinned, 0, (size_t)eng->sampling_params_cap * sizeof(SamplingRowParams));
+    for (uint32_t i = 0u; i < eng->sampling_params_cap; ++i) {
+        eng->h_sampling_params_pinned[i] = SamplingRowParams{};
+    }
+    eng->presence_words = (c.vocab_size + 31u) >> 5;
+    if (!dev_alloc(eng, &eng->d_presence_bits, (uint64_t)MAX_BATCH_SESSIONS * eng->presence_words, true)) return false;
+    if (!dev_alloc(eng, &eng->d_presence_updates, MAX_BATCH_SESSIONS * 8u, true)) return false;
+    CUDA_CHECK(cudaHostAlloc(&eng->h_presence_updates_pinned,
+                             (size_t)(MAX_BATCH_SESSIONS * 8u) * sizeof(PresenceTokenUpdate),
+                             cudaHostAllocDefault));
+    eng->owned_host_ptrs.push_back(eng->h_presence_updates_pinned);
     if (eng->opts.paged_kv) {
         const size_t pt_elems = (size_t)MB * eng->max_pages_per_seq;
         if (!dev_alloc(eng, &eng->d_page_tables, pt_elems, true)) return false;
@@ -6980,6 +6993,10 @@ void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess) {
     }
     if (sess < eng->batch_suffix_indices.size()) {
         eng->batch_suffix_indices[sess].reset();
+    }
+    if (eng->d_presence_bits && eng->presence_words > 0u) {
+        cudaMemsetAsync(eng->d_presence_bits + (size_t)sess * eng->presence_words, 0,
+                        (size_t)eng->presence_words * sizeof(uint32_t), eng->stream);
     }
     if (sess == 0u) {
         eng->pos = 0u;
@@ -8731,7 +8748,8 @@ static bool ensure_mtp_logits_graph_captured(Qwen4Engine* eng, uint32_t kd) {
         ok = launch_radix_sample_spec_verify(
             eng->d_mtp_cycle->ver_argmax, eng->d_logits, eng->d_sampling_params, nullptr,
             eng->d_mtp_cycle->vtoks, 1u, kd, eng->d_sampler_state,
-            kd + 1u, eng->cfg.vocab_size, eng->stream, nullptr);
+            kd + 1u, eng->cfg.vocab_size, eng->stream, nullptr,
+            eng->d_presence_bits, eng->presence_words, 0u);
     }
     if (ok) {
         launch_mtp_eval_accept(eng->d_mtp_cycle, eng->d_mtp_n_acc, kd, eng->stream,
@@ -8869,7 +8887,8 @@ static bool ensure_df_verify_logits_graph_captured(
         if (ok) {
             ok = launch_radix_sample_batch(
                 eng->d_df_vst->ver_argmax, eng->d_logits, eng->d_sampling_params, nullptr,
-                eng->d_sampler_state, 1u, eng->cfg.vocab_size, eng->stream);
+                eng->d_sampler_state, 1u, eng->cfg.vocab_size, eng->stream,
+                eng->d_presence_bits, eng->presence_words);
         }
         if (ok) {
             launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, 0u, eng->stream,
@@ -8884,7 +8903,8 @@ static bool ensure_df_verify_logits_graph_captured(
             ok = launch_radix_sample_spec_verify(
                 eng->d_df_vst->ver_argmax, eng->d_logits, eng->d_sampling_params, nullptr,
                 eng->d_df_vst->vtoks, 1u, kd, eng->d_sampler_state,
-                kd + 1u, eng->cfg.vocab_size, eng->stream, nullptr);
+                kd + 1u, eng->cfg.vocab_size, eng->stream, nullptr,
+                eng->d_presence_bits, eng->presence_words, 0u);
         }
         if (ok) {
             launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, kd, eng->stream,
@@ -9012,7 +9032,8 @@ static bool ensure_df_logits_switch_graph_captured(Qwen4Engine* eng, bool record
             if (ok) {
                 ok = launch_radix_sample_batch(
                     eng->d_df_vst->ver_argmax, eng->d_logits, eng->d_sampling_params, nullptr,
-                    eng->d_sampler_state, 1u, eng->cfg.vocab_size, eng->stream);
+                    eng->d_sampler_state, 1u, eng->cfg.vocab_size, eng->stream,
+                    eng->d_presence_bits, eng->presence_words);
             }
             if (ok) {
                 launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, 0u, eng->stream,
@@ -9027,7 +9048,8 @@ static bool ensure_df_logits_switch_graph_captured(Qwen4Engine* eng, bool record
                 ok = launch_radix_sample_spec_verify(
                     eng->d_df_vst->ver_argmax, eng->d_logits, eng->d_sampling_params, nullptr,
                     eng->d_df_vst->vtoks, 1u, kd, eng->d_sampler_state,
-                    kd + 1u, eng->cfg.vocab_size, eng->stream, nullptr);
+                    kd + 1u, eng->cfg.vocab_size, eng->stream, nullptr,
+                    eng->d_presence_bits, eng->presence_words, 0u);
             }
             if (ok) {
                 launch_dflash2_eval_accept(eng->d_df_vst, eng->d_df_n_acc, kd, eng->stream,
@@ -9393,15 +9415,47 @@ static bool ensure_decode_graph_captured(Qwen4Engine* eng, double* out_capture_m
     return true;
 }
 
-static inline SamplingRowParams to_kernel_sampling(const Qwen4SamplingParams& p) {
+static inline bool sampling_has_presence_penalty(const Qwen4SamplingParams& p) {
+    return std::isfinite(p.presence_penalty) && (p.presence_penalty != 0.0f);
+}
+
+static inline SamplingRowParams to_kernel_sampling(const Qwen4SamplingParams& p,
+                                                   uint32_t presence_slot = 0xFFFFFFFFu) {
     SamplingRowParams out{};
-    out.temperature = p.temperature;
-    out.top_p       = p.top_p;
-    out.min_p       = p.min_p;
-    out.top_k       = p.top_k;
-    out.seed        = p.seed;
-    out.counter     = p.counter;
+    out.temperature      = p.temperature;
+    out.top_p            = p.top_p;
+    out.min_p            = p.min_p;
+    out.top_k            = p.top_k;
+    out.seed             = p.seed;
+    out.counter          = p.counter;
+    out.presence_penalty = sampling_has_presence_penalty(p) ? p.presence_penalty : 0.0f;
+    out.presence_slot    = sampling_has_presence_penalty(p) ? presence_slot : 0xFFFFFFFFu;
     return out;
+}
+
+static inline void presence_clear_slot_async(Qwen4Engine* eng, uint32_t slot) {
+    if (!eng || !eng->d_presence_bits || eng->presence_words == 0u || slot >= MAX_BATCH_SESSIONS) return;
+    cudaMemsetAsync(eng->d_presence_bits + (size_t)slot * eng->presence_words, 0,
+                    (size_t)eng->presence_words * sizeof(uint32_t), eng->stream);
+}
+
+static inline bool presence_observe_batch_async(Qwen4Engine* eng,
+                                                const PresenceTokenUpdate* updates,
+                                                uint32_t n) {
+    if (!eng || !updates || n == 0u || !eng->d_presence_bits || !eng->d_presence_updates ||
+        !eng->h_presence_updates_pinned) {
+        return true;
+    }
+    const uint32_t cap = MAX_BATCH_SESSIONS * 8u;
+    const uint32_t cnt = std::min(n, cap);
+    memcpy(eng->h_presence_updates_pinned, updates, (size_t)cnt * sizeof(PresenceTokenUpdate));
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_presence_updates, eng->h_presence_updates_pinned,
+                               (size_t)cnt * sizeof(PresenceTokenUpdate),
+                               cudaMemcpyHostToDevice, eng->stream));
+    launch_presence_set_tokens(
+        eng->d_presence_bits, eng->presence_words, eng->cfg.vocab_size,
+        eng->d_presence_updates, cnt, eng->stream);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 static inline Qwen4SamplingParams opts_to_sampling(Qwen4Engine* eng) {
@@ -9416,35 +9470,40 @@ static inline Qwen4SamplingParams opts_to_sampling(Qwen4Engine* eng) {
 }
 
 static inline bool sampling_is_greedy(const Qwen4SamplingParams& p) {
-    return (p.temperature <= 0.0f) || (p.top_k == 1u);
+    return ((p.temperature <= 0.0f) || (p.top_k == 1u)) && !sampling_has_presence_penalty(p);
 }
 
 static bool run_gpu_radix_sample(
-    Qwen4Engine* eng, uint32_t B, const Qwen4SamplingParams* params, int32_t* d_out_dst)
+    Qwen4Engine* eng, uint32_t B, const Qwen4SamplingParams* params, int32_t* d_out_dst,
+    const uint32_t* slot_ids = nullptr)
 {
     for (uint32_t i = 0u; i < B; ++i) {
-        eng->h_sampling_params_pinned[i] = to_kernel_sampling(params[i]);
+        const uint32_t ps = slot_ids ? slot_ids[i] : i;
+        eng->h_sampling_params_pinned[i] = to_kernel_sampling(params[i], ps);
     }
     CUDA_CHECK(cudaMemcpyAsync(eng->d_sampling_params, eng->h_sampling_params_pinned,
                                (size_t)B * sizeof(SamplingRowParams),
                                cudaMemcpyHostToDevice, eng->stream));
     return launch_radix_sample_batch(
         d_out_dst, eng->d_logits, eng->d_sampling_params, eng->h_sampling_params_pinned,
-        eng->d_sampler_state, B, eng->cfg.vocab_size, eng->stream);
+        eng->d_sampler_state, B, eng->cfg.vocab_size, eng->stream,
+        eng->d_presence_bits, eng->presence_words);
 }
 
 static bool stage_spec_sampling_params(
     Qwen4Engine* eng,
     uint32_t B,
     uint32_t kd,
-    const Qwen4SamplingParams* params)
+    const Qwen4SamplingParams* params,
+    const uint32_t* slot_ids = nullptr)
 {
     const uint32_t W = kd + 1u;
     const uint32_t B_rows = B * W;
     if (B == 0u || B_rows == 0u || B_rows > eng->sampling_params_cap || !params) return false;
     for (uint32_t d = 0u; d < W; ++d) {
         for (uint32_t s = 0u; s < B; ++s) {
-            SamplingRowParams sp = to_kernel_sampling(params[s]);
+            const uint32_t ps = slot_ids ? slot_ids[s] : s;
+            SamplingRowParams sp = to_kernel_sampling(params[s], ps);
             sp.counter += (uint64_t)d;
             eng->h_sampling_params_pinned[d * B + s] = sp;
         }
@@ -9474,18 +9533,21 @@ static bool enqueue_radix_sample_spec_verify_chunked(
     if (B_rows <= MAX_BATCH_SESSIONS) {
         return launch_radix_sample_spec_verify(
             d_out_dst, eng->d_logits, eng->d_sampling_params, h_params,
-            d_vtoks, B, kd, eng->d_sampler_state, B_rows, V, eng->stream, nullptr);
+            d_vtoks, B, kd, eng->d_sampler_state, B_rows, V, eng->stream, nullptr,
+            eng->d_presence_bits, eng->presence_words, 0u);
     }
     if (kd == 1u && B <= MAX_BATCH_SESSIONS) {
         if (!launch_radix_sample_spec_verify(
                 d_out_dst, eng->d_logits, eng->d_sampling_params, h_params,
-                nullptr, 0u, 0u, eng->d_sampler_state, B, V, eng->stream, d_vtoks + B)) {
+                d_vtoks, B, 1u, eng->d_sampler_state, B, V, eng->stream, d_vtoks + B,
+                eng->d_presence_bits, eng->presence_words, 0u)) {
             return false;
         }
         return launch_radix_sample_spec_verify(
             d_out_dst + B, eng->d_logits + (uint64_t)B * V, eng->d_sampling_params + B,
             h_params ? (h_params + B) : nullptr,
-            nullptr, 0u, 0u, eng->d_sampler_state, B, V, eng->stream, nullptr);
+            d_vtoks, B, 1u, eng->d_sampler_state, B, V, eng->stream, nullptr,
+            eng->d_presence_bits, eng->presence_words, B);
     }
     return false;
 }
@@ -9496,9 +9558,10 @@ static bool run_gpu_radix_sample_spec_verify(
     uint32_t kd,
     const Qwen4SamplingParams* params,
     const int32_t* d_vtoks,
-    int32_t* d_out_dst)
+    int32_t* d_out_dst,
+    const uint32_t* slot_ids = nullptr)
 {
-    if (!stage_spec_sampling_params(eng, B, kd, params)) return false;
+    if (!stage_spec_sampling_params(eng, B, kd, params, slot_ids)) return false;
     return enqueue_radix_sample_spec_verify_chunked(
         eng, B, kd, eng->h_sampling_params_pinned, d_vtoks, d_out_dst);
 }
@@ -12858,8 +12921,11 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
             eng->df_slot_tap_pos[sess] = cur_pos + chunk;
         }
         if (want_head) {
+            if (sp_local.presence_reset && sampling_has_presence_penalty(sp_local)) {
+                presence_clear_slot_async(eng, sess);
+            }
             if (!is_greedy) {
-                if (!run_gpu_radix_sample(eng, 1u, &sp_local, eng->d_argmax_out)) {
+                if (!run_gpu_radix_sample(eng, 1u, &sp_local, eng->d_argmax_out, &sess)) {
                     cudaStreamSynchronize(eng->stream);
                     return false;
                 }
@@ -12881,7 +12947,13 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
         }
         CUDA_CHECK(cudaStreamSynchronize(eng->stream));
         eng->mtp_tok_cursor = 0u;
-        if (want_head && next_token_out) *next_token_out = eng->h_argmax_pinned[0];
+        if (want_head) {
+            if (next_token_out) *next_token_out = eng->h_argmax_pinned[0];
+            if (sampling_has_presence_penalty(sp_local)) {
+                PresenceTokenUpdate pu{sess, eng->h_argmax_pinned[0]};
+                if (!presence_observe_batch_async(eng, &pu, 1u)) return false;
+            }
+        }
 
         eng->session_pos[sess] += chunk;
         if (sess == 0u) eng->pos = eng->session_pos[0];
@@ -13091,8 +13163,13 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
     }
 
     if (n_fin > 0u) {
+        for (uint32_t i = 0u; i < n_fin; ++i) {
+            if (fin_sampling[i].presence_reset && sampling_has_presence_penalty(fin_sampling[i])) {
+                presence_clear_slot_async(eng, fin_sess[i]);
+            }
+        }
         if (!all_fin_greedy) {
-            if (!run_gpu_radix_sample(eng, n_fin, fin_sampling, eng->d_argmax_out)) return false;
+            if (!run_gpu_radix_sample(eng, n_fin, fin_sampling, eng->d_argmax_out, fin_sess)) return false;
         }
         CUDA_CHECK(cudaMemcpyAsync(eng->h_argmax_pinned, eng->d_argmax_out,
                                    (size_t)n_fin * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
@@ -13149,9 +13226,17 @@ bool qwen4_engine_prefill_ragged_chunks(Qwen4Engine* eng,
     }
     eng->pos = eng->session_pos[0];
 
-    if (n_fin > 0u && next_tokens_out) {
+    if (n_fin > 0u) {
+        PresenceTokenUpdate p_upd[MAX_BATCH_SESSIONS];
+        uint32_t n_pupd = 0u;
         for (uint32_t i = 0u; i < n_fin; ++i) {
-            next_tokens_out[fin_item_idx[i]] = eng->h_argmax_pinned[i];
+            if (next_tokens_out) next_tokens_out[fin_item_idx[i]] = eng->h_argmax_pinned[i];
+            if (sampling_has_presence_penalty(fin_sampling[i])) {
+                p_upd[n_pupd++] = PresenceTokenUpdate{fin_sess[i], eng->h_argmax_pinned[i]};
+            }
+        }
+        if (n_pupd > 0u) {
+            if (!presence_observe_batch_async(eng, p_upd, n_pupd)) return false;
         }
     }
 
@@ -13245,7 +13330,7 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
                 return false;
             }
         }
-        if (!run_gpu_radix_sample(eng, B, sampling_params, eng->d_argmax_out)) {
+        if (!run_gpu_radix_sample(eng, B, sampling_params, eng->d_argmax_out, slot_ids)) {
             cudaStreamSynchronize(eng->stream);
             return false;
         }
@@ -13314,6 +13399,18 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
             eng->df_slot0_draft_precomputed = false;
         }
         if (next_tokens_out) next_tokens_out[i] = eng->h_argmax_pinned[i];
+    }
+    if (sampling_params) {
+        PresenceTokenUpdate p_upd[MAX_BATCH_SESSIONS];
+        uint32_t n_pupd = 0u;
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (sampling_has_presence_penalty(sampling_params[i])) {
+                p_upd[n_pupd++] = PresenceTokenUpdate{slot_ids[i], eng->h_argmax_pinned[i]};
+            }
+        }
+        if (n_pupd > 0u) {
+            if (!presence_observe_batch_async(eng, p_upd, n_pupd)) return false;
+        }
     }
     sync_guard.ok = true;
     return true;
@@ -14327,7 +14424,7 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
         Qwen4SamplingParams greedy_mtp_sp[MAX_BATCH_SESSIONS]{};
         const Qwen4SamplingParams* sp_mtp_eff = sampling_params ? sampling_params : greedy_mtp_sp;
         if (eng->opts.use_cuda_graph && eng->serving_batch_mtp_logits_graph_captured[B]) {
-            if (!stage_spec_sampling_params(eng, B, 1u, sp_mtp_eff)) {
+            if (!stage_spec_sampling_params(eng, B, 1u, sp_mtp_eff, slot_ids)) {
                 cudaStreamSynchronize(eng->stream);
                 return false;
             }
@@ -14339,7 +14436,7 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
             }
             if (!run_gpu_radix_sample_spec_verify(
                     eng, B, 1u, sp_mtp_eff,
-                    eng->d_batch_mtp_cycle->vtoks, eng->d_batch_mtp_cycle->ver_argmax)) {
+                    eng->d_batch_mtp_cycle->vtoks, eng->d_batch_mtp_cycle->ver_argmax, slot_ids)) {
                 cudaStreamSynchronize(eng->stream);
                 return false;
             }
@@ -14356,6 +14453,8 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
     eng->mtp_tok_cursor = 0u;
 
     uint64_t acc_sum = 0ull;
+    PresenceTokenUpdate mtp_pupd[MAX_BATCH_SESSIONS * 2u];
+    uint32_t n_mtp_pupd = 0u;
     for (uint32_t i = 0u; i < B; ++i) {
         const uint32_t s   = slot_ids[i];
         const uint32_t p0  = eng->session_pos[s];
@@ -14364,6 +14463,10 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
         out_tok0[i]  = eng->h_batch_mtp_cycle_pinned->ver_argmax[i];
         out_tok1[i]  = eng->h_batch_mtp_cycle_pinned->ver_argmax[B + i];
         out_count[i] = 1u + acc;
+        if (sampling_params && sampling_has_presence_penalty(sampling_params[i])) {
+            mtp_pupd[n_mtp_pupd++] = PresenceTokenUpdate{s, out_tok0[i]};
+            if (acc > 0u) mtp_pupd[n_mtp_pupd++] = PresenceTokenUpdate{s, out_tok1[i]};
+        }
 
         eng->session_pos[s]     += (1u + acc);
         eng->mtp_session_pos[s]  = eng->session_pos[s] - 1u;
@@ -14381,6 +14484,9 @@ bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
             eng->mtp_pos = eng->mtp_session_pos[0];
             eng->df_slot0_draft_precomputed = false;
         }
+    }
+    if (n_mtp_pupd > 0u) {
+        if (!presence_observe_batch_async(eng, mtp_pupd, n_mtp_pupd)) return false;
     }
     if (out_drafted)  *out_drafted  += B;
     if (out_accepted) *out_accepted += acc_sum;
@@ -15497,7 +15603,8 @@ static bool ensure_serving_batch_df_logits_switch_graph_captured(
             ok = launch_radix_sample_spec_verify(
                 eng->d_batch_df_vst->ver_argmax, eng->d_logits, eng->d_sampling_params, nullptr,
                 eng->d_batch_df_vst->vtoks, B, kd, eng->d_sampler_state,
-                B * (kd + 1u), eng->cfg.vocab_size, eng->stream, nullptr);
+                B * (kd + 1u), eng->cfg.vocab_size, eng->stream, nullptr,
+                eng->d_presence_bits, eng->presence_words, 0u);
         }
         if (ok) {
             ok = enqueue_serving_batch_df_post_accept(eng, B, kd, record_df_taps, false);
@@ -15551,7 +15658,8 @@ static bool ensure_serving_batch_df_logits_graph_captured(
         ok = launch_radix_sample_spec_verify(
             eng->d_batch_df_vst->ver_argmax, eng->d_logits, eng->d_sampling_params, nullptr,
             eng->d_batch_df_vst->vtoks, B, kd, eng->d_sampler_state,
-            B * (kd + 1u), eng->cfg.vocab_size, eng->stream, nullptr);
+            B * (kd + 1u), eng->cfg.vocab_size, eng->stream, nullptr,
+            eng->d_presence_bits, eng->presence_words, 0u);
     }
     if (ok) {
         ok = enqueue_serving_batch_df_post_accept(eng, B, kd, record_df_taps, record_df_taps && (B >= 2u));
@@ -15873,7 +15981,7 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
         Qwen4SamplingParams greedy_fallback_sp[DFLASH2_MAX_BATCH]{};
         const Qwen4SamplingParams* sp_eff = sampling_params ? sampling_params : greedy_fallback_sp;
         if (use_logits_switch) {
-            if (!stage_spec_sampling_params(eng, B, kd, sp_eff)) {
+            if (!stage_spec_sampling_params(eng, B, kd, sp_eff, slot_ids)) {
                 cudaStreamSynchronize(eng->stream);
                 return false;
             }
@@ -15886,7 +15994,7 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
                 }
             }
         } else if (eng->opts.use_cuda_graph && eng->serving_batch_df_logits_graph_captured[mode][B][kd]) {
-            if (!stage_spec_sampling_params(eng, B, kd, sp_eff)) {
+            if (!stage_spec_sampling_params(eng, B, kd, sp_eff, slot_ids)) {
                 cudaStreamSynchronize(eng->stream);
                 return false;
             }
@@ -15898,7 +16006,7 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
             }
             if (!run_gpu_radix_sample_spec_verify(
                     eng, B, kd, sp_eff,
-                    eng->d_batch_df_vst->vtoks, eng->d_batch_df_vst->ver_argmax)) {
+                    eng->d_batch_df_vst->vtoks, eng->d_batch_df_vst->ver_argmax, slot_ids)) {
                 cudaStreamSynchronize(eng->stream);
                 return false;
             }
@@ -15914,11 +16022,14 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
 
     uint64_t acc_sum = 0ull;
+    PresenceTokenUpdate df_pupd[MAX_BATCH_SESSIONS * 8u];
+    uint32_t n_df_pupd = 0u;
     for (uint32_t i = 0u; i < B; ++i) {
         const uint32_t s = slot_ids[i];
         const uint32_t acc = eng->h_batch_df_vst_pinned->n_acc[i];
         const uint32_t cnt = acc + 1u;
         const uint32_t p0  = eng->session_pos[s];
+        const bool track_pen = (sampling_params && sampling_has_presence_penalty(sampling_params[i]));
         acc_sum += acc;
         out_count[i] = cnt;
         if (mtp_track[i]) {
@@ -15931,6 +16042,9 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
         for (uint32_t j = 0u; j < cnt; ++j) {
             const int32_t tok = eng->h_batch_df_vst_pinned->ver_argmax[j * B + i];
             out_tokens_8x[i * DFLASH2_MAX_BLOCK + j] = tok;
+            if (track_pen && n_df_pupd < MAX_BATCH_SESSIONS * 8u) {
+                df_pupd[n_df_pupd++] = PresenceTokenUpdate{s, tok};
+            }
             if (use_sf) {
                 qwen4_engine_suffix_observe_slot(eng, s, (int)(p0 + 1u + j), &tok, 1u);
             }
@@ -15949,6 +16063,9 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
     }
     eng->pos = eng->session_pos[0];
     eng->df_slot0_draft_precomputed = false;
+    if (n_df_pupd > 0u) {
+        if (!presence_observe_batch_async(eng, df_pupd, n_df_pupd)) return false;
+    }
 
     if (out_drafted)       *out_drafted       += (uint64_t)B * kd;
     if (out_accepted)      *out_accepted      += acc_sum;
@@ -16393,6 +16510,12 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                 for (uint32_t i = 0u; i <= n_acc && emitted_out.size() < max_emit; ++i) {
                     emitted_out.push_back(eng->h_df_vst_pinned->ver_argmax[i]);
                 }
+                if (sampling && sampling_has_presence_penalty(*sampling) && !emitted_out.empty()) {
+                    PresenceTokenUpdate p_upd[DFLASH2_MAX_BLOCK];
+                    const uint32_t np = (uint32_t)std::min<size_t>(emitted_out.size(), DFLASH2_MAX_BLOCK);
+                    for (uint32_t i = 0u; i < np; ++i) p_upd[i] = PresenceTokenUpdate{0u, emitted_out[i]};
+                    if (!presence_observe_batch_async(eng, p_upd, np)) return false;
+                }
                 sync_guard.ok = true;
                 return true;
             }
@@ -16540,6 +16663,12 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
             for (uint32_t i = 0u; i <= n_acc && emitted_out.size() < max_emit; ++i) {
                 emitted_out.push_back(eng->h_df_vst_pinned->ver_argmax[i]);
             }
+            if (sampling && sampling_has_presence_penalty(*sampling) && !emitted_out.empty()) {
+                PresenceTokenUpdate p_upd[DFLASH2_MAX_BLOCK];
+                const uint32_t np = (uint32_t)std::min<size_t>(emitted_out.size(), DFLASH2_MAX_BLOCK);
+                for (uint32_t i = 0u; i < np; ++i) p_upd[i] = PresenceTokenUpdate{0u, emitted_out[i]};
+                if (!presence_observe_batch_async(eng, p_upd, np)) return false;
+            }
             sync_guard.ok = true;
             return true;
         }
@@ -16617,6 +16746,12 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                 for (uint32_t i = 0u; i <= n_acc && emitted_out.size() < max_emit; ++i) {
                     emitted_out.push_back(eng->h_mtp_cycle_pinned->ver_argmax[i]);
                 }
+                if (sampling && sampling_has_presence_penalty(*sampling) && !emitted_out.empty()) {
+                    PresenceTokenUpdate p_upd[4];
+                    const uint32_t np = (uint32_t)std::min<size_t>(emitted_out.size(), 4u);
+                    for (uint32_t i = 0u; i < np; ++i) p_upd[i] = PresenceTokenUpdate{0u, emitted_out[i]};
+                    if (!presence_observe_batch_async(eng, p_upd, np)) return false;
+                }
                 sync_guard.ok = true;
                 return true;
             }
@@ -16673,14 +16808,15 @@ bool qwen4_engine_sample_spec_verify_gpu(Qwen4Engine* eng,
     CUDA_CHECK(cudaMemcpyAsync(eng->d_explicit_drafts, h_draft_tokens,
                                (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
     for (uint32_t i = 0u; i < B; ++i) {
-        eng->h_sampling_params_pinned[i] = to_kernel_sampling(params[i]);
+        eng->h_sampling_params_pinned[i] = to_kernel_sampling(params[i], i);
     }
     CUDA_CHECK(cudaMemcpyAsync(eng->d_sampling_params, eng->h_sampling_params_pinned,
                                (size_t)B * sizeof(SamplingRowParams),
                                cudaMemcpyHostToDevice, eng->stream));
     if (!launch_radix_sample_spec_verify(
             eng->d_argmax_out, eng->d_logits, eng->d_sampling_params, eng->h_sampling_params_pinned,
-            nullptr, 0u, 0u, eng->d_sampler_state, B, V, eng->stream, eng->d_explicit_drafts)) {
+            nullptr, 0u, 0u, eng->d_sampler_state, B, V, eng->stream, eng->d_explicit_drafts,
+            eng->d_presence_bits, eng->presence_words, 0u)) {
         return false;
     }
     CUDA_CHECK(cudaMemcpyAsync(eng->h_argmax_pinned, eng->d_argmax_out,
