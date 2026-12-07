@@ -31,7 +31,7 @@ struct DecodeControl {
 };
 
 static constexpr uint32_t MAX_BATCH_SESSIONS = 32u;
-static constexpr uint32_t MAX_BATCH_MTP      = 16u;
+static constexpr uint32_t MAX_BATCH_MTP      = 32u;
 
 struct BatchDecodeControl {
     int32_t  token_ids[MAX_BATCH_SESSIONS];
