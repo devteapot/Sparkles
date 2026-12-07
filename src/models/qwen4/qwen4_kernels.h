@@ -198,16 +198,20 @@ struct QsaTopkScratch {
     uint32_t pad;
 };
 
-static constexpr uint32_t QSA_COARSE_G          = 16u;    /* 16 fine blocks = 64 tokens per super-block */
-static constexpr uint32_t QSA_COARSE_K          = 2048u;  /* Top-2048 super-blocks = 32,768 fine blocks */
-static constexpr uint32_t QSA_COARSE_SINK       = 32u;    /* First 32 super-blocks (2,048 tok) always kept */
-static constexpr uint32_t QSA_COARSE_RECENT     = 32u;    /* Last 32 super-blocks (2,048 tok) always kept */
-static constexpr uint32_t QSA_COARSE_MIN_BLOCKS = QSA_COARSE_K * QSA_COARSE_G; /* 32,768 blocks = 128K */
+static constexpr uint32_t QSA_COARSE_G                  = 16u;    /* 16 fine blocks = 64 tokens per super-block */
+static constexpr uint32_t QSA_COARSE_K                  = 512u;   /* Decode coarse top-512 super-blocks = 8,192 fine blocks (32K tok, 16x k=512) */
+static constexpr uint32_t QSA_COARSE_K_PREFILL          = 512u;   /* Prefill top-512 super-blocks = 8,192 fine blocks (32K tok, 16x k=512) */
+static constexpr uint32_t QSA_COARSE_SINK               = 32u;    /* First 32 super-blocks (2,048 tok) always kept */
+static constexpr uint32_t QSA_COARSE_RECENT             = 32u;    /* Last 32 super-blocks (2,048 tok) always kept */
+static constexpr uint32_t QSA_COARSE_MIN_BLOCKS         = QSA_COARSE_K * QSA_COARSE_G; /* 8,192 blocks = 32K */
+static constexpr uint32_t QSA_COARSE_MIN_PREFILL_BLOCKS = (QSA_COARSE_K_PREFILL + 256u) * QSA_COARSE_G; /* 12,288 blocks = 48K */
 
 struct QsaCoarseScratch {
     uint32_t hist[2048];
     uint32_t done_ctas;
-    uint32_t pad[3];
+    uint32_t out_cnt;
+    uint32_t eq_used;
+    uint32_t pad;
 };
 
 struct MaxPair {
