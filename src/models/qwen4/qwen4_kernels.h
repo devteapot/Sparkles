@@ -32,6 +32,7 @@ struct DecodeControl {
 
 static constexpr uint32_t MAX_BATCH_SESSIONS = 32u;
 static constexpr uint32_t MAX_BATCH_MTP      = 32u;
+static constexpr uint32_t MAX_MTP_DEPTH      = 3u;
 
 struct BatchDecodeControl {
     int32_t  token_ids[MAX_BATCH_SESSIONS];
@@ -156,10 +157,10 @@ struct ServingBatchMtpInput {
 };
 
 struct BatchMtpCycleState {
-    int32_t  vtoks[2u * MAX_BATCH_MTP];      /* [0..B-1] = cur_tok, [B..2B-1] = GPU-written drafts */
-    int32_t  ver_argmax[2u * MAX_BATCH_MTP]; /* [0..B-1] = target[cur], [B..2B-1] = target[draft] */
-    uint32_t pos0[MAX_BATCH_MTP];            /* starting trunk pos per session */
-    uint32_t n_acc[MAX_BATCH_MTP];           /* accepted draft count per session (0 or 1) */
+    int32_t  vtoks[(MAX_MTP_DEPTH + 1u) * MAX_BATCH_MTP];      /* [0..B-1] = cur_tok, [d*B..(d+1)*B-1] = draft d */
+    int32_t  ver_argmax[(MAX_MTP_DEPTH + 1u) * MAX_BATCH_MTP]; /* [d*B..(d+1)*B-1] = target[vtoks[d]] */
+    uint32_t pos0[MAX_BATCH_MTP];                              /* starting trunk pos per session */
+    uint32_t n_acc[MAX_BATCH_MTP];                             /* accepted draft count per session (0..kd) */
 };
 
 struct MtpCycleInput {
@@ -362,7 +363,7 @@ bool launch_batch_mtp_gdn_scan_verify(
 
 void launch_batch_mtp_eval_accept(
     BatchMtpCycleState* st, uint32_t B, cudaStream_t stream,
-    int32_t eos0 = -1, int32_t eos1 = -1);
+    int32_t eos0 = -1, int32_t eos1 = -1, uint32_t kd = 1u);
 
 bool launch_batch_mtp_gdn_commit_recovery(
     void* const* d_state_ptrs, const uint8_t* d_vhead_tiled,

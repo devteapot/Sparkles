@@ -415,6 +415,7 @@ bool     qwen4_engine_has_suffix_spec(const Qwen4Engine* eng);
 bool     qwen4_engine_has_mtp(const Qwen4Engine* eng);
 bool     qwen4_engine_has_batch_mtp(const Qwen4Engine* eng);
 uint32_t qwen4_engine_batch_mtp_cap(const Qwen4Engine* eng);
+uint32_t qwen4_engine_batch_mtp_depth(const Qwen4Engine* eng);
 uint32_t qwen4_engine_mtp_slot_pos(const Qwen4Engine* eng, uint32_t sess);
 bool     qwen4_engine_df_slot_valid(const Qwen4Engine* eng, uint32_t sess);
 
@@ -472,6 +473,20 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
  * (B in [2, qwen4_engine_batch_mtp_cap(eng)]). Supports pure greedy (sampling_params == nullptr or all greedy)
  * AND lossless mixed greedy + stochastic (temperature > 0) waves via exact GPU rejection sampling.
  * Writes 1 or 2 emitted tokens per row into out_tok0[i], out_tok1[i], out_count[i] (1 or 2). */
+/* Dynamic-slot lossless batched MTP-K (K = qwen4_engine_batch_mtp_depth(eng) in [1..3]) step
+ * across arbitrary active slot_ids[0..B-1] (B in [2, qwen4_engine_batch_mtp_cap(eng)]).
+ * Supports pure greedy AND lossless mixed greedy + stochastic (temperature > 0) + presence_penalty waves.
+ * Writes out_count[i] in [1..K+1] emitted tokens into out_tokens_stride8[i * 8 + k]. */
+bool qwen4_engine_decode_slots_mtp(Qwen4Engine* eng,
+                                   uint32_t B,
+                                   const uint32_t* slot_ids,
+                                   const int32_t* input_tokens,
+                                   int32_t* out_tokens_stride8,
+                                   uint32_t* out_count,
+                                   uint64_t* out_drafted = nullptr,
+                                   uint64_t* out_accepted = nullptr,
+                                   const Qwen4SamplingParams* sampling_params = nullptr);
+
 bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
                                     uint32_t B,
                                     const uint32_t* slot_ids,

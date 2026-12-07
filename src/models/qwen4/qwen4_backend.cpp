@@ -69,6 +69,7 @@ public:
         fields.push_back(HealthField::make_bool("gdn_state_bf16", qwen4_engine_is_gdn_state_bf16(eng_)));
         fields.push_back(HealthField::make_bool("batch_mtp", qwen4_engine_has_batch_mtp(eng_)));
         fields.push_back(HealthField::make_u64("batch_mtp_cap", qwen4_engine_batch_mtp_cap(eng_)));
+        fields.push_back(HealthField::make_u64("batch_mtp_depth", qwen4_engine_batch_mtp_depth(eng_)));
         fields.push_back(HealthField::make_u64("lazy_graph_captures", qwen4_engine_lazy_graph_captures(eng_)));
         return fields;
     }
@@ -218,16 +219,11 @@ public:
         }
         if (mode == BatchSpecMode::MTP1) {
             if (B == 0u || B > 32u) return false;
-            int32_t tok0[32];
-            int32_t tok1[32];
-            if (!qwen4_engine_decode_slots_mtp1(
-                    eng_, B, slot_ids, input_tokens, tok0, tok1, result.out_counts,
+            if (!qwen4_engine_decode_slots_mtp(
+                    eng_, B, slot_ids, input_tokens,
+                    result.out_tokens_stride8, result.out_counts,
                     &result.drafted, &result.accepted, sampling_params)) {
                 return false;
-            }
-            for (uint32_t i = 0u; i < B; ++i) {
-                result.out_tokens_stride8[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + 0u] = tok0[i];
-                result.out_tokens_stride8[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + 1u] = tok1[i];
             }
             result.ran_block_verify = false;
             return true;
@@ -287,6 +283,7 @@ private:
         caps_.has_mtp              = qwen4_engine_has_mtp(eng_);
         caps_.has_batch_mtp        = qwen4_engine_has_batch_mtp(eng_);
         caps_.batch_mtp_cap        = qwen4_engine_batch_mtp_cap(eng_);
+        caps_.batch_mtp_depth      = qwen4_engine_batch_mtp_depth(eng_);
         caps_.has_suffix_spec      = qwen4_engine_has_suffix_spec(eng_);
     }
 

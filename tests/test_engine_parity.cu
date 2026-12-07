@@ -2185,7 +2185,8 @@ static bool test_batched_mtp1_lossless_parity() {
                        uint32_t seed,
                        const std::vector<std::vector<int32_t>>& prompts,
                        uint32_t max_new_tokens,
-                       bool require_mixed_accept) -> bool
+                       bool require_mixed_accept,
+                       uint32_t mtp_k = 1u) -> bool
     {
         RefModel rm = build_synthetic_model(c, dt_exp, dt_dense, dt_hc_lm, vhead_tiled, seed);
 
@@ -2215,7 +2216,7 @@ static bool test_batched_mtp1_lossless_parity() {
         }
         {
             std::vector<void*> ptrs;
-            Qwen4Engine* eng = upload_ref_model(rm, make_opts(1u, true), ptrs);
+            Qwen4Engine* eng = upload_ref_model(rm, make_opts(mtp_k, true), ptrs);
             assert(eng != nullptr);
             assert(qwen4_engine_generate_batch(eng, prompts, max_new_tokens, mtp_graph_out, &st_graph));
             qwen4_engine_free(eng);
@@ -2223,7 +2224,7 @@ static bool test_batched_mtp1_lossless_parity() {
         }
         {
             std::vector<void*> ptrs;
-            Qwen4Engine* eng = upload_ref_model(rm, make_opts(1u, false), ptrs);
+            Qwen4Engine* eng = upload_ref_model(rm, make_opts(mtp_k, false), ptrs);
             assert(eng != nullptr);
             assert(qwen4_engine_generate_batch(eng, prompts, max_new_tokens, mtp_eager_out, &st_eager));
             qwen4_engine_free(eng);
@@ -2298,9 +2299,13 @@ static bool test_batched_mtp1_lossless_parity() {
             {2, 6, 1, 7, 0, 3, 5, 2, 4}
         };
         if (!run_case("8B-MixedAcc-BF16", c, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16, Q4GB10_DTYPE_BF16,
-                      false, false, false, 8201, prompts, 20u, true)) return false;
+                      false, false, false, 8201, prompts, 20u, true, 1u)) return false;
         if (!run_case("8B-MixedAcc-RecipeB-FP8KV", c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW,
-                      true, true, true, 8202, prompts, 20u, true)) return false;
+                      true, true, true, 8202, prompts, 20u, true, 1u)) return false;
+        if (!run_case("8C-MixedAcc-MTP2-RecipeB", c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW,
+                      true, true, true, 8203, prompts, 21u, true, 2u)) return false;
+        if (!run_case("8D-MixedAcc-MTP3-RecipeB", c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW,
+                      true, true, true, 8204, prompts, 22u, true, 3u)) return false;
     }
 
     return true;

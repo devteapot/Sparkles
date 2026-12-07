@@ -5226,6 +5226,172 @@ static void test_disk_persisted_prefix_kv_cache() {
     printf("  PASS (RAM-evict->disk-spill, fresh-restart greedy+stoch+MTP-1 bit-exact, fingerprint reject, CRC32 reject, budget eviction, 0 lazy caps, 0 leaks!)\n");
 }
 
+/* ============================================================================
+ * Test 26: Batched MTP-2 & MTP-3 Serving Parity (B=8/B=16/B=32, Single-Pass
+ *          MTP KV Absorb, Mixed Greedy + Stochastic + presence_penalty, Zero
+ *          Lazy Captures, Zero Page Leaks)
+ * ============================================================================ */
+
+static void test_batch32_mtp23_coverage_and_parity() {
+    printf("[Test 26] Batched MTP-2 & MTP-3 Serving Parity (B=16/B=32, Mixed Greedy+Stoch+Presence, Zero Lazy Caps)...\n");
+
+    const uint32_t V = 16u; /* Small vocab guarantees multi-step partial & full accepts (0, 1, 2, 3) in one batch! */
+    SyntheticModel sm;
+    sm.build(V, 128u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    std::mt19937 rng(260203u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 2u));
+    std::vector<std::vector<int32_t>> p32(32);
+    for (int i = 0; i < 32; ++i) {
+        p32[i].resize(24u + (uint32_t)(i % 4) * 5u);
+        for (auto& x : p32[i]) x = tdist(rng);
+    }
+
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 32u;
+    o_ref.prefill_chunk  = 1536u;
+    o_ref.kv_nvfp4       = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.gdn_state_bf16 = false; /* FP32 GDN state for exact step-vs-multi-token bit-exactness */
+    o_ref.paged_kv       = true;
+    o_ref.kv_pool_pages  = 512u;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+    Qwen4Engine* e_ref = sm.create_engine(o_ref);
+    assert(e_ref != nullptr);
+
+    SchedulerConfig scfg_ref{};
+    scfg_ref.solo_prefill_quantum   = 1536u;
+    scfg_ref.mixed_prefill_quantum  = 512u;
+    scfg_ref.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched_ref(make_qwen4_backend_view(e_ref), scfg_ref);
+
+    auto run_batch = [&](SparklesScheduler& sc, int B, uint64_t seed_base,
+                         std::vector<std::vector<int32_t>>& outs, uint64_t& steps_out, uint64_t& acc_out) {
+        const uint64_t m0 = sc.stats().spec_batch_mtp_steps;
+        const uint64_t a0 = sc.stats().spec_accepted_tokens;
+        std::vector<std::shared_ptr<RequestHandle>> hs(B);
+        for (int i = 0; i < B; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = p32[i];
+            r.max_tokens    = (i < (B * 3) / 4) ? 14u : 9u;
+            r.ignore_eos    = true;
+            if ((i % 3) == 1) {
+                r.sampling.temperature = 0.6f;
+                r.sampling.top_p       = 0.95f;
+                r.sampling.seed        = seed_base + (uint64_t)i;
+            } else if ((i % 3) == 2) {
+                r.sampling.temperature      = 0.0f;
+                r.sampling.presence_penalty = 1.25f;
+            }
+            hs[i] = sc.submit(std::move(r));
+        }
+        while (sc.has_pending_work()) sc.step_once();
+        outs.resize(B);
+        for (int i = 0; i < B; ++i) outs[i] = collect_tokens(hs[i]);
+        steps_out = sc.stats().spec_batch_mtp_steps - m0;
+        acc_out   = sc.stats().spec_accepted_tokens - a0;
+        sc.clear_caches();
+        assert(sc.stats().kv_pages_used == 0u);
+    };
+
+    std::vector<std::vector<int32_t>> ref_b8, ref_b16, ref_b32;
+    uint64_t dummy_s = 0u, dummy_a = 0u;
+    run_batch(sched_ref, 8,  26080ull, ref_b8,  dummy_s, dummy_a);
+    run_batch(sched_ref, 16, 26160ull, ref_b16, dummy_s, dummy_a);
+    run_batch(sched_ref, 32, 26320ull, ref_b32, dummy_s, dummy_a);
+
+    uint64_t steps_k2 = 0u, steps_k3 = 0u, acc_k2 = 0u, acc_k3 = 0u;
+    for (uint32_t kd : {2u, 3u}) {
+        Qwen4RuntimeOptions o{};
+        o.max_ctx        = 512u;
+        o.max_batch      = 32u;
+        o.prefill_chunk  = 1536u;
+        o.kv_nvfp4       = true;
+        o.indexer_fp8    = true;
+        o.gdn_state_bf16 = false;
+        o.paged_kv       = true;
+        o.kv_pool_pages  = 512u;
+        o.mtp_depth      = kd;
+        o.use_cuda_graph = true;
+        Qwen4Engine* eng = sm.create_engine(o);
+        assert(eng != nullptr);
+        assert(qwen4_engine_batch_mtp_cap(eng) == 32u);
+        assert(qwen4_engine_batch_mtp_depth(eng) == kd);
+
+        double wms = -1.0;
+        assert(qwen4_engine_warmup_serving_graphs(eng, &wms));
+        assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 1536u;
+        scfg.mixed_prefill_quantum  = 512u;
+        scfg.max_prefix_checkpoints = 0u;
+        SparklesScheduler sched(make_qwen4_backend_view(eng), scfg);
+
+        /* Eager MTP-K reference for bit-exact Graph vs Eager parity at B=16 and B=32 (T=48..128) */
+        Qwen4RuntimeOptions o_eager = o;
+        o_eager.use_cuda_graph = false;
+        Qwen4Engine* eng_eager = sm.create_engine(o_eager);
+        assert(eng_eager != nullptr);
+        SparklesScheduler sched_eager(make_qwen4_backend_view(eng_eager), scfg);
+
+        std::vector<std::vector<int32_t>> b8_1, b8_2, b16_1, b16_2, b16_e, b32_1, b32_2, b32_e;
+        uint64_t s8 = 0u, a8 = 0u, s16 = 0u, a16 = 0u, s32 = 0u, a32 = 0u, d1 = 0u, d2 = 0u;
+        run_batch(sched, 8,  26080ull, b8_1,  s8,  a8);
+        run_batch(sched, 8,  26080ull, b8_2,  d1,  d2);
+        run_batch(sched, 16, 26160ull, b16_1, s16, a16);
+        run_batch(sched, 16, 26160ull, b16_2, d1,  d2);
+        run_batch(sched_eager, 16, 26160ull, b16_e, d1, d2);
+        run_batch(sched, 32, 26320ull, b32_1, s32, a32);
+        run_batch(sched, 32, 26320ull, b32_2, d1,  d2);
+        run_batch(sched_eager, 32, 26320ull, b32_e, d1, d2);
+
+        assert(s8 > 0u && s16 > 0u && s32 > 0u);
+        assert(a8 > 0u && a16 > 0u && a32 > 0u);
+        assert(qwen4_engine_lazy_graph_captures(eng) == 0ull);
+        /* B=8 (T<=32): same GEMV/MoE kernel path as mtp=0 -> 100% bit-exact for BOTH greedy AND presence_penalty! */
+        for (int i = 0; i < 8; ++i) {
+            assert(b8_1[i] == b8_2[i]);
+            assert(b8_1[i].size() == ((i < 6) ? 14u : 9u));
+            if ((i % 3) != 1 && b8_1[i] != ref_b8[i]) {
+                fprintf(stderr, "Test 26 B=8 mismatch kd=%u i=%d (i%%3=%d):\n  got:", kd, i, i % 3);
+                for (int32_t x : b8_1[i]) fprintf(stderr, " %d", x);
+                fprintf(stderr, "\n  ref:");
+                for (int32_t x : ref_b8[i]) fprintf(stderr, " %d", x);
+                fprintf(stderr, "\n");
+                assert(b8_1[i] == ref_b8[i]);
+            }
+        }
+        /* B=16 & B=32 (T=48..128): 100% bit-exact Graph vs Eager & repeat parity across ALL slots (greedy+stoch+presence),
+         * plus greedy exactness vs mtp=0! */
+        for (int i = 0; i < 16; ++i) {
+            assert(b16_1[i] == b16_2[i]);
+            assert(b16_1[i] == b16_e[i]);
+            assert(b16_1[i].size() == ((i < 12) ? 14u : 9u));
+            if ((i % 3) == 0) assert(b16_1[i] == ref_b16[i]);
+        }
+        for (int i = 0; i < 32; ++i) {
+            assert(b32_1[i] == b32_2[i]);
+            assert(b32_1[i] == b32_e[i]);
+            assert(b32_1[i].size() == ((i < 24) ? 14u : 9u));
+            if ((i % 3) == 0) assert(b32_1[i] == ref_b32[i]);
+        }
+        if (kd == 2u) { steps_k2 = s8 + s16 + s32; acc_k2 = a8 + a16 + a32; }
+        else          { steps_k3 = s8 + s16 + s32; acc_k3 = a8 + a16 + a32; }
+        qwen4_engine_free(eng_eager);
+        qwen4_engine_free(eng);
+    }
+
+    qwen4_engine_free(e_ref);
+    printf("  PASS (MTP-2 steps=%llu acc=%llu + MTP-3 steps=%llu acc=%llu, B=8/16/32 greedy+stoch+presence exact, 0 lazy caps, 0 leaks!)\n",
+           (unsigned long long)steps_k2, (unsigned long long)acc_k2,
+           (unsigned long long)steps_k3, (unsigned long long)acc_k3);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -5257,6 +5423,7 @@ int main(int argc, char** argv) {
     test_mixed_prefill_decode_piggybacking_and_steering();
     test_batch32_mtp1_coverage_and_parity();
     test_disk_persisted_prefix_kv_cache();
+    test_batch32_mtp23_coverage_and_parity();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

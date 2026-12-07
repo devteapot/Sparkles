@@ -4682,13 +4682,18 @@ static __global__ void __launch_bounds__(128) batch_mtp_gdn_scan_verify_kernel(
 }
 
 static __global__ void batch_mtp_eval_accept_kernel(
-    BatchMtpCycleState* __restrict__ st, uint32_t B, int32_t eos0, int32_t eos1)
+    BatchMtpCycleState* __restrict__ st, uint32_t B, int32_t eos0, int32_t eos1, uint32_t kd)
 {
     const uint32_t s = threadIdx.x;
     if (s >= B) return;
-    const int32_t tok0 = st->ver_argmax[s];
-    const bool is_eos0 = (eos0 >= 0 && tok0 == eos0) || (eos1 >= 0 && tok0 == eos1);
-    st->n_acc[s] = (!is_eos0 && tok0 == st->vtoks[B + s]) ? 1u : 0u;
+    uint32_t acc = 0u;
+    for (uint32_t d = 0u; d < kd; ++d) {
+        const int32_t pred = st->ver_argmax[d * B + s];
+        if ((eos0 >= 0 && pred == eos0) || (eos1 >= 0 && pred == eos1)) break;
+        if (pred != st->vtoks[(d + 1u) * B + s]) break;
+        ++acc;
+    }
+    st->n_acc[s] = acc;
 }
 
 template <uint32_t D, bool STATE_BF16 = false>
@@ -4884,9 +4889,9 @@ bool launch_batch_mtp_gdn_scan_verify(
 }
 
 void launch_batch_mtp_eval_accept(
-    BatchMtpCycleState* st, uint32_t B, cudaStream_t stream, int32_t eos0, int32_t eos1)
+    BatchMtpCycleState* st, uint32_t B, cudaStream_t stream, int32_t eos0, int32_t eos1, uint32_t kd)
 {
-    batch_mtp_eval_accept_kernel<<<1, 32, 0, stream>>>(st, B, eos0, eos1);
+    batch_mtp_eval_accept_kernel<<<1, 32, 0, stream>>>(st, B, eos0, eos1, kd);
 }
 
 bool launch_batch_mtp_gdn_commit_recovery(

@@ -2723,15 +2723,16 @@ struct SparklesScheduler::Impl {
             }
         }
 
-        /* Fast Path A2: Lossless Batched MTP-1 across arbitrary active slot_ids[0..B-1].
-         * Supports pure greedy, pure stochastic, AND mixed greedy (T=0) + stochastic (T>0) waves
-         * with warm synchronized MTP state via exact GPU rejection sampling! */
+        /* Fast Path A2: Lossless Batched MTP-K (K = caps.batch_mtp_depth in 1..3) across arbitrary active
+         * slot_ids[0..B-1]. Supports pure greedy, pure stochastic, AND mixed greedy (T=0) + stochastic (T>0)
+         * waves with warm synchronized MTP state via exact GPU rejection sampling! */
         if (caps.has_batch_mtp && B >= 2u && B <= caps.batch_mtp_cap) {
+            const uint32_t mtp_k = std::max<uint32_t>(1u, caps.batch_mtp_depth);
             bool all_mtp_ok = true;
             for (uint32_t i = 0u; i < B; ++i) {
                 const Slot& sl = slots[active_slots[i]];
                 const ActiveRequest& ar = *sl.req;
-                if (!sl.mtp_valid || sl.pos == 0u || sl.pos + 2u > max_ctx ||
+                if (!sl.mtp_valid || sl.pos == 0u || sl.pos + mtp_k + 1u > max_ctx ||
                     ar.generated_count >= ar.spec.max_tokens ||
                     backend->mtp_slot_pos(sl.slot_id) != sl.pos - 1u) {
                     all_mtp_ok = false;
@@ -2741,7 +2742,7 @@ struct SparklesScheduler::Impl {
             if (all_mtp_ok) {
                 bool pages_ok = true;
                 for (uint32_t i = 0u; i < B; ++i) {
-                    if (!reserve_slot_pages(slots[active_slots[i]], slots[active_slots[i]].pos + 2u)) {
+                    if (!reserve_slot_pages(slots[active_slots[i]], slots[active_slots[i]].pos + mtp_k + 1u)) {
                         pages_ok = false;
                         break;
                     }
@@ -2807,9 +2808,11 @@ struct SparklesScheduler::Impl {
                         const int32_t* row_toks = &out_toks_8x[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT];
                         /* Record exact consumed input tokens into sl.live_tokens:
                          * - Always in_toks[i] (evaluated at pos0)
-                         * - Plus row_toks[0] when cnt == 2 (evaluated at pos0 + 1 and accepted!) */
+                         * - Plus row_toks[0 .. cnt-2] when cnt >= 2 (evaluated at pos0+1..pos0+cnt-1 and accepted!) */
                         sl.live_tokens.push_back(in_toks[i]);
-                        if (cnt == 2u) sl.live_tokens.push_back(row_toks[0]);
+                        for (uint32_t k = 0u; k + 1u < cnt; ++k) {
+                            sl.live_tokens.push_back(row_toks[k]);
+                        }
                         sl.pos = backend->session_pos(sl.slot_id);
                         if (sl.df_valid && caps.has_block_spec) {
                             sl.df_valid = backend->block_spec_slot_valid(sl.slot_id);

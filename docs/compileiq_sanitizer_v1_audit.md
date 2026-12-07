@@ -308,3 +308,20 @@ All `v1.5.0` binaries compiled cleanly with `0` compiler warnings, `0` `ptxas` l
 | `build/test_serving_engine` | `racecheck` | `--racecheck-report analysis --kernel-name kns=ple_conv --launch-count 8` | `0` | `0 hazards displayed (0 errors, 0 warnings)` | **PASS (`25/25` tests, `0` PLE conv hazards)** |
 
 The unified Sparkles v1.5.0 binary is certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.
+
+---
+
+## 10. Batched MTP-2 and MTP-3 and tiled FP8 `lm_head` zero-hazard certification
+
+Unified Batched `MTP-1/2/3` (`B = 2..32`, `kd = 1..3`) with single-pass `T = kd * B` batched MTP KV absorb (`enqueue_batch_mtp_absorb_device`), tiled direct cuBLASLt FP8 `lm_head` (`<= 65536` rows per tile), and `batch_mtp_depth` in `BackendCapabilities` and `/health` compiled cleanly with `0` compiler warnings and `0` `ptxas` local-memory spills.
+
+Verification suites passed cleanly: `test_engine_parity` `14/14` PASS (including `8C-MixedAcc-MTP2-RecipeB` and `8D-MixedAcc-MTP3-RecipeB`), `test_serving_engine` `26/26` PASS (including `Test 26` Batched `MTP-2` and `MTP-3` at `B = 8/16/32` with mixed greedy, stochastic, and `presence_penalty`, `0` lazy captures, and `0` page leaks), and `tests/test_server_e2e.py` `22/22` PASS (`0` lingering servers).
+
+| Binary | Tool | Scope | Exit code | Sanitizer summary | Verdict |
+|---|---|---|---:|---|---|
+| `build/test_engine_parity` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `0` | `0 errors`, `0 bytes leaked` | **PASS (`14/14` tests, incl. `8C-MixedAcc-MTP2-RecipeB` and `8D-MixedAcc-MTP3-RecipeB`)** |
+| `build/test_serving_engine` | `memcheck` | `--leak-check full --track-stream-ordered-races all` | `0` | `0 errors`, `0 bytes leaked` | **PASS (`26/26` tests, incl. `Test 26` `B=8/16/32` `MTP-2/3`)** |
+| `build/test_serving_engine` | `initcheck` | Full suite | `0` | `0 errors` | **PASS (`26/26` tests)** |
+| `build/test_serving_engine` | `racecheck` | `--kernel-name kns=batch_mtp` | `0` | `0 hazards (0 errors, 0 warnings)` | **PASS (`26/26` tests, `0` `batch_mtp` hazards)** |
+
+The Batched `MTP-2/3` and tiled FP8 `lm_head` binaries are certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`.

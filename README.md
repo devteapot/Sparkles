@@ -15,12 +15,13 @@ Measured uncontested on NVIDIA DGX Spark GB10 (`sm_121a`, 48 SMs, 119.6 GiB unif
 
 ### Throughput and scaling (`tok/s`)
 
-| Workload | Plain | Speculative (`DFlash2` / `MTP-1`) | Reference or notes |
+| Workload | Plain | Speculative (`DFlash2` / `MTP-1..3`) | Reference or notes |
 |---|---:|---:|---|
 | `c1` decode (`128t` to `400t`) | `81.3` (`81.1%` DRAM) | `98.0` prose / `175.4` code / `182.6` math / `261.9` JSON | `52.9` vLLM, `178.7` SGLang, `33.9 to 66.2` `ds4` |
 | `c4` concurrent decode (`400t`) | - | `216` prose / `461` code / `776` JSON | Chained 2-step DFlash2 (`B=1..4`) |
 | `c4` / `c8` at `128K` context | `232.6` / `352.6` agg | - | Multi-block parallel QSA top-K (`3.4x` kernel) |
-| `c32` concurrent decode (`64t`) | - | `627.2` HTTP / `700.3` engine / `753.4` E2E | Batched MTP-1 (`B=5..32`), `lazy_graph_captures = 0` |
+| `c32` live HTTP/SSE (`128t`, `1207`) | - | `701.0` `mixed6` / `703.5` `code_json` (`MTP-2`) | Batched `MTP-1..3` (`B=5..32`), `+8.3%` vs Dec-4 `MTP-1` (`647.4`), `0` lazy captures |
+| `B=32` engine (`128t`, `1207`) | `671` to `912` | `916.2` math (`MTP-2`) / `1,303.6` code / `1,665.9` JSON (`MTP-3`) | `1.43x` code and `1.87x` JSON vs plain (`+0.17` to `+0.33 GB` RAM) |
 | Prefill (`8K` / `128K` / `512K` / `1M`) | `8,359` / `8,767` / `8,620` / `8,604` | - | `1,047,000` tok in `121.7 s` (`-1.86%` `128K` to `1M`) |
 | `1M` decode (`c1`) | `73.6` | `136.9` (live OpenCode) | `4/4` needles PASS (`M9X4V7KP` at `1M`) |
 
@@ -42,7 +43,7 @@ Measured uncontested on NVIDIA DGX Spark GB10 (`sm_121a`, 48 SMs, 119.6 GiB unif
 | 4-tier live OpenCode gate (`burst`, `128k`, `256k`, `1m`) | `24/24` `unittest`, `219/219` valid tools | Single zero-flag server, `0` restarts, `0` 5xx, `0` leaks |
 | Build and `compute-sanitizer` certification | `0` warnings, `0` spills, `0` ABI `CALL.REL` | `0` errors/leaks (`memcheck`, `initcheck`, `racecheck`) |
 
-Full cross-engine tables, per-prompt breakdowns, Sprint 16 micro-benchmarks, and reproducible CLI commands are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Full cross-engine tables, per-prompt breakdowns, Qwen `1207` Batched `MTP-2/3` evaluations, Sprint 16 micro-benchmarks, and reproducible CLI commands are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ---
 
@@ -93,9 +94,12 @@ make serve
 # Low-memory 1M server with persistent disk KV cache and Qwen4 card sampling defaults (40.28 GB UMA)
 ./build/sparkles_server --model models/qwen4_recipe_b_plus_h2.q4gb10 \
   --ple-disk --kv-disk-dir /var/cache/sparkles_kv --kv-disk-max-gb 32 --qwen4-card-defaults
+
+# Qwen 1207 batched MTP-2 for mixed serving (--mtp 3 for structured code/JSON; default is --mtp 1)
+./build/sparkles_server --model models/qwen4_recipe_b_plus_h2.q4gb10 --mtp 2
 ```
 
-`sparkles_server` auto-discovers `qwen4_ple_fp8.bin`, `Qwen4-35B-A3B`, and `Qwen4-35B-A3B-Dflash2` next to `--model` or under `models/`. It exposes OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`, Anthropic `/v1/messages`, and `/health`.
+`sparkles_server` auto-discovers `qwen4_ple_fp8.bin`, `Qwen4-35B-A3B`, and `Qwen4-35B-A3B-Dflash2` next to `--model` or under `models/`. It exposes OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`, Anthropic `/v1/messages`, and `/health` (including `batch_mtp_depth`).
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions \
@@ -116,7 +120,7 @@ Explicit opt-out flags (`--kv-fp8`, `--gdn-state-fp32`, `--no-dflash2`, `--no-df
 
 - **One universal server for `c1..c32` and `1K..1M`.** Continuous batching, Sarathi-style mixed prefill and decode piggybacking, CoW paged NVFP4 KV cache with smart `--max-ctx` auto-sizing, 2Q pinned Radix prefix caching, and `epoll`/`eventfd` lock-free SSE streaming run inside a single `-Isrc`-isolated serving shell.
 - **Persistent disk prefix cache and opt-in disk PLE.** `--kv-disk-dir` spills and restores full hybrid checkpoints (paged KV, FP8 indexer, GDN recurrent state, PLE conv history, MTP-1, and DFlash2 taps) with CRC32 integrity, model fingerprinting, and time-decayed budget eviction (`--kv-disk-max-gb`). Opt-in `--ple-disk` streams FP8 PLE rows on demand with 16-thread sorted `pread` and Layer-0 overlap to save `20.47 GB` UMA while keeping resident FP8 PLE as default.
-- **Lossless tiered speculation.** Solo and small-batch waves (`B=1..4`) run chained 2-step adaptive NVFP4 DFlash2 (`kd=10..14`) with 37-node inline-fork DFS tree verification on CUDA 13.5 conditional `SWITCH` and `IF` graphs plus zero-VRAM `SuffixIndex`. Larger waves (`B=5..32`) tier automatically to Batched MTP-1 with exact greedy and stochastic rejection sampling, GPU `presence_penalty` with in-step draft tracking, and `lazy_graph_captures == 0`.
+- **Lossless tiered speculation.** Solo and small-batch waves (`B=1..4`) run chained 2-step adaptive NVFP4 DFlash2 (`kd=10..14`) with 37-node inline-fork DFS tree verification on CUDA 13.5 conditional `SWITCH` and `IF` graphs plus zero-VRAM `SuffixIndex`. Larger waves (`B=5..32`, or `B=2..32` in standalone `qwen4_engine`) tier automatically to unified Batched `MTP-1/2/3` (`--mtp 1` default, `--mtp 2` recommended for Qwen `1207` mixed serving, `--mtp 3` for structured code and JSON) using single-pass `T = kd * B` KV absorb, tiled direct cuBLASLt FP8 `lm_head`, exact greedy and stochastic rejection sampling, GPU `presence_penalty` with in-step draft tracking, `.svec` steering, `--ple-disk`, DFlash2 tap ring sync, and `lazy_graph_captures == 0`.
 - **OpenAI and Anthropic API compatibility.** Serve `/v1/chat/completions`, `/v1/completions`, `/v1/responses` (with `previous_response_id` chaining), and Anthropic `/v1/messages` (streaming SSE, thinking blocks, tool-use deltas, and CORS) from one process, plus `--qwen4-card-defaults` and per-request `sampling_preset: "qwen4_card"`.
 - **Zero-overhead runtime activation steering (`.svec`).** Preload up to 8 compact BF16 `.svec` files (`164 KB` Rank-1, Rank `1..4`) fused into the Hyper-Connection epilogue with per-slot `extra_body.steering`, `<tool_call>` phase-gating, and `0.0%` unsteered overhead. Create and tune custom `.svec` files with `tools/pack_svec.py` and `tools/svec_lab/`.
 - **Live Rex telemetry and sanitizer-certified reliability.** Monitor concurrent serving (`make test-opencode-stress-rex`, `TUI_MODE=grid`) and quality evaluations (`tools/eval_suite.py --rex`) on native multi-pane Rex boards (`tools/rex_board.py`). Every release passes `compute-sanitizer` (`memcheck`, `initcheck`, and `racecheck`) with `0` errors, `0` warnings, and `0` leaked bytes.
@@ -128,8 +132,8 @@ Explicit opt-out flags (`--kv-fp8`, `--gdn-state-fp32`, `--no-dflash2`, `--no-df
 ```bash
 make -j8 all build/test_engine_parity build/test_serving_engine build/quant_helper
 ./build/quant_helper --self-test          # 7/7 NVFP4, FP8, Hessian, Block-16 GPTQ/CD self-tests
-make test                                 # 14/14 engine parity (chained DFlash2, .svec, --ple-disk)
-make test-serving                         # 25/25 serving parity (piggybacking, B=32 MTP-1, --kv-disk-dir)
+make test                                 # 14/14 engine parity (Batched MTP-2/3, chained DFlash2, .svec, --ple-disk)
+make test-serving                         # 26/26 serving parity (piggybacking, B=32 MTP-1..3, --kv-disk-dir)
 python3 tests/test_tokenizer_parity.py    # 14/14 C++ BPE and Jinja chat template parity
 python3 tests/test_server_e2e.py          # 22/22 live HTTP/SSE integration tests
 python3 tests/test_protocol_adapters.py   # /v1/messages, /v1/responses, presence_penalty, card defaults
@@ -143,7 +147,7 @@ make test-opencode-stress-rex             # Full single-server 4-tier live Rex g
 
 | Topic | Document |
 |---|---|
-| Full `v1.5.0` benchmarks, cross-engine tables, and CLI recipes | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) |
+| Full `v1.5.0` benchmarks, Qwen `1207` Batched `MTP-2/3`, cross-engine tables, and CLI recipes | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) |
 | Engine architecture, SM121a kernel overview, and repository map | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | Locked BF16 versus Sparkles H2 quality baseline (`344` paired + `844` full) | [`docs/quality_baseline_v1_3_1.md`](docs/quality_baseline_v1_3_1.md) |
 | Block-16 reverse-Cholesky GPTQ (`H2`) and Coordinate Descent (`H3`) ablations | [`docs/quantization_v2_ablation.md`](docs/quantization_v2_ablation.md), [`docs/quantization_v3_ablation.md`](docs/quantization_v3_ablation.md) |

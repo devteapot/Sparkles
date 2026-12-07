@@ -398,18 +398,18 @@ int main(int argc, char** argv) {
         opts.suffix_spec = false;
     }
     if (batch_size > 1u && opts.mtp_depth > 0u) {
-        if (batch_size > 8u) {
+        if (batch_size > 32u) {
             fprintf(stderr,
-                    "Warning: batched MTP speculative decoding is supported for --batch 2..8 "
+                    "Warning: batched MTP speculative decoding is supported for --batch 2..32 "
                     "(got --batch %u); disabling --mtp.\n",
                     batch_size);
             opts.mtp_depth = 0u;
-        } else if (opts.mtp_depth > 1u) {
+        } else if (opts.mtp_depth > 3u) {
             fprintf(stderr,
-                    "Warning: batched MTP speculative decoding supports --mtp 1 (got --mtp %u); "
-                    "clamping to --mtp 1.\n",
+                    "Warning: batched MTP speculative decoding supports --mtp 1..3 (got --mtp %u); "
+                    "clamping to --mtp 3.\n",
                     opts.mtp_depth);
-            opts.mtp_depth = 1u;
+            opts.mtp_depth = 3u;
         }
     }
 

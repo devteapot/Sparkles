@@ -64,6 +64,7 @@ struct BackendCapabilities {
     bool                 has_mtp              = false; /* Built-in MTP drafter */
     bool                 has_batch_mtp        = false;
     uint32_t             batch_mtp_cap        = 0u;
+    uint32_t             batch_mtp_depth      = 0u;    /* Draft depth kd in [1..3] for Batched MTP */
     bool                 has_suffix_spec      = false; /* Per-slot CPU SuffixIndex n-gram drafter */
 
     bool is_eos_token(int32_t tok) const {
