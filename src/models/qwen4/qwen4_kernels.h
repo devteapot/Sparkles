@@ -893,6 +893,51 @@ bool launch_qsa_attention_batch_decode(
     const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u,
     bool kv_nvfp4 = false, const uint8_t* k_bscale = nullptr, const uint8_t* v_bscale = nullptr, uint64_t kv_bscale_stride = 0ull);
 
+/* Multi-Step K1-Shared QSA Verify for Batched MTP (B = 1..32, K1 in {2, 3, 4}, step-major layout):
+ * - 1x prep + 1x block_key + 1x ik_cache score stream + exact union-bitmask + 1x KV cache attention stream. */
+void launch_qsa_attn_prep_batch_verify_k1(
+    bool kv_fp8, float* d_q, float* d_gate, void* k_cache, void* v_cache,
+    float* k_scale, float* v_scale, float* d_iqn, float* ik_cache,
+    const float* d_qg, const float* d_kp, const float* d_vp, const float* d_iqk,
+    const float* q_norm, const float* k_norm, const float* idx_q_norm,
+    uint32_t H, uint32_t Hkv, uint32_t D, uint32_t Hi, uint32_t Di,
+    uint32_t B, uint32_t K1, const BatchDecodeControl* bctrl0, float eps, RopeArgs rp,
+    uint32_t ik_ring_mask, uint64_t kv_stride_b, uint64_t kv_scale_stride, uint64_t ik_stride,
+    cudaStream_t stream, const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u,
+    bool kv_nvfp4 = false, uint8_t* k_bscale = nullptr, uint8_t* v_bscale = nullptr, uint64_t kv_bscale_stride = 0ull);
+
+void launch_qsa_block_key_batch_verify_k1(
+    bool idx_fp8, void* block_key, float* block_key_scale,
+    const float* ik_cache, const float* idx_k_norm,
+    uint32_t B, uint32_t K1, const BatchDecodeControl* bctrl0, uint32_t ratio, uint32_t Di,
+    float eps, RopeArgs rp, uint32_t ik_ring_mask,
+    uint64_t bk_stride_b, uint64_t bk_scale_stride, uint64_t ik_stride, cudaStream_t stream,
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u);
+
+void launch_qsa_idx_score_select_union_batch_verify_k1(
+    bool idx_fp8,
+    uint32_t* d_union_packed, uint32_t* d_union_cnt,
+    int32_t* d_sel_blocks, uint32_t* d_is_sparse,
+    float* d_idx_scores, const float* d_iqn,
+    const void* block_key, const float* block_key_scale,
+    const BatchDecodeControl* bctrl0,
+    uint32_t B, uint32_t K1, uint32_t idx_scores_T, uint32_t n_block_cap,
+    uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks, uint32_t union_stride,
+    uint64_t bk_stride_b, uint64_t bk_scale_stride, cudaStream_t stream,
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u);
+
+bool launch_qsa_attention_batch_verify_k1(
+    bool kv_fp8, float* d_attn_o, float* d_attn_part,
+    const float* d_q, const float* d_gate,
+    const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
+    const uint32_t* d_union_packed, const uint32_t* d_union_cnt,
+    uint32_t H, uint32_t Hkv, uint32_t D, uint32_t B, uint32_t K1,
+    const BatchDecodeControl* bctrl0, uint32_t ratio, uint32_t union_stride,
+    uint32_t splits, float scale,
+    uint64_t kv_stride_b, uint64_t kv_scale_stride, cudaStream_t stream,
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u,
+    bool kv_nvfp4 = false, const uint8_t* k_bscale = nullptr, const uint8_t* v_bscale = nullptr, uint64_t kv_bscale_stride = 0ull);
+
 /* ============================================================================
  * 5. kernels_prefill_hc.cu: HC, Prefill Quant/Epilogue, Embed, MTP, Utils
  * ============================================================================ */

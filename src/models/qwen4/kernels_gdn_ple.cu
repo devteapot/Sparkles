@@ -760,9 +760,9 @@ static __global__ void gdn_conv_silu_prefill_k4_scaled_kernel(
 
 /* Fused cuBLASLt Scale + 2D Parallel Conv1D(K=4) + SiLU + Q/K L2-Norm + FP16 Store!
  * Replaces gdn_conv_silu_prefill_k4_scaled (134MB FP32) + gdn_prep (134MB FP32) with ONE 67MB FP16 pass!
- * Grid = ((2*Hk + Hv + 3)/4, (T + 31)/32), Block = 128 (4 warps = 4 heads of D=128). ZERO spills! */
+ * Grid = ((2*Hk + Hv + 3)/4, (T + 63)/64), Block = 128 (4 warps = 4 heads of D=128), 64 tok/CTA. ZERO spills! */
 template <bool IN_IS_BF16>
-static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_kernel(
+static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_kernel(
     __half* __restrict__ out_f16,
     const void* __restrict__ in_raw,
     const float* __restrict__ w_scales,
@@ -775,22 +775,22 @@ static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_k
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t head = blockIdx.x * 4u + warp;
     const uint32_t n_heads = 2u * Hk + Hv;
-    const uint32_t t0 = blockIdx.y * 32u;
+    const uint32_t t0 = blockIdx.y * 64u;
     if (head >= n_heads || t0 >= T) return;
 
-    const uint32_t t1 = min(T, t0 + 32u);
+    const uint32_t t1 = min(T, t0 + 64u);
     const uint32_t C  = n_heads * 128u;
     const uint32_t c0 = head * 128u + lane * 4u;
 
-    const float4 tw0 = *(const float4*)(w + (uint64_t)(c0 + 0u) * 4u);
-    const float4 tw1 = *(const float4*)(w + (uint64_t)(c0 + 1u) * 4u);
-    const float4 tw2 = *(const float4*)(w + (uint64_t)(c0 + 2u) * 4u);
-    const float4 tw3 = *(const float4*)(w + (uint64_t)(c0 + 3u) * 4u);
-    const float4 ws  = *(const float4*)(w_scales + c0);
+    const float4 tw0 = __ldg((const float4*)(w + (uint64_t)(c0 + 0u) * 4u));
+    const float4 tw1 = __ldg((const float4*)(w + (uint64_t)(c0 + 1u) * 4u));
+    const float4 tw2 = __ldg((const float4*)(w + (uint64_t)(c0 + 2u) * 4u));
+    const float4 tw3 = __ldg((const float4*)(w + (uint64_t)(c0 + 3u) * 4u));
+    const float4 ws  = __ldg((const float4*)(w_scales + c0));
 
     auto load_in4 = [&](uint32_t ti) -> float4 {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
-        const float xs = x_scales[ti];
+        const float xs = __ldg(x_scales + ti);
         float4 r;
         if constexpr (IN_IS_BF16) {
             const uint2 b = ((const uint2*)in_raw)[p4];
@@ -830,9 +830,11 @@ static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_k
 /* L2-hot strip Conv1D(K=4) + SiLU + Q/K L2-Norm + FP16 Store (for whole-GDN 256-tok L2 strip pipeline!):
  * - Streams raw QKV with L2::evict_first so raw QKV never evicts wy_state / qkv_f16_strip from L2.
  * - Writes L2-resident out_f16_strip[0..st_T-1] (4.19 MiB at st_T=256) at offset 0 -> 0 DRAM writeback!
+ * - Block = 128 (4 warps = 4 heads), 64 tokens/CTA (4x fewer h0..h2 halo re-reads + full SM occupancy),
+ *   using exact dev_silu (61-63 regs, 0 spills, avoids ptxas 13.5 64-reg rcp.approx miscompile at (128,8)).
  * - Read-only on `history` (updated once after all strips by gdn_conv_update_hist_k4_scaled_any_kernel). */
 template <bool IN_IS_BF16>
-static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_strip_kernel(
+static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_strip_kernel(
     __half* __restrict__ out_f16_strip,
     const void* __restrict__ in_raw_seq,
     const float* __restrict__ w_scales,
@@ -841,27 +843,24 @@ static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_s
     const float* __restrict__ w,
     uint32_t t_strip, uint32_t st_T, uint32_t Hk, uint32_t Hv)
 {
-    const uint32_t lane = threadIdx.x;
-    const uint32_t head = blockIdx.x;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t head = blockIdx.x * 4u + warp;
     const uint32_t n_heads = 2u * Hk + Hv;
-    const uint32_t lt0 = blockIdx.y * 16u;
+    const uint32_t lt0 = blockIdx.y * 64u;
     if (head >= n_heads || lt0 >= st_T) return;
 
-    const uint32_t lt1 = min(st_T, lt0 + 16u);
+    const uint32_t lt1 = min(st_T, lt0 + 64u);
     const uint32_t t0  = t_strip + lt0;
     const uint32_t C   = n_heads * 128u;
     const uint32_t c0  = head * 128u + lane * 4u;
 
-    const float4 tw0 = *(const float4*)(w + (uint64_t)(c0 + 0u) * 4u);
-    const float4 tw1 = *(const float4*)(w + (uint64_t)(c0 + 1u) * 4u);
-    const float4 tw2 = *(const float4*)(w + (uint64_t)(c0 + 2u) * 4u);
-    const float4 tw3 = *(const float4*)(w + (uint64_t)(c0 + 3u) * 4u);
-    const float4 ws  = *(const float4*)(w_scales + c0);
+    const float4 tw0 = __ldg((const float4*)(w + (uint64_t)(c0 + 0u) * 4u));
+    const float4 tw1 = __ldg((const float4*)(w + (uint64_t)(c0 + 1u) * 4u));
+    const float4 tw2 = __ldg((const float4*)(w + (uint64_t)(c0 + 2u) * 4u));
+    const float4 tw3 = __ldg((const float4*)(w + (uint64_t)(c0 + 3u) * 4u));
+    const float4 ws  = __ldg((const float4*)(w_scales + c0));
     const uint64_t ef_pol = l2_evict_first_policy();
-
-    auto fast_silu_f16 = [](float x) __attribute__((always_inline)) -> float {
-        return dev_silu(x);
-    };
 
     auto load_in4 = [&](uint32_t ti) -> float4 {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
@@ -877,15 +876,15 @@ static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_s
         return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
     };
 
-    float4 h0 = (t0 >= 3u) ? load_in4(t0 - 3u) : *(const float4*)(history + (uint64_t)t0 * C + c0);
-    float4 h1 = (t0 >= 2u) ? load_in4(t0 - 2u) : *(const float4*)(history + (uint64_t)(t0 + 1u) * C + c0);
-    float4 h2 = (t0 >= 1u) ? load_in4(t0 - 1u) : *(const float4*)(history + (uint64_t)(t0 + 2u) * C + c0);
+    float4 h0 = (t0 >= 3u) ? load_in4(t0 - 3u) : __ldg((const float4*)(history + (uint64_t)t0 * C + c0));
+    float4 h1 = (t0 >= 2u) ? load_in4(t0 - 2u) : __ldg((const float4*)(history + (uint64_t)(t0 + 1u) * C + c0));
+    float4 h2 = (t0 >= 1u) ? load_in4(t0 - 1u) : __ldg((const float4*)(history + (uint64_t)(t0 + 2u) * C + c0));
 
     const bool is_q = (head < Hk);
     const bool is_k = (head >= Hk && head < 2u * Hk);
     constexpr float inv_sqrt_128 = 0.08838834764831844f;
 
-    /* Software-pipeline next-token raw load behind 4x fast_silu_f16 + warp_sum + store!
+    /* Software-pipeline next-token raw load behind 4x dev_silu + warp_sum + store!
      * Keep last 3 tokens L2-cached for adjacent chunk's h0..h2, evict earlier tokens from L2! */
     auto load_raw = [&](uint32_t ti, bool keep_l2, uint2& b_out, uint4& u_out, float& xs_out) {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
@@ -916,10 +915,10 @@ static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_s
     for (uint32_t lt = lt0; lt < lt1; ++lt) {
         const float4 cur = decode_raw(b_cur, u_cur, xs_cur);
         if (lt + 1u < lt1) load_raw(t_strip + lt + 1u, (lt + 4u >= lt1), b_cur, u_cur, xs_cur);
-        float y0 = fast_silu_f16(fmaf(tw0.w, cur.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
-        float y1 = fast_silu_f16(fmaf(tw1.w, cur.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
-        float y2 = fast_silu_f16(fmaf(tw2.w, cur.z, fmaf(tw2.z, h2.z, fmaf(tw2.y, h1.z, tw2.x * h0.z))));
-        float y3 = fast_silu_f16(fmaf(tw3.w, cur.w, fmaf(tw3.z, h2.w, fmaf(tw3.y, h1.w, tw3.x * h0.w))));
+        float y0 = dev_silu(fmaf(tw0.w, cur.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
+        float y1 = dev_silu(fmaf(tw1.w, cur.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
+        float y2 = dev_silu(fmaf(tw2.w, cur.z, fmaf(tw2.z, h2.z, fmaf(tw2.y, h1.z, tw2.x * h0.z))));
+        float y3 = dev_silu(fmaf(tw3.w, cur.w, fmaf(tw3.z, h2.w, fmaf(tw3.y, h1.w, tw3.x * h0.w))));
         h0 = h1; h1 = h2; h2 = cur;
 
         if (is_q || is_k) {
@@ -1004,9 +1003,9 @@ static __global__ void gdn_conv_update_hist_k4_kernel(
 }
 
 /* Ragged multi-sequence Fused Scale + 2D Conv1D(K=4) + SiLU + Q/K L2-Norm + FP16 Store.
- * Grid = ((2*Hk + Hv + 3)/4, max_seq_wy_chunks, n_seqs), Block = 128. Handles ANY tok_len >= 1! */
+ * Grid = ((2*Hk + Hv + 3)/4, ceil(max_seq_wy_chunks/2), n_seqs), Block = 128, 64 tok/CTA. Handles ANY tok_len >= 1! */
 template <bool IN_IS_BF16>
-static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_ragged_kernel(
+static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_ragged_kernel(
     __half* __restrict__ out_f16,
     const void* __restrict__ in_raw,
     const float* __restrict__ w_scales,
@@ -1019,7 +1018,7 @@ static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_r
     const uint32_t si = blockIdx.z;
     if (si >= plan->n_seqs) return;
     const RaggedPrefillSeq seq = plan->seqs[si];
-    const uint32_t t0 = blockIdx.y * 32u;
+    const uint32_t t0 = blockIdx.y * 64u;
     if (t0 >= seq.tok_len) return;
 
     const uint32_t warp = threadIdx.x >> 5;
@@ -1028,22 +1027,22 @@ static __global__ void __launch_bounds__(128, 4) gdn_conv_silu_prep_f16_scaled_r
     const uint32_t n_heads = 2u * Hk + Hv;
     if (head >= n_heads) return;
 
-    const uint32_t t1 = min(seq.tok_len, t0 + 32u);
+    const uint32_t t1 = min(seq.tok_len, t0 + 64u);
     const uint32_t t_base = seq.tok_offset;
     const uint32_t C  = n_heads * 128u;
     const uint32_t c0 = head * 128u + lane * 4u;
     const float* history = history_all + (uint64_t)seq.sess * hist_stride;
 
-    const float4 tw0 = *(const float4*)(w + (uint64_t)(c0 + 0u) * 4u);
-    const float4 tw1 = *(const float4*)(w + (uint64_t)(c0 + 1u) * 4u);
-    const float4 tw2 = *(const float4*)(w + (uint64_t)(c0 + 2u) * 4u);
-    const float4 tw3 = *(const float4*)(w + (uint64_t)(c0 + 3u) * 4u);
-    const float4 ws  = *(const float4*)(w_scales + c0);
+    const float4 tw0 = __ldg((const float4*)(w + (uint64_t)(c0 + 0u) * 4u));
+    const float4 tw1 = __ldg((const float4*)(w + (uint64_t)(c0 + 1u) * 4u));
+    const float4 tw2 = __ldg((const float4*)(w + (uint64_t)(c0 + 2u) * 4u));
+    const float4 tw3 = __ldg((const float4*)(w + (uint64_t)(c0 + 3u) * 4u));
+    const float4 ws  = __ldg((const float4*)(w_scales + c0));
 
     auto load_in4 = [&](uint32_t local_ti) -> float4 {
         const uint32_t gti = t_base + local_ti;
         const uint64_t p4 = ((uint64_t)gti * C + c0) >> 2;
-        const float xs = x_scales[gti];
+        const float xs = __ldg(x_scales + gti);
         float4 r;
         if constexpr (IN_IS_BF16) {
             const uint2 b = ((const uint2*)in_raw)[p4];
@@ -4041,7 +4040,7 @@ void launch_gdn_conv_silu_prep_f16_scaled(
 {
     const uint32_t n_heads = 2u * Hk + Hv;
     const uint32_t conv_dim = n_heads * 128u;
-    const dim3 grid((n_heads + 3u) / 4u, (T + 31u) / 32u);
+    const dim3 grid((n_heads + 3u) / 4u, (T + 63u) / 64u);
     if (raw_is_bf16) {
         gdn_conv_silu_prep_f16_scaled_kernel<true><<<grid, 128, 0, stream>>>(
             dst_qkv_f16, raw_qkv, w_scales, x_scales, lin_hist, conv1d_w, T, Hk, Hv);
@@ -4062,12 +4061,12 @@ void launch_gdn_conv_silu_prep_f16_scaled_strip(
 {
     if (st_T == 0u) return;
     const uint32_t n_heads = 2u * Hk + Hv;
-    const dim3 grid(n_heads, (st_T + 15u) / 16u);
+    const dim3 grid((n_heads + 3u) / 4u, (st_T + 63u) / 64u);
     if (raw_is_bf16) {
-        gdn_conv_silu_prep_f16_scaled_strip_kernel<true><<<grid, 32, 0, stream>>>(
+        gdn_conv_silu_prep_f16_scaled_strip_kernel<true><<<grid, 128, 0, stream>>>(
             dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
     } else {
-        gdn_conv_silu_prep_f16_scaled_strip_kernel<false><<<grid, 32, 0, stream>>>(
+        gdn_conv_silu_prep_f16_scaled_strip_kernel<false><<<grid, 128, 0, stream>>>(
             dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
     }
 }
@@ -4097,7 +4096,8 @@ void launch_gdn_conv_silu_prep_f16_scaled_ragged(
     if (n_seqs == 0u || max_seq_wy_chunks == 0u) return;
     const uint32_t n_heads = 2u * Hk + Hv;
     const uint32_t conv_dim = n_heads * 128u;
-    const dim3 grid((n_heads + 3u) / 4u, max_seq_wy_chunks, n_seqs);
+    const uint32_t y_blocks = (max_seq_wy_chunks + 1u) >> 1;
+    const dim3 grid((n_heads + 3u) / 4u, y_blocks, n_seqs);
     const dim3 hgrid((conv_dim + 255u) / 256u, n_seqs);
     if (raw_is_bf16) {
         gdn_conv_silu_prep_f16_scaled_ragged_kernel<true><<<grid, 128, 0, stream>>>(

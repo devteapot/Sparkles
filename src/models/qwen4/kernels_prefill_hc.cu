@@ -1647,8 +1647,9 @@ static __global__ void __launch_bounds__(512, 2) hc_norm_quant_inject_prefill_ke
         const uint32_t k16_base = s * 2048u + col16;
         #pragma unroll
         for (uint32_t r = 0; r < 4u; ++r) {
-            uint4 w0, w1;
-            ld_stream_256b_u8(inj_w + (uint64_t)r * 8192ull + k16_base, w0, w1);
+            const uint4* wp = (const uint4*)(inj_w + (uint64_t)r * 8192ull + k16_base);
+            const uint4 w0 = __ldg(wp + 0u);
+            const uint4 w1 = __ldg(wp + 1u);
             float d = bf16_oct_dot(w0, v0, v1) + bf16_oct_dot(w1, v2, v3);
             d = warp_sum(d);
             if (lane == 0u) s_inj[r][warp] = d;

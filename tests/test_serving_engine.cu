@@ -44,6 +44,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -239,7 +240,8 @@ struct SyntheticModel {
 
     void build(uint32_t vocab_size, uint32_t indexer_budget, bool with_mtp,
                uint32_t num_attn_heads = 8u, uint32_t num_kv_heads = 2u,
-               uint32_t head_dim = 64u, uint32_t n_rot = 32u) {
+               uint32_t head_dim = 64u, uint32_t n_rot = 32u,
+               uint32_t indexer_head_dim = 64u) {
         std::mt19937 rng(20261205u);
         cfg = qwen4_default_config();
         cfg.vocab_size         = vocab_size;
@@ -254,7 +256,7 @@ struct SyntheticModel {
         cfg.n_rot              = n_rot;
         cfg.indexer_n_heads    = 4;
         cfg.indexer_kv_heads   = 1;
-        cfg.indexer_head_dim   = 64;
+        cfg.indexer_head_dim   = indexer_head_dim;
         cfg.indexer_compress_ratio = 4;
         cfg.indexer_budget     = indexer_budget;
         cfg.lin_num_k_heads    = 4;
@@ -5701,6 +5703,489 @@ static void test_adaptive_batch_mtp_and_dynamic_draft_vocab() {
            (unsigned long long)st_adp.spec_batch_mtp_k3_steps);
 }
 
+/* ============================================================================
+ * Test 28: Sprint 19A K1-Shared QSA Verify Exactness (Dense, Boundary, Sparse)
+ *          + Sprint 19B Greedy Tiled Pre-Captured Graph & Adaptive-K Unfreezing
+ * ============================================================================ */
+
+namespace {
+
+class AdaptiveMtpMockBackend final : public SparklesBackend {
+public:
+    using EmitFn = std::function<void(uint32_t step_idx, uint32_t B, uint32_t kd, uint32_t* out_counts)>;
+
+    AdaptiveMtpMockBackend(uint32_t max_batch, double base_us, EmitFn fn)
+        : base_us_(base_us), emit_fn_(std::move(fn)) {
+        caps_.model_arch          = "mock_adaptive_mtp";
+        caps_.default_model_name  = "mock-adaptive-mtp";
+        caps_.max_batch           = max_batch;
+        caps_.max_ctx             = 4096u;
+        caps_.vocab_size          = 256u;
+        caps_.prefill_chunk_cap   = 256u;
+        caps_.paged_kv            = false;
+        caps_.kv_page_tokens      = 16u;
+        caps_.uses_state_snapshots = false;
+        caps_.has_mtp             = true;
+        caps_.has_batch_mtp       = true;
+        caps_.batch_mtp_cap       = max_batch;
+        caps_.batch_mtp_depth     = 3u;
+        caps_.mtp_adaptive        = true;
+        pos_.assign(max_batch, 0u);
+    }
+
+    const BackendCapabilities& caps() const override { return caps_; }
+    double gpu_allocated_gb() const override { return 0.0; }
+    void sync_stream() override {}
+    void reset_session(uint32_t sess) override {
+        if (sess < pos_.size()) pos_[sess] = 0u;
+    }
+    uint32_t session_pos(uint32_t sess) const override {
+        return (sess < pos_.size()) ? pos_[sess] : 0u;
+    }
+    uint32_t mtp_slot_pos(uint32_t sess) const override {
+        return (sess < pos_.size() && pos_[sess] > 0u) ? (pos_[sess] - 1u) : 0u;
+    }
+    bool set_session_pages(uint32_t sess, const int32_t* pages, uint32_t num_pages) override {
+        (void)sess; (void)pages; (void)num_pages;
+        return true;
+    }
+    bool copy_kv_page(int32_t dst_page, int32_t src_page) override {
+        (void)dst_page; (void)src_page;
+        return true;
+    }
+    bool prefill_chunk(uint32_t sess, const int32_t* tokens, uint32_t T,
+                       bool compute_next_token, const SamplingParams* sampling,
+                       int32_t* next_token_out, bool init_spec_slot0) override {
+        (void)tokens; (void)sampling; (void)init_spec_slot0;
+        if (sess >= pos_.size()) return false;
+        pos_[sess] += T;
+        if (compute_next_token && next_token_out) *next_token_out = 7;
+        return true;
+    }
+    bool decode_batch(uint32_t B, const uint32_t* slot_ids, const int32_t* input_tokens,
+                      const SamplingParams* sampling_params, int32_t* next_tokens_out) override {
+        (void)input_tokens; (void)sampling_params;
+        for (uint32_t i = 0u; i < B; ++i) {
+            pos_[slot_ids[i]] += 1u;
+            if (next_tokens_out) next_tokens_out[i] = 7;
+        }
+        return true;
+    }
+    bool spec_step_batch(BatchSpecMode mode, uint32_t B, const uint32_t* slot_ids,
+                         const int32_t* input_tokens, const uint32_t* max_emit_per_slot,
+                         bool allow_block_spec, BatchSpecResult& result,
+                         const SamplingParams* sampling_params) override {
+        (void)mode; (void)input_tokens; (void)max_emit_per_slot;
+        (void)allow_block_spec; (void)sampling_params;
+        const uint32_t kd = (result.req_kd >= 1u && result.req_kd <= 3u) ? result.req_kd : 3u;
+        const uint32_t step_idx = (uint32_t)kd_history.size();
+        kd_history.push_back(kd);
+
+        /* Calibrated wall-clock delay matching bucket-0 GB10 prior latency ratios {1.00, 1.19, 1.37} */
+        static constexpr double kRatio[4] = {1.0, 1.00, 1.19, 1.37};
+        const double target_us = base_us_ * kRatio[kd];
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() < target_us) {
+            /* spin for deterministic microsecond timing */
+        }
+
+        emit_fn_(step_idx, B, kd, result.out_counts);
+        uint64_t acc_sum = 0ull;
+        for (uint32_t i = 0u; i < B; ++i) {
+            uint32_t cnt = result.out_counts[i];
+            if (cnt < 1u) cnt = 1u;
+            if (cnt > kd + 1u) cnt = kd + 1u;
+            result.out_counts[i] = cnt;
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                result.out_tokens_stride8[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + k] =
+                    (int32_t)(10u + ((step_idx + i + k) % 200u));
+            }
+            pos_[slot_ids[i]] += cnt;
+            acc_sum += (uint64_t)(cnt - 1u);
+        }
+        result.drafted = (uint64_t)B * kd;
+        result.accepted = acc_sum;
+        result.used_kd = kd;
+        return true;
+    }
+
+    std::vector<uint32_t> kd_history;
+
+private:
+    BackendCapabilities   caps_{};
+    std::vector<uint32_t> pos_;
+    double                base_us_ = 1500.0;
+    EmitFn                emit_fn_;
+};
+
+} /* anonymous namespace */
+
+static void test_sprint19_k1_shared_qsa_verify_and_adaptive_unfreezing() {
+    printf("[Test 28] Sprint 19A K1-Shared QSA Verify (Dense/Boundary/Sparse) & 19B B=18 Warmup + Adaptive-K Unfreezing...\n");
+
+    /* ---- Part A: Sprint 19A K1-Shared QSA Verify Exactness (D=256, H=16, Hkv=2, Hi=4, Di=128, budget=32) ---- */
+    const uint32_t V = 32u;
+    const uint32_t BUDGET = 32u; /* ratio=4 -> k_blocks=8; sparse triggers at (pos + 1) / 4 > 8, i.e. pos >= 35 */
+    SyntheticModel sm;
+    sm.build(V, BUDGET, true /* with_mtp */, 16u /* H */, 2u /* Hkv */, 256u /* D */, 64u /* n_rot */, 128u /* Di */);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+    assert(sm.cfg.head_dim == 256u && sm.cfg.num_attn_heads == 16u && sm.cfg.num_kv_heads == 2u);
+    assert(sm.cfg.indexer_n_heads == 4u && sm.cfg.indexer_head_dim == 128u && sm.cfg.k_blocks() == 8u);
+
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 128u;
+    o_ref.max_batch      = 4u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_nvfp4       = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.gdn_state_bf16 = false;
+    o_ref.paged_kv       = true;
+    o_ref.kv_pool_pages  = 64u;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+
+    Qwen4RuntimeOptions o_mtp_g = o_ref;
+    o_mtp_g.mtp_depth      = 3u;
+    o_mtp_g.mtp_adaptive   = true;
+    o_mtp_g.use_cuda_graph = true;
+
+    Qwen4RuntimeOptions o_mtp_e = o_mtp_g;
+    o_mtp_e.use_cuda_graph = false;
+
+    Qwen4Engine* e_ref   = sm.create_engine(o_ref);
+    Qwen4Engine* e_mtp_g = sm.create_engine(o_mtp_g);
+    Qwen4Engine* e_mtp_e = sm.create_engine(o_mtp_e);
+    assert(e_ref != nullptr && e_mtp_g != nullptr && e_mtp_e != nullptr);
+
+    double wms_a = -1.0;
+    assert(qwen4_engine_warmup_serving_graphs(e_mtp_g, &wms_a));
+    assert(qwen4_engine_lazy_graph_captures(e_mtp_g) == 0ull);
+
+    /* Staggered lengths spanning ALL 3 QSA regimes simultaneously across B=4 slots:
+     *   Slot 0: L = 21 (< 32)  -> pure dense, non-4-aligned partial tail block (21 % 4 == 1)
+     *   Slot 1: L = 34         -> exact dense->sparse transition: d=0 has (34+1)/4=8<=8 (dense),
+     *                             d=1 has (35+1)/4=9>8 (sparse + completes block 8!), d=2..3 sparse
+     *   Slot 2: L = 42 (> 40)  -> sparse, exact 4-aligned block completion at d=1 ((42+1+1)%4==0)
+     *   Slot 3: L = 49 (> 45)  -> sparse, mid-4-tok block (49 % 4 == 1; completes block at d=2) */
+    const uint32_t lens[4] = {21u, 34u, 42u, 49u};
+    const uint32_t slots4[4] = {0u, 1u, 2u, 3u};
+    std::mt19937 rng_a(28019u);
+    std::uniform_int_distribution<int32_t> tdist_a(0, (int32_t)(V - 1u));
+    std::vector<std::vector<int32_t>> prompts4(4);
+    for (int i = 0; i < 4; ++i) {
+        prompts4[i].resize(lens[i]);
+        for (auto& tok : prompts4[i]) tok = tdist_a(rng_a);
+    }
+
+    float max_logit_diff_all = 0.0f;
+    for (uint32_t kd : {1u, 2u, 3u}) {
+        qwen4_engine_reset(e_ref);
+        qwen4_engine_reset(e_mtp_g);
+        qwen4_engine_reset(e_mtp_e);
+
+        int32_t cur_ref[4] = {}, cur_g[4] = {}, cur_e[4] = {};
+        std::vector<std::vector<int32_t>> ref_toks(4), g_toks(4), e_toks(4);
+
+        for (int i = 0; i < 4; ++i) {
+            int32_t pages[8];
+            for (int p = 0; p < 8; ++p) pages[p] = i * 8 + p;
+            assert(qwen4_engine_set_session_pages(e_ref,   slots4[i], pages, 8u));
+            assert(qwen4_engine_set_session_pages(e_mtp_g, slots4[i], pages, 8u));
+            assert(qwen4_engine_set_session_pages(e_mtp_e, slots4[i], pages, 8u));
+            assert(qwen4_engine_prefill_chunk(e_ref,   slots4[i], prompts4[i].data(), lens[i], true, nullptr, &cur_ref[i], false));
+            assert(qwen4_engine_prefill_chunk(e_mtp_g, slots4[i], prompts4[i].data(), lens[i], true, nullptr, &cur_g[i],   true));
+            assert(qwen4_engine_prefill_chunk(e_mtp_e, slots4[i], prompts4[i].data(), lens[i], true, nullptr, &cur_e[i],   true));
+            assert(cur_g[i] == cur_ref[i] && cur_e[i] == cur_ref[i]);
+            ref_toks[i].push_back(cur_ref[i]);
+            g_toks[i].push_back(cur_g[i]);
+            e_toks[i].push_back(cur_e[i]);
+        }
+
+        /* 3 consecutive K1-shared MTP verify steps (step 0 hits the exact staggered boundary lengths) */
+        for (uint32_t step = 0u; step < 3u; ++step) {
+            int32_t  out_g[4 * 8] = {}, out_e[4 * 8] = {};
+            uint32_t cnt_g[4] = {}, cnt_e[4] = {};
+            uint32_t used_g = 0u, used_e = 0u;
+            assert(qwen4_engine_decode_slots_mtp(
+                e_mtp_g, 4u, slots4, cur_g, out_g, cnt_g, nullptr, nullptr, nullptr, kd, &used_g));
+            assert(qwen4_engine_decode_slots_mtp(
+                e_mtp_e, 4u, slots4, cur_e, out_e, cnt_e, nullptr, nullptr, nullptr, kd, &used_e));
+            assert(used_g == kd && used_e == kd);
+            assert(qwen4_engine_lazy_graph_captures(e_mtp_g) == 0ull);
+            for (int i = 0; i < 4; ++i) {
+                assert(cnt_g[i] >= 1u && cnt_g[i] <= kd + 1u);
+                assert(cnt_g[i] == cnt_e[i]);
+                for (uint32_t k = 0u; k < cnt_g[i]; ++k) {
+                    assert(out_g[i * 8 + (int)k] == out_e[i * 8 + (int)k]);
+                    g_toks[i].push_back(out_g[i * 8 + (int)k]);
+                    e_toks[i].push_back(out_e[i * 8 + (int)k]);
+                    cur_g[i] = out_g[i * 8 + (int)k];
+                    cur_e[i] = out_e[i * 8 + (int)k];
+                }
+            }
+        }
+
+        /* Advance plain sequential decode step-by-step to exact same per-slot lengths and verify 100% greedy parity */
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t s = slots4[i];
+            while (ref_toks[i].size() < g_toks[i].size()) {
+                int32_t nt = 0;
+                assert(qwen4_engine_decode_slots(e_ref, 1u, &s, &cur_ref[i], nullptr, &nt));
+                ref_toks[i].push_back(nt);
+                cur_ref[i] = nt;
+            }
+            if (ref_toks[i] != g_toks[i]) {
+                fprintf(stderr, "Test 28A K1-shared QSA mismatch kd=%u slot=%d (L=%u):\n  got:", kd, i, lens[i]);
+                for (int32_t x : g_toks[i]) fprintf(stderr, " %d", x);
+                fprintf(stderr, "\n  ref:");
+                for (int32_t x : ref_toks[i]) fprintf(stderr, " %d", x);
+                fprintf(stderr, "\n");
+                assert(ref_toks[i] == g_toks[i]);
+            }
+        }
+
+        /* Verify post-MTP synchronized FP32 logits across all 4 slots (proves KV/block_key/GDN/PLE exactness) */
+        std::vector<float> logits_ref((size_t)4u * V, 0.0f);
+        std::vector<float> logits_mtp((size_t)4u * V, 0.0f);
+        int32_t next_ref[4] = {}, next_mtp[4] = {};
+        assert(qwen4_engine_decode_batch_step(e_ref,   4u, cur_ref, next_ref, logits_ref.data()));
+        assert(qwen4_engine_decode_batch_step(e_mtp_e, 4u, cur_e,   next_mtp, logits_mtp.data()));
+        for (int i = 0; i < 4; ++i) {
+            assert(next_mtp[i] == next_ref[i]);
+        }
+        float kd_max_diff = 0.0f;
+        for (size_t j = 0; j < logits_ref.size(); ++j) {
+            assert(std::isfinite(logits_ref[j]) && std::isfinite(logits_mtp[j]));
+            const float d = fabsf(logits_ref[j] - logits_mtp[j]);
+            if (d > kd_max_diff) kd_max_diff = d;
+        }
+        assert(kd_max_diff < 5e-3f);
+        if (kd_max_diff > max_logit_diff_all) max_logit_diff_all = kd_max_diff;
+    }
+
+    assert(qwen4_engine_lazy_graph_captures(e_mtp_g) == 0ull);
+    qwen4_engine_free(e_mtp_e);
+    qwen4_engine_free(e_mtp_g);
+    qwen4_engine_free(e_ref);
+
+    /* ---- Part B1: Sprint 19B B=18 Warmup Pre-Capture ((kd+1)*B > pruned_cap=32) ---- */
+    {
+        const uint32_t B18 = 18u; /* (kd+1)*18 = 36, 54, 72 > pruned_cap (32) for ALL kd=1,2,3! */
+        Qwen4RuntimeOptions o18{};
+        o18.max_ctx        = 128u;
+        o18.max_batch      = B18;
+        o18.prefill_chunk  = 256u;
+        o18.kv_nvfp4       = true;
+        o18.indexer_fp8    = true;
+        o18.gdn_state_bf16 = false;
+        o18.paged_kv       = true;
+        o18.kv_pool_pages  = 160u; /* 18 * 8 = 144 pages <= 160 */
+        o18.mtp_depth      = 3u;
+        o18.mtp_adaptive   = true;
+        o18.use_cuda_graph = true;
+
+        Qwen4RuntimeOptions o18_e = o18;
+        o18_e.use_cuda_graph = false;
+
+        Qwen4Engine* e18   = sm.create_engine(o18);
+        Qwen4Engine* e18_e = sm.create_engine(o18_e);
+        assert(e18 != nullptr && e18_e != nullptr);
+
+        double wms18 = -1.0;
+        assert(qwen4_engine_warmup_serving_graphs(e18, &wms18));
+        assert(qwen4_engine_lazy_graph_captures(e18) == 0ull);
+
+        uint32_t slots18[18];
+        int32_t  cur18_g[18] = {}, cur18_e[18] = {};
+        for (uint32_t i = 0u; i < B18; ++i) {
+            slots18[i] = i;
+            int32_t pages[8];
+            for (int p = 0; p < 8; ++p) pages[p] = (int32_t)(i * 8u + (uint32_t)p);
+            assert(qwen4_engine_set_session_pages(e18,   i, pages, 8u));
+            assert(qwen4_engine_set_session_pages(e18_e, i, pages, 8u));
+            const uint32_t plen = 20u + (i % 5u) * 6u; /* spans dense (20,26), boundary (32,38), sparse (44) */
+            std::vector<int32_t> ptoks(plen);
+            for (uint32_t j = 0u; j < plen; ++j) ptoks[j] = (int32_t)((i * 7u + j * 3u + 1u) % V);
+            assert(qwen4_engine_prefill_chunk(e18,   i, ptoks.data(), plen, true, nullptr, &cur18_g[i], true));
+            assert(qwen4_engine_prefill_chunk(e18_e, i, ptoks.data(), plen, true, nullptr, &cur18_e[i], true));
+            assert(cur18_g[i] == cur18_e[i]);
+        }
+
+        /* Greedy B=18 waves across kd=1, 2, 3 -> hits pre-captured serving_batch_mtp_graph[18][kd] with 0 lazy caps */
+        for (uint32_t kd : {1u, 2u, 3u}) {
+            int32_t  out_g[18 * 8] = {}, out_e[18 * 8] = {};
+            uint32_t cnt_g[18] = {}, cnt_e[18] = {};
+            uint32_t ug = 0u, ue = 0u;
+            assert(qwen4_engine_decode_slots_mtp(
+                e18,   B18, slots18, cur18_g, out_g, cnt_g, nullptr, nullptr, nullptr, kd, &ug));
+            assert(qwen4_engine_decode_slots_mtp(
+                e18_e, B18, slots18, cur18_e, out_e, cnt_e, nullptr, nullptr, nullptr, kd, &ue));
+            assert(ug == kd && ue == kd);
+            assert(qwen4_engine_lazy_graph_captures(e18) == 0ull);
+            for (uint32_t i = 0u; i < B18; ++i) {
+                assert(cnt_g[i] >= 1u && cnt_g[i] <= kd + 1u);
+                assert(cnt_g[i] == cnt_e[i]);
+                for (uint32_t k = 0u; k < cnt_g[i]; ++k) {
+                    assert(out_g[i * 8u + k] == out_e[i * 8u + k]);
+                    cur18_g[i] = out_g[i * 8u + k];
+                    cur18_e[i] = out_e[i * 8u + k];
+                }
+            }
+        }
+
+        /* Stochastic + mixed greedy B=18 waves across kd=1, 2, 3 -> hits pre-captured logits graph with 0 lazy caps */
+        Qwen4SamplingParams sp18[18]{};
+        for (uint32_t i = 0u; i < B18; ++i) {
+            if ((i & 1u) != 0u) {
+                sp18[i].temperature = 0.7f;
+                sp18[i].top_p       = 0.95f;
+                sp18[i].seed        = 28100ull + (uint64_t)i;
+                sp18[i].counter     = 1ull;
+            } else {
+                sp18[i].temperature = 0.0f;
+            }
+        }
+        for (uint32_t kd : {1u, 2u, 3u}) {
+            int32_t  out_g[18 * 8] = {}, out_e[18 * 8] = {};
+            uint32_t cnt_g[18] = {}, cnt_e[18] = {};
+            uint32_t ug = 0u, ue = 0u;
+            assert(qwen4_engine_decode_slots_mtp(
+                e18,   B18, slots18, cur18_g, out_g, cnt_g, nullptr, nullptr, sp18, kd, &ug));
+            assert(qwen4_engine_decode_slots_mtp(
+                e18_e, B18, slots18, cur18_e, out_e, cnt_e, nullptr, nullptr, sp18, kd, &ue));
+            assert(ug == kd && ue == kd);
+            assert(qwen4_engine_lazy_graph_captures(e18) == 0ull);
+            for (uint32_t i = 0u; i < B18; ++i) {
+                assert(cnt_g[i] >= 1u && cnt_g[i] <= kd + 1u);
+                assert(cnt_g[i] == cnt_e[i]);
+                for (uint32_t k = 0u; k < cnt_g[i]; ++k) {
+                    assert(out_g[i * 8u + k] == out_e[i * 8u + k]);
+                    cur18_g[i] = out_g[i * 8u + k];
+                    cur18_e[i] = out_e[i * 8u + k];
+                }
+                sp18[i].counter += cnt_g[i];
+            }
+        }
+
+        qwen4_engine_free(e18_e);
+        qwen4_engine_free(e18);
+    }
+
+    /* ---- Part B2: BatchMtpAdaptiveState Unfreezing & Steady-Prose Stability (via real SparklesScheduler) ---- */
+    int escape_cycles = -1;
+    int reach_k3_cycles = -1;
+    uint32_t prose_k2_probes = 0u;
+    {
+        const uint32_t BM = 12u;
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 4096u;
+        scfg.mixed_prefill_quantum  = 4096u;
+        scfg.max_prefix_checkpoints = 0u;
+        scfg.pin_pcores             = false;
+
+        /* 2a. Dip to k=1 (>=3 cycles of a=1) followed by a=3 bursts -> must escape k=1 in <=16 cycles! */
+        int first_k1_step = -1;
+        AdaptiveMtpMockBackend mock_dip(BM, 1500.0, [&](uint32_t step_idx, uint32_t B, uint32_t kd, uint32_t* out_counts) {
+            if (kd == 1u && first_k1_step < 0) {
+                first_k1_step = (int)step_idx;
+            }
+            const bool in_dip = (step_idx < 3u) || (first_k1_step < 0);
+            for (uint32_t i = 0u; i < B; ++i) {
+                /* In dip: a=1 (out_cnt=2). In burst: a=3 (capped by offered kd -> out_cnt=kd+1). */
+                out_counts[i] = in_dip ? 2u : (kd + 1u);
+            }
+        });
+        SparklesScheduler sched_dip(&mock_dip, scfg);
+        std::vector<std::shared_ptr<RequestHandle>> hs_dip;
+        for (uint32_t i = 0u; i < BM; ++i) {
+            RequestSpec sp{};
+            sp.prompt_tokens = {1, 2, 3, 4};
+            sp.max_tokens    = 1000u;
+            sp.ignore_eos    = true;
+            hs_dip.push_back(sched_dip.submit(std::move(sp)));
+        }
+        while (mock_dip.kd_history.size() < 40u && sched_dip.has_pending_work()) {
+            assert(sched_dip.step_once());
+        }
+        for (auto& h : hs_dip) h->cancel();
+        while (sched_dip.has_pending_work()) sched_dip.step_once();
+
+        assert(first_k1_step >= 3 && first_k1_step <= 8);
+        int escape_step = -1;
+        int k3_step     = -1;
+        for (size_t t = (size_t)first_k1_step + 1u; t < mock_dip.kd_history.size(); ++t) {
+            if (escape_step < 0 && mock_dip.kd_history[t] >= 2u) escape_step = (int)t;
+            if (k3_step < 0 && mock_dip.kd_history[t] == 3u)     k3_step     = (int)t;
+        }
+        assert(escape_step > first_k1_step);
+        assert(k3_step >= escape_step);
+        escape_cycles   = escape_step - first_k1_step;
+        reach_k3_cycles = k3_step - first_k1_step;
+        assert(escape_cycles <= 16);
+        assert(reach_k3_cycles <= 16);
+        for (size_t t = mock_dip.kd_history.size() - 10u; t < mock_dip.kd_history.size(); ++t) {
+            assert(mock_dip.kd_history[t] == 3u);
+        }
+
+        /* 2b. Steady prose (s1 ~ 0.54, c2 ~ 0.43) -> stays at k=1 without upward drift! */
+        AdaptiveMtpMockBackend mock_prose(BM, 1500.0, [&](uint32_t step_idx, uint32_t B, uint32_t kd, uint32_t* out_counts) {
+            /* 4-cycle pattern on B=12: hits1={7,6,7,6} (s1=0.5417), hits2={3,3,3,2} (c2~0.423), hits3={1,1,1,0} */
+            const uint32_t ph    = step_idx & 3u;
+            const uint32_t hits1 = ((ph & 1u) == 0u) ? 7u : 6u;
+            const uint32_t hits2 = (ph == 3u) ? 2u : 3u;
+            const uint32_t hits3 = (ph == 3u) ? 0u : 1u;
+            for (uint32_t i = 0u; i < B; ++i) {
+                const uint32_t target_a = (i < hits3) ? 3u : ((i < hits2) ? 2u : ((i < hits1) ? 1u : 0u));
+                out_counts[i] = 1u + std::min<uint32_t>(kd, target_a);
+            }
+        });
+        SparklesScheduler sched_prose(&mock_prose, scfg);
+        std::vector<std::shared_ptr<RequestHandle>> hs_prose;
+        for (uint32_t i = 0u; i < BM; ++i) {
+            RequestSpec sp{};
+            sp.prompt_tokens = {1, 2, 3, 4};
+            sp.max_tokens    = 1000u;
+            sp.ignore_eos    = true;
+            hs_prose.push_back(sched_prose.submit(std::move(sp)));
+        }
+        while (mock_prose.kd_history.size() < 90u && sched_prose.has_pending_work()) {
+            assert(sched_prose.step_once());
+        }
+        for (auto& h : hs_prose) h->cancel();
+        while (sched_prose.has_pending_work()) sched_prose.step_once();
+
+        int settled_k1 = -1;
+        for (size_t t = 0u; t < mock_prose.kd_history.size(); ++t) {
+            if (mock_prose.kd_history[t] == 1u) {
+                settled_k1 = (int)t;
+                break;
+            }
+        }
+        assert(settled_k1 >= 0 && settled_k1 <= 24);
+        uint32_t consec_ge2 = 0u, max_consec_ge2 = 0u, k3_after = 0u;
+        for (size_t t = (size_t)settled_k1; t < mock_prose.kd_history.size(); ++t) {
+            const uint32_t k = mock_prose.kd_history[t];
+            if (k == 3u) ++k3_after;
+            if (k >= 2u) {
+                ++prose_k2_probes;
+                ++consec_ge2;
+                if (consec_ge2 > max_consec_ge2) max_consec_ge2 = consec_ge2;
+            } else {
+                consec_ge2 = 0u;
+            }
+        }
+        assert(k3_after == 0u);
+        assert(max_consec_ge2 <= 1u); /* Only isolated 1-cycle probes; zero upward drift from k=1 */
+        assert(prose_k2_probes <= 5u);
+    }
+
+    printf("  PASS (19A K1-shared QSA dense/boundary/sparse exact greedy+logits max_diff=%.2e & 0 lazy caps; "
+           "19B B=18 warmup greedy+stoch 0 lazy caps; Adaptive-K dip->burst escape=%d/k3=%d cycles <=16, "
+           "prose k=1 stable with %u isolated probes!)\n",
+           max_logit_diff_all, escape_cycles, reach_k3_cycles, prose_k2_probes);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -5734,6 +6219,7 @@ int main(int argc, char** argv) {
     test_disk_persisted_prefix_kv_cache();
     test_batch32_mtp23_coverage_and_parity();
     test_adaptive_batch_mtp_and_dynamic_draft_vocab();
+    test_sprint19_k1_shared_qsa_verify_and_adaptive_unfreezing();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

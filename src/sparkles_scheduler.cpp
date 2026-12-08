@@ -577,23 +577,32 @@ struct Slot {
  * prior ratios, choosing argmax_k (E[tok(k)] / L_hat[bucket][k]) with 2% hysteresis and
  * periodic / domain-shift upward exploration probes. */
 struct BatchMtpAdaptiveState {
-    static constexpr uint32_t MAX_KD           = 3u;
-    static constexpr uint32_t NUM_BUCKETS      = 2u;
-    static constexpr float    BETA             = 0.20f;
-    static constexpr float    BETA_BASE        = 0.0625f; /* ~16-cycle baseline EMA for s1 shift detection */
-    static constexpr float    GAMMA            = 0.25f;
-    static constexpr float    HYSTERESIS       = 1.02f;
-    static constexpr float    S1_JUMP_THRESH   = 0.12f;
-    static constexpr uint32_t PROBE_PERIOD     = 32u;
-    static constexpr uint32_t STALE_C2_CYCLES  = 64u;
-    static constexpr uint32_t MAX_TRACKED_REQS = 64u;
+    static constexpr uint32_t MAX_KD            = 3u;
+    static constexpr uint32_t NUM_BUCKETS       = 2u;
+    static constexpr float    BETA              = 0.20f;
+    static constexpr float    BETA_PROBE        = 0.35f;
+    static constexpr float    BETA_CENSOR       = 0.12f;
+    static constexpr float    BETA_BASE         = 0.0625f; /* ~16-cycle baseline EMA for s1 shift detection */
+    static constexpr float    GAMMA             = 0.25f;
+    static constexpr float    HYSTERESIS        = 1.02f;
+    static constexpr float    S1_JUMP_THRESH    = 0.08f;
+    static constexpr uint32_t PROBE_PERIOD_MIN  = 16u;
+    static constexpr uint32_t PROBE_PERIOD_MAX  = 32u;
+    static constexpr uint32_t PROBE_PERIOD_STEP = 8u;
+    static constexpr uint32_t STALE_C2_CYCLES   = 4u;
+    static constexpr uint32_t STALE_C3_CYCLES   = 4u;
+    static constexpr float    C2_FLOOR_K        = 0.75f;
+    static constexpr float    C3_FLOOR_K        = 0.78f;
+    static constexpr float    PROBE_JUMP3_S1    = 0.75f;
+    static constexpr uint32_t MAX_TRACKED_REQS  = 64u;
 
-    /* Track 16B calibrated GB10 prior latency ratios L(B, k) / L(B, 1):
-     *   bucket 0 (B <= 12): {1.00, 1.00, 1.21, 1.43}
-     *   bucket 1 (B >  12): {1.00, 1.00, 1.20, 1.37} */
+    /* Calibrated v1.7.0 GB10 prior latency ratios L(B, k) / L(B, 1)
+     * (maintaining R[3]/R[2] < 1.155 so Cycle 0 probes k=3):
+     *   bucket 0 (B <= 12): {1.00, 1.00, 1.19, 1.37}
+     *   bucket 1 (B >  12): {1.00, 1.00, 1.18, 1.36} */
     static constexpr float R_PRIOR[NUM_BUCKETS][MAX_KD + 1u] = {
-        {1.0f, 1.00f, 1.21f, 1.43f},
-        {1.0f, 1.00f, 1.20f, 1.37f}
+        {1.0f, 1.00f, 1.19f, 1.37f},
+        {1.0f, 1.00f, 1.18f, 1.36f}
     };
 
     struct WaveInfo {
@@ -617,8 +626,8 @@ struct BatchMtpAdaptiveState {
 
     /* Online per-(bucket, k) wall-clock cycle latency EMAs (seconds once visited; prior ratios before) */
     float    L_hat[NUM_BUCKETS][MAX_KD + 1u] = {
-        {1.0f, 1.00f, 1.21f, 1.43f},
-        {1.0f, 1.00f, 1.20f, 1.37f}
+        {1.0f, 1.00f, 1.19f, 1.37f},
+        {1.0f, 1.00f, 1.18f, 1.36f}
     };
     bool     L_visited[NUM_BUCKETS][MAX_KD + 1u] = {
         {false, false, false, false},
@@ -629,7 +638,9 @@ struct BatchMtpAdaptiveState {
     /* Steady-state depth & exploration probe counters */
     uint32_t cur_k              = 0u; /* 0 = uninitialized */
     uint32_t cycles_since_probe = 0u;
+    uint32_t probe_period       = PROBE_PERIOD_MIN;
     uint32_t cycles_since_c2    = 0u;
+    uint32_t cycles_since_c3    = 0u;
     uint32_t warmup_cycles_left = 0u;
 
     /* Previous wave membership for B-change / >50% request-turnover detection */
@@ -660,7 +671,9 @@ struct BatchMtpAdaptiveState {
         }
         cur_k              = 0u;
         cycles_since_probe = 0u;
+        probe_period       = PROBE_PERIOD_MIN;
         cycles_since_c2    = 0u;
+        cycles_since_c3    = 0u;
         warmup_cycles_left = 0u;
         prev_B             = 0u;
         prev_tracked_n     = 0u;
@@ -749,10 +762,12 @@ struct BatchMtpAdaptiveState {
         d.eff_kd     = chosen_k;
 
         if (chosen_k < lim) {
-            const bool periodic_probe = (cycles_since_probe >= PROBE_PERIOD);
+            const bool periodic_probe = (cycles_since_probe >= probe_period);
             const bool jump_probe     = (s1 >= s1_base + S1_JUMP_THRESH);
             if (periodic_probe || jump_probe) {
-                d.eff_kd   = std::min<uint32_t>(lim, chosen_k + 1u);
+                d.eff_kd = (chosen_k == 1u && lim >= 3u && s1 >= PROBE_JUMP3_S1)
+                    ? 3u
+                    : std::min<uint32_t>(lim, chosen_k + 1u);
                 d.is_probe = true;
             }
         }
@@ -784,6 +799,7 @@ struct BatchMtpAdaptiveState {
         if (wi.big_b_jump || wi.high_turnover) {
             warmup_cycles_left = 2u;
             cycles_since_probe = 0u;
+            probe_period       = PROBE_PERIOD_MIN;
         }
 
         bucket_last_B[bucket] = B;
@@ -793,7 +809,13 @@ struct BatchMtpAdaptiveState {
             prev_req_ids[i] = req_ids[i];
         }
 
+        const uint32_t prev_cur_k = cur_k;
         cur_k = dec.next_cur_k;
+        if (prev_cur_k > 0u && cur_k > prev_cur_k) {
+            probe_period = PROBE_PERIOD_MIN;
+        } else if (dec.is_probe && !wi.big_b_jump && !wi.high_turnover) {
+            probe_period = std::min<uint32_t>(PROBE_PERIOD_MAX, probe_period + PROBE_PERIOD_STEP);
+        }
         if (dec.used_warmup) {
             if (warmup_cycles_left > 0u) --warmup_cycles_left;
             cycles_since_probe = 0u;
@@ -818,23 +840,36 @@ struct BatchMtpAdaptiveState {
         s1      = (1.0f - BETA) * s1 + BETA * p1_obs;
         s1_base = (1.0f - BETA_BASE) * s1_base + BETA_BASE * p1_obs;
 
+        const float b_c = dec.is_probe ? BETA_PROBE : BETA;
+
         if (k_obs >= 2u) {
             if (hits1 > 0u) {
                 const float p2_obs = (float)hits2 / (float)hits1;
-                c2 = (1.0f - BETA) * c2 + BETA * p2_obs;
+                c2 = (1.0f - b_c) * c2 + b_c * p2_obs;
                 cycles_since_c2 = 0u;
             }
         } else {
-            ++cycles_since_c2;
-            if (cycles_since_c2 > STALE_C2_CYCLES) {
-                const float c2_prior = std::min(0.95f, 0.85f * s1);
-                c2 = (1.0f - BETA) * c2 + BETA * c2_prior;
+            if (++cycles_since_c2 >= STALE_C2_CYCLES) {
+                const float c2_floor = std::min(0.95f, C2_FLOOR_K * s1);
+                if (c2 < c2_floor) {
+                    c2 += BETA_CENSOR * (c2_floor - c2);
+                }
             }
         }
 
-        if (k_obs >= 3u && hits2 > 0u) {
-            const float p3_obs = (float)hits3 / (float)hits2;
-            c3 = (1.0f - BETA) * c3 + BETA * p3_obs;
+        if (k_obs >= 3u) {
+            if (hits2 > 0u) {
+                const float p3_obs = (float)hits3 / (float)hits2;
+                c3 = (1.0f - b_c) * c3 + b_c * p3_obs;
+                cycles_since_c3 = 0u;
+            }
+        } else {
+            if (++cycles_since_c3 >= STALE_C3_CYCLES) {
+                const float c3_floor = std::min(0.95f, C3_FLOOR_K * c2);
+                if (c3 < c3_floor) {
+                    c3 += BETA_CENSOR * (c3_floor - c3);
+                }
+            }
         }
 
         const float dt_f = (dt_sec > 1e-6) ? (float)dt_sec : 1e-6f;

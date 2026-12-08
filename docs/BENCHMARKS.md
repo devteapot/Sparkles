@@ -1,17 +1,98 @@
-# Sparkles v1.7.0 benchmarks on NVIDIA DGX Spark (GB10)
+# Sparkles v1.8.0 benchmarks on NVIDIA DGX Spark (GB10)
 
-All measurements below ran uncontested under `/tmp/qwen4_gpu.lock` on `spark-2b4e` (NVIDIA DGX Spark GB10, `sm_121a`, 48 SMs, 24 MiB L2, 119.6 GiB unified LPDDR5X, ~255 to 259 GB/s `cudaMalloc` bandwidth, CUDA 13.5, cuBLASLt 13.10) with the canonical checkpoint `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). The complete historical ledger across Sprints 1 through 18 is in [`docs/results_full.tsv`](results_full.tsv).
+All measurements below ran uncontested under `/tmp/qwen4_gpu.lock` on `spark-2b4e` (NVIDIA DGX Spark GB10, `sm_121a`, 48 SMs, 24 MiB L2, 119.6 GiB unified LPDDR5X, ~255 to 259 GB/s `cudaMalloc` bandwidth, CUDA 13.5, cuBLASLt 13.10) with the canonical checkpoint `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). The complete historical ledger across Sprints 1 through 20 is in [`docs/results_full.tsv`](results_full.tsv).
 
 ## Cross-engine comparison on DGX Spark GB10
 
 | Engine and recipe | Quantization and state | Speculation | `c1` decode (tok/s) | Prefill (tok/s) | Concurrency | Peak RAM | Startup |
 |---|---|---|---:|---:|---:|---:|---:|
-| Sparkles `v1.7.0` H2 (plain) | Block-16 GPTQ NVFP4 + FP8 PLE/Idx + NVFP4 KV + BF16 GDN | off | `81.61` (`81.3%` DRAM) | `7,551.9` (4K) / `7,696.9` (8K) / `7,313.3` (32K) / `7,189.7` (128K) mode 1 | `c1..c32` | `47.2 GB` (`54.6 GB` 1M) | `~2.8 s` warm |
-| Sparkles `v1.7.0` H2 (zero-flag server) | Same canonical H2 stack (`89,600` NVFP4 pages) + P-core pinning | Chained DFlash2 (`kd=10..14`) + 37-node tree + Suffix + adaptive `B=32` `MTP-1..3` | `98.0` prose / `175.4` code / `182.6` math / `261.9` JSON | `7,551.9` (4K) / `7,696.9` (8K) / `7,313.3` (32K) / `7,189.7` (128K) mode 1 | `c4` `461` code, `776` JSON; `128K` `c8` `352.6`; `c32` `910.78` avg / `927.48` peak `code_json` (`1,018.64` chat) / `729.72` avg (`733.05` peak) `mixed6` (`--mtp 3 --mtp-adaptive`) | `60.75 GB` (`52.88 GB` at `--max-ctx 32768`) | `~3.5 s` warm (`18.3 s` cold) |
-| Sparkles `v1.7.0` H2 (`--ple-disk`) | Same canonical H2 stack + demand-paged disk FP8 PLE | Same tiered DFlash2 + Suffix + adaptive `B=32` `MTP-1..3` | `170.7` code (`-2.6%`, `0.000e+00` logit diff) | `8,382` warm / `8,302` cold (8K) | `c1..c32` (`B=4` `161.4` agg) | `40.28 GB` (`1M`, `c32`, `-20.47 GB`) | `9.02 s` cold (`2.03x`) |
+| Sparkles `v1.8.0` H2 (plain) | Block-16 GPTQ NVFP4 + FP8 PLE/Idx + NVFP4 KV + BF16 GDN | off | `81.61` (`81.3%` DRAM) | `7,534.6` (4K) / `7,665.1` (8K) / `7,226.9` (32K) / `7,115.1` (128K) mode 1 (`7,955.4` / `8,333.0` opt-in `w4a8`) | `c1..c32` | `47.2 GB` (`54.6 GB` 1M) | `~2.8 s` warm |
+| Sparkles `v1.8.0` H2 (zero-flag server) | Same canonical H2 stack (`89,600` NVFP4 pages) + P-core pinning | Chained DFlash2 (`kd=10..14`) + 37-node tree + Suffix + adaptive `B=32` `MTP-1..3` + `K1`-shared QSA verify | `155.74` 6-domain mean (`99.64` prose / `130.33` code / `183.07` math / `127.23` multilingual / `268.92` JSON / `125.22` chat) | `7,534.6` (4K) / `7,665.1` (8K) / `7,226.9` (32K) / `7,115.1` (128K) mode 1 | `B=4` `337.70` code / `698.84` JSON (`400t` `461` / `776`); `B=32` `4K`/`8K` `1,809.40` / `1,703.48`; `c32` `949.28` avg / `982.17` peak `code_json` (`T=0.0`), `739.28` avg / `743.39` peak `mixed6` (`T=0.0`), `835.02` `code_json` (`T=0.7`) | `60.75 GB` (`58.76 GB` `c32`, `52.88 GB` at `--max-ctx 32768`) | `~3.5 s` warm (`18.3 s` cold; `1,919.7 ms` graph warmup) |
+| Sparkles `v1.8.0` H2 (`--ple-disk`) | Same canonical H2 stack + demand-paged disk FP8 PLE | Same tiered DFlash2 + Suffix + adaptive `B=32` `MTP-1..3` | `170.7` code (`-2.6%`, `0.000e+00` logit diff) | `8,382` warm / `8,302` cold (8K) | `c1..c32` (`B=4` `161.4` agg) | `40.28 GB` (`1M`, `c32`, `-20.47 GB`) | `9.02 s` cold (`2.03x`) |
 | `vLLM` NVFP4 (`sojufx`) | RadixArk NVFP4 experts, BF16 dense, FP8 PLE/KV | MTP=1 | `52.9` prose / `56.9` code | `~6,110` (8K) / `~6,387` (32K) | continuous | `util=0.68` | `~110 s` |
 | `SGLang` + DFlash2 (`sojufx`) | RadixArk NVFP4 experts, BF16 dense/KV, FP8 PLE | DFlash2 (block 8) | `80.8` prose / `178.7` code (400t) | `~1,900` (8K) / `~4,300` (32K) | continuous | `~90 GiB` | `~525 s` |
 | `antirez/ds4` (`83356ca`) | `Q4_K` routed experts, BF16 dense/shared/LM-head, FP16 KV, disk PLE | MTP-1 (65K draft) | `33.9..36.7` plain / `44.6..66.2` MTP | `1,758` (8K) / `1,752` (16K) | single-session CUDA | `22.7 GiB` + disk PLE | `<2 s` |
+
+## Sprint 19 and Sprint 20 (`v1.8.0`) `K1`-shared QSA verify, adaptive-`k` unfreezing, 1-pass `N_TILE=16` MoE, and Track 16E pilot
+
+Sprint 19 and Sprint 20 (`v1.8.0`) cut long-context batched MTP QSA launches by `3.4x`, unfreeze adaptive-`k` depth selection, pre-capture live greedy tiled FP8 `lm_head` graphs, eliminate `cnt in [9..16]` MoE weight double-sweeps on DFlash2 verify, tune prefill memory traffic, and record the empirical Track 16E 3,000-rollout DFlash2 pilot result.
+
+### Sprint 19A multi-step `K1`-shared QSA verify (`kernels_qsa.cu`, `qwen4_kernels.h`, `qwen4_engine.cu`)
+
+Multi-step `K1`-shared QSA verify replaces `6 * K1 = 24` QSA kernel launches per layer with `7` launches per layer (`qsa_attn_prep_batch_verify_k1`, `qsa_idx_score_batch_verify_k1`, `qsa_idx_select_blocks_batch_verify_1024`, `qsa_union_blocks_batch_verify`, and `qsa_attention_gqa8_d256_batch_verify_k1`). The path streams `block_key` once from DRAM and streams the exact union-bitmask NVFP4/FP8/FP16 KV cache once across all `K1 in {2, 3, 4}` verify steps with `0` extra GPU allocations (`REG:64`, `2` CTAs/SM at `K1=4`, `STACK:0 LOCAL:0`).
+
+#### Long-context batched MTP-3 (`1207` pack, `--draft-vocab 65536`, `64t` decode)
+
+| Batch and context | Aggregate (`tok/s`) | Per-user (`tok/s`) | Mean accepted (`avg_acc`) | Peak VRAM |
+|---|---:|---:|---:|---:|
+| `B=16 @ 4K` | `1,242.55` | `77.66` | `3.432` | `57.38 GB` |
+| `B=16 @ 8K` | `1,370.79` | `85.67` | `3.611` | `57.83 GB` |
+| `B=32 @ 4K` | `1,809.40` | `56.54` | `3.373` | `61.67 GB` |
+| `B=32 @ 8K` | `1,703.48` | `53.23` | `3.290` | `62.57 GB` |
+
+### Sprint 19B adaptive-`k` unfreezing and live server greedy tiled FP8 `lm_head` pre-capture (`sparkles_scheduler.cpp`, `qwen4_engine.cu`)
+
+Sprint 19B resolves the 32-cycle `k=1` lock-in inside `BatchMtpAdaptiveState` with upward-only censored-survival floors (`STALE_C2/C3_CYCLES=4`, `BETA_CENSOR=0.12`), reachable `S1_JUMP_THRESH=0.08`, adaptive probe backoff (`16` to `32`, `BETA_PROBE=0.35`, direct `k=3` probe at `s1 >= 0.75`), and `v1.7.0` calibrated `R_PRIOR`. Warmup also pre-captures `serving_batch_mtp_graph[b][kd]` whenever `(kd + 1) * b > pruned_cap` (`+0.19 s` warmup, total `1,919.7 ms`, `lazy_graph_captures = 0`) so live `sparkles_server` `temperature=0` waves automatically run L2-hot tiled FP8 `lm_head` online argmax without `254 MB` FP32 `d_logits` R/W.
+
+#### Standalone `B=32 --mtp 3 --mtp-adaptive` (`128t`, `1207` pack)
+
+| Domain | `v1.8.0` agg (`tok/s`) | `v1.8.0` per-user (`tok/s`) | Delta vs reference | Notes |
+|---|---:|---:|---:|---|
+| `prose` | `750.65` | `23.46` | `+9.1%` vs `v1.6.0` (`688.3`) | Unfrozen adaptive depth |
+| `code_cuda` | `1,450.06` | `45.31` | `+17.3%` vs `v1.7.0` (`1,236.7`) | `k1/k2/k3 = 0/11/35` |
+| `math_reasoning` | `1,035.98` | `32.37` | `+2.7%` vs `v1.6.0` (`1,008.7`) | Lossless |
+| `tool_json` | `1,996.23` | `62.38` | `+14.2%` vs `v1.6.0` (`1,748.6`) | Lossless |
+| `multilingual` | `1,070.07` | `33.44` | `+7.6%` vs `v1.6.0` (`994.6`) | `95.0%` auto-escalated |
+
+#### Live `build/sparkles_server` HTTP `c32` (`256` tok/req = `8,192` tok/wave, `cached=0`, `lazy_graph_captures=0`, warmup `1,919.7 ms`, `58.76 GB`)
+
+| Workload and sampling | `v1.8.0` avg (`tok/s`) | `v1.8.0` peak (`tok/s`) | Peak per-user (`tok/s`) | Delta vs `v1.6.0` |
+|---|---:|---:|---:|---|
+| `code_json` (`T=0.0`, apples-to-apples templates) | `949.28` | `982.17` | `30.69` | `+11.9%` to `+14.0%` vs `861.8` to `877.4` |
+| `mixed6` (`T=0.0`, apples-to-apples templates) | `739.28` | `743.39` | `23.23` | `+6.9%` to `+8.1%` vs `688.0` |
+| `code_json` (`T=0.7` stochastic) | `835.02` | - | `26.09` | `lazy_graph_captures = 0` |
+
+### Sprint 20 1-pass `N_TILE=16, K_TILE=256` batched MoE, coarsened `gdn_conv_silu_prep`, and L1-cached `inj_w`
+
+Sprint 20 updates `kernels_moe.cu`, `kernels_gdn_ple.cu`, and `kernels_prefill_hc.cu`:
+
+- **1-pass `N_TILE=16, K_TILE=256` batched MoE (`kernels_moe.cu`).** Eliminates `cnt in [9..16]` weight double-sweeps on `T=5..16` DFlash2 verify, gates `ld_evict_first` on the final pass (`tb + 16 >= cnt`), and upgrades `gate_up` to `K_TILE=256` (`256-bit` loads, `REG:120/116`, `17.9 KiB` SMEM, `4` CTAs/SM, `STACK:0 LOCAL:0`).
+- **Prefill and memory-system tuning (`kernels_gdn_ple.cu`, `kernels_prefill_hc.cu`, `kernels_moe.cu`).** Coarsens `gdn_conv_silu_prep` to `Block=128` and `64` tok/CTA with `__ldg` (keeping `dev_silu` after catching a `ptxas 13.5` `fast_silu_f32` register-ceiling codegen issue) and switches `inj_w` loads to L1-cached `__ldg` `uint4`. Mode-1 prefill keeps exact `v1.6.0` quality (`qsa_boundary_2500` KL `0.040584`, `100.00%` Top-1, `0/16` conf_dis; Redis C `0.77545` `-0.32%` at `c1024` and `0.78354` `+0.49%` at `c2048`).
+
+#### 6-domain `c1` and batched `B=4` DFlash2 (`1207` pack, `--dflash2-nvfp4 --dflash2-adaptive`)
+
+| Workload | `v1.8.0` (`tok/s`) | Per-user (`tok/s`) | Delta vs prior 1-pass baseline |
+|---|---:|---:|---|
+| `c1` `prose` | `99.64` | `99.64` | Included in 6-domain mean |
+| `c1` `code_cuda` | `130.33` | `130.33` | Included in 6-domain mean |
+| `c1` `math_reasoning` | `183.07` | `183.07` | `+5.3%` |
+| `c1` `multilingual` | `127.23` | `127.23` | `+9.7%` |
+| `c1` `tool_json` | `268.92` | `268.92` | `+8.4%` |
+| `c1` `multiturn_chat` | `125.22` | `125.22` | `+26.5%` |
+| **`c1` 6-domain mean** | **`155.74`** | **`155.74`** | **`+7.5%` (`144.92` to `155.74`)** |
+| `B=4` `code_cuda` | `337.70` | `84.43` | 1-pass `N_TILE=16` batched MoE |
+| `B=4` `tool_json` | `698.84` | `174.71` | 1-pass `N_TILE=16` batched MoE |
+
+#### Sprint 20 (`v1.8.0`) mode-1 and opt-in `w4a8` prefill throughput
+
+| Context | Mode 1 cold / warm (`tok/s`) | Opt-in `SPARKLES_PREFILL_MOE=w4a8` (`tok/s`) | Quality check |
+|---|---:|---:|---|
+| `4K` | `7,534.6` (`7,583.3` warm) | `7,955.4` | Exact `v1.6.0` mode-1 quality |
+| `8K` | `7,665.1` (`7,698.0` warm) | `8,333.0` | Exact `v1.6.0` mode-1 quality |
+| `32K` | `7,226.9` | - | Exact `v1.6.0` mode-1 quality |
+| `128K` | `7,115.1` | - | Redis C `0.77545` (`c1024`) / `0.78354` (`c2048`), `qsa_boundary_2500` KL `0.040584` (`100.00%` Top-1, `0/16` conf_dis) |
+
+### Track 16E 3,000-rollout balanced DFlash2 pilot (empirical result)
+
+The end-to-end local GB10 on-policy distillation pipeline ran in `~54 min`: `3,000` balanced 60/40 rollouts (`1.46M` tokens), `27.88 GiB` post-`attn_hc` `.taps` captured at `3,484 tok/s`, and a `600`-step 5-layer fine-tune in `11m03s` (`val_loss` `3.5425` to `3.2367`, `val AL` `3.8258` to `3.8473`, `0 / 721` greedy token diffs on fixed verify width).
+
+| Evaluation split | Stock `RadixArk/Dflash2` | Track 16E 3k pilot | Delta | Disposition |
+|---|---:|---:|---:|---|
+| 6-domain standard adaptive bench | `146.52 tok/s` | `153.45 tok/s` | `+4.73%` (`tool_json` `276.95` `+11.2%`, `multiturn_chat` `+11.1%`) | In-domain gain |
+| 6 fresh OOD held-out prompts | baseline | regressed | `-3.75%` | OOD regression |
+| Combined 12-prompt mean | baseline | `+0.11%` net | `+0.11%` | **Keep Stock `RadixArk/Dflash2` as default** |
+
+Stock `RadixArk/Dflash2` remains the default drafter. Scaling to 15k to 30k diverse prompts with KL anchoring is left for a future track.
 
 ## Sprint 18 (`v1.7.0`) batched MTP trunk fusion, lazy GDN commit, and INT8-TC pruned `lm_head`
 
