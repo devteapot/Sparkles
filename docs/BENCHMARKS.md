@@ -1,19 +1,40 @@
-# Sparkles v1.5.0 benchmarks on NVIDIA DGX Spark (GB10)
+# Sparkles v1.6.0 benchmarks on NVIDIA DGX Spark (GB10)
 
-All measurements below ran uncontested under `/tmp/qwen4_gpu.lock` on `spark-2b4e` (NVIDIA DGX Spark GB10, `sm_121a`, 48 SMs, 24 MiB L2, 119.6 GiB unified LPDDR5X, ~255 to 259 GB/s `cudaMalloc` bandwidth, CUDA 13.5, cuBLASLt 13.10) with the canonical checkpoint `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). The complete historical ledger across Sprints 1 through 16E is in [`docs/results_full.tsv`](results_full.tsv).
+All measurements below ran uncontested under `/tmp/qwen4_gpu.lock` on `spark-2b4e` (NVIDIA DGX Spark GB10, `sm_121a`, 48 SMs, 24 MiB L2, 119.6 GiB unified LPDDR5X, ~255 to 259 GB/s `cudaMalloc` bandwidth, CUDA 13.5, cuBLASLt 13.10) with the canonical checkpoint `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). The complete historical ledger across Sprints 1 through 16 is in [`docs/results_full.tsv`](results_full.tsv).
 
 ## Cross-engine comparison on DGX Spark GB10
 
 | Engine and recipe | Quantization and state | Speculation | `c1` decode (tok/s) | Prefill (tok/s) | Concurrency | Peak RAM | Startup |
 |---|---|---|---:|---:|---:|---:|---:|
-| Sparkles `v1.5.0` H2 (plain) | Block-16 GPTQ NVFP4 + FP8 PLE/Idx + NVFP4 KV + BF16 GDN | off | `81.33` (`81.1%` DRAM) | `7,090` (4K) / `6,954` (8K) / `5,815` (128K) mode 1; `7,751` / `7,538` / `6,258` `w4a8` | `c1..c32` | `47.2 GB` (`54.6 GB` 1M) | `~2.8 s` warm |
-| Sparkles `v1.5.0` H2 (zero-flag server) | Same canonical H2 stack (`89,600` NVFP4 pages) | Chained DFlash2 (`kd=10..14`) + 37-node tree + Suffix + `B=32` `MTP-1..3` | `98.0` prose / `175.4` code / `182.6` math / `261.9` JSON | `7,090` (4K) / `6,954` (8K) / `5,815` (128K) mode 1 (`104.4 ms` `256t` TTFT) | `c4` `461` code, `776` JSON; `128K` `c8` `352.6`; `c32` `701.0` mixed6 / `703.5` code_json (`1207` `MTP-2`) | `60.75 GB` (`52.88 GB` at `--max-ctx 32768`) | `~3.5 s` warm (`18.3 s` cold) |
-| Sparkles `v1.5.0` H2 (`--ple-disk`) | Same canonical H2 stack + demand-paged disk FP8 PLE | Same tiered DFlash2 + Suffix + `B=32` `MTP-1..3` | `170.7` code (`-2.6%`, `0.000e+00` logit diff) | `8,382` warm / `8,302` cold (8K) | `c1..c32` (`B=4` `161.4` agg) | `40.28 GB` (`1M`, `c32`, `-20.47 GB`) | `9.02 s` cold (`2.03x`) |
+| Sparkles `v1.6.0` H2 (plain) | Block-16 GPTQ NVFP4 + FP8 PLE/Idx + NVFP4 KV + BF16 GDN | off | `81.38` (`81.1%` DRAM) | `7,551.9` (4K) / `7,696.9` (8K) / `7,313.3` (32K) / `7,189.7` (128K) mode 1 | `c1..c32` | `47.2 GB` (`54.6 GB` 1M) | `~2.8 s` warm |
+| Sparkles `v1.6.0` H2 (zero-flag server) | Same canonical H2 stack (`89,600` NVFP4 pages) + P-core pinning | Chained DFlash2 (`kd=10..14`) + 37-node tree + Suffix + adaptive `B=32` `MTP-1..3` | `98.0` prose / `175.4` code / `182.6` math / `261.9` JSON | `7,551.9` (4K) / `7,696.9` (8K) / `7,313.3` (32K) / `7,189.7` (128K) mode 1 | `c4` `461` code, `776` JSON; `128K` `c8` `352.6`; `c32` `861.8 to 877.4` `code_json` / `688.0` `mixed6` (`--mtp 3 --mtp-adaptive`) | `60.75 GB` (`52.88 GB` at `--max-ctx 32768`) | `~3.5 s` warm (`18.3 s` cold) |
+| Sparkles `v1.6.0` H2 (`--ple-disk`) | Same canonical H2 stack + demand-paged disk FP8 PLE | Same tiered DFlash2 + Suffix + adaptive `B=32` `MTP-1..3` | `170.7` code (`-2.6%`, `0.000e+00` logit diff) | `8,382` warm / `8,302` cold (8K) | `c1..c32` (`B=4` `161.4` agg) | `40.28 GB` (`1M`, `c32`, `-20.47 GB`) | `9.02 s` cold (`2.03x`) |
 | `vLLM` NVFP4 (`sojufx`) | RadixArk NVFP4 experts, BF16 dense, FP8 PLE/KV | MTP=1 | `52.9` prose / `56.9` code | `~6,110` (8K) / `~6,387` (32K) | continuous | `util=0.68` | `~110 s` |
 | `SGLang` + DFlash2 (`sojufx`) | RadixArk NVFP4 experts, BF16 dense/KV, FP8 PLE | DFlash2 (block 8) | `80.8` prose / `178.7` code (400t) | `~1,900` (8K) / `~4,300` (32K) | continuous | `~90 GiB` | `~525 s` |
 | `antirez/ds4` (`83356ca`) | `Q4_K` routed experts, BF16 dense/shared/LM-head, FP16 KV, disk PLE | MTP-1 (65K draft) | `33.9..36.7` plain / `44.6..66.2` MTP | `1,758` (8K) / `1,752` (16K) | single-session CUDA | `22.7 GiB` + disk PLE | `<2 s` |
 
-## Near-BF16 mode-1 prefill quality and throughput
+## Zero-quality-loss mode-1 prefill recovery (`v1.6.0` Levers D, A, and E)
+
+Sprint 16 (`v1.6.0`) recovers prefill throughput on default `--prefill-mode 1` with zero quality loss across three levers:
+
+- **Lever D (auto-chunk `8192` and `w4a8` guard).** Auto-chunk rises to `8192` up to `256K` (`4096` above `256K`) and adds a `w4a8` `T<=4096` `slice_group` guard.
+- **Lever A (`moe_prefill_w4a16_bf16_tc` v4).** Uses `Block=256`, `2 CTAs/SM`, `K_TILE=64`, `N_TILE=128` with a 16-token tail skip, on-the-fly NVFP4-to-BF16 unpack, `slice_group=4` for `T<=8192`, and `cp_async_ca` on `mid_bf16`.
+- **Lever E (bit-exact fused FP8-TC HC up-mix).** Fuses `QMMA.16832` `hc_up_mix_prefill_fp8_tc` and `hc_post_mix_quant_shgate` with `HC_L2_STRIP=1024`, achieving `0 / 2,097,152` byte diffs against `cuBLASLt + hc_up_scale_mix_fused` (`cos = 1.0000000`, `STACK:0 LOCAL:0`).
+
+### Sprint 16 (`v1.6.0`) auto-chunk prefill speeds on `qwen4_recipe_b_plus_h2.q4gb10`
+
+Measured with default `--prefill-mode 1`, auto chunk, NVFP4 KV, FP8 indexer, BF16 GDN state, and resident FP8 PLE.
+
+| Context (auto chunk) | `v1.5.0` mode 1 (`tok/s`) | `v1.6.0` mode 1 (`tok/s`) | Wall time | Speedup | Peak VRAM |
+|---|---:|---:|---:|---:|---:|
+| `4K` (`c4096`) | `7,021.8` | `7,551.9` | `542.4 ms` | `+7.5%` | `45.50 GB` |
+| `8K` (`c8192`) | `6,688.5` | `7,696.9` | `1,064.3 ms` | `+15.1%` | `48.10 GB` |
+| `32K` (`c8192`) | `6,575.2` | `7,313.3` | `4,480.6 ms` | `+11.2%` | `48.26 GB` |
+| `128K` (`c8192`) | `5,800.3` | `7,189.7` | `18,230.6 ms` | `+24.0%` (`-4.37 s`) | `48.87 GB` |
+
+- **Quality and decode parity preserved.** On `1,536` out-of-distribution Redis C tokens (HF BF16 reference `0.77869`), `v1.6.0` default `--prefill-mode 1` scores `0.77545` at `c1024` (`-0.32%`) and `0.78354` at `c2048` (`+0.49%`). On `qsa_boundary_2500`, KL is `0.040584` with `100.00%` Top-1 and `0/16` confident disagreements. Plain `c1` decode measures `81.38 tok/s` (`0.0%` regression).
+
+## Near-BF16 mode-1 prefill quality and throughput (`v1.5.0` attribution baseline)
 
 Default `--prefill-mode 1` now runs W4A8 FP8 dense across all 40 layers with the SM121a `Block=512` W4A16 BF16 routed MoE kernel (`launch_moe_prefill_w4a16_bf16_tc`). Four dense W4A4 NVFP4 projections (`gdn.in_proj_z`, `gdn.out_proj`, `qsa.q_proj`, `qsa.o_proj`) are gated to `--prefill-mode 0` so mode 1 uses zero 4-bit activation quantization across the trunk. A bit-exact (`0.000000` `max_abs`) 256-token L2-hot FP8 GDN output strip (`gdn_out_norm_gate_quant_fp8_prefill_strip_kernel`) recovers `+278` to `+310 tok/s` at `4K`.
 
@@ -92,6 +113,34 @@ Measured on `sparkles_server --max-ctx 8192 --max-batch 32 --no-dflash2` (`128t`
 | `code_json` | `c16` | `468.4` | `462.5` | `502.0` | `505.7` | `MTP-2`: `+7.2%`; `MTP-3`: `+8.0%` (`55.1%` acc) |
 | `code_json` | `c32` | `683.9` | `674.9` | `703.5` | `699.0` | `MTP-2`: `+2.9%` (`65.7%` acc) |
 
+### Adaptive batched MTP (`--mtp-adaptive`) and auto-gated draft shortlist (`--draft-vocab auto`, `v1.6.0`)
+
+Sprint 16 adds runtime depth adaptation and zero-extra-graph draft vocabulary shortlisting on top of unified Batched `MTP-1/2/3`:
+
+- **Scheduler and 2D `[B][kd]` CUDA Graphs.** `BatchMtpAdaptiveState` tracks conditional step-survival probabilities `(s1, c2, c3)` and online latency EMA `L_hat[bucket][k]` with `2%` hysteresis, a `32`-cycle probe, and a context-headroom clamp. Warmup pre-captures all `[B][kd=1..3]` graph slices with `lazy_graph_captures = 0`.
+- **Zero-extra-graph dynamic `d_V_limit` (`--draft-vocab 65536` / `--draft-vocab auto`, `65536` to `248320`).** `MtpCycleInput::draft_vocab_limit` and `ServingBatchMtpInput::draft_vocab_limit` are read inside fixed-grid `lm_head_fp8_tc_argmax_kernel`, `pruned_pass1`, and `pruned_filter2` with `0` extra CUDA graphs. Per-slot prompt pre-check (`>= 20%` OOV), EWMA (`0.80/0.20` escalate `> 0.38`, `0.975/0.025` de-escalate `< 0.03`), and wave gating (`B<=4`: any; `B>4`: `>= 25%`) keep output exact (`0` token diffs across all 6 domains) while preventing multilingual OOV collapse.
+
+#### Standalone `1207` adaptive MTP-3 (`--mtp 3 --mtp-adaptive`) with auto-gated 64K draft shortlist
+
+| Domain | `c1` auto-64K (`tok/s`) | `c1` vs `dv=0` | `B=32` agg (`tok/s`) | `B=32` per-user | Notes (`0` token diffs) |
+|---|---:|---:|---:|---:|---|
+| `prose` | `93.91` | `+10.5%` | `688.3` | `21.5` | `B=32` `+12.1%` vs static `k=3` |
+| `code_cuda` | `128.14` | `+7.7%` | `1,304.5` | `40.8` | Exact parity vs full vocab |
+| `math_reasoning` | `141.90` | `+9.8%` | `1,008.7` | `31.5` | Exact parity vs full vocab |
+| `tool_json` | `168.25` | `+1.5%` | `1,748.6` | `54.6` | Exact parity vs full vocab |
+| `multiturn_chat` | `98.05` | `+8.5%` | - | - | Exact parity vs full vocab |
+| `multilingual` | `96.04` | Avoids `-27.7%` collapse | `994.6` | `31.1` | Auto-escalated `94.3%` (`c1`) and `93.3%` (`B=32`) |
+
+#### Live `sparkles_server` HTTP/SSE `c32` (`--mtp 3 --mtp-adaptive`, `0` lazy captures)
+
+| Workload | Tokens per request | Aggregate (`tok/s`) | Per-user (`tok/s`) | Reference or notes |
+|---|---:|---:|---:|---|
+| `code_json` | `256` (`8,192` tok/wave) | `861.8 to 877.4` | `26.9 to 27.4` | `+22.5%` to `+24.7%` vs `v1.5.0` `703.5` |
+| `mixed6` | `256` (`8,192` tok/wave) | `688.0` | `21.5` | Includes GB10 P-core affinity |
+| `code_json` | `128` (single-domain wave) | `806.4` | `25.2` | `0` lazy captures |
+| `prose` | `128` (single-domain wave) | `748.1` | `23.4` | `0` lazy captures |
+| `multilingual` | `128` (single-domain wave) | `830.5` | `26.0` | Auto-escalated full vocab, `0` lazy captures |
+
 ## Qwen4 vision and multimodal benchmarks
 
 Sparkles runs native CUDA Qwen4 vision encoding from a standalone `Q4VIS1` BF16 sidecar (`models/qwen4_vision.bin`, `851.81 MiB`, `333/333` CRC32 verified, packed from `models/Qwen4-35B-A3B` via `tools/pack_qwen4_vision.py`). Loading the sidecar adds `+0.89 GB` UMA (`47.97 GB` to `48.87 GB`). Passing `--no-vision` disables vision with `0` extra RAM and `0.0%` text-only overhead.
@@ -108,6 +157,31 @@ Measured with CUDA events as the median of 5 warm repetitions on `models/qwen4_v
 | `768x768` | `2,304` | `576` | `539.49 ms` | `40.32 ms` | `13.38x` |
 | `1024x1024` | `4,096` | `1,024` | `1,654.31 ms` | `82.59 ms` | `20.03x` |
 | `1536x1536` | `9,216` | `2,304` | `8,227.44 ms` | `278.24 ms` | `29.57x` |
+
+### Opt-in `--vision-fp8` W8A8 FP8-E4M3 ViT (`-431.2 MB` VRAM, up to `1.60x` faster, `v1.6.0`)
+
+Passing `--vision-fp8` (strictly opt-in; default stays BF16) quantizes all 108 ViT block GEMMs and `merger.fc1` to per-row FP8 E4M3 on GPU, shrinking ViT weight VRAM from `893.4 MB` to `462.2 MB` (`-431.2 MB`). Fused `norm` to FP8 and `mlp.fc1` to FP8 kernels feed `cublasLt` FP8 Tensor Cores inside the shape-keyed CUDA Graph cache.
+
+| Resolution | BF16 ViT (`--bench-vit`) | `--vision-fp8` (`--bench-vit`) | Speedup vs BF16 |
+|---|---:|---:|---:|
+| `384x192` | `6.53 ms` | `4.07 ms` | `1.60x` |
+| `768x768` | `40.49 ms` | `32.83 ms` | `1.23x` |
+| `1024x1024` | `83.62 ms` | `75.02 ms` | `1.11x` |
+| `1536x1536` | `277.01 ms` | `257.99 ms` | `1.07x` |
+
+- **Quality gate.** Mode 3 35B E2E matches `85/85` tokens bit-exact against BF16 ViT across `ocr_banner`, `small_grid`, and `chart_bars`. Mode 2 HF PyTorch ViT cosines span `0.974` to `0.996`, so BF16 remains the default and `--vision-fp8` stays opt-in.
+
+## GB10 Cortex-X925 P-core affinity pinning (`v1.6.0`, default on)
+
+Header-only [`src/core/sparkles_cpu_affinity.h`](../src/core/sparkles_cpu_affinity.h) auto-detects heterogeneous CPUs via `cpuinfo_max_freq` (on GB10: `10x Cortex-X925 P-cores [5-9,15-19] @ 3.90 GHz` versus `10x Cortex-A725 E-cores [0-4,10-14] @ 2.81 GHz`). By default (opt out with `--no-pin-pcores`), it pins the `SparklesScheduler` worker to `pcores[0]` (`cpu5`) and HTTP/SSE workers to `pcores[1..N-1]` (`cpus 6-9,15-19`), leaves `--kv-disk-dir` spill I/O unpinned, acts as a no-op on homogeneous CPUs, and reports `"pcore_affinity"` in `/health`.
+
+| Live `sparkles_server` A/B metric | Unpinned (`--no-pin-pcores`) | P-core pinned (default) | Delta |
+|---|---:|---:|---:|
+| Short-prompt `c1` TTFT std | `3.02 ms` | `2.67 ms` | `-11.5%` jitter |
+| Short-prompt `c1` TTFT p95 | `85.72 ms` | `84.53 ms` | `-1.19 ms` |
+| Short-prompt `c1` TTFT mean | `81.45 ms` | `80.84 ms` | `-0.61 ms` |
+| `c1` DFlash2 decode floor | `89.82 tok/s` | `90.94 tok/s` | `+1.12 tok/s` |
+| `c32 mixed6` average throughput | `682.9 tok/s` | `688.0 tok/s` | `+5.1 tok/s` |
 
 ### HF PyTorch BF16 reference parity and 35B E2E validation
 
@@ -253,17 +327,22 @@ Exact paired evaluation across 344 items (non-thinking, unsteered, greedy) compa
   --token-ids-file prompt_ids.txt \
   --max-tokens 400 --bench-reps 3 --bench
 
-# Batched B=32 MTP-2 / MTP-3 standalone decode (128t)
+# Batched B=32 adaptive MTP-3 with auto-gated 64K draft shortlist (128t)
 ./build/qwen4_engine \
   --model models/qwen4_recipe_b_plus_h2.q4gb10 \
   --ple-fp8-file models/qwen4_ple_fp8.bin \
   --kv-nvfp4 --indexer-fp8 --gdn-state-bf16 \
-  --batch 32 --mtp 3 \
+  --batch 32 --mtp 3 --mtp-adaptive --draft-vocab auto \
   --token-ids-file prompt_ids.txt \
   --max-tokens 128 --bench-reps 2 --bench
 
-# Native CUDA Qwen4 27-layer ViT encode latency benchmark (5 warm reps)
+# Native CUDA Qwen4 27-layer ViT encode latency benchmark (BF16 default and opt-in --vision-fp8)
 ./build/test_qwen4_vision --vision-weights models/qwen4_vision.bin --bench-vit
+./build/test_qwen4_vision --vision-weights models/qwen4_vision.bin --vision-fp8 --bench-vit
+
+# Live server with adaptive MTP-3, auto draft shortlist, opt-in FP8 ViT, and P-core pinning (or --no-pin-pcores)
+./build/sparkles_server --model models/qwen4_recipe_b_plus_h2.q4gb10 \
+  --mtp 3 --mtp-adaptive --draft-vocab auto --vision-fp8
 
 # Prefill modes: default mode 1 (W4A8 dense + W4A16 BF16 MoE), opt-in W4A8 MoE, and mode 2 (BF16 dense + W4A16 BF16 MoE)
 ./build/qwen4_engine --model models/qwen4_recipe_b_plus_h2.q4gb10 \

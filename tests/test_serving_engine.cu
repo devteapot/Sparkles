@@ -5392,6 +5392,311 @@ static void test_batch32_mtp23_coverage_and_parity() {
            (unsigned long long)steps_k3, (unsigned long long)acc_k3);
 }
 
+static void test_adaptive_batch_mtp_and_dynamic_draft_vocab() {
+    printf("[Test 27] Adaptive Batched MTP (--mtp-adaptive) & Zero-Extra-Graph Auto-Gated Draft Shortlist...\n");
+
+    /* ---- Part A: 2D [B][kd] Warmup, Direct kd=1/2/3 Switching Parity, & Scheduler Integration ---- */
+    SyntheticModel sm;
+    sm.build(256u, 64u, true /* with_mtp */);
+
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 8u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_nvfp4       = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.gdn_state_bf16 = false;
+    o_ref.paged_kv       = true;
+    o_ref.kv_pool_pages  = 256u;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+
+    Qwen4RuntimeOptions o_adp = o_ref;
+    o_adp.mtp_depth        = 3u;
+    o_adp.mtp_adaptive     = true;
+    o_adp.draft_vocab      = 64u;
+    o_adp.draft_vocab_auto = true;
+    o_adp.use_cuda_graph   = true;
+
+    Qwen4Engine* e_ref = sm.create_engine(o_ref);
+    Qwen4Engine* e_adp = sm.create_engine(o_adp);
+    assert(e_ref != nullptr && e_adp != nullptr);
+    assert(qwen4_engine_has_batch_mtp(e_adp));
+    assert(qwen4_engine_batch_mtp_depth(e_adp) == 3u);
+    assert(qwen4_engine_mtp_adaptive(e_adp));
+    assert(qwen4_engine_draft_vocab(e_adp) == 64u);
+    assert(qwen4_engine_draft_vocab_auto(e_adp));
+
+    double wms = -1.0;
+    assert(qwen4_engine_warmup_serving_graphs(e_adp, &wms));
+    assert(qwen4_engine_lazy_graph_captures(e_adp) == 0ull);
+
+    /* Direct kd_override switching (kd = 1, 2, 3, 2, 1, 3) on arbitrary slots {1, 3, 5}:
+     * verify 0 lazy captures and 100% lossless greedy parity vs plain decode! */
+    const uint32_t direct_slots[3] = {1u, 3u, 5u};
+    std::vector<std::vector<int32_t>> direct_prompts(3);
+    for (int i = 0; i < 3; ++i) {
+        direct_prompts[i].resize(16u + (size_t)i * 3u);
+        for (size_t j = 0; j < direct_prompts[i].size(); ++j) {
+            direct_prompts[i][j] = (int32_t)((11u + i * 17u + j * 5u) % 60u);
+        }
+    }
+    int32_t cur_ref[3] = {}, cur_adp[3] = {};
+    std::vector<std::vector<int32_t>> ref_toks(3), adp_toks(3);
+    for (int i = 0; i < 3; ++i) {
+        int32_t pages_ref[8], pages_adp[8];
+        for (int p = 0; p < 8; ++p) {
+            pages_ref[p] = i * 8 + p;
+            pages_adp[p] = i * 8 + p;
+        }
+        assert(qwen4_engine_set_session_pages(e_ref, direct_slots[i], pages_ref, 8u));
+        assert(qwen4_engine_set_session_pages(e_adp, direct_slots[i], pages_adp, 8u));
+        assert(qwen4_engine_prefill_chunk(e_ref, direct_slots[i], direct_prompts[i].data(),
+                                          (uint32_t)direct_prompts[i].size(), true, nullptr, &cur_ref[i], false));
+        assert(qwen4_engine_prefill_chunk(e_adp, direct_slots[i], direct_prompts[i].data(),
+                                          (uint32_t)direct_prompts[i].size(), true, nullptr, &cur_adp[i], true));
+        assert(cur_ref[i] == cur_adp[i]);
+        ref_toks[i].push_back(cur_ref[i]);
+        adp_toks[i].push_back(cur_adp[i]);
+    }
+    const uint32_t kd_seq[6] = {1u, 2u, 3u, 2u, 1u, 3u};
+    for (uint32_t step = 0u; step < 6u; ++step) {
+        int32_t out_8x[3 * 8] = {};
+        uint32_t out_cnt[3] = {};
+        uint32_t used_kd = 0u;
+        assert(qwen4_engine_decode_slots_mtp(
+            e_adp, 3u, direct_slots, cur_adp, out_8x, out_cnt,
+            nullptr, nullptr, nullptr, kd_seq[step], &used_kd));
+        assert(used_kd == kd_seq[step]);
+        assert(qwen4_engine_lazy_graph_captures(e_adp) == 0ull);
+        for (int i = 0; i < 3; ++i) {
+            assert(out_cnt[i] >= 1u && out_cnt[i] <= used_kd + 1u);
+            for (uint32_t k = 0u; k < out_cnt[i]; ++k) {
+                adp_toks[i].push_back(out_8x[i * 8 + (int)k]);
+                cur_adp[i] = out_8x[i * 8 + (int)k];
+            }
+        }
+    }
+    /* Advance plain reference to match exact length per slot and verify 100% lossless greedy parity */
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t s = direct_slots[i];
+        while (ref_toks[i].size() < adp_toks[i].size()) {
+            int32_t nt = 0;
+            assert(qwen4_engine_decode_slots(e_ref, 1u, &s, &cur_ref[i], nullptr, &nt));
+            ref_toks[i].push_back(nt);
+            cur_ref[i] = nt;
+        }
+        assert(ref_toks[i] == adp_toks[i]);
+    }
+
+    /* Full SparklesScheduler integration with caps.mtp_adaptive == true */
+    qwen4_engine_reset(e_ref);
+    qwen4_engine_reset(e_adp);
+    SchedulerConfig scfg{};
+    scfg.solo_prefill_quantum   = 256u;
+    scfg.mixed_prefill_quantum  = 256u;
+    scfg.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched_ref(make_qwen4_backend_view(e_ref), scfg);
+    SparklesScheduler sched_adp(make_qwen4_backend_view(e_adp), scfg);
+    assert(sched_adp.backend()->caps().mtp_adaptive);
+
+    auto run_sched_wave = [&](SparklesScheduler& sc, int B, std::vector<std::vector<int32_t>>& outs) {
+        sc.clear_caches();
+        outs.assign((size_t)B, {});
+        std::vector<std::shared_ptr<RequestHandle>> hs;
+        for (int i = 0; i < B; ++i) {
+            RequestSpec sp{};
+            sp.prompt_tokens.resize(18u + (size_t)(i % 4));
+            for (size_t j = 0; j < sp.prompt_tokens.size(); ++j) {
+                sp.prompt_tokens[j] = (int32_t)((7u + i * 13u + j * 3u) % 60u);
+            }
+            sp.max_tokens = 24u;
+            sp.ignore_eos = true;
+            sp.sampling.temperature = 0.0f;
+            hs.push_back(sc.submit(std::move(sp)));
+        }
+        while (sc.has_pending_work()) assert(sc.step_once());
+        for (int i = 0; i < B; ++i) {
+            TokenEvent ev{};
+            while (hs[i]->pop_event(ev)) {
+                if (ev.is_token) outs[(size_t)i].push_back(ev.token_id);
+            }
+            assert(outs[(size_t)i].size() == 24u);
+        }
+    };
+    std::vector<std::vector<int32_t>> wref4, wadp4, wref8, wadp8;
+    run_sched_wave(sched_ref, 4, wref4);
+    run_sched_wave(sched_adp, 4, wadp4);
+    run_sched_wave(sched_ref, 8, wref8);
+    run_sched_wave(sched_adp, 8, wadp8);
+    for (int i = 0; i < 4; ++i) assert(wref4[(size_t)i] == wadp4[(size_t)i]);
+    for (int i = 0; i < 8; ++i) assert(wref8[(size_t)i] == wadp8[(size_t)i]);
+    const SchedulerStats st_adp = sched_adp.stats();
+    assert(st_adp.spec_batch_mtp_steps > 0ull);
+    assert(st_adp.spec_batch_mtp_k1_steps + st_adp.spec_batch_mtp_k2_steps + st_adp.spec_batch_mtp_k3_steps ==
+           st_adp.spec_batch_mtp_steps);
+    assert(qwen4_engine_lazy_graph_captures(e_adp) == 0ull);
+
+    /* ---- Part B: Prompt Pre-Check & Wave Gating Auto-Escalation Policy ---- */
+    qwen4_engine_reset(e_adp);
+    for (uint32_t s = 0u; s < 8u; ++s) {
+        int32_t pages[4] = {(int32_t)(s * 4u), (int32_t)(s * 4u + 1u), (int32_t)(s * 4u + 2u), (int32_t)(s * 4u + 3u)};
+        assert(qwen4_engine_set_session_pages(e_adp, s, pages, 4u));
+    }
+    /* Slot 0: ASCII/code prompt with 1 isolated OOV token (1/16 = 6.25% < 20%) -> stays at shortlist 64 */
+    int32_t ascii_prompt[16] = {10, 12, 15, 18, 22, 95, 31, 33, 40, 42, 45, 50, 52, 55, 58, 60};
+    assert(qwen4_engine_prefill_chunk(e_adp, 0u, ascii_prompt, 16u, false, nullptr, nullptr, false));
+    assert(!qwen4_engine_slot_oov_escalated(e_adp, 0u));
+    const uint32_t s0 = 0u;
+    assert(qwen4_engine_wave_draft_vocab_limit(e_adp, 1u, &s0) == 64u);
+
+    /* Slot 1: Multilingual/high-ID prompt (10/12 >= 64 -> 83% >= 20%) -> pre-escalates immediately */
+    int32_t ml_prompt[12] = {100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 10, 12};
+    assert(qwen4_engine_prefill_chunk(e_adp, 1u, ml_prompt, 12u, false, nullptr, nullptr, false));
+    assert(qwen4_engine_slot_oov_escalated(e_adp, 1u));
+
+    /* B=2 wave {0, 1} (B<=4 && n_esc>=1) -> escalates to V_full (256) */
+    const uint32_t wave2[2] = {0u, 1u};
+    assert(qwen4_engine_wave_draft_vocab_limit(e_adp, 2u, wave2) == 256u);
+
+    /* B=8 wave {0..7} with 1/8 escalated (12.5% < 25%) -> stays at shortlist 64 */
+    const uint32_t wave8[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+    assert(qwen4_engine_wave_draft_vocab_limit(e_adp, 8u, wave8) == 64u);
+
+    /* Escalate slot 2 as well -> 2/8 == 25% >= 25% -> escalates wave to V_full (256) */
+    assert(qwen4_engine_prefill_chunk(e_adp, 2u, ml_prompt, 12u, false, nullptr, nullptr, false));
+    assert(qwen4_engine_slot_oov_escalated(e_adp, 2u));
+    assert(qwen4_engine_wave_draft_vocab_limit(e_adp, 8u, wave8) == 256u);
+
+    qwen4_engine_free(e_adp);
+    qwen4_engine_free(e_ref);
+
+    /* ---- Part C: Zero-Extra-Graph Dynamic d_V_limit Switching inside Captured CUDA Graphs ---- */
+    {
+        const uint32_t V_full  = 8192u;
+        const uint32_t V_short = 4096u;
+        const uint32_t D       = 2048u;
+        const uint32_t M_cap   = 8u;
+        const uint32_t ROW_LO  = 1234u;
+        const uint32_t ROW_HI  = 6000u;
+
+        std::vector<uint8_t> h_w((size_t)V_full * D, 0u);
+        std::vector<float>   h_sc(V_full, 1.0f);
+        std::vector<float>   h_q((size_t)M_cap * D, 0.0f);
+
+        const uint8_t fp8_one  = (uint8_t)__nv_cvt_float_to_fp8(1.0f, __NV_SATFINITE, __NV_E4M3);
+        const uint8_t fp8_half = (uint8_t)__nv_cvt_float_to_fp8(0.5f, __NV_SATFINITE, __NV_E4M3);
+        const uint8_t fp8_low  = (uint8_t)__nv_cvt_float_to_fp8(0.0625f, __NV_SATFINITE, __NV_E4M3);
+        for (uint32_t r = 0u; r < V_full; ++r) {
+            h_w[(size_t)r * D + (r & 15u)] = fp8_low;
+        }
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            h_w[(size_t)ROW_LO * D + k] = fp8_half; /* dot = 16 * 0.5 = 8.0 */
+            h_w[(size_t)ROW_HI * D + k] = fp8_one;  /* dot = 16 * 1.0 = 16.0 */
+        }
+        for (uint32_t m = 0u; m < M_cap; ++m) {
+            for (uint32_t k = 0u; k < 16u; ++k) h_q[(size_t)m * D + k] = 1.0f;
+        }
+
+        cudaStream_t stream = nullptr;
+        assert(cudaStreamCreate(&stream) == cudaSuccess);
+
+        uint8_t*  d_w       = nullptr;
+        float*    d_sc      = nullptr;
+        float*    d_q       = nullptr;
+        float*    d_mu      = nullptr;
+        double*   d_mu_f64  = nullptr;
+        uint4*    d_p01     = nullptr;
+        uint2*    d_p2      = nullptr;
+        uint2*    d_p3      = nullptr;
+        float4*   d_m01     = nullptr;
+        float4*   d_m23     = nullptr;
+        float2*   d_r2wn    = nullptr;
+        float*    d_est2    = nullptr;
+        float*    d_est3    = nullptr;
+        uint32_t* d_surv2   = nullptr;
+        uint32_t* d_surv3   = nullptr;
+        uint32_t* d_surv4   = nullptr;
+        qwen4::PrunedHeadState* d_st = nullptr;
+        int32_t*  d_out     = nullptr;
+        uint32_t* d_vlim    = nullptr;
+
+        assert(cudaMalloc(&d_w,      (size_t)V_full * D) == cudaSuccess);
+        assert(cudaMalloc(&d_sc,     (size_t)V_full * sizeof(float)) == cudaSuccess);
+        assert(cudaMalloc(&d_q,      (size_t)M_cap * D * sizeof(float)) == cudaSuccess);
+        assert(cudaMalloc(&d_mu,     (size_t)D * sizeof(float)) == cudaSuccess);
+        assert(cudaMalloc(&d_mu_f64, (size_t)D * sizeof(double)) == cudaSuccess);
+        assert(cudaMalloc(&d_p01,    (size_t)V_full * 32u * sizeof(uint4)) == cudaSuccess);
+        assert(cudaMalloc(&d_p2,     (size_t)V_full * 32u * sizeof(uint2)) == cudaSuccess);
+        assert(cudaMalloc(&d_p3,     (size_t)V_full * 32u * sizeof(uint2)) == cudaSuccess);
+        assert(cudaMalloc(&d_m01,    (size_t)V_full * sizeof(float4)) == cudaSuccess);
+        assert(cudaMalloc(&d_m23,    (size_t)V_full * sizeof(float4)) == cudaSuccess);
+        assert(cudaMalloc(&d_r2wn,   (size_t)V_full * sizeof(float2)) == cudaSuccess);
+        assert(cudaMalloc(&d_est2,   (size_t)M_cap * V_full * sizeof(float)) == cudaSuccess);
+        assert(cudaMalloc(&d_est3,   (size_t)M_cap * V_full * sizeof(float)) == cudaSuccess);
+        assert(cudaMalloc(&d_surv2,  (size_t)M_cap * V_full * sizeof(uint32_t)) == cudaSuccess);
+        assert(cudaMalloc(&d_surv3,  (size_t)M_cap * V_full * sizeof(uint32_t)) == cudaSuccess);
+        assert(cudaMalloc(&d_surv4,  (size_t)M_cap * V_full * sizeof(uint32_t)) == cudaSuccess);
+        assert(cudaMalloc(&d_st,     (size_t)M_cap * sizeof(qwen4::PrunedHeadState)) == cudaSuccess);
+        assert(cudaMalloc(&d_out,    (size_t)M_cap * sizeof(int32_t)) == cudaSuccess);
+        assert(cudaMalloc(&d_vlim,   sizeof(uint32_t)) == cudaSuccess);
+
+        assert(cudaMemcpy(d_w,  h_w.data(),  h_w.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        assert(cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        assert(cudaMemcpy(d_q,  h_q.data(),  h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        assert(cudaMemset(d_mu_f64, 0, (size_t)D * sizeof(double)) == cudaSuccess);
+        assert(cudaMemset(d_st, 0, (size_t)M_cap * sizeof(qwen4::PrunedHeadState)) == cudaSuccess);
+
+        assert(qwen4::launch_pruned_build_index(
+            d_mu, d_mu_f64, d_p01, d_p2, d_p3, d_m01, d_m23, d_r2wn,
+            d_w, d_sc, V_full, stream) == cudaSuccess);
+        assert(cudaStreamSynchronize(stream) == cudaSuccess);
+
+        const uint32_t test_Ms[4] = {1u, 2u, 4u, 8u};
+        for (uint32_t M : test_Ms) {
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            assert(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) == cudaSuccess);
+            assert(qwen4::launch_pruned_lm_head_argmax(
+                d_out, d_st, d_est2, d_est3, d_surv2, d_surv3, d_surv4,
+                d_p01, d_p2, d_p3, d_m01, d_m23, d_r2wn, d_mu, d_w, d_sc,
+                d_q, M, V_short, V_full, stream, M >= 4u, d_vlim));
+            assert(cudaStreamEndCapture(stream, &gr) == cudaSuccess);
+            assert(cudaGraphInstantiate(&ge, gr, 0) == cudaSuccess);
+
+            const uint32_t lim_seq[4] = {V_short, V_full, V_short, 0u};
+            const int32_t  exp_seq[4] = {(int32_t)ROW_LO, (int32_t)ROW_HI, (int32_t)ROW_LO, (int32_t)ROW_HI};
+            int32_t h_out[8] = {};
+            for (int t = 0; t < 4; ++t) {
+                assert(cudaMemcpyAsync(d_vlim, &lim_seq[t], sizeof(uint32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess);
+                assert(cudaGraphLaunch(ge, stream) == cudaSuccess);
+                assert(cudaMemcpyAsync(h_out, d_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+                assert(cudaStreamSynchronize(stream) == cudaSuccess);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    assert(h_out[m] == exp_seq[t]);
+                }
+            }
+            assert(cudaGraphExecDestroy(ge) == cudaSuccess);
+            assert(cudaGraphDestroy(gr) == cudaSuccess);
+        }
+
+        cudaFree(d_vlim); cudaFree(d_out); cudaFree(d_st);
+        cudaFree(d_surv4); cudaFree(d_surv3); cudaFree(d_surv2);
+        cudaFree(d_est3); cudaFree(d_est2);
+        cudaFree(d_r2wn); cudaFree(d_m23); cudaFree(d_m01);
+        cudaFree(d_p3); cudaFree(d_p2); cudaFree(d_p01);
+        cudaFree(d_mu_f64); cudaFree(d_mu);
+        cudaFree(d_q); cudaFree(d_sc); cudaFree(d_w);
+        assert(cudaStreamDestroy(stream) == cudaSuccess);
+    }
+
+    printf("  PASS (2D [B][kd=1..3] warmup 0 lazy caps, direct+scheduler k1=%llu/k2=%llu/k3=%llu exact greedy parity, "
+           "prompt+wave auto-escalation & single-graph d_V_limit 4K<->8K M=1/2/4/8 verified!)\n",
+           (unsigned long long)st_adp.spec_batch_mtp_k1_steps,
+           (unsigned long long)st_adp.spec_batch_mtp_k2_steps,
+           (unsigned long long)st_adp.spec_batch_mtp_k3_steps);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -5424,6 +5729,7 @@ int main(int argc, char** argv) {
     test_batch32_mtp1_coverage_and_parity();
     test_disk_persisted_prefix_kv_cache();
     test_batch32_mtp23_coverage_and_parity();
+    test_adaptive_batch_mtp_and_dynamic_draft_vocab();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

@@ -389,3 +389,30 @@ Measured on `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file --kv-nvfp4 -
 | New default `mode 1` (W4A8 dense + W4A16 BF16 MoE) | `0.78403` (`+0.54%`) | `0.05946` | `94.08%` | `0.06221` (`100.0%`) | `7,090` / `6,954` / `5,815` (`22.54 s`; `256t` TTFT `104.4 ms`, `2,453 tok/s`) |
 | Opt-in `mode 1` + `SPARKLES_PREFILL_MOE=w4a8` | `0.80128` (`+2.28%`) | `0.05898` | `92.90%` | `0.08328` (`100.0%`) | `7,751` / `7,538` / `6,258` (`20.94 s`) |
 | New `mode 2` (BF16 dense + W4A16 BF16 MoE) | `0.78169` (`+0.30%`) | `0.04042` | `94.73%` | `0.05357` (`100.0%`) | `3,145` / `3,095` / `2,731` (`+17.6%` vs old mode 2; 112-pos KL `0.08065`, `93.75%` Top-1, `100%` Top-5) |
+
+---
+
+## 13. Sprint 16 (`v1.6.0`) unified zero-hazard certification
+
+Sprint 16 (`v1.6.0`) adds four optimizations while preserving zero warnings, zero `ptxas` local-memory spills (`STACK:0 LOCAL:0` across the entire `qwen4_engine` binary), and zero decode regression (`c1` plain `81.38 tok/s`):
+
+1. **Zero-quality-loss prefill speed recovery (Levers D, A, and E, default `--prefill-mode 1`).** Lever D raises auto-chunk to `8192` up to `256K` (`4096` above `256K`) and adds the `w4a8` `T<=4096` `slice_group` guard. Lever A upgrades `moe_prefill_w4a16_bf16_tc` to v4 (`Block=256`, `2 CTAs/SM`, `K_TILE=64`, `N_TILE=128` with 16-token tail skip, on-the-fly NVFP4-to-BF16 unpack, `slice_group=4` for `T<=8192`, `cp_async_ca` on `mid_bf16`). Lever E fuses `QMMA.16832` `hc_up_mix_prefill_fp8_tc` and `hc_post_mix_quant_shgate` (`HC_L2_STRIP=1024`, `0 / 2,097,152` byte diffs vs `cuBLASLt + hc_up_scale_mix_fused`, `cos = 1.0000000`, `STACK:0 LOCAL:0`).
+2. **Adaptive batched MTP (`--mtp-adaptive`) and auto-gated draft shortlist (`--draft-vocab 65536` / `--draft-vocab auto`).** `BatchMtpAdaptiveState` selects depth across pre-captured 2D `[B][kd=1..3]` CUDA graphs (`lazy_graph_captures = 0`) using survival probabilities `(s1, c2, c3)`, latency EMA `L_hat[bucket][k]`, `2%` hysteresis, `32`-cycle probing, and context-headroom clamping. Dynamic `d_V_limit` (`MtpCycleInput::draft_vocab_limit` and `ServingBatchMtpInput::draft_vocab_limit`) runs inside fixed-grid `lm_head_fp8_tc_argmax_kernel`, `pruned_pass1`, and `pruned_filter2` (`0` extra CUDA graphs, `0` token diffs across all 6 domains).
+3. **Opt-in `--vision-fp8` W8A8 FP8-E4M3 ViT.** Quantizes 108 ViT block GEMMs and `merger.fc1` on GPU (`893.4` to `462.2 MB`, `-431.2 MB` VRAM), fuses `norm` to FP8 and `mlp.fc1` to FP8, and runs `cublasLt` FP8 Tensor Cores inside the ViT CUDA Graph cache (up to `1.60x` faster ViT, `85/85` Mode 3 35B E2E tokens bit-exact vs BF16 ViT, Mode 2 HF ViT cosines `0.974` to `0.996`).
+4. **GB10 Cortex-X925 P-core affinity pinning (`src/core/sparkles_cpu_affinity.h`, default on, `--no-pin-pcores` opt-out).** Auto-detects `10x Cortex-X925 P-cores [5-9,15-19] @ 3.90 GHz` vs `10x Cortex-A725 E-cores [0-4,10-14] @ 2.81 GHz` via `cpuinfo_max_freq`, pins `SparklesScheduler` to `cpu5` and HTTP/SSE workers to `cpus 6-9,15-19`, leaves `--kv-disk-dir` spill I/O unpinned, and reports `"pcore_affinity"` in `/health`.
+
+### Build, parity, and `compute-sanitizer` certification matrix
+
+| Binary or check | Tool or scope | Result | Verdict |
+|---|---|---|---|
+| Clean `sm_121a` build | `nvcc` + `ptxas --warn-on-local-memory-usage` | `0` compiler warnings, `0` spills (`STACK:0 LOCAL:0` across the entire `qwen4_engine` binary) | **PASS** |
+| `compute-sanitizer` (`11/11` checks) | `memcheck --leak-check full`, `initcheck`, and `racecheck` on `moe_prefill_w4a16`, `hc_up_mix_prefill`, `lm_head_fp8_tc_argmax`, `pruned_pass1`, `pruned_filter2`, and `q4vis` | `11/11` clean: `0` errors, `0` leaks, `0` hazards | **PASS** |
+| `build/test_engine_parity` | Full engine parity suite (`16/16`) | `16/16` tests passed; `hc_up_mix_prefill_fp8_tc` `0 / 2,097,152` byte diffs (`cos = 1.0000000`) | **PASS** |
+| `build/test_serving_engine` | Full serving parity suite (`27/27`, including `[Test 27]`) | `27/27` tests passed (`lazy_graph_captures = 0`) | **PASS** |
+| `build/test_qwen4_vision` | Modes 1-3 (BF16 and `--vision-fp8`) | Mode 3 35B E2E `85/85` tokens bit-exact (`ocr_banner`, `small_grid`, `chart_bars`); Mode 2 `--vision-fp8` HF ViT cos `0.974` to `0.996` | **PASS** |
+| `build/test_sparkles_image` | Host image decoder suite | Passed (`max_err = 0` vs PIL/libjpeg-turbo) | **PASS** |
+| `tests/test_server_e2e.py` | Live HTTP/SSE text serving E2E (`22/22`) | `22/22` tests passed | **PASS** |
+| `tests/test_vision_server_e2e.py` | Live multimodal E2E (`12/12`) plus live `--vision-fp8` OCR smoke check | `12/12` tests passed plus live `--vision-fp8` OCR smoke check passed | **PASS** |
+| Quality and decode non-regression | Redis C OOD PPL (`1,536` tok), `qsa_boundary_2500`, auto-64K 6-domain parity, `c1` plain decode | Redis C `0.77545` (`c1024`, `-0.32%`) / `0.78354` (`c2048`, `+0.49%`) vs HF BF16 `0.77869`; `qsa_boundary_2500` KL `0.040584` (`100.00%` Top-1, `0/16` conf_dis); `0` token diffs across all 6 domains; `c1` plain `81.38 tok/s` (`0.0%` regression) | **PASS** |
+
+The unified Sparkles `v1.6.0` binary is certified zero-warning, zero-spill (`STACK:0 LOCAL:0`), zero-error, zero-hazard, and zero-leak across all `11/11` `compute-sanitizer` checks and all unit, parity, vision, and live E2E test suites.

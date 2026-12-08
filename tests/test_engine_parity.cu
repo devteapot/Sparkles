@@ -2698,10 +2698,173 @@ static bool test_ragged_parallel_prefill_parity() {
                     if (fabsf(sl[seq_t0[s]] - sl[rag_t0[s]]) > 0.005f) t0_ok = false;
                 }
             }
-            printf("  9C L2-Tiled HC (T_tot=1120 > 1024 vs untiled seq): min_cos=%.6f exact_t0=%s%s\n",
-                   mc, (seq_t0 == rag_t0) ? "YES" : (t0_ok ? "NEAR-TIE(<5e-3)" : "NO"), "");
+            printf("  9C L2-Tiled HC (T_tot=1120 > 1024 vs untiled seq): min_cos=%.6f exact_t0=%s\n",
+                   mc, (seq_t0 == rag_t0) ? "YES" : (t0_ok ? "NEAR-TIE(<5e-3)" : "NO"));
             if (mc < 0.9999f || !t0_ok) {
                 fprintf(stderr, "FAIL: 9C L2-tiled HC parity failed!\n");
+                return false;
+            }
+        }
+
+        /* 9D: Direct unit parity of Lever E fused QMMA.16832 launch_hc_up_mix_prefill_fp8_tc vs
+         * exact CPU FP64 + launch_hc_up_scale_mix_fused on non-multiple-of-128 T=300 (Tp=304)! */
+        {
+            const uint32_t T = 350u, Tp = 352u, E = 2048u, rank = 256u, hc = 4u, hc_dim = 8192u;
+            std::mt19937 rng9d(9904);
+            std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+            std::uniform_real_distribution<float> sdist(0.05f, 0.4f);
+
+            auto quant_fp8_vec = [](const std::vector<float>& src, std::vector<uint8_t>& out_q) {
+                out_q.resize(src.size());
+                for (size_t i = 0; i < src.size(); ++i) {
+                    const float v = std::max(-448.0f, std::min(448.0f, src[i]));
+                    uint8_t c = (uint8_t)__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+                    if ((c & 0x7Fu) == 0x7Fu) c = (uint8_t)((c & 0x80u) | 0x7Eu);
+                    out_q[i] = c;
+                }
+            };
+            auto dequant_e4m3 = [](uint8_t b) -> float {
+                __nv_fp8_e4m3 f;
+                f.__x = b;
+                return (float)f;
+            };
+
+            std::vector<float> lo_raw((size_t)Tp * rank, 0.0f), lo_sc(Tp, 1.0f);
+            std::vector<float> up_raw_w((size_t)hc_dim * rank), up_sc(hc_dim);
+            std::vector<float> xn_raw((size_t)Tp * hc_dim, 0.0f), xn_sc(Tp, 1.0f);
+            std::vector<__nv_bfloat16> sh_gw(E);
+            for (uint32_t t = 0; t < T; ++t) {
+                lo_sc[t] = sdist(rng9d);
+                xn_sc[t] = sdist(rng9d);
+                for (uint32_t k = 0; k < rank; ++k) lo_raw[(size_t)t * rank + k] = dist(rng9d) * 4.0f;
+                for (uint32_t d = 0; d < hc_dim; ++d) xn_raw[(size_t)t * hc_dim + d] = dist(rng9d) * 4.0f;
+            }
+            for (size_t i = 0; i < up_raw_w.size(); ++i) up_raw_w[i] = dist(rng9d) * 4.0f;
+            for (size_t i = 0; i < up_sc.size(); ++i) up_sc[i] = sdist(rng9d) * 0.05f;
+            for (uint32_t d = 0; d < E; ++d) sh_gw[d] = __float2bfloat16_rn(dist(rng9d) * 0.25f);
+
+            std::vector<uint8_t> lo_q, up_q, xn_q;
+            quant_fp8_vec(lo_raw, lo_q);
+            quant_fp8_vec(up_raw_w, up_q);
+            quant_fp8_vec(xn_raw, xn_q);
+
+            /* Exact reference up_raw = BF16(lo_q @ up_q^T) (matching cuBLASLt) + launch_hc_up_scale_mix_fused */
+            std::vector<__nv_bfloat16> ref_up_bf16((size_t)Tp * hc_dim, __float2bfloat16_rn(0.0f));
+            for (uint32_t t = 0; t < T; ++t) {
+                std::vector<float> lt(rank);
+                for (uint32_t k = 0; k < rank; ++k) lt[k] = dequant_e4m3(lo_q[(size_t)t * rank + k]);
+                for (uint32_t r = 0; r < hc_dim; ++r) {
+                    double acc = 0.0;
+                    const uint8_t* wr = up_q.data() + (size_t)r * rank;
+                    for (uint32_t k = 0; k < rank; ++k) acc += (double)dequant_e4m3(wr[k]) * (double)lt[k];
+                    ref_up_bf16[(size_t)t * hc_dim + r] = __float2bfloat16_rn((float)acc);
+                }
+            }
+
+            uint8_t *d_lo_q = nullptr, *d_up_q = nullptr, *d_xn_q = nullptr;
+            float *d_lo_sc = nullptr, *d_up_sc = nullptr, *d_xn_sc = nullptr;
+            __nv_bfloat16 *d_ref_up = nullptr, *d_sh_gw = nullptr;
+            uint8_t *d_fp8_ref = nullptr, *d_fp8_got = nullptr;
+            float *d_fp8_sc_ref = nullptr, *d_fp8_sc_got = nullptr;
+            __nv_bfloat16 *d_bf16_ref = nullptr, *d_bf16_got = nullptr;
+            float *d_sh_ref = nullptr, *d_sh_got = nullptr;
+            float *d_f32_ref = nullptr, *d_f32_got = nullptr;
+
+            auto upload = [](auto** p, const auto& v) {
+                assert(cudaMalloc(p, v.size() * sizeof(v[0])) == cudaSuccess);
+                assert(cudaMemcpy(*p, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice) == cudaSuccess);
+            };
+            upload(&d_lo_q, lo_q); upload(&d_up_q, up_q); upload(&d_xn_q, xn_q);
+            upload(&d_lo_sc, lo_sc); upload(&d_up_sc, up_sc); upload(&d_xn_sc, xn_sc);
+            upload(&d_ref_up, ref_up_bf16); upload(&d_sh_gw, sh_gw);
+
+            assert(cudaMalloc(&d_fp8_ref, (size_t)Tp * E) == cudaSuccess);
+            assert(cudaMalloc(&d_fp8_got, (size_t)Tp * E) == cudaSuccess);
+            assert(cudaMalloc(&d_fp8_sc_ref, Tp * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_fp8_sc_got, Tp * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_bf16_ref, (size_t)Tp * E * sizeof(__nv_bfloat16)) == cudaSuccess);
+            assert(cudaMalloc(&d_bf16_got, (size_t)Tp * E * sizeof(__nv_bfloat16)) == cudaSuccess);
+            assert(cudaMalloc(&d_sh_ref, Tp * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_sh_got, Tp * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_f32_ref, (size_t)Tp * E * sizeof(float)) == cudaSuccess);
+            assert(cudaMalloc(&d_f32_got, (size_t)Tp * E * sizeof(float)) == cudaSuccess);
+
+            qwen4::launch_hc_up_scale_mix_fused(
+                true, d_ref_up, d_up_sc, d_lo_sc, d_xn_q, d_xn_sc,
+                d_fp8_ref, d_fp8_sc_ref, d_bf16_ref, nullptr, nullptr, nullptr,
+                d_sh_gw, d_sh_ref, d_f32_ref, T, Tp, 0);
+            assert(qwen4::launch_hc_up_mix_prefill_fp8_tc(
+                d_lo_q, d_lo_sc, d_up_q, d_up_sc, d_xn_q, d_xn_sc,
+                d_fp8_got, d_fp8_sc_got, d_bf16_got, nullptr, nullptr, nullptr,
+                d_sh_gw, d_sh_got, d_f32_got, nullptr, T, Tp, E, rank, hc, 0));
+            assert(cudaDeviceSynchronize() == cudaSuccess);
+
+            std::vector<float> f32_ref((size_t)T * E), f32_got((size_t)T * E);
+            std::vector<__nv_bfloat16> bf16_ref((size_t)T * E), bf16_got((size_t)T * E);
+            std::vector<float> sh_ref(T), sh_got(T);
+            std::vector<uint8_t> fp8_ref((size_t)Tp * E), fp8_got((size_t)Tp * E);
+            std::vector<float> fp8_sc_ref(Tp), fp8_sc_got(Tp);
+            assert(cudaMemcpy(f32_ref.data(), d_f32_ref, f32_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(f32_got.data(), d_f32_got, f32_got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(bf16_ref.data(), d_bf16_ref, bf16_ref.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(bf16_got.data(), d_bf16_got, bf16_got.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(sh_ref.data(), d_sh_ref, T * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(sh_got.data(), d_sh_got, T * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(fp8_ref.data(), d_fp8_ref, fp8_ref.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(fp8_got.data(), d_fp8_got, fp8_got.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(fp8_sc_ref.data(), d_fp8_sc_ref, Tp * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(fp8_sc_got.data(), d_fp8_sc_got, Tp * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+            std::vector<float> b_ref_f(bf16_ref.size()), b_got_f(bf16_got.size());
+            for (size_t i = 0; i < bf16_ref.size(); ++i) {
+                b_ref_f[i] = __bfloat162float(bf16_ref[i]);
+                b_got_f[i] = __bfloat162float(bf16_got[i]);
+            }
+            std::vector<float> q_ref_f((size_t)T * E), q_got_f((size_t)T * E);
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t d = 0; d < E; ++d) {
+                    q_ref_f[(size_t)t * E + d] = dequant_e4m3(fp8_ref[(size_t)t * E + d]) * fp8_sc_ref[t];
+                    q_got_f[(size_t)t * E + d] = dequant_e4m3(fp8_got[(size_t)t * E + d]) * fp8_sc_got[t];
+                }
+            }
+            /* Also check scratch-FP32 path (dst_mixed_f32 == nullptr, tmp_bf16 != nullptr) produces exact fp8 & sh_gate! */
+            assert(qwen4::launch_hc_up_mix_prefill_fp8_tc(
+                d_lo_q, d_lo_sc, d_up_q, d_up_sc, d_xn_q, d_xn_sc,
+                d_fp8_got, d_fp8_sc_got, d_bf16_got, nullptr, nullptr, nullptr,
+                d_sh_gw, d_sh_got, nullptr, (__nv_bfloat16*)d_f32_got, T, Tp, E, rank, hc, 0));
+            assert(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<float> sh_tmp(T);
+            assert(cudaMemcpy(sh_tmp.data(), d_sh_got, T * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(fp8_got.data(), d_fp8_got, fp8_got.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(cudaMemcpy(fp8_sc_got.data(), d_fp8_sc_got, Tp * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            bool pad_zero = true;
+            for (uint32_t t = T; t < Tp; ++t) {
+                if (fp8_sc_got[t] != 1.0f) pad_zero = false;
+                for (uint32_t d = 0; d < E; ++d) if (fp8_got[(size_t)t * E + d] != 0u) pad_zero = false;
+            }
+
+            const float cos_f32  = cosine_sim(f32_got, f32_ref);
+            const float err_f32  = max_abs_diff(f32_got, f32_ref);
+            const float cos_bf16 = cosine_sim(b_got_f, b_ref_f);
+            const float err_bf16 = max_abs_diff(b_got_f, b_ref_f);
+            const float cos_fp8  = cosine_sim(q_got_f, q_ref_f);
+            const float cos_sh   = cosine_sim(sh_got, sh_ref);
+            const float err_sh   = max_abs_diff(sh_tmp, sh_ref);
+            printf("  9D Fused QMMA.16832 HC Up+Mix (T=%u,Tp=%u): f32_cos=%.7f (max=%.2e) bf16_cos=%.7f (max=%.2e) fp8_cos=%.7f sh_cos=%.7f (tmp_err=%.2e) pad=%s\n",
+                   T, Tp, cos_f32, err_f32, cos_bf16, err_bf16, cos_fp8, cos_sh, err_sh, pad_zero ? "OK" : "BAD");
+            if (cos_f32 < 0.99999f || err_f32 > 1e-2f || cos_bf16 < 0.99999f || cos_fp8 < 0.99999f || cos_sh < 0.99999f || err_sh > 1e-4f || !pad_zero) {
+                fprintf(stderr, "FAIL: 9D fused QMMA.16832 HC Up+Mix parity failed!\n");
+                return false;
+            }
+
+            cudaFree(d_lo_q); cudaFree(d_up_q); cudaFree(d_xn_q);
+            cudaFree(d_lo_sc); cudaFree(d_up_sc); cudaFree(d_xn_sc); cudaFree(d_ref_up); cudaFree(d_sh_gw);
+            cudaFree(d_fp8_ref); cudaFree(d_fp8_got); cudaFree(d_fp8_sc_ref); cudaFree(d_fp8_sc_got);
+            cudaFree(d_bf16_ref); cudaFree(d_bf16_got); cudaFree(d_sh_ref); cudaFree(d_sh_got);
+            cudaFree(d_f32_ref); cudaFree(d_f32_got);
+
+            if (cos_f32 < 0.99999f || err_f32 >= 1e-2f || cos_bf16 < 0.99999f || cos_fp8 < 0.9999f || cos_sh < 0.99999f || !pad_zero) {
+                fprintf(stderr, "FAIL: 9D Fused QMMA.16832 HC Up+Mix parity failed!\n");
                 return false;
             }
         }

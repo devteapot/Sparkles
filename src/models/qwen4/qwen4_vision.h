@@ -268,22 +268,30 @@ private:
  * ============================================================================ */
 
 struct Qwen4VisionBlockWeights {
-    const float*         norm1_w     = nullptr; /* [hidden_size] FP32 (exact from BF16) */
-    const float*         norm1_b     = nullptr; /* [hidden_size] FP32 */
-    const __nv_bfloat16* qkv_w       = nullptr; /* [3*hidden_size, hidden_size] BF16 */
-    const __nv_bfloat16* qkv_b       = nullptr; /* [3*hidden_size] BF16 (cublasLt epilogue) */
-    const __nv_bfloat16* proj_w      = nullptr; /* [hidden_size, hidden_size] BF16 */
-    const __nv_bfloat16* proj_b      = nullptr; /* [hidden_size] BF16 (cublasLt epilogue) */
-    const float*         norm2_w     = nullptr; /* [hidden_size] FP32 */
-    const float*         norm2_b     = nullptr; /* [hidden_size] FP32 */
-    const __nv_bfloat16* mlp_fc1_w   = nullptr; /* [intermediate, hidden_size] BF16 */
-    const __nv_bfloat16* mlp_fc1_b   = nullptr; /* [intermediate] BF16 (cublasLt epilogue) */
-    const __nv_bfloat16* mlp_fc2_w   = nullptr; /* [hidden_size, intermediate] BF16 */
-    const __nv_bfloat16* mlp_fc2_b   = nullptr; /* [hidden_size] BF16 (cublasLt epilogue) */
+    const float*         norm1_w       = nullptr; /* [hidden_size] FP32 (exact from BF16) */
+    const float*         norm1_b       = nullptr; /* [hidden_size] FP32 */
+    const __nv_bfloat16* qkv_w         = nullptr; /* [3*hidden_size, hidden_size] BF16 (null when use_fp8) */
+    const uint8_t*       qkv_w_fp8     = nullptr; /* [3*hidden_size, hidden_size] FP8 E4M3 */
+    const float*         qkv_w_sc      = nullptr; /* [3*hidden_size] FP32 per-row scale */
+    const __nv_bfloat16* qkv_b         = nullptr; /* [3*hidden_size] BF16 */
+    const __nv_bfloat16* proj_w        = nullptr; /* [hidden_size, hidden_size] BF16 (null when use_fp8) */
+    const uint8_t*       proj_w_fp8    = nullptr; /* [hidden_size, hidden_size] FP8 E4M3 */
+    const float*         proj_w_sc     = nullptr; /* [hidden_size] FP32 per-row scale */
+    const __nv_bfloat16* proj_b        = nullptr; /* [hidden_size] BF16 */
+    const float*         norm2_w       = nullptr; /* [hidden_size] FP32 */
+    const float*         norm2_b       = nullptr; /* [hidden_size] FP32 */
+    const __nv_bfloat16* mlp_fc1_w     = nullptr; /* [intermediate, hidden_size] BF16 (null when use_fp8) */
+    const uint8_t*       mlp_fc1_w_fp8 = nullptr; /* [intermediate, hidden_size] FP8 E4M3 */
+    const float*         mlp_fc1_w_sc  = nullptr; /* [intermediate] FP32 per-row scale */
+    const __nv_bfloat16* mlp_fc1_b     = nullptr; /* [intermediate] BF16 */
+    const __nv_bfloat16* mlp_fc2_w     = nullptr; /* [hidden_size, intermediate] BF16 (null when use_fp8) */
+    const uint8_t*       mlp_fc2_w_fp8 = nullptr; /* [hidden_size, intermediate] FP8 E4M3 */
+    const float*         mlp_fc2_w_sc  = nullptr; /* [hidden_size] FP32 per-row scale */
+    const __nv_bfloat16* mlp_fc2_b     = nullptr; /* [hidden_size] BF16 */
 };
 
 struct Q4VisLtAlgoKey {
-    uint32_t op_kind = 0u; /* 0=BIAS(beta=0), 1=GELU_BIAS(beta=0), 2=BIAS(beta=1) */
+    uint32_t op_kind = 0u; /* 0=BIAS(beta=0), 1=GELU_BIAS(beta=0), 2=BIAS(beta=1), 3=FP8_RAW */
     uint32_t m_out   = 0u;
     uint32_t n_rows  = 0u;
     uint32_t k_in    = 0u;
@@ -307,9 +315,10 @@ struct Q4VisLtAlgoKeyHash {
 };
 
 struct Q4VisLtAlgoEntry {
-    bool                 has_algo   = false;
-    bool                 gelu_fused = false;
-    bool                 bias_fused = true;
+    bool                 has_algo    = false;
+    bool                 gelu_fused  = false;
+    bool                 bias_fused  = true;
+    bool                 out_is_bf16 = true;
     cublasLtMatmulAlgo_t algo{};
 };
 
@@ -323,7 +332,8 @@ struct Q4VisGraphEntry {
 
 struct Qwen4VisionEncoder {
     Qwen4VisionConfig cfg{};
-    bool              loaded = false;
+    bool              loaded  = false;
+    bool              use_fp8 = false;
 
     /* Single contiguous cudaMalloc slab holding all weights (256-byte aligned per tensor) */
     void*  d_weight_slab     = nullptr;
@@ -335,12 +345,15 @@ struct Qwen4VisionEncoder {
 
     std::vector<Qwen4VisionBlockWeights> blocks;
 
-    const float*         d_merger_norm_w = nullptr; /* [hidden_size] FP32 */
-    const float*         d_merger_norm_b = nullptr; /* [hidden_size] FP32 */
-    const __nv_bfloat16* d_merger_fc1_w  = nullptr; /* [merged_dim, merged_dim] BF16 */
-    const __nv_bfloat16* d_merger_fc1_b  = nullptr; /* [merged_dim] BF16 */
-    const __nv_bfloat16* d_merger_fc2_w  = nullptr; /* [out_hidden_size, merged_dim] BF16 */
-    const __nv_bfloat16* d_merger_fc2_b  = nullptr; /* [out_hidden_size] BF16 */
+    const float*         d_merger_norm_w    = nullptr; /* [hidden_size] FP32 */
+    const float*         d_merger_norm_b    = nullptr; /* [hidden_size] FP32 */
+    const __nv_bfloat16* d_merger_fc1_w     = nullptr; /* [merged_dim, merged_dim] BF16 (null when use_fp8) */
+    const uint8_t*       d_merger_fc1_w_fp8 = nullptr; /* [merged_dim, merged_dim] FP8 E4M3 */
+    const float*         d_merger_fc1_w_sc  = nullptr; /* [merged_dim] FP32 per-row scale */
+    const __nv_bfloat16* d_merger_fc1_b     = nullptr; /* [merged_dim] BF16 */
+    const __nv_bfloat16* d_merger_fc2_w     = nullptr; /* [out_hidden_size, merged_dim] BF16 */
+    const __nv_bfloat16* d_merger_fc2_b     = nullptr; /* [out_hidden_size] BF16 */
+    const float*         d_lt_one_f32       = nullptr; /* Device scalar 1.0f inside d_weight_slab (when use_fp8) */
 
     /* Lazy dynamic scratch buffers (grown on demand up to Q4VIS_MAX_PATCHES; zero FP32 GEMM buf!) */
     uint32_t       scratch_cap_patches = 0u;
@@ -352,6 +365,12 @@ struct Qwen4VisionEncoder {
     float*         d_rope_sin_f32      = nullptr;
     void*          d_lt_workspace      = nullptr;
     size_t         lt_workspace_bytes  = 0u;
+    /* FP8 dynamic scratch (allocated only when use_fp8 == true) */
+    uint8_t*       d_act_fp8           = nullptr;
+    float*         d_act_sc_f32        = nullptr; /* Two ping-pong buffers of act_sc_stride floats each */
+    size_t         act_sc_stride       = 0u;
+    float*         d_fp8_raw_f32       = nullptr; /* Lazy fallback only if cuBLASLt FP8 selects FP32 output */
+    size_t         fp8_raw_f32_bytes   = 0u;
 
     cublasHandle_t   cublas         = nullptr;
     bool             owns_cublas    = false;
@@ -369,13 +388,15 @@ struct Qwen4VisionEncoder {
     VisionEmbedCache cache;
 };
 
-/* Load Q4VIS1 binary sidecar, verify magic/size/alignment/CRC32, and upload to GPU. */
+/* Load Q4VIS1 binary sidecar, verify magic/size/alignment/CRC32, and upload to GPU.
+ * When use_fp8 == true, applies on-GPU per-row FP8 E4M3 quantization to the 108 block GEMMs and merger.fc1. */
 bool qwen4_vision_load(
     Qwen4VisionEncoder* enc,
     const char* q4vis_path,
     cublasHandle_t shared_cublas = nullptr,
     std::string* err = nullptr,
-    cublasLtHandle_t shared_cublas_lt = nullptr);
+    cublasLtHandle_t shared_cublas_lt = nullptr,
+    bool use_fp8 = false);
 
 /* Release all GPU weights, scratch, cache, and owned cuBLAS handle. */
 void qwen4_vision_free(Qwen4VisionEncoder* enc);

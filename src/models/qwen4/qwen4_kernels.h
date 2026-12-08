@@ -158,6 +158,10 @@ struct ServingBatchMtpInput {
     uint32_t pos0[MAX_BATCH_MTP];
     uint32_t slot_ids[MAX_BATCH_MTP];
     int32_t  rope_delta[MAX_BATCH_MTP];
+    uint32_t draft_vocab_limit;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
 };
 
 struct BatchMtpCycleState {
@@ -171,7 +175,7 @@ struct MtpCycleInput {
     int32_t  cur_tok;
     uint32_t pos0;
     int32_t  rope_delta;
-    uint32_t pad1;
+    uint32_t draft_vocab_limit;
 };
 
 struct MtpCycleState {
@@ -326,7 +330,7 @@ bool launch_pruned_lm_head_argmax(
     const float4* d_meta01, const float4* d_meta23, const float2* d_r2_wn,
     const float* d_mu, const uint8_t* w_data, const float* w_scales,
     const float* d_h, uint32_t M, uint32_t V, uint32_t V_full, cudaStream_t stream,
-    bool force_tc = false);
+    bool force_tc = false, const uint32_t* d_V_limit = nullptr);
 
 /* Batched Speculative Decoding (B in [2, 8], MTP-1) CUDA-Graph-safe helpers (in kernels_decode.cu) */
 void launch_batch_mtp_init_cycle(
@@ -1017,6 +1021,18 @@ void launch_hc_up_scale_mix_fused(
     const __nv_bfloat16* sh_gate_w, float* dst_sh_gate_logit,
     float* dst_mixed_f32,
     uint32_t T, uint32_t Tp, cudaStream_t stream);
+
+bool launch_hc_up_mix_prefill_fp8_tc(
+    const uint8_t* lo_fp8, const float* lo_sc,
+    const uint8_t* up_w_data, const float* up_w_scales,
+    const uint8_t* xn_fp8, const float* xn_scales,
+    uint8_t* dst_fp8, float* dst_fp8_sc,
+    __nv_bfloat16* dst_bf16,
+    uint8_t* dst_nvfp4_q, uint8_t* dst_nvfp4_sf, float* dst_nvfp4_gsc,
+    const __nv_bfloat16* sh_gate_w, float* dst_sh_gate_logit,
+    float* dst_mixed_f32,
+    __nv_bfloat16* tmp_bf16,
+    uint32_t T, uint32_t Tp, uint32_t E, uint32_t rank, uint32_t hc, cudaStream_t stream);
 
 void launch_hc_mix_rows(
     float* d_mixed, const float* d_up, const float* d_xn,

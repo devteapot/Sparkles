@@ -700,6 +700,22 @@ __device__ __forceinline__ float vis_block_sum(float v, float* smem) {
     return smem[0];
 }
 
+__device__ __forceinline__ float vis_block_max(float v, float* smem) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
+    v = vis_warp_max(v);
+    if (lane == 0u) smem[warp] = v;
+    __syncthreads();
+    if (warp == 0u) {
+        float acc = (lane < nwarps) ? smem[lane] : 0.0f;
+        acc = vis_warp_max(acc);
+        if (lane == 0u) smem[0] = acc;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
 __device__ __forceinline__ void vis_ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr)
 {
@@ -1653,6 +1669,933 @@ __global__ void q4vis_flash_attn_generic_kernel(
     }
 }
 
+/* ============================================================================
+ * W8A8 FP8 E4M3 Kernels (0 Spills, 0 Races, 0 Initcheck Errors)
+ * ============================================================================ */
+
+/* 1-Pass register-cached BF16 -> per-row/per-token FP8 E4M3 + FP32 scale.
+ * Used both on-load for weight quantization (N_pad == N) and at runtime for
+ * attn.proj & merger.fc1 activations (zeroes padded rows [N, N_pad)). */
+template <uint32_t THREADS>
+__global__ void q4vis_bf16_to_fp8_pertoken_vec_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_fp8,
+    float* __restrict__ dst_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t cols)
+{
+    const uint32_t r = blockIdx.x;
+    if (r >= N_pad) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nvec = cols >> 3;
+    uint2* dst_vec = reinterpret_cast<uint2*>(dst_fp8 + static_cast<size_t>(r) * cols);
+    const bool has0 = (tid < nvec);
+    const bool has1 = ((tid + THREADS) < nvec);
+
+    if (r >= N) {
+        if (has0) dst_vec[tid] = make_uint2(0u, 0u);
+        if (has1) dst_vec[tid + THREADS] = make_uint2(0u, 0u);
+        if (tid == 0u) dst_scale[r] = 0.0f;
+        return;
+    }
+
+    __shared__ float smem_a[THREADS >> 5];
+    const uint4* src_vec = reinterpret_cast<const uint4*>(src + static_cast<size_t>(r) * cols);
+
+    float v0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float v1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (has0) {
+        const uint4 u = src_vec[tid];
+        v0[0] = sparkles::sm121::bf16x2_lo_f32(u.x);
+        v0[1] = sparkles::sm121::bf16x2_hi_f32(u.x);
+        v0[2] = sparkles::sm121::bf16x2_lo_f32(u.y);
+        v0[3] = sparkles::sm121::bf16x2_hi_f32(u.y);
+        v0[4] = sparkles::sm121::bf16x2_lo_f32(u.z);
+        v0[5] = sparkles::sm121::bf16x2_hi_f32(u.z);
+        v0[6] = sparkles::sm121::bf16x2_lo_f32(u.w);
+        v0[7] = sparkles::sm121::bf16x2_hi_f32(u.w);
+    }
+    if (has1) {
+        const uint4 u = src_vec[tid + THREADS];
+        v1[0] = sparkles::sm121::bf16x2_lo_f32(u.x);
+        v1[1] = sparkles::sm121::bf16x2_hi_f32(u.x);
+        v1[2] = sparkles::sm121::bf16x2_lo_f32(u.y);
+        v1[3] = sparkles::sm121::bf16x2_hi_f32(u.y);
+        v1[4] = sparkles::sm121::bf16x2_lo_f32(u.z);
+        v1[5] = sparkles::sm121::bf16x2_hi_f32(u.z);
+        v1[6] = sparkles::sm121::bf16x2_lo_f32(u.w);
+        v1[7] = sparkles::sm121::bf16x2_hi_f32(u.w);
+    }
+
+    float local_max = 0.0f;
+    if (has0) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) local_max = fmaxf(local_max, fabsf(v0[k]));
+    }
+    if (has1) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) local_max = fmaxf(local_max, fabsf(v1[k]));
+    }
+
+    const float row_max   = vis_block_max(local_max, smem_a);
+    const float scale     = fmaxf(row_max * (1.0f / 448.0f), 1e-12f);
+    const float inv_scale = 1.0f / scale;
+    if (tid == 0u) dst_scale[r] = scale;
+
+    if (has0) {
+        const uint32_t q0 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v0[0] * inv_scale, v0[1] * inv_scale, v0[2] * inv_scale, v0[3] * inv_scale));
+        const uint32_t q1 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v0[4] * inv_scale, v0[5] * inv_scale, v0[6] * inv_scale, v0[7] * inv_scale));
+        dst_vec[tid] = make_uint2(q0, q1);
+    }
+    if (has1) {
+        const uint32_t q0 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v1[0] * inv_scale, v1[1] * inv_scale, v1[2] * inv_scale, v1[3] * inv_scale));
+        const uint32_t q1 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v1[4] * inv_scale, v1[5] * inv_scale, v1[6] * inv_scale, v1[7] * inv_scale));
+        dst_vec[tid + THREADS] = make_uint2(q0, q1);
+    }
+}
+
+/* Generic 2-pass BF16 -> FP8 E4M3 fallback for cols > 8192 or cols % 8 != 0. */
+__global__ void q4vis_bf16_to_fp8_pertoken_generic_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_fp8,
+    float* __restrict__ dst_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t cols)
+{
+    const uint32_t r = blockIdx.x;
+    if (r >= N_pad) return;
+
+    uint8_t* dst_row = dst_fp8 + static_cast<size_t>(r) * cols;
+    if (r >= N) {
+        for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) dst_row[c] = 0u;
+        if (threadIdx.x == 0u) dst_scale[r] = 0.0f;
+        return;
+    }
+
+    __shared__ float smem_a[8];
+    const __nv_bfloat16* src_row = src + static_cast<size_t>(r) * cols;
+    float local_max = 0.0f;
+    for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        local_max = fmaxf(local_max, fabsf(__bfloat162float(src_row[c])));
+    }
+    const float row_max   = vis_block_max(local_max, smem_a);
+    const float scale     = fmaxf(row_max * (1.0f / 448.0f), 1e-12f);
+    const float inv_scale = 1.0f / scale;
+    if (threadIdx.x == 0u) dst_scale[r] = scale;
+
+    for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        dst_row[c] = sparkles::sm121::dev_float_to_e4m3_rn(__bfloat162float(src_row[c]) * inv_scale);
+    }
+}
+
+/* 1-Pass Register-Cached FP32 LayerNorm + Per-Token FP8 E4M3 Quantization. */
+__global__ void q4vis_layernorm_vec128_fp8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t D,
+    float eps)
+{
+    const uint32_t p = blockIdx.x;
+    if (p >= N_pad) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nvec = D >> 3;
+    uint2* out_vec = reinterpret_cast<uint2*>(out_fp8 + static_cast<size_t>(p) * D);
+    const bool has0 = (tid < nvec);
+    const bool has1 = ((tid + 128u) < nvec);
+
+    if (p >= N) {
+        if (has0) out_vec[tid] = make_uint2(0u, 0u);
+        if (has1) out_vec[tid + 128u] = make_uint2(0u, 0u);
+        if (tid == 0u) out_scale[p] = 0.0f;
+        return;
+    }
+
+    __shared__ float smem_m[4];
+    __shared__ float smem_v[4];
+    __shared__ float smem_a[4];
+
+    const uint4* x_vec = reinterpret_cast<const uint4*>(x + static_cast<size_t>(p) * D);
+
+    float v0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float v1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float sum = 0.0f;
+    if (has0) {
+        const uint4 u = x_vec[tid];
+        v0[0] = sparkles::sm121::bf16x2_lo_f32(u.x);
+        v0[1] = sparkles::sm121::bf16x2_hi_f32(u.x);
+        v0[2] = sparkles::sm121::bf16x2_lo_f32(u.y);
+        v0[3] = sparkles::sm121::bf16x2_hi_f32(u.y);
+        v0[4] = sparkles::sm121::bf16x2_lo_f32(u.z);
+        v0[5] = sparkles::sm121::bf16x2_hi_f32(u.z);
+        v0[6] = sparkles::sm121::bf16x2_lo_f32(u.w);
+        v0[7] = sparkles::sm121::bf16x2_hi_f32(u.w);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum += v0[k];
+    }
+    if (has1) {
+        const uint4 u = x_vec[tid + 128u];
+        v1[0] = sparkles::sm121::bf16x2_lo_f32(u.x);
+        v1[1] = sparkles::sm121::bf16x2_hi_f32(u.x);
+        v1[2] = sparkles::sm121::bf16x2_lo_f32(u.y);
+        v1[3] = sparkles::sm121::bf16x2_hi_f32(u.y);
+        v1[4] = sparkles::sm121::bf16x2_lo_f32(u.z);
+        v1[5] = sparkles::sm121::bf16x2_hi_f32(u.z);
+        v1[6] = sparkles::sm121::bf16x2_lo_f32(u.w);
+        v1[7] = sparkles::sm121::bf16x2_hi_f32(u.w);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum += v1[k];
+    }
+
+    const float inv_D = 1.0f / static_cast<float>(D);
+    const float mean  = vis_block_sum(sum, smem_m) * inv_D;
+
+    float var_sum = 0.0f;
+    if (has0) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float diff = v0[k] - mean;
+            var_sum = fmaf(diff, diff, var_sum);
+        }
+    }
+    if (has1) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float diff = v1[k] - mean;
+            var_sum = fmaf(diff, diff, var_sum);
+        }
+    }
+
+    const float inv_std = rsqrtf(vis_block_sum(var_sum, smem_v) * inv_D + eps);
+
+    auto apply_affine = [&](uint32_t vec_idx, float (&vals)[8]) {
+        const uint32_t d_base = vec_idx << 3;
+        const float4 w0 = *reinterpret_cast<const float4*>(w + d_base);
+        const float4 w1 = *reinterpret_cast<const float4*>(w + d_base + 4u);
+        const float4 b0 = *reinterpret_cast<const float4*>(b + d_base);
+        const float4 b1 = *reinterpret_cast<const float4*>(b + d_base + 4u);
+        vals[0] = fmaf((vals[0] - mean) * inv_std, w0.x, b0.x);
+        vals[1] = fmaf((vals[1] - mean) * inv_std, w0.y, b0.y);
+        vals[2] = fmaf((vals[2] - mean) * inv_std, w0.z, b0.z);
+        vals[3] = fmaf((vals[3] - mean) * inv_std, w0.w, b0.w);
+        vals[4] = fmaf((vals[4] - mean) * inv_std, w1.x, b1.x);
+        vals[5] = fmaf((vals[5] - mean) * inv_std, w1.y, b1.y);
+        vals[6] = fmaf((vals[6] - mean) * inv_std, w1.z, b1.z);
+        vals[7] = fmaf((vals[7] - mean) * inv_std, w1.w, b1.w);
+    };
+
+    if (has0) apply_affine(tid, v0);
+    if (has1) apply_affine(tid + 128u, v1);
+
+    float local_max = 0.0f;
+    if (has0) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) local_max = fmaxf(local_max, fabsf(v0[k]));
+    }
+    if (has1) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) local_max = fmaxf(local_max, fabsf(v1[k]));
+    }
+
+    const float row_max   = vis_block_max(local_max, smem_a);
+    const float scale     = fmaxf(row_max * (1.0f / 448.0f), 1e-12f);
+    const float inv_scale = 1.0f / scale;
+    if (tid == 0u) out_scale[p] = scale;
+
+    if (has0) {
+        const uint32_t q0 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v0[0] * inv_scale, v0[1] * inv_scale, v0[2] * inv_scale, v0[3] * inv_scale));
+        const uint32_t q1 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v0[4] * inv_scale, v0[5] * inv_scale, v0[6] * inv_scale, v0[7] * inv_scale));
+        out_vec[tid] = make_uint2(q0, q1);
+    }
+    if (has1) {
+        const uint32_t q0 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v1[0] * inv_scale, v1[1] * inv_scale, v1[2] * inv_scale, v1[3] * inv_scale));
+        const uint32_t q1 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v1[4] * inv_scale, v1[5] * inv_scale, v1[6] * inv_scale, v1[7] * inv_scale));
+        out_vec[tid + 128u] = make_uint2(q0, q1);
+    }
+}
+
+/* Generic LayerNorm + Per-Token FP8 fallback for D > 2048 or D % 8 != 0. */
+__global__ void q4vis_layernorm_generic_fp8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t D,
+    float eps)
+{
+    const uint32_t p = blockIdx.x;
+    if (p >= N_pad) return;
+
+    uint8_t* out_row = out_fp8 + static_cast<size_t>(p) * D;
+    if (p >= N) {
+        for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) out_row[d] = 0u;
+        if (threadIdx.x == 0u) out_scale[p] = 0.0f;
+        return;
+    }
+
+    __shared__ float smem_m[8];
+    __shared__ float smem_v[8];
+    __shared__ float smem_a[8];
+    const __nv_bfloat16* x_row = x + static_cast<size_t>(p) * D;
+
+    float sum = 0.0f;
+    for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) sum += __bfloat162float(x_row[d]);
+    const float mean = vis_block_sum(sum, smem_m) / static_cast<float>(D);
+
+    float var_sum = 0.0f;
+    for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float diff = __bfloat162float(x_row[d]) - mean;
+        var_sum = fmaf(diff, diff, var_sum);
+    }
+    const float inv_std = rsqrtf(vis_block_sum(var_sum, smem_v) / static_cast<float>(D) + eps);
+
+    float local_max = 0.0f;
+    for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float y = fmaf((__bfloat162float(x_row[d]) - mean) * inv_std, w[d], b[d]);
+        local_max = fmaxf(local_max, fabsf(y));
+    }
+    const float row_max   = vis_block_max(local_max, smem_a);
+    const float scale     = fmaxf(row_max * (1.0f / 448.0f), 1e-12f);
+    const float inv_scale = 1.0f / scale;
+    if (threadIdx.x == 0u) out_scale[p] = scale;
+
+    for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float y = fmaf((__bfloat162float(x_row[d]) - mean) * inv_std, w[d], b[d]);
+        out_row[d] = sparkles::sm121::dev_float_to_e4m3_rn(y * inv_scale);
+    }
+}
+
+/* Fused FP8 GEMM Scale + Bias + Residual-Add + LayerNorm + Per-Token FP8 Quant!
+ * Bit-exact with unfused residual-add + LayerNorm-FP8 (eliminates 53 DRAM passes across 27 blocks). */
+template <bool RAW_IS_BF16>
+__global__ void q4vis_fp8_res_layernorm_vec128_fp8_kernel(
+    const void* __restrict__ raw_out,
+    const float* __restrict__ prev_x_scale,
+    const float* __restrict__ prev_w_scale,
+    const __nv_bfloat16* __restrict__ prev_bias,
+    __nv_bfloat16* __restrict__ x_res,
+    const float* __restrict__ ln_w,
+    const float* __restrict__ ln_b,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t D,
+    float eps)
+{
+    const uint32_t p = blockIdx.x;
+    if (p >= N_pad) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nvec = D >> 3;
+    uint2* out_vec = reinterpret_cast<uint2*>(out_fp8 + static_cast<size_t>(p) * D);
+    const bool has0 = (tid < nvec);
+    const bool has1 = ((tid + 128u) < nvec);
+
+    if (p >= N) {
+        if (has0) out_vec[tid] = make_uint2(0u, 0u);
+        if (has1) out_vec[tid + 128u] = make_uint2(0u, 0u);
+        if (tid == 0u) out_scale[p] = 0.0f;
+        return;
+    }
+
+    __shared__ float smem_m[4];
+    __shared__ float smem_v[4];
+    __shared__ float smem_a[4];
+
+    const float xsc = prev_x_scale[p];
+    uint4* x_vec    = reinterpret_cast<uint4*>(x_res + static_cast<size_t>(p) * D);
+
+    float v0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float v1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float sum = 0.0f;
+
+    auto load_res_add = [&](uint32_t vec_idx, float (&vals)[8]) {
+        const uint32_t d_base = vec_idx << 3;
+        const float4 ws0 = *reinterpret_cast<const float4*>(prev_w_scale + d_base);
+        const float4 ws1 = *reinterpret_cast<const float4*>(prev_w_scale + d_base + 4u);
+        const uint4  bv  = *reinterpret_cast<const uint4*>(prev_bias + d_base);
+        const uint4  rv  = x_vec[vec_idx];
+
+        float r0, r1, r2, r3, r4, r5, r6, r7;
+        if constexpr (RAW_IS_BF16) {
+            const uint4 raw_u = reinterpret_cast<const uint4*>(
+                reinterpret_cast<const __nv_bfloat16*>(raw_out) + static_cast<size_t>(p) * D)[vec_idx];
+            r0 = sparkles::sm121::bf16x2_lo_f32(raw_u.x);
+            r1 = sparkles::sm121::bf16x2_hi_f32(raw_u.x);
+            r2 = sparkles::sm121::bf16x2_lo_f32(raw_u.y);
+            r3 = sparkles::sm121::bf16x2_hi_f32(raw_u.y);
+            r4 = sparkles::sm121::bf16x2_lo_f32(raw_u.z);
+            r5 = sparkles::sm121::bf16x2_hi_f32(raw_u.z);
+            r6 = sparkles::sm121::bf16x2_lo_f32(raw_u.w);
+            r7 = sparkles::sm121::bf16x2_hi_f32(raw_u.w);
+        } else {
+            const float* raw_p = reinterpret_cast<const float*>(raw_out) + static_cast<size_t>(p) * D + d_base;
+            const float4 rf0 = *reinterpret_cast<const float4*>(raw_p);
+            const float4 rf1 = *reinterpret_cast<const float4*>(raw_p + 4u);
+            r0 = rf0.x; r1 = rf0.y; r2 = rf0.z; r3 = rf0.w;
+            r4 = rf1.x; r5 = rf1.y; r6 = rf1.z; r7 = rf1.w;
+        }
+
+        const __nv_bfloat162 o0 = __floats2bfloat162_rn(
+            fmaf(r0, xsc * ws0.x, sparkles::sm121::bf16x2_lo_f32(bv.x)) + sparkles::sm121::bf16x2_lo_f32(rv.x),
+            fmaf(r1, xsc * ws0.y, sparkles::sm121::bf16x2_hi_f32(bv.x)) + sparkles::sm121::bf16x2_hi_f32(rv.x));
+        const __nv_bfloat162 o1 = __floats2bfloat162_rn(
+            fmaf(r2, xsc * ws0.z, sparkles::sm121::bf16x2_lo_f32(bv.y)) + sparkles::sm121::bf16x2_lo_f32(rv.y),
+            fmaf(r3, xsc * ws0.w, sparkles::sm121::bf16x2_hi_f32(bv.y)) + sparkles::sm121::bf16x2_hi_f32(rv.y));
+        const __nv_bfloat162 o2 = __floats2bfloat162_rn(
+            fmaf(r4, xsc * ws1.x, sparkles::sm121::bf16x2_lo_f32(bv.z)) + sparkles::sm121::bf16x2_lo_f32(rv.z),
+            fmaf(r5, xsc * ws1.y, sparkles::sm121::bf16x2_hi_f32(bv.z)) + sparkles::sm121::bf16x2_hi_f32(rv.z));
+        const __nv_bfloat162 o3 = __floats2bfloat162_rn(
+            fmaf(r6, xsc * ws1.z, sparkles::sm121::bf16x2_lo_f32(bv.w)) + sparkles::sm121::bf16x2_lo_f32(rv.w),
+            fmaf(r7, xsc * ws1.w, sparkles::sm121::bf16x2_hi_f32(bv.w)) + sparkles::sm121::bf16x2_hi_f32(rv.w));
+        const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&o0);
+        const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&o1);
+        const uint32_t u2 = *reinterpret_cast<const uint32_t*>(&o2);
+        const uint32_t u3 = *reinterpret_cast<const uint32_t*>(&o3);
+        x_vec[vec_idx] = make_uint4(u0, u1, u2, u3);
+
+        vals[0] = sparkles::sm121::bf16x2_lo_f32(u0);
+        vals[1] = sparkles::sm121::bf16x2_hi_f32(u0);
+        vals[2] = sparkles::sm121::bf16x2_lo_f32(u1);
+        vals[3] = sparkles::sm121::bf16x2_hi_f32(u1);
+        vals[4] = sparkles::sm121::bf16x2_lo_f32(u2);
+        vals[5] = sparkles::sm121::bf16x2_hi_f32(u2);
+        vals[6] = sparkles::sm121::bf16x2_lo_f32(u3);
+        vals[7] = sparkles::sm121::bf16x2_hi_f32(u3);
+
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum += vals[k];
+    };
+
+    if (has0) load_res_add(tid, v0);
+    if (has1) load_res_add(tid + 128u, v1);
+
+    const float inv_D = 1.0f / static_cast<float>(D);
+    const float mean  = vis_block_sum(sum, smem_m) * inv_D;
+
+    float var_sum = 0.0f;
+    if (has0) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float diff = v0[k] - mean;
+            var_sum = fmaf(diff, diff, var_sum);
+        }
+    }
+    if (has1) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float diff = v1[k] - mean;
+            var_sum = fmaf(diff, diff, var_sum);
+        }
+    }
+
+    const float inv_std = rsqrtf(vis_block_sum(var_sum, smem_v) * inv_D + eps);
+
+    auto apply_ln = [&](uint32_t vec_idx, float (&vals)[8]) {
+        const uint32_t d_base = vec_idx << 3;
+        const float4 w0 = *reinterpret_cast<const float4*>(ln_w + d_base);
+        const float4 w1 = *reinterpret_cast<const float4*>(ln_w + d_base + 4u);
+        const float4 b0 = *reinterpret_cast<const float4*>(ln_b + d_base);
+        const float4 b1 = *reinterpret_cast<const float4*>(ln_b + d_base + 4u);
+        vals[0] = fmaf((vals[0] - mean) * inv_std, w0.x, b0.x);
+        vals[1] = fmaf((vals[1] - mean) * inv_std, w0.y, b0.y);
+        vals[2] = fmaf((vals[2] - mean) * inv_std, w0.z, b0.z);
+        vals[3] = fmaf((vals[3] - mean) * inv_std, w0.w, b0.w);
+        vals[4] = fmaf((vals[4] - mean) * inv_std, w1.x, b1.x);
+        vals[5] = fmaf((vals[5] - mean) * inv_std, w1.y, b1.y);
+        vals[6] = fmaf((vals[6] - mean) * inv_std, w1.z, b1.z);
+        vals[7] = fmaf((vals[7] - mean) * inv_std, w1.w, b1.w);
+    };
+
+    if (has0) apply_ln(tid, v0);
+    if (has1) apply_ln(tid + 128u, v1);
+
+    float local_max = 0.0f;
+    if (has0) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) local_max = fmaxf(local_max, fabsf(v0[k]));
+    }
+    if (has1) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) local_max = fmaxf(local_max, fabsf(v1[k]));
+    }
+
+    const float row_max   = vis_block_max(local_max, smem_a);
+    const float scale     = fmaxf(row_max * (1.0f / 448.0f), 1e-12f);
+    const float inv_scale = 1.0f / scale;
+    if (tid == 0u) out_scale[p] = scale;
+
+    if (has0) {
+        const uint32_t q0 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v0[0] * inv_scale, v0[1] * inv_scale, v0[2] * inv_scale, v0[3] * inv_scale));
+        const uint32_t q1 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v0[4] * inv_scale, v0[5] * inv_scale, v0[6] * inv_scale, v0[7] * inv_scale));
+        out_vec[tid] = make_uint2(q0, q1);
+    }
+    if (has1) {
+        const uint32_t q0 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v1[0] * inv_scale, v1[1] * inv_scale, v1[2] * inv_scale, v1[3] * inv_scale));
+        const uint32_t q1 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v1[4] * inv_scale, v1[5] * inv_scale, v1[6] * inv_scale, v1[7] * inv_scale));
+        out_vec[tid + 128u] = make_uint2(q0, q1);
+    }
+}
+
+/* Fused QKV FP8 Epilogue (scale + bias) + Split + 2D RoPE for production HD=72 (288 threads/CTA). */
+template <bool RAW_IS_BF16>
+__global__ void q4vis_qkv_scale_bias_split_rope_hd72_kernel(
+    const void* __restrict__ qkv_raw,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ w_scale,
+    const __nv_bfloat16* __restrict__ bias,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ k_out,
+    __nv_bfloat16* __restrict__ v_out,
+    uint32_t N,
+    uint32_t NH)
+{
+    constexpr uint32_t HD      = 72u;
+    constexpr uint32_t HALF_HD = 36u;
+    const uint32_t tid         = threadIdx.x;
+    const uint32_t pair_local  = tid / HALF_HD;
+    const uint32_t i           = tid - pair_local * HALF_HD;
+    const uint32_t pair_idx    = blockIdx.x * 8u + pair_local;
+    const uint32_t total_pairs = N * NH;
+    if (pair_idx >= total_pairs) return;
+
+    const uint32_t p     = pair_idx / NH;
+    const uint32_t h     = pair_idx - p * NH;
+    const uint32_t D     = NH * HD;
+    const size_t base    = static_cast<size_t>(p) * (3u * D);
+    const uint32_t h_off = h * HD;
+    const uint32_t d0    = i;
+    const uint32_t d1    = i + HALF_HD;
+
+    const float xsc = x_scale[p];
+    const float c   = cos_tab[static_cast<size_t>(p) * HALF_HD + i];
+    const float s   = sin_tab[static_cast<size_t>(p) * HALF_HD + i];
+
+    auto load_scaled = [&](uint32_t col) -> float {
+        const size_t idx = base + col;
+        const float raw = RAW_IS_BF16
+            ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(qkv_raw)[idx])
+            : reinterpret_cast<const float*>(qkv_raw)[idx];
+        return fmaf(raw, xsc * w_scale[col], __bfloat162float(bias[col]));
+    };
+
+    const size_t out_off = (static_cast<size_t>(h) * N + p) * HD;
+
+    const float q0 = load_scaled(h_off + d0);
+    const float q1 = load_scaled(h_off + d1);
+    q_out[out_off + d0] = __float2bfloat16_rn(fmaf(q0, c, -q1 * s));
+    q_out[out_off + d1] = __float2bfloat16_rn(fmaf(q1, c,  q0 * s));
+
+    const uint32_t k_off = D + h_off;
+    const float k0 = load_scaled(k_off + d0);
+    const float k1 = load_scaled(k_off + d1);
+    k_out[out_off + d0] = __float2bfloat16_rn(fmaf(k0, c, -k1 * s));
+    k_out[out_off + d1] = __float2bfloat16_rn(fmaf(k1, c,  k0 * s));
+
+    const uint32_t v_off = 2u * D + h_off;
+    v_out[out_off + d0] = __float2bfloat16_rn(load_scaled(v_off + d0));
+    v_out[out_off + d1] = __float2bfloat16_rn(load_scaled(v_off + d1));
+}
+
+/* Generic fused QKV FP8 Epilogue + Split + 2D RoPE (for HD != 72). */
+template <bool RAW_IS_BF16>
+__global__ void q4vis_qkv_scale_bias_split_rope_generic_kernel(
+    const void* __restrict__ qkv_raw,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ w_scale,
+    const __nv_bfloat16* __restrict__ bias,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ k_out,
+    __nv_bfloat16* __restrict__ v_out,
+    uint32_t N,
+    uint32_t NH,
+    uint32_t HD)
+{
+    const uint32_t p = blockIdx.x;
+    const uint32_t h = blockIdx.y;
+    const uint32_t half_hd = HD >> 1;
+    const uint32_t i = threadIdx.x;
+    if (p >= N || h >= NH || i >= half_hd) return;
+
+    const uint32_t D     = NH * HD;
+    const size_t base    = static_cast<size_t>(p) * (3u * D);
+    const uint32_t h_off = h * HD;
+    const uint32_t d0    = i;
+    const uint32_t d1    = i + half_hd;
+
+    const float xsc = x_scale[p];
+    const float c   = cos_tab[static_cast<size_t>(p) * half_hd + i];
+    const float s   = sin_tab[static_cast<size_t>(p) * half_hd + i];
+
+    auto load_scaled = [&](uint32_t col) -> float {
+        const size_t idx = base + col;
+        const float raw = RAW_IS_BF16
+            ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(qkv_raw)[idx])
+            : reinterpret_cast<const float*>(qkv_raw)[idx];
+        return fmaf(raw, xsc * w_scale[col], __bfloat162float(bias[col]));
+    };
+
+    const size_t out_off = (static_cast<size_t>(h) * N + p) * HD;
+
+    const float q0 = load_scaled(h_off + d0);
+    const float q1 = load_scaled(h_off + d1);
+    q_out[out_off + d0] = __float2bfloat16_rn(fmaf(q0, c, -q1 * s));
+    q_out[out_off + d1] = __float2bfloat16_rn(fmaf(q1, c,  q0 * s));
+
+    const uint32_t k_off = D + h_off;
+    const float k0 = load_scaled(k_off + d0);
+    const float k1 = load_scaled(k_off + d1);
+    k_out[out_off + d0] = __float2bfloat16_rn(fmaf(k0, c, -k1 * s));
+    k_out[out_off + d1] = __float2bfloat16_rn(fmaf(k1, c,  k0 * s));
+
+    const uint32_t v_off = 2u * D + h_off;
+    v_out[out_off + d0] = __float2bfloat16_rn(load_scaled(v_off + d0));
+    v_out[out_off + d1] = __float2bfloat16_rn(load_scaled(v_off + d1));
+}
+
+/* Fused MLP FC1 Epilogue: scale + bias + gelu_pytorch_tanh + per-token FP8 quant!
+ * ZERO BF16 bounce of [N, 4304]! */
+template <bool RAW_IS_BF16, uint32_t THREADS>
+__global__ void q4vis_fp8_epilogue_bias_gelu_tanh_to_fp8_vec_kernel(
+    const void* __restrict__ raw_out,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ w_scale,
+    const __nv_bfloat16* __restrict__ bias,
+    uint8_t* __restrict__ dst_fp8,
+    float* __restrict__ dst_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t cols)
+{
+    const uint32_t p = blockIdx.x;
+    if (p >= N_pad) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nvec = cols >> 3;
+    uint2* dst_vec = reinterpret_cast<uint2*>(dst_fp8 + static_cast<size_t>(p) * cols);
+    const bool has0 = (tid < nvec);
+    const bool has1 = ((tid + THREADS) < nvec);
+
+    if (p >= N) {
+        if (has0) dst_vec[tid] = make_uint2(0u, 0u);
+        if (has1) dst_vec[tid + THREADS] = make_uint2(0u, 0u);
+        if (tid == 0u) dst_scale[p] = 0.0f;
+        return;
+    }
+
+    __shared__ float smem_a[THREADS >> 5];
+    const float xsc = x_scale[p];
+
+    auto gelu_t = [](float v) -> float {
+        const float inner = 0.7978845608028654f * fmaf(0.044715f * v * v, v, v);
+        return 0.5f * v * (1.0f + tanhf(inner));
+    };
+
+    float v0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float v1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    auto compute_vec = [&](uint32_t vec_idx, float (&vals)[8]) {
+        const uint32_t c_base = vec_idx << 3;
+        const float4 ws0 = *reinterpret_cast<const float4*>(w_scale + c_base);
+        const float4 ws1 = *reinterpret_cast<const float4*>(w_scale + c_base + 4u);
+        const uint4  bv  = *reinterpret_cast<const uint4*>(bias + c_base);
+
+        float r0, r1, r2, r3, r4, r5, r6, r7;
+        if constexpr (RAW_IS_BF16) {
+            const uint4 raw_u = reinterpret_cast<const uint4*>(
+                reinterpret_cast<const __nv_bfloat16*>(raw_out) + static_cast<size_t>(p) * cols)[vec_idx];
+            r0 = sparkles::sm121::bf16x2_lo_f32(raw_u.x);
+            r1 = sparkles::sm121::bf16x2_hi_f32(raw_u.x);
+            r2 = sparkles::sm121::bf16x2_lo_f32(raw_u.y);
+            r3 = sparkles::sm121::bf16x2_hi_f32(raw_u.y);
+            r4 = sparkles::sm121::bf16x2_lo_f32(raw_u.z);
+            r5 = sparkles::sm121::bf16x2_hi_f32(raw_u.z);
+            r6 = sparkles::sm121::bf16x2_lo_f32(raw_u.w);
+            r7 = sparkles::sm121::bf16x2_hi_f32(raw_u.w);
+        } else {
+            const float* raw_p = reinterpret_cast<const float*>(raw_out) + static_cast<size_t>(p) * cols + c_base;
+            const float4 rf0 = *reinterpret_cast<const float4*>(raw_p);
+            const float4 rf1 = *reinterpret_cast<const float4*>(raw_p + 4u);
+            r0 = rf0.x; r1 = rf0.y; r2 = rf0.z; r3 = rf0.w;
+            r4 = rf1.x; r5 = rf1.y; r6 = rf1.z; r7 = rf1.w;
+        }
+
+        vals[0] = gelu_t(fmaf(r0, xsc * ws0.x, sparkles::sm121::bf16x2_lo_f32(bv.x)));
+        vals[1] = gelu_t(fmaf(r1, xsc * ws0.y, sparkles::sm121::bf16x2_hi_f32(bv.x)));
+        vals[2] = gelu_t(fmaf(r2, xsc * ws0.z, sparkles::sm121::bf16x2_lo_f32(bv.y)));
+        vals[3] = gelu_t(fmaf(r3, xsc * ws0.w, sparkles::sm121::bf16x2_hi_f32(bv.y)));
+        vals[4] = gelu_t(fmaf(r4, xsc * ws1.x, sparkles::sm121::bf16x2_lo_f32(bv.z)));
+        vals[5] = gelu_t(fmaf(r5, xsc * ws1.y, sparkles::sm121::bf16x2_hi_f32(bv.z)));
+        vals[6] = gelu_t(fmaf(r6, xsc * ws1.z, sparkles::sm121::bf16x2_lo_f32(bv.w)));
+        vals[7] = gelu_t(fmaf(r7, xsc * ws1.w, sparkles::sm121::bf16x2_hi_f32(bv.w)));
+    };
+
+    if (has0) compute_vec(tid, v0);
+    if (has1) compute_vec(tid + THREADS, v1);
+
+    float local_max = 0.0f;
+    if (has0) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) local_max = fmaxf(local_max, fabsf(v0[k]));
+    }
+    if (has1) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) local_max = fmaxf(local_max, fabsf(v1[k]));
+    }
+
+    const float row_max   = vis_block_max(local_max, smem_a);
+    const float scale     = fmaxf(row_max * (1.0f / 448.0f), 1e-12f);
+    const float inv_scale = 1.0f / scale;
+    if (tid == 0u) dst_scale[p] = scale;
+
+    if (has0) {
+        const uint32_t q0 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v0[0] * inv_scale, v0[1] * inv_scale, v0[2] * inv_scale, v0[3] * inv_scale));
+        const uint32_t q1 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v0[4] * inv_scale, v0[5] * inv_scale, v0[6] * inv_scale, v0[7] * inv_scale));
+        dst_vec[tid] = make_uint2(q0, q1);
+    }
+    if (has1) {
+        const uint32_t q0 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v1[0] * inv_scale, v1[1] * inv_scale, v1[2] * inv_scale, v1[3] * inv_scale));
+        const uint32_t q1 = sparkles::sm121::dev_float4_to_e4m3x4_rn(
+            make_float4(v1[4] * inv_scale, v1[5] * inv_scale, v1[6] * inv_scale, v1[7] * inv_scale));
+        dst_vec[tid + THREADS] = make_uint2(q0, q1);
+    }
+}
+
+/* Generic 2-pass MLP FC1 epilogue fallback for cols > 8192 or cols % 8 != 0. */
+template <bool RAW_IS_BF16>
+__global__ void q4vis_fp8_epilogue_bias_gelu_tanh_to_fp8_generic_kernel(
+    const void* __restrict__ raw_out,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ w_scale,
+    const __nv_bfloat16* __restrict__ bias,
+    uint8_t* __restrict__ dst_fp8,
+    float* __restrict__ dst_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t cols)
+{
+    const uint32_t p = blockIdx.x;
+    if (p >= N_pad) return;
+
+    uint8_t* dst_row = dst_fp8 + static_cast<size_t>(p) * cols;
+    if (p >= N) {
+        for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) dst_row[c] = 0u;
+        if (threadIdx.x == 0u) dst_scale[p] = 0.0f;
+        return;
+    }
+
+    __shared__ float smem_a[8];
+    const float xsc = x_scale[p];
+    const size_t base = static_cast<size_t>(p) * cols;
+    auto eval_gelu = [&](uint32_t c) -> float {
+        const float raw = RAW_IS_BF16
+            ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(raw_out)[base + c])
+            : reinterpret_cast<const float*>(raw_out)[base + c];
+        const float v = fmaf(raw, xsc * w_scale[c], __bfloat162float(bias[c]));
+        const float inner = 0.7978845608028654f * fmaf(0.044715f * v * v, v, v);
+        return 0.5f * v * (1.0f + tanhf(inner));
+    };
+
+    float local_max = 0.0f;
+    for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        local_max = fmaxf(local_max, fabsf(eval_gelu(c)));
+    }
+    const float row_max   = vis_block_max(local_max, smem_a);
+    const float scale     = fmaxf(row_max * (1.0f / 448.0f), 1e-12f);
+    const float inv_scale = 1.0f / scale;
+    if (threadIdx.x == 0u) dst_scale[p] = scale;
+
+    for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        dst_row[c] = sparkles::sm121::dev_float_to_e4m3_rn(eval_gelu(c) * inv_scale);
+    }
+}
+
+/* Vectorized FP8 epilogue: x_res[p, c] += raw[p, c] * (x_scale[p] * w_scale[c]) + bias[c]. */
+template <bool RAW_IS_BF16>
+__global__ void q4vis_fp8_epilogue_bias_res_kernel(
+    const void* __restrict__ raw_out,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ w_scale,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ x_res,
+    uint32_t N,
+    uint32_t cols)
+{
+    if ((cols & 7u) == 0u) {
+        const uint32_t nvec = cols >> 3;
+        const size_t total_vec = static_cast<size_t>(N) * nvec;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= total_vec) return;
+
+        const uint32_t p = static_cast<uint32_t>(idx / nvec);
+        const uint32_t v = static_cast<uint32_t>(idx - static_cast<size_t>(p) * nvec);
+        const uint32_t c_base = v << 3;
+        const float xsc  = x_scale[p];
+        const float4 ws0 = *reinterpret_cast<const float4*>(w_scale + c_base);
+        const float4 ws1 = *reinterpret_cast<const float4*>(w_scale + c_base + 4u);
+        const uint4  bv  = *reinterpret_cast<const uint4*>(bias + c_base);
+        uint4* x_ptr     = reinterpret_cast<uint4*>(x_res) + idx;
+        const uint4  rv  = *x_ptr;
+
+        float r0, r1, r2, r3, r4, r5, r6, r7;
+        if constexpr (RAW_IS_BF16) {
+            const uint4 raw_u = reinterpret_cast<const uint4*>(raw_out)[idx];
+            r0 = sparkles::sm121::bf16x2_lo_f32(raw_u.x);
+            r1 = sparkles::sm121::bf16x2_hi_f32(raw_u.x);
+            r2 = sparkles::sm121::bf16x2_lo_f32(raw_u.y);
+            r3 = sparkles::sm121::bf16x2_hi_f32(raw_u.y);
+            r4 = sparkles::sm121::bf16x2_lo_f32(raw_u.z);
+            r5 = sparkles::sm121::bf16x2_hi_f32(raw_u.z);
+            r6 = sparkles::sm121::bf16x2_lo_f32(raw_u.w);
+            r7 = sparkles::sm121::bf16x2_hi_f32(raw_u.w);
+        } else {
+            const float* raw_p = reinterpret_cast<const float*>(raw_out) + idx * 8u;
+            const float4 rf0 = *reinterpret_cast<const float4*>(raw_p);
+            const float4 rf1 = *reinterpret_cast<const float4*>(raw_p + 4u);
+            r0 = rf0.x; r1 = rf0.y; r2 = rf0.z; r3 = rf0.w;
+            r4 = rf1.x; r5 = rf1.y; r6 = rf1.z; r7 = rf1.w;
+        }
+
+        const __nv_bfloat162 o0 = __floats2bfloat162_rn(
+            fmaf(r0, xsc * ws0.x, sparkles::sm121::bf16x2_lo_f32(bv.x)) + sparkles::sm121::bf16x2_lo_f32(rv.x),
+            fmaf(r1, xsc * ws0.y, sparkles::sm121::bf16x2_hi_f32(bv.x)) + sparkles::sm121::bf16x2_hi_f32(rv.x));
+        const __nv_bfloat162 o1 = __floats2bfloat162_rn(
+            fmaf(r2, xsc * ws0.z, sparkles::sm121::bf16x2_lo_f32(bv.y)) + sparkles::sm121::bf16x2_lo_f32(rv.y),
+            fmaf(r3, xsc * ws0.w, sparkles::sm121::bf16x2_hi_f32(bv.y)) + sparkles::sm121::bf16x2_hi_f32(rv.y));
+        const __nv_bfloat162 o2 = __floats2bfloat162_rn(
+            fmaf(r4, xsc * ws1.x, sparkles::sm121::bf16x2_lo_f32(bv.z)) + sparkles::sm121::bf16x2_lo_f32(rv.z),
+            fmaf(r5, xsc * ws1.y, sparkles::sm121::bf16x2_hi_f32(bv.z)) + sparkles::sm121::bf16x2_hi_f32(rv.z));
+        const __nv_bfloat162 o3 = __floats2bfloat162_rn(
+            fmaf(r6, xsc * ws1.z, sparkles::sm121::bf16x2_lo_f32(bv.w)) + sparkles::sm121::bf16x2_lo_f32(rv.w),
+            fmaf(r7, xsc * ws1.w, sparkles::sm121::bf16x2_hi_f32(bv.w)) + sparkles::sm121::bf16x2_hi_f32(rv.w));
+        *x_ptr = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&o0),
+            *reinterpret_cast<const uint32_t*>(&o1),
+            *reinterpret_cast<const uint32_t*>(&o2),
+            *reinterpret_cast<const uint32_t*>(&o3));
+    } else {
+        const size_t total = static_cast<size_t>(N) * cols;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= total) return;
+        const uint32_t p = static_cast<uint32_t>(idx / cols);
+        const uint32_t c = static_cast<uint32_t>(idx - static_cast<size_t>(p) * cols);
+        const float raw = RAW_IS_BF16
+            ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(raw_out)[idx])
+            : reinterpret_cast<const float*>(raw_out)[idx];
+        const float val = fmaf(raw, x_scale[p] * w_scale[c], __bfloat162float(bias[c])) + __bfloat162float(x_res[idx]);
+        x_res[idx] = __float2bfloat16_rn(val);
+    }
+}
+
+/* Vectorized Merger FC1 FP8 epilogue: exact erf GELU(raw * x_scale * w_scale + bias) -> BF16. */
+template <bool RAW_IS_BF16>
+__global__ void q4vis_fp8_epilogue_bias_gelu_erf_bf16_kernel(
+    const float* __restrict__ raw_f32,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ w_scale,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint32_t N,
+    uint32_t cols)
+{
+    auto gelu_e = [](float v) -> float {
+        return 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+    };
+
+    if ((cols & 7u) == 0u) {
+        const uint32_t nvec = cols >> 3;
+        const size_t total_vec = static_cast<size_t>(N) * nvec;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= total_vec) return;
+
+        const uint32_t p = static_cast<uint32_t>(idx / nvec);
+        const uint32_t v = static_cast<uint32_t>(idx - static_cast<size_t>(p) * nvec);
+        const uint32_t c_base = v << 3;
+        const float xsc  = x_scale[p];
+        const float4 ws0 = *reinterpret_cast<const float4*>(w_scale + c_base);
+        const float4 ws1 = *reinterpret_cast<const float4*>(w_scale + c_base + 4u);
+        const uint4  bv  = *reinterpret_cast<const uint4*>(bias + c_base);
+        uint4* dst_ptr   = reinterpret_cast<uint4*>(out_bf16) + idx;
+
+        float r0, r1, r2, r3, r4, r5, r6, r7;
+        if constexpr (RAW_IS_BF16) {
+            const uint4 raw_u = *dst_ptr;
+            r0 = sparkles::sm121::bf16x2_lo_f32(raw_u.x);
+            r1 = sparkles::sm121::bf16x2_hi_f32(raw_u.x);
+            r2 = sparkles::sm121::bf16x2_lo_f32(raw_u.y);
+            r3 = sparkles::sm121::bf16x2_hi_f32(raw_u.y);
+            r4 = sparkles::sm121::bf16x2_lo_f32(raw_u.z);
+            r5 = sparkles::sm121::bf16x2_hi_f32(raw_u.z);
+            r6 = sparkles::sm121::bf16x2_lo_f32(raw_u.w);
+            r7 = sparkles::sm121::bf16x2_hi_f32(raw_u.w);
+        } else {
+            const float* raw_p = raw_f32 + idx * 8u;
+            const float4 rf0 = *reinterpret_cast<const float4*>(raw_p);
+            const float4 rf1 = *reinterpret_cast<const float4*>(raw_p + 4u);
+            r0 = rf0.x; r1 = rf0.y; r2 = rf0.z; r3 = rf0.w;
+            r4 = rf1.x; r5 = rf1.y; r6 = rf1.z; r7 = rf1.w;
+        }
+
+        const __nv_bfloat162 o0 = __floats2bfloat162_rn(
+            gelu_e(fmaf(r0, xsc * ws0.x, sparkles::sm121::bf16x2_lo_f32(bv.x))),
+            gelu_e(fmaf(r1, xsc * ws0.y, sparkles::sm121::bf16x2_hi_f32(bv.x))));
+        const __nv_bfloat162 o1 = __floats2bfloat162_rn(
+            gelu_e(fmaf(r2, xsc * ws0.z, sparkles::sm121::bf16x2_lo_f32(bv.y))),
+            gelu_e(fmaf(r3, xsc * ws0.w, sparkles::sm121::bf16x2_hi_f32(bv.y))));
+        const __nv_bfloat162 o2 = __floats2bfloat162_rn(
+            gelu_e(fmaf(r4, xsc * ws1.x, sparkles::sm121::bf16x2_lo_f32(bv.z))),
+            gelu_e(fmaf(r5, xsc * ws1.y, sparkles::sm121::bf16x2_hi_f32(bv.z))));
+        const __nv_bfloat162 o3 = __floats2bfloat162_rn(
+            gelu_e(fmaf(r6, xsc * ws1.z, sparkles::sm121::bf16x2_lo_f32(bv.w))),
+            gelu_e(fmaf(r7, xsc * ws1.w, sparkles::sm121::bf16x2_hi_f32(bv.w))));
+        *dst_ptr = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&o0),
+            *reinterpret_cast<const uint32_t*>(&o1),
+            *reinterpret_cast<const uint32_t*>(&o2),
+            *reinterpret_cast<const uint32_t*>(&o3));
+    } else {
+        const size_t total = static_cast<size_t>(N) * cols;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= total) return;
+        const uint32_t p = static_cast<uint32_t>(idx / cols);
+        const uint32_t c = static_cast<uint32_t>(idx - static_cast<size_t>(p) * cols);
+        const float raw = RAW_IS_BF16 ? __bfloat162float(out_bf16[idx]) : raw_f32[idx];
+        out_bf16[idx] = __float2bfloat16_rn(gelu_e(fmaf(raw, x_scale[p] * w_scale[c], __bfloat162float(bias[c]))));
+    }
+}
+
 } /* anonymous namespace */
 
 /* ============================================================================
@@ -1662,6 +2605,7 @@ __global__ void q4vis_flash_attn_generic_kernel(
 static constexpr uint32_t Q4VIS_LT_OP_BIAS      = 0u; /* EPILOGUE_BIAS, beta=0 */
 static constexpr uint32_t Q4VIS_LT_OP_GELU_BIAS = 1u; /* EPILOGUE_GELU_BIAS, beta=0 */
 static constexpr uint32_t Q4VIS_LT_OP_BIAS_RES  = 2u; /* EPILOGUE_BIAS, beta=1 (C=D) */
+static constexpr uint32_t Q4VIS_LT_OP_FP8_RAW   = 3u; /* FP8 E4M3 TN raw matmul, beta=0 */
 
 static constexpr size_t Q4VIS_LT_WORKSPACE_BYTES = 8u * 1024u * 1024u;
 
@@ -1785,6 +2729,107 @@ static bool query_lt_algo(
     return true;
 }
 
+static bool ensure_fp8_raw_f32(Qwen4VisionEncoder* enc, std::string* err) {
+    const Qwen4VisionConfig& c = enc->cfg;
+    const size_t cap_rows      = align_up_sz(enc->scratch_cap_patches, 16u);
+    const size_t cap_img       = (enc->scratch_cap_patches + c.merge_area() - 1u) / c.merge_area();
+    const size_t cap_img_rows  = align_up_sz(cap_img, 16u);
+    const size_t need_elems    = std::max<size_t>(
+        cap_rows * std::max<size_t>(c.patch_dim(), std::max<size_t>(3u * c.hidden_size, c.intermediate)),
+        cap_img_rows * c.merged_dim());
+    const size_t need_bytes    = need_elems * sizeof(float);
+    if (enc->d_fp8_raw_f32 && enc->fp8_raw_f32_bytes >= need_bytes) return true;
+    if (enc->d_fp8_raw_f32) {
+        cudaFree(enc->d_fp8_raw_f32);
+        enc->d_fp8_raw_f32 = nullptr;
+        enc->fp8_raw_f32_bytes = 0u;
+    }
+    if (cudaMalloc(&enc->d_fp8_raw_f32, need_bytes) != cudaSuccess) {
+        set_err(err, "qwen4_vision: cudaMalloc d_fp8_raw_f32 failed (" + std::to_string(need_bytes) + " bytes)");
+        return false;
+    }
+    enc->fp8_raw_f32_bytes = need_bytes;
+    return true;
+}
+
+static bool query_lt_fp8_algo(
+    Qwen4VisionEncoder* enc,
+    uint32_t M_out,
+    uint32_t N_pad,
+    uint32_t K_in,
+    Q4VisLtAlgoEntry* out_entry,
+    std::string* err)
+{
+    Q4VisLtAlgoKey key{Q4VIS_LT_OP_FP8_RAW, M_out, N_pad, K_in};
+    auto it = enc->lt_algo_cache.find(key);
+    if (it != enc->lt_algo_cache.end()) {
+        *out_entry = it->second;
+        return true;
+    }
+
+    Q4VisLtAlgoEntry entry{};
+    const cudaDataType_t try_types[2] = {CUDA_R_16BF, CUDA_R_32F};
+    for (int ti = 0; ti < 2 && !entry.has_algo; ++ti) {
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+
+        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+            continue;
+        }
+        cublasOperation_t opA = CUBLAS_OP_T;
+        cublasOperation_t opB = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+        const void* pScale = enc->d_lt_one_f32;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pScale, sizeof(pScale));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pScale, sizeof(pScale));
+
+        cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, K_in,  M_out, K_in);
+        cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, K_in,  N_pad, K_in);
+        cublasLtMatrixLayoutCreate(&layC, try_types[ti],  M_out, N_pad, M_out);
+        cublasLtMatrixLayoutCreate(&layD, try_types[ti],  M_out, N_pad, M_out);
+
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t max_ws = enc->lt_workspace_bytes;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
+
+        cublasLtMatmulHeuristicResult_t heur[8];
+        int returned = 0;
+        cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+            enc->cublas_lt, desc, layA, layB, layC, layD, pref, 8, heur, &returned);
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            for (int i = 0; i < returned; ++i) {
+                if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= max_ws) {
+                    entry.algo        = heur[i].algo;
+                    entry.has_algo    = true;
+                    entry.gelu_fused  = false;
+                    entry.bias_fused  = false;
+                    entry.out_is_bf16 = (try_types[ti] == CUDA_R_16BF);
+                    break;
+                }
+            }
+        }
+
+        cublasLtMatmulPreferenceDestroy(pref);
+        cublasLtMatrixLayoutDestroy(layA);
+        cublasLtMatrixLayoutDestroy(layB);
+        cublasLtMatrixLayoutDestroy(layC);
+        cublasLtMatrixLayoutDestroy(layD);
+        cublasLtMatmulDescDestroy(desc);
+    }
+
+    if (!entry.has_algo) {
+        set_err(err, "qwen4_vision: cublasLtMatmulAlgoGetHeuristic (FP8) returned no algorithm for (" +
+                     std::to_string(M_out) + "," + std::to_string(N_pad) + "," + std::to_string(K_in) + ")");
+        return false;
+    }
+
+    enc->lt_algo_cache[key] = entry;
+    *out_entry = entry;
+    return true;
+}
+
 static bool warm_lt_algos(Qwen4VisionEncoder* enc, uint32_t N, uint32_t N_img, std::string* err) {
     const Qwen4VisionConfig& c = enc->cfg;
     const uint32_t D          = c.hidden_size;
@@ -1794,13 +2839,106 @@ static bool warm_lt_algos(Qwen4VisionEncoder* enc, uint32_t N, uint32_t N_img, s
     const uint32_t D_out      = c.out_hidden_size;
 
     Q4VisLtAlgoEntry tmp{};
-    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS,      D,          N,     P_dim,      enc->d_patch_embed_b,       &tmp, err)) return false;
-    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS,      3u * D,     N,     D,          enc->blocks[0].qkv_b,       &tmp, err)) return false;
-    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS_RES,  D,          N,     D,          enc->blocks[0].proj_b,      &tmp, err)) return false;
-    if (!query_lt_algo(enc, Q4VIS_LT_OP_GELU_BIAS, M,          N,     D,          enc->blocks[0].mlp_fc1_b,   &tmp, err)) return false;
-    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS_RES,  D,          N,     M,          enc->blocks[0].mlp_fc2_b,   &tmp, err)) return false;
-    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS,      merged_dim, N_img, merged_dim, enc->d_merger_fc1_b,        &tmp, err)) return false;
-    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS,      D_out,      N_img, merged_dim, enc->d_merger_fc2_b,        &tmp, err)) return false;
+    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS, D,     N,     P_dim,      enc->d_patch_embed_b, &tmp, err)) return false;
+    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS, D_out, N_img, merged_dim, enc->d_merger_fc2_b,  &tmp, err)) return false;
+
+    if (enc->use_fp8) {
+        const uint32_t N_pad     = static_cast<uint32_t>(align_up_sz(N, 16u));
+        const uint32_t N_img_pad = static_cast<uint32_t>(align_up_sz(N_img, 16u));
+        bool need_f32_raw = false;
+        auto warm_fp8 = [&](uint32_t m_out, uint32_t n_rows, uint32_t k_in) -> bool {
+            if (!query_lt_fp8_algo(enc, m_out, n_rows, k_in, &tmp, err)) return false;
+            if (!tmp.out_is_bf16) need_f32_raw = true;
+            return true;
+        };
+        if (!warm_fp8(3u * D,     N_pad,     D))          return false;
+        if (!warm_fp8(D,          N_pad,     D))          return false;
+        if (!warm_fp8(M,          N_pad,     D))          return false;
+        if (!warm_fp8(D,          N_pad,     M))          return false;
+        if (!warm_fp8(merged_dim, N_img_pad, merged_dim)) return false;
+        if (need_f32_raw && !ensure_fp8_raw_f32(enc, err)) return false;
+        return true;
+    }
+
+    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS,      3u * D,     N,     D,          enc->blocks[0].qkv_b,     &tmp, err)) return false;
+    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS_RES,  D,          N,     D,          enc->blocks[0].proj_b,    &tmp, err)) return false;
+    if (!query_lt_algo(enc, Q4VIS_LT_OP_GELU_BIAS, M,          N,     D,          enc->blocks[0].mlp_fc1_b, &tmp, err)) return false;
+    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS_RES,  D,          N,     M,          enc->blocks[0].mlp_fc2_b, &tmp, err)) return false;
+    if (!query_lt_algo(enc, Q4VIS_LT_OP_BIAS,      merged_dim, N_img, merged_dim, enc->d_merger_fc1_b,      &tmp, err)) return false;
+    return true;
+}
+
+static bool run_fp8_lt_gemm_raw(
+    Qwen4VisionEncoder* enc,
+    const uint8_t* d_x_fp8,  /* [N_pad, K_in] row-major FP8 E4M3 */
+    const uint8_t* d_w_fp8,  /* [M_out, K_in] row-major FP8 E4M3 */
+    uint32_t N_pad,
+    uint32_t M_out,
+    uint32_t K_in,
+    void** out_raw_ptr,
+    bool* out_is_bf16,
+    cudaStream_t stream,
+    std::string* err)
+{
+    Q4VisLtAlgoEntry entry{};
+    if (!query_lt_fp8_algo(enc, M_out, N_pad, K_in, &entry, err)) {
+        return false;
+    }
+    if (!entry.out_is_bf16 && !ensure_fp8_raw_f32(enc, err)) {
+        return false;
+    }
+
+    const cudaDataType_t out_type = entry.out_is_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+    void* dst_raw = entry.out_is_bf16 ? static_cast<void*>(enc->d_work_bf16)
+                                      : static_cast<void*>(enc->d_fp8_raw_f32);
+
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+        set_err(err, "qwen4_vision: cublasLtMatmulDescCreate (FP8) failed");
+        return false;
+    }
+    cublasOperation_t opA = CUBLAS_OP_T;
+    cublasOperation_t opB = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+    const void* pScale = enc->d_lt_one_f32;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pScale, sizeof(pScale));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pScale, sizeof(pScale));
+
+    cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, K_in,  M_out, K_in);
+    cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, K_in,  N_pad, K_in);
+    cublasLtMatrixLayoutCreate(&layC, out_type,       M_out, N_pad, M_out);
+    cublasLtMatrixLayoutCreate(&layD, out_type,       M_out, N_pad, M_out);
+
+    const float alpha = 1.0f;
+    const float beta  = 0.0f;
+    cublasStatus_t st = cublasLtMatmul(
+        enc->cublas_lt,
+        desc,
+        &alpha,
+        d_w_fp8, layA,
+        d_x_fp8, layB,
+        &beta,
+        dst_raw, layC,
+        dst_raw, layD,
+        &entry.algo,
+        enc->d_lt_workspace,
+        enc->lt_workspace_bytes,
+        stream);
+
+    cublasLtMatrixLayoutDestroy(layA);
+    cublasLtMatrixLayoutDestroy(layB);
+    cublasLtMatrixLayoutDestroy(layC);
+    cublasLtMatrixLayoutDestroy(layD);
+    cublasLtMatmulDescDestroy(desc);
+
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        set_err(err, "qwen4_vision: cublasLtMatmul (FP8) failed with status " + std::to_string(static_cast<int>(st)));
+        return false;
+    }
+    *out_raw_ptr = dst_raw;
+    *out_is_bf16 = entry.out_is_bf16;
     return true;
 }
 
@@ -1918,9 +3056,11 @@ static bool ensure_scratch(Qwen4VisionEncoder* enc, uint32_t N, std::string* err
     const uint32_t half_hd = c.head_dim() >> 1;
 
     /* Zero FP32 GEMM output buffer! d_work_bf16 holds BF16 patches / QKV-out / MLP-FC1 / Merger-FC1. */
+    const size_t cap_rows     = enc->use_fp8 ? align_up_sz(cap, 16u) : static_cast<size_t>(cap);
+    const size_t cap_img_rows = enc->use_fp8 ? align_up_sz(cap_img, 16u) : static_cast<size_t>(cap_img);
     const size_t work_bf16_elems = std::max<size_t>(
-        static_cast<size_t>(cap) * std::max<size_t>(P_dim, std::max<size_t>(3u * D, M)),
-        static_cast<size_t>(cap_img) * merged_dim);
+        cap_rows * std::max<size_t>(P_dim, std::max<size_t>(3u * D, M)),
+        cap_img_rows * merged_dim);
     /* d_x_bf16 also serves as the fixed graph output buffer for Step 5c [N_img, D_out]. */
     const size_t x_elems = std::max<size_t>(
         static_cast<size_t>(cap) * D,
@@ -1948,6 +3088,16 @@ static bool ensure_scratch(Qwen4VisionEncoder* enc, uint32_t N, std::string* err
     if (!alloc(&enc->d_rope_cos_f32, rope_elems * sizeof(float))) return false;
     if (!alloc(&enc->d_rope_sin_f32, rope_elems * sizeof(float))) return false;
     if (!alloc(&enc->d_lt_workspace, Q4VIS_LT_WORKSPACE_BYTES)) return false;
+
+    if (enc->use_fp8) {
+        const size_t act_fp8_bytes = std::max<size_t>(
+            cap_rows * std::max<size_t>(D, M),
+            cap_img_rows * merged_dim);
+        const size_t act_sc_stride = std::max<size_t>(cap_rows, cap_img_rows);
+        if (!alloc(&enc->d_act_fp8,    act_fp8_bytes)) return false;
+        if (!alloc(&enc->d_act_sc_f32, 2u * act_sc_stride * sizeof(float))) return false;
+        enc->act_sc_stride = act_sc_stride;
+    }
 
     enc->lt_workspace_bytes  = Q4VIS_LT_WORKSPACE_BYTES;
     enc->scratch_cap_patches = cap;
@@ -1987,6 +3137,11 @@ void qwen4_vision_release_scratch(Qwen4VisionEncoder* enc) {
     if (enc->d_rope_cos_f32) { cudaFree(enc->d_rope_cos_f32); enc->d_rope_cos_f32 = nullptr; }
     if (enc->d_rope_sin_f32) { cudaFree(enc->d_rope_sin_f32); enc->d_rope_sin_f32 = nullptr; }
     if (enc->d_lt_workspace) { cudaFree(enc->d_lt_workspace); enc->d_lt_workspace = nullptr; }
+    if (enc->d_act_fp8)      { cudaFree(enc->d_act_fp8);      enc->d_act_fp8      = nullptr; }
+    if (enc->d_act_sc_f32)   { cudaFree(enc->d_act_sc_f32);   enc->d_act_sc_f32   = nullptr; }
+    if (enc->d_fp8_raw_f32)  { cudaFree(enc->d_fp8_raw_f32);  enc->d_fp8_raw_f32  = nullptr; }
+    enc->act_sc_stride       = 0u;
+    enc->fp8_raw_f32_bytes   = 0u;
     enc->lt_workspace_bytes  = 0u;
     enc->scratch_cap_patches = 0u;
 }
@@ -2004,17 +3159,20 @@ void qwen4_vision_free(Qwen4VisionEncoder* enc) {
         cudaFree(enc->d_weight_slab);
         enc->d_weight_slab = nullptr;
     }
-    enc->weight_slab_bytes = 0u;
-    enc->d_patch_embed_w = nullptr;
-    enc->d_patch_embed_b = nullptr;
-    enc->d_pos_embed_w   = nullptr;
+    enc->weight_slab_bytes  = 0u;
+    enc->d_patch_embed_w    = nullptr;
+    enc->d_patch_embed_b    = nullptr;
+    enc->d_pos_embed_w      = nullptr;
     enc->blocks.clear();
-    enc->d_merger_norm_w = nullptr;
-    enc->d_merger_norm_b = nullptr;
-    enc->d_merger_fc1_w  = nullptr;
-    enc->d_merger_fc1_b  = nullptr;
-    enc->d_merger_fc2_w  = nullptr;
-    enc->d_merger_fc2_b  = nullptr;
+    enc->d_merger_norm_w    = nullptr;
+    enc->d_merger_norm_b    = nullptr;
+    enc->d_merger_fc1_w     = nullptr;
+    enc->d_merger_fc1_w_fp8 = nullptr;
+    enc->d_merger_fc1_w_sc  = nullptr;
+    enc->d_merger_fc1_b     = nullptr;
+    enc->d_merger_fc2_w     = nullptr;
+    enc->d_merger_fc2_b     = nullptr;
+    enc->d_lt_one_f32       = nullptr;
 
     if (enc->owns_cublas && enc->cublas) {
         cublasDestroy(enc->cublas);
@@ -2028,6 +3186,28 @@ void qwen4_vision_free(Qwen4VisionEncoder* enc) {
     enc->cublas_lt      = nullptr;
     enc->owns_cublas_lt = false;
     enc->loaded         = false;
+    enc->use_fp8        = false;
+}
+
+static void launch_bf16_to_fp8_pertoken(
+    const __nv_bfloat16* src,
+    uint8_t* dst_fp8,
+    float* dst_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t cols,
+    cudaStream_t stream)
+{
+    if ((cols & 7u) == 0u && cols <= 2048u) {
+        q4vis_bf16_to_fp8_pertoken_vec_kernel<128u><<<N_pad, 128u, 0, stream>>>(
+            src, dst_fp8, dst_scale, N, N_pad, cols);
+    } else if ((cols & 7u) == 0u && cols <= 8192u) {
+        q4vis_bf16_to_fp8_pertoken_vec_kernel<512u><<<N_pad, 512u, 0, stream>>>(
+            src, dst_fp8, dst_scale, N, N_pad, cols);
+    } else {
+        q4vis_bf16_to_fp8_pertoken_generic_kernel<<<N_pad, 256u, 0, stream>>>(
+            src, dst_fp8, dst_scale, N, N_pad, cols);
+    }
 }
 
 bool qwen4_vision_load(
@@ -2035,7 +3215,8 @@ bool qwen4_vision_load(
     const char* q4vis_path,
     cublasHandle_t shared_cublas,
     std::string* err,
-    cublasLtHandle_t shared_cublas_lt)
+    cublasLtHandle_t shared_cublas_lt,
+    bool use_fp8)
 {
     if (!enc || !q4vis_path) {
         set_err(err, "qwen4_vision_load: null encoder or path");
@@ -2191,58 +3372,79 @@ bool qwen4_vision_load(
     const uint32_t merged_dim = cfg.merged_dim();
     const uint32_t D_out      = cfg.out_hidden_size;
 
+    if (use_fp8 && ((D % 16u) != 0u || (M % 16u) != 0u || (merged_dim % 16u) != 0u)) {
+        close(fd);
+        set_err(err, "qwen4_vision_load: --vision-fp8 requires hidden_size, intermediate, and merged_dim divisible by 16");
+        return false;
+    }
+
     struct TensorSpec {
         std::string             name;
         uint32_t                exp_ndim;
         uint32_t                exp_d0;
         uint32_t                exp_d1;
-        bool                    store_as_f32; /* true = FP32 1D vector, false = BF16 2D weight */
+        bool                    store_as_f32;   /* true = FP32 1D vector */
+        bool                    quant_to_fp8;   /* true = per-row FP8 E4M3 + FP32 row scales */
         const Q4VisTensorEntry* entry;
         size_t                  slab_offset;
         size_t                  gpu_bytes;
+        size_t                  scale_slab_offset;
+        size_t                  scale_bytes;
     };
 
     std::vector<TensorSpec> plan;
     plan.reserve(3u + cfg.depth * 12u + 6u);
 
-    auto add_2d = [&](const std::string& name, uint32_t r, uint32_t c) {
-        plan.push_back(TensorSpec{name, 2u, r, c, false, nullptr, 0u, static_cast<size_t>(r) * c * sizeof(__nv_bfloat16)});
+    auto add_2d = [&](const std::string& name, uint32_t r, uint32_t c, bool fp8_quant = false) {
+        if (fp8_quant) {
+            plan.push_back(TensorSpec{
+                name, 2u, r, c, false, true, nullptr,
+                0u, static_cast<size_t>(r) * c * sizeof(uint8_t),
+                0u, static_cast<size_t>(r) * sizeof(float)});
+        } else {
+            plan.push_back(TensorSpec{
+                name, 2u, r, c, false, false, nullptr,
+                0u, static_cast<size_t>(r) * c * sizeof(__nv_bfloat16),
+                0u, 0u});
+        }
     };
     auto add_1d_f32 = [&](const std::string& name, uint32_t n) {
-        plan.push_back(TensorSpec{name, 1u, n, 0u, true, nullptr, 0u, static_cast<size_t>(n) * sizeof(float)});
+        plan.push_back(TensorSpec{name, 1u, n, 0u, true, false, nullptr, 0u, static_cast<size_t>(n) * sizeof(float), 0u, 0u});
     };
     auto add_1d_bf16 = [&](const std::string& name, uint32_t n) {
-        plan.push_back(TensorSpec{name, 1u, n, 0u, false, nullptr, 0u, static_cast<size_t>(n) * sizeof(__nv_bfloat16)});
+        plan.push_back(TensorSpec{name, 1u, n, 0u, false, false, nullptr, 0u, static_cast<size_t>(n) * sizeof(__nv_bfloat16), 0u, 0u});
     };
 
-    add_2d("patch_embed.proj.weight", D, P_dim);
+    /* Keep patch_embed, pos_embed, merger.fc2, and all norms/biases in BF16/FP32 for maximum visual fidelity. */
+    add_2d("patch_embed.proj.weight", D, P_dim, false);
     add_1d_bf16("patch_embed.proj.bias", D);
-    add_2d("pos_embed.weight", cfg.num_pos_embed, D);
+    add_2d("pos_embed.weight", cfg.num_pos_embed, D, false);
 
     for (uint32_t i = 0u; i < cfg.depth; ++i) {
         const std::string pfx = "blocks." + std::to_string(i) + ".";
         add_1d_f32(pfx + "norm1.weight", D);
         add_1d_f32(pfx + "norm1.bias", D);
-        add_2d(pfx + "attn.qkv.weight", 3u * D, D);
+        add_2d(pfx + "attn.qkv.weight", 3u * D, D, use_fp8);
         add_1d_bf16(pfx + "attn.qkv.bias", 3u * D);
-        add_2d(pfx + "attn.proj.weight", D, D);
+        add_2d(pfx + "attn.proj.weight", D, D, use_fp8);
         add_1d_bf16(pfx + "attn.proj.bias", D);
         add_1d_f32(pfx + "norm2.weight", D);
         add_1d_f32(pfx + "norm2.bias", D);
-        add_2d(pfx + "mlp.linear_fc1.weight", M, D);
+        add_2d(pfx + "mlp.linear_fc1.weight", M, D, use_fp8);
         add_1d_bf16(pfx + "mlp.linear_fc1.bias", M);
-        add_2d(pfx + "mlp.linear_fc2.weight", D, M);
+        add_2d(pfx + "mlp.linear_fc2.weight", D, M, use_fp8);
         add_1d_bf16(pfx + "mlp.linear_fc2.bias", D);
     }
 
     add_1d_f32("merger.norm.weight", D);
     add_1d_f32("merger.norm.bias", D);
-    add_2d("merger.linear_fc1.weight", merged_dim, merged_dim);
+    add_2d("merger.linear_fc1.weight", merged_dim, merged_dim, use_fp8);
     add_1d_bf16("merger.linear_fc1.bias", merged_dim);
-    add_2d("merger.linear_fc2.weight", D_out, merged_dim);
+    add_2d("merger.linear_fc2.weight", D_out, merged_dim, false);
     add_1d_bf16("merger.linear_fc2.bias", D_out);
 
     size_t slab_bytes = 0u;
+    size_t max_fp8_src_bf16_bytes = 0u;
     for (auto& spec : plan) {
         auto it = by_name.find(spec.name);
         if (it == by_name.end()) {
@@ -2260,6 +3462,17 @@ bool qwen4_vision_load(
         spec.entry = e;
         spec.slab_offset = slab_bytes;
         slab_bytes = align_up_sz(slab_bytes + spec.gpu_bytes, 256u);
+        if (spec.quant_to_fp8) {
+            spec.scale_slab_offset = slab_bytes;
+            slab_bytes = align_up_sz(slab_bytes + spec.scale_bytes, 256u);
+            const size_t bf16_bytes = static_cast<size_t>(spec.exp_d0) * spec.exp_d1 * sizeof(__nv_bfloat16);
+            if (bf16_bytes > max_fp8_src_bf16_bytes) max_fp8_src_bf16_bytes = bf16_bytes;
+        }
+    }
+    size_t lt_one_slab_offset = 0u;
+    if (use_fp8) {
+        lt_one_slab_offset = slab_bytes;
+        slab_bytes = align_up_sz(slab_bytes + sizeof(float), 256u);
     }
 
     /* Verify CRC32 of EVERY tensor in the file (even if extra metadata tensors existed). */
@@ -2288,11 +3501,23 @@ bool qwen4_vision_load(
         return false;
     }
 
+    /* Reusable temporary BF16 staging buffer for on-GPU FP8 quantization (freed before return). */
+    __nv_bfloat16* d_tmp_bf16 = nullptr;
+    if (use_fp8 && max_fp8_src_bf16_bytes > 0u) {
+        if (cudaMalloc(&d_tmp_bf16, max_fp8_src_bf16_bytes) != cudaSuccess) {
+            cudaFree(d_slab);
+            close(fd);
+            set_err(err, "qwen4_vision_load: cudaMalloc temp BF16 staging failed");
+            return false;
+        }
+    }
+
     std::vector<uint8_t> stage_buf;
     for (const auto& spec : plan) {
         const Q4VisTensorEntry* e = spec.entry;
         raw_buf.resize(static_cast<size_t>(e->data_bytes));
         if (!pread_exact(fd, raw_buf.data(), raw_buf.size(), e->data_offset)) {
+            if (d_tmp_bf16) cudaFree(d_tmp_bf16);
             cudaFree(d_slab);
             close(fd);
             set_err(err, "qwen4_vision_load: read failed during upload for " + spec.name);
@@ -2300,6 +3525,7 @@ bool qwen4_vision_load(
         }
 
         const void* upload_ptr = nullptr;
+        size_t upload_bytes = spec.gpu_bytes;
         if (spec.store_as_f32) {
             if (e->dtype == Q4VIS_DTYPE_FP32) {
                 upload_ptr = raw_buf.data();
@@ -2322,17 +3548,50 @@ bool qwen4_vision_load(
                 for (size_t k = 0u; k < n; ++k) dst16[k] = f32_to_bf16_u16(src32[k]);
                 upload_ptr = stage_buf.data();
             }
+            if (spec.quant_to_fp8) {
+                upload_bytes = static_cast<size_t>(spec.exp_d0) * spec.exp_d1 * sizeof(__nv_bfloat16);
+            }
         }
 
-        uint8_t* d_dst = static_cast<uint8_t*>(d_slab) + spec.slab_offset;
-        if (cudaMemcpy(d_dst, upload_ptr, spec.gpu_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-            cudaFree(d_slab);
-            close(fd);
-            set_err(err, "qwen4_vision_load: cudaMemcpy failed for " + spec.name);
-            return false;
+        if (spec.quant_to_fp8) {
+            if (cudaMemcpy(d_tmp_bf16, upload_ptr, upload_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(d_tmp_bf16);
+                cudaFree(d_slab);
+                close(fd);
+                set_err(err, "qwen4_vision_load: cudaMemcpy (temp BF16) failed for " + spec.name);
+                return false;
+            }
+            uint8_t* d_fp8_dst = static_cast<uint8_t*>(d_slab) + spec.slab_offset;
+            float*   d_sc_dst  = reinterpret_cast<float*>(static_cast<uint8_t*>(d_slab) + spec.scale_slab_offset);
+            launch_bf16_to_fp8_pertoken(d_tmp_bf16, d_fp8_dst, d_sc_dst, spec.exp_d0, spec.exp_d0, spec.exp_d1, nullptr);
+        } else {
+            uint8_t* d_dst = static_cast<uint8_t*>(d_slab) + spec.slab_offset;
+            if (cudaMemcpy(d_dst, upload_ptr, upload_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (d_tmp_bf16) cudaFree(d_tmp_bf16);
+                cudaFree(d_slab);
+                close(fd);
+                set_err(err, "qwen4_vision_load: cudaMemcpy failed for " + spec.name);
+                return false;
+            }
         }
     }
     close(fd);
+
+    if (use_fp8) {
+        const float one_val = 1.0f;
+        float* d_one_dst = reinterpret_cast<float*>(static_cast<uint8_t*>(d_slab) + lt_one_slab_offset);
+        if (cudaMemcpy(d_one_dst, &one_val, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            if (d_tmp_bf16) cudaFree(d_tmp_bf16);
+            cudaFree(d_slab);
+            set_err(err, "qwen4_vision_load: FP8 weight quantization sync failed");
+            return false;
+        }
+        if (d_tmp_bf16) {
+            cudaFree(d_tmp_bf16);
+            d_tmp_bf16 = nullptr;
+        }
+    }
 
     /* Bind cuBLASLt handle (shared with engine when provided; avoids duplicate handle overhead) */
     enc->cublas      = shared_cublas;
@@ -2358,8 +3617,21 @@ bool qwen4_vision_load(
     auto next_f32 = [&]() -> const float* {
         return reinterpret_cast<const float*>(base + plan[idx++].slab_offset);
     };
+    auto next_weight_2d = [&](const __nv_bfloat16*& w_bf16, const uint8_t*& w_fp8, const float*& w_sc) {
+        const TensorSpec& s = plan[idx++];
+        if (s.quant_to_fp8) {
+            w_bf16 = nullptr;
+            w_fp8  = reinterpret_cast<const uint8_t*>(base + s.slab_offset);
+            w_sc   = reinterpret_cast<const float*>(base + s.scale_slab_offset);
+        } else {
+            w_bf16 = reinterpret_cast<const __nv_bfloat16*>(base + s.slab_offset);
+            w_fp8  = nullptr;
+            w_sc   = nullptr;
+        }
+    };
 
     enc->cfg               = cfg;
+    enc->use_fp8           = use_fp8;
     enc->d_weight_slab     = d_slab;
     enc->weight_slab_bytes = slab_bytes;
     enc->d_patch_embed_w   = next_bf16();
@@ -2369,26 +3641,27 @@ bool qwen4_vision_load(
     enc->blocks.resize(cfg.depth);
     for (uint32_t i = 0u; i < cfg.depth; ++i) {
         Qwen4VisionBlockWeights& bw = enc->blocks[i];
-        bw.norm1_w   = next_f32();
-        bw.norm1_b   = next_f32();
-        bw.qkv_w     = next_bf16();
-        bw.qkv_b     = next_bf16();
-        bw.proj_w    = next_bf16();
-        bw.proj_b    = next_bf16();
-        bw.norm2_w   = next_f32();
-        bw.norm2_b   = next_f32();
-        bw.mlp_fc1_w = next_bf16();
+        bw.norm1_w = next_f32();
+        bw.norm1_b = next_f32();
+        next_weight_2d(bw.qkv_w, bw.qkv_w_fp8, bw.qkv_w_sc);
+        bw.qkv_b   = next_bf16();
+        next_weight_2d(bw.proj_w, bw.proj_w_fp8, bw.proj_w_sc);
+        bw.proj_b  = next_bf16();
+        bw.norm2_w = next_f32();
+        bw.norm2_b = next_f32();
+        next_weight_2d(bw.mlp_fc1_w, bw.mlp_fc1_w_fp8, bw.mlp_fc1_w_sc);
         bw.mlp_fc1_b = next_bf16();
-        bw.mlp_fc2_w = next_bf16();
+        next_weight_2d(bw.mlp_fc2_w, bw.mlp_fc2_w_fp8, bw.mlp_fc2_w_sc);
         bw.mlp_fc2_b = next_bf16();
     }
 
     enc->d_merger_norm_w = next_f32();
     enc->d_merger_norm_b = next_f32();
-    enc->d_merger_fc1_w  = next_bf16();
+    next_weight_2d(enc->d_merger_fc1_w, enc->d_merger_fc1_w_fp8, enc->d_merger_fc1_w_sc);
     enc->d_merger_fc1_b  = next_bf16();
     enc->d_merger_fc2_w  = next_bf16();
     enc->d_merger_fc2_b  = next_bf16();
+    enc->d_lt_one_f32    = use_fp8 ? reinterpret_cast<const float*>(base + lt_one_slab_offset) : nullptr;
 
     enc->loaded = true;
     return true;
@@ -2411,6 +3684,143 @@ static void launch_layernorm(
         q4vis_layernorm_vec128_kernel<<<N, 128u, 0, stream>>>(x, w, b, out, N, D, 1e-6f);
     } else {
         q4vis_layernorm_generic_kernel<<<N, 256u, 0, stream>>>(x, w, b, out, N, D, 1e-6f);
+    }
+}
+
+static void launch_layernorm_fp8(
+    const __nv_bfloat16* x,
+    const float* w,
+    const float* b,
+    uint8_t* out_fp8,
+    float* out_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t D,
+    cudaStream_t stream)
+{
+    if ((D & 7u) == 0u && D <= 2048u) {
+        q4vis_layernorm_vec128_fp8_kernel<<<N_pad, 128u, 0, stream>>>(
+            x, w, b, out_fp8, out_scale, N, N_pad, D, 1e-6f);
+    } else {
+        q4vis_layernorm_generic_fp8_kernel<<<N_pad, 256u, 0, stream>>>(
+            x, w, b, out_fp8, out_scale, N, N_pad, D, 1e-6f);
+    }
+}
+
+static void launch_fp8_res_layernorm_fp8(
+    const void* raw_out,
+    bool raw_is_bf16,
+    const float* prev_x_scale,
+    const float* prev_w_scale,
+    const __nv_bfloat16* prev_bias,
+    __nv_bfloat16* x_res,
+    const float* ln_w,
+    const float* ln_b,
+    uint8_t* out_fp8,
+    float* out_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t D,
+    cudaStream_t stream)
+{
+    if (raw_is_bf16) {
+        q4vis_fp8_res_layernorm_vec128_fp8_kernel<true><<<N_pad, 128u, 0, stream>>>(
+            raw_out, prev_x_scale, prev_w_scale, prev_bias, x_res,
+            ln_w, ln_b, out_fp8, out_scale, N, N_pad, D, 1e-6f);
+    } else {
+        q4vis_fp8_res_layernorm_vec128_fp8_kernel<false><<<N_pad, 128u, 0, stream>>>(
+            raw_out, prev_x_scale, prev_w_scale, prev_bias, x_res,
+            ln_w, ln_b, out_fp8, out_scale, N, N_pad, D, 1e-6f);
+    }
+}
+
+static void launch_fp8_epilogue_bias_res(
+    const void* raw_out,
+    bool raw_is_bf16,
+    const float* x_scale,
+    const float* w_scale,
+    const __nv_bfloat16* bias,
+    __nv_bfloat16* x_res,
+    uint32_t N,
+    uint32_t cols,
+    cudaStream_t stream)
+{
+    const size_t work_items = ((cols & 7u) == 0u)
+        ? (static_cast<size_t>(N) * (cols >> 3))
+        : (static_cast<size_t>(N) * cols);
+    const uint32_t threads = 256u;
+    const uint32_t blocks  = static_cast<uint32_t>(std::max<size_t>(1u, (work_items + threads - 1u) / threads));
+    if (raw_is_bf16) {
+        q4vis_fp8_epilogue_bias_res_kernel<true><<<blocks, threads, 0, stream>>>(
+            raw_out, x_scale, w_scale, bias, x_res, N, cols);
+    } else {
+        q4vis_fp8_epilogue_bias_res_kernel<false><<<blocks, threads, 0, stream>>>(
+            raw_out, x_scale, w_scale, bias, x_res, N, cols);
+    }
+}
+
+static void launch_fp8_epilogue_bias_gelu_tanh_to_fp8(
+    const void* raw_out,
+    bool raw_is_bf16,
+    const float* x_scale,
+    const float* w_scale,
+    const __nv_bfloat16* bias,
+    uint8_t* dst_fp8,
+    float* dst_scale,
+    uint32_t N,
+    uint32_t N_pad,
+    uint32_t cols,
+    cudaStream_t stream)
+{
+    if ((cols & 7u) == 0u && cols <= 2048u) {
+        if (raw_is_bf16) {
+            q4vis_fp8_epilogue_bias_gelu_tanh_to_fp8_vec_kernel<true, 128u><<<N_pad, 128u, 0, stream>>>(
+                raw_out, x_scale, w_scale, bias, dst_fp8, dst_scale, N, N_pad, cols);
+        } else {
+            q4vis_fp8_epilogue_bias_gelu_tanh_to_fp8_vec_kernel<false, 128u><<<N_pad, 128u, 0, stream>>>(
+                raw_out, x_scale, w_scale, bias, dst_fp8, dst_scale, N, N_pad, cols);
+        }
+    } else if ((cols & 7u) == 0u && cols <= 8192u) {
+        if (raw_is_bf16) {
+            q4vis_fp8_epilogue_bias_gelu_tanh_to_fp8_vec_kernel<true, 512u><<<N_pad, 512u, 0, stream>>>(
+                raw_out, x_scale, w_scale, bias, dst_fp8, dst_scale, N, N_pad, cols);
+        } else {
+            q4vis_fp8_epilogue_bias_gelu_tanh_to_fp8_vec_kernel<false, 512u><<<N_pad, 512u, 0, stream>>>(
+                raw_out, x_scale, w_scale, bias, dst_fp8, dst_scale, N, N_pad, cols);
+        }
+    } else {
+        if (raw_is_bf16) {
+            q4vis_fp8_epilogue_bias_gelu_tanh_to_fp8_generic_kernel<true><<<N_pad, 256u, 0, stream>>>(
+                raw_out, x_scale, w_scale, bias, dst_fp8, dst_scale, N, N_pad, cols);
+        } else {
+            q4vis_fp8_epilogue_bias_gelu_tanh_to_fp8_generic_kernel<false><<<N_pad, 256u, 0, stream>>>(
+                raw_out, x_scale, w_scale, bias, dst_fp8, dst_scale, N, N_pad, cols);
+        }
+    }
+}
+
+static void launch_fp8_epilogue_bias_gelu_erf_bf16(
+    const void* raw_out,
+    bool raw_is_bf16,
+    const float* x_scale,
+    const float* w_scale,
+    const __nv_bfloat16* bias,
+    __nv_bfloat16* out_bf16,
+    uint32_t N,
+    uint32_t cols,
+    cudaStream_t stream)
+{
+    const size_t work_items = ((cols & 7u) == 0u)
+        ? (static_cast<size_t>(N) * (cols >> 3))
+        : (static_cast<size_t>(N) * cols);
+    const uint32_t threads = 256u;
+    const uint32_t blocks  = static_cast<uint32_t>(std::max<size_t>(1u, (work_items + threads - 1u) / threads));
+    if (raw_is_bf16) {
+        q4vis_fp8_epilogue_bias_gelu_erf_bf16_kernel<true><<<blocks, threads, 0, stream>>>(
+            nullptr, x_scale, w_scale, bias, out_bf16, N, cols);
+    } else {
+        q4vis_fp8_epilogue_bias_gelu_erf_bf16_kernel<false><<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<const float*>(raw_out), x_scale, w_scale, bias, out_bf16, N, cols);
     }
 }
 
@@ -2439,7 +3849,7 @@ static bool qwen4_vision_run_body(
     const uint32_t merged_dim = c.merged_dim();
     const uint32_t D_out      = c.out_hidden_size;
 
-    /* Step 1: patch_embed ([N, P_dim] @ [D, P_dim]^T + bias -> d_x_bf16 [N, D]) */
+    /* Step 1: patch_embed ([N, P_dim] @ [D, P_dim]^T + bias -> d_x_bf16 [N, D]) — always BF16 */
     if (!run_bf16_lt_gemm(enc, Q4VIS_LT_OP_BIAS, enc->d_work_bf16, enc->d_patch_embed_w,
                           enc->d_patch_embed_b, enc->d_x_bf16, N, D, P_dim, stream, err)) {
         return false;
@@ -2483,7 +3893,160 @@ static bool qwen4_vision_run_body(
     const uint32_t hd_stride = (HD + 7u) & ~7u;
     const size_t fa_gen_smem_bytes = 2u * FA_BC * hd_stride * sizeof(__nv_bfloat16);
 
-    /* Step 4: Transformer Blocks 0 .. depth - 1 */
+    if (enc->use_fp8) {
+        const uint32_t N_pad     = static_cast<uint32_t>(align_up_sz(N, 16u));
+        const uint32_t N_img_pad = static_cast<uint32_t>(align_up_sz(N_img, 16u));
+        const bool can_fuse_res_ln = ((D & 7u) == 0u && D <= 2048u);
+
+        float* cur_sc = enc->d_act_sc_f32;
+        float* alt_sc = enc->d_act_sc_f32 + enc->act_sc_stride;
+        bool prev_norm1_fused = false;
+
+        /* Step 4 (W8A8 FP8 E4M3): Transformer Blocks 0 .. depth - 1 */
+        for (uint32_t l = 0u; l < c.depth; ++l) {
+            const Qwen4VisionBlockWeights& bw = enc->blocks[l];
+            void* raw_out = nullptr;
+            bool out_is_bf16 = true;
+
+            /* 4a. norm1 + per-token FP8 quant */
+            if (!prev_norm1_fused) {
+                launch_layernorm_fp8(enc->d_x_bf16, bw.norm1_w, bw.norm1_b,
+                                     enc->d_act_fp8, cur_sc, N, N_pad, D, stream);
+            }
+
+            /* 4b. attn.qkv W8A8 FP8 GEMM -> raw [N_pad, 3*D] */
+            if (!run_fp8_lt_gemm_raw(enc, enc->d_act_fp8, bw.qkv_w_fp8, N_pad, 3u * D, D,
+                                     &raw_out, &out_is_bf16, stream, err)) {
+                return false;
+            }
+
+            /* 4c. Fused QKV scale + bias + split + 2D RoPE -> [NH, N, HD] BF16 */
+            if (HD == 72u) {
+                if (out_is_bf16) {
+                    q4vis_qkv_scale_bias_split_rope_hd72_kernel<true><<<qkv_hd72_blocks, 288u, 0, stream>>>(
+                        raw_out, cur_sc, bw.qkv_w_sc, bw.qkv_b,
+                        enc->d_rope_cos_f32, enc->d_rope_sin_f32,
+                        d_q_bf16, d_k_bf16, d_v_bf16, N, NH);
+                } else {
+                    q4vis_qkv_scale_bias_split_rope_hd72_kernel<false><<<qkv_hd72_blocks, 288u, 0, stream>>>(
+                        raw_out, cur_sc, bw.qkv_w_sc, bw.qkv_b,
+                        enc->d_rope_cos_f32, enc->d_rope_sin_f32,
+                        d_q_bf16, d_k_bf16, d_v_bf16, N, NH);
+                }
+            } else {
+                if (out_is_bf16) {
+                    q4vis_qkv_scale_bias_split_rope_generic_kernel<true><<<qkv_gen_grid, rope_threads, 0, stream>>>(
+                        raw_out, cur_sc, bw.qkv_w_sc, bw.qkv_b,
+                        enc->d_rope_cos_f32, enc->d_rope_sin_f32,
+                        d_q_bf16, d_k_bf16, d_v_bf16, N, NH, HD);
+                } else {
+                    q4vis_qkv_scale_bias_split_rope_generic_kernel<false><<<qkv_gen_grid, rope_threads, 0, stream>>>(
+                        raw_out, cur_sc, bw.qkv_w_sc, bw.qkv_b,
+                        enc->d_rope_cos_f32, enc->d_rope_sin_f32,
+                        d_q_bf16, d_k_bf16, d_v_bf16, N, NH, HD);
+                }
+            }
+
+            /* 4d. Per-frame full bidirectional FlashAttention -> d_norm_bf16 [N, D] */
+            if (HD == 72u) {
+                q4vis_flash_attn_hd72_mma_kernel<<<fa_mma_grid, FA_MMA_WARPS * 32u, fa_mma_smem_bytes, stream>>>(
+                    d_q_bf16, d_k_bf16, d_v_bf16, enc->d_norm_bf16, N, S, NH, attn_scale);
+            } else {
+                q4vis_flash_attn_generic_kernel<<<fa_gen_grid, FA_WARPS * 32u, fa_gen_smem_bytes, stream>>>(
+                    d_q_bf16, d_k_bf16, d_v_bf16, enc->d_norm_bf16, N, S, NH, HD, hd_stride, attn_scale);
+            }
+
+            /* 4d-quant. 1-pass per-token BF16 -> FP8 quant for attn.proj */
+            launch_bf16_to_fp8_pertoken(enc->d_norm_bf16, enc->d_act_fp8, cur_sc, N, N_pad, D, stream);
+
+            /* 4e. attn.proj W8A8 FP8 GEMM -> raw [N_pad, D] */
+            if (!run_fp8_lt_gemm_raw(enc, enc->d_act_fp8, bw.proj_w_fp8, N_pad, D, D,
+                                     &raw_out, &out_is_bf16, stream, err)) {
+                return false;
+            }
+
+            /* 4e+4f. Fused attn.proj scale+bias+residual add + norm2 + per-token FP8 quant */
+            if (can_fuse_res_ln) {
+                launch_fp8_res_layernorm_fp8(
+                    raw_out, out_is_bf16, cur_sc, bw.proj_w_sc, bw.proj_b, enc->d_x_bf16,
+                    bw.norm2_w, bw.norm2_b, enc->d_act_fp8, alt_sc, N, N_pad, D, stream);
+                std::swap(cur_sc, alt_sc);
+            } else {
+                launch_fp8_epilogue_bias_res(
+                    raw_out, out_is_bf16, cur_sc, bw.proj_w_sc, bw.proj_b, enc->d_x_bf16, N, D, stream);
+                launch_layernorm_fp8(enc->d_x_bf16, bw.norm2_w, bw.norm2_b,
+                                     enc->d_act_fp8, cur_sc, N, N_pad, D, stream);
+            }
+
+            /* 4g. mlp.linear_fc1 W8A8 FP8 GEMM -> raw [N_pad, M] */
+            if (!run_fp8_lt_gemm_raw(enc, enc->d_act_fp8, bw.mlp_fc1_w_fp8, N_pad, M, D,
+                                     &raw_out, &out_is_bf16, stream, err)) {
+                return false;
+            }
+
+            /* 4g-epilogue. Fused scale + bias + gelu_pytorch_tanh + per-token FP8 quant */
+            launch_fp8_epilogue_bias_gelu_tanh_to_fp8(
+                raw_out, out_is_bf16, cur_sc, bw.mlp_fc1_w_sc, bw.mlp_fc1_b,
+                enc->d_act_fp8, alt_sc, N, N_pad, M, stream);
+            std::swap(cur_sc, alt_sc);
+
+            /* 4h. mlp.linear_fc2 W8A8 FP8 GEMM -> raw [N_pad, D] */
+            if (!run_fp8_lt_gemm_raw(enc, enc->d_act_fp8, bw.mlp_fc2_w_fp8, N_pad, D, M,
+                                     &raw_out, &out_is_bf16, stream, err)) {
+                return false;
+            }
+
+            /* 4h-epilogue. Fuse with next block's norm1 + FP8 quant when debug_dump == nullptr */
+            const bool fuse_next_norm1 = (debug_dump == nullptr) && ((l + 1u) < c.depth) && can_fuse_res_ln;
+            if (fuse_next_norm1) {
+                const Qwen4VisionBlockWeights& next_bw = enc->blocks[l + 1u];
+                launch_fp8_res_layernorm_fp8(
+                    raw_out, out_is_bf16, cur_sc, bw.mlp_fc2_w_sc, bw.mlp_fc2_b, enc->d_x_bf16,
+                    next_bw.norm1_w, next_bw.norm1_b, enc->d_act_fp8, alt_sc, N, N_pad, D, stream);
+                std::swap(cur_sc, alt_sc);
+                prev_norm1_fused = true;
+            } else {
+                launch_fp8_epilogue_bias_res(
+                    raw_out, out_is_bf16, cur_sc, bw.mlp_fc2_w_sc, bw.mlp_fc2_b, enc->d_x_bf16, N, D, stream);
+                prev_norm1_fused = false;
+                if (debug_dump && l == 0u && debug_dump->capture_after_block0) {
+                    if (!capture_bf16_stage_to_f32(enc->d_x_bf16, static_cast<size_t>(N) * D, stream, debug_dump->after_block0)) {
+                        set_err(err, "qwen4_vision_encode: failed to capture after_block0");
+                        return false;
+                    }
+                }
+                if (debug_dump && l == (c.depth - 1u) && debug_dump->capture_after_block26) {
+                    if (!capture_bf16_stage_to_f32(enc->d_x_bf16, static_cast<size_t>(N) * D, stream, debug_dump->after_block26)) {
+                        set_err(err, "qwen4_vision_encode: failed to capture after_block26");
+                        return false;
+                    }
+                }
+            }
+        }
+
+        /* Step 5 (FP8 merger.fc1 + BF16 merger.fc2): Spatial Merger (use_postshuffle_norm = false) */
+        launch_layernorm(enc->d_x_bf16, enc->d_merger_norm_w, enc->d_merger_norm_b, enc->d_norm_bf16, N, D, stream);
+        launch_bf16_to_fp8_pertoken(enc->d_norm_bf16, enc->d_act_fp8, cur_sc, N_img, N_img_pad, merged_dim, stream);
+
+        void* raw_m1 = nullptr;
+        bool m1_is_bf16 = true;
+        if (!run_fp8_lt_gemm_raw(enc, enc->d_act_fp8, enc->d_merger_fc1_w_fp8, N_img_pad, merged_dim, merged_dim,
+                                 &raw_m1, &m1_is_bf16, stream, err)) {
+            return false;
+        }
+        launch_fp8_epilogue_bias_gelu_erf_bf16(
+            raw_m1, m1_is_bf16, cur_sc, enc->d_merger_fc1_w_sc, enc->d_merger_fc1_b,
+            enc->d_work_bf16, N_img, merged_dim, stream);
+
+        /* 5c. merger.linear_fc2 BF16 GEMM + fused bias -> d_final_out [N_img, D_out] */
+        if (!run_bf16_lt_gemm(enc, Q4VIS_LT_OP_BIAS, enc->d_work_bf16, enc->d_merger_fc2_w,
+                              enc->d_merger_fc2_b, d_final_out, N_img, D_out, merged_dim, stream, err)) {
+            return false;
+        }
+        return true;
+    }
+
+    /* Step 4 (BF16 default): Transformer Blocks 0 .. depth - 1 */
     for (uint32_t l = 0u; l < c.depth; ++l) {
         const Qwen4VisionBlockWeights& bw = enc->blocks[l];
 

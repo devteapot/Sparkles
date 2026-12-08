@@ -90,7 +90,11 @@ static void print_usage(const char* prog) {
         "  --min-p <float>          Min-p relative probability threshold (default: 0.0)\n"
         "  --seed <uint64>          RNG seed (default: 42)\n"
         "  --mtp <0..3>             MTP speculative draft depth (default: 0)\n"
-        "  --draft-vocab <N>        Limit MTP draft lm_head to first N vocab rows (0=full)\n"
+        "  --mtp-adaptive           Dynamic per-step Batched MTP depth kd in [1..mtp] (auto-enables 64K auto-shortlist)\n"
+        "  --no-mtp-adaptive        Disable adaptive Batched MTP depth selection\n"
+        "  --draft-vocab <N|auto>   Limit MTP draft lm_head to first N vocab rows (0=full, auto=65536 w/ auto-escalation)\n"
+        "  --draft-vocab-auto       Auto-escalate draft_vocab -> full vocab on high-ID/multilingual streams (default: ON)\n"
+        "  --no-draft-vocab-auto    Force static draft_vocab without EWMA auto-escalation\n"
         "  --dflash2 <dir>          Enable DFlash2 block-8 parallel drafter from checkpoint dir\n"
         "  --dflash2-fp8            Quantize DFlash2 5-layer dense projections to FP8_ROW on GPU\n"
         "  --dflash2-nvfp4          Quantize DFlash2 5-layer qkv/o/mlp to NVFP4 + fused SM121 TC kernels\n"
@@ -140,6 +144,9 @@ int main(int argc, char** argv) {
     bool dump_all_logits = false;
     bool bench = false;
     bool prefill_chunk_explicit = false;
+    bool mtp_explicit = false;
+    bool draft_vocab_explicit = false;
+    bool draft_vocab_auto_explicit = false;
 
     Qwen4RuntimeOptions opts;
 
@@ -217,8 +224,27 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "--mtp must be in 0..3\n");
                 return 1;
             }
+            mtp_explicit = true;
+        } else if (strcmp(a, "--mtp-adaptive") == 0) {
+            opts.mtp_adaptive = true;
+        } else if (strcmp(a, "--no-mtp-adaptive") == 0) {
+            opts.mtp_adaptive = false;
         } else if (strcmp(a, "--draft-vocab") == 0) {
-            opts.draft_vocab = (uint32_t)strtoul(need(a), nullptr, 10);
+            const char* dv = need(a);
+            if (strcmp(dv, "auto") == 0) {
+                opts.draft_vocab = 65536u;
+                opts.draft_vocab_auto = true;
+                draft_vocab_auto_explicit = true;
+            } else {
+                opts.draft_vocab = (uint32_t)strtoul(dv, nullptr, 10);
+            }
+            draft_vocab_explicit = true;
+        } else if (strcmp(a, "--draft-vocab-auto") == 0) {
+            opts.draft_vocab_auto = true;
+            draft_vocab_auto_explicit = true;
+        } else if (strcmp(a, "--no-draft-vocab-auto") == 0) {
+            opts.draft_vocab_auto = false;
+            draft_vocab_auto_explicit = true;
         } else if (strcmp(a, "--dflash2") == 0) {
             opts.dflash2_dir = need(a);
         } else if (strcmp(a, "--dflash2-fp8") == 0) {
@@ -300,6 +326,14 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (opts.mtp_adaptive && !mtp_explicit) {
+        opts.mtp_depth = 3u;
+    }
+    if (opts.mtp_adaptive && !draft_vocab_explicit) {
+        opts.draft_vocab = 65536u;
+        if (!draft_vocab_auto_explicit) opts.draft_vocab_auto = true;
+    }
+
     if (!save_ple_fp8_path.empty()) {
         if (ple_dir.empty()) {
             fprintf(stderr, "Error: --save-ple-fp8 requires --ple-dir <hf_dir>\n");
@@ -377,8 +411,10 @@ int main(int argc, char** argv) {
             const size_t max_super = (opts.max_ctx > 65536u) ? 8192u : 16384u;
             const size_t aligned = ((total_batch_prompt_tokens + 1023u) / 1024u) * 1024u;
             opts.prefill_chunk = (uint32_t)std::min(max_super, std::max<size_t>(2048u, aligned));
+        } else if (max_prompt_len >= 6144u && opts.max_ctx <= 262144u) {
+            opts.prefill_chunk = 8192u;
         } else if (max_prompt_len >= 3072u) {
-            opts.prefill_chunk = (opts.max_ctx > 131072u) ? 2048u : 4096u;
+            opts.prefill_chunk = 4096u;
         } else if (max_prompt_len > 1024u) {
             opts.prefill_chunk = 2048u;
         }
@@ -562,6 +598,17 @@ int main(int argc, char** argv) {
             fprintf(jf, "  \"mtp_accepted_per_cycle\": %.4f,\n", mtp_per_cycle);
             fprintf(jf, "  \"avg_accept\": %.4f,\n", avg_accept);
         }
+        if (stats.mtp_k1_cycles > 0 || stats.mtp_k2_cycles > 0 || stats.mtp_k3_cycles > 0) {
+            fprintf(jf, "  \"mtp_k1_cycles\": %llu,\n", (unsigned long long)stats.mtp_k1_cycles);
+            fprintf(jf, "  \"mtp_k2_cycles\": %llu,\n", (unsigned long long)stats.mtp_k2_cycles);
+            fprintf(jf, "  \"mtp_k3_cycles\": %llu,\n", (unsigned long long)stats.mtp_k3_cycles);
+        }
+        if (stats.draft_vocab_total_cycles > 0) {
+            const double esc_frac = (double)stats.draft_vocab_escalated_cycles / (double)stats.draft_vocab_total_cycles;
+            fprintf(jf, "  \"draft_vocab_escalated_cycles\": %llu,\n", (unsigned long long)stats.draft_vocab_escalated_cycles);
+            fprintf(jf, "  \"draft_vocab_total_cycles\": %llu,\n", (unsigned long long)stats.draft_vocab_total_cycles);
+            fprintf(jf, "  \"draft_vocab_escalated_frac\": %.4f,\n", esc_frac);
+        }
         if (stats.dflash2_hits > 0 || stats.suffix_hits > 0 || stats.mtp_fallback_hits > 0) {
             fprintf(jf, "  \"dflash2_hits\": %llu,\n", (unsigned long long)stats.dflash2_hits);
             fprintf(jf, "  \"suffix_hits\": %llu,\n", (unsigned long long)stats.suffix_hits);
@@ -608,6 +655,17 @@ int main(int argc, char** argv) {
         if (stats.mtp_cycles > 0) {
             printf("mtp_accepted_per_cycle: %.4f\n", mtp_per_cycle);
             printf("avg_accept: %.4f\n", avg_accept);
+        }
+        if (stats.mtp_k1_cycles > 0 || stats.mtp_k2_cycles > 0 || stats.mtp_k3_cycles > 0) {
+            printf("mtp_k1_cycles: %llu\n", (unsigned long long)stats.mtp_k1_cycles);
+            printf("mtp_k2_cycles: %llu\n", (unsigned long long)stats.mtp_k2_cycles);
+            printf("mtp_k3_cycles: %llu\n", (unsigned long long)stats.mtp_k3_cycles);
+        }
+        if (stats.draft_vocab_total_cycles > 0) {
+            const double esc_frac = (double)stats.draft_vocab_escalated_cycles / (double)stats.draft_vocab_total_cycles;
+            printf("draft_vocab_escalated_cycles: %llu\n", (unsigned long long)stats.draft_vocab_escalated_cycles);
+            printf("draft_vocab_total_cycles: %llu\n", (unsigned long long)stats.draft_vocab_total_cycles);
+            printf("draft_vocab_escalated_frac: %.4f\n", esc_frac);
         }
         if (stats.dflash2_hits > 0 || stats.suffix_hits > 0 || stats.mtp_fallback_hits > 0) {
             printf("dflash2_hits: %llu\n", (unsigned long long)stats.dflash2_hits);

@@ -19,6 +19,7 @@
  */
 
 #include "core/sparkles_backend.h"
+#include "core/sparkles_cpu_affinity.h"
 #include "core/sparkles_image.h"
 #include "core/sparkles_registry.h"
 #include "core/sparkles_tokenizer.h"
@@ -174,6 +175,7 @@ struct ServerContext {
     bool                             use_jinja           = false;
     bool                             qwen4_card_defaults = false;
     std::string                      model_name;
+    std::string                      pcore_affinity      = "homogeneous";
     int64_t                          created_ts          = 0;
     SteeringParams                   default_steering{};
 };
@@ -289,7 +291,9 @@ struct SseConnection {
  * wakeups, bounded per-connection write backpressure, and instant disconnect cleanup. */
 class AsyncSseWorker {
 public:
-    AsyncSseWorker() {
+    explicit AsyncSseWorker(std::vector<int> pin_cpus = {})
+        : pin_cpus_(std::move(pin_cpus))
+    {
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         wakeup_   = std::make_shared<EventWakeup>();
         wakeup_->event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -661,6 +665,9 @@ private:
     }
 
     void worker_main() {
+        if (!pin_cpus_.empty()) {
+            pin_current_thread_to_cpus(pin_cpus_);
+        }
         conns_.reserve(64u);
         struct epoll_event events[64];
         while (!stopping_.load(std::memory_order_acquire) &&
@@ -732,6 +739,7 @@ private:
     std::atomic<bool>                          has_pending_add_{false};
     std::deque<std::unique_ptr<SseConnection>> pending_add_;
     std::vector<std::unique_ptr<SseConnection>> conns_;
+    std::vector<int>                           pin_cpus_;
     std::thread                                worker_;
 };
 
@@ -1372,6 +1380,9 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"total_cached_tokens\":" << st.total_cached_tokens << ","
         << "\"spec_dflash2_steps\":" << st.spec_dflash2_steps << ","
         << "\"spec_batch_mtp_steps\":" << st.spec_batch_mtp_steps << ","
+        << "\"spec_batch_mtp_k1_steps\":" << st.spec_batch_mtp_k1_steps << ","
+        << "\"spec_batch_mtp_k2_steps\":" << st.spec_batch_mtp_k2_steps << ","
+        << "\"spec_batch_mtp_k3_steps\":" << st.spec_batch_mtp_k3_steps << ","
         << "\"spec_drafted_tokens\":" << st.spec_drafted_tokens << ","
         << "\"spec_accepted_tokens\":" << st.spec_accepted_tokens << ","
         << "\"prefix_coalesce_hits\":" << st.prefix_coalesce_hits << ","
@@ -1401,6 +1412,7 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"qwen4_card_defaults\":" << (ctx.qwen4_card_defaults ? "true" : "false") << ","
         << "\"chat_template_mode\":"
         << json_escape(ctx.use_jinja ? "jinja" : ctx.tokenizer->native_chat_mode_name()) << ","
+        << "\"pcore_affinity\":" << json_escape(ctx.pcore_affinity) << ","
         << "\"gpu_allocated_gb\":" << ctx.backend->gpu_allocated_gb()
         << "}";
     send_json_response(fd, 200, "OK", oss.str());
@@ -3212,8 +3224,9 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
 /* Bounded fixed-size HTTP worker pool with atomic queue->active tracking & clean joinable shutdown */
 class HttpWorkerPool {
 public:
-    HttpWorkerPool(uint32_t num_workers, size_t max_queue, const ServerContext* ctx)
-        : max_queue_(max_queue), ctx_(ctx)
+    HttpWorkerPool(uint32_t num_workers, size_t max_queue, const ServerContext* ctx,
+                   std::vector<int> pin_cpus = {})
+        : max_queue_(max_queue), ctx_(ctx), pin_cpus_(std::move(pin_cpus))
     {
         workers_.reserve(num_workers);
         for (uint32_t i = 0u; i < num_workers; ++i) {
@@ -3269,6 +3282,9 @@ public:
 
 private:
     void worker_main() {
+        if (!pin_cpus_.empty()) {
+            pin_current_thread_to_cpus(pin_cpus_);
+        }
         while (true) {
             int fd = -1;
             {
@@ -3298,6 +3314,7 @@ private:
 
     size_t                   max_queue_ = 128u;
     const ServerContext*     ctx_       = nullptr;
+    std::vector<int>         pin_cpus_;
     std::mutex               mu_;
     std::condition_variable  cv_;
     std::deque<int>          queue_;
@@ -3329,6 +3346,7 @@ static void print_usage(const char* prog) {
         "  --max-queue <N>              Max waiting inference requests (default: 256)\n"
         "  --no-paged-kv                Disable paged KV pool (use static contiguous KV)\n"
         "  --no-graph                   Disable CUDA Graph capture\n"
+        "  --no-pin-pcores              Disable automatic P-core CPU affinity pinning on heterogeneous CPUs\n"
         "  --qwen4-card-defaults        Default omitted sampling params to Qwen4 model card (Think vs Non-think)\n"
         "  --steering-vec <path>        Preload .svec activation steering vector (repeatable, up to 8)\n"
         "  --steering-proj <float>      Server default directional projection scale (default: 0.0)\n"
@@ -3368,6 +3386,7 @@ int main(int argc, char** argv) {
     scfg.max_waiting_requests       = 256u;
     bool prefill_chunk_explicit     = false;
     bool qwen4_card_defaults        = false;
+    bool no_pin_pcores              = false;
 
     SteeringParams default_steering{};
     default_steering.vector_id   = -1;
@@ -3426,6 +3445,8 @@ int main(int argc, char** argv) {
             common.paged_kv = false;
         } else if (strcmp(a, "--no-graph") == 0) {
             common.use_cuda_graph = false;
+        } else if (strcmp(a, "--no-pin-pcores") == 0) {
+            no_pin_pcores = true;
         } else if (strcmp(a, "--qwen4-card-defaults") == 0) {
             qwen4_card_defaults = true;
         } else if (strcmp(a, "--steering-vec") == 0) {
@@ -3564,6 +3585,22 @@ int main(int argc, char** argv) {
     scfg.think_close_id     = tokenizer->think_close_id();
     scfg.tool_call_open_id  = tokenizer->tool_call_open_id();
     scfg.tool_call_close_id = tokenizer->tool_call_close_id();
+    scfg.pin_pcores         = !no_pin_pcores;
+
+    const PcoreTopology    pcore_topo  = no_pin_pcores ? PcoreTopology{} : detect_pcores();
+    const std::vector<int> http_pcores = http_pcores_for(pcore_topo);
+    std::string pcore_affinity_str = "homogeneous";
+    if (no_pin_pcores) {
+        pcore_affinity_str = "disabled";
+        fprintf(stderr, "[sparkles_server] P-core affinity: disabled (--no-pin-pcores)\n");
+    } else if (pcore_topo.heterogeneous && !pcore_topo.pcores.empty()) {
+        pcore_affinity_str = pcore_topo.summary() +
+            " (scheduler=cpu" + std::to_string(pcore_topo.pcores[0]) +
+            ", http=cpus " + format_cpu_list(http_pcores) + ")";
+        fprintf(stderr, "[sparkles_server] P-core affinity: %s\n", pcore_affinity_str.c_str());
+    } else {
+        fprintf(stderr, "[sparkles_server] P-core affinity: homogeneous (unpinned)\n");
+    }
 
     if (!backend->steering_vectors().empty() &&
         (default_steering.proj_scale != 0.0f || default_steering.add_scale != 0.0f)) {
@@ -3575,7 +3612,7 @@ int main(int argc, char** argv) {
 
     ToolReplayCache tool_cache(4096u);
     proto::ResponseContinuationStore resp_store(512u);
-    AsyncSseWorker  sse_worker;
+    AsyncSseWorker  sse_worker(http_pcores);
 
     ServerContext ctx{};
     ctx.backend             = backend.get();
@@ -3588,6 +3625,7 @@ int main(int argc, char** argv) {
     ctx.use_jinja           = use_jinja;
     ctx.qwen4_card_defaults = qwen4_card_defaults;
     ctx.model_name          = model_name;
+    ctx.pcore_affinity      = pcore_affinity_str;
     ctx.created_ts          = unix_timestamp();
     ctx.default_steering    = default_steering;
 
@@ -3643,7 +3681,13 @@ int main(int argc, char** argv) {
     }
 
     const uint32_t num_workers = std::max(16u, std::min(64u, backend->caps().max_batch * 4u));
-    HttpWorkerPool pool(num_workers, 128u, &ctx);
+    HttpWorkerPool pool(num_workers, 128u, &ctx, http_pcores);
+
+    /* Pin accept loop (main thread) to HTTP P-cores AFTER all child threads (including
+     * unpinned --kv-disk-dir spill thread & dedicated scheduler P-core) are spawned. */
+    if (!http_pcores.empty()) {
+        pin_current_thread_to_cpus(http_pcores);
+    }
 
     fprintf(stderr, "[sparkles_server] Listening on http://%s:%d (workers=%u, async_sse=1, mixed_quantum=%u, solo_chunk=%u, prefix_ckpts=%u)\n",
             host.c_str(), port, num_workers, scfg.mixed_prefill_quantum, scfg.solo_prefill_quantum, scfg.max_prefix_checkpoints);

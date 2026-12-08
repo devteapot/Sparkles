@@ -39,6 +39,8 @@ struct BatchSpecResult {
     uint64_t  drafted            = 0ull;
     uint64_t  accepted           = 0ull;
     bool      ran_block_verify   = false;
+    uint32_t  req_kd             = 0u; /* Input: 0 = backend default batch_mtp_depth, 1..batch_mtp_depth when caps.mtp_adaptive */
+    uint32_t  used_kd            = 0u; /* Output (optional): actual MTP draft depth executed by backend */
 };
 
 struct BackendCapabilities {
@@ -65,6 +67,7 @@ struct BackendCapabilities {
     bool                 has_batch_mtp        = false;
     uint32_t             batch_mtp_cap        = 0u;
     uint32_t             batch_mtp_depth      = 0u;    /* Draft depth kd in [1..3] for Batched MTP */
+    bool                 mtp_adaptive         = false; /* Dynamic per-step Batched MTP depth kd in [1..batch_mtp_depth] */
     bool                 has_suffix_spec      = false; /* Per-slot CPU SuffixIndex n-gram drafter */
 
     /* Multimodal / vision capability hints */

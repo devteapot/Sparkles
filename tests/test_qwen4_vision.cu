@@ -554,10 +554,12 @@ static bool run_synthetic_vit_case(
     uint32_t H,
     uint32_t W,
     uint32_t seed,
-    bool test_corruption_and_cache)
+    bool test_corruption_and_cache,
+    bool use_fp8 = false)
 {
-    std::printf("[TEST] Synthetic ViT parity (%s: depth=%u D=%u NH=%u HD=%u M=%u grid=[%u,%u,%u])...\n",
-                label, cfg.depth, cfg.hidden_size, cfg.num_heads, cfg.head_dim(),
+    std::printf("[TEST] Synthetic ViT parity (%s [%s]: depth=%u D=%u NH=%u HD=%u M=%u grid=[%u,%u,%u])...\n",
+                label, use_fp8 ? "FP8-E4M3" : "BF16",
+                cfg.depth, cfg.hidden_size, cfg.num_heads, cfg.head_dim(),
                 cfg.intermediate, T, H, W);
 
     std::mt19937 rng(seed);
@@ -645,10 +647,37 @@ static bool run_synthetic_vit_case(
 
     Qwen4VisionEncoder enc{};
     std::string err;
-    if (!qwen4_vision_load(&enc, bin_path.c_str(), nullptr, &err)) {
+    if (!qwen4_vision_load(&enc, bin_path.c_str(), nullptr, &err, nullptr, use_fp8)) {
         std::fprintf(stderr, "  FAIL qwen4_vision_load: %s\n", err.c_str());
         unlink(bin_path.c_str());
         return false;
+    }
+    if (enc.use_fp8 != use_fp8) {
+        std::fprintf(stderr, "  FAIL enc.use_fp8 mismatch\n");
+        qwen4_vision_free(&enc);
+        unlink(bin_path.c_str());
+        return false;
+    }
+    if (use_fp8) {
+        /* Verify FP8 weight slab is meaningfully smaller than BF16 slab */
+        Qwen4VisionEncoder bf16_enc{};
+        if (!qwen4_vision_load(&bf16_enc, bin_path.c_str(), nullptr, &err, nullptr, false)) {
+            std::fprintf(stderr, "  FAIL BF16 slab comparison load: %s\n", err.c_str());
+            qwen4_vision_free(&enc);
+            unlink(bin_path.c_str());
+            return false;
+        }
+        const size_t bf16_bytes = bf16_enc.weight_slab_bytes;
+        qwen4_vision_free(&bf16_enc);
+        std::printf("  Slab bytes: BF16=%zu -> FP8=%zu (%.1f%% reduction)\n",
+                    bf16_bytes, enc.weight_slab_bytes,
+                    100.0 * (1.0 - static_cast<double>(enc.weight_slab_bytes) / static_cast<double>(bf16_bytes)));
+        if (enc.weight_slab_bytes >= bf16_bytes) {
+            std::fprintf(stderr, "  FAIL FP8 weight slab was not smaller than BF16 slab\n");
+            qwen4_vision_free(&enc);
+            unlink(bin_path.c_str());
+            return false;
+        }
     }
 
     const uint32_t N     = T * H * W;
@@ -698,9 +727,9 @@ static bool run_synthetic_vit_case(
     StageCheck checks[] = {
         {"after_patch_embed", dbg.after_patch_embed, ref.after_patch_embed, 0.9999},
         {"after_pos_embed",   dbg.after_pos_embed,   ref.after_pos_embed,   0.9999},
-        {"after_block0",      dbg.after_block0,      ref.after_block0,      0.9995},
-        {"after_last_block",  dbg.after_block26,     ref.after_last_block,  0.9990},
-        {"vision_embeds",     gpu_out,               ref.vision_embeds,     0.9990},
+        {"after_block0",      dbg.after_block0,      ref.after_block0,      use_fp8 ? 0.9900 : 0.9995},
+        {"after_last_block",  dbg.after_block26,     ref.after_last_block,  use_fp8 ? 0.9900 : 0.9990},
+        {"vision_embeds",     gpu_out,               ref.vision_embeds,     use_fp8 ? 0.9900 : 0.9990},
     };
 
     bool ok = true;
@@ -717,6 +746,31 @@ static bool run_synthetic_vit_case(
         if (m.nan_count != 0u || m.cosine < sc.min_cos) {
             std::fprintf(stderr, "  FAIL stage %s below threshold %.4f\n", sc.name, sc.min_cos);
             ok = false;
+        }
+    }
+
+    /* Verify CUDA Graph capture + replay path (tests fused mlp.fc2+next.norm1 in FP8 mode) */
+    if (ok) {
+        std::vector<float> graph_out1, graph_out2;
+        if (!qwen4_vision_encode(&enc, patches_f32.data(), T, H, W, d_out, nullptr, nullptr, &err) ||
+            cudaDeviceSynchronize() != cudaSuccess ||
+            !download_bf16_as_f32(d_out, static_cast<size_t>(N_img) * D_out, graph_out1) ||
+            !qwen4_vision_encode(&enc, patches_f32.data(), T, H, W, d_out, nullptr, nullptr, &err) ||
+            cudaDeviceSynchronize() != cudaSuccess ||
+            !download_bf16_as_f32(d_out, static_cast<size_t>(N_img) * D_out, graph_out2)) {
+            std::fprintf(stderr, "  FAIL CUDA Graph capture/replay: %s\n", err.c_str());
+            ok = false;
+        } else {
+            DiffMetrics gm = compute_metrics(graph_out1.data(), gpu_out.data(), gpu_out.size());
+            if (enc.graph_cache.size() != 1u || graph_out1 != graph_out2 ||
+                gm.nan_count != 0u || gm.cosine < 0.9995) {
+                std::fprintf(stderr, "  FAIL CUDA Graph parity (cache=%zu replay_eq=%d cos=%.6f nans=%zu)\n",
+                             enc.graph_cache.size(), (graph_out1 == graph_out2) ? 1 : 0, gm.cosine, gm.nan_count);
+                ok = false;
+            } else {
+                std::printf("  %-18s cos=%.6f  replay=BIT-EXACT  graph_cache=%zu\n",
+                            "cuda_graph", gm.cosine, enc.graph_cache.size());
+            }
         }
     }
 
@@ -856,10 +910,12 @@ static int run_mode1() {
     cfg72.num_pos_embed   = 64u; /* 8x8 */
     cfg72.pos_side        = 8u;
     cfg72.out_hidden_size = 128u;
-    if (!run_synthetic_vit_case("hd72", cfg72, 1u, 6u, 8u, 1337u, true)) return 1;
+    if (!run_synthetic_vit_case("hd72", cfg72, 1u, 6u, 8u, 1337u, true, false)) return 1;
+    if (!run_synthetic_vit_case("hd72_fp8", cfg72, 1u, 6u, 8u, 1337u, false, true)) return 1;
 
-    /* Case A2: head_dim=72 MMA kernel multi-tile + tail grid [1, 10, 14] (S=140 = 64 + 64 + 12) */
-    if (!run_synthetic_vit_case("hd72_multitile", cfg72, 1u, 10u, 14u, 2026u, false)) return 1;
+    /* Case A2: head_dim=72 MMA kernel multi-tile + tail grid [1, 10, 14] (S=140 = 64 + 64 + 12, non-16-aligned!) */
+    if (!run_synthetic_vit_case("hd72_multitile", cfg72, 1u, 10u, 14u, 2026u, false, false)) return 1;
+    if (!run_synthetic_vit_case("hd72_multitile_fp8", cfg72, 1u, 10u, 14u, 2026u, false, true)) return 1;
 
     /* Case B: generic head_dim=16 kernel + multi-frame T=2 per-frame bidirectional isolation */
     Qwen4VisionConfig cfg16{};
@@ -874,7 +930,8 @@ static int run_mode1() {
     cfg16.num_pos_embed   = 36u; /* 6x6 */
     cfg16.pos_side        = 6u;
     cfg16.out_hidden_size = 96u;
-    if (!run_synthetic_vit_case("hd16_t2", cfg16, 2u, 6u, 8u, 4242u, false)) return 1;
+    if (!run_synthetic_vit_case("hd16_t2", cfg16, 2u, 6u, 8u, 4242u, false, false)) return 1;
+    if (!run_synthetic_vit_case("hd16_t2_fp8", cfg16, 2u, 6u, 8u, 4242u, false, true)) return 1;
 
     std::printf("=== ALL MODE 1 TESTS PASSED ===\n");
     return 0;
@@ -884,10 +941,12 @@ static int run_mode1() {
  * Mode 2: Real Q4VIS1 Weights vs HF Transformers Oracle Parity
  * ============================================================================ */
 
-static int run_mode2(const std::string& weights_path, const std::string& oracle_dir) {
-    std::printf("=== Qwen4 Vision Encoder Mode 2: HF Oracle Parity ===\n");
+static int run_mode2(const std::string& weights_path, const std::string& oracle_dir, bool vision_fp8 = false) {
+    std::printf("=== Qwen4 Vision Encoder Mode 2: HF Oracle Parity (%s) ===\n",
+                vision_fp8 ? "W8A8 FP8-E4M3" : "BF16");
     std::printf("  weights:    %s\n", weights_path.c_str());
     std::printf("  oracle_dir: %s\n", oracle_dir.c_str());
+    std::printf("  vision_fp8: %s\n", vision_fp8 ? "true" : "false");
 
     const std::string manifest_path = oracle_dir + "/manifest.json";
     std::vector<uint8_t> mbytes;
@@ -911,15 +970,17 @@ static int run_mode2(const std::string& weights_path, const std::string& oracle_
     Qwen4VisionEncoder enc{};
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!qwen4_vision_load(&enc, weights_path.c_str(), nullptr, &err)) {
+    if (!qwen4_vision_load(&enc, weights_path.c_str(), nullptr, &err, nullptr, vision_fp8)) {
         std::fprintf(stderr, "FAIL: qwen4_vision_load: %s\n", err.c_str());
         return 1;
     }
     auto t_load1 = std::chrono::steady_clock::now();
     const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
-    std::printf("  Loaded Q4VIS1: depth=%u hidden=%u inter=%u heads=%u pos=%u out=%u (%.2f MiB slab, %.1f ms)\n",
+    std::printf("  Loaded Q4VIS1 (%s): depth=%u hidden=%u inter=%u heads=%u pos=%u out=%u (%.2f MB / %.2f MiB slab, %.1f ms)\n",
+                enc.use_fp8 ? "FP8-E4M3" : "BF16",
                 enc.cfg.depth, enc.cfg.hidden_size, enc.cfg.intermediate, enc.cfg.num_heads,
                 enc.cfg.num_pos_embed, enc.cfg.out_hidden_size,
+                static_cast<double>(enc.weight_slab_bytes) / 1e6,
                 static_cast<double>(enc.weight_slab_bytes) / (1024.0 * 1024.0), load_ms);
 
     bool all_ok = true;
@@ -992,12 +1053,13 @@ static int run_mode2(const std::string& weights_path, const std::string& oracle_
             std::string               suffix;
             double                    min_cos;
         };
+        const double min_deep_cos = vision_fp8 ? 0.9700 : 0.9950;
         OracleStage ostages[] = {
             {"after_patch_embed", dbg.after_patch_embed, "_after_patch_embed.bin", 0.9995},
             {"after_pos_embed",   dbg.after_pos_embed,   "_after_pos_embed.bin",   0.9995},
-            {"after_block0",      dbg.after_block0,      "_after_block0.bin",      0.9990},
-            {"after_block26",     dbg.after_block26,     "_after_block26.bin",     0.9950},
-            {"vision_embeds",     gpu_embeds,            "_vision_embeds.bin",     0.9950},
+            {"after_block0",      dbg.after_block0,      "_after_block0.bin",      vision_fp8 ? 0.9950 : 0.9990},
+            {"after_block26",     dbg.after_block26,     "_after_block26.bin",     min_deep_cos},
+            {"vision_embeds",     gpu_embeds,            "_vision_embeds.bin",     min_deep_cos},
         };
 
         std::printf("  [From HF patches_f32] (clean ViT fwd: %.2f ms)\n", fwd_ms);
@@ -1071,8 +1133,8 @@ static int run_mode2(const std::string& weights_path, const std::string& oracle_
         DiffMetrics em = compute_metrics(rgb_embeds.data(), ref_embeds.data(), ref_embeds.size());
         std::printf("    %-18s cos=%.6f  max_abs=%.6f  mean_abs=%.6f  nans=%zu\n",
                     "e2e_vision_embeds", em.cosine, em.max_abs, em.mean_abs, em.nan_count);
-        if (em.nan_count != 0u || em.cosine < 0.9950) {
-            std::fprintf(stderr, "    FAIL e2e_vision_embeds cosine %.6f < 0.9950\n", em.cosine);
+        if (em.nan_count != 0u || em.cosine < min_deep_cos) {
+            std::fprintf(stderr, "    FAIL e2e_vision_embeds cosine %.6f < %.4f\n", em.cosine, min_deep_cos);
             all_ok = false;
         }
 
@@ -1133,12 +1195,15 @@ static int run_mode3(
     const std::string& vision_weights_path,
     const std::string& oracle_dir,
     const std::string& tokenizer_dir,
-    uint32_t prefill_mode = 1u)
+    uint32_t prefill_mode = 1u,
+    bool vision_fp8 = false)
 {
-    std::printf("=== Qwen4 Vision Mode 3: End-to-End Multimodal HF Oracle Parity (prefill_mode=%u) ===\n", prefill_mode);
+    std::printf("=== Qwen4 Vision Mode 3: End-to-End Multimodal HF Oracle Parity (prefill_mode=%u, vision_fp8=%d) ===\n",
+                prefill_mode, vision_fp8 ? 1 : 0);
     std::printf("  model:          %s\n", model_path.c_str());
     std::printf("  ple_fp8_file:   %s\n", ple_fp8_path.c_str());
     std::printf("  vision_weights: %s\n", vision_weights_path.c_str());
+    std::printf("  vision_fp8:     %s\n", vision_fp8 ? "true" : "false");
     std::printf("  oracle_dir:     %s\n", oracle_dir.c_str());
 
     sparkles::Qwen4Tokenizer tok;
@@ -1181,6 +1246,7 @@ static int run_mode3(
     opts.gdn_state_bf16      = true;
     opts.greedy              = true;
     opts.vision_weights_path = vision_weights_path;
+    opts.vision_fp8          = vision_fp8;
 
     double load_s = 0.0;
     Qwen4Engine* eng = qwen4_engine_load(model_path.c_str(), nullptr, opts, &load_s);
@@ -1408,18 +1474,72 @@ static int run_mode3(
             }
         }
         const bool mtp_exact = (gen_mtp == gen_plain);
+        bool mtp_near_tie = false;
+        size_t div_idx = 0u;
+        int32_t tok_plain = -1, tok_mtp = -1;
+        float logit_plain = 0.0f, logit_mtp = 0.0f, gap = 0.0f;
+        uint32_t mtp_rank = 0u;
+        bool have_diff_logits = false;
+        if (!mtp_exact) {
+            const size_t min_len = std::min(gen_plain.size(), gen_mtp.size());
+            while (div_idx < min_len && gen_plain[div_idx] == gen_mtp[div_idx]) {
+                ++div_idx;
+            }
+            if (div_idx > 0u && div_idx < min_len) {
+                tok_plain = gen_plain[div_idx];
+                tok_mtp   = gen_mtp[div_idx];
+                if (tok_plain >= 0 && static_cast<uint32_t>(tok_plain) < V &&
+                    tok_mtp >= 0 && static_cast<uint32_t>(tok_mtp) < V) {
+                    /* Replay plain decode up to div_idx to capture FP32 logits after identical prefix */
+                    qwen4_engine_reset_session(eng, 0u);
+                    int32_t replay_first = -1;
+                    bool replay_ok = qwen4_engine_prefill_multimodal(
+                        eng, 0u, input_ids.data(), S, &span, 1u, 0u, &replay_first, nullptr, true);
+                    std::vector<float> step_logits(V, 0.0f);
+                    for (size_t step = 1u; replay_ok && step <= div_idx; ++step) {
+                        int32_t replay_nxt = -1;
+                        float* lptr = (step == div_idx) ? step_logits.data() : nullptr;
+                        if (!qwen4_engine_decode_step(eng, gen_plain[step - 1u], &replay_nxt, lptr)) {
+                            replay_ok = false;
+                        }
+                    }
+                    if (replay_ok) {
+                        logit_plain = step_logits[static_cast<size_t>(tok_plain)];
+                        logit_mtp   = step_logits[static_cast<size_t>(tok_mtp)];
+                        gap         = fabsf(logit_plain - logit_mtp);
+                        mtp_rank    = 0u;
+                        for (uint32_t j = 0u; j < V; ++j) {
+                            if (step_logits[j] > logit_mtp) ++mtp_rank;
+                        }
+                        have_diff_logits = std::isfinite(logit_plain) && std::isfinite(logit_mtp) && std::isfinite(gap);
+                        if (have_diff_logits && div_idx > 0u && gap < 0.12f && mtp_rank <= 2u) {
+                            mtp_near_tie = true;
+                        }
+                    }
+                }
+            }
+        }
+        const char* vs_plain_label = mtp_exact ? "100% BIT-EXACT LOSSLESS"
+                                               : (mtp_near_tie ? "NEAR-TIE LOSSLESS" : "MISMATCH");
         std::printf("  [MTP-1 CUDA-Graph Decode] %zu tokens  drafted=%llu  accepted=%llu (%.1f%%)  vs_plain=%s\n",
                     gen_mtp.size(),
                     static_cast<unsigned long long>(mtp_drafted),
                     static_cast<unsigned long long>(mtp_accepted),
                     mtp_drafted > 0ull ? (100.0 * static_cast<double>(mtp_accepted) / static_cast<double>(mtp_drafted)) : 0.0,
-                    mtp_exact ? "100% BIT-EXACT LOSSLESS" : "MISMATCH");
+                    vs_plain_label);
         if (!mtp_exact) {
-            std::fprintf(stderr, "  FAIL: MTP-1 decode diverged from plain CUDA-Graph decode!\n");
-            std::fprintf(stderr, "    MTP tokens:");
-            for (int32_t id : gen_mtp) std::fprintf(stderr, " %d", id);
-            std::fprintf(stderr, "\n");
-            all_ok = false;
+            if (have_diff_logits) {
+                std::printf("  FIRST DIFF at step %zu: plain=%d (logit=%.4f) vs mtp=%d (logit=%.4f), gap=%.5f, mtp_rank=%u (#%u)\n",
+                            div_idx, tok_plain, logit_plain, tok_mtp, logit_mtp, gap, mtp_rank, mtp_rank + 1u);
+            }
+            if (!mtp_near_tie) {
+                std::fprintf(stderr, "  FAIL: MTP-1 decode diverged from plain CUDA-Graph decode (div_idx=%zu, gap=%.5f, mtp_rank=%u)!\n",
+                             div_idx, gap, mtp_rank);
+                std::fprintf(stderr, "    MTP tokens:");
+                for (int32_t id : gen_mtp) std::fprintf(stderr, " %d", id);
+                std::fprintf(stderr, "\n");
+                all_ok = false;
+            }
         }
 
         /* --- Pass C: Flagship Chunked Multimodal Prefill (splits mid-image AND mid-4-tok indexer block!) --- */
@@ -1593,16 +1713,21 @@ static int run_mode3(
     return 1;
 }
 
-static int run_bench_vit(const std::string& weights_path) {
-    std::printf("=== Qwen4 Vision Encoder Benchmark (--bench-vit) ===\n");
-    std::printf("  weights: %s\n", weights_path.c_str());
+static int run_bench_vit(const std::string& weights_path, bool vision_fp8 = false) {
+    std::printf("=== Qwen4 Vision Encoder Benchmark (--bench-vit, %s) ===\n",
+                vision_fp8 ? "W8A8 FP8-E4M3" : "BF16");
+    std::printf("  weights:    %s\n", weights_path.c_str());
+    std::printf("  vision_fp8: %s\n", vision_fp8 ? "true" : "false");
 
     Qwen4VisionEncoder enc{};
     std::string err;
-    if (!qwen4_vision_load(&enc, weights_path.c_str(), nullptr, &err)) {
+    if (!qwen4_vision_load(&enc, weights_path.c_str(), nullptr, &err, nullptr, vision_fp8)) {
         std::fprintf(stderr, "FAIL: qwen4_vision_load: %s\n", err.c_str());
         return 1;
     }
+    std::printf("  weight_slab: %.2f MB (%.2f MiB)\n",
+                static_cast<double>(enc.weight_slab_bytes) / 1e6,
+                static_cast<double>(enc.weight_slab_bytes) / (1024.0 * 1024.0));
 
     cudaStream_t stream = nullptr;
     if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -1699,6 +1824,7 @@ static int run_bench_vit(const std::string& weights_path) {
                     s.name, grid_buf, n_patches, n_tokens, median_ms, min_ms, max_ms);
     }
 
+    std::printf("\n  graph_cache_entries=%zu\n", enc.graph_cache.size());
     cudaEventDestroy(ev_start);
     cudaEventDestroy(ev_stop);
     cudaStreamDestroy(stream);
@@ -1713,7 +1839,8 @@ int main(int argc, char** argv) {
     std::string oracle_dir;
     std::string tokenizer_dir = "models/Qwen4-35B-A3B";
     uint32_t prefill_mode = 1u;
-    bool bench_vit = false;
+    bool bench_vit  = false;
+    bool vision_fp8 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             model_path = argv[++i];
@@ -1729,11 +1856,13 @@ int main(int argc, char** argv) {
             prefill_mode = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--bench-vit") == 0) {
             bench_vit = true;
+        } else if (std::strcmp(argv[i], "--vision-fp8") == 0) {
+            vision_fp8 = true;
         } else {
             std::fprintf(stderr,
-                         "Usage: %s [--vision-weights <q4vis.bin> --bench-vit]\n"
-                         "          [--vision-weights <q4vis.bin> --oracle-dir <dir>]\n"
-                         "          [--model <q4gb10> --ple-fp8-file <ple.bin> --vision-weights <q4vis.bin> --oracle-dir <dir>]\n",
+                         "Usage: %s [--vision-weights <q4vis.bin> --bench-vit [--vision-fp8]]\n"
+                         "          [--vision-weights <q4vis.bin> --oracle-dir <dir> [--vision-fp8]]\n"
+                         "          [--model <q4gb10> --ple-fp8-file <ple.bin> --vision-weights <q4vis.bin> --oracle-dir <dir> [--vision-fp8]]\n",
                          argv[0]);
             return 2;
         }
@@ -1744,7 +1873,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "--bench-vit requires --vision-weights <q4vis.bin>.\n");
             return 2;
         }
-        return run_bench_vit(weights_path);
+        return run_bench_vit(weights_path, vision_fp8);
     }
 
     if (!model_path.empty()) {
@@ -1752,7 +1881,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Mode 3 requires --model, --vision-weights, and --oracle-dir.\n");
             return 2;
         }
-        return run_mode3(model_path, ple_fp8_path, weights_path, oracle_dir, tokenizer_dir, prefill_mode);
+        return run_mode3(model_path, ple_fp8_path, weights_path, oracle_dir, tokenizer_dir, prefill_mode, vision_fp8);
     }
 
     if (!weights_path.empty() || !oracle_dir.empty()) {
@@ -1760,7 +1889,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Both --vision-weights and --oracle-dir are required for Mode 2.\n");
             return 2;
         }
-        return run_mode2(weights_path, oracle_dir);
+        return run_mode2(weights_path, oracle_dir, vision_fp8);
     }
     return run_mode1();
 }

@@ -54,6 +54,7 @@ struct SchedulerConfig {
     uint64_t kv_disk_max_gb              = 32ull; /* Max disk budget in GiB when kv_disk_dir is set */
     uint64_t kv_disk_max_bytes           = 0ull;  /* Optional exact byte cap override (0 => kv_disk_max_gb * 1 GiB) */
     uint32_t kv_disk_min_tokens          = 512u;  /* Min checkpoint tokens eligible for disk spill/override */
+    bool     pin_pcores                  = true;  /* Pin GPU dispatch worker thread to dedicated P-core on heterogeneous CPUs */
 };
 
 struct EventWakeup {
@@ -194,9 +195,12 @@ struct SchedulerStats {
     uint64_t total_cached_tokens  = 0u;
     uint64_t total_prefill_tokens = 0u;
     uint64_t total_decode_tokens  = 0u;
-    uint64_t spec_dflash2_steps   = 0u;
-    uint64_t spec_batch_mtp_steps = 0u;
-    uint64_t spec_drafted_tokens  = 0u;
+    uint64_t spec_dflash2_steps      = 0u;
+    uint64_t spec_batch_mtp_steps    = 0u;
+    uint64_t spec_batch_mtp_k1_steps = 0ull;
+    uint64_t spec_batch_mtp_k2_steps = 0ull;
+    uint64_t spec_batch_mtp_k3_steps = 0ull;
+    uint64_t spec_drafted_tokens     = 0u;
     uint64_t spec_accepted_tokens = 0u;
     uint64_t prefix_coalesce_hits = 0u;
     uint64_t mixed_piggyback_waves         = 0u;

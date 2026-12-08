@@ -3049,6 +3049,14 @@ static __global__ void __launch_bounds__(256) pruned_prep_query_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t resolve_pruned_v_limit(
+    uint32_t V_static, uint32_t V_full, const uint32_t* d_V_limit)
+{
+    if (!d_V_limit) return V_static;
+    const uint32_t lim = *d_V_limit;
+    return (lim > 0u && lim < V_full) ? lim : V_full;
+}
+
 /* Decode Step 2 (M=1): 2-plane streaming scan over V rows (registers-resident b_planes) */
 static __global__ void __launch_bounds__(256) pruned_pass1_kernel(
     float* __restrict__ est2,
@@ -3056,8 +3064,9 @@ static __global__ void __launch_bounds__(256) pruned_pass1_kernel(
     PrunedHeadState* __restrict__ st,
     const uint4* __restrict__ plane01,
     const float4* __restrict__ meta01,
-    uint32_t V)
+    uint32_t V_static, uint32_t V_full, const uint32_t* __restrict__ d_V_limit)
 {
+    const uint32_t V    = resolve_pruned_v_limit(V_static, V_full, d_V_limit);
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -3133,8 +3142,9 @@ static __global__ void __launch_bounds__(256) pruned_pass1_batch_kernel(
     PrunedHeadState* __restrict__ st_arr,
     const uint4* __restrict__ plane01,
     const float4* __restrict__ meta01,
-    uint32_t V, uint32_t V_stride)
+    uint32_t V_static, uint32_t V_stride, const uint32_t* __restrict__ d_V_limit)
 {
+    const uint32_t V = resolve_pruned_v_limit(V_static, V_stride, d_V_limit);
     __shared__ uint32_t s_bp_x[M][PRUNED_B][32];
     __shared__ uint32_t s_bp_y[M][PRUNED_B][32];
     __shared__ float    s_delta[M];
@@ -3285,8 +3295,9 @@ static __global__ void __launch_bounds__(256) pruned_filter2_kernel(
     PrunedHeadState* __restrict__ st_arr,
     const float* __restrict__ est2_arr,
     const float2* __restrict__ r2_wn,
-    uint32_t V, uint32_t V_stride)
+    uint32_t V_static, uint32_t V_stride, const uint32_t* __restrict__ d_V_limit)
 {
+    const uint32_t V    = resolve_pruned_v_limit(V_static, V_stride, d_V_limit);
     const uint32_t m    = blockIdx.y;
     PrunedHeadState* st = st_arr + m;
     const float* est2   = est2_arr + (uint64_t)m * V_stride;
@@ -3498,8 +3509,9 @@ static __global__ void __launch_bounds__(256) pruned_pass1_batch_dyn_kernel(
     PrunedHeadState* __restrict__ st_arr,
     const uint4* __restrict__ plane01,
     const float4* __restrict__ meta01,
-    uint32_t V, uint32_t V_stride, uint32_t M)
+    uint32_t V_static, uint32_t V_stride, uint32_t M, const uint32_t* __restrict__ d_V_limit)
 {
+    const uint32_t V = resolve_pruned_v_limit(V_static, V_stride, d_V_limit);
     extern __shared__ uint32_t dyn_smem[];
     uint32_t* s_bp_x  = dyn_smem;                                      /* [M * PRUNED_B * 32] */
     uint32_t* s_bp_y  = s_bp_x + M * PRUNED_B * 32u;                   /* [M * PRUNED_B * 32] */
@@ -3625,8 +3637,9 @@ static __global__ void __launch_bounds__(128) lm_head_fp8_tc_argmax_kernel(
     const float* __restrict__ lm_scales,
     const uint2* __restrict__ h_hi,
     const uint2* __restrict__ h_lo,
-    uint32_t M, uint32_t V)
+    uint32_t M, uint32_t V_static, uint32_t V_full, const uint32_t* __restrict__ d_V_limit)
 {
+    const uint32_t V = resolve_pruned_v_limit(V_static, V_full, d_V_limit);
     constexpr int M_MAX = M_TILES * 8;
     constexpr uint32_t K_TILE = 128u;
     constexpr uint32_t K_Q4   = K_TILE >> 2; /* 32 uint2s */
@@ -4244,53 +4257,54 @@ bool launch_pruned_lm_head_argmax(
     const float4* d_meta01, const float4* d_meta23, const float2* d_r2_wn,
     const float* d_mu, const uint8_t* w_data, const float* w_scales,
     const float* d_h, uint32_t M, uint32_t V, uint32_t V_full, cudaStream_t stream,
-    bool force_tc)
+    bool force_tc, const uint32_t* d_V_limit)
 {
     if ((M >= 5u || (force_tc && M >= 2u)) && M <= 32u &&
         (((uintptr_t)w_data & 31u) == 0u) && (((uintptr_t)d_h & 15u) == 0u)) {
         uint2* h_hi = (uint2*)d_est2;
         uint2* h_lo = (uint2*)d_est3;
         lm_head_tc_prep_kernel<<<M, 256, 0, stream>>>(h_hi, h_lo, d_state, d_h);
-        const uint32_t grid = std::min(192u, (V + 63u) / 64u);
+        const uint32_t grid_v = d_V_limit ? V_full : V;
+        const uint32_t grid = std::min(192u, (grid_v + 63u) / 64u);
         if (M <= 8u) {
             lm_head_fp8_tc_argmax_kernel<1><<<grid, 128, 0, stream>>>(
-                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V);
+                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V, V_full, d_V_limit);
         } else if (M <= 16u) {
             lm_head_fp8_tc_argmax_kernel<2><<<grid, 128, 0, stream>>>(
-                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V);
+                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V, V_full, d_V_limit);
         } else if (M <= 24u) {
             lm_head_fp8_tc_argmax_kernel<3><<<grid, 128, 0, stream>>>(
-                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V);
+                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V, V_full, d_V_limit);
         } else {
             lm_head_fp8_tc_argmax_kernel<4><<<grid, 128, 0, stream>>>(
-                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V);
+                d_argmax_out, d_state, w_data, w_scales, h_hi, h_lo, M, V, V_full, d_V_limit);
         }
         return cudaGetLastError() == cudaSuccess;
     }
     pruned_prep_query_kernel<<<M, 256, 0, stream>>>(d_state, d_h, d_mu);
     if (M == 1u) {
         pruned_pass1_kernel<<<PRUNED_PASS1_CTA, 256, 0, stream>>>(
-            d_est2, d_est3, d_state, d_plane01, d_meta01, V);
+            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full, d_V_limit);
     } else if (M == 2u) {
         pruned_pass1_batch_kernel<2><<<PRUNED_PASS1_CTA, 256, 0, stream>>>(
-            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full);
+            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full, d_V_limit);
     } else if (M == 3u) {
         pruned_pass1_batch_kernel<3><<<PRUNED_PASS1_CTA, 256, 0, stream>>>(
-            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full);
+            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full, d_V_limit);
     } else if (M == 4u) {
         pruned_pass1_batch_kernel<4><<<PRUNED_PASS1_CTA, 256, 0, stream>>>(
-            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full);
+            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full, d_V_limit);
     } else if (M == 5u) {
         pruned_pass1_batch_kernel<5><<<PRUNED_PASS1_CTA, 256, 0, stream>>>(
-            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full);
+            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full, d_V_limit);
     } else {
         const size_t smem_bytes = (size_t)M * (2u * PRUNED_B * 32u + 1u + 16u) * sizeof(uint32_t);
         pruned_pass1_batch_dyn_kernel<<<PRUNED_PASS1_CTA, 256, smem_bytes, stream>>>(
-            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full, M);
+            d_est2, d_est3, d_state, d_plane01, d_meta01, V, V_full, M, d_V_limit);
     }
     pruned_seed_exact_kernel<<<M, 256, 0, stream>>>(d_state, w_data, w_scales, d_h);
     pruned_filter2_kernel<<<dim3(PRUNED_PASS1_CTA, M), 256, 0, stream>>>(
-        d_surv2, d_state, d_est2, d_r2_wn, V, V_full);
+        d_surv2, d_state, d_est2, d_r2_wn, V, V_full, d_V_limit);
     pruned_refine2_kernel<<<dim3(PRUNED_PASS1_CTA, M), 256, 0, stream>>>(
         d_surv3, d_est3, d_state, d_surv2, d_plane2, d_meta23, d_r2_wn, V_full);
     pruned_refine3_kernel<<<dim3(96u, M), 256, 0, stream>>>(

@@ -5,6 +5,7 @@
 
 #include "sparkles_scheduler.h"
 #include "core/kv_disk_store.h"
+#include "core/sparkles_cpu_affinity.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -570,6 +571,287 @@ struct Slot {
     bool                  page_table_dirty = false;
 };
 
+/* Compact POD adaptive Batched MTP depth controller (kd in {1..3}, zero heap allocations).
+ * Tracks conditional step-survival EMAs (s1, c2, c3) from out_cnt histograms and online
+ * per-batch-bucket wall-clock cycle latency EMAs L_hat[bucket][k] seeded by Track 16B GB10
+ * prior ratios, choosing argmax_k (E[tok(k)] / L_hat[bucket][k]) with 2% hysteresis and
+ * periodic / domain-shift upward exploration probes. */
+struct BatchMtpAdaptiveState {
+    static constexpr uint32_t MAX_KD           = 3u;
+    static constexpr uint32_t NUM_BUCKETS      = 2u;
+    static constexpr float    BETA             = 0.20f;
+    static constexpr float    BETA_BASE        = 0.0625f; /* ~16-cycle baseline EMA for s1 shift detection */
+    static constexpr float    GAMMA            = 0.25f;
+    static constexpr float    HYSTERESIS       = 1.02f;
+    static constexpr float    S1_JUMP_THRESH   = 0.12f;
+    static constexpr uint32_t PROBE_PERIOD     = 32u;
+    static constexpr uint32_t STALE_C2_CYCLES  = 64u;
+    static constexpr uint32_t MAX_TRACKED_REQS = 64u;
+
+    /* Track 16B calibrated GB10 prior latency ratios L(B, k) / L(B, 1):
+     *   bucket 0 (B <= 12): {1.00, 1.00, 1.21, 1.43}
+     *   bucket 1 (B >  12): {1.00, 1.00, 1.20, 1.37} */
+    static constexpr float R_PRIOR[NUM_BUCKETS][MAX_KD + 1u] = {
+        {1.0f, 1.00f, 1.21f, 1.43f},
+        {1.0f, 1.00f, 1.20f, 1.37f}
+    };
+
+    struct WaveInfo {
+        bool big_b_jump       = false;
+        bool high_turnover    = false;
+        bool reset_bucket_lat = false;
+    };
+
+    struct Decision {
+        uint32_t eff_kd      = 1u;
+        uint32_t next_cur_k  = 1u;
+        bool     is_probe    = false;
+        bool     used_warmup = false;
+    };
+
+    /* Survival probability EMAs (optimistic initialization so wave 1 probes cleanly) */
+    float    s1      = 0.78f; /* P(acc >= 1) */
+    float    s1_base = 0.78f; /* Slow baseline of s1 for domain-shift jump detection */
+    float    c2      = 0.72f; /* P(acc >= 2 | acc >= 1) */
+    float    c3      = 0.65f; /* P(acc >= 3 | acc >= 2) */
+
+    /* Online per-(bucket, k) wall-clock cycle latency EMAs (seconds once visited; prior ratios before) */
+    float    L_hat[NUM_BUCKETS][MAX_KD + 1u] = {
+        {1.0f, 1.00f, 1.21f, 1.43f},
+        {1.0f, 1.00f, 1.20f, 1.37f}
+    };
+    bool     L_visited[NUM_BUCKETS][MAX_KD + 1u] = {
+        {false, false, false, false},
+        {false, false, false, false}
+    };
+    uint32_t bucket_last_B[NUM_BUCKETS] = {0u, 0u};
+
+    /* Steady-state depth & exploration probe counters */
+    uint32_t cur_k              = 0u; /* 0 = uninitialized */
+    uint32_t cycles_since_probe = 0u;
+    uint32_t cycles_since_c2    = 0u;
+    uint32_t warmup_cycles_left = 0u;
+
+    /* Previous wave membership for B-change / >50% request-turnover detection */
+    uint32_t prev_B             = 0u;
+    uint32_t prev_tracked_n     = 0u;
+    uint64_t prev_req_ids[MAX_TRACKED_REQS] = {};
+
+    static uint32_t bucket_for_B(uint32_t B) {
+        return (B <= 12u) ? 0u : 1u;
+    }
+
+    void reset_bucket_latency(uint32_t bucket) {
+        if (bucket >= NUM_BUCKETS) return;
+        for (uint32_t k = 0u; k <= MAX_KD; ++k) {
+            L_hat[bucket][k]     = R_PRIOR[bucket][k];
+            L_visited[bucket][k] = false;
+        }
+    }
+
+    void reset() {
+        s1      = 0.78f;
+        s1_base = 0.78f;
+        c2      = 0.72f;
+        c3      = 0.65f;
+        for (uint32_t b = 0u; b < NUM_BUCKETS; ++b) {
+            reset_bucket_latency(b);
+            bucket_last_B[b] = 0u;
+        }
+        cur_k              = 0u;
+        cycles_since_probe = 0u;
+        cycles_since_c2    = 0u;
+        warmup_cycles_left = 0u;
+        prev_B             = 0u;
+        prev_tracked_n     = 0u;
+        for (uint32_t i = 0u; i < MAX_TRACKED_REQS; ++i) {
+            prev_req_ids[i] = 0ull;
+        }
+    }
+
+    WaveInfo inspect_wave(uint32_t B, const uint64_t* req_ids, uint32_t n_req_ids) const {
+        WaveInfo wi{};
+        const uint32_t bucket = bucket_for_B(B);
+        const uint32_t pb_bkt = bucket_last_B[bucket];
+        if (pb_bkt != 0u) {
+            const uint32_t diff_bkt = (B > pb_bkt) ? (B - pb_bkt) : (pb_bkt - B);
+            if (diff_bkt >= std::max<uint32_t>(2u, pb_bkt / 4u)) {
+                wi.reset_bucket_lat = true;
+            }
+        }
+        if (prev_B != 0u) {
+            const uint32_t diff = (B > prev_B) ? (B - prev_B) : (prev_B - B);
+            if (diff >= std::max<uint32_t>(2u, prev_B / 4u)) {
+                wi.big_b_jump = true;
+            }
+            const uint32_t cur_n = std::min<uint32_t>(n_req_ids, MAX_TRACKED_REQS);
+            uint32_t shared = 0u;
+            for (uint32_t i = 0u; i < cur_n; ++i) {
+                const uint64_t rid = req_ids[i];
+                for (uint32_t j = 0u; j < prev_tracked_n; ++j) {
+                    if (prev_req_ids[j] == rid) {
+                        ++shared;
+                        break;
+                    }
+                }
+            }
+            const uint32_t denom = std::max(cur_n, prev_tracked_n);
+            if (denom > 0u && shared * 2u < denom) {
+                wi.high_turnover    = true;
+                wi.reset_bucket_lat = true;
+            }
+        }
+        return wi;
+    }
+
+    Decision choose_kd(uint32_t B, uint32_t max_kd, uint32_t ctx_kd_cap, const WaveInfo& wi) const {
+        Decision d{};
+        const uint32_t lim = std::min<uint32_t>(std::min<uint32_t>(max_kd, MAX_KD), ctx_kd_cap);
+        if (lim <= 1u) {
+            d.eff_kd     = lim;
+            d.next_cur_k = lim;
+            return d;
+        }
+        if (wi.big_b_jump || wi.high_turnover || warmup_cycles_left > 0u) {
+            const uint32_t wk = std::min<uint32_t>(2u, lim);
+            d.eff_kd      = wk;
+            d.next_cur_k  = wk;
+            d.used_warmup = true;
+            return d;
+        }
+
+        const uint32_t bucket = bucket_for_B(B);
+        const float e1 = 1.0f + s1;
+        const float e2 = e1 + s1 * c2;
+        const float e3 = e2 + s1 * c2 * c3;
+        const float E[MAX_KD + 1u] = {0.0f, e1, e2, e3};
+
+        float score[MAX_KD + 1u] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint32_t best_k = 1u;
+        for (uint32_t k = 1u; k <= lim; ++k) {
+            const float lat = (!wi.reset_bucket_lat && L_hat[bucket][k] > 1e-6f)
+                ? L_hat[bucket][k]
+                : R_PRIOR[bucket][k];
+            score[k] = E[k] / lat;
+            if (score[k] > score[best_k]) {
+                best_k = k;
+            }
+        }
+
+        uint32_t chosen_k = best_k;
+        if (cur_k >= 1u && cur_k <= lim) {
+            if (best_k != cur_k && score[best_k] <= HYSTERESIS * score[cur_k]) {
+                chosen_k = cur_k;
+            }
+        }
+
+        d.next_cur_k = chosen_k;
+        d.eff_kd     = chosen_k;
+
+        if (chosen_k < lim) {
+            const bool periodic_probe = (cycles_since_probe >= PROBE_PERIOD);
+            const bool jump_probe     = (s1 >= s1_base + S1_JUMP_THRESH);
+            if (periodic_probe || jump_probe) {
+                d.eff_kd   = std::min<uint32_t>(lim, chosen_k + 1u);
+                d.is_probe = true;
+            }
+        }
+        return d;
+    }
+
+    void observe(uint32_t B,
+                 uint32_t max_kd,
+                 uint32_t ctx_kd_cap,
+                 uint32_t k_used,
+                 const uint32_t* out_cnt,
+                 double dt_sec,
+                 const uint64_t* req_ids,
+                 uint32_t n_req_ids,
+                 const WaveInfo& wi,
+                 const Decision& dec) {
+        const uint32_t bucket = bucket_for_B(B);
+        const uint32_t lim    = std::min<uint32_t>(std::min<uint32_t>(max_kd, MAX_KD), ctx_kd_cap);
+
+        if (wi.reset_bucket_lat) {
+            reset_bucket_latency(bucket);
+        }
+        if (wi.high_turnover) {
+            s1      = 0.5f * s1 + 0.5f * 0.78f;
+            s1_base = s1;
+            c2      = 0.5f * c2 + 0.5f * 0.72f;
+            c3      = 0.5f * c3 + 0.5f * 0.65f;
+        }
+        if (wi.big_b_jump || wi.high_turnover) {
+            warmup_cycles_left = 2u;
+            cycles_since_probe = 0u;
+        }
+
+        bucket_last_B[bucket] = B;
+        prev_B = B;
+        prev_tracked_n = std::min<uint32_t>(n_req_ids, MAX_TRACKED_REQS);
+        for (uint32_t i = 0u; i < prev_tracked_n; ++i) {
+            prev_req_ids[i] = req_ids[i];
+        }
+
+        cur_k = dec.next_cur_k;
+        if (dec.used_warmup) {
+            if (warmup_cycles_left > 0u) --warmup_cycles_left;
+            cycles_since_probe = 0u;
+        } else if (dec.is_probe || cur_k >= lim) {
+            cycles_since_probe = 0u;
+        } else {
+            ++cycles_since_probe;
+        }
+
+        const uint32_t k_obs = std::min<uint32_t>(k_used, MAX_KD);
+        if (B == 0u || k_obs == 0u || !out_cnt) return;
+
+        uint32_t hits1 = 0u, hits2 = 0u, hits3 = 0u;
+        for (uint32_t i = 0u; i < B; ++i) {
+            const uint32_t a = (out_cnt[i] > 0u) ? (out_cnt[i] - 1u) : 0u;
+            if (a >= 1u) ++hits1;
+            if (a >= 2u) ++hits2;
+            if (a >= 3u) ++hits3;
+        }
+
+        const float p1_obs = (float)hits1 / (float)B;
+        s1      = (1.0f - BETA) * s1 + BETA * p1_obs;
+        s1_base = (1.0f - BETA_BASE) * s1_base + BETA_BASE * p1_obs;
+
+        if (k_obs >= 2u) {
+            if (hits1 > 0u) {
+                const float p2_obs = (float)hits2 / (float)hits1;
+                c2 = (1.0f - BETA) * c2 + BETA * p2_obs;
+                cycles_since_c2 = 0u;
+            }
+        } else {
+            ++cycles_since_c2;
+            if (cycles_since_c2 > STALE_C2_CYCLES) {
+                const float c2_prior = std::min(0.95f, 0.85f * s1);
+                c2 = (1.0f - BETA) * c2 + BETA * c2_prior;
+            }
+        }
+
+        if (k_obs >= 3u && hits2 > 0u) {
+            const float p3_obs = (float)hits3 / (float)hits2;
+            c3 = (1.0f - BETA) * c3 + BETA * p3_obs;
+        }
+
+        const float dt_f = (dt_sec > 1e-6) ? (float)dt_sec : 1e-6f;
+        if (!L_visited[bucket][k_obs]) {
+            L_hat[bucket][k_obs]     = dt_f;
+            L_visited[bucket][k_obs] = true;
+        } else {
+            L_hat[bucket][k_obs] = (1.0f - GAMMA) * L_hat[bucket][k_obs] + GAMMA * dt_f;
+        }
+        for (uint32_t kp = 1u; kp <= MAX_KD; ++kp) {
+            if (!L_visited[bucket][kp]) {
+                L_hat[bucket][kp] = L_hat[bucket][k_obs] * (R_PRIOR[bucket][kp] / R_PRIOR[bucket][k_obs]);
+            }
+        }
+    }
+};
+
 } /* anonymous namespace */
 
 struct SparklesScheduler::Impl {
@@ -608,6 +890,7 @@ struct SparklesScheduler::Impl {
     std::atomic<bool>       running{false};
     std::atomic<bool>       stop_flag{false};
     std::thread             worker;
+    PcoreTopology           pcore_topo{};
 
     /* Reusable scratch buffers for hot decode loop (zero per-step heap allocs) */
     std::vector<uint32_t>            scratch_active_slots;
@@ -620,6 +903,9 @@ struct SparklesScheduler::Impl {
     std::vector<int32_t>             scratch_out_toks_8x;
     std::vector<uint32_t>            scratch_out_cnt;
     std::vector<uint32_t>            deferred_ckpt_slots;
+
+    /* Online adaptive Batched MTP depth controller (active only when caps.mtp_adaptive) */
+    BatchMtpAdaptiveState            mtp_adaptive{};
 
     /* Stats */
     std::mutex     stats_mu;
@@ -666,6 +952,9 @@ struct SparklesScheduler::Impl {
                     }
                 }
             }
+        }
+        if (cfg.pin_pcores) {
+            pcore_topo = detect_pcores();
         }
         update_stats_snapshot();
     }
@@ -2986,16 +3275,22 @@ struct SparklesScheduler::Impl {
             }
         }
 
-        /* Fast Path A2: Lossless Batched MTP-K (K = caps.batch_mtp_depth in 1..3) across arbitrary active
+        /* Fast Path A2: Lossless Batched MTP-K (K = caps.batch_mtp_depth in 1..3, or online adaptive
+         * kd in 1..min(batch_mtp_depth, min_ctx_headroom) when caps.mtp_adaptive) across arbitrary active
          * slot_ids[0..B-1]. Supports pure greedy, pure stochastic, AND mixed greedy (T=0) + stochastic (T>0)
          * waves with warm synchronized MTP state via exact GPU rejection sampling! */
         if (caps.has_batch_mtp && B >= 2u && B <= caps.batch_mtp_cap) {
-            const uint32_t mtp_k = std::max<uint32_t>(1u, caps.batch_mtp_depth);
-            bool all_mtp_ok = true;
+            const uint32_t max_kd       = std::max<uint32_t>(1u, caps.batch_mtp_depth);
+            const bool     use_adaptive = caps.mtp_adaptive && (max_kd > 1u);
+            uint32_t       min_ctx_headroom = max_kd;
+            bool           all_mtp_ok   = true;
             for (uint32_t i = 0u; i < B; ++i) {
                 const Slot& sl = slots[active_slots[i]];
                 const ActiveRequest& ar = *sl.req;
-                if (!sl.mtp_valid || sl.pos == 0u || sl.pos + mtp_k + 1u > max_ctx ||
+                const uint32_t headroom = (sl.pos + 1u < max_ctx) ? (max_ctx - sl.pos - 1u) : 0u;
+                if (headroom < min_ctx_headroom) min_ctx_headroom = headroom;
+                if (!sl.mtp_valid || sl.pos == 0u || headroom == 0u ||
+                    (!use_adaptive && headroom < max_kd) ||
                     ar.generated_count >= ar.spec.max_tokens ||
                     backend->mtp_slot_pos(sl.slot_id) != sl.pos - 1u) {
                     all_mtp_ok = false;
@@ -3003,9 +3298,24 @@ struct SparklesScheduler::Impl {
                 }
             }
             if (all_mtp_ok) {
+                uint64_t req_ids_stack[BatchMtpAdaptiveState::MAX_TRACKED_REQS];
+                uint32_t n_req_ids = 0u;
+                BatchMtpAdaptiveState::WaveInfo wi{};
+                BatchMtpAdaptiveState::Decision dec{};
+                uint32_t eff_kd = max_kd;
+                if (use_adaptive) {
+                    n_req_ids = std::min<uint32_t>(B, BatchMtpAdaptiveState::MAX_TRACKED_REQS);
+                    for (uint32_t i = 0u; i < n_req_ids; ++i) {
+                        req_ids_stack[i] = slots[active_slots[i]].req->id;
+                    }
+                    wi     = mtp_adaptive.inspect_wave(B, req_ids_stack, n_req_ids);
+                    dec    = mtp_adaptive.choose_kd(B, max_kd, min_ctx_headroom, wi);
+                    eff_kd = std::min(dec.eff_kd, min_ctx_headroom);
+                }
+
                 bool pages_ok = true;
                 for (uint32_t i = 0u; i < B; ++i) {
-                    if (!reserve_slot_pages(slots[active_slots[i]], slots[active_slots[i]].pos + mtp_k + 1u)) {
+                    if (!reserve_slot_pages(slots[active_slots[i]], slots[active_slots[i]].pos + eff_kd + 1u)) {
                         pages_ok = false;
                         break;
                     }
@@ -3042,6 +3352,8 @@ struct SparklesScheduler::Impl {
                     BatchSpecResult sres{};
                     sres.out_tokens_stride8 = out_toks_8x.data();
                     sres.out_counts         = out_cnt.data();
+                    sres.req_kd             = caps.mtp_adaptive ? eff_kd : 0u;
+                    const double t_mtp0 = use_adaptive ? mono_sec() : 0.0;
                     if (!backend->spec_step_batch(
                             BatchSpecMode::MTP1, B, slot_ids.data(), in_toks.data(),
                             nullptr, false, sres, sp_arr.data())) {
@@ -3053,12 +3365,20 @@ struct SparklesScheduler::Impl {
                     }
 
                     const double now = mono_sec();
+                    const uint32_t k_used = (sres.used_kd >= 1u) ? sres.used_kd : eff_kd;
+                    if (use_adaptive) {
+                        mtp_adaptive.observe(B, max_kd, min_ctx_headroom, k_used, out_cnt.data(),
+                                             now - t_mtp0, req_ids_stack, n_req_ids, wi, dec);
+                    }
                     uint64_t total_emitted = 0ull;
                     for (uint32_t i = 0u; i < B; ++i) total_emitted += out_cnt[i];
                     {
                         std::lock_guard<std::mutex> lk(stats_mu);
                         stats.total_decode_tokens  += total_emitted;
                         stats.spec_batch_mtp_steps += 1u;
+                        if (k_used == 1u)      stats.spec_batch_mtp_k1_steps += 1ull;
+                        else if (k_used == 2u) stats.spec_batch_mtp_k2_steps += 1ull;
+                        else if (k_used >= 3u) stats.spec_batch_mtp_k3_steps += 1ull;
                         stats.spec_drafted_tokens  += sres.drafted;
                         stats.spec_accepted_tokens += sres.accepted;
                     }
@@ -3319,6 +3639,12 @@ struct SparklesScheduler::Impl {
     }
 
     void worker_loop() {
+        /* Pin dedicated GPU scheduler/dispatch thread to a dedicated P-core (pcores[0])
+         * on heterogeneous CPUs (e.g., GB10 Cortex-X925) so CUDA graph launches and
+         * D2H cycle syncs never drift onto slower E-cores or contend with HTTP/disk I/O. */
+        if (cfg.pin_pcores && pcore_topo.heterogeneous && !pcore_topo.pcores.empty()) {
+            pin_current_thread_to_single_cpu(pcore_topo.pcores[0]);
+        }
         while (!stop_flag.load(std::memory_order_acquire)) {
             if (!step_once_unlocked()) {
                 std::unique_lock<std::mutex> lk(q_mu);
@@ -3426,6 +3752,7 @@ struct SparklesScheduler::Impl {
         radix_root.children.clear();
         radix_root.checkpoint_id = 0ull;
         steered_radix_roots.clear();
+        mtp_adaptive.reset();
         update_stats_snapshot();
     }
 };

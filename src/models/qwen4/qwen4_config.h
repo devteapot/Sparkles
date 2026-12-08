@@ -229,7 +229,9 @@ struct Qwen4RuntimeOptions {
     uint32_t prefill_mode     = 1;     /* 0 = native FP8+NVFP4 W4A4, 1 = native FP8+W4A8 (default, lossless!), 2 = BF16 legacy */
     uint32_t mtp_depth        = 0;     /* 0..3 */
     uint32_t batch_mtp_cap    = 0;     /* 0 = auto (MAX_BATCH_MTP), or explicit cap 2..32 (--batch-mtp-cap) */
+    bool     mtp_adaptive     = false; /* Dynamic per-step Batched MTP depth kd in [1..batch_mtp_depth] (--mtp-adaptive) */
     uint32_t draft_vocab      = 0;     /* 0 = full vocab; >0 = top-N vocab rows for MTP draft head */
+    bool     draft_vocab_auto = true;  /* Auto-escalate draft_vocab -> V_full per-slot/wave via EWMA (unless --no-draft-vocab-auto) */
     std::string dflash2_dir;           /* Optional DFlash2 block-8 parallel drafter checkpoint dir (--dflash2) */
     bool     dflash2_fp8      = false; /* Quantize DFlash2 dense projections to FP8_ROW on GPU (--dflash2-fp8) */
     bool     dflash2_nvfp4    = false; /* Quantize DFlash2 5-layer qkv/o/mlp projections to NVFP4 on GPU (--dflash2-nvfp4) */
@@ -266,6 +268,7 @@ struct Qwen4RuntimeOptions {
     bool                     steering_decode_only  = true;
     /* Multimodal Vision Encoder (Q4VIS1 sidecar; lazy-loaded only when non-empty) */
     std::string              vision_weights_path;
+    bool                     vision_fp8 = false; /* Optional W8A8 FP8 E4M3 cublasLt ViT (--vision-fp8) */
 };
 
 using Qwen4SamplingParams = sparkles::SamplingParams;
@@ -283,6 +286,11 @@ struct Qwen4BenchStats {
     uint64_t mtp_drafted      = 0;
     uint64_t mtp_accepted     = 0;
     uint64_t mtp_cycles       = 0;
+    uint64_t mtp_k1_cycles    = 0;
+    uint64_t mtp_k2_cycles    = 0;
+    uint64_t mtp_k3_cycles    = 0;
+    uint64_t draft_vocab_escalated_cycles = 0;
+    uint64_t draft_vocab_total_cycles     = 0;
     uint64_t dflash2_hits     = 0;
     uint64_t suffix_hits      = 0;
     uint64_t mtp_fallback_hits = 0;
@@ -418,6 +426,11 @@ bool     qwen4_engine_has_mtp(const Qwen4Engine* eng);
 bool     qwen4_engine_has_batch_mtp(const Qwen4Engine* eng);
 uint32_t qwen4_engine_batch_mtp_cap(const Qwen4Engine* eng);
 uint32_t qwen4_engine_batch_mtp_depth(const Qwen4Engine* eng);
+bool     qwen4_engine_mtp_adaptive(const Qwen4Engine* eng);
+uint32_t qwen4_engine_draft_vocab(const Qwen4Engine* eng);
+bool     qwen4_engine_draft_vocab_auto(const Qwen4Engine* eng);
+bool     qwen4_engine_slot_oov_escalated(const Qwen4Engine* eng, uint32_t sess);
+uint32_t qwen4_engine_wave_draft_vocab_limit(const Qwen4Engine* eng, uint32_t B, const uint32_t* slot_ids);
 uint32_t qwen4_engine_mtp_slot_pos(const Qwen4Engine* eng, uint32_t sess);
 bool     qwen4_engine_df_slot_valid(const Qwen4Engine* eng, uint32_t sess);
 
@@ -487,7 +500,9 @@ bool qwen4_engine_decode_slots_mtp(Qwen4Engine* eng,
                                    uint32_t* out_count,
                                    uint64_t* out_drafted = nullptr,
                                    uint64_t* out_accepted = nullptr,
-                                   const Qwen4SamplingParams* sampling_params = nullptr);
+                                   const Qwen4SamplingParams* sampling_params = nullptr,
+                                   uint32_t kd_override = 0u,
+                                   uint32_t* out_used_kd = nullptr);
 
 bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
                                     uint32_t B,

@@ -72,8 +72,8 @@ namespace {
 
 class Qwen4Backend final : public SparklesBackend {
 public:
-    Qwen4Backend(Qwen4Engine* eng, bool owns_engine)
-        : eng_(eng), owns_engine_(owns_engine)
+    Qwen4Backend(Qwen4Engine* eng, bool owns_engine, bool vision_fp8 = false)
+        : eng_(eng), owns_engine_(owns_engine), vision_fp8_(vision_fp8)
     {
         populate_caps();
     }
@@ -93,7 +93,7 @@ public:
 
     std::vector<HealthField> extra_health_fields() const override {
         std::vector<HealthField> fields;
-        fields.reserve(14u);
+        fields.reserve(18u);
         fields.push_back(HealthField::make_bool("kv_fp8", qwen4_engine_is_kv_fp8(eng_)));
         fields.push_back(HealthField::make_bool("kv_nvfp4", qwen4_engine_is_kv_nvfp4(eng_)));
         fields.push_back(HealthField::make_bool("ple_disk", qwen4_engine_is_ple_disk(eng_)));
@@ -106,8 +106,12 @@ public:
         fields.push_back(HealthField::make_bool("batch_mtp", qwen4_engine_has_batch_mtp(eng_)));
         fields.push_back(HealthField::make_u64("batch_mtp_cap", qwen4_engine_batch_mtp_cap(eng_)));
         fields.push_back(HealthField::make_u64("batch_mtp_depth", qwen4_engine_batch_mtp_depth(eng_)));
+        fields.push_back(HealthField::make_bool("mtp_adaptive", qwen4_engine_mtp_adaptive(eng_)));
+        fields.push_back(HealthField::make_u64("draft_vocab", qwen4_engine_draft_vocab(eng_)));
+        fields.push_back(HealthField::make_bool("draft_vocab_auto", qwen4_engine_draft_vocab_auto(eng_)));
         fields.push_back(HealthField::make_u64("lazy_graph_captures", qwen4_engine_lazy_graph_captures(eng_)));
         fields.push_back(HealthField::make_bool("vision_loaded", qwen4_engine_has_vision(eng_)));
+        fields.push_back(HealthField::make_bool("vision_fp8", vision_fp8_ && qwen4_engine_has_vision(eng_)));
         return fields;
     }
 
@@ -333,12 +337,15 @@ public:
         }
         if (mode == BatchSpecMode::MTP1) {
             if (B == 0u || B > 32u) return false;
+            uint32_t used_kd = 0u;
             if (!qwen4_engine_decode_slots_mtp(
                     eng_, B, slot_ids, input_tokens,
                     result.out_tokens_stride8, result.out_counts,
-                    &result.drafted, &result.accepted, sampling_params)) {
+                    &result.drafted, &result.accepted, sampling_params,
+                    result.req_kd, &used_kd)) {
                 return false;
             }
+            result.used_kd          = used_kd;
             result.ran_block_verify = false;
             return true;
         }
@@ -425,6 +432,7 @@ private:
         caps_.has_batch_mtp        = qwen4_engine_has_batch_mtp(eng_);
         caps_.batch_mtp_cap        = qwen4_engine_batch_mtp_cap(eng_);
         caps_.batch_mtp_depth      = qwen4_engine_batch_mtp_depth(eng_);
+        caps_.mtp_adaptive         = qwen4_engine_mtp_adaptive(eng_);
         caps_.has_suffix_spec      = qwen4_engine_has_suffix_spec(eng_);
         caps_.has_vision           = qwen4_engine_has_vision(eng_);
         caps_.image_token_id       = caps_.has_vision ? 248056 : -1;
@@ -433,6 +441,7 @@ private:
 
     Qwen4Engine*        eng_         = nullptr;
     bool                owns_engine_ = true;
+    bool                vision_fp8_  = false;
     BackendCapabilities caps_{};
 };
 
@@ -527,9 +536,11 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
     out.opts.dflash2_tree_cap = -1;
     out.opts.suffix_spec      = true;
 
-    bool df_quant_explicit = false;
-    bool mtp_explicit      = false;
-    bool no_mtp_tier       = false;
+    bool df_quant_explicit         = false;
+    bool mtp_explicit              = false;
+    bool draft_vocab_explicit      = false;
+    bool draft_vocab_auto_explicit = false;
+    bool no_mtp_tier               = false;
     bool no_dflash2        = false;
     bool no_ple_fp8        = false;
     bool no_vision         = false;
@@ -593,6 +604,26 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
             if (!need(a, v)) return false;
             out.opts.mtp_depth = std::min(3u, (uint32_t)strtoul(v.c_str(), nullptr, 10));
             mtp_explicit = true;
+        } else if (a == "--mtp-adaptive") {
+            out.opts.mtp_adaptive = true;
+        } else if (a == "--no-mtp-adaptive") {
+            out.opts.mtp_adaptive = false;
+        } else if (a == "--draft-vocab") {
+            if (!need(a, v)) return false;
+            if (v == "auto") {
+                out.opts.draft_vocab = 65536u;
+                out.opts.draft_vocab_auto = true;
+                draft_vocab_auto_explicit = true;
+            } else {
+                out.opts.draft_vocab = (uint32_t)strtoul(v.c_str(), nullptr, 10);
+            }
+            draft_vocab_explicit = true;
+        } else if (a == "--draft-vocab-auto") {
+            out.opts.draft_vocab_auto = true;
+            draft_vocab_auto_explicit = true;
+        } else if (a == "--no-draft-vocab-auto") {
+            out.opts.draft_vocab_auto = false;
+            draft_vocab_auto_explicit = true;
         } else if (a == "--batch-mtp-cap") {
             if (!need(a, v)) return false;
             const uint32_t cap = (uint32_t)strtoul(v.c_str(), nullptr, 10);
@@ -643,6 +674,10 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         } else if (a == "--vision-weights") {
             if (!need(a, out.opts.vision_weights_path)) return false;
             no_vision = false;
+        } else if (a == "--vision-fp8") {
+            out.opts.vision_fp8 = true;
+        } else if (a == "--no-vision-fp8") {
+            out.opts.vision_fp8 = false;
         } else if (a == "--no-vision") {
             out.opts.vision_weights_path.clear();
             no_vision = true;
@@ -673,10 +708,17 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
     if (!out.opts.dflash2_dir.empty() && !df_quant_explicit) {
         out.opts.dflash2_nvfp4 = true;
     }
+    if (out.opts.mtp_adaptive && !mtp_explicit && !no_mtp_tier) {
+        out.opts.mtp_depth = 3u;
+    }
+    if (out.opts.mtp_adaptive && !draft_vocab_explicit) {
+        out.opts.draft_vocab = 65536u;
+        if (!draft_vocab_auto_explicit) out.opts.draft_vocab_auto = true;
+    }
     /* Automatic DFlash2 (B=1..4) -> Batched MTP-1 (B=5..32) speculative tiering:
      * When DFlash2 is active with max_batch >= 5 (and neither --mtp nor --no-mtp-tier was passed),
      * enable built-in MTP-1 automatically so B=5..32 waves accelerate seamlessly! */
-    if (!out.opts.dflash2_dir.empty() && !mtp_explicit && !no_mtp_tier && out.opts.max_batch >= 5u) {
+    if (!out.opts.dflash2_dir.empty() && !mtp_explicit && !out.opts.mtp_adaptive && !no_mtp_tier && out.opts.max_batch >= 5u) {
         out.opts.mtp_depth = 1u;
     }
     return true;
@@ -714,7 +756,10 @@ public:
             "  --gdn-state-bf16 / --gdn-state-fp32  BF16 (default: ON) or FP32 GDN recurrent state S\n"
             "  --prefill-mode <0|1|2>       Prefill GEMM mode (default: 1)\n"
             "  --mtp <0..3>                 MTP draft depth (auto=1 when DFlash2 active & max-batch>=5)\n"
-            "  --batch-mtp-cap <N>          Max concurrent batch size for Batched MTP-1 (2..32, 0=auto)\n"
+            "  --mtp-adaptive / --no-mtp-adaptive  Dynamic per-step Batched MTP depth kd in 1..mtp (auto-enables 64K auto-shortlist)\n"
+            "  --draft-vocab <N|auto>       MTP draft lm_head vocab shortlist (0=full 248K, auto=65536 with EWMA auto-escalation)\n"
+            "  --draft-vocab-auto / --no-draft-vocab-auto  Enable/disable EWMA auto-escalation to full 248K vocab (default: ON)\n"
+            "  --batch-mtp-cap <N>          Max concurrent batch size for Batched MTP (2..32, 0=auto)\n"
             "  --no-mtp-tier                Disable automatic Batched MTP-1 tiering\n"
             "  --dflash2 <dir> / --no-dflash2  DFlash2 drafter dir (auto-discovered next to --model / models/)\n"
             "  --dflash2-nvfp4 / --dflash2-fp8 / --dflash2-bf16  DFlash2 weight precision (default: NVFP4)\n"
@@ -724,7 +769,8 @@ public:
             "  --dflash-full-head           Force full 248K DFlash2 draft lm_head (disables L2 shortlist+supp)\n"
             "  --dflash-shortlist <N>       Set DFlash2 static shortlist vocab size (default: 65536, 0=full 248K)\n"
             "  --suffix-spec / --no-suffix-spec  Zero-VRAM SuffixIndex drafter / hybrid (default: ON)\n"
-            "  --vision-weights <path> / --no-vision  Q4VIS1 vision encoder sidecar (auto-discovered next to --model)\n");
+            "  --vision-weights <path> / --no-vision  Q4VIS1 vision encoder sidecar (auto-discovered next to --model)\n"
+            "  --vision-fp8 / --no-vision-fp8  W8A8 FP8 E4M3 cublasLt ViT (-432 MB VRAM, default: OFF)\n");
     }
 
     bool validate_options(const std::vector<std::string>& backend_args,
@@ -770,7 +816,7 @@ public:
         const char* kv_mode = parsed.opts.kv_nvfp4 ? "nvfp4" : (parsed.opts.kv_fp8 ? "fp8" : "fp16");
         fprintf(stderr,
                 "[sparkles_server] Loading model %s (arch=qwen4, max_batch=%u, max_ctx=%u, paged_kv=%d, "
-                "kv=%s, idx_fp8=%d, gdn=%s, ple_disk=%d, dflash2=%d, tree=%d, suffix=%d, mtp=%u, vision=%d)...\n",
+                "kv=%s, idx_fp8=%d, gdn=%s, ple_disk=%d, dflash2=%d, tree=%d, suffix=%d, mtp=%u, mtp_adaptive=%d, draft_vocab=%u(auto=%d), vision=%d, vision_fp8=%d)...\n",
                 common.model_path.c_str(), parsed.opts.max_batch, parsed.opts.max_ctx,
                 parsed.opts.paged_kv ? 1 : 0, kv_mode, parsed.opts.indexer_fp8 ? 1 : 0,
                 parsed.opts.gdn_state_bf16 ? "bf16" : "fp32",
@@ -778,7 +824,10 @@ public:
                 !parsed.opts.dflash2_dir.empty() ? 1 : 0,
                 (!parsed.opts.dflash2_dir.empty() && parsed.opts.dflash2_tree_cap != 0) ? 1 : 0,
                 parsed.opts.suffix_spec ? 1 : 0, parsed.opts.mtp_depth,
-                !parsed.opts.vision_weights_path.empty() ? 1 : 0);
+                parsed.opts.mtp_adaptive ? 1 : 0,
+                parsed.opts.draft_vocab, parsed.opts.draft_vocab_auto ? 1 : 0,
+                !parsed.opts.vision_weights_path.empty() ? 1 : 0,
+                (!parsed.opts.vision_weights_path.empty() && parsed.opts.vision_fp8) ? 1 : 0);
         Qwen4Engine* eng = qwen4_engine_load(
             common.model_path.c_str(),
             parsed.ple_dir.empty() ? nullptr : parsed.ple_dir.c_str(),
@@ -788,7 +837,7 @@ public:
             err = "Failed to load Qwen4 model from " + common.model_path;
             return nullptr;
         }
-        return make_qwen4_backend(eng, true);
+        return std::make_unique<Qwen4Backend>(eng, true, parsed.opts.vision_fp8 && qwen4_engine_has_vision(eng));
     }
 };
 
