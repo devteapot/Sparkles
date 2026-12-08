@@ -860,7 +860,7 @@ static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_s
     const uint64_t ef_pol = l2_evict_first_policy();
 
     auto fast_silu_f16 = [](float x) __attribute__((always_inline)) -> float {
-        return fast_silu_f32(x);
+        return dev_silu(x);
     };
 
     auto load_in4 = [&](uint32_t ti) -> float4 {
@@ -3584,6 +3584,108 @@ static __global__ void __launch_bounds__(256) gdn_zero_pad_nvfp4_rows_kernel(
     ((uint2*)(dst_q + (uint64_t)t * 2048ull))[tid] = make_uint2(0u, 0u);
 }
 
+static __device__ __forceinline__ void gdn_st_cs_u32(void* ptr, uint32_t v) {
+    asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(ptr), "r"(v));
+}
+
+/* L2-hot Strip GDN Out-Norm + Gate + Per-Token FP8 Quant (Mode 1 W4A8/FP8, zero W4A4 act quant!):
+ * - Reads L2-resident lin_o_strip[0..st_T-1] (2.09 MiB at st_T=256) at local row lt.
+ * - Streams z_raw at global row gt = dst_t0 + lt with L2::evict_first.
+ * - Writes x_fp8 with streaming st.global.cs so wy_state stays pinned in L2 across strips! */
+template <bool Z_IS_BF16>
+static __global__ void __launch_bounds__(256) gdn_out_norm_gate_quant_fp8_prefill_strip_kernel(
+    uint8_t* __restrict__ x_fp8,
+    float* __restrict__ x_scales,
+    const __half* __restrict__ lin_o_strip,
+    const void* __restrict__ z_raw,
+    const float* __restrict__ z_wscales,
+    const float* __restrict__ z_xscales,
+    const float* __restrict__ norm_w,
+    uint32_t dst_t0, uint32_t st_T, float eps)
+{
+    const uint32_t lt = blockIdx.x;
+    if (lt >= st_T) return;
+    const uint32_t gt    = dst_t0 + lt;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const float zxs      = (z_wscales && z_xscales) ? z_xscales[gt] : 1.0f;
+    const float4 nw      = ((const float4*)norm_w)[lane];
+    const uint64_t ef_pol = l2_evict_first_policy();
+
+    float4 v[4];
+    float mx = 0.0f;
+    #pragma unroll
+    for (uint32_t hi = 0u; hi < 4u; ++hi) {
+        const uint32_t h = warp * 4u + hi;
+        const uint64_t off4_o = ((uint64_t)lt * 32u + h) * 32ull + lane;
+        const uint64_t off4_z = ((uint64_t)gt * 32u + h) * 32ull + lane;
+        const uint2 ob = ((const uint2*)lin_o_strip)[off4_o];
+        const float2 a = __half22float2(*(const __half2*)&ob.x);
+        const float2 b = __half22float2(*(const __half2*)&ob.y);
+        const float4 ov = make_float4(a.x, a.y, b.x, b.y);
+        const float ss = warp_sum(fmaf(ov.x, ov.x, fmaf(ov.y, ov.y, fmaf(ov.z, ov.z, ov.w * ov.w))));
+        const float r  = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        float4 zv;
+        if constexpr (Z_IS_BF16) {
+            const uint2 zb = ld_evict_first_u2(((const uint2*)z_raw) + off4_z, ef_pol);
+            zv = make_float4(bf16x2_lo_f32(zb.x), bf16x2_hi_f32(zb.x), bf16x2_lo_f32(zb.y), bf16x2_hi_f32(zb.y));
+        } else {
+            const uint4 zu = ld_evict_first_u4(((const uint4*)z_raw) + off4_z, ef_pol);
+            zv = make_float4(__uint_as_float(zu.x), __uint_as_float(zu.y), __uint_as_float(zu.z), __uint_as_float(zu.w));
+        }
+        if (z_wscales != nullptr) {
+            const float4 ws = ((const float4*)z_wscales)[(uint64_t)h * 32ull + lane];
+            zv = make_float4(zv.x * ws.x * zxs, zv.y * ws.y * zxs, zv.z * ws.z * zxs, zv.w * ws.w * zxs);
+        }
+        v[hi] = make_float4(
+            ov.x * r * nw.x * dev_sigmoid(zv.x),
+            ov.y * r * nw.y * dev_sigmoid(zv.y),
+            ov.z * r * nw.z * dev_sigmoid(zv.z),
+            ov.w * r * nw.w * dev_sigmoid(zv.w));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[hi].x), fabsf(v[hi].y)), fmaxf(fabsf(v[hi].z), fabsf(v[hi].w))));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+
+    __shared__ float s_mx[8];
+    if (lane == 0u) s_mx[warp] = mx;
+    __syncthreads();
+    if (tid == 0u) {
+        float bmx = s_mx[0];
+        #pragma unroll
+        for (uint32_t w = 1; w < 8u; ++w) bmx = fmaxf(bmx, s_mx[w]);
+        const float sc = bmx * (1.0f / 448.0f);
+        s_mx[0] = (sc > 1e-30f) ? sc : 1.0f;
+        x_scales[gt] = s_mx[0];
+    }
+    __syncthreads();
+
+    const float inv_s = 1.0f / s_mx[0];
+    uint32_t* xfp8_4 = (uint32_t*)(x_fp8 + (uint64_t)gt * 4096ull);
+    #pragma unroll
+    for (uint32_t hi = 0u; hi < 4u; ++hi) {
+        const uint32_t h = warp * 4u + hi;
+        const uint32_t out_off4 = h * 32u + lane;
+        const uint32_t q4 = dev_float4_to_e4m3x4_rn(make_float4(
+            v[hi].x * inv_s, v[hi].y * inv_s, v[hi].z * inv_s, v[hi].w * inv_s));
+        gdn_st_cs_u32(xfp8_4 + out_off4, q4);
+    }
+}
+
+static __global__ void __launch_bounds__(256) gdn_zero_pad_fp8_rows_kernel(
+    uint8_t* __restrict__ x_fp8,
+    float* __restrict__ x_scales,
+    uint32_t T, uint32_t Tp)
+{
+    const uint32_t t = T + blockIdx.x;
+    if (t >= Tp) return;
+    const uint32_t tid = threadIdx.x;
+    uint32_t* xfp8_4 = (uint32_t*)(x_fp8 + (uint64_t)t * 4096ull);
+    for (uint32_t i = tid; i < 1024u; i += 256u) xfp8_4[i] = 0u;
+    if (tid == 0u) x_scales[t] = 1.0f;
+}
+
 static __global__ void gdn_out_norm_gate_kernel(
     float* __restrict__ o,
     const float* __restrict__ z,
@@ -4267,6 +4369,29 @@ void launch_gdn_zero_pad_nvfp4_rows(
 {
     if (Tp128 <= T) return;
     gdn_zero_pad_nvfp4_rows_kernel<<<Tp128 - T, 256, 0, stream>>>(dst_q, dst_sf, T, Tp128);
+}
+
+void launch_gdn_out_norm_gate_quant_fp8_prefill_strip(
+    bool z_is_bf16, uint8_t* x_fp8, float* x_scales,
+    const __half* lin_o_strip, const void* z_raw, const float* z_w_scales, const float* norm_w,
+    uint32_t dst_t0, uint32_t st_T, float eps, cudaStream_t stream,
+    const float* z_x_scales)
+{
+    if (st_T == 0u) return;
+    if (z_is_bf16) {
+        gdn_out_norm_gate_quant_fp8_prefill_strip_kernel<true><<<st_T, 256, 0, stream>>>(
+            x_fp8, x_scales, lin_o_strip, z_raw, z_w_scales, z_x_scales, norm_w, dst_t0, st_T, eps);
+    } else {
+        gdn_out_norm_gate_quant_fp8_prefill_strip_kernel<false><<<st_T, 256, 0, stream>>>(
+            x_fp8, x_scales, lin_o_strip, z_raw, z_w_scales, z_x_scales, norm_w, dst_t0, st_T, eps);
+    }
+}
+
+void launch_gdn_zero_pad_fp8_rows(
+    uint8_t* x_fp8, float* x_scales, uint32_t T, uint32_t Tp, cudaStream_t stream)
+{
+    if (Tp <= T) return;
+    gdn_zero_pad_fp8_rows_kernel<<<Tp - T, 256, 0, stream>>>(x_fp8, x_scales, T, Tp);
 }
 
 void launch_gdn_out_norm_gate(

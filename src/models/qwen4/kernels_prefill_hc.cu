@@ -474,14 +474,8 @@ static __global__ void __launch_bounds__(128) dequant_nvfp4_to_fp8_perrow_kernel
             const float2 w1 = fp4x2_to_f32x2((uint8_t)(qw[p] >> 8));
             const float2 w2 = fp4x2_to_f32x2((uint8_t)(qw[p] >> 16));
             const float2 w3 = fp4x2_to_f32x2((uint8_t)(qw[p] >> 24));
-            out4[2 * p + 0] = (uint32_t)dev_float_to_e4m3_rn(w0.x * sc) |
-                             ((uint32_t)dev_float_to_e4m3_rn(w0.y * sc) << 8) |
-                             ((uint32_t)dev_float_to_e4m3_rn(w1.x * sc) << 16) |
-                             ((uint32_t)dev_float_to_e4m3_rn(w1.y * sc) << 24);
-            out4[2 * p + 1] = (uint32_t)dev_float_to_e4m3_rn(w2.x * sc) |
-                             ((uint32_t)dev_float_to_e4m3_rn(w2.y * sc) << 8) |
-                             ((uint32_t)dev_float_to_e4m3_rn(w3.x * sc) << 16) |
-                             ((uint32_t)dev_float_to_e4m3_rn(w3.y * sc) << 24);
+            out4[2 * p + 0] = dev_float4_to_e4m3x4_rn(make_float4(w0.x * sc, w0.y * sc, w1.x * sc, w1.y * sc));
+            out4[2 * p + 1] = dev_float4_to_e4m3x4_rn(make_float4(w2.x * sc, w2.y * sc, w3.x * sc, w3.y * sc));
         }
         *(uint4*)(dst_row + ((uint64_t)j << 4)) = make_uint4(out4[0], out4[1], out4[2], out4[3]);
     }

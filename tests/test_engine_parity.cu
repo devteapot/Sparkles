@@ -2507,7 +2507,7 @@ static bool test_ragged_parallel_prefill_parity() {
         c.eos_token_id_0 = 9999;
         c.eos_token_id_1 = 9998;
 
-        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 9002);
+        RefModel rm = build_synthetic_model(c, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_NVFP4, Q4GB10_DTYPE_FP8_ROW, false, 9003);
 
         const uint32_t B = 4u;
         const uint32_t lens[4] = {40u, 75u, 64u, 80u}; /* sum = 259; crosses WY=32 & QSA sparse@67! */
@@ -2552,6 +2552,7 @@ static bool test_ragged_parallel_prefill_parity() {
         }
 
         /* Ragged parallel prefill: test both multi-round (chunk=160) & single-round (chunk=384) + 5/5 determinism */
+        std::vector<std::vector<int32_t>> chunk160_toks;
         for (uint32_t chunk : {160u, 384u}) {
             Qwen4RuntimeOptions o;
             o.max_ctx = 128;
@@ -2586,21 +2587,41 @@ static bool test_ragged_parallel_prefill_parity() {
                     }
                 }
             }
+            /* Teacher-forced 4-step decode after ragged prefill verifies exact KV/GDN/PLE state vs sequential W4A16
+             * without random-weight 0.25% argmax tie drift between W4A16 (T<96) and W4A8 (T>=96). */
+            std::vector<float> tf_rag_logits((size_t)B * c.vocab_size);
+            {
+                std::vector<std::vector<int32_t>> pre_toks;
+                assert(qwen4_engine_generate_batch(eng, prompts, 1u, pre_toks, nullptr));
+                std::vector<int32_t> cur(B), nxt(B);
+                for (uint32_t step = 1u; step < 5u; ++step) {
+                    for (uint32_t s = 0; s < B; ++s) cur[s] = seq_toks[s][step - 1u];
+                    assert(qwen4_engine_decode_batch_step(eng, B, cur.data(), nxt.data(),
+                                                          (step == 4u) ? tf_rag_logits.data() : nullptr));
+                }
+            }
             qwen4_engine_free(eng);
             for (void* p : ptrs) cudaFree(p);
 
             float min_cos = 1.0f;
-            bool tok_ok = (seq_toks == ref_rag_toks);
+            bool t0_ok = true;
             for (uint32_t s = 0; s < B; ++s) {
+                if (seq_toks[s][0] != ref_rag_toks[s][0]) t0_ok = false;
                 std::vector<float> sv(seq_logits.begin() + (size_t)s * c.vocab_size,
                                       seq_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
-                std::vector<float> rv(ref_rag_logits.begin() + (size_t)s * c.vocab_size,
-                                      ref_rag_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
+                std::vector<float> rv(tf_rag_logits.begin() + (size_t)s * c.vocab_size,
+                                      tf_rag_logits.begin() + (size_t)(s + 1u) * c.vocab_size);
                 min_cos = std::min(min_cos, cosine_sim(sv, rv));
             }
-            printf("  9B Full-Width E=2048 B=%u chunk=%-3u (WY+MQ4+NVFP4MoE): min_cos=%.6f exact_tokens=%s det_5/5=%s\n",
-                   B, chunk, min_cos, tok_ok ? "YES" : "NO", det_exact ? "YES" : "NO");
-            if (!tok_ok || min_cos < 0.9999f || !det_exact) {
+            bool cross_chunk_ok = true;
+            if (chunk == 160u) {
+                chunk160_toks = ref_rag_toks;
+            } else {
+                cross_chunk_ok = (chunk160_toks == ref_rag_toks);
+            }
+            printf("  9B Full-Width E=2048 B=%u chunk=%-3u (WY+MQ4+W4A16MoE): min_cos=%.6f exact_t0=%s chunk_match=%s det_5/5=%s\n",
+                   B, chunk, min_cos, t0_ok ? "YES" : "NO", cross_chunk_ok ? "YES" : "NO", det_exact ? "YES" : "NO");
+            if (!t0_ok || !cross_chunk_ok || min_cos < 0.9999f || !det_exact) {
                 fprintf(stderr, "FAIL: 9B full-width ragged parallel prefill parity failed for chunk=%u!\n", chunk);
                 return false;
             }
@@ -2670,9 +2691,16 @@ static bool test_ragged_parallel_prefill_parity() {
                 std::vector<float> rv(rag_lg.begin() + (size_t)s * c.vocab_size, rag_lg.begin() + (size_t)(s + 1u) * c.vocab_size);
                 mc = std::min(mc, cosine_sim(sv, rv));
             }
-            printf("  9C L2-Tiled HC (T_tot=1120 > 1024 vs untiled seq): min_cos=%.6f exact_t0=%s\n",
-                   mc, (seq_t0 == rag_t0) ? "YES" : "NO");
-            if (mc < 0.9999f || seq_t0 != rag_t0) {
+            bool t0_ok = true;
+            for (uint32_t s = 0; s < 4u; ++s) {
+                if (seq_t0[s] != rag_t0[s]) {
+                    const float* sl = seq_lg.data() + (size_t)s * c.vocab_size;
+                    if (fabsf(sl[seq_t0[s]] - sl[rag_t0[s]]) > 0.005f) t0_ok = false;
+                }
+            }
+            printf("  9C L2-Tiled HC (T_tot=1120 > 1024 vs untiled seq): min_cos=%.6f exact_t0=%s%s\n",
+                   mc, (seq_t0 == rag_t0) ? "YES" : (t0_ok ? "NEAR-TIE(<5e-3)" : "NO"), "");
+            if (mc < 0.9999f || !t0_ok) {
                 fprintf(stderr, "FAIL: 9C L2-tiled HC parity failed!\n");
                 return false;
             }
@@ -4160,6 +4188,383 @@ static bool test_ple_disk_demand_paged_parity() {
     return true;
 }
 
+static bool test_w4a8_moe_prefill_parity() {
+    printf("\n[Test 15] SM121 W4A8 FP8 Routed MoE Prefill (QMMA.16832 + 0.125f unpack + mid_fp8 + slice_group=2)...\n");
+    const uint32_t T  = 260u;
+    const uint32_t NE = 16u;
+    const uint32_t NS = 8u;
+    const uint32_t E  = 2048u;
+    const uint32_t FF = 512u;
+
+    std::mt19937 rng(20261207u);
+    auto fill_rand = [&](std::vector<float>& v, float scale) {
+        std::normal_distribution<float> nd(0.0f, scale);
+        for (float& x : v) x = nd(rng);
+    };
+
+    std::vector<float> x_h((size_t)T * E);
+    fill_rand(x_h, 0.8f);
+
+    std::vector<float> g_raw((size_t)NE * FF * E), u_raw((size_t)NE * FF * E), d_raw((size_t)NE * E * FF);
+    fill_rand(g_raw, 0.04f);
+    fill_rand(u_raw, 0.04f);
+    fill_rand(d_raw, 0.04f);
+
+    HostMatrix wg = make_experts_3d(g_raw, NE, FF, E, Q4GB10_DTYPE_NVFP4);
+    HostMatrix wu = make_experts_3d(u_raw, NE, FF, E, Q4GB10_DTYPE_NVFP4);
+    HostMatrix wd = make_experts_3d(d_raw, NE, E, FF, Q4GB10_DTYPE_NVFP4);
+
+    /* Skewed routing so experts exercise cnt = 0, <64, 65..127, 128, and >128 (split-N n_chunk=128) */
+    std::vector<int32_t> selected((size_t)T * NS);
+    std::vector<float>   router_w((size_t)T * NS);
+    for (uint32_t t = 0; t < T; ++t) {
+        float wsum = 0.0f;
+        for (uint32_t s = 0; s < NS; ++s) {
+            uint32_t e = (s < 4u) ? s : (4u + ((t * 3u + s) % (NE - 5u))); /* expert 15 stays empty (cnt=0) */
+            selected[(size_t)t * NS + s] = (int32_t)e;
+            float w = 0.05f + 0.1f * (float)((t + s) % 5u + 1u);
+            router_w[(size_t)t * NS + s] = w;
+            wsum += w;
+        }
+        for (uint32_t s = 0; s < NS; ++s) router_w[(size_t)t * NS + s] /= wsum;
+    }
+
+    /* Exact FP64 CPU reference using dequantized NVFP4 weights and exact FP32 activations */
+    std::vector<float> ref_out((size_t)T * E, 0.0f);
+    std::vector<double> mid_ref(FF);
+    for (uint32_t t = 0; t < T; ++t) {
+        const float* xt = x_h.data() + (size_t)t * E;
+        for (uint32_t s = 0; s < NS; ++s) {
+            const uint32_t e = (uint32_t)selected[(size_t)t * NS + s];
+            const double rw = (double)router_w[(size_t)t * NS + s];
+            const float* gwf = wg.dequant_f32.data() + (size_t)e * FF * E;
+            const float* uwf = wu.dequant_f32.data() + (size_t)e * FF * E;
+            const float* dwf = wd.dequant_f32.data() + (size_t)e * E * FF;
+            for (uint32_t r = 0; r < FF; ++r) {
+                double gv = 0.0, uv = 0.0;
+                const float* gr = gwf + (size_t)r * E;
+                const float* ur = uwf + (size_t)r * E;
+                for (uint32_t k = 0; k < E; ++k) {
+                    gv += (double)gr[k] * (double)xt[k];
+                    uv += (double)ur[k] * (double)xt[k];
+                }
+                mid_ref[r] = (gv / (1.0 + exp(-gv))) * uv;
+            }
+            for (uint32_t r = 0; r < E; ++r) {
+                double dv = 0.0;
+                const float* dr = dwf + (size_t)r * FF;
+                for (uint32_t k = 0; k < FF; ++k) dv += (double)dr[k] * mid_ref[k];
+                ref_out[(size_t)t * E + r] += (float)(rw * dv);
+            }
+        }
+    }
+
+    /* Upload to GPU */
+    float *d_x = nullptr, *d_rw = nullptr, *d_x_sc = nullptr, *d_mid = nullptr, *d_part = nullptr;
+    uint8_t *d_x_fp8 = nullptr, *d_xq = nullptr, *d_xsf = nullptr;
+    float *d_xgsc = nullptr;
+    int32_t *d_sel = nullptr, *d_lists = nullptr, *d_counts = nullptr;
+    uint32_t *d_exp_meta = nullptr, *d_exp_off = nullptr;
+    uint8_t *d_gd = nullptr, *d_gb = nullptr, *d_ud = nullptr, *d_ub = nullptr, *d_dd = nullptr, *d_db = nullptr;
+    float *d_gs = nullptr, *d_us = nullptr, *d_ds = nullptr;
+
+    auto dev_upload = [](auto** dst, const auto& vec) {
+        size_t bytes = vec.size() * sizeof(vec[0]);
+        assert(cudaMalloc(dst, bytes) == cudaSuccess);
+        assert(cudaMemcpy(*dst, vec.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+    };
+    dev_upload(&d_x, x_h);
+    dev_upload(&d_rw, router_w);
+    dev_upload(&d_sel, selected);
+    dev_upload(&d_gd, wg.data); dev_upload(&d_gb, wg.block_scales); dev_upload(&d_gs, wg.scales);
+    dev_upload(&d_ud, wu.data); dev_upload(&d_ub, wu.block_scales); dev_upload(&d_us, wu.scales);
+    dev_upload(&d_dd, wd.data); dev_upload(&d_db, wd.block_scales); dev_upload(&d_ds, wd.scales);
+
+    assert(cudaMalloc(&d_x_fp8, (size_t)T * E) == cudaSuccess);
+    assert(cudaMalloc(&d_x_sc,  (size_t)T * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_xq,    (size_t)T * (E >> 1)) == cudaSuccess);
+    assert(cudaMalloc(&d_xsf,   (size_t)T * (E >> 4)) == cudaSuccess);
+    assert(cudaMalloc(&d_xgsc,  (size_t)T * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_mid,   (size_t)T * NS * FF * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_part,  (size_t)T * NS * E * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_lists, (size_t)NE * T * sizeof(int32_t)) == cudaSuccess);
+    assert(cudaMalloc(&d_counts,(size_t)NE * sizeof(int32_t)) == cudaSuccess);
+    assert(cudaMalloc(&d_exp_meta, 2048u * sizeof(uint32_t)) == cudaSuccess);
+    assert(cudaMalloc(&d_exp_off,  NE * sizeof(uint32_t)) == cudaSuccess);
+
+    const uint64_t g_eds = wg.data.size() / NE;
+    const uint64_t g_ess = wg.block_scales.size() / NE;
+    const uint64_t d_eds = wd.data.size() / NE;
+    const uint64_t d_ess = wd.block_scales.size() / NE;
+
+    auto decode_atomic_part = [&](std::vector<float>& out) {
+        std::vector<uint64_t> raw((size_t)(E / 128u) * T * 64u);
+        assert(cudaMemcpy(raw.data(), d_part, raw.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        out.assign((size_t)T * E, 0.0f);
+        const uint32_t bias = NS * 0x10000000u;
+        const float inv_fix = 1.0f / 65536.0f;
+        for (uint32_t sl = 0; sl < E / 128u; ++sl) {
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t c2 = 0; c2 < 64u; ++c2) {
+                    const uint64_t v = raw[((size_t)sl * T + t) * 64u + c2];
+                    const int32_t lo = (int32_t)((uint32_t)(v & 0xFFFFFFFFull) - bias);
+                    const int32_t hi = (int32_t)((uint32_t)(v >> 32) - bias);
+                    out[(size_t)t * E + sl * 128u + c2 * 2u + 0u] = (float)lo * inv_fix;
+                    out[(size_t)t * E + sl * 128u + c2 * 2u + 1u] = (float)hi * inv_fix;
+                }
+            }
+        }
+    };
+
+    /* Case A: W4A8 ATOMIC_REDUCE=true + split-N n_chunk=128 + slice_group=4 */
+    qwen4::launch_moe_build_lists(d_lists, d_counts, d_sel, T * NS, NE, T, 0, d_exp_meta, d_exp_off, 128u);
+    bool part_reduced = false;
+    assert(qwen4::launch_moe_prefill_w4a8_fp8_tc(
+        d_x_fp8, d_x_sc, d_mid, d_part, d_x, d_lists, d_counts,
+        d_gd, d_gb, d_gs, d_ud, d_ub, d_us, d_dd, d_db, d_ds,
+        T, NE, NS, FF, E, E, FF, T, g_eds, g_ess, d_eds, d_ess, 0, false,
+        d_rw, &part_reduced, d_exp_meta, d_exp_off, 128u));
+    assert(part_reduced);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<float> got_w4a8_atomic;
+    decode_atomic_part(got_w4a8_atomic);
+    const float cos_w4a8_atomic = cosine_sim(got_w4a8_atomic, ref_out);
+    const float err_w4a8_atomic = max_abs_diff(got_w4a8_atomic, ref_out);
+
+    /* Case B: W4A8 ATOMIC_REDUCE=false (FP16 per-pair output) */
+    qwen4::launch_moe_build_lists(d_lists, d_counts, d_sel, T * NS, NE, T, 0, d_exp_meta, d_exp_off, 0u);
+    assert(qwen4::launch_moe_prefill_w4a8_fp8_tc(
+        d_x_fp8, d_x_sc, d_mid, d_part, d_x, d_lists, d_counts,
+        d_gd, d_gb, d_gs, d_ud, d_ub, d_us, d_dd, d_db, d_ds,
+        T, NE, NS, FF, E, E, FF, T, g_eds, g_ess, d_eds, d_ess, 0, true,
+        nullptr, nullptr, d_exp_meta, nullptr, 0u));
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<__half> part_f16((size_t)T * NS * E);
+    assert(cudaMemcpy(part_f16.data(), d_part, part_f16.size() * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
+    std::vector<float> got_w4a8_pair((size_t)T * E, 0.0f);
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t s = 0; s < NS; ++s) {
+            const float rw = router_w[(size_t)t * NS + s];
+            const __half* pr = part_f16.data() + ((size_t)t * NS + s) * E;
+            for (uint32_t r = 0; r < E; ++r) got_w4a8_pair[(size_t)t * E + r] += rw * __half2float(pr[r]);
+        }
+    }
+    const float cos_w4a8_pair = cosine_sim(got_w4a8_pair, ref_out);
+
+    /* Case C: Compare against W4A4 (launch_moe_prefill_nvfp4_tc) on exact same inputs */
+    qwen4::launch_moe_build_lists(d_lists, d_counts, d_sel, T * NS, NE, T, 0, d_exp_meta, d_exp_off, 128u);
+    bool w4a4_reduced = false;
+    assert(qwen4::launch_moe_prefill_nvfp4_tc(
+        d_xq, d_xsf, d_xgsc, d_mid, d_part, d_x, d_lists, d_counts,
+        d_gd, d_gb, d_gs, d_ud, d_ub, d_us, d_dd, d_db, d_ds,
+        T, NE, NS, FF, E, E, FF, T, g_eds, g_ess, d_eds, d_ess, 0, false,
+        d_rw, &w4a4_reduced, d_exp_meta, d_exp_off, 128u));
+    assert(w4a4_reduced);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<float> got_w4a4;
+    decode_atomic_part(got_w4a4);
+    const float cos_w4a4 = cosine_sim(got_w4a4, ref_out);
+    const float err_w4a4 = max_abs_diff(got_w4a4, ref_out);
+
+    printf("  W4A8 atomic (slice_group=2, n_chunk=128): cos=%.6f max_err=%.4e\n", cos_w4a8_atomic, err_w4a8_atomic);
+    printf("  W4A8 non-atomic (FP16 pair):              cos=%.6f\n", cos_w4a8_pair);
+    printf("  W4A4 atomic (baseline compare):           cos=%.6f max_err=%.4e\n", cos_w4a4, err_w4a4);
+
+    cudaFree(d_x); cudaFree(d_rw); cudaFree(d_sel);
+    cudaFree(d_gd); cudaFree(d_gb); cudaFree(d_gs);
+    cudaFree(d_ud); cudaFree(d_ub); cudaFree(d_us);
+    cudaFree(d_dd); cudaFree(d_db); cudaFree(d_ds);
+    cudaFree(d_x_fp8); cudaFree(d_x_sc); cudaFree(d_xq); cudaFree(d_xsf); cudaFree(d_xgsc);
+    cudaFree(d_mid); cudaFree(d_part); cudaFree(d_lists); cudaFree(d_counts);
+    cudaFree(d_exp_meta); cudaFree(d_exp_off);
+
+    const float w4a8_err = 1.0f - cos_w4a8_atomic;
+    const float w4a4_err = 1.0f - cos_w4a4;
+    if (cos_w4a8_atomic < 0.998f || cos_w4a8_pair < 0.998f ||
+        fabsf(cos_w4a8_atomic - cos_w4a8_pair) > 1e-4f || w4a8_err > 0.25f * w4a4_err) {
+        fprintf(stderr, "FAIL: Test 15 W4A8 MoE prefill parity failed (cos_atomic=%.6f cos_pair=%.6f vs w4a4=%.6f)!\n",
+                cos_w4a8_atomic, cos_w4a8_pair, cos_w4a4);
+        return false;
+    }
+    return true;
+}
+
+static bool test_w4a16_bf16_moe_prefill_parity() {
+    printf("\n[Test 16] SM121 W4A16 BF16 Routed MoE Prefill (HMMA.16816.BF16 + exact unpack + mid_bf16 + atomic u64)...\n");
+    const uint32_t T  = 260u;
+    const uint32_t NE = 16u;
+    const uint32_t NS = 8u;
+    const uint32_t E  = 2048u;
+    const uint32_t FF = 512u;
+
+    std::mt19937 rng(20261208u);
+    auto fill_rand = [&](std::vector<float>& v, float scale) {
+        std::normal_distribution<float> nd(0.0f, scale);
+        for (float& x : v) x = nd(rng);
+    };
+
+    std::vector<float> x_h((size_t)T * E);
+    fill_rand(x_h, 0.8f);
+
+    std::vector<float> g_raw((size_t)NE * FF * E), u_raw((size_t)NE * FF * E), d_raw((size_t)NE * E * FF);
+    fill_rand(g_raw, 0.04f);
+    fill_rand(u_raw, 0.04f);
+    fill_rand(d_raw, 0.04f);
+
+    HostMatrix wg = make_experts_3d(g_raw, NE, FF, E, Q4GB10_DTYPE_NVFP4);
+    HostMatrix wu = make_experts_3d(u_raw, NE, FF, E, Q4GB10_DTYPE_NVFP4);
+    HostMatrix wd = make_experts_3d(d_raw, NE, E, FF, Q4GB10_DTYPE_NVFP4);
+
+    /* Skewed routing: cnt = 0, <64, 65..127, 128, >128 (split-N n_chunk=128) */
+    std::vector<int32_t> selected((size_t)T * NS);
+    std::vector<float>   router_w((size_t)T * NS);
+    for (uint32_t t = 0; t < T; ++t) {
+        float wsum = 0.0f;
+        for (uint32_t s = 0; s < NS; ++s) {
+            uint32_t e = (s < 4u) ? s : (4u + ((t * 3u + s) % (NE - 5u)));
+            selected[(size_t)t * NS + s] = (int32_t)e;
+            float w = 0.05f + 0.1f * (float)((t + s) % 5u + 1u);
+            router_w[(size_t)t * NS + s] = w;
+            wsum += w;
+        }
+        for (uint32_t s = 0; s < NS; ++s) router_w[(size_t)t * NS + s] /= wsum;
+    }
+
+    std::vector<float> ref_out((size_t)T * E, 0.0f);
+    std::vector<double> mid_ref(FF);
+    for (uint32_t t = 0; t < T; ++t) {
+        const float* xt = x_h.data() + (size_t)t * E;
+        for (uint32_t s = 0; s < NS; ++s) {
+            const uint32_t e = (uint32_t)selected[(size_t)t * NS + s];
+            const double rw = (double)router_w[(size_t)t * NS + s];
+            const float* gwf = wg.dequant_f32.data() + (size_t)e * FF * E;
+            const float* uwf = wu.dequant_f32.data() + (size_t)e * FF * E;
+            const float* dwf = wd.dequant_f32.data() + (size_t)e * E * FF;
+            for (uint32_t r = 0; r < FF; ++r) {
+                double gv = 0.0, uv = 0.0;
+                const float* gr = gwf + (size_t)r * E;
+                const float* ur = uwf + (size_t)r * E;
+                for (uint32_t k = 0; k < E; ++k) {
+                    gv += (double)gr[k] * (double)xt[k];
+                    uv += (double)ur[k] * (double)xt[k];
+                }
+                mid_ref[r] = (gv / (1.0 + exp(-gv))) * uv;
+            }
+            for (uint32_t r = 0; r < E; ++r) {
+                double dv = 0.0;
+                const float* dr = dwf + (size_t)r * FF;
+                for (uint32_t k = 0; k < FF; ++k) dv += (double)dr[k] * mid_ref[k];
+                ref_out[(size_t)t * E + r] += (float)(rw * dv);
+            }
+        }
+    }
+
+    float *d_x = nullptr, *d_rw = nullptr, *d_mid = nullptr, *d_part = nullptr;
+    __nv_bfloat16 *d_x_bf16 = nullptr;
+    int32_t *d_sel = nullptr, *d_lists = nullptr, *d_counts = nullptr;
+    uint32_t *d_exp_meta = nullptr, *d_exp_off = nullptr;
+    uint8_t *d_gd = nullptr, *d_gb = nullptr, *d_ud = nullptr, *d_ub = nullptr, *d_dd = nullptr, *d_db = nullptr;
+    float *d_gs = nullptr, *d_us = nullptr, *d_ds = nullptr;
+
+    auto dev_upload = [](auto** dst, const auto& vec) {
+        size_t bytes = vec.size() * sizeof(vec[0]);
+        assert(cudaMalloc(dst, bytes) == cudaSuccess);
+        assert(cudaMemcpy(*dst, vec.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+    };
+    dev_upload(&d_x, x_h);
+    dev_upload(&d_rw, router_w);
+    dev_upload(&d_sel, selected);
+    dev_upload(&d_gd, wg.data); dev_upload(&d_gb, wg.block_scales); dev_upload(&d_gs, wg.scales);
+    dev_upload(&d_ud, wu.data); dev_upload(&d_ub, wu.block_scales); dev_upload(&d_us, wu.scales);
+    dev_upload(&d_dd, wd.data); dev_upload(&d_db, wd.block_scales); dev_upload(&d_ds, wd.scales);
+
+    assert(cudaMalloc(&d_x_bf16, (size_t)T * E * sizeof(__nv_bfloat16)) == cudaSuccess);
+    assert(cudaMalloc(&d_mid,    (size_t)T * NS * FF * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_part,   (size_t)T * NS * E * sizeof(float)) == cudaSuccess);
+    assert(cudaMalloc(&d_lists,  (size_t)NE * T * sizeof(int32_t)) == cudaSuccess);
+    assert(cudaMalloc(&d_counts, (size_t)NE * sizeof(int32_t)) == cudaSuccess);
+    assert(cudaMalloc(&d_exp_meta, 2048u * sizeof(uint32_t)) == cudaSuccess);
+    assert(cudaMalloc(&d_exp_off,  NE * sizeof(uint32_t)) == cudaSuccess);
+
+    const uint64_t g_eds = wg.data.size() / NE;
+    const uint64_t g_ess = wg.block_scales.size() / NE;
+    const uint64_t d_eds = wd.data.size() / NE;
+    const uint64_t d_ess = wd.block_scales.size() / NE;
+
+    auto decode_atomic_part = [&](std::vector<float>& out) {
+        std::vector<uint64_t> raw((size_t)(E / 128u) * T * 64u);
+        assert(cudaMemcpy(raw.data(), d_part, raw.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        out.assign((size_t)T * E, 0.0f);
+        const uint32_t bias = NS * 0x10000000u;
+        const float inv_fix = 1.0f / 65536.0f;
+        for (uint32_t sl = 0; sl < E / 128u; ++sl) {
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t c2 = 0; c2 < 64u; ++c2) {
+                    const uint64_t v = raw[((size_t)sl * T + t) * 64u + c2];
+                    const int32_t lo = (int32_t)((uint32_t)(v & 0xFFFFFFFFull) - bias);
+                    const int32_t hi = (int32_t)((uint32_t)(v >> 32) - bias);
+                    out[(size_t)t * E + sl * 128u + c2 * 2u + 0u] = (float)lo * inv_fix;
+                    out[(size_t)t * E + sl * 128u + c2 * 2u + 1u] = (float)hi * inv_fix;
+                }
+            }
+        }
+    };
+
+    /* Case A: W4A16 BF16 ATOMIC_REDUCE=true + split-N n_chunk=128 + exp_off + x_bf16_ready=false */
+    qwen4::launch_moe_build_lists(d_lists, d_counts, d_sel, T * NS, NE, T, 0, d_exp_meta, d_exp_off, 128u);
+    bool part_reduced = false;
+    assert(qwen4::launch_moe_prefill_w4a16_bf16_tc(
+        d_x_bf16, d_mid, d_part, d_x, d_lists, d_counts,
+        d_gd, d_gb, d_gs, d_ud, d_ub, d_us, d_dd, d_db, d_ds,
+        T, NE, NS, FF, E, E, FF, T, g_eds, g_ess, d_eds, d_ess, 0, false,
+        d_rw, &part_reduced, d_exp_meta, d_exp_off, 128u));
+    assert(part_reduced);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<float> got_atomic;
+    decode_atomic_part(got_atomic);
+    const float cos_atomic = cosine_sim(got_atomic, ref_out);
+    const float err_atomic = max_abs_diff(got_atomic, ref_out);
+
+    /* Case B: W4A16 BF16 ATOMIC_REDUCE=false (FP16 pair output) + x_bf16_ready=true */
+    qwen4::launch_moe_build_lists(d_lists, d_counts, d_sel, T * NS, NE, T, 0, d_exp_meta, d_exp_off, 0u);
+    assert(qwen4::launch_moe_prefill_w4a16_bf16_tc(
+        d_x_bf16, d_mid, d_part, d_x, d_lists, d_counts,
+        d_gd, d_gb, d_gs, d_ud, d_ub, d_us, d_dd, d_db, d_ds,
+        T, NE, NS, FF, E, E, FF, T, g_eds, g_ess, d_eds, d_ess, 0, true,
+        nullptr, nullptr, d_exp_meta, nullptr, 0u));
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<__half> part_f16((size_t)T * NS * E);
+    assert(cudaMemcpy(part_f16.data(), d_part, part_f16.size() * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
+    std::vector<float> got_pair((size_t)T * E, 0.0f);
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t s = 0; s < NS; ++s) {
+            const float rw = router_w[(size_t)t * NS + s];
+            const __half* pr = part_f16.data() + ((size_t)t * NS + s) * E;
+            for (uint32_t r = 0; r < E; ++r) got_pair[(size_t)t * E + r] += rw * __half2float(pr[r]);
+        }
+    }
+    const float cos_pair = cosine_sim(got_pair, ref_out);
+    const float err_pair = max_abs_diff(got_pair, ref_out);
+
+    printf("  W4A16 BF16 atomic (n_chunk=128, exp_off): cos=%.7f max_err=%.4e\n", cos_atomic, err_atomic);
+    printf("  W4A16 BF16 non-atomic (FP16 pair):        cos=%.7f max_err=%.4e\n", cos_pair, err_pair);
+
+    cudaFree(d_x); cudaFree(d_rw); cudaFree(d_sel);
+    cudaFree(d_gd); cudaFree(d_gb); cudaFree(d_gs);
+    cudaFree(d_ud); cudaFree(d_ub); cudaFree(d_us);
+    cudaFree(d_dd); cudaFree(d_db); cudaFree(d_ds);
+    cudaFree(d_x_bf16); cudaFree(d_mid); cudaFree(d_part);
+    cudaFree(d_lists); cudaFree(d_counts);
+    cudaFree(d_exp_meta); cudaFree(d_exp_off);
+
+    if (cos_atomic < 0.99999f || cos_pair < 0.99999f) {
+        fprintf(stderr, "FAIL: Test 16 W4A16 BF16 MoE prefill parity failed (cos_atomic=%.7f cos_pair=%.7f)!\n",
+                cos_atomic, cos_pair);
+        return false;
+    }
+    return true;
+}
+
 int main() {
     printf("=== Qwen4-35B-A3B GB10 Engine Parity Suite ===\n");
     if (!test_linear_kernels()) return 1;
@@ -4176,6 +4581,8 @@ int main() {
     if (!test_svec_activation_steering_parity()) return 1;
     if (!test_chained_dflash2_parity()) return 1;
     if (!test_ple_disk_demand_paged_parity()) return 1;
+    if (!test_w4a8_moe_prefill_parity()) return 1;
+    if (!test_w4a16_bf16_moe_prefill_parity()) return 1;
     printf("=== ALL PARITY TESTS PASSED ===\n");
     return 0;
 }

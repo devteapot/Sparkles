@@ -373,7 +373,7 @@ __device__ __forceinline__ void e2m1x8_to_bf16x2x4_sm121(
         "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
         "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t"
         "}"
-        : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3) : "r"(packed8));
+        : "=&r"(w0), "=&r"(w1), "=&r"(w2), "=&r"(w3) : "r"(packed8));
 }
 
 /* Streaming FP4 quad (4-element) dot helper against a single float4 activation (4 live x regs -> high occupancy!).
@@ -665,7 +665,7 @@ __device__ __forceinline__ void e2m1x8_scaled_to_bf16x2x4_sm121(
         "mul.bf16x2 %2, v2, %5;\n\t"
         "mul.bf16x2 %3, v3, %5;\n\t"
         "}"
-        : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3)
+        : "=&r"(w0), "=&r"(w1), "=&r"(w2), "=&r"(w3)
         : "r"(packed8), "r"(sc_bf16x2));
 }
 
@@ -679,6 +679,76 @@ __device__ __forceinline__ void mma_m16n8k16_bf16_f32(
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_m16n8k32_e4m3_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+/* Native SM121 UE4M3 block-scale * exact 0.125f (2^-3) -> packed BF16x2 (0x3E00 = BF16 0.125). */
+__device__ __forceinline__ uint32_t ue4m3_scaled0125_to_bf16x2_sm121(uint8_t sc) {
+    const uint16_t pair = (uint16_t)sc | ((uint16_t)sc << 8);
+    const uint32_t c0125 = 0x3E003E00u;
+    uint32_t out;
+    asm("{\n\t"
+        ".reg .b32 tmp;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 tmp, %1;\n\t"
+        "mul.bf16x2 %0, tmp, %2;\n\t"
+        "}" : "=r"(out) : "h"(pair), "r"(c0125));
+    return out;
+}
+
+/* Native SM121 8x NVFP4 (E2M1) * pre-scaled BF16x2 -> 8x FP8 E4M3 (2x uint32_t, 0 PRMTs via F2FP.UNPACK_B_MERGE_C). */
+__device__ __forceinline__ void e2m1x8_scaled_to_e4m3x8_sm121(
+    uint32_t packed8, uint32_t sc_bf16x2,
+    uint32_t& out_lo, uint32_t& out_hi)
+{
+    asm("{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        ".reg .b16 e0, e1, e2, e3;\n\t"
+        ".reg .b32 t1, t2, t3;\n\t"
+        ".reg .b32 v0, v1, v2, v3;\n\t"
+        "shr.u32 t1, %2, 8;\n\t"
+        "shr.u32 t2, %2, 16;\n\t"
+        "shr.u32 t3, %2, 24;\n\t"
+        "cvt.u8.u32 b0, %2;\n\t"
+        "cvt.u8.u32 b1, t1;\n\t"
+        "cvt.u8.u32 b2, t2;\n\t"
+        "cvt.u8.u32 b3, t3;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 v0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 v1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 v2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 v3, b3;\n\t"
+        "mul.bf16x2 v0, v0, %3;\n\t"
+        "mul.bf16x2 v1, v1, %3;\n\t"
+        "mul.bf16x2 v2, v2, %3;\n\t"
+        "mul.bf16x2 v3, v3, %3;\n\t"
+        "cvt.rn.satfinite.e4m3x2.bf16x2 e0, v0;\n\t"
+        "cvt.rn.satfinite.e4m3x2.bf16x2 e1, v1;\n\t"
+        "cvt.rn.satfinite.e4m3x2.bf16x2 e2, v2;\n\t"
+        "cvt.rn.satfinite.e4m3x2.bf16x2 e3, v3;\n\t"
+        "mov.b32 %0, {e0, e1};\n\t"
+        "mov.b32 %1, {e2, e3};\n\t"
+        "}"
+        : "=r"(out_lo), "=r"(out_hi)
+        : "r"(packed8), "r"(sc_bf16x2));
+}
+
+/* Native SM121 16x NVFP4 (E2M1) * (UE4M3 * 0.125f) -> 16x FP8 E4M3 via BF16 (0 saturation, 0 PRMTs). */
+__device__ __forceinline__ uint4 e2m1x16_scaled0125_to_e4m3x16_sm121(uint2 q16, uint8_t bscale_u8) {
+    const uint32_t sc_bf16x2 = ue4m3_scaled0125_to_bf16x2_sm121(bscale_u8);
+    uint4 out;
+    e2m1x8_scaled_to_e4m3x8_sm121(q16.x, sc_bf16x2, out.x, out.y);
+    e2m1x8_scaled_to_e4m3x8_sm121(q16.y, sc_bf16x2, out.z, out.w);
+    return out;
 }
 
 __device__ __forceinline__ void float4_to_bf16x4_hilo(

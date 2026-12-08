@@ -350,3 +350,42 @@ Native CUDA Qwen4 vision encoding (`src/models/qwen4/qwen4_vision.{h,cu}`, stand
 - **Live multimodal E2E (`tests/test_vision_server_e2e.py`).** Verified OpenAI `/v1/chat/completions` (`image_url` base64 data URI), OpenAI `/v1/responses` (`input_image` plus `previous_response_id`), Anthropic `/v1/messages` (`type: "image"` in user and `tool_result` blocks), multi-turn RAM and `--kv-disk-dir` prefix hits (`PageKey::media_hash` and `SKV_FLAG_HAS_MEDIA`, Turn-2 `cached_tokens` hit skipping ViT), same-resolution anti-collision, mixed `c4`, HTTP 400 validation, `--no-vision` (`0` extra RAM), and `lazy_graph_captures = 0`.
 
 The Qwen4 vision encoder, 3D M-RoPE engine paths, and zero-dependency image decoder are certified zero-error, zero-warning, and zero-leak across `compute-sanitizer`, ASan, and UBSan.
+
+---
+
+## 12. Near-BF16 mode-1 prefill upgrade verification (W4A8 dense, SM121 W4A16 BF16 and W4A8 FP8 routed MoE, L2-hot FP8 GDN strip)
+
+The near-BF16 mode-1 prefill upgrade adds three kernel and routing changes while leaving `t64_verify_moe` (Batched `MTP-1/2/3` verify `T = 33..128`) and `--prefill-mode 0` untouched (`0.0%` decode regression):
+
+1. **SM121a `Block=512` W4A16 BF16 routed MoE prefill (`launch_moe_prefill_w4a16_bf16_tc`).** Uses `HMMA.16816.BF16`, double-buffered `cp.async` SMEM, `ldmatrix.m8n8.x4`, exact `e2m1x8_scaled_to_bf16x2x4_sm121` (`0.0000%` weight error), `exp_meta` hot-first split-N worklist, `exp_off` expert-contiguous `mid_bf16`, and deterministic `red.global.add.u64` `ATOMIC_REDUCE` with `MOE_ATOMIC_FIXED_SCALE = 65536.0f` (`1.53e-5` step, `4x` finer early-layer precision, `REG:128, STACK:0, LOCAL:0`, `0` extra VRAM). Active for both default `--prefill-mode 1` and `--prefill-mode 2`.
+2. **SM121a W4A8 FP8 routed MoE prefill (`launch_moe_prefill_w4a8_fp8_tc`).** Uses `QMMA.16832.F32.E4M3.E4M3` with exact power-of-2 `* 0.125f` NVFP4-to-E4M3 in-register unpack (`REG:126/124, STACK:0, LOCAL:0`), enabled opt-in via `SPARKLES_PREFILL_MOE=w4a8`.
+3. **W4A8 FP8 dense mode-1 consistency and L2-hot FP8 GDN strip.** Gates all 4 dense W4A4 NVFP4 projections (`gdn.in_proj_z`, `gdn.out_proj`, `qsa.q_proj`, `qsa.o_proj`) to `--prefill-mode 0` so mode 1 has zero 4-bit activation quantization across all 40 layers, and adds the bit-exact (`0.000000` `max_abs`) 256-token L2-hot FP8 GDN output strip (`gdn_out_norm_gate_quant_fp8_prefill_strip_kernel`, recovering `+278` to `+310 tok/s` at `4K`).
+
+### Build, parity, and sanitizer matrix
+
+| Binary or check | Tool or scope | Result | Verdict |
+|---|---|---|---|
+| Clean `sm_121a` build | `nvcc` + `ptxas --warn-on-local-memory-usage` | `0` compiler warnings, `0` local-memory spills (`REG:126/124/128, STACK:0, LOCAL:0`, `0` extra VRAM) | **PASS** |
+| `build/test_engine_parity` | Full suite (`16/16`), incl. Test 15 (W4A8 MoE `cos = 0.998325`) and Test 16 (W4A16 BF16 MoE `cos = 0.9999958`) vs FP64 CPU ref | `16/16` tests passed; `gdn_out_norm_gate_quant_fp8_prefill_strip_kernel` bit-exact `0.000000` `max_abs` | **PASS** |
+| `build/test_serving_engine` | Full serving parity suite (`26/26`) | `26/26` tests passed | **PASS** |
+| `build/test_engine_parity` | `compute-sanitizer --tool memcheck --leak-check full --track-stream-ordered-races all --error-exitcode 1` | `16/16` tests passed, `0 errors`, `0 bytes leaked in 0 allocations` (`166 s`) | **PASS** |
+| `build/test_serving_engine` | `compute-sanitizer --tool memcheck --leak-check full --track-stream-ordered-races all --error-exitcode 1` | `26/26` tests passed, `0 errors`, `0 bytes leaked in 0 allocations` (`170 s`) | **PASS** |
+| `build/test_serving_engine` | `compute-sanitizer --tool initcheck --error-exitcode 1` | `26/26` tests passed, `0 errors` (`87 s`) | **PASS** |
+| `build/test_engine_parity` | `compute-sanitizer --tool racecheck --racecheck-report analysis --kernel-name kns=moe_prefill_w4a --error-exitcode 1` | `16/16` tests passed covering `moe_prefill_w4a16` and `moe_prefill_w4a8`, `0 hazards`, `0 errors`, `0 warnings` (`267 s`) | **PASS** |
+| `build/test_engine_parity` | `compute-sanitizer --tool racecheck --racecheck-report analysis --kernel-name kns=gdn_out_norm_gate_quant_fp8 --error-exitcode 1` | `16/16` tests passed, `0 hazards`, `0 errors`, `0 warnings` (`65 s`) | **PASS** |
+| Text-only `c1` decode non-regression | Plain `c1` decode check | `81.34 tok/s` (`0.0%` regression, `peak_gpu_gb = 43.589`) | **PASS** |
+| `tests/test_vision_server_e2e.py` | Live multimodal serving E2E | `12/12` tests passed (`lazy_graph_captures = 0`, `0` lingering servers) | **PASS** |
+| `tests/test_server_e2e.py` | Live text serving E2E | `22/22` tests passed (`0` lingering servers) | **PASS** |
+
+The near-BF16 mode-1 prefill upgrade kernels (`moe_prefill_w4a16`, `moe_prefill_w4a8`, and `gdn_out_norm_gate_quant_fp8`) are certified zero-error, zero-warning, and zero-leak across `memcheck`, `initcheck`, and `racecheck`, with zero text-only decode regression and full live E2E parity.
+
+### OOD Redis C (`1,536` tokens vs HF BF16 `0.77869`) and 112-pos quality parity
+
+Measured on `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`) across `aof.c`, `t_zset.c`, and `dict.c`. On mode 1, `Dense FP8` contributes `+0.00009` nats (`0.4%`), while routed MoE `gate/up` W4A4 (`77.9%`), routed MoE `down_proj` W4A4 (`21.7%`), and the 4 dense W4A4 projections caused the prior prefill PPL loss.
+
+| Configuration | Redis C log-PPL (delta PPL) | Mean KL | Top-1 | `qsa_boundary_2500` KL (Top-1) | `4K` / `8K` / `128K` (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| Old `mode 1` (W4A4 MoE + 4 dense W4A4) | `0.80884` (`+3.06%`) | `0.08972` | `92.51%` | `0.14899` (`93.75%`) | `9,093` / `8,873` / - |
+| New default `mode 1` (W4A8 dense + W4A16 BF16 MoE) | `0.78403` (`+0.54%`) | `0.05946` | `94.08%` | `0.06221` (`100.0%`) | `7,090` / `6,954` / `5,815` (`22.54 s`; `256t` TTFT `104.4 ms`, `2,453 tok/s`) |
+| Opt-in `mode 1` + `SPARKLES_PREFILL_MOE=w4a8` | `0.80128` (`+2.28%`) | `0.05898` | `92.90%` | `0.08328` (`100.0%`) | `7,751` / `7,538` / `6,258` (`20.94 s`) |
+| New `mode 2` (BF16 dense + W4A16 BF16 MoE) | `0.78169` (`+0.30%`) | `0.04042` | `94.73%` | `0.05357` (`100.0%`) | `3,145` / `3,095` / `2,731` (`+17.6%` vs old mode 2; 112-pos KL `0.08065`, `93.75%` Top-1, `100%` Top-5) |

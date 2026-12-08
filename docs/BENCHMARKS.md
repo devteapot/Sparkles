@@ -6,12 +6,35 @@ All measurements below ran uncontested under `/tmp/qwen4_gpu.lock` on `spark-2b4
 
 | Engine and recipe | Quantization and state | Speculation | `c1` decode (tok/s) | Prefill (tok/s) | Concurrency | Peak RAM | Startup |
 |---|---|---|---:|---:|---:|---:|---:|
-| Sparkles `v1.5.0` H2 (plain) | Block-16 GPTQ NVFP4 + FP8 PLE/Idx + NVFP4 KV + BF16 GDN | off | `81.33` (`81.1%` DRAM) | `8,359` (8K) / `8,767` (128K) / `8,604` (1M) | `c1..c32` | `47.2 GB` (`54.6 GB` 1M) | `~2.8 s` warm |
-| Sparkles `v1.5.0` H2 (zero-flag server) | Same canonical H2 stack (`89,600` NVFP4 pages) | Chained DFlash2 (`kd=10..14`) + 37-node tree + Suffix + `B=32` `MTP-1..3` | `98.0` prose / `175.4` code / `182.6` math / `261.9` JSON | `10,132` (`c4x2K` ragged) / `8,604` (1M) | `c4` `461` code, `776` JSON; `128K` `c8` `352.6`; `c32` `701.0` mixed6 / `703.5` code_json (`1207` `MTP-2`) | `60.75 GB` (`52.88 GB` at `--max-ctx 32768`) | `~3.5 s` warm (`18.3 s` cold) |
+| Sparkles `v1.5.0` H2 (plain) | Block-16 GPTQ NVFP4 + FP8 PLE/Idx + NVFP4 KV + BF16 GDN | off | `81.33` (`81.1%` DRAM) | `7,090` (4K) / `6,954` (8K) / `5,815` (128K) mode 1; `7,751` / `7,538` / `6,258` `w4a8` | `c1..c32` | `47.2 GB` (`54.6 GB` 1M) | `~2.8 s` warm |
+| Sparkles `v1.5.0` H2 (zero-flag server) | Same canonical H2 stack (`89,600` NVFP4 pages) | Chained DFlash2 (`kd=10..14`) + 37-node tree + Suffix + `B=32` `MTP-1..3` | `98.0` prose / `175.4` code / `182.6` math / `261.9` JSON | `7,090` (4K) / `6,954` (8K) / `5,815` (128K) mode 1 (`104.4 ms` `256t` TTFT) | `c4` `461` code, `776` JSON; `128K` `c8` `352.6`; `c32` `701.0` mixed6 / `703.5` code_json (`1207` `MTP-2`) | `60.75 GB` (`52.88 GB` at `--max-ctx 32768`) | `~3.5 s` warm (`18.3 s` cold) |
 | Sparkles `v1.5.0` H2 (`--ple-disk`) | Same canonical H2 stack + demand-paged disk FP8 PLE | Same tiered DFlash2 + Suffix + `B=32` `MTP-1..3` | `170.7` code (`-2.6%`, `0.000e+00` logit diff) | `8,382` warm / `8,302` cold (8K) | `c1..c32` (`B=4` `161.4` agg) | `40.28 GB` (`1M`, `c32`, `-20.47 GB`) | `9.02 s` cold (`2.03x`) |
 | `vLLM` NVFP4 (`sojufx`) | RadixArk NVFP4 experts, BF16 dense, FP8 PLE/KV | MTP=1 | `52.9` prose / `56.9` code | `~6,110` (8K) / `~6,387` (32K) | continuous | `util=0.68` | `~110 s` |
 | `SGLang` + DFlash2 (`sojufx`) | RadixArk NVFP4 experts, BF16 dense/KV, FP8 PLE | DFlash2 (block 8) | `80.8` prose / `178.7` code (400t) | `~1,900` (8K) / `~4,300` (32K) | continuous | `~90 GiB` | `~525 s` |
 | `antirez/ds4` (`83356ca`) | `Q4_K` routed experts, BF16 dense/shared/LM-head, FP16 KV, disk PLE | MTP-1 (65K draft) | `33.9..36.7` plain / `44.6..66.2` MTP | `1,758` (8K) / `1,752` (16K) | single-session CUDA | `22.7 GiB` + disk PLE | `<2 s` |
+
+## Near-BF16 mode-1 prefill quality and throughput
+
+Default `--prefill-mode 1` now runs W4A8 FP8 dense across all 40 layers with the SM121a `Block=512` W4A16 BF16 routed MoE kernel (`launch_moe_prefill_w4a16_bf16_tc`). Four dense W4A4 NVFP4 projections (`gdn.in_proj_z`, `gdn.out_proj`, `qsa.q_proj`, `qsa.o_proj`) are gated to `--prefill-mode 0` so mode 1 uses zero 4-bit activation quantization across the trunk. A bit-exact (`0.000000` `max_abs`) 256-token L2-hot FP8 GDN output strip (`gdn_out_norm_gate_quant_fp8_prefill_strip_kernel`) recovers `+278` to `+310 tok/s` at `4K`.
+
+`launch_moe_prefill_w4a16_bf16_tc` uses `HMMA.16816.BF16`, double-buffered `cp.async` shared memory, `ldmatrix.m8n8.x4`, exact `e2m1x8_scaled_to_bf16x2x4_sm121` (`0.0000%` weight error), an `exp_meta` hot-first split-N worklist, `exp_off` expert-contiguous `mid_bf16`, and deterministic `red.global.add.u64` `ATOMIC_REDUCE` with `MOE_ATOMIC_FIXED_SCALE = 65536.0f` (`1.53e-5` step, `4x` finer early-layer precision, `REG:128, STACK:0, LOCAL:0`, `0` extra VRAM). Both default `--prefill-mode 1` and `--prefill-mode 2` use this MoE kernel. Setting `SPARKLES_PREFILL_MOE=w4a8` opts into the SM121a W4A8 FP8 routed MoE kernel (`launch_moe_prefill_w4a8_fp8_tc`, `QMMA.16832.F32.E4M3.E4M3` with exact power-of-2 `* 0.125f` NVFP4-to-E4M3 in-register unpack, `REG:126/124, STACK:0, LOCAL:0`) for higher prefill throughput. Both `t64_verify_moe` (Batched `MTP-1/2/3` verify `T = 33..128`) and `--prefill-mode 0` stay untouched with `0.0%` decode regression.
+
+Attribution on mode 1 shows that `Dense FP8` accounts for only `+0.00009` nats (`0.4%`) of the prefill loss. Routed MoE `gate/up` W4A4 (`77.9%`), routed MoE `down_proj` W4A4 (`21.7%`), and the 4 dense W4A4 projections drove the prior `+3.06%` prefill PPL gap.
+
+### OOD Redis C log-PPL, 112-pos KL, and GB10 prefill throughput
+
+Evaluated on `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`) across `1,536` consecutive out-of-distribution Redis C tokens (`aof.c`, `t_zset.c`, `dict.c`) against the 110 GB HF BF16 reference (`0.77869` log-PPL).
+
+| Prefill configuration | Redis C log-PPL (delta PPL) | Mean KL | Top-1 | `qsa_boundary_2500` KL (Top-1) | `4K` (tok/s) | `8K` (tok/s) | `128K` (tok/s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Old `mode 1` (W4A4 MoE + 4 dense W4A4) | `0.80884` (`+3.06%`) | `0.08972` | `92.51%` | `0.14899` (`93.75%`) | `9,093` | `8,873` | - |
+| **New default `mode 1` (W4A8 dense + SM121 W4A16 BF16 MoE)** | **`0.78403` (`+0.54%`)** | **`0.05946`** | **`94.08%`** | **`0.06221` (`100.0%`)** | **`7,090`** | **`6,954`** | **`5,815` (`22.54 s`)** |
+| Opt-in `mode 1` + `SPARKLES_PREFILL_MOE=w4a8` (W4A8 dense + SM121 W4A8 FP8 MoE) | `0.80128` (`+2.28%`) | `0.05898` | `92.90%` | `0.08328` (`100.0%`) | `7,751` | `7,538` | `6,258` (`20.94 s`) |
+| **New `mode 2` (BF16 dense + SM121 W4A16 BF16 MoE)** | **`0.78169` (`+0.30%`)** | **`0.04042`** | **`94.73%`** | **`0.05357` (`100.0%`)** | **`3,145`** | **`3,095`** | **`2,731`** |
+
+- **Default `mode 1` versus old `mode 1` and old `mode 2`.** New default `mode 1` reduces OOD Redis C delta PPL by `5.7x` compared to old `mode 1` (`+3.06%` to `+0.54%`), lowers Mean KL by `33.7%`, increases Top-1 by `+1.57 pp`, and cuts `qsa_boundary_2500` KL by `58.2%` to `100.0%` Top-1. At `256t`, TTFT is `104.4 ms` (`2,453 tok/s`). At `4K`, new default `mode 1` runs `2.65x` faster than old `mode 2` (`2,675 tok/s`) while achieving lower OOD delta PPL (`+0.54%` versus old `mode 2` `+0.87%`).
+- **New `mode 2` versus old `mode 2`.** Replacing the legacy MoE kernel with `launch_moe_prefill_w4a16_bf16_tc` lowers `mode 2` OOD Redis C delta PPL from `+0.87%` to `+0.30%` and raises throughput by `+17.6%`. Across the 112-position KL suite, new `mode 2` scores `0.08065` Mean KL (`93.75%` Top-1, `100%` Top-5, and `0.05357` KL with `100%` Top-1 on `qsa_boundary_2500`).
+- **Kernel parity and build.** Clean builds produce `0` compiler warnings and `0` `ptxas` local-memory spills (`REG:126/124/128, STACK:0, LOCAL:0`). `test_engine_parity` passes `16/16` (including Test 15 W4A8 MoE `cos = 0.998325` and Test 16 W4A16 BF16 MoE `cos = 0.9999958` against FP64 CPU reference), and `test_serving_engine` passes `26/26`.
 
 ## Batched MTP-2 and MTP-3 benchmarks on Qwen 1207
 
@@ -149,7 +172,9 @@ Verified in `tests/test_qwen4_vision.cu` (Mode 2 and Mode 3) against HF PyTorch 
 | `tool_json` | `81.75` | `261.90` | `261.52` | `772.07` (`775.65` at `256t`) |
 | `multiturn_chat` | `81.25` | `112.73` | `108.63` | `378.86` |
 
-## Long-context scaling (`8K` to `1M`, canonical H2)
+## Long-context scaling (`8K` to `1M`, canonical H2, Sprint 15 legacy W4A4 mode 1)
+
+These `8K` to `1M` scaling measurements were recorded in Sprint 15 on the prior W4A4 `mode 1` prefill path (`--prefill-mode 0` keeps the 4 dense W4A4 projections). For current default `mode 1` (`4K` / `8K` / `128K`), `SPARKLES_PREFILL_MOE=w4a8`, and `mode 2` prefill throughput, see the near-BF16 mode-1 prefill table above.
 
 | Context | Tokens | Prefill (tok/s) | Prefill wall | Decode (tok/s) | Needle verification |
 |---|---:|---:|---:|---:|---|
@@ -239,4 +264,17 @@ Exact paired evaluation across 344 items (non-thinking, unsteered, greedy) compa
 
 # Native CUDA Qwen4 27-layer ViT encode latency benchmark (5 warm reps)
 ./build/test_qwen4_vision --vision-weights models/qwen4_vision.bin --bench-vit
+
+# Prefill modes: default mode 1 (W4A8 dense + W4A16 BF16 MoE), opt-in W4A8 MoE, and mode 2 (BF16 dense + W4A16 BF16 MoE)
+./build/qwen4_engine --model models/qwen4_recipe_b_plus_h2.q4gb10 \
+  --ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16 \
+  --prefill-mode 1 --token-ids-file prompt_ids.txt --max-tokens 16 --bench
+
+SPARKLES_PREFILL_MOE=w4a8 ./build/qwen4_engine --model models/qwen4_recipe_b_plus_h2.q4gb10 \
+  --ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16 \
+  --prefill-mode 1 --token-ids-file prompt_ids.txt --max-tokens 16 --bench
+
+./build/qwen4_engine --model models/qwen4_recipe_b_plus_h2.q4gb10 \
+  --ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16 \
+  --prefill-mode 2 --token-ids-file prompt_ids.txt --max-tokens 16 --bench
 ```

@@ -447,6 +447,32 @@ bool launch_moe_prefill_nvfp4_tc(
     const float* d_router_w = nullptr, bool* out_part_reduced = nullptr,
     const uint32_t* d_exp_meta = nullptr, const uint32_t* d_exp_off = nullptr, uint32_t n_chunk = 0u);
 
+bool launch_moe_prefill_w4a8_fp8_tc(
+    uint8_t* d_x_fp8, float* d_x_sc,
+    float* d_mid_raw, float* d_part_raw, const float* d_mixed,
+    const int32_t* d_lists, const int32_t* d_counts,
+    const uint8_t* gate_data, const uint8_t* gate_bs, const float* gate_sc,
+    const uint8_t* up_data,   const uint8_t* up_bs,   const float* up_sc,
+    const uint8_t* down_data, const uint8_t* down_bs, const float* down_sc,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t FF, uint32_t E, uint32_t Ep, uint32_t FFp,
+    uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
+    cudaStream_t stream, bool x_fp8_ready = false,
+    const float* d_router_w = nullptr, bool* out_part_reduced = nullptr,
+    const uint32_t* d_exp_meta = nullptr, const uint32_t* d_exp_off = nullptr, uint32_t n_chunk = 0u);
+
+bool launch_moe_prefill_w4a16_bf16_tc(
+    __nv_bfloat16* d_x_bf16,
+    float* d_mid_raw, float* d_part_raw, const float* d_mixed,
+    const int32_t* d_lists, const int32_t* d_counts,
+    const uint8_t* gate_data, const uint8_t* gate_bs, const float* gate_sc,
+    const uint8_t* up_data,   const uint8_t* up_bs,   const float* up_sc,
+    const uint8_t* down_data, const uint8_t* down_bs, const float* down_sc,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t FF, uint32_t E, uint32_t Ep, uint32_t FFp,
+    uint32_t T_cap, uint64_t g_eds, uint64_t g_ess, uint64_t d_eds, uint64_t d_ess,
+    cudaStream_t stream, bool x_bf16_ready = false,
+    const float* d_router_w = nullptr, bool* out_part_reduced = nullptr,
+    const uint32_t* d_exp_meta = nullptr, const uint32_t* d_exp_off = nullptr, uint32_t n_chunk = 0u);
+
 bool launch_moe_prefill_fp16_tc(
     __half* mid_f16, __half* part_f16, const __half* x_f16,
     const int32_t* d_lists, const int32_t* d_counts,
@@ -655,6 +681,15 @@ void launch_gdn_out_norm_gate_quant_nvfp4_prefill_strip(
 
 void launch_gdn_zero_pad_nvfp4_rows(
     uint8_t* dst_q, uint8_t* dst_sf, uint32_t T, uint32_t Tp128, cudaStream_t stream);
+
+void launch_gdn_out_norm_gate_quant_fp8_prefill_strip(
+    bool z_is_bf16, uint8_t* x_fp8, float* x_scales,
+    const __half* lin_o_strip, const void* z_raw, const float* z_w_scales, const float* norm_w,
+    uint32_t dst_t0, uint32_t st_T, float eps, cudaStream_t stream,
+    const float* z_x_scales = nullptr);
+
+void launch_gdn_zero_pad_fp8_rows(
+    uint8_t* x_fp8, float* x_scales, uint32_t T, uint32_t Tp, cudaStream_t stream);
 
 void launch_gdn_out_norm_gate(
     float* lin_o, const float* z, const float* norm_w,
