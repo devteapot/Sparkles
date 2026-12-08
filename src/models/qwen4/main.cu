@@ -9,7 +9,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -121,6 +123,7 @@ static void print_usage(const char* prog) {
         "  --dump-logits <path>     Dump FP32 logits (eval-positions, or last prefill token)\n"
         "  --dump-all-logits        Also append FP32 logits for every committed decode step\n"
         "  --dump-tokens <path>     Write generated token IDs to file\n"
+        "  --dump-dflash2-taps <p>  Prefill-only dump of DFlash2 BF16 target taps (.taps) and exit\n"
         "  --bench-json <path>      Write benchmark metrics and generated_token_ids JSON\n"
         "  --debug-probes <csv>     Print intermediate 7-point layer probe stats to stderr\n"
         "  --bench                  Print machine-parseable key: value summary\n",
@@ -137,6 +140,7 @@ int main(int argc, char** argv) {
     std::string eval_positions_str;
     std::string dump_logits_path;
     std::string dump_tokens_path;
+    std::string dump_dflash2_taps_path;
     std::string bench_json_path;
     uint32_t max_tokens = 64;
     uint32_t batch_size = 1;
@@ -303,6 +307,8 @@ int main(int argc, char** argv) {
             dump_all_logits = true;
         } else if (strcmp(a, "--dump-tokens") == 0) {
             dump_tokens_path = need(a);
+        } else if (strcmp(a, "--dump-dflash2-taps") == 0) {
+            dump_dflash2_taps_path = need(a);
         } else if (strcmp(a, "--bench-json") == 0) {
             bench_json_path = need(a);
         } else if (strcmp(a, "--bench") == 0) {
@@ -350,29 +356,44 @@ int main(int argc, char** argv) {
 
     std::vector<int32_t> prompt_tokens;
     std::vector<std::vector<int32_t>> batch_prompts;
+    std::vector<std::vector<int32_t>> dump_sequences;
+    const bool dump_taps_mode = !dump_dflash2_taps_path.empty();
     if (!batch_prompts_file.empty()) {
         std::vector<std::vector<int32_t>> loaded;
         if (!load_batch_prompts_file(batch_prompts_file.c_str(), loaded) || loaded.empty()) {
             fprintf(stderr, "Failed to read prompts from %s\n", batch_prompts_file.c_str());
             return 1;
         }
-        batch_prompts.reserve(batch_size);
-        for (uint32_t s = 0; s < batch_size; ++s) {
-            batch_prompts.push_back(loaded[s % loaded.size()]);
+        if (dump_taps_mode) {
+            dump_sequences = std::move(loaded);
+            prompt_tokens = dump_sequences[0];
+        } else {
+            batch_prompts.reserve(batch_size);
+            for (uint32_t s = 0; s < batch_size; ++s) {
+                batch_prompts.push_back(loaded[s % loaded.size()]);
+            }
+            prompt_tokens = batch_prompts[0];
         }
-        prompt_tokens = batch_prompts[0];
     } else if (!token_ids_file.empty()) {
         if (!qwen4_load_token_ids_file(token_ids_file.c_str(), prompt_tokens)) {
             fprintf(stderr, "Failed to read token IDs from %s\n", token_ids_file.c_str());
             return 1;
         }
-        if (batch_size > 1u) batch_prompts.assign(batch_size, prompt_tokens);
+        if (dump_taps_mode) {
+            dump_sequences.push_back(prompt_tokens);
+        } else if (batch_size > 1u) {
+            batch_prompts.assign(batch_size, prompt_tokens);
+        }
     } else if (!token_ids_str.empty()) {
         if (!qwen4_parse_token_ids_str(token_ids_str, prompt_tokens)) {
             fprintf(stderr, "Failed to parse --token-ids '%s'\n", token_ids_str.c_str());
             return 1;
         }
-        if (batch_size > 1u) batch_prompts.assign(batch_size, prompt_tokens);
+        if (dump_taps_mode) {
+            dump_sequences.push_back(prompt_tokens);
+        } else if (batch_size > 1u) {
+            batch_prompts.assign(batch_size, prompt_tokens);
+        }
     } else {
         fprintf(stderr, "Error: specify --token-ids, --token-ids-file, or --batch-prompts-file\n");
         return 1;
@@ -398,12 +419,22 @@ int main(int argc, char** argv) {
 
     size_t max_prompt_len = prompt_tokens.size();
     size_t total_batch_prompt_tokens = 0u;
-    for (const auto& bp : batch_prompts) {
-        max_prompt_len = std::max(max_prompt_len, bp.size());
-        total_batch_prompt_tokens += bp.size();
-    }
-    if (max_prompt_len + max_tokens > opts.max_ctx) {
-        opts.max_ctx = (uint32_t)(max_prompt_len + max_tokens + 64u);
+    if (dump_taps_mode) {
+        for (const auto& ds : dump_sequences) {
+            max_prompt_len = std::max(max_prompt_len, ds.size());
+        }
+        if (max_prompt_len > opts.max_ctx) {
+            opts.max_ctx = (uint32_t)(max_prompt_len + 64u);
+        }
+        opts.use_cuda_graph = false;
+    } else {
+        for (const auto& bp : batch_prompts) {
+            max_prompt_len = std::max(max_prompt_len, bp.size());
+            total_batch_prompt_tokens += bp.size();
+        }
+        if (max_prompt_len + max_tokens > opts.max_ctx) {
+            opts.max_ctx = (uint32_t)(max_prompt_len + max_tokens + 64u);
+        }
     }
     if (!prefill_chunk_explicit) {
         if (batch_size > 1u && total_batch_prompt_tokens > 1024u) {
@@ -458,6 +489,36 @@ int main(int argc, char** argv) {
     if (!eng) {
         fprintf(stderr, "Failed to load model %s\n", model_path.c_str());
         return 1;
+    }
+
+    if (dump_taps_mode) {
+        uint64_t total_tokens = 0ull;
+        for (const auto& ds : dump_sequences) total_tokens += (uint64_t)ds.size();
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool dump_ok = qwen4_engine_dump_dflash2_taps(
+            eng, dump_sequences, dump_dflash2_taps_path.c_str());
+        const auto t1 = std::chrono::steady_clock::now();
+        qwen4_engine_free(eng);
+        if (!dump_ok) {
+            fprintf(stderr, "Failed to dump DFlash2 taps to %s\n", dump_dflash2_taps_path.c_str());
+            return 1;
+        }
+        const double wall_s = std::chrono::duration<double>(t1 - t0).count();
+        const double tok_s  = (wall_s > 0.0) ? ((double)total_tokens / wall_s) : 0.0;
+        uint64_t file_bytes = 0ull;
+        struct stat st{};
+        if (stat(dump_dflash2_taps_path.c_str(), &st) == 0) {
+            file_bytes = (uint64_t)st.st_size;
+        }
+        printf("dump_dflash2_taps: %s\n", dump_dflash2_taps_path.c_str());
+        printf("load_s: %.4f\n", load_s);
+        printf("num_seqs: %zu\n", dump_sequences.size());
+        printf("total_tokens: %llu\n", (unsigned long long)total_tokens);
+        printf("wall_s: %.4f\n", wall_s);
+        printf("tok_s: %.2f\n", tok_s);
+        printf("file_bytes: %llu (%.2f MiB)\n",
+               (unsigned long long)file_bytes, (double)file_bytes / (1024.0 * 1024.0));
+        return 0;
     }
 
     std::vector<int32_t> output_tokens;

@@ -619,3 +619,10 @@ bool    qwen4_engine_prefill_ragged_chunks_mm(Qwen4Engine* eng,
                                               const Qwen4RaggedChunkItem* items,
                                               const Qwen4RaggedVisionSlice* vision_slices,
                                               int32_t* next_tokens_out);
+
+/* Prefill-only DFlash2 BF16 target-tap dumper (skips lm_head; works without --dflash2 loaded). */
+bool qwen4_engine_dump_dflash2_taps(
+    Qwen4Engine* eng,
+    const std::vector<std::vector<int32_t>>& sequences,
+    const char* out_path,
+    const std::vector<uint32_t>& tap_layers = {19u, 23u, 27u, 31u, 35u});

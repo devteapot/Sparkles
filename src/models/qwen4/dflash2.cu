@@ -8440,8 +8440,8 @@ static bool dflash2_linear_forward(
             }
             return cudaGetLastError() == cudaSuccess;
         }
-        /* Weight-shared FP8 TC GEMM for T <= 32 (reads conv_proj/selector_proj/fc weights ONCE instead of 4x!) */
-        if (w.qmode == DF2_QUANT_FP8 && (K & 255u) == 0u && (N <= 2048u)) {
+        /* Weight-shared FP8 TC GEMM for T <= 32 (uncapped N: conv_proj/selector_proj/fc/qkv_proj/gate_up_proj!) */
+        if (w.qmode == DF2_QUANT_FP8 && (K & 255u) == 0u) {
             const uint32_t grid = (N + 15u) >> 4;
             if (T <= 16u) {
                 dflash2_fp8_gemv_tc_batch_kernel<2><<<grid, 128, 0, stream>>>(
@@ -8455,8 +8455,8 @@ static bool dflash2_linear_forward(
             }
             return cudaGetLastError() == cudaSuccess;
         }
-        /* Fast FP8 TC GEMV/GEMM fallback when K % 256 != 0 */
-        if (w.qmode == DF2_QUANT_FP8 && (K & 127u) == 0u && (N <= 2048u)) {
+        /* Fast FP8 TC GEMV/GEMM fallback when K % 256 != 0 (uncapped N) */
+        if (w.qmode == DF2_QUANT_FP8 && (K & 127u) == 0u) {
             const dim3 grid((N + 15u) >> 4, (T + 7u) >> 3);
             dflash2_fp8_gemv_tc_kw_kernel<4u><<<grid, 128, 0, stream>>>(
                 out, (const uint8_t*)w.data, w.scales, x, T, N, K);
@@ -8482,6 +8482,12 @@ static bool dflash2_linear_forward(
                         out + (uint64_t)t0 * N, (const __nv_bfloat16*)w.data, x + (uint64_t)t0 * K, nt, N, K);
                 }
             }
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (w.qmode == DF2_QUANT_FP8 && (K & 15u) == 0u) {
+            const dim3 grid((N + 3u) >> 2, (T + 7u) >> 3);
+            dflash2_gemv_fp8_kernel<8u><<<grid, 128, 0, stream>>>(
+                out, (const uint8_t*)w.data, w.scales, x, T, N, K);
             return cudaGetLastError() == cudaSuccess;
         }
         if (w.qmode == DF2_QUANT_BF16 && (K & 7u) == 0u) {
@@ -10106,8 +10112,9 @@ DFlash2State* dflash2_load(
             }
         }
 #endif
+        (void)cudaGetLastError();
         if (!captured_cond) {
-            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                 bool gok = enqueue_dflash2_draft_pass(st, stream);
                 cudaError_t end_err = cudaStreamEndCapture(stream, &st->draft_graph);
                 if (gok && end_err == cudaSuccess &&
@@ -10116,6 +10123,10 @@ DFlash2State* dflash2_load(
                 } else {
                     fprintf(stderr, "dflash2: draft CUDA Graph capture failed (%s), falling back to eager\n",
                             cudaGetErrorString(end_err));
+                    if (st->draft_graph) {
+                        cudaGraphDestroy(st->draft_graph);
+                        st->draft_graph = nullptr;
+                    }
                 }
             }
         }
@@ -10381,6 +10392,7 @@ bool dflash2_propose_batch(
                 }
             }
 #endif
+            (void)cudaGetLastError();
             if (!captured_cond) {
                 if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                     bool gok = enqueue_dflash2_draft_pass_batch(st, B, stream);
@@ -10393,9 +10405,11 @@ bool dflash2_propose_batch(
                             cudaGraphDestroy(st->batch_draft_graph[B]);
                             st->batch_draft_graph[B] = nullptr;
                         }
+                        (void)cudaGetLastError();
                         return enqueue_dflash2_draft_batch_eager(st, B, stream);
                     }
                 } else {
+                    (void)cudaGetLastError();
                     return enqueue_dflash2_draft_batch_eager(st, B, stream);
                 }
             }

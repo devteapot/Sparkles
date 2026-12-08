@@ -1,17 +1,67 @@
-# Sparkles v1.6.0 benchmarks on NVIDIA DGX Spark (GB10)
+# Sparkles v1.7.0 benchmarks on NVIDIA DGX Spark (GB10)
 
-All measurements below ran uncontested under `/tmp/qwen4_gpu.lock` on `spark-2b4e` (NVIDIA DGX Spark GB10, `sm_121a`, 48 SMs, 24 MiB L2, 119.6 GiB unified LPDDR5X, ~255 to 259 GB/s `cudaMalloc` bandwidth, CUDA 13.5, cuBLASLt 13.10) with the canonical checkpoint `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). The complete historical ledger across Sprints 1 through 16 is in [`docs/results_full.tsv`](results_full.tsv).
+All measurements below ran uncontested under `/tmp/qwen4_gpu.lock` on `spark-2b4e` (NVIDIA DGX Spark GB10, `sm_121a`, 48 SMs, 24 MiB L2, 119.6 GiB unified LPDDR5X, ~255 to 259 GB/s `cudaMalloc` bandwidth, CUDA 13.5, cuBLASLt 13.10) with the canonical checkpoint `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). The complete historical ledger across Sprints 1 through 18 is in [`docs/results_full.tsv`](results_full.tsv).
 
 ## Cross-engine comparison on DGX Spark GB10
 
 | Engine and recipe | Quantization and state | Speculation | `c1` decode (tok/s) | Prefill (tok/s) | Concurrency | Peak RAM | Startup |
 |---|---|---|---:|---:|---:|---:|---:|
-| Sparkles `v1.6.0` H2 (plain) | Block-16 GPTQ NVFP4 + FP8 PLE/Idx + NVFP4 KV + BF16 GDN | off | `81.38` (`81.1%` DRAM) | `7,551.9` (4K) / `7,696.9` (8K) / `7,313.3` (32K) / `7,189.7` (128K) mode 1 | `c1..c32` | `47.2 GB` (`54.6 GB` 1M) | `~2.8 s` warm |
-| Sparkles `v1.6.0` H2 (zero-flag server) | Same canonical H2 stack (`89,600` NVFP4 pages) + P-core pinning | Chained DFlash2 (`kd=10..14`) + 37-node tree + Suffix + adaptive `B=32` `MTP-1..3` | `98.0` prose / `175.4` code / `182.6` math / `261.9` JSON | `7,551.9` (4K) / `7,696.9` (8K) / `7,313.3` (32K) / `7,189.7` (128K) mode 1 | `c4` `461` code, `776` JSON; `128K` `c8` `352.6`; `c32` `861.8 to 877.4` `code_json` / `688.0` `mixed6` (`--mtp 3 --mtp-adaptive`) | `60.75 GB` (`52.88 GB` at `--max-ctx 32768`) | `~3.5 s` warm (`18.3 s` cold) |
-| Sparkles `v1.6.0` H2 (`--ple-disk`) | Same canonical H2 stack + demand-paged disk FP8 PLE | Same tiered DFlash2 + Suffix + adaptive `B=32` `MTP-1..3` | `170.7` code (`-2.6%`, `0.000e+00` logit diff) | `8,382` warm / `8,302` cold (8K) | `c1..c32` (`B=4` `161.4` agg) | `40.28 GB` (`1M`, `c32`, `-20.47 GB`) | `9.02 s` cold (`2.03x`) |
+| Sparkles `v1.7.0` H2 (plain) | Block-16 GPTQ NVFP4 + FP8 PLE/Idx + NVFP4 KV + BF16 GDN | off | `81.61` (`81.3%` DRAM) | `7,551.9` (4K) / `7,696.9` (8K) / `7,313.3` (32K) / `7,189.7` (128K) mode 1 | `c1..c32` | `47.2 GB` (`54.6 GB` 1M) | `~2.8 s` warm |
+| Sparkles `v1.7.0` H2 (zero-flag server) | Same canonical H2 stack (`89,600` NVFP4 pages) + P-core pinning | Chained DFlash2 (`kd=10..14`) + 37-node tree + Suffix + adaptive `B=32` `MTP-1..3` | `98.0` prose / `175.4` code / `182.6` math / `261.9` JSON | `7,551.9` (4K) / `7,696.9` (8K) / `7,313.3` (32K) / `7,189.7` (128K) mode 1 | `c4` `461` code, `776` JSON; `128K` `c8` `352.6`; `c32` `910.78` avg / `927.48` peak `code_json` (`1,018.64` chat) / `729.72` avg (`733.05` peak) `mixed6` (`--mtp 3 --mtp-adaptive`) | `60.75 GB` (`52.88 GB` at `--max-ctx 32768`) | `~3.5 s` warm (`18.3 s` cold) |
+| Sparkles `v1.7.0` H2 (`--ple-disk`) | Same canonical H2 stack + demand-paged disk FP8 PLE | Same tiered DFlash2 + Suffix + adaptive `B=32` `MTP-1..3` | `170.7` code (`-2.6%`, `0.000e+00` logit diff) | `8,382` warm / `8,302` cold (8K) | `c1..c32` (`B=4` `161.4` agg) | `40.28 GB` (`1M`, `c32`, `-20.47 GB`) | `9.02 s` cold (`2.03x`) |
 | `vLLM` NVFP4 (`sojufx`) | RadixArk NVFP4 experts, BF16 dense, FP8 PLE/KV | MTP=1 | `52.9` prose / `56.9` code | `~6,110` (8K) / `~6,387` (32K) | continuous | `util=0.68` | `~110 s` |
 | `SGLang` + DFlash2 (`sojufx`) | RadixArk NVFP4 experts, BF16 dense/KV, FP8 PLE | DFlash2 (block 8) | `80.8` prose / `178.7` code (400t) | `~1,900` (8K) / `~4,300` (32K) | continuous | `~90 GiB` | `~525 s` |
 | `antirez/ds4` (`83356ca`) | `Q4_K` routed experts, BF16 dense/shared/LM-head, FP16 KV, disk PLE | MTP-1 (65K draft) | `33.9..36.7` plain / `44.6..66.2` MTP | `1,758` (8K) / `1,752` (16K) | single-session CUDA | `22.7 GiB` + disk PLE | `<2 s` |
+
+## Sprint 18 (`v1.7.0`) batched MTP trunk fusion, lazy GDN commit, and INT8-TC pruned `lm_head`
+
+Sprint 18 (`v1.7.0`) accelerates batched speculative verification (`B=2..32`, `Tv=33..128`), moves `M=5..16` pruned `lm_head` Pass-1 onto SM121 INT8 Tensor Cores, completes `--dflash2-fp8` CUDA Graph capture, and adds Track 16E on-policy DFlash2 rollout and training tools with 100% lossless output parity:
+
+- **Lazy double-buffered GDN state commit and coarsened 128-bit `uint4` BF16 state I/O (`serving_batch_mtp` and `serving_batch_df`).** Eliminates the `2,013 MB/cyc` eager `commit_recovery` DRAM pass at `B=32` by fusing the previous cycle's commit lazily into the next cycle's `scan_verify` prologue with double-buffered slot-indexed recovery banks and full boundary flush coverage across all 14 non-MTP slot transitions. Coarsened `DV_PER_CTA = 16` (`4x` fewer CTAs, `32,768` to `8,192` CTAs/layer at `B=32`) uses 16-lane half-warp `uint4` (`__ldcs`/`__stcs`) software-pipelined prefetch, shared `q/k/rec_k` reuse, deduplicated `rec_k`/`rec_decay` writes, and coalesced output staging. `nsys` verification on `B=32 math_reasoning` shows `serving_batch_mtp_gdn_scan_verify_kernel` drops `-33.1%` (`14.58` to `9.75 ms/cyc`, `-4.82 ms/cyc`, `231.5` to `238 GB/s` LPDDR5X) and flush `commit_recovery` drops from `10.01` to `9.01 ms`.
+- **Batched MTP verify trunk fusion (`Tv = 33..128`).** Four fused paths cut verify cycle latency: NVFP4 MoE tail-skip in `kernels_moe.cu` (exact `16-tok` `cp.async`/`ldmatrix` plus `8-tok` `OMMA.16864` tail-skip, `4x` fewer `ldmatrix` and `8x` fewer `OMMA` on `cnt <= 8` experts while lowering registers from `128` to `117-122`), 1-pass multi-row shared expert `moe_shared_gate_up_swiglu_tc_multirow_kernel` (`grid.y = 1` for all `T <= 128`, `16x` fewer weight sweeps at `T=128`, `ld_evict_first`), L2-hot tiled FP8 `lm_head` online argmax `cublaslt_scale_argmax_tile_kernel` (`16384`-row `4.0 MiB` L2-resident tiles, `2.85 ms/cyc` total at `Tv=128`, eliminating 2x `lm_head` streaming at `Tv=64` with `kd=1` and `254 MB` FP32 `d_logits` R/W), and verify HC/MoE/GDN-AB fusion in `qwen4_engine.cu` (`launch_gdn_ab_proj_bf16` enabled for `Tv > 32` plus `HcMixFusedOut`, Lever E `hc_up_mix_prefill_fp8_tc`, and `moe_reduce_hc_norm_quant_inject_prefill` wired into `enqueue_serving_batch_mtp_verify_forward`).
+- **SM121 INT8-TC lossless pruned `lm_head` argmax for `M = 5..16` (`kernels_decode.cu`).** Exact 2-slice `int8` decomposition (`y = 64 * y_hi + y_lo`) on SM121 `mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32` produces IEEE-754 bit-identical `est2` and `est3` to scalar Pass-1 with zero new allocations (`REG:85/110`, `10.3 KiB` static SMEM, `0` `__syncthreads()` in the vocab loop).
+- **`--dflash2-fp8` CUDA Graph capture fix (`dflash2.cu`).** Removes artificial `N <= 2048u` caps in `dflash2_linear_forward` (`T <= 32`) so `qkv_proj` (`N=2560`) and `gate_up_proj` (`N=12288`) stay 100% pure-CUDA FP8 TC inside conditional IF Step-2 (`T=16`) and batched DFlash2 (`B=2..4`) CUDA Graphs, and clears stale `cudaGetLastError()` plus graph leaks in fallback paths.
+- **On-policy DFlash2 tap-dump and training tooling (Track 16E).** Adds `--dump-dflash2-taps <out.taps>` (`Q4DFTAPS` v1 container, `4,741 tok/s` sustained prefill-only tap dump, `0.000000` reset determinism), `tools/collect_dflash2_rollouts.py` (balanced 60% non-thinking / 40% thinking collector with 1,506-item 8-gram eval dedup), and `tools/train_dflash2_onpolicy.py` (exact 81-tensor `DFlash2DraftModel` PyTorch trainer verified at `31.27%` versus `31.17%` CUDA step-0 accept-rate parity).
+
+### Controlled fixed-depth `B=32 --mtp 3 --no-mtp-adaptive --draft-vocab 65536` (`128t`, `1207` MTP)
+
+Measured with 100% bit-exact parity across all 4 domains.
+
+| Domain | `v1.6.0` agg (`tok/s`) | `v1.7.0` agg (`tok/s`) | `v1.7.0` per-user (`tok/s`) | Speedup vs `v1.6.0` |
+|---|---:|---:|---:|---:|
+| `tool_json` | `1,849.3` | `2,131.48` | `66.61` | `+15.3%` |
+| `code_cuda` | `1,252.6` | `1,455.67` | `45.49` | `+16.2%` |
+| `math_reasoning` | `976.9` | `1,030.02` | `32.19` | `+5.4%` |
+| `prose` | `630.1` | `701.64` | `21.93` | `+11.4%` |
+
+### Standalone `B=32` adaptive and `MTP-1` highlights (`128t`, `1207` MTP) and `c1` non-regression
+
+| Workload | Configuration | Aggregate (`tok/s`) | Per-user (`tok/s`) | Notes |
+|---|---|---:|---:|---|
+| `multilingual` (`B=32`) | `--mtp 3 --mtp-adaptive` | `1,046.30` | `32.70` | `95.1%` auto-escalated, lossless |
+| `prose` (`B=32`) | `--mtp 1 --draft-vocab 65536` | `757.22` | `23.66` | Lossless |
+| `c1` plain decode | `bench/harness.py` | `81.61` | `81.61` | `81.3%` DRAM ceiling, `0.0%` regression |
+
+### Live `sparkles_server` HTTP `c32` (`256` tok/req = `8,192` tok/wave, `cached=0`, `lazy_graph_captures=0`, `1207` MTP)
+
+| Workload | `v1.6.0` agg (`tok/s`) | `v1.7.0` agg (`tok/s`) | `v1.7.0` per-user (`tok/s`) | Delta vs `v1.6.0` |
+|---|---:|---:|---:|---|
+| `mixed6` (apples-to-apples templates) | `688.0` | `729.72` avg / `733.05` peak | `22.80` to `22.91` | `+6.1%` avg |
+| `code_json` (apples-to-apples raw templates) | `861.8` to `877.4` | `910.78` avg / `927.48` peak | `28.46` to `28.98` | `+4.7%` avg |
+| `code_json` (chat-templated `c32`) | - | up to `1,018.64` | `31.83` | Chat-templated live wave |
+
+### SM121 INT8-TC pruned `lm_head` `c1` DFlash2 6-domain parity (`0 / 721` token diffs)
+
+Verified 100% bit-exact (`0 / 721` token diffs) against the full 248K FP8 `lm_head` across all 6 domains (`M = 5..16`):
+
+| Domain | `c1` DFlash2 (`tok/s`) | Diffs vs full 248K FP8 `lm_head` |
+|---|---:|---|
+| `prose` | `102.25` | `0` |
+| `code_cuda` | `130.23` | `0` |
+| `math_reasoning` | `173.87` | `0` |
+| `multilingual` | `116.03` | `0` |
+| `tool_json` | `248.08` | `0` |
+| `multiturn_chat` | `99.01` | `0` |
 
 ## Zero-quality-loss mode-1 prefill recovery (`v1.6.0` Levers D, A, and E)
 
@@ -327,6 +377,15 @@ Exact paired evaluation across 344 items (non-thinking, unsteered, greedy) compa
   --token-ids-file prompt_ids.txt \
   --max-tokens 400 --bench-reps 3 --bench
 
+# Batched B=32 fixed-depth MTP-3 with 64K draft shortlist (128t)
+./build/qwen4_engine \
+  --model models/qwen4_recipe_b_plus_h2.q4gb10 \
+  --ple-fp8-file models/qwen4_ple_fp8.bin \
+  --kv-nvfp4 --indexer-fp8 --gdn-state-bf16 \
+  --batch 32 --mtp 3 --no-mtp-adaptive --draft-vocab 65536 \
+  --token-ids-file prompt_ids.txt \
+  --max-tokens 128 --bench-reps 2 --bench
+
 # Batched B=32 adaptive MTP-3 with auto-gated 64K draft shortlist (128t)
 ./build/qwen4_engine \
   --model models/qwen4_recipe_b_plus_h2.q4gb10 \
@@ -335,6 +394,13 @@ Exact paired evaluation across 344 items (non-thinking, unsteered, greedy) compa
   --batch 32 --mtp 3 --mtp-adaptive --draft-vocab auto \
   --token-ids-file prompt_ids.txt \
   --max-tokens 128 --bench-reps 2 --bench
+
+# On-policy DFlash2 prefill-only tap dump (Q4DFTAPS v1 container)
+./build/qwen4_engine \
+  --model models/qwen4_recipe_b_plus_h2.q4gb10 \
+  --ple-fp8-file models/qwen4_ple_fp8.bin \
+  --kv-nvfp4 --indexer-fp8 --gdn-state-bf16 \
+  --dump-dflash2-taps out.taps --token-ids-file prompt_ids.txt
 
 # Native CUDA Qwen4 27-layer ViT encode latency benchmark (BF16 default and opt-in --vision-fp8)
 ./build/test_qwen4_vision --vision-weights models/qwen4_vision.bin --bench-vit

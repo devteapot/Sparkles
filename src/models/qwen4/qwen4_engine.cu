@@ -478,9 +478,13 @@ struct Qwen4Engine {
     BatchMtpCycleState*  h_batch_mtp_cycle_pinned = nullptr;
     BatchDecodeControl*  d_batch_mtp_ctrl_draft[MAX_MTP_DEPTH]      = {};
     BatchDecodeControl*  d_batch_mtp_ctrl_ver[MAX_MTP_DEPTH + 1u]   = {};
-    float*               d_batch_gdn_rec_delta = nullptr; /* [num_gdn_layers, MB_mtp, K1, Hv, Dl] */
-    float*               d_batch_gdn_rec_k     = nullptr; /* [num_gdn_layers, MB_mtp, K1, Hk, Dl] */
-    float*               d_batch_gdn_rec_decay = nullptr; /* [num_gdn_layers, MB_mtp, K1, Hv] */
+    float*               d_batch_gdn_rec_delta = nullptr; /* [num_gdn_layers, 2, mtp_slot_cap, K1_cap, Hv, Dl] */
+    float*               d_batch_gdn_rec_k     = nullptr; /* [num_gdn_layers, 2, mtp_slot_cap, K1_cap, Hk, Dl] */
+    float*               d_batch_gdn_rec_decay = nullptr; /* [num_gdn_layers, 2, mtp_slot_cap, K1_cap, Hv] */
+    uint8_t*             d_slot_gdn_pending    = nullptr; /* [mtp_slot_cap] pending lazy GDN commit count 0..K1_cap */
+    uint8_t*             d_slot_gdn_bank       = nullptr; /* [mtp_slot_cap] ping-pong bank 0/1 holding pending recovery */
+    uint32_t             batch_gdn_rec_k1_cap  = 0u;      /* fixed K1 stride = batch_mtp_depth + 1 */
+    uint64_t             gdn_pending_mask      = 0ull;    /* host bitmask of slots with pending lazy GDN commit */
     float*               d_batch_gdn_snap_hist = nullptr; /* [num_gdn_layers, kd, MB_mtp, lin_hist_stride] */
     float*               d_batch_ple_snap_hist = nullptr; /* [kd, MB_mtp, ple_hist_stride] */
     int32_t*             d_batch_ple_snap_prev = nullptr; /* [kd, MB_mtp, ple_prev_stride] */
@@ -6153,6 +6157,11 @@ static bool flush_mtp_pending_slot(Qwen4Engine* eng, uint32_t s) {
     return flush_mtp_pending_slots(eng, &s, 1u);
 }
 
+static bool flush_gdn_pending_mask(Qwen4Engine* eng, uint64_t slot_mask);
+static bool flush_gdn_pending_slot(Qwen4Engine* eng, uint32_t s);
+static bool flush_gdn_pending_slots(Qwen4Engine* eng, const uint32_t* slots, uint32_t n_slots);
+static void clear_gdn_pending_slot(Qwen4Engine* eng, uint32_t s);
+
 static bool enqueue_batch_mtp_forward_device(
     Qwen4Engine* eng,
     uint32_t B,
@@ -7419,10 +7428,14 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                     if (!dev_alloc(eng, &eng->d_batch_mtp_ctrl_ver[d], 1ull, true)) return false;
                 }
                 if (eng->num_gdn_layers > 0u) {
-                    /* Immediate-commit rank-1 GDN recovery for K1 = bmk + 1 verify steps */
-                    if (!dev_alloc(eng, &eng->d_batch_gdn_rec_delta, (uint64_t)eng->num_gdn_layers * MB_mtp * (uint64_t)bmk1 * c.lin_num_v_heads * c.lin_head_dim, true)) return false;
-                    if (!dev_alloc(eng, &eng->d_batch_gdn_rec_k,     (uint64_t)eng->num_gdn_layers * MB_mtp * (uint64_t)bmk1 * c.lin_num_k_heads * c.lin_head_dim, true)) return false;
-                    if (!dev_alloc(eng, &eng->d_batch_gdn_rec_decay, (uint64_t)eng->num_gdn_layers * MB_mtp * (uint64_t)bmk1 * c.lin_num_v_heads, true)) return false;
+                    /* Double-buffered slot-indexed rank-1 GDN recovery for lazy fused commit (K1_cap = bmk + 1) */
+                    eng->batch_gdn_rec_k1_cap = bmk1;
+                    if (!dev_alloc(eng, &eng->d_batch_gdn_rec_delta, (uint64_t)eng->num_gdn_layers * 2ull * MB_mtp_slots * (uint64_t)bmk1 * c.lin_num_v_heads * c.lin_head_dim, true)) return false;
+                    if (!dev_alloc(eng, &eng->d_batch_gdn_rec_k,     (uint64_t)eng->num_gdn_layers * 2ull * MB_mtp_slots * (uint64_t)bmk1 * c.lin_num_k_heads * c.lin_head_dim, true)) return false;
+                    if (!dev_alloc(eng, &eng->d_batch_gdn_rec_decay, (uint64_t)eng->num_gdn_layers * 2ull * MB_mtp_slots * (uint64_t)bmk1 * c.lin_num_v_heads, true)) return false;
+                    if (!dev_alloc(eng, &eng->d_slot_gdn_pending,    MB_mtp_slots, true)) return false;
+                    if (!dev_alloc(eng, &eng->d_slot_gdn_bank,       MB_mtp_slots, true)) return false;
+                    eng->gdn_pending_mask = 0ull;
                     if (!dev_alloc(eng, &eng->d_batch_gdn_snap_hist, (uint64_t)eng->num_gdn_layers * (uint64_t)bmk * MB_mtp * eng->lin_hist_stride, true)) return false;
                 }
                 if (c.ple_layer_id >= 0) {
@@ -7714,6 +7727,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
 void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess) {
     if (!eng || sess >= eng->max_batch) return;
     cudaStreamSynchronize(eng->stream);
+    clear_gdn_pending_slot(eng, sess);
     const Qwen4Config& c = eng->cfg;
     const size_t ls_elem_b = eng->opts.gdn_state_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
     for (uint32_t il = 0; il < c.num_layers; ++il) {
@@ -9480,6 +9494,7 @@ bool qwen4_engine_forward_tokens(Qwen4Engine* eng,
                                  bool all_rows)
 {
     if (!eng || T == 0u || eng->pos + T > eng->opts.max_ctx) return false;
+    if (!flush_gdn_pending_slot(eng, 0u)) return false;
     const bool steer_prefill = sync_slot_steering_async(eng, true);
 
     const uint32_t max_chunk = all_rows ? std::min(eng->T_cap, 4u) : eng->T_cap;
@@ -10495,6 +10510,7 @@ bool qwen4_engine_decode_step(Qwen4Engine* eng,
                               float* logits_out)
 {
     if (!eng || eng->pos >= eng->opts.max_ctx) return false;
+    if (!flush_gdn_pending_slot(eng, 0u)) return false;
     sync_slot_steering_async(eng, false);
 
     eng->h_ctrl_pinned->token_id   = input_token;
@@ -11975,6 +11991,7 @@ bool qwen4_engine_prefill_session(Qwen4Engine* eng,
 {
     if (!eng || !tokens || T == 0u || sess >= eng->max_batch || sess >= MAX_BATCH_SESSIONS) return false;
     if (eng->session_pos[sess] + T > eng->opts.max_ctx) return false;
+    if (!flush_gdn_pending_slot(eng, sess)) return false;
     slot_oov_observe_prompt(eng, sess, tokens, T);
 
     const bool is_greedy = eng->opts.greedy || eng->opts.temperature <= 0.0f || eng->opts.top_k == 1u;
@@ -12073,6 +12090,7 @@ bool qwen4_engine_decode_batch_step(Qwen4Engine* eng,
     if (B == 1u) {
         return qwen4_engine_decode_step(eng, input_tokens[0], next_tokens_out, logits_out);
     }
+    if (!flush_gdn_pending_mask(eng, (B >= 64u) ? ~0ull : ((1ull << B) - 1ull))) return false;
     sync_slot_steering_async(eng, false);
 
     for (uint32_t s = 0; s < B; ++s) {
@@ -13582,6 +13600,7 @@ void qwen4_engine_free_snapshot(Qwen4HybridSnapshot* snap) {
 bool qwen4_engine_save_snapshot(Qwen4Engine* eng, uint32_t sess, Qwen4HybridSnapshot* snap) {
     if (!eng || !snap || !snap->d_buf || sess >= eng->max_batch) return false;
     StreamSyncOnFail sync_guard{eng, false};
+    if (!flush_gdn_pending_slot(eng, sess)) return false;
     const Qwen4Config& c = eng->cfg;
     const uint32_t pos = eng->session_pos[sess];
     const uint32_t ratio = std::max(1u, c.indexer_compress_ratio);
@@ -13768,6 +13787,7 @@ bool qwen4_engine_restore_snapshot(Qwen4Engine* eng, uint32_t sess,
 {
     if (!eng || !snap || !snap->d_buf || sess >= eng->max_batch) return false;
     StreamSyncOnFail sync_guard{eng, false};
+    clear_gdn_pending_slot(eng, sess);
     const Qwen4Config& c = eng->cfg;
     const uint32_t ratio = std::max(1u, c.indexer_compress_ratio);
     const uint32_t rem = snap->saved_ik_rem;
@@ -14585,6 +14605,7 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
     if (eng->session_pos[sess] + T > eng->opts.max_ctx) return false;
     slot_oov_observe_prompt(eng, sess, tokens, T);
     StreamSyncOnFail sync_guard{eng, false};
+    if (!flush_gdn_pending_slot(eng, sess)) return false;
 
     Qwen4SamplingParams sp_local{};
     if (sampling) sp_local = *sampling;
@@ -15015,6 +15036,7 @@ bool qwen4_engine_prefill_multimodal(Qwen4Engine* eng,
     if (num_images > 0u && !images) return false;
     slot_oov_observe_prompt(eng, sess, tokens, n_tokens);
     StreamSyncOnFail sync_guard{eng, false};
+    if (!flush_gdn_pending_slot(eng, sess)) return false;
 
     std::vector<Qwen4VisionSpan> sorted_imgs;
     if (num_images > 0u) {
@@ -15362,12 +15384,15 @@ bool qwen4_engine_prefill_ragged_chunks_mm(Qwen4Engine* eng,
 
     std::vector<int32_t> h_packed_tokens;
     uint32_t total_toks = 0u;
+    uint64_t gdn_flush_mask = 0ull;
     for (uint32_t i = 0u; i < n_items; ++i) {
         if (!items[i].tokens || items[i].tok_len == 0u || items[i].sess >= eng->max_batch) return false;
         if (eng->session_pos[items[i].sess] + items[i].tok_len > eng->opts.max_ctx) return false;
+        if (items[i].sess < 64u) gdn_flush_mask |= (1ull << items[i].sess);
         total_toks += items[i].tok_len;
     }
     if (total_toks == 0u || total_toks > eng->T_cap) return false;
+    if (!flush_gdn_pending_mask(eng, gdn_flush_mask)) return false;
     h_packed_tokens.reserve(total_toks);
 
     uint32_t fin_rows[MAX_BATCH_SESSIONS];
@@ -15814,6 +15839,7 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
 {
     if (!eng || !slot_ids || !input_tokens || B == 0u || B > eng->max_batch) return false;
     StreamSyncOnFail sync_guard{eng, false};
+    if (!flush_gdn_pending_slots(eng, slot_ids, B)) return false;
     sync_slot_steering_async(eng, false);
 
     bool all_greedy = true;
@@ -16285,50 +16311,329 @@ static __global__ void __launch_bounds__(256) serving_batch_mtp_gdn_conv_silu_ve
     }
 }
 
-template <uint32_t D, bool STATE_BF16 = false>
+union SrvBf16x2Bits {
+    uint32_t       u32;
+    __nv_bfloat162 b2;
+};
+
+static __device__ __forceinline__ void srv_unpack_bf16_x8(float st[8], const uint4 raw) {
+    const SrvBf16x2Bits u0{raw.x};
+    const SrvBf16x2Bits u1{raw.y};
+    const SrvBf16x2Bits u2{raw.z};
+    const SrvBf16x2Bits u3{raw.w};
+    const float2 f0 = __bfloat1622float2(u0.b2);
+    const float2 f1 = __bfloat1622float2(u1.b2);
+    const float2 f2 = __bfloat1622float2(u2.b2);
+    const float2 f3 = __bfloat1622float2(u3.b2);
+    st[0] = f0.x; st[1] = f0.y; st[2] = f1.x; st[3] = f1.y;
+    st[4] = f2.x; st[5] = f2.y; st[6] = f3.x; st[7] = f3.y;
+}
+
+static __device__ __forceinline__ uint4 srv_load_raw_bf16_x8(const __nv_bfloat16* ptr) {
+    return __ldcs(reinterpret_cast<const uint4*>(ptr));
+}
+
+static __device__ __forceinline__ void srv_store_bf16_x8(__nv_bfloat16* ptr, float st[8], bool round_regs) {
+    SrvBf16x2Bits u0, u1, u2, u3;
+    u0.b2 = __float22bfloat162_rn(make_float2(st[0], st[1]));
+    u1.b2 = __float22bfloat162_rn(make_float2(st[2], st[3]));
+    u2.b2 = __float22bfloat162_rn(make_float2(st[4], st[5]));
+    u3.b2 = __float22bfloat162_rn(make_float2(st[6], st[7]));
+    __stcs(reinterpret_cast<uint4*>(ptr), make_uint4(u0.u32, u1.u32, u2.u32, u3.u32));
+    if (round_regs) {
+        const float2 f0 = __bfloat1622float2(u0.b2);
+        const float2 f1 = __bfloat1622float2(u1.b2);
+        const float2 f2 = __bfloat1622float2(u2.b2);
+        const float2 f3 = __bfloat1622float2(u3.b2);
+        st[0] = f0.x; st[1] = f0.y; st[2] = f1.x; st[3] = f1.y;
+        st[4] = f2.x; st[5] = f2.y; st[6] = f3.x; st[7] = f3.y;
+    }
+}
+
+/* Exact IEEE-754 bit-for-bit match to 32-lane srv_warp_sum over (lane*4..lane*4+3)
+ * when each of 16 half-warp lanes holds lo=(8*hlane..8*hlane+3) and hi=(8*hlane+4..8*hlane+7). */
+static __device__ __forceinline__ float srv_halfwarp_sum_bitexact(float lo, float hi) {
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        lo += __shfl_xor_sync(0xffffffffu, lo, off, 16);
+        hi += __shfl_xor_sync(0xffffffffu, hi, off, 16);
+    }
+    return lo + hi;
+}
+
+static constexpr uint32_t SRV_MTP_GDN_DV_PER_CTA = 16u;
+
+template <uint32_t D, bool STATE_BF16 = false, uint32_t DV_PER_CTA = (D == 128u ? SRV_MTP_GDN_DV_PER_CTA : 4u)>
 static __global__ void __launch_bounds__(128) serving_batch_mtp_gdn_scan_verify_kernel(
     float* __restrict__ out,
-    const void* __restrict__ state_all,
+    void* __restrict__ state_all,
     const float* __restrict__ qkv,
     const float* __restrict__ a,
     const float* __restrict__ b,
-    float* __restrict__ wr_delta,
-    float* __restrict__ wr_k,
-    float* __restrict__ wr_decay,
+    float* __restrict__ rec_delta_layer,
+    float* __restrict__ rec_k_layer,
+    float* __restrict__ rec_decay_layer,
+    const uint8_t* __restrict__ slot_gdn_pending,
+    const uint8_t* __restrict__ slot_gdn_bank,
     const ServingBatchMtpInput* __restrict__ in,
-    uint32_t B, uint32_t K1, uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t lin_state_stride)
+    uint32_t B, uint32_t slot_cap, uint32_t K1, uint32_t K1_stride,
+    uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t lin_state_stride)
 {
+    const uint32_t h = blockIdx.y;
+    const uint32_t s = blockIdx.z;
+    if (h >= Hv || s >= B) return;
+
+    const uint32_t v_per_k = Hv / Hk;
+    const uint32_t kh      = vhead_tiled ? (h % Hk) : (h / v_per_k);
+    const uint32_t C       = (2u * Hk + Hv) * D;
+    const uint32_t slot    = in->slot_ids[s];
+    const uint32_t n_pend  = (uint32_t)slot_gdn_pending[slot];
+    const uint32_t rd_bank = (uint32_t)(slot_gdn_bank[slot] & 1u);
+    const uint32_t wr_bank = rd_bank ^ 1u;
+
+    const uint64_t bs_rd    = (uint64_t)rd_bank * slot_cap + slot;
+    const uint64_t dec_base = bs_rd * (uint64_t)K1_stride * Hv;
+    const uint64_t del_base = bs_rd * (uint64_t)K1_stride * Hv * D;
+    const uint64_t k_base   = bs_rd * (uint64_t)K1_stride * Hk * D;
+
+    const uint64_t bs_wr    = (uint64_t)wr_bank * slot_cap + slot;
+    const uint64_t wr_dec_b = bs_wr * (uint64_t)K1_stride * Hv;
+    const uint64_t wr_del_b = bs_wr * (uint64_t)K1_stride * Hv * D;
+    const uint64_t wr_k_b   = bs_wr * (uint64_t)K1_stride * Hk * D;
+
+    if constexpr (D == 128u) {
+        static_assert((DV_PER_CTA & 7u) == 0u && (128u % DV_PER_CTA) == 0u, "DV_PER_CTA must divide 128 and be multiple of 8");
+        constexpr uint32_t MAX_K1 = MAX_MTP_DEPTH + 1u;
+        const uint32_t dv_base = blockIdx.x * DV_PER_CTA;
+        if (dv_base >= 128u) return;
+
+        __shared__ float4 s_q_lo[MAX_K1][16];
+        __shared__ float4 s_q_hi[MAX_K1][16];
+        __shared__ float4 s_k_lo[MAX_K1][16];
+        __shared__ float4 s_k_hi[MAX_K1][16];
+        __shared__ float4 s_rk_lo[MAX_K1][16];
+        __shared__ float4 s_rk_hi[MAX_K1][16];
+        __shared__ float  s_decay[MAX_K1];
+        __shared__ float  s_beta[MAX_K1];
+        __shared__ float  s_rdec[MAX_K1];
+        __shared__ float  s_v[MAX_K1][DV_PER_CTA];
+        __shared__ float  s_rdel[MAX_K1][DV_PER_CTA];
+        __shared__ float  s_out[MAX_K1][DV_PER_CTA];
+        __shared__ float  s_del[MAX_K1][DV_PER_CTA];
+
+        const uint32_t tid   = threadIdx.x;
+        const uint32_t d_ld  = tid >> 5;   /* 0..3 */
+        const uint32_t j_ld  = tid & 31u;  /* 0..31 */
+        const uint32_t subwarp = tid >> 4;     /* 0..7 */
+        const uint32_t hlane   = tid & 15u;    /* 0..15 */
+        const uint32_t k0      = hlane * 8u;   /* 0,8,...,120 */
+        const uint64_t head_base = (uint64_t)h * 128u * 128u + (uint64_t)(dv_base + subwarp) * 128u + k0;
+        __nv_bfloat16* state_bf16 = STATE_BF16
+            ? ((__nv_bfloat16*)state_all + (uint64_t)slot * lin_state_stride + head_base)
+            : nullptr;
+        float* state_f32 = STATE_BF16
+            ? nullptr
+            : ((float*)state_all + (uint64_t)slot * lin_state_stride + head_base);
+
+        /* Prefetch first 8-row BF16 state chunk BEFORE Phase 1 loads + __syncthreads() to hide LPDDR5X latency */
+        uint4 cur_raw = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (STATE_BF16) {
+            cur_raw = srv_load_raw_bf16_x8(state_bf16);
+        }
+
+        const bool write_k   = (blockIdx.x == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
+
+        /* Phase 1: Cooperative load of q, k, decay, beta, v, rec_k, rec_decay, rec_delta ONCE per CTA */
+        if (d_ld < K1) {
+            const uint32_t row = d_ld * B + s;
+            const float* qp = qkv + (uint64_t)row * C + kh * 128u + j_ld * 4u;
+            const float* kp = qp + Hk * 128u;
+            const float4 q4 = *(const float4*)qp;
+            const float4 k4 = *(const float4*)kp;
+            if ((j_ld & 1u) == 0u) {
+                s_q_lo[d_ld][j_ld >> 1] = q4;
+                s_k_lo[d_ld][j_ld >> 1] = k4;
+            } else {
+                s_q_hi[d_ld][j_ld >> 1] = q4;
+                s_k_hi[d_ld][j_ld >> 1] = k4;
+            }
+            if (write_k) {
+                *(float4*)(rec_k_layer + wr_k_b + ((uint64_t)d_ld * Hk + kh) * 128u + j_ld * 4u) = k4;
+            }
+            if (j_ld == 0u) {
+                const float dec = a[(uint64_t)row * Hv + h];
+                s_decay[d_ld] = dec;
+                s_beta[d_ld]  = b[(uint64_t)row * Hv + h];
+                if (blockIdx.x == 0u) {
+                    rec_decay_layer[wr_dec_b + (uint64_t)d_ld * Hv + h] = dec;
+                }
+            }
+            const float* vp = qkv + (uint64_t)row * C + 2u * Hk * 128u + h * 128u + dv_base;
+            #pragma unroll
+            for (uint32_t c_ld = j_ld; c_ld < DV_PER_CTA; c_ld += 32u) {
+                s_v[d_ld][c_ld] = vp[c_ld];
+            }
+        }
+        if (d_ld < n_pend) {
+            const float4 rk4 = *(const float4*)(rec_k_layer + k_base + ((uint64_t)d_ld * Hk + kh) * 128u + j_ld * 4u);
+            if ((j_ld & 1u) == 0u) {
+                s_rk_lo[d_ld][j_ld >> 1] = rk4;
+            } else {
+                s_rk_hi[d_ld][j_ld >> 1] = rk4;
+            }
+            if (j_ld == 0u) {
+                s_rdec[d_ld] = rec_decay_layer[dec_base + (uint64_t)d_ld * Hv + h];
+            }
+            const float* dp = rec_delta_layer + del_base + ((uint64_t)d_ld * Hv + h) * 128u + dv_base;
+            #pragma unroll
+            for (uint32_t c_ld = j_ld; c_ld < DV_PER_CTA; c_ld += 32u) {
+                s_rdel[d_ld][c_ld] = dp[c_ld];
+            }
+        }
+        __syncthreads();
+
+        /* Phase 2: 8 half-warps (16 lanes x 8 dk = uint4 128-bit BF16 state I/O) loop over DV_PER_CTA rows */
+        #pragma unroll 1
+        for (uint32_t c = 0u; c < DV_PER_CTA; c += 8u) {
+            const uint32_t dv_local = c + subwarp;
+            const uint64_t row_off  = (uint64_t)c * 128u;
+            float st[8];
+            uint4 next_raw = make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (STATE_BF16) {
+                if (c + 8u < DV_PER_CTA) {
+                    next_raw = srv_load_raw_bf16_x8(state_bf16 + (uint64_t)(c + 8u) * 128u);
+                }
+                srv_unpack_bf16_x8(st, cur_raw);
+                cur_raw = next_raw;
+            } else {
+                const float4 sv0 = *(const float4*)(state_f32 + row_off);
+                const float4 sv1 = *(const float4*)(state_f32 + row_off + 4u);
+                st[0] = sv0.x; st[1] = sv0.y; st[2] = sv0.z; st[3] = sv0.w;
+                st[4] = sv1.x; st[5] = sv1.y; st[6] = sv1.z; st[7] = sv1.w;
+            }
+
+            if (n_pend > 0u) {
+                for (uint32_t d = 0u; d < n_pend; ++d) {
+                    const float  decay = s_rdec[d];
+                    const float  delta = s_rdel[d][dv_local];
+                    const float4 k0v   = s_rk_lo[d][hlane];
+                    const float4 k1v   = s_rk_hi[d][hlane];
+                    st[0] = fmaf(k0v.x, delta, __fmul_rn(st[0], decay));
+                    st[1] = fmaf(k0v.y, delta, __fmul_rn(st[1], decay));
+                    st[2] = fmaf(k0v.z, delta, __fmul_rn(st[2], decay));
+                    st[3] = fmaf(k0v.w, delta, __fmul_rn(st[3], decay));
+                    st[4] = fmaf(k1v.x, delta, __fmul_rn(st[4], decay));
+                    st[5] = fmaf(k1v.y, delta, __fmul_rn(st[5], decay));
+                    st[6] = fmaf(k1v.z, delta, __fmul_rn(st[6], decay));
+                    st[7] = fmaf(k1v.w, delta, __fmul_rn(st[7], decay));
+                }
+                if constexpr (STATE_BF16) {
+                    srv_store_bf16_x8(state_bf16 + row_off, st, true);
+                } else {
+                    *(float4*)(state_f32 + row_off)      = make_float4(st[0], st[1], st[2], st[3]);
+                    *(float4*)(state_f32 + row_off + 4u) = make_float4(st[4], st[5], st[6], st[7]);
+                }
+            }
+
+            for (uint32_t d = 0u; d < K1; ++d) {
+                const float  decay = s_decay[d];
+                const float  beta  = s_beta[d];
+                const float  v     = s_v[d][dv_local];
+                const float4 k0v   = s_k_lo[d][hlane];
+                const float4 k1v   = s_k_hi[d][hlane];
+                st[0] = __fmul_rn(st[0], decay);
+                st[1] = __fmul_rn(st[1], decay);
+                st[2] = __fmul_rn(st[2], decay);
+                st[3] = __fmul_rn(st[3], decay);
+                st[4] = __fmul_rn(st[4], decay);
+                st[5] = __fmul_rn(st[5], decay);
+                st[6] = __fmul_rn(st[6], decay);
+                st[7] = __fmul_rn(st[7], decay);
+                const float u_lo = fmaf(st[3], k0v.w, fmaf(st[2], k0v.z, fmaf(st[1], k0v.y, fmaf(st[0], k0v.x, 0.0f))));
+                const float u_hi = fmaf(st[7], k1v.w, fmaf(st[6], k1v.z, fmaf(st[5], k1v.y, fmaf(st[4], k1v.x, 0.0f))));
+                const float delta = (v - srv_halfwarp_sum_bitexact(u_lo, u_hi)) * beta;
+
+                const float4 q0v = s_q_lo[d][hlane];
+                const float4 q1v = s_q_hi[d][hlane];
+                st[0] = fmaf(k0v.x, delta, st[0]);
+                st[1] = fmaf(k0v.y, delta, st[1]);
+                st[2] = fmaf(k0v.z, delta, st[2]);
+                st[3] = fmaf(k0v.w, delta, st[3]);
+                st[4] = fmaf(k1v.x, delta, st[4]);
+                st[5] = fmaf(k1v.y, delta, st[5]);
+                st[6] = fmaf(k1v.z, delta, st[6]);
+                st[7] = fmaf(k1v.w, delta, st[7]);
+                const float o_lo = fmaf(st[3], q0v.w, fmaf(st[2], q0v.z, fmaf(st[1], q0v.y, fmaf(st[0], q0v.x, 0.0f))));
+                const float o_hi = fmaf(st[7], q1v.w, fmaf(st[6], q1v.z, fmaf(st[5], q1v.y, fmaf(st[4], q1v.x, 0.0f))));
+                const float o = srv_halfwarp_sum_bitexact(o_lo, o_hi);
+                if (hlane == 0u) {
+                    s_out[d][dv_local] = o;
+                    s_del[d][dv_local] = delta;
+                }
+            }
+        }
+        __syncthreads();
+
+        /* Phase 3: 100% coalesced full-sector global writes for out and rec_delta_layer */
+        if (d_ld < K1) {
+            const uint32_t row = d_ld * B + s;
+            float* op = out + ((uint64_t)row * Hv + h) * 128u + dv_base;
+            float* dp = rec_delta_layer + wr_del_b + ((uint64_t)d_ld * Hv + h) * 128u + dv_base;
+            #pragma unroll
+            for (uint32_t c_ld = j_ld; c_ld < DV_PER_CTA; c_ld += 32u) {
+                op[c_ld] = s_out[d_ld][c_ld];
+                dp[c_ld] = s_del[d_ld][c_ld];
+            }
+        }
+        return;
+    }
+
+    /* Fallback path for synthetic smaller head dims (D == 32 or D == 64) */
     const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
-    const uint32_t h  = blockIdx.y;
-    const uint32_t s  = blockIdx.z;
-    if (dv >= D || h >= Hv || s >= B) return;
+    if (dv >= D) return;
 
     constexpr uint32_t npt = D >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t k0   = lane * npt;
-    const uint32_t v_per_k = Hv / Hk;
-    const uint32_t kh = vhead_tiled ? (h % Hk) : (h / v_per_k);
-    const uint32_t C  = (2u * Hk + Hv) * D;
-    const uint32_t slot = in->slot_ids[s];
-    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+    const uint64_t idx  = ((uint64_t)h * D + dv) * D + k0;
 
     float st[npt];
     if constexpr (STATE_BF16) {
         const __nv_bfloat16* state = (const __nv_bfloat16*)state_all + (uint64_t)slot * lin_state_stride;
         #pragma unroll
         for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(state[idx + i]);
-    } else if constexpr (npt == 4u) {
-        const float* state = (const float*)state_all + (uint64_t)slot * lin_state_stride;
-        const float4 sv = *(const float4*)(state + idx);
-        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
     } else {
         const float* state = (const float*)state_all + (uint64_t)slot * lin_state_stride;
         #pragma unroll
         for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
     }
 
-    const bool write_k = (dv == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
+    if (n_pend > 0u) {
+        for (uint32_t d = 0u; d < n_pend; ++d) {
+            const float decay = rec_decay_layer[dec_base + (uint64_t)d * Hv + h];
+            const float delta = rec_delta_layer[del_base + ((uint64_t)d * Hv + h) * D + dv];
+            const float* kp   = rec_k_layer + k_base + ((uint64_t)d * Hk + kh) * D + k0;
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) {
+                st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
+            }
+        }
+        if constexpr (STATE_BF16) {
+            __nv_bfloat16* state = (__nv_bfloat16*)state_all + (uint64_t)slot * lin_state_stride;
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) {
+                const __nv_bfloat16 bv = __float2bfloat16_rn(st[i]);
+                state[idx + i] = bv;
+                st[i] = __bfloat162float(bv);
+            }
+        } else {
+            float* state = (float*)state_all + (uint64_t)slot * lin_state_stride;
+            #pragma unroll
+            for (uint32_t i = 0; i < npt; ++i) state[idx + i] = st[i];
+        }
+    }
 
+    const bool write_k = (dv == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
     for (uint32_t d = 0u; d < K1; ++d) {
         const uint32_t row = d * B + s;
         const float* q = qkv + (uint64_t)row * C + kh * D + k0;
@@ -16336,26 +16641,15 @@ static __global__ void __launch_bounds__(128) serving_batch_mtp_gdn_scan_verify_
         const float decay = a[(uint64_t)row * Hv + h];
         const float beta  = b[(uint64_t)row * Hv + h];
         float qv[npt], kv[npt];
-        if constexpr (npt == 4u) {
-            const float4 q4 = *(const float4*)q;
-            const float4 k4 = *(const float4*)k;
-            qv[0] = q4.x; qv[1] = q4.y; qv[2] = q4.z; qv[3] = q4.w;
-            kv[0] = k4.x; kv[1] = k4.y; kv[2] = k4.z; kv[3] = k4.w;
-            if (write_k) {
-                *(float4*)(wr_k + (((uint64_t)s * K1 + d) * Hk + kh) * D + k0) = k4;
-            }
-        } else {
-            #pragma unroll
-            for (uint32_t i = 0; i < npt; ++i) {
-                qv[i] = q[i];
-                kv[i] = k[i];
-                if (write_k) wr_k[(((uint64_t)s * K1 + d) * Hk + kh) * D + k0 + i] = kv[i];
-            }
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) {
+            qv[i] = q[i];
+            kv[i] = k[i];
+            if (write_k) rec_k_layer[wr_k_b + ((uint64_t)d * Hk + kh) * D + k0 + i] = kv[i];
         }
         if (dv == 0u && lane == 0u) {
-            wr_decay[((uint64_t)s * K1 + d) * Hv + h] = decay;
+            rec_decay_layer[wr_dec_b + (uint64_t)d * Hv + h] = decay;
         }
-
         const float v = qkv[(uint64_t)row * C + 2u * Hk * D + h * D + dv];
         float u = 0.0f;
         #pragma unroll
@@ -16373,72 +16667,185 @@ static __global__ void __launch_bounds__(128) serving_batch_mtp_gdn_scan_verify_
         o = srv_warp_sum(o);
         if (lane == 0u) {
             out[((uint64_t)row * Hv + h) * D + dv] = o;
-            wr_delta[(((uint64_t)s * K1 + d) * Hv + h) * D + dv] = delta;
+            rec_delta_layer[wr_del_b + ((uint64_t)d * Hv + h) * D + dv] = delta;
         }
     }
 }
 
-template <uint32_t D, bool STATE_BF16 = false>
+static __global__ void __launch_bounds__(32) serving_batch_mtp_mark_gdn_pending_kernel(
+    uint8_t* __restrict__ slot_gdn_pending,
+    uint8_t* __restrict__ slot_gdn_bank,
+    const uint32_t* __restrict__ d_n_acc,
+    const ServingBatchMtpInput* __restrict__ in,
+    uint32_t B)
+{
+    for (uint32_t s = threadIdx.x; s < B; s += blockDim.x) {
+        const uint32_t slot = in->slot_ids[s];
+        slot_gdn_pending[slot] = (uint8_t)(d_n_acc[s] + 1u);
+        slot_gdn_bank[slot] ^= 1u;
+    }
+}
+
+static __global__ void __launch_bounds__(32) serving_batch_mtp_clear_gdn_pending_kernel(
+    uint8_t* __restrict__ slot_gdn_pending,
+    uint32_t dirty_mask,
+    uint32_t slot_cap)
+{
+    const uint32_t s = threadIdx.x;
+    if (s < slot_cap && ((dirty_mask >> s) & 1u) != 0u) {
+        slot_gdn_pending[s] = 0u;
+    }
+}
+
+template <uint32_t D, bool STATE_BF16 = false, uint32_t DV_PER_CTA = (D == 128u ? SRV_MTP_GDN_DV_PER_CTA : 4u)>
 static __global__ void __launch_bounds__(128) serving_batch_mtp_gdn_commit_recovery_kernel(
     void* const* __restrict__ state_ptrs,
     const uint8_t* __restrict__ vhead_tiled_arr,
     const float* __restrict__ rec_delta,
     const float* __restrict__ rec_k,
     const float* __restrict__ rec_decay,
-    const uint32_t* __restrict__ d_n_acc,
-    const ServingBatchMtpInput* __restrict__ in,
-    uint32_t B, uint32_t B_stride, uint32_t K1, uint32_t Hk, uint32_t Hv, uint64_t lin_state_stride)
+    const uint8_t* __restrict__ slot_gdn_pending,
+    const uint8_t* __restrict__ slot_gdn_bank,
+    uint32_t dirty_mask,
+    uint32_t n_slots, uint32_t slot_cap, uint32_t K1_stride,
+    uint32_t Hk, uint32_t Hv, uint64_t lin_state_stride)
 {
-    const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
     const uint32_t g  = blockIdx.y / Hv;
     const uint32_t h  = blockIdx.y % Hv;
     const uint32_t s  = blockIdx.z;
-    if (dv >= D || s >= B) return;
+    if (s >= n_slots) return;
+
+    uint32_t m = dirty_mask;
+    for (uint32_t k = 0u; k < s; ++k) m &= (m - 1u);
+    if (m == 0u) return;
+    const uint32_t slot = (uint32_t)(__ffs((int)m) - 1);
+    const uint32_t n_commit = (uint32_t)slot_gdn_pending[slot];
+    if (n_commit == 0u) return;
+    const uint32_t rd_bank = (uint32_t)(slot_gdn_bank[slot] & 1u);
+
+    const uint32_t v_per_k  = Hv / Hk;
+    const uint32_t kh       = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
+    const uint64_t gbs      = ((uint64_t)g * 2ull + rd_bank) * slot_cap + slot;
+    const uint64_t dec_base = gbs * (uint64_t)K1_stride * Hv;
+    const uint64_t del_base = gbs * (uint64_t)K1_stride * Hv * D;
+    const uint64_t k_base   = gbs * (uint64_t)K1_stride * Hk * D;
+
+    if constexpr (D == 128u) {
+        static_assert((DV_PER_CTA & 7u) == 0u && (128u % DV_PER_CTA) == 0u, "DV_PER_CTA must divide 128 and be multiple of 8");
+        constexpr uint32_t MAX_K1 = MAX_MTP_DEPTH + 1u;
+        const uint32_t dv_base = blockIdx.x * DV_PER_CTA;
+        if (dv_base >= 128u) return;
+
+        __shared__ float4 s_rk_lo[MAX_K1][16];
+        __shared__ float4 s_rk_hi[MAX_K1][16];
+        __shared__ float  s_rdec[MAX_K1];
+        __shared__ float  s_rdel[MAX_K1][DV_PER_CTA];
+
+        const uint32_t tid  = threadIdx.x;
+        const uint32_t d_ld = tid >> 5;
+        const uint32_t j_ld = tid & 31u;
+        const uint32_t subwarp = tid >> 4;
+        const uint32_t hlane   = tid & 15u;
+        const uint32_t k0      = hlane * 8u;
+        const uint64_t head_base = (uint64_t)h * 128u * 128u + (uint64_t)(dv_base + subwarp) * 128u + k0;
+        __nv_bfloat16* state_bf16 = STATE_BF16
+            ? ((__nv_bfloat16*)state_ptrs[g] + (uint64_t)slot * lin_state_stride + head_base)
+            : nullptr;
+        float* state_f32 = STATE_BF16
+            ? nullptr
+            : ((float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride + head_base);
+
+        uint4 cur_raw = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (STATE_BF16) {
+            cur_raw = srv_load_raw_bf16_x8(state_bf16);
+        }
+
+        if (d_ld < n_commit) {
+            const float4 rk4 = *(const float4*)(rec_k + k_base + ((uint64_t)d_ld * Hk + kh) * 128u + j_ld * 4u);
+            if ((j_ld & 1u) == 0u) {
+                s_rk_lo[d_ld][j_ld >> 1] = rk4;
+            } else {
+                s_rk_hi[d_ld][j_ld >> 1] = rk4;
+            }
+            if (j_ld == 0u) {
+                s_rdec[d_ld] = rec_decay[dec_base + (uint64_t)d_ld * Hv + h];
+            }
+            const float* dp = rec_delta + del_base + ((uint64_t)d_ld * Hv + h) * 128u + dv_base;
+            #pragma unroll
+            for (uint32_t c_ld = j_ld; c_ld < DV_PER_CTA; c_ld += 32u) {
+                s_rdel[d_ld][c_ld] = dp[c_ld];
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (uint32_t c = 0u; c < DV_PER_CTA; c += 8u) {
+            const uint32_t dv_local = c + subwarp;
+            const uint64_t row_off  = (uint64_t)c * 128u;
+            float st[8];
+            uint4 next_raw = make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (STATE_BF16) {
+                if (c + 8u < DV_PER_CTA) {
+                    next_raw = srv_load_raw_bf16_x8(state_bf16 + (uint64_t)(c + 8u) * 128u);
+                }
+                srv_unpack_bf16_x8(st, cur_raw);
+                cur_raw = next_raw;
+            } else {
+                const float4 sv0 = *(const float4*)(state_f32 + row_off);
+                const float4 sv1 = *(const float4*)(state_f32 + row_off + 4u);
+                st[0] = sv0.x; st[1] = sv0.y; st[2] = sv0.z; st[3] = sv0.w;
+                st[4] = sv1.x; st[5] = sv1.y; st[6] = sv1.z; st[7] = sv1.w;
+            }
+            for (uint32_t d = 0u; d < n_commit; ++d) {
+                const float  decay = s_rdec[d];
+                const float  delta = s_rdel[d][dv_local];
+                const float4 k0v   = s_rk_lo[d][hlane];
+                const float4 k1v   = s_rk_hi[d][hlane];
+                st[0] = fmaf(k0v.x, delta, __fmul_rn(st[0], decay));
+                st[1] = fmaf(k0v.y, delta, __fmul_rn(st[1], decay));
+                st[2] = fmaf(k0v.z, delta, __fmul_rn(st[2], decay));
+                st[3] = fmaf(k0v.w, delta, __fmul_rn(st[3], decay));
+                st[4] = fmaf(k1v.x, delta, __fmul_rn(st[4], decay));
+                st[5] = fmaf(k1v.y, delta, __fmul_rn(st[5], decay));
+                st[6] = fmaf(k1v.z, delta, __fmul_rn(st[6], decay));
+                st[7] = fmaf(k1v.w, delta, __fmul_rn(st[7], decay));
+            }
+            if constexpr (STATE_BF16) {
+                srv_store_bf16_x8(state_bf16 + row_off, st, false);
+            } else {
+                *(float4*)(state_f32 + row_off)      = make_float4(st[0], st[1], st[2], st[3]);
+                *(float4*)(state_f32 + row_off + 4u) = make_float4(st[4], st[5], st[6], st[7]);
+            }
+        }
+        return;
+    }
+
+    const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
+    if (dv >= D) return;
 
     constexpr uint32_t npt = D >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t k0   = lane * npt;
-    const uint32_t v_per_k = Hv / Hk;
-    const uint32_t kh = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
-    const uint32_t n_commit = d_n_acc[s] + 1u;
-    const uint32_t slot = in->slot_ids[s];
-    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+    const uint64_t idx  = ((uint64_t)h * D + dv) * D + k0;
 
     float st[npt];
     if constexpr (STATE_BF16) {
         const __nv_bfloat16* state = (const __nv_bfloat16*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
         #pragma unroll
         for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(state[idx + i]);
-    } else if constexpr (npt == 4u) {
-        const float* state = (const float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
-        const float4 sv = *(const float4*)(state + idx);
-        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
     } else {
         const float* state = (const float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
         #pragma unroll
         for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
     }
 
-    const uint64_t gs = (uint64_t)g * B_stride + s;
-    const uint64_t dec_base = gs * (uint64_t)K1 * Hv;
-    const uint64_t del_base = gs * (uint64_t)K1 * Hv * D;
-    const uint64_t k_base   = gs * (uint64_t)K1 * Hk * D;
-
     for (uint32_t d = 0u; d < n_commit; ++d) {
         const float decay = rec_decay[dec_base + (uint64_t)d * Hv + h];
         const float delta = rec_delta[del_base + ((uint64_t)d * Hv + h) * D + dv];
         const float* kp   = rec_k + k_base + ((uint64_t)d * Hk + kh) * D + k0;
-        if constexpr (npt == 4u) {
-            const float4 kv = *(const float4*)kp;
-            st[0] = fmaf(kv.x, delta, __fmul_rn(st[0], decay));
-            st[1] = fmaf(kv.y, delta, __fmul_rn(st[1], decay));
-            st[2] = fmaf(kv.z, delta, __fmul_rn(st[2], decay));
-            st[3] = fmaf(kv.w, delta, __fmul_rn(st[3], decay));
-        } else {
-            #pragma unroll
-            for (uint32_t i = 0; i < npt; ++i) {
-                st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
-            }
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) {
+            st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
         }
     }
 
@@ -16446,14 +16853,211 @@ static __global__ void __launch_bounds__(128) serving_batch_mtp_gdn_commit_recov
         __nv_bfloat16* state = (__nv_bfloat16*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
         #pragma unroll
         for (uint32_t i = 0; i < npt; ++i) state[idx + i] = __float2bfloat16_rn(st[i]);
-    } else if constexpr (npt == 4u) {
-        float* state = (float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
-        *(float4*)(state + idx) = make_float4(st[0], st[1], st[2], st[3]);
     } else {
         float* state = (float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
         #pragma unroll
         for (uint32_t i = 0; i < npt; ++i) state[idx + i] = st[i];
     }
+}
+
+static bool flush_gdn_pending_mask(Qwen4Engine* eng, uint64_t slot_mask) {
+    if (!eng || eng->num_gdn_layers == 0u || !eng->d_slot_gdn_pending) return true;
+    const uint64_t dirty = eng->gdn_pending_mask & slot_mask;
+    if (dirty == 0ull) return true;
+
+    const uint32_t cap = std::min<uint32_t>(eng->mtp_slot_cap, MAX_BATCH_SESSIONS);
+    const uint32_t cap_mask = (cap >= 32u) ? 0xFFFFFFFFu : ((1u << cap) - 1u);
+    const uint32_t dirty32 = (uint32_t)(dirty & (uint64_t)cap_mask);
+    const uint32_t n_dirty = (uint32_t)__builtin_popcount(dirty32);
+    if (n_dirty == 0u) {
+        eng->gdn_pending_mask &= ~dirty;
+        return true;
+    }
+
+    const uint32_t Hk = eng->cfg.lin_num_k_heads;
+    const uint32_t Hv = eng->cfg.lin_num_v_heads;
+    const uint32_t Dl = eng->cfg.lin_head_dim;
+    const uint32_t dv_tile = (Dl == 128u) ? SRV_MTP_GDN_DV_PER_CTA : 4u;
+    const dim3 grid((Dl + dv_tile - 1u) / dv_tile, eng->num_gdn_layers * Hv, n_dirty);
+#define LAUNCH_SRV_GDN_FLUSH(DIM) do { \
+    if (eng->opts.gdn_state_bf16) { \
+        serving_batch_mtp_gdn_commit_recovery_kernel<DIM, true><<<grid, 128, 0, eng->stream>>>( \
+            eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled, \
+            eng->d_batch_gdn_rec_delta, eng->d_batch_gdn_rec_k, eng->d_batch_gdn_rec_decay, \
+            eng->d_slot_gdn_pending, eng->d_slot_gdn_bank, dirty32, \
+            n_dirty, eng->mtp_slot_cap, eng->batch_gdn_rec_k1_cap, Hk, Hv, eng->lin_state_stride); \
+    } else { \
+        serving_batch_mtp_gdn_commit_recovery_kernel<DIM, false><<<grid, 128, 0, eng->stream>>>( \
+            eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled, \
+            eng->d_batch_gdn_rec_delta, eng->d_batch_gdn_rec_k, eng->d_batch_gdn_rec_decay, \
+            eng->d_slot_gdn_pending, eng->d_slot_gdn_bank, dirty32, \
+            n_dirty, eng->mtp_slot_cap, eng->batch_gdn_rec_k1_cap, Hk, Hv, eng->lin_state_stride); \
+    } } while (0)
+    if (Dl == 128u) {
+        LAUNCH_SRV_GDN_FLUSH(128u);
+    } else if (Dl == 64u) {
+        LAUNCH_SRV_GDN_FLUSH(64u);
+    } else if (Dl == 32u) {
+        LAUNCH_SRV_GDN_FLUSH(32u);
+    } else {
+        return false;
+    }
+#undef LAUNCH_SRV_GDN_FLUSH
+    CUDA_CHECK(cudaGetLastError());
+
+    serving_batch_mtp_clear_gdn_pending_kernel<<<1, 32, 0, eng->stream>>>(
+        eng->d_slot_gdn_pending, dirty32, eng->mtp_slot_cap);
+    CUDA_CHECK(cudaGetLastError());
+    eng->gdn_pending_mask &= ~dirty;
+    return true;
+}
+
+static bool flush_gdn_pending_slot(Qwen4Engine* eng, uint32_t s) {
+    return (s < 64u) ? flush_gdn_pending_mask(eng, 1ull << s) : true;
+}
+
+static bool flush_gdn_pending_slots(Qwen4Engine* eng, const uint32_t* slots, uint32_t n_slots) {
+    if (!eng || !slots || n_slots == 0u || eng->gdn_pending_mask == 0ull) return true;
+    uint64_t mask = 0ull;
+    for (uint32_t i = 0u; i < n_slots; ++i) {
+        if (slots[i] < 64u) mask |= (1ull << slots[i]);
+    }
+    return flush_gdn_pending_mask(eng, mask);
+}
+
+static void clear_gdn_pending_slot(Qwen4Engine* eng, uint32_t s) {
+    if (!eng) return;
+    if (eng->d_slot_gdn_pending && s < eng->mtp_slot_cap) {
+        cudaMemsetAsync(eng->d_slot_gdn_pending + s, 0, sizeof(uint8_t), eng->stream);
+    }
+    if (s < 64u) eng->gdn_pending_mask &= ~(1ull << s);
+}
+
+template <bool OUT_IS_BF16>
+static __global__ void __launch_bounds__(256) cublaslt_scale_argmax_tile_kernel(
+    MaxPair* __restrict__ accum,
+    int32_t* __restrict__ out_argmax,
+    const void* __restrict__ raw_in,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ d_x_scale,
+    uint32_t T, uint32_t nr, uint32_t row0,
+    bool is_first_tile, bool is_last_tile)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    const uint32_t tid = threadIdx.x;
+    const float xs = d_x_scale[t];
+    const uint32_t nr4 = nr >> 2;
+    const uint64_t row_off = (uint64_t)t * nr;
+
+    MaxPair best = {-FLT_MAX, 0};
+    auto update_best = [&](float v, int32_t idx) {
+        if (v > best.val || (v == best.val && idx < best.idx)) {
+            best.val = v;
+            best.idx = idx;
+        }
+    };
+
+    for (uint32_t r4 = tid; r4 < nr4; r4 += 256u) {
+        const uint32_t r = r4 << 2;
+        float4 v;
+        if constexpr (OUT_IS_BF16) {
+            const uint2 b = *reinterpret_cast<const uint2*>(
+                reinterpret_cast<const __nv_bfloat16*>(raw_in) + row_off + r);
+            const SrvBf16x2Bits u0{b.x}, u1{b.y};
+            const float2 f0 = __bfloat1622float2(u0.b2);
+            const float2 f1 = __bfloat1622float2(u1.b2);
+            v = make_float4(f0.x, f0.y, f1.x, f1.y);
+        } else {
+            v = *reinterpret_cast<const float4*>(
+                reinterpret_cast<const float*>(raw_in) + row_off + r);
+        }
+        const float4 ws = *reinterpret_cast<const float4*>(w_scales + r);
+        const int32_t base_idx = (int32_t)(row0 + r);
+        update_best(v.x * ws.x * xs, base_idx + 0);
+        update_best(v.y * ws.y * xs, base_idx + 1);
+        update_best(v.z * ws.z * xs, base_idx + 2);
+        update_best(v.w * ws.w * xs, base_idx + 3);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_down_sync(0xffffffffu, best.val, off);
+        const int32_t oi = __shfl_down_sync(0xffffffffu, best.idx, off);
+        if (ov > best.val || (ov == best.val && oi < best.idx)) {
+            best.val = ov;
+            best.idx = oi;
+        }
+    }
+
+    __shared__ MaxPair s_warp[8];
+    if ((tid & 31u) == 0u) s_warp[tid >> 5] = best;
+    __syncthreads();
+
+    if (tid == 0u) {
+        MaxPair cur = s_warp[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            const MaxPair o = s_warp[w];
+            if (o.val > cur.val || (o.val == cur.val && o.idx < cur.idx)) {
+                cur = o;
+            }
+        }
+        if (!is_first_tile) {
+            const MaxPair prev = accum[t];
+            if (prev.val > cur.val || (prev.val == cur.val && prev.idx < cur.idx)) {
+                cur = prev;
+            }
+        }
+        if (is_last_tile) {
+            out_argmax[t] = cur.idx;
+        } else {
+            accum[t] = cur;
+        }
+    }
+}
+
+static bool run_tiled_fp8_lm_head_argmax(
+    Qwen4Engine* eng, const float* d_h, int32_t* d_argmax_out, uint32_t T)
+{
+    const uint32_t V  = eng->cfg.vocab_size;
+    const uint32_t E  = eng->cfg.hidden_size;
+    const uint32_t Tp = (uint32_t)q4gb10_align_up(T, 16ull);
+    if (!eng->cublas_lt || eng->opts.prefill_mode == 2u ||
+        eng->lm_head.dtype != Q4GB10_DTYPE_FP8_ROW || eng->lm_head.diag_scale ||
+        T < 32u || Tp > eng->Tp_cap || E > eng->max_linear_K ||
+        (E & 15u) != 0u || (V & 15u) != 0u || !eng->d_argmax_tmp) {
+        return false;
+    }
+    const uint64_t raw_cap = (uint64_t)eng->Tp_cap * (uint64_t)eng->max_linear_K;
+    const uint32_t tile_rows = (uint32_t)std::min<uint64_t>(16384ull, raw_cap / std::max<uint32_t>(1u, Tp)) & ~15u;
+    if (tile_rows < 16u) return false;
+
+    quantize_x_to_fp8_async(eng, d_h, T, Tp, E);
+    for (uint32_t row0 = 0u; row0 < V; row0 += tile_rows) {
+        const uint32_t nr = std::min<uint32_t>(tile_rows, V - row0);
+        bool out_bf16 = false;
+        if (!run_cublaslt_fp8_matmul_raw(
+                eng, (const uint8_t*)eng->lm_head.data + (uint64_t)row0 * E,
+                eng->d_x_fp8, nr, Tp, E, &out_bf16)) {
+            return false;
+        }
+        const bool is_first = (row0 == 0u);
+        const bool is_last  = (row0 + nr >= V);
+        if (out_bf16) {
+            cublaslt_scale_argmax_tile_kernel<true><<<T, 256, 0, eng->stream>>>(
+                eng->d_argmax_tmp, d_argmax_out, eng->d_lt_raw_f32,
+                eng->lm_head.scales + row0, eng->d_lt_x_scale,
+                T, nr, row0, is_first, is_last);
+        } else {
+            cublaslt_scale_argmax_tile_kernel<false><<<T, 256, 0, eng->stream>>>(
+                eng->d_argmax_tmp, d_argmax_out, eng->d_lt_raw_f32,
+                eng->lm_head.scales + row0, eng->d_lt_x_scale,
+                T, nr, row0, is_first, is_last);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+    return true;
 }
 
 static __global__ void __launch_bounds__(256) serving_batch_mtp_commit_conv_ple_tail_kernel(
@@ -16566,7 +17170,8 @@ static bool run_ple_block_serving_batch_verify(
 }
 
 static bool run_gdn_block_serving_batch_verify(
-    Qwen4Engine* eng, uint32_t il, const Qwen4GDNWeights& gdn, uint32_t B, uint32_t kd)
+    Qwen4Engine* eng, uint32_t il, const Qwen4GDNWeights& gdn, uint32_t B, uint32_t kd,
+    bool mixed_fp8_ready = false)
 {
     const uint32_t E  = eng->cfg.hidden_size;
     const uint32_t Hk = eng->cfg.lin_num_k_heads;
@@ -16578,11 +17183,24 @@ static bool run_gdn_block_serving_batch_verify(
     const uint32_t Tv = K1 * B;
     const uint32_t g  = (uint32_t)eng->gdn_layer_idx[il];
     const uint64_t MB_mtp = eng->mtp_batch_cap;
+    const uint64_t MB_slots = eng->mtp_slot_cap;
+    const uint64_t K1_stride = eng->batch_gdn_rec_k1_cap;
 
-    if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, Tv, conv_dim, E)) return false;
-    if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, Tv, v_dim,    E)) return false;
-    if (Tv <= 32u &&
-        gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
+    const bool qkv_fp8_ov = (mixed_fp8_ready && gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_FP8_ROW && !gdn.in_proj_qkv.diag_scale);
+    const bool z_fp8_ov   = (mixed_fp8_ready && gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW && !gdn.in_proj_z.diag_scale);
+    const bool z_reuse_qkv = (!z_fp8_ov && !qkv_fp8_ov &&
+                              eng->cublas_lt && eng->opts.prefill_mode != 2u && Tv > MAX_BATCH_SESSIONS &&
+                              conv_dim <= eng->max_linear_K && v_dim <= eng->max_linear_K &&
+                              !gdn.in_proj_qkv.diag_scale && !gdn.in_proj_z.diag_scale &&
+                              gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_FP8_ROW &&
+                              gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW);
+    if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, Tv, conv_dim, E, nullptr, false,
+                        qkv_fp8_ov ? eng->d_mixed_fp8 : nullptr,
+                        qkv_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
+    if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, Tv, v_dim,    E, nullptr, z_reuse_qkv,
+                        z_fp8_ov ? eng->d_mixed_fp8 : nullptr,
+                        z_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
+    if (gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
         !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
         launch_gdn_ab_proj_bf16(
             eng->d_ga, eng->d_gb, (const __nv_bfloat16*)gdn.in_proj_a.data,
@@ -16604,21 +17222,24 @@ static bool run_gdn_block_serving_batch_verify(
         nullptr, nullptr, eng->stream);
     CUDA_CHECK(cudaGetLastError());
 
-    float* rec_delta = eng->d_batch_gdn_rec_delta + (uint64_t)g * MB_mtp * (uint64_t)K1 * Hv * Dl;
-    float* rec_k     = eng->d_batch_gdn_rec_k     + (uint64_t)g * MB_mtp * (uint64_t)K1 * Hk * Dl;
-    float* rec_decay = eng->d_batch_gdn_rec_decay + (uint64_t)g * MB_mtp * (uint64_t)K1 * Hv;
-    const dim3 grid((Dl + 3u) / 4u, Hv, B);
+    float* rec_delta = eng->d_batch_gdn_rec_delta + (uint64_t)g * 2ull * MB_slots * K1_stride * Hv * Dl;
+    float* rec_k     = eng->d_batch_gdn_rec_k     + (uint64_t)g * 2ull * MB_slots * K1_stride * Hk * Dl;
+    float* rec_decay = eng->d_batch_gdn_rec_decay + (uint64_t)g * 2ull * MB_slots * K1_stride * Hv;
+    const uint32_t dv_tile = (Dl == 128u) ? SRV_MTP_GDN_DV_PER_CTA : 4u;
+    const dim3 grid((Dl + dv_tile - 1u) / dv_tile, Hv, B);
 #define LAUNCH_SRV_GDN_VERIFY(DIM) do { \
     if (eng->opts.gdn_state_bf16) { \
         serving_batch_mtp_gdn_scan_verify_kernel<DIM, true><<<grid, 128, 0, eng->stream>>>( \
             eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb, \
-            rec_delta, rec_k, rec_decay, eng->d_serving_batch_mtp_in, \
-            B, K1, Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride); \
+            rec_delta, rec_k, rec_decay, eng->d_slot_gdn_pending, eng->d_slot_gdn_bank, \
+            eng->d_serving_batch_mtp_in, \
+            B, eng->mtp_slot_cap, K1, eng->batch_gdn_rec_k1_cap, Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride); \
     } else { \
         serving_batch_mtp_gdn_scan_verify_kernel<DIM, false><<<grid, 128, 0, eng->stream>>>( \
             eng->d_lin_o, eng->d_lin_state[il], eng->d_qkv, eng->d_ga, eng->d_gb, \
-            rec_delta, rec_k, rec_decay, eng->d_serving_batch_mtp_in, \
-            B, K1, Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride); \
+            rec_delta, rec_k, rec_decay, eng->d_slot_gdn_pending, eng->d_slot_gdn_bank, \
+            eng->d_serving_batch_mtp_in, \
+            B, eng->mtp_slot_cap, K1, eng->batch_gdn_rec_k1_cap, Hk, Hv, gdn.vhead_tiled, eng->lin_state_stride); \
     } } while (0)
     if (Dl == 128u) {
         LAUNCH_SRV_GDN_VERIFY(128u);
@@ -16641,7 +17262,8 @@ static bool run_gdn_block_serving_batch_verify(
 
 static bool run_qsa_block_serving_batch_verify(
     Qwen4Engine* eng, uint32_t il, const Qwen4QSAWeights& qsa,
-    uint32_t B, uint32_t kd, BatchDecodeControl* const* bctrl_ver)
+    uint32_t B, uint32_t kd, BatchDecodeControl* const* bctrl_ver,
+    bool mixed_fp8_ready = false, bool mixed_bf16_ready = false)
 {
     const uint32_t E   = eng->cfg.hidden_size;
     const uint32_t H   = eng->cfg.num_attn_heads;
@@ -16658,10 +17280,27 @@ static bool run_qsa_block_serving_batch_verify(
     const uint32_t K1   = kd + 1u;
     const uint32_t Tv   = K1 * B;
 
-    if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, Tv, 2u * H * D,    E)) return false;
-    if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, Tv, Hkv * D,       E)) return false;
-    if (!linear_forward(eng, eng->d_vp,  qsa.v_proj,        eng->d_mixed, Tv, Hkv * D,       E)) return false;
-    if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, Tv, (Hi + 1u) * Di, E)) return false;
+    const bool q_fp8_ov = (mixed_fp8_ready && qsa.q_proj.dtype        == Q4GB10_DTYPE_FP8_ROW && !qsa.q_proj.diag_scale);
+    const bool k_fp8_ov = (mixed_fp8_ready && qsa.k_proj.dtype        == Q4GB10_DTYPE_FP8_ROW && !qsa.k_proj.diag_scale);
+    const bool v_fp8_ov = (mixed_fp8_ready && qsa.v_proj.dtype        == Q4GB10_DTYPE_FP8_ROW && !qsa.v_proj.diag_scale);
+    const bool i_fp8_ov = (mixed_fp8_ready && qsa.index_qk_proj.dtype == Q4GB10_DTYPE_FP8_ROW && !qsa.index_qk_proj.diag_scale);
+    const bool v_reuse_k = (!v_fp8_ov && !k_fp8_ov &&
+                            eng->cublas_lt && eng->opts.prefill_mode != 2u && Tv > MAX_BATCH_SESSIONS &&
+                            qsa.k_proj.dtype == Q4GB10_DTYPE_FP8_ROW && qsa.v_proj.dtype == Q4GB10_DTYPE_FP8_ROW &&
+                            !qsa.k_proj.diag_scale && !qsa.v_proj.diag_scale && (Hkv * D) <= eng->max_linear_K);
+    const bool i_reuse_bf16 = (mixed_bf16_ready && !i_fp8_ov &&
+                               qsa.index_qk_proj.dtype == Q4GB10_DTYPE_BF16 && !qsa.index_qk_proj.diag_scale &&
+                               !qsa.q_proj.diag_scale && !qsa.k_proj.diag_scale && !qsa.v_proj.diag_scale &&
+                               Tv > MAX_BATCH_SESSIONS && eng->opts.prefill_mode != 2u);
+
+    if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, Tv, 2u * H * D,    E, nullptr, false,
+                        q_fp8_ov ? eng->d_mixed_fp8 : nullptr, q_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
+    if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, Tv, Hkv * D,       E, nullptr, false,
+                        k_fp8_ov ? eng->d_mixed_fp8 : nullptr, k_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
+    if (!linear_forward(eng, eng->d_vp,  qsa.v_proj,        eng->d_mixed, Tv, Hkv * D,       E, nullptr, v_reuse_k,
+                        v_fp8_ov ? eng->d_mixed_fp8 : nullptr, v_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
+    if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, Tv, (Hi + 1u) * Di, E, nullptr, i_reuse_bf16,
+                        i_fp8_ov ? eng->d_mixed_fp8 : nullptr, i_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
 
     const int32_t* pts = eng->opts.paged_kv ? eng->d_page_tables : nullptr;
     const uint32_t pt_stride = eng->opts.paged_kv ? eng->max_pages_per_seq : 0u;
@@ -16758,19 +17397,38 @@ static bool enqueue_serving_batch_mtp_verify_forward(
         if (!ple_disk_enqueue_io_fork(eng, Tv)) return false;
     }
 
+    const uint32_t Tp_tv = (uint32_t)q4gb10_align_up(Tv, 16ull);
+    const bool verify_hc_fuse_elig =
+        (Tv > MAX_BATCH_SESSIONS) && (Tp_tv <= eng->Tp_cap) &&
+        (E == 2048u) && (hc == 4u) &&
+        (eng->cublas_lt && eng->opts.prefill_mode != 2u);
+    bool next_attn_hc_fused = false;
+
     for (uint32_t il = 0; il < eng->cfg.num_layers; ++il) {
         const Qwen4LayerWeights& lw = eng->layers[il];
 
         if (lw.has_ple && engine_has_ple(eng)) {
             if (!run_ple_block_serving_batch_verify(eng, eng->d_R, B, kd, st->vtoks)) return false;
+            next_attn_hc_fused = false;
         }
 
         SteerLaunchCtx prev_ffn_sc{};
-        if (eng->steer_bank_ready && il > 0u && !(lw.has_ple && engine_has_ple(eng))) {
+        if (eng->steer_bank_ready && Tv <= MAX_BATCH_SESSIONS && il > 0u && !(lw.has_ple && engine_has_ple(eng))) {
             prev_ffn_sc = make_steer_ctx(eng, il - 1u, 0u, bctrl_ver[0]->slot_ids, B, 0u, true);
         }
-        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, Tv, true, false, false, false, nullptr, false,
+        HcMixFusedOut attn_hc_out{};
+        const bool attn_can_fuse = verify_hc_fuse_elig && (prev_ffn_sc.bank == nullptr);
+        if (attn_can_fuse) {
+            attn_hc_out.want_fp8  = true;
+            attn_hc_out.want_bf16 = lw.is_full_attn &&
+                (lw.qsa.index_qk_proj.dtype == Q4GB10_DTYPE_BF16 && !lw.qsa.index_qk_proj.diag_scale);
+            attn_hc_out.write_f32 = true;
+        }
+        if (!run_hc_mix(eng, lw.attn_hc, eng->d_R, Tv, true, next_attn_hc_fused,
+                        next_attn_hc_fused, next_attn_hc_fused,
+                        attn_can_fuse ? &attn_hc_out : nullptr, false,
                         prev_ffn_sc.bank ? &prev_ffn_sc : nullptr)) return false;
+        next_attn_hc_fused = false;
 
         if (record_df_taps && il > 0u && (il - 1u) < eng->dflash2_tap_slot.size()) {
             const int32_t slot = eng->dflash2_tap_slot[il - 1u];
@@ -16783,28 +17441,65 @@ static bool enqueue_serving_batch_mtp_verify_forward(
         }
 
         if (lw.is_full_attn) {
-            if (!run_qsa_block_serving_batch_verify(eng, il, lw.qsa, B, kd, bctrl_ver)) return false;
+            if (!run_qsa_block_serving_batch_verify(
+                    eng, il, lw.qsa, B, kd, bctrl_ver,
+                    attn_hc_out.fp8_ready, attn_hc_out.bf16_ready)) return false;
         } else {
-            if (!run_gdn_block_serving_batch_verify(eng, il, lw.gdn, B, kd)) return false;
+            if (!run_gdn_block_serving_batch_verify(
+                    eng, il, lw.gdn, B, kd, attn_hc_out.fp8_ready)) return false;
         }
 
         const SteerLaunchCtx attn_sc = make_steer_ctx(eng, il, 1u, bctrl_ver[0]->slot_ids, B, 0u, true);
-        launch_hc_combine_and_norm(
-            eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
-            E, hc, Tv, eng->cfg.rms_norm_eps, eng->stream,
-            attn_sc.bank ? &attn_sc : nullptr);
-        CUDA_CHECK(cudaGetLastError());
-
-        if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, Tv, true, true)) return false;
-        if (!run_moe_block(eng, eng->d_R, lw.moe, Tv)) return false;
-        if (eng->steer_bank_ready &&
-            (((il + 1u) == eng->cfg.num_layers) ||
-             (eng->layers[il + 1u].has_ple && engine_has_ple(eng)))) {
-            const SteerLaunchCtx ffn_sc = make_steer_ctx(eng, il, 0u, bctrl_ver[0]->slot_ids, B, 0u, true);
-            if (ffn_sc.bank) {
-                launch_steer_apply_hc(false, eng->d_R, E, hc, Tv, ffn_sc, eng->stream);
-                CUDA_CHECK(cudaGetLastError());
+        const bool fuse_mlp_hc =
+            verify_hc_fuse_elig && (attn_sc.bank == nullptr) &&
+            (lw.mlp_hc.down.dtype == Q4GB10_DTYPE_FP8_ROW && !lw.mlp_hc.down.diag_scale) &&
+            (lw.mlp_hc.inject.data != nullptr && lw.mlp_hc.inject.dtype == Q4GB10_DTYPE_BF16 && !lw.mlp_hc.inject.diag_scale);
+        HcMixFusedOut mlp_hc_out{};
+        if (fuse_mlp_hc) {
+            const bool store_bf16 = can_fuse_hc_prefill_bf16(eng, lw.mlp_hc, Tv, true);
+            if (store_bf16) {
+                mlp_hc_out.want_fp8   = false;
+                mlp_hc_out.want_bf16  = (lw.moe.router.dtype == Q4GB10_DTYPE_BF16 && !lw.moe.router.diag_scale);
+                mlp_hc_out.want_nvfp4 = false;
+                mlp_hc_out.write_f32  = true;
+                if (lw.moe.shared_exp_gate.dtype == Q4GB10_DTYPE_BF16 && !lw.moe.shared_exp_gate.diag_scale) {
+                    mlp_hc_out.sh_gate_w     = (const __nv_bfloat16*)lw.moe.shared_exp_gate.data;
+                    mlp_hc_out.sh_gate_logit = eng->d_sh_gate_logit;
+                }
             }
+            launch_hc_norm_quant_inject_prefill(
+                1, store_bf16, eng->d_R, eng->d_xn, eng->d_x_fp8, eng->d_lt_x_scale, eng->d_inj,
+                eng->d_blk, lw.mlp_hc.hc_norm, (const __nv_bfloat16*)lw.mlp_hc.inject.data,
+                Tv, Tp_tv, eng->cfg.rms_norm_eps, nullptr, eng->stream, false);
+            CUDA_CHECK(cudaGetLastError());
+            if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, Tv, true, true, true, store_bf16,
+                            store_bf16 ? &mlp_hc_out : nullptr, false)) return false;
+        } else {
+            launch_hc_combine_and_norm(
+                eng->d_R, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
+                E, hc, Tv, eng->cfg.rms_norm_eps, eng->stream,
+                attn_sc.bank ? &attn_sc : nullptr);
+            CUDA_CHECK(cudaGetLastError());
+
+            if (!run_hc_mix(eng, lw.mlp_hc, eng->d_R, Tv, true, true)) return false;
+        }
+
+        const SteerLaunchCtx ffn_sc = make_steer_ctx(eng, il, 0u, bctrl_ver[0]->slot_ids, B, 0u, eng->steer_bank_ready);
+        const bool ffn_steer_standalone =
+            (ffn_sc.bank != nullptr) &&
+            ((Tv > MAX_BATCH_SESSIONS) || ((il + 1u) == eng->cfg.num_layers) ||
+             (eng->layers[il + 1u].has_ple && engine_has_ple(eng)));
+        const Qwen4HCWeights* next_hc =
+            (verify_hc_fuse_elig && !ffn_steer_standalone && (il + 1u) < eng->cfg.num_layers &&
+             !(eng->layers[il + 1u].has_ple && engine_has_ple(eng)))
+            ? &eng->layers[il + 1u].attn_hc : nullptr;
+
+        if (!run_moe_block(eng, eng->d_R, lw.moe, Tv, next_hc, &next_attn_hc_fused,
+                           mlp_hc_out.fp8_ready, mlp_hc_out.bf16_ready,
+                           mlp_hc_out.nvfp4_ready, mlp_hc_out.sh_gate_ready, false)) return false;
+        if (ffn_steer_standalone) {
+            launch_steer_apply_hc(false, eng->d_R, E, hc, Tv, ffn_sc, eng->stream);
+            CUDA_CHECK(cudaGetLastError());
         }
 
         if (record_df_taps && (il + 1u) == eng->cfg.num_layers && il < eng->dflash2_tap_slot.size()) {
@@ -16825,11 +17520,14 @@ static bool enqueue_serving_batch_mtp_verify_forward(
     if (!run_hc_mix(eng, eng->final_hc, eng->d_R, Tv, false, false)) return false;
     if (use_pruned_argmax && eng->pruned_ready && Tv <= eng->pruned_cap) {
         if (!run_pruned_lm_head_argmax(eng, eng->d_mixed, st->ver_argmax, Tv)) return false;
+    } else if (compute_argmax && Tv > eng->pruned_cap &&
+               run_tiled_fp8_lm_head_argmax(eng, eng->d_mixed, st->ver_argmax, Tv)) {
+        /* Fused L2-hot tiled FP8 lm_head + online argmax (single weight stream, zero d_logits R/W!) */
     } else if (use_pruned_argmax && eng->pruned_ready && kd == 1u && B <= eng->pruned_cap) {
         if (!run_pruned_lm_head_argmax(eng, eng->d_mixed, st->ver_argmax, B)) return false;
         if (!run_pruned_lm_head_argmax(eng, eng->d_mixed + (uint64_t)B * E, st->ver_argmax + B, B)) return false;
     } else {
-        /* For Tv > pruned_cap with kd >= 2 (or full logits mode), stream FP8 lm_head ONCE across all Tv rows! */
+        /* For full logits mode (or fallback), stream FP8 lm_head ONCE across all Tv rows! */
         if (!linear_forward(eng, eng->d_logits, eng->lm_head, eng->d_mixed, Tv, eng->cfg.vocab_size, E)) return false;
         if (compute_argmax) {
             if (!run_argmax(eng, Tv, st->ver_argmax)) return false;
@@ -16888,36 +17586,11 @@ static bool enqueue_serving_batch_mtp_post_accept(Qwen4Engine* eng, uint32_t B, 
                                  eng->cfg.eos_token_id_0, eng->cfg.eos_token_id_1, kd);
     CUDA_CHECK(cudaGetLastError());
 
-    /* 5a. Immediate per-slot GDN recurrent state commit (so slots are 100% consistent after EVERY step!) */
+    /* 5a. Lazy per-slot GDN commit mark (1-block metadata update; committed in next cycle's scan_verify or boundary flush!) */
     if (eng->num_gdn_layers > 0u) {
-        const uint32_t Hk = eng->cfg.lin_num_k_heads;
-        const uint32_t Hv = eng->cfg.lin_num_v_heads;
-        const uint32_t Dl = eng->cfg.lin_head_dim;
-        const dim3 grid((Dl + 3u) / 4u, eng->num_gdn_layers * Hv, B);
-#define LAUNCH_SRV_GDN_COMMIT(DIM) do { \
-        if (eng->opts.gdn_state_bf16) { \
-            serving_batch_mtp_gdn_commit_recovery_kernel<DIM, true><<<grid, 128, 0, eng->stream>>>( \
-                eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled, \
-                eng->d_batch_gdn_rec_delta, eng->d_batch_gdn_rec_k, eng->d_batch_gdn_rec_decay, \
-                eng->d_batch_mtp_cycle->n_acc, eng->d_serving_batch_mtp_in, \
-                B, eng->mtp_batch_cap, K1, Hk, Hv, eng->lin_state_stride); \
-        } else { \
-            serving_batch_mtp_gdn_commit_recovery_kernel<DIM, false><<<grid, 128, 0, eng->stream>>>( \
-                eng->d_gdn_state_ptrs, eng->d_gdn_vhead_tiled, \
-                eng->d_batch_gdn_rec_delta, eng->d_batch_gdn_rec_k, eng->d_batch_gdn_rec_decay, \
-                eng->d_batch_mtp_cycle->n_acc, eng->d_serving_batch_mtp_in, \
-                B, eng->mtp_batch_cap, K1, Hk, Hv, eng->lin_state_stride); \
-        } } while (0)
-        if (Dl == 128u) {
-            LAUNCH_SRV_GDN_COMMIT(128u);
-        } else if (Dl == 64u) {
-            LAUNCH_SRV_GDN_COMMIT(64u);
-        } else if (Dl == 32u) {
-            LAUNCH_SRV_GDN_COMMIT(32u);
-        } else {
-            return false;
-        }
-#undef LAUNCH_SRV_GDN_COMMIT
+        serving_batch_mtp_mark_gdn_pending_kernel<<<1, 32, 0, eng->stream>>>(
+            eng->d_slot_gdn_pending, eng->d_slot_gdn_bank,
+            eng->d_batch_mtp_cycle->n_acc, eng->d_serving_batch_mtp_in, B);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -17142,6 +17815,9 @@ bool qwen4_engine_decode_slots_mtp(Qwen4Engine* eng,
 
         eng->session_pos[s]     += cnt;
         eng->mtp_session_pos[s]  = eng->session_pos[s] - 1u;
+        if (eng->num_gdn_layers > 0u && eng->d_slot_gdn_pending && s < 64u) {
+            eng->gdn_pending_mask |= (1ull << s);
+        }
         if (eng->dflash2 && eng->d_df_slot_taps && s < eng->df_slot_cap && eng->df_slot_tap_pos[s] == p0) {
             eng->df_slot_tap_pos[s] = eng->session_pos[s];
         }
@@ -17387,7 +18063,7 @@ static __global__ void __launch_bounds__(256) serving_batch_df_gdn_conv_silu_ver
     }
 }
 
-template <uint32_t D, bool STATE_BF16 = false>
+template <uint32_t D, bool STATE_BF16 = false, uint32_t DV_PER_CTA = (D == 128u ? SRV_MTP_GDN_DV_PER_CTA : 4u)>
 static __global__ void __launch_bounds__(128) serving_batch_df_gdn_scan_verify_kernel(
     float* __restrict__ out,
     const void* __restrict__ state_all,
@@ -17400,29 +18076,167 @@ static __global__ void __launch_bounds__(128) serving_batch_df_gdn_scan_verify_k
     const Qwen4Engine::ServingBatchDfInput* __restrict__ in,
     uint32_t B, uint32_t W, uint32_t Hk, uint32_t Hv, bool vhead_tiled, uint64_t lin_state_stride)
 {
+    const uint32_t h = blockIdx.y;
+    const uint32_t s = blockIdx.z;
+    if (h >= Hv || s >= B) return;
+
+    const uint32_t v_per_k = Hv / Hk;
+    const uint32_t kh      = vhead_tiled ? (h % Hk) : (h / v_per_k);
+    const uint32_t C       = (2u * Hk + Hv) * D;
+    const uint32_t slot    = in->slot_ids[s];
+
+    if constexpr (D == 128u) {
+        static_assert((DV_PER_CTA & 7u) == 0u && (128u % DV_PER_CTA) == 0u, "DV_PER_CTA must divide 128 and be multiple of 8");
+        const uint32_t dv_base = blockIdx.x * DV_PER_CTA;
+        if (dv_base >= 128u) return;
+
+        __shared__ float4 s_q_lo[DFLASH2_MAX_BATCH_W][16];
+        __shared__ float4 s_q_hi[DFLASH2_MAX_BATCH_W][16];
+        __shared__ float4 s_k_lo[DFLASH2_MAX_BATCH_W][16];
+        __shared__ float4 s_k_hi[DFLASH2_MAX_BATCH_W][16];
+        __shared__ float  s_decay[DFLASH2_MAX_BATCH_W];
+        __shared__ float  s_beta[DFLASH2_MAX_BATCH_W];
+        __shared__ float  s_v[DFLASH2_MAX_BATCH_W][DV_PER_CTA];
+        __shared__ float  s_out[DFLASH2_MAX_BATCH_W][DV_PER_CTA];
+        __shared__ float  s_del[DFLASH2_MAX_BATCH_W][DV_PER_CTA];
+
+        const uint32_t tid     = threadIdx.x;
+        const uint32_t j_ld    = tid & 31u;
+        const uint32_t subwarp = tid >> 4;
+        const uint32_t hlane   = tid & 15u;
+        const uint32_t k0      = hlane * 8u;
+        const uint64_t head_base = (uint64_t)h * 128u * 128u + (uint64_t)(dv_base + subwarp) * 128u + k0;
+        const __nv_bfloat16* state_bf16 = STATE_BF16
+            ? ((const __nv_bfloat16*)state_all + (uint64_t)slot * lin_state_stride + head_base)
+            : nullptr;
+        const float* state_f32 = STATE_BF16
+            ? nullptr
+            : ((const float*)state_all + (uint64_t)slot * lin_state_stride + head_base);
+
+        uint4 cur_raw = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (STATE_BF16) {
+            cur_raw = srv_load_raw_bf16_x8(state_bf16);
+        }
+
+        const bool write_k = (blockIdx.x == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
+        #pragma unroll 1
+        for (uint32_t d_ld = tid >> 5; d_ld < W; d_ld += 4u) {
+            const uint32_t row = d_ld * B + s;
+            const float* qp = qkv + (uint64_t)row * C + kh * 128u + j_ld * 4u;
+            const float* kp = qp + Hk * 128u;
+            const float4 q4 = *(const float4*)qp;
+            const float4 k4 = *(const float4*)kp;
+            if ((j_ld & 1u) == 0u) {
+                s_q_lo[d_ld][j_ld >> 1] = q4;
+                s_k_lo[d_ld][j_ld >> 1] = k4;
+            } else {
+                s_q_hi[d_ld][j_ld >> 1] = q4;
+                s_k_hi[d_ld][j_ld >> 1] = k4;
+            }
+            if (write_k) {
+                *(float4*)(wr_k + (((uint64_t)s * DFLASH2_MAX_BATCH_W + d_ld) * Hk + kh) * 128u + j_ld * 4u) = k4;
+            }
+            if (j_ld == 0u) {
+                const float dec = a[(uint64_t)row * Hv + h];
+                s_decay[d_ld] = dec;
+                s_beta[d_ld]  = b[(uint64_t)row * Hv + h];
+                if (blockIdx.x == 0u) {
+                    wr_decay[((uint64_t)s * DFLASH2_MAX_BATCH_W + d_ld) * Hv + h] = dec;
+                }
+            }
+            const float* vp = qkv + (uint64_t)row * C + 2u * Hk * 128u + h * 128u + dv_base;
+            #pragma unroll
+            for (uint32_t c_ld = j_ld; c_ld < DV_PER_CTA; c_ld += 32u) {
+                s_v[d_ld][c_ld] = vp[c_ld];
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (uint32_t c = 0u; c < DV_PER_CTA; c += 8u) {
+            const uint32_t dv_local = c + subwarp;
+            const uint64_t row_off  = (uint64_t)c * 128u;
+            float st[8];
+            uint4 next_raw = make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (STATE_BF16) {
+                if (c + 8u < DV_PER_CTA) {
+                    next_raw = srv_load_raw_bf16_x8(state_bf16 + (uint64_t)(c + 8u) * 128u);
+                }
+                srv_unpack_bf16_x8(st, cur_raw);
+                cur_raw = next_raw;
+            } else {
+                const float4 sv0 = *(const float4*)(state_f32 + row_off);
+                const float4 sv1 = *(const float4*)(state_f32 + row_off + 4u);
+                st[0] = sv0.x; st[1] = sv0.y; st[2] = sv0.z; st[3] = sv0.w;
+                st[4] = sv1.x; st[5] = sv1.y; st[6] = sv1.z; st[7] = sv1.w;
+            }
+
+            #pragma unroll 1
+            for (uint32_t d = 0u; d < W; ++d) {
+                const float  decay = s_decay[d];
+                const float  beta  = s_beta[d];
+                const float  v     = s_v[d][dv_local];
+                const float4 k0v   = s_k_lo[d][hlane];
+                const float4 k1v   = s_k_hi[d][hlane];
+                st[0] = __fmul_rn(st[0], decay);
+                st[1] = __fmul_rn(st[1], decay);
+                st[2] = __fmul_rn(st[2], decay);
+                st[3] = __fmul_rn(st[3], decay);
+                st[4] = __fmul_rn(st[4], decay);
+                st[5] = __fmul_rn(st[5], decay);
+                st[6] = __fmul_rn(st[6], decay);
+                st[7] = __fmul_rn(st[7], decay);
+                const float u_lo = fmaf(st[3], k0v.w, fmaf(st[2], k0v.z, fmaf(st[1], k0v.y, fmaf(st[0], k0v.x, 0.0f))));
+                const float u_hi = fmaf(st[7], k1v.w, fmaf(st[6], k1v.z, fmaf(st[5], k1v.y, fmaf(st[4], k1v.x, 0.0f))));
+                const float delta = (v - srv_halfwarp_sum_bitexact(u_lo, u_hi)) * beta;
+
+                const float4 q0v = s_q_lo[d][hlane];
+                const float4 q1v = s_q_hi[d][hlane];
+                st[0] = fmaf(k0v.x, delta, st[0]);
+                st[1] = fmaf(k0v.y, delta, st[1]);
+                st[2] = fmaf(k0v.z, delta, st[2]);
+                st[3] = fmaf(k0v.w, delta, st[3]);
+                st[4] = fmaf(k1v.x, delta, st[4]);
+                st[5] = fmaf(k1v.y, delta, st[5]);
+                st[6] = fmaf(k1v.z, delta, st[6]);
+                st[7] = fmaf(k1v.w, delta, st[7]);
+                const float o_lo = fmaf(st[3], q0v.w, fmaf(st[2], q0v.z, fmaf(st[1], q0v.y, fmaf(st[0], q0v.x, 0.0f))));
+                const float o_hi = fmaf(st[7], q1v.w, fmaf(st[6], q1v.z, fmaf(st[5], q1v.y, fmaf(st[4], q1v.x, 0.0f))));
+                const float o = srv_halfwarp_sum_bitexact(o_lo, o_hi);
+                if (hlane == 0u) {
+                    s_out[d][dv_local] = o;
+                    s_del[d][dv_local] = delta;
+                }
+            }
+        }
+        __syncthreads();
+
+        for (uint32_t d_ld = tid >> 5; d_ld < W; d_ld += 4u) {
+            const uint32_t row = d_ld * B + s;
+            float* op = out + ((uint64_t)row * Hv + h) * 128u + dv_base;
+            float* dp = wr_delta + (((uint64_t)s * DFLASH2_MAX_BATCH_W + d_ld) * Hv + h) * 128u + dv_base;
+            #pragma unroll
+            for (uint32_t c_ld = j_ld; c_ld < DV_PER_CTA; c_ld += 32u) {
+                op[c_ld] = s_out[d_ld][c_ld];
+                dp[c_ld] = s_del[d_ld][c_ld];
+            }
+        }
+        return;
+    }
+
     const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
-    const uint32_t h  = blockIdx.y;
-    const uint32_t s  = blockIdx.z;
-    if (dv >= D || h >= Hv || s >= B) return;
+    if (dv >= D) return;
 
     constexpr uint32_t npt = D >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t k0   = lane * npt;
-    const uint32_t v_per_k = Hv / Hk;
-    const uint32_t kh = vhead_tiled ? (h % Hk) : (h / v_per_k);
-    const uint32_t C  = (2u * Hk + Hv) * D;
-    const uint32_t slot = in->slot_ids[s];
-    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+    const uint64_t idx  = ((uint64_t)h * D + dv) * D + k0;
 
     float st[npt];
     if constexpr (STATE_BF16) {
         const __nv_bfloat16* state = (const __nv_bfloat16*)state_all + (uint64_t)slot * lin_state_stride;
         #pragma unroll
         for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(state[idx + i]);
-    } else if constexpr (npt == 4u) {
-        const float* state = (const float*)state_all + (uint64_t)slot * lin_state_stride;
-        const float4 sv = *(const float4*)(state + idx);
-        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
     } else {
         const float* state = (const float*)state_all + (uint64_t)slot * lin_state_stride;
         #pragma unroll
@@ -17430,7 +18244,6 @@ static __global__ void __launch_bounds__(128) serving_batch_df_gdn_scan_verify_k
     }
 
     const bool write_k = (dv == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
-
     for (uint32_t d = 0u; d < W; ++d) {
         const uint32_t row = d * B + s;
         const float* q = qkv + (uint64_t)row * C + kh * D + k0;
@@ -17438,26 +18251,15 @@ static __global__ void __launch_bounds__(128) serving_batch_df_gdn_scan_verify_k
         const float decay = a[(uint64_t)row * Hv + h];
         const float beta  = b[(uint64_t)row * Hv + h];
         float qv[npt], kv[npt];
-        if constexpr (npt == 4u) {
-            const float4 q4 = *(const float4*)q;
-            const float4 k4 = *(const float4*)k;
-            qv[0] = q4.x; qv[1] = q4.y; qv[2] = q4.z; qv[3] = q4.w;
-            kv[0] = k4.x; kv[1] = k4.y; kv[2] = k4.z; kv[3] = k4.w;
-            if (write_k) {
-                *(float4*)(wr_k + (((uint64_t)s * DFLASH2_MAX_BATCH_W + d) * Hk + kh) * D + k0) = k4;
-            }
-        } else {
-            #pragma unroll
-            for (uint32_t i = 0; i < npt; ++i) {
-                qv[i] = q[i];
-                kv[i] = k[i];
-                if (write_k) wr_k[(((uint64_t)s * DFLASH2_MAX_BATCH_W + d) * Hk + kh) * D + k0 + i] = kv[i];
-            }
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) {
+            qv[i] = q[i];
+            kv[i] = k[i];
+            if (write_k) wr_k[(((uint64_t)s * DFLASH2_MAX_BATCH_W + d) * Hk + kh) * D + k0 + i] = kv[i];
         }
         if (dv == 0u && lane == 0u) {
             wr_decay[((uint64_t)s * DFLASH2_MAX_BATCH_W + d) * Hv + h] = decay;
         }
-
         const float v = qkv[(uint64_t)row * C + 2u * Hk * D + h * D + dv];
         float u = 0.0f;
         #pragma unroll
@@ -17480,7 +18282,7 @@ static __global__ void __launch_bounds__(128) serving_batch_df_gdn_scan_verify_k
     }
 }
 
-template <uint32_t D, bool STATE_BF16 = false>
+template <uint32_t D, bool STATE_BF16 = false, uint32_t DV_PER_CTA = (D == 128u ? SRV_MTP_GDN_DV_PER_CTA : 4u)>
 static __global__ void __launch_bounds__(128) serving_batch_df_gdn_commit_recovery_kernel(
     void* const* __restrict__ state_ptrs,
     const uint8_t* __restrict__ vhead_tiled_arr,
@@ -17491,56 +18293,134 @@ static __global__ void __launch_bounds__(128) serving_batch_df_gdn_commit_recove
     const Qwen4Engine::ServingBatchDfInput* __restrict__ in,
     uint32_t B, uint32_t B_stride, uint32_t Hk, uint32_t Hv, uint64_t lin_state_stride)
 {
-    const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
     const uint32_t g  = blockIdx.y / Hv;
     const uint32_t h  = blockIdx.y % Hv;
     const uint32_t s  = blockIdx.z;
-    if (dv >= D || s >= B) return;
+    if (s >= B) return;
+
+    const uint32_t v_per_k  = Hv / Hk;
+    const uint32_t kh       = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
+    const uint32_t n_commit = d_n_acc[s] + 1u;
+    const uint32_t slot     = in->slot_ids[s];
+    const uint64_t gs       = (uint64_t)g * B_stride + s;
+    const uint64_t dec_base = gs * (uint64_t)DFLASH2_MAX_BATCH_W * Hv;
+    const uint64_t del_base = gs * (uint64_t)DFLASH2_MAX_BATCH_W * Hv * D;
+    const uint64_t k_base   = gs * (uint64_t)DFLASH2_MAX_BATCH_W * Hk * D;
+
+    if constexpr (D == 128u) {
+        static_assert((DV_PER_CTA & 7u) == 0u && (128u % DV_PER_CTA) == 0u, "DV_PER_CTA must divide 128 and be multiple of 8");
+        const uint32_t dv_base = blockIdx.x * DV_PER_CTA;
+        if (dv_base >= 128u) return;
+
+        __shared__ float4 s_rk_lo[DFLASH2_MAX_BATCH_W][16];
+        __shared__ float4 s_rk_hi[DFLASH2_MAX_BATCH_W][16];
+        __shared__ float  s_rdec[DFLASH2_MAX_BATCH_W];
+        __shared__ float  s_rdel[DFLASH2_MAX_BATCH_W][DV_PER_CTA];
+
+        const uint32_t tid     = threadIdx.x;
+        const uint32_t j_ld    = tid & 31u;
+        const uint32_t subwarp = tid >> 4;
+        const uint32_t hlane   = tid & 15u;
+        const uint32_t k0      = hlane * 8u;
+        const uint64_t head_base = (uint64_t)h * 128u * 128u + (uint64_t)(dv_base + subwarp) * 128u + k0;
+        __nv_bfloat16* state_bf16 = STATE_BF16
+            ? ((__nv_bfloat16*)state_ptrs[g] + (uint64_t)slot * lin_state_stride + head_base)
+            : nullptr;
+        float* state_f32 = STATE_BF16
+            ? nullptr
+            : ((float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride + head_base);
+
+        uint4 cur_raw = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (STATE_BF16) {
+            cur_raw = srv_load_raw_bf16_x8(state_bf16);
+        }
+
+        for (uint32_t d_ld = tid >> 5; d_ld < n_commit; d_ld += 4u) {
+            const float4 rk4 = *(const float4*)(rec_k + k_base + ((uint64_t)d_ld * Hk + kh) * 128u + j_ld * 4u);
+            if ((j_ld & 1u) == 0u) {
+                s_rk_lo[d_ld][j_ld >> 1] = rk4;
+            } else {
+                s_rk_hi[d_ld][j_ld >> 1] = rk4;
+            }
+            if (j_ld == 0u) {
+                s_rdec[d_ld] = rec_decay[dec_base + (uint64_t)d_ld * Hv + h];
+            }
+            const float* dp = rec_delta + del_base + ((uint64_t)d_ld * Hv + h) * 128u + dv_base;
+            #pragma unroll
+            for (uint32_t c_ld = j_ld; c_ld < DV_PER_CTA; c_ld += 32u) {
+                s_rdel[d_ld][c_ld] = dp[c_ld];
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (uint32_t c = 0u; c < DV_PER_CTA; c += 8u) {
+            const uint32_t dv_local = c + subwarp;
+            const uint64_t row_off  = (uint64_t)c * 128u;
+            float st[8];
+            uint4 next_raw = make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (STATE_BF16) {
+                if (c + 8u < DV_PER_CTA) {
+                    next_raw = srv_load_raw_bf16_x8(state_bf16 + (uint64_t)(c + 8u) * 128u);
+                }
+                srv_unpack_bf16_x8(st, cur_raw);
+                cur_raw = next_raw;
+            } else {
+                const float4 sv0 = *(const float4*)(state_f32 + row_off);
+                const float4 sv1 = *(const float4*)(state_f32 + row_off + 4u);
+                st[0] = sv0.x; st[1] = sv0.y; st[2] = sv0.z; st[3] = sv0.w;
+                st[4] = sv1.x; st[5] = sv1.y; st[6] = sv1.z; st[7] = sv1.w;
+            }
+            for (uint32_t d = 0u; d < n_commit; ++d) {
+                const float  decay = s_rdec[d];
+                const float  delta = s_rdel[d][dv_local];
+                const float4 k0v   = s_rk_lo[d][hlane];
+                const float4 k1v   = s_rk_hi[d][hlane];
+                st[0] = fmaf(k0v.x, delta, __fmul_rn(st[0], decay));
+                st[1] = fmaf(k0v.y, delta, __fmul_rn(st[1], decay));
+                st[2] = fmaf(k0v.z, delta, __fmul_rn(st[2], decay));
+                st[3] = fmaf(k0v.w, delta, __fmul_rn(st[3], decay));
+                st[4] = fmaf(k1v.x, delta, __fmul_rn(st[4], decay));
+                st[5] = fmaf(k1v.y, delta, __fmul_rn(st[5], decay));
+                st[6] = fmaf(k1v.z, delta, __fmul_rn(st[6], decay));
+                st[7] = fmaf(k1v.w, delta, __fmul_rn(st[7], decay));
+            }
+            if constexpr (STATE_BF16) {
+                srv_store_bf16_x8(state_bf16 + row_off, st, false);
+            } else {
+                *(float4*)(state_f32 + row_off)      = make_float4(st[0], st[1], st[2], st[3]);
+                *(float4*)(state_f32 + row_off + 4u) = make_float4(st[4], st[5], st[6], st[7]);
+            }
+        }
+        return;
+    }
+
+    const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
+    if (dv >= D) return;
 
     constexpr uint32_t npt = D >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t k0   = lane * npt;
-    const uint32_t v_per_k = Hv / Hk;
-    const uint32_t kh = vhead_tiled_arr[g] ? (h % Hk) : (h / v_per_k);
-    const uint32_t n_commit = d_n_acc[s] + 1u;
-    const uint32_t slot = in->slot_ids[s];
-    const uint64_t idx = ((uint64_t)h * D + dv) * D + k0;
+    const uint64_t idx  = ((uint64_t)h * D + dv) * D + k0;
 
     float st[npt];
     if constexpr (STATE_BF16) {
         const __nv_bfloat16* state = (const __nv_bfloat16*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
         #pragma unroll
         for (uint32_t i = 0; i < npt; ++i) st[i] = __bfloat162float(state[idx + i]);
-    } else if constexpr (npt == 4u) {
-        const float* state = (const float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
-        const float4 sv = *(const float4*)(state + idx);
-        st[0] = sv.x; st[1] = sv.y; st[2] = sv.z; st[3] = sv.w;
     } else {
         const float* state = (const float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
         #pragma unroll
         for (uint32_t i = 0; i < npt; ++i) st[i] = state[idx + i];
     }
 
-    const uint64_t gs = (uint64_t)g * B_stride + s;
-    const uint64_t dec_base = gs * (uint64_t)DFLASH2_MAX_BATCH_W * Hv;
-    const uint64_t del_base = gs * (uint64_t)DFLASH2_MAX_BATCH_W * Hv * D;
-    const uint64_t k_base   = gs * (uint64_t)DFLASH2_MAX_BATCH_W * Hk * D;
-
     for (uint32_t d = 0u; d < n_commit; ++d) {
         const float decay = rec_decay[dec_base + (uint64_t)d * Hv + h];
         const float delta = rec_delta[del_base + ((uint64_t)d * Hv + h) * D + dv];
         const float* kp   = rec_k + k_base + ((uint64_t)d * Hk + kh) * D + k0;
-        if constexpr (npt == 4u) {
-            const float4 kv = *(const float4*)kp;
-            st[0] = fmaf(kv.x, delta, __fmul_rn(st[0], decay));
-            st[1] = fmaf(kv.y, delta, __fmul_rn(st[1], decay));
-            st[2] = fmaf(kv.z, delta, __fmul_rn(st[2], decay));
-            st[3] = fmaf(kv.w, delta, __fmul_rn(st[3], decay));
-        } else {
-            #pragma unroll
-            for (uint32_t i = 0; i < npt; ++i) {
-                st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
-            }
+        #pragma unroll
+        for (uint32_t i = 0; i < npt; ++i) {
+            st[i] = fmaf(kp[i], delta, __fmul_rn(st[i], decay));
         }
     }
 
@@ -17548,9 +18428,6 @@ static __global__ void __launch_bounds__(128) serving_batch_df_gdn_commit_recove
         __nv_bfloat16* state = (__nv_bfloat16*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
         #pragma unroll
         for (uint32_t i = 0; i < npt; ++i) state[idx + i] = __float2bfloat16_rn(st[i]);
-    } else if constexpr (npt == 4u) {
-        float* state = (float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
-        *(float4*)(state + idx) = make_float4(st[0], st[1], st[2], st[3]);
     } else {
         float* state = (float*)state_ptrs[g] + (uint64_t)slot * lin_state_stride;
         #pragma unroll
@@ -17733,7 +18610,8 @@ static bool run_gdn_block_serving_batch_df_verify(
     float* rec_delta = eng->d_batch_df_gdn_rec_delta + (uint64_t)g * MB_df * DFLASH2_MAX_BATCH_W * Hv * Dl;
     float* rec_k     = eng->d_batch_df_gdn_rec_k     + (uint64_t)g * MB_df * DFLASH2_MAX_BATCH_W * Hk * Dl;
     float* rec_decay = eng->d_batch_df_gdn_rec_decay + (uint64_t)g * MB_df * DFLASH2_MAX_BATCH_W * Hv;
-    const dim3 grid((Dl + 3u) / 4u, Hv, B);
+    const uint32_t dv_tile = (Dl == 128u) ? SRV_MTP_GDN_DV_PER_CTA : 4u;
+    const dim3 grid((Dl + dv_tile - 1u) / dv_tile, Hv, B);
 #define LAUNCH_SRV_DF_GDN_VERIFY(DIM) do { \
     if (eng->opts.gdn_state_bf16) { \
         serving_batch_df_gdn_scan_verify_kernel<DIM, true><<<grid, 128, 0, eng->stream>>>( \
@@ -17959,7 +18837,8 @@ static bool enqueue_serving_batch_df_post_accept(
         const uint32_t Hk = eng->cfg.lin_num_k_heads;
         const uint32_t Hv = eng->cfg.lin_num_v_heads;
         const uint32_t Dl = eng->cfg.lin_head_dim;
-        const dim3 grid((Dl + 3u) / 4u, eng->num_gdn_layers * Hv, B);
+        const uint32_t dv_tile = (Dl == 128u) ? SRV_MTP_GDN_DV_PER_CTA : 4u;
+        const dim3 grid((Dl + dv_tile - 1u) / dv_tile, eng->num_gdn_layers * Hv, B);
 #define LAUNCH_SRV_DF_GDN_COMMIT(DIM) do { \
         if (eng->opts.gdn_state_bf16) { \
             serving_batch_df_gdn_commit_recovery_kernel<DIM, true><<<grid, 128, 0, eng->stream>>>( \
@@ -18418,6 +19297,7 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
     if (!eng || !slot_ids || !input_tokens || !max_emit_per_slot || !out_tokens_8x || !out_count) return false;
     if (!eng->batch_df_ready || B < 1u || B > eng->df_batch_cap) return false;
     StreamSyncOnFail sync_guard{eng, false};
+    if (!flush_gdn_pending_slots(eng, slot_ids, B)) return false;
     sync_slot_steering_async(eng, false);
 
     bool all_greedy = true;
@@ -18812,6 +19692,7 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
     emitted_out.clear();
     if (!eng || max_emit == 0u || eng->pos >= eng->opts.max_ctx) return false;
     StreamSyncOnFail sync_guard{eng, false};
+    if (!flush_gdn_pending_slot(eng, 0u)) return false;
     sync_slot_steering_async(eng, false);
     eng->pos = eng->session_pos[0];
     const uint32_t room = eng->opts.max_ctx - eng->pos;
@@ -19578,6 +20459,7 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
         ~WarmupFlagGuard() { e->in_warmup_capture = false; }
     } warmup_guard(eng);
     const double t0 = now_sec();
+    if (!flush_gdn_pending_mask(eng, ~0ull)) return false;
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
 
     /* 1. Serving plain greedy + stochastic decode CUDA graphs for ALL B = 1..max_batch
@@ -19874,4 +20756,278 @@ void qwen4_engine_set_slot_steering(Qwen4Engine* eng,
         eng->h_slot_steer_prefill[sess] = pre;
         eng->slot_steer_dirty = true;
     }
+}
+
+namespace {
+
+struct DFlash2TapFileHeader {
+    char     magic[8];
+    uint32_t version;
+    uint32_t num_seqs;
+    uint32_t num_taps;
+    uint32_t hidden_size;
+    uint64_t tokens_offset;
+    uint64_t payload_offset;
+};
+static_assert(sizeof(DFlash2TapFileHeader) == 40, "DFlash2TapFileHeader must be 40 bytes");
+
+struct DFlash2TapSeqDesc {
+    uint32_t seq_len;
+    uint32_t pad;
+    uint64_t tok_start;
+};
+static_assert(sizeof(DFlash2TapSeqDesc) == 16, "DFlash2TapSeqDesc must be 16 bytes");
+
+} /* anonymous namespace */
+
+bool qwen4_engine_dump_dflash2_taps(
+    Qwen4Engine* eng,
+    const std::vector<std::vector<int32_t>>& sequences,
+    const char* out_path,
+    const std::vector<uint32_t>& tap_layers)
+{
+    if (!eng || !out_path || sequences.empty() || tap_layers.empty()) {
+        fprintf(stderr, "qwen4_engine_dump_dflash2_taps: invalid arguments\n");
+        return false;
+    }
+    if (eng->opts.paged_kv) {
+        fprintf(stderr, "qwen4_engine_dump_dflash2_taps: paged_kv is not supported in standalone tap dumper\n");
+        return false;
+    }
+
+    const uint32_t L        = eng->cfg.num_layers;
+    const uint32_t E        = eng->cfg.hidden_size;
+    const uint32_t num_taps = (uint32_t)tap_layers.size();
+    const uint32_t num_seqs = (uint32_t)sequences.size();
+
+    std::vector<int32_t> tap_slot(L, -1);
+    for (uint32_t s = 0u; s < num_taps; ++s) {
+        const uint32_t lid = tap_layers[s];
+        if (lid >= L) {
+            fprintf(stderr, "qwen4_engine_dump_dflash2_taps: tap_layer %u >= num_layers %u\n", lid, L);
+            return false;
+        }
+        if (tap_slot[lid] >= 0) {
+            fprintf(stderr, "qwen4_engine_dump_dflash2_taps: duplicate tap_layer %u\n", lid);
+            return false;
+        }
+        tap_slot[lid] = (int32_t)s;
+    }
+
+    std::vector<DFlash2TapSeqDesc> seq_descs(num_seqs);
+    uint64_t total_tokens = 0ull;
+    for (uint32_t i = 0u; i < num_seqs; ++i) {
+        const size_t P = sequences[i].size();
+        if (P > eng->opts.max_ctx) {
+            fprintf(stderr,
+                    "qwen4_engine_dump_dflash2_taps: sequence %u length %zu exceeds max_ctx %u\n",
+                    i, P, eng->opts.max_ctx);
+            return false;
+        }
+        seq_descs[i].seq_len   = (uint32_t)P;
+        seq_descs[i].pad       = 0u;
+        seq_descs[i].tok_start = total_tokens;
+        total_tokens += (uint64_t)P;
+    }
+    if (total_tokens == 0ull) {
+        fprintf(stderr, "qwen4_engine_dump_dflash2_taps: all sequences are empty\n");
+        return false;
+    }
+
+    const uint64_t table_end      = sizeof(DFlash2TapFileHeader)
+                                  + (uint64_t)num_taps * sizeof(uint32_t)
+                                  + (uint64_t)num_seqs * sizeof(DFlash2TapSeqDesc);
+    const uint64_t tokens_offset  = q4gb10_align_up(table_end, 8ull);
+    const uint64_t tokens_end     = tokens_offset + total_tokens * sizeof(int32_t);
+    const uint64_t payload_offset = q4gb10_align_up(tokens_end, 64ull);
+
+    FILE* fp = fopen(out_path, "wb");
+    if (!fp) {
+        fprintf(stderr, "qwen4_engine_dump_dflash2_taps: failed to open '%s' for writing\n", out_path);
+        return false;
+    }
+    std::vector<char> io_buf(4u * 1024u * 1024u);
+    setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
+
+    const std::vector<int32_t> saved_tap_slot = eng->dflash2_tap_slot;
+    const uint32_t             saved_num_taps = eng->dflash2_num_taps;
+    __nv_bfloat16*             saved_d_taps   = eng->d_dflash2_taps;
+    __nv_bfloat16*             tmp_d_taps     = nullptr;
+    __nv_bfloat16*             h_taps         = nullptr;
+
+    struct TapDumpCleanup {
+        Qwen4Engine*                eng;
+        const std::vector<int32_t>& saved_tap_slot;
+        uint32_t                    saved_num_taps;
+        __nv_bfloat16*              saved_d_taps;
+        __nv_bfloat16*&             tmp_d_taps;
+        __nv_bfloat16*&             h_taps;
+        FILE*&                      fp;
+        ~TapDumpCleanup() {
+            if (eng) {
+                ple_disk_prefill_disarm(eng);
+                cudaStreamSynchronize(eng->stream);
+                eng->dflash2_tap_slot = saved_tap_slot;
+                eng->dflash2_num_taps = saved_num_taps;
+                eng->d_dflash2_taps   = saved_d_taps;
+            }
+            if (tmp_d_taps) {
+                cudaFree(tmp_d_taps);
+                tmp_d_taps = nullptr;
+            }
+            if (h_taps) {
+                cudaFreeHost(h_taps);
+                h_taps = nullptr;
+            }
+            if (fp) {
+                fclose(fp);
+                fp = nullptr;
+            }
+        }
+    } cleanup{eng, saved_tap_slot, saved_num_taps, saved_d_taps, tmp_d_taps, h_taps, fp};
+
+    auto write_zeros = [&](uint64_t n_bytes) -> bool {
+        static const uint8_t zbuf[64] = {};
+        while (n_bytes > 0ull) {
+            const size_t w = (size_t)std::min<uint64_t>(n_bytes, sizeof(zbuf));
+            if (fwrite(zbuf, 1, w, fp) != w) return false;
+            n_bytes -= (uint64_t)w;
+        }
+        return true;
+    };
+
+    DFlash2TapFileHeader hdr{};
+    memcpy(hdr.magic, "Q4DFTAPS", 8);
+    hdr.version        = 1u;
+    hdr.num_seqs       = num_seqs;
+    hdr.num_taps       = num_taps;
+    hdr.hidden_size    = E;
+    hdr.tokens_offset  = tokens_offset;
+    hdr.payload_offset = payload_offset;
+
+    if (fwrite(&hdr, sizeof(hdr), 1, fp) != 1 ||
+        fwrite(tap_layers.data(), sizeof(uint32_t), num_taps, fp) != num_taps ||
+        fwrite(seq_descs.data(), sizeof(DFlash2TapSeqDesc), num_seqs, fp) != num_seqs ||
+        !write_zeros(tokens_offset - table_end)) {
+        fprintf(stderr, "qwen4_engine_dump_dflash2_taps: failed writing header to '%s'\n", out_path);
+        return false;
+    }
+    for (uint32_t i = 0u; i < num_seqs; ++i) {
+        const auto& seq = sequences[i];
+        if (!seq.empty() && fwrite(seq.data(), sizeof(int32_t), seq.size(), fp) != seq.size()) {
+            fprintf(stderr, "qwen4_engine_dump_dflash2_taps: failed writing token IDs for seq %u\n", i);
+            return false;
+        }
+    }
+    if (!write_zeros(payload_offset - tokens_end)) {
+        fprintf(stderr, "qwen4_engine_dump_dflash2_taps: failed writing payload alignment padding\n");
+        return false;
+    }
+
+    const size_t tap_buf_elems = (size_t)eng->T_cap * (size_t)num_taps * (size_t)E;
+    const size_t tap_buf_bytes = tap_buf_elems * sizeof(__nv_bfloat16);
+    if (saved_d_taps == nullptr || saved_num_taps < num_taps) {
+        cudaError_t err = cudaMalloc(&tmp_d_taps, tap_buf_bytes);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "qwen4_engine_dump_dflash2_taps: cudaMalloc(%zu bytes) failed: %s\n",
+                    tap_buf_bytes, cudaGetErrorString(err));
+            return false;
+        }
+        eng->d_dflash2_taps = tmp_d_taps;
+    }
+    eng->dflash2_tap_slot = tap_slot;
+    eng->dflash2_num_taps = num_taps;
+
+    {
+        cudaError_t err = cudaHostAlloc(&h_taps, tap_buf_bytes, cudaHostAllocDefault);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "qwen4_engine_dump_dflash2_taps: cudaHostAlloc(%zu bytes) failed: %s\n",
+                    tap_buf_bytes, cudaGetErrorString(err));
+            return false;
+        }
+    }
+
+    const uint64_t tap_row_bytes = (uint64_t)num_taps * (uint64_t)E * sizeof(__nv_bfloat16);
+    const bool steer_prefill     = sync_slot_steering_async(eng, true);
+    const double t0              = now_sec();
+    uint64_t done_tokens         = 0ull;
+
+    for (uint32_t si = 0u; si < num_seqs; ++si) {
+        const std::vector<int32_t>& seq = sequences[si];
+        const uint32_t P = (uint32_t)seq.size();
+        if (P == 0u) continue;
+
+        qwen4_engine_reset_session(eng, 0u);
+        if (!ple_disk_prefill_kick_first(eng, 0u, eng->pos, seq.data(), std::min(P, eng->T_cap))) {
+            return false;
+        }
+
+        uint32_t off       = 0u;
+        uint32_t chunk_idx = 0u;
+        while (off < P) {
+            const uint32_t chunk      = std::min(P - off, eng->T_cap);
+            const uint32_t next_off   = off + chunk;
+            const uint32_t next_chunk = (next_off < P) ? std::min(P - next_off, eng->T_cap) : 0u;
+            ple_disk_prefill_arm_chunk(
+                eng, chunk_idx & 1u, chunk,
+                (next_chunk > 0u) ? (seq.data() + next_off) : nullptr, next_chunk);
+
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_tokens, seq.data() + off,
+                                       (size_t)chunk * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, eng->stream));
+
+            if (!enqueue_trunk_forward(
+                    eng, eng->pos, chunk, eng->d_tokens, nullptr,
+                    /*compute_logits=*/false,
+                    /*all_logit_rows=*/false,
+                    /*take_snaps=*/false,
+                    /*use_pruned_argmax=*/false,
+                    /*d_argmax_dst=*/nullptr,
+                    /*sess=*/0u,
+                    /*df_verify=*/false,
+                    /*record_df_taps=*/true,
+                    /*compute_argmax=*/false,
+                    /*keep_r_bf16=*/true,
+                    /*out_r_is_bf16=*/nullptr,
+                    /*df_tvst=*/nullptr,
+                    /*allow_steer=*/steer_prefill)) {
+                return false;
+            }
+
+            const size_t chunk_bytes = (size_t)((uint64_t)chunk * tap_row_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(h_taps, eng->d_dflash2_taps, chunk_bytes,
+                                       cudaMemcpyDeviceToHost, eng->stream));
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+            if (fwrite(h_taps, 1, chunk_bytes, fp) != chunk_bytes) {
+                fprintf(stderr, "qwen4_engine_dump_dflash2_taps: fwrite failed on seq %u off %u\n", si, off);
+                return false;
+            }
+
+            eng->pos += chunk;
+            eng->session_pos[0] = eng->pos;
+            off += chunk;
+            chunk_idx += 1u;
+        }
+        ple_disk_prefill_disarm(eng);
+
+        done_tokens += (uint64_t)P;
+        if (((si + 1u) % 100u) == 0u) {
+            const double elapsed = std::max(1e-6, now_sec() - t0);
+            const double tok_s   = (double)done_tokens / elapsed;
+            const double rem_tok = (double)(total_tokens - done_tokens);
+            const double eta_s   = (tok_s > 0.0) ? (rem_tok / tok_s) : 0.0;
+            fprintf(stderr,
+                    "[dump-dflash2-taps] %u/%u seqs | %llu/%llu tok | %.1f tok/s | elapsed %.1fs | ETA %.1fs\n",
+                    si + 1u, num_seqs,
+                    (unsigned long long)done_tokens, (unsigned long long)total_tokens,
+                    tok_s, elapsed, eta_s);
+        }
+    }
+
+    if (fflush(fp) != 0 || ferror(fp) != 0) {
+        fprintf(stderr, "qwen4_engine_dump_dflash2_taps: I/O error flushing '%s'\n", out_path);
+        return false;
+    }
+    return true;
 }
