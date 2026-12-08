@@ -1,6 +1,6 @@
 # Activation-Hessian NVFP4 quantization v2 ablation
 
-This report documents the Sprint 13 Track B quantization upgrade for `Qwen/Qwen4-35B-A3B` on NVIDIA DGX Spark GB10 (`sm_121a`, CUDA 13.5, 48 SMs, 119.6 GiB unified LPDDR5X). All changes live strictly in [tools/collect_hessian.py](tools/collect_hessian.py), [tools/quant_helper.cu](tools/quant_helper.cu), and [tools/quantize_q4gb10.py](tools/quantize_q4gb10.py). The engine binary `build/qwen4_engine`, all kernels under `src/`, and the `Q4GB10 v1` binary format remain untouched.
+This report documents the Sprint 13 Track B quantization upgrade for `Qwen/Qwen4-35B-A3B` on NVIDIA DGX Spark GB10 (`sm_121a`, CUDA 13.5, 48 SMs, 119.6 GiB unified LPDDR5X). All changes live strictly in [tools/collect_hessian.py](../tools/collect_hessian.py), [tools/quant_helper.cu](../tools/quant_helper.cu), and [tools/quantize_q4gb10.py](../tools/quantize_q4gb10.py). The engine binary `build/qwen4_engine`, all kernels under `src/`, and the `Q4GB10 v1` binary format remain untouched.
 
 ## Summary of results
 

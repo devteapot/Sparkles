@@ -26,6 +26,7 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shlex
@@ -335,7 +336,7 @@ class SparklesCliBackend(InferenceBackend):
         if self._tokenizer is None:
             from transformers import AutoTokenizer
 
-            tdir = self.tokenizer_dir or "models/Qwen4-35B-A3B"
+            tdir = self.tokenizer_dir or os.environ.get("QWEN4_TOKENIZER_DIR", "models/Qwen4-35B-A3B")
             self._tokenizer = AutoTokenizer.from_pretrained(tdir, trust_remote_code=True)
         return self._tokenizer
 

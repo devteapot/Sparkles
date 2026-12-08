@@ -414,10 +414,8 @@ class TestSynthesisAndSvecBinaryFormat(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "CRC32 mismatch"):
                     verify_svec_file(corrupt)
 
-            # 5. Byte-for-byte parity check against sibling tools/pack_svec.py if available
-            sibling_pack = Path(
-                "tools/pack_svec.py"
-            )
+            # 5. Byte-for-byte parity check against tools/pack_svec.py if available
+            sibling_pack = Path(__file__).resolve().parent.parent / "pack_svec.py"
             if sibling_pack.is_file():
                 ms = importlib.util.spec_from_file_location("_sibling_pack_svec", str(sibling_pack))
                 assert ms is not None and ms.loader is not None

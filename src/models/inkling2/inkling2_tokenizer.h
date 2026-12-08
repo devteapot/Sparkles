@@ -4,7 +4,7 @@
  * Inkling-2 Chat Protocol Renderer, and Streaming UTF-8 / Thinking / JSON Tool Decoder.
  *
  * Implements sparkles::SparklesTokenizer and sparkles::SparklesStreamDecoder.
- * Loads models/Inkling-2-Mini/tiktoken/tokenizer.model (200,058 tokens:
+ * Loads <model_dir>/tiktoken/tokenizer.model (200,058 tokens:
  *   0..199997 base BPE + 199998..200057 special tokens, EOS=200006).
  */
 

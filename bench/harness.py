@@ -903,7 +903,7 @@ def main() -> int:
     ap.add_argument("--mode", required=True, choices=["quality", "bench", "needle"])
     ap.add_argument("--engine", type=Path, default=ROOT / "build" / "qwen4_engine")
     ap.add_argument("--model", type=Path, default=None, help="Path to .q4gb10 weight pack")
-    ap.add_argument("--ple-dir", type=Path, default=Path("models/Qwen4-35B-A3B"))
+    ap.add_argument("--ple-dir", type=Path, default=ROOT / "models" / "Qwen4-35B-A3B")
     ap.add_argument("--engine-args", type=str, default="", help="Extra CLI flags passed verbatim to engine")
     ap.add_argument("--prompts", type=Path, default=DEFAULT_PROMPTS)
     ap.add_argument("--ref-dir", type=Path, default=DEFAULT_REF_DIR)

@@ -8,7 +8,7 @@
 
 ## 1. Exact Resident & Active Per-Token Byte Accounting (Native Shipped Checkpoint)
 
-Verified directly from `models/Inkling-2-Mini/model-00001-of-00001.safetensors` (`18.885 GB` text LLM; `0.637 GB` vision excluded for text-only Phase 0–1) and `mtp.safetensors` (`0.636 GB` DSpark drafter):
+Verified directly from `Inkling-2-Mini/model-00001-of-00001.safetensors` (`18.885 GB` text LLM; `0.637 GB` vision excluded for text-only Phase 0–1) and `mtp.safetensors` (`0.636 GB` DSpark drafter):
 
 | Component | Precision (Shipped) | Physical Layers | Logical Visits / Token | Resident Bytes | Active Read / `c1` Token | Share of `c1` |
 |---|---|---:|---:|---:|---:|---:|

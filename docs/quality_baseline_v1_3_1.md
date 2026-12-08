@@ -14,7 +14,7 @@ Tracked JSON files in this repository:
 ## Table 1. Exact paired BF16 reference versus Sparkles v1.3.1 Recipe B+ H2
 
 Both systems answered the exact same `344` questions under non-thinking greedy decoding with `reasoning_effort = off` and `max_tokens = 1024`.
-The BF16 reference loaded `models/Qwen4-35B-A3B` in PyTorch BF16 with sharded memory-mapped per-layer embeddings and `batch_size = 32`.
+The BF16 reference loaded `Qwen/Qwen4-35B-A3B` in PyTorch BF16 with sharded memory-mapped per-layer embeddings and `batch_size = 32`.
 The subsets use deterministic stratification with seed `42`:
 
 - HumanEval uses all `164` problems.

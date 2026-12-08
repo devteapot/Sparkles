@@ -913,7 +913,9 @@ static void test_hardened_edge_cases() {
 
     /* 4C. Raw completion StreamTextDecoder (split_think=false) preserves <think> tags & text */
     Qwen4Tokenizer tok;
-    if (tok.load("models/Qwen4-35B-A3B")) {
+    const char* tok_env = std::getenv("QWEN4_TOKENIZER_DIR");
+    const std::string tok_dir_4c = (tok_env && tok_env[0]) ? tok_env : "models/Qwen4-35B-A3B";
+    if (tok.load(tok_dir_4c)) {
         StreamTextDecoder raw_dec(&tok, false, {}, false, /*split_think=*/false);
         std::string raw_acc;
         std::vector<int32_t> seq = tok.encode("<think>secret</think>answer", true);
@@ -936,7 +938,8 @@ static void test_hardened_edge_cases() {
  * ============================================================================ */
 static void test_tool_calling_and_jinja() {
     printf("[Test 5] Streaming Partial JSON Tool-Call Deltas, Tool Visible-Key & Jinja Engine...\n");
-    const std::string tok_dir = "models/Qwen4-35B-A3B";
+    const char* tok_env = std::getenv("QWEN4_TOKENIZER_DIR");
+    const std::string tok_dir = (tok_env && tok_env[0]) ? tok_env : "models/Qwen4-35B-A3B";
     Qwen4Tokenizer tok;
     if (!tok.load(tok_dir)) {
         fprintf(stderr, "FAIL Test 5: failed to load tokenizer from %s\n", tok_dir.c_str());
@@ -1771,7 +1774,8 @@ static void test_prefix_coalescing_and_burst_stream_decoder() {
     /* 8B. Multi-token speculative burst streaming parity: <think>, stop sequence mid-burst,
      *     and streaming partial JSON tool-call deltas! */
     Qwen4Tokenizer tok;
-    const std::string tok_dir = "models/Qwen4-35B-A3B";
+    const char* tok_env = std::getenv("QWEN4_TOKENIZER_DIR");
+    const std::string tok_dir = (tok_env && tok_env[0]) ? tok_env : "models/Qwen4-35B-A3B";
     if (tok.load(tok_dir)) {
         /* 8B-1: Stop sequence landing mid-burst (simulate 5-token accepted DFlash2 bursts) */
         const std::string sample_txt = "<think>Compute 1+1=2 carefully.</think>Result: alpha, beta, STOP_HERE, gamma, delta.";

@@ -30,7 +30,7 @@ import torch
 from transformers import AutoTokenizer, Inkling2LoopForConditionalGeneration
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_MODEL_DIR = Path("models/Inkling-2-Mini")
+DEFAULT_MODEL_DIR = ROOT / "models" / "Inkling-2-Mini"
 DEFAULT_PROMPTS = ROOT / "bench" / "inkling2" / "prompts.json"
 DEFAULT_OUT_DIR = ROOT / "bench" / "inkling2" / "ref_logits"
 

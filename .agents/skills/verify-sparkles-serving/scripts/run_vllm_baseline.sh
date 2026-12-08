@@ -22,7 +22,7 @@ set -euo pipefail
 
 BACKEND="url"
 TARGET_URL=""
-HF_MODEL="models/Qwen4-35B-A3B"
+HF_MODEL="${QWEN4_MODEL_DIR:-models/Qwen4-35B-A3B}"
 SERVED_MODEL="Qwen4-35B-A3B"
 SAVE_BASELINE=""
 EVIDENCE_DIR=""

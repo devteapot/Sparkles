@@ -70,7 +70,7 @@ Pass `--gpu-lock` on DGX Spark GB10 so `extract.py` acquires a lease through `/t
 
 ### Remote Colab G4 extraction
 
-`tools/svec_lab/run_colab.sh` runs extraction on a remote Colab G4 runtime through `~/.local/bin/colab`.
+`tools/svec_lab/run_colab.sh` runs extraction on a remote Colab G4 runtime through the `colab` CLI (`$COLAB_BIN`, `PATH`, or `~/.local/bin/colab`).
 The script unsets `COLAB_CLI_PUBLIC_API` to stay on the default tunnel API, acquires zero local GB10 locks, passes `--no-gpu-lock` remotely, downloads the `.npz` cache, and stops the session inside an `EXIT INT TERM` trap.
 
 ```bash

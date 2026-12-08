@@ -53,7 +53,7 @@ from transformers.models.qwen4_moe.modeling_qwen4_moe import (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_MODEL_DIR = Path("models/Qwen4-35B-A3B")
+DEFAULT_MODEL_DIR = ROOT / "models" / "Qwen4-35B-A3B"
 DEFAULT_PROMPTS_GUARD = ROOT / "bench" / "prompts.json"
 
 H2BIN_MAGIC = b"Q4H2BIN\x00"

@@ -26,7 +26,6 @@ from typing import Any
 
 _DEFAULT_TIKTOKEN_PATHS = (
     "models/Qwen4-35B-A3B/tiktoken.model",
-    "models/Qwen4-35B-A3B/tiktoken.model",
 )
 
 # Regex splitting text into BPE-friendly chunks (approximates Qwen4 cl100k/o200k pre-tokenizer)

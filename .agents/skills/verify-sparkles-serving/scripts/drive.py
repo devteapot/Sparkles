@@ -1458,7 +1458,7 @@ def _find_opencode_bin() -> str | None:
     p = shutil.which("opencode")
     if p:
         return p
-    cand = "~/.opencode/bin/opencode"
+    cand = os.path.expanduser("~/.opencode/bin/opencode")
     return cand if os.path.isfile(cand) and os.access(cand, os.X_OK) else None
 
 

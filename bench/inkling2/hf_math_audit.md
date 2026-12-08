@@ -1,6 +1,6 @@
 # Hugging Face Reference Math Audit: `thinkingmachines/Inkling-2-Mini`
 
-> **Authority**: Verified line-by-line against `transformers==5.26.0` (`modeling_inkling2_loop.py`, `configuration_inkling2_loop.py`, `conversion_mapping.py`, `core_model_loading.py`, `masking_utils.py`) and the downloaded safetensors headers of `models/Inkling-2-Mini/model-00001-of-00001.safetensors` (`19,526,019,168 B`, 1,244 tensors) and `mtp.safetensors` (`635,801,416 B`, 55 tensors).
+> **Authority**: Verified line-by-line against `transformers==5.26.0` (`modeling_inkling2_loop.py`, `configuration_inkling2_loop.py`, `conversion_mapping.py`, `core_model_loading.py`, `masking_utils.py`) and the downloaded safetensors headers of `Inkling-2-Mini/model-00001-of-00001.safetensors` (`19,526,019,168 B`, 1,244 tensors) and `mtp.safetensors` (`635,801,416 B`, 55 tensors).
 > **Scope**: Text-only backbone (`Inkling2LoopTextModel` + `lm_head`) + DSpark RNN drafter (`mtp.safetensors`). Vision tower (`model.visual.*`, `637 MB`) deferred to Phase 2.
 
 ---

@@ -458,7 +458,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["quality", "bench", "needle"], required=True)
     ap.add_argument("--engine", type=Path, required=True)
-    ap.add_argument("--model", type=Path, default=Path("models/Inkling-2-Mini"))
+    ap.add_argument("--model", type=Path, default=ROOT / "models" / "Inkling-2-Mini")
     ap.add_argument("--recipe", choices=list(QUALITY_GATES.keys()), default="native")
     ap.add_argument("--prompts", type=Path, default=DEFAULT_PROMPTS)
     ap.add_argument("--ref-dir", type=Path, default=DEFAULT_REF_DIR)

@@ -25,10 +25,10 @@ import threading
 import time
 import urllib.request
 
-MODEL_PATH = "models/qwen4_recipe_b_plus.q4gb10"
-PLE_FP8_PATH = "models/qwen4_ple_fp8.bin"
-TOK_DIR = "models/Qwen4-35B-A3B"
-DFLASH2_DIR = "models/Qwen4-35B-A3B-Dflash2"
+MODEL_PATH = os.environ.get("SPARKLES_MODEL", "models/qwen4_recipe_b_plus.q4gb10")
+PLE_FP8_PATH = os.environ.get("SPARKLES_PLE_FP8", "models/qwen4_ple_fp8.bin")
+TOK_DIR = os.environ.get("QWEN4_TOKENIZER_DIR", "models/Qwen4-35B-A3B")
+DFLASH2_DIR = os.environ.get("QWEN4_DFLASH2_DIR", "models/Qwen4-35B-A3B-Dflash2")
 SERVER_BIN = "./build/sparkles_server"
 
 

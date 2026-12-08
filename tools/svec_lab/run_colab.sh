@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Optional Colab G4 (96 GB) remote BF16 activation extraction wrapper for tools/svec_lab.
 #
-# - Uses ~/.local/bin/colab with the default tunnel API (never --public-api).
+# - Uses colab CLI (via $COLAB_BIN, PATH, or ~/.local/bin/colab) with the default tunnel API (never --public-api).
 # - Acquires zero local GB10 GPU locks.
 # - Always stops the Colab session on EXIT / INT / TERM so compute units never leak.
 set -euo pipefail
@@ -9,7 +9,7 @@ set -euo pipefail
 # Enforce default tunnel API; never allow COLAB_CLI_PUBLIC_API to switch to --public-api.
 unset COLAB_CLI_PUBLIC_API || true
 
-COLAB_BIN="${COLAB_BIN:-~/.local/bin/colab}"
+COLAB_BIN="${COLAB_BIN:-$(command -v colab 2>/dev/null || printf '%s/.local/bin/colab' "${HOME}")}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 SPEC_PATH=""

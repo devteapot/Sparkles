@@ -35,7 +35,7 @@ from transformers import AutoTokenizer, Qwen4MoeConfig, Qwen4MoeForCausalLM
 from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextRotaryEmbedding
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_MODEL_DIR = Path("models/Qwen4-35B-A3B")
+DEFAULT_MODEL_DIR = ROOT / "models" / "Qwen4-35B-A3B"
 DEFAULT_PROMPTS = ROOT / "bench" / "prompts.json"
 DEFAULT_OUT_DIR = ROOT / "bench" / "ref_logits"
 

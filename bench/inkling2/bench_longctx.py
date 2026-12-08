@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_ENGINE = ROOT / "build" / "inkling2_engine"
-DEFAULT_MODEL = Path("models/Inkling-2-Mini")
+DEFAULT_MODEL = ROOT / "models" / "Inkling-2-Mini"
 
 HAYSTACK_SENTENCES = [
     "Geotechnical engineers logged piezometer readings across weathered basalt aquifers after seasonal snowmelt.",

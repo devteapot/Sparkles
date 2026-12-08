@@ -1,7 +1,7 @@
 # HuggingFace `transformers==5.26.0` Math & Parity Audit (`Qwen/Qwen4-35B-A3B`)
 
 > **Audited Source**: `.venv-ref/lib/python3.12/site-packages/transformers/models/qwen4_moe/{modeling_qwen4_moe.py,configuration_qwen4_moe.py}` (`transformers==5.26.0`, `torch==2.14.1+cu130`)
-> **Audited Checkpoint**: `models/Qwen4-35B-A3B` (33 shards, 1,466 tensors, verified live weight distributions)
+> **Audited Checkpoint**: `Qwen/Qwen4-35B-A3B` (33 shards, 1,466 tensors, verified live weight distributions)
 > **Purpose**: Authoritative ground-truth specification of every subtle mathematical convention so our C/CUDA engine (`src/qwen4_engine.cu`) and `Q4GB10` quantizer achieve exact BF16 parity before optimization.
 
 ---

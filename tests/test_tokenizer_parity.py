@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
 Automated exact token-ID parity test: C++ Qwen4Tokenizer (src/qwen4_bpe.cpp)
-vs HuggingFace tokenization_qwen4.py (models/Qwen4-35B-A3B).
+vs HuggingFace tokenization_qwen4.py (Qwen/Qwen4-35B-A3B).
 """
 import json
+import os
 import subprocess
 import sys
 from jinja2 import Environment
 from transformers import AutoTokenizer
 
-TOK_DIR = "models/Qwen4-35B-A3B"
+TOK_DIR = os.environ.get("QWEN4_TOKENIZER_DIR", "models/Qwen4-35B-A3B")
 BIN = "./build/test_serving_engine"
 
 

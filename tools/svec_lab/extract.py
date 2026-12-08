@@ -48,7 +48,7 @@ import numpy as np
 from .spec import BehaviorSpec, ContrastPair, VALID_POSITIONS, load_spec
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_MODEL_DIR = Path("models/Qwen4-35B-A3B")
+DEFAULT_MODEL_DIR = ROOT / "models" / "Qwen4-35B-A3B"
 GPU_CTL_SCRIPT = Path("/tmp/sparkles_gpu_ctl.py")
 
 

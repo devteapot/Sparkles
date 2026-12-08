@@ -488,7 +488,6 @@ static std::string discover_dflash2_dir(const std::string& model_path) {
         if (ok_dir(cand)) return cand;
     }
     if (ok_dir("models/Qwen4-35B-A3B-Dflash2")) return "models/Qwen4-35B-A3B-Dflash2";
-    if (ok_dir("models/Qwen4-35B-A3B-Dflash2")) return "models/Qwen4-35B-A3B-Dflash2";
     return {};
 }
 
@@ -511,7 +510,6 @@ static std::string discover_tokenizer_dir(const std::string& model_path) {
         const std::string cand = parent_dir_of(model_path) + "/Qwen4-35B-A3B";
         if (ok_tok(cand)) return cand;
     }
-    if (ok_tok("models/Qwen4-35B-A3B")) return "models/Qwen4-35B-A3B";
     return "models/Qwen4-35B-A3B";
 }
 

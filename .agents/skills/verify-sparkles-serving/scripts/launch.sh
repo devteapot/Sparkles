@@ -9,7 +9,7 @@ EVIDENCE_DIR=""
 PORT="0"
 MODEL=""
 PLE_FP8=""
-TOK_DIR="models/Qwen4-35B-A3B"
+TOK_DIR="${QWEN4_TOKENIZER_DIR:-models/Qwen4-35B-A3B}"
 MAX_BATCH="8"
 MAX_CTX="8192"
 KV_PAGES="2048"
@@ -80,7 +80,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
-MAIN_REPO="."
+MAIN_REPO="${SPARKLES_MAIN_REPO:-$(cd "$(git -C "${SCRIPT_DIR}" rev-parse --git-common-dir)/.." 2>/dev/null && pwd || echo "${REPO_ROOT}")}"
 
 mkdir -p "${STATE_DIR}" "${EVIDENCE_DIR}"
 STATE_REAL="$(realpath "${STATE_DIR}")"

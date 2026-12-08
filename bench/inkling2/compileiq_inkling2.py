@@ -62,7 +62,7 @@ GPU_CTL_BIN = pathlib.Path(os.environ.get("SPARKLES_GPU_CTL", "/tmp/sparkles_gpu
 GPU_THREAD_ID = os.environ.get("SPARKLES_GPU_THREAD", "ink2-compileiq")
 
 DEFAULT_MODEL_DIR = pathlib.Path(
-    os.environ.get("INKLING2_MODEL_DIR", "models/Inkling-2-Mini")
+    os.environ.get("INKLING2_MODEL_DIR", str(REPO_ROOT / "models" / "Inkling-2-Mini"))
 )
 DEFAULT_PROMPTS_JSON = REPO_ROOT / "bench" / "inkling2" / "prompts.json"
 DEFAULT_DEBUG_DIR = pathlib.Path("/tmp/ciq_ink2_debug")

@@ -4,7 +4,7 @@
  * Qwen4 Chat Protocol Encoder, and Streaming UTF-8 / <think> / <tool_call> Decoder.
  *
  * Implements sparkles::SparklesTokenizer and sparkles::SparklesStreamDecoder.
- * Matches HF models/Qwen4-35B-A3B:
+ * Matches HF Qwen/Qwen4-35B-A3B:
  *   - tiktoken.model (248,044 BPE ranks)
  *   - tokenizer_config.json (276 special/reserved slots -> 248,320 vocab)
  *   - tokenization_qwen4.py + encoding_qwen4.py chat protocol

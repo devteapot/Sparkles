@@ -2,7 +2,7 @@
 
 > **Scope**: Deep analysis of [`sfumato-ai/seppia`](https://github.com/sfumato-ai/seppia) (cloned at `refs/seppia/`, commit `628511a`) relative to our `Qwen/Qwen4-35B-A3B` standalone CUDA engine on **NVIDIA DGX Spark / GB10 (`sm_121a`, 48 SMs, 100 KiB SMEM/SM, 24 MiB L2, 255–259 GB/s `cudaMalloc` LPDDR5x, CUDA 13.0.3)**.
 >
-> **Strict Delta Filter**: Techniques already covered by `ds4` or extracted from `NVIDIA/hyperflare-inference` (see [hyperflare_research.md](docs/hyperflare_research.md)) — such as NVFP4 `m16n8k64` TC-GEMV, single-launch self-clearing split-K, single-graph MTP, compact rank-one GDN recovery, QSA FP8 split-K GQA, and `O_DIRECT` + `io_uring` loading — are **omitted** unless `seppia` introduces a strictly superior variant, a critical bug fix, or a genuinely new mechanism.
+> **Strict Delta Filter**: Techniques already covered by `ds4` or extracted from `NVIDIA/hyperflare-inference` (see [hyperflare_research.md](hyperflare_research.md)) — such as NVFP4 `m16n8k64` TC-GEMV, single-launch self-clearing split-K, single-graph MTP, compact rank-one GDN recovery, QSA FP8 split-K GQA, and `O_DIRECT` + `io_uring` loading — are **omitted** unless `seppia` introduces a strictly superior variant, a critical bug fix, or a genuinely new mechanism.
 
 ---
 
@@ -45,7 +45,7 @@ Measured on RTX 4090 (`sm_89`, ~1 TB/s) and RTX 3090 (`sm_86`, 300 W) with `UD-I
        $$\hat{y}_r + r_k \|\hat{h}\| + \|w'_r\| \|h - \hat{h}\| \ge \tau_{\text{raw}}$$
      - **Passes 2–4 (`plane2` → `plane3` → `verify_finalize_kernel`)**: Refines only surviving rows through higher bit-planes and evaluates exact FP8/BF16 dot products on the tiny survivor set (typically tens of rows out of 248,320).
 - **Why It's Huge on GB10 for Qwen4-35B-A3B**:
-  - In Q4GB10 Recipe B ([quantization_research.md](docs/quantization_research.md)), FP8 `lm_head [248320, 2048]` reads **509 MB/token — 20.6% of total decode DRAM traffic (~2.0 ms/tok at 255 GB/s)**!
+  - In Q4GB10 Recipe B ([quantization_research.md](quantization_research.md)), FP8 `lm_head [248320, 2048]` reads **509 MB/token — 20.6% of total decode DRAM traffic (~2.0 ms/tok at 255 GB/s)**!
   - Pass 1 of `pruned_unembed` reads only `248320 × 2048 × 2 bits = 127.1 MB` (+ ~10 MB metadata) — **~3.7× less bandwidth (~375 MB/tok saved → ~1.47 ms/tok saved, +15–20% plain decode tok/s)** with **100% bit-exact greedy argmax** (zero perplexity/KL loss, zero draft approximation error!).
   - **Porting Notes for Qwen4 / SM121**:
     - `seppia` currently hardcodes `k_hidden = 2304` (`k_k_tiles = 9`) for Inkling-2-Mini (`pruned_unembed.h:13-21`); Qwen4's `D = 2048` is an exact multiple of 256 (`k_k_tiles = 8`, `k_words_per_plane = 64`), making it even cleaner.
@@ -99,7 +99,7 @@ Measured on RTX 4090 (`sm_89`, ~1 TB/s) and RTX 3090 (`sm_86`, 300 W) with `UD-I
   - `refs/seppia/src/kernels/common/pdl.cuh:27-59`
   - `refs/seppia/src/kernels/attn/decode_seal.cuh:415, 487`
 - **Critical Toolkit Hazard (Direct Match to Our GB10 Host!)**:
-  - Our DGX Spark GB10 runs **CUDA 13.0.3 / `nvcc 13.0.88`** ([hardware_profile.md](docs/hardware_profile.md)).
+  - Our DGX Spark GB10 runs **CUDA 13.0.3 / `nvcc 13.0.88`** ([hardware_profile.md](hardware_profile.md)).
   - `seppia` discovered that **`ptxas` in CUDA < 13.4 (explicitly including 13.1) can leave `L2::cache_hint` register operands uninitialized on some register fills**, causing silent corruption or faults (`l2.cuh:7`: `// Requires CUDA 13.4+ ptxas (13.1 left cache_hint operands uninitialized on some fills)`).
   - `seppia` gates `createpolicy.fractional.L2::evict_first` strictly to `CUDART_VERSION >= 13040` (`l2.cuh:9-15`, `device.cpp:73-78`) and falls back to:
     ```cpp

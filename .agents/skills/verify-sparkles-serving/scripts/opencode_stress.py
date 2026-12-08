@@ -103,7 +103,7 @@ def find_opencode_bin() -> str:
     p = shutil.which("opencode")
     if p:
         return p
-    cand = "~/.opencode/bin/opencode"
+    cand = os.path.expanduser("~/.opencode/bin/opencode")
     if os.path.isfile(cand) and os.access(cand, os.X_OK):
         return cand
     raise RuntimeError("opencode binary not found in PATH or ~/.opencode/bin/opencode")

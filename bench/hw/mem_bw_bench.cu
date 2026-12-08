@@ -363,7 +363,7 @@ int main() {
 
     // 10. mmap real file (PROT_READ MAP_PRIVATE, simulating mmap'd weights!)
     {
-        const char* tmpPath = "bench/hw/.tmp_mmap_weights.bin";
+        const char* tmpPath = "/tmp/sparkles_tmp_mmap_weights.bin";
         int fd = open(tmpPath, O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (fd < 0) { perror("open"); exit(1); }
         std::vector<char> chunk(4 << 20, 0x55);
