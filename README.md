@@ -64,7 +64,7 @@ Place the pre-quantized checkpoint, tokenizer files, and DFlash2 drafter under `
 ```bash
 mkdir -p models
 hf download carlid/Sparkles qwen4_recipe_b_plus_h2.q4gb10 qwen4_ple_fp8.bin --local-dir models
-hf download Qwen/Qwen4-35B-A3B --include "tokenizer*" "*.json" --local-dir models/Qwen4-35B-A3B
+hf download Qwen/Qwen4-35B-A3B --include "tiktoken.model" --include "*.json" --local-dir models/Qwen4-35B-A3B
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
 ```
 

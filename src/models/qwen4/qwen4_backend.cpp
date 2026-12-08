@@ -493,7 +493,10 @@ static std::string discover_vision_weights_file(const std::string& model_path) {
 
 static std::string discover_tokenizer_dir(const std::string& model_path) {
     auto ok_tok = [](const std::string& d) -> bool {
-        return path_is_dir(d) && path_is_file(d + "/tokenizer.json");
+        /* Qwen4Tokenizer::load() reads these two files (tokenizer.json is unused
+         * and lives under tokenizer-compat/ in the upstream HF repo). */
+        return path_is_dir(d) && path_is_file(d + "/tiktoken.model") &&
+               path_is_file(d + "/tokenizer_config.json");
     };
     if (!model_path.empty()) {
         const std::string cand = parent_dir_of(model_path) + "/Qwen4-35B-A3B";
