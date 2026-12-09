@@ -17,6 +17,7 @@
 #include "inkling2_config.h"
 #include "inkling2_dense_quant.h"
 #include "inkling2_kernels.h"
+#include "inkling2_vision.h"
 #include "sparkles_json.h"
 
 #include <cublas_v2.h>
@@ -312,9 +313,11 @@ static inline float bf16_bits_to_f32(uint16_t bits) {
 } /* anonymous namespace */
 
 struct Inkling2StateSnapshot {
-    bool           kv_fp8         = false;
-    bool           has_dspark     = false;
-    uint32_t       saved_pos      = 0u;
+    bool           kv_fp8                = false;
+    bool           has_dspark            = false;
+    bool           has_draft_vocab_state = false;
+    bool           draft_vocab_latched   = false;
+    uint32_t       saved_pos             = 0u;
     float*         d_sconv_state  = nullptr; /* [SCONV_SLOT_FLOATS] FP32 */
     __nv_bfloat16* d_swa_k        = nullptr; /* [40 * 1024 * 8 * 128] BF16 (when !kv_fp8) */
     __nv_bfloat16* d_swa_v        = nullptr; /* [40 * 1024 * 8 * 128] BF16 (when !kv_fp8) */
@@ -653,10 +656,16 @@ struct Inkling2Engine {
     bool                             draft_vocab_gating_on   = false;
     uint32_t                         last_dspark_v_limit     = INK2_VOCAB_UNPADDED;
     uint64_t                         draft_vocab_escalations = 0ull;
+    const uint32_t*                  dspark_tok_to_rank_tbl  = nullptr;
+    bool                             dspark_has_perm         = false;
 
     inline bool is_draft_vocab_oov(int32_t tok) const {
         if (!draft_vocab_gating_on || tok < 0) return false;
         const uint32_t ut = (uint32_t)tok;
+        if (ut >= INK2_VOCAB_UNPADDED) return false;
+        if (dspark_has_perm && dspark_tok_to_rank_tbl) {
+            return dspark_tok_to_rank_tbl[ut] >= draft_vocab_base_limit;
+        }
         return (ut >= draft_vocab_base_limit) && (ut < inkling2::DSPARK_SPECIAL_TAIL_START);
     }
 
@@ -728,6 +737,9 @@ struct Inkling2Engine {
         }
         return true;
     }
+
+    /* Native SM121 Inkling-2-Mini Vision Encoder (opt-in BF16 / FP8) */
+    Inkling2VisionEncoder* vision = nullptr;
 
     /* Multi-Slot Batched DSpark Block-8 RNN speculative drafter & transactional rollback buffers */
     inkling2::DSparkState* dspark = nullptr;
@@ -1725,12 +1737,50 @@ struct Inkling2Engine {
                        uint32_t ragged_max_seg_len = 0u,
                        uint32_t verify_slot0_k = 0u,
                        uint32_t verify_K = 0u,
-                       bool steered_active = false) {
+                       bool steered_active = false,
+                       const sparkles::ImageSpanPayload* vis_images = nullptr,
+                       uint32_t vis_num_images = 0u,
+                       uint32_t vis_sub_begin = 0u) {
         const size_t n_h = (size_t)M * INK2_H;
         const size_t h_bytes = n_h * sizeof(__nv_bfloat16);
         const bool use_k16_taps = (verify_slot0_k > 0u);
 
         launch_embed_norm(d_tok_in, d_embed, d_embed_norm, d_h_cur, M, stream);
+        /* CRITICAL MATH INVARIANT: Inject encoded [N_vis, 2304] BF16 vision embeddings into d_h_cur
+         * IMMEDIATELY AFTER launch_embed_norm() and BEFORE logical layer 0 (never re-normalize vision rows!). */
+        if (vis_images && vis_num_images > 0u) {
+            if (!vision) {
+                std::fprintf(stderr, "Inkling2: multimodal prefill requested but vision encoder is not loaded\n");
+                return false;
+            }
+            const uint32_t sub_end = vis_sub_begin + M;
+            for (uint32_t ji = 0u; ji < vis_num_images; ++ji) {
+                const sparkles::ImageSpanPayload& img = vis_images[ji];
+                const uint32_t span_begin = img.meta.tok_offset;
+                const uint32_t span_end   = span_begin + img.meta.tok_len;
+                const uint32_t ov_begin   = std::max(vis_sub_begin, span_begin);
+                const uint32_t ov_end     = std::min(sub_end, span_end);
+                if (ov_begin >= ov_end) continue;
+                const auto* prep = static_cast<const Inkling2PreparedImage*>(img.backend_data.get());
+                if (!prep || prep->num_tokens != img.meta.tok_len) {
+                    std::fprintf(stderr, "Inkling2: invalid Inkling2PreparedImage payload in multimodal prefill\n");
+                    return false;
+                }
+                const __nv_bfloat16* d_vis = inkling2_vision_encode_cached(vision, *prep, stream);
+                if (!d_vis) {
+                    std::fprintf(stderr, "Inkling2: inkling2_vision_encode_cached failed\n");
+                    return false;
+                }
+                const uint32_t ov_len  = ov_end - ov_begin;
+                const uint32_t src_row = ov_begin - span_begin;
+                const uint32_t dst_row = ov_begin - vis_sub_begin;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    d_h_cur + (size_t)dst_row * INK2_H,
+                    d_vis   + (size_t)src_row * INK2_H,
+                    (size_t)ov_len * INK2_H * sizeof(__nv_bfloat16),
+                    cudaMemcpyDeviceToDevice, stream));
+            }
+        }
         if (dump_debug) debug_print_hidden(0, "embed", d_h_cur, M);
 
         const __nv_bfloat16* block_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -2608,6 +2658,11 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
     eng->dspark_slot_pos.assign(eng->opts.max_batch, 0u);
     eng->slot_draft_vocab.assign(eng->opts.max_batch, Inkling2Engine::SlotDraftVocabState{});
     {
+        eng->dspark_has_perm        = eng->dspark ? inkling2::dspark_has_vocab_perm(eng->dspark) : false;
+        eng->dspark_tok_to_rank_tbl = eng->dspark ? inkling2::dspark_tok_to_rank_table(eng->dspark) : nullptr;
+        const uint32_t ascii_lim    = (eng->dspark && eng->dspark_has_perm && inkling2::dspark_ascii_vocab_limit(eng->dspark) > 0u)
+                                      ? inkling2::dspark_ascii_vocab_limit(eng->dspark)
+                                      : 65536u;
         uint32_t base_lim = INK2_VOCAB_UNPADDED;
         bool gating_on = false;
         if (eng->opts.draft_vocab_mode == INK2_DRAFT_VOCAB_FULL || !eng->opts.draft_vocab_auto) {
@@ -2616,10 +2671,13 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
         } else if (eng->opts.draft_vocab_mode == INK2_DRAFT_VOCAB_32768) {
             base_lim  = 32768u;
             gating_on = true;
-        } else {
-            base_lim  = (eng->opts.draft_vocab_limit > 0u && eng->opts.draft_vocab_limit < inkling2::DSPARK_SPECIAL_TAIL_START)
-                        ? eng->opts.draft_vocab_limit : 65536u;
+        } else if (eng->opts.draft_vocab_mode == INK2_DRAFT_VOCAB_65536) {
+            base_lim  = 65536u;
             gating_on = true;
+        } else { /* INK2_DRAFT_VOCAB_AUTO or INK2_DRAFT_VOCAB_ASCII */
+            base_lim  = (eng->opts.draft_vocab_limit > 0u && eng->opts.draft_vocab_limit < INK2_VOCAB_UNPADDED)
+                        ? eng->opts.draft_vocab_limit : ascii_lim;
+            gating_on = (base_lim < INK2_VOCAB_UNPADDED);
         }
         eng->draft_vocab_base_limit = base_lim;
         eng->draft_vocab_gating_on  = gating_on;
@@ -2699,17 +2757,28 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
         }
     }
 
+    if (eng->opts.enable_vision) {
+        eng->vision = inkling2_vision_load(model_dir, eng->opts.vision_fp8, eng->stream);
+        if (!eng->vision) {
+            std::fprintf(stderr, "Inkling2: inkling2_vision_load failed for %s\n", model_dir);
+            inkling2_engine_free(eng.release());
+            return nullptr;
+        }
+        eng->gpu_alloc_bytes += inkling2_vision_vram_bytes(eng->vision);
+    }
+
     eng->warm_lazy_kernels_for_capture();
     cudaStreamSynchronize(eng->stream);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (out_load_s) *out_load_s = load_s;
-    std::fprintf(stderr, "[Inkling2Engine] Loaded %s weights (%s KV)%s%s%s%s in %.2fs (GPU=%.2f GB, max_batch=%u, max_ctx=%u, pages=%u)\n",
+    std::fprintf(stderr, "[Inkling2Engine] Loaded %s weights (%s KV)%s%s%s%s vision=%s in %.2fs (GPU=%.2f GB, max_batch=%u, max_ctx=%u, pages=%u)\n",
                  inkling2_dense_mode_name(eng->opts.dense_mode),
                  eng->opts.kv_fp8 ? "FP8-g32" : "BF16",
                  eng->dspark ? " + DSpark-" : "",
                  eng->dspark ? inkling2_dspark_quant_name(eng->opts.dspark_quant) : "",
                  eng->dspark ? " draft_vocab=" : "",
                  eng->dspark ? inkling2_draft_vocab_mode_name(eng->opts.draft_vocab_mode) : "",
+                 !eng->vision ? "off" : (inkling2_vision_is_fp8(eng->vision) ? "fp8" : "bf16"),
                  load_s, (double)eng->gpu_alloc_bytes / 1e9,
                  eng->opts.max_batch, eng->opts.max_ctx, eng->kv_pool_pages);
     return eng.release();
@@ -2721,6 +2790,10 @@ void inkling2_engine_free(Inkling2Engine* eng) {
     if (eng->ev_spec_t0) cudaEventDestroy(eng->ev_spec_t0);
     if (eng->ev_spec_t1) cudaEventDestroy(eng->ev_spec_t1);
     if (eng->ev_spec_t2) cudaEventDestroy(eng->ev_spec_t2);
+    if (eng->vision) {
+        inkling2_vision_free(eng->vision);
+        eng->vision = nullptr;
+    }
     if (eng->dspark) {
         inkling2::dspark_free(eng->dspark);
         eng->dspark = nullptr;
@@ -2810,6 +2883,7 @@ Inkling2DraftVocabMode inkling2_engine_draft_vocab_mode(const Inkling2Engine* en
 }
 const char* inkling2_draft_vocab_mode_name(Inkling2DraftVocabMode mode) {
     switch (mode) {
+        case INK2_DRAFT_VOCAB_ASCII: return "ascii";
         case INK2_DRAFT_VOCAB_65536: return "65536";
         case INK2_DRAFT_VOCAB_32768: return "32768";
         case INK2_DRAFT_VOCAB_FULL:  return "full";
@@ -2817,12 +2891,25 @@ const char* inkling2_draft_vocab_mode_name(Inkling2DraftVocabMode mode) {
         default:                     return "auto";
     }
 }
+uint32_t inkling2_engine_draft_vocab_base_limit(const Inkling2Engine* eng) {
+    if (!eng) return INK2_VOCAB_UNPADDED;
+    return eng->dspark ? eng->draft_vocab_base_limit : INK2_VOCAB_UNPADDED;
+}
 uint32_t inkling2_engine_draft_vocab_active_limit(const Inkling2Engine* eng) {
     if (!eng) return INK2_VOCAB_UNPADDED;
     return eng->dspark ? eng->last_dspark_v_limit : INK2_VOCAB_UNPADDED;
 }
 uint64_t inkling2_engine_draft_vocab_escalations(const Inkling2Engine* eng) {
     return eng ? eng->draft_vocab_escalations : 0ull;
+}
+bool inkling2_engine_has_vision(const Inkling2Engine* eng) {
+    return eng && eng->vision != nullptr;
+}
+bool inkling2_engine_vision_is_fp8(const Inkling2Engine* eng) {
+    return eng && eng->vision != nullptr && inkling2_vision_is_fp8(eng->vision);
+}
+size_t inkling2_engine_vision_vram_bytes(const Inkling2Engine* eng) {
+    return (eng && eng->vision != nullptr) ? inkling2_vision_vram_bytes(eng->vision) : 0u;
 }
 bool inkling2_engine_dspark_slot_valid(const Inkling2Engine* eng, uint32_t sess) {
     return eng && eng->dspark != nullptr && sess < eng->opts.max_batch &&
@@ -3086,7 +3173,10 @@ bool inkling2_engine_save_snapshot(Inkling2Engine* eng, uint32_t sess, Inkling2S
     const size_t swa_heads    = (size_t)INK2_N_SWA_LOGICAL * INK2_SWA_WINDOW * INK2_HKV;
     const size_t swa_scales   = swa_heads * 4u;
     const size_t swa_elems    = swa_heads * INK2_D;
-    snap->saved_pos = pos;
+    snap->saved_pos             = pos;
+    snap->has_draft_vocab_state = true;
+    snap->draft_vocab_latched   = (sess < eng->slot_draft_vocab.size())
+                                  ? eng->slot_draft_vocab[sess].prompt_latched : true;
 
     CUDA_CHECK(cudaMemcpyAsync(snap->d_sconv_state, eng->d_sconv + (size_t)sess * SCONV_SLOT_FLOATS,
                                SCONV_SLOT_FLOATS * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
@@ -3158,7 +3248,11 @@ bool inkling2_engine_restore_snapshot(Inkling2Engine* eng, uint32_t sess,
     eng->reset_slot_suffix_state(sess);
     eng->reset_slot_draft_vocab(sess);
     if (restored_pos > 0u) {
-        eng->latch_slot_draft_vocab_prompt(sess);
+        /* Preserve exact prompt-latch state from in-RAM snapshots; conservatively latch
+         * when restoring from disk checkpoints or unknown snapshots whose prefix wasn't observed. */
+        if (!snap || !snap->has_draft_vocab_state || snap->draft_vocab_latched) {
+            eng->latch_slot_draft_vocab_prompt(sess);
+        }
     }
     eng->clear_presence_slot_gpu(sess);
     if (!snap) {
@@ -3505,7 +3599,9 @@ bool inkling2_engine_deserialize_checkpoint(Inkling2Engine* eng,
         }
     }
 
-    dst_snap->saved_pos = expected_token_len;
+    dst_snap->saved_pos             = expected_token_len;
+    dst_snap->has_draft_vocab_state = false;
+    dst_snap->draft_vocab_latched   = true;
     CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     return true;
 }
@@ -3529,6 +3625,21 @@ bool inkling2_engine_prefill_chunk_ex(Inkling2Engine* eng,
                                       const Inkling2SamplingParams* sampling,
                                       int32_t* next_token_out,
                                       bool init_spec) {
+    return inkling2_engine_prefill_chunk_multimodal(
+        eng, sess, tokens, T, nullptr, 0u, 0u, compute_next_token, sampling, next_token_out, init_spec);
+}
+
+bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
+                                              uint32_t sess,
+                                              const int32_t* tokens,
+                                              uint32_t T,
+                                              const sparkles::ImageSpanPayload* images,
+                                              uint32_t num_images,
+                                              uint32_t prompt_tok_offset,
+                                              bool compute_next_token,
+                                              const Inkling2SamplingParams* sampling,
+                                              int32_t* next_token_out,
+                                              bool init_spec) {
     if (!eng || sess >= eng->opts.max_batch || T == 0u || !tokens) return false;
     eng->observe_slot_draft_vocab_prompt(sess, tokens, T);
     uint32_t offset = 0u;
@@ -3551,7 +3662,8 @@ bool inkling2_engine_prefill_chunk_ex(Inkling2Engine* eng,
         const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
         if (!eng->forward_trunk(chunk, /*is_prefill=*/true, sess, start_pos, eng->d_slot_in, eng->d_pos_in,
                                 false, /*verify_B=*/0u, /*record_taps=*/do_taps, /*pack_taps=*/false,
-                                0u, 0u, 0u, 0u, steer_prefill)) {
+                                0u, 0u, 0u, 0u, steer_prefill,
+                                images, num_images, prompt_tok_offset + offset)) {
             return false;
         }
         eng->h_session_pos[sess] = start_pos + chunk;

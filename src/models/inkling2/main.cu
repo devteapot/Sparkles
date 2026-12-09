@@ -52,10 +52,12 @@ int main(int argc, char** argv) {
     bool use_dspark = false;
     Inkling2DSparkQuant dspark_quant = INK2_DSPARK_FP8;
     Inkling2DraftVocabMode draft_vocab_mode = INK2_DRAFT_VOCAB_AUTO;
-    uint32_t draft_vocab_limit = 65536u;
+    uint32_t draft_vocab_limit = 0u;
     bool draft_vocab_auto = true;
     bool use_suffix = true;
     bool force_suffix_loop = false;
+    bool enable_vision = false;
+    bool vision_fp8 = false;
     std::vector<std::string> steering_vec_paths;
     float steer_proj = 0.0f;
     float steer_add = 0.0f;
@@ -102,7 +104,11 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab" && need_arg(val)) {
             if (val == "auto") {
                 draft_vocab_mode  = INK2_DRAFT_VOCAB_AUTO;
-                draft_vocab_limit = 65536u;
+                draft_vocab_limit = 0u;
+                draft_vocab_auto  = true;
+            } else if (val == "ascii") {
+                draft_vocab_mode  = INK2_DRAFT_VOCAB_ASCII;
+                draft_vocab_limit = 0u;
                 draft_vocab_auto  = true;
             } else if (val == "65536") {
                 draft_vocab_mode  = INK2_DRAFT_VOCAB_65536;
@@ -117,10 +123,14 @@ int main(int argc, char** argv) {
                 draft_vocab_limit = INK2_VOCAB_UNPADDED;
                 draft_vocab_auto  = false;
             } else {
-                std::fprintf(stderr, "Invalid --draft-vocab: %s (expected auto|65536|32768|full)\n", val.c_str());
+                std::fprintf(stderr, "Invalid --draft-vocab: %s (expected auto|ascii|65536|32768|full)\n", val.c_str());
                 return 2;
             }
         }
+        else if (a == "--vision") { enable_vision = true; }
+        else if (a == "--no-vision") { enable_vision = false; }
+        else if (a == "--vision-fp8") { enable_vision = true; vision_fp8 = true; }
+        else if (a == "--vision-bf16") { enable_vision = true; vision_fp8 = false; }
         else if (a == "--suffix-spec") { use_suffix = true; force_suffix_loop = true; }
         else if (a == "--no-suffix" || a == "--no-suffix-spec") { use_suffix = false; }
         else {
@@ -157,6 +167,8 @@ int main(int argc, char** argv) {
     opts.draft_vocab_limit = draft_vocab_limit;
     opts.draft_vocab_auto = draft_vocab_auto;
     opts.use_suffix = use_suffix;
+    opts.enable_vision = enable_vision;
+    opts.vision_fp8 = vision_fp8;
     opts.steering_vec_paths = steering_vec_paths;
 
     double load_s = 0.0;
@@ -282,6 +294,7 @@ int main(int argc, char** argv) {
         std::printf("chained16_cycles: %llu\n", (unsigned long long)inkling2_engine_slot0_chained16_cycles(eng));
         if (use_dspark) {
             std::printf("draft_vocab: %s\n", inkling2_draft_vocab_mode_name(inkling2_engine_draft_vocab_mode(eng)));
+            std::printf("draft_vocab_base_limit: %u\n", inkling2_engine_draft_vocab_base_limit(eng));
             std::printf("draft_vocab_active_limit: %u\n", inkling2_engine_draft_vocab_active_limit(eng));
             std::printf("draft_vocab_escalations: %llu\n",
                         (unsigned long long)inkling2_engine_draft_vocab_escalations(eng));
@@ -311,6 +324,7 @@ int main(int argc, char** argv) {
                << "  \"chained16_cycles\": " << inkling2_engine_slot0_chained16_cycles(eng) << ",\n";
             if (use_dspark) {
                 jf << "  \"draft_vocab\": \"" << inkling2_draft_vocab_mode_name(inkling2_engine_draft_vocab_mode(eng)) << "\",\n"
+                   << "  \"draft_vocab_base_limit\": " << inkling2_engine_draft_vocab_base_limit(eng) << ",\n"
                    << "  \"draft_vocab_active_limit\": " << inkling2_engine_draft_vocab_active_limit(eng) << ",\n"
                    << "  \"draft_vocab_escalations\": " << inkling2_engine_draft_vocab_escalations(eng) << ",\n";
             }
