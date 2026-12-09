@@ -67,6 +67,15 @@ public:
         if (inkling2_engine_has_dspark(eng_)) {
             f.push_back(HealthField::make_string("dspark_quant",
                 inkling2_dspark_quant_name(inkling2_engine_dspark_quant(eng_))));
+            f.push_back(HealthField::make_string("draft_vocab",
+                inkling2_draft_vocab_mode_name(inkling2_engine_draft_vocab_mode(eng_))));
+            f.push_back(HealthField::make_u64("draft_vocab_active_limit",
+                (uint64_t)inkling2_engine_draft_vocab_active_limit(eng_)));
+            f.push_back(HealthField::make_u64("draft_vocab_escalations",
+                inkling2_engine_draft_vocab_escalations(eng_)));
+        } else {
+            f.push_back(HealthField::make_string("draft_vocab",
+                inkling2_draft_vocab_mode_name(inkling2_engine_draft_vocab_mode(eng_))));
         }
         f.push_back(HealthField::make_u64("logical_layers", INK2_N_LOGICAL));
         f.push_back(HealthField::make_u64("loop_passes", INK2_LOOP_PASSES));
@@ -286,6 +295,32 @@ static bool parse_inkling2_args(const CommonLoadOptions& common,
         } else if (args[i] == "--dspark-nvfp4") {
             opts.use_dspark = true;
             opts.dspark_quant = INK2_DSPARK_NVFP4;
+        } else if (args[i] == "--draft-vocab") {
+            if (i + 1u >= args.size()) {
+                err = "Missing value for --draft-vocab (expected auto|65536|32768|full)";
+                return false;
+            }
+            const std::string& mode = args[++i];
+            if (mode == "auto") {
+                opts.draft_vocab_mode  = INK2_DRAFT_VOCAB_AUTO;
+                opts.draft_vocab_limit = 65536u;
+                opts.draft_vocab_auto  = true;
+            } else if (mode == "65536") {
+                opts.draft_vocab_mode  = INK2_DRAFT_VOCAB_65536;
+                opts.draft_vocab_limit = 65536u;
+                opts.draft_vocab_auto  = true;
+            } else if (mode == "32768") {
+                opts.draft_vocab_mode  = INK2_DRAFT_VOCAB_32768;
+                opts.draft_vocab_limit = 32768u;
+                opts.draft_vocab_auto  = true;
+            } else if (mode == "full") {
+                opts.draft_vocab_mode  = INK2_DRAFT_VOCAB_FULL;
+                opts.draft_vocab_limit = INK2_VOCAB_UNPADDED;
+                opts.draft_vocab_auto  = false;
+            } else {
+                err = "Invalid --draft-vocab mode: " + mode + " (expected auto|65536|32768|full)";
+                return false;
+            }
         } else if (args[i] == "--no-suffix-spec" || args[i] == "--no-suffix") {
             opts.use_suffix = false;
         } else {
@@ -321,6 +356,7 @@ public:
                      "    --dspark-bf16        Enable DSpark with exact BF16 drafter weights\n"
                      "    --dspark-fp8         Enable DSpark with FP8 drafter weights\n"
                      "    --dspark-nvfp4       Enable DSpark with NVFP4 drafter weights\n"
+                     "    --draft-vocab MODE   DSpark vocab shortlist: auto|65536|32768|full (default: auto)\n"
                      "    --no-suffix-spec     Disable per-slot CPU SuffixIndex n-gram speculation\n");
     }
 
