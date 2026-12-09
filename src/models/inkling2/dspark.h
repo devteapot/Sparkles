@@ -31,6 +31,7 @@ static constexpr uint32_t DSPARK_NUM_LAYERS         = 3u;
 static constexpr uint32_t DSPARK_MAX_COMMIT_STRIDE  = 16u; /* max tap_stride / accept_len for K_ver <= 16 */
 static constexpr uint32_t DSPARK_CHAINED_BLOCK_SIZE = 16u; /* anchor + 15 chained draft tokens */
 static constexpr uint32_t DSPARK_CHAINED_NUM_DRAFT  = 15u; /* 7 (block 1) + 8 (block 2) */
+static constexpr uint32_t DSPARK_SPECIAL_TAIL_START = 199998u; /* 60 special/control tokens [199998..200057] */
 
 enum DSparkQuantMode : uint32_t {
     DSPARK_QUANT_BF16  = 0u,
@@ -117,6 +118,14 @@ void dspark_reset(DSparkState* st, cudaStream_t stream);
 const DSparkConfig& dspark_config(const DSparkState* st);
 DSparkQuantMode     dspark_quant_mode(const DSparkState* st);
 uint64_t            dspark_gpu_bytes(const DSparkState* st);
+
+/* Dynamic zero-extra-graph vocabulary shortlist API:
+ * Restricts DSpark unembed & Markov argmax to [0, v_limit) U [DSPARK_SPECIAL_TAIL_START, unpadded_vocab_size)
+ * via a fixed-address device scalar read inside captured CUDA Graphs (ZERO re-capture, ZERO extra VRAM).
+ * Default v_limit = unpadded_vocab_size (200058, 100% identical to full-vocab behavior). */
+uint32_t* dspark_vocab_limit_device_ptr(DSparkState* st);
+bool      dspark_set_vocab_limit(DSparkState* st, uint32_t v_limit, cudaStream_t stream);
+uint32_t  dspark_get_vocab_limit(const DSparkState* st);
 
 /* Project & append `count` committed target tokens starting at `start_pos` into
  * DSpark's context KV caches (local ring W=1024 on layers 0 & 2; full cache on layer 1)
