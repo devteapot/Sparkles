@@ -10,7 +10,7 @@
  *   - DFlare 4-tap softmax fusion (`fuse_weight [4, 4]`) + plain-w RMSNorm
  *   - 3-layer Block-8 bidirectional draft transformer (layers 0,2 local W=1024;
  *     layer 1 full context; GQA 24/8, D=128, NeoX RoPE theta=1e6, SwiGLU I=9216)
- *   - 1-gate Markov RNN head (`markov_rank=256`) with load-time FP64 folded
+ *   - 1-gate Markov RNN head (`markov_rank=256`) with load-time FP32 folded
  *     unembed (`F = U @ hidden_out.weight`, `d = U @ hidden_out.bias`)
  *   - Supports exact BF16, on-load FP8_ROW, and on-load NVFP4 drafter modes
  *   - Full CUDA Graph capture for 7-token `draft_block()` cycles
@@ -94,7 +94,7 @@ struct DSparkState;
  *   - d_target_embed_norm : [hidden_size] BF16             (model.llm.embed_norm.weight)
  *   - d_target_unembed    : [unpadded_vocab_size, hidden_size] BF16 (model.llm.unembed.weight[:200058])
  *
- * Folds F = U @ hidden_out.weight and d = U @ hidden_out.bias in FP64 on load,
+ * Folds F = U @ hidden_out.weight and d = U @ hidden_out.bias in exact FP32 on load,
  * optionally quantizes drafter projections + U_draft + F_draft to FP8 or NVFP4,
  * and captures the full 7-token draft_block() CUDA Graph when use_cuda_graph is true.
  */
@@ -110,6 +110,20 @@ DSparkState* dspark_load(
     cudaStream_t stream,
     uint64_t* out_gpu_bytes = nullptr);
 
+/* Extended single-slot loader with opt-in Layer-1 Group-32 FP8 E4M3 KV cache (`kv_fp8`). */
+DSparkState* dspark_load_ex(
+    const char* model_dir,
+    DSparkQuantMode quant_mode,
+    bool use_cuda_graph,
+    uint32_t max_ctx,
+    const __nv_bfloat16* d_target_embed,
+    const __nv_bfloat16* d_target_embed_norm,
+    const __nv_bfloat16* d_target_unembed,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    uint64_t* out_gpu_bytes,
+    bool kv_fp8);
+
 void dspark_free(DSparkState* st);
 
 /* Reset context length and f_rnn state for a fresh sequence. */
@@ -118,6 +132,7 @@ void dspark_reset(DSparkState* st, cudaStream_t stream);
 const DSparkConfig& dspark_config(const DSparkState* st);
 DSparkQuantMode     dspark_quant_mode(const DSparkState* st);
 uint64_t            dspark_gpu_bytes(const DSparkState* st);
+bool                dspark_is_kv_fp8(const DSparkState* st);
 
 /* Dynamic zero-extra-graph single-band vocabulary shortlist API:
  * At load time, DSpark permutes its output head rows (U_draft, F_draft, d_draft) into a
@@ -231,6 +246,22 @@ DSparkState* dspark_load_batched(
     cublasHandle_t cublas,
     cudaStream_t stream,
     uint64_t* out_gpu_bytes = nullptr);
+
+/* Extended multi-slot loader with opt-in Layer-1 Group-32 FP8 E4M3 KV cache (`kv_fp8`).
+ * Layers 0 & 2 (local W=1024 rings) remain BF16; Layer 1 (full context) uses Group-32 FP8 + FP16 scales. */
+DSparkState* dspark_load_batched_ex(
+    const char* model_dir,
+    DSparkQuantMode quant_mode,
+    bool use_cuda_graph,
+    uint32_t max_ctx,
+    uint32_t max_slots,
+    const __nv_bfloat16* d_target_embed,
+    const __nv_bfloat16* d_target_embed_norm,
+    const __nv_bfloat16* d_target_unembed,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    uint64_t* out_gpu_bytes,
+    bool kv_fp8);
 
 uint32_t dspark_max_slots(const DSparkState* st);
 
