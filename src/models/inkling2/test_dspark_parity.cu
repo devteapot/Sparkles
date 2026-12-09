@@ -310,6 +310,13 @@ static double bench_commit_batch_k_ms(
 }
 
 
+static constexpr uint32_t kVocabLimitAscii = 0xFFFFFFFFu;
+
+static uint32_t resolve_vocab_limit(const DSparkState* st, uint32_t req) {
+    if (req == kVocabLimitAscii) return dspark_ascii_vocab_limit(st);
+    return req;
+}
+
 static bool run_batch_parity_and_bench(
     const std::string& model_dir,
     const std::vector<DSparkQuantMode>& modes,
@@ -420,9 +427,10 @@ static bool run_batch_parity_and_bench(
             break;
         }
         if (vocab_limit > 0u) {
-            if (!dspark_set_vocab_limit(ref, vocab_limit, stream) ||
-                !dspark_set_vocab_limit(bat, vocab_limit, stream)) {
-                fprintf(stderr, "[test_dspark] failed to set vocab_limit=%u (%s)\n", vocab_limit, quant_name(qm));
+            const uint32_t eff_vlim = resolve_vocab_limit(ref, vocab_limit);
+            if (!dspark_set_vocab_limit(ref, eff_vlim, stream) ||
+                !dspark_set_vocab_limit(bat, eff_vlim, stream)) {
+                fprintf(stderr, "[test_dspark] failed to set vocab_limit=%u (%s)\n", eff_vlim, quant_name(qm));
                 dspark_free(ref);
                 dspark_free(bat);
                 all_ok = false;
@@ -863,11 +871,55 @@ static bool run_batch_parity_and_bench(
     return all_ok;
 }
 
-static bool token_in_shortlist(int32_t tok, uint32_t v_lim, uint32_t V) {
+static bool token_in_shortlist(const DSparkState* st, int32_t tok, uint32_t v_lim, uint32_t V) {
     if (tok < 0 || (uint32_t)tok >= V) return false;
-    const uint32_t u = (uint32_t)tok;
-    if (v_lim >= V || v_lim >= DSPARK_SPECIAL_TAIL_START) return true;
-    return (u < v_lim) || (u >= DSPARK_SPECIAL_TAIL_START);
+    const uint32_t lim = (v_lim == 0u || v_lim >= V) ? V : v_lim;
+    return dspark_tok_to_rank(st, tok) < lim;
+}
+
+static bool verify_vocab_permutation(const DSparkState* st, uint32_t V, const char* qname) {
+    const uint32_t ascii_lim = dspark_ascii_vocab_limit(st);
+    const uint32_t* tbl = dspark_tok_to_rank_table(st);
+    if (!tbl) {
+        fprintf(stderr, "[shortlist] (%s) tok_to_rank_table is null\n", qname);
+        return false;
+    }
+    if (dspark_tok_to_rank(st, -1) != V || dspark_tok_to_rank(st, (int32_t)V) != V) {
+        fprintf(stderr, "[shortlist] (%s) OOV rank sentinel failed\n", qname);
+        return false;
+    }
+    std::vector<uint8_t> seen_rank(V, 0u);
+    for (uint32_t tok = 0u; tok < V; ++tok) {
+        const uint32_t r = tbl[tok];
+        if (r != dspark_tok_to_rank(st, (int32_t)tok) || r >= V || seen_rank[r]) {
+            fprintf(stderr, "[shortlist] (%s) bijection failed at tok=%u rank=%u\n", qname, tok, r);
+            return false;
+        }
+        seen_rank[r] = 1u;
+    }
+    if (dspark_has_vocab_perm(st)) {
+        if (ascii_lim <= 60u || ascii_lim >= V) {
+            fprintf(stderr, "[shortlist] (%s) unexpected ascii_vocab_limit=%u\n", qname, ascii_lim);
+            return false;
+        }
+        for (uint32_t sp = DSPARK_SPECIAL_TAIL_START; sp < V; ++sp) {
+            const uint32_t r = dspark_tok_to_rank(st, (int32_t)sp);
+            if (r >= (V - DSPARK_SPECIAL_TAIL_START)) {
+                fprintf(stderr, "[shortlist] (%s) special token %u placed at rank %u (expected < 60)\n", qname, sp, r);
+                return false;
+            }
+        }
+        const int32_t key_g_toks[3] = {149876, 149878, 198531}; /* Ġthe, Ġa, ĠGPU */
+        for (int32_t kt : key_g_toks) {
+            const uint32_t r = dspark_tok_to_rank(st, kt);
+            if (r >= 32768u || r >= ascii_lim) {
+                fprintf(stderr, "[shortlist] (%s) key G-prefixed token %d at rank %u (expected < 32768 & < %u)\n",
+                        qname, kt, r, ascii_lim);
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 static bool run_shortlist_parity_and_bench(
@@ -886,8 +938,6 @@ static bool run_shortlist_parity_and_bench(
     const uint32_t H = 2304u;
     const uint32_t V = 200058u;
     const uint32_t eff_max_ctx = std::max<uint32_t>(max_ctx, 4096u);
-    const uint32_t v_limits[3] = {V, 65536u, 32768u};
-    const uint32_t switch_seq[4] = {V, 65536u, 32768u, V};
 
     std::vector<uint16_t> h_taps;
     fill_deterministic_taps(h_taps, 2048u, H, 0xfeedfacecafebeefull);
@@ -953,20 +1003,20 @@ static bool run_shortlist_parity_and_bench(
     std::vector<float> h_logits_full(V);
     std::vector<float> h_logits_lim(V);
 
-    printf("\n=== Dynamic Zero-Extra-Graph Shortlist (d_V_limit) Parity & Latency Benchmark ===\n");
-    printf("Active rows: [0..v_limit-1] U [%u..%u] (60 special tokens always included)\n",
-           DSPARK_SPECIAL_TAIL_START, V - 1u);
+    printf("\n=== Permuted Single-Band Dynamic Shortlist (d_V_limit) Parity & Latency Benchmark ===\n");
+    printf("Active rows: single contiguous permuted prefix [0..v_limit-1] (60 specials at [0..59], Len3+Interleaved ASCII next)\n");
 
     bool all_ok = true;
+    uint32_t reported_ascii_lim = 0u;
 
     struct BenchRow {
         DSparkQuantMode qm;
-        double b1_k7_c64[3];
-        double b1_k7_c2k[3];
-        double b1_ch16_c64[3];
-        double b32_k1[3];
-        double b32_k2[3];
-        double b32_k3[3];
+        double b1_k7_c64[4];
+        double b1_k7_c2k[4];
+        double b1_ch16_c64[4];
+        double b32_k1[4];
+        double b32_k2[4];
+        double b32_k3[4];
     };
     std::vector<BenchRow> rows;
 
@@ -983,14 +1033,26 @@ static bool run_shortlist_parity_and_bench(
             break;
         }
 
-        /* Verify default vocab_limit == V and fixed device ptr != nullptr */
+        const uint32_t ascii_lim = dspark_ascii_vocab_limit(st);
+        reported_ascii_lim = ascii_lim;
+        const uint32_t v_limits[4]   = {V, ascii_lim, 65536u, 32768u};
+        const uint32_t switch_seq[5] = {V, ascii_lim, 65536u, 32768u, V};
+
+        /* Verify default vocab_limit == V, fixed device ptr != nullptr, and bijection integrity */
         if (dspark_get_vocab_limit(st) != V || dspark_vocab_limit_device_ptr(st) == nullptr ||
-            dspark_get_vocab_limit(bat) != V || dspark_vocab_limit_device_ptr(bat) == nullptr) {
-            fprintf(stderr, "[shortlist] default vocab_limit / device ptr check failed (%s)\n", quant_name(qm));
+            dspark_get_vocab_limit(bat) != V || dspark_vocab_limit_device_ptr(bat) == nullptr ||
+            dspark_ascii_vocab_limit(bat) != ascii_lim ||
+            !verify_vocab_permutation(st, V, quant_name(qm)) ||
+            !verify_vocab_permutation(bat, V, quant_name(qm))) {
+            fprintf(stderr, "[shortlist] default vocab_limit / permutation check failed (%s)\n", quant_name(qm));
             all_ok = false;
         }
+        printf("[%s] has_vocab_perm=%s | ascii_vocab_limit=%u | ranks: EOS(199999)=%u, G_the(149876)=%u, G_a(149878)=%u, G_GPU(198531)=%u\n",
+               quant_name(qm), dspark_has_vocab_perm(st) ? "true" : "false", ascii_lim,
+               dspark_tok_to_rank(st, 199999), dspark_tok_to_rank(st, 149876),
+               dspark_tok_to_rank(st, 149878), dspark_tok_to_rank(st, 198531));
 
-        /* 1. Single-slot (B=1) exact logit + special-tail + non-aligned boundary + dynamic graph switching */
+        /* 1. Single-slot (B=1) exact logit + special/G-token + non-aligned boundary + dynamic graph switching */
         dspark_reset(st, stream);
         dspark_commit_context_tokens(st, d_taps_long, 64u, 0, stream);
         cudaStreamSynchronize(stream);
@@ -1006,8 +1068,8 @@ static bool run_shortlist_parity_and_bench(
         cudaMemcpyAsync(h_logits_full.data(), d_dbg_logits_full, V * sizeof(float), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
 
-        /* Test exact logit parity + special-tail parity for v_lim in {65536, 32768, 32770 (non-multiple)} */
-        const uint32_t test_lims[3] = {65536u, 32768u, 32770u};
+        /* Test exact logit parity + special/G-token parity for v_lim in {ascii_lim (103343), 65536, 32768, 32770} */
+        const uint32_t test_lims[4] = {ascii_lim, 65536u, 32768u, 32770u};
         for (uint32_t tl : test_lims) {
             dspark_set_vocab_limit(st, tl, stream);
             if (dspark_get_vocab_limit(st) != tl) {
@@ -1026,29 +1088,26 @@ static bool run_shortlist_parity_and_bench(
             cudaMemcpyAsync(h_logits_lim.data(), d_dbg_logits_lim, V * sizeof(float), cudaMemcpyDeviceToHost, stream);
             cudaStreamSynchronize(stream);
 
-            /* Verify step-0 logits: exact 0.0 diff on [0..tl-1] AND [199998..V-1], and -FLT_MAX on skipped gap! */
-            float max_prefix_diff = 0.0f;
-            float max_tail_diff   = 0.0f;
-            int   bad_skipped     = 0;
-            float ref_best_v      = -1e38f;
-            int32_t ref_best_i    = (int32_t)V;
-            for (uint32_t r = 0u; r < V; ++r) {
-                if (r < tl) {
-                    const float df = fabsf(h_logits_lim[r] - h_logits_full[r]);
-                    if (df > max_prefix_diff) max_prefix_diff = df;
-                    if (h_logits_full[r] > ref_best_v || (h_logits_full[r] == ref_best_v && (int32_t)r < ref_best_i)) {
-                        ref_best_v = h_logits_full[r];
-                        ref_best_i = (int32_t)r;
-                    }
-                } else if (r >= DSPARK_SPECIAL_TAIL_START) {
-                    const float df = fabsf(h_logits_lim[r] - h_logits_full[r]);
-                    if (df > max_tail_diff) max_tail_diff = df;
-                    if (h_logits_full[r] > ref_best_v || (h_logits_full[r] == ref_best_v && (int32_t)r < ref_best_i)) {
-                        ref_best_v = h_logits_full[r];
-                        ref_best_i = (int32_t)r;
+            /* Verify step-0 logits (original token ID indexed): exact 0.0 diff for rank < tl, -FLT_MAX for rank >= tl! */
+            float max_in_diff      = 0.0f;
+            float max_special_diff = 0.0f;
+            float max_gtok_diff    = 0.0f;
+            int   bad_skipped      = 0;
+            float ref_best_v       = -1e38f;
+            int32_t ref_best_i     = (int32_t)V;
+            for (uint32_t tok = 0u; tok < V; ++tok) {
+                const uint32_t rank = dspark_tok_to_rank(st, (int32_t)tok);
+                if (rank < tl) {
+                    const float df = fabsf(h_logits_lim[tok] - h_logits_full[tok]);
+                    if (df > max_in_diff) max_in_diff = df;
+                    if (tok >= DSPARK_SPECIAL_TAIL_START && df > max_special_diff) max_special_diff = df;
+                    if ((tok == 149876u || tok == 149878u || tok == 198531u) && df > max_gtok_diff) max_gtok_diff = df;
+                    if (h_logits_full[tok] > ref_best_v || (h_logits_full[tok] == ref_best_v && (int32_t)tok < ref_best_i)) {
+                        ref_best_v = h_logits_full[tok];
+                        ref_best_i = (int32_t)tok;
                     }
                 } else {
-                    if (h_logits_lim[r] > -1e30f) ++bad_skipped;
+                    if (h_logits_lim[tok] > -1e30f) ++bad_skipped;
                 }
             }
 
@@ -1058,27 +1117,28 @@ static bool run_shortlist_parity_and_bench(
             dspark_copy_drafts_to_host(st, g_toks, stream);
             cudaStreamSynchronize(stream);
 
-            bool ok_lim = (max_prefix_diff == 0.0f && max_tail_diff == 0.0f && bad_skipped == 0 &&
-                           dbg_toks[0] == ref_best_i && g_toks[0] == ref_best_i);
+            bool ok_lim = (max_in_diff == 0.0f && max_special_diff == 0.0f && max_gtok_diff == 0.0f &&
+                           bad_skipped == 0 && dbg_toks[0] == ref_best_i && g_toks[0] == ref_best_i);
             for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
-                if (!token_in_shortlist(g_toks[k], tl, V) || g_toks[k] != dbg_toks[k]) {
+                if (!token_in_shortlist(st, g_toks[k], tl, V) || g_toks[k] != dbg_toks[k]) {
                     /* Note: FP8/NVFP4 graph uses FP16 b_plus_d while debug uses FP32 b_plus_d, so allow tiny tie diff ONLY on non-BF16 */
-                    if (!token_in_shortlist(g_toks[k], tl, V) || qm == DSPARK_QUANT_BF16) {
+                    if (!token_in_shortlist(st, g_toks[k], tl, V) || qm == DSPARK_QUANT_BF16) {
                         ok_lim = false;
                     }
                 }
             }
             if (!ok_lim) {
-                fprintf(stderr, "[shortlist] (%s) v_lim=%u PARITY FAIL: prefix_diff=%g tail_diff=%g bad_skip=%d step0(g=%d dbg=%d ref=%d)\n",
-                        quant_name(qm), tl, max_prefix_diff, max_tail_diff, bad_skipped, g_toks[0], dbg_toks[0], ref_best_i);
+                fprintf(stderr, "[shortlist] (%s) v_lim=%u PARITY FAIL: in_diff=%g sp_diff=%g gtok_diff=%g bad_skip=%d step0(g=%d dbg=%d ref=%d)\n",
+                        quant_name(qm), tl, max_in_diff, max_special_diff, max_gtok_diff, bad_skipped,
+                        g_toks[0], dbg_toks[0], ref_best_i);
                 all_ok = false;
             }
         }
 
-        /* Dynamic switching sequence on SINGLE captured B=1 graph + Chained-16 graph: 200058 -> 65536 -> 32768 -> 200058 */
-        int32_t b1_seq[4][DSPARK_NUM_DRAFT] = {};
-        int32_t ch_seq[4][DSPARK_CHAINED_BLOCK_SIZE] = {};
-        for (int si = 0; si < 4; ++si) {
+        /* Dynamic switching sequence on SINGLE captured B=1 graph + Chained-16 graph: 200058 -> ascii -> 65536 -> 32768 -> 200058 */
+        int32_t b1_seq[5][DSPARK_NUM_DRAFT] = {};
+        int32_t ch_seq[5][DSPARK_CHAINED_BLOCK_SIZE] = {};
+        for (int si = 0; si < 5; ++si) {
             dspark_set_vocab_limit(st, switch_seq[si], stream);
             dspark_draft_block(st, anchor, 64, stream);
             dspark_copy_drafts_to_host(st, b1_seq[si], stream);
@@ -1086,7 +1146,7 @@ static bool run_shortlist_parity_and_bench(
             dspark_copy_chained16_to_host(st, ch_seq[si], stream);
             cudaStreamSynchronize(stream);
             for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
-                if (!token_in_shortlist(b1_seq[si][k], switch_seq[si], V) ||
+                if (!token_in_shortlist(st, b1_seq[si][k], switch_seq[si], V) ||
                     ch_seq[si][1u + k] != b1_seq[si][k]) {
                     fprintf(stderr, "[shortlist] (%s) B=1/Ch16 switch step %d (v=%u) FAIL at k=%u\n",
                             quant_name(qm), si, switch_seq[si], k);
@@ -1094,7 +1154,7 @@ static bool run_shortlist_parity_and_bench(
                 }
             }
             for (uint32_t k = 0u; k < DSPARK_CHAINED_NUM_DRAFT; ++k) {
-                if (!token_in_shortlist(ch_seq[si][1u + k], switch_seq[si], V)) {
+                if (!token_in_shortlist(st, ch_seq[si][1u + k], switch_seq[si], V)) {
                     fprintf(stderr, "[shortlist] (%s) Ch16 B2 token out of shortlist at step %d k=%u: %d\n",
                             quant_name(qm), si, k, ch_seq[si][1u + k]);
                     all_ok = false;
@@ -1103,47 +1163,72 @@ static bool run_shortlist_parity_and_bench(
         }
         bool b1_roundtrip_ok = true;
         for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
-            if (b1_seq[0][k] != b1_seq[3][k]) b1_roundtrip_ok = false;
+            if (b1_seq[0][k] != b1_seq[4][k]) b1_roundtrip_ok = false;
         }
         for (uint32_t k = 0u; k < DSPARK_CHAINED_BLOCK_SIZE; ++k) {
-            if (ch_seq[0][k] != ch_seq[3][k]) b1_roundtrip_ok = false;
+            if (ch_seq[0][k] != ch_seq[4][k]) b1_roundtrip_ok = false;
         }
         if (!b1_roundtrip_ok) {
-            fprintf(stderr, "[shortlist] (%s) B=1/Ch16 dynamic graph round-trip 200058->65536->32768->200058 FAILED!\n",
-                    quant_name(qm));
+            fprintf(stderr, "[shortlist] (%s) B=1/Ch16 dynamic graph round-trip 200058->%u->65536->32768->200058 FAILED!\n",
+                    quant_name(qm), ascii_lim);
             all_ok = false;
         }
 
-        /* Stochastic sanity test at v_limit = 32768 */
+        /* Stochastic exact probability & shortlist bounds test at v_limit in {V, ascii_lim, 32768} */
         {
-            dspark_set_vocab_limit(st, 32768u, stream);
+            const uint32_t stoch_lims[3] = {V, ascii_lim, 32768u};
+            const float temp = 0.7f;
             float* d_probs = nullptr;
             cudaMalloc(&d_probs, DSPARK_NUM_DRAFT * sizeof(float));
-            bool sok = dspark_draft_block_stochastic(st, anchor, 64, 0.7f, 1.0f, 0, 54321ull, d_probs, stream);
-            float h_probs[DSPARK_NUM_DRAFT] = {};
-            int32_t stoks[DSPARK_NUM_DRAFT] = {};
-            cudaMemcpyAsync(h_probs, d_probs, sizeof(h_probs), cudaMemcpyDeviceToHost, stream);
-            dspark_copy_drafts_to_host(st, stoks, stream);
-            cudaStreamSynchronize(stream);
-            cudaFree(d_probs);
-            for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
-                if (!sok || !token_in_shortlist(stoks[k], 32768u, V) || !(h_probs[k] > 0.0f && h_probs[k] <= 1.0001f)) {
-                    fprintf(stderr, "[shortlist] (%s) stochastic v_lim=32768 FAIL at k=%u tok=%d p=%f\n",
-                            quant_name(qm), k, stoks[k], h_probs[k]);
-                    all_ok = false;
+            std::vector<float> h_slogits((size_t)DSPARK_NUM_DRAFT * V);
+            for (uint32_t slim : stoch_lims) {
+                dspark_set_vocab_limit(st, slim, stream);
+                bool sok = dspark_draft_block_stochastic(
+                    st, anchor, 64, temp, 1.0f, 0, 54321ull, d_probs, stream, d_dbg_logits_lim);
+                float h_probs[DSPARK_NUM_DRAFT] = {};
+                int32_t stoks[DSPARK_NUM_DRAFT] = {};
+                cudaMemcpyAsync(h_probs, d_probs, sizeof(h_probs), cudaMemcpyDeviceToHost, stream);
+                cudaMemcpyAsync(h_slogits.data(), d_dbg_logits_lim, (size_t)DSPARK_NUM_DRAFT * V * sizeof(float), cudaMemcpyDeviceToHost, stream);
+                dspark_copy_drafts_to_host(st, stoks, stream);
+                cudaStreamSynchronize(stream);
+                for (uint32_t k = 0u; k < DSPARK_NUM_DRAFT; ++k) {
+                    const int32_t tok = stoks[k];
+                    if (!sok || !token_in_shortlist(st, tok, slim, V) || !(h_probs[k] > 0.0f && h_probs[k] <= 1.0001f)) {
+                        fprintf(stderr, "[shortlist] (%s) stochastic v_lim=%u FAIL at k=%u tok=%d p=%f\n",
+                                quant_name(qm), slim, k, tok, h_probs[k]);
+                        all_ok = false;
+                        continue;
+                    }
+                    /* Verify exact q(tok) against unpermuted d_draft_logits_out */
+                    const float* row = h_slogits.data() + (size_t)k * V;
+                    float mx = -1e38f;
+                    for (uint32_t t = 0u; t < V; ++t) {
+                        if (dspark_tok_to_rank(st, (int32_t)t) < slim) mx = std::max(mx, row[t]);
+                    }
+                    double sum = 0.0;
+                    for (uint32_t t = 0u; t < V; ++t) {
+                        if (dspark_tok_to_rank(st, (int32_t)t) < slim) sum += exp(((double)row[t] - (double)mx) / (double)temp);
+                    }
+                    const double q_ref = exp(((double)row[tok] - (double)mx) / (double)temp) / sum;
+                    if (fabs((double)h_probs[k] - q_ref) > 1e-4) {
+                        fprintf(stderr, "[shortlist] (%s) stochastic q(tok) mismatch v_lim=%u k=%u tok=%d gpu=%.6f ref=%.6f\n",
+                                quant_name(qm), slim, k, tok, h_probs[k], q_ref);
+                        all_ok = false;
+                    }
                 }
             }
+            cudaFree(d_probs);
             dspark_set_vocab_limit(st, V, stream);
         }
 
-        /* 2. B=1 Latency benchmarks at v_limit in {200058, 65536, 32768} (SINGLE graph, dynamic switch!) */
+        /* 2. B=1 Latency benchmarks at v_limit in {200058, ascii_lim, 65536, 32768} (SINGLE graph, dynamic switch!) */
         BenchRow br{};
         br.qm = qm;
         const int b1_warm = quick_mode ? 1 : 10;
         const int b1_iter = quick_mode ? 1 : 40;
         const int ch_warm = quick_mode ? 1 : 6;
         const int ch_iter = quick_mode ? 1 : 25;
-        for (int vi = 0; vi < 3; ++vi) {
+        for (int vi = 0; vi < 4; ++vi) {
             dspark_set_vocab_limit(st, v_limits[vi], stream);
             br.b1_k7_c64[vi]   = bench_draft_ms(st, anchor, 64, b1_warm, b1_iter, stream);
             br.b1_ch16_c64[vi] = bench_chained16_ms(st, anchor, 64, ch_warm, ch_iter, stream);
@@ -1151,12 +1236,12 @@ static bool run_shortlist_parity_and_bench(
         dspark_reset(st, stream);
         dspark_commit_context_tokens(st, d_taps_long, 2048u, 0, stream);
         cudaStreamSynchronize(stream);
-        for (int vi = 0; vi < 3; ++vi) {
+        for (int vi = 0; vi < 4; ++vi) {
             dspark_set_vocab_limit(st, v_limits[vi], stream);
             br.b1_k7_c2k[vi] = bench_draft_ms(st, anchor, 2048, b1_warm, b1_iter, stream);
         }
 
-        /* 3. Batched B=32 (K=1, 2, 3) SINGLE-graph dynamic switch (200058->65536->32768->200058) + latency! */
+        /* 3. Batched B=32 (K=1, 2, 3) SINGLE-graph dynamic switch (200058->ascii->65536->32768->200058) + latency! */
         for (uint32_t b = 0u; b < kMaxB; ++b) {
             dspark_reset_slot(bat, slot_ids[b], stream);
             dspark_commit_context_tokens_packed_slot(bat, slot_ids[b], d_pool + (size_t)(b * 4u) * DSPARK_NUM_TAPS * H, 256u, 0, stream);
@@ -1168,8 +1253,8 @@ static bool run_shortlist_parity_and_bench(
         bool b32_prefix_ok = true;
 
         /* Precompute K=3 reference tokens at each v_limit for K=1,2 exact prefix verification */
-        std::vector<int32_t> h_k3_ref[3];
-        for (int vi = 0; vi < 3; ++vi) {
+        std::vector<int32_t> h_k3_ref[4];
+        for (int vi = 0; vi < 4; ++vi) {
             h_k3_ref[vi].assign((size_t)kMaxB * DSPARK_BLOCK_SIZE, -1);
             dspark_set_vocab_limit(bat, v_limits[vi], stream);
             dspark_draft_block_batch_k(bat, kMaxB, 3u, slot_ids, anchors, bench_pos, d_e_out, stream);
@@ -1200,9 +1285,9 @@ static bool run_shortlist_parity_and_bench(
                 continue;
             }
 
-            /* Dynamic switch 200058 -> 65536 -> 32768 -> 200058 on the SINGLE captured graph ge_b32! */
-            std::vector<int32_t> h_seq[4];
-            for (int si = 0; si < 4; ++si) {
+            /* Dynamic switch 200058 -> ascii -> 65536 -> 32768 -> 200058 on the SINGLE captured graph ge_b32! */
+            std::vector<int32_t> h_seq[5];
+            for (int si = 0; si < 5; ++si) {
                 h_seq[si].assign((size_t)kMaxB * DSPARK_BLOCK_SIZE, -2);
                 dspark_set_vocab_limit(bat, switch_seq[si], stream);
                 cudaMemsetAsync(d_g_out, 0xff, h_seq[si].size() * sizeof(int32_t), stream);
@@ -1211,24 +1296,24 @@ static bool run_shortlist_parity_and_bench(
                 cudaStreamSynchronize(stream);
 
                 /* Compare against K=3 reference (prefix parity) & shortlist bounds */
-                const int ref_vi = (si == 0 || si == 3) ? 0 : si;
+                const int ref_vi = (si == 0 || si == 4) ? 0 : si;
                 for (uint32_t b = 0u; b < kMaxB; ++b) {
                     if (h_seq[si][b * DSPARK_BLOCK_SIZE + 0u] != anchors[b]) b32_dyn_ok = false;
                     for (uint32_t k = 0u; k < K_d; ++k) {
                         const int32_t tok = h_seq[si][b * DSPARK_BLOCK_SIZE + 1u + k];
-                        if (!token_in_shortlist(tok, switch_seq[si], V)) b32_dyn_ok = false;
+                        if (!token_in_shortlist(bat, tok, switch_seq[si], V)) b32_dyn_ok = false;
                         if (tok != h_k3_ref[ref_vi][b * DSPARK_BLOCK_SIZE + 1u + k]) b32_prefix_ok = false;
                     }
                 }
             }
             for (size_t i = 0; i < h_seq[0].size(); ++i) {
-                if (h_seq[0][i] != h_seq[3][i]) b32_dyn_ok = false;
+                if (h_seq[0][i] != h_seq[4][i]) b32_dyn_ok = false;
             }
 
-            /* Time this SINGLE graph at v_limit in {200058, 65536, 32768} (ZERO re-capture!) */
+            /* Time this SINGLE graph at v_limit in {200058, ascii_lim, 65536, 32768} (ZERO re-capture!) */
             const int g_warm = quick_mode ? 1 : 6;
             const int g_iter = quick_mode ? 1 : 25;
-            for (int vi = 0; vi < 3; ++vi) {
+            for (int vi = 0; vi < 4; ++vi) {
                 dspark_set_vocab_limit(bat, v_limits[vi], stream);
                 for (int w = 0; w < g_warm; ++w) cudaGraphLaunch(ge_b32, stream);
                 cudaStreamSynchronize(stream);
@@ -1258,12 +1343,14 @@ static bool run_shortlist_parity_and_bench(
                     quant_name(qm), b32_dyn_ok ? "PASS" : "FAIL", b32_prefix_ok ? "PASS" : "FAIL");
             all_ok = false;
         } else {
-            printf("[%s] Dynamic single-graph switch 200058->65536->32768->200058: B=1/Ch16 PASS | B=32(K=1,2,3) PASS | 0-diff prefix+tail PASS\n",
-                   quant_name(qm));
-            printf("  B=1 tokens @200058: [%d,%d,%d,%d,%d,%d,%d] | @65536: [%d,%d,%d,%d,%d,%d,%d] | @32768: [%d,%d,%d,%d,%d,%d,%d]\n",
+            printf("[%s] Dynamic single-graph switch 200058->%u->65536->32768->200058: B=1/Ch16 PASS | B=32(K=1,2,3) PASS | 0-diff in-shortlist+special+Gtok PASS | stoch q(tok) PASS\n",
+                   quant_name(qm), ascii_lim);
+            printf("  B=1 tokens @200058: [%d,%d,%d,%d,%d,%d,%d] | @%u(ascii): [%d,%d,%d,%d,%d,%d,%d] | @65536: [%d,%d,%d,%d,%d,%d,%d] | @32768: [%d,%d,%d,%d,%d,%d,%d]\n",
                    b1_seq[0][0], b1_seq[0][1], b1_seq[0][2], b1_seq[0][3], b1_seq[0][4], b1_seq[0][5], b1_seq[0][6],
+                   ascii_lim,
                    b1_seq[1][0], b1_seq[1][1], b1_seq[1][2], b1_seq[1][3], b1_seq[1][4], b1_seq[1][5], b1_seq[1][6],
-                   b1_seq[2][0], b1_seq[2][1], b1_seq[2][2], b1_seq[2][3], b1_seq[2][4], b1_seq[2][5], b1_seq[2][6]);
+                   b1_seq[2][0], b1_seq[2][1], b1_seq[2][2], b1_seq[2][3], b1_seq[2][4], b1_seq[2][5], b1_seq[2][6],
+                   b1_seq[3][0], b1_seq[3][1], b1_seq[3][2], b1_seq[3][3], b1_seq[3][4], b1_seq[3][5], b1_seq[3][6]);
             fflush(stdout);
         }
 
@@ -1272,17 +1359,19 @@ static bool run_shortlist_parity_and_bench(
         dspark_free(bat);
     }
 
-    printf("\n=== Dynamic Shortlist Latency Table (ms, SINGLE CUDA Graph per shape, ZERO re-capture) ===\n");
-    printf("%-6s | %-12s | %10s | %16s | %16s\n",
-           "Quant", "Shape", "V=200058", "V=65536 (vs full)", "V=32768 (vs full)");
-    printf("-------+--------------+------------+------------------+------------------\n");
+    printf("\n=== Permuted Single-Band Shortlist Latency Table (ms, SINGLE CUDA Graph per shape, ZERO re-capture) ===\n");
+    printf("%-6s | %-12s | %10s | %19s | %18s | %18s\n",
+           "Quant", "Shape", "V=200058", "V=ascii (vs full)", "V=65536 (vs full)", "V=32768 (vs full)");
+    printf("       |              |            |   (V=%u)        |                    |\n", reported_ascii_lim);
+    printf("-------+--------------+------------+---------------------+--------------------+--------------------\n");
     for (const auto& r : rows) {
-        auto print_row = [&](const char* shape, const double v[3]) {
-            printf("%-6s | %-12s | %7.3f ms | %7.3f ms (%4.2fx) | %7.3f ms (%4.2fx)\n",
+        auto print_row = [&](const char* shape, const double v[4]) {
+            printf("%-6s | %-12s | %7.3f ms | %7.3f ms (%5.2fx) | %7.3f ms (%4.2fx) | %7.3f ms (%4.2fx)\n",
                    quant_name(r.qm), shape,
                    v[0],
                    v[1], v[0] / std::max(v[1], 1e-6),
-                   v[2], v[0] / std::max(v[2], 1e-6));
+                   v[2], v[0] / std::max(v[2], 1e-6),
+                   v[3], v[0] / std::max(v[3], 1e-6));
         };
         print_row("B=1  K=7 C64", r.b1_k7_c64);
         print_row("B=1  K=7 C2K", r.b1_k7_c2k);
@@ -1327,7 +1416,10 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--ctx-len") == 0 && i + 1 < argc) ctx_len = (uint32_t)strtoul(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--anchor") == 0 && i + 1 < argc) anchor = (int32_t)strtol(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)strtoul(argv[++i], nullptr, 10);
-        else if (strcmp(argv[i], "--vocab-limit") == 0 && i + 1 < argc) vocab_limit = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        else if (strcmp(argv[i], "--vocab-limit") == 0 && i + 1 < argc) {
+            const char* vs = argv[++i];
+            vocab_limit = (strcmp(vs, "ascii") == 0) ? kVocabLimitAscii : (uint32_t)strtoul(vs, nullptr, 10);
+        }
         else if (strcmp(argv[i], "--quick") == 0) quick_mode = true;
     }
 
@@ -1372,9 +1464,10 @@ int main(int argc, char** argv) {
         DSparkState* st = dspark_load(model_dir.c_str(), qm, true, eff_max_ctx,
                                       d_embed, d_embed_norm, d_unembed, cublas, stream, &vram);
         if (!st) return 1;
-        if (vocab_limit > 0u) dspark_set_vocab_limit(st, vocab_limit, stream);
-        printf("[test_dspark] Loaded DSpark (%s), VRAM = %.2f MiB, ctx_len = %u, anchor = %d, vocab_limit = %u\n",
-               quant_name(qm), (double)vram / (1024.0 * 1024.0), ctx_len, anchor, dspark_get_vocab_limit(st));
+        if (vocab_limit > 0u) dspark_set_vocab_limit(st, resolve_vocab_limit(st, vocab_limit), stream);
+        printf("[test_dspark] Loaded DSpark (%s), VRAM = %.2f MiB, ctx_len = %u, anchor = %d, vocab_limit = %u (ascii=%u, perm=%s)\n",
+               quant_name(qm), (double)vram / (1024.0 * 1024.0), ctx_len, anchor, dspark_get_vocab_limit(st),
+               dspark_ascii_vocab_limit(st), dspark_has_vocab_perm(st) ? "true" : "false");
 
         /* Load or generate taps [4, ctx_len, H] BF16 */
         std::vector<uint8_t> taps_bytes;
@@ -1562,7 +1655,7 @@ int main(int argc, char** argv) {
             DSparkState* st = dspark_load(model_dir.c_str(), qm, true, std::max<uint32_t>(max_ctx, 4096u),
                                           d_embed, d_embed_norm, d_unembed, cublas, stream, &vram);
             if (!st) return 1;
-            if (vocab_limit > 0u) dspark_set_vocab_limit(st, vocab_limit, stream);
+            if (vocab_limit > 0u) dspark_set_vocab_limit(st, resolve_vocab_limit(st, vocab_limit), stream);
             const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
             /* Commit C = 64 */

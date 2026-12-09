@@ -119,13 +119,24 @@ const DSparkConfig& dspark_config(const DSparkState* st);
 DSparkQuantMode     dspark_quant_mode(const DSparkState* st);
 uint64_t            dspark_gpu_bytes(const DSparkState* st);
 
-/* Dynamic zero-extra-graph vocabulary shortlist API:
- * Restricts DSpark unembed & Markov argmax to [0, v_limit) U [DSPARK_SPECIAL_TAIL_START, unpadded_vocab_size)
- * via a fixed-address device scalar read inside captured CUDA Graphs (ZERO re-capture, ZERO extra VRAM).
- * Default v_limit = unpadded_vocab_size (200058, 100% identical to full-vocab behavior). */
-uint32_t* dspark_vocab_limit_device_ptr(DSparkState* st);
-bool      dspark_set_vocab_limit(DSparkState* st, uint32_t v_limit, cudaStream_t stream);
-uint32_t  dspark_get_vocab_limit(const DSparkState* st);
+/* Dynamic zero-extra-graph single-band vocabulary shortlist API:
+ * At load time, DSpark permutes its output head rows (U_draft, F_draft, d_draft) into a
+ * deterministic bijection `rank -> orig_tok_id` built from `<model_dir>/tokenizer.json`:
+ *   - Ranks [0 .. 60)                     : all 60 special/control tokens [199998..200057]
+ *   - Ranks [60 .. ascii_vocab_limit)     : all ASCII/space/newline/tab tokens sorted by
+ *                                           Len3+Interleaved priority (103,343 total on Inkling-2-Mini)
+ *   - Ranks [ascii_vocab_limit .. V)      : non-ASCII tokens in original ID order
+ * Setting `v_limit` restricts DSpark unembed & Markov argmax to the single contiguous prefix
+ * [0, v_limit) via a fixed-address device scalar read inside captured CUDA Graphs (ZERO re-capture,
+ * ZERO extra VRAM), while always outputting original token IDs.
+ * Default v_limit = unpadded_vocab_size (200058, 100% bit-exact with unpermuted full-vocab). */
+uint32_t*       dspark_vocab_limit_device_ptr(DSparkState* st);
+bool            dspark_set_vocab_limit(DSparkState* st, uint32_t v_limit, cudaStream_t stream);
+uint32_t        dspark_get_vocab_limit(const DSparkState* st);
+uint32_t        dspark_ascii_vocab_limit(const DSparkState* st);
+uint32_t        dspark_tok_to_rank(const DSparkState* st, int32_t tok_id);
+const uint32_t* dspark_tok_to_rank_table(const DSparkState* st);
+bool            dspark_has_vocab_perm(const DSparkState* st);
 
 /* Project & append `count` committed target tokens starting at `start_pos` into
  * DSpark's context KV caches (local ring W=1024 on layers 0 & 2; full cache on layer 1)
