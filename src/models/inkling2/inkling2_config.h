@@ -127,6 +127,7 @@ const char*         inkling2_dense_mode_name(Inkling2DenseMode mode);
 bool                inkling2_engine_has_dspark(const Inkling2Engine* eng);
 bool                inkling2_engine_use_suffix(const Inkling2Engine* eng);
 Inkling2DSparkQuant    inkling2_engine_dspark_quant(const Inkling2Engine* eng);
+bool                   inkling2_engine_dspark_kv_fp8(const Inkling2Engine* eng);
 const char*            inkling2_dspark_quant_name(Inkling2DSparkQuant q);
 Inkling2DraftVocabMode inkling2_engine_draft_vocab_mode(const Inkling2Engine* eng);
 const char*            inkling2_draft_vocab_mode_name(Inkling2DraftVocabMode mode);

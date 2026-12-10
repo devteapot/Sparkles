@@ -1108,8 +1108,12 @@ struct Inkling2Engine {
 
     bool run_message_gate(const CtrlWeights& c, const float* h, const float* m_vec,
                           float* out, uint32_t M) {
-        launch_message_gate_prep(h, m_vec, d_cat_normed, M, stream);
-        if (!gemm_bf16_f32(d_cat_normed, c.down, d_gate_z, M, INK2_GATE_RANK, 2u * INK2_H)) return false;
+        if (M <= 16u) {
+            launch_message_gate_fused(h, m_vec, c.down, d_gate_z, M, stream);
+        } else {
+            launch_message_gate_prep(h, m_vec, d_cat_normed, M, stream);
+            if (!gemm_bf16_f32(d_cat_normed, c.down, d_gate_z, M, INK2_GATE_RANK, 2u * INK2_H)) return false;
+        }
         launch_message_gate_apply(h, m_vec, d_gate_z, c.forget, c.gain, out, M, stream);
         return true;
     }
@@ -2285,12 +2289,12 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
             (eng->opts.dspark_quant == INK2_DSPARK_NVFP4) ? inkling2::DSPARK_QUANT_NVFP4 :
                                                             inkling2::DSPARK_QUANT_FP8;
         uint64_t dspark_bytes = 0ull;
-        eng->dspark = inkling2::dspark_load_batched(
+        eng->dspark = inkling2::dspark_load_batched_ex(
             model_dir, dq, eng->opts.use_cuda_graph, eng->opts.max_ctx, eng->opts.max_batch,
             eng->d_embed, eng->d_embed_norm, d_unembed_bf16_for_dspark,
-            eng->cublas, eng->stream, &dspark_bytes);
+            eng->cublas, eng->stream, &dspark_bytes, eng->opts.kv_fp8);
         if (!eng->dspark) {
-            std::fprintf(stderr, "Inkling2: dspark_load_batched failed for %s\n", model_dir);
+            std::fprintf(stderr, "Inkling2: dspark_load_batched_ex failed for %s\n", model_dir);
             if (d_unembed_bf16_is_tmp && d_unembed_bf16_for_dspark) cudaFree(d_unembed_bf16_for_dspark);
             free_quant_stage();
             inkling2_engine_free(eng.release());
@@ -2771,11 +2775,13 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
     cudaStreamSynchronize(eng->stream);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (out_load_s) *out_load_s = load_s;
-    std::fprintf(stderr, "[Inkling2Engine] Loaded %s weights (%s KV)%s%s%s%s vision=%s in %.2fs (GPU=%.2f GB, max_batch=%u, max_ctx=%u, pages=%u)\n",
+    std::fprintf(stderr, "[Inkling2Engine] Loaded %s weights (%s KV)%s%s%s%s%s%s vision=%s in %.2fs (GPU=%.2f GB, max_batch=%u, max_ctx=%u, pages=%u)\n",
                  inkling2_dense_mode_name(eng->opts.dense_mode),
                  eng->opts.kv_fp8 ? "FP8-g32" : "BF16",
                  eng->dspark ? " + DSpark-" : "",
                  eng->dspark ? inkling2_dspark_quant_name(eng->opts.dspark_quant) : "",
+                 eng->dspark ? " dspark_kv=" : "",
+                 eng->dspark ? (inkling2::dspark_is_kv_fp8(eng->dspark) ? "fp8_g32" : "bf16") : "",
                  eng->dspark ? " draft_vocab=" : "",
                  eng->dspark ? inkling2_draft_vocab_mode_name(eng->opts.draft_vocab_mode) : "",
                  !eng->vision ? "off" : (inkling2_vision_is_fp8(eng->vision) ? "fp8" : "bf16"),
@@ -2869,6 +2875,9 @@ bool inkling2_engine_use_suffix(const Inkling2Engine* eng) {
 }
 Inkling2DSparkQuant inkling2_engine_dspark_quant(const Inkling2Engine* eng) {
     return eng ? eng->opts.dspark_quant : INK2_DSPARK_FP8;
+}
+bool inkling2_engine_dspark_kv_fp8(const Inkling2Engine* eng) {
+    return eng && eng->dspark && inkling2::dspark_is_kv_fp8(eng->dspark);
 }
 const char* inkling2_dspark_quant_name(Inkling2DSparkQuant q) {
     switch (q) {
@@ -3352,6 +3361,7 @@ uint64_t inkling2_engine_snapshot_fingerprint(const Inkling2Engine* eng) {
     const bool has_ds = (eng->dspark != nullptr);
     h = fnv1a_mix_u64(h, has_ds ? 1ull : 0ull);
     h = fnv1a_mix_u64(h, has_ds ? (uint64_t)eng->opts.dspark_quant : 0ull);
+    h = fnv1a_mix_u64(h, (has_ds && inkling2::dspark_is_kv_fp8(eng->dspark)) ? 32ull : 0ull);
     h = fnv1a_mix_u64(h, (uint64_t)INK2_SWA_WINDOW);
     h = fnv1a_mix_u64(h, (uint64_t)INK2_KV_PAGE_TOKENS);
     h = fnv1a_mix_u64(h, (uint64_t)INK2_N_FULL_LOGICAL);
