@@ -120,6 +120,16 @@ struct DFlash2VerifyState {
     int32_t  rope_delta;                       /* signed M-RoPE offset for target verify */
 };
 
+/* Device-resident ping-pong state for 100% lossless lazy double-buffered GDN commit on c1 DFlash2
+ * (linear + 37-node tree + CUDA 13.5 Conditional SWITCH/IF graphs; unified 16-row stride per bank). */
+struct DFlash2LazyGdnState {
+    uint32_t pending;                           /* 0 = clean, 1..DFLASH2_MAX_TREE = pending steps to commit */
+    uint32_t bank;                              /* 0 or 1: ping-pong bank holding pending recovery */
+    uint32_t is_tree;                           /* 0 = linear 0..pending-1, 1 = tree path[bank][0..pending-1] */
+    uint32_t _pad;
+    uint8_t  path[2][DFLASH2_MAX_TREE];         /* committed tree row indices per bank */
+};
+
 struct DFlash2SwitchInput {
     int32_t  anchor_token;
     uint32_t pos0;
@@ -464,6 +474,56 @@ bool launch_dflash2_gdn_commit_recovery(
     cudaStream_t stream,
     bool state_bf16 = false);
 
+/* Lossless lazy-commit-aware linear GDN scan for c1 DFlash2 verify (T<=8 or T=1 commit_inplace).
+ * Commits any pending recovery from d_lazy_gdn->bank in FP32 registers before scanning into wr_bank = rd_bank ^ 1. */
+bool launch_dflash2_gdn_scan_verify(
+    float* d_lin_o,
+    void* d_lin_state,
+    const float* d_qkv,
+    const float* d_ga,
+    const float* d_gb,
+    float* d_rec_delta_layer,        /* [2, DFLASH2_MAX_TREE, Hv, Dl] */
+    float* d_rec_k_layer,            /* [2, DFLASH2_MAX_TREE, Hk, Dl] */
+    float* d_rec_decay_layer,        /* [2, DFLASH2_MAX_TREE, Hv] */
+    const DFlash2LazyGdnState* d_lazy_gdn,
+    uint32_t T,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    bool vhead_tiled,
+    bool commit_inplace,
+    cudaStream_t stream,
+    bool state_bf16 = false);
+
+/* 1-block 32-thread device-side lazy GDN pending markers & boundary flush launchers (CUDA-Graph safe). */
+void launch_dflash2_mark_gdn_pending_linear(
+    DFlash2LazyGdnState* d_lazy_gdn,
+    const uint32_t* d_n_acc,
+    cudaStream_t stream);
+
+void launch_dflash2_mark_gdn_pending_tree(
+    DFlash2LazyGdnState* d_lazy_gdn,
+    const DFlash2TreeVerifyState* d_tvst,
+    cudaStream_t stream);
+
+void launch_dflash2_clear_gdn_pending(
+    DFlash2LazyGdnState* d_lazy_gdn,
+    cudaStream_t stream);
+
+bool launch_dflash2_gdn_flush_pending(
+    void* const* state_ptrs,
+    const uint8_t* vhead_tiled,
+    const float* rec_delta,          /* [num_gdn_layers, 2, DFLASH2_MAX_TREE, Hv, Dl] */
+    const float* rec_k,              /* [num_gdn_layers, 2, DFLASH2_MAX_TREE, Hk, Dl] */
+    const float* rec_decay,          /* [num_gdn_layers, 2, DFLASH2_MAX_TREE, Hv] */
+    const DFlash2LazyGdnState* d_lazy_gdn,
+    uint32_t num_gdn_layers,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    cudaStream_t stream,
+    bool state_bf16 = false);
+
 /* Single-launch slide commit for GDN conv1d histories + PLE conv history + PLE prev tokens (n_commit = n_acc + 1). */
 void launch_dflash2_commit_conv_ple(
     float** gdn_hist_ptrs,
@@ -685,7 +745,7 @@ void launch_dflash2_tree_gdn_conv_silu_verify(
 
 bool launch_dflash2_tree_gdn_scan_verify(
     float* d_lin_o,
-    const void* d_lin_state,
+    void* d_lin_state,
     const float* d_qkv,
     const float* d_ga,
     const float* d_gb,
@@ -699,7 +759,8 @@ bool launch_dflash2_tree_gdn_scan_verify(
     uint32_t Dl,
     bool vhead_tiled,
     cudaStream_t stream,
-    bool state_bf16 = false);
+    bool state_bf16 = false,
+    const DFlash2LazyGdnState* d_lazy_gdn = nullptr);
 
 void launch_dflash2_tree_qsa_prep(
     int kv_mode,
