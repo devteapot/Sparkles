@@ -107,6 +107,26 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
     }
     __syncthreads();
 
+    /* All 512 threads of CTA t have finished reading CTA-private dead scratch part_f16 and sh_out. */
+    if (NS == 0u) {
+        const uint32_t pt_tot = (part_T_total > 0u) ? part_T_total : T;
+        if ((tid & 31u) < 4u) {
+            l2_discard_128b(
+                ((const uint8_t*)part_f16) +
+                ((uint64_t)(tid >> 5) * pt_tot + (part_t0 + t)) * 512ull +
+                (uint64_t)(tid & 31u) * 128ull);
+        }
+    } else {
+        for (uint32_t off = tid * 128u; off < NS * 4096u; off += 512u * 128u) {
+            l2_discard_128b((const uint8_t*)part_f16 + (uint64_t)t * NS * 4096ull + off);
+        }
+    }
+    if constexpr (SH_MODE == 1) {
+        if (tid < 32u) l2_discard_128b((const uint8_t*)sh_out + (uint64_t)t * 4096ull + (uint64_t)tid * 128ull);
+    } else {
+        if (tid < 64u) l2_discard_128b((const uint8_t*)sh_out + (uint64_t)t * 8192ull + (uint64_t)tid * 128ull);
+    }
+
     /* 2. Combine into R[t, s, :], RMSNorm, write BF16 d_xn, compute next attn_hc inject & x_fp8 */
     const uint32_t s    = tid >> 7;      /* stream 0..3 */
     const uint32_t ltid = tid & 127u;    /* 0..127 within stream */
@@ -4078,6 +4098,17 @@ static __global__ void __launch_bounds__(128) swiglu_scale_quant_fp8_kernel(
         for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
         if ((tid & 31u) == 0u) smem[tid >> 5] = mx;
         __syncthreads();
+        /* All 128 threads of CTA t have finished reading dead scratch gate_raw and up_raw. */
+        if constexpr (G_BF16) {
+            if (tid < 8u) l2_discard_128b((const uint8_t*)gate_raw + (uint64_t)t * 1024ull + (uint64_t)tid * 128ull);
+        } else {
+            if (tid < 16u) l2_discard_128b((const uint8_t*)gate_raw + (uint64_t)t * 2048ull + (uint64_t)tid * 128ull);
+        }
+        if constexpr (U_BF16) {
+            if (tid < 8u) l2_discard_128b((const uint8_t*)up_raw + (uint64_t)t * 1024ull + (uint64_t)tid * 128ull);
+        } else {
+            if (tid < 16u) l2_discard_128b((const uint8_t*)up_raw + (uint64_t)t * 2048ull + (uint64_t)tid * 128ull);
+        }
         if (tid == 0u) {
             const float bmx = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
             const float sc = bmx * (1.0f / 448.0f);
