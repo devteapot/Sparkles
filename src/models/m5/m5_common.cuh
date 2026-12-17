@@ -12,12 +12,11 @@ namespace m5 {
 
 using namespace sparkles::sm121;
 
-/* Decode MXFP8 / MXFP4 UE8M0 scale byte: 2^(s - 127).
- * s == 0 -> 2^-127 (subnormal/tiny); s == 255 -> NaN in IEEE, clamp safely to 0. */
+/* Decode MXFP8 / MXFP4 UE8M0 scale byte: 2^(s - 127), branchless (zero BSSY/BRA/BSYNC).
+ * s == 0 -> 2^-127 (0x00400000 subnormal); s == 255 -> NaN in IEEE, clamp safely to 0. */
 __device__ __forceinline__ float ue8m0_to_f32(uint8_t s) {
-    if (s == 0u)   return 5.877471754111438e-39f;
-    if (s == 255u) return 0.0f;
-    return __uint_as_float((uint32_t)s << 23);
+    const uint32_t bits = (s == 255u) ? 0u : ((s == 0u) ? 0x00400000u : ((uint32_t)s << 23));
+    return __uint_as_float(bits);
 }
 
 /* Encode positive FP32 block scale to UE8M0 (round-up ceiling power-of-2, matching Triton mxfp8). */
@@ -107,6 +106,115 @@ __device__ __forceinline__ float m5_bf16x8_fma_f32(float acc, const uint4& x4, c
     acc = fmaf(bf16x2_lo_f32(x4.w), bf16x2_lo_f32(w4.w), acc);
     acc = fmaf(bf16x2_hi_f32(x4.w), bf16x2_hi_f32(w4.w), acc);
     return acc;
+}
+
+/* SM121 256-bit streaming weight load with L1::no_allocate + L2::evict_first and NO L2::256B
+ * prefetch overfetch (a full warp of v8.b32 already spans 1024B = 8 contiguous 128B L2 lines). */
+__device__ __forceinline__ void m5_ld_evict_first_256b(
+    const void* ptr, uint64_t l2_pol, uint4& lo, uint4& hi)
+{
+#if SPARKLES_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8], %9;"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(ptr), "l"(l2_pol));
+#else
+    (void)l2_pol;
+    asm volatile("ld.global.nc.L1::no_allocate.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(ptr));
+#endif
+}
+
+/* Vectorized E4M3x4 (uint32_t) dot 4 pre-unpacked FP32 activations (amortizes BF16->FP32 across rows). */
+__device__ __forceinline__ float m5_e4m3x4_f32x4_fma(
+    float acc, uint32_t qw, float x0, float x1, float x2, float x3)
+{
+    uint32_t w01, w23;
+    e4m3x4_to_bf16x2x2_sm121(qw, w01, w23);
+    acc = fmaf(bf16x2_lo_f32(w01), x0, acc);
+    acc = fmaf(bf16x2_hi_f32(w01), x1, acc);
+    acc = fmaf(bf16x2_lo_f32(w23), x2, acc);
+    acc = fmaf(bf16x2_hi_f32(w23), x3, acc);
+    return acc;
+}
+
+/* Unpack E4M3x4 ONCE and accumulate across 4 tokens from padded FP32 SMEM (4x less W unpack!). */
+__device__ __forceinline__ void m5_e4m3x4_t4_smem_fma(
+    uint32_t qw,
+    const float4& x0, const float4& x1, const float4& x2, const float4& x3,
+    float& d0, float& d1, float& d2, float& d3)
+{
+    uint32_t w01, w23;
+    e4m3x4_to_bf16x2x2_sm121(qw, w01, w23);
+    const float wf0 = bf16x2_lo_f32(w01);
+    const float wf1 = bf16x2_hi_f32(w01);
+    const float wf2 = bf16x2_lo_f32(w23);
+    const float wf3 = bf16x2_hi_f32(w23);
+    d0 = fmaf(wf0, x0.x, d0); d0 = fmaf(wf1, x0.y, d0); d0 = fmaf(wf2, x0.z, d0); d0 = fmaf(wf3, x0.w, d0);
+    d1 = fmaf(wf0, x1.x, d1); d1 = fmaf(wf1, x1.y, d1); d1 = fmaf(wf2, x1.z, d1); d1 = fmaf(wf3, x1.w, d1);
+    d2 = fmaf(wf0, x2.x, d2); d2 = fmaf(wf1, x2.y, d2); d2 = fmaf(wf2, x2.z, d2); d2 = fmaf(wf3, x2.w, d2);
+    d3 = fmaf(wf0, x3.x, d3); d3 = fmaf(wf1, x3.y, d3); d3 = fmaf(wf2, x3.z, d3); d3 = fmaf(wf3, x3.w, d3);
+}
+
+/* Unpack E4M3x4 ONCE and accumulate across 2 tokens from padded FP32 SMEM (adaptive MTP-1 verify). */
+__device__ __forceinline__ void m5_e4m3x4_t2_smem_fma(
+    uint32_t qw,
+    const float4& x0, const float4& x1,
+    float& d0, float& d1)
+{
+    uint32_t w01, w23;
+    e4m3x4_to_bf16x2x2_sm121(qw, w01, w23);
+    const float wf0 = bf16x2_lo_f32(w01);
+    const float wf1 = bf16x2_hi_f32(w01);
+    const float wf2 = bf16x2_lo_f32(w23);
+    const float wf3 = bf16x2_hi_f32(w23);
+    d0 = fmaf(wf0, x0.x, d0); d0 = fmaf(wf1, x0.y, d0); d0 = fmaf(wf2, x0.z, d0); d0 = fmaf(wf3, x0.w, d0);
+    d1 = fmaf(wf0, x1.x, d1); d1 = fmaf(wf1, x1.y, d1); d1 = fmaf(wf2, x1.z, d1); d1 = fmaf(wf3, x1.w, d1);
+}
+
+/* Unpack E4M3x4 ONCE and accumulate across 3 tokens from padded FP32 SMEM (adaptive MTP-2 verify). */
+__device__ __forceinline__ void m5_e4m3x4_t3_smem_fma(
+    uint32_t qw,
+    const float4& x0, const float4& x1, const float4& x2,
+    float& d0, float& d1, float& d2)
+{
+    uint32_t w01, w23;
+    e4m3x4_to_bf16x2x2_sm121(qw, w01, w23);
+    const float wf0 = bf16x2_lo_f32(w01);
+    const float wf1 = bf16x2_hi_f32(w01);
+    const float wf2 = bf16x2_lo_f32(w23);
+    const float wf3 = bf16x2_hi_f32(w23);
+    d0 = fmaf(wf0, x0.x, d0); d0 = fmaf(wf1, x0.y, d0); d0 = fmaf(wf2, x0.z, d0); d0 = fmaf(wf3, x0.w, d0);
+    d1 = fmaf(wf0, x1.x, d1); d1 = fmaf(wf1, x1.y, d1); d1 = fmaf(wf2, x1.z, d1); d1 = fmaf(wf3, x1.w, d1);
+    d2 = fmaf(wf0, x2.x, d2); d2 = fmaf(wf1, x2.y, d2); d2 = fmaf(wf2, x2.z, d2); d2 = fmaf(wf3, x2.w, d2);
+}
+
+/* Unpack E4M3x4 ONCE and accumulate across 4 tokens from L1-cached BF16 uint2 pointers (<= 48 REG!). */
+__device__ __forceinline__ void m5_e4m3x4_t4_u2_fma(
+    uint32_t qw,
+    const uint2* __restrict__ x0_ptr,
+    uint64_t q4_stride,
+    float& d0, float& d1, float& d2, float& d3)
+{
+    uint32_t w01, w23;
+    e4m3x4_to_bf16x2x2_sm121(qw, w01, w23);
+    const float wf0 = bf16x2_lo_f32(w01);
+    const float wf1 = bf16x2_hi_f32(w01);
+    const float wf2 = bf16x2_lo_f32(w23);
+    const float wf3 = bf16x2_hi_f32(w23);
+    auto dot4 = [&](const uint2& u, float acc) {
+        acc = fmaf(wf0, bf16x2_lo_f32(u.x), acc);
+        acc = fmaf(wf1, bf16x2_hi_f32(u.x), acc);
+        acc = fmaf(wf2, bf16x2_lo_f32(u.y), acc);
+        acc = fmaf(wf3, bf16x2_hi_f32(u.y), acc);
+        return acc;
+    };
+    d0 = dot4(x0_ptr[0], d0);
+    d1 = dot4(x0_ptr[q4_stride], d1);
+    d2 = dot4(x0_ptr[q4_stride * 2ull], d2);
+    d3 = dot4(x0_ptr[q4_stride * 3ull], d3);
 }
 
 /* Vectorized E4M3x4 (uint32_t) dot BF16x4 (2x uint32_t) FMA into FP32 accumulator. */

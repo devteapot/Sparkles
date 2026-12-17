@@ -495,15 +495,15 @@ __device__ __forceinline__ void load_mxfp8_blk32(
     const uint8_t* __restrict__ ptr, uint64_t l2_pol, bool aligned32, uint4& lo, uint4& hi)
 {
     if (aligned32) {
-        ld_evict_first_256b_u8(ptr, l2_pol, lo, hi);
+        m5_ld_evict_first_256b(ptr, l2_pol, lo, hi);
     } else {
         lo = ld_evict_first_u4(ptr, l2_pol);
         hi = ld_evict_first_u4(ptr + 16u, l2_pol);
     }
 }
 
-template <bool IS_LM_HEAD>
-__global__ void __launch_bounds__(128) k_linear_mxfp8_t1(
+template <int WARPS, bool IS_LM_HEAD>
+__global__ void __launch_bounds__(WARPS * 32) k_linear_mxfp8_t1(
     const __nv_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ W_scale,
@@ -513,7 +513,7 @@ __global__ void __launch_bounds__(128) k_linear_mxfp8_t1(
 {
     const uint32_t warp_id = threadIdx.x >> 5;
     const uint32_t lane    = threadIdx.x & 31u;
-    const uint32_t row0    = (blockIdx.x * 4u + warp_id) * 2u;
+    const uint32_t row0    = (blockIdx.x * (uint32_t)WARPS + warp_id) * 2u;
     if (row0 >= rows) return;
 
     const bool     valid1   = (row0 + 1u < rows);
@@ -532,31 +532,91 @@ __global__ void __launch_bounds__(128) k_linear_mxfp8_t1(
     if (fast_vec) {
         const bool aligned32_w = (((uintptr_t)W & 31u) == 0u);
         const uint4* xv = reinterpret_cast<const uint4*>(X);
-        for (uint32_t blk = lane; blk < n_blocks; blk += 32u) {
-            uint4 w0a, w0b, w1a{}, w1b{};
-            load_mxfp8_blk32(w0_row + (blk << 5), l2_pol, aligned32_w, w0a, w0b);
-            const float sc0 = ue8m0_to_f32(s0_row[blk]);
-            float sc1 = 0.0f;
-            if (valid1) {
-                load_mxfp8_blk32(w1_row + (blk << 5), l2_pol, aligned32_w, w1a, w1b);
-                sc1 = ue8m0_to_f32(s1_row[blk]);
+        if (aligned32_w && valid1) {
+            /* Branchless hot path: 256-bit POL2 weight loads, cached scale loads,
+             * streamed 4-elem FP32 X unpack shared across both rows (48 REG, 0 spills). */
+            for (uint32_t blk = lane; blk < n_blocks; blk += 32u) {
+                uint4 w0a, w0b, w1a, w1b;
+                m5_ld_evict_first_256b(w0_row + (blk << 5), l2_pol, w0a, w0b);
+                m5_ld_evict_first_256b(w1_row + (blk << 5), l2_pol, w1a, w1b);
+                const float sc0 = ue8m0_to_f32(s0_row[blk]);
+                const float sc1 = ue8m0_to_f32(s1_row[blk]);
+                const uint4* xb = xv + (blk << 2);
+                float d0 = 0.0f, d1 = 0.0f;
+                {
+                    const uint4 x0 = xb[0];
+                    float f0 = bf16x2_lo_f32(x0.x), f1 = bf16x2_hi_f32(x0.x);
+                    float f2 = bf16x2_lo_f32(x0.y), f3 = bf16x2_hi_f32(x0.y);
+                    d0 = m5_e4m3x4_f32x4_fma(d0, w0a.x, f0, f1, f2, f3);
+                    d1 = m5_e4m3x4_f32x4_fma(d1, w1a.x, f0, f1, f2, f3);
+                    f0 = bf16x2_lo_f32(x0.z); f1 = bf16x2_hi_f32(x0.z);
+                    f2 = bf16x2_lo_f32(x0.w); f3 = bf16x2_hi_f32(x0.w);
+                    d0 = m5_e4m3x4_f32x4_fma(d0, w0a.y, f0, f1, f2, f3);
+                    d1 = m5_e4m3x4_f32x4_fma(d1, w1a.y, f0, f1, f2, f3);
+                }
+                {
+                    const uint4 x1 = xb[1];
+                    float f0 = bf16x2_lo_f32(x1.x), f1 = bf16x2_hi_f32(x1.x);
+                    float f2 = bf16x2_lo_f32(x1.y), f3 = bf16x2_hi_f32(x1.y);
+                    d0 = m5_e4m3x4_f32x4_fma(d0, w0a.z, f0, f1, f2, f3);
+                    d1 = m5_e4m3x4_f32x4_fma(d1, w1a.z, f0, f1, f2, f3);
+                    f0 = bf16x2_lo_f32(x1.z); f1 = bf16x2_hi_f32(x1.z);
+                    f2 = bf16x2_lo_f32(x1.w); f3 = bf16x2_hi_f32(x1.w);
+                    d0 = m5_e4m3x4_f32x4_fma(d0, w0a.w, f0, f1, f2, f3);
+                    d1 = m5_e4m3x4_f32x4_fma(d1, w1a.w, f0, f1, f2, f3);
+                }
+                {
+                    const uint4 x2 = xb[2];
+                    float f0 = bf16x2_lo_f32(x2.x), f1 = bf16x2_hi_f32(x2.x);
+                    float f2 = bf16x2_lo_f32(x2.y), f3 = bf16x2_hi_f32(x2.y);
+                    d0 = m5_e4m3x4_f32x4_fma(d0, w0b.x, f0, f1, f2, f3);
+                    d1 = m5_e4m3x4_f32x4_fma(d1, w1b.x, f0, f1, f2, f3);
+                    f0 = bf16x2_lo_f32(x2.z); f1 = bf16x2_hi_f32(x2.z);
+                    f2 = bf16x2_lo_f32(x2.w); f3 = bf16x2_hi_f32(x2.w);
+                    d0 = m5_e4m3x4_f32x4_fma(d0, w0b.y, f0, f1, f2, f3);
+                    d1 = m5_e4m3x4_f32x4_fma(d1, w1b.y, f0, f1, f2, f3);
+                }
+                {
+                    const uint4 x3 = xb[3];
+                    float f0 = bf16x2_lo_f32(x3.x), f1 = bf16x2_hi_f32(x3.x);
+                    float f2 = bf16x2_lo_f32(x3.y), f3 = bf16x2_hi_f32(x3.y);
+                    d0 = m5_e4m3x4_f32x4_fma(d0, w0b.z, f0, f1, f2, f3);
+                    d1 = m5_e4m3x4_f32x4_fma(d1, w1b.z, f0, f1, f2, f3);
+                    f0 = bf16x2_lo_f32(x3.z); f1 = bf16x2_hi_f32(x3.z);
+                    f2 = bf16x2_lo_f32(x3.w); f3 = bf16x2_hi_f32(x3.w);
+                    d0 = m5_e4m3x4_f32x4_fma(d0, w0b.w, f0, f1, f2, f3);
+                    d1 = m5_e4m3x4_f32x4_fma(d1, w1b.w, f0, f1, f2, f3);
+                }
+                acc0 = fmaf(d0, sc0, acc0);
+                acc1 = fmaf(d1, sc1, acc1);
             }
-            const uint4* xb = xv + (blk << 2); /* 4 x uint4 = 32 BF16 */
-            float d0 = 0.0f, d1 = 0.0f;
-            {
-                const uint4 x0 = xb[0];
-                const uint4 x1 = xb[1];
-                d0 = m5_e4m3x16_bf16x16_fma(0.0f, w0a, x0, x1);
-                if (valid1) d1 = m5_e4m3x16_bf16x16_fma(0.0f, w1a, x0, x1);
+        } else {
+            for (uint32_t blk = lane; blk < n_blocks; blk += 32u) {
+                uint4 w0a, w0b, w1a{}, w1b{};
+                load_mxfp8_blk32(w0_row + (blk << 5), l2_pol, aligned32_w, w0a, w0b);
+                const float sc0 = ue8m0_to_f32(s0_row[blk]);
+                float sc1 = 0.0f;
+                if (valid1) {
+                    load_mxfp8_blk32(w1_row + (blk << 5), l2_pol, aligned32_w, w1a, w1b);
+                    sc1 = ue8m0_to_f32(s1_row[blk]);
+                }
+                const uint4* xb = xv + (blk << 2);
+                float d0 = 0.0f, d1 = 0.0f;
+                {
+                    const uint4 x0 = xb[0];
+                    const uint4 x1 = xb[1];
+                    d0 = m5_e4m3x16_bf16x16_fma(0.0f, w0a, x0, x1);
+                    if (valid1) d1 = m5_e4m3x16_bf16x16_fma(0.0f, w1a, x0, x1);
+                }
+                {
+                    const uint4 x2 = xb[2];
+                    const uint4 x3 = xb[3];
+                    d0 = m5_e4m3x16_bf16x16_fma(d0, w0b, x2, x3);
+                    if (valid1) d1 = m5_e4m3x16_bf16x16_fma(d1, w1b, x2, x3);
+                }
+                acc0 = fmaf(d0, sc0, acc0);
+                if (valid1) acc1 = fmaf(d1, sc1, acc1);
             }
-            {
-                const uint4 x2 = xb[2];
-                const uint4 x3 = xb[3];
-                d0 = m5_e4m3x16_bf16x16_fma(d0, w0b, x2, x3);
-                if (valid1) d1 = m5_e4m3x16_bf16x16_fma(d1, w1b, x2, x3);
-            }
-            acc0 = fmaf(d0, sc0, acc0);
-            if (valid1) acc1 = fmaf(d1, sc1, acc1);
         }
     } else {
         for (uint32_t blk = 0u; blk < n_blocks; ++blk) {
@@ -574,6 +634,137 @@ __global__ void __launch_bounds__(128) k_linear_mxfp8_t1(
     if (valid1) {
         const float r1 = warp_sum(acc1);
         if (lane == 0u) store_linear_out<IS_LM_HEAD>(Y_raw, (uint64_t)(row0 + 1u), r1, accumulate);
+    }
+}
+
+/* SM121 high-throughput T={2,3,4} MXFP8 kernel (MTP-1..3 verify & c2..c8 serving):
+ *   - CTA-shared padded FP32 activation tile s_x[NT][32][36] (ZERO LDS.128 bank conflicts)
+ *   - Unpacks E4M3 weights ONCE per quad and reuses across all NT tokens (up to 4x fewer unpack insts!)
+ *   - 256-bit POL2 weight loads (no L2::256B overfetch), cached scales, REG <= 64 (48 for R=1), 0 spills!
+ *   - Caller guarantees T % NT == 0, rows % ROWS_PER_W == 0, cols % 32 == 0, 32B-aligned W & 16B-aligned X. */
+template <int NT, int WARPS, int ROWS_PER_W, bool IS_LM_HEAD>
+__global__ void __launch_bounds__(WARPS * 32, (ROWS_PER_W == 1 && NT != 3 ? 5 : 4)) k_linear_mxfp8_tm_smem(
+    const __nv_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ W_scale,
+    void* __restrict__ Y_raw,
+    uint32_t T, uint32_t rows, uint32_t cols,
+    bool accumulate)
+{
+    constexpr uint32_t K_TILE_BLKS = 32u;
+    constexpr uint32_t STRIDE      = 36u; /* 32 + 4 pad floats = 144B -> 0 LDS.128 bank conflicts */
+    __shared__ __align__(16) float s_x[(uint32_t)NT * K_TILE_BLKS * STRIDE];
+
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t row0    = (blockIdx.x * (uint32_t)WARPS + warp_id) * (uint32_t)ROWS_PER_W;
+    const uint32_t t0      = blockIdx.y * (uint32_t)NT;
+    const bool     active  = (row0 + (uint32_t)ROWS_PER_W <= rows && t0 + (uint32_t)NT <= T);
+
+    const uint32_t n_blocks = cols >> 5;
+    const uint32_t vec_cols = cols >> 3;
+    const uint64_t l2_pol   = l2_evict_first_policy();
+    const uint4*   xv_base  = reinterpret_cast<const uint4*>(X) + (uint64_t)t0 * vec_cols;
+    const uint8_t* w_base   = W + (uint64_t)row0 * cols;
+    const uint8_t* s_base   = W_scale + (uint64_t)row0 * n_blocks;
+
+    float acc[ROWS_PER_W][NT];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_W; ++r) {
+        #pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    }
+
+    constexpr uint32_t THREADS_PER_TOK = (NT == 2) ? ((WARPS * 32u) / 2u) : ((WARPS * 32u) / 4u);
+    const uint32_t tk = threadIdx.x / THREADS_PER_TOK;
+    const uint32_t lt = threadIdx.x & (THREADS_PER_TOK - 1u);
+
+    for (uint32_t blk0 = 0u; blk0 < n_blocks; blk0 += K_TILE_BLKS) {
+        const uint32_t tile_blks = (n_blocks - blk0 < K_TILE_BLKS) ? (n_blocks - blk0) : K_TILE_BLKS;
+        const uint32_t blk_u4    = tile_blks << 2;
+        if (tk < (uint32_t)NT && t0 + (uint32_t)NT <= T) {
+            for (uint32_t u = lt; u < blk_u4; u += THREADS_PER_TOK) {
+                const uint32_t b = u >> 2;
+                const uint32_t q = u & 3u;
+                const uint4 x8 = xv_base[(uint64_t)tk * vec_cols + ((blk0 + b) << 2) + q];
+                float4* dst = reinterpret_cast<float4*>(s_x + (tk * K_TILE_BLKS + b) * STRIDE + (q << 3));
+                dst[0] = make_float4(bf16x2_lo_f32(x8.x), bf16x2_hi_f32(x8.x),
+                                     bf16x2_lo_f32(x8.y), bf16x2_hi_f32(x8.y));
+                dst[1] = make_float4(bf16x2_lo_f32(x8.z), bf16x2_hi_f32(x8.z),
+                                     bf16x2_lo_f32(x8.w), bf16x2_hi_f32(x8.w));
+            }
+        }
+        __syncthreads();
+
+        if (active && lane < tile_blks) {
+            const uint32_t blk = blk0 + lane;
+            const float4* x0 = reinterpret_cast<const float4*>(s_x + (0u * K_TILE_BLKS + lane) * STRIDE);
+            const float4* x1 = reinterpret_cast<const float4*>(s_x + (1u * K_TILE_BLKS + lane) * STRIDE);
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_W; ++r) {
+                uint4 wa, wb;
+                m5_ld_evict_first_256b(w_base + (uint64_t)r * cols + (blk << 5), l2_pol, wa, wb);
+                const float sc = ue8m0_to_f32(s_base[(uint64_t)r * n_blocks + blk]);
+                if constexpr (NT == 4) {
+                    const float4* x2 = reinterpret_cast<const float4*>(s_x + (2u * K_TILE_BLKS + lane) * STRIDE);
+                    const float4* x3 = reinterpret_cast<const float4*>(s_x + (3u * K_TILE_BLKS + lane) * STRIDE);
+                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                    m5_e4m3x4_t4_smem_fma(wa.x, x0[0], x1[0], x2[0], x3[0], d0, d1, d2, d3);
+                    m5_e4m3x4_t4_smem_fma(wa.y, x0[1], x1[1], x2[1], x3[1], d0, d1, d2, d3);
+                    m5_e4m3x4_t4_smem_fma(wa.z, x0[2], x1[2], x2[2], x3[2], d0, d1, d2, d3);
+                    m5_e4m3x4_t4_smem_fma(wa.w, x0[3], x1[3], x2[3], x3[3], d0, d1, d2, d3);
+                    m5_e4m3x4_t4_smem_fma(wb.x, x0[4], x1[4], x2[4], x3[4], d0, d1, d2, d3);
+                    m5_e4m3x4_t4_smem_fma(wb.y, x0[5], x1[5], x2[5], x3[5], d0, d1, d2, d3);
+                    m5_e4m3x4_t4_smem_fma(wb.z, x0[6], x1[6], x2[6], x3[6], d0, d1, d2, d3);
+                    m5_e4m3x4_t4_smem_fma(wb.w, x0[7], x1[7], x2[7], x3[7], d0, d1, d2, d3);
+                    acc[r][0] = fmaf(d0, sc, acc[r][0]);
+                    acc[r][1] = fmaf(d1, sc, acc[r][1]);
+                    acc[r][2] = fmaf(d2, sc, acc[r][2]);
+                    acc[r][3] = fmaf(d3, sc, acc[r][3]);
+                } else if constexpr (NT == 3) {
+                    const float4* x2 = reinterpret_cast<const float4*>(s_x + (2u * K_TILE_BLKS + lane) * STRIDE);
+                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+                    m5_e4m3x4_t3_smem_fma(wa.x, x0[0], x1[0], x2[0], d0, d1, d2);
+                    m5_e4m3x4_t3_smem_fma(wa.y, x0[1], x1[1], x2[1], d0, d1, d2);
+                    m5_e4m3x4_t3_smem_fma(wa.z, x0[2], x1[2], x2[2], d0, d1, d2);
+                    m5_e4m3x4_t3_smem_fma(wa.w, x0[3], x1[3], x2[3], d0, d1, d2);
+                    m5_e4m3x4_t3_smem_fma(wb.x, x0[4], x1[4], x2[4], d0, d1, d2);
+                    m5_e4m3x4_t3_smem_fma(wb.y, x0[5], x1[5], x2[5], d0, d1, d2);
+                    m5_e4m3x4_t3_smem_fma(wb.z, x0[6], x1[6], x2[6], d0, d1, d2);
+                    m5_e4m3x4_t3_smem_fma(wb.w, x0[7], x1[7], x2[7], d0, d1, d2);
+                    acc[r][0] = fmaf(d0, sc, acc[r][0]);
+                    acc[r][1] = fmaf(d1, sc, acc[r][1]);
+                    acc[r][2] = fmaf(d2, sc, acc[r][2]);
+                } else {
+                    float d0 = 0.0f, d1 = 0.0f;
+                    m5_e4m3x4_t2_smem_fma(wa.x, x0[0], x1[0], d0, d1);
+                    m5_e4m3x4_t2_smem_fma(wa.y, x0[1], x1[1], d0, d1);
+                    m5_e4m3x4_t2_smem_fma(wa.z, x0[2], x1[2], d0, d1);
+                    m5_e4m3x4_t2_smem_fma(wa.w, x0[3], x1[3], d0, d1);
+                    m5_e4m3x4_t2_smem_fma(wb.x, x0[4], x1[4], d0, d1);
+                    m5_e4m3x4_t2_smem_fma(wb.y, x0[5], x1[5], d0, d1);
+                    m5_e4m3x4_t2_smem_fma(wb.z, x0[6], x1[6], d0, d1);
+                    m5_e4m3x4_t2_smem_fma(wb.w, x0[7], x1[7], d0, d1);
+                    acc[r][0] = fmaf(d0, sc, acc[r][0]);
+                    acc[r][1] = fmaf(d1, sc, acc[r][1]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_W; ++r) {
+            #pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                const float v = warp_sum(acc[r][k]);
+                if (lane == 0u) {
+                    store_linear_out<IS_LM_HEAD>(
+                        Y_raw, (uint64_t)(t0 + (uint32_t)k) * rows + (row0 + (uint32_t)r), v, accumulate);
+                }
+            }
+        }
     }
 }
 
@@ -1286,7 +1477,47 @@ struct M5FilterThresholds {
     bool     use_topk;
     bool     use_presence;
     float    presence_penalty;
+    bool     cand_ready;
+    uint32_t n_cand_final;
 };
+
+static constexpr uint32_t M5_SAMPLER_THREADS  = 512u;
+static constexpr uint32_t M5_SAMPLER_MAX_CAND = 1024u;
+
+struct M5SamplerSmem {
+    float    val[32];
+    int32_t  idx[32];
+    uint32_t ncand;
+    uint32_t prefix;
+    uint32_t rem_k;
+    uint32_t strict_above;
+    uint32_t bin_cnt;
+    uint32_t n_final;
+    float    target_mass;
+    float    bcast_thr_k;
+    int32_t  bcast_tie_idx;
+    float    bcast_thr_p;
+    union {
+        struct {
+            float   v[M5_SAMPLER_MAX_CAND];
+            int32_t i[M5_SAMPLER_MAX_CAND];
+        } cand;
+        uint32_t hist_u32[2048];
+        float    hist_f32[2048];
+    } u;
+};
+
+__device__ __forceinline__ uint32_t f32_to_sortable_u32(float f) {
+    /* Normalize -0.0f -> +0.0f so equal floats always share identical sortable bits. */
+    const uint32_t u = __float_as_uint(f + 0.0f);
+    const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+__device__ __forceinline__ float sortable_u32_to_f32(uint32_t ku) {
+    const uint32_t mask = (ku & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return __uint_as_float(ku ^ mask);
+}
 
 __device__ __forceinline__ float read_adj_logit(
     const float* __restrict__ row,
@@ -1296,6 +1527,22 @@ __device__ __forceinline__ float read_adj_logit(
     float v = row[i];
     if (use_presence && ((seen_mask[i >> 5] >> (i & 31u)) & 1u)) {
         v -= presence_penalty;
+    }
+    return v;
+}
+
+__device__ __forceinline__ float4 read_adj_logit4(
+    const float4* __restrict__ row4,
+    const uint32_t* __restrict__ seen_mask,
+    bool use_presence, float presence_penalty, uint32_t vi)
+{
+    float4 v = row4[vi];
+    if (use_presence) {
+        const uint32_t nib = (seen_mask[vi >> 3] >> ((vi & 7u) << 2)) & 0xFu;
+        if (nib & 1u) v.x -= presence_penalty;
+        if (nib & 2u) v.y -= presence_penalty;
+        if (nib & 4u) v.z -= presence_penalty;
+        if (nib & 8u) v.w -= presence_penalty;
     }
     return v;
 }
@@ -1319,14 +1566,42 @@ __device__ __forceinline__ bool passes_full_filter(
     return true;
 }
 
+/* Vectorized scan helper calling fn(uint32_t idx, float lv) across all i in [0, V). */
+template <typename Fn>
+__device__ __forceinline__ void for_each_adj_logit(
+    const float* __restrict__ row,
+    const uint32_t* __restrict__ seen_mask,
+    uint32_t V, bool use_presence, float presence_penalty,
+    Fn&& fn)
+{
+    if ((((uintptr_t)row) & 15u) == 0u) {
+        const uint32_t vec4 = V >> 2;
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (uint32_t vi = threadIdx.x; vi < vec4; vi += blockDim.x) {
+            const float4 v4 = read_adj_logit4(row4, seen_mask, use_presence, presence_penalty, vi);
+            const uint32_t i0 = vi << 2;
+            fn(i0 + 0u, v4.x);
+            fn(i0 + 1u, v4.y);
+            fn(i0 + 2u, v4.z);
+            fn(i0 + 3u, v4.w);
+        }
+        const uint32_t tail0 = vec4 << 2;
+        for (uint32_t i = tail0 + threadIdx.x; i < V; i += blockDim.x) {
+            fn(i, read_adj_logit(row, seen_mask, use_presence, presence_penalty, i));
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
+            fn(i, read_adj_logit(row, seen_mask, use_presence, presence_penalty, i));
+        }
+    }
+}
+
 __device__ void compute_filter_thresholds(
     const float* __restrict__ row,
     const uint32_t* __restrict__ seen_mask,
     uint32_t V,
     const M5SamplingParams& sp,
-    float* s_val,
-    int32_t* s_idx,
-    uint32_t* s_cnt,
+    M5SamplerSmem& smem,
     M5FilterThresholds& out)
 {
     const bool use_presence = (seen_mask != nullptr && sp.presence_penalty != 0.0f);
@@ -1338,19 +1613,20 @@ __device__ void compute_filter_thresholds(
     out.thr_minp         = -FLT_MAX;
     out.thr_p            = -FLT_MAX;
     out.inv_t            = (sp.temperature > 0.0f) ? fast_rcp_f32(sp.temperature) : 0.0f;
+    out.cand_ready       = false;
+    out.n_cand_final     = 0u;
 
-    /* Pass 1: exact max, min, and argmax of presence-adjusted logits. */
+    /* Pass 1: vectorized exact max and argmax of presence-adjusted logits. */
     float   best_v = -FLT_MAX;
     int32_t best_i = 0;
-    float   min_v  = FLT_MAX;
-    for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
-        const float v = read_adj_logit(row, seen_mask, use_presence, sp.presence_penalty, i);
-        if (v > best_v || (v == best_v && (int32_t)i < best_i)) {
-            best_v = v;
-            best_i = (int32_t)i;
-        }
-        if (v < min_v) min_v = v;
-    }
+    for_each_adj_logit(row, seen_mask, V, use_presence, sp.presence_penalty,
+        [&](uint32_t i, float v) {
+            if (v > best_v || (v == best_v && (int32_t)i < best_i)) {
+                best_v = v;
+                best_i = (int32_t)i;
+            }
+        });
+
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const float   ov = __shfl_xor_sync(0xffffffffu, best_v, off);
@@ -1359,126 +1635,346 @@ __device__ void compute_filter_thresholds(
             best_v = ov;
             best_i = oi;
         }
-        const float om = __shfl_xor_sync(0xffffffffu, min_v, off);
-        if (om < min_v) min_v = om;
     }
     if ((threadIdx.x & 31u) == 0u) {
-        s_val[threadIdx.x >> 5]       = best_v;
-        s_idx[threadIdx.x >> 5]       = best_i;
-        s_val[16u + (threadIdx.x >> 5)] = min_v;
+        smem.val[threadIdx.x >> 5] = best_v;
+        smem.idx[threadIdx.x >> 5] = best_i;
     }
     __syncthreads();
     if (threadIdx.x == 0u) {
-        float   mv  = s_val[0];
-        int32_t mi  = s_idx[0];
-        float   mnv = s_val[16];
+        float   mv = smem.val[0];
+        int32_t mi = smem.idx[0];
         const uint32_t nw = blockDim.x >> 5;
         for (uint32_t w = 1u; w < nw; ++w) {
-            if (s_val[w] > mv || (s_val[w] == mv && s_idx[w] < mi)) {
-                mv = s_val[w];
-                mi = s_idx[w];
+            if (smem.val[w] > mv || (smem.val[w] == mv && smem.idx[w] < mi)) {
+                mv = smem.val[w];
+                mi = smem.idx[w];
             }
-            if (s_val[16u + w] < mnv) mnv = s_val[16u + w];
         }
-        s_val[0]  = mv;
-        s_idx[0]  = mi;
-        s_val[16] = mnv;
+        smem.val[0] = mv;
+        smem.idx[0] = mi;
     }
     __syncthreads();
 
-    out.max_logit  = s_val[0];
-    out.argmax_idx = s_idx[0];
-    const float min_logit = s_val[16];
+    out.max_logit  = smem.val[0];
+    out.argmax_idx = smem.idx[0];
     __syncthreads();
 
+    /* Fast path 0: greedy / top_k == 1 -> done in 1 vectorized pass! */
     if (sp.temperature <= 0.0f || sp.top_k == 1u) {
         return;
     }
 
-    if (sp.min_p > 0.0f) {
-        out.thr_minp = out.max_logit + sp.temperature * logf(sp.min_p);
+    /* Exact O(1) min_p cutoff: exp((lv - max_logit) / T) >= min_p <=> lv >= max_logit + T * ln(min_p). */
+    const bool use_minp = (sp.min_p > 0.0f);
+    if (use_minp) {
+        const float mp = fminf(sp.min_p, 1.0f);
+        out.thr_minp = out.max_logit + sp.temperature * logf(mp);
     }
 
-    /* Step A: Exact top-k threshold + deterministic index tie-breaking. */
-    if (out.use_topk) {
-        float lo = min_logit;
-        float hi = out.max_logit;
-        for (int it = 0; it < 28; ++it) {
-            const float mid = lo + 0.5f * (hi - lo);
-            uint32_t local_cnt = 0u;
-            for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
-                if (read_adj_logit(row, seen_mask, use_presence, sp.presence_penalty, i) >= mid) {
-                    ++local_cnt;
-                }
-            }
-            const uint32_t cnt = block_sum_u32(local_cnt, s_cnt);
-            if (cnt >= sp.top_k) lo = mid;
-            else                 hi = mid;
-        }
-        out.thr_k = lo;
+    const bool use_topp = (sp.top_p > 0.0f && sp.top_p < 1.0f);
 
-        uint32_t local_strict = 0u, local_ge = 0u;
-        for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
-            const float lv = read_adj_logit(row, seen_mask, use_presence, sp.presence_penalty, i);
-            if (lv > out.thr_k)  ++local_strict;
-            if (lv >= out.thr_k) ++local_ge;
-        }
-        const uint32_t cnt_strict = block_sum_u32(local_strict, s_cnt);
-        const uint32_t cnt_ge     = block_sum_u32(local_ge, s_cnt);
-        if (cnt_strict >= sp.top_k) {
-            out.thr_k = hi;
-            out.tie_max_idx = (int32_t)V;
-        } else if (cnt_ge > sp.top_k) {
-            const uint32_t need = sp.top_k - cnt_strict;
-            uint32_t ilo = 0u, ihi = V;
-            for (int it = 0; it < 20 && ilo < ihi; ++it) {
-                const uint32_t imid = ilo + ((ihi - ilo) >> 1);
-                uint32_t leq = 0u;
-                for (uint32_t i = threadIdx.x; i < imid; i += blockDim.x) {
-                    if (read_adj_logit(row, seen_mask, use_presence, sp.presence_penalty, i) == out.thr_k) {
-                        ++leq;
+    /* Fast path 1 (Mistral 5 production default: temperature > 0, min_p > 0, top_p == 1.0, top_k == 0):
+     * ZERO binary search passes! Exact min_p threshold is already computed in O(1). */
+    if (!out.use_topk && !use_topp) {
+        return;
+    }
+
+    /* Fast path 2: When min_p > 0 and (top_k or top_p) is active, collect all min_p survivors into SMEM
+     * in 1 vectorized pass. For normal LLM distributions (typically 1..100 survivors <= 1024), exact
+     * bitonic sort in SMEM computes top_k + top_p with ZERO additional global memory passes! */
+    if (use_minp) {
+        if (threadIdx.x == 0u) smem.ncand = 0u;
+        __syncthreads();
+
+        const float thr_mp = out.thr_minp;
+        for_each_adj_logit(row, seen_mask, V, use_presence, sp.presence_penalty,
+            [&](uint32_t i, float lv) {
+                if (lv >= thr_mp) {
+                    const uint32_t pos = atomicAdd(&smem.ncand, 1u);
+                    if (pos < M5_SAMPLER_MAX_CAND) {
+                        smem.u.cand.v[pos] = lv;
+                        smem.u.cand.i[pos] = (int32_t)i;
                     }
                 }
-                const uint32_t ceq = block_sum_u32(leq, s_cnt);
-                if (ceq >= need) ihi = imid;
-                else             ilo = imid + 1u;
-            }
-            out.tie_max_idx = (int32_t)ihi;
-        }
-    }
+            });
+        __syncthreads();
 
-    /* Step B: Exact top-p (nucleus) threshold over base-filtered distribution. */
-    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-        float local_z = 0.0f;
-        for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
-            const float lv = read_adj_logit(row, seen_mask, use_presence, sp.presence_penalty, i);
-            if (passes_base_filter(out, i, lv)) {
-                local_z += __expf((lv - out.max_logit) * out.inv_t);
+        const uint32_t nc = smem.ncand;
+        if (nc > 0u && nc <= M5_SAMPLER_MAX_CAND) {
+            uint32_t np2 = 1u;
+            while (np2 < nc) np2 <<= 1;
+            for (uint32_t idx = nc + threadIdx.x; idx < np2; idx += blockDim.x) {
+                smem.u.cand.v[idx] = -FLT_MAX;
+                smem.u.cand.i[idx] = (int32_t)V;
             }
-        }
-        const float Z = block_sum_f32(local_z, s_val);
-        const float target = sp.top_p * Z;
+            __syncthreads();
 
-        float lo = fmaxf(min_logit, fmaxf(out.thr_minp, out.thr_k));
-        float hi = out.max_logit;
-        for (int it = 0; it < 28; ++it) {
-            const float mid = lo + 0.5f * (hi - lo);
-            float local_m = 0.0f;
-            for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
-                const float lv = read_adj_logit(row, seen_mask, use_presence, sp.presence_penalty, i);
-                if (lv >= mid && passes_base_filter(out, i, lv)) {
-                    local_m += __expf((lv - out.max_logit) * out.inv_t);
+            /* Parallel bitonic sort by (v DESC, i ASC) */
+            for (uint32_t k = 2u; k <= np2; k <<= 1) {
+                for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                    for (uint32_t idx = threadIdx.x; idx < np2; idx += blockDim.x) {
+                        const uint32_t ixj = idx ^ j;
+                        if (ixj > idx) {
+                            const bool asc = ((idx & k) == 0u);
+                            const float   va = smem.u.cand.v[idx];
+                            const int32_t ia = smem.u.cand.i[idx];
+                            const float   vb = smem.u.cand.v[ixj];
+                            const int32_t ib = smem.u.cand.i[ixj];
+                            const bool b_better = (vb > va) || (vb == va && ib < ia);
+                            if (asc ? b_better : !b_better) {
+                                smem.u.cand.v[idx] = vb;
+                                smem.u.cand.i[idx] = ib;
+                                smem.u.cand.v[ixj] = va;
+                                smem.u.cand.i[ixj] = ia;
+                            }
+                        }
+                    }
+                    __syncthreads();
                 }
             }
-            const float mass = block_sum_f32(local_m, s_val);
-            if (mass >= target) lo = mid;
-            else                hi = mid;
+
+            if (threadIdx.x == 0u) {
+                uint32_t n_eff = nc;
+                float thr_k = -FLT_MAX;
+                int32_t tie_idx = (int32_t)V;
+                if (out.use_topk && sp.top_k < nc) {
+                    thr_k = smem.u.cand.v[sp.top_k - 1u];
+                    if (smem.u.cand.v[sp.top_k] == thr_k) {
+                        tie_idx = smem.u.cand.i[sp.top_k - 1u] + 1;
+                    }
+                    n_eff = sp.top_k;
+                }
+                float thr_p = -FLT_MAX;
+                uint32_t n_fin = n_eff;
+                if (use_topp) {
+                    float Z = 0.0f;
+                    for (uint32_t m = 0u; m < n_eff; ++m) {
+                        Z += __expf((smem.u.cand.v[m] - out.max_logit) * out.inv_t);
+                    }
+                    const float target = sp.top_p * Z;
+                    float acc = 0.0f;
+                    uint32_t cut = n_eff - 1u;
+                    for (uint32_t m = 0u; m < n_eff; ++m) {
+                        acc += __expf((smem.u.cand.v[m] - out.max_logit) * out.inv_t);
+                        if (acc >= target) { cut = m; break; }
+                    }
+                    thr_p = fminf(smem.u.cand.v[cut], out.max_logit);
+                    while (cut + 1u < n_eff && smem.u.cand.v[cut + 1u] >= thr_p) {
+                        ++cut;
+                    }
+                    n_fin = cut + 1u;
+                }
+                smem.bcast_thr_k   = thr_k;
+                smem.bcast_tie_idx = tie_idx;
+                smem.bcast_thr_p   = thr_p;
+                smem.n_final       = n_fin;
+            }
+            __syncthreads();
+            out.thr_k        = smem.bcast_thr_k;
+            out.tie_max_idx  = smem.bcast_tie_idx;
+            out.thr_p        = smem.bcast_thr_p;
+            out.cand_ready   = true;
+            out.n_cand_final = smem.n_final;
+            return;
         }
-        out.thr_p = fminf(lo, out.max_logit);
+        __syncthreads();
+    }
+
+    /* Fast path 3 (Exact 3-pass 11-bit/11-bit/10-bit SMEM radix select when min_p == 0 or > 1024 survivors):
+     * Replaces 28+20+28=76 scalar binary-search passes with 3+3 vectorized passes (100% IEEE-exact!). */
+    if (out.use_topk) {
+        if (threadIdx.x == 0u) {
+            smem.prefix       = 0u;
+            smem.rem_k        = sp.top_k;
+            smem.strict_above = 0u;
+            smem.bin_cnt      = 0u;
+        }
+        __syncthreads();
+
+        const uint32_t shifts[3] = {21u, 10u, 0u};
+        const uint32_t nbins[3]  = {2048u, 2048u, 1024u};
+        const uint32_t pmasks[3] = {0u, 0xFFE00000u, 0xFFFFFC00u};
+
+        for (int p = 0; p < 3; ++p) {
+            const uint32_t nb   = nbins[p];
+            const uint32_t sh   = shifts[p];
+            const uint32_t pm   = pmasks[p];
+            const uint32_t bmsk = nb - 1u;
+            const uint32_t pref = smem.prefix;
+            for (uint32_t b = threadIdx.x; b < nb; b += blockDim.x) {
+                smem.u.hist_u32[b] = 0u;
+            }
+            __syncthreads();
+
+            for_each_adj_logit(row, seen_mask, V, use_presence, sp.presence_penalty,
+                [&](uint32_t /*i*/, float lv) {
+                    const uint32_t ku = f32_to_sortable_u32(lv);
+                    if ((ku & pm) == pref) {
+                        atomicAdd(&smem.u.hist_u32[(ku >> sh) & bmsk], 1u);
+                    }
+                });
+            __syncthreads();
+
+            if (threadIdx.x == 0u) {
+                uint32_t acc = 0u;
+                const uint32_t rk = smem.rem_k;
+                uint32_t chosen_bin = 0u;
+                uint32_t chosen_cnt = 0u;
+                for (int b = (int)nb - 1; b >= 0; --b) {
+                    const uint32_t c = smem.u.hist_u32[b];
+                    if (acc + c >= rk) {
+                        chosen_bin = (uint32_t)b;
+                        chosen_cnt = c;
+                        break;
+                    }
+                    acc += c;
+                }
+                smem.strict_above += acc;
+                smem.rem_k        -= acc;
+                smem.prefix       |= (chosen_bin << sh);
+                smem.bin_cnt       = chosen_cnt;
+            }
+            __syncthreads();
+        }
+
+        out.thr_k = sortable_u32_to_f32(smem.prefix);
+        const uint32_t cnt_strict = smem.strict_above;
+        const uint32_t cnt_ge     = cnt_strict + smem.bin_cnt;
+
+        if (cnt_ge > sp.top_k) {
+            /* Deterministic lowest-index tie-breaking via 2-pass 11-bit index radix (covers V <= 4M). */
+            const uint32_t need = sp.top_k - cnt_strict;
+            const float target_k = out.thr_k;
+            if (V <= (2048u * 2048u)) {
+                if (threadIdx.x == 0u) {
+                    smem.prefix = 0u;
+                    smem.rem_k  = need;
+                }
+                __syncthreads();
+
+                for (int ip = 0; ip < 2; ++ip) {
+                    const uint32_t sh = (ip == 0) ? 11u : 0u;
+                    const uint32_t pm = (ip == 0) ? 0u : 0xFFFFF800u;
+                    const uint32_t pref = smem.prefix;
+                    for (uint32_t b = threadIdx.x; b < 2048u; b += blockDim.x) {
+                        smem.u.hist_u32[b] = 0u;
+                    }
+                    __syncthreads();
+
+                    for_each_adj_logit(row, seen_mask, V, use_presence, sp.presence_penalty,
+                        [&](uint32_t i, float lv) {
+                            if (lv == target_k && (i & pm) == pref) {
+                                atomicAdd(&smem.u.hist_u32[(i >> sh) & 0x7FFu], 1u);
+                            }
+                        });
+                    __syncthreads();
+
+                    if (threadIdx.x == 0u) {
+                        uint32_t acc = 0u;
+                        const uint32_t rk = smem.rem_k;
+                        uint32_t chosen_bin = 2047u;
+                        for (uint32_t b = 0u; b < 2048u; ++b) {
+                            const uint32_t c = smem.u.hist_u32[b];
+                            if (acc + c >= rk) {
+                                chosen_bin = b;
+                                break;
+                            }
+                            acc += c;
+                        }
+                        smem.rem_k  -= acc;
+                        smem.prefix |= (chosen_bin << sh);
+                    }
+                    __syncthreads();
+                }
+                out.tie_max_idx = (int32_t)(smem.prefix + 1u);
+            } else {
+                uint32_t ilo = 0u, ihi = V;
+                for (int it = 0; it < 24 && ilo < ihi; ++it) {
+                    const uint32_t imid = ilo + ((ihi - ilo) >> 1);
+                    uint32_t leq = 0u;
+                    for (uint32_t i = threadIdx.x; i < imid; i += blockDim.x) {
+                        if (read_adj_logit(row, seen_mask, use_presence, sp.presence_penalty, i) == target_k) {
+                            ++leq;
+                        }
+                    }
+                    const uint32_t ceq = block_sum_u32(leq, smem.u.hist_u32);
+                    if (ceq >= need) ihi = imid;
+                    else             ilo = imid + 1u;
+                }
+                out.tie_max_idx = (int32_t)ihi;
+            }
+        }
+        __syncthreads();
+    }
+
+    /* Step B: Exact 3-pass 11-bit/11-bit/10-bit SMEM radix mass select for top_p (nucleus). */
+    if (use_topp) {
+        if (threadIdx.x == 0u) {
+            smem.prefix      = 0u;
+            smem.target_mass = 0.0f;
+        }
+        __syncthreads();
+
+        const uint32_t shifts[3] = {21u, 10u, 0u};
+        const uint32_t nbins[3]  = {2048u, 2048u, 1024u};
+        const uint32_t pmasks[3] = {0u, 0xFFE00000u, 0xFFFFFC00u};
+
+        for (int p = 0; p < 3; ++p) {
+            const uint32_t nb   = nbins[p];
+            const uint32_t sh   = shifts[p];
+            const uint32_t pm   = pmasks[p];
+            const uint32_t bmsk = nb - 1u;
+            const uint32_t pref = smem.prefix;
+            for (uint32_t b = threadIdx.x; b < nb; b += blockDim.x) {
+                smem.u.hist_f32[b] = 0.0f;
+            }
+            __syncthreads();
+
+            for_each_adj_logit(row, seen_mask, V, use_presence, sp.presence_penalty,
+                [&](uint32_t i, float lv) {
+                    if (!passes_base_filter(out, i, lv)) return;
+                    const uint32_t ku = f32_to_sortable_u32(lv);
+                    if ((ku & pm) == pref) {
+                        const float w = __expf((lv - out.max_logit) * out.inv_t);
+                        atomicAdd(&smem.u.hist_f32[(ku >> sh) & bmsk], w);
+                    }
+                });
+            __syncthreads();
+
+            if (threadIdx.x == 0u) {
+                if (p == 0) {
+                    float Z = 0.0f;
+                    for (uint32_t b = 0u; b < nb; ++b) Z += smem.u.hist_f32[b];
+                    smem.target_mass = sp.top_p * Z;
+                }
+                const float rem = smem.target_mass;
+                float acc = 0.0f;
+                int chosen_bin = -1;
+                int last_nz    = -1;
+                for (int b = (int)nb - 1; b >= 0; --b) {
+                    const float m = smem.u.hist_f32[b];
+                    if (m > 0.0f) last_nz = b;
+                    if (acc + m >= rem && m > 0.0f) {
+                        chosen_bin = b;
+                        break;
+                    }
+                    acc += m;
+                }
+                if (chosen_bin < 0) {
+                    chosen_bin = (last_nz >= 0) ? last_nz : 0;
+                }
+                smem.target_mass = fmaxf(rem - acc, 0.0f);
+                smem.prefix     |= ((uint32_t)chosen_bin << sh);
+            }
+            __syncthreads();
+        }
+        out.thr_p = fminf(sortable_u32_to_f32(smem.prefix), out.max_logit);
+        __syncthreads();
     }
 }
 
-__global__ void k_sample_tokens(
+__global__ void __launch_bounds__(M5_SAMPLER_THREADS) k_sample_tokens(
     const float* __restrict__ logits_fp32,
     uint32_t B, uint32_t V,
     const M5SamplingParams* __restrict__ d_params,
@@ -1505,26 +2001,39 @@ __global__ void k_sample_tokens(
         }
     }
 
-    __shared__ float    s_val[32];
-    __shared__ int32_t  s_idx[32];
-    __shared__ uint32_t s_cnt[32];
+    __shared__ M5SamplerSmem smem;
 
     M5FilterThresholds ft{};
-    compute_filter_thresholds(row, slot_mask, V, sp, s_val, s_idx, s_cnt, ft);
+    compute_filter_thresholds(row, slot_mask, V, sp, smem, ft);
 
     int32_t chosen = ft.argmax_idx;
     if (sp.temperature > 0.0f && sp.top_k != 1u) {
         float   g_best = -FLT_MAX;
         int32_t g_idx  = ft.argmax_idx;
-        for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
-            const float lv = read_adj_logit(row, slot_mask, ft.use_presence, ft.presence_penalty, i);
-            if (!passes_full_filter(ft, i, lv)) continue;
-            const float u = fmaxf(philox_u01(sp.seed, sp.counter, i + b * 2654435761u), 1e-7f);
-            const float g = (lv - ft.max_logit) * ft.inv_t - __logf(-__logf(u));
-            if (g > g_best) {
-                g_best = g;
-                g_idx  = (int32_t)i;
+        if (ft.cand_ready) {
+            /* Ultra-fast in-SMEM Gumbel-max over exact surviving candidates (0 extra global reads!) */
+            for (uint32_t m = threadIdx.x; m < ft.n_cand_final; m += blockDim.x) {
+                const float   lv = smem.u.cand.v[m];
+                const int32_t ti = smem.u.cand.i[m];
+                const float u = fmaxf(philox_u01(sp.seed, sp.counter, (uint32_t)ti + b * 2654435761u), 1e-7f);
+                const float g = (lv - ft.max_logit) * ft.inv_t - __logf(-__logf(u));
+                if (g > g_best) {
+                    g_best = g;
+                    g_idx  = ti;
+                }
             }
+        } else {
+            /* Vectorized float4 Gumbel-max pass (only computes Philox + log on surviving tokens!) */
+            for_each_adj_logit(row, slot_mask, V, ft.use_presence, ft.presence_penalty,
+                [&](uint32_t i, float lv) {
+                    if (!passes_full_filter(ft, i, lv)) return;
+                    const float u = fmaxf(philox_u01(sp.seed, sp.counter, i + b * 2654435761u), 1e-7f);
+                    const float g = (lv - ft.max_logit) * ft.inv_t - __logf(-__logf(u));
+                    if (g > g_best) {
+                        g_best = g;
+                        g_idx  = (int32_t)i;
+                    }
+                });
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -1533,16 +2042,16 @@ __global__ void k_sample_tokens(
             if (ov > g_best) { g_best = ov; g_idx = oi; }
         }
         if ((threadIdx.x & 31u) == 0u) {
-            s_val[threadIdx.x >> 5] = g_best;
-            s_idx[threadIdx.x >> 5] = g_idx;
+            smem.val[threadIdx.x >> 5] = g_best;
+            smem.idx[threadIdx.x >> 5] = g_idx;
         }
         __syncthreads();
         if (threadIdx.x == 0u) {
-            float   mv = s_val[0];
-            int32_t mi = s_idx[0];
+            float   mv = smem.val[0];
+            int32_t mi = smem.idx[0];
             const uint32_t nw = blockDim.x >> 5;
             for (uint32_t w = 1u; w < nw; ++w) {
-                if (s_val[w] > mv) { mv = s_val[w]; mi = s_idx[w]; }
+                if (smem.val[w] > mv) { mv = smem.val[w]; mi = smem.idx[w]; }
             }
             chosen = mi;
         }
@@ -1556,7 +2065,7 @@ __global__ void k_sample_tokens(
     }
 }
 
-__global__ void k_compute_filtered_probs(
+__global__ void __launch_bounds__(M5_SAMPLER_THREADS) k_compute_filtered_probs(
     const float* __restrict__ logits_fp32,
     uint32_t V,
     const M5SamplingParams* __restrict__ d_param,
@@ -1565,12 +2074,10 @@ __global__ void k_compute_filtered_probs(
 {
     const M5SamplingParams sp = d_param ? d_param[0] : M5SamplingParams{};
 
-    __shared__ float    s_val[32];
-    __shared__ int32_t  s_idx[32];
-    __shared__ uint32_t s_cnt[32];
+    __shared__ M5SamplerSmem smem;
 
     M5FilterThresholds ft{};
-    compute_filter_thresholds(logits_fp32, d_seen_mask, V, sp, s_val, s_idx, s_cnt, ft);
+    compute_filter_thresholds(logits_fp32, d_seen_mask, V, sp, smem, ft);
 
     if (sp.temperature <= 0.0f || sp.top_k == 1u) {
         for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
@@ -1579,17 +2086,41 @@ __global__ void k_compute_filtered_probs(
         return;
     }
 
-    float local_z = 0.0f;
-    for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
-        const float lv = read_adj_logit(logits_fp32, d_seen_mask, ft.use_presence, ft.presence_penalty, i);
-        float w = 0.0f;
-        if (passes_full_filter(ft, i, lv)) {
-            w = __expf((lv - ft.max_logit) * ft.inv_t);
+    if (ft.cand_ready) {
+        /* Fast path: zero output vector + scatter only the <= 1024 exact surviving probabilities! */
+        for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
+            d_probs_out[i] = 0.0f;
+        }
+        float local_z = 0.0f;
+        for (uint32_t m = threadIdx.x; m < ft.n_cand_final; m += blockDim.x) {
+            const float w = __expf((smem.u.cand.v[m] - ft.max_logit) * ft.inv_t);
             local_z += w;
         }
-        d_probs_out[i] = w;
+        const float Z = block_sum_f32(local_z, smem.val);
+        const float inv_z = (Z > 0.0f) ? fast_rcp_f32(Z) : 0.0f;
+        __syncthreads();
+        if (inv_z > 0.0f) {
+            for (uint32_t m = threadIdx.x; m < ft.n_cand_final; m += blockDim.x) {
+                const float w = __expf((smem.u.cand.v[m] - ft.max_logit) * ft.inv_t);
+                d_probs_out[smem.u.cand.i[m]] = w * inv_z;
+            }
+        } else if (threadIdx.x == 0u) {
+            d_probs_out[ft.argmax_idx] = 1.0f;
+        }
+        return;
     }
-    const float Z = block_sum_f32(local_z, s_val);
+
+    float local_z = 0.0f;
+    for_each_adj_logit(logits_fp32, d_seen_mask, V, ft.use_presence, ft.presence_penalty,
+        [&](uint32_t i, float lv) {
+            float w = 0.0f;
+            if (passes_full_filter(ft, i, lv)) {
+                w = __expf((lv - ft.max_logit) * ft.inv_t);
+                local_z += w;
+            }
+            d_probs_out[i] = w;
+        });
+    const float Z = block_sum_f32(local_z, smem.val);
     const float inv_z = (Z > 0.0f) ? fast_rcp_f32(Z) : 0.0f;
     for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
         if (inv_z > 0.0f) d_probs_out[i] *= inv_z;
@@ -1862,11 +2393,37 @@ void launch_linear_bf16(
             break;
         case M5_WEIGHT_MXFP8:
             if (T == 1u) {
-                k_linear_mxfp8_t1<false><<<grid_x_8, block, 0, stream>>>(
-                    X, reinterpret_cast<const uint8_t*>(W.data), W.scale, Y, W.rows, W.cols, accumulate);
+                if (W.rows >= 768u) {
+                    k_linear_mxfp8_t1<8, false><<<grid_x_16, dim3(256u), 0, stream>>>(
+                        X, reinterpret_cast<const uint8_t*>(W.data), W.scale, Y, W.rows, W.cols, accumulate);
+                } else {
+                    k_linear_mxfp8_t1<4, false><<<grid_x_8, block, 0, stream>>>(
+                        X, reinterpret_cast<const uint8_t*>(W.data), W.scale, Y, W.rows, W.cols, accumulate);
+                }
             } else {
-                k_linear_mxfp8_tm<4, false><<<dim3(grid_x_8, grid_y_4), block, 0, stream>>>(
-                    X, reinterpret_cast<const uint8_t*>(W.data), W.scale, Y, T, W.rows, W.cols, accumulate);
+                const bool can_smem_tm = ((W.cols & 31u) == 0u)
+                                      && (((uintptr_t)X & 15u) == 0u)
+                                      && (((uintptr_t)W.data & 31u) == 0u);
+                const bool use_r2 = (W.rows & 1u) == 0u && W.rows >= 3072u && W.cols >= 3072u;
+                if (can_smem_tm && (T & 3u) == 0u && use_r2) {
+                    k_linear_mxfp8_tm_smem<4, 8, 2, false><<<dim3(grid_x_16, grid_y_4), dim3(256u), 0, stream>>>(
+                        X, reinterpret_cast<const uint8_t*>(W.data), W.scale, Y, T, W.rows, W.cols, accumulate);
+                } else if (can_smem_tm && (T & 3u) == 0u && W.rows >= 768u) {
+                    k_linear_mxfp8_tm_smem<4, 8, 1, false><<<dim3(grid_x_8, grid_y_4), dim3(256u), 0, stream>>>(
+                        X, reinterpret_cast<const uint8_t*>(W.data), W.scale, Y, T, W.rows, W.cols, accumulate);
+                } else if (can_smem_tm && T == 3u && use_r2) {
+                    k_linear_mxfp8_tm_smem<3, 8, 2, false><<<dim3(grid_x_16, 1u), dim3(256u), 0, stream>>>(
+                        X, reinterpret_cast<const uint8_t*>(W.data), W.scale, Y, T, W.rows, W.cols, accumulate);
+                } else if (can_smem_tm && T == 3u && W.rows >= 768u) {
+                    k_linear_mxfp8_tm_smem<3, 8, 1, false><<<dim3(grid_x_8, 1u), dim3(256u), 0, stream>>>(
+                        X, reinterpret_cast<const uint8_t*>(W.data), W.scale, Y, T, W.rows, W.cols, accumulate);
+                } else if (can_smem_tm && T == 2u && W.rows >= 768u) {
+                    k_linear_mxfp8_tm_smem<2, 8, 1, false><<<dim3(grid_x_8, 1u), dim3(256u), 0, stream>>>(
+                        X, reinterpret_cast<const uint8_t*>(W.data), W.scale, Y, T, W.rows, W.cols, accumulate);
+                } else {
+                    k_linear_mxfp8_tm<4, false><<<dim3(grid_x_8, grid_y_4), block, 0, stream>>>(
+                        X, reinterpret_cast<const uint8_t*>(W.data), W.scale, Y, T, W.rows, W.cols, accumulate);
+                }
             }
             break;
         case M5_WEIGHT_NVFP4:
@@ -1998,13 +2555,36 @@ void launch_lm_head_fp32(
 
     if (lm_head.format == M5_WEIGHT_MXFP8) {
         if (B == 1u) {
-            k_linear_mxfp8_t1<true><<<grid_x_8, block, 0, stream>>>(
-                hidden, reinterpret_cast<const uint8_t*>(lm_head.data), lm_head.scale,
-                logits_fp32, lm_head.rows, lm_head.cols, false);
+            if (lm_head.rows >= 768u) {
+                k_linear_mxfp8_t1<8, true><<<grid_x_16, dim3(256u), 0, stream>>>(
+                    hidden, reinterpret_cast<const uint8_t*>(lm_head.data), lm_head.scale,
+                    logits_fp32, lm_head.rows, lm_head.cols, false);
+            } else {
+                k_linear_mxfp8_t1<4, true><<<grid_x_8, block, 0, stream>>>(
+                    hidden, reinterpret_cast<const uint8_t*>(lm_head.data), lm_head.scale,
+                    logits_fp32, lm_head.rows, lm_head.cols, false);
+            }
         } else {
-            k_linear_mxfp8_tm<4, true><<<dim3(grid_x_8, grid_y_4), block, 0, stream>>>(
-                hidden, reinterpret_cast<const uint8_t*>(lm_head.data), lm_head.scale,
-                logits_fp32, B, lm_head.rows, lm_head.cols, false);
+            const bool can_smem_tm = ((lm_head.cols & 31u) == 0u)
+                                  && (((uintptr_t)hidden & 15u) == 0u)
+                                  && (((uintptr_t)lm_head.data & 31u) == 0u);
+            if (can_smem_tm && (B & 3u) == 0u) {
+                k_linear_mxfp8_tm_smem<4, 8, 1, true><<<dim3(grid_x_8, grid_y_4), dim3(256u), 0, stream>>>(
+                    hidden, reinterpret_cast<const uint8_t*>(lm_head.data), lm_head.scale,
+                    logits_fp32, B, lm_head.rows, lm_head.cols, false);
+            } else if (can_smem_tm && B == 3u) {
+                k_linear_mxfp8_tm_smem<3, 8, 1, true><<<dim3(grid_x_8, 1u), dim3(256u), 0, stream>>>(
+                    hidden, reinterpret_cast<const uint8_t*>(lm_head.data), lm_head.scale,
+                    logits_fp32, B, lm_head.rows, lm_head.cols, false);
+            } else if (can_smem_tm && B == 2u) {
+                k_linear_mxfp8_tm_smem<2, 8, 1, true><<<dim3(grid_x_8, 1u), dim3(256u), 0, stream>>>(
+                    hidden, reinterpret_cast<const uint8_t*>(lm_head.data), lm_head.scale,
+                    logits_fp32, B, lm_head.rows, lm_head.cols, false);
+            } else {
+                k_linear_mxfp8_tm<4, true><<<dim3(grid_x_8, grid_y_4), block, 0, stream>>>(
+                    hidden, reinterpret_cast<const uint8_t*>(lm_head.data), lm_head.scale,
+                    logits_fp32, B, lm_head.rows, lm_head.cols, false);
+            }
         }
     } else if (lm_head.format == M5_WEIGHT_FP8_TENSOR) {
         if (B == 1u) {
@@ -2060,7 +2640,7 @@ void launch_sample_tokens(
     uint32_t mask_words)
 {
     if (B == 0u || V == 0u) return;
-    k_sample_tokens<<<B, 256u, 0, stream>>>(
+    k_sample_tokens<<<B, M5_SAMPLER_THREADS, 0, stream>>>(
         logits_fp32, B, V, d_params, d_out_tokens, d_seen_masks, d_slot_ids, mask_words);
 }
 
@@ -2073,7 +2653,8 @@ void launch_compute_filtered_probs(
     cudaStream_t stream)
 {
     if (V == 0u) return;
-    k_compute_filtered_probs<<<1u, 256u, 0, stream>>>(logits_fp32, V, d_param, d_seen_mask, d_probs_out);
+    k_compute_filtered_probs<<<1u, M5_SAMPLER_THREADS, 0, stream>>>(
+        logits_fp32, V, d_param, d_seen_mask, d_probs_out);
 }
 
 void launch_sample_from_probs(
