@@ -115,6 +115,9 @@ void            inkling2_engine_free(Inkling2Engine* eng);
 
 /* Queries & telemetry */
 double   inkling2_engine_gpu_allocated_gb(const Inkling2Engine* eng);
+bool     inkling2_engine_vmm_active(const Inkling2Engine* eng);
+uint64_t inkling2_engine_vmm_reserved_bytes(const Inkling2Engine* eng);
+uint64_t inkling2_engine_vmm_mapped_bytes(const Inkling2Engine* eng);
 uint32_t inkling2_engine_max_batch(const Inkling2Engine* eng);
 uint32_t inkling2_engine_max_ctx(const Inkling2Engine* eng);
 uint32_t inkling2_engine_prefill_chunk_cap(const Inkling2Engine* eng);

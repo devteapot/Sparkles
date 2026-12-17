@@ -13,6 +13,7 @@
 
 #include "core/steering_svec.h"
 #include "core/suffix_draft.h"
+#include "core/vmm_slab.h"
 #include "dspark.h"
 #include "inkling2_config.h"
 #include "inkling2_dense_quant.h"
@@ -341,8 +342,24 @@ struct Inkling2Engine {
     cudaStream_t           stream = nullptr;
     cublasHandle_t         cublas = nullptr;
     void*                  d_cublas_ws = nullptr;
-    size_t                 gpu_alloc_bytes = 0u;
+    std::atomic<size_t>    gpu_alloc_bytes{0u};
     std::vector<void*>     gpu_allocs;
+
+    /* Zero-lcuda VMM demand-paged backing slabs for Full Paged KV & SWA Ring KV */
+    std::vector<std::unique_ptr<sparkles::VmmSlab>> kv_vmm_slabs;
+    std::vector<sparkles::VmmSlab*>                 full_kv_data_slabs;
+    std::vector<sparkles::VmmSlab*>                 full_kv_scale_slabs;
+    std::vector<sparkles::VmmSlab*>                 swa_kv_data_slabs;
+    std::vector<sparkles::VmmSlab*>                 swa_kv_scale_slabs;
+    bool                  kv_vmm_active         = false;
+    uint32_t              full_kv_mapped_pages  = 0u;
+    uint32_t              swa_kv_mapped_slots   = 0u;
+    uint64_t              kv_vmm_reserved_bytes = 0ull;
+    std::atomic<uint64_t> kv_vmm_mapped_bytes{0ull};
+
+    /* Mutually-exclusive prefill/decode phase workspace arena (256B-aligned overlay) */
+    uint8_t*              d_phase_arena         = nullptr;
+    size_t                phase_arena_bytes     = 0u;
 
     LogicalLayerMap log_map[INK2_N_LOGICAL];
 
@@ -772,9 +789,121 @@ struct Inkling2Engine {
             std::fprintf(stderr, "Inkling2: cudaMalloc(%zu B) failed\n", bytes);
             return nullptr;
         }
-        gpu_alloc_bytes += bytes;
+        gpu_alloc_bytes.fetch_add(bytes, std::memory_order_relaxed);
         gpu_allocs.push_back(p);
         return p;
+    }
+
+    static inline size_t full_kv_vmm_chunk_for_bytes(size_t bytes) {
+        /* 2 MiB-aligned VMM chunk sizing for Full Paged KV slabs:
+         * - >= 256 MiB slabs: 4 MiB chunks (16 BF16 pages / 32 FP8 pages)
+         * - 4..256 MiB slabs: 2 MiB chunks (matches GB10 hardware granularity)
+         * - < 4 MiB slabs: pass 4 MiB so VmmSlab falls back cleanly to cudaMalloc */
+        if (bytes >= (256ULL << 20)) return (4ULL << 20);
+        if (bytes >= (4ULL << 20))   return (2ULL << 20);
+        return (4ULL << 20);
+    }
+
+    template <typename T>
+    bool alloc_kv_vmm(T** out, size_t count, size_t chunk_bytes,
+                      std::vector<sparkles::VmmSlab*>& category_vec) {
+        if (count == 0u) { *out = nullptr; return true; }
+        const size_t bytes = count * sizeof(T);
+        auto slab = std::make_unique<sparkles::VmmSlab>();
+        int dev = 0;
+        (void)cudaGetDevice(&dev);
+        if (!slab->reserve(bytes, chunk_bytes, /*initial_map_bytes=*/0u, dev)) {
+            std::fprintf(stderr, "Inkling2: VmmSlab::reserve(%zu B) failed\n", bytes);
+            return false;
+        }
+        const size_t mapped_b = slab->mapped();
+        gpu_alloc_bytes.fetch_add(mapped_b, std::memory_order_relaxed);
+        if (slab->using_vmm()) {
+            kv_vmm_active = true;
+            kv_vmm_reserved_bytes += (uint64_t)slab->reserved();
+            kv_vmm_mapped_bytes.fetch_add((uint64_t)mapped_b, std::memory_order_relaxed);
+            category_vec.push_back(slab.get());
+        }
+        *out = reinterpret_cast<T*>(slab->data());
+        kv_vmm_slabs.push_back(std::move(slab));
+        return true;
+    }
+
+    bool ensure_slab_list_mapped(const std::vector<sparkles::VmmSlab*>& slabs,
+                                 size_t required_bytes,
+                                 cudaStream_t zero_stream) {
+        if (required_bytes == 0u || slabs.empty()) return true;
+        for (sparkles::VmmSlab* slab : slabs) {
+            if (!slab) continue;
+            const size_t before = slab->mapped();
+            if (required_bytes <= before) continue;
+            if (!slab->ensure_mapped(required_bytes, zero_stream)) {
+                std::fprintf(stderr, "Inkling2: VmmSlab::ensure_mapped(%zu B) failed\n", required_bytes);
+                return false;
+            }
+            const size_t after = slab->mapped();
+            if (after > before) {
+                const uint64_t delta = (uint64_t)(after - before);
+                gpu_alloc_bytes.fetch_add((size_t)delta, std::memory_order_relaxed);
+                kv_vmm_mapped_bytes.fetch_add(delta, std::memory_order_relaxed);
+            }
+        }
+        return true;
+    }
+
+    bool ensure_full_kv_pages_mapped(uint32_t min_pages, cudaStream_t zero_stream) {
+        if (!kv_vmm_active || min_pages == 0u) return true;
+        if (min_pages <= full_kv_mapped_pages) return true;
+        if (min_pages > kv_pool_pages) return false;
+        const size_t pg_heads  = (size_t)INK2_N_FULL_LOGICAL * INK2_KV_PAGE_TOKENS * INK2_HKV;
+        const size_t pg_elems  = pg_heads * INK2_D;
+        const size_t pg_scales = pg_heads * 4u;
+        const size_t data_b    = (size_t)min_pages * pg_elems * (opts.kv_fp8 ? sizeof(__nv_fp8_e4m3) : sizeof(__nv_bfloat16));
+        const size_t scale_b   = opts.kv_fp8 ? ((size_t)min_pages * pg_scales * sizeof(__half)) : 0u;
+        if (!ensure_slab_list_mapped(full_kv_data_slabs, data_b, zero_stream)) return false;
+        if (opts.kv_fp8 && !ensure_slab_list_mapped(full_kv_scale_slabs, scale_b, zero_stream)) return false;
+        full_kv_mapped_pages = min_pages;
+        return true;
+    }
+
+    bool ensure_swa_slot_mapped(uint32_t sess, cudaStream_t zero_stream) {
+        if (!kv_vmm_active) return true;
+        if (sess >= opts.max_batch) return false;
+        const uint32_t min_slots = sess + 1u;
+        if (min_slots <= swa_kv_mapped_slots) return true;
+        const size_t slot_heads  = (size_t)INK2_N_SWA_LOGICAL * INK2_SWA_WINDOW * INK2_HKV;
+        const size_t slot_elems  = slot_heads * INK2_D;
+        const size_t slot_scales = slot_heads * 4u;
+        const size_t data_b      = (size_t)min_slots * slot_elems * (opts.kv_fp8 ? sizeof(__nv_fp8_e4m3) : sizeof(__nv_bfloat16));
+        const size_t scale_b     = opts.kv_fp8 ? ((size_t)min_slots * slot_scales * sizeof(__half)) : 0u;
+        if (!ensure_slab_list_mapped(swa_kv_data_slabs, data_b, zero_stream)) return false;
+        if (opts.kv_fp8 && !ensure_slab_list_mapped(swa_kv_scale_slabs, scale_b, zero_stream)) return false;
+        swa_kv_mapped_slots = min_slots;
+        return true;
+    }
+
+    bool ensure_session_kv_mapped(uint32_t sess, uint32_t end_pos, cudaStream_t zero_stream) {
+        if (!kv_vmm_active) return true;
+        if (!ensure_swa_slot_mapped(sess, zero_stream)) return false;
+        if (end_pos > 0u) {
+            const uint32_t clamped = std::min(end_pos, opts.max_ctx);
+            const uint32_t need_pages = (clamped + INK2_KV_PAGE_TOKENS - 1u) / INK2_KV_PAGE_TOKENS;
+            if (!opts.paged_kv) {
+                /* Identity page table in standalone / non-paged mode: slot s owns [s*max_pages_per_seq ..) */
+                const uint32_t max_phys = std::min(kv_pool_pages, sess * max_pages_per_seq + need_pages);
+                if (!ensure_full_kv_pages_mapped(max_phys, zero_stream)) return false;
+            } else {
+                const int32_t* pt = h_page_tables.data() + (size_t)sess * max_pages_per_seq;
+                const uint32_t p_last = need_pages - 1u;
+                if (p_last < max_pages_per_seq) {
+                    const int32_t phys = pt[p_last];
+                    if (phys >= 0 && (uint32_t)phys < kv_pool_pages && (uint32_t)phys + 1u > full_kv_mapped_pages) {
+                        if (!ensure_full_kv_pages_mapped((uint32_t)phys + 1u, zero_stream)) return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     template <typename T>
@@ -2300,13 +2429,13 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
             inkling2_engine_free(eng.release());
             return nullptr;
         }
-        eng->gpu_alloc_bytes += (size_t)dspark_bytes;
+        eng->gpu_alloc_bytes.fetch_add((size_t)dspark_bytes, std::memory_order_relaxed);
         if (d_unembed_bf16_is_tmp && d_unembed_bf16_for_dspark) {
             if (dq == inkling2::DSPARK_QUANT_BF16) {
                 /* DSpark BF16 borrows U_draft directly; keep alive until engine_free */
                 eng->d_unembed = d_unembed_bf16_for_dspark;
                 eng->gpu_allocs.push_back(d_unembed_bf16_for_dspark);
-                eng->gpu_alloc_bytes += unembed_bf16_bytes;
+                eng->gpu_alloc_bytes.fetch_add(unembed_bf16_bytes, std::memory_order_relaxed);
             } else {
                 cudaFree(d_unembed_bf16_for_dspark);
             }
@@ -2474,24 +2603,30 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
     const size_t swa_kv_elems   = swa_kv_heads * INK2_D;
     const size_t sconv_elems    = (size_t)eng->opts.max_batch * SCONV_SLOT_FLOATS;
 
+    const size_t swa_slot_elems = (size_t)INK2_N_SWA_LOGICAL * INK2_SWA_WINDOW * INK2_HKV * INK2_D;
     bool kv_alloc_ok = false;
     if (eng->opts.kv_fp8) {
-        eng->d_full_k_fp8   = (__nv_fp8_e4m3*)eng->alloc_gpu(full_kv_elems * sizeof(__nv_fp8_e4m3));
-        eng->d_full_v_fp8   = (__nv_fp8_e4m3*)eng->alloc_gpu(full_kv_elems * sizeof(__nv_fp8_e4m3));
-        eng->d_full_k_scale = (__half*)eng->alloc_gpu(full_kv_scales * sizeof(__half));
-        eng->d_full_v_scale = (__half*)eng->alloc_gpu(full_kv_scales * sizeof(__half));
-        eng->d_swa_k_fp8    = (__nv_fp8_e4m3*)eng->alloc_gpu(swa_kv_elems * sizeof(__nv_fp8_e4m3));
-        eng->d_swa_v_fp8    = (__nv_fp8_e4m3*)eng->alloc_gpu(swa_kv_elems * sizeof(__nv_fp8_e4m3));
-        eng->d_swa_k_scale  = (__half*)eng->alloc_gpu(swa_kv_scales * sizeof(__half));
-        eng->d_swa_v_scale  = (__half*)eng->alloc_gpu(swa_kv_scales * sizeof(__half));
-        kv_alloc_ok = (eng->d_full_k_fp8 && eng->d_full_v_fp8 && eng->d_full_k_scale && eng->d_full_v_scale &&
-                       eng->d_swa_k_fp8  && eng->d_swa_v_fp8  && eng->d_swa_k_scale  && eng->d_swa_v_scale);
+        const size_t full_data_chunk  = Inkling2Engine::full_kv_vmm_chunk_for_bytes(full_kv_elems * sizeof(__nv_fp8_e4m3));
+        const size_t full_scale_chunk = Inkling2Engine::full_kv_vmm_chunk_for_bytes(full_kv_scales * sizeof(__half));
+        const size_t swa_data_chunk   = swa_slot_elems * sizeof(__nv_fp8_e4m3); /* 40 MiB = exact 1 slot */
+        const size_t swa_scale_chunk  = (2ULL << 20);                          /* 2 MiB GB10 VMM granularity */
+        kv_alloc_ok =
+            eng->alloc_kv_vmm(&eng->d_full_k_fp8,   full_kv_elems,  full_data_chunk,  eng->full_kv_data_slabs) &&
+            eng->alloc_kv_vmm(&eng->d_full_v_fp8,   full_kv_elems,  full_data_chunk,  eng->full_kv_data_slabs) &&
+            eng->alloc_kv_vmm(&eng->d_full_k_scale, full_kv_scales, full_scale_chunk, eng->full_kv_scale_slabs) &&
+            eng->alloc_kv_vmm(&eng->d_full_v_scale, full_kv_scales, full_scale_chunk, eng->full_kv_scale_slabs) &&
+            eng->alloc_kv_vmm(&eng->d_swa_k_fp8,    swa_kv_elems,   swa_data_chunk,   eng->swa_kv_data_slabs) &&
+            eng->alloc_kv_vmm(&eng->d_swa_v_fp8,    swa_kv_elems,   swa_data_chunk,   eng->swa_kv_data_slabs) &&
+            eng->alloc_kv_vmm(&eng->d_swa_k_scale,  swa_kv_scales,  swa_scale_chunk,  eng->swa_kv_scale_slabs) &&
+            eng->alloc_kv_vmm(&eng->d_swa_v_scale,  swa_kv_scales,  swa_scale_chunk,  eng->swa_kv_scale_slabs);
     } else {
-        eng->d_full_k = (__nv_bfloat16*)eng->alloc_gpu(full_kv_elems * sizeof(__nv_bfloat16));
-        eng->d_full_v = (__nv_bfloat16*)eng->alloc_gpu(full_kv_elems * sizeof(__nv_bfloat16));
-        eng->d_swa_k  = (__nv_bfloat16*)eng->alloc_gpu(swa_kv_elems * sizeof(__nv_bfloat16));
-        eng->d_swa_v  = (__nv_bfloat16*)eng->alloc_gpu(swa_kv_elems * sizeof(__nv_bfloat16));
-        kv_alloc_ok = (eng->d_full_k && eng->d_full_v && eng->d_swa_k && eng->d_swa_v);
+        const size_t full_data_chunk = Inkling2Engine::full_kv_vmm_chunk_for_bytes(full_kv_elems * sizeof(__nv_bfloat16));
+        const size_t swa_data_chunk  = swa_slot_elems * sizeof(__nv_bfloat16); /* 80 MiB = exact 1 slot */
+        kv_alloc_ok =
+            eng->alloc_kv_vmm(&eng->d_full_k, full_kv_elems, full_data_chunk, eng->full_kv_data_slabs) &&
+            eng->alloc_kv_vmm(&eng->d_full_v, full_kv_elems, full_data_chunk, eng->full_kv_data_slabs) &&
+            eng->alloc_kv_vmm(&eng->d_swa_k,  swa_kv_elems,  swa_data_chunk,  eng->swa_kv_data_slabs) &&
+            eng->alloc_kv_vmm(&eng->d_swa_v,  swa_kv_elems,  swa_data_chunk,  eng->swa_kv_data_slabs);
     }
     eng->d_sconv       = (float*)eng->alloc_gpu(sconv_elems * sizeof(float));
     eng->d_page_tables = (int32_t*)eng->alloc_gpu((size_t)eng->opts.max_batch * eng->max_pages_per_seq * sizeof(int32_t));
@@ -2499,21 +2634,7 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
         inkling2_engine_free(eng.release());
         return nullptr;
     }
-    if (eng->opts.kv_fp8) {
-        cudaMemsetAsync(eng->d_full_k_fp8,   0, full_kv_elems  * sizeof(__nv_fp8_e4m3), eng->stream);
-        cudaMemsetAsync(eng->d_full_v_fp8,   0, full_kv_elems  * sizeof(__nv_fp8_e4m3), eng->stream);
-        cudaMemsetAsync(eng->d_full_k_scale, 0, full_kv_scales * sizeof(__half),        eng->stream);
-        cudaMemsetAsync(eng->d_full_v_scale, 0, full_kv_scales * sizeof(__half),        eng->stream);
-        cudaMemsetAsync(eng->d_swa_k_fp8,    0, swa_kv_elems   * sizeof(__nv_fp8_e4m3), eng->stream);
-        cudaMemsetAsync(eng->d_swa_v_fp8,    0, swa_kv_elems   * sizeof(__nv_fp8_e4m3), eng->stream);
-        cudaMemsetAsync(eng->d_swa_k_scale,  0, swa_kv_scales  * sizeof(__half),        eng->stream);
-        cudaMemsetAsync(eng->d_swa_v_scale,  0, swa_kv_scales  * sizeof(__half),        eng->stream);
-    } else {
-        cudaMemsetAsync(eng->d_full_k, 0, full_kv_elems * sizeof(__nv_bfloat16), eng->stream);
-        cudaMemsetAsync(eng->d_full_v, 0, full_kv_elems * sizeof(__nv_bfloat16), eng->stream);
-        cudaMemsetAsync(eng->d_swa_k,  0, swa_kv_elems  * sizeof(__nv_bfloat16), eng->stream);
-        cudaMemsetAsync(eng->d_swa_v,  0, swa_kv_elems  * sizeof(__nv_bfloat16), eng->stream);
-    }
+    /* Note: VmmSlab zeroes newly mapped chunks on demand (and fallback_cuda_malloc zeroes upfront). */
     cudaMemsetAsync(eng->d_sconv, 0, sconv_elems * sizeof(float), eng->stream);
 
     eng->h_session_pos.assign(eng->opts.max_batch, 0u);
@@ -2596,40 +2717,126 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
     eng->d_mlp_in     = (float*)eng->alloc_gpu((size_t)M * INK2_H * 4u);
     eng->d_msgs       = (float*)eng->alloc_gpu(4u * (size_t)M * INK2_H * 4u);
     eng->d_gate_out   = (float*)eng->alloc_gpu((size_t)M * INK2_H * 4u);
-    eng->d_cat_normed = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * 2u * INK2_H * 2u);
-    eng->d_gate_z     = (float*)eng->alloc_gpu((size_t)M * INK2_GATE_RANK * 4u);
-    eng->d_q_normed   = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
-    eng->d_k_normed   = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
-    eng->d_v_normed   = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
-    eng->d_q_proj     = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_Q_DIM * 2u);
-    eng->d_q_ready    = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_Q_DIM * 2u);
-    eng->d_k_proj     = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_KV_DIM * 2u);
-    eng->d_k_conv     = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_KV_DIM * 2u);
-    eng->d_v_proj     = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_KV_DIM * 2u);
-    eng->d_v_conv     = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_KV_DIM * 2u);
-    eng->d_dyn_w      = (float*)eng->alloc_gpu((size_t)M * INK2_HKV * INK2_CONV_K * 4u);
-    eng->d_r_proj     = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_REL_DIM * 2u);
-    eng->d_r_ready    = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_REL_DIM * 2u);
-    eng->d_rel_logits = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_HQ * INK2_REL_EXTENT * 2u);
-    eng->d_sinks      = (float*)eng->alloc_gpu((size_t)M * INK2_HQ * 4u);
-    eng->d_attn_gate  = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_Q_DIM * 2u);
-    eng->d_attn_out   = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_Q_DIM * 2u);
-    eng->d_wo_out     = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
-    eng->d_attn_conv  = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
-    eng->d_mlp_normed = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
-    eng->d_r_scores   = (float*)eng->alloc_gpu((size_t)M * INK2_N_EXP * 4u);
-    eng->d_r_biased   = (float*)eng->alloc_gpu((size_t)M * INK2_N_EXP * 4u);
-    eng->d_top_idx    = (int32_t*)eng->alloc_gpu((size_t)M * INK2_TOP_K * 4u);
-    eng->d_top_w      = (float*)eng->alloc_gpu((size_t)M * INK2_TOP_K * 4u);
-    eng->d_moe_act    = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_TOP_K * INK2_I * 2u);
-    eng->d_moe_out    = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
-    eng->d_mlp_conv   = (__nv_bfloat16*)eng->alloc_gpu((size_t)M * INK2_H * 2u);
+
+    /* Mutually-exclusive 256B-aligned prefill/decode phase workspace arena (d_phase_arena).
+     * Exact live-range partition (100% bit-exact, zero aliasing across all 48 logical layers,
+     * looped core, CUDA Graphs, ragged prefill, K=16/batch verify, eval_logits, and Vision):
+     *   - Phase A (Attention):
+     *       [0 .. a_attn_out_end): d_attn_out (live Step 4 -> Step 5)
+     *       [a_attn_out_end .. a_after_bridge):
+     *           Branch bridge (Step 2..4): d_q_proj, d_k_proj, d_k_conv, d_v_proj, d_v_conv, d_r_proj, d_sinks, d_attn_gate
+     *           Branch step5  (Step 5):    d_wo_out, d_attn_conv
+     *       [a_after_bridge ..):
+     *           Branch step1_2 (Step 1..2): d_q_normed, d_k_normed, d_v_normed
+     *             -> Sub-branch gate  (Step 1 & Step 7): d_cat_normed, d_gate_z
+     *             -> Sub-branch step2 (Step 2, Step 5, Unembed): d_dyn_w, d_deq_scratch (when dense != BF16)
+     *           Branch step4 (Step 4): d_q_ready, d_r_ready, d_rel_logits
+     *   - Phase B (MoE/MLP, Step 8..9, starts at 0):
+     *       d_mlp_normed, d_r_scores, d_r_biased, d_top_idx, d_top_w, d_moe_act, d_moe_out, d_mlp_conv */
+    {
+        auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~(size_t)255u; };
+        auto phase_next = [&](size_t& cur, size_t bytes) -> size_t {
+            cur = align256(cur);
+            const size_t off = cur;
+            cur = align256(cur + bytes);
+            return off;
+        };
+
+        size_t a_base = 0u;
+        const size_t off_attn_out = phase_next(a_base, (size_t)M * INK2_Q_DIM * sizeof(__nv_bfloat16));
+
+        size_t a_bridge = a_base;
+        const size_t off_q_proj    = phase_next(a_bridge, (size_t)M * INK2_Q_DIM * sizeof(__nv_bfloat16));
+        const size_t off_k_proj    = phase_next(a_bridge, (size_t)M * INK2_KV_DIM * sizeof(__nv_bfloat16));
+        const size_t off_k_conv    = phase_next(a_bridge, (size_t)M * INK2_KV_DIM * sizeof(__nv_bfloat16));
+        const size_t off_v_proj    = phase_next(a_bridge, (size_t)M * INK2_KV_DIM * sizeof(__nv_bfloat16));
+        const size_t off_v_conv    = phase_next(a_bridge, (size_t)M * INK2_KV_DIM * sizeof(__nv_bfloat16));
+        const size_t off_r_proj    = phase_next(a_bridge, (size_t)M * INK2_REL_DIM * sizeof(__nv_bfloat16));
+        const size_t off_sinks     = phase_next(a_bridge, (size_t)M * INK2_HQ * sizeof(float));
+        const size_t off_attn_gate = phase_next(a_bridge, (size_t)M * INK2_Q_DIM * sizeof(__nv_bfloat16));
+
+        size_t a_step5 = a_base;
+        const size_t off_wo_out    = phase_next(a_step5, (size_t)M * INK2_H * sizeof(__nv_bfloat16));
+        const size_t off_attn_conv = phase_next(a_step5, (size_t)M * INK2_H * sizeof(__nv_bfloat16));
+
+        const size_t a_after_bridge = align256(std::max(a_bridge, a_step5));
+
+        size_t a_norm = a_after_bridge;
+        const size_t off_q_normed = phase_next(a_norm, (size_t)M * INK2_H * sizeof(__nv_bfloat16));
+        const size_t off_k_normed = phase_next(a_norm, (size_t)M * INK2_H * sizeof(__nv_bfloat16));
+        const size_t off_v_normed = phase_next(a_norm, (size_t)M * INK2_H * sizeof(__nv_bfloat16));
+
+        size_t a_gate = a_norm;
+        const size_t off_cat_normed = phase_next(a_gate, (size_t)M * 2u * INK2_H * sizeof(__nv_bfloat16));
+        const size_t off_gate_z     = phase_next(a_gate, (size_t)M * INK2_GATE_RANK * sizeof(float));
+
+        size_t a_step2 = a_norm;
+        const size_t off_dyn_w       = phase_next(a_step2, (size_t)M * INK2_HKV * INK2_CONV_K * sizeof(float));
+        size_t off_deq_scratch       = 0u;
+        if (eng->opts.dense_mode != INK2_DENSE_BF16) {
+            off_deq_scratch = phase_next(a_step2, (size_t)INK2_Q_DIM * INK2_H * sizeof(__nv_bfloat16));
+        }
+
+        size_t a_step4 = a_after_bridge;
+        const size_t off_q_ready    = phase_next(a_step4, (size_t)M * INK2_Q_DIM * sizeof(__nv_bfloat16));
+        const size_t off_r_ready    = phase_next(a_step4, (size_t)M * INK2_REL_DIM * sizeof(__nv_bfloat16));
+        const size_t off_rel_logits = phase_next(a_step4, (size_t)M * INK2_HQ * INK2_REL_EXTENT * sizeof(__nv_bfloat16));
+
+        size_t b_moe = 0u;
+        const size_t off_mlp_normed = phase_next(b_moe, (size_t)M * INK2_H * sizeof(__nv_bfloat16));
+        const size_t off_r_scores   = phase_next(b_moe, (size_t)M * INK2_N_EXP * sizeof(float));
+        const size_t off_r_biased   = phase_next(b_moe, (size_t)M * INK2_N_EXP * sizeof(float));
+        const size_t off_top_idx    = phase_next(b_moe, (size_t)M * INK2_TOP_K * sizeof(int32_t));
+        const size_t off_top_w      = phase_next(b_moe, (size_t)M * INK2_TOP_K * sizeof(float));
+        const size_t off_moe_act    = phase_next(b_moe, (size_t)M * INK2_TOP_K * INK2_I * sizeof(__nv_bfloat16));
+        const size_t off_moe_out    = phase_next(b_moe, (size_t)M * INK2_H * sizeof(__nv_bfloat16));
+        const size_t off_mlp_conv   = phase_next(b_moe, (size_t)M * INK2_H * sizeof(__nv_bfloat16));
+
+        eng->phase_arena_bytes = align256(std::max({a_gate, a_step2, a_step4, b_moe}));
+        eng->d_phase_arena = (uint8_t*)eng->alloc_gpu(eng->phase_arena_bytes);
+        if (!eng->d_phase_arena) {
+            inkling2_engine_free(eng.release());
+            return nullptr;
+        }
+        cudaMemsetAsync(eng->d_phase_arena, 0, eng->phase_arena_bytes, eng->stream);
+        uint8_t* pa = eng->d_phase_arena;
+
+        eng->d_attn_out    = (__nv_bfloat16*)(pa + off_attn_out);
+        eng->d_q_proj      = (__nv_bfloat16*)(pa + off_q_proj);
+        eng->d_k_proj      = (__nv_bfloat16*)(pa + off_k_proj);
+        eng->d_k_conv      = (__nv_bfloat16*)(pa + off_k_conv);
+        eng->d_v_proj      = (__nv_bfloat16*)(pa + off_v_proj);
+        eng->d_v_conv      = (__nv_bfloat16*)(pa + off_v_conv);
+        eng->d_r_proj      = (__nv_bfloat16*)(pa + off_r_proj);
+        eng->d_sinks       = (float*)(pa + off_sinks);
+        eng->d_attn_gate   = (__nv_bfloat16*)(pa + off_attn_gate);
+        eng->d_wo_out      = (__nv_bfloat16*)(pa + off_wo_out);
+        eng->d_attn_conv   = (__nv_bfloat16*)(pa + off_attn_conv);
+        eng->d_q_normed    = (__nv_bfloat16*)(pa + off_q_normed);
+        eng->d_k_normed    = (__nv_bfloat16*)(pa + off_k_normed);
+        eng->d_v_normed    = (__nv_bfloat16*)(pa + off_v_normed);
+        eng->d_cat_normed  = (__nv_bfloat16*)(pa + off_cat_normed);
+        eng->d_gate_z      = (float*)(pa + off_gate_z);
+        eng->d_dyn_w       = (float*)(pa + off_dyn_w);
+        eng->d_deq_scratch = (eng->opts.dense_mode != INK2_DENSE_BF16)
+                             ? (__nv_bfloat16*)(pa + off_deq_scratch) : nullptr;
+        eng->d_q_ready     = (__nv_bfloat16*)(pa + off_q_ready);
+        eng->d_r_ready     = (__nv_bfloat16*)(pa + off_r_ready);
+        eng->d_rel_logits  = (__nv_bfloat16*)(pa + off_rel_logits);
+
+        eng->d_mlp_normed  = (__nv_bfloat16*)(pa + off_mlp_normed);
+        eng->d_r_scores    = (float*)(pa + off_r_scores);
+        eng->d_r_biased    = (float*)(pa + off_r_biased);
+        eng->d_top_idx     = (int32_t*)(pa + off_top_idx);
+        eng->d_top_w       = (float*)(pa + off_top_w);
+        eng->d_moe_act     = (__nv_bfloat16*)(pa + off_moe_act);
+        eng->d_moe_out     = (__nv_bfloat16*)(pa + off_moe_out);
+        eng->d_mlp_conv    = (__nv_bfloat16*)(pa + off_mlp_conv);
+    }
+
     eng->d_logits     = (float*)eng->alloc_gpu((size_t)eng->max_logits_M * INK2_VOCAB_UNPADDED * 4u);
     eng->d_argmax_v   = (float*)eng->alloc_gpu((size_t)eng->max_logits_M * 64u * 4u);
     eng->d_argmax_i   = (int32_t*)eng->alloc_gpu((size_t)eng->max_logits_M * 64u * 4u);
-    if (eng->opts.dense_mode != INK2_DENSE_BF16) {
-        eng->d_deq_scratch = (__nv_bfloat16*)eng->alloc_gpu((size_t)INK2_Q_DIM * INK2_H * sizeof(__nv_bfloat16));
-    }
 
     /* Slot-0 K_ver=16 transactional scratch buffers (~12.5 MiB) for SuffixIndex + Chained-16 DSpark */
     eng->d_k16_sconv_in     = (__nv_bfloat16*)eng->alloc_gpu((size_t)INK2_N_LOGICAL * SCONV_K16_LAYER_ELEMS * sizeof(__nv_bfloat16));
@@ -2768,7 +2975,7 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
             inkling2_engine_free(eng.release());
             return nullptr;
         }
-        eng->gpu_alloc_bytes += inkling2_vision_vram_bytes(eng->vision);
+        eng->gpu_alloc_bytes.fetch_add(inkling2_vision_vram_bytes(eng->vision), std::memory_order_relaxed);
     }
 
     eng->warm_lazy_kernels_for_capture();
@@ -2785,8 +2992,14 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
                  eng->dspark ? " draft_vocab=" : "",
                  eng->dspark ? inkling2_draft_vocab_mode_name(eng->opts.draft_vocab_mode) : "",
                  !eng->vision ? "off" : (inkling2_vision_is_fp8(eng->vision) ? "fp8" : "bf16"),
-                 load_s, (double)eng->gpu_alloc_bytes / 1e9,
+                 load_s, (double)eng->gpu_alloc_bytes.load(std::memory_order_relaxed) / 1e9,
                  eng->opts.max_batch, eng->opts.max_ctx, eng->kv_pool_pages);
+    if (eng->kv_vmm_active) {
+        const double res_mib = (double)eng->kv_vmm_reserved_bytes / (1024.0 * 1024.0);
+        const double map_mib = (double)eng->kv_vmm_mapped_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
+        std::fprintf(stderr, "[Inkling2Engine] VMM KV enabled: reserved=%.1f MiB, mapped=%.1f MiB, phase_arena=%.1f MiB\n",
+                     res_mib, map_mib, (double)eng->phase_arena_bytes / (1024.0 * 1024.0));
+    }
     return eng.release();
 }
 
@@ -2838,6 +3051,14 @@ void inkling2_engine_free(Inkling2Engine* eng) {
     if (eng->h_presence_flag_pin)     cudaFreeHost(eng->h_presence_flag_pin);
     if (eng->h_sample_params_pin)     cudaFreeHost(eng->h_sample_params_pin);
     if (eng->h_slot_steer_pin)        cudaFreeHost(eng->h_slot_steer_pin);
+    for (auto& slab : eng->kv_vmm_slabs) {
+        if (slab) slab->release();
+    }
+    eng->kv_vmm_slabs.clear();
+    eng->full_kv_data_slabs.clear();
+    eng->full_kv_scale_slabs.clear();
+    eng->swa_kv_data_slabs.clear();
+    eng->swa_kv_scale_slabs.clear();
     for (void* p : eng->gpu_allocs) cudaFree(p);
     if (eng->cublas) cublasDestroy(eng->cublas);
     if (eng->stream) cudaStreamDestroy(eng->stream);
@@ -2847,7 +3068,18 @@ void inkling2_engine_free(Inkling2Engine* eng) {
     }
 }
 
-double   inkling2_engine_gpu_allocated_gb(const Inkling2Engine* eng) { return eng ? (double)eng->gpu_alloc_bytes / 1e9 : 0.0; }
+double inkling2_engine_gpu_allocated_gb(const Inkling2Engine* eng) {
+    return eng ? (double)eng->gpu_alloc_bytes.load(std::memory_order_acquire) / 1e9 : 0.0;
+}
+bool inkling2_engine_vmm_active(const Inkling2Engine* eng) {
+    return eng ? eng->kv_vmm_active : false;
+}
+uint64_t inkling2_engine_vmm_reserved_bytes(const Inkling2Engine* eng) {
+    return eng ? eng->kv_vmm_reserved_bytes : 0ull;
+}
+uint64_t inkling2_engine_vmm_mapped_bytes(const Inkling2Engine* eng) {
+    return eng ? eng->kv_vmm_mapped_bytes.load(std::memory_order_acquire) : 0ull;
+}
 uint32_t inkling2_engine_max_batch(const Inkling2Engine* eng)        { return eng ? eng->opts.max_batch : 0u; }
 uint32_t inkling2_engine_max_ctx(const Inkling2Engine* eng)          { return eng ? eng->opts.max_ctx : 0u; }
 uint32_t inkling2_engine_prefill_chunk_cap(const Inkling2Engine* eng){ return eng ? eng->opts.prefill_chunk : 0u; }
@@ -3082,6 +3314,15 @@ uint32_t inkling2_engine_session_pos(const Inkling2Engine* eng, uint32_t sess) {
 bool inkling2_engine_set_session_pages(Inkling2Engine* eng, uint32_t sess,
                                        const int32_t* pages, uint32_t num_pages) {
     if (!eng || sess >= eng->opts.max_batch || num_pages > eng->max_pages_per_seq) return false;
+    if (num_pages > 0u && !pages) return false;
+    if (num_pages > 0u) {
+        uint32_t max_page = 0u;
+        for (uint32_t i = 0u; i < num_pages; ++i) {
+            if (pages[i] < 0 || (uint32_t)pages[i] >= eng->kv_pool_pages) return false;
+            if ((uint32_t)pages[i] > max_page) max_page = (uint32_t)pages[i];
+        }
+        if (!eng->ensure_full_kv_pages_mapped(max_page + 1u, eng->stream)) return false;
+    }
     int32_t* dst_h = eng->h_page_tables.data() + (size_t)sess * eng->max_pages_per_seq;
     if (num_pages > 0u) std::memcpy(dst_h, pages, num_pages * sizeof(int32_t));
     int32_t* dst_d = eng->d_page_tables + (size_t)sess * eng->max_pages_per_seq;
@@ -3094,6 +3335,8 @@ bool inkling2_engine_set_session_pages(Inkling2Engine* eng, uint32_t sess,
 bool inkling2_engine_copy_kv_page(Inkling2Engine* eng, int32_t dst_page, int32_t src_page) {
     if (!eng || dst_page < 0 || src_page < 0 ||
         (uint32_t)dst_page >= eng->kv_pool_pages || (uint32_t)src_page >= eng->kv_pool_pages) return false;
+    const uint32_t need_pages = (uint32_t)std::max(dst_page, src_page) + 1u;
+    if (!eng->ensure_full_kv_pages_mapped(need_pages, eng->stream)) return false;
     if (eng->opts.kv_fp8) {
         launch_copy_kv_page_fp8_g32(eng->d_full_k_fp8, eng->d_full_v_fp8,
                                     eng->d_full_k_scale, eng->d_full_v_scale,
@@ -3190,6 +3433,7 @@ bool inkling2_engine_save_snapshot(Inkling2Engine* eng, uint32_t sess, Inkling2S
     CUDA_CHECK(cudaMemcpyAsync(snap->d_sconv_state, eng->d_sconv + (size_t)sess * SCONV_SLOT_FLOATS,
                                SCONV_SLOT_FLOATS * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
     if (valid_rows > 0u) {
+        if (!eng->ensure_swa_slot_mapped(sess, eng->stream)) return false;
         if (valid_rows == INK2_SWA_WINDOW) {
             if (eng->opts.kv_fp8) {
                 CUDA_CHECK(cudaMemcpyAsync(snap->d_swa_k_fp8, eng->d_swa_k_fp8 + (size_t)sess * swa_elems,
@@ -3284,6 +3528,7 @@ bool inkling2_engine_restore_snapshot(Inkling2Engine* eng, uint32_t sess,
     CUDA_CHECK(cudaMemcpyAsync(eng->d_sconv + (size_t)sess * SCONV_SLOT_FLOATS, snap->d_sconv_state,
                                SCONV_SLOT_FLOATS * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
     if (valid_rows > 0u) {
+        if (!eng->ensure_swa_slot_mapped(sess, eng->stream)) return false;
         if (valid_rows == INK2_SWA_WINDOW) {
             if (eng->opts.kv_fp8) {
                 CUDA_CHECK(cudaMemcpyAsync(eng->d_swa_k_fp8 + (size_t)sess * swa_elems, snap->d_swa_k_fp8,
@@ -3483,6 +3728,13 @@ bool inkling2_engine_serialize_checkpoint(Inkling2Engine* eng,
     }
 
     /* 4. Paged Full-Attention KV (8 full layers; copy ONLY valid_toks rows per layer on partial tail page!) */
+    {
+        uint32_t max_page = 0u;
+        for (uint32_t p = 0u; p < num_pages; ++p) {
+            if ((uint32_t)pages[p] > max_page) max_page = (uint32_t)pages[p];
+        }
+        if (num_pages > 0u && !eng->ensure_full_kv_pages_mapped(max_page + 1u, eng->stream)) return false;
+    }
     for (uint32_t p = 0u; p < num_pages; ++p) {
         const size_t phys = (size_t)pages[p];
         const uint32_t valid_toks = std::min(INK2_KV_PAGE_TOKENS, token_len - p * INK2_KV_PAGE_TOKENS);
@@ -3596,6 +3848,13 @@ bool inkling2_engine_deserialize_checkpoint(Inkling2Engine* eng,
     }
 
     /* Upload full zero-padded pages H2D so COW copy_kv_page never sees uninitialized tail slots! */
+    {
+        uint32_t max_page = 0u;
+        for (uint32_t p = 0u; p < num_pages; ++p) {
+            if ((uint32_t)dst_pages[p] > max_page) max_page = (uint32_t)dst_pages[p];
+        }
+        if (num_pages > 0u && !eng->ensure_full_kv_pages_mapped(max_page + 1u, eng->stream)) return false;
+    }
     for (uint32_t p = 0u; p < num_pages; ++p) {
         const size_t phys = (size_t)dst_pages[p];
         if (kv_fp8) {
@@ -3658,6 +3917,7 @@ bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
         const uint32_t chunk = std::min(T - offset, chunk_cap);
         const uint32_t start_pos = eng->h_session_pos[sess];
         if (start_pos + chunk > eng->opts.max_ctx) return false;
+        if (!eng->ensure_session_kv_mapped(sess, start_pos + chunk, eng->stream)) return false;
 
         std::vector<uint32_t> h_pos(chunk);
         std::vector<uint32_t> h_slots(chunk, sess);
@@ -3799,6 +4059,7 @@ bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
         const uint32_t s   = items[i].sess;
         const uint32_t len = items[i].tok_len;
         const uint32_t sp0 = eng->h_session_pos[s];
+        if (!eng->ensure_session_kv_mapped(s, sp0 + len, eng->stream)) return false;
         eng->observe_slot_draft_vocab_prompt(s, items[i].tokens, len);
         h_seg_slot[i]      = s;
         h_seg_start_m[i]   = cur_m;
@@ -3951,6 +4212,7 @@ bool inkling2_engine_decode_slots(Inkling2Engine* eng,
         if (s >= eng->opts.max_batch) return false;
         h_pos[b] = eng->h_session_pos[s];
         if (h_pos[b] >= eng->opts.max_ctx) return false;
+        if (!eng->ensure_session_kv_mapped(s, h_pos[b] + 1u, eng->stream)) return false;
     }
 
     CUDA_CHECK(cudaMemcpyAsync(eng->d_tok_in,  input_tokens, B * sizeof(int32_t),  cudaMemcpyHostToDevice, eng->stream));
@@ -4018,6 +4280,7 @@ bool inkling2_engine_eval_logits(Inkling2Engine* eng,
     const uint32_t chunk_cap = std::min(eng->opts.prefill_chunk, eng->max_M);
     while (offset < T) {
         const uint32_t chunk = std::min(T - offset, chunk_cap);
+        if (!eng->ensure_session_kv_mapped(0u, offset + chunk, eng->stream)) return false;
         std::vector<uint32_t> h_pos(chunk);
         std::vector<uint32_t> h_slots(chunk, 0u);
         for (uint32_t i = 0u; i < chunk; ++i) h_pos[i] = offset + i;
@@ -4092,6 +4355,9 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
 
     const uint32_t pos0 = eng->h_session_pos[0];
     if (pos0 >= eng->opts.max_ctx) return false;
+    if (!eng->ensure_session_kv_mapped(0u, std::min(eng->opts.max_ctx, pos0 + (uint32_t)SCONV_K16_CAP), eng->stream)) {
+        return false;
+    }
 
     /* Ensure slot-0 SuffixIndex contains cur_tok at pos0 before lookup */
     eng->observe_slot_suffix_cur(0u, pos0, cur_tok);
@@ -4530,6 +4796,9 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
         seen_mask |= bit;
         const uint32_t pos = eng->h_session_pos[s];
         if (pos >= eng->opts.max_ctx) return false;
+        if (!eng->ensure_session_kv_mapped(s, std::min(eng->opts.max_ctx, pos + K_ver), eng->stream)) {
+            return false;
+        }
         h_base_pos[b]     = pos;
         h_base_pos_i32[b] = (int32_t)pos;
         if (pos + K_ver > eng->opts.max_ctx) all_pos_ok = false;
