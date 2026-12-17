@@ -18,6 +18,7 @@
 
 #include "m5_config.h"
 
+#include <cuda_bf16.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -77,3 +78,15 @@ bool         m5_mtp_run_spec_step_batch(M5Engine* eng,
                                         uint64_t* out_accepted,
                                         uint32_t* out_used_kd,
                                         const M5SamplingParams* sampling_params);
+
+/* In-GPU per-token GDP verify checkpoint hooks (implemented in kernels_gdp.cu).
+ * When armed during a single-slot MTP verify pass (T >= 2), each GDP layer writes
+ * its post-token-(t) (ssm_state, conv_state) for t = 0..T-2 into GPU checkpoint
+ * buffers so partial rejections roll back in-GPU without CPU snapshots or re-forward. */
+void         m5_gdp_arm_verify_checkpoints(float* d_ssm_ckpts,
+                                           __nv_bfloat16* d_conv_ckpts,
+                                           uint32_t max_layers,
+                                           uint32_t max_steps,
+                                           uint32_t ssm_elems_per_layer,
+                                           uint32_t conv_elems_per_layer);
+void         m5_gdp_disarm_verify_checkpoints();

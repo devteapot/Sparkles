@@ -12,8 +12,49 @@
 
 #include "m5_common.cuh"
 #include "m5_kernels.h"
+#include "m5_mtp.h"
 
 #include <stdint.h>
+
+namespace {
+
+struct GdpVerifyCkptState {
+    bool           armed                = false;
+    float*         d_ssm_ckpts          = nullptr;
+    __nv_bfloat16* d_conv_ckpts         = nullptr;
+    uint32_t       max_layers           = 0u;
+    uint32_t       max_steps            = 0u;
+    uint32_t       ssm_elems_per_layer  = 0u;
+    uint32_t       conv_elems_per_layer = 0u;
+    uint32_t       layer_seq            = 0u;
+};
+
+thread_local GdpVerifyCkptState g_gdp_verify_ckpt{};
+
+} /* anonymous namespace */
+
+void m5_gdp_arm_verify_checkpoints(float* d_ssm_ckpts,
+                                   __nv_bfloat16* d_conv_ckpts,
+                                   uint32_t max_layers,
+                                   uint32_t max_steps,
+                                   uint32_t ssm_elems_per_layer,
+                                   uint32_t conv_elems_per_layer) {
+    g_gdp_verify_ckpt.armed                = (d_ssm_ckpts != nullptr &&
+                                              max_layers > 0u && max_steps > 0u &&
+                                              ssm_elems_per_layer > 0u &&
+                                              (conv_elems_per_layer == 0u || d_conv_ckpts != nullptr));
+    g_gdp_verify_ckpt.d_ssm_ckpts          = d_ssm_ckpts;
+    g_gdp_verify_ckpt.d_conv_ckpts         = d_conv_ckpts;
+    g_gdp_verify_ckpt.max_layers           = max_layers;
+    g_gdp_verify_ckpt.max_steps            = max_steps;
+    g_gdp_verify_ckpt.ssm_elems_per_layer  = ssm_elems_per_layer;
+    g_gdp_verify_ckpt.conv_elems_per_layer = conv_elems_per_layer;
+    g_gdp_verify_ckpt.layer_seq            = 0u;
+}
+
+void m5_gdp_disarm_verify_checkpoints() {
+    g_gdp_verify_ckpt = GdpVerifyCkptState{};
+}
 
 namespace sparkles {
 namespace m5 {
@@ -30,12 +71,16 @@ namespace {
  * conv1d operates on the contiguous conv_dim slice starting at offset V_dim!
  */
 
-/* Helper: advance causal depthwise conv1d (k=4, state_len=3) + SiLU for one channel. */
+/* Helper: advance causal depthwise conv1d (k=4, state_len=3) + SiLU for one channel.
+ * When ENABLE_CKPT && ckpt_row != nullptr, also mirrors the post-token conv state directly
+ * from registers to the per-token verify checkpoint buffer (0 extra global reads). */
+template <bool ENABLE_CKPT>
 __device__ __forceinline__ float conv4_step_silu(
     float x_cur,
     __nv_bfloat16* __restrict__ state_row, /* [conv_k - 1] */
     const __nv_bfloat16* __restrict__ w_row, /* [conv_k] */
-    uint32_t conv_k)
+    uint32_t conv_k,
+    __nv_bfloat16* __restrict__ ckpt_row = nullptr)
 {
     if (conv_k == 4u) {
         const __nv_bfloat16 s0 = state_row[0];
@@ -58,9 +103,17 @@ __device__ __forceinline__ float conv4_step_silu(
         acc = fmaf(__bfloat162float(s1), w1, acc);
         acc = fmaf(__bfloat162float(s2), w2, acc);
         acc = fmaf(x_cur, w3, acc);
+        const __nv_bfloat16 s_new = __float2bfloat16_rn(x_cur);
         state_row[0] = s1;
         state_row[1] = s2;
-        state_row[2] = __float2bfloat16_rn(x_cur);
+        state_row[2] = s_new;
+        if constexpr (ENABLE_CKPT) {
+            if (ckpt_row != nullptr) {
+                ckpt_row[0] = s1;
+                ckpt_row[1] = s2;
+                ckpt_row[2] = s_new;
+            }
+        }
         return fast_silu_f32(acc);
     }
 
@@ -77,6 +130,13 @@ __device__ __forceinline__ float conv4_step_silu(
     if (slen > 0u) {
         state_row[slen - 1u] = __float2bfloat16_rn(x_cur);
     }
+    if constexpr (ENABLE_CKPT) {
+        if (ckpt_row != nullptr) {
+            for (uint32_t j = 0u; j < slen; ++j) {
+                ckpt_row[j] = state_row[j];
+            }
+        }
+    }
     return fast_silu_f32(acc);
 }
 
@@ -85,7 +145,8 @@ __device__ __forceinline__ float conv4_step_silu(
  * Block: 64 threads (1 thread per v-channel when head_dim == 64; strided loop if head_dim != 64).
  * Dynamic SMEM: (key_head_dim * head_dim + key_head_dim + head_dim + 32) * sizeof(float)
  *   For D_k=128, D_v=64 -> 8384 floats = 33.5 KiB/CTA (0 spills, 2+ CTAs/SM on SM121). */
-__global__ void __launch_bounds__(64) k_gdp_fused_recurrence(
+template <bool ENABLE_CKPT>
+__global__ void __launch_bounds__(64, 2) k_gdp_fused_recurrence(
     const __nv_bfloat16* __restrict__ proj_all,
     const __nv_bfloat16* __restrict__ conv_w,
     const float* __restrict__ A_log,
@@ -98,7 +159,12 @@ __global__ void __launch_bounds__(64) k_gdp_fused_recurrence(
     uint32_t B, uint32_t T_per_slot,
     uint32_t n_heads, uint32_t key_head_dim, uint32_t head_dim,
     uint32_t conv_k, uint32_t num_householder,
-    float norm_eps, bool has_g_clamp, float g_clamp_val)
+    float norm_eps, bool has_g_clamp, float g_clamp_val,
+    float* __restrict__ d_ssm_ckpt_layer,
+    __nv_bfloat16* __restrict__ d_conv_ckpt_layer,
+    uint64_t ssm_ckpt_step_stride,
+    uint64_t conv_ckpt_step_stride,
+    uint32_t ckpt_max_steps)
 {
     const uint32_t h = blockIdx.x;
     const uint32_t b = blockIdx.y;
@@ -156,6 +222,10 @@ __global__ void __launch_bounds__(64) k_gdp_fused_recurrence(
     for (uint32_t t = 0u; t < T_per_slot; ++t) {
         const uint64_t tok_idx = (uint64_t)b * T_per_slot + t;
         const __nv_bfloat16* row = proj_all + tok_idx * in_proj_dim;
+        const bool do_ckpt_t = ENABLE_CKPT && (t + 1u < T_per_slot) && (t < ckpt_max_steps);
+        __nv_bfloat16* ckpt_conv_t = (do_ckpt_t && d_conv_ckpt_layer != nullptr)
+            ? (d_conv_ckpt_layer + (uint64_t)t * conv_ckpt_step_stride)
+            : nullptr;
 
         /* 2a. Decay factor: decay = exp(-exp(A_log[h]) * softplus(a + dt_bias)) */
         const float a_val = __bfloat162float(row[off_a + h]);
@@ -191,8 +261,9 @@ __global__ void __launch_bounds__(64) k_gdp_fused_recurrence(
             for (uint32_t k = tid; k < key_head_dim; k += blockDim.x) {
                 const uint32_t ch = k_conv_base + k;
                 const float xk = __bfloat162float(row[off_K + u * K_dim + h * key_head_dim + k]);
-                const float ck = conv4_step_silu(
-                    xk, slot_conv + (uint64_t)ch * slen, conv_w + (uint64_t)ch * conv_k, conv_k);
+                __nv_bfloat16* ck_k = ckpt_conv_t ? (ckpt_conv_t + (uint64_t)ch * slen) : nullptr;
+                const float ck = conv4_step_silu<ENABLE_CKPT>(
+                    xk, slot_conv + (uint64_t)ch * slen, conv_w + (uint64_t)ch * conv_k, conv_k, ck_k);
                 s_qk[k] = ck;
                 k_sq = fmaf(ck, ck, k_sq);
             }
@@ -206,8 +277,9 @@ __global__ void __launch_bounds__(64) k_gdp_fused_recurrence(
             for (uint32_t v = tid; v < head_dim; v += blockDim.x) {
                 const uint32_t ch = v_conv_base + v;
                 const float xv = __bfloat162float(row[off_V + u * V_dim + h * head_dim + v]);
-                s_v[v] = conv4_step_silu(
-                    xv, slot_conv + (uint64_t)ch * slen, conv_w + (uint64_t)ch * conv_k, conv_k);
+                __nv_bfloat16* ck_v = ckpt_conv_t ? (ckpt_conv_t + (uint64_t)ch * slen) : nullptr;
+                s_v[v] = conv4_step_silu<ENABLE_CKPT>(
+                    xv, slot_conv + (uint64_t)ch * slen, conv_w + (uint64_t)ch * conv_k, conv_k, ck_v);
             }
             __syncthreads();
 
@@ -256,14 +328,38 @@ __global__ void __launch_bounds__(64) k_gdp_fused_recurrence(
             __syncthreads();
         }
 
+        /* 2b-ckpt. Snapshot post-token-(t) FP32 SSM state directly from SMEM into GPU checkpoint
+         * buffer for t < T_per_slot - 1. Safe with zero extra __syncthreads() because s_state was
+         * synced above and is strictly read-only through steps 2c/2d until the end-of-token sync. */
+        if constexpr (ENABLE_CKPT) {
+            if (do_ckpt_t && d_ssm_ckpt_layer != nullptr) {
+                float* dst_ssm = d_ssm_ckpt_layer
+                               + (uint64_t)t * ssm_ckpt_step_stride
+                               + (uint64_t)h * state_elems;
+                if (state_vec4 && ((((uintptr_t)dst_ssm) & 15u) == 0u)) {
+                    const uint32_t state_f4 = state_elems >> 2;
+                    const float4* src_f4 = reinterpret_cast<const float4*>(s_state);
+                    float4*       dst_f4 = reinterpret_cast<float4*>(dst_ssm);
+                    for (uint32_t idx = tid; idx < state_f4; idx += blockDim.x) {
+                        dst_f4[idx] = src_f4[idx];
+                    }
+                } else {
+                    for (uint32_t idx = tid; idx < state_elems; idx += blockDim.x) {
+                        dst_ssm[idx] = s_state[idx];
+                    }
+                }
+            }
+        }
+
         /* 2c. Convolve + SiLU + L2-norm Q[h, 0..D_k-1] */
         const uint32_t q_conv_base = num_householder * (V_dim + K_dim) + h * key_head_dim;
         float q_sq = 0.0f;
         for (uint32_t k = tid; k < key_head_dim; k += blockDim.x) {
             const uint32_t ch = q_conv_base + k;
             const float xq = __bfloat162float(row[off_Q + h * key_head_dim + k]);
-            const float cq = conv4_step_silu(
-                xq, slot_conv + (uint64_t)ch * slen, conv_w + (uint64_t)ch * conv_k, conv_k);
+            __nv_bfloat16* ck_q = ckpt_conv_t ? (ckpt_conv_t + (uint64_t)ch * slen) : nullptr;
+            const float cq = conv4_step_silu<ENABLE_CKPT>(
+                xq, slot_conv + (uint64_t)ch * slen, conv_w + (uint64_t)ch * conv_k, conv_k, ck_q);
             s_qk[k] = cq;
             q_sq = fmaf(cq, cq, q_sq);
         }
@@ -349,11 +445,43 @@ void launch_gdp_prefill(
         ((size_t)key_head_dim * head_dim + key_head_dim + head_dim + 32u) * sizeof(float);
     dim3 grid(n_heads, 1u);
     dim3 block(64u);
-    k_gdp_fused_recurrence<<<grid, block, smem_bytes, stream>>>(
+
+    if (g_gdp_verify_ckpt.armed && T >= 2u && (T - 1u) <= g_gdp_verify_ckpt.max_steps &&
+        g_gdp_verify_ckpt.layer_seq < g_gdp_verify_ckpt.max_layers) {
+        const uint32_t lseq = g_gdp_verify_ckpt.layer_seq++;
+        const uint32_t expected_ssm = n_heads * key_head_dim * head_dim;
+        const uint32_t conv_dim = num_householder * (n_heads * head_dim) +
+                                  (num_householder + 1u) * (n_heads * key_head_dim);
+        const uint32_t expected_conv = conv_dim * (conv_k > 0u ? (conv_k - 1u) : 0u);
+        if (expected_ssm == g_gdp_verify_ckpt.ssm_elems_per_layer &&
+            expected_conv == g_gdp_verify_ckpt.conv_elems_per_layer) {
+            float* d_ssm_ckpt_layer = g_gdp_verify_ckpt.d_ssm_ckpts
+                                    + (uint64_t)lseq * g_gdp_verify_ckpt.ssm_elems_per_layer;
+            __nv_bfloat16* d_conv_ckpt_layer = (expected_conv > 0u)
+                                             ? (g_gdp_verify_ckpt.d_conv_ckpts
+                                                + (uint64_t)lseq * g_gdp_verify_ckpt.conv_elems_per_layer)
+                                             : nullptr;
+            const uint64_t ssm_step_stride = (uint64_t)g_gdp_verify_ckpt.max_layers
+                                           * g_gdp_verify_ckpt.ssm_elems_per_layer;
+            const uint64_t conv_step_stride = (uint64_t)g_gdp_verify_ckpt.max_layers
+                                            * g_gdp_verify_ckpt.conv_elems_per_layer;
+            k_gdp_fused_recurrence<true><<<grid, block, smem_bytes, stream>>>(
+                proj_all, conv_w, A_log, dt_bias, norm_w,
+                conv_state, ssm_state, nullptr, out_normed,
+                1u, T, n_heads, key_head_dim, head_dim,
+                conv_k, num_householder, norm_eps, has_g_clamp, g_clamp_val,
+                d_ssm_ckpt_layer, d_conv_ckpt_layer,
+                ssm_step_stride, conv_step_stride, g_gdp_verify_ckpt.max_steps);
+            return;
+        }
+    }
+
+    k_gdp_fused_recurrence<false><<<grid, block, smem_bytes, stream>>>(
         proj_all, conv_w, A_log, dt_bias, norm_w,
         conv_state, ssm_state, nullptr, out_normed,
         1u, T, n_heads, key_head_dim, head_dim,
-        conv_k, num_householder, norm_eps, has_g_clamp, g_clamp_val);
+        conv_k, num_householder, norm_eps, has_g_clamp, g_clamp_val,
+        nullptr, nullptr, 0ull, 0ull, 0u);
 }
 
 void launch_gdp_decode_batch(
@@ -377,11 +505,12 @@ void launch_gdp_decode_batch(
         ((size_t)key_head_dim * head_dim + key_head_dim + head_dim + 32u) * sizeof(float);
     dim3 grid(n_heads, B);
     dim3 block(64u);
-    k_gdp_fused_recurrence<<<grid, block, smem_bytes, stream>>>(
+    k_gdp_fused_recurrence<false><<<grid, block, smem_bytes, stream>>>(
         proj_all, conv_w, A_log, dt_bias, norm_w,
         conv_state_pool, ssm_state_pool, d_slot_ids, out_normed,
         B, K_step, n_heads, key_head_dim, head_dim,
-        conv_k, num_householder, norm_eps, has_g_clamp, g_clamp_val);
+        conv_k, num_householder, norm_eps, has_g_clamp, g_clamp_val,
+        nullptr, nullptr, 0ull, 0ull, 0u);
 }
 
 } /* namespace m5 */
