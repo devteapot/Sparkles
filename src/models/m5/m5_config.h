@@ -120,9 +120,9 @@ enum M5RouterBiasSpace : uint8_t {
 };
 
 enum M5DenseQuantMode : uint8_t {
-    M5_DENSE_AUTO  = 0u, /* Preserve checkpoint precision (BF16/MXFP8/NVFP4) */
+    M5_DENSE_AUTO  = 0u, /* Auto from params.json (MXFP8 on Nano, preserve ckpt otherwise) */
     M5_DENSE_BF16  = 1u, /* Dequantize/keep dense projections in BF16 */
-    M5_DENSE_FP8   = 2u, /* On-load per-row FP8 E4M3 dense + LM head */
+    M5_DENSE_FP8   = 2u, /* Native block-32 MXFP8 dense + LM head */
     M5_DENSE_NVFP4 = 3u  /* On-load NVFP4 block-16 quantization for experts & large dense */
 };
 
@@ -255,7 +255,7 @@ struct M5RuntimeOptions {
     bool             paged_kv           = true;
     uint32_t         kv_pool_pages      = 0u;
     bool             use_cuda_graph     = true;
-    bool             kv_fp8             = false; /* BF16 default; opt-in Group-32 FP8 KV */
+    int8_t           kv_fp8             = -1;    /* -1 = auto from params.json dsa.fp8_kv_cache, 0 = BF16, 1 = FP8 */
     M5DenseQuantMode dense_mode         = M5_DENSE_AUTO;
     bool             quantize_experts_nvfp4 = false; /* On-load BF16/MXFP8 -> NVFP4 block-16 quant */
     bool             disable_sdsa       = false; /* Override index_topk -> 0 (dense MQA) */
@@ -310,6 +310,7 @@ bool                 m5_engine_is_paged_kv(const M5Engine* eng);
 uint32_t             m5_engine_kv_pool_pages(const M5Engine* eng);
 uint32_t             m5_engine_max_pages_per_seq(const M5Engine* eng);
 bool                 m5_engine_is_kv_fp8(const M5Engine* eng);
+M5DenseQuantMode     m5_engine_dense_mode(const M5Engine* eng);
 bool                 m5_engine_has_sdsa(const M5Engine* eng);
 M5WeightFormat       m5_engine_expert_format(const M5Engine* eng);
 bool                 m5_engine_has_mtp(const M5Engine* eng);

@@ -35,9 +35,9 @@ bool parse_m5_backend_args(const std::vector<std::string>& args,
         };
 
         if (a == "--kv-fp8") {
-            opts.kv_fp8 = true;
-        } else if (a == "--no-kv-fp8") {
-            opts.kv_fp8 = false;
+            opts.kv_fp8 = 1;
+        } else if (a == "--no-kv-fp8" || a == "--kv-bf16") {
+            opts.kv_fp8 = 0;
         } else if (a == "--experts-nvfp4") {
             opts.quantize_experts_nvfp4 = true;
         } else if (a == "--no-experts-nvfp4") {
@@ -140,6 +140,7 @@ public:
         std::vector<HealthField> fields;
         fields.push_back(HealthField::make_string("m5_variant", c ? m5_variant_name(c->variant) : "unknown"));
         fields.push_back(HealthField::make_bool("kv_fp8", m5_engine_is_kv_fp8(eng_)));
+        fields.push_back(HealthField::make_string("dense_mode", m5_dense_mode_name(m5_engine_dense_mode(eng_))));
         fields.push_back(HealthField::make_bool("sdsa_enabled", m5_engine_has_sdsa(eng_)));
         fields.push_back(HealthField::make_u64("sdsa_topk", c ? c->index_topk : 0u));
         fields.push_back(HealthField::make_string("expert_format", m5_weight_format_name(m5_engine_expert_format(eng_))));
@@ -288,8 +289,9 @@ public:
     void print_options_help(FILE* out) const override {
         std::fprintf(out,
             "Mistral 5 (Nano & Flash — NemotronShortcut) backend options (--arch m5):\n"
-            "  --kv-fp8               Use Group-32 FP8 KV cache instead of BF16\n"
-            "  --dense-mode <mode>    Dense projection precision: auto|bf16|fp8|nvfp4\n"
+            "  --kv-fp8               Force Group-32 FP8 KV cache (default: auto from params.json)\n"
+            "  --kv-bf16/--no-kv-fp8  Force BF16 KV cache (overrides params.json dsa.fp8_kv_cache)\n"
+            "  --dense-mode <mode>    Dense projection precision: auto|bf16|fp8|nvfp4 (auto: fp8 on Nano)\n"
             "  --experts-nvfp4        On-load GPU NVFP4 block-16 quantization of MoE experts\n"
             "  --no-sdsa              Disable SDSA Top-K sparse attention (force dense NoPE MQA)\n"
             "  --mtp-depth <0..3>     MTP speculative draft depth (default: 3; 0 disables)\n"

@@ -245,9 +245,9 @@ void print_usage(const char* prog) {
         "  --top-k <N>               Top-k cutoff (default: 0 = disabled)\n"
         "  --presence-penalty <f>    Presence penalty (default: 0.0)\n"
         "  --seed <u64>              RNG seed for stochastic sampling (default: 42)\n"
-        "  --kv-fp8                  Use Group-32 FP8 KV cache\n"
-        "  --kv-bf16                 Use BF16 KV cache (default)\n"
-        "  --dense-mode <mode>       Dense projection precision: auto|bf16|fp8|nvfp4\n"
+        "  --kv-fp8                  Force Group-32 FP8 KV cache (default: auto from params.json)\n"
+        "  --kv-bf16                 Force BF16 KV cache (overrides params.json dsa.fp8_kv_cache)\n"
+        "  --dense-mode <mode>       Dense projection precision: auto|bf16|fp8|nvfp4 (auto: fp8 on Nano)\n"
         "  --experts-nvfp4           On-load GPU NVFP4 quantization of MoE experts\n"
         "  --no-sdsa                 Disable SDSA Top-K sparse attention\n"
         "  --no-mtp                  Disable MTP speculative decoding\n"
@@ -352,9 +352,9 @@ int main(int argc, char** argv) {
             if (!need_arg(val)) return 2;
             sp.seed = std::strtoull(val.c_str(), nullptr, 10);
         } else if (a == "--kv-fp8") {
-            opts.kv_fp8 = true;
-        } else if (a == "--kv-bf16") {
-            opts.kv_fp8 = false;
+            opts.kv_fp8 = 1;
+        } else if (a == "--kv-bf16" || a == "--no-kv-fp8") {
+            opts.kv_fp8 = 0;
         } else if (a == "--dense-mode") {
             if (!need_arg(val)) return 2;
             if (val == "auto")       opts.dense_mode = M5_DENSE_AUTO;
@@ -484,7 +484,7 @@ int main(int argc, char** argv) {
                  m5_engine_has_mtp(eng) ? "on" : "off",
                  m5_engine_has_vision(eng) ? "on" : "off",
                  m5_engine_is_kv_fp8(eng) ? "fp8" : "bf16",
-                 m5_dense_mode_name(opts.dense_mode),
+                 m5_dense_mode_name(m5_engine_dense_mode(eng)),
                  opts.use_cuda_graph ? "on" : "off", warmup_ms,
                  load_s, m5_engine_gpu_allocated_gb(eng));
 
@@ -737,7 +737,7 @@ int main(int argc, char** argv) {
            << "  \"uma_mem_available_gb\": " << uma_avail_gb << ",\n"
            << "  \"uma_mem_total_gb\": " << uma_total_gb << ",\n"
            << "  \"kv_fp8\": " << (m5_engine_is_kv_fp8(eng) ? "true" : "false") << ",\n"
-           << "  \"dense_mode\": \"" << m5_dense_mode_name(opts.dense_mode) << "\",\n"
+           << "  \"dense_mode\": \"" << m5_dense_mode_name(m5_engine_dense_mode(eng)) << "\",\n"
            << "  \"sdsa_enabled\": " << (m5_engine_has_sdsa(eng) ? "true" : "false") << ",\n"
            << "  \"cuda_graph\": " << (opts.use_cuda_graph ? "true" : "false") << ",\n"
            << "  \"graph_warmup_ms\": " << warmup_ms << ",\n"

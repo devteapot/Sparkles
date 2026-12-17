@@ -1853,7 +1853,8 @@ M5Engine* m5_engine_create(const char* model_dir,
         return nullptr;
     }
     if (eng->opts.disable_sdsa) eng->cfg.index_topk = 0u;
-    eng->kv_fp8 = eng->opts.kv_fp8;
+    eng->kv_fp8 = (eng->opts.kv_fp8 < 0) ? eng->cfg.dsa_fp8_kv_cache
+                                         : (eng->opts.kv_fp8 != 0);
 
     const cudaError_t st_err = cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking);
     if (st_err != cudaSuccess) {
@@ -1891,6 +1892,19 @@ M5Engine* m5_engine_create(const char* model_dir,
         std::fprintf(stderr, "[m5_engine] safetensors error: %s\n", err.c_str());
         m5_engine_free(eng);
         return nullptr;
+    }
+
+    /* Canonical zero-flag auto-default for dense projection precision:
+     *   - Checkpoints declaring quantization.qformat_weight == "fp8_e4m3"
+     *     (or shipping Mistral-native *.qscale_weight tensors, e.g. Mistral 5 Nano)
+     *     auto-resolve M5_DENSE_AUTO -> M5_DENSE_FP8 (native MXFP8).
+     *   - Unquantized / synthetic BF16 test checkpoints stay M5_DENSE_BF16 so
+     *     exact BF16 parity tests remain untouched. */
+    if (eng->opts.dense_mode == M5_DENSE_AUTO) {
+        const bool want_fp8_dense =
+            (eng->cfg.has_quantization_config && eng->cfg.quant_qformat_weight == "fp8_e4m3") ||
+            reader.has_tensor_suffix(".qscale_weight");
+        eng->opts.dense_mode = want_fp8_dense ? M5_DENSE_FP8 : M5_DENSE_BF16;
     }
 
     const M5ModelConfig& c = eng->cfg;

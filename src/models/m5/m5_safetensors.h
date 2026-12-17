@@ -240,6 +240,17 @@ public:
         return (shard_idx < shards_.size()) ? shards_[shard_idx].size : 0u;
     }
 
+    bool has_tensor_suffix(const std::string& sfx) const {
+        for (const auto& kv : tensors_) {
+            const std::string& k = kv.first;
+            if (k.size() >= sfx.size() &&
+                k.compare(k.size() - sfx.size(), sfx.size(), sfx) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /* Thread-safe exact POSIX pread() loop (handles EINTR & short reads without mmap faults). */
     bool pread_exact(uint32_t shard_idx, size_t file_offset, void* dst, size_t nbytes) const {
         if (shard_idx >= shards_.size()) return false;

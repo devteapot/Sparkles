@@ -750,7 +750,8 @@ int test_packed_mxfp4_converted_format(const std::string& tmp_dir) {
           "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
           "layer_naming_convention": "megatron",
           "squared_relu_tanh_clamp_scale": 16.0,
-          "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-6},
+          "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-6, "fp8_kv_cache": true},
+          "quantization": {"qformat_weight": "fp8_e4m3", "qscheme_weight": "BLOCK", "use_ue8m0_for_qscales": true},
           "moe": {"num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16,
                   "expert_hidden_dim": 4096, "expert_latent_dim": 768,
                   "router_bias_space": "score"},
@@ -773,6 +774,16 @@ int test_packed_mxfp4_converted_format(const std::string& tmp_dir) {
     CHECK(cfg.has_vision_config && cfg.projector_gelu_tanh, "vision_encoder.projector_gelu_tanh_approximate must be true");
     CHECK(cfg.image_token_id == 10 && !cfg.projector_bias, "vision_encoder image_token_id/adapter_bias mismatch");
     CHECK(cfg.vision_patch_size == 14u && cfg.vision_num_layers == 30u, "vision_encoder dims mismatch");
+    CHECK(cfg.dsa_fp8_kv_cache, "dsa.fp8_kv_cache must parse as true");
+    CHECK(cfg.has_quantization_config && cfg.quant_qformat_weight == "fp8_e4m3",
+          "quantization.qformat_weight must parse as fp8_e4m3");
+
+    /* Verify canonical zero-flag runtime option defaults */
+    M5RuntimeOptions def_opts{};
+    CHECK(def_opts.kv_fp8 == -1, "default kv_fp8 must be -1 (auto from params.json)");
+    CHECK(def_opts.dense_mode == M5_DENSE_AUTO, "default dense_mode must be M5_DENSE_AUTO");
+    CHECK(def_opts.use_mtp && def_opts.mtp_depth == 3u, "default MTP-3 must be enabled");
+    CHECK(def_opts.paged_kv && def_opts.use_cuda_graph, "default paged_kv and use_cuda_graph must be enabled");
 
     /* Write a minimal safetensors shard with unprefixed vision + MXFP8 qscale + packed MXFP4 expert keys */
     std::vector<uint8_t> zeros64(64, 0);
@@ -807,6 +818,8 @@ int test_packed_mxfp4_converted_format(const std::string& tmp_dir) {
           "unprefixed vision_encoder.ln_pre.weight lookup failed");
     CHECK(reader.find_lm("layers.1.ffn.ffn.w1.qscale_weight") != nullptr,
           "F32 qscale_weight lookup failed");
+    CHECK(reader.has_tensor_suffix(".qscale_weight"),
+          "has_tensor_suffix('.qscale_weight') must detect Mistral-native qscale tensors");
     const auto* ew = reader.find_lm("layers.5.experts.0.w1.weight");
     const auto* es = reader.find_lm("layers.5.experts.0.w1.weight_scale");
     CHECK(ew && ew->dtype == sparkles::m5::StDtype::U8 && es && es->dtype == sparkles::m5::StDtype::U8,
