@@ -9,12 +9,116 @@
 #include "m5_engine_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <vector>
 
 using namespace sparkles::m5;
 
 namespace {
+
+std::atomic<bool> g_m5_debug_layers{false};
+
+inline float m5_bf16_bits_to_f32(uint16_t u) {
+    const uint32_t bits = ((uint32_t)u) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f;
+}
+
+void debug_print_bf16_stats(cudaStream_t st, int layer_idx, const char* tag,
+                            const __nv_bfloat16* d_buf, uint32_t T, uint32_t H) {
+    if (!d_buf || T == 0u || H == 0u) return;
+    std::vector<uint16_t> row(H, 0u);
+    cudaStreamSynchronize(st);
+    if (cudaMemcpy(row.data(), d_buf + (size_t)(T - 1u) * H,
+                   (size_t)H * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return;
+    }
+    double sq = 0.0;
+    double max_abs = 0.0;
+    for (uint32_t i = 0u; i < H; ++i) {
+        const double v = (double)m5_bf16_bits_to_f32(row[i]);
+        sq += v * v;
+        const double av = std::fabs(v);
+        if (av > max_abs) max_abs = av;
+    }
+    const float h0 = (H > 0u) ? m5_bf16_bits_to_f32(row[0]) : 0.0f;
+    const float h1 = (H > 1u) ? m5_bf16_bits_to_f32(row[1]) : 0.0f;
+    const float h2 = (H > 2u) ? m5_bf16_bits_to_f32(row[2]) : 0.0f;
+    const float h3 = (H > 3u) ? m5_bf16_bits_to_f32(row[3]) : 0.0f;
+    std::fprintf(stderr,
+                 "[M5 DBG L=%2d %-20s] l2=%.4f rms=%.5f max_abs=%.4f head4=[%.4f, %.4f, %.4f, %.4f]\n",
+                 layer_idx, tag, std::sqrt(sq), std::sqrt(sq / (double)H), max_abs,
+                 h0, h1, h2, h3);
+}
+
+void debug_print_streams_stats(cudaStream_t st, int layer_idx, const char* tag,
+                               const void* d_streams, uint32_t T, uint32_t R, uint32_t H,
+                               bool residual_fp32) {
+    if (!d_streams || T == 0u || R == 0u || H == 0u) return;
+    const size_t elems = (size_t)R * H;
+    const size_t tok_off = (size_t)(T - 1u) * elems;
+    cudaStreamSynchronize(st);
+    double sq = 0.0;
+    double max_abs = 0.0;
+    float head4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (residual_fp32) {
+        std::vector<float> buf(elems, 0.0f);
+        if (cudaMemcpy(buf.data(), static_cast<const float*>(d_streams) + tok_off,
+                       elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return;
+        }
+        for (size_t i = 0u; i < elems; ++i) {
+            const double v = (double)buf[i];
+            sq += v * v;
+            const double av = std::fabs(v);
+            if (av > max_abs) max_abs = av;
+        }
+        for (uint32_t j = 0u; j < 4u && j < elems; ++j) head4[j] = buf[j];
+    } else {
+        std::vector<uint16_t> buf(elems, 0u);
+        if (cudaMemcpy(buf.data(), static_cast<const uint16_t*>(d_streams) + tok_off,
+                       elems * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return;
+        }
+        for (size_t i = 0u; i < elems; ++i) {
+            const double v = (double)m5_bf16_bits_to_f32(buf[i]);
+            sq += v * v;
+            const double av = std::fabs(v);
+            if (av > max_abs) max_abs = av;
+        }
+        for (uint32_t j = 0u; j < 4u && j < elems; ++j) head4[j] = m5_bf16_bits_to_f32(buf[j]);
+    }
+    std::fprintf(stderr,
+                 "[M5 DBG L=%2d %-20s] l2=%.4f rms=%.5f max_abs=%.4f s0_head4=[%.4f, %.4f, %.4f, %.4f]\n",
+                 layer_idx, tag, std::sqrt(sq), std::sqrt(sq / (double)elems), max_abs,
+                 head4[0], head4[1], head4[2], head4[3]);
+}
+
+void debug_print_moe_router(cudaStream_t st, int layer_idx,
+                            const int32_t* d_topk_ids, const float* d_topk_w,
+                            uint32_t T, uint32_t top_k) {
+    if (!d_topk_ids || !d_topk_w || T == 0u || top_k == 0u) return;
+    std::vector<int32_t> ids(top_k, 0);
+    std::vector<float> ws(top_k, 0.0f);
+    cudaStreamSynchronize(st);
+    if (cudaMemcpy(ids.data(), d_topk_ids + (size_t)(T - 1u) * top_k,
+                   (size_t)top_k * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return;
+    }
+    if (cudaMemcpy(ws.data(), d_topk_w + (size_t)(T - 1u) * top_k,
+                   (size_t)top_k * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return;
+    }
+    std::fprintf(stderr, "[M5 DBG L=%2d moe_router          ] topk=[", layer_idx);
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        std::fprintf(stderr, "%s%d:%.4f", k ? ", " : "", ids[k], ws[k]);
+    }
+    std::fprintf(stderr, "]\n");
+}
 
 __global__ void split_qkv_kernel(
     const __nv_bfloat16* __restrict__ qkv,
@@ -110,7 +214,8 @@ void run_shortcut_moe(M5Engine* eng, const M5LayerWeights& lw, uint32_t T) {
                       T, R, H, c.residual_in_fp32, st);
 }
 
-void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, uint32_t T) {
+void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, uint32_t T,
+                            bool dump_layer_debug = false) {
     const M5ModelConfig& c = eng->cfg;
     const uint32_t H = c.hidden_size;
     const uint32_t R = c.wide_streams;
@@ -119,6 +224,10 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
     const size_t ssm_stride  = (size_t)c.gdp_num_heads * c.gdp_key_head_dim * c.gdp_head_dim;
     const int32_t* page_table = eng->d_page_tables + (size_t)sess * eng->max_pages_per_seq;
     cudaStream_t st = eng->stream;
+
+    if (dump_layer_debug) {
+        debug_print_streams_stats(st, -1, "embed_streams", eng->d_streams, T, R, H, c.residual_in_fp32);
+    }
 
     for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
         const M5LayerWeights& lw = eng->layers[l];
@@ -201,11 +310,28 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
                           lw.write_logit, lw.retention_logit, c.wide_max_forget,
                           T, R, H, c.residual_in_fp32, st);
 
-        if (is_moe) run_shortcut_moe(eng, lw, T);
+        if (dump_layer_debug) {
+            debug_print_bf16_stats(st, (int)l, m5_layer_type_name(lw.type), eng->d_mixer_out, T, H);
+        }
+
+        if (is_moe) {
+            run_shortcut_moe(eng, lw, T);
+            if (dump_layer_debug) {
+                debug_print_bf16_stats(st, (int)l, "shortcut_moe_out", eng->d_moe_out, T, H);
+                debug_print_moe_router(st, (int)l, eng->d_topk_ids, eng->d_topk_w, T, c.num_experts_per_tok);
+            }
+        }
+
+        if (dump_layer_debug) {
+            debug_print_streams_stats(st, (int)l, "post_layer_streams", eng->d_streams, T, R, H, c.residual_in_fp32);
+        }
     }
 
     launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
                              eng->d_final_hidden, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    if (dump_layer_debug) {
+        debug_print_bf16_stats(st, (int)c.num_hidden_layers, "final_norm", eng->d_final_hidden, T, H);
+    }
 }
 
 size_t kv_pg_data_b(const M5ModelConfig& c, bool fp8) {
@@ -425,7 +551,8 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
         }
     }
 
-    run_single_slot_layers(eng, sess, start_pos, T);
+    const bool dbg_layers = g_m5_debug_layers.load(std::memory_order_relaxed) && compute_next_token;
+    run_single_slot_layers(eng, sess, start_pos, T, dbg_layers);
     eng->sess_pos[sess] = start_pos + T;
 
     const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(T - 1u) * c.hidden_size;
@@ -662,4 +789,102 @@ bool m5_engine_get_last_logits(M5Engine* eng, uint32_t sess, float* host_out_voc
     cudaStreamSynchronize(eng->stream);
     return cudaMemcpy(host_out_vocab, eng->d_last_logits + (size_t)sess * eng->cfg.vocab_size,
                       eng->cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+bool m5_engine_get_logits_fp32(M5Engine* eng, uint32_t sess, float* host_out_vocab) {
+    return m5_engine_get_last_logits(eng, sess, host_out_vocab);
+}
+
+void m5_engine_set_debug_layers(M5Engine* eng, bool enabled) {
+    (void)eng;
+    g_m5_debug_layers.store(enabled, std::memory_order_relaxed);
+}
+
+bool m5_engine_eval_logits(M5Engine* eng,
+                           const int32_t* tokens,
+                           uint32_t T,
+                           const uint32_t* eval_positions,
+                           uint32_t num_eval,
+                           float* out_logits_host,
+                           int32_t* out_next_token,
+                           bool dump_layer_debug) {
+    if (!eng || !tokens || T == 0u || T > eng->opts.max_ctx) return false;
+    if (num_eval > 0u && (!eval_positions || !out_logits_host)) return false;
+    for (uint32_t ei = 0u; ei < num_eval; ++ei) {
+        if (eval_positions[ei] >= T) {
+            std::fprintf(stderr, "[m5_engine] eval_position[%u]=%u out of range (T=%u)\n",
+                         ei, eval_positions[ei], T);
+            return false;
+        }
+    }
+
+    const M5ModelConfig& c = eng->cfg;
+    cudaStream_t st = eng->stream;
+    m5_engine_reset_session(eng, 0u);
+
+    const uint32_t chunk_cap = std::min(eng->opts.prefill_chunk, eng->max_work_tokens);
+    if (chunk_cap == 0u) return false;
+
+    uint32_t offset = 0u;
+    while (offset < T) {
+        const uint32_t chunk = std::min(T - offset, chunk_cap);
+        if (cudaMemcpyAsync(eng->d_token_ids, tokens + offset,
+                            chunk * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            return false;
+        }
+        launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                     chunk, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+
+        const bool is_last_chunk = (offset + chunk == T);
+        const bool dbg_this = (dump_layer_debug || g_m5_debug_layers.load(std::memory_order_relaxed)) && is_last_chunk;
+        run_single_slot_layers(eng, 0u, offset, chunk, dbg_this);
+        eng->sess_pos[0] = offset + chunk;
+
+        for (uint32_t ei = 0u; ei < num_eval; ++ei) {
+            const uint32_t ep = eval_positions[ei];
+            if (ep >= offset && ep < offset + chunk) {
+                const __nv_bfloat16* hp = eng->d_final_hidden + (size_t)(ep - offset) * c.hidden_size;
+                launch_lm_head_fp32(hp, eng->lm_head, eng->d_logits, 1u, st);
+                if (cudaMemcpyAsync(out_logits_host + (size_t)ei * c.vocab_size,
+                                    eng->d_logits,
+                                    (size_t)c.vocab_size * sizeof(float),
+                                    cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+                    return false;
+                }
+                if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+            }
+        }
+
+        if (is_last_chunk) {
+            const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(chunk - 1u) * c.hidden_size;
+            cudaMemcpyAsync(eng->d_slot_hidden, d_last_h,
+                            (size_t)c.hidden_size * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
+            if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
+                m5_mtp_update_slot_hidden(eng->mtp, 0u, d_last_h, eng->sess_pos[0]);
+            }
+            if (out_next_token) {
+                launch_lm_head_fp32(d_last_h, eng->lm_head, eng->d_logits, 1u, st);
+                cudaMemcpyAsync(eng->d_last_logits, eng->d_logits,
+                                (size_t)c.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, st);
+                M5SamplingParams greedy_sp{};
+                greedy_sp.temperature = 0.0f;
+                greedy_sp.top_p = 1.0f;
+                greedy_sp.min_p = 0.0f;
+                greedy_sp.top_k = 0u;
+                const uint32_t slot0 = 0u;
+                cudaMemcpyAsync(eng->d_sampling, &greedy_sp, sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(eng->d_slot_ids, &slot0, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+                launch_sample_tokens(eng->d_logits, 1u, c.vocab_size, eng->d_sampling, eng->d_out_tokens, st,
+                                     eng->d_seen_mask, eng->d_slot_ids, eng->seen_mask_words);
+                int32_t tok = 0;
+                if (cudaMemcpyAsync(&tok, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+                    return false;
+                }
+                if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+                *out_next_token = tok;
+            }
+        }
+        offset += chunk;
+    }
+    return true;
 }

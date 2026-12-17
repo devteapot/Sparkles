@@ -5,6 +5,7 @@
   autoAddDriverRunpath,
   enableQwen4 ? true,
   enableInkling2 ? true,
+  enableM5 ? true,
 }:
 let
   inherit (cudaPackages) backendStdenv;
@@ -38,13 +39,15 @@ backendStdenv.mkDerivation {
     "CUDA_HOME=${cudaHome}"
     "ENABLE_QWEN4=${if enableQwen4 then "1" else "0"}"
     "ENABLE_INKLING2=${if enableInkling2 then "1" else "0"}"
+    "ENABLE_M5=${if enableM5 then "1" else "0"}"
   ];
 
   # `all` builds server plus each enabled per-model standalone engine binary.
   buildFlags =
     [ "server" ]
     ++ lib.optional enableQwen4 "build/qwen4_engine"
-    ++ lib.optional enableInkling2 "build/inkling2_engine";
+    ++ lib.optional enableInkling2 "build/inkling2_engine"
+    ++ lib.optional enableM5 "build/m5_engine";
 
   enableParallelBuilding = true;
 
@@ -56,6 +59,9 @@ backendStdenv.mkDerivation {
     fi
     if [ -e build/inkling2_engine ]; then
       install -Dm755 build/inkling2_engine -t $out/bin
+    fi
+    if [ -e build/m5_engine ]; then
+      install -Dm755 build/m5_engine -t $out/bin
     fi
     runHook postInstall
   '';

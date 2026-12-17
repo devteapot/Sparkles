@@ -2,8 +2,8 @@
 """Compact offline logprob & greedy continuation vector verifier for Sparkles.
 
 Modeled on antirez/ds4's `ds4_test --logprob-vectors` / `--local-golden-vectors`.
-Supports both Qwen4-35B-A3B (`build/qwen4_engine`) and Inkling-2-Mini
-(`build/inkling2_engine`).
+Supports Qwen4-35B-A3B (`build/qwen4_engine`), Inkling-2-Mini
+(`build/inkling2_engine`), and Mistral 5 (`build/m5_engine`).
 
 Modes:
   1. Pure-CPU self-test (no model or GPU required):
@@ -36,7 +36,7 @@ import tempfile
 from typing import Any
 
 SCHEMA_VERSION = 1
-SUPPORTED_ARCHES = ("qwen4", "inkling2")
+SUPPORTED_ARCHES = ("qwen4", "inkling2", "m5")
 
 # Curated deterministic 4-prompt probe covering factual/prose, code, math, and JSON.
 CURATED_PROMPTS: list[dict[str, str]] = [
@@ -105,7 +105,7 @@ def default_engine_path(arch: str) -> Path:
 
 
 def render_prompt_for_arch(prompt: str, arch: str, raw_prompt: bool = False) -> str:
-    """Render a deterministic non-thinking chat prompt for Qwen4 or Inkling-2-Mini."""
+    """Render a deterministic non-thinking chat prompt for Qwen4, Inkling-2-Mini, or Mistral 5."""
     if raw_prompt:
         return prompt
     if arch == "qwen4":
@@ -120,6 +120,9 @@ def render_prompt_for_arch(prompt: str, arch: str, raw_prompt: bool = False) -> 
             "<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|>"
             f"<|message_user|><|content_text|>{prompt}<|end_message|>"
         )
+    if arch == "m5":
+        # Matches M5Tokenizer::apply_chat_template(..., reasoning_effort="off") (Mistral v16 Tekken)
+        return f"<s>[INST]{prompt}[/INST]"
     raise ValueError(f"Unsupported arch: {arch}")
 
 
@@ -342,7 +345,7 @@ def build_engine_command(
     top_k: int,
     extra_args: list[str] | None = None,
 ) -> list[str]:
-    """Construct exact CLI invocation for qwen4_engine or inkling2_engine."""
+    """Construct exact CLI invocation for qwen4_engine, inkling2_engine, or m5_engine."""
     if arch not in SUPPORTED_ARCHES:
         raise ValueError(f"Unsupported arch: {arch}")
     cmd = [
@@ -417,6 +420,65 @@ def _tokenize_inkling2_tiktoken(model_dir: Path, rendered_prompt: str) -> list[i
     return [int(x) for x in enc.encode(rendered_prompt, allowed_special="all")]
 
 
+def _tokenize_m5_tekken(model_dir: Path, rendered_prompt: str) -> list[int]:
+    """Tokenize a rendered Mistral 5 prompt directly from tekken.json via tiktoken."""
+    import base64
+    import re
+    import tiktoken  # type: ignore
+
+    tekken_path = model_dir / "tekken.json"
+    if not tekken_path.exists():
+        raise FileNotFoundError(f"Missing {tekken_path}")
+    data = json.loads(tekken_path.read_text(encoding="utf-8"))
+    cfg = data.get("config") or {}
+    num_special = int(cfg.get("default_num_special_tokens", 1000))
+    default_vocab = int(cfg.get("default_vocab_size", 0))
+    n4_v6_pat = (
+        r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"""
+        r"""|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"""
+        r"""|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
+    )
+    pat_str = str(cfg.get("pattern") or n4_v6_pat)
+
+    special_map: dict[str, int] = {}
+    for st in data.get("special_tokens") or []:
+        tstr = st.get("token_str")
+        if tstr:
+            special_map[str(tstr)] = int(st["rank"])
+
+    mergeable_ranks: dict[bytes, int] = {}
+    for entry in data.get("vocab") or []:
+        rank = int(entry["rank"])
+        if default_vocab > 0 and num_special + rank >= default_vocab:
+            continue
+        raw_b = base64.b64decode(entry["token_bytes"])
+        if raw_b not in mergeable_ranks:
+            mergeable_ranks[raw_b] = rank
+
+    enc = tiktoken.Encoding(
+        name="m5_tekken",
+        pat_str=pat_str,
+        mergeable_ranks=mergeable_ranks,
+        special_tokens={},
+    )
+    if not special_map:
+        return [num_special + int(t) for t in enc.encode(rendered_prompt, disallowed_special=())]
+
+    sp_re = re.compile("|".join(re.escape(k) for k in sorted(special_map.keys(), key=len, reverse=True)))
+    out: list[int] = []
+    pos = 0
+    for m in sp_re.finditer(rendered_prompt):
+        if m.start() > pos:
+            seg = rendered_prompt[pos : m.start()]
+            out.extend(num_special + int(t) for t in enc.encode(seg, disallowed_special=()))
+        out.append(special_map[m.group(0)])
+        pos = m.end()
+    if pos < len(rendered_prompt):
+        seg = rendered_prompt[pos:]
+        out.extend(num_special + int(t) for t in enc.encode(seg, disallowed_special=()))
+    return out
+
+
 def tokenize_prompt(
     prompt: str,
     arch: str,
@@ -439,6 +501,11 @@ def tokenize_prompt(
         if arch == "inkling2" and (d / "tiktoken" / "tokenizer.model").exists():
             try:
                 return rendered, _tokenize_inkling2_tiktoken(d, rendered)
+            except Exception as e:
+                last_err = e
+        if arch == "m5" and (d / "tekken.json").exists():
+            try:
+                return rendered, _tokenize_m5_tekken(d, rendered)
             except Exception as e:
                 last_err = e
         if (d / "tokenizer.json").exists() or (d / "tokenizer_config.json").exists():
@@ -697,18 +764,24 @@ def run_self_test() -> int:
         {p["category"] for p in CURATED_PROMPTS} == {"factual", "code", "math", "json"},
     )
 
-    # 2. Chat template rendering (both architectures + raw prompt)
+    # 2. Chat template rendering (all architectures + raw prompt)
     q_ren = render_prompt_for_arch("Hello", "qwen4", raw_prompt=False)
     check("qwen4_template", "<|im_start|>user\nHello<|im_end|>" in q_ren and "<think></think>" in q_ren, q_ren)
     i_ren = render_prompt_for_arch("Hello", "inkling2", raw_prompt=False)
     check("inkling2_template", "Thinking effort level: 0.0" in i_ren and "<|message_user|><|content_text|>Hello<|end_message|>" in i_ren, i_ren)
+    m5_ren = render_prompt_for_arch("Hello", "m5", raw_prompt=False)
+    check("m5_template", m5_ren == "<s>[INST]Hello[/INST]", m5_ren)
     check("raw_template", render_prompt_for_arch("Hello", "qwen4", raw_prompt=True) == "Hello")
+    check("m5_raw_template", render_prompt_for_arch("Hello", "m5", raw_prompt=True) == "Hello")
 
-    # 3. CLI command builder for both architectures
+    # 3. CLI command builder & engine path for all architectures
+    check("m5_default_engine", default_engine_path("m5") == Path("build") / "m5_engine")
     q_cmd = build_engine_command("build/qwen4_engine", "qwen4", "m.q4gb10", "p.ids", "lp.json", 32, 20, ["--kv-nvfp4"])
     check("qwen4_cmd", "--dump-logprobs" in q_cmd and "--logprobs-top-k" in q_cmd and "--kv-nvfp4" in q_cmd, str(q_cmd))
     i_cmd = build_engine_command("build/inkling2_engine", "inkling2", "models/Inkling-2-Mini", "p.ids", "lp.json", 32, 99, ["--dspark-fp8"])
     check("inkling2_cmd_clamp", i_cmd[i_cmd.index("--logprobs-top-k") + 1] == "64", str(i_cmd))
+    m5_cmd = build_engine_command("build/m5_engine", "m5", "models/Mistral-5-Nano", "p.ids", "lp.json", 32, 20, ["--kv-fp8", "--no-mtp"])
+    check("m5_cmd", m5_cmd[0] == "build/m5_engine" and "--dump-logprobs" in m5_cmd and "--kv-fp8" in m5_cmd and "--no-mtp" in m5_cmd, str(m5_cmd))
 
     # 4. Fixture round-trip save & load (6-decimal rounding)
     ref_steps = [_make_synthetic_step(s, 1000 + s * 100) for s in range(6)]
@@ -741,6 +814,12 @@ def run_self_test() -> int:
         check("fixture_roundtrip_arch", loaded["arch"] == "qwen4")
         check("fixture_roundtrip_steps", len(loaded["prompts"][0]["steps"]) == 6)
         check("fixture_roundtrip_topk", len(loaded["prompts"][0]["steps"][0]["top_k"]) == 20)
+
+        m5_fixture = dict(fixture, arch="m5", model_name="Mistral-5-Nano", engine_name="m5_engine")
+        m5_vec_p = Path(td) / "m5-local-golden.vec.json"
+        save_vector_fixture(m5_vec_p, m5_fixture)
+        m5_loaded = load_vector_fixture(m5_vec_p)
+        check("fixture_roundtrip_m5_arch", m5_loaded["arch"] == "m5")
 
     thresholds = VerifyThresholds()
 
@@ -855,8 +934,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--capture", action="store_true", help="Capture golden logprob vectors from engine")
     mode.add_argument("--verify", action="store_true", help="Verify engine output against golden logprob vectors")
 
-    ap.add_argument("--arch", choices=SUPPORTED_ARCHES, default="qwen4", help="Model architecture (qwen4|inkling2)")
-    ap.add_argument("--model", type=str, default="", help="Model file (.q4gb10) or directory (Inkling-2-Mini)")
+    ap.add_argument("--arch", choices=SUPPORTED_ARCHES, default="qwen4", help="Model architecture (qwen4|inkling2|m5)")
+    ap.add_argument("--model", type=str, default="", help="Model file (.q4gb10) or directory (Inkling-2-Mini / Mistral-5)")
     ap.add_argument("--engine", type=str, default="", help="Path to engine binary (default: build/<arch>_engine)")
     ap.add_argument("--tokenizer-dir", type=str, default="", help="Tokenizer directory for --capture")
     ap.add_argument("--prompt-tokens-json", type=str, default="", help="Optional JSON mapping prompt_id -> token_ids for --capture")
