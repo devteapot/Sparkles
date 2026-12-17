@@ -83,11 +83,12 @@ __global__ void k_kv_write_prefill(
     void* __restrict__ v_cache_pool,
     float* __restrict__ k_scale_pool,
     float* __restrict__ v_scale_pool,
-    __nv_bfloat16* __restrict__ idx_k_pool,
+    void* __restrict__ idx_k_pool,
+    float* __restrict__ idx_k_scale_pool,
     const int32_t* __restrict__ page_table,
     uint32_t start_pos, uint32_t T,
     uint32_t page_tokens, uint32_t head_dim, uint32_t index_dim,
-    bool kv_fp8)
+    bool kv_fp8, bool idx_fp8)
 {
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
@@ -106,7 +107,10 @@ __global__ void k_kv_write_prefill(
     write_kv_vec(v_in + (uint64_t)t * head_dim, v_cache_pool, v_scale_pool, elem_off, scale_off, head_dim, kv_fp8);
 
     if (idx_k_in && idx_k_pool) {
-        copy_bf16_vec_u4(idx_k_in + (uint64_t)t * index_dim, idx_k_pool + slot_idx * index_dim, index_dim);
+        const uint64_t idx_elem_off  = slot_idx * index_dim;
+        const uint64_t idx_scale_off = slot_idx * (index_dim >> 5);
+        write_kv_vec(idx_k_in + (uint64_t)t * index_dim, idx_k_pool, idx_k_scale_pool,
+                     idx_elem_off, idx_scale_off, index_dim, idx_fp8);
     }
 }
 
@@ -118,13 +122,14 @@ __global__ void k_kv_write_decode_batch(
     void* __restrict__ v_cache_pool,
     float* __restrict__ k_scale_pool,
     float* __restrict__ v_scale_pool,
-    __nv_bfloat16* __restrict__ idx_k_pool,
+    void* __restrict__ idx_k_pool,
+    float* __restrict__ idx_k_scale_pool,
     const int32_t* __restrict__ page_tables,
     const uint32_t* __restrict__ d_slot_ids,
     const uint32_t* __restrict__ d_positions,
     uint32_t B, uint32_t max_pages_per_seq,
     uint32_t page_tokens, uint32_t head_dim, uint32_t index_dim,
-    bool kv_fp8)
+    bool kv_fp8, bool idx_fp8)
 {
     const uint32_t b = blockIdx.x;
     if (b >= B) return;
@@ -144,17 +149,166 @@ __global__ void k_kv_write_decode_batch(
     write_kv_vec(v_in + (uint64_t)b * head_dim, v_cache_pool, v_scale_pool, elem_off, scale_off, head_dim, kv_fp8);
 
     if (idx_k_in && idx_k_pool) {
-        copy_bf16_vec_u4(idx_k_in + (uint64_t)b * index_dim, idx_k_pool + slot_idx * index_dim, index_dim);
+        const uint64_t idx_elem_off  = slot_idx * index_dim;
+        const uint64_t idx_scale_off = slot_idx * (index_dim >> 5);
+        write_kv_vec(idx_k_in + (uint64_t)b * index_dim, idx_k_pool, idx_k_scale_pool,
+                     idx_elem_off, idx_scale_off, index_dim, idx_fp8);
     }
 }
 
 /* ============================================================================
- * 2. SDSA Single-Head 128-Dim Indexer Scoring & Exact Top-K Selection
+ * 2. SDSA / Multi-Head DSA Lightning Indexer Scoring (BF16 & Group-32 FP8)
+ *    & Multi-CTA 3-Pass Exact Radix Top-K Selection (11+11+10 bits, 0 spills)
  * ============================================================================ */
 
-__global__ void __launch_bounds__(128) k_sdsa_score_rows(
+__device__ __forceinline__ uint32_t sdsa_float_to_key(float v) {
+    const uint32_t bits = __float_as_uint(v);
+    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+struct M5SdsaTopkMeta {
+    uint32_t bin0;
+    uint32_t bin1;
+    uint32_t n_gt0;
+    uint32_t rem0;
+    uint32_t n_gt1;
+    uint32_t rem1;
+    uint32_t kth_key;
+    uint32_t base_gt2;
+    uint32_t base_eq;
+    uint32_t out_cnt;
+    uint32_t gt2_cnt;
+    uint32_t eq_cnt;
+};
+
+static constexpr uint32_t M5_SDSA_MAX_B = 64u;
+static __device__ uint32_t       g_sdsa_hist[M5_SDSA_MAX_B][2048];
+static __device__ M5SdsaTopkMeta g_sdsa_meta[M5_SDSA_MAX_B];
+
+/* Fast Prefill Group-32 FP8 DSA Indexer Scoring (D=128, H_idx<=8, page_tokens=16):
+ *   - 4 query rows tiled per CTA (BLOCK_Q=4) -> 4x-32x reuse of every 128-bit FP8 key load
+ *     and native SM121 cvt.rn.bf16x2.e4m3x2 unpack!
+ *   - 128 threads/CTA = 4 warps, 8 lanes per key (1 uint4 = 16 E4M3 = half a group-32),
+ *     4 contiguous keys per warp -> 1 full 16-key page per CTA iteration, 100% coalesced! */
+__global__ void __launch_bounds__(128) k_sdsa_score_rows_fp8_d128(
     const __nv_bfloat16* __restrict__ idx_q,
-    const __nv_bfloat16* __restrict__ idx_k_pool,
+    const void* __restrict__ idx_k_pool,
+    const float* __restrict__ idx_k_scale_pool,
+    const __nv_bfloat16* __restrict__ idx_w,
+    const int32_t* __restrict__ page_table,
+    uint32_t start_pos, uint32_t T,
+    uint32_t index_n_heads, uint32_t top_k,
+    uint32_t score_stride,
+    float* __restrict__ d_scores,
+    int32_t* __restrict__ d_valid_counts)
+{
+    const uint32_t t0 = blockIdx.y * 4u;
+    if (t0 >= T) return;
+    const uint32_t q_cnt       = (T - t0 < 4u) ? (T - t0) : 4u;
+    const uint32_t max_ctx_blk = start_pos + t0 + q_cnt;
+    const uint32_t tid         = threadIdx.x;
+
+    if (max_ctx_blk <= top_k) {
+        if (blockIdx.x == 0u && tid < q_cnt) {
+            d_valid_counts[t0 + tid] = -1;
+        }
+        return;
+    }
+    if (blockIdx.x == 0u && tid < q_cnt) {
+        if (start_pos + t0 + tid + 1u <= top_k) {
+            d_valid_counts[t0 + tid] = -1;
+        }
+    }
+
+    __shared__ __align__(16) uint4 s_q_lo[4][8][8];
+    __shared__ __align__(16) uint4 s_q_hi[4][8][8];
+    __shared__ float               s_w[4][8];
+
+    const bool  has_w        = (idx_w != nullptr || index_n_heads > 1u);
+    const float w_scale      = rsqrtf(128.0f * (float)index_n_heads);
+    const uint32_t q_u4_row  = index_n_heads * 16u;
+
+    for (uint32_t q = 0u; q < q_cnt; ++q) {
+        if (tid < q_u4_row) {
+            const uint32_t h    = tid >> 4;
+            const uint32_t u    = tid & 15u;
+            const uint32_t s    = u >> 1;
+            const uint32_t half = u & 1u;
+            const uint4* qv = reinterpret_cast<const uint4*>(
+                idx_q + (uint64_t)(t0 + q) * index_n_heads * 128ull);
+            if (half == 0u) s_q_lo[q][h][s] = qv[tid];
+            else            s_q_hi[q][h][s] = qv[tid];
+        }
+        if (tid < index_n_heads) {
+            s_w[q][tid] = (idx_w != nullptr)
+                ? (__bfloat162float(idx_w[(uint64_t)(t0 + q) * index_n_heads + tid]) * w_scale)
+                : 1.0f;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t warp_id = tid >> 5;       /* 0..3 */
+    const uint32_t lane    = tid & 31u;      /* 0..31 */
+    const uint32_t off     = (warp_id << 2) + (lane >> 3); /* 0..15 within 16-key page */
+    const uint32_t s       = lane & 7u;      /* 0..7 (16 dims = 1 uint4) */
+    const uint32_t g32     = s >> 1;         /* 0..3 (group-32 scale index) */
+    const uint32_t n_pages = (max_ctx_blk + 15u) >> 4;
+
+    const uint4* k_pool_u4 = reinterpret_cast<const uint4*>(idx_k_pool);
+
+    for (uint32_t lp = blockIdx.x; lp < n_pages; lp += gridDim.x) {
+        const int32_t pp = page_table[lp];
+        const uint32_t key_pos = (lp << 4) + off;
+        const bool valid_key   = (pp >= 0) && (key_pos < max_ctx_blk);
+
+        uint4 k16  = make_uint4(0u, 0u, 0u, 0u);
+        float k_sc = 0.0f;
+        if (valid_key) {
+            const uint64_t slot_idx = ((uint64_t)pp << 4) + off;
+            k16  = k_pool_u4[slot_idx * 8ull + s];
+            k_sc = idx_k_scale_pool[slot_idx * 4ull + g32];
+        }
+
+        uint32_t kb0, kb1, kb2, kb3, kb4, kb5, kb6, kb7;
+        e4m3x4_to_bf16x2x2_sm121(k16.x, kb0, kb1);
+        e4m3x4_to_bf16x2x2_sm121(k16.y, kb2, kb3);
+        e4m3x4_to_bf16x2x2_sm121(k16.z, kb4, kb5);
+        e4m3x4_to_bf16x2x2_sm121(k16.w, kb6, kb7);
+        const uint4 k_lo4 = make_uint4(kb0, kb1, kb2, kb3);
+        const uint4 k_hi4 = make_uint4(kb4, kb5, kb6, kb7);
+
+        for (uint32_t q = 0u; q < q_cnt; ++q) {
+            const uint32_t ctx_q = start_pos + t0 + q + 1u;
+            if (ctx_q <= top_k) continue;
+
+            float total = 0.0f;
+            for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                const uint4 ql = s_q_lo[q][h][s];
+                const uint4 qh = s_q_hi[q][h][s];
+                float dot = m5_bf16x8_fma_f32(0.0f, ql, k_lo4);
+                dot       = m5_bf16x8_fma_f32(dot,  qh, k_hi4);
+                dot      *= k_sc;
+                dot      += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+                dot      += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+                dot      += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+                if (has_w) {
+                    total = fmaf(fmaxf(dot, 0.0f), s_w[q][h], total);
+                } else {
+                    total = dot;
+                }
+            }
+            if (key_pos < ctx_q && (lane & 7u) == 0u) {
+                d_scores[(uint64_t)(t0 + q) * score_stride + key_pos] = (pp >= 0) ? total : -FLT_MAX;
+            }
+        }
+    }
+}
+
+template <bool IDX_FP8>
+__global__ void __launch_bounds__(128) k_sdsa_score_rows_general(
+    const __nv_bfloat16* __restrict__ idx_q,
+    const void* __restrict__ idx_k_pool,
+    const float* __restrict__ idx_k_scale_pool,
     const __nv_bfloat16* __restrict__ idx_w,
     const int32_t* __restrict__ page_table,
     uint32_t start_pos, uint32_t T,
@@ -183,83 +337,673 @@ __global__ void __launch_bounds__(128) k_sdsa_score_rows(
     const uint32_t lp  = key_pos / page_tokens;
     const uint32_t off = key_pos % page_tokens;
     const int32_t  pp  = page_table[lp];
+    if (pp < 0) {
+        if (lane == 0u) d_scores[(uint64_t)t * score_stride + key_pos] = -FLT_MAX;
+        return;
+    }
 
-    const __nv_bfloat16* k_row = idx_k_pool + ((uint64_t)pp * page_tokens + off) * index_dim;
-    const bool vec4_ok = ((index_dim & 3u) == 0u) && ((((uintptr_t)idx_q | (uintptr_t)k_row) & 7u) == 0u);
-    const uint32_t vdim = index_dim >> 2;
+    const uint64_t slot_idx = (uint64_t)pp * page_tokens + off;
+    const float    w_scale  = rsqrtf((float)index_dim * (float)index_n_heads);
 
-    if (idx_w == nullptr && index_n_heads <= 1u) {
-        /* Single-head SDSA dot product */
-        const __nv_bfloat16* q_row = idx_q + (uint64_t)t * index_dim;
-        float dot = 0.0f;
-        if (vec4_ok) {
-            const uint2* qv = reinterpret_cast<const uint2*>(q_row);
-            const uint2* kv = reinterpret_cast<const uint2*>(k_row);
-            for (uint32_t vi = lane; vi < vdim; vi += 32u) {
-                dot = m5_bf16x4_fma_f32(dot, qv[vi], kv[vi]);
-            }
-        } else {
-            for (uint32_t d = lane; d < index_dim; d += 32u) {
-                dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(k_row[d]), dot);
-            }
-        }
-        dot = warp_sum(dot);
-        if (lane == 0u) {
-            d_scores[(uint64_t)t * score_stride + key_pos] = dot;
-        }
-    } else {
-        /* Multi-head DSA Lightning Indexer (Mistral 5 / DeepSeek-V3.2):
-         *   score(t, s) = sum_{h=0..H_idx-1} max(q[t, h] . k[s], 0) * w[t, h] * (D * H_idx)^(-0.5)
-         * For D <= 128 (4 BF16/lane), cache k[s] ONCE in registers across all H_idx heads! */
-        const float w_scale = rsqrtf((float)index_dim * (float)index_n_heads);
-        const __nv_bfloat16* q_base = idx_q + (uint64_t)t * index_n_heads * index_dim;
-        const __nv_bfloat16* w_base = idx_w + (uint64_t)t * index_n_heads;
-        float total = 0.0f;
-        if (vec4_ok && vdim <= 32u) {
-            const uint2* kv = reinterpret_cast<const uint2*>(k_row);
-            const uint2  k2 = (lane < vdim) ? kv[lane] : make_uint2(0u, 0u);
-            for (uint32_t h = 0u; h < index_n_heads; ++h) {
-                const uint2* qv = reinterpret_cast<const uint2*>(q_base + (uint64_t)h * index_dim);
-                float dot = (lane < vdim) ? m5_bf16x4_fma_f32(0.0f, qv[lane], k2) : 0.0f;
-                dot = warp_sum(dot);
-                if (lane == 0u) {
-                    const float gate = __bfloat162float(w_base[h]) * w_scale;
-                    total = fmaf(fmaxf(dot, 0.0f), gate, total);
+    if constexpr (!IDX_FP8) {
+        const __nv_bfloat16* k_row = reinterpret_cast<const __nv_bfloat16*>(idx_k_pool) + slot_idx * index_dim;
+        const bool vec4_ok = ((index_dim & 3u) == 0u) && ((((uintptr_t)idx_q | (uintptr_t)k_row) & 7u) == 0u);
+        const uint32_t vdim = index_dim >> 2;
+
+        if (idx_w == nullptr && index_n_heads <= 1u) {
+            const __nv_bfloat16* q_row = idx_q + (uint64_t)t * index_dim;
+            float dot = 0.0f;
+            if (vec4_ok) {
+                const uint2* qv = reinterpret_cast<const uint2*>(q_row);
+                const uint2* kv = reinterpret_cast<const uint2*>(k_row);
+                for (uint32_t vi = lane; vi < vdim; vi += 32u) {
+                    dot = m5_bf16x4_fma_f32(dot, qv[vi], kv[vi]);
                 }
-            }
-        } else {
-            for (uint32_t h = 0u; h < index_n_heads; ++h) {
-                const __nv_bfloat16* q_row = q_base + (uint64_t)h * index_dim;
-                float dot = 0.0f;
+            } else {
                 for (uint32_t d = lane; d < index_dim; d += 32u) {
                     dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(k_row[d]), dot);
                 }
-                dot = warp_sum(dot);
-                if (lane == 0u) {
-                    const float gate = __bfloat162float(w_base[h]) * w_scale;
-                    total = fmaf(fmaxf(dot, 0.0f), gate, total);
+            }
+            dot = warp_sum(dot);
+            if (lane == 0u) {
+                d_scores[(uint64_t)t * score_stride + key_pos] = dot;
+            }
+        } else {
+            const __nv_bfloat16* q_base = idx_q + (uint64_t)t * index_n_heads * index_dim;
+            const __nv_bfloat16* w_base = idx_w + (uint64_t)t * index_n_heads;
+            float total = 0.0f;
+            if (vec4_ok && vdim <= 32u) {
+                const uint2* kv = reinterpret_cast<const uint2*>(k_row);
+                const uint2  k2 = (lane < vdim) ? kv[lane] : make_uint2(0u, 0u);
+                for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                    const uint2* qv = reinterpret_cast<const uint2*>(q_base + (uint64_t)h * index_dim);
+                    float dot = (lane < vdim) ? m5_bf16x4_fma_f32(0.0f, qv[lane], k2) : 0.0f;
+                    dot = warp_sum(dot);
+                    if (lane == 0u) {
+                        const float gate = __bfloat162float(w_base[h]) * w_scale;
+                        total = fmaf(fmaxf(dot, 0.0f), gate, total);
+                    }
+                }
+            } else {
+                for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                    const __nv_bfloat16* q_row = q_base + (uint64_t)h * index_dim;
+                    float dot = 0.0f;
+                    for (uint32_t d = lane; d < index_dim; d += 32u) {
+                        dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(k_row[d]), dot);
+                    }
+                    dot = warp_sum(dot);
+                    if (lane == 0u) {
+                        const float gate = __bfloat162float(w_base[h]) * w_scale;
+                        total = fmaf(fmaxf(dot, 0.0f), gate, total);
+                    }
                 }
             }
+            if (lane == 0u) {
+                d_scores[(uint64_t)t * score_stride + key_pos] = total;
+            }
         }
-        if (lane == 0u) {
-            d_scores[(uint64_t)t * score_stride + key_pos] = total;
+    } else {
+        const uint8_t* k_row = reinterpret_cast<const uint8_t*>(idx_k_pool) + slot_idx * index_dim;
+        const float*   k_scp = idx_k_scale_pool + slot_idx * (index_dim >> 5);
+        if (idx_w == nullptr && index_n_heads <= 1u) {
+            const __nv_bfloat16* q_row = idx_q + (uint64_t)t * index_dim;
+            float dot = 0.0f;
+            for (uint32_t d = lane; d < index_dim; d += 32u) {
+                const float kv = m5_e4m3_to_f32(k_row[d]) * k_scp[d >> 5];
+                dot = fmaf(__bfloat162float(q_row[d]), kv, dot);
+            }
+            dot = warp_sum(dot);
+            if (lane == 0u) {
+                d_scores[(uint64_t)t * score_stride + key_pos] = dot;
+            }
+        } else {
+            const __nv_bfloat16* q_base = idx_q + (uint64_t)t * index_n_heads * index_dim;
+            const __nv_bfloat16* w_base = idx_w + (uint64_t)t * index_n_heads;
+            float total = 0.0f;
+            if (index_dim == 32u) {
+                const float kv = m5_e4m3_to_f32(k_row[lane]) * k_scp[0];
+                for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                    const __nv_bfloat16* q_row = q_base + (uint64_t)h * 32ull;
+                    float dot = warp_sum(__bfloat162float(q_row[lane]) * kv);
+                    if (lane == 0u) {
+                        const float gate = __bfloat162float(w_base[h]) * w_scale;
+                        total = fmaf(fmaxf(dot, 0.0f), gate, total);
+                    }
+                }
+            } else {
+                for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                    const __nv_bfloat16* q_row = q_base + (uint64_t)h * index_dim;
+                    float dot = 0.0f;
+                    for (uint32_t d = lane; d < index_dim; d += 32u) {
+                        const float kv = m5_e4m3_to_f32(k_row[d]) * k_scp[d >> 5];
+                        dot = fmaf(__bfloat162float(q_row[d]), kv, dot);
+                    }
+                    dot = warp_sum(dot);
+                    if (lane == 0u) {
+                        const float gate = __bfloat162float(w_base[h]) * w_scale;
+                        total = fmaf(fmaxf(dot, 0.0f), gate, total);
+                    }
+                }
+            }
+            if (lane == 0u) {
+                d_scores[(uint64_t)t * score_stride + key_pos] = total;
+            }
         }
     }
 }
 
-/* Exact Top-K selection via iterative threshold / radix histogram on FP32 scores.
- * One CTA (256 threads) per query row t. Keeps zero local-memory spills! */
-__global__ void k_sdsa_select_topk_rows(
+/* Fast Graph-Safe Batched Decode/Verify Group-32 FP8 DSA Indexer Scoring (D=128, H_idx<=8, page=16):
+ *   - 128-bit uint4 FP8 loads (16 E4M3 = half a group-32 per lane), 1 full 16-key page per CTA iter
+ *   - Native SM121 cvt.rn.bf16x2.e4m3x2 unpack ONCE per key, reused across all 4/8 heads!
+ *   - Zero bank-conflict SMEM query cache (s_q_lo/s_q_hi), zero integer div/mod!
+ *   - Fused Pass-0 11-bit (2048-bin) histogram accumulation into g_sdsa_hist[b] when BUILD_HIST=true! */
+template <bool BUILD_HIST>
+__global__ void __launch_bounds__(128) k_sdsa_score_decode_fp8_d128(
+    const __nv_bfloat16* __restrict__ idx_q,
+    const void* __restrict__ idx_k_pool,
+    const float* __restrict__ idx_k_scale_pool,
+    const __nv_bfloat16* __restrict__ idx_w,
+    const int32_t* __restrict__ page_tables,
+    const uint32_t* __restrict__ d_slot_ids,
+    const uint32_t* __restrict__ d_seq_lens,
+    uint32_t B, uint32_t max_pages_per_seq,
+    uint32_t index_n_heads, uint32_t top_k,
+    uint32_t score_stride,
+    float* __restrict__ d_scores,
+    int32_t* __restrict__ d_valid_counts)
+{
+    const uint32_t b = blockIdx.y;
+    if (b >= B) return;
+
+    const uint32_t ctx_len = d_seq_lens[b];
+    if (ctx_len <= top_k) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            d_valid_counts[b] = -1;
+        }
+        return;
+    }
+
+    __shared__ __align__(16) uint4 s_q_lo[8][8];
+    __shared__ __align__(16) uint4 s_q_hi[8][8];
+    __shared__ float               s_w[8];
+    __shared__ uint32_t            s_hist[BUILD_HIST ? 2048 : 1];
+
+    const uint32_t tid      = threadIdx.x;
+    const bool     has_w    = (idx_w != nullptr || index_n_heads > 1u);
+    const float    w_scale  = rsqrtf(128.0f * (float)index_n_heads);
+    const uint32_t q_u4_row = index_n_heads * 16u;
+
+    if (tid < q_u4_row) {
+        const uint32_t h    = tid >> 4;
+        const uint32_t u    = tid & 15u;
+        const uint32_t s    = u >> 1;
+        const uint32_t half = u & 1u;
+        const uint4* qv = reinterpret_cast<const uint4*>(
+            idx_q + (uint64_t)b * index_n_heads * 128ull);
+        if (half == 0u) s_q_lo[h][s] = qv[tid];
+        else            s_q_hi[h][s] = qv[tid];
+    }
+    if (tid < index_n_heads) {
+        s_w[tid] = (idx_w != nullptr)
+            ? (__bfloat162float(idx_w[(uint64_t)b * index_n_heads + tid]) * w_scale)
+            : 1.0f;
+    }
+    if constexpr (BUILD_HIST) {
+        for (uint32_t i = tid; i < 2048u; i += 128u) {
+            s_hist[i] = 0u;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t slot    = d_slot_ids[b];
+    const int32_t* pt      = page_tables + (uint64_t)slot * max_pages_per_seq;
+    const uint32_t warp_id = tid >> 5;       /* 0..3 */
+    const uint32_t lane    = tid & 31u;      /* 0..31 */
+    const uint32_t off     = (warp_id << 2) + (lane >> 3); /* 0..15 */
+    const uint32_t s       = lane & 7u;      /* 0..7 */
+    const uint32_t g32     = s >> 1;         /* 0..3 */
+    const uint32_t n_pages = (ctx_len + 15u) >> 4;
+
+    const uint4* k_pool_u4 = reinterpret_cast<const uint4*>(idx_k_pool);
+    float*       out_row   = d_scores + (uint64_t)b * score_stride;
+
+    for (uint32_t lp = blockIdx.x; lp < n_pages; lp += gridDim.x) {
+        const int32_t  pp      = pt[lp];
+        const uint32_t key_pos = (lp << 4) + off;
+        const bool     valid   = (pp >= 0) && (key_pos < ctx_len);
+
+        uint4 k16  = make_uint4(0u, 0u, 0u, 0u);
+        float k_sc = 0.0f;
+        if (valid) {
+            const uint64_t slot_idx = ((uint64_t)pp << 4) + off;
+            k16  = k_pool_u4[slot_idx * 8ull + s];
+            k_sc = idx_k_scale_pool[slot_idx * 4ull + g32];
+        }
+
+        uint32_t kb0, kb1, kb2, kb3, kb4, kb5, kb6, kb7;
+        e4m3x4_to_bf16x2x2_sm121(k16.x, kb0, kb1);
+        e4m3x4_to_bf16x2x2_sm121(k16.y, kb2, kb3);
+        e4m3x4_to_bf16x2x2_sm121(k16.z, kb4, kb5);
+        e4m3x4_to_bf16x2x2_sm121(k16.w, kb6, kb7);
+        const uint4 k_lo4 = make_uint4(kb0, kb1, kb2, kb3);
+        const uint4 k_hi4 = make_uint4(kb4, kb5, kb6, kb7);
+
+        float total = 0.0f;
+        for (uint32_t h = 0u; h < index_n_heads; ++h) {
+            const uint4 ql = s_q_lo[h][s];
+            const uint4 qh = s_q_hi[h][s];
+            float dot = m5_bf16x8_fma_f32(0.0f, ql, k_lo4);
+            dot       = m5_bf16x8_fma_f32(dot,  qh, k_hi4);
+            dot      *= k_sc;
+            dot      += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+            dot      += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+            dot      += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+            if (has_w) {
+                total = fmaf(fmaxf(dot, 0.0f), s_w[h], total);
+            } else {
+                total = dot;
+            }
+        }
+
+        if (key_pos < ctx_len && (lane & 7u) == 0u) {
+            const float sc = (pp >= 0) ? total : -FLT_MAX;
+            out_row[key_pos] = sc;
+            if constexpr (BUILD_HIST) {
+                const uint32_t bin = sdsa_float_to_key(sc) >> 21;
+                atomicAdd(&s_hist[bin], 1u);
+            }
+        }
+    }
+
+    if constexpr (BUILD_HIST) {
+        __syncthreads();
+        uint32_t* gh = g_sdsa_hist[b];
+        for (uint32_t i = tid; i < 2048u; i += 128u) {
+            const uint32_t c = s_hist[i];
+            if (c != 0u) atomicAdd(&gh[i], c);
+        }
+    }
+}
+
+/* General Graph-Safe Batched Decode/Verify Indexer Scoring (BF16 or arbitrary-dim FP8):
+ *   - Supports fused Pass-0 11-bit histogram accumulation when BUILD_HIST=true. */
+template <bool IDX_FP8, bool BUILD_HIST>
+__global__ void __launch_bounds__(128) k_sdsa_score_decode_general(
+    const __nv_bfloat16* __restrict__ idx_q,
+    const void* __restrict__ idx_k_pool,
+    const float* __restrict__ idx_k_scale_pool,
+    const __nv_bfloat16* __restrict__ idx_w,
+    const int32_t* __restrict__ page_tables,
+    const uint32_t* __restrict__ d_slot_ids,
+    const uint32_t* __restrict__ d_seq_lens,
+    uint32_t B, uint32_t max_pages_per_seq,
+    uint32_t page_tokens, uint32_t index_n_heads, uint32_t index_dim, uint32_t top_k,
+    uint32_t score_stride,
+    float* __restrict__ d_scores,
+    int32_t* __restrict__ d_valid_counts)
+{
+    const uint32_t b = blockIdx.y;
+    if (b >= B) return;
+    const uint32_t ctx_len = d_seq_lens[b];
+
+    if (ctx_len <= top_k) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            d_valid_counts[b] = -1;
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_hist[BUILD_HIST ? 2048 : 1];
+    if constexpr (BUILD_HIST) {
+        for (uint32_t i = threadIdx.x; i < 2048u; i += 128u) {
+            s_hist[i] = 0u;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t slot       = d_slot_ids[b];
+    const int32_t* pt         = page_tables + (uint64_t)slot * max_pages_per_seq;
+    const uint32_t warp_id    = threadIdx.x >> 5;
+    const uint32_t lane       = threadIdx.x & 31u;
+    const uint32_t key_stride = gridDim.x * 4u;
+    const uint32_t vdim       = index_dim >> 2;
+    const float    w_scale    = rsqrtf((float)index_dim * (float)index_n_heads);
+    float*         out_row    = d_scores + (uint64_t)b * score_stride;
+
+    for (uint32_t key_base = blockIdx.x * 4u; key_base < ctx_len; key_base += key_stride) {
+        const uint32_t key_pos = key_base + warp_id;
+        if (key_pos < ctx_len) {
+            const uint32_t lp  = key_pos / page_tokens;
+            const uint32_t off = key_pos % page_tokens;
+            const int32_t  pp  = pt[lp];
+
+            float final_sc = -FLT_MAX;
+            if (pp >= 0) {
+                const uint64_t slot_idx = (uint64_t)pp * page_tokens + off;
+                if constexpr (!IDX_FP8) {
+                    const __nv_bfloat16* k_row = reinterpret_cast<const __nv_bfloat16*>(idx_k_pool) + slot_idx * index_dim;
+                    const bool vec4_ok = ((index_dim & 3u) == 0u) && ((((uintptr_t)idx_q | (uintptr_t)k_row) & 7u) == 0u);
+                    if (idx_w == nullptr && index_n_heads <= 1u) {
+                        const __nv_bfloat16* q_row = idx_q + (uint64_t)b * index_dim;
+                        float dot = 0.0f;
+                        if (vec4_ok) {
+                            const uint2* qv = reinterpret_cast<const uint2*>(q_row);
+                            const uint2* kv = reinterpret_cast<const uint2*>(k_row);
+                            for (uint32_t vi = lane; vi < vdim; vi += 32u) {
+                                dot = m5_bf16x4_fma_f32(dot, qv[vi], kv[vi]);
+                            }
+                        } else {
+                            for (uint32_t d = lane; d < index_dim; d += 32u) {
+                                dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(k_row[d]), dot);
+                            }
+                        }
+                        final_sc = warp_sum(dot);
+                    } else {
+                        const __nv_bfloat16* q_base = idx_q + (uint64_t)b * index_n_heads * index_dim;
+                        const __nv_bfloat16* w_base = idx_w + (uint64_t)b * index_n_heads;
+                        float total = 0.0f;
+                        if (vec4_ok && vdim <= 32u) {
+                            const uint2* kv = reinterpret_cast<const uint2*>(k_row);
+                            const uint2  k2 = (lane < vdim) ? kv[lane] : make_uint2(0u, 0u);
+                            for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                                const uint2* qv = reinterpret_cast<const uint2*>(q_base + (uint64_t)h * index_dim);
+                                float dot = (lane < vdim) ? m5_bf16x4_fma_f32(0.0f, qv[lane], k2) : 0.0f;
+                                dot = warp_sum(dot);
+                                if (lane == 0u) {
+                                    const float gate = __bfloat162float(w_base[h]) * w_scale;
+                                    total = fmaf(fmaxf(dot, 0.0f), gate, total);
+                                }
+                            }
+                        } else {
+                            for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                                const __nv_bfloat16* q_row = q_base + (uint64_t)h * index_dim;
+                                float dot = 0.0f;
+                                for (uint32_t d = lane; d < index_dim; d += 32u) {
+                                    dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(k_row[d]), dot);
+                                }
+                                dot = warp_sum(dot);
+                                if (lane == 0u) {
+                                    const float gate = __bfloat162float(w_base[h]) * w_scale;
+                                    total = fmaf(fmaxf(dot, 0.0f), gate, total);
+                                }
+                            }
+                        }
+                        final_sc = total;
+                    }
+                } else {
+                    const uint8_t* k_row = reinterpret_cast<const uint8_t*>(idx_k_pool) + slot_idx * index_dim;
+                    const float*   k_scp = idx_k_scale_pool + slot_idx * (index_dim >> 5);
+                    if (idx_w == nullptr && index_n_heads <= 1u) {
+                        const __nv_bfloat16* q_row = idx_q + (uint64_t)b * index_dim;
+                        float dot = 0.0f;
+                        for (uint32_t d = lane; d < index_dim; d += 32u) {
+                            const float kv = m5_e4m3_to_f32(k_row[d]) * k_scp[d >> 5];
+                            dot = fmaf(__bfloat162float(q_row[d]), kv, dot);
+                        }
+                        final_sc = warp_sum(dot);
+                    } else {
+                        const __nv_bfloat16* q_base = idx_q + (uint64_t)b * index_n_heads * index_dim;
+                        const __nv_bfloat16* w_base = idx_w + (uint64_t)b * index_n_heads;
+                        float total = 0.0f;
+                        if (index_dim == 32u) {
+                            const float kv = m5_e4m3_to_f32(k_row[lane]) * k_scp[0];
+                            for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                                const __nv_bfloat16* q_row = q_base + (uint64_t)h * 32ull;
+                                float dot = warp_sum(__bfloat162float(q_row[lane]) * kv);
+                                if (lane == 0u) {
+                                    const float gate = __bfloat162float(w_base[h]) * w_scale;
+                                    total = fmaf(fmaxf(dot, 0.0f), gate, total);
+                                }
+                            }
+                        } else {
+                            for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                                const __nv_bfloat16* q_row = q_base + (uint64_t)h * index_dim;
+                                float dot = 0.0f;
+                                for (uint32_t d = lane; d < index_dim; d += 32u) {
+                                    const float kv = m5_e4m3_to_f32(k_row[d]) * k_scp[d >> 5];
+                                    dot = fmaf(__bfloat162float(q_row[d]), kv, dot);
+                                }
+                                dot = warp_sum(dot);
+                                if (lane == 0u) {
+                                    const float gate = __bfloat162float(w_base[h]) * w_scale;
+                                    total = fmaf(fmaxf(dot, 0.0f), gate, total);
+                                }
+                            }
+                        }
+                        final_sc = total;
+                    }
+                }
+            }
+            if (lane == 0u) {
+                out_row[key_pos] = final_sc;
+                if constexpr (BUILD_HIST) {
+                    const uint32_t bin = sdsa_float_to_key(final_sc) >> 21;
+                    atomicAdd(&s_hist[bin], 1u);
+                }
+            }
+        }
+    }
+
+    if constexpr (BUILD_HIST) {
+        __syncthreads();
+        uint32_t* gh = g_sdsa_hist[b];
+        for (uint32_t i = threadIdx.x; i < 2048u; i += 128u) {
+            const uint32_t c = s_hist[i];
+            if (c != 0u) atomicAdd(&gh[i], c);
+        }
+    }
+}
+
+/* Multi-CTA Exact 3-Pass Radix Top-K (11-bit + 11-bit + 10-bit = 32-bit exact FP32 order):
+ *   - 48 SMs scan L2-resident d_scores in parallel with 128-bit float4 loads (< 0.03 ms/layer @ 128K!)
+ *   - Zero local memory, zero spills, zero race hazards, 100% CUDA Graph safe. */
+template <int PASS>
+__global__ void __launch_bounds__(256) k_sdsa_topk_find_bin(
+    const uint32_t* __restrict__ d_seq_lens,
+    uint32_t B, uint32_t top_k,
+    int32_t* __restrict__ d_valid_counts)
+{
+    const uint32_t b = blockIdx.x;
+    if (b >= B) return;
+    const uint32_t ctx_len = d_seq_lens[b];
+    if (ctx_len <= top_k) {
+        if constexpr (PASS == 0) {
+            if (threadIdx.x == 0u) d_valid_counts[b] = -1;
+        }
+        return;
+    }
+
+    constexpr uint32_t NBINS = (PASS < 2) ? 2048u : 1024u;
+    constexpr uint32_t K_PER = NBINS >> 8; /* 8 for 2048, 4 for 1024 */
+
+    __shared__ uint32_t s_hist[NBINS];
+    __shared__ uint32_t s_gsum[256];
+
+    const uint32_t tid = threadIdx.x;
+    uint32_t* gh = g_sdsa_hist[b];
+    for (uint32_t i = tid; i < NBINS; i += 256u) {
+        s_hist[i] = gh[i];
+        gh[i]     = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t base = (255u - tid) * K_PER;
+    uint32_t sum = 0u;
+    #pragma unroll
+    for (uint32_t k = 0u; k < K_PER; ++k) {
+        sum += s_hist[base + k];
+    }
+    s_gsum[tid] = sum;
+    __syncthreads();
+
+    if (tid == 0u) {
+        M5SdsaTopkMeta& meta = g_sdsa_meta[b];
+        const uint32_t rem_in = (PASS == 0) ? top_k : ((PASS == 1) ? meta.rem0 : meta.rem1);
+        uint32_t gt    = 0u;
+        uint32_t win_t = 255u;
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            const uint32_t c = s_gsum[i];
+            if (gt + c >= rem_in) {
+                win_t = i;
+                break;
+            }
+            gt += c;
+        }
+        const uint32_t wbase = (255u - win_t) * K_PER;
+        uint32_t win_bin = wbase;
+        for (int k = (int)K_PER - 1; k >= 0; --k) {
+            const uint32_t c = s_hist[wbase + (uint32_t)k];
+            if (gt + c >= rem_in) {
+                win_bin = wbase + (uint32_t)k;
+                break;
+            }
+            gt += c;
+        }
+        if constexpr (PASS == 0) {
+            meta.bin0    = win_bin;
+            meta.n_gt0   = gt;
+            meta.rem0    = rem_in - gt;
+            meta.out_cnt = 0u;
+        } else if constexpr (PASS == 1) {
+            meta.bin1  = win_bin;
+            meta.n_gt1 = gt;
+            meta.rem1  = rem_in - gt;
+        } else {
+            meta.kth_key  = (meta.bin0 << 21) | (meta.bin1 << 10) | win_bin;
+            meta.base_gt2 = meta.n_gt0 + meta.n_gt1;
+            meta.base_eq  = meta.base_gt2 + gt;
+            meta.gt2_cnt  = 0u;
+            meta.eq_cnt   = 0u;
+        }
+    }
+}
+
+template <int PASS>
+__global__ void __launch_bounds__(256) k_sdsa_topk_pass_emit(
     const float* __restrict__ d_scores,
-    uint32_t start_pos, uint32_t T,
+    const uint32_t* __restrict__ d_seq_lens,
+    uint32_t B, uint32_t top_k, uint32_t score_stride,
+    int32_t* __restrict__ d_topk_indices)
+{
+    const uint32_t b = blockIdx.y;
+    if (b >= B) return;
+    const uint32_t ctx_len = d_seq_lens[b];
+    if (ctx_len <= top_k) return;
+
+    constexpr uint32_t NBINS = (PASS == 1) ? 2048u : 1024u;
+    __shared__ uint32_t s_hist[NBINS];
+
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t i = tid; i < NBINS; i += 256u) {
+        s_hist[i] = 0u;
+    }
+    __syncthreads();
+
+    const M5SdsaTopkMeta meta = g_sdsa_meta[b];
+    const uint32_t bin0       = meta.bin0;
+    const uint32_t bin1       = meta.bin1;
+    const float*   scores     = d_scores + (uint64_t)b * score_stride;
+    int32_t*       out_idx    = d_topk_indices + (uint64_t)b * top_k;
+    uint32_t*      p_out_cnt  = &g_sdsa_meta[b].out_cnt;
+
+    auto handle_elem = [&](uint32_t i, float val) {
+        const uint32_t key = sdsa_float_to_key(val);
+        const uint32_t b0  = key >> 21;
+        if constexpr (PASS == 1) {
+            if (b0 > bin0) {
+                const uint32_t pos = atomicAdd(p_out_cnt, 1u);
+                if (pos < top_k) out_idx[pos] = (int32_t)i;
+            } else if (b0 == bin0) {
+                const uint32_t b1 = (key >> 10) & 0x7FFu;
+                atomicAdd(&s_hist[b1], 1u);
+            }
+        } else {
+            if (b0 == bin0) {
+                const uint32_t b1 = (key >> 10) & 0x7FFu;
+                if (b1 > bin1) {
+                    const uint32_t pos = atomicAdd(p_out_cnt, 1u);
+                    if (pos < top_k) out_idx[pos] = (int32_t)i;
+                } else if (b1 == bin1) {
+                    const uint32_t b2 = key & 0x3FFu;
+                    atomicAdd(&s_hist[b2], 1u);
+                }
+            }
+        }
+    };
+
+    const uint32_t gtid   = blockIdx.x * 256u + tid;
+    const uint32_t stride = gridDim.x * 256u;
+    const bool vec4_ok    = ((((uintptr_t)scores) & 15u) == 0u);
+    if (vec4_ok) {
+        const uint32_t n4 = ctx_len >> 2;
+        const float4*  sv = reinterpret_cast<const float4*>(scores);
+        for (uint32_t i4 = gtid; i4 < n4; i4 += stride) {
+            const float4   v    = sv[i4];
+            const uint32_t base = i4 << 2;
+            handle_elem(base + 0u, v.x);
+            handle_elem(base + 1u, v.y);
+            handle_elem(base + 2u, v.z);
+            handle_elem(base + 3u, v.w);
+        }
+        const uint32_t tail_base = n4 << 2;
+        if (gtid < (ctx_len - tail_base)) {
+            const uint32_t idx = tail_base + gtid;
+            handle_elem(idx, scores[idx]);
+        }
+    } else {
+        for (uint32_t i = gtid; i < ctx_len; i += stride) {
+            handle_elem(i, scores[i]);
+        }
+    }
+    __syncthreads();
+
+    uint32_t* gh = g_sdsa_hist[b];
+    for (uint32_t i = tid; i < NBINS; i += 256u) {
+        const uint32_t c = s_hist[i];
+        if (c != 0u) atomicAdd(&gh[i], c);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_sdsa_topk_emit_final(
+    const float* __restrict__ d_scores,
+    const uint32_t* __restrict__ d_seq_lens,
+    uint32_t B, uint32_t top_k, uint32_t score_stride,
+    int32_t* __restrict__ d_topk_indices,
+    int32_t* __restrict__ d_valid_counts)
+{
+    const uint32_t b = blockIdx.y;
+    if (b >= B) return;
+    const uint32_t ctx_len = d_seq_lens[b];
+    if (ctx_len <= top_k) return;
+
+    const M5SdsaTopkMeta meta    = g_sdsa_meta[b];
+    const uint32_t kth_key       = meta.kth_key;
+    const uint32_t prefix22      = kth_key >> 10;
+    const uint32_t base_gt2      = meta.base_gt2;
+    const uint32_t base_eq       = meta.base_eq;
+    const float*   scores        = d_scores + (uint64_t)b * score_stride;
+    int32_t*       out_idx       = d_topk_indices + (uint64_t)b * top_k;
+    uint32_t*      p_gt2_cnt     = &g_sdsa_meta[b].gt2_cnt;
+    uint32_t*      p_eq_cnt      = &g_sdsa_meta[b].eq_cnt;
+
+    auto handle_elem = [&](uint32_t i, float val) {
+        const uint32_t key = sdsa_float_to_key(val);
+        if ((key >> 10) == prefix22) {
+            if (key > kth_key) {
+                const uint32_t pos = base_gt2 + atomicAdd(p_gt2_cnt, 1u);
+                if (pos < base_eq) out_idx[pos] = (int32_t)i;
+            } else if (key == kth_key) {
+                const uint32_t pos = base_eq + atomicAdd(p_eq_cnt, 1u);
+                if (pos < top_k) out_idx[pos] = (int32_t)i;
+            }
+        }
+    };
+
+    const uint32_t gtid   = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t stride = gridDim.x * 256u;
+    const bool vec4_ok    = ((((uintptr_t)scores) & 15u) == 0u);
+    if (vec4_ok) {
+        const uint32_t n4 = ctx_len >> 2;
+        const float4*  sv = reinterpret_cast<const float4*>(scores);
+        for (uint32_t i4 = gtid; i4 < n4; i4 += stride) {
+            const float4   v    = sv[i4];
+            const uint32_t base = i4 << 2;
+            handle_elem(base + 0u, v.x);
+            handle_elem(base + 1u, v.y);
+            handle_elem(base + 2u, v.z);
+            handle_elem(base + 3u, v.w);
+        }
+        const uint32_t tail_base = n4 << 2;
+        if (gtid < (ctx_len - tail_base)) {
+            const uint32_t idx = tail_base + gtid;
+            handle_elem(idx, scores[idx]);
+        }
+    } else {
+        for (uint32_t i = gtid; i < ctx_len; i += stride) {
+            handle_elem(i, scores[i]);
+        }
+    }
+
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        d_valid_counts[b] = (int32_t)top_k;
+    }
+}
+
+/* Vectorized Single-CTA-per-Row Exact 3-Pass (11+11+10) Radix Top-K Selection:
+ *   - Used for prefill (T rows, typically T=1024 -> full SM saturation) and B > 64 fallback.
+ *   - 128-bit float4 loads, 2048-bin low-contention SMEM histogram, 4 passes total, ZERO spills! */
+__global__ void __launch_bounds__(256) k_sdsa_select_topk_rows(
+    const float* __restrict__ d_scores,
+    const uint32_t* __restrict__ d_seq_lens, /* nullptr in prefill -> start_pos + t + 1 */
+    uint32_t start_pos, uint32_t N_rows,
     uint32_t top_k, uint32_t score_stride,
     int32_t* __restrict__ d_topk_indices,
     int32_t* __restrict__ d_valid_counts)
 {
     const uint32_t t = blockIdx.x;
-    if (t >= T) return;
+    if (t >= N_rows) return;
 
-    const uint32_t ctx_len = start_pos + t + 1u;
+    const uint32_t ctx_len = d_seq_lens ? d_seq_lens[t] : (start_pos + t + 1u);
     if (ctx_len <= top_k) {
         if (threadIdx.x == 0u) d_valid_counts[t] = -1;
         return;
@@ -267,84 +1011,194 @@ __global__ void k_sdsa_select_topk_rows(
 
     const float* scores = d_scores + (uint64_t)t * score_stride;
     int32_t* out_idx    = d_topk_indices + (uint64_t)t * top_k;
+    const uint32_t tid  = threadIdx.x;
+    const bool vec4_ok  = ((((uintptr_t)scores) & 15u) == 0u);
+    const uint32_t n4   = ctx_len >> 2;
+    const uint32_t tail_base = n4 << 2;
 
-    /* 32-bit order-preserving float->uint32 key for exact radix threshold search */
-    __shared__ uint32_t s_hist[256];
-    __shared__ uint32_t s_prefix;
-    __shared__ uint32_t s_rem;
-    __shared__ uint32_t s_write_cnt;
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_gsum[256];
+    __shared__ uint32_t s_bin0;
+    __shared__ uint32_t s_bin1;
+    __shared__ uint32_t s_n_gt0;
+    __shared__ uint32_t s_rem0;
+    __shared__ uint32_t s_n_gt1;
+    __shared__ uint32_t s_rem1;
+    __shared__ uint32_t s_kth_key;
+    __shared__ uint32_t s_base_gt2;
+    __shared__ uint32_t s_base_eq;
+    __shared__ uint32_t s_out_cnt;
+    __shared__ uint32_t s_gt2_cnt;
+    __shared__ uint32_t s_eq_cnt;
 
-    if (threadIdx.x == 0u) {
-        s_prefix = 0u;
-        s_rem    = top_k;
-    }
+    auto find_in_shist = [&](uint32_t nbins, uint32_t rem_in, uint32_t& out_bin, uint32_t& out_gt) {
+        const uint32_t k_per = nbins >> 8;
+        const uint32_t base  = (255u - tid) * k_per;
+        uint32_t sum = 0u;
+        for (uint32_t k = 0u; k < k_per; ++k) sum += s_hist[base + k];
+        s_gsum[tid] = sum;
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t gt = 0u, win_t = 255u;
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                const uint32_t c = s_gsum[i];
+                if (gt + c >= rem_in) { win_t = i; break; }
+                gt += c;
+            }
+            const uint32_t wbase = (255u - win_t) * k_per;
+            uint32_t win_bin = wbase;
+            for (int k = (int)k_per - 1; k >= 0; --k) {
+                const uint32_t c = s_hist[wbase + (uint32_t)k];
+                if (gt + c >= rem_in) { win_bin = wbase + (uint32_t)k; break; }
+                gt += c;
+            }
+            out_bin = win_bin;
+            out_gt  = gt;
+        }
+        __syncthreads();
+    };
+
+    /* Pass 0: top 11 bits [31:21] (2048 bins) */
+    for (uint32_t i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;
+    if (tid == 0u) s_out_cnt = 0u;
     __syncthreads();
 
-    /* 4 passes of 8-bit MSB radix select -> exact K-th largest FP32 score in O(4 * ctx_len). */
-    for (int pass = 0; pass < 4; ++pass) {
-        const uint32_t shift = (uint32_t)(24 - pass * 8);
-        const uint32_t mask  = (pass == 0) ? 0u : (~0u << (32u - (uint32_t)(pass * 8)));
-        s_hist[threadIdx.x] = 0u;
-        __syncthreads();
+    if (vec4_ok) {
+        const float4* sv = reinterpret_cast<const float4*>(scores);
+        for (uint32_t i4 = tid; i4 < n4; i4 += 256u) {
+            const float4 v = sv[i4];
+            atomicAdd(&s_hist[sdsa_float_to_key(v.x) >> 21], 1u);
+            atomicAdd(&s_hist[sdsa_float_to_key(v.y) >> 21], 1u);
+            atomicAdd(&s_hist[sdsa_float_to_key(v.z) >> 21], 1u);
+            atomicAdd(&s_hist[sdsa_float_to_key(v.w) >> 21], 1u);
+        }
+        if (tid < (ctx_len - tail_base)) {
+            atomicAdd(&s_hist[sdsa_float_to_key(scores[tail_base + tid]) >> 21], 1u);
+        }
+    } else {
+        for (uint32_t i = tid; i < ctx_len; i += 256u) {
+            atomicAdd(&s_hist[sdsa_float_to_key(scores[i]) >> 21], 1u);
+        }
+    }
+    __syncthreads();
+    find_in_shist(2048u, top_k, s_bin0, s_n_gt0);
+    if (tid == 0u) s_rem0 = top_k - s_n_gt0;
+    __syncthreads();
 
-        const uint32_t cur_pref = s_prefix;
-        for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
-            const uint32_t bits = __float_as_uint(scores[i]);
-            const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-            if ((key & mask) == cur_pref) {
-                const uint32_t bucket = (key >> shift) & 0xFFu;
-                atomicAdd(&s_hist[bucket], 1u);
+    /* Pass 1: emit > bin0 and histogram next 11 bits [20:10] (2048 bins) */
+    const uint32_t bin0 = s_bin0;
+    for (uint32_t i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;
+    __syncthreads();
+
+    auto pass1_elem = [&](uint32_t idx, float val) {
+        const uint32_t key = sdsa_float_to_key(val);
+        const uint32_t b0  = key >> 21;
+        if (b0 > bin0) {
+            const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+            if (pos < top_k) out_idx[pos] = (int32_t)idx;
+        } else if (b0 == bin0) {
+            atomicAdd(&s_hist[(key >> 10) & 0x7FFu], 1u);
+        }
+    };
+    if (vec4_ok) {
+        const float4* sv = reinterpret_cast<const float4*>(scores);
+        for (uint32_t i4 = tid; i4 < n4; i4 += 256u) {
+            const float4 v = sv[i4];
+            const uint32_t base = i4 << 2;
+            pass1_elem(base + 0u, v.x);
+            pass1_elem(base + 1u, v.y);
+            pass1_elem(base + 2u, v.z);
+            pass1_elem(base + 3u, v.w);
+        }
+        if (tid < (ctx_len - tail_base)) pass1_elem(tail_base + tid, scores[tail_base + tid]);
+    } else {
+        for (uint32_t i = tid; i < ctx_len; i += 256u) pass1_elem(i, scores[i]);
+    }
+    __syncthreads();
+    find_in_shist(2048u, s_rem0, s_bin1, s_n_gt1);
+    if (tid == 0u) s_rem1 = s_rem0 - s_n_gt1;
+    __syncthreads();
+
+    /* Pass 2: emit (== bin0 && > bin1) and histogram bottom 10 bits [9:0] (1024 bins) */
+    const uint32_t bin1 = s_bin1;
+    for (uint32_t i = tid; i < 1024u; i += 256u) s_hist[i] = 0u;
+    __syncthreads();
+
+    auto pass2_elem = [&](uint32_t idx, float val) {
+        const uint32_t key = sdsa_float_to_key(val);
+        if ((key >> 21) == bin0) {
+            const uint32_t b1 = (key >> 10) & 0x7FFu;
+            if (b1 > bin1) {
+                const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                if (pos < top_k) out_idx[pos] = (int32_t)idx;
+            } else if (b1 == bin1) {
+                atomicAdd(&s_hist[key & 0x3FFu], 1u);
             }
         }
-        __syncthreads();
+    };
+    if (vec4_ok) {
+        const float4* sv = reinterpret_cast<const float4*>(scores);
+        for (uint32_t i4 = tid; i4 < n4; i4 += 256u) {
+            const float4 v = sv[i4];
+            const uint32_t base = i4 << 2;
+            pass2_elem(base + 0u, v.x);
+            pass2_elem(base + 1u, v.y);
+            pass2_elem(base + 2u, v.z);
+            pass2_elem(base + 3u, v.w);
+        }
+        if (tid < (ctx_len - tail_base)) pass2_elem(tail_base + tid, scores[tail_base + tid]);
+    } else {
+        for (uint32_t i = tid; i < ctx_len; i += 256u) pass2_elem(i, scores[i]);
+    }
+    __syncthreads();
 
-        if (threadIdx.x == 0u) {
-            uint32_t rem = s_rem;
-            for (int b = 255; b >= 0; --b) {
-                const uint32_t cnt = s_hist[b];
-                if (rem <= cnt) {
-                    s_prefix |= ((uint32_t)b << shift);
-                    s_rem = rem;
-                    break;
-                }
-                rem -= cnt;
+    uint32_t dummy_bin = 0u, dummy_gt = 0u;
+    find_in_shist(1024u, s_rem1, dummy_bin, dummy_gt);
+    if (tid == 0u) {
+        s_kth_key  = (bin0 << 21) | (bin1 << 10) | dummy_bin;
+        s_base_gt2 = s_n_gt0 + s_n_gt1;
+        s_base_eq  = s_base_gt2 + dummy_gt;
+        s_gt2_cnt  = 0u;
+        s_eq_cnt   = 0u;
+    }
+    __syncthreads();
+
+    /* Pass 3: emit final (> kth_key) and (== kth_key) into disjoint slots */
+    const uint32_t kth_key  = s_kth_key;
+    const uint32_t prefix22 = kth_key >> 10;
+    const uint32_t base_gt2 = s_base_gt2;
+    const uint32_t base_eq  = s_base_eq;
+
+    auto pass3_elem = [&](uint32_t idx, float val) {
+        const uint32_t key = sdsa_float_to_key(val);
+        if ((key >> 10) == prefix22) {
+            if (key > kth_key) {
+                const uint32_t pos = base_gt2 + atomicAdd(&s_gt2_cnt, 1u);
+                if (pos < base_eq) out_idx[pos] = (int32_t)idx;
+            } else if (key == kth_key) {
+                const uint32_t pos = base_eq + atomicAdd(&s_eq_cnt, 1u);
+                if (pos < top_k) out_idx[pos] = (int32_t)idx;
             }
         }
-        __syncthreads();
-    }
-
-    const uint32_t kth_key = s_prefix;
-    if (threadIdx.x == 0u) s_write_cnt = 0u;
-    __syncthreads();
-
-    /* Pass A: collect all keys strictly greater than kth_key. */
-    for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
-        const uint32_t bits = __float_as_uint(scores[i]);
-        const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-        if (key > kth_key) {
-            const uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-            if (pos < top_k) out_idx[pos] = (int32_t)i;
+    };
+    if (vec4_ok) {
+        const float4* sv = reinterpret_cast<const float4*>(scores);
+        for (uint32_t i4 = tid; i4 < n4; i4 += 256u) {
+            const float4 v = sv[i4];
+            const uint32_t base = i4 << 2;
+            pass3_elem(base + 0u, v.x);
+            pass3_elem(base + 1u, v.y);
+            pass3_elem(base + 2u, v.z);
+            pass3_elem(base + 3u, v.w);
         }
+        if (tid < (ctx_len - tail_base)) pass3_elem(tail_base + tid, scores[tail_base + tid]);
+    } else {
+        for (uint32_t i = tid; i < ctx_len; i += 256u) pass3_elem(i, scores[i]);
     }
     __syncthreads();
 
-    /* Pass B: fill remaining slots with ties equal to kth_key. */
-    const uint32_t base_cnt = s_write_cnt;
-    __syncthreads();
-    if (base_cnt < top_k) {
-        for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
-            const uint32_t bits = __float_as_uint(scores[i]);
-            const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-            if (key == kth_key) {
-                const uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-                if (pos < top_k) out_idx[pos] = (int32_t)i;
-            }
-        }
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0u) {
-        d_valid_counts[t] = (int32_t)(s_write_cnt < top_k ? s_write_cnt : top_k);
+    if (tid == 0u) {
+        d_valid_counts[t] = (int32_t)top_k;
     }
 }
 
@@ -1144,6 +1998,29 @@ __global__ void __launch_bounds__(256) k_nope_mqa_decode_reduce_d256(
  * Host Launchers
  * ============================================================================ */
 
+void launch_kv_write_prefill_ex(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const __nv_bfloat16* idx_k_in,
+    void* k_cache_pool,
+    void* v_cache_pool,
+    float* k_scale_pool,
+    float* v_scale_pool,
+    void* idx_k_pool,
+    float* idx_k_scale_pool,
+    const int32_t* page_table,
+    uint32_t start_pos, uint32_t T,
+    uint32_t page_tokens, uint32_t head_dim, uint32_t index_dim,
+    bool kv_fp8, bool idx_fp8,
+    cudaStream_t stream)
+{
+    if (T == 0u) return;
+    k_kv_write_prefill<<<T, 256u, 0, stream>>>(
+        k_in, v_in, idx_k_in, k_cache_pool, v_cache_pool, k_scale_pool, v_scale_pool,
+        idx_k_pool, idx_k_scale_pool, page_table, start_pos, T, page_tokens,
+        head_dim, index_dim, kv_fp8, idx_fp8);
+}
+
 void launch_kv_write_prefill(
     const __nv_bfloat16* k_in,
     const __nv_bfloat16* v_in,
@@ -1159,10 +2036,35 @@ void launch_kv_write_prefill(
     bool kv_fp8,
     cudaStream_t stream)
 {
-    if (T == 0u) return;
-    k_kv_write_prefill<<<T, 256u, 0, stream>>>(
+    launch_kv_write_prefill_ex(
         k_in, v_in, idx_k_in, k_cache_pool, v_cache_pool, k_scale_pool, v_scale_pool,
-        idx_k_pool, page_table, start_pos, T, page_tokens, head_dim, index_dim, kv_fp8);
+        idx_k_pool, nullptr, page_table, start_pos, T, page_tokens,
+        head_dim, index_dim, kv_fp8, false, stream);
+}
+
+void launch_kv_write_decode_batch_ex(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const __nv_bfloat16* idx_k_in,
+    void* k_cache_pool,
+    void* v_cache_pool,
+    float* k_scale_pool,
+    float* v_scale_pool,
+    void* idx_k_pool,
+    float* idx_k_scale_pool,
+    const int32_t* page_tables,
+    const uint32_t* d_slot_ids,
+    const uint32_t* d_positions,
+    uint32_t B, uint32_t max_pages_per_seq,
+    uint32_t page_tokens, uint32_t head_dim, uint32_t index_dim,
+    bool kv_fp8, bool idx_fp8,
+    cudaStream_t stream)
+{
+    if (B == 0u) return;
+    k_kv_write_decode_batch<<<B, 256u, 0, stream>>>(
+        k_in, v_in, idx_k_in, k_cache_pool, v_cache_pool, k_scale_pool, v_scale_pool,
+        idx_k_pool, idx_k_scale_pool, page_tables, d_slot_ids, d_positions, B,
+        max_pages_per_seq, page_tokens, head_dim, index_dim, kv_fp8, idx_fp8);
 }
 
 void launch_kv_write_decode_batch(
@@ -1182,11 +2084,57 @@ void launch_kv_write_decode_batch(
     bool kv_fp8,
     cudaStream_t stream)
 {
-    if (B == 0u) return;
-    k_kv_write_decode_batch<<<B, 256u, 0, stream>>>(
+    launch_kv_write_decode_batch_ex(
         k_in, v_in, idx_k_in, k_cache_pool, v_cache_pool, k_scale_pool, v_scale_pool,
-        idx_k_pool, page_tables, d_slot_ids, d_positions, B, max_pages_per_seq,
-        page_tokens, head_dim, index_dim, kv_fp8);
+        idx_k_pool, nullptr, page_tables, d_slot_ids, d_positions, B,
+        max_pages_per_seq, page_tokens, head_dim, index_dim, kv_fp8, false, stream);
+}
+
+void launch_sdsa_select_topk_ex(
+    const __nv_bfloat16* idx_q,
+    const void* idx_k_pool,
+    const float* idx_k_scale_pool,
+    const int32_t* page_table,
+    uint32_t start_pos, uint32_t T,
+    uint32_t page_tokens, uint32_t index_dim, uint32_t top_k,
+    float* d_score_scratch,
+    int32_t* d_topk_indices,
+    int32_t* d_valid_counts,
+    bool idx_fp8,
+    cudaStream_t stream,
+    const __nv_bfloat16* idx_w,
+    uint32_t index_n_heads)
+{
+    if (T == 0u || top_k == 0u) return;
+    const uint32_t nh           = (index_n_heads > 0u) ? index_n_heads : 1u;
+    const uint32_t max_ctx_len  = start_pos + T;
+    const uint32_t score_stride = (max_ctx_len + 3u) & ~3u;
+    const bool fast_fp8_d128 =
+        idx_fp8 && (idx_k_scale_pool != nullptr) &&
+        (index_dim == 128u) && (nh <= 8u) && (page_tokens == 16u) &&
+        ((((uintptr_t)idx_q | (uintptr_t)idx_k_pool) & 15u) == 0u);
+
+    if (fast_fp8_d128) {
+        const uint32_t max_pages = (max_ctx_len + 15u) >> 4;
+        const uint32_t gx        = (max_pages > 256u) ? 256u : ((max_pages > 0u) ? max_pages : 1u);
+        const dim3 score_grid(gx, (T + 3u) >> 2);
+        k_sdsa_score_rows_fp8_d128<<<score_grid, 128u, 0, stream>>>(
+            idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_table,
+            start_pos, T, nh, top_k, score_stride, d_score_scratch, d_valid_counts);
+    } else {
+        const dim3 score_grid((max_ctx_len + 3u) >> 2, T);
+        if (idx_fp8 && idx_k_scale_pool != nullptr) {
+            k_sdsa_score_rows_general<true><<<score_grid, 128u, 0, stream>>>(
+                idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_table, start_pos, T, page_tokens,
+                nh, index_dim, top_k, score_stride, d_score_scratch, d_valid_counts);
+        } else {
+            k_sdsa_score_rows_general<false><<<score_grid, 128u, 0, stream>>>(
+                idx_q, idx_k_pool, nullptr, idx_w, page_table, start_pos, T, page_tokens,
+                nh, index_dim, top_k, score_stride, d_score_scratch, d_valid_counts);
+        }
+    }
+    k_sdsa_select_topk_rows<<<T, 256u, 0, stream>>>(
+        d_score_scratch, nullptr, start_pos, T, top_k, score_stride, d_topk_indices, d_valid_counts);
 }
 
 void launch_sdsa_select_topk(
@@ -1202,16 +2150,101 @@ void launch_sdsa_select_topk(
     const __nv_bfloat16* idx_w,
     uint32_t index_n_heads)
 {
-    if (T == 0u || top_k == 0u) return;
-    const uint32_t max_ctx_len = start_pos + T;
-    const uint32_t score_stride = (max_ctx_len + 3u) & ~3u;
-    dim3 score_grid((max_ctx_len + 3u) / 4u, T);
-    k_sdsa_score_rows<<<score_grid, 128u, 0, stream>>>(
-        idx_q, idx_k_pool, idx_w, page_table, start_pos, T, page_tokens,
-        index_n_heads > 0u ? index_n_heads : 1u, index_dim,
-        top_k, score_stride, d_score_scratch, d_valid_counts);
-    k_sdsa_select_topk_rows<<<T, 256u, 0, stream>>>(
-        d_score_scratch, start_pos, T, top_k, score_stride, d_topk_indices, d_valid_counts);
+    launch_sdsa_select_topk_ex(
+        idx_q, idx_k_pool, nullptr, page_table, start_pos, T, page_tokens,
+        index_dim, top_k, d_score_scratch, d_topk_indices, d_valid_counts,
+        false, stream, idx_w, index_n_heads);
+}
+
+void launch_sdsa_select_topk_decode_batch_ex(
+    const __nv_bfloat16* idx_q,
+    const void* idx_k_pool,
+    const float* idx_k_scale_pool,
+    const __nv_bfloat16* idx_w,
+    const int32_t* page_tables,
+    const uint32_t* d_slot_ids,
+    const uint32_t* d_seq_lens,
+    uint32_t B, uint32_t max_pages_per_seq, uint32_t max_ctx,
+    uint32_t page_tokens, uint32_t index_n_heads, uint32_t index_dim, uint32_t top_k,
+    float* d_score_scratch,
+    int32_t* d_topk_indices,
+    int32_t* d_valid_counts,
+    bool idx_fp8,
+    cudaStream_t stream)
+{
+    if (B == 0u || top_k == 0u || max_ctx == 0u) return;
+    const uint32_t nh            = (index_n_heads > 0u) ? index_n_heads : 1u;
+    const bool     use_multi_cta = (B <= M5_SDSA_MAX_B);
+    const bool     fast_fp8_d128 =
+        idx_fp8 && (idx_k_scale_pool != nullptr) &&
+        (index_dim == 128u) && (nh <= 8u) && (page_tokens == 16u) &&
+        ((((uintptr_t)idx_q | (uintptr_t)idx_k_pool) & 15u) == 0u);
+
+    if (fast_fp8_d128) {
+        const uint32_t max_pages   = (max_ctx + 15u) >> 4;
+        const uint32_t target_ctas = (256u + B - 1u) / B;
+        const uint32_t cap_ctas    = (target_ctas < 48u) ? 48u : target_ctas;
+        const uint32_t score_gx    = (max_pages < cap_ctas) ? ((max_pages > 0u) ? max_pages : 1u) : cap_ctas;
+        const dim3     score_grid(score_gx, B);
+        if (use_multi_cta) {
+            k_sdsa_score_decode_fp8_d128<true><<<score_grid, 128u, 0, stream>>>(
+                idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_tables, d_slot_ids, d_seq_lens,
+                B, max_pages_per_seq, nh, top_k, max_ctx, d_score_scratch, d_valid_counts);
+        } else {
+            k_sdsa_score_decode_fp8_d128<false><<<score_grid, 128u, 0, stream>>>(
+                idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_tables, d_slot_ids, d_seq_lens,
+                B, max_pages_per_seq, nh, top_k, max_ctx, d_score_scratch, d_valid_counts);
+        }
+    } else {
+        const uint32_t max_tiles = (max_ctx + 3u) >> 2;
+        const uint32_t score_gx  = (max_tiles > 256u) ? 256u : ((max_tiles > 0u) ? max_tiles : 1u);
+        const dim3     score_grid(score_gx, B);
+        if (idx_fp8 && idx_k_scale_pool != nullptr) {
+            if (use_multi_cta) {
+                k_sdsa_score_decode_general<true, true><<<score_grid, 128u, 0, stream>>>(
+                    idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_tables, d_slot_ids, d_seq_lens,
+                    B, max_pages_per_seq, page_tokens, nh, index_dim, top_k,
+                    max_ctx, d_score_scratch, d_valid_counts);
+            } else {
+                k_sdsa_score_decode_general<true, false><<<score_grid, 128u, 0, stream>>>(
+                    idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_tables, d_slot_ids, d_seq_lens,
+                    B, max_pages_per_seq, page_tokens, nh, index_dim, top_k,
+                    max_ctx, d_score_scratch, d_valid_counts);
+            }
+        } else {
+            if (use_multi_cta) {
+                k_sdsa_score_decode_general<false, true><<<score_grid, 128u, 0, stream>>>(
+                    idx_q, idx_k_pool, nullptr, idx_w, page_tables, d_slot_ids, d_seq_lens,
+                    B, max_pages_per_seq, page_tokens, nh, index_dim, top_k,
+                    max_ctx, d_score_scratch, d_valid_counts);
+            } else {
+                k_sdsa_score_decode_general<false, false><<<score_grid, 128u, 0, stream>>>(
+                    idx_q, idx_k_pool, nullptr, idx_w, page_tables, d_slot_ids, d_seq_lens,
+                    B, max_pages_per_seq, page_tokens, nh, index_dim, top_k,
+                    max_ctx, d_score_scratch, d_valid_counts);
+            }
+        }
+    }
+
+    if (use_multi_cta) {
+        const uint32_t max_ctas_by_ctx = ((max_ctx + 1023u) >> 10) > 0u ? ((max_ctx + 1023u) >> 10) : 1u;
+        const uint32_t target_per_row  = (48u + B - 1u) / B;
+        const uint32_t topk_gx         = (max_ctas_by_ctx < target_per_row) ? max_ctas_by_ctx : target_per_row;
+        const dim3     topk_grid(topk_gx, B);
+
+        k_sdsa_topk_find_bin<0><<<B, 256u, 0, stream>>>(d_seq_lens, B, top_k, d_valid_counts);
+        k_sdsa_topk_pass_emit<1><<<topk_grid, 256u, 0, stream>>>(
+            d_score_scratch, d_seq_lens, B, top_k, max_ctx, d_topk_indices);
+        k_sdsa_topk_find_bin<1><<<B, 256u, 0, stream>>>(d_seq_lens, B, top_k, d_valid_counts);
+        k_sdsa_topk_pass_emit<2><<<topk_grid, 256u, 0, stream>>>(
+            d_score_scratch, d_seq_lens, B, top_k, max_ctx, d_topk_indices);
+        k_sdsa_topk_find_bin<2><<<B, 256u, 0, stream>>>(d_seq_lens, B, top_k, d_valid_counts);
+        k_sdsa_topk_emit_final<<<topk_grid, 256u, 0, stream>>>(
+            d_score_scratch, d_seq_lens, B, top_k, max_ctx, d_topk_indices, d_valid_counts);
+    } else {
+        k_sdsa_select_topk_rows<<<B, 256u, 0, stream>>>(
+            d_score_scratch, d_seq_lens, 0u, B, top_k, max_ctx, d_topk_indices, d_valid_counts);
+    }
 }
 
 void launch_nope_mqa_prefill(

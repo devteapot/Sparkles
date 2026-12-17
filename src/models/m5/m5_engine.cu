@@ -150,30 +150,6 @@ void launch_split_qkv(const __nv_bfloat16* qkv,
  * Graph-Safe Batched Decode Helpers (Device-Resident Metadata, Zero Host Sync)
  * ============================================================================ */
 
-__device__ __forceinline__ float eng_bf16x2_lo_f32(uint32_t u) {
-    return __uint_as_float(u << 16);
-}
-
-__device__ __forceinline__ float eng_bf16x2_hi_f32(uint32_t u) {
-    return __uint_as_float(u & 0xFFFF0000u);
-}
-
-__device__ __forceinline__ float eng_bf16x4_fma_f32(float acc, const uint2& x2, const uint2& w2) {
-    acc = fmaf(eng_bf16x2_lo_f32(x2.x), eng_bf16x2_lo_f32(w2.x), acc);
-    acc = fmaf(eng_bf16x2_hi_f32(x2.x), eng_bf16x2_hi_f32(w2.x), acc);
-    acc = fmaf(eng_bf16x2_lo_f32(x2.y), eng_bf16x2_lo_f32(w2.y), acc);
-    acc = fmaf(eng_bf16x2_hi_f32(x2.y), eng_bf16x2_hi_f32(w2.y), acc);
-    return acc;
-}
-
-__device__ __forceinline__ float eng_warp_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    }
-    return v;
-}
-
 __global__ void __launch_bounds__(256) scatter_slot_hidden_kernel(
     const __nv_bfloat16* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
@@ -248,226 +224,6 @@ void launch_scatter_slot_logits(
     const uint32_t gx   = std::max(1u, std::min<uint32_t>((vdim + 255u) / 256u, 256u));
     const dim3 grid(gx, B);
     scatter_slot_logits_kernel<<<grid, 256u, 0, stream>>>(src, dst, d_slot_ids, B, V);
-}
-
-/* Graph-safe batched SDSA / multi-head DSA indexer scoring reading d_slot_ids[b] & d_seq_lens[b]
- * directly from GPU memory with fixed grid dimensions independent of per-slot position. */
-__global__ void __launch_bounds__(128) k_sdsa_score_decode_batch(
-    const __nv_bfloat16* __restrict__ idx_q,
-    const __nv_bfloat16* __restrict__ idx_k_pool,
-    const __nv_bfloat16* __restrict__ idx_w,
-    const int32_t* __restrict__ page_tables,
-    const uint32_t* __restrict__ d_slot_ids,
-    const uint32_t* __restrict__ d_seq_lens,
-    uint32_t B, uint32_t max_pages_per_seq,
-    uint32_t page_tokens, uint32_t index_n_heads, uint32_t index_dim, uint32_t top_k,
-    uint32_t score_stride,
-    float* __restrict__ d_scores,
-    int32_t* __restrict__ d_valid_counts)
-{
-    const uint32_t b = blockIdx.y;
-    if (b >= B) return;
-    const uint32_t ctx_len = d_seq_lens[b];
-
-    if (ctx_len <= top_k) {
-        if (blockIdx.x == 0u && threadIdx.x == 0u) {
-            d_valid_counts[b] = -1;
-        }
-        return;
-    }
-
-    const uint32_t slot    = d_slot_ids[b];
-    const int32_t* pt      = page_tables + (uint64_t)slot * max_pages_per_seq;
-    const uint32_t warp_id = threadIdx.x >> 5;
-    const uint32_t lane    = threadIdx.x & 31u;
-    const uint32_t key_stride = gridDim.x * 4u;
-    const uint32_t vdim    = index_dim >> 2;
-    const float    w_scale = rsqrtf((float)index_dim * (float)index_n_heads);
-
-    for (uint32_t key_pos = blockIdx.x * 4u + warp_id; key_pos < ctx_len; key_pos += key_stride) {
-        const uint32_t lp  = key_pos / page_tokens;
-        const uint32_t off = key_pos % page_tokens;
-        const int32_t  pp  = pt[lp];
-        if (pp < 0) continue;
-
-        const __nv_bfloat16* k_row = idx_k_pool + ((uint64_t)pp * page_tokens + off) * index_dim;
-        const bool vec4_ok = ((index_dim & 3u) == 0u) && ((((uintptr_t)idx_q | (uintptr_t)k_row) & 7u) == 0u);
-
-        if (idx_w == nullptr && index_n_heads <= 1u) {
-            const __nv_bfloat16* q_row = idx_q + (uint64_t)b * index_dim;
-            float dot = 0.0f;
-            if (vec4_ok) {
-                const uint2* qv = reinterpret_cast<const uint2*>(q_row);
-                const uint2* kv = reinterpret_cast<const uint2*>(k_row);
-                for (uint32_t vi = lane; vi < vdim; vi += 32u) {
-                    dot = eng_bf16x4_fma_f32(dot, qv[vi], kv[vi]);
-                }
-            } else {
-                for (uint32_t d = lane; d < index_dim; d += 32u) {
-                    dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(k_row[d]), dot);
-                }
-            }
-            dot = eng_warp_sum(dot);
-            if (lane == 0u) {
-                d_scores[(uint64_t)b * score_stride + key_pos] = dot;
-            }
-        } else {
-            const __nv_bfloat16* q_base = idx_q + (uint64_t)b * index_n_heads * index_dim;
-            const __nv_bfloat16* w_base = idx_w + (uint64_t)b * index_n_heads;
-            float total = 0.0f;
-            if (vec4_ok && vdim <= 32u) {
-                const uint2* kv = reinterpret_cast<const uint2*>(k_row);
-                const uint2  k2 = (lane < vdim) ? kv[lane] : make_uint2(0u, 0u);
-                for (uint32_t h = 0u; h < index_n_heads; ++h) {
-                    const uint2* qv = reinterpret_cast<const uint2*>(q_base + (uint64_t)h * index_dim);
-                    float dot = (lane < vdim) ? eng_bf16x4_fma_f32(0.0f, qv[lane], k2) : 0.0f;
-                    dot = eng_warp_sum(dot);
-                    if (lane == 0u) {
-                        const float gate = __bfloat162float(w_base[h]) * w_scale;
-                        total = fmaf(fmaxf(dot, 0.0f), gate, total);
-                    }
-                }
-            } else {
-                for (uint32_t h = 0u; h < index_n_heads; ++h) {
-                    const __nv_bfloat16* q_row = q_base + (uint64_t)h * index_dim;
-                    float dot = 0.0f;
-                    for (uint32_t d = lane; d < index_dim; d += 32u) {
-                        dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(k_row[d]), dot);
-                    }
-                    dot = eng_warp_sum(dot);
-                    if (lane == 0u) {
-                        const float gate = __bfloat162float(w_base[h]) * w_scale;
-                        total = fmaf(fmaxf(dot, 0.0f), gate, total);
-                    }
-                }
-            }
-            if (lane == 0u) {
-                d_scores[(uint64_t)b * score_stride + key_pos] = total;
-            }
-        }
-    }
-}
-
-/* Graph-safe batched exact radix Top-K selection reading d_seq_lens[b] from GPU memory. */
-__global__ void __launch_bounds__(256) k_sdsa_select_topk_decode_batch(
-    const float* __restrict__ d_scores,
-    const uint32_t* __restrict__ d_seq_lens,
-    uint32_t B, uint32_t top_k, uint32_t score_stride,
-    int32_t* __restrict__ d_topk_indices,
-    int32_t* __restrict__ d_valid_counts)
-{
-    const uint32_t b = blockIdx.x;
-    if (b >= B) return;
-
-    const uint32_t ctx_len = d_seq_lens[b];
-    if (ctx_len <= top_k) {
-        if (threadIdx.x == 0u) d_valid_counts[b] = -1;
-        return;
-    }
-
-    const float* scores = d_scores + (uint64_t)b * score_stride;
-    int32_t* out_idx    = d_topk_indices + (uint64_t)b * top_k;
-
-    __shared__ uint32_t s_hist[256];
-    __shared__ uint32_t s_prefix;
-    __shared__ uint32_t s_rem;
-    __shared__ uint32_t s_write_cnt;
-
-    if (threadIdx.x == 0u) {
-        s_prefix = 0u;
-        s_rem    = top_k;
-    }
-    __syncthreads();
-
-    for (int pass = 0; pass < 4; ++pass) {
-        const uint32_t shift = (uint32_t)(24 - pass * 8);
-        const uint32_t mask  = (pass == 0) ? 0u : (~0u << (32u - (uint32_t)(pass * 8)));
-        s_hist[threadIdx.x] = 0u;
-        __syncthreads();
-
-        const uint32_t cur_pref = s_prefix;
-        for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
-            const uint32_t bits = __float_as_uint(scores[i]);
-            const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-            if ((key & mask) == cur_pref) {
-                const uint32_t bucket = (key >> shift) & 0xFFu;
-                atomicAdd(&s_hist[bucket], 1u);
-            }
-        }
-        __syncthreads();
-
-        if (threadIdx.x == 0u) {
-            uint32_t rem = s_rem;
-            for (int bkt = 255; bkt >= 0; --bkt) {
-                const uint32_t cnt = s_hist[bkt];
-                if (rem <= cnt) {
-                    s_prefix |= ((uint32_t)bkt << shift);
-                    s_rem = rem;
-                    break;
-                }
-                rem -= cnt;
-            }
-        }
-        __syncthreads();
-    }
-
-    const uint32_t kth_key = s_prefix;
-    if (threadIdx.x == 0u) s_write_cnt = 0u;
-    __syncthreads();
-
-    for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
-        const uint32_t bits = __float_as_uint(scores[i]);
-        const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-        if (key > kth_key) {
-            const uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-            if (pos < top_k) out_idx[pos] = (int32_t)i;
-        }
-    }
-    __syncthreads();
-
-    const uint32_t base_cnt = s_write_cnt;
-    __syncthreads();
-    if (base_cnt < top_k) {
-        for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
-            const uint32_t bits = __float_as_uint(scores[i]);
-            const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-            if (key == kth_key) {
-                const uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-                if (pos < top_k) out_idx[pos] = (int32_t)i;
-            }
-        }
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0u) {
-        d_valid_counts[b] = (int32_t)(s_write_cnt < top_k ? s_write_cnt : top_k);
-    }
-}
-
-void launch_sdsa_select_topk_decode_batch_graph(
-    const __nv_bfloat16* idx_q,
-    const __nv_bfloat16* idx_k_pool,
-    const __nv_bfloat16* idx_w,
-    const int32_t* page_tables,
-    const uint32_t* d_slot_ids,
-    const uint32_t* d_seq_lens,
-    uint32_t B, uint32_t max_pages_per_seq, uint32_t max_ctx,
-    uint32_t page_tokens, uint32_t index_n_heads, uint32_t index_dim, uint32_t top_k,
-    float* d_score_scratch,
-    int32_t* d_topk_indices,
-    int32_t* d_valid_counts,
-    cudaStream_t stream)
-{
-    if (B == 0u || top_k == 0u || max_ctx == 0u) return;
-    const uint32_t score_gx = std::max(1u, std::min<uint32_t>((max_ctx + 3u) / 4u, 256u));
-    const dim3 score_grid(score_gx, B);
-    k_sdsa_score_decode_batch<<<score_grid, 128u, 0, stream>>>(
-        idx_q, idx_k_pool, idx_w, page_tables, d_slot_ids, d_seq_lens,
-        B, max_pages_per_seq, page_tokens,
-        index_n_heads > 0u ? index_n_heads : 1u, index_dim, top_k,
-        max_ctx, d_score_scratch, d_valid_counts);
-    k_sdsa_select_topk_decode_batch<<<B, 256u, 0, stream>>>(
-        d_score_scratch, d_seq_lens, B, top_k, max_ctx, d_topk_indices, d_valid_counts);
 }
 
 void run_attn_indexer_proj(M5Engine* eng, const M5LayerWeights& lw,
@@ -710,23 +466,26 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
                  * sparse steps while skipping unused idx_q / idx_w projections and Top-K selection. */
                 run_attn_indexer_proj(eng, lw, eng->d_x_norm, B, st, /*k_only=*/!run_sparse);
             }
-            launch_kv_write_decode_batch(
+            launch_kv_write_decode_batch_ex(
                 eng->d_k_buf, eng->d_v_buf, layer_has_sdsa ? eng->d_idx_k : nullptr,
                 eng->k_pools[a], eng->v_pools[a],
                 eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
                 eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
                 layer_has_sdsa ? eng->idx_k_pools[a] : nullptr,
+                (layer_has_sdsa && eng->idx_fp8) ? eng->idx_k_scale_pools[a] : nullptr,
                 eng->d_page_tables, eng->d_slot_ids, eng->d_positions,
                 B, eng->max_pages_per_seq, M5_KV_PAGE_TOKENS,
-                c.head_dim, c.index_head_dim, eng->kv_fp8, st);
+                c.head_dim, c.index_head_dim, eng->kv_fp8, eng->idx_fp8, st);
             if (run_sparse) {
-                launch_sdsa_select_topk_decode_batch_graph(
+                launch_sdsa_select_topk_decode_batch_ex(
                     eng->d_idx_q, eng->idx_k_pools[a],
+                    eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
                     lw.idx_multi_head ? eng->d_idx_w : nullptr,
                     eng->d_page_tables, eng->d_slot_ids, eng->d_seq_lens,
                     B, eng->max_pages_per_seq, eng->opts.max_ctx,
                     M5_KV_PAGE_TOKENS, lw.idx_n_heads, c.index_head_dim, c.index_topk,
-                    eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts, st);
+                    eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts,
+                    eng->idx_fp8, st);
             }
             launch_nope_mqa_decode_batch(
                 eng->d_q_buf, eng->k_pools[a], eng->v_pools[a],
@@ -895,23 +654,26 @@ void enqueue_verify_step(M5Engine* eng, uint32_t K, bool use_sparse_sdsa, cudaSt
             if (layer_has_sdsa) {
                 run_attn_indexer_proj(eng, lw, eng->d_x_norm, K, st, /*k_only=*/!run_sparse);
             }
-            launch_kv_write_decode_batch(
+            launch_kv_write_decode_batch_ex(
                 eng->d_k_buf, eng->d_v_buf, layer_has_sdsa ? eng->d_idx_k : nullptr,
                 eng->k_pools[a], eng->v_pools[a],
                 eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
                 eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
                 layer_has_sdsa ? eng->idx_k_pools[a] : nullptr,
+                (layer_has_sdsa && eng->idx_fp8) ? eng->idx_k_scale_pools[a] : nullptr,
                 eng->d_page_tables, d_v_slots, d_v_pos,
                 K, eng->max_pages_per_seq, M5_KV_PAGE_TOKENS,
-                c.head_dim, c.index_head_dim, eng->kv_fp8, st);
+                c.head_dim, c.index_head_dim, eng->kv_fp8, eng->idx_fp8, st);
             if (run_sparse) {
-                launch_sdsa_select_topk_decode_batch_graph(
+                launch_sdsa_select_topk_decode_batch_ex(
                     eng->d_idx_q, eng->idx_k_pools[a],
+                    eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
                     lw.idx_multi_head ? eng->d_idx_w : nullptr,
                     eng->d_page_tables, d_v_slots, d_v_seq,
                     K, eng->max_pages_per_seq, eng->opts.max_ctx,
                     M5_KV_PAGE_TOKENS, lw.idx_n_heads, c.index_head_dim, c.index_topk,
-                    eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts, st);
+                    eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts,
+                    eng->idx_fp8, st);
             }
             launch_nope_mqa_decode_batch(
                 eng->d_q_buf, eng->k_pools[a], eng->v_pools[a],
@@ -1073,20 +835,24 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
                 run_attn_indexer_proj(eng, lw, eng->d_x_norm, T, st);
             }
 
-            launch_kv_write_prefill(
+            launch_kv_write_prefill_ex(
                 eng->d_k_buf, eng->d_v_buf, use_sdsa ? eng->d_idx_k : nullptr,
                 eng->k_pools[a], eng->v_pools[a],
                 eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
                 eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
                 use_sdsa ? eng->idx_k_pools[a] : nullptr,
+                (use_sdsa && eng->idx_fp8) ? eng->idx_k_scale_pools[a] : nullptr,
                 page_table, start_pos, T,
-                M5_KV_PAGE_TOKENS, c.head_dim, c.index_head_dim, eng->kv_fp8, st);
+                M5_KV_PAGE_TOKENS, c.head_dim, c.index_head_dim, eng->kv_fp8, eng->idx_fp8, st);
 
             if (use_sdsa) {
-                launch_sdsa_select_topk(
-                    eng->d_idx_q, eng->idx_k_pools[a], page_table, start_pos, T,
+                launch_sdsa_select_topk_ex(
+                    eng->d_idx_q, eng->idx_k_pools[a],
+                    eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
+                    page_table, start_pos, T,
                     M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
-                    eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts, st,
+                    eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts,
+                    eng->idx_fp8, st,
                     lw.idx_multi_head ? eng->d_idx_w : nullptr, lw.idx_n_heads);
             }
 
@@ -1349,9 +1115,14 @@ bool m5_engine_copy_kv_page(M5Engine* eng, int32_t dst_page, int32_t src_page) {
     if (!m5_vmm_ensure_kv_pages_mapped(eng, need_pages, eng->stream)) {
         return false;
     }
-    const size_t data_b  = kv_pg_data_b(eng->cfg, eng->kv_fp8);
-    const size_t scale_b = eng->kv_fp8 ? (size_t)M5_KV_PAGE_TOKENS * (eng->cfg.head_dim / 32u) * sizeof(float) : 0u;
-    const size_t idx_b   = (eng->cfg.index_topk > 0u) ? (size_t)M5_KV_PAGE_TOKENS * eng->cfg.index_head_dim * sizeof(__nv_bfloat16) : 0u;
+    const size_t data_b      = kv_pg_data_b(eng->cfg, eng->kv_fp8);
+    const size_t scale_b     = eng->kv_fp8 ? (size_t)M5_KV_PAGE_TOKENS * (eng->cfg.head_dim / 32u) * sizeof(float) : 0u;
+    const size_t idx_b       = (eng->cfg.index_topk > 0u)
+                                   ? (size_t)M5_KV_PAGE_TOKENS * eng->cfg.index_head_dim * (eng->idx_fp8 ? 1u : 2u)
+                                   : 0u;
+    const size_t idx_scale_b = (eng->cfg.index_topk > 0u && eng->idx_fp8)
+                                   ? (size_t)M5_KV_PAGE_TOKENS * (eng->cfg.index_head_dim / 32u) * sizeof(float)
+                                   : 0u;
 
     for (uint32_t a = 0u; a < eng->num_attn_layers; ++a) {
         cudaMemcpyAsync(static_cast<uint8_t*>(eng->k_pools[a]) + (size_t)dst_page * data_b,
@@ -1369,9 +1140,14 @@ bool m5_engine_copy_kv_page(M5Engine* eng, int32_t dst_page, int32_t src_page) {
                             scale_b, cudaMemcpyDeviceToDevice, eng->stream);
         }
         if (idx_b > 0u) {
-            cudaMemcpyAsync(reinterpret_cast<uint8_t*>(eng->idx_k_pools[a]) + (size_t)dst_page * idx_b,
-                            reinterpret_cast<const uint8_t*>(eng->idx_k_pools[a]) + (size_t)src_page * idx_b,
+            cudaMemcpyAsync(static_cast<uint8_t*>(eng->idx_k_pools[a]) + (size_t)dst_page * idx_b,
+                            static_cast<const uint8_t*>(eng->idx_k_pools[a]) + (size_t)src_page * idx_b,
                             idx_b, cudaMemcpyDeviceToDevice, eng->stream);
+        }
+        if (idx_scale_b > 0u) {
+            cudaMemcpyAsync(reinterpret_cast<uint8_t*>(eng->idx_k_scale_pools[a]) + (size_t)dst_page * idx_scale_b,
+                            reinterpret_cast<const uint8_t*>(eng->idx_k_scale_pools[a]) + (size_t)src_page * idx_scale_b,
+                            idx_scale_b, cudaMemcpyDeviceToDevice, eng->stream);
         }
     }
     return true;
@@ -1622,7 +1398,7 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
                 const uint32_t sp  = start_pos[i];
                 const int32_t* page_table = eng->d_page_tables + (size_t)s * eng->max_pages_per_seq;
 
-                launch_kv_write_prefill(
+                launch_kv_write_prefill_ex(
                     eng->d_k_buf + (size_t)off * c.head_dim,
                     eng->d_v_buf + (size_t)off * c.head_dim,
                     use_sdsa ? (eng->d_idx_k + (size_t)off * c.index_head_dim) : nullptr,
@@ -1630,16 +1406,20 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
                     eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
                     eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
                     use_sdsa ? eng->idx_k_pools[a] : nullptr,
+                    (use_sdsa && eng->idx_fp8) ? eng->idx_k_scale_pools[a] : nullptr,
                     page_table, sp, L,
-                    M5_KV_PAGE_TOKENS, c.head_dim, c.index_head_dim, eng->kv_fp8, st);
+                    M5_KV_PAGE_TOKENS, c.head_dim, c.index_head_dim, eng->kv_fp8, eng->idx_fp8, st);
 
                 const bool item_sparse = use_sdsa && (sp + L > c.index_topk);
                 if (item_sparse) {
-                    launch_sdsa_select_topk(
+                    launch_sdsa_select_topk_ex(
                         eng->d_idx_q + (size_t)off * idx_q_stride,
-                        eng->idx_k_pools[a], page_table, sp, L,
+                        eng->idx_k_pools[a],
+                        eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
+                        page_table, sp, L,
                         M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
-                        eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts, st,
+                        eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts,
+                        eng->idx_fp8, st,
                         lw.idx_multi_head ? (eng->d_idx_w + (size_t)off * lw.idx_n_heads) : nullptr,
                         lw.idx_n_heads);
                 }

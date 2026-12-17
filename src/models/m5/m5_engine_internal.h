@@ -191,11 +191,13 @@ struct M5Engine {
     uint32_t                     kv_pool_pages     = 0u;
     uint32_t                     max_pages_per_seq = 0u;
     bool                         kv_fp8            = false;
-    std::vector<void*>           k_pools;       /* [num_attn_layers] */
-    std::vector<void*>           v_pools;       /* [num_attn_layers] */
-    std::vector<float*>          k_scale_pools; /* [num_attn_layers] if kv_fp8 */
-    std::vector<float*>          v_scale_pools; /* [num_attn_layers] if kv_fp8 */
-    std::vector<__nv_bfloat16*>  idx_k_pools;   /* [num_attn_layers] if index_topk > 0 */
+    bool                         idx_fp8           = false;
+    std::vector<void*>           k_pools;           /* [num_attn_layers] */
+    std::vector<void*>           v_pools;           /* [num_attn_layers] */
+    std::vector<float*>          k_scale_pools;     /* [num_attn_layers] if kv_fp8 */
+    std::vector<float*>          v_scale_pools;     /* [num_attn_layers] if kv_fp8 */
+    std::vector<void*>           idx_k_pools;       /* [num_attn_layers] BF16 or FP8-E4M3 if index_topk > 0 */
+    std::vector<float*>          idx_k_scale_pools; /* [num_attn_layers] G32 FP32 scales if idx_fp8 */
 
     int32_t*                     d_page_tables = nullptr; /* [max_batch, max_pages_per_seq] */
     std::vector<int32_t>         h_page_tables;
@@ -336,3 +338,75 @@ bool     m5_vmm_ensure_session_kv_mapped(M5Engine* eng, uint32_t sess, uint32_t 
 bool     m5_vmm_is_active(const M5Engine* eng);
 uint64_t m5_vmm_reserved_bytes(const M5Engine* eng);
 uint64_t m5_vmm_mapped_bytes(const M5Engine* eng);
+
+/* Extended Group-32 FP8 DSA Lightning Indexer & Multi-CTA Top-K launchers (implemented in kernels_attn.cu). */
+namespace sparkles {
+namespace m5 {
+
+void launch_kv_write_prefill_ex(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const __nv_bfloat16* idx_k_in,
+    void* k_cache_pool,
+    void* v_cache_pool,
+    float* k_scale_pool,
+    float* v_scale_pool,
+    void* idx_k_pool,
+    float* idx_k_scale_pool,
+    const int32_t* page_table,
+    uint32_t start_pos, uint32_t T,
+    uint32_t page_tokens, uint32_t head_dim, uint32_t index_dim,
+    bool kv_fp8, bool idx_fp8,
+    cudaStream_t stream);
+
+void launch_kv_write_decode_batch_ex(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const __nv_bfloat16* idx_k_in,
+    void* k_cache_pool,
+    void* v_cache_pool,
+    float* k_scale_pool,
+    float* v_scale_pool,
+    void* idx_k_pool,
+    float* idx_k_scale_pool,
+    const int32_t* page_tables,
+    const uint32_t* d_slot_ids,
+    const uint32_t* d_positions,
+    uint32_t B, uint32_t max_pages_per_seq,
+    uint32_t page_tokens, uint32_t head_dim, uint32_t index_dim,
+    bool kv_fp8, bool idx_fp8,
+    cudaStream_t stream);
+
+void launch_sdsa_select_topk_ex(
+    const __nv_bfloat16* idx_q,
+    const void* idx_k_pool,
+    const float* idx_k_scale_pool,
+    const int32_t* page_table,
+    uint32_t start_pos, uint32_t T,
+    uint32_t page_tokens, uint32_t index_dim, uint32_t top_k,
+    float* d_score_scratch,
+    int32_t* d_topk_indices,
+    int32_t* d_valid_counts,
+    bool idx_fp8,
+    cudaStream_t stream,
+    const __nv_bfloat16* idx_w = nullptr,
+    uint32_t index_n_heads = 1u);
+
+void launch_sdsa_select_topk_decode_batch_ex(
+    const __nv_bfloat16* idx_q,
+    const void* idx_k_pool,
+    const float* idx_k_scale_pool,
+    const __nv_bfloat16* idx_w,
+    const int32_t* page_tables,
+    const uint32_t* d_slot_ids,
+    const uint32_t* d_seq_lens,
+    uint32_t B, uint32_t max_pages_per_seq, uint32_t max_ctx,
+    uint32_t page_tokens, uint32_t index_n_heads, uint32_t index_dim, uint32_t top_k,
+    float* d_score_scratch,
+    int32_t* d_topk_indices,
+    int32_t* d_valid_counts,
+    bool idx_fp8,
+    cudaStream_t stream);
+
+} /* namespace m5 */
+} /* namespace sparkles */

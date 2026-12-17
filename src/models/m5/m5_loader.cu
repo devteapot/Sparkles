@@ -810,8 +810,16 @@ size_t kv_page_scale_bytes(const M5ModelConfig& cfg, bool kv_fp8) {
     return kv_fp8 ? (size_t)M5_KV_PAGE_TOKENS * (cfg.head_dim / 32u) * sizeof(float) : 0u;
 }
 
-size_t kv_page_idx_bytes(const M5ModelConfig& cfg) {
-    return (cfg.index_topk > 0u) ? (size_t)M5_KV_PAGE_TOKENS * cfg.index_head_dim * sizeof(__nv_bfloat16) : 0u;
+size_t kv_page_idx_bytes(const M5ModelConfig& cfg, bool idx_fp8) {
+    return (cfg.index_topk > 0u)
+        ? (size_t)M5_KV_PAGE_TOKENS * cfg.index_head_dim * (idx_fp8 ? 1u : 2u)
+        : 0u;
+}
+
+size_t kv_page_idx_scale_bytes(const M5ModelConfig& cfg, bool idx_fp8) {
+    return (cfg.index_topk > 0u && idx_fp8)
+        ? (size_t)M5_KV_PAGE_TOKENS * (cfg.index_head_dim / 32u) * sizeof(float)
+        : 0u;
 }
 
 /* ============================================================================
@@ -825,12 +833,14 @@ size_t kv_page_idx_bytes(const M5ModelConfig& cfg) {
 
 struct M5VmmHolder {
     std::vector<std::unique_ptr<sparkles::VmmSlab>> slabs;
-    std::vector<sparkles::VmmSlab*>                 kv_data_slabs;  /* k_pools + v_pools */
-    std::vector<sparkles::VmmSlab*>                 kv_scale_slabs; /* k_scale_pools + v_scale_pools */
-    std::vector<sparkles::VmmSlab*>                 idx_k_slabs;    /* idx_k_pools */
+    std::vector<sparkles::VmmSlab*>                 kv_data_slabs;     /* k_pools + v_pools */
+    std::vector<sparkles::VmmSlab*>                 kv_scale_slabs;    /* k_scale_pools + v_scale_pools */
+    std::vector<sparkles::VmmSlab*>                 idx_k_slabs;       /* idx_k_pools */
+    std::vector<sparkles::VmmSlab*>                 idx_k_scale_slabs; /* idx_k_scale_pools */
     size_t                                          pg_data_b      = 0u;
     size_t                                          pg_scale_b     = 0u;
     size_t                                          pg_idx_b       = 0u;
+    size_t                                          pg_idx_scale_b = 0u;
     uint32_t                                        kv_pool_pages  = 0u;
     std::atomic<uint32_t>                           mapped_pages{0u};
     bool                                            active         = false;
@@ -1855,6 +1865,8 @@ M5Engine* m5_engine_create(const char* model_dir,
     if (eng->opts.disable_sdsa) eng->cfg.index_topk = 0u;
     eng->kv_fp8 = (eng->opts.kv_fp8 < 0) ? eng->cfg.dsa_fp8_kv_cache
                                          : (eng->opts.kv_fp8 != 0);
+    eng->idx_fp8 = eng->cfg.dsa_fp8_indexer && eng->kv_fp8 &&
+                   (eng->cfg.index_topk > 0u) && ((eng->cfg.index_head_dim % 32u) == 0u);
 
     const cudaError_t st_err = cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking);
     if (st_err != cudaSuccess) {
@@ -2439,22 +2451,25 @@ M5Engine* m5_engine_create(const char* model_dir,
     eng->kv_pool_pages     = (eng->opts.kv_pool_pages > 0u)
                                  ? eng->opts.kv_pool_pages
                                  : (eng->opts.max_batch * eng->max_pages_per_seq);
-    const size_t pg_data_b  = kv_page_data_bytes(c, eng->kv_fp8);
-    const size_t pg_scale_b = kv_page_scale_bytes(c, eng->kv_fp8);
-    const size_t pg_idx_b   = kv_page_idx_bytes(c);
+    const size_t pg_data_b      = kv_page_data_bytes(c, eng->kv_fp8);
+    const size_t pg_scale_b     = kv_page_scale_bytes(c, eng->kv_fp8);
+    const size_t pg_idx_b       = kv_page_idx_bytes(c, eng->idx_fp8);
+    const size_t pg_idx_scale_b = kv_page_idx_scale_bytes(c, eng->idx_fp8);
 
     eng->k_pools.resize(eng->num_attn_layers, nullptr);
     eng->v_pools.resize(eng->num_attn_layers, nullptr);
     eng->k_scale_pools.resize(eng->num_attn_layers, nullptr);
     eng->v_scale_pools.resize(eng->num_attn_layers, nullptr);
     eng->idx_k_pools.resize(eng->num_attn_layers, nullptr);
+    eng->idx_k_scale_pools.resize(eng->num_attn_layers, nullptr);
 
     {
         auto holder = std::make_unique<M5VmmHolder>();
-        holder->pg_data_b     = pg_data_b;
-        holder->pg_scale_b    = pg_scale_b;
-        holder->pg_idx_b      = pg_idx_b;
-        holder->kv_pool_pages = eng->kv_pool_pages;
+        holder->pg_data_b      = pg_data_b;
+        holder->pg_scale_b     = pg_scale_b;
+        holder->pg_idx_b       = pg_idx_b;
+        holder->pg_idx_scale_b = pg_idx_scale_b;
+        holder->kv_pool_pages  = eng->kv_pool_pages;
 
         const bool demand_lazy = m5_vmm_demand_mode_enabled();
         int cur_dev = 0;
@@ -2486,9 +2501,10 @@ M5Engine* m5_engine_create(const char* model_dir,
             return true;
         };
 
-        const size_t data_pool_b  = (size_t)eng->kv_pool_pages * pg_data_b;
-        const size_t scale_pool_b = (size_t)eng->kv_pool_pages * pg_scale_b;
-        const size_t idx_pool_b   = (size_t)eng->kv_pool_pages * pg_idx_b;
+        const size_t data_pool_b      = (size_t)eng->kv_pool_pages * pg_data_b;
+        const size_t scale_pool_b     = (size_t)eng->kv_pool_pages * pg_scale_b;
+        const size_t idx_pool_b       = (size_t)eng->kv_pool_pages * pg_idx_b;
+        const size_t idx_scale_pool_b = (size_t)eng->kv_pool_pages * pg_idx_scale_b;
 
         bool kv_ok = true;
         for (uint32_t a = 0u; a < eng->num_attn_layers && kv_ok; ++a) {
@@ -2503,9 +2519,12 @@ M5Engine* m5_engine_create(const char* model_dir,
                 eng->v_scale_pools[a] = static_cast<float*>(vs);
             }
             if (kv_ok && c.index_topk > 0u) {
-                void* ik = nullptr;
-                kv_ok = alloc_kv_vmm(&ik, idx_pool_b, holder->idx_k_slabs);
-                eng->idx_k_pools[a] = static_cast<__nv_bfloat16*>(ik);
+                kv_ok = alloc_kv_vmm(&eng->idx_k_pools[a], idx_pool_b, holder->idx_k_slabs);
+                if (kv_ok && eng->idx_fp8) {
+                    void* iks = nullptr;
+                    kv_ok = alloc_kv_vmm(&iks, idx_scale_pool_b, holder->idx_k_scale_slabs);
+                    eng->idx_k_scale_pools[a] = static_cast<float*>(iks);
+                }
             }
         }
         if (!kv_ok) {
@@ -2767,12 +2786,14 @@ bool m5_vmm_ensure_kv_pages_mapped(M5Engine* eng, uint32_t min_pages, cudaStream
         return true;
     };
 
-    const size_t data_req  = (size_t)min_pages * holder->pg_data_b;
-    const size_t scale_req = (size_t)min_pages * holder->pg_scale_b;
-    const size_t idx_req   = (size_t)min_pages * holder->pg_idx_b;
-    if (!map_list(holder->kv_data_slabs, data_req))   return false;
-    if (!map_list(holder->kv_scale_slabs, scale_req)) return false;
-    if (!map_list(holder->idx_k_slabs, idx_req))      return false;
+    const size_t data_req      = (size_t)min_pages * holder->pg_data_b;
+    const size_t scale_req     = (size_t)min_pages * holder->pg_scale_b;
+    const size_t idx_req       = (size_t)min_pages * holder->pg_idx_b;
+    const size_t idx_scale_req = (size_t)min_pages * holder->pg_idx_scale_b;
+    if (!map_list(holder->kv_data_slabs, data_req))         return false;
+    if (!map_list(holder->kv_scale_slabs, scale_req))       return false;
+    if (!map_list(holder->idx_k_slabs, idx_req))            return false;
+    if (!map_list(holder->idx_k_scale_slabs, idx_scale_req)) return false;
 
     holder->mapped_pages.store(min_pages, std::memory_order_release);
     return true;
@@ -2924,6 +2945,7 @@ uint64_t m5_engine_snapshot_fingerprint(const M5Engine* eng) {
     h = fnv1a_update(h, eng->cfg.num_attention_heads);
     h = fnv1a_update(h, eng->cfg.index_topk);
     h = fnv1a_update(h, eng->kv_fp8 ? 1ull : 0ull);
+    h = fnv1a_update(h, eng->idx_fp8 ? 1ull : 0ull);
     h = fnv1a_update(h, m5_engine_has_mtp(eng) ? 1ull : 0ull);
     return h;
 }
@@ -2935,11 +2957,12 @@ bool m5_engine_serialize_checkpoint(M5Engine* eng,
                                     uint32_t token_len,
                                     std::vector<uint8_t>& out_payload) {
     if (!eng || !snap) return false;
-    const size_t data_b  = kv_page_data_bytes(eng->cfg, eng->kv_fp8);
-    const size_t scale_b = kv_page_scale_bytes(eng->cfg, eng->kv_fp8);
-    const size_t idx_b   = kv_page_idx_bytes(eng->cfg);
-    const size_t per_pg  = (2u * data_b + 2u * scale_b + idx_b) * eng->num_attn_layers;
-    const size_t hdr_b   = 6u * sizeof(uint32_t);
+    const size_t data_b      = kv_page_data_bytes(eng->cfg, eng->kv_fp8);
+    const size_t scale_b     = kv_page_scale_bytes(eng->cfg, eng->kv_fp8);
+    const size_t idx_b       = kv_page_idx_bytes(eng->cfg, eng->idx_fp8);
+    const size_t idx_scale_b = kv_page_idx_scale_bytes(eng->cfg, eng->idx_fp8);
+    const size_t per_pg      = (2u * data_b + 2u * scale_b + idx_b + idx_scale_b) * eng->num_attn_layers;
+    const size_t hdr_b       = 6u * sizeof(uint32_t);
     out_payload.resize(hdr_b + snap->gdp_bytes.size() + snap->mtp_bytes.size() + (size_t)num_pages * per_pg);
 
     uint32_t hdr[6] = {
@@ -2973,7 +2996,10 @@ bool m5_engine_serialize_checkpoint(M5Engine* eng,
                 cudaMemcpy(p, reinterpret_cast<const uint8_t*>(eng->v_scale_pools[a]) + (size_t)pid * scale_b, scale_b, cudaMemcpyDeviceToHost); p += scale_b;
             }
             if (idx_b > 0u) {
-                cudaMemcpy(p, reinterpret_cast<const uint8_t*>(eng->idx_k_pools[a]) + (size_t)pid * idx_b, idx_b, cudaMemcpyDeviceToHost); p += idx_b;
+                cudaMemcpy(p, static_cast<const uint8_t*>(eng->idx_k_pools[a]) + (size_t)pid * idx_b, idx_b, cudaMemcpyDeviceToHost); p += idx_b;
+            }
+            if (idx_scale_b > 0u) {
+                cudaMemcpy(p, reinterpret_cast<const uint8_t*>(eng->idx_k_scale_pools[a]) + (size_t)pid * idx_scale_b, idx_scale_b, cudaMemcpyDeviceToHost); p += idx_scale_b;
             }
         }
     }
@@ -2995,10 +3021,11 @@ bool m5_engine_deserialize_checkpoint(M5Engine* eng,
         hdr[4] != dst_snap->gdp_bytes.size() || hdr[5] != dst_snap->mtp_bytes.size()) {
         return false;
     }
-    const size_t data_b  = kv_page_data_bytes(eng->cfg, eng->kv_fp8);
-    const size_t scale_b = kv_page_scale_bytes(eng->cfg, eng->kv_fp8);
-    const size_t idx_b   = kv_page_idx_bytes(eng->cfg);
-    const size_t per_pg  = (2u * data_b + 2u * scale_b + idx_b) * eng->num_attn_layers;
+    const size_t data_b      = kv_page_data_bytes(eng->cfg, eng->kv_fp8);
+    const size_t scale_b     = kv_page_scale_bytes(eng->cfg, eng->kv_fp8);
+    const size_t idx_b       = kv_page_idx_bytes(eng->cfg, eng->idx_fp8);
+    const size_t idx_scale_b = kv_page_idx_scale_bytes(eng->cfg, eng->idx_fp8);
+    const size_t per_pg      = (2u * data_b + 2u * scale_b + idx_b + idx_scale_b) * eng->num_attn_layers;
     if (payload_bytes != sizeof(hdr) + hdr[4] + hdr[5] + (size_t)num_pages * per_pg) return false;
 
     if (num_pages > 0u) {
@@ -3027,7 +3054,10 @@ bool m5_engine_deserialize_checkpoint(M5Engine* eng,
                 cudaMemcpy(reinterpret_cast<uint8_t*>(eng->v_scale_pools[a]) + (size_t)pid * scale_b, p, scale_b, cudaMemcpyHostToDevice); p += scale_b;
             }
             if (idx_b > 0u) {
-                cudaMemcpy(reinterpret_cast<uint8_t*>(eng->idx_k_pools[a]) + (size_t)pid * idx_b, p, idx_b, cudaMemcpyHostToDevice); p += idx_b;
+                cudaMemcpy(static_cast<uint8_t*>(eng->idx_k_pools[a]) + (size_t)pid * idx_b, p, idx_b, cudaMemcpyHostToDevice); p += idx_b;
+            }
+            if (idx_scale_b > 0u) {
+                cudaMemcpy(reinterpret_cast<uint8_t*>(eng->idx_k_scale_pools[a]) + (size_t)pid * idx_scale_b, p, idx_scale_b, cudaMemcpyHostToDevice); p += idx_scale_b;
             }
         }
     }
