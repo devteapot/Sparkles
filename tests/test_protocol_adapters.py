@@ -588,6 +588,356 @@ def run_openai_responses_tests(base: str) -> None:
     print("  [PASS] /v1/responses HTTP 400 unknown previous_response_id validated")
 
 
+def run_client_compat_tests(base: str) -> None:
+    """Request shapes sent by Claude Code and Codex CLI that used to be rejected or truncated."""
+    print("\n=== 4. Claude Code / Codex CLI compatibility ===", flush=True)
+
+    # 4a. Anthropic: in-conversation role=system (Claude Code appends its environment block this way)
+    r1 = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 32,
+            "system": [{"type": "text", "text": "You are a concise assistant."}],
+            "messages": [
+                {"role": "user", "content": "What is the secret word? Reply with the word only."},
+                {"role": "system", "content": [{"type": "text", "text": "The secret word is PELICAN."}]},
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    text = "".join(b["text"] for b in r1["content"] if b["type"] == "text")
+    assert "pelican" in text.lower(), f"In-conversation system text not applied: {r1['content']}"
+    print(f"  [PASS] /v1/messages accepts in-conversation system message: {text!r}")
+
+    status, err = http_post_raw(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": [{"type": "image", "source": {"type": "url", "url": "x"}}]},
+            ],
+        },
+    )
+    assert status == 400 and err.get("type") == "error", f"Expected 400 for non-text system block: {status} {err}"
+    print("  [PASS] Non-text in-conversation system block -> Anthropic 400")
+
+    # 4b. Anthropic: POST /v1/messages/count_tokens (omitted max_tokens, null max_tokens, exact parity, over-max_ctx)
+    base_req = {
+        "model": "Qwen4-35B-A3B",
+        "system": "You are a concise assistant.",
+        "messages": [{"role": "user", "content": "What is 6 * 7?"}],
+        "thinking": {"type": "disabled"},
+    }
+    c1 = http_post_json(f"{base}/v1/messages/count_tokens", base_req)
+    c1_null = http_post_json(f"{base}/v1/messages/count_tokens", dict(base_req, max_tokens=None))
+    longer = dict(base_req, messages=[{"role": "user", "content": "What is 6 * 7? " + "Please be brief. " * 20}])
+    c2 = http_post_json(f"{base}/v1/messages/count_tokens", longer)
+    assert isinstance(c1.get("input_tokens"), int) and c1["input_tokens"] > 0, f"Bad count_tokens: {c1}"
+    assert c1_null["input_tokens"] == c1["input_tokens"], (
+        f"count_tokens with max_tokens=null mismatch: {c1_null} vs {c1}"
+    )
+    assert c2["input_tokens"] > c1["input_tokens"] + 40, f"count_tokens did not grow: {c1} {c2}"
+    m1 = http_post_json(f"{base}/v1/messages", dict(base_req, max_tokens=8))
+    assert m1["usage"]["input_tokens"] == c1["input_tokens"], (
+        f"count_tokens {c1['input_tokens']} != /v1/messages input_tokens {m1['usage']['input_tokens']}"
+    )
+    over_prompt_1 = "alpha beta " * 4500
+    over_prompt_2 = "alpha beta " * 5500
+    c_over1 = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        dict(base_req, messages=[{"role": "user", "content": over_prompt_1}]),
+    )
+    c_over2 = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        dict(base_req, messages=[{"role": "user", "content": over_prompt_2}]),
+    )
+    assert c_over1["input_tokens"] > 8192, f"Over-max_ctx count_tokens clamped: {c_over1}"
+    assert c_over2["input_tokens"] > c_over1["input_tokens"] + 1500, (
+        f"Over-max_ctx count_tokens did not keep growing: {c_over1} vs {c_over2}"
+    )
+    print(
+        f"  [PASS] /v1/messages/count_tokens: exact parity={c1['input_tokens']}, "
+        f"max_tokens=null OK, over-max_ctx={c_over1['input_tokens']}/{c_over2['input_tokens']}"
+    )
+
+    # 4c. Responses: Codex CLI sends namespace / web_search tool entries next to function tools
+    r3 = http_post_json(
+        f"{base}/v1/responses",
+        {
+            "model": "Qwen4-35B-A3B",
+            "input": "Reply with the single word: pong",
+            "tools": [
+                {"type": "function", "name": "shell", "description": "Run a command",
+                 "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}},
+                {"type": "namespace", "name": "mcp__docs", "tools": []},
+                {"type": "web_search"},
+            ],
+            "max_output_tokens": 64,
+            "temperature": 0.0,
+            "reasoning": {"effort": "none"},
+        },
+    )
+    assert r3["status"] == "completed", f"Responses with namespace/web_search tools failed: {r3}"
+    print("  [PASS] /v1/responses ignores namespace / web_search tool entries")
+
+    # 4d. No max_tokens / max_output_tokens: generate past the old 512-token default
+    long_prompt = "Count from 1 to 400, one number per line, digits only, nothing else."
+    r4 = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": long_prompt}],
+            "temperature": 0.0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
+        timeout=600.0,
+    )
+    assert r4["choices"][0]["finish_reason"] == "stop", f"chat default max_tokens truncated: {r4['usage']}"
+    assert r4["usage"]["completion_tokens"] > 512, f"Expected > 512 completion tokens: {r4['usage']}"
+    r5 = http_post_json(
+        f"{base}/v1/responses",
+        {"model": "Qwen4-35B-A3B", "input": long_prompt, "temperature": 0.0, "reasoning": {"effort": "none"}},
+        timeout=600.0,
+    )
+    assert r5["status"] == "completed", f"responses default max_output_tokens truncated: {r5.get('incomplete_details')}"
+    assert r5["usage"]["output_tokens"] > 512, f"Expected > 512 output tokens: {r5['usage']}"
+    print(f"  [PASS] Default output limit: chat {r4['usage']['completion_tokens']} / "
+          f"responses {r5['usage']['output_tokens']} tokens, both finished")
+
+    # 4e. Anthropic: document blocks (top-level user + tool_result.content; text, content, base64 PDF, empty text)
+    r_doc_text = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 128,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "title": "notes.txt",
+                            "source": {
+                                "type": "text",
+                                "media_type": "text/plain",
+                                "data": "Project codename: MARMOT-42.",
+                            },
+                        },
+                        {"type": "text", "text": "What is the project codename? Reply with the codename only."},
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    doc_text_out = "".join(b["text"] for b in r_doc_text["content"] if b["type"] == "text")
+    assert "marmot-42" in doc_text_out.lower(), f"Inline text document not reflected: {r_doc_text['content']}"
+
+    r_doc_content = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 128,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "title": "brief.txt",
+                            "source": {
+                                "type": "content",
+                                "content": [
+                                    {"type": "text", "text": "Header line."},
+                                    {"type": "text", "text": "Verification token: OTTER-99."},
+                                ],
+                            },
+                        },
+                        {"type": "text", "text": "What is the verification token? Reply with the token only."},
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    doc_content_out = "".join(b["text"] for b in r_doc_content["content"] if b["type"] == "text")
+    assert "otter-99" in doc_content_out.lower(), f"Inline content document not reflected: {r_doc_content['content']}"
+
+    r_doc_pdf = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 128,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "title": "report.pdf",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": "JVBERi0xLjQK",
+                            },
+                        },
+                        {"type": "text", "text": "Can you read the attached PDF directly? Reply yes or no."},
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    assert r_doc_pdf.get("type") == "message" and r_doc_pdf.get("content"), f"Bad PDF document response: {r_doc_pdf}"
+
+    r_doc_tr = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 128,
+            "tools": [
+                {
+                    "name": "read_file",
+                    "description": "Read a file from disk",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                }
+            ],
+            "messages": [
+                {"role": "user", "content": "Read label.txt and report the release label."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_doc_1", "name": "read_file", "input": {"path": "label.txt"}}
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_doc_1",
+                            "content": [
+                                {
+                                    "type": "document",
+                                    "title": "label.txt",
+                                    "source": {
+                                        "type": "text",
+                                        "media_type": "text/plain",
+                                        "data": "Release label: FALCON-77.",
+                                    },
+                                },
+                                {
+                                    "type": "document",
+                                    "title": "scan.pdf",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "application/pdf",
+                                        "data": "JVBERi0xLjQK",
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                },
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    doc_tr_out = "".join(b["text"] for b in r_doc_tr["content"] if b["type"] == "text")
+    assert "falcon-77" in doc_tr_out.lower(), f"tool_result document not reflected: {r_doc_tr['content']}"
+
+    empty_doc = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": ""}}
+    c_user_plain = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        {
+            "model": "Qwen4-35B-A3B",
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello world"}]}],
+        },
+    )
+    c_user_empty_doc = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        {
+            "model": "Qwen4-35B-A3B",
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello world"}, empty_doc]}],
+        },
+    )
+    assert c_user_empty_doc["input_tokens"] == c_user_plain["input_tokens"], (
+        f"Empty user document added extra tokens (stray newline): {c_user_empty_doc} vs {c_user_plain}"
+    )
+
+    tr_base_msgs = [
+        {"role": "user", "content": "Read file."},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_empty_1", "name": "read_file", "input": {"path": "a.txt"}}],
+        },
+    ]
+    tr_tools = [
+        {
+            "name": "read_file",
+            "description": "Read a file",
+            "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+        }
+    ]
+    c_tr_plain = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        {
+            "model": "Qwen4-35B-A3B",
+            "thinking": {"type": "disabled"},
+            "tools": tr_tools,
+            "messages": tr_base_msgs + [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_empty_1", "content": [{"type": "text", "text": "ok"}]}
+                    ],
+                }
+            ],
+        },
+    )
+    c_tr_empty_doc = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        {
+            "model": "Qwen4-35B-A3B",
+            "thinking": {"type": "disabled"},
+            "tools": tr_tools,
+            "messages": tr_base_msgs + [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_empty_1",
+                            "content": [{"type": "text", "text": "ok"}, empty_doc],
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    assert c_tr_empty_doc["input_tokens"] == c_tr_plain["input_tokens"], (
+        f"Empty tool_result document added extra tokens (stray newline): {c_tr_empty_doc} vs {c_tr_plain}"
+    )
+    print(
+        f"  [PASS] /v1/messages document blocks: text={doc_text_out!r}, content={doc_content_out!r}, "
+        f"pdf=OK, tool_result={doc_tr_out!r}, empty-doc no stray newline OK"
+    )
+
+
 def main() -> int:
     # Phase 1: Flagship zero-flag server (DFlash2 + NVFP4 KV + BF16 GDN + SuffixIndex)
     proc = None
@@ -597,6 +947,7 @@ def main() -> int:
         run_presence_penalty_tests(base, "DFlash2-spec")
         run_anthropic_messages_tests(base)
         run_openai_responses_tests(base)
+        run_client_compat_tests(base)
         h_end = http_get_json(f"{base}/health")
         assert h_end.get("lazy_graph_captures", -1) == 0, (
             f"Final lazy_graph_captures != 0: {h_end.get('lazy_graph_captures')}"
