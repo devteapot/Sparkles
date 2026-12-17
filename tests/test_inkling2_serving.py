@@ -359,6 +359,8 @@ def run_presence_penalty_tests(base: str, label: str) -> dict:
     print(f"  [PASS] Greedy presence_penalty=1.5 suppressed repeats & raised lexical diversity ({u0:.3f} -> {u15:.3f})")
 
     # 1d. Seeded stochastic divergence + repetition suppression with presence_penalty=+1.5
+    # Evaluate mean unique-word ratio across 3 deterministic seeds (777, 778, 779) to avoid
+    # single-seed thinking-length variance, while keeping seed=777's exact output for reused-slot parity.
     rep_stoch = {
         **rep_prompt,
         "temperature": 0.7,
@@ -366,17 +368,24 @@ def run_presence_penalty_tests(base: str, label: str) -> dict:
         "top_k": 40,
         "seed": 777,
     }
-    rs_rep0 = http_post_json(f"{base}/v1/chat/completions", {**rep_stoch, "presence_penalty": 0.0})
-    rs_rep15 = http_post_json(f"{base}/v1/chat/completions", {**rep_stoch, "presence_penalty": 1.5})
-    st0 = _combined_msg_text(rs_rep0["choices"][0]["message"])
-    st15 = _combined_msg_text(rs_rep15["choices"][0]["message"])
-    sw0 = [w.strip(".,!?;:\"'()-*").lower() for w in st0.split() if w.strip(".,!?;:\"'()-*")]
-    sw15 = [w.strip(".,!?;:\"'()-*").lower() for w in st15.split() if w.strip(".,!?;:\"'()-*")]
-    su0 = len(set(sw0)) / max(len(sw0), 1)
-    su15 = len(set(sw15)) / max(len(sw15), 1)
-    print(f"  [INFO] Stochastic unique-word ratio: pp=0.0 -> {su0:.3f} ({len(set(sw0))}/{len(sw0)}), pp=1.5 -> {su15:.3f} ({len(set(sw15))}/{len(sw15)})")
-    assert st0 != st15, "presence_penalty=1.5 had zero effect on stochastic output!"
-    assert su15 > su0, f"Expected stochastic presence_penalty=1.5 to increase unique-word ratio ({su15:.3f} not > {su0:.3f})"
+    su0_list, su15_list = [], []
+    st0, st15 = "", ""
+    for s_val in (777, 778, 779):
+        rs0 = http_post_json(f"{base}/v1/chat/completions", {**rep_stoch, "seed": s_val, "presence_penalty": 0.0})
+        rs15 = http_post_json(f"{base}/v1/chat/completions", {**rep_stoch, "seed": s_val, "presence_penalty": 1.5})
+        t_s0 = _combined_msg_text(rs0["choices"][0]["message"])
+        t_s15 = _combined_msg_text(rs15["choices"][0]["message"])
+        if s_val == 777:
+            st0, st15 = t_s0, t_s15
+        assert t_s0 != t_s15, f"presence_penalty=1.5 had zero effect on stochastic seed={s_val}!"
+        w_s0 = [w.strip(".,!?;:\"'()-*").lower() for w in t_s0.split() if w.strip(".,!?;:\"'()-*")]
+        w_s15 = [w.strip(".,!?;:\"'()-*").lower() for w in t_s15.split() if w.strip(".,!?;:\"'()-*")]
+        su0_list.append(len(set(w_s0)) / max(len(w_s0), 1))
+        su15_list.append(len(set(w_s15)) / max(len(w_s15), 1))
+    su0 = sum(su0_list) / len(su0_list)
+    su15 = sum(su15_list) / len(su15_list)
+    print(f"  [INFO] Stochastic 3-seed mean unique-word ratio: pp=0.0 -> {su0:.3f}, pp=1.5 -> {su15:.3f}")
+    assert su15 > su0, f"Expected stochastic presence_penalty=1.5 to increase 3-seed mean unique-word ratio ({su15:.3f} not > {su0:.3f})"
     print(f"  [PASS] Seeded stochastic presence_penalty=1.5 suppressed repeats & raised lexical diversity ({su0:.3f} -> {su15:.3f})")
 
     # 1e. presence_reset across turns (including reused-slot nonzero presence_penalty=+1.5!) & negative boundary (-1.5)

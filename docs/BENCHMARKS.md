@@ -2,20 +2,22 @@
 
 All measurements below ran uncontested on NVIDIA DGX Spark GB10 (`sm_121a`, 48 SMs, 24 MiB L2, 119.6 GiB unified LPDDR5X, ~255 to 259 GB/s `cudaMalloc` bandwidth, CUDA 13.5, cuBLASLt 13.10). Qwen4-35B-A3B numbers use canonical checkpoint `models/qwen4_recipe_b_plus_h2.q4gb10` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). Inkling-2-Mini numbers use `models/Inkling-2-Mini` (`--kv-fp8 --dense-int8 --dspark-nvfp4`). Historical per-model experiment ledgers live on the `autoresearch/qwen4-gb10` and `autoresearch/inkling2-gb10` branches.
 
-## Inkling-2-Mini (Sprint 10C) benchmarks on DGX Spark GB10
+## Inkling-2-Mini (Sprint 11) benchmarks on DGX Spark GB10
 
-Sprint 10C completes the Inkling-2-Mini (`30B-A3B` looped MoE) SM121 backend with BF16-TC SWA prefill FA-2 (up to `9.4x` at `T=256`, `5.6x` at `T=1024`), 48-SM split-K fused `MessageGate` (`4.9x` cold), DSpark Layer-1 Group-32 FP8 KV cache with SM121 BF16-TC split-KV (`5x` at `1M`), permuted ASCII+special draft shortlist (`103,343` tokens), zero-DRAM online-argmax `lm_head`, and native 23-layer CUDA ViT (`--vision-fp8` opt-in).
+Sprint 11 brings `v1.9.0` SM121a architecture-agnostic optimizations to Inkling-2-Mini (`30B-A3B` looped MoE): zero-`-lcuda` CUDA VMM demand-paged Target Full, Target SWA, and DSpark Layer-1 KV (`src/core/vmm_slab.h`), a 256B-aligned mutually-exclusive phase workspace arena (`d_phase_arena`, `-77.9 MiB` at `M=1024`, `-142.4 MiB` at `M=2048`), bit-exact `discard.global.L2` dead-scratch eviction on attention and MoE prefill buffers, 1-pass register-resident Top-20 GPU sampling (`19.37x` at `c16`, `12.36x` at `c32`), default-on lossless Leviathan per-slot sampled DSpark (`B=1..32`, `0.0%` greedy overhead), and opt-in 2-term NVFP4 (`OMMA.SF.16864`) MoE prefill (`SPARKLES_PREFILL_MOE=nvfp4_2term`).
 
 | Gate or workload | Configuration | Measured result | Notes |
 |---|---|---|---|
-| `8K` to `256K` long-context needle gate | `--kv-fp8 --dense-int8 --dspark-nvfp4` | `12/12` needles PASS | Exact needle retrieval across `8K`, `32K`, `128K`, and `256K` |
-| `c32` live concurrent serving | `--kv-fp8 --dense-int8 --dspark-nvfp4` | `959.5` agg / `1,122.6` dec_agg `tok/s` | Batched `K=1..3` DSpark graph saturation + zero-DRAM online-argmax `lm_head` |
-| Live `opencode_stress` | `--kv-fp8 --dense-int8 --dspark-nvfp4` | `4/4` PASS at `48.69` dec `tok/s` | Zero 5xx errors, zero tool-call parse failures, `lazy_graph_captures = 0` |
-| Disk prefix cache (`--kv-disk-dir`) | Cold restart (`tests/test_inkling2_serving.py`) | `1,434 ms` cold to `364 ms` warm TTFT (`3.94x`) | Exact greedy parity across cold server restart |
-| Multimodal Vision E2E | BF16 ViT and `--vision-fp8` (`tests/test_inkling2_vision_e2e.py`) | `100%` PASS | OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, prefix-cache collision safety, `640x640` chunk-split parity |
-| Build and `compute-sanitizer` | `make all build/test_dspark_parity build/test_inkling2_vision` | `0` warnings, `STACK:0 LOCAL:0`, `0` errors | `memcheck` and `synccheck` clean |
+| Zero-`-lcuda` VMM idle UMA (`Full + SWA + DSpark`) | `sparkles_server --arch inkling2 --kv-fp8 --dense-int8 --dspark-nvfp4` | `c32 @ 16K`: `33.49` to `20.37 GB` (`-13.12 GB`); `c32 @ 128K`: `20.37 GB` (`79.16 GiB` VA); `c32 @ 1M`: `20.38 GB` (`614.66 GiB` VA) | `0.0 MiB` idle mapped, `0` `libcuda.so` `DT_NEEDED`, live demand expansion `lazy_graph_captures = 0` (`SPARKLES_DISABLE_VMM=1` opt-out) |
+| Lossless Leviathan sampled DSpark (`T=0.7, k=20, p=0.95`) | Interleaved A/B `SPARKLES_DSPARK_LEVIATHAN_SHAPE=1` vs `0` | `c1` code/JSON `+13.24%` (`61.8` to `70.0 tok/s`, `+5.71 pp` acc); `c1` mixed `+4.61%` (`53.2 tok/s`); `c16` code/JSON `+6.14%` (`300.9 tok/s`); `c16` mixed `+2.03%`; `c32` mixed `+1.79%` (`478.0 tok/s`); `c32` code/JSON `+0.71%` (`524.1 tok/s`) | `0.0%` greedy overhead (`62.43` vs `62.39 tok/s`), `lazy_graph_captures = 0`, 1-pass Top-20 GPU sampler (`97.9 us` at `c16`, `156.1 us` at `c32`) |
+| `8K` to `256K` long-context needle gate | `--kv-fp8 --dense-int8 --dspark-nvfp4` | `8K` (`2,754` pref / `81.2` dec), `32K` (`2,595` / `68.7`), `128K` (`2,013` / `62.9`): `9/9` PASS; `256K`: `12/12` PASS | Bit-exact `l2_discard_128b`; opt-in `SPARKLES_PREFILL_MOE=nvfp4_2term` adds `+1.2%` to `+1.9%` at `chunk=1024` (`9/9` needles) and `+4.2%` at `chunk=2048` |
+| `c32` live concurrent serving (greedy) | `--kv-fp8 --dense-int8 --dspark-nvfp4` | `959.5` agg / `1,122.6` dec_agg `tok/s` | Batched `K=1..3` DSpark graph saturation and zero-DRAM online-argmax `lm_head` |
+| Live `opencode_stress` (`--quick`) | `--max-ctx 16384 --kv-fp8 --dense-int8 --dspark-nvfp4` | `4/4` PASS at `116.77` dec `tok/s` (`127/127` valid tools, `60.52%` accept, `316.9 ms` p50 TTFT) | Zero 5xx errors, zero tool-call parse failures, `lazy_graph_captures = 0` |
+| Disk prefix cache (`--kv-disk-dir`) | Cold restart (`tests/test_inkling2_serving.py`) | `1,434 ms` cold to `364 ms` warm TTFT (`3.91x` to `3.94x`) | Exact greedy parity across cold server restart and `initcheck` `0` errors spill and restore |
+| Multimodal Vision E2E | BF16 ViT and `--vision-fp8` (`tests/test_inkling2_vision_e2e.py`) | `100%` PASS (`8/8` BF16 vs FP8 agreement, `-195.5 MiB`) | OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, prefix-cache collision safety, `640x640` chunk-split parity |
+| Build and `compute-sanitizer` | `make all build/test_dspark_parity build/test_inkling2_vision` | `0` warnings, `0` `-lcuda`, `546/546` and `1,467/1,467` `STACK:0 LOCAL:0`, `7/7` sanitizer clean | `memcheck --leak-check full`, `initcheck`, `synccheck`, and UMA-safe `racecheck` all report `0` errors, `0` leaks, and `0` hazards |
 | Offline logprob vectors | `make test-vectors-inkling2` (`--dense-int8 --kv-fp8`) | `4/4` PASS (`0.00000` max diff and KL) | Locked in `tests/test-vectors/inkling2/local-golden.vec.json` |
-| Curated `hard-smoke` gate | `--kv-fp8 --dense-int8 --dspark-nvfp4` (`c4`, greedy) | `11/12` (`91.67%`) pooled at `70.6 agg tok/s` | `3/3` MMLU-Pro, `2/3` Olympiad math, `3/3` LiveBench, `3/3` Code security (`bench/baselines/inkling2_sprint10c_hard_smoke.json`) |
+| Curated `hard-smoke` gate | `--kv-fp8 --dense-int8 --dspark-nvfp4` (`c4`, greedy) | `11/12` (`91.67%`) pooled (`100.0%` retention vs Sprint 10C, `p = 1.0000`) | `3/3` MMLU-Pro, `2/3` Olympiad math, `3/3` LiveBench, `3/3` Code security (`bench/baselines/inkling2_sprint10c_hard_smoke.json`) |
 
 ## Qwen4-35B-A3B (`v1.9.0`) offline vectors, QA status, and `hard-smoke` baseline
 
@@ -583,9 +585,16 @@ SPARKLES_PREFILL_MOE=w4a8 ./build/qwen4_engine --model models/qwen4_recipe_b_plu
 SPARKLES_DISABLE_VMM=1 SPARKLES_DF2_LEVIATHAN_SHAPE=0 ./build/sparkles_server \
   --model models/qwen4_recipe_b_plus_h2.q4gb10
 
-# Inkling-2-Mini live server (Sprint 10C: FP8 KV, INT8 dense, NVFP4 DSpark, disk prefix cache)
+# Inkling-2-Mini live server (Sprint 11: VMM FP8 KV, INT8 dense, Leviathan NVFP4 DSpark, disk prefix cache)
 ./build/sparkles_server --arch inkling2 --model models/Inkling-2-Mini \
   --kv-fp8 --dense-int8 --dspark-nvfp4 --kv-disk-dir /var/cache/sparkles_ink2_kv
+
+# Optional Inkling-2-Mini runtime toggles (2-term NVFP4 MoE prefill, VMM opt-out, Leviathan opt-out)
+SPARKLES_PREFILL_MOE=nvfp4_2term ./build/inkling2_engine --model models/Inkling-2-Mini \
+  --kv-fp8 --dense-int8 --dspark-nvfp4 --token-ids-file prompt_ids.txt --max-tokens 16
+
+SPARKLES_DISABLE_VMM=1 SPARKLES_DSPARK_LEVIATHAN_SHAPE=0 ./build/sparkles_server \
+  --arch inkling2 --model models/Inkling-2-Mini --kv-fp8 --dense-int8 --dspark-nvfp4
 
 # Inkling-2-Mini standalone engine and E2E verification suites
 make test-inkling2 INKLING2_MODEL=models/Inkling-2-Mini
