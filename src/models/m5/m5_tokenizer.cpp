@@ -1,5 +1,5 @@
 /*
- * Pure C++17 Tekken n4-v6 (262,144 vocab) BPE Tokenizer, Mistral v16 Chat
+ * Pure C++17 Tekken n4-v6 (262,144 vocab) BPE Tokenizer, Mistral v15 Chat
  * Template Renderer, and Streaming Reasoning / Tool-Call Decoder.
  *
  * Uses a linear O(N) streaming JSON scanner (no 128K node limit) so full
@@ -183,6 +183,30 @@ struct JsonCursor {
         }
         out = neg ? -(int64_t)v : (int64_t)v;
         return true;
+    }
+
+    bool parse_bool(bool& out) {
+        ws();
+        if (p + 4u <= s.size() && s.substr(p, 4u) == "true") {
+            p += 4u;
+            out = true;
+            return true;
+        }
+        if (p + 5u <= s.size() && s.substr(p, 5u) == "false") {
+            p += 5u;
+            out = false;
+            return true;
+        }
+        return false;
+    }
+
+    bool consume_null() {
+        ws();
+        if (p + 4u <= s.size() && s.substr(p, 4u) == "null") {
+            p += 4u;
+            return true;
+        }
+        return false;
     }
 
     bool skip_value() {
@@ -543,12 +567,15 @@ public:
         /* Handle native [TOOL_CALLS] control token */
         if (opts_.parse_tool_calls && token_id == tok_->id_tool_calls) {
             flush_utf8_into_active(d, false);
+            if (in_tool_calls_ && !tool_buf_.empty()) {
+                finalize_tool_calls(d);
+            }
             in_tool_calls_ = true;
             tool_buf_.clear();
             return d;
         }
 
-        if (tok_->is_special_token(token_id)) {
+        if (tok_->is_control_token(token_id)) {
             if (in_tool_calls_ && token_id == tok_->id_args) {
                 tool_buf_ += "[ARGS]";
                 return d;
@@ -719,14 +746,14 @@ private:
  * M5Tokenizer Implementation
  * ============================================================================ */
 
-void M5Tokenizer::register_special_token(const std::string& str, int32_t id) {
+void M5Tokenizer::register_special_token(const std::string& str, int32_t id, bool is_control) {
     if (str.empty() || id < 0) return;
     if ((uint32_t)id >= id_to_bytes_.size()) {
         id_to_bytes_.resize((size_t)id + 1u);
-        is_special_flag_.resize((size_t)id + 1u, 0u);
+        is_control_flag_.resize((size_t)id + 1u, 0u);
     }
     id_to_bytes_[(size_t)id]     = str;
-    is_special_flag_[(size_t)id] = 1u;
+    is_control_flag_[(size_t)id] = is_control ? 1u : 0u;
     special_map_[str]            = id;
 
     if (str == "<unk>")               id_unk            = id;
@@ -758,7 +785,7 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
     if (!slurp_file(path, raw)) return false;
 
     id_to_bytes_.clear();
-    is_special_flag_.clear();
+    is_control_flag_.clear();
     bytes_to_rank_.clear();
     special_map_.clear();
     for (int i = 0; i < 256; ++i) byte_token_id_[i] = -1;
@@ -767,7 +794,11 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
     pattern_.clear();
     right_group_digits_ = true;
     allow_contractions_ = false;
+    default_reasoning_effort_.clear();
+    reasoning_effort_accepts_none_ = false;
+    allowed_reasoning_efforts_.clear();
     uint32_t default_vocab_size = 0u;
+    std::vector<uint8_t> has_explicit_special;
 
     JsonCursor cur{raw, 0u};
     if (!cur.consume('{')) return false;
@@ -808,6 +839,7 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
                 if (!cur.consume('{')) return false;
                 int64_t rank = -1;
                 std::string tstr;
+                bool is_control = true; /* Tekken default: control unless explicitly false */
                 while (cur.p < cur.s.size()) {
                     cur.ws();
                     if (cur.consume('}')) break;
@@ -817,15 +849,68 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
                         if (!cur.parse_int(rank)) return false;
                     } else if (sk == "token_str") {
                         if (!cur.parse_string(tstr)) return false;
+                    } else if (sk == "is_control") {
+                        if (!cur.parse_bool(is_control)) return false;
                     } else {
                         if (!cur.skip_value()) return false;
                     }
                     cur.consume(',');
                 }
                 if (rank >= 0 && !tstr.empty()) {
-                    register_special_token(tstr, (int32_t)rank);
+                    register_special_token(tstr, (int32_t)rank, is_control);
+                    if ((size_t)rank >= has_explicit_special.size()) {
+                        has_explicit_special.resize((size_t)rank + 1u, 0u);
+                    }
+                    has_explicit_special[(size_t)rank] = 1u;
                 }
                 cur.consume(',');
+            }
+        } else if (key == "model_settings_builder") {
+            if (!cur.consume_null()) {
+                if (!cur.consume('{')) return false;
+                while (cur.p < cur.s.size()) {
+                    cur.ws();
+                    if (cur.consume('}')) break;
+                    std::string mk;
+                    if (!cur.parse_string(mk) || !cur.consume(':')) return false;
+                    if (mk == "reasoning_effort") {
+                        if (!cur.consume_null()) {
+                            if (!cur.consume('{')) return false;
+                            while (cur.p < cur.s.size()) {
+                                cur.ws();
+                                if (cur.consume('}')) break;
+                                std::string rk;
+                                if (!cur.parse_string(rk) || !cur.consume(':')) return false;
+                                if (rk == "accepts_none") {
+                                    if (!cur.parse_bool(reasoning_effort_accepts_none_)) return false;
+                                } else if (rk == "default") {
+                                    if (cur.consume_null()) {
+                                        default_reasoning_effort_.clear();
+                                    } else {
+                                        if (!cur.parse_string(default_reasoning_effort_)) return false;
+                                    }
+                                } else if (rk == "values") {
+                                    if (!cur.consume('[')) return false;
+                                    allowed_reasoning_efforts_.clear();
+                                    while (cur.p < cur.s.size()) {
+                                        cur.ws();
+                                        if (cur.consume(']')) break;
+                                        std::string ev;
+                                        if (!cur.parse_string(ev)) return false;
+                                        allowed_reasoning_efforts_.push_back(std::move(ev));
+                                        cur.consume(',');
+                                    }
+                                } else {
+                                    if (!cur.skip_value()) return false;
+                                }
+                                cur.consume(',');
+                            }
+                        }
+                    } else {
+                        if (!cur.skip_value()) return false;
+                    }
+                    cur.consume(',');
+                }
             }
         } else if (key == "vocab") {
             if (!cur.consume('[')) return false;
@@ -856,7 +941,7 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
                         if (base64_decode(b64, decoded)) {
                             if (tid >= id_to_bytes_.size()) {
                                 id_to_bytes_.resize((size_t)tid + 1u);
-                                is_special_flag_.resize((size_t)tid + 1u, 0u);
+                                is_control_flag_.resize((size_t)tid + 1u, 0u);
                             }
                             id_to_bytes_[tid] = decoded;
                             if (bytes_to_rank_.find(decoded) == bytes_to_rank_.end()) {
@@ -879,7 +964,14 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
     vocab_size_ = (default_vocab_size > 0u) ? default_vocab_size : (uint32_t)id_to_bytes_.size();
     if (id_to_bytes_.size() < vocab_size_) {
         id_to_bytes_.resize(vocab_size_);
-        is_special_flag_.resize(vocab_size_, 0u);
+        is_control_flag_.resize(vocab_size_, 0u);
+    }
+    /* Unnamed reserved special slots [0 .. num_special_tokens_ - 1] default to is_control = true. */
+    const uint32_t n_sp = std::min(num_special_tokens_, vocab_size_);
+    for (uint32_t i = 0u; i < n_sp; ++i) {
+        if (i >= has_explicit_special.size() || !has_explicit_special[i]) {
+            is_control_flag_[i] = 1u;
+        }
     }
     special_sorted_.assign(special_map_.begin(), special_map_.end());
     std::sort(special_sorted_.begin(), special_sorted_.end(),
@@ -895,7 +987,7 @@ bool M5Tokenizer::load_hf_tokenizer_json(const std::string& path) {
     if (!slurp_file(path, raw)) return false;
 
     id_to_bytes_.clear();
-    is_special_flag_.clear();
+    is_control_flag_.clear();
     bytes_to_rank_.clear();
     special_map_.clear();
     for (int i = 0; i < 256; ++i) byte_token_id_[i] = -1;
@@ -903,6 +995,9 @@ bool M5Tokenizer::load_hf_tokenizer_json(const std::string& path) {
     pattern_.clear();
     right_group_digits_ = true;
     allow_contractions_ = false;
+    default_reasoning_effort_.clear();
+    reasoning_effort_accepts_none_ = false;
+    allowed_reasoning_efforts_.clear();
 
     JsonCursor cur{raw, 0u};
     if (!cur.consume('{')) return false;
@@ -931,16 +1026,18 @@ bool M5Tokenizer::load_hf_tokenizer_json(const std::string& path) {
                     } else if (ak == "content") {
                         if (!cur.parse_string(content)) return false;
                     } else if (ak == "special") {
-                        cur.ws();
-                        is_sp = (cur.p < cur.s.size() && cur.s[cur.p] == 't');
-                        if (!cur.skip_value()) return false;
+                        if (!cur.parse_bool(is_sp)) return false;
                     } else {
                         if (!cur.skip_value()) return false;
                     }
                     cur.consume(',');
                 }
-                if (tid >= 0 && !content.empty() && is_sp) {
-                    register_special_token(content, (int32_t)tid);
+                if (tid >= 0 && !content.empty()) {
+                    if (is_sp) {
+                        register_special_token(content, (int32_t)tid, /*is_control=*/true);
+                    } else if (content == "[THINK]" || content == "[/THINK]") {
+                        register_special_token(content, (int32_t)tid, /*is_control=*/false);
+                    }
                 }
                 cur.consume(',');
             }
@@ -962,9 +1059,9 @@ bool M5Tokenizer::load_hf_tokenizer_json(const std::string& path) {
                         if (tid >= 0) {
                             if ((size_t)tid >= id_to_bytes_.size()) {
                                 id_to_bytes_.resize((size_t)tid + 1u);
-                                is_special_flag_.resize((size_t)tid + 1u, 0u);
+                                is_control_flag_.resize((size_t)tid + 1u, 0u);
                             }
-                            if (!is_special_flag_[(size_t)tid]) {
+                            if (id_to_bytes_[(size_t)tid].empty()) {
                                 const std::string decoded = decode_gpt2_bytelevel(tok);
                                 id_to_bytes_[(size_t)tid] = decoded;
                                 if (bytes_to_rank_.find(decoded) == bytes_to_rank_.end()) {
@@ -1154,15 +1251,19 @@ std::string M5Tokenizer::decode_token_bytes(int32_t token_id) const {
 std::string M5Tokenizer::decode(const std::vector<int32_t>& token_ids, bool skip_special) const {
     std::string out;
     for (int32_t id : token_ids) {
-        if (skip_special && is_special_token(id)) continue;
+        if (skip_special && is_control_token(id)) continue;
         out += decode_token_bytes(id);
     }
     return out;
 }
 
+bool M5Tokenizer::is_control_token(int32_t token_id) const {
+    if (token_id < 0 || (uint32_t)token_id >= is_control_flag_.size()) return false;
+    return is_control_flag_[(size_t)token_id] != 0u;
+}
+
 bool M5Tokenizer::is_special_token(int32_t token_id) const {
-    if (token_id < 0 || (uint32_t)token_id >= is_special_flag_.size()) return false;
-    return is_special_flag_[(size_t)token_id] != 0u;
+    return is_control_token(token_id);
 }
 
 RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& messages,
@@ -1199,31 +1300,40 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
         return true;
     };
 
+    /* Resolve Mistral V15 [MODEL_SETTINGS] reasoning_effort via tekken.json model_settings_builder.
+     * Official mistral-common V15 behavior:
+     *   - ModelSettings.none() omits [MODEL_SETTINGS] completely.
+     *   - When reasoning_effort is unset (enable_thinking == -1 with accepts_none == true, or
+     *     enable_thinking == 1 with empty reasoning_effort), resolve to parsed default (e.g. "high").
+     *   - When thinking is disabled (enable_thinking == 0, or reasoning_effort == "off"/"none"),
+     *     emit "none" only if "none" is an allowed enum value in tekken.json; otherwise omit [MODEL_SETTINGS]. */
+    auto allows_none_value = [&]() {
+        return std::find(allowed_reasoning_efforts_.begin(),
+                         allowed_reasoning_efforts_.end(),
+                         "none") != allowed_reasoning_efforts_.end();
+    };
+    std::string resolved_effort;
+    if (opts.enable_thinking == 0 || opts.reasoning_effort == "off" || opts.reasoning_effort == "none") {
+        if (allows_none_value()) {
+            resolved_effort = "none";
+        }
+    } else if (!opts.reasoning_effort.empty()) {
+        resolved_effort = opts.reasoning_effort;
+    } else if (opts.enable_thinking == 1) {
+        resolved_effort = default_reasoning_effort_;
+    } else if (reasoning_effort_accepts_none_ && !default_reasoning_effort_.empty()) {
+        resolved_effort = default_reasoning_effort_;
+    }
+
     /* BOS */
     if (!emit_proto(id_bos, "<s>")) return rc;
 
-    /* Optional Mistral v16 [MODEL_SETTINGS] reasoning_effort block */
-    if (!opts.reasoning_effort.empty() && opts.reasoning_effort != "off" && opts.reasoning_effort != "none") {
-        std::string settings = "{\"reasoning_effort\":" + json_escape(opts.reasoning_effort) + "}";
-        if (!emit_proto(id_begin_settings, "[MODEL_SETTINGS]")) return rc;
-        if (!emit_data(settings, true)) return rc;
-        if (!emit_proto(id_end_settings, "[/MODEL_SETTINGS]")) return rc;
-    }
-
-    /* Optional [AVAILABLE_TOOLS] block */
-    if (!opts.tools_json.empty()) {
-        std::string tools_arr = "[";
-        for (size_t i = 0u; i < opts.tools_json.size(); ++i) {
-            if (i > 0u) tools_arr += ",";
-            tools_arr += opts.tools_json[i];
-        }
-        tools_arr += "]";
-        if (!emit_proto(id_begin_tools, "[AVAILABLE_TOOLS]")) return rc;
-        if (!emit_data(tools_arr, true)) return rc;
-        if (!emit_proto(id_end_tools, "[/AVAILABLE_TOOLS]")) return rc;
-    }
-
-    /* Render conversation turns */
+    /* Render conversation turns in exact Mistral V15 order:
+     *   <s> [SYSTEM_PROMPT]...[/SYSTEM_PROMPT]
+     *       [AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS] [MODEL_SETTINGS]...[/MODEL_SETTINGS]
+     *       [INST]...[/INST] ...
+     * Tools and model settings attach directly before the first [INST] (UserMessagePosition.first). */
+    bool emitted_tools_and_settings = false;
     for (size_t mi = 0u; mi < messages.size(); ++mi) {
         const ChatMessage& m = messages[mi];
         rc.turn_token_offsets.push_back((uint32_t)rc.token_ids.size());
@@ -1235,6 +1345,27 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
             if (!emit_data(m.content, true)) return rc;
             if (!emit_proto(id_end_system, "[/SYSTEM_PROMPT]")) return rc;
         } else if (m.role == "user") {
+            if (!emitted_tools_and_settings) {
+                emitted_tools_and_settings = true;
+                if (!opts.tools_json.empty()) {
+                    std::string tools_arr = "[";
+                    for (size_t i = 0u; i < opts.tools_json.size(); ++i) {
+                        if (i > 0u) tools_arr += ", ";
+                        tools_arr += opts.tools_json[i];
+                    }
+                    tools_arr += "]";
+                    if (!emit_proto(id_begin_tools, "[AVAILABLE_TOOLS]")) return rc;
+                    if (!emit_data(tools_arr, true)) return rc;
+                    if (!emit_proto(id_end_tools, "[/AVAILABLE_TOOLS]")) return rc;
+                }
+                if (!resolved_effort.empty()) {
+                    /* Match Python json.dumps(..., ensure_ascii=False) exact spacing: {"reasoning_effort": "..."} */
+                    std::string settings = "{\"reasoning_effort\": " + json_escape(resolved_effort) + "}";
+                    if (!emit_proto(id_begin_settings, "[MODEL_SETTINGS]")) return rc;
+                    if (!emit_data(settings, true)) return rc;
+                    if (!emit_proto(id_end_settings, "[/MODEL_SETTINGS]")) return rc;
+                }
+            }
             if (!emit_proto(id_begin_inst, "[INST]")) return rc;
             if (!m.parts.empty()) {
                 for (const auto& part : m.parts) {
@@ -1271,21 +1402,18 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
             if (!m.content.empty()) {
                 if (!emit_data(m.content, true)) return rc;
             }
+            /* Mistral V13/V15 tool calls omit deprecated [CALL_ID]: [TOOL_CALLS]name[ARGS]{...} */
             for (const auto& tc : m.tool_calls) {
                 if (!emit_proto(id_tool_calls, "[TOOL_CALLS]")) return rc;
                 if (!emit_data(tc.name, true)) return rc;
-                if (!tc.id.empty()) {
-                    if (!emit_proto(id_call_id, "[CALL_ID]")) return rc;
-                    if (!emit_data(tc.id, true)) return rc;
-                }
                 if (!emit_proto(id_args, "[ARGS]")) return rc;
                 if (!tc.raw_xml_override.empty()) {
                     if (!emit_data(tc.raw_xml_override, true)) return rc;
                 } else {
                     std::string args_json = "{";
                     for (size_t ai = 0u; ai < tc.arguments.size(); ++ai) {
-                        if (ai > 0u) args_json += ",";
-                        args_json += json_escape(tc.arguments[ai].first) + ":" + tc.arguments[ai].second;
+                        if (ai > 0u) args_json += ", ";
+                        args_json += json_escape(tc.arguments[ai].first) + ": " + tc.arguments[ai].second;
                     }
                     args_json += "}";
                     if (!emit_data(args_json, true)) return rc;
@@ -1293,11 +1421,8 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
             }
             if (!emit_proto(id_eos, "</s>")) return rc;
         } else if (m.role == "tool") {
+            /* Mistral V13/V15 tool results omit deprecated [CALL_ID]: [TOOL_RESULTS]content[/TOOL_RESULTS] */
             if (!emit_proto(id_begin_tool_res, "[TOOL_RESULTS]")) return rc;
-            if (!m.tool_call_id.empty()) {
-                if (!emit_proto(id_call_id, "[CALL_ID]")) return rc;
-                if (!emit_data(m.tool_call_id, true)) return rc;
-            }
             if (!emit_data(m.content, true)) return rc;
             if (!emit_proto(id_end_tool_res, "[/TOOL_RESULTS]")) return rc;
         }
@@ -1305,15 +1430,8 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
 
     rc.visible_prefix_before_gen = rc.visible_bytes;
 
-    /* Generation prompt: open [THINK] automatically when thinking is requested */
-    const bool want_think = (opts.enable_thinking == 1) ||
-                            (opts.enable_thinking < 0 && !opts.reasoning_effort.empty() &&
-                             opts.reasoning_effort != "off" && opts.reasoning_effort != "none");
-    if (opts.add_generation_prompt && want_think) {
-        if (emit_proto(id_begin_think, "[THINK]")) {
-            rc.thinking_prefilled_open = true;
-        }
-    }
+    /* Mistral V15 does NOT pre-append [THINK] (ID 34) after [/INST]; the model emits it itself. */
+    rc.thinking_prefilled_open = false;
 
     return rc;
 }

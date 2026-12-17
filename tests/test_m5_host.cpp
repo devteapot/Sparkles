@@ -4,7 +4,7 @@
  * Compiles & runs locally on macOS (arm64) and Linux/GB10 with ZERO CUDA dependency:
  *   1. M5 Nano & Flash hybrid_layer_pattern + config.json + auto-detection
  *   2. Sharded HF Safetensors reader (single-file & index.json, BF16/F32/F16/U8)
- *   3. Tekken n4-v6 & HF tokenizer.json + Mistral v16 chat template + M5StreamDecoder
+ *   3. Tekken n4-v6 & HF tokenizer.json + Mistral v15 chat template + M5StreamDecoder
  *   4. Wave 3 CPU Pixtral image preprocessing + PPM decode + content_hash stability
  *   5. Pure-C++ FP64 mathematical invariant verification (Wide Residual, 3-Householder
  *      GDP, Shortcut Latent MoE, Clamped ReLU², SDSA Top-K, MTP eh_proj)
@@ -16,6 +16,7 @@
 #include "m5_vision.h"
 #include "sparkles_protocol_adapters.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -278,34 +279,36 @@ int test_mistral_native_params_and_consolidated(const std::string& tmp_dir) {
     return 0;
 }
 
-int test_tekken_tokenizer_and_v16_chat(const std::string& tmp_dir) {
+int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
     const std::string tok_dir = tmp_dir + "/tekken";
     ::mkdir(tok_dir.c_str(), 0755);
 
-    /* Build minimal Tekken JSON with all 256 single bytes + merged tokens ("Hello", " world") + special tokens */
-    std::string json = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1300},"special_tokens":[)";
-    json += R"({"rank":0,"token_str":"<unk>"},)";
-    json += R"({"rank":1,"token_str":"<s>"},)";
-    json += R"({"rank":2,"token_str":"</s>"},)";
-    json += R"({"rank":3,"token_str":"[INST]"},)";
-    json += R"({"rank":4,"token_str":"[/INST]"},)";
-    json += R"({"rank":5,"token_str":"[TOOL_CALLS]"},)";
-    json += R"({"rank":6,"token_str":"[AVAILABLE_TOOLS]"},)";
-    json += R"({"rank":7,"token_str":"[/AVAILABLE_TOOLS]"},)";
-    json += R"({"rank":8,"token_str":"[TOOL_RESULTS]"},)";
-    json += R"({"rank":9,"token_str":"[/TOOL_RESULTS]"},)";
-    json += R"({"rank":10,"token_str":"[IMG]"},)";
-    json += R"({"rank":12,"token_str":"[IMG_BREAK]"},)";
-    json += R"({"rank":13,"token_str":"[IMG_END]"},)";
-    json += R"({"rank":17,"token_str":"[SYSTEM_PROMPT]"},)";
-    json += R"({"rank":18,"token_str":"[/SYSTEM_PROMPT]"},)";
-    json += R"({"rank":36,"token_str":"[THINK]"},)";
-    json += R"({"rank":37,"token_str":"[/THINK]"},)";
-    json += R"({"rank":38,"token_str":"[ARGS]"},)";
-    json += R"({"rank":39,"token_str":"[CALL_ID]"},)";
-    json += R"({"rank":40,"token_str":"[MODEL_SETTINGS]"},)";
-    json += R"({"rank":41,"token_str":"[/MODEL_SETTINGS]"})";
-    json += R"(],"vocab":[)";
+    /* Build minimal Tekken V15 JSON matching official Mistral-5-Nano special token IDs,
+     * is_control flags ([THINK]/[\/THINK] = false, all others = true), and model_settings_builder. */
+    std::string json = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1300,"version":"v15"},"special_tokens":[)";
+    json += R"({"rank":0,"token_str":"<unk>","is_control":true},)";
+    json += R"({"rank":1,"token_str":"<s>","is_control":true},)";
+    json += R"({"rank":2,"token_str":"</s>","is_control":true},)";
+    json += R"({"rank":3,"token_str":"[INST]","is_control":true},)";
+    json += R"({"rank":4,"token_str":"[/INST]","is_control":true},)";
+    json += R"({"rank":5,"token_str":"[AVAILABLE_TOOLS]","is_control":true},)";
+    json += R"({"rank":6,"token_str":"[/AVAILABLE_TOOLS]","is_control":true},)";
+    json += R"({"rank":7,"token_str":"[TOOL_RESULTS]","is_control":true},)";
+    json += R"({"rank":8,"token_str":"[/TOOL_RESULTS]","is_control":true},)";
+    json += R"({"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},)";
+    json += R"({"rank":10,"token_str":"[IMG]","is_control":true},)";
+    json += R"({"rank":11,"token_str":"<pad>","is_control":true},)";
+    json += R"({"rank":12,"token_str":"[IMG_BREAK]","is_control":true},)";
+    json += R"({"rank":13,"token_str":"[IMG_END]","is_control":true},)";
+    json += R"({"rank":17,"token_str":"[SYSTEM_PROMPT]","is_control":true},)";
+    json += R"({"rank":18,"token_str":"[/SYSTEM_PROMPT]","is_control":true},)";
+    json += R"({"rank":32,"token_str":"[ARGS]","is_control":true},)";
+    json += R"({"rank":33,"token_str":"[CALL_ID]","is_control":true},)";
+    json += R"({"rank":34,"token_str":"[THINK]","is_control":false},)";
+    json += R"({"rank":35,"token_str":"[/THINK]","is_control":false},)";
+    json += R"({"rank":36,"token_str":"[MODEL_SETTINGS]","is_control":true},)";
+    json += R"({"rank":37,"token_str":"[/MODEL_SETTINGS]","is_control":true})";
+    json += R"(],"model_settings_builder":{"reasoning_effort":{"type":"enum","accepts_none":true,"default":"high","values":["low","high","max"]},"json_schema":{"type":"json_schema","accepts_none":false,"default":null}},"vocab":[)";
 
     /* Base64 encoder for byte vocabulary */
     auto b64_enc = [](const std::string& in) -> std::string {
@@ -341,13 +344,53 @@ int test_tekken_tokenizer_and_v16_chat(const std::string& tmp_dir) {
 
     sparkles::M5Tokenizer tok;
     CHECK(tok.load(tok_dir), "M5Tokenizer::load(tekken.json) failed");
-    CHECK(tok.vocab_size() == 1300u && tok.eos_id() == 2 && tok.think_open_id() == 36, "special ids mismatch");
+    CHECK(tok.vocab_size() == 1300u && tok.eos_id() == 2 &&
+          tok.think_open_id() == 34 && tok.think_close_id() == 35 &&
+          tok.id_begin_tools == 5 && tok.id_tool_calls == 9 &&
+          tok.id_args == 32 && tok.id_call_id == 33 &&
+          tok.id_begin_settings == 36 && tok.id_end_settings == 37,
+          "Tekken V15 special ids mismatch");
+    CHECK(tok.default_reasoning_effort() == "high" && tok.reasoning_effort_accepts_none(),
+          "model_settings_builder.reasoning_effort default/accepts_none mismatch");
+    CHECK(tok.allowed_reasoning_efforts().size() == 3u &&
+          tok.allowed_reasoning_efforts()[0] == "low" &&
+          tok.allowed_reasoning_efforts()[1] == "high" &&
+          tok.allowed_reasoning_efforts()[2] == "max",
+          "model_settings_builder.reasoning_effort values mismatch");
 
     const std::string sample = "Hello world!";
     const auto ids = tok.encode(sample, true);
     CHECK(tok.decode(ids, true) == sample, "Tekken BPE roundtrip failed");
 
-    /* Verify Mistral v16 chat template with system + multimodal user + reasoning_effort + tools */
+    /* Discrepancy 5: is_control respected on decode(..., skip_special=true):
+     * - control tokens (<s>, </s>, [INST], unnamed reserved slots < 1000) ARE skipped
+     * - non-control [THINK](34) / [/THINK](35) REMAIN visible in decode(..., skip_special=true) */
+    CHECK(tok.is_control_token(tok.id_bos) && tok.is_control_token(tok.id_eos) &&
+          tok.is_control_token(tok.id_begin_inst) && tok.is_control_token(500),
+          "control and unnamed reserved slots must have is_control=true");
+    CHECK(!tok.is_control_token(tok.id_begin_think) && !tok.is_control_token(tok.id_end_think),
+          "[THINK] and [/THINK] must have is_control=false");
+    {
+        std::vector<int32_t> seq = {tok.id_bos, tok.id_begin_think};
+        auto plan_ids = tok.encode("plan", false);
+        seq.insert(seq.end(), plan_ids.begin(), plan_ids.end());
+        seq.push_back(tok.id_end_think);
+        auto ans_ids = tok.encode("Hello", false);
+        seq.insert(seq.end(), ans_ids.begin(), ans_ids.end());
+        seq.push_back(tok.id_eos);
+        CHECK(tok.decode(seq, /*skip_special=*/true) == "[THINK]plan[/THINK]Hello",
+              "decode(skip_special=true) must keep [THINK]/[/THINK] and skip <s>/</s>");
+        CHECK(tok.decode(seq, /*skip_special=*/false) == "<s>[THINK]plan[/THINK]Hello</s>",
+              "decode(skip_special=false) mismatch");
+    }
+
+    /* Discrepancies 1, 2, 3, 4:
+     * Verify exact Mistral V15 block order:
+     *   <s> [SYSTEM_PROMPT]...[/SYSTEM_PROMPT]
+     *       [AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]
+     *       [MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]
+     *       [INST]...[/INST]
+     * with NO forced [THINK] prefill and NO [CALL_ID] in tool calls/results. */
     sparkles::ChatMessage sys{}; sys.role = "system"; sys.content = "Be concise.";
     sparkles::ChatMessage usr{}; usr.role = "user";
     sparkles::ChatContentPart img_p{}; img_p.kind = sparkles::ChatContentPart::Kind::IMAGE;
@@ -356,31 +399,127 @@ int test_tekken_tokenizer_and_v16_chat(const std::string& tmp_dir) {
     txt_p.text = "Describe this.";
     usr.parts = {img_p, txt_p};
 
+    /* 1a. enable_thinking=1 with empty reasoning_effort uses model_settings_builder default ("high") */
     sparkles::ChatTemplateOptions opts{};
-    opts.reasoning_effort = "high";
-    opts.enable_thinking  = 1;
-    opts.tools_json       = {R"({"type":"function","function":{"name":"lookup"}})"};
+    opts.enable_thinking = 1;
+    opts.tools_json      = {R"({"type":"function","function":{"name":"lookup"}})"};
 
     const auto rc = tok.apply_chat_template({sys, usr}, opts);
     CHECK(!rc.token_ids.empty() && rc.token_ids.front() == tok.id_bos, "must begin with BOS");
-    CHECK(rc.thinking_prefilled_open && rc.token_ids.back() == tok.id_begin_think, "must prefill [THINK]");
+    CHECK(!rc.thinking_prefilled_open && rc.token_ids.back() == tok.id_end_inst,
+          "V15 must NOT prefill [THINK]; prompt must end at [/INST]");
     CHECK(rc.images.size() == 1u && rc.images[0].meta.tok_len == 4u, "image span metadata missing");
 
-    /* Verify M5StreamDecoder splits [THINK] reasoning and parses [TOOL_CALLS]name[ARGS]{...} */
+    /* Assert exact V15 block order: BOS < SYSTEM < TOOLS < MODEL_SETTINGS < INST */
+    auto find_tok = [&](int32_t tid) -> size_t {
+        auto it = std::find(rc.token_ids.begin(), rc.token_ids.end(), tid);
+        return (it == rc.token_ids.end()) ? SIZE_MAX : (size_t)(it - rc.token_ids.begin());
+    };
+    const size_t pos_bos   = find_tok(tok.id_bos);
+    const size_t pos_sys0  = find_tok(tok.id_begin_system);
+    const size_t pos_sys1  = find_tok(tok.id_end_system);
+    const size_t pos_tool0 = find_tok(tok.id_begin_tools);
+    const size_t pos_tool1 = find_tok(tok.id_end_tools);
+    const size_t pos_set0  = find_tok(tok.id_begin_settings);
+    const size_t pos_set1  = find_tok(tok.id_end_settings);
+    const size_t pos_inst0 = find_tok(tok.id_begin_inst);
+    const size_t pos_inst1 = find_tok(tok.id_end_inst);
+    CHECK(pos_bos == 0u && pos_sys0 == 1u && pos_sys0 < pos_sys1 &&
+          pos_sys1 + 1u == pos_tool0 && pos_tool0 < pos_tool1 &&
+          pos_tool1 + 1u == pos_set0 && pos_set0 < pos_set1 &&
+          pos_set1 + 1u == pos_inst0 && pos_inst0 < pos_inst1,
+          "V15 block order must be <s> [SYSTEM_PROMPT] [AVAILABLE_TOOLS] [MODEL_SETTINGS] [INST]");
+
+    /* Discrepancy 2: Exact Python json.dumps spacing in [MODEL_SETTINGS] */
+    const std::vector<int32_t> got_settings_toks(
+        rc.token_ids.begin() + (std::ptrdiff_t)(pos_set0 + 1u),
+        rc.token_ids.begin() + (std::ptrdiff_t)pos_set1);
+    const std::string got_settings_str = tok.decode(got_settings_toks, false);
+    CHECK(got_settings_str == R"({"reasoning_effort": "high"})",
+          "MODEL_SETTINGS JSON must match Python json.dumps with space after colon");
+    CHECK(got_settings_toks == tok.encode(R"({"reasoning_effort": "high"})", false),
+          "MODEL_SETTINGS token boundary mismatch");
+
+    /* Discrepancy 3: Unset options (default) vs non-thinking mode (enable_thinking=0 / effort="none"/"off") */
+    {
+        sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Hi";
+        const auto rc_default = tok.apply_chat_template({u1}, sparkles::ChatTemplateOptions{});
+        CHECK(tok.decode(rc_default.token_ids, false) ==
+              R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST])",
+              "unset options must resolve default reasoning_effort='high' from model_settings_builder");
+
+        sparkles::ChatTemplateOptions no_think{};
+        no_think.enable_thinking = 0;
+        const auto rc_nt = tok.apply_chat_template({u1}, no_think);
+        CHECK(tok.decode(rc_nt.token_ids, false) == "<s>[INST]Hi[/INST]",
+              "enable_thinking=0 must omit [MODEL_SETTINGS] when 'none' is not in builder values");
+        CHECK(!rc_nt.thinking_prefilled_open, "non-thinking must not prefill [THINK]");
+
+        sparkles::ChatTemplateOptions effort_none{};
+        effort_none.reasoning_effort = "none";
+        const auto rc_none = tok.apply_chat_template({u1}, effort_none);
+        CHECK(tok.decode(rc_none.token_ids, false) == "<s>[INST]Hi[/INST]",
+              "reasoning_effort='none' must omit [MODEL_SETTINGS] when 'none' is not in builder values");
+
+        sparkles::ChatTemplateOptions effort_low{};
+        effort_low.reasoning_effort = "low";
+        const auto rc_low = tok.apply_chat_template({u1}, effort_low);
+        CHECK(tok.decode(rc_low.token_ids, false) ==
+              R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]Hi[/INST])",
+              "explicit reasoning_effort='low' mismatch");
+    }
+
+    /* Discrepancy 4: Multi-turn assistant tool call + tool result must NOT emit deprecated [CALL_ID],
+     * and tools/settings must only attach to the first user message. */
+    {
+        sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Lookup m5";
+        sparkles::ChatMessage a1{}; a1.role = "assistant";
+        sparkles::ChatToolCall tc{};
+        tc.id = "call_abc123";
+        tc.name = "lookup";
+        tc.arguments = {{"q", "\"m5\""}};
+        a1.tool_calls = {tc};
+        sparkles::ChatMessage t1{}; t1.role = "tool"; t1.tool_call_id = "call_abc123"; t1.content = R"({"ok":true})";
+        sparkles::ChatMessage u2{}; u2.role = "user"; u2.content = "Thanks";
+
+        sparkles::ChatTemplateOptions tool_opts{};
+        tool_opts.enable_thinking = 0;
+        tool_opts.tools_json = {R"({"type":"function","function":{"name":"lookup"}})"};
+
+        const auto rc_mt = tok.apply_chat_template({u1, a1, t1, u2}, tool_opts);
+        CHECK(std::find(rc_mt.token_ids.begin(), rc_mt.token_ids.end(), tok.id_call_id) == rc_mt.token_ids.end(),
+              "V15 must NOT emit deprecated [CALL_ID] token");
+        CHECK(std::count(rc_mt.token_ids.begin(), rc_mt.token_ids.end(), tok.id_begin_tools) == 1,
+              "[AVAILABLE_TOOLS] must only attach to the first user message");
+        const std::string rendered_mt = tok.decode(rc_mt.token_ids, false);
+        CHECK(rendered_mt ==
+              R"(<s>[AVAILABLE_TOOLS][{"type":"function","function":{"name":"lookup"}}][/AVAILABLE_TOOLS][INST]Lookup m5[/INST][TOOL_CALLS]lookup[ARGS]{"q": "m5"}</s>[TOOL_RESULTS]{"ok":true}[/TOOL_RESULTS][INST]Thanks[/INST])",
+              "V15 multi-turn tool call / tool result rendering mismatch");
+    }
+
+    /* Discrepancy 5 (SSE): Verify M5StreamDecoder with start_in_think=false splits [THINK]..[/THINK]
+     * into reasoning vs content and parses [TOOL_CALLS]name[ARGS]{...} cleanly. */
     sparkles::StreamDecoderOptions sd_opts{};
-    sd_opts.start_in_think   = true;
+    sd_opts.start_in_think   = false;
     sd_opts.split_think      = true;
     sd_opts.parse_tool_calls = true;
     auto dec = tok.create_stream_decoder(sd_opts);
 
     std::string reasoning, content;
-    for (int32_t id : tok.encode("plan")) reasoning += dec->push_token(id).reasoning;
-    dec->push_token(tok.id_end_think);
-    for (int32_t id : tok.encode("Hello")) content += dec->push_token(id).content;
+    {
+        const auto d0 = dec->push_token(tok.id_begin_think);
+        CHECK(d0.reasoning.empty() && d0.content.empty(), "[THINK] must not leak when split_think=true");
+    }
+    for (int32_t id : tok.encode("plan", false)) reasoning += dec->push_token(id).reasoning;
+    {
+        const auto d1 = dec->push_token(tok.id_end_think);
+        CHECK(d1.reasoning.empty() && d1.content.empty(), "[/THINK] must not leak when split_think=true");
+    }
+    for (int32_t id : tok.encode("Hello", false)) content += dec->push_token(id).content;
     dec->push_token(tok.id_tool_calls);
-    for (int32_t id : tok.encode("lookup")) dec->push_token(id);
+    for (int32_t id : tok.encode("lookup", false)) dec->push_token(id);
     dec->push_token(tok.id_args);
-    for (int32_t id : tok.encode(R"({"q":"m5"})")) dec->push_token(id);
+    for (int32_t id : tok.encode(R"({"q":"m5"})", false)) dec->push_token(id);
     const auto fin = dec->finish();
     CHECK(reasoning == "plan", "stream decoder reasoning split mismatch");
     CHECK(content == "Hello", "stream decoder content mismatch");
@@ -389,7 +528,47 @@ int test_tekken_tokenizer_and_v16_chat(const std::string& tmp_dir) {
           dec->completed_tool_calls()[0].arguments_json == R"({"q":"m5"})",
           "tool call name/args mismatch");
     (void)fin;
-    std::printf("[PASS] Tekken n4-v6 BPE + Mistral v16 chat template + M5StreamDecoder\n");
+
+    /* Also verify M5StreamDecoder with split_think=false keeps non-control [THINK]/[/THINK] visible */
+    {
+        sparkles::StreamDecoderOptions raw_sd{};
+        raw_sd.start_in_think       = false;
+        raw_sd.split_think          = false;
+        raw_sd.skip_special_in_text = true;
+        auto dec_raw = tok.create_stream_decoder(raw_sd);
+        std::string raw_out;
+        raw_out += dec_raw->push_token(tok.id_bos).content;
+        raw_out += dec_raw->push_token(tok.id_begin_think).content;
+        for (int32_t id : tok.encode("plan", false)) raw_out += dec_raw->push_token(id).content;
+        raw_out += dec_raw->push_token(tok.id_end_think).content;
+        raw_out += dec_raw->push_token(tok.id_eos).content;
+        raw_out += dec_raw->finish().content;
+        CHECK(raw_out == "[THINK]plan[/THINK]",
+              "stream decoder with split_think=false must preserve non-control [THINK]/[/THINK] and skip <s>/</s>");
+    }
+
+    /* Also verify model_settings_builder with explicit "none" in allowed values emits {"reasoning_effort": "none"} */
+    {
+        const std::string tok_none_dir = tmp_dir + "/tekken_allows_none";
+        ::mkdir(tok_none_dir.c_str(), 0755);
+        std::string j2 = json;
+        const std::string from_vals = R"("values":["low","high","max"])";
+        const std::string to_vals   = R"("values":["none","low","high","max"])";
+        const size_t vp = j2.find(from_vals);
+        CHECK(vp != std::string::npos, "find values in test tekken json");
+        j2.replace(vp, from_vals.size(), to_vals);
+        CHECK(write_text(tok_none_dir + "/tekken.json", j2), "write tekken_allows_none.json");
+        sparkles::M5Tokenizer tok2;
+        CHECK(tok2.load(tok_none_dir), "load tekken_allows_none.json");
+        sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Hi";
+        sparkles::ChatTemplateOptions nt{}; nt.enable_thinking = 0;
+        const auto rc2 = tok2.apply_chat_template({u1}, nt);
+        CHECK(tok2.decode(rc2.token_ids, false) ==
+              R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS][INST]Hi[/INST])",
+              "enable_thinking=0 must emit reasoning_effort='none' when 'none' is in builder values");
+    }
+
+    std::printf("[PASS] Tekken n4-v6 BPE + Mistral v15 chat template + is_control + M5StreamDecoder\n");
     return 0;
 }
 
@@ -689,7 +868,7 @@ int main() {
     if (test_mistral_native_params_and_consolidated(tmp_dir) != 0) return 1;
     if (test_packed_mxfp4_converted_format(tmp_dir) != 0)  return 1;
     if (test_m5_default_min_p_sampling() != 0)             return 1;
-    if (test_tekken_tokenizer_and_v16_chat(tmp_dir) != 0)  return 1;
+    if (test_tekken_tokenizer_and_v15_chat(tmp_dir) != 0)  return 1;
     if (test_tekken_n4_v6_pretokenizer(tmp_dir) != 0)      return 1;
     if (test_vision_cpu_preprocessing() != 0)              return 1;
     if (test_fp64_m5_math_invariants() != 0)               return 1;

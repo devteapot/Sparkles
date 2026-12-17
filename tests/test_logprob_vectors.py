@@ -121,7 +121,7 @@ def render_prompt_for_arch(prompt: str, arch: str, raw_prompt: bool = False) -> 
             f"<|message_user|><|content_text|>{prompt}<|end_message|>"
         )
     if arch == "m5":
-        # Matches M5Tokenizer::apply_chat_template(..., reasoning_effort="off") (Mistral v16 Tekken)
+        # Matches M5Tokenizer::apply_chat_template(..., enable_thinking=0 / reasoning_effort="off") (Mistral v15 Tekken)
         return f"<s>[INST]{prompt}[/INST]"
     raise ValueError(f"Unsupported arch: {arch}")
 
