@@ -1332,8 +1332,20 @@ void launch_spec_accept_greedy_k(const int32_t* d_draft_toks,      /* [B * draft
  *     Speculative Rejection, and Runtime .svec Activation Steering Kernels
  * ============================================================================ */
 
-static constexpr uint32_t INK2_PRESENCE_WORDS = (INK2_VOCAB_UNPADDED + 31u) / 32u; /* 6252 uint32_t words */
-static constexpr uint32_t INK2_STEER_MAX_VECS = 8u; /* matches sparkles::SVEC_MAX_VECTORS */
+static constexpr uint32_t INK2_PRESENCE_WORDS  = (INK2_VOCAB_UNPADDED + 31u) / 32u; /* 6252 uint32_t words */
+static constexpr uint32_t INK2_STEER_MAX_VECS  = 8u; /* matches sparkles::SVEC_MAX_VECTORS */
+static constexpr uint32_t INK2_LEVIATHAN_MAX_K = 20u;
+
+/* Exact compact Top-Kd (Kd <= 20) draft proposal distribution for lossless Leviathan rejection.
+ * When k_eff == 0 (or d_draft_dists == nullptr), target verification uses the point-mass path. */
+struct Ink2DraftDist {
+    int32_t  cand_id[INK2_LEVIATHAN_MAX_K];
+    float    cand_prob[INK2_LEVIATHAN_MAX_K];
+    uint32_t k_eff;
+    int32_t  chosen_tok;
+    float    chosen_prob;
+    uint32_t _pad;
+};
 
 /* Per-slot GPU sampling parameters (48-byte POD, CUDA-Graph safe) */
 struct Ink2GpuSamplingParam {
@@ -1382,6 +1394,8 @@ void launch_sample_logits_gpu(const float* d_logits,               /* [B, V] */
 /* 21C. Zero-D2H GPU Mixed Speculative Acceptance & Rejection (B in [1..32], K_ver in [1..16]).
  * Supports heterogeneous greedy + stochastic rows, softcap, reply presence bitset + progressive
  * wave-accepted presence, Philox-4x32-10 (counter+2k accept, counter+2k+1 residual, counter+2*checked bonus),
+ * optional exact lossless Leviathan rejection against compact Top-Kd draft distributions
+ * (slot b, draft step s at d_draft_dists[(size_t)b * draft_dist_stride + s]),
  * and writes wave totals [0]=sum(checked), [1]=sum(accepted) matching launch_spec_accept_greedy_k.
  * Updates d_presence_bits[slot_id] ONLY for emitted tokens (never rejected drafts). */
 void launch_spec_accept_mixed_gpu(const float* d_logits,               /* [B * K_ver, V] */
@@ -1399,7 +1413,9 @@ void launch_spec_accept_mixed_gpu(const float* d_logits,               /* [B * K
                                   uint32_t K_ver,
                                   uint32_t V,
                                   bool apply_softcap,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  const Ink2DraftDist* d_draft_dists = nullptr,
+                                  uint32_t draft_dist_stride = 0u);
 
 /* 21D. Zero-Overhead Runtime .svec Activation Steering Kernels (matches src/core/steering_svec.h) */
 struct alignas(16) Ink2SlotSteeringDev {
