@@ -1036,6 +1036,35 @@ static void test_tool_calling_and_jinja() {
         exit(1);
     }
 
+    /* 5A2: Python boolean literals become JSON booleans for boolean params only; other values keep their old result */
+    {
+        struct BoolCase { const char* type; const char* raw; const char* want; };
+        const BoolCase cases[] = {
+            {"boolean", "True", "true"},       {"boolean", "False", "false"},
+            {"boolean", "true", "true"},       {"boolean", "false", "false"},
+            {"boolean", "Trueish", "\"Trueish\""}, {"boolean", "1", "\"1\""},
+            {"string", "True", "\"True\""},    {"string", "false", "\"false\""},
+        };
+        for (const auto& c : cases) {
+            ToolParamSchemaMap s;
+            s["f"]["x"] = c.type;
+            StreamTextDecoder bd(&tok, /*start_in_think=*/false, {}, true, true, true, s, 78ull);
+            const std::string call = std::string("<tool_call>\n<function=f>\n<parameter=x>\n") + c.raw +
+                                     "\n</parameter>\n</function>\n</tool_call>";
+            std::string args;
+            for (int32_t tid : tok.encode(call, true)) {
+                for (const auto& tcd : bd.push_token(tid).tool_call_deltas) args += tcd.arguments_delta;
+            }
+            for (const auto& tcd : bd.finish().tool_call_deltas) args += tcd.arguments_delta;
+            JsonValue got, want;
+            if (!JsonParser::parse(args, got) || !got.get("x") || !JsonParser::parse(c.want, want) ||
+                got.get("x")->to_json(false) != want.to_json(false)) {
+                fprintf(stderr, "FAIL Test 5A2: %s param '%s' -> %s, expected x = %s\n", c.type, c.raw, args.c_str(), c.want);
+                exit(1);
+            }
+        }
+    }
+
     /* 5B: Tool-turn visible-key parity: Turn 1 build_completed_turn_visible_key MUST match Turn 2 apply_chat_template! */
     std::vector<ChatMessage> t1_msgs;
     { ChatMessage m; m.role = "user"; m.content = "Write demo.txt and ping."; t1_msgs.push_back(m); }
