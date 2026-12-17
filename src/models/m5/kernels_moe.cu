@@ -56,16 +56,16 @@ static constexpr uint32_t M5_SPLIT_ROUTER_MAX_E = 1024u;
 static constexpr uint32_t M5_SPLIT_ROUTER_MAX_K = 32u;
 static constexpr size_t   M5_ROUTER_SMEM_CAP    = 48u * 1024u; /* 48 KiB default dynamic SMEM */
 
-static constexpr uint32_t M5_DEDUP_MAX_T        = 16u;
+static constexpr uint32_t M5_DEDUP_MAX_T        = 32u;
 static constexpr uint32_t M5_DEDUP_MAX_TOPK     = 16u;
-static constexpr uint32_t M5_DEDUP_MAX_U        = 256u;
+static constexpr uint32_t M5_DEDUP_MAX_U        = 320u;
 static constexpr uint32_t M5_DEDUP_MAX_E        = 1024u;
 static constexpr size_t   M5_DEDUP_SMEM_CAP     = 48u * 1024u; /* 48 KiB default dynamic SMEM */
 
 /* 256 KiB persistent static logits scratch for 48-SM Split-E Router */
 __device__ float    g_m5_router_scores[M5_SPLIT_ROUTER_MAX_T * M5_SPLIT_ROUTER_MAX_E];
 
-/* ~35 KiB persistent static active-expert dedup tables for T=2..15 MXFP4 MoE */
+/* ~84 KiB persistent static active-expert dedup tables for T=2..32 MXFP4 MoE */
 __device__ uint32_t g_m5_dedup_num[1];
 __device__ int32_t  g_m5_dedup_e[M5_DEDUP_MAX_U];
 __device__ uint32_t g_m5_dedup_cnt[M5_DEDUP_MAX_U];
@@ -1098,7 +1098,7 @@ __global__ void __launch_bounds__(128) k_m5_expert_down_sum(
 }
 
 /* ============================================================================
- * 5. T = 2..15 Active-Expert Deduplicated MXFP4 MoE (100% CUDA Graph Safe)
+ * 5. T = 2..32 Active-Expert Deduplicated MXFP4 MoE (100% CUDA Graph Safe)
  *    - Step 1 (k_m5_moe_dedup_small_t): Single CTA <<<1, 256>>>, zero host sync!
  *      Zeros FP32 acc_scratch[T, latent_dim] + deduplicates active experts into
  *      compact static GPU tables (g_m5_dedup_*).
@@ -1194,17 +1194,17 @@ __global__ void __launch_bounds__(256) k_m5_moe_dedup_small_t(
         }
     }
 
-    /* 2. Init expert->unique map and stage topk_ids/weights into SMEM. */
+    /* 2. Init expert->unique map and stage topk_ids/weights into SMEM (handles P > 256, up to M5_DEDUP_MAX_U). */
     for (uint32_t e = tid; e < E; e += 256u) {
         s_e_to_u[e] = -1;
     }
-    if (tid < P) {
-        s_ids[tid] = topk_ids[tid];
-        s_w[tid]   = topk_weights[tid];
+    for (uint32_t p = tid; p < P; p += 256u) {
+        s_ids[p] = topk_ids[p];
+        s_w[p]   = topk_weights[p];
     }
     __syncthreads();
 
-    /* 3. Thread 0 compacts unique active experts in O(P) (~0.1 us for P=40). */
+    /* 3. Thread 0 compacts unique active experts in O(P) (~0.1-2 us for P <= 320). */
     if (tid == 0u) {
         uint32_t U = 0u;
         for (uint32_t t = 0u; t < T; ++t) {
@@ -1214,6 +1214,7 @@ __global__ void __launch_bounds__(256) k_m5_moe_dedup_small_t(
                 if (e < 0 || (uint32_t)e >= E) continue;
                 int32_t u = s_e_to_u[e];
                 if (u < 0) {
+                    if (U >= M5_DEDUP_MAX_U) continue;
                     u = (int32_t)U++;
                     s_e_to_u[e]   = u;
                     s_uniq_e[u]   = e;
@@ -1607,10 +1608,18 @@ void launch_m5_routed_experts(
         return;
     }
 
-    /* T = 2..15 Active-Expert Deduplicated MXFP4 MoE (MTP-3 verify & small-batch serving;
-     * 100% CUDA Graph safe via fixed-grid early-exit & static device dedup scratch). */
+    /* T = 2..32 Active-Expert Deduplicated MXFP4 MoE (MTP-3 verify & c2..c32 batched serving graphs;
+     * 100% CUDA Graph safe via fixed-grid early-exit & static device dedup scratch).
+     * Note: T >= 16 outside CUDA Graph capture stays on OMMA.SF.16864 prefill TC above (if eligible);
+     * inside capture (c16..c32 serving graphs) or for T = 2..15, use the graph-safe dedup MXFP4 path. */
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool is_stream_capturing =
+        (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+         cap_st != cudaStreamCaptureStatusNone);
+
     const bool can_dedup_mxfp4 =
-        (T >= 2u && T < 16u) &&
+        (T >= 2u && T <= M5_DEDUP_MAX_T) &&
+        (T < 16u || is_stream_capturing) &&
         (experts.format == M5_WEIGHT_MXFP4) &&
         (top_k <= M5_DEDUP_MAX_TOPK) &&
         (T * top_k <= M5_DEDUP_MAX_U) &&

@@ -429,6 +429,13 @@ int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
           pos_tool1 + 1u == pos_set0 && pos_set0 < pos_set1 &&
           pos_set1 + 1u == pos_inst0 && pos_inst0 < pos_inst1,
           "V15 block order must be <s> [SYSTEM_PROMPT] [AVAILABLE_TOOLS] [MODEL_SETTINGS] [INST]");
+    /* Turn prefix-cache offsets must NEVER include a bare 1-token <s> (BOS) checkpoint;
+     * for [system, user], only the post-[/SYSTEM_PROMPT] boundary (pos_tool0 > 1) is emitted. */
+    CHECK(rc.turn_token_offsets.size() == 1u && rc.turn_token_offsets[0] == (uint32_t)pos_tool0 &&
+          rc.turn_token_offsets[0] > 1u &&
+          rc.turn_byte_offsets.size() == rc.turn_token_offsets.size() &&
+          rc.turn_vis_offsets.size() == rc.turn_token_offsets.size(),
+          "V15 [system, user] turn_token_offsets must skip 1-token BOS and mark post-system boundary");
 
     /* Discrepancy 2: Exact Python json.dumps spacing in [MODEL_SETTINGS] */
     const std::vector<int32_t> got_settings_toks(
@@ -447,6 +454,8 @@ int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
         CHECK(tok.decode(rc_default.token_ids, false) ==
               R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST])",
               "unset options must resolve default reasoning_effort='high' from model_settings_builder");
+        CHECK(rc_default.turn_token_offsets.empty(),
+              "single-turn user prompt must NOT emit a 1-token [BOS] turn checkpoint");
 
         sparkles::ChatTemplateOptions no_think{};
         no_think.enable_thinking = 0;
@@ -454,6 +463,10 @@ int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
         CHECK(tok.decode(rc_nt.token_ids, false) == "<s>[INST]Hi[/INST]",
               "enable_thinking=0 must omit [MODEL_SETTINGS] when 'none' is not in builder values");
         CHECK(!rc_nt.thinking_prefilled_open, "non-thinking must not prefill [THINK]");
+        auto rc_jinja_check = rc_nt;
+        tok.annotate_jinja_render(rc_jinja_check);
+        CHECK(rc_jinja_check.turn_token_offsets.empty(),
+              "annotate_jinja_render must not emit a 1-token BOS offset before first [INST]");
 
         sparkles::ChatTemplateOptions effort_none{};
         effort_none.reasoning_effort = "none";
@@ -495,6 +508,13 @@ int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
         CHECK(rendered_mt ==
               R"(<s>[AVAILABLE_TOOLS][{"type":"function","function":{"name":"lookup"}}][/AVAILABLE_TOOLS][INST]Lookup m5[/INST][TOOL_CALLS]lookup[ARGS]{"q": "m5"}</s>[TOOL_RESULTS]{"ok":true}[/TOOL_RESULTS][INST]Thanks[/INST])",
               "V15 multi-turn tool call / tool result rendering mismatch");
+        CHECK(rc_mt.turn_token_offsets.size() == 3u &&
+              rc_mt.turn_byte_offsets.size() == 3u &&
+              rc_mt.turn_vis_offsets.size() == 3u,
+              "V15 4-message multi-turn must record 3 non-BOS turn offsets");
+        for (uint32_t off : rc_mt.turn_token_offsets) {
+            CHECK(off > 1u, "V15 multi-turn must never emit a <=1 token BOS offset");
+        }
     }
 
     /* Discrepancy 5 (SSE): Verify M5StreamDecoder with start_in_think=false splits [THINK]..[/THINK]

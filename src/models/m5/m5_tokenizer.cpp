@@ -1336,9 +1336,13 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
     bool emitted_tools_and_settings = false;
     for (size_t mi = 0u; mi < messages.size(); ++mi) {
         const ChatMessage& m = messages[mi];
-        rc.turn_token_offsets.push_back((uint32_t)rc.token_ids.size());
-        rc.turn_byte_offsets.push_back((uint32_t)rc.rendered_bytes.size());
-        rc.turn_vis_offsets.push_back((uint32_t)rc.visible_bytes.size());
+        /* Never record a bare 1-token <s> (BOS) prefix checkpoint at mi == 0; only emit
+         * meaningful turn/system boundaries after [SYSTEM_PROMPT]/[/INST]/</s>/[/TOOL_RESULTS]. */
+        if (rc.token_ids.size() > 1u) {
+            rc.turn_token_offsets.push_back((uint32_t)rc.token_ids.size());
+            rc.turn_byte_offsets.push_back((uint32_t)rc.rendered_bytes.size());
+            rc.turn_vis_offsets.push_back((uint32_t)rc.visible_bytes.size());
+        }
 
         if (m.role == "system" || m.role == "developer") {
             if (!emit_proto(id_begin_system, "[SYSTEM_PROMPT]")) return rc;
@@ -1441,7 +1445,7 @@ void M5Tokenizer::annotate_jinja_render(RenderedChat& rendered) const {
     rendered.turn_token_offsets.clear();
     for (uint32_t i = 0u; i < (uint32_t)rendered.token_ids.size(); ++i) {
         const int32_t t = rendered.token_ids[i];
-        if (t == id_begin_inst || t == id_begin_system || t == id_begin_tool_res) {
+        if (i > 1u && (t == id_begin_inst || t == id_begin_system || t == id_begin_tool_res)) {
             rendered.turn_token_offsets.push_back(i);
         }
         if (t == id_begin_think) in_think = true;
