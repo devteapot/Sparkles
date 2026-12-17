@@ -73,6 +73,7 @@ void            m5_vision_destroy(M5VisionModule* vis);
 bool            m5_vision_is_ready(const M5VisionModule* vis);
 bool            m5_vision_is_fp8(const M5VisionModule* vis);
 double          m5_vision_gpu_allocated_gb(const M5VisionModule* vis);
+double          m5_vision_last_encode_ms(const M5VisionModule* vis);
 
 /* Encode a prepared ImageSpanPayload on GPU into d_out_embeds [num_img_tokens, text_H] BF16.
  * Uses an internal LRU cache keyed by content_hash so repeated images in multi-turn chats
