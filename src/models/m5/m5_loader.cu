@@ -3,6 +3,7 @@
  * (Nano & Flash — NemotronShortcut architecture).
  */
 
+#include "core/vmm_slab.h"
 #include "m5_common.cuh"
 #include "m5_engine_internal.h"
 
@@ -12,10 +13,13 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using namespace sparkles::m5;
@@ -808,6 +812,67 @@ size_t kv_page_scale_bytes(const M5ModelConfig& cfg, bool kv_fp8) {
 
 size_t kv_page_idx_bytes(const M5ModelConfig& cfg) {
     return (cfg.index_topk > 0u) ? (size_t)M5_KV_PAGE_TOKENS * cfg.index_head_dim * sizeof(__nv_bfloat16) : 0u;
+}
+
+/* ============================================================================
+ * Zero-lcuda VMM Demand-Paged KV & Indexer Backing Store (m5_loader.cu-owned)
+ *
+ * Stored in a mutex-protected side-table keyed by M5Engine* so M5Engine's
+ * struct layout in m5_engine_internal.h stays untouched. Each pool uses
+ * sparkles::VmmSlab (cudaGetDriverEntryPointByVersion(..., 12000, ...) with
+ * zero libcuda DT_NEEDED and transparent cudaMalloc fallback).
+ * ============================================================================ */
+
+struct M5VmmHolder {
+    std::vector<std::unique_ptr<sparkles::VmmSlab>> slabs;
+    std::vector<sparkles::VmmSlab*>                 kv_data_slabs;  /* k_pools + v_pools */
+    std::vector<sparkles::VmmSlab*>                 kv_scale_slabs; /* k_scale_pools + v_scale_pools */
+    std::vector<sparkles::VmmSlab*>                 idx_k_slabs;    /* idx_k_pools */
+    size_t                                          pg_data_b      = 0u;
+    size_t                                          pg_scale_b     = 0u;
+    size_t                                          pg_idx_b       = 0u;
+    uint32_t                                        kv_pool_pages  = 0u;
+    std::atomic<uint32_t>                           mapped_pages{0u};
+    bool                                            active         = false;
+    uint64_t                                        reserved_bytes = 0ull;
+    std::atomic<uint64_t>                           mapped_bytes{0ull};
+    mutable std::mutex                              op_mu;
+};
+
+/* Set true once m5_engine.cu invokes m5_vmm_ensure_kv_pages_mapped() /
+ * m5_vmm_ensure_session_kv_mapped() across set_session_pages, copy_kv_page,
+ * prefill, decode, verify, and eval_logits. While m5_engine.cu is unmodified,
+ * default to safe full-pool initial mapping so zero unmapped-VA faults can
+ * occur on paths bypassing m5_loader.cu; SPARKLES_M5_VMM_DEMAND=1 enables
+ * 0-byte initial demand-paged commit immediately. */
+constexpr bool kM5VmmLazyDefault = false;
+
+bool m5_vmm_demand_mode_enabled() {
+    const char* env = std::getenv("SPARKLES_M5_VMM_DEMAND");
+    if (env != nullptr && env[0] != '\0') {
+        return std::strcmp(env, "0") != 0;
+    }
+    return kM5VmmLazyDefault;
+}
+
+size_t m5_kv_vmm_chunk_for_bytes(size_t bytes) {
+    /* 2 MiB-aligned VMM chunk sizing matching GB10 hardware VMM granularity:
+     *   - >= 256 MiB slabs: 4 MiB chunks (limits handle count at c32@128K-256K)
+     *   - 2..256 MiB slabs: 2 MiB chunks (hardware minimum granularity)
+     *   - < 2 MiB slabs: pass 4 MiB so VmmSlab falls back cleanly to cudaMalloc */
+    if (bytes >= (256ULL << 20)) return (4ULL << 20);
+    if (bytes >= (2ULL << 20))   return (2ULL << 20);
+    return (4ULL << 20);
+}
+
+std::mutex g_m5_vmm_mu;
+std::unordered_map<const M5Engine*, std::unique_ptr<M5VmmHolder>> g_m5_vmm_map;
+
+M5VmmHolder* m5_vmm_lookup(const M5Engine* eng) {
+    if (!eng) return nullptr;
+    std::lock_guard<std::mutex> lk(g_m5_vmm_mu);
+    auto it = g_m5_vmm_map.find(eng);
+    return (it != g_m5_vmm_map.end()) ? it->second.get() : nullptr;
 }
 
 /* Convert positive power-of-2 (or general positive) FP32 scale to OCP UE8M0 byte:
@@ -2357,7 +2422,7 @@ M5Engine* m5_engine_create(const char* model_dir,
     eng->num_gdp_layers  = next_gdp;
     eng->num_moe_layers  = next_moe;
 
-    /* Paged KV pool */
+    /* Paged KV & DSA Indexer pools (zero-lcuda VmmSlab backing + exact committed accounting) */
     eng->max_pages_per_seq = (eng->opts.max_ctx + M5_KV_PAGE_TOKENS - 1u) / M5_KV_PAGE_TOKENS;
     eng->kv_pool_pages     = (eng->opts.kv_pool_pages > 0u)
                                  ? eng->opts.kv_pool_pages
@@ -2371,20 +2436,80 @@ M5Engine* m5_engine_create(const char* model_dir,
     eng->k_scale_pools.resize(eng->num_attn_layers, nullptr);
     eng->v_scale_pools.resize(eng->num_attn_layers, nullptr);
     eng->idx_k_pools.resize(eng->num_attn_layers, nullptr);
-    for (uint32_t a = 0u; a < eng->num_attn_layers; ++a) {
-        eng->k_pools[a] = eng->alloc_gpu<uint8_t>((size_t)eng->kv_pool_pages * pg_data_b);
-        eng->v_pools[a] = eng->alloc_gpu<uint8_t>((size_t)eng->kv_pool_pages * pg_data_b);
-        if (!eng->k_pools[a] || !eng->v_pools[a]) { m5_engine_free(eng); return nullptr; }
-        if (eng->kv_fp8) {
-            eng->k_scale_pools[a] = eng->alloc_gpu<float>((size_t)eng->kv_pool_pages * (pg_scale_b / sizeof(float)));
-            eng->v_scale_pools[a] = eng->alloc_gpu<float>((size_t)eng->kv_pool_pages * (pg_scale_b / sizeof(float)));
+
+    {
+        auto holder = std::make_unique<M5VmmHolder>();
+        holder->pg_data_b     = pg_data_b;
+        holder->pg_scale_b    = pg_scale_b;
+        holder->pg_idx_b      = pg_idx_b;
+        holder->kv_pool_pages = eng->kv_pool_pages;
+
+        const bool demand_lazy = m5_vmm_demand_mode_enabled();
+        int cur_dev = 0;
+        (void)cudaGetDevice(&cur_dev);
+
+        auto alloc_kv_vmm = [&](void** out_ptr, size_t total_bytes,
+                                std::vector<sparkles::VmmSlab*>& cat_vec) -> bool {
+            if (total_bytes == 0u) {
+                *out_ptr = nullptr;
+                return true;
+            }
+            auto slab = std::make_unique<sparkles::VmmSlab>();
+            const size_t chunk_b = m5_kv_vmm_chunk_for_bytes(total_bytes);
+            const size_t init_b  = demand_lazy ? 0u : total_bytes;
+            if (!slab->reserve(total_bytes, chunk_b, init_b, cur_dev)) {
+                std::fprintf(stderr, "[m5_loader] VmmSlab::reserve(%zu B) failed\n", total_bytes);
+                return false;
+            }
+            const size_t mapped_b = slab->mapped();
+            eng->gpu_bytes += mapped_b;
+            if (slab->using_vmm()) {
+                holder->active = true;
+                holder->reserved_bytes += (uint64_t)slab->reserved();
+                holder->mapped_bytes.fetch_add((uint64_t)mapped_b, std::memory_order_relaxed);
+                cat_vec.push_back(slab.get());
+            }
+            *out_ptr = slab->data();
+            holder->slabs.push_back(std::move(slab));
+            return true;
+        };
+
+        const size_t data_pool_b  = (size_t)eng->kv_pool_pages * pg_data_b;
+        const size_t scale_pool_b = (size_t)eng->kv_pool_pages * pg_scale_b;
+        const size_t idx_pool_b   = (size_t)eng->kv_pool_pages * pg_idx_b;
+
+        bool kv_ok = true;
+        for (uint32_t a = 0u; a < eng->num_attn_layers && kv_ok; ++a) {
+            kv_ok = alloc_kv_vmm(&eng->k_pools[a], data_pool_b, holder->kv_data_slabs) &&
+                    alloc_kv_vmm(&eng->v_pools[a], data_pool_b, holder->kv_data_slabs);
+            if (kv_ok && eng->kv_fp8) {
+                void* ks = nullptr;
+                void* vs = nullptr;
+                kv_ok = alloc_kv_vmm(&ks, scale_pool_b, holder->kv_scale_slabs) &&
+                        alloc_kv_vmm(&vs, scale_pool_b, holder->kv_scale_slabs);
+                eng->k_scale_pools[a] = static_cast<float*>(ks);
+                eng->v_scale_pools[a] = static_cast<float*>(vs);
+            }
+            if (kv_ok && c.index_topk > 0u) {
+                void* ik = nullptr;
+                kv_ok = alloc_kv_vmm(&ik, idx_pool_b, holder->idx_k_slabs);
+                eng->idx_k_pools[a] = static_cast<__nv_bfloat16*>(ik);
+            }
         }
-        if (c.index_topk > 0u) {
-            eng->idx_k_pools[a] = eng->alloc_gpu<__nv_bfloat16>((size_t)eng->kv_pool_pages * (pg_idx_b / sizeof(__nv_bfloat16)));
+        if (!kv_ok) {
+            /* holder drops here cleanly releasing any already-reserved slabs */
+            m5_engine_free(eng);
+            return nullptr;
+        }
+        holder->mapped_pages.store(demand_lazy ? 0u : eng->kv_pool_pages, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(g_m5_vmm_mu);
+            g_m5_vmm_map[eng] = std::move(holder);
         }
     }
 
     eng->d_page_tables = eng->alloc_gpu<int32_t>((size_t)eng->opts.max_batch * eng->max_pages_per_seq);
+    if (!eng->d_page_tables) { m5_engine_free(eng); return nullptr; }
     eng->h_page_tables.assign((size_t)eng->opts.max_batch * eng->max_pages_per_seq, -1);
     for (uint32_t b = 0u; b < eng->opts.max_batch; ++b) {
         for (uint32_t p = 0u; p < eng->max_pages_per_seq; ++p) {
@@ -2411,7 +2536,8 @@ M5Engine* m5_engine_create(const char* model_dir,
     eng->sess_pos.assign(eng->opts.max_batch, 0u);
     eng->suffix_indices.resize(eng->opts.max_batch);
 
-    /* Scratch buffers */
+    /* Scratch buffers: persistent cross-layer/cross-step buffers + 256B-aligned
+     * mutually-exclusive phase workspace arena (d_phase_arena). */
     const uint32_t max_T = std::max(eng->opts.prefill_chunk, eng->opts.max_batch * 8u);
     eng->max_work_tokens = max_T;
     const uint32_t q_dim = c.num_attention_heads * c.head_dim;
@@ -2421,35 +2547,13 @@ M5Engine* m5_engine_create(const char* model_dir,
     const uint32_t max_mid  = std::max({c.intermediate_size, c.shared_intermediate_size,
                                         c.num_experts_per_tok * c.moe_intermediate_size});
 
+    /* Persistent buffers (live across layers or across forward calls):
+     *   - d_streams:       wide residual streams live across entire layer stack
+     *   - d_moe_routed_in: written pre-mixer and read post-mixer by run_shortcut_moe
+     *   - d_slot_hidden / d_last_logits / d_seen_mask / control buffers */
     eng->d_streams        = eng->alloc_gpu<uint8_t>((size_t)max_T * R * H * (c.residual_in_fp32 ? 4u : 2u));
-    eng->d_x_norm         = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * H);
-    eng->d_mixer_proj     = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * max_proj);
-    eng->d_mixer_tmp      = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * max_tmp);
-    eng->d_mixer_out      = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * H);
-    eng->d_q_buf          = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * q_dim);
-    eng->d_k_buf          = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * c.head_dim);
-    eng->d_v_buf          = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * c.head_dim);
-    if (c.index_topk > 0u) {
-        eng->d_idx_q_in    = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * H);
-        eng->d_idx_q       = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * c.index_num_heads * c.index_head_dim);
-        eng->d_idx_k       = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * c.index_head_dim);
-        eng->d_idx_w       = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * c.index_num_heads);
-        eng->d_sdsa_scores = eng->alloc_gpu<float>((size_t)max_T * eng->opts.max_ctx);
-        eng->d_sdsa_topk   = eng->alloc_gpu<int32_t>((size_t)max_T * c.index_topk);
-        eng->d_sdsa_counts = eng->alloc_gpu<int32_t>(max_T);
-    }
     eng->d_moe_routed_in  = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * H);
-    eng->d_moe_shared_in  = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * H);
-    eng->d_moe_latent_in  = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * c.moe_latent_size);
-    eng->d_moe_latent_out = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * c.moe_latent_size);
-    eng->d_moe_mid        = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * max_mid);
-    eng->d_moe_acc        = eng->alloc_gpu<float>((size_t)max_T * c.moe_latent_size);
-    eng->d_moe_out        = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * H);
-    eng->d_topk_ids       = eng->alloc_gpu<int32_t>((size_t)max_T * c.num_experts_per_tok);
-    eng->d_topk_w         = eng->alloc_gpu<float>((size_t)max_T * c.num_experts_per_tok);
-    eng->d_final_hidden   = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * H);
     eng->d_slot_hidden    = eng->alloc_gpu<__nv_bfloat16>((size_t)eng->opts.max_batch * H);
-    eng->d_logits         = eng->alloc_gpu<float>((size_t)eng->opts.max_batch * 8u * c.vocab_size);
     eng->d_last_logits    = eng->alloc_gpu<float>((size_t)eng->opts.max_batch * c.vocab_size);
     eng->d_token_ids      = eng->alloc_gpu<int32_t>(max_T);
     eng->d_slot_ids       = eng->alloc_gpu<uint32_t>(eng->opts.max_batch);
@@ -2459,8 +2563,146 @@ M5Engine* m5_engine_create(const char* model_dir,
     eng->d_out_tokens     = eng->alloc_gpu<int32_t>(eng->opts.max_batch * 8u);
     eng->seen_mask_words  = (c.vocab_size + 31u) / 32u;
     eng->d_seen_mask      = eng->alloc_gpu<uint32_t>((size_t)eng->opts.max_batch * eng->seen_mask_words);
-    if (eng->d_seen_mask) {
-        cudaMemset(eng->d_seen_mask, 0, (size_t)eng->opts.max_batch * eng->seen_mask_words * sizeof(uint32_t));
+    if (!eng->d_streams || !eng->d_moe_routed_in || !eng->d_slot_hidden || !eng->d_last_logits ||
+        !eng->d_token_ids || !eng->d_slot_ids || !eng->d_positions || !eng->d_seq_lens ||
+        !eng->d_sampling || !eng->d_out_tokens || !eng->d_seen_mask) {
+        m5_engine_free(eng);
+        return nullptr;
+    }
+    cudaMemset(eng->d_seen_mask, 0, (size_t)eng->opts.max_batch * eng->seen_mask_words * sizeof(uint32_t));
+
+    /* Mutually-exclusive 256B-aligned phase workspace arena (d_phase_arena).
+     * Verified disjoint live ranges across ALL paths in m5_engine.cu (prefill,
+     * multimodal vision scatter, decode, verify, eval_logits, and layer debug):
+     *   - Track A (Mixer: GDP & Attention):
+     *       [0 .. attn_keep_end): d_q_buf, d_idx_q, d_idx_w, d_sdsa_topk, d_sdsa_counts
+     *       Branch A1a (QKV/GDP): [attn_keep_end ..): d_x_norm, d_k_buf, d_v_buf, d_mixer_proj, d_mixer_tmp
+     *       Branch A1b (Indexer): [after k/v ..):     d_idx_q_in, d_idx_k (d_mixer_proj already dead)
+     *       Branch A2  (SDSA):    [attn_keep_end ..): d_sdsa_scores (x_norm/k/v/mixer_proj/idx_q_in/idx_k dead)
+     *       Branch A3  (Out):     [0 .. b_mixer_out): d_mixer_out (strictly < off_mixer_tmp and < off_moe_mid)
+     *   - Track B (Dense MLP & Shortcut MoE — strictly after Mixer wide_write):
+     *       [0 .. cur_b):         d_moe_out, d_topk_ids, d_topk_w, d_moe_latent_in,
+     *                             d_moe_latent_out, d_moe_acc, d_moe_shared_in
+     *       [max(cur_b, end(d_x_norm), end(d_mixer_out)) ..): d_moe_mid
+     *   - Track C (Post-Layers — strictly after all layers finish):
+     *       [0 ..):               d_final_hidden, d_logits */
+    {
+        auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
+        auto bump = [&](size_t& cur, size_t bytes) -> size_t {
+            const size_t off = align256(cur);
+            cur = off + bytes;
+            return off;
+        };
+
+        const bool has_sdsa = (c.index_topk > 0u);
+        const size_t b_x_norm         = (size_t)max_T * H * sizeof(__nv_bfloat16);
+        const size_t b_mixer_proj     = (size_t)max_T * max_proj * sizeof(__nv_bfloat16);
+        const size_t b_mixer_tmp      = (size_t)max_T * max_tmp * sizeof(__nv_bfloat16);
+        const size_t b_mixer_out      = (size_t)max_T * H * sizeof(__nv_bfloat16);
+        const size_t b_q_buf          = (size_t)max_T * q_dim * sizeof(__nv_bfloat16);
+        const size_t b_k_buf          = (size_t)max_T * c.head_dim * sizeof(__nv_bfloat16);
+        const size_t b_v_buf          = (size_t)max_T * c.head_dim * sizeof(__nv_bfloat16);
+        const size_t b_idx_q_in       = has_sdsa ? (size_t)max_T * H * sizeof(__nv_bfloat16) : 0u;
+        const size_t b_idx_q          = has_sdsa ? (size_t)max_T * c.index_num_heads * c.index_head_dim * sizeof(__nv_bfloat16) : 0u;
+        const size_t b_idx_k          = has_sdsa ? (size_t)max_T * c.index_head_dim * sizeof(__nv_bfloat16) : 0u;
+        const size_t b_idx_w          = has_sdsa ? (size_t)max_T * c.index_num_heads * sizeof(__nv_bfloat16) : 0u;
+        const size_t b_sdsa_scores    = has_sdsa ? (size_t)max_T * eng->opts.max_ctx * sizeof(float) : 0u;
+        const size_t b_sdsa_topk      = has_sdsa ? (size_t)max_T * c.index_topk * sizeof(int32_t) : 0u;
+        const size_t b_sdsa_counts    = has_sdsa ? (size_t)max_T * sizeof(int32_t) : 0u;
+        const size_t b_moe_shared_in  = (size_t)max_T * H * sizeof(__nv_bfloat16);
+        const size_t b_moe_latent_in  = (size_t)max_T * c.moe_latent_size * sizeof(__nv_bfloat16);
+        const size_t b_moe_latent_out = (size_t)max_T * c.moe_latent_size * sizeof(__nv_bfloat16);
+        const size_t b_moe_mid        = (size_t)max_T * max_mid * sizeof(__nv_bfloat16);
+        const size_t b_moe_acc        = (size_t)max_T * c.moe_latent_size * sizeof(float);
+        const size_t b_moe_out        = (size_t)max_T * H * sizeof(__nv_bfloat16);
+        const size_t b_topk_ids       = (size_t)max_T * c.num_experts_per_tok * sizeof(int32_t);
+        const size_t b_topk_w         = (size_t)max_T * c.num_experts_per_tok * sizeof(float);
+        const size_t b_final_hidden   = (size_t)max_T * H * sizeof(__nv_bfloat16);
+        const size_t b_logits         = (size_t)eng->opts.max_batch * 8u * c.vocab_size * sizeof(float);
+
+        /* Track A: Attention & GDP Mixer */
+        size_t cur_a = 0u;
+        const size_t off_q_buf       = bump(cur_a, b_q_buf);
+        const size_t off_idx_q       = bump(cur_a, b_idx_q);
+        const size_t off_idx_w       = bump(cur_a, b_idx_w);
+        const size_t off_sdsa_topk   = bump(cur_a, b_sdsa_topk);
+        const size_t off_sdsa_counts = bump(cur_a, b_sdsa_counts);
+        const size_t attn_keep_end   = cur_a;
+
+        size_t cur_a1 = attn_keep_end;
+        const size_t off_x_norm = bump(cur_a1, b_x_norm);
+        const size_t off_k_buf  = bump(cur_a1, b_k_buf);
+        const size_t off_v_buf  = bump(cur_a1, b_v_buf);
+
+        size_t cur_a1a = cur_a1;
+        const size_t off_mixer_proj = bump(cur_a1a, b_mixer_proj);
+        const size_t off_mixer_tmp  = bump(cur_a1a, b_mixer_tmp);
+
+        size_t cur_a1b = cur_a1;
+        const size_t off_idx_q_in = bump(cur_a1b, b_idx_q_in);
+        const size_t off_idx_k    = bump(cur_a1b, b_idx_k);
+
+        size_t cur_a2 = attn_keep_end;
+        const size_t off_sdsa_scores = bump(cur_a2, b_sdsa_scores);
+
+        size_t cur_a3 = 0u;
+        const size_t off_mixer_out = bump(cur_a3, b_mixer_out);
+
+        /* Track B: Dense MLP & Shortcut MoE */
+        size_t cur_b = 0u;
+        const size_t off_moe_out        = bump(cur_b, b_moe_out);
+        const size_t off_topk_ids       = bump(cur_b, b_topk_ids);
+        const size_t off_topk_w         = bump(cur_b, b_topk_w);
+        const size_t off_moe_latent_in  = bump(cur_b, b_moe_latent_in);
+        const size_t off_moe_latent_out = bump(cur_b, b_moe_latent_out);
+        const size_t off_moe_acc        = bump(cur_b, b_moe_acc);
+        const size_t off_moe_shared_in  = bump(cur_b, b_moe_shared_in);
+        size_t cur_b_mid = std::max({cur_b, off_x_norm + b_x_norm, off_mixer_out + b_mixer_out});
+        const size_t off_moe_mid = bump(cur_b_mid, b_moe_mid);
+
+        /* Track C: Post-Layers (Final Norm + LM Head + Sampling) */
+        size_t cur_c = 0u;
+        const size_t off_final_hidden = bump(cur_c, b_final_hidden);
+        const size_t off_logits       = bump(cur_c, b_logits);
+
+        const size_t phase_arena_bytes = align256(std::max({cur_a1a, cur_a1b, cur_a2, cur_a3, cur_b_mid, cur_c}));
+        uint8_t* d_phase_arena = eng->alloc_gpu<uint8_t>(phase_arena_bytes);
+        if (!d_phase_arena) {
+            m5_engine_free(eng);
+            return nullptr;
+        }
+        cudaMemset(d_phase_arena, 0, phase_arena_bytes);
+
+        auto arena_ptr = [&](size_t off, size_t bytes) -> uint8_t* {
+            return (bytes > 0u) ? (d_phase_arena + off) : nullptr;
+        };
+
+        eng->d_x_norm         = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_x_norm, b_x_norm));
+        eng->d_mixer_proj     = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_mixer_proj, b_mixer_proj));
+        eng->d_mixer_tmp      = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_mixer_tmp, b_mixer_tmp));
+        eng->d_mixer_out      = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_mixer_out, b_mixer_out));
+        eng->d_q_buf          = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_q_buf, b_q_buf));
+        eng->d_k_buf          = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_k_buf, b_k_buf));
+        eng->d_v_buf          = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_v_buf, b_v_buf));
+        if (has_sdsa) {
+            eng->d_idx_q_in    = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_idx_q_in, b_idx_q_in));
+            eng->d_idx_q       = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_idx_q, b_idx_q));
+            eng->d_idx_k       = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_idx_k, b_idx_k));
+            eng->d_idx_w       = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_idx_w, b_idx_w));
+            eng->d_sdsa_scores = reinterpret_cast<float*>(arena_ptr(off_sdsa_scores, b_sdsa_scores));
+            eng->d_sdsa_topk   = reinterpret_cast<int32_t*>(arena_ptr(off_sdsa_topk, b_sdsa_topk));
+            eng->d_sdsa_counts = reinterpret_cast<int32_t*>(arena_ptr(off_sdsa_counts, b_sdsa_counts));
+        }
+        eng->d_moe_shared_in  = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_moe_shared_in, b_moe_shared_in));
+        eng->d_moe_latent_in  = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_moe_latent_in, b_moe_latent_in));
+        eng->d_moe_latent_out = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_moe_latent_out, b_moe_latent_out));
+        eng->d_moe_mid        = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_moe_mid, b_moe_mid));
+        eng->d_moe_acc        = reinterpret_cast<float*>(arena_ptr(off_moe_acc, b_moe_acc));
+        eng->d_moe_out        = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_moe_out, b_moe_out));
+        eng->d_topk_ids       = reinterpret_cast<int32_t*>(arena_ptr(off_topk_ids, b_topk_ids));
+        eng->d_topk_w         = reinterpret_cast<float*>(arena_ptr(off_topk_w, b_topk_w));
+        eng->d_final_hidden   = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_final_hidden, b_final_hidden));
+        eng->d_logits         = reinterpret_cast<float*>(arena_ptr(off_logits, b_logits));
     }
 
     /* Wave 2 MTP & Wave 3 Vision */
@@ -2478,11 +2720,102 @@ M5Engine* m5_engine_create(const char* model_dir,
     return eng;
 }
 
+bool m5_vmm_ensure_kv_pages_mapped(M5Engine* eng, uint32_t min_pages, cudaStream_t zero_stream) {
+    if (!eng || min_pages == 0u) return true;
+    M5VmmHolder* holder = m5_vmm_lookup(eng);
+    if (!holder || !holder->active) return true;
+    if (min_pages <= holder->mapped_pages.load(std::memory_order_acquire)) return true;
+    if (min_pages > holder->kv_pool_pages) return false;
+
+    std::lock_guard<std::mutex> lk(holder->op_mu);
+    if (min_pages <= holder->mapped_pages.load(std::memory_order_relaxed)) return true;
+
+    auto map_list = [&](const std::vector<sparkles::VmmSlab*>& slabs, size_t req_bytes) -> bool {
+        if (req_bytes == 0u || slabs.empty()) return true;
+        for (sparkles::VmmSlab* slab : slabs) {
+            if (!slab) continue;
+            const size_t before = slab->mapped();
+            if (req_bytes <= before) continue;
+            if (!slab->ensure_mapped(req_bytes, zero_stream)) {
+                std::fprintf(stderr, "[m5_loader] VmmSlab::ensure_mapped(%zu B) failed\n", req_bytes);
+                return false;
+            }
+            const size_t after = slab->mapped();
+            if (after > before) {
+                const size_t delta = after - before;
+                holder->mapped_bytes.fetch_add((uint64_t)delta, std::memory_order_relaxed);
+                eng->gpu_bytes += delta;
+            }
+        }
+        return true;
+    };
+
+    const size_t data_req  = (size_t)min_pages * holder->pg_data_b;
+    const size_t scale_req = (size_t)min_pages * holder->pg_scale_b;
+    const size_t idx_req   = (size_t)min_pages * holder->pg_idx_b;
+    if (!map_list(holder->kv_data_slabs, data_req))   return false;
+    if (!map_list(holder->kv_scale_slabs, scale_req)) return false;
+    if (!map_list(holder->idx_k_slabs, idx_req))      return false;
+
+    holder->mapped_pages.store(min_pages, std::memory_order_release);
+    return true;
+}
+
+bool m5_vmm_ensure_session_kv_mapped(M5Engine* eng, uint32_t sess, uint32_t end_pos, cudaStream_t zero_stream) {
+    if (!eng || sess >= eng->opts.max_batch || end_pos == 0u) return true;
+    M5VmmHolder* holder = m5_vmm_lookup(eng);
+    if (!holder || !holder->active) return true;
+    const uint32_t clamped = std::min(end_pos, eng->opts.max_ctx);
+    const uint32_t need_pages = (clamped + M5_KV_PAGE_TOKENS - 1u) / M5_KV_PAGE_TOKENS;
+    if (need_pages == 0u) return true;
+    if (!eng->opts.paged_kv) {
+        const uint32_t max_phys = std::min(eng->kv_pool_pages, sess * eng->max_pages_per_seq + need_pages);
+        return m5_vmm_ensure_kv_pages_mapped(eng, max_phys, zero_stream);
+    }
+    const int32_t* pt = eng->h_page_tables.data() + (size_t)sess * eng->max_pages_per_seq;
+    const uint32_t limit = std::min(need_pages, eng->max_pages_per_seq);
+    uint32_t max_phys_plus_1 = 0u;
+    for (uint32_t p = 0u; p < limit; ++p) {
+        const int32_t phys = pt[p];
+        if (phys >= 0 && (uint32_t)phys < eng->kv_pool_pages) {
+            const uint32_t end_p = (uint32_t)phys + 1u;
+            if (end_p > max_phys_plus_1) max_phys_plus_1 = end_p;
+        }
+    }
+    return (max_phys_plus_1 > 0u) ? m5_vmm_ensure_kv_pages_mapped(eng, max_phys_plus_1, zero_stream) : true;
+}
+
+bool m5_vmm_is_active(const M5Engine* eng) {
+    const M5VmmHolder* holder = m5_vmm_lookup(eng);
+    return holder && holder->active;
+}
+
+uint64_t m5_vmm_reserved_bytes(const M5Engine* eng) {
+    const M5VmmHolder* holder = m5_vmm_lookup(eng);
+    return holder ? holder->reserved_bytes : 0ull;
+}
+
+uint64_t m5_vmm_mapped_bytes(const M5Engine* eng) {
+    const M5VmmHolder* holder = m5_vmm_lookup(eng);
+    return holder ? holder->mapped_bytes.load(std::memory_order_acquire) : 0ull;
+}
+
 void m5_engine_free(M5Engine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
     if (eng->vision) { m5_vision_destroy(eng->vision); eng->vision = nullptr; }
     if (eng->mtp)    { m5_mtp_destroy(eng->mtp);       eng->mtp = nullptr; }
+    {
+        std::unique_ptr<M5VmmHolder> holder;
+        {
+            std::lock_guard<std::mutex> lk(g_m5_vmm_mu);
+            auto it = g_m5_vmm_map.find(eng);
+            if (it != g_m5_vmm_map.end()) {
+                holder = std::move(it->second);
+                g_m5_vmm_map.erase(it);
+            }
+        }
+    }
     for (const M5Engine::GpuAlloc& a : eng->gpu_allocs) {
         if (!a.ptr) continue;
         if (a.dev != 0) cudaSetDevice(a.dev);
@@ -2600,6 +2933,17 @@ bool m5_engine_serialize_checkpoint(M5Engine* eng,
     std::memcpy(p, snap->gdp_bytes.data(), snap->gdp_bytes.size()); p += snap->gdp_bytes.size();
     if (!snap->mtp_bytes.empty()) { std::memcpy(p, snap->mtp_bytes.data(), snap->mtp_bytes.size()); p += snap->mtp_bytes.size(); }
 
+    if (num_pages > 0u) {
+        if (!pages) return false;
+        uint32_t max_pid = 0u;
+        for (uint32_t i = 0u; i < num_pages; ++i) {
+            const int32_t pid = pages[i];
+            if (pid < 0 || (uint32_t)pid >= eng->kv_pool_pages) return false;
+            if ((uint32_t)pid > max_pid) max_pid = (uint32_t)pid;
+        }
+        if (!m5_vmm_ensure_kv_pages_mapped(eng, max_pid + 1u, nullptr)) return false;
+    }
+
     for (uint32_t i = 0u; i < num_pages; ++i) {
         const int32_t pid = pages[i];
         if (pid < 0 || (uint32_t)pid >= eng->kv_pool_pages) return false;
@@ -2638,6 +2982,17 @@ bool m5_engine_deserialize_checkpoint(M5Engine* eng,
     const size_t idx_b   = kv_page_idx_bytes(eng->cfg);
     const size_t per_pg  = (2u * data_b + 2u * scale_b + idx_b) * eng->num_attn_layers;
     if (payload_bytes != sizeof(hdr) + hdr[4] + hdr[5] + (size_t)num_pages * per_pg) return false;
+
+    if (num_pages > 0u) {
+        if (!dst_pages) return false;
+        uint32_t max_pid = 0u;
+        for (uint32_t i = 0u; i < num_pages; ++i) {
+            const int32_t pid = dst_pages[i];
+            if (pid < 0 || (uint32_t)pid >= eng->kv_pool_pages) return false;
+            if ((uint32_t)pid > max_pid) max_pid = (uint32_t)pid;
+        }
+        if (!m5_vmm_ensure_kv_pages_mapped(eng, max_pid + 1u, nullptr)) return false;
+    }
 
     const uint8_t* p = payload + sizeof(hdr);
     std::memcpy(dst_snap->gdp_bytes.data(), p, hdr[4]); p += hdr[4];
