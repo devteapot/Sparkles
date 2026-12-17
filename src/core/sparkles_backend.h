@@ -75,6 +75,9 @@ struct BackendCapabilities {
     int32_t              image_token_id       = -1;
     uint32_t             vision_spatial_merge = 2u;
 
+    /* Recommended default sampling hints (applied only when omitted by caller) */
+    float                default_min_p        = 0.0f;
+
     bool is_eos_token(int32_t tok) const {
         for (int32_t id : eos_token_ids) {
             if (tok == id) return true;

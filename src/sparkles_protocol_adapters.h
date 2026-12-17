@@ -255,6 +255,16 @@ static inline void apply_qwen4_card_defaults(SamplingParams& sp,
     }
 }
 
+/* Apply backend-recommended default sampling hints ONLY to omitted parameters
+ * (e.g. Mistral 5 production default min_p = 0.005 when caller omits min_p). */
+static inline void apply_backend_sampling_defaults(SamplingParams& sp,
+                                                   const SamplingPresenceFlags& flags,
+                                                   float backend_default_min_p) {
+    if (!flags.has_min_p && backend_default_min_p > 0.0f && backend_default_min_p < 1.0f) {
+        sp.min_p = backend_default_min_p;
+    }
+}
+
 static inline bool parse_sampling_preset_flag(const JsonValue& body,
                                               bool server_card_defaults,
                                               bool& use_card_defaults,
