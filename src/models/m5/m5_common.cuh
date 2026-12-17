@@ -66,17 +66,100 @@ __device__ __forceinline__ float wide_retention_factor(float retention_logit, fl
     return 1.0f - max_forget * fast_sigmoid_f32(-retention_logit);
 }
 
-/* Portable hardware E4M3 FP8 -> FP32 (works on CUDA 13.0-13.5 and sm_100a/sm_103a/sm_120a/sm_121a). */
+/* Portable hardware E4M3 FP8 -> FP32 (native SM121 cvt.rn.bf16x2.e4m3x2, bit-exact, zero F2F). */
 __device__ __forceinline__ float m5_e4m3_to_f32(uint8_t b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    return e4m3_to_f32(b);
+#else
     const __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)b, __NV_E4M3);
     return __half2float(__half(hr));
+#endif
 }
 
 /* Unpack 2 E2M1 FP4 nibbles from one packed uint8 byte -> float2 (lo, hi).
- * Uses Blackwell hardware cvt.rn.f16x2.e2m1x2 (PTX 8.7+, CUDA 13.0-13.5, sm_100a/103a/120a/121a). */
+ * Uses native SM121 cvt.rn.bf16x2.e2m1x2 (bit-exact, zero F2F). */
 __device__ __forceinline__ float2 m5_fp4x2_to_f32x2(uint8_t packed) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    return fp4x2_to_f32x2(packed);
+#else
     const __half2_raw h2 = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)packed, __NV_E2M1);
     return __half22float2(__half2(h2));
+#endif
+}
+
+/* Vectorized BF16x4 (uint2 = 8B) FMA into FP32 accumulator (zero F2F). */
+__device__ __forceinline__ float m5_bf16x4_fma_f32(float acc, const uint2& x2, const uint2& w2) {
+    acc = fmaf(bf16x2_lo_f32(x2.x), bf16x2_lo_f32(w2.x), acc);
+    acc = fmaf(bf16x2_hi_f32(x2.x), bf16x2_hi_f32(w2.x), acc);
+    acc = fmaf(bf16x2_lo_f32(x2.y), bf16x2_lo_f32(w2.y), acc);
+    acc = fmaf(bf16x2_hi_f32(x2.y), bf16x2_hi_f32(w2.y), acc);
+    return acc;
+}
+
+/* Vectorized BF16x8 (uint4 = 16B) FMA into FP32 accumulator (zero F2F). */
+__device__ __forceinline__ float m5_bf16x8_fma_f32(float acc, const uint4& x4, const uint4& w4) {
+    acc = fmaf(bf16x2_lo_f32(x4.x), bf16x2_lo_f32(w4.x), acc);
+    acc = fmaf(bf16x2_hi_f32(x4.x), bf16x2_hi_f32(w4.x), acc);
+    acc = fmaf(bf16x2_lo_f32(x4.y), bf16x2_lo_f32(w4.y), acc);
+    acc = fmaf(bf16x2_hi_f32(x4.y), bf16x2_hi_f32(w4.y), acc);
+    acc = fmaf(bf16x2_lo_f32(x4.z), bf16x2_lo_f32(w4.z), acc);
+    acc = fmaf(bf16x2_hi_f32(x4.z), bf16x2_hi_f32(w4.z), acc);
+    acc = fmaf(bf16x2_lo_f32(x4.w), bf16x2_lo_f32(w4.w), acc);
+    acc = fmaf(bf16x2_hi_f32(x4.w), bf16x2_hi_f32(w4.w), acc);
+    return acc;
+}
+
+/* Vectorized E4M3x4 (uint32_t) dot BF16x4 (2x uint32_t) FMA into FP32 accumulator. */
+__device__ __forceinline__ float m5_e4m3x4_bf16x4_fma(
+    float acc, uint32_t qw, uint32_t x01, uint32_t x23)
+{
+    uint32_t w01, w23;
+    e4m3x4_to_bf16x2x2_sm121(qw, w01, w23);
+    acc = fmaf(bf16x2_lo_f32(w01), bf16x2_lo_f32(x01), acc);
+    acc = fmaf(bf16x2_hi_f32(w01), bf16x2_hi_f32(x01), acc);
+    acc = fmaf(bf16x2_lo_f32(w23), bf16x2_lo_f32(x23), acc);
+    acc = fmaf(bf16x2_hi_f32(w23), bf16x2_hi_f32(x23), acc);
+    return acc;
+}
+
+/* Vectorized E4M3x16 (1x uint4 = 16B) dot BF16x16 (2x uint4 = 32B) FMA into FP32 accumulator. */
+__device__ __forceinline__ float m5_e4m3x16_bf16x16_fma(
+    float acc, const uint4& w16, const uint4& x0, const uint4& x1)
+{
+    acc = m5_e4m3x4_bf16x4_fma(acc, w16.x, x0.x, x0.y);
+    acc = m5_e4m3x4_bf16x4_fma(acc, w16.y, x0.z, x0.w);
+    acc = m5_e4m3x4_bf16x4_fma(acc, w16.z, x1.x, x1.y);
+    acc = m5_e4m3x4_bf16x4_fma(acc, w16.w, x1.z, x1.w);
+    return acc;
+}
+
+/* Vectorized E2M1x8 (uint32_t = 4 packed bytes) dot BF16x8 (1x uint4 = 16B) FMA into FP32 acc. */
+__device__ __forceinline__ float m5_e2m1x8_bf16x8_fma(
+    float acc, uint32_t packed8, const uint4& x8)
+{
+    uint32_t w0, w1, w2, w3;
+    e2m1x8_to_bf16x2x4_sm121(packed8, w0, w1, w2, w3);
+    acc = fmaf(bf16x2_lo_f32(w0), bf16x2_lo_f32(x8.x), acc);
+    acc = fmaf(bf16x2_hi_f32(w0), bf16x2_hi_f32(x8.x), acc);
+    acc = fmaf(bf16x2_lo_f32(w1), bf16x2_lo_f32(x8.y), acc);
+    acc = fmaf(bf16x2_hi_f32(w1), bf16x2_hi_f32(x8.y), acc);
+    acc = fmaf(bf16x2_lo_f32(w2), bf16x2_lo_f32(x8.z), acc);
+    acc = fmaf(bf16x2_hi_f32(w2), bf16x2_hi_f32(x8.z), acc);
+    acc = fmaf(bf16x2_lo_f32(w3), bf16x2_lo_f32(x8.w), acc);
+    acc = fmaf(bf16x2_hi_f32(w3), bf16x2_hi_f32(x8.w), acc);
+    return acc;
+}
+
+/* Vectorized E2M1x32 (1x uint4 = 16B = 1 MXFP4 block-32) dot BF16x32 at xv[0..3]. */
+__device__ __forceinline__ float m5_e2m1x32_bf16x32_dot_ptr(
+    const uint4& w32, const uint4* __restrict__ xv)
+{
+    float blk = 0.0f;
+    blk = m5_e2m1x8_bf16x8_fma(blk, w32.x, xv[0]);
+    blk = m5_e2m1x8_bf16x8_fma(blk, w32.y, xv[1]);
+    blk = m5_e2m1x8_bf16x8_fma(blk, w32.z, xv[2]);
+    blk = m5_e2m1x8_bf16x8_fma(blk, w32.w, xv[3]);
+    return blk;
 }
 
 /* Encode one float value in [-6, 6] to 4-bit E2M1 nibble (nearest-even). */

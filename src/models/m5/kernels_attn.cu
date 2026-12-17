@@ -24,6 +24,25 @@ namespace {
  * 1. Paged KV & SDSA Indexer Key Cache Writes
  * ============================================================================ */
 
+__device__ __forceinline__ void copy_bf16_vec_u4(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    uint32_t dim)
+{
+    if (((dim & 7u) == 0u) && ((((uintptr_t)src | (uintptr_t)dst) & 15u) == 0u)) {
+        const uint32_t vdim = dim >> 3;
+        const uint4* sv = reinterpret_cast<const uint4*>(src);
+        uint4*       dv = reinterpret_cast<uint4*>(dst);
+        for (uint32_t i = threadIdx.x; i < vdim; i += blockDim.x) {
+            dv[i] = sv[i];
+        }
+    } else {
+        for (uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+            dst[d] = src[d];
+        }
+    }
+}
+
 __device__ __forceinline__ void write_kv_vec(
     const __nv_bfloat16* __restrict__ src,
     void* __restrict__ dst_pool,
@@ -35,9 +54,7 @@ __device__ __forceinline__ void write_kv_vec(
 {
     if (!kv_fp8) {
         __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(dst_pool) + slot_elem_offset;
-        for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
-            dst[d] = src[d];
-        }
+        copy_bf16_vec_u4(src, dst, head_dim);
     } else {
         /* Group-32 FP8 E4M3 quantization: 1 warp per 32 dims */
         uint8_t* dst = reinterpret_cast<uint8_t*>(dst_pool) + slot_elem_offset;
@@ -89,11 +106,7 @@ __global__ void k_kv_write_prefill(
     write_kv_vec(v_in + (uint64_t)t * head_dim, v_cache_pool, v_scale_pool, elem_off, scale_off, head_dim, kv_fp8);
 
     if (idx_k_in && idx_k_pool) {
-        const __nv_bfloat16* isrc = idx_k_in + (uint64_t)t * index_dim;
-        __nv_bfloat16* idst = idx_k_pool + slot_idx * index_dim;
-        for (uint32_t d = threadIdx.x; d < index_dim; d += blockDim.x) {
-            idst[d] = isrc[d];
-        }
+        copy_bf16_vec_u4(idx_k_in + (uint64_t)t * index_dim, idx_k_pool + slot_idx * index_dim, index_dim);
     }
 }
 
@@ -131,11 +144,7 @@ __global__ void k_kv_write_decode_batch(
     write_kv_vec(v_in + (uint64_t)b * head_dim, v_cache_pool, v_scale_pool, elem_off, scale_off, head_dim, kv_fp8);
 
     if (idx_k_in && idx_k_pool) {
-        const __nv_bfloat16* isrc = idx_k_in + (uint64_t)b * index_dim;
-        __nv_bfloat16* idst = idx_k_pool + slot_idx * index_dim;
-        for (uint32_t d = threadIdx.x; d < index_dim; d += blockDim.x) {
-            idst[d] = isrc[d];
-        }
+        copy_bf16_vec_u4(idx_k_in + (uint64_t)b * index_dim, idx_k_pool + slot_idx * index_dim, index_dim);
     }
 }
 
@@ -143,7 +152,7 @@ __global__ void k_kv_write_decode_batch(
  * 2. SDSA Single-Head 128-Dim Indexer Scoring & Exact Top-K Selection
  * ============================================================================ */
 
-__global__ void k_sdsa_score_rows(
+__global__ void __launch_bounds__(128) k_sdsa_score_rows(
     const __nv_bfloat16* __restrict__ idx_q,
     const __nv_bfloat16* __restrict__ idx_k_pool,
     const __nv_bfloat16* __restrict__ idx_w,
@@ -176,13 +185,23 @@ __global__ void k_sdsa_score_rows(
     const int32_t  pp  = page_table[lp];
 
     const __nv_bfloat16* k_row = idx_k_pool + ((uint64_t)pp * page_tokens + off) * index_dim;
+    const bool vec4_ok = ((index_dim & 3u) == 0u) && ((((uintptr_t)idx_q | (uintptr_t)k_row) & 7u) == 0u);
+    const uint32_t vdim = index_dim >> 2;
 
     if (idx_w == nullptr && index_n_heads <= 1u) {
         /* Single-head SDSA dot product */
         const __nv_bfloat16* q_row = idx_q + (uint64_t)t * index_dim;
         float dot = 0.0f;
-        for (uint32_t d = lane; d < index_dim; d += 32u) {
-            dot += __bfloat162float(q_row[d]) * __bfloat162float(k_row[d]);
+        if (vec4_ok) {
+            const uint2* qv = reinterpret_cast<const uint2*>(q_row);
+            const uint2* kv = reinterpret_cast<const uint2*>(k_row);
+            for (uint32_t vi = lane; vi < vdim; vi += 32u) {
+                dot = m5_bf16x4_fma_f32(dot, qv[vi], kv[vi]);
+            }
+        } else {
+            for (uint32_t d = lane; d < index_dim; d += 32u) {
+                dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(k_row[d]), dot);
+            }
         }
         dot = warp_sum(dot);
         if (lane == 0u) {
@@ -190,21 +209,36 @@ __global__ void k_sdsa_score_rows(
         }
     } else {
         /* Multi-head DSA Lightning Indexer (Mistral 5 / DeepSeek-V3.2):
-         *   score(t, s) = sum_{h=0..H_idx-1} max(q[t, h] . k[s], 0) * w[t, h] * (D * H_idx)^(-0.5) */
+         *   score(t, s) = sum_{h=0..H_idx-1} max(q[t, h] . k[s], 0) * w[t, h] * (D * H_idx)^(-0.5)
+         * For D <= 128 (4 BF16/lane), cache k[s] ONCE in registers across all H_idx heads! */
         const float w_scale = rsqrtf((float)index_dim * (float)index_n_heads);
         const __nv_bfloat16* q_base = idx_q + (uint64_t)t * index_n_heads * index_dim;
         const __nv_bfloat16* w_base = idx_w + (uint64_t)t * index_n_heads;
         float total = 0.0f;
-        for (uint32_t h = 0u; h < index_n_heads; ++h) {
-            const __nv_bfloat16* q_row = q_base + (uint64_t)h * index_dim;
-            float dot = 0.0f;
-            for (uint32_t d = lane; d < index_dim; d += 32u) {
-                dot += __bfloat162float(q_row[d]) * __bfloat162float(k_row[d]);
+        if (vec4_ok && vdim <= 32u) {
+            const uint2* kv = reinterpret_cast<const uint2*>(k_row);
+            const uint2  k2 = (lane < vdim) ? kv[lane] : make_uint2(0u, 0u);
+            for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                const uint2* qv = reinterpret_cast<const uint2*>(q_base + (uint64_t)h * index_dim);
+                float dot = (lane < vdim) ? m5_bf16x4_fma_f32(0.0f, qv[lane], k2) : 0.0f;
+                dot = warp_sum(dot);
+                if (lane == 0u) {
+                    const float gate = __bfloat162float(w_base[h]) * w_scale;
+                    total = fmaf(fmaxf(dot, 0.0f), gate, total);
+                }
             }
-            dot = warp_sum(dot);
-            if (lane == 0u) {
-                const float gate = __bfloat162float(w_base[h]) * w_scale;
-                total += fmaxf(dot, 0.0f) * gate;
+        } else {
+            for (uint32_t h = 0u; h < index_n_heads; ++h) {
+                const __nv_bfloat16* q_row = q_base + (uint64_t)h * index_dim;
+                float dot = 0.0f;
+                for (uint32_t d = lane; d < index_dim; d += 32u) {
+                    dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(k_row[d]), dot);
+                }
+                dot = warp_sum(dot);
+                if (lane == 0u) {
+                    const float gate = __bfloat162float(w_base[h]) * w_scale;
+                    total = fmaf(fmaxf(dot, 0.0f), gate, total);
+                }
             }
         }
         if (lane == 0u) {
@@ -338,7 +372,7 @@ __device__ __forceinline__ float load_kv_elem(
     }
 }
 
-__global__ void k_nope_mqa_attn(
+__global__ void __launch_bounds__(256) k_nope_mqa_attn(
     const __nv_bfloat16* __restrict__ q_in,
     const void* __restrict__ k_cache_pool,
     const void* __restrict__ v_cache_pool,

@@ -37,12 +37,39 @@ __device__ __forceinline__ float conv4_step_silu(
     const __nv_bfloat16* __restrict__ w_row, /* [conv_k] */
     uint32_t conv_k)
 {
+    if (conv_k == 4u) {
+        const __nv_bfloat16 s0 = state_row[0];
+        const __nv_bfloat16 s1 = state_row[1];
+        const __nv_bfloat16 s2 = state_row[2];
+        float w0, w1, w2, w3;
+        if ((((uintptr_t)w_row) & 7u) == 0u) {
+            const uint2 w4 = *reinterpret_cast<const uint2*>(w_row);
+            w0 = bf16x2_lo_f32(w4.x);
+            w1 = bf16x2_hi_f32(w4.x);
+            w2 = bf16x2_lo_f32(w4.y);
+            w3 = bf16x2_hi_f32(w4.y);
+        } else {
+            w0 = __bfloat162float(w_row[0]);
+            w1 = __bfloat162float(w_row[1]);
+            w2 = __bfloat162float(w_row[2]);
+            w3 = __bfloat162float(w_row[3]);
+        }
+        float acc = __bfloat162float(s0) * w0;
+        acc = fmaf(__bfloat162float(s1), w1, acc);
+        acc = fmaf(__bfloat162float(s2), w2, acc);
+        acc = fmaf(x_cur, w3, acc);
+        state_row[0] = s1;
+        state_row[1] = s2;
+        state_row[2] = __float2bfloat16_rn(x_cur);
+        return fast_silu_f32(acc);
+    }
+
     const uint32_t slen = conv_k - 1u;
     float acc = 0.0f;
     for (uint32_t j = 0u; j < slen; ++j) {
-        acc += __bfloat162float(state_row[j]) * __bfloat162float(w_row[j]);
+        acc = fmaf(__bfloat162float(state_row[j]), __bfloat162float(w_row[j]), acc);
     }
-    acc += x_cur * __bfloat162float(w_row[slen]);
+    acc = fmaf(x_cur, __bfloat162float(w_row[slen]), acc);
     /* Shift ring/history left by 1 and push x_cur */
     for (uint32_t j = 0u; j + 1u < slen; ++j) {
         state_row[j] = state_row[j + 1u];
@@ -56,9 +83,9 @@ __device__ __forceinline__ float conv4_step_silu(
 /* Fused per-(slot, head) GDP recurrence + conv1d + L2 norm + Mamba2 gated RMSNorm.
  * Grid:  (n_heads, B)
  * Block: 64 threads (1 thread per v-channel when head_dim == 64; strided loop if head_dim != 64).
- * Dynamic SMEM: (key_head_dim * head_dim + key_head_dim + 64) * sizeof(float)
+ * Dynamic SMEM: (key_head_dim * head_dim + key_head_dim + head_dim + 32) * sizeof(float)
  *   For D_k=128, D_v=64 -> 8384 floats = 33.5 KiB/CTA (0 spills, 2+ CTAs/SM on SM121). */
-__global__ void k_gdp_fused_recurrence(
+__global__ void __launch_bounds__(64) k_gdp_fused_recurrence(
     const __nv_bfloat16* __restrict__ proj_all,
     const __nv_bfloat16* __restrict__ conv_w,
     const float* __restrict__ A_log,
@@ -102,16 +129,28 @@ __global__ void k_gdp_fused_recurrence(
     float* slot_ssm = ssm_state_pool
                     + ((uint64_t)slot * n_heads + h) * (uint64_t)key_head_dim * head_dim;
 
-    /* 1. Load initial FP32 recurrent state S[D_k, D_v] into SMEM once for all T_per_slot tokens. */
+    /* 1. Load initial FP32 recurrent state S[D_k, D_v] into SMEM once (128-bit float4 coalesced). */
     const uint32_t state_elems = key_head_dim * head_dim;
-    for (uint32_t idx = tid; idx < state_elems; idx += blockDim.x) {
-        s_state[idx] = slot_ssm[idx];
+    const bool     state_vec4  = ((state_elems & 3u) == 0u) && (((uintptr_t)slot_ssm & 15u) == 0u);
+    const bool     k_vec4      = ((key_head_dim & 3u) == 0u) && (((uintptr_t)s_qk & 15u) == 0u);
+    if (state_vec4) {
+        const uint32_t state_f4 = state_elems >> 2;
+        const float4* src_f4 = reinterpret_cast<const float4*>(slot_ssm);
+        float4*       dst_f4 = reinterpret_cast<float4*>(s_state);
+        for (uint32_t idx = tid; idx < state_f4; idx += blockDim.x) {
+            dst_f4[idx] = src_f4[idx];
+        }
+    } else {
+        for (uint32_t idx = tid; idx < state_elems; idx += blockDim.x) {
+            s_state[idx] = slot_ssm[idx];
+        }
     }
     __syncthreads();
 
-    const float a_amp     = expf(A_log[h]);
-    const float dt_b      = dt_bias[h];
-    const float qk_scale  = rsqrtf((float)key_head_dim);
+    const float a_amp        = expf(A_log[h]);
+    const float dt_b         = dt_bias[h];
+    const float qk_scale     = rsqrtf((float)key_head_dim);
+    const float inv_head_dim = fast_rcp_f32((float)head_dim);
 
     /* 2. Process T_per_slot consecutive tokens for this (slot, head). */
     for (uint32_t t = 0u; t < T_per_slot; ++t) {
@@ -124,11 +163,23 @@ __global__ void k_gdp_fused_recurrence(
         if (has_g_clamp && log_g < g_clamp_val) log_g = g_clamp_val;
         const float decay = expf(log_g);
 
-        /* Scale state S *= decay */
-        for (uint32_t idx = tid; idx < state_elems; idx += blockDim.x) {
-            s_state[idx] *= decay;
+        /* When num_householder == 0, apply decay explicitly; otherwise fuse into u == 0! */
+        if (num_householder == 0u) {
+            if (state_vec4) {
+                const uint32_t state_f4 = state_elems >> 2;
+                float4* st_f4 = reinterpret_cast<float4*>(s_state);
+                for (uint32_t idx = tid; idx < state_f4; idx += blockDim.x) {
+                    float4 sv = st_f4[idx];
+                    sv.x *= decay; sv.y *= decay; sv.z *= decay; sv.w *= decay;
+                    st_f4[idx] = sv;
+                }
+            } else {
+                for (uint32_t idx = tid; idx < state_elems; idx += blockDim.x) {
+                    s_state[idx] *= decay;
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         /* 2b. Householder delta-rule updates: u = 0 .. num_householder - 1 */
         for (uint32_t u = 0u; u < num_householder; ++u) {
@@ -143,7 +194,7 @@ __global__ void k_gdp_fused_recurrence(
                 const float ck = conv4_step_silu(
                     xk, slot_conv + (uint64_t)ch * slen, conv_w + (uint64_t)ch * conv_k, conv_k);
                 s_qk[k] = ck;
-                k_sq += ck * ck;
+                k_sq = fmaf(ck, ck, k_sq);
             }
             const float k_inv = rsqrtf(block_sum(k_sq, s_red) + M5_GDP_L2_EPS);
             for (uint32_t k = tid; k < key_head_dim; k += blockDim.x) {
@@ -160,18 +211,46 @@ __global__ void k_gdp_fused_recurrence(
             }
             __syncthreads();
 
-            /* Rank-1 delta update per v-column:
-             *   pred[v] = sum_k s_qk[k] * S[k, v]
-             *   delta[v] = beta_u * (s_v[v] - pred[v])
-             *   S[k, v] += s_qk[k] * delta[v] */
-            for (uint32_t v = tid; v < head_dim; v += blockDim.x) {
-                float pred = 0.0f;
-                for (uint32_t k = 0u; k < key_head_dim; ++k) {
-                    pred += s_qk[k] * s_state[k * head_dim + v];
+            /* Rank-1 delta update per v-column (with fused decay on u == 0):
+             *   S_dec[k, v] = (u == 0 ? decay : 1) * S[k, v]
+             *   pred[v]     = sum_k s_qk[k] * S_dec[k, v]
+             *   delta[v]    = beta_u * (s_v[v] - pred[v])
+             *   S[k, v]     = S_dec[k, v] + s_qk[k] * delta[v] */
+            const float u_decay = (u == 0u) ? decay : 1.0f;
+            if (k_vec4) {
+                const uint32_t k_f4 = key_head_dim >> 2;
+                const float4* qk_f4 = reinterpret_cast<const float4*>(s_qk);
+                for (uint32_t v = tid; v < head_dim; v += blockDim.x) {
+                    float pred = 0.0f;
+                    float* s_col = s_state + v;
+                    for (uint32_t kf = 0u; kf < k_f4; ++kf) {
+                        const float4 qk = qk_f4[kf];
+                        const uint32_t off0 = (kf << 2) * head_dim;
+                        pred = fmaf(qk.x, s_col[off0]                    * u_decay, pred);
+                        pred = fmaf(qk.y, s_col[off0 + head_dim]         * u_decay, pred);
+                        pred = fmaf(qk.z, s_col[off0 + 2u * head_dim]    * u_decay, pred);
+                        pred = fmaf(qk.w, s_col[off0 + 3u * head_dim]    * u_decay, pred);
+                    }
+                    const float delta = beta_u * (s_v[v] - pred);
+                    for (uint32_t kf = 0u; kf < k_f4; ++kf) {
+                        const float4 qk = qk_f4[kf];
+                        const uint32_t off0 = (kf << 2) * head_dim;
+                        s_col[off0]                 = fmaf(s_col[off0],                 u_decay, qk.x * delta);
+                        s_col[off0 + head_dim]      = fmaf(s_col[off0 + head_dim],      u_decay, qk.y * delta);
+                        s_col[off0 + 2u * head_dim] = fmaf(s_col[off0 + 2u * head_dim], u_decay, qk.z * delta);
+                        s_col[off0 + 3u * head_dim] = fmaf(s_col[off0 + 3u * head_dim], u_decay, qk.w * delta);
+                    }
                 }
-                const float delta = beta_u * (s_v[v] - pred);
-                for (uint32_t k = 0u; k < key_head_dim; ++k) {
-                    s_state[k * head_dim + v] += s_qk[k] * delta;
+            } else {
+                for (uint32_t v = tid; v < head_dim; v += blockDim.x) {
+                    float pred = 0.0f;
+                    for (uint32_t k = 0u; k < key_head_dim; ++k) {
+                        pred = fmaf(s_qk[k], s_state[k * head_dim + v] * u_decay, pred);
+                    }
+                    const float delta = beta_u * (s_v[v] - pred);
+                    for (uint32_t k = 0u; k < key_head_dim; ++k) {
+                        s_state[k * head_dim + v] = fmaf(s_state[k * head_dim + v], u_decay, s_qk[k] * delta);
+                    }
                 }
             }
             __syncthreads();
@@ -186,11 +265,11 @@ __global__ void k_gdp_fused_recurrence(
             const float cq = conv4_step_silu(
                 xq, slot_conv + (uint64_t)ch * slen, conv_w + (uint64_t)ch * conv_k, conv_k);
             s_qk[k] = cq;
-            q_sq += cq * cq;
+            q_sq = fmaf(cq, cq, q_sq);
         }
-        const float q_inv = rsqrtf(block_sum(q_sq, s_red) + M5_GDP_L2_EPS);
+        const float q_scale = rsqrtf(block_sum(q_sq, s_red) + M5_GDP_L2_EPS) * qk_scale;
         for (uint32_t k = tid; k < key_head_dim; k += blockDim.x) {
-            s_qk[k] *= q_inv * qk_scale;
+            s_qk[k] *= q_scale;
         }
         __syncthreads();
 
@@ -201,16 +280,30 @@ __global__ void k_gdp_fused_recurrence(
         float z_sq = 0.0f;
         for (uint32_t v = tid; v < head_dim; v += blockDim.x) {
             float o_val = 0.0f;
-            for (uint32_t k = 0u; k < key_head_dim; ++k) {
-                o_val += s_qk[k] * s_state[k * head_dim + v];
+            if (k_vec4) {
+                const uint32_t k_f4 = key_head_dim >> 2;
+                const float4* qk_f4 = reinterpret_cast<const float4*>(s_qk);
+                const float*  s_col = s_state + v;
+                for (uint32_t kf = 0u; kf < k_f4; ++kf) {
+                    const float4 qk = qk_f4[kf];
+                    const uint32_t off0 = (kf << 2) * head_dim;
+                    o_val = fmaf(qk.x, s_col[off0],                 o_val);
+                    o_val = fmaf(qk.y, s_col[off0 + head_dim],      o_val);
+                    o_val = fmaf(qk.z, s_col[off0 + 2u * head_dim], o_val);
+                    o_val = fmaf(qk.w, s_col[off0 + 3u * head_dim], o_val);
+                }
+            } else {
+                for (uint32_t k = 0u; k < key_head_dim; ++k) {
+                    o_val = fmaf(s_qk[k], s_state[k * head_dim + v], o_val);
+                }
             }
             const float o_bf16 = __bfloat162float(__float2bfloat16_rn(o_val));
             const float gate_v = __bfloat162float(row[h * head_dim + v]);
             const float zv     = o_bf16 * fast_silu_f32(gate_v);
             s_v[v] = zv;
-            z_sq += zv * zv;
+            z_sq = fmaf(zv, zv, z_sq);
         }
-        const float z_inv = rsqrtf(block_sum(z_sq, s_red) * fast_rcp_f32((float)head_dim) + norm_eps);
+        const float z_inv = rsqrtf(block_sum(z_sq, s_red) * inv_head_dim + norm_eps);
         __nv_bfloat16* dst = out_normed + tok_idx * V_dim + h * head_dim;
         for (uint32_t v = tid; v < head_dim; v += blockDim.x) {
             const float nw = __bfloat162float(norm_w[h * head_dim + v]);
@@ -219,9 +312,18 @@ __global__ void k_gdp_fused_recurrence(
         __syncthreads();
     }
 
-    /* 3. Write final FP32 recurrent state back to global memory once. */
-    for (uint32_t idx = tid; idx < state_elems; idx += blockDim.x) {
-        slot_ssm[idx] = s_state[idx];
+    /* 3. Write final FP32 recurrent state back to global memory once (128-bit float4 coalesced). */
+    if (state_vec4) {
+        const uint32_t state_f4 = state_elems >> 2;
+        const float4* src_f4 = reinterpret_cast<const float4*>(s_state);
+        float4*       dst_f4 = reinterpret_cast<float4*>(slot_ssm);
+        for (uint32_t idx = tid; idx < state_f4; idx += blockDim.x) {
+            dst_f4[idx] = src_f4[idx];
+        }
+    } else {
+        for (uint32_t idx = tid; idx < state_elems; idx += blockDim.x) {
+            slot_ssm[idx] = s_state[idx];
+        }
     }
 }
 
