@@ -33,6 +33,24 @@ compute-sanitizer --tool synccheck --error-exitcode 1 ./build/test_<slug>_parity
 compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 1 ./build/test_<slug>_parity
 ```
 
+### UMA-safe `racecheck` rule on 119.6 GiB GB10
+
+Never run unfiltered `compute-sanitizer --tool racecheck` on full resident multi-10B weights on GB10 (`119.6 GiB` UMA). Resident weights of `40+ GiB` plus `75+ GiB` of `racecheck` shared-memory shadow tracking tables exceed total unified RAM and trigger the Linux OOM killer.
+
+Keep peak UMA below `80 GiB` with two bounded modes:
+
+1. **Synthetic unit tests (`< 2 GiB` UMA).** Run full unfiltered `racecheck` on small-weight binaries: `build/test_engine_parity`, `build/test_serving_engine`, and `build/test_<slug>_parity`.
+2. **Real model weights.** To cover a specific new or modified kernel in `build/<slug>_engine`, filter with `--kernel-name kns=<kernel_substr>`. Pair the filter with short context and decode lengths (`--max-ctx 2048`, `--prefill-chunk 512`, and `--max-tokens` from `1` to `8`, plus disk offload flags such as `--ple-disk` when supported) so peak UMA stays below `80 GiB`:
+
+```bash
+compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 1 \
+  --kernel-name kns=<kernel_substr> \
+  ./build/<slug>_engine --model <canonical_model_path> \
+  --max-ctx 2048 --prefill-chunk 512 --max-tokens 8 --token-ids 1,2,3,4
+```
+
+For Qwen4-35B-A3B on GB10, also pass `--ple-fp8-file models/qwen4_ple_fp8.bin --ple-disk --kv-nvfp4 --indexer-fp8 --gdn-state-bf16` as shown in [../../../../docs/TESTING.md](../../../../docs/TESTING.md).
+
 Release acceptance requires `0` errors, `0` leaked bytes, and `0` shared-memory race hazards. See [../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md](../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md) for triage workflows.
 
 ## 3. FP32 exact layer-probe parity diagnostics
