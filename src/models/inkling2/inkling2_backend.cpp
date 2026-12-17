@@ -93,6 +93,11 @@ public:
         f.push_back(HealthField::make_u64("loop_passes", INK2_LOOP_PASSES));
         f.push_back(HealthField::make_bool("suffix_spec", inkling2_engine_use_suffix(eng_)));
         f.push_back(HealthField::make_u64("lazy_graph_captures", inkling2_engine_lazy_graph_captures(eng_)));
+        f.push_back(HealthField::make_bool("vmm_active", inkling2_engine_vmm_active(eng_)));
+        f.push_back(HealthField::make_double("vmm_reserved_mb",
+            (double)inkling2_engine_vmm_reserved_bytes(eng_) / (1024.0 * 1024.0)));
+        f.push_back(HealthField::make_double("vmm_mapped_mb",
+            (double)inkling2_engine_vmm_mapped_bytes(eng_) / (1024.0 * 1024.0)));
         const auto& svecs = inkling2_engine_steering_vectors(eng_);
         if (!svecs.empty()) {
             f.push_back(HealthField::make_u64("steering_num_layers", svecs[0].num_layers));
