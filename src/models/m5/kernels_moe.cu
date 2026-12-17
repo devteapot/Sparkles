@@ -18,6 +18,32 @@
 
 namespace sparkles {
 namespace m5 {
+
+/* Defined in kernels_prefill.cu (token-grouped SM121 HMMA.16816 MXFP4 MoE & cuBLASLt router prefill). */
+bool try_launch_m5_routed_experts_mxfp4_prefill_tc(
+    const __nv_bfloat16* x_latent,
+    const M5ExpertWeights& experts,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    __nv_bfloat16* out_latent,
+    __nv_bfloat16* mid_scratch,
+    float* acc_scratch,
+    uint32_t T, uint32_t top_k,
+    float clamp_val,
+    cudaStream_t stream);
+
+bool try_launch_m5_moe_router_prefill_tc(
+    const __nv_bfloat16* x_routed,
+    const __nv_bfloat16* gate_w_bf16,
+    const float* gate_w_fp32,
+    const float* e_score_bias,
+    int32_t* topk_ids,
+    float* topk_weights,
+    uint32_t T, uint32_t H, uint32_t E, uint32_t top_k,
+    float routed_scale,
+    M5RouterBiasSpace bias_space,
+    cudaStream_t stream);
+
 namespace {
 
 /* ============================================================================
@@ -771,6 +797,12 @@ void launch_m5_moe_router(
     cudaStream_t stream)
 {
     if (T == 0u || E == 0u || top_k == 0u) return;
+    if (T >= 16u && try_launch_m5_moe_router_prefill_tc(
+            x_routed, gate_w, gate_w_fp32, e_score_bias,
+            topk_ids, topk_weights, T, H, E, top_k,
+            routed_scale, bias_space, stream)) {
+        return;
+    }
     const size_t smem_bytes = (size_t)E * 2u * sizeof(float);
     k_m5_moe_router<<<T, 256u, smem_bytes, stream>>>(
         x_routed, gate_w, gate_w_fp32, e_score_bias,
@@ -790,8 +822,19 @@ void launch_m5_routed_experts(
     float clamp_val,
     cudaStream_t stream)
 {
-    (void)acc_scratch; /* Deterministic sorted-order accumulation needs zero atomic scratch */
     if (T == 0u || top_k == 0u) return;
+
+    /* Dispatch T >= 16 MXFP4 MoE prefill to token-grouped SM121 HMMA.16816 Tensor Core GEMM
+     * (reads each active expert ONCE across all routed tokens in a tile instead of T*top_k times). */
+    if (T >= 16u && experts.format == M5_WEIGHT_MXFP4 &&
+        try_launch_m5_routed_experts_mxfp4_prefill_tc(
+            x_latent, experts, topk_ids, topk_weights,
+            out_latent, mid_scratch, acc_scratch,
+            T, top_k, clamp_val, stream)) {
+        return;
+    }
+
+    (void)acc_scratch; /* Deterministic sorted-order fallback needs zero atomic scratch */
 
     const bool   up_use_smem = (experts.latent_dim <= M5_MOE_SMEM_MAX_ELEMS);
     const size_t up_smem     = up_use_smem ? (((size_t)experts.latent_dim + 7u) & ~7u) * sizeof(__nv_bfloat16) : 0u;

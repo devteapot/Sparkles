@@ -15,6 +15,16 @@
 
 namespace sparkles {
 namespace m5 {
+
+/* Defined in kernels_prefill.cu (cuBLASLt BF16/MXFP8/FP8/FP4 Tensor Core prefill). */
+bool try_launch_linear_bf16_prefill_tc(
+    const __nv_bfloat16* X,
+    const M5LinearWeight& W,
+    __nv_bfloat16* Y,
+    uint32_t T,
+    bool accumulate,
+    cudaStream_t stream);
+
 namespace {
 
 /* ============================================================================
@@ -1822,6 +1832,14 @@ void launch_linear_bf16(
     cudaStream_t stream)
 {
     if (T == 0u || W.rows == 0u || W.cols == 0u) return;
+
+    /* Dispatch dense prefill (T >= 16, or T >= 8 for large matrices) to cuBLASLt Tensor Core GEMM;
+     * keep decode (T=1) and MTP verify (T=2..4) on Wave 2D 128-bit warp GEMVs. */
+    const bool use_tc = (T >= 16u) || (T >= 8u && W.rows >= 256u && W.cols >= 256u);
+    if (use_tc && try_launch_linear_bf16_prefill_tc(X, W, Y, T, accumulate, stream)) {
+        return;
+    }
+
     dim3 block(128u); /* 4 warps per CTA */
     const uint32_t grid_x_8  = (W.rows + 7u) / 8u;
     const uint32_t grid_x_16 = (W.rows + 15u) / 16u;

@@ -52,7 +52,8 @@ M5_KERNEL_SRCS := \
 	$(M5_DIR)/kernels_core.cu \
 	$(M5_DIR)/kernels_gdp.cu \
 	$(M5_DIR)/kernels_attn.cu \
-	$(M5_DIR)/kernels_moe.cu
+	$(M5_DIR)/kernels_moe.cu \
+	$(M5_DIR)/kernels_prefill.cu
 
 M5_KERNEL_OBJS    := $(patsubst $(M5_DIR)/%.cu,$(M5_BUILD)/%.o,$(M5_KERNEL_SRCS))
 M5_ENGINE_OBJS    := \
