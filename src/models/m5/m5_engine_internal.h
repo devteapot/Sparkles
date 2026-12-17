@@ -14,6 +14,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -86,6 +87,59 @@ struct M5StateSnapshot {
     std::vector<uint8_t>  gdp_bytes;
     bool                  has_mtp = false;
     std::vector<uint8_t>  mtp_bytes;
+};
+
+struct M5DecodeGraphSlot {
+    cudaGraph_t     graph  = nullptr;
+    cudaGraphExec_t exec   = nullptr;
+    bool            failed = false;
+};
+
+struct M5DecodeGraphCache {
+    static constexpr uint32_t MAX_GRAPH_B = 64u;
+    /* [0] = dense (ctx <= index_topk or !sdsa), [1] = sparse (sdsa & ctx > index_topk) */
+    M5DecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
+    cudaStream_t      capture_stream = nullptr;
+    cudaStream_t      moe_stream     = nullptr;
+    cudaEvent_t       ev_fork        = nullptr;
+    cudaEvent_t       ev_join        = nullptr;
+    bool              in_warmup      = false;
+
+    /* Persistent pinned host staging buffers for zero-alloc H2D / D2H step metadata */
+    uint32_t          pinned_cap     = 0u;
+    int32_t*          h_token_ids    = nullptr;
+    uint32_t*         h_slot_ids     = nullptr;
+    uint32_t*         h_positions    = nullptr;
+    uint32_t*         h_seq_lens     = nullptr;
+    M5SamplingParams* h_sampling     = nullptr;
+    int32_t*          h_out_tokens   = nullptr;
+
+    M5DecodeGraphCache() = default;
+    M5DecodeGraphCache(const M5DecodeGraphCache&) = delete;
+    M5DecodeGraphCache& operator=(const M5DecodeGraphCache&) = delete;
+
+    void destroy() {
+        for (int m = 0; m < 2; ++m) {
+            for (uint32_t b = 0u; b <= MAX_GRAPH_B; ++b) {
+                if (decode[m][b].exec)  { cudaGraphExecDestroy(decode[m][b].exec); decode[m][b].exec  = nullptr; }
+                if (decode[m][b].graph) { cudaGraphDestroy(decode[m][b].graph);    decode[m][b].graph = nullptr; }
+                decode[m][b].failed = false;
+            }
+        }
+        if (ev_join)        { cudaEventDestroy(ev_join);         ev_join        = nullptr; }
+        if (ev_fork)        { cudaEventDestroy(ev_fork);         ev_fork        = nullptr; }
+        if (moe_stream)     { cudaStreamDestroy(moe_stream);     moe_stream     = nullptr; }
+        if (capture_stream) { cudaStreamDestroy(capture_stream); capture_stream = nullptr; }
+        if (h_token_ids)    { cudaFreeHost(h_token_ids);         h_token_ids    = nullptr; }
+        if (h_slot_ids)     { cudaFreeHost(h_slot_ids);          h_slot_ids     = nullptr; }
+        if (h_positions)    { cudaFreeHost(h_positions);         h_positions    = nullptr; }
+        if (h_seq_lens)     { cudaFreeHost(h_seq_lens);          h_seq_lens     = nullptr; }
+        if (h_sampling)     { cudaFreeHost(h_sampling);          h_sampling     = nullptr; }
+        if (h_out_tokens)   { cudaFreeHost(h_out_tokens);        h_out_tokens   = nullptr; }
+        pinned_cap = 0u;
+    }
+
+    ~M5DecodeGraphCache() { destroy(); }
 };
 
 struct M5Engine {
@@ -176,10 +230,11 @@ struct M5Engine {
     uint32_t*      d_seen_mask      = nullptr; /* [max_batch, seen_mask_words] for presence_penalty */
     uint32_t       seen_mask_words  = 0u;      /* (vocab_size + 31) / 32 */
 
-    /* Wave 2 & Wave 3 optional modules */
-    M5MtpModule*    mtp    = nullptr;
-    M5VisionModule* vision = nullptr;
-    uint64_t        lazy_graph_captures = 0ull;
+    /* Wave 2 & Wave 3 optional modules + Sprint 3 Full-Step Decode CUDA Graphs */
+    M5MtpModule*          mtp    = nullptr;
+    M5VisionModule*       vision = nullptr;
+    M5DecodeGraphCache    decode_graphs{};
+    std::atomic<uint64_t> lazy_graph_captures{0ull};
 
     /* Helper allocators tracked in gpu_allocs (device 0 default, or peer GPU via NVLink P2P) */
     template <typename T>

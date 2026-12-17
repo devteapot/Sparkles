@@ -147,6 +147,7 @@ public:
         fields.push_back(HealthField::make_u64("mtp_depth", m5_engine_mtp_depth(eng_)));
         fields.push_back(HealthField::make_bool("vision_enabled", m5_engine_has_vision(eng_)));
         fields.push_back(HealthField::make_bool("vision_fp8", m5_engine_vision_is_fp8(eng_)));
+        fields.push_back(HealthField::make_u64("lazy_graph_captures", m5_engine_lazy_graph_captures(eng_)));
         fields.push_back(HealthField::make_double("default_min_p", (double)caps_.default_min_p));
         return fields;
     }

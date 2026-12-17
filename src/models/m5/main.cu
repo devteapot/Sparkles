@@ -252,6 +252,7 @@ void print_usage(const char* prog) {
         "  --no-sdsa                 Disable SDSA Top-K sparse attention\n"
         "  --no-mtp                  Disable MTP speculative decoding\n"
         "  --no-vision               Disable Pixtral vision tower loading\n"
+        "  --no-cuda-graph           Disable full-step decode CUDA Graphs (eager fallback)\n"
         "  --mtp-depth <0..3>        MTP draft depth (default: 3; 0 disables)\n"
         "  --dump-tokens <path>      Write generated token IDs to file\n"
         "  --dump-logprobs <json>    Write per-step exact FP64 top-K logprobs JSON (schema v1)\n"
@@ -372,6 +373,8 @@ int main(int argc, char** argv) {
             opts.use_mtp = false;
         } else if (a == "--no-vision") {
             opts.enable_vision = false;
+        } else if (a == "--no-cuda-graph") {
+            opts.use_cuda_graph = false;
         } else if (a == "--mtp-depth") {
             if (!need_arg(val)) return 2;
             const int d = std::atoi(val.c_str());
@@ -467,14 +470,22 @@ int main(int argc, char** argv) {
     const M5ModelConfig* cfg = m5_engine_config(eng);
     const int32_t eos_id = tok_loaded ? tok.eos_id() : 2;
 
+    double warmup_ms = 0.0;
+    if (opts.use_cuda_graph) {
+        if (!m5_engine_warmup_serving_graphs(eng, &warmup_ms)) {
+            std::fprintf(stderr, "[m5_engine] Warning: decode CUDA Graph warmup failed; continuing with fallback\n");
+        }
+    }
+
     std::fprintf(stderr,
-                 "[m5_engine] loaded %s (H=%u, L=%u, E=%u, top_k=%u, sdsa=%u, mtp=%s, vision=%s, kv=%s, dense=%s) in %.2fs (%.2f GiB GPU)\n",
+                 "[m5_engine] loaded %s (H=%u, L=%u, E=%u, top_k=%u, sdsa=%u, mtp=%s, vision=%s, kv=%s, dense=%s, graph=%s %.1fms) in %.2fs (%.2f GiB GPU)\n",
                  m5_variant_name(cfg->variant), cfg->hidden_size, cfg->num_hidden_layers,
                  cfg->n_routed_experts, cfg->num_experts_per_tok, cfg->index_topk,
                  m5_engine_has_mtp(eng) ? "on" : "off",
                  m5_engine_has_vision(eng) ? "on" : "off",
                  m5_engine_is_kv_fp8(eng) ? "fp8" : "bf16",
                  m5_dense_mode_name(opts.dense_mode),
+                 opts.use_cuda_graph ? "on" : "off", warmup_ms,
                  load_s, m5_engine_gpu_allocated_gb(eng));
 
     const std::vector<uint32_t> eval_pos = parse_csv_u32(eval_pos_csv);
@@ -728,6 +739,9 @@ int main(int argc, char** argv) {
            << "  \"kv_fp8\": " << (m5_engine_is_kv_fp8(eng) ? "true" : "false") << ",\n"
            << "  \"dense_mode\": \"" << m5_dense_mode_name(opts.dense_mode) << "\",\n"
            << "  \"sdsa_enabled\": " << (m5_engine_has_sdsa(eng) ? "true" : "false") << ",\n"
+           << "  \"cuda_graph\": " << (opts.use_cuda_graph ? "true" : "false") << ",\n"
+           << "  \"graph_warmup_ms\": " << warmup_ms << ",\n"
+           << "  \"lazy_graph_captures\": " << m5_engine_lazy_graph_captures(eng) << ",\n"
            << "  \"prefill_tokens\": " << prompt_ids.size() << ",\n"
            << "  \"prefill_ms\": " << prefill_ms << ",\n"
            << "  \"prefill_tok_s\": " << prefill_tok_s << ",\n"
