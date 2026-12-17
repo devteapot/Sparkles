@@ -966,6 +966,12 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
     const auto t0 = std::chrono::steady_clock::now();
     if (!ensure_decode_graph_resources(eng)) return false;
 
+    /* Ensure dummy warmup KV page(s) are physically backed before graph capture/upload. */
+    if (eng->kv_pool_pages > 0u) {
+        if (!m5_vmm_ensure_kv_pages_mapped(eng, 1u, eng->stream)) return false;
+        if (!m5_vmm_ensure_session_kv_mapped(eng, 0u, 1u, eng->stream)) return false;
+    }
+
     /* Pre-zero transient per-step input buffers (never touches session KV/GDP state). */
     const uint32_t max_b = eng->opts.max_batch;
     if (eng->d_token_ids) cudaMemsetAsync(eng->d_token_ids, 0, (size_t)max_b * sizeof(int32_t), eng->stream);
@@ -1043,9 +1049,18 @@ uint32_t m5_engine_session_pos(const M5Engine* eng, uint32_t sess) {
 
 bool m5_engine_set_session_pages(M5Engine* eng, uint32_t sess, const int32_t* pages, uint32_t num_pages) {
     if (!eng || sess >= eng->opts.max_batch || num_pages > eng->max_pages_per_seq) return false;
+    uint32_t max_phys_plus_1 = 0u;
     int32_t* h_row = eng->h_page_tables.data() + (size_t)sess * eng->max_pages_per_seq;
     for (uint32_t i = 0u; i < eng->max_pages_per_seq; ++i) {
-        h_row[i] = (i < num_pages && pages) ? pages[i] : -1;
+        const int32_t pid = (i < num_pages && pages) ? pages[i] : -1;
+        h_row[i] = pid;
+        if (pid >= 0 && (uint32_t)pid < eng->kv_pool_pages) {
+            const uint32_t end_p = (uint32_t)pid + 1u;
+            if (end_p > max_phys_plus_1) max_phys_plus_1 = end_p;
+        }
+    }
+    if (max_phys_plus_1 > 0u && !m5_vmm_ensure_kv_pages_mapped(eng, max_phys_plus_1, eng->stream)) {
+        return false;
     }
     cudaMemcpyAsync(eng->d_page_tables + (size_t)sess * eng->max_pages_per_seq,
                     h_row, eng->max_pages_per_seq * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream);
@@ -1055,6 +1070,10 @@ bool m5_engine_set_session_pages(M5Engine* eng, uint32_t sess, const int32_t* pa
 bool m5_engine_copy_kv_page(M5Engine* eng, int32_t dst_page, int32_t src_page) {
     if (!eng || dst_page < 0 || src_page < 0 ||
         (uint32_t)dst_page >= eng->kv_pool_pages || (uint32_t)src_page >= eng->kv_pool_pages) {
+        return false;
+    }
+    const uint32_t need_pages = (uint32_t)std::max(dst_page, src_page) + 1u;
+    if (!m5_vmm_ensure_kv_pages_mapped(eng, need_pages, eng->stream)) {
         return false;
     }
     const size_t data_b  = kv_pg_data_b(eng->cfg, eng->kv_fp8);
@@ -1121,6 +1140,7 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
 
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
+    if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + T, st)) return false;
 
     cudaMemcpyAsync(eng->d_token_ids, tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
     launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
@@ -1251,6 +1271,7 @@ bool m5_engine_forward_verify_slot(M5Engine* eng, uint32_t sess, const int32_t* 
 
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
+    if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + K, st)) return false;
     cudaMemcpyAsync(eng->d_token_ids, tokens, K * sizeof(int32_t), cudaMemcpyHostToDevice, st);
     launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
                                  K, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
@@ -1308,6 +1329,7 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
         if (s >= eng->opts.max_batch || eng->sess_pos[s] >= eng->opts.max_ctx) return false;
         const uint32_t pos = eng->sess_pos[s];
         const uint32_t seq = pos + 1u;
+        if (!m5_vmm_ensure_session_kv_mapped(eng, s, seq, st)) return false;
         if (has_pinned) {
             h_tok[b]  = input_tokens[b];
             h_slot[b] = s;
@@ -1414,6 +1436,7 @@ bool m5_engine_eval_logits(M5Engine* eng,
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
     m5_engine_reset_session(eng, 0u);
+    if (!m5_vmm_ensure_session_kv_mapped(eng, 0u, T, st)) return false;
 
     const uint32_t chunk_cap = std::min(eng->opts.prefill_chunk, eng->max_work_tokens);
     if (chunk_cap == 0u) return false;

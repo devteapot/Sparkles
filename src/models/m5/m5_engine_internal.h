@@ -306,3 +306,10 @@ bool m5_engine_forward_verify_slot(M5Engine* eng,
                                    uint32_t K,
                                    float* d_logits_out,        /* [K, V] FP32 */
                                    __nv_bfloat16* d_hidden_out /* [K, H] BF16 */);
+
+/* Zero-lcuda VmmSlab demand-paged KV helpers (implemented in m5_loader.cu). */
+bool     m5_vmm_ensure_kv_pages_mapped(M5Engine* eng, uint32_t min_pages, cudaStream_t zero_stream);
+bool     m5_vmm_ensure_session_kv_mapped(M5Engine* eng, uint32_t sess, uint32_t end_pos, cudaStream_t zero_stream);
+bool     m5_vmm_is_active(const M5Engine* eng);
+uint64_t m5_vmm_reserved_bytes(const M5Engine* eng);
+uint64_t m5_vmm_mapped_bytes(const M5Engine* eng);

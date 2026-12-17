@@ -839,13 +839,11 @@ struct M5VmmHolder {
     mutable std::mutex                              op_mu;
 };
 
-/* Set true once m5_engine.cu invokes m5_vmm_ensure_kv_pages_mapped() /
- * m5_vmm_ensure_session_kv_mapped() across set_session_pages, copy_kv_page,
- * prefill, decode, verify, and eval_logits. While m5_engine.cu is unmodified,
- * default to safe full-pool initial mapping so zero unmapped-VA faults can
- * occur on paths bypassing m5_loader.cu; SPARKLES_M5_VMM_DEMAND=1 enables
- * 0-byte initial demand-paged commit immediately. */
-constexpr bool kM5VmmLazyDefault = false;
+/* Demand-paged VmmSlab KV backing is ON by default now that m5_engine.cu
+ * invokes m5_vmm_ensure_kv_pages_mapped() / m5_vmm_ensure_session_kv_mapped()
+ * across set_session_pages, copy_kv_page, prefill, decode, verify, eval_logits,
+ * and warmup_serving_graphs. SPARKLES_M5_VMM_DEMAND=0 forces eager full-pool mapping. */
+constexpr bool kM5VmmLazyDefault = true;
 
 bool m5_vmm_demand_mode_enabled() {
     const char* env = std::getenv("SPARKLES_M5_VMM_DEMAND");
@@ -2573,19 +2571,21 @@ M5Engine* m5_engine_create(const char* model_dir,
 
     /* Mutually-exclusive 256B-aligned phase workspace arena (d_phase_arena).
      * Verified disjoint live ranges across ALL paths in m5_engine.cu (prefill,
-     * multimodal vision scatter, decode, verify, eval_logits, and layer debug):
-     *   - Track A (Mixer: GDP & Attention):
+     * multimodal vision scatter, Fork-Join CUDA Graph decode, eager decode,
+     * MTP verify, eval_logits, and layer debug):
+     *   - Track A (Mixer on eng->stream / cap_st: [0 .. mixer_end)):
      *       [0 .. attn_keep_end): d_q_buf, d_idx_q, d_idx_w, d_sdsa_topk, d_sdsa_counts
      *       Branch A1a (QKV/GDP): [attn_keep_end ..): d_x_norm, d_k_buf, d_v_buf, d_mixer_proj, d_mixer_tmp
      *       Branch A1b (Indexer): [after k/v ..):     d_idx_q_in, d_idx_k (d_mixer_proj already dead)
      *       Branch A2  (SDSA):    [attn_keep_end ..): d_sdsa_scores (x_norm/k/v/mixer_proj/idx_q_in/idx_k dead)
-     *       Branch A3  (Out):     [0 .. b_mixer_out): d_mixer_out (strictly < off_mixer_tmp and < off_moe_mid)
-     *   - Track B (Dense MLP & Shortcut MoE — strictly after Mixer wide_write):
-     *       [0 .. cur_b):         d_moe_out, d_topk_ids, d_topk_w, d_moe_latent_in,
-     *                             d_moe_latent_out, d_moe_acc, d_moe_shared_in
-     *       [max(cur_b, end(d_x_norm), end(d_mixer_out)) ..): d_moe_mid
-     *   - Track C (Post-Layers — strictly after all layers finish):
-     *       [0 ..):               d_final_hidden, d_logits */
+     *       Branch A3  (Out):     [0 .. b_mixer_out): d_mixer_out (strictly < off_mixer_tmp)
+     *       Branch A4  (Shared):  [0 .. b_moe_shared_in): d_moe_shared_in (written on eng->stream after
+     *                             mixer wide_write finishes, concurrently with moe_stream during Fork-Join)
+     *   - Track B (Routed MoE on moe_stream: [mixer_end .. cur_b), STRICTLY DISJOINT from Track A):
+     *       d_moe_out, d_topk_ids, d_topk_w, d_moe_latent_in, d_moe_latent_out, d_moe_acc, d_moe_mid
+     *       (Also guarantees d_moe_mid is strictly disjoint from d_x_norm, d_mixer_out, and d_moe_shared_in.)
+     *   - Track C (Post-Layers — strictly after all layers + final Fork-Join finish: [0 .. cur_c)):
+     *       d_final_hidden, d_logits */
     {
         auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
         auto bump = [&](size_t& cur, size_t bytes) -> size_t {
@@ -2620,7 +2620,7 @@ M5Engine* m5_engine_create(const char* model_dir,
         const size_t b_final_hidden   = (size_t)max_T * H * sizeof(__nv_bfloat16);
         const size_t b_logits         = (size_t)eng->opts.max_batch * 8u * c.vocab_size * sizeof(float);
 
-        /* Track A: Attention & GDP Mixer */
+        /* Track A: Attention & GDP Mixer + post-mixer d_moe_shared_in (eng->stream live set) */
         size_t cur_a = 0u;
         const size_t off_q_buf       = bump(cur_a, b_q_buf);
         const size_t off_idx_q       = bump(cur_a, b_idx_q);
@@ -2648,24 +2648,27 @@ M5Engine* m5_engine_create(const char* model_dir,
         size_t cur_a3 = 0u;
         const size_t off_mixer_out = bump(cur_a3, b_mixer_out);
 
-        /* Track B: Dense MLP & Shortcut MoE */
-        size_t cur_b = 0u;
+        size_t cur_a4 = 0u;
+        const size_t off_moe_shared_in = bump(cur_a4, b_moe_shared_in);
+
+        const size_t mixer_end = align256(std::max({cur_a1a, cur_a1b, cur_a2, cur_a3, cur_a4}));
+
+        /* Track B: Routed MoE (moe_stream live set) — strictly disjoint from Track A [0 .. mixer_end) */
+        size_t cur_b = mixer_end;
         const size_t off_moe_out        = bump(cur_b, b_moe_out);
         const size_t off_topk_ids       = bump(cur_b, b_topk_ids);
         const size_t off_topk_w         = bump(cur_b, b_topk_w);
         const size_t off_moe_latent_in  = bump(cur_b, b_moe_latent_in);
         const size_t off_moe_latent_out = bump(cur_b, b_moe_latent_out);
         const size_t off_moe_acc        = bump(cur_b, b_moe_acc);
-        const size_t off_moe_shared_in  = bump(cur_b, b_moe_shared_in);
-        size_t cur_b_mid = std::max({cur_b, off_x_norm + b_x_norm, off_mixer_out + b_mixer_out});
-        const size_t off_moe_mid = bump(cur_b_mid, b_moe_mid);
+        const size_t off_moe_mid        = bump(cur_b, b_moe_mid);
 
-        /* Track C: Post-Layers (Final Norm + LM Head + Sampling) */
+        /* Track C: Post-Layers (Final Norm + LM Head + Sampling — strictly after all layers finish) */
         size_t cur_c = 0u;
         const size_t off_final_hidden = bump(cur_c, b_final_hidden);
         const size_t off_logits       = bump(cur_c, b_logits);
 
-        const size_t phase_arena_bytes = align256(std::max({cur_a1a, cur_a1b, cur_a2, cur_a3, cur_b_mid, cur_c}));
+        const size_t phase_arena_bytes = align256(std::max(cur_b, cur_c));
         uint8_t* d_phase_arena = eng->alloc_gpu<uint8_t>(phase_arena_bytes);
         if (!d_phase_arena) {
             m5_engine_free(eng);
@@ -2803,6 +2806,7 @@ uint64_t m5_vmm_mapped_bytes(const M5Engine* eng) {
 void m5_engine_free(M5Engine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
+    eng->decode_graphs.destroy();
     if (eng->vision) { m5_vision_destroy(eng->vision); eng->vision = nullptr; }
     if (eng->mtp)    { m5_mtp_destroy(eng->mtp);       eng->mtp = nullptr; }
     {

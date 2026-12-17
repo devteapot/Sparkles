@@ -993,6 +993,7 @@ bool try_launch_linear_bf16_prefill_tc(
     cudaStream_t stream)
 {
     if (T < 8u || W.rows < 16u || W.cols < 32u || !X || !W.data || !Y) return false;
+    if (M5PrefillState::is_stream_capturing(stream)) return false;
     if ((((uintptr_t)X | (uintptr_t)W.data | (uintptr_t)Y) & 15u) != 0u) return false;
 
     const bool need_dequant = (W.format != M5_WEIGHT_BF16);
@@ -1097,6 +1098,7 @@ bool try_launch_m5_routed_experts_mxfp4_prefill_tc(
     cudaStream_t stream)
 {
     if (T < 16u || top_k == 0u || experts.format != M5_WEIGHT_MXFP4) return false;
+    if (M5PrefillState::is_stream_capturing(stream)) return false;
     if (experts.n_experts == 0u || experts.n_experts > M5_PREFILL_MOE_MAX_EXP) return false;
     if ((experts.latent_dim & 127u) != 0u || (experts.inter_dim & 127u) != 0u) return false;
     if (experts.latent_dim == 0u || experts.inter_dim == 0u) return false;
@@ -1178,6 +1180,7 @@ bool try_launch_m5_moe_router_prefill_tc(
     cudaStream_t stream)
 {
     if (T < 16u || E < 16u || E > 2048u || H < 64u || top_k == 0u) return false;
+    if (M5PrefillState::is_stream_capturing(stream)) return false;
     if (!x_routed || (!gate_w_bf16 && !gate_w_fp32)) return false;
 
     M5PrefillState& st = get_prefill_state();
