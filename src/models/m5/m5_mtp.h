@@ -90,3 +90,7 @@ void         m5_gdp_arm_verify_checkpoints(float* d_ssm_ckpts,
                                            uint32_t ssm_elems_per_layer,
                                            uint32_t conv_elems_per_layer);
 void         m5_gdp_disarm_verify_checkpoints();
+
+/* Internal hooks called by m5_engine.cu for Fork-Join verify & MTP draft CUDA Graph capture */
+bool         m5_mtp_arm_verify_checkpoints(const M5MtpModule* mtp, uint32_t verify_K);
+bool         m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp);

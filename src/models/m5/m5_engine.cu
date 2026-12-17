@@ -621,6 +621,30 @@ bool ensure_decode_graph_resources(M5Engine* eng) {
         }
         gc.pinned_cap = need;
     }
+    if (!gc.d_verify_meta) {
+        if (cudaMalloc(&gc.d_verify_meta, 12u * sizeof(uint32_t)) != cudaSuccess) {
+            cudaGetLastError();
+            gc.d_verify_meta = nullptr;
+        } else {
+            cudaMemset(gc.d_verify_meta, 0, 12u * sizeof(uint32_t));
+        }
+    }
+    if (!gc.h_verify_meta) {
+        if (cudaMallocHost(&gc.h_verify_meta, 12u * sizeof(uint32_t)) != cudaSuccess) {
+            cudaGetLastError();
+            gc.h_verify_meta = nullptr;
+        } else {
+            std::memset(gc.h_verify_meta, 0, 12u * sizeof(uint32_t));
+        }
+    }
+    if (!gc.h_verify_toks) {
+        if (cudaMallocHost(&gc.h_verify_toks, M5DecodeGraphCache::MAX_VERIFY_K * sizeof(int32_t)) != cudaSuccess) {
+            cudaGetLastError();
+            gc.h_verify_toks = nullptr;
+        } else {
+            std::memset(gc.h_verify_toks, 0, M5DecodeGraphCache::MAX_VERIFY_K * sizeof(int32_t));
+        }
+    }
     return true;
 }
 
@@ -802,6 +826,192 @@ bool ensure_decode_graph(M5Engine* eng, uint32_t B, bool use_sparse_sdsa) {
     return true;
 }
 
+/* Enqueue one complete slot-0 MTP verify pass for K in {2, 3, 4} tokens reading dynamic slot/pos/seq_len
+ * metadata from eng->decode_graphs.d_verify_meta ([0..3]=slot_ids, [4..7]=positions, [8..11]=seq_lens).
+ * Overlaps Routed MoE on moe_st concurrently with GDP/Attention mixer on st across all Shortcut MoE layers.
+ * Caller MUST arm GDP verify checkpoints via m5_mtp_arm_verify_checkpoints before capturing so
+ * k_gdp_fused_recurrence<true> bakes all per-token SSM/conv checkpoint writes into the graph! */
+void enqueue_verify_step(M5Engine* eng, uint32_t K, bool use_sparse_sdsa, cudaStream_t st,
+                         cudaStream_t moe_st = nullptr,
+                         cudaEvent_t ev_fork = nullptr,
+                         cudaEvent_t ev_join = nullptr) {
+    const M5ModelConfig& c = eng->cfg;
+    const uint32_t H = c.hidden_size;
+    const uint32_t R = c.wide_streams;
+    const uint32_t q_dim = c.num_attention_heads * c.head_dim;
+    const bool allow_fork = (moe_st != nullptr && ev_fork != nullptr && ev_join != nullptr);
+    const uint32_t* d_v_slots = eng->decode_graphs.d_verify_meta + 0u;
+    const uint32_t* d_v_pos   = eng->decode_graphs.d_verify_meta + 4u;
+    const uint32_t* d_v_seq   = eng->decode_graphs.d_verify_meta + 8u;
+
+    launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                 K, R, H, c.residual_in_fp32, st);
+
+    for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
+        const M5LayerWeights& lw = eng->layers[l];
+        const bool is_moe = (lw.type == M5_LAYER_SHORTCUT_MOE_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_GDP);
+        const bool forked = is_moe && allow_fork;
+
+        if (is_moe) {
+            launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
+                                     eng->d_moe_routed_in, K, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            if (forked) {
+                cudaEventRecord(ev_fork, st);
+                cudaStreamWaitEvent(moe_st, ev_fork, 0);
+                run_shortcut_moe_routed(eng, lw, K, moe_st);
+            }
+        }
+        launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
+                                 eng->d_x_norm, K, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+
+        if (lw.type == M5_LAYER_GDP || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) {
+            const uint32_t g = lw.gdp_idx;
+            launch_linear_bf16(eng->d_x_norm, lw.gdp_in_proj, eng->d_mixer_proj, K, false, st);
+            launch_gdp_prefill(
+                eng->d_mixer_proj, lw.gdp_conv_w, lw.gdp_A_log, lw.gdp_dt_bias, lw.gdp_norm_w,
+                eng->gdp_conv_states[g], eng->gdp_ssm_states[g],
+                eng->d_mixer_tmp, K,
+                c.gdp_num_heads, c.gdp_key_head_dim, c.gdp_head_dim,
+                c.gdp_conv_kernel, c.gdp_num_householder,
+                c.gdp_norm_eps, c.gdp_has_g_clamp, c.gdp_g_clamp_value, st);
+            launch_linear_bf16(eng->d_mixer_tmp, lw.gdp_out_proj, eng->d_mixer_out, K, false, st);
+        } else if (lw.type == M5_LAYER_FULL_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_ATTN) {
+            const uint32_t a = lw.attn_idx;
+            if (lw.fused_qkv) {
+                launch_linear_bf16(eng->d_x_norm, lw.qkv_proj, eng->d_mixer_proj, K, false, st);
+                launch_split_qkv(eng->d_mixer_proj, eng->d_q_buf, eng->d_k_buf, eng->d_v_buf, K, q_dim, c.head_dim, st);
+            } else {
+                launch_linear_bf16(eng->d_x_norm, lw.q_proj, eng->d_q_buf, K, false, st);
+                launch_linear_bf16(eng->d_x_norm, lw.k_proj, eng->d_k_buf, K, false, st);
+                launch_linear_bf16(eng->d_x_norm, lw.v_proj, eng->d_v_buf, K, false, st);
+            }
+            const bool layer_has_sdsa = (c.index_topk > 0u && lw.has_indexer);
+            const bool run_sparse     = layer_has_sdsa && use_sparse_sdsa;
+            if (layer_has_sdsa) {
+                run_attn_indexer_proj(eng, lw, eng->d_x_norm, K, st, /*k_only=*/!run_sparse);
+            }
+            launch_kv_write_decode_batch(
+                eng->d_k_buf, eng->d_v_buf, layer_has_sdsa ? eng->d_idx_k : nullptr,
+                eng->k_pools[a], eng->v_pools[a],
+                eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
+                eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
+                layer_has_sdsa ? eng->idx_k_pools[a] : nullptr,
+                eng->d_page_tables, d_v_slots, d_v_pos,
+                K, eng->max_pages_per_seq, M5_KV_PAGE_TOKENS,
+                c.head_dim, c.index_head_dim, eng->kv_fp8, st);
+            if (run_sparse) {
+                launch_sdsa_select_topk_decode_batch_graph(
+                    eng->d_idx_q, eng->idx_k_pools[a],
+                    lw.idx_multi_head ? eng->d_idx_w : nullptr,
+                    eng->d_page_tables, d_v_slots, d_v_seq,
+                    K, eng->max_pages_per_seq, eng->opts.max_ctx,
+                    M5_KV_PAGE_TOKENS, lw.idx_n_heads, c.index_head_dim, c.index_topk,
+                    eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts, st);
+            }
+            launch_nope_mqa_decode_batch(
+                eng->d_q_buf, eng->k_pools[a], eng->v_pools[a],
+                eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
+                eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
+                eng->d_page_tables, d_v_slots, d_v_seq,
+                run_sparse ? eng->d_sdsa_topk : nullptr,
+                run_sparse ? eng->d_sdsa_counts : nullptr,
+                eng->d_mixer_tmp, K, eng->max_pages_per_seq,
+                c.num_attention_heads, c.head_dim, M5_KV_PAGE_TOKENS, c.index_topk,
+                1.0f / std::sqrt((float)c.head_dim), eng->kv_fp8, st);
+            launch_linear_bf16(eng->d_mixer_tmp, lw.o_proj, eng->d_mixer_out, K, false, st);
+        } else if (lw.type == M5_LAYER_MLP) {
+            launch_linear_bf16(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid, K, false, st);
+            launch_clamped_relu2_inplace(eng->d_moe_mid, K * c.intermediate_size, c.activation_clamp_value, st);
+            launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, K, false, st);
+        }
+
+        launch_wide_write(eng->d_streams, eng->d_mixer_out,
+                          lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                          K, R, H, c.residual_in_fp32, st);
+        if (is_moe) {
+            if (forked) {
+                launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
+                                         eng->d_moe_shared_in, K, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+                cudaEventRecord(ev_join, moe_st);
+                cudaStreamWaitEvent(st, ev_join, 0);
+                run_shortcut_moe_shared_finish(eng, lw, K, st);
+            } else {
+                run_shortcut_moe(eng, lw, K, st);
+            }
+        }
+    }
+
+    launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
+                             eng->d_final_hidden, K, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    launch_lm_head_fp32(eng->d_final_hidden, eng->lm_head, eng->d_logits, K, st);
+}
+
+bool ensure_verify_graph(M5Engine* eng, uint32_t K, bool use_sparse_sdsa) {
+    if (!eng || !eng->opts.use_cuda_graph || K < 2u || K > M5DecodeGraphCache::MAX_VERIFY_K) return false;
+    if (!eng->mtp || !m5_mtp_is_ready(eng->mtp)) return false;
+
+    const int mode = use_sparse_sdsa ? 1 : 0;
+    M5DecodeGraphSlot& slot = eng->decode_graphs.verify[mode][K];
+    if (slot.exec)   return true;
+    if (slot.failed) return false;
+
+    if (!ensure_decode_graph_resources(eng) ||
+        !eng->decode_graphs.d_verify_meta ||
+        !eng->decode_graphs.h_verify_meta) {
+        slot.failed = true;
+        return false;
+    }
+
+    if (!m5_mtp_arm_verify_checkpoints(eng->mtp, K)) {
+        slot.failed = true;
+        return false;
+    }
+
+    cudaStream_t cap_st = eng->decode_graphs.capture_stream;
+    if (cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        m5_gdp_disarm_verify_checkpoints();
+        cudaGetLastError();
+        slot.failed = true;
+        return false;
+    }
+
+    enqueue_verify_step(eng, K, use_sparse_sdsa, cap_st,
+                        eng->decode_graphs.moe_stream,
+                        eng->decode_graphs.ev_fork,
+                        eng->decode_graphs.ev_join);
+
+    const cudaError_t ce = cudaStreamEndCapture(cap_st, &slot.graph);
+    m5_gdp_disarm_verify_checkpoints();
+    if (ce != cudaSuccess || !slot.graph) {
+        if (slot.graph) { cudaGraphDestroy(slot.graph); slot.graph = nullptr; }
+        cudaGetLastError();
+        slot.failed = true;
+        std::fprintf(stderr, "[m5_engine] Verify CUDA Graph capture failed for K=%u (%s); using eager fallback\n",
+                     K, use_sparse_sdsa ? "sparse" : "dense");
+        return false;
+    }
+
+    const cudaError_t ie = cudaGraphInstantiate(&slot.exec, slot.graph, 0);
+    if (ie != cudaSuccess || !slot.exec) {
+        cudaGraphDestroy(slot.graph);
+        slot.graph  = nullptr;
+        slot.exec   = nullptr;
+        cudaGetLastError();
+        slot.failed = true;
+        std::fprintf(stderr, "[m5_engine] Verify CUDA Graph instantiate failed for K=%u (%s); using eager fallback\n",
+                     K, use_sparse_sdsa ? "sparse" : "dense");
+        return false;
+    }
+
+    if (eng->stream) {
+        (void)cudaGraphUpload(slot.exec, eng->stream);
+    }
+    if (!eng->decode_graphs.in_warmup) {
+        eng->lazy_graph_captures.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    return true;
+}
+
 void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, uint32_t T,
                             bool dump_layer_debug = false) {
     const M5ModelConfig& c = eng->cfg;
@@ -958,6 +1168,10 @@ uint32_t m5_engine_mtp_slot_pos(const M5Engine* eng, uint32_t sess) {
 bool     m5_engine_use_suffix(const M5Engine* eng)        { return eng && eng->opts.use_suffix; }
 bool     m5_engine_has_vision(const M5Engine* eng)        { return eng && eng->vision && m5_vision_is_ready(eng->vision); }
 bool     m5_engine_vision_is_fp8(const M5Engine* eng)     { return m5_engine_has_vision(eng) && m5_vision_is_fp8(eng->vision); }
+bool m5_engine_ensure_graph_resources(M5Engine* eng) {
+    return ensure_decode_graph_resources(eng);
+}
+
 bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
     if (out_warmup_ms) *out_warmup_ms = 0.0;
     if (!eng) return false;
@@ -974,11 +1188,14 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
 
     /* Pre-zero transient per-step input buffers (never touches session KV/GDP state). */
     const uint32_t max_b = eng->opts.max_batch;
-    if (eng->d_token_ids) cudaMemsetAsync(eng->d_token_ids, 0, (size_t)max_b * sizeof(int32_t), eng->stream);
+    if (eng->d_token_ids) cudaMemsetAsync(eng->d_token_ids, 0, (size_t)std::max(max_b, M5DecodeGraphCache::MAX_VERIFY_K) * sizeof(int32_t), eng->stream);
     if (eng->d_slot_ids)  cudaMemsetAsync(eng->d_slot_ids,  0, (size_t)max_b * sizeof(uint32_t), eng->stream);
     if (eng->d_positions) cudaMemsetAsync(eng->d_positions, 0, (size_t)max_b * sizeof(uint32_t), eng->stream);
     if (eng->d_seq_lens)  cudaMemsetAsync(eng->d_seq_lens,  0, (size_t)max_b * sizeof(uint32_t), eng->stream);
     if (eng->d_sampling)  cudaMemsetAsync(eng->d_sampling,  0, (size_t)max_b * sizeof(M5SamplingParams), eng->stream);
+    if (eng->decode_graphs.d_verify_meta) {
+        cudaMemsetAsync(eng->decode_graphs.d_verify_meta, 0, 12u * sizeof(uint32_t), eng->stream);
+    }
     cudaStreamSynchronize(eng->stream);
 
     struct WarmupGuard {
@@ -1007,6 +1224,17 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
             if (!ensure_decode_graph(eng, cap_b, false)) ok = false;
             if (capture_sparse && !ensure_decode_graph(eng, cap_b, true)) ok = false;
         }
+    }
+
+    /* Pre-capture Fork-Join K = 2..1+mtp_depth verify graphs AND greedy kd = 1..mtp_depth MTP draft graphs
+     * (never executes kernels, leaving slot-0 KV/GDP/MTP state 100% pristine and lazy_graph_captures == 0). */
+    if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
+        const uint32_t max_vk = std::min(1u + m5_mtp_depth(eng->mtp), M5DecodeGraphCache::MAX_VERIFY_K);
+        for (uint32_t k = 2u; k <= max_vk; ++k) {
+            if (!ensure_verify_graph(eng, k, false)) ok = false;
+            if (capture_sparse && !ensure_verify_graph(eng, k, true)) ok = false;
+        }
+        if (!m5_mtp_warmup_draft_graphs(eng, eng->mtp)) ok = false;
     }
 
     cudaStreamSynchronize(eng->stream);
@@ -1264,21 +1492,84 @@ bool m5_engine_prefill_ragged(M5Engine* eng, uint32_t n_items, const M5RaggedChu
 }
 
 bool m5_engine_forward_verify_slot(M5Engine* eng, uint32_t sess, const int32_t* tokens, uint32_t K,
-                                   float* d_logits_out, __nv_bfloat16* d_hidden_out) {
-    if (!eng || sess >= eng->opts.max_batch || !tokens || K == 0u || K > eng->max_work_tokens) return false;
+                                   float* d_logits_out, __nv_bfloat16* d_hidden_out,
+                                   const int32_t* d_tokens_in) {
+    if (!eng || sess >= eng->opts.max_batch || (!tokens && !d_tokens_in) ||
+        K == 0u || K > eng->max_work_tokens) {
+        return false;
+    }
     const uint32_t start_pos = eng->sess_pos[sess];
     if (start_pos + K > eng->opts.max_ctx) return false;
 
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
     if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + K, st)) return false;
-    cudaMemcpyAsync(eng->d_token_ids, tokens, K * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+
+    const bool need_sparse = engine_has_sdsa_layers(eng) && (start_pos + K > c.index_topk);
+    const bool debug_on    = g_m5_debug_layers.load(std::memory_order_relaxed);
+    const bool can_graph   = eng->opts.use_cuda_graph && !debug_on && (sess == 0u) &&
+                             (K >= 2u) && (K <= M5DecodeGraphCache::MAX_VERIFY_K) &&
+                             eng->mtp && m5_mtp_is_ready(eng->mtp);
+
+    if (can_graph && ensure_verify_graph(eng, K, need_sparse)) {
+        M5DecodeGraphCache& gc = eng->decode_graphs;
+        if (d_tokens_in) {
+            cudaMemcpyAsync(eng->d_token_ids, d_tokens_in, K * sizeof(int32_t),
+                            cudaMemcpyDeviceToDevice, st);
+        } else if (gc.h_verify_toks) {
+            std::memcpy(gc.h_verify_toks, tokens, K * sizeof(int32_t));
+            cudaMemcpyAsync(eng->d_token_ids, gc.h_verify_toks, K * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st);
+        } else {
+            cudaMemcpyAsync(eng->d_token_ids, tokens, K * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st);
+        }
+
+        for (uint32_t i = 0u; i < K; ++i) {
+            gc.h_verify_meta[i]      = sess;
+            gc.h_verify_meta[4u + i] = start_pos + i;
+            gc.h_verify_meta[8u + i] = start_pos + i + 1u;
+        }
+        cudaMemcpyAsync(gc.d_verify_meta, gc.h_verify_meta, 12u * sizeof(uint32_t),
+                        cudaMemcpyHostToDevice, st);
+
+        const int mode = need_sparse ? 1 : 0;
+        if (cudaGraphLaunch(gc.verify[mode][K].exec, st) != cudaSuccess) {
+            return false;
+        }
+        eng->sess_pos[sess] = start_pos + K;
+
+        if (d_hidden_out && d_hidden_out != eng->d_final_hidden) {
+            cudaMemcpyAsync(d_hidden_out, eng->d_final_hidden,
+                            (size_t)K * c.hidden_size * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, st);
+        }
+        if (d_logits_out && d_logits_out != eng->d_logits) {
+            cudaMemcpyAsync(d_logits_out, eng->d_logits,
+                            (size_t)K * c.vocab_size * sizeof(float),
+                            cudaMemcpyDeviceToDevice, st);
+        }
+        return true;
+    }
+
+    /* Eager fallback (--no-cuda-graph, sess > 0, K > 4, or debug mode) */
+    if (d_tokens_in) {
+        cudaMemcpyAsync(eng->d_token_ids, d_tokens_in, K * sizeof(int32_t), cudaMemcpyDeviceToDevice, st);
+    } else {
+        cudaMemcpyAsync(eng->d_token_ids, tokens, K * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    }
+    const bool armed_ckpt = (eng->mtp && eng->num_gdp_layers > 0u)
+                                ? m5_mtp_arm_verify_checkpoints(eng->mtp, K)
+                                : false;
     launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
                                  K, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
     run_single_slot_layers(eng, sess, start_pos, K);
+    if (armed_ckpt) {
+        m5_gdp_disarm_verify_checkpoints();
+    }
     eng->sess_pos[sess] = start_pos + K;
 
-    if (d_hidden_out) {
+    if (d_hidden_out && d_hidden_out != eng->d_final_hidden) {
         cudaMemcpyAsync(d_hidden_out, eng->d_final_hidden,
                         (size_t)K * c.hidden_size * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
     }

@@ -96,9 +96,12 @@ struct M5DecodeGraphSlot {
 };
 
 struct M5DecodeGraphCache {
-    static constexpr uint32_t MAX_GRAPH_B = 64u;
+    static constexpr uint32_t MAX_GRAPH_B  = 64u;
+    static constexpr uint32_t MAX_VERIFY_K = 4u;
     /* [0] = dense (ctx <= index_topk or !sdsa), [1] = sparse (sdsa & ctx > index_topk) */
     M5DecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
+    /* Slot-0 Fork-Join MTP verify graphs for K in [2 .. MAX_VERIFY_K] ([0]=dense, [1]=sparse) */
+    M5DecodeGraphSlot verify[2][MAX_VERIFY_K + 1u]{};
     cudaStream_t      capture_stream = nullptr;
     cudaStream_t      moe_stream     = nullptr;
     cudaEvent_t       ev_fork        = nullptr;
@@ -114,6 +117,12 @@ struct M5DecodeGraphCache {
     M5SamplingParams* h_sampling     = nullptr;
     int32_t*          h_out_tokens   = nullptr;
 
+    /* Persistent device + pinned host metadata for K=2..4 verify graphs:
+     * layout [0..3]=slot_ids, [4..7]=positions, [8..11]=seq_lens (48B single H2D copy). */
+    uint32_t*         d_verify_meta  = nullptr;
+    uint32_t*         h_verify_meta  = nullptr;
+    int32_t*          h_verify_toks  = nullptr;
+
     M5DecodeGraphCache() = default;
     M5DecodeGraphCache(const M5DecodeGraphCache&) = delete;
     M5DecodeGraphCache& operator=(const M5DecodeGraphCache&) = delete;
@@ -125,11 +134,19 @@ struct M5DecodeGraphCache {
                 if (decode[m][b].graph) { cudaGraphDestroy(decode[m][b].graph);    decode[m][b].graph = nullptr; }
                 decode[m][b].failed = false;
             }
+            for (uint32_t k = 0u; k <= MAX_VERIFY_K; ++k) {
+                if (verify[m][k].exec)  { cudaGraphExecDestroy(verify[m][k].exec); verify[m][k].exec  = nullptr; }
+                if (verify[m][k].graph) { cudaGraphDestroy(verify[m][k].graph);    verify[m][k].graph = nullptr; }
+                verify[m][k].failed = false;
+            }
         }
         if (ev_join)        { cudaEventDestroy(ev_join);         ev_join        = nullptr; }
         if (ev_fork)        { cudaEventDestroy(ev_fork);         ev_fork        = nullptr; }
         if (moe_stream)     { cudaStreamDestroy(moe_stream);     moe_stream     = nullptr; }
         if (capture_stream) { cudaStreamDestroy(capture_stream); capture_stream = nullptr; }
+        if (d_verify_meta)  { cudaFree(d_verify_meta);           d_verify_meta  = nullptr; }
+        if (h_verify_meta)  { cudaFreeHost(h_verify_meta);       h_verify_meta  = nullptr; }
+        if (h_verify_toks)  { cudaFreeHost(h_verify_toks);       h_verify_toks  = nullptr; }
         if (h_token_ids)    { cudaFreeHost(h_token_ids);         h_token_ids    = nullptr; }
         if (h_slot_ids)     { cudaFreeHost(h_slot_ids);          h_slot_ids     = nullptr; }
         if (h_positions)    { cudaFreeHost(h_positions);         h_positions    = nullptr; }
@@ -299,13 +316,19 @@ struct M5Engine {
                       sparkles::m5::M5ExpertWeights& out);
 };
 
-/* Internal forward pass helper exposed for Wave 2 MTP verification (verify K_step tokens for 1 slot). */
+/* Internal forward pass helper exposed for Wave 2 MTP verification (verify K_step tokens for 1 slot).
+ * When d_tokens_in != nullptr, reads the K token IDs directly from GPU memory via async D2D copy
+ * (enabling zero-sync Draft Graph -> Verify Graph pipelining). */
 bool m5_engine_forward_verify_slot(M5Engine* eng,
                                    uint32_t sess,
                                    const int32_t* tokens,
                                    uint32_t K,
                                    float* d_logits_out,        /* [K, V] FP32 */
-                                   __nv_bfloat16* d_hidden_out /* [K, H] BF16 */);
+                                   __nv_bfloat16* d_hidden_out,/* [K, H] BF16 */
+                                   const int32_t* d_tokens_in = nullptr);
+
+/* Ensure decode/verify/MTP CUDA Graph streams, events, and pinned staging buffers are initialized. */
+bool m5_engine_ensure_graph_resources(M5Engine* eng);
 
 /* Zero-lcuda VmmSlab demand-paged KV helpers (implemented in m5_loader.cu). */
 bool     m5_vmm_ensure_kv_pages_mapped(M5Engine* eng, uint32_t min_pages, cudaStream_t zero_stream);
