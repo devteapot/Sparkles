@@ -11,6 +11,7 @@
  *   - GPU LRU VisionEmbedCache keyed by content_hash
  */
 
+#include "core/sm121_primitives.cuh"
 #include "m5_vision.h"
 #include "m5_kernels.h"
 #include "m5_safetensors.h"
@@ -144,15 +145,16 @@ __global__ void pixtral_2d_rope_kernel(
     const uint32_t qtr = half >> 1;
 
     const float log_theta = __logf(theta);
+    const float inv_D = sparkles::sm121::fast_rcp_f32((float)D);
     float angle = 0.0f;
     if (j < qtr) {
         /* Height frequency: original even index 2 * (2 * j) = 4 * j */
-        const float exp_arg = (float)(4u * j) / (float)D;
+        const float exp_arg = (float)(4u * j) * inv_D;
         angle = (float)py * __expf(-exp_arg * log_theta);
     } else {
         /* Width frequency: original odd index 2 * (2 * (j - qtr) + 1) = 4*(j-qtr) + 2 */
         const uint32_t jw = j - qtr;
-        const float exp_arg = (float)(4u * jw + 2u) / (float)D;
+        const float exp_arg = (float)(4u * jw + 2u) * inv_D;
         angle = (float)px * __expf(-exp_arg * log_theta);
     }
     float s = 0.0f, c = 1.0f;
@@ -220,6 +222,7 @@ __global__ void pixtral_bidir_attn_kernel(
         }
         __syncthreads();
         const float score = smem[0];
+        __syncthreads();
 
         const float m_new = fmaxf(m_max, score);
         const float alpha = expf(m_max - m_new);
@@ -233,7 +236,7 @@ __global__ void pixtral_bidir_attn_kernel(
         }
     }
 
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const float inv_l = (l_sum > 0.0f) ? sparkles::sm121::fast_rcp_f32(l_sum) : 0.0f;
     __nv_bfloat16* o_row = out + ((size_t)qi * n_heads + h) * D;
     for (uint32_t e = 0u; e < ept && e < 4u; ++e) {
         const uint32_t d = tid + e * blockDim.x;
@@ -251,7 +254,7 @@ __global__ void swiglu_bf16_inplace_kernel(
     if (i >= n) return;
     const float g = __bfloat162float(gate[i]);
     const float u = __bfloat162float(up[i]);
-    const float silu = g / (1.0f + expf(-g));
+    const float silu = sparkles::sm121::fast_silu_f32(g);
     gate[i] = __float2bfloat16(silu * u);
 }
 

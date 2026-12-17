@@ -65,7 +65,7 @@ __global__ void k_m5_moe_router(
         }
         acc = warp_sum(acc);
         if (lane == 0u) {
-            const float sig  = dev_sigmoid(acc);
+            const float sig  = fast_sigmoid_f32(acc);
             const float bias = e_score_bias ? e_score_bias[e] : 0.0f;
             /* Store raw FP32 logit for numerically exact softmax(logsigmoid(selected_logits)) */
             s_logits[e] = acc;
@@ -108,7 +108,7 @@ __global__ void k_m5_moe_router(
             out_wt[r] = p;
             w_sum += p;
         }
-        const float norm = routed_scale / (w_sum + 1.0e-20f);
+        const float norm = routed_scale * fast_rcp_f32(w_sum + 1.0e-20f);
         for (uint32_t r = 0u; r < top_k; ++r) {
             out_wt[r] *= norm;
         }

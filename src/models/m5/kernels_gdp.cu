@@ -50,7 +50,7 @@ __device__ __forceinline__ float conv4_step_silu(
     if (slen > 0u) {
         state_row[slen - 1u] = __float2bfloat16_rn(x_cur);
     }
-    return dev_silu(acc);
+    return fast_silu_f32(acc);
 }
 
 /* Fused per-(slot, head) GDP recurrence + conv1d + L2 norm + Mamba2 gated RMSNorm.
@@ -132,7 +132,7 @@ __global__ void k_gdp_fused_recurrence(
 
         /* 2b. Householder delta-rule updates: u = 0 .. num_householder - 1 */
         for (uint32_t u = 0u; u < num_householder; ++u) {
-            const float beta_u = dev_sigmoid(__bfloat162float(row[off_beta + u * n_heads + h]));
+            const float beta_u = fast_sigmoid_f32(__bfloat162float(row[off_beta + u * n_heads + h]));
 
             /* Convolve + SiLU + L2-norm K[u, h, 0..D_k-1] */
             const uint32_t k_conv_base = num_householder * V_dim + u * K_dim + h * key_head_dim;
@@ -206,11 +206,11 @@ __global__ void k_gdp_fused_recurrence(
             }
             const float o_bf16 = __bfloat162float(__float2bfloat16_rn(o_val));
             const float gate_v = __bfloat162float(row[h * head_dim + v]);
-            const float zv     = o_bf16 * dev_silu(gate_v);
+            const float zv     = o_bf16 * fast_silu_f32(gate_v);
             s_v[v] = zv;
             z_sq += zv * zv;
         }
-        const float z_inv = rsqrtf(block_sum(z_sq, s_red) / (float)head_dim + norm_eps);
+        const float z_inv = rsqrtf(block_sum(z_sq, s_red) * fast_rcp_f32((float)head_dim) + norm_eps);
         __nv_bfloat16* dst = out_normed + tok_idx * V_dim + h * head_dim;
         for (uint32_t v = tid; v < head_dim; v += blockDim.x) {
             const float nw = __bfloat162float(norm_w[h * head_dim + v]);

@@ -127,7 +127,7 @@ __global__ void k_wide_read_rmsnorm(
     }
 
     const float total_sq = block_sum(sum_sq, s_red);
-    const float inv_rms = rsqrtf(total_sq / (float)H + eps);
+    const float inv_rms = rsqrtf(total_sq * fast_rcp_f32((float)H) + eps);
     __nv_bfloat16* dst = out + (uint64_t)t * H;
 
     if (residual_fp32) {
@@ -215,7 +215,7 @@ __global__ void k_rmsnorm_bf16(
         const float v = __bfloat162float(row_in[i]);
         sum_sq += v * v;
     }
-    const float inv_rms = rsqrtf(block_sum(sum_sq, s_red) / (float)D + eps);
+    const float inv_rms = rsqrtf(block_sum(sum_sq, s_red) * fast_rcp_f32((float)D) + eps);
     for (uint32_t i = threadIdx.x; i < D; i += blockDim.x) {
         const float v = __bfloat162float(row_in[i]);
         const float gw = __bfloat162float(w[i]);
@@ -237,18 +237,19 @@ __global__ void k_layernorm_bf16(
     const __nv_bfloat16* row_in = x + (uint64_t)t * D;
     __nv_bfloat16* row_out = out + (uint64_t)t * D;
 
+    const float inv_D = fast_rcp_f32((float)D);
     float sum = 0.0f;
     for (uint32_t i = threadIdx.x; i < D; i += blockDim.x) {
         sum += __bfloat162float(row_in[i]);
     }
-    const float mean = block_sum(sum, s_red) / (float)D;
+    const float mean = block_sum(sum, s_red) * inv_D;
 
     float var_sum = 0.0f;
     for (uint32_t i = threadIdx.x; i < D; i += blockDim.x) {
         const float d = __bfloat162float(row_in[i]) - mean;
         var_sum += d * d;
     }
-    const float inv_std = rsqrtf(block_sum(var_sum, s_red) / (float)D + eps);
+    const float inv_std = rsqrtf(block_sum(var_sum, s_red) * inv_D + eps);
 
     for (uint32_t i = threadIdx.x; i < D; i += blockDim.x) {
         const float n = (__bfloat162float(row_in[i]) - mean) * inv_std;
@@ -285,12 +286,13 @@ __global__ void k_mtp_enorm_hnorm_concat(
     const __nv_bfloat16* hr = h_in + (uint64_t)t * H;
     __nv_bfloat16* dst = out_2h + (uint64_t)t * (2ull * H);
 
+    const float inv_H = fast_rcp_f32((float)H);
     float e_sq = 0.0f;
     for (uint32_t i = threadIdx.x; i < H; i += blockDim.x) {
         const float v = __bfloat162float(er[i]);
         e_sq += v * v;
     }
-    const float e_inv = rsqrtf(block_sum(e_sq, s_red) / (float)H + eps);
+    const float e_inv = rsqrtf(block_sum(e_sq, s_red) * inv_H + eps);
     for (uint32_t i = threadIdx.x; i < H; i += blockDim.x) {
         dst[i] = __float2bfloat16_rn(__bfloat162float(er[i]) * e_inv * __bfloat162float(enorm_w[i]));
     }
@@ -300,7 +302,7 @@ __global__ void k_mtp_enorm_hnorm_concat(
         const float v = __bfloat162float(hr[i]);
         h_sq += v * v;
     }
-    const float h_inv = rsqrtf(block_sum(h_sq, s_red) / (float)H + eps);
+    const float h_inv = rsqrtf(block_sum(h_sq, s_red) * inv_H + eps);
     for (uint32_t i = threadIdx.x; i < H; i += blockDim.x) {
         dst[H + i] = __float2bfloat16_rn(__bfloat162float(hr[i]) * h_inv * __bfloat162float(hnorm_w[i]));
     }
@@ -581,11 +583,10 @@ __global__ void k_dequant_fp8_to_bf16(
     uint32_t src_rows, uint32_t src_cols,
     bool transpose)
 {
-    const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const uint64_t total = (uint64_t)src_rows * src_cols;
-    if (idx >= total) return;
-    const uint32_t r = (uint32_t)(idx / src_cols);
-    const uint32_t c = (uint32_t)(idx - (uint64_t)r * src_cols);
+    const uint32_t r = blockIdx.x;
+    const uint32_t c = blockIdx.y * blockDim.x + threadIdx.x;
+    if (r >= src_rows || c >= src_cols) return;
+    const uint64_t idx = (uint64_t)r * src_cols + c;
 
     float sc = 1.0f;
     if (fmt == (uint32_t)M5_WEIGHT_MXFP8) {
@@ -609,11 +610,10 @@ __global__ void k_transpose_bf16(
     __nv_bfloat16* __restrict__ dst,
     uint32_t src_rows, uint32_t src_cols)
 {
-    const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const uint64_t total = (uint64_t)src_rows * src_cols;
-    if (idx >= total) return;
-    const uint32_t r = (uint32_t)(idx / src_cols);
-    const uint32_t c = (uint32_t)(idx - (uint64_t)r * src_cols);
+    const uint32_t r = blockIdx.x;
+    const uint32_t c = blockIdx.y * blockDim.x + threadIdx.x;
+    if (r >= src_rows || c >= src_cols) return;
+    const uint64_t idx = (uint64_t)r * src_cols + c;
     dst[(uint64_t)c * src_rows + r] = src[idx];
 }
 
@@ -651,7 +651,7 @@ __global__ void k_finalize_nvfp4_scale2(float* __restrict__ d_scale2) {
     if (threadIdx.x == 0u && blockIdx.x == 0u) {
         const float amax = *d_scale2;
         /* NVFP4 global scale_2 maps tensor amax into E4M3(448) * E2M1(6) = 2688 */
-        *d_scale2 = (amax > 0.0f) ? (amax / (448.0f * 6.0f)) : 1.0f;
+        *d_scale2 = (amax > 0.0f) ? (amax * (1.0f / (448.0f * 6.0f))) : 1.0f;
     }
 }
 
@@ -676,11 +676,11 @@ __global__ void k_quantize_bf16_to_nvfp4_blocks(
         vals[i] = __bfloat162float(src[base + (uint32_t)i]);
         bmax = fmaxf(bmax, fabsf(vals[i]));
     }
-    const float raw_s = (scale2 > 0.0f) ? (bmax / (6.0f * scale2)) : 0.0f;
+    const float raw_s = (scale2 > 0.0f) ? (bmax * fast_rcp_f32(6.0f * scale2)) : 0.0f;
     const uint8_t e4 = dev_float_to_e4m3_rn(raw_s);
     dst_scale[bid] = e4;
     const float eff_s = m5_e4m3_to_f32(e4) * scale2;
-    const float inv_s = (eff_s > 0.0f) ? (1.0f / eff_s) : 0.0f;
+    const float inv_s = (eff_s > 0.0f) ? fast_rcp_f32(eff_s) : 0.0f;
 
     uint8_t* out_p = dst_packed + (bid << 3);
     #pragma unroll
@@ -785,7 +785,9 @@ __device__ __forceinline__ float block_sum_f32(float v, float* s_buf) {
         s_buf[0] = tot;
     }
     __syncthreads();
-    return s_buf[0];
+    const float res = s_buf[0];
+    __syncthreads();
+    return res;
 }
 
 __device__ __forceinline__ uint32_t block_sum_u32(uint32_t v, uint32_t* s_buf) {
@@ -800,7 +802,9 @@ __device__ __forceinline__ uint32_t block_sum_u32(uint32_t v, uint32_t* s_buf) {
         s_buf[0] = tot;
     }
     __syncthreads();
-    return s_buf[0];
+    const uint32_t res = s_buf[0];
+    __syncthreads();
+    return res;
 }
 
 struct M5FilterThresholds {
@@ -865,7 +869,7 @@ __device__ void compute_filter_thresholds(
     out.tie_max_idx      = (int32_t)V;
     out.thr_minp         = -FLT_MAX;
     out.thr_p            = -FLT_MAX;
-    out.inv_t            = (sp.temperature > 0.0f) ? (1.0f / sp.temperature) : 0.0f;
+    out.inv_t            = (sp.temperature > 0.0f) ? fast_rcp_f32(sp.temperature) : 0.0f;
 
     /* Pass 1: exact max, min, and argmax of presence-adjusted logits. */
     float   best_v = -FLT_MAX;
@@ -917,6 +921,7 @@ __device__ void compute_filter_thresholds(
     out.max_logit  = s_val[0];
     out.argmax_idx = s_idx[0];
     const float min_logit = s_val[16];
+    __syncthreads();
 
     if (sp.temperature <= 0.0f || sp.top_k == 1u) {
         return;
@@ -1117,7 +1122,7 @@ __global__ void k_compute_filtered_probs(
         d_probs_out[i] = w;
     }
     const float Z = block_sum_f32(local_z, s_val);
-    const float inv_z = (Z > 0.0f) ? (1.0f / Z) : 0.0f;
+    const float inv_z = (Z > 0.0f) ? fast_rcp_f32(Z) : 0.0f;
     for (uint32_t i = threadIdx.x; i < V; i += blockDim.x) {
         if (inv_z > 0.0f) d_probs_out[i] *= inv_z;
         else              d_probs_out[i] = ((int32_t)i == ft.argmax_idx) ? 1.0f : 0.0f;
@@ -1406,7 +1411,8 @@ void launch_dequant_fp8_to_bf16(
 {
     const uint64_t total = (uint64_t)src_rows * src_cols;
     if (total == 0ull) return;
-    k_dequant_fp8_to_bf16<<<(uint32_t)((total + 255ull) / 256ull), 256u, 0, stream>>>(
+    dim3 grid(src_rows, (src_cols + 255u) / 256u);
+    k_dequant_fp8_to_bf16<<<grid, 256u, 0, stream>>>(
         src_e4m3, (uint32_t)fmt, scale_u8, scale_f32, scale_tensor, dst_bf16,
         src_rows, src_cols, transpose);
 }
@@ -1419,7 +1425,8 @@ void launch_transpose_bf16(
 {
     const uint64_t total = (uint64_t)src_rows * src_cols;
     if (total == 0ull) return;
-    k_transpose_bf16<<<(uint32_t)((total + 255ull) / 256ull), 256u, 0, stream>>>(
+    dim3 grid(src_rows, (src_cols + 255u) / 256u);
+    k_transpose_bf16<<<grid, 256u, 0, stream>>>(
         src, dst, src_rows, src_cols);
 }
 

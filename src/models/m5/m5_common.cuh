@@ -43,7 +43,7 @@ __device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 x) {
 __device__ __forceinline__ float dev_clamped_relu2(float x, float clamp_val) {
     float v = x;
     if (clamp_val > 0.0f) {
-        v = clamp_val * tanhf(x / clamp_val);
+        v = clamp_val * tanhf(x * fast_rcp_f32(clamp_val));
         /* Match BF16 intermediate rounding from vLLM NemotronShortcutClampedActivation */
         v = __bfloat162float(__float2bfloat16_rn(v));
     }
@@ -53,17 +53,17 @@ __device__ __forceinline__ float dev_clamped_relu2(float x, float clamp_val) {
 
 /* Wide Residual read factor: c_k = sigmoid(read_logit_k) */
 __device__ __forceinline__ float wide_read_factor(float read_logit) {
-    return dev_sigmoid(read_logit);
+    return fast_sigmoid_f32(read_logit);
 }
 
 /* Wide Residual write factor: w_k = 2 * sigmoid(write_logit_k) */
 __device__ __forceinline__ float wide_write_factor(float write_logit) {
-    return 2.0f * dev_sigmoid(write_logit);
+    return 2.0f * fast_sigmoid_f32(write_logit);
 }
 
 /* Wide Residual retention discount: gamma_k = 1 - max_forget * sigmoid(-retention_logit_k) */
 __device__ __forceinline__ float wide_retention_factor(float retention_logit, float max_forget) {
-    return 1.0f - max_forget * dev_sigmoid(-retention_logit);
+    return 1.0f - max_forget * fast_sigmoid_f32(-retention_logit);
 }
 
 /* Portable hardware E4M3 FP8 -> FP32 (works on CUDA 13.0-13.5 and sm_100a/sm_103a/sm_120a/sm_121a). */

@@ -50,9 +50,10 @@ __device__ __forceinline__ void write_kv_vec(
             const uint32_t d = (g << 5) + lane;
             const float v = __bfloat162float(src[d]);
             const float amax = warp_max(fabsf(v));
-            const float s = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+            const float s = (amax > 0.0f) ? (amax * (1.0f / 448.0f)) : 1.0f;
+            const float inv_s = (amax > 0.0f) ? (448.0f * fast_rcp_f32(amax)) : 1.0f;
             if (lane == 0u) sc[g] = s;
-            dst[d] = dev_float_to_e4m3_rn(v / s);
+            dst[d] = dev_float_to_e4m3_rn(v * inv_s);
         }
     }
 }
@@ -294,13 +295,16 @@ __global__ void k_sdsa_select_topk_rows(
     __syncthreads();
 
     /* Pass B: fill remaining slots with ties equal to kth_key. */
-    for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
-        if (s_write_cnt >= top_k) break;
-        const uint32_t bits = __float_as_uint(scores[i]);
-        const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-        if (key == kth_key) {
-            const uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-            if (pos < top_k) out_idx[pos] = (int32_t)i;
+    const uint32_t base_cnt = s_write_cnt;
+    __syncthreads();
+    if (base_cnt < top_k) {
+        for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
+            const uint32_t bits = __float_as_uint(scores[i]);
+            const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+            if (key == kth_key) {
+                const uint32_t pos = atomicAdd(&s_write_cnt, 1u);
+                if (pos < top_k) out_idx[pos] = (int32_t)i;
+            }
         }
     }
     __syncthreads();
@@ -401,7 +405,7 @@ __global__ void k_nope_mqa_attn(
     }
 
     if (d < head_dim) {
-        const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        const float inv_l = (l_run > 0.0f) ? fast_rcp_f32(l_run) : 0.0f;
         out[((uint64_t)row * n_heads + h) * head_dim + d] = __float2bfloat16_rn(acc * inv_l);
     }
 }

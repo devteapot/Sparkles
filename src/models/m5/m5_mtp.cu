@@ -120,6 +120,13 @@ struct M5MtpModule {
 
 namespace {
 
+__device__ __forceinline__ float mtp_fast_rcp_f32(float x) {
+    float r;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    r = fmaf(fmaf(-x, r, 1.0f), r, r);
+    return r;
+}
+
 /* Single-token NoPE MQA attention on MTP's own contiguous BF16 KV cache.
  * Grid: (num_heads), Block: (128). Writes k_in/v_in at pos, then attends 0..pos. */
 __global__ void mtp_kv_write_and_attn_kernel(
@@ -166,6 +173,7 @@ __global__ void mtp_kv_write_and_attn_kernel(
         }
         __syncthreads();
         const float score = smem[0];
+        __syncthreads();
 
         const float m_new = fmaxf(m_max, score);
         const float alpha = expf(m_max - m_new);
@@ -179,7 +187,7 @@ __global__ void mtp_kv_write_and_attn_kernel(
         }
     }
 
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const float inv_l = (l_sum > 0.0f) ? mtp_fast_rcp_f32(l_sum) : 0.0f;
     __nv_bfloat16* o_row = out + (size_t)h * D;
     for (uint32_t e = 0u; e < elems_per_t && e < 4u; ++e) {
         const uint32_t d = tid + e * blockDim.x;
@@ -779,6 +787,19 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     mtp->d_res_sum       = mtp->alloc_gpu<float>(1u);
     mtp->d_draft_seen    = mtp->alloc_gpu<uint32_t>((c.vocab_size + 31u) / 32u);
 
+    if (mtp->k_cache) {
+        cudaMemset(mtp->k_cache, 0, (size_t)mtp->max_batch * mtp->max_ctx * c.head_dim * sizeof(__nv_bfloat16));
+    }
+    if (mtp->v_cache) {
+        cudaMemset(mtp->v_cache, 0, (size_t)mtp->max_batch * mtp->max_ctx * c.head_dim * sizeof(__nv_bfloat16));
+    }
+    if (mtp->slot_hidden) {
+        cudaMemset(mtp->slot_hidden, 0, (size_t)mtp->max_batch * H * sizeof(__nv_bfloat16));
+    }
+    if (mtp->d_draft_seen) {
+        cudaMemset(mtp->d_draft_seen, 0, ((c.vocab_size + 31u) / 32u) * sizeof(uint32_t));
+    }
+
     M5SamplingParams greedy{};
     cudaMemcpy(mtp->d_greedy_sp, &greedy, sizeof(M5SamplingParams), cudaMemcpyHostToDevice);
     mtp->slot_pos.assign(mtp->max_batch, 0u);
@@ -807,6 +828,17 @@ void m5_mtp_reset_slot(M5MtpModule* mtp, uint32_t sess) {
     if (!mtp || sess >= mtp->max_batch) return;
     mtp->slot_pos[sess]   = 0u;
     mtp->accept_ema[sess] = 0.75f;
+    const size_t kv_slot_elems = (size_t)mtp->max_ctx * mtp->head_dim;
+    if (mtp->k_cache) {
+        cudaMemset(mtp->k_cache + (size_t)sess * kv_slot_elems, 0, kv_slot_elems * sizeof(__nv_bfloat16));
+    }
+    if (mtp->v_cache) {
+        cudaMemset(mtp->v_cache + (size_t)sess * kv_slot_elems, 0, kv_slot_elems * sizeof(__nv_bfloat16));
+    }
+    if (mtp->slot_hidden) {
+        cudaMemset(mtp->slot_hidden + (size_t)sess * mtp->hidden_size, 0,
+                   (size_t)mtp->hidden_size * sizeof(__nv_bfloat16));
+    }
 }
 
 uint32_t m5_mtp_slot_pos(const M5MtpModule* mtp, uint32_t sess) {

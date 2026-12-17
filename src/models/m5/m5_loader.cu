@@ -1434,7 +1434,7 @@ M5Engine* m5_engine_create(const char* model_dir,
     eng->d_slot_ids       = eng->alloc_gpu<uint32_t>(eng->opts.max_batch);
     eng->d_positions      = eng->alloc_gpu<uint32_t>(eng->opts.max_batch);
     eng->d_seq_lens       = eng->alloc_gpu<uint32_t>(eng->opts.max_batch);
-    eng->d_sampling       = eng->alloc_gpu<M5SamplingParams>(eng->opts.max_batch);
+    eng->d_sampling       = eng->alloc_gpu<M5SamplingParams>((size_t)eng->opts.max_batch * 8u);
     eng->d_out_tokens     = eng->alloc_gpu<int32_t>(eng->opts.max_batch * 8u);
     eng->seen_mask_words  = (c.vocab_size + 31u) / 32u;
     eng->d_seen_mask      = eng->alloc_gpu<uint32_t>((size_t)eng->opts.max_batch * eng->seen_mask_words);
