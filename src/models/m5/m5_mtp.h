@@ -8,8 +8,11 @@
  *   - enorm(embed(tok)) || hnorm(h_prev) -> eh_proj [H, 2*H]
  *   - Single ShortcutMoEAttentionLayer (or NemotronShortcutMoEAttentionLayer when
  *     moe_shortcut_disable_mtp == true) with plain residual (wide_residual=false)
+ *   - Optional 4-head DSA Lightning Indexer (active when sdsa_enabled && pos >= index_topk)
+ *   - Optional native qscale_weight MXFP8 quantization for quantizable dense projections
+ *   - Offset-sorted pinned-staging zero-copy loader for native MXFP4/NVFP4 routed experts
  *   - final_layernorm -> shared lm_head -> greedy/stochastic draft token
- *   - Own paged/contiguous KV cache for the single MTP attention layer
+ *   - Own paged/contiguous KV cache + DSA indexer key cache for the single MTP attention layer
  *   - Transactional rollback for GDP conv/SSM state, KV positions, and MTP KV state
  */
 
@@ -28,10 +31,12 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
                                        bool adaptive);
 void         m5_mtp_destroy(M5MtpModule* mtp);
 
-bool         m5_mtp_is_ready(const M5MtpModule* mtp);
-uint32_t     m5_mtp_depth(const M5MtpModule* mtp);
-bool         m5_mtp_is_adaptive(const M5MtpModule* mtp);
-double       m5_mtp_gpu_allocated_gb(const M5MtpModule* mtp);
+bool           m5_mtp_is_ready(const M5MtpModule* mtp);
+uint32_t       m5_mtp_depth(const M5MtpModule* mtp);
+bool           m5_mtp_is_adaptive(const M5MtpModule* mtp);
+bool           m5_mtp_has_indexer(const M5MtpModule* mtp);
+M5WeightFormat m5_mtp_dense_format(const M5MtpModule* mtp);
+double         m5_mtp_gpu_allocated_gb(const M5MtpModule* mtp);
 
 void         m5_mtp_reset_slot(M5MtpModule* mtp, uint32_t sess);
 uint32_t     m5_mtp_slot_pos(const M5MtpModule* mtp, uint32_t sess);

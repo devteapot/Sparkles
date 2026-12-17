@@ -12,10 +12,14 @@
 
 #include "m5_engine_internal.h"
 
+#include <cuda_fp8.h>
+
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 using namespace sparkles::m5;
@@ -34,8 +38,13 @@ struct M5MtpModule {
     float    rms_eps      = M5_RMS_EPS;
     float    act_clamp    = M5_ACT_CLAMP_DEFAULT;
 
-    std::vector<void*> gpu_allocs;
-    size_t             gpu_bytes = 0u;
+    struct GpuAlloc {
+        int   dev = 0;
+        void* ptr = nullptr;
+    };
+    std::vector<GpuAlloc> gpu_allocs;
+    size_t                gpu_bytes    = 0u;
+    M5WeightFormat        dense_format = M5_WEIGHT_BF16;
 
     /* MTP weights (single shared block reused for depth 1..3) */
     const __nv_bfloat16* enorm_w             = nullptr; /* [H] */
@@ -48,6 +57,20 @@ struct M5MtpModule {
     M5LinearWeight       k_proj{};
     M5LinearWeight       v_proj{};
     M5LinearWeight       o_proj{};
+    /* Optional 4-head DSA / single-head SDSA Lightning Indexer */
+    bool                 has_indexer         = false;
+    bool                 idx_multi_head      = false;
+    uint32_t             idx_n_heads         = 1u;
+    uint32_t             idx_head_dim        = M5_SDSA_INDEX_DIM;
+    uint32_t             idx_topk            = 0u;
+    float                idx_norm_eps        = 1.0e-6f;
+    const __nv_bfloat16* idx_q_norm_w        = nullptr; /* [H] LayerNorm weight */
+    const __nv_bfloat16* idx_q_norm_b        = nullptr; /* [H] LayerNorm bias */
+    M5LinearWeight       idx_q_proj{};                  /* [idx_n_heads * idx_head_dim, H] */
+    M5LinearWeight       idx_k_proj{};                  /* [idx_head_dim, H] */
+    const __nv_bfloat16* idx_k_norm_w        = nullptr; /* [idx_head_dim] LayerNorm weight */
+    const __nv_bfloat16* idx_k_norm_b        = nullptr; /* [idx_head_dim] LayerNorm bias */
+    M5LinearWeight       idx_w_proj{};                  /* [idx_n_heads, H] */
     const __nv_bfloat16* shortcut_input_ln_w = nullptr; /* [H] */
     const __nv_bfloat16* pre_moe_ln_w        = nullptr; /* [H] */
     const __nv_bfloat16* gate_w_bf16         = nullptr;
@@ -62,10 +85,12 @@ struct M5MtpModule {
     const __nv_bfloat16* shortcut_post_norm_w = nullptr;
     const __nv_bfloat16* final_ln_w          = nullptr; /* [H] */
 
-    /* Own contiguous BF16 KV cache for the single MTP attention layer:
-     * [max_batch, max_ctx, head_dim] (HKV == 1 -> tiny VRAM: ~8 MiB at 16K ctx!) */
+    /* Own contiguous BF16 KV cache + DSA indexer key cache for the single MTP attention layer:
+     * k_cache/v_cache: [max_batch, max_ctx, head_dim] (HKV == 1 -> ~8 MiB at 16K ctx)
+     * idx_k_cache:     [max_batch, max_ctx, idx_head_dim] (if has_indexer -> ~4 MiB at 16K ctx) */
     __nv_bfloat16*        k_cache       = nullptr;
     __nv_bfloat16*        v_cache       = nullptr;
+    __nv_bfloat16*        idx_k_cache   = nullptr;
     __nv_bfloat16*        slot_hidden   = nullptr; /* [max_batch, H] latest accepted hidden */
     std::vector<uint32_t> slot_pos;                /* [max_batch] */
     std::vector<float>    accept_ema;              /* [max_batch] for adaptive kd */
@@ -80,6 +105,13 @@ struct M5MtpModule {
     __nv_bfloat16* d_q         = nullptr; /* [HQ*D] */
     __nv_bfloat16* d_k         = nullptr; /* [D] */
     __nv_bfloat16* d_v         = nullptr; /* [D] */
+    __nv_bfloat16* d_idx_q_in  = nullptr; /* [H] LayerNorm scratch for DSA indexer */
+    __nv_bfloat16* d_idx_q     = nullptr; /* [idx_n_heads * idx_head_dim] */
+    __nv_bfloat16* d_idx_k     = nullptr; /* [idx_head_dim] */
+    __nv_bfloat16* d_idx_w     = nullptr; /* [idx_n_heads] */
+    float*         d_idx_scores = nullptr; /* [max_ctx] */
+    int32_t*       d_idx_topk  = nullptr; /* [idx_topk] */
+    int32_t*       d_idx_valid = nullptr; /* [1] */
     __nv_bfloat16* d_attn_tmp  = nullptr; /* [HQ*D] */
     __nv_bfloat16* d_attn_out  = nullptr; /* [H] */
     __nv_bfloat16* d_routed_in = nullptr; /* [H] */
@@ -107,14 +139,22 @@ struct M5MtpModule {
     M5StateSnapshot* rollback_snap = nullptr;
 
     template <typename T>
-    T* alloc_gpu(size_t count) {
+    T* alloc_gpu_on_device(size_t count, int dev) {
         if (count == 0u) return nullptr;
         void* p = nullptr;
         const size_t bytes = count * sizeof(T);
-        if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
-        gpu_allocs.push_back(p);
+        if (dev != 0) cudaSetDevice(dev);
+        const cudaError_t err = cudaMalloc(&p, bytes);
+        if (dev != 0) cudaSetDevice(0);
+        if (err != cudaSuccess) return nullptr;
+        gpu_allocs.push_back(GpuAlloc{dev, p});
         gpu_bytes += bytes;
         return static_cast<T*>(p);
+    }
+
+    template <typename T>
+    T* alloc_gpu(size_t count) {
+        return alloc_gpu_on_device<T>(count, 0);
     }
 };
 
@@ -127,33 +167,271 @@ __device__ __forceinline__ float mtp_fast_rcp_f32(float x) {
     return r;
 }
 
-/* Single-token NoPE MQA attention on MTP's own contiguous BF16 KV cache.
- * Grid: (num_heads), Block: (128). Writes k_in/v_in at pos, then attends 0..pos. */
+__device__ __forceinline__ float mtp_warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float mtp_warp_max(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint8_t mtp_f32_to_e4m3_rn(float v) {
+    v = fminf(fmaxf(v, -448.0f), 448.0f);
+    uint8_t c = (uint8_t)__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+    if ((c & 0x7Fu) == 0x7Fu) c = (uint8_t)((c & 0x80u) | 0x7Eu);
+    return c;
+}
+
+/* Convert positive power-of-2 (or general positive) FP32 scale to OCP UE8M0 byte.
+ * Exact bit-for-bit `(float_bits(s) >> 23) & 0xFF` for power-of-2 qscale_weight. */
+__device__ __forceinline__ uint8_t mtp_f32_to_ue8m0_exact(float s) {
+    const uint32_t bits = __float_as_uint(s);
+    if ((bits & 0x80000000u) != 0u || (bits & 0x7FFFFFFFu) == 0u) return 255u;
+    const uint32_t exp = (bits >> 23) & 0xFFu;
+    if (exp == 255u) return 255u;
+    if (exp == 0u)   return 0u;
+    const uint32_t man = bits & 0x007FFFFFu;
+    uint32_t e = exp + ((man >= 0x00400000u) ? 1u : 0u);
+    if (e > 254u) e = 254u;
+    return (uint8_t)e;
+}
+
+/* Exact reciprocal 1 / ue8m0_to_f32(e8m0) via exponent bit flip (0 divisions, 0 CALL.REL). */
+__device__ __forceinline__ float mtp_ue8m0_inv_f32(uint8_t e8m0) {
+    if (e8m0 == 255u) return 0.0f;
+    if (e8m0 == 0u)   return 1.7014118346046923e+38f; /* 2^+127 */
+    if (e8m0 == 254u) return 5.877471754111438e-39f;  /* 2^-127 */
+    return __uint_as_float((uint32_t)(254u - e8m0) << 23);
+}
+
+/* Quantize BF16 [rows, cols] -> MXFP8 E4M3 [rows, cols] + UE8M0 [rows, cols/32].
+ * 1 warp (32 lanes) = 1 MXFP8 block of 32 elements.
+ * scale_mode: 0 = dynamic block-32 amax, 1 = per-block32 F32 qscale_weight,
+ *             2 = per-row F32 qscale_weight, 3 = per-tensor F32 qscale_weight,
+ *             4 = per-block32 U8 UE8M0. */
+__global__ void mtp_quantize_bf16_to_mxfp8_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    const float* __restrict__ qscale_f32,
+    const uint8_t* __restrict__ qscale_u8,
+    uint8_t* __restrict__ dst_e4m3,
+    uint8_t* __restrict__ dst_scale,
+    uint32_t rows, uint32_t n_blocks,
+    uint32_t scale_mode)
+{
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t row     = blockIdx.y;
+    const uint32_t blk     = blockIdx.x * 4u + warp_id;
+    if (row >= rows || blk >= n_blocks) return;
+
+    const uint64_t bid  = (uint64_t)row * n_blocks + blk;
+    const uint64_t base = bid << 5;
+    const float w = __bfloat162float(src_bf16[base + lane]);
+
+    uint8_t e8m0 = 255u;
+    if (scale_mode == 0u) {
+        const float amax = mtp_warp_max(fabsf(w));
+        if (amax > 0.0f) {
+            const float need = amax * (1.0f / 448.0f);
+            const uint32_t bits = __float_as_uint(fmaxf(need, 1.1754943508222875e-38f));
+            uint32_t e = (bits >> 23) & 0xFFu;
+            if ((bits & 0x007FFFFFu) != 0u && e < 254u) ++e;
+            if (e > 254u) e = 254u;
+            e8m0 = (uint8_t)e;
+        }
+    } else if (scale_mode == 1u) {
+        e8m0 = mtp_f32_to_ue8m0_exact(qscale_f32[bid]);
+    } else if (scale_mode == 2u) {
+        e8m0 = mtp_f32_to_ue8m0_exact(qscale_f32[row]);
+    } else if (scale_mode == 3u) {
+        e8m0 = mtp_f32_to_ue8m0_exact(qscale_f32[0]);
+    } else {
+        e8m0 = qscale_u8[bid];
+    }
+
+    const float inv_s = mtp_ue8m0_inv_f32(e8m0);
+    dst_e4m3[base + lane] = mtp_f32_to_e4m3_rn(w * inv_s);
+    if (lane == 0u) dst_scale[bid] = e8m0;
+}
+
+/* Single-token 4-head DSA / single-head SDSA Lightning Indexer scoring on contiguous
+ * MTP idx_k_slot [max_ctx, idx_dim]. Grid: ((ctx_len + 3) / 4), Block: (128 = 4 warps).
+ * Matches kernels_attn.cu::k_sdsa_score_rows bit-for-bit:
+ *   Multi-head DSA: score(s) = sum_{h=0..H_idx-1} max(q[h] . k[s], 0) * w[h] * (D * H_idx)^(-0.5)
+ *   Single-head:    score(s) = q . k[s] */
+__global__ void mtp_dsa_score_kernel(
+    const __nv_bfloat16* __restrict__ idx_q,
+    const __nv_bfloat16* __restrict__ idx_k_slot,
+    const __nv_bfloat16* __restrict__ idx_w,
+    uint32_t ctx_len, uint32_t idx_n_heads, uint32_t idx_dim,
+    float* __restrict__ d_scores)
+{
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t key_pos = blockIdx.x * 4u + warp_id;
+    if (key_pos >= ctx_len) return;
+
+    const __nv_bfloat16* k_row = idx_k_slot + (size_t)key_pos * idx_dim;
+
+    if (idx_w == nullptr && idx_n_heads <= 1u) {
+        float dot = 0.0f;
+        for (uint32_t d = lane; d < idx_dim; d += 32u) {
+            dot += __bfloat162float(idx_q[d]) * __bfloat162float(k_row[d]);
+        }
+        dot = mtp_warp_sum(dot);
+        if (lane == 0u) d_scores[key_pos] = dot;
+    } else {
+        const float w_scale = rsqrtf((float)idx_dim * (float)idx_n_heads);
+        float total = 0.0f;
+        for (uint32_t h = 0u; h < idx_n_heads; ++h) {
+            const __nv_bfloat16* q_row = idx_q + (size_t)h * idx_dim;
+            float dot = 0.0f;
+            for (uint32_t d = lane; d < idx_dim; d += 32u) {
+                dot += __bfloat162float(q_row[d]) * __bfloat162float(k_row[d]);
+            }
+            dot = mtp_warp_sum(dot);
+            if (lane == 0u) {
+                const float gate = __bfloat162float(idx_w[h]) * w_scale;
+                total += fmaxf(dot, 0.0f) * gate;
+            }
+        }
+        if (lane == 0u) d_scores[key_pos] = total;
+    }
+}
+
+/* Exact 4-pass 8-bit MSB radix Top-K selection on FP32 scores[0..ctx_len-1].
+ * Grid: (1), Block: (256). Matches kernels_attn.cu::k_sdsa_select_topk_rows with zero spills. */
+__global__ void mtp_dsa_select_topk_kernel(
+    const float* __restrict__ d_scores,
+    uint32_t ctx_len, uint32_t top_k,
+    int32_t* __restrict__ d_topk_indices,
+    int32_t* __restrict__ d_valid_count)
+{
+    if (top_k == 0u || ctx_len <= top_k) {
+        if (threadIdx.x == 0u) d_valid_count[0] = -1;
+        return;
+    }
+
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    __shared__ uint32_t s_write_cnt;
+
+    if (threadIdx.x == 0u) {
+        s_prefix = 0u;
+        s_rem    = top_k;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint32_t shift = (uint32_t)(24 - pass * 8);
+        const uint32_t mask  = (pass == 0) ? 0u : (~0u << (32u - (uint32_t)(pass * 8)));
+        s_hist[threadIdx.x] = 0u;
+        __syncthreads();
+
+        const uint32_t cur_pref = s_prefix;
+        for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
+            const uint32_t bits = __float_as_uint(d_scores[i]);
+            const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+            if ((key & mask) == cur_pref) {
+                const uint32_t bucket = (key >> shift) & 0xFFu;
+                atomicAdd(&s_hist[bucket], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (threadIdx.x == 0u) {
+            uint32_t rem = s_rem;
+            for (int b = 255; b >= 0; --b) {
+                const uint32_t cnt = s_hist[b];
+                if (rem <= cnt) {
+                    s_prefix |= ((uint32_t)b << shift);
+                    s_rem = rem;
+                    break;
+                }
+                rem -= cnt;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t kth_key = s_prefix;
+    if (threadIdx.x == 0u) s_write_cnt = 0u;
+    __syncthreads();
+
+    /* Pass A: collect all keys strictly greater than kth_key. */
+    for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
+        const uint32_t bits = __float_as_uint(d_scores[i]);
+        const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+        if (key > kth_key) {
+            const uint32_t out_pos = atomicAdd(&s_write_cnt, 1u);
+            if (out_pos < top_k) d_topk_indices[out_pos] = (int32_t)i;
+        }
+    }
+    __syncthreads();
+
+    /* Pass B: fill remaining slots with ties equal to kth_key. */
+    const uint32_t base_cnt = s_write_cnt;
+    __syncthreads();
+    if (base_cnt < top_k) {
+        for (uint32_t i = threadIdx.x; i < ctx_len; i += blockDim.x) {
+            const uint32_t bits = __float_as_uint(d_scores[i]);
+            const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+            if (key == kth_key) {
+                const uint32_t out_pos = atomicAdd(&s_write_cnt, 1u);
+                if (out_pos < top_k) d_topk_indices[out_pos] = (int32_t)i;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        d_valid_count[0] = (int32_t)(s_write_cnt < top_k ? s_write_cnt : top_k);
+    }
+}
+
+/* Single-token NoPE MQA attention (dense or DSA Top-K sparse) on MTP's contiguous BF16 KV cache.
+ * Grid: (num_heads), Block: (128). Attends 0..pos (dense) or topk_indices[0..valid_count-1] (sparse),
+ * reading k_in/v_in directly when s == pos, and writes k_in/v_in at pos from head 0. */
 __global__ void mtp_kv_write_and_attn_kernel(
-    const __nv_bfloat16* __restrict__ q_in,  /* [HQ, D] */
-    const __nv_bfloat16* __restrict__ k_in,  /* [D] */
-    const __nv_bfloat16* __restrict__ v_in,  /* [D] */
-    __nv_bfloat16* __restrict__ k_cache_slot,/* [max_ctx, D] */
-    __nv_bfloat16* __restrict__ v_cache_slot,/* [max_ctx, D] */
-    __nv_bfloat16* __restrict__ out,         /* [HQ, D] */
+    const __nv_bfloat16* __restrict__ q_in,        /* [HQ, D] */
+    const __nv_bfloat16* __restrict__ k_in,        /* [D] */
+    const __nv_bfloat16* __restrict__ v_in,        /* [D] */
+    __nv_bfloat16* __restrict__ k_cache_slot,      /* [max_ctx, D] */
+    __nv_bfloat16* __restrict__ v_cache_slot,      /* [max_ctx, D] */
+    const int32_t* __restrict__ topk_indices,      /* [top_k] or nullptr for dense */
+    const int32_t* __restrict__ valid_count,       /* [1] or nullptr for dense */
+    __nv_bfloat16* __restrict__ out,               /* [HQ, D] */
     uint32_t pos, uint32_t D, float scale)
 {
     const uint32_t h   = blockIdx.x;
     const uint32_t tid = threadIdx.x;
 
-    /* Head 0 writes K/V into slot cache; sync via grid? No: write in every block (idempotent) or
-     * better: separate tiny write before kernel, or read k_in/v_in directly when s == pos! */
     const __nv_bfloat16* q_row = q_in + (size_t)h * D;
 
-    /* Each thread handles 2 elements of D=256 (or strided for arbitrary D) */
+    /* Each thread handles up to 4 elements (D <= 512; D = 256 -> 2 elements/thread) in registers. */
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const uint32_t elems_per_t = (D + blockDim.x - 1u) / blockDim.x;
-    float m_max = -1e30f;
+    float m_max = -FLT_MAX;
     float l_sum = 0.0f;
 
     __shared__ float smem[4]; /* 4 warps */
 
-    for (uint32_t s = 0u; s <= pos; ++s) {
+    const bool use_sparse = (topk_indices != nullptr && valid_count != nullptr && valid_count[0] > 0);
+    const uint32_t n_keys = use_sparse ? (uint32_t)valid_count[0] : (pos + 1u);
+
+    for (uint32_t j = 0u; j < n_keys; ++j) {
+        const int32_t key_pos = use_sparse ? topk_indices[j] : (int32_t)j;
+        if (key_pos < 0 || (uint32_t)key_pos > pos) continue;
+        const uint32_t s = (uint32_t)key_pos;
+
         const __nv_bfloat16* k_row = (s == pos) ? k_in : (k_cache_slot + (size_t)s * D);
         const __nv_bfloat16* v_row = (s == pos) ? v_in : (v_cache_slot + (size_t)s * D);
 
@@ -162,12 +440,14 @@ __global__ void mtp_kv_write_and_attn_kernel(
             dot += __bfloat162float(q_row[d]) * __bfloat162float(k_row[d]);
         }
         /* Warp reduce */
+        #pragma unroll
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
         if ((tid & 31u) == 0u) smem[tid >> 5] = dot;
         __syncthreads();
         float total = 0.0f;
         if (tid < 4u) total = smem[tid];
         if (tid < 32u) {
+            #pragma unroll
             for (int off = 2; off > 0; off >>= 1) total += __shfl_down_sync(0xFFFFFFFFu, total, off);
             if (tid == 0u) smem[0] = total * scale;
         }
@@ -176,12 +456,13 @@ __global__ void mtp_kv_write_and_attn_kernel(
         __syncthreads();
 
         const float m_new = fmaxf(m_max, score);
-        const float alpha = expf(m_max - m_new);
+        const float alpha = (l_sum > 0.0f) ? expf(m_max - m_new) : 0.0f;
         const float p     = expf(score - m_new);
         l_sum = l_sum * alpha + p;
         m_max = m_new;
 
-        for (uint32_t e = 0u; e < elems_per_t && e < 4u; ++e) {
+        #pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
             const uint32_t d = tid + e * blockDim.x;
             if (d < D) acc[e] = acc[e] * alpha + p * __bfloat162float(v_row[d]);
         }
@@ -189,7 +470,8 @@ __global__ void mtp_kv_write_and_attn_kernel(
 
     const float inv_l = (l_sum > 0.0f) ? mtp_fast_rcp_f32(l_sum) : 0.0f;
     __nv_bfloat16* o_row = out + (size_t)h * D;
-    for (uint32_t e = 0u; e < elems_per_t && e < 4u; ++e) {
+    #pragma unroll
+    for (uint32_t e = 0u; e < 4u; ++e) {
         const uint32_t d = tid + e * blockDim.x;
         if (d < D) o_row[d] = __float2bfloat16(acc[e] * inv_l);
     }
@@ -256,7 +538,7 @@ bool mtp_step_one_logits(M5MtpModule* mtp, M5Engine* eng, uint32_t sess,
         launch_rmsnorm_bf16(mtp->d_h, mtp->shortcut_input_ln_w, mtp->d_routed_in, 1u, H, mtp->rms_eps, st);
     }
 
-    /* 3. Single-layer NoPE MQA Attention with plain residual */
+    /* 3. Single-layer NoPE MQA Attention (+ optional 4-head DSA Lightning Indexer) with plain residual */
     launch_rmsnorm_bf16(mtp->d_h, mtp->input_ln_w, mtp->d_x_norm, 1u, H, mtp->rms_eps, st);
     if (mtp->fused_qkv) {
         launch_linear_bf16(mtp->d_x_norm, mtp->qkv_proj, mtp->d_qkv_buf, 1u, false, st);
@@ -268,11 +550,53 @@ bool mtp_step_one_logits(M5MtpModule* mtp, M5Engine* eng, uint32_t sess,
         launch_linear_bf16(mtp->d_x_norm, mtp->v_proj, mtp->d_v, 1u, false, st);
     }
 
+    const bool sdsa_enabled = (mtp->idx_topk > 0u && c.index_topk > 0u && !eng->opts.disable_sdsa);
+    const bool use_indexer  = (sdsa_enabled && mtp->has_indexer && mtp->idx_k_cache != nullptr);
+    const bool run_sparse   = (use_indexer && pos >= mtp->idx_topk);
+
+    if (use_indexer) {
+        const uint32_t idx_dim = mtp->idx_head_dim;
+        __nv_bfloat16* idx_k_slot = mtp->idx_k_cache + (size_t)sess * mtp->max_ctx * idx_dim;
+        __nv_bfloat16* idx_k_pos  = idx_k_slot + (size_t)pos * idx_dim;
+
+        /* Always update idx_k_cache at pos so transitioning past index_topk (2048) is seamless */
+        if (mtp->idx_multi_head && mtp->idx_k_norm_w) {
+            launch_linear_bf16(mtp->d_x_norm, mtp->idx_k_proj, mtp->d_idx_k, 1u, false, st);
+            launch_layernorm_bf16(mtp->d_idx_k, mtp->idx_k_norm_w, mtp->idx_k_norm_b,
+                                  idx_k_pos, 1u, idx_dim, mtp->idx_norm_eps, st);
+        } else {
+            launch_linear_bf16(mtp->d_x_norm, mtp->idx_k_proj, idx_k_pos, 1u, false, st);
+        }
+
+        if (run_sparse) {
+            const __nv_bfloat16* q_in = mtp->d_x_norm;
+            if (mtp->idx_multi_head && mtp->idx_q_norm_w) {
+                launch_layernorm_bf16(mtp->d_x_norm, mtp->idx_q_norm_w, mtp->idx_q_norm_b,
+                                      mtp->d_idx_q_in, 1u, H, mtp->idx_norm_eps, st);
+                q_in = mtp->d_idx_q_in;
+            }
+            launch_linear_bf16(q_in, mtp->idx_q_proj, mtp->d_idx_q, 1u, false, st);
+            if (mtp->idx_multi_head) {
+                launch_linear_bf16(mtp->d_x_norm, mtp->idx_w_proj, mtp->d_idx_w, 1u, false, st);
+            }
+            const uint32_t ctx_len = pos + 1u;
+            mtp_dsa_score_kernel<<<(ctx_len + 3u) / 4u, 128u, 0, st>>>(
+                mtp->d_idx_q, idx_k_slot,
+                mtp->idx_multi_head ? mtp->d_idx_w : nullptr,
+                ctx_len, mtp->idx_n_heads, idx_dim, mtp->d_idx_scores);
+            mtp_dsa_select_topk_kernel<<<1u, 256u, 0, st>>>(
+                mtp->d_idx_scores, ctx_len, mtp->idx_topk,
+                mtp->d_idx_topk, mtp->d_idx_valid);
+        }
+    }
+
     __nv_bfloat16* k_slot = mtp->k_cache + (size_t)sess * mtp->max_ctx * D;
     __nv_bfloat16* v_slot = mtp->v_cache + (size_t)sess * mtp->max_ctx * D;
     mtp_kv_write_and_attn_kernel<<<mtp->num_heads, 128, 0, st>>>(
-        mtp->d_q, mtp->d_k, mtp->d_v, k_slot, v_slot, mtp->d_attn_tmp,
-        pos, D, 1.0f / std::sqrt((float)D));
+        mtp->d_q, mtp->d_k, mtp->d_v, k_slot, v_slot,
+        run_sparse ? mtp->d_idx_topk : nullptr,
+        run_sparse ? mtp->d_idx_valid : nullptr,
+        mtp->d_attn_tmp, pos, D, 1.0f / std::sqrt((float)D));
     launch_linear_bf16(mtp->d_attn_tmp, mtp->o_proj, mtp->d_attn_out, 1u, false, st);
     launch_add_bf16(mtp->d_h, mtp->d_attn_out, H, st);
 
@@ -597,6 +921,441 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     return true;
 }
 
+const StTensorInfo* mtp_find_scale_tensor(const M5SafetensorsReader& r, const std::string& prefix) {
+    static const char* kSuffixes[] = {
+        ".weight_scale", ".qscale_weight", ".weight_scale_inv", "_scale", ".scale"
+    };
+    for (const char* suf : kSuffixes) {
+        if (const StTensorInfo* t = r.find_lm(prefix + suf)) return t;
+        if (const StTensorInfo* t = r.find_exact(prefix + suf)) return t;
+    }
+    return nullptr;
+}
+
+const StTensorInfo* mtp_find_scale2_tensor(const M5SafetensorsReader& r, const std::string& prefix) {
+    static const char* kSuffixes[] = {
+        ".weight_scale_2", "_scale_2", ".scale_2"
+    };
+    for (const char* suf : kSuffixes) {
+        if (const StTensorInfo* t = r.find_lm(prefix + suf)) return t;
+        if (const StTensorInfo* t = r.find_exact(prefix + suf)) return t;
+    }
+    return nullptr;
+}
+
+/* Load one of MTP's 8 quantizable dense projections:
+ * When eng->opts.dense_mode == M5_DENSE_FP8 and weight is BF16/F16/F32 with cols % 32 == 0,
+ * quantize on GPU to M5_WEIGHT_MXFP8 using exact power-of-2 F32 *.qscale_weight
+ * (e8m0 = (float_bits(s) >> 23) & 0xFF, q = round_e4m3(clamp(W / s, -448, 448))).
+ * Otherwise preserve checkpoint format via eng->load_linear(..., allow_nvfp4_quant=false). */
+bool mtp_load_dense_linear(M5Engine* eng,
+                           M5MtpModule* mtp,
+                           const M5SafetensorsReader& r,
+                           const std::string& prefix,
+                           uint32_t expected_rows,
+                           uint32_t expected_cols,
+                           M5LinearWeight& out) {
+    const StTensorInfo* w_info = r.find_lm(prefix + ".weight");
+    if (!w_info) w_info = r.find_exact(prefix + ".weight");
+    if (!w_info) return false;
+
+    const bool can_quant_mxfp8 =
+        (eng->opts.dense_mode == M5_DENSE_FP8) &&
+        ((expected_cols % 32u) == 0u) &&
+        (w_info->dtype == StDtype::BF16 || w_info->dtype == StDtype::F16 || w_info->dtype == StDtype::F32);
+
+    if (!can_quant_mxfp8) {
+        if (!eng->load_linear(r, prefix, expected_rows, expected_cols, false, out)) return false;
+        if (out.format != M5_WEIGHT_BF16) mtp->dense_format = out.format;
+        return true;
+    }
+
+    const size_t total_elems = (size_t)expected_rows * expected_cols;
+    if (w_info->numel() != total_elems) return false;
+
+    const uint32_t n_blocks     = expected_cols >> 5;
+    const size_t   total_blocks = (size_t)expected_rows * n_blocks;
+
+    __nv_bfloat16* d_bf16   = nullptr;
+    float*         d_qs_f32 = nullptr;
+    uint8_t*       d_qs_u8  = nullptr;
+
+    auto cleanup_tmp = [&]() {
+        if (d_bf16)   cudaFree(d_bf16);
+        if (d_qs_f32) cudaFree(d_qs_f32);
+        if (d_qs_u8)  cudaFree(d_qs_u8);
+    };
+
+    if (cudaMalloc(&d_bf16, total_elems * sizeof(__nv_bfloat16)) != cudaSuccess) {
+        cleanup_tmp();
+        return false;
+    }
+    if (w_info->dtype == StDtype::BF16) {
+        if (cudaMemcpy(d_bf16, r.data_ptr(w_info), total_elems * sizeof(__nv_bfloat16),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            cleanup_tmp();
+            return false;
+        }
+    } else {
+        std::vector<uint16_t> h_bf16;
+        if (!r.read_as_bf16_u16(w_info, h_bf16) || h_bf16.size() != total_elems ||
+            cudaMemcpy(d_bf16, h_bf16.data(), total_elems * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            cleanup_tmp();
+            return false;
+        }
+    }
+
+    const StTensorInfo* s_info = r.find_lm(prefix + ".qscale_weight");
+    if (!s_info) s_info = r.find_exact(prefix + ".qscale_weight");
+
+    uint32_t scale_mode = 0u; /* 0 = dynamic block-32 fallback */
+    if (s_info != nullptr) {
+        const size_t s_numel = s_info->numel();
+        if (s_info->dtype == StDtype::U8 && s_numel == total_blocks) {
+            scale_mode = 4u;
+            if (cudaMalloc(&d_qs_u8, total_blocks) != cudaSuccess ||
+                cudaMemcpy(d_qs_u8, r.data_ptr(s_info), total_blocks, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cleanup_tmp();
+                return false;
+            }
+        } else if (s_numel == total_blocks || s_numel == (size_t)expected_rows || s_numel == 1u) {
+            if (s_numel == total_blocks)             scale_mode = 1u;
+            else if (s_numel == (size_t)expected_rows) scale_mode = 2u;
+            else                                     scale_mode = 3u;
+
+            if (cudaMalloc(&d_qs_f32, s_numel * sizeof(float)) != cudaSuccess) {
+                cleanup_tmp();
+                return false;
+            }
+            if (s_info->dtype == StDtype::F32) {
+                if (cudaMemcpy(d_qs_f32, r.data_ptr(s_info), s_numel * sizeof(float),
+                               cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cleanup_tmp();
+                    return false;
+                }
+            } else {
+                std::vector<float> h_sf;
+                if (!r.read_as_f32(s_info, h_sf) || h_sf.size() != s_numel ||
+                    cudaMemcpy(d_qs_f32, h_sf.data(), s_numel * sizeof(float),
+                               cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cleanup_tmp();
+                    return false;
+                }
+            }
+        }
+    }
+
+    uint8_t* d_e4m3  = mtp->alloc_gpu<uint8_t>(total_elems);
+    uint8_t* d_scale = mtp->alloc_gpu<uint8_t>(total_blocks);
+    if (!d_e4m3 || !d_scale) {
+        cleanup_tmp();
+        return false;
+    }
+
+    const dim3 grid((n_blocks + 3u) / 4u, expected_rows);
+    mtp_quantize_bf16_to_mxfp8_kernel<<<grid, 128u, 0, eng->stream>>>(
+        d_bf16, d_qs_f32, d_qs_u8, d_e4m3, d_scale, expected_rows, n_blocks, scale_mode);
+    const cudaError_t sync_err = cudaStreamSynchronize(eng->stream);
+    cleanup_tmp();
+    if (sync_err != cudaSuccess) return false;
+
+    out = M5LinearWeight{};
+    out.format = M5_WEIGHT_MXFP8;
+    out.rows   = expected_rows;
+    out.cols   = expected_cols;
+    out.data   = d_e4m3;
+    out.scale  = d_scale;
+    mtp->dense_format = M5_WEIGHT_MXFP8;
+    return true;
+}
+
+/* Load optional MTP DSA / SDSA Lightning Indexer tensors:
+ *   Mistral-native (7 tensors):
+ *     indexer.q_input_norm.{weight,bias} [H]
+ *     indexer.k_norm.{weight,bias}       [D_idx]
+ *     indexer.wq_b.weight (+qscale_weight) [H_idx * D_idx, H]  (MXFP8 in --dense-mode fp8)
+ *     indexer.wk.weight                  [D_idx, H]            (BF16)
+ *     indexer.weights_proj.weight        [H_idx, H]            (BF16)
+ *   HF single-head SDSA fallback (2 tensors):
+ *     indexer.q_proj.weight, indexer.k_proj.weight [D_idx, H]  (BF16)
+ * Returns true if indexer was loaded cleanly OR omitted by checkpoint; false only on corrupt partial load. */
+bool mtp_load_indexer(M5Engine* eng,
+                      M5MtpModule* mtp,
+                      const M5SafetensorsReader& r,
+                      const std::string& attn_p) {
+    const M5ModelConfig& c = eng->cfg;
+    if (c.index_topk == 0u || eng->opts.disable_sdsa) {
+        mtp->has_indexer = false;
+        return true;
+    }
+
+    const uint32_t H = c.hidden_size;
+    const std::string ip = attn_p + ".indexer";
+
+    const StTensorInfo* wqb = r.find_lm(ip + ".wq_b.weight");
+    const StTensorInfo* wk  = r.find_lm(ip + ".wk.weight");
+    const StTensorInfo* wp  = r.find_lm(ip + ".weights_proj.weight");
+    if (wqb && wk && wp) {
+        uint32_t idx_dim   = c.index_head_dim;
+        uint32_t idx_heads = c.index_num_heads;
+        if (wk->shape.size() == 2u && wk->shape[0] > 0) idx_dim   = (uint32_t)wk->shape[0];
+        if (wp->shape.size() == 2u && wp->shape[0] > 0) idx_heads = (uint32_t)wp->shape[0];
+        if (idx_dim == 0u || idx_heads == 0u) return false;
+
+        const StTensorInfo* qnw = r.find_lm(ip + ".q_input_norm.weight");
+        const StTensorInfo* qnb = r.find_lm(ip + ".q_input_norm.bias");
+        const StTensorInfo* knw = r.find_lm(ip + ".k_norm.weight");
+        const StTensorInfo* knb = r.find_lm(ip + ".k_norm.bias");
+        if (!qnw || !knw) return false;
+
+        bool ok = eng->upload_bf16(r, qnw, mtp->idx_q_norm_w) &&
+                  (!qnb || eng->upload_bf16(r, qnb, mtp->idx_q_norm_b)) &&
+                  eng->upload_bf16(r, knw, mtp->idx_k_norm_w) &&
+                  (!knb || eng->upload_bf16(r, knb, mtp->idx_k_norm_b)) &&
+                  mtp_load_dense_linear(eng, mtp, r, ip + ".wq_b", idx_heads * idx_dim, H, mtp->idx_q_proj) &&
+                  eng->load_linear(r, ip + ".wk", idx_dim, H, false, mtp->idx_k_proj) &&
+                  eng->load_linear(r, ip + ".weights_proj", idx_heads, H, false, mtp->idx_w_proj);
+        if (!ok) return false;
+
+        mtp->has_indexer    = true;
+        mtp->idx_multi_head = true;
+        mtp->idx_n_heads    = idx_heads;
+        mtp->idx_head_dim   = idx_dim;
+        mtp->idx_topk       = c.index_topk;
+        mtp->idx_norm_eps   = c.index_norm_eps;
+        return true;
+    }
+
+    const StTensorInfo* qp = r.find_lm(ip + ".q_proj.weight");
+    const StTensorInfo* kp = r.find_lm(ip + ".k_proj.weight");
+    if (qp && kp) {
+        uint32_t idx_dim = c.index_head_dim;
+        if (kp->shape.size() == 2u && kp->shape[0] > 0) idx_dim = (uint32_t)kp->shape[0];
+        if (idx_dim == 0u) return false;
+
+        bool ok = eng->load_linear(r, ip + ".q_proj", idx_dim, H, false, mtp->idx_q_proj) &&
+                  eng->load_linear(r, ip + ".k_proj", idx_dim, H, false, mtp->idx_k_proj);
+        if (!ok) return false;
+
+        mtp->has_indexer    = true;
+        mtp->idx_multi_head = false;
+        mtp->idx_n_heads    = 1u;
+        mtp->idx_head_dim   = idx_dim;
+        mtp->idx_topk       = c.index_topk;
+        mtp->idx_norm_eps   = c.index_norm_eps;
+        return true;
+    }
+
+    mtp->has_indexer = false;
+    return true;
+}
+
+/* Fast offset-sorted, double-buffered pinned-staging loader for MTP's native per-expert packed FP4
+ * routed experts (512 MXFP4 experts = 2,048 tensors, 1.594 GiB on Nano).
+ * NEVER double-quantizes native MXFP4/NVFP4 experts. Falls back to eng->load_experts for
+ * stacked or non-packed-FP4 synthetic checkpoints. */
+bool mtp_load_experts_fast(M5Engine* eng,
+                           M5MtpModule* mtp,
+                           const M5SafetensorsReader& r,
+                           const std::string& moe_prefix,
+                           uint32_t n_exp,
+                           uint32_t latent_dim,
+                           uint32_t inter_dim,
+                           M5ExpertWeights& out) {
+    /* Stacked layout -> delegate directly to engine loader */
+    if (r.find_lm(moe_prefix + ".experts.up_proj") ||
+        r.find_lm(moe_prefix + ".experts.up_proj.weight")) {
+        return eng->load_experts(r, moe_prefix, n_exp, latent_dim, inter_dim, out);
+    }
+
+    const bool has_hf_exp  = (r.find_lm(moe_prefix + ".experts.0.up_proj.weight") != nullptr);
+    const bool has_mis_exp = !has_hf_exp && (r.find_lm(moe_prefix + ".experts.0.w1.weight") != nullptr);
+    if (!has_hf_exp && !has_mis_exp) return false;
+
+    const char* up_sfx = has_mis_exp ? ".w1" : ".up_proj";
+    const char* dn_sfx = has_mis_exp ? ".w2" : ".down_proj";
+    const StTensorInfo* pe0_up = r.find_lm(moe_prefix + ".experts.0" + up_sfx + ".weight");
+    const size_t up_w_bytes = (size_t)inter_dim * (latent_dim / 2u);
+    if (!pe0_up || pe0_up->dtype != StDtype::U8 || pe0_up->nbytes != up_w_bytes) {
+        /* Non-packed-FP4 per-expert layout -> delegate to engine loader */
+        return eng->load_experts(r, moe_prefix, n_exp, latent_dim, inter_dim, out);
+    }
+
+    const std::string ep0 = moe_prefix + ".experts.0";
+    const StTensorInfo* s0_up  = mtp_find_scale_tensor(r, ep0 + up_sfx);
+    const StTensorInfo* s2_up0 = mtp_find_scale2_tensor(r, ep0 + up_sfx);
+    if (!s0_up || s0_up->dtype != StDtype::U8) return false;
+
+    const bool is_nvfp4 = (s2_up0 != nullptr) ||
+                          (s0_up->nbytes == (size_t)inter_dim * (latent_dim / 16u));
+    const uint32_t blk = is_nvfp4 ? 16u : 32u;
+    const size_t up_s_bytes = (size_t)inter_dim  * (latent_dim / blk);
+    const size_t dn_w_bytes = (size_t)latent_dim * (inter_dim  / 2u);
+    const size_t dn_s_bytes = (size_t)latent_dim * (inter_dim  / blk);
+    const size_t est_bytes  = (size_t)n_exp * (up_w_bytes + up_s_bytes + dn_w_bytes + dn_s_bytes);
+    const int exp_dev       = eng->pick_expert_device(est_bytes);
+
+    uint8_t* d_up_pk = mtp->alloc_gpu_on_device<uint8_t>((size_t)n_exp * up_w_bytes, exp_dev);
+    uint8_t* d_up_sc = mtp->alloc_gpu_on_device<uint8_t>((size_t)n_exp * up_s_bytes, exp_dev);
+    uint8_t* d_dn_pk = mtp->alloc_gpu_on_device<uint8_t>((size_t)n_exp * dn_w_bytes, exp_dev);
+    uint8_t* d_dn_sc = mtp->alloc_gpu_on_device<uint8_t>((size_t)n_exp * dn_s_bytes, exp_dev);
+    if (!d_up_pk || !d_up_sc || !d_dn_pk || !d_dn_sc) return false;
+
+    struct MtpCopyItem {
+        uint32_t       shard_idx;
+        size_t         file_off;
+        const uint8_t* src;
+        uint8_t*       dst;
+        size_t         nbytes;
+    };
+    std::vector<MtpCopyItem> items;
+    items.reserve((size_t)n_exp * 4u);
+
+    std::vector<float> h_up_s2, h_dn_s2;
+    if (is_nvfp4) {
+        h_up_s2.assign(n_exp, 1.0f);
+        h_dn_s2.assign(n_exp, 1.0f);
+    }
+
+    size_t max_item_bytes = 0u;
+    size_t total_bytes    = 0u;
+    for (uint32_t e = 0u; e < n_exp; ++e) {
+        const std::string ep = moe_prefix + ".experts." + std::to_string(e);
+        const StTensorInfo* uw = r.find_lm(ep + up_sfx + ".weight");
+        const StTensorInfo* us = mtp_find_scale_tensor(r, ep + up_sfx);
+        const StTensorInfo* dw = r.find_lm(ep + dn_sfx + ".weight");
+        const StTensorInfo* ds = mtp_find_scale_tensor(r, ep + dn_sfx);
+        if (!uw || !us || !dw || !ds ||
+            uw->dtype != StDtype::U8 || us->dtype != StDtype::U8 ||
+            dw->dtype != StDtype::U8 || ds->dtype != StDtype::U8 ||
+            uw->nbytes != up_w_bytes || us->nbytes != up_s_bytes ||
+            dw->nbytes != dn_w_bytes || ds->nbytes != dn_s_bytes) {
+            return false;
+        }
+        items.push_back(MtpCopyItem{uw->shard_idx, uw->data_off, r.data_ptr(uw), d_up_pk + (size_t)e * up_w_bytes, up_w_bytes});
+        items.push_back(MtpCopyItem{us->shard_idx, us->data_off, r.data_ptr(us), d_up_sc + (size_t)e * up_s_bytes, up_s_bytes});
+        items.push_back(MtpCopyItem{dw->shard_idx, dw->data_off, r.data_ptr(dw), d_dn_pk + (size_t)e * dn_w_bytes, dn_w_bytes});
+        items.push_back(MtpCopyItem{ds->shard_idx, ds->data_off, r.data_ptr(ds), d_dn_sc + (size_t)e * dn_s_bytes, dn_s_bytes});
+        max_item_bytes = std::max(max_item_bytes, std::max(std::max(up_w_bytes, up_s_bytes), std::max(dn_w_bytes, dn_s_bytes)));
+        total_bytes   += up_w_bytes + up_s_bytes + dn_w_bytes + dn_s_bytes;
+
+        if (is_nvfp4) {
+            std::vector<float> tmp;
+            if (const StTensorInfo* s2 = mtp_find_scale2_tensor(r, ep + up_sfx)) {
+                if (r.read_as_f32(s2, tmp) && !tmp.empty()) h_up_s2[e] = tmp[0];
+            }
+            if (const StTensorInfo* s2 = mtp_find_scale2_tensor(r, ep + dn_sfx)) {
+                if (r.read_as_f32(s2, tmp) && !tmp.empty()) h_dn_s2[e] = tmp[0];
+            }
+        }
+    }
+
+    /* Sort all 4 * n_exp (2,048) transfers by (shard_idx, file_off) for sequential disk/mmap reads. */
+    std::sort(items.begin(), items.end(), [](const MtpCopyItem& a, const MtpCopyItem& b) {
+        if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+        return a.file_off < b.file_off;
+    });
+
+    cudaStream_t st = eng->stream;
+    const size_t stage_cap = std::max(max_item_bytes, std::min<size_t>(16ull << 20, total_bytes));
+    uint8_t* h_stage[2] = {nullptr, nullptr};
+    cudaEvent_t ev[2]   = {nullptr, nullptr};
+    bool pinned_ok = (stage_cap > 0u) &&
+                     (cudaHostAlloc(&h_stage[0], stage_cap, cudaHostAllocDefault) == cudaSuccess) &&
+                     (cudaHostAlloc(&h_stage[1], stage_cap, cudaHostAllocDefault) == cudaSuccess) &&
+                     (cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess) &&
+                     (cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess);
+
+    bool copy_ok = true;
+    if (pinned_ok) {
+        struct StageChunk {
+            size_t   stage_off;
+            uint8_t* dst;
+            size_t   nbytes;
+        };
+        std::vector<StageChunk> chunks[2];
+        bool in_flight[2] = {false, false};
+        uint32_t cur = 0u;
+        size_t used  = 0u;
+
+        auto flush_buf = [&](uint32_t b) -> bool {
+            for (const StageChunk& ch : chunks[b]) {
+                if (cudaMemcpyAsync(ch.dst, h_stage[b] + ch.stage_off, ch.nbytes,
+                                    cudaMemcpyDefault, st) != cudaSuccess) {
+                    return false;
+                }
+            }
+            if (!chunks[b].empty()) {
+                if (cudaEventRecord(ev[b], st) != cudaSuccess) return false;
+                in_flight[b] = true;
+                chunks[b].clear();
+            }
+            return true;
+        };
+
+        for (const MtpCopyItem& it : items) {
+            if (used + it.nbytes > stage_cap) {
+                if (!flush_buf(cur)) { copy_ok = false; break; }
+                cur ^= 1u;
+                used = 0u;
+                if (in_flight[cur]) {
+                    if (cudaEventSynchronize(ev[cur]) != cudaSuccess) { copy_ok = false; break; }
+                    in_flight[cur] = false;
+                }
+            }
+            std::memcpy(h_stage[cur] + used, it.src, it.nbytes);
+            if (!chunks[cur].empty() &&
+                chunks[cur].back().dst + chunks[cur].back().nbytes == it.dst &&
+                chunks[cur].back().stage_off + chunks[cur].back().nbytes == used) {
+                chunks[cur].back().nbytes += it.nbytes;
+            } else {
+                chunks[cur].push_back(StageChunk{used, it.dst, it.nbytes});
+            }
+            used += it.nbytes;
+        }
+        if (copy_ok && !flush_buf(cur)) copy_ok = false;
+        if (cudaStreamSynchronize(st) != cudaSuccess) copy_ok = false;
+    } else {
+        /* Fallback if host pinned allocation fails: still use offset-sorted async copies */
+        for (const MtpCopyItem& it : items) {
+            if (cudaMemcpyAsync(it.dst, it.src, it.nbytes, cudaMemcpyDefault, st) != cudaSuccess) {
+                copy_ok = false;
+                break;
+            }
+        }
+        if (cudaStreamSynchronize(st) != cudaSuccess) copy_ok = false;
+    }
+
+    if (ev[0])      cudaEventDestroy(ev[0]);
+    if (ev[1])      cudaEventDestroy(ev[1]);
+    if (h_stage[0]) cudaFreeHost(h_stage[0]);
+    if (h_stage[1]) cudaFreeHost(h_stage[1]);
+    if (!copy_ok) return false;
+
+    out = M5ExpertWeights{};
+    out.format     = is_nvfp4 ? M5_WEIGHT_NVFP4 : M5_WEIGHT_MXFP4;
+    out.n_experts  = n_exp;
+    out.latent_dim = latent_dim;
+    out.inter_dim  = inter_dim;
+    out.up_data    = d_up_pk;
+    out.up_scale   = d_up_sc;
+    out.down_data  = d_dn_pk;
+    out.down_scale = d_dn_sc;
+    if (is_nvfp4) {
+        float* d_us2 = mtp->alloc_gpu_on_device<float>(n_exp, exp_dev);
+        float* d_ds2 = mtp->alloc_gpu_on_device<float>(n_exp, exp_dev);
+        if (!d_us2 || !d_ds2 ||
+            cudaMemcpy(d_us2, h_up_s2.data(), n_exp * sizeof(float), cudaMemcpyDefault) != cudaSuccess ||
+            cudaMemcpy(d_ds2, h_dn_s2.data(), n_exp * sizeof(float), cudaMemcpyDefault) != cudaSuccess) {
+            return false;
+        }
+        out.up_scale2   = d_us2;
+        out.down_scale2 = d_ds2;
+    }
+    return true;
+}
+
 } /* anonymous namespace */
 
 /* ============================================================================
@@ -651,15 +1410,16 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
         const std::string attn_p = bp + ".attention";
         ok = eng->upload_bf16(reader, reader.find_lm("mtp_norm_e.weight"), mtp->enorm_w) &&
              eng->upload_bf16(reader, reader.find_lm("mtp_norm_h.weight"), mtp->hnorm_w) &&
-             eng->load_linear(reader, "mtp_linear", H, 2u * H, false, mtp->eh_proj) &&
+             mtp_load_dense_linear(eng, mtp, reader, "mtp_linear", H, 2u * H, mtp->eh_proj) &&
              eng->upload_bf16(reader, reader.find_lm("mtp_norm.weight"), mtp->final_ln_w) &&
              eng->upload_bf16(reader, reader.find_lm(bp + ".attention_norm.weight"), mtp->input_ln_w);
         if (ok) {
             mtp->fused_qkv = false;
-            ok = eng->load_linear(reader, attn_p + ".wq", q_dim, H, false, mtp->q_proj) &&
-                 eng->load_linear(reader, attn_p + ".wk", kv_dim, H, false, mtp->k_proj) &&
-                 eng->load_linear(reader, attn_p + ".wv", kv_dim, H, false, mtp->v_proj) &&
-                 eng->load_linear(reader, attn_p + ".wo", H, q_dim, false, mtp->o_proj);
+            ok = mtp_load_dense_linear(eng, mtp, reader, attn_p + ".wq", q_dim, H, mtp->q_proj) &&
+                 mtp_load_dense_linear(eng, mtp, reader, attn_p + ".wk", kv_dim, H, mtp->k_proj) &&
+                 mtp_load_dense_linear(eng, mtp, reader, attn_p + ".wv", kv_dim, H, mtp->v_proj) &&
+                 mtp_load_dense_linear(eng, mtp, reader, attn_p + ".wo", H, q_dim, mtp->o_proj) &&
+                 mtp_load_indexer(eng, mtp, reader, attn_p);
         }
         if (ok) {
             ok = eng->upload_bf16(reader, reader.find_lm(bp + ".ffn_norm.weight"), mtp->pre_moe_ln_w);
@@ -678,37 +1438,39 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
             }
             ok = ok &&
                  eng->load_linear(reader, bp + ".routed_expert_down_proj", c.moe_latent_size, H, false, mtp->fc1_latent_proj) &&
-                 eng->load_experts(reader, bp, c.n_routed_experts, c.moe_latent_size, c.moe_intermediate_size, mtp->experts) &&
+                 mtp_load_experts_fast(eng, mtp, reader, bp, c.n_routed_experts, c.moe_latent_size, c.moe_intermediate_size, mtp->experts) &&
                  eng->load_linear(reader, bp + ".routed_expert_up_proj", H, c.moe_latent_size, false, mtp->fc2_latent_proj) &&
-                 eng->load_linear(reader, bp + ".shared_experts.w1", c.shared_intermediate_size, H, false, mtp->shared_up_proj) &&
-                 eng->load_linear(reader, bp + ".shared_experts.w2", H, c.shared_intermediate_size, false, mtp->shared_down_proj);
+                 mtp_load_dense_linear(eng, mtp, reader, bp + ".shared_experts.w1", c.shared_intermediate_size, H, mtp->shared_up_proj) &&
+                 mtp_load_dense_linear(eng, mtp, reader, bp + ".shared_experts.w2", H, c.shared_intermediate_size, mtp->shared_down_proj);
             if (const StTensorInfo* f2n = reader.find_lm(bp + ".routed_expert_norm.weight")) {
                 eng->upload_bf16(reader, f2n, mtp->fc2_norm_w);
             }
         }
     } else {
-        /* Load HF MTP weights using engine helpers (allocations tracked in eng->gpu_allocs) */
+        /* Load HF MTP weights using engine helpers (allocations tracked in eng/mtp gpu_allocs) */
         const std::string bp = mp + ".block";
         const std::string attn_p = reader.find_lm(bp + ".mixer.o_proj.weight") ? (bp + ".mixer") : (bp + ".self_attn");
         const std::string moe_p  = bp + ".moe";
 
         ok = eng->upload_bf16(reader, reader.find_lm(mp + ".enorm.weight"), mtp->enorm_w) &&
              eng->upload_bf16(reader, reader.find_lm(mp + ".hnorm.weight"), mtp->hnorm_w) &&
-             eng->load_linear(reader, mp + ".eh_proj", H, 2u * H, false, mtp->eh_proj) &&
+             mtp_load_dense_linear(eng, mtp, reader, mp + ".eh_proj", H, 2u * H, mtp->eh_proj) &&
              eng->upload_bf16(reader, reader.find_lm(mp + ".final_layernorm.weight"), mtp->final_ln_w) &&
              eng->upload_bf16(reader, reader.find_lm(bp + ".input_layernorm.weight"), mtp->input_ln_w);
 
         if (ok) {
             if (reader.find_lm(attn_p + ".qkv_proj.weight")) {
                 mtp->fused_qkv = true;
-                ok = eng->load_linear(reader, attn_p + ".qkv_proj", q_dim + 2u * kv_dim, H, false, mtp->qkv_proj);
+                ok = mtp_load_dense_linear(eng, mtp, reader, attn_p + ".qkv_proj", q_dim + 2u * kv_dim, H, mtp->qkv_proj);
             } else {
                 mtp->fused_qkv = false;
-                ok = eng->load_linear(reader, attn_p + ".q_proj", q_dim, H, false, mtp->q_proj) &&
-                     eng->load_linear(reader, attn_p + ".k_proj", kv_dim, H, false, mtp->k_proj) &&
-                     eng->load_linear(reader, attn_p + ".v_proj", kv_dim, H, false, mtp->v_proj);
+                ok = mtp_load_dense_linear(eng, mtp, reader, attn_p + ".q_proj", q_dim, H, mtp->q_proj) &&
+                     mtp_load_dense_linear(eng, mtp, reader, attn_p + ".k_proj", kv_dim, H, mtp->k_proj) &&
+                     mtp_load_dense_linear(eng, mtp, reader, attn_p + ".v_proj", kv_dim, H, mtp->v_proj);
             }
-            ok = ok && eng->load_linear(reader, attn_p + ".o_proj", H, q_dim, false, mtp->o_proj);
+            ok = ok &&
+                 mtp_load_dense_linear(eng, mtp, reader, attn_p + ".o_proj", H, q_dim, mtp->o_proj) &&
+                 mtp_load_indexer(eng, mtp, reader, attn_p);
         }
 
         if (ok) {
@@ -730,10 +1492,10 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
             }
             ok = ok &&
                  eng->load_linear(reader, moe_p + ".fc1_latent_proj", c.moe_latent_size, H, false, mtp->fc1_latent_proj) &&
-                 eng->load_experts(reader, moe_p, c.n_routed_experts, c.moe_latent_size, c.moe_intermediate_size, mtp->experts) &&
+                 mtp_load_experts_fast(eng, mtp, reader, moe_p, c.n_routed_experts, c.moe_latent_size, c.moe_intermediate_size, mtp->experts) &&
                  eng->load_linear(reader, moe_p + ".fc2_latent_proj", H, c.moe_latent_size, false, mtp->fc2_latent_proj) &&
-                 eng->load_linear(reader, moe_p + ".shared_experts.up_proj", c.shared_intermediate_size, H, false, mtp->shared_up_proj) &&
-                 eng->load_linear(reader, moe_p + ".shared_experts.down_proj", H, c.shared_intermediate_size, false, mtp->shared_down_proj);
+                 mtp_load_dense_linear(eng, mtp, reader, moe_p + ".shared_experts.up_proj", c.shared_intermediate_size, H, mtp->shared_up_proj) &&
+                 mtp_load_dense_linear(eng, mtp, reader, moe_p + ".shared_experts.down_proj", H, c.shared_intermediate_size, mtp->shared_down_proj);
             if (const StTensorInfo* f2n = reader.find_lm(moe_p + ".fc2_norm.weight")) {
                 eng->upload_bf16(reader, f2n, mtp->fc2_norm_w);
             }
@@ -800,27 +1562,58 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
         cudaMemset(mtp->d_draft_seen, 0, ((c.vocab_size + 31u) / 32u) * sizeof(uint32_t));
     }
 
+    if (mtp->has_indexer) {
+        const size_t idx_cache_elems = (size_t)mtp->max_batch * mtp->max_ctx * mtp->idx_head_dim;
+        mtp->idx_k_cache  = mtp->alloc_gpu<__nv_bfloat16>(idx_cache_elems);
+        mtp->d_idx_q_in   = mtp->idx_multi_head ? mtp->alloc_gpu<__nv_bfloat16>(H) : nullptr;
+        mtp->d_idx_q      = mtp->alloc_gpu<__nv_bfloat16>((size_t)mtp->idx_n_heads * mtp->idx_head_dim);
+        mtp->d_idx_k      = mtp->alloc_gpu<__nv_bfloat16>(mtp->idx_head_dim);
+        mtp->d_idx_w      = mtp->idx_multi_head ? mtp->alloc_gpu<__nv_bfloat16>(mtp->idx_n_heads) : nullptr;
+        mtp->d_idx_scores = mtp->alloc_gpu<float>(mtp->max_ctx);
+        mtp->d_idx_topk   = mtp->alloc_gpu<int32_t>(mtp->idx_topk);
+        mtp->d_idx_valid  = mtp->alloc_gpu<int32_t>(1u);
+        if (mtp->idx_k_cache)  cudaMemset(mtp->idx_k_cache,  0, idx_cache_elems * sizeof(__nv_bfloat16));
+        if (mtp->d_idx_q_in)   cudaMemset(mtp->d_idx_q_in,   0, H * sizeof(__nv_bfloat16));
+        if (mtp->d_idx_q)      cudaMemset(mtp->d_idx_q,      0, (size_t)mtp->idx_n_heads * mtp->idx_head_dim * sizeof(__nv_bfloat16));
+        if (mtp->d_idx_k)      cudaMemset(mtp->d_idx_k,      0, mtp->idx_head_dim * sizeof(__nv_bfloat16));
+        if (mtp->d_idx_w)      cudaMemset(mtp->d_idx_w,      0, mtp->idx_n_heads * sizeof(__nv_bfloat16));
+        if (mtp->d_idx_scores) cudaMemset(mtp->d_idx_scores, 0, (size_t)mtp->max_ctx * sizeof(float));
+        if (mtp->d_idx_topk)   cudaMemset(mtp->d_idx_topk,   0, (size_t)mtp->idx_topk * sizeof(int32_t));
+        if (mtp->d_idx_valid)  cudaMemset(mtp->d_idx_valid,  0, sizeof(int32_t));
+    }
+
     M5SamplingParams greedy{};
     cudaMemcpy(mtp->d_greedy_sp, &greedy, sizeof(M5SamplingParams), cudaMemcpyHostToDevice);
     mtp->slot_pos.assign(mtp->max_batch, 0u);
     mtp->accept_ema.assign(mtp->max_batch, 0.75f);
     mtp->rollback_snap = m5_engine_alloc_snapshot(eng);
-    mtp->ready = (mtp->k_cache && mtp->v_cache && mtp->rollback_snap);
+    const bool idx_ok = !mtp->has_indexer ||
+                        (mtp->idx_k_cache && mtp->d_idx_q && mtp->d_idx_k &&
+                         mtp->d_idx_scores && mtp->d_idx_topk && mtp->d_idx_valid &&
+                         (!mtp->idx_multi_head || (mtp->d_idx_q_in && mtp->d_idx_w)));
+    mtp->ready = (mtp->k_cache && mtp->v_cache && mtp->rollback_snap && idx_ok);
     return mtp;
 }
 
 void m5_mtp_destroy(M5MtpModule* mtp) {
     if (!mtp) return;
     if (mtp->rollback_snap) { m5_engine_free_snapshot(mtp->rollback_snap); mtp->rollback_snap = nullptr; }
-    for (void* p : mtp->gpu_allocs) { if (p) cudaFree(p); }
+    for (const M5MtpModule::GpuAlloc& a : mtp->gpu_allocs) {
+        if (!a.ptr) continue;
+        if (a.dev != 0) cudaSetDevice(a.dev);
+        cudaFree(a.ptr);
+        if (a.dev != 0) cudaSetDevice(0);
+    }
     mtp->gpu_allocs.clear();
     delete mtp;
 }
 
-bool     m5_mtp_is_ready(const M5MtpModule* mtp)     { return mtp && mtp->ready; }
-uint32_t m5_mtp_depth(const M5MtpModule* mtp)        { return (mtp && mtp->ready) ? mtp->max_depth : 0u; }
-bool     m5_mtp_is_adaptive(const M5MtpModule* mtp)  { return mtp && mtp->ready && mtp->adaptive; }
-double   m5_mtp_gpu_allocated_gb(const M5MtpModule* mtp) {
+bool           m5_mtp_is_ready(const M5MtpModule* mtp)      { return mtp && mtp->ready; }
+uint32_t       m5_mtp_depth(const M5MtpModule* mtp)         { return (mtp && mtp->ready) ? mtp->max_depth : 0u; }
+bool           m5_mtp_is_adaptive(const M5MtpModule* mtp)   { return mtp && mtp->ready && mtp->adaptive; }
+bool           m5_mtp_has_indexer(const M5MtpModule* mtp)   { return mtp && mtp->ready && mtp->has_indexer; }
+M5WeightFormat m5_mtp_dense_format(const M5MtpModule* mtp)  { return mtp ? mtp->dense_format : M5_WEIGHT_BF16; }
+double         m5_mtp_gpu_allocated_gb(const M5MtpModule* mtp) {
     return mtp ? (double)mtp->gpu_bytes / (1024.0 * 1024.0 * 1024.0) : 0.0;
 }
 
@@ -834,6 +1627,10 @@ void m5_mtp_reset_slot(M5MtpModule* mtp, uint32_t sess) {
     }
     if (mtp->v_cache) {
         cudaMemset(mtp->v_cache + (size_t)sess * kv_slot_elems, 0, kv_slot_elems * sizeof(__nv_bfloat16));
+    }
+    if (mtp->idx_k_cache) {
+        const size_t idx_slot_elems = (size_t)mtp->max_ctx * mtp->idx_head_dim;
+        cudaMemset(mtp->idx_k_cache + (size_t)sess * idx_slot_elems, 0, idx_slot_elems * sizeof(__nv_bfloat16));
     }
     if (mtp->slot_hidden) {
         cudaMemset(mtp->slot_hidden + (size_t)sess * mtp->hidden_size, 0,
