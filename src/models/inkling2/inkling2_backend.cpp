@@ -71,6 +71,7 @@ public:
             !inkling2_engine_has_vision(eng_) ? "off" :
             (inkling2_engine_vision_is_fp8(eng_) ? "fp8" : "bf16")));
         f.push_back(HealthField::make_bool("dspark", inkling2_engine_has_dspark(eng_)));
+        f.push_back(HealthField::make_bool("leviathan_dspark", inkling2_engine_leviathan_dspark_enabled(eng_)));
         f.push_back(HealthField::make_string("dspark_kv",
             !inkling2_engine_has_dspark(eng_) ? "off" :
             (inkling2_engine_dspark_kv_fp8(eng_) ? "fp8_g32" : "bf16")));
