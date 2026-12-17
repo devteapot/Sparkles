@@ -1,0 +1,74 @@
+#pragma once
+/*
+ * Wave 2: Native Single-Block MTP Speculative Draft Head for Mistral 5
+ * (Nano & Flash — NemotronShortcut).
+ *
+ * Matches vllm/models/nemotron_shortcut/nvidia/mtp.py:
+ *   - Shared single MTP block reused across speculative depths d = 1..3
+ *   - enorm(embed(tok)) || hnorm(h_prev) -> eh_proj [H, 2*H]
+ *   - Single ShortcutMoEAttentionLayer (or NemotronShortcutMoEAttentionLayer when
+ *     moe_shortcut_disable_mtp == true) with plain residual (wide_residual=false)
+ *   - final_layernorm -> shared lm_head -> greedy/stochastic draft token
+ *   - Own paged/contiguous KV cache for the single MTP attention layer
+ *   - Transactional rollback for GDP conv/SSM state, KV positions, and MTP KV state
+ */
+
+#include "m5_config.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct M5MtpModule;
+struct M5MtpSnapshot;
+
+/* Internal hooks called by m5_engine.cu */
+M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
+                                       const char* model_dir,
+                                       uint32_t max_depth,
+                                       bool adaptive);
+void         m5_mtp_destroy(M5MtpModule* mtp);
+
+bool         m5_mtp_is_ready(const M5MtpModule* mtp);
+uint32_t     m5_mtp_depth(const M5MtpModule* mtp);
+bool         m5_mtp_is_adaptive(const M5MtpModule* mtp);
+double       m5_mtp_gpu_allocated_gb(const M5MtpModule* mtp);
+
+void         m5_mtp_reset_slot(M5MtpModule* mtp, uint32_t sess);
+uint32_t     m5_mtp_slot_pos(const M5MtpModule* mtp, uint32_t sess);
+
+/* Snapshot / restore of MTP per-slot KV cache + cached hidden state for prefix caching */
+size_t       m5_mtp_snapshot_bytes(const M5MtpModule* mtp);
+bool         m5_mtp_save_slot_state(const M5MtpModule* mtp, uint32_t sess, void* dst_host_buf);
+bool         m5_mtp_restore_slot_state(M5MtpModule* mtp, uint32_t sess,
+                                       const void* src_host_buf, uint32_t restored_pos);
+
+/* Record the latest accepted hidden state h_prev [H] BF16 for a slot after prefill/decode. */
+void         m5_mtp_update_slot_hidden(M5MtpModule* mtp, uint32_t sess,
+                                       const void* d_hidden_bf16, uint32_t pos);
+
+/* Run transactional single-slot speculative step (MTP-1..3 + optional Suffix fallback). */
+bool         m5_mtp_run_spec_step_slot0(M5Engine* eng,
+                                        M5MtpModule* mtp,
+                                        int32_t cur_tok,
+                                        uint32_t max_emit,
+                                        bool allow_mtp,
+                                        int32_t* out_tokens,
+                                        uint32_t* out_count,
+                                        uint64_t* out_drafted,
+                                        uint64_t* out_accepted,
+                                        const M5SamplingParams* sampling);
+
+/* Run transactional batched speculative step across B slots. */
+bool         m5_mtp_run_spec_step_batch(M5Engine* eng,
+                                        M5MtpModule* mtp,
+                                        uint32_t B,
+                                        const uint32_t* slot_ids,
+                                        const int32_t* input_tokens,
+                                        const uint32_t* max_emit_per_slot,
+                                        uint32_t req_kd,
+                                        int32_t* out_tokens_stride8,
+                                        uint32_t* out_counts,
+                                        uint64_t* out_drafted,
+                                        uint64_t* out_accepted,
+                                        uint32_t* out_used_kd,
+                                        const M5SamplingParams* sampling_params);

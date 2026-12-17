@@ -1,0 +1,253 @@
+#pragma once
+/*
+ * Internal CUDA Engine Structures & Weight-Loading Helpers shared between
+ * m5_engine.cu (Wave 1) and m5_mtp.cu (Wave 2).
+ */
+
+#include "m5_config.h"
+#include "m5_kernels.h"
+#include "m5_mtp.h"
+#include "m5_safetensors.h"
+#include "m5_vision.h"
+#include "core/suffix_draft.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct M5LayerWeights {
+    M5LayerType type     = M5_LAYER_GDP;
+    uint32_t    attn_idx = UINT32_MAX;
+    uint32_t    gdp_idx  = UINT32_MAX;
+    uint32_t    moe_idx  = UINT32_MAX;
+
+    /* Wide Residual R=3 connection around the primary mixer/MLP */
+    const float*         read_logit       = nullptr; /* [R] FP32 */
+    const float*         write_logit      = nullptr; /* [R] FP32 */
+    const float*         retention_logit  = nullptr; /* [R] FP32 or nullptr */
+    const __nv_bfloat16* input_ln_w       = nullptr; /* [H] BF16 */
+
+    /* GDP (linear_attention / shortcut_moe_gdp) */
+    sparkles::m5::M5LinearWeight gdp_in_proj{};
+    const __nv_bfloat16*         gdp_conv_w  = nullptr; /* [conv_dim, conv_k] */
+    const float*                 gdp_A_log   = nullptr; /* [n_heads] */
+    const float*                 gdp_dt_bias = nullptr; /* [n_heads] */
+    const __nv_bfloat16*         gdp_norm_w  = nullptr; /* [value_dim] */
+    sparkles::m5::M5LinearWeight gdp_out_proj{};
+
+    /* Attention (full_attention / shortcut_moe_attn) */
+    bool                         fused_qkv = false;
+    sparkles::m5::M5LinearWeight qkv_proj{};
+    sparkles::m5::M5LinearWeight q_proj{};
+    sparkles::m5::M5LinearWeight k_proj{};
+    sparkles::m5::M5LinearWeight v_proj{};
+    sparkles::m5::M5LinearWeight o_proj{};
+    bool                         has_indexer = false;
+    bool                         idx_multi_head = false;
+    uint32_t                     idx_n_heads    = 1u;
+    const __nv_bfloat16*         idx_q_norm_w   = nullptr; /* [H] LayerNorm weight (DSA) */
+    const __nv_bfloat16*         idx_q_norm_b   = nullptr; /* [H] LayerNorm bias   (DSA) */
+    sparkles::m5::M5LinearWeight idx_q_proj{};             /* [idx_n_heads * idx_dim, H] */
+    sparkles::m5::M5LinearWeight idx_k_proj{};             /* [idx_dim, H] */
+    const __nv_bfloat16*         idx_k_norm_w   = nullptr; /* [idx_dim] LayerNorm weight (DSA) */
+    const __nv_bfloat16*         idx_k_norm_b   = nullptr; /* [idx_dim] LayerNorm bias   (DSA) */
+    sparkles::m5::M5LinearWeight idx_w_proj{};             /* [idx_n_heads, H] (DSA) */
+
+    /* Dense MLP (mlp) */
+    sparkles::m5::M5LinearWeight mlp_up_proj{};
+    sparkles::m5::M5LinearWeight mlp_down_proj{};
+
+    /* Shortcut Latent MoE (shortcut_moe_attn / shortcut_moe_gdp) */
+    const float*                  shortcut_read_logit  = nullptr; /* [R] FP32 */
+    const __nv_bfloat16*          shortcut_input_ln_w  = nullptr; /* [H] BF16 */
+    const __nv_bfloat16*          pre_moe_ln_w         = nullptr; /* [H] BF16 */
+    const float*                  moe_read_logit       = nullptr; /* [R] FP32 */
+    const float*                  moe_write_logit      = nullptr; /* [R] FP32 */
+    const float*                  moe_retention_logit  = nullptr; /* [R] FP32 or nullptr */
+    const __nv_bfloat16*          gate_w_bf16          = nullptr; /* [E, H] */
+    const float*                  gate_w_fp32          = nullptr; /* [E, H] or nullptr */
+    const float*                  e_score_bias         = nullptr; /* [E] FP32 or nullptr */
+    sparkles::m5::M5LinearWeight  fc1_latent_proj{};
+    sparkles::m5::M5ExpertWeights experts{};
+    const __nv_bfloat16*          fc2_norm_w           = nullptr; /* [latent_dim] or nullptr */
+    sparkles::m5::M5LinearWeight  fc2_latent_proj{};
+    sparkles::m5::M5LinearWeight  shared_up_proj{};
+    sparkles::m5::M5LinearWeight  shared_down_proj{};
+    const __nv_bfloat16*          shortcut_post_norm_w = nullptr; /* [H] or nullptr */
+};
+
+struct M5StateSnapshot {
+    uint32_t              num_gdp_layers = 0u;
+    size_t                conv_bytes_per_layer = 0u;
+    size_t                ssm_bytes_per_layer  = 0u;
+    std::vector<uint8_t>  gdp_bytes;
+    bool                  has_mtp = false;
+    std::vector<uint8_t>  mtp_bytes;
+};
+
+struct M5Engine {
+    M5ModelConfig    cfg{};
+    M5RuntimeOptions opts{};
+    cudaStream_t     stream = nullptr;
+    std::string      model_dir;
+
+    /* GPU memory accounting (supports NVLink P2P multi-GPU expert sharding for 422B Flash) */
+    struct GpuAlloc {
+        int   dev = 0;
+        void* ptr = nullptr;
+    };
+    std::vector<int>      peer_gpus;
+    std::vector<GpuAlloc> gpu_allocs;
+    size_t                gpu_bytes = 0u;
+
+    /* Embeddings, final norm & LM head */
+    const __nv_bfloat16*         embed_tokens           = nullptr; /* [V, H] */
+    const float*                 residual_readout_logit = nullptr; /* [R] */
+    const __nv_bfloat16*         final_norm_w           = nullptr; /* [H] */
+    sparkles::m5::M5LinearWeight lm_head{};
+    M5WeightFormat               expert_format          = M5_WEIGHT_BF16;
+
+    /* Layers */
+    std::vector<M5LayerWeights>  layers;
+    uint32_t                     num_attn_layers = 0u;
+    uint32_t                     num_gdp_layers  = 0u;
+    uint32_t                     num_moe_layers  = 0u;
+
+    /* Paged KV cache pools (one per attention layer) */
+    uint32_t                     kv_pool_pages     = 0u;
+    uint32_t                     max_pages_per_seq = 0u;
+    bool                         kv_fp8            = false;
+    std::vector<void*>           k_pools;       /* [num_attn_layers] */
+    std::vector<void*>           v_pools;       /* [num_attn_layers] */
+    std::vector<float*>          k_scale_pools; /* [num_attn_layers] if kv_fp8 */
+    std::vector<float*>          v_scale_pools; /* [num_attn_layers] if kv_fp8 */
+    std::vector<__nv_bfloat16*>  idx_k_pools;   /* [num_attn_layers] if index_topk > 0 */
+
+    int32_t*                     d_page_tables = nullptr; /* [max_batch, max_pages_per_seq] */
+    std::vector<int32_t>         h_page_tables;
+
+    /* Recurrent GDP state pools (one per GDP layer) */
+    std::vector<__nv_bfloat16*>  gdp_conv_states; /* [num_gdp][max_batch, conv_dim, conv_k-1] */
+    std::vector<float*>          gdp_ssm_states;  /* [num_gdp][max_batch, n_heads, D_k, D_v] */
+
+    /* Per-slot session state */
+    std::vector<uint32_t>               sess_pos;
+    std::vector<sparkles::SuffixIndex>  suffix_indices;
+
+    /* Scratch buffers sized for max(prefill_chunk, max_batch * 8) tokens */
+    uint32_t       max_work_tokens  = 0u;
+    void*          d_streams        = nullptr; /* [max_T, R, H] FP32 or BF16 */
+    __nv_bfloat16* d_x_norm         = nullptr; /* [max_T, H] */
+    __nv_bfloat16* d_mixer_proj     = nullptr; /* [max_T, max(gdp_in_proj, qkv_dim)] */
+    __nv_bfloat16* d_mixer_tmp      = nullptr; /* [max_T, max(gdp_val, HQ*D)] */
+    __nv_bfloat16* d_mixer_out      = nullptr; /* [max_T, H] */
+    __nv_bfloat16* d_q_buf          = nullptr; /* [max_T, HQ * D] */
+    __nv_bfloat16* d_k_buf          = nullptr; /* [max_T, D] */
+    __nv_bfloat16* d_v_buf          = nullptr; /* [max_T, D] */
+    __nv_bfloat16* d_idx_q_in       = nullptr; /* [max_T, H] LayerNorm scratch for DSA indexer */
+    __nv_bfloat16* d_idx_q          = nullptr; /* [max_T, idx_n_heads * idx_dim] */
+    __nv_bfloat16* d_idx_k          = nullptr; /* [max_T, idx_dim] */
+    __nv_bfloat16* d_idx_w          = nullptr; /* [max_T, idx_n_heads] */
+    float*         d_sdsa_scores    = nullptr; /* [max_T, max_ctx] if SDSA */
+    int32_t*       d_sdsa_topk      = nullptr; /* [max_T, top_k] if SDSA */
+    int32_t*       d_sdsa_counts    = nullptr; /* [max_T] if SDSA */
+    __nv_bfloat16* d_moe_routed_in  = nullptr; /* [max_T, H] */
+    __nv_bfloat16* d_moe_shared_in  = nullptr; /* [max_T, H] */
+    __nv_bfloat16* d_moe_latent_in  = nullptr; /* [max_T, latent_dim] */
+    __nv_bfloat16* d_moe_latent_out = nullptr; /* [max_T, latent_dim] */
+    __nv_bfloat16* d_moe_mid        = nullptr; /* [max_T * top_k, max(moe_I, shared_I, dense_I)] */
+    float*         d_moe_acc        = nullptr; /* [max_T, latent_dim] */
+    __nv_bfloat16* d_moe_out        = nullptr; /* [max_T, H] */
+    int32_t*       d_topk_ids       = nullptr; /* [max_T, top_k] */
+    float*         d_topk_w         = nullptr; /* [max_T, top_k] */
+    __nv_bfloat16* d_final_hidden   = nullptr; /* [max_T, H] */
+    __nv_bfloat16* d_slot_hidden    = nullptr; /* [max_batch, H] last accepted hidden per slot */
+    float*         d_logits         = nullptr; /* [max_batch * 8, V] */
+    float*         d_last_logits    = nullptr; /* [max_batch, V] */
+    int32_t*       d_token_ids      = nullptr; /* [max_T] */
+    uint32_t*      d_slot_ids       = nullptr; /* [max_batch] */
+    uint32_t*      d_positions      = nullptr; /* [max_batch] */
+    uint32_t*      d_seq_lens       = nullptr; /* [max_batch] */
+    M5SamplingParams* d_sampling    = nullptr; /* [max_batch] */
+    int32_t*       d_out_tokens     = nullptr; /* [max_batch * 8] */
+    uint32_t*      d_seen_mask      = nullptr; /* [max_batch, seen_mask_words] for presence_penalty */
+    uint32_t       seen_mask_words  = 0u;      /* (vocab_size + 31) / 32 */
+
+    /* Wave 2 & Wave 3 optional modules */
+    M5MtpModule*    mtp    = nullptr;
+    M5VisionModule* vision = nullptr;
+    uint64_t        lazy_graph_captures = 0ull;
+
+    /* Helper allocators tracked in gpu_allocs (device 0 default, or peer GPU via NVLink P2P) */
+    template <typename T>
+    T* alloc_gpu_on_device(size_t count, int dev) {
+        if (count == 0u) return nullptr;
+        void* p = nullptr;
+        const size_t bytes = count * sizeof(T);
+        if (dev != 0) cudaSetDevice(dev);
+        const cudaError_t err = cudaMalloc(&p, bytes);
+        if (dev != 0) cudaSetDevice(0);
+        if (err != cudaSuccess) return nullptr;
+        gpu_allocs.push_back(GpuAlloc{dev, p});
+        gpu_bytes += bytes;
+        return static_cast<T*>(p);
+    }
+
+    template <typename T>
+    T* alloc_gpu(size_t count) {
+        return alloc_gpu_on_device<T>(count, 0);
+    }
+
+    /* Pick GPU with enough free VRAM for a large expert layer (prefers GPU 0 while headroom allows,
+     * spills cleanly to NVLink P2P peer GPUs when running 422B M5 Flash across 2x B200). */
+    int pick_expert_device(size_t need_bytes, size_t gpu0_reserve_bytes = (size_t)24ull << 30) {
+        if (peer_gpus.size() <= 1u) return 0;
+        size_t free0 = 0u, total0 = 0u;
+        cudaSetDevice(0);
+        if (cudaMemGetInfo(&free0, &total0) == cudaSuccess && free0 >= need_bytes + gpu0_reserve_bytes) {
+            return 0;
+        }
+        int best_dev = 0;
+        size_t best_free = 0u;
+        for (int dev : peer_gpus) {
+            cudaSetDevice(dev);
+            size_t f = 0u, tot = 0u;
+            if (cudaMemGetInfo(&f, &tot) == cudaSuccess) {
+                const size_t usable = (dev == 0 && f > gpu0_reserve_bytes) ? (f - gpu0_reserve_bytes) : f;
+                if (usable > best_free) {
+                    best_free = usable;
+                    best_dev  = dev;
+                }
+            }
+        }
+        cudaSetDevice(0);
+        return best_dev;
+    }
+
+    bool upload_f32(const sparkles::m5::M5SafetensorsReader& r,
+                    const sparkles::m5::StTensorInfo* info,
+                    const float*& dst_ptr);
+    bool upload_bf16(const sparkles::m5::M5SafetensorsReader& r,
+                     const sparkles::m5::StTensorInfo* info,
+                     const __nv_bfloat16*& dst_ptr);
+    bool load_linear(const sparkles::m5::M5SafetensorsReader& r,
+                     const std::string& prefix,
+                     uint32_t expected_rows, uint32_t expected_cols,
+                     bool allow_nvfp4_quant,
+                     sparkles::m5::M5LinearWeight& out);
+    bool load_experts(const sparkles::m5::M5SafetensorsReader& r,
+                      const std::string& moe_prefix,
+                      uint32_t n_exp, uint32_t latent_dim, uint32_t inter_dim,
+                      sparkles::m5::M5ExpertWeights& out);
+};
+
+/* Internal forward pass helper exposed for Wave 2 MTP verification (verify K_step tokens for 1 slot). */
+bool m5_engine_forward_verify_slot(M5Engine* eng,
+                                   uint32_t sess,
+                                   const int32_t* tokens,
+                                   uint32_t K,
+                                   float* d_logits_out,        /* [K, V] FP32 */
+                                   __nv_bfloat16* d_hidden_out /* [K, H] BF16 */);

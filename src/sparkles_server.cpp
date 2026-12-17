@@ -2201,6 +2201,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     }
     if (use_card_defaults) {
         proto::apply_qwen4_card_defaults(sp, sp_flags, rendered.thinking_prefilled_open);
+    } else if (ctx.backend) {
+        proto::apply_backend_sampling_defaults(sp, sp_flags, ctx.backend->caps().default_min_p);
     }
 
     std::vector<std::string> stop_seqs;
@@ -2734,6 +2736,8 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
 
     if (areq.use_card_defaults) {
         proto::apply_qwen4_card_defaults(sp, sp_flags, rendered.thinking_prefilled_open);
+    } else if (ctx.backend) {
+        proto::apply_backend_sampling_defaults(sp, sp_flags, ctx.backend->caps().default_min_p);
     }
 
     RequestSpec spec{};
@@ -2977,6 +2981,8 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
 
     if (rreq.use_card_defaults) {
         proto::apply_qwen4_card_defaults(sp, sp_flags, rendered.thinking_prefilled_open);
+    } else if (ctx.backend) {
+        proto::apply_backend_sampling_defaults(sp, sp_flags, ctx.backend->caps().default_min_p);
     }
 
     RequestSpec spec{};

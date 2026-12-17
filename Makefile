@@ -18,6 +18,7 @@ CXXFLAGS         := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread 
 # Per-model bespoke backends (toggleable at build time; zero shared hot-path abstractions)
 ENABLE_QWEN4    ?= 1
 ENABLE_INKLING2 ?= 1
+ENABLE_M5       ?= 1
 
 MODEL_BACKEND_OBJS  :=
 MODEL_REGISTRY_DEPS :=
@@ -29,6 +30,10 @@ endif
 
 ifeq ($(ENABLE_INKLING2),1)
 include src/models/inkling2/model.mk
+endif
+
+ifeq ($(ENABLE_M5),1)
+include src/models/m5/model.mk
 endif
 
 CORE_HEADERS := \
@@ -69,6 +74,9 @@ ALL_TARGETS += $(ENGINE)
 endif
 ifeq ($(ENABLE_INKLING2),1)
 ALL_TARGETS += $(INK2_ENGINE)
+endif
+ifeq ($(ENABLE_M5),1)
+ALL_TARGETS += $(M5_ENGINE)
 endif
 
 all: $(ALL_TARGETS)

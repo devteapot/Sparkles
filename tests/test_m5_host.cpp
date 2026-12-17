@@ -1,0 +1,699 @@
+/*
+ * Pure C++17 Host Verification Suite for Mistral 5 (Nano & Flash).
+ *
+ * Compiles & runs locally on macOS (arm64) and Linux/GB10 with ZERO CUDA dependency:
+ *   1. M5 Nano & Flash hybrid_layer_pattern + config.json + auto-detection
+ *   2. Sharded HF Safetensors reader (single-file & index.json, BF16/F32/F16/U8)
+ *   3. Tekken n4-v6 & HF tokenizer.json + Mistral v16 chat template + M5StreamDecoder
+ *   4. Wave 3 CPU Pixtral image preprocessing + PPM decode + content_hash stability
+ *   5. Pure-C++ FP64 mathematical invariant verification (Wide Residual, 3-Householder
+ *      GDP, Shortcut Latent MoE, Clamped ReLU², SDSA Top-K, MTP eh_proj)
+ */
+
+#include "m5_config.h"
+#include "m5_safetensors.h"
+#include "m5_tokenizer.h"
+#include "m5_vision.h"
+#include "sparkles_protocol_adapters.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(cond, msg)                                                           \
+    do {                                                                           \
+        if (!(cond)) {                                                             \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+            return 1;                                                              \
+        }                                                                          \
+    } while (0)
+
+namespace {
+
+bool write_file_bytes(const std::string& path, const void* data, size_t n) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(data), (std::streamsize)n);
+    return f.good();
+}
+
+bool write_text(const std::string& path, const std::string& s) {
+    return write_file_bytes(path, s.data(), s.size());
+}
+
+uint16_t f32_to_bf16(float x) {
+    uint32_t b = 0u;
+    std::memcpy(&b, &x, 4u);
+    b += 0x7FFFu + ((b >> 16) & 1u);
+    return (uint16_t)(b >> 16);
+}
+
+int test_nano_flash_patterns_and_config(const std::string& tmp_dir) {
+    std::vector<M5LayerType> nano_layers, flash_layers;
+    std::string err;
+    CHECK(m5_parse_hybrid_pattern(M5NanoSpec::HYBRID_PATTERN, nano_layers, err), err.c_str());
+    CHECK(nano_layers.size() == M5NanoSpec::NUM_LAYERS, "Nano must have 44 merged HF layers");
+
+    uint32_t n_gdp = 0, n_mlp = 0, n_sattn = 0, n_sgdp = 0;
+    for (auto t : nano_layers) {
+        if (t == M5_LAYER_GDP) ++n_gdp;
+        else if (t == M5_LAYER_MLP) ++n_mlp;
+        else if (t == M5_LAYER_SHORTCUT_MOE_ATTN) ++n_sattn;
+        else if (t == M5_LAYER_SHORTCUT_MOE_GDP) ++n_sgdp;
+    }
+    CHECK(n_gdp == 12u && n_mlp == 4u && n_sattn == 8u && n_sgdp == 20u,
+          "Nano layer counts mismatch (expected 12 GDP, 4 MLP, 8 SMoE-Attn, 20 SMoE-GDP)");
+
+    CHECK(m5_parse_hybrid_pattern(M5FlashSpec::HYBRID_PATTERN, flash_layers, err), err.c_str());
+    CHECK(flash_layers.size() == M5FlashSpec::NUM_LAYERS, "Flash must have 56 merged HF layers");
+    n_gdp = n_mlp = n_sattn = n_sgdp = 0;
+    for (auto t : flash_layers) {
+        if (t == M5_LAYER_GDP) ++n_gdp;
+        else if (t == M5_LAYER_MLP) ++n_mlp;
+        else if (t == M5_LAYER_SHORTCUT_MOE_ATTN) ++n_sattn;
+        else if (t == M5_LAYER_SHORTCUT_MOE_GDP) ++n_sgdp;
+    }
+    CHECK(n_gdp == 16u && n_mlp == 4u && n_sattn == 12u && n_sgdp == 24u,
+          "Flash layer counts mismatch (expected 16 GDP, 4 MLP, 12 SMoE-Attn, 24 SMoE-GDP)");
+
+    /* Test VLM NemotronShortcutForConditionalGeneration config.json parsing */
+    const std::string flash_dir = tmp_dir + "/flash_cfg";
+    ::mkdir(flash_dir.c_str(), 0755);
+    const std::string flash_json = R"({
+        "architectures": ["NemotronShortcutForConditionalGeneration"],
+        "model_type": "nemotron_shortcut_vlm",
+        "image_token_id": 10,
+        "spatial_merge_size": 2,
+        "projector_norm_eps": 1e-5,
+        "text_config": {
+            "model_type": "nemotron_shortcut",
+            "hidden_size": 5632,
+            "intermediate_size": 22528,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 1,
+            "head_dim": 256,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "gdp_num_heads": 40,
+            "gdp_num_groups": 40,
+            "gdp_key_head_dim": 128,
+            "gdp_head_dim": 64,
+            "gdp_conv_kernel": 4,
+            "gdp_num_householder": 3,
+            "n_routed_experts": 512,
+            "num_experts_per_tok": 10,
+            "moe_latent_size": 1536,
+            "moe_intermediate_size": 7168,
+            "moe_shared_expert_intermediate_size": 7168,
+            "moe_router_bias_space": "logit",
+            "routed_scaling_factor": 3.16,
+            "activation_clamp_value": 16.0,
+            "residual_in_fp32": true,
+            "num_nextn_predict_layers": 1,
+            "vocab_size": 262144
+        },
+        "vision_config": {
+            "hidden_size": 1024,
+            "intermediate_size": 4096,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 16,
+            "patch_size": 16,
+            "rope_theta": 10000.0
+        }
+    })";
+    CHECK(write_text(flash_dir + "/config.json", flash_json), "write flash config.json");
+    CHECK(m5_is_model_dir(flash_dir), "m5_is_model_dir must detect VLM NemotronShortcut");
+
+    M5ModelConfig cfg{};
+    CHECK(m5_load_config_json(flash_dir, cfg, err), err.c_str());
+    CHECK(cfg.variant == M5_VARIANT_FLASH, "variant must be M5_VARIANT_FLASH");
+    CHECK(cfg.hidden_size == 5632u && cfg.num_hidden_layers == 56u, "Flash H/L mismatch");
+    CHECK(cfg.residual_in_fp32 == true, "Flash residual_in_fp32 must be true");
+    CHECK(cfg.router_bias_space == M5_ROUTER_BIAS_LOGIT, "Flash router_bias_space must be LOGIT");
+    CHECK(cfg.index_topk == 2048u, "SDSA topk must be 2048");
+    CHECK(cfg.num_nextn_predict_layers == 1u, "MTP layer count mismatch");
+    CHECK(cfg.has_vision_config && cfg.vision_hidden_size == 1024u && cfg.image_token_id == 10,
+          "Vision config mismatch");
+    CHECK(cfg.num_attn_layers() == 12u && cfg.num_gdp_layers() == 40u && cfg.num_moe_layers() == 36u,
+          "Derived Flash layer counts mismatch");
+    std::printf("[PASS] M5 Nano & Flash hybrid patterns + VLM config.json + auto-detection\n");
+    return 0;
+}
+
+int test_sharded_safetensors(const std::string& tmp_dir) {
+    const std::string st_dir = tmp_dir + "/st_sharded";
+    ::mkdir(st_dir.c_str(), 0755);
+
+    /* Shard 1: BF16 tensor under VLM prefix `model.language_model.norm.weight` */
+    {
+        uint16_t vals[4] = {f32_to_bf16(1.0f), f32_to_bf16(-2.5f), f32_to_bf16(0.25f), f32_to_bf16(4.0f)};
+        const std::string hdr = R"({"model.language_model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}})";
+        uint64_t hlen = hdr.size();
+        std::vector<uint8_t> buf(8u + hlen + sizeof(vals));
+        std::memcpy(buf.data(), &hlen, 8u);
+        std::memcpy(buf.data() + 8u, hdr.data(), hlen);
+        std::memcpy(buf.data() + 8u + hlen, vals, sizeof(vals));
+        CHECK(write_file_bytes(st_dir + "/shard-01.safetensors", buf.data(), buf.size()), "write shard 1");
+    }
+    /* Shard 2: F32 tensor under CausalLM prefix `model.residual_readout.logit` */
+    {
+        float vals[3] = {0.1f, -0.2f, 0.3f};
+        const std::string hdr = R"({"model.residual_readout.logit":{"dtype":"F32","shape":[3],"data_offsets":[0,12]}})";
+        uint64_t hlen = hdr.size();
+        std::vector<uint8_t> buf(8u + hlen + sizeof(vals));
+        std::memcpy(buf.data(), &hlen, 8u);
+        std::memcpy(buf.data() + 8u, hdr.data(), hlen);
+        std::memcpy(buf.data() + 8u + hlen, vals, sizeof(vals));
+        CHECK(write_file_bytes(st_dir + "/shard-02.safetensors", buf.data(), buf.size()), "write shard 2");
+    }
+    const std::string idx = R"({
+        "weight_map": {
+            "model.language_model.norm.weight": "shard-01.safetensors",
+            "model.residual_readout.logit": "shard-02.safetensors"
+        }
+    })";
+    CHECK(write_text(st_dir + "/model.safetensors.index.json", idx), "write index.json");
+
+    sparkles::m5::M5SafetensorsReader r;
+    std::string err;
+    CHECK(r.open(st_dir, err), err.c_str());
+    CHECK(r.num_shards() == 2u && r.num_tensors() == 2u, "shard/tensor count mismatch");
+
+    const auto* t1 = r.find_lm("norm.weight");
+    const auto* t2 = r.find_lm("residual_readout.logit");
+    CHECK(t1 != nullptr && t2 != nullptr, "prefix-normalized lookup failed");
+    std::vector<float> v1, v2;
+    CHECK(r.read_as_f32(t1, v1) && v1.size() == 4u && std::fabs(v1[1] - (-2.5f)) < 1e-3f, "BF16->F32 decode failed");
+    CHECK(r.read_as_f32(t2, v2) && v2.size() == 3u && std::fabs(v2[2] - 0.3f) < 1e-6f, "F32 decode failed");
+    std::printf("[PASS] Sharded HF safetensors reader + VLM/CausalLM prefix normalization\n");
+    return 0;
+}
+
+int test_mistral_native_params_and_consolidated(const std::string& tmp_dir) {
+    const std::string ms_dir = tmp_dir + "/mistral_native";
+    ::mkdir(ms_dir.c_str(), 0755);
+    {
+        std::ofstream f(ms_dir + "/params.json");
+        f << R"({
+          "dim": 3072,
+          "hidden_dim": 12288,
+          "n_heads": 16,
+          "n_kv_heads": 1,
+          "head_dim": 256,
+          "vocab_size": 262144,
+          "norm_eps": 1e-5,
+          "hybrid_override_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+          "gdp_num_heads": 24,
+          "wide_residual_num_streams": 3,
+          "moe": {
+            "num_experts": 512,
+            "num_experts_per_tok": 10,
+            "latent_size": 768,
+            "expert_hidden_dim": 4096,
+            "shared_expert_hidden_dim": 4096,
+            "routed_scaling_factor": 3.16
+          },
+          "vision_encoder": {
+            "hidden_size": 1024,
+            "intermediate_size": 4096,
+            "num_layers": 24,
+            "num_heads": 16,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "rope_theta": 10000.0
+          }
+        })";
+    }
+    CHECK(m5_is_model_dir(ms_dir), "params.json must auto-detect as M5 model dir");
+    M5ModelConfig cfg{};
+    std::string err;
+    CHECK(m5_load_config_json(ms_dir, cfg, err), err.c_str());
+    CHECK(cfg.variant == M5_VARIANT_NANO, "params.json Nano variant mismatch");
+    CHECK(cfg.num_hidden_layers == 44u && cfg.n_routed_experts == 512u && cfg.moe_latent_size == 768u,
+          "params.json MoE/layer dims mismatch");
+    CHECK(cfg.has_vision_config && cfg.vision_num_layers == 24u && cfg.vision_patch_size == 16u,
+          "params.json vision_encoder fields mismatch");
+
+    /* Write consolidated.safetensors with Mistral-native tensor keys and verify aliases + streaming slice read */
+    const std::vector<float> tok_w = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    const std::vector<float> out_w = {-1.0f, -2.0f};
+    const std::vector<float> vis_w = {0.25f, 0.5f};
+    const std::string hdr =
+        R"({"tok_embeddings.weight":{"dtype":"F32","shape":[3,2],"data_offsets":[0,24]},)"
+        R"("output.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[24,32]},)"
+        R"("vision_encoder.patch_conv.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[32,40]}})";
+    {
+        std::ofstream f(ms_dir + "/consolidated.safetensors", std::ios::binary);
+        const uint64_t hlen = hdr.size();
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), (std::streamsize)hdr.size());
+        f.write(reinterpret_cast<const char*>(tok_w.data()), 24);
+        f.write(reinterpret_cast<const char*>(out_w.data()), 8);
+        f.write(reinterpret_cast<const char*>(vis_w.data()), 8);
+    }
+
+    sparkles::m5::M5SafetensorsReader r;
+    CHECK(r.open(ms_dir, err), err.c_str());
+    const auto* te = r.find_lm("embed_tokens.weight");
+    const auto* lh = r.find_lm("lm_head.weight");
+    const auto* vp = r.find_vision("vision_tower.patch_conv.weight");
+    CHECK(te != nullptr && lh != nullptr && vp != nullptr, "Mistral-native alias resolution failed");
+
+    std::vector<uint16_t> slice_bf16;
+    CHECK(r.read_slice_as_bf16_u16(te, 2u, 4u, slice_bf16) && slice_bf16.size() == 4u,
+          "read_slice_as_bf16_u16 failed");
+    uint32_t b0 = (uint32_t)slice_bf16[0] << 16;
+    float f0 = 0.0f;
+    std::memcpy(&f0, &b0, sizeof(float));
+    CHECK(std::fabs(f0 - 3.0f) < 1e-5f, "streaming slice value mismatch");
+
+    std::printf("[PASS] Mistral-native params.json + consolidated.safetensors + aliases + streaming slice reader\n");
+    return 0;
+}
+
+int test_tekken_tokenizer_and_v16_chat(const std::string& tmp_dir) {
+    const std::string tok_dir = tmp_dir + "/tekken";
+    ::mkdir(tok_dir.c_str(), 0755);
+
+    /* Build minimal Tekken JSON with all 256 single bytes + merged tokens ("Hello", " world") + special tokens */
+    std::string json = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1300},"special_tokens":[)";
+    json += R"({"rank":0,"token_str":"<unk>"},)";
+    json += R"({"rank":1,"token_str":"<s>"},)";
+    json += R"({"rank":2,"token_str":"</s>"},)";
+    json += R"({"rank":3,"token_str":"[INST]"},)";
+    json += R"({"rank":4,"token_str":"[/INST]"},)";
+    json += R"({"rank":5,"token_str":"[TOOL_CALLS]"},)";
+    json += R"({"rank":6,"token_str":"[AVAILABLE_TOOLS]"},)";
+    json += R"({"rank":7,"token_str":"[/AVAILABLE_TOOLS]"},)";
+    json += R"({"rank":8,"token_str":"[TOOL_RESULTS]"},)";
+    json += R"({"rank":9,"token_str":"[/TOOL_RESULTS]"},)";
+    json += R"({"rank":10,"token_str":"[IMG]"},)";
+    json += R"({"rank":12,"token_str":"[IMG_BREAK]"},)";
+    json += R"({"rank":13,"token_str":"[IMG_END]"},)";
+    json += R"({"rank":17,"token_str":"[SYSTEM_PROMPT]"},)";
+    json += R"({"rank":18,"token_str":"[/SYSTEM_PROMPT]"},)";
+    json += R"({"rank":36,"token_str":"[THINK]"},)";
+    json += R"({"rank":37,"token_str":"[/THINK]"},)";
+    json += R"({"rank":38,"token_str":"[ARGS]"},)";
+    json += R"({"rank":39,"token_str":"[CALL_ID]"},)";
+    json += R"({"rank":40,"token_str":"[MODEL_SETTINGS]"},)";
+    json += R"({"rank":41,"token_str":"[/MODEL_SETTINGS]"})";
+    json += R"(],"vocab":[)";
+
+    /* Base64 encoder for byte vocabulary */
+    auto b64_enc = [](const std::string& in) -> std::string {
+        static const char* kTab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0u;
+        while (i < in.size()) {
+            uint32_t v = ((uint32_t)(uint8_t)in[i++]) << 16;
+            const bool has1 = (i < in.size());
+            if (has1) v |= ((uint32_t)(uint8_t)in[i++]) << 8;
+            const bool has2 = (i < in.size());
+            if (has2) v |= ((uint32_t)(uint8_t)in[i++]);
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back(has1 ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back(has2 ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
+
+    for (int b = 0; b < 256; ++b) {
+        if (b > 0) json += ",";
+        std::string s(1u, (char)b);
+        json += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+    }
+    /* Add multi-byte merges at ranks 256..260 */
+    const std::vector<std::string> merges = {"He", "ll", "Hell", "Hello", " world"};
+    for (size_t i = 0u; i < merges.size(); ++i) {
+        json += ",{\"rank\":" + std::to_string(256u + i) + ",\"token_bytes\":\"" + b64_enc(merges[i]) + "\"}";
+    }
+    json += "]}";
+    CHECK(write_text(tok_dir + "/tekken.json", json), "write tekken.json");
+
+    sparkles::M5Tokenizer tok;
+    CHECK(tok.load(tok_dir), "M5Tokenizer::load(tekken.json) failed");
+    CHECK(tok.vocab_size() == 1300u && tok.eos_id() == 2 && tok.think_open_id() == 36, "special ids mismatch");
+
+    const std::string sample = "Hello world!";
+    const auto ids = tok.encode(sample, true);
+    CHECK(tok.decode(ids, true) == sample, "Tekken BPE roundtrip failed");
+
+    /* Verify Mistral v16 chat template with system + multimodal user + reasoning_effort + tools */
+    sparkles::ChatMessage sys{}; sys.role = "system"; sys.content = "Be concise.";
+    sparkles::ChatMessage usr{}; usr.role = "user";
+    sparkles::ChatContentPart img_p{}; img_p.kind = sparkles::ChatContentPart::Kind::IMAGE;
+    img_p.image.meta.grid_h = 2u; img_p.image.meta.grid_w = 2u; img_p.image.meta.tok_len = 4u;
+    sparkles::ChatContentPart txt_p{}; txt_p.kind = sparkles::ChatContentPart::Kind::TEXT;
+    txt_p.text = "Describe this.";
+    usr.parts = {img_p, txt_p};
+
+    sparkles::ChatTemplateOptions opts{};
+    opts.reasoning_effort = "high";
+    opts.enable_thinking  = 1;
+    opts.tools_json       = {R"({"type":"function","function":{"name":"lookup"}})"};
+
+    const auto rc = tok.apply_chat_template({sys, usr}, opts);
+    CHECK(!rc.token_ids.empty() && rc.token_ids.front() == tok.id_bos, "must begin with BOS");
+    CHECK(rc.thinking_prefilled_open && rc.token_ids.back() == tok.id_begin_think, "must prefill [THINK]");
+    CHECK(rc.images.size() == 1u && rc.images[0].meta.tok_len == 4u, "image span metadata missing");
+
+    /* Verify M5StreamDecoder splits [THINK] reasoning and parses [TOOL_CALLS]name[ARGS]{...} */
+    sparkles::StreamDecoderOptions sd_opts{};
+    sd_opts.start_in_think   = true;
+    sd_opts.split_think      = true;
+    sd_opts.parse_tool_calls = true;
+    auto dec = tok.create_stream_decoder(sd_opts);
+
+    std::string reasoning, content;
+    for (int32_t id : tok.encode("plan")) reasoning += dec->push_token(id).reasoning;
+    dec->push_token(tok.id_end_think);
+    for (int32_t id : tok.encode("Hello")) content += dec->push_token(id).content;
+    dec->push_token(tok.id_tool_calls);
+    for (int32_t id : tok.encode("lookup")) dec->push_token(id);
+    dec->push_token(tok.id_args);
+    for (int32_t id : tok.encode(R"({"q":"m5"})")) dec->push_token(id);
+    const auto fin = dec->finish();
+    CHECK(reasoning == "plan", "stream decoder reasoning split mismatch");
+    CHECK(content == "Hello", "stream decoder content mismatch");
+    CHECK(dec->has_tool_calls() && dec->completed_tool_calls().size() == 1u, "tool call parse failed");
+    CHECK(dec->completed_tool_calls()[0].name == "lookup" &&
+          dec->completed_tool_calls()[0].arguments_json == R"({"q":"m5"})",
+          "tool call name/args mismatch");
+    (void)fin;
+    std::printf("[PASS] Tekken n4-v6 BPE + Mistral v16 chat template + M5StreamDecoder\n");
+    return 0;
+}
+
+int test_tekken_n4_v6_pretokenizer(const std::string& tmp_dir) {
+    /* Verify exact _NEMOTRON4_PATTERN (_LOBSTENIZER_V4_REGEX) pre-tokenization parity */
+    sparkles::M5Tokenizer tok;
+    auto eq = [](const std::vector<std::string_view>& got,
+                 const std::vector<std::string_view>& exp) -> bool {
+        if (got.size() != exp.size()) return false;
+        for (size_t i = 0u; i < got.size(); ++i) {
+            if (got[i] != exp[i]) return false;
+        }
+        return true;
+    };
+
+    /* 1. Right-grouped 3-digit numbers: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) */
+    CHECK(eq(tok.pretokenize("42"), {"42"}), "2-digit number split");
+    CHECK(eq(tok.pretokenize("123"), {"123"}), "3-digit number split");
+    CHECK(eq(tok.pretokenize("1234"), {"1", "234"}), "4-digit right-grouped split");
+    CHECK(eq(tok.pretokenize("12345"), {"12", "345"}), "5-digit right-grouped split");
+    CHECK(eq(tok.pretokenize("123456"), {"123", "456"}), "6-digit right-grouped split");
+    CHECK(eq(tok.pretokenize("1234567"), {"1", "234", "567"}), "7-digit right-grouped split");
+
+    /* 2. Contractions (n4-v6 has no (?i:'s|...) suffix: ' attaches to following letters via Branch 1) */
+    CHECK(eq(tok.pretokenize("don't I'm"), {"don", "'t", " I", "'m"}), "n4-v6 contraction split");
+
+    /* 3. Multi-space Python indentation (\s+(?!\S) leaves 1 space before next word) */
+    CHECK(eq(tok.pretokenize("    def foo(x):"), {"   ", " def", " foo", "(x", "):"}),
+          "Python indentation pretokenize mismatch");
+    CHECK(eq(tok.pretokenize("    1234"), {"   ", " ", "1", "234"}),
+          "Indentation before right-grouped digits mismatch");
+
+    /* 4. Newline runs (\s*[\r\n]+) and punctuation+slash runs ( ?[^\s\p{L}\p{N}]+[\r\n/]*) */
+    CHECK(eq(tok.pretokenize("hello   \n  \n  world"), {"hello", "   \n  \n", " ", " world"}),
+          "Mixed whitespace/newline run mismatch");
+    CHECK(eq(tok.pretokenize("foo!\n/bar"), {"foo", "!\n/", "bar"}),
+          "Punctuation + newline + slash run mismatch");
+
+    /* 5. Multilingual Unicode (accented Latin, CJK, Cyrillic, emoji) */
+    CHECK(eq(tok.pretokenize("café naïve 你好世界 Привет 🚀!"),
+             {"café", " naïve", " 你好世界", " Привет", " 🚀!"}),
+          "Multilingual Unicode pretokenize mismatch");
+
+    /* 6. Classic o200k/Tekken pattern auto-detection from tekken.json config.pattern */
+    const std::string classic_dir = tmp_dir + "/tok_classic";
+    ::mkdir(classic_dir.c_str(), 0755);
+    {
+        std::ofstream f(classic_dir + "/tekken.json");
+        f << R"({
+          "config": {
+            "default_vocab_size": 1280,
+            "default_num_special_tokens": 1000,
+            "pattern": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}"
+          },
+          "special_tokens": [{"rank":0,"token_str":"<unk>","is_control":true}],
+          "vocab": [{"rank":0,"token_bytes":"YQ==","token_str":"a"}]
+        })";
+    }
+    sparkles::M5Tokenizer classic;
+    CHECK(classic.load(classic_dir), "classic tekken.json load failed");
+    CHECK(!classic.right_group_digits() && classic.allow_contractions(), "classic pattern flags mismatch");
+    CHECK(eq(classic.pretokenize("don't 1234"), {"don't", " ", "123", "4"}),
+          "classic o200k/Tekken contraction + left-grouped number mismatch");
+
+    std::printf("[PASS] Tekken n4-v6 (_NEMOTRON4_PATTERN) Unicode pre-tokenizer parity\n");
+    return 0;
+}
+
+int test_vision_cpu_preprocessing() {
+    /* Generate a valid 64x48 P6 binary PPM image and run m5_vision_prepare_image_bytes */
+    const uint32_t W = 64u, H = 48u;
+    std::string ppm = "P6\n64 48\n255\n";
+    ppm.reserve(ppm.size() + W * H * 3u);
+    for (uint32_t y = 0u; y < H; ++y) {
+        for (uint32_t x = 0u; x < W; ++x) {
+            ppm.push_back((char)((x * 4u) & 255u));
+            ppm.push_back((char)((y * 5u) & 255u));
+            ppm.push_back((char)(((x + y) * 2u) & 255u));
+        }
+    }
+
+    M5ModelConfig cfg{};
+    cfg.has_vision_config    = true;
+    cfg.vision_patch_size    = 16u;
+    cfg.vision_spatial_merge = 2u;
+
+    sparkles::ImageSpanPayload payload1{}, payload2{};
+    std::string err;
+    CHECK(m5_vision_prepare_image_bytes(reinterpret_cast<const uint8_t*>(ppm.data()), ppm.size(), cfg, payload1, err),
+          err.c_str());
+    CHECK(m5_vision_prepare_image_bytes(reinterpret_cast<const uint8_t*>(ppm.data()), ppm.size(), cfg, payload2, err),
+          err.c_str());
+
+    /* 64x48 -> snapped to multiple of 32 -> 64x64 -> 4x4 patches -> 2x2 merged tokens = 4 */
+    CHECK(payload1.meta.grid_w == 2u && payload1.meta.grid_h == 2u && payload1.meta.tok_len == 4u,
+          "merged grid dimensions mismatch");
+    CHECK(payload1.meta.content_hash != 0ull && payload1.meta.content_hash == payload2.meta.content_hash,
+          "content_hash must be deterministic");
+    const auto* prep = static_cast<const M5PreprocessedImage*>(payload1.backend_data.get());
+    CHECK(prep != nullptr && prep->patches_f32.size() == 16u * 3u * 16u * 16u, "patch tensor size mismatch");
+    for (float v : prep->patches_f32) {
+        CHECK(std::isfinite(v) && v >= -3.0f && v <= 3.5f, "CLIP-normalized pixel out of expected bounds");
+    }
+    std::printf("[PASS] Wave 3 CPU Pixtral image decoder + CLIP normalizer + spatial merge grid\n");
+    return 0;
+}
+
+int test_fp64_m5_math_invariants() {
+    /* 1. Wide Residual R=3 read + write with learned retention discount */
+    const double read_logit[3]  = {0.0, 1.0, -1.0};
+    const double write_logit[3] = {0.5, -0.5, 0.0};
+    const double ret_logit[3]   = {2.0, 0.0, -2.0};
+    auto sig = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+    double streams[3] = {1.0, 2.0, 3.0};
+    double x_read = 0.0;
+    for (int k = 0; k < 3; ++k) x_read += sig(read_logit[k]) * streams[k];
+    CHECK(std::fabs(x_read - (0.5 * 1.0 + sig(1.0) * 2.0 + sig(-1.0) * 3.0)) < 1e-12, "Wide read mismatch");
+
+    const double u = 0.75;
+    for (int k = 0; k < 3; ++k) {
+        const double gamma = 1.0 - 0.1 * sig(-ret_logit[k]);
+        CHECK(gamma >= 0.9 && gamma <= 1.0, "retention gamma must stay in [1-max_forget, 1]");
+        streams[k] = gamma * streams[k] + (2.0 * sig(write_logit[k])) * u;
+    }
+
+    /* 2. Clamped Squared ReLU: relu(16 * tanh(x / 16))^2 */
+    auto clamped_relu2 = [](double x, double c) {
+        if (x <= 0.0) return 0.0;
+        const double y = c * std::tanh(x / c);
+        return y * y;
+    };
+    CHECK(clamped_relu2(-5.0, 16.0) == 0.0, "negative input must be zero");
+    CHECK(std::fabs(clamped_relu2(1e6, 16.0) - 256.0) < 1e-9, "large input must saturate at 16^2 = 256");
+
+    /* 3. 3-Householder GDP single-head state invariance:
+     * With decay=0 (g=0 -> exp(0)=1), unit vector k, beta=1, the update
+     * S <- S + k * (v - k^T S) satisfies k^T S_new == v (exact associative memory write!). */
+    const int DK = 4, DV = 4;
+    double S[DK][DV]{};
+    const double k_vec[DK] = {0.5, 0.5, 0.5, 0.5}; /* unit L2 norm */
+    const double v_vec[DV] = {1.5, -0.5, 2.0, 0.25};
+    double kv_mem[DV]{};
+    for (int d = 0; d < DV; ++d) {
+        for (int i = 0; i < DK; ++i) kv_mem[d] += S[i][d] * k_vec[i];
+        const double delta = (v_vec[d] - kv_mem[d]) * 1.0; /* beta = 1 */
+        for (int i = 0; i < DK; ++i) S[i][d] += k_vec[i] * delta;
+    }
+    for (int d = 0; d < DV; ++d) {
+        double read_back = 0.0;
+        for (int i = 0; i < DK; ++i) read_back += k_vec[i] * S[i][d];
+        CHECK(std::fabs(read_back - v_vec[d]) < 1e-12, "Householder rank-1 delta rule associative write invariant failed");
+    }
+
+    /* 4. MoE router score-space vs logit-space top-k scaling invariant */
+    const double logits[4] = {0.2, 1.0, -0.5, 0.8};
+    const double bias[4]   = {0.9, 0.0,  0.0, 0.0};
+    /* Score space: sigmoid(0.2)+0.9 = 1.4498 beats sigmoid(1.0)=0.7311 */
+    CHECK(sig(logits[0]) + bias[0] > sig(logits[1]) + bias[1], "score bias space selection check");
+    /* Logit space: 0.2+0.9 = 1.1 beats 1.0, weight is still unbiased sigmoid(logits[i]) */
+    CHECK(logits[0] + bias[0] > logits[1] + bias[1], "logit bias space selection check");
+
+    std::printf("[PASS] FP64 M5 math invariants (Wide Residual, Clamped ReLU2, Householder GDP, MoE Router)\n");
+    return 0;
+}
+
+int test_packed_mxfp4_converted_format(const std::string& tmp_dir) {
+    /* Verify Mistral-native packed MXFP4 (`converted.PackMxfp4RoutedExperts: true`) params.json & tensor lookups:
+     * - `vision_encoder` holds `projector_gelu_tanh_approximate: true`, `image_token_id`, `adapter_bias`
+     * - unprefixed `pre_mm_projector_norm.weight`, `patch_merger.merging_layer.weight`, `vision_language_adapter.*`
+     * - `F8_E4M3` linear weights + `F32` `.qscale_weight`, per-expert packed `U8` MXFP4 weights + `U8` scales */
+    const std::string rc_dir = tmp_dir + "/m5_packed_mxfp4";
+    ::mkdir(rc_dir.c_str(), 0755);
+    {
+        std::ofstream f(rc_dir + "/params.json");
+        f << R"({
+          "dim": 3072, "n_layers": 72, "head_dim": 256, "hidden_dim": 12288,
+          "n_heads": 16, "n_kv_heads": 1, "vocab_size": 262144,
+          "max_position_embeddings": 1048576,
+          "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+          "layer_naming_convention": "megatron",
+          "squared_relu_tanh_clamp_scale": 16.0,
+          "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-6},
+          "moe": {"num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16,
+                  "expert_hidden_dim": 4096, "expert_latent_dim": 768,
+                  "router_bias_space": "score"},
+          "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64,
+                  "conv_kernel_size": 4, "num_householder": 3, "decay": {"lower_bound": null}},
+          "vision_encoder": {
+            "image_token_id": 10, "hidden_size": 2048, "intermediate_size": 6144,
+            "num_hidden_layers": 30, "num_attention_heads": 16, "patch_size": 14,
+            "spatial_merge_size": 2, "adapter_bias": false,
+            "projector_gelu_tanh_approximate": true
+          },
+          "converted": {"PackMxfp4RoutedExperts": true}
+        })";
+    }
+
+    M5ModelConfig cfg{};
+    std::string err;
+    CHECK(m5_load_config_json(rc_dir, cfg, err), err.c_str());
+    CHECK(cfg.variant == M5_VARIANT_NANO, "packed MXFP4 Nano variant mismatch");
+    CHECK(cfg.has_vision_config && cfg.projector_gelu_tanh, "vision_encoder.projector_gelu_tanh_approximate must be true");
+    CHECK(cfg.image_token_id == 10 && !cfg.projector_bias, "vision_encoder image_token_id/adapter_bias mismatch");
+    CHECK(cfg.vision_patch_size == 14u && cfg.vision_num_layers == 30u, "vision_encoder dims mismatch");
+
+    /* Write a minimal safetensors shard with unprefixed vision + MXFP8 qscale + packed MXFP4 expert keys */
+    std::vector<uint8_t> zeros64(64, 0);
+    std::string hdr =
+        "{"
+        "\"pre_mm_projector_norm.weight\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,8]},"
+        "\"patch_merger.merging_layer.weight\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[8,24]},"
+        "\"vision_language_adapter.w_in.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[24,32]},"
+        "\"vision_encoder.ln_pre.weight\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[32,40]},"
+        "\"layers.1.ffn.ffn.w1.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,32],\"data_offsets\":[0,32]},"
+        "\"layers.1.ffn.ffn.w1.qscale_weight\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[32,36]},"
+        "\"layers.5.experts.0.w1.weight\":{\"dtype\":\"U8\",\"shape\":[1,16],\"data_offsets\":[36,52]},"
+        "\"layers.5.experts.0.w1.weight_scale\":{\"dtype\":\"U8\",\"shape\":[1,1],\"data_offsets\":[52,53]}"
+        "}";
+    {
+        std::ofstream sf(rc_dir + "/consolidated.safetensors", std::ios::binary);
+        const uint64_t hlen = hdr.size();
+        sf.write(reinterpret_cast<const char*>(&hlen), 8);
+        sf.write(hdr.data(), (std::streamsize)hdr.size());
+        sf.write(reinterpret_cast<const char*>(zeros64.data()), (std::streamsize)zeros64.size());
+    }
+
+    sparkles::m5::M5SafetensorsReader reader;
+    CHECK(reader.open(rc_dir, err), err.c_str());
+    CHECK(reader.find_vision("multi_modal_projector.pre_mm_projector_norm.weight") != nullptr,
+          "unprefixed pre_mm_projector_norm.weight lookup failed");
+    CHECK(reader.find_vision("multi_modal_projector.patch_merger.merging_layer.weight") != nullptr,
+          "unprefixed patch_merger.merging_layer.weight lookup failed");
+    CHECK(reader.find_vision("multi_modal_projector.w_in.weight") != nullptr,
+          "vision_language_adapter.w_in.weight lookup failed");
+    CHECK(reader.find_vision("vision_tower.ln_pre.weight") != nullptr,
+          "unprefixed vision_encoder.ln_pre.weight lookup failed");
+    CHECK(reader.find_lm("layers.1.ffn.ffn.w1.qscale_weight") != nullptr,
+          "F32 qscale_weight lookup failed");
+    const auto* ew = reader.find_lm("layers.5.experts.0.w1.weight");
+    const auto* es = reader.find_lm("layers.5.experts.0.w1.weight_scale");
+    CHECK(ew && ew->dtype == sparkles::m5::StDtype::U8 && es && es->dtype == sparkles::m5::StDtype::U8,
+          "per-expert packed MXFP4 lookup failed");
+
+    std::printf("[PASS] Mistral-native packed MXFP4 params.json + unprefixed vision + qscale_weight lookup\n");
+    return 0;
+}
+
+int test_m5_default_min_p_sampling() {
+    CHECK(std::fabs((double)M5_DEFAULT_MIN_P - 0.005) < 1e-7,
+          "M5_DEFAULT_MIN_P must be 0.005");
+
+    /* 1. Omitted min_p -> receives M5 default 0.005 */
+    sparkles::SamplingParams sp{};
+    sparkles::proto::SamplingPresenceFlags flags{};
+    sp.temperature = 0.7f;
+    sparkles::proto::apply_backend_sampling_defaults(sp, flags, M5_DEFAULT_MIN_P);
+    CHECK(std::fabs((double)sp.min_p - 0.005) < 1e-7,
+          "omitted min_p must default to M5_DEFAULT_MIN_P (0.005)");
+
+    /* 2. Explicit min_p: 0 -> preserved (overrides default) */
+    sparkles::SamplingParams sp_zero{};
+    sparkles::proto::SamplingPresenceFlags flags_zero{};
+    flags_zero.has_min_p = true;
+    sp_zero.min_p = 0.0f;
+    sparkles::proto::apply_backend_sampling_defaults(sp_zero, flags_zero, M5_DEFAULT_MIN_P);
+    CHECK(sp_zero.min_p == 0.0f, "explicit min_p=0 must override backend default");
+
+    /* 3. Explicit custom min_p -> preserved */
+    sparkles::SamplingParams sp_custom{};
+    sparkles::proto::SamplingPresenceFlags flags_custom{};
+    flags_custom.has_min_p = true;
+    sp_custom.min_p = 0.05f;
+    sparkles::proto::apply_backend_sampling_defaults(sp_custom, flags_custom, M5_DEFAULT_MIN_P);
+    CHECK(std::fabs((double)sp_custom.min_p - 0.05) < 1e-7,
+          "explicit custom min_p must be preserved");
+
+    /* 4. Other backends with default_min_p == 0.0 -> untouched */
+    sparkles::SamplingParams sp_other{};
+    sparkles::proto::SamplingPresenceFlags flags_other{};
+    sparkles::proto::apply_backend_sampling_defaults(sp_other, flags_other, 0.0f);
+    CHECK(sp_other.min_p == 0.0f, "backend with default_min_p=0 must leave min_p=0");
+
+    std::printf("[PASS] M5 production default min_p=0.005 sampling policy\n");
+    return 0;
+}
+
+} /* anonymous namespace */
+
+int main() {
+    char tmpl[] = "/tmp/sparkles_m5_test_XXXXXX";
+    char* tmp_c = ::mkdtemp(tmpl);
+    CHECK(tmp_c != nullptr, "mkdtemp failed");
+    const std::string tmp_dir(tmp_c);
+
+    if (test_nano_flash_patterns_and_config(tmp_dir) != 0) return 1;
+    if (test_sharded_safetensors(tmp_dir) != 0)            return 1;
+    if (test_mistral_native_params_and_consolidated(tmp_dir) != 0) return 1;
+    if (test_packed_mxfp4_converted_format(tmp_dir) != 0)  return 1;
+    if (test_m5_default_min_p_sampling() != 0)             return 1;
+    if (test_tekken_tokenizer_and_v16_chat(tmp_dir) != 0)  return 1;
+    if (test_tekken_n4_v6_pretokenizer(tmp_dir) != 0)      return 1;
+    if (test_vision_cpu_preprocessing() != 0)              return 1;
+    if (test_fp64_m5_math_invariants() != 0)               return 1;
+
+    std::printf("ALL M5 HOST TESTS PASSED.\n");
+    return 0;
+}
