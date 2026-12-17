@@ -1,6 +1,6 @@
 # Sparkles testing and pre-release QA guide
 
-Sparkles validates changes across five tiers before merge or release. Start at Tier 1 on CPU, then run the GPU tiers that match the files you touched.
+Sparkles validates changes across five tiers before merge or release. Start at Tier 1 on CPU, then run the GPU tiers covering the backends and files you changed.
 
 ## Tier 1: Model-free CPU unit tests
 
@@ -10,16 +10,18 @@ Run the CPU gate after every edit. It requires no GPU and no model weights.
 make test-cpu
 ```
 
-`make test-cpu` builds and runs six checks:
+`make test-cpu` builds and runs eight checks:
 
 - `build/test_sparkles_image`: RFC 4648 base64, data URI, PNG, baseline and progressive JPEG, BMP, and PPM decoding with zip-bomb and SOS-bomb limits.
+- `build/test_m5_host`: Mistral 5 Nano and Flash hybrid pattern parsing, sharded safetensors reader, Tekken V15 tokenizer and chat template, CPU Pixtral image preprocessing, and FP64 math invariants (built when `ENABLE_M5=1`).
 - `tools/test_rex_board.py`: Rex live telemetry board layout, event parsing, and JSONL replay.
 - `tools/svec_lab/test_svec_lab.py`: Activation steering spec parsing, synthesis math, and `.svec` binary serialization.
-- `tools/eval_suite.py --self-test`: Evaluation prompt formatting, grading, and McNemar comparison math.
-- `tests/test_logprob_vectors.py --self-test`: Compact logprob vector parser, comparator, and tolerance checks.
+- `tools/eval_suite.py --self-test`: Evaluation prompt formatting, grading, architecture detection (`qwen4`, `inkling2`, `m5`), and McNemar comparison math.
+- `tests/test_logprob_vectors.py --self-test`: Compact logprob vector parser, comparator, and tolerance checks across `qwen4`, `inkling2`, and `m5`.
+- `.agents/skills/sparkles-model-bootstrap/scripts/bootstrap_model.py --self-test`: Model bootstrap generator checks.
 - `make test-opencode-stress-selftest`: OpenCode stress driver and Rex orchestration self-tests.
 
-Run the tokenizer parity suite whenever you touch `qwen4_bpe.{h,cpp}`, `inkling2_tokenizer.{h,cpp}`, or `src/sparkles_jinja.h`:
+Run the tokenizer parity suite whenever you touch `qwen4_bpe.{h,cpp}`, `inkling2_tokenizer.{h,cpp}`, `m5_tokenizer.{h,cpp}`, or `src/sparkles_jinja.h`:
 
 ```bash
 python3 tests/test_tokenizer_parity.py
@@ -27,20 +29,21 @@ python3 tests/test_tokenizer_parity.py
 
 ## Tier 2: Isolated CUDA kernel parity and Compute Sanitizer
 
-Build all targets cleanly and confirm zero compiler warnings, zero `libcuda.so` `DT_NEEDED` entries (`readelf -d`), zero `ptxas` local-memory spills (`STACK:0 LOCAL:0` across `921` `qwen4_engine` and `1,440` `sparkles_server` device functions in `v1.9.0`), and zero ABI `CALL.REL` instructions.
+Build all targets cleanly and confirm zero compiler warnings, zero `libcuda.so` `DT_NEEDED` entries (`readelf -d`), zero `ptxas` local-memory spills (`STACK:0 LOCAL:0`), and zero ABI `CALL.REL` instructions.
 
 ```bash
-make clean && make -j8 all \
+make clean && make -j$(nproc) all \
   build/test_engine_parity \
   build/test_serving_engine \
   build/test_qwen4_vision \
   build/test_dspark_parity \
   build/test_inkling2_vision \
+  build/test_m5_parity \
   build/quant_helper
-readelf -d build/sparkles_server build/qwen4_engine | grep -c libcuda.so || true
+readelf -d build/sparkles_server build/qwen4_engine build/inkling2_engine build/m5_engine | grep -c libcuda.so || true
 ```
 
-Run the standalone CUDA parity binaries:
+Run the standalone CUDA parity suites:
 
 ```bash
 ./build/quant_helper --self-test
@@ -49,9 +52,10 @@ make test-serving                # build/test_serving_engine (28/28: scheduler, 
 ./build/test_qwen4_vision        # Qwen4 BF16 and --vision-fp8 ViT parity and VisionEmbedCache
 ./build/test_dspark_parity       # Inkling-2-Mini DSpark parity
 ./build/test_inkling2_vision     # Inkling-2-Mini BF16 and --vision-fp8 ViT parity
+make test-m5                     # build/test_m5_host + tests/test_m5_reference.py FP64 oracle + build/test_m5_parity (Mistral 5 Waves 1 to 3)
 ```
 
-Run NVIDIA Compute Sanitizer on every touched CUDA kernel before release. When using CUDA 13.0 `compute-sanitizer` with CUDA 13.5 binaries on DGX Spark GB10, set `LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`.
+Run NVIDIA Compute Sanitizer on every touched CUDA kernel before release. When running CUDA 13.0 `compute-sanitizer` on CUDA 13.5 binaries on DGX Spark GB10, set `LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`.
 
 ```bash
 compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1 ./build/test_engine_parity
@@ -62,12 +66,12 @@ compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 
 
 ### UMA-safe `racecheck` rule on 119.6 GiB GB10
 
-Never run unfiltered `compute-sanitizer --tool racecheck` on full 35B resident weights on 119.6 GiB unified memory. Shadow tracking tables allocate 75+ GiB on top of 42.6 GiB resident weights, which triggers the Linux OOM killer.
+Never run unfiltered `compute-sanitizer --tool racecheck` on full resident 30B to 95B model weights on 119.6 GiB unified memory. Shadow tracking tables allocate 75+ GiB on top of resident weights and trigger the Linux OOM killer.
 
-Always run `racecheck` in one of two bounded ways so total unified memory stays well below `80 GiB`:
+Always bound `racecheck` memory well below `80 GiB` using one of two methods:
 
-1. Run `racecheck` on synthetic `< 2 GiB` unit tests (`./build/test_engine_parity` and `./build/test_serving_engine`).
-2. When targeting a specific kernel inside `build/qwen4_engine`, filter strictly with `--kernel-name kns=<target_substring>` and cap model residency with `--ple-disk --max-ctx 2048 --prefill-chunk 512 --max-tokens 16`:
+1. Run `racecheck` on synthetic `< 2 GiB` unit tests (`./build/test_engine_parity`, `./build/test_serving_engine`, `./build/test_dspark_parity`, or `./build/test_m5_parity` on a synthetic checkpoint from `tests/test_m5_reference.py`).
+2. When targeting a specific kernel inside a full engine binary, filter with `--kernel-name kns=<target_substring>` and cap model residency (for example `--ple-disk --max-ctx 2048 --prefill-chunk 512 --max-tokens 16` on `qwen4_engine`):
 
 ```bash
 compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 1 \
@@ -78,22 +82,25 @@ compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 
   --max-ctx 2048 --prefill-chunk 512 --max-tokens 16 --token-ids 1,2,3,4
 ```
 
-A release requires 0 errors, 0 leaked bytes, and 0 shared-memory race hazards.
+A release requires `0` errors, `0` leaked bytes, and `0` shared-memory race hazards.
 
 ## Tier 3: Compact offline logprob vectors
 
 Compact reference fixtures live under `tests/test-vectors/<model>/local-golden.vec.json`. Each fixture locks top-20 next-token log-probability distributions across four prompts (factual prose, Python code, short math, and JSON output) without loading a 100 GB PyTorch reference model during routine QA.
 
-Verify one or both architectures:
+Verify one or all architectures:
 
 ```bash
 make test-vectors-qwen4
 make test-vectors-inkling2
+make test-vectors-m5
 # Or parameterize ARCH, MODEL, and VECTOR_ARGS:
 make test-vectors ARCH=qwen4 MODEL=models/qwen4_recipe_b_plus_h2.q4gb10
 ```
 
-`make test-vectors-qwen4` verifies `build/qwen4_engine` with `--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16` against `tests/test-vectors/qwen4/local-golden.vec.json`. `make test-vectors-inkling2` verifies `build/inkling2_engine` with `--dense-int8 --kv-fp8` against `tests/test-vectors/inkling2/local-golden.vec.json`. Both fixtures pass `4/4` prompts with `0.00000` chosen and top-20 logprob diff and `0.00000` KL on GB10.
+- `make test-vectors-qwen4` checks `build/qwen4_engine` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`) against `tests/test-vectors/qwen4/local-golden.vec.json` (`4/4` PASS, `0.00000` diff and KL).
+- `make test-vectors-inkling2` checks `build/inkling2_engine` (`--dense-int8 --kv-fp8`) against `tests/test-vectors/inkling2/local-golden.vec.json` (`4/4` PASS, `0.00000` diff and KL).
+- `make test-vectors-m5` checks `build/m5_engine` (`--no-vision` default `M5_VEC_FLAGS`). Capture the local fixture with `python3 tests/test_logprob_vectors.py --capture --arch m5 --model models/Mistral-5-Nano --extra-args "--no-vision" --out tests/test-vectors/m5/local-golden.vec.json`.
 
 ## Tier 4: Curated hard capability evaluation
 
@@ -104,6 +111,7 @@ Fast pre-merge smoke gate:
 ```bash
 make test-quality-smoke BASE_URL=http://127.0.0.1:8000 ARCH=qwen4
 make test-quality-smoke BASE_URL=http://127.0.0.1:8000 ARCH=inkling2
+make test-quality-smoke BASE_URL=http://127.0.0.1:8000 ARCH=m5
 ```
 
 Full curated hard gate before tagging a release:
@@ -111,16 +119,17 @@ Full curated hard gate before tagging a release:
 ```bash
 make test-quality-hard BASE_URL=http://127.0.0.1:8000 ARCH=qwen4
 make test-quality-hard BASE_URL=http://127.0.0.1:8000 ARCH=inkling2
+make test-quality-hard BASE_URL=http://127.0.0.1:8000 ARCH=m5
 ```
 
 Locked GB10 `hard-smoke` baselines (`12` items, greedy `temperature = 0.0`, `--retry-incomplete`):
 
 | Model and baseline file | `mmlu_pro` | `olympiad_math` | `livebench_reasoning` | `code_security` | Pooled | Throughput |
 |---|---:|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B `v1.9.0` (locked baseline `bench/baselines/qwen4_v1_8_0_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `257.3 agg tok/s` (`6.906 a/r`) |
-| Inkling-2-Mini Sprint 10C (`bench/baselines/inkling2_sprint10c_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `70.6 agg tok/s` |
+| Qwen4-35B-A3B `v1.9.0` (`bench/baselines/qwen4_v1_8_0_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `257.3 agg tok/s` (`6.906 a/r`) |
+| Inkling-2-Mini Sprint 11 (`bench/baselines/inkling2_sprint10c_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `70.6 agg tok/s` |
 
-For full 4-benchmark paired comparisons against the locked baselines in `bench/baselines/`, run `tools/eval_suite.py` with `--compare-baseline` and `--rex` for live Rex telemetry.
+For full paired comparisons against locked baselines in `bench/baselines/`, run `tools/eval_suite.py` with `--compare-baseline` and `--rex`.
 
 ## Tier 5: Live serving, vision, and stress E2E
 
@@ -143,16 +152,24 @@ make test-inkling2 INKLING2_MODEL=models/Inkling-2-Mini
 make test-vision ARCH=inkling2 INKLING2_MODEL=models/Inkling-2-Mini
 ```
 
-Every live serving test must end with `lazy_graph_captures == 0`, 0 HTTP 5xx errors, 0 tool-call JSON parse errors, and clean `SIGTERM` shutdown with exit code 0.
+Mistral 5 live serving smoke check:
+
+```bash
+./build/sparkles_server --arch m5 --model models/Mistral-5-Nano --kv-fp8 --port 8080
+# Verify /health ("model_arch": "m5", "default_min_p": 0.005), OpenAI /v1/chat/completions,
+# and Anthropic /v1/messages, or run Tier 4 against BASE_URL=http://127.0.0.1:8080 ARCH=m5.
+```
+
+Every live serving test must finish with `lazy_graph_captures == 0`, `0` HTTP 5xx errors, `0` tool-call JSON parse errors, and clean `SIGTERM` shutdown with exit code `0`.
 
 ## Pre-release checklist
 
 1. `make test-cpu` passes on a clean tree.
-2. `make clean && make -j8 all` finishes with 0 warnings, 0 `libcuda.so` `DT_NEEDED` entries, and 0 `ptxas` local-memory spills (`STACK:0 LOCAL:0`).
-3. Tier 2 CUDA parity tests (`16/16` parity, `28/28` serving) and `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, and UMA-safe `racecheck`) report 0 errors, 0 leaks, and 0 shared-memory hazards.
-4. `make test-vectors-qwen4` and `make test-vectors-inkling2` pass `4/4` with `0.00000` diff and KL.
-5. `make test-quality-hard` passes for each affected model architecture (`11/12` `91.67%` on `hard-smoke`).
-6. Live serving (`22/22` `tests/test_server_e2e.py`), protocol adapter, vision, and OpenCode stress E2E gates pass with `lazy_graph_captures == 0`.
+2. `make clean && make -j$(nproc) all` finishes with `0` warnings, `0` `libcuda.so` `DT_NEEDED` entries, and `0` `ptxas` local-memory spills (`STACK:0 LOCAL:0`).
+3. Tier 2 CUDA parity tests (`make test`, `make test-serving`, `make test-m5`, and vision/DSpark parity binaries) and `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, and UMA-safe `racecheck`) report `0` errors, `0` leaks, and `0` shared-memory hazards.
+4. `make test-vectors-qwen4`, `make test-vectors-inkling2`, and `make test-vectors-m5` (when golden fixture is present) pass with `0.00000` diff and KL.
+5. `make test-quality-hard` passes for each affected model architecture.
+6. Live serving, protocol adapter, vision, and OpenCode stress E2E gates pass with `lazy_graph_captures == 0`.
 7. Repository hygiene checks pass: zero broken markdown links and zero host-local filesystem paths or internal URI schemes in tracked files.
 
 ## Branch split for model autoresearch
@@ -161,3 +178,4 @@ Production engine code, unified serving tests, and locked evaluation baselines l
 
 - `autoresearch/qwen4-gb10`
 - `autoresearch/inkling2-gb10`
+- `autoresearch/m5-nano-gb10`
