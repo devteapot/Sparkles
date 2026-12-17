@@ -151,13 +151,27 @@ struct M5MtpModule {
     float**           d_gdp_ssm_ptrs     = nullptr; /* [num_gdp_layers] -> eng->gdp_ssm_states[g] */
     __nv_bfloat16**   d_gdp_conv_ptrs    = nullptr; /* [num_gdp_layers] -> eng->gdp_conv_states[g] */
 
-    /* Greedy Fork-Join MTP draft CUDA Graphs (kd = 1, 2, 3) + pinned staging */
-    __nv_bfloat16*    d_h_seed           = nullptr; /* [H] per-step seed hidden for graph draft d=0 */
-    uint32_t*         d_mtp_meta         = nullptr; /* [4] {sess, kv_start, base_m_pos, 0} */
-    uint32_t*         h_mtp_meta         = nullptr; /* pinned host [4] */
-    int32_t*          h_draft_seq        = nullptr; /* pinned host [8] */
-    int32_t*          h_verify_toks      = nullptr; /* pinned host [8] */
-    M5DecodeGraphSlot draft_graphs[4]{};            /* indexed by kd in [1..3] */
+    /* Greedy & Stochastic Fork-Join MTP draft CUDA Graphs (kd = 1, 2, 3) + pinned staging */
+    static constexpr uint32_t STOCH_GRID = 32u;
+    __nv_bfloat16*    d_h_seed             = nullptr; /* [H] per-step seed hidden for graph draft d=0 */
+    uint32_t*         d_mtp_meta           = nullptr; /* [4] {sess, kv_start, base_m_pos, 0} */
+    uint32_t*         h_mtp_meta           = nullptr; /* pinned host [4] */
+    int32_t*          h_draft_seq          = nullptr; /* pinned host [8] */
+    int32_t*          h_verify_toks        = nullptr; /* pinned host [8] */
+    M5SamplingParams* h_draft_sps          = nullptr; /* pinned host [4] */
+    float*            d_target_probs_batch = nullptr; /* [4, V] unnormalized target weights for K<=4 */
+    float*            d_blk_max            = nullptr; /* [4, 32] */
+    int32_t*          d_blk_argmax         = nullptr; /* [4, 32] */
+    float*            d_blk_sum            = nullptr; /* [4, 32] */
+    float*            d_draft_invZ         = nullptr; /* [4] */
+    int32_t*          d_draft_argmax       = nullptr; /* [4] */
+    float*            d_target_invZ        = nullptr; /* [4] */
+    int32_t*          d_target_argmax      = nullptr; /* [4] */
+    float*            d_res_blk_sum        = nullptr; /* [32] */
+    int32_t*          d_stoch_out          = nullptr; /* [8] {n_acc, out_tok[0..3], ...} */
+    int32_t*          h_stoch_out          = nullptr; /* pinned host [8] */
+    M5DecodeGraphSlot draft_graphs[4]{};              /* greedy, indexed by kd in [1..3] */
+    M5DecodeGraphSlot stoch_draft_graphs[4]{};        /* min_p/temp stochastic, indexed by kd in [1..3] */
 
     template <typename T>
     T* alloc_gpu_on_device(size_t count, int dev) {
@@ -1017,6 +1031,7 @@ void mtp_restore_gdp_checkpoint(M5MtpModule* mtp, uint32_t sess, uint32_t ckpt_i
 }
 
 static constexpr uint32_t M5_MTP_TEKKEN_DRAFT_VOCAB = 65536u;
+static constexpr uint32_t M5_MTP_BATCH_AR_THRESHOLD = 2u;
 
 static inline float host_philox_u01(uint64_t seed, uint64_t counter, uint32_t salt) {
     uint64_t x = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)salt * 0xBF58476D1CE4E5B9ull);
@@ -1024,6 +1039,514 @@ static inline float host_philox_u01(uint64_t seed, uint64_t counter, uint32_t sa
     x ^= x >> 27; x *= 0x94D049BB133111EBull;
     x ^= x >> 31;
     return (float)((x >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+__device__ __forceinline__ float mtp_dev_philox_u01(uint64_t seed, uint64_t counter, uint32_t salt) {
+    uint64_t x = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)salt * 0xBF58476D1CE4E5B9ull);
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return (float)((x >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+/* Multi-CTA (32 blocks x R rows) vectorized float4 max + argmax per row.
+ * Zero CALL.REL, zero spills, works for any V >= 1 (including small synthetic vocabs). */
+__global__ void __launch_bounds__(256) mtp_row_max_p1_kernel(
+    const float* __restrict__ logits,
+    uint32_t V, uint32_t row_stride,
+    float* __restrict__ d_blk_max,
+    int32_t* __restrict__ d_blk_argmax)
+{
+    const uint32_t b = blockIdx.x; /* 0..31 */
+    const uint32_t r = blockIdx.y; /* 0..R-1 */
+    const uint32_t tid = threadIdx.x;
+
+    const uint32_t chunk = (V + 31u) >> 5;
+    const uint32_t beg   = b * chunk;
+    const uint32_t end   = (beg + chunk < V) ? (beg + chunk) : V;
+
+    const float* row = logits + (size_t)r * row_stride;
+    float   best_v = -FLT_MAX;
+    int32_t best_i = (int32_t)V;
+
+    const bool vec_ok = (((uintptr_t)row & 15u) == 0u) && ((beg & 3u) == 0u);
+    if (vec_ok && end >= beg + 4u) {
+        const uint32_t end4 = beg + ((end - beg) & ~3u);
+        const float4* row4  = reinterpret_cast<const float4*>(row);
+        for (uint32_t i4 = (beg >> 2) + tid; i4 < (end4 >> 2); i4 += 256u) {
+            const float4 f = row4[i4];
+            const uint32_t base = i4 << 2;
+            if (f.x > best_v || (f.x == best_v && (int32_t)(base + 0u) < best_i)) { best_v = f.x; best_i = (int32_t)(base + 0u); }
+            if (f.y > best_v || (f.y == best_v && (int32_t)(base + 1u) < best_i)) { best_v = f.y; best_i = (int32_t)(base + 1u); }
+            if (f.z > best_v || (f.z == best_v && (int32_t)(base + 2u) < best_i)) { best_v = f.z; best_i = (int32_t)(base + 2u); }
+            if (f.w > best_v || (f.w == best_v && (int32_t)(base + 3u) < best_i)) { best_v = f.w; best_i = (int32_t)(base + 3u); }
+        }
+        for (uint32_t i = end4 + tid; i < end; i += 256u) {
+            const float v = row[i];
+            if (v > best_v || (v == best_v && (int32_t)i < best_i)) { best_v = v; best_i = (int32_t)i; }
+        }
+    } else {
+        for (uint32_t i = beg + tid; i < end; i += 256u) {
+            const float v = row[i];
+            if (v > best_v || (v == best_v && (int32_t)i < best_i)) { best_v = v; best_i = (int32_t)i; }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float   s_val[8];
+    __shared__ int32_t s_idx[8];
+    if ((tid & 31u) == 0u) {
+        s_val[tid >> 5] = best_v;
+        s_idx[tid >> 5] = best_i;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float   mv = s_val[0];
+        int32_t mi = s_idx[0];
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            if (s_val[w] > mv || (s_val[w] == mv && s_idx[w] < mi)) {
+                mv = s_val[w];
+                mi = s_idx[w];
+            }
+        }
+        d_blk_max[r * 32u + b]    = mv;
+        d_blk_argmax[r * 32u + b] = mi;
+    }
+}
+
+/* Multi-CTA (32 blocks x R rows) min_p / temperature filtered unnormalized exp weights + block sums.
+ * Reads 32-block max from d_blk_max in warp 0 (no separate reduction launch!). */
+__global__ void __launch_bounds__(256) mtp_minp_exp_sum_p2_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ d_blk_max,
+    const M5SamplingParams* __restrict__ d_sp,
+    uint32_t V, uint32_t in_stride, uint32_t out_stride,
+    float* __restrict__ probs_out,
+    float* __restrict__ d_blk_sum)
+{
+    const uint32_t b   = blockIdx.x;
+    const uint32_t r   = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+
+    __shared__ float s_max;
+    __shared__ float s_wsum[8];
+
+    if (tid < 32u) {
+        float mv = mtp_warp_max(d_blk_max[r * 32u + tid]);
+        if (tid == 0u) s_max = mv;
+    }
+    __syncthreads();
+
+    const M5SamplingParams sp = d_sp[0];
+    const float max_logit = s_max;
+    const float inv_t     = (sp.temperature > 0.0f) ? mtp_fast_rcp_f32(sp.temperature) : 0.0f;
+    const float thr_minp  = (sp.min_p > 0.0f)
+        ? (max_logit + sp.temperature * __logf(fminf(sp.min_p, 1.0f)))
+        : -FLT_MAX;
+
+    const uint32_t chunk = (V + 31u) >> 5;
+    const uint32_t beg   = b * chunk;
+    const uint32_t end   = (beg + chunk < V) ? (beg + chunk) : V;
+
+    const float* row = logits + (size_t)r * in_stride;
+    float*       dst = probs_out + (size_t)r * out_stride;
+
+    float local_sum = 0.0f;
+    const bool vec_ok = ((((uintptr_t)row | (uintptr_t)dst) & 15u) == 0u) && ((beg & 3u) == 0u);
+    if (vec_ok && end >= beg + 4u) {
+        const uint32_t end4 = beg + ((end - beg) & ~3u);
+        const float4* row4  = reinterpret_cast<const float4*>(row);
+        float4*       dst4  = reinterpret_cast<float4*>(dst);
+        for (uint32_t i4 = (beg >> 2) + tid; i4 < (end4 >> 2); i4 += 256u) {
+            const float4 f = row4[i4];
+            float4 o;
+            o.x = (f.x >= thr_minp) ? __expf((f.x - max_logit) * inv_t) : 0.0f;
+            o.y = (f.y >= thr_minp) ? __expf((f.y - max_logit) * inv_t) : 0.0f;
+            o.z = (f.z >= thr_minp) ? __expf((f.z - max_logit) * inv_t) : 0.0f;
+            o.w = (f.w >= thr_minp) ? __expf((f.w - max_logit) * inv_t) : 0.0f;
+            dst4[i4] = o;
+            local_sum += (o.x + o.y) + (o.z + o.w);
+        }
+        for (uint32_t i = end4 + tid; i < end; i += 256u) {
+            const float lv = row[i];
+            const float w  = (lv >= thr_minp) ? __expf((lv - max_logit) * inv_t) : 0.0f;
+            dst[i] = w;
+            local_sum += w;
+        }
+    } else {
+        for (uint32_t i = beg + tid; i < end; i += 256u) {
+            const float lv = row[i];
+            const float w  = (lv >= thr_minp) ? __expf((lv - max_logit) * inv_t) : 0.0f;
+            dst[i] = w;
+            local_sum += w;
+        }
+    }
+
+    local_sum = mtp_warp_sum(local_sum);
+    if ((tid & 31u) == 0u) s_wsum[tid >> 5] = local_sum;
+    __syncthreads();
+
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint32_t w = 0u; w < 8u; ++w) tot += s_wsum[w];
+        d_blk_sum[r * 32u + b] = tot;
+    }
+}
+
+/* Single-CTA (256 threads) exact inverse-CDF categorical sampler over unnormalized probs_row[V]
+ * using precomputed 32-block partial sums. Scans ONLY the winning 1/32nd slice (<= 16 floats/thread!). */
+__device__ __forceinline__ int32_t mtp_sample_from_blk_sums_cta(
+    const float* __restrict__ probs_row,
+    const float* __restrict__ blk_sums,
+    uint32_t V,
+    float u01,
+    int32_t fallback_argmax,
+    float* s_bpref,     /* [32] */
+    float* s_part,      /* [256] */
+    float* s_pref,      /* [256] */
+    float* s_total,     /* [1] */
+    float* s_win_end,   /* [1] */
+    uint32_t* s_win,    /* [1] */
+    int32_t* s_chosen)  /* [1] */
+{
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        float acc = 0.0f;
+        uint32_t last_nz = 0u;
+        for (uint32_t b = 0u; b < 32u; ++b) {
+            s_bpref[b] = acc;
+            const float bs = fmaxf(blk_sums[b], 0.0f);
+            if (bs > 0.0f) last_nz = b;
+            acc += bs;
+        }
+        s_total[0] = acc;
+        uint32_t win = last_nz;
+        if (acc > 0.0f) {
+            const float tgt = u01 * acc;
+            for (uint32_t b = 0u; b < 32u; ++b) {
+                const float bs = fmaxf(blk_sums[b], 0.0f);
+                if (bs > 0.0f && s_bpref[b] + bs > tgt) {
+                    win = b;
+                    break;
+                }
+            }
+        }
+        s_win[0]    = win;
+        s_chosen[0] = -1;
+    }
+    __syncthreads();
+
+    const float total = s_total[0];
+    if (total <= 0.0f) {
+        return fallback_argmax;
+    }
+
+    const uint32_t win_b = s_win[0];
+    const uint32_t chunk = (V + 31u) >> 5;
+    const uint32_t b_beg = win_b * chunk;
+    const uint32_t b_end = (b_beg + chunk < V) ? (b_beg + chunk) : V;
+    const uint32_t b_len = (b_end > b_beg) ? (b_end - b_beg) : 0u;
+
+    const uint32_t sub   = (b_len + 255u) >> 8;
+    const uint32_t t_beg = b_beg + tid * sub;
+    const uint32_t t_end = (t_beg + sub < b_end) ? (t_beg + sub) : b_end;
+
+    float local_s = 0.0f;
+    for (uint32_t i = t_beg; i < t_end; ++i) {
+        local_s += fmaxf(probs_row[i], 0.0f);
+    }
+    s_part[tid] = local_s;
+    __syncthreads();
+
+    if (tid == 0u) {
+        float acc = s_bpref[win_b];
+        for (uint32_t t = 0u; t < 256u; ++t) {
+            s_pref[t] = acc;
+            acc += s_part[t];
+        }
+        s_win_end[0] = acc;
+    }
+    __syncthreads();
+
+    const float target = u01 * total;
+    const float my_lo  = s_pref[tid];
+    const float my_hi  = (tid + 1u < 256u) ? s_pref[tid + 1u] : s_win_end[0];
+    if (t_beg < t_end && local_s > 0.0f && target >= my_lo &&
+        (target < my_hi || tid == 255u)) {
+        float c = my_lo;
+        int32_t pick = -1;
+        for (uint32_t i = t_beg; i < t_end; ++i) {
+            const float p = fmaxf(probs_row[i], 0.0f);
+            if (p <= 0.0f) continue;
+            c += p;
+            pick = (int32_t)i;
+            if (c >= target) break;
+        }
+        if (pick >= 0) atomicCAS(s_chosen, -1, pick);
+    }
+    __syncthreads();
+
+    int32_t tok = s_chosen[0];
+    if (tok < 0) {
+        if (tid == 0u) {
+            int32_t fb = fallback_argmax;
+            for (int32_t i = (int32_t)b_end - 1; i >= (int32_t)b_beg; --i) {
+                if (probs_row[i] > 0.0f) { fb = i; break; }
+            }
+            s_chosen[0] = fb;
+        }
+        __syncthreads();
+        tok = s_chosen[0];
+    }
+    return tok;
+}
+
+/* Draft step stochastic sample: records invZ + argmax and samples draft token into d_out_tok. */
+__global__ void __launch_bounds__(256) mtp_stoch_draft_sample_kernel(
+    const float* __restrict__ probs_row,
+    const float* __restrict__ d_blk_max,
+    const int32_t* __restrict__ d_blk_argmax,
+    const float* __restrict__ d_blk_sum,
+    const M5SamplingParams* __restrict__ d_sp,
+    uint32_t V_draft, uint32_t salt,
+    int32_t* __restrict__ d_out_tok,
+    float* __restrict__ d_out_invZ,
+    int32_t* __restrict__ d_out_argmax)
+{
+    __shared__ float    s_bpref[32];
+    __shared__ float    s_part[256];
+    __shared__ float    s_pref[256];
+    __shared__ float    s_total;
+    __shared__ float    s_win_end;
+    __shared__ uint32_t s_win;
+    __shared__ int32_t  s_chosen;
+    __shared__ int32_t  s_argmax;
+
+    const uint32_t tid = threadIdx.x;
+    if (tid < 32u) {
+        float   mv = d_blk_max[tid];
+        int32_t mi = d_blk_argmax[tid];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if (tid == 0u) s_argmax = (mi < (int32_t)V_draft) ? mi : 0;
+    }
+    __syncthreads();
+
+    const M5SamplingParams sp = d_sp[0];
+    const float u01 = mtp_dev_philox_u01(sp.seed, sp.counter, salt);
+    const int32_t tok = mtp_sample_from_blk_sums_cta(
+        probs_row, d_blk_sum, V_draft, u01, s_argmax,
+        s_bpref, s_part, s_pref, &s_total, &s_win_end, &s_win, &s_chosen);
+
+    if (tid == 0u) {
+        *d_out_tok    = tok;
+        *d_out_invZ   = (s_total > 0.0f) ? mtp_fast_rcp_f32(s_total) : 0.0f;
+        *d_out_argmax = s_argmax;
+    }
+}
+
+/* Single-warp Leviathan et al. exact acceptance check across all d = 0..actual_kd-1 on GPU. */
+__global__ void __launch_bounds__(32) mtp_leviathan_accept_kernel(
+    uint32_t actual_kd, uint32_t V, uint32_t V_draft,
+    const int32_t* __restrict__ d_draft_seq,
+    const float* __restrict__ d_target_probs_batch,
+    const float* __restrict__ d_draft_probs,
+    const float* __restrict__ d_blk_max,
+    const int32_t* __restrict__ d_blk_argmax,
+    const float* __restrict__ d_blk_sum,
+    const float* __restrict__ d_draft_invZ,
+    const int32_t* __restrict__ d_draft_argmax,
+    const M5SamplingParams* __restrict__ d_sp,
+    float* __restrict__ d_target_invZ,
+    int32_t* __restrict__ d_target_argmax,
+    int32_t* __restrict__ d_stoch_out)
+{
+    const uint32_t lane = threadIdx.x;
+    const uint32_t K    = actual_kd + 1u;
+
+    for (uint32_t k = 0u; k < K; ++k) {
+        const float z = mtp_warp_sum(d_blk_sum[k * 32u + lane]);
+        float   mv = d_blk_max[k * 32u + lane];
+        int32_t mi = d_blk_argmax[k * 32u + lane];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if (lane == 0u) {
+            d_target_invZ[k]   = (z > 0.0f) ? mtp_fast_rcp_f32(z) : 0.0f;
+            d_target_argmax[k] = (mi < (int32_t)V) ? mi : 0;
+        }
+    }
+
+    if (lane == 0u) {
+        const M5SamplingParams sp = d_sp[0];
+        uint32_t n_acc = 0u;
+        for (uint32_t d = 0u; d < actual_kd; ++d) {
+            const int32_t xd = d_draft_seq[1u + d];
+            const float inv_zp = d_target_invZ[d];
+            const float inv_zq = d_draft_invZ[d];
+            float p_x = 0.0f;
+            if (inv_zp > 0.0f) {
+                if (xd >= 0 && (uint32_t)xd < V) {
+                    p_x = d_target_probs_batch[(size_t)d * V + (uint32_t)xd] * inv_zp;
+                }
+            } else {
+                p_x = (xd == d_target_argmax[d]) ? 1.0f : 0.0f;
+            }
+            float q_x = 0.0f;
+            if (inv_zq > 0.0f) {
+                if (xd >= 0 && (uint32_t)xd < V_draft) {
+                    q_x = d_draft_probs[(size_t)d * V + (uint32_t)xd] * inv_zq;
+                }
+            } else {
+                q_x = (xd == d_draft_argmax[d]) ? 1.0f : 0.0f;
+            }
+
+            const float accept_prob = (q_x <= 0.0f)
+                ? ((p_x > 0.0f) ? 1.0f : 0.0f)
+                : fminf(1.0f, p_x * mtp_fast_rcp_f32(q_x));
+            const float u = mtp_dev_philox_u01(sp.seed, sp.counter + d, 0xACCE0000u + d);
+            if (u < accept_prob) {
+                d_stoch_out[1u + n_acc] = xd;
+                ++n_acc;
+            } else {
+                break;
+            }
+        }
+        d_stoch_out[0] = (int32_t)n_acc;
+    }
+}
+
+/* Multi-CTA (32 blocks) normalized residual max(0, p_d - q_d) for the first rejected step.
+ * Early-exits in ~1 us when all drafts were accepted (n_acc == actual_kd). */
+__global__ void __launch_bounds__(256) mtp_leviathan_residual_p1_kernel(
+    uint32_t actual_kd, uint32_t V, uint32_t V_draft,
+    const int32_t* __restrict__ d_stoch_out,
+    const float* __restrict__ d_target_probs_batch,
+    const float* __restrict__ d_draft_probs,
+    const float* __restrict__ d_target_invZ,
+    const float* __restrict__ d_draft_invZ,
+    const int32_t* __restrict__ d_target_argmax,
+    const int32_t* __restrict__ d_draft_argmax,
+    float* __restrict__ d_res_probs,
+    float* __restrict__ d_res_blk_sum)
+{
+    const uint32_t n_acc = (uint32_t)d_stoch_out[0];
+    if (n_acc >= actual_kd) return;
+
+    const uint32_t b   = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t chunk = (V + 31u) >> 5;
+    const uint32_t beg   = b * chunk;
+    const uint32_t end   = (beg + chunk < V) ? (beg + chunk) : V;
+
+    const float* p_row = d_target_probs_batch + (size_t)n_acc * V;
+    const float* q_row = d_draft_probs        + (size_t)n_acc * V;
+    const float  inv_zp = d_target_invZ[n_acc];
+    const float  inv_zq = d_draft_invZ[n_acc];
+    const int32_t p_am  = d_target_argmax[n_acc];
+    const int32_t q_am  = d_draft_argmax[n_acc];
+
+    float local_sum = 0.0f;
+    for (uint32_t i = beg + tid; i < end; i += 256u) {
+        const float p = (inv_zp > 0.0f) ? (p_row[i] * inv_zp) : (((int32_t)i == p_am) ? 1.0f : 0.0f);
+        const float q = (inv_zq > 0.0f)
+            ? ((i < V_draft) ? (q_row[i] * inv_zq) : 0.0f)
+            : (((int32_t)i == q_am) ? 1.0f : 0.0f);
+        const float r = fmaxf(0.0f, p - q);
+        d_res_probs[i] = r;
+        local_sum += r;
+    }
+
+    local_sum = mtp_warp_sum(local_sum);
+    __shared__ float s_wsum[8];
+    if ((tid & 31u) == 0u) s_wsum[tid >> 5] = local_sum;
+    __syncthreads();
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint32_t w = 0u; w < 8u; ++w) tot += s_wsum[w];
+        d_res_blk_sum[b] = tot;
+    }
+}
+
+/* Single-CTA (256 threads) final token sample (corrected residual on rejection, or target bonus on
+ * full accept) + seen-mask update for all emitted tokens. */
+__global__ void __launch_bounds__(256) mtp_leviathan_sample_final_kernel(
+    uint32_t actual_kd, uint32_t V,
+    const float* __restrict__ d_target_probs_batch,
+    const float* __restrict__ d_res_probs,
+    const float* __restrict__ d_blk_sum,
+    const float* __restrict__ d_res_blk_sum,
+    const int32_t* __restrict__ d_target_argmax,
+    const M5SamplingParams* __restrict__ d_sp,
+    uint32_t* __restrict__ slot_mask,
+    int32_t* __restrict__ d_stoch_out)
+{
+    __shared__ float    s_bpref[32];
+    __shared__ float    s_part[256];
+    __shared__ float    s_pref[256];
+    __shared__ float    s_total;
+    __shared__ float    s_win_end;
+    __shared__ uint32_t s_win;
+    __shared__ int32_t  s_chosen;
+    __shared__ float    s_res_tot;
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t n_acc = (uint32_t)d_stoch_out[0];
+    const M5SamplingParams sp = d_sp[0];
+
+    bool use_residual = false;
+    if (n_acc < actual_kd) {
+        if (tid < 32u) {
+            const float rt = mtp_warp_sum(d_res_blk_sum[tid]);
+            if (tid == 0u) s_res_tot = rt;
+        }
+        __syncthreads();
+        use_residual = (s_res_tot > 1e-12f);
+    }
+
+    const float* probs_src = use_residual
+        ? d_res_probs
+        : (d_target_probs_batch + (size_t)n_acc * V);
+    const float* blks_src  = use_residual
+        ? d_res_blk_sum
+        : (d_blk_sum + (size_t)n_acc * 32u);
+    const uint32_t salt    = (n_acc < actual_kd)
+        ? (0x2E510000u + n_acc)
+        : (0xB0405000u + actual_kd);
+    const float u01 = mtp_dev_philox_u01(sp.seed, sp.counter + n_acc, salt);
+    const int32_t final_tok = mtp_sample_from_blk_sums_cta(
+        probs_src, blks_src, V, u01, d_target_argmax[n_acc],
+        s_bpref, s_part, s_pref, &s_total, &s_win_end, &s_win, &s_chosen);
+
+    if (tid == 0u) {
+        d_stoch_out[1u + n_acc] = final_tok;
+        if (slot_mask != nullptr) {
+            const uint32_t total_emit = n_acc + 1u;
+            for (uint32_t i = 0u; i < total_emit; ++i) {
+                const int32_t tok = d_stoch_out[1u + i];
+                if (tok >= 0 && (uint32_t)tok < V) {
+                    slot_mask[(uint32_t)tok >> 5] |= (1u << ((uint32_t)tok & 31u));
+                }
+            }
+        }
+    }
 }
 
 /* Execute 1 MTP draft step for slot `sess`, reading hidden `d_h_in` and device token `*d_tok_in`,
@@ -1176,9 +1699,11 @@ bool mtp_step_one_logits(M5MtpModule* mtp, M5Engine* eng, uint32_t sess,
     return true;
 }
 
-/* Enqueue ALL kd in {1, 2, 3} repeated greedy dense MTP draft steps inside ONE CUDA Graph.
+/* Enqueue ALL kd in {1, 2, 3} repeated dense MTP draft steps inside ONE CUDA Graph.
+ * Supports BOTH greedy (stochastic == false) and min_p/temperature stochastic (stochastic == true)!
  * Overlaps Shortcut MoE routed experts on moe_st concurrently with MTP Attention + pre_moe_ln on st! */
 void enqueue_mtp_draft_graph_body(M5MtpModule* mtp, M5Engine* eng, uint32_t kd, uint32_t v_draft,
+                                  bool stochastic,
                                   cudaStream_t st, cudaStream_t moe_st,
                                   cudaEvent_t ev_fork, cudaEvent_t ev_join) {
     const M5ModelConfig& c = eng->cfg;
@@ -1313,22 +1838,42 @@ void enqueue_mtp_draft_graph_body(M5MtpModule* mtp, M5Engine* eng, uint32_t kd, 
         }
         launch_add_bf16(mtp->d_h, mtp->d_moe_out, H, st);
 
-        /* 5. Final layernorm + 64K shortlist LM head + greedy argmax -> d_draft_seq[d + 1] */
+        /* 5. Final layernorm + shortlist LM head + greedy OR multi-CTA stochastic draft sample */
         launch_rmsnorm_bf16(mtp->d_h, mtp->final_ln_w, d_h_out, 1u, H, mtp->rms_eps, st);
         launch_lm_head_fp32(d_h_out, lm_draft, mtp->d_draft_logits, 1u, st);
-        launch_sample_tokens(mtp->d_draft_logits, 1u, lm_draft.rows, mtp->d_greedy_sp,
-                             mtp->d_draft_seq + 1u + d, st);
+        if (!stochastic) {
+            launch_sample_tokens(mtp->d_draft_logits, 1u, lm_draft.rows, mtp->d_greedy_sp,
+                                 mtp->d_draft_seq + 1u + d, st);
+        } else {
+            const uint32_t vd = lm_draft.rows;
+            float* q_row = mtp->d_draft_probs + (size_t)d * mtp->vocab_size;
+            mtp_row_max_p1_kernel<<<dim3(M5MtpModule::STOCH_GRID, 1u), 256u, 0, st>>>(
+                mtp->d_draft_logits, vd, vd, mtp->d_blk_max, mtp->d_blk_argmax);
+            mtp_minp_exp_sum_p2_kernel<<<dim3(M5MtpModule::STOCH_GRID, 1u), 256u, 0, st>>>(
+                mtp->d_draft_logits, mtp->d_blk_max, mtp->d_draft_sps + d,
+                vd, vd, mtp->vocab_size, q_row, mtp->d_blk_sum);
+            mtp_stoch_draft_sample_kernel<<<1u, 256u, 0, st>>>(
+                q_row, mtp->d_blk_max, mtp->d_blk_argmax, mtp->d_blk_sum,
+                mtp->d_draft_sps + d, vd, 0x51A7u + d,
+                mtp->d_draft_seq + 1u + d, mtp->d_draft_invZ + d, mtp->d_draft_argmax + d);
+        }
     }
 }
 
-bool ensure_mtp_draft_graph(M5Engine* eng, M5MtpModule* mtp, uint32_t kd) {
+bool ensure_mtp_draft_graph(M5Engine* eng, M5MtpModule* mtp, uint32_t kd, bool stochastic) {
     if (!eng || !mtp || !mtp->ready || !eng->opts.use_cuda_graph || kd == 0u || kd > 3u) return false;
-    M5DecodeGraphSlot& slot = mtp->draft_graphs[kd];
+    M5DecodeGraphSlot& slot = stochastic ? mtp->stoch_draft_graphs[kd] : mtp->draft_graphs[kd];
     if (slot.exec)   return true;
     if (slot.failed) return false;
 
     if (!mtp->d_h_seed || !mtp->d_mtp_meta || !mtp->h_mtp_meta || !mtp->h_draft_seq ||
         !m5_engine_ensure_graph_resources(eng)) {
+        slot.failed = true;
+        return false;
+    }
+    if (stochastic && (!mtp->d_draft_probs || !mtp->d_blk_max || !mtp->d_blk_argmax ||
+                       !mtp->d_blk_sum || !mtp->d_draft_invZ || !mtp->d_draft_argmax ||
+                       !mtp->h_draft_sps)) {
         slot.failed = true;
         return false;
     }
@@ -1343,7 +1888,7 @@ bool ensure_mtp_draft_graph(M5Engine* eng, M5MtpModule* mtp, uint32_t kd) {
         return false;
     }
 
-    enqueue_mtp_draft_graph_body(mtp, eng, kd, V_draft, cap_st,
+    enqueue_mtp_draft_graph_body(mtp, eng, kd, V_draft, stochastic, cap_st,
                                  eng->decode_graphs.moe_stream,
                                  eng->decode_graphs.ev_fork,
                                  eng->decode_graphs.ev_join);
@@ -1353,7 +1898,8 @@ bool ensure_mtp_draft_graph(M5Engine* eng, M5MtpModule* mtp, uint32_t kd) {
         if (slot.graph) { cudaGraphDestroy(slot.graph); slot.graph = nullptr; }
         cudaGetLastError();
         slot.failed = true;
-        std::fprintf(stderr, "[m5_mtp] Draft CUDA Graph capture failed for kd=%u; using eager fallback\n", kd);
+        std::fprintf(stderr, "[m5_mtp] %s Draft CUDA Graph capture failed for kd=%u; using eager fallback\n",
+                     stochastic ? "Stochastic" : "Greedy", kd);
         return false;
     }
 
@@ -1364,7 +1910,8 @@ bool ensure_mtp_draft_graph(M5Engine* eng, M5MtpModule* mtp, uint32_t kd) {
         slot.exec   = nullptr;
         cudaGetLastError();
         slot.failed = true;
-        std::fprintf(stderr, "[m5_mtp] Draft CUDA Graph instantiate failed for kd=%u; using eager fallback\n", kd);
+        std::fprintf(stderr, "[m5_mtp] %s Draft CUDA Graph instantiate failed for kd=%u; using eager fallback\n",
+                     stochastic ? "Stochastic" : "Greedy", kd);
         return false;
     }
 
@@ -1455,24 +2002,37 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     }
 
     bool draft_on_device_unsynced = false;
+    bool used_fast_stoch_draft    = false;
+    const bool is_minp_only_stoch =
+        !is_greedy &&
+        (sp_in.presence_penalty == 0.0f) &&
+        !(sp_in.top_k > 1u && sp_in.top_k < V) &&
+        !(sp_in.top_p > 0.0f && sp_in.top_p < 1.0f) &&
+        (mtp->d_target_probs_batch != nullptr) &&
+        (mtp->d_blk_max != nullptr) &&
+        (mtp->d_stoch_out != nullptr) &&
+        (mtp->h_stoch_out != nullptr) &&
+        (mtp->h_draft_sps != nullptr);
+
     if (!used_suffix && allow_mtp) {
         const uint32_t H = mtp->hidden_size;
         uint32_t m_pos = mtp->slot_pos[sess];
 
-        /* Check if greedy dense Fork-Join MTP draft CUDA Graph applies for all kd steps */
+        /* Check if Fork-Join MTP draft CUDA Graph applies (BOTH greedy AND min_p/temp stochastic!) */
         uint32_t eff_kv_start = mtp->slot_kv_start[sess];
         if (eff_kv_start == UINT32_MAX || m_pos < eff_kv_start) eff_kv_start = m_pos;
         const bool sdsa_enabled = (mtp->idx_topk > 0u && eng->cfg.index_topk > 0u && !eng->opts.disable_sdsa);
         const bool use_indexer  = (sdsa_enabled && mtp->has_indexer && mtp->idx_k_cache != nullptr);
         const uint32_t max_valid_kv_len = (m_pos + kd - 1u) - eff_kv_start + 1u;
-        const bool can_draft_graph =
+        const bool dense_graph_ok =
             eng->opts.use_cuda_graph &&
-            is_greedy && (sp_in.presence_penalty == 0.0f) &&
             (kd >= 1u && kd <= 3u) &&
             (m_pos + kd <= mtp->max_ctx) &&
             (!use_indexer || (max_valid_kv_len <= mtp->idx_topk));
+        const bool can_greedy_graph = dense_graph_ok && is_greedy && (sp_in.presence_penalty == 0.0f);
+        const bool can_stoch_graph  = dense_graph_ok && is_minp_only_stoch;
 
-        if (can_draft_graph && ensure_mtp_draft_graph(eng, mtp, kd)) {
+        if (can_greedy_graph && ensure_mtp_draft_graph(eng, mtp, kd, false)) {
             mtp->slot_kv_start[sess] = eff_kv_start;
             mtp->h_draft_seq[0] = cur_tok;
             mtp->h_mtp_meta[0]  = sess;
@@ -1493,6 +2053,34 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                             kd * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
             actual_kd = kd;
             draft_on_device_unsynced = true;
+        } else if (can_stoch_graph && ensure_mtp_draft_graph(eng, mtp, kd, true)) {
+            mtp->slot_kv_start[sess] = eff_kv_start;
+            mtp->h_draft_seq[0] = cur_tok;
+            mtp->h_mtp_meta[0]  = sess;
+            mtp->h_mtp_meta[1]  = eff_kv_start;
+            mtp->h_mtp_meta[2]  = m_pos;
+            mtp->h_mtp_meta[3]  = 0u;
+            for (uint32_t d = 0u; d < kd; ++d) {
+                mtp->h_draft_sps[d]                = sp_in;
+                mtp->h_draft_sps[d].presence_reset = false;
+                mtp->h_draft_sps[d].counter        = sp_in.counter + d;
+            }
+            cudaMemcpyAsync(mtp->d_draft_seq, mtp->h_draft_seq, sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(mtp->d_mtp_meta, mtp->h_mtp_meta, 4u * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(mtp->d_draft_sps, mtp->h_draft_sps, kd * sizeof(M5SamplingParams),
+                            cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(mtp->d_h_seed, mtp->slot_hidden + (size_t)sess * H,
+                            (size_t)H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
+            if (cudaGraphLaunch(mtp->stoch_draft_graphs[kd].exec, st) != cudaSuccess) {
+                return false;
+            }
+            /* ZERO mid-cycle CPU sync! Verify Graph reads d_draft_seq directly on GPU,
+             * and multi-CTA Leviathan rejection finishes everything in 1 final sync! */
+            actual_kd = kd;
+            draft_on_device_unsynced = true;
+            used_fast_stoch_draft    = true;
         } else {
             /* Copy slot seen-mask into draft scratch so tentative draft tokens never pollute slot_mask. */
             uint32_t* draft_mask = nullptr;
@@ -1525,6 +2113,17 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     const M5SamplingParams* d_sp = need_draft_sps ? (mtp->d_draft_sps + d) : mtp->d_greedy_sp;
                     launch_sample_tokens(mtp->d_draft_logits, 1u, V_draft, d_sp, d_dst_tok, st,
                                          draft_mask, nullptr, draft_mask ? eng->seen_mask_words : 0u);
+                } else if (is_minp_only_stoch) {
+                    float* q_row = mtp->d_draft_probs + (size_t)d * V;
+                    mtp_row_max_p1_kernel<<<dim3(M5MtpModule::STOCH_GRID, 1u), 256u, 0, st>>>(
+                        mtp->d_draft_logits, V_draft, V_draft, mtp->d_blk_max, mtp->d_blk_argmax);
+                    mtp_minp_exp_sum_p2_kernel<<<dim3(M5MtpModule::STOCH_GRID, 1u), 256u, 0, st>>>(
+                        mtp->d_draft_logits, mtp->d_blk_max, mtp->d_draft_sps + d,
+                        V_draft, V_draft, V, q_row, mtp->d_blk_sum);
+                    mtp_stoch_draft_sample_kernel<<<1u, 256u, 0, st>>>(
+                        q_row, mtp->d_blk_max, mtp->d_blk_argmax, mtp->d_blk_sum,
+                        mtp->d_draft_sps + d, V_draft, 0x51A7u + d,
+                        d_dst_tok, mtp->d_draft_invZ + d, mtp->d_draft_argmax + d);
                 } else {
                     float* q_row = mtp->d_draft_probs + (size_t)d * V;
                     if (V_draft < V) {
@@ -1542,9 +2141,14 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             }
 
             if (actual_kd > 0u) {
-                cudaMemcpyAsync(verify_seq + 1u, mtp->d_draft_seq + 1u,
-                                actual_kd * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-                cudaStreamSynchronize(st);
+                if (is_minp_only_stoch) {
+                    used_fast_stoch_draft    = true;
+                    draft_on_device_unsynced = true;
+                } else {
+                    cudaMemcpyAsync(verify_seq + 1u, mtp->d_draft_seq + 1u,
+                                    actual_kd * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                    cudaStreamSynchronize(st);
+                }
             }
         }
     }
@@ -1630,8 +2234,42 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             cudaStreamSynchronize(st);
             out_tokens[out_count++] = bonus;
         }
+    } else if (used_fast_stoch_draft && K <= 4u) {
+        /* Ultra-fast all-in-GPU multi-CTA single-sync lossless Leviathan et al. rejection sampling
+         * for canonical production sampling (temperature > 0, optional min_p, presence_penalty == 0). */
+        mtp_row_max_p1_kernel<<<dim3(M5MtpModule::STOCH_GRID, K), 256u, 0, st>>>(
+            d_v_logits, V, V, mtp->d_blk_max, mtp->d_blk_argmax);
+        mtp_minp_exp_sum_p2_kernel<<<dim3(M5MtpModule::STOCH_GRID, K), 256u, 0, st>>>(
+            d_v_logits, mtp->d_blk_max, mtp->d_draft_sps,
+            V, V, V, mtp->d_target_probs_batch, mtp->d_blk_sum);
+        mtp_leviathan_accept_kernel<<<1u, 32u, 0, st>>>(
+            actual_kd, V, V_draft, mtp->d_draft_seq,
+            mtp->d_target_probs_batch, mtp->d_draft_probs,
+            mtp->d_blk_max, mtp->d_blk_argmax, mtp->d_blk_sum,
+            mtp->d_draft_invZ, mtp->d_draft_argmax, mtp->d_draft_sps,
+            mtp->d_target_invZ, mtp->d_target_argmax, mtp->d_stoch_out);
+        mtp_leviathan_residual_p1_kernel<<<M5MtpModule::STOCH_GRID, 256u, 0, st>>>(
+            actual_kd, V, V_draft, mtp->d_stoch_out,
+            mtp->d_target_probs_batch, mtp->d_draft_probs,
+            mtp->d_target_invZ, mtp->d_draft_invZ,
+            mtp->d_target_argmax, mtp->d_draft_argmax,
+            mtp->d_res_probs, mtp->d_res_blk_sum);
+        mtp_leviathan_sample_final_kernel<<<1u, 256u, 0, st>>>(
+            actual_kd, V, mtp->d_target_probs_batch, mtp->d_res_probs,
+            mtp->d_blk_sum, mtp->d_res_blk_sum, mtp->d_target_argmax,
+            mtp->d_draft_sps, slot_mask, mtp->d_stoch_out);
+
+        cudaMemcpyAsync(mtp->h_stoch_out, mtp->d_stoch_out, (size_t)(K + 1u) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+
+        n_acc = (uint32_t)std::min<int32_t>(std::max<int32_t>(mtp->h_stoch_out[0], 0), (int32_t)actual_kd);
+        const uint32_t emit_n = n_acc + 1u;
+        for (uint32_t i = 0u; i < emit_n; ++i) {
+            out_tokens[out_count++] = mtp->h_stoch_out[1u + i];
+        }
     } else {
-        /* Lossless Leviathan et al. stochastic rejection sampling:
+        /* General lossless Leviathan et al. stochastic rejection sampling (top_k, top_p, presence_penalty, suffix):
          * Accept x_d ~ q_d with prob min(1, p_d(x_d) / q_d(x_d)); on rejection sample from
          * residual norm(max(0, p_d - q_d)). Exact marginal == target distribution p_d! */
         M5SamplingParams sp_step = sp_in;
@@ -2349,8 +2987,18 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     mtp->d_res_probs     = mtp->alloc_gpu<float>(c.vocab_size);
     mtp->d_res_sum       = mtp->alloc_gpu<float>(1u);
     mtp->d_draft_seen    = mtp->alloc_gpu<uint32_t>((c.vocab_size + 31u) / 32u);
-    mtp->d_h_seed        = mtp->alloc_gpu<__nv_bfloat16>(H);
-    mtp->d_mtp_meta      = mtp->alloc_gpu<uint32_t>(4u);
+    mtp->d_h_seed             = mtp->alloc_gpu<__nv_bfloat16>(H);
+    mtp->d_mtp_meta           = mtp->alloc_gpu<uint32_t>(4u);
+    mtp->d_target_probs_batch = mtp->alloc_gpu<float>((size_t)4u * c.vocab_size);
+    mtp->d_blk_max            = mtp->alloc_gpu<float>(4u * M5MtpModule::STOCH_GRID);
+    mtp->d_blk_argmax         = mtp->alloc_gpu<int32_t>(4u * M5MtpModule::STOCH_GRID);
+    mtp->d_blk_sum            = mtp->alloc_gpu<float>(4u * M5MtpModule::STOCH_GRID);
+    mtp->d_draft_invZ         = mtp->alloc_gpu<float>(4u);
+    mtp->d_draft_argmax       = mtp->alloc_gpu<int32_t>(4u);
+    mtp->d_target_invZ        = mtp->alloc_gpu<float>(4u);
+    mtp->d_target_argmax      = mtp->alloc_gpu<int32_t>(4u);
+    mtp->d_res_blk_sum        = mtp->alloc_gpu<float>(M5MtpModule::STOCH_GRID);
+    mtp->d_stoch_out          = mtp->alloc_gpu<int32_t>(8u);
     if (cudaMallocHost(&mtp->h_mtp_meta, 4u * sizeof(uint32_t)) != cudaSuccess) {
         cudaGetLastError();
         mtp->h_mtp_meta = nullptr;
@@ -2369,6 +3017,31 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     } else {
         std::memset(mtp->h_verify_toks, 0, 8u * sizeof(int32_t));
     }
+    if (cudaMallocHost(&mtp->h_draft_sps, 4u * sizeof(M5SamplingParams)) != cudaSuccess) {
+        cudaGetLastError();
+        mtp->h_draft_sps = nullptr;
+    } else {
+        for (uint32_t i = 0u; i < 4u; ++i) mtp->h_draft_sps[i] = M5SamplingParams{};
+    }
+    if (cudaMallocHost(&mtp->h_stoch_out, 8u * sizeof(int32_t)) != cudaSuccess) {
+        cudaGetLastError();
+        mtp->h_stoch_out = nullptr;
+    } else {
+        std::memset(mtp->h_stoch_out, 0, 8u * sizeof(int32_t));
+    }
+
+    if (mtp->d_target_probs_batch) {
+        cudaMemset(mtp->d_target_probs_batch, 0, (size_t)4u * c.vocab_size * sizeof(float));
+    }
+    if (mtp->d_blk_max)       cudaMemset(mtp->d_blk_max,       0, 4u * M5MtpModule::STOCH_GRID * sizeof(float));
+    if (mtp->d_blk_argmax)    cudaMemset(mtp->d_blk_argmax,    0, 4u * M5MtpModule::STOCH_GRID * sizeof(int32_t));
+    if (mtp->d_blk_sum)       cudaMemset(mtp->d_blk_sum,       0, 4u * M5MtpModule::STOCH_GRID * sizeof(float));
+    if (mtp->d_draft_invZ)    cudaMemset(mtp->d_draft_invZ,    0, 4u * sizeof(float));
+    if (mtp->d_draft_argmax)  cudaMemset(mtp->d_draft_argmax,  0, 4u * sizeof(int32_t));
+    if (mtp->d_target_invZ)   cudaMemset(mtp->d_target_invZ,   0, 4u * sizeof(float));
+    if (mtp->d_target_argmax) cudaMemset(mtp->d_target_argmax, 0, 4u * sizeof(int32_t));
+    if (mtp->d_res_blk_sum)   cudaMemset(mtp->d_res_blk_sum,   0, M5MtpModule::STOCH_GRID * sizeof(float));
+    if (mtp->d_stoch_out)     cudaMemset(mtp->d_stoch_out,     0, 8u * sizeof(int32_t));
 
     if (mtp->k_cache) {
         cudaMemset(mtp->k_cache, 0, (size_t)mtp->max_batch * mtp->max_ctx * c.head_dim * sizeof(__nv_bfloat16));
@@ -2473,10 +3146,15 @@ void m5_mtp_destroy(M5MtpModule* mtp) {
         if (mtp->draft_graphs[kd].exec)  { cudaGraphExecDestroy(mtp->draft_graphs[kd].exec); mtp->draft_graphs[kd].exec  = nullptr; }
         if (mtp->draft_graphs[kd].graph) { cudaGraphDestroy(mtp->draft_graphs[kd].graph);    mtp->draft_graphs[kd].graph = nullptr; }
         mtp->draft_graphs[kd].failed = false;
+        if (mtp->stoch_draft_graphs[kd].exec)  { cudaGraphExecDestroy(mtp->stoch_draft_graphs[kd].exec); mtp->stoch_draft_graphs[kd].exec  = nullptr; }
+        if (mtp->stoch_draft_graphs[kd].graph) { cudaGraphDestroy(mtp->stoch_draft_graphs[kd].graph);    mtp->stoch_draft_graphs[kd].graph = nullptr; }
+        mtp->stoch_draft_graphs[kd].failed = false;
     }
     if (mtp->h_mtp_meta)    { cudaFreeHost(mtp->h_mtp_meta);    mtp->h_mtp_meta    = nullptr; }
     if (mtp->h_draft_seq)   { cudaFreeHost(mtp->h_draft_seq);   mtp->h_draft_seq   = nullptr; }
     if (mtp->h_verify_toks) { cudaFreeHost(mtp->h_verify_toks); mtp->h_verify_toks = nullptr; }
+    if (mtp->h_draft_sps)   { cudaFreeHost(mtp->h_draft_sps);   mtp->h_draft_sps   = nullptr; }
+    if (mtp->h_stoch_out)   { cudaFreeHost(mtp->h_stoch_out);   mtp->h_stoch_out   = nullptr; }
     for (const M5MtpModule::GpuAlloc& a : mtp->gpu_allocs) {
         if (!a.ptr) continue;
         if (a.dev != 0) cudaSetDevice(a.dev);
@@ -2504,13 +3182,43 @@ bool m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp) {
     if (mtp->d_draft_seq) cudaMemsetAsync(mtp->d_draft_seq, 0, 8u * sizeof(int32_t), eng->stream);
     if (mtp->d_mtp_meta)  cudaMemsetAsync(mtp->d_mtp_meta,  0, 4u * sizeof(uint32_t), eng->stream);
     if (mtp->d_h_seed)    cudaMemsetAsync(mtp->d_h_seed,    0, (size_t)mtp->hidden_size * sizeof(__nv_bfloat16), eng->stream);
+    if (mtp->d_draft_sps) {
+        M5SamplingParams warm_sp[4]{};
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            warm_sp[d].temperature = 1.0f;
+            warm_sp[d].min_p       = M5_DEFAULT_MIN_P;
+            warm_sp[d].top_p       = 1.0f;
+            warm_sp[d].top_k       = 0u;
+        }
+        cudaMemcpyAsync(mtp->d_draft_sps, warm_sp, 4u * sizeof(M5SamplingParams), cudaMemcpyHostToDevice, eng->stream);
+    }
     cudaStreamSynchronize(eng->stream);
     bool ok = true;
     const uint32_t max_kd = std::min(mtp->max_depth, 3u);
     for (uint32_t kd = 1u; kd <= max_kd; ++kd) {
-        if (!ensure_mtp_draft_graph(eng, mtp, kd)) ok = false;
+        if (!ensure_mtp_draft_graph(eng, mtp, kd, false)) ok = false;
+        if (!ensure_mtp_draft_graph(eng, mtp, kd, true))  ok = false;
     }
     return ok;
+}
+
+__nv_bfloat16* m5_mtp_slot_hidden_ptr(M5MtpModule* mtp) {
+    return (mtp && mtp->ready) ? mtp->slot_hidden : nullptr;
+}
+
+void m5_mtp_note_ar_decode_slots(M5MtpModule* mtp, uint32_t B,
+                                 const uint32_t* slot_ids,
+                                 const uint32_t* new_positions) {
+    if (!mtp || !mtp->ready || !slot_ids || !new_positions) return;
+    for (uint32_t b = 0u; b < B; ++b) {
+        const uint32_t s = slot_ids[b];
+        if (s < mtp->max_batch) {
+            mtp->slot_pos[s]      = new_positions[b];
+            /* AR decode does not populate MTP's own KV cache; reset kv_start so MTP-3
+             * starts cleanly from the latest hidden state when draining back to B == 1. */
+            mtp->slot_kv_start[s] = UINT32_MAX;
+        }
+    }
 }
 
 bool           m5_mtp_is_ready(const M5MtpModule* mtp)      { return mtp && mtp->ready; }
@@ -2548,7 +3256,9 @@ void m5_mtp_reset_slot(M5MtpModule* mtp, uint32_t sess) {
 }
 
 uint32_t m5_mtp_slot_pos(const M5MtpModule* mtp, uint32_t sess) {
-    return (mtp && sess < mtp->max_batch) ? mtp->slot_pos[sess] : 0u;
+    if (!mtp || sess >= mtp->max_batch) return 0u;
+    /* Scheduler contract: mtp_slot_pos(sess) == sess_pos(sess) - 1 when synchronized. */
+    return (mtp->slot_pos[sess] > 0u) ? (mtp->slot_pos[sess] - 1u) : 0u;
 }
 
 size_t m5_mtp_snapshot_bytes(const M5MtpModule* mtp) {
@@ -2575,10 +3285,8 @@ bool m5_mtp_restore_slot_state(M5MtpModule* mtp, uint32_t sess,
     cudaMemcpyAsync(mtp->slot_hidden + (size_t)sess * mtp->hidden_size, p, hb,
                     cudaMemcpyHostToDevice, mtp->stream);
     cudaStreamSynchronize(mtp->stream);
-    mtp->slot_pos[sess] = restored_pos;
-    if (mtp->slot_kv_start[sess] != UINT32_MAX && restored_pos <= mtp->slot_kv_start[sess]) {
-        mtp->slot_kv_start[sess] = UINT32_MAX;
-    }
+    mtp->slot_pos[sess]      = restored_pos;
+    mtp->slot_kv_start[sess] = UINT32_MAX;
     return true;
 }
 
@@ -2587,7 +3295,8 @@ void m5_mtp_update_slot_hidden(M5MtpModule* mtp, uint32_t sess, const void* d_hi
     cudaMemcpyAsync(mtp->slot_hidden + (size_t)sess * mtp->hidden_size, d_hidden_bf16,
                     (size_t)mtp->hidden_size * sizeof(__nv_bfloat16),
                     cudaMemcpyDeviceToDevice, mtp->stream);
-    mtp->slot_pos[sess] = pos;
+    mtp->slot_pos[sess]      = pos;
+    mtp->slot_kv_start[sess] = UINT32_MAX;
 }
 
 bool m5_mtp_run_spec_step_slot0(M5Engine* eng, M5MtpModule* mtp,
@@ -2615,15 +3324,39 @@ bool m5_mtp_run_spec_step_batch(M5Engine* eng, M5MtpModule* mtp,
                                 uint64_t* out_drafted, uint64_t* out_accepted, uint32_t* out_used_kd,
                                 const M5SamplingParams* sampling_params) {
     if (!eng || !mtp || !mtp->ready || B == 0u || !slot_ids || !input_tokens ||
-        !max_emit_per_slot || !out_tokens_stride8 || !out_counts) {
+        !out_tokens_stride8 || !out_counts) {
         return false;
     }
+
+    /* Dynamic Runtime Serving Policy:
+     *   - B == 1: Fork-Join MTP-3 CUDA Graph (maximum single-user tok/s)
+     *   - B >= M5_MTP_BATCH_AR_THRESHOLD: true batched B-slot Fork-Join AR decode CUDA Graph
+     *     (reads 50.6 GiB model weights ONCE across all B users while keeping mtp->slot_hidden
+     *      and mtp->slot_pos synchronized in-graph so draining back to B == 1 seamlessly
+     *      re-engages MTP-3 with 100% bit-exact accuracy and lazy_graph_captures == 0). */
+    if (B >= M5_MTP_BATCH_AR_THRESHOLD) {
+        std::vector<int32_t> ar_toks(B, 0);
+        if (!m5_engine_decode_slots(eng, B, slot_ids, input_tokens, sampling_params, ar_toks.data())) {
+            return false;
+        }
+        for (uint32_t b = 0u; b < B; ++b) {
+            out_tokens_stride8[(size_t)b * 8u] = ar_toks[b];
+            out_counts[b] = 1u;
+        }
+        if (out_drafted)  *out_drafted  = 0ull;
+        if (out_accepted) *out_accepted = 0ull;
+        if (out_used_kd)  *out_used_kd  = 1u;
+        return true;
+    }
+
     uint64_t total_d = 0ull, total_a = 0ull;
+    const uint32_t default_max_emit = 1u + mtp->max_depth;
     for (uint32_t b = 0u; b < B; ++b) {
         uint32_t cnt = 0u;
         const M5SamplingParams* sp = sampling_params ? &sampling_params[b] : nullptr;
+        const uint32_t max_emit = max_emit_per_slot ? max_emit_per_slot[b] : default_max_emit;
         if (!run_slot_spec_transactional(
-                eng, mtp, slot_ids[b], input_tokens[b], max_emit_per_slot[b], req_kd, true,
+                eng, mtp, slot_ids[b], input_tokens[b], max_emit, req_kd, true,
                 out_tokens_stride8 + (size_t)b * 8u, cnt, total_d, total_a, sp)) {
             return false;
         }

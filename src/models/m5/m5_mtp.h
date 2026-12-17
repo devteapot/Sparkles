@@ -92,5 +92,9 @@ void         m5_gdp_arm_verify_checkpoints(float* d_ssm_ckpts,
 void         m5_gdp_disarm_verify_checkpoints();
 
 /* Internal hooks called by m5_engine.cu for Fork-Join verify & MTP draft CUDA Graph capture */
-bool         m5_mtp_arm_verify_checkpoints(const M5MtpModule* mtp, uint32_t verify_K);
-bool         m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp);
+bool           m5_mtp_arm_verify_checkpoints(const M5MtpModule* mtp, uint32_t verify_K);
+bool           m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp);
+__nv_bfloat16* m5_mtp_slot_hidden_ptr(M5MtpModule* mtp);
+void           m5_mtp_note_ar_decode_slots(M5MtpModule* mtp, uint32_t B,
+                                           const uint32_t* slot_ids,
+                                           const uint32_t* new_positions);
