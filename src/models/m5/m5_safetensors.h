@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -186,13 +187,14 @@ public:
         return (it != tensors_.end()) ? &it->second : nullptr;
     }
 
-    /* Lookup with automatic VLM (`model.language_model.*`), CausalLM (`model.*`),
-     * and Mistral-native (`tok_embeddings.weight`, `output.weight`) fallback. */
+    /* Lookup with Mistral-native exact match first (avoids 3x HF-prefix hash misses on
+     * 59k+ Mistral-native tensors), followed by VLM (`model.language_model.*`), CausalLM
+     * (`model.*`), and special alias fallbacks (`tok_embeddings.weight`, `output.weight`). */
     const StTensorInfo* find_lm(const std::string& suffix) const {
+        if (const StTensorInfo* t = find_exact(suffix)) return t;
         if (const StTensorInfo* t = find_exact("model.language_model." + suffix)) return t;
         if (const StTensorInfo* t = find_exact("model." + suffix)) return t;
         if (const StTensorInfo* t = find_exact("language_model.model." + suffix)) return t;
-        if (const StTensorInfo* t = find_exact(suffix)) return t;
         if (suffix == "embed_tokens.weight") {
             if (const StTensorInfo* t = find_exact("mm_embeddings.tok_embeddings.weight")) return t;
             if (const StTensorInfo* t = find_exact("tok_embeddings.weight")) return t;
@@ -228,6 +230,36 @@ public:
     const uint8_t* data_ptr(const StTensorInfo* info) const {
         if (!info || info->shard_idx >= shards_.size()) return nullptr;
         return static_cast<const uint8_t*>(shards_[info->shard_idx].base) + info->data_off;
+    }
+
+    int shard_fd(uint32_t shard_idx) const {
+        return (shard_idx < shards_.size()) ? shards_[shard_idx].fd : -1;
+    }
+
+    size_t shard_size(uint32_t shard_idx) const {
+        return (shard_idx < shards_.size()) ? shards_[shard_idx].size : 0u;
+    }
+
+    /* Thread-safe exact POSIX pread() loop (handles EINTR & short reads without mmap faults). */
+    bool pread_exact(uint32_t shard_idx, size_t file_offset, void* dst, size_t nbytes) const {
+        if (shard_idx >= shards_.size()) return false;
+        const StShard& s = shards_[shard_idx];
+        if (s.fd < 0 || file_offset > s.size || nbytes > s.size - file_offset) return false;
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t rem = nbytes;
+        size_t off = file_offset;
+        while (rem > 0u) {
+            const ssize_t r = ::pread(s.fd, p, rem, static_cast<off_t>(off));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            p   += static_cast<size_t>(r);
+            off += static_cast<size_t>(r);
+            rem -= static_cast<size_t>(r);
+        }
+        return true;
     }
 
     /* Streaming slice reader: convert [elem_offset, elem_offset + elem_count) directly from mmap to FP32. */
@@ -471,6 +503,9 @@ private:
             return false;
         }
         const size_t fsz = (size_t)st.st_size;
+#if defined(POSIX_FADV_SEQUENTIAL)
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
         void* base = ::mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
         if (base == MAP_FAILED) {
             ::close(fd);
@@ -490,6 +525,7 @@ private:
         const uint32_t sidx = (uint32_t)shards_.size();
         shards_.push_back(StShard{path, fd, base, fsz});
         const size_t data_base = 8u + (size_t)hdr_len;
+        tensors_.reserve(tensors_.size() + (size_t)hdr_len / 96u + 64u);
 
         StJsonCursor cur{static_cast<const char*>(base) + 8u, (size_t)hdr_len, 0u};
         if (!cur.consume('{')) {

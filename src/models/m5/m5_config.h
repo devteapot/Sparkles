@@ -147,6 +147,9 @@ struct M5ModelConfig {
     uint32_t          index_head_dim          = M5_SDSA_INDEX_DIM;
     uint32_t          index_topk              = 0u;   /* 0 = dense NoPE MQA, 512 or 2048 = SDSA */
     float             index_norm_eps          = 1.0e-6f;
+    std::string       dsa_sharing;                    /* params.json dsa.sharing CSV (or empty) */
+    bool              dsa_fp8_indexer         = false;
+    bool              dsa_fp8_kv_cache        = false;
 
     /* Gated DeltaProduct (GDP) */
     uint32_t          gdp_num_heads           = M5NanoSpec::GDP_HEADS;
@@ -165,6 +168,8 @@ struct M5ModelConfig {
     uint32_t          moe_latent_size         = M5NanoSpec::LATENT_DIM;
     uint32_t          moe_intermediate_size   = M5NanoSpec::MOE_I;
     uint32_t          shared_intermediate_size = M5NanoSpec::SHARED_I;
+    uint32_t          moe_num_shared_experts  = 1u;
+    std::string       moe_renorm_strategy     = "NORMALIZED_SIGMOID";
     bool              moe_use_norm_before_up  = true;
     bool              moe_shortcut_post_norm  = false;
     float             routed_scaling_factor   = M5_ROUTED_SCALE_DEFAULT;
@@ -185,10 +190,25 @@ struct M5ModelConfig {
     uint32_t          vision_num_heads        = 16u;
     uint32_t          vision_patch_size       = 16u;
     uint32_t          vision_spatial_merge    = 2u;
+    uint32_t          vision_max_image_size   = 1540u; /* vision_encoder.max_image_size (1540 for Nano) */
     float             vision_rope_theta       = 10000.0f;
     float             projector_norm_eps      = 1.0e-5f;
     bool              projector_bias          = false;
     bool              projector_gelu_tanh     = false; /* Mistral-native params.json projector_gelu_tanh_approximate */
+
+    /* Quantization metadata (Mistral-native params.json `quantization` object) */
+    bool              has_quantization_config       = false;
+    std::string       quant_qscheme_act;
+    std::string       quant_qformat_act;
+    bool              quant_qdynamic_act            = false;
+    std::string       quant_qscheme_weight;
+    std::string       quant_qformat_weight;
+    bool              quant_use_ue8m0_for_qscales   = false;
+    uint32_t          quant_block_size_out          = 1u;
+    uint32_t          quant_block_size_in           = 32u;
+    bool              quant_quantize_kv_a           = false;
+    bool              quant_quantize_attn_proj      = false;
+    bool              quant_quantize_indexer_q_proj = false;
 
     /* Layer layout (length == num_hidden_layers) */
     std::vector<M5LayerType> layer_types;

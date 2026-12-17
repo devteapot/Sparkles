@@ -151,7 +151,7 @@ bool m5_vision_prepare_image_bytes(const uint8_t* raw_bytes,
 
     const uint32_t ps = (cfg.vision_patch_size > 0u) ? cfg.vision_patch_size : 16u;
     const uint32_t sm = (cfg.vision_spatial_merge > 0u) ? cfg.vision_spatial_merge : 2u;
-    const uint32_t max_side = 1536u;
+    const uint32_t max_side = (cfg.vision_max_image_size > 0u) ? cfg.vision_max_image_size : 1540u;
 
     auto prep = std::make_shared<M5PreprocessedImage>();
     if (!m5_vision_preprocess_rgb(rgb.data(), w, h, ps, sm, max_side, *prep, err)) {

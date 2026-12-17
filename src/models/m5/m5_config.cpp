@@ -295,6 +295,9 @@ bool m5_load_config_json(const std::string& model_dir_or_file,
                                           json_u32(dsa_obj, "head_dim", M5_SDSA_INDEX_DIM));
     cfg.index_norm_eps         = json_f32(text, "index_norm_eps",
                                           json_f32(dsa_obj, "norm_eps", 1.0e-6f));
+    cfg.dsa_sharing            = json_str(dsa_obj, "sharing", "");
+    cfg.dsa_fp8_indexer        = json_bool(dsa_obj, "fp8_indexer", false);
+    cfg.dsa_fp8_kv_cache       = json_bool(dsa_obj, "fp8_kv_cache", false);
     if (const sparkles::JsonValue* itk = text->get("index_topk")) {
         if (itk->is_null()) {
             cfg.index_topk = 0u;
@@ -350,6 +353,10 @@ bool m5_load_config_json(const std::string& model_dir_or_file,
                                                    cfg.hidden_size == M5FlashSpec::H ? M5FlashSpec::MOE_I : M5NanoSpec::MOE_I));
     cfg.shared_intermediate_size = json_u32(text, "moe_shared_expert_intermediate_size",
                                             json_u32(moe_obj, "shared_expert_hidden_dim", cfg.moe_intermediate_size));
+    cfg.moe_num_shared_experts = json_u32(text, "n_shared_experts",
+                                          json_u32(moe_obj, "num_shared_experts", 1u));
+    cfg.moe_renorm_strategy    = json_str(text, "moe_renorm_strategy",
+                                          json_str(moe_obj, "renorm_strategy", "NORMALIZED_SIGMOID").c_str());
     cfg.moe_use_norm_before_up = json_bool(text, "moe_use_norm_before_up_proj",
                                            json_bool(moe_obj, "expert_latent_rms_norm", true));
     cfg.moe_shortcut_post_norm = json_bool(text, "moe_shortcut_post_norm", false);
@@ -436,6 +443,8 @@ bool m5_load_config_json(const std::string& model_dir_or_file,
         cfg.vision_spatial_merge     = json_u32(&root, "spatial_merge_size",
                                                 json_u32(mm_obj, "spatial_merge_size",
                                                          json_u32(vc, "spatial_merge_size", 2u)));
+        cfg.vision_max_image_size    = json_u32(vc, "max_image_size",
+                                                json_u32(vc, "image_size", 1540u));
         cfg.vision_rope_theta        = json_f32(vc, "rope_theta", 10000.0f);
         cfg.projector_norm_eps       = json_f32(&root, "projector_norm_eps", cfg.rms_norm_eps);
         cfg.projector_bias           = json_bool(&root, "multimodal_projector_bias",
@@ -444,6 +453,24 @@ bool m5_load_config_json(const std::string& model_dir_or_file,
         cfg.projector_gelu_tanh      = json_bool(&root, "projector_gelu_tanh_approximate",
                                                  json_bool(mm_obj, "projector_gelu_tanh_approximate",
                                                            json_bool(vc, "projector_gelu_tanh_approximate", false)));
+    }
+
+    /* Quantization metadata (Mistral-native params.json `quantization` object) */
+    const sparkles::JsonValue* q_obj = text->get("quantization");
+    if (!q_obj || !q_obj->is_object()) q_obj = root.get("quantization");
+    if (q_obj && q_obj->is_object()) {
+        cfg.has_quantization_config       = true;
+        cfg.quant_qscheme_act             = json_str(q_obj, "qscheme_act", "");
+        cfg.quant_qformat_act             = json_str(q_obj, "qformat_act", "");
+        cfg.quant_qdynamic_act            = json_bool(q_obj, "qdynamic_act", false);
+        cfg.quant_qscheme_weight          = json_str(q_obj, "qscheme_weight", "");
+        cfg.quant_qformat_weight          = json_str(q_obj, "qformat_weight", "");
+        cfg.quant_use_ue8m0_for_qscales   = json_bool(q_obj, "use_ue8m0_for_qscales", false);
+        cfg.quant_block_size_out          = json_u32(q_obj, "block_size_out", 1u);
+        cfg.quant_block_size_in           = json_u32(q_obj, "block_size_in", 32u);
+        cfg.quant_quantize_kv_a           = json_bool(q_obj, "quantize_kv_a", false);
+        cfg.quant_quantize_attn_proj      = json_bool(q_obj, "quantize_attn_projections", false);
+        cfg.quant_quantize_indexer_q_proj = json_bool(q_obj, "quantize_indexer_q_projection", false);
     }
 
     /* Identify variant */
