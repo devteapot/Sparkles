@@ -50,6 +50,32 @@ __device__ __forceinline__ float dev_clamped_relu2(float x, float clamp_val) {
     return v * v;
 }
 
+/* Single-barrier block reduction (requires s_red[NWARPS] NOT to be overwritten again
+ * without an intervening barrier; zero barriers when NWARPS == 1). */
+template <int NWARPS>
+__device__ __forceinline__ float m5_block_sum_once(float v, float* s_red) {
+    v = warp_sum(v);
+    if constexpr (NWARPS == 1) {
+        (void)s_red;
+        return v;
+    } else {
+        if ((threadIdx.x & 31u) == 0u) s_red[threadIdx.x >> 5] = v;
+        __syncthreads();
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) tot += s_red[w];
+        return tot;
+    }
+}
+
+/* Round two FP32 values to BF16 (RN) and unpack back to FP32 via a single CVT.RN.BF16X2.F32. */
+__device__ __forceinline__ void m5_round_bf16x2_to_f32x2(float a, float b, float& oa, float& ob) {
+    const __nv_bfloat162 h = __float22bfloat162_rn(make_float2(a, b));
+    const uint32_t u = *reinterpret_cast<const uint32_t*>(&h);
+    oa = bf16x2_lo_f32(u);
+    ob = bf16x2_hi_f32(u);
+}
+
 /* Wide Residual read factor: c_k = sigmoid(read_logit_k) */
 __device__ __forceinline__ float wide_read_factor(float read_logit) {
     return fast_sigmoid_f32(read_logit);
@@ -108,6 +134,22 @@ __device__ __forceinline__ float m5_bf16x8_fma_f32(float acc, const uint4& x4, c
     return acc;
 }
 
+/* SM121 128-bit streaming weight load with L1::no_allocate + L2::evict_first and NO L2::256B overfetch. */
+__device__ __forceinline__ uint4 m5_ld_evict_first_128b(const void* ptr, uint64_t l2_pol) {
+    uint4 v;
+#if SPARKLES_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr), "l"(l2_pol));
+#else
+    (void)l2_pol;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+#endif
+    return v;
+}
+
 /* SM121 256-bit streaming weight load with L1::no_allocate + L2::evict_first and NO L2::256B
  * prefetch overfetch (a full warp of v8.b32 already spans 1024B = 8 contiguous 128B L2 lines). */
 __device__ __forceinline__ void m5_ld_evict_first_256b(
@@ -138,6 +180,25 @@ __device__ __forceinline__ float m5_e4m3x4_f32x4_fma(
     acc = fmaf(bf16x2_lo_f32(w23), x2, acc);
     acc = fmaf(bf16x2_hi_f32(w23), x3, acc);
     return acc;
+}
+
+/* Vectorized E4M3x4 (uint32_t) dot float4 activation into FP32 accumulator. */
+__device__ __forceinline__ float m5_e4m3x4_float4_fma(
+    float acc, uint32_t qw, const float4& xv)
+{
+    return m5_e4m3x4_f32x4_fma(acc, qw, xv.x, xv.y, xv.z, xv.w);
+}
+
+/* Unpack E4M3x4 and accumulate ps * v[0..3] into o0..o3 (used in FP8-KV attention V path). */
+__device__ __forceinline__ void m5_e4m3x4_scale_acc(
+    uint32_t qv, float ps, float& o0, float& o1, float& o2, float& o3)
+{
+    uint32_t v01, v23;
+    e4m3x4_to_bf16x2x2_sm121(qv, v01, v23);
+    o0 = fmaf(ps, bf16x2_lo_f32(v01), o0);
+    o1 = fmaf(ps, bf16x2_hi_f32(v01), o1);
+    o2 = fmaf(ps, bf16x2_lo_f32(v23), o2);
+    o3 = fmaf(ps, bf16x2_hi_f32(v23), o3);
 }
 
 /* Unpack E4M3x4 ONCE and accumulate across 4 tokens from padded FP32 SMEM (4x less W unpack!). */
