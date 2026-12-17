@@ -426,21 +426,25 @@ __global__ void __launch_bounds__(64, 2) k_gdp_fused_recurrence(
 }
 
 /* ============================================================================
- * Chunked Parallel WY + SM121 HMMA.16816 Tensor Core GDP Prefill
+ * Chunked Parallel WY + SM121 TF32 Tensor Core (m16n8k8) GDP Prefill
  *   - Specialized for Mistral 5 Nano & Flash exact GDP invariants:
  *       D_k = 128, D_v = 64, conv_k = 4, num_householder = 3
  *   - Chunk size CHUNK_T = 16 tokens -> CHUNK_L = 3 * 16 = 48 Householder steps
+ *   - Full FP32 intermediate buffers (K, Q, W, U0, M_QK, S, U), FP64 cumulative
+ *     log-decay prefix sum G (zero cancellation on steep-decay heads with
+ *     A_log up to 7.84+), and native SM121 TF32 Tensor Cores (10-bit mantissa,
+ *     cvt.rna.tf32.f32) with L2-resident sub-batching (128t -> ~14.4 MiB scratch).
  *   - 3-stage pipeline:
  *       1. k_gdp_wy_prep_tc: parallel across (n_chunks, n_heads). Fuses causal
- *          conv4+SiLU+L2-norm (K, Q, V), softplus log-decay prefix sum G,
- *          HMMA.16816 Gram matrices (K@K^T, Q@K^T), FP32 (I+A)^{-1} solve,
- *          and HMMA.16816 WY factors W = (T*diag(beta*exp(G)))@K and
- *          U0 = (T*diag(beta))@V. Zero global staging for V, beta, or g!
+ *          conv4+SiLU+L2-norm (K, Q, V), FP64 softplus log-decay prefix sum G,
+ *          TF32 m16n8k8 Gram matrices (K@K^T, Q@K^T), FP32 (I+A)^{-1} solve,
+ *          and TF32 WY factors W = (T*diag(beta*exp(G)))@K and
+ *          U0 = (T*diag(beta))@V.
  *       2. k_gdp_wy_recurrence_tc: Grid = (2, n_heads) (48 CTAs on GB10 for
  *          Nano -> 100% SM utilization). Each warp holds 8 V-rows x 128 K-cols
  *          of FP32 state S in 32 registers/thread across all chunks, updating
  *          U = U0 - W@S, O = exp(G)*(Q@S) + M_QK@U, S = exp(G_end)*S + K^T@U_dec
- *          using native SM121 HMMA.16816 Tensor Cores!
+ *          using native SM121 TF32 m16n8k8 Tensor Cores!
  *       3. k_gdp_update_conv_state + k_gdp_rms_norm_gated: parallel conv_state
  *          tail copy and Mamba2-style RMSNormGated(O, gate, norm_w).
  * ============================================================================ */
@@ -449,7 +453,7 @@ static constexpr uint32_t GDP_WY_CHUNK_T   = 16u;
 static constexpr uint32_t GDP_WY_CHUNK_L   = 48u; /* 3 * 16 */
 static constexpr uint32_t GDP_WY_DK        = 128u;
 static constexpr uint32_t GDP_WY_DV        = 64u;
-static constexpr uint32_t GDP_WY_MAX_SUB_T = 2048u; /* Caps peak scratch to ~113 MiB */
+static constexpr uint32_t GDP_WY_MAX_SUB_T = 128u; /* 8 chunks x 24 heads = 14.4 MiB -> 100% L2-resident on GB10! */
 
 __device__ __forceinline__ void load_conv4_w(
     const __nv_bfloat16* __restrict__ w_row,
@@ -475,19 +479,19 @@ __device__ __forceinline__ uint32_t pack_bf16x2_rn(float a, float b) {
 }
 
 /* Stage 1: Grid = (n_chunks, n_heads), Block = 128 (4 warps).
- * SMEM = ~33.6 KiB (2-3 CTAs/SM on SM121, 0 spills). */
+ * Static SMEM = ~46.1 KiB (2 CTAs/SM on SM121, 0 spills, 0 bank conflicts). */
 __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
     const __nv_bfloat16* __restrict__ proj_all,
     const __nv_bfloat16* __restrict__ conv_w,
     const float* __restrict__ A_log,
     const float* __restrict__ dt_bias,
     const __nv_bfloat16* __restrict__ conv_state,
-    __nv_bfloat16* __restrict__ d_K,    /* [n_chunks, n_heads, 48, 128] */
-    __nv_bfloat16* __restrict__ d_Q,    /* [n_chunks, n_heads, 16, 128] */
-    __nv_bfloat16* __restrict__ d_W,    /* [n_chunks, n_heads, 48, 128] */
-    __nv_bfloat16* __restrict__ d_U0,   /* [n_chunks, n_heads, 48, 64]  */
-    __nv_bfloat16* __restrict__ d_M_QK, /* [n_chunks, n_heads, 16, 48]  */
-    float* __restrict__ d_G,            /* [n_chunks, n_heads, 16]      */
+    float* __restrict__ d_K,    /* [n_chunks, n_heads, 48, 128] */
+    float* __restrict__ d_Q,    /* [n_chunks, n_heads, 16, 128] */
+    float* __restrict__ d_W,    /* [n_chunks, n_heads, 48, 128] */
+    float* __restrict__ d_U0,   /* [n_chunks, n_heads, 48, 64]  */
+    float* __restrict__ d_M_QK, /* [n_chunks, n_heads, 16, 48]  */
+    double* __restrict__ d_G,   /* [n_chunks, n_heads, 16]      */
     uint32_t T,
     uint32_t n_heads,
     bool has_g_clamp,
@@ -517,54 +521,55 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
     const uint32_t off_a    = off_beta + 3u * n_heads;
 
     const uint64_t ch_idx     = (uint64_t)c * n_heads + h;
-    __nv_bfloat16* d_K_ch     = d_K    + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DK);
-    __nv_bfloat16* d_Q_ch     = d_Q    + ch_idx * (GDP_WY_CHUNK_T * GDP_WY_DK);
-    __nv_bfloat16* d_W_ch     = d_W    + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DK);
-    __nv_bfloat16* d_U0_ch    = d_U0   + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DV);
-    __nv_bfloat16* d_M_QK_ch  = d_M_QK + ch_idx * (GDP_WY_CHUNK_T * GDP_WY_CHUNK_L);
-    float*         d_G_ch     = d_G    + ch_idx * GDP_WY_CHUNK_T;
+    float*         d_K_ch     = d_K    + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DK);
+    float*         d_Q_ch     = d_Q    + ch_idx * (GDP_WY_CHUNK_T * GDP_WY_DK);
+    float*         d_W_ch     = d_W    + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DK);
+    float*         d_U0_ch    = d_U0   + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DV);
+    float*         d_M_QK_ch  = d_M_QK + ch_idx * (GDP_WY_CHUNK_T * GDP_WY_CHUNK_L);
+    double*        d_G_ch     = d_G    + ch_idx * GDP_WY_CHUNK_T;
 
-    __shared__ float s_G[GDP_WY_CHUNK_T];
-    __shared__ float s_G_step[GDP_WY_CHUNK_L];
-    __shared__ float s_beta[GDP_WY_CHUNK_L];
-    __shared__ float s_beta_expG[GDP_WY_CHUNK_L];
-    __shared__ float s_red[GDP_WY_CHUNK_T][4];
+    __shared__ double s_G[GDP_WY_CHUNK_T];
+    __shared__ double s_G_step[GDP_WY_CHUNK_L];
+    __shared__ float  s_beta[GDP_WY_CHUNK_L];
+    __shared__ float  s_beta_expG[GDP_WY_CHUNK_L];
+    __shared__ float  s_red[GDP_WY_CHUNK_T][4];
 
-    /* Stride 136 (68 banks -> +4 mod 32) and stride 56 (28 banks -> -4 mod 32):
-     * 16B aligned AND 0 bank conflicts for HMMA.16816 (gid, tid4) loads! */
+    /* Stride 132 (+4 banks mod 32) and stride 52 (+20 banks mod 32):
+     * 16B aligned AND 0 bank conflicts for TF32 m16n8k8 (gid, tid4) float loads! */
     __shared__ alignas(16) union {
-        __nv_bfloat16 K[GDP_WY_CHUNK_L][136];   /* 13.056 KiB */
-        __nv_bfloat16 KT[GDP_WY_DK][56];        /* 14.336 KiB */
-        __nv_bfloat16 VT[GDP_WY_DV][56];        /*  7.168 KiB */
+        float K[GDP_WY_CHUNK_L][132];   /* 25.344 KiB */
+        float KT[GDP_WY_DK][52];        /* 26.624 KiB */
+        float VT[GDP_WY_DV][52];        /* 13.312 KiB */
     } u_kv;
 
     __shared__ alignas(16) union {
-        float         f32[GDP_WY_CHUNK_T][GDP_WY_DK];      /* 8.192 KiB */
-        float         A[GDP_WY_CHUNK_L][GDP_WY_CHUNK_L];   /* 9.216 KiB */
-        __nv_bfloat16 TW[GDP_WY_CHUNK_L][56];              /* 5.376 KiB */
+        float f32[GDP_WY_CHUNK_T][GDP_WY_DK];      /*  8.192 KiB */
+        float A[GDP_WY_CHUNK_L][GDP_WY_CHUNK_L];   /*  9.216 KiB */
+        float TW[GDP_WY_CHUNK_L][52];              /*  9.984 KiB */
     } u_mid;
 
     __shared__ alignas(16) union {
-        __nv_bfloat16 Q[GDP_WY_CHUNK_T][136];              /* 4.352 KiB */
-        float         T[GDP_WY_CHUNK_L][GDP_WY_CHUNK_L + 1u]; /* 9.408 KiB */
+        float Q[GDP_WY_CHUNK_T][132];                 /* 8.448 KiB */
+        float T[GDP_WY_CHUNK_L][GDP_WY_CHUNK_L + 1u]; /* 9.408 KiB */
     } u_qt;
 
-    /* ---- Phase 1a: Cumulative log-decay G[0..15], G_step[0..47], beta[0..47] ---- */
+    /* ---- Phase 1a: FP64 Cumulative log-decay G[0..15], G_step[0..47], beta[0..47] ---- */
     if (warp == 0u) {
         const float a_amp = expf(A_log[h]);
         const float dt_b  = dt_bias[h];
-        float cg = 0.0f;
+        double cg = 0.0;
         if (lane < valid) {
             const float a_val = __bfloat162float(
                 proj_all[(uint64_t)(t0 + lane) * in_proj_dim + off_a + h]);
             float log_g = -a_amp * dev_softplus(a_val + dt_b);
             if (has_g_clamp && log_g < g_clamp_val) log_g = g_clamp_val;
-            if (log_g < -120.0f) log_g = -120.0f;
-            cg = log_g;
+            double dlg = (double)log_g;
+            if (dlg < -1.0e6) dlg = -1.0e6; /* finite guard against (-inf) - (-inf) */
+            cg = dlg;
         }
         #pragma unroll
         for (int off = 1; off < 16; off <<= 1) {
-            const float prev = __shfl_up_sync(0xffffffffu, cg, off);
+            const double prev = __shfl_up_sync(0xffffffffu, cg, off);
             if (lane >= (uint32_t)off && lane < 16u) cg += prev;
         }
         if (lane < GDP_WY_CHUNK_T) {
@@ -574,7 +579,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
             s_G_step[lane * 3u + 1u] = cg;
             s_G_step[lane * 3u + 2u] = cg;
 
-            const float eg = expf(cg);
+            const float eg = expf((float)cg);
             #pragma unroll
             for (uint32_t u = 0u; u < 3u; ++u) {
                 float bu = 0.0f;
@@ -588,7 +593,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
         }
     }
 
-    /* ---- Phase 1b: Causal conv4 + SiLU + L2-norm for K[u=0..2, h, 0..127] ---- */
+    /* ---- Phase 1b: Causal conv4 + SiLU + L2-norm for K[u=0..2, h, 0..127] (FP32) ---- */
     const uint32_t k = tid; /* 0..127 */
     #pragma unroll
     for (uint32_t u = 0u; u < 3u; ++u) {
@@ -631,18 +636,18 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
         #pragma unroll
         for (uint32_t lt = 0u; lt < GDP_WY_CHUNK_T; ++lt) {
             const uint32_t step = lt * 3u + u;
-            __nv_bfloat16 kn = __float2bfloat16_rn(0.0f);
+            float kn = 0.0f;
             if (lt < valid) {
                 const float k_sq = (s_red[lt][0] + s_red[lt][1]) + (s_red[lt][2] + s_red[lt][3]);
-                kn = __float2bfloat16_rn(u_mid.f32[lt][k] * rsqrtf(k_sq + M5_GDP_L2_EPS));
+                kn = u_mid.f32[lt][k] * rsqrtf(k_sq + M5_GDP_L2_EPS);
             }
-            u_kv.K[step][k]             = kn;
+            u_kv.K[step][k]              = kn;
             d_K_ch[step * GDP_WY_DK + k] = kn;
         }
         __syncthreads();
     }
 
-    /* ---- Phase 1c: Causal conv4 + SiLU + L2-norm for Q[h, 0..127] ---- */
+    /* ---- Phase 1c: Causal conv4 + SiLU + L2-norm for Q[h, 0..127] (FP32) ---- */
     {
         const uint32_t ch       = 3u * (V_dim + K_dim) + h * GDP_WY_DK + k;
         const uint32_t proj_col = off_Q + h * GDP_WY_DK + k;
@@ -682,11 +687,11 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
 
         #pragma unroll
         for (uint32_t lt = 0u; lt < GDP_WY_CHUNK_T; ++lt) {
-            __nv_bfloat16 qn = __float2bfloat16_rn(0.0f);
+            float qn = 0.0f;
             if (lt < valid) {
                 const float q_sq = (s_red[lt][0] + s_red[lt][1]) + (s_red[lt][2] + s_red[lt][3]);
                 const float qs   = rsqrtf(q_sq + M5_GDP_L2_EPS) * M5_GDP_INV_SQRT_KD;
-                qn = __float2bfloat16_rn(u_mid.f32[lt][k] * qs);
+                qn = u_mid.f32[lt][k] * qs;
             }
             u_qt.Q[lt][k]              = qn;
             d_Q_ch[lt * GDP_WY_DK + k] = qn;
@@ -694,7 +699,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
         __syncthreads();
     }
 
-    /* ---- Phase 2: HMMA.16816 Gram Matrices KK (strictly lower -> u_mid.A) & QK (-> d_M_QK) ---- */
+    /* ---- Phase 2: TF32 m16n8k8 Gram Matrices KK (strictly lower -> u_mid.A) & QK (-> d_M_QK) ---- */
     {
         float* a_flat = &u_mid.A[0][0];
         for (uint32_t idx = tid; idx < GDP_WY_CHUNK_L * GDP_WY_CHUNK_L; idx += 128u) {
@@ -717,31 +722,31 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
 
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         #pragma unroll
-        for (uint32_t ks = 0u; ks < 8u; ++ks) {
-            const uint32_t k_lo = ks * 16u + tid4 * 2u;
-            const uint32_t k_hi = k_lo + 8u;
-            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&u_kv.K[r0][k_lo]);
-            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&u_kv.K[r1][k_lo]);
-            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&u_kv.K[r0][k_hi]);
-            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&u_kv.K[r1][k_hi]);
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&u_kv.K[bn][k_lo]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&u_kv.K[bn][k_hi]);
-            mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        for (uint32_t ks = 0u; ks < 16u; ++ks) {
+            const uint32_t k_lo = ks * 8u + tid4;
+            const uint32_t k_hi = k_lo + 4u;
+            const uint32_t a0 = f32_to_tf32_rna(u_kv.K[r0][k_lo]);
+            const uint32_t a1 = f32_to_tf32_rna(u_kv.K[r1][k_lo]);
+            const uint32_t a2 = f32_to_tf32_rna(u_kv.K[r0][k_hi]);
+            const uint32_t a3 = f32_to_tf32_rna(u_kv.K[r1][k_hi]);
+            const uint32_t b0 = f32_to_tf32_rna(u_kv.K[bn][k_lo]);
+            const uint32_t b1 = f32_to_tf32_rna(u_kv.K[bn][k_hi]);
+            mma_m16n8k8_tf32_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
 
-        const float gr0 = s_G_step[r0];
-        const float gr1 = s_G_step[r1];
-        const float gc0 = s_G_step[c0];
-        const float gc1 = s_G_step[c1];
-        const float br0 = s_beta[r0];
-        const float br1 = s_beta[r1];
+        const double gr0 = s_G_step[r0];
+        const double gr1 = s_G_step[r1];
+        const double gc0 = s_G_step[c0];
+        const double gc1 = s_G_step[c1];
+        const float  br0 = s_beta[r0];
+        const float  br1 = s_beta[r1];
         if (r0 < valid3) {
-            if (c0 < r0) u_mid.A[r0][c0] = br0 * expf(gr0 - gc0) * d0;
-            if (c1 < r0) u_mid.A[r0][c1] = br0 * expf(gr0 - gc1) * d1;
+            if (c0 < r0) u_mid.A[r0][c0] = br0 * expf((float)(gr0 - gc0)) * d0;
+            if (c1 < r0) u_mid.A[r0][c1] = br0 * expf((float)(gr0 - gc1)) * d1;
         }
         if (r1 < valid3) {
-            if (c0 < r1) u_mid.A[r1][c0] = br1 * expf(gr1 - gc0) * d2;
-            if (c1 < r1) u_mid.A[r1][c1] = br1 * expf(gr1 - gc1) * d3;
+            if (c0 < r1) u_mid.A[r1][c0] = br1 * expf((float)(gr1 - gc0)) * d2;
+            if (c1 < r1) u_mid.A[r1][c1] = br1 * expf((float)(gr1 - gc1)) * d3;
         }
     }
 
@@ -755,28 +760,28 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
 
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         #pragma unroll
-        for (uint32_t ks = 0u; ks < 8u; ++ks) {
-            const uint32_t k_lo = ks * 16u + tid4 * 2u;
-            const uint32_t k_hi = k_lo + 8u;
-            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&u_qt.Q[r0][k_lo]);
-            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&u_qt.Q[r1][k_lo]);
-            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&u_qt.Q[r0][k_hi]);
-            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&u_qt.Q[r1][k_hi]);
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&u_kv.K[bn][k_lo]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&u_kv.K[bn][k_hi]);
-            mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        for (uint32_t ks = 0u; ks < 16u; ++ks) {
+            const uint32_t k_lo = ks * 8u + tid4;
+            const uint32_t k_hi = k_lo + 4u;
+            const uint32_t a0 = f32_to_tf32_rna(u_qt.Q[r0][k_lo]);
+            const uint32_t a1 = f32_to_tf32_rna(u_qt.Q[r1][k_lo]);
+            const uint32_t a2 = f32_to_tf32_rna(u_qt.Q[r0][k_hi]);
+            const uint32_t a3 = f32_to_tf32_rna(u_qt.Q[r1][k_hi]);
+            const uint32_t b0 = f32_to_tf32_rna(u_kv.K[bn][k_lo]);
+            const uint32_t b1 = f32_to_tf32_rna(u_kv.K[bn][k_hi]);
+            mma_m16n8k8_tf32_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
 
-        const float gr0 = s_G[r0];
-        const float gr1 = s_G[r1];
-        const float gc0 = s_G_step[c0];
-        const float gc1 = s_G_step[c1];
-        const float m0 = (r0 < valid && c0 <= r0 * 3u + 2u) ? (d0 * expf(gr0 - gc0)) : 0.0f;
-        const float m1 = (r0 < valid && c1 <= r0 * 3u + 2u) ? (d1 * expf(gr0 - gc1)) : 0.0f;
-        const float m2 = (r1 < valid && c0 <= r1 * 3u + 2u) ? (d2 * expf(gr1 - gc0)) : 0.0f;
-        const float m3 = (r1 < valid && c1 <= r1 * 3u + 2u) ? (d3 * expf(gr1 - gc1)) : 0.0f;
-        *reinterpret_cast<uint32_t*>(d_M_QK_ch + r0 * GDP_WY_CHUNK_L + c0) = pack_bf16x2_rn(m0, m1);
-        *reinterpret_cast<uint32_t*>(d_M_QK_ch + r1 * GDP_WY_CHUNK_L + c0) = pack_bf16x2_rn(m2, m3);
+        const double gr0 = s_G[r0];
+        const double gr1 = s_G[r1];
+        const double gc0 = s_G_step[c0];
+        const double gc1 = s_G_step[c1];
+        const float m0 = (r0 < valid && c0 <= r0 * 3u + 2u) ? (d0 * expf((float)(gr0 - gc0))) : 0.0f;
+        const float m1 = (r0 < valid && c1 <= r0 * 3u + 2u) ? (d1 * expf((float)(gr0 - gc1))) : 0.0f;
+        const float m2 = (r1 < valid && c0 <= r1 * 3u + 2u) ? (d2 * expf((float)(gr1 - gc0))) : 0.0f;
+        const float m3 = (r1 < valid && c1 <= r1 * 3u + 2u) ? (d3 * expf((float)(gr1 - gc1))) : 0.0f;
+        *reinterpret_cast<float2*>(d_M_QK_ch + r0 * GDP_WY_CHUNK_L + c0) = make_float2(m0, m1);
+        *reinterpret_cast<float2*>(d_M_QK_ch + r1 * GDP_WY_CHUNK_L + c0) = make_float2(m2, m3);
     }
     __syncthreads();
 
@@ -805,23 +810,21 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
     }
     __syncthreads();
 
-    /* ---- Phase 4a: W = (T * diag(beta * exp(G))) @ K ([48,48] x [48,128] -> d_W) ---- */
+    /* ---- Phase 4a: W = (T * diag(beta * exp(G))) @ K ([48,48] x [48,128] -> d_W, FP32) ---- */
     for (uint32_t idx = tid; idx < GDP_WY_CHUNK_L * GDP_WY_CHUNK_L; idx += 128u) {
         const uint32_t i = idx / GDP_WY_CHUNK_L;
         const uint32_t j = idx - i * GDP_WY_CHUNK_L;
-        const float val  = (j <= i && i < valid3) ? (u_qt.T[i][j] * s_beta_expG[j]) : 0.0f;
-        u_mid.TW[i][j]   = __float2bfloat16_rn(val);
+        u_mid.TW[i][j]   = (j <= i && i < valid3) ? (u_qt.T[i][j] * s_beta_expG[j]) : 0.0f;
     }
-    /* Load L1-hot d_K_ch[48,128] transposed into u_kv.KT[128][56] */
+    /* Load L1/L2-hot FP32 d_K_ch[48,128] transposed into u_kv.KT[128][52] */
     for (uint32_t idx = tid; idx < GDP_WY_CHUNK_L * 32u; idx += 128u) {
         const uint32_t j  = idx >> 5;
         const uint32_t d4 = idx & 31u;
-        const uint2 kv    = *reinterpret_cast<const uint2*>(d_K_ch + j * GDP_WY_DK + d4 * 4u);
-        const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kv);
-        u_kv.KT[d4 * 4u + 0u][j] = kp[0];
-        u_kv.KT[d4 * 4u + 1u][j] = kp[1];
-        u_kv.KT[d4 * 4u + 2u][j] = kp[2];
-        u_kv.KT[d4 * 4u + 3u][j] = kp[3];
+        const float4 kv   = *reinterpret_cast<const float4*>(d_K_ch + j * GDP_WY_DK + d4 * 4u);
+        u_kv.KT[d4 * 4u + 0u][j] = kv.x;
+        u_kv.KT[d4 * 4u + 1u][j] = kv.y;
+        u_kv.KT[d4 * 4u + 2u][j] = kv.z;
+        u_kv.KT[d4 * 4u + 3u][j] = kv.w;
     }
     __syncthreads();
 
@@ -835,30 +838,29 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
             const uint32_t bn     = d_base + gid;
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
             #pragma unroll
-            for (uint32_t kt = 0u; kt < 3u; ++kt) {
-                const uint32_t t_lo = kt * 16u + tid4 * 2u;
-                const uint32_t t_hi = t_lo + 8u;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&u_mid.TW[r0][t_lo]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&u_mid.TW[r1][t_lo]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&u_mid.TW[r0][t_hi]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&u_mid.TW[r1][t_hi]);
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&u_kv.KT[bn][t_lo]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&u_kv.KT[bn][t_hi]);
-                mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            for (uint32_t kt = 0u; kt < 6u; ++kt) {
+                const uint32_t t_lo = kt * 8u + tid4;
+                const uint32_t t_hi = t_lo + 4u;
+                const uint32_t a0 = f32_to_tf32_rna(u_mid.TW[r0][t_lo]);
+                const uint32_t a1 = f32_to_tf32_rna(u_mid.TW[r1][t_lo]);
+                const uint32_t a2 = f32_to_tf32_rna(u_mid.TW[r0][t_hi]);
+                const uint32_t a3 = f32_to_tf32_rna(u_mid.TW[r1][t_hi]);
+                const uint32_t b0 = f32_to_tf32_rna(u_kv.KT[bn][t_lo]);
+                const uint32_t b1 = f32_to_tf32_rna(u_kv.KT[bn][t_hi]);
+                mma_m16n8k8_tf32_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             }
             const uint32_t c0 = d_base + tid4 * 2u;
-            *reinterpret_cast<uint32_t*>(d_W_ch + r0 * GDP_WY_DK + c0) = pack_bf16x2_rn(d0, d1);
-            *reinterpret_cast<uint32_t*>(d_W_ch + r1 * GDP_WY_DK + c0) = pack_bf16x2_rn(d2, d3);
+            *reinterpret_cast<float2*>(d_W_ch + r0 * GDP_WY_DK + c0) = make_float2(d0, d1);
+            *reinterpret_cast<float2*>(d_W_ch + r1 * GDP_WY_DK + c0) = make_float2(d2, d3);
         }
     }
     __syncthreads();
 
-    /* ---- Phase 4b: Fused conv4+SiLU on V -> u_kv.VT[64][56] & U0 = (T*diag(beta)) @ V ---- */
+    /* ---- Phase 4b: Fused conv4+SiLU on V -> u_kv.VT[64][52] & U0 = (T*diag(beta)) @ V (FP32) ---- */
     for (uint32_t idx = tid; idx < GDP_WY_CHUNK_L * GDP_WY_CHUNK_L; idx += 128u) {
         const uint32_t i = idx / GDP_WY_CHUNK_L;
         const uint32_t j = idx - i * GDP_WY_CHUNK_L;
-        const float val  = (j <= i && i < valid3) ? (u_qt.T[i][j] * s_beta[j]) : 0.0f;
-        u_mid.TW[i][j]   = __float2bfloat16_rn(val);
+        u_mid.TW[i][j]   = (j <= i && i < valid3) ? (u_qt.T[i][j] * s_beta[j]) : 0.0f;
     }
 
     for (uint32_t uv = tid; uv < 3u * GDP_WY_DV; uv += 128u) {
@@ -894,7 +896,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
                 cv  = fast_silu_f32(acc);
                 x0 = x1; x1 = x2; x2 = x3;
             }
-            u_kv.VT[v][lt * 3u + u] = __float2bfloat16_rn(cv);
+            u_kv.VT[v][lt * 3u + u] = cv;
         }
     }
     __syncthreads();
@@ -909,37 +911,37 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_tc(
             const uint32_t bn     = d_base + gid;
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
             #pragma unroll
-            for (uint32_t kt = 0u; kt < 3u; ++kt) {
-                const uint32_t t_lo = kt * 16u + tid4 * 2u;
-                const uint32_t t_hi = t_lo + 8u;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&u_mid.TW[r0][t_lo]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&u_mid.TW[r1][t_lo]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&u_mid.TW[r0][t_hi]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&u_mid.TW[r1][t_hi]);
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&u_kv.VT[bn][t_lo]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&u_kv.VT[bn][t_hi]);
-                mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            for (uint32_t kt = 0u; kt < 6u; ++kt) {
+                const uint32_t t_lo = kt * 8u + tid4;
+                const uint32_t t_hi = t_lo + 4u;
+                const uint32_t a0 = f32_to_tf32_rna(u_mid.TW[r0][t_lo]);
+                const uint32_t a1 = f32_to_tf32_rna(u_mid.TW[r1][t_lo]);
+                const uint32_t a2 = f32_to_tf32_rna(u_mid.TW[r0][t_hi]);
+                const uint32_t a3 = f32_to_tf32_rna(u_mid.TW[r1][t_hi]);
+                const uint32_t b0 = f32_to_tf32_rna(u_kv.VT[bn][t_lo]);
+                const uint32_t b1 = f32_to_tf32_rna(u_kv.VT[bn][t_hi]);
+                mma_m16n8k8_tf32_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             }
             const uint32_t c0 = d_base + tid4 * 2u;
-            *reinterpret_cast<uint32_t*>(d_U0_ch + r0 * GDP_WY_DV + c0) = pack_bf16x2_rn(d0, d1);
-            *reinterpret_cast<uint32_t*>(d_U0_ch + r1 * GDP_WY_DV + c0) = pack_bf16x2_rn(d2, d3);
+            *reinterpret_cast<float2*>(d_U0_ch + r0 * GDP_WY_DV + c0) = make_float2(d0, d1);
+            *reinterpret_cast<float2*>(d_U0_ch + r1 * GDP_WY_DV + c0) = make_float2(d2, d3);
         }
     }
 }
 
-/* Stage 2: Tensor-Core Chunk-to-Chunk Recurrence.
+/* Stage 2: TF32 Tensor-Core Chunk-to-Chunk Recurrence (full FP32 state/intermediates).
  * Grid = (2, n_heads) (32 V-cols/CTA -> 48 CTAs on GB10 for Nano), Block = 128 (4 warps).
  * Each warp keeps 8 V-cols x 128 K-rows of FP32 state S[h, k, v] in 32 regs/thread across ALL chunks!
- * SMEM = 28.9 KiB (3 CTAs/SM, 0 spills). */
+ * Static SMEM = 47.7 KiB (2 CTAs/SM on SM121, 0 spills, 0 bank conflicts). */
 __global__ void __launch_bounds__(128, 2) k_gdp_wy_recurrence_tc(
-    __nv_bfloat16* __restrict__ d_O,       /* [T, n_heads, 64] */
-    float* __restrict__ ssm_state,         /* [n_heads, 128, 64] FP32 in/out */
-    const __nv_bfloat16* __restrict__ d_K, /* [n_chunks, n_heads, 48, 128] */
-    const __nv_bfloat16* __restrict__ d_Q, /* [n_chunks, n_heads, 16, 128] */
-    const __nv_bfloat16* __restrict__ d_W, /* [n_chunks, n_heads, 48, 128] */
-    const __nv_bfloat16* __restrict__ d_U0,/* [n_chunks, n_heads, 48, 64]  */
-    const __nv_bfloat16* __restrict__ d_M_QK, /* [n_chunks, n_heads, 16, 48] */
-    const float* __restrict__ d_G,         /* [n_chunks, n_heads, 16] */
+    __nv_bfloat16* __restrict__ d_O,   /* [T, n_heads, 64] */
+    float* __restrict__ ssm_state,     /* [n_heads, 128, 64] FP32 in/out */
+    const float* __restrict__ d_K,     /* [n_chunks, n_heads, 48, 128] */
+    const float* __restrict__ d_Q,     /* [n_chunks, n_heads, 16, 128] */
+    const float* __restrict__ d_W,     /* [n_chunks, n_heads, 48, 128] */
+    const float* __restrict__ d_U0,    /* [n_chunks, n_heads, 48, 64]  */
+    const float* __restrict__ d_M_QK,  /* [n_chunks, n_heads, 16, 48]  */
+    const double* __restrict__ d_G,    /* [n_chunks, n_heads, 16]      */
     uint32_t T,
     uint32_t n_heads)
 {
@@ -967,17 +969,26 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_recurrence_tc(
         s2[ks] = vb.x; s3[ks] = vb.y;
     }
 
-    __shared__ alignas(16) __nv_bfloat16 s_S[32][136]; /* 8.704 KiB: [32 V][128 K] */
+    /* Union keeps static SMEM at 47.7 KiB (< 48 KiB -> 2 CTAs/SM on SM121):
+     *   - S[32][132] sits at offset 0 in both sw and sq (stays live across Steps 2 & 3!)
+     *   - W[48][128] uses 16B-aligned XOR swizzle ((k4 ^ (r & 7)) * 4) -> 0 bank conflicts!
+     *   - KT[128][52] reuses S+W space in Step 4 after S is no longer needed in SMEM! */
     __shared__ alignas(16) union {
-        __nv_bfloat16 W[GDP_WY_CHUNK_L][136];          /* 13.056 KiB */
-        __nv_bfloat16 Q[GDP_WY_CHUNK_T][136];          /*  4.352 KiB */
-        __nv_bfloat16 KT[GDP_WY_DK][56];               /* 14.336 KiB */
-    } u_buf;
-    __shared__ alignas(16) __nv_bfloat16 s_U[32][56];             /* 3.584 KiB: [32 V][48 step] */
-    __shared__ alignas(16) __nv_bfloat16 s_M[GDP_WY_CHUNK_T][56]; /* 1.792 KiB: [16 t][48 step] */
-    __shared__ float s_G[GDP_WY_CHUNK_T];
-    __shared__ float s_G_step[GDP_WY_CHUNK_L];
-    __shared__ float s_exp_end[GDP_WY_CHUNK_L];
+        struct {
+            float S[32][132];                 /* 16.896 KiB */
+            float W[GDP_WY_CHUNK_L][128];     /* 24.576 KiB (XOR-swizzled) */
+        } sw;
+        struct {
+            float S[32][132];                 /* 16.896 KiB */
+            float Q[GDP_WY_CHUNK_T][132];     /*  8.448 KiB */
+            float M[GDP_WY_CHUNK_T][52];      /*  3.328 KiB */
+        } sq;
+        float KT[GDP_WY_DK][52];              /* 26.624 KiB */
+    } u_ws;                                   /* max = 41.472 KiB */
+    __shared__ alignas(16) float  s_U[32][52];              /*  6.656 KiB */
+    __shared__ double             s_G[GDP_WY_CHUNK_T];      /*  0.128 KiB */
+    __shared__ double             s_G_step[GDP_WY_CHUNK_L]; /*  0.384 KiB */
+    __shared__ float              s_exp_end[GDP_WY_CHUNK_L];/*  0.192 KiB */
 
     for (uint32_t c = 0u; c < num_chunks; ++c) {
         const uint32_t t0     = c * GDP_WY_CHUNK_T;
@@ -985,90 +996,91 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_recurrence_tc(
         const uint32_t valid3 = valid * 3u;
         const uint64_t ch_idx = (uint64_t)c * n_heads + h;
 
-        const __nv_bfloat16* K_in  = d_K    + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DK);
-        const __nv_bfloat16* Q_in  = d_Q    + ch_idx * (GDP_WY_CHUNK_T * GDP_WY_DK);
-        const __nv_bfloat16* W_in  = d_W    + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DK);
-        const __nv_bfloat16* U0_in = d_U0   + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DV);
-        const __nv_bfloat16* M_in  = d_M_QK + ch_idx * (GDP_WY_CHUNK_T * GDP_WY_CHUNK_L);
-        const float*         G_in  = d_G    + ch_idx * GDP_WY_CHUNK_T;
+        const float*  K_in  = d_K    + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DK);
+        const float*  Q_in  = d_Q    + ch_idx * (GDP_WY_CHUNK_T * GDP_WY_DK);
+        const float*  W_in  = d_W    + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DK);
+        const float*  U0_in = d_U0   + ch_idx * (GDP_WY_CHUNK_L * GDP_WY_DV);
+        const float*  M_in  = d_M_QK + ch_idx * (GDP_WY_CHUNK_T * GDP_WY_CHUNK_L);
+        const double* G_in  = d_G    + ch_idx * GDP_WY_CHUNK_T;
 
-        /* 1. Publish FP32 register state S -> SMEM BF16 s_S[32 V][128 K] + load G & W */
+        /* 1. Publish full FP32 register state S -> SMEM FP32 u_ws.sw.S[32 V][128 K] + load G & W */
         #pragma unroll
         for (uint32_t ks = 0u; ks < 8u; ++ks) {
-            s_S[lv_a][ks * 16u + gid]      = __float2bfloat16_rn(s0[ks]);
-            s_S[lv_b][ks * 16u + gid]      = __float2bfloat16_rn(s1[ks]);
-            s_S[lv_a][ks * 16u + gid + 8u] = __float2bfloat16_rn(s2[ks]);
-            s_S[lv_b][ks * 16u + gid + 8u] = __float2bfloat16_rn(s3[ks]);
+            u_ws.sw.S[lv_a][ks * 16u + gid]      = s0[ks];
+            u_ws.sw.S[lv_b][ks * 16u + gid]      = s1[ks];
+            u_ws.sw.S[lv_a][ks * 16u + gid + 8u] = s2[ks];
+            u_ws.sw.S[lv_b][ks * 16u + gid + 8u] = s3[ks];
         }
         if (tid < GDP_WY_CHUNK_T) {
-            const float g = G_in[tid];
+            const double g = G_in[tid];
             s_G[tid]                = g;
             s_G_step[tid * 3u + 0u] = g;
             s_G_step[tid * 3u + 1u] = g;
             s_G_step[tid * 3u + 2u] = g;
         }
-        for (uint32_t idx = tid; idx < GDP_WY_CHUNK_L * 16u; idx += 128u) {
-            const uint32_t r  = idx >> 4;
-            const uint32_t k8 = idx & 15u;
-            reinterpret_cast<uint4*>(&u_buf.W[r][0])[k8] =
-                *reinterpret_cast<const uint4*>(W_in + r * GDP_WY_DK + k8 * 8u);
+        for (uint32_t idx = tid; idx < GDP_WY_CHUNK_L * 32u; idx += 128u) {
+            const uint32_t r   = idx >> 5;
+            const uint32_t k4  = idx & 31u;
+            const uint32_t k4s = k4 ^ (r & 7u);
+            reinterpret_cast<float4*>(&u_ws.sw.W[r][0])[k4s] =
+                *reinterpret_cast<const float4*>(W_in + r * GDP_WY_DK + k4 * 4u);
         }
         __syncthreads();
 
-        /* 2. Compute U = U0 - W @ S ([48,128] x [128,32] -> [48,32]), store transposed into s_U[32][56] */
+        /* 2. Compute U = U0 - W @ S ([48,128] x [128,32] -> [48,32]), store FP32 transposed into s_U[32][52] */
         #pragma unroll
         for (uint32_t tm = 0u; tm < 3u; ++tm) {
             const uint32_t r0 = tm * 16u + gid;
             const uint32_t r1 = r0 + 8u;
             float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
             #pragma unroll
-            for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                const uint32_t k_lo = ks * 16u + tid4 * 2u;
-                const uint32_t k_hi = k_lo + 8u;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&u_buf.W[r0][k_lo]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&u_buf.W[r1][k_lo]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&u_buf.W[r0][k_hi]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&u_buf.W[r1][k_hi]);
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_S[warp * 8u + gid][k_lo]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_S[warp * 8u + gid][k_hi]);
-                mma_m16n8k16_bf16_f32(p0, p1, p2, p3, a0, a1, a2, a3, b0, b1);
+            for (uint32_t ks = 0u; ks < 16u; ++ks) {
+                const uint32_t sw_lo = ((ks * 2u) ^ gid) * 4u + tid4;
+                const uint32_t sw_hi = ((ks * 2u + 1u) ^ gid) * 4u + tid4;
+                const uint32_t k_lo  = ks * 8u + tid4;
+                const uint32_t k_hi  = k_lo + 4u;
+                const uint32_t a0 = f32_to_tf32_rna(u_ws.sw.W[r0][sw_lo]);
+                const uint32_t a1 = f32_to_tf32_rna(u_ws.sw.W[r1][sw_lo]);
+                const uint32_t a2 = f32_to_tf32_rna(u_ws.sw.W[r0][sw_hi]);
+                const uint32_t a3 = f32_to_tf32_rna(u_ws.sw.W[r1][sw_hi]);
+                const uint32_t b0 = f32_to_tf32_rna(u_ws.sw.S[warp * 8u + gid][k_lo]);
+                const uint32_t b1 = f32_to_tf32_rna(u_ws.sw.S[warp * 8u + gid][k_hi]);
+                mma_m16n8k8_tf32_f32(p0, p1, p2, p3, a0, a1, a2, a3, b0, b1);
             }
             float u00 = 0.0f, u01 = 0.0f, u10 = 0.0f, u11 = 0.0f;
             if (r0 < valid3) {
-                const uint32_t u0_pair = *reinterpret_cast<const uint32_t*>(U0_in + r0 * GDP_WY_DV + dv_a);
-                u00 = bf16x2_lo_f32(u0_pair) - p0;
-                u01 = bf16x2_hi_f32(u0_pair) - p1;
+                const float2 u0_pair = *reinterpret_cast<const float2*>(U0_in + r0 * GDP_WY_DV + dv_a);
+                u00 = u0_pair.x - p0;
+                u01 = u0_pair.y - p1;
             }
             if (r1 < valid3) {
-                const uint32_t u1_pair = *reinterpret_cast<const uint32_t*>(U0_in + r1 * GDP_WY_DV + dv_a);
-                u10 = bf16x2_lo_f32(u1_pair) - p2;
-                u11 = bf16x2_hi_f32(u1_pair) - p3;
+                const float2 u1_pair = *reinterpret_cast<const float2*>(U0_in + r1 * GDP_WY_DV + dv_a);
+                u10 = u1_pair.x - p2;
+                u11 = u1_pair.y - p3;
             }
-            s_U[lv_a][r0] = __float2bfloat16_rn(u00);
-            s_U[lv_b][r0] = __float2bfloat16_rn(u01);
-            s_U[lv_a][r1] = __float2bfloat16_rn(u10);
-            s_U[lv_b][r1] = __float2bfloat16_rn(u11);
+            s_U[lv_a][r0] = u00;
+            s_U[lv_b][r0] = u01;
+            s_U[lv_a][r1] = u10;
+            s_U[lv_b][r1] = u11;
         }
         __syncthreads();
 
-        /* 3. Load Q -> u_buf.Q & M_QK -> s_M, compute O = exp(G) * (Q @ S) + M_QK @ U */
-        for (uint32_t idx = tid; idx < GDP_WY_CHUNK_T * 16u; idx += 128u) {
-            const uint32_t r  = idx >> 4;
-            const uint32_t k8 = idx & 15u;
-            reinterpret_cast<uint4*>(&u_buf.Q[r][0])[k8] =
-                *reinterpret_cast<const uint4*>(Q_in + r * GDP_WY_DK + k8 * 8u);
+        /* 3. Load Q -> u_ws.sq.Q & M_QK -> u_ws.sq.M (S stays live!), compute O = exp(G)*(Q@S) + M_QK@U */
+        for (uint32_t idx = tid; idx < GDP_WY_CHUNK_T * 32u; idx += 128u) {
+            const uint32_t r  = idx >> 5;
+            const uint32_t k4 = idx & 31u;
+            reinterpret_cast<float4*>(&u_ws.sq.Q[r][0])[k4] =
+                *reinterpret_cast<const float4*>(Q_in + r * GDP_WY_DK + k4 * 4u);
         }
-        {
-            const uint32_t r  = tid >> 3;
-            const uint32_t c8 = tid & 7u;
-            if (c8 < 6u) {
-                reinterpret_cast<uint4*>(&s_M[r][0])[c8] =
-                    *reinterpret_cast<const uint4*>(M_in + r * GDP_WY_CHUNK_L + c8 * 8u);
-            }
+        for (uint32_t idx = tid; idx < GDP_WY_CHUNK_T * 12u; idx += 128u) {
+            const uint32_t r  = idx / 12u;
+            const uint32_t c4 = idx - r * 12u;
+            reinterpret_cast<float4*>(&u_ws.sq.M[r][0])[c4] =
+                *reinterpret_cast<const float4*>(M_in + r * GDP_WY_CHUNK_L + c4 * 4u);
         }
-        const float g_end = s_G[valid - 1u];
+        const double g_end = s_G[valid - 1u];
         if (tid < GDP_WY_CHUNK_L) {
-            s_exp_end[tid] = (tid < valid3) ? expf(g_end - s_G_step[tid]) : 0.0f;
+            s_exp_end[tid] = (tid < valid3) ? expf((float)(g_end - s_G_step[tid])) : 0.0f;
         }
         __syncthreads();
 
@@ -1077,33 +1089,33 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_recurrence_tc(
             const uint32_t r1 = gid + 8u;
             float inter0 = 0.0f, inter1 = 0.0f, inter2 = 0.0f, inter3 = 0.0f;
             #pragma unroll
-            for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                const uint32_t k_lo = ks * 16u + tid4 * 2u;
-                const uint32_t k_hi = k_lo + 8u;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&u_buf.Q[r0][k_lo]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&u_buf.Q[r1][k_lo]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&u_buf.Q[r0][k_hi]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&u_buf.Q[r1][k_hi]);
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_S[warp * 8u + gid][k_lo]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_S[warp * 8u + gid][k_hi]);
-                mma_m16n8k16_bf16_f32(inter0, inter1, inter2, inter3, a0, a1, a2, a3, b0, b1);
+            for (uint32_t ks = 0u; ks < 16u; ++ks) {
+                const uint32_t k_lo = ks * 8u + tid4;
+                const uint32_t k_hi = k_lo + 4u;
+                const uint32_t a0 = f32_to_tf32_rna(u_ws.sq.Q[r0][k_lo]);
+                const uint32_t a1 = f32_to_tf32_rna(u_ws.sq.Q[r1][k_lo]);
+                const uint32_t a2 = f32_to_tf32_rna(u_ws.sq.Q[r0][k_hi]);
+                const uint32_t a3 = f32_to_tf32_rna(u_ws.sq.Q[r1][k_hi]);
+                const uint32_t b0 = f32_to_tf32_rna(u_ws.sq.S[warp * 8u + gid][k_lo]);
+                const uint32_t b1 = f32_to_tf32_rna(u_ws.sq.S[warp * 8u + gid][k_hi]);
+                mma_m16n8k8_tf32_f32(inter0, inter1, inter2, inter3, a0, a1, a2, a3, b0, b1);
             }
-            const float eg0 = expf(s_G[r0]);
-            const float eg1 = expf(s_G[r1]);
+            const float eg0 = expf((float)s_G[r0]);
+            const float eg1 = expf((float)s_G[r1]);
             float o0 = inter0 * eg0, o1 = inter1 * eg0;
             float o2 = inter2 * eg1, o3 = inter3 * eg1;
 
             #pragma unroll
-            for (uint32_t kt = 0u; kt < 3u; ++kt) {
-                const uint32_t t_lo = kt * 16u + tid4 * 2u;
-                const uint32_t t_hi = t_lo + 8u;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_M[r0][t_lo]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_M[r1][t_lo]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_M[r0][t_hi]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_M[r1][t_hi]);
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_U[warp * 8u + gid][t_lo]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_U[warp * 8u + gid][t_hi]);
-                mma_m16n8k16_bf16_f32(o0, o1, o2, o3, a0, a1, a2, a3, b0, b1);
+            for (uint32_t kt = 0u; kt < 6u; ++kt) {
+                const uint32_t t_lo = kt * 8u + tid4;
+                const uint32_t t_hi = t_lo + 4u;
+                const uint32_t a0 = f32_to_tf32_rna(u_ws.sq.M[r0][t_lo]);
+                const uint32_t a1 = f32_to_tf32_rna(u_ws.sq.M[r1][t_lo]);
+                const uint32_t a2 = f32_to_tf32_rna(u_ws.sq.M[r0][t_hi]);
+                const uint32_t a3 = f32_to_tf32_rna(u_ws.sq.M[r1][t_hi]);
+                const uint32_t b0 = f32_to_tf32_rna(s_U[warp * 8u + gid][t_lo]);
+                const uint32_t b1 = f32_to_tf32_rna(s_U[warp * 8u + gid][t_hi]);
+                mma_m16n8k8_tf32_f32(o0, o1, o2, o3, a0, a1, a2, a3, b0, b1);
             }
 
             if (r0 < valid) {
@@ -1118,7 +1130,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_recurrence_tc(
         __syncthreads();
 
         /* 4. Update FP32 State S = exp(G_end) * S + K^T @ (exp(G_end - G) * U) */
-        const float c_dec = expf(g_end);
+        const float c_dec = expf((float)g_end);
         #pragma unroll
         for (uint32_t ks = 0u; ks < 8u; ++ks) {
             s0[ks] *= c_dec; s1[ks] *= c_dec; s2[ks] *= c_dec; s3[ks] *= c_dec;
@@ -1128,19 +1140,17 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_recurrence_tc(
         const uint32_t j_off = tid & 3u; /* 0..3  */
         #pragma unroll
         for (uint32_t j = j_off; j < GDP_WY_CHUNK_L; j += 4u) {
-            const float u_sc = __bfloat162float(s_U[lv_sc][j]) * s_exp_end[j];
-            s_U[lv_sc][j] = __float2bfloat16_rn(u_sc);
+            s_U[lv_sc][j] *= s_exp_end[j];
         }
 
         for (uint32_t idx = tid; idx < GDP_WY_CHUNK_L * 32u; idx += 128u) {
             const uint32_t j  = idx >> 5;
             const uint32_t d4 = idx & 31u;
-            const uint2 kv    = *reinterpret_cast<const uint2*>(K_in + j * GDP_WY_DK + d4 * 4u);
-            const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kv);
-            u_buf.KT[d4 * 4u + 0u][j] = kp[0];
-            u_buf.KT[d4 * 4u + 1u][j] = kp[1];
-            u_buf.KT[d4 * 4u + 2u][j] = kp[2];
-            u_buf.KT[d4 * 4u + 3u][j] = kp[3];
+            const float4 kv   = *reinterpret_cast<const float4*>(K_in + j * GDP_WY_DK + d4 * 4u);
+            u_ws.KT[d4 * 4u + 0u][j] = kv.x;
+            u_ws.KT[d4 * 4u + 1u][j] = kv.y;
+            u_ws.KT[d4 * 4u + 2u][j] = kv.z;
+            u_ws.KT[d4 * 4u + 3u][j] = kv.w;
         }
         __syncthreads();
 
@@ -1149,16 +1159,16 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_recurrence_tc(
             const uint32_t kr0 = ks * 16u + gid;
             const uint32_t kr1 = kr0 + 8u;
             #pragma unroll
-            for (uint32_t kt = 0u; kt < 3u; ++kt) {
-                const uint32_t t_lo = kt * 16u + tid4 * 2u;
-                const uint32_t t_hi = t_lo + 8u;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&u_buf.KT[kr0][t_lo]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&u_buf.KT[kr1][t_lo]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&u_buf.KT[kr0][t_hi]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&u_buf.KT[kr1][t_hi]);
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_U[warp * 8u + gid][t_lo]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_U[warp * 8u + gid][t_hi]);
-                mma_m16n8k16_bf16_f32(s0[ks], s1[ks], s2[ks], s3[ks], a0, a1, a2, a3, b0, b1);
+            for (uint32_t kt = 0u; kt < 6u; ++kt) {
+                const uint32_t t_lo = kt * 8u + tid4;
+                const uint32_t t_hi = t_lo + 4u;
+                const uint32_t a0 = f32_to_tf32_rna(u_ws.KT[kr0][t_lo]);
+                const uint32_t a1 = f32_to_tf32_rna(u_ws.KT[kr1][t_lo]);
+                const uint32_t a2 = f32_to_tf32_rna(u_ws.KT[kr0][t_hi]);
+                const uint32_t a3 = f32_to_tf32_rna(u_ws.KT[kr1][t_hi]);
+                const uint32_t b0 = f32_to_tf32_rna(s_U[warp * 8u + gid][t_lo]);
+                const uint32_t b1 = f32_to_tf32_rna(s_U[warp * 8u + gid][t_hi]);
+                mma_m16n8k8_tf32_f32(s0[ks], s1[ks], s2[ks], s3[ks], a0, a1, a2, a3, b0, b1);
             }
         }
         if (c + 1u < num_chunks) __syncthreads();
@@ -1318,12 +1328,12 @@ bool try_launch_gdp_prefill_wy_tc(
     const uint32_t max_chunks = (sub_T_max + GDP_WY_CHUNK_T - 1u) >> 4;
     const size_t   ch_h       = (size_t)max_chunks * (size_t)n_heads;
 
-    const size_t sz_K    = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_L * GDP_WY_DK * sizeof(__nv_bfloat16));
-    const size_t sz_Q    = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_T * GDP_WY_DK * sizeof(__nv_bfloat16));
-    const size_t sz_W    = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_L * GDP_WY_DK * sizeof(__nv_bfloat16));
-    const size_t sz_U0   = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_L * GDP_WY_DV * sizeof(__nv_bfloat16));
-    const size_t sz_M_QK = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_T * GDP_WY_CHUNK_L * sizeof(__nv_bfloat16));
-    const size_t sz_G    = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_T * sizeof(float));
+    const size_t sz_K    = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_L * GDP_WY_DK * sizeof(float));
+    const size_t sz_Q    = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_T * GDP_WY_DK * sizeof(float));
+    const size_t sz_W    = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_L * GDP_WY_DK * sizeof(float));
+    const size_t sz_U0   = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_L * GDP_WY_DV * sizeof(float));
+    const size_t sz_M_QK = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_T * GDP_WY_CHUNK_L * sizeof(float));
+    const size_t sz_G    = GdpWyScratchState::align256(ch_h * GDP_WY_CHUNK_T * sizeof(double));
     const size_t sz_O    = GdpWyScratchState::align256((size_t)sub_T_max * n_heads * GDP_WY_DV * sizeof(__nv_bfloat16));
     const size_t total_bytes = sz_K + sz_Q + sz_W + sz_U0 + sz_M_QK + sz_G + sz_O;
 
@@ -1332,12 +1342,12 @@ bool try_launch_gdp_prefill_wy_tc(
     if (!st.ensure_locked(total_bytes, stream)) return false;
 
     uint8_t* base = st.d_buf;
-    __nv_bfloat16* d_K    = reinterpret_cast<__nv_bfloat16*>(base); base += sz_K;
-    __nv_bfloat16* d_Q    = reinterpret_cast<__nv_bfloat16*>(base); base += sz_Q;
-    __nv_bfloat16* d_W    = reinterpret_cast<__nv_bfloat16*>(base); base += sz_W;
-    __nv_bfloat16* d_U0   = reinterpret_cast<__nv_bfloat16*>(base); base += sz_U0;
-    __nv_bfloat16* d_M_QK = reinterpret_cast<__nv_bfloat16*>(base); base += sz_M_QK;
-    float*         d_G    = reinterpret_cast<float*>(base);         base += sz_G;
+    float*         d_K    = reinterpret_cast<float*>(base);         base += sz_K;
+    float*         d_Q    = reinterpret_cast<float*>(base);         base += sz_Q;
+    float*         d_W    = reinterpret_cast<float*>(base);         base += sz_W;
+    float*         d_U0   = reinterpret_cast<float*>(base);         base += sz_U0;
+    float*         d_M_QK = reinterpret_cast<float*>(base);         base += sz_M_QK;
+    double*        d_G    = reinterpret_cast<double*>(base);        base += sz_G;
     __nv_bfloat16* d_O    = reinterpret_cast<__nv_bfloat16*>(base);
 
     for (uint32_t t_off = 0u; t_off < T; t_off += GDP_WY_MAX_SUB_T) {
@@ -1431,7 +1441,7 @@ void launch_gdp_prefill(
     }
 
     if (!g_gdp_verify_ckpt.armed &&
-        T >= GDP_WY_CHUNK_T &&
+        T >= 64u &&
         key_head_dim == GDP_WY_DK &&
         head_dim == GDP_WY_DV &&
         conv_k == 4u &&
