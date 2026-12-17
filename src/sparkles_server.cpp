@@ -1934,10 +1934,12 @@ static bool render_via_jinja(const ServerContext& ctx,
         return false;
     }
     /* Tokenize each segment with its exact allow_special provenance (template scaffolding = true,
-     * request data such as messages/tool results/tool schemas = false) to preserve anti-injection! */
+     * request data such as messages/tool results/tool schemas = false) to preserve anti-injection!
+     * max_ctx == 0 disables the token-count cap (used by count_tokens, bounded by HTTP/prompt byte limits). */
+    const size_t token_limit = (max_ctx > 0u) ? ((size_t)max_ctx - 1u) : 0u;
     for (const auto& seg : segs) {
         if (seg.text.empty()) continue;
-        if (!ctx.tokenizer->encode_bounded(seg.text, seg.allow_special, (size_t)max_ctx - 1u, out.token_ids)) {
+        if (!ctx.tokenizer->encode_bounded(seg.text, seg.allow_special, token_limit, out.token_ids)) {
             out.truncated_by_limit = true;
             return true;
         }
@@ -2687,7 +2689,8 @@ static void handle_anthropic_count_tokens(int fd, const HttpRequest& req, const 
         send_anthropic_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
         return;
     }
-    if (!body.get("max_tokens")) {
+    const JsonValue* mtv = body.get("max_tokens");
+    if (!mtv || mtv->is_null()) {
         JsonValue one;
         one.type = JsonValue::NUMBER;
         one.has_int64 = true;
@@ -2714,12 +2717,16 @@ static void handle_anthropic_count_tokens(int fd, const HttpRequest& req, const 
     RenderedChat rendered{};
     if (ctx.use_jinja && ctx.jinja_tpl && !areq.has_images) {
         std::string rerr;
-        if (!render_via_jinja(ctx, areq.jinja_msgs, ptools, areq.topts, nullptr, max_ctx, rendered, rerr)) {
+        if (!render_via_jinja(ctx, areq.jinja_msgs, ptools, areq.topts, nullptr, 0u, rendered, rerr)) {
             send_anthropic_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
             return;
         }
     } else {
-        rendered = ctx.tokenizer->apply_chat_template(areq.messages, areq.topts, (size_t)max_ctx - 1u);
+        rendered = ctx.tokenizer->apply_chat_template(areq.messages, areq.topts, 0u);
+    }
+    if (rendered.truncated_by_limit) {
+        send_anthropic_error(fd, 400, "Bad Request", "Prompt exceeds token counting limit");
+        return;
     }
     send_json_response(fd, 200, "OK", "{\"input_tokens\":" + std::to_string(rendered.token_ids.size()) + "}");
 }

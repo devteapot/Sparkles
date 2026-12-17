@@ -625,22 +625,44 @@ def run_client_compat_tests(base: str) -> None:
     assert status == 400 and err.get("type") == "error", f"Expected 400 for non-text system block: {status} {err}"
     print("  [PASS] Non-text in-conversation system block -> Anthropic 400")
 
-    # 4b. Anthropic: POST /v1/messages/count_tokens (no max_tokens in the body)
+    # 4b. Anthropic: POST /v1/messages/count_tokens (omitted max_tokens, null max_tokens, exact parity, over-max_ctx)
     base_req = {
         "model": "Qwen4-35B-A3B",
         "system": "You are a concise assistant.",
         "messages": [{"role": "user", "content": "What is 6 * 7?"}],
+        "thinking": {"type": "disabled"},
     }
     c1 = http_post_json(f"{base}/v1/messages/count_tokens", base_req)
+    c1_null = http_post_json(f"{base}/v1/messages/count_tokens", dict(base_req, max_tokens=None))
     longer = dict(base_req, messages=[{"role": "user", "content": "What is 6 * 7? " + "Please be brief. " * 20}])
     c2 = http_post_json(f"{base}/v1/messages/count_tokens", longer)
     assert isinstance(c1.get("input_tokens"), int) and c1["input_tokens"] > 0, f"Bad count_tokens: {c1}"
-    assert c2["input_tokens"] > c1["input_tokens"] + 40, f"count_tokens did not grow: {c1} {c2}"
-    m1 = http_post_json(f"{base}/v1/messages", dict(base_req, max_tokens=8, thinking={"type": "disabled"}))
-    assert abs(m1["usage"]["input_tokens"] - c1["input_tokens"]) <= 8, (
-        f"count_tokens {c1['input_tokens']} far from /v1/messages input_tokens {m1['usage']['input_tokens']}"
+    assert c1_null["input_tokens"] == c1["input_tokens"], (
+        f"count_tokens with max_tokens=null mismatch: {c1_null} vs {c1}"
     )
-    print(f"  [PASS] /v1/messages/count_tokens: {c1['input_tokens']} (messages usage {m1['usage']['input_tokens']})")
+    assert c2["input_tokens"] > c1["input_tokens"] + 40, f"count_tokens did not grow: {c1} {c2}"
+    m1 = http_post_json(f"{base}/v1/messages", dict(base_req, max_tokens=8))
+    assert m1["usage"]["input_tokens"] == c1["input_tokens"], (
+        f"count_tokens {c1['input_tokens']} != /v1/messages input_tokens {m1['usage']['input_tokens']}"
+    )
+    over_prompt_1 = "alpha beta " * 4500
+    over_prompt_2 = "alpha beta " * 5500
+    c_over1 = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        dict(base_req, messages=[{"role": "user", "content": over_prompt_1}]),
+    )
+    c_over2 = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        dict(base_req, messages=[{"role": "user", "content": over_prompt_2}]),
+    )
+    assert c_over1["input_tokens"] > 8192, f"Over-max_ctx count_tokens clamped: {c_over1}"
+    assert c_over2["input_tokens"] > c_over1["input_tokens"] + 1500, (
+        f"Over-max_ctx count_tokens did not keep growing: {c_over1} vs {c_over2}"
+    )
+    print(
+        f"  [PASS] /v1/messages/count_tokens: exact parity={c1['input_tokens']}, "
+        f"max_tokens=null OK, over-max_ctx={c_over1['input_tokens']}/{c_over2['input_tokens']}"
+    )
 
     # 4c. Responses: Codex CLI sends namespace / web_search tool entries next to function tools
     r3 = http_post_json(
@@ -685,6 +707,235 @@ def run_client_compat_tests(base: str) -> None:
     assert r5["usage"]["output_tokens"] > 512, f"Expected > 512 output tokens: {r5['usage']}"
     print(f"  [PASS] Default output limit: chat {r4['usage']['completion_tokens']} / "
           f"responses {r5['usage']['output_tokens']} tokens, both finished")
+
+    # 4e. Anthropic: document blocks (top-level user + tool_result.content; text, content, base64 PDF, empty text)
+    r_doc_text = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 128,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "title": "notes.txt",
+                            "source": {
+                                "type": "text",
+                                "media_type": "text/plain",
+                                "data": "Project codename: MARMOT-42.",
+                            },
+                        },
+                        {"type": "text", "text": "What is the project codename? Reply with the codename only."},
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    doc_text_out = "".join(b["text"] for b in r_doc_text["content"] if b["type"] == "text")
+    assert "marmot-42" in doc_text_out.lower(), f"Inline text document not reflected: {r_doc_text['content']}"
+
+    r_doc_content = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 128,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "title": "brief.txt",
+                            "source": {
+                                "type": "content",
+                                "content": [
+                                    {"type": "text", "text": "Header line."},
+                                    {"type": "text", "text": "Verification token: OTTER-99."},
+                                ],
+                            },
+                        },
+                        {"type": "text", "text": "What is the verification token? Reply with the token only."},
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    doc_content_out = "".join(b["text"] for b in r_doc_content["content"] if b["type"] == "text")
+    assert "otter-99" in doc_content_out.lower(), f"Inline content document not reflected: {r_doc_content['content']}"
+
+    r_doc_pdf = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 128,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "title": "report.pdf",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": "JVBERi0xLjQK",
+                            },
+                        },
+                        {"type": "text", "text": "Can you read the attached PDF directly? Reply yes or no."},
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    assert r_doc_pdf.get("type") == "message" and r_doc_pdf.get("content"), f"Bad PDF document response: {r_doc_pdf}"
+
+    r_doc_tr = http_post_json(
+        f"{base}/v1/messages",
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_tokens": 128,
+            "tools": [
+                {
+                    "name": "read_file",
+                    "description": "Read a file from disk",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                }
+            ],
+            "messages": [
+                {"role": "user", "content": "Read label.txt and report the release label."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_doc_1", "name": "read_file", "input": {"path": "label.txt"}}
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_doc_1",
+                            "content": [
+                                {
+                                    "type": "document",
+                                    "title": "label.txt",
+                                    "source": {
+                                        "type": "text",
+                                        "media_type": "text/plain",
+                                        "data": "Release label: FALCON-77.",
+                                    },
+                                },
+                                {
+                                    "type": "document",
+                                    "title": "scan.pdf",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "application/pdf",
+                                        "data": "JVBERi0xLjQK",
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                },
+            ],
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+        },
+    )
+    doc_tr_out = "".join(b["text"] for b in r_doc_tr["content"] if b["type"] == "text")
+    assert "falcon-77" in doc_tr_out.lower(), f"tool_result document not reflected: {r_doc_tr['content']}"
+
+    empty_doc = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": ""}}
+    c_user_plain = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        {
+            "model": "Qwen4-35B-A3B",
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello world"}]}],
+        },
+    )
+    c_user_empty_doc = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        {
+            "model": "Qwen4-35B-A3B",
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello world"}, empty_doc]}],
+        },
+    )
+    assert c_user_empty_doc["input_tokens"] == c_user_plain["input_tokens"], (
+        f"Empty user document added extra tokens (stray newline): {c_user_empty_doc} vs {c_user_plain}"
+    )
+
+    tr_base_msgs = [
+        {"role": "user", "content": "Read file."},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_empty_1", "name": "read_file", "input": {"path": "a.txt"}}],
+        },
+    ]
+    tr_tools = [
+        {
+            "name": "read_file",
+            "description": "Read a file",
+            "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+        }
+    ]
+    c_tr_plain = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        {
+            "model": "Qwen4-35B-A3B",
+            "thinking": {"type": "disabled"},
+            "tools": tr_tools,
+            "messages": tr_base_msgs + [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_empty_1", "content": [{"type": "text", "text": "ok"}]}
+                    ],
+                }
+            ],
+        },
+    )
+    c_tr_empty_doc = http_post_json(
+        f"{base}/v1/messages/count_tokens",
+        {
+            "model": "Qwen4-35B-A3B",
+            "thinking": {"type": "disabled"},
+            "tools": tr_tools,
+            "messages": tr_base_msgs + [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_empty_1",
+                            "content": [{"type": "text", "text": "ok"}, empty_doc],
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    assert c_tr_empty_doc["input_tokens"] == c_tr_plain["input_tokens"], (
+        f"Empty tool_result document added extra tokens (stray newline): {c_tr_empty_doc} vs {c_tr_plain}"
+    )
+    print(
+        f"  [PASS] /v1/messages document blocks: text={doc_text_out!r}, content={doc_content_out!r}, "
+        f"pdf=OK, tool_result={doc_tr_out!r}, empty-doc no stray newline OK"
+    )
 
 
 def main() -> int:
