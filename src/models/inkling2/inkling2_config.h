@@ -118,6 +118,11 @@ double   inkling2_engine_gpu_allocated_gb(const Inkling2Engine* eng);
 bool     inkling2_engine_vmm_active(const Inkling2Engine* eng);
 uint64_t inkling2_engine_vmm_reserved_bytes(const Inkling2Engine* eng);
 uint64_t inkling2_engine_vmm_mapped_bytes(const Inkling2Engine* eng);
+void     inkling2_engine_vmm_stats(const Inkling2Engine* eng,
+                                   bool* out_active,
+                                   uint64_t* out_reserved_bytes,
+                                   uint64_t* out_mapped_bytes);
+bool     inkling2_engine_leviathan_dspark_enabled(const Inkling2Engine* eng);
 uint32_t inkling2_engine_max_batch(const Inkling2Engine* eng);
 uint32_t inkling2_engine_max_ctx(const Inkling2Engine* eng);
 uint32_t inkling2_engine_prefill_chunk_cap(const Inkling2Engine* eng);

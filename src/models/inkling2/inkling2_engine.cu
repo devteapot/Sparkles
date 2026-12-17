@@ -33,6 +33,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +46,24 @@
 #include <vector>
 
 using namespace sparkles::ink2;
+
+/* Compile-time ABI contract between Track 11C DSparkDraftDist and Track 11B Ink2DraftDist */
+static_assert(inkling2::DSPARK_LEVIATHAN_MAX_K == sparkles::ink2::INK2_LEVIATHAN_MAX_K,
+              "DSparkDraftDist / Ink2DraftDist max K mismatch");
+static_assert(sizeof(inkling2::DSparkDraftDist) == sizeof(sparkles::ink2::Ink2DraftDist),
+              "DSparkDraftDist / Ink2DraftDist size mismatch");
+static_assert(alignof(inkling2::DSparkDraftDist) == alignof(sparkles::ink2::Ink2DraftDist),
+              "DSparkDraftDist / Ink2DraftDist alignment mismatch");
+static_assert(offsetof(inkling2::DSparkDraftDist, cand_id) == offsetof(sparkles::ink2::Ink2DraftDist, cand_id),
+              "DSparkDraftDist / Ink2DraftDist cand_id offset mismatch");
+static_assert(offsetof(inkling2::DSparkDraftDist, cand_prob) == offsetof(sparkles::ink2::Ink2DraftDist, cand_prob),
+              "DSparkDraftDist / Ink2DraftDist cand_prob offset mismatch");
+static_assert(offsetof(inkling2::DSparkDraftDist, k_eff) == offsetof(sparkles::ink2::Ink2DraftDist, k_eff),
+              "DSparkDraftDist / Ink2DraftDist k_eff offset mismatch");
+static_assert(offsetof(inkling2::DSparkDraftDist, chosen_tok) == offsetof(sparkles::ink2::Ink2DraftDist, chosen_tok),
+              "DSparkDraftDist / Ink2DraftDist chosen_tok offset mismatch");
+static_assert(offsetof(inkling2::DSparkDraftDist, chosen_prob) == offsetof(sparkles::ink2::Ink2DraftDist, chosen_prob),
+              "DSparkDraftDist / Ink2DraftDist chosen_prob offset mismatch");
 
 namespace {
 
@@ -604,6 +623,33 @@ struct Inkling2Engine {
         return gp;
     }
 
+    inkling2::DSparkDraftSampleCfg make_dspark_sample_cfg(uint32_t slot_id,
+                                                          const Inkling2SamplingParams* sp,
+                                                          const Ink2GpuSamplingParam& gp) const {
+        const inkling2::DSparkLeviathanEnvConfig env = inkling2::dspark_get_leviathan_env_config();
+        inkling2::DSparkDraftSampleCfg cfg{};
+        const bool slot_stoch = (sp != nullptr && sp->temperature > 0.0f &&
+                                 std::isfinite(sp->temperature) && sp->top_k != 1u);
+        cfg.active           = (env.enabled && slot_stoch) ? 1u : 0u;
+        cfg.target_temp      = gp.temperature;
+        cfg.target_top_p     = gp.top_p;
+        cfg.target_min_p     = gp.min_p;
+        cfg.target_top_k     = gp.top_k;
+        cfg.seed             = gp.seed;
+        cfg.counter          = gp.counter;
+        cfg.draft_tau        = env.draft_tau;
+        cfg.slot_tau_slope   = env.slot_tau_slope;
+        cfg.draft_topk       = env.draft_topk;
+        cfg.presence_penalty = gp.presence_penalty;
+        cfg.presence_slot    = slot_id;
+        cfg.presence_words   = INK2_PRESENCE_WORDS;
+        cfg.apply_presence   = env.apply_presence ? 1u : 0u;
+        /* When presence_reset is set for this wave, step 0 sees an empty prior bitset while
+         * steps 1..K-1 still apply within-wave progressive presence via prev_drafts. */
+        cfg.d_presence_bits  = (sp && sp->presence_reset) ? nullptr : d_presence_bits;
+        return cfg;
+    }
+
     bool is_slot_steered(uint32_t sess, bool for_prefill) const {
         if (!steer_bank_ready || sess >= opts.max_batch || sess >= MAX_DECODE_GRAPH_B) return false;
         const Ink2SlotSteeringDev& c = for_prefill ? h_slot_steer_prefill[sess] : h_slot_steer_decode[sess];
@@ -760,6 +806,7 @@ struct Inkling2Engine {
 
     /* Multi-Slot Batched DSpark Block-8 RNN speculative drafter & transactional rollback buffers */
     inkling2::DSparkState* dspark = nullptr;
+    uint64_t               dspark_base_gpu_bytes = 0ull;
     uint32_t               max_verify_slots = 1u; /* min(max_batch, 32) */
     uint32_t               max_verify_rows  = 8u; /* min(max_batch * 8, 128): 16*8 == 32*4 == 128 */
     std::vector<bool>      dspark_slot_valid;
@@ -2429,6 +2476,7 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
             inkling2_engine_free(eng.release());
             return nullptr;
         }
+        eng->dspark_base_gpu_bytes = dspark_bytes;
         eng->gpu_alloc_bytes.fetch_add((size_t)dspark_bytes, std::memory_order_relaxed);
         if (d_unembed_bf16_is_tmp && d_unembed_bf16_for_dspark) {
             if (dq == inkling2::DSPARK_QUANT_BF16) {
@@ -3069,16 +3117,59 @@ void inkling2_engine_free(Inkling2Engine* eng) {
 }
 
 double inkling2_engine_gpu_allocated_gb(const Inkling2Engine* eng) {
-    return eng ? (double)eng->gpu_alloc_bytes.load(std::memory_order_acquire) / 1e9 : 0.0;
+    if (!eng) return 0.0;
+    uint64_t total = (uint64_t)eng->gpu_alloc_bytes.load(std::memory_order_acquire);
+    if (eng->dspark) {
+        const uint64_t ds_now = inkling2::dspark_gpu_bytes(eng->dspark);
+        if (ds_now > eng->dspark_base_gpu_bytes) {
+            total += (ds_now - eng->dspark_base_gpu_bytes);
+        }
+    }
+    return (double)total / 1e9;
+}
+void inkling2_engine_vmm_stats(const Inkling2Engine* eng,
+                               bool* out_active,
+                               uint64_t* out_reserved_bytes,
+                               uint64_t* out_mapped_bytes) {
+    if (!eng) {
+        if (out_active)         *out_active         = false;
+        if (out_reserved_bytes) *out_reserved_bytes = 0ull;
+        if (out_mapped_bytes)   *out_mapped_bytes   = 0ull;
+        return;
+    }
+    bool     active = eng->kv_vmm_active;
+    uint64_t res    = eng->kv_vmm_reserved_bytes;
+    uint64_t mapped = eng->kv_vmm_mapped_bytes.load(std::memory_order_acquire);
+    if (eng->dspark) {
+        bool     ds_active = false;
+        uint64_t ds_res    = 0ull;
+        uint64_t ds_mapped = 0ull;
+        inkling2::dspark_vmm_stats(eng->dspark, &ds_active, &ds_res, &ds_mapped);
+        active  = active || ds_active;
+        res    += ds_res;
+        mapped += ds_mapped;
+    }
+    if (out_active)         *out_active         = active;
+    if (out_reserved_bytes) *out_reserved_bytes = res;
+    if (out_mapped_bytes)   *out_mapped_bytes   = mapped;
 }
 bool inkling2_engine_vmm_active(const Inkling2Engine* eng) {
-    return eng ? eng->kv_vmm_active : false;
+    bool active = false;
+    inkling2_engine_vmm_stats(eng, &active, nullptr, nullptr);
+    return active;
 }
 uint64_t inkling2_engine_vmm_reserved_bytes(const Inkling2Engine* eng) {
-    return eng ? eng->kv_vmm_reserved_bytes : 0ull;
+    uint64_t res = 0ull;
+    inkling2_engine_vmm_stats(eng, nullptr, &res, nullptr);
+    return res;
 }
 uint64_t inkling2_engine_vmm_mapped_bytes(const Inkling2Engine* eng) {
-    return eng ? eng->kv_vmm_mapped_bytes.load(std::memory_order_acquire) : 0ull;
+    uint64_t mapped = 0ull;
+    inkling2_engine_vmm_stats(eng, nullptr, nullptr, &mapped);
+    return mapped;
+}
+bool inkling2_engine_leviathan_dspark_enabled(const Inkling2Engine* eng) {
+    return eng && eng->dspark != nullptr && inkling2::dspark_leviathan_shape_enabled();
 }
 uint32_t inkling2_engine_max_batch(const Inkling2Engine* eng)        { return eng ? eng->opts.max_batch : 0u; }
 uint32_t inkling2_engine_max_ctx(const Inkling2Engine* eng)          { return eng ? eng->opts.max_ctx : 0u; }
@@ -4671,11 +4762,23 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
     CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_slots,    &slot0,   sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
     CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_max_emit, &limit,   sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
 
-    /* 1. CUDA-Graphed DSpark Block-8 greedy proposal (q = delta_x: 100% unbiased exact Leviathan law!) */
+    /* 1. CUDA-Graphed DSpark Block-8 proposal:
+     *    - Greedy (T <= 0 or top_k == 1) or env opt-out: exact zero-overhead greedy graph (d_draft_dists = nullptr).
+     *    - Stochastic (T > 0) with Leviathan shaping ON: calibrated per-slot Top-Kd sampled draft + exact Leviathan verify. */
+    const bool use_leviathan_dspark = (!is_greedy && inkling2::dspark_leviathan_shape_enabled());
     if (!eng->sync_dspark_vocab_limit(1u, &slot0)) return false;
-    if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t0, eng->stream));
-    if (!inkling2::dspark_draft_block(eng->dspark, cur_tok, (int32_t)pos0, eng->stream)) return false;
-    if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t1, eng->stream));
+    if (use_leviathan_dspark) {
+        eng->h_sample_params_pin[0] = eng->make_gpu_sampling_param(0u, sampling, 32ull);
+        const inkling2::DSparkDraftSampleCfg dcfg =
+            eng->make_dspark_sample_cfg(0u, sampling, eng->h_sample_params_pin[0]);
+        if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t0, eng->stream));
+        if (!inkling2::dspark_draft_sampled(eng->dspark, cur_tok, (int32_t)pos0, &dcfg, eng->stream)) return false;
+        if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t1, eng->stream));
+    } else {
+        if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t0, eng->stream));
+        if (!inkling2::dspark_draft_block(eng->dspark, cur_tok, (int32_t)pos0, eng->stream)) return false;
+        if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t1, eng->stream));
+    }
 
     /* 2. Zero-sync GPU input prep & CUDA-Graphed Transactional M=8 Target Causal Verify */
     launch_prep_verify_batch_inputs(eng->d_verify_anchor, inkling2::dspark_draft_out_dev(eng->dspark),
@@ -4698,14 +4801,21 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                                     eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                     eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
     } else {
-        eng->h_sample_params_pin[0] = eng->make_gpu_sampling_param(0u, sampling, 32ull);
+        if (!use_leviathan_dspark) {
+            eng->h_sample_params_pin[0] = eng->make_gpu_sampling_param(0u, sampling, 32ull);
+        }
         CUDA_CHECK(cudaMemcpyAsync(eng->d_sample_params, eng->h_sample_params_pin,
                                    sizeof(Ink2GpuSamplingParam), cudaMemcpyHostToDevice, eng->stream));
+        const Ink2DraftDist* d_dists = use_leviathan_dspark
+            ? reinterpret_cast<const Ink2DraftDist*>(inkling2::dspark_draft_dists_dev(eng->dspark))
+            : nullptr;
+        const uint32_t dist_stride = use_leviathan_dspark ? inkling2::DSPARK_MAX_DRAFT : 0u;
         launch_spec_accept_mixed_gpu(eng->d_logits, eng->d_tok_in, 8u, eng->d_sample_params,
                                      eng->d_verify_max_emit, eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                      eng->d_slot0_greedy_out->out_tokens, 16u,
                                      eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                     1u, 8u, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream);
+                                     1u, 8u, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream,
+                                     d_dists, dist_stride);
     }
     launch_sconv_commit_prefix_batch_k(eng->d_sconv, SCONV_SLOT_FLOATS, eng->d_sconv_verify_in,
                                        eng->max_verify_rows, eng->d_verify_slots,
@@ -4981,6 +5091,7 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
     CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_max_emit, h_max_emit, B * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
 
     /* 1. Populate d_verify_draft_stride8 via all-hit SuffixIndex (0 ms!) OR Batched DSpark (K_draft = K_ver - 1) */
+    const bool use_leviathan_dspark = (all_dspark_ok && !all_greedy && inkling2::dspark_leviathan_shape_enabled());
     if (all_fast_greedy && all_suffix_hit) {
         /* ALL B slots hit high-confidence SuffixIndex (match_len >= 16, count >= K_draft) -> SKIP DSpark! */
         int32_t h_draft_s8[Inkling2Engine::MAX_VERIFY_SLOTS * 8u] = {};
@@ -4995,10 +5106,24 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
     } else if (all_dspark_ok) {
         /* Mixed-hit suffix overlays are intentionally disabled when DSpark is ready! */
         if (!eng->sync_dspark_vocab_limit(B, slot_ids)) return false;
-        if (!inkling2::dspark_draft_block_batch_k(
-                eng->dspark, B, K_draft, slot_ids, input_tokens, h_base_pos_i32,
-                eng->d_verify_draft_stride8, eng->stream)) {
-            return false;
+        if (use_leviathan_dspark) {
+            inkling2::DSparkDraftSampleCfg h_dspark_cfgs[Inkling2Engine::MAX_VERIFY_SLOTS];
+            for (uint32_t b = 0u; b < B; ++b) {
+                const Inkling2SamplingParams* sp = sampling_params ? &sampling_params[b] : nullptr;
+                eng->h_sample_params_pin[b] = eng->make_gpu_sampling_param(slot_ids[b], sp, 32ull);
+                h_dspark_cfgs[b] = eng->make_dspark_sample_cfg(slot_ids[b], sp, eng->h_sample_params_pin[b]);
+            }
+            if (!inkling2::dspark_draft_batch_k_sampled(
+                    eng->dspark, B, K_draft, slot_ids, input_tokens, h_base_pos_i32,
+                    h_dspark_cfgs, eng->d_verify_draft_stride8, eng->stream)) {
+                return false;
+            }
+        } else {
+            if (!inkling2::dspark_draft_block_batch_k(
+                    eng->dspark, B, K_draft, slot_ids, input_tokens, h_base_pos_i32,
+                    eng->d_verify_draft_stride8, eng->stream)) {
+                return false;
+            }
         }
     } else {
         /* Suffix-only fallback when DSpark is unavailable */
@@ -5031,18 +5156,25 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                                     eng->d_verify_slots, eng->d_verify_greedy_out->out_tokens,
                                     eng->d_verify_greedy_out->accept_lens, 8u, B, INK2_VOCAB_UNPADDED, eng->stream);
     } else {
-        for (uint32_t b = 0u; b < B; ++b) {
-            const Inkling2SamplingParams* sp = sampling_params ? &sampling_params[b] : nullptr;
-            eng->h_sample_params_pin[b] = eng->make_gpu_sampling_param(slot_ids[b], sp, 32ull);
+        if (!use_leviathan_dspark) {
+            for (uint32_t b = 0u; b < B; ++b) {
+                const Inkling2SamplingParams* sp = sampling_params ? &sampling_params[b] : nullptr;
+                eng->h_sample_params_pin[b] = eng->make_gpu_sampling_param(slot_ids[b], sp, 32ull);
+            }
         }
         CUDA_CHECK(cudaMemcpyAsync(eng->d_sample_params, eng->h_sample_params_pin,
                                    B * sizeof(Ink2GpuSamplingParam), cudaMemcpyHostToDevice, eng->stream));
+        const Ink2DraftDist* d_dists = use_leviathan_dspark
+            ? reinterpret_cast<const Ink2DraftDist*>(inkling2::dspark_draft_dists_dev(eng->dspark))
+            : nullptr;
+        const uint32_t dist_stride = use_leviathan_dspark ? inkling2::DSPARK_MAX_DRAFT : 0u;
         launch_spec_accept_mixed_gpu(eng->d_logits, eng->d_verify_draft_stride8, 8u,
                                      eng->d_sample_params, eng->d_verify_max_emit,
                                      eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                      eng->d_verify_greedy_out->out_tokens, 8u,
                                      eng->d_verify_greedy_out->accept_lens, eng->d_verify_greedy_out->total_da,
-                                     B, K_ver, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream);
+                                     B, K_ver, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream,
+                                     d_dists, dist_stride);
     }
 
     launch_sconv_commit_prefix_batch_k(eng->d_sconv, SCONV_SLOT_FLOATS, eng->d_sconv_verify_in,
