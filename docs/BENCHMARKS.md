@@ -6,7 +6,7 @@ All benchmarks ran uncontested on a single NVIDIA DGX Spark GB10 host (`sm_121a`
 
 - **Sampling default.** Measurements use deterministic greedy decoding (`temperature = 0.0`) unless a table explicitly specifies a stochastic setting (such as `T=0.7, k=20`).
 - **A/B discipline.** Relative speedups come from interleaved A/B runs on the same build environment and warm GPU state.
-- **Checkpoints.** Qwen4-35B-A3B numbers use `models/qwen4_recipe_b_plus_h2.q4gb10` (`21.7 GB`, `--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). Inkling-2-Mini numbers use `models/Inkling-2-Mini` (`--kv-fp8 --dense-int8 --dspark-nvfp4`). Mistral 5 Nano numbers use `models/Mistral-5-Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, `--arch m5`, zero-flag default: native zero-copy `MXFP4` routed experts, native `qscale_weight` `MXFP8` dense projections, Group-32 `FP8` KV cache, native Group-32 `FP8` DSA Lightning Indexer on `VmmSlab`, batched `c1..c4` full-prompt `mtp_history` `MTP-3` with Split-K MQA and pre-warmed `B=1..4, K=2..4` Fork-Join CUDA Graphs, and zero-overhead CUDA-Graph-safe `.svec` activation steering).
+- **Checkpoints.** Qwen4-35B-A3B numbers use `models/qwen4_recipe_b_plus_h2.q4gb10` (`21.7 GB`, `--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`). Inkling-2-Mini numbers use `models/Inkling-2-Mini` (`--kv-fp8 --dense-int8 --dspark-nvfp4`). Mistral 5 Nano numbers use `models/Mistral-5-Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, `--arch m5`, zero-flag default `M5_DENSE_FP8`: native zero-copy `MXFP4` routed experts, native `qscale_weight` `MXFP8` dense projections, Group-32 `FP8` KV cache, native Group-32 `FP8` DSA Lightning Indexer on `VmmSlab`, batched `c1..c8` full-prompt `mtp_history` `MTP-3` with adaptive MLE `p_hat` depth policy, `VmmSlab` GDP checkpoints, Split-K MQA, pre-warmed `B=1..8, K=2..4` Fork-Join CUDA Graphs, and zero-overhead CUDA-Graph-safe `.svec` activation steering; opt-in `R5` adds `--dense-mode nvfp4` with keep-attention `MXFP8`).
 - **Historical ledgers.** Per-sprint experiment logs and superseded intermediate ablations live on `autoresearch/qwen4-gb10`, `autoresearch/inkling2-gb10`, and `autoresearch/m5-nano-gb10`.
 
 ---
@@ -161,68 +161,73 @@ SPARKLES_DISABLE_VMM=1 SPARKLES_DSPARK_LEVIATHAN_SHAPE=0 ./build/sparkles_server
 
 ---
 
-## 4. Mistral 5 Nano (Sprint 8 certified)
+## 4. Mistral 5 Nano (Sprint 9 + Wave 9D certified)
 
-Measured on `models/Mistral-5-Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, `95.2B` total and `6.7B` active parameters, `--arch m5`, Tekken V15 tokenizer, and `default_min_p = 0.005`) at Sprint 8 (`ac6415c` on `origin/main`, `84c61a8` on `autoresearch/m5-nano-gb10`). Nano executes 44 merged layers built from 3-stream Wide Residual, 3-Householder GDP, NoPE MQA with a 4-head DSA Lightning Indexer (`topk = 2048`), 512-expert top-10 Shortcut Latent MoE with a shared expert and Clamped Squared-ReLU, batched `c1..c4` `mtp_history` MTP-3, and 30-layer Pixtral Vision.
+Measured on `models/Mistral-5-Nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, `95.2B` total and `6.7B` active parameters, `--arch m5`, Tekken V15 tokenizer, and `default_min_p = 0.005`) at Sprint 9 + Wave 9D (`0d7db6a` on `origin/main`, `b61b0a3` on `autoresearch/m5-nano-gb10`). Nano executes 44 merged layers built from 3-stream Wide Residual, 3-Householder GDP, NoPE MQA with a 4-head DSA Lightning Indexer (`topk = 2048`), 512-expert top-10 Shortcut Latent MoE with a shared expert and Clamped Squared-ReLU, batched `c1..c8` `mtp_history` MTP-3, and 30-layer Pixtral Vision.
 
-The zero-flag default server (`./build/sparkles_server --arch m5 --model models/Mistral-5-Nano --port 8080`) keeps routed experts in native zero-copy `MXFP4` (`46.22 GiB`), loads dense projections as native `qscale_weight` `MXFP8`, and runs Group-32 `FP8` KV cache (`dsa.fp8_kv_cache`) and the native Group-32 `FP8` DSA Lightning Indexer on zero-`-lcuda` `VmmSlab` demand-paged memory (`32K` to `256K`). It enables batched `c1..c4` full-prompt `mtp_history` `MTP-3` with Split-K MQA, pre-warmed dense and sparse `B=1..4, K=2..4` Fork-Join CUDA Graphs, and zero-overhead CUDA-Graph-safe `.svec` activation steering (`lazy_graph_captures = 0`, `5.45 s` load / `6.61 s` ready at `B=32, 4K`).
+The zero-flag default server (`M5_DENSE_FP8`, `./build/sparkles_server --arch m5 --model models/Mistral-5-Nano --port 8080`) keeps routed experts in native zero-copy `MXFP4` (`46.22 GiB`), loads dense projections as native `qscale_weight` `MXFP8`, evicts host page cache during load (`POSIX_FADV_DONTNEED` and close-time `MADV_DONTNEED`; `MemFree >= 53 GiB` and `Inactive(file) <= 0.86 GiB` with zero `NV_ERR_NO_MEMORY`), and runs Group-32 `FP8` KV cache (`dsa.fp8_kv_cache`) and the native Group-32 `FP8` DSA Lightning Indexer on zero-`-lcuda` `VmmSlab` demand-paged memory (`32K` to `256K`). It enables batched `c1..c8` full-prompt `mtp_history` `MTP-3` with an adaptive MLE `p_hat` depth policy, `VmmSlab`-backed GDP checkpoints, transactional EOS rollback, `ignore_eos` plumbing, Split-K MQA, pre-warmed dense and sparse `B=1..8, K=2..4` Fork-Join CUDA Graphs, and zero-overhead CUDA-Graph-safe `.svec` activation steering (`lazy_graph_captures = 0`, `5.45 s` load / `6.61 s` ready at `B=32, 4K`). Hardened opt-in `R5` (`--dense-mode nvfp4`) quantizes non-attention dense projections to `NVFP4` via `Nvfp4QuantQueue`, keeps full-attention projections in `MXFP8`, leaves native zero-copy `MXFP4` experts untouched, and cuts VRAM by `1.30 GiB`.
 
 ### Axis 1: Single-user decode and prefill (`c1`, `--no-vision`)
 
-Decode and verify pair 256-bit streaming Wide Residual (`k_wide_write_r3_bf16_v8`, reverse-order L2-resident `k_wide_read_rmsnorm_r3_bf16_v8_1pass`, and `k_clamped_relu2_inplace_v8` at `98.3%` GB10 DRAM speed-of-light), 0-ULP register-resident GDP kernels (`k_gdp_decode_t1_reg64`, `k_gdp_rec_2cta_reg32`, and `k_gdp_rms_norm_gated`), 256-bit `LDG.E.NA.ENL2.256` `T=1` and `T=4` `MXFP4` down-projection with unrolled `T=4` deduplication, and full-prompt `mtp_history` KV and `FP8` indexer population with true-trunk `h_final` verify refresh. Prefill combines SM121 `HMMA.16816` 2-term FlashAttention-2 MQA (dense `BQ=4, M=64` at `10.22x` and sparse DSA `BQ=1, M=16` at `6.07x`), `HMMA.16816` Group-32 `FP8` DSA indexer scoring (`8.51x`), zero-spill 3-stage `QMMA.SF` dense GEMMs, and 3-stage `cp.async` plus `REDG.E.ADD.F32x4` 2-term W4A4 `QMMA.SF.16864` MoE prefill.
+Decode and verify pair 256-bit streaming Wide Residual (`k_wide_write_r3_bf16_v8`, reverse-order L2-resident `k_wide_read_rmsnorm_r3_bf16_v8_1pass`, and `k_clamped_relu2_inplace_v8` at `98.3%` GB10 DRAM speed-of-light), Shared-Expert Fork-Join overlap with 0-ULP fused dual-input 256-bit wide-residual write (`k_wide_write_r3_bf16_v8_add_f32`, `0.00 GiB` extra VRAM), 0-ULP register-resident GDP kernels (`k_gdp_decode_t1_reg64`, `k_gdp_rec_2cta_reg32`, and `k_gdp_rms_norm_gated`), 256-bit `LDG.E.NA.ENL2.256` `T=1` and `T=4` `MXFP4` down-projection with unrolled `T=4` deduplication, and full-prompt `mtp_history` KV and `FP8` indexer population with true-trunk `h_final` verify refresh. Prefill combines zero-`-lcuda` Early-TMA (`UTMALDG`) 3-stage `128t` `QMMA.SF.16832` `MXFP8` dense GEMMs (`192` to `198 TF/s` vs `cuBLASLt` `178.7 TF/s`), 256-bit Belady L2 `BM=128` 2-term W4A4 `QMMA.SF.16864` MoE prefill, dense-window SDSA indexer skip, deterministic ascending-index SDSA tie-breaking (`max_abs = 0.000000` run-to-run at `T=4096`), SM121 `HMMA.16816` 2-term FlashAttention-2 MQA (dense `BQ=4, M=64` at `10.22x` and sparse DSA `BQ=1, M=16` at `6.07x`), and `HMMA.16816` Group-32 `FP8` DSA indexer scoring (`8.51x`).
 
 | Workload | Measured result | Notes |
 |---|---|---|
-| Server boot (`B=32, 4K`, `VmmSlab`) | `5.45 s` load / `6.61 s` ready | `62.54 GiB` peak UMA at `c32`, `lazy_graph_captures = 0` |
-| Pure AR `c1` (`--no-mtp`) | `40.69` to `41.61 tok/s` | `50.57 GiB` GPU alloc |
-| Standalone greedy `MTP-3` `c1` (`math`, `128t`) | `87.55 tok/s` | `76.5%` accept, `128/128` bit-exact vs Greedy AR, `52.34 GiB` GPU alloc |
-| Live serving `c1` `MTP-3` (`64t`) | `61.75` to `68.33 tok/s` aggregate | `77.15` to `87.12 tok/s` mean decode |
-| `512t` prefill (`--no-mtp`) | `2,744.1 tok/s` | SM121 `HMMA.16816` 2-term FlashAttention-2 MQA and 3-stage `QMMA.SF` dense prefill |
-| `2048t` prefill (`--no-mtp`) | `5,298.1 tok/s` | 3-stage `cp.async` + `REDG.E.ADD.F32x4` 2-term W4A4 `QMMA.SF.16864` MoE |
-| `4096t` prefill (`--no-mtp`) | `5,932.5 tok/s` | `HMMA.16816` dense (`10.22x`) and sparse (`6.07x`) MQA + FP8 DSA (`8.51x`) |
+| Server boot (`B=32, 4K`, `VmmSlab`) | `5.45 s` load / `6.61 s` ready | `62.54 GiB` peak UMA at `c32`, `MemFree >= 53 GiB` during load, `lazy_graph_captures = 0` |
+| Pure AR `c1` (`M5_DENSE_FP8`, `--no-mtp`) | `40.95 tok/s` | `50.57 GiB` GPU alloc |
+| Standalone greedy `MTP-3` `c1` (`M5_DENSE_FP8`, `math`, `128t`) | `76.63 tok/s` (up to `87.55 tok/s` at high accept) | `128/128` bit-exact vs Greedy AR |
+| Opt-in `R5` Pure AR `c1` (`--dense-mode nvfp4`, `--no-mtp`) | `52.53 tok/s` (`+28.7%`) | `49.27 GiB` GPU alloc (`-1.30 GiB` VRAM), keep-attention `MXFP8`, zero-copy native `MXFP4` experts untouched |
+| Opt-in `R5` greedy `MTP-3` `c1` (`--dense-mode nvfp4`) | `89.44 tok/s` math / `84.70 tok/s` code | `32/32` (`100.00%`) on full `hard-32` at `91.28 agg tok/s` |
+| `512t` prefill (`--no-mtp`) | `2,805.1 tok/s` | Early-TMA `128t` `QMMA.SF.16832` dense GEMM and dense-window SDSA skip |
+| `2048t` prefill (`--no-mtp`) | `5,737.6 tok/s` (`+8.6%` vs Sprint 8) | Early-TMA `128t` `MXFP8` dense GEMM and 256-bit Belady L2 `BM=128` MoE prefill |
+| `4096t` prefill (`--no-mtp`) | `6,279.6 tok/s` (`+6.9%` vs Sprint 8, `652.3 ms`) | `6,348` to `6,371 tok/s` GPU span; deterministic sparse prefill (`max_abs = 0.000000` run-to-run) |
 
 ### Axis 2: Long-context needles (`32K`, `128K`, and `256K`)
 
-Measured with `--max-batch 1 --no-vision` (`--max-ctx 131072` for `32K` and `128K`, `--max-ctx 262144` for `256K`) and active `MTP-3`. Both trunk attention and `MTP-3` run the native Group-32 `FP8` DSA Lightning Indexer on `VmmSlab` with `HMMA.16816` scoring (`8.51x`) and graph-safe multi-CTA 3-pass exact radix Top-K (`11+11+10` bits). All three context lengths pass `100%` exact passkey retrieval with `lazy_graph_captures = 0`.
+Measured with `--max-batch 1 --no-vision` (`--max-ctx 131072` for `32K` and `128K`, `--max-ctx 262144` for `256K`) and active `MTP-3`. Both trunk attention and `MTP-3` run the native Group-32 `FP8` DSA Lightning Indexer on `VmmSlab` with `HMMA.16816` scoring (`8.51x`), deterministic ascending-index tie-breaking, and graph-safe multi-CTA 3-pass exact radix Top-K (`11+11+10` bits). All three context lengths pass `100%` exact passkey retrieval with `lazy_graph_captures = 0`.
 
 | Context length | Prefill throughput (TTFT) | Active `MTP-3` decode | Memory and graph state |
 |---|---|---|---|
-| `32K` (`35,158t`) | `4,993.6 tok/s` (`7.04 s` TTFT) | `65.47 tok/s` (`50.7%` accept) | `54.92 GiB` GPU alloc, `lazy_graph_captures = 0`, exact passkey PASS |
-| `128K` (`126,257t`) | `4,103.0 tok/s` (`30.77 s` TTFT) | `70.48 tok/s` (`59.6%` accept) | `55.47 GiB` GPU alloc (`+0.75 GiB` `VmmSlab`) / `64.43 GiB` peak UMA, `lazy_graph_captures = 0`, exact passkey PASS |
-| `256K` (`249,906t`, `--max-ctx 262144`) | `3,162.3 tok/s` (`79.03 s` TTFT) | `60.97` to `64.44 tok/s` (`51.6%` to `57.3%` accept) | `58.28 GiB` GPU alloc (`+1.56 GiB` `VmmSlab`) / `69.76 GiB` peak UMA (`+42.24 GiB` headroom to `112.0 GiB` ceiling), `lazy_graph_captures = 0`, exact passkey PASS |
+| `32K` (`32,308t`) | `5,410.2 tok/s` (`5.97 s` TTFT, `+8.3%` vs Sprint 8) | `56.20` to `65.47 tok/s` | `54.87 GiB` GPU alloc, `lazy_graph_captures = 0`, exact passkey PASS |
+| `128K` (`125,923t`) | `4,359.7 tok/s` (`28.88 s` TTFT, `+6.3%` vs Sprint 8 / `3.99x` vs Sprint 5) | `56.53` to `70.48 tok/s` | `55.47 GiB` GPU alloc (`+0.83 GiB` `VmmSlab`), `lazy_graph_captures = 0`, exact passkey PASS |
+| `256K` (`249,906t`, Sprint 8D, `--max-ctx 262144`) | `3,162.3 tok/s` (`79.03 s` TTFT) | `60.97` to `64.44 tok/s` | `58.28 GiB` GPU alloc / `69.76 GiB` peak UMA (`+42.24 GiB` headroom to `112.0 GiB` ceiling), `lazy_graph_captures = 0`, exact passkey PASS |
 
 ### Axis 3: Live serving concurrency, disk KV, and Pixtral vision
 
-Live HTTP/SSE concurrency runs `sparkles_server --arch m5 --model models/Mistral-5-Nano --max-batch 32 --max-ctx 4096 --no-vision` (`64` completion tokens per request, `cached = 0`, `0` HTTP 5xx, `lazy_graph_captures = 0`, `62.54 GiB` peak UMA, `5.45 s` load / `6.61 s` ready). Low concurrency (`c1..c4`) runs batched `MTP-3` speculative serving with 0-ULP batched GDP verify (`k_m5_gdp_verify_batch_reg32`), adaptive `accept_ema`-driven `kd=2/3`, single-launch batched rollback and true-trunk `mtp_history` refresh, and pre-warmed `B=1..4, K=2..4` Fork-Join CUDA Graphs. Higher concurrency (`c5..c32`) switches to batched decode with 256-bit streaming Wide Residual (`98.3%` GB10 DRAM speed-of-light), software-pipelined `c16/c32` `HMMA.16816` dense projections and `lm_head` (`4.16x` `fc1_latent`, `3.17x` `k/v_proj`, `3.16x` `idx_k_proj`, `-21.2%` raw `c32` linear time), single-pass `HMMA.16816` MoE routing, and `MXFP4` MoE with `T <= 32` expert deduplication.
+Live HTTP/SSE concurrency runs `sparkles_server --arch m5 --model models/Mistral-5-Nano --max-batch 32 --max-ctx 4096 --no-vision` (`0` HTTP 5xx, `lazy_graph_captures = 0`, `62.54 GiB` peak UMA, `5.45 s` load / `6.61 s` ready). Batched `MTP-3` speculative serving now spans `c1..c8` with a depth-invariant MLE `p_hat` depth policy, `VmmSlab`-backed GDP checkpoints, 256-bit streaming single-launch rollback with true-trunk `mtp_history` refresh, transactional EOS rollback, 0-ULP batched GDP verify (`k_m5_gdp_verify_batch_reg32`), Shared-Expert Fork-Join overlap with 0-ULP fused dual-input wide-residual write, and pre-warmed `B=1..8, K=2..4` Fork-Join CUDA Graphs. Higher concurrency (`c9..c32`) switches to batched Fork-Join decode with 256-bit streaming Wide Residual (`98.3%` GB10 DRAM speed-of-light), software-pipelined `c16/c32` `HMMA.16816` dense projections and `lm_head`, single-pass `HMMA.16816` MoE routing, and `MXFP4` MoE with `T <= 32` expert deduplication.
 
 | Concurrency or subsystem | Measured result | Notes |
 |---|---|---|
-| Live HTTP/SSE `c1` (`64t`) | `61.75 tok/s` aggregate | `77.15 tok/s` mean decode (`61.75` to `68.33` agg / `77.15` to `87.12` mean decode across runs), `cached = 0`, `0` HTTP 5xx, `lazy_graph_captures = 0` |
-| Live HTTP/SSE `c2` (`64t`) | `99.16 tok/s` aggregate | `+45.8%` vs Sprint 7+8A; `61.03 tok/s` mean decode, batched `MTP-3` (`k3=21`) |
-| Live HTTP/SSE `c3` (`64t`) | `137.94 tok/s` aggregate | `54.30 tok/s` mean decode, batched `MTP-3` (`k2=7, k3=18`) |
-| Live HTTP/SSE `c4` (`64t`) | `150.51 tok/s` aggregate | `+30.0%` vs Sprint 7+8A; `44.43 tok/s` mean decode, batched `MTP-3` (`k2=16, k3=11`) |
-| Live HTTP/SSE `c8` (`64t`) | `181.42 tok/s` aggregate | `25.94 tok/s` mean decode, batched Fork-Join decode tier |
-| Live HTTP/SSE `c16` (`64t`) | `325.69 tok/s` aggregate | `+35.3%` vs Sprint 7+8A; `23.12 tok/s` mean decode, software-pipelined `HMMA.16816` dense and `lm_head` |
-| Live HTTP/SSE `c32` (`64t`) | `502.14 tok/s` aggregate | `+20.8%` vs Sprint 7+8A / `3.57x` vs Sprint 5 (`140.55 tok/s`); `18.92 tok/s` mean decode; `62.54 GiB` peak UMA |
+| Live HTTP/SSE `c1` | `57.2` to `61.8 tok/s` aggregate | `69` to `77 tok/s` decode, `0` HTTP 5xx, `lazy_graph_captures = 0` |
+| Live HTTP/SSE `c2` | `93.4` to `99.2 tok/s` aggregate | Batched `MTP-3` (`c1..c8` tier) |
+| Live HTTP/SSE `c3` | `112.4` to `137.9 tok/s` aggregate | Batched `MTP-3` (`c1..c8` tier) |
+| Live HTTP/SSE `c4` | `128.1` to `150.5 tok/s` aggregate | Batched `MTP-3` (`c1..c8` tier) |
+| Live HTTP/SSE `c6` | `174.02 tok/s` aggregate | `+28%` to `+36%` vs AR, `36.0 tok/s/user`, `63.1%` accept, batched `MTP-3` |
+| Live HTTP/SSE `c8` | `182.8` to `209.1 tok/s` aggregate | `+17%` to `+23%` vs AR, `30.0` to `31.5 tok/s/user`, batched `MTP-3` |
+| Live HTTP/SSE `c16` | `231.6` to `325.7 tok/s` aggregate | Batched Fork-Join decode with software-pipelined `HMMA.16816` dense and `lm_head` |
+| Live HTTP/SSE `c32` | `432.9` to `502.1 tok/s` aggregate | Batched Fork-Join decode tier, `62.54 GiB` peak UMA |
 | Disk prefix cache (`--kv-disk-dir`) | `100%` restart parity (`40.4 ms` restore) | Restored `1,146/1,183` cached tokens across server restart (`2.36x` faster TTFT); v2 checkpoint backward-compatible with v1 |
 | Pixtral Vision `504x504` (`30`-layer ViT) | `72.9 ms` | `cuBLASLt`, SM121 `HMMA.16816` `cp.async` tiled FlashAttention, persistent scratch arena |
 | Pixtral Vision `1036x1036` (`5,476` patches, `25.28 TFLOP`) | `351.9 ms` (`~72 TFLOPS`) | `test_m5_vision_e2e.py` ALL PASS: BF16 `56.04 GiB`, `--vision-fp8` MXFP8 `54.53 GiB` (`-1.505 GiB`) |
 
 ### Quality, stress, and five-tier QA certification
 
-- **Build and SASS.** `0` compiler warnings, `CALL.REL = 0`, `STACK:0 LOCAL:0`, and `0` `-lcuda` (`libcuda.so` `DT_NEEDED`) entries.
+- **Build, SASS, and determinism.** `0` compiler warnings, `CALL.REL = 0`, `0/377` kernels spilled (`STACK:0 LOCAL:0`), `0` `-lcuda` (`libcuda.so` `DT_NEEDED`) entries, and deterministic `T=4096` sparse prefill (`max_abs = 0.000000` run-to-run).
 - **Compute Sanitizer.** 4/4 tools clean (`memcheck --leak-check full`, `initcheck`, `synccheck`, and `racecheck`): `0` errors, `0` leaks, and `0` shared-memory hazards.
-- **Vectors, host, serving, and vision gates.** Golden logprob vectors pass `4/4` (`0.00000` KLMax, `make test-vectors-m5`). `test_m5_host` passes `10/10`, `tests/test_m5_serving.py` passes `9/9`, and `tests/test_m5_vision_e2e.py` passes all checks in both BF16 and `--vision-fp8` (`-1.505 GiB`).
-- **Curated `hard-smoke` and full `hard` suites.** `hard-smoke` (`12` items, `c=4` batched `MTP-3`) scores `12/12` (`100.00%`, McNemar `p=1.0000` vs the Sprint 4E reference in [`bench/baselines/m5_nano_hard_smoke.json`](../bench/baselines/m5_nano_hard_smoke.json)) at `103.70 agg tok/s` (`+42.8%` vs Sprint 7+8A `72.60 tok/s`, `2.66x` vs Sprint 4E `38.94 tok/s`, `60.69 GiB` peak UMA): `3/3` `mmlu_pro` (`129.95 tok/s`), `3/3` `olympiad_math` (`128.20 tok/s`), `3/3` `code_security` (`100.50 tok/s`), and `3/3` `livebench_reasoning` (`76.36 tok/s`). The full 32-item `hard` suite locked in [`bench/baselines/m5_nano_hard_36.json`](../bench/baselines/m5_nano_hard_36.json) scores `30/32` (`93.75%`) at `79.06 agg tok/s` (`61.79 GiB` peak UMA): `8/8` `mmlu_pro`, `8/8` `livebench_reasoning`, `8/8` `code_security`, and `6/8` `olympiad_math` (`0/30` wrong answers; both misses hit `max_tokens=1024` mid-derivation).
-- **OpenCode stress gates.** `opencode_stress` `burst` (`c=8`) passes `9/9` HARD-GATE at `56.85 tok/s` (`+19.8%` vs Sprint 6E `47.46 tok/s`, `219.6 s` wall `-26.2%`, `65.31 GiB` peak UMA). `opencode_stress` `256k` (`c=1`, `~216K` context) passes `1/1` session and `unittest` with `4/4` buried needles and Turn-2 arithmetic exact at `59.63 tok/s` decode (`70.55 GiB` peak UMA).
+- **Vectors, host, serving, and vision gates.** Golden logprob vectors pass `4/4` (`0.00000` KLMax, `make test-vectors-m5`). `tests/test_m5_host` passes `11/11` (including Tekken v15 tool argument replay hardening and special-token isolation), `tests/test_m5_serving.py` passes `11/11` (including transactional speculative EOS full-turn prefix cache hit and `ignore_eos=true` full-length generation), and `tests/test_m5_vision_e2e.py` passes all checks in both BF16 and `--vision-fp8` (`-1.505 GiB`).
+- **Curated `hard-smoke` and full `hard-32` suites.** On `hard-smoke` ([`bench/baselines/m5_nano_hard_smoke.json`](../bench/baselines/m5_nano_hard_smoke.json)), zero-flag `M5_DENSE_FP8` sustains `100.77` to `103.70 agg tok/s` (`McNemar p=1.0`, `3/3` at `c1`). On the full 32-item `hard` suite locked in [`bench/baselines/m5_nano_hard_36.json`](../bench/baselines/m5_nano_hard_36.json), hardened opt-in `R5` (`--dense-mode nvfp4`) scores `32/32` (`100.00%`) at `91.28 agg tok/s` (compared to Sprint 8 `M5_DENSE_FP8` `30/32` at `79.06 agg tok/s`).
+- **OpenCode stress gates.** `opencode_stress` `burst` (`c=8`) passes `9/9` HARD-GATE (`8/8` sessions and `unittest`, `86/86` valid tools, `0` HTTP 5xx, `0` parse errors, `0` leaks) at `16.85 tok/s` per-session decode (`+35.5%`), `58.53 tok/s` aggregate, and `8/8` Turn-2 prefix cache hits (`+38.2%` cached tokens). `opencode_stress` `256k` (`c=1`, `~216K` context) passes `1/1` session and `unittest` with `4/4` buried needles and Turn-2 arithmetic exact at `59.63 tok/s` decode (`70.55 GiB` peak UMA).
 
 ### Canonical Mistral 5 Nano CLI recipes
 
 ```bash
-# Zero-flag production server (MXFP4 experts, MXFP8 dense, FP8 KV + FP8 DSA indexer on VmmSlab, batched c1..c4 MTP-3, .svec steering, Pixtral vision)
+# Zero-flag production server (M5_DENSE_FP8, MXFP4 experts, FP8 KV + FP8 DSA on VmmSlab, batched c1..c8 MTP-3, .svec steering, Pixtral vision)
 ./build/sparkles_server --arch m5 --model models/Mistral-5-Nano --port 8080
 
-# High-concurrency text server (c1..c4 batched MTP-3 and c5..c32 Fork-Join graph tiering)
+# Hardened opt-in R5 server (--dense-mode nvfp4, keep-attention MXFP8, -1.30 GiB VRAM, 52.53 tok/s AR / 89.44 tok/s math MTP-3)
+./build/sparkles_server --arch m5 --model models/Mistral-5-Nano --dense-mode nvfp4 --port 8080
+
+# High-concurrency text server (c1..c8 batched MTP-3 and c9..c32 Fork-Join graph tiering)
 ./build/sparkles_server --arch m5 --model models/Mistral-5-Nano \
   --max-batch 32 --max-ctx 4096 --no-vision
 
@@ -234,9 +239,11 @@ Live HTTP/SSE concurrency runs `sparkles_server --arch m5 --model models/Mistral
 ./build/sparkles_server --arch m5 --model models/Mistral-5-Nano \
   --kv-disk-dir /var/cache/sparkles_m5_kv --vision-fp8
 
-# Standalone CLI benchmarks: zero-flag MTP-3 and plain AR (--no-mtp)
+# Standalone CLI benchmarks: zero-flag MTP-3, opt-in R5 NVFP4, and plain AR (--no-mtp)
 ./build/m5_engine --model models/Mistral-5-Nano --no-vision \
   --token-ids-file prompt_ids.txt --max-tokens 128 --bench-json bench_m5_mtp.json
+./build/m5_engine --model models/Mistral-5-Nano --no-vision --dense-mode nvfp4 \
+  --token-ids-file prompt_ids.txt --max-tokens 128 --bench-json bench_m5_r5.json
 ./build/m5_engine --model models/Mistral-5-Nano --no-vision --no-mtp \
   --token-ids-file prompt_ids.txt --max-tokens 128 --bench-json bench_m5_ar.json
 ```
