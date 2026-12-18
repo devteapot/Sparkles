@@ -528,6 +528,8 @@ struct ActiveRequest {
     uint64_t                       domain_hash       = 0ull; /* First 64 tokens (4 KV pages) */
     uint32_t                       bypass_count      = 0u;
     double                         enqueue_ts        = 0.0;
+    double                         first_token_ts    = 0.0; /* mono_sec() when first decode token emitted */
+    bool                           has_first_token   = false;
 
     /* Resolved effective token sequence (may differ from spec.prompt_tokens on byte/visible suffix hit) */
     std::vector<int32_t>           effective_tokens;
@@ -2390,6 +2392,10 @@ struct SparklesScheduler::Impl {
 
         /* Emit first generated token (note: first_tok has NOT been fed back into model yet!) */
         ar.generated_count = 1u;
+        if (!ar.has_first_token) {
+            ar.has_first_token = true;
+            ar.first_token_ts  = now;
+        }
         ar.generated_tokens.push_back(first_tok);
         ar.cur_token = first_tok;
         observe_phase_token(ar, first_tok);
@@ -3652,10 +3658,44 @@ struct SparklesScheduler::Impl {
 
     void update_stats_snapshot() {
         uint32_t dec = 0u, pref = 0u, idle = 0u;
+        const double now = mono_sec();
+        /* Build per-slot telemetry outside stats_mu into a thread-local scratch vector
+         * (zero steady-state allocations, race-free even if flush_disk_cache/clear_caches
+         * is invoked from another thread), then swap into stats.slots under stats_mu. */
+        thread_local std::vector<SlotSnapshot> slot_scratch;
+        slot_scratch.clear();
         for (const Slot& sl : slots) {
-            if (sl.state == SlotState::DECODING)   ++dec;
-            if (sl.state == SlotState::PREFILLING) ++pref;
-            if (sl.state == SlotState::IDLE)       ++idle;
+            if (sl.state == SlotState::DECODING)        ++dec;
+            else if (sl.state == SlotState::PREFILLING) ++pref;
+            else if (sl.state == SlotState::IDLE)       ++idle;
+            if (sl.state == SlotState::FREE) continue;
+            SlotSnapshot snap{};
+            snap.slot_id  = (int)sl.slot_id;
+            snap.state    = (sl.state == SlotState::PREFILLING) ? 1 :
+                            (sl.state == SlotState::DECODING)   ? 2 :
+                            (sl.state == SlotState::IDLE)       ? 3 : 0;
+            snap.kv_pages = (int)sl.pages.size();
+            if (sl.req) {
+                const ActiveRequest& ar = *sl.req;
+                snap.request_id       = ar.id;
+                snap.prompt_tokens    = (int)ar.effective_tokens.size();
+                snap.prefill_done     = (int)ar.prefill_offset;
+                snap.cached_tokens    = (int)ar.cached_tokens;
+                snap.generated_tokens = (int)ar.generated_count;
+                snap.max_tokens       = (int)ar.spec.max_tokens;
+                const double elapsed_sec = now - ar.enqueue_ts;
+                snap.elapsed_ms = elapsed_sec * 1000.0;
+                if (ar.has_first_token) {
+                    snap.ttft_ms = (ar.first_token_ts - ar.enqueue_ts) * 1000.0;
+                    if (ar.generated_count > 0u) {
+                        const double denom_sec = (ar.generated_count > 1u)
+                            ? (now - ar.first_token_ts)
+                            : elapsed_sec;
+                        snap.decode_tok_s = (double)ar.generated_count / std::max(0.001, denom_sec);
+                    }
+                }
+            }
+            slot_scratch.push_back(snap);
         }
         uint32_t prot_ckpts = 0u;
         for (const auto& cp : checkpoints) {
@@ -3670,6 +3710,7 @@ struct SparklesScheduler::Impl {
         stats.kv_pages_used                = page_pool.used_pages;
         stats.prefix_checkpoints           = (uint32_t)checkpoints.size();
         stats.protected_prefix_checkpoints = prot_ckpts;
+        stats.slots.swap(slot_scratch);
     }
 
     bool has_work_unlocked() {
@@ -3931,11 +3972,40 @@ void SparklesScheduler::flush_disk_cache() {
     impl_->update_stats_snapshot();
 }
 
-SchedulerStats SparklesScheduler::stats() {
+SchedulerStats SparklesScheduler::stats(bool include_slots) {
     SchedulerStats out{};
     {
         std::lock_guard<std::mutex> lk(impl_->stats_mu);
-        out = impl_->stats;
+        if (include_slots) {
+            out = impl_->stats;
+        } else {
+            const SchedulerStats& src = impl_->stats;
+            out.active_slots                 = src.active_slots;
+            out.decoding_slots               = src.decoding_slots;
+            out.prefilling_slots             = src.prefilling_slots;
+            out.idle_warm_slots              = src.idle_warm_slots;
+            out.kv_pages_total               = src.kv_pages_total;
+            out.kv_pages_used                = src.kv_pages_used;
+            out.prefix_checkpoints           = src.prefix_checkpoints;
+            out.protected_prefix_checkpoints = src.protected_prefix_checkpoints;
+            out.prefix_cache_hits            = src.prefix_cache_hits;
+            out.visible_cache_hits           = src.visible_cache_hits;
+            out.slot_affinity_hits           = src.slot_affinity_hits;
+            out.prefix_coalesce_hits         = src.prefix_coalesce_hits;
+            out.total_cached_tokens          = src.total_cached_tokens;
+            out.total_requests               = src.total_requests;
+            out.total_prefill_tokens         = src.total_prefill_tokens;
+            out.total_decode_tokens          = src.total_decode_tokens;
+            out.spec_dflash2_steps           = src.spec_dflash2_steps;
+            out.spec_batch_mtp_steps         = src.spec_batch_mtp_steps;
+            out.spec_batch_mtp_k1_steps      = src.spec_batch_mtp_k1_steps;
+            out.spec_batch_mtp_k2_steps      = src.spec_batch_mtp_k2_steps;
+            out.spec_batch_mtp_k3_steps      = src.spec_batch_mtp_k3_steps;
+            out.spec_drafted_tokens          = src.spec_drafted_tokens;
+            out.spec_accepted_tokens         = src.spec_accepted_tokens;
+            out.mixed_piggyback_waves        = src.mixed_piggyback_waves;
+            out.mixed_piggyback_decode_tokens = src.mixed_piggyback_decode_tokens;
+        }
     }
     {
         std::lock_guard<std::mutex> lk(impl_->q_mu);
