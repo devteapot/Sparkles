@@ -52,7 +52,7 @@ make test-serving                # build/test_serving_engine (28/28: scheduler, 
 ./build/test_qwen4_vision        # Qwen4 BF16 and --vision-fp8 ViT parity and VisionEmbedCache
 ./build/test_dspark_parity       # Inkling-2-Mini DSpark parity
 ./build/test_inkling2_vision     # Inkling-2-Mini BF16 and --vision-fp8 ViT parity
-make test-m5                     # build/test_m5_host + tests/test_m5_reference.py FP64 oracle + build/test_m5_parity (Sprint 5 certified)
+make test-m5                     # build/test_m5_host + tests/test_m5_reference.py FP64 oracle + build/test_m5_parity (Sprint 6 certified)
 ```
 
 Run NVIDIA Compute Sanitizer on every touched CUDA kernel before release. When running CUDA 13.0 `compute-sanitizer` on CUDA 13.5 binaries on DGX Spark GB10, set `LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`.
@@ -100,7 +100,7 @@ make test-vectors ARCH=qwen4 MODEL=models/qwen4_recipe_b_plus_h2.q4gb10
 
 - `make test-vectors-qwen4` checks `build/qwen4_engine` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`) against `tests/test-vectors/qwen4/local-golden.vec.json` (`4/4` PASS, `0.00000` diff and KL).
 - `make test-vectors-inkling2` checks `build/inkling2_engine` (`--dense-int8 --kv-fp8`) against `tests/test-vectors/inkling2/local-golden.vec.json` (`4/4` PASS, `0.00000` diff and KL).
-- `make test-vectors-m5` checks `build/m5_engine` (`--no-vision` default `M5_VEC_FLAGS`) against `tests/test-vectors/m5/local-golden.vec.json` (`4/4` PASS, `0.00000` diff and KL). Recapture when intentionally changing numerics with `python3 tests/test_logprob_vectors.py --capture --arch m5 --model models/Mistral-5-Nano --extra-args "--no-vision" --out tests/test-vectors/m5/local-golden.vec.json`.
+- `make test-vectors-m5` checks `build/m5_engine` (`--no-vision` default `M5_VEC_FLAGS`) against `tests/test-vectors/m5/local-golden.vec.json` (`4/4` PASS, `0.00000` KLMax). Recapture when intentionally changing numerics with `python3 tests/test_logprob_vectors.py --capture --arch m5 --model models/Mistral-5-Nano --extra-args "--no-vision" --out tests/test-vectors/m5/local-golden.vec.json`.
 
 ## Tier 4: Curated hard capability evaluation
 
@@ -128,7 +128,7 @@ Locked GB10 `hard-smoke` baselines (`12` items, greedy `temperature = 0.0`, `--r
 |---|---:|---:|---:|---:|---:|---:|
 | Qwen4-35B-A3B `v1.9.0` (`bench/baselines/qwen4_v1_8_0_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `257.3 agg tok/s` (`6.906 a/r`) |
 | Inkling-2-Mini Sprint 11 (`bench/baselines/inkling2_sprint10c_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `70.6 agg tok/s` |
-| Mistral 5 Nano Sprint 5 (`bench/baselines/m5_nano_hard_smoke.json`) | `3/3` | `3/3` | `2/3` | `3/3` | `11/12` (`91.67%`) | `38.94 agg tok/s` |
+| Mistral 5 Nano Sprint 6 (`bench/baselines/m5_nano_hard_smoke.json`) | `3/3` | `3/3` | `3/3` | `3/3` | `12/12` (`100%`) | `77.90 agg tok/s` (`2.00x` vs Sprint 4E) |
 
 For full paired comparisons against locked baselines in `bench/baselines/`, run `tools/eval_suite.py` with `--compare-baseline` and `--rex`.
 
@@ -159,11 +159,11 @@ Mistral 5 Nano live suites:
 # 9/9 live serving certification: /health, [THINK] separation, SSE, prefix cache, c4 wave, Mistral V15 tools
 python3 tests/test_m5_serving.py --server build/sparkles_server --model models/Mistral-5-Nano
 
-# Multimodal Pixtral vision E2E in both BF16 and --vision-fp8 MXFP8 modes (-1.505 GiB VRAM)
+# Multimodal Pixtral vision E2E in both BF16 (56.04 GiB) and --vision-fp8 MXFP8 (54.53 GiB, -1.505 GiB) modes
 python3 tests/test_m5_vision_e2e.py --server-bin build/sparkles_server --model models/Mistral-5-Nano
 ```
 
-Mistral 5 Nano Sprint 5 also certifies `3/3` exact passkey retrieval across `8K`, `32K`, and `128K` context (`+0.73 GiB` `VmmSlab` commit, `66.84 GiB` peak UMA), `100%` `--kv-disk-dir` cold-restart parity (`40.4 ms` restore), and `c1` to `c32` concurrent HTTP/SSE serving (`140.55 tok/s` aggregate at `c32`, `63.17 GiB` peak UMA, `lazy_graph_captures == 0`).
+Mistral 5 Nano Sprint 6 certifies `2/2` (`100%`) active-`MTP-3` exact passkey retrieval at `32K` (`3,798.3 tok/s` prefill, `59.19 tok/s` MTP-3, `62.43 GiB` peak UMA) and `128K` (`2,801.2 tok/s` prefill, `56.59 tok/s` MTP-3, `+0.617 GiB` `VmmSlab` commit, `62.81 GiB` peak UMA, `lazy_graph_captures == 0`). Live serving certifies `100%` `--kv-disk-dir` cold-restart parity (`40.4 ms` restore) and `c1` to `c32` HTTP/SSE concurrency (`383.50 tok/s` aggregate at `c32`, `2.73x` vs Sprint 5, `61.69 GiB` peak UMA, `0` HTTP 5xx, `lazy_graph_captures == 0`). OpenCode stress certifies `burst` (`c=8`, `9/9` HARD-GATE PASS, `8/8` sessions and `unittest`, `85/85` valid tools, `0` HTTP 5xx, `65.70 GiB` peak UMA) and `128K` (`c=1`, `2/2` sessions and `unittest` PASS, `6/6` buried needles exact at `46.9` to `50.1 tok/s` at `102K` context).
 
 Every live serving test must finish with `lazy_graph_captures == 0`, `0` HTTP 5xx errors, `0` tool-call JSON parse errors, and clean `SIGTERM` shutdown with exit code `0`.
 

@@ -9,7 +9,7 @@ Sparkles is a zero-dependency C++17 and CUDA 13.5 inference engine and unified H
 
 - **Qwen4-35B-A3B (`--arch qwen4`).** 40-layer hybrid Gated DeltaNet and Qwen Sparse Attention MoE (`21.7 GB` Block-16 GPTQ NVFP4 checkpoint), 1M context on zero-`-lcuda` CUDA VMM demand-paged KV, 27-layer CUDA vision encoder with 3D M-RoPE, lossless Leviathan sampled and chained DFlash2, adaptive batched MTP-1 to MTP-3, 1-pass Top-20 GPU sampler, disk-persisted prefix caching, and runtime `.svec` activation steering. Weights: [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B), [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
 - **Inkling-2-Mini (`--arch inkling2`).** 30B-A3B looped hybrid Sliding-Window and Full Attention MoE (`24` physical layers run as `48` logical layers with NVFP4 and MXFP8 experts), 1M-ready CUDA VMM demand-paged Full, SWA, and DSpark KV, 23-layer CUDA vision encoder, lossless Leviathan sampled DSpark NVFP4 drafter, Group-32 FP8 KV cache, 1-pass Top-20 GPU sampler, and disk-persisted prefix caching. Weights: `thinkingmachines/Inkling-2-Mini`.
-- **Mistral 5 Nano and Flash (`--arch m5`).** 95.2B-A6.7B Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and 422B-A24B Flash (`NemotronShortcut` architecture). Nano runs 44 merged layers with 3-stream Wide Residual, 3-Householder Gated DeltaProduct (GDP), NoPE MQA with 4-head DSA Lightning Indexer (`topk = 2048`), 512-expert top-10 Shortcut Latent MoE with a shared expert and Clamped Squared-ReLU, native zero-copy MXFP4 routed experts (`46.22 GiB`), native `qscale_weight` MXFP8 dense projections, Group-32 FP8 KV cache (`dsa.fp8_kv_cache`) on `VmmSlab`, Fork-Join CUDA Graphs, greedy and Leviathan stochastic MTP-3 with SuffixIndex, a 30-layer Pixtral vision encoder, Tekken V15 tokenizer, and `default_min_p = 0.005`.
+- **Mistral 5 Nano and Flash (`--arch m5`).** 95.2B-A6.7B Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and 422B-A24B Flash (`NemotronShortcut` architecture). Nano runs 44 merged layers with 3-stream Wide Residual, 3-Householder Gated DeltaProduct (GDP), NoPE MQA with a native Group-32 FP8 4-head DSA Lightning Indexer (`topk = 2048`) on `VmmSlab`, 512-expert top-10 Shortcut Latent MoE with a shared expert and Clamped Squared-ReLU, native zero-copy MXFP4 routed experts (`46.22 GiB`), native `qscale_weight` MXFP8 dense projections, Group-32 FP8 KV cache (`dsa.fp8_kv_cache`) on `VmmSlab`, greedy and Leviathan stochastic MTP-3 with Split-K MQA, pre-warmed dense and sparse Fork-Join CUDA Graphs (`lazy_graph_captures = 0`), SuffixIndex, a 30-layer Pixtral vision encoder, Tekken V15 tokenizer, and `default_min_p = 0.005`.
 
 ## Headline performance on DGX Spark GB10
 
@@ -19,7 +19,7 @@ Measured uncontested on NVIDIA DGX Spark GB10 (`sm_121a`, 48 SMs, 119.6 GiB unif
 |---|---|---|---|---|---|
 | **Qwen4-35B-A3B** (`Q4GB10 H2`, `21.7 GB`) | `81.61` plain (`81.3%` DRAM); `161.1` greedy DFlash2 (6-domain mean); `151.24` sampled `T=0.7 k=20` | `c4` `337.70` code / `698.84` JSON; `B=32` `1,809.40` (`4K`) / `1,703.48` (`8K`); `c32` SSE `949.28` `code_json` / `739.28` `mixed6` | `7,535` (`4K`) / `7,665` (`8K`) / `7,115` (`128K`) W4A16; `7,844` / `8,195` / `7,803` opt-in `nvfp4_2term` | `50.88 GB` (`1M c32`), `46.15 GB` (`128K c1`), `~3.5 s` warm (`18.3 s` cold) | `88.37%` (`304/344`) paired vs `86.63%` BF16; `11/12` `hard-smoke`; `1M` `4/4` needles PASS |
 | **Inkling-2-Mini** (`--kv-fp8 --dense-int8 --dspark-nvfp4`) | `70.0` code/JSON, `53.2` mixed (Leviathan sampled `T=0.7 k=20`); `81.2` at `8K` | `c32` greedy `959.5` agg (`1,122.6` dec_agg); `c16` sampled `300.9` code/JSON; `c32` sampled `478.0` mixed | `2,754` (`8K`) / `2,595` (`32K`) / `2,013` (`128K`) | `20.37 GB` (`c32 @ 16K`, `-13.12 GB` VMM); `20.38 GB` (`c32 @ 1M`, `614.66 GiB` VA) | `11/12` (`91.67%`) `hard-smoke`; `12/12` needles (`8K` to `256K`); `4/4` `opencode_stress` |
-| **Mistral 5 Nano** (`95.2B-A6.7B`, zero-flag default) | `39.34` AR (`83.4%` DRAM); `59.99` to `60.8` greedy MTP-3 (`64/64` bit-exact); `61.14` sampled `T=1.0 min_p=0.005` | `c4` `108.80`; `c8` `117.03`; `c16` `133.04`; `c32` `140.55` agg (`lazy_graph_captures = 0`) | `2,284.5` (`512t`); `3,583.3` (`2048t`, `3,620.1` warm) | `50.57` to `52.36 GiB` GPU, `4.08 s` AR / `~5.0 s` MTP-3 (`7.8 s` server ready) | `11/12` (`91.67%`) `hard-smoke`; `4/4` vectors (`0.00000` KL); `8K`/`32K`/`128K` `3/3` needles; `9/9` serving + Vision E2E |
+| **Mistral 5 Nano** (`95.2B-A6.7B`, zero-flag default) | `40.43` AR (`50.57 GiB`); `50.86` greedy MTP-3 (`128/128` bit-exact, `92.25` at `2300t`); `46.76` to `61.14` sampled `T=0.7 min_p=0.005` (`77.90` on `hard-smoke`) | `c1` `51.25`; `c2` `66.85`; `c4` `112.20`; `c8` `170.23`; `c16` `262.98`; `c32` `383.50` agg (`2.73x` vs Sprint 5, `lazy_graph_captures = 0`) | `2,562.2` (`512t`); `4,445.5` (`2048t`); `4,674.3` (`4096t`, `+30.7%`); `3,798.3` (`32K`); `2,801.2` (`128K`) | `~5.3 s` warm load (`53.78 GiB` at `B=32, 4K` `VmmSlab`); `61.69 GiB` peak UMA (`c32`) | `12/12` (`100%`) `hard-smoke` (`77.90 tok/s`); `4/4` vectors (`0.00000` KLMax); `32K`/`128K` `2/2` MTP-3 needles (`59.19`/`56.59 tok/s`); `opencode_stress` `9/9` burst + `128K` PASS; `9/9` serving + Vision E2E |
 
 ## Quickstart
 
@@ -63,8 +63,8 @@ For Inkling-2-Mini (`models/Inkling-2-Mini`) and Mistral 5 Nano (`models/Mistral
 ./build/sparkles_server --arch inkling2 --model models/Inkling-2-Mini \
   --kv-fp8 --dense-int8 --dspark-nvfp4 --kv-disk-dir /var/cache/sparkles_ink2_kv
 
-# Mistral 5 Nano zero-flag server (native MXFP4 experts, MXFP8 dense, FP8 KV, MTP-3, Pixtral vision)
-./build/sparkles_server --arch m5 --model models/Mistral-5-Nano
+# Mistral 5 Nano zero-flag server (MXFP4 experts, MXFP8 dense, FP8 KV + FP8 DSA indexer on VmmSlab, MTP-3, Pixtral vision)
+./build/sparkles_server --arch m5 --model models/Mistral-5-Nano --port 8080
 ```
 
 `--arch auto` (default) inspects the `--model` path and selects the matching backend. The server exposes OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`, Anthropic `/v1/messages`, and `/health`.
@@ -114,7 +114,7 @@ make test-quality-smoke BASE_URL=http://127.0.0.1:8080 ARCH=qwen4
 - `main`: Production CUDA backends (`qwen4`, `inkling2`, `m5`), unified `sparkles_server`, shared tools (`tools/`), locked evaluation baselines (`bench/baselines/`), and the 5-tier QA suite (`tests/`, `docs/TESTING.md`).
 - `autoresearch/qwen4-gb10`: Qwen4-35B-A3B autoresearch protocol, full BF16 oracle and quantization research logs, CompileIQ tuning reports, and historical sprint ledgers (`v1.9.0` tag).
 - `autoresearch/inkling2-gb10`: Inkling-2-Mini autoresearch protocol, Hugging Face oracle scripts, long-context benchmark scripts, and sprint ledgers.
-- `autoresearch/m5-nano-gb10`: Mistral 5 Nano autoresearch protocol, profiling scripts, and Sprint 1 to 5 experiment ledger (`results_m5.tsv`).
+- `autoresearch/m5-nano-gb10`: Mistral 5 Nano autoresearch protocol, profiling scripts, and Sprint 1 to 6 experiment ledger (`results_m5.tsv`).
 
 ## Documentation map
 
