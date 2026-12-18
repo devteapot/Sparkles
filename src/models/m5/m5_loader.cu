@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -774,22 +775,422 @@ private:
     std::vector<QuantMxfp8Strip> strips_;
 };
 
+/* ============================================================================
+ * Offset-Sorted Multi-Threaded NVFP4 Quantization Queue (Opt-In --dense-mode nvfp4)
+ *
+ * Streams native BF16/F16/F32 dense projections (including permuted Mistral-native
+ * GDP in_proj strips) in sequential shard/file-offset order through a bounded pinned
+ * host ring into a single reusable GPU staging buffer, then quantizes each matrix
+ * once on GPU via launch_quantize_bf16_to_nvfp4() so global scale_2 is exact.
+ * ============================================================================ */
+
+struct QuantNvfp4Strip {
+    const StTensorInfo* w_info       = nullptr;
+    uint32_t            src_row_off  = 0u;
+    uint32_t            dst_row_off  = 0u;
+    uint32_t            nrows        = 0u;
+    size_t              w_file_off   = 0u;
+    size_t              w_bf16_bytes = 0u;
+    size_t              buf_off      = 0u;
+    size_t              dst_byte_off = 0u;
+};
+
+struct QuantNvfp4Matrix {
+    uint32_t                     rows            = 0u;
+    uint32_t                     cols            = 0u;
+    uint8_t*                     dst_packed      = nullptr;
+    uint8_t*                     dst_scale       = nullptr;
+    float*                       dst_scale2_host = nullptr;
+    uint32_t                     sort_shard      = 0u;
+    size_t                       sort_off        = 0u;
+    std::vector<QuantNvfp4Strip> strips;
+};
+
+class Nvfp4QuantQueue {
+public:
+    size_t begin_matrix(uint32_t rows,
+                        uint32_t cols,
+                        uint8_t* dst_packed,
+                        uint8_t* dst_scale,
+                        float* dst_scale2_host) {
+        QuantNvfp4Matrix mat{};
+        mat.rows            = rows;
+        mat.cols            = cols;
+        mat.dst_packed      = dst_packed;
+        mat.dst_scale       = dst_scale;
+        mat.dst_scale2_host = dst_scale2_host;
+        matrices_.push_back(std::move(mat));
+        return matrices_.size() - 1u;
+    }
+
+    void add_strip(size_t mat_id,
+                   const StTensorInfo* w_info,
+                   uint32_t src_row_off,
+                   uint32_t dst_row_off,
+                   uint32_t nrows) {
+        if (mat_id >= matrices_.size() || !w_info || nrows == 0u) return;
+        QuantNvfp4Matrix& mat = matrices_[mat_id];
+        if (mat.cols == 0u || (mat.cols % 16u) != 0u) return;
+        const size_t bf16_row_bytes = (size_t)mat.cols * sizeof(uint16_t);
+        const size_t src_elem_b     = st_dtype_bytes(w_info->dtype);
+        const uint32_t max_rows     = std::max<uint32_t>(1u, static_cast<uint32_t>(kBulkMaxChunkBytes / bf16_row_bytes));
+
+        uint32_t off = 0u;
+        while (off < nrows) {
+            const uint32_t step = std::min(max_rows, nrows - off);
+            QuantNvfp4Strip st{};
+            st.w_info       = w_info;
+            st.src_row_off  = src_row_off + off;
+            st.dst_row_off  = dst_row_off + off;
+            st.nrows        = step;
+            st.w_file_off   = w_info->data_off + (size_t)st.src_row_off * mat.cols * src_elem_b;
+            st.w_bf16_bytes = (size_t)step * bf16_row_bytes;
+            st.dst_byte_off = (size_t)st.dst_row_off * bf16_row_bytes;
+            mat.strips.push_back(st);
+            off += step;
+        }
+    }
+
+    void add_matrix(const StTensorInfo* w_info,
+                    uint32_t rows,
+                    uint32_t cols,
+                    uint8_t* dst_packed,
+                    uint8_t* dst_scale,
+                    float* dst_scale2_host) {
+        if (!w_info || rows == 0u || cols == 0u || (cols % 16u) != 0u || !dst_packed || !dst_scale) return;
+        const size_t mid = begin_matrix(rows, cols, dst_packed, dst_scale, dst_scale2_host);
+        add_strip(mid, w_info, 0u, 0u, rows);
+    }
+
+    bool flush(const M5SafetensorsReader& r, cudaStream_t stream) {
+        if (matrices_.empty()) return true;
+
+        /* 1. Sort strips inside each matrix and sort matrices by (shard_idx, file_offset) */
+        size_t max_mat_bf16_bytes = 0u;
+        for (QuantNvfp4Matrix& mat : matrices_) {
+            if (mat.strips.empty()) continue;
+            std::sort(mat.strips.begin(), mat.strips.end(), [](const QuantNvfp4Strip& a, const QuantNvfp4Strip& b) {
+                if (a.w_info->shard_idx != b.w_info->shard_idx) return a.w_info->shard_idx < b.w_info->shard_idx;
+                return a.w_file_off < b.w_file_off;
+            });
+            mat.sort_shard = mat.strips.front().w_info->shard_idx;
+            mat.sort_off   = mat.strips.front().w_file_off;
+            max_mat_bf16_bytes = std::max(max_mat_bf16_bytes, (size_t)mat.rows * mat.cols * sizeof(uint16_t));
+        }
+        std::sort(matrices_.begin(), matrices_.end(), [](const QuantNvfp4Matrix& a, const QuantNvfp4Matrix& b) {
+            if (a.sort_shard != b.sort_shard) return a.sort_shard < b.sort_shard;
+            return a.sort_off < b.sort_off;
+        });
+
+        /* 2. Coalesce consecutive native-BF16 strips per matrix into <= 16 MiB read chunks */
+        struct N4Chunk {
+            size_t   mat_idx        = 0u;
+            uint32_t shard_idx      = 0u;
+            bool     direct_bf16    = false;
+            size_t   file_start     = 0u;
+            size_t   read_bytes     = 0u;
+            size_t   strip_begin    = 0u;
+            size_t   strip_end      = 0u;
+            bool     finish_matrix  = false;
+        };
+        std::vector<N4Chunk> chunks;
+        chunks.reserve(matrices_.size() * 4u);
+        size_t max_chunk_bytes = 0u;
+
+        for (size_t mi = 0u; mi < matrices_.size(); ++mi) {
+            QuantNvfp4Matrix& mat = matrices_[mi];
+            if (mat.strips.empty()) continue;
+            for (size_t i = 0u; i < mat.strips.size(); ) {
+                N4Chunk ch{};
+                ch.mat_idx     = mi;
+                ch.shard_idx   = mat.strips[i].w_info->shard_idx;
+                ch.direct_bf16 = (mat.strips[i].w_info->dtype == StDtype::BF16);
+                ch.file_start  = mat.strips[i].w_file_off;
+                ch.strip_begin = i;
+
+                size_t ch_end = mat.strips[i].w_file_off + mat.strips[i].w_bf16_bytes;
+                mat.strips[i].buf_off = 0u;
+                ++i;
+
+                if (ch.direct_bf16) {
+                    while (i < mat.strips.size() &&
+                           mat.strips[i].w_info->dtype == StDtype::BF16 &&
+                           mat.strips[i].w_info->shard_idx == ch.shard_idx) {
+                        const size_t op_start = mat.strips[i].w_file_off;
+                        const size_t op_end   = op_start + mat.strips[i].w_bf16_bytes;
+                        const size_t gap      = (op_start > ch_end) ? (op_start - ch_end) : 0u;
+                        const size_t new_end  = std::max(ch_end, op_end);
+                        if (((op_start - ch.file_start) & 1u) != 0u) break;
+                        if (gap > kBulkMaxGapBytes || (new_end - ch.file_start) > kBulkMaxChunkBytes) break;
+                        mat.strips[i].buf_off = op_start - ch.file_start;
+                        ch_end = new_end;
+                        ++i;
+                    }
+                }
+
+                ch.read_bytes    = ch.direct_bf16 ? (ch_end - ch.file_start) : mat.strips[ch.strip_begin].w_bf16_bytes;
+                ch.strip_end     = i;
+                ch.finish_matrix = (i == mat.strips.size());
+                max_chunk_bytes  = std::max(max_chunk_bytes, ch.read_bytes);
+                chunks.push_back(ch);
+            }
+        }
+        if (chunks.empty()) {
+            matrices_.clear();
+            return true;
+        }
+
+        /* 3. Allocate reusable GPU staging + scale2 array + pinned host ring (RAII cleaned) */
+        struct N4Slot {
+            uint8_t*    buf = nullptr;
+            cudaEvent_t ev  = nullptr;
+        };
+        const size_t slot_bytes  = std::max<size_t>(max_chunk_bytes, 4096u);
+        const size_t num_slots   = std::min<size_t>(kBulkRingSlots, chunks.size());
+        const size_t num_threads = std::min<size_t>(kBulkReaderThreads, chunks.size());
+
+        uint8_t* d_bf16_stage = nullptr;
+        float*   d_s2_arr     = nullptr;
+        std::vector<N4Slot> slots(num_slots);
+
+        struct N4Guard {
+            uint8_t*& d_stage;
+            float*&   d_s2;
+            std::vector<N4Slot>& sl;
+            ~N4Guard() {
+                if (d_stage) cudaFree(d_stage);
+                if (d_s2)    cudaFree(d_s2);
+                for (N4Slot& x : sl) {
+                    if (x.ev)  cudaEventDestroy(x.ev);
+                    if (x.buf) cudaFreeHost(x.buf);
+                }
+            }
+        } guard{d_bf16_stage, d_s2_arr, slots};
+
+        if (cudaMalloc(&d_bf16_stage, std::max<size_t>(max_mat_bf16_bytes, 4096u)) != cudaSuccess ||
+            cudaMalloc(&d_s2_arr, matrices_.size() * sizeof(float)) != cudaSuccess ||
+            cudaMemsetAsync(d_s2_arr, 0, matrices_.size() * sizeof(float), stream) != cudaSuccess) {
+            matrices_.clear();
+            return false;
+        }
+        for (size_t s = 0u; s < num_slots; ++s) {
+            if (cudaHostAlloc(&slots[s].buf, slot_bytes, cudaHostAllocDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&slots[s].ev, cudaEventDisableTiming) != cudaSuccess) {
+                matrices_.clear();
+                return false;
+            }
+        }
+
+        /* 4. Multi-threaded pure-POSIX pread -> strictly-ordered per-matrix GPU quantize */
+        std::mutex              mu;
+        std::condition_variable cv_free;
+        std::condition_variable cv_ready;
+        std::deque<size_t>      free_slots;
+        std::map<size_t, size_t> ready_map; /* chunk_idx -> slot_idx */
+        std::deque<size_t>      in_flight;
+        std::atomic<size_t>     next_chunk{0u};
+        std::atomic<bool>       stop{false};
+        bool                    io_error = false;
+
+        for (size_t s = 0u; s < num_slots; ++s) free_slots.push_back(s);
+
+        std::vector<std::thread> workers;
+        workers.reserve(num_threads);
+        for (size_t t = 0u; t < num_threads; ++t) {
+            workers.emplace_back([&]() {
+                while (true) {
+                    size_t s = 0u;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_free.wait(lk, [&]() { return !free_slots.empty() || stop.load(); });
+                        if (stop.load()) return;
+                        s = free_slots.front();
+                        free_slots.pop_front();
+                    }
+                    const size_t ci = next_chunk.fetch_add(1u);
+                    if (ci >= chunks.size()) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        free_slots.push_back(s);
+                        cv_free.notify_one();
+                        return;
+                    }
+                    const N4Chunk& ch = chunks[ci];
+                    bool ok = true;
+                    if (ch.direct_bf16) {
+                        ok = r.pread_exact(ch.shard_idx, ch.file_start, slots[s].buf, ch.read_bytes);
+                    } else {
+                        const QuantNvfp4Matrix& mat = matrices_[ch.mat_idx];
+                        const QuantNvfp4Strip& st   = mat.strips[ch.strip_begin];
+                        std::vector<uint16_t> h_bf;
+                        ok = r.read_slice_as_bf16_u16(st.w_info, (size_t)st.src_row_off * mat.cols,
+                                                      (size_t)st.nrows * mat.cols, h_bf);
+                        if (ok) std::memcpy(slots[s].buf, h_bf.data(), st.w_bf16_bytes);
+                    }
+                    if (!ok) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        io_error = true;
+                        stop.store(true);
+                        cv_ready.notify_all();
+                        cv_free.notify_all();
+                        return;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        ready_map[ci] = s;
+                    }
+                    cv_ready.notify_one();
+                }
+            });
+        }
+
+        bool cuda_ok = true;
+        size_t next_dispatch = 0u;
+        while (next_dispatch < chunks.size()) {
+            while (!in_flight.empty()) {
+                const size_t s_done = in_flight.front();
+                const cudaError_t q = cudaEventQuery(slots[s_done].ev);
+                if (q == cudaSuccess) {
+                    in_flight.pop_front();
+                    std::lock_guard<std::mutex> lk(mu);
+                    free_slots.push_back(s_done);
+                    cv_free.notify_one();
+                } else if (q == cudaErrorNotReady) {
+                    break;
+                } else {
+                    cuda_ok = false;
+                    break;
+                }
+            }
+            if (!cuda_ok) break;
+
+            size_t s = 0u;
+            bool got_ready = false;
+            bool failed    = false;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                auto it = ready_map.find(next_dispatch);
+                if (it != ready_map.end()) {
+                    s = it->second;
+                    ready_map.erase(it);
+                    got_ready = true;
+                } else if (io_error) {
+                    failed = true;
+                } else if (in_flight.empty()) {
+                    cv_ready.wait(lk, [&]() { return ready_map.find(next_dispatch) != ready_map.end() || io_error; });
+                    auto it2 = ready_map.find(next_dispatch);
+                    if (it2 != ready_map.end()) {
+                        s = it2->second;
+                        ready_map.erase(it2);
+                        got_ready = true;
+                    } else {
+                        failed = true;
+                    }
+                }
+            }
+            if (failed) break;
+            if (!got_ready) {
+                const size_t s_done = in_flight.front();
+                in_flight.pop_front();
+                if (cudaEventSynchronize(slots[s_done].ev) != cudaSuccess) {
+                    cuda_ok = false;
+                    break;
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                free_slots.push_back(s_done);
+                cv_free.notify_one();
+                continue;
+            }
+
+            const N4Chunk& ch = chunks[next_dispatch];
+            const QuantNvfp4Matrix& mat = matrices_[ch.mat_idx];
+            /* Coalesce adjacent strips contiguous in both pinned host slot and d_bf16_stage */
+            for (size_t k = ch.strip_begin; k < ch.strip_end; ) {
+                const size_t src_off = mat.strips[k].buf_off;
+                const size_t dst_off = mat.strips[k].dst_byte_off;
+                size_t       len     = mat.strips[k].w_bf16_bytes;
+                ++k;
+                while (k < ch.strip_end &&
+                       mat.strips[k].buf_off == src_off + len &&
+                       mat.strips[k].dst_byte_off == dst_off + len) {
+                    len += mat.strips[k].w_bf16_bytes;
+                    ++k;
+                }
+                if (cudaMemcpyAsync(d_bf16_stage + dst_off, slots[s].buf + src_off,
+                                    len, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    cuda_ok = false;
+                    break;
+                }
+            }
+            if (!cuda_ok || cudaEventRecord(slots[s].ev, stream) != cudaSuccess) {
+                cuda_ok = false;
+                break;
+            }
+            if (ch.finish_matrix) {
+                launch_quantize_bf16_to_nvfp4(
+                    reinterpret_cast<const __nv_bfloat16*>(d_bf16_stage),
+                    mat.dst_packed, mat.dst_scale, d_s2_arr + ch.mat_idx,
+                    mat.rows, mat.cols, stream);
+            }
+            in_flight.push_back(s);
+            ++next_dispatch;
+        }
+
+        stop.store(true);
+        cv_free.notify_all();
+        for (std::thread& w : workers) {
+            if (w.joinable()) w.join();
+        }
+        const cudaError_t sync_err = cudaStreamSynchronize(stream);
+        bool ok = cuda_ok && !io_error && (sync_err == cudaSuccess);
+        if (ok) {
+            std::vector<float> h_s2(matrices_.size(), 1.0f);
+            if (cudaMemcpy(h_s2.data(), d_s2_arr, matrices_.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+                ok = false;
+            } else {
+                for (size_t mi = 0u; mi < matrices_.size(); ++mi) {
+                    if (!matrices_[mi].strips.empty() && matrices_[mi].dst_scale2_host) {
+                        *matrices_[mi].dst_scale2_host = h_s2[mi];
+                    }
+                }
+            }
+        }
+        matrices_.clear();
+        return ok;
+    }
+
+private:
+    std::vector<QuantNvfp4Matrix> matrices_;
+};
+
 thread_local BulkCopyQueue*   tl_copy_q  = nullptr;
 thread_local Mxfp8QuantQueue* tl_quant_q = nullptr;
+thread_local Nvfp4QuantQueue* tl_nvfp4_q = nullptr;
 
 struct ScopedLoadBatch {
     BulkCopyQueue*   prev_copy;
     Mxfp8QuantQueue* prev_quant;
-    ScopedLoadBatch(BulkCopyQueue* c, Mxfp8QuantQueue* q)
-        : prev_copy(tl_copy_q), prev_quant(tl_quant_q) {
+    Nvfp4QuantQueue* prev_nvfp4;
+    ScopedLoadBatch(BulkCopyQueue* c, Mxfp8QuantQueue* q, Nvfp4QuantQueue* n4)
+        : prev_copy(tl_copy_q), prev_quant(tl_quant_q), prev_nvfp4(tl_nvfp4_q) {
         tl_copy_q  = c;
         tl_quant_q = q;
+        tl_nvfp4_q = n4;
     }
     ~ScopedLoadBatch() {
         tl_copy_q  = prev_copy;
         tl_quant_q = prev_quant;
+        tl_nvfp4_q = prev_nvfp4;
     }
 };
+
+/* Opt-in --dense-mode nvfp4 policy toggle for full-attention QKV/O projections:
+ * default keeps attention QKV/O in Tier-1 MXFP8 unless SPARKLES_M5_NVFP4_ATTN=1.
+ * Has zero effect on canonical M5_DENSE_FP8 (attention always uses Tier-1 MXFP8). */
+bool m5_nvfp4_quant_attn_enabled() {
+    const char* env = std::getenv("SPARKLES_M5_NVFP4_ATTN");
+    return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
+}
 
 constexpr uint32_t kCheckpointMagic     = 0x4D35434Bu; /* "M5CK" */
 constexpr uint32_t kCheckpointVersionV1 = 1u;
@@ -1176,13 +1577,39 @@ bool M5Engine::load_linear(const M5SafetensorsReader& r,
     const size_t expected_elems = (size_t)expected_rows * expected_cols;
     if (w_info->numel() != expected_elems) return false;
 
-    /* 3a. Native --dense-mode fp8 (M5_DENSE_FP8 -> M5_WEIGHT_MXFP8):
+    /* 3a. Opt-in --dense-mode nvfp4 (M5_DENSE_NVFP4 -> M5_WEIGHT_NVFP4):
+     *   - Quantizes large native BF16 dense projections (GDP in/out_proj, shared experts,
+     *     dense MLP, and optionally attention QKV/O) on GPU to block-16 NVFP4 via the
+     *     offset-sorted multi-threaded Nvfp4QuantQueue.
+     *   - Protected projections (allow_nvfp4_quant == false: lm_head, indexer.wq_b,
+     *     MTP qscale projections, and attention QKV/O when opted out) fall through to 3b
+     *     so they stay in high-precision MXFP8 rather than bloating back to BF16!
+     *   - Native packed MXFP4 routed experts are NEVER touched (handled in load_experts). */
+    if (allow_nvfp4_quant && (expected_cols % 16u == 0u) && opts.dense_mode == M5_DENSE_NVFP4) {
+        uint8_t* d_pk = alloc_gpu<uint8_t>((size_t)expected_rows * (expected_cols / 2u));
+        uint8_t* d_sc = alloc_gpu<uint8_t>((size_t)expected_rows * (expected_cols / 16u));
+        if (!d_pk || !d_sc) return false;
+        out.format = M5_WEIGHT_NVFP4;
+        out.data   = d_pk;
+        out.scale  = d_sc;
+        out.scale2 = 1.0f;
+        if (tl_nvfp4_q) {
+            tl_nvfp4_q->add_matrix(w_info, expected_rows, expected_cols, d_pk, d_sc, &out.scale2);
+            return true;
+        }
+        Nvfp4QuantQueue local_n4;
+        local_n4.add_matrix(w_info, expected_rows, expected_cols, d_pk, d_sc, &out.scale2);
+        return local_n4.flush(r, stream);
+    }
+
+    /* 3b. Native --dense-mode fp8 (M5_DENSE_FP8 -> M5_WEIGHT_MXFP8) and MXFP8 fallback
+     *     for protected projections (lm_head, indexer.wq_b, MTP qscale) in M5_DENSE_NVFP4:
      *   - Tier 1: shipped block-32 qscale_weight [rows, cols/32] (attn wq/wk/wv/wo,
      *     indexer.wq_b, dense MLP w1/w2, shared experts w1/w2, MTP qscale projections)
      *   - Tier 2: unscaled dense projections (GDP in/out_proj, output.weight LM head)
      *   - Sensitive projections without qscale (routed_expert_{down,up}_proj,
      *     indexer.{wk,weights_proj}) stay in BF16. */
-    if (opts.dense_mode == M5_DENSE_FP8 && (expected_cols % 32u == 0u)) {
+    if ((opts.dense_mode == M5_DENSE_FP8 || opts.dense_mode == M5_DENSE_NVFP4) && (expected_cols % 32u == 0u)) {
         const bool has_tier1_qscale = (s_info != nullptr &&
                                        s_info->numel() == (size_t)expected_rows * (expected_cols / 32u));
         const bool allow_tier2_auto = allow_nvfp4_quant || (prefix == "lm_head");
@@ -1202,44 +1629,6 @@ bool M5Engine::load_linear(const M5SafetensorsReader& r,
             local_q.add(w_info, use_s, 0u, expected_rows, expected_cols, d_e4, d_sc);
             return local_q.flush(r, stream);
         }
-    }
-
-    /* 3b. On-load NVFP4 dense quantization (--dense-mode nvfp4) */
-    if (allow_nvfp4_quant && (expected_cols % 16u == 0u) && opts.dense_mode == M5_DENSE_NVFP4) {
-        __nv_bfloat16* d_tmp = nullptr;
-        if (cudaMalloc(&d_tmp, expected_elems * sizeof(uint16_t)) != cudaSuccess) return false;
-        if (w_info->dtype == StDtype::BF16) {
-            cudaMemcpy(d_tmp, r.data_ptr(w_info), expected_elems * sizeof(uint16_t), cudaMemcpyHostToDevice);
-        } else {
-            std::vector<uint16_t> h_bf16;
-            if (!r.read_as_bf16_u16(w_info, h_bf16) || h_bf16.size() != expected_elems) {
-                cudaFree(d_tmp);
-                return false;
-            }
-            cudaMemcpy(d_tmp, h_bf16.data(), expected_elems * sizeof(uint16_t), cudaMemcpyHostToDevice);
-        }
-
-        uint8_t* d_pk = alloc_gpu<uint8_t>((size_t)expected_rows * (expected_cols / 2u));
-        uint8_t* d_sc = alloc_gpu<uint8_t>((size_t)expected_rows * (expected_cols / 16u));
-        float*   d_s2 = nullptr;
-        cudaMalloc(&d_s2, sizeof(float));
-        if (!d_pk || !d_sc || !d_s2) {
-            cudaFree(d_tmp);
-            if (d_s2) cudaFree(d_s2);
-            return false;
-        }
-        launch_quantize_bf16_to_nvfp4(d_tmp, d_pk, d_sc, d_s2, expected_rows, expected_cols, stream);
-        float h_s2 = 1.0f;
-        cudaMemcpyAsync(&h_s2, d_s2, sizeof(float), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-        cudaFree(d_tmp);
-        cudaFree(d_s2);
-
-        out.format = M5_WEIGHT_NVFP4;
-        out.data   = d_pk;
-        out.scale  = d_sc;
-        out.scale2 = h_s2;
-        return true;
     }
 
     /* 3c. Direct BF16 upload (zero std::vector double-copy when checkpoint is native BF16!) */
@@ -1925,10 +2314,12 @@ M5Engine* m5_engine_create(const char* model_dir,
     const uint32_t R = c.wide_streams;
 
     uint32_t next_attn = 0u, next_gdp = 0u, next_moe = 0u;
+    const bool attn_allow_nvfp4 = (eng->opts.dense_mode != M5_DENSE_NVFP4) || m5_nvfp4_quant_attn_enabled();
     BulkCopyQueue   copy_q;
     Mxfp8QuantQueue quant_q;
+    Nvfp4QuantQueue nvfp4_q;
     {
-    ScopedLoadBatch batch_guard(&copy_q, &quant_q);
+    ScopedLoadBatch batch_guard(&copy_q, &quant_q, &nvfp4_q);
 
     if (!eng->upload_bf16(reader, reader.find_lm("embed_tokens.weight"), eng->embed_tokens)) {
         std::fprintf(stderr, "[m5_engine] failed loading embed_tokens.weight (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
@@ -2180,6 +2571,41 @@ M5Engine* m5_engine_create(const char* model_dir,
                         lw.gdp_in_proj.scale  = d_sc;
                         gdp_in_ok = true;
                     }
+                } else if (eng->opts.dense_mode == M5_DENSE_NVFP4 && (H % 16u == 0u)) {
+                    uint8_t* d_pk = eng->alloc_gpu<uint8_t>((size_t)in_dim * (H / 2u));
+                    uint8_t* d_sc = eng->alloc_gpu<uint8_t>((size_t)in_dim * (H / 16u));
+                    if (d_pk && d_sc) {
+                        lw.gdp_in_proj        = M5LinearWeight{};
+                        lw.gdp_in_proj.format = M5_WEIGHT_NVFP4;
+                        lw.gdp_in_proj.rows   = in_dim;
+                        lw.gdp_in_proj.cols   = H;
+                        lw.gdp_in_proj.data   = d_pk;
+                        lw.gdp_in_proj.scale  = d_sc;
+                        lw.gdp_in_proj.scale2 = 1.0f;
+                        const size_t mid = nvfp4_q.begin_matrix(in_dim, H, d_pk, d_sc, &lw.gdp_in_proj.scale2);
+                        uint32_t row_off = 0u;
+                        auto n4_rows = [&](const StTensorInfo* ti, uint32_t nrows) {
+                            nvfp4_q.add_strip(mid, ti, 0u, row_off, nrows);
+                            row_off += nrows;
+                        };
+                        auto n4_permute_hu = [&](const StTensorInfo* ti, uint32_t d_per_hu) {
+                            for (uint32_t u = 0u; u < n_hh; ++u) {
+                                for (uint32_t h = 0u; h < n_h; ++h) {
+                                    const uint32_t src_row = (h * n_hh + u) * d_per_hu;
+                                    const uint32_t dst_row = row_off + (u * n_h + h) * d_per_hu;
+                                    nvfp4_q.add_strip(mid, ti, src_row, dst_row, d_per_hu);
+                                }
+                            }
+                            row_off += n_hh * n_h * d_per_hu;
+                        };
+                        n4_rows(i_gate, v_dim);
+                        n4_permute_hu(i_v, dv);
+                        n4_permute_hu(i_k, dk);
+                        n4_rows(i_q, k_dim);
+                        n4_permute_hu(i_beta, 1u);
+                        n4_rows(i_dec, n_h);
+                        gdp_in_ok = true;
+                    }
                 } else if (eng->opts.dense_mode != M5_DENSE_NVFP4 && all_bf16) {
                     __nv_bfloat16* d_in = eng->alloc_gpu<__nv_bfloat16>((size_t)in_dim * H);
                     if (d_in) {
@@ -2280,10 +2706,10 @@ M5Engine* m5_engine_create(const char* model_dir,
             if (reader.find_lm(ap + ".wq.weight")) {
                 /* Mistral-native DSA attention */
                 lw.fused_qkv = false;
-                if (!eng->load_linear(reader, ap + ".wq", q_dim, H, true, lw.q_proj) ||
-                    !eng->load_linear(reader, ap + ".wk", kv_dim, H, true, lw.k_proj) ||
-                    !eng->load_linear(reader, ap + ".wv", kv_dim, H, true, lw.v_proj) ||
-                    !eng->load_linear(reader, ap + ".wo", H, q_dim, true, lw.o_proj)) {
+                if (!eng->load_linear(reader, ap + ".wq", q_dim, H, attn_allow_nvfp4, lw.q_proj) ||
+                    !eng->load_linear(reader, ap + ".wk", kv_dim, H, attn_allow_nvfp4, lw.k_proj) ||
+                    !eng->load_linear(reader, ap + ".wv", kv_dim, H, attn_allow_nvfp4, lw.v_proj) ||
+                    !eng->load_linear(reader, ap + ".wo", H, q_dim, attn_allow_nvfp4, lw.o_proj)) {
                     std::fprintf(stderr, "[m5_engine] layer %u (ckpt %u) failed loading Mistral attention\n", l, ckpt_id);
                     m5_engine_free(eng); return nullptr;
                 }
@@ -2307,20 +2733,20 @@ M5Engine* m5_engine_create(const char* model_dir,
                 const std::string mp = reader.find_lm(lp + ".mixer.o_proj.weight") ? (lp + ".mixer") : (lp + ".self_attn");
                 if (reader.find_lm(mp + ".qkv_proj.weight")) {
                     lw.fused_qkv = true;
-                    if (!eng->load_linear(reader, mp + ".qkv_proj", q_dim + 2u * kv_dim, H, true, lw.qkv_proj)) {
+                    if (!eng->load_linear(reader, mp + ".qkv_proj", q_dim + 2u * kv_dim, H, attn_allow_nvfp4, lw.qkv_proj)) {
                         std::fprintf(stderr, "[m5_engine] layer %u failed loading qkv_proj\n", l);
                         m5_engine_free(eng); return nullptr;
                     }
                 } else {
                     lw.fused_qkv = false;
-                    if (!eng->load_linear(reader, mp + ".q_proj", q_dim, H, true, lw.q_proj) ||
-                        !eng->load_linear(reader, mp + ".k_proj", kv_dim, H, true, lw.k_proj) ||
-                        !eng->load_linear(reader, mp + ".v_proj", kv_dim, H, true, lw.v_proj)) {
+                    if (!eng->load_linear(reader, mp + ".q_proj", q_dim, H, attn_allow_nvfp4, lw.q_proj) ||
+                        !eng->load_linear(reader, mp + ".k_proj", kv_dim, H, attn_allow_nvfp4, lw.k_proj) ||
+                        !eng->load_linear(reader, mp + ".v_proj", kv_dim, H, attn_allow_nvfp4, lw.v_proj)) {
                         std::fprintf(stderr, "[m5_engine] layer %u failed loading q/k/v_proj\n", l);
                         m5_engine_free(eng); return nullptr;
                     }
                 }
-                if (!eng->load_linear(reader, mp + ".o_proj", H, q_dim, true, lw.o_proj)) {
+                if (!eng->load_linear(reader, mp + ".o_proj", H, q_dim, attn_allow_nvfp4, lw.o_proj)) {
                     std::fprintf(stderr, "[m5_engine] layer %u failed loading o_proj\n", l);
                     m5_engine_free(eng); return nullptr;
                 }
@@ -2433,13 +2859,17 @@ M5Engine* m5_engine_create(const char* model_dir,
     }
     } /* End ScopedLoadBatch */
 
-    /* Execute all queued offset-sorted multi-threaded bulk transfers and GPU MXFP8 quantization jobs */
+    /* Execute all queued offset-sorted multi-threaded bulk transfers and GPU quantization jobs */
     if (!copy_q.flush(reader, eng->stream)) {
         std::fprintf(stderr, "[m5_engine] bulk weight transfer failed (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
         m5_engine_free(eng); return nullptr;
     }
     if (!quant_q.flush(reader, eng->stream)) {
         std::fprintf(stderr, "[m5_engine] MXFP8 dense quantization failed (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
+        m5_engine_free(eng); return nullptr;
+    }
+    if (!nvfp4_q.flush(reader, eng->stream)) {
+        std::fprintf(stderr, "[m5_engine] NVFP4 dense quantization failed (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
         m5_engine_free(eng); return nullptr;
     }
 
