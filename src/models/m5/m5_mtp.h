@@ -21,6 +21,7 @@
 #include "m5_config.h"
 
 #ifdef __CUDACC__
+#include "m5_kernels.h"
 #include <cuda_bf16.h>
 #endif
 #include <stddef.h>
@@ -41,6 +42,7 @@ bool           m5_mtp_is_ready(const M5MtpModule* mtp);
 uint32_t       m5_mtp_depth(const M5MtpModule* mtp);
 bool           m5_mtp_is_adaptive(const M5MtpModule* mtp);
 bool           m5_mtp_has_indexer(const M5MtpModule* mtp);
+bool           m5_mtp_has_nvfp4_draft_lmhead(const M5MtpModule* mtp);
 M5WeightFormat m5_mtp_dense_format(const M5MtpModule* mtp);
 double         m5_mtp_gpu_allocated_gb(const M5MtpModule* mtp);
 
@@ -169,6 +171,29 @@ uint32_t       m5_mtp_max_batch_spec(const M5MtpModule* mtp);
 uint32_t       m5_mtp_max_kd_for_batch(const M5MtpModule* mtp, uint32_t B);
 bool           m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp);
 __nv_bfloat16* m5_mtp_slot_hidden_ptr(M5MtpModule* mtp);
+
+/* Wave 10 Track 10A: GPU MXFP8/BF16 -> block-16 NVFP4 64K draft lm_head quantizer &
+ * fused 256-bit NVFP4 GEMV + online argmax launchers (usable by standalone parity tests). */
+bool           m5_mtp_quantize_lmhead_nvfp4(const sparkles::m5::M5LinearWeight& src_lm,
+                                            uint32_t draft_rows,
+                                            uint8_t* d_dst_packed,
+                                            uint8_t* d_dst_scale,
+                                            float* d_tmp_scale2,
+                                            float* out_host_scale2,
+                                            cudaStream_t stream);
+void           m5_mtp_launch_nvfp4_lmhead_logits(const __nv_bfloat16* d_hidden,
+                                                 const sparkles::m5::M5LinearWeight& nvfp4_lm,
+                                                 float* d_out_logits,
+                                                 uint32_t B,
+                                                 cudaStream_t stream);
+void           m5_mtp_launch_nvfp4_lmhead_argmax(const __nv_bfloat16* d_hidden,
+                                                 const sparkles::m5::M5LinearWeight& nvfp4_lm,
+                                                 float* d_part_val,
+                                                 int32_t* d_part_idx,
+                                                 uint32_t max_parts,
+                                                 int32_t* d_out_tokens,
+                                                 uint32_t B,
+                                                 cudaStream_t stream);
 #endif
 void           m5_mtp_note_ar_decode_slots(M5MtpModule* mtp, uint32_t B,
                                            const uint32_t* slot_ids,
