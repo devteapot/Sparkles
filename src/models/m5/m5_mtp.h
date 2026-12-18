@@ -43,6 +43,11 @@ uint32_t       m5_mtp_depth(const M5MtpModule* mtp);
 bool           m5_mtp_is_adaptive(const M5MtpModule* mtp);
 bool           m5_mtp_has_indexer(const M5MtpModule* mtp);
 bool           m5_mtp_has_nvfp4_draft_lmhead(const M5MtpModule* mtp);
+bool           m5_mtp_has_nvfp4_body(const M5MtpModule* mtp);
+uint32_t       m5_mtp_nvfp4_body_mask(const M5MtpModule* mtp);
+size_t         m5_mtp_cow_host_bytes(const M5MtpModule* mtp);
+size_t         m5_mtp_cow_chunk_count(const M5MtpModule* mtp);
+size_t         m5_mtp_cow_handle_count(const M5MtpModule* mtp);
 M5WeightFormat m5_mtp_dense_format(const M5MtpModule* mtp);
 double         m5_mtp_gpu_allocated_gb(const M5MtpModule* mtp);
 
@@ -194,6 +199,23 @@ void           m5_mtp_launch_nvfp4_lmhead_argmax(const __nv_bfloat16* d_hidden,
                                                  int32_t* d_out_tokens,
                                                  uint32_t B,
                                                  cudaStream_t stream);
+void           m5_mtp_launch_nvfp4_linear_bf16(const __nv_bfloat16* d_x,
+                                               const sparkles::m5::M5LinearWeight& w_nvfp4,
+                                               __nv_bfloat16* d_y,
+                                               uint32_t B,
+                                               bool accumulate,
+                                               cudaStream_t stream);
+/* Wave 11 Track 11C: Standalone launcher exercising MTP's exact 3-pass radix Top-K
+ * with deterministic ascending-index tie-breaking (single-slot B==1 and batched B>=2). */
+void           m5_mtp_launch_dsa_topk_from_scores(const float* d_scores,
+                                                  const uint32_t* d_meta,
+                                                  uint32_t B,
+                                                  uint32_t depth_off,
+                                                  uint32_t max_ctx,
+                                                  uint32_t top_k,
+                                                  int32_t* d_topk_indices,
+                                                  int32_t* d_valid_counts,
+                                                  cudaStream_t stream);
 #endif
 void           m5_mtp_note_ar_decode_slots(M5MtpModule* mtp, uint32_t B,
                                            const uint32_t* slot_ids,
