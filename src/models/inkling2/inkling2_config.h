@@ -244,7 +244,8 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                                      const Inkling2SamplingParams* sampling,
                                      double* out_draft_ms = nullptr,
                                      double* out_verify_ms = nullptr,
-                                     bool allow_block_spec = true);
+                                     bool allow_block_spec = true,
+                                     bool ignore_eos = false);
 
 /* Transactional Lossless Multi-Slot Batched DSpark + SuffixIndex (BLOCK_SPEC, B = 1..max_batch).
  * Single-wave B <= 16 x K_ver=8 and single-wave 17 <= B <= 32 x K_ver=4 with on-device greedy accept. */
@@ -259,7 +260,8 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                                      uint64_t* out_drafted,
                                      uint64_t* out_accepted,
                                      bool* out_ran_block_verify,
-                                     const Inkling2SamplingParams* sampling_params);
+                                     const Inkling2SamplingParams* sampling_params,
+                                     const uint8_t* ignore_eos_mask = nullptr);
 
 /* Adaptive batched speculation (B >= 8) state inspection & deterministic testing controls */
 float inkling2_engine_batch_spec_ema_emit(const Inkling2Engine* eng);

@@ -13128,7 +13128,9 @@ __global__ void __launch_bounds__(32) k_spec_accept_greedy_k(
     uint32_t* __restrict__ accept_lens,
     uint32_t* __restrict__ total_drafted_acc,
     uint32_t B,
-    uint32_t K_ver)
+    uint32_t K_ver,
+    int32_t eos_token_id,
+    uint32_t ignore_eos_mask)
 {
     const uint32_t lane = threadIdx.x;
     uint32_t sum_checked  = 0u;
@@ -13143,11 +13145,13 @@ __global__ void __launch_bounds__(32) k_spec_accept_greedy_k(
         if (limit < 1u) limit = 1u;
 
         const uint32_t checked = limit - 1u;
+        const bool slot_ignore_eos = ((b < 32u) && (((ignore_eos_mask >> b) & 1u) != 0u));
         const int32_t* d_row   = draft_toks    + (size_t)b * draft_stride;
         const int32_t* t_row   = target_argmax + (size_t)b * K_ver;
         int32_t*       o_row   = out_tokens    + (size_t)b * out_stride;
 
         uint32_t accepted    = 0u;
+        uint32_t checked_eff = checked;
         uint32_t emit_len    = 0u;
         bool     matched_all = true;
 
@@ -13156,6 +13160,12 @@ __global__ void __launch_bounds__(32) k_spec_accept_greedy_k(
             o_row[k] = t_tok;
             if (t_tok == d_row[k + 1u]) {
                 ++accepted;
+                if (!slot_ignore_eos && eos_token_id >= 0 && t_tok == eos_token_id) {
+                    checked_eff = k + 1u;
+                    emit_len    = k + 1u;
+                    matched_all = false;
+                    break;
+                }
             } else {
                 emit_len    = k + 1u;
                 matched_all = false;
@@ -13168,7 +13178,7 @@ __global__ void __launch_bounds__(32) k_spec_accept_greedy_k(
         }
 
         accept_lens[b] = emit_len;
-        sum_checked   += checked;
+        sum_checked   += checked_eff;
         sum_accepted  += accepted;
     }
 
@@ -13195,12 +13205,14 @@ void launch_spec_accept_greedy_k(const int32_t* d_draft_toks,
                                  uint32_t* d_total_drafted_acc,
                                  uint32_t B,
                                  uint32_t K_ver,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream,
+                                 int32_t eos_token_id,
+                                 uint32_t ignore_eos_mask) {
     if (B == 0u || K_ver == 0u) return;
     k_spec_accept_greedy_k<<<1, 32, 0, stream>>>(
         d_draft_toks, draft_stride, d_target_argmax, d_max_emit,
         d_out_tokens, out_stride, d_accept_lens, d_total_drafted_acc,
-        B, K_ver);
+        B, K_ver, eos_token_id, ignore_eos_mask);
 }
 
 /* ============================================================================
@@ -15484,7 +15496,9 @@ static __global__ void __launch_bounds__(32) k_s21_spec_finalize_mixed(
     uint32_t* __restrict__ total_drafted_acc,
     uint32_t B,
     uint32_t K_ver,
-    uint32_t V)
+    uint32_t V,
+    int32_t eos_token_id,
+    uint32_t ignore_eos_mask)
 {
     const uint32_t lane = threadIdx.x;
     uint32_t sum_checked  = 0u;
@@ -15499,10 +15513,12 @@ static __global__ void __launch_bounds__(32) k_s21_spec_finalize_mixed(
         if (limit < 1u) limit = 1u;
 
         const uint32_t checked = limit - 1u;
+        const bool slot_ignore_eos = ((b < 32u) && (((ignore_eos_mask >> b) & 1u) != 0u));
         const uint32_t r_base  = b * K_ver;
         int32_t* o_row = out_tokens + (size_t)b * out_stride;
 
         uint32_t accepted    = 0u;
+        uint32_t checked_eff = checked;
         uint32_t emit_len    = 0u;
         bool     matched_all = true;
 
@@ -15511,6 +15527,12 @@ static __global__ void __launch_bounds__(32) k_s21_spec_finalize_mixed(
             o_row[k] = tok;
             if (g_s21_spec_row_acc[r_base + k] != 0u) {
                 ++accepted;
+                if (!slot_ignore_eos && eos_token_id >= 0 && tok == eos_token_id) {
+                    checked_eff = k + 1u;
+                    emit_len    = k + 1u;
+                    matched_all = false;
+                    break;
+                }
             } else {
                 emit_len    = k + 1u;
                 matched_all = false;
@@ -15539,7 +15561,7 @@ static __global__ void __launch_bounds__(32) k_s21_spec_finalize_mixed(
             }
         }
 
-        sum_checked  += checked;
+        sum_checked  += checked_eff;
         sum_accepted += accepted;
     }
 
@@ -15573,7 +15595,9 @@ void launch_spec_accept_mixed_gpu(const float* d_logits,
                                   bool apply_softcap,
                                   cudaStream_t stream,
                                   const Ink2DraftDist* d_draft_dists,
-                                  uint32_t draft_dist_stride) {
+                                  uint32_t draft_dist_stride,
+                                  int32_t eos_token_id,
+                                  uint32_t ignore_eos_mask) {
     if (!d_logits || !d_draft_toks || !d_params || !d_out_tokens || !d_accept_lens ||
         B == 0u || K_ver == 0u || V == 0u || (size_t)B * K_ver > S21_SPEC_MAX_ROWS) {
         return;
@@ -15595,7 +15619,7 @@ void launch_spec_accept_mixed_gpu(const float* d_logits,
     k_s21_spec_finalize_mixed<<<1, 32, 0, stream>>>(
         d_params, d_max_emit, d_presence_bits, words_per_slot,
         d_out_tokens, out_stride, d_accept_lens, d_total_drafted_acc,
-        B, K_ver, V);
+        B, K_ver, V, eos_token_id, ignore_eos_mask);
 }
 
 /* --- 21D. Zero-Overhead Runtime .svec Activation Steering Kernels (288 threads = 9 warps, H=2304 exact) --- */

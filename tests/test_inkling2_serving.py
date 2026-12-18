@@ -1365,6 +1365,185 @@ def run_steering_and_reused_slot_tests(server_bin: str, model_path: str) -> dict
             pass
 
 
+def run_dspark_eos_truncation_tests(base: str) -> dict:
+    print("\n=== 3b. DSpark Transactional EOS Rollback, Multi-Turn Prefix Cache & ignore_eos ===", flush=True)
+
+    # 1. Greedy multi-turn DSpark EOS rollback -> Turn 2 hits full Turn-1 prompt+reply warm slot / prefix cache
+    h_before = http_get_json(f"{base}/health")
+    drafted_before = int(h_before.get("spec_drafted_tokens", 0))
+    hits_before = int(h_before.get("prefix_cache_hits", 0))
+
+    user_t1 = (
+        "Briefly list the first four planets from the Sun in order, "
+        "using one short sentence and ending with a period."
+    )
+    r1 = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": [{"role": "user", "content": user_t1}],
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": 256,
+        },
+    )
+    ch1 = r1["choices"][0]
+    assert ch1.get("finish_reason") == "stop", f"Expected Turn 1 finish_reason=='stop': {ch1}"
+    c1 = ch1["message"].get("content") or ""
+    assert len(c1.strip()) > 0 and "mars" in c1.lower(), f"Unexpected Turn 1 content: {c1!r}"
+    assert_no_structural_leak(c1, "dspark multiturn EOS turn 1")
+
+    u1 = r1.get("usage") or {}
+    t1_prompt = int(u1.get("prompt_tokens", 0))
+    t1_comp = int(u1.get("completion_tokens", 0))
+    assert t1_prompt > 0 and t1_comp > 1, f"Unexpected Turn 1 usage: {u1}"
+
+    h_mid = http_get_json(f"{base}/health")
+    assert int(h_mid.get("spec_drafted_tokens", 0)) > drafted_before, (
+        f"Expected DSpark speculative drafts during Turn 1: before={drafted_before}, mid={h_mid}"
+    )
+
+    r2 = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": [
+                {"role": "user", "content": user_t1},
+                {"role": "assistant", "content": c1},
+                {"role": "user", "content": "Which one of those four is the third planet? Reply in one word."},
+            ],
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": 128,
+        },
+    )
+    ch2 = r2["choices"][0]
+    assert ch2.get("finish_reason") == "stop", f"Expected Turn 2 finish_reason=='stop': {ch2}"
+    c2 = ch2["message"].get("content") or ""
+    assert "earth" in c2.lower(), f"Expected 'Earth' in Turn 2 reply: {c2!r}"
+    assert_no_structural_leak(c2, "dspark multiturn EOS turn 2")
+
+    u2 = r2.get("usage") or {}
+    t2_cached = int((u2.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+    min_expected_cached = t1_prompt + t1_comp - 2
+    assert t2_cached >= min_expected_cached, (
+        f"Expected full Turn 1 prompt+reply prefix-cache hit (exact_eos_end=true): "
+        f"cached_tokens={t2_cached} < {min_expected_cached} "
+        f"(turn1_prompt={t1_prompt}, turn1_completion={t1_comp}, u2={u2})"
+    )
+
+    h_after_g = http_get_json(f"{base}/health")
+    assert int(h_after_g.get("prefix_cache_hits", 0)) > hits_before, (
+        f"Expected prefix_cache_hits to increment on Turn 2: before={hits_before}, after={h_after_g}"
+    )
+    print(
+        f"  [PASS] Greedy DSpark multi-turn EOS rollback: Turn 1 ({t1_prompt}+{t1_comp}) -> "
+        f"Turn 2 cached={t2_cached} (>= {min_expected_cached}), reply={c2.strip()[:40]!r}",
+        flush=True,
+    )
+
+    # 2. Seeded stochastic (Leviathan) DSpark multi-turn EOS rollback -> Turn 2 full-turn prefix-cache hit
+    user_s1 = "Name the three primary colors in one short sentence."
+    rs1 = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": [{"role": "user", "content": user_s1}],
+            "reasoning_effort": "none",
+            "temperature": 0.6,
+            "top_p": 0.9,
+            "seed": 42,
+            "max_tokens": 256,
+        },
+    )
+    assert rs1["choices"][0].get("finish_reason") == "stop", f"Expected stochastic Turn 1 stop: {rs1}"
+    cs1 = rs1["choices"][0]["message"].get("content") or ""
+    assert len(cs1.strip()) > 0
+    assert_no_structural_leak(cs1, "dspark stochastic EOS turn 1")
+    us1 = rs1.get("usage") or {}
+    s1_prompt = int(us1.get("prompt_tokens", 0))
+    s1_comp = int(us1.get("completion_tokens", 0))
+
+    rs2 = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": [
+                {"role": "user", "content": user_s1},
+                {"role": "assistant", "content": cs1},
+                {"role": "user", "content": "Say OK in one word."},
+            ],
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": 64,
+        },
+    )
+    assert rs2["choices"][0].get("finish_reason") == "stop", f"Expected stochastic Turn 2 stop: {rs2}"
+    us2 = rs2.get("usage") or {}
+    s2_cached = int((us2.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+    s2_min_cached = s1_prompt + s1_comp - 2
+    assert s2_cached >= s2_min_cached, (
+        f"Expected full stochastic Turn 1 prompt+reply prefix-cache hit: "
+        f"cached={s2_cached} < {s2_min_cached} (s1_prompt={s1_prompt}, s1_comp={s1_comp}, us2={us2})"
+    )
+    print(
+        f"  [PASS] Stochastic Leviathan DSpark multi-turn EOS rollback: Turn 1 ({s1_prompt}+{s1_comp}) -> "
+        f"Turn 2 cached={s2_cached} (>= {s2_min_cached})",
+        flush=True,
+    )
+
+    # 3. ignore_eos: true plumbing under DSpark (must NOT stop early on EOS)
+    short_msg = [{"role": "user", "content": "Say OK in one word."}]
+    ign_cap = 128
+    r_stop = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": short_msg,
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": ign_cap,
+            "ignore_eos": False,
+        },
+    )
+    stop_reason = r_stop["choices"][0].get("finish_reason")
+    stop_comp = int((r_stop.get("usage") or {}).get("completion_tokens", 0))
+    assert stop_reason == "stop" and 0 < stop_comp < ign_cap, (
+        f"Baseline ignore_eos=False should stop early on EOS: reason={stop_reason}, comp={stop_comp}"
+    )
+
+    r_ign = http_post_json(
+        f"{base}/v1/chat/completions",
+        {
+            "messages": short_msg,
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": ign_cap,
+            "ignore_eos": True,
+        },
+    )
+    ign_reason = r_ign["choices"][0].get("finish_reason")
+    ign_comp = int((r_ign.get("usage") or {}).get("completion_tokens", 0))
+    assert ign_reason == "length" and ign_comp == ign_cap, (
+        f"Expected ignore_eos=True to generate full {ign_cap} tokens with finish_reason=='length': "
+        f"reason={ign_reason}, comp={ign_comp}"
+    )
+
+    h_end = http_get_json(f"{base}/health")
+    assert int(h_end.get("lazy_graph_captures", -1)) == 0, f"lazy_graph_captures != 0: {h_end}"
+    print(
+        f"  [PASS] ignore_eos plumbing under DSpark: baseline stop @ {stop_comp} toks vs "
+        f"ignore_eos=True length @ {ign_comp} toks (lazy_graph_captures == 0)",
+        flush=True,
+    )
+    return {
+        "greedy_t1_prompt": t1_prompt,
+        "greedy_t1_comp": t1_comp,
+        "greedy_t2_cached": t2_cached,
+        "stoch_t1_prompt": s1_prompt,
+        "stoch_t1_comp": s1_comp,
+        "stoch_t2_cached": s2_cached,
+        "baseline_stop_tokens": stop_comp,
+        "ignore_eos_tokens": ign_comp,
+        "lazy_graph_captures": int(h_end.get("lazy_graph_captures", -1)),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sprint 7C Inkling-2-Mini v1.5.0 Serving Certification")
     ap.add_argument("--server", default=DEFAULT_SERVER)
@@ -1392,6 +1571,7 @@ def main() -> int:
             summary["presence_penalty"] = run_presence_penalty_tests(base, "DSpark-NVFP4")
             summary["anthropic_messages"] = run_anthropic_messages_tests(base)
             summary["openai_responses"] = run_openai_responses_tests(base)
+            summary["dspark_eos_truncation"] = run_dspark_eos_truncation_tests(base)
             h_end = http_get_json(f"{base}/health")
             assert h_end.get("lazy_graph_captures", -1) == 0, f"Final lazy_graph_captures != 0: {h_end}"
             summary["protocols_lazy_graph_captures"] = int(h_end.get("lazy_graph_captures", -1))

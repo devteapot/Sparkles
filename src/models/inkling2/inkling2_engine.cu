@@ -4437,7 +4437,8 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                                      const Inkling2SamplingParams* sampling,
                                      double* out_draft_ms,
                                      double* out_verify_ms,
-                                     bool allow_block_spec) {
+                                     bool allow_block_spec,
+                                     bool ignore_eos) {
     if (!eng || !out_tokens_16 || !out_count || max_emit == 0u) return false;
     if (out_drafted)   *out_drafted   = 0ull;
     if (out_accepted)  *out_accepted  = 0ull;
@@ -4453,8 +4454,9 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
     /* Ensure slot-0 SuffixIndex contains cur_tok at pos0 before lookup */
     eng->observe_slot_suffix_cur(0u, pos0, cur_tok);
 
-    const uint32_t slot0        = 0u;
-    const int32_t  pos0_i32     = (int32_t)pos0;
+    const uint32_t slot0              = 0u;
+    const uint32_t slot0_ignore_mask  = ignore_eos ? 1u : 0u;
+    const int32_t  pos0_i32           = (int32_t)pos0;
     const bool has_presence     = Inkling2Engine::has_presence_penalty(sampling);
     const bool is_greedy        = (!sampling || sampling->temperature <= 0.0f || sampling->top_k == 1u);
     const bool fast_greedy      = (is_greedy && !has_presence);
@@ -4500,7 +4502,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                     launch_spec_accept_greedy_k(eng->d_k16_draft_toks, 8u, eng->d_tok_out, eng->d_verify_max_emit,
                                                 eng->d_slot0_greedy_out->out_tokens, 16u,
                                                 eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                                1u, 8u, eng->stream);
+                                                1u, 8u, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
                     launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                                 eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                                 eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
@@ -4573,7 +4575,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                     launch_spec_accept_greedy_k(eng->d_k16_draft_toks, 16u, eng->d_tok_out, eng->d_k16_max_emit,
                                                 eng->d_slot0_greedy_out->out_tokens, 16u,
                                                 eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                                1u, 16u, eng->stream);
+                                                1u, 16u, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
                     launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                                 eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                                 eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
@@ -4654,7 +4656,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         launch_spec_accept_greedy_k(d_chained16, 16u, eng->d_tok_out, eng->d_k16_max_emit,
                                     eng->d_slot0_greedy_out->out_tokens, 16u,
                                     eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                    1u, 16u, eng->stream);
+                                    1u, 16u, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
         launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                     eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                     eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
@@ -4796,7 +4798,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         launch_spec_accept_greedy_k(eng->d_tok_in, 8u, eng->d_tok_out, eng->d_verify_max_emit,
                                     eng->d_slot0_greedy_out->out_tokens, 16u,
                                     eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                    1u, 8u, eng->stream);
+                                    1u, 8u, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
         launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                     eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                     eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
@@ -4815,7 +4817,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                                      eng->d_slot0_greedy_out->out_tokens, 16u,
                                      eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
                                      1u, 8u, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream,
-                                     d_dists, dist_stride);
+                                     d_dists, dist_stride, INK2_EOS_ID, slot0_ignore_mask);
     }
     launch_sconv_commit_prefix_batch_k(eng->d_sconv, SCONV_SLOT_FLOATS, eng->d_sconv_verify_in,
                                        eng->max_verify_rows, eng->d_verify_slots,
@@ -4875,7 +4877,8 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                                      uint64_t* out_drafted,
                                      uint64_t* out_accepted,
                                      bool* out_ran_block_verify,
-                                     const Inkling2SamplingParams* sampling_params) {
+                                     const Inkling2SamplingParams* sampling_params,
+                                     const uint8_t* ignore_eos_mask) {
     if (!eng || B == 0u || B > eng->opts.max_batch || B > Inkling2Engine::MAX_VERIFY_SLOTS ||
         !slot_ids || !input_tokens || !out_tokens_stride8 || !out_counts) {
         return false;
@@ -5146,12 +5149,18 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
     if (!eng->run_verify_wave(B, K_ver, all_fast_greedy)) return false;
 
     /* 3. Zero-D2H GPU accept (greedy OR mixed stochastic+presence) -> sconv/SWA/DSpark commit -> 1 D2H copy! */
+    uint32_t batch_ignore_eos_mask = 0u;
+    if (ignore_eos_mask != nullptr) {
+        for (uint32_t b = 0u; b < B && b < 32u; ++b) {
+            if (ignore_eos_mask[b] != 0u) batch_ignore_eos_mask |= (1u << b);
+        }
+    }
     if (all_fast_greedy) {
         eng->clear_presence_batch_resets_gpu(B, slot_ids, sampling_params);
         launch_spec_accept_greedy_k(eng->d_verify_draft_stride8, 8u, eng->d_tok_out, eng->d_verify_max_emit,
                                     eng->d_verify_greedy_out->out_tokens, 8u,
                                     eng->d_verify_greedy_out->accept_lens, eng->d_verify_greedy_out->total_da,
-                                    B, K_ver, eng->stream);
+                                    B, K_ver, eng->stream, INK2_EOS_ID, batch_ignore_eos_mask);
         launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                     eng->d_verify_slots, eng->d_verify_greedy_out->out_tokens,
                                     eng->d_verify_greedy_out->accept_lens, 8u, B, INK2_VOCAB_UNPADDED, eng->stream);
@@ -5174,7 +5183,7 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                                      eng->d_verify_greedy_out->out_tokens, 8u,
                                      eng->d_verify_greedy_out->accept_lens, eng->d_verify_greedy_out->total_da,
                                      B, K_ver, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream,
-                                     d_dists, dist_stride);
+                                     d_dists, dist_stride, INK2_EOS_ID, batch_ignore_eos_mask);
     }
 
     launch_sconv_commit_prefix_batch_k(eng->d_sconv, SCONV_SLOT_FLOATS, eng->d_sconv_verify_in,

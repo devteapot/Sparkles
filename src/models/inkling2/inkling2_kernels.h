@@ -1314,7 +1314,9 @@ void launch_attn_full_verify_batch_k_fp8_g32(const __nv_bfloat16* d_q,          
                                              cudaStream_t stream);
 
 /* Zero-sync 1-CTA on-device greedy speculative acceptance kernel (B=1 K<=16 or B<=32 K in {4, 8}).
- * Emits 1..min(K_ver, max_emit[b]) tokens per slot without stripping EOS. */
+ * Emits 1..min(K_ver, max_emit[b]) tokens per slot, truncating right at eos_token_id when
+ * eos_token_id >= 0 and slot b is not masked in ignore_eos_mask (so EOS is the final emitted
+ * token and all state commits roll back cleanly to the exact pre-EOS position). */
 void launch_spec_accept_greedy_k(const int32_t* d_draft_toks,      /* [B * draft_stride], row b has [anchor, d0..d_{K-2}] */
                                  uint32_t draft_stride,            /* 8 for batch, 16 for slot0 K<=16 */
                                  const int32_t* d_target_argmax,   /* [B * K_ver], row b has target argmax at pos+0..pos+K_ver-1 */
@@ -1325,7 +1327,9 @@ void launch_spec_accept_greedy_k(const int32_t* d_draft_toks,      /* [B * draft
                                  uint32_t* d_total_drafted_acc,    /* [2] optional: [0]=sum(checked_drafts), [1]=sum(accepted_drafts) */
                                  uint32_t B,
                                  uint32_t K_ver,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream,
+                                 int32_t eos_token_id = -1,
+                                 uint32_t ignore_eos_mask = 0u);
 
 /* ============================================================================
  * 21. Zero-D2H GPU Stochastic + Presence-Penalty Sampler, Mixed Batch
@@ -1415,7 +1419,9 @@ void launch_spec_accept_mixed_gpu(const float* d_logits,               /* [B * K
                                   bool apply_softcap,
                                   cudaStream_t stream,
                                   const Ink2DraftDist* d_draft_dists = nullptr,
-                                  uint32_t draft_dist_stride = 0u);
+                                  uint32_t draft_dist_stride = 0u,
+                                  int32_t eos_token_id = -1,
+                                  uint32_t ignore_eos_mask = 0u);
 
 /* 21D. Zero-Overhead Runtime .svec Activation Steering Kernels (matches src/core/steering_svec.h) */
 struct alignas(16) Ink2SlotSteeringDev {

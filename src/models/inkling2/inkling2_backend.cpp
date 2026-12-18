@@ -255,17 +255,30 @@ public:
 
     bool spec_step_slot0(int32_t cur_tok,
                          uint32_t max_emit,
-                         bool /*allow_mtp*/,
+                         bool allow_mtp,
                          bool allow_block_spec,
                          std::vector<int32_t>& emitted_out,
                          uint64_t* out_drafted,
                          uint64_t* out_accepted,
                          const SamplingParams* sampling) override {
+        return spec_step_slot0_ex(cur_tok, max_emit, allow_mtp, allow_block_spec,
+                                  emitted_out, out_drafted, out_accepted, sampling, false);
+    }
+
+    bool spec_step_slot0_ex(int32_t cur_tok,
+                            uint32_t max_emit,
+                            bool /*allow_mtp*/,
+                            bool allow_block_spec,
+                            std::vector<int32_t>& emitted_out,
+                            uint64_t* out_drafted,
+                            uint64_t* out_accepted,
+                            const SamplingParams* sampling,
+                            bool ignore_eos) override {
         int32_t buf[16] = {};
         uint32_t cnt = 0u;
         if (!inkling2_engine_spec_step_slot0(
                 eng_, cur_tok, max_emit, buf, &cnt, out_drafted, out_accepted,
-                sampling, nullptr, nullptr, allow_block_spec)) {
+                sampling, nullptr, nullptr, allow_block_spec, ignore_eos)) {
             return false;
         }
         emitted_out.assign(buf, buf + cnt);
@@ -280,12 +293,25 @@ public:
                          bool allow_block_spec,
                          BatchSpecResult& result,
                          const SamplingParams* sampling_params = nullptr) override {
+        return spec_step_batch_ex(mode, B, slot_ids, input_tokens, max_emit_per_slot,
+                                  allow_block_spec, result, sampling_params, nullptr);
+    }
+
+    bool spec_step_batch_ex(BatchSpecMode mode,
+                            uint32_t B,
+                            const uint32_t* slot_ids,
+                            const int32_t* input_tokens,
+                            const uint32_t* max_emit_per_slot,
+                            bool allow_block_spec,
+                            BatchSpecResult& result,
+                            const SamplingParams* sampling_params = nullptr,
+                            const uint8_t* ignore_eos_mask = nullptr) override {
         if (mode != BatchSpecMode::BLOCK_SPEC) return false;
         return inkling2_engine_spec_step_batch(
             eng_, B, slot_ids, input_tokens, max_emit_per_slot, allow_block_spec,
             result.out_tokens_stride8, result.out_counts,
             &result.drafted, &result.accepted, &result.ran_block_verify,
-            sampling_params);
+            sampling_params, ignore_eos_mask);
     }
 
     void suffix_reset_slot(uint32_t sess) override {

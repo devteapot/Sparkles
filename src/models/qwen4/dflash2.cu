@@ -1135,6 +1135,7 @@ dflash2_switch_select_prep_kernel(
         vst->n_acc       = 0u;
         vst->bonus_tok   = 0;
         vst->rope_delta  = sw_in->rope_delta;
+        vst->ignore_eos  = sw_in->ignore_eos;
         ctrl->token_id   = sw_in->anchor_token;
         ctrl->pos        = sw_in->pos0;
         ctrl->rope_delta = sw_in->rope_delta;
@@ -1232,9 +1233,10 @@ dflash2_batch_switch_select_prep_kernel(
         }
     }
 
-    bvst->B            = B;
-    bvst->kd           = best_k;
-    bvst->pred_exp_acc = best_raw_acc;
+    bvst->B               = B;
+    bvst->kd              = best_k;
+    bvst->pred_exp_acc    = best_raw_acc;
+    bvst->ignore_eos_mask = sw_in->ignore_eos_mask;
     for (uint32_t s = 0u; s < B; ++s) {
         bvst->pos0[s]       = sw_in->pos0[s];
         bvst->rope_delta[s] = sw_in->rope_delta[s];
@@ -6899,7 +6901,7 @@ __global__ void __launch_bounds__(32)
 dflash2_prep_verify_from_draft_kernel(
     DFlash2VerifyState* __restrict__ vst,
     const int32_t* __restrict__ draft_tokens,
-    int32_t anchor_token, uint32_t pos0, uint32_t kd, int32_t rope_delta)
+    int32_t anchor_token, uint32_t pos0, uint32_t kd, int32_t rope_delta, uint32_t ignore_eos)
 {
     const uint32_t tid = threadIdx.x;
     if (tid == 0u) {
@@ -6908,6 +6910,7 @@ dflash2_prep_verify_from_draft_kernel(
         vst->kd         = kd;
         vst->n_acc      = 0u;
         vst->rope_delta = rope_delta;
+        vst->ignore_eos = ignore_eos;
     } else if (tid <= kd) {
         vst->vtoks[tid] = draft_tokens[tid - 1u];
     }
@@ -6917,10 +6920,12 @@ __global__ void __launch_bounds__(32)
 dflash2_eval_accept_kernel(DFlash2VerifyState* __restrict__ vst, uint32_t* __restrict__ d_n_acc,
                            uint32_t kd, int32_t eos0, int32_t eos1) {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    const bool ignore_eos = (vst->ignore_eos != 0u);
     uint32_t n_acc = 0u;
     for (uint32_t i = 0; i < kd; ++i) {
         const int32_t vt = vst->ver_argmax[i];
-        if (vt == vst->vtoks[i + 1u] && vt != eos0 && vt != eos1) {
+        const bool hit_eos = !ignore_eos && ((eos0 >= 0 && vt == eos0) || (eos1 >= 0 && vt == eos1));
+        if (vt == vst->vtoks[i + 1u] && !hit_eos) {
             n_acc = i + 1u;
         } else {
             break;
@@ -7712,10 +7717,12 @@ batch_df_eval_accept_kernel(DFlash2BatchVerifyState* __restrict__ bvst, uint32_t
                             int32_t eos0, int32_t eos1) {
     const uint32_t s = threadIdx.x;
     if (s >= B) return;
+    const bool slot_ignore_eos = ((bvst->ignore_eos_mask >> s) & 1u) != 0u;
     uint32_t n_acc = 0u;
     for (uint32_t d = 0u; d < kd; ++d) {
         const int32_t vt = bvst->ver_argmax[d * B + s];
-        if (vt == bvst->vtoks[(d + 1u) * B + s] && vt != eos0 && vt != eos1) {
+        const bool hit_eos = !slot_ignore_eos && ((eos0 >= 0 && vt == eos0) || (eos1 >= 0 && vt == eos1));
+        if (vt == bvst->vtoks[(d + 1u) * B + s] && !hit_eos) {
             n_acc = d + 1u;
         } else {
             break;
@@ -7992,6 +7999,7 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
         tvst->bonus_tok    = 0;
         tvst->pred_exp_acc = 0.0f;
         tvst->rope_delta   = sw_in->rope_delta;
+        tvst->ignore_eos   = sw_in->ignore_eos;
 
         ctrl->token_id   = sw_in->anchor_token;
         ctrl->pos        = sw_in->pos0;
@@ -8131,6 +8139,7 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
     tvst->bonus_tok    = 0;
     tvst->pred_exp_acc = best_raw_sum;
     tvst->rope_delta   = sw_in->rope_delta;
+    tvst->ignore_eos   = sw_in->ignore_eos;
 
     ctrl->token_id   = sw_in->anchor_token;
     ctrl->pos        = sw_in->pos0;
@@ -8983,6 +8992,7 @@ dflash2_tree_eval_accept_kernel(
     uint32_t T, int32_t eos0, int32_t eos1)
 {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    const bool ignore_eos = (tvst->ignore_eos != 0u);
     uint32_t cur = 0u;
     uint32_t n_acc = 0u;
     tvst->commit_rows[0] = 0u;
@@ -8990,7 +9000,7 @@ dflash2_tree_eval_accept_kernel(
     for (uint32_t step = 0u; step < max_steps; ++step) {
         const int32_t target_tok = tvst->ver_argmax[cur];
         tvst->accepted_tokens[step] = target_tok;
-        if (target_tok == eos0 || target_tok == eos1) break;
+        if (!ignore_eos && ((eos0 >= 0 && target_tok == eos0) || (eos1 >= 0 && target_tok == eos1))) break;
         int32_t matched = -1;
         for (uint32_t r = cur + 1u; r < T; ++r) {
             if ((uint32_t)tvst->parent[r] == cur && tvst->vtoks[r] == target_tok) {
@@ -14220,9 +14230,11 @@ void launch_dflash2_set_verify_ctrl(
 
 void launch_dflash2_prep_verify_from_draft(
     DFlash2VerifyState* d_vst, const int32_t* d_draft_tokens,
-    int32_t anchor_token, uint32_t pos0, uint32_t kd, cudaStream_t stream, int32_t rope_delta)
+    int32_t anchor_token, uint32_t pos0, uint32_t kd, cudaStream_t stream,
+    int32_t rope_delta, uint32_t ignore_eos)
 {
-    dflash2_prep_verify_from_draft_kernel<<<1, 32, 0, stream>>>(d_vst, d_draft_tokens, anchor_token, pos0, kd, rope_delta);
+    dflash2_prep_verify_from_draft_kernel<<<1, 32, 0, stream>>>(
+        d_vst, d_draft_tokens, anchor_token, pos0, kd, rope_delta, ignore_eos);
 }
 
 /* ============================================================================

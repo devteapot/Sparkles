@@ -2572,6 +2572,7 @@ static __global__ void mtp_init_cycle_kernel(
     st->pos0       = in->pos0;
     st->n_acc      = 0u;
     st->rope_delta = in->rope_delta;
+    st->ignore_eos = in->ignore_eos;
 }
 
 static __global__ void mtp_set_draft_ctrl_kernel(
@@ -2600,10 +2601,11 @@ static __global__ void mtp_eval_accept_kernel(
     int32_t eos0,
     int32_t eos1)
 {
+    const bool ignore_eos = (st->ignore_eos != 0u);
     uint32_t na = 0u;
     while (na < kd && st->ver_argmax[na] == st->vtoks[na + 1u]) {
         const int32_t t = st->ver_argmax[na];
-        if ((eos0 >= 0 && t == eos0) || (eos1 >= 0 && t == eos1)) break;
+        if (!ignore_eos && ((eos0 >= 0 && t == eos0) || (eos1 >= 0 && t == eos1))) break;
         ++na;
     }
     st->n_acc  = na;
