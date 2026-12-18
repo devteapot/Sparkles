@@ -840,6 +840,8 @@ def run_suite(
         assert int(h_final.get("lazy_graph_captures", -1)) == 0, f"lazy_graph_captures != 0: {h_final}"
         assert float(h_final.get("gpu_allocated_gb", 999.0)) <= 112.0, f"gpu_allocated_gb > 112.0: {h_final}"
         assert int(h_final.get("active_slots", -1)) == 0, f"Expected active_slots == 0 at idle: {h_final}"
+        assert int(h_final.get("generated_tokens_total", 0)) > 0, f"generated_tokens_total not counting: {h_final}"
+        assert int(h_final.get("requests_completed_total", 0)) > 0, f"requests_completed_total not counting: {h_final}"
 
         rc, _ = stop_server(proc)
         proc = None

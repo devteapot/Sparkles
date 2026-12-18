@@ -215,6 +215,14 @@ static void append_u32(std::string& out, uint32_t v) {
     if (n > 0) out.append(buf, (size_t)n);
 }
 
+/* Cumulative counters served on /health; bumped once per finished request on every endpoint (stream and non-stream). */
+static std::atomic<uint64_t> g_generated_tokens_total{0};
+static std::atomic<uint64_t> g_requests_completed_total{0};
+static void count_completed_request(uint32_t comp_toks) {
+    g_generated_tokens_total.fetch_add(comp_toks, std::memory_order_relaxed);
+    g_requests_completed_total.fetch_add(1, std::memory_order_relaxed);
+}
+
 static void append_usage_json(std::string& out, uint32_t prompt_toks, uint32_t comp_toks, uint32_t cached_toks) {
     out.append("{\"prompt_tokens\":");
     append_u32(out, prompt_toks);
@@ -585,6 +593,7 @@ private:
                 }
                 if (fe.flags & FastTokenEvent::FLAG_FINISHED) {
                     c.comp_toks = fe.completion_tokens;
+                    count_completed_request(c.comp_toks);
                     c.had_error = (fe.flags & FastTokenEvent::FLAG_ERROR) != 0u;
                     if (!emsg.empty()) c.err_msg = std::move(emsg);
                     c.finish_reason = finish_code_to_str(fe.finish_code);
@@ -1372,6 +1381,8 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"paged_kv\":" << (caps.paged_kv ? "true" : "false") << ","
         << "\"has_vision\":" << (caps.has_vision ? "true" : "false") << ","
         << "\"kv_page_tokens\":" << caps.kv_page_tokens << ","
+        << "\"generated_tokens_total\":" << g_generated_tokens_total.load(std::memory_order_relaxed) << ","
+        << "\"requests_completed_total\":" << g_requests_completed_total.load(std::memory_order_relaxed) << ","
         << "\"active_slots\":" << st.active_slots << ","
         << "\"decoding_slots\":" << st.decoding_slots << ","
         << "\"prefilling_slots\":" << st.prefilling_slots << ","
@@ -2423,6 +2434,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         }
         if (ev.finished) {
             comp_toks = ev.completion_tokens;
+            count_completed_request(comp_toks);
             had_error = ev.error;
             if (!ev.error_message.empty()) err_msg = ev.error_message;
             finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
@@ -2679,6 +2691,7 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
         }
         if (ev.finished) {
             comp_toks = ev.completion_tokens;
+            count_completed_request(comp_toks);
             had_error = ev.error;
             if (!ev.error_message.empty()) err_msg = ev.error_message;
             finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
@@ -2973,6 +2986,7 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
         }
         if (ev.finished) {
             comp_toks = ev.completion_tokens;
+            count_completed_request(comp_toks);
             had_error = ev.error;
             if (!ev.error_message.empty()) err_msg = ev.error_message;
             finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
@@ -3225,6 +3239,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         }
         if (ev.finished) {
             comp_toks = ev.completion_tokens;
+            count_completed_request(comp_toks);
             had_error = ev.error;
             if (!ev.error_message.empty()) err_msg = ev.error_message;
             finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
