@@ -5,14 +5,16 @@
  *
  * Matches vllm/models/nemotron_shortcut/nvidia/mtp.py:
  *   - Shared single MTP block reused across speculative depths d = 1..3
- *   - enorm(embed(tok)) || hnorm(h_prev) -> eh_proj [H, 2*H]
+ *   - Fused embed + enorm(embed(tok)) || hnorm(h_prev) -> eh_proj [H, 2*H]
  *   - Single ShortcutMoEAttentionLayer (or NemotronShortcutMoEAttentionLayer when
  *     moe_shortcut_disable_mtp == true) with plain residual (wide_residual=false)
- *   - Optional 4-head DSA Lightning Indexer (active when sdsa_enabled && pos >= index_topk)
+ *   - 16-head MQA KV-sharing Split-K attention (BF16 or Group-32 FP8 KV, dense & sparse)
+ *   - Native Group-32 FP8 4-head DSA Lightning Indexer + Multi-CTA 3-pass exact radix Top-K
+ *   - Zero-lcuda VmmSlab demand-paged KV & indexer caches with 0-based relative lane pooling
+ *   - Dense + Sparse Fork-Join CUDA Graphs (greedy & stochastic) with routed-MoE overlap
  *   - Optional native qscale_weight MXFP8 quantization for quantizable dense projections
  *   - Offset-sorted pinned-staging zero-copy loader for native MXFP4/NVFP4 routed experts
  *   - final_layernorm -> shared lm_head -> greedy/stochastic draft token
- *   - Own paged/contiguous KV cache + DSA indexer key cache for the single MTP attention layer
  *   - Transactional rollback for GDP conv/SSM state, KV positions, and MTP KV state
  */
 
