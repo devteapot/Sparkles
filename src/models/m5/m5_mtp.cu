@@ -3,7 +3,7 @@
  * (Nano & Flash — NemotronShortcut).
  *
  * Implements:
- *   - Single shared MTP block reused across speculative depths d = 1..3
+ *   - Single shared MTP block reused across speculative depths d = 1..7 (B==1) / 1..3 (B>=2)
  *   - Both Shortcut MoE-Attn (default) and plain MoE-Attn (moe_shortcut_disable_mtp)
  *   - Own per-slot KV cache for the single MTP attention layer + prefix-cache snapshot
  *   - Transactional lossless verification & exact GDP/KV rollback for slot-0 and batch
@@ -59,7 +59,7 @@ struct M5MtpModule {
     M5WeightFormat        dense_format = M5_WEIGHT_BF16;
     cudaStream_t          stream       = nullptr;
 
-    /* MTP weights (single shared block reused for depth 1..3) */
+    /* MTP weights (single shared block reused for depth 1..7) */
     const __nv_bfloat16* enorm_w             = nullptr; /* [H] */
     const __nv_bfloat16* hnorm_w             = nullptr; /* [H] */
     M5LinearWeight       eh_proj{};                     /* [H, 2*H] */
@@ -119,8 +119,20 @@ struct M5MtpModule {
     std::vector<uint32_t> slot_kv_end;             /* [max_batch] exclusive end of valid MTP KV [start..end) */
     std::vector<int32_t>  slot_to_lane;            /* [max_batch] active VMM lane or -1 */
     std::vector<uint8_t>  lane_in_use;             /* [max_batch] lane occupancy bitmap */
-    std::vector<float>    acc_num_ema;             /* [max_batch] EMA of n_acc (depth-invariant MLE numerator) */
-    std::vector<float>    acc_den_ema;             /* [max_batch] EMA of min(n_acc+1, lim) (MLE denominator) */
+    std::vector<float>    acc_num_ema;             /* [max_batch] EMA of base n_acc (depth-invariant MLE numerator) */
+    std::vector<float>    acc_den_ema;             /* [max_batch] EMA of base trials (MLE denominator) */
+    std::vector<float>    b1_d5_num_ema;           /* [max_batch] B==1 marginal d in {3,4} acceptance numerator */
+    std::vector<float>    b1_d5_den_ema;           /* [max_batch] B==1 marginal d in {3,4} trials denominator */
+    std::vector<float>    b1_d7_num_ema;           /* [max_batch] B==1 marginal d in {5,6} acceptance numerator */
+    std::vector<float>    b1_d7_den_ema;           /* [max_batch] B==1 marginal d in {5,6} trials denominator */
+    std::vector<uint32_t> b1_spec_rounds;          /* [max_batch] completed B==1 spec rounds (warmup gate) */
+    std::vector<uint32_t> b1_low_streak;           /* [max_batch] consecutive n_acc<=1 rounds for burst drop */
+    std::vector<uint32_t> b1_d5_cooldown;          /* [max_batch] rounds holding kd<=3 after d5 miss/burst */
+    std::vector<uint32_t> b1_d5_backoff;           /* [max_batch] exponential backoff (6->12->24) for k=5 probes */
+    std::vector<uint32_t> b1_d7_cooldown;          /* [max_batch] rounds holding kd<=5 after d7 miss/burst */
+    std::vector<uint32_t> b1_d7_backoff;           /* [max_batch] exponential backoff (6->12->24) for k=7 probes */
+    std::vector<uint32_t> b1_stepdown_cap;         /* [max_batch] 1-round cap on k=7 hard miss */
+    std::atomic<uint64_t> depth_hist[M5_MTP_MAX_DEPTH + 1u]{}; /* telemetry: spec cycles by actual_kd */
     uint32_t              ar_probe_cnt = 0u;       /* periodic kd=1 re-probe counter when B>=5 AR gate triggers */
 
     /* Scratch buffers for 1-token MTP draft steps */
@@ -157,9 +169,9 @@ struct M5MtpModule {
     int32_t*          d_draft_seq     = nullptr; /* [8] device token sequence [cur_tok, draft_1..kd] */
     M5SamplingParams* d_greedy_sp     = nullptr; /* [8] pre-initialized greedy params for draft & verify */
     M5SamplingParams* d_stoch_sp      = nullptr; /* [1] */
-    M5SamplingParams* d_draft_sps     = nullptr; /* [4] per-depth sampling params for zero-sync draft loop */
+    M5SamplingParams* d_draft_sps     = nullptr; /* [8] per-depth sampling params for zero-sync draft loop */
     int32_t*          d_verify_toks   = nullptr; /* [8] */
-    float*            d_draft_probs   = nullptr; /* [4, V] for lossless stochastic rejection sampling */
+    float*            d_draft_probs   = nullptr; /* [max(max_batch_spec*4, 8), V] for lossless stochastic rejection sampling */
     float*            d_target_probs  = nullptr; /* [V] */
     float*            d_res_probs     = nullptr; /* [V] */
     float*            d_res_sum       = nullptr; /* [1] */
@@ -168,27 +180,32 @@ struct M5MtpModule {
     /* In-GPU per-(batch_slot, step, layer) GDP verify checkpoint buffers (zero CPU D2H/H2D rollback,
      * VmmSlab demand-paged so boot & c1..c4 pay 0 extra physical UMA until higher B is used!) */
     static constexpr uint32_t MAX_BATCH_SPEC = 8u;
-    uint32_t          max_batch_spec     = 1u;
-    uint32_t          num_gdp_layers     = 0u;
-    uint32_t          gdp_ckpt_max_batch = 0u;
-    uint32_t          gdp_ckpt_max_steps = 0u;
-    uint32_t          gdp_ssm_elems      = 0u;
-    uint32_t          gdp_conv_elems     = 0u;
+    uint32_t          max_batch_spec      = 1u;
+    uint32_t          num_gdp_layers      = 0u;
+    uint32_t          gdp_ckpt_max_batch  = 0u;
+    uint32_t          gdp_ckpt_base_steps = 0u; /* steps 0..base_steps-1 (<=3) across all B slots */
+    uint32_t          gdp_ckpt_max_steps  = 0u; /* total steps for B==1 (<=7) */
+    uint32_t          gdp_ssm_elems       = 0u;
+    uint32_t          gdp_conv_elems      = 0u;
     sparkles::VmmSlab gdp_ssm_ckpt_slab;
     sparkles::VmmSlab gdp_conv_ckpt_slab;
-    float*            d_gdp_ssm_ckpts    = nullptr; /* [max_batch_spec, max_steps, num_gdp_layers, ssm_elems] */
-    __nv_bfloat16*    d_gdp_conv_ckpts   = nullptr; /* [max_batch_spec, max_steps, num_gdp_layers, conv_elems] */
-    float**           d_gdp_ssm_ptrs     = nullptr; /* [num_gdp_layers] -> eng->gdp_ssm_states[g] */
-    __nv_bfloat16**   d_gdp_conv_ptrs    = nullptr; /* [num_gdp_layers] -> eng->gdp_conv_states[g] */
+    sparkles::VmmSlab gdp_deep_ssm_ckpt_slab;
+    sparkles::VmmSlab gdp_deep_conv_ckpt_slab;
+    float*            d_gdp_ssm_ckpts       = nullptr; /* [max_batch_spec, base_steps, num_gdp_layers, ssm_elems] */
+    __nv_bfloat16*    d_gdp_conv_ckpts      = nullptr; /* [max_batch_spec, base_steps, num_gdp_layers, conv_elems] */
+    float*            d_gdp_deep_ssm_ckpts  = nullptr; /* [1, max_steps - base_steps, num_gdp_layers, ssm_elems] */
+    __nv_bfloat16*    d_gdp_deep_conv_ckpts = nullptr; /* [1, max_steps - base_steps, num_gdp_layers, conv_elems] */
+    float**           d_gdp_ssm_ptrs        = nullptr; /* [num_gdp_layers] -> eng->gdp_ssm_states[g] */
+    __nv_bfloat16**   d_gdp_conv_ptrs       = nullptr; /* [num_gdp_layers] -> eng->gdp_conv_states[g] */
 
-    /* Greedy & Stochastic Fork-Join MTP draft CUDA Graphs ([0]=dense, [1]=sparse; kd = 1..3) + pinned staging */
+    /* Greedy & Stochastic Fork-Join MTP draft CUDA Graphs ([0]=dense, [1]=sparse; kd = 1..7) + pinned staging */
     static constexpr uint32_t STOCH_GRID = 32u;
     __nv_bfloat16*    d_h_seed             = nullptr; /* [H] per-step seed hidden for graph draft d=0 */
     uint32_t*         d_mtp_meta           = nullptr; /* [4] {lane, base_rel_pos, 0, 0} */
     uint32_t*         h_mtp_meta           = nullptr; /* pinned host [4] */
     int32_t*          h_draft_seq          = nullptr; /* pinned host [8] */
     int32_t*          h_verify_toks        = nullptr; /* pinned host [8] */
-    M5SamplingParams* h_draft_sps          = nullptr; /* pinned host [4] */
+    M5SamplingParams* h_draft_sps          = nullptr; /* pinned host [8] */
     float*            d_target_probs_batch = nullptr; /* [max_batch_spec, 4, V] unnormalized target weights */
     float*            d_blk_max            = nullptr; /* [max_batch_spec * 4, 32] */
     int32_t*          d_blk_argmax         = nullptr; /* [max_batch_spec * 4, 32] */
@@ -198,7 +215,7 @@ struct M5MtpModule {
     float*            d_target_invZ        = nullptr; /* [max_batch_spec * 4] */
     int32_t*          d_target_argmax      = nullptr; /* [max_batch_spec * 4] */
     float*            d_res_blk_sum        = nullptr; /* [max_batch_spec, 32] */
-    int32_t*          d_stoch_out          = nullptr; /* [max_batch_spec, 8] {n_acc, out_tok[0..3], ...} */
+    int32_t*          d_stoch_out          = nullptr; /* [max(max_batch_spec*8, 16)] {n_acc, out_tok[0..kd], ...} */
     int32_t*          h_stoch_out          = nullptr; /* pinned host [max_batch_spec, 8] */
 
     /* Track 8C / 9A: Batched B=2..8 MTP draft/verify/rollback/refresh metadata & CUDA Graphs */
@@ -244,8 +261,8 @@ struct M5MtpModule {
     uint32_t*         h_ar_slots           = nullptr; /* pinned host */
     uint32_t*         h_ar_lanes           = nullptr; /* pinned host */
     uint32_t*         h_ar_rel_pos         = nullptr; /* pinned host */
-    M5DecodeGraphSlot draft_graphs[2][4]{};           /* [0]=dense, [1]=sparse; indexed by kd in [1..3] */
-    M5DecodeGraphSlot stoch_draft_graphs[2][4]{};     /* [0]=dense, [1]=sparse; indexed by kd in [1..3] */
+    M5DecodeGraphSlot draft_graphs[2][M5_MTP_MAX_DEPTH + 1u]{};       /* [0]=dense, [1]=sparse; kd in [1..7] */
+    M5DecodeGraphSlot stoch_draft_graphs[2][M5_MTP_MAX_DEPTH + 1u]{}; /* [0]=dense, [1]=sparse; kd in [1..7] */
     M5DecodeGraphSlot batch_draft_graphs[2][MAX_BATCH_SPEC + 1u][4]{};
     M5DecodeGraphSlot batch_stoch_draft_graphs[2][MAX_BATCH_SPEC + 1u][4]{};
 
@@ -339,7 +356,8 @@ struct M5MtpModule {
         return k_slab.mapped() + v_slab.mapped() +
                k_scale_slab.mapped() + v_scale_slab.mapped() +
                idx_k_slab.mapped() + idx_k_scale_slab.mapped() +
-               gdp_ssm_ckpt_slab.mapped() + gdp_conv_ckpt_slab.mapped();
+               gdp_ssm_ckpt_slab.mapped() + gdp_conv_ckpt_slab.mapped() +
+               gdp_deep_ssm_ckpt_slab.mapped() + gdp_deep_conv_ckpt_slab.mapped();
     }
 };
 
@@ -4328,16 +4346,17 @@ __device__ __forceinline__ void mtp_st_evict_first_256b(void* ptr, uint4 lo, uin
 #endif
 }
 
-/* Fused 1-warp seen-mask update for up to 4 emitted tokens on a single slot (0 H2D copy). */
-__global__ void __launch_bounds__(32) mtp_mark_seen_4_kernel(
+/* Fused 1-warp seen-mask update for up to 8 emitted tokens on a single slot (0 H2D copy). */
+__global__ void __launch_bounds__(32) mtp_mark_seen_8_kernel(
     uint32_t* __restrict__ slot_mask,
     uint32_t V,
     uint32_t count,
-    int32_t t0, int32_t t1, int32_t t2, int32_t t3)
+    int32_t t0, int32_t t1, int32_t t2, int32_t t3,
+    int32_t t4, int32_t t5, int32_t t6, int32_t t7)
 {
     if (threadIdx.x != 0u) return;
-    const int32_t toks[4] = {t0, t1, t2, t3};
-    const uint32_t n = (count < 4u) ? count : 4u;
+    const int32_t toks[8] = {t0, t1, t2, t3, t4, t5, t6, t7};
+    const uint32_t n = (count < 8u) ? count : 8u;
     for (uint32_t i = 0u; i < n; ++i) {
         const int32_t tok = toks[i];
         if (tok >= 0 && (uint32_t)tok < V) {
@@ -4445,17 +4464,21 @@ __global__ void __launch_bounds__(256) mtp_restore_gdp_fused_kernel(
 
 void mtp_restore_gdp_checkpoint(M5MtpModule* mtp, uint32_t sess, uint32_t ckpt_idx, cudaStream_t st) {
     if (!mtp || mtp->num_gdp_layers == 0u || ckpt_idx >= mtp->gdp_ckpt_max_steps) return;
-    const bool do_ssm  = (mtp->d_gdp_ssm_ckpts && mtp->d_gdp_ssm_ptrs && mtp->gdp_ssm_elems > 0u);
-    const bool do_conv = (mtp->d_gdp_conv_ckpts && mtp->d_gdp_conv_ptrs && mtp->gdp_conv_elems > 0u);
+    const bool use_deep = (ckpt_idx >= mtp->gdp_ckpt_base_steps);
+    const float* ssm_src_base = use_deep ? mtp->d_gdp_deep_ssm_ckpts : mtp->d_gdp_ssm_ckpts;
+    const __nv_bfloat16* conv_src_base = use_deep ? mtp->d_gdp_deep_conv_ckpts : mtp->d_gdp_conv_ckpts;
+    const uint32_t local_idx = use_deep ? (ckpt_idx - mtp->gdp_ckpt_base_steps) : ckpt_idx;
+    const bool do_ssm  = (ssm_src_base && mtp->d_gdp_ssm_ptrs && mtp->gdp_ssm_elems > 0u);
+    const bool do_conv = (conv_src_base && mtp->d_gdp_conv_ptrs && mtp->gdp_conv_elems > 0u);
     if (!do_ssm && !do_conv) return;
     const uint32_t ssm_ctas  = do_ssm  ? std::max(1u, std::min((mtp->gdp_ssm_elems  + 2047u) / 2048u, 16u)) : 0u;
     const uint32_t conv_ctas = do_conv ? std::max(1u, std::min((mtp->gdp_conv_elems + 4095u) / 4096u, 2u))  : 0u;
     mtp_restore_gdp_fused_kernel<<<dim3(ssm_ctas + conv_ctas, mtp->num_gdp_layers), 256u, 0, st>>>(
-        do_ssm  ? mtp->d_gdp_ssm_ckpts  : nullptr,
+        do_ssm  ? ssm_src_base  : nullptr,
         do_ssm  ? mtp->d_gdp_ssm_ptrs   : nullptr,
-        do_conv ? mtp->d_gdp_conv_ckpts : nullptr,
+        do_conv ? conv_src_base : nullptr,
         do_conv ? mtp->d_gdp_conv_ptrs  : nullptr,
-        mtp->num_gdp_layers, sess, ckpt_idx,
+        mtp->num_gdp_layers, sess, local_idx,
         mtp->gdp_ssm_elems, mtp->gdp_conv_elems, ssm_ctas);
 }
 
@@ -4558,7 +4581,7 @@ void mtp_restore_gdp_checkpoints_batch(M5MtpModule* mtp, uint32_t n_rb, cudaStre
         do_ssm  ? mtp->d_gdp_ssm_ptrs   : nullptr,
         do_conv ? mtp->d_gdp_conv_ckpts : nullptr,
         do_conv ? mtp->d_gdp_conv_ptrs  : nullptr,
-        mtp->d_rb_meta, n_rb, mtp->num_gdp_layers, mtp->gdp_ckpt_max_steps,
+        mtp->d_rb_meta, n_rb, mtp->num_gdp_layers, mtp->gdp_ckpt_base_steps,
         mtp->gdp_ssm_elems, mtp->gdp_conv_elems, ssm_ctas);
 }
 
@@ -6465,7 +6488,7 @@ void enqueue_mtp_single_step_logits(
     }
 }
 
-/* Enqueue ALL kd in {1, 2, 3} repeated MTP draft steps inside ONE CUDA Graph.
+/* Enqueue ALL kd in [1..7] repeated MTP draft steps inside ONE CUDA Graph.
  * Supports BOTH dense (sparse_mode=0) & sparse DSA (sparse_mode=1), and BOTH greedy & stochastic! */
 void enqueue_mtp_draft_graph_body(M5MtpModule* mtp, M5Engine* eng, uint32_t kd, uint32_t v_draft,
                                   bool sparse_mode, bool stochastic,
@@ -6499,8 +6522,18 @@ void enqueue_mtp_draft_graph_body(M5MtpModule* mtp, M5Engine* eng, uint32_t kd, 
     }
 }
 
+static inline uint32_t m5_mtp_snap_b1_kd(const M5MtpModule* mtp, uint32_t kd) {
+    if (!mtp || kd == 0u) return 0u;
+    kd = std::min(kd, std::min(mtp->max_depth, M5_MTP_MAX_DEPTH));
+    while (kd > 0u && !m5_mtp_is_b1_graph_kd(mtp, kd)) --kd;
+    return kd;
+}
+
 bool ensure_mtp_draft_graph(M5Engine* eng, M5MtpModule* mtp, uint32_t kd, bool sparse_mode, bool stochastic) {
-    if (!eng || !mtp || !mtp->ready || !eng->opts.use_cuda_graph || kd == 0u || kd > 3u) return false;
+    if (!eng || !mtp || !mtp->ready || !eng->opts.use_cuda_graph ||
+        kd == 0u || kd > M5_MTP_MAX_DEPTH) {
+        return false;
+    }
     const int m = sparse_mode ? 1 : 0;
     M5DecodeGraphSlot& slot = stochastic ? mtp->stoch_draft_graphs[m][kd] : mtp->draft_graphs[m][kd];
     if (slot.exec)   return true;
@@ -7681,6 +7714,9 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             mtp->d_batch_slot_ids, mtp->d_acc_row_idx, B, V);
     }
 
+    if (actual_kd <= M5_MTP_MAX_DEPTH) {
+        mtp->depth_hist[actual_kd].fetch_add(1ull, std::memory_order_relaxed);
+    }
     if (out_drafted)  *out_drafted  = total_d;
     if (out_accepted) *out_accepted = total_a;
     if (out_used_kd)  *out_used_kd  = actual_kd;
@@ -7696,8 +7732,10 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                                  int32_t* out_tokens, uint32_t& out_count,
                                  uint64_t& drafted_cnt, uint64_t& accepted_cnt,
                                  const M5SamplingParams* sampling,
-                                 bool ignore_eos = false) {
+                                 bool ignore_eos = false,
+                                 uint32_t* out_used_kd = nullptr) {
     out_count = 0u;
+    if (out_used_kd) *out_used_kd = 1u;
     if (max_emit == 0u || sess >= eng->opts.max_batch) return false;
 
     const M5SamplingParams sp_in = sampling ? *sampling : M5SamplingParams{};
@@ -7711,17 +7749,76 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     }
 
     const uint32_t pre_pos = eng->sess_pos[sess];
-    uint32_t kd = (req_kd > 0u) ? std::min(req_kd, mtp->max_depth) : mtp->max_depth;
+    const uint32_t max_d = std::min(mtp->max_depth, M5_MTP_MAX_DEPTH);
+    uint32_t kd = (req_kd > 0u) ? std::min(req_kd, max_d) : max_d;
     if (mtp->adaptive && req_kd == 0u) {
-        const float den = mtp->acc_den_ema[sess];
-        const float p_hat = (den > 1e-4f) ? (mtp->acc_num_ema[sess] / den) : 0.72f;
-        if (p_hat < 0.25f)      kd = 1u;
-        else if (p_hat < 0.42f) kd = std::min(2u, mtp->max_depth);
+        /* Wave 12A: Strict B==1 Three-Stage Staged-Escalation Adaptive Depth Controller (k in {1,2,3,5,7}):
+         *   Tracks 3 independent unbiased marginal acceptance EMAs:
+         *     - p_base (d in 0..2): gates entry out of base regime (k<=3)
+         *     - p_d5   (d in 3..4): evaluated via k=5 probes first (never jumps blindly k=3 -> k=7)
+         *     - p_d7   (d in 5..6): unlocked only when k=5 sustains p_d5 >= 0.80
+         *   Maximizes expected tok/ms using measured GB10 verify+draft cost ratios:
+         *     E[emit(3)] = 1 + pb + pb^2 + pb^3
+         *     E[emit(5)] = E[emit(3)] + pb^3 * (p5 + p5^2)
+         *     E[emit(7)] = E[emit(5)] + pb^3 * p5^2 * (p7 + p7^2)
+         *   Separate exponential-backoff cooldowns (6->12->24) for k=5 and k=7 plus fast rejection-burst
+         *   hysteresis guarantee 0% regression on prose, transitions, and depth-decaying streams while
+         *   holding k=5 on moderate-decay structured streams and k=7 on very-high-acceptance streams. */
+        const float den  = mtp->acc_den_ema[sess];
+        const float pb   = (den > 1e-4f) ? (mtp->acc_num_ema[sess] / den) : 0.72f;
+        const float d5d  = mtp->b1_d5_den_ema[sess];
+        const float p5   = (d5d > 1e-4f) ? (mtp->b1_d5_num_ema[sess] / d5d) : 0.72f;
+        const float d7d  = mtp->b1_d7_den_ema[sess];
+        const float p7   = (d7d > 1e-4f) ? (mtp->b1_d7_num_ema[sess] / d7d) : 0.72f;
+        const bool in_warmup = (mtp->b1_spec_rounds[sess] < 3u);
+        const bool cool5     = (mtp->b1_d5_cooldown[sess] > 0u);
+        const bool cool7     = (mtp->b1_d7_cooldown[sess] > 0u);
+        const uint32_t base_cap = std::min(M5_MTP_BATCH_MAX_DEPTH, max_d);
+        if (pb < 0.25f) {
+            kd = 1u;
+        } else if (pb < 0.42f) {
+            kd = std::min(2u, max_d);
+        } else if (in_warmup || cool5 || pb < 0.80f || max_d <= M5_MTP_BATCH_MAX_DEPTH) {
+            kd = base_cap;
+        } else {
+            const float pb2 = pb * pb;
+            const float pb3 = pb2 * pb;
+            const float p5_2 = p5 * p5;
+            const float e3  = 1.0f + pb + pb2 + pb3;
+            const float e5  = e3 + pb3 * (p5 + p5_2);
+            const float e7  = e5 + pb3 * p5_2 * (p7 + p7 * p7);
+            const bool is_nvfp4 = (eng->opts.dense_mode == M5_DENSE_NVFP4);
+            const float kCost5  = is_nvfp4 ? 1.245f : 1.225f;
+            const float kCost7  = is_nvfp4 ? 1.430f : 1.385f;
+            const float r3  = e3;
+            const float r5  = (max_d >= 5u) ? (e5 / kCost5) : 0.0f;
+            const float r7  = (max_d >= 7u && !cool7 && p5 >= 0.80f) ? (e7 / kCost7) : 0.0f;
+            if (max_d >= 7u && r7 > r5 * 1.01f && r7 > r3 * 1.02f) {
+                kd = 7u;
+            } else if (max_d >= 5u && r5 > r3 * 1.02f) {
+                kd = 5u;
+            } else {
+                kd = base_cap;
+            }
+        }
+        if (kd > base_cap && mtp->b1_stepdown_cap[sess] < kd) {
+            kd = mtp->b1_stepdown_cap[sess];
+        }
     }
-    kd = std::min(kd, max_emit - 1u);
+    const uint32_t eff_max_emit = std::min(max_emit, M5_MTP_MAX_DEPTH + 1u);
+    kd = std::min(kd, eff_max_emit - 1u);
     if (pre_pos + 1u + kd > eng->opts.max_ctx) {
         kd = (pre_pos + 1u < eng->opts.max_ctx) ? (eng->opts.max_ctx - pre_pos - 1u) : 0u;
     }
+    if (eng->opts.paged_kv && kd > 0u) {
+        const int32_t* pt = eng->h_page_tables.data() + (size_t)sess * eng->max_pages_per_seq;
+        while (kd > 0u) {
+            const uint32_t end_pg = (pre_pos + kd) / M5_KV_PAGE_TOKENS;
+            if (end_pg < eng->max_pages_per_seq && pt[end_pg] >= 0) break;
+            --kd;
+        }
+    }
+    kd = m5_mtp_snap_b1_kd(mtp, kd);
     if (kd == 0u) {
         int32_t tok = 0;
         if (!m5_engine_decode_slots(eng, 1u, &sess, &cur_tok, sampling, &tok)) return false;
@@ -7749,10 +7846,10 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     if (eng->opts.use_suffix && !allow_mtp) {
         const auto m = eng->suffix_indices[sess].lookup((int)kd);
         if (m.count > 0) {
-            actual_kd = (uint32_t)std::min((int)kd, m.count);
+            actual_kd = m5_mtp_snap_b1_kd(mtp, (uint32_t)std::min((int)kd, m.count));
             for (uint32_t i = 0u; i < actual_kd; ++i) verify_seq[1u + i] = m.tokens[i];
-            used_suffix = true;
-            if (!is_greedy && mtp->d_draft_probs) {
+            used_suffix = (actual_kd > 0u);
+            if (used_suffix && !is_greedy && mtp->d_draft_probs) {
                 cudaMemsetAsync(mtp->d_draft_probs, 0, (size_t)actual_kd * V * sizeof(float), st);
                 const float one = 1.0f;
                 for (uint32_t d = 0u; d < actual_kd; ++d) {
@@ -7804,8 +7901,9 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         const uint32_t base_rel_pos = mtp_base_pos - eff_kv_start;
         mtp_cow_truncate_slot(mtp, sess, base_rel_pos);
         if (base_rel_pos + kd > mtp->max_ctx) {
-            /* Guard against rel_pos overflow */
+            /* Guard against rel_pos overflow and keep kd in the pre-warmed graph set */
             kd = (base_rel_pos < mtp->max_ctx) ? (mtp->max_ctx - base_rel_pos) : 0u;
+            kd = m5_mtp_snap_b1_kd(mtp, kd);
         }
         const uint32_t lane = mtp_acquire_slot_lane(mtp, sess);
         if (kd > 0u && !mtp_ensure_lane_mapped(mtp, lane, base_rel_pos + kd, st)) {
@@ -7820,7 +7918,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         const bool use_sparse_graph = (use_indexer && (max_rel_len > mtp->idx_topk));
         const bool graph_ok =
             eng->opts.use_cuda_graph &&
-            (kd >= 1u && kd <= 3u) &&
+            (kd >= 1u && kd <= M5_MTP_MAX_DEPTH) &&
             (base_rel_pos + kd <= mtp->max_ctx);
         const bool can_greedy_graph = graph_ok && is_greedy && (sp_in.presence_penalty == 0.0f);
         const bool can_stoch_graph  = graph_ok && is_minp_only_stoch;
@@ -7886,7 +7984,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             cudaMemcpyAsync(mtp->d_draft_seq, &cur_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st);
             const bool need_draft_sps = (!is_greedy) || (draft_mask != nullptr);
             if (need_draft_sps) {
-                M5SamplingParams sp_arr[4]{};
+                M5SamplingParams sp_arr[M5_MTP_MAX_DEPTH + 1u]{};
                 for (uint32_t d = 0u; d < kd; ++d) {
                     sp_arr[d] = sp_in;
                     sp_arr[d].presence_reset = false;
@@ -7961,7 +8059,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         return true;
     }
 
-    /* 2. Verify all K = 1 + actual_kd tokens in ONE main-model pass (Fork-Join CUDA Graph for K=2..4) */
+    /* 2. Verify all K = 1 + actual_kd tokens in ONE main-model pass (Fork-Join CUDA Graph for K=2..8) */
     const uint32_t K = 1u + actual_kd;
     float*         d_v_logits = eng->d_logits;
     __nv_bfloat16* d_v_hidden = eng->d_final_hidden;
@@ -8038,7 +8136,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             cudaStreamSynchronize(st);
             out_tokens[out_count++] = bonus;
         }
-    } else if (used_fast_stoch_draft && K <= 4u) {
+    } else if (used_fast_stoch_draft && K <= (M5_MTP_MAX_DEPTH + 1u)) {
         /* Ultra-fast all-in-GPU multi-CTA single-sync lossless Leviathan et al. rejection sampling
          * for canonical production sampling (temperature > 0, optional min_p, presence_penalty == 0). */
         mtp_row_max_p1_kernel<<<dim3(M5MtpModule::STOCH_GRID, K), 256u, 0, st>>>(
@@ -8155,13 +8253,17 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
     }
     if (is_greedy && sp_in.presence_penalty == 0.0f && slot_mask && out_count > 0u) {
-        if (out_count <= 4u) {
-            mtp_mark_seen_4_kernel<<<1u, 32u, 0, st>>>(
+        if (out_count <= 8u) {
+            mtp_mark_seen_8_kernel<<<1u, 32u, 0, st>>>(
                 slot_mask, V, out_count,
                 out_tokens[0],
                 out_count > 1u ? out_tokens[1] : -1,
                 out_count > 2u ? out_tokens[2] : -1,
-                out_count > 3u ? out_tokens[3] : -1);
+                out_count > 3u ? out_tokens[3] : -1,
+                out_count > 4u ? out_tokens[4] : -1,
+                out_count > 5u ? out_tokens[5] : -1,
+                out_count > 6u ? out_tokens[6] : -1,
+                out_count > 7u ? out_tokens[7] : -1);
         } else {
             for (uint32_t i = 0u; i < out_count; ++i) {
                 launch_mark_seen_token(slot_mask, V, out_tokens[i], st);
@@ -8169,21 +8271,130 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
     }
 
+    if (actual_kd <= M5_MTP_MAX_DEPTH) {
+        mtp->depth_hist[actual_kd].fetch_add(1ull, std::memory_order_relaxed);
+    }
+    if (out_used_kd) *out_used_kd = actual_kd;
+
+    /* Update unbiased Three-Stage MLE EMAs (base d in 0..2, d5 in 3..4, d7 in 5..6)
+     * with bounded denominator inertia (den <= 2.5) and separate exponential-backoff cooldowns
+     * plus fast downward hysteresis on rejection bursts. */
+    constexpr float kDeepPriorW = 0.60f;
+    constexpr float kDeepPriorP = 0.72f;
+    mtp->b1_spec_rounds[sess] += 1u;
+    if (mtp->b1_d5_cooldown[sess] > 0u) {
+        mtp->b1_d5_cooldown[sess] -= 1u;
+        if (mtp->b1_d5_cooldown[sess] == 0u) {
+            mtp->b1_d5_num_ema[sess] = kDeepPriorP * kDeepPriorW;
+            mtp->b1_d5_den_ema[sess] = kDeepPriorW;
+        }
+    }
+    if (mtp->b1_d7_cooldown[sess] > 0u) {
+        mtp->b1_d7_cooldown[sess] -= 1u;
+        if (mtp->b1_d7_cooldown[sess] == 0u) {
+            mtp->b1_d7_num_ema[sess] = kDeepPriorP * kDeepPriorW;
+            mtp->b1_d7_den_ema[sess] = kDeepPriorW;
+        }
+    }
+    mtp->b1_stepdown_cap[sess] = M5_MTP_MAX_DEPTH;
     if (eos_truncated) {
         const uint32_t eval_d = std::min(eos_trunc_idx + 1u, actual_kd);
         drafted_cnt  += eval_d;
         accepted_cnt += eval_d;
         if (eval_d > 0u) {
-            mtp->acc_num_ema[sess] = 0.75f * mtp->acc_num_ema[sess] + 0.25f * (float)eval_d;
-            mtp->acc_den_ema[sess] = 0.75f * mtp->acc_den_ema[sess] + 0.25f * (float)eval_d;
+            const float base_eval = (float)std::min(eval_d, M5_MTP_BATCH_MAX_DEPTH);
+            mtp->acc_num_ema[sess] = 0.75f * mtp->acc_num_ema[sess] + 0.25f * base_eval;
+            mtp->acc_den_ema[sess] = 0.75f * mtp->acc_den_ema[sess] + 0.25f * base_eval;
+            if (eval_d > M5_MTP_BATCH_MAX_DEPTH) {
+                const float d5_eval = (float)std::min(eval_d - M5_MTP_BATCH_MAX_DEPTH, 2u);
+                mtp->b1_d5_num_ema[sess] = 0.65f * mtp->b1_d5_num_ema[sess] + 0.35f * d5_eval;
+                mtp->b1_d5_den_ema[sess] = 0.65f * mtp->b1_d5_den_ema[sess] + 0.35f * d5_eval;
+            }
+            if (eval_d > 5u) {
+                const float d7_eval = (float)std::min(eval_d - 5u, 2u);
+                mtp->b1_d7_num_ema[sess] = 0.65f * mtp->b1_d7_num_ema[sess] + 0.35f * d7_eval;
+                mtp->b1_d7_den_ema[sess] = 0.65f * mtp->b1_d7_den_ema[sess] + 0.35f * d7_eval;
+            }
         }
+        mtp->b1_low_streak[sess] = 0u;
     } else {
         drafted_cnt  += actual_kd;
         accepted_cnt += n_acc;
         if (actual_kd > 0u) {
-            const float trials = (float)std::min(n_acc + 1u, actual_kd);
-            mtp->acc_num_ema[sess] = 0.75f * mtp->acc_num_ema[sess] + 0.25f * (float)n_acc;
-            mtp->acc_den_ema[sess] = 0.75f * mtp->acc_den_ema[sess] + 0.25f * trials;
+            const uint32_t base_kd  = std::min(actual_kd, M5_MTP_BATCH_MAX_DEPTH);
+            const uint32_t base_acc = std::min(n_acc, base_kd);
+            const float    base_tr  = (float)std::min(base_acc + 1u, base_kd);
+            mtp->acc_num_ema[sess] = 0.75f * mtp->acc_num_ema[sess] + 0.25f * (float)base_acc;
+            mtp->acc_den_ema[sess] = 0.75f * mtp->acc_den_ema[sess] + 0.25f * base_tr;
+            if (mtp->acc_den_ema[sess] > 2.5f) {
+                const float sc = 2.5f / mtp->acc_den_ema[sess];
+                mtp->acc_num_ema[sess] *= sc;
+                mtp->acc_den_ema[sess]  = 2.5f;
+            }
+            if (n_acc <= 1u) {
+                mtp->b1_low_streak[sess] += 1u;
+            } else if (n_acc >= 3u) {
+                mtp->b1_low_streak[sess] = 0u;
+            }
+            if (actual_kd >= 5u && n_acc >= M5_MTP_BATCH_MAX_DEPTH) {
+                const uint32_t d5_cap = std::min(actual_kd - M5_MTP_BATCH_MAX_DEPTH, 2u);
+                const uint32_t d5_acc = std::min(n_acc - M5_MTP_BATCH_MAX_DEPTH, d5_cap);
+                const float    d5_tr  = (float)std::min(d5_acc + 1u, d5_cap);
+                mtp->b1_d5_num_ema[sess] = 0.65f * mtp->b1_d5_num_ema[sess] + 0.35f * (float)d5_acc;
+                mtp->b1_d5_den_ema[sess] = 0.65f * mtp->b1_d5_den_ema[sess] + 0.35f * d5_tr;
+                if (mtp->b1_d5_den_ema[sess] > 2.5f) {
+                    const float sc = 2.5f / mtp->b1_d5_den_ema[sess];
+                    mtp->b1_d5_num_ema[sess] *= sc;
+                    mtp->b1_d5_den_ema[sess]  = 2.5f;
+                }
+                const float cur_p5 = (mtp->b1_d5_den_ema[sess] > 1e-4f)
+                    ? (mtp->b1_d5_num_ema[sess] / mtp->b1_d5_den_ema[sess])
+                    : 0.0f;
+                if (cur_p5 < 0.68f) {
+                    mtp->b1_d5_cooldown[sess] = mtp->b1_d5_backoff[sess];
+                    mtp->b1_d5_backoff[sess]  = std::min(24u, mtp->b1_d5_backoff[sess] * 2u);
+                } else if (d5_acc >= 2u) {
+                    mtp->b1_d5_backoff[sess]  = 6u;
+                }
+            }
+            if (actual_kd >= 7u && n_acc >= 5u) {
+                const uint32_t d7_cap = std::min(actual_kd - 5u, 2u);
+                const uint32_t d7_acc = std::min(n_acc - 5u, d7_cap);
+                const float    d7_tr  = (float)std::min(d7_acc + 1u, d7_cap);
+                mtp->b1_d7_num_ema[sess] = 0.65f * mtp->b1_d7_num_ema[sess] + 0.35f * (float)d7_acc;
+                mtp->b1_d7_den_ema[sess] = 0.65f * mtp->b1_d7_den_ema[sess] + 0.35f * d7_tr;
+                if (mtp->b1_d7_den_ema[sess] > 2.5f) {
+                    const float sc = 2.5f / mtp->b1_d7_den_ema[sess];
+                    mtp->b1_d7_num_ema[sess] *= sc;
+                    mtp->b1_d7_den_ema[sess]  = 2.5f;
+                }
+                const float cur_p7 = (mtp->b1_d7_den_ema[sess] > 1e-4f)
+                    ? (mtp->b1_d7_num_ema[sess] / mtp->b1_d7_den_ema[sess])
+                    : 0.0f;
+                if (cur_p7 < 0.68f) {
+                    mtp->b1_d7_cooldown[sess] = mtp->b1_d7_backoff[sess];
+                    mtp->b1_d7_backoff[sess]  = std::min(24u, mtp->b1_d7_backoff[sess] * 2u);
+                } else if (d7_acc >= 2u) {
+                    mtp->b1_d7_backoff[sess]  = 6u;
+                }
+            }
+            if (actual_kd > M5_MTP_BATCH_MAX_DEPTH) {
+                if (mtp->b1_low_streak[sess] >= 2u) {
+                    /* Rejection burst while speculating deep -> immediately step down to k<=3. */
+                    const float cur_p = (mtp->acc_den_ema[sess] > 1e-4f)
+                        ? (mtp->acc_num_ema[sess] / mtp->acc_den_ema[sess])
+                        : 0.5f;
+                    if (cur_p > 0.68f) {
+                        mtp->acc_num_ema[sess] = 0.68f * mtp->acc_den_ema[sess];
+                    }
+                    mtp->b1_d5_cooldown[sess] = 6u;
+                    mtp->b1_d7_cooldown[sess] = 6u;
+                    mtp->b1_low_streak[sess]  = 0u;
+                } else if (actual_kd >= 7u && n_acc <= 1u) {
+                    /* Immediate 1-round stepdown k=7 -> k=5 on hard miss while deep. */
+                    mtp->b1_stepdown_cap[sess] = 5u;
+                }
+            }
         }
     }
 
@@ -8944,7 +9155,7 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
 
     M5MtpModule* mtp = new M5MtpModule();
     const M5ModelConfig& c = eng->cfg;
-    mtp->max_depth        = std::min(max_depth, 3u);
+    mtp->max_depth        = std::min(max_depth, M5_MTP_MAX_DEPTH);
     mtp->adaptive         = adaptive;
     mtp->disable_shortcut = c.moe_shortcut_disable_mtp;
     mtp->max_batch        = eng->opts.max_batch;
@@ -9241,12 +9452,14 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     mtp->d_draft_logits  = mtp->alloc_gpu<float>((size_t)S * c.vocab_size);
     mtp->d_tok_scalar    = mtp->alloc_gpu<int32_t>(1u);
     mtp->d_draft_seq     = mtp->alloc_gpu<int32_t>(8u);
-    const uint32_t greedy_sp_n = std::max<uint32_t>(8u, S * 4u);
+    const uint32_t greedy_sp_n     = std::max<uint32_t>(8u, S * 4u);
+    const size_t   stoch_rows      = std::max<size_t>((size_t)S * 4u, (size_t)(M5_MTP_MAX_DEPTH + 1u));
+    const size_t   stoch_out_elems = std::max<size_t>((size_t)S * 8u, 16u);
     mtp->d_greedy_sp     = mtp->alloc_gpu<M5SamplingParams>(greedy_sp_n);
     mtp->d_stoch_sp      = mtp->alloc_gpu<M5SamplingParams>(1u);
-    mtp->d_draft_sps     = mtp->alloc_gpu<M5SamplingParams>(4u);
+    mtp->d_draft_sps     = mtp->alloc_gpu<M5SamplingParams>(M5_MTP_MAX_DEPTH + 1u);
     mtp->d_verify_toks   = mtp->alloc_gpu<int32_t>(8u);
-    mtp->d_draft_probs   = mtp->alloc_gpu<float>((size_t)S * 4u * c.vocab_size);
+    mtp->d_draft_probs   = mtp->alloc_gpu<float>(stoch_rows * c.vocab_size);
     mtp->d_target_probs  = mtp->alloc_gpu<float>(c.vocab_size);
     mtp->d_res_probs     = mtp->alloc_gpu<float>((size_t)S * c.vocab_size);
     mtp->d_res_sum       = mtp->alloc_gpu<float>(1u);
@@ -9254,16 +9467,16 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     mtp->d_draft_seen    = mtp->alloc_gpu<uint32_t>((size_t)S * seen_words);
     mtp->d_h_seed             = mtp->alloc_gpu<__nv_bfloat16>(H);
     mtp->d_mtp_meta           = mtp->alloc_gpu<uint32_t>(4u);
-    mtp->d_target_probs_batch = mtp->alloc_gpu<float>((size_t)S * 4u * c.vocab_size);
-    mtp->d_blk_max            = mtp->alloc_gpu<float>((size_t)S * 4u * M5MtpModule::STOCH_GRID);
-    mtp->d_blk_argmax         = mtp->alloc_gpu<int32_t>((size_t)S * 4u * M5MtpModule::STOCH_GRID);
-    mtp->d_blk_sum            = mtp->alloc_gpu<float>((size_t)S * 4u * M5MtpModule::STOCH_GRID);
-    mtp->d_draft_invZ         = mtp->alloc_gpu<float>((size_t)S * 4u);
-    mtp->d_draft_argmax       = mtp->alloc_gpu<int32_t>((size_t)S * 4u);
-    mtp->d_target_invZ        = mtp->alloc_gpu<float>((size_t)S * 4u);
-    mtp->d_target_argmax      = mtp->alloc_gpu<int32_t>((size_t)S * 4u);
+    mtp->d_target_probs_batch = mtp->alloc_gpu<float>(stoch_rows * c.vocab_size);
+    mtp->d_blk_max            = mtp->alloc_gpu<float>(stoch_rows * M5MtpModule::STOCH_GRID);
+    mtp->d_blk_argmax         = mtp->alloc_gpu<int32_t>(stoch_rows * M5MtpModule::STOCH_GRID);
+    mtp->d_blk_sum            = mtp->alloc_gpu<float>(stoch_rows * M5MtpModule::STOCH_GRID);
+    mtp->d_draft_invZ         = mtp->alloc_gpu<float>(stoch_rows);
+    mtp->d_draft_argmax       = mtp->alloc_gpu<int32_t>(stoch_rows);
+    mtp->d_target_invZ        = mtp->alloc_gpu<float>(stoch_rows);
+    mtp->d_target_argmax      = mtp->alloc_gpu<int32_t>(stoch_rows);
     mtp->d_res_blk_sum        = mtp->alloc_gpu<float>((size_t)S * M5MtpModule::STOCH_GRID);
-    mtp->d_stoch_out          = mtp->alloc_gpu<int32_t>((size_t)S * 8u);
+    mtp->d_stoch_out          = mtp->alloc_gpu<int32_t>(stoch_out_elems);
     mtp->d_nvfp4_part_val     = mtp->alloc_gpu<float>((size_t)S * M5MtpModule::NVFP4_ARGMAX_MAX_PARTS);
     mtp->d_nvfp4_part_idx     = mtp->alloc_gpu<int32_t>((size_t)S * M5MtpModule::NVFP4_ARGMAX_MAX_PARTS);
     if (mtp->d_nvfp4_part_val) cudaMemset(mtp->d_nvfp4_part_val, 0, (size_t)S * M5MtpModule::NVFP4_ARGMAX_MAX_PARTS * sizeof(float));
@@ -9379,31 +9592,31 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     } else {
         std::memset(mtp->h_verify_toks, 0, 8u * sizeof(int32_t));
     }
-    if (cudaMallocHost(&mtp->h_draft_sps, 4u * sizeof(M5SamplingParams)) != cudaSuccess) {
+    if (cudaMallocHost(&mtp->h_draft_sps, (M5_MTP_MAX_DEPTH + 1u) * sizeof(M5SamplingParams)) != cudaSuccess) {
         cudaGetLastError();
         mtp->h_draft_sps = nullptr;
     } else {
-        for (uint32_t i = 0u; i < 4u; ++i) mtp->h_draft_sps[i] = M5SamplingParams{};
+        for (uint32_t i = 0u; i < (M5_MTP_MAX_DEPTH + 1u); ++i) mtp->h_draft_sps[i] = M5SamplingParams{};
     }
-    if (cudaMallocHost(&mtp->h_stoch_out, (size_t)S * 8u * sizeof(int32_t)) != cudaSuccess) {
+    if (cudaMallocHost(&mtp->h_stoch_out, stoch_out_elems * sizeof(int32_t)) != cudaSuccess) {
         cudaGetLastError();
         mtp->h_stoch_out = nullptr;
     } else {
-        std::memset(mtp->h_stoch_out, 0, (size_t)S * 8u * sizeof(int32_t));
+        std::memset(mtp->h_stoch_out, 0, stoch_out_elems * sizeof(int32_t));
     }
 
     if (mtp->d_target_probs_batch) {
-        cudaMemset(mtp->d_target_probs_batch, 0, (size_t)S * 4u * c.vocab_size * sizeof(float));
+        cudaMemset(mtp->d_target_probs_batch, 0, stoch_rows * c.vocab_size * sizeof(float));
     }
-    if (mtp->d_blk_max)       cudaMemset(mtp->d_blk_max,       0, (size_t)S * 4u * M5MtpModule::STOCH_GRID * sizeof(float));
-    if (mtp->d_blk_argmax)    cudaMemset(mtp->d_blk_argmax,    0, (size_t)S * 4u * M5MtpModule::STOCH_GRID * sizeof(int32_t));
-    if (mtp->d_blk_sum)       cudaMemset(mtp->d_blk_sum,       0, (size_t)S * 4u * M5MtpModule::STOCH_GRID * sizeof(float));
-    if (mtp->d_draft_invZ)    cudaMemset(mtp->d_draft_invZ,    0, (size_t)S * 4u * sizeof(float));
-    if (mtp->d_draft_argmax)  cudaMemset(mtp->d_draft_argmax,  0, (size_t)S * 4u * sizeof(int32_t));
-    if (mtp->d_target_invZ)   cudaMemset(mtp->d_target_invZ,   0, (size_t)S * 4u * sizeof(float));
-    if (mtp->d_target_argmax) cudaMemset(mtp->d_target_argmax, 0, (size_t)S * 4u * sizeof(int32_t));
+    if (mtp->d_blk_max)       cudaMemset(mtp->d_blk_max,       0, stoch_rows * M5MtpModule::STOCH_GRID * sizeof(float));
+    if (mtp->d_blk_argmax)    cudaMemset(mtp->d_blk_argmax,    0, stoch_rows * M5MtpModule::STOCH_GRID * sizeof(int32_t));
+    if (mtp->d_blk_sum)       cudaMemset(mtp->d_blk_sum,       0, stoch_rows * M5MtpModule::STOCH_GRID * sizeof(float));
+    if (mtp->d_draft_invZ)    cudaMemset(mtp->d_draft_invZ,    0, stoch_rows * sizeof(float));
+    if (mtp->d_draft_argmax)  cudaMemset(mtp->d_draft_argmax,  0, stoch_rows * sizeof(int32_t));
+    if (mtp->d_target_invZ)   cudaMemset(mtp->d_target_invZ,   0, stoch_rows * sizeof(float));
+    if (mtp->d_target_argmax) cudaMemset(mtp->d_target_argmax, 0, stoch_rows * sizeof(int32_t));
     if (mtp->d_res_blk_sum)   cudaMemset(mtp->d_res_blk_sum,   0, (size_t)S * M5MtpModule::STOCH_GRID * sizeof(float));
-    if (mtp->d_stoch_out)     cudaMemset(mtp->d_stoch_out,     0, (size_t)S * 8u * sizeof(int32_t));
+    if (mtp->d_stoch_out)     cudaMemset(mtp->d_stoch_out,     0, stoch_out_elems * sizeof(int32_t));
 
     if (mtp->slot_hidden) {
         cudaMemset(mtp->slot_hidden, 0, (size_t)mtp->max_batch * H * sizeof(__nv_bfloat16));
@@ -9421,21 +9634,24 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
         cudaMemset(mtp->d_draft_seq, 0, 8u * sizeof(int32_t));
     }
     if (mtp->d_draft_probs) {
-        cudaMemset(mtp->d_draft_probs, 0, (size_t)S * 4u * c.vocab_size * sizeof(float));
+        cudaMemset(mtp->d_draft_probs, 0, stoch_rows * c.vocab_size * sizeof(float));
     }
     if (mtp->d_draft_seen) {
         cudaMemset(mtp->d_draft_seen, 0, (size_t)S * seen_words * sizeof(uint32_t));
     }
 
     /* Reserve demand-paged VmmSlab in-GPU per-(batch_slot, step, layer) GDP verify checkpoints:
-     * 0 physical UMA at boot, mapping only slots [0..B-1] actually used at runtime! */
-    mtp->num_gdp_layers     = eng->num_gdp_layers;
-    mtp->gdp_ckpt_max_batch = S;
-    mtp->gdp_ckpt_max_steps = mtp->max_depth;
-    mtp->gdp_ssm_elems      = (uint32_t)((size_t)c.gdp_num_heads * c.gdp_key_head_dim * c.gdp_head_dim);
-    mtp->gdp_conv_elems     = (uint32_t)((size_t)c.gdp_conv_dim() * (c.gdp_conv_kernel > 0u ? (c.gdp_conv_kernel - 1u) : 0u));
-    if (mtp->num_gdp_layers > 0u && mtp->gdp_ckpt_max_steps > 0u) {
-        const size_t ssm_ckpt_total = (size_t)S * mtp->gdp_ckpt_max_steps * mtp->num_gdp_layers * mtp->gdp_ssm_elems;
+     *   - Base slabs: [S, base_steps (<=3), num_gdp_layers, elems] for all B slots.
+     *   - Deep slabs: [1, max_steps - base_steps (<=4), num_gdp_layers, elems] for B==1 slot 0 ONLY!
+     * 0 physical UMA at boot; deep steps 3..6 are demand-paged ONLY when B==1 k>3 triggers! */
+    mtp->num_gdp_layers      = eng->num_gdp_layers;
+    mtp->gdp_ckpt_max_batch  = S;
+    mtp->gdp_ckpt_base_steps = std::min(mtp->max_depth, M5_MTP_BATCH_MAX_DEPTH);
+    mtp->gdp_ckpt_max_steps  = mtp->max_depth;
+    mtp->gdp_ssm_elems       = (uint32_t)((size_t)c.gdp_num_heads * c.gdp_key_head_dim * c.gdp_head_dim);
+    mtp->gdp_conv_elems      = (uint32_t)((size_t)c.gdp_conv_dim() * (c.gdp_conv_kernel > 0u ? (c.gdp_conv_kernel - 1u) : 0u));
+    if (mtp->num_gdp_layers > 0u && mtp->gdp_ckpt_base_steps > 0u) {
+        const size_t ssm_ckpt_total = (size_t)S * mtp->gdp_ckpt_base_steps * mtp->num_gdp_layers * mtp->gdp_ssm_elems;
         if (!reserve_vmm(mtp->gdp_ssm_ckpt_slab, ssm_ckpt_total * sizeof(float))) {
             std::fprintf(stderr, "[m5_mtp] VmmSlab::reserve failed for GDP SSM verify checkpoints\n");
             m5_mtp_destroy(mtp);
@@ -9448,7 +9664,7 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
                        mtp->num_gdp_layers * sizeof(float*), cudaMemcpyHostToDevice);
         }
         if (mtp->gdp_conv_elems > 0u) {
-            const size_t conv_ckpt_total = (size_t)S * mtp->gdp_ckpt_max_steps * mtp->num_gdp_layers * mtp->gdp_conv_elems;
+            const size_t conv_ckpt_total = (size_t)S * mtp->gdp_ckpt_base_steps * mtp->num_gdp_layers * mtp->gdp_conv_elems;
             if (!reserve_vmm(mtp->gdp_conv_ckpt_slab, conv_ckpt_total * sizeof(__nv_bfloat16))) {
                 std::fprintf(stderr, "[m5_mtp] VmmSlab::reserve failed for GDP Conv verify checkpoints\n");
                 m5_mtp_destroy(mtp);
@@ -9459,6 +9675,25 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
             if (mtp->d_gdp_conv_ptrs) {
                 cudaMemcpy(mtp->d_gdp_conv_ptrs, eng->gdp_conv_states.data(),
                            mtp->num_gdp_layers * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice);
+            }
+        }
+        if (mtp->gdp_ckpt_max_steps > mtp->gdp_ckpt_base_steps) {
+            const uint32_t deep_steps = mtp->gdp_ckpt_max_steps - mtp->gdp_ckpt_base_steps;
+            const size_t deep_ssm_total = (size_t)deep_steps * mtp->num_gdp_layers * mtp->gdp_ssm_elems;
+            if (!reserve_vmm(mtp->gdp_deep_ssm_ckpt_slab, deep_ssm_total * sizeof(float))) {
+                std::fprintf(stderr, "[m5_mtp] VmmSlab::reserve failed for deep B==1 GDP SSM verify checkpoints\n");
+                m5_mtp_destroy(mtp);
+                return nullptr;
+            }
+            mtp->d_gdp_deep_ssm_ckpts = static_cast<float*>(mtp->gdp_deep_ssm_ckpt_slab.data());
+            if (mtp->gdp_conv_elems > 0u) {
+                const size_t deep_conv_total = (size_t)deep_steps * mtp->num_gdp_layers * mtp->gdp_conv_elems;
+                if (!reserve_vmm(mtp->gdp_deep_conv_ckpt_slab, deep_conv_total * sizeof(__nv_bfloat16))) {
+                    std::fprintf(stderr, "[m5_mtp] VmmSlab::reserve failed for deep B==1 GDP Conv verify checkpoints\n");
+                    m5_mtp_destroy(mtp);
+                    return nullptr;
+                }
+                mtp->d_gdp_deep_conv_ckpts = static_cast<__nv_bfloat16*>(mtp->gdp_deep_conv_ckpt_slab.data());
             }
         }
     }
@@ -9545,6 +9780,20 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     mtp->lane_in_use.assign(mtp->max_batch, 0u);
     mtp->acc_num_ema.assign(mtp->max_batch, 0.72f);
     mtp->acc_den_ema.assign(mtp->max_batch, 1.0f);
+    mtp->b1_d5_num_ema.assign(mtp->max_batch, 0.72f * 0.60f);
+    mtp->b1_d5_den_ema.assign(mtp->max_batch, 0.60f);
+    mtp->b1_d7_num_ema.assign(mtp->max_batch, 0.72f * 0.60f);
+    mtp->b1_d7_den_ema.assign(mtp->max_batch, 0.60f);
+    mtp->b1_spec_rounds.assign(mtp->max_batch, 0u);
+    mtp->b1_low_streak.assign(mtp->max_batch, 0u);
+    mtp->b1_d5_cooldown.assign(mtp->max_batch, 0u);
+    mtp->b1_d5_backoff.assign(mtp->max_batch, 6u);
+    mtp->b1_d7_cooldown.assign(mtp->max_batch, 0u);
+    mtp->b1_d7_backoff.assign(mtp->max_batch, 6u);
+    mtp->b1_stepdown_cap.assign(mtp->max_batch, M5_MTP_MAX_DEPTH);
+    for (uint32_t i = 0u; i <= M5_MTP_MAX_DEPTH; ++i) {
+        mtp->depth_hist[i].store(0ull, std::memory_order_relaxed);
+    }
     {
         std::lock_guard<std::mutex> lk(mtp->kv_cow.mu);
         const uint64_t seq = g_mtp_cow_epoch_seq.fetch_add(1ull, std::memory_order_relaxed);
@@ -9554,9 +9803,12 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
         mtp->kv_cow.handles.clear();
         mtp->kv_cow.slot_state.assign(mtp->max_batch, M5MtpModule::MtpSlotCowState{});
     }
+    const bool need_deep_slab = (mtp->gdp_ckpt_max_steps > mtp->gdp_ckpt_base_steps);
     const bool gdp_ckpt_ok = (mtp->num_gdp_layers == 0u) ||
                              (mtp->d_gdp_ssm_ckpts && mtp->d_gdp_ssm_ptrs &&
-                              (mtp->gdp_conv_elems == 0u || (mtp->d_gdp_conv_ckpts && mtp->d_gdp_conv_ptrs)));
+                              (mtp->gdp_conv_elems == 0u || (mtp->d_gdp_conv_ckpts && mtp->d_gdp_conv_ptrs)) &&
+                              (!need_deep_slab || (mtp->d_gdp_deep_ssm_ckpts &&
+                                                   (mtp->gdp_conv_elems == 0u || mtp->d_gdp_deep_conv_ckpts))));
     const bool kv_ok  = mtp->k_cache && mtp->v_cache &&
                         (!mtp->kv_fp8 || (mtp->k_scale_cache && mtp->v_scale_cache));
     const bool idx_ok = !mtp->has_indexer ||
@@ -9572,13 +9824,15 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
 void m5_mtp_destroy(M5MtpModule* mtp) {
     if (!mtp) return;
     for (int m = 0; m < 2; ++m) {
-        for (uint32_t kd = 0u; kd < 4u; ++kd) {
+        for (uint32_t kd = 0u; kd <= M5_MTP_MAX_DEPTH; ++kd) {
             if (mtp->draft_graphs[m][kd].exec)  { cudaGraphExecDestroy(mtp->draft_graphs[m][kd].exec); mtp->draft_graphs[m][kd].exec  = nullptr; }
             if (mtp->draft_graphs[m][kd].graph) { cudaGraphDestroy(mtp->draft_graphs[m][kd].graph);    mtp->draft_graphs[m][kd].graph = nullptr; }
             mtp->draft_graphs[m][kd].failed = false;
             if (mtp->stoch_draft_graphs[m][kd].exec)  { cudaGraphExecDestroy(mtp->stoch_draft_graphs[m][kd].exec); mtp->stoch_draft_graphs[m][kd].exec  = nullptr; }
             if (mtp->stoch_draft_graphs[m][kd].graph) { cudaGraphDestroy(mtp->stoch_draft_graphs[m][kd].graph);    mtp->stoch_draft_graphs[m][kd].graph = nullptr; }
             mtp->stoch_draft_graphs[m][kd].failed = false;
+        }
+        for (uint32_t kd = 0u; kd < 4u; ++kd) {
             for (uint32_t b = 0u; b <= M5MtpModule::MAX_BATCH_SPEC; ++b) {
                 if (mtp->batch_draft_graphs[m][b][kd].exec)  { cudaGraphExecDestroy(mtp->batch_draft_graphs[m][b][kd].exec); mtp->batch_draft_graphs[m][b][kd].exec  = nullptr; }
                 if (mtp->batch_draft_graphs[m][b][kd].graph) { cudaGraphDestroy(mtp->batch_draft_graphs[m][b][kd].graph);    mtp->batch_draft_graphs[m][b][kd].graph = nullptr; }
@@ -9630,10 +9884,10 @@ void m5_mtp_destroy(M5MtpModule* mtp) {
 bool m5_mtp_arm_verify_checkpoints(const M5MtpModule* mtp, uint32_t verify_K) {
     if (!mtp || !mtp->ready) return false;
     if (mtp->num_gdp_layers == 0u) return true;
-    if (verify_K < 2u || (verify_K - 1u) > mtp->gdp_ckpt_max_steps) return false;
+    if (verify_K < 2u || (verify_K - 1u) > mtp->gdp_ckpt_base_steps) return false;
     if (!mtp->d_gdp_ssm_ckpts || (mtp->gdp_conv_elems > 0u && !mtp->d_gdp_conv_ckpts)) return false;
     m5_gdp_arm_verify_checkpoints(mtp->d_gdp_ssm_ckpts, mtp->d_gdp_conv_ckpts,
-                                  mtp->num_gdp_layers, mtp->gdp_ckpt_max_steps,
+                                  mtp->num_gdp_layers, mtp->gdp_ckpt_base_steps,
                                   mtp->gdp_ssm_elems, mtp->gdp_conv_elems);
     return true;
 }
@@ -9641,32 +9895,49 @@ bool m5_mtp_arm_verify_checkpoints(const M5MtpModule* mtp, uint32_t verify_K) {
 bool m5_mtp_get_gdp_ckpt_desc(const M5MtpModule* mtp, M5MtpGdpCkptDesc& out) {
     out = M5MtpGdpCkptDesc{};
     if (!mtp || !mtp->ready) return false;
-    out.d_ssm_ckpts  = mtp->d_gdp_ssm_ckpts;
-    out.d_conv_ckpts = mtp->d_gdp_conv_ckpts;
-    out.max_batch    = mtp->gdp_ckpt_max_batch;
-    out.max_steps    = mtp->gdp_ckpt_max_steps;
-    out.num_layers   = mtp->num_gdp_layers;
-    out.ssm_elems    = mtp->gdp_ssm_elems;
-    out.conv_elems   = mtp->gdp_conv_elems;
+    out.d_ssm_ckpts       = mtp->d_gdp_ssm_ckpts;
+    out.d_conv_ckpts      = mtp->d_gdp_conv_ckpts;
+    out.d_deep_ssm_ckpts  = mtp->d_gdp_deep_ssm_ckpts;
+    out.d_deep_conv_ckpts = mtp->d_gdp_deep_conv_ckpts;
+    out.max_batch         = mtp->gdp_ckpt_max_batch;
+    out.base_steps        = mtp->gdp_ckpt_base_steps;
+    out.max_steps         = mtp->gdp_ckpt_max_steps;
+    out.num_layers        = mtp->num_gdp_layers;
+    out.ssm_elems         = mtp->gdp_ssm_elems;
+    out.conv_elems        = mtp->gdp_conv_elems;
     return true;
 }
 
-bool m5_mtp_ensure_gdp_ckpt_mapped(M5Engine* eng, M5MtpModule* mtp, uint32_t B) {
+bool m5_mtp_ensure_gdp_ckpt_mapped(M5Engine* eng, M5MtpModule* mtp, uint32_t B, uint32_t verify_K) {
     if (!eng || !mtp || !mtp->ready || mtp->num_gdp_layers == 0u ||
-        mtp->gdp_ckpt_max_steps == 0u || B == 0u) {
+        mtp->gdp_ckpt_base_steps == 0u || B == 0u) {
         return true;
     }
     const uint32_t eff_b = std::min(B, mtp->gdp_ckpt_max_batch);
     cudaStream_t st = eng->stream;
     if (mtp->gdp_ssm_elems > 0u) {
-        const size_t ssm_b = (size_t)eff_b * mtp->gdp_ckpt_max_steps * mtp->num_gdp_layers *
+        const size_t ssm_b = (size_t)eff_b * mtp->gdp_ckpt_base_steps * mtp->num_gdp_layers *
                              mtp->gdp_ssm_elems * sizeof(float);
         if (!mtp->gdp_ssm_ckpt_slab.ensure_mapped(ssm_b, st)) return false;
     }
     if (mtp->gdp_conv_elems > 0u) {
-        const size_t conv_b = (size_t)eff_b * mtp->gdp_ckpt_max_steps * mtp->num_gdp_layers *
+        const size_t conv_b = (size_t)eff_b * mtp->gdp_ckpt_base_steps * mtp->num_gdp_layers *
                               mtp->gdp_conv_elems * sizeof(__nv_bfloat16);
         if (!mtp->gdp_conv_ckpt_slab.ensure_mapped(conv_b, st)) return false;
+    }
+    if (B == 1u && verify_K > 1u + mtp->gdp_ckpt_base_steps &&
+        mtp->gdp_ckpt_max_steps > mtp->gdp_ckpt_base_steps) {
+        const uint32_t deep_need = std::min(verify_K - 1u, mtp->gdp_ckpt_max_steps) - mtp->gdp_ckpt_base_steps;
+        if (mtp->gdp_ssm_elems > 0u) {
+            const size_t deep_ssm_b = (size_t)deep_need * mtp->num_gdp_layers *
+                                      mtp->gdp_ssm_elems * sizeof(float);
+            if (!mtp->gdp_deep_ssm_ckpt_slab.ensure_mapped(deep_ssm_b, st)) return false;
+        }
+        if (mtp->gdp_conv_elems > 0u) {
+            const size_t deep_conv_b = (size_t)deep_need * mtp->num_gdp_layers *
+                                       mtp->gdp_conv_elems * sizeof(__nv_bfloat16);
+            if (!mtp->gdp_deep_conv_ckpt_slab.ensure_mapped(deep_conv_b, st)) return false;
+        }
     }
     return true;
 }
@@ -9677,9 +9948,13 @@ uint32_t m5_mtp_max_batch_spec(const M5MtpModule* mtp) {
 
 uint32_t m5_mtp_max_kd_for_batch(const M5MtpModule* mtp, uint32_t B) {
     if (!mtp || !mtp->ready || B == 0u || B > mtp->max_batch_spec) return 0u;
-    const uint32_t max_kd = std::min(mtp->max_depth, 3u);
-    /* B * (1 + kd) <= 32 fits M5_DEDUP_MAX_T = 32 for all B <= 8, kd <= 3. */
-    return max_kd;
+    const uint32_t cap = (B == 1u) ? M5_MTP_MAX_DEPTH : M5_MTP_BATCH_MAX_DEPTH;
+    return std::min(mtp->max_depth, cap);
+}
+
+bool m5_mtp_is_b1_graph_kd(const M5MtpModule* mtp, uint32_t kd) {
+    if (!mtp || !mtp->ready || kd == 0u || kd > mtp->max_depth || kd > M5_MTP_MAX_DEPTH) return false;
+    return (kd <= 3u) || (kd == 5u) || (kd == 7u) || (kd == mtp->max_depth);
 }
 
 bool m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp) {
@@ -9689,14 +9964,15 @@ bool m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp) {
     if (mtp->d_mtp_meta)  cudaMemsetAsync(mtp->d_mtp_meta,  0, 4u * sizeof(uint32_t), eng->stream);
     if (mtp->d_h_seed)    cudaMemsetAsync(mtp->d_h_seed,    0, (size_t)mtp->hidden_size * sizeof(__nv_bfloat16), eng->stream);
     if (mtp->d_draft_sps) {
-        M5SamplingParams warm_sp[4]{};
-        for (uint32_t d = 0u; d < 4u; ++d) {
+        M5SamplingParams warm_sp[M5_MTP_MAX_DEPTH + 1u]{};
+        for (uint32_t d = 0u; d < (M5_MTP_MAX_DEPTH + 1u); ++d) {
             warm_sp[d].temperature = 1.0f;
             warm_sp[d].min_p       = M5_DEFAULT_MIN_P;
             warm_sp[d].top_p       = 1.0f;
             warm_sp[d].top_k       = 0u;
         }
-        cudaMemcpyAsync(mtp->d_draft_sps, warm_sp, 4u * sizeof(M5SamplingParams), cudaMemcpyHostToDevice, eng->stream);
+        cudaMemcpyAsync(mtp->d_draft_sps, warm_sp, (M5_MTP_MAX_DEPTH + 1u) * sizeof(M5SamplingParams),
+                        cudaMemcpyHostToDevice, eng->stream);
     }
     constexpr uint32_t MB = M5MtpModule::MAX_BATCH_SPEC;
     if (mtp->d_batch_meta)       cudaMemsetAsync(mtp->d_batch_meta,       0, 2u * MB * sizeof(uint32_t), eng->stream);
@@ -9720,6 +9996,7 @@ bool m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp) {
     const bool capture_sparse = (sdsa_enabled && mtp->has_indexer && mtp->idx_k_cache != nullptr &&
                                  mtp->max_ctx > mtp->idx_topk);
     for (uint32_t kd = 1u; kd <= max_kd; ++kd) {
+        if (!m5_mtp_is_b1_graph_kd(mtp, kd)) continue;
         if (!ensure_mtp_draft_graph(eng, mtp, kd, false, false)) ok = false;
         if (!ensure_mtp_draft_graph(eng, mtp, kd, false, true))  ok = false;
         if (capture_sparse) {
@@ -9772,6 +10049,12 @@ void m5_mtp_note_ar_decode_slots(M5MtpModule* mtp, uint32_t B,
 bool           m5_mtp_is_ready(const M5MtpModule* mtp)      { return mtp && mtp->ready; }
 uint32_t       m5_mtp_depth(const M5MtpModule* mtp)         { return (mtp && mtp->ready) ? mtp->max_depth : 0u; }
 bool           m5_mtp_is_adaptive(const M5MtpModule* mtp)   { return mtp && mtp->ready && mtp->adaptive; }
+void           m5_mtp_get_depth_hist(const M5MtpModule* mtp, uint64_t out_hist[8]) {
+    if (!out_hist) return;
+    for (uint32_t i = 0u; i <= M5_MTP_MAX_DEPTH; ++i) {
+        out_hist[i] = (mtp && mtp->ready) ? mtp->depth_hist[i].load(std::memory_order_relaxed) : 0ull;
+    }
+}
 bool           m5_mtp_has_indexer(const M5MtpModule* mtp)   { return mtp && mtp->ready && mtp->has_indexer; }
 bool           m5_mtp_has_nvfp4_draft_lmhead(const M5MtpModule* mtp) { return mtp && mtp->ready && mtp->has_nvfp4_draft_lm; }
 bool           m5_mtp_has_nvfp4_body(const M5MtpModule* mtp) { return mtp && mtp->ready && mtp->has_nvfp4_body; }
@@ -10020,8 +10303,19 @@ void m5_mtp_reset_slot(M5MtpModule* mtp, uint32_t sess) {
     mtp->slot_pos[sess]      = 0u;
     mtp->slot_kv_start[sess] = UINT32_MAX;
     mtp->slot_kv_end[sess]   = 0u;
-    mtp->acc_num_ema[sess]   = 0.72f;
-    mtp->acc_den_ema[sess]   = 1.0f;
+    mtp->acc_num_ema[sess]      = 0.72f;
+    mtp->acc_den_ema[sess]      = 1.0f;
+    mtp->b1_d5_num_ema[sess]    = 0.72f * 0.60f;
+    mtp->b1_d5_den_ema[sess]    = 0.60f;
+    mtp->b1_d7_num_ema[sess]    = 0.72f * 0.60f;
+    mtp->b1_d7_den_ema[sess]    = 0.60f;
+    mtp->b1_spec_rounds[sess]   = 0u;
+    mtp->b1_low_streak[sess]    = 0u;
+    mtp->b1_d5_cooldown[sess]   = 0u;
+    mtp->b1_d5_backoff[sess]    = 6u;
+    mtp->b1_d7_cooldown[sess]   = 0u;
+    mtp->b1_d7_backoff[sess]    = 6u;
+    mtp->b1_stepdown_cap[sess]  = M5_MTP_MAX_DEPTH;
     mtp_release_slot_lane(mtp, sess);
     /* Never touch unmapped VmmSlab KV/indexer pages on reset: 0-based rel_pos guarantees
      * every position read in [0..rel_pos] is freshly written before attention reads it! */
@@ -10061,9 +10355,20 @@ bool m5_mtp_restore_slot_state(M5MtpModule* mtp, uint32_t sess,
     cudaMemcpyAsync(mtp->slot_hidden + (size_t)sess * mtp->hidden_size, p, hb,
                     cudaMemcpyHostToDevice, mtp->stream);
     cudaStreamSynchronize(mtp->stream);
-    mtp->slot_pos[sess]      = restored_pos;
-    mtp->slot_kv_start[sess] = UINT32_MAX;
-    mtp->slot_kv_end[sess]   = 0u;
+    mtp->slot_pos[sess]         = restored_pos;
+    mtp->slot_kv_start[sess]    = UINT32_MAX;
+    mtp->slot_kv_end[sess]      = 0u;
+    mtp->b1_d5_num_ema[sess]    = 0.72f * 0.60f;
+    mtp->b1_d5_den_ema[sess]    = 0.60f;
+    mtp->b1_d7_num_ema[sess]    = 0.72f * 0.60f;
+    mtp->b1_d7_den_ema[sess]    = 0.60f;
+    mtp->b1_spec_rounds[sess]   = 0u;
+    mtp->b1_low_streak[sess]    = 0u;
+    mtp->b1_d5_cooldown[sess]   = 0u;
+    mtp->b1_d5_backoff[sess]    = 6u;
+    mtp->b1_d7_cooldown[sess]   = 0u;
+    mtp->b1_d7_backoff[sess]    = 6u;
+    mtp->b1_stepdown_cap[sess]  = M5_MTP_MAX_DEPTH;
     mtp_release_slot_lane(mtp, sess);
     return true;
 }
@@ -10493,7 +10798,7 @@ bool m5_mtp_run_spec_step_batch(M5Engine* eng, M5MtpModule* mtp,
     }
 
     /* Dynamic Runtime Serving Policy (Track 8C / 9A):
-     *   - B == 1: Fork-Join MTP-3 CUDA Graph (maximum single-user tok/s)
+     *   - B == 1: Fork-Join Adaptive MTP-1..7 CUDA Graph (maximum single-user tok/s)
      *   - 2 <= B <= mtp->max_batch_spec (default 8): TRUE Batched Fork-Join MTP-1..3 CUDA Graph
      *     (reads MTP weights ONCE per depth across B slots and 53 GiB trunk weights ONCE across
      *      T = B * K <= 32 HMMA.16816 tokens, with batched in-GPU GDP rollback & true-trunk refresh!)
@@ -10523,22 +10828,25 @@ bool m5_mtp_run_spec_step_batch(M5Engine* eng, M5MtpModule* mtp,
     }
 
     uint64_t total_d = 0ull, total_a = 0ull;
+    uint32_t used_kd = 1u;
     const uint32_t default_max_emit = 1u + mtp->max_depth;
     for (uint32_t b = 0u; b < B; ++b) {
         uint32_t cnt = 0u;
+        uint32_t slot_kd = 1u;
         const M5SamplingParams* sp = sampling_params ? &sampling_params[b] : nullptr;
         const uint32_t max_emit = max_emit_per_slot ? max_emit_per_slot[b] : default_max_emit;
         const bool slot_ignore_eos = (ignore_eos_mask != nullptr && ignore_eos_mask[b] != 0u);
         if (!run_slot_spec_transactional(
                 eng, mtp, slot_ids[b], input_tokens[b], max_emit, req_kd, true,
-                out_tokens_stride8 + (size_t)b * 8u, cnt, total_d, total_a, sp, slot_ignore_eos)) {
+                out_tokens_stride8 + (size_t)b * 8u, cnt, total_d, total_a, sp, slot_ignore_eos, &slot_kd)) {
             return false;
         }
         out_counts[b] = cnt;
+        used_kd = slot_kd;
     }
     if (out_drafted)  *out_drafted  = total_d;
     if (out_accepted) *out_accepted = total_a;
-    if (out_used_kd)  *out_used_kd  = (req_kd > 0u) ? std::min(req_kd, mtp->max_depth) : mtp->max_depth;
+    if (out_used_kd)  *out_used_kd  = used_kd;
     return true;
 }
 

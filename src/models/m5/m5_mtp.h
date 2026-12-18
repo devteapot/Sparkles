@@ -4,7 +4,7 @@
  * (Nano & Flash — NemotronShortcut).
  *
  * Matches vllm/models/nemotron_shortcut/nvidia/mtp.py:
- *   - Shared single MTP block reused across speculative depths d = 1..3
+ *   - Shared single MTP block reused across speculative depths d = 1..7 (B==1) / 1..3 (B>=2)
  *   - Fused embed + enorm(embed(tok)) || hnorm(h_prev) -> eh_proj [H, 2*H]
  *   - Single ShortcutMoEAttentionLayer (or NemotronShortcutMoEAttentionLayer when
  *     moe_shortcut_disable_mtp == true) with plain residual (wide_residual=false)
@@ -41,6 +41,7 @@ void         m5_mtp_destroy(M5MtpModule* mtp);
 bool           m5_mtp_is_ready(const M5MtpModule* mtp);
 uint32_t       m5_mtp_depth(const M5MtpModule* mtp);
 bool           m5_mtp_is_adaptive(const M5MtpModule* mtp);
+void           m5_mtp_get_depth_hist(const M5MtpModule* mtp, uint64_t out_hist[8]);
 bool           m5_mtp_has_indexer(const M5MtpModule* mtp);
 bool           m5_mtp_has_nvfp4_draft_lmhead(const M5MtpModule* mtp);
 bool           m5_mtp_has_nvfp4_body(const M5MtpModule* mtp);
@@ -87,7 +88,7 @@ bool         m5_mtp_ingest_ar_decode_slots(M5Engine* eng, M5MtpModule* mtp, uint
                                            const uint32_t* pre_positions,
                                            const int32_t* input_tokens);
 
-/* Run transactional single-slot speculative step (MTP-1..3 + optional Suffix fallback). */
+/* Run transactional single-slot speculative step (MTP-1..7 + optional Suffix fallback). */
 bool         m5_mtp_run_spec_step_slot0(M5Engine* eng,
                                         M5MtpModule* mtp,
                                         int32_t cur_tok,
@@ -157,23 +158,30 @@ void         m5_gdp_arm_verify_checkpoints(float* d_ssm_ckpts,
                                            uint32_t conv_elems_per_layer);
 void         m5_gdp_disarm_verify_checkpoints();
 
-/* In-GPU per-(batch_slot, step, layer) GDP verify checkpoint descriptor shared with m5_engine.cu */
+/* In-GPU per-(batch_slot, step, layer) GDP verify checkpoint descriptor shared with m5_engine.cu.
+ * Base steps [0..base_steps-1] (<=3) live in d_ssm_ckpts/d_conv_ckpts for all B slots.
+ * Deep steps [base_steps..max_steps-1] (steps 3..6 for B==1 k=4..7) live in separate demand-paged
+ * VmmSlab buffers d_deep_ssm_ckpts/d_deep_conv_ckpts allocated ONLY for slot 0 (B==1). */
 struct M5MtpGdpCkptDesc {
-    float*         d_ssm_ckpts  = nullptr; /* [max_batch, max_steps, num_layers, ssm_elems] */
-    __nv_bfloat16* d_conv_ckpts = nullptr; /* [max_batch, max_steps, num_layers, conv_elems] */
-    uint32_t       max_batch    = 0u;
-    uint32_t       max_steps    = 0u;
-    uint32_t       num_layers   = 0u;
-    uint32_t       ssm_elems    = 0u;
-    uint32_t       conv_elems   = 0u;
+    float*         d_ssm_ckpts       = nullptr; /* [max_batch, base_steps, num_layers, ssm_elems] */
+    __nv_bfloat16* d_conv_ckpts      = nullptr; /* [max_batch, base_steps, num_layers, conv_elems] */
+    float*         d_deep_ssm_ckpts  = nullptr; /* [1, max_steps - base_steps, num_layers, ssm_elems] */
+    __nv_bfloat16* d_deep_conv_ckpts = nullptr; /* [1, max_steps - base_steps, num_layers, conv_elems] */
+    uint32_t       max_batch         = 0u;
+    uint32_t       base_steps        = 0u;
+    uint32_t       max_steps         = 0u;
+    uint32_t       num_layers        = 0u;
+    uint32_t       ssm_elems         = 0u;
+    uint32_t       conv_elems        = 0u;
 };
 
 /* Internal hooks called by m5_engine.cu for Fork-Join verify & MTP draft CUDA Graph capture */
 bool           m5_mtp_arm_verify_checkpoints(const M5MtpModule* mtp, uint32_t verify_K);
 bool           m5_mtp_get_gdp_ckpt_desc(const M5MtpModule* mtp, M5MtpGdpCkptDesc& out);
-bool           m5_mtp_ensure_gdp_ckpt_mapped(M5Engine* eng, M5MtpModule* mtp, uint32_t B);
+bool           m5_mtp_ensure_gdp_ckpt_mapped(M5Engine* eng, M5MtpModule* mtp, uint32_t B, uint32_t verify_K = 4u);
 uint32_t       m5_mtp_max_batch_spec(const M5MtpModule* mtp);
 uint32_t       m5_mtp_max_kd_for_batch(const M5MtpModule* mtp, uint32_t B);
+bool           m5_mtp_is_b1_graph_kd(const M5MtpModule* mtp, uint32_t kd);
 bool           m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp);
 __nv_bfloat16* m5_mtp_slot_hidden_ptr(M5MtpModule* mtp);
 

@@ -100,14 +100,15 @@ struct M5DecodeGraphSlot {
 };
 
 struct M5DecodeGraphCache {
-    static constexpr uint32_t MAX_GRAPH_B      = 64u;
-    static constexpr uint32_t MAX_VERIFY_B     = 8u;
-    static constexpr uint32_t MAX_VERIFY_K     = 4u;
-    static constexpr uint32_t MAX_VERIFY_T     = MAX_VERIFY_B * MAX_VERIFY_K; /* 32 */
-    static constexpr uint32_t VERIFY_META_WORDS = 3u * MAX_VERIFY_T + MAX_VERIFY_B; /* 104 */
+    static constexpr uint32_t MAX_GRAPH_B        = 64u;
+    static constexpr uint32_t MAX_VERIFY_B       = 8u;
+    static constexpr uint32_t MAX_VERIFY_K       = 8u; /* B==1: K in [2..8] (kd=1..7) */
+    static constexpr uint32_t MAX_VERIFY_BATCH_K = 4u; /* B>=2: K in [2..4] (kd=1..3) */
+    static constexpr uint32_t MAX_VERIFY_T       = 32u; /* max(1 * 8, 8 * 4) = 32 */
+    static constexpr uint32_t VERIFY_META_WORDS  = 3u * MAX_VERIFY_T + MAX_VERIFY_B; /* 104 */
     /* [0] = dense (ctx <= index_topk or !sdsa), [1] = sparse (sdsa & ctx > index_topk) */
     M5DecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
-    /* Dynamic-slot Fork-Join MTP verify graphs for B in [1..MAX_VERIFY_B], K in [2..MAX_VERIFY_K] */
+    /* Dynamic-slot Fork-Join MTP verify graphs: B==1 K in [2..8], B in [2..8] K in [2..4] */
     M5DecodeGraphSlot verify[2][MAX_VERIFY_B + 1u][MAX_VERIFY_K + 1u]{};
     cudaStream_t      capture_stream = nullptr;
     cudaStream_t      moe_stream     = nullptr;
@@ -124,7 +125,7 @@ struct M5DecodeGraphCache {
     M5SamplingParams* h_sampling     = nullptr;
     int32_t*          h_out_tokens   = nullptr;
 
-    /* Persistent device + pinned host metadata for B=1..8, K=2..4 verify graphs:
+    /* Persistent device + pinned host metadata for B==1 K=2..8 and B=2..8 K=2..4 verify graphs:
      * layout [0..31]=slot_ids (per token), [32..63]=positions, [64..95]=seq_lens,
      * [96..103]=uniq_slot_ids (1 per batch slot for batched GDP recurrence). */
     uint32_t*         d_verify_meta  = nullptr;
@@ -445,7 +446,7 @@ bool m5_engine_forward_verify_batch(M5Engine* eng,
                                     uint32_t B,
                                     const uint32_t* slot_ids,   /* [B] distinct slots */
                                     const int32_t* tokens,      /* [B * K] host or nullptr if d_tokens_in */
-                                    uint32_t K,                 /* tokens per slot in [2..4] */
+                                    uint32_t K,                 /* tokens per slot: [2..8] for B==1, [2..4] for B>=2 */
                                     float* d_logits_out,        /* [B * K, V] FP32 */
                                     __nv_bfloat16* d_hidden_out,/* [B * K, H] BF16 */
                                     const int32_t* d_tokens_in = nullptr);

@@ -35,6 +35,8 @@ static constexpr uint32_t M5_N_EXP              = 512u;
 static constexpr uint32_t M5_TOP_K              = 10u;
 static constexpr uint32_t M5_VOCAB_SIZE         = 262144u; /* Tekken n4-v6 */
 static constexpr uint32_t M5_KV_PAGE_TOKENS     = 16u;
+static constexpr uint32_t M5_MTP_MAX_DEPTH      = 7u;      /* Max B==1 speculative draft depth (width <= 8) */
+static constexpr uint32_t M5_MTP_BATCH_MAX_DEPTH = 3u;     /* Max B>=2 batched speculative draft depth (width <= 4) */
 
 static constexpr float M5_RMS_EPS               = 1.0e-5f;
 static constexpr float M5_GDP_L2_EPS            = 1.0e-6f;
@@ -261,7 +263,7 @@ struct M5RuntimeOptions {
     bool             quantize_experts_nvfp4 = false; /* On-load BF16/MXFP8 -> NVFP4 block-16 quant */
     bool             disable_sdsa       = false; /* Override index_topk -> 0 (dense MQA) */
     bool             use_mtp            = true;  /* Enable Wave 2 MTP draft head if present in ckpt */
-    uint32_t         mtp_depth          = 3u;    /* 1..3 speculative draft tokens per step */
+    uint32_t         mtp_depth          = 3u;    /* 1..7 speculative draft depth ceiling (CLI/server default: 7 adaptive for B==1, <=3 for B>=2) */
     bool             mtp_adaptive       = true;
     bool             use_suffix         = true;
     bool             enable_vision      = true;  /* Enable Wave 3 Pixtral vision if present in ckpt */
@@ -345,6 +347,7 @@ bool                 m5_engine_has_mtp(const M5Engine* eng);
 uint32_t             m5_engine_mtp_depth(const M5Engine* eng);
 bool                 m5_engine_mtp_adaptive(const M5Engine* eng);
 uint32_t             m5_engine_mtp_slot_pos(const M5Engine* eng, uint32_t sess);
+void                 m5_engine_mtp_depth_hist(const M5Engine* eng, uint64_t out_hist[8]);
 bool                 m5_engine_use_suffix(const M5Engine* eng);
 bool                 m5_engine_has_vision(const M5Engine* eng);
 bool                 m5_engine_vision_is_fp8(const M5Engine* eng);
@@ -435,7 +438,7 @@ bool m5_engine_decode_slots(M5Engine* eng,
                             const M5SamplingParams* sampling_params,
                             int32_t* next_tokens_out);
 
-/* Wave 2: Transactional Lossless MTP-1..3 + Suffix Speculative Decode */
+/* Wave 2 / 12A: Transactional Lossless MTP-1..7 (B==1) / MTP-1..3 (B>=2) + Suffix Speculative Decode */
 bool m5_engine_spec_step_slot0(M5Engine* eng,
                                int32_t cur_tok,
                                uint32_t max_emit,

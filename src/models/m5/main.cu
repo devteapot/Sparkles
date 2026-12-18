@@ -251,9 +251,10 @@ void print_usage(const char* prog) {
         "  --experts-nvfp4           On-load GPU NVFP4 quantization of MoE experts\n"
         "  --no-sdsa                 Disable SDSA Top-K sparse attention\n"
         "  --no-mtp                  Disable MTP speculative decoding\n"
+        "  --no-mtp-adaptive         Use fixed MTP depth instead of adaptive p_hat controller\n"
         "  --no-vision               Disable Pixtral vision tower loading\n"
         "  --no-cuda-graph           Disable full-step decode CUDA Graphs (eager fallback)\n"
-        "  --mtp-depth <0..3>        MTP draft depth (default: 3; 0 disables)\n"
+        "  --mtp-depth <0..7>        MTP draft depth ceiling (default: 7 adaptive for B==1; 0 disables)\n"
         "  --steering-vec <path>     Preload .svec activation steering vector (repeatable, up to 8)\n"
         "  --steering-proj <float>   Directional projection steering scale (default: 0.0)\n"
         "  --steering-add <float>    Additive steering scale (default: 0.0)\n"
@@ -293,6 +294,7 @@ int main(int argc, char** argv) {
     opts.max_batch     = 1u;
     opts.max_ctx       = 8192u;
     opts.prefill_chunk = 1024u;
+    opts.mtp_depth     = M5_MTP_MAX_DEPTH;
 
     M5SamplingParams sp{};
     sp.temperature      = 0.0f;
@@ -378,6 +380,8 @@ int main(int argc, char** argv) {
             opts.disable_sdsa = true;
         } else if (a == "--no-mtp") {
             opts.use_mtp = false;
+        } else if (a == "--no-mtp-adaptive") {
+            opts.mtp_adaptive = false;
         } else if (a == "--no-vision") {
             opts.enable_vision = false;
         } else if (a == "--no-cuda-graph") {
@@ -385,8 +389,8 @@ int main(int argc, char** argv) {
         } else if (a == "--mtp-depth") {
             if (!need_arg(val)) return 2;
             const int d = std::atoi(val.c_str());
-            if (d < 0 || d > 3) {
-                std::fprintf(stderr, "Invalid --mtp-depth: %d (expected 0..3)\n", d);
+            if (d < 0 || d > (int)M5_MTP_MAX_DEPTH) {
+                std::fprintf(stderr, "Invalid --mtp-depth: %d (expected 0..7)\n", d);
                 return 2;
             }
             opts.use_mtp   = (d > 0);
@@ -638,6 +642,8 @@ int main(int argc, char** argv) {
     const double decode_tok_s  = (decode_s > 0.0) ? ((double)decode_steps / decode_s) : 0.0;
     const double mtp_accept_rate = (drafted > 0ull) ? ((double)accepted / (double)drafted) : 0.0;
     const double avg_acc_cycle   = (spec_cycles > 0ull) ? ((double)spec_emitted / (double)spec_cycles) : 0.0;
+    uint64_t depth_hist[8]{};
+    m5_engine_mtp_depth_hist(eng, depth_hist);
 
     size_t cuda_free_b = 0u, cuda_total_b = 0u;
     double cuda_free_gb = 0.0, cuda_total_gb = 0.0;
@@ -661,6 +667,11 @@ int main(int argc, char** argv) {
             std::printf("mtp_accepted: %llu\n", (unsigned long long)accepted);
             std::printf("mtp_accept_rate: %.4f\n", mtp_accept_rate);
             std::printf("avg_accepted_per_cycle: %.3f\n", avg_acc_cycle);
+            std::printf("mtp_depth_hist: k1=%llu k2=%llu k3=%llu k4=%llu k5=%llu k6=%llu k7=%llu\n",
+                        (unsigned long long)depth_hist[1], (unsigned long long)depth_hist[2],
+                        (unsigned long long)depth_hist[3], (unsigned long long)depth_hist[4],
+                        (unsigned long long)depth_hist[5], (unsigned long long)depth_hist[6],
+                        (unsigned long long)depth_hist[7]);
         }
         std::printf("generated_token_ids:");
         for (int32_t id : generated) std::printf(" %d", id);
@@ -674,9 +685,13 @@ int main(int argc, char** argv) {
                  prompt_ids.size(), prefill_s, prefill_tok_s,
                  decode_steps, decode_s, decode_tok_s);
     if (drafted > 0ull) {
-        std::fprintf(stderr, " | MTP accept=%llu/%llu (%.1f%%)",
+        std::fprintf(stderr, " | MTP accept=%llu/%llu (%.1f%%, %.2f tok/cyc, k1..7=[%llu,%llu,%llu,%llu,%llu,%llu,%llu])",
                      (unsigned long long)accepted, (unsigned long long)drafted,
-                     100.0 * mtp_accept_rate);
+                     100.0 * mtp_accept_rate, avg_acc_cycle,
+                     (unsigned long long)depth_hist[1], (unsigned long long)depth_hist[2],
+                     (unsigned long long)depth_hist[3], (unsigned long long)depth_hist[4],
+                     (unsigned long long)depth_hist[5], (unsigned long long)depth_hist[6],
+                     (unsigned long long)depth_hist[7]);
     }
     std::fprintf(stderr, "\n");
 
@@ -783,6 +798,9 @@ int main(int argc, char** argv) {
            << "  \"mtp_emitted\": " << spec_emitted << ",\n"
            << "  \"mtp_accept_rate\": " << mtp_accept_rate << ",\n"
            << "  \"avg_accepted_per_cycle\": " << avg_acc_cycle << ",\n"
+           << "  \"mtp_depth_hist\": ["
+           << depth_hist[0] << ", " << depth_hist[1] << ", " << depth_hist[2] << ", " << depth_hist[3] << ", "
+           << depth_hist[4] << ", " << depth_hist[5] << ", " << depth_hist[6] << ", " << depth_hist[7] << "],\n"
            << "  \"generated_token_ids\": [";
         for (size_t i = 0u; i < generated.size(); ++i) {
             if (i) jf << ", ";

@@ -348,10 +348,13 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
     bool has_g_clamp, float g_clamp_val,
     float* __restrict__ d_ssm_ckpt_layer,
     __nv_bfloat16* __restrict__ d_conv_ckpt_layer,
+    float* __restrict__ d_deep_ssm_ckpt_layer,
+    __nv_bfloat16* __restrict__ d_deep_conv_ckpt_layer,
     uint64_t ssm_ckpt_slot_stride,
     uint64_t ssm_ckpt_step_stride,
     uint64_t conv_ckpt_slot_stride,
     uint64_t conv_ckpt_step_stride,
+    uint32_t ckpt_base_steps,
     uint32_t ckpt_max_steps)
 {
     const uint32_t v_blk = blockIdx.x;
@@ -430,9 +433,17 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
         const uint64_t tok_idx = (uint64_t)b * K + t;
         const __nv_bfloat16* row = proj_all + tok_idx * in_proj_dim;
         const bool do_ckpt_t = (t + 1u < K) && (t < ckpt_max_steps);
-        __nv_bfloat16* ckpt_conv_t = (do_ckpt_t && d_conv_ckpt_layer != nullptr)
-            ? (d_conv_ckpt_layer + (uint64_t)b * conv_ckpt_slot_stride + (uint64_t)t * conv_ckpt_step_stride)
-            : nullptr;
+        const bool deep_t    = do_ckpt_t && (b == 0u) && (t >= ckpt_base_steps);
+        __nv_bfloat16* ckpt_conv_t = nullptr;
+        if (do_ckpt_t) {
+            if (deep_t) {
+                if (d_deep_conv_ckpt_layer != nullptr) {
+                    ckpt_conv_t = d_deep_conv_ckpt_layer + (uint64_t)(t - ckpt_base_steps) * conv_ckpt_step_stride;
+                }
+            } else if (d_conv_ckpt_layer != nullptr) {
+                ckpt_conv_t = d_conv_ckpt_layer + (uint64_t)b * conv_ckpt_slot_stride + (uint64_t)t * conv_ckpt_step_stride;
+            }
+        }
 
         /* 2a. K0..K2, Q conv4 + SiLU + 0-ULP L2-norm */
         #pragma unroll 1
@@ -605,20 +616,27 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
             }
         }
 
-        if (do_ckpt_t && d_ssm_ckpt_layer != nullptr) {
-            const uint64_t pol = l2_evict_first_policy();
-            float* base = d_ssm_ckpt_layer
-                        + (uint64_t)b * ssm_ckpt_slot_stride
-                        + (uint64_t)t * ssm_ckpt_step_stride
-                        + (uint64_t)h * 8192ull + dv;
-            eng_gdp_st_na_f32_8<  0>(base, s, pol); eng_gdp_st_na_f32_8<  8>(base, s, pol);
-            eng_gdp_st_na_f32_8< 16>(base, s, pol); eng_gdp_st_na_f32_8< 24>(base, s, pol);
-            eng_gdp_st_na_f32_8< 32>(base, s, pol); eng_gdp_st_na_f32_8< 40>(base, s, pol);
-            eng_gdp_st_na_f32_8< 48>(base, s, pol); eng_gdp_st_na_f32_8< 56>(base, s, pol);
-            eng_gdp_st_na_f32_8< 64>(base, s, pol); eng_gdp_st_na_f32_8< 72>(base, s, pol);
-            eng_gdp_st_na_f32_8< 80>(base, s, pol); eng_gdp_st_na_f32_8< 88>(base, s, pol);
-            eng_gdp_st_na_f32_8< 96>(base, s, pol); eng_gdp_st_na_f32_8<104>(base, s, pol);
-            eng_gdp_st_na_f32_8<112>(base, s, pol); eng_gdp_st_na_f32_8<120>(base, s, pol);
+        if (do_ckpt_t) {
+            float* ssm_dst = nullptr;
+            if (deep_t) {
+                if (d_deep_ssm_ckpt_layer != nullptr) {
+                    ssm_dst = d_deep_ssm_ckpt_layer + (uint64_t)(t - ckpt_base_steps) * ssm_ckpt_step_stride;
+                }
+            } else if (d_ssm_ckpt_layer != nullptr) {
+                ssm_dst = d_ssm_ckpt_layer + (uint64_t)b * ssm_ckpt_slot_stride + (uint64_t)t * ssm_ckpt_step_stride;
+            }
+            if (ssm_dst != nullptr) {
+                const uint64_t pol = l2_evict_first_policy();
+                float* base = ssm_dst + (uint64_t)h * 8192ull + dv;
+                eng_gdp_st_na_f32_8<  0>(base, s, pol); eng_gdp_st_na_f32_8<  8>(base, s, pol);
+                eng_gdp_st_na_f32_8< 16>(base, s, pol); eng_gdp_st_na_f32_8< 24>(base, s, pol);
+                eng_gdp_st_na_f32_8< 32>(base, s, pol); eng_gdp_st_na_f32_8< 40>(base, s, pol);
+                eng_gdp_st_na_f32_8< 48>(base, s, pol); eng_gdp_st_na_f32_8< 56>(base, s, pol);
+                eng_gdp_st_na_f32_8< 64>(base, s, pol); eng_gdp_st_na_f32_8< 72>(base, s, pol);
+                eng_gdp_st_na_f32_8< 80>(base, s, pol); eng_gdp_st_na_f32_8< 88>(base, s, pol);
+                eng_gdp_st_na_f32_8< 96>(base, s, pol); eng_gdp_st_na_f32_8<104>(base, s, pol);
+                eng_gdp_st_na_f32_8<112>(base, s, pol); eng_gdp_st_na_f32_8<120>(base, s, pol);
+            }
         }
 
         float o_val = 0.0f;
@@ -762,10 +780,13 @@ __global__ void __launch_bounds__(64, 2) k_m5_gdp_verify_batch_general(
     float norm_eps, bool has_g_clamp, float g_clamp_val,
     float* __restrict__ d_ssm_ckpt_layer,
     __nv_bfloat16* __restrict__ d_conv_ckpt_layer,
+    float* __restrict__ d_deep_ssm_ckpt_layer,
+    __nv_bfloat16* __restrict__ d_deep_conv_ckpt_layer,
     uint64_t ssm_ckpt_slot_stride,
     uint64_t ssm_ckpt_step_stride,
     uint64_t conv_ckpt_slot_stride,
     uint64_t conv_ckpt_step_stride,
+    uint32_t ckpt_base_steps,
     uint32_t ckpt_max_steps)
 {
     const uint32_t h = blockIdx.x;
@@ -811,9 +832,17 @@ __global__ void __launch_bounds__(64, 2) k_m5_gdp_verify_batch_general(
         const uint64_t tok_idx = (uint64_t)b * K + t;
         const __nv_bfloat16* row = proj_all + tok_idx * in_proj_dim;
         const bool do_ckpt_t = (t + 1u < K) && (t < ckpt_max_steps);
-        __nv_bfloat16* ckpt_conv_t = (do_ckpt_t && d_conv_ckpt_layer != nullptr)
-            ? (d_conv_ckpt_layer + (uint64_t)b * conv_ckpt_slot_stride + (uint64_t)t * conv_ckpt_step_stride)
-            : nullptr;
+        const bool deep_t    = do_ckpt_t && (b == 0u) && (t >= ckpt_base_steps);
+        __nv_bfloat16* ckpt_conv_t = nullptr;
+        if (do_ckpt_t) {
+            if (deep_t) {
+                if (d_deep_conv_ckpt_layer != nullptr) {
+                    ckpt_conv_t = d_deep_conv_ckpt_layer + (uint64_t)(t - ckpt_base_steps) * conv_ckpt_step_stride;
+                }
+            } else if (d_conv_ckpt_layer != nullptr) {
+                ckpt_conv_t = d_conv_ckpt_layer + (uint64_t)b * conv_ckpt_slot_stride + (uint64_t)t * conv_ckpt_step_stride;
+            }
+        }
 
         const float a_val = __bfloat162float(row[off_a + h]);
         float log_g = -a_amp * dev_softplus(a_val + dt_b);
@@ -868,13 +897,24 @@ __global__ void __launch_bounds__(64, 2) k_m5_gdp_verify_batch_general(
             __syncthreads();
         }
 
-        if (do_ckpt_t && d_ssm_ckpt_layer != nullptr) {
-            float* dst_ssm = d_ssm_ckpt_layer
-                           + (uint64_t)b * ssm_ckpt_slot_stride
-                           + (uint64_t)t * ssm_ckpt_step_stride
-                           + (uint64_t)h * state_elems;
-            for (uint32_t idx = tid; idx < state_elems; idx += blockDim.x) {
-                dst_ssm[idx] = s_state[idx];
+        if (do_ckpt_t) {
+            float* dst_ssm = nullptr;
+            if (deep_t) {
+                if (d_deep_ssm_ckpt_layer != nullptr) {
+                    dst_ssm = d_deep_ssm_ckpt_layer
+                            + (uint64_t)(t - ckpt_base_steps) * ssm_ckpt_step_stride
+                            + (uint64_t)h * state_elems;
+                }
+            } else if (d_ssm_ckpt_layer != nullptr) {
+                dst_ssm = d_ssm_ckpt_layer
+                        + (uint64_t)b * ssm_ckpt_slot_stride
+                        + (uint64_t)t * ssm_ckpt_step_stride
+                        + (uint64_t)h * state_elems;
+            }
+            if (dst_ssm != nullptr) {
+                for (uint32_t idx = tid; idx < state_elems; idx += blockDim.x) {
+                    dst_ssm[idx] = s_state[idx];
+                }
             }
         }
 
@@ -938,11 +978,15 @@ void launch_gdp_verify_batch(
 {
     if (B == 0u || K == 0u || c.gdp_num_heads == 0u) return;
 
+    const uint32_t eff_step_cap = (B == 1u) ? ckpt.max_steps : ckpt.base_steps;
+    const bool need_deep = (B == 1u) && (K > 1u + ckpt.base_steps);
     const bool has_ckpt =
         (ckpt.d_ssm_ckpts != nullptr) &&
         (B <= ckpt.max_batch) &&
         (K >= 2u) &&
-        ((K - 1u) <= ckpt.max_steps) &&
+        ((K - 1u) <= eff_step_cap) &&
+        (!need_deep || (ckpt.d_deep_ssm_ckpts != nullptr &&
+                        (ckpt.conv_elems == 0u || ckpt.d_deep_conv_ckpts != nullptr))) &&
         (gdp_layer_idx < ckpt.num_layers);
 
     float* d_ssm_ckpt_layer = has_ckpt
@@ -951,11 +995,18 @@ void launch_gdp_verify_batch(
     __nv_bfloat16* d_conv_ckpt_layer = (has_ckpt && ckpt.conv_elems > 0u && ckpt.d_conv_ckpts != nullptr)
         ? (ckpt.d_conv_ckpts + (uint64_t)gdp_layer_idx * ckpt.conv_elems)
         : nullptr;
+    float* d_deep_ssm_ckpt_layer = (has_ckpt && need_deep && ckpt.d_deep_ssm_ckpts != nullptr)
+        ? (ckpt.d_deep_ssm_ckpts + (uint64_t)gdp_layer_idx * ckpt.ssm_elems)
+        : nullptr;
+    __nv_bfloat16* d_deep_conv_ckpt_layer = (has_ckpt && need_deep && ckpt.conv_elems > 0u && ckpt.d_deep_conv_ckpts != nullptr)
+        ? (ckpt.d_deep_conv_ckpts + (uint64_t)gdp_layer_idx * ckpt.conv_elems)
+        : nullptr;
     const uint64_t ssm_step_stride  = (uint64_t)ckpt.num_layers * ckpt.ssm_elems;
-    const uint64_t ssm_slot_stride  = (uint64_t)ckpt.max_steps * ssm_step_stride;
+    const uint64_t ssm_slot_stride  = (uint64_t)ckpt.base_steps * ssm_step_stride;
     const uint64_t conv_step_stride = (uint64_t)ckpt.num_layers * ckpt.conv_elems;
-    const uint64_t conv_slot_stride = (uint64_t)ckpt.max_steps * conv_step_stride;
-    const uint32_t ckpt_max_steps   = has_ckpt ? ckpt.max_steps : 0u;
+    const uint64_t conv_slot_stride = (uint64_t)ckpt.base_steps * conv_step_stride;
+    const uint32_t ckpt_base_steps  = has_ckpt ? ckpt.base_steps : 0u;
+    const uint32_t ckpt_max_steps   = has_ckpt ? eff_step_cap : 0u;
 
     const uint32_t V_dim       = c.gdp_num_heads * c.gdp_head_dim;
     const uint32_t K_dim       = c.gdp_num_heads * c.gdp_key_head_dim;
@@ -980,7 +1031,11 @@ void launch_gdp_verify_batch(
         (d_conv_ckpt_layer == nullptr ||
          ((((uintptr_t)d_conv_ckpt_layer) & 7u) == 0u &&
           (conv_step_stride & 3ull) == 0ull &&
-          (conv_slot_stride & 3ull) == 0ull));
+          (conv_slot_stride & 3ull) == 0ull)) &&
+        (d_deep_ssm_ckpt_layer == nullptr ||
+         (((uintptr_t)d_deep_ssm_ckpt_layer) & 15u) == 0u) &&
+        (d_deep_conv_ckpt_layer == nullptr ||
+         (((uintptr_t)d_deep_conv_ckpt_layer) & 7u) == 0u);
 
     if (fast_shape) {
         k_m5_gdp_verify_batch_reg32<<<dim3(2u, c.gdp_num_heads, B), 32u, 0, st>>>(
@@ -989,9 +1044,10 @@ void launch_gdp_verify_batch(
             B, K, c.gdp_num_heads, c.gdp_key_head_dim,
             c.gdp_has_g_clamp, c.gdp_g_clamp_value,
             d_ssm_ckpt_layer, d_conv_ckpt_layer,
+            d_deep_ssm_ckpt_layer, d_deep_conv_ckpt_layer,
             ssm_slot_stride, ssm_step_stride,
             conv_slot_stride, conv_step_stride,
-            ckpt_max_steps);
+            ckpt_base_steps, ckpt_max_steps);
         const uint32_t T_total = B * K;
         k_m5_gdp_verify_rms_norm_gated<<<dim3(c.gdp_num_heads, (T_total + 3u) >> 2), 128u, 0, st>>>(
             out_normed, proj_all, norm_w, T_total, c.gdp_num_heads, in_proj_dim, c.gdp_norm_eps);
@@ -1007,9 +1063,10 @@ void launch_gdp_verify_batch(
         c.gdp_conv_kernel, c.gdp_num_householder,
         c.gdp_norm_eps, c.gdp_has_g_clamp, c.gdp_g_clamp_value,
         d_ssm_ckpt_layer, d_conv_ckpt_layer,
+        d_deep_ssm_ckpt_layer, d_deep_conv_ckpt_layer,
         ssm_slot_stride, ssm_step_stride,
         conv_slot_stride, conv_step_stride,
-        ckpt_max_steps);
+        ckpt_base_steps, ckpt_max_steps);
 }
 
 /* ============================================================================
@@ -1813,9 +1870,10 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
 }
 
 bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_sdsa) {
+    const uint32_t k_cap = (B == 1u) ? M5DecodeGraphCache::MAX_VERIFY_K : M5DecodeGraphCache::MAX_VERIFY_BATCH_K;
     if (!eng || !eng->opts.use_cuda_graph ||
         B == 0u || B > M5DecodeGraphCache::MAX_VERIFY_B || B > eng->opts.max_batch ||
-        K < 2u || K > M5DecodeGraphCache::MAX_VERIFY_K) {
+        K < 2u || K > k_cap) {
         return false;
     }
     if (!eng->mtp || !m5_mtp_is_ready(eng->mtp)) return false;
@@ -1837,8 +1895,11 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
         slot.failed = true;
         return false;
     }
+    const uint32_t step_cap = (B == 1u) ? ckpt.max_steps : ckpt.base_steps;
+    const bool need_deep = (B == 1u) && ((K - 1u) > ckpt.base_steps);
     if (eng->num_gdp_layers > 0u &&
-        (B > ckpt.max_batch || (K - 1u) > ckpt.max_steps || !ckpt.d_ssm_ckpts)) {
+        (B > ckpt.max_batch || (K - 1u) > step_cap || !ckpt.d_ssm_ckpts ||
+         (need_deep && (!ckpt.d_deep_ssm_ckpts || (ckpt.conv_elems > 0u && !ckpt.d_deep_conv_ckpts))))) {
         slot.failed = true;
         return false;
     }
@@ -2099,6 +2160,11 @@ bool     m5_engine_mtp_adaptive(const M5Engine* eng)      { (void)eng; return fa
 uint32_t m5_engine_mtp_slot_pos(const M5Engine* eng, uint32_t sess) {
     return m5_engine_has_mtp(eng) ? m5_mtp_slot_pos(eng->mtp, sess) : 0u;
 }
+void m5_engine_mtp_depth_hist(const M5Engine* eng, uint64_t out_hist[8]) {
+    if (!out_hist) return;
+    for (uint32_t i = 0u; i < 8u; ++i) out_hist[i] = 0ull;
+    if (m5_engine_has_mtp(eng)) m5_mtp_get_depth_hist(eng->mtp, out_hist);
+}
 bool     m5_engine_use_suffix(const M5Engine* eng)        { return eng && eng->opts.use_suffix; }
 bool     m5_engine_has_vision(const M5Engine* eng)        { return eng && eng->vision && m5_vision_is_ready(eng->vision); }
 bool     m5_engine_vision_is_fp8(const M5Engine* eng)     { return m5_engine_has_vision(eng) && m5_vision_is_fp8(eng->vision); }
@@ -2162,17 +2228,19 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
         }
     }
 
-    /* Pre-capture Fork-Join B = 1..max_spec_b, K = 2..1+mtp_depth verify graphs AND
-     * greedy+stochastic B = 1..max_spec_b, kd = 1..mtp_depth MTP draft graphs
-     * (never executes kernels, leaving KV/GDP/MTP state 100% pristine and lazy_graph_captures == 0). */
+    /* Pre-capture Fork-Join B == 1 (K in {2,3,4,6,8} matching controller kd) and B = 2..max_spec_b
+     * (K = 2..4) verify graphs AND greedy+stochastic MTP draft graphs (never executes kernels,
+     * leaving KV/GDP/MTP state 100% pristine and lazy_graph_captures == 0). */
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
         const uint32_t max_vk = std::min(1u + m5_mtp_depth(eng->mtp), M5DecodeGraphCache::MAX_VERIFY_K);
         const uint32_t max_vb = std::min({m5_mtp_max_batch_spec(eng->mtp),
                                           eng->opts.max_batch,
                                           M5DecodeGraphCache::MAX_VERIFY_B});
         for (uint32_t b = 1u; b <= max_vb; ++b) {
-            const uint32_t b_max_vk = std::min(1u + m5_mtp_max_kd_for_batch(eng->mtp, b), max_vk);
+            const uint32_t k_cap = (b == 1u) ? max_vk : M5DecodeGraphCache::MAX_VERIFY_BATCH_K;
+            const uint32_t b_max_vk = std::min(1u + m5_mtp_max_kd_for_batch(eng->mtp, b), k_cap);
             for (uint32_t k = 2u; k <= b_max_vk; ++k) {
+                if (b == 1u && !m5_mtp_is_b1_graph_kd(eng->mtp, k - 1u)) continue;
                 if (!ensure_verify_graph(eng, b, k, false)) ok = false;
                 if (capture_sparse && !ensure_verify_graph(eng, b, k, true)) ok = false;
             }
@@ -2809,12 +2877,13 @@ bool m5_engine_forward_verify_batch(M5Engine* eng, uint32_t B, const uint32_t* s
                                     const int32_t* tokens, uint32_t K,
                                     float* d_logits_out, __nv_bfloat16* d_hidden_out,
                                     const int32_t* d_tokens_in) {
+    const uint32_t k_cap = (B == 1u) ? M5DecodeGraphCache::MAX_VERIFY_K : M5DecodeGraphCache::MAX_VERIFY_BATCH_K;
     if (!eng || B == 0u || B > M5DecodeGraphCache::MAX_VERIFY_B || B > eng->opts.max_batch ||
-        !slot_ids || (!tokens && !d_tokens_in) || K < 2u || K > M5DecodeGraphCache::MAX_VERIFY_K) {
+        !slot_ids || (!tokens && !d_tokens_in) || K < 2u || K > k_cap) {
         return false;
     }
     const uint32_t T = B * K;
-    if (T > eng->max_work_tokens || T > eng->opts.max_batch * 8u) return false;
+    if (T > eng->max_work_tokens || T > eng->opts.max_batch * 8u || T > M5DecodeGraphCache::MAX_VERIFY_T) return false;
 
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
@@ -2838,11 +2907,14 @@ bool m5_engine_forward_verify_batch(M5Engine* eng, uint32_t B, const uint32_t* s
     if (!eng->mtp || !m5_mtp_is_ready(eng->mtp) || !m5_mtp_get_gdp_ckpt_desc(eng->mtp, ckpt)) {
         return false;
     }
+    const uint32_t step_cap = (B == 1u) ? ckpt.max_steps : ckpt.base_steps;
+    const bool need_deep = (B == 1u) && ((K - 1u) > ckpt.base_steps);
     if (eng->num_gdp_layers > 0u &&
-        (B > ckpt.max_batch || (K - 1u) > ckpt.max_steps || !ckpt.d_ssm_ckpts)) {
+        (B > ckpt.max_batch || (K - 1u) > step_cap || !ckpt.d_ssm_ckpts ||
+         (need_deep && (!ckpt.d_deep_ssm_ckpts || (ckpt.conv_elems > 0u && !ckpt.d_deep_conv_ckpts))))) {
         return false;
     }
-    if (eng->num_gdp_layers > 0u && !m5_mtp_ensure_gdp_ckpt_mapped(eng, eng->mtp, B)) {
+    if (eng->num_gdp_layers > 0u && !m5_mtp_ensure_gdp_ckpt_mapped(eng, eng->mtp, B, K)) {
         return false;
     }
 
@@ -2934,7 +3006,7 @@ bool m5_engine_forward_verify_slot(M5Engine* eng, uint32_t sess, const int32_t* 
     } else {
         cudaMemcpyAsync(eng->d_token_ids, tokens, K * sizeof(int32_t), cudaMemcpyHostToDevice, st);
     }
-    if (eng->mtp && eng->num_gdp_layers > 0u && !m5_mtp_ensure_gdp_ckpt_mapped(eng, eng->mtp, 1u)) {
+    if (eng->mtp && eng->num_gdp_layers > 0u && !m5_mtp_ensure_gdp_ckpt_mapped(eng, eng->mtp, 1u, K)) {
         return false;
     }
     const bool armed_ckpt = (eng->mtp && eng->num_gdp_layers > 0u)

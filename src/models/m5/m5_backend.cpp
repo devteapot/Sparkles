@@ -62,8 +62,8 @@ bool parse_m5_backend_args(const std::vector<std::string>& args,
             std::string v;
             if (!need_val("--mtp-depth", v)) return false;
             const int d = std::atoi(v.c_str());
-            if (d < 0 || d > 3) {
-                err = "--mtp-depth must be in [0..3]";
+            if (d < 0 || d > (int)M5_MTP_MAX_DEPTH) {
+                err = "--mtp-depth must be in [0..7]";
                 return false;
             }
             opts.use_mtp   = (d > 0);
@@ -115,7 +115,7 @@ public:
         caps_.has_mtp              = has_mtp;
         caps_.has_batch_mtp        = has_mtp;
         caps_.batch_mtp_cap        = has_mtp ? caps_.max_batch : 0u;
-        caps_.batch_mtp_depth      = has_mtp ? m5_engine_mtp_depth(eng_) : 0u;
+        caps_.batch_mtp_depth      = has_mtp ? std::min(m5_engine_mtp_depth(eng_), M5_MTP_BATCH_MAX_DEPTH) : 0u;
         caps_.mtp_adaptive         = has_mtp && m5_engine_mtp_adaptive(eng_);
         caps_.has_suffix_spec      = m5_engine_use_suffix(eng_);
 
@@ -149,6 +149,10 @@ public:
         fields.push_back(HealthField::make_string("expert_format", m5_weight_format_name(m5_engine_expert_format(eng_))));
         fields.push_back(HealthField::make_bool("mtp_enabled", m5_engine_has_mtp(eng_)));
         fields.push_back(HealthField::make_u64("mtp_depth", m5_engine_mtp_depth(eng_)));
+        uint64_t mtp_hist[8]{};
+        m5_engine_mtp_depth_hist(eng_, mtp_hist);
+        fields.push_back(HealthField::make_u64("mtp_k5_cycles", mtp_hist[5]));
+        fields.push_back(HealthField::make_u64("mtp_k7_cycles", mtp_hist[7]));
         fields.push_back(HealthField::make_bool("vision_enabled", m5_engine_has_vision(eng_)));
         fields.push_back(HealthField::make_bool("vision_fp8", m5_engine_vision_is_fp8(eng_)));
         fields.push_back(HealthField::make_u64("lazy_graph_captures", m5_engine_lazy_graph_captures(eng_)));
@@ -336,7 +340,7 @@ public:
             "  --dense-mode <mode>    Dense projection precision: auto|bf16|fp8|nvfp4 (auto: fp8 on Nano)\n"
             "  --experts-nvfp4        On-load GPU NVFP4 block-16 quantization of MoE experts\n"
             "  --no-sdsa              Disable SDSA Top-K sparse attention (force dense NoPE MQA)\n"
-            "  --mtp-depth <0..3>     MTP speculative draft depth (default: 3; 0 disables)\n"
+            "  --mtp-depth <0..7>     MTP speculative draft depth ceiling (default: 7 adaptive for B==1, <=3 for B>=2; 0 disables)\n"
             "  --no-mtp               Disable Wave 2 MTP speculative draft head\n"
             "  --no-mtp-adaptive      Use fixed MTP depth instead of adaptive depth\n"
             "  --no-suffix            Disable CPU SuffixIndex n-gram drafter\n"
@@ -376,6 +380,7 @@ public:
         opts.paged_kv           = common.paged_kv;
         opts.kv_pool_pages      = common.kv_pool_pages;
         opts.use_cuda_graph     = common.use_cuda_graph;
+        opts.mtp_depth          = M5_MTP_MAX_DEPTH;
         opts.steering_vec_paths = common.steering_vec_paths;
 
         if (!parse_m5_backend_args(backend_args, opts, err)) {
