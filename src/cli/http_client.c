@@ -9,6 +9,7 @@
 
 #include "sparkles_cli.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -215,7 +216,8 @@ static int decode_chunked(const char *src, size_t src_len,
             }
             break;
         }
-        if (chunk_size > HTTP_MAX_BODY_BYTES) {
+        if (chunk_size > HTTP_MAX_BODY_BYTES ||
+            decoded.len > HTTP_MAX_BODY_BYTES - (size_t)chunk_size) {
             bb_free(&decoded);
             return -1;
         }
@@ -237,6 +239,12 @@ static int decode_chunked(const char *src, size_t src_len,
         }
     }
 
+    if (decoded.len > HTTP_MAX_BODY_BYTES ||
+        !bb_reserve(&decoded, decoded.len + 1u)) {
+        bb_free(&decoded);
+        return -1;
+    }
+    decoded.data[decoded.len] = '\0';
     *out = decoded.data;
     *out_len = decoded.len;
     return 0;
@@ -301,6 +309,18 @@ int http_get(const char *host, int port, const char *path, int timeout_ms,
         set_err(out, "invalid argument");
         return -1;
     }
+    for (const char *p = host; *p; ++p) {
+        if (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') {
+            set_err(out, "invalid character in host");
+            return -1;
+        }
+    }
+    for (const char *p = path; *p; ++p) {
+        if (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') {
+            set_err(out, "invalid character in path");
+            return -1;
+        }
+    }
     if (timeout_ms <= 0) {
         timeout_ms = 5000;
     }
@@ -309,9 +329,26 @@ int http_get(const char *host, int port, const char *path, int timeout_ms,
     const uint64_t deadline_ms = mono_ms_u64() + (uint64_t)timeout_ms;
 
     /* Treat 0.0.0.0 as 127.0.0.1 for client connects (servers bind 0.0.0.0
-     * but clients must connect to a specific address). */
+     * but clients must connect to a specific address). Also strip optional
+     * IPv6 brackets for getaddrinfo while keeping them for Host:. */
+    char unbracketed_host[128];
     const char *connect_host = host;
-    if (strcmp(host, "0.0.0.0") == 0) {
+    const char *host_hdr = host;
+    bool is_ipv6_literal = false;
+    if (host[0] == '[') {
+        size_t hlen = strlen(host);
+        if (hlen >= 3u && host[hlen - 1u] == ']' &&
+            hlen - 2u < sizeof(unbracketed_host)) {
+            memcpy(unbracketed_host, host + 1, hlen - 2u);
+            unbracketed_host[hlen - 2u] = '\0';
+            connect_host = unbracketed_host;
+            host_hdr = unbracketed_host;
+            is_ipv6_literal = true;
+        }
+    } else if (strchr(host, ':') != NULL) {
+        is_ipv6_literal = true;
+    }
+    if (strcmp(connect_host, "0.0.0.0") == 0) {
         connect_host = "127.0.0.1";
     }
 
@@ -398,13 +435,20 @@ int http_get(const char *host, int port, const char *path, int timeout_ms,
     /* ---- send request ---- */
     char req[512];
     int req_len = snprintf(req, sizeof(req),
-        "GET %s HTTP/1.1\r\n"
-        "Host: %s:%d\r\n"
-        "Connection: close\r\n"
-        "User-Agent: sparkles-cli/%s\r\n"
-        "Accept: application/json\r\n"
-        "\r\n",
-        path, host, port, SPARKLES_CLI_VERSION);
+        is_ipv6_literal
+            ? "GET %s HTTP/1.1\r\n"
+              "Host: [%s]:%d\r\n"
+              "Connection: close\r\n"
+              "User-Agent: sparkles-cli/%s\r\n"
+              "Accept: application/json\r\n"
+              "\r\n"
+            : "GET %s HTTP/1.1\r\n"
+              "Host: %s:%d\r\n"
+              "Connection: close\r\n"
+              "User-Agent: sparkles-cli/%s\r\n"
+              "Accept: application/json\r\n"
+              "\r\n",
+        path, host_hdr, port, SPARKLES_CLI_VERSION);
     if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
         close(fd);
         set_err(out, "request too long");
@@ -529,12 +573,31 @@ int http_get(const char *host, int port, const char *path, int timeout_ms,
                 }
                 v = find_header(raw.data, header_end, "Content-Length", &vlen);
                 if (v && vlen > 0u) {
+                    while (vlen > 0u &&
+                           (v[vlen - 1u] == ' ' || v[vlen - 1u] == '\t')) {
+                        vlen--;
+                    }
                     char cl_buf[32];
-                    size_t cplen = (vlen < sizeof(cl_buf) - 1u)
-                                 ? vlen : sizeof(cl_buf) - 1u;
-                    memcpy(cl_buf, v, cplen);
-                    cl_buf[cplen] = '\0';
-                    content_length = atol(cl_buf);
+                    if (vlen == 0u || vlen >= sizeof(cl_buf) ||
+                        !isdigit((unsigned char)v[0])) {
+                        bb_free(&raw);
+                        close(fd);
+                        set_err(out, "malformed Content-Length");
+                        return -1;
+                    }
+                    memcpy(cl_buf, v, vlen);
+                    cl_buf[vlen] = '\0';
+                    char *end = NULL;
+                    errno = 0;
+                    unsigned long long parsed_cl = strtoull(cl_buf, &end, 10);
+                    if (errno != 0 || end == cl_buf || *end != '\0' ||
+                        parsed_cl > (unsigned long long)HTTP_MAX_BODY_BYTES) {
+                        bb_free(&raw);
+                        close(fd);
+                        set_err(out, "invalid Content-Length");
+                        return -1;
+                    }
+                    content_length = (long)parsed_cl;
                 }
             }
         }

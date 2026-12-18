@@ -47,17 +47,24 @@ int sparkles_session_dir(char *buf, size_t bufsz) {
     }
     const char *sparkles_run = getenv("SPARKLES_RUN_DIR");
     if (sparkles_run && *sparkles_run) {
-        int n = snprintf(buf, bufsz, "%.*s", (int)bufsz - 1, sparkles_run);
-        return (n < 0 || (size_t)n >= bufsz) ? -1 : 0;
+        size_t len = strlen(sparkles_run);
+        if (len >= bufsz) {
+            return -1;
+        }
+        memcpy(buf, sparkles_run, len + 1u);
+        return 0;
     }
     const char *xdg = getenv("XDG_RUNTIME_DIR");
     if (xdg && *xdg) {
-        if (bufsz < 21u) {
+        static const char suffix[] = "/sparkles/sessions";
+        size_t xlen = strlen(xdg);
+        size_t slen = sizeof(suffix) - 1u;
+        if (xlen + slen >= bufsz) {
             return -1;
         }
-        int n = snprintf(buf, bufsz, "%.*s/sparkles/sessions",
-                         (int)bufsz - 1 - 19, xdg);
-        return (n < 0 || (size_t)n >= bufsz) ? -1 : 0;
+        memcpy(buf, xdg, xlen);
+        memcpy(buf + xlen, suffix, slen + 1u);
+        return 0;
     }
     int n = snprintf(buf, bufsz, "/tmp/sparkles-sessions-%ld",
                      (long)geteuid());
@@ -533,46 +540,106 @@ static bool is_all_digits(const char *s) {
     return true;
 }
 
+/* Parse a TCP port strictly (all digits, 1..65535). Returns 0 on success. */
+static int parse_port_strict(const char *s, int *out_port) {
+    if (!is_all_digits(s)) {
+        return -1;
+    }
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < 1L || v > 65535L) {
+        return -1;
+    }
+    *out_port = (int)v;
+    return 0;
+}
+
 int sparkles_resolve_target(const char *target, SparklesSession *out,
                             char *err, size_t errsz) {
     if (!target || !*target || !out) {
         snprintf(err, errsz, "empty target");
         return -1;
     }
+    for (const char *p = target; *p; ++p) {
+        if (*p == '\r' || *p == '\n') {
+            snprintf(err, errsz, "invalid control character in target");
+            return -1;
+        }
+    }
 
     memset(out, 0, sizeof(*out));
     out->source = SRC_EXPLICIT;
 
-    /* ---- Format 1: URL (http://host:port/path) ---- */
-    if (strncmp(target, "http://", 7u) == 0 ||
-        strncmp(target, "https://", 8u) == 0) {
-        const char *p = strstr(target, "://");
-        p += 3; /* skip "://" */
+    /* ---- Reject unsupported https:// scheme ---- */
+    if (strncmp(target, "https://", 8u) == 0) {
+        snprintf(err, errsz, "https:// is not supported (use http://)");
+        return -1;
+    }
+
+    /* ---- Format 1: URL (http://host[:port][/path] or http://[ipv6][:port]) ---- */
+    if (strncmp(target, "http://", 7u) == 0) {
+        const char *p = target + 7;
 
         /* Strip trailing path */
         const char *slash = strchr(p, '/');
         size_t hostport_len = slash ? (size_t)(slash - p) : strlen(p);
+        if (hostport_len == 0u) {
+            snprintf(err, errsz, "missing host in URL '%.100s'", target);
+            return -1;
+        }
 
         char hostport[256];
         if (hostport_len >= sizeof(hostport)) {
-            hostport_len = sizeof(hostport) - 1u;
+            snprintf(err, errsz, "host too long in URL");
+            return -1;
         }
         memcpy(hostport, p, hostport_len);
         hostport[hostport_len] = '\0';
 
-        /* Parse host:port from hostport */
-        char *colon = strrchr(hostport, ':');
-        if (colon) {
-            *colon = '\0';
-            out->port = atoi(colon + 1);
+        if (hostport[0] == '[') {
+            /* IPv6 literal: [addr] or [addr]:port */
+            char *rbrack = strchr(hostport, ']');
+            if (!rbrack || rbrack == hostport + 1) {
+                snprintf(err, errsz, "invalid IPv6 host in '%.100s'", target);
+                return -1;
+            }
+            *rbrack = '\0';
+            const char *rest = rbrack + 1;
+            if (*rest == '\0') {
+                out->port = 8000;
+            } else if (*rest == ':') {
+                int port = 0;
+                if (parse_port_strict(rest + 1, &port) != 0) {
+                    snprintf(err, errsz, "invalid port in '%.100s'", target);
+                    return -1;
+                }
+                out->port = port;
+            } else {
+                snprintf(err, errsz, "invalid URL authority in '%.100s'", target);
+                return -1;
+            }
+            copy_str(out->host, sizeof(out->host), hostport + 1);
         } else {
-            out->port = 8000;
+            /* Host[:port] */
+            char *colon = strrchr(hostport, ':');
+            if (colon) {
+                *colon = '\0';
+                if (hostport[0] == '\0') {
+                    snprintf(err, errsz, "missing host in URL '%.100s'", target);
+                    return -1;
+                }
+                int port = 0;
+                if (parse_port_strict(colon + 1, &port) != 0) {
+                    snprintf(err, errsz, "invalid port in '%.100s'", target);
+                    return -1;
+                }
+                out->port = port;
+            } else {
+                out->port = 8000;
+            }
+            copy_str(out->host, sizeof(out->host), hostport);
         }
-        if (out->port <= 0 || out->port > 65535) {
-            out->port = 8000;
-        }
-        copy_str(out->host, sizeof(out->host),
-                 hostport[0] ? hostport : "127.0.0.1");
         snprintf(out->session_id, sizeof(out->session_id),
                  "explicit_%.40s_%d", out->host, out->port);
         return 0;
@@ -580,8 +647,8 @@ int sparkles_resolve_target(const char *target, SparklesSession *out,
 
     /* ---- Format 3: ":port" ---- */
     if (target[0] == ':') {
-        int port = atoi(target + 1);
-        if (port <= 0 || port > 65535) {
+        int port = 0;
+        if (parse_port_strict(target + 1, &port) != 0) {
             snprintf(err, errsz, "invalid port in '%.100s'", target);
             return -1;
         }
@@ -592,11 +659,37 @@ int sparkles_resolve_target(const char *target, SparklesSession *out,
         return 0;
     }
 
-    /* ---- Format 2: "host:port" ---- */
+    /* ---- Format 2a: "[ipv6]:port" ---- */
+    if (target[0] == '[') {
+        const char *rbrack = strchr(target, ']');
+        if (!rbrack || rbrack == target + 1 || rbrack[1] != ':') {
+            snprintf(err, errsz, "invalid IPv6 target '%.100s'", target);
+            return -1;
+        }
+        int port = 0;
+        if (parse_port_strict(rbrack + 2, &port) != 0) {
+            snprintf(err, errsz, "invalid port in '%.100s'", target);
+            return -1;
+        }
+        char host_buf[128];
+        size_t hlen = (size_t)(rbrack - (target + 1));
+        if (hlen >= sizeof(host_buf)) {
+            hlen = sizeof(host_buf) - 1u;
+        }
+        memcpy(host_buf, target + 1, hlen);
+        host_buf[hlen] = '\0';
+        copy_str(out->host, sizeof(out->host), host_buf);
+        out->port = port;
+        snprintf(out->session_id, sizeof(out->session_id),
+                 "explicit_%.40s_%d", out->host, port);
+        return 0;
+    }
+
+    /* ---- Format 2b: "host:port" ---- */
     {
         const char *colon = strchr(target, ':');
         if (colon && colon != target) {
-            /* Make sure there's no second colon (IPv6 not supported here) */
+            /* Make sure there's no second colon (bare IPv6 requires brackets) */
             const char *colon2 = strchr(colon + 1, ':');
             if (!colon2) {
                 char host_buf[128];
@@ -607,8 +700,8 @@ int sparkles_resolve_target(const char *target, SparklesSession *out,
                 memcpy(host_buf, target, hlen);
                 host_buf[hlen] = '\0';
 
-                int port = atoi(colon + 1);
-                if (port <= 0 || port > 65535) {
+                int port = 0;
+                if (parse_port_strict(colon + 1, &port) != 0) {
                     snprintf(err, errsz, "invalid port in '%.100s'", target);
                     return -1;
                 }
@@ -825,6 +918,8 @@ int sparkles_parse_snapshot_json(const char *json, size_t len, bool is_stats,
 
     /* ---- Token & request counters ---- */
     out->total_requests = (uint64_t)json_get_i64(root, "total_requests", 0);
+    out->requests_completed_total =
+        (uint64_t)json_get_i64(root, "requests_completed_total", 0);
     out->total_prefill_tokens =
         (uint64_t)json_get_i64(root, "total_prefill_tokens", 0);
     out->total_decode_tokens =
@@ -869,7 +964,8 @@ int sparkles_parse_snapshot_json(const char *json, size_t len, bool is_stats,
     if (json_get_bool(root, "dflash2", false)) {
         add_badge(out, "DFlash2");
     }
-    if (json_get_bool(root, "mtp_enabled", false)) {
+    if (json_get_bool(root, "mtp_enabled", false) ||
+        json_get_bool(root, "batch_mtp", false)) {
         add_badge(out, "MTP");
     }
     if (json_get_bool(root, "vision_fp8", false)) {
@@ -889,7 +985,8 @@ int sparkles_parse_snapshot_json(const char *json, size_t len, bool is_stats,
     if (json_get_bool(root, "dense_int8", false)) {
         add_badge(out, "Int8");
     }
-    if (json_get_bool(root, "dspark_nvfp4", false)) {
+    if (json_get_bool(root, "dspark", false) ||
+        json_get_bool(root, "dspark_nvfp4", false)) {
         add_badge(out, "DSpark");
     }
     /* Also check dspark_quant string for nvfp4 */
@@ -972,19 +1069,16 @@ int sparkles_fetch_snapshot(const char *host, int port, int timeout_ms,
 
     HttpResponse resp;
     int rc = http_get(host, port, "/stats", timeout_ms, &resp);
+    if (rc != 0) {
+        /* Transport error (connect refused / timeout): do not double-wait
+         * by retrying /health. */
+        copy_str(out->err, sizeof(out->err), resp.err);
+        http_response_free(&resp);
+        return -1;
+    }
 
     bool used_stats = true;
-    if (rc != 0) {
-        /* Transport error on /stats; try /health as fallback */
-        http_response_free(&resp);
-        rc = http_get(host, port, "/health", timeout_ms, &resp);
-        used_stats = false;
-        if (rc != 0) {
-            copy_str(out->err, sizeof(out->err), resp.err);
-            http_response_free(&resp);
-            return -1;
-        }
-    } else if (resp.status == 404 || resp.status == 405) {
+    if (resp.status == 404 || resp.status == 405) {
         /* /stats not supported; fall back to /health */
         http_response_free(&resp);
         rc = http_get(host, port, "/health", timeout_ms, &resp);

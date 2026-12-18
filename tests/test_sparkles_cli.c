@@ -552,6 +552,10 @@ static void test_metrics_counter_regression_reset(void) {
     metrics_update(&tr, &snap);
     CHECK_MSG(tr.decode_tok_s == 0.0,
               "counter regression should zero rate, got %f", tr.decode_tok_s);
+    CHECK(tr.decode_tok_s_ema == 0.0);
+    CHECK(tr.prefill_tok_s_ema == 0.0);
+    CHECK(tr.peak_decode_tok_s == 0.0);
+    CHECK(tr.peak_prefill_tok_s == 0.0);
 
     /* Prefill counter regression */
     make_snap(&snap, "sess-A", 4000, 200, 20, 3);
@@ -1049,6 +1053,189 @@ static void test_http_get_large_body(void) {
 
     free(big);
     mock_server_stop(&srv);
+}
+
+static void test_http_get_chunked_boundaries(void) {
+    MockServer srv;
+    if (mock_server_start(&srv) != 0) {
+        CHECK_MSG(0, "failed to start mock server");
+        return;
+    }
+
+    /* Regression 1: empty chunked body (0\r\n\r\n) must NOT NULL-deref */
+    srv.stats_status = 200;
+    srv.stats_body = "";
+    srv.stats_chunked = true;
+    {
+        HttpResponse resp;
+        int rc = http_get("127.0.0.1", srv.port, "/stats", 3000, &resp);
+        CHECK_MSG(rc == 0, "empty chunked request failed: %s", resp.err);
+        CHECK(resp.status == 200);
+        CHECK(resp.body != NULL);
+        CHECK(resp.body_len == 0);
+        if (resp.body) {
+            CHECK(resp.body[0] == '\0');
+        }
+        http_response_free(&resp);
+    }
+
+    /* Regression 2: exact buffer-capacity chunked bodies (8192B, 16384B) must
+     * NOT 1-byte heap OOB when NUL-terminating final_body[final_len]. */
+    static const size_t sizes[] = { 8192u, 16384u };
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        size_t sz = sizes[s];
+        char *buf = (char *)malloc(sz + 1u);
+        CHECK(buf != NULL);
+        if (!buf) {
+            break;
+        }
+        for (size_t i = 0; i < sz; ++i) {
+            buf[i] = (char)('a' + (i % 26));
+        }
+        buf[sz] = '\0';
+
+        srv.stats_body = buf;
+        srv.stats_chunked = true;
+
+        HttpResponse resp;
+        int rc = http_get("127.0.0.1", srv.port, "/stats", 5000, &resp);
+        CHECK_MSG(rc == 0, "chunked %zuB request failed: %s", sz, resp.err);
+        CHECK(resp.status == 200);
+        CHECK(resp.body != NULL);
+        CHECK_MSG(resp.body_len == sz, "chunked %zuB got len=%zu", sz, resp.body_len);
+        if (resp.body && resp.body_len == sz) {
+            CHECK(resp.body[sz] == '\0');
+            CHECK(memcmp(resp.body, buf, sz) == 0);
+        }
+        http_response_free(&resp);
+        free(buf);
+    }
+
+    /* Regression 3: CR/LF in host or path must be rejected */
+    {
+        HttpResponse resp;
+        int rc = http_get("127.0.0.1\r\nX-Inject: 1", srv.port, "/stats", 1000, &resp);
+        CHECK(rc != 0);
+        http_response_free(&resp);
+
+        rc = http_get("127.0.0.1", srv.port, "/stats\r\nX-Inject: 1", 1000, &resp);
+        CHECK(rc != 0);
+        http_response_free(&resp);
+    }
+
+    mock_server_stop(&srv);
+}
+
+static void *bad_cl_server_thread(void *arg) {
+    int listen_fd = *(int *)arg;
+    for (int i = 0; i < 3; ++i) {
+        int cfd = accept(listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            break;
+        }
+        char req[1024];
+        (void)read_http_request(cfd, req, sizeof(req));
+        const char *resp = NULL;
+        if (i == 0) {
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: abc\r\nConnection: close\r\n\r\nhi";
+        } else if (i == 1) {
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: 12xyz\r\nConnection: close\r\n\r\nhi";
+        } else {
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: -5\r\nConnection: close\r\n\r\nhi";
+        }
+        send_all(cfd, resp, strlen(resp));
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_http_get_invalid_content_length(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(0);
+    CHECK(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    CHECK(listen(fd, 8) == 0);
+    socklen_t alen = sizeof(addr);
+    CHECK(getsockname(fd, (struct sockaddr *)&addr, &alen) == 0);
+    int port = (int)ntohs(addr.sin_port);
+
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, bad_cl_server_thread, &fd) == 0);
+
+    for (int i = 0; i < 3; ++i) {
+        HttpResponse resp;
+        int rc = http_get("127.0.0.1", port, "/stats", 2000, &resp);
+        CHECK_MSG(rc != 0, "invalid Content-Length case %d should fail", i);
+        CHECK(resp.status == 0);
+        http_response_free(&resp);
+    }
+
+    pthread_join(th, NULL);
+    close(fd);
+}
+
+static char *read_all_file(FILE *fp, size_t *out_len);
+
+static void test_parse_nvidia_smi_csv_unavailable(void) {
+    SparklesSysMetrics sys;
+
+    /* Normal GB10 line */
+    memset(&sys, 0, sizeof(sys));
+    CHECK(sparkles_parse_nvidia_smi_csv("NVIDIA GB10, 42, 61, 18.50, 2405\n", &sys));
+    CHECK(sys.gpu_valid == true);
+    CHECK(strcmp(sys.gpu_name, "NVIDIA GB10") == 0);
+    CHECK(sys.gpu_util_pct == 42);
+    CHECK(sys.gpu_temp_c == 61);
+    CHECK(nearly_eq(sys.gpu_power_w, 18.50, 0.01));
+    CHECK(sys.gpu_clock_mhz == 2405);
+
+    /* Mixed unavailable tokens ([Not Supported], [N/A], N/A) must NOT become 0 */
+    memset(&sys, 0, sizeof(sys));
+    CHECK(sparkles_parse_nvidia_smi_csv(
+        "NVIDIA GB10, [Not Supported], 59, [N/A], N/A\n", &sys));
+    CHECK(sys.gpu_valid == true);
+    CHECK(strcmp(sys.gpu_name, "NVIDIA GB10") == 0);
+    CHECK(sys.gpu_util_pct == -1);
+    CHECK(sys.gpu_temp_c == 59);
+    CHECK(sys.gpu_power_w < 0.0);
+    CHECK(sys.gpu_clock_mhz == -1);
+
+    /* Rendered host strip must omit unavailable fields (no bogus 0% / 0W / 0MHz) */
+    SparklesSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.ok = true;
+    snprintf(snap.model, sizeof(snap.model), "TestModel");
+    FILE *fp = tmpfile();
+    CHECK(fp != NULL);
+    if (fp) {
+        sparkles_render_snapshot_once(fp, &snap, NULL, &sys, NULL, 0,
+                                      110, false, true);
+        size_t len = 0;
+        char *out = read_all_file(fp, &len);
+        fclose(fp);
+        CHECK(out != NULL);
+        if (out) {
+            CHECK(strstr(out, "NVIDIA GB10") != NULL);
+            CHECK(strstr(out, "59C") != NULL);
+            CHECK(strstr(out, "0%") == NULL);
+            CHECK(strstr(out, "0W") == NULL);
+            CHECK(strstr(out, "0MHz") == NULL);
+            free(out);
+        }
+    }
+
+    /* All fields unavailable -> false */
+    memset(&sys, 0, sizeof(sys));
+    CHECK(!sparkles_parse_nvidia_smi_csv(
+        "[Not Supported], [N/A], N/A, [Not Supported], not supported\n", &sys));
+    CHECK(sys.gpu_valid == false);
 }
 
 /* ========================================================================== */
@@ -1705,9 +1892,24 @@ static void test_resolve_target_url(void) {
 
     rc = sparkles_resolve_target("https://example.com:8443", &out,
                                  err, sizeof(err));
+    CHECK_MSG(rc != 0, "https:// must be rejected");
+    CHECK(err[0] != '\0');
+
+    /* Invalid port strings in URL must fail instead of defaulting to 8000 */
+    rc = sparkles_resolve_target("http://127.0.0.1:abc", &out, err, sizeof(err));
+    CHECK(rc != 0);
+    rc = sparkles_resolve_target("http://127.0.0.1:8080foo", &out, err, sizeof(err));
+    CHECK(rc != 0);
+    rc = sparkles_resolve_target("http://127.0.0.1:99999", &out, err, sizeof(err));
+    CHECK(rc != 0);
+    rc = sparkles_resolve_target("http://[::1]:8080/stats", &out, err, sizeof(err));
     CHECK(rc == 0);
-    CHECK(strcmp(out.host, "example.com") == 0);
-    CHECK(out.port == 8443);
+    CHECK(strcmp(out.host, "::1") == 0);
+    CHECK(out.port == 8080);
+
+    /* CR/LF injection rejected */
+    rc = sparkles_resolve_target("127.0.0.1:8080\r\nX-Bad: 1", &out, err, sizeof(err));
+    CHECK(rc != 0);
 }
 
 static void test_resolve_target_host_port(void) {
@@ -1733,6 +1935,14 @@ static void test_resolve_target_host_port(void) {
 
     rc = sparkles_resolve_target("127.0.0.1:abc", &out, err, sizeof(err));
     CHECK(rc != 0);
+
+    rc = sparkles_resolve_target("127.0.0.1:8080foo", &out, err, sizeof(err));
+    CHECK(rc != 0);
+
+    rc = sparkles_resolve_target("[::1]:8080", &out, err, sizeof(err));
+    CHECK(rc == 0);
+    CHECK(strcmp(out.host, "::1") == 0);
+    CHECK(out.port == 8080);
 }
 
 static void test_resolve_target_port_only(void) {
@@ -1749,6 +1959,8 @@ static void test_resolve_target_port_only(void) {
     rc = sparkles_resolve_target(":0", &out, err, sizeof(err));
     CHECK(rc != 0);
     rc = sparkles_resolve_target(":", &out, err, sizeof(err));
+    CHECK(rc != 0);
+    rc = sparkles_resolve_target(":8080bar", &out, err, sizeof(err));
     CHECK(rc != 0);
 }
 
@@ -2411,6 +2623,156 @@ static void test_print_snapshot_json_escaping(void) {
     free(out);
 }
 
+static void test_tui_no_double_spacing_and_sanitization(void) {
+    SparklesSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.ok = true;
+    snap.has_stats_endpoint = true;
+    snap.max_batch = 8;
+    snap.max_ctx = 32768;
+    snap.kv_pages_used = 10;
+    snap.kv_pages_total = 100;
+    snap.kv_page_tokens = 16;
+    snap.total_requests = 12;
+    snap.requests_completed_total = 11;
+    snap.total_prefill_tokens = 1200;
+    snap.total_decode_tokens = 450;
+    /* Inject ESC / control characters into server-supplied strings */
+    snprintf(snap.model, sizeof(snap.model), "\x1b[31mSafeModel\x1b[0m\x07\r\n");
+    snprintf(snap.model_arch, sizeof(snap.model_arch), "qwen4\x1b[2J");
+    snprintf(snap.badges[0], sizeof(snap.badges[0]), "MTP\x1b[1m\x7f");
+    snap.num_badges = 1;
+
+    /* 1. Single-column mode (cols=80): check ll_from_fb() does NOT double-space */
+    FILE *fp = tmpfile();
+    CHECK(fp != NULL);
+    if (fp) {
+        sparkles_render_snapshot_once(fp, &snap, NULL, NULL, NULL, 0,
+                                      80, false, true);
+        size_t len = 0;
+        char *out = read_all_file(fp, &len);
+        fclose(fp);
+        CHECK(out != NULL && len > 0);
+        if (out) {
+            /* "Throughput\n  Decode" must NOT have an empty line between them */
+            const char *tp = strstr(out, "Throughput\n");
+            CHECK(tp != NULL);
+            if (tp) {
+                CHECK_MSG(strncmp(tp, "Throughput\n  Decode", 19) == 0,
+                          "Throughput pane should not be double-spaced: %.40s", tp);
+            }
+            const char *sk = strstr(out, "Slots & KV\n");
+            CHECK(sk != NULL);
+            if (sk) {
+                CHECK_MSG(strncmp(sk, "Slots & KV\n  Slots", 18) == 0,
+                          "Slots & KV pane should not be double-spaced: %.40s", sk);
+            }
+            /* Control chars (ESC, BEL, DEL) must be stripped */
+            CHECK_MSG(memchr(out, '\x1b', len) == NULL,
+                      "ESC should be stripped from rendered output");
+            CHECK_MSG(memchr(out, '\x07', len) == NULL,
+                      "BEL should be stripped from rendered output");
+            CHECK_MSG(memchr(out, '\x7f', len) == NULL,
+                      "DEL should be stripped from rendered output");
+            CHECK(strstr(out, "SafeModel") != NULL);
+            CHECK(strstr(out, "qwen4") != NULL);
+            CHECK(strstr(out, "[MTP") != NULL);
+            free(out);
+        }
+    }
+
+    /* 2. Two-column mode (cols=120): check no double-spaced column rows */
+    fp = tmpfile();
+    CHECK(fp != NULL);
+    if (fp) {
+        sparkles_render_snapshot_once(fp, &snap, NULL, NULL, NULL, 0,
+                                      120, false, true);
+        size_t len = 0;
+        char *out = read_all_file(fp, &len);
+        fclose(fp);
+        CHECK(out != NULL && len > 0);
+        if (out) {
+            const char *tp = strstr(out, "Throughput");
+            CHECK(tp != NULL);
+            if (tp) {
+                const char *nl = strchr(tp, '\n');
+                CHECK(nl != NULL);
+                if (nl) {
+                    /* Next line immediately starts with "  Decode", not blank spaces + "|" */
+                    CHECK_MSG(strncmp(nl + 1, "  Decode", 8) == 0,
+                              "Two-column pane should not be double-spaced: %.40s",
+                              nl + 1);
+                }
+            }
+            free(out);
+        }
+    }
+}
+
+static void test_discovery_badges_session_dir_and_completed_total(void) {
+    /* Qwen4 batch_mtp + Inkling-2 dspark badges + requests_completed_total */
+    const char *json =
+        "{"
+        "\"status\":\"ok\","
+        "\"model\":\"qwen4-test\","
+        "\"model_arch\":\"qwen4\","
+        "\"batch_mtp\":true,"
+        "\"dspark\":true,"
+        "\"total_requests\":15,"
+        "\"requests_completed_total\":14,"
+        "\"total_prefill_tokens\":1000,"
+        "\"total_decode_tokens\":500"
+        "}";
+    SparklesSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    CHECK(sparkles_parse_snapshot_json(json, strlen(json), false, &snap) == 0);
+    CHECK(snap.total_requests == 15);
+    CHECK(snap.requests_completed_total == 14);
+
+    bool has_mtp = false, has_dspark = false;
+    for (int i = 0; i < snap.num_badges; ++i) {
+        if (strcmp(snap.badges[i], "MTP") == 0) has_mtp = true;
+        if (strcmp(snap.badges[i], "DSpark") == 0) has_dspark = true;
+    }
+    CHECK_MSG(has_mtp, "batch_mtp:true should produce MTP badge");
+    CHECK_MSG(has_dspark, "dspark:true should produce DSpark badge");
+
+    /* Verify requests_completed_total is emitted by sparkles_print_snapshot_json */
+    FILE *fp = tmpfile();
+    CHECK(fp != NULL);
+    if (fp) {
+        sparkles_print_snapshot_json(fp, &snap, NULL, NULL);
+        size_t len = 0;
+        char *out = read_all_file(fp, &len);
+        fclose(fp);
+        CHECK(out != NULL);
+        if (out) {
+            JsonVal *root = json_parse(out, len);
+            CHECK(root != NULL);
+            if (root) {
+                CHECK(json_get_i64(root, "requests_completed_total", -1) == 14);
+                json_free(root);
+            }
+            free(out);
+        }
+    }
+
+    /* sparkles_session_dir() must return -1 on buffer truncation */
+    char small[8];
+    setenv("SPARKLES_RUN_DIR", "/tmp/a_very_long_sparkles_run_dir_path", 1);
+    CHECK(sparkles_session_dir(small, sizeof(small)) != 0);
+
+    unsetenv("SPARKLES_RUN_DIR");
+    setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
+    CHECK(sparkles_session_dir(small, sizeof(small)) != 0);
+    char exact[64];
+    CHECK(sparkles_session_dir(exact, sizeof(exact)) == 0);
+    CHECK(strcmp(exact, "/run/user/1000/sparkles/sessions") == 0);
+    if (g_test_run_dir[0]) {
+        setenv("SPARKLES_RUN_DIR", g_test_run_dir, 1);
+    }
+}
+
 /* ========================================================================== */
 /* main                                                                       */
 /* ========================================================================== */
@@ -2438,9 +2800,12 @@ int main(void) {
 
     RUN_SUITE(test_http_get_content_length);
     RUN_SUITE(test_http_get_chunked);
+    RUN_SUITE(test_http_get_chunked_boundaries);
+    RUN_SUITE(test_http_get_invalid_content_length);
     RUN_SUITE(test_http_get_404);
     RUN_SUITE(test_http_get_connection_refused);
     RUN_SUITE(test_http_get_large_body);
+    RUN_SUITE(test_parse_nvidia_smi_csv_unavailable);
 
     RUN_SUITE(test_fetch_snapshot_stats_endpoint);
     RUN_SUITE(test_fetch_snapshot_health_fallback);
@@ -2464,6 +2829,8 @@ int main(void) {
 
     RUN_SUITE(test_render_snapshot_once);
     RUN_SUITE(test_render_snapshot_once_edge_cases);
+    RUN_SUITE(test_tui_no_double_spacing_and_sanitization);
+    RUN_SUITE(test_discovery_badges_session_dir_and_completed_total);
     RUN_SUITE(test_print_snapshot_json);
     RUN_SUITE(test_print_snapshot_json_escaping);
 

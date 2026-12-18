@@ -40,8 +40,6 @@ backendStdenv.mkDerivation {
     "ENABLE_QWEN4=${if enableQwen4 then "1" else "0"}"
     "ENABLE_INKLING2=${if enableInkling2 then "1" else "0"}"
     "ENABLE_M5=${if enableM5 then "1" else "0"}"
-    # Pure-C11 CLI flags (stdenv sets CFLAGS, so pass explicitly via makeFlags)
-    "CFLAGS=-O2 -std=c11 -Wall -Wextra -Wpedantic -Wno-unused-parameter -D_POSIX_C_SOURCE=200809L -Isrc/cli"
   ];
 
   # `all` builds server plus each enabled per-model standalone engine binary.

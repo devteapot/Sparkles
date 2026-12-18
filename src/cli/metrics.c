@@ -7,10 +7,12 @@
 #include "sparkles_cli.h"
 
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
@@ -115,11 +117,15 @@ void metrics_update(SparklesMetricsTracker *tr, const SparklesSnapshot *snap) {
     }
 
     if (reset_baseline) {
-        /* Server restarted or session switched: drop the baseline without
-         * recording a bogus negative/huge spike. */
+        /* Server restarted or session switched: drop the baseline and clear
+         * stale EMA/peak stats without recording a bogus negative/huge spike. */
         tr->decode_tok_s = 0.0;
         tr->prefill_tok_s = 0.0;
         tr->req_per_min = 0.0;
+        tr->decode_tok_s_ema = 0.0;
+        tr->prefill_tok_s_ema = 0.0;
+        tr->peak_decode_tok_s = 0.0;
+        tr->peak_prefill_tok_s = 0.0;
     } else if (tr->has_prev) {
         double dt_sec = (double)(snap->sample_mono_ms - tr->prev_mono_ms) / 1000.0;
         if (dt_sec >= 0.01) {
@@ -257,10 +263,53 @@ static char *trim(char *s) {
     return s;
 }
 
+/* Return true when an nvidia-smi CSV field is empty or a known unavailable
+ * sentinel ([Not Supported], [N/A], N/A, Not Supported). */
+static bool is_nvidia_smi_unavailable(const char *s) {
+    if (!s || !*s) {
+        return true;
+    }
+    return strcasecmp(s, "[Not Supported]") == 0 ||
+           strcasecmp(s, "Not Supported") == 0 ||
+           strcasecmp(s, "[N/A]") == 0 ||
+           strcasecmp(s, "N/A") == 0;
+}
+
+/* Parse a non-negative integer field strictly (no partial/garbage parses). */
+static bool parse_nonneg_int_field(const char *s, int *out_val) {
+    if (is_nvidia_smi_unavailable(s)) {
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < 0 || v > 100000000L) {
+        return false;
+    }
+    *out_val = (int)v;
+    return true;
+}
+
+/* Parse a non-negative floating-point field strictly. */
+static bool parse_nonneg_double_field(const char *s, double *out_val) {
+    if (is_nvidia_smi_unavailable(s)) {
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (errno != 0 || end == s || *end != '\0' || !isfinite(v) || v < 0.0) {
+        return false;
+    }
+    *out_val = v;
+    return true;
+}
+
 /* Parse one CSV line from nvidia-smi --query-gpu=... --format=csv,noheader,nounits.
  * Fields: name, utilization.gpu, temperature.gpu, power.draw, clocks.current.graphics
- * Each field is parsed independently; [N/A] is skipped. Returns true when at
- * least the name or one numeric field parsed. */
+ * Each field is parsed independently; [Not Supported], [N/A], and N/A are
+ * treated as unavailable (-1 / -1.0) instead of reporting bogus zeros.
+ * Returns true when at least the name or one numeric field parsed. */
 static bool parse_nvidia_smi_csv(char *buf, SparklesSysMetrics *out) {
     char *fields[8];
     int num_fields = 0;
@@ -275,9 +324,16 @@ static bool parse_nvidia_smi_csv(char *buf, SparklesSysMetrics *out) {
 
     name[0] = '\0';
 
-    /* Split on commas and newlines */
+    /* Split first CSV line on commas; stop at first newline so multi-GPU
+     * output does not bleed into fields of GPU 0. */
     while (*p && num_fields < 8) {
-        if (*p == ',' || *p == '\n' || *p == '\r') {
+        if (*p == '\n' || *p == '\r') {
+            *p = '\0';
+            fields[num_fields++] = start;
+            start = p;
+            break;
+        }
+        if (*p == ',') {
             *p = '\0';
             fields[num_fields++] = start;
             start = p + 1;
@@ -290,39 +346,42 @@ static bool parse_nvidia_smi_csv(char *buf, SparklesSysMetrics *out) {
 
     if (num_fields > 0) {
         char *s = trim(fields[0]);
-        if (*s && strcmp(s, "[N/A]") != 0) {
+        if (!is_nvidia_smi_unavailable(s)) {
             snprintf(name, sizeof(name), "%s", s);
             got_any = true;
         }
     }
     if (num_fields > 1) {
         char *s = trim(fields[1]);
-        if (*s && strcmp(s, "[N/A]") != 0) {
-            util = atoi(s);
+        if (parse_nonneg_int_field(s, &util)) {
             got_any = true;
         }
     }
     if (num_fields > 2) {
         char *s = trim(fields[2]);
-        if (*s && strcmp(s, "[N/A]") != 0) {
-            temp = atoi(s);
+        if (parse_nonneg_int_field(s, &temp)) {
             got_any = true;
         }
     }
     if (num_fields > 3) {
         char *s = trim(fields[3]);
-        if (*s && strcmp(s, "[N/A]") != 0) {
-            power = atof(s);
+        if (parse_nonneg_double_field(s, &power)) {
             got_any = true;
         }
     }
     if (num_fields > 4) {
         char *s = trim(fields[4]);
-        if (*s && strcmp(s, "[N/A]") != 0) {
-            clock_mhz = atoi(s);
+        if (parse_nonneg_int_field(s, &clock_mhz)) {
             got_any = true;
         }
     }
+
+    out->gpu_valid = false;
+    out->gpu_name[0] = '\0';
+    out->gpu_util_pct = -1;
+    out->gpu_temp_c = -1;
+    out->gpu_power_w = -1.0;
+    out->gpu_clock_mhz = -1;
 
     if (!got_any) {
         return false;
@@ -332,22 +391,23 @@ static bool parse_nvidia_smi_csv(char *buf, SparklesSysMetrics *out) {
     if (name[0]) {
         snprintf(out->gpu_name, sizeof(out->gpu_name), "%s", name);
     }
-    if (util >= 0) {
-        out->gpu_util_pct = util;
-    }
-    if (temp >= 0) {
-        out->gpu_temp_c = temp;
-    }
-    if (power >= 0.0) {
-        out->gpu_power_w = power;
-    }
-    if (clock_mhz >= 0) {
-        out->gpu_clock_mhz = clock_mhz;
-    }
+    out->gpu_util_pct = util;
+    out->gpu_temp_c = temp;
+    out->gpu_power_w = power;
+    out->gpu_clock_mhz = clock_mhz;
     return true;
 }
 
-/* Fork + exec nvidia-smi with a strict 300ms poll() timeout.
+bool sparkles_parse_nvidia_smi_csv(const char *csv, SparklesSysMetrics *out) {
+    if (!csv || !out) {
+        return false;
+    }
+    char copy[512];
+    snprintf(copy, sizeof(copy), "%.*s", (int)sizeof(copy) - 1, csv);
+    return parse_nvidia_smi_csv(copy, out);
+}
+
+/* Fork + exec nvidia-smi with a strict 300ms poll() timeout (EINTR-safe).
  * Returns true when usable GPU data was parsed into out. */
 static bool sample_nvidia_smi(SparklesSysMetrics *out) {
     int pipefd[2];
@@ -356,13 +416,14 @@ static bool sample_nvidia_smi(SparklesSysMetrics *out) {
     size_t total_read = 0;
     int status;
     struct pollfd pfd;
-    int poll_result;
+    int poll_result = 0;
+    uint64_t deadline_ms;
 
     out->gpu_valid = false;
-    out->gpu_util_pct = 0;
-    out->gpu_temp_c = 0;
-    out->gpu_power_w = 0.0;
-    out->gpu_clock_mhz = 0;
+    out->gpu_util_pct = -1;
+    out->gpu_temp_c = -1;
+    out->gpu_power_w = -1.0;
+    out->gpu_clock_mhz = -1;
     out->gpu_name[0] = '\0';
 
     if (pipe(pipefd) != 0) {
@@ -396,32 +457,63 @@ static bool sample_nvidia_smi(SparklesSysMetrics *out) {
         _exit(127);
     }
 
-    /* Parent: close the write end, poll the read end with a 300ms timeout. */
+    /* Parent: close the write end, poll the read end with a 300ms deadline. */
     close(pipefd[1]);
 
+    deadline_ms = sparkles_mono_ms() + 300u;
     pfd.fd = pipefd[0];
     pfd.events = POLLIN;
     pfd.revents = 0;
 
-    poll_result = poll(&pfd, 1, 300);
+    for (;;) {
+        uint64_t now = sparkles_mono_ms();
+        if (now >= deadline_ms) {
+            poll_result = 0;
+            break;
+        }
+        pfd.revents = 0;
+        poll_result = poll(&pfd, 1, (int)(deadline_ms - now));
+        if (poll_result < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
 
     if (poll_result > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
         /* Drain whatever the child wrote; brief re-poll to catch stragglers. */
         for (;;) {
             ssize_t n;
+            uint64_t straggler_deadline;
+            int pr = 0;
             if (total_read >= sizeof(buf) - 1) {
                 break;
             }
             n = read(pipefd[0], buf + total_read, sizeof(buf) - 1 - total_read);
-            if (n <= 0) {
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
                 break;
             }
             total_read += (size_t)n;
-            pfd.revents = 0;
-            if (poll(&pfd, 1, 50) <= 0) {
+            straggler_deadline = sparkles_mono_ms() + 50u;
+            for (;;) {
+                uint64_t now = sparkles_mono_ms();
+                if (now >= straggler_deadline) {
+                    pr = 0;
+                    break;
+                }
+                pfd.revents = 0;
+                pr = poll(&pfd, 1, (int)(straggler_deadline - now));
+                if (pr < 0 && errno == EINTR) {
+                    continue;
+                }
                 break;
             }
-            if (!(pfd.revents & (POLLIN | POLLHUP))) {
+            if (pr <= 0 || !(pfd.revents & (POLLIN | POLLHUP))) {
                 break;
             }
         }
@@ -449,10 +541,10 @@ void sample_sys_metrics(SparklesSysMetrics *out, uint64_t now_mono_ms) {
     static uint64_t gpu_fail_cooldown_until_ms = 0;
     static bool has_cached_gpu = false;
     static bool cached_gpu_valid = false;
-    static int cached_gpu_util_pct = 0;
-    static int cached_gpu_temp_c = 0;
-    static double cached_gpu_power_w = 0.0;
-    static int cached_gpu_clock_mhz = 0;
+    static int cached_gpu_util_pct = -1;
+    static int cached_gpu_temp_c = -1;
+    static double cached_gpu_power_w = -1.0;
+    static int cached_gpu_clock_mhz = -1;
     static char cached_gpu_name[64] = {0};
 
     /* Host memory is cheap: read it every call. */
@@ -462,6 +554,11 @@ void sample_sys_metrics(SparklesSysMetrics *out, uint64_t now_mono_ms) {
     if (now_mono_ms < gpu_fail_cooldown_until_ms) {
         /* Inside the 10s failure cooldown: report cached (invalid) state. */
         out->gpu_valid = false;
+        out->gpu_util_pct = -1;
+        out->gpu_temp_c = -1;
+        out->gpu_power_w = -1.0;
+        out->gpu_clock_mhz = -1;
+        out->gpu_name[0] = '\0';
         return;
     }
 

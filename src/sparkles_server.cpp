@@ -585,7 +585,7 @@ private:
                     }
                     if (d.hit_stop) {
                         c.finish_reason = "stop";
-                        c.handle->cancel();
+                        c.handle->complete_on_stop();
                         finalize_connection(c);
                         break;
                     }
@@ -1370,12 +1370,44 @@ static std::string build_usage_json(uint32_t prompt_toks, uint32_t comp_toks, ui
 /* Runtime Session Registry (Wave 1B): atomic session file for CLI discovery  */
 /* ------------------------------------------------------------------------- */
 
-static std::string resolve_session_dir() {
+static std::string resolve_session_dir(bool* out_is_tmp_fallback = nullptr) {
+    if (out_is_tmp_fallback) *out_is_tmp_fallback = false;
     const char* sparkles_run = getenv("SPARKLES_RUN_DIR");
     if (sparkles_run && *sparkles_run) return std::string(sparkles_run);
     const char* xdg = getenv("XDG_RUNTIME_DIR");
     if (xdg && *xdg) return std::string(xdg) + "/sparkles/sessions";
+    if (out_is_tmp_fallback) *out_is_tmp_fallback = true;
     return "/tmp/sparkles-sessions-" + std::to_string((long long)geteuid());
+}
+
+static bool validate_session_dir(const std::string& path, bool is_tmp_fallback) {
+    struct stat st{};
+    if (lstat(path.c_str(), &st) != 0) {
+        fprintf(stderr, "[sparkles_server] Warning: lstat(%s) failed: %s\n",
+                path.c_str(), strerror(errno));
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "[sparkles_server] Warning: session dir %s is not a real directory\n",
+                path.c_str());
+        return false;
+    }
+    if (is_tmp_fallback) {
+        if (st.st_uid != geteuid()) {
+            fprintf(stderr, "[sparkles_server] Warning: fallback session dir %s not owned by current user\n",
+                    path.c_str());
+            return false;
+        }
+        if ((st.st_mode & 0777) != 0700) {
+            if (chmod(path.c_str(), 0700) != 0 || lstat(path.c_str(), &st) != 0 ||
+                !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) {
+                fprintf(stderr, "[sparkles_server] Warning: fallback session dir %s does not have mode 0700\n",
+                        path.c_str());
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 static void mkdir_recursive(const std::string& path, mode_t mode) {
@@ -1458,15 +1490,12 @@ private:
     std::string path_;
 };
 
-/* Atomically write <dir>/session-<pid>-<port>.json via .tmp.<pid> + rename(), mode 0600. */
+/* Atomically write <dir>/session-<pid>-<port>.json via unique O_EXCL|O_NOFOLLOW temp + rename(), mode 0600. */
 static std::string write_session_file(const std::string& dir, const ServerContext& ctx,
                                       const std::string& arch, uint64_t starttime) {
     char fname[128];
     snprintf(fname, sizeof(fname), "session-%d-%d.json", ctx.pid, ctx.port);
     const std::string final_path = dir + "/" + fname;
-    char tmpname[128];
-    snprintf(tmpname, sizeof(tmpname), ".tmp.%d", ctx.pid);
-    const std::string tmp_path = dir + "/" + tmpname;
 
     std::ostringstream oss;
     oss << "{\"session_id\":" << json_escape(ctx.session_id)
@@ -1479,7 +1508,21 @@ static std::string write_session_file(const std::string& dir, const ServerContex
         << ",\"started_at\":" << ctx.created_ts
         << "}";
 
-    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    std::string tmp_path;
+    int fd = -1;
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const unsigned long long stamp =
+        (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        char tmpname[160];
+        snprintf(tmpname, sizeof(tmpname), ".tmp.%d.%d.%llx.%d",
+                 ctx.pid, ctx.port, stamp, attempt);
+        tmp_path = dir + "/" + tmpname;
+        fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
     if (fd < 0) {
         fprintf(stderr, "[sparkles_server] Warning: cannot write session file %s: %s\n",
                 tmp_path.c_str(), strerror(errno));
@@ -1552,6 +1595,7 @@ static std::string build_telemetry_json(const ServerContext& ctx, bool include_s
         << "\"slot_affinity_hits\":" << st.slot_affinity_hits << ","
         << "\"total_cached_tokens\":" << st.total_cached_tokens << ","
         << "\"total_requests\":" << st.total_requests << ","
+        << "\"requests_completed_total\":" << st.requests_completed_total << ","
         << "\"total_prefill_tokens\":" << st.total_prefill_tokens << ","
         << "\"total_decode_tokens\":" << st.total_decode_tokens << ","
         << "\"spec_dflash2_steps\":" << st.spec_dflash2_steps << ","
@@ -2629,7 +2673,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             full_content   += d.content;
             if (d.hit_stop) {
                 finish_reason = "stop";
-                handle->cancel();
+                handle->complete_on_stop();
                 break;
             }
         }
@@ -2887,7 +2931,7 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
             comp_toks = ev.completion_tokens;
             auto d = decoder.push_token(ev.token_id);
             full_text += d.content;
-            if (d.hit_stop) { finish_reason = "stop"; handle->cancel(); break; }
+            if (d.hit_stop) { finish_reason = "stop"; handle->complete_on_stop(); break; }
         }
         if (ev.finished) {
             comp_toks = ev.completion_tokens;
@@ -3179,7 +3223,7 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
             if (d.hit_stop) {
                 hit_stop_seq = true;
                 finish_reason = "stop";
-                handle->cancel();
+                handle->complete_on_stop();
                 break;
             }
         }
@@ -3431,7 +3475,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
             full_content   += d.content;
             if (d.hit_stop) {
                 finish_reason = "stop";
-                handle->cancel();
+                handle->complete_on_stop();
                 break;
             }
         }
@@ -4117,15 +4161,18 @@ int main(int argc, char** argv) {
      * SessionFileGuard unlinks it on clean shutdown (RAII, runs when main() returns). */
     SessionFileGuard session_guard;
     {
-        const std::string session_dir = resolve_session_dir();
+        bool is_tmp_fallback = false;
+        const std::string session_dir = resolve_session_dir(&is_tmp_fallback);
         mkdir_recursive(session_dir, 0700);
-        const uint64_t starttime = read_proc_self_starttime();
-        const std::string session_path = write_session_file(
-            session_dir, ctx, backend->caps().model_arch, starttime);
-        if (!session_path.empty()) {
-            session_guard = SessionFileGuard(session_path);
-            fprintf(stderr, "[sparkles_server] Session registered: %s (id=%s)\n",
-                    session_path.c_str(), ctx.session_id.c_str());
+        if (validate_session_dir(session_dir, is_tmp_fallback)) {
+            const uint64_t starttime = read_proc_self_starttime();
+            const std::string session_path = write_session_file(
+                session_dir, ctx, backend->caps().model_arch, starttime);
+            if (!session_path.empty()) {
+                session_guard = SessionFileGuard(session_path);
+                fprintf(stderr, "[sparkles_server] Session registered: %s (id=%s)\n",
+                        session_path.c_str(), ctx.session_id.c_str());
+            }
         }
     }
 

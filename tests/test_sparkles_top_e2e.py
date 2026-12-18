@@ -23,6 +23,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -685,8 +686,8 @@ def test_top_interactive_pty():
         check(b"Help" in captured,
               "PTY: '?' should open help overlay")
 
-        # \x1b = close overlay
-        send_keys([b"\x1b"])
+        # Any non-quit key closes help overlay (matches "Press any key to close")
+        send_keys([b"x"])
 
         # q = quit
         os.write(master, b"q")
@@ -721,6 +722,28 @@ def test_top_interactive_pty():
           "PTY: alt-screen exit (\x1b[?1049l) not found")
     check(b"\x1b[?25h" in captured,
           "PTY: cursor restore (\x1b[?25h) not found")
+    # Raw mode disables OPOST, so interactive frames must emit \r\n line endings
+    check(b"\x1b[K\r\n" in captured,
+          "PTY: raw-mode frames must use CRLF (\\r\\n) line endings")
+    check(b"\x1b[K\n" not in captured,
+          "PTY: bare LF (\\n without \\r) found after clear-to-EOL in raw mode")
+    # Verify every LF inside synchronized frames (\x1b[?2026h..\x1b[?2026l) is preceded by CR
+    bare_lf = 0
+    pos = 0
+    while True:
+        s_idx = captured.find(b"\x1b[?2026h", pos)
+        if s_idx < 0:
+            break
+        e_idx = captured.find(b"\x1b[?2026l", s_idx)
+        if e_idx < 0:
+            break
+        frame = captured[s_idx:e_idx]
+        for idx, bval in enumerate(frame):
+            if bval == 0x0A and (idx == 0 or frame[idx - 1] != 0x0D):
+                bare_lf += 1
+        pos = e_idx + 8
+    check(bare_lf == 0,
+          f"PTY: found {bare_lf} bare LF bytes inside raw-mode synchronized frames")
 
 
 # ---------------------------------------------------------------------------
@@ -768,13 +791,17 @@ def test_serve_argv_forwarding():
                   f"argv forwarding mismatch: {argv[1:]} != {test_args}")
 
         # Also test: serve with no SPARKLES_SERVER_BIN and no server available
-        # should fail cleanly with a helpful error (rc=127)
+        # should fail cleanly with a helpful error (rc=127). Copy the CLI into
+        # tmpdir so a sibling build/sparkles_server is not discovered via
+        # /proc/self/exe when `make all` has already built the server.
+        isolated_cli = os.path.join(tmpdir, "sparkles")
+        shutil.copy2(SPARKLES_BIN, isolated_cli)
         env2 = cli_env()
         env2.pop("SPARKLES_SERVER_BIN", None)
         # Use a PATH that definitely doesn't have sparkles_server
         env2["PATH"] = "/nonexistent"
         result2 = subprocess.run(
-            [SPARKLES_BIN, "serve", "--help"],
+            [isolated_cli, "serve", "--help"],
             capture_output=True,
             text=True,
             timeout=10,

@@ -143,6 +143,11 @@ void RequestHandle::cancel() {
     cancelled.store(true, std::memory_order_release);
 }
 
+void RequestHandle::complete_on_stop() {
+    completed_by_client.store(true, std::memory_order_release);
+    cancelled.store(true, std::memory_order_release);
+}
+
 namespace {
 
 enum class SlotState {
@@ -946,8 +951,9 @@ struct SparklesScheduler::Impl {
     BatchMtpAdaptiveState            mtp_adaptive{};
 
     /* Stats */
-    std::mutex     stats_mu;
-    SchedulerStats stats{};
+    std::mutex            stats_mu;
+    SchedulerStats        stats{};
+    std::atomic<uint64_t> requests_completed_total{0ull};
 
     Impl(SparklesBackend* b, const SchedulerConfig& c)
         : backend(b), caps(b->caps()), cfg(c)
@@ -2215,6 +2221,14 @@ struct SparklesScheduler::Impl {
         }
 
         const bool is_err = (strcmp(finish_reason, "error") == 0);
+        const bool is_completed =
+            (strcmp(finish_reason, "stop") == 0) ||
+            (strcmp(finish_reason, "length") == 0) ||
+            (strcmp(finish_reason, "cancelled") == 0 &&
+             ar.handle->completed_by_client.load(std::memory_order_acquire));
+        if (is_completed) {
+            requests_completed_total.fetch_add(1ull, std::memory_order_relaxed);
+        }
         FastTokenEvent done_fe{};
         done_fe.flags = FastTokenEvent::FLAG_FINISHED |
                         (is_err ? FastTokenEvent::FLAG_ERROR : 0u) |
@@ -3687,11 +3701,9 @@ struct SparklesScheduler::Impl {
                 snap.elapsed_ms = elapsed_sec * 1000.0;
                 if (ar.has_first_token) {
                     snap.ttft_ms = (ar.first_token_ts - ar.enqueue_ts) * 1000.0;
-                    if (ar.generated_count > 0u) {
-                        const double denom_sec = (ar.generated_count > 1u)
-                            ? (now - ar.first_token_ts)
-                            : elapsed_sec;
-                        snap.decode_tok_s = (double)ar.generated_count / std::max(0.001, denom_sec);
+                    if (ar.generated_count > 1u) {
+                        snap.decode_tok_s = (double)(ar.generated_count - 1u) /
+                                            std::max(0.001, now - ar.first_token_ts);
                     }
                 }
             }
@@ -4007,6 +4019,7 @@ SchedulerStats SparklesScheduler::stats(bool include_slots) {
             out.mixed_piggyback_decode_tokens = src.mixed_piggyback_decode_tokens;
         }
     }
+    out.requests_completed_total = impl_->requests_completed_total.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(impl_->q_mu);
         out.waiting_requests = (uint32_t)impl_->waiting.size();

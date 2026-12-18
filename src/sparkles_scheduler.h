@@ -149,6 +149,7 @@ struct RequestHandle {
     std::condition_variable cv;
     std::deque<TokenEvent>  events;
     std::atomic<bool>       cancelled{false};
+    std::atomic<bool>       completed_by_client{false}; /* True when cancelled due to client-side stop sequence match */
     std::atomic<bool>       done{false};
     std::atomic<bool>       rejected{false}; /* True ONLY when submit() synchronously rejected admission */
 
@@ -176,6 +177,9 @@ struct RequestHandle {
 
     /* Non-blocking cancel request (e.g. client disconnected). */
     void cancel();
+
+    /* Non-blocking cancel triggered by a matched stop sequence (normal completion). */
+    void complete_on_stop();
 };
 
 /* Per-slot live telemetry snapshot (populated in update_stats_snapshot() under stats_mu).
@@ -205,8 +209,9 @@ struct SchedulerStats {
     uint32_t kv_pages_used                = 0u;
     uint32_t prefix_checkpoints           = 0u;
     uint32_t protected_prefix_checkpoints = 0u;
-    uint64_t total_requests       = 0u;
-    uint64_t prefix_cache_hits    = 0u;
+    uint64_t total_requests           = 0u;
+    uint64_t requests_completed_total = 0u;
+    uint64_t prefix_cache_hits        = 0u;
     uint64_t visible_cache_hits   = 0u;
     uint64_t slot_affinity_hits   = 0u;
     uint64_t total_cached_tokens  = 0u;

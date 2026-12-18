@@ -16,8 +16,8 @@ CXX              := g++
 CXXFLAGS         := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Isrc
 
 # Pure-C11 monitor CLI (zero-dependency, POSIX only)
-CC      ?= gcc
-CFLAGS  ?= -O2 -std=c11 -Wall -Wextra -Wpedantic -Wno-unused-parameter -D_POSIX_C_SOURCE=200809L -Isrc/cli
+CC         ?= gcc
+CLI_CFLAGS := -O2 -std=c11 -Wall -Wextra -Wpedantic -Wno-unused-parameter -D_POSIX_C_SOURCE=200809L -Isrc/cli
 CLI         := $(BUILD_DIR)/sparkles
 CLI_SRCS    := src/cli/json_mini.c src/cli/http_client.c src/cli/discovery.c src/cli/metrics.c src/cli/tui.c src/cli/sparkles_main.c
 CLI_HDRS    := src/cli/sparkles_cli.h src/cli/json_mini.h
@@ -111,14 +111,14 @@ $(CORE_BUILD):
 
 # Pure-C11 CLI objects
 $(BUILD_DIR)/cli_%.o: src/cli/%.c $(CLI_HDRS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CLI_CFLAGS) -c $< -o $@
 
 $(CLI): $(CLI_OBJS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(CLI_OBJS)
+	$(CC) $(CLI_CFLAGS) -o $@ $(CLI_OBJS)
 
 # CLI unit tests: link all CLI modules except sparkles_main.c (which owns main())
 $(CLI_TEST_BIN): tests/test_sparkles_cli.c $(CLI_LIB_SRCS) $(CLI_HDRS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ tests/test_sparkles_cli.c $(CLI_LIB_SRCS) -lpthread -lm
+	$(CC) $(CLI_CFLAGS) -o $@ tests/test_sparkles_cli.c $(CLI_LIB_SRCS) -lpthread -lm
 
 test-cli: $(CLI_TEST_BIN) $(CLI)
 	./$(CLI_TEST_BIN)
@@ -175,7 +175,7 @@ test: $(TEST_BIN) $(ENGINE)
 test-serving: $(SERVING_TEST_BIN)
 	./$(SERVING_TEST_BIN)
 
-test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) test-opencode-stress-selftest
+test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) test-opencode-stress-selftest test-cli
 	./$(IMAGE_TEST_BIN)
 ifeq ($(ENABLE_M5),1)
 	./$(BUILD_DIR)/test_m5_host

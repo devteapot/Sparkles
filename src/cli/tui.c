@@ -113,6 +113,44 @@ static void fb_repeat(FrameBuf *fb, const char *s, int n) {
     }
 }
 
+/* Append server/external string with ASCII control characters (< 0x20 and 0x7f,
+ * including ESC) stripped to prevent terminal escape injection. */
+static void fb_append_sanitized(FrameBuf *fb, const char *s) {
+    if (!s) {
+        return;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20u || *p == 0x7fu) {
+            continue;
+        }
+        fb_putc(fb, (char)*p);
+    }
+}
+
+/* Copy up to dstsz-1 bytes from src into dst, stripping control chars (< 0x20, 0x7f). */
+static void sanitize_copy(char *dst, size_t dstsz, const char *src) {
+    if (!dst || dstsz == 0u) {
+        return;
+    }
+    size_t w = 0u;
+    if (src) {
+        for (const unsigned char *p = (const unsigned char *)src;
+             *p && w + 1u < dstsz; p++) {
+            if (*p < 0x20u || *p == 0x7fu) {
+                continue;
+            }
+            dst[w++] = (char)*p;
+        }
+    }
+    dst[w] = '\0';
+}
+
+/* Honor https://no-color.org/: NO_COLOR disables color only when non-empty. */
+static bool env_no_color(void) {
+    const char *nc = getenv("NO_COLOR");
+    return nc && nc[0] != '\0';
+}
+
 /* ========================================================================== */
 /* Section 2: Terminal helpers                                                 */
 /* ========================================================================== */
@@ -337,12 +375,12 @@ static void fmt_uptime(char *buf, size_t sz, int64_t sec) {
     int64_t s = sec % 60;
     if (h > 0) {
         snprintf(buf, sz, "%lldh%02lldm",
-                 (unsigned long long)h, (unsigned long long)m);
+                 (long long)h, (long long)m);
     } else if (m > 0) {
         snprintf(buf, sz, "%lldm%02llds",
-                 (unsigned long long)m, (unsigned long long)s);
+                 (long long)m, (long long)s);
     } else {
-        snprintf(buf, sz, "%llds", (unsigned long long)s);
+        snprintf(buf, sz, "%llds", (long long)s);
     }
 }
 
@@ -421,6 +459,9 @@ static void ll_from_fb(LineList *ll, const FrameBuf *fb) {
     size_t start = 0;
     for (size_t i = 0; i <= fb->len; i++) {
         if (i == fb->len || fb->data[i] == '\n') {
+            if (i == fb->len && start == fb->len) {
+                break;
+            }
             size_t linelen = i - start;
             char  *line    = (char *)malloc(linelen + 1);
             if (!line) {
@@ -635,7 +676,9 @@ static void render_header(FrameBuf *fb, const FrameCtx *ctx) {
 
     if (ctx->sess) {
         fb_append(fb, pal->dim);
-        fb_printf(fb, "  %s:%d", ctx->sess->host, ctx->sess->port);
+        fb_append(fb, "  ");
+        fb_append_sanitized(fb, ctx->sess->host);
+        fb_printf(fb, ":%d", ctx->sess->port);
         if (ctx->sess->pid > 0) {
             fb_printf(fb, "  pid:%d", ctx->sess->pid);
         }
@@ -661,12 +704,13 @@ static void render_header(FrameBuf *fb, const FrameCtx *ctx) {
 
         if (snap->model[0]) {
             fb_append(fb, pal->white);
-            fb_append(fb, snap->model);
+            fb_append_sanitized(fb, snap->model);
             fb_append(fb, pal->reset);
         }
         if (snap->model_arch[0]) {
             fb_append(fb, pal->dim);
-            fb_printf(fb, "  %s", snap->model_arch);
+            fb_append(fb, "  ");
+            fb_append_sanitized(fb, snap->model_arch);
             fb_append(fb, pal->reset);
         }
         if (snap->max_batch > 0) {
@@ -684,13 +728,17 @@ static void render_header(FrameBuf *fb, const FrameCtx *ctx) {
         for (int i = 0; i < snap->num_badges && i < SPARKLES_MAX_BADGES; i++) {
             if (snap->badges[i][0]) {
                 fb_append(fb, pal->cyan);
-                fb_printf(fb, " [%s]", snap->badges[i]);
+                fb_append(fb, " [");
+                fb_append_sanitized(fb, snap->badges[i]);
+                fb_append(fb, "]");
                 fb_append(fb, pal->reset);
             }
         }
     } else if (ctx->sess) {
         fb_append(fb, pal->dim);
-        fb_printf(fb, "Connecting to %s:%d...", ctx->sess->host, ctx->sess->port);
+        fb_append(fb, "Connecting to ");
+        fb_append_sanitized(fb, ctx->sess->host);
+        fb_printf(fb, ":%d...", ctx->sess->port);
         fb_append(fb, pal->reset);
     } else {
         fb_append(fb, pal->dim);
@@ -1213,24 +1261,32 @@ static void render_host_strip(FrameBuf *fb, const FrameCtx *ctx) {
         fb_append(fb, pal->reset);
         if (sys->gpu_name[0]) {
             fb_append(fb, pal->white);
-            fb_append(fb, sys->gpu_name);
+            fb_append_sanitized(fb, sys->gpu_name);
             fb_append(fb, pal->reset);
+        }
+        if (sys->gpu_util_pct >= 0) {
+            const char *util_col = pal->green;
+            if (sys->gpu_util_pct >= 90) {
+                util_col = pal->red;
+            } else if (sys->gpu_util_pct >= 70) {
+                util_col = pal->yellow;
+            }
             fb_append(fb, " ");
+            fb_append(fb, util_col);
+            fb_printf(fb, "%3d%%", sys->gpu_util_pct);
+            fb_append(fb, pal->reset);
         }
-        const char *util_col = pal->green;
-        if (sys->gpu_util_pct >= 90) {
-            util_col = pal->red;
-        } else if (sys->gpu_util_pct >= 70) {
-            util_col = pal->yellow;
-        }
-        fb_append(fb, util_col);
-        fb_printf(fb, "%3d%%", sys->gpu_util_pct);
-        fb_append(fb, pal->reset);
         fb_append(fb, pal->dim);
-        fb_printf(fb, ctx->ascii ? "  %dC" : "  %d\xc2\xb0" "C",
-                  sys->gpu_temp_c);
-        fb_printf(fb, "  %.0fW", sys->gpu_power_w);
-        fb_printf(fb, "  %dMHz", sys->gpu_clock_mhz);
+        if (sys->gpu_temp_c >= 0) {
+            fb_printf(fb, ctx->ascii ? "  %dC" : "  %d\xc2\xb0" "C",
+                      sys->gpu_temp_c);
+        }
+        if (sys->gpu_power_w >= 0.0) {
+            fb_printf(fb, "  %.0fW", sys->gpu_power_w);
+        }
+        if (sys->gpu_clock_mhz >= 0) {
+            fb_printf(fb, "  %dMHz", sys->gpu_clock_mhz);
+        }
         fb_append(fb, pal->reset);
         wrote = true;
     }
@@ -1288,13 +1344,15 @@ static void render_slots_table(FrameBuf *fb, const FrameCtx *ctx) {
     fb_putc(fb, '\n');
 
     int total = snap->num_slots;
-    int start = ctx->scroll_row;
-    if (start < 0) { start = 0; }
-    if (start >= total) { start = total > 0 ? total - 1 : 0; }
-
     int rows = detect_term_rows();
     int max_display = rows > 0 ? rows - 16 : 10;
     if (max_display < 3) { max_display = 3; }
+
+    int max_scroll = total > max_display ? total - max_display : 0;
+    int start = ctx->scroll_row;
+    if (start < 0) { start = 0; }
+    if (start > max_scroll) { start = max_scroll; }
+
     if (max_display > total - start) { max_display = total - start; }
 
     for (int i = 0; i < max_display; i++) {
@@ -1370,10 +1428,10 @@ static void render_slots_table(FrameBuf *fb, const FrameCtx *ctx) {
         fb_putc(fb, '\n');
     }
 
-    if (total > max_display) {
+    int remaining = total - start - max_display;
+    if (remaining > 0) {
         fb_append(fb, pal->dim);
-        fb_printf(fb, "  ... %d more (j/k to scroll)",
-                  total - start - max_display);
+        fb_printf(fb, "  ... %d more (j/k to scroll)", remaining);
         fb_append(fb, pal->reset);
         fb_putc(fb, '\n');
     }
@@ -1472,16 +1530,21 @@ static void render_picker_overlay(FrameBuf *fb, const FrameCtx *ctx) {
         bool                   sel = (i == ctx->picker_sel);
         char                   kv_buf[16];
         char                   slots_buf[16];
+        char                   host_san[128];
+        char                   model_san[256];
         char                   model_trunc[24];
 
         if (sel) { fb_append(fb, pal->bg_cyan); }
 
+        sanitize_copy(host_san, sizeof(host_san), s->host);
+        sanitize_copy(model_san, sizeof(model_san), s->model);
+
         fb_append(fb, sel ? " > " : "   ");
         fb_printf(fb, "%7d", s->pid);
-        fb_printf(fb, "  %-20s", s->host);
+        fb_printf(fb, "  %-20s", host_san);
         fb_printf(fb, ":%-5d", s->port);
 
-        snprintf(model_trunc, sizeof(model_trunc), "%.20s", s->model);
+        snprintf(model_trunc, sizeof(model_trunc), "%.20s", model_san);
         fb_printf(fb, "  %-20s", model_trunc);
 
         snprintf(slots_buf, sizeof(slots_buf), "%d/%d",
@@ -1717,6 +1780,8 @@ void sparkles_print_snapshot_json(FILE *fp, const SparklesSnapshot *snap,
 
     fprintf(fp, "\"total_requests\":%llu,",
             (unsigned long long)snap->total_requests);
+    fprintf(fp, "\"requests_completed_total\":%llu,",
+            (unsigned long long)snap->requests_completed_total);
     fprintf(fp, "\"total_prefill_tokens\":%llu,",
             (unsigned long long)snap->total_prefill_tokens);
     fprintf(fp, "\"total_decode_tokens\":%llu,",
@@ -1741,10 +1806,26 @@ void sparkles_print_snapshot_json(FILE *fp, const SparklesSnapshot *snap,
     fprintf(fp, "\"mem_used_gb\":%.2f,", sys ? sys->mem_used_gb : 0.0);
     fprintf(fp, "\"gpu_valid\":%s,",
             (sys && sys->gpu_valid) ? "true" : "false");
-    fprintf(fp, "\"gpu_util_pct\":%d,", sys ? sys->gpu_util_pct : 0);
-    fprintf(fp, "\"gpu_temp_c\":%d,", sys ? sys->gpu_temp_c : 0);
-    fprintf(fp, "\"gpu_power_w\":%.1f,", sys ? sys->gpu_power_w : 0.0);
-    fprintf(fp, "\"gpu_clock_mhz\":%d", sys ? sys->gpu_clock_mhz : 0);
+    if (sys && sys->gpu_valid && sys->gpu_util_pct >= 0) {
+        fprintf(fp, "\"gpu_util_pct\":%d,", sys->gpu_util_pct);
+    } else {
+        fprintf(fp, "\"gpu_util_pct\":null,");
+    }
+    if (sys && sys->gpu_valid && sys->gpu_temp_c >= 0) {
+        fprintf(fp, "\"gpu_temp_c\":%d,", sys->gpu_temp_c);
+    } else {
+        fprintf(fp, "\"gpu_temp_c\":null,");
+    }
+    if (sys && sys->gpu_valid && sys->gpu_power_w >= 0.0) {
+        fprintf(fp, "\"gpu_power_w\":%.1f,", sys->gpu_power_w);
+    } else {
+        fprintf(fp, "\"gpu_power_w\":null,");
+    }
+    if (sys && sys->gpu_valid && sys->gpu_clock_mhz >= 0) {
+        fprintf(fp, "\"gpu_clock_mhz\":%d", sys->gpu_clock_mhz);
+    } else {
+        fprintf(fp, "\"gpu_clock_mhz\":null");
+    }
     fprintf(fp, "},");
 
     fprintf(fp, "\"slots\":[");
@@ -1938,7 +2019,7 @@ static int run_non_interactive(const SparklesTopConfig *cfg) {
         sample_sys_metrics(&sys, sparkles_mono_ms());
 
         int  cols  = detect_term_cols();
-        bool color = !cfg->no_color && getenv("NO_COLOR") == NULL &&
+        bool color = !cfg->no_color && !env_no_color() &&
                      isatty(STDOUT_FILENO);
         bool ascii = cfg->ascii_only || !detect_utf8();
         if (cols <= 0) { cols = 100; }
@@ -1981,13 +2062,27 @@ typedef struct {
     uint64_t next_refresh_ms;
 } TopState;
 
-static int process_key(TopState *st, char c) {
-    switch (c) {
-    case 'q':
-    case 'Q':
-    case '\x03':
-        return 1;
+static void rescan_sessions(TopState *st, bool probe);
 
+static int max_slot_scroll(int num_slots) {
+    int rows = detect_term_rows();
+    int max_display = rows > 0 ? rows - 16 : 10;
+    if (max_display < 3) { max_display = 3; }
+    return num_slots > max_display ? num_slots - max_display : 0;
+}
+
+static int process_key(TopState *st, char c) {
+    if (c == 'q' || c == 'Q' || c == '\x03') {
+        return 1;
+    }
+
+    /* Help overlay closes on any non-quit key (matches "Press any key to close"). */
+    if (st->show_help) {
+        st->show_help = false;
+        return 0;
+    }
+
+    switch (c) {
     case 'p':
     case ' ':
         st->paused = !st->paused;
@@ -2006,6 +2101,8 @@ static int process_key(TopState *st, char c) {
         } else {
             st->show_picker = true;
             st->show_help   = false;
+            rescan_sessions(st, true);
+            st->last_rescan_ms = sparkles_mono_ms();
             st->picker_sel  = st->current_idx >= 0 ? st->current_idx : 0;
         }
         return 0;
@@ -2044,7 +2141,12 @@ static int process_key(TopState *st, char c) {
         if (st->show_picker) {
             if (st->picker_sel < st->num_sessions - 1) { st->picker_sel++; }
         } else {
-            st->scroll_row++;
+            int max_scroll = max_slot_scroll(st->snap.num_slots);
+            if (st->scroll_row < max_scroll) {
+                st->scroll_row++;
+            } else if (st->scroll_row > max_scroll) {
+                st->scroll_row = max_scroll;
+            }
         }
         return 0;
 
@@ -2052,6 +2154,8 @@ static int process_key(TopState *st, char c) {
         if (st->show_picker) {
             if (st->picker_sel > 0) { st->picker_sel--; }
         } else {
+            int max_scroll = max_slot_scroll(st->snap.num_slots);
+            if (st->scroll_row > max_scroll) { st->scroll_row = max_scroll; }
             if (st->scroll_row > 0) { st->scroll_row--; }
         }
         return 0;
@@ -2059,8 +2163,8 @@ static int process_key(TopState *st, char c) {
     case '?':
     case 'h':
     case 'H':
-        st->show_help = !st->show_help;
-        if (st->show_help) { st->show_picker = false; }
+        st->show_help = true;
+        st->show_picker = false;
         return 0;
 
     case '\r':
@@ -2087,7 +2191,9 @@ static int process_input(TopState *st, const char *buf, ssize_t n) {
 
         if (c == '\x1b' && i + 2 < n && buf[i + 1] == '[') {
             char seq = buf[i + 2];
-            if (seq == 'A') {
+            if (st->show_help) {
+                st->show_help = false;
+            } else if (seq == 'A') {
                 process_key(st, 'k');
             } else if (seq == 'B') {
                 process_key(st, 'j');
@@ -2125,6 +2231,36 @@ static void rescan_sessions(TopState *st, bool probe) {
                                        probe, 200);
     if (n < 0) { return; }
 
+    /* When rescanning without HTTP probing, preserve cached probe metadata
+     * for matching sessions so the Session Picker never wipes live fields. */
+    if (!probe) {
+        for (int i = 0; i < n; i++) {
+            int old_idx = find_session_idx(st->sessions, st->num_sessions,
+                                           found[i].session_id);
+            if (old_idx >= 0) {
+                const SparklesSession *old = &st->sessions[old_idx];
+                found[i].reachable      = old->reachable;
+                found[i].active_slots   = old->active_slots;
+                found[i].max_batch      = old->max_batch;
+                found[i].kv_pages_used  = old->kv_pages_used;
+                found[i].kv_pages_total = old->kv_pages_total;
+                found[i].uptime_sec     = old->uptime_sec;
+                if (old->status_str[0] && !found[i].status_str[0]) {
+                    snprintf(found[i].status_str, sizeof(found[i].status_str),
+                             "%s", old->status_str);
+                }
+                if (old->model[0] && !found[i].model[0]) {
+                    snprintf(found[i].model, sizeof(found[i].model),
+                             "%s", old->model);
+                }
+                if (old->arch[0] && !found[i].arch[0]) {
+                    snprintf(found[i].arch, sizeof(found[i].arch),
+                             "%s", old->arch);
+                }
+            }
+        }
+    }
+
     memcpy(st->sessions, found, (size_t)n * sizeof(SparklesSession));
     st->num_sessions = n;
 
@@ -2161,6 +2297,10 @@ static void poll_current_session(TopState *st) {
     int rc = sparkles_fetch_snapshot(sess->host, sess->port, 1500, &new_snap);
     if (rc == 0 && new_snap.ok) {
         st->snap = new_snap;
+        int max_scroll = max_slot_scroll(st->snap.num_slots);
+        if (st->scroll_row > max_scroll) {
+            st->scroll_row = max_scroll;
+        }
         st->sessions[st->current_idx].reachable = true;
         if (new_snap.model[0]) {
             snprintf(st->sessions[st->current_idx].model,
@@ -2236,7 +2376,7 @@ static void emit_interactive_frame(TopState *st) {
                     fb_appendn(&out, content.data + start, i - start);
                 }
                 fb_append(&out, "\x1b[K");
-                if (i < content.len) { fb_putc(&out, '\n'); }
+                if (i < content.len) { fb_append(&out, "\r\n"); }
                 start = i + 1;
             }
         }
@@ -2258,7 +2398,7 @@ static int run_interactive(const SparklesTopConfig *cfg) {
     memset(&st, 0, sizeof(st));
     st.cfg = cfg;
 
-    st.color = !cfg->no_color && getenv("NO_COLOR") == NULL &&
+    st.color = !cfg->no_color && !env_no_color() &&
                isatty(STDOUT_FILENO);
     st.ascii = cfg->ascii_only || !detect_utf8();
     st.cols  = detect_term_cols();
@@ -2309,15 +2449,16 @@ static int run_interactive(const SparklesTopConfig *cfg) {
             if (c > 0) { st.cols = c; }
         }
 
-        if (!cfg->attach_target && now - st.last_rescan_ms >= 3000) {
-            st.last_rescan_ms = now;
-            rescan_sessions(&st, false);
-        }
-
-        if (st.current_idx < 0 && !cfg->attach_target &&
-            now - st.last_rescan_ms >= 1000) {
-            st.last_rescan_ms = now;
-            rescan_sessions(&st, true);
+        if (!cfg->attach_target) {
+            if (st.current_idx < 0) {
+                if (now - st.last_rescan_ms >= 1000) {
+                    st.last_rescan_ms = now;
+                    rescan_sessions(&st, true);
+                }
+            } else if (now - st.last_rescan_ms >= 3000) {
+                st.last_rescan_ms = now;
+                rescan_sessions(&st, false);
+            }
         }
 
         if (st.current_idx >= 0 && !st.paused &&

@@ -156,6 +156,7 @@ typedef struct {
 
     /* Token & request counters */
     uint64_t total_requests;
+    uint64_t requests_completed_total;
     uint64_t total_prefill_tokens;
     uint64_t total_decode_tokens;
 
@@ -310,6 +311,11 @@ double ring_get(const SparklesRing *r, int idx_from_oldest);
  * sparkles_mono_ms(); expensive sources (nvidia-smi) are rate-limited
  * internally, so call it every frame. */
 void sample_sys_metrics(SparklesSysMetrics *out, uint64_t now_mono_ms);
+
+/* Parse one CSV line from nvidia-smi --query-gpu=... --format=csv,noheader,nounits.
+ * Unavailable numeric fields ([Not Supported], [N/A], N/A) are left at -1/-1.0.
+ * Returns true if at least one valid GPU field parsed. */
+bool sparkles_parse_nvidia_smi_csv(const char *csv, SparklesSysMetrics *out);
 
 /* ---- TUI & output (tui.c) ------------------------------------------------- */
 
