@@ -115,8 +115,21 @@ void         m5_gdp_arm_verify_checkpoints(float* d_ssm_ckpts,
                                            uint32_t conv_elems_per_layer);
 void         m5_gdp_disarm_verify_checkpoints();
 
+/* In-GPU per-(batch_slot, step, layer) GDP verify checkpoint descriptor shared with m5_engine.cu */
+struct M5MtpGdpCkptDesc {
+    float*         d_ssm_ckpts  = nullptr; /* [max_batch, max_steps, num_layers, ssm_elems] */
+    __nv_bfloat16* d_conv_ckpts = nullptr; /* [max_batch, max_steps, num_layers, conv_elems] */
+    uint32_t       max_batch    = 0u;
+    uint32_t       max_steps    = 0u;
+    uint32_t       num_layers   = 0u;
+    uint32_t       ssm_elems    = 0u;
+    uint32_t       conv_elems   = 0u;
+};
+
 /* Internal hooks called by m5_engine.cu for Fork-Join verify & MTP draft CUDA Graph capture */
 bool           m5_mtp_arm_verify_checkpoints(const M5MtpModule* mtp, uint32_t verify_K);
+bool           m5_mtp_get_gdp_ckpt_desc(const M5MtpModule* mtp, M5MtpGdpCkptDesc& out);
+uint32_t       m5_mtp_max_batch_spec(const M5MtpModule* mtp);
 bool           m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp);
 __nv_bfloat16* m5_mtp_slot_hidden_ptr(M5MtpModule* mtp);
 void           m5_mtp_note_ar_decode_slots(M5MtpModule* mtp, uint32_t B,

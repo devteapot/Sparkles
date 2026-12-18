@@ -100,12 +100,15 @@ struct M5DecodeGraphSlot {
 };
 
 struct M5DecodeGraphCache {
-    static constexpr uint32_t MAX_GRAPH_B  = 64u;
-    static constexpr uint32_t MAX_VERIFY_K = 4u;
+    static constexpr uint32_t MAX_GRAPH_B      = 64u;
+    static constexpr uint32_t MAX_VERIFY_B     = 4u;
+    static constexpr uint32_t MAX_VERIFY_K     = 4u;
+    static constexpr uint32_t MAX_VERIFY_T     = MAX_VERIFY_B * MAX_VERIFY_K; /* 16 */
+    static constexpr uint32_t VERIFY_META_WORDS = 3u * MAX_VERIFY_T + MAX_VERIFY_B; /* 52 */
     /* [0] = dense (ctx <= index_topk or !sdsa), [1] = sparse (sdsa & ctx > index_topk) */
     M5DecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
-    /* Slot-0 Fork-Join MTP verify graphs for K in [2 .. MAX_VERIFY_K] ([0]=dense, [1]=sparse) */
-    M5DecodeGraphSlot verify[2][MAX_VERIFY_K + 1u]{};
+    /* Dynamic-slot Fork-Join MTP verify graphs for B in [1..MAX_VERIFY_B], K in [2..MAX_VERIFY_K] */
+    M5DecodeGraphSlot verify[2][MAX_VERIFY_B + 1u][MAX_VERIFY_K + 1u]{};
     cudaStream_t      capture_stream = nullptr;
     cudaStream_t      moe_stream     = nullptr;
     cudaEvent_t       ev_fork        = nullptr;
@@ -121,8 +124,9 @@ struct M5DecodeGraphCache {
     M5SamplingParams* h_sampling     = nullptr;
     int32_t*          h_out_tokens   = nullptr;
 
-    /* Persistent device + pinned host metadata for K=2..4 verify graphs:
-     * layout [0..3]=slot_ids, [4..7]=positions, [8..11]=seq_lens (48B single H2D copy). */
+    /* Persistent device + pinned host metadata for B=1..4, K=2..4 verify graphs:
+     * layout [0..15]=slot_ids (per token), [16..31]=positions, [32..47]=seq_lens,
+     * [48..51]=uniq_slot_ids (1 per batch slot for batched GDP recurrence). */
     uint32_t*         d_verify_meta  = nullptr;
     uint32_t*         h_verify_meta  = nullptr;
     int32_t*          h_verify_toks  = nullptr;
@@ -138,10 +142,12 @@ struct M5DecodeGraphCache {
                 if (decode[m][b].graph) { cudaGraphDestroy(decode[m][b].graph);    decode[m][b].graph = nullptr; }
                 decode[m][b].failed = false;
             }
-            for (uint32_t k = 0u; k <= MAX_VERIFY_K; ++k) {
-                if (verify[m][k].exec)  { cudaGraphExecDestroy(verify[m][k].exec); verify[m][k].exec  = nullptr; }
-                if (verify[m][k].graph) { cudaGraphDestroy(verify[m][k].graph);    verify[m][k].graph = nullptr; }
-                verify[m][k].failed = false;
+            for (uint32_t b = 0u; b <= MAX_VERIFY_B; ++b) {
+                for (uint32_t k = 0u; k <= MAX_VERIFY_K; ++k) {
+                    if (verify[m][b][k].exec)  { cudaGraphExecDestroy(verify[m][b][k].exec); verify[m][b][k].exec  = nullptr; }
+                    if (verify[m][b][k].graph) { cudaGraphDestroy(verify[m][b][k].graph);    verify[m][b][k].graph = nullptr; }
+                    verify[m][b][k].failed = false;
+                }
             }
         }
     }
@@ -421,9 +427,9 @@ struct M5Engine {
                       sparkles::m5::M5ExpertWeights& out);
 };
 
-/* Internal forward pass helper exposed for Wave 2 MTP verification (verify K_step tokens for 1 slot).
- * When d_tokens_in != nullptr, reads the K token IDs directly from GPU memory via async D2D copy
- * (enabling zero-sync Draft Graph -> Verify Graph pipelining). */
+/* Internal forward pass helpers exposed for Wave 2 MTP verification (1..4 slots x K tokens).
+ * When d_tokens_in != nullptr, reads the B*K token IDs (slot-major [b*K + k]) directly from GPU
+ * memory via async D2D copy (enabling zero-sync Draft Graph -> Verify Graph pipelining). */
 bool m5_engine_forward_verify_slot(M5Engine* eng,
                                    uint32_t sess,
                                    const int32_t* tokens,
@@ -431,6 +437,15 @@ bool m5_engine_forward_verify_slot(M5Engine* eng,
                                    float* d_logits_out,        /* [K, V] FP32 */
                                    __nv_bfloat16* d_hidden_out,/* [K, H] BF16 */
                                    const int32_t* d_tokens_in = nullptr);
+
+bool m5_engine_forward_verify_batch(M5Engine* eng,
+                                    uint32_t B,
+                                    const uint32_t* slot_ids,   /* [B] distinct slots */
+                                    const int32_t* tokens,      /* [B * K] host or nullptr if d_tokens_in */
+                                    uint32_t K,                 /* tokens per slot in [2..4] */
+                                    float* d_logits_out,        /* [B * K, V] FP32 */
+                                    __nv_bfloat16* d_hidden_out,/* [B * K, H] BF16 */
+                                    const int32_t* d_tokens_in = nullptr);
 
 /* Ensure decode/verify/MTP CUDA Graph streams, events, and pinned staging buffers are initialized. */
 bool m5_engine_ensure_graph_resources(M5Engine* eng);
