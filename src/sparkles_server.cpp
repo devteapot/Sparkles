@@ -16,6 +16,7 @@
  *                                 thinking blocks, tool_use/tool_result, cache_read_input_tokens)
  *   - POST /v1/responses         (OpenAI Responses API: streaming SSE + non-streaming,
  *                                 function calling, previous_response_id continuations)
+ *   - POST /tokenize             (vLLM-compatible pure-CPU tokenization for raw prompt or chat messages)
  */
 
 #include "core/sparkles_backend.h"
@@ -762,22 +763,28 @@ static bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-static void send_json_response(int fd, int status_code, const char* status_text, const std::string& body) {
+static void send_json_response(int fd, int status_code, const char* status_text,
+                               const std::string& body,
+                               const char* extra_headers = nullptr) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
         << "Content-Type: application/json\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
+        << "Access-Control-Allow-Origin: *\r\n";
+    if (extra_headers && extra_headers[0] != '\0') {
+        oss << extra_headers;
+    }
+    oss << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << body;
     send_str(fd, oss.str());
 }
 
 static void send_error(int fd, int status_code, const char* status_text,
-                       const std::string& msg, const char* err_type = "invalid_request_error") {
+                       const std::string& msg, const char* err_type = "invalid_request_error",
+                       const char* extra_headers = nullptr) {
     std::string body = "{\"error\":{\"message\":" + json_escape(msg) +
                        ",\"type\":" + json_escape(err_type) + "}}";
-    send_json_response(fd, status_code, status_text, body);
+    send_json_response(fd, status_code, status_text, body, extra_headers);
 }
 
 /* Non-blocking check for fatal peer disconnect (RST / hangup) while waiting on scheduler events.
@@ -1913,7 +1920,7 @@ static bool render_via_jinja(const ServerContext& ctx,
         globals.set("tools", JinjaVal::make_none());
     }
 
-    globals.set("add_generation_prompt", JinjaVal::make_bool(true));
+    globals.set("add_generation_prompt", JinjaVal::make_bool(topts.add_generation_prompt));
     if (topts.enable_thinking < 0) globals.set("enable_thinking", JinjaVal::make_none());
     else globals.set("enable_thinking", JinjaVal::make_bool(topts.enable_thinking != 0));
     if (topts.reasoning_effort.empty()) globals.set("reasoning_effort", JinjaVal::make_none());
@@ -1952,35 +1959,32 @@ static bool render_via_jinja(const ServerContext& ctx,
 
 using ReleaseFdFn = std::function<void(int)>;
 
-static void handle_chat_completions(int fd, const HttpRequest& req, const ServerContext& ctx,
-                                    const ReleaseFdFn& release_fd, bool& fd_transferred) {
-    JsonValue body;
-    std::string jerr;
-    if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
-        send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
-        return;
-    }
-
-    ParsedTools ptools{};
-    std::string terr;
-    if (!parse_tools_and_choice(body, ptools, terr)) {
-        send_error(fd, 400, "Bad Request", terr);
-        return;
+/* Shared CPU-only chat message/tool/thinking parser & template renderer used by both
+ * POST /v1/chat/completions and POST /tokenize (messages mode).
+ * token_limit_ctx == 0 disables the max_ctx token-count cap (bounded by max_prompt_bytes). */
+static bool parse_and_render_chat_messages(const JsonValue& body,
+                                           const ServerContext& ctx,
+                                           size_t max_prompt_bytes,
+                                           uint32_t token_limit_ctx,
+                                           bool allow_add_generation_prompt,
+                                           ParsedTools& ptools,
+                                           RenderedChat& rendered,
+                                           std::string& err) {
+    if (!parse_tools_and_choice(body, ptools, err)) {
+        return false;
     }
 
     const JsonValue* msgs_v = body.get("messages");
     if (!msgs_v || !msgs_v->is_array() || msgs_v->arr.empty()) {
-        send_error(fd, 400, "Bad Request", "Field 'messages' must be a non-empty array");
-        return;
+        err = "Field 'messages' must be a non-empty array";
+        return false;
     }
 
-    const uint32_t max_ctx = ctx.backend->caps().max_ctx;
-    const size_t max_prompt_bytes = (size_t)max_ctx * 16u;
     size_t total_text_bytes = 0u;
     for (const auto& tj : ptools.tools_json) total_text_bytes += tj.size();
     if (total_text_bytes > max_prompt_bytes) {
-        send_error(fd, 400, "Bad Request", "Tool definitions byte length exceeds context limit");
-        return;
+        err = "Tool definitions byte length exceeds context limit";
+        return false;
     }
 
     std::vector<ChatMessage> messages;
@@ -1989,81 +1993,77 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     bool any_image = false;
     for (const auto& mv : msgs_v->arr) {
         if (!mv.is_object()) {
-            send_error(fd, 400, "Bad Request", "Each message must be an object");
-            return;
+            err = "Each message must be an object";
+            return false;
         }
         const JsonValue* rv_role = mv.get("role");
         if (!rv_role || !rv_role->is_string()) {
-            send_error(fd, 400, "Bad Request", "Each message must have a string 'role'");
-            return;
+            err = "Each message must have a string 'role'";
+            return false;
         }
         const std::string& role = rv_role->sval;
         if (role == "function" || has_nonempty_field(mv, "function_call")) {
-            send_error(fd, 400, "Bad Request",
-                       "Legacy 'function'/'function_call' messages are not supported; use role='tool' and 'tool_calls'");
-            return;
+            err = "Legacy 'function'/'function_call' messages are not supported; use role='tool' and 'tool_calls'";
+            return false;
         }
         if (role != "system" && role != "developer" && role != "user" &&
             role != "assistant" && role != "tool") {
-            send_error(fd, 400, "Bad Request", "Unsupported message role: '" + role + "'");
-            return;
+            err = "Unsupported message role: '" + role + "'";
+            return false;
         }
         if (role != "assistant" && has_nonempty_field(mv, "tool_calls")) {
-            send_error(fd, 400, "Bad Request", "'tool_calls' is only valid on assistant messages");
-            return;
+            err = "'tool_calls' is only valid on assistant messages";
+            return false;
         }
         if (role != "tool" && has_nonempty_field(mv, "tool_call_id")) {
-            send_error(fd, 400, "Bad Request", "'tool_call_id' is only valid on tool messages");
-            return;
+            err = "'tool_call_id' is only valid on tool messages";
+            return false;
         }
 
         ChatMessage m;
         m.role = role;
-        std::string cerr;
         bool msg_has_image = false;
         if (!extract_message_content(mv.get("content"), ctx.backend, req_image_count,
-                                     m.content, m.parts, msg_has_image, cerr,
+                                     m.content, m.parts, msg_has_image, err,
                                      role != "assistant")) {
-            send_error(fd, 400, "Bad Request", cerr);
-            return;
+            return false;
         }
         if (msg_has_image && role == "assistant") {
-            send_error(fd, 400, "Bad Request", "Image content parts are not supported in assistant messages");
-            return;
+            err = "Image content parts are not supported in assistant messages";
+            return false;
         }
         if (msg_has_image) any_image = true;
         if (role == "tool") {
             if (const JsonValue* cid = mv.get("tool_call_id")) {
                 if (!cid->is_null()) {
-                    if (!cid->is_string()) { send_error(fd, 400, "Bad Request", "'tool_call_id' must be a string"); return; }
+                    if (!cid->is_string()) { err = "'tool_call_id' must be a string"; return false; }
                     m.tool_call_id = cid->sval;
                 }
             }
         }
         if (role == "assistant") {
             if (!parse_assistant_tool_calls(mv.get("tool_calls"), ctx.tool_cache, m.tool_calls,
-                                            total_text_bytes, max_prompt_bytes, cerr)) {
-                send_error(fd, 400, "Bad Request", cerr);
-                return;
+                                            total_text_bytes, max_prompt_bytes, err)) {
+                return false;
             }
         }
         if (const JsonValue* rv = mv.get("reasoning_content")) {
             if (!rv->is_null()) {
-                if (!rv->is_string()) { send_error(fd, 400, "Bad Request", "'reasoning_content' must be a string"); return; }
+                if (!rv->is_string()) { err = "'reasoning_content' must be a string"; return false; }
                 m.reasoning_content = rv->sval;
                 m.has_reasoning = true;
             }
         } else if (const JsonValue* rv2 = mv.get("reasoning")) {
             if (!rv2->is_null()) {
-                if (!rv2->is_string()) { send_error(fd, 400, "Bad Request", "'reasoning' must be a string"); return; }
+                if (!rv2->is_string()) { err = "'reasoning' must be a string"; return false; }
                 m.reasoning_content = rv2->sval;
                 m.has_reasoning = true;
             }
         }
         total_text_bytes += m.content.size() + m.reasoning_content.size() + m.tool_call_id.size();
         if (total_text_bytes > max_prompt_bytes) {
-            send_error(fd, 400, "Bad Request", "Prompt byte length exceeds context limit");
-            return;
+            err = "Prompt byte length exceeds context limit";
+            return false;
         }
         messages.push_back(std::move(m));
     }
@@ -2078,14 +2078,14 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     if (ctk) {
         if (!ctk->is_null()) {
             if (!ctk->is_object()) {
-                send_error(fd, 400, "Bad Request", "'chat_template_kwargs' must be an object");
-                return;
+                err = "'chat_template_kwargs' must be an object";
+                return false;
             }
             if (const JsonValue* et2 = ctk->get("enable_thinking")) {
                 if (!et2->is_null()) {
                     if (!et2->is_bool()) {
-                        send_error(fd, 400, "Bad Request", "'chat_template_kwargs.enable_thinking' must be a boolean");
-                        return;
+                        err = "'chat_template_kwargs.enable_thinking' must be a boolean";
+                        return false;
                     }
                     topts.enable_thinking = et2->bval ? 1 : 0;
                 }
@@ -2093,13 +2093,12 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             if (const JsonValue* re2 = ctk->get("reasoning_effort")) {
                 if (!re2->is_null()) {
                     if (!re2->is_string()) {
-                        send_error(fd, 400, "Bad Request", "'chat_template_kwargs.reasoning_effort' must be a string");
-                        return;
+                        err = "'chat_template_kwargs.reasoning_effort' must be a string";
+                        return false;
                     }
                     if (!valid_effort(re2->sval)) {
-                        send_error(fd, 400, "Bad Request",
-                                   "'chat_template_kwargs.reasoning_effort' " + valid_efforts_msg);
-                        return;
+                        err = "'chat_template_kwargs.reasoning_effort' " + valid_efforts_msg;
+                        return false;
                     }
                     topts.reasoning_effort = re2->sval;
                 }
@@ -2107,10 +2106,21 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             if (const JsonValue* pt2 = ctk->get("preserve_thinking")) {
                 if (!pt2->is_null()) {
                     if (!pt2->is_bool()) {
-                        send_error(fd, 400, "Bad Request", "'chat_template_kwargs.preserve_thinking' must be a boolean");
-                        return;
+                        err = "'chat_template_kwargs.preserve_thinking' must be a boolean";
+                        return false;
                     }
                     topts.preserve_thinking = pt2->bval;
+                }
+            }
+            if (allow_add_generation_prompt) {
+                if (const JsonValue* agp2 = ctk->get("add_generation_prompt")) {
+                    if (!agp2->is_null()) {
+                        if (!agp2->is_bool()) {
+                            err = "'chat_template_kwargs.add_generation_prompt' must be a boolean";
+                            return false;
+                        }
+                        topts.add_generation_prompt = agp2->bval;
+                    }
                 }
             }
         }
@@ -2118,8 +2128,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     if (const JsonValue* et = body.get("enable_thinking")) {
         if (!et->is_null()) {
             if (!et->is_bool()) {
-                send_error(fd, 400, "Bad Request", "'enable_thinking' must be a boolean");
-                return;
+                err = "'enable_thinking' must be a boolean";
+                return false;
             }
             topts.enable_thinking = et->bval ? 1 : 0;
         }
@@ -2127,43 +2137,77 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     if (const JsonValue* re = body.get("reasoning_effort")) {
         if (!re->is_null()) {
             if (!re->is_string()) {
-                send_error(fd, 400, "Bad Request", "'reasoning_effort' must be a string");
-                return;
+                err = "'reasoning_effort' must be a string";
+                return false;
             }
             if (!valid_effort(re->sval)) {
-                send_error(fd, 400, "Bad Request",
-                           "'reasoning_effort' " + valid_efforts_msg);
-                return;
+                err = "'reasoning_effort' " + valid_efforts_msg;
+                return false;
             }
             topts.reasoning_effort = re->sval;
         }
     }
-    if ((topts.enable_thinking == 0 && !topts.reasoning_effort.empty() && topts.reasoning_effort != "off") ||
-        (topts.enable_thinking == 1 && topts.reasoning_effort == "off")) {
-        send_error(fd, 400, "Bad Request",
-                   "Conflicting 'enable_thinking' and 'reasoning_effort' settings");
-        return;
+    const bool effort_is_off = (topts.reasoning_effort == "off" || topts.reasoning_effort == "none");
+    if ((topts.enable_thinking == 0 && !topts.reasoning_effort.empty() && !effort_is_off) ||
+        (topts.enable_thinking == 1 && effort_is_off)) {
+        err = "Conflicting 'enable_thinking' and 'reasoning_effort' settings";
+        return false;
     }
     if (const JsonValue* pt = body.get("preserve_thinking")) {
         if (!pt->is_null()) {
             if (!pt->is_bool()) {
-                send_error(fd, 400, "Bad Request", "'preserve_thinking' must be a boolean");
-                return;
+                err = "'preserve_thinking' must be a boolean";
+                return false;
             }
             topts.preserve_thinking = pt->bval;
         }
     }
+    if (allow_add_generation_prompt) {
+        if (const JsonValue* agp = body.get("add_generation_prompt")) {
+            if (!agp->is_null()) {
+                if (!agp->is_bool()) {
+                    err = "'add_generation_prompt' must be a boolean";
+                    return false;
+                }
+                topts.add_generation_prompt = agp->bval;
+            }
+        }
+    }
 
     /* Bounded tokenization via Jinja template (when active and text-only) or native model chat encoder */
-    RenderedChat rendered{};
+    rendered = RenderedChat{};
     if (ctx.use_jinja && ctx.jinja_tpl && !any_image) {
         std::string rerr;
-        if (!render_via_jinja(ctx, *msgs_v, ptools, topts, ctk, max_ctx, rendered, rerr)) {
-            send_error(fd, 400, "Bad Request", "Chat template error: " + rerr);
-            return;
+        if (!render_via_jinja(ctx, *msgs_v, ptools, topts, ctk, token_limit_ctx, rendered, rerr)) {
+            err = "Chat template error: " + rerr;
+            return false;
         }
     } else {
-        rendered = ctx.tokenizer->apply_chat_template(messages, topts, (size_t)max_ctx - 1u);
+        const size_t token_limit = (token_limit_ctx > 0u) ? ((size_t)token_limit_ctx - 1u) : 0u;
+        rendered = ctx.tokenizer->apply_chat_template(messages, topts, token_limit);
+    }
+    return true;
+}
+
+static void handle_chat_completions(int fd, const HttpRequest& req, const ServerContext& ctx,
+                                    const ReleaseFdFn& release_fd, bool& fd_transferred) {
+    JsonValue body;
+    std::string jerr;
+    if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
+        send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    const uint32_t max_ctx = ctx.backend->caps().max_ctx;
+    const size_t max_prompt_bytes = (size_t)max_ctx * 16u;
+    ParsedTools ptools{};
+    RenderedChat rendered{};
+    std::string chat_err;
+    if (!parse_and_render_chat_messages(body, ctx, max_prompt_bytes, max_ctx,
+                                        /*allow_add_generation_prompt=*/false,
+                                        ptools, rendered, chat_err)) {
+        send_error(fd, 400, "Bad Request", chat_err);
+        return;
     }
     if (rendered.truncated_by_limit || rendered.token_ids.size() >= max_ctx) {
         send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
@@ -3235,6 +3279,103 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
     send_json_response(fd, 200, "OK", resp_json);
 }
 
+/* POST /tokenize — vLLM & local-ai-registry compatible pure-CPU tokenization endpoint.
+ * Never acquires the GPU scheduler lock or touches GPU state; safe to run concurrently
+ * alongside active decode/prefill batches across all Sparkles backends. */
+static void handle_tokenize(int fd, const HttpRequest& req, const ServerContext& ctx) {
+    JsonValue body;
+    std::string jerr;
+    if (!JsonParser::parse(req.body, body, &jerr) || !body.is_object()) {
+        send_error(fd, 400, "Bad Request", "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    if (const JsonValue* mv = body.get("model")) {
+        if (!mv->is_null() && !mv->is_string()) {
+            send_error(fd, 400, "Bad Request", "Field 'model' must be a string");
+            return;
+        }
+    }
+
+    bool add_special_tokens = true;
+    if (const JsonValue* asv = body.get("add_special_tokens")) {
+        if (!asv->is_null()) {
+            if (!asv->is_bool()) {
+                send_error(fd, 400, "Bad Request", "Field 'add_special_tokens' must be a boolean");
+                return;
+            }
+            add_special_tokens = asv->bval;
+        }
+    }
+
+    const JsonValue* prompt_v = body.get("prompt");
+    const JsonValue* msgs_v   = body.get("messages");
+    const bool has_prompt     = (prompt_v != nullptr && !prompt_v->is_null());
+    const bool has_messages   = (msgs_v != nullptr && !msgs_v->is_null());
+    if (!has_prompt && !has_messages) {
+        send_error(fd, 400, "Bad Request", "Request must specify either 'prompt' or 'messages'");
+        return;
+    }
+    if (has_prompt && has_messages) {
+        send_error(fd, 400, "Bad Request", "Request cannot specify both 'prompt' and 'messages'");
+        return;
+    }
+
+    const uint32_t max_ctx = ctx.backend->caps().max_ctx;
+    constexpr size_t MAX_TOKENIZE_BYTES = 32u << 20; /* Matches HTTP MAX_BODY_BYTES */
+    std::vector<int32_t> tokens;
+
+    if (has_prompt) {
+        if (!prompt_v->is_string()) {
+            send_error(fd, 400, "Bad Request", "Field 'prompt' must be a string");
+            return;
+        }
+        const std::string& prompt_str = prompt_v->sval;
+        if (prompt_str.size() > MAX_TOKENIZE_BYTES) {
+            send_error(fd, 400, "Bad Request", "Prompt byte length exceeds 32 MB limit");
+            return;
+        }
+        if (!prompt_str.empty()) {
+            if (!ctx.tokenizer->encode_bounded(prompt_str, add_special_tokens, 0u, tokens)) {
+                send_error(fd, 500, "Internal Server Error", "Tokenizer failed to encode prompt", "server_error");
+                return;
+            }
+        }
+    } else {
+        ParsedTools ptools{};
+        RenderedChat rendered{};
+        std::string perr;
+        const size_t max_prompt_bytes = std::max<size_t>((size_t)max_ctx * 16u, MAX_TOKENIZE_BYTES);
+        if (!parse_and_render_chat_messages(body, ctx, max_prompt_bytes, /*token_limit_ctx=*/0u,
+                                            /*allow_add_generation_prompt=*/true,
+                                            ptools, rendered, perr)) {
+            send_error(fd, 400, "Bad Request", perr);
+            return;
+        }
+        if (rendered.truncated_by_limit) {
+            send_error(fd, 400, "Bad Request", "Prompt exceeds tokenization limit");
+            return;
+        }
+        tokens = std::move(rendered.token_ids);
+    }
+
+    std::string out;
+    out.reserve(64u + tokens.size() * 7u);
+    out.append("{\"tokens\":[");
+    char nbuf[16];
+    for (size_t i = 0u; i < tokens.size(); ++i) {
+        if (i > 0u) out.push_back(',');
+        const int n = snprintf(nbuf, sizeof(nbuf), "%d", tokens[i]);
+        if (n > 0) out.append(nbuf, (size_t)n);
+    }
+    out.append("],\"count\":");
+    out.append(std::to_string(tokens.size()));
+    out.append(",\"max_model_len\":");
+    append_u32(out, max_ctx);
+    out.push_back('}');
+    send_json_response(fd, 200, "OK", out);
+}
+
 static bool handle_client(int client_fd, const ServerContext* ctx, const ReleaseFdFn& release_fd) {
     bool fd_transferred = false;
     int one = 1;
@@ -3280,6 +3421,14 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
         handle_anthropic_messages(client_fd, req, *ctx, release_fd, fd_transferred);
     } else if (req.method == "POST" && req.path == "/v1/responses") {
         handle_openai_responses(client_fd, req, *ctx, release_fd, fd_transferred);
+    } else if (req.path == "/tokenize") {
+        if (req.method == "POST") {
+            handle_tokenize(client_fd, req, *ctx);
+        } else {
+            send_error(client_fd, 405, "Method Not Allowed",
+                       "Method " + req.method + " not allowed for /tokenize; use POST",
+                       "invalid_request_error", "Allow: POST, OPTIONS\r\n");
+        }
     } else {
         send_error(client_fd, 404, "Not Found", "Unknown endpoint: " + req.method + " " + req.path);
     }

@@ -10,12 +10,18 @@ End-to-end live integration test for Sprint 16D:
   3. OpenAI POST /v1/responses (non-streaming, streaming SSE, function calling +
      function_call_output, and previous_response_id multi-turn continuation).
 """
+import argparse
+import concurrent.futures
+import http.server
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -36,17 +42,37 @@ def http_get_json(url: str, timeout: float = 10.0) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def http_post_raw(url: str, payload: dict, timeout: float = 120.0) -> tuple[int, dict]:
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
-    )
+def http_request_raw(
+    url: str,
+    method: str,
+    payload: dict | None = None,
+    raw_bytes: bytes | None = None,
+    timeout: float = 120.0,
+) -> tuple[int, dict, dict[str, str]]:
+    data = raw_bytes
+    headers: dict[str, str] = {}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif raw_bytes is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8")
+            body = json.loads(raw) if raw.strip() else {}
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, body, hdrs
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8")
-        return e.code, json.loads(raw)
+        body = json.loads(raw) if raw.strip() else {}
+        hdrs = {k.lower(): v for k, v in e.headers.items()}
+        return e.code, body, hdrs
+
+
+def http_post_raw(url: str, payload: dict, timeout: float = 120.0) -> tuple[int, dict]:
+    status, body, _ = http_request_raw(url, "POST", payload=payload, timeout=timeout)
+    return status, body
 
 
 def http_post_json(url: str, payload: dict, timeout: float = 120.0) -> dict:
@@ -125,6 +151,600 @@ def stop_server(proc: subprocess.Popen, label: str) -> None:
         proc.kill()
         proc.wait()
     print(f"[TEST:{label}] Stopped cleanly (rc={proc.returncode})", flush=True)
+
+def _assert_tokenize_response_schema(resp: dict, expected_max_ctx: int | None) -> list[int]:
+    assert set(resp.keys()) == {"tokens", "count", "max_model_len"}, (
+        f"Unexpected /tokenize response keys: {sorted(resp.keys())}"
+    )
+    tokens = resp["tokens"]
+    count = resp["count"]
+    max_model_len = resp["max_model_len"]
+    assert isinstance(tokens, list), f"'tokens' must be a list: {resp}"
+    assert all(isinstance(t, int) and not isinstance(t, bool) for t in tokens), (
+        f"Every token ID must be an int: {tokens[:10]}"
+    )
+    assert isinstance(count, int) and not isinstance(count, bool), f"'count' must be int: {resp}"
+    assert count == len(tokens), f"count ({count}) != len(tokens) ({len(tokens)})"
+    assert isinstance(max_model_len, int) and not isinstance(max_model_len, bool) and max_model_len > 0, (
+        f"'max_model_len' must be positive int: {resp}"
+    )
+    if expected_max_ctx is not None:
+        assert max_model_len == expected_max_ctx, (
+            f"max_model_len ({max_model_len}) != expected max_ctx ({expected_max_ctx})"
+        )
+    return tokens
+
+
+def _assert_openai_error(status: int, body: dict, expected_status: int, label: str) -> None:
+    assert status == expected_status, f"{label}: expected HTTP {expected_status}, got {status}: {body}"
+    assert isinstance(body.get("error"), dict), f"{label}: missing OpenAI error envelope: {body}"
+    assert isinstance(body["error"].get("message"), str) and len(body["error"]["message"]) > 0, (
+        f"{label}: missing error.message: {body}"
+    )
+    assert body["error"].get("type") == "invalid_request_error", (
+        f"{label}: unexpected error.type: {body}"
+    )
+
+
+def run_tokenize_tests(
+    base: str,
+    expected_max_ctx: int | None = None,
+    arch: str | None = None,
+    verify_completion_parity: bool = False,
+) -> None:
+    print("\n=== POST /tokenize Tests (vLLM / local-ai-registry compatible) ===", flush=True)
+
+    if arch is None or expected_max_ctx is None:
+        try:
+            h = http_get_json(f"{base}/health", timeout=5.0)
+            if arch is None:
+                arch = str(h.get("model_arch", "qwen4"))
+            if expected_max_ctx is None and isinstance(h.get("max_ctx"), int):
+                expected_max_ctx = h["max_ctx"]
+        except Exception:
+            if arch is None:
+                arch = "qwen4"
+
+    # 1. OPTIONS preflight & GET 405 Method Not Allowed
+    opt_code, _, opt_hdrs = http_request_raw(f"{base}/tokenize", "OPTIONS")
+    assert opt_code == 204, f"OPTIONS /tokenize expected 204, got {opt_code}"
+    assert opt_hdrs.get("access-control-allow-origin") == "*", f"Missing CORS header: {opt_hdrs}"
+    assert "POST" in opt_hdrs.get("access-control-allow-methods", ""), f"Missing POST in CORS methods: {opt_hdrs}"
+
+    get_code, get_body, get_hdrs = http_request_raw(f"{base}/tokenize", "GET")
+    _assert_openai_error(get_code, get_body, 405, "GET /tokenize")
+    assert "POST" in get_hdrs.get("allow", ""), f"Expected Allow header containing POST: {get_hdrs}"
+    print("  [PASS] OPTIONS /tokenize (204 CORS) and GET /tokenize (405 Method Not Allowed)")
+
+    # 2. Prompt mode: basic, determinism, optional model, empty string
+    r_p1 = http_post_json(f"{base}/tokenize", {"prompt": "Hello, world!"})
+    toks_p1 = _assert_tokenize_response_schema(r_p1, expected_max_ctx)
+    assert len(toks_p1) > 0, f"Expected non-empty tokens for 'Hello, world!': {r_p1}"
+
+    r_p1_model = http_post_json(f"{base}/tokenize", {"prompt": "Hello, world!", "model": "alias-model"})
+    toks_p1_model = _assert_tokenize_response_schema(r_p1_model, expected_max_ctx)
+    assert toks_p1_model == toks_p1, f"Optional model altered tokens: {toks_p1_model} vs {toks_p1}"
+
+    r_empty = http_post_json(f"{base}/tokenize", {"prompt": ""})
+    toks_empty = _assert_tokenize_response_schema(r_empty, expected_max_ctx)
+    assert toks_empty == [] and r_empty["count"] == 0, f"Empty prompt should yield 0 tokens: {r_empty}"
+    print(f"  [PASS] Prompt mode basic/empty/model (count={r_p1['count']}, max_model_len={r_p1['max_model_len']})")
+
+    # 3. Prompt mode: add_special_tokens default(true) vs true vs false
+    special_samples = {
+        "m5": "[INST]hello[/INST]",
+        "inkling2": "<|message_user|>hello<|end_message|>",
+        "qwen4": "<|im_start|>user\nhello<|im_end|>",
+    }
+    sp_text = special_samples.get(arch, "<|im_start|>user\nhello<|im_end|>")
+    r_sp_def = http_post_json(f"{base}/tokenize", {"prompt": sp_text})
+    r_sp_true = http_post_json(f"{base}/tokenize", {"prompt": sp_text, "add_special_tokens": True})
+    r_sp_false = http_post_json(f"{base}/tokenize", {"prompt": sp_text, "add_special_tokens": False})
+    toks_sp_def = _assert_tokenize_response_schema(r_sp_def, expected_max_ctx)
+    toks_sp_true = _assert_tokenize_response_schema(r_sp_true, expected_max_ctx)
+    toks_sp_false = _assert_tokenize_response_schema(r_sp_false, expected_max_ctx)
+    assert toks_sp_def == toks_sp_true, f"Default add_special_tokens != True: {toks_sp_def} vs {toks_sp_true}"
+    assert toks_sp_true != toks_sp_false, (
+        f"add_special_tokens=True vs False produced identical tokens for {sp_text!r}: {toks_sp_true}"
+    )
+    assert len(toks_sp_true) < len(toks_sp_false), (
+        f"Expected fewer tokens with add_special_tokens=True ({len(toks_sp_true)}) "
+        f"than False ({len(toks_sp_false)}) for {sp_text!r}"
+    )
+    print(
+        f"  [PASS] Prompt mode add_special_tokens ({arch}): "
+        f"default/true={len(toks_sp_true)} vs false={len(toks_sp_false)}"
+    )
+
+    # 4. Messages mode: basic, content array equivalence, multi-turn
+    msg_basic = [{"role": "user", "content": "What is 2 + 2?"}]
+    r_m1 = http_post_json(f"{base}/tokenize", {"messages": msg_basic})
+    toks_m1 = _assert_tokenize_response_schema(r_m1, expected_max_ctx)
+    assert len(toks_m1) > 0
+
+    r_m1_arr = http_post_json(
+        f"{base}/tokenize",
+        {"messages": [{"role": "user", "content": [{"type": "text", "text": "What is 2 + 2?"}]}]},
+    )
+    toks_m1_arr = _assert_tokenize_response_schema(r_m1_arr, expected_max_ctx)
+    assert toks_m1_arr == toks_m1, "Text content array diverged from plain string content"
+
+    r_m2 = http_post_json(
+        f"{base}/tokenize",
+        {
+            "messages": [
+                {"role": "system", "content": "You are a concise assistant."},
+                {"role": "user", "content": "What is 2 + 2?"},
+                {"role": "assistant", "content": "4"},
+                {"role": "user", "content": "And plus 3?"},
+            ]
+        },
+    )
+    toks_m2 = _assert_tokenize_response_schema(r_m2, expected_max_ctx)
+    assert len(toks_m2) > len(toks_m1), f"Multi-turn count ({len(toks_m2)}) should exceed single turn ({len(toks_m1)})"
+    print(f"  [PASS] Messages mode basic/content-array/multi-turn ({len(toks_m1)} -> {len(toks_m2)} tokens)")
+
+    # 5. Messages mode: tools, tool_choice='none', assistant tool_calls + role='tool'
+    weather_tool = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get current weather for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }
+    r_tools = http_post_json(f"{base}/tokenize", {"messages": msg_basic, "tools": [weather_tool]})
+    toks_tools = _assert_tokenize_response_schema(r_tools, expected_max_ctx)
+    assert len(toks_tools) > len(toks_m1), (
+        f"Tools should increase token count ({len(toks_tools)} vs {len(toks_m1)})"
+    )
+
+    r_tools_none = http_post_json(
+        f"{base}/tokenize",
+        {"messages": msg_basic, "tools": [weather_tool], "tool_choice": "none"},
+    )
+    toks_tools_none = _assert_tokenize_response_schema(r_tools_none, expected_max_ctx)
+    assert toks_tools_none == toks_m1, "tool_choice='none' should match no-tools tokenization"
+
+    r_tool_turn = http_post_json(
+        f"{base}/tokenize",
+        {
+            "messages": [
+                {"role": "user", "content": "Weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c":20}'},
+            ],
+            "tools": [weather_tool],
+        },
+    )
+    toks_tool_turn = _assert_tokenize_response_schema(r_tool_turn, expected_max_ctx)
+    assert len(toks_tool_turn) > len(toks_tools)
+    print(f"  [PASS] Messages mode tools + tool_calls/tool turn ({len(toks_m1)} -> {len(toks_tools)} -> {len(toks_tool_turn)})")
+
+    # 6. Messages mode: chat_template_kwargs, enable_thinking, reasoning_effort, add_generation_prompt, add_special_tokens
+    r_ctk_no_think = http_post_json(
+        f"{base}/tokenize",
+        {"messages": msg_basic, "chat_template_kwargs": {"enable_thinking": False}},
+    )
+    r_top_no_think = http_post_json(
+        f"{base}/tokenize",
+        {"messages": msg_basic, "enable_thinking": False},
+    )
+    toks_ctk_nt = _assert_tokenize_response_schema(r_ctk_no_think, expected_max_ctx)
+    toks_top_nt = _assert_tokenize_response_schema(r_top_no_think, expected_max_ctx)
+    assert toks_ctk_nt == toks_top_nt, "chat_template_kwargs.enable_thinking != top-level enable_thinking"
+
+    r_ctk_eff = http_post_json(
+        f"{base}/tokenize",
+        {"messages": msg_basic, "chat_template_kwargs": {"reasoning_effort": "low"}},
+    )
+    r_top_eff = http_post_json(
+        f"{base}/tokenize",
+        {"messages": msg_basic, "reasoning_effort": "low"},
+    )
+    toks_ctk_eff = _assert_tokenize_response_schema(r_ctk_eff, expected_max_ctx)
+    toks_top_eff = _assert_tokenize_response_schema(r_top_eff, expected_max_ctx)
+    assert toks_ctk_eff == toks_top_eff, "chat_template_kwargs.reasoning_effort != top-level reasoning_effort"
+
+    r_agp_true = http_post_json(
+        f"{base}/tokenize",
+        {"messages": msg_basic, "add_generation_prompt": True, "add_special_tokens": True},
+    )
+    r_agp_false = http_post_json(
+        f"{base}/tokenize",
+        {"messages": msg_basic, "add_generation_prompt": False, "add_special_tokens": False},
+    )
+    toks_agp_t = _assert_tokenize_response_schema(r_agp_true, expected_max_ctx)
+    toks_agp_f = _assert_tokenize_response_schema(r_agp_false, expected_max_ctx)
+    assert len(toks_agp_t) >= len(toks_agp_f) > 0
+    if arch == "qwen4":
+        assert len(toks_agp_f) < len(toks_agp_t), (
+            f"Expected add_generation_prompt=False ({len(toks_agp_f)}) < True ({len(toks_agp_t)}) on qwen4"
+        )
+    print(
+        f"  [PASS] Messages mode chat_template_kwargs/enable_thinking/reasoning_effort/add_generation_prompt "
+        f"(agp_true={len(toks_agp_t)}, agp_false={len(toks_agp_f)})"
+    )
+
+    # 7. Exact parity with /v1/completions & /v1/chat/completions usage.prompt_tokens
+    if verify_completion_parity:
+        r_tok_raw = http_post_json(f"{base}/tokenize", {"prompt": "Hello, world!", "add_special_tokens": False})
+        r_cmpl = http_post_json(
+            f"{base}/v1/completions",
+            {"prompt": "Hello, world!", "max_tokens": 1, "temperature": 0.0},
+        )
+        assert r_cmpl["usage"]["prompt_tokens"] == r_tok_raw["count"], (
+            f"/v1/completions prompt_tokens ({r_cmpl['usage']['prompt_tokens']}) != "
+            f"/tokenize count ({r_tok_raw['count']})"
+        )
+
+        chat_req = {
+            "messages": msg_basic,
+            "tools": [weather_tool],
+            "enable_thinking": False,
+        }
+        r_tok_chat = http_post_json(f"{base}/tokenize", chat_req)
+        r_chat = http_post_json(
+            f"{base}/v1/chat/completions",
+            {**chat_req, "max_tokens": 1, "temperature": 0.0},
+        )
+        assert r_chat["usage"]["prompt_tokens"] == r_tok_chat["count"], (
+            f"/v1/chat/completions prompt_tokens ({r_chat['usage']['prompt_tokens']}) != "
+            f"/tokenize count ({r_tok_chat['count']})"
+        )
+        print(
+            f"  [PASS] Exact parity with /v1/completions ({r_tok_raw['count']}) & "
+            f"/v1/chat/completions ({r_tok_chat['count']})"
+        )
+
+    # 8. Over-max_ctx sizing check (when max_ctx is compact, e.g. synthetic M5 --max-ctx 512)
+    if expected_max_ctx is not None and expected_max_ctx <= 2048:
+        long_text = "alpha beta " * (expected_max_ctx + 100)
+        r_over_p = http_post_json(f"{base}/tokenize", {"prompt": long_text})
+        toks_over_p = _assert_tokenize_response_schema(r_over_p, expected_max_ctx)
+        assert len(toks_over_p) > expected_max_ctx, (
+            f"Expected over-max_ctx prompt count > {expected_max_ctx}, got {len(toks_over_p)}"
+        )
+        r_over_m = http_post_json(
+            f"{base}/tokenize",
+            {"messages": [{"role": "user", "content": long_text}]},
+        )
+        toks_over_m = _assert_tokenize_response_schema(r_over_m, expected_max_ctx)
+        assert len(toks_over_m) > expected_max_ctx, (
+            f"Expected over-max_ctx messages count > {expected_max_ctx}, got {len(toks_over_m)}"
+        )
+        print(
+            f"  [PASS] Over-max_ctx tokenization works unclamped "
+            f"(prompt={len(toks_over_p)}, messages={len(toks_over_m)} > max_model_len={expected_max_ctx})"
+        )
+
+    # 9. HTTP 400 validation errors
+    bad_cases: list[tuple[str, dict]] = [
+        ("empty object", {}),
+        ("both null", {"prompt": None, "messages": None}),
+        ("both prompt and messages", {"prompt": "hi", "messages": msg_basic}),
+        ("non-string prompt int", {"prompt": 123}),
+        ("non-string prompt array", {"prompt": ["hi"]}),
+        ("non-array messages string", {"messages": "hi"}),
+        ("empty messages array", {"messages": []}),
+        ("invalid message role", {"messages": [{"role": "bogus", "content": "hi"}]}),
+        ("non-bool add_special_tokens", {"prompt": "hi", "add_special_tokens": "true"}),
+        ("non-bool add_generation_prompt", {"messages": msg_basic, "add_generation_prompt": "false"}),
+        ("non-string model", {"prompt": "hi", "model": 42}),
+        ("non-object chat_template_kwargs", {"messages": msg_basic, "chat_template_kwargs": "bad"}),
+        (
+            "conflicting thinking settings",
+            {"messages": msg_basic, "enable_thinking": True, "reasoning_effort": "off"},
+        ),
+    ]
+    for label, bad_payload in bad_cases:
+        code, err = http_post_raw(f"{base}/tokenize", bad_payload)
+        _assert_openai_error(code, err, 400, f"/tokenize {label}")
+
+    raw_code, raw_err, _ = http_request_raw(f"{base}/tokenize", "POST", raw_bytes=b"{not valid json")
+    _assert_openai_error(raw_code, raw_err, 400, "/tokenize malformed JSON")
+    print(f"  [PASS] All {len(bad_cases) + 1} HTTP 400 validation cases rejected cleanly")
+
+    # 10. Concurrent CPU-only burst (thread-safety)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = []
+        for idx in range(8):
+            if idx % 2 == 0:
+                futs.append((idx, ex.submit(http_post_json, f"{base}/tokenize", {"prompt": "Hello, world!"})))
+            else:
+                futs.append((idx, ex.submit(http_post_json, f"{base}/tokenize", {"messages": msg_basic})))
+        for idx, fut in futs:
+            res = fut.result(timeout=30.0)
+            toks = _assert_tokenize_response_schema(res, expected_max_ctx)
+            expected = toks_p1 if (idx % 2 == 0) else toks_m1
+            assert toks == expected, f"Concurrent /tokenize worker {idx} mismatch"
+    print("  [PASS] 8-way concurrent /tokenize burst bit-exact & thread-safe")
+
+
+def run_tokenize_contract_self_test() -> int:
+    """Pure-CPU offline contract test verifying POST /tokenize client & schema assertions (zero GPU)."""
+    print("\n=== CPU-Only POST /tokenize Contract Self-Test ===", flush=True)
+    mock_max_ctx = 512
+
+    def mock_encode(text: str, allow_special: bool) -> list[int]:
+        if not text:
+            return []
+        specials = {
+            "<|im_start|>": 1001,
+            "<|im_end|>": 1002,
+            "<think>": 1003,
+            "</think>": 1004,
+        }
+        out: list[int] = []
+        i = 0
+        while i < len(text):
+            matched = False
+            if allow_special:
+                for tok, tid in specials.items():
+                    if text.startswith(tok, i):
+                        out.append(tid)
+                        i += len(tok)
+                        matched = True
+                        break
+            if not matched:
+                out.append(ord(text[i]) & 0xFF)
+                i += 1
+        return out
+
+    class MockTokenizeHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _send_json(self, code: int, obj: dict, extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_err(self, code: int, msg: str, extra_headers: dict[str, str] | None = None) -> None:
+            self._send_json(code, {"error": {"message": msg, "type": "invalid_request_error"}}, extra_headers)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self._send_json(200, {"status": "ok", "model_arch": "qwen4", "max_ctx": mock_max_ctx})
+            elif self.path == "/tokenize":
+                self._send_err(405, "Method GET not allowed for /tokenize; use POST", {"Allow": "POST, OPTIONS"})
+            else:
+                self._send_err(404, "Not found")
+
+        def do_POST(self) -> None:
+            if self.path != "/tokenize":
+                self._send_err(404, "Not found")
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except Exception as e:
+                self._send_err(400, f"Invalid JSON body: {e}")
+                return
+            if not isinstance(body, dict):
+                self._send_err(400, "JSON body must be an object")
+                return
+            if "model" in body and body["model"] is not None and not isinstance(body["model"], str):
+                self._send_err(400, "Field 'model' must be a string")
+                return
+            add_sp = body.get("add_special_tokens", True)
+            if add_sp is None:
+                add_sp = True
+            if not isinstance(add_sp, bool):
+                self._send_err(400, "Field 'add_special_tokens' must be a boolean")
+                return
+            has_p = body.get("prompt") is not None
+            has_m = body.get("messages") is not None
+            if not has_p and not has_m:
+                self._send_err(400, "Request must specify either 'prompt' or 'messages'")
+                return
+            if has_p and has_m:
+                self._send_err(400, "Request cannot specify both 'prompt' and 'messages'")
+                return
+            if has_p:
+                if not isinstance(body["prompt"], str):
+                    self._send_err(400, "Field 'prompt' must be a string")
+                    return
+                toks = mock_encode(body["prompt"], add_sp)
+            else:
+                msgs = body["messages"]
+                if not isinstance(msgs, list) or len(msgs) == 0:
+                    self._send_err(400, "Field 'messages' must be a non-empty array")
+                    return
+                ctk = body.get("chat_template_kwargs")
+                if ctk is not None and not isinstance(ctk, dict):
+                    self._send_err(400, "'chat_template_kwargs' must be an object")
+                    return
+                agp = body.get("add_generation_prompt", True)
+                if agp is None:
+                    agp = True
+                if not isinstance(agp, bool):
+                    self._send_err(400, "'add_generation_prompt' must be a boolean")
+                    return
+                et = (ctk or {}).get("enable_thinking")
+                if "enable_thinking" in body and body["enable_thinking"] is not None:
+                    et = body["enable_thinking"]
+                re_val = (ctk or {}).get("reasoning_effort", "")
+                if "reasoning_effort" in body and body["reasoning_effort"] is not None:
+                    re_val = body["reasoning_effort"]
+                if et is True and re_val in ("off", "none"):
+                    self._send_err(400, "Conflicting 'enable_thinking' and 'reasoning_effort' settings")
+                    return
+                toks = []
+                if body.get("tools") and body.get("tool_choice") != "none":
+                    toks.extend(mock_encode(json.dumps(body["tools"], sort_keys=True), False))
+                for m in msgs:
+                    if not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool"):
+                        self._send_err(400, "Invalid message role")
+                        return
+                    toks.extend(mock_encode(f"<|im_start|>{m['role']}\n", True))
+                    c = m.get("content")
+                    if isinstance(c, str):
+                        toks.extend(mock_encode(c, False))
+                    elif isinstance(c, list):
+                        for part in c:
+                            if isinstance(part, dict) and part.get("type") == "text":
+                                toks.extend(mock_encode(part["text"], False))
+                    if m.get("tool_calls"):
+                        toks.extend(mock_encode(json.dumps(m["tool_calls"], sort_keys=True), False))
+                    toks.extend(mock_encode("<|im_end|>\n", True))
+                if agp:
+                    toks.extend(mock_encode("<|im_start|>assistant\n<think>", True))
+                    if et is False:
+                        toks.extend(mock_encode("</think>", True))
+            self._send_json(200, {"tokens": toks, "count": len(toks), "max_model_len": mock_max_ctx})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockTokenizeHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        run_tokenize_tests(
+            f"http://127.0.0.1:{port}",
+            expected_max_ctx=mock_max_ctx,
+            arch="qwen4",
+            verify_completion_parity=False,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=5.0)
+    print("\nALL CPU-ONLY POST /tokenize CONTRACT SELF-TESTS PASSED!", flush=True)
+    return 0
+
+
+def run_synthetic_m5_tokenize_e2e(max_ctx: int = 512) -> int:
+    """Live E2E POST /tokenize verification against build/sparkles_server --arch m5 on a tiny synthetic checkpoint."""
+    tests_dir = os.path.dirname(os.path.abspath(__file__))
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    import test_m5_reference  # type: ignore
+
+    tmp_dir = tempfile.mkdtemp(prefix="sparkles_tok_m5_")
+    proc: subprocess.Popen | None = None
+    try:
+        test_m5_reference.generate_synthetic_checkpoint(tmp_dir, seed=1234)
+        port = pick_free_port()
+        base = f"http://127.0.0.1:{port}"
+        cmd = [
+            SERVER_BIN,
+            "--arch", "m5",
+            "--model", tmp_dir,
+            "--no-vision",
+            "--no-graph",
+            "--max-batch", "2",
+            "--max-ctx", str(max_ctx),
+            "--kv-pages", "64",
+            "--host", "127.0.0.1",
+            "--port", str(port),
+        ]
+        print(f"[TEST:synthetic-m5] Launching: {' '.join(cmd)}", flush=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        t0 = time.monotonic()
+        ready = False
+        while time.monotonic() - t0 < 60.0:
+            if proc.poll() is not None:
+                err = proc.stderr.read() if proc.stderr else ""
+                raise RuntimeError(f"Synthetic M5 server exited early ({proc.returncode}):\n{err}")
+            try:
+                h = http_get_json(f"{base}/health", timeout=2.0)
+                if h.get("status") == "ok":
+                    assert h.get("model_arch") == "m5", f"Unexpected model_arch: {h}"
+                    assert h.get("max_ctx") == max_ctx, f"Unexpected max_ctx: {h}"
+                    print(
+                        f"[TEST:synthetic-m5] Ready in {time.monotonic() - t0:.2f}s "
+                        f"(arch={h.get('model_arch')}, max_ctx={h.get('max_ctx')})",
+                        flush=True,
+                    )
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.15)
+        if not ready:
+            raise RuntimeError("Synthetic M5 server timed out waiting for /health")
+
+        run_tokenize_tests(
+            base,
+            expected_max_ctx=max_ctx,
+            arch="m5",
+            verify_completion_parity=True,
+        )
+    finally:
+        if proc is not None:
+            stop_server(proc, "synthetic-m5")
+            rc = proc.returncode
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            assert rc == 0, f"Synthetic M5 server did not exit cleanly on SIGTERM (rc={rc})"
+        else:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    print("\nALL SYNTHETIC M5 LIVE POST /tokenize E2E TESTS PASSED (SIGTERM rc=0)!", flush=True)
+    return 0
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Sparkles protocol adapters & POST /tokenize test suite")
+    ap.add_argument("--self-test", action="store_true", help="Run pure-CPU offline POST /tokenize contract test")
+    ap.add_argument(
+        "--synthetic-m5",
+        action="store_true",
+        help="Run live POST /tokenize E2E test on a tiny synthetic M5 checkpoint",
+    )
+    ap.add_argument("--base-url", default=None, help="Run against an already-running Sparkles server URL")
+    ap.add_argument("--tokenize-only", action="store_true", help="Run only POST /tokenize checks (with --base-url)")
+    ap.add_argument("--max-ctx", type=int, default=512, help="max_ctx for --synthetic-m5 (default: 512)")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_tokenize_contract_self_test()
+
+    if args.synthetic_m5:
+        return run_synthetic_m5_tokenize_e2e(max_ctx=args.max_ctx)
+
+    if args.base_url:
+        run_tokenize_tests(args.base_url.rstrip("/"), verify_completion_parity=not args.tokenize_only)
+        return 0
+
+    if not os.path.exists(MODEL_PATH):
+        if "SPARKLES_MODEL" in os.environ:
+            raise FileNotFoundError(f"SPARKLES_MODEL not found: {MODEL_PATH}")
+        print(
+            f"[INFO] Default Qwen4 checkpoint {MODEL_PATH!r} not present; "
+            "running pure-CPU POST /tokenize contract self-test "
+            "(pass --synthetic-m5 for live M5 E2E or set SPARKLES_MODEL for full Qwen4 E2E).",
+            flush=True,
+        )
+        return run_tokenize_contract_self_test()
+
+    return main()
+
 
 
 def run_presence_penalty_tests(base: str, mode_label: str) -> None:
@@ -944,6 +1564,7 @@ def main() -> int:
     try:
         proc, base, h = launch_server([], "flagship-dflash2")
         assert h.get("dflash2") is True, f"Expected zero-flag DFlash2 enabled: {h}"
+        run_tokenize_tests(base, expected_max_ctx=8192, arch=h.get("model_arch", "qwen4"), verify_completion_parity=True)
         run_presence_penalty_tests(base, "DFlash2-spec")
         run_anthropic_messages_tests(base)
         run_openai_responses_tests(base)
@@ -977,4 +1598,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli_main())
