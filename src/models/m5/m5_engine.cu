@@ -1952,16 +1952,46 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
                 M5_KV_PAGE_TOKENS, c.head_dim, c.index_head_dim, eng->kv_fp8, eng->idx_fp8, st);
 
             if (need_sparse) {
-                launch_sdsa_select_topk_ex(
-                    eng->d_idx_q, eng->idx_k_pools[a],
-                    eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
-                    page_table, start_pos + sdsa_row_off, sdsa_t_sparse,
-                    M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
-                    eng->d_sdsa_scores,
-                    eng->d_sdsa_topk + (size_t)sdsa_row_off * c.index_topk,
-                    eng->d_sdsa_counts + sdsa_row_off,
-                    eng->idx_fp8, st,
-                    lw.idx_multi_head ? eng->d_idx_w : nullptr, lw.idx_n_heads);
+                /* Sub-batch SDSA scoring/Top-K so d_sdsa_scores stays bounded to <= 256 MiB
+                 * even at max_ctx = 1,048,576 while preserving 1-launch full-batch on 4K-16K ctx. */
+                constexpr size_t kSdsaBudgetBytes = 256ull * 1024ull * 1024ull;
+                const size_t alloc_stride = ((size_t)eng->opts.max_ctx + 3u) & ~size_t(3u);
+                const size_t alloc_row_b  = alloc_stride * sizeof(float);
+                const uint32_t budget_rows = (alloc_row_b > 0u)
+                    ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, kSdsaBudgetBytes / alloc_row_b))
+                    : eng->max_work_tokens;
+                const uint32_t alloc_rows = std::min<uint32_t>(
+                    eng->max_work_tokens,
+                    std::max<uint32_t>(std::max<uint32_t>(64u, eng->opts.max_batch), budget_rows));
+                const size_t cap_floats  = (size_t)alloc_rows * alloc_stride;
+                const size_t step_stride = ((size_t)(start_pos + T) + 3u) & ~size_t(3u);
+                uint32_t sub_cap = (step_stride > 0u)
+                    ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, cap_floats / step_stride))
+                    : eng->max_work_tokens;
+                if (sub_cap >= 16u) sub_cap &= ~15u;
+                if (sub_cap == 0u)  sub_cap = 1u;
+                if (const char* env = std::getenv("SPARKLES_M5_SDSA_SCORE_MAX_ROWS")) {
+                    if (env[0] != '\0') {
+                        const unsigned long v = std::strtoul(env, nullptr, 10);
+                        if (v > 0ul && (uint32_t)v < sub_cap) sub_cap = (uint32_t)v;
+                    }
+                }
+                const uint32_t idx_q_stride = (lw.idx_multi_head ? lw.idx_n_heads : 1u) * c.index_head_dim;
+                for (uint32_t sub_off = 0u; sub_off < sdsa_t_sparse; sub_off += sub_cap) {
+                    const uint32_t sub_T = std::min(sub_cap, sdsa_t_sparse - sub_off);
+                    launch_sdsa_select_topk_ex(
+                        eng->d_idx_q + (size_t)sub_off * idx_q_stride,
+                        eng->idx_k_pools[a],
+                        eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
+                        page_table, start_pos + sdsa_row_off + sub_off, sub_T,
+                        M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
+                        eng->d_sdsa_scores,
+                        eng->d_sdsa_topk + (size_t)(sdsa_row_off + sub_off) * c.index_topk,
+                        eng->d_sdsa_counts + sdsa_row_off + sub_off,
+                        eng->idx_fp8, st,
+                        lw.idx_multi_head ? (eng->d_idx_w + (size_t)sub_off * lw.idx_n_heads) : nullptr,
+                        lw.idx_n_heads);
+                }
             }
 
             launch_nope_mqa_prefill(
@@ -2573,18 +2603,43 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
                     const uint32_t row_off  = (sp < c.index_topk) ? (c.index_topk - sp) : 0u;
                     const uint32_t L_sparse = L - row_off;
                     const uint32_t q_rel    = (off + row_off) - sparse_q_beg;
-                    launch_sdsa_select_topk_ex(
-                        eng->d_idx_q + (size_t)q_rel * idx_q_stride,
-                        eng->idx_k_pools[a],
-                        eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
-                        page_table, sp + row_off, L_sparse,
-                        M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
-                        eng->d_sdsa_scores,
-                        eng->d_sdsa_topk + (size_t)row_off * c.index_topk,
-                        eng->d_sdsa_counts + row_off,
-                        eng->idx_fp8, st,
-                        lw.idx_multi_head ? (eng->d_idx_w + (size_t)q_rel * lw.idx_n_heads) : nullptr,
-                        lw.idx_n_heads);
+                    constexpr size_t kSdsaBudgetBytes = 256ull * 1024ull * 1024ull;
+                    const size_t alloc_stride = ((size_t)eng->opts.max_ctx + 3u) & ~size_t(3u);
+                    const size_t alloc_row_b  = alloc_stride * sizeof(float);
+                    const uint32_t budget_rows = (alloc_row_b > 0u)
+                        ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, kSdsaBudgetBytes / alloc_row_b))
+                        : eng->max_work_tokens;
+                    const uint32_t alloc_rows = std::min<uint32_t>(
+                        eng->max_work_tokens,
+                        std::max<uint32_t>(std::max<uint32_t>(64u, eng->opts.max_batch), budget_rows));
+                    const size_t cap_floats  = (size_t)alloc_rows * alloc_stride;
+                    const size_t step_stride = ((size_t)(sp + L) + 3u) & ~size_t(3u);
+                    uint32_t sub_cap = (step_stride > 0u)
+                        ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, cap_floats / step_stride))
+                        : eng->max_work_tokens;
+                    if (sub_cap >= 16u) sub_cap &= ~15u;
+                    if (sub_cap == 0u)  sub_cap = 1u;
+                    if (const char* env = std::getenv("SPARKLES_M5_SDSA_SCORE_MAX_ROWS")) {
+                        if (env[0] != '\0') {
+                            const unsigned long v = std::strtoul(env, nullptr, 10);
+                            if (v > 0ul && (uint32_t)v < sub_cap) sub_cap = (uint32_t)v;
+                        }
+                    }
+                    for (uint32_t sub_off = 0u; sub_off < L_sparse; sub_off += sub_cap) {
+                        const uint32_t sub_T = std::min(sub_cap, L_sparse - sub_off);
+                        launch_sdsa_select_topk_ex(
+                            eng->d_idx_q + (size_t)(q_rel + sub_off) * idx_q_stride,
+                            eng->idx_k_pools[a],
+                            eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
+                            page_table, sp + row_off + sub_off, sub_T,
+                            M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
+                            eng->d_sdsa_scores,
+                            eng->d_sdsa_topk + (size_t)(row_off + sub_off) * c.index_topk,
+                            eng->d_sdsa_counts + row_off + sub_off,
+                            eng->idx_fp8, st,
+                            lw.idx_multi_head ? (eng->d_idx_w + (size_t)(q_rel + sub_off) * lw.idx_n_heads) : nullptr,
+                            lw.idx_n_heads);
+                    }
                 }
 
                 launch_nope_mqa_prefill(

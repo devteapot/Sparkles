@@ -1224,6 +1224,26 @@ size_t kv_page_idx_scale_bytes(const M5ModelConfig& cfg, bool idx_fp8) {
         : 0u;
 }
 
+/* Bound d_sdsa_scores scratch to <= 256 MiB even at max_ctx = 1,048,576
+ * (64 rows x 1,048,576 x 4 B = 256 MiB instead of 16.0 GiB!), while keeping
+ * full max_T rows at max_ctx <= 16,384 (zero extra launches on 4K-16K ctx)
+ * and at least max(64, max_batch) rows for batched decode/verify graphs. */
+constexpr size_t kM5SdsaScoreBudgetBytes = 256ull * 1024ull * 1024ull;
+
+size_t m5_sdsa_score_stride_for_ctx(uint32_t max_ctx) {
+    return ((size_t)max_ctx + 3u) & ~size_t(3u);
+}
+
+uint32_t m5_sdsa_score_alloc_rows(uint32_t max_T, uint32_t max_batch, uint32_t max_ctx) {
+    const size_t stride_elems = m5_sdsa_score_stride_for_ctx(max_ctx);
+    const size_t row_bytes    = stride_elems * sizeof(float);
+    const uint32_t budget_rows = (row_bytes > 0u)
+        ? static_cast<uint32_t>(std::min<size_t>((size_t)max_T, kM5SdsaScoreBudgetBytes / row_bytes))
+        : max_T;
+    const uint32_t min_rows = std::max<uint32_t>(64u, max_batch);
+    return std::min<uint32_t>(max_T, std::max<uint32_t>(min_rows, budget_rows));
+}
+
 /* ============================================================================
  * Zero-lcuda VMM Demand-Paged KV & Indexer Backing Store (m5_loader.cu-owned)
  *
@@ -2879,9 +2899,10 @@ M5Engine* m5_engine_create(const char* model_dir,
 
     /* Paged KV & DSA Indexer pools (zero-lcuda VmmSlab backing + exact committed accounting) */
     eng->max_pages_per_seq = (eng->opts.max_ctx + M5_KV_PAGE_TOKENS - 1u) / M5_KV_PAGE_TOKENS;
+    const uint64_t default_pool_pages = (uint64_t)eng->opts.max_batch * eng->max_pages_per_seq;
     eng->kv_pool_pages     = (eng->opts.kv_pool_pages > 0u)
                                  ? eng->opts.kv_pool_pages
-                                 : (eng->opts.max_batch * eng->max_pages_per_seq);
+                                 : static_cast<uint32_t>(std::min<uint64_t>(default_pool_pages, (uint64_t)INT32_MAX));
     const size_t pg_data_b      = kv_page_data_bytes(c, eng->kv_fp8);
     const size_t pg_scale_b     = kv_page_scale_bytes(c, eng->kv_fp8);
     const size_t pg_idx_b       = kv_page_idx_bytes(c, eng->idx_fp8);
@@ -2975,8 +2996,10 @@ M5Engine* m5_engine_create(const char* model_dir,
     eng->h_page_tables.assign((size_t)eng->opts.max_batch * eng->max_pages_per_seq, -1);
     for (uint32_t b = 0u; b < eng->opts.max_batch; ++b) {
         for (uint32_t p = 0u; p < eng->max_pages_per_seq; ++p) {
-            const uint32_t pid = b * eng->max_pages_per_seq + p;
-            if (pid < eng->kv_pool_pages) eng->h_page_tables[(size_t)b * eng->max_pages_per_seq + p] = (int32_t)pid;
+            const uint64_t pid = (uint64_t)b * eng->max_pages_per_seq + p;
+            if (pid < (uint64_t)eng->kv_pool_pages) {
+                eng->h_page_tables[(size_t)b * eng->max_pages_per_seq + p] = static_cast<int32_t>(pid);
+            }
         }
     }
     cudaMemcpy(eng->d_page_tables, eng->h_page_tables.data(),
@@ -3073,7 +3096,11 @@ M5Engine* m5_engine_create(const char* model_dir,
         const size_t b_idx_q          = has_sdsa ? (size_t)max_T * c.index_num_heads * c.index_head_dim * sizeof(__nv_bfloat16) : 0u;
         const size_t b_idx_k          = has_sdsa ? (size_t)max_T * c.index_head_dim * sizeof(__nv_bfloat16) : 0u;
         const size_t b_idx_w          = has_sdsa ? (size_t)max_T * c.index_num_heads * sizeof(__nv_bfloat16) : 0u;
-        const size_t b_sdsa_scores    = has_sdsa ? (size_t)max_T * eng->opts.max_ctx * sizeof(float) : 0u;
+        const size_t   sdsa_score_stride = m5_sdsa_score_stride_for_ctx(eng->opts.max_ctx);
+        const uint32_t sdsa_score_rows   = has_sdsa
+            ? m5_sdsa_score_alloc_rows(max_T, eng->opts.max_batch, eng->opts.max_ctx)
+            : 0u;
+        const size_t b_sdsa_scores    = has_sdsa ? (size_t)sdsa_score_rows * sdsa_score_stride * sizeof(float) : 0u;
         const size_t b_sdsa_topk      = has_sdsa ? (size_t)max_T * c.index_topk * sizeof(int32_t) : 0u;
         const size_t b_sdsa_counts    = has_sdsa ? (size_t)max_T * sizeof(int32_t) : 0u;
         const size_t b_moe_shared_in  = (size_t)max_T * H * sizeof(__nv_bfloat16);
@@ -3267,7 +3294,8 @@ bool m5_vmm_ensure_session_kv_mapped(M5Engine* eng, uint32_t sess, uint32_t end_
     const uint32_t need_pages = (clamped + M5_KV_PAGE_TOKENS - 1u) / M5_KV_PAGE_TOKENS;
     if (need_pages == 0u) return true;
     if (!eng->opts.paged_kv) {
-        const uint32_t max_phys = std::min(eng->kv_pool_pages, sess * eng->max_pages_per_seq + need_pages);
+        const uint32_t max_phys = static_cast<uint32_t>(
+            std::min<uint64_t>(eng->kv_pool_pages, (uint64_t)sess * eng->max_pages_per_seq + need_pages));
         return m5_vmm_ensure_kv_pages_mapped(eng, max_phys, zero_stream);
     }
     const int32_t* pt = eng->h_page_tables.data() + (size_t)sess * eng->max_pages_per_seq;

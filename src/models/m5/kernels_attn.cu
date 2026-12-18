@@ -1616,6 +1616,7 @@ __global__ void __launch_bounds__(256) k_nope_mqa_attn(
         const uint32_t lp  = (uint32_t)key_pos / page_tokens;
         const uint32_t off = (uint32_t)key_pos % page_tokens;
         const int32_t  pp  = pt[lp];
+        if (pp < 0) continue;
         const uint64_t slot_idx = (uint64_t)pp * page_tokens + off;
 
         const float kv_k = (d < head_dim)
@@ -2982,14 +2983,14 @@ __global__ void __launch_bounds__(256) k_nope_mqa_decode_reduce_d256(
     const uint32_t num_hgroups = (n_heads + 15u) >> 4;
     const uint32_t hg          = h >> 4;
     const uint32_t h_local     = h & 15u;
-    const uint32_t base_slot   = (row * num_hgroups + hg) * num_splits;
+    const uint64_t base_slot   = (uint64_t)(row * num_hgroups + hg) * num_splits;
 
     __shared__ float s_m[M5_ATTN_MAX_SLOTS];
     __shared__ float s_l[M5_ATTN_MAX_SLOTS];
 
     const uint32_t d = threadIdx.x;
     if (d < active_splits) {
-        const uint64_t sb = (uint64_t)(base_slot + d) * 16ull + h_local;
+        const uint64_t sb = (base_slot + d) * 16ull + h_local;
         s_m[d] = g_mqa_split_m[sb];
         s_l[d] = g_mqa_split_l[sb];
     }
@@ -3009,7 +3010,7 @@ __global__ void __launch_bounds__(256) k_nope_mqa_decode_reduce_d256(
             if (ms > -FLT_MAX * 0.5f && ls > 0.0f) {
                 const float alpha = expf(ms - m_max);
                 l_tot += ls * alpha;
-                const uint64_t sb = (uint64_t)(base_slot + s) * 16ull + h_local;
+                const uint64_t sb = (base_slot + s) * 16ull + h_local;
                 o_tot = fmaf(alpha, g_mqa_split_o[sb * 256ull + d], o_tot);
             }
         }
@@ -3150,7 +3151,7 @@ void launch_sdsa_select_topk_ex(
             const uint32_t gy          = (T + BQ - 1u) / BQ;
             const uint32_t target_gx   = (384u + gy - 1u) / gy;
             uint32_t gx                = (target_gx < 4u) ? 4u : target_gx;
-            if (gx > 32u) gx = 32u;
+            if (gx > 48u) gx = 48u;
             if (gx > n_tiles32) gx = (n_tiles32 > 0u) ? n_tiles32 : 1u;
             k_sdsa_score_rows_fp8_d128_hmma<NH><<<dim3(gx, gy), 128u, 0, stream>>>(
                 idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_table,
@@ -3225,6 +3226,7 @@ void launch_sdsa_select_topk_decode_batch_ex(
 {
     if (B == 0u || top_k == 0u || max_ctx == 0u) return;
     const uint32_t nh            = (index_n_heads > 0u) ? index_n_heads : 1u;
+    const uint32_t score_stride  = (max_ctx + 3u) & ~3u;
     const bool     use_multi_cta = (B <= M5_SDSA_MAX_B);
     const bool     fast_fp8_d128 =
         idx_fp8 && (idx_k_scale_pool != nullptr) &&
@@ -3240,11 +3242,11 @@ void launch_sdsa_select_topk_decode_batch_ex(
         if (use_multi_cta) {
             k_sdsa_score_decode_fp8_d128<true><<<score_grid, 128u, 0, stream>>>(
                 idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_tables, d_slot_ids, d_seq_lens,
-                B, max_pages_per_seq, nh, top_k, max_ctx, d_score_scratch, d_valid_counts);
+                B, max_pages_per_seq, nh, top_k, score_stride, d_score_scratch, d_valid_counts);
         } else {
             k_sdsa_score_decode_fp8_d128<false><<<score_grid, 128u, 0, stream>>>(
                 idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_tables, d_slot_ids, d_seq_lens,
-                B, max_pages_per_seq, nh, top_k, max_ctx, d_score_scratch, d_valid_counts);
+                B, max_pages_per_seq, nh, top_k, score_stride, d_score_scratch, d_valid_counts);
         }
     } else {
         const uint32_t max_tiles = (max_ctx + 3u) >> 2;
@@ -3255,24 +3257,24 @@ void launch_sdsa_select_topk_decode_batch_ex(
                 k_sdsa_score_decode_general<true, true><<<score_grid, 128u, 0, stream>>>(
                     idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_tables, d_slot_ids, d_seq_lens,
                     B, max_pages_per_seq, page_tokens, nh, index_dim, top_k,
-                    max_ctx, d_score_scratch, d_valid_counts);
+                    score_stride, d_score_scratch, d_valid_counts);
             } else {
                 k_sdsa_score_decode_general<true, false><<<score_grid, 128u, 0, stream>>>(
                     idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_tables, d_slot_ids, d_seq_lens,
                     B, max_pages_per_seq, page_tokens, nh, index_dim, top_k,
-                    max_ctx, d_score_scratch, d_valid_counts);
+                    score_stride, d_score_scratch, d_valid_counts);
             }
         } else {
             if (use_multi_cta) {
                 k_sdsa_score_decode_general<false, true><<<score_grid, 128u, 0, stream>>>(
                     idx_q, idx_k_pool, nullptr, idx_w, page_tables, d_slot_ids, d_seq_lens,
                     B, max_pages_per_seq, page_tokens, nh, index_dim, top_k,
-                    max_ctx, d_score_scratch, d_valid_counts);
+                    score_stride, d_score_scratch, d_valid_counts);
             } else {
                 k_sdsa_score_decode_general<false, false><<<score_grid, 128u, 0, stream>>>(
                     idx_q, idx_k_pool, nullptr, idx_w, page_tables, d_slot_ids, d_seq_lens,
                     B, max_pages_per_seq, page_tokens, nh, index_dim, top_k,
-                    max_ctx, d_score_scratch, d_valid_counts);
+                    score_stride, d_score_scratch, d_valid_counts);
             }
         }
     }
@@ -3285,16 +3287,16 @@ void launch_sdsa_select_topk_decode_batch_ex(
 
         k_sdsa_topk_find_bin<0><<<B, 256u, 0, stream>>>(d_seq_lens, B, top_k, d_valid_counts);
         k_sdsa_topk_pass_emit<1><<<topk_grid, 256u, 0, stream>>>(
-            d_score_scratch, d_seq_lens, B, top_k, max_ctx, d_topk_indices);
+            d_score_scratch, d_seq_lens, B, top_k, score_stride, d_topk_indices);
         k_sdsa_topk_find_bin<1><<<B, 256u, 0, stream>>>(d_seq_lens, B, top_k, d_valid_counts);
         k_sdsa_topk_pass_emit<2><<<topk_grid, 256u, 0, stream>>>(
-            d_score_scratch, d_seq_lens, B, top_k, max_ctx, d_topk_indices);
+            d_score_scratch, d_seq_lens, B, top_k, score_stride, d_topk_indices);
         k_sdsa_topk_find_bin<2><<<B, 256u, 0, stream>>>(d_seq_lens, B, top_k, d_valid_counts);
         k_sdsa_topk_emit_final<<<topk_grid, 256u, 0, stream>>>(
-            d_score_scratch, d_seq_lens, B, top_k, max_ctx, d_topk_indices, d_valid_counts);
+            d_score_scratch, d_seq_lens, B, top_k, score_stride, d_topk_indices, d_valid_counts);
     } else {
         k_sdsa_select_topk_rows<<<B, 256u, 0, stream>>>(
-            d_score_scratch, d_seq_lens, 0u, B, top_k, max_ctx, d_topk_indices, d_valid_counts);
+            d_score_scratch, d_seq_lens, 0u, B, top_k, score_stride, d_topk_indices, d_valid_counts);
     }
 }
 
