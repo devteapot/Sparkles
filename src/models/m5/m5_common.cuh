@@ -7,10 +7,108 @@
 #include "core/sm121_primitives.cuh"
 #include "m5_config.h"
 
+#include <cstdlib>
+#include <utility>
+
 namespace sparkles {
 namespace m5 {
 
 using namespace sparkles::sm121;
+
+/* ============================================================================
+ * SM121 Programmatic Dependent Launch (PDL / griddepcontrol) Primitives
+ * ============================================================================ */
+
+/* Runtime A/B toggle (default ON; set SPARKLES_M5_PDL=0 to disable PDL attr). */
+inline bool m5_pdl_enabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("SPARKLES_M5_PDL");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
+
+__device__ __forceinline__ void m5_pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void m5_pdl_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+/* Fenced PDL wait: prevents ptxas from hoisting ACQBULK above pre-wait cold weight LDGs. */
+__device__ __forceinline__ void m5_pdl_wait_fenced(uint32_t zero_opaque) {
+    sparkles::sm121::pdl_wait_fenced(zero_opaque);
+}
+
+/* Coherent global loads (strictly NO .nc / LDG.CONSTANT) for PDL-dependent buffers.
+ * Ensures coherent L1/L2 reads and prevents compiler hoisting above m5_pdl_wait(). */
+__device__ __forceinline__ uint4 m5_pdl_ld_u4(const void* ptr) {
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ float4 m5_pdl_ld_f4(const void* ptr) {
+    float4 v;
+    asm volatile("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ uint2 m5_pdl_ld_u2(const void* ptr) {
+    uint2 v;
+    asm volatile("ld.global.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t m5_pdl_ld_u32(const void* ptr) {
+    uint32_t v;
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ int32_t m5_pdl_ld_i32(const void* ptr) {
+    int32_t v;
+    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ float m5_pdl_ld_f32(const void* ptr) {
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ __nv_bfloat16 m5_pdl_ld_bf16(const __nv_bfloat16* ptr) {
+    unsigned short v;
+    asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    __nv_bfloat16_raw r;
+    r.x = v;
+    return __nv_bfloat16(r);
+}
+
+/* CUDA Graph-safe PDL kernel launcher (attaches cudaLaunchAttributeProgrammaticStreamSerialization
+ * when m5_pdl_enabled() is true). */
+template <class... Params, class... Args>
+inline cudaError_t m5_launch_pdl(
+    void (*kernel)(Params...),
+    dim3 grid, dim3 block, size_t smem_bytes, cudaStream_t stream,
+    Args&&... args)
+{
+    return sparkles::sm121::pdl_launch(
+        kernel, grid, block, smem_bytes, stream, m5_pdl_enabled(),
+        std::forward<Args>(args)...);
+}
 
 /* Decode MXFP8 / MXFP4 UE8M0 scale byte: 2^(s - 127), branchless (zero BSSY/BRA/BSYNC).
  * s == 0 -> 2^-127 (0x00400000 subnormal); s == 255 -> NaN in IEEE, clamp safely to 0. */
