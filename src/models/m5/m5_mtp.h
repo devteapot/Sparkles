@@ -23,6 +23,7 @@
 #include <cuda_bf16.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <vector>
 
 struct M5MtpModule;
 struct M5MtpSnapshot;
@@ -49,10 +50,31 @@ size_t       m5_mtp_snapshot_bytes(const M5MtpModule* mtp);
 bool         m5_mtp_save_slot_state(const M5MtpModule* mtp, uint32_t sess, void* dst_host_buf);
 bool         m5_mtp_restore_slot_state(M5MtpModule* mtp, uint32_t sess,
                                        const void* src_host_buf, uint32_t restored_pos);
+bool         m5_mtp_save_slot_kv_history(const M5MtpModule* mtp, uint32_t sess,
+                                         uint32_t& out_kv_start, uint32_t& out_kv_end,
+                                         std::vector<uint8_t>& out_kv_bytes);
+bool         m5_mtp_restore_slot_kv_history(M5MtpModule* mtp, uint32_t sess,
+                                            uint32_t kv_start, uint32_t kv_end,
+                                            const void* kv_bytes, size_t kv_nbytes,
+                                            uint32_t restored_pos);
 
 /* Record the latest accepted hidden state h_prev [H] BF16 for a slot after prefill/decode. */
 void         m5_mtp_update_slot_hidden(M5MtpModule* mtp, uint32_t sess,
                                        const void* d_hidden_bf16, uint32_t pos);
+
+/* Track 7A: Batched projection-only MTP KV + DSA indexer history ingestion during prefill.
+ * Handles cross-chunk boundary pairing with carried slot_hidden[sess] seamlessly, then
+ * updates slot_hidden[sess] = d_final_hidden[T-1] and slot_pos[sess] = start_pos + T. */
+bool         m5_mtp_ingest_prefill_chunk(M5Engine* eng, M5MtpModule* mtp, uint32_t sess,
+                                         uint32_t start_pos, const int32_t* d_tokens,
+                                         const __nv_bfloat16* d_final_hidden, uint32_t T);
+
+/* Track 7A: Ingest (slot_hidden[s], input_tokens[b]) into MTP KV + indexer cache at pos[b]-1
+ * before batched AR decode overwrites slot_hidden[s], preserving seamless c4->c1 MTP history. */
+bool         m5_mtp_ingest_ar_decode_slots(M5Engine* eng, M5MtpModule* mtp, uint32_t B,
+                                           const uint32_t* slot_ids,
+                                           const uint32_t* pre_positions,
+                                           const int32_t* input_tokens);
 
 /* Run transactional single-slot speculative step (MTP-1..3 + optional Suffix fallback). */
 bool         m5_mtp_run_spec_step_slot0(M5Engine* eng,

@@ -87,6 +87,10 @@ struct M5StateSnapshot {
     std::vector<uint8_t>  gdp_bytes;
     bool                  has_mtp = false;
     std::vector<uint8_t>  mtp_bytes;
+    /* Track 7A: contiguous MTP KV + DSA indexer history for lossless prefix-cache hits */
+    uint32_t              mtp_kv_start = UINT32_MAX;
+    uint32_t              mtp_kv_end   = 0u;
+    std::vector<uint8_t>  mtp_kv_bytes;
 };
 
 struct M5DecodeGraphSlot {
@@ -212,6 +216,7 @@ struct M5Engine {
 
     /* Scratch buffers sized for max(prefill_chunk, max_batch * 8) tokens */
     uint32_t       max_work_tokens  = 0u;
+    size_t         d_streams_bytes  = 0u;
     void*          d_streams        = nullptr; /* [max_T, R, H] FP32 or BF16 */
     __nv_bfloat16* d_x_norm         = nullptr; /* [max_T, H] */
     __nv_bfloat16* d_mixer_proj     = nullptr; /* [max_T, max(gdp_in_proj, qkv_dim)] */

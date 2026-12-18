@@ -791,8 +791,9 @@ struct ScopedLoadBatch {
     }
 };
 
-constexpr uint32_t kCheckpointMagic   = 0x4D35434Bu; /* "M5CK" */
-constexpr uint32_t kCheckpointVersion = 1u;
+constexpr uint32_t kCheckpointMagic     = 0x4D35434Bu; /* "M5CK" */
+constexpr uint32_t kCheckpointVersionV1 = 1u;
+constexpr uint32_t kCheckpointVersion   = 2u;
 
 uint64_t fnv1a_update(uint64_t h, uint64_t v) {
     for (int i = 0; i < 8; ++i) {
@@ -2582,7 +2583,8 @@ M5Engine* m5_engine_create(const char* model_dir,
      *   - d_streams:       wide residual streams live across entire layer stack
      *   - d_moe_routed_in: written pre-mixer and read post-mixer by run_shortcut_moe
      *   - d_slot_hidden / d_last_logits / d_seen_mask / control buffers */
-    eng->d_streams        = eng->alloc_gpu<uint8_t>((size_t)max_T * R * H * (c.residual_in_fp32 ? 4u : 2u));
+    eng->d_streams_bytes  = (size_t)max_T * R * H * (c.residual_in_fp32 ? 4u : 2u);
+    eng->d_streams        = eng->alloc_gpu<uint8_t>(eng->d_streams_bytes);
     eng->d_moe_routed_in  = eng->alloc_gpu<__nv_bfloat16>((size_t)max_T * H);
     eng->d_slot_hidden    = eng->alloc_gpu<__nv_bfloat16>((size_t)eng->opts.max_batch * H);
     eng->d_last_logits    = eng->alloc_gpu<float>((size_t)eng->opts.max_batch * c.vocab_size);
@@ -2912,6 +2914,12 @@ bool m5_engine_save_snapshot(M5Engine* eng, uint32_t sess, M5StateSnapshot* snap
     cudaStreamSynchronize(eng->stream);
     if (snap->has_mtp && eng->mtp && m5_mtp_is_ready(eng->mtp)) {
         m5_mtp_save_slot_state(eng->mtp, sess, snap->mtp_bytes.data());
+        m5_mtp_save_slot_kv_history(eng->mtp, sess,
+                                    snap->mtp_kv_start, snap->mtp_kv_end, snap->mtp_kv_bytes);
+    } else {
+        snap->mtp_kv_start = UINT32_MAX;
+        snap->mtp_kv_end   = 0u;
+        snap->mtp_kv_bytes.clear();
     }
     return true;
 }
@@ -2931,6 +2939,10 @@ bool m5_engine_restore_snapshot(M5Engine* eng, uint32_t sess,
     eng->sess_pos[sess] = restored_pos;
     if (snap->has_mtp && eng->mtp && m5_mtp_is_ready(eng->mtp)) {
         m5_mtp_restore_slot_state(eng->mtp, sess, snap->mtp_bytes.data(), restored_pos);
+        m5_mtp_restore_slot_kv_history(eng->mtp, sess,
+                                       snap->mtp_kv_start, snap->mtp_kv_end,
+                                       snap->mtp_kv_bytes.data(), snap->mtp_kv_bytes.size(),
+                                       restored_pos);
     }
     cudaStreamSynchronize(eng->stream);
     return true;
@@ -2962,17 +2974,21 @@ bool m5_engine_serialize_checkpoint(M5Engine* eng,
     const size_t idx_b       = kv_page_idx_bytes(eng->cfg, eng->idx_fp8);
     const size_t idx_scale_b = kv_page_idx_scale_bytes(eng->cfg, eng->idx_fp8);
     const size_t per_pg      = (2u * data_b + 2u * scale_b + idx_b + idx_scale_b) * eng->num_attn_layers;
-    const size_t hdr_b       = 6u * sizeof(uint32_t);
-    out_payload.resize(hdr_b + snap->gdp_bytes.size() + snap->mtp_bytes.size() + (size_t)num_pages * per_pg);
+    const size_t hdr_b       = 9u * sizeof(uint32_t);
+    const size_t mtp_kv_b    = snap->mtp_kv_bytes.size();
+    if (mtp_kv_b > (size_t)UINT32_MAX) return false;
+    out_payload.resize(hdr_b + snap->gdp_bytes.size() + snap->mtp_bytes.size() + mtp_kv_b + (size_t)num_pages * per_pg);
 
-    uint32_t hdr[6] = {
+    uint32_t hdr[9] = {
         kCheckpointMagic, kCheckpointVersion, token_len, num_pages,
-        (uint32_t)snap->gdp_bytes.size(), (uint32_t)snap->mtp_bytes.size()
+        (uint32_t)snap->gdp_bytes.size(), (uint32_t)snap->mtp_bytes.size(),
+        snap->mtp_kv_start, snap->mtp_kv_end, (uint32_t)mtp_kv_b
     };
     uint8_t* p = out_payload.data();
     std::memcpy(p, hdr, sizeof(hdr)); p += sizeof(hdr);
     std::memcpy(p, snap->gdp_bytes.data(), snap->gdp_bytes.size()); p += snap->gdp_bytes.size();
     if (!snap->mtp_bytes.empty()) { std::memcpy(p, snap->mtp_bytes.data(), snap->mtp_bytes.size()); p += snap->mtp_bytes.size(); }
+    if (mtp_kv_b > 0u) { std::memcpy(p, snap->mtp_kv_bytes.data(), mtp_kv_b); p += mtp_kv_b; }
 
     if (num_pages > 0u) {
         if (!pages) return false;
@@ -3016,17 +3032,31 @@ bool m5_engine_deserialize_checkpoint(M5Engine* eng,
     if (!eng || !payload || !dst_snap || payload_bytes < 6u * sizeof(uint32_t)) return false;
     uint32_t hdr[6]{};
     std::memcpy(hdr, payload, sizeof(hdr));
-    if (hdr[0] != kCheckpointMagic || hdr[1] != kCheckpointVersion ||
+    if (hdr[0] != kCheckpointMagic ||
+        (hdr[1] != kCheckpointVersionV1 && hdr[1] != kCheckpointVersion) ||
         hdr[2] != expected_token_len || hdr[3] != num_pages ||
         hdr[4] != dst_snap->gdp_bytes.size() || hdr[5] != dst_snap->mtp_bytes.size()) {
         return false;
+    }
+    const bool   is_v2       = (hdr[1] == kCheckpointVersion);
+    const size_t hdr_bytes   = is_v2 ? (9u * sizeof(uint32_t)) : (6u * sizeof(uint32_t));
+    if (payload_bytes < hdr_bytes) return false;
+    uint32_t mtp_kv_start = UINT32_MAX;
+    uint32_t mtp_kv_end   = 0u;
+    uint32_t mtp_kv_b     = 0u;
+    if (is_v2) {
+        uint32_t ext[3]{};
+        std::memcpy(ext, payload + 6u * sizeof(uint32_t), sizeof(ext));
+        mtp_kv_start = ext[0];
+        mtp_kv_end   = ext[1];
+        mtp_kv_b     = ext[2];
     }
     const size_t data_b      = kv_page_data_bytes(eng->cfg, eng->kv_fp8);
     const size_t scale_b     = kv_page_scale_bytes(eng->cfg, eng->kv_fp8);
     const size_t idx_b       = kv_page_idx_bytes(eng->cfg, eng->idx_fp8);
     const size_t idx_scale_b = kv_page_idx_scale_bytes(eng->cfg, eng->idx_fp8);
     const size_t per_pg      = (2u * data_b + 2u * scale_b + idx_b + idx_scale_b) * eng->num_attn_layers;
-    if (payload_bytes != sizeof(hdr) + hdr[4] + hdr[5] + (size_t)num_pages * per_pg) return false;
+    if (payload_bytes != hdr_bytes + hdr[4] + hdr[5] + mtp_kv_b + (size_t)num_pages * per_pg) return false;
 
     if (num_pages > 0u) {
         if (!dst_pages) return false;
@@ -3039,9 +3069,17 @@ bool m5_engine_deserialize_checkpoint(M5Engine* eng,
         if (!m5_vmm_ensure_kv_pages_mapped(eng, max_pid + 1u, nullptr)) return false;
     }
 
-    const uint8_t* p = payload + sizeof(hdr);
+    const uint8_t* p = payload + hdr_bytes;
     std::memcpy(dst_snap->gdp_bytes.data(), p, hdr[4]); p += hdr[4];
     if (hdr[5] > 0u) { std::memcpy(dst_snap->mtp_bytes.data(), p, hdr[5]); p += hdr[5]; }
+    dst_snap->mtp_kv_start = mtp_kv_start;
+    dst_snap->mtp_kv_end   = mtp_kv_end;
+    if (mtp_kv_b > 0u) {
+        dst_snap->mtp_kv_bytes.assign(p, p + mtp_kv_b);
+        p += mtp_kv_b;
+    } else {
+        dst_snap->mtp_kv_bytes.clear();
+    }
 
     for (uint32_t i = 0u; i < num_pages; ++i) {
         const int32_t pid = dst_pages[i];

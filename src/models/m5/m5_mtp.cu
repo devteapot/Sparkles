@@ -110,6 +110,7 @@ struct M5MtpModule {
     __nv_bfloat16*        slot_hidden   = nullptr; /* [max_batch, H] latest accepted hidden */
     std::vector<uint32_t> slot_pos;                /* [max_batch] */
     std::vector<uint32_t> slot_kv_start;           /* [max_batch] first populated MTP KV pos */
+    std::vector<uint32_t> slot_kv_end;             /* [max_batch] exclusive end of valid MTP KV [start..end) */
     std::vector<int32_t>  slot_to_lane;            /* [max_batch] active VMM lane or -1 */
     std::vector<uint8_t>  lane_in_use;             /* [max_batch] lane occupancy bitmap */
     std::vector<float>    accept_ema;              /* [max_batch] for adaptive kd */
@@ -185,6 +186,15 @@ struct M5MtpModule {
     float*            d_res_blk_sum        = nullptr; /* [32] */
     int32_t*          d_stoch_out          = nullptr; /* [8] {n_acc, out_tok[0..3], ...} */
     int32_t*          h_stoch_out          = nullptr; /* pinned host [8] */
+    /* Track 7A: persistent AR-decode batched MTP KV ingest metadata ([max_batch]) */
+    int32_t*          d_ar_toks            = nullptr;
+    uint32_t*         d_ar_slots           = nullptr;
+    uint32_t*         d_ar_lanes           = nullptr;
+    uint32_t*         d_ar_rel_pos         = nullptr;
+    int32_t*          h_ar_toks            = nullptr; /* pinned host */
+    uint32_t*         h_ar_slots           = nullptr; /* pinned host */
+    uint32_t*         h_ar_lanes           = nullptr; /* pinned host */
+    uint32_t*         h_ar_rel_pos         = nullptr; /* pinned host */
     M5DecodeGraphSlot draft_graphs[2][4]{};           /* [0]=dense, [1]=sparse; indexed by kd in [1..3] */
     M5DecodeGraphSlot stoch_draft_graphs[2][4]{};     /* [0]=dense, [1]=sparse; indexed by kd in [1..3] */
 
@@ -411,6 +421,54 @@ __global__ void __launch_bounds__(256) mtp_kv_write_devpos_kernel(
         const uint64_t idx_elem_off  = slot_idx * idx_dim;
         const uint64_t idx_scale_off = slot_idx * (idx_dim >> 5);
         mtp_write_kv_vec(idx_k_in, idx_k_cache, idx_k_scale, idx_elem_off, idx_scale_off, idx_dim, idx_fp8);
+    }
+}
+
+/* Track 7A: Batched (M CTAs x 256 threads) MTP KV + optional DSA Indexer K cache write.
+ * Uses the exact same mtp_write_kv_vec helper as mtp_kv_write_devpos_kernel so prefill history,
+ * true-trunk verify refresh, and AR decode produce bit-identical BF16 KV & Group-32 FP8 idx_k. */
+__global__ void __launch_bounds__(256) mtp_kv_write_batch_kernel(
+    const __nv_bfloat16* __restrict__ k_base,
+    uint32_t k_stride,
+    const __nv_bfloat16* __restrict__ v_base,
+    uint32_t v_stride,
+    const __nv_bfloat16* __restrict__ idx_k_base,
+    void* __restrict__ k_cache,
+    void* __restrict__ v_cache,
+    float* __restrict__ k_scale_cache,
+    float* __restrict__ v_scale_cache,
+    void* __restrict__ idx_k_cache,
+    float* __restrict__ idx_k_scale,
+    const uint32_t* __restrict__ d_lanes,
+    const uint32_t* __restrict__ d_rel_pos,
+    uint32_t fixed_lane,
+    uint32_t base_rel_pos,
+    uint32_t M,
+    uint32_t max_ctx,
+    uint32_t D,
+    uint32_t idx_dim,
+    bool kv_fp8,
+    bool idx_fp8)
+{
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+
+    const uint32_t lane_id = (d_lanes != nullptr) ? d_lanes[m] : fixed_lane;
+    const uint32_t rel_pos = (d_rel_pos != nullptr) ? d_rel_pos[m] : (base_rel_pos + m);
+    if (rel_pos >= max_ctx) return;
+
+    const uint64_t slot_idx  = (uint64_t)lane_id * max_ctx + rel_pos;
+    const uint64_t elem_off  = slot_idx * D;
+    const uint64_t scale_off = slot_idx * (D >> 5);
+
+    mtp_write_kv_vec(k_base + (size_t)m * k_stride, k_cache, k_scale_cache, elem_off, scale_off, D, kv_fp8);
+    mtp_write_kv_vec(v_base + (size_t)m * v_stride, v_cache, v_scale_cache, elem_off, scale_off, D, kv_fp8);
+
+    if (idx_k_base != nullptr && idx_k_cache != nullptr && idx_dim > 0u) {
+        const uint64_t idx_elem_off  = slot_idx * idx_dim;
+        const uint64_t idx_scale_off = slot_idx * (idx_dim >> 5);
+        mtp_write_kv_vec(idx_k_base + (size_t)m * idx_dim, idx_k_cache, idx_k_scale,
+                         idx_elem_off, idx_scale_off, idx_dim, idx_fp8);
     }
 }
 
@@ -1452,6 +1510,188 @@ __global__ void __launch_bounds__(256) mtp_embed_enorm_hnorm_concat_u4_kernel(
     }
 }
 
+/* Track 7A: Batched (M CTAs x 256 threads) 1-pass uint4 embed + enorm(e) || hnorm(h) concat
+ * for H <= 4096 (H % 8 == 0, 16B aligned). Handles:
+ *   - Contiguous prefill chunk with cross-chunk d_prev_h carry (m==0 -> d_prev_h, m>0 -> d_h_arr[m-1])
+ *   - Contiguous prefill / verify refresh without carry (d_h_arr[m])
+ *   - Scattered multi-slot AR decode (d_h_arr[d_h_slot_ids[m]])
+ * Zero spills, zero local memory, zero CALL.REL. */
+__global__ void __launch_bounds__(256) mtp_history_embed_enorm_hnorm_concat_u4_kernel(
+    const __nv_bfloat16* __restrict__ table,
+    const int32_t* __restrict__ d_tokens,
+    uint32_t tok_offset,
+    const __nv_bfloat16* __restrict__ d_prev_h,
+    const __nv_bfloat16* __restrict__ d_h_arr,
+    const uint32_t* __restrict__ d_h_slot_ids,
+    const __nv_bfloat16* __restrict__ enorm_w,
+    const __nv_bfloat16* __restrict__ hnorm_w,
+    __nv_bfloat16* __restrict__ out_2h,
+    uint32_t M, uint32_t H, uint32_t V, float eps)
+{
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t vec_h = H >> 3; /* <= 512 */
+    const int32_t  tok   = d_tokens[m + tok_offset];
+    const bool     valid = (tok >= 0 && (uint32_t)tok < V);
+
+    const __nv_bfloat16* h_in = nullptr;
+    if (d_h_slot_ids != nullptr) {
+        h_in = d_h_arr + (size_t)d_h_slot_ids[m] * H;
+    } else if (d_prev_h != nullptr) {
+        h_in = (m == 0u) ? d_prev_h : (d_h_arr + (size_t)(m - 1u) * H);
+    } else {
+        h_in = d_h_arr + (size_t)m * H;
+    }
+
+    const uint4* e_src = valid ? reinterpret_cast<const uint4*>(table + (size_t)tok * H) : nullptr;
+    const uint4* h_src = reinterpret_cast<const uint4*>(h_in);
+
+    uint4 e0 = make_uint4(0u, 0u, 0u, 0u), e1 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 h0 = make_uint4(0u, 0u, 0u, 0u), h1 = make_uint4(0u, 0u, 0u, 0u);
+    float sq_e = 0.0f, sq_h = 0.0f;
+
+    auto acc_sq_u4 = [](const uint4& v, float acc) -> float {
+        const float x0 = bf16x2_lo_f32(v.x), x1 = bf16x2_hi_f32(v.x);
+        const float x2 = bf16x2_lo_f32(v.y), x3 = bf16x2_hi_f32(v.y);
+        const float x4 = bf16x2_lo_f32(v.z), x5 = bf16x2_hi_f32(v.z);
+        const float x6 = bf16x2_lo_f32(v.w), x7 = bf16x2_hi_f32(v.w);
+        acc = fmaf(x0, x0, acc); acc = fmaf(x1, x1, acc);
+        acc = fmaf(x2, x2, acc); acc = fmaf(x3, x3, acc);
+        acc = fmaf(x4, x4, acc); acc = fmaf(x5, x5, acc);
+        acc = fmaf(x6, x6, acc); acc = fmaf(x7, x7, acc);
+        return acc;
+    };
+
+    if (tid < vec_h) {
+        if (valid) e0 = e_src[tid];
+        h0 = h_src[tid];
+        sq_e = acc_sq_u4(e0, sq_e);
+        sq_h = acc_sq_u4(h0, sq_h);
+    }
+    const uint32_t tid2 = tid + 256u;
+    if (tid2 < vec_h) {
+        if (valid) e1 = e_src[tid2];
+        h1 = h_src[tid2];
+        sq_e = acc_sq_u4(e1, sq_e);
+        sq_h = acc_sq_u4(h1, sq_h);
+    }
+
+    sq_e = warp_sum(sq_e);
+    sq_h = warp_sum(sq_h);
+    __shared__ float s_e[8];
+    __shared__ float s_h[8];
+    if ((tid & 31u) == 0u) {
+        s_e[tid >> 5] = sq_e;
+        s_h[tid >> 5] = sq_h;
+    }
+    __syncthreads();
+
+    float tot_e = 0.0f, tot_h = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        tot_e += s_e[w];
+        tot_h += s_h[w];
+    }
+    const float inv_H = fast_rcp_f32((float)H);
+    const float inv_e = rsqrtf(tot_e * inv_H + eps);
+    const float inv_h = rsqrtf(tot_h * inv_H + eps);
+
+    const uint4* ew_src = reinterpret_cast<const uint4*>(enorm_w);
+    const uint4* hw_src = reinterpret_cast<const uint4*>(hnorm_w);
+    uint4*       dst    = reinterpret_cast<uint4*>(out_2h + (size_t)m * (2u * H));
+
+    auto scale_pack_u4 = [](const uint4& x, const uint4& w, float inv) -> uint4 {
+        const uint2 lo = pack_bf16x4(make_float4(
+            bf16x2_lo_f32(x.x) * inv * bf16x2_lo_f32(w.x),
+            bf16x2_hi_f32(x.x) * inv * bf16x2_hi_f32(w.x),
+            bf16x2_lo_f32(x.y) * inv * bf16x2_lo_f32(w.y),
+            bf16x2_hi_f32(x.y) * inv * bf16x2_hi_f32(w.y)));
+        const uint2 hi = pack_bf16x4(make_float4(
+            bf16x2_lo_f32(x.z) * inv * bf16x2_lo_f32(w.z),
+            bf16x2_hi_f32(x.z) * inv * bf16x2_hi_f32(w.z),
+            bf16x2_lo_f32(x.w) * inv * bf16x2_lo_f32(w.w),
+            bf16x2_hi_f32(x.w) * inv * bf16x2_hi_f32(w.w)));
+        return make_uint4(lo.x, lo.y, hi.x, hi.y);
+    };
+
+    if (tid < vec_h) {
+        dst[tid]         = scale_pack_u4(e0, ew_src[tid], inv_e);
+        dst[vec_h + tid] = scale_pack_u4(h0, hw_src[tid], inv_h);
+    }
+    if (tid2 < vec_h) {
+        dst[tid2]         = scale_pack_u4(e1, ew_src[tid2], inv_e);
+        dst[vec_h + tid2] = scale_pack_u4(h1, hw_src[tid2], inv_h);
+    }
+}
+
+/* General 2-pass fallback for arbitrary H (e.g. H > 4096 on 422B Flash or unaligned). */
+__global__ void __launch_bounds__(256) mtp_history_embed_enorm_hnorm_concat_general_kernel(
+    const __nv_bfloat16* __restrict__ table,
+    const int32_t* __restrict__ d_tokens,
+    uint32_t tok_offset,
+    const __nv_bfloat16* __restrict__ d_prev_h,
+    const __nv_bfloat16* __restrict__ d_h_arr,
+    const uint32_t* __restrict__ d_h_slot_ids,
+    const __nv_bfloat16* __restrict__ enorm_w,
+    const __nv_bfloat16* __restrict__ hnorm_w,
+    __nv_bfloat16* __restrict__ out_2h,
+    uint32_t M, uint32_t H, uint32_t V, float eps)
+{
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+
+    const uint32_t tid   = threadIdx.x;
+    const int32_t  tok   = d_tokens[m + tok_offset];
+    const bool     valid = (tok >= 0 && (uint32_t)tok < V);
+
+    const __nv_bfloat16* e_in = valid ? (table + (size_t)tok * H) : nullptr;
+    const __nv_bfloat16* h_in = nullptr;
+    if (d_h_slot_ids != nullptr) {
+        h_in = d_h_arr + (size_t)d_h_slot_ids[m] * H;
+    } else if (d_prev_h != nullptr) {
+        h_in = (m == 0u) ? d_prev_h : (d_h_arr + (size_t)(m - 1u) * H);
+    } else {
+        h_in = d_h_arr + (size_t)m * H;
+    }
+
+    float sq_e = 0.0f, sq_h = 0.0f;
+    for (uint32_t i = tid; i < H; i += 256u) {
+        const float ev = valid ? __bfloat162float(e_in[i]) : 0.0f;
+        const float hv = __bfloat162float(h_in[i]);
+        sq_e = fmaf(ev, ev, sq_e);
+        sq_h = fmaf(hv, hv, sq_h);
+    }
+    sq_e = warp_sum(sq_e);
+    sq_h = warp_sum(sq_h);
+    __shared__ float s_e[8];
+    __shared__ float s_h[8];
+    if ((tid & 31u) == 0u) {
+        s_e[tid >> 5] = sq_e;
+        s_h[tid >> 5] = sq_h;
+    }
+    __syncthreads();
+
+    float tot_e = 0.0f, tot_h = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        tot_e += s_e[w];
+        tot_h += s_h[w];
+    }
+    const float inv_H = fast_rcp_f32((float)H);
+    const float inv_e = rsqrtf(tot_e * inv_H + eps);
+    const float inv_h = rsqrtf(tot_h * inv_H + eps);
+
+    __nv_bfloat16* dst = out_2h + (size_t)m * (2u * H);
+    for (uint32_t i = tid; i < H; i += 256u) {
+        const float ev = valid ? __bfloat162float(e_in[i]) : 0.0f;
+        const float hv = __bfloat162float(h_in[i]);
+        dst[i]     = __float2bfloat16_rn(ev * inv_e * __bfloat162float(enorm_w[i]));
+        dst[H + i] = __float2bfloat16_rn(hv * inv_h * __bfloat162float(hnorm_w[i]));
+    }
+}
+
 /* Fused 1-CTA (256 threads) residual combine + final RMSNorm:
  *   h_new = bf16(h + moe_out), out = RMSNorm(h_new, norm_w, eps).
  * Replaces 2 launches (add_bf16 + rmsnorm) with 1 launch and 0 intermediate writes. */
@@ -2278,6 +2518,226 @@ bool mtp_ensure_lane_mapped(M5MtpModule* mtp, uint32_t lane, uint32_t end_rel_po
     return true;
 }
 
+/* Zero-copy KV-only weight slice from fused qkv_proj (rows [q_dim .. q_dim + 2*D - 1]).
+ * Eliminates 9x wasted Q-projection FLOPs & weight reads during mtp_history prefill & refresh! */
+bool mtp_make_kv_weight_slice(const M5MtpModule* mtp, M5LinearWeight& out_kv) {
+    if (!mtp || !mtp->fused_qkv || !mtp->qkv_proj.data) return false;
+    const uint32_t q_dim   = mtp->num_heads * mtp->head_dim;
+    const uint32_t kv_rows = 2u * mtp->head_dim;
+    const uint32_t cols    = mtp->hidden_size;
+    if (mtp->qkv_proj.rows < q_dim + kv_rows || mtp->qkv_proj.cols != cols) return false;
+
+    const M5LinearWeight& qkv = mtp->qkv_proj;
+    if (qkv.format == M5_WEIGHT_MXFP8 && ((cols % 32u) == 0u) && qkv.scale != nullptr) {
+        out_kv       = qkv;
+        out_kv.rows  = kv_rows;
+        out_kv.data  = static_cast<const uint8_t*>(qkv.data) + (size_t)q_dim * cols;
+        out_kv.scale = qkv.scale + (size_t)q_dim * (cols >> 5);
+        return true;
+    }
+    if (qkv.format == M5_WEIGHT_BF16) {
+        out_kv      = qkv;
+        out_kv.rows = kv_rows;
+        out_kv.data = static_cast<const __nv_bfloat16*>(qkv.data) + (size_t)q_dim * cols;
+        return true;
+    }
+    if (qkv.format == M5_WEIGHT_FP8_TENSOR) {
+        out_kv      = qkv;
+        out_kv.rows = kv_rows;
+        out_kv.data = static_cast<const uint8_t*>(qkv.data) + (size_t)q_dim * cols;
+        return true;
+    }
+    if (qkv.format == M5_WEIGHT_FP8_CHANNEL && qkv.scale_f32 != nullptr) {
+        out_kv           = qkv;
+        out_kv.rows      = kv_rows;
+        out_kv.data      = static_cast<const uint8_t*>(qkv.data) + (size_t)q_dim * cols;
+        out_kv.scale_f32 = qkv.scale_f32 + q_dim;
+        return true;
+    }
+    if (qkv.format == M5_WEIGHT_FP8_BLOCK128 && qkv.scale_f32 != nullptr && ((q_dim % 128u) == 0u)) {
+        out_kv           = qkv;
+        out_kv.rows      = kv_rows;
+        out_kv.data      = static_cast<const uint8_t*>(qkv.data) + (size_t)q_dim * cols;
+        out_kv.scale_f32 = qkv.scale_f32 + (size_t)(q_dim / 128u) * ((cols + 127u) / 128u);
+        return true;
+    }
+    return false;
+}
+
+size_t mtp_kv_bytes_per_token(const M5MtpModule* mtp) {
+    if (!mtp) return 0u;
+    size_t b = 2u * (size_t)mtp->head_dim * (mtp->kv_fp8 ? 1u : 2u);
+    if (mtp->kv_fp8) {
+        b += 2u * (size_t)(mtp->head_dim >> 5) * sizeof(float);
+    }
+    if (mtp->has_indexer && mtp->idx_k_cache != nullptr) {
+        b += (size_t)mtp->idx_head_dim * (mtp->idx_fp8 ? 1u : 2u);
+        if (mtp->idx_fp8) {
+            b += (size_t)(mtp->idx_head_dim >> 5) * sizeof(float);
+        }
+    }
+    return b;
+}
+
+/* Track 7A: Lightweight batched projection-only MTP KV + DSA indexer population:
+ *   (tok, h) -> enorm(emb(tok)) || hnorm(h) -> eh_proj -> input_ln -> kv_proj + idx_k (+ k_norm) -> KV write.
+ * Reuses eng->d_streams and eng->d_moe_routed_in (both strictly dead after trunk layers / before AR decode)
+ * so ZERO extra GPU scratch memory is allocated. */
+void mtp_project_and_write_kv_batch(
+    M5Engine* eng,
+    M5MtpModule* mtp,
+    uint32_t M,
+    const int32_t* d_tokens,
+    uint32_t tok_offset,
+    const __nv_bfloat16* d_prev_h,
+    const __nv_bfloat16* d_h_arr,
+    const uint32_t* d_h_slot_ids,
+    const uint32_t* d_lanes,
+    const uint32_t* d_rel_pos,
+    uint32_t fixed_lane,
+    uint32_t base_rel_pos,
+    cudaStream_t st)
+{
+    if (!eng || !mtp || !mtp->ready || M == 0u || !d_tokens || !d_h_arr) return;
+
+    const M5ModelConfig& c = eng->cfg;
+    const uint32_t H       = mtp->hidden_size;
+    const uint32_t D       = mtp->head_dim;
+    const uint32_t q_dim   = mtp->num_heads * D;
+    const bool sdsa_enabled = (mtp->idx_topk > 0u && c.index_topk > 0u && !eng->opts.disable_sdsa);
+    const bool use_indexer  = (sdsa_enabled && mtp->has_indexer && mtp->idx_k_cache != nullptr);
+
+    M5LinearWeight kv_slice{};
+    const bool use_kv_slice = mtp_make_kv_weight_slice(mtp, kv_slice);
+    const uint32_t kv_out_cols = use_kv_slice
+        ? (2u * D)
+        : (mtp->fused_qkv ? (q_dim + 2u * D) : (2u * D));
+
+    auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
+
+    const size_t per_tok_a = (size_t)(2u * H) * sizeof(__nv_bfloat16);
+    const size_t per_tok_b = (size_t)(H + kv_out_cols + (use_indexer ? mtp->idx_head_dim : 0u)) * sizeof(__nv_bfloat16);
+    const size_t per_tok   = std::max(per_tok_a, per_tok_b);
+
+    uint32_t max_tile = 0u;
+    if (eng->d_streams && eng->d_moe_routed_in && eng->d_streams_bytes > 768u && per_tok > 0u) {
+        const size_t fit = (eng->d_streams_bytes - 768u) / per_tok;
+        max_tile = (uint32_t)std::min<size_t>(fit, eng->max_work_tokens);
+    }
+    const bool use_engine_scratch = (max_tile >= 1u);
+    const uint32_t tile_cap       = use_engine_scratch ? max_tile : 1u;
+
+    uint32_t t0 = 0u;
+    while (t0 < M) {
+        const uint32_t cur = std::min(M - t0, tile_cap);
+
+        __nv_bfloat16* d_eh_2h  = nullptr;
+        __nv_bfloat16* d_h_buf  = nullptr;
+        __nv_bfloat16* d_x_norm = nullptr;
+        __nv_bfloat16* d_kv_buf = nullptr;
+        __nv_bfloat16* d_idx_k  = nullptr;
+
+        if (use_engine_scratch) {
+            uint8_t* s_base = static_cast<uint8_t*>(eng->d_streams);
+            d_eh_2h  = reinterpret_cast<__nv_bfloat16*>(s_base);
+            d_h_buf  = eng->d_moe_routed_in;
+            size_t off = 0u;
+            d_x_norm = reinterpret_cast<__nv_bfloat16*>(s_base + off);
+            off = align256(off + (size_t)cur * H * sizeof(__nv_bfloat16));
+            d_kv_buf = reinterpret_cast<__nv_bfloat16*>(s_base + off);
+            off = align256(off + (size_t)cur * kv_out_cols * sizeof(__nv_bfloat16));
+            d_idx_k  = use_indexer ? reinterpret_cast<__nv_bfloat16*>(s_base + off) : nullptr;
+        } else {
+            d_eh_2h  = mtp->d_eh_2h;
+            d_h_buf  = mtp->d_h;
+            d_x_norm = mtp->d_x_norm;
+            d_kv_buf = mtp->d_qkv_buf;
+            d_idx_k  = use_indexer ? mtp->d_idx_k : nullptr;
+        }
+
+        const __nv_bfloat16* tile_prev_h  = (t0 == 0u) ? d_prev_h : nullptr;
+        const __nv_bfloat16* tile_h_arr   = d_h_arr;
+        const uint32_t*      tile_h_slots = d_h_slot_ids ? (d_h_slot_ids + t0) : nullptr;
+        if (t0 > 0u && d_h_slot_ids == nullptr) {
+            const size_t h_off = (d_prev_h != nullptr) ? (size_t)(t0 - 1u) : (size_t)t0;
+            tile_h_arr = d_h_arr + h_off * H;
+        }
+
+        const bool fast_u4 =
+            ((H & 7u) == 0u) && (H <= 4096u) &&
+            ((((uintptr_t)eng->embed_tokens | (uintptr_t)tile_h_arr |
+               (uintptr_t)mtp->enorm_w | (uintptr_t)mtp->hnorm_w |
+               (uintptr_t)d_eh_2h | (tile_prev_h ? (uintptr_t)tile_prev_h : 0u)) & 15u) == 0u);
+        if (fast_u4) {
+            mtp_history_embed_enorm_hnorm_concat_u4_kernel<<<cur, 256u, 0, st>>>(
+                eng->embed_tokens, d_tokens + t0, tok_offset,
+                tile_prev_h, tile_h_arr, tile_h_slots,
+                mtp->enorm_w, mtp->hnorm_w, d_eh_2h,
+                cur, H, mtp->vocab_size, mtp->rms_eps);
+        } else {
+            mtp_history_embed_enorm_hnorm_concat_general_kernel<<<cur, 256u, 0, st>>>(
+                eng->embed_tokens, d_tokens + t0, tok_offset,
+                tile_prev_h, tile_h_arr, tile_h_slots,
+                mtp->enorm_w, mtp->hnorm_w, d_eh_2h,
+                cur, H, mtp->vocab_size, mtp->rms_eps);
+        }
+
+        launch_linear_bf16(d_eh_2h, mtp->eh_proj, d_h_buf, cur, false, st);
+        launch_rmsnorm_bf16(d_h_buf, mtp->input_ln_w, d_x_norm, cur, H, mtp->rms_eps, st);
+
+        const __nv_bfloat16* k_base   = nullptr;
+        const __nv_bfloat16* v_base   = nullptr;
+        uint32_t             k_stride = D;
+        uint32_t             v_stride = D;
+        if (use_kv_slice) {
+            launch_linear_bf16(d_x_norm, kv_slice, d_kv_buf, cur, false, st);
+            k_base   = d_kv_buf;
+            v_base   = d_kv_buf + D;
+            k_stride = 2u * D;
+            v_stride = 2u * D;
+        } else if (mtp->fused_qkv) {
+            launch_linear_bf16(d_x_norm, mtp->qkv_proj, d_kv_buf, cur, false, st);
+            k_base   = d_kv_buf + q_dim;
+            v_base   = d_kv_buf + q_dim + D;
+            k_stride = q_dim + 2u * D;
+            v_stride = q_dim + 2u * D;
+        } else {
+            __nv_bfloat16* d_k_tmp = d_kv_buf;
+            __nv_bfloat16* d_v_tmp = d_kv_buf + (size_t)cur * D;
+            launch_linear_bf16(d_x_norm, mtp->k_proj, d_k_tmp, cur, false, st);
+            launch_linear_bf16(d_x_norm, mtp->v_proj, d_v_tmp, cur, false, st);
+            k_base   = d_k_tmp;
+            v_base   = d_v_tmp;
+            k_stride = D;
+            v_stride = D;
+        }
+
+        if (use_indexer) {
+            launch_linear_bf16(d_x_norm, mtp->idx_k_proj, d_idx_k, cur, false, st);
+            if (mtp->idx_multi_head && mtp->idx_k_norm_w) {
+                launch_layernorm_bf16(d_idx_k, mtp->idx_k_norm_w, mtp->idx_k_norm_b,
+                                      d_idx_k, cur, mtp->idx_head_dim, mtp->idx_norm_eps, st);
+            }
+        }
+
+        mtp_kv_write_batch_kernel<<<cur, 256u, 0, st>>>(
+            k_base, k_stride, v_base, v_stride,
+            use_indexer ? d_idx_k : nullptr,
+            mtp->k_cache, mtp->v_cache,
+            mtp->kv_fp8 ? mtp->k_scale_cache : nullptr,
+            mtp->kv_fp8 ? mtp->v_scale_cache : nullptr,
+            use_indexer ? mtp->idx_k_cache : nullptr,
+            (use_indexer && mtp->idx_fp8) ? mtp->idx_k_scale : nullptr,
+            d_lanes   ? (d_lanes + t0)   : nullptr,
+            d_rel_pos ? (d_rel_pos + t0) : nullptr,
+            fixed_lane, base_rel_pos + t0,
+            cur, mtp->max_ctx, D, mtp->idx_head_dim,
+            mtp->kv_fp8, mtp->idx_fp8);
+
+        t0 += cur;
+    }
+}
+
 /* ============================================================================
  * 5. Unified Single-Step MTP Forward (Dense & Sparse DSA, BF16 & FP8 KV/Idx,
  *    16-Head MQA Split-K, Fused QKV, Fork-Join Routed + Shared MoE Overlap)
@@ -2725,6 +3185,10 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
 
     bool draft_on_device_unsynced = false;
     bool used_fast_stoch_draft    = false;
+    bool mtp_draft_ran            = false;
+    uint32_t draft_lane           = 0u;
+    uint32_t draft_base_rel_pos   = 0u;
+    uint32_t draft_mtp_base_pos   = (pre_pos > 0u) ? (pre_pos - 1u) : 0u;
     const bool is_minp_only_stoch =
         !is_greedy &&
         (sp_in.presence_penalty == 0.0f) &&
@@ -2738,15 +3202,23 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
 
     if (!used_suffix && allow_mtp) {
         const uint32_t H = mtp->hidden_size;
-        const uint32_t m_pos = mtp->slot_pos[sess];
+        const uint32_t mtp_base_pos = draft_mtp_base_pos;
 
-        /* 0-based relative KV indexing + dynamic free-lane VmmSlab demand-paging */
+        /* 0-based relative KV indexing + dynamic free-lane VmmSlab demand-paging.
+         * Track 7A: MTP position p pairs (h_p, tok_{p+1}), so after prefill of L tokens
+         * MTP KV holds [kv_start .. L-2] and draft d=0 writes at mtp_base_pos = L-1! */
         uint32_t eff_kv_start = mtp->slot_kv_start[sess];
-        if (eff_kv_start == UINT32_MAX || m_pos < eff_kv_start) {
-            eff_kv_start = m_pos;
+        const bool kv_contiguous =
+            (eff_kv_start != UINT32_MAX) &&
+            (eff_kv_start <= mtp_base_pos) &&
+            (mtp->slot_kv_end[sess] == mtp_base_pos) &&
+            (mtp->slot_to_lane[sess] >= 0);
+        if (!kv_contiguous) {
+            eff_kv_start = mtp_base_pos;
             mtp->slot_kv_start[sess] = eff_kv_start;
+            mtp->slot_kv_end[sess]   = eff_kv_start;
         }
-        const uint32_t base_rel_pos = m_pos - eff_kv_start;
+        const uint32_t base_rel_pos = mtp_base_pos - eff_kv_start;
         if (base_rel_pos + kd > mtp->max_ctx) {
             /* Guard against rel_pos overflow */
             kd = (base_rel_pos < mtp->max_ctx) ? (mtp->max_ctx - base_rel_pos) : 0u;
@@ -2755,6 +3227,8 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         if (kd > 0u && !mtp_ensure_lane_mapped(mtp, lane, base_rel_pos + kd, st)) {
             return false;
         }
+        draft_lane         = lane;
+        draft_base_rel_pos = base_rel_pos;
 
         const bool sdsa_enabled = (mtp->idx_topk > 0u && eng->cfg.index_topk > 0u && !eng->opts.disable_sdsa);
         const bool use_indexer  = (sdsa_enabled && mtp->has_indexer && mtp->idx_k_cache != nullptr);
@@ -2888,6 +3362,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                 }
             }
         }
+        mtp_draft_ran = (actual_kd > 0u);
     }
 
     if (actual_kd == 0u) {
@@ -3079,8 +3554,65 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         eng->sess_pos[sess] = pre_pos + accepted_in_len;
     }
 
-    /* Update last accepted hidden state + last logits + MTP pos (exact from d_v_hidden[n_acc]) */
+    /* 4b. Track 7A: True-Trunk h_final Verify Refresh for accepted MTP KV + DSA indexer positions!
+     *   - Draft d=0 already wrote mtp_base_pos = pre_pos - 1 using TRUE (slot_hidden[sess], cur_tok).
+     *   - Draft d=1..n_acc-1 used draft-approximated hidden states (and d=n_acc for full-accept was
+     *     not yet written). Overwrite/populate [draft_base_rel_pos + 1 .. draft_base_rel_pos + n_acc]
+     *     with true trunk (d_v_hidden[0..n_acc-1], d_draft_seq[1..n_acc]) so MTP KV stays 100% drift-free! */
     const uint32_t H = mtp->hidden_size;
+    if (mtp_draft_ran) {
+        if (n_acc > 0u) {
+            const uint32_t refresh_end_rel = draft_base_rel_pos + 1u + n_acc;
+            if (refresh_end_rel <= mtp->max_ctx &&
+                mtp_ensure_lane_mapped(mtp, draft_lane, refresh_end_rel, st)) {
+                mtp_project_and_write_kv_batch(
+                    eng, mtp, n_acc,
+                    mtp->d_draft_seq + 1u, 0u,
+                    nullptr, d_v_hidden, nullptr,
+                    nullptr, nullptr,
+                    draft_lane, draft_base_rel_pos + 1u, st);
+                mtp->slot_kv_end[sess] = draft_mtp_base_pos + 1u + n_acc;
+            } else {
+                mtp->slot_kv_start[sess] = UINT32_MAX;
+                mtp->slot_kv_end[sess]   = 0u;
+                mtp_release_slot_lane(mtp, sess);
+            }
+        } else {
+            mtp->slot_kv_end[sess] = draft_mtp_base_pos + 1u;
+        }
+    } else if (used_suffix && pre_pos > 0u) {
+        const uint32_t s_start = mtp->slot_kv_start[sess];
+        const bool s_contig =
+            (s_start != UINT32_MAX) &&
+            (s_start <= draft_mtp_base_pos) &&
+            (mtp->slot_kv_end[sess] == draft_mtp_base_pos) &&
+            (mtp->slot_to_lane[sess] >= 0);
+        if (s_contig) {
+            const uint32_t s_lane = (uint32_t)mtp->slot_to_lane[sess];
+            const uint32_t rel0   = draft_mtp_base_pos - s_start;
+            const uint32_t m_cnt  = 1u + n_acc;
+            if (rel0 + m_cnt <= mtp->max_ctx && mtp_ensure_lane_mapped(mtp, s_lane, rel0 + m_cnt, st)) {
+                int32_t suf_toks[8]{};
+                suf_toks[0] = cur_tok;
+                for (uint32_t j = 0u; j < n_acc; ++j) suf_toks[1u + j] = out_tokens[j];
+                cudaMemcpyAsync(mtp->d_draft_seq, suf_toks, m_cnt * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st);
+                mtp_project_and_write_kv_batch(
+                    eng, mtp, m_cnt,
+                    mtp->d_draft_seq, 0u,
+                    mtp->slot_hidden + (size_t)sess * H, d_v_hidden, nullptr,
+                    nullptr, nullptr,
+                    s_lane, rel0, st);
+                mtp->slot_kv_end[sess] = draft_mtp_base_pos + m_cnt;
+            } else {
+                mtp->slot_kv_start[sess] = UINT32_MAX;
+                mtp->slot_kv_end[sess]   = 0u;
+                mtp_release_slot_lane(mtp, sess);
+            }
+        }
+    }
+
+    /* Update last accepted hidden state + last logits + MTP pos (exact from d_v_hidden[n_acc]) */
     const __nv_bfloat16* d_last_h = d_v_hidden + (size_t)(accepted_in_len - 1u) * H;
     cudaMemcpyAsync(eng->d_slot_hidden + (size_t)sess * H, d_last_h, H * sizeof(__nv_bfloat16),
                     cudaMemcpyDeviceToDevice, st);
@@ -3866,6 +4398,38 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     mtp->d_target_argmax      = mtp->alloc_gpu<int32_t>(4u);
     mtp->d_res_blk_sum        = mtp->alloc_gpu<float>(M5MtpModule::STOCH_GRID);
     mtp->d_stoch_out          = mtp->alloc_gpu<int32_t>(8u);
+    mtp->d_ar_toks            = mtp->alloc_gpu<int32_t>(mtp->max_batch);
+    mtp->d_ar_slots           = mtp->alloc_gpu<uint32_t>(mtp->max_batch);
+    mtp->d_ar_lanes           = mtp->alloc_gpu<uint32_t>(mtp->max_batch);
+    mtp->d_ar_rel_pos         = mtp->alloc_gpu<uint32_t>(mtp->max_batch);
+    if (cudaMallocHost(&mtp->h_ar_toks, (size_t)mtp->max_batch * sizeof(int32_t)) != cudaSuccess) {
+        cudaGetLastError();
+        mtp->h_ar_toks = nullptr;
+    } else {
+        std::memset(mtp->h_ar_toks, 0, (size_t)mtp->max_batch * sizeof(int32_t));
+    }
+    if (cudaMallocHost(&mtp->h_ar_slots, (size_t)mtp->max_batch * sizeof(uint32_t)) != cudaSuccess) {
+        cudaGetLastError();
+        mtp->h_ar_slots = nullptr;
+    } else {
+        std::memset(mtp->h_ar_slots, 0, (size_t)mtp->max_batch * sizeof(uint32_t));
+    }
+    if (cudaMallocHost(&mtp->h_ar_lanes, (size_t)mtp->max_batch * sizeof(uint32_t)) != cudaSuccess) {
+        cudaGetLastError();
+        mtp->h_ar_lanes = nullptr;
+    } else {
+        std::memset(mtp->h_ar_lanes, 0, (size_t)mtp->max_batch * sizeof(uint32_t));
+    }
+    if (cudaMallocHost(&mtp->h_ar_rel_pos, (size_t)mtp->max_batch * sizeof(uint32_t)) != cudaSuccess) {
+        cudaGetLastError();
+        mtp->h_ar_rel_pos = nullptr;
+    } else {
+        std::memset(mtp->h_ar_rel_pos, 0, (size_t)mtp->max_batch * sizeof(uint32_t));
+    }
+    if (mtp->d_ar_toks)    cudaMemset(mtp->d_ar_toks,    0, (size_t)mtp->max_batch * sizeof(int32_t));
+    if (mtp->d_ar_slots)   cudaMemset(mtp->d_ar_slots,   0, (size_t)mtp->max_batch * sizeof(uint32_t));
+    if (mtp->d_ar_lanes)   cudaMemset(mtp->d_ar_lanes,   0, (size_t)mtp->max_batch * sizeof(uint32_t));
+    if (mtp->d_ar_rel_pos) cudaMemset(mtp->d_ar_rel_pos, 0, (size_t)mtp->max_batch * sizeof(uint32_t));
     if (cudaMallocHost(&mtp->h_mtp_meta, 4u * sizeof(uint32_t)) != cudaSuccess) {
         cudaGetLastError();
         mtp->h_mtp_meta = nullptr;
@@ -3995,6 +4559,7 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     }
     mtp->slot_pos.assign(mtp->max_batch, 0u);
     mtp->slot_kv_start.assign(mtp->max_batch, UINT32_MAX);
+    mtp->slot_kv_end.assign(mtp->max_batch, 0u);
     mtp->slot_to_lane.assign(mtp->max_batch, -1);
     mtp->lane_in_use.assign(mtp->max_batch, 0u);
     mtp->accept_ema.assign(mtp->max_batch, 0.75f);
@@ -4030,6 +4595,10 @@ void m5_mtp_destroy(M5MtpModule* mtp) {
     if (mtp->h_verify_toks) { cudaFreeHost(mtp->h_verify_toks); mtp->h_verify_toks = nullptr; }
     if (mtp->h_draft_sps)   { cudaFreeHost(mtp->h_draft_sps);   mtp->h_draft_sps   = nullptr; }
     if (mtp->h_stoch_out)   { cudaFreeHost(mtp->h_stoch_out);   mtp->h_stoch_out   = nullptr; }
+    if (mtp->h_ar_toks)     { cudaFreeHost(mtp->h_ar_toks);     mtp->h_ar_toks     = nullptr; }
+    if (mtp->h_ar_slots)    { cudaFreeHost(mtp->h_ar_slots);    mtp->h_ar_slots    = nullptr; }
+    if (mtp->h_ar_lanes)    { cudaFreeHost(mtp->h_ar_lanes);    mtp->h_ar_lanes    = nullptr; }
+    if (mtp->h_ar_rel_pos)  { cudaFreeHost(mtp->h_ar_rel_pos);  mtp->h_ar_rel_pos  = nullptr; }
     for (const M5MtpModule::GpuAlloc& a : mtp->gpu_allocs) {
         if (!a.ptr) continue;
         if (a.dev != 0) cudaSetDevice(a.dev);
@@ -4095,10 +4664,19 @@ void m5_mtp_note_ar_decode_slots(M5MtpModule* mtp, uint32_t B,
     for (uint32_t b = 0u; b < B; ++b) {
         const uint32_t s = slot_ids[b];
         if (s < mtp->max_batch) {
-            mtp->slot_pos[s]      = new_positions[b];
-            /* AR decode does not populate MTP's own KV cache; reset kv_start & release VMM lane. */
-            mtp->slot_kv_start[s] = UINT32_MAX;
-            mtp_release_slot_lane(mtp, s);
+            const uint32_t np = new_positions[b];
+            mtp->slot_pos[s] = np;
+            /* Preserve MTP KV history if m5_mtp_ingest_ar_decode_slots populated up to np - 1;
+             * otherwise safely invalidate so we never read stale/unwritten positions. */
+            const bool synced = (np > 0u) &&
+                                (mtp->slot_kv_start[s] != UINT32_MAX) &&
+                                (mtp->slot_kv_end[s] == np - 1u) &&
+                                (mtp->slot_to_lane[s] >= 0);
+            if (!synced) {
+                mtp->slot_kv_start[s] = UINT32_MAX;
+                mtp->slot_kv_end[s]   = 0u;
+                mtp_release_slot_lane(mtp, s);
+            }
         }
     }
 }
@@ -4116,6 +4694,7 @@ void m5_mtp_reset_slot(M5MtpModule* mtp, uint32_t sess) {
     if (!mtp || sess >= mtp->max_batch) return;
     mtp->slot_pos[sess]      = 0u;
     mtp->slot_kv_start[sess] = UINT32_MAX;
+    mtp->slot_kv_end[sess]   = 0u;
     mtp->accept_ema[sess]    = 0.75f;
     mtp_release_slot_lane(mtp, sess);
     /* Never touch unmapped VmmSlab KV/indexer pages on reset: 0-based rel_pos guarantees
@@ -4158,7 +4737,148 @@ bool m5_mtp_restore_slot_state(M5MtpModule* mtp, uint32_t sess,
     cudaStreamSynchronize(mtp->stream);
     mtp->slot_pos[sess]      = restored_pos;
     mtp->slot_kv_start[sess] = UINT32_MAX;
+    mtp->slot_kv_end[sess]   = 0u;
     mtp_release_slot_lane(mtp, sess);
+    return true;
+}
+
+bool m5_mtp_save_slot_kv_history(const M5MtpModule* mtp, uint32_t sess,
+                                 uint32_t& out_kv_start, uint32_t& out_kv_end,
+                                 std::vector<uint8_t>& out_kv_bytes) {
+    out_kv_start = UINT32_MAX;
+    out_kv_end   = 0u;
+    out_kv_bytes.clear();
+    if (!mtp || !mtp->ready || sess >= mtp->max_batch) return false;
+
+    const uint32_t ks   = mtp->slot_kv_start[sess];
+    const uint32_t ke   = mtp->slot_kv_end[sess];
+    const int32_t  lane = mtp->slot_to_lane[sess];
+    if (ks == UINT32_MAX || ke <= ks || lane < 0) {
+        if (out_kv_bytes.capacity() > (1u << 20)) out_kv_bytes.shrink_to_fit();
+        return true;
+    }
+
+    const uint32_t kv_len = ke - ks;
+    if (kv_len > mtp->max_ctx) return false;
+
+    const size_t per_tok = mtp_kv_bytes_per_token(mtp);
+    const size_t total_b = (size_t)kv_len * per_tok;
+    out_kv_bytes.resize(total_b);
+
+    const uint64_t slot_base = (uint64_t)(uint32_t)lane * mtp->max_ctx;
+    const size_t   kv_elem_b = mtp->kv_fp8 ? 1u : 2u;
+    const size_t   kv_b      = (size_t)kv_len * mtp->head_dim * kv_elem_b;
+    const size_t   kv_sc_b   = mtp->kv_fp8 ? ((size_t)kv_len * (mtp->head_dim >> 5) * sizeof(float)) : 0u;
+    const bool     has_idx   = (mtp->has_indexer && mtp->idx_k_cache != nullptr);
+    const size_t   idx_elem_b = mtp->idx_fp8 ? 1u : 2u;
+    const size_t   idx_b     = has_idx ? ((size_t)kv_len * mtp->idx_head_dim * idx_elem_b) : 0u;
+    const size_t   idx_sc_b  = (has_idx && mtp->idx_fp8)
+                                   ? ((size_t)kv_len * (mtp->idx_head_dim >> 5) * sizeof(float))
+                                   : 0u;
+
+    uint8_t* dst = out_kv_bytes.data();
+    cudaMemcpyAsync(dst, static_cast<const uint8_t*>(mtp->k_cache) + slot_base * mtp->head_dim * kv_elem_b,
+                    kv_b, cudaMemcpyDeviceToHost, mtp->stream);
+    dst += kv_b;
+    cudaMemcpyAsync(dst, static_cast<const uint8_t*>(mtp->v_cache) + slot_base * mtp->head_dim * kv_elem_b,
+                    kv_b, cudaMemcpyDeviceToHost, mtp->stream);
+    dst += kv_b;
+    if (kv_sc_b > 0u) {
+        cudaMemcpyAsync(dst, reinterpret_cast<const uint8_t*>(mtp->k_scale_cache + slot_base * (mtp->head_dim >> 5)),
+                        kv_sc_b, cudaMemcpyDeviceToHost, mtp->stream);
+        dst += kv_sc_b;
+        cudaMemcpyAsync(dst, reinterpret_cast<const uint8_t*>(mtp->v_scale_cache + slot_base * (mtp->head_dim >> 5)),
+                        kv_sc_b, cudaMemcpyDeviceToHost, mtp->stream);
+        dst += kv_sc_b;
+    }
+    if (idx_b > 0u) {
+        cudaMemcpyAsync(dst, static_cast<const uint8_t*>(mtp->idx_k_cache) + slot_base * mtp->idx_head_dim * idx_elem_b,
+                        idx_b, cudaMemcpyDeviceToHost, mtp->stream);
+        dst += idx_b;
+    }
+    if (idx_sc_b > 0u) {
+        cudaMemcpyAsync(dst, reinterpret_cast<const uint8_t*>(mtp->idx_k_scale + slot_base * (mtp->idx_head_dim >> 5)),
+                        idx_sc_b, cudaMemcpyDeviceToHost, mtp->stream);
+        dst += idx_sc_b;
+    }
+    if (cudaStreamSynchronize(mtp->stream) != cudaSuccess) {
+        out_kv_bytes.clear();
+        return false;
+    }
+    out_kv_start = ks;
+    out_kv_end   = ke;
+    return true;
+}
+
+bool m5_mtp_restore_slot_kv_history(M5MtpModule* mtp, uint32_t sess,
+                                    uint32_t kv_start, uint32_t kv_end,
+                                    const void* kv_bytes, size_t kv_nbytes,
+                                    uint32_t restored_pos) {
+    if (!mtp || !mtp->ready || sess >= mtp->max_batch) return false;
+    if (kv_start == UINT32_MAX || kv_end <= kv_start || !kv_bytes || kv_nbytes == 0u ||
+        kv_end > restored_pos) {
+        mtp->slot_kv_start[sess] = UINT32_MAX;
+        mtp->slot_kv_end[sess]   = 0u;
+        mtp_release_slot_lane(mtp, sess);
+        return true;
+    }
+
+    const uint32_t kv_len  = kv_end - kv_start;
+    const size_t   per_tok = mtp_kv_bytes_per_token(mtp);
+    if (kv_len > mtp->max_ctx || kv_nbytes != (size_t)kv_len * per_tok) {
+        mtp->slot_kv_start[sess] = UINT32_MAX;
+        mtp->slot_kv_end[sess]   = 0u;
+        mtp_release_slot_lane(mtp, sess);
+        return true;
+    }
+
+    const uint32_t lane = mtp_acquire_slot_lane(mtp, sess);
+    if (!mtp_ensure_lane_mapped(mtp, lane, kv_len, mtp->stream)) {
+        mtp->slot_kv_start[sess] = UINT32_MAX;
+        mtp->slot_kv_end[sess]   = 0u;
+        mtp_release_slot_lane(mtp, sess);
+        return false;
+    }
+
+    const uint64_t slot_base  = (uint64_t)lane * mtp->max_ctx;
+    const size_t   kv_elem_b  = mtp->kv_fp8 ? 1u : 2u;
+    const size_t   kv_b       = (size_t)kv_len * mtp->head_dim * kv_elem_b;
+    const size_t   kv_sc_b    = mtp->kv_fp8 ? ((size_t)kv_len * (mtp->head_dim >> 5) * sizeof(float)) : 0u;
+    const bool     has_idx    = (mtp->has_indexer && mtp->idx_k_cache != nullptr);
+    const size_t   idx_elem_b = mtp->idx_fp8 ? 1u : 2u;
+    const size_t   idx_b      = has_idx ? ((size_t)kv_len * mtp->idx_head_dim * idx_elem_b) : 0u;
+    const size_t   idx_sc_b   = (has_idx && mtp->idx_fp8)
+                                    ? ((size_t)kv_len * (mtp->idx_head_dim >> 5) * sizeof(float))
+                                    : 0u;
+
+    const uint8_t* src = static_cast<const uint8_t*>(kv_bytes);
+    cudaMemcpyAsync(static_cast<uint8_t*>(mtp->k_cache) + slot_base * mtp->head_dim * kv_elem_b,
+                    src, kv_b, cudaMemcpyHostToDevice, mtp->stream);
+    src += kv_b;
+    cudaMemcpyAsync(static_cast<uint8_t*>(mtp->v_cache) + slot_base * mtp->head_dim * kv_elem_b,
+                    src, kv_b, cudaMemcpyHostToDevice, mtp->stream);
+    src += kv_b;
+    if (kv_sc_b > 0u) {
+        cudaMemcpyAsync(reinterpret_cast<uint8_t*>(mtp->k_scale_cache + slot_base * (mtp->head_dim >> 5)),
+                        src, kv_sc_b, cudaMemcpyHostToDevice, mtp->stream);
+        src += kv_sc_b;
+        cudaMemcpyAsync(reinterpret_cast<uint8_t*>(mtp->v_scale_cache + slot_base * (mtp->head_dim >> 5)),
+                        src, kv_sc_b, cudaMemcpyHostToDevice, mtp->stream);
+        src += kv_sc_b;
+    }
+    if (idx_b > 0u) {
+        cudaMemcpyAsync(static_cast<uint8_t*>(mtp->idx_k_cache) + slot_base * mtp->idx_head_dim * idx_elem_b,
+                        src, idx_b, cudaMemcpyHostToDevice, mtp->stream);
+        src += idx_b;
+    }
+    if (idx_sc_b > 0u) {
+        cudaMemcpyAsync(reinterpret_cast<uint8_t*>(mtp->idx_k_scale + slot_base * (mtp->idx_head_dim >> 5)),
+                        src, idx_sc_b, cudaMemcpyHostToDevice, mtp->stream);
+        src += idx_sc_b;
+    }
+
+    mtp->slot_kv_start[sess] = kv_start;
+    mtp->slot_kv_end[sess]   = kv_end;
     return true;
 }
 
@@ -4169,7 +4889,149 @@ void m5_mtp_update_slot_hidden(M5MtpModule* mtp, uint32_t sess, const void* d_hi
                     cudaMemcpyDeviceToDevice, mtp->stream);
     mtp->slot_pos[sess]      = pos;
     mtp->slot_kv_start[sess] = UINT32_MAX;
+    mtp->slot_kv_end[sess]   = 0u;
     mtp_release_slot_lane(mtp, sess);
+}
+
+bool m5_mtp_ingest_prefill_chunk(M5Engine* eng, M5MtpModule* mtp, uint32_t sess,
+                                 uint32_t start_pos, const int32_t* d_tokens,
+                                 const __nv_bfloat16* d_final_hidden, uint32_t T) {
+    if (!eng || !mtp || !mtp->ready || sess >= mtp->max_batch || !d_tokens || !d_final_hidden || T == 0u) {
+        return false;
+    }
+    cudaStream_t st = eng->stream;
+    const uint32_t H = mtp->hidden_size;
+
+    /* Check if carried slot_hidden[sess] holds h_{start_pos - 1} for cross-chunk boundary pairing. */
+    const bool     has_prev_h    = (start_pos > 0u) && (mtp->slot_pos[sess] == start_pos);
+    const uint32_t M             = has_prev_h ? T : ((T > 1u) ? (T - 1u) : 0u);
+    const uint32_t mtp_pos_start = has_prev_h ? (start_pos - 1u) : start_pos;
+
+    if (M > 0u) {
+        const bool kv_contig =
+            (mtp->slot_kv_start[sess] != UINT32_MAX) &&
+            (mtp->slot_kv_start[sess] <= mtp_pos_start) &&
+            (mtp->slot_kv_end[sess] == mtp_pos_start) &&
+            (mtp->slot_to_lane[sess] >= 0);
+        if (!kv_contig) {
+            mtp->slot_kv_start[sess] = mtp_pos_start;
+            mtp->slot_kv_end[sess]   = mtp_pos_start;
+        }
+        const uint32_t rel_start = mtp_pos_start - mtp->slot_kv_start[sess];
+        const uint32_t rel_end   = rel_start + M;
+        const uint32_t lane      = mtp_acquire_slot_lane(mtp, sess);
+        if (rel_end <= mtp->max_ctx && mtp_ensure_lane_mapped(mtp, lane, rel_end, st)) {
+            mtp_project_and_write_kv_batch(
+                eng, mtp, M,
+                d_tokens, has_prev_h ? 0u : 1u,
+                has_prev_h ? (mtp->slot_hidden + (size_t)sess * H) : nullptr,
+                d_final_hidden, nullptr,
+                nullptr, nullptr,
+                lane, rel_start, st);
+            mtp->slot_kv_end[sess] = mtp_pos_start + M;
+        } else {
+            mtp->slot_kv_start[sess] = UINT32_MAX;
+            mtp->slot_kv_end[sess]   = 0u;
+            mtp_release_slot_lane(mtp, sess);
+        }
+    } else if (start_pos == 0u) {
+        /* 1-token cold prefill chunk: no MTP pair yet, carry h_0 for chunk 2 / first draft. */
+        mtp->slot_kv_start[sess] = UINT32_MAX;
+        mtp->slot_kv_end[sess]   = 0u;
+        mtp_release_slot_lane(mtp, sess);
+    }
+
+    /* Carry h_{start_pos + T - 1} for next chunk boundary or first MTP draft d=0. */
+    cudaMemcpyAsync(mtp->slot_hidden + (size_t)sess * H,
+                    d_final_hidden + (size_t)(T - 1u) * H,
+                    (size_t)H * sizeof(__nv_bfloat16),
+                    cudaMemcpyDeviceToDevice, st);
+    mtp->slot_pos[sess] = start_pos + T;
+    return true;
+}
+
+bool m5_mtp_ingest_ar_decode_slots(M5Engine* eng, M5MtpModule* mtp, uint32_t B,
+                                   const uint32_t* slot_ids,
+                                   const uint32_t* pre_positions,
+                                   const int32_t* input_tokens) {
+    if (!eng || !mtp || !mtp->ready || B == 0u || !slot_ids || !pre_positions || !input_tokens) {
+        return true;
+    }
+    if (!mtp->d_ar_toks || !mtp->d_ar_slots || !mtp->d_ar_lanes || !mtp->d_ar_rel_pos) {
+        return true;
+    }
+
+    cudaStream_t st = eng->stream;
+    std::vector<int32_t>  fb_toks;
+    std::vector<uint32_t> fb_slots, fb_lanes, fb_rels;
+    int32_t*  h_toks  = mtp->h_ar_toks;
+    uint32_t* h_slots = mtp->h_ar_slots;
+    uint32_t* h_lanes = mtp->h_ar_lanes;
+    uint32_t* h_rels  = mtp->h_ar_rel_pos;
+    const bool use_pinned = (h_toks && h_slots && h_lanes && h_rels);
+    if (!use_pinned) {
+        fb_toks.resize(B);
+        fb_slots.resize(B);
+        fb_lanes.resize(B);
+        fb_rels.resize(B);
+        h_toks  = fb_toks.data();
+        h_slots = fb_slots.data();
+        h_lanes = fb_lanes.data();
+        h_rels  = fb_rels.data();
+    }
+
+    uint32_t M_act = 0u;
+    for (uint32_t b = 0u; b < B; ++b) {
+        const uint32_t s   = slot_ids[b];
+        const uint32_t pos = pre_positions[b];
+        if (s >= mtp->max_batch || pos == 0u || mtp->slot_pos[s] != pos) continue;
+
+        const uint32_t mtp_pos = pos - 1u;
+        const bool kv_contig =
+            (mtp->slot_kv_start[s] != UINT32_MAX) &&
+            (mtp->slot_kv_start[s] <= mtp_pos) &&
+            (mtp->slot_kv_end[s] == mtp_pos) &&
+            (mtp->slot_to_lane[s] >= 0);
+        if (!kv_contig) {
+            mtp->slot_kv_start[s] = mtp_pos;
+            mtp->slot_kv_end[s]   = mtp_pos;
+        }
+        const uint32_t rel_pos = mtp_pos - mtp->slot_kv_start[s];
+        if (rel_pos >= mtp->max_ctx) {
+            mtp->slot_kv_start[s] = UINT32_MAX;
+            mtp->slot_kv_end[s]   = 0u;
+            mtp_release_slot_lane(mtp, s);
+            continue;
+        }
+        const uint32_t lane = mtp_acquire_slot_lane(mtp, s);
+        if (!mtp_ensure_lane_mapped(mtp, lane, rel_pos + 1u, st)) {
+            mtp->slot_kv_start[s] = UINT32_MAX;
+            mtp->slot_kv_end[s]   = 0u;
+            mtp_release_slot_lane(mtp, s);
+            continue;
+        }
+        h_toks[M_act]  = input_tokens[b];
+        h_slots[M_act] = s;
+        h_lanes[M_act] = lane;
+        h_rels[M_act]  = rel_pos;
+        ++M_act;
+        mtp->slot_kv_end[s] = mtp_pos + 1u;
+    }
+
+    if (M_act == 0u) return true;
+
+    cudaMemcpyAsync(mtp->d_ar_toks,    h_toks,  M_act * sizeof(int32_t),  cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(mtp->d_ar_slots,   h_slots, M_act * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(mtp->d_ar_lanes,   h_lanes, M_act * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(mtp->d_ar_rel_pos, h_rels,  M_act * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+
+    mtp_project_and_write_kv_batch(
+        eng, mtp, M_act,
+        mtp->d_ar_toks, 0u,
+        nullptr, mtp->slot_hidden, mtp->d_ar_slots,
+        mtp->d_ar_lanes, mtp->d_ar_rel_pos,
+        0u, 0u, st);
+    return true;
 }
 
 bool m5_mtp_run_spec_step_slot0(M5Engine* eng, M5MtpModule* mtp,

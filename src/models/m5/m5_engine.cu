@@ -1268,7 +1268,10 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
     cudaMemcpyAsync(eng->d_slot_hidden + (size_t)sess * c.hidden_size, d_last_h,
                     c.hidden_size * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
-        m5_mtp_update_slot_hidden(eng->mtp, sess, d_last_h, eng->sess_pos[sess]);
+        if (!m5_mtp_ingest_prefill_chunk(eng, eng->mtp, sess, start_pos,
+                                         eng->d_token_ids, eng->d_final_hidden, T)) {
+            return false;
+        }
     }
 
     if (compute_next_token) {
@@ -1472,7 +1475,11 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
         cudaMemcpyAsync(eng->d_slot_hidden + (size_t)s * H, d_last_h,
                         (size_t)H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
         if (has_mtp) {
-            m5_mtp_update_slot_hidden(eng->mtp, s, d_last_h, eng->sess_pos[s]);
+            if (!m5_mtp_ingest_prefill_chunk(eng, eng->mtp, s, start_pos[i],
+                                             eng->d_token_ids + offsets[i],
+                                             eng->d_final_hidden + (size_t)offsets[i] * H, L)) {
+                return false;
+            }
         }
         if (items[i].compute_next_token) {
             const uint32_t b = (uint32_t)comp_slots.size();
@@ -1707,6 +1714,12 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
     cudaMemcpyAsync(eng->d_seq_lens,  h_seq,                              B * sizeof(uint32_t),         cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(eng->d_sampling,  h_sp,                               B * sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
 
+    if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
+        if (!m5_mtp_ingest_ar_decode_slots(eng, eng->mtp, B, slot_ids, h_pos, input_tokens)) {
+            return false;
+        }
+    }
+
     const bool need_sparse = engine_has_sdsa_layers(eng) && (max_seqlen > c.index_topk);
     const bool debug_on    = g_m5_debug_layers.load(std::memory_order_relaxed);
     const bool can_graph   = eng->opts.use_cuda_graph && !debug_on && (B <= M5DecodeGraphCache::MAX_GRAPH_B);
@@ -1812,6 +1825,12 @@ bool m5_engine_eval_logits(M5Engine* eng,
         const bool dbg_this = (dump_layer_debug || g_m5_debug_layers.load(std::memory_order_relaxed)) && is_last_chunk;
         run_single_slot_layers(eng, 0u, offset, chunk, dbg_this);
         eng->sess_pos[0] = offset + chunk;
+        if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
+            if (!m5_mtp_ingest_prefill_chunk(eng, eng->mtp, 0u, offset,
+                                             eng->d_token_ids, eng->d_final_hidden, chunk)) {
+                return false;
+            }
+        }
 
         for (uint32_t ei = 0u; ei < num_eval; ++ei) {
             const uint32_t ep = eval_positions[ei];
@@ -1832,9 +1851,6 @@ bool m5_engine_eval_logits(M5Engine* eng,
             const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(chunk - 1u) * c.hidden_size;
             cudaMemcpyAsync(eng->d_slot_hidden, d_last_h,
                             (size_t)c.hidden_size * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
-            if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
-                m5_mtp_update_slot_hidden(eng->mtp, 0u, d_last_h, eng->sess_pos[0]);
-            }
             if (out_next_token) {
                 launch_lm_head_fp32(d_last_h, eng->lm_head, eng->d_logits, 1u, st);
                 cudaMemcpyAsync(eng->d_last_logits, eng->d_logits,
