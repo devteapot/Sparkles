@@ -1598,13 +1598,13 @@ bool ensure_decode_graph(M5Engine* eng, uint32_t B, bool use_sparse_sdsa) {
     return true;
 }
 
-/* Enqueue one complete dynamic-slot MTP verify pass for B in {1..4} slots x K in {2..4} tokens
- * (T = B * K tokens total, slot-major [b*K + k]) reading dynamic slot/pos/seq_len metadata from
- * eng->decode_graphs.d_verify_meta:
- *   [0..15]  = d_v_slots (per token)
- *   [16..31] = d_v_pos   (per token)
- *   [32..47] = d_v_seq   (per token)
- *   [48..51] = d_v_uniq  (1 per batch slot for batched GDP recurrence)
+/* Enqueue one complete dynamic-slot MTP verify pass for B in {1..8} slots x K in {2..4} tokens
+ * (T = B * K <= 32 tokens total, slot-major [b*K + k]) reading dynamic slot/pos/seq_len metadata
+ * from eng->decode_graphs.d_verify_meta:
+ *   [0..31]  = d_v_slots (per token)
+ *   [32..63] = d_v_pos   (per token)
+ *   [64..95] = d_v_seq   (per token)
+ *   [96..103] = d_v_uniq (1 per batch slot for batched GDP recurrence)
  * Overlaps Routed MoE on moe_st concurrently with GDP/Attention mixer on st across all Shortcut MoE
  * layers and writes per-(b, step, layer) GDP verify checkpoints directly in-GPU. */
 void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_sdsa,
@@ -2005,7 +2005,8 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
 
     /* Pre-zero transient per-step input buffers (never touches session KV/GDP state). */
     const uint32_t max_b = eng->opts.max_batch;
-    if (eng->d_token_ids) cudaMemsetAsync(eng->d_token_ids, 0, (size_t)std::max(max_b, M5DecodeGraphCache::MAX_VERIFY_T) * sizeof(int32_t), eng->stream);
+    const uint32_t zero_tok_n = std::min(eng->max_work_tokens, std::max(max_b, M5DecodeGraphCache::MAX_VERIFY_T));
+    if (eng->d_token_ids && zero_tok_n > 0u) cudaMemsetAsync(eng->d_token_ids, 0, (size_t)zero_tok_n * sizeof(int32_t), eng->stream);
     if (eng->d_slot_ids)  cudaMemsetAsync(eng->d_slot_ids,  0, (size_t)max_b * sizeof(uint32_t), eng->stream);
     if (eng->d_positions) cudaMemsetAsync(eng->d_positions, 0, (size_t)max_b * sizeof(uint32_t), eng->stream);
     if (eng->d_seq_lens)  cudaMemsetAsync(eng->d_seq_lens,  0, (size_t)max_b * sizeof(uint32_t), eng->stream);
@@ -2053,7 +2054,8 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
                                           eng->opts.max_batch,
                                           M5DecodeGraphCache::MAX_VERIFY_B});
         for (uint32_t b = 1u; b <= max_vb; ++b) {
-            for (uint32_t k = 2u; k <= max_vk; ++k) {
+            const uint32_t b_max_vk = std::min(1u + m5_mtp_max_kd_for_batch(eng->mtp, b), max_vk);
+            for (uint32_t k = 2u; k <= b_max_vk; ++k) {
                 if (!ensure_verify_graph(eng, b, k, false)) ok = false;
                 if (capture_sparse && !ensure_verify_graph(eng, b, k, true)) ok = false;
             }
@@ -2680,6 +2682,9 @@ bool m5_engine_forward_verify_batch(M5Engine* eng, uint32_t B, const uint32_t* s
         (B > ckpt.max_batch || (K - 1u) > ckpt.max_steps || !ckpt.d_ssm_ckpts)) {
         return false;
     }
+    if (eng->num_gdp_layers > 0u && !m5_mtp_ensure_gdp_ckpt_mapped(eng, eng->mtp, B)) {
+        return false;
+    }
 
     M5DecodeGraphCache& gc = eng->decode_graphs;
     if (d_tokens_in) {
@@ -2768,6 +2773,9 @@ bool m5_engine_forward_verify_slot(M5Engine* eng, uint32_t sess, const int32_t* 
         cudaMemcpyAsync(eng->d_token_ids, d_tokens_in, K * sizeof(int32_t), cudaMemcpyDeviceToDevice, st);
     } else {
         cudaMemcpyAsync(eng->d_token_ids, tokens, K * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    }
+    if (eng->mtp && eng->num_gdp_layers > 0u && !m5_mtp_ensure_gdp_ckpt_mapped(eng, eng->mtp, 1u)) {
+        return false;
     }
     const bool armed_ckpt = (eng->mtp && eng->num_gdp_layers > 0u)
                                 ? m5_mtp_arm_verify_checkpoints(eng->mtp, K)

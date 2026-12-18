@@ -101,10 +101,10 @@ struct M5DecodeGraphSlot {
 
 struct M5DecodeGraphCache {
     static constexpr uint32_t MAX_GRAPH_B      = 64u;
-    static constexpr uint32_t MAX_VERIFY_B     = 4u;
+    static constexpr uint32_t MAX_VERIFY_B     = 8u;
     static constexpr uint32_t MAX_VERIFY_K     = 4u;
-    static constexpr uint32_t MAX_VERIFY_T     = MAX_VERIFY_B * MAX_VERIFY_K; /* 16 */
-    static constexpr uint32_t VERIFY_META_WORDS = 3u * MAX_VERIFY_T + MAX_VERIFY_B; /* 52 */
+    static constexpr uint32_t MAX_VERIFY_T     = MAX_VERIFY_B * MAX_VERIFY_K; /* 32 */
+    static constexpr uint32_t VERIFY_META_WORDS = 3u * MAX_VERIFY_T + MAX_VERIFY_B; /* 104 */
     /* [0] = dense (ctx <= index_topk or !sdsa), [1] = sparse (sdsa & ctx > index_topk) */
     M5DecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
     /* Dynamic-slot Fork-Join MTP verify graphs for B in [1..MAX_VERIFY_B], K in [2..MAX_VERIFY_K] */
@@ -124,9 +124,9 @@ struct M5DecodeGraphCache {
     M5SamplingParams* h_sampling     = nullptr;
     int32_t*          h_out_tokens   = nullptr;
 
-    /* Persistent device + pinned host metadata for B=1..4, K=2..4 verify graphs:
-     * layout [0..15]=slot_ids (per token), [16..31]=positions, [32..47]=seq_lens,
-     * [48..51]=uniq_slot_ids (1 per batch slot for batched GDP recurrence). */
+    /* Persistent device + pinned host metadata for B=1..8, K=2..4 verify graphs:
+     * layout [0..31]=slot_ids (per token), [32..63]=positions, [64..95]=seq_lens,
+     * [96..103]=uniq_slot_ids (1 per batch slot for batched GDP recurrence). */
     uint32_t*         d_verify_meta  = nullptr;
     uint32_t*         h_verify_meta  = nullptr;
     int32_t*          h_verify_toks  = nullptr;
@@ -427,7 +427,7 @@ struct M5Engine {
                       sparkles::m5::M5ExpertWeights& out);
 };
 
-/* Internal forward pass helpers exposed for Wave 2 MTP verification (1..4 slots x K tokens).
+/* Internal forward pass helpers exposed for Wave 2 MTP verification (1..8 slots x K tokens).
  * When d_tokens_in != nullptr, reads the B*K token IDs (slot-major [b*K + k]) directly from GPU
  * memory via async D2D copy (enabling zero-sync Draft Graph -> Verify Graph pipelining). */
 bool m5_engine_forward_verify_slot(M5Engine* eng,

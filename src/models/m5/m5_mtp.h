@@ -129,7 +129,9 @@ struct M5MtpGdpCkptDesc {
 /* Internal hooks called by m5_engine.cu for Fork-Join verify & MTP draft CUDA Graph capture */
 bool           m5_mtp_arm_verify_checkpoints(const M5MtpModule* mtp, uint32_t verify_K);
 bool           m5_mtp_get_gdp_ckpt_desc(const M5MtpModule* mtp, M5MtpGdpCkptDesc& out);
+bool           m5_mtp_ensure_gdp_ckpt_mapped(M5Engine* eng, M5MtpModule* mtp, uint32_t B);
 uint32_t       m5_mtp_max_batch_spec(const M5MtpModule* mtp);
+uint32_t       m5_mtp_max_kd_for_batch(const M5MtpModule* mtp, uint32_t B);
 bool           m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp);
 __nv_bfloat16* m5_mtp_slot_hidden_ptr(M5MtpModule* mtp);
 void           m5_mtp_note_ar_decode_slots(M5MtpModule* mtp, uint32_t B,
