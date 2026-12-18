@@ -13,7 +13,7 @@ make test-cpu
 `make test-cpu` builds and runs eight checks:
 
 - `build/test_sparkles_image`: RFC 4648 base64, data URI, PNG, baseline and progressive JPEG, BMP, and PPM decoding with zip-bomb and SOS-bomb limits.
-- `build/test_m5_host`: Mistral 5 Nano and Flash hybrid pattern parsing, sharded safetensors reader, Tekken V15 tokenizer and chat template, CPU Pixtral image preprocessing, and FP64 math invariants (built when `ENABLE_M5=1`).
+- `build/test_m5_host`: `10/10` checks covering Mistral 5 Nano and Flash hybrid pattern parsing, sharded safetensors reader, Tekken V15 tokenizer and chat template, CPU Pixtral image preprocessing, `.svec` Wide Residual parity, and FP64 math invariants (built when `ENABLE_M5=1`).
 - `tools/test_rex_board.py`: Rex live telemetry board layout, event parsing, and JSONL replay.
 - `tools/svec_lab/test_svec_lab.py`: Activation steering spec parsing, synthesis math, and `.svec` binary serialization.
 - `tools/eval_suite.py --self-test`: Evaluation prompt formatting, grading, architecture detection (`qwen4`, `inkling2`, `m5`), and McNemar comparison math.
@@ -52,7 +52,7 @@ make test-serving                # build/test_serving_engine (28/28: scheduler, 
 ./build/test_qwen4_vision        # Qwen4 BF16 and --vision-fp8 ViT parity and VisionEmbedCache
 ./build/test_dspark_parity       # Inkling-2-Mini DSpark parity
 ./build/test_inkling2_vision     # Inkling-2-Mini BF16 and --vision-fp8 ViT parity
-make test-m5                     # build/test_m5_host + tests/test_m5_reference.py FP64 oracle + build/test_m5_parity (Sprint 6 certified)
+make test-m5                     # build/test_m5_host (10/10) + tests/test_m5_reference.py FP64 oracle + build/test_m5_parity (Sprint 7+8A certified)
 ```
 
 Run NVIDIA Compute Sanitizer on every touched CUDA kernel before release. When running CUDA 13.0 `compute-sanitizer` on CUDA 13.5 binaries on DGX Spark GB10, set `LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`.
@@ -128,9 +128,9 @@ Locked GB10 `hard-smoke` baselines (`12` items, greedy `temperature = 0.0`, `--r
 |---|---:|---:|---:|---:|---:|---:|
 | Qwen4-35B-A3B `v1.9.0` (`bench/baselines/qwen4_v1_8_0_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `257.3 agg tok/s` (`6.906 a/r`) |
 | Inkling-2-Mini Sprint 11 (`bench/baselines/inkling2_sprint10c_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `70.6 agg tok/s` |
-| Mistral 5 Nano Sprint 6 (`bench/baselines/m5_nano_hard_smoke.json`) | `3/3` | `3/3` | `3/3` | `3/3` | `12/12` (`100%`) | `77.90 agg tok/s` (`2.00x` vs Sprint 4E) |
+| Mistral 5 Nano Sprint 4E reference (`bench/baselines/m5_nano_hard_smoke.json`) | `3/3` | `3/3` | `2/3` | `3/3` | `11/12` (`91.67%`) | `38.94 agg tok/s` |
 
-For full paired comparisons against locked baselines in `bench/baselines/`, run `tools/eval_suite.py` with `--compare-baseline` and `--rex`.
+At Sprint 7+8A, Mistral 5 Nano scores `11/12` (`91.67%`, `100%` retention vs the Sprint 4E reference, McNemar `p=1.0000`) at `72.60 tok/s` (`1.86x` vs Sprint 4E `38.94 tok/s`, `56.8%` MTP-3 accept), compared with `12/12` on Sprint 5 and Sprint 6. For full paired comparisons against locked baselines in `bench/baselines/`, run `tools/eval_suite.py` with `--compare-baseline` and `--rex`.
 
 ## Tier 5: Live serving, vision, and stress E2E
 
@@ -163,7 +163,7 @@ python3 tests/test_m5_serving.py --server build/sparkles_server --model models/M
 python3 tests/test_m5_vision_e2e.py --server-bin build/sparkles_server --model models/Mistral-5-Nano
 ```
 
-Mistral 5 Nano Sprint 6 certifies `2/2` (`100%`) active-`MTP-3` exact passkey retrieval at `32K` (`3,798.3 tok/s` prefill, `59.19 tok/s` MTP-3, `62.43 GiB` peak UMA) and `128K` (`2,801.2 tok/s` prefill, `56.59 tok/s` MTP-3, `+0.617 GiB` `VmmSlab` commit, `62.81 GiB` peak UMA, `lazy_graph_captures == 0`). Live serving certifies `100%` `--kv-disk-dir` cold-restart parity (`40.4 ms` restore) and `c1` to `c32` HTTP/SSE concurrency (`383.50 tok/s` aggregate at `c32`, `2.73x` vs Sprint 5, `61.69 GiB` peak UMA, `0` HTTP 5xx, `lazy_graph_captures == 0`). OpenCode stress certifies `burst` (`c=8`, `9/9` HARD-GATE PASS, `8/8` sessions and `unittest`, `85/85` valid tools, `0` HTTP 5xx, `65.70 GiB` peak UMA) and `128K` (`c=1`, `2/2` sessions and `unittest` PASS, `6/6` buried needles exact at `46.9` to `50.1 tok/s` at `102K` context).
+Mistral 5 Nano Sprint 7+8A certifies `2/2` (`100%`) active-`MTP-3` exact passkey retrieval at `32K` (`32,060t`, `5,026.7 tok/s` prefill, `6.38 s` TTFT, `65.24 tok/s` MTP-3 at `50.0%` accept, `54.92 GiB` GPU alloc / `62.29 GiB` peak UMA) and `128K` (`126,882t`, `4,111.8 tok/s` prefill, `30.86 s` TTFT, `65.85 tok/s` MTP-3 at `53.5%` accept, `+0.75 GiB` `VmmSlab` commit, `55.48 GiB` GPU alloc / `64.50 GiB` peak UMA, `lazy_graph_captures == 0`). Live serving certifies `100%` `--kv-disk-dir` cold-restart parity (`40.4 ms` restore, v2 checkpoint backward-compatible with v1) and `c1` to `c32` HTTP/SSE concurrency (`68.33 tok/s` wall and `87.12 tok/s` mean decode at `c1` with `71.7%` MTP-3 accept; `415.75 tok/s` aggregate and `16.34 tok/s` mean decode at `c32`, `2.96x` vs Sprint 5, `663.95 tok/s` uncached pure decode, `61.98 GiB` peak UMA, `5.46 s` boot, `0` HTTP 5xx, `lazy_graph_captures == 0`). OpenCode stress certifies `burst` (`c=8`, `9/9` HARD-GATE PASS, `8/8` sessions and `unittest`, `85/85` valid tools, `0` HTTP 5xx, `65.70 GiB` peak UMA) and `128K` (`c=1`, `2/2` sessions and `unittest` PASS, `6/6` buried needles exact).
 
 Every live serving test must finish with `lazy_graph_captures == 0`, `0` HTTP 5xx errors, `0` tool-call JSON parse errors, and clean `SIGTERM` shutdown with exit code `0`.
 
