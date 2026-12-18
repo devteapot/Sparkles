@@ -937,6 +937,7 @@ struct SparklesScheduler::Impl {
     std::vector<int32_t>             scratch_out_toks;
     std::vector<int32_t>             scratch_out_toks_8x;
     std::vector<uint32_t>            scratch_out_cnt;
+    std::vector<uint8_t>             scratch_ignore_eos;
     std::vector<uint32_t>            deferred_ckpt_slots;
 
     /* Online adaptive Batched MTP depth controller (active only when caps.mtp_adaptive) */
@@ -3073,9 +3074,9 @@ struct SparklesScheduler::Impl {
                     const bool ran_df = (sl.df_valid && caps.has_block_spec) ||
                                         (caps.has_suffix_spec && backend->suffix_batch_has_match(1u, &s0));
                     apply_slot_steering(sl);
-                    if (!backend->spec_step_slot0(
+                    if (!backend->spec_step_slot0_ex(
                             ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
-                            &step_drafted, &step_accepted, &ar.sampling)) {
+                            &step_drafted, &step_accepted, &ar.sampling, ar.spec.ignore_eos)) {
                         backend->sync_stream();
                         finish_slot_request(sl, "error", false);
                         return true;
@@ -3195,34 +3196,37 @@ struct SparklesScheduler::Impl {
                         }
                     }
 
-                    auto& slot_ids    = scratch_slot_ids;
-                    auto& in_toks     = scratch_in_toks;
-                    auto& max_emits   = scratch_max_emits;
-                    auto& sp_arr      = scratch_sp_arr;
-                    auto& out_toks_8x = scratch_out_toks_8x;
-                    auto& out_cnt     = scratch_out_cnt;
+                    auto& slot_ids        = scratch_slot_ids;
+                    auto& in_toks         = scratch_in_toks;
+                    auto& max_emits       = scratch_max_emits;
+                    auto& sp_arr          = scratch_sp_arr;
+                    auto& out_toks_8x     = scratch_out_toks_8x;
+                    auto& out_cnt         = scratch_out_cnt;
+                    auto& ignore_eos_mask = scratch_ignore_eos;
                     slot_ids.resize(B);
                     in_toks.resize(B);
                     max_emits.resize(B);
                     sp_arr.resize(B);
+                    ignore_eos_mask.resize(B);
                     out_toks_8x.assign((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
                     out_cnt.assign(B, 0u);
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         ActiveRequest& ar = *sl.req;
-                        slot_ids[i]  = sl.slot_id;
-                        in_toks[i]   = ar.cur_token;
-                        max_emits[i] = ar.spec.max_tokens - ar.generated_count;
-                        sp_arr[i]    = ar.sampling;
+                        slot_ids[i]        = sl.slot_id;
+                        in_toks[i]         = ar.cur_token;
+                        max_emits[i]       = ar.spec.max_tokens - ar.generated_count;
+                        sp_arr[i]          = ar.sampling;
+                        ignore_eos_mask[i] = ar.spec.ignore_eos ? 1u : 0u;
                         apply_slot_steering(sl);
                     }
 
                     BatchSpecResult sres{};
                     sres.out_tokens_stride8 = out_toks_8x.data();
                     sres.out_counts         = out_cnt.data();
-                    if (!backend->spec_step_batch(
+                    if (!backend->spec_step_batch_ex(
                             BatchSpecMode::BLOCK_SPEC, B, slot_ids.data(), in_toks.data(),
-                            max_emits.data(), all_df_ok, sres, sp_arr.data())) {
+                            max_emits.data(), all_df_ok, sres, sp_arr.data(), ignore_eos_mask.data())) {
                         backend->sync_stream();
                         for (uint32_t i = 0u; i < B; ++i) {
                             finish_slot_request(slots[active_slots[i]], "error", false);
@@ -3366,21 +3370,24 @@ struct SparklesScheduler::Impl {
                         }
                     }
 
-                    auto& slot_ids    = scratch_slot_ids;
-                    auto& in_toks     = scratch_in_toks;
-                    auto& sp_arr      = scratch_sp_arr;
-                    auto& out_toks_8x = scratch_out_toks_8x;
-                    auto& out_cnt     = scratch_out_cnt;
+                    auto& slot_ids        = scratch_slot_ids;
+                    auto& in_toks         = scratch_in_toks;
+                    auto& sp_arr          = scratch_sp_arr;
+                    auto& out_toks_8x     = scratch_out_toks_8x;
+                    auto& out_cnt         = scratch_out_cnt;
+                    auto& ignore_eos_mask = scratch_ignore_eos;
                     slot_ids.resize(B);
                     in_toks.resize(B);
                     sp_arr.resize(B);
+                    ignore_eos_mask.resize(B);
                     out_toks_8x.assign((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
                     out_cnt.assign(B, 0u);
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
-                        slot_ids[i] = sl.slot_id;
-                        in_toks[i]  = sl.req->cur_token;
-                        sp_arr[i]   = sl.req->sampling;
+                        slot_ids[i]        = sl.slot_id;
+                        in_toks[i]         = sl.req->cur_token;
+                        sp_arr[i]          = sl.req->sampling;
+                        ignore_eos_mask[i] = sl.req->spec.ignore_eos ? 1u : 0u;
                         apply_slot_steering(sl);
                     }
 
@@ -3389,9 +3396,9 @@ struct SparklesScheduler::Impl {
                     sres.out_counts         = out_cnt.data();
                     sres.req_kd             = caps.mtp_adaptive ? eff_kd : 0u;
                     const double t_mtp0 = use_adaptive ? mono_sec() : 0.0;
-                    if (!backend->spec_step_batch(
+                    if (!backend->spec_step_batch_ex(
                             BatchSpecMode::MTP1, B, slot_ids.data(), in_toks.data(),
-                            nullptr, false, sres, sp_arr.data())) {
+                            nullptr, false, sres, sp_arr.data(), ignore_eos_mask.data())) {
                         backend->sync_stream();
                         for (uint32_t i = 0u; i < B; ++i) {
                             finish_slot_request(slots[active_slots[i]], "error", false);

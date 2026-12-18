@@ -23,7 +23,13 @@ Certifies:
   7. Tool-calling schema handling (Mistral V15 [AVAILABLE_TOOLS] / [TOOL_CALLS] / [TOOL_RESULTS]):
      - Non-streaming + streaming tool_calls extraction (id, function.name, JSON arguments)
        and multi-turn role="tool" result replay.
-  8. Final /health check (lazy_graph_captures == 0, active_slots == 0) & clean SIGTERM exit 0.
+  8. Multi-turn MTP-3 transactional EOS rollback & prefix-cache preservation:
+     - Turn 1 terminates naturally on EOS with MTP-3 active, keeping the warm slot & archiving
+       the full turn into the prefix cache so Turn 2 hits >= turn1_prompt + turn1_completion - 2.
+  9. `ignore_eos: true` plumbing under MTP-3:
+     - Tiny prompt stops early on EOS by default, but with `ignore_eos: true` generates full
+       `max_tokens=32` (`finish_reason == "length"`) with `lazy_graph_captures == 0`.
+  10. Final /health check (lazy_graph_captures == 0, active_slots == 0) & clean SIGTERM exit 0.
 """
 from __future__ import annotations
 
@@ -682,7 +688,149 @@ def run_suite(
 
         runner.run("tool_calling_schema_and_replay", t_tool_calling)
 
-        # 9. Final /health check + clean SIGTERM exit 0
+        # 9. Multi-turn MTP-3 transactional EOS rollback & full-turn prefix-cache hit
+        def t_multiturn_mtp3_eos_prefix_cache() -> dict[str, Any]:
+            h_before = http_get_json(f"{base}/health")
+            drafted_before = int(h_before.get("spec_drafted_tokens", 0))
+            hits_before = int(h_before.get("prefix_cache_hits", 0))
+            user_t1 = (
+                "Briefly list the first four planets from the Sun in order, "
+                "using one short sentence and ending with a period."
+            )
+            r1 = http_post_json(
+                f"{base}/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": user_t1}],
+                    "reasoning_effort": "low",
+                    "temperature": 0.0,
+                    "max_tokens": 512,
+                },
+            )
+            ch1 = r1["choices"][0]
+            assert ch1.get("finish_reason") == "stop", f"Expected Turn 1 finish_reason=='stop': {ch1}"
+            c1 = ch1["message"].get("content") or ""
+            assert len(c1.strip()) > 0 and "mars" in c1.lower(), f"Unexpected Turn 1 content: {c1!r}"
+            assert_no_structural_leak(c1, "multiturn EOS turn 1")
+
+            u1 = r1.get("usage") or {}
+            t1_prompt = int(u1.get("prompt_tokens", 0))
+            t1_comp = int(u1.get("completion_tokens", 0))
+            assert t1_prompt > 0 and t1_comp > 1, f"Unexpected Turn 1 usage: {u1}"
+
+            h_mid = http_get_json(f"{base}/health")
+            if h_mid.get("mtp_enabled"):
+                assert int(h_mid.get("spec_drafted_tokens", 0)) > drafted_before, (
+                    f"Expected MTP speculative drafts during Turn 1: before={drafted_before}, mid={h_mid}"
+                )
+
+            # Turn 2: append Turn 1 assistant reply verbatim + follow-up user turn.
+            # With exact_eos_end == True on Turn 1, warm slot / prefix cache covers Turn 1 prompt + reply!
+            r2 = http_post_json(
+                f"{base}/v1/chat/completions",
+                {
+                    "messages": [
+                        {"role": "user", "content": user_t1},
+                        {"role": "assistant", "content": c1},
+                        {"role": "user", "content": "Which one of those four is the third planet? Reply in one word."},
+                    ],
+                    "reasoning_effort": "low",
+                    "temperature": 0.0,
+                    "max_tokens": 256,
+                },
+            )
+            ch2 = r2["choices"][0]
+            assert ch2.get("finish_reason") == "stop", f"Expected Turn 2 finish_reason=='stop': {ch2}"
+            c2 = ch2["message"].get("content") or ""
+            assert "earth" in c2.lower(), f"Expected 'Earth' in Turn 2 reply: {c2!r}"
+            assert_no_structural_leak(c2, "multiturn EOS turn 2")
+
+            u2 = r2.get("usage") or {}
+            t2_cached = int((u2.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+            min_expected_cached = t1_prompt + t1_comp - 2
+            assert t2_cached >= min_expected_cached, (
+                f"Expected full Turn 1 prompt+reply prefix-cache hit (exact_eos_end=true): "
+                f"cached_tokens={t2_cached} < {min_expected_cached} "
+                f"(turn1_prompt={t1_prompt}, turn1_completion={t1_comp}, u2={u2})"
+            )
+
+            h_after = http_get_json(f"{base}/health")
+            assert int(h_after.get("prefix_cache_hits", 0)) > hits_before, (
+                f"Expected prefix_cache_hits to increment on Turn 2: before={hits_before}, after={h_after}"
+            )
+            assert int(h_after.get("lazy_graph_captures", -1)) == 0, f"lazy_graph_captures != 0: {h_after}"
+            return {
+                "turn1_prompt": t1_prompt,
+                "turn1_completion": t1_comp,
+                "turn2_cached_tokens": t2_cached,
+                "min_expected_cached": min_expected_cached,
+                "turn2_reply": c2.strip()[:60],
+            }
+
+        runner.run("multiturn_mtp3_eos_prefix_cache", t_multiturn_mtp3_eos_prefix_cache)
+
+        # 10. ignore_eos: true plumbing under MTP-3 (must NOT stop early on EOS)
+        def t_ignore_eos_full_length() -> dict[str, Any]:
+            # <s>[INST]Hi[/INST][THINK][/THINK] in Tekken IDs (1000 + ASCII byte) hits EOS in a few tokens.
+            tiny_toks = [1, 3, 1000 + ord("H"), 1000 + ord("i"), 4, 34, 35]
+            r_stop = http_post_json(
+                f"{base}/v1/completions",
+                {
+                    "prompt": tiny_toks,
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "ignore_eos": False,
+                },
+            )
+            stop_reason = r_stop["choices"][0].get("finish_reason")
+            stop_comp = int((r_stop.get("usage") or {}).get("completion_tokens", 0))
+            assert stop_reason == "stop" and 0 < stop_comp < 32, (
+                f"Baseline ignore_eos=False should stop early on EOS: reason={stop_reason}, comp={stop_comp}"
+            )
+
+            r_ign = http_post_json(
+                f"{base}/v1/completions",
+                {
+                    "prompt": tiny_toks,
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "ignore_eos": True,
+                },
+            )
+            ign_reason = r_ign["choices"][0].get("finish_reason")
+            ign_comp = int((r_ign.get("usage") or {}).get("completion_tokens", 0))
+            assert ign_reason == "length", f"Expected finish_reason=='length' with ignore_eos=True: {r_ign}"
+            assert ign_comp == 32, f"Expected full 32 completion tokens with ignore_eos=True, got {ign_comp}: {r_ign}"
+
+            r_chat_ign = http_post_json(
+                f"{base}/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "What is 6 * 7? Answer with only the integer."}],
+                    "reasoning_effort": "low",
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "ignore_eos": True,
+                },
+            )
+            chat_ign_reason = r_chat_ign["choices"][0].get("finish_reason")
+            chat_ign_comp = int((r_chat_ign.get("usage") or {}).get("completion_tokens", 0))
+            assert chat_ign_reason == "length" and chat_ign_comp == 32, (
+                f"Expected chat ignore_eos=True to generate 32 tokens with finish_reason=='length': {r_chat_ign}"
+            )
+
+            h_after = http_get_json(f"{base}/health")
+            assert int(h_after.get("lazy_graph_captures", -1)) == 0, f"lazy_graph_captures != 0: {h_after}"
+            return {
+                "baseline_finish_reason": stop_reason,
+                "baseline_completion_tokens": stop_comp,
+                "ignore_eos_finish_reason": ign_reason,
+                "ignore_eos_completion_tokens": ign_comp,
+                "chat_ignore_eos_completion_tokens": chat_ign_comp,
+                "lazy_graph_captures": int(h_after["lazy_graph_captures"]),
+            }
+
+        runner.run("ignore_eos_full_length_generation", t_ignore_eos_full_length)
+
+        # 11. Final /health check + clean SIGTERM exit 0
         # Allow a brief scheduler drain tick after the final HTTP response returns.
         h_final = http_get_json(f"{base}/health")
         drain_deadline = time.monotonic() + 2.0

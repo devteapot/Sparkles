@@ -20,7 +20,9 @@
 
 #include "m5_config.h"
 
+#ifdef __CUDACC__
 #include <cuda_bf16.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <vector>
@@ -62,12 +64,14 @@ bool         m5_mtp_restore_slot_kv_history(M5MtpModule* mtp, uint32_t sess,
 void         m5_mtp_update_slot_hidden(M5MtpModule* mtp, uint32_t sess,
                                        const void* d_hidden_bf16, uint32_t pos);
 
+#ifdef __CUDACC__
 /* Track 7A: Batched projection-only MTP KV + DSA indexer history ingestion during prefill.
  * Handles cross-chunk boundary pairing with carried slot_hidden[sess] seamlessly, then
  * updates slot_hidden[sess] = d_final_hidden[T-1] and slot_pos[sess] = start_pos + T. */
 bool         m5_mtp_ingest_prefill_chunk(M5Engine* eng, M5MtpModule* mtp, uint32_t sess,
                                          uint32_t start_pos, const int32_t* d_tokens,
                                          const __nv_bfloat16* d_final_hidden, uint32_t T);
+#endif
 
 /* Track 7A: Ingest (slot_hidden[s], input_tokens[b]) into MTP KV + indexer cache at pos[b]-1
  * before batched AR decode overwrites slot_hidden[s], preserving seamless c4->c1 MTP history. */
@@ -86,7 +90,8 @@ bool         m5_mtp_run_spec_step_slot0(M5Engine* eng,
                                         uint32_t* out_count,
                                         uint64_t* out_drafted,
                                         uint64_t* out_accepted,
-                                        const M5SamplingParams* sampling);
+                                        const M5SamplingParams* sampling,
+                                        bool ignore_eos = false);
 
 /* Run transactional batched speculative step across B slots. */
 bool         m5_mtp_run_spec_step_batch(M5Engine* eng,
@@ -101,8 +106,38 @@ bool         m5_mtp_run_spec_step_batch(M5Engine* eng,
                                         uint64_t* out_drafted,
                                         uint64_t* out_accepted,
                                         uint32_t* out_used_kd,
-                                        const M5SamplingParams* sampling_params);
+                                        const M5SamplingParams* sampling_params,
+                                        const uint8_t* ignore_eos_mask = nullptr);
 
+/* Pure-host engine-level entrypoints callable directly from m5_backend.cpp */
+int32_t      m5_mtp_engine_eos_token_id(const M5Engine* eng);
+
+bool         m5_mtp_engine_spec_step_slot0(M5Engine* eng,
+                                           int32_t cur_tok,
+                                           uint32_t max_emit,
+                                           bool allow_mtp,
+                                           int32_t* out_tokens,
+                                           uint32_t* out_count,
+                                           uint64_t* out_drafted,
+                                           uint64_t* out_accepted,
+                                           const M5SamplingParams* sampling,
+                                           bool ignore_eos = false);
+
+bool         m5_mtp_engine_spec_step_batch(M5Engine* eng,
+                                           uint32_t B,
+                                           const uint32_t* slot_ids,
+                                           const int32_t* input_tokens,
+                                           const uint32_t* max_emit_per_slot,
+                                           uint32_t req_kd,
+                                           int32_t* out_tokens_stride8,
+                                           uint32_t* out_counts,
+                                           uint64_t* out_drafted,
+                                           uint64_t* out_accepted,
+                                           uint32_t* out_used_kd,
+                                           const M5SamplingParams* sampling_params,
+                                           const uint8_t* ignore_eos_mask = nullptr);
+
+#ifdef __CUDACC__
 /* In-GPU per-token GDP verify checkpoint hooks (implemented in kernels_gdp.cu).
  * When armed during a single-slot MTP verify pass (T >= 2), each GDP layer writes
  * its post-token-(t) (ssm_state, conv_state) for t = 0..T-2 into GPU checkpoint
@@ -134,6 +169,7 @@ uint32_t       m5_mtp_max_batch_spec(const M5MtpModule* mtp);
 uint32_t       m5_mtp_max_kd_for_batch(const M5MtpModule* mtp, uint32_t B);
 bool           m5_mtp_warmup_draft_graphs(M5Engine* eng, M5MtpModule* mtp);
 __nv_bfloat16* m5_mtp_slot_hidden_ptr(M5MtpModule* mtp);
+#endif
 void           m5_mtp_note_ar_decode_slots(M5MtpModule* mtp, uint32_t B,
                                            const uint32_t* slot_ids,
                                            const uint32_t* new_positions);

@@ -233,6 +233,24 @@ public:
         return false;
     }
 
+    /* Backwards-compatible extended speculative step hooks carrying per-request ignore_eos.
+     * Existing backends that only override spec_step_slot0 / spec_step_batch continue to
+     * compile and run unchanged via the default forwarding implementations below; backends
+     * supporting transactional EOS truncation override these to honor ignore_eos cleanly. */
+    virtual bool spec_step_slot0_ex(int32_t cur_tok,
+                                    uint32_t max_emit,
+                                    bool allow_mtp,
+                                    bool allow_block_spec,
+                                    std::vector<int32_t>& emitted_out,
+                                    uint64_t* out_drafted = nullptr,
+                                    uint64_t* out_accepted = nullptr,
+                                    const SamplingParams* sampling = nullptr,
+                                    bool ignore_eos = false) {
+        (void)ignore_eos;
+        return spec_step_slot0(cur_tok, max_emit, allow_mtp, allow_block_spec,
+                               emitted_out, out_drafted, out_accepted, sampling);
+    }
+
     virtual bool spec_step_batch(BatchSpecMode mode,
                                  uint32_t B,
                                  const uint32_t* slot_ids,
@@ -244,6 +262,20 @@ public:
         (void)mode; (void)B; (void)slot_ids; (void)input_tokens;
         (void)max_emit_per_slot; (void)allow_block_spec; (void)result; (void)sampling_params;
         return false;
+    }
+
+    virtual bool spec_step_batch_ex(BatchSpecMode mode,
+                                    uint32_t B,
+                                    const uint32_t* slot_ids,
+                                    const int32_t* input_tokens,
+                                    const uint32_t* max_emit_per_slot,
+                                    bool allow_block_spec,
+                                    BatchSpecResult& result,
+                                    const SamplingParams* sampling_params = nullptr,
+                                    const uint8_t* ignore_eos_mask = nullptr) {
+        (void)ignore_eos_mask;
+        return spec_step_batch(mode, B, slot_ids, input_tokens, max_emit_per_slot,
+                               allow_block_spec, result, sampling_params);
     }
 
     virtual void suffix_reset_slot(uint32_t sess) { (void)sess; }

@@ -40,6 +40,7 @@ struct M5MtpModule {
     uint32_t num_heads        = 0u;
     uint32_t head_dim         = 0u;
     uint32_t vocab_size       = 0u;
+    int32_t  eos_token_id     = -1;
     float    rms_eps          = M5_RMS_EPS;
     float    act_clamp        = M5_ACT_CLAMP_DEFAULT;
 
@@ -5465,7 +5466,8 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                                   const int32_t* input_tokens, const uint32_t* max_emit_per_slot,
                                   uint32_t req_kd, int32_t* out_tokens_stride8, uint32_t* out_counts,
                                   uint64_t* out_drafted, uint64_t* out_accepted, uint32_t* out_used_kd,
-                                  const M5SamplingParams* sampling_params) {
+                                  const M5SamplingParams* sampling_params,
+                                  const uint8_t* ignore_eos_mask) {
     auto fallback_ar = [&]() -> bool {
         std::vector<int32_t> ar_toks(B, 0);
         if (!m5_engine_decode_slots(eng, B, slot_ids, input_tokens, sampling_params, ar_toks.data())) {
@@ -5817,6 +5819,9 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
 
     /* 3. Exact Per-Slot Acceptance (Greedy, Fast All-in-GPU Leviathan/Mixed, or General Fallback) */
     uint32_t n_acc[M5MtpModule::MAX_BATCH_SPEC]{};
+    bool     eos_truncated[M5MtpModule::MAX_BATCH_SPEC]{};
+    uint32_t eos_trunc_idx[M5MtpModule::MAX_BATCH_SPEC]{};
+    const int32_t eos_id = mtp->eos_token_id;
     if (all_greedy_no_pres) {
         launch_sample_tokens(d_v_logits, B * K, V, mtp->d_greedy_sp, mtp->d_batch_verify_toks, st);
         cudaMemcpyAsync(mtp->h_batch_verify_toks, mtp->d_batch_verify_toks,
@@ -5843,13 +5848,16 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             if (acc == lim) {
                 out_b[cnt++] = h_tgt[lim];
             }
-            /* Exact EOS truncation (Tekken </s> = 2): if EOS was accepted as a draft token
-             * before the last emitted token, roll back GDP/KV/sess_pos to that exact position
-             * so scheduler sees exact_eos_end == true and preserves the prefix checkpoint! */
-            if (V >= 65536u) {
-                constexpr int32_t kTekkenEos = 2;
+            /* Transactional EOS truncation: when !ignore_eos and an accepted draft token
+             * j (0 <= j < acc) equals the model's real eos_token_id, truncate strictly at j
+             * and roll back GDP/KV/sess_pos/slot_hidden/MTP state to pre-EOS ckpt_idx = j
+             * so scheduler sees exact_eos_end == true and preserves the warm slot & prefix cache! */
+            const bool slot_ignore_eos = (ignore_eos_mask != nullptr && ignore_eos_mask[b] != 0u);
+            if (!slot_ignore_eos && eos_id >= 0) {
                 for (uint32_t k = 0u; k < acc; ++k) {
-                    if (out_b[k] == kTekkenEos) {
+                    if (out_b[k] == eos_id) {
+                        eos_truncated[b] = true;
+                        eos_trunc_idx[b] = k;
                         acc = k;
                         cnt = k + 1u;
                         break;
@@ -5931,10 +5939,12 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             }
             uint32_t eff_acc = acc;
             uint32_t eff_cnt = cnt;
-            if (V >= 65536u) {
-                constexpr int32_t kTekkenEos = 2;
+            const bool slot_ignore_eos = (ignore_eos_mask != nullptr && ignore_eos_mask[b] != 0u);
+            if (!slot_ignore_eos && eos_id >= 0) {
                 for (uint32_t k = 0u; k < eff_acc; ++k) {
-                    if (out_b[k] == kTekkenEos) {
+                    if (out_b[k] == eos_id) {
+                        eos_truncated[b] = true;
+                        eos_trunc_idx[b] = k;
                         eff_acc = k;
                         eff_cnt = k + 1u;
                         break;
@@ -5957,6 +5967,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             const int32_t* h_seq = mtp->h_batch_verify_seq + (size_t)b * K;
             int32_t*       out_b = out_tokens_stride8 + (size_t)b * 8u;
             const uint32_t lim   = max_acc_slot[b];
+            const bool slot_ignore_eos = (ignore_eos_mask != nullptr && ignore_eos_mask[b] != 0u);
             uint32_t cnt = 0u;
             uint32_t acc = 0u;
 
@@ -5974,6 +5985,12 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     cudaStreamSynchronize(st);
                     if (tgt == h_seq[1u + d]) {
                         out_b[cnt++] = tgt;
+                        if (!slot_ignore_eos && eos_id >= 0 && tgt == eos_id) {
+                            eos_truncated[b] = true;
+                            eos_trunc_idx[b] = d;
+                            rejected = true;
+                            break;
+                        }
                         ++acc;
                     } else {
                         out_b[cnt++] = tgt;
@@ -6010,6 +6027,12 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     if (u < accept_prob) {
                         out_b[cnt++] = xd;
                         if (slot_mask) launch_mark_seen_token(slot_mask, V, xd, st);
+                        if (!slot_ignore_eos && eos_id >= 0 && xd == eos_id) {
+                            eos_truncated[b] = true;
+                            eos_trunc_idx[b] = d;
+                            rejected = true;
+                            break;
+                        }
                         ++acc;
                     } else {
                         launch_spec_residual_probs(mtp->d_target_probs, q_row, V,
@@ -6041,16 +6064,6 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     out_b[cnt++] = bonus;
                 }
             }
-            if (V >= 65536u) {
-                constexpr int32_t kTekkenEos = 2;
-                for (uint32_t k = 0u; k < acc; ++k) {
-                    if (out_b[k] == kTekkenEos) {
-                        acc = k;
-                        cnt = k + 1u;
-                        break;
-                    }
-                }
-            }
             n_acc[b]      = acc;
             out_counts[b] = cnt;
         }
@@ -6058,13 +6071,24 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
 
     uint64_t total_d = 0ull, total_a = 0ull;
     for (uint32_t b = 0u; b < B; ++b) {
-        const uint32_t s = slot_ids[b];
-        total_d += max_acc_slot[b];
-        total_a += n_acc[b];
-        if (max_acc_slot[b] > 0u) {
-            const float trials = (float)std::min(n_acc[b] + 1u, max_acc_slot[b]);
-            mtp->acc_num_ema[s] = 0.75f * mtp->acc_num_ema[s] + 0.25f * (float)n_acc[b];
-            mtp->acc_den_ema[s] = 0.75f * mtp->acc_den_ema[s] + 0.25f * trials;
+        const uint32_t s   = slot_ids[b];
+        const uint32_t lim = max_acc_slot[b];
+        if (eos_truncated[b]) {
+            const uint32_t eval_d = std::min(eos_trunc_idx[b] + 1u, lim);
+            total_d += eval_d;
+            total_a += eval_d;
+            if (eval_d > 0u) {
+                mtp->acc_num_ema[s] = 0.75f * mtp->acc_num_ema[s] + 0.25f * (float)eval_d;
+                mtp->acc_den_ema[s] = 0.75f * mtp->acc_den_ema[s] + 0.25f * (float)eval_d;
+            }
+        } else {
+            total_d += lim;
+            total_a += n_acc[b];
+            if (lim > 0u) {
+                const float trials = (float)std::min(n_acc[b] + 1u, lim);
+                mtp->acc_num_ema[s] = 0.75f * mtp->acc_num_ema[s] + 0.25f * (float)n_acc[b];
+                mtp->acc_den_ema[s] = 0.75f * mtp->acc_den_ema[s] + 0.25f * trials;
+            }
         }
     }
 
@@ -6155,7 +6179,8 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                                  uint32_t max_emit, uint32_t req_kd, bool allow_mtp,
                                  int32_t* out_tokens, uint32_t& out_count,
                                  uint64_t& drafted_cnt, uint64_t& accepted_cnt,
-                                 const M5SamplingParams* sampling) {
+                                 const M5SamplingParams* sampling,
+                                 bool ignore_eos = false) {
     out_count = 0u;
     if (max_emit == 0u || sess >= eng->opts.max_batch) return false;
 
@@ -6427,6 +6452,9 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
 
     /* 3. Exact acceptance: greedy match OR lossless Leviathan stochastic rejection sampling */
     uint32_t n_acc = 0u;
+    bool     eos_truncated = false;
+    uint32_t eos_trunc_idx = 0u;
+    const int32_t eos_id   = mtp->eos_token_id;
     if (is_greedy && sp_in.presence_penalty == 0.0f) {
         launch_sample_tokens(d_v_logits, K, V, mtp->d_greedy_sp, mtp->d_verify_toks, st);
         int32_t target_toks_fb[8]{};
@@ -6451,30 +6479,6 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         if (n_acc == actual_kd) {
             out_tokens[out_count++] = h_tgt[actual_kd];
         }
-        if (V >= 65536u) {
-            constexpr int32_t kTekkenEos = 2;
-            for (uint32_t k = 0u; k < n_acc; ++k) {
-                if (out_tokens[k] == kTekkenEos) {
-                    n_acc     = k;
-                    out_count = k + 1u;
-                    break;
-                }
-            }
-        }
-        if (slot_mask && out_count > 0u) {
-            if (out_count <= 4u) {
-                mtp_mark_seen_4_kernel<<<1u, 32u, 0, st>>>(
-                    slot_mask, V, out_count,
-                    out_tokens[0],
-                    out_count > 1u ? out_tokens[1] : -1,
-                    out_count > 2u ? out_tokens[2] : -1,
-                    out_count > 3u ? out_tokens[3] : -1);
-            } else {
-                for (uint32_t i = 0u; i < out_count; ++i) {
-                    launch_mark_seen_token(slot_mask, V, out_tokens[i], st);
-                }
-            }
-        }
     } else if (is_greedy) {
         /* Greedy with presence_penalty: evaluate sequentially so each emitted token updates slot_mask. */
         M5SamplingParams sp_step = sp_in;
@@ -6490,6 +6494,12 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             cudaStreamSynchronize(st);
             if (tgt == verify_seq[1u + d]) {
                 out_tokens[out_count++] = tgt;
+                if (!ignore_eos && eos_id >= 0 && tgt == eos_id) {
+                    eos_truncated = true;
+                    eos_trunc_idx = d;
+                    rejected = true;
+                    break;
+                }
                 ++n_acc;
             } else {
                 out_tokens[out_count++] = tgt;
@@ -6540,16 +6550,6 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         for (uint32_t i = 0u; i < emit_n; ++i) {
             out_tokens[out_count++] = mtp->h_stoch_out[1u + i];
         }
-        if (V >= 65536u) {
-            constexpr int32_t kTekkenEos = 2;
-            for (uint32_t k = 0u; k < n_acc; ++k) {
-                if (out_tokens[k] == kTekkenEos) {
-                    n_acc     = k;
-                    out_count = k + 1u;
-                    break;
-                }
-            }
-        }
     } else {
         /* General lossless Leviathan et al. stochastic rejection sampling (top_k, top_p, presence_penalty, suffix):
          * Accept x_d ~ q_d with prob min(1, p_d(x_d) / q_d(x_d)); on rejection sample from
@@ -6577,6 +6577,12 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             if (u < accept_prob) {
                 out_tokens[out_count++] = xd;
                 if (slot_mask) launch_mark_seen_token(slot_mask, V, xd, st);
+                if (!ignore_eos && eos_id >= 0 && xd == eos_id) {
+                    eos_truncated = true;
+                    eos_trunc_idx = d;
+                    rejected = true;
+                    break;
+                }
                 ++n_acc;
             } else {
                 /* Sample from normalized residual max(0, p_d - q_d). */
@@ -6611,23 +6617,52 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
     }
 
-    if (V >= 65536u) {
-        constexpr int32_t kTekkenEos = 2;
+    /* Unified transactional EOS truncation across greedy & Leviathan stochastic paths:
+     * when !ignore_eos and an accepted draft token j (0 <= j < n_acc) equals eos_id,
+     * truncate strictly at j so out_tokens[j] == eos_id is the FINAL emitted token and
+     * GDP/KV/sess_pos/slot_hidden/MTP state roll back to pre-EOS ckpt_idx = j! */
+    if (!ignore_eos && eos_id >= 0 && !eos_truncated) {
         for (uint32_t k = 0u; k < n_acc; ++k) {
-            if (out_tokens[k] == kTekkenEos) {
-                n_acc     = k;
-                out_count = k + 1u;
+            if (out_tokens[k] == eos_id) {
+                eos_truncated = true;
+                eos_trunc_idx = k;
+                n_acc         = k;
+                out_count     = k + 1u;
                 break;
             }
         }
     }
+    if (is_greedy && sp_in.presence_penalty == 0.0f && slot_mask && out_count > 0u) {
+        if (out_count <= 4u) {
+            mtp_mark_seen_4_kernel<<<1u, 32u, 0, st>>>(
+                slot_mask, V, out_count,
+                out_tokens[0],
+                out_count > 1u ? out_tokens[1] : -1,
+                out_count > 2u ? out_tokens[2] : -1,
+                out_count > 3u ? out_tokens[3] : -1);
+        } else {
+            for (uint32_t i = 0u; i < out_count; ++i) {
+                launch_mark_seen_token(slot_mask, V, out_tokens[i], st);
+            }
+        }
+    }
 
-    drafted_cnt  += actual_kd;
-    accepted_cnt += n_acc;
-    if (actual_kd > 0u) {
-        const float trials = (float)std::min(n_acc + 1u, actual_kd);
-        mtp->acc_num_ema[sess] = 0.75f * mtp->acc_num_ema[sess] + 0.25f * (float)n_acc;
-        mtp->acc_den_ema[sess] = 0.75f * mtp->acc_den_ema[sess] + 0.25f * trials;
+    if (eos_truncated) {
+        const uint32_t eval_d = std::min(eos_trunc_idx + 1u, actual_kd);
+        drafted_cnt  += eval_d;
+        accepted_cnt += eval_d;
+        if (eval_d > 0u) {
+            mtp->acc_num_ema[sess] = 0.75f * mtp->acc_num_ema[sess] + 0.25f * (float)eval_d;
+            mtp->acc_den_ema[sess] = 0.75f * mtp->acc_den_ema[sess] + 0.25f * (float)eval_d;
+        }
+    } else {
+        drafted_cnt  += actual_kd;
+        accepted_cnt += n_acc;
+        if (actual_kd > 0u) {
+            const float trials = (float)std::min(n_acc + 1u, actual_kd);
+            mtp->acc_num_ema[sess] = 0.75f * mtp->acc_num_ema[sess] + 0.25f * (float)n_acc;
+            mtp->acc_den_ema[sess] = 0.75f * mtp->acc_den_ema[sess] + 0.25f * trials;
+        }
     }
 
     /* 4. Zero-re-forward in-GPU GDP rollback if any draft token was rejected */
@@ -7243,6 +7278,118 @@ void mtp_try_fuse_qkv(M5MtpModule* mtp, cudaStream_t st) {
     }
 }
 
+bool mtp_read_file_slice(const std::string& path, size_t max_tail_bytes, std::string& out) {
+    out.clear();
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    const long fsz = std::ftell(f);
+    if (fsz <= 0) {
+        std::fclose(f);
+        return false;
+    }
+    size_t to_read = (size_t)fsz;
+    long offset = 0;
+    if (max_tail_bytes > 0u && to_read > max_tail_bytes) {
+        offset = fsz - (long)max_tail_bytes;
+        to_read = max_tail_bytes;
+    }
+    if (std::fseek(f, offset, SEEK_SET) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    out.resize(to_read);
+    const size_t nread = std::fread(&out[0], 1u, to_read, f);
+    std::fclose(f);
+    out.resize(nread);
+    return !out.empty();
+}
+
+bool mtp_parse_json_int_field(const std::string& text, const char* key, int32_t& out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = text.find(needle);
+    while (pos != std::string::npos) {
+        size_t i = pos + needle.size();
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+        if (i < text.size() && text[i] == ':') {
+            ++i;
+            while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+            if (i < text.size() && text[i] == '[') {
+                ++i;
+                while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+            }
+            if (i < text.size() && ((text[i] >= '0' && text[i] <= '9') || text[i] == '-')) {
+                char* endp = nullptr;
+                const long v = std::strtol(text.c_str() + i, &endp, 10);
+                if (endp != text.c_str() + i) {
+                    out = (int32_t)v;
+                    return true;
+                }
+            }
+        }
+        pos = text.find(needle, pos + needle.size());
+    }
+    return false;
+}
+
+int32_t mtp_resolve_eos_token_id(const char* model_dir, uint32_t vocab_size) {
+    if (model_dir && *model_dir) {
+        const std::string dir(model_dir);
+        std::string txt;
+        int32_t val = -1;
+
+        /* 1. HF config.json / Mistral params.json explicit eos_token_id */
+        if (mtp_read_file_slice(dir + "/config.json", 0u, txt) &&
+            mtp_parse_json_int_field(txt, "eos_token_id", val) &&
+            val >= 0 && (uint32_t)val < vocab_size) {
+            return val;
+        }
+        if (mtp_read_file_slice(dir + "/params.json", 0u, txt) &&
+            mtp_parse_json_int_field(txt, "eos_token_id", val) &&
+            val >= 0 && (uint32_t)val < vocab_size) {
+            return val;
+        }
+
+        /* 2. Mistral Tekken tekken.json special_tokens entry for "</s>" */
+        auto probe_tekken = [&](const std::string& t) -> int32_t {
+            const size_t st_pos = t.find("\"special_tokens\"");
+            if (st_pos == std::string::npos) return -1;
+            const size_t eos_pos = t.find("\"</s>\"", st_pos);
+            if (eos_pos == std::string::npos) return -1;
+            const size_t ob = t.rfind('{', eos_pos);
+            const size_t cb = t.find('}', eos_pos);
+            if (ob == std::string::npos || cb == std::string::npos || ob < st_pos || cb <= ob) return -1;
+            int32_t rank = -1;
+            if (mtp_parse_json_int_field(t.substr(ob, cb - ob + 1u), "rank", rank) &&
+                rank >= 0 && (uint32_t)rank < vocab_size) {
+                return rank;
+            }
+            return -1;
+        };
+        if (mtp_read_file_slice(dir + "/tekken.json", 512u * 1024u, txt)) {
+            int32_t r = probe_tekken(txt);
+            if (r >= 0) return r;
+            if (txt.find("\"special_tokens\"") == std::string::npos &&
+                mtp_read_file_slice(dir + "/tekken.json", 0u, txt)) {
+                r = probe_tekken(txt);
+                if (r >= 0) return r;
+            }
+        }
+
+        /* 3. tokenizer_config.json explicit eos_token_id */
+        if (mtp_read_file_slice(dir + "/tokenizer_config.json", 0u, txt) &&
+            mtp_parse_json_int_field(txt, "eos_token_id", val) &&
+            val >= 0 && (uint32_t)val < vocab_size) {
+            return val;
+        }
+    }
+    /* Canonical Tekken </s> = 2 fallback */
+    return (vocab_size > 2u) ? 2 : -1;
+}
+
 } /* anonymous namespace */
 
 /* ============================================================================
@@ -7284,6 +7431,7 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     mtp->num_heads        = c.num_attention_heads;
     mtp->head_dim         = c.head_dim;
     mtp->vocab_size       = c.vocab_size;
+    mtp->eos_token_id     = mtp_resolve_eos_token_id(model_dir, c.vocab_size);
     mtp->rms_eps          = c.rms_norm_eps;
     mtp->act_clamp        = c.activation_clamp_value;
 
@@ -8302,13 +8450,14 @@ bool m5_mtp_run_spec_step_slot0(M5Engine* eng, M5MtpModule* mtp,
                                 int32_t cur_tok, uint32_t max_emit, bool allow_mtp,
                                 int32_t* out_tokens, uint32_t* out_count,
                                 uint64_t* out_drafted, uint64_t* out_accepted,
-                                const M5SamplingParams* sampling) {
+                                const M5SamplingParams* sampling,
+                                bool ignore_eos) {
     if (!eng || !mtp || !mtp->ready || !out_tokens || !out_count) return false;
     uint32_t cnt = 0u;
     uint64_t d = 0ull, a = 0ull;
     const bool ok = run_slot_spec_transactional(
         eng, mtp, 0u, cur_tok, max_emit, 0u, allow_mtp,
-        out_tokens, cnt, d, a, sampling);
+        out_tokens, cnt, d, a, sampling, ignore_eos);
     if (!ok) return false;
     *out_count = cnt;
     if (out_drafted)  *out_drafted  = d;
@@ -8321,7 +8470,8 @@ bool m5_mtp_run_spec_step_batch(M5Engine* eng, M5MtpModule* mtp,
                                 const int32_t* input_tokens, const uint32_t* max_emit_per_slot,
                                 uint32_t req_kd, int32_t* out_tokens_stride8, uint32_t* out_counts,
                                 uint64_t* out_drafted, uint64_t* out_accepted, uint32_t* out_used_kd,
-                                const M5SamplingParams* sampling_params) {
+                                const M5SamplingParams* sampling_params,
+                                const uint8_t* ignore_eos_mask) {
     if (!eng || !mtp || !mtp->ready || B == 0u || !slot_ids || !input_tokens ||
         !out_tokens_stride8 || !out_counts) {
         return false;
@@ -8339,7 +8489,7 @@ bool m5_mtp_run_spec_step_batch(M5Engine* eng, M5MtpModule* mtp,
         return run_batch_spec_transactional(
             eng, mtp, B, slot_ids, input_tokens, max_emit_per_slot, req_kd,
             out_tokens_stride8, out_counts, out_drafted, out_accepted, out_used_kd,
-            sampling_params);
+            sampling_params, ignore_eos_mask);
     }
 
     if (B > mtp->max_batch_spec) {
@@ -8363,9 +8513,10 @@ bool m5_mtp_run_spec_step_batch(M5Engine* eng, M5MtpModule* mtp,
         uint32_t cnt = 0u;
         const M5SamplingParams* sp = sampling_params ? &sampling_params[b] : nullptr;
         const uint32_t max_emit = max_emit_per_slot ? max_emit_per_slot[b] : default_max_emit;
+        const bool slot_ignore_eos = (ignore_eos_mask != nullptr && ignore_eos_mask[b] != 0u);
         if (!run_slot_spec_transactional(
                 eng, mtp, slot_ids[b], input_tokens[b], max_emit, req_kd, true,
-                out_tokens_stride8 + (size_t)b * 8u, cnt, total_d, total_a, sp)) {
+                out_tokens_stride8 + (size_t)b * 8u, cnt, total_d, total_a, sp, slot_ignore_eos)) {
             return false;
         }
         out_counts[b] = cnt;
@@ -8374,4 +8525,34 @@ bool m5_mtp_run_spec_step_batch(M5Engine* eng, M5MtpModule* mtp,
     if (out_accepted) *out_accepted = total_a;
     if (out_used_kd)  *out_used_kd  = (req_kd > 0u) ? std::min(req_kd, mtp->max_depth) : mtp->max_depth;
     return true;
+}
+
+int32_t m5_mtp_engine_eos_token_id(const M5Engine* eng) {
+    if (!eng) return -1;
+    if (eng->mtp && eng->mtp->ready) return eng->mtp->eos_token_id;
+    return mtp_resolve_eos_token_id(eng->model_dir.c_str(), eng->cfg.vocab_size);
+}
+
+bool m5_mtp_engine_spec_step_slot0(M5Engine* eng, int32_t cur_tok, uint32_t max_emit, bool allow_mtp,
+                                   int32_t* out_tokens, uint32_t* out_count,
+                                   uint64_t* out_drafted, uint64_t* out_accepted,
+                                   const M5SamplingParams* sampling,
+                                   bool ignore_eos) {
+    if (!eng || !eng->mtp || !m5_mtp_is_ready(eng->mtp)) return false;
+    return m5_mtp_run_spec_step_slot0(eng, eng->mtp, cur_tok, max_emit, allow_mtp,
+                                      out_tokens, out_count, out_drafted, out_accepted,
+                                      sampling, ignore_eos);
+}
+
+bool m5_mtp_engine_spec_step_batch(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
+                                   const int32_t* input_tokens, const uint32_t* max_emit_per_slot,
+                                   uint32_t req_kd, int32_t* out_tokens_stride8, uint32_t* out_counts,
+                                   uint64_t* out_drafted, uint64_t* out_accepted, uint32_t* out_used_kd,
+                                   const M5SamplingParams* sampling_params,
+                                   const uint8_t* ignore_eos_mask) {
+    if (!eng || !eng->mtp || !m5_mtp_is_ready(eng->mtp)) return false;
+    return m5_mtp_run_spec_step_batch(eng, eng->mtp, B, slot_ids, input_tokens, max_emit_per_slot,
+                                      req_kd, out_tokens_stride8, out_counts,
+                                      out_drafted, out_accepted, out_used_kd,
+                                      sampling_params, ignore_eos_mask);
 }

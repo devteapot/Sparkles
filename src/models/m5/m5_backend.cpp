@@ -7,6 +7,7 @@
 
 #include "m5_backend.h"
 #include "m5_config.h"
+#include "m5_mtp.h"
 #include "m5_tokenizer.h"
 #include "m5_vision.h"
 
@@ -104,7 +105,9 @@ public:
         caps_.kv_pool_pages        = m5_engine_kv_pool_pages(eng_);
         caps_.max_pages_per_seq    = m5_engine_max_pages_per_seq(eng_);
         caps_.uses_state_snapshots = true; /* Hybrid GDP recurrent state */
-        caps_.eos_token_ids        = {2};  /* Tekken </s> = 2 */
+        const int32_t eos_id       = m5_mtp_engine_eos_token_id(eng_);
+        caps_.eos_token_ids        = (eos_id >= 0) ? std::vector<int32_t>{eos_id}
+                                                   : std::vector<int32_t>{2};
 
         /* Wave 2 MTP + Suffix speculative decoding */
         const bool has_mtp = m5_engine_has_mtp(eng_);
@@ -246,12 +249,21 @@ public:
                          bool allow_block_spec, std::vector<int32_t>& emitted_out,
                          uint64_t* out_drafted, uint64_t* out_accepted,
                          const SamplingParams* sampling) override {
+        return spec_step_slot0_ex(cur_tok, max_emit, allow_mtp, allow_block_spec,
+                                  emitted_out, out_drafted, out_accepted, sampling, false);
+    }
+
+    bool spec_step_slot0_ex(int32_t cur_tok, uint32_t max_emit, bool allow_mtp,
+                            bool allow_block_spec, std::vector<int32_t>& emitted_out,
+                            uint64_t* out_drafted, uint64_t* out_accepted,
+                            const SamplingParams* sampling,
+                            bool ignore_eos) override {
         (void)allow_block_spec;
         int32_t buf[8]{};
         uint32_t cnt = 0u;
-        const bool ok = m5_engine_spec_step_slot0(
+        const bool ok = m5_mtp_engine_spec_step_slot0(
             eng_, cur_tok, std::min(max_emit, 8u), allow_mtp,
-            buf, &cnt, out_drafted, out_accepted, sampling);
+            buf, &cnt, out_drafted, out_accepted, sampling, ignore_eos);
         if (!ok) return false;
         emitted_out.assign(buf, buf + cnt);
         return true;
@@ -261,13 +273,23 @@ public:
                          const int32_t* input_tokens, const uint32_t* max_emit_per_slot,
                          bool allow_block_spec, BatchSpecResult& result,
                          const SamplingParams* sampling_params) override {
+        return spec_step_batch_ex(mode, B, slot_ids, input_tokens, max_emit_per_slot,
+                                  allow_block_spec, result, sampling_params, nullptr);
+    }
+
+    bool spec_step_batch_ex(BatchSpecMode mode, uint32_t B, const uint32_t* slot_ids,
+                            const int32_t* input_tokens, const uint32_t* max_emit_per_slot,
+                            bool allow_block_spec, BatchSpecResult& result,
+                            const SamplingParams* sampling_params,
+                            const uint8_t* ignore_eos_mask) override {
         (void)mode;
         (void)allow_block_spec;
         result.ran_block_verify = false;
-        return m5_engine_spec_step_batch(
+        return m5_mtp_engine_spec_step_batch(
             eng_, B, slot_ids, input_tokens, max_emit_per_slot, result.req_kd,
             result.out_tokens_stride8, result.out_counts,
-            &result.drafted, &result.accepted, &result.used_kd, sampling_params);
+            &result.drafted, &result.accepted, &result.used_kd,
+            sampling_params, ignore_eos_mask);
     }
 
     void suffix_reset_slot(uint32_t sess) override { m5_engine_suffix_reset_slot(eng_, sess); }
