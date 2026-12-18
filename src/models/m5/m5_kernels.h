@@ -151,6 +151,19 @@ void launch_linear_bf16(
     bool accumulate,
     cudaStream_t stream);
 
+/* Fused dual-weight BF16 projection sharing one x_in read (DSA indexer wk + weights_proj):
+ *   Y_k[T, W_k.rows] = X[T, cols] @ W_k^T
+ *   Y_w[T, W_w.rows] = X[T, cols] @ W_w^T
+ * 0-ULP bit-exact to two launch_linear_bf16 calls on T = 1..4; HMMA.16816 on T = 5..32. */
+void launch_idx_wk_w_bf16(
+    const __nv_bfloat16* X,
+    const M5LinearWeight& W_k,
+    const M5LinearWeight& W_w,
+    __nv_bfloat16* Y_k,
+    __nv_bfloat16* Y_w,
+    uint32_t T,
+    cudaStream_t stream);
+
 /* Quantize BF16 weight matrix [rows, cols] -> NVFP4 block-16 on GPU during model load. */
 void launch_quantize_bf16_to_nvfp4(
     const __nv_bfloat16* src,

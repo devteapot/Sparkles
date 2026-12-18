@@ -1244,13 +1244,24 @@ void run_attn_indexer_proj(M5Engine* eng, const M5LayerWeights& lw,
             }
             launch_linear_bf16(q_in, lw.idx_q_proj, eng->d_idx_q, T_q, false, st);
         }
-        launch_linear_bf16(x_norm, lw.idx_k_proj, eng->d_idx_k, T, false, st);
-        if (lw.idx_k_norm_w) {
-            launch_layernorm_bf16(eng->d_idx_k, lw.idx_k_norm_w, lw.idx_k_norm_b,
-                                  eng->d_idx_k, T, c.index_head_dim, c.index_norm_eps, st);
-        }
-        if (!k_only) {
-            launch_linear_bf16(x_q, lw.idx_w_proj, eng->d_idx_w, T_q, false, st);
+        if (!k_only && q_row_off == 0u && T_q == T && T <= 32u &&
+            lw.idx_k_proj.format == M5_WEIGHT_BF16 && lw.idx_w_proj.format == M5_WEIGHT_BF16 &&
+            lw.idx_k_proj.cols == lw.idx_w_proj.cols) {
+            launch_idx_wk_w_bf16(x_norm, lw.idx_k_proj, lw.idx_w_proj,
+                                 eng->d_idx_k, eng->d_idx_w, T, st);
+            if (lw.idx_k_norm_w) {
+                launch_layernorm_bf16(eng->d_idx_k, lw.idx_k_norm_w, lw.idx_k_norm_b,
+                                      eng->d_idx_k, T, c.index_head_dim, c.index_norm_eps, st);
+            }
+        } else {
+            launch_linear_bf16(x_norm, lw.idx_k_proj, eng->d_idx_k, T, false, st);
+            if (lw.idx_k_norm_w) {
+                launch_layernorm_bf16(eng->d_idx_k, lw.idx_k_norm_w, lw.idx_k_norm_b,
+                                      eng->d_idx_k, T, c.index_head_dim, c.index_norm_eps, st);
+            }
+            if (!k_only) {
+                launch_linear_bf16(x_q, lw.idx_w_proj, eng->d_idx_w, T_q, false, st);
+            }
         }
     } else {
         if (!k_only) {
