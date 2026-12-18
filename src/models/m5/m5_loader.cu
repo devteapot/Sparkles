@@ -3044,11 +3044,13 @@ M5Engine* m5_engine_create(const char* model_dir,
      *       Branch A1b (Indexer): [after k/v ..):     d_idx_q_in, d_idx_k (d_mixer_proj already dead)
      *       Branch A2  (SDSA):    [attn_keep_end ..): d_sdsa_scores (x_norm/k/v/mixer_proj/idx_q_in/idx_k dead)
      *       Branch A3  (Out):     [0 .. b_mixer_out): d_mixer_out (strictly < off_mixer_tmp)
-     *       Branch A4  (Shared):  [0 .. b_moe_shared_in): d_moe_shared_in (written on eng->stream after
-     *                             mixer wide_write finishes, concurrently with moe_stream during Fork-Join)
+     *       Branch A4  (Shared):  [0 .. cur_a4): d_moe_shared_in, d_shared_mid, d_shared_out (written on
+     *                             eng->stream after mixer wide_write finishes, concurrently with moe_stream
+     *                             during Fork-Join; strictly < mixer_end)
      *   - Track B (Routed MoE on moe_stream: [mixer_end .. cur_b), STRICTLY DISJOINT from Track A):
      *       d_moe_out, d_topk_ids, d_topk_w, d_moe_latent_in, d_moe_latent_out, d_moe_acc, d_moe_mid
-     *       (Also guarantees d_moe_mid is strictly disjoint from d_x_norm, d_mixer_out, and d_moe_shared_in.)
+     *       (Also guarantees d_moe_mid is strictly disjoint from d_x_norm, d_mixer_out, d_moe_shared_in,
+     *        d_shared_mid, and d_shared_out.)
      *   - Track C (Post-Layers — strictly after all layers + final Fork-Join finish: [0 .. cur_c)):
      *       d_final_hidden, d_logits */
     {
@@ -3075,6 +3077,10 @@ M5Engine* m5_engine_create(const char* model_dir,
         const size_t b_sdsa_topk      = has_sdsa ? (size_t)max_T * c.index_topk * sizeof(int32_t) : 0u;
         const size_t b_sdsa_counts    = has_sdsa ? (size_t)max_T * sizeof(int32_t) : 0u;
         const size_t b_moe_shared_in  = (size_t)max_T * H * sizeof(__nv_bfloat16);
+        const size_t b_shared_mid     = (size_t)max_T * c.shared_intermediate_size * sizeof(__nv_bfloat16);
+        const size_t b_shared_out_f32 = (c.shared_intermediate_size > 0u)
+                                            ? ((size_t)max_T * H * sizeof(float))
+                                            : 0u;
         const size_t b_moe_latent_in  = (size_t)max_T * c.moe_latent_size * sizeof(__nv_bfloat16);
         const size_t b_moe_latent_out = (size_t)max_T * c.moe_latent_size * sizeof(__nv_bfloat16);
         const size_t b_moe_mid        = (size_t)max_T * max_mid * sizeof(__nv_bfloat16);
@@ -3115,6 +3121,8 @@ M5Engine* m5_engine_create(const char* model_dir,
 
         size_t cur_a4 = 0u;
         const size_t off_moe_shared_in = bump(cur_a4, b_moe_shared_in);
+        const size_t off_shared_mid    = bump(cur_a4, b_shared_mid);
+        const size_t off_shared_out    = bump(cur_a4, b_shared_out_f32);
 
         const size_t mixer_end = align256(std::max({cur_a1a, cur_a1b, cur_a2, cur_a3, cur_a4}));
 
@@ -3162,6 +3170,9 @@ M5Engine* m5_engine_create(const char* model_dir,
             eng->d_sdsa_counts = reinterpret_cast<int32_t*>(arena_ptr(off_sdsa_counts, b_sdsa_counts));
         }
         eng->d_moe_shared_in  = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_moe_shared_in, b_moe_shared_in));
+        eng->d_shared_mid     = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_shared_mid, b_shared_mid));
+        eng->d_shared_out_f32 = reinterpret_cast<float*>(arena_ptr(off_shared_out, b_shared_out_f32));
+        eng->d_shared_out     = reinterpret_cast<__nv_bfloat16*>(eng->d_shared_out_f32);
         eng->d_moe_latent_in  = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_moe_latent_in, b_moe_latent_in));
         eng->d_moe_latent_out = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_moe_latent_out, b_moe_latent_out));
         eng->d_moe_mid        = reinterpret_cast<__nv_bfloat16*>(arena_ptr(off_moe_mid, b_moe_mid));

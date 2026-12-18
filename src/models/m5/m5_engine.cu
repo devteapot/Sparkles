@@ -1284,6 +1284,45 @@ void run_shortcut_moe_routed(M5Engine* eng, const M5LayerWeights& lw, uint32_t T
     launch_linear_bf16(eng->d_moe_latent_out, lw.fc2_latent_proj, eng->d_moe_out, T, false, st);
 }
 
+bool can_use_fused_shared_write(const M5Engine* eng, const M5LayerWeights& lw) {
+    const M5ModelConfig& c = eng->cfg;
+    return !(c.moe_shortcut_post_norm && lw.shortcut_post_norm_w) &&
+           (c.shared_intermediate_size > 0u) &&
+           (lw.shared_up_proj.data != nullptr) &&
+           (lw.shared_down_proj.data != nullptr) &&
+           (eng->d_shared_mid != nullptr) &&
+           (eng->d_shared_out != nullptr) &&
+           (eng->d_shared_out_f32 != nullptr);
+}
+
+/* Compute Shared Expert into Track A scratch (d_shared_mid -> d_shared_out_f32 or d_shared_out).
+ * Strictly disjoint from Track B (moe_stream) so it overlaps routed MoE before ev_join.
+ * Returns true if exact FP32 output was written to d_shared_out_f32 (0-ULP bit-exact path). */
+bool run_shortcut_moe_shared_proj(M5Engine* eng, const M5LayerWeights& lw, uint32_t T, cudaStream_t st) {
+    const M5ModelConfig& c = eng->cfg;
+    launch_linear_bf16(eng->d_moe_shared_in, lw.shared_up_proj, eng->d_shared_mid, T, false, st);
+    launch_clamped_relu2_inplace(eng->d_shared_mid, T * c.shared_intermediate_size, c.activation_clamp_value, st);
+    if (try_launch_linear_fp32_out(eng->d_shared_mid, lw.shared_down_proj, eng->d_shared_out_f32, T, st)) {
+        return true;
+    }
+    launch_linear_bf16(eng->d_shared_mid, lw.shared_down_proj, eng->d_shared_out, T, false, st);
+    return false;
+}
+
+void run_shortcut_moe_fused_write(M5Engine* eng, const M5LayerWeights& lw, uint32_t T,
+                                  bool shared_is_f32, cudaStream_t st) {
+    const M5ModelConfig& c = eng->cfg;
+    if (shared_is_f32) {
+        launch_wide_write_add_f32(eng->d_streams, eng->d_moe_out, eng->d_shared_out_f32,
+                                  lw.moe_write_logit, lw.moe_retention_logit, c.wide_max_forget,
+                                  T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+    } else {
+        launch_wide_write_add(eng->d_streams, eng->d_moe_out, eng->d_shared_out,
+                              lw.moe_write_logit, lw.moe_retention_logit, c.wide_max_forget,
+                              T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+    }
+}
+
 void run_shortcut_moe_shared_finish(M5Engine* eng, const M5LayerWeights& lw, uint32_t T, cudaStream_t st) {
     const M5ModelConfig& c = eng->cfg;
     const uint32_t H = c.hidden_size;
@@ -1302,13 +1341,44 @@ void run_shortcut_moe_shared_finish(M5Engine* eng, const M5LayerWeights& lw, uin
                       T, R, H, c.residual_in_fp32, st);
 }
 
-void run_shortcut_moe(M5Engine* eng, const M5LayerWeights& lw, uint32_t T, cudaStream_t st) {
+/* Fork-Join Shortcut MoE tail: run Shared Expert on Track A (st) concurrently with Routed MoE
+ * on Track B (moe_st), join only right before the fused dual-input wide-residual write.
+ * Preserves the c.moe_shortcut_post_norm == true path untouched via run_shortcut_moe_shared_finish. */
+void run_shortcut_moe_fork_join_finish(M5Engine* eng, const M5LayerWeights& lw, uint32_t T,
+                                       cudaStream_t st, cudaStream_t moe_st, cudaEvent_t ev_join) {
+    const M5ModelConfig& c = eng->cfg;
+    launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
+                             eng->d_moe_shared_in, T, c.wide_streams, c.hidden_size,
+                             c.rms_norm_eps, c.residual_in_fp32, st);
+    if (can_use_fused_shared_write(eng, lw)) {
+        const bool shared_f32 = run_shortcut_moe_shared_proj(eng, lw, T, st);
+        cudaEventRecord(ev_join, moe_st);
+        cudaStreamWaitEvent(st, ev_join, 0);
+        run_shortcut_moe_fused_write(eng, lw, T, shared_f32, st);
+    } else {
+        cudaEventRecord(ev_join, moe_st);
+        cudaStreamWaitEvent(st, ev_join, 0);
+        run_shortcut_moe_shared_finish(eng, lw, T, st);
+    }
+}
+
+void run_shortcut_moe(M5Engine* eng, const M5LayerWeights& lw, uint32_t T, cudaStream_t st,
+                      bool force_unfused = false) {
     const M5ModelConfig& c = eng->cfg;
     run_shortcut_moe_routed(eng, lw, T, st);
     launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
                              eng->d_moe_shared_in, T, c.wide_streams, c.hidden_size,
                              c.rms_norm_eps, c.residual_in_fp32, st);
-    run_shortcut_moe_shared_finish(eng, lw, T, st);
+    /* Single-stream prefill (T >= 8) uses Tensor Core OMMA/cuBLASLt where hiding the BF16 add in the
+     * GEMM epilogue (accumulate=true) avoids an extra 24 MiB read in bandwidth-bound wide_write.
+     * For small T < 8, 0-ULP FP32 dual-input wide_write eliminates accumulate=true RMW cleanly. */
+    const bool use_fused = !force_unfused && can_use_fused_shared_write(eng, lw) && (T < 8u);
+    if (use_fused) {
+        const bool shared_f32 = run_shortcut_moe_shared_proj(eng, lw, T, st);
+        run_shortcut_moe_fused_write(eng, lw, T, shared_f32, st);
+    } else {
+        run_shortcut_moe_shared_finish(eng, lw, T, st);
+    }
 }
 
 bool engine_has_sdsa_layers(const M5Engine* eng) {
@@ -1515,11 +1585,7 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
         }
         if (is_moe) {
             if (forked) {
-                launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
-                                         eng->d_moe_shared_in, B, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
-                cudaEventRecord(ev_join, moe_st);
-                cudaStreamWaitEvent(st, ev_join, 0);
-                run_shortcut_moe_shared_finish(eng, lw, B, st);
+                run_shortcut_moe_fork_join_finish(eng, lw, B, st, moe_st, ev_join);
             } else {
                 run_shortcut_moe(eng, lw, B, st);
             }
@@ -1718,11 +1784,7 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
         }
         if (is_moe) {
             if (forked) {
-                launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
-                                         eng->d_moe_shared_in, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
-                cudaEventRecord(ev_join, moe_st);
-                cudaStreamWaitEvent(st, ev_join, 0);
-                run_shortcut_moe_shared_finish(eng, lw, T, st);
+                run_shortcut_moe_fork_join_finish(eng, lw, T, st, moe_st, ev_join);
             } else {
                 run_shortcut_moe(eng, lw, T, st);
             }
@@ -1935,7 +1997,7 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
         }
 
         if (is_moe) {
-            run_shortcut_moe(eng, lw, T, st);
+            run_shortcut_moe(eng, lw, T, st, dump_layer_debug);
             if (dump_layer_debug) {
                 debug_print_bf16_stats(st, (int)l, "shortcut_moe_out", eng->d_moe_out, T, H);
                 debug_print_moe_router(st, (int)l, eng->d_topk_ids, eng->d_topk_w, T, c.num_experts_per_tok);

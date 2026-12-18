@@ -273,6 +273,9 @@ struct M5Engine {
     int32_t*       d_sdsa_counts    = nullptr; /* [max_T] if SDSA */
     __nv_bfloat16* d_moe_routed_in  = nullptr; /* [max_T, H] */
     __nv_bfloat16* d_moe_shared_in  = nullptr; /* [max_T, H] */
+    __nv_bfloat16* d_shared_mid     = nullptr; /* [max_T, shared_inter] Track A (strictly disjoint from Track B) */
+    __nv_bfloat16* d_shared_out     = nullptr; /* [max_T, H] BF16 view of d_shared_out_f32 (Track A) */
+    float*         d_shared_out_f32 = nullptr; /* [max_T, H] FP32 Track A (0-ULP shared_down output) */
     __nv_bfloat16* d_moe_latent_in  = nullptr; /* [max_T, latent_dim] */
     __nv_bfloat16* d_moe_latent_out = nullptr; /* [max_T, latent_dim] */
     __nv_bfloat16* d_moe_mid        = nullptr; /* [max_T * top_k, max(moe_I, shared_I, dense_I)] */
@@ -524,6 +527,44 @@ void launch_sdsa_select_topk_decode_batch_ex(
     int32_t* d_topk_indices,
     int32_t* d_valid_counts,
     bool idx_fp8,
+    cudaStream_t stream);
+
+/* Fused dual-input Wide-Residual Write: streams[r] = g_r * streams[r] + w_r * (update_a + update_b).
+ * Eliminates accumulate=true RMW on d_moe_out and enables Track A Shared-Expert Fork-Join overlap. */
+void launch_wide_write_add(
+    void* streams,
+    const __nv_bfloat16* update_a,
+    const __nv_bfloat16* update_b,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    uint32_t T, uint32_t R, uint32_t H,
+    bool residual_fp32,
+    cudaStream_t stream);
+
+/* Exact FP32-output dense linear projection (0-ULP match to launch_linear_bf16 pre-BF16-round
+ * for BF16/MXFP8/FP8 weights when T < 8 or capturing CUDA Graph). Returns false if caller
+ * should fall back to BF16 launch_linear_bf16 (e.g. NVFP4/MXFP4 dense or prefill TC). */
+bool try_launch_linear_fp32_out(
+    const __nv_bfloat16* X,
+    const M5LinearWeight& W,
+    float* Y_f32,
+    uint32_t T,
+    cudaStream_t stream);
+
+/* Fused 0-ULP dual-input Wide-Residual Write combining BF16 routed output + FP32 shared output:
+ *   u = bf16(update_f32 + bf16_to_f32(update_bf16))
+ *   streams[r] = g_r * streams[r] + w_r * u
+ * 0-ULP bit-exact to shared_down_proj(..., accumulate=true, out=d_moe_out) + launch_wide_write! */
+void launch_wide_write_add_f32(
+    void* streams,
+    const __nv_bfloat16* update_bf16,
+    const float* update_f32,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    uint32_t T, uint32_t R, uint32_t H,
+    bool residual_fp32,
     cudaStream_t stream);
 
 } /* namespace m5 */
