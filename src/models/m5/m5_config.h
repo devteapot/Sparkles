@@ -8,6 +8,7 @@
  */
 
 #include "core/sparkles_types.h"
+#include "core/steering_svec.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -288,6 +289,33 @@ const char* m5_layer_type_name(M5LayerType t);
 const char* m5_weight_format_name(M5WeightFormat fmt);
 const char* m5_dense_mode_name(M5DenseQuantMode mode);
 
+/* Validate an .svec header against an M5ModelConfig (pure host helper). */
+static inline bool m5_validate_svec_for_config(const sparkles::SvecHeader& hdr,
+                                               const M5ModelConfig& cfg,
+                                               std::string* err = nullptr) {
+    auto fail = [&](const std::string& msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+    if (!sparkles::svec_validate_header(hdr, err)) {
+        return false;
+    }
+    if (hdr.num_layers != cfg.num_hidden_layers) {
+        return fail("Steering vector num_layers=" + std::to_string(hdr.num_layers) +
+                    " != Mistral 5 num_hidden_layers=" + std::to_string(cfg.num_hidden_layers));
+    }
+    if (hdr.hidden_size != cfg.hidden_size) {
+        return fail("Steering vector hidden_size=" + std::to_string(hdr.hidden_size) +
+                    " != Mistral 5 hidden_size=" + std::to_string(cfg.hidden_size));
+    }
+    if (!sparkles::svec_valid_layer_mask(hdr.ffn_layer_mask, cfg.num_hidden_layers) ||
+        !sparkles::svec_valid_layer_mask(hdr.attn_layer_mask, cfg.num_hidden_layers)) {
+        return fail("Steering vector layer masks must be confined to [0, " +
+                    std::to_string(cfg.num_hidden_layers) + ")");
+    }
+    return true;
+}
+
 struct M5Engine;
 struct M5StateSnapshot;
 
@@ -336,6 +364,19 @@ void m5_engine_suffix_reset_slot(M5Engine* eng, uint32_t sess);
 void m5_engine_suffix_observe_slot(M5Engine* eng, uint32_t sess,
                                    int start_pos, const int32_t* tokens, uint32_t n);
 bool m5_engine_suffix_batch_has_match(const M5Engine* eng, uint32_t B, const uint32_t* slot_ids);
+
+/* Runtime .svec activation steering (zero overhead when unloaded) */
+bool     m5_engine_has_steering(const M5Engine* eng);
+uint32_t m5_engine_num_steering_vectors(const M5Engine* eng);
+const std::vector<sparkles::SteeringVectorInfo>& m5_engine_steering_vectors(const M5Engine* eng);
+bool     m5_engine_load_steering_vec(M5Engine* eng, const char* svec_path, std::string* err = nullptr);
+void     m5_engine_set_slot_steering(M5Engine* eng,
+                                     uint32_t sess,
+                                     int32_t vector_id,
+                                     float proj_scale,
+                                     float add_scale,
+                                     bool active,
+                                     bool prefill_active = false);
 
 /* Recurrent GDP + MTP state snapshots (for exact prefix-cache restore) */
 M5StateSnapshot* m5_engine_alloc_snapshot(M5Engine* eng);

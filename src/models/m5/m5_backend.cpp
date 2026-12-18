@@ -150,6 +150,12 @@ public:
         fields.push_back(HealthField::make_bool("vision_fp8", m5_engine_vision_is_fp8(eng_)));
         fields.push_back(HealthField::make_u64("lazy_graph_captures", m5_engine_lazy_graph_captures(eng_)));
         fields.push_back(HealthField::make_double("default_min_p", (double)caps_.default_min_p));
+        const auto& svecs = m5_engine_steering_vectors(eng_);
+        if (!svecs.empty()) {
+            fields.push_back(HealthField::make_u64("steering_num_layers", svecs[0].num_layers));
+            fields.push_back(HealthField::make_u64("steering_hidden_size", svecs[0].hidden_size));
+            fields.push_back(HealthField::make_u64("steering_rank", svecs[0].rank));
+        }
         return fields;
     }
 
@@ -270,6 +276,20 @@ public:
     }
     bool suffix_batch_has_match(uint32_t B, const uint32_t* slot_ids) const override {
         return m5_engine_suffix_batch_has_match(eng_, B, slot_ids);
+    }
+
+    const std::vector<SteeringVectorInfo>& steering_vectors() const override {
+        return m5_engine_steering_vectors(eng_);
+    }
+
+    void set_slot_steering(uint32_t sess,
+                           int32_t vector_id,
+                           float proj_scale,
+                           float add_scale,
+                           bool active,
+                           bool prefill_active = false) override {
+        m5_engine_set_slot_steering(eng_, sess, vector_id, proj_scale, add_scale,
+                                    active, prefill_active);
     }
 
 private:

@@ -131,7 +131,7 @@ struct M5DecodeGraphCache {
     M5DecodeGraphCache(const M5DecodeGraphCache&) = delete;
     M5DecodeGraphCache& operator=(const M5DecodeGraphCache&) = delete;
 
-    void destroy() {
+    void invalidate_graphs() {
         for (int m = 0; m < 2; ++m) {
             for (uint32_t b = 0u; b <= MAX_GRAPH_B; ++b) {
                 if (decode[m][b].exec)  { cudaGraphExecDestroy(decode[m][b].exec); decode[m][b].exec  = nullptr; }
@@ -144,6 +144,10 @@ struct M5DecodeGraphCache {
                 verify[m][k].failed = false;
             }
         }
+    }
+
+    void destroy() {
+        invalidate_graphs();
         if (ev_join)        { cudaEventDestroy(ev_join);         ev_join        = nullptr; }
         if (ev_fork)        { cudaEventDestroy(ev_fork);         ev_fork        = nullptr; }
         if (moe_stream)     { cudaStreamDestroy(moe_stream);     moe_stream     = nullptr; }
@@ -161,6 +165,35 @@ struct M5DecodeGraphCache {
     }
 
     ~M5DecodeGraphCache() { destroy(); }
+};
+
+/* Runtime .svec activation steering device descriptors (CUDA-Graph safe) */
+static constexpr uint32_t M5_STEER_MAX_VECS = sparkles::SVEC_MAX_VECTORS;
+static constexpr uint32_t M5_STEER_PIN_RING = 8u;
+
+struct alignas(16) M5SlotSteeringDev {
+    int32_t vector_id;   /* -1 = inactive, 0..M5_STEER_MAX_VECS-1 */
+    float   proj_scale;  /* directional projection scale (0.0f disables) */
+    float   add_scale;   /* additive steering scale (0.0f disables) */
+    uint8_t active;      /* 1 = active, 0 = paused/inactive */
+    uint8_t pad[3];
+};
+
+struct M5SteerVecDesc {
+    const __nv_bfloat16* ffn_data;        /* [popcount(ffn_layer_mask),  rank, H] BF16 */
+    const __nv_bfloat16* attn_data;       /* [popcount(attn_layer_mask), rank, H] BF16 */
+    uint64_t             ffn_layer_mask;  /* bit l => merged layer l in [0..num_hidden_layers-1] */
+    uint64_t             attn_layer_mask; /* bit l => merged layer l in [0..num_hidden_layers-1] */
+    uint32_t             rank;            /* 1..SVEC_MAX_RANK */
+    uint32_t             pad;
+};
+
+struct M5SteerBank {
+    uint32_t       num_vecs;
+    uint32_t       pad;
+    uint64_t       union_ffn_mask;
+    uint64_t       union_attn_mask;
+    M5SteerVecDesc vecs[M5_STEER_MAX_VECS];
 };
 
 struct M5Engine {
@@ -259,6 +292,71 @@ struct M5Engine {
     M5VisionModule*       vision = nullptr;
     M5DecodeGraphCache    decode_graphs{};
     std::atomic<uint64_t> lazy_graph_captures{0ull};
+
+    /* Runtime .svec activation steering (zero overhead when unloaded) */
+    M5SteerBank                               h_steer_bank{};
+    M5SteerBank*                              d_steer_bank          = nullptr;
+    M5SlotSteeringDev*                        d_slot_steering       = nullptr; /* [steer_slot_cap] */
+    M5SlotSteeringDev*                        h_slot_steer_ring     = nullptr; /* pinned [M5_STEER_PIN_RING * steer_slot_cap] */
+    uint32_t*                                 d_ragged_tok_slots    = nullptr; /* [max_work_tokens] */
+    uint32_t                                  steer_slot_cap        = 0u;
+    uint32_t                                  steer_pin_ring_idx    = 0u;
+    std::vector<M5SlotSteeringDev>            h_slot_steer_decode;
+    std::vector<M5SlotSteeringDev>            h_slot_steer_prefill;
+    std::vector<sparkles::SteeringVectorInfo> steer_vec_infos;
+    bool                                      steer_bank_ready      = false;
+    bool                                      slot_steer_dirty      = false;
+    bool                                      slot_steer_is_prefill = false;
+
+    bool is_slot_steered(uint32_t sess, bool for_prefill) const {
+        if (!steer_bank_ready || sess >= steer_slot_cap) return false;
+        const M5SlotSteeringDev& c = for_prefill ? h_slot_steer_prefill[sess] : h_slot_steer_decode[sess];
+        return c.active != 0u && c.vector_id >= 0 && (c.proj_scale != 0.0f || c.add_scale != 0.0f);
+    }
+
+    bool sync_slot_steering_async(uint32_t n_slots, const uint32_t* slots, bool for_prefill) {
+        if (!steer_bank_ready || !d_slot_steering || !h_slot_steer_ring ||
+            steer_slot_cap == 0u || n_slots == 0u) {
+            return false;
+        }
+        bool any_active = false;
+        for (uint32_t i = 0u; i < n_slots; ++i) {
+            const uint32_t s = slots ? slots[i] : 0u;
+            if (is_slot_steered(s, for_prefill)) {
+                any_active = true;
+                break;
+            }
+        }
+        if (for_prefill) {
+            if (!any_active) return false;
+            if (slot_steer_dirty || !slot_steer_is_prefill) {
+                steer_pin_ring_idx = (steer_pin_ring_idx + 1u) % M5_STEER_PIN_RING;
+                M5SlotSteeringDev* dst_pin = h_slot_steer_ring + (size_t)steer_pin_ring_idx * steer_slot_cap;
+                std::memcpy(dst_pin, h_slot_steer_prefill.data(),
+                            (size_t)steer_slot_cap * sizeof(M5SlotSteeringDev));
+                cudaMemcpyAsync(d_slot_steering, dst_pin,
+                                (size_t)steer_slot_cap * sizeof(M5SlotSteeringDev),
+                                cudaMemcpyHostToDevice, stream);
+                slot_steer_dirty      = false;
+                slot_steer_is_prefill = true;
+            }
+            return true;
+        }
+        /* Decode / verify: ALWAYS sync when dirty or switching from prefill mode so baked-in
+         * CUDA Graph steering nodes see updated active=0 when a slot disables steering. */
+        if (slot_steer_dirty || slot_steer_is_prefill) {
+            steer_pin_ring_idx = (steer_pin_ring_idx + 1u) % M5_STEER_PIN_RING;
+            M5SlotSteeringDev* dst_pin = h_slot_steer_ring + (size_t)steer_pin_ring_idx * steer_slot_cap;
+            std::memcpy(dst_pin, h_slot_steer_decode.data(),
+                        (size_t)steer_slot_cap * sizeof(M5SlotSteeringDev));
+            cudaMemcpyAsync(d_slot_steering, dst_pin,
+                            (size_t)steer_slot_cap * sizeof(M5SlotSteeringDev),
+                            cudaMemcpyHostToDevice, stream);
+            slot_steer_dirty      = false;
+            slot_steer_is_prefill = false;
+        }
+        return any_active;
+    }
 
     /* Helper allocators tracked in gpu_allocs (device 0 default, or peer GPU via NVLink P2P) */
     template <typename T>

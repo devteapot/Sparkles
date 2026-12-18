@@ -2752,6 +2752,23 @@ M5Engine* m5_engine_create(const char* model_dir,
         eng->vision = m5_vision_create(eng->model_dir.c_str(), c, eng->opts.vision_fp8);
     }
 
+    /* Runtime .svec activation steering slot state & optional preload (zero overhead when empty) */
+    eng->steer_slot_cap = std::max<uint32_t>(eng->opts.max_batch, M5DecodeGraphCache::MAX_GRAPH_B);
+    const M5SlotSteeringDev inactive_steer{-1, 0.0f, 0.0f, 0u, {0u, 0u, 0u}};
+    eng->h_slot_steer_decode.assign(eng->steer_slot_cap, inactive_steer);
+    eng->h_slot_steer_prefill.assign(eng->steer_slot_cap, inactive_steer);
+    if (!eng->opts.steering_vec_paths.empty()) {
+        for (const std::string& sp : eng->opts.steering_vec_paths) {
+            std::string serr;
+            if (!m5_engine_load_steering_vec(eng, sp.c_str(), &serr)) {
+                std::fprintf(stderr, "[m5_engine] Failed to load steering vector '%s': %s\n",
+                             sp.c_str(), serr.c_str());
+                m5_engine_free(eng);
+                return nullptr;
+            }
+        }
+    }
+
     if (out_load_s) {
         *out_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -2844,6 +2861,10 @@ void m5_engine_free(M5Engine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
     eng->decode_graphs.destroy();
+    if (eng->h_slot_steer_ring) {
+        cudaFreeHost(eng->h_slot_steer_ring);
+        eng->h_slot_steer_ring = nullptr;
+    }
     if (eng->vision) { m5_vision_destroy(eng->vision); eng->vision = nullptr; }
     if (eng->mtp)    { m5_mtp_destroy(eng->mtp);       eng->mtp = nullptr; }
     {

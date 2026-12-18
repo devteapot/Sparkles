@@ -254,6 +254,10 @@ void print_usage(const char* prog) {
         "  --no-vision               Disable Pixtral vision tower loading\n"
         "  --no-cuda-graph           Disable full-step decode CUDA Graphs (eager fallback)\n"
         "  --mtp-depth <0..3>        MTP draft depth (default: 3; 0 disables)\n"
+        "  --steering-vec <path>     Preload .svec activation steering vector (repeatable, up to 8)\n"
+        "  --steering-proj <float>   Directional projection steering scale (default: 0.0)\n"
+        "  --steering-add <float>    Additive steering scale (default: 0.0)\n"
+        "  --steering-prefill        Also apply steering during prompt prefill (default: decode/verify only)\n"
         "  --dump-tokens <path>      Write generated token IDs to file\n"
         "  --dump-logprobs <json>    Write per-step exact FP64 top-K logprobs JSON (schema v1)\n"
         "  --logprobs-top-k <K>      Top-K entries per step for --dump-logprobs (1..64, default: 20)\n"
@@ -281,6 +285,9 @@ int main(int argc, char** argv) {
     bool dump_layer_debug = false;
     uint32_t max_tokens = 64u;
     uint32_t logprobs_top_k = 20u;
+    float steer_proj = 0.0f;
+    float steer_add = 0.0f;
+    bool steer_prefill = false;
 
     M5RuntimeOptions opts{};
     opts.max_batch     = 1u;
@@ -384,6 +391,22 @@ int main(int argc, char** argv) {
             }
             opts.use_mtp   = (d > 0);
             opts.mtp_depth = (uint32_t)d;
+        } else if (a == "--steering-vec") {
+            if (!need_arg(val)) return 2;
+            if (opts.steering_vec_paths.size() >= sparkles::SVEC_MAX_VECTORS) {
+                std::fprintf(stderr, "Error: at most %u --steering-vec files may be preloaded\n",
+                             sparkles::SVEC_MAX_VECTORS);
+                return 2;
+            }
+            opts.steering_vec_paths.push_back(val);
+        } else if (a == "--steering-proj") {
+            if (!need_arg(val)) return 2;
+            steer_proj = std::strtof(val.c_str(), nullptr);
+        } else if (a == "--steering-add") {
+            if (!need_arg(val)) return 2;
+            steer_add = std::strtof(val.c_str(), nullptr);
+        } else if (a == "--steering-prefill") {
+            steer_prefill = true;
         } else if (a == "--dump-tokens") {
             if (!need_arg(dump_tokens_path)) return 2;
         } else if (a == "--dump-logprobs") {
@@ -475,6 +498,9 @@ int main(int argc, char** argv) {
         if (!m5_engine_warmup_serving_graphs(eng, &warmup_ms)) {
             std::fprintf(stderr, "[m5_engine] Warning: decode CUDA Graph warmup failed; continuing with fallback\n");
         }
+    }
+    if (!opts.steering_vec_paths.empty() && (steer_proj != 0.0f || steer_add != 0.0f)) {
+        m5_engine_set_slot_steering(eng, 0u, 0, steer_proj, steer_add, true, steer_prefill);
     }
 
     std::fprintf(stderr,

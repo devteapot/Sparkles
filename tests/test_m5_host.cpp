@@ -888,6 +888,181 @@ int test_m5_default_min_p_sampling() {
     return 0;
 }
 
+int test_m5_svec_validation_and_wide_residual_math(const std::string& tmp_dir) {
+    const std::string svec_dir = tmp_dir + "/svec";
+    ::mkdir(svec_dir.c_str(), 0755);
+
+    /* 1. M5 Nano (num_layers=44, H=3072) rank-1 & rank-4 FFN+Attn .svec round-trip */
+    M5ModelConfig nano_cfg{};
+    nano_cfg.variant           = M5_VARIANT_NANO;
+    nano_cfg.num_hidden_layers = M5NanoSpec::NUM_LAYERS;
+    nano_cfg.hidden_size       = M5NanoSpec::H;
+
+    {
+        const uint64_t ffn_mask  = (1ull << 0) | (1ull << 21) | (1ull << 43);
+        const uint64_t attn_mask = (1ull << 5) | (1ull << 43);
+        const uint32_t rank      = 2u;
+        std::vector<uint16_t> ffn_data(3u * rank * M5NanoSpec::H, sparkles::svec_f32_to_bf16_rn(0.0f));
+        std::vector<uint16_t> attn_data(2u * rank * M5NanoSpec::H, sparkles::svec_f32_to_bf16_rn(0.0f));
+        ffn_data[0] = sparkles::svec_f32_to_bf16_rn(1.0f);
+        ffn_data[M5NanoSpec::H + 1u] = sparkles::svec_f32_to_bf16_rn(1.0f);
+        attn_data[0] = sparkles::svec_f32_to_bf16_rn(1.0f);
+
+        const std::string p = svec_dir + "/nano_valid.svec";
+        std::string err;
+        CHECK(sparkles::save_svec_file(p, M5NanoSpec::NUM_LAYERS, M5NanoSpec::H, rank,
+                                       ffn_mask, attn_mask, "nano_test", true,
+                                       ffn_data, attn_data, &err),
+              err.c_str());
+
+        sparkles::SvecFile loaded{};
+        CHECK(sparkles::load_svec_file(p, loaded, &err), err.c_str());
+        CHECK(m5_validate_svec_for_config(loaded.header, nano_cfg, &err), err.c_str());
+        CHECK(loaded.name == "nano_test" && loaded.header.rank == 2u &&
+              loaded.header.num_layers == 44u && loaded.header.hidden_size == 3072u,
+              "Nano .svec metadata mismatch");
+
+        /* Wrong model dims must fail validation */
+        M5ModelConfig flash_cfg{};
+        flash_cfg.variant           = M5_VARIANT_FLASH;
+        flash_cfg.num_hidden_layers = M5FlashSpec::NUM_LAYERS;
+        flash_cfg.hidden_size       = M5FlashSpec::H;
+        CHECK(!m5_validate_svec_for_config(loaded.header, flash_cfg, &err),
+              "Nano .svec must be rejected for Flash config");
+
+        /* Corrupt 1 byte of payload -> CRC32 must fail */
+        std::ifstream ifs(p, std::ios::binary);
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+        raw.back() ^= 0xFFu;
+        const std::string p_bad = svec_dir + "/nano_corrupt.svec";
+        CHECK(write_file_bytes(p_bad, raw.data(), raw.size()), "write corrupt .svec");
+        sparkles::SvecFile bad_loaded{};
+        CHECK(!sparkles::load_svec_file(p_bad, bad_loaded, &err), "corrupted CRC32 must fail");
+    }
+
+    /* 2. Synthetic dims (num_layers=4, H=64) + Flash dims (num_layers=56, H=5632) */
+    {
+        M5ModelConfig synth_cfg{};
+        synth_cfg.variant           = M5_VARIANT_CUSTOM;
+        synth_cfg.num_hidden_layers = 4u;
+        synth_cfg.hidden_size       = 64u;
+
+        std::vector<uint16_t> ffn_data(4u * 64u, sparkles::svec_f32_to_bf16_rn(0.0f));
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            ffn_data[(size_t)l * 64u + l] = sparkles::svec_f32_to_bf16_rn(1.0f);
+        }
+        const std::string p_syn = svec_dir + "/synth_valid.svec";
+        std::string err;
+        CHECK(sparkles::save_svec_file(p_syn, 4u, 64u, 1u, 0xFull, 0ull, "synth", true,
+                                       ffn_data, {}, &err),
+              err.c_str());
+        sparkles::SvecFile loaded{};
+        CHECK(sparkles::load_svec_file(p_syn, loaded, &err), err.c_str());
+        CHECK(m5_validate_svec_for_config(loaded.header, synth_cfg, &err), err.c_str());
+
+        /* Out-of-range layer mask bit must fail header validation */
+        sparkles::SvecHeader bad_hdr = loaded.header;
+        bad_hdr.ffn_layer_mask = (1ull << 4);
+        CHECK(!m5_validate_svec_for_config(bad_hdr, synth_cfg, &err),
+              "out-of-range layer mask bit must fail");
+
+        /* Wrong hidden_size with matching num_layers must fail */
+        M5ModelConfig wrong_h = synth_cfg;
+        wrong_h.hidden_size = 128u;
+        CHECK(!m5_validate_svec_for_config(loaded.header, wrong_h, &err),
+              "mismatched hidden_size must fail");
+
+        /* Flash dims header check */
+        M5ModelConfig flash_cfg{};
+        flash_cfg.variant           = M5_VARIANT_FLASH;
+        flash_cfg.num_hidden_layers = M5FlashSpec::NUM_LAYERS;
+        flash_cfg.hidden_size       = M5FlashSpec::H;
+        std::vector<uint16_t> flash_ffn(M5FlashSpec::H, sparkles::svec_f32_to_bf16_rn(0.0f));
+        flash_ffn[0] = sparkles::svec_f32_to_bf16_rn(1.0f);
+        const std::string p_fl = svec_dir + "/flash_valid.svec";
+        CHECK(sparkles::save_svec_file(p_fl, M5FlashSpec::NUM_LAYERS, M5FlashSpec::H, 1u,
+                                       (1ull << 55), 0ull, "flash_l55", true,
+                                       flash_ffn, {}, &err),
+              err.c_str());
+        sparkles::SvecFile fl_loaded{};
+        CHECK(sparkles::load_svec_file(p_fl, fl_loaded, &err), err.c_str());
+        CHECK(m5_validate_svec_for_config(fl_loaded.header, flash_cfg, &err), err.c_str());
+    }
+
+    /* 3. Wide-Residual R=3 mean-projected steering invariants */
+    {
+        constexpr int R = 3;
+        constexpr int H = 8;
+        const double orig[R][H] = {
+            { 1.0, -2.0,  0.5,  3.0, -1.5,  0.25,  2.0, -0.5},
+            {-0.5,  1.5,  2.5, -1.0,  0.75, 1.25, -0.5,  1.0},
+            { 2.5,  0.5, -1.5,  1.0,  2.25, -0.5,  0.0,  1.0},
+        };
+        /* Orthonormal rank-2 basis U[0], U[1] */
+        const double U[2][H] = {
+            {0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0},
+            {0.0, 0.0, 0.0, 0.0, 0.5, -0.5, 0.5, -0.5},
+        };
+
+        auto apply_steer = [&](double dst[R][H], int rank, double proj, double add) {
+            double h_mean[H]{};
+            for (int i = 0; i < H; ++i) {
+                h_mean[i] = (orig[0][i] + orig[1][i] + orig[2][i]) / 3.0;
+            }
+            double delta[H]{};
+            for (int k = 0; k < rank; ++k) {
+                double dot = 0.0;
+                for (int i = 0; i < H; ++i) dot += h_mean[i] * U[k][i];
+                const double coeff = add - proj * dot;
+                for (int i = 0; i < H; ++i) delta[i] += coeff * U[k][i];
+            }
+            for (int r = 0; r < R; ++r) {
+                for (int i = 0; i < H; ++i) dst[r][i] = orig[r][i] + delta[i];
+            }
+        };
+
+        /* 3a. Zero scales => bit-exact identity */
+        double s_zero[R][H]{};
+        apply_steer(s_zero, 2, 0.0, 0.0);
+        for (int r = 0; r < R; ++r)
+            for (int i = 0; i < H; ++i)
+                CHECK(s_zero[r][i] == orig[r][i], "zero-scale steering must be bit-identical");
+
+        /* 3b. proj=1.0, add=0.0 on rank-2 orthonormal subspace => exact ablation + diff preservation */
+        double s_proj[R][H]{};
+        apply_steer(s_proj, 2, 1.0, 0.0);
+        for (int k = 0; k < 2; ++k) {
+            double dot_after = 0.0;
+            for (int i = 0; i < H; ++i) {
+                const double hm = (s_proj[0][i] + s_proj[1][i] + s_proj[2][i]) / 3.0;
+                dot_after += hm * U[k][i];
+            }
+            CHECK(std::fabs(dot_after) < 1e-12, "proj=1.0 must completely ablate subspace projection of h_mean");
+        }
+        for (int r = 1; r < R; ++r) {
+            for (int i = 0; i < H; ++i) {
+                const double d_orig = orig[r][i] - orig[0][i];
+                const double d_new  = s_proj[r][i] - s_proj[0][i];
+                CHECK(std::fabs(d_new - d_orig) < 1e-12, "inter-stream differences must be preserved");
+            }
+        }
+
+        /* 3c. proj=0.0, add=2.5 on rank-1 => exact mean shift by +2.5 * U[0] */
+        double s_add[R][H]{};
+        apply_steer(s_add, 1, 0.0, 2.5);
+        for (int i = 0; i < H; ++i) {
+            const double hm0 = (orig[0][i] + orig[1][i] + orig[2][i]) / 3.0;
+            const double hm1 = (s_add[0][i] + s_add[1][i] + s_add[2][i]) / 3.0;
+            CHECK(std::fabs((hm1 - hm0) - 2.5 * U[0][i]) < 1e-12,
+                  "additive steering must shift h_mean by exact add_scale * U");
+        }
+    }
+
+    std::printf("[PASS] M5 .svec header/dimension validation (Nano/Flash/Synth) + Wide Residual steering math\n");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -905,6 +1080,7 @@ int main() {
     if (test_tekken_n4_v6_pretokenizer(tmp_dir) != 0)      return 1;
     if (test_vision_cpu_preprocessing() != 0)              return 1;
     if (test_fp64_m5_math_invariants() != 0)               return 1;
+    if (test_m5_svec_validation_and_wide_residual_math(tmp_dir) != 0) return 1;
 
     std::printf("ALL M5 HOST TESTS PASSED.\n");
     return 0;

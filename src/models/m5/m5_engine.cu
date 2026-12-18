@@ -6,7 +6,9 @@
  * and Transactional MTP Speculative Verification (Wave 2).
  */
 
+#include "m5_common.cuh"
 #include "m5_engine_internal.h"
+#include "core/steering_svec.h"
 
 #include <algorithm>
 #include <atomic>
@@ -226,6 +228,217 @@ void launch_scatter_slot_logits(
     scatter_slot_logits_kernel<<<grid, 256u, 0, stream>>>(src, dst, d_slot_ids, B, V);
 }
 
+/* ============================================================================
+ * Runtime .svec Activation Steering on Wide Residual Streams (R=3, Zero CALL.REL)
+ *
+ * Computes the collapsed mean representation h_mean[t, :] = (1/R) * sum_r streams[t, r, :],
+ * projects onto each rank component U_k in FP32:
+ *   delta[i] = sum_{k=0}^{rank-1} (add_scale - proj_scale * <h_mean, U_k>) * U_k[i]
+ * and adds delta equally to every wide residual stream r in [0..R-1].
+ * Inactive / zero-scale / untargeted-layer blocks return immediately with zero writes.
+ * ============================================================================ */
+
+template <bool RESIDUAL_FP32>
+__global__ void __launch_bounds__(256) k_m5_svec_steer(
+    void* __restrict__ streams,
+    const uint32_t* __restrict__ d_slot_ids,
+    uint32_t fixed_slot,
+    uint32_t slot_cap,
+    const M5SlotSteeringDev* __restrict__ d_slot_cfg,
+    const M5SteerBank* __restrict__ d_bank,
+    uint32_t layer_idx,
+    bool is_attn,
+    uint32_t R,
+    float inv_R,
+    uint32_t H)
+{
+    const uint32_t t    = blockIdx.x;
+    const uint32_t slot = (d_slot_ids != nullptr) ? d_slot_ids[t] : fixed_slot;
+    if (slot >= slot_cap) return;
+
+    const M5SlotSteeringDev cfg = d_slot_cfg[slot];
+    if (cfg.active == 0u || cfg.vector_id < 0 ||
+        (cfg.proj_scale == 0.0f && cfg.add_scale == 0.0f)) {
+        return;
+    }
+
+    const uint32_t vid = static_cast<uint32_t>(cfg.vector_id);
+    if (vid >= d_bank->num_vecs || vid >= M5_STEER_MAX_VECS || layer_idx >= 64u) {
+        return;
+    }
+    const M5SteerVecDesc& vd = d_bank->vecs[vid];
+    if (vd.rank == 0u || vd.rank > sparkles::SVEC_MAX_RANK) return;
+
+    const uint64_t lmask = is_attn ? vd.attn_layer_mask : vd.ffn_layer_mask;
+    const uint64_t lbit  = 1ull << layer_idx;
+    if ((lmask & lbit) == 0ull) return;
+
+    const __nv_bfloat16* payload = is_attn ? vd.attn_data : vd.ffn_data;
+    if (!payload) return;
+
+    const uint32_t lidx = static_cast<uint32_t>(__popcll(lmask & (lbit - 1ull)));
+    const uint32_t vec8 = H >> 3;
+    const uint4* u4_base = reinterpret_cast<const uint4*>(
+        payload + (uint64_t)lidx * (uint64_t)vd.rank * (uint64_t)H);
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ float s_dot[sparkles::SVEC_MAX_RANK][8];
+
+    float c0 = cfg.add_scale;
+    float c1 = cfg.add_scale;
+    float c2 = cfg.add_scale;
+    float c3 = cfg.add_scale;
+
+    if (cfg.proj_scale != 0.0f) {
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        for (uint32_t vi = tid; vi < vec8; vi += 256u) {
+            float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+            float m4 = 0.0f, m5 = 0.0f, m6 = 0.0f, m7 = 0.0f;
+            if constexpr (RESIDUAL_FP32) {
+                const float4* sbase = reinterpret_cast<const float4*>(
+                    static_cast<const float*>(streams) + (uint64_t)t * (uint64_t)R * (uint64_t)H);
+                const uint32_t vec4 = vec8 << 1;
+                for (uint32_t r = 0u; r < R; ++r) {
+                    const float4 a = sbase[(uint64_t)r * vec4 + vi * 2u + 0u];
+                    const float4 b = sbase[(uint64_t)r * vec4 + vi * 2u + 1u];
+                    m0 += a.x; m1 += a.y; m2 += a.z; m3 += a.w;
+                    m4 += b.x; m5 += b.y; m6 += b.z; m7 += b.w;
+                }
+            } else {
+                const uint4* sbase = reinterpret_cast<const uint4*>(
+                    static_cast<const __nv_bfloat16*>(streams) + (uint64_t)t * (uint64_t)R * (uint64_t)H);
+                for (uint32_t r = 0u; r < R; ++r) {
+                    const uint4 s = sbase[(uint64_t)r * vec8 + vi];
+                    m0 += bf16x2_lo_f32(s.x); m1 += bf16x2_hi_f32(s.x);
+                    m2 += bf16x2_lo_f32(s.y); m3 += bf16x2_hi_f32(s.y);
+                    m4 += bf16x2_lo_f32(s.z); m5 += bf16x2_hi_f32(s.z);
+                    m6 += bf16x2_lo_f32(s.w); m7 += bf16x2_hi_f32(s.w);
+                }
+            }
+            m0 *= inv_R; m1 *= inv_R; m2 *= inv_R; m3 *= inv_R;
+            m4 *= inv_R; m5 *= inv_R; m6 *= inv_R; m7 *= inv_R;
+
+            auto dot8 = [&](const uint4& u4) -> float {
+                float d = 0.0f;
+                d = fmaf(m0, bf16x2_lo_f32(u4.x), d);
+                d = fmaf(m1, bf16x2_hi_f32(u4.x), d);
+                d = fmaf(m2, bf16x2_lo_f32(u4.y), d);
+                d = fmaf(m3, bf16x2_hi_f32(u4.y), d);
+                d = fmaf(m4, bf16x2_lo_f32(u4.z), d);
+                d = fmaf(m5, bf16x2_hi_f32(u4.z), d);
+                d = fmaf(m6, bf16x2_lo_f32(u4.w), d);
+                d = fmaf(m7, bf16x2_hi_f32(u4.w), d);
+                return d;
+            };
+
+            p0 += dot8(__ldg(u4_base + vi));
+            if (vd.rank > 1u) p1 += dot8(__ldg(u4_base + (uint64_t)1u * vec8 + vi));
+            if (vd.rank > 2u) p2 += dot8(__ldg(u4_base + (uint64_t)2u * vec8 + vi));
+            if (vd.rank > 3u) p3 += dot8(__ldg(u4_base + (uint64_t)3u * vec8 + vi));
+        }
+
+        p0 = warp_sum(p0);
+        if (vd.rank > 1u) p1 = warp_sum(p1);
+        if (vd.rank > 2u) p2 = warp_sum(p2);
+        if (vd.rank > 3u) p3 = warp_sum(p3);
+        if (lane == 0u) {
+            s_dot[0][warp] = p0;
+            if (vd.rank > 1u) s_dot[1][warp] = p1;
+            if (vd.rank > 2u) s_dot[2][warp] = p2;
+            if (vd.rank > 3u) s_dot[3][warp] = p3;
+        }
+        __syncthreads();
+
+        auto sum8 = [](const float* row) -> float {
+            return (row[0] + row[1]) + (row[2] + row[3]) + (row[4] + row[5]) + (row[6] + row[7]);
+        };
+        c0 = fmaf(-cfg.proj_scale, sum8(s_dot[0]), cfg.add_scale);
+        if (vd.rank > 1u) c1 = fmaf(-cfg.proj_scale, sum8(s_dot[1]), cfg.add_scale);
+        if (vd.rank > 2u) c2 = fmaf(-cfg.proj_scale, sum8(s_dot[2]), cfg.add_scale);
+        if (vd.rank > 3u) c3 = fmaf(-cfg.proj_scale, sum8(s_dot[3]), cfg.add_scale);
+    }
+
+    for (uint32_t vi = tid; vi < vec8; vi += 256u) {
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+        auto acc8 = [&](const uint4& u4, float c) {
+            d0 = fmaf(c, bf16x2_lo_f32(u4.x), d0);
+            d1 = fmaf(c, bf16x2_hi_f32(u4.x), d1);
+            d2 = fmaf(c, bf16x2_lo_f32(u4.y), d2);
+            d3 = fmaf(c, bf16x2_hi_f32(u4.y), d3);
+            d4 = fmaf(c, bf16x2_lo_f32(u4.z), d4);
+            d5 = fmaf(c, bf16x2_hi_f32(u4.z), d5);
+            d6 = fmaf(c, bf16x2_lo_f32(u4.w), d6);
+            d7 = fmaf(c, bf16x2_hi_f32(u4.w), d7);
+        };
+        acc8(__ldg(u4_base + vi), c0);
+        if (vd.rank > 1u) acc8(__ldg(u4_base + (uint64_t)1u * vec8 + vi), c1);
+        if (vd.rank > 2u) acc8(__ldg(u4_base + (uint64_t)2u * vec8 + vi), c2);
+        if (vd.rank > 3u) acc8(__ldg(u4_base + (uint64_t)3u * vec8 + vi), c3);
+
+        if constexpr (RESIDUAL_FP32) {
+            float4* sbase = reinterpret_cast<float4*>(
+                static_cast<float*>(streams) + (uint64_t)t * (uint64_t)R * (uint64_t)H);
+            const uint32_t vec4 = vec8 << 1;
+            for (uint32_t r = 0u; r < R; ++r) {
+                float4 a = sbase[(uint64_t)r * vec4 + vi * 2u + 0u];
+                float4 b = sbase[(uint64_t)r * vec4 + vi * 2u + 1u];
+                a.x += d0; a.y += d1; a.z += d2; a.w += d3;
+                b.x += d4; b.y += d5; b.z += d6; b.w += d7;
+                sbase[(uint64_t)r * vec4 + vi * 2u + 0u] = a;
+                sbase[(uint64_t)r * vec4 + vi * 2u + 1u] = b;
+            }
+        } else {
+            uint4* sbase = reinterpret_cast<uint4*>(
+                static_cast<__nv_bfloat16*>(streams) + (uint64_t)t * (uint64_t)R * (uint64_t)H);
+            for (uint32_t r = 0u; r < R; ++r) {
+                const uint4 s = sbase[(uint64_t)r * vec8 + vi];
+                const uint2 lo = pack_bf16x4(make_float4(
+                    bf16x2_lo_f32(s.x) + d0, bf16x2_hi_f32(s.x) + d1,
+                    bf16x2_lo_f32(s.y) + d2, bf16x2_hi_f32(s.y) + d3));
+                const uint2 hi = pack_bf16x4(make_float4(
+                    bf16x2_lo_f32(s.z) + d4, bf16x2_hi_f32(s.z) + d5,
+                    bf16x2_lo_f32(s.w) + d6, bf16x2_hi_f32(s.w) + d7));
+                sbase[(uint64_t)r * vec8 + vi] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            }
+        }
+    }
+}
+
+void launch_m5_svec_steer(
+    void* d_streams,
+    const uint32_t* d_slot_ids,
+    uint32_t fixed_slot,
+    uint32_t slot_cap,
+    const M5SlotSteeringDev* d_slot_cfg,
+    const M5SteerBank* d_bank,
+    uint32_t layer_idx,
+    bool is_attn,
+    uint32_t T,
+    uint32_t R,
+    uint32_t H,
+    bool residual_fp32,
+    cudaStream_t stream)
+{
+    if (!d_streams || !d_slot_cfg || !d_bank || T == 0u || R == 0u ||
+        H == 0u || (H & 7u) != 0u || layer_idx >= 64u) {
+        return;
+    }
+    const float inv_R = 1.0f / static_cast<float>(R);
+    if (residual_fp32) {
+        k_m5_svec_steer<true><<<T, 256u, 0, stream>>>(
+            d_streams, d_slot_ids, fixed_slot, slot_cap,
+            d_slot_cfg, d_bank, layer_idx, is_attn, R, inv_R, H);
+    } else {
+        k_m5_svec_steer<false><<<T, 256u, 0, stream>>>(
+            d_streams, d_slot_ids, fixed_slot, slot_cap,
+            d_slot_cfg, d_bank, layer_idx, is_attn, R, inv_R, H);
+    }
+}
+
 void run_attn_indexer_proj(M5Engine* eng, const M5LayerWeights& lw,
                            const __nv_bfloat16* x_norm, uint32_t T,
                            cudaStream_t st, bool k_only = false) {
@@ -417,6 +630,7 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
     const uint32_t R = c.wide_streams;
     const uint32_t q_dim = c.num_attention_heads * c.head_dim;
     const bool allow_fork = (moe_st != nullptr && ev_fork != nullptr && ev_join != nullptr);
+    const bool steer_ready = eng->steer_bank_ready && eng->d_steer_bank && eng->d_slot_steering;
 
     launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
                                  B, R, H, c.residual_in_fp32, st);
@@ -507,6 +721,11 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
         launch_wide_write(eng->d_streams, eng->d_mixer_out,
                           lw.write_logit, lw.retention_logit, c.wide_max_forget,
                           B, R, H, c.residual_in_fp32, st);
+        if (steer_ready && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL)) {
+            launch_m5_svec_steer(eng->d_streams, eng->d_slot_ids, 0u, eng->steer_slot_cap,
+                                 eng->d_slot_steering, eng->d_steer_bank,
+                                 l, /*is_attn=*/true, B, R, H, c.residual_in_fp32, st);
+        }
         if (is_moe) {
             if (forked) {
                 launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
@@ -517,6 +736,11 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
             } else {
                 run_shortcut_moe(eng, lw, B, st);
             }
+        }
+        if (steer_ready && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL)) {
+            launch_m5_svec_steer(eng->d_streams, eng->d_slot_ids, 0u, eng->steer_slot_cap,
+                                 eng->d_slot_steering, eng->d_steer_bank,
+                                 l, /*is_attn=*/false, B, R, H, c.residual_in_fp32, st);
         }
     }
 
@@ -604,6 +828,7 @@ void enqueue_verify_step(M5Engine* eng, uint32_t K, bool use_sparse_sdsa, cudaSt
     const uint32_t R = c.wide_streams;
     const uint32_t q_dim = c.num_attention_heads * c.head_dim;
     const bool allow_fork = (moe_st != nullptr && ev_fork != nullptr && ev_join != nullptr);
+    const bool steer_ready = eng->steer_bank_ready && eng->d_steer_bank && eng->d_slot_steering;
     const uint32_t* d_v_slots = eng->decode_graphs.d_verify_meta + 0u;
     const uint32_t* d_v_pos   = eng->decode_graphs.d_verify_meta + 4u;
     const uint32_t* d_v_seq   = eng->decode_graphs.d_verify_meta + 8u;
@@ -695,6 +920,11 @@ void enqueue_verify_step(M5Engine* eng, uint32_t K, bool use_sparse_sdsa, cudaSt
         launch_wide_write(eng->d_streams, eng->d_mixer_out,
                           lw.write_logit, lw.retention_logit, c.wide_max_forget,
                           K, R, H, c.residual_in_fp32, st);
+        if (steer_ready && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL)) {
+            launch_m5_svec_steer(eng->d_streams, d_v_slots, 0u, eng->steer_slot_cap,
+                                 eng->d_slot_steering, eng->d_steer_bank,
+                                 l, /*is_attn=*/true, K, R, H, c.residual_in_fp32, st);
+        }
         if (is_moe) {
             if (forked) {
                 launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
@@ -705,6 +935,11 @@ void enqueue_verify_step(M5Engine* eng, uint32_t K, bool use_sparse_sdsa, cudaSt
             } else {
                 run_shortcut_moe(eng, lw, K, st);
             }
+        }
+        if (steer_ready && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL)) {
+            launch_m5_svec_steer(eng->d_streams, d_v_slots, 0u, eng->steer_slot_cap,
+                                 eng->d_slot_steering, eng->d_steer_bank,
+                                 l, /*is_attn=*/false, K, R, H, c.residual_in_fp32, st);
         }
     }
 
@@ -780,7 +1015,7 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t K, bool use_sparse_sdsa) {
 }
 
 void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, uint32_t T,
-                            bool dump_layer_debug = false) {
+                            bool dump_layer_debug = false, bool steer_active = false) {
     const M5ModelConfig& c = eng->cfg;
     const uint32_t H = c.hidden_size;
     const uint32_t R = c.wide_streams;
@@ -788,6 +1023,7 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
     const size_t conv_stride = (size_t)c.gdp_conv_dim() * (c.gdp_conv_kernel - 1u);
     const size_t ssm_stride  = (size_t)c.gdp_num_heads * c.gdp_key_head_dim * c.gdp_head_dim;
     const int32_t* page_table = eng->d_page_tables + (size_t)sess * eng->max_pages_per_seq;
+    const bool steer_on = steer_active && eng->steer_bank_ready && eng->d_steer_bank && eng->d_slot_steering;
     cudaStream_t st = eng->stream;
 
     if (dump_layer_debug) {
@@ -878,6 +1114,11 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
         launch_wide_write(eng->d_streams, eng->d_mixer_out,
                           lw.write_logit, lw.retention_logit, c.wide_max_forget,
                           T, R, H, c.residual_in_fp32, st);
+        if (steer_on && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL)) {
+            launch_m5_svec_steer(eng->d_streams, nullptr, sess, eng->steer_slot_cap,
+                                 eng->d_slot_steering, eng->d_steer_bank,
+                                 l, /*is_attn=*/true, T, R, H, c.residual_in_fp32, st);
+        }
 
         if (dump_layer_debug) {
             debug_print_bf16_stats(st, (int)l, m5_layer_type_name(lw.type), eng->d_mixer_out, T, H);
@@ -889,6 +1130,11 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
                 debug_print_bf16_stats(st, (int)l, "shortcut_moe_out", eng->d_moe_out, T, H);
                 debug_print_moe_router(st, (int)l, eng->d_topk_ids, eng->d_topk_w, T, c.num_experts_per_tok);
             }
+        }
+        if (steer_on && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL)) {
+            launch_m5_svec_steer(eng->d_streams, nullptr, sess, eng->steer_slot_cap,
+                                 eng->d_slot_steering, eng->d_steer_bank,
+                                 l, /*is_attn=*/false, T, R, H, c.residual_in_fp32, st);
         }
 
         if (dump_layer_debug) {
@@ -1261,7 +1507,8 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
     }
 
     const bool dbg_layers = g_m5_debug_layers.load(std::memory_order_relaxed) && compute_next_token;
-    run_single_slot_layers(eng, sess, start_pos, T, dbg_layers);
+    const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
+    run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill);
     eng->sess_pos[sess] = start_pos + T;
 
     const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(T - 1u) * c.hidden_size;
@@ -1337,9 +1584,21 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
     if (T_total == 0u || T_total > eng->max_work_tokens) return false;
 
     std::vector<int32_t> h_toks(T_total, 0);
+    std::vector<uint32_t> item_slots(n_items, 0u);
     for (uint32_t i = 0u; i < n_items; ++i) {
+        item_slots[i] = items[i].sess;
         std::memcpy(h_toks.data() + offsets[i], items[i].tokens,
                     (size_t)items[i].tok_len * sizeof(int32_t));
+    }
+    const bool steer_prefill = eng->sync_slot_steering_async(n_items, item_slots.data(), /*for_prefill=*/true);
+    const bool steer_on = steer_prefill && eng->d_ragged_tok_slots && eng->d_steer_bank && eng->d_slot_steering;
+    if (steer_on) {
+        std::vector<uint32_t> h_tok_slots(T_total, 0u);
+        for (uint32_t i = 0u; i < n_items; ++i) {
+            std::fill_n(h_tok_slots.data() + offsets[i], items[i].tok_len, items[i].sess);
+        }
+        cudaMemcpyAsync(eng->d_ragged_tok_slots, h_tok_slots.data(),
+                        (size_t)T_total * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
     }
     cudaMemcpyAsync(eng->d_token_ids, h_toks.data(), (size_t)T_total * sizeof(int32_t),
                     cudaMemcpyHostToDevice, st);
@@ -1450,8 +1709,18 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
         launch_wide_write(eng->d_streams, eng->d_mixer_out,
                           lw.write_logit, lw.retention_logit, c.wide_max_forget,
                           T_total, R, H, c.residual_in_fp32, st);
+        if (steer_on && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL)) {
+            launch_m5_svec_steer(eng->d_streams, eng->d_ragged_tok_slots, 0u, eng->steer_slot_cap,
+                                 eng->d_slot_steering, eng->d_steer_bank,
+                                 l, /*is_attn=*/true, T_total, R, H, c.residual_in_fp32, st);
+        }
         if (is_moe) {
             run_shortcut_moe(eng, lw, T_total, st);
+        }
+        if (steer_on && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL)) {
+            launch_m5_svec_steer(eng->d_streams, eng->d_ragged_tok_slots, 0u, eng->steer_slot_cap,
+                                 eng->d_slot_steering, eng->d_steer_bank,
+                                 l, /*is_attn=*/false, T_total, R, H, c.residual_in_fp32, st);
         }
     }
 
@@ -1583,11 +1852,12 @@ bool m5_engine_forward_verify_slot(M5Engine* eng, uint32_t sess, const int32_t* 
     cudaStream_t st = eng->stream;
     if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + K, st)) return false;
 
-    const bool need_sparse = engine_has_sdsa_layers(eng) && (start_pos + K > c.index_topk);
-    const bool debug_on    = g_m5_debug_layers.load(std::memory_order_relaxed);
-    const bool can_graph   = eng->opts.use_cuda_graph && !debug_on && (sess == 0u) &&
-                             (K >= 2u) && (K <= M5DecodeGraphCache::MAX_VERIFY_K) &&
-                             eng->mtp && m5_mtp_is_ready(eng->mtp);
+    const bool need_sparse  = engine_has_sdsa_layers(eng) && (start_pos + K > c.index_topk);
+    const bool debug_on     = g_m5_debug_layers.load(std::memory_order_relaxed);
+    const bool steer_verify = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/false);
+    const bool can_graph    = eng->opts.use_cuda_graph && !debug_on && (sess == 0u) &&
+                              (K >= 2u) && (K <= M5DecodeGraphCache::MAX_VERIFY_K) &&
+                              eng->mtp && m5_mtp_is_ready(eng->mtp);
 
     if (can_graph && ensure_verify_graph(eng, K, need_sparse)) {
         M5DecodeGraphCache& gc = eng->decode_graphs;
@@ -1641,7 +1911,7 @@ bool m5_engine_forward_verify_slot(M5Engine* eng, uint32_t sess, const int32_t* 
                                 : false;
     launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
                                  K, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
-    run_single_slot_layers(eng, sess, start_pos, K);
+    run_single_slot_layers(eng, sess, start_pos, K, false, steer_verify);
     if (armed_ckpt) {
         m5_gdp_disarm_verify_checkpoints();
     }
@@ -1719,6 +1989,8 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
             return false;
         }
     }
+
+    eng->sync_slot_steering_async(B, slot_ids, /*for_prefill=*/false);
 
     const bool need_sparse = engine_has_sdsa_layers(eng) && (max_seqlen > c.index_topk);
     const bool debug_on    = g_m5_debug_layers.load(std::memory_order_relaxed);
@@ -1811,6 +2083,9 @@ bool m5_engine_eval_logits(M5Engine* eng,
     const uint32_t chunk_cap = std::min(eng->opts.prefill_chunk, eng->max_work_tokens);
     if (chunk_cap == 0u) return false;
 
+    const uint32_t slot0 = 0u;
+    const bool steer_prefill = eng->sync_slot_steering_async(1u, &slot0, /*for_prefill=*/true);
+
     uint32_t offset = 0u;
     while (offset < T) {
         const uint32_t chunk = std::min(T - offset, chunk_cap);
@@ -1823,7 +2098,7 @@ bool m5_engine_eval_logits(M5Engine* eng,
 
         const bool is_last_chunk = (offset + chunk == T);
         const bool dbg_this = (dump_layer_debug || g_m5_debug_layers.load(std::memory_order_relaxed)) && is_last_chunk;
-        run_single_slot_layers(eng, 0u, offset, chunk, dbg_this);
+        run_single_slot_layers(eng, 0u, offset, chunk, dbg_this, steer_prefill);
         eng->sess_pos[0] = offset + chunk;
         if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
             if (!m5_mtp_ingest_prefill_chunk(eng, eng->mtp, 0u, offset,
@@ -1876,4 +2151,175 @@ bool m5_engine_eval_logits(M5Engine* eng,
         offset += chunk;
     }
     return true;
+}
+
+/* ============================================================================
+ * Runtime .svec Activation Steering C API (Zero Overhead When Unloaded)
+ * ============================================================================ */
+
+bool m5_engine_has_steering(const M5Engine* eng) {
+    return eng && eng->steer_bank_ready && eng->h_steer_bank.num_vecs > 0u;
+}
+
+uint32_t m5_engine_num_steering_vectors(const M5Engine* eng) {
+    return (eng && eng->steer_bank_ready) ? eng->h_steer_bank.num_vecs : 0u;
+}
+
+const std::vector<sparkles::SteeringVectorInfo>& m5_engine_steering_vectors(const M5Engine* eng) {
+    static const std::vector<sparkles::SteeringVectorInfo> empty;
+    return eng ? eng->steer_vec_infos : empty;
+}
+
+bool m5_engine_load_steering_vec(M5Engine* eng, const char* svec_path, std::string* err) {
+    auto fail = [&](const std::string& msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+    if (!eng || !svec_path || !svec_path[0]) return fail("Invalid engine or .svec path");
+    if (eng->h_steer_bank.num_vecs >= M5_STEER_MAX_VECS) {
+        return fail("Maximum preloaded .svec vectors reached (" + std::to_string(M5_STEER_MAX_VECS) + ")");
+    }
+
+    sparkles::SvecFile sf{};
+    std::string lerr;
+    if (!sparkles::load_svec_file(svec_path, sf, &lerr)) {
+        return fail(lerr);
+    }
+    if (!m5_validate_svec_for_config(sf.header, eng->cfg, &lerr)) {
+        return fail("Steering vector '" + sf.name + "': " + lerr);
+    }
+    for (const auto& ex : eng->steer_vec_infos) {
+        if (ex.name == sf.name) {
+            return fail("Duplicate steering vector name '" + sf.name + "'");
+        }
+    }
+
+    if (eng->stream) {
+        if (cudaStreamSynchronize(eng->stream) != cudaSuccess) {
+            return fail("cudaStreamSynchronize failed before loading .svec");
+        }
+    }
+
+    if (eng->steer_slot_cap == 0u) {
+        eng->steer_slot_cap = std::max<uint32_t>(eng->opts.max_batch, M5DecodeGraphCache::MAX_GRAPH_B);
+        const M5SlotSteeringDev inactive{-1, 0.0f, 0.0f, 0u, {0u, 0u, 0u}};
+        eng->h_slot_steer_decode.assign(eng->steer_slot_cap, inactive);
+        eng->h_slot_steer_prefill.assign(eng->steer_slot_cap, inactive);
+    }
+
+    if (!eng->d_steer_bank) {
+        eng->d_steer_bank = eng->alloc_gpu<M5SteerBank>(1u);
+        if (!eng->d_steer_bank) return fail("OOM allocating M5SteerBank");
+    }
+    if (!eng->d_slot_steering) {
+        eng->d_slot_steering = eng->alloc_gpu<M5SlotSteeringDev>(eng->steer_slot_cap);
+        if (!eng->d_slot_steering) return fail("OOM allocating d_slot_steering");
+    }
+    if (!eng->d_ragged_tok_slots && eng->max_work_tokens > 0u) {
+        eng->d_ragged_tok_slots = eng->alloc_gpu<uint32_t>(eng->max_work_tokens);
+        if (!eng->d_ragged_tok_slots) return fail("OOM allocating d_ragged_tok_slots");
+    }
+    if (!eng->h_slot_steer_ring) {
+        const size_t ring_bytes = (size_t)M5_STEER_PIN_RING * eng->steer_slot_cap * sizeof(M5SlotSteeringDev);
+        if (cudaMallocHost(reinterpret_cast<void**>(&eng->h_slot_steer_ring), ring_bytes) != cudaSuccess) {
+            return fail("OOM allocating pinned h_slot_steer_ring");
+        }
+        for (uint32_t r = 0u; r < M5_STEER_PIN_RING; ++r) {
+            std::memcpy(eng->h_slot_steer_ring + (size_t)r * eng->steer_slot_cap,
+                        eng->h_slot_steer_decode.data(),
+                        (size_t)eng->steer_slot_cap * sizeof(M5SlotSteeringDev));
+        }
+        if (cudaMemcpy(eng->d_slot_steering, eng->h_slot_steer_ring,
+                       (size_t)eng->steer_slot_cap * sizeof(M5SlotSteeringDev),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            return fail("Failed to initialize d_slot_steering");
+        }
+    }
+
+    __nv_bfloat16* d_ffn  = nullptr;
+    __nv_bfloat16* d_attn = nullptr;
+    if (!sf.ffn_bf16.empty()) {
+        d_ffn = eng->alloc_gpu<__nv_bfloat16>(sf.ffn_bf16.size());
+        if (!d_ffn) return fail("OOM allocating .svec FFN payload");
+        if (cudaMemcpy(d_ffn, sf.ffn_bf16.data(),
+                       sf.ffn_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return fail("Failed to upload .svec FFN payload");
+        }
+    }
+    if (!sf.attn_bf16.empty()) {
+        d_attn = eng->alloc_gpu<__nv_bfloat16>(sf.attn_bf16.size());
+        if (!d_attn) return fail("OOM allocating .svec Attn payload");
+        if (cudaMemcpy(d_attn, sf.attn_bf16.data(),
+                       sf.attn_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return fail("Failed to upload .svec Attn payload");
+        }
+    }
+
+    const bool     was_ready      = eng->steer_bank_ready;
+    const uint64_t prev_ffn_mask  = eng->h_steer_bank.union_ffn_mask;
+    const uint64_t prev_attn_mask = eng->h_steer_bank.union_attn_mask;
+
+    const uint32_t vid = eng->h_steer_bank.num_vecs;
+    M5SteerVecDesc& vd = eng->h_steer_bank.vecs[vid];
+    vd.ffn_data        = d_ffn;
+    vd.attn_data       = d_attn;
+    vd.ffn_layer_mask  = sf.header.ffn_layer_mask;
+    vd.attn_layer_mask = sf.header.attn_layer_mask;
+    vd.rank            = sf.header.rank;
+    vd.pad             = 0u;
+
+    eng->h_steer_bank.union_ffn_mask  |= sf.header.ffn_layer_mask;
+    eng->h_steer_bank.union_attn_mask |= sf.header.attn_layer_mask;
+    eng->h_steer_bank.num_vecs         = vid + 1u;
+    if (cudaMemcpy(eng->d_steer_bank, &eng->h_steer_bank, sizeof(M5SteerBank),
+                   cudaMemcpyHostToDevice) != cudaSuccess) {
+        return fail("Failed to upload M5SteerBank");
+    }
+
+    sparkles::SteeringVectorInfo info{};
+    info.id              = static_cast<int32_t>(vid);
+    info.name            = sf.name;
+    info.num_layers      = sf.header.num_layers;
+    info.hidden_size     = sf.header.hidden_size;
+    info.rank            = sf.header.rank;
+    info.ffn_layer_mask  = sf.header.ffn_layer_mask;
+    info.attn_layer_mask = sf.header.attn_layer_mask;
+    info.orthonormalized = (sf.header.flags & sparkles::SVEC_FLAG_ORTHONORMALIZED) != 0u;
+    eng->steer_vec_infos.push_back(std::move(info));
+
+    eng->steer_bank_ready = true;
+    eng->slot_steer_dirty = true;
+    if (!was_ready || eng->h_steer_bank.union_ffn_mask != prev_ffn_mask ||
+        eng->h_steer_bank.union_attn_mask != prev_attn_mask) {
+        eng->decode_graphs.invalidate_graphs();
+    }
+
+    std::fprintf(stderr,
+                 "[m5_engine] Loaded .svec '%s' (id=%u, num_layers=%u, hidden_size=%u, rank=%u, ffn_mask=0x%llx, attn_mask=0x%llx)\n",
+                 sf.name.c_str(), vid, sf.header.num_layers, sf.header.hidden_size, sf.header.rank,
+                 (unsigned long long)sf.header.ffn_layer_mask,
+                 (unsigned long long)sf.header.attn_layer_mask);
+    return true;
+}
+
+void m5_engine_set_slot_steering(M5Engine* eng,
+                                 uint32_t sess,
+                                 int32_t vector_id,
+                                 float proj_scale,
+                                 float add_scale,
+                                 bool active,
+                                 bool prefill_active) {
+    if (!eng || sess >= eng->steer_slot_cap) return;
+    const M5SlotSteeringDev dec{vector_id, proj_scale, add_scale, static_cast<uint8_t>(active ? 1u : 0u), {0u, 0u, 0u}};
+    const M5SlotSteeringDev pre{vector_id, proj_scale, add_scale, static_cast<uint8_t>((active && prefill_active) ? 1u : 0u), {0u, 0u, 0u}};
+    const M5SlotSteeringDev& od = eng->h_slot_steer_decode[sess];
+    const M5SlotSteeringDev& op = eng->h_slot_steer_prefill[sess];
+    if (od.vector_id != dec.vector_id || od.proj_scale != dec.proj_scale ||
+        od.add_scale != dec.add_scale || od.active != dec.active ||
+        op.vector_id != pre.vector_id || op.proj_scale != pre.proj_scale ||
+        op.add_scale != pre.add_scale || op.active != pre.active) {
+        eng->h_slot_steer_decode[sess]  = dec;
+        eng->h_slot_steer_prefill[sess] = pre;
+        eng->slot_steer_dirty = true;
+    }
 }
