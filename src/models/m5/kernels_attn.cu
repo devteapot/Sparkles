@@ -176,10 +176,57 @@ struct M5SdsaTopkMeta {
     uint32_t kth_key;
     uint32_t base_gt2;
     uint32_t base_eq;
+    uint32_t eq_total;
     uint32_t out_cnt;
     uint32_t gt2_cnt;
     uint32_t eq_cnt;
 };
+
+/* Deterministic ascending-index scan (256 threads = 8 warps) selecting the exact
+ * `eq_need` lowest-index positions in [0, ctx_len) with sdsa_float_to_key(scores[i]) == kth_key.
+ * Caller MUST invoke uniformly across all 256 threads of one CTA; `s_warp_cnt` has >= 8 entries. */
+__device__ __forceinline__ void sdsa_emit_eq_lowest_index_cta(
+    const float* __restrict__ scores,
+    uint32_t ctx_len,
+    uint32_t kth_key,
+    uint32_t eq_need,
+    int32_t* __restrict__ dst_eq,
+    uint32_t* __restrict__ s_warp_cnt)
+{
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t lt_mask = (1u << lane) - 1u;
+
+    uint32_t emitted = 0u;
+    for (uint32_t tile_base = 0u; tile_base < ctx_len && emitted < eq_need; tile_base += 256u) {
+        const uint32_t idx   = tile_base + tid;
+        const bool     match = (idx < ctx_len) && (sdsa_float_to_key(scores[idx]) == kth_key);
+        const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, match);
+        if (lane == 0u) {
+            s_warp_cnt[warp_id] = (uint32_t)__popc(bmask);
+        }
+        __syncthreads();
+
+        uint32_t warp_off   = 0u;
+        uint32_t tile_total = 0u;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const uint32_t c = s_warp_cnt[w];
+            if (w < warp_id) warp_off += c;
+            tile_total += c;
+        }
+        if (match) {
+            const uint32_t lane_off = (uint32_t)__popc(bmask & lt_mask);
+            const uint32_t rank     = emitted + warp_off + lane_off;
+            if (rank < eq_need) {
+                dst_eq[rank] = (int32_t)idx;
+            }
+        }
+        emitted += tile_total;
+        __syncthreads();
+    }
+}
 
 static constexpr uint32_t M5_SDSA_MAX_B = 64u;
 static __device__ uint32_t       g_sdsa_hist[M5_SDSA_MAX_B][2048];
@@ -1070,6 +1117,7 @@ __global__ void __launch_bounds__(256) k_sdsa_topk_find_bin(
             meta.kth_key  = (meta.bin0 << 21) | (meta.bin1 << 10) | win_bin;
             meta.base_gt2 = meta.n_gt0 + meta.n_gt1;
             meta.base_eq  = meta.base_gt2 + gt;
+            meta.eq_total = s_hist[win_bin];
             meta.gt2_cnt  = 0u;
             meta.eq_cnt   = 0u;
         }
@@ -1179,46 +1227,91 @@ __global__ void __launch_bounds__(256) k_sdsa_topk_emit_final(
     const uint32_t prefix22      = kth_key >> 10;
     const uint32_t base_gt2      = meta.base_gt2;
     const uint32_t base_eq       = meta.base_eq;
+    const uint32_t eq_need       = top_k - base_eq;
+    const bool     eq_overflow   = (meta.eq_total > eq_need);
     const float*   scores        = d_scores + (uint64_t)b * score_stride;
     int32_t*       out_idx       = d_topk_indices + (uint64_t)b * top_k;
     uint32_t*      p_gt2_cnt     = &g_sdsa_meta[b].gt2_cnt;
     uint32_t*      p_eq_cnt      = &g_sdsa_meta[b].eq_cnt;
 
-    auto handle_elem = [&](uint32_t i, float val) {
-        const uint32_t key = sdsa_float_to_key(val);
-        if ((key >> 10) == prefix22) {
-            if (key > kth_key) {
-                const uint32_t pos = base_gt2 + atomicAdd(p_gt2_cnt, 1u);
-                if (pos < base_eq) out_idx[pos] = (int32_t)i;
-            } else if (key == kth_key) {
-                const uint32_t pos = base_eq + atomicAdd(p_eq_cnt, 1u);
-                if (pos < top_k) out_idx[pos] = (int32_t)i;
-            }
-        }
-    };
-
     const uint32_t gtid   = blockIdx.x * 256u + threadIdx.x;
     const uint32_t stride = gridDim.x * 256u;
     const bool vec4_ok    = ((((uintptr_t)scores) & 15u) == 0u);
-    if (vec4_ok) {
-        const uint32_t n4 = ctx_len >> 2;
-        const float4*  sv = reinterpret_cast<const float4*>(scores);
-        for (uint32_t i4 = gtid; i4 < n4; i4 += stride) {
-            const float4   v    = sv[i4];
-            const uint32_t base = i4 << 2;
-            handle_elem(base + 0u, v.x);
-            handle_elem(base + 1u, v.y);
-            handle_elem(base + 2u, v.z);
-            handle_elem(base + 3u, v.w);
-        }
-        const uint32_t tail_base = n4 << 2;
-        if (gtid < (ctx_len - tail_base)) {
-            const uint32_t idx = tail_base + gtid;
-            handle_elem(idx, scores[idx]);
+
+    if (!eq_overflow) {
+        auto handle_elem = [&](uint32_t i, float val) {
+            const uint32_t key = sdsa_float_to_key(val);
+            if ((key >> 10) == prefix22) {
+                if (key > kth_key) {
+                    const uint32_t pos = base_gt2 + atomicAdd(p_gt2_cnt, 1u);
+                    if (pos < base_eq) out_idx[pos] = (int32_t)i;
+                } else if (key == kth_key) {
+                    const uint32_t pos = base_eq + atomicAdd(p_eq_cnt, 1u);
+                    if (pos < top_k) out_idx[pos] = (int32_t)i;
+                }
+            }
+        };
+
+        if (vec4_ok) {
+            const uint32_t n4 = ctx_len >> 2;
+            const float4*  sv = reinterpret_cast<const float4*>(scores);
+            for (uint32_t i4 = gtid; i4 < n4; i4 += stride) {
+                const float4   v    = sv[i4];
+                const uint32_t base = i4 << 2;
+                handle_elem(base + 0u, v.x);
+                handle_elem(base + 1u, v.y);
+                handle_elem(base + 2u, v.z);
+                handle_elem(base + 3u, v.w);
+            }
+            const uint32_t tail_base = n4 << 2;
+            if (gtid < (ctx_len - tail_base)) {
+                const uint32_t idx = tail_base + gtid;
+                handle_elem(idx, scores[idx]);
+            }
+        } else {
+            for (uint32_t i = gtid; i < ctx_len; i += stride) {
+                handle_elem(i, scores[i]);
+            }
         }
     } else {
-        for (uint32_t i = gtid; i < ctx_len; i += stride) {
-            handle_elem(i, scores[i]);
+        /* Rare tie-overflow path (base_eq + eq_total > top_k):
+         *   1) All CTAs emit strictly-greater keys into [base_gt2, base_eq).
+         *   2) CTA 0 deterministically selects the `eq_need` lowest-index ties into
+         *      the disjoint slice [base_eq, top_k) with zero host sync / graph-safe. */
+        if (base_eq > base_gt2) {
+            auto handle_gt2 = [&](uint32_t i, float val) {
+                const uint32_t key = sdsa_float_to_key(val);
+                if ((key >> 10) == prefix22 && key > kth_key) {
+                    const uint32_t pos = base_gt2 + atomicAdd(p_gt2_cnt, 1u);
+                    if (pos < base_eq) out_idx[pos] = (int32_t)i;
+                }
+            };
+            if (vec4_ok) {
+                const uint32_t n4 = ctx_len >> 2;
+                const float4*  sv = reinterpret_cast<const float4*>(scores);
+                for (uint32_t i4 = gtid; i4 < n4; i4 += stride) {
+                    const float4   v    = sv[i4];
+                    const uint32_t base = i4 << 2;
+                    handle_gt2(base + 0u, v.x);
+                    handle_gt2(base + 1u, v.y);
+                    handle_gt2(base + 2u, v.z);
+                    handle_gt2(base + 3u, v.w);
+                }
+                const uint32_t tail_base = n4 << 2;
+                if (gtid < (ctx_len - tail_base)) {
+                    const uint32_t idx = tail_base + gtid;
+                    handle_gt2(idx, scores[idx]);
+                }
+            } else {
+                for (uint32_t i = gtid; i < ctx_len; i += stride) {
+                    handle_gt2(i, scores[i]);
+                }
+            }
+        }
+        __shared__ uint32_t s_warp_cnt[8];
+        if (blockIdx.x == 0u) {
+            sdsa_emit_eq_lowest_index_cta(
+                scores, ctx_len, kth_key, eq_need, out_idx + base_eq, s_warp_cnt);
         }
     }
 
@@ -1263,11 +1356,7 @@ __global__ void __launch_bounds__(256) k_sdsa_select_topk_rows(
     __shared__ uint32_t s_n_gt1;
     __shared__ uint32_t s_rem1;
     __shared__ uint32_t s_kth_key;
-    __shared__ uint32_t s_base_gt2;
     __shared__ uint32_t s_base_eq;
-    __shared__ uint32_t s_out_cnt;
-    __shared__ uint32_t s_gt2_cnt;
-    __shared__ uint32_t s_eq_cnt;
 
     auto find_in_shist = [&](uint32_t nbins, uint32_t rem_in, uint32_t& out_bin, uint32_t& out_gt) {
         const uint32_t k_per = nbins >> 8;
@@ -1298,7 +1387,6 @@ __global__ void __launch_bounds__(256) k_sdsa_select_topk_rows(
 
     /* Pass 0: top 11 bits [31:21] (2048 bins) */
     for (uint32_t i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;
-    if (tid == 0u) s_out_cnt = 0u;
     __syncthreads();
 
     if (vec4_ok) {
@@ -1323,18 +1411,14 @@ __global__ void __launch_bounds__(256) k_sdsa_select_topk_rows(
     if (tid == 0u) s_rem0 = top_k - s_n_gt0;
     __syncthreads();
 
-    /* Pass 1: emit > bin0 and histogram next 11 bits [20:10] (2048 bins) */
+    /* Pass 1: histogram next 11 bits [20:10] (2048 bins) for (b0 == bin0) */
     const uint32_t bin0 = s_bin0;
     for (uint32_t i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;
     __syncthreads();
 
-    auto pass1_elem = [&](uint32_t idx, float val) {
+    auto pass1_elem = [&](float val) {
         const uint32_t key = sdsa_float_to_key(val);
-        const uint32_t b0  = key >> 21;
-        if (b0 > bin0) {
-            const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
-            if (pos < top_k) out_idx[pos] = (int32_t)idx;
-        } else if (b0 == bin0) {
+        if ((key >> 21) == bin0) {
             atomicAdd(&s_hist[(key >> 10) & 0x7FFu], 1u);
         }
     };
@@ -1342,98 +1426,118 @@ __global__ void __launch_bounds__(256) k_sdsa_select_topk_rows(
         const float4* sv = reinterpret_cast<const float4*>(scores);
         for (uint32_t i4 = tid; i4 < n4; i4 += 256u) {
             const float4 v = sv[i4];
-            const uint32_t base = i4 << 2;
-            pass1_elem(base + 0u, v.x);
-            pass1_elem(base + 1u, v.y);
-            pass1_elem(base + 2u, v.z);
-            pass1_elem(base + 3u, v.w);
+            pass1_elem(v.x);
+            pass1_elem(v.y);
+            pass1_elem(v.z);
+            pass1_elem(v.w);
         }
-        if (tid < (ctx_len - tail_base)) pass1_elem(tail_base + tid, scores[tail_base + tid]);
+        if (tid < (ctx_len - tail_base)) pass1_elem(scores[tail_base + tid]);
     } else {
-        for (uint32_t i = tid; i < ctx_len; i += 256u) pass1_elem(i, scores[i]);
+        for (uint32_t i = tid; i < ctx_len; i += 256u) pass1_elem(scores[i]);
     }
     __syncthreads();
     find_in_shist(2048u, s_rem0, s_bin1, s_n_gt1);
     if (tid == 0u) s_rem1 = s_rem0 - s_n_gt1;
     __syncthreads();
 
-    /* Pass 2: emit (== bin0 && > bin1) and histogram bottom 10 bits [9:0] (1024 bins) */
+    /* Pass 2: histogram bottom 10 bits [9:0] (1024 bins) for (b0 == bin0 && b1 == bin1) */
     const uint32_t bin1 = s_bin1;
     for (uint32_t i = tid; i < 1024u; i += 256u) s_hist[i] = 0u;
     __syncthreads();
 
-    auto pass2_elem = [&](uint32_t idx, float val) {
+    auto pass2_elem = [&](float val) {
         const uint32_t key = sdsa_float_to_key(val);
-        if ((key >> 21) == bin0) {
-            const uint32_t b1 = (key >> 10) & 0x7FFu;
-            if (b1 > bin1) {
-                const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
-                if (pos < top_k) out_idx[pos] = (int32_t)idx;
-            } else if (b1 == bin1) {
-                atomicAdd(&s_hist[key & 0x3FFu], 1u);
-            }
+        if ((key >> 21) == bin0 && ((key >> 10) & 0x7FFu) == bin1) {
+            atomicAdd(&s_hist[key & 0x3FFu], 1u);
         }
     };
     if (vec4_ok) {
         const float4* sv = reinterpret_cast<const float4*>(scores);
         for (uint32_t i4 = tid; i4 < n4; i4 += 256u) {
             const float4 v = sv[i4];
-            const uint32_t base = i4 << 2;
-            pass2_elem(base + 0u, v.x);
-            pass2_elem(base + 1u, v.y);
-            pass2_elem(base + 2u, v.z);
-            pass2_elem(base + 3u, v.w);
+            pass2_elem(v.x);
+            pass2_elem(v.y);
+            pass2_elem(v.z);
+            pass2_elem(v.w);
         }
-        if (tid < (ctx_len - tail_base)) pass2_elem(tail_base + tid, scores[tail_base + tid]);
+        if (tid < (ctx_len - tail_base)) pass2_elem(scores[tail_base + tid]);
     } else {
-        for (uint32_t i = tid; i < ctx_len; i += 256u) pass2_elem(i, scores[i]);
+        for (uint32_t i = tid; i < ctx_len; i += 256u) pass2_elem(scores[i]);
     }
     __syncthreads();
 
     uint32_t dummy_bin = 0u, dummy_gt = 0u;
     find_in_shist(1024u, s_rem1, dummy_bin, dummy_gt);
     if (tid == 0u) {
-        s_kth_key  = (bin0 << 21) | (bin1 << 10) | dummy_bin;
-        s_base_gt2 = s_n_gt0 + s_n_gt1;
-        s_base_eq  = s_base_gt2 + dummy_gt;
-        s_gt2_cnt  = 0u;
-        s_eq_cnt   = 0u;
+        s_kth_key = (bin0 << 21) | (bin1 << 10) | dummy_bin;
+        s_base_eq = s_n_gt0 + s_n_gt1 + dummy_gt;
     }
     __syncthreads();
 
-    /* Pass 3: emit final (> kth_key) and (== kth_key) into disjoint slots */
-    const uint32_t kth_key  = s_kth_key;
-    const uint32_t prefix22 = kth_key >> 10;
-    const uint32_t base_gt2 = s_base_gt2;
-    const uint32_t base_eq  = s_base_eq;
+    /* Pass 3: single-pass deterministic ascending-index emission into out_idx[0..top_k-1].
+     *   - Emits all (key > kth_key) plus the exact `eq_need` lowest-index (key == kth_key) ties
+     *     using warp __ballot_sync + __popc (zero atomics, strictly ascending KV index order!). */
+    const uint32_t kth_key = s_kth_key;
+    const uint32_t eq_need = top_k - s_base_eq;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t lt_mask = (1u << lane) - 1u;
 
-    auto pass3_elem = [&](uint32_t idx, float val) {
-        const uint32_t key = sdsa_float_to_key(val);
-        if ((key >> 10) == prefix22) {
-            if (key > kth_key) {
-                const uint32_t pos = base_gt2 + atomicAdd(&s_gt2_cnt, 1u);
-                if (pos < base_eq) out_idx[pos] = (int32_t)idx;
-            } else if (key == kth_key) {
-                const uint32_t pos = base_eq + atomicAdd(&s_eq_cnt, 1u);
-                if (pos < top_k) out_idx[pos] = (int32_t)idx;
+    uint32_t emitted    = 0u;
+    uint32_t eq_emitted = 0u;
+    for (uint32_t tile_base = 0u; tile_base < ctx_len && emitted < top_k; tile_base += 256u) {
+        const uint32_t idx   = tile_base + tid;
+        const bool     in_b  = (idx < ctx_len);
+        const uint32_t key   = in_b ? sdsa_float_to_key(scores[idx]) : 0u;
+        const bool     is_gt = in_b && (key > kth_key);
+
+        bool take = is_gt;
+        if (eq_emitted < eq_need) {
+            const bool     is_eq   = in_b && (key == kth_key);
+            const uint32_t eq_mask = __ballot_sync(0xFFFFFFFFu, is_eq);
+            if (lane == 0u) {
+                s_gsum[warp_id] = (uint32_t)__popc(eq_mask);
+            }
+            __syncthreads();
+
+            uint32_t eq_warp_off = 0u;
+            uint32_t eq_tile_tot = 0u;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                const uint32_t c = s_gsum[w];
+                if (w < warp_id) eq_warp_off += c;
+                eq_tile_tot += c;
+            }
+            if (is_eq) {
+                const uint32_t eq_rank = eq_emitted + eq_warp_off + (uint32_t)__popc(eq_mask & lt_mask);
+                take = (eq_rank < eq_need);
+            }
+            eq_emitted += eq_tile_tot;
+        }
+
+        const uint32_t tk_mask = __ballot_sync(0xFFFFFFFFu, take);
+        if (lane == 0u) {
+            s_gsum[8u + warp_id] = (uint32_t)__popc(tk_mask);
+        }
+        __syncthreads();
+
+        uint32_t tk_warp_off = 0u;
+        uint32_t tk_tile_tot = 0u;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const uint32_t c = s_gsum[8u + w];
+            if (w < warp_id) tk_warp_off += c;
+            tk_tile_tot += c;
+        }
+        if (take) {
+            const uint32_t pos = emitted + tk_warp_off + (uint32_t)__popc(tk_mask & lt_mask);
+            if (pos < top_k) {
+                out_idx[pos] = (int32_t)idx;
             }
         }
-    };
-    if (vec4_ok) {
-        const float4* sv = reinterpret_cast<const float4*>(scores);
-        for (uint32_t i4 = tid; i4 < n4; i4 += 256u) {
-            const float4 v = sv[i4];
-            const uint32_t base = i4 << 2;
-            pass3_elem(base + 0u, v.x);
-            pass3_elem(base + 1u, v.y);
-            pass3_elem(base + 2u, v.z);
-            pass3_elem(base + 3u, v.w);
-        }
-        if (tid < (ctx_len - tail_base)) pass3_elem(tail_base + tid, scores[tail_base + tid]);
-    } else {
-        for (uint32_t i = tid; i < ctx_len; i += 256u) pass3_elem(i, scores[i]);
+        emitted += tk_tile_tot;
+        __syncthreads();
     }
-    __syncthreads();
 
     if (tid == 0u) {
         d_valid_counts[t] = (int32_t)top_k;
@@ -1497,7 +1601,7 @@ __global__ void __launch_bounds__(256) k_nope_mqa_attn(
     const float q_val = (d < head_dim) ? (__bfloat162float(q_vec[d]) * scale) : 0.0f;
 
     const bool use_sparse = (d_topk_indices != nullptr && d_valid_counts != nullptr &&
-                             d_valid_counts[row] > 0 && ctx_len > top_k);
+                             ctx_len > top_k && d_valid_counts[row] > 0);
     const uint32_t n_keys = use_sparse ? (uint32_t)d_valid_counts[row] : ctx_len;
     const int32_t* topk_row = use_sparse ? (d_topk_indices + (uint64_t)row * top_k) : nullptr;
 
@@ -1924,7 +2028,7 @@ __global__ void __launch_bounds__(256, 2) k_nope_mqa_prefill_hmma_sparse_d256(
     const uint32_t h_base     = hg * 16u;
     const uint32_t ctx_len    = start_pos + row + 1u;
     const bool     use_sparse = (d_topk_indices != nullptr && d_valid_counts != nullptr &&
-                                 d_valid_counts[row] > 0 && ctx_len > top_k);
+                                 ctx_len > top_k && d_valid_counts[row] > 0);
     const uint32_t n_keys     = use_sparse ? (uint32_t)d_valid_counts[row] : ctx_len;
     const int32_t* topk_row   = use_sparse ? (d_topk_indices + (uint64_t)row * top_k) : nullptr;
 
@@ -2271,7 +2375,7 @@ __global__ void __launch_bounds__(512) k_nope_mqa_prefill_tiled_d256(
 
     const uint32_t ctx_len    = start_pos + row + 1u;
     const bool     use_sparse = (d_topk_indices != nullptr && d_valid_counts != nullptr &&
-                                 d_valid_counts[row] > 0 && ctx_len > top_k);
+                                 ctx_len > top_k && d_valid_counts[row] > 0);
     const uint32_t n_keys     = use_sparse ? (uint32_t)d_valid_counts[row] : ctx_len;
     const int32_t* topk_row   = use_sparse ? (d_topk_indices + (uint64_t)row * top_k) : nullptr;
 
@@ -2447,7 +2551,7 @@ __global__ void __launch_bounds__(256) k_nope_mqa_prefill_tiled_d32(
 
     const uint32_t ctx_len    = start_pos + row + 1u;
     const bool     use_sparse = (d_topk_indices != nullptr && d_valid_counts != nullptr &&
-                                 d_valid_counts[row] > 0 && ctx_len > top_k);
+                                 ctx_len > top_k && d_valid_counts[row] > 0);
     const uint32_t n_keys     = use_sparse ? (uint32_t)d_valid_counts[row] : ctx_len;
     const int32_t* topk_row   = use_sparse ? (d_topk_indices + (uint64_t)row * top_k) : nullptr;
 
@@ -2586,7 +2690,7 @@ __global__ void __launch_bounds__(512) k_nope_mqa_decode_splitk_d256(
     const uint32_t slot    = d_slot_ids ? d_slot_ids[row] : 0u;
     const uint32_t ctx_len = d_seq_lens ? d_seq_lens[row] : (start_pos + row + 1u);
     const bool use_sparse  = (d_topk_indices != nullptr && d_valid_counts != nullptr &&
-                              d_valid_counts[row] > 0 && ctx_len > top_k);
+                              ctx_len > top_k && d_valid_counts[row] > 0);
     const uint32_t n_keys  = use_sparse ? (uint32_t)d_valid_counts[row] : ctx_len;
 
     const bool direct_mode = (num_splits <= 1u || n_keys <= M5_ATTN_DIRECT_THRESH);
@@ -2867,7 +2971,7 @@ __global__ void __launch_bounds__(256) k_nope_mqa_decode_reduce_d256(
 
     const uint32_t ctx_len = d_seq_lens ? d_seq_lens[row] : (start_pos + row + 1u);
     const bool use_sparse  = (d_topk_indices != nullptr && d_valid_counts != nullptr &&
-                              d_valid_counts[row] > 0 && ctx_len > top_k);
+                              ctx_len > top_k && d_valid_counts[row] > 0);
     const uint32_t n_keys  = use_sparse ? (uint32_t)d_valid_counts[row] : ctx_len;
 
     if (n_keys <= M5_ATTN_DIRECT_THRESH) return;

@@ -1225,21 +1225,24 @@ void launch_m5_svec_steer(
 
 void run_attn_indexer_proj(M5Engine* eng, const M5LayerWeights& lw,
                            const __nv_bfloat16* x_norm, uint32_t T,
-                           cudaStream_t st, bool k_only = false) {
+                           cudaStream_t st, bool k_only = false,
+                           uint32_t q_row_off = 0u, uint32_t q_rows = 0u) {
     const M5ModelConfig& c = eng->cfg;
+    const uint32_t T_q = (q_rows > 0u) ? q_rows : T;
+    const __nv_bfloat16* x_q = x_norm + (size_t)q_row_off * c.hidden_size;
     if (lw.idx_multi_head) {
         /* Mistral 5 / DeepSeek-V3.2 multi-head DSA Lightning Indexer:
-         *   q_in = LayerNorm(x_norm, q_input_norm) -> idx_q = wq_b(q_in) [T, H_idx * D_idx]
+         *   q_in = LayerNorm(x_norm, q_input_norm) -> idx_q = wq_b(q_in) [T_q, H_idx * D_idx]
          *   idx_k = LayerNorm(wk(x_norm), k_norm)                        [T, D_idx]
-         *   idx_w = weights_proj(x_norm)                                 [T, H_idx] */
+         *   idx_w = weights_proj(x_norm)                                 [T_q, H_idx] */
         if (!k_only) {
-            const __nv_bfloat16* q_in = x_norm;
+            const __nv_bfloat16* q_in = x_q;
             if (lw.idx_q_norm_w) {
-                launch_layernorm_bf16(x_norm, lw.idx_q_norm_w, lw.idx_q_norm_b,
-                                      eng->d_idx_q_in, T, c.hidden_size, c.index_norm_eps, st);
+                launch_layernorm_bf16(x_q, lw.idx_q_norm_w, lw.idx_q_norm_b,
+                                      eng->d_idx_q_in, T_q, c.hidden_size, c.index_norm_eps, st);
                 q_in = eng->d_idx_q_in;
             }
-            launch_linear_bf16(q_in,   lw.idx_q_proj, eng->d_idx_q, T, false, st);
+            launch_linear_bf16(q_in, lw.idx_q_proj, eng->d_idx_q, T_q, false, st);
         }
         launch_linear_bf16(x_norm, lw.idx_k_proj, eng->d_idx_k, T, false, st);
         if (lw.idx_k_norm_w) {
@@ -1247,11 +1250,11 @@ void run_attn_indexer_proj(M5Engine* eng, const M5LayerWeights& lw,
                                   eng->d_idx_k, T, c.index_head_dim, c.index_norm_eps, st);
         }
         if (!k_only) {
-            launch_linear_bf16(x_norm, lw.idx_w_proj, eng->d_idx_w, T, false, st);
+            launch_linear_bf16(x_q, lw.idx_w_proj, eng->d_idx_w, T_q, false, st);
         }
     } else {
         if (!k_only) {
-            launch_linear_bf16(x_norm, lw.idx_q_proj, eng->d_idx_q, T, false, st);
+            launch_linear_bf16(x_q, lw.idx_q_proj, eng->d_idx_q, T_q, false, st);
         }
         launch_linear_bf16(x_norm, lw.idx_k_proj, eng->d_idx_k, T, false, st);
     }
@@ -1862,9 +1865,18 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
                 launch_linear_bf16(eng->d_x_norm, lw.v_proj, eng->d_v_buf, T, false, st);
             }
 
-            const bool use_sdsa = (c.index_topk > 0u && lw.has_indexer);
+            const bool use_sdsa    = (c.index_topk > 0u && lw.has_indexer);
+            const bool need_sparse = use_sdsa && (start_pos + T > c.index_topk);
+            const uint32_t sdsa_row_off = (need_sparse && start_pos < c.index_topk)
+                                        ? (c.index_topk - start_pos)
+                                        : 0u;
+            const uint32_t sdsa_t_sparse = need_sparse ? (T - sdsa_row_off) : 0u;
             if (use_sdsa) {
-                run_attn_indexer_proj(eng, lw, eng->d_x_norm, T, st);
+                /* Dense-window skip + straddle slice: always populate idx_k for all T rows
+                 * so future chunks have full history, while skipping idx_q/idx_w + Top-K
+                 * for dense rows (start_pos + t < index_topk). */
+                run_attn_indexer_proj(eng, lw, eng->d_x_norm, T, st,
+                                      /*k_only=*/!need_sparse, sdsa_row_off, sdsa_t_sparse);
             }
 
             launch_kv_write_prefill_ex(
@@ -1877,13 +1889,15 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
                 page_table, start_pos, T,
                 M5_KV_PAGE_TOKENS, c.head_dim, c.index_head_dim, eng->kv_fp8, eng->idx_fp8, st);
 
-            if (use_sdsa) {
+            if (need_sparse) {
                 launch_sdsa_select_topk_ex(
                     eng->d_idx_q, eng->idx_k_pools[a],
                     eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
-                    page_table, start_pos, T,
+                    page_table, start_pos + sdsa_row_off, sdsa_t_sparse,
                     M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
-                    eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts,
+                    eng->d_sdsa_scores,
+                    eng->d_sdsa_topk + (size_t)sdsa_row_off * c.index_topk,
+                    eng->d_sdsa_counts + sdsa_row_off,
                     eng->idx_fp8, st,
                     lw.idx_multi_head ? eng->d_idx_w : nullptr, lw.idx_n_heads);
             }
@@ -1893,8 +1907,8 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
                 eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
                 eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
                 page_table,
-                use_sdsa ? eng->d_sdsa_topk : nullptr,
-                use_sdsa ? eng->d_sdsa_counts : nullptr,
+                need_sparse ? eng->d_sdsa_topk : nullptr,
+                need_sparse ? eng->d_sdsa_counts : nullptr,
                 eng->d_mixer_tmp, start_pos, T,
                 c.num_attention_heads, c.head_dim,
                 M5_KV_PAGE_TOKENS, c.index_topk,
@@ -2376,6 +2390,8 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
     std::vector<uint32_t> start_pos(n_items, 0u);
     uint32_t T_total = 0u;
     bool any_sparse = false;
+    uint32_t sparse_q_beg = UINT32_MAX;
+    uint32_t sparse_q_end = 0u;
     for (uint32_t i = 0u; i < n_items; ++i) {
         const uint32_t s = items[i].sess;
         const uint32_t L = items[i].tok_len;
@@ -2386,8 +2402,16 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
         offsets[i]   = T_total;
         start_pos[i] = sp;
         T_total     += L;
-        if (c.index_topk > 0u && sp + L > c.index_topk) any_sparse = true;
+        if (c.index_topk > 0u && sp + L > c.index_topk) {
+            any_sparse = true;
+            const uint32_t row_off    = (sp < c.index_topk) ? (c.index_topk - sp) : 0u;
+            const uint32_t item_q_beg = offsets[i] + row_off;
+            const uint32_t item_q_end = offsets[i] + L;
+            if (item_q_beg < sparse_q_beg) sparse_q_beg = item_q_beg;
+            if (item_q_end > sparse_q_end) sparse_q_end = item_q_end;
+        }
     }
+    const uint32_t sparse_q_len = any_sparse ? (sparse_q_end - sparse_q_beg) : 0u;
     if (T_total == 0u || T_total > eng->max_work_tokens) return false;
 
     std::vector<int32_t> h_toks(T_total, 0);
@@ -2455,7 +2479,10 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
 
             const bool use_sdsa = (c.index_topk > 0u && lw.has_indexer);
             if (use_sdsa) {
-                run_attn_indexer_proj(eng, lw, eng->d_x_norm, T_total, st, /*k_only=*/!any_sparse);
+                run_attn_indexer_proj(eng, lw, eng->d_x_norm, T_total, st,
+                                      /*k_only=*/!any_sparse,
+                                      any_sparse ? sparse_q_beg : 0u,
+                                      any_sparse ? sparse_q_len : 0u);
             }
 
             const uint32_t idx_q_stride = (lw.idx_multi_head ? lw.idx_n_heads : 1u) * c.index_head_dim;
@@ -2481,15 +2508,20 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
 
                 const bool item_sparse = use_sdsa && (sp + L > c.index_topk);
                 if (item_sparse) {
+                    const uint32_t row_off  = (sp < c.index_topk) ? (c.index_topk - sp) : 0u;
+                    const uint32_t L_sparse = L - row_off;
+                    const uint32_t q_rel    = (off + row_off) - sparse_q_beg;
                     launch_sdsa_select_topk_ex(
-                        eng->d_idx_q + (size_t)off * idx_q_stride,
+                        eng->d_idx_q + (size_t)q_rel * idx_q_stride,
                         eng->idx_k_pools[a],
                         eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
-                        page_table, sp, L,
+                        page_table, sp + row_off, L_sparse,
                         M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
-                        eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts,
+                        eng->d_sdsa_scores,
+                        eng->d_sdsa_topk + (size_t)row_off * c.index_topk,
+                        eng->d_sdsa_counts + row_off,
                         eng->idx_fp8, st,
-                        lw.idx_multi_head ? (eng->d_idx_w + (size_t)off * lw.idx_n_heads) : nullptr,
+                        lw.idx_multi_head ? (eng->d_idx_w + (size_t)q_rel * lw.idx_n_heads) : nullptr,
                         lw.idx_n_heads);
                 }
 
