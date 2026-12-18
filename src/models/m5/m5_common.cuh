@@ -8,6 +8,7 @@
 #include "m5_config.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 
 namespace sparkles {
@@ -19,11 +20,13 @@ using namespace sparkles::sm121;
  * SM121 Programmatic Dependent Launch (PDL / griddepcontrol) Primitives
  * ============================================================================ */
 
-/* Runtime A/B toggle (default ON; set SPARKLES_M5_PDL=0 to disable PDL attr). */
+/* Runtime A/B toggle (default ON; set SPARKLES_M5_PDL=0/false/off to disable PDL attr). */
 inline bool m5_pdl_enabled() {
-    static const bool enabled = []() {
+    static const bool enabled = []() -> bool {
         const char* env = std::getenv("SPARKLES_M5_PDL");
-        return !(env && env[0] == '0' && env[1] == '\0');
+        if (!env || env[0] == '\0') return true;
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+               std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0;
     }();
     return enabled;
 }

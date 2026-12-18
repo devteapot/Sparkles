@@ -355,7 +355,8 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
     uint64_t conv_ckpt_slot_stride,
     uint64_t conv_ckpt_step_stride,
     uint32_t ckpt_base_steps,
-    uint32_t ckpt_max_steps)
+    uint32_t ckpt_max_steps,
+    uint32_t pdl_mode)
 {
     const uint32_t v_blk = blockIdx.x;
     const uint32_t h     = blockIdx.y;
@@ -365,7 +366,6 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
     const uint32_t lane  = threadIdx.x; /* 0..31 */
     const uint32_t v_off = v_blk * 32u;
     const uint32_t dv    = v_off + lane;
-    const uint32_t slot  = d_slot_ids ? d_slot_ids[b] : b;
 
     const uint32_t V_dim       = n_heads * 64u;
     const uint32_t K_dim       = n_heads * 128u;
@@ -376,16 +376,31 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
     const uint32_t off_beta    = V_dim + conv_dim;
     const uint32_t off_a       = off_beta + 3u * n_heads;
 
-    __nv_bfloat16* conv_state = conv_state_pool + (uint64_t)slot * (uint64_t)conv_dim * 3ull;
-    float* slot_ssm           = ssm_state_pool + ((uint64_t)slot * n_heads + h) * 8192ull;
-
     __shared__ alignas(16) float s_kq[4][128];
     __shared__ alignas(16) float s_v[3][32];
     __shared__ alignas(16) uint2 s_kh[4][32][3];
     __shared__ alignas(16) uint32_t s_vh[3][16][3];
     __shared__ float s_const[3]; /* [0]=a_amp, [1]=dt_b, [2]=qk_scale */
 
-    /* 1. Load conv4 history and head scalars into SMEM */
+    /* 0. Pre-wait immutable scalar weight prefetch (overlapped with gdp_in_proj tail under SM121 PDL). */
+    if (lane == 0u) {
+        s_const[0] = expf(A_log[h]);
+        s_const[1] = dt_bias[h];
+        s_const[2] = rsqrtf((float)key_head_dim);
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    #pragma unroll 1
+    for (uint32_t i = 0u; i < pdl_mode; ++i) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
+#endif
+
+    const uint32_t slot       = d_slot_ids ? m5_pdl_ld_u32(d_slot_ids + b) : b;
+    __nv_bfloat16* conv_state = conv_state_pool + (uint64_t)slot * (uint64_t)conv_dim * 3ull;
+    float* slot_ssm           = ssm_state_pool + ((uint64_t)slot * n_heads + h) * 8192ull;
+
+    /* 1. Load conv4 history into SMEM */
     {
         const uint64_t pol = l2_evict_first_policy();
         #pragma unroll 1
@@ -405,11 +420,6 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
                 s_vh[u][lane][1] = eng_gdp_ld_na_u32(src_u32 + 1, pol);
                 s_vh[u][lane][2] = eng_gdp_ld_na_u32(src_u32 + 2, pol);
             }
-        }
-        if (lane == 0u) {
-            s_const[0] = expf(A_log[h]);
-            s_const[1] = dt_bias[h];
-            s_const[2] = rsqrtf((float)key_head_dim);
         }
     }
 
@@ -450,7 +460,7 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
         for (uint32_t uq = 0u; uq < 4u; ++uq) {
             const uint32_t k_off = uq * K_dim + h * 128u + lane * 4u;
             const uint32_t ch0   = 3u * V_dim + k_off;
-            const uint2 x4_u2    = *reinterpret_cast<const uint2*>(row + off_K + k_off);
+            const uint2 x4_u2    = m5_pdl_ld_u2(row + off_K + k_off);
             const uint2 u0 = s_kh[uq][lane][0];
             const uint2 u1 = s_kh[uq][lane][1];
             const uint2 u2 = s_kh[uq][lane][2];
@@ -512,7 +522,7 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
             #pragma unroll 1
             for (uint32_t u = 0u; u < 3u; ++u) {
                 const uint32_t ch0 = u * V_dim + h * 64u + v_off + lane * 2u;
-                const uint32_t x2_u32 = *reinterpret_cast<const uint32_t*>(row + off_V + ch0);
+                const uint32_t x2_u32 = m5_pdl_ld_u32(row + off_V + ch0);
                 const uint32_t t0 = s_vh[u][lane][0];
                 const uint32_t t1 = s_vh[u][lane][1];
                 const uint32_t t2 = s_vh[u][lane][2];
@@ -544,14 +554,14 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
         }
         __syncwarp();
 
-        const float a_val = __bfloat162float(row[off_a + h]);
+        const float a_val = __bfloat162float(m5_pdl_ld_bf16(row + off_a + h));
         float log_g = -s_const[0] * dev_softplus(a_val + s_const[1]);
         if (has_g_clamp && log_g < g_clamp_val) log_g = g_clamp_val;
         const float decay = expf(log_g);
 
         /* 2c. Three 0-ULP Bit-Exact Householder updates with __syncwarp() LDS cap -> STACK:0 */
         {
-            const float beta0 = fast_sigmoid_f32(__bfloat162float(row[off_beta + 0u * n_heads + h]));
+            const float beta0 = fast_sigmoid_f32(__bfloat162float(m5_pdl_ld_bf16(row + off_beta + 0u * n_heads + h)));
             const float4* k_f4 = reinterpret_cast<const float4*>(&s_kq[0][0]);
             float pred = 0.0f;
             #pragma unroll
@@ -584,7 +594,7 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
         }
         #pragma unroll 1
         for (uint32_t u = 1u; u < 3u; ++u) {
-            const float beta_u = fast_sigmoid_f32(__bfloat162float(row[off_beta + u * n_heads + h]));
+            const float beta_u = fast_sigmoid_f32(__bfloat162float(m5_pdl_ld_bf16(row + off_beta + u * n_heads + h)));
             const float4* k_f4 = reinterpret_cast<const float4*>(&s_kq[u][0]);
             float pred = 0.0f;
             #pragma unroll
@@ -659,6 +669,9 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
         out_pre_norm[tok_idx * V_dim + h * 64u + dv] = __float2bfloat16_rn(o_val);
     }
 
+    /* Signal k_m5_gdp_verify_rms_norm_gated early so its prologue overlaps final SSM/conv writeback. */
+    if (pdl_mode != 0u) m5_pdl_launch_dependents();
+
     /* 3. Write final FP32 SSM state & final BF16 conv4 history ONCE back to DRAM (L2::evict_first) */
     {
         const uint64_t pol = l2_evict_first_policy();
@@ -701,7 +714,8 @@ __global__ void __launch_bounds__(128) k_m5_gdp_verify_rms_norm_gated(
     uint32_t T,
     uint32_t n_heads,
     uint32_t in_proj_dim,
-    float norm_eps)
+    float norm_eps,
+    uint32_t pdl_mode)
 {
     const uint32_t h    = blockIdx.x;
     const uint32_t tid  = threadIdx.x;
@@ -714,17 +728,29 @@ __global__ void __launch_bounds__(128) k_m5_gdp_verify_rms_norm_gated(
     const uint64_t o_base = (uint64_t)t * V_dim + h * 64u;
     const uint64_t g_base = (uint64_t)t * in_proj_dim + h * 64u;
 
-    const float z0 = __bfloat162float(inout_normed[o_base + lane]) *
-                     fast_silu_f32(__bfloat162float(proj_all[g_base + lane]));
-    const float z1 = __bfloat162float(inout_normed[o_base + lane + 32u]) *
-                     fast_silu_f32(__bfloat162float(proj_all[g_base + lane + 32u]));
+    /* Preload immutable norm_w before griddepcontrol.wait */
+    const float nw0 = __bfloat162float(norm_w[h * 64u + lane]);
+    const float nw1 = __bfloat162float(norm_w[h * 64u + lane + 32u]);
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    #pragma unroll 1
+    for (uint32_t i = 0u; i < pdl_mode; ++i) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
+#endif
+
+    const float z0 = __bfloat162float(m5_pdl_ld_bf16(inout_normed + o_base + lane)) *
+                     fast_silu_f32(__bfloat162float(m5_pdl_ld_bf16(proj_all + g_base + lane)));
+    const float z1 = __bfloat162float(m5_pdl_ld_bf16(inout_normed + o_base + lane + 32u)) *
+                     fast_silu_f32(__bfloat162float(m5_pdl_ld_bf16(proj_all + g_base + lane + 32u)));
     const float sum0  = warp_sum(fmaf(z0, z0, 0.0f));
     const float sum1  = warp_sum(fmaf(z1, z1, 0.0f));
     const float z_inv = rsqrtf((sum0 + sum1) * 0.015625f + norm_eps);
-    const float nw0   = __bfloat162float(norm_w[h * 64u + lane]);
-    const float nw1   = __bfloat162float(norm_w[h * 64u + lane + 32u]);
-    inout_normed[o_base + lane]       = __float2bfloat16_rn(z0 * z_inv * nw0);
-    inout_normed[o_base + lane + 32u] = __float2bfloat16_rn(z1 * z_inv * nw1);
+    const __nv_bfloat16 y0 = __float2bfloat16_rn(z0 * z_inv * nw0);
+    const __nv_bfloat16 y1 = __float2bfloat16_rn(z1 * z_inv * nw1);
+    if (pdl_mode != 0u) m5_pdl_launch_dependents();
+    inout_normed[o_base + lane]       = y0;
+    inout_normed[o_base + lane + 32u] = y1;
 }
 
 __device__ __forceinline__ float eng_gdp_block_sum64(float v, float* s_red) {
@@ -1038,7 +1064,10 @@ void launch_gdp_verify_batch(
          (((uintptr_t)d_deep_conv_ckpt_layer) & 7u) == 0u);
 
     if (fast_shape) {
-        k_m5_gdp_verify_batch_reg32<<<dim3(2u, c.gdp_num_heads, B), 32u, 0, st>>>(
+        const bool     pdl_on   = m5_pdl_enabled() && (B <= 4u);
+        const uint32_t pdl_mode = pdl_on ? 1u : 0u;
+        sparkles::sm121::pdl_launch(
+            k_m5_gdp_verify_batch_reg32, dim3(2u, c.gdp_num_heads, B), dim3(32u), 0, st, pdl_on,
             proj_all, conv_w, A_log, dt_bias,
             conv_state_pool, ssm_state_pool, d_slot_ids, out_normed,
             B, K, c.gdp_num_heads, c.gdp_key_head_dim,
@@ -1047,10 +1076,11 @@ void launch_gdp_verify_batch(
             d_deep_ssm_ckpt_layer, d_deep_conv_ckpt_layer,
             ssm_slot_stride, ssm_step_stride,
             conv_slot_stride, conv_step_stride,
-            ckpt_base_steps, ckpt_max_steps);
+            ckpt_base_steps, ckpt_max_steps, pdl_mode);
         const uint32_t T_total = B * K;
-        k_m5_gdp_verify_rms_norm_gated<<<dim3(c.gdp_num_heads, (T_total + 3u) >> 2), 128u, 0, st>>>(
-            out_normed, proj_all, norm_w, T_total, c.gdp_num_heads, in_proj_dim, c.gdp_norm_eps);
+        sparkles::sm121::pdl_launch(
+            k_m5_gdp_verify_rms_norm_gated, dim3(c.gdp_num_heads, (T_total + 3u) >> 2), dim3(128u), 0, st, pdl_on,
+            out_normed, proj_all, norm_w, T_total, c.gdp_num_heads, in_proj_dim, c.gdp_norm_eps, pdl_mode);
         return;
     }
 
