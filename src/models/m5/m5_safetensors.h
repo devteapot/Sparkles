@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -72,9 +73,24 @@ public:
     M5SafetensorsReader& operator=(const M5SafetensorsReader&) = delete;
 
     void close() {
+        const bool keep_cache = keep_page_cache_enabled();
         for (auto& s : shards_) {
-            if (s.base && s.base != MAP_FAILED) ::munmap(s.base, s.size);
-            if (s.fd >= 0) ::close(s.fd);
+            if (s.base && s.base != MAP_FAILED) {
+#if defined(MADV_DONTNEED)
+                if (!keep_cache && s.size > 0u) {
+                    (void)::madvise(s.base, s.size, MADV_DONTNEED);
+                }
+#endif
+                ::munmap(s.base, s.size);
+            }
+            if (s.fd >= 0) {
+#if defined(POSIX_FADV_DONTNEED)
+                if (!keep_cache) {
+                    (void)::posix_fadvise(s.fd, 0, 0, POSIX_FADV_DONTNEED);
+                }
+#endif
+                ::close(s.fd);
+            }
             s.base = nullptr;
             s.fd   = -1;
         }
@@ -251,6 +267,39 @@ public:
         return false;
     }
 
+    static bool keep_page_cache_enabled() {
+        static const bool keep = []() {
+            const char* env = std::getenv("SPARKLES_M5_KEEP_PAGE_CACHE");
+            return env && env[0] == '1';
+        }();
+        return keep;
+    }
+
+    /* Evict completely-read full pages strictly inside [file_offset, file_offset + nbytes)
+     * from Linux page cache so UMA systems (e.g. GB10 119.6 GiB) never double-reside
+     * 55+ GiB of clean file cache alongside 55+ GiB of pinned GPU weights during load. */
+    void evict_page_cache_range(uint32_t shard_idx, size_t file_offset, size_t nbytes) const {
+#if defined(POSIX_FADV_DONTNEED)
+        if (keep_page_cache_enabled() || shard_idx >= shards_.size() || nbytes < 65536u) return;
+        const StShard& s = shards_[shard_idx];
+        if (s.fd < 0) return;
+        static const size_t kPageSize = []() -> size_t {
+            long ps = ::sysconf(_SC_PAGESIZE);
+            return (ps > 0) ? static_cast<size_t>(ps) : 4096u;
+        }();
+        const size_t start = (file_offset + kPageSize - 1u) & ~(kPageSize - 1u);
+        const size_t end   = (file_offset + nbytes) & ~(kPageSize - 1u);
+        if (end > start) {
+            (void)::posix_fadvise(s.fd, static_cast<off_t>(start),
+                                  static_cast<off_t>(end - start), POSIX_FADV_DONTNEED);
+        }
+#else
+        (void)shard_idx;
+        (void)file_offset;
+        (void)nbytes;
+#endif
+    }
+
     /* Thread-safe exact POSIX pread() loop (handles EINTR & short reads without mmap faults). */
     bool pread_exact(uint32_t shard_idx, size_t file_offset, void* dst, size_t nbytes) const {
         if (shard_idx >= shards_.size()) return false;
@@ -270,6 +319,7 @@ public:
             off += static_cast<size_t>(r);
             rem -= static_cast<size_t>(r);
         }
+        evict_page_cache_range(shard_idx, file_offset, nbytes);
         return true;
     }
 
