@@ -15,8 +15,10 @@
 #include "m5_mtp.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <mutex>
 #include <stdint.h>
+#include <utility>
 
 namespace {
 
@@ -545,6 +547,107 @@ __device__ __forceinline__ void gdp_st_na_u32(void* ptr, uint32_t v, uint64_t po
 #endif
 }
 
+/* ============================================================================
+ * Local SM121 Programmatic Dependent Launch (PDL / griddepcontrol) & Coherent
+ * Global Load Helpers (strictly TU-local, gated by SPARKLES_M5_PDL != 0).
+ *
+ * CRITICAL SM121 INVARIANT:
+ *   After griddepcontrol.wait (ACQBULK), ALL dependent activation/state reads
+ *   MUST use coherent ld.global (NEVER .nc / __ldg / LDG.E.*.CONSTANT).
+ *   Static immutable weights (conv_w, A_log, dt_bias, norm_w) may be preloaded
+ *   BEFORE griddepcontrol.wait to overlap with the predecessor kernel's tail.
+ * ============================================================================ */
+
+static inline bool m5_gdp_pdl_enabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("SPARKLES_M5_PDL");
+        if (!env || env[0] == '\0') return true;
+        return std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+template <class... Params, class... Args>
+static inline cudaError_t gdp_pdl_launch(
+    void (*kernel)(Params...), dim3 grid, dim3 block, size_t smem_bytes,
+    cudaStream_t stream, bool enable_pdl, Args&&... args)
+{
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem_bytes;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1]{};
+    if (enable_pdl) {
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+    }
+    return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+}
+
+static __device__ __forceinline__ void gdp_pdl_wait(uint32_t pdl_mode) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    #pragma unroll 1
+    for (uint32_t i = 0u; i < pdl_mode; ++i) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
+#else
+    (void)pdl_mode;
+#endif
+}
+
+static __device__ __forceinline__ void gdp_pdl_launch_dependents(uint32_t pdl_mode) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    if (pdl_mode != 0u) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+#else
+    (void)pdl_mode;
+#endif
+}
+
+static __device__ __forceinline__ __nv_bfloat16 gdp_ld_coh_bf16(const __nv_bfloat16* ptr) {
+    unsigned short raw;
+    asm volatile("ld.global.u16 %0, [%1];" : "=h"(raw) : "l"(ptr));
+    __nv_bfloat16 out;
+    *reinterpret_cast<unsigned short*>(&out) = raw;
+    return out;
+}
+
+static __device__ __forceinline__ uint32_t gdp_ld_coh_u32(const void* ptr) {
+    uint32_t v;
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+}
+
+static __device__ __forceinline__ uint2 gdp_ld_coh_u2(const void* ptr) {
+    uint2 v;
+    asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+}
+
+static __device__ __forceinline__ uint4 gdp_ld_coh_u4(const void* ptr) {
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+}
+
+static __device__ __forceinline__ uint4 gdp_ld_coh_ef_u4(const void* ptr, uint64_t pol) {
+    uint4 v;
+#if SPARKLES_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr), "l"(pol));
+#else
+    (void)pol;
+    asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+#endif
+    return v;
+}
+
 /* Vectorized 4-channel causal conv4 + SiLU step for T=1 (8B-aligned uint2 state, 16B-aligned weights). */
 __device__ __forceinline__ float4 gdp_conv4_step4_t1(
     uint2 x4_u2,
@@ -618,8 +721,11 @@ __device__ __forceinline__ float2 gdp_conv4_step2_t1(
 
 /* 0-ULP Bit-Exact Register-Resident T=1 Batched GDP Decode (B = 1..32+, fused RMSNormGated).
  *   - Grid  = (n_heads, B), Block = 64 (2 warps, 1 thread per v-col, 128 state regs/thread)
- *   - SMEM  = 2,840 B static (vs 33.5 KiB -> 11.8x smaller, full Fork-Join MoE coexistence!)
- *   - STACK:0 LOCAL:0 via immediate-offset streaming loads/stores + __syncwarp() LDS cap! */
+ *   - SMEM  = 2,856 B static (vs 33.5 KiB -> 11.7x smaller, full Fork-Join MoE coexistence!)
+ *   - STACK:0 LOCAL:0 via immediate-offset streaming loads/stores + __syncwarp() LDS cap!
+ *   - SM121 PDL: preloads immutable weights before griddepcontrol.wait, uses strictly coherent
+ *     ld.global (ZERO .nc) on d_slot_ids / proj_all / states, and fires launch_dependents
+ *     before final SSM state writeback so gdp_out_proj overlaps its weight prologue. */
 __global__ void __launch_bounds__(64, 5) k_gdp_decode_t1_reg64(
     const __nv_bfloat16* __restrict__ proj_all,
     const __nv_bfloat16* __restrict__ conv_w,
@@ -631,7 +737,8 @@ __global__ void __launch_bounds__(64, 5) k_gdp_decode_t1_reg64(
     const uint32_t* __restrict__ d_slot_ids,
     __nv_bfloat16* __restrict__ out_normed,
     uint32_t B, uint32_t n_heads, uint32_t key_head_dim,
-    float norm_eps, bool has_g_clamp, float g_clamp_val)
+    float norm_eps, bool has_g_clamp, float g_clamp_val,
+    uint32_t pdl_mode)
 {
     const uint32_t h = blockIdx.x;
     const uint32_t b = blockIdx.y;
@@ -640,7 +747,6 @@ __global__ void __launch_bounds__(64, 5) k_gdp_decode_t1_reg64(
     const uint32_t tid  = threadIdx.x; /* 0..63 = v */
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t slot = d_slot_ids ? d_slot_ids[b] : 0u;
 
     const uint32_t V_dim       = n_heads * 64u;
     const uint32_t K_dim       = n_heads * 128u;
@@ -651,27 +757,37 @@ __global__ void __launch_bounds__(64, 5) k_gdp_decode_t1_reg64(
     const uint32_t off_beta    = V_dim + conv_dim;
     const uint32_t off_a       = off_beta + 3u * n_heads;
 
+    __shared__ alignas(16) float s_kq[4][128];
+    __shared__ alignas(16) float s_v[3][64];
+    __shared__ float s_red[2];
+    __shared__ float s_meta[6]; /* [0]=decay, [1..3]=beta0..2, [4]=exp(A_log), [5]=dt_bias */
+
+    /* 0. Pre-wait immutable weight prefetch (overlapped with gdp_in_proj tail under SM121 PDL). */
+    const uint64_t pol0     = l2_evict_first_policy();
+    const float    qk_scale = rsqrtf((float)key_head_dim);
+    if (warp == 1u && lane == 0u) {
+        s_meta[4] = expf(A_log[h]);
+        s_meta[5] = dt_bias[h];
+    }
+
+    /* Wait for predecessor kernel (e.g. gdp_in_proj) before reading dependent activations/states. */
+    gdp_pdl_wait(pdl_mode);
+
+    const uint32_t slot      = d_slot_ids ? gdp_ld_coh_u32(d_slot_ids + b) : 0u;
     const __nv_bfloat16* row = proj_all + (uint64_t)b * in_proj_dim;
     __nv_bfloat16* slot_conv = conv_state_pool + (uint64_t)slot * (uint64_t)conv_dim * 3ull;
     float* slot_ssm          = ssm_state_pool + ((uint64_t)slot * n_heads + h) * 8192ull;
 
-    __shared__ alignas(16) float s_kq[4][128];
-    __shared__ alignas(16) float s_v[3][64];
-    __shared__ float s_red[2];
-    __shared__ float s_meta[4];
-
     /* 1. Parallel 2-warp vectorized conv4+SiLU + 0-ULP L2-norm BEFORE loading s[128] (STACK:0!) */
     {
-        const uint64_t pol = l2_evict_first_policy();
-        const float qk_scale = rsqrtf((float)key_head_dim);
         #pragma unroll 1
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
             const uint32_t uq = warp + pass * 2u;
             const uint32_t k_off = uq * K_dim + h * 128u + lane * 4u;
             const uint32_t ch0   = 3u * V_dim + k_off;
-            const uint2 x4 = *reinterpret_cast<const uint2*>(row + off_K + k_off);
+            const uint2 x4 = gdp_ld_coh_u2(row + off_K + k_off);
             const float4 ck = gdp_conv4_step4_t1(
-                x4, slot_conv + (uint64_t)ch0 * 3ull, conv_w + (uint64_t)ch0 * 4ull, pol);
+                x4, slot_conv + (uint64_t)ch0 * 3ull, conv_w + (uint64_t)ch0 * 4ull, pol0);
             *reinterpret_cast<float4*>(&s_kq[uq][lane * 4u]) = ck;
             __syncwarp();
             const float c0  = s_kq[uq][lane];
@@ -691,23 +807,23 @@ __global__ void __launch_bounds__(64, 5) k_gdp_decode_t1_reg64(
             #pragma unroll 1
             for (uint32_t u = 0u; u < 2u; ++u) {
                 const uint32_t v_off = u * V_dim + h * 64u + lane * 2u;
-                const uint32_t x2 = *reinterpret_cast<const uint32_t*>(row + off_V + v_off);
+                const uint32_t x2 = gdp_ld_coh_u32(row + off_V + v_off);
                 *reinterpret_cast<float2*>(&s_v[u][lane * 2u]) = gdp_conv4_step2_t1(
-                    x2, slot_conv + (uint64_t)v_off * 3ull, conv_w + (uint64_t)v_off * 4ull, pol);
+                    x2, slot_conv + (uint64_t)v_off * 3ull, conv_w + (uint64_t)v_off * 4ull, pol0);
             }
         } else {
             const uint32_t v_off = 2u * V_dim + h * 64u + lane * 2u;
-            const uint32_t x2 = *reinterpret_cast<const uint32_t*>(row + off_V + v_off);
+            const uint32_t x2 = gdp_ld_coh_u32(row + off_V + v_off);
             *reinterpret_cast<float2*>(&s_v[2][lane * 2u]) = gdp_conv4_step2_t1(
-                x2, slot_conv + (uint64_t)v_off * 3ull, conv_w + (uint64_t)v_off * 4ull, pol);
+                x2, slot_conv + (uint64_t)v_off * 3ull, conv_w + (uint64_t)v_off * 4ull, pol0);
             if (lane == 0u) {
-                const float a_val = __bfloat162float(row[off_a + h]);
-                float log_g = -expf(A_log[h]) * dev_softplus(a_val + dt_bias[h]);
+                const float a_val = __bfloat162float(gdp_ld_coh_bf16(row + off_a + h));
+                float log_g = -s_meta[4] * dev_softplus(a_val + s_meta[5]);
                 if (has_g_clamp && log_g < g_clamp_val) log_g = g_clamp_val;
                 s_meta[0] = expf(log_g);
-                s_meta[1] = fast_sigmoid_f32(__bfloat162float(row[off_beta + 0u * n_heads + h]));
-                s_meta[2] = fast_sigmoid_f32(__bfloat162float(row[off_beta + 1u * n_heads + h]));
-                s_meta[3] = fast_sigmoid_f32(__bfloat162float(row[off_beta + 2u * n_heads + h]));
+                s_meta[1] = fast_sigmoid_f32(__bfloat162float(gdp_ld_coh_bf16(row + off_beta + 0u * n_heads + h)));
+                s_meta[2] = fast_sigmoid_f32(__bfloat162float(gdp_ld_coh_bf16(row + off_beta + 1u * n_heads + h)));
+                s_meta[3] = fast_sigmoid_f32(__bfloat162float(gdp_ld_coh_bf16(row + off_beta + 2u * n_heads + h)));
             }
         }
     }
@@ -813,6 +929,8 @@ __global__ void __launch_bounds__(64, 5) k_gdp_decode_t1_reg64(
             }
             __syncwarp();
         }
+        /* Signal gdp_out_proj early so its weight prologue overlaps our 128-store SSM writeback. */
+        gdp_pdl_launch_dependents(pdl_mode);
         const uint64_t pol = l2_evict_first_policy();
         float* base = slot_ssm + tid;
         gdp_st_na_f32_8<  0>(base, s, pol); gdp_st_na_f32_8<  8>(base, s, pol);
@@ -827,7 +945,7 @@ __global__ void __launch_bounds__(64, 5) k_gdp_decode_t1_reg64(
 
     /* 5. Exact 0-ULP Fused Mamba2 RMSNormGated */
     const float o_bf16 = __bfloat162float(__float2bfloat16_rn(o_val));
-    const float gate_v = __bfloat162float(row[h * 64u + tid]);
+    const float gate_v = __bfloat162float(gdp_ld_coh_bf16(row + h * 64u + tid));
     const float zv     = o_bf16 * fast_silu_f32(gate_v);
     const float wsq    = warp_sum(fmaf(zv, zv, 0.0f));
     if (lane == 0u) s_red[warp] = wsq;
@@ -837,11 +955,14 @@ __global__ void __launch_bounds__(64, 5) k_gdp_decode_t1_reg64(
     out_normed[(uint64_t)b * V_dim + h * 64u + tid] = __float2bfloat16_rn(zv * z_inv * nw);
 }
 
-/* 0-ULP Bit-Exact 2-CTA-per-head Multi-Token GDP Recurrence (B == 1, T >= 2, optional checkpoints).
- *   - Grid  = (2, n_heads) -> 48 CTAs on GB10 (100% SM saturation for MTP-3 verify & T<64 prefill!)
+/* 0-ULP Bit-Exact 2-CTA-per-head Multi-Token GDP Recurrence (B >= 1, T = 2..8..63, optional checkpoints).
+ *   - Grid  = (2, n_heads, B) -> 48*B CTAs on GB10 (100% SM saturation for T=2..8 MTP verify,
+ *     batched B=2..8 verify, & short prefill!)
  *   - Block = 32 (1 warp, ZERO CTA __syncthreads() barriers, 128 state regs/thread, STACK:0 LOCAL:0!)
- *   - Conv4 history stays 100% SMEM-resident across T tokens; writes BF16 pre-norm O to out_pre_norm
- *     followed by warp-only k_gdp_rms_norm_gated. */
+ *   - Immutable head scalars (exp(A_log), dt_bias, qk_scale) preloaded BEFORE griddepcontrol.wait;
+ *     conv4 history stays 100% SMEM-resident across T tokens; strictly coherent ld.global on all
+ *     dependent activations/states; fires launch_dependents before final SSM/conv writeback so
+ *     k_gdp_rms_norm_gated overlaps its prologue. */
 template <bool ENABLE_CKPT>
 __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
     const __nv_bfloat16* __restrict__ proj_all,
@@ -852,22 +973,25 @@ __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
     float* __restrict__ ssm_state_pool,
     const uint32_t* __restrict__ d_slot_ids,
     __nv_bfloat16* __restrict__ out_pre_norm,
-    uint32_t T, uint32_t n_heads, uint32_t key_head_dim,
+    uint32_t B, uint32_t T, uint32_t n_heads, uint32_t key_head_dim,
     bool has_g_clamp, float g_clamp_val,
     float* __restrict__ d_ssm_ckpt_layer,
     __nv_bfloat16* __restrict__ d_conv_ckpt_layer,
+    uint64_t ssm_ckpt_slot_stride,
     uint64_t ssm_ckpt_step_stride,
+    uint64_t conv_ckpt_slot_stride,
     uint64_t conv_ckpt_step_stride,
-    uint32_t ckpt_max_steps)
+    uint32_t ckpt_max_steps,
+    uint32_t pdl_mode)
 {
     const uint32_t v_blk = blockIdx.x;
     const uint32_t h     = blockIdx.y;
-    if (h >= n_heads) return;
+    const uint32_t b     = blockIdx.z;
+    if (h >= n_heads || b >= B) return;
 
     const uint32_t lane  = threadIdx.x; /* 0..31 */
     const uint32_t v_off = v_blk * 32u;
     const uint32_t dv    = v_off + lane;
-    const uint32_t slot  = d_slot_ids ? d_slot_ids[0] : 0u;
 
     const uint32_t V_dim       = n_heads * 64u;
     const uint32_t K_dim       = n_heads * 128u;
@@ -878,16 +1002,27 @@ __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
     const uint32_t off_beta    = V_dim + conv_dim;
     const uint32_t off_a       = off_beta + 3u * n_heads;
 
-    __nv_bfloat16* conv_state = conv_state_pool + (uint64_t)slot * (uint64_t)conv_dim * 3ull;
-    float* slot_ssm           = ssm_state_pool + ((uint64_t)slot * n_heads + h) * 8192ull;
-
     __shared__ alignas(16) float s_kq[4][128];
     __shared__ alignas(16) float s_v[3][32];
     __shared__ alignas(16) uint2 s_kh[4][32][3];
     __shared__ alignas(16) uint32_t s_vh[3][16][3];
     __shared__ float s_const[3]; /* [0]=a_amp, [1]=dt_b, [2]=qk_scale */
 
-    /* 1. Load conv4 history and head scalars into SMEM */
+    /* 0. Pre-wait immutable scalar weight prefetch (hidden behind gdp_in_proj tail under SM121 PDL). */
+    if (lane == 0u) {
+        s_const[0] = expf(A_log[h]);
+        s_const[1] = dt_bias[h];
+        s_const[2] = rsqrtf((float)key_head_dim);
+    }
+
+    /* Wait for predecessor kernel (e.g. gdp_in_proj) before reading dependent activations/states. */
+    gdp_pdl_wait(pdl_mode);
+
+    const uint32_t slot       = d_slot_ids ? gdp_ld_coh_u32(d_slot_ids + b) : 0u;
+    __nv_bfloat16* conv_state = conv_state_pool + (uint64_t)slot * (uint64_t)conv_dim * 3ull;
+    float* slot_ssm           = ssm_state_pool + ((uint64_t)slot * n_heads + h) * 8192ull;
+
+    /* 1. Load conv4 history into SMEM (coherent L1::no_allocate streaming loads) */
     {
         const uint64_t pol = l2_evict_first_policy();
         #pragma unroll 1
@@ -908,11 +1043,6 @@ __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
                 s_vh[u][lane][2] = gdp_ld_na_u32(src_u32 + 2, pol);
             }
         }
-        if (lane == 0u) {
-            s_const[0] = expf(A_log[h]);
-            s_const[1] = dt_bias[h];
-            s_const[2] = rsqrtf((float)key_head_dim);
-        }
     }
 
     /* 2. Load S[0..127, dv] into 128 registers via immediate offsets (0 extra addr regs!) */
@@ -932,10 +1062,11 @@ __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
     __syncwarp();
 
     for (uint32_t t = 0u; t < T; ++t) {
-        const __nv_bfloat16* row = proj_all + (uint64_t)t * in_proj_dim;
+        const uint64_t tok_idx   = (uint64_t)b * T + t;
+        const __nv_bfloat16* row = proj_all + tok_idx * in_proj_dim;
         const bool do_ckpt_t = ENABLE_CKPT && (t + 1u < T) && (t < ckpt_max_steps);
         __nv_bfloat16* ckpt_conv_t = (do_ckpt_t && d_conv_ckpt_layer != nullptr)
-            ? (d_conv_ckpt_layer + (uint64_t)t * conv_ckpt_step_stride)
+            ? (d_conv_ckpt_layer + (uint64_t)b * conv_ckpt_slot_stride + (uint64_t)t * conv_ckpt_step_stride)
             : nullptr;
 
         /* 2a. K0..K2, Q conv4 + SiLU + 0-ULP L2-norm (#pragma unroll 1 keeps regs low!) */
@@ -943,7 +1074,7 @@ __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
         for (uint32_t uq = 0u; uq < 4u; ++uq) {
             const uint32_t k_off = uq * K_dim + h * 128u + lane * 4u;
             const uint32_t ch0   = 3u * V_dim + k_off;
-            const uint2 x4_u2    = *reinterpret_cast<const uint2*>(row + off_K + k_off);
+            const uint2 x4_u2    = gdp_ld_coh_u2(row + off_K + k_off);
             const uint2 u0 = s_kh[uq][lane][0];
             const uint2 u1 = s_kh[uq][lane][1];
             const uint2 u2 = s_kh[uq][lane][2];
@@ -1007,7 +1138,7 @@ __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
             #pragma unroll 1
             for (uint32_t u = 0u; u < 3u; ++u) {
                 const uint32_t ch0 = u * V_dim + h * 64u + v_off + lane * 2u;
-                const uint32_t x2_u32 = *reinterpret_cast<const uint32_t*>(row + off_V + ch0);
+                const uint32_t x2_u32 = gdp_ld_coh_u32(row + off_V + ch0);
                 const uint32_t t0 = s_vh[u][lane][0];
                 const uint32_t t1 = s_vh[u][lane][1];
                 const uint32_t t2 = s_vh[u][lane][2];
@@ -1041,14 +1172,14 @@ __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
         }
         __syncwarp();
 
-        const float a_val = __bfloat162float(row[off_a + h]);
+        const float a_val = __bfloat162float(gdp_ld_coh_bf16(row + off_a + h));
         float log_g = -s_const[0] * dev_softplus(a_val + s_const[1]);
         if (has_g_clamp && log_g < g_clamp_val) log_g = g_clamp_val;
         const float decay = expf(log_g);
 
         /* 2c. Three 0-ULP Bit-Exact Householder updates with __syncwarp() LDS cap -> STACK:0! */
         {
-            const float beta0 = fast_sigmoid_f32(__bfloat162float(row[off_beta + 0u * n_heads + h]));
+            const float beta0 = fast_sigmoid_f32(__bfloat162float(gdp_ld_coh_bf16(row + off_beta + 0u * n_heads + h)));
             const float4* k_f4 = reinterpret_cast<const float4*>(&s_kq[0][0]);
             float pred = 0.0f;
             #pragma unroll
@@ -1081,7 +1212,7 @@ __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
         }
         #pragma unroll 1
         for (uint32_t u = 1u; u < 3u; ++u) {
-            const float beta_u = fast_sigmoid_f32(__bfloat162float(row[off_beta + u * n_heads + h]));
+            const float beta_u = fast_sigmoid_f32(__bfloat162float(gdp_ld_coh_bf16(row + off_beta + u * n_heads + h)));
             const float4* k_f4 = reinterpret_cast<const float4*>(&s_kq[u][0]);
             float pred = 0.0f;
             #pragma unroll
@@ -1116,7 +1247,10 @@ __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
         if constexpr (ENABLE_CKPT) {
             if (do_ckpt_t && d_ssm_ckpt_layer != nullptr) {
                 const uint64_t pol = l2_evict_first_policy();
-                float* base = d_ssm_ckpt_layer + (uint64_t)t * ssm_ckpt_step_stride + (uint64_t)h * 8192ull + dv;
+                float* base = d_ssm_ckpt_layer
+                            + (uint64_t)b * ssm_ckpt_slot_stride
+                            + (uint64_t)t * ssm_ckpt_step_stride
+                            + (uint64_t)h * 8192ull + dv;
                 gdp_st_na_f32_8<  0>(base, s, pol); gdp_st_na_f32_8<  8>(base, s, pol);
                 gdp_st_na_f32_8< 16>(base, s, pol); gdp_st_na_f32_8< 24>(base, s, pol);
                 gdp_st_na_f32_8< 32>(base, s, pol); gdp_st_na_f32_8< 40>(base, s, pol);
@@ -1145,8 +1279,11 @@ __global__ void __launch_bounds__(32, 4) k_gdp_rec_2cta_reg32(
                 __syncwarp();
             }
         }
-        out_pre_norm[(uint64_t)t * V_dim + h * 64u + dv] = __float2bfloat16_rn(o_val);
+        out_pre_norm[tok_idx * V_dim + h * 64u + dv] = __float2bfloat16_rn(o_val);
     }
+
+    /* Signal k_gdp_rms_norm_gated early so its prologue overlaps our final SSM/conv writeback. */
+    gdp_pdl_launch_dependents(pdl_mode);
 
     /* 3. Write final FP32 SSM state & final BF16 conv4 history ONCE back to DRAM (L2::evict_first) */
     {
@@ -2112,7 +2249,8 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_rec_f16(
     uint32_t T,
     uint32_t sub_t0,
     uint32_t n_chunks_sub,
-    uint32_t n_heads)
+    uint32_t n_heads,
+    uint32_t pdl_launch_dep)
 {
     extern __shared__ __align__(16) uint8_t smem_raw[];
     RecGdpSmem& sm = *reinterpret_cast<RecGdpSmem*>(smem_raw);
@@ -2386,6 +2524,9 @@ __global__ void __launch_bounds__(256, 2) k_gdp_wy_rec_f16(
         }
     }
 
+    /* Overlap final sub-batch tail with downstream L2 discard / conv-update / RMSNormGated prologue. */
+    gdp_pdl_launch_dependents(pdl_launch_dep);
+
     /* Store updated FP32 state S[h, 128, 64] slice once per sub-batch */
     #pragma unroll
     for (uint32_t ks = 0u; ks < 4u; ++ks) {
@@ -2402,20 +2543,28 @@ __global__ void __launch_bounds__(256) k_gdp_update_conv_state(
     uint32_t T,
     uint32_t V_dim,
     uint32_t conv_dim,
-    uint32_t in_proj_dim)
+    uint32_t in_proj_dim,
+    uint32_t pdl_mode)
 {
     const uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= conv_dim) return;
     __nv_bfloat16* dst = conv_state + (uint64_t)ch * 3ull;
     const uint32_t col = V_dim + ch;
-    dst[0] = proj_all[(uint64_t)(T - 3u) * in_proj_dim + col];
-    dst[1] = proj_all[(uint64_t)(T - 2u) * in_proj_dim + col];
-    dst[2] = proj_all[(uint64_t)(T - 1u) * in_proj_dim + col];
+    gdp_pdl_wait(pdl_mode);
+    const __nv_bfloat16 x0 = gdp_ld_coh_bf16(proj_all + (uint64_t)(T - 3u) * in_proj_dim + col);
+    const __nv_bfloat16 x1 = gdp_ld_coh_bf16(proj_all + (uint64_t)(T - 2u) * in_proj_dim + col);
+    const __nv_bfloat16 x2 = gdp_ld_coh_bf16(proj_all + (uint64_t)(T - 1u) * in_proj_dim + col);
+    gdp_pdl_launch_dependents(pdl_mode);
+    dst[0] = x0;
+    dst[1] = x1;
+    dst[2] = x2;
 }
 
 /* Stage 3b: Warp-only parallel in-place Mamba2-style RMSNormGated(O, gate, norm_w) -> out_normed.
  * Grid = (n_heads, ceil(T / 4)), Block = 128 (4 warps = 4 tokens x 64 v-channels, 0 SMEM,
- * 0 __syncthreads(), 0-ULP bit-exact with k_gdp_fused_recurrence!). */
+ * 0 __syncthreads(), 0-ULP bit-exact with k_gdp_fused_recurrence!).
+ * SM121 PDL: preloads immutable norm_w before wait, uses coherent ld.global on inout_normed
+ * and proj_all, and signals gdp_out_proj before final BF16 stores. */
 __global__ void __launch_bounds__(128) k_gdp_rms_norm_gated(
     __nv_bfloat16* __restrict__ inout_normed,
     const __nv_bfloat16* __restrict__ proj_all,
@@ -2423,7 +2572,8 @@ __global__ void __launch_bounds__(128) k_gdp_rms_norm_gated(
     uint32_t T,
     uint32_t n_heads,
     uint32_t in_proj_dim,
-    float norm_eps)
+    float norm_eps,
+    uint32_t pdl_mode)
 {
     const uint32_t h    = blockIdx.x;
     const uint32_t tid  = threadIdx.x;
@@ -2436,17 +2586,24 @@ __global__ void __launch_bounds__(128) k_gdp_rms_norm_gated(
     const uint64_t o_base = (uint64_t)t * V_dim + h * GDP_WY_DV;
     const uint64_t g_base = (uint64_t)t * in_proj_dim + h * GDP_WY_DV;
 
-    const float z0 = __bfloat162float(inout_normed[o_base + lane]) *
-                     fast_silu_f32(__bfloat162float(proj_all[g_base + lane]));
-    const float z1 = __bfloat162float(inout_normed[o_base + lane + 32u]) *
-                     fast_silu_f32(__bfloat162float(proj_all[g_base + lane + 32u]));
+    /* Preload immutable norm_w before griddepcontrol.wait */
+    const float nw0 = __bfloat162float(norm_w[h * GDP_WY_DV + lane]);
+    const float nw1 = __bfloat162float(norm_w[h * GDP_WY_DV + lane + 32u]);
+
+    gdp_pdl_wait(pdl_mode);
+
+    const float z0 = __bfloat162float(gdp_ld_coh_bf16(inout_normed + o_base + lane)) *
+                     fast_silu_f32(__bfloat162float(gdp_ld_coh_bf16(proj_all + g_base + lane)));
+    const float z1 = __bfloat162float(gdp_ld_coh_bf16(inout_normed + o_base + lane + 32u)) *
+                     fast_silu_f32(__bfloat162float(gdp_ld_coh_bf16(proj_all + g_base + lane + 32u)));
     const float sum0  = warp_sum(fmaf(z0, z0, 0.0f));
     const float sum1  = warp_sum(fmaf(z1, z1, 0.0f));
     const float z_inv = rsqrtf((sum0 + sum1) * 0.015625f + norm_eps);
-    const float nw0   = __bfloat162float(norm_w[h * GDP_WY_DV + lane]);
-    const float nw1   = __bfloat162float(norm_w[h * GDP_WY_DV + lane + 32u]);
-    inout_normed[o_base + lane]       = __float2bfloat16_rn(z0 * z_inv * nw0);
-    inout_normed[o_base + lane + 32u] = __float2bfloat16_rn(z1 * z_inv * nw1);
+    const __nv_bfloat16 y0 = __float2bfloat16_rn(z0 * z_inv * nw0);
+    const __nv_bfloat16 y1 = __float2bfloat16_rn(z1 * z_inv * nw1);
+    gdp_pdl_launch_dependents(pdl_mode);
+    inout_normed[o_base + lane]       = y0;
+    inout_normed[o_base + lane + 32u] = y1;
 }
 
 
@@ -2546,11 +2703,15 @@ GdpWyScratchState& get_gdp_wy_scratch() {
     return s_scratch;
 }
 
-__global__ void __launch_bounds__(256) k_gdp_discard_l2(const uint8_t* __restrict__ ptr, size_t n_lines) {
+__global__ void __launch_bounds__(256) k_gdp_discard_l2(
+    const uint8_t* __restrict__ ptr, size_t n_lines, uint32_t pdl_mode)
+{
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    gdp_pdl_wait(pdl_mode);
     if (idx < n_lines) {
         l2_discard_128b(ptr + (idx << 7));
     }
+    gdp_pdl_launch_dependents(pdl_mode);
 }
 
 __global__ void __launch_bounds__(128) k_gdp_rms_norm_gated_prefill(
@@ -2560,7 +2721,8 @@ __global__ void __launch_bounds__(128) k_gdp_rms_norm_gated_prefill(
     uint32_t T,
     uint32_t n_heads,
     uint32_t in_proj_dim,
-    float norm_eps)
+    float norm_eps,
+    uint32_t pdl_mode)
 {
     const uint32_t row_id   = blockIdx.x * 16u + (threadIdx.x >> 3);
     const uint32_t total    = T * n_heads;
@@ -2575,13 +2737,19 @@ __global__ void __launch_bounds__(128) k_gdp_rms_norm_gated_prefill(
     const uint64_t g_off  = (uint64_t)t * in_proj_dim + h * GDP_WY_DV + c0;
     const uint64_t nw_off = (uint64_t)h * GDP_WY_DV + c0;
 
-    float z[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    /* Preload immutable norm_w before griddepcontrol.wait */
+    const uint64_t pol = l2_evict_first_policy();
     uint4 nw8 = make_uint4(0u, 0u, 0u, 0u);
     if (active) {
-        const uint64_t pol = l2_evict_first_policy();
-        const uint4 o8  = *reinterpret_cast<const uint4*>(inout_normed + o_off);
-        const uint4 g8  = ld_evict_first_u4(proj_all + g_off, pol);
         nw8 = *reinterpret_cast<const uint4*>(norm_w + nw_off);
+    }
+
+    gdp_pdl_wait(pdl_mode);
+
+    float z[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (active) {
+        const uint4 o8  = gdp_ld_coh_u4(inout_normed + o_off);
+        const uint4 g8  = gdp_ld_coh_ef_u4(proj_all + g_off, pol);
         z[0] = bf16x2_lo_f32(o8.x) * gdp_silu_f32(bf16x2_lo_f32(g8.x));
         z[1] = bf16x2_hi_f32(o8.x) * gdp_silu_f32(bf16x2_hi_f32(g8.x));
         z[2] = bf16x2_lo_f32(o8.y) * gdp_silu_f32(bf16x2_lo_f32(g8.y));
@@ -2597,6 +2765,8 @@ __global__ void __launch_bounds__(128) k_gdp_rms_norm_gated_prefill(
     sum += __shfl_xor_sync(0xffffffffu, sum, 4);
     sum += __shfl_xor_sync(0xffffffffu, sum, 2);
     sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+
+    gdp_pdl_launch_dependents(pdl_mode);
 
     if (active) {
         const float inv = rsqrtf(sum * (1.0f / (float)GDP_WY_DV) + norm_eps);
@@ -2682,6 +2852,9 @@ bool try_launch_gdp_prefill_wy_tc(
         cudaStreamWaitEvent(st.prep_stream, st.start_ev, 0);
     }
 
+    const bool     pdl_on   = m5_gdp_pdl_enabled();
+    const uint32_t pdl_mode = pdl_on ? 1u : 0u;
+
     for (uint32_t sb = 0u; sb < n_sub; ++sb) {
         const uint32_t slot         = use_2s ? (sb & 1u) : 0u;
         const uint32_t sub_t0       = sb * sub_T_max;
@@ -2709,28 +2882,30 @@ bool try_launch_gdp_prefill_wy_tc(
             cudaEventRecord(st.ready_ev[slot], st.prep_stream);
             cudaStreamWaitEvent(stream, st.ready_ev[slot], 0);
         }
+        const uint32_t rec_pdl_dep = (pdl_on && (sb + 1u == n_sub)) ? 1u : 0u;
         k_gdp_wy_rec_f16<<<dim3(GDP_WY_V_TILES, n_heads), 256u, sizeof(RecGdpSmem), stream>>>(
             d_K, d_Q, d_W, d_U0, d_M_QK, d_G,
             ssm_state, out_normed,
-            T, sub_t0, n_chunks_sub, n_heads);
+            T, sub_t0, n_chunks_sub, n_heads, rec_pdl_dep);
         if (use_2s && sb + 2u < n_sub) {
             cudaEventRecord(st.done_ev[slot], stream);
         }
     }
 
     const size_t n_lines = total_bytes >> 7;
-    k_gdp_discard_l2<<<(uint32_t)((n_lines + 255u) >> 8), 256u, 0, stream>>>(st.d_buf, n_lines);
+    gdp_pdl_launch(k_gdp_discard_l2, dim3((uint32_t)((n_lines + 255u) >> 8)), dim3(256u), 0, stream, pdl_on,
+                   st.d_buf, n_lines, pdl_mode);
 
-    k_gdp_update_conv_state<<<(conv_dim + 255u) / 256u, 256u, 0, stream>>>(
-        proj_all, conv_state, T, V_dim, conv_dim, in_proj_dim);
+    gdp_pdl_launch(k_gdp_update_conv_state, dim3((conv_dim + 255u) / 256u), dim3(256u), 0, stream, pdl_on,
+                   proj_all, conv_state, T, V_dim, conv_dim, in_proj_dim, pdl_mode);
 
     if ((((uintptr_t)out_normed) & 15u) == 0u && (((uintptr_t)norm_w) & 15u) == 0u) {
         const uint32_t total_rows = T * n_heads;
-        k_gdp_rms_norm_gated_prefill<<<(total_rows + 15u) >> 4, 128u, 0, stream>>>(
-            out_normed, proj_all, norm_w, T, n_heads, in_proj_dim, norm_eps);
+        gdp_pdl_launch(k_gdp_rms_norm_gated_prefill, dim3((total_rows + 15u) >> 4), dim3(128u), 0, stream, pdl_on,
+                       out_normed, proj_all, norm_w, T, n_heads, in_proj_dim, norm_eps, pdl_mode);
     } else {
-        k_gdp_rms_norm_gated<<<dim3(n_heads, (T + 3u) >> 2), 128u, 0, stream>>>(
-            out_normed, proj_all, norm_w, T, n_heads, in_proj_dim, norm_eps);
+        gdp_pdl_launch(k_gdp_rms_norm_gated, dim3(n_heads, (T + 3u) >> 2), dim3(128u), 0, stream, pdl_on,
+                       out_normed, proj_all, norm_w, T, n_heads, in_proj_dim, norm_eps, pdl_mode);
     }
 
     return true;
@@ -2757,6 +2932,8 @@ void launch_gdp_prefill(
         ((size_t)key_head_dim * head_dim + key_head_dim + head_dim + 32u) * sizeof(float);
     dim3 grid(n_heads, 1u);
     dim3 block(64u);
+    const bool     pdl_on   = m5_gdp_pdl_enabled();
+    const uint32_t pdl_mode = pdl_on ? 1u : 0u;
 
     const bool fast_shape = (key_head_dim == GDP_WY_DK &&
                              head_dim == GDP_WY_DV &&
@@ -2796,14 +2973,15 @@ void launch_gdp_prefill(
                 const uint32_t V_dim       = n_heads * GDP_WY_DV;
                 const uint32_t K_dim       = n_heads * GDP_WY_DK;
                 const uint32_t in_proj_dim = V_dim + (3u * V_dim + 4u * K_dim) + 4u * n_heads;
-                k_gdp_rec_2cta_reg32<true><<<dim3(2u, n_heads), 32u, 0, stream>>>(
-                    proj_all, conv_w, A_log, dt_bias,
-                    conv_state, ssm_state, nullptr, out_normed,
-                    T, n_heads, key_head_dim, has_g_clamp, g_clamp_val,
-                    d_ssm_ckpt_layer, d_conv_ckpt_layer,
-                    ssm_step_stride, conv_step_stride, g_gdp_verify_ckpt.max_steps);
-                k_gdp_rms_norm_gated<<<dim3(n_heads, (T + 3u) >> 2), 128u, 0, stream>>>(
-                    out_normed, proj_all, norm_w, T, n_heads, in_proj_dim, norm_eps);
+                gdp_pdl_launch(k_gdp_rec_2cta_reg32<true>, dim3(2u, n_heads, 1u), dim3(32u), 0, stream, pdl_on,
+                               proj_all, conv_w, A_log, dt_bias,
+                               conv_state, ssm_state, (const uint32_t*)nullptr, out_normed,
+                               1u, T, n_heads, key_head_dim, has_g_clamp, g_clamp_val,
+                               d_ssm_ckpt_layer, d_conv_ckpt_layer,
+                               0ull, ssm_step_stride, 0ull, conv_step_stride,
+                               g_gdp_verify_ckpt.max_steps, pdl_mode);
+                gdp_pdl_launch(k_gdp_rms_norm_gated, dim3(n_heads, (T + 3u) >> 2), dim3(128u), 0, stream, pdl_on,
+                               out_normed, proj_all, norm_w, T, n_heads, in_proj_dim, norm_eps, pdl_mode);
                 return;
             }
             k_gdp_fused_recurrence<true><<<grid, block, smem_bytes, stream>>>(
@@ -2833,22 +3011,22 @@ void launch_gdp_prefill(
 
     if (fast_shape) {
         if (T == 1u) {
-            k_gdp_decode_t1_reg64<<<dim3(n_heads, 1u), 64u, 0, stream>>>(
-                proj_all, conv_w, A_log, dt_bias, norm_w,
-                conv_state, ssm_state, nullptr, out_normed,
-                1u, n_heads, key_head_dim, norm_eps, has_g_clamp, g_clamp_val);
+            gdp_pdl_launch(k_gdp_decode_t1_reg64, dim3(n_heads, 1u), dim3(64u), 0, stream, pdl_on,
+                           proj_all, conv_w, A_log, dt_bias, norm_w,
+                           conv_state, ssm_state, (const uint32_t*)nullptr, out_normed,
+                           1u, n_heads, key_head_dim, norm_eps, has_g_clamp, g_clamp_val, pdl_mode);
             return;
         }
         const uint32_t V_dim       = n_heads * GDP_WY_DV;
         const uint32_t K_dim       = n_heads * GDP_WY_DK;
         const uint32_t in_proj_dim = V_dim + (3u * V_dim + 4u * K_dim) + 4u * n_heads;
-        k_gdp_rec_2cta_reg32<false><<<dim3(2u, n_heads), 32u, 0, stream>>>(
-            proj_all, conv_w, A_log, dt_bias,
-            conv_state, ssm_state, nullptr, out_normed,
-            T, n_heads, key_head_dim, has_g_clamp, g_clamp_val,
-            nullptr, nullptr, 0ull, 0ull, 0u);
-        k_gdp_rms_norm_gated<<<dim3(n_heads, (T + 3u) >> 2), 128u, 0, stream>>>(
-            out_normed, proj_all, norm_w, T, n_heads, in_proj_dim, norm_eps);
+        gdp_pdl_launch(k_gdp_rec_2cta_reg32<false>, dim3(2u, n_heads, 1u), dim3(32u), 0, stream, pdl_on,
+                       proj_all, conv_w, A_log, dt_bias,
+                       conv_state, ssm_state, (const uint32_t*)nullptr, out_normed,
+                       1u, T, n_heads, key_head_dim, has_g_clamp, g_clamp_val,
+                       (float*)nullptr, (__nv_bfloat16*)nullptr, 0ull, 0ull, 0ull, 0ull, 0u, pdl_mode);
+        gdp_pdl_launch(k_gdp_rms_norm_gated, dim3(n_heads, (T + 3u) >> 2), dim3(128u), 0, stream, pdl_on,
+                       out_normed, proj_all, norm_w, T, n_heads, in_proj_dim, norm_eps, pdl_mode);
         return;
     }
 
@@ -2877,6 +3055,10 @@ void launch_gdp_decode_batch(
     cudaStream_t stream)
 {
     if (B == 0u || K_step == 0u || n_heads == 0u) return;
+    /* Enable SM121 PDL for low-batch (B <= 4) where free SMs/wave-tail overlap predecessor/successor
+     * prologues; avoid multi-wave PREEXIT SM/L2 contention against Fork-Join MoE at high batch (B >= 5). */
+    const bool     pdl_on   = m5_gdp_pdl_enabled() && (B <= 4u);
+    const uint32_t pdl_mode = pdl_on ? 1u : 0u;
 
     const bool fast_shape = (key_head_dim == GDP_WY_DK &&
                              head_dim == GDP_WY_DV &&
@@ -2888,10 +3070,79 @@ void launch_gdp_decode_batch(
                              ((((uintptr_t)conv_state_pool) & 7u) == 0u));
 
     if (fast_shape && K_step == 1u) {
-        k_gdp_decode_t1_reg64<<<dim3(n_heads, B), 64u, 0, stream>>>(
-            proj_all, conv_w, A_log, dt_bias, norm_w,
-            conv_state_pool, ssm_state_pool, d_slot_ids, out_normed,
-            B, n_heads, key_head_dim, norm_eps, has_g_clamp, g_clamp_val);
+        gdp_pdl_launch(k_gdp_decode_t1_reg64, dim3(n_heads, B), dim3(64u), 0, stream, pdl_on,
+                       proj_all, conv_w, A_log, dt_bias, norm_w,
+                       conv_state_pool, ssm_state_pool, d_slot_ids, out_normed,
+                       B, n_heads, key_head_dim, norm_eps, has_g_clamp, g_clamp_val, pdl_mode);
+        return;
+    }
+
+    if (B == 1u && g_gdp_verify_ckpt.armed && K_step >= 2u &&
+        (K_step - 1u) <= g_gdp_verify_ckpt.max_steps &&
+        g_gdp_verify_ckpt.layer_seq < g_gdp_verify_ckpt.max_layers) {
+        const uint32_t lseq = g_gdp_verify_ckpt.layer_seq++;
+        const uint32_t expected_ssm = n_heads * key_head_dim * head_dim;
+        const uint32_t conv_dim = num_householder * (n_heads * head_dim) +
+                                  (num_householder + 1u) * (n_heads * key_head_dim);
+        const uint32_t expected_conv = conv_dim * (conv_k > 0u ? (conv_k - 1u) : 0u);
+        if (expected_ssm == g_gdp_verify_ckpt.ssm_elems_per_layer &&
+            expected_conv == g_gdp_verify_ckpt.conv_elems_per_layer) {
+            float* d_ssm_ckpt_layer = g_gdp_verify_ckpt.d_ssm_ckpts
+                                    + (uint64_t)lseq * g_gdp_verify_ckpt.ssm_elems_per_layer;
+            __nv_bfloat16* d_conv_ckpt_layer = (expected_conv > 0u)
+                                             ? (g_gdp_verify_ckpt.d_conv_ckpts
+                                                + (uint64_t)lseq * g_gdp_verify_ckpt.conv_elems_per_layer)
+                                             : nullptr;
+            const uint64_t ssm_step_stride = (uint64_t)g_gdp_verify_ckpt.max_layers
+                                           * g_gdp_verify_ckpt.ssm_elems_per_layer;
+            const uint64_t conv_step_stride = (uint64_t)g_gdp_verify_ckpt.max_layers
+                                            * g_gdp_verify_ckpt.conv_elems_per_layer;
+            const bool ckpt_aligned = (d_ssm_ckpt_layer == nullptr ||
+                                       ((((uintptr_t)d_ssm_ckpt_layer) & 15u) == 0u &&
+                                        (ssm_step_stride & 3ull) == 0ull)) &&
+                                      (d_conv_ckpt_layer == nullptr ||
+                                       ((((uintptr_t)d_conv_ckpt_layer) & 7u) == 0u &&
+                                        (conv_step_stride & 3ull) == 0ull));
+            if (fast_shape && ckpt_aligned) {
+                const uint32_t V_dim       = n_heads * GDP_WY_DV;
+                const uint32_t K_dim       = n_heads * GDP_WY_DK;
+                const uint32_t in_proj_dim = V_dim + (3u * V_dim + 4u * K_dim) + 4u * n_heads;
+                gdp_pdl_launch(k_gdp_rec_2cta_reg32<true>, dim3(2u, n_heads, 1u), dim3(32u), 0, stream, pdl_on,
+                               proj_all, conv_w, A_log, dt_bias,
+                               conv_state_pool, ssm_state_pool, d_slot_ids, out_normed,
+                               1u, K_step, n_heads, key_head_dim, has_g_clamp, g_clamp_val,
+                               d_ssm_ckpt_layer, d_conv_ckpt_layer,
+                               0ull, ssm_step_stride, 0ull, conv_step_stride,
+                               g_gdp_verify_ckpt.max_steps, pdl_mode);
+                gdp_pdl_launch(k_gdp_rms_norm_gated, dim3(n_heads, (K_step + 3u) >> 2), dim3(128u), 0, stream, pdl_on,
+                               out_normed, proj_all, norm_w, K_step, n_heads, in_proj_dim, norm_eps, pdl_mode);
+                return;
+            }
+            const size_t smem_bytes =
+                ((size_t)key_head_dim * head_dim + key_head_dim + head_dim + 32u) * sizeof(float);
+            k_gdp_fused_recurrence<true><<<dim3(n_heads, 1u), dim3(64u), smem_bytes, stream>>>(
+                proj_all, conv_w, A_log, dt_bias, norm_w,
+                conv_state_pool, ssm_state_pool, d_slot_ids, out_normed,
+                1u, K_step, n_heads, key_head_dim, head_dim,
+                conv_k, num_householder, norm_eps, has_g_clamp, g_clamp_val,
+                d_ssm_ckpt_layer, d_conv_ckpt_layer,
+                ssm_step_stride, conv_step_stride, g_gdp_verify_ckpt.max_steps);
+            return;
+        }
+    }
+
+    if (fast_shape && K_step >= 2u && (B == 1u || d_slot_ids != nullptr)) {
+        const uint32_t V_dim       = n_heads * GDP_WY_DV;
+        const uint32_t K_dim       = n_heads * GDP_WY_DK;
+        const uint32_t in_proj_dim = V_dim + (3u * V_dim + 4u * K_dim) + 4u * n_heads;
+        const uint32_t T_total     = B * K_step;
+        gdp_pdl_launch(k_gdp_rec_2cta_reg32<false>, dim3(2u, n_heads, B), dim3(32u), 0, stream, pdl_on,
+                       proj_all, conv_w, A_log, dt_bias,
+                       conv_state_pool, ssm_state_pool, d_slot_ids, out_normed,
+                       B, K_step, n_heads, key_head_dim, has_g_clamp, g_clamp_val,
+                       (float*)nullptr, (__nv_bfloat16*)nullptr, 0ull, 0ull, 0ull, 0ull, 0u, pdl_mode);
+        gdp_pdl_launch(k_gdp_rms_norm_gated, dim3(n_heads, (T_total + 3u) >> 2), dim3(128u), 0, stream, pdl_on,
+                       out_normed, proj_all, norm_w, T_total, n_heads, in_proj_dim, norm_eps, pdl_mode);
         return;
     }
 
