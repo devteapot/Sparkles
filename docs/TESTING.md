@@ -52,7 +52,7 @@ make test-serving                # build/test_serving_engine (28/28: scheduler, 
 ./build/test_qwen4_vision        # Qwen4 BF16 and --vision-fp8 ViT parity and VisionEmbedCache
 ./build/test_dspark_parity       # Inkling-2-Mini DSpark parity
 ./build/test_inkling2_vision     # Inkling-2-Mini BF16 and --vision-fp8 ViT parity
-make test-m5                     # build/test_m5_host (10/10) + tests/test_m5_reference.py FP64 oracle + build/test_m5_parity (Sprint 7+8A certified)
+make test-m5                     # build/test_m5_host (10/10) + tests/test_m5_reference.py FP64 oracle + build/test_m5_parity (Sprint 8 certified)
 ```
 
 Run NVIDIA Compute Sanitizer on every touched CUDA kernel before release. When running CUDA 13.0 `compute-sanitizer` on CUDA 13.5 binaries on DGX Spark GB10, set `LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`.
@@ -128,9 +128,10 @@ Locked GB10 `hard-smoke` baselines (`12` items, greedy `temperature = 0.0`, `--r
 |---|---:|---:|---:|---:|---:|---:|
 | Qwen4-35B-A3B `v1.9.0` (`bench/baselines/qwen4_v1_8_0_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `257.3 agg tok/s` (`6.906 a/r`) |
 | Inkling-2-Mini Sprint 11 (`bench/baselines/inkling2_sprint10c_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `70.6 agg tok/s` |
-| Mistral 5 Nano Sprint 4E reference (`bench/baselines/m5_nano_hard_smoke.json`) | `3/3` | `3/3` | `2/3` | `3/3` | `11/12` (`91.67%`) | `38.94 agg tok/s` |
+| Mistral 5 Nano Sprint 4E reference ([`bench/baselines/m5_nano_hard_smoke.json`](../bench/baselines/m5_nano_hard_smoke.json)) | `3/3` | `3/3` | `2/3` | `3/3` | `11/12` (`91.67%`) | `38.94 agg tok/s` |
+| Mistral 5 Nano Sprint 8 (`c=4` batched `MTP-3`) | `3/3` | `3/3` | `3/3` | `3/3` | `12/12` (`100.00%`) | `103.70 agg tok/s` (`2.66x` vs Sprint 4E) |
 
-At Sprint 7+8A, Mistral 5 Nano scores `11/12` (`91.67%`, `100%` retention vs the Sprint 4E reference, McNemar `p=1.0000`) at `72.60 tok/s` (`1.86x` vs Sprint 4E `38.94 tok/s`, `56.8%` MTP-3 accept), compared with `12/12` on Sprint 5 and Sprint 6. For full paired comparisons against locked baselines in `bench/baselines/`, run `tools/eval_suite.py` with `--compare-baseline` and `--rex`.
+At Sprint 8, Mistral 5 Nano (`c=4` batched `MTP-3`) passes `12/12` (`100.00%`, McNemar `p=1.0000` vs the Sprint 4E reference) at `103.70 agg tok/s` (`+42.8%` vs Sprint 7+8A `72.60 tok/s`, `60.69 GiB` peak UMA): `3/3` `mmlu_pro` (`129.95 tok/s`), `3/3` `olympiad_math` (`128.20 tok/s`), `3/3` `code_security` (`100.50 tok/s`), and `3/3` `livebench_reasoning` (`76.36 tok/s`). On the full 32-item `hard` suite locked in [`bench/baselines/m5_nano_hard_36.json`](../bench/baselines/m5_nano_hard_36.json), Mistral 5 Nano scores `30/32` (`93.75%`) at `79.06 agg tok/s` (`61.79 GiB` peak UMA): `8/8` `mmlu_pro`, `8/8` `livebench_reasoning`, `8/8` `code_security`, and `6/8` `olympiad_math` (`0/30` wrong answers; both misses hit `max_tokens=1024` mid-derivation). For full paired comparisons against locked baselines in `bench/baselines/`, run `tools/eval_suite.py` with `--compare-baseline` and `--rex`.
 
 ## Tier 5: Live serving, vision, and stress E2E
 
@@ -163,7 +164,11 @@ python3 tests/test_m5_serving.py --server build/sparkles_server --model models/M
 python3 tests/test_m5_vision_e2e.py --server-bin build/sparkles_server --model models/Mistral-5-Nano
 ```
 
-Mistral 5 Nano Sprint 7+8A certifies `2/2` (`100%`) active-`MTP-3` exact passkey retrieval at `32K` (`32,060t`, `5,026.7 tok/s` prefill, `6.38 s` TTFT, `65.24 tok/s` MTP-3 at `50.0%` accept, `54.92 GiB` GPU alloc / `62.29 GiB` peak UMA) and `128K` (`126,882t`, `4,111.8 tok/s` prefill, `30.86 s` TTFT, `65.85 tok/s` MTP-3 at `53.5%` accept, `+0.75 GiB` `VmmSlab` commit, `55.48 GiB` GPU alloc / `64.50 GiB` peak UMA, `lazy_graph_captures == 0`). Live serving certifies `100%` `--kv-disk-dir` cold-restart parity (`40.4 ms` restore, v2 checkpoint backward-compatible with v1) and `c1` to `c32` HTTP/SSE concurrency (`68.33 tok/s` wall and `87.12 tok/s` mean decode at `c1` with `71.7%` MTP-3 accept; `415.75 tok/s` aggregate and `16.34 tok/s` mean decode at `c32`, `2.96x` vs Sprint 5, `663.95 tok/s` uncached pure decode, `61.98 GiB` peak UMA, `5.46 s` boot, `0` HTTP 5xx, `lazy_graph_captures == 0`). OpenCode stress certifies `burst` (`c=8`, `9/9` HARD-GATE PASS, `8/8` sessions and `unittest`, `85/85` valid tools, `0` HTTP 5xx, `65.70 GiB` peak UMA) and `128K` (`c=1`, `2/2` sessions and `unittest` PASS, `6/6` buried needles exact).
+Mistral 5 Nano Sprint 8 certification summary:
+
+- **Long-context active `MTP-3` needles (`100%` exact passkey retrieval, `lazy_graph_captures == 0`).** `32K` (`35,158t`) runs `4,993.6 tok/s` prefill (`7.04 s` TTFT), `65.47 tok/s` active `MTP-3` (`50.7%` accept), and `54.92 GiB` GPU alloc. `128K` (`126,257t`) runs `4,103.0 tok/s` prefill (`30.77 s` TTFT), `70.48 tok/s` active `MTP-3` (`59.6%` accept), and `55.47 GiB` GPU alloc (`+0.75 GiB` `VmmSlab`) / `64.43 GiB` peak UMA. `256K` (`249,906t`, `--max-ctx 262144`) runs `3,162.3 tok/s` prefill (`79.03 s` TTFT), `60.97` to `64.44 tok/s` active `MTP-3` (`51.6%` to `57.3%` accept), and `58.28 GiB` GPU alloc (`+1.56 GiB` `VmmSlab`) / `69.76 GiB` peak UMA (`+42.24 GiB` headroom to the `112.0 GiB` ceiling).
+- **Live HTTP/SSE concurrency and disk prefix cache (`--max-batch 32 --max-ctx 4096 --no-vision`).** Live runs use `64` completion tokens per request with `cached = 0`, `0` HTTP 5xx, `lazy_graph_captures == 0`, `62.54 GiB` peak UMA, and `5.45 s` load / `6.61 s` ready: `c1` `61.75 tok/s` (`77.15` mean decode), `c2` `99.16 tok/s` (`+45.8%`, `61.03` mean decode, batched `MTP-3`), `c3` `137.94 tok/s` (`54.30` mean decode), `c4` `150.51 tok/s` (`+30.0%`, `44.43` mean decode), `c8` `181.42 tok/s` (`25.94` mean decode), `c16` `325.69 tok/s` (`+35.3%`, `23.12` mean decode), and `c32` `502.14 tok/s` (`+20.8%` vs Sprint 7+8A / `3.57x` vs Sprint 5, `18.92` mean decode). Disk prefix caching (`--kv-disk-dir`) certifies `100%` cold-restart parity (`40.4 ms` restore, v2 checkpoint backward-compatible with v1).
+- **OpenCode stress gates.** `burst` (`c=8`) passes `9/9` HARD-GATE at `56.85 tok/s` (`+19.8%` vs Sprint 6E `47.46 tok/s`, `219.6 s` wall `-26.2%`, `65.31 GiB` peak UMA). `256k` (`c=1`, `~216K` context) passes `1/1` session and `unittest` with `4/4` buried needles and Turn-2 arithmetic exact at `59.63 tok/s` decode (`70.55 GiB` peak UMA).
 
 Every live serving test must finish with `lazy_graph_captures == 0`, `0` HTTP 5xx errors, `0` tool-call JSON parse errors, and clean `SIGTERM` shutdown with exit code `0`.
 
