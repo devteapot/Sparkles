@@ -222,6 +222,82 @@ static void append_u32(std::string& out, uint32_t v) {
     if (n > 0) out.append(buf, (size_t)n);
 }
 
+static std::string sanitize_utf8_for_json(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    const size_t n = raw.size();
+    size_t i = 0u;
+    while (i < n) {
+        const unsigned char c = (unsigned char)raw[i];
+        if (c < 0x80u) {
+            out.push_back((char)c);
+            ++i;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1u < n) {
+            const unsigned char c1 = (unsigned char)raw[i + 1u];
+            if ((c1 & 0xC0u) == 0x80u && c >= 0xC2u) {
+                out.append(raw.data() + i, 2u);
+                i += 2u;
+            } else {
+                out.append("\xEF\xBF\xBD", 3u);
+                ++i;
+            }
+        } else if ((c & 0xF0u) == 0xE0u && i + 2u < n) {
+            const unsigned char c1 = (unsigned char)raw[i + 1u];
+            const unsigned char c2 = (unsigned char)raw[i + 2u];
+            const bool valid = ((c1 & 0xC0u) == 0x80u) && ((c2 & 0xC0u) == 0x80u) &&
+                               !(c == 0xE0u && c1 < 0xA0u) &&
+                               !(c == 0xEDu && c1 >= 0xA0u);
+            if (valid) {
+                out.append(raw.data() + i, 3u);
+                i += 3u;
+            } else {
+                out.append("\xEF\xBF\xBD", 3u);
+                ++i;
+            }
+        } else if ((c & 0xF8u) == 0xF0u && i + 3u < n) {
+            const unsigned char c1 = (unsigned char)raw[i + 1u];
+            const unsigned char c2 = (unsigned char)raw[i + 2u];
+            const unsigned char c3 = (unsigned char)raw[i + 3u];
+            const bool valid = ((c1 & 0xC0u) == 0x80u) && ((c2 & 0xC0u) == 0x80u) &&
+                               ((c3 & 0xC0u) == 0x80u) &&
+                               !(c == 0xF0u && c1 < 0x90u) &&
+                               !(c == 0xF4u && c1 >= 0x90u) &&
+                               (c <= 0xF4u);
+            if (valid) {
+                out.append(raw.data() + i, 4u);
+                i += 4u;
+            } else {
+                out.append("\xEF\xBF\xBD", 3u);
+                ++i;
+            }
+        } else {
+            out.append("\xEF\xBF\xBD", 3u);
+            ++i;
+        }
+    }
+    return out;
+}
+
+static size_t utf8_codepoint_len(std::string_view s) {
+    size_t cnt = 0u;
+    for (unsigned char c : s) {
+        if ((c & 0xC0u) != 0x80u) ++cnt;
+    }
+    return cnt;
+}
+
+static void append_json_logprob_or_null(std::string& out, float lp) {
+    if (!std::isfinite(lp)) {
+        out.append("null", 4u);
+        return;
+    }
+    if (lp == 0.0f) lp = 0.0f; /* normalize -0.0f -> 0.0f */
+    char buf[32];
+    const int n = snprintf(buf, sizeof(buf), "%.7g", (double)lp);
+    if (n > 0) out.append(buf, (size_t)n);
+    else       out.append("0", 1u);
+}
+
 static void append_usage_json(std::string& out, uint32_t prompt_toks, uint32_t comp_toks, uint32_t cached_toks) {
     out.append("{\"prompt_tokens\":");
     append_u32(out, prompt_toks);
@@ -2839,6 +2915,55 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
     const bool echo   = body.bool_or("echo", false);
     const std::string req_model = body.str_or("model", ctx.model_name);
 
+    int32_t req_logprobs = -1;
+    if (const JsonValue* lv = body.get("logprobs")) {
+        if (!lv->is_null()) {
+            int64_t iv = -1;
+            if (!lv->try_int64(iv) || iv < 0 || iv > 5) {
+                send_error(fd, 400, "Bad Request", "Field 'logprobs' must be null or an integer in [0, 5]");
+                return;
+            }
+            req_logprobs = (int32_t)iv;
+        }
+    }
+
+    int32_t req_prompt_logprobs = -1;
+    if (const JsonValue* plv = body.get("prompt_logprobs")) {
+        if (!plv->is_null()) {
+            int64_t iv = -1;
+            if (!plv->try_int64(iv) || iv < 0 || iv > 5) {
+                send_error(fd, 400, "Bad Request", "Field 'prompt_logprobs' must be null or an integer in [0, 5]");
+                return;
+            }
+            req_prompt_logprobs = (int32_t)iv;
+        }
+    }
+
+    const bool want_logprobs        = (req_logprobs >= 0);
+    const bool want_prompt_lp_field = (req_prompt_logprobs >= 0);
+    const bool need_prompt_logprobs = (want_logprobs && echo) || want_prompt_lp_field;
+    const bool need_gen_logprobs    = want_logprobs && (spec.max_tokens > 0u);
+
+    if ((want_logprobs || want_prompt_lp_field) && !ctx.backend->caps().has_prompt_logprobs) {
+        send_error(fd, 501, "Not Implemented", "Prompt/token logprobs are not supported by this model backend");
+        return;
+    }
+    if (stream && (want_logprobs || want_prompt_lp_field)) {
+        send_error(fd, 400, "Bad Request", "Streaming with logprobs/prompt_logprobs is not supported on /v1/completions");
+        return;
+    }
+
+    spec.return_prompt_logprobs = need_prompt_logprobs;
+    spec.return_gen_logprobs    = need_gen_logprobs;
+
+    std::vector<int32_t> prompt_tokens_copy;
+    if (want_logprobs || want_prompt_lp_field || (echo && pv->is_array())) {
+        prompt_tokens_copy = spec.prompt_tokens;
+        if (echo && pv->is_array()) {
+            prompt_str = sanitize_utf8_for_json(ctx.tokenizer->decode(prompt_tokens_copy, false));
+        }
+    }
+
     const uint32_t init_prompt_toks = (uint32_t)spec.prompt_tokens.size();
     if (stream && ctx.sse_worker) {
         spec.wakeup = ctx.sse_worker->wakeup();
@@ -2903,6 +3028,12 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
     SparklesStreamDecoder& decoder = *decoder_ptr;
 
     std::string full_text = echo ? prompt_str : "";
+    std::vector<int32_t> gen_tokens;
+    std::vector<float>   gen_logprobs;
+    if (want_logprobs) {
+        gen_tokens.reserve(std::min<uint32_t>(max_tokens, 1024u));
+        gen_logprobs.reserve(std::min<uint32_t>(max_tokens, 1024u));
+    }
     uint32_t prompt_toks = init_prompt_toks;
     uint32_t cached_toks = 0u;
     uint32_t comp_toks   = 0u;
@@ -2929,6 +3060,10 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
         cached_toks = ev.cached_tokens;
         if (ev.is_token) {
             comp_toks = ev.completion_tokens;
+            if (want_logprobs) {
+                gen_tokens.push_back(ev.token_id);
+                gen_logprobs.push_back(ev.has_logprob ? ev.token_logprob : std::numeric_limits<float>::quiet_NaN());
+            }
             auto d = decoder.push_token(ev.token_id);
             full_text += d.content;
             if (d.hit_stop) { finish_reason = "stop"; handle->complete_on_stop(); break; }
@@ -2955,15 +3090,111 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
         return;
     }
 
-    std::ostringstream oss;
-    oss << "{\"id\":" << json_escape(cmpl_id)
-        << ",\"object\":\"text_completion\",\"created\":" << created
-        << ",\"model\":" << json_escape(req_model)
-        << ",\"choices\":[{\"index\":0,\"text\":" << json_escape(full_text)
-        << ",\"finish_reason\":" << json_escape(finish_reason) << "}]"
-        << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks)
-        << "}";
-    send_json_response(fd, 200, "OK", oss.str());
+    std::string out;
+    const size_t lp_est = (want_logprobs ? (prompt_tokens_copy.size() + gen_tokens.size()) * 48u : 0u) +
+                          (want_prompt_lp_field ? prompt_tokens_copy.size() * 32u : 0u);
+    out.reserve(256u + full_text.size() + lp_est);
+    out.append("{\"id\":");
+    append_json_escaped(out, cmpl_id);
+    out.append(",\"object\":\"text_completion\",\"created\":");
+    out.append(std::to_string(created));
+    out.append(",\"model\":");
+    append_json_escaped(out, req_model);
+    out.append(",\"choices\":[{\"index\":0,\"text\":");
+    append_json_escaped(out, full_text);
+
+    if (want_logprobs) {
+        const size_t n_prompt = echo ? prompt_tokens_copy.size() : 0u;
+        const size_t n_gen    = gen_tokens.size();
+        const size_t n_tot    = n_prompt + n_gen;
+        std::vector<std::string> tok_strs;
+        std::vector<float>       tok_lps;
+        std::vector<size_t>      tok_offsets;
+        tok_strs.reserve(n_tot);
+        tok_lps.reserve(n_tot);
+        tok_offsets.reserve(n_tot);
+
+        size_t char_off = 0u;
+        for (size_t i = 0u; i < n_prompt; ++i) {
+            std::string s = sanitize_utf8_for_json(ctx.tokenizer->decode_token_bytes(prompt_tokens_copy[i]));
+            tok_offsets.push_back(char_off);
+            char_off += utf8_codepoint_len(s);
+            tok_strs.push_back(std::move(s));
+            const float lp = (i < handle->prompt_logprobs.size())
+                ? handle->prompt_logprobs[i]
+                : std::numeric_limits<float>::quiet_NaN();
+            tok_lps.push_back(lp);
+        }
+        for (size_t i = 0u; i < n_gen; ++i) {
+            std::string s = sanitize_utf8_for_json(ctx.tokenizer->decode_token_bytes(gen_tokens[i]));
+            tok_offsets.push_back(char_off);
+            char_off += utf8_codepoint_len(s);
+            tok_strs.push_back(std::move(s));
+            tok_lps.push_back(gen_logprobs[i]);
+        }
+
+        out.append(",\"logprobs\":{\"tokens\":[");
+        for (size_t i = 0u; i < n_tot; ++i) {
+            if (i > 0u) out.push_back(',');
+            append_json_escaped(out, tok_strs[i]);
+        }
+        out.append("],\"token_logprobs\":[");
+        for (size_t i = 0u; i < n_tot; ++i) {
+            if (i > 0u) out.push_back(',');
+            append_json_logprob_or_null(out, tok_lps[i]);
+        }
+        out.append("],\"top_logprobs\":[");
+        for (size_t i = 0u; i < n_tot; ++i) {
+            if (i > 0u) out.push_back(',');
+            if (!std::isfinite(tok_lps[i])) {
+                out.append("null", 4u);
+            } else if (req_logprobs == 0) {
+                out.append("{}", 2u);
+            } else {
+                out.push_back('{');
+                append_json_escaped(out, tok_strs[i]);
+                out.push_back(':');
+                append_json_logprob_or_null(out, tok_lps[i]);
+                out.push_back('}');
+            }
+        }
+        out.append("],\"text_offset\":[");
+        for (size_t i = 0u; i < n_tot; ++i) {
+            if (i > 0u) out.push_back(',');
+            out.append(std::to_string(tok_offsets[i]));
+        }
+        out.append("]}");
+    }
+
+    if (want_prompt_lp_field) {
+        const size_t n_prompt = prompt_tokens_copy.size();
+        out.append(",\"prompt_logprobs\":[");
+        char idbuf[16];
+        for (size_t i = 0u; i < n_prompt; ++i) {
+            if (i > 0u) out.push_back(',');
+            const float lp = (i < handle->prompt_logprobs.size())
+                ? handle->prompt_logprobs[i]
+                : std::numeric_limits<float>::quiet_NaN();
+            if (!std::isfinite(lp)) {
+                out.append("null", 4u);
+            } else {
+                out.append("{\"");
+                const int n = snprintf(idbuf, sizeof(idbuf), "%d", prompt_tokens_copy[i]);
+                if (n > 0) out.append(idbuf, (size_t)n);
+                out.append("\":{\"logprob\":");
+                append_json_logprob_or_null(out, lp);
+                out.append("}}");
+            }
+        }
+        out.push_back(']');
+    }
+
+    out.append(",\"finish_reason\":");
+    append_json_escaped(out, finish_reason);
+    out.append("}],\"usage\":");
+    append_usage_json(out, prompt_toks, comp_toks, cached_toks);
+    out.push_back('}');
+    send_json_response(fd, 200, "OK", out);
 }
 
 static void send_anthropic_error(int fd, int code, const char* status,

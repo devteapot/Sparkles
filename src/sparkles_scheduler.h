@@ -99,6 +99,8 @@ struct TokenEvent {
     uint32_t    cached_tokens      = 0u;
     uint32_t    completion_tokens  = 0u;
     bool        visible_prefix_hit = false;
+    float       token_logprob      = 0.0f;
+    bool        has_logprob        = false;
 };
 
 struct KeyBoundary {
@@ -129,6 +131,8 @@ struct RequestSpec {
     SteeringParams           steering{};
     bool                     start_in_think = false;
     bool                     ignore_eos = false;
+    bool                     return_prompt_logprobs = false;
+    bool                     return_gen_logprobs    = false;
 
     /* Optional callbacks for uniform raw suffix tokenization & post-turn visible-key construction */
     SuffixTokenizeFn         tokenize_suffix;
@@ -165,6 +169,7 @@ struct RequestHandle {
     uint32_t cached_tokens     = 0u;
     uint32_t completion_tokens = 0u;
     bool     visible_hit       = false;
+    std::vector<float> prompt_logprobs; /* Populated before first token/finish when return_prompt_logprobs */
 
     /* Blocks until next TokenEvent arrives; returns false only if done & queue empty. */
     bool pop_event(TokenEvent& out);

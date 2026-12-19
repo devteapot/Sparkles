@@ -14,6 +14,7 @@ import argparse
 import concurrent.futures
 import http.server
 import json
+import math
 import os
 import shutil
 import signal
@@ -697,6 +698,7 @@ def run_synthetic_m5_tokenize_e2e(max_ctx: int = 512) -> int:
             arch="m5",
             verify_completion_parity=True,
         )
+        run_completion_logprobs_tests(base)
     finally:
         if proc is not None:
             stop_server(proc, "synthetic-m5")
@@ -729,7 +731,10 @@ def cli_main(argv: list[str] | None = None) -> int:
         return run_synthetic_m5_tokenize_e2e(max_ctx=args.max_ctx)
 
     if args.base_url:
-        run_tokenize_tests(args.base_url.rstrip("/"), verify_completion_parity=not args.tokenize_only)
+        b = args.base_url.rstrip("/")
+        run_tokenize_tests(b, verify_completion_parity=not args.tokenize_only)
+        if not args.tokenize_only:
+            run_completion_logprobs_tests(b)
         return 0
 
     if not os.path.exists(MODEL_PATH):
@@ -745,6 +750,154 @@ def cli_main(argv: list[str] | None = None) -> int:
 
     return main()
 
+
+
+def run_completion_logprobs_tests(base: str) -> None:
+    print("\n=== POST /v1/completions Prompt & Token Logprobs Tests ===", flush=True)
+
+    prompt = "The quick brown fox jumps over the lazy dog near the riverbank."
+    # 1. echo=True, logprobs=1, max_tokens=1 (fidelity.py primary mode)
+    r1 = http_post_json(
+        f"{base}/v1/completions",
+        {
+            "prompt": prompt,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "echo": True,
+            "logprobs": 1,
+        },
+    )
+    c1 = r1["choices"][0]
+    u1 = r1["usage"]
+    P = u1["prompt_tokens"]
+    assert P >= 4, f"Expected >= 4 prompt tokens, got {P}"
+    assert u1.get("prompt_tokens_details", {}).get("cached_tokens", 0) == 0, (
+        f"echo+logprobs must bypass prefix cache, got usage={u1}"
+    )
+    lp1 = c1.get("logprobs")
+    assert isinstance(lp1, dict), f"Missing choices[0].logprobs: {c1}"
+    toks1 = lp1["tokens"]
+    tlps1 = lp1["token_logprobs"]
+    tops1 = lp1["top_logprobs"]
+    offs1 = lp1["text_offset"]
+    assert len(toks1) == len(tlps1) == len(tops1) == len(offs1), (
+        f"Mismatched logprob array lengths: {len(toks1)}, {len(tlps1)}, {len(tops1)}, {len(offs1)}"
+    )
+    assert len(tlps1) >= P, f"Expected >= {P} logprobs, got {len(tlps1)}"
+    assert tlps1[0] is None and tops1[0] is None, f"Index 0 must be null: {tlps1[0]}, {tops1[0]}"
+    for idx, val in enumerate(tlps1[1:], start=1):
+        assert isinstance(val, (int, float)) and math.isfinite(val) and val <= 1e-5, (
+            f"Invalid logprob at idx={idx}: {val}"
+        )
+        assert isinstance(tops1[idx], dict) and len(tops1[idx]) == 1, (
+            f"Invalid top_logprobs at idx={idx}: {tops1[idx]}"
+        )
+    assert offs1 == sorted(offs1) and offs1[0] == 0, f"Non-monotonic text_offset: {offs1}"
+
+    # Repeat immediately to prove cold prefill bypass (cached_tokens == 0) + determinism
+    r1_rep = http_post_json(
+        f"{base}/v1/completions",
+        {
+            "prompt": prompt,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "echo": True,
+            "logprobs": 1,
+        },
+    )
+    assert r1_rep["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0) == 0, (
+        f"Repeat echo+logprobs must bypass prefix cache: {r1_rep['usage']}"
+    )
+    tlps1_rep = r1_rep["choices"][0]["logprobs"]["token_logprobs"]
+    assert len(tlps1_rep) == len(tlps1)
+    for a, b in zip(tlps1[1:], tlps1_rep[1:]):
+        assert abs(a - b) <= 1e-5, f"Non-deterministic prompt logprob: {a} vs {b}"
+    print(f"  [PASS] echo=true, logprobs=1, max_tokens=1 (P={P}, len={len(tlps1)}, cached=0)")
+
+    # 2. vLLM-compatible prompt_logprobs=0 fallback mode
+    r2 = http_post_json(
+        f"{base}/v1/completions",
+        {
+            "prompt": prompt,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "prompt_logprobs": 0,
+        },
+    )
+    plp2 = r2["choices"][0].get("prompt_logprobs")
+    assert isinstance(plp2, list) and len(plp2) == P, f"Bad prompt_logprobs len: {plp2}"
+    assert plp2[0] is None, f"prompt_logprobs[0] must be null: {plp2[0]}"
+    for idx in range(1, P):
+        slot = plp2[idx]
+        assert isinstance(slot, dict) and len(slot) == 1, f"Bad prompt_logprobs[{idx}]: {slot}"
+        entry = next(iter(slot.values()))
+        assert isinstance(entry, dict) and isinstance(entry.get("logprob"), (int, float)), (
+            f"Bad prompt_logprobs[{idx}] entry: {slot}"
+        )
+        assert abs(entry["logprob"] - tlps1[idx]) <= 1e-5, (
+            f"prompt_logprobs[{idx}]={entry['logprob']} != echo token_logprobs[{idx}]={tlps1[idx]}"
+        )
+    print(f"  [PASS] prompt_logprobs=0 matches echo=true, logprobs=1 across all {P - 1} scored tokens")
+
+    # 3. max_tokens=0 with echo=True, logprobs=1
+    r3 = http_post_json(
+        f"{base}/v1/completions",
+        {
+            "prompt": prompt,
+            "max_tokens": 0,
+            "temperature": 0.0,
+            "echo": True,
+            "logprobs": 1,
+        },
+    )
+    c3 = r3["choices"][0]
+    assert c3["finish_reason"] == "length", f"Expected finish_reason='length', got {c3['finish_reason']}"
+    assert r3["usage"]["completion_tokens"] == 0, f"Expected 0 completion tokens: {r3['usage']}"
+    tlps3 = c3["logprobs"]["token_logprobs"]
+    assert len(tlps3) == P and tlps3[0] is None
+    for idx in range(1, P):
+        assert abs(tlps3[idx] - tlps1[idx]) <= 1e-5
+    print(f"  [PASS] max_tokens=0 with echo=true, logprobs=1 (len={len(tlps3)}, finish_reason=length)")
+
+    # 4. echo=False, logprobs=1, max_tokens=4 (generated token logprobs only)
+    r4 = http_post_json(
+        f"{base}/v1/completions",
+        {
+            "prompt": prompt,
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "ignore_eos": True,
+            "echo": False,
+            "logprobs": 1,
+        },
+    )
+    c4 = r4["choices"][0]
+    lp4 = c4["logprobs"]
+    assert len(lp4["token_logprobs"]) == 4, f"Expected 4 gen logprobs, got {lp4}"
+    for idx, val in enumerate(lp4["token_logprobs"]):
+        assert isinstance(val, (int, float)) and math.isfinite(val) and val <= 1e-5, (
+            f"Invalid gen logprob at idx={idx}: {val}"
+        )
+    if len(tlps1) > P:
+        # Batched HMMA (mb=P) vs single-row GEMV (mb=1) FP32 reduction order may differ by ~1e-5
+        assert abs(lp4["token_logprobs"][0] - tlps1[P]) <= 1e-3, (
+            f"First gen logprob mismatch: {lp4['token_logprobs'][0]} vs {tlps1[P]}"
+        )
+    print(f"  [PASS] echo=false, logprobs=1, max_tokens=4 (gen_lps={[round(x, 4) for x in lp4['token_logprobs']]})")
+
+    # 5. HTTP 400 validation on invalid logprobs / prompt_logprobs / stream+logprobs
+    for bad_label, bad_payload in [
+        ("logprobs=-1", {"prompt": "hi", "max_tokens": 1, "logprobs": -1}),
+        ("logprobs=99", {"prompt": "hi", "max_tokens": 1, "logprobs": 99}),
+        ("logprobs=str", {"prompt": "hi", "max_tokens": 1, "logprobs": "1"}),
+        ("logprobs=bool", {"prompt": "hi", "max_tokens": 1, "logprobs": True}),
+        ("prompt_logprobs=-1", {"prompt": "hi", "max_tokens": 1, "prompt_logprobs": -1}),
+        ("prompt_logprobs=str", {"prompt": "hi", "max_tokens": 1, "prompt_logprobs": "0"}),
+        ("stream+logprobs", {"prompt": "hi", "max_tokens": 1, "stream": True, "echo": True, "logprobs": 1}),
+    ]:
+        st, err_body = http_post_raw(f"{base}/v1/completions", bad_payload)
+        _assert_openai_error(st, err_body, 400, f"/v1/completions {bad_label}")
+    print("  [PASS] /v1/completions invalid logprobs/prompt_logprobs/stream HTTP 400 validation")
 
 
 def run_presence_penalty_tests(base: str, mode_label: str) -> None:
@@ -1565,6 +1718,7 @@ def main() -> int:
         proc, base, h = launch_server([], "flagship-dflash2")
         assert h.get("dflash2") is True, f"Expected zero-flag DFlash2 enabled: {h}"
         run_tokenize_tests(base, expected_max_ctx=8192, arch=h.get("model_arch", "qwen4"), verify_completion_parity=True)
+        run_completion_logprobs_tests(base)
         run_presence_penalty_tests(base, "DFlash2-spec")
         run_anthropic_messages_tests(base)
         run_openai_responses_tests(base)

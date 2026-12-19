@@ -220,6 +220,17 @@ bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
                                               int32_t* next_token_out,
                                               bool init_spec_slot0);
 
+bool inkling2_engine_prefill_chunk_logprobs(Inkling2Engine* eng,
+                                            uint32_t sess,
+                                            const int32_t* tokens,
+                                            uint32_t T,
+                                            const int32_t* target_next_tokens,
+                                            float* out_logprobs,
+                                            bool compute_next_token,
+                                            const Inkling2SamplingParams* sampling,
+                                            int32_t* next_token_out,
+                                            float* out_next_token_logprob = nullptr);
+
 bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
                                     uint32_t n_items,
                                     const Inkling2RaggedChunkItem* items,

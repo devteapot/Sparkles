@@ -2894,6 +2894,219 @@ bool m5_engine_prefill_chunk(M5Engine* eng, uint32_t sess, const int32_t* tokens
                                               compute_next_token, sampling, next_token_out, init_spec_slot0);
 }
 
+/* Exact FP32 target-token log-softmax kernel (1 block/row, 256 threads, zero local/stack spill).
+ * Uses vectorized float4 loads when row is 16-byte aligned and writes qNaN when target < 0. */
+__global__ void __launch_bounds__(256) k_m5_rows_target_logprob_fp32(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ targets,
+    float* __restrict__ out_lp,
+    uint32_t rows,
+    uint32_t vocab)
+{
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    const int32_t tgt = targets[r];
+    if (tgt < 0 || (uint32_t)tgt >= vocab) {
+        if (threadIdx.x == 0u) out_lp[r] = __int_as_float(0x7fc00000);
+        return;
+    }
+
+    const float* row = logits + (size_t)r * (size_t)vocab;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    float local_max = -INFINITY;
+    const uint32_t v4 = vocab >> 2;
+    const bool aligned4 = (((uintptr_t)row & 15u) == 0u);
+    if (aligned4) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (uint32_t i = tid; i < v4; i += 256u) {
+            const float4 v = row4[i];
+            local_max = fmaxf(local_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        }
+        for (uint32_t i = (v4 << 2) + tid; i < vocab; i += 256u) {
+            local_max = fmaxf(local_max, row[i]);
+        }
+    } else {
+        for (uint32_t i = tid; i < vocab; i += 256u) {
+            local_max = fmaxf(local_max, row[i]);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+    }
+
+    __shared__ float smem_max[8];
+    __shared__ float smem_sum[8];
+    if (lane == 0u) smem_max[warp] = local_max;
+    __syncthreads();
+
+    if (warp == 0u) {
+        float wmax = (lane < 8u) ? smem_max[lane] : -INFINITY;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            wmax = fmaxf(wmax, __shfl_xor_sync(0xFFFFFFFFu, wmax, off));
+        }
+        if (lane == 0u) smem_max[0] = wmax;
+    }
+    __syncthreads();
+    const float row_max = smem_max[0];
+
+    float local_sum = 0.0f;
+    if (aligned4) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (uint32_t i = tid; i < v4; i += 256u) {
+            const float4 v = row4[i];
+            local_sum += expf(v.x - row_max) + expf(v.y - row_max) +
+                         expf(v.z - row_max) + expf(v.w - row_max);
+        }
+        for (uint32_t i = (v4 << 2) + tid; i < vocab; i += 256u) {
+            local_sum += expf(row[i] - row_max);
+        }
+    } else {
+        for (uint32_t i = tid; i < vocab; i += 256u) {
+            local_sum += expf(row[i] - row_max);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, off);
+    }
+
+    if (lane == 0u) smem_sum[warp] = local_sum;
+    __syncthreads();
+
+    if (warp == 0u) {
+        float wsum = (lane < 8u) ? smem_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
+        }
+        if (lane == 0u) {
+            const float tgt_logit = row[(uint32_t)tgt];
+            out_lp[r] = (tgt_logit - row_max) - logf(wsum);
+        }
+    }
+}
+
+bool m5_engine_prefill_chunk_logprobs(M5Engine* eng,
+                                      uint32_t sess,
+                                      const int32_t* tokens,
+                                      uint32_t T,
+                                      const int32_t* target_next_tokens,
+                                      float* out_logprobs,
+                                      bool compute_next_token,
+                                      const M5SamplingParams* sampling,
+                                      int32_t* next_token_out,
+                                      float* out_next_token_logprob) {
+    if (!eng || sess >= eng->opts.max_batch || !tokens || T == 0u || T > eng->max_work_tokens) return false;
+    const uint32_t start_pos = eng->sess_pos[sess];
+    if (start_pos + T > eng->opts.max_ctx) return false;
+
+    const M5ModelConfig& c = eng->cfg;
+    cudaStream_t st = eng->stream;
+    if (!m5_vmm_ensure_session_kv_mapped(eng, sess, start_pos + T, st)) return false;
+
+    cudaMemcpyAsync(eng->d_token_ids, tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
+                                 T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+
+    const bool dbg_layers = g_m5_debug_layers.load(std::memory_order_relaxed) && compute_next_token;
+    const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
+    run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill);
+    eng->sess_pos[sess] = start_pos + T;
+
+    const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(T - 1u) * c.hidden_size;
+    cudaMemcpyAsync(eng->d_slot_hidden + (size_t)sess * c.hidden_size, d_last_h,
+                    c.hidden_size * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
+
+    /* Micro-batch LM head + exact FP32 target log-softmax into existing d_logits arena
+     * (capacity = max_batch * 8 rows, strictly disjoint from d_final_hidden, zero extra VRAM). */
+    const uint32_t logits_cap = std::max(1u, eng->opts.max_batch * 8u);
+    float* d_lp_buf = reinterpret_cast<float*>(eng->d_out_tokens);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    for (uint32_t r0 = 0u; r0 < T; r0 += logits_cap) {
+        const uint32_t mb = std::min(logits_cap, T - r0);
+        const bool is_last_tile = (r0 + mb == T);
+        bool any_target = false;
+        if (target_next_tokens && out_logprobs) {
+            for (uint32_t j = 0u; j < mb; ++j) {
+                if (target_next_tokens[r0 + j] >= 0) {
+                    any_target = true;
+                    break;
+                }
+            }
+        }
+
+        if (!any_target) {
+            if (out_logprobs) {
+                for (uint32_t j = 0u; j < mb; ++j) out_logprobs[r0 + j] = qnan;
+            }
+            if (is_last_tile && compute_next_token) {
+                launch_lm_head_fp32(d_last_h, eng->lm_head, eng->d_logits, 1u, st);
+                cudaMemcpyAsync(eng->d_last_logits + (size_t)sess * c.vocab_size, eng->d_logits,
+                                c.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, st);
+                M5SamplingParams sp = sampling ? *sampling : M5SamplingParams{};
+                cudaMemcpyAsync(eng->d_sampling, &sp, sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+                launch_sample_tokens(eng->d_logits, 1u, c.vocab_size, eng->d_sampling, eng->d_out_tokens, st,
+                                     eng->d_seen_mask, eng->d_slot_ids, eng->seen_mask_words);
+                int32_t tok = 0;
+                float next_lp = qnan;
+                if (out_next_token_logprob) {
+                    k_m5_rows_target_logprob_fp32<<<1u, 256u, 0, st>>>(
+                        eng->d_logits, eng->d_out_tokens, d_lp_buf + 1u, 1u, c.vocab_size);
+                    cudaMemcpyAsync(&next_lp, d_lp_buf + 1u, sizeof(float), cudaMemcpyDeviceToHost, st);
+                }
+                cudaMemcpyAsync(&tok, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+                if (next_token_out) *next_token_out = tok;
+                if (out_next_token_logprob) *out_next_token_logprob = next_lp;
+            }
+            continue;
+        }
+
+        launch_lm_head_fp32(eng->d_final_hidden + (size_t)r0 * c.hidden_size,
+                            eng->lm_head, eng->d_logits, mb, st);
+        cudaMemcpyAsync(eng->d_token_ids, target_next_tokens + r0,
+                        (size_t)mb * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        k_m5_rows_target_logprob_fp32<<<mb, 256u, 0, st>>>(
+            eng->d_logits, eng->d_token_ids, d_lp_buf, mb, c.vocab_size);
+        cudaMemcpyAsync(out_logprobs + r0, d_lp_buf, (size_t)mb * sizeof(float),
+                        cudaMemcpyDeviceToHost, st);
+        if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+
+        if (is_last_tile && compute_next_token) {
+            const float* d_last_row = eng->d_logits + (size_t)(mb - 1u) * c.vocab_size;
+            cudaMemcpyAsync(eng->d_last_logits + (size_t)sess * c.vocab_size, d_last_row,
+                            c.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            M5SamplingParams sp = sampling ? *sampling : M5SamplingParams{};
+            cudaMemcpyAsync(eng->d_sampling, &sp, sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+            launch_sample_tokens(d_last_row, 1u, c.vocab_size, eng->d_sampling, eng->d_out_tokens, st,
+                                 eng->d_seen_mask, eng->d_slot_ids, eng->seen_mask_words);
+            int32_t tok = 0;
+            float next_lp = qnan;
+            if (out_next_token_logprob) {
+                k_m5_rows_target_logprob_fp32<<<1u, 256u, 0, st>>>(
+                    d_last_row, eng->d_out_tokens, d_lp_buf + 1u, 1u, c.vocab_size);
+                cudaMemcpyAsync(&next_lp, d_lp_buf + 1u, sizeof(float), cudaMemcpyDeviceToHost, st);
+            }
+            cudaMemcpyAsync(&tok, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+            if (next_token_out) *next_token_out = tok;
+            if (out_next_token_logprob) *out_next_token_logprob = next_lp;
+        }
+    }
+
+    return cudaGetLastError() == cudaSuccess;
+}
+
 namespace {
 
 /* True ragged super-batch prefill across `n_items >= 2` text-only distinct-slot items whose

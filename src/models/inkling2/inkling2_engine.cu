@@ -4073,6 +4073,232 @@ bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
     return true;
 }
 
+/* Exact FP32 target-token log-softmax kernel (1 block/row, 256 threads, zero local/stack spill).
+ * Handles unaligned odd rows safely since INK2_VOCAB_UNPADDED = 200058 is not a multiple of 4. */
+__global__ void __launch_bounds__(256) k_ink2_rows_target_logprob_fp32(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ targets,
+    float* __restrict__ out_lp,
+    uint32_t rows,
+    uint32_t vocab)
+{
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    const int32_t tgt = targets[r];
+    if (tgt < 0 || (uint32_t)tgt >= vocab) {
+        if (threadIdx.x == 0u) out_lp[r] = __int_as_float(0x7fc00000);
+        return;
+    }
+
+    const float* row = logits + (size_t)r * (size_t)vocab;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    float local_max = -INFINITY;
+    const uint32_t v4 = vocab >> 2;
+    const bool aligned4 = (((uintptr_t)row & 15u) == 0u);
+    if (aligned4) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (uint32_t i = tid; i < v4; i += 256u) {
+            const float4 v = row4[i];
+            local_max = fmaxf(local_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        }
+        for (uint32_t i = (v4 << 2) + tid; i < vocab; i += 256u) {
+            local_max = fmaxf(local_max, row[i]);
+        }
+    } else {
+        for (uint32_t i = tid; i < vocab; i += 256u) {
+            local_max = fmaxf(local_max, row[i]);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+    }
+
+    __shared__ float smem_max[8];
+    __shared__ float smem_sum[8];
+    if (lane == 0u) smem_max[warp] = local_max;
+    __syncthreads();
+
+    if (warp == 0u) {
+        float wmax = (lane < 8u) ? smem_max[lane] : -INFINITY;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            wmax = fmaxf(wmax, __shfl_xor_sync(0xFFFFFFFFu, wmax, off));
+        }
+        if (lane == 0u) smem_max[0] = wmax;
+    }
+    __syncthreads();
+    const float row_max = smem_max[0];
+
+    float local_sum = 0.0f;
+    if (aligned4) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (uint32_t i = tid; i < v4; i += 256u) {
+            const float4 v = row4[i];
+            local_sum += expf(v.x - row_max) + expf(v.y - row_max) +
+                         expf(v.z - row_max) + expf(v.w - row_max);
+        }
+        for (uint32_t i = (v4 << 2) + tid; i < vocab; i += 256u) {
+            local_sum += expf(row[i] - row_max);
+        }
+    } else {
+        for (uint32_t i = tid; i < vocab; i += 256u) {
+            local_sum += expf(row[i] - row_max);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, off);
+    }
+
+    if (lane == 0u) smem_sum[warp] = local_sum;
+    __syncthreads();
+
+    if (warp == 0u) {
+        float wsum = (lane < 8u) ? smem_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
+        }
+        if (lane == 0u) {
+            const float tgt_logit = row[(uint32_t)tgt];
+            out_lp[r] = (tgt_logit - row_max) - logf(wsum);
+        }
+    }
+}
+
+bool inkling2_engine_prefill_chunk_logprobs(Inkling2Engine* eng,
+                                            uint32_t sess,
+                                            const int32_t* tokens,
+                                            uint32_t T,
+                                            const int32_t* target_next_tokens,
+                                            float* out_logprobs,
+                                            bool compute_next_token,
+                                            const Inkling2SamplingParams* sampling,
+                                            int32_t* next_token_out,
+                                            float* out_next_token_logprob) {
+    if (!eng || sess >= eng->opts.max_batch || T == 0u || !tokens) return false;
+    eng->observe_slot_draft_vocab_prompt(sess, tokens, T);
+    uint32_t offset = 0u;
+    const uint32_t chunk_cap  = std::min(eng->opts.prefill_chunk, eng->max_M);
+    const uint32_t logits_cap = std::max(1u, eng->max_logits_M);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    while (offset < T) {
+        const uint32_t chunk = std::min(T - offset, chunk_cap);
+        const bool is_last_chunk = (offset + chunk == T);
+        const uint32_t start_pos = eng->h_session_pos[sess];
+        if (start_pos + chunk > eng->opts.max_ctx) return false;
+        if (!eng->ensure_session_kv_mapped(sess, start_pos + chunk, eng->stream)) return false;
+
+        std::vector<uint32_t> h_pos(chunk);
+        std::vector<uint32_t> h_slots(chunk, sess);
+        for (uint32_t i = 0u; i < chunk; ++i) h_pos[i] = start_pos + i;
+
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_tok_in, tokens + offset, chunk * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_pos_in, h_pos.data(), chunk * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_slot_in, h_slots.data(), chunk * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
+
+        const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
+        if (!eng->forward_trunk(chunk, /*is_prefill=*/true, sess, start_pos, eng->d_slot_in, eng->d_pos_in,
+                                false, /*verify_B=*/0u, /*record_taps=*/false, /*pack_taps=*/false,
+                                0u, 0u, 0u, 0u, steer_prefill, nullptr, 0u, 0u)) {
+            return false;
+        }
+        eng->h_session_pos[sess] = start_pos + chunk;
+        if (eng->dspark) eng->dspark_slot_valid[sess] = false;
+
+        for (uint32_t r0 = 0u; r0 < chunk; r0 += logits_cap) {
+            const uint32_t mb = std::min(logits_cap, chunk - r0);
+            const bool is_last_tile = is_last_chunk && (r0 + mb == chunk);
+            bool any_target = false;
+            if (target_next_tokens && out_logprobs) {
+                for (uint32_t j = 0u; j < mb; ++j) {
+                    if (target_next_tokens[offset + r0 + j] >= 0) {
+                        any_target = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!any_target) {
+                if (out_logprobs) {
+                    for (uint32_t j = 0u; j < mb; ++j) out_logprobs[offset + r0 + j] = qnan;
+                }
+                if (is_last_tile && compute_next_token) {
+                    const __nv_bfloat16* last_h = eng->d_h_next + (size_t)(chunk - 1u) * INK2_H;
+                    if (!eng->gemm_unembed_f32(last_h, eng->d_logits, 1u)) return false;
+                    launch_logit_softcap(eng->d_logits, 1u, INK2_VOCAB_UNPADDED, eng->stream);
+                    eng->h_sample_params_pin[0] = eng->make_gpu_sampling_param(sess, sampling, 1ull);
+                    CUDA_CHECK(cudaMemcpyAsync(eng->d_sample_params, eng->h_sample_params_pin,
+                                               sizeof(Ink2GpuSamplingParam), cudaMemcpyHostToDevice, eng->stream));
+                    launch_sample_logits_gpu(eng->d_logits, eng->d_sample_params,
+                                             eng->d_presence_bits, INK2_PRESENCE_WORDS,
+                                             eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED,
+                                             /*apply_softcap=*/false, /*mark_presence=*/true, eng->stream);
+                    int32_t tok = 0;
+                    float next_lp = qnan;
+                    if (out_next_token_logprob) {
+                        k_ink2_rows_target_logprob_fp32<<<1u, 256u, 0, eng->stream>>>(
+                            eng->d_logits, eng->d_tok_out, eng->d_argmax_v, 1u, INK2_VOCAB_UNPADDED);
+                        CUDA_CHECK(cudaMemcpyAsync(&next_lp, eng->d_argmax_v, sizeof(float),
+                                                   cudaMemcpyDeviceToHost, eng->stream));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(&tok, eng->d_tok_out, sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, eng->stream));
+                    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+                    if (next_token_out) *next_token_out = tok;
+                    if (out_next_token_logprob) *out_next_token_logprob = next_lp;
+                    eng->observe_slot_draft_vocab_output(sess, &tok, 1u);
+                }
+                continue;
+            }
+
+            if (!eng->gemm_unembed_f32(eng->d_h_next + (size_t)r0 * INK2_H, eng->d_logits, mb)) return false;
+            launch_logit_softcap(eng->d_logits, mb, INK2_VOCAB_UNPADDED, eng->stream);
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_tok_in, target_next_tokens + offset + r0,
+                                       (size_t)mb * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+            k_ink2_rows_target_logprob_fp32<<<mb, 256u, 0, eng->stream>>>(
+                eng->d_logits, eng->d_tok_in, eng->d_argmax_v, mb, INK2_VOCAB_UNPADDED);
+            CUDA_CHECK(cudaMemcpyAsync(out_logprobs + offset + r0, eng->d_argmax_v,
+                                       (size_t)mb * sizeof(float), cudaMemcpyDeviceToHost, eng->stream));
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+            if (is_last_tile && compute_next_token) {
+                const float* d_last_row = eng->d_logits + (size_t)(mb - 1u) * INK2_VOCAB_UNPADDED;
+                eng->h_sample_params_pin[0] = eng->make_gpu_sampling_param(sess, sampling, 1ull);
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_sample_params, eng->h_sample_params_pin,
+                                           sizeof(Ink2GpuSamplingParam), cudaMemcpyHostToDevice, eng->stream));
+                launch_sample_logits_gpu(d_last_row, eng->d_sample_params,
+                                         eng->d_presence_bits, INK2_PRESENCE_WORDS,
+                                         eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED,
+                                         /*apply_softcap=*/false, /*mark_presence=*/true, eng->stream);
+                int32_t tok = 0;
+                float next_lp = qnan;
+                if (out_next_token_logprob) {
+                    k_ink2_rows_target_logprob_fp32<<<1u, 256u, 0, eng->stream>>>(
+                        d_last_row, eng->d_tok_out, eng->d_argmax_v, 1u, INK2_VOCAB_UNPADDED);
+                    CUDA_CHECK(cudaMemcpyAsync(&next_lp, eng->d_argmax_v, sizeof(float),
+                                               cudaMemcpyDeviceToHost, eng->stream));
+                }
+                CUDA_CHECK(cudaMemcpyAsync(&tok, eng->d_tok_out, sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, eng->stream));
+                CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+                if (next_token_out) *next_token_out = tok;
+                if (out_next_token_logprob) *out_next_token_logprob = next_lp;
+                eng->observe_slot_draft_vocab_output(sess, &tok, 1u);
+            }
+        }
+        offset += chunk;
+    }
+    return true;
+}
+
 bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
                                     uint32_t n_items,
                                     const Inkling2RaggedChunkItem* items,

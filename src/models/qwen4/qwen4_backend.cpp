@@ -235,6 +235,20 @@ public:
             eng_, sess, tokens, T, compute_next_token, sampling, next_token_out, init_spec_slot0);
     }
 
+    bool prefill_chunk_logprobs(uint32_t sess,
+                                const int32_t* tokens,
+                                uint32_t T,
+                                const int32_t* target_next_tokens,
+                                float* out_logprobs,
+                                bool compute_next_token,
+                                const SamplingParams* sampling,
+                                int32_t* next_token_out,
+                                float* out_next_token_logprob = nullptr) override {
+        return qwen4_engine_prefill_chunk_logprobs(
+            eng_, sess, tokens, T, target_next_tokens, out_logprobs,
+            compute_next_token, sampling, next_token_out, out_next_token_logprob);
+    }
+
     bool prefill_chunk_multimodal(uint32_t sess,
                                   const int32_t* tokens,
                                   uint32_t T,
@@ -464,6 +478,7 @@ private:
         caps_.has_vision           = qwen4_engine_has_vision(eng_);
         caps_.image_token_id       = caps_.has_vision ? 248056 : -1;
         caps_.vision_spatial_merge = 2u;
+        caps_.has_prompt_logprobs  = true;
     }
 
     Qwen4Engine*        eng_         = nullptr;

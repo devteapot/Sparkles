@@ -126,6 +126,7 @@ public:
 
         /* Production recommended sampling default (applied when min_p is omitted) */
         caps_.default_min_p        = M5_DEFAULT_MIN_P;
+        caps_.has_prompt_logprobs  = true;
     }
 
     ~M5Backend() override {
@@ -225,6 +226,20 @@ public:
                        int32_t* next_token_out, bool init_spec_slot0) override {
         return m5_engine_prefill_chunk(eng_, sess, tokens, T, compute_next_token,
                                        sampling, next_token_out, init_spec_slot0);
+    }
+
+    bool prefill_chunk_logprobs(uint32_t sess,
+                                const int32_t* tokens,
+                                uint32_t T,
+                                const int32_t* target_next_tokens,
+                                float* out_logprobs,
+                                bool compute_next_token,
+                                const SamplingParams* sampling,
+                                int32_t* next_token_out,
+                                float* out_next_token_logprob = nullptr) override {
+        return m5_engine_prefill_chunk_logprobs(
+            eng_, sess, tokens, T, target_next_tokens, out_logprobs,
+            compute_next_token, sampling, next_token_out, out_next_token_logprob);
     }
 
     bool prefill_chunk_multimodal(uint32_t sess, const int32_t* tokens, uint32_t T,

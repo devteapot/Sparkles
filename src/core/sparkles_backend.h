@@ -75,6 +75,9 @@ struct BackendCapabilities {
     int32_t              image_token_id       = -1;
     uint32_t             vision_spatial_merge = 2u;
 
+    /* Teacher-forced prompt logprobs & single-slot decode logprob capability */
+    bool                 has_prompt_logprobs  = false;
+
     /* Recommended default sampling hints (applied only when omitted by caller) */
     float                default_min_p        = 0.0f;
 
@@ -166,6 +169,39 @@ public:
                                const SamplingParams* sampling,
                                int32_t* next_token_out,
                                bool init_spec_slot0 = false) = 0;
+
+    /* Optional chunked teacher-forced prompt logprob hook:
+     * Prefills `tokens[0..T-1]` into `sess` (identical KV/recurrent state update to prefill_chunk)
+     * and computes exact natural log-probabilities for each position i in [0..T-1] whose
+     * `target_next_tokens[i] >= 0`, writing results to `out_logprobs[i]`.
+     * If `compute_next_token` is true, also samples `next_token_out` from position T-1
+     * and (if `out_next_token_logprob != nullptr`) writes exact log P(*next_token_out | prompt).
+     * Default returns false (unsupported). */
+    virtual bool prefill_chunk_logprobs(uint32_t sess,
+                                        const int32_t* tokens,
+                                        uint32_t T,
+                                        const int32_t* target_next_tokens,
+                                        float* out_logprobs,
+                                        bool compute_next_token,
+                                        const SamplingParams* sampling,
+                                        int32_t* next_token_out,
+                                        float* out_next_token_logprob = nullptr) {
+        (void)sess; (void)tokens; (void)T; (void)target_next_tokens; (void)out_logprobs;
+        (void)compute_next_token; (void)sampling; (void)next_token_out; (void)out_next_token_logprob;
+        return false;
+    }
+
+    /* Optional single-slot decode step returning exact log P(*next_token_out | context). */
+    virtual bool decode_slot_logprob(uint32_t sess,
+                                     int32_t input_token,
+                                     const SamplingParams* sampling,
+                                     int32_t* next_token_out,
+                                     float* out_next_token_logprob) {
+        const int32_t no_target = -1;
+        float dummy_lp = 0.0f;
+        return prefill_chunk_logprobs(sess, &input_token, 1u, &no_target, &dummy_lp,
+                                      true, sampling, next_token_out, out_next_token_logprob);
+    }
 
     virtual bool prefill_chunk_multimodal(uint32_t sess,
                                           const int32_t* tokens,

@@ -465,6 +465,18 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
                                 int32_t* next_token_out,
                                 bool init_spec_slot0 = false);
 
+/* Chunked teacher-forced prompt logprob prefill (exact FP32 log-softmax via micro-batched d_logits). */
+bool qwen4_engine_prefill_chunk_logprobs(Qwen4Engine* eng,
+                                         uint32_t sess,
+                                         const int32_t* tokens,
+                                         uint32_t T,
+                                         const int32_t* target_next_tokens,
+                                         float* out_logprobs,
+                                         bool compute_next_token,
+                                         const Qwen4SamplingParams* sampling,
+                                         int32_t* next_token_out,
+                                         float* out_next_token_logprob = nullptr);
+
 using Qwen4RaggedChunkItem = sparkles::RaggedChunkItem;
 
 /* Ragged multi-request chunked prefill packing multiple active PREFILLING slots up to T_cap
