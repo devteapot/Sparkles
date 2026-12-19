@@ -129,8 +129,9 @@ Verify live serving and long-context invariants under the GPU lock:
 
 1. Run `python3 tests/test_<slug>_serving.py` (chat SSE, prefix cache, disk KV restart parity, concurrency, tool calling) and `python3 tests/test_<slug>_vision_e2e.py` if multimodal.
 2. Run `opencode_stress` (burst, `128K`, `256K+`) via [../../verify-sparkles-serving/SKILL.md](../../verify-sparkles-serving/SKILL.md). Confirm `lazy_graph_captures == 0`, `0` HTTP 5xx responses, `0` tool-call JSON parse errors, `100%` needle retrieval, and clean `SIGTERM` exit code `0`.
-3. Run `make test-cpu` to confirm zero regressions in CPU unit tests and self-tests.
-4. Run the repository hygiene and leak scan before any commit or push (checks for host-local home paths, workspace metadata paths, local file URIs, internal launcher URIs, and hardcoded GPU lock helper paths):
+3. Run `make test-cpu` to confirm zero regressions in CPU unit tests, C11 CLI tests, self-tests, and `tests/test_docs_hygiene.py`.
+4. Enforce the replace-only `README.md` policy on every doc update. Overwrite stale headline metrics in place and never append kernel symbols, register counts, wave or sprint labels, or delta clauses (`+X% vs W...`). Deep sweeps and wave history belong exclusively in `docs/BENCHMARKS.md` and `docs/ARCHITECTURE.md`. `tests/test_docs_hygiene.py` enforces `README.md` limits (`<= 8,500 B`, `<= 150` lines, max prose line `480` chars, max table row `420` chars), forbids wave and kernel sprawl, verifies relative markdown links across `README.md`, `docs/*.md`, and `.agents/skills/**/*.md`, and blocks local path leaks.
+5. Run the repository hygiene and leak scan before any commit or push (checks for host-local home paths, workspace metadata paths, local file URIs, internal launcher URIs, and hardcoded GPU lock helper paths):
 
 ```bash
 git grep -n -E "[/]home[/]|[.]t3[/]|file[:]//|mcp[:]launch[:]|/tmp/sparkles_gpu_ctl[.]py" -- \
