@@ -20,9 +20,11 @@
 
 #include "glimmer_config.h"
 #include "glimmer_engine.h"
+#include "glimmer_kernels.h"
 #include "glimmer_tokenizer.h"
 #include "sparkles_json.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -554,11 +556,310 @@ int verify_variant(const std::string& base_dir,
     return 0;
 }
 
+/* ============================================================================
+ * 8. Self-Contained D=128 SM121 HMMA FA2 vs SIMT Prefill Parity Suite
+ *    Tests all 3 FA2 instantiations (Full BF16, Full NVFP4, SWA BF16) at
+ *    T=64, T=160, and odd tail T=75 (including wrapped SWA start_pos=100, W=64).
+ * ============================================================================ */
+
+struct CudaBuf {
+    void* ptr = nullptr;
+    ~CudaBuf() {
+        if (ptr) cudaFree(ptr);
+    }
+    bool alloc(size_t bytes) {
+        if (ptr) {
+            cudaFree(ptr);
+            ptr = nullptr;
+        }
+        return (bytes == 0u) || (cudaMalloc(&ptr, bytes) == cudaSuccess);
+    }
+    template <typename T>
+    T* as() const { return static_cast<T*>(ptr); }
+};
+
+void fill_det_bf16(std::vector<__nv_bfloat16>& dst, uint32_t seed, float scale) {
+    uint32_t s = seed ? seed : 0x9e3779b9u;
+    for (size_t i = 0u; i < dst.size(); ++i) {
+        s ^= (s << 13);
+        s ^= (s >> 17);
+        s ^= (s << 5);
+        const float u = static_cast<float>(s & 0x00ffffffu) * (1.0f / 16777216.0f);
+        dst[i] = __float2bfloat16_rn((u * 2.0f - 1.0f) * scale);
+    }
+}
+
+void compare_bf16_vectors(const std::vector<__nv_bfloat16>& ref,
+                          const std::vector<__nv_bfloat16>& cand,
+                          double& max_abs,
+                          double& mean_abs,
+                          double& max_mag,
+                          bool& all_finite) {
+    max_abs    = 0.0;
+    mean_abs   = 0.0;
+    max_mag    = 0.0;
+    all_finite = true;
+    double sum_abs = 0.0;
+    for (size_t i = 0u; i < ref.size(); ++i) {
+        const float rv = __bfloat162float(ref[i]);
+        const float cv = __bfloat162float(cand[i]);
+        if (!std::isfinite(rv) || !std::isfinite(cv)) {
+            all_finite = false;
+            continue;
+        }
+        const double d = std::fabs(static_cast<double>(cv) - static_cast<double>(rv));
+        if (d > max_abs) max_abs = d;
+        sum_abs += d;
+        const double m = std::fabs(static_cast<double>(rv));
+        if (m > max_mag) max_mag = m;
+    }
+    mean_abs = ref.empty() ? 0.0 : (sum_abs / static_cast<double>(ref.size()));
+}
+
+int verify_fa2_d128_case_full(bool kv_nvfp4, uint32_t start_pos, uint32_t T) {
+    constexpr uint32_t Hq          = 8u;
+    constexpr uint32_t Hkv         = 2u;
+    constexpr uint32_t D           = 128u;
+    constexpr uint32_t page_tokens = 32u;
+    constexpr uint32_t num_layers  = 2u;
+    constexpr uint32_t layer_idx   = 1u;
+
+    const uint32_t total_kv   = start_pos + T;
+    const uint32_t n_pages    = (total_kv + page_tokens - 1u) / page_tokens;
+    const uint32_t pool_pages = n_pages + 2u;
+    const uint32_t q_dim      = Hq * D;
+    const uint32_t kv_dim     = Hkv * D;
+
+    std::vector<__nv_bfloat16> h_q(static_cast<size_t>(T) * q_dim);
+    std::vector<__nv_bfloat16> h_g(static_cast<size_t>(T) * q_dim);
+    std::vector<__nv_bfloat16> h_k_all(static_cast<size_t>(total_kv) * kv_dim);
+    std::vector<__nv_bfloat16> h_v_all(static_cast<size_t>(total_kv) * kv_dim);
+    const uint32_t seed_base = (kv_nvfp4 ? 0x5100u : 0x3100u) + start_pos * 17u + T * 31u;
+    fill_det_bf16(h_q,     seed_base + 1u, 1.5f);
+    fill_det_bf16(h_g,     seed_base + 2u, 1.5f);
+    fill_det_bf16(h_k_all, seed_base + 3u, 1.5f);
+    fill_det_bf16(h_v_all, seed_base + 4u, 1.25f);
+
+    /* Non-contiguous reversed physical page mapping to verify paged indirection */
+    std::vector<int32_t> h_pt(n_pages, 0);
+    for (uint32_t p = 0u; p < n_pages; ++p) {
+        h_pt[p] = static_cast<int32_t>(pool_pages - 1u - p);
+    }
+
+    CudaBuf d_q, d_g, d_k_all, d_v_all, d_pt, d_k_pool, d_v_pool, d_out_fa2, d_out_simt;
+    const size_t q_bytes    = h_q.size() * sizeof(__nv_bfloat16);
+    const size_t kv_bytes   = h_k_all.size() * sizeof(__nv_bfloat16);
+    const size_t pool_bytes = kv_nvfp4
+        ? (static_cast<size_t>(pool_pages) * num_layers * page_tokens * Hkv * 72ull)
+        : (static_cast<size_t>(pool_pages) * num_layers * page_tokens * kv_dim * sizeof(__nv_bfloat16));
+
+    CHECK(d_q.alloc(q_bytes) && d_g.alloc(q_bytes) &&
+          d_k_all.alloc(kv_bytes) && d_v_all.alloc(kv_bytes) &&
+          d_pt.alloc(h_pt.size() * sizeof(int32_t)) &&
+          d_k_pool.alloc(pool_bytes) && d_v_pool.alloc(pool_bytes) &&
+          d_out_fa2.alloc(q_bytes) && d_out_simt.alloc(q_bytes),
+          "cudaMalloc failed in verify_fa2_d128_case_full");
+
+    CHECK(cudaMemcpy(d_q.ptr, h_q.data(), q_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_g.ptr, h_g.data(), q_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_k_all.ptr, h_k_all.data(), kv_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_v_all.ptr, h_v_all.data(), kv_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_pt.ptr, h_pt.data(), h_pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemset(d_k_pool.ptr, 0, pool_bytes) == cudaSuccess &&
+          cudaMemset(d_v_pool.ptr, 0, pool_bytes) == cudaSuccess &&
+          cudaMemset(d_out_fa2.ptr, 0, q_bytes) == cudaSuccess &&
+          cudaMemset(d_out_simt.ptr, 0, q_bytes) == cudaSuccess,
+          "H2D/memset failed in verify_fa2_d128_case_full");
+
+    if (kv_nvfp4) {
+        sparkles::glimmer::launch_full_kv_write_prefill_nvfp4(
+            d_k_all.as<__nv_bfloat16>(), d_v_all.as<__nv_bfloat16>(),
+            d_k_pool.as<uint8_t>(), d_v_pool.as<uint8_t>(),
+            d_pt.as<int32_t>(), layer_idx, num_layers,
+            0u, total_kv, page_tokens, Hkv, D, nullptr);
+        /* Single-shot T >= 16 exercises SM121 HMMA FA2 kernel */
+        sparkles::glimmer::launch_attn_prefill_full_nvfp4(
+            d_q.as<__nv_bfloat16>(), d_g.as<__nv_bfloat16>(),
+            d_k_pool.as<uint8_t>(), d_v_pool.as<uint8_t>(),
+            d_pt.as<int32_t>(), d_out_fa2.as<__nv_bfloat16>(),
+            layer_idx, num_layers, start_pos, T, page_tokens, Hq, Hkv, D, nullptr);
+        /* Chunked T=8 (< 16) exercises scalar SIMT reference kernel */
+        for (uint32_t off = 0u; off < T; off += 8u) {
+            const uint32_t chunk = std::min(8u, T - off);
+            const size_t q_off = static_cast<size_t>(off) * q_dim;
+            sparkles::glimmer::launch_attn_prefill_full_nvfp4(
+                d_q.as<__nv_bfloat16>() + q_off, d_g.as<__nv_bfloat16>() + q_off,
+                d_k_pool.as<uint8_t>(), d_v_pool.as<uint8_t>(),
+                d_pt.as<int32_t>(), d_out_simt.as<__nv_bfloat16>() + q_off,
+                layer_idx, num_layers, start_pos + off, chunk, page_tokens, Hq, Hkv, D, nullptr);
+        }
+    } else {
+        sparkles::glimmer::launch_full_kv_write_prefill(
+            d_k_all.as<__nv_bfloat16>(), d_v_all.as<__nv_bfloat16>(),
+            d_k_pool.as<__nv_bfloat16>(), d_v_pool.as<__nv_bfloat16>(),
+            d_pt.as<int32_t>(), layer_idx, num_layers,
+            0u, total_kv, page_tokens, Hkv, D, nullptr);
+        sparkles::glimmer::launch_attn_prefill_full(
+            d_q.as<__nv_bfloat16>(), d_g.as<__nv_bfloat16>(),
+            d_k_pool.as<__nv_bfloat16>(), d_v_pool.as<__nv_bfloat16>(),
+            d_pt.as<int32_t>(), d_out_fa2.as<__nv_bfloat16>(),
+            layer_idx, num_layers, start_pos, T, page_tokens, Hq, Hkv, D, nullptr);
+        for (uint32_t off = 0u; off < T; off += 8u) {
+            const uint32_t chunk = std::min(8u, T - off);
+            const size_t q_off = static_cast<size_t>(off) * q_dim;
+            sparkles::glimmer::launch_attn_prefill_full(
+                d_q.as<__nv_bfloat16>() + q_off, d_g.as<__nv_bfloat16>() + q_off,
+                d_k_pool.as<__nv_bfloat16>(), d_v_pool.as<__nv_bfloat16>(),
+                d_pt.as<int32_t>(), d_out_simt.as<__nv_bfloat16>() + q_off,
+                layer_idx, num_layers, start_pos + off, chunk, page_tokens, Hq, Hkv, D, nullptr);
+        }
+    }
+
+    CHECK(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess,
+          "FA2/SIMT full prefill kernel execution failed");
+
+    std::vector<__nv_bfloat16> h_fa2(h_q.size()), h_simt(h_q.size());
+    CHECK(cudaMemcpy(h_fa2.data(), d_out_fa2.ptr, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(h_simt.data(), d_out_simt.ptr, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+          "D2H failed in verify_fa2_d128_case_full");
+
+    double max_abs = 0.0, mean_abs = 0.0, max_mag = 0.0;
+    bool all_finite = true;
+    compare_bf16_vectors(h_simt, h_fa2, max_abs, mean_abs, max_mag, all_finite);
+    std::printf("[fa2-d128] %s (start=%u, T=%u): max_abs=%.5f mean_abs=%.5f max_mag=%.4f\n",
+                kv_nvfp4 ? "Full-NVFP4" : "Full-BF16 ",
+                start_pos, T, max_abs, mean_abs, max_mag);
+    CHECK(all_finite, "non-finite values in FA2/SIMT full prefill output");
+    CHECK(max_mag > 1.0e-3, "degenerate near-zero output in full prefill parity check");
+    CHECK(max_abs <= 1.0e-2, "FA2 vs SIMT full prefill max_abs > 1e-2");
+    return 0;
+}
+
+int verify_fa2_d128_case_swa(uint32_t start_pos, uint32_t T, uint32_t window) {
+    constexpr uint32_t Hq           = 8u;
+    constexpr uint32_t Hkv          = 2u;
+    constexpr uint32_t D            = 128u;
+    constexpr uint32_t num_sessions = 2u;
+    constexpr uint32_t sess         = 1u;
+    constexpr uint32_t num_layers   = 2u;
+    constexpr uint32_t layer_idx    = 1u;
+
+    const uint32_t q_dim  = Hq * D;
+    const uint32_t kv_dim = Hkv * D;
+
+    std::vector<__nv_bfloat16> h_q(static_cast<size_t>(T) * q_dim);
+    std::vector<__nv_bfloat16> h_g(static_cast<size_t>(T) * q_dim);
+    std::vector<__nv_bfloat16> h_k_cur(static_cast<size_t>(T) * kv_dim);
+    std::vector<__nv_bfloat16> h_v_cur(static_cast<size_t>(T) * kv_dim);
+    const uint32_t seed_base = 0x7100u + start_pos * 19u + T * 37u + window * 7u;
+    fill_det_bf16(h_q,     seed_base + 1u, 1.5f);
+    fill_det_bf16(h_g,     seed_base + 2u, 1.5f);
+    fill_det_bf16(h_k_cur, seed_base + 3u, 1.5f);
+    fill_det_bf16(h_v_cur, seed_base + 4u, 1.25f);
+
+    CudaBuf d_q, d_g, d_k_cur, d_v_cur, d_k_pre, d_v_pre, d_swa_k, d_swa_v, d_out_fa2, d_out_simt;
+    const size_t q_bytes    = h_q.size() * sizeof(__nv_bfloat16);
+    const size_t kv_bytes   = h_k_cur.size() * sizeof(__nv_bfloat16);
+    const size_t pool_bytes =
+        static_cast<size_t>(num_sessions) * num_layers * window * kv_dim * sizeof(__nv_bfloat16);
+
+    CHECK(d_q.alloc(q_bytes) && d_g.alloc(q_bytes) &&
+          d_k_cur.alloc(kv_bytes) && d_v_cur.alloc(kv_bytes) &&
+          d_swa_k.alloc(pool_bytes) && d_swa_v.alloc(pool_bytes) &&
+          d_out_fa2.alloc(q_bytes) && d_out_simt.alloc(q_bytes),
+          "cudaMalloc failed in verify_fa2_d128_case_swa");
+
+    CHECK(cudaMemcpy(d_q.ptr, h_q.data(), q_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_g.ptr, h_g.data(), q_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_k_cur.ptr, h_k_cur.data(), kv_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_v_cur.ptr, h_v_cur.data(), kv_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemset(d_swa_k.ptr, 0, pool_bytes) == cudaSuccess &&
+          cudaMemset(d_swa_v.ptr, 0, pool_bytes) == cudaSuccess &&
+          cudaMemset(d_out_fa2.ptr, 0, q_bytes) == cudaSuccess &&
+          cudaMemset(d_out_simt.ptr, 0, q_bytes) == cudaSuccess,
+          "H2D/memset failed in verify_fa2_d128_case_swa");
+
+    /* Populate SWA ring with prefix tokens [0..start_pos-1] (tests wraparound when start_pos > window) */
+    if (start_pos > 0u) {
+        std::vector<__nv_bfloat16> h_k_pre(static_cast<size_t>(start_pos) * kv_dim);
+        std::vector<__nv_bfloat16> h_v_pre(static_cast<size_t>(start_pos) * kv_dim);
+        fill_det_bf16(h_k_pre, seed_base + 5u, 1.5f);
+        fill_det_bf16(h_v_pre, seed_base + 6u, 1.25f);
+        const size_t pre_bytes = h_k_pre.size() * sizeof(__nv_bfloat16);
+        CHECK(d_k_pre.alloc(pre_bytes) && d_v_pre.alloc(pre_bytes) &&
+              cudaMemcpy(d_k_pre.ptr, h_k_pre.data(), pre_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_v_pre.ptr, h_v_pre.data(), pre_bytes, cudaMemcpyHostToDevice) == cudaSuccess,
+              "prefix SWA KV setup failed");
+        sparkles::glimmer::launch_swa_kv_write_prefill(
+            d_k_pre.as<__nv_bfloat16>(), d_v_pre.as<__nv_bfloat16>(),
+            d_swa_k.as<__nv_bfloat16>(), d_swa_v.as<__nv_bfloat16>(),
+            sess, layer_idx, num_layers, 0u, start_pos, window, Hkv, D, nullptr);
+    }
+
+    /* Single-shot T >= 16 runs SM121 HMMA FA2 SWA kernel BEFORE overwriting ring */
+    sparkles::glimmer::launch_attn_prefill_swa(
+        d_q.as<__nv_bfloat16>(), d_g.as<__nv_bfloat16>(),
+        d_k_cur.as<__nv_bfloat16>(), d_v_cur.as<__nv_bfloat16>(),
+        d_swa_k.as<__nv_bfloat16>(), d_swa_v.as<__nv_bfloat16>(),
+        d_out_fa2.as<__nv_bfloat16>(),
+        sess, layer_idx, num_layers, start_pos, T, window, Hq, Hkv, D, nullptr);
+
+    /* Chunked T=8 (< 16) runs scalar SIMT SWA reference + commits each chunk into ring */
+    for (uint32_t off = 0u; off < T; off += 8u) {
+        const uint32_t chunk  = std::min(8u, T - off);
+        const size_t   q_off  = static_cast<size_t>(off) * q_dim;
+        const size_t   kv_off = static_cast<size_t>(off) * kv_dim;
+        sparkles::glimmer::launch_attn_prefill_swa(
+            d_q.as<__nv_bfloat16>() + q_off, d_g.as<__nv_bfloat16>() + q_off,
+            d_k_cur.as<__nv_bfloat16>() + kv_off, d_v_cur.as<__nv_bfloat16>() + kv_off,
+            d_swa_k.as<__nv_bfloat16>(), d_swa_v.as<__nv_bfloat16>(),
+            d_out_simt.as<__nv_bfloat16>() + q_off,
+            sess, layer_idx, num_layers, start_pos + off, chunk, window, Hq, Hkv, D, nullptr);
+        sparkles::glimmer::launch_swa_kv_write_prefill(
+            d_k_cur.as<__nv_bfloat16>() + kv_off, d_v_cur.as<__nv_bfloat16>() + kv_off,
+            d_swa_k.as<__nv_bfloat16>(), d_swa_v.as<__nv_bfloat16>(),
+            sess, layer_idx, num_layers, start_pos + off, chunk, window, Hkv, D, nullptr);
+    }
+
+    CHECK(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess,
+          "FA2/SIMT SWA prefill kernel execution failed");
+
+    std::vector<__nv_bfloat16> h_fa2(h_q.size()), h_simt(h_q.size());
+    CHECK(cudaMemcpy(h_fa2.data(), d_out_fa2.ptr, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(h_simt.data(), d_out_simt.ptr, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+          "D2H failed in verify_fa2_d128_case_swa");
+
+    double max_abs = 0.0, mean_abs = 0.0, max_mag = 0.0;
+    bool all_finite = true;
+    compare_bf16_vectors(h_simt, h_fa2, max_abs, mean_abs, max_mag, all_finite);
+    std::printf("[fa2-d128] SWA-BF16   (start=%u, T=%u, W=%u): max_abs=%.5f mean_abs=%.5f max_mag=%.4f\n",
+                start_pos, T, window, max_abs, mean_abs, max_mag);
+    CHECK(all_finite, "non-finite values in FA2/SIMT SWA prefill output");
+    CHECK(max_mag > 1.0e-3, "degenerate near-zero output in SWA prefill parity check");
+    CHECK(max_abs <= 1.0e-2, "FA2 vs SIMT SWA prefill max_abs > 1e-2");
+    return 0;
+}
+
+int verify_fa2_d128_parity() {
+    if (verify_fa2_d128_case_full(false, 0u,   64u)  != 0) return 1;
+    if (verify_fa2_d128_case_full(false, 37u,  160u) != 0) return 1;
+    if (verify_fa2_d128_case_full(true,  0u,   64u)  != 0) return 1;
+    if (verify_fa2_d128_case_full(true,  37u,  160u) != 0) return 1;
+    if (verify_fa2_d128_case_swa(0u,     64u,  64u)  != 0) return 1;
+    if (verify_fa2_d128_case_swa(100u,   160u, 64u)  != 0) return 1;
+    if (verify_fa2_d128_case_swa(100u,   75u,  64u)  != 0) return 1;
+    std::printf("[fa2-d128] All 7 D=128 HMMA FA2 vs SIMT parity checks PASSED (max_abs <= 1e-2).\n");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--fa2-only") == 0) {
+        return verify_fa2_d128_parity();
+    }
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <synthetic_glimmer_dir>\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <synthetic_glimmer_dir> | --fa2-only\n", argv[0]);
         return 1;
     }
     const std::string dir = argv[1];
@@ -569,7 +870,10 @@ int main(int argc, char** argv) {
     if (verify_variant(dir, "nvfp4_ckpt", "nvfp4", GLIMMER_WEIGHT_NVFP4) != 0) {
         return 1;
     }
+    if (verify_fa2_d128_parity() != 0) {
+        return 1;
+    }
 
-    std::printf("ALL GLIMMER SM121 CUDA PARITY TESTS PASSED (BF16 + MODELOPT NVFP4).\n");
+    std::printf("ALL GLIMMER SM121 CUDA PARITY TESTS PASSED (BF16 + MODELOPT NVFP4 + FA2 D=128).\n");
     return 0;
 }
