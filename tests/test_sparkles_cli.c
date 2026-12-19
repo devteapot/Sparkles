@@ -2773,6 +2773,623 @@ static void test_discovery_badges_session_dir_and_completed_total(void) {
     }
 }
 
+/* Helper: build a 32-slot snapshot with scattered active + warm + free slots. */
+static void make_32slot_snapshot(SparklesSnapshot *snap) {
+    make_full_snapshot(snap);
+    snap->max_batch = 32;
+    snap->active_slots = 6;
+    snap->decoding_slots = 4;
+    snap->prefilling_slots = 2;
+    snap->idle_warm_slots = 24;
+    snap->num_slots = 32;
+
+    for (int i = 0; i < 32; i++) {
+        memset(&snap->slots[i], 0, sizeof(snap->slots[i]));
+        snap->slots[i].slot_id = i;
+        if (i == 3 || i == 7 || i == 12 || i == 25) {
+            snap->slots[i].state = SLOT_DECODE;
+            snap->slots[i].request_id = (uint64_t)(1000 + i);
+            snap->slots[i].prompt_tokens = 512;
+            snap->slots[i].prefill_done = 512;
+            snap->slots[i].cached_tokens = 256;
+            snap->slots[i].generated_tokens = 64 + i;
+            snap->slots[i].max_tokens = 256;
+            snap->slots[i].kv_pages = 24;
+            snap->slots[i].elapsed_ms = 1200.0 + (double)i * 50.0;
+            snap->slots[i].ttft_ms = 65.0;
+            snap->slots[i].decode_tok_s = 34.5;
+        } else if (i == 20 || i == 30) {
+            snap->slots[i].state = SLOT_PREFILL;
+            snap->slots[i].request_id = (uint64_t)(2000 + i);
+            snap->slots[i].prompt_tokens = 2048;
+            snap->slots[i].prefill_done = 1024;
+            snap->slots[i].cached_tokens = 512;
+            snap->slots[i].generated_tokens = 0;
+            snap->slots[i].max_tokens = 128;
+            snap->slots[i].kv_pages = 48;
+            snap->slots[i].elapsed_ms = 180.0;
+            snap->slots[i].ttft_ms = 0.0;
+            snap->slots[i].decode_tok_s = 0.0;
+        } else if (i == 1 || i == 2) {
+            snap->slots[i].state = SLOT_FREE;
+        } else {
+            snap->slots[i].state = SLOT_WARM;
+            snap->slots[i].kv_pages = 2;
+        }
+    }
+}
+
+/* Helper: parse an interactive frame into per-row raw strings (1-based rows).
+ * Returns total row headers parsed, and checks framing/CRLF/width invariants. */
+static int parse_interactive_frame_rows(const char *frame, size_t len,
+                                        int expected_rows, int expected_cols,
+                                        char **out_rows, int max_rows) {
+    CHECK_MSG(len >= 16 && memcmp(frame, "\x1b[?2026h", 8) == 0,
+              "interactive frame must start with DEC-2026 begin");
+    CHECK_MSG(len >= 16 && memcmp(frame + len - 8, "\x1b[?2026l", 8) == 0,
+              "interactive frame must end with DEC-2026 end");
+
+    /* Zero bare LF anywhere inside the synchronized frame */
+    int bare_lf = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (frame[i] == '\n' && (i == 0 || frame[i - 1] != '\r')) {
+            bare_lf++;
+        }
+    }
+    CHECK_MSG(bare_lf == 0, "found %d bare LF bytes inside interactive frame",
+              bare_lf);
+
+    const char *p   = frame + 8;
+    const char *end = frame + len - 8;
+    int         cnt = 0;
+
+    while (p < end) {
+        /* Expect \x1b[<row>;1H */
+        if (!(p + 5 <= end && p[0] == '\x1b' && p[1] == '[')) {
+            CHECK_MSG(0, "expected CSI row cursor move at offset %zu",
+                      (size_t)(p - frame));
+            break;
+        }
+        char *semi = NULL;
+        long  row  = strtol(p + 2, &semi, 10);
+        if (!semi || semi + 3 > end || semi[0] != ';' || semi[1] != '1' ||
+            semi[2] != 'H') {
+            CHECK_MSG(0, "malformed row positioning sequence near offset %zu",
+                      (size_t)(p - frame));
+            break;
+        }
+        const char *row_start = semi + 3;
+        /* Scan forward to the next \x1b[<digits>;1H or end */
+        const char *q = row_start;
+        while (q < end) {
+            if (q + 4 < end && q[0] == '\x1b' && q[1] == '[' &&
+                q[2] >= '0' && q[2] <= '9') {
+                const char *t = q + 2;
+                while (t < end && *t >= '0' && *t <= '9') { t++; }
+                if (t + 2 < end && t[0] == ';' && t[1] == '1' && t[2] == 'H') {
+                    break;
+                }
+            }
+            q++;
+        }
+
+        size_t rlen = (size_t)(q - row_start);
+        /* Final row must NEVER end with \r\n or \n */
+        if (row == expected_rows) {
+            CHECK_MSG(rlen == 0 || row_start[rlen - 1] != '\n',
+                      "final row %ld must not emit trailing newline", row);
+        }
+
+        /* Strip trailing \r\n and \x1b[K for visible-width inspection */
+        size_t clen = rlen;
+        if (clen >= 2 && row_start[clen - 2] == '\r' &&
+            row_start[clen - 1] == '\n') {
+            clen -= 2;
+        }
+        if (clen >= 3 && memcmp(row_start + clen - 3, "\x1b[K", 3) == 0) {
+            clen -= 3;
+        }
+
+        int vis = sparkles_tui_visible_width(row_start, clen);
+        CHECK_MSG(vis <= expected_cols,
+                  "row %ld visible width %d exceeds term_cols %d",
+                  row, vis, expected_cols);
+        CHECK_MSG(row == cnt + 1, "expected row %d, got %ld", cnt + 1, row);
+
+        if (out_rows && cnt < max_rows) {
+            out_rows[cnt] = (char *)malloc(clen + 1);
+            if (out_rows[cnt]) {
+                memcpy(out_rows[cnt], row_start, clen);
+                out_rows[cnt][clen] = '\0';
+            }
+        }
+        cnt++;
+        p = q;
+    }
+
+    CHECK_MSG(cnt == expected_rows,
+              "expected exactly %d rows, got %d", expected_rows, cnt);
+    return cnt;
+}
+
+static void test_tui_ansi_width_and_clipping(void) {
+    /* Plain ASCII */
+    CHECK(sparkles_tui_visible_width("hello", 5) == 5);
+    CHECK(sparkles_tui_visible_width("", 0) == 0);
+
+    /* UTF-8 multi-byte glyphs (box-drawing + sparklines + star) */
+    const char *utf8 = "\xe2\x9c\xa6 \xe2\x94\x80\xe2\x94\x80\xe2\x96\x88";
+    CHECK(sparkles_tui_visible_width(utf8, strlen(utf8)) == 5);
+
+    /* ANSI colored text: escapes add zero visible width */
+    const char *colored = "\x1b[1m\x1b[32mDECODE\x1b[0m  42.5";
+    CHECK(sparkles_tui_visible_width(colored, strlen(colored)) == 12);
+
+    /* Clip mid-style -> preserves escape, clips at 3 cols, appends \x1b[0m */
+    char   dst[128];
+    size_t out_len = 0;
+    int    vis     = sparkles_tui_clip_ansi(colored, strlen(colored), 3,
+                                            dst, sizeof(dst), &out_len);
+    CHECK(vis == 3);
+    CHECK(sparkles_tui_visible_width(dst, out_len) == 3);
+    CHECK(strcmp(dst, "\x1b[1m\x1b[32mDEC\x1b[0m") == 0);
+
+    /* Exact fit with trailing reset -> does NOT append duplicate \x1b[0m */
+    const char *exact_s = "\x1b[36mABC\x1b[0m";
+    vis = sparkles_tui_clip_ansi(exact_s, strlen(exact_s), 3,
+                                 dst, sizeof(dst), &out_len);
+    CHECK(vis == 3);
+    CHECK(strcmp(dst, "\x1b[36mABC\x1b[0m") == 0);
+
+    /* Plain text clip -> NO \x1b[0m appended */
+    vis = sparkles_tui_clip_ansi("abcdefghij", 10, 4,
+                                 dst, sizeof(dst), &out_len);
+    CHECK(vis == 4);
+    CHECK(strcmp(dst, "abcd") == 0);
+    CHECK(strstr(dst, "\x1b[") == NULL);
+
+    /* UTF-8 boundary clip -> never splits multi-byte sequence */
+    const char *bars = "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80";
+    vis = sparkles_tui_clip_ansi(bars, strlen(bars), 2,
+                                 dst, sizeof(dst), &out_len);
+    CHECK(vis == 2);
+    CHECK(out_len == 6);
+    CHECK(strcmp(dst, "\xe2\x94\x80\xe2\x94\x80") == 0);
+
+    /* Full interactive frame horizontal clipping across widths 60, 80, 120, 160 */
+    SparklesSnapshot snap;
+    make_32slot_snapshot(&snap);
+    SparklesMetricsTracker tr;
+    metrics_init(&tr);
+    metrics_update(&tr, &snap);
+    SparklesSysMetrics sys;
+    memset(&sys, 0, sizeof(sys));
+    sys.mem_valid = true;
+    sys.mem_total_gb = 128.0;
+    sys.mem_used_gb = 64.0;
+    sys.gpu_valid = true;
+    sys.gpu_util_pct = 92;
+    sys.gpu_temp_c = 68;
+    sys.gpu_power_w = 55.0;
+    sys.gpu_clock_mhz = 2400;
+    snprintf(sys.gpu_name, sizeof(sys.gpu_name), "NVIDIA GB10");
+    SparklesSession sess;
+    make_full_session(&sess);
+
+    const int widths[] = { 60, 80, 120, 160 };
+    for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+        for (int mode = 0; mode < 2; mode++) {
+            SparklesTuiView view;
+            memset(&view, 0, sizeof(view));
+            view.cols        = widths[wi];
+            view.rows        = 32;
+            view.color       = (mode == 0);
+            view.ascii       = (mode == 1);
+            view.interval_ms = 250;
+            view.current_idx = 0;
+
+            FILE *fp = tmpfile();
+            CHECK(fp != NULL);
+            if (!fp) continue;
+            sparkles_render_interactive_frame(fp, &snap, &tr, &sys,
+                                              &sess, 1, &view);
+            size_t len = 0;
+            char  *out = read_all_file(fp, &len);
+            fclose(fp);
+            CHECK(out != NULL && len > 0);
+            if (out) {
+                parse_interactive_frame_rows(out, len, 32, widths[wi], NULL, 0);
+                free(out);
+            }
+        }
+    }
+}
+
+static void test_tui_strict_height_budget_and_zero_overflow(void) {
+    SparklesSnapshot snap;
+    make_32slot_snapshot(&snap);
+    SparklesMetricsTracker tr;
+    metrics_init(&tr);
+    metrics_update(&tr, &snap);
+    snap.sample_mono_ms += 1000;
+    snap.total_decode_tokens += 450;
+    snap.total_prefill_tokens += 300;
+    metrics_update(&tr, &snap);
+
+    SparklesSysMetrics sys;
+    memset(&sys, 0, sizeof(sys));
+    sys.mem_valid = true;
+    sys.mem_total_gb = 120.0;
+    sys.mem_used_gb = 50.0;
+    sys.gpu_valid = true;
+    sys.gpu_util_pct = 88;
+    sys.gpu_temp_c = 65;
+    sys.gpu_power_w = 45.0;
+    sys.gpu_clock_mhz = 2400;
+    snprintf(sys.gpu_name, sizeof(sys.gpu_name), "NVIDIA GB10");
+    SparklesSession sess;
+    make_full_session(&sess);
+
+    const int heights[] = { 16, 24, 30, 40, 60 };
+    const int widths[]  = { 80, 140 };
+
+    for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+        for (size_t hi = 0; hi < sizeof(heights) / sizeof(heights[0]); hi++) {
+            int cols = widths[wi];
+            int rows = heights[hi];
+
+            SparklesTuiView view;
+            memset(&view, 0, sizeof(view));
+            view.cols        = cols;
+            view.rows        = rows;
+            view.color       = true;
+            view.ascii       = false;
+            view.interval_ms = 250;
+            view.current_idx = 0;
+
+            FILE *fp = tmpfile();
+            CHECK(fp != NULL);
+            if (!fp) continue;
+            sparkles_render_interactive_frame(fp, &snap, &tr, &sys,
+                                              &sess, 1, &view);
+            size_t len = 0;
+            char  *out = read_all_file(fp, &len);
+            fclose(fp);
+            CHECK(out != NULL && len > 0);
+            if (!out) continue;
+
+            char *parsed[64];
+            memset(parsed, 0, sizeof(parsed));
+            int n = parse_interactive_frame_rows(out, len, rows, cols,
+                                                 parsed, 64);
+            CHECK(n == rows);
+            if (n == rows) {
+                /* Row 1 must ALWAYS be the top header banner */
+                CHECK_MSG(parsed[0] && strstr(parsed[0], "sparkles top") != NULL,
+                          "%dx%d: row 1 missing header banner: %s",
+                          cols, rows, parsed[0] ? parsed[0] : "(null)");
+                /* Row 2 must ALWAYS show the model name */
+                CHECK_MSG(parsed[1] && strstr(parsed[1], "Mistral-5-Nano") != NULL,
+                          "%dx%d: row 2 missing model name", cols, rows);
+                /* Final row (term_rows) must ALWAYS be the pinned footer */
+                CHECK_MSG(parsed[rows - 1] && strstr(parsed[rows - 1], "[q]") != NULL,
+                          "%dx%d: final row missing pinned footer: %s",
+                          cols, rows,
+                          parsed[rows - 1] ? parsed[rows - 1] : "(null)");
+                /* At least 1 slot row must be available even at 16 rows */
+                CHECK_MSG(view.last_avail_slot_rows >= 1,
+                          "%dx%d: avail_slot_rows=%d",
+                          cols, rows, view.last_avail_slot_rows);
+            }
+            for (int i = 0; i < 64; i++) {
+                free(parsed[i]);
+            }
+            free(out);
+        }
+    }
+}
+
+/* Count ASCII sparkline characters on a line ('.', '_', '-', '=', ':', '+', '*', '#'). */
+static int count_ascii_spark_run(const char *line) {
+    int best = 0;
+    int cur  = 0;
+    for (const char *p = line; *p; p++) {
+        char c = *p;
+        if (c == '.' || c == '_' || c == '-' || c == '=' ||
+            c == ':' || c == '+' || c == '*' || c == '#') {
+            cur++;
+            if (cur > best) { best = cur; }
+        } else {
+            cur = 0;
+        }
+    }
+    return best;
+}
+
+static void test_tui_wide_terminal_scaling(void) {
+    SparklesSnapshot snap;
+    make_32slot_snapshot(&snap);
+
+    /* Populate 160 samples into the history ring (>= 128) */
+    SparklesMetricsTracker tr;
+    metrics_init(&tr);
+    CHECK(SPARKLES_HISTORY_LEN >= 128);
+    uint64_t t = 10000;
+    for (int i = 0; i < 160; i++) {
+        snap.sample_mono_ms = t;
+        snap.total_decode_tokens += (uint64_t)(100 + (i % 17) * 20);
+        snap.total_prefill_tokens += (uint64_t)(50 + (i % 11) * 15);
+        metrics_update(&tr, &snap);
+        t += 250;
+    }
+    CHECK(tr.hist_decode_tps.count == 160);
+
+    SparklesSysMetrics sys;
+    memset(&sys, 0, sizeof(sys));
+    sys.mem_valid = true;
+    sys.mem_total_gb = 128.0;
+    sys.mem_used_gb = 64.0;
+    SparklesSession sess;
+    make_full_session(&sess);
+
+    const int widths[] = { 80, 140, 180 };
+    int spark_lens[3]  = { 0, 0, 0 };
+    int table_lens[3]  = { 0, 0, 0 };
+    int hrule_lens[3]  = { 0, 0, 0 };
+
+    for (int wi = 0; wi < 3; wi++) {
+        SparklesTuiView view;
+        memset(&view, 0, sizeof(view));
+        view.cols        = widths[wi];
+        view.rows        = 40;
+        view.color       = false;
+        view.ascii       = true;
+        view.interval_ms = 250;
+        view.current_idx = 0;
+
+        FILE *fp = tmpfile();
+        CHECK(fp != NULL);
+        if (!fp) continue;
+        sparkles_render_interactive_frame(fp, &snap, &tr, &sys, &sess, 1, &view);
+        size_t len = 0;
+        char  *out = read_all_file(fp, &len);
+        fclose(fp);
+        CHECK(out != NULL && len > 0);
+        if (!out) continue;
+
+        char *parsed[64];
+        memset(parsed, 0, sizeof(parsed));
+        int n = parse_interactive_frame_rows(out, len, 40, widths[wi],
+                                             parsed, 64);
+        CHECK(n == 40);
+        bool saw_progress = false;
+        bool saw_cache_pct = false;
+        for (int r = 0; r < n; r++) {
+            if (!parsed[r]) continue;
+            if (r == 2) {
+                hrule_lens[wi] = sparkles_tui_visible_width(parsed[r],
+                                                            strlen(parsed[r]));
+            }
+            /* Decode sparkline line: "Decode" at 80 cols, "peak" at 140/180 */
+            if (spark_lens[wi] == 0 &&
+                ((widths[wi] < 96 && strstr(parsed[r], "Decode") && strstr(parsed[r], "pk")) ||
+                 (widths[wi] >= 96 && strstr(parsed[r], "peak")))) {
+                /* Extract left half in 2-col mode */
+                const char *pipe = strchr(parsed[r], '|');
+                if (widths[wi] >= 96 && pipe) {
+                    size_t llen = (size_t)(pipe - parsed[r]);
+                    char  *left = (char *)malloc(llen + 1);
+                    if (left) {
+                        memcpy(left, parsed[r], llen);
+                        left[llen] = '\0';
+                        spark_lens[wi] = count_ascii_spark_run(left);
+                        free(left);
+                    }
+                } else {
+                    spark_lens[wi] = count_ascii_spark_run(parsed[r]);
+                }
+            }
+            if (strstr(parsed[r], "SLOT") && strstr(parsed[r], "STATE")) {
+                table_lens[wi] = sparkles_tui_visible_width(parsed[r],
+                                                            strlen(parsed[r]));
+                if (strstr(parsed[r], "PROGRESS")) { saw_progress = true; }
+                if (strstr(parsed[r], "CACHE%"))   { saw_cache_pct = true; }
+            }
+        }
+
+        CHECK_MSG(hrule_lens[wi] == widths[wi],
+                  "hrule at %d cols should be %d, got %d",
+                  widths[wi], widths[wi], hrule_lens[wi]);
+        if (widths[wi] >= 115) {
+            CHECK_MSG(saw_progress, "wide (%d cols) table should show PROGRESS",
+                      widths[wi]);
+            CHECK_MSG(saw_cache_pct, "wide (%d cols) table should show CACHE%%",
+                      widths[wi]);
+        } else {
+            CHECK_MSG(!saw_progress, "narrow (%d cols) table should omit PROGRESS",
+                      widths[wi]);
+        }
+
+        for (int r = 0; r < 64; r++) { free(parsed[r]); }
+        free(out);
+    }
+
+    CHECK_MSG(spark_lens[1] > spark_lens[0],
+              "sparkline should scale up at 140 vs 80 cols (%d vs %d)",
+              spark_lens[1], spark_lens[0]);
+    CHECK_MSG(spark_lens[2] > spark_lens[1],
+              "sparkline should scale up at 180 vs 140 cols (%d vs %d)",
+              spark_lens[2], spark_lens[1]);
+    CHECK_MSG(table_lens[1] > table_lens[0] + 25,
+              "slot table width should scale up at 140 vs 80 cols (%d vs %d)",
+              table_lens[1], table_lens[0]);
+}
+
+static void test_tui_active_first_sort_filter_and_scroll(void) {
+    SparklesSnapshot snap;
+    make_32slot_snapshot(&snap);
+
+    /* 1. Active-first ordering (all slots): 6 active sorted by slot_id first */
+    int order[SPARKLES_MAX_SLOTS];
+    int n_all = sparkles_tui_order_slots(&snap, false, order, SPARKLES_MAX_SLOTS);
+    CHECK(n_all == 32);
+    const int expected_active[6] = { 3, 7, 12, 20, 25, 30 };
+    for (int i = 0; i < 6; i++) {
+        CHECK_MSG(snap.slots[order[i]].slot_id == expected_active[i],
+                  "active pos %d: expected slot %d, got %d",
+                  i, expected_active[i], snap.slots[order[i]].slot_id);
+    }
+    /* Next 24 must be WARM in ascending slot_id order */
+    for (int i = 6; i < 30; i++) {
+        CHECK(snap.slots[order[i]].state == SLOT_WARM);
+        if (i > 6) {
+            CHECK(snap.slots[order[i]].slot_id > snap.slots[order[i - 1]].slot_id);
+        }
+    }
+    /* Last 2 must be FREE (slot 1, slot 2) */
+    CHECK(snap.slots[order[30]].state == SLOT_FREE && snap.slots[order[30]].slot_id == 1);
+    CHECK(snap.slots[order[31]].state == SLOT_FREE && snap.slots[order[31]].slot_id == 2);
+
+    /* 2. Active-only filtering */
+    int n_act = sparkles_tui_order_slots(&snap, true, order, SPARKLES_MAX_SLOTS);
+    CHECK(n_act == 6);
+    for (int i = 0; i < 6; i++) {
+        CHECK(snap.slots[order[i]].slot_id == expected_active[i]);
+    }
+
+    /* 3. Interactive keyboard scrolling + resize clamping + [a] filter */
+    SparklesMetricsTracker tr;
+    metrics_init(&tr);
+    metrics_update(&tr, &snap);
+    SparklesSysMetrics sys;
+    memset(&sys, 0, sizeof(sys));
+    sys.mem_valid = true;
+    sys.mem_total_gb = 128.0;
+    sys.mem_used_gb = 40.0;
+    SparklesSession sess;
+    make_full_session(&sess);
+
+    SparklesTuiView view;
+    memset(&view, 0, sizeof(view));
+    view.cols        = 140;
+    view.rows        = 24;
+    view.color       = false;
+    view.ascii       = true;
+    view.interval_ms = 250;
+    view.current_idx = 0;
+
+    /* Initial render establishes exact last_avail_slot_rows */
+    FILE *fp = tmpfile();
+    CHECK(fp != NULL);
+    if (!fp) return;
+    sparkles_render_interactive_frame(fp, &snap, &tr, &sys, &sess, 1, &view);
+    fclose(fp);
+
+    int avail = view.last_avail_slot_rows;
+    int max_s = 32 - avail;
+    CHECK(avail > 0 && avail < 32);
+    CHECK(view.scroll_row == 0);
+    CHECK(view.last_visible_slots == 32);
+
+    /* j / Down arrow (+1) */
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "j", 1, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == 1);
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "\x1b[B", 3, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == 2);
+
+    /* k / Up arrow (-1, clamped at 0) */
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "k", 1, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == 1);
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "\x1b[A\x1b[A\x1b[A", 9, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == 0);
+
+    /* PgDn (\x1b[6~) and PgUp (\x1b[5~) */
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "\x1b[6~", 4, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row > 0 && view.scroll_row <= max_s);
+    int after_pgdn = view.scroll_row;
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "\x1b[5~", 4, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == 0 && after_pgdn > 0);
+
+    /* Ctrl-D / Ctrl-U */
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "\x04", 1, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == after_pgdn);
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "\x15", 1, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == 0);
+
+    /* G (bottom) + overshoot clamping */
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "G", 1, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == max_s);
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "jjj\x1b[6~", 7, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == max_s);
+
+    /* g / Home -> top, End (\x1b[F) -> bottom */
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "g", 1, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == 0);
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "\x1b[F", 3, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == max_s);
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "\x1b[H", 3, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == 0);
+
+    /* Resize clamping: jump to bottom at 24 rows, expand to 60 rows -> clamps to 0 */
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "G", 1, NULL, NULL, NULL) == 0);
+    CHECK(view.scroll_row == max_s);
+    view.rows = 60;
+    fp = tmpfile();
+    CHECK(fp != NULL);
+    if (fp) {
+        sparkles_render_interactive_frame(fp, &snap, &tr, &sys, &sess, 1, &view);
+        fclose(fp);
+    }
+    CHECK_MSG(view.scroll_row == 0,
+              "expanding viewport to fit all 32 slots must clamp scroll_row to 0 (got %d)",
+              view.scroll_row);
+
+    /* Shrink back to 16 rows and verify scroll clamping */
+    view.rows = 16;
+    view.scroll_row = 999;
+    fp = tmpfile();
+    CHECK(fp != NULL);
+    if (fp) {
+        sparkles_render_interactive_frame(fp, &snap, &tr, &sys, &sess, 1, &view);
+        fclose(fp);
+    }
+    CHECK(view.scroll_row == 32 - view.last_avail_slot_rows);
+
+    /* [a] Active-only toggle resets scroll_row to 0 and hides WARM/FREE slots */
+    view.rows = 30;
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "a", 1, NULL, NULL, NULL) == 0);
+    CHECK(view.active_only == true);
+    CHECK(view.scroll_row == 0);
+    CHECK(view.last_visible_slots == 6);
+
+    fp = tmpfile();
+    CHECK(fp != NULL);
+    if (fp) {
+        sparkles_render_interactive_frame(fp, &snap, &tr, &sys, &sess, 1, &view);
+        size_t len = 0;
+        char  *out = read_all_file(fp, &len);
+        fclose(fp);
+        CHECK(out != NULL && len > 0);
+        if (out) {
+            CHECK(strstr(out, "active-only") != NULL);
+            CHECK(strstr(out, "[a] Active:ON") != NULL);
+            CHECK(strstr(out, "WARM") == NULL);
+            CHECK(strstr(out, "FREE") == NULL);
+            CHECK(strstr(out, "DECODE") != NULL);
+            CHECK(strstr(out, "PREFILL") != NULL);
+            free(out);
+        }
+    }
+
+    /* Toggle 'a' back off -> all 32 slots visible again */
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "a", 1, NULL, NULL, NULL) == 0);
+    CHECK(view.active_only == false);
+    CHECK(view.last_visible_slots == 32);
+
+    /* 'q' requests quit */
+    CHECK(sparkles_tui_handle_input(&view, &snap, 1, "q", 1, NULL, NULL, NULL) == 1);
+}
+
 /* ========================================================================== */
 /* main                                                                       */
 /* ========================================================================== */
@@ -2830,6 +3447,10 @@ int main(void) {
     RUN_SUITE(test_render_snapshot_once);
     RUN_SUITE(test_render_snapshot_once_edge_cases);
     RUN_SUITE(test_tui_no_double_spacing_and_sanitization);
+    RUN_SUITE(test_tui_ansi_width_and_clipping);
+    RUN_SUITE(test_tui_strict_height_budget_and_zero_overflow);
+    RUN_SUITE(test_tui_wide_terminal_scaling);
+    RUN_SUITE(test_tui_active_first_sort_filter_and_scroll);
     RUN_SUITE(test_discovery_badges_session_dir_and_completed_total);
     RUN_SUITE(test_print_snapshot_json);
     RUN_SUITE(test_print_snapshot_json_escaping);

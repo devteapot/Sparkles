@@ -22,6 +22,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -746,6 +747,410 @@ def test_top_interactive_pty():
           f"PTY: found {bare_lf} bare LF bytes inside raw-mode synchronized frames")
 
 
+class Mock32SlotHandler(BaseHTTPRequestHandler):
+    """Server C: 32-slot /stats server with scattered active + warm + free slots."""
+
+    protocol_version = "HTTP/1.1"
+    poll_count = 0
+    total_decode_tokens = 250000
+    total_prefill_tokens = 120000
+    total_requests = 400
+    lock = threading.Lock()
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, obj, status=200):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/stats":
+            with Mock32SlotHandler.lock:
+                Mock32SlotHandler.poll_count += 1
+                Mock32SlotHandler.total_decode_tokens += 800
+                Mock32SlotHandler.total_prefill_tokens += 320
+                Mock32SlotHandler.total_requests += 3
+                snap = self._build_stats()
+            self._send_json(snap)
+        elif self.path == "/health":
+            self._send_json(self._build_health())
+        else:
+            self._send_json({"error": "not found"}, status=404)
+
+    def _build_health(self):
+        return {
+            "status": "ok",
+            "model": "Model-32Slot-Wide",
+            "model_arch": "qwen4",
+            "max_batch": 32,
+            "max_ctx": 131072,
+            "paged_kv": True,
+            "has_vision": False,
+            "kv_page_tokens": 16,
+            "active_slots": 6,
+            "decoding_slots": 4,
+            "prefilling_slots": 2,
+            "idle_warm_slots": 24,
+            "waiting_requests": 3,
+            "kv_pages_used": 640,
+            "kv_pages_total": 2048,
+            "total_requests": Mock32SlotHandler.total_requests,
+            "total_prefill_tokens": Mock32SlotHandler.total_prefill_tokens,
+            "total_decode_tokens": Mock32SlotHandler.total_decode_tokens,
+            "pid": os.getpid(),
+            "host": "127.0.0.1",
+            "port": self.server.server_port,
+            "uptime_sec": 7200,
+            "session_id": "session-32slot-0003",
+            "chat_template_mode": "jinja",
+            "pcore_affinity": "performance",
+            "gpu_allocated_gb": 48.0,
+        }
+
+    def _build_stats(self):
+        snap = self._build_health()
+        slots = []
+        for i in range(32):
+            if i in (4, 9, 15, 22):
+                slots.append({
+                    "slot_id": i, "state": 2, "request_id": 3000 + i,
+                    "prompt_tokens": 512, "prefill_done": 512,
+                    "cached_tokens": 256,
+                    "generated_tokens": 80 + Mock32SlotHandler.poll_count,
+                    "max_tokens": 512, "kv_pages": 24,
+                    "elapsed_ms": 1800.0 + i * 20.0, "ttft_ms": 72.0,
+                    "decode_tok_s": 36.2,
+                })
+            elif i in (18, 29):
+                slots.append({
+                    "slot_id": i, "state": 1, "request_id": 3000 + i,
+                    "prompt_tokens": 2048, "prefill_done": 1024,
+                    "cached_tokens": 512, "generated_tokens": 0,
+                    "max_tokens": 256, "kv_pages": 40,
+                    "elapsed_ms": 220.0, "ttft_ms": 0.0,
+                    "decode_tok_s": 0.0,
+                })
+            elif i in (0, 1):
+                slots.append({
+                    "slot_id": i, "state": 0, "request_id": 0,
+                    "prompt_tokens": 0, "prefill_done": 0,
+                    "cached_tokens": 0, "generated_tokens": 0,
+                    "max_tokens": 0, "kv_pages": 0,
+                    "elapsed_ms": 0.0, "ttft_ms": 0.0,
+                    "decode_tok_s": 0.0,
+                })
+            else:
+                slots.append({
+                    "slot_id": i, "state": 3, "request_id": 0,
+                    "prompt_tokens": 0, "prefill_done": 0,
+                    "cached_tokens": 0, "generated_tokens": 0,
+                    "max_tokens": 0, "kv_pages": 2,
+                    "elapsed_ms": 0.0, "ttft_ms": 0.0,
+                    "decode_tok_s": 0.0,
+                })
+        snap.update({
+            "max_queue": 64,
+            "kv_nvfp4": True,
+            "batch_mtp": True,
+            "prefix_checkpoints": 16,
+            "protected_prefix_checkpoints": 6,
+            "prefix_cache_hits": 2400,
+            "visible_cache_hits": 1200,
+            "slot_affinity_hits": 500,
+            "prefix_coalesce_hits": 120,
+            "total_cached_tokens": 250000,
+            "spec_batch_mtp_steps": 180,
+            "spec_drafted_tokens": 900,
+            "spec_accepted_tokens": 720,
+            "timestamp_ms": int(time.time() * 1000),
+            "slots": slots,
+        })
+        return snap
+
+
+_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ROW_POS_RE = re.compile(rb"\x1b\[(\d+);1H")
+
+
+def extract_sync_frames(raw_bytes):
+    """Extract complete DEC-2026 synchronized frames from PTY capture."""
+    frames = []
+    pos = 0
+    while True:
+        s = raw_bytes.find(b"\x1b[?2026h", pos)
+        if s < 0:
+            break
+        e = raw_bytes.find(b"\x1b[?2026l", s + 8)
+        if e < 0:
+            break
+        frames.append(raw_bytes[s + 8:e])
+        pos = e + 8
+    return frames
+
+
+def parse_sync_frame(frame_bytes):
+    """Parse positioned rows (1-based) from a DEC-2026 frame payload.
+
+    Returns (rows_dict, raw_rows_dict, bare_lf_count).
+    rows_dict maps row_num -> plain UTF-8 text with ANSI escapes stripped.
+    """
+    bare_lf = 0
+    for idx, bval in enumerate(frame_bytes):
+        if bval == 0x0A and (idx == 0 or frame_bytes[idx - 1] != 0x0D):
+            bare_lf += 1
+
+    matches = list(_ROW_POS_RE.finditer(frame_bytes))
+    rows_plain = {}
+    rows_raw = {}
+    for idx, m in enumerate(matches):
+        rnum = int(m.group(1))
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(frame_bytes)
+        seg = frame_bytes[start:end]
+        rows_raw[rnum] = seg
+        # Strip trailing CRLF and EL (\x1b[K) for visible-text inspection
+        cleaned = seg
+        if cleaned.endswith(b"\r\n"):
+            cleaned = cleaned[:-2]
+        if cleaned.endswith(b"\x1b[K"):
+            cleaned = cleaned[:-3]
+        text = _CSI_RE.sub("", cleaned.decode("utf-8", errors="replace"))
+        rows_plain[rnum] = text
+    return rows_plain, rows_raw, bare_lf
+
+
+def _wait_for_frame(master, buf_holder, predicate, timeout=4.0):
+    """Read PTY bytes into buf_holder[0] until a sync frame matches predicate."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        chunk = read_pty_available(master, 120)
+        if chunk:
+            buf_holder[0] += chunk
+        frames = extract_sync_frames(buf_holder[0])
+        for fr in reversed(frames):
+            rows_plain, rows_raw, bare_lf = parse_sync_frame(fr)
+            if predicate(rows_plain, rows_raw, bare_lf):
+                return rows_plain, rows_raw, bare_lf
+    frames = extract_sync_frames(buf_holder[0])
+    if frames:
+        return parse_sync_frame(frames[-1])
+    return {}, {}, 0
+
+
+def _assert_viewport_invariants(label, rows_plain, rows_raw, bare_lf,
+                                term_cols, term_rows):
+    check(bare_lf == 0, f"{label}: found {bare_lf} bare LF in sync frame")
+    check(len(rows_plain) == term_rows,
+          f"{label}: expected {term_rows} positioned rows, got {len(rows_plain)}")
+    check(sorted(rows_plain.keys()) == list(range(1, term_rows + 1)),
+          f"{label}: row indices mismatch: {sorted(rows_plain.keys())[:5]}..{sorted(rows_plain.keys())[-3:]}")
+    if 1 in rows_plain:
+        check("sparkles top" in rows_plain[1],
+              f"{label}: row 1 missing header banner: {rows_plain[1]!r}")
+    if 2 in rows_plain:
+        check("Model-32Slot-Wide" in rows_plain[2],
+              f"{label}: row 2 missing model name: {rows_plain[2]!r}")
+    full_text = "\n".join(rows_plain.get(r, "") for r in range(1, term_rows + 1))
+    check("Decode" in full_text,
+          f"{label}: Decode throughput missing (clipped off!)")
+    if term_rows in rows_plain:
+        check("[q]" in rows_plain[term_rows],
+              f"{label}: footer not pinned on row {term_rows}: {rows_plain[term_rows]!r}")
+    if term_rows in rows_raw:
+        check(not rows_raw[term_rows].endswith(b"\n") and
+              not rows_raw[term_rows].endswith(b"\r\n"),
+              f"{label}: final row {term_rows} must NOT emit trailing newline: {rows_raw[term_rows][-16:]!r}")
+    max_w = max((len(t) for t in rows_plain.values()), default=0)
+    check(max_w <= term_cols,
+          f"{label}: row visible width {max_w} exceeds term_cols {term_cols}")
+
+
+def test_top_interactive_32slot_viewport_and_scroll():
+    """PTY E2E: 32-slot server at 140x32 and 80x24 — header/footer pinning,
+    zero overflow, wide columns, j/k/G/g/PgUp/PgDn scrolling, and [a] filter."""
+    srv_c, port_c = start_mock_server(Mock32SlotHandler)
+    try:
+        # ---- Subtest A: 140x32 wide terminal ----
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 140, 0, 0))
+        env = cli_env()
+        env["TERM"] = "xterm-256color"
+        env["LANG"] = "C.UTF-8"
+        env["LC_ALL"] = "C.UTF-8"
+
+        proc = subprocess.Popen(
+            [SPARKLES_BIN, "top", "--attach", f"127.0.0.1:{port_c}", "-i", "100"],
+            stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+        )
+        os.close(slave)
+        buf = [b""]
+        try:
+            rp, rr, blf = _wait_for_frame(
+                master, buf,
+                lambda p, r, b: 2 in p and "Model-32Slot-Wide" in p[2] and "[rows 1-" in "\n".join(p.values()),
+                timeout=5.0,
+            )
+            _assert_viewport_invariants("140x32 init", rp, rr, blf, 140, 32)
+            frame_txt = "\n".join(rp.values())
+            check("PROGRESS" in frame_txt and "CACHE%" in frame_txt,
+                  "140x32: wide table should include PROGRESS and CACHE% columns")
+            check("3004" in frame_txt and "3029" in frame_txt,
+                  "140x32: active-first sort should place active slots 4 and 29 at top")
+            check("/32" in frame_txt,
+                  "140x32: scroll indicator should show /32 total slots")
+
+            # Scroll down 2 rows with j, j -> [rows 3-..
+            buf[0] = b""
+            os.write(master, b"jj")
+            rp, rr, blf = _wait_for_frame(
+                master, buf,
+                lambda p, r, b: "[rows 3-" in "\n".join(p.values()),
+            )
+            _assert_viewport_invariants("140x32 after jj", rp, rr, blf, 140, 32)
+            check("[rows 3-" in "\n".join(rp.values()),
+                  "140x32: jj should advance window to rows 3-")
+
+            # Scroll up 1 row with k -> [rows 2-..
+            buf[0] = b""
+            os.write(master, b"k")
+            rp, rr, blf = _wait_for_frame(
+                master, buf,
+                lambda p, r, b: "[rows 2-" in "\n".join(p.values()),
+            )
+            _assert_viewport_invariants("140x32 after k", rp, rr, blf, 140, 32)
+            check("[rows 2-" in "\n".join(rp.values()),
+                  "140x32: k should move window back to rows 2-")
+
+            # Jump to bottom with G -> ends with -32/32
+            buf[0] = b""
+            os.write(master, b"G")
+            rp, rr, blf = _wait_for_frame(
+                master, buf,
+                lambda p, r, b: "-32/32" in "\n".join(p.values()),
+            )
+            _assert_viewport_invariants("140x32 after G", rp, rr, blf, 140, 32)
+            check("-32/32" in "\n".join(rp.values()),
+                  "140x32: G should jump to bottom (-32/32)")
+
+            # PgUp (\x1b[5~) moves off bottom
+            buf[0] = b""
+            os.write(master, b"\x1b[5~")
+            rp, rr, blf = _wait_for_frame(
+                master, buf,
+                lambda p, r, b: "[rows " in "\n".join(p.values()) and "-32/32" not in "\n".join(p.values()),
+            )
+            _assert_viewport_invariants("140x32 after PgUp", rp, rr, blf, 140, 32)
+            check("-32/32" not in "\n".join(rp.values()),
+                  "140x32: PgUp should scroll up from bottom")
+
+            # PgDn (\x1b[6~) scrolls back toward bottom
+            buf[0] = b""
+            os.write(master, b"\x1b[6~")
+            rp, rr, blf = _wait_for_frame(
+                master, buf,
+                lambda p, r, b: "-32/32" in "\n".join(p.values()),
+            )
+            _assert_viewport_invariants("140x32 after PgDn", rp, rr, blf, 140, 32)
+            check("-32/32" in "\n".join(rp.values()),
+                  "140x32: PgDn should scroll back to bottom")
+
+            # g jumps back to top ([rows 1-)
+            buf[0] = b""
+            os.write(master, b"g")
+            rp, rr, blf = _wait_for_frame(
+                master, buf,
+                lambda p, r, b: "[rows 1-" in "\n".join(p.values()),
+            )
+            _assert_viewport_invariants("140x32 after g", rp, rr, blf, 140, 32)
+            check("[rows 1-" in "\n".join(rp.values()),
+                  "140x32: g should jump back to top")
+
+            # 'a' toggles active-only filter -> 6 active slots only, no WARM
+            buf[0] = b""
+            os.write(master, b"a")
+            rp, rr, blf = _wait_for_frame(
+                master, buf,
+                lambda p, r, b: "active-only" in "\n".join(p.values()),
+            )
+            _assert_viewport_invariants("140x32 active-only", rp, rr, blf, 140, 32)
+            act_txt = "\n".join(rp.values())
+            check("active-only" in act_txt and "[rows 1-6/6]" in act_txt,
+                  f"140x32: 'a' should filter to 6 active slots: {act_txt[:300]!r}")
+            check("WARM" not in act_txt,
+                  "140x32: active-only filter must hide WARM slots")
+            check("DECODE" in act_txt and "PREFILL" in act_txt,
+                  "140x32: active-only filter must retain DECODE and PREFILL slots")
+
+            # 'a' again restores all 32 slots
+            buf[0] = b""
+            os.write(master, b"a")
+            rp, rr, blf = _wait_for_frame(
+                master, buf,
+                lambda p, r, b: "/32" in "\n".join(p.values()),
+            )
+            _assert_viewport_invariants("140x32 restore all", rp, rr, blf, 140, 32)
+            check("/32" in "\n".join(rp.values()),
+                  "140x32: second 'a' should restore all 32 slots")
+
+            os.write(master, b"q")
+            proc.wait(timeout=3.0)
+            check(proc.returncode == 0, f"140x32: clean exit expected, got {proc.returncode}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+
+        # ---- Subtest B: 80x24 compact terminal ----
+        master2, slave2 = pty.openpty()
+        fcntl.ioctl(slave2, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        proc2 = subprocess.Popen(
+            [SPARKLES_BIN, "top", "--attach", f"127.0.0.1:{port_c}", "-i", "100"],
+            stdin=slave2, stdout=slave2, stderr=slave2, env=env, close_fds=True,
+        )
+        os.close(slave2)
+        buf2 = [b""]
+        try:
+            rp, rr, blf = _wait_for_frame(
+                master2, buf2,
+                lambda p, r, b: 2 in p and "Model-32Slot-Wide" in p[2] and "[rows 1-" in "\n".join(p.values()),
+                timeout=5.0,
+            )
+            _assert_viewport_invariants("80x24 init", rp, rr, blf, 80, 24)
+
+            buf2[0] = b""
+            os.write(master2, b"G")
+            rp, rr, blf = _wait_for_frame(
+                master2, buf2,
+                lambda p, r, b: "-32/32" in "\n".join(p.values()),
+            )
+            _assert_viewport_invariants("80x24 after G", rp, rr, blf, 80, 24)
+
+            buf2[0] = b""
+            os.write(master2, b"a")
+            rp, rr, blf = _wait_for_frame(
+                master2, buf2,
+                lambda p, r, b: "active-only" in "\n".join(p.values()),
+            )
+            _assert_viewport_invariants("80x24 active-only", rp, rr, blf, 80, 24)
+
+            os.write(master2, b"q")
+            proc2.wait(timeout=3.0)
+            check(proc2.returncode == 0, f"80x24: clean exit expected, got {proc2.returncode}")
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait()
+            os.close(master2)
+    finally:
+        srv_c.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # serve command test
 # ---------------------------------------------------------------------------
@@ -907,6 +1312,7 @@ def main():
         run_test(test_top_attach_session_prefix)
         run_test(test_top_jsonl_stream)
         run_test(test_top_interactive_pty)
+        run_test(test_top_interactive_32slot_viewport_and_scroll)
         run_test(test_serve_argv_forwarding)
 
         # Capture sample frame for the report
