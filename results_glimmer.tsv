@@ -3,3 +3,4 @@ commit	c1_tok_s	prefill_tok_s	kl_mean	mem_gb	ceiling_pct	status	description
 463b0b8	14.86	1177.5	0.000035	15.56	87.3	keep	Wave 1B SM121 AR (Early-TMA OMMA.SF prefill 5.36x + Q2 lm_head + CUDA Graph; 0 token drift)
 463b0b8	14.87	1186.2	0.000035	15.56	87.3	keep	Wave 1B SM121 AR + Hybrid NVFP4 KV (13 global NoPE layers; 0 token drift vs BF16 KV)
 0713581	19.80	853.5	0.000035	17.45	116.3	keep	Wave 2A DFlash-2 initial bringup (K=15, tau=3.32, draft=41.4ms, verify=126.0ms; 0 token drift) + --batch-cases
+1e8ac4a	37.75	1124.9	0.000035	17.45	221.7	keep	Sprint 1 DFlash-2 HMMA.16816 M<=16 W4A16 + Q2 verify + DF2 TC topk/graph (factual 37.8, code 48.1, json 74.6, math 80.9 tok/s; mean 60.3 tok/s; draft=12.2ms, verify=77.3ms; 4/4 exact AR match + 4/4 golden vectors)
