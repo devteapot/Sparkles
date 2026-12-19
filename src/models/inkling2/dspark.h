@@ -236,10 +236,35 @@ bool dspark_draft_block(
     int32_t pos,
     cudaStream_t stream);
 
+/* Variable-depth B=1 greedy DSpark draft cycle for `num_draft` in [1..7].
+ * Runs the Block-8 draft transformer + `num_draft`-row unembed + `num_draft` Markov RNN steps
+ * (100% bit-exact prefix match with `dspark_draft_block`!), using dedicated per-K CUDA Graphs. */
+bool dspark_draft_block_k(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    uint32_t num_draft,
+    cudaStream_t stream);
+
 /* Zero-host-sync CUDA-Graphed draft launch when `d_params` (anchor_token, pos) and `d_f_rnn`
  * were already populated on GPU by the target engine's verify/commit kernel. */
 bool dspark_draft_block_device(
     DSparkState* st,
+    cudaStream_t stream);
+
+/* Variable-depth (`num_draft` in [1..7]) zero-host-sync device-params overload. */
+bool dspark_draft_block_k_device(
+    DSparkState* st,
+    uint32_t num_draft,
+    cudaStream_t stream);
+
+/* Eagerly warm & capture B=1 CUDA Graphs for the given `K_draft` ladder (each in [1..7]),
+ * eliminating lazy graph captures during live serving. Resets slot-0 draft scratch when done. */
+bool dspark_warmup_b1_graphs(
+    DSparkState* st,
+    const uint32_t* k_draft_list,
+    uint32_t num_k,
+    bool include_sampled,
     cudaStream_t stream);
 
 /* Eager draft cycle with optional intermediate tensor dumps for mathematical parity testing. */
@@ -542,6 +567,16 @@ bool dspark_draft_sampled(
     DSparkState* st,
     int32_t anchor_token,
     int32_t pos,
+    const DSparkDraftSampleCfg* cfg,
+    cudaStream_t stream);
+
+/* Variable-depth (`num_draft` in [1..7]) B=1 Lossless Leviathan sampled DSpark draft cycle
+ * (100% bit-exact prefix match with `dspark_draft_sampled` for both tokens & DSparkDraftDist!). */
+bool dspark_draft_sampled_k(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    uint32_t num_draft,
     const DSparkDraftSampleCfg* cfg,
     cudaStream_t stream);
 
