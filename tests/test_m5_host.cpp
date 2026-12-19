@@ -461,9 +461,9 @@ int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
         sparkles::ChatTemplateOptions no_think{};
         no_think.enable_thinking = 0;
         const auto rc_nt = tok.apply_chat_template({u1}, no_think);
-        CHECK(tok.decode(rc_nt.token_ids, false) == "<s>[INST]Hi[/INST]",
-              "enable_thinking=0 must omit [MODEL_SETTINGS] when 'none' is not in builder values");
-        CHECK(!rc_nt.thinking_prefilled_open, "non-thinking must not prefill [THINK]");
+        CHECK(tok.decode(rc_nt.token_ids, false) == "<s>[INST]Hi[/INST][THINK][/THINK]",
+              "enable_thinking=0 must omit [MODEL_SETTINGS] and close empty [THINK][/THINK] when 'none' is not in builder values");
+        CHECK(!rc_nt.thinking_prefilled_open, "non-thinking must not leave [THINK] open");
         auto rc_jinja_check = rc_nt;
         tok.annotate_jinja_render(rc_jinja_check);
         CHECK(rc_jinja_check.turn_token_offsets.empty(),
@@ -472,8 +472,14 @@ int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
         sparkles::ChatTemplateOptions effort_none{};
         effort_none.reasoning_effort = "none";
         const auto rc_none = tok.apply_chat_template({u1}, effort_none);
-        CHECK(tok.decode(rc_none.token_ids, false) == "<s>[INST]Hi[/INST]",
-              "reasoning_effort='none' must omit [MODEL_SETTINGS] when 'none' is not in builder values");
+        CHECK(tok.decode(rc_none.token_ids, false) == "<s>[INST]Hi[/INST][THINK][/THINK]",
+              "reasoning_effort='none' must omit [MODEL_SETTINGS] and close empty [THINK][/THINK] when 'none' is not in builder values");
+
+        sparkles::ChatTemplateOptions no_agp = no_think;
+        no_agp.add_generation_prompt = false;
+        const auto rc_no_agp = tok.apply_chat_template({u1}, no_agp);
+        CHECK(tok.decode(rc_no_agp.token_ids, false) == "<s>[INST]Hi[/INST]",
+              "add_generation_prompt=false must not append empty [THINK][/THINK]");
 
         sparkles::ChatTemplateOptions effort_low{};
         effort_low.reasoning_effort = "low";
@@ -507,7 +513,7 @@ int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
               "[AVAILABLE_TOOLS] must only attach to the first user message");
         const std::string rendered_mt = tok.decode(rc_mt.token_ids, false);
         CHECK(rendered_mt ==
-              R"(<s>[AVAILABLE_TOOLS][{"type":"function","function":{"name":"lookup"}}][/AVAILABLE_TOOLS][INST]Lookup m5[/INST][TOOL_CALLS]lookup[ARGS]{"q": "m5"}</s>[TOOL_RESULTS]{"ok":true}[/TOOL_RESULTS][INST]Thanks[/INST])",
+              R"(<s>[AVAILABLE_TOOLS][{"type":"function","function":{"name":"lookup"}}][/AVAILABLE_TOOLS][INST]Lookup m5[/INST][TOOL_CALLS]lookup[ARGS]{"q": "m5"}</s>[TOOL_RESULTS]{"ok":true}[/TOOL_RESULTS][INST]Thanks[/INST][THINK][/THINK])",
               "V15 multi-turn tool call / tool result rendering mismatch");
         CHECK(rc_mt.turn_token_offsets.size() == 3u &&
               rc_mt.turn_byte_offsets.size() == 3u &&
@@ -987,8 +993,11 @@ int test_tekken_v15_tool_arg_replay_hardening(const std::string& tmp_dir) {
         CHECK(count_id(tok.id_begin_tool_res) == 1u, "Track 9D-4: unexpected [TOOL_RESULTS] token count");
         CHECK(count_id(tok.id_end_tool_res)   == 1u, "Track 9D-4: unexpected [/TOOL_RESULTS] token count");
         CHECK(count_id(tok.id_call_id)        == 0u, "Track 9D-4: literal [CALL_ID] hijacked token ID");
-        CHECK(count_id(tok.id_begin_think)    == 0u, "Track 9D-4: literal [THINK] hijacked token ID");
-        CHECK(count_id(tok.id_end_think)      == 0u, "Track 9D-4: literal [/THINK] hijacked token ID");
+        CHECK(count_id(tok.id_begin_think)    == 1u && rc.token_ids.size() >= 2u &&
+              rc.token_ids[rc.token_ids.size() - 2u] == tok.id_begin_think,
+              "Track 9D-4: literal [THINK] hijacked token ID");
+        CHECK(count_id(tok.id_end_think)      == 1u && rc.token_ids.back() == tok.id_end_think,
+              "Track 9D-4: literal [/THINK] hijacked token ID");
         CHECK(count_id(tok.id_begin_tools)    == 0u, "Track 9D-4: literal [AVAILABLE_TOOLS] hijacked token ID");
         CHECK(count_id(tok.id_end_tools)      == 0u, "Track 9D-4: literal [/AVAILABLE_TOOLS] hijacked token ID");
         CHECK(count_id(tok.id_begin_settings) == 0u, "Track 9D-4: literal [MODEL_SETTINGS] hijacked token ID");

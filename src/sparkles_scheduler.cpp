@@ -2295,7 +2295,7 @@ struct SparklesScheduler::Impl {
         const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
         const uint32_t remaining = (total_len > ar.prefill_offset) ? (total_len - ar.prefill_offset) : 0u;
         uint32_t chunk = std::min(remaining, max_chunk);
-        uint32_t save_ckpt_type = 0u; /* 0 = none, 1 = turn anchor, 2 = periodic/pre-tail */
+        uint32_t save_ckpt_type = 0u; /* 0 = none, 1 = turn anchor, 2 = periodic stride, 3 = pre-tail prompt end */
         uint32_t ckpt_idx_hit   = 0u;
 
         if (paged_kv && cfg.max_prefix_checkpoints > 0u && !ar.visible_hit &&
@@ -2330,7 +2330,7 @@ struct SparklesScheduler::Impl {
                 if (pre_tail >= ar.prefill_offset + 48u && pre_tail < total_len &&
                     pre_tail <= ar.prefill_offset + chunk) {
                     chunk = pre_tail - ar.prefill_offset;
-                    save_ckpt_type = 2u;
+                    save_ckpt_type = 3u;
                 }
             }
         }
@@ -2395,6 +2395,11 @@ struct SparklesScheduler::Impl {
             ar.next_ckpt_idx = ckpt_idx_hit + 1u;
         } else if (save_ckpt_type == 2u) {
             save_prefix_checkpoint(sl, "", "", 0ull, true /* is_periodic -> 2Q probation tier */);
+        } else if (save_ckpt_type == 3u) {
+            /* Pre-tail prompt-end checkpoint for raw/token-ID completions: keep in Tier 1
+             * (is_periodic=false) so post-decode finish_slot_request archiving does not
+             * immediately cannibalize the prompt-end checkpoint before an immediate replay. */
+            save_prefix_checkpoint(sl, "", "", 0ull, false /* Tier 1 prompt checkpoint */);
         }
 
         /* Always advance next_periodic_pos past sl.pos so periodic checkpointing never stalls

@@ -1555,7 +1555,32 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
 
     rc.visible_prefix_before_gen = rc.visible_bytes;
 
-    /* Mistral V15 does NOT pre-append [THINK] (ID 34) after [/INST]; the model emits it itself. */
+    /* When thinking is explicitly disabled (enable_thinking == 0 or reasoning_effort == "off"/"none")
+     * and the checkpoint's model_settings_builder does not define an explicit "none" effort enum value
+     * (e.g. NemoChonk-Nano: values=["low","high","max"]), omitting [MODEL_SETTINGS] alone still leaves
+     * the model emitting [THINK]... on generation. Prefilling an empty closed [THINK][/THINK] block
+     * after [/INST] cleanly suppresses reasoning while leaving default/low/high/max prompts untouched.
+     * Append to token_ids & rendered_bytes ONLY (never visible_bytes) so multi-turn visible-key
+     * prefix-cache matching stays 100% aligned with completed assistant turns. */
+    const bool explicit_disable_think =
+        (opts.enable_thinking == 0 || opts.reasoning_effort == "off" || opts.reasoning_effort == "none");
+    if (opts.add_generation_prompt && explicit_disable_think && resolved_effort.empty() &&
+        !messages.empty() && messages.back().role != "assistant") {
+        auto emit_think_ctrl = [&](int32_t tok_id, const char* label) -> bool {
+            if (max_tokens > 0u && rc.token_ids.size() >= max_tokens) {
+                rc.truncated_by_limit = true;
+                return false;
+            }
+            rc.token_ids.push_back(tok_id);
+            append_framed_segment(rc.rendered_bytes, 'P', label);
+            rc.rendered_boundaries.push_back({(uint32_t)rc.rendered_bytes.size(), (uint32_t)rc.token_ids.size()});
+            return true;
+        };
+        if (!emit_think_ctrl(id_begin_think, "[THINK]")) return rc;
+        if (!emit_think_ctrl(id_end_think, "[/THINK]")) return rc;
+    }
+
+    /* Mistral V15 does NOT pre-append an open [THINK] (ID 34) after [/INST]; the model emits it itself. */
     rc.thinking_prefilled_open = false;
 
     return rc;
