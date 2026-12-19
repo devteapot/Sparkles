@@ -237,6 +237,7 @@ int verify_variant(const std::string& base_dir,
     opts.paged_kv       = true;
     opts.kv_pool_pages  = 32u;
     opts.use_cuda_graph = false;
+    opts.use_lm_head_q2 = false; /* Full logits required for get_logits_fp32 bit-exact checks */
 
     double load_s = 0.0;
     GlimmerEngine* eng = glimmer_engine_create(ckpt_dir.c_str(), &opts, &load_s);
@@ -518,6 +519,37 @@ int verify_variant(const std::string& base_dir,
     max_lp_err = std::max(max_lp_err, std::fabs(static_cast<double>(lp_next_val) - ref_next_lp));
     std::printf("[%s] Teacher-forced prompt logprobs max_abs_err=%.5f\n", ref_prefix.c_str(), max_lp_err);
     CHECK(max_lp_err < 0.05, "prompt logprob max_abs_err >= 0.05 vs reference");
+
+    /* ------------------------------------------------------------------------
+     * 7. Exact Q2 greedy lm_head + full-step CUDA Graph + Hybrid NVFP4 KV check
+     * ------------------------------------------------------------------------ */
+    {
+        GlimmerRuntimeOptions q2_opts = opts;
+        q2_opts.use_lm_head_q2 = true;
+        q2_opts.use_cuda_graph = true;
+        q2_opts.kv_nvfp4       = (expected_fmt == GLIMMER_WEIGHT_NVFP4);
+        double q2_load_s = 0.0;
+        GlimmerEngine* eng_q2 = glimmer_engine_create(ckpt_dir.c_str(), &q2_opts, &q2_load_s);
+        CHECK(eng_q2 != nullptr, "Q2+Graph engine create failed");
+        struct Q2Guard { GlimmerEngine* e; ~Q2Guard() { if (e) glimmer_engine_free(e); } } q2g{eng_q2};
+        double warmup_ms = 0.0;
+        CHECK(glimmer_engine_warmup_serving_graphs(eng_q2, &warmup_ms), "Q2+Graph warmup failed");
+        int32_t cur = -1;
+        CHECK(glimmer_engine_prefill_chunk(eng_q2, 0u, ref.prompt_ids.data(), T, true, &greedy, &cur),
+              "Q2+Graph prefill failed");
+        CHECK(cur == ref.greedy_tokens[0], "Q2+Graph prefill next token mismatch");
+        for (uint32_t step = 0u; step < decode_steps; ++step) {
+            int32_t nxt = -1;
+            const uint32_t s0 = 0u;
+            CHECK(glimmer_engine_decode_slots(eng_q2, 1u, &s0, &cur, &greedy, &nxt),
+                  "Q2+Graph decode step failed");
+            CHECK(nxt == ref.greedy_tokens[1u + step], "Q2+Graph greedy decode token mismatch");
+            cur = nxt;
+        }
+        CHECK(glimmer_engine_lazy_graph_captures(eng_q2) == 0ull, "unexpected lazy graph capture after warmup");
+        std::printf("[%s] Q2 greedy lm_head + CUDA Graph%s 4-step match PASS (lazy_captures=0)\n",
+                    ref_prefix.c_str(), q2_opts.kv_nvfp4 ? " + Hybrid NVFP4 KV" : "");
+    }
 
     return 0;
 }
