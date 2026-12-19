@@ -168,6 +168,7 @@ struct DFlash2VerifyState {
     uint32_t n_acc;                            /* accepted drafts in [0..kd] */
     int32_t  bonus_tok;                        /* ver_argmax[n_acc] */
     int32_t  rope_delta;                       /* signed M-RoPE offset for target verify */
+    uint32_t ignore_eos;                       /* 1 = do not truncate speculative acceptance on EOS */
 };
 
 /* Device-resident ping-pong state for 100% lossless lazy double-buffered GDN commit on c1 DFlash2
@@ -186,6 +187,7 @@ struct DFlash2SwitchInput {
     uint32_t kd_min;
     uint32_t kd_max;
     int32_t  rope_delta;
+    uint32_t ignore_eos;
 };
 
 struct DFlash2TreeVerifyState {
@@ -204,6 +206,7 @@ struct DFlash2TreeVerifyState {
     int32_t  bonus_tok;                                      /* ver_argmax[commit_rows[n_acc]] */
     float    pred_exp_acc;                                   /* expected accepted draft tokens for online EWMA calibration */
     int32_t  rope_delta;                                     /* signed M-RoPE offset for target tree verify */
+    uint32_t ignore_eos;                                     /* 1 = do not truncate speculative acceptance on EOS */
 };
 
 struct DFlash2TreeSwitchInput {
@@ -217,6 +220,7 @@ struct DFlash2TreeSwitchInput {
     float    prob_cal;                                       /* online EWMA calibration multiplier (<=0 -> 1.0) */
     int32_t  suffix_toks[DFLASH2_MAX_TREE - 1u];             /* suffix burst draft tokens [0..suffix_kd-1] */
     int32_t  rope_delta;                                     /* signed M-RoPE offset for target tree verify */
+    uint32_t ignore_eos;                                     /* 1 = do not truncate speculative acceptance on EOS */
 };
 
 struct DFlash2QsaTreeCommitArgs {
@@ -277,6 +281,7 @@ struct DFlash2BatchVerifyState {
     uint32_t B;
     float    pred_exp_acc;                                            /* total expected accepted draft tokens across active sessions */
     int32_t  rope_delta[DFLASH2_MAX_BATCH];                           /* per-session signed M-RoPE offset */
+    uint32_t ignore_eos_mask;                                         /* bit s set => slot s ignores EOS during spec accept */
 };
 
 struct DFlash2BatchSwitchInput {
@@ -293,6 +298,7 @@ struct DFlash2BatchSwitchInput {
     uint32_t suffix_cnt[DFLASH2_MAX_BATCH];
     int32_t  suffix_toks[DFLASH2_MAX_BATCH][DFLASH2_MAX_BATCH_DRAFT];
     int32_t  rope_delta[DFLASH2_MAX_BATCH];
+    uint32_t ignore_eos_mask;
 };
 
 struct DFlash2State;
@@ -638,7 +644,8 @@ void launch_dflash2_prep_verify_from_draft(
     uint32_t pos0,
     uint32_t kd,
     cudaStream_t stream,
-    int32_t rope_delta = 0);
+    int32_t rope_delta = 0,
+    uint32_t ignore_eos = 0u);
 
 /* ============================================================================
  * Batched B in [2, 4] DFlash2/SuffixIndex Target Verify & Commit Launchers

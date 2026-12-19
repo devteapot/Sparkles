@@ -2362,6 +2362,9 @@ __global__ void __launch_bounds__(32) k_q_rel_norm(const __nv_bfloat16* __restri
         qv.x *= q_clip; qv.y *= q_clip; qv.z *= q_clip; qv.w *= q_clip;
     }
     *(uint2*)(q_out + q_off) = pack_bf16x4(qv);
+    if (M >= 128u && lane < 2u && q_in != q_out && ((((uintptr_t)q_in) & 127u) == 0u)) {
+        l2_discard_128b((const uint8_t*)(q_in + ((size_t)m * INK2_HQ + h) * INK2_D) + (size_t)lane * 128u);
+    }
 
     /* Rel head: 16 dims -> lanes 0..15 */
     const size_t r_off = ((size_t)m * INK2_HQ + h) * INK2_D_REL;
@@ -2411,6 +2414,15 @@ __global__ void __launch_bounds__(32) k_kv_norm_only(const __nv_bfloat16* __rest
     const float4 vv = load_bf16x4_f32(v_in + off);
     const float v_ir = rsqrtf(warp_sum(dot4(vv, vv)) * (1.0f / (float)INK2_D) + INK2_RMS_EPS);
     *(uint2*)(v_out + off) = pack_bf16x4(make_float4(vv.x * v_ir, vv.y * v_ir, vv.z * v_ir, vv.w * v_ir));
+    if (M >= 128u && lane < 2u) {
+        const size_t row_off = ((size_t)m * INK2_HKV + h) * INK2_D;
+        if (k_in != k_out && ((((uintptr_t)k_in) & 127u) == 0u)) {
+            l2_discard_128b((const uint8_t*)(k_in + row_off) + (size_t)lane * 128u);
+        }
+        if (v_in != v_out && ((((uintptr_t)v_in) & 127u) == 0u)) {
+            l2_discard_128b((const uint8_t*)(v_in + row_off) + (size_t)lane * 128u);
+        }
+    }
 }
 
 void launch_kv_norm_only(const __nv_bfloat16* d_k_in,
@@ -2676,6 +2688,7 @@ k_attn_sliding_prefill_tc(
     uint32_t chunk_base_m = 0u;
     uint32_t tile_pos0    = 0u;
     uint32_t sess         = 0u;
+    uint32_t seg_m_len    = 0u;
 
     if constexpr (IS_RAGGED) {
         const uint32_t s = blockIdx.z;
@@ -2689,6 +2702,7 @@ k_attn_sliding_prefill_tc(
         seg_pos_base = seg_start_pos[s];
         tile_pos0    = seg_pos_base + l_base;
         sess         = seg_slot ? seg_slot[s] : 0u;
+        seg_m_len    = slen;
     } else {
         const uint32_t m_base = blockIdx.y * BQ_TOK;
         if (m_base >= M_or_zero) return;
@@ -2698,7 +2712,9 @@ k_attn_sliding_prefill_tc(
         seg_pos_base = start_pos_or_zero;
         tile_pos0    = seg_pos_base + m_base;
         sess         = sess_or_nseg;
+        seg_m_len    = M_or_zero;
     }
+    const bool do_discard = (seg_m_len >= 128u);
 
     /* Cooperative load of Q[NWARPS*16][128] into XOR-swizzled s_q */
     for (uint32_t idx = tid; idx < Q_ROWS * 16u; idx += NTHREADS) {
@@ -2784,6 +2800,14 @@ k_attn_sliding_prefill_tc(
     };
 
     __syncthreads(); /* s_q ready */
+    if (do_discard && q != out && ((((uintptr_t)q) & 127u) == 0u) && tid_in_group < 2u) {
+        if (valid0) {
+            l2_discard_128b((const uint8_t*)(q + ((size_t)m0 * INK2_HQ + h) * INK2_D) + (size_t)tid_in_group * 128u);
+        }
+        if (valid1) {
+            l2_discard_128b((const uint8_t*)(q + ((size_t)m1 * INK2_HQ + h) * INK2_D) + (size_t)tid_in_group * 128u);
+        }
+    }
 
     /* Walk KV tiles high -> low so rel_logits[dist = qpos - kp] streams strictly FORWARD (0 -> 1023),
      * matching L2::256B forward hardware prefetch and stabilizing online-softmax m_max on the first tile! */
@@ -3126,6 +3150,31 @@ k_attn_sliding_prefill_tc(
             const float y0 = (o2[nt] * inv_l1) * dev_sigmoid(bf16x2_lo_f32(graw));
             const float y1 = (o3[nt] * inv_l1) * dev_sigmoid(bf16x2_hi_f32(graw));
             *(uint32_t*)(out + off) = pack_bf16x2_rn(y0, y1);
+        }
+    }
+    if (do_discard) {
+        __syncwarp();
+        if ((((uintptr_t)rel_logits) & 127u) == 0u) {
+            if (valid0) {
+                #pragma unroll
+                for (uint32_t ci = 0u; ci < 4u; ++ci) {
+                    l2_discard_128b((const uint8_t*)relp0 + (size_t)(tid_in_group + ci * 4u) * 128u);
+                }
+            }
+            if (valid1) {
+                #pragma unroll
+                for (uint32_t ci = 0u; ci < 4u; ++ci) {
+                    l2_discard_128b((const uint8_t*)relp1 + (size_t)(tid_in_group + ci * 4u) * 128u);
+                }
+            }
+        }
+        if (gate != out && ((((uintptr_t)gate) & 127u) == 0u) && tid_in_group < 2u) {
+            if (valid0) {
+                l2_discard_128b((const uint8_t*)(gate + ((size_t)m0 * INK2_HQ + h) * INK2_D) + (size_t)tid_in_group * 128u);
+            }
+            if (valid1) {
+                l2_discard_128b((const uint8_t*)(gate + ((size_t)m1 * INK2_HQ + h) * INK2_D) + (size_t)tid_in_group * 128u);
+            }
         }
     }
 }
@@ -3710,6 +3759,7 @@ k_attn_full_prefill_tc(
     uint32_t tile_start_m = 0u;
     uint32_t tile_valid_n = 0u;
     uint32_t seg_pos0     = 0u;
+    uint32_t seg_m_len    = 0u;
 
     if constexpr (IS_RAGGED) {
         const uint32_t s = blockIdx.z;
@@ -3720,6 +3770,7 @@ k_attn_full_prefill_tc(
         tile_start_m = pos_or_startm[s] + l_base;
         tile_valid_n = (l_base + BQ_TOK <= slen) ? BQ_TOK : (slen - l_base);
         seg_pos0     = seg_start_pos[s] + l_base;
+        seg_m_len    = slen;
         if (tid == 0u) {
             s_same_slot = 1u;
             s_slot0     = slot_ids ? slot_ids[s] : 0u;
@@ -3731,6 +3782,7 @@ k_attn_full_prefill_tc(
         if (m_base >= M_or_Nseg) return;
         tile_start_m = m_base;
         tile_valid_n = (m_base + BQ_TOK <= M_or_Nseg) ? BQ_TOK : (M_or_Nseg - m_base);
+        seg_m_len    = M_or_Nseg;
         if (tid == 0u) {
             const uint32_t s0 = slot_ids ? slot_ids[m_base] : 0u;
             uint32_t same = 1u;
@@ -3870,7 +3922,17 @@ k_attn_full_prefill_tc(
     const uint32_t num_pages    = (max_qpos_cta / INK2_KV_PAGE_TOKENS) + 1u;
     const uint32_t num_pairs    = (num_pages + 1u) >> 1;
 
+    const bool do_discard = (seg_m_len >= 128u);
+
     __syncthreads(); /* s_q ready */
+    if (do_discard && q != out && ((((uintptr_t)q) & 127u) == 0u) && tid_in_group < 2u) {
+        if (valid0) {
+            l2_discard_128b((const uint8_t*)(q + ((size_t)m0 * INK2_HQ + h) * INK2_D) + (size_t)tid_in_group * 128u);
+        }
+        if (valid1) {
+            l2_discard_128b((const uint8_t*)(q + ((size_t)m1 * INK2_HQ + h) * INK2_D) + (size_t)tid_in_group * 128u);
+        }
+    }
 
     for (uint32_t pp = 0u; pp < num_pairs; ++pp) {
         const uint32_t lp0    = pp * 2u;
@@ -4093,6 +4155,33 @@ k_attn_full_prefill_tc(
             const float y0 = (o2[nt] * inv_l1) * dev_sigmoid(bf16x2_lo_f32(graw));
             const float y1 = (o3[nt] * inv_l1) * dev_sigmoid(bf16x2_hi_f32(graw));
             *(uint32_t*)(out + off) = pack_bf16x2_rn(y0, y1);
+        }
+    }
+    if (do_discard) {
+        __syncwarp();
+        if ((((uintptr_t)rel_logits) & 127u) == 0u) {
+            if (valid0) {
+                const __nv_bfloat16* rp0 = rel_logits + ((size_t)m0 * INK2_HQ + h) * INK2_REL_EXTENT;
+                #pragma unroll
+                for (uint32_t ci = 0u; ci < 4u; ++ci) {
+                    l2_discard_128b((const uint8_t*)rp0 + (size_t)(tid_in_group + ci * 4u) * 128u);
+                }
+            }
+            if (valid1) {
+                const __nv_bfloat16* rp1 = rel_logits + ((size_t)m1 * INK2_HQ + h) * INK2_REL_EXTENT;
+                #pragma unroll
+                for (uint32_t ci = 0u; ci < 4u; ++ci) {
+                    l2_discard_128b((const uint8_t*)rp1 + (size_t)(tid_in_group + ci * 4u) * 128u);
+                }
+            }
+        }
+        if (gate != out && ((((uintptr_t)gate) & 127u) == 0u) && tid_in_group < 2u) {
+            if (valid0) {
+                l2_discard_128b((const uint8_t*)(gate + ((size_t)m0 * INK2_HQ + h) * INK2_D) + (size_t)tid_in_group * 128u);
+            }
+            if (valid1) {
+                l2_discard_128b((const uint8_t*)(gate + ((size_t)m1 * INK2_HQ + h) * INK2_D) + (size_t)tid_in_group * 128u);
+            }
         }
     }
 }
@@ -13039,7 +13128,9 @@ __global__ void __launch_bounds__(32) k_spec_accept_greedy_k(
     uint32_t* __restrict__ accept_lens,
     uint32_t* __restrict__ total_drafted_acc,
     uint32_t B,
-    uint32_t K_ver)
+    uint32_t K_ver,
+    int32_t eos_token_id,
+    uint32_t ignore_eos_mask)
 {
     const uint32_t lane = threadIdx.x;
     uint32_t sum_checked  = 0u;
@@ -13054,11 +13145,13 @@ __global__ void __launch_bounds__(32) k_spec_accept_greedy_k(
         if (limit < 1u) limit = 1u;
 
         const uint32_t checked = limit - 1u;
+        const bool slot_ignore_eos = ((b < 32u) && (((ignore_eos_mask >> b) & 1u) != 0u));
         const int32_t* d_row   = draft_toks    + (size_t)b * draft_stride;
         const int32_t* t_row   = target_argmax + (size_t)b * K_ver;
         int32_t*       o_row   = out_tokens    + (size_t)b * out_stride;
 
         uint32_t accepted    = 0u;
+        uint32_t checked_eff = checked;
         uint32_t emit_len    = 0u;
         bool     matched_all = true;
 
@@ -13067,6 +13160,12 @@ __global__ void __launch_bounds__(32) k_spec_accept_greedy_k(
             o_row[k] = t_tok;
             if (t_tok == d_row[k + 1u]) {
                 ++accepted;
+                if (!slot_ignore_eos && eos_token_id >= 0 && t_tok == eos_token_id) {
+                    checked_eff = k + 1u;
+                    emit_len    = k + 1u;
+                    matched_all = false;
+                    break;
+                }
             } else {
                 emit_len    = k + 1u;
                 matched_all = false;
@@ -13079,7 +13178,7 @@ __global__ void __launch_bounds__(32) k_spec_accept_greedy_k(
         }
 
         accept_lens[b] = emit_len;
-        sum_checked   += checked;
+        sum_checked   += checked_eff;
         sum_accepted  += accepted;
     }
 
@@ -13106,12 +13205,14 @@ void launch_spec_accept_greedy_k(const int32_t* d_draft_toks,
                                  uint32_t* d_total_drafted_acc,
                                  uint32_t B,
                                  uint32_t K_ver,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream,
+                                 int32_t eos_token_id,
+                                 uint32_t ignore_eos_mask) {
     if (B == 0u || K_ver == 0u) return;
     k_spec_accept_greedy_k<<<1, 32, 0, stream>>>(
         d_draft_toks, draft_stride, d_target_argmax, d_max_emit,
         d_out_tokens, out_stride, d_accept_lens, d_total_drafted_acc,
-        B, K_ver);
+        B, K_ver, eos_token_id, ignore_eos_mask);
 }
 
 /* ============================================================================
@@ -13264,12 +13365,28 @@ struct S21SamplerSmem {
             unsigned long long hist64[256];
             double             thr_sum[S21_THREADS];
         } r;
+        struct {
+            float   warp_v[S21_WARPS * INK2_LEVIATHAN_MAX_K];
+            int32_t warp_id[S21_WARPS * INK2_LEVIATHAN_MAX_K];
+            float   top_v[INK2_LEVIATHAN_MAX_K];
+            int32_t top_id[INK2_LEVIATHAN_MAX_K];
+            float   top_z[INK2_LEVIATHAN_MAX_K];
+            double  top_w[INK2_LEVIATHAN_MAX_K];
+        } t20;
     } u;
     float    red_f[S21_WARPS];
     int32_t  red_i[S21_WARPS];
     double   red_d[S21_WARPS];
     uint32_t red_u[S21_WARPS];
     int32_t  wave_toks[16];
+    int32_t  q_id[INK2_LEVIATHAN_MAX_K];
+    double   q_norm[INK2_LEVIATHAN_MAX_K];
+    double   q_chosen;
+    uint64_t q_bloom0;
+    uint64_t q_bloom1;
+    uint32_t q_keff;
+    uint32_t use_q_res;
+    double   z_s_saved;
     uint32_t cand_cnt;
     uint32_t overflow;
     float    cur_xmax;
@@ -13291,6 +13408,122 @@ struct S21SamplerSmem {
     uint8_t  out_acc;
 };
 
+static __device__ __forceinline__ void s21_load_draft_dist(
+    const Ink2DraftDist* __restrict__ q_dist,
+    int32_t draft_cand,
+    S21SamplerSmem& sm)
+{
+    sm.q_keff   = 0u;
+    sm.q_chosen = 1.0;
+    sm.q_bloom0 = 0ull;
+    sm.q_bloom1 = 0ull;
+    if (q_dist == nullptr || draft_cand < 0) return;
+    const uint32_t ke = q_dist->k_eff;
+    if (ke == 0u || ke > INK2_LEVIATHAN_MAX_K) return;
+    if (q_dist->chosen_tok != draft_cand) return;
+    const float cp = q_dist->chosen_prob;
+    if (!isfinite(cp) || !(cp > 0.0f)) return;
+
+    uint32_t uniq = 0u;
+    double q_sum = 0.0;
+    uint64_t b0 = 0ull, b1 = 0ull;
+    for (uint32_t m = 0u; m < ke; ++m) {
+        const int32_t id = q_dist->cand_id[m];
+        const float   pr = q_dist->cand_prob[m];
+        if (id < 0 || !isfinite(pr) || !(pr > 0.0f)) continue;
+        q_sum += (double)pr;
+        bool found = false;
+        for (uint32_t u = 0u; u < uniq; ++u) {
+            if (sm.q_id[u] == id) {
+                sm.q_norm[u] += (double)pr;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            sm.q_id[uniq]   = id;
+            sm.q_norm[uniq] = (double)pr;
+            ++uniq;
+            const uint32_t uid = (uint32_t)id;
+            b0 |= (1ull << (uid & 63u));
+            b1 |= (1ull << ((uid >> 6) & 63u));
+        }
+    }
+    if (uniq == 0u || !(q_sum > 0.0)) return;
+    const double inv_q = 1.0 / q_sum;
+    for (uint32_t u = 0u; u < uniq; ++u) sm.q_norm[u] *= inv_q;
+    sm.q_keff   = uniq;
+    sm.q_chosen = fmax((double)cp * inv_q, 1e-30);
+    sm.q_bloom0 = b0;
+    sm.q_bloom1 = b1;
+}
+
+static __device__ __forceinline__ double s21_lookup_q(int32_t id, const S21SamplerSmem& sm) {
+    if (sm.q_keff == 0u || id < 0) return 0.0;
+    const uint32_t uid = (uint32_t)id;
+    if (((sm.q_bloom0 >> (uid & 63u)) & 1ull) == 0ull ||
+        ((sm.q_bloom1 >> ((uid >> 6) & 63u)) & 1ull) == 0ull) {
+        return 0.0;
+    }
+    for (uint32_t j = 0u; j < sm.q_keff; ++j) {
+        if (sm.q_id[j] == id) return sm.q_norm[j];
+    }
+    return 0.0;
+}
+
+/* Branchless __shfl_up_sync insert of (cv, cid) into warp-resident sorted Top-K (K <= 20) */
+static __device__ __forceinline__ void s21_warp_top20_insert_known(
+    float& my_v, int32_t& my_id, float& tau_v, int32_t& tau_id,
+    uint32_t lane, uint32_t K, float cv, int32_t cid)
+{
+    const bool beat = (lane < K) && s21_better_pair(cv, cid, my_v, my_id);
+    const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, beat);
+    if (bmask == 0u) return;
+    const uint32_t pos   = (uint32_t)__ffs((int)bmask) - 1u;
+    const float   up_v   = __shfl_up_sync(0xFFFFFFFFu, my_v, 1u);
+    const int32_t up_id  = __shfl_up_sync(0xFFFFFFFFu, my_id, 1u);
+    if (lane == pos) {
+        my_v  = cv;
+        my_id = cid;
+    } else if (lane > pos && lane < K) {
+        my_v  = up_v;
+        my_id = up_id;
+    }
+    tau_v  = __shfl_sync(0xFFFFFFFFu, my_v,  (int)(K - 1u));
+    tau_id = __shfl_sync(0xFFFFFFFFu, my_id, (int)(K - 1u));
+}
+
+/* Drain all lanes in warp holding a finite candidate (x, id) better than (tau_v, tau_id) */
+static __device__ __forceinline__ void s21_warp_try_insert_lanes(
+    float& my_v, int32_t& my_id, float& tau_v, int32_t& tau_id,
+    uint32_t lane, uint32_t K, float x, int32_t id)
+{
+    uint32_t m = __ballot_sync(0xFFFFFFFFu,
+        isfinite(x) && s21_better_pair(x, id, tau_v, tau_id));
+    while (m != 0u) {
+        const uint32_t src = (uint32_t)__ffs((int)m) - 1u;
+        m &= (m - 1u);
+        const float   cv  = __shfl_sync(0xFFFFFFFFu, x,  (int)src);
+        const int32_t cid = __shfl_sync(0xFFFFFFFFu, id, (int)src);
+        if (s21_better_pair(cv, cid, tau_v, tau_id)) {
+            s21_warp_top20_insert_known(my_v, my_id, tau_v, tau_id, lane, K, cv, cid);
+        }
+    }
+}
+
+/* Provably conservative raw-logit lower bound for monotone softcap (30*tanh(x/30)):
+ * every finite raw < raw_lb satisfies dev_softcap(raw) - min(pen, 0) < tau_v strictly in IEEE-754 FP32. */
+static __device__ __forceinline__ float s21_softcap_raw_lb(float tau_v, float pen) {
+    const float neg_pen = (pen < 0.0f) ? pen : 0.0f;
+    const float t_check = tau_v + neg_pen;
+    if (!(t_check > -29.99f) || !(t_check < 29.99f)) return s21_neg_inf();
+    const float cand = INK2_LOGIT_SOFTCAP * atanhf(t_check / INK2_LOGIT_SOFTCAP) - 0.05f;
+    if (isfinite(cand) && (dev_softcap(cand, INK2_LOGIT_SOFTCAP) - neg_pen) < tau_v) {
+        return cand;
+    }
+    return s21_neg_inf();
+}
+
 static __device__ __forceinline__ void s21_block_argmax(
     float bv, int32_t bi, S21SamplerSmem& sm, float& out_v, int32_t& out_i)
 {
@@ -13308,6 +13541,7 @@ static __device__ __forceinline__ void s21_block_argmax(
     }
     out_v = cbv;
     out_i = cbi;
+    __syncthreads();
 }
 
 static __device__ __forceinline__ double s21_block_sum_f64(double v, S21SamplerSmem& sm) {
@@ -13317,6 +13551,7 @@ static __device__ __forceinline__ double s21_block_sum_f64(double v, S21SamplerS
     double s = 0.0;
     #pragma unroll
     for (uint32_t w = 0u; w < S21_WARPS; ++w) s += sm.red_d[w];
+    __syncthreads();
     return s;
 }
 
@@ -13327,6 +13562,7 @@ static __device__ __forceinline__ uint32_t s21_block_sum_u32(uint32_t v, S21Samp
     uint32_t s = 0u;
     #pragma unroll
     for (uint32_t w = 0u; w < S21_WARPS; ++w) s += sm.red_u[w];
+    __syncthreads();
     return s;
 }
 
@@ -13349,6 +13585,7 @@ static __device__ __forceinline__ uint32_t s21_block_excl_scan_u32(uint32_t v, S
         tot += sm.red_u[w];
     }
     total_out = tot;
+    __syncthreads();
     return warp_off + (x - v);
 }
 
@@ -13458,7 +13695,6 @@ static __device__ __forceinline__ void s21_compact_cands(S21SamplerSmem& sm, flo
 
     uint32_t new_n = 0u;
     const uint32_t off = s21_block_excl_scan_u32(cnt, sm, new_n);
-    __syncthreads();
 
     if (cnt > 0u) { sm.u.c.cand_x[off + 0u] = kx0; sm.u.c.cand_id[off + 0u] = ki0; }
     if (cnt > 1u) { sm.u.c.cand_x[off + 1u] = kx1; sm.u.c.cand_id[off + 1u] = ki1; }
@@ -13566,17 +13802,22 @@ static __device__ __forceinline__ uint32_t s21_radix_nth_vid(
 }
 
 /* Unified single-row sampler & speculative accept/reject evaluator (1 CTA = 256 threads).
- * Fast path: 1 single DRAM pass via register-tiled online gather + auto-tightening + SMEM bitonic sort.
- * Exact fallback: in-CTA SMEM 8-bit radix Top-K + Top-P + exact tie-break + Philox-4x32-10 inverse-CDF. */
+ * Fast Path A:     Greedy 1-pass streaming argmax (zero tile barriers).
+ * Fast Path Top20: 1-pass register-resident Top-K (K in [2..20]) with zero tile barriers,
+ *                  conservative monotone softcap skipping, exact lowest-ID tie-breaking,
+ *                  optional min_p/top_p/presence, and exact lossless Leviathan rejection.
+ * Fast Path B:     1-pass register-tiled online gather + auto-tightening + SMEM bitonic sort.
+ * Exact Fallback:  In-CTA SMEM 8-bit radix Top-K + Top-P + exact tie-break + Philox-4x32-10 inverse-CDF. */
 template <bool APPLY_SOFTCAP, bool SPEC_MODE>
 static __device__ __forceinline__ void s21_eval_row(
     const float* __restrict__ row,
     uint32_t V,
     const Ink2GpuSamplingParam& p,
     const S21PresenceView& pv,
-    int32_t draft_cand,   /* SPEC_MODE only: draft[k+1] or -1 for bonus row */
-    uint64_t ctr_accept,  /* sample counter (non-spec / bonus) or accept counter (spec) */
-    uint64_t ctr_corr,    /* residual correction counter (spec reject) */
+    int32_t draft_cand,                    /* SPEC_MODE only: draft[k+1] or -1 for bonus row */
+    const Ink2DraftDist* __restrict__ q_dist, /* SPEC_MODE only: optional compact Top-Kd draft dist */
+    uint64_t ctr_accept,                   /* sample counter (non-spec / bonus) or accept counter (spec) */
+    uint64_t ctr_corr,                     /* residual correction counter (spec reject) */
     S21SamplerSmem& sm)
 {
     const uint32_t tid = threadIdx.x;
@@ -13616,6 +13857,287 @@ static __device__ __forceinline__ void s21_eval_row(
         return;
     }
 
+    /* ---------- Fast Path Top-20: 1-Pass Register-Resident Top-K (T > 0, top_k in [2..20]) ---------- */
+    if (p.top_k >= 2u && p.top_k <= INK2_LEVIATHAN_MAX_K) {
+        const uint32_t K    = (p.top_k < V) ? p.top_k : V;
+        const uint32_t warp = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        const float    temp = p.temperature;
+
+        float   my_v   = s21_neg_inf();
+        int32_t my_id  = S21_INT_MAX;
+        float   tau_v  = s21_neg_inf();
+        int32_t tau_id = S21_INT_MAX;
+        float   raw_lb = s21_neg_inf();
+        const float neg_pen = (pv.pen < 0.0f) ? pv.pen : 0.0f;
+
+        const uint32_t tile_stride = S21_THREADS << 2; /* 1024 */
+        const uint32_t full_end    = (V / tile_stride) * tile_stride;
+
+        if (pv.pen == 0.0f) {
+            for (uint32_t tile = 0u; tile < full_end; tile += tile_stride) {
+                const uint32_t base = tile + (tid << 2);
+                const float4 raw    = s21_load_quad_full(row, base, align_mode);
+                const float  mx_raw = fmaxf(fmaxf(raw.x, raw.y), fmaxf(raw.z, raw.w));
+                if constexpr (APPLY_SOFTCAP) {
+                    if (__any_sync(0xFFFFFFFFu, mx_raw >= raw_lb)) {
+                        const float x0 = dev_softcap(raw.x, INK2_LOGIT_SOFTCAP);
+                        const float x1 = dev_softcap(raw.y, INK2_LOGIT_SOFTCAP);
+                        const float x2 = dev_softcap(raw.z, INK2_LOGIT_SOFTCAP);
+                        const float x3 = dev_softcap(raw.w, INK2_LOGIT_SOFTCAP);
+                        const float prev_tau = tau_v;
+                        s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, x0, (int32_t)(base + 0u));
+                        s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, x1, (int32_t)(base + 1u));
+                        s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, x2, (int32_t)(base + 2u));
+                        s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, x3, (int32_t)(base + 3u));
+                        if (tau_v != prev_tau) raw_lb = s21_softcap_raw_lb(tau_v, 0.0f);
+                    }
+                } else {
+                    const bool may_beat = (mx_raw > tau_v) ||
+                                          (mx_raw == tau_v && tau_id != S21_INT_MAX && (int32_t)base < tau_id);
+                    if (__any_sync(0xFFFFFFFFu, may_beat)) {
+                        s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, raw.x, (int32_t)(base + 0u));
+                        s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, raw.y, (int32_t)(base + 1u));
+                        s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, raw.z, (int32_t)(base + 2u));
+                        s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, raw.w, (int32_t)(base + 3u));
+                    }
+                }
+            }
+        } else {
+            for (uint32_t tile = 0u; tile < full_end; tile += tile_stride) {
+                const uint32_t base = tile + (tid << 2);
+                const float4 raw    = s21_load_quad_full(row, base, align_mode);
+                const float  mx_raw = fmaxf(fmaxf(raw.x, raw.y), fmaxf(raw.z, raw.w));
+                bool may_beat;
+                if constexpr (APPLY_SOFTCAP) {
+                    may_beat = (mx_raw >= raw_lb);
+                } else {
+                    const float mx_ub = mx_raw - neg_pen;
+                    may_beat = (mx_ub > tau_v) ||
+                               (mx_ub == tau_v && tau_id != S21_INT_MAX && (int32_t)base < tau_id);
+                }
+                if (__any_sync(0xFFFFFFFFu, may_beat)) {
+                    const uint32_t word = pv.word_for(base >> 5);
+                    const float x0 = pv.eval_with_word<APPLY_SOFTCAP>(raw.x, base + 0u, word);
+                    const float x1 = pv.eval_with_word<APPLY_SOFTCAP>(raw.y, base + 1u, word);
+                    const float x2 = pv.eval_with_word<APPLY_SOFTCAP>(raw.z, base + 2u, word);
+                    const float x3 = pv.eval_with_word<APPLY_SOFTCAP>(raw.w, base + 3u, word);
+                    const float prev_tau = tau_v;
+                    s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, x0, (int32_t)(base + 0u));
+                    s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, x1, (int32_t)(base + 1u));
+                    s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, x2, (int32_t)(base + 2u));
+                    s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, x3, (int32_t)(base + 3u));
+                    if constexpr (APPLY_SOFTCAP) {
+                        if (tau_v != prev_tau) raw_lb = s21_softcap_raw_lb(tau_v, pv.pen);
+                    }
+                }
+            }
+        }
+
+        if (full_end < V) {
+            const uint32_t base = full_end + (tid << 2);
+            const float4 raw    = s21_load_quad_partial(row, base, V);
+            const float4 q      = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, false);
+            const float  mx     = fmaxf(fmaxf(q.x, q.y), fmaxf(q.z, q.w));
+            const bool may_beat = (mx > tau_v) ||
+                                  (mx == tau_v && tau_id != S21_INT_MAX && (int32_t)base < tau_id);
+            if (__any_sync(0xFFFFFFFFu, may_beat)) {
+                s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, q.x, (int32_t)(base + 0u));
+                s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, q.y, (int32_t)(base + 1u));
+                s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, q.z, (int32_t)(base + 2u));
+                s21_warp_try_insert_lanes(my_v, my_id, tau_v, tau_id, lane, K, q.w, (int32_t)(base + 3u));
+            }
+        }
+
+        /* Merge 8 warps' exact sorted Top-K into Warp 0 */
+        if (lane < K) {
+            sm.u.t20.warp_v[warp * INK2_LEVIATHAN_MAX_K + lane]  = my_v;
+            sm.u.t20.warp_id[warp * INK2_LEVIATHAN_MAX_K + lane] = my_id;
+        }
+        __syncthreads();
+
+        if (warp == 0u) {
+            #pragma unroll
+            for (uint32_t ow = 1u; ow < S21_WARPS; ++ow) {
+                const uint32_t obase = ow * INK2_LEVIATHAN_MAX_K;
+                for (uint32_t j = 0u; j < K; ++j) {
+                    const float   cv  = sm.u.t20.warp_v[obase + j];
+                    const int32_t cid = sm.u.t20.warp_id[obase + j];
+                    if (cid == S21_INT_MAX || !s21_better_pair(cv, cid, tau_v, tau_id)) break;
+                    s21_warp_top20_insert_known(my_v, my_id, tau_v, tau_id, lane, K, cv, cid);
+                }
+            }
+            if (lane < K) {
+                sm.u.t20.top_v[lane]  = my_v;
+                sm.u.t20.top_id[lane] = my_id;
+            }
+            __syncwarp();
+
+            if (lane == 0u) {
+                uint32_t n_found = 0u;
+                while (n_found < K && sm.u.t20.top_id[n_found] != S21_INT_MAX) ++n_found;
+                if (n_found == 0u) {
+                    sm.out_tok = 0;
+                    sm.out_acc = SPEC_MODE ? ((draft_cand < 0 || draft_cand == 0) ? 1u : 0u) : 0u;
+                } else {
+                    const float   xmax   = sm.u.t20.top_v[0];
+                    const int32_t argmax = sm.u.t20.top_id[0];
+                    uint32_t keep = n_found;
+
+                    for (uint32_t i = 0u; i < keep; ++i) {
+                        sm.u.t20.top_z[i] = s21_centered_scaled(sm.u.t20.top_v[i], xmax, temp);
+                    }
+                    if (is_minp) {
+                        const float z_minp = fminf(logf(p.min_p), 0.0f);
+                        uint32_t mk = 1u;
+                        while (mk < keep && sm.u.t20.top_z[mk] >= z_minp) ++mk;
+                        keep = mk;
+                    }
+                    double Z_km = 0.0;
+                    for (uint32_t i = 0u; i < keep; ++i) {
+                        const float zi = sm.u.t20.top_z[i];
+                        const double wi = (zi >= -40.0f) ? (double)expf(zi) : 0.0;
+                        sm.u.t20.top_w[i] = wi;
+                        Z_km += wi;
+                    }
+                    double Z_keep = Z_km;
+                    if (is_topp && Z_km > 0.0) {
+                        const double target_mass = (double)p.top_p * Z_km;
+                        double cum = 0.0;
+                        uint32_t pk = keep;
+                        for (uint32_t i = 0u; i < keep; ++i) {
+                            cum += sm.u.t20.top_w[i];
+                            if (cum >= target_mass) { pk = i + 1u; break; }
+                        }
+                        keep   = pk;
+                        Z_keep = cum;
+                    }
+
+                    if (!SPEC_MODE || draft_cand < 0) {
+                        const double u      = s21_philox_u01_f64(p.seed, ctr_accept);
+                        const double target = u * Z_keep;
+                        double acc = 0.0;
+                        int32_t picked = sm.u.t20.top_id[keep - 1u];
+                        for (uint32_t i = 0u; i < keep; ++i) {
+                            acc += sm.u.t20.top_w[i];
+                            if (acc > target) { picked = sm.u.t20.top_id[i]; break; }
+                        }
+                        sm.out_tok = picked;
+                        sm.out_acc = SPEC_MODE ? 1u : 0u;
+                    } else {
+                        s21_load_draft_dist(q_dist, draft_cand, sm);
+                        const bool use_q = (sm.q_keff > 0u);
+
+                        int32_t cand_pos = -1;
+                        double  w_cand   = 0.0;
+                        for (uint32_t i = 0u; i < keep; ++i) {
+                            if (sm.u.t20.top_id[i] == draft_cand) {
+                                cand_pos = (int32_t)i;
+                                w_cand   = sm.u.t20.top_w[i];
+                                break;
+                            }
+                        }
+
+                        bool accept = false;
+                        if (cand_pos >= 0) {
+                            if (!use_q && keep == 1u) {
+                                accept = true;
+                            } else if (Z_keep > 0.0) {
+                                const double p_draft = w_cand / Z_keep;
+                                if (use_q) {
+                                    if (p_draft >= sm.q_chosen) {
+                                        accept = true;
+                                    } else {
+                                        const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
+                                        accept = (u_acc * sm.q_chosen < p_draft);
+                                    }
+                                } else {
+                                    const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
+                                    accept = (u_acc < p_draft);
+                                }
+                            }
+                        }
+
+                        if (accept) {
+                            sm.out_tok = draft_cand;
+                            sm.out_acc = 1u;
+                        } else if (use_q) {
+                            /* Exact normalized residual r(v) = max(0, p(v) - q(v)) over Top-K support */
+                            const double inv_z = (Z_keep > 0.0) ? (1.0 / Z_keep) : 0.0;
+                            double Z_res = 0.0;
+                            int32_t last_res_tok = -1;
+                            for (uint32_t i = 0u; i < keep; ++i) {
+                                const double pi = sm.u.t20.top_w[i] * inv_z;
+                                const double qi = s21_lookup_q(sm.u.t20.top_id[i], sm);
+                                const double ri = (pi > qi) ? (pi - qi) : 0.0;
+                                Z_res += ri;
+                                if (ri > 0.0) last_res_tok = sm.u.t20.top_id[i];
+                            }
+                            const double u_corr = s21_philox_u01_f64(p.seed, ctr_corr);
+                            if (Z_res > 1e-12 && last_res_tok >= 0) {
+                                const double target = u_corr * Z_res;
+                                double acc = 0.0;
+                                int32_t picked = last_res_tok;
+                                for (uint32_t i = 0u; i < keep; ++i) {
+                                    const double pi = sm.u.t20.top_w[i] * inv_z;
+                                    const double qi = s21_lookup_q(sm.u.t20.top_id[i], sm);
+                                    const double ri = (pi > qi) ? (pi - qi) : 0.0;
+                                    if (ri > 0.0) {
+                                        picked = sm.u.t20.top_id[i];
+                                        acc += ri;
+                                        if (acc > target) break;
+                                    }
+                                }
+                                sm.out_tok = picked;
+                            } else if (Z_keep > 0.0) {
+                                /* Clean fallback to p(v) when sum r(v) <= 1e-12 */
+                                const double target = u_corr * Z_keep;
+                                double acc = 0.0;
+                                int32_t picked = sm.u.t20.top_id[keep - 1u];
+                                for (uint32_t i = 0u; i < keep; ++i) {
+                                    acc += sm.u.t20.top_w[i];
+                                    if (acc > target) { picked = sm.u.t20.top_id[i]; break; }
+                                }
+                                sm.out_tok = picked;
+                            } else {
+                                sm.out_tok = argmax;
+                            }
+                            sm.out_acc = 0u;
+                        } else {
+                            /* Existing point-mass residual (exclude draft_cand) */
+                            double Z_rem = 0.0;
+                            int32_t fallback_tok = argmax;
+                            bool got_first = false;
+                            for (uint32_t i = 0u; i < keep; ++i) {
+                                if ((int32_t)i == cand_pos) continue;
+                                if (!got_first) { fallback_tok = sm.u.t20.top_id[i]; got_first = true; }
+                                Z_rem += sm.u.t20.top_w[i];
+                            }
+                            if (Z_rem <= 0.0 || !got_first) {
+                                sm.out_tok = fallback_tok;
+                            } else {
+                                const double u_corr = s21_philox_u01_f64(p.seed, ctr_corr);
+                                const double target = u_corr * Z_rem;
+                                double acc = 0.0;
+                                int32_t picked = fallback_tok;
+                                for (uint32_t i = 0u; i < keep; ++i) {
+                                    if ((int32_t)i == cand_pos) continue;
+                                    picked = sm.u.t20.top_id[i];
+                                    acc += sm.u.t20.top_w[i];
+                                    if (acc > target) break;
+                                }
+                                sm.out_tok = picked;
+                            }
+                            sm.out_acc = 0u;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        return;
+    }
+
     /* ---------- Stochastic Path: Pass 1 (1-Pass Register-Tiled Online Gather + Exact Softmax) ---------- */
     const float temp              = p.temperature;
     const float z_minp            = is_minp ? fminf(logf(p.min_p), 0.0f) : -1e30f;
@@ -13630,6 +14152,11 @@ static __device__ __forceinline__ void s21_eval_row(
         sm.cur_xmax  = s21_neg_inf();
         sm.z_lo      = z_lo_orig;
         sm.fast_done = 0u;
+        if constexpr (SPEC_MODE) {
+            s21_load_draft_dist(q_dist, draft_cand, sm);
+        } else {
+            sm.q_keff = 0u;
+        }
     }
     __syncthreads();
 
@@ -13737,14 +14264,15 @@ static __device__ __forceinline__ void s21_eval_row(
                     uint32_t t_qual = s21_block_sum_u32(my_c, sm);
                     while (sm.cand_cnt + t_qual > S21_MAX_CAND && sm.overflow == 0u) {
                         const uint32_t prev_cnt = sm.cand_cnt;
+                        const float cur_zlo     = sm.z_lo;
                         s21_compact_cands(sm, m_new, temp, z_cut);
                         if (sm.cand_cnt + t_qual <= S21_MAX_CAND) break;
-                        if (!can_tight || sm.z_lo >= -1e-4f) {
+                        if (!can_tight || cur_zlo >= -1e-4f) {
                             if (tid == 0u) sm.overflow = 1u;
                             __syncthreads();
                             break;
                         }
-                        const float next_zlo = sm.z_lo * 0.5f;
+                        const float next_zlo = cur_zlo * 0.5f;
                         if (tid == 0u) sm.z_lo = next_zlo;
                         __syncthreads();
                         z_cut = next_zlo - 1e-3f;
@@ -13804,7 +14332,9 @@ static __device__ __forceinline__ void s21_eval_row(
     if (sm.fast_done != 0u) return;
 
     /* Fast L2-cached single-pass re-gather if Pass 1 overflowed or over-tightened before seeing final_xmax */
-    if (allow_fast_gather && (sm.overflow != 0u || (sm.z_lo > z_lo_orig && sm.cand_cnt < 64u))) {
+    const bool need_regather = allow_fast_gather && (sm.overflow != 0u || (sm.z_lo > z_lo_orig && sm.cand_cnt < 64u));
+    __syncthreads();
+    if (need_regather) {
         const float xmax = sm.final_xmax;
         if (tid == 0u) {
             sm.cand_cnt = 0u;
@@ -13814,7 +14344,6 @@ static __device__ __forceinline__ void s21_eval_row(
         __syncthreads();
         const float z_cut = z_lo_orig - 1e-3f;
         for (uint32_t base = tid << 2; base < V; base += S21_THREADS << 2) {
-            if (sm.overflow != 0u) break;
             const bool full = (base + 4u <= V);
             const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
                                     : s21_load_quad_partial(row, base, V);
@@ -13825,8 +14354,6 @@ static __device__ __forceinline__ void s21_eval_row(
                     if (pos < S21_MAX_CAND) {
                         sm.u.c.cand_x[pos]  = x;
                         sm.u.c.cand_id[pos] = (int32_t)v;
-                    } else {
-                        sm.overflow = 1u;
                     }
                 }
             };
@@ -13994,11 +14521,88 @@ static __device__ __forceinline__ void s21_eval_row(
                                 }
                             }
                             const double p_cand = cand_valid ? (w_cand / Z_tot) : 0.0;
-                            const double u_acc  = s21_philox_u01_f64(p.seed, ctr_accept);
-                            if (cand_valid && (u_acc < p_cand || (V == 1u))) {
+                            const bool use_q = (sm.q_keff > 0u);
+                            bool accept = false;
+                            if (cand_valid) {
+                                if (!use_q && (V == 1u)) {
+                                    accept = true;
+                                } else if (use_q) {
+                                    if (p_cand >= sm.q_chosen) {
+                                        accept = true;
+                                    } else {
+                                        const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
+                                        accept = (u_acc * sm.q_chosen < p_cand);
+                                    }
+                                } else {
+                                    const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
+                                    accept = (u_acc < p_cand);
+                                }
+                            }
+                            if (accept) {
                                 sm.out_tok   = draft_cand;
                                 sm.out_acc   = 1u;
                                 sm.fast_done = 1u;
+                            } else if (use_q) {
+                                /* Exact full-vocab Z_res = 1 - sum_{v in supp(q)} min(p(v), q(v)) */
+                                const double inv_zt = 1.0 / Z_tot;
+                                double overlap = 0.0;
+                                for (uint32_t j = 0u; j < sm.q_keff; ++j) {
+                                    const int32_t qid = sm.q_id[j];
+                                    if (qid >= 0 && (uint32_t)qid < V) {
+                                        const float xq = pv.eval_scalar<APPLY_SOFTCAP>(row[(uint32_t)qid], (uint32_t)qid);
+                                        if (isfinite(xq)) {
+                                            const float zq = s21_centered_scaled(xq, xmax, temp);
+                                            const double pq = ((zq >= -40.0f) ? (double)expf(zq) : 0.0) * inv_zt;
+                                            overlap += fmin(pq, sm.q_norm[j]);
+                                        }
+                                    }
+                                }
+                                const double Z_res = fmax(0.0, 1.0 - overlap);
+                                const double u_corr = s21_philox_u01_f64(p.seed, ctr_corr);
+                                if (Z_res <= 1e-12) {
+                                    const double target = u_corr * Z_tot;
+                                    if (target < Z_cand) {
+                                        double acc = 0.0;
+                                        int32_t picked = sm.u.c.cand_id[keep - 1u];
+                                        for (uint32_t i = 0u; i < keep; ++i) {
+                                            const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                            if (z >= -40.0f) acc += (double)expf(z);
+                                            if (acc > target) { picked = sm.u.c.cand_id[i]; break; }
+                                        }
+                                        sm.out_tok   = picked;
+                                        sm.out_acc   = 0u;
+                                        sm.fast_done = 1u;
+                                    }
+                                } else {
+                                    double Z_cand_res = 0.0;
+                                    int32_t last_res = -1;
+                                    for (uint32_t i = 0u; i < keep; ++i) {
+                                        const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                        const double pi = ((z >= -40.0f) ? (double)expf(z) : 0.0) * inv_zt;
+                                        const double qi = s21_lookup_q(sm.u.c.cand_id[i], sm);
+                                        const double ri = (pi > qi) ? (pi - qi) : 0.0;
+                                        if (ri > 0.0) { Z_cand_res += ri; last_res = sm.u.c.cand_id[i]; }
+                                    }
+                                    const double target = u_corr * Z_res;
+                                    if (target < Z_cand_res && last_res >= 0) {
+                                        double acc = 0.0;
+                                        int32_t picked = last_res;
+                                        for (uint32_t i = 0u; i < keep; ++i) {
+                                            const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                            const double pi = ((z >= -40.0f) ? (double)expf(z) : 0.0) * inv_zt;
+                                            const double qi = s21_lookup_q(sm.u.c.cand_id[i], sm);
+                                            const double ri = (pi > qi) ? (pi - qi) : 0.0;
+                                            if (ri > 0.0) {
+                                                picked = sm.u.c.cand_id[i];
+                                                acc += ri;
+                                                if (acc > target) break;
+                                            }
+                                        }
+                                        sm.out_tok   = picked;
+                                        sm.out_acc   = 0u;
+                                        sm.fast_done = 1u;
+                                    }
+                                }
                             } else {
                                 double Z_cand_excl = 0.0;
                                 int32_t first_other = -1;
@@ -14062,18 +14666,72 @@ static __device__ __forceinline__ void s21_eval_row(
                             }
                         }
                         const bool has_other = (cand_pos < 0) ? (keep > 0u) : (keep > 1u);
+                        const bool use_q     = (sm.q_keff > 0u);
                         bool accept = false;
                         if (cand_pos >= 0) {
-                            if (!has_other) {
+                            if (!use_q && !has_other) {
                                 accept = true;
                             } else if (Z_keep > 0.0) {
-                                const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
-                                accept = (u_acc < (w_cand / Z_keep));
+                                const double p_draft = w_cand / Z_keep;
+                                if (use_q) {
+                                    if (p_draft >= sm.q_chosen) {
+                                        accept = true;
+                                    } else {
+                                        const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
+                                        accept = (u_acc * sm.q_chosen < p_draft);
+                                    }
+                                } else {
+                                    const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
+                                    accept = (u_acc < p_draft);
+                                }
                             }
                         }
                         if (accept) {
                             sm.out_tok   = draft_cand;
                             sm.out_acc   = 1u;
+                            sm.fast_done = 1u;
+                        } else if (use_q) {
+                            const double inv_z = (Z_keep > 0.0) ? (1.0 / Z_keep) : 0.0;
+                            double Z_res = 0.0;
+                            int32_t last_res = -1;
+                            for (uint32_t i = 0u; i < keep; ++i) {
+                                const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                const double pi = ((z >= -40.0f) ? (double)expf(z) : 0.0) * inv_z;
+                                const double qi = s21_lookup_q(sm.u.c.cand_id[i], sm);
+                                const double ri = (pi > qi) ? (pi - qi) : 0.0;
+                                if (ri > 0.0) { Z_res += ri; last_res = sm.u.c.cand_id[i]; }
+                            }
+                            const double u_corr = s21_philox_u01_f64(p.seed, ctr_corr);
+                            if (Z_res > 1e-12 && last_res >= 0) {
+                                const double target = u_corr * Z_res;
+                                double acc = 0.0;
+                                int32_t picked = last_res;
+                                for (uint32_t i = 0u; i < keep; ++i) {
+                                    const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                    const double pi = ((z >= -40.0f) ? (double)expf(z) : 0.0) * inv_z;
+                                    const double qi = s21_lookup_q(sm.u.c.cand_id[i], sm);
+                                    const double ri = (pi > qi) ? (pi - qi) : 0.0;
+                                    if (ri > 0.0) {
+                                        picked = sm.u.c.cand_id[i];
+                                        acc += ri;
+                                        if (acc > target) break;
+                                    }
+                                }
+                                sm.out_tok = picked;
+                            } else if (Z_keep > 0.0) {
+                                const double target = u_corr * Z_keep;
+                                double acc = 0.0;
+                                int32_t picked = sm.u.c.cand_id[keep - 1u];
+                                for (uint32_t i = 0u; i < keep; ++i) {
+                                    const float z = s21_centered_scaled(sm.u.c.cand_x[i], xmax, temp);
+                                    if (z >= -40.0f) acc += (double)expf(z);
+                                    if (acc > target) { picked = sm.u.c.cand_id[i]; break; }
+                                }
+                                sm.out_tok = picked;
+                            } else {
+                                sm.out_tok = sm.final_argmax;
+                            }
+                            sm.out_acc   = 0u;
                             sm.fast_done = 1u;
                         } else {
                             double Z_rem = 0.0;
@@ -14388,19 +15046,19 @@ static __device__ __forceinline__ void s21_eval_row(
         const float4 raw = full ? s21_load_quad_full(row, base, align_mode)
                                 : s21_load_quad_partial(row, base, V);
         const float4 q   = s21_apply_quad<APPLY_SOFTCAP>(raw, base, V, pv, full);
-        float tsum = 0.0f;
+        double tsum = 0.0;
         auto acc_f = [&](float x, uint32_t v) {
             float z;
             if (v < V && in_final_support(x, v, z)) {
                 if (SPEC_MODE && draft_cand >= 0 && (int32_t)v != draft_cand) my_has_other = 1u;
-                if (z >= -36.0f) tsum += expf(z);
+                if (z >= -36.0f) tsum += (double)expf(z);
             }
         };
         acc_f(q.x, base + 0u);
         acc_f(q.y, base + 1u);
         acc_f(q.z, base + 2u);
         acc_f(q.w, base + 3u);
-        my_fsum += (double)tsum;
+        my_fsum += tsum;
     }
 
     sm.u.r.thr_sum[tid] = my_fsum;
@@ -14411,6 +15069,8 @@ static __device__ __forceinline__ void s21_eval_row(
     if (tid == 0u) {
         double Z_S = 0.0;
         for (uint32_t t = 0u; t < S21_THREADS; ++t) Z_S += sm.u.r.thr_sum[t];
+        sm.use_q_res = 0u;
+        sm.z_s_saved = Z_S;
 
         bool decided = false;
         double sample_u = 0.0;
@@ -14426,13 +15086,24 @@ static __device__ __forceinline__ void s21_eval_row(
                     w_cand  = (zc >= -36.0f) ? (double)expf(zc) : 0.0;
                 }
             }
+            const bool use_q = (sm.q_keff > 0u);
             bool accept = false;
             if (cand_in) {
-                if (any_other == 0u) {
+                if (!use_q && any_other == 0u) {
                     accept = true;
                 } else if (Z_S > 0.0) {
-                    const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
-                    accept = (u_acc < (w_cand / Z_S));
+                    const double p_draft = w_cand / Z_S;
+                    if (use_q) {
+                        if (p_draft >= sm.q_chosen) {
+                            accept = true;
+                        } else {
+                            const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
+                            accept = (u_acc * sm.q_chosen < p_draft);
+                        }
+                    } else {
+                        const double u_acc = s21_philox_u01_f64(p.seed, ctr_accept);
+                        accept = (u_acc < p_draft);
+                    }
                 }
             }
             if (accept) {
@@ -14440,6 +15111,44 @@ static __device__ __forceinline__ void s21_eval_row(
                 sm.out_acc = 1u;
                 sm.win_tid = S21_THREADS;
                 decided = true;
+            } else if (use_q) {
+                sm.out_acc = 0u;
+                if (Z_S > 0.0) {
+                    double delta_total = 0.0;
+                    for (uint32_t j = 0u; j < sm.q_keff; ++j) {
+                        const int32_t qv_id = sm.q_id[j];
+                        if (qv_id >= 0 && (uint32_t)qv_id < V) {
+                            const float xq = pv.eval_scalar<APPLY_SOFTCAP>(row[(uint32_t)qv_id], (uint32_t)qv_id);
+                            float zq = 0.0f;
+                            if (in_final_support(xq, (uint32_t)qv_id, zq)) {
+                                const double wq = (zq >= -36.0f) ? (double)expf(zq) : 0.0;
+                                delta_total += fmin(wq, sm.q_norm[j] * Z_S);
+                            }
+                        }
+                    }
+                    const double Z_res_unnorm = fmax(0.0, Z_S - delta_total);
+                    if (Z_res_unnorm > 1e-12 * Z_S) {
+                        for (uint32_t j = 0u; j < sm.q_keff; ++j) {
+                            const int32_t qv_id = sm.q_id[j];
+                            if (qv_id >= 0 && (uint32_t)qv_id < V) {
+                                const float xq = pv.eval_scalar<APPLY_SOFTCAP>(row[(uint32_t)qv_id], (uint32_t)qv_id);
+                                float zq = 0.0f;
+                                if (in_final_support(xq, (uint32_t)qv_id, zq)) {
+                                    const double wq = (zq >= -36.0f) ? (double)expf(zq) : 0.0;
+                                    const double dw = fmin(wq, sm.q_norm[j] * Z_S);
+                                    const uint32_t qtid = ((uint32_t)qv_id >> 2) & (S21_THREADS - 1u);
+                                    sm.u.r.thr_sum[qtid] = fmax(0.0, sm.u.r.thr_sum[qtid] - dw);
+                                }
+                            }
+                        }
+                        double Z_recheck = 0.0;
+                        for (uint32_t t = 0u; t < S21_THREADS; ++t) Z_recheck += sm.u.r.thr_sum[t];
+                        Z_S = Z_recheck;
+                        sm.use_q_res = 1u;
+                    }
+                }
+                excl_tok = -1;
+                sample_u = s21_philox_u01_f64(p.seed, ctr_corr);
             } else {
                 sm.out_acc = 0u;
                 if (cand_in) {
@@ -14494,6 +15203,8 @@ static __device__ __forceinline__ void s21_eval_row(
     if (win_tid < S21_THREADS && tid == win_tid) {
         const double rem_target = sm.win_rem;
         const int32_t excl = sm.red_i[0];
+        const bool use_q_res = (SPEC_MODE && sm.use_q_res != 0u);
+        const double z_s_orig = sm.z_s_saved;
         double acc = 0.0;
         int32_t picked = sm.final_argmax;
         bool done = false;
@@ -14506,7 +15217,11 @@ static __device__ __forceinline__ void s21_eval_row(
                 if (done || v >= V || (int32_t)v == excl) return;
                 float z;
                 if (in_final_support(x, v, z)) {
-                    const double w = (z >= -36.0f) ? (double)expf(z) : 0.0;
+                    double w = (z >= -36.0f) ? (double)expf(z) : 0.0;
+                    if (use_q_res && w > 0.0) {
+                        const double qv = s21_lookup_q((int32_t)v, sm);
+                        if (qv > 0.0) w = fmax(0.0, w - qv * z_s_orig);
+                    }
                     if (w > 0.0) {
                         picked = (int32_t)v;
                         acc += w;
@@ -14649,7 +15364,7 @@ static __global__ void __launch_bounds__(S21_THREADS, 2) k_s21_sample_logits_gpu
     }
 
     const float* row = logits + (size_t)b * V;
-    s21_eval_row<APPLY_SOFTCAP, false>(row, V, p, pv, -1, p.counter, p.counter, sm);
+    s21_eval_row<APPLY_SOFTCAP, false>(row, V, p, pv, -1, nullptr, p.counter, p.counter, sm);
 
     if (threadIdx.x == 0u) {
         const int32_t tok = sm.out_tok;
@@ -14700,6 +15415,8 @@ static __global__ void __launch_bounds__(S21_THREADS, 2) k_s21_spec_eval_rows(
     const uint32_t* __restrict__ max_emit,
     const uint32_t* __restrict__ presence_bits,
     uint32_t words_per_slot,
+    const Ink2DraftDist* __restrict__ draft_dists,
+    uint32_t draft_dist_stride,
     uint32_t K_ver,
     uint32_t V)
 {
@@ -14721,6 +15438,14 @@ static __global__ void __launch_bounds__(S21_THREADS, 2) k_s21_spec_eval_rows(
     const Ink2GpuSamplingParam p = params[b];
     const int32_t* d_row = draft_toks + (size_t)b * draft_stride;
     const int32_t  cand  = is_bonus ? -1 : d_row[k + 1u];
+
+    const Ink2DraftDist* q_dist = nullptr;
+    if (draft_dists != nullptr && !is_bonus && !s21_is_greedy(p)) {
+        const bool in_stride = (draft_dist_stride > 0u) ? (k < draft_dist_stride) : (b == 0u);
+        if (in_stride) {
+            q_dist = draft_dists + (size_t)b * draft_dist_stride + k;
+        }
+    }
 
     const bool has_pen = isfinite(p.presence_penalty) && (p.presence_penalty != 0.0f);
     const uint32_t n_wave = (has_pen && k > 0u) ? ((k < 16u) ? k : 15u) : 0u;
@@ -14752,7 +15477,7 @@ static __global__ void __launch_bounds__(S21_THREADS, 2) k_s21_spec_eval_rows(
     const uint64_t ctr_corr   = ctr_accept + 1ull;
     const float* row = logits + (size_t)r * V;
 
-    s21_eval_row<APPLY_SOFTCAP, true>(row, V, p, pv, cand, ctr_accept, ctr_corr, sm);
+    s21_eval_row<APPLY_SOFTCAP, true>(row, V, p, pv, cand, q_dist, ctr_accept, ctr_corr, sm);
 
     if (threadIdx.x == 0u) {
         g_s21_spec_row_tok[r] = sm.out_tok;
@@ -14771,7 +15496,9 @@ static __global__ void __launch_bounds__(32) k_s21_spec_finalize_mixed(
     uint32_t* __restrict__ total_drafted_acc,
     uint32_t B,
     uint32_t K_ver,
-    uint32_t V)
+    uint32_t V,
+    int32_t eos_token_id,
+    uint32_t ignore_eos_mask)
 {
     const uint32_t lane = threadIdx.x;
     uint32_t sum_checked  = 0u;
@@ -14786,10 +15513,12 @@ static __global__ void __launch_bounds__(32) k_s21_spec_finalize_mixed(
         if (limit < 1u) limit = 1u;
 
         const uint32_t checked = limit - 1u;
+        const bool slot_ignore_eos = ((b < 32u) && (((ignore_eos_mask >> b) & 1u) != 0u));
         const uint32_t r_base  = b * K_ver;
         int32_t* o_row = out_tokens + (size_t)b * out_stride;
 
         uint32_t accepted    = 0u;
+        uint32_t checked_eff = checked;
         uint32_t emit_len    = 0u;
         bool     matched_all = true;
 
@@ -14798,6 +15527,12 @@ static __global__ void __launch_bounds__(32) k_s21_spec_finalize_mixed(
             o_row[k] = tok;
             if (g_s21_spec_row_acc[r_base + k] != 0u) {
                 ++accepted;
+                if (!slot_ignore_eos && eos_token_id >= 0 && tok == eos_token_id) {
+                    checked_eff = k + 1u;
+                    emit_len    = k + 1u;
+                    matched_all = false;
+                    break;
+                }
             } else {
                 emit_len    = k + 1u;
                 matched_all = false;
@@ -14826,7 +15561,7 @@ static __global__ void __launch_bounds__(32) k_s21_spec_finalize_mixed(
             }
         }
 
-        sum_checked  += checked;
+        sum_checked  += checked_eff;
         sum_accepted += accepted;
     }
 
@@ -14858,7 +15593,11 @@ void launch_spec_accept_mixed_gpu(const float* d_logits,
                                   uint32_t K_ver,
                                   uint32_t V,
                                   bool apply_softcap,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream,
+                                  const Ink2DraftDist* d_draft_dists,
+                                  uint32_t draft_dist_stride,
+                                  int32_t eos_token_id,
+                                  uint32_t ignore_eos_mask) {
     if (!d_logits || !d_draft_toks || !d_params || !d_out_tokens || !d_accept_lens ||
         B == 0u || K_ver == 0u || V == 0u || (size_t)B * K_ver > S21_SPEC_MAX_ROWS) {
         return;
@@ -14871,16 +15610,16 @@ void launch_spec_accept_mixed_gpu(const float* d_logits,
     if (apply_softcap) {
         k_s21_spec_eval_rows<true><<<total_rows, S21_THREADS, 0, stream>>>(
             d_logits, d_draft_toks, draft_stride, d_params, d_max_emit,
-            d_presence_bits, words_per_slot, K_ver, V);
+            d_presence_bits, words_per_slot, d_draft_dists, draft_dist_stride, K_ver, V);
     } else {
         k_s21_spec_eval_rows<false><<<total_rows, S21_THREADS, 0, stream>>>(
             d_logits, d_draft_toks, draft_stride, d_params, d_max_emit,
-            d_presence_bits, words_per_slot, K_ver, V);
+            d_presence_bits, words_per_slot, d_draft_dists, draft_dist_stride, K_ver, V);
     }
     k_s21_spec_finalize_mixed<<<1, 32, 0, stream>>>(
         d_params, d_max_emit, d_presence_bits, words_per_slot,
         d_out_tokens, out_stride, d_accept_lens, d_total_drafted_acc,
-        B, K_ver, V);
+        B, K_ver, V, eos_token_id, ignore_eos_mask);
 }
 
 /* --- 21D. Zero-Overhead Runtime .svec Activation Steering Kernels (288 threads = 9 warps, H=2304 exact) --- */

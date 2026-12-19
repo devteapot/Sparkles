@@ -9,6 +9,7 @@ INK2_ENGINE := $(BUILD_DIR)/inkling2_engine
 
 INK2_HOST_HEADERS := \
 	src/core/sparkles_types.h \
+	src/core/vmm_slab.h \
 	src/sparkles_json.h \
 	$(INK2_DIR)/inkling2_config.h \
 	$(INK2_DIR)/inkling2_kernels.h \

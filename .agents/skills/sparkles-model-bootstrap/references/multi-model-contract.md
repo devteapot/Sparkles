@@ -1,6 +1,6 @@
 # Multi-model plugin contract
 
-Sparkles keeps zero generic abstractions on the CUDA hot path. Each model owns its compile-time specialized kernels, memory layout, CUDA Graphs, and speculative drafter inside `src/models/<slug>/`. The shared serving shell (`src/sparkles_scheduler.{h,cpp}`, `src/sparkles_server.cpp`) compiles with `-Isrc` only and never includes any model header. See [../../../../docs/MULTI_MODEL_ARCHITECTURE.md](../../../../docs/MULTI_MODEL_ARCHITECTURE.md) for the full design.
+Sparkles keeps zero generic abstractions on the CUDA hot path. Each model owns its compile-time specialized kernels, memory layout, CUDA Graphs, and speculative drafter inside `src/models/<slug>/`. The shared serving shell (`src/sparkles_scheduler.{h,cpp}`, `src/sparkles_server.cpp`) compiles with `-Isrc` only and never includes any model header. See [../../../../docs/ARCHITECTURE.md](../../../../docs/ARCHITECTURE.md) for the full design.
 
 ## 1. Lean directory layout (`src/models/<slug>/`)
 

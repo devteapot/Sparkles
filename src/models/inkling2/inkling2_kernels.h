@@ -1314,7 +1314,9 @@ void launch_attn_full_verify_batch_k_fp8_g32(const __nv_bfloat16* d_q,          
                                              cudaStream_t stream);
 
 /* Zero-sync 1-CTA on-device greedy speculative acceptance kernel (B=1 K<=16 or B<=32 K in {4, 8}).
- * Emits 1..min(K_ver, max_emit[b]) tokens per slot without stripping EOS. */
+ * Emits 1..min(K_ver, max_emit[b]) tokens per slot, truncating right at eos_token_id when
+ * eos_token_id >= 0 and slot b is not masked in ignore_eos_mask (so EOS is the final emitted
+ * token and all state commits roll back cleanly to the exact pre-EOS position). */
 void launch_spec_accept_greedy_k(const int32_t* d_draft_toks,      /* [B * draft_stride], row b has [anchor, d0..d_{K-2}] */
                                  uint32_t draft_stride,            /* 8 for batch, 16 for slot0 K<=16 */
                                  const int32_t* d_target_argmax,   /* [B * K_ver], row b has target argmax at pos+0..pos+K_ver-1 */
@@ -1325,15 +1327,29 @@ void launch_spec_accept_greedy_k(const int32_t* d_draft_toks,      /* [B * draft
                                  uint32_t* d_total_drafted_acc,    /* [2] optional: [0]=sum(checked_drafts), [1]=sum(accepted_drafts) */
                                  uint32_t B,
                                  uint32_t K_ver,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream,
+                                 int32_t eos_token_id = -1,
+                                 uint32_t ignore_eos_mask = 0u);
 
 /* ============================================================================
  * 21. Zero-D2H GPU Stochastic + Presence-Penalty Sampler, Mixed Batch
  *     Speculative Rejection, and Runtime .svec Activation Steering Kernels
  * ============================================================================ */
 
-static constexpr uint32_t INK2_PRESENCE_WORDS = (INK2_VOCAB_UNPADDED + 31u) / 32u; /* 6252 uint32_t words */
-static constexpr uint32_t INK2_STEER_MAX_VECS = 8u; /* matches sparkles::SVEC_MAX_VECTORS */
+static constexpr uint32_t INK2_PRESENCE_WORDS  = (INK2_VOCAB_UNPADDED + 31u) / 32u; /* 6252 uint32_t words */
+static constexpr uint32_t INK2_STEER_MAX_VECS  = 8u; /* matches sparkles::SVEC_MAX_VECTORS */
+static constexpr uint32_t INK2_LEVIATHAN_MAX_K = 20u;
+
+/* Exact compact Top-Kd (Kd <= 20) draft proposal distribution for lossless Leviathan rejection.
+ * When k_eff == 0 (or d_draft_dists == nullptr), target verification uses the point-mass path. */
+struct Ink2DraftDist {
+    int32_t  cand_id[INK2_LEVIATHAN_MAX_K];
+    float    cand_prob[INK2_LEVIATHAN_MAX_K];
+    uint32_t k_eff;
+    int32_t  chosen_tok;
+    float    chosen_prob;
+    uint32_t _pad;
+};
 
 /* Per-slot GPU sampling parameters (48-byte POD, CUDA-Graph safe) */
 struct Ink2GpuSamplingParam {
@@ -1382,6 +1398,8 @@ void launch_sample_logits_gpu(const float* d_logits,               /* [B, V] */
 /* 21C. Zero-D2H GPU Mixed Speculative Acceptance & Rejection (B in [1..32], K_ver in [1..16]).
  * Supports heterogeneous greedy + stochastic rows, softcap, reply presence bitset + progressive
  * wave-accepted presence, Philox-4x32-10 (counter+2k accept, counter+2k+1 residual, counter+2*checked bonus),
+ * optional exact lossless Leviathan rejection against compact Top-Kd draft distributions
+ * (slot b, draft step s at d_draft_dists[(size_t)b * draft_dist_stride + s]),
  * and writes wave totals [0]=sum(checked), [1]=sum(accepted) matching launch_spec_accept_greedy_k.
  * Updates d_presence_bits[slot_id] ONLY for emitted tokens (never rejected drafts). */
 void launch_spec_accept_mixed_gpu(const float* d_logits,               /* [B * K_ver, V] */
@@ -1399,7 +1417,11 @@ void launch_spec_accept_mixed_gpu(const float* d_logits,               /* [B * K
                                   uint32_t K_ver,
                                   uint32_t V,
                                   bool apply_softcap,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  const Ink2DraftDist* d_draft_dists = nullptr,
+                                  uint32_t draft_dist_stride = 0u,
+                                  int32_t eos_token_id = -1,
+                                  uint32_t ignore_eos_mask = 0u);
 
 /* 21D. Zero-Overhead Runtime .svec Activation Steering Kernels (matches src/core/steering_svec.h) */
 struct alignas(16) Ink2SlotSteeringDev {

@@ -465,6 +465,18 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
                                 int32_t* next_token_out,
                                 bool init_spec_slot0 = false);
 
+/* Chunked teacher-forced prompt logprob prefill (exact FP32 log-softmax via micro-batched d_logits). */
+bool qwen4_engine_prefill_chunk_logprobs(Qwen4Engine* eng,
+                                         uint32_t sess,
+                                         const int32_t* tokens,
+                                         uint32_t T,
+                                         const int32_t* target_next_tokens,
+                                         float* out_logprobs,
+                                         bool compute_next_token,
+                                         const Qwen4SamplingParams* sampling,
+                                         int32_t* next_token_out,
+                                         float* out_next_token_logprob = nullptr);
+
 using Qwen4RaggedChunkItem = sparkles::RaggedChunkItem;
 
 /* Ragged multi-request chunked prefill packing multiple active PREFILLING slots up to T_cap
@@ -502,7 +514,8 @@ bool qwen4_engine_decode_slots_mtp(Qwen4Engine* eng,
                                    uint64_t* out_accepted = nullptr,
                                    const Qwen4SamplingParams* sampling_params = nullptr,
                                    uint32_t kd_override = 0u,
-                                   uint32_t* out_used_kd = nullptr);
+                                   uint32_t* out_used_kd = nullptr,
+                                   const uint8_t* ignore_eos_mask = nullptr);
 
 bool qwen4_engine_decode_slots_mtp1(Qwen4Engine* eng,
                                     uint32_t B,
@@ -530,7 +543,8 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
                                        uint64_t* out_drafted = nullptr,
                                        uint64_t* out_accepted = nullptr,
                                        bool* out_ran_df_verify = nullptr,
-                                       const Qwen4SamplingParams* sampling_params = nullptr);
+                                       const Qwen4SamplingParams* sampling_params = nullptr,
+                                       const uint8_t* ignore_eos_mask = nullptr);
 
 /* Single-user lossless speculative step on slot 0 (DFlash2 / SuffixIndex / MTP).
  * Supports both greedy (sampling == nullptr or T <= 0) and exact stochastic rejection sampling (T > 0). */
@@ -542,7 +556,8 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                                   std::vector<int32_t>& emitted_out,
                                   uint64_t* out_drafted = nullptr,
                                   uint64_t* out_accepted = nullptr,
-                                  const Qwen4SamplingParams* sampling = nullptr);
+                                  const Qwen4SamplingParams* sampling = nullptr,
+                                  bool ignore_eos = false);
 
 void qwen4_engine_suffix_reset(Qwen4Engine* eng);
 void qwen4_engine_suffix_observe(Qwen4Engine* eng, int start_pos, const int32_t* tokens, uint32_t n);

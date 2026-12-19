@@ -33,6 +33,24 @@ compute-sanitizer --tool synccheck --error-exitcode 1 ./build/test_<slug>_parity
 compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 1 ./build/test_<slug>_parity
 ```
 
+### UMA-safe `racecheck` rule on 119.6 GiB GB10
+
+Never run unfiltered `compute-sanitizer --tool racecheck` on full resident multi-10B weights on GB10 (`119.6 GiB` UMA). Resident weights of `40+ GiB` plus `75+ GiB` of `racecheck` shared-memory shadow tracking tables exceed total unified RAM and trigger the Linux OOM killer.
+
+Keep peak UMA below `80 GiB` with two bounded modes:
+
+1. **Synthetic unit tests (`< 2 GiB` UMA).** Run full unfiltered `racecheck` on small-weight binaries: `build/test_engine_parity`, `build/test_serving_engine`, and `build/test_<slug>_parity`.
+2. **Real model weights.** To cover a specific new or modified kernel in `build/<slug>_engine`, filter with `--kernel-name kns=<kernel_substr>`. Pair the filter with short context and decode lengths (`--max-ctx 2048`, `--prefill-chunk 512`, and `--max-tokens` from `1` to `8`, plus disk offload flags such as `--ple-disk` when supported) so peak UMA stays below `80 GiB`:
+
+```bash
+compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 1 \
+  --kernel-name kns=<kernel_substr> \
+  ./build/<slug>_engine --model <canonical_model_path> \
+  --max-ctx 2048 --prefill-chunk 512 --max-tokens 8 --token-ids 1,2,3,4
+```
+
+For Qwen4-35B-A3B on GB10, also pass `--ple-fp8-file models/qwen4_ple_fp8.bin --ple-disk --kv-nvfp4 --indexer-fp8 --gdn-state-bf16` as shown in [../../../../docs/TESTING.md](../../../../docs/TESTING.md).
+
 Release acceptance requires `0` errors, `0` leaked bytes, and `0` shared-memory race hazards. See [../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md](../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md) for triage workflows.
 
 ## 3. FP32 exact layer-probe parity diagnostics
@@ -111,8 +129,9 @@ Verify live serving and long-context invariants under the GPU lock:
 
 1. Run `python3 tests/test_<slug>_serving.py` (chat SSE, prefix cache, disk KV restart parity, concurrency, tool calling) and `python3 tests/test_<slug>_vision_e2e.py` if multimodal.
 2. Run `opencode_stress` (burst, `128K`, `256K+`) via [../../verify-sparkles-serving/SKILL.md](../../verify-sparkles-serving/SKILL.md). Confirm `lazy_graph_captures == 0`, `0` HTTP 5xx responses, `0` tool-call JSON parse errors, `100%` needle retrieval, and clean `SIGTERM` exit code `0`.
-3. Run `make test-cpu` to confirm zero regressions in CPU unit tests and self-tests.
-4. Run the repository hygiene and leak scan before any commit or push (checks for host-local home paths, workspace metadata paths, local file URIs, internal launcher URIs, and hardcoded GPU lock helper paths):
+3. Run `make test-cpu` to confirm zero regressions in CPU unit tests, C11 CLI tests, self-tests, and `tests/test_docs_hygiene.py`.
+4. Enforce the replace-only `README.md` policy on every doc update. Overwrite stale headline metrics in place and never append kernel symbols, register counts, wave or sprint labels, or delta clauses (`+X% vs W...`). Deep sweeps and wave history belong exclusively in `docs/BENCHMARKS.md` and `docs/ARCHITECTURE.md`. `tests/test_docs_hygiene.py` enforces `README.md` limits (`<= 8,500 B`, `<= 150` lines, max prose line `480` chars, max table row `420` chars), forbids wave and kernel sprawl, verifies relative markdown links across `README.md`, `docs/*.md`, and `.agents/skills/**/*.md`, and blocks local path leaks.
+5. Run the repository hygiene and leak scan before any commit or push (checks for host-local home paths, workspace metadata paths, local file URIs, internal launcher URIs, and hardcoded GPU lock helper paths):
 
 ```bash
 git grep -n -E "[/]home[/]|[.]t3[/]|file[:]//|mcp[:]launch[:]|/tmp/sparkles_gpu_ctl[.]py" -- \
