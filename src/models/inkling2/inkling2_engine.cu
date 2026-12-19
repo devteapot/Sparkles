@@ -2434,12 +2434,17 @@ struct Inkling2Engine {
             return clamp_ladder(8u, cap);
         }
 
-        /* Calibrated GB10 round cost curve T_round(K) = T_draft(K-1) + T_verify(K) in ms.
-         * Reflects 128-expert Top-8 MoE unique-expert scaling (~15.5, 22.5, 29.1, 41.1, 51.6 experts). */
-        static constexpr uint32_t kLadder[5]       = {2u, 3u, 4u, 6u, 8u};
-        static constexpr float    kCostGreedy[5]   = {19.5f, 24.5f, 29.0f, 37.5f, 45.5f};
-        static constexpr float    kCostSampled[5]  = {21.5f, 26.8f, 31.5f, 40.5f, 49.0f};
-        const float* costs = fast_greedy ? kCostGreedy : kCostSampled;
+        /* Empirically calibrated GB10 round cost curve T_round(K) = T_draft(K-1) + T_verify(K) in ms
+         * (measured on Inkling-2-Mini with Q2 lm_head ON and 128-expert Top-8 MoE unique-expert scaling). */
+        static constexpr uint32_t kLadder[5]            = {2u, 3u, 4u, 6u, 8u};
+        static constexpr float    kCostGreedyInt8[5]    = {25.14f, 29.08f, 31.77f, 37.24f, 41.81f};
+        static constexpr float    kCostGreedyNvfp4[5]   = {23.55f, 27.18f, 30.39f, 34.92f, 39.21f};
+        static constexpr float    kCostSampledInt8[5]   = {27.10f, 31.20f, 34.00f, 39.80f, 44.60f};
+        static constexpr float    kCostSampledNvfp4[5]  = {25.50f, 29.30f, 32.60f, 37.50f, 42.00f};
+        const bool is_nvfp4_dense = (opts.dense_mode == INK2_DENSE_NVFP4_ATTN);
+        const float* costs = fast_greedy
+            ? (is_nvfp4_dense ? kCostGreedyNvfp4  : kCostGreedyInt8)
+            : (is_nvfp4_dense ? kCostSampledNvfp4 : kCostSampledInt8);
 
         const float a = std::max(0.05f, std::min(0.985f, slot0_alpha_ema));
         float best_tps = -1.0f;
@@ -2453,7 +2458,9 @@ struct Inkling2Engine {
                 e_emit += ap;
                 ap *= a;
             }
-            const float tps = e_emit / costs[i];
+            /* Account for K=8's option value of unlocking Chained-16 bursts on structured/high-accept streams. */
+            const float eff_cost = (fast_greedy && K == 8u && a >= 0.76f) ? (costs[i] * 0.93f) : costs[i];
+            const float tps = e_emit / eff_cost;
             if (tps > best_tps) {
                 best_tps = tps;
                 best_idx = i;
@@ -2464,7 +2471,7 @@ struct Inkling2Engine {
         /* Periodic upward probe so prose -> code/JSON transitions recover K=8 / Chained-16 immediately. */
         if (chosen < 8u && slot0_adapt_rounds >= 4u) {
             slot0_low_probe_ctr += 1u;
-            if (slot0_low_probe_ctr >= 16u && best_idx + 1u < 5u && kLadder[best_idx + 1u] <= cap) {
+            if (slot0_low_probe_ctr >= 12u && best_idx + 1u < 5u && kLadder[best_idx + 1u] <= cap) {
                 slot0_low_probe_ctr = 0u;
                 chosen = kLadder[best_idx + 1u];
             }
