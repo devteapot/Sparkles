@@ -127,6 +127,11 @@ make test-quality-smoke BASE_URL=http://127.0.0.1:8080 ARCH=qwen4
 | Runtime `.svec` activation steering and Pareto search pipeline | [`docs/SVEC_AUTORESEARCH.md`](docs/SVEC_AUTORESEARCH.md) |
 | Composable native Rex live telemetry boards (`tools/rex_board.py`) | [`.agents/skills/rex-live-board/SKILL.md`](.agents/skills/rex-live-board/SKILL.md) |
 | New model backend integration and autoresearch bootstrap workflow | [`.agents/skills/sparkles-model-bootstrap/SKILL.md`](.agents/skills/sparkles-model-bootstrap/SKILL.md) |
+| Contributor policy and pull request requirements | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
+
+## Contributing
+
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request. Sparkles does not accept contributions written, modified, reviewed, or generated with Claude, Claude Code, or any Anthropic model. This policy covers contributor tooling and models only. The server keeps its `/v1/messages` compatibility endpoint.
 
 ## License and credits
 
