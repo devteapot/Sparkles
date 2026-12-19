@@ -215,7 +215,7 @@ endif
 test-vectors: $(if $(filter inkling2,$(ARCH)),$(INK2_ENGINE),$(if $(filter m5,$(ARCH)),$(M5_ENGINE),$(if $(filter glimmer,$(ARCH)),$(GLIMMER_ENGINE),$(ENGINE))))
 	$(PYTHON) tests/test_logprob_vectors.py --verify --arch $(ARCH) \
 	  --model $(if $(MODEL),$(MODEL),$(if $(filter inkling2,$(ARCH)),$(INKLING2_MODEL),$(if $(filter m5,$(ARCH)),$(M5_MODEL),$(if $(filter glimmer,$(ARCH)),$(GLIMMER_MODEL),$(CANONICAL_MODEL))))) \
-	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args "$(if $(filter inkling2,$(ARCH)),$(INK2_VEC_FLAGS),$(if $(filter m5,$(ARCH)),$(M5_VEC_FLAGS),$(if $(filter glimmer,$(ARCH)),$(GLIMMER_VEC_FLAGS),$(QWEN4_VEC_FLAGS))))")
+	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args="$(if $(filter inkling2,$(ARCH)),$(INK2_VEC_FLAGS),$(if $(filter m5,$(ARCH)),$(M5_VEC_FLAGS),$(if $(filter glimmer,$(ARCH)),$(GLIMMER_VEC_FLAGS),$(QWEN4_VEC_FLAGS))))")
 
 test-vectors-qwen4: $(ENGINE)
 	$(PYTHON) tests/test_logprob_vectors.py --verify --arch qwen4 \
@@ -235,7 +235,7 @@ test-vectors-m5: $(M5_ENGINE)
 test-vectors-glimmer: $(GLIMMER_ENGINE)
 	$(PYTHON) tests/test_logprob_vectors.py --verify --arch glimmer \
 	  --model $(if $(MODEL),$(MODEL),$(GLIMMER_MODEL)) \
-	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args "$(GLIMMER_VEC_FLAGS)")
+	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args="$(GLIMMER_VEC_FLAGS)")
 
 test-quality-smoke:
 	$(PYTHON) tools/eval_suite.py --suite hard-smoke --server-url $(BASE_URL) --arch $(ARCH) $(EVAL_ARGS)
