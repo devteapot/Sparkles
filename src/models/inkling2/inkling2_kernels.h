@@ -85,6 +85,28 @@ void launch_message_gate_apply(const float* d_h,
                                uint32_t M,
                                cudaStream_t stream);
 
+/* Track 12D Fused Prefill MessageGate:
+ *   - launch_message_gate_prep_down_prefill: single-pass RMSNorm([h; m]) + c.down ([64, 4608]) -> d_z [M, 64]
+ *     (1 CTA owns all N=64 cols per BM tokens -> reads h & m ONCE from DRAM, zero d_cat_normed!)
+ *   - launch_message_gate_apply_rmsnorm: Ozaki BF16-TC forget/gain apply + exact FP32 RMSNorm -> out_bf16 [M, H]
+ *     (eliminates FP32 d_gate_out DRAM write + read completely!) */
+void launch_message_gate_prep_down_prefill(const float* d_h,
+                                           const float* d_m,
+                                           const __nv_bfloat16* d_w_down, /* [64, 4608] BF16 */
+                                           float* d_z,                    /* [M, 64] FP32 */
+                                           uint32_t M,
+                                           cudaStream_t stream);
+
+void launch_message_gate_apply_rmsnorm(const float* d_h,
+                                       const float* d_m,
+                                       const float* d_z,                /* [M, 64] FP32 */
+                                       const __nv_bfloat16* d_w_forget, /* [H, 64] BF16 */
+                                       const __nv_bfloat16* d_w_gain,   /* [H, 64] BF16 */
+                                       const __nv_bfloat16* d_rms_w,    /* [H] BF16 */
+                                       __nv_bfloat16* d_out_bf16,       /* [M, H] BF16 */
+                                       uint32_t M,
+                                       cudaStream_t stream);
+
 /* 4. RMSNorm: in[M, H] (FP32 or BF16) * w[H] (BF16) -> out[M, H] (BF16) */
 void launch_rmsnorm_f32_to_bf16(const float* d_in,
                                 const __nv_bfloat16* d_w,
@@ -1468,6 +1490,79 @@ void launch_svec_steer_f32(float* d_h,                             /* [M, INK2_H
                            bool is_attn,                           /* false = FFN hook, true = Attn hook */
                            uint32_t M,
                            cudaStream_t stream);
+
+/* ============================================================================
+ * 22. Track 12D On-the-Fly Fused Relative-Logit Prefill Attention (M >= 16)
+ *     Computes dot16(r_ready[q, h], rel_proj[:, dist]) inside Q@K^T score
+ *     accumulation, skipping launch_rel_logits & 192 MiB d_rel_logits DRAM R/W!
+ * ============================================================================ */
+void launch_attn_sliding_prefill_fused_rel(const __nv_bfloat16* d_q,          /* [M, 24, 128] */
+                                           const __nv_bfloat16* d_ring_k,     /* [max_batch, 40, 1024, 8, 128] */
+                                           const __nv_bfloat16* d_ring_v,
+                                           const __nv_bfloat16* d_chunk_k,    /* [M, 8, 128] normalized */
+                                           const __nv_bfloat16* d_chunk_v,    /* [M, 8, 128] normalized */
+                                           uint32_t swa_idx,
+                                           uint32_t sess,
+                                           uint32_t start_pos,
+                                           const __nv_bfloat16* d_r_ready,    /* [M, 24, 16] */
+                                           const __nv_bfloat16* d_rel_proj,   /* [16, 1024] */
+                                           const float* d_sinks,              /* [M, 24] */
+                                           const __nv_bfloat16* d_gate,       /* [M, 3072] */
+                                           __nv_bfloat16* d_out,              /* [M, 3072] (gated!) */
+                                           uint32_t M,
+                                           cudaStream_t stream);
+
+void launch_attn_sliding_prefill_fp8_g32_fused_rel(const __nv_bfloat16* d_q,          /* [M, 24, 128] */
+                                                   const __nv_fp8_e4m3* d_ring_k_fp8, /* [max_batch, 40, 1024, 8, 128] */
+                                                   const __nv_fp8_e4m3* d_ring_v_fp8,
+                                                   const __half* d_ring_k_scale,      /* [max_batch, 40, 1024, 8, 4] */
+                                                   const __half* d_ring_v_scale,
+                                                   const __nv_bfloat16* d_chunk_k,    /* [M, 8, 128] normalized */
+                                                   const __nv_bfloat16* d_chunk_v,    /* [M, 8, 128] normalized */
+                                                   uint32_t swa_idx,
+                                                   uint32_t sess,
+                                                   uint32_t start_pos,
+                                                   const __nv_bfloat16* d_r_ready,    /* [M, 24, 16] */
+                                                   const __nv_bfloat16* d_rel_proj,   /* [16, 1024] */
+                                                   const float* d_sinks,              /* [M, 24] */
+                                                   const __nv_bfloat16* d_gate,       /* [M, 3072] */
+                                                   __nv_bfloat16* d_out,              /* [M, 3072] (gated!) */
+                                                   uint32_t M,
+                                                   cudaStream_t stream);
+
+void launch_attn_full_prefill_fused_rel(const __nv_bfloat16* d_q,             /* [M, 24, 128] */
+                                        const __nv_bfloat16* d_pool_k,        /* [num_pages, 8_full, 16, 8, 128] */
+                                        const __nv_bfloat16* d_pool_v,
+                                        uint32_t full_idx,
+                                        const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                                        uint32_t max_pages_per_seq,
+                                        const __nv_bfloat16* d_r_ready,       /* [M, 24, 16] */
+                                        const __nv_bfloat16* d_rel_proj,      /* [16, 1024] */
+                                        const float* d_sinks,                 /* [M, 24] */
+                                        const __nv_bfloat16* d_gate,          /* [M, 3072] */
+                                        const uint32_t* d_slot_ids,           /* [M] (or nullptr -> slot0) */
+                                        const uint32_t* d_pos,                /* [M] */
+                                        __nv_bfloat16* d_out,                 /* [M, 3072] (gated!) */
+                                        uint32_t M,
+                                        cudaStream_t stream);
+
+void launch_attn_full_prefill_fp8_g32_fused_rel(const __nv_bfloat16* d_q,             /* [M, 24, 128] */
+                                                const __nv_fp8_e4m3* d_pool_k_fp8,    /* [num_pages, 8_full, 16, 8, 128] */
+                                                const __nv_fp8_e4m3* d_pool_v_fp8,
+                                                const __half* d_pool_k_scale,         /* [num_pages, 8_full, 16, 8, 4] */
+                                                const __half* d_pool_v_scale,
+                                                uint32_t full_idx,
+                                                const int32_t* d_page_tables,         /* [max_batch, max_pages_per_seq] */
+                                                uint32_t max_pages_per_seq,
+                                                const __nv_bfloat16* d_r_ready,       /* [M, 24, 16] */
+                                                const __nv_bfloat16* d_rel_proj,      /* [16, 1024] */
+                                                const float* d_sinks,                 /* [M, 24] */
+                                                const __nv_bfloat16* d_gate,          /* [M, 3072] */
+                                                const uint32_t* d_slot_ids,           /* [M] (or nullptr -> slot0) */
+                                                const uint32_t* d_pos,                /* [M] */
+                                                __nv_bfloat16* d_out,                 /* [M, 3072] (gated!) */
+                                                uint32_t M,
+                                                cudaStream_t stream);
 
 } /* namespace ink2 */
 } /* namespace sparkles */
