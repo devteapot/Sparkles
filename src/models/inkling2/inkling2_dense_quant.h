@@ -339,6 +339,67 @@ static inline bool ink2_prefer_nvfp4_2term_prefill(uint32_t M, uint32_t N, uint3
     return M >= INK2_DENSE_NVFP4_2TERM_MIN_M && ((N & 127u) == 0u) && ((K & 127u) == 0u);
 }
 
+/* 7D. Native SM121 Early-TMA MXFP8 (OMMA.SF.16832, block-32 UE8M0) Dense Prefill
+ *     for INT8 blk-128 & FP8 per-row weights (Quant-Once on X + L2-hot on-the-fly W -> MXFP8 + L2 discard). */
+bool ink2_dense_prefill_want_mxfp8();
+
+size_t ink2_mxfp8_dense_act_bytes(uint32_t M, uint32_t K);
+
+bool launch_mxfp8_quant_act(const __nv_bfloat16* d_x,
+                            uint8_t* d_act_scratch,
+                            uint32_t* d_bn_done,
+                            uint32_t M, uint32_t K,
+                            cudaStream_t stream);
+
+bool launch_int8_dense_prefill_mxfp8_prequant(uint8_t* d_act_scratch,
+                                              void* d_w_scratch,
+                                              const DenseInt8Weight& w,
+                                              __nv_bfloat16* d_y,
+                                              uint32_t* d_bn_done,
+                                              uint32_t M,
+                                              bool discard_x_l2,
+                                              bool stream_y_cs,
+                                              cudaStream_t stream);
+
+bool launch_int8_dense_prefill_mxfp8(const __nv_bfloat16* d_x,
+                                     uint8_t* d_act_scratch,
+                                     void* d_w_scratch,
+                                     const DenseInt8Weight& w,
+                                     __nv_bfloat16* d_y,
+                                     uint32_t* d_bn_done,
+                                     uint32_t M,
+                                     bool discard_x_l2,
+                                     bool stream_y_cs,
+                                     cudaStream_t stream);
+
+bool launch_fp8_dense_prefill_mxfp8_prequant(uint8_t* d_act_scratch,
+                                             void* d_w_scratch,
+                                             const DenseFp8Weight& w,
+                                             __nv_bfloat16* d_y,
+                                             uint32_t* d_bn_done,
+                                             uint32_t M,
+                                             bool discard_x_l2,
+                                             bool stream_y_cs,
+                                             cudaStream_t stream);
+
+bool launch_fp8_dense_prefill_mxfp8(const __nv_bfloat16* d_x,
+                                    uint8_t* d_act_scratch,
+                                    void* d_w_scratch,
+                                    const DenseFp8Weight& w,
+                                    __nv_bfloat16* d_y,
+                                    uint32_t* d_bn_done,
+                                    uint32_t M,
+                                    bool discard_x_l2,
+                                    bool stream_y_cs,
+                                    cudaStream_t stream);
+
+static constexpr uint32_t INK2_DENSE_MXFP8_MIN_M      = 256u;
+static constexpr uint32_t INK2_DENSE_MXFP8_ATTN_MIN_M = 512u;
+
+static inline bool ink2_prefer_mxfp8_dense_prefill(uint32_t M, uint32_t N, uint32_t K) {
+    return M >= INK2_DENSE_MXFP8_MIN_M && ((N & 127u) == 0u) && ((K & 127u) == 0u);
+}
+
 /* 8. Empirical GB10 SM121 Direct-TC vs Dequant+cuBLAS Crossover Predicates (Sprint 7B):
  *    - FP8:  Direct SM121 BF16-TC (BN=64, BM=128, LDG.256, 2-stage cp.async) beats dequant+cuBLAS
  *            across M <= 1024 on QKVRSG (1.29x @ M=1024) & O_proj (1.48x @ M=1024), and M <= 256 on K/V (N=1024).
