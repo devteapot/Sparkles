@@ -101,7 +101,7 @@ $(M5_BUILD)/m5_tokenizer.o: $(M5_DIR)/m5_tokenizer.cpp $(M5_TOKENIZER_HEADERS) M
 $(M5_BUILD)/m5_backend.o: $(M5_DIR)/m5_backend.cpp $(M5_ADAPTER_HEADERS) Makefile $(M5_MK) | $(M5_BUILD)
 	$(CXX) $(CXXFLAGS) $(M5_INC) -c $< -o $@
 
-$(M5_BUILD)/main.o: $(M5_DIR)/main.cu $(M5_DIR)/m5_config.h $(M5_DIR)/m5_tokenizer.h Makefile $(M5_MK) | $(M5_BUILD)
+$(M5_BUILD)/main.o: $(M5_DIR)/main.cu $(M5_DIR)/m5_config.h $(M5_DIR)/m5_tokenizer.h src/core/batch_cases.h src/sparkles_json.h Makefile $(M5_MK) | $(M5_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(M5_INC) -c $< -o $@
 
 $(M5_ENGINE): $(M5_ENGINE_OBJS) $(M5_TOKENIZER_OBJS) $(M5_BUILD)/main.o
