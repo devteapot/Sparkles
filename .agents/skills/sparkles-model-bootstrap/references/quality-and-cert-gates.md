@@ -51,7 +51,7 @@ compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 
 
 For Qwen4-35B-A3B on GB10, also pass `--ple-fp8-file models/qwen4_ple_fp8.bin --ple-disk --kv-nvfp4 --indexer-fp8 --gdn-state-bf16` as shown in [../../../../docs/TESTING.md](../../../../docs/TESTING.md).
 
-Release acceptance requires `0` errors, `0` leaked bytes, and `0` shared-memory race hazards. See [../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md](../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md) for triage workflows.
+Release acceptance requires `0` errors, `0` leaked bytes, and `0` shared-memory race hazards. Because `compute-sanitizer` and `nsys` slow kernel execution substantially, always budget realistic `5x` to `20x` compute-time multipliers in `--est-min` when acquiring a GB10 GPU lease (`ceil((num_cold_boots * boot_s + compute_s) / 60)`). See [../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md](../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md) for triage workflows.
 
 ## 3. FP32 exact layer-probe parity diagnostics
 
@@ -80,7 +80,7 @@ Always run an interleaved A/B sequence under an uncontested GPU lock (`ctl_a`, t
 
 ## 5. Offline top-20 logprob vectors (Tier 3)
 
-Lock compact top-20 next-token logprob vectors in `tests/test-vectors/<slug>/local-golden.vec.json` so routine QA verifies numerical stability without loading a 100 GB PyTorch model.
+Lock compact top-20 next-token logprob vectors in `tests/test-vectors/<slug>/local-golden.vec.json` so routine QA verifies numerical stability without loading a 100 GB PyTorch model. Both `--capture` and `--verify` invoke `build/<slug>_engine --batch-cases <tmp_manifest.json>` so all 4 golden prompts execute in **1 single engine boot** with full per-case state resets (pass `--no-batch` only for legacy fallback).
 
 Capture once when the canonical recipe stabilizes:
 

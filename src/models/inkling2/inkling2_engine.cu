@@ -3243,6 +3243,11 @@ bool inkling2_engine_has_dspark(const Inkling2Engine* eng) {
 bool inkling2_engine_use_suffix(const Inkling2Engine* eng) {
     return eng && eng->opts.use_suffix;
 }
+
+void inkling2_engine_set_use_suffix(Inkling2Engine* eng, bool enabled) {
+    if (!eng) return;
+    eng->opts.use_suffix = enabled && !eng->slot_suffix_idx.empty();
+}
 Inkling2DSparkQuant inkling2_engine_dspark_quant(const Inkling2Engine* eng) {
     return eng ? eng->opts.dspark_quant : INK2_DSPARK_FP8;
 }
@@ -3441,6 +3446,17 @@ void inkling2_engine_reset_session(Inkling2Engine* eng, uint32_t sess) {
         inkling2::dspark_reset_slot(eng->dspark, sess, eng->stream);
         eng->dspark_slot_pos[sess]   = 0u;
         eng->dspark_slot_valid[sess] = true;
+        if (eng->opts.max_batch == 1u) {
+            const uint32_t init_vlim = eng->draft_vocab_gating_on ? eng->draft_vocab_base_limit : INK2_VOCAB_UNPADDED;
+            if (eng->last_dspark_v_limit != init_vlim) {
+                (void)inkling2::dspark_set_vocab_limit(eng->dspark, init_vlim, eng->stream);
+                eng->last_dspark_v_limit = init_vlim;
+            }
+        }
+    }
+    if (sess == 0u && eng->opts.max_batch == 1u) {
+        eng->batch_spec_ema_emit  = 3.5f;
+        eng->batch_spec_probe_ctr = 0u;
     }
 }
 
