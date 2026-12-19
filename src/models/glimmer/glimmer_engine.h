@@ -57,9 +57,13 @@ struct GlimmerEngine {
     size_t                gpu_scratch_bytes = 0u;
 
     /* Weights */
-    __nv_bfloat16*                     d_embed_tokens = nullptr; /* [V, H] */
-    __nv_bfloat16*                     d_final_norm   = nullptr; /* [H] standard (w) */
-    sparkles::glimmer::GlimmerLinearWeight lm_head{};            /* [V, H] */
+    GlimmerWeightFormat                embed_format    = GLIMMER_WEIGHT_BF16;
+    __nv_bfloat16*                     d_embed_tokens  = nullptr; /* BF16 [V, H] */
+    uint8_t*                           d_embed_nvfp4_w = nullptr; /* NVFP4 U8 [V, H/2] */
+    uint8_t*                           d_embed_nvfp4_s = nullptr; /* NVFP4 F8_E4M3 [V, H/16] */
+    float                              embed_nvfp4_s2  = 1.0f;    /* NVFP4 F32 weight_scale_2 */
+    __nv_bfloat16*                     d_final_norm    = nullptr; /* [H] standard (w) */
+    sparkles::glimmer::GlimmerLinearWeight lm_head{};             /* [V, H] */
     std::vector<GlimmerLayerWeights>   layers;
     std::unordered_map<uint32_t, double*> rope_inv_freq_tables;  /* key: float bits of theta */
 
@@ -94,6 +98,10 @@ struct GlimmerEngine {
     __nv_bfloat16*        d_attn_out      = nullptr; /* [max_M, Q_dim] */
     __nv_bfloat16*        d_mlp_gate_up   = nullptr; /* [max_M, 2*I] */
     __nv_bfloat16*        d_mlp_act       = nullptr; /* [max_M, I] */
+
+    /* Reusable NVFP4 -> BF16 dequant tile scratch (strictly <= 256 MiB, allocated only for NVFP4 models) */
+    __nv_bfloat16*        d_dequant_scratch     = nullptr;
+    size_t                dequant_scratch_elems = 0u;
 
     /* Split-KV decode scratch */
     float*                d_split_o       = nullptr; /* [max_batch, Hq, MAX_SPLITS, D] */

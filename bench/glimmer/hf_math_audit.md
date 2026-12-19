@@ -529,3 +529,42 @@ To be populated during Phase 1 GPU bringup using `FP32_exact` layer probes (`--d
 | Layer 3 attention out (Global NoPE) | — | — | Verify RoPE skipped (`theta=0`) + full causal mask | PENDING |
 | Final hidden state (`model.language_model.norm`) | — | — | Plain `weight` RMSNorm (NOT `1 + weight`) | PENDING |
 | Final logits (`lm_head` + `0.196116135` + softcap `20.0`) | — | — | 4-prompt KL / top-1 match | PENDING |
+
+---
+
+## 8. Native ModelOpt NVFP4 Checkpoint Specification (`Muse-Glimmer-1.5-30B-NVFP4` & `-NVFP4-assistant`)
+
+Verified from `hf_quant_config.json`, `qat_quantization_spec.json`, and all 5 safetensors shard headers (`2,778` tensors, `17.401 GB` on disk):
+
+### 8.1 Encoding & Exact Dequantization Formula
+
+Every text-trunk linear projection, `embed_tokens`, and `lm_head` is stored natively in NVIDIA ModelOpt NVFP4 (`block_size = 16`, 2 `fp4_e2m1` nibbles per `U8` byte):
+
+- `<prefix>.weight`: `U8 [out_rows, in_cols / 2]`
+  - Standard NVIDIA ModelOpt / PyTorch FP4 packing: low nibble (`b & 0xF`) = even column `2k`, high nibble (`(b >> 4) & 0xF`) = odd column `2k + 1`.
+  - `fp4_e2m1` encoding: bit 3 = sign (`1` = negative), bits 2..0 = magnitude index `{0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}`.
+- `<prefix>.weight_scale`: `F8_E4M3 [out_rows, in_cols / 16]` (OCP `fp8_e4m3fn` per 16 weights along `in_cols`, max finite value `448.0`).
+- `<prefix>.weight_scale_2`: `F32 []` (0-D scalar) or `F32 [1]` (1-D scalar, 4 bytes; stored as `amax / 2688.0`, where `2688.0 = 448.0 * 6.0`).
+- **Exact dequantization equation:**
+  $$W_{\text{real}}[r, c] = \text{fp4\_e2m1}(\text{nibble}(r, c)) \times \text{fp8\_e4m3fn}(\text{weight\_scale}[r, \lfloor c / 16 \rfloor]) \times \text{weight\_scale\_2}$$
+- **Activation scale (`input_scale`):** MLP projections (`mlp.gate_proj`, `mlp.up_proj`, `mlp.down_proj`) also provide `<prefix>.input_scale: F32 []`. Sparkles parses and stores `input_scale` on `GlimmerLinearWeight` so it is immediately available for Phase 3 W4A4 `OMMA.SF` prefill kernels.
+- **Fused projection `weight_scale_2` sharing:** ModelOpt QAD shares `weight_scale_2` across `[q_proj, k_proj, v_proj, gate_proj]` and across `[mlp.gate_proj, mlp.up_proj]`. `glimmer_loader.cu` verifies `|s2_a - s2_b| <= 1e-7 * max(1, |s2_a|)` at load time before fusing into a single scalar `scale2` (and automatically falls back to a per-row `scale_f32` vector if any synthetic or custom checkpoint has differing segment scales).
+- **Norm weights:** All RMSNorm tensors (`input_layernorm`, `post_attention_layernorm`, `pre_feedforward_layernorm`, `post_feedforward_layernorm`, `model.language_model.norm`) remain `BF16 [6656]`.
+- **QAD KV Cache Quantization:** The official ModelOpt QAD checkpoint uses unit-scale NVFP4 KV cache quantization on the 13 global NoPE (`full_attention`) layers; the 39 SWA layers (`W = 2048`) keep compact ring buffers.
+
+### 8.2 Exact 30B NVFP4 Text-Trunk Tensor Shapes & Footprint
+
+| Tensor | `weight` (`U8`) | `weight_scale` (`F8_E4M3`) | `weight_scale_2` (`F32`) | `input_scale` (`F32`) |
+|---|---|---|---|---|
+| `embed_tokens` | `[202048, 3328]` | `[202048, 416]` | `[1]` | — |
+| `lm_head` | `[202048, 3328]` | `[202048, 416]` | `[1]` | — |
+| `self_attn.{q,gate}_proj` | `[4096, 3328]` | `[4096, 416]` | `[1]` (shared) | — |
+| `self_attn.{k,v}_proj` | `[256, 3328]` | `[256, 416]` | `[1]` (shared) | — |
+| `self_attn.o_proj` | `[6656, 2048]` | `[6656, 256]` | `[1]` | — |
+| `mlp.{gate,up}_proj` | `[19968, 3328]` | `[19968, 416]` | `[]` (shared) | `[]` |
+| `mlp.down_proj` | `[6656, 9984]` | `[6656, 1248]` | `[]` | `[]` |
+
+- **GPU Text-Trunk Weight Footprint:** `~14.6 GiB` (`15.67 GB` weights + `<= 256 MiB` bounded NVFP4->BF16 prefill tile scratch + activations = `~15.5 GiB` total vs `~55.5 GiB` BF16).
+- **SM121 Execution Paths:**
+  - `M <= 4` decode & small-batch: direct coalesced 128-bit `uint4` SM121 `cvt.rn.bf16x2.e2m1x2` + `cvt.rn.bf16x2.e4m3x2` NVFP4 GEMV (`k_nvfp4_gemv_vec32`, zero dequant scratch).
+  - `M > 4` prefill: row-tiled `k_dequant_nvfp4_to_bf16_vec16` into `d_dequant_scratch` (`<= 256 MiB`) + `cublasGemmEx` BF16 Tensor Core GEMM (exact W4A16 parity).

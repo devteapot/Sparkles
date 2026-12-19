@@ -51,7 +51,10 @@ struct StTensorInfo {
 
     size_t numel() const {
         size_t n = 1u;
-        for (int64_t d : shape) n *= (size_t)d;
+        for (int64_t d : shape) {
+            if (d < 0) return 0u;
+            n *= (size_t)d;
+        }
         return n;
     }
 };
@@ -260,6 +263,72 @@ public:
             rem -= static_cast<size_t>(r);
         }
         evict_page_cache_range(shard_idx, file_offset, nbytes);
+        return true;
+    }
+
+    bool read_raw_bytes(const StTensorInfo* info, std::vector<uint8_t>& out) const {
+        if (!info) return false;
+        out.resize(info->nbytes);
+        if (info->nbytes == 0u) return true;
+        return pread_exact(info->shard_idx, info->data_off, out.data(), info->nbytes);
+    }
+
+    bool read_as_f32(const StTensorInfo* info, std::vector<float>& out) const {
+        if (!info) return false;
+        const size_t n = info->numel();
+        out.resize(n);
+        if (n == 0u) return true;
+        if (info->dtype == StDtype::F32) {
+            if (info->nbytes != n * sizeof(float)) return false;
+            return pread_exact(info->shard_idx, info->data_off, out.data(), info->nbytes);
+        }
+        if (info->dtype == StDtype::BF16) {
+            if (info->nbytes != n * sizeof(uint16_t)) return false;
+            std::vector<uint16_t> tmp(n);
+            if (!pread_exact(info->shard_idx, info->data_off, tmp.data(), info->nbytes)) return false;
+            for (size_t i = 0u; i < n; ++i) {
+                const uint32_t bits = (uint32_t)tmp[i] << 16;
+                std::memcpy(&out[i], &bits, sizeof(float));
+            }
+            return true;
+        }
+        if (info->dtype == StDtype::F16) {
+            if (info->nbytes != n * sizeof(uint16_t)) return false;
+            std::vector<uint16_t> tmp(n);
+            if (!pread_exact(info->shard_idx, info->data_off, tmp.data(), info->nbytes)) return false;
+            for (size_t i = 0u; i < n; ++i) {
+                const uint16_t h    = tmp[i];
+                const uint32_t sign = (uint32_t)(h >> 15) << 31;
+                const uint32_t exp  = (h >> 10) & 0x1Fu;
+                const uint32_t mant = h & 0x3FFu;
+                uint32_t bits = 0u;
+                if (exp == 0u) {
+                    if (mant == 0u) {
+                        bits = sign;
+                    } else {
+                        uint32_t m = mant;
+                        int e = -14;
+                        while ((m & 0x400u) == 0u) { m <<= 1; --e; }
+                        m &= 0x3FFu;
+                        bits = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+                    }
+                } else if (exp == 31u) {
+                    bits = sign | 0x7F800000u | (mant << 13);
+                } else {
+                    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                }
+                std::memcpy(&out[i], &bits, sizeof(float));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool read_scalar_f32(const StTensorInfo* info, float& out_val) const {
+        if (!info || info->numel() != 1u) return false;
+        std::vector<float> tmp;
+        if (!read_as_f32(info, tmp) || tmp.size() != 1u) return false;
+        out_val = tmp[0];
         return true;
     }
 

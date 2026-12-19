@@ -452,7 +452,8 @@ int main(int argc, char** argv) {
     };
 
     std::fprintf(stderr,
-                 "[glimmer_engine] loaded Muse-Glimmer (H=%u, I=%u, L=%u [swa=%u full=%u], Hq=%u, Hkv=%u, D=%u, V=%u, W=%u) in %.2fs (%.2f GiB GPU)\n",
+                 "[glimmer_engine] loaded Muse-Glimmer (fmt=%s, H=%u, I=%u, L=%u [swa=%u full=%u], Hq=%u, Hkv=%u, D=%u, V=%u, W=%u) in %.2fs (%.2f GiB GPU)\n",
+                 glimmer_weight_format_name(glimmer_engine_weight_format(eng)),
                  cfg->hidden_size, cfg->intermediate_size, cfg->num_hidden_layers,
                  cfg->num_swa_layers(), cfg->num_full_attn_layers(),
                  cfg->num_attention_heads, cfg->num_key_value_heads, cfg->head_dim,

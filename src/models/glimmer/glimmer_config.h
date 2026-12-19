@@ -54,9 +54,9 @@ enum GlimmerLayerType : uint8_t {
 };
 
 enum GlimmerWeightFormat : uint8_t {
-    GLIMMER_WEIGHT_BF16  = 0u, /* Phase 1: Native BF16 [rows, cols] */
-    GLIMMER_WEIGHT_FP8   = 1u, /* Reserved: Phase 2 FP8 E4M3 quantization */
-    GLIMMER_WEIGHT_NVFP4 = 2u  /* Reserved: Phase 2 NVFP4 block-16 quantization */
+    GLIMMER_WEIGHT_BF16  = 0u, /* Native BF16 [rows, cols] */
+    GLIMMER_WEIGHT_FP8   = 1u, /* Reserved: FP8 E4M3 quantization */
+    GLIMMER_WEIGHT_NVFP4 = 2u  /* Native ModelOpt NVFP4 block-16 (E2M1 + E4M3 + scale_2) */
 };
 
 struct GlimmerModelConfig {

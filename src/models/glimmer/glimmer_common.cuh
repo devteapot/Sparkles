@@ -86,6 +86,29 @@ __device__ __forceinline__ uint4 glimmer_ld_weight_u4(const void* ptr, uint64_t 
     return v;
 }
 
+/* SM121 64-bit streaming weight load (L1::no_allocate + L2::evict_first, no L2::256B overfetch). */
+__device__ __forceinline__ uint2 glimmer_ld_weight_u2(const void* ptr, uint64_t l2_pol) {
+    uint2 v;
+#if SPARKLES_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(ptr), "l"(l2_pol));
+#else
+    (void)l2_pol;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(ptr));
+#endif
+    return v;
+}
+
+/* Pack 8 FP32 values (2x float4) into BF16x8 (uint4, 16-byte aligned store). */
+__device__ __forceinline__ uint4 glimmer_pack_bf16x8(const float4& lo, const float4& hi) {
+    const uint2 a = pack_bf16x4(lo);
+    const uint2 b = pack_bf16x4(hi);
+    return make_uint4(a.x, a.y, b.x, b.y);
+}
+
 /* Vectorized BF16x8 (uint4) FMA into FP32 accumulator (zero F2F). */
 __device__ __forceinline__ float glimmer_bf16x8_fma_f32(float acc, const uint4& x4, const uint4& w4) {
     acc = fmaf(bf16x2_lo_f32(x4.x), bf16x2_lo_f32(w4.x), acc);
@@ -97,6 +120,56 @@ __device__ __forceinline__ float glimmer_bf16x8_fma_f32(float acc, const uint4& 
     acc = fmaf(bf16x2_lo_f32(x4.w), bf16x2_lo_f32(w4.w), acc);
     acc = fmaf(bf16x2_hi_f32(x4.w), bf16x2_hi_f32(w4.w), acc);
     return acc;
+}
+
+/* Vectorized E2M1x8 (uint32_t = 4 packed bytes) dot BF16x8 (uint4) FMA into FP32 acc.
+ * Low nibble = even element, high nibble = odd element (matches ModelOpt NVFP4 & SM121 PTX). */
+__device__ __forceinline__ float glimmer_e2m1x8_bf16x8_fma(float acc, uint32_t packed8, const uint4& x8) {
+    uint32_t w0, w1, w2, w3;
+    e2m1x8_to_bf16x2x4_sm121(packed8, w0, w1, w2, w3);
+    acc = fmaf(bf16x2_lo_f32(w0), bf16x2_lo_f32(x8.x), acc);
+    acc = fmaf(bf16x2_hi_f32(w0), bf16x2_hi_f32(x8.x), acc);
+    acc = fmaf(bf16x2_lo_f32(w1), bf16x2_lo_f32(x8.y), acc);
+    acc = fmaf(bf16x2_hi_f32(w1), bf16x2_hi_f32(x8.y), acc);
+    acc = fmaf(bf16x2_lo_f32(w2), bf16x2_lo_f32(x8.z), acc);
+    acc = fmaf(bf16x2_hi_f32(w2), bf16x2_hi_f32(x8.z), acc);
+    acc = fmaf(bf16x2_lo_f32(w3), bf16x2_lo_f32(x8.w), acc);
+    acc = fmaf(bf16x2_hi_f32(w3), bf16x2_hi_f32(x8.w), acc);
+    return acc;
+}
+
+/* Unpack E2M1x8 once and accumulate across M_VAL in {1..4} tokens (amortizes CVT across small-M batch). */
+template <int M_VAL>
+__device__ __forceinline__ void glimmer_e2m1x8_bf16x8_multi_fma(
+    uint32_t packed8,
+    const uint4* __restrict__ x_base,
+    uint64_t vdim,
+    uint32_t idx,
+    float& d0, float& d1, float& d2, float& d3)
+{
+    uint32_t w0, w1, w2, w3;
+    e2m1x8_to_bf16x2x4_sm121(packed8, w0, w1, w2, w3);
+    const float wf0 = bf16x2_lo_f32(w0), wf1 = bf16x2_hi_f32(w0);
+    const float wf2 = bf16x2_lo_f32(w1), wf3 = bf16x2_hi_f32(w1);
+    const float wf4 = bf16x2_lo_f32(w2), wf5 = bf16x2_hi_f32(w2);
+    const float wf6 = bf16x2_lo_f32(w3), wf7 = bf16x2_hi_f32(w3);
+
+    auto dot8 = [&](const uint4& x8, float acc) -> float {
+        acc = fmaf(wf0, bf16x2_lo_f32(x8.x), acc);
+        acc = fmaf(wf1, bf16x2_hi_f32(x8.x), acc);
+        acc = fmaf(wf2, bf16x2_lo_f32(x8.y), acc);
+        acc = fmaf(wf3, bf16x2_hi_f32(x8.y), acc);
+        acc = fmaf(wf4, bf16x2_lo_f32(x8.z), acc);
+        acc = fmaf(wf5, bf16x2_hi_f32(x8.z), acc);
+        acc = fmaf(wf6, bf16x2_lo_f32(x8.w), acc);
+        acc = fmaf(wf7, bf16x2_hi_f32(x8.w), acc);
+        return acc;
+    };
+
+    d0 = dot8(x_base[idx], d0);
+    if constexpr (M_VAL >= 2) d1 = dot8(x_base[vdim + idx], d1);
+    if constexpr (M_VAL >= 3) d2 = dot8(x_base[2ull * vdim + idx], d2);
+    if constexpr (M_VAL >= 4) d3 = dot8(x_base[3ull * vdim + idx], d3);
 }
 
 } /* namespace glimmer */

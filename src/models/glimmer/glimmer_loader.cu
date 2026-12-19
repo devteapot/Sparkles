@@ -325,6 +325,192 @@ const double* get_or_create_rope_inv_freq(GlimmerEngine* eng, float theta, uint3
     return d_inv;
 }
 
+const StTensorInfo* find_glimmer_tensor(const GlimmerSafetensorsReader& r,
+                                        const std::string& name,
+                                        bool prefer_exact) {
+    if (prefer_exact) {
+        if (const StTensorInfo* t = r.find_exact(name)) return t;
+    }
+    return r.find_lm(name);
+}
+
+bool is_nvfp4_prefix(const GlimmerSafetensorsReader& r,
+                     const std::string& prefix,
+                     bool prefer_exact) {
+    const StTensorInfo* w  = find_glimmer_tensor(r, prefix + ".weight", prefer_exact);
+    const StTensorInfo* s  = find_glimmer_tensor(r, prefix + ".weight_scale", prefer_exact);
+    const StTensorInfo* s2 = find_glimmer_tensor(r, prefix + ".weight_scale_2", prefer_exact);
+    return w != nullptr && w->dtype == StDtype::U8 &&
+           s != nullptr && s->dtype == StDtype::F8_E4M3 &&
+           s2 != nullptr && s2->dtype == StDtype::F32 && s2->numel() == 1u;
+}
+
+bool scale2_matches(float a, float b) {
+    return std::fabs(a - b) <= 1.0e-7f * std::max(1.0f, std::fabs(a));
+}
+
+struct LinearSegSpec {
+    std::string prefix;
+    uint32_t    rows = 0u;
+};
+
+bool load_linear_group(GlimmerEngine* eng,
+                       const GlimmerSafetensorsReader& reader,
+                       BulkCopyQueue& queue,
+                       const std::vector<LinearSegSpec>& segs,
+                       uint32_t cols,
+                       bool prefer_exact,
+                       GlimmerLinearWeight& out,
+                       uint32_t& n_nvfp4,
+                       uint32_t& n_bf16) {
+    if (segs.empty() || cols == 0u) return false;
+    uint32_t total_rows = 0u;
+    for (const auto& sg : segs) total_rows += sg.rows;
+
+    const StTensorInfo* w0 = find_glimmer_tensor(reader, segs[0].prefix + ".weight", prefer_exact);
+    if (!w0) {
+        std::fprintf(stderr, "[glimmer_loader] missing tensor: %s.weight\n", segs[0].prefix.c_str());
+        return false;
+    }
+    const bool use_nvfp4 = is_nvfp4_prefix(reader, segs[0].prefix, prefer_exact);
+    if (w0->dtype == StDtype::U8 && !use_nvfp4) {
+        std::fprintf(stderr,
+                     "[glimmer_loader] %s.weight is U8 but missing valid F8_E4M3 weight_scale or scalar F32 weight_scale_2\n",
+                     segs[0].prefix.c_str());
+        return false;
+    }
+
+    if (use_nvfp4) {
+        if ((cols & 15u) != 0u) {
+            std::fprintf(stderr, "[glimmer_loader] NVFP4 weight %s requires cols (%u) divisible by 16\n",
+                         segs[0].prefix.c_str(), cols);
+            return false;
+        }
+        const size_t half_cols = (size_t)(cols >> 1);
+        const size_t n_blk16   = (size_t)(cols >> 4);
+
+        std::vector<const StTensorInfo*> w_infos(segs.size(), nullptr);
+        std::vector<const StTensorInfo*> s_infos(segs.size(), nullptr);
+        std::vector<float> seg_s2(segs.size(), 1.0f);
+        float chosen_in_scale = 0.0f;
+
+        for (size_t i = 0u; i < segs.size(); ++i) {
+            const std::string& pfx = segs[i].prefix;
+            if (!is_nvfp4_prefix(reader, pfx, prefer_exact)) {
+                std::fprintf(stderr, "[glimmer_loader] mixed NVFP4/non-NVFP4 fused segment: %s\n", pfx.c_str());
+                return false;
+            }
+            const StTensorInfo* wi  = find_glimmer_tensor(reader, pfx + ".weight", prefer_exact);
+            const StTensorInfo* si  = find_glimmer_tensor(reader, pfx + ".weight_scale", prefer_exact);
+            const StTensorInfo* s2i = find_glimmer_tensor(reader, pfx + ".weight_scale_2", prefer_exact);
+            const size_t exp_w_bytes = (size_t)segs[i].rows * half_cols;
+            const size_t exp_s_bytes = (size_t)segs[i].rows * n_blk16;
+            if (wi->nbytes != exp_w_bytes || si->nbytes != exp_s_bytes) {
+                std::fprintf(stderr,
+                             "[glimmer_loader] NVFP4 byte-size mismatch for %s: weight=%zu (exp %zu), scale=%zu (exp %zu)\n",
+                             pfx.c_str(), wi->nbytes, exp_w_bytes, si->nbytes, exp_s_bytes);
+                return false;
+            }
+            float s2_val = 1.0f;
+            if (!reader.read_scalar_f32(s2i, s2_val) || !std::isfinite(s2_val)) {
+                std::fprintf(stderr, "[glimmer_loader] invalid scalar weight_scale_2 for %s\n", pfx.c_str());
+                return false;
+            }
+            w_infos[i] = wi;
+            s_infos[i] = si;
+            seg_s2[i]  = s2_val;
+
+            if (const StTensorInfo* ins = find_glimmer_tensor(reader, pfx + ".input_scale", prefer_exact)) {
+                float in_val = 0.0f;
+                if (reader.read_scalar_f32(ins, in_val) && std::isfinite(in_val)) {
+                    if (i == 0u || in_val > chosen_in_scale) chosen_in_scale = in_val;
+                }
+            }
+        }
+
+        uint8_t* d_w = nullptr;
+        uint8_t* d_s = nullptr;
+        if (!alloc_gpu(eng, d_w, (size_t)total_rows * half_cols, /*is_weight=*/true) ||
+            !alloc_gpu(eng, d_s, (size_t)total_rows * n_blk16,   /*is_weight=*/true)) {
+            return false;
+        }
+
+        size_t row_off = 0u;
+        for (size_t i = 0u; i < segs.size(); ++i) {
+            queue.add(w_infos[i]->shard_idx, w_infos[i]->data_off, w_infos[i]->nbytes,
+                      d_w + row_off * half_cols, d_w);
+            queue.add(s_infos[i]->shard_idx, s_infos[i]->data_off, s_infos[i]->nbytes,
+                      d_s + row_off * n_blk16, d_s);
+            row_off += segs[i].rows;
+        }
+
+        bool shared_s2 = true;
+        for (size_t i = 1u; i < segs.size(); ++i) {
+            if (!scale2_matches(seg_s2[0], seg_s2[i])) {
+                shared_s2 = false;
+                break;
+            }
+        }
+
+        float* d_row_s2 = nullptr;
+        float  scalar_s2 = seg_s2[0];
+        if (!shared_s2) {
+            std::vector<float> h_row_s2(total_rows, 1.0f);
+            size_t r0 = 0u;
+            for (size_t i = 0u; i < segs.size(); ++i) {
+                std::fill(h_row_s2.begin() + (ptrdiff_t)r0,
+                          h_row_s2.begin() + (ptrdiff_t)(r0 + segs[i].rows),
+                          seg_s2[i]);
+                r0 += segs[i].rows;
+            }
+            if (!alloc_gpu(eng, d_row_s2, (size_t)total_rows, /*is_weight=*/true) ||
+                cudaMemcpy(d_row_s2, h_row_s2.data(), (size_t)total_rows * sizeof(float),
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                return false;
+            }
+            scalar_s2 = 1.0f;
+        }
+
+        out.format      = GLIMMER_WEIGHT_NVFP4;
+        out.rows        = total_rows;
+        out.cols        = cols;
+        out.data        = d_w;
+        out.scale       = d_s;
+        out.scale_f32   = d_row_s2;
+        out.scale2      = scalar_s2;
+        out.input_scale = chosen_in_scale;
+        ++n_nvfp4;
+        return true;
+    }
+
+    /* Native BF16 / F32 / F16 path */
+    __nv_bfloat16* d_bf16 = nullptr;
+    if (!alloc_gpu(eng, d_bf16, (size_t)total_rows * cols, /*is_weight=*/true)) {
+        return false;
+    }
+    size_t row_off = 0u;
+    for (const auto& sg : segs) {
+        const std::string wname = sg.prefix + ".weight";
+        const StTensorInfo* wi = find_glimmer_tensor(reader, wname, prefer_exact);
+        if (!queue_bf16_tensor(reader, wi, (size_t)sg.rows * cols,
+                               d_bf16 + row_off * cols, d_bf16, queue, eng->stream, wname.c_str())) {
+            return false;
+        }
+        row_off += sg.rows;
+    }
+
+    out.format      = GLIMMER_WEIGHT_BF16;
+    out.rows        = total_rows;
+    out.cols        = cols;
+    out.data        = d_bf16;
+    out.scale       = nullptr;
+    out.scale_f32   = nullptr;
+    out.scale2      = 1.0f;
+    out.input_scale = 0.0f;
+    ++n_bf16;
+    return true;
+}
+
 } /* anonymous namespace */
 
 void glimmer_engine_free(GlimmerEngine* eng) {
@@ -414,36 +600,76 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
     const uint32_t V      = cfg.vocab_size;
 
     BulkCopyQueue queue;
+    uint32_t n_nvfp4_weights = 0u;
+    uint32_t n_bf16_weights  = 0u;
 
-    /* 1. Embed tokens, final norm, and LM head */
-    if (!alloc_gpu(eng, eng->d_embed_tokens, (size_t)V * H, /*is_weight=*/true) ||
-        !alloc_gpu(eng, eng->d_final_norm,   (size_t)H,     /*is_weight=*/true)) {
-        glimmer_engine_free(eng);
-        return nullptr;
-    }
-    if (!queue_bf16_tensor(reader, reader.find_lm("embed_tokens.weight"), (size_t)V * H,
-                           eng->d_embed_tokens, eng->d_embed_tokens, queue, eng->stream, "embed_tokens.weight") ||
+    /* 1. Embed tokens, final norm, and LM head (auto-detect NVFP4 vs BF16) */
+    if (!alloc_gpu(eng, eng->d_final_norm, (size_t)H, /*is_weight=*/true) ||
         !queue_bf16_tensor(reader, reader.find_lm("norm.weight"), (size_t)H,
                            eng->d_final_norm, eng->d_final_norm, queue, eng->stream, "norm.weight")) {
         glimmer_engine_free(eng);
         return nullptr;
     }
 
-    eng->lm_head.format = GLIMMER_WEIGHT_BF16;
-    eng->lm_head.rows   = V;
-    eng->lm_head.cols   = H;
-    const StTensorInfo* lm_info = reader.find_exact("lm_head.weight");
-    if (!lm_info) lm_info = reader.find_lm("lm_head.weight");
-    if (lm_info) {
-        __nv_bfloat16* d_lm = nullptr;
-        if (!alloc_gpu(eng, d_lm, (size_t)V * H, /*is_weight=*/true) ||
-            !queue_bf16_tensor(reader, lm_info, (size_t)V * H, d_lm, d_lm, queue, eng->stream, "lm_head.weight")) {
+    if (is_nvfp4_prefix(reader, "embed_tokens", /*prefer_exact=*/false)) {
+        if ((H & 15u) != 0u) {
+            std::fprintf(stderr, "[glimmer_loader] NVFP4 embed_tokens requires hidden_size (%u) divisible by 16\n", H);
             glimmer_engine_free(eng);
             return nullptr;
         }
-        eng->lm_head.data = d_lm;
+        const StTensorInfo* ew  = reader.find_lm("embed_tokens.weight");
+        const StTensorInfo* es  = reader.find_lm("embed_tokens.weight_scale");
+        const StTensorInfo* es2 = reader.find_lm("embed_tokens.weight_scale_2");
+        const size_t exp_w = (size_t)V * (H >> 1);
+        const size_t exp_s = (size_t)V * (H >> 4);
+        if (!ew || !es || !es2 || ew->nbytes != exp_w || es->nbytes != exp_s ||
+            !reader.read_scalar_f32(es2, eng->embed_nvfp4_s2) || !std::isfinite(eng->embed_nvfp4_s2)) {
+            std::fprintf(stderr, "[glimmer_loader] invalid NVFP4 embed_tokens metadata\n");
+            glimmer_engine_free(eng);
+            return nullptr;
+        }
+        if (!alloc_gpu(eng, eng->d_embed_nvfp4_w, exp_w, /*is_weight=*/true) ||
+            !alloc_gpu(eng, eng->d_embed_nvfp4_s, exp_s, /*is_weight=*/true)) {
+            glimmer_engine_free(eng);
+            return nullptr;
+        }
+        queue.add(ew->shard_idx, ew->data_off, ew->nbytes, eng->d_embed_nvfp4_w, eng->d_embed_nvfp4_w);
+        queue.add(es->shard_idx, es->data_off, es->nbytes, eng->d_embed_nvfp4_s, eng->d_embed_nvfp4_s);
+        eng->embed_format = GLIMMER_WEIGHT_NVFP4;
+        ++n_nvfp4_weights;
+    } else {
+        if (!alloc_gpu(eng, eng->d_embed_tokens, (size_t)V * H, /*is_weight=*/true) ||
+            !queue_bf16_tensor(reader, reader.find_lm("embed_tokens.weight"), (size_t)V * H,
+                               eng->d_embed_tokens, eng->d_embed_tokens, queue, eng->stream, "embed_tokens.weight")) {
+            glimmer_engine_free(eng);
+            return nullptr;
+        }
+        eng->embed_format = GLIMMER_WEIGHT_BF16;
+        ++n_bf16_weights;
+    }
+
+    const StTensorInfo* lm_info = find_glimmer_tensor(reader, "lm_head.weight", /*prefer_exact=*/true);
+    if (lm_info) {
+        if (!load_linear_group(eng, reader, queue, {{"lm_head", V}}, H, /*prefer_exact=*/true,
+                               eng->lm_head, n_nvfp4_weights, n_bf16_weights)) {
+            glimmer_engine_free(eng);
+            return nullptr;
+        }
     } else if (cfg.tie_word_embeddings) {
-        eng->lm_head.data = eng->d_embed_tokens;
+        eng->lm_head.format      = eng->embed_format;
+        eng->lm_head.rows        = V;
+        eng->lm_head.cols        = H;
+        eng->lm_head.scale_f32   = nullptr;
+        eng->lm_head.input_scale = 0.0f;
+        if (eng->embed_format == GLIMMER_WEIGHT_NVFP4) {
+            eng->lm_head.data   = eng->d_embed_nvfp4_w;
+            eng->lm_head.scale  = eng->d_embed_nvfp4_s;
+            eng->lm_head.scale2 = eng->embed_nvfp4_s2;
+        } else {
+            eng->lm_head.data   = eng->d_embed_tokens;
+            eng->lm_head.scale  = nullptr;
+            eng->lm_head.scale2 = 1.0f;
+        }
     } else {
         std::fprintf(stderr, "[glimmer_loader] missing lm_head.weight and tie_word_embeddings=false\n");
         glimmer_engine_free(eng);
@@ -475,31 +701,13 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
         }
 
         const std::string pfx = "layers." + std::to_string(l) + ".";
-        __nv_bfloat16* d_qkvg    = nullptr;
-        __nv_bfloat16* d_o       = nullptr;
-        __nv_bfloat16* d_gate_up = nullptr;
-        __nv_bfloat16* d_down    = nullptr;
-
-        if (!alloc_gpu(eng, lw.input_layernorm,            (size_t)H,                 true) ||
-            !alloc_gpu(eng, lw.post_attention_layernorm,   (size_t)H,                 true) ||
-            !alloc_gpu(eng, lw.pre_feedforward_layernorm,  (size_t)H,                 true) ||
-            !alloc_gpu(eng, lw.post_feedforward_layernorm, (size_t)H,                 true) ||
-            !alloc_gpu(eng, d_qkvg,                        (size_t)qkvg_rows * H,     true) ||
-            !alloc_gpu(eng, d_o,                           (size_t)H * Q_dim,         true) ||
-            !alloc_gpu(eng, d_gate_up,                     (size_t)gate_up_rows * H,  true) ||
-            !alloc_gpu(eng, d_down,                        (size_t)H * I,             true)) {
+        if (!alloc_gpu(eng, lw.input_layernorm,            (size_t)H, true) ||
+            !alloc_gpu(eng, lw.post_attention_layernorm,   (size_t)H, true) ||
+            !alloc_gpu(eng, lw.pre_feedforward_layernorm,  (size_t)H, true) ||
+            !alloc_gpu(eng, lw.post_feedforward_layernorm, (size_t)H, true)) {
             glimmer_engine_free(eng);
             return nullptr;
         }
-
-        lw.qkvg_proj    = {GLIMMER_WEIGHT_BF16, qkvg_rows,    H,     d_qkvg,    nullptr, nullptr, 1.0f};
-        lw.o_proj       = {GLIMMER_WEIGHT_BF16, H,            Q_dim, d_o,       nullptr, nullptr, 1.0f};
-        lw.gate_up_proj = {GLIMMER_WEIGHT_BF16, gate_up_rows, H,     d_gate_up, nullptr, nullptr, 1.0f};
-        lw.down_proj    = {GLIMMER_WEIGHT_BF16, H,            I,     d_down,    nullptr, nullptr, 1.0f};
-
-        const size_t q_elems  = (size_t)Q_dim * H;
-        const size_t kv_elems = (size_t)KV_dim * H;
-        const size_t i_elems  = (size_t)I * H;
 
         const bool ok =
             queue_bf16_tensor(reader, reader.find_lm(pfx + "input_layernorm.weight"), (size_t)H,
@@ -514,30 +722,22 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
             queue_bf16_tensor(reader, reader.find_lm(pfx + "post_feedforward_layernorm.weight"), (size_t)H,
                               lw.post_feedforward_layernorm, lw.post_feedforward_layernorm, queue, eng->stream,
                               (pfx + "post_feedforward_layernorm.weight").c_str()) &&
-            queue_bf16_tensor(reader, reader.find_lm(pfx + "self_attn.q_proj.weight"), q_elems,
-                              d_qkvg, d_qkvg, queue, eng->stream,
-                              (pfx + "self_attn.q_proj.weight").c_str()) &&
-            queue_bf16_tensor(reader, reader.find_lm(pfx + "self_attn.k_proj.weight"), kv_elems,
-                              d_qkvg + q_elems, d_qkvg, queue, eng->stream,
-                              (pfx + "self_attn.k_proj.weight").c_str()) &&
-            queue_bf16_tensor(reader, reader.find_lm(pfx + "self_attn.v_proj.weight"), kv_elems,
-                              d_qkvg + q_elems + kv_elems, d_qkvg, queue, eng->stream,
-                              (pfx + "self_attn.v_proj.weight").c_str()) &&
-            queue_bf16_tensor(reader, reader.find_lm(pfx + "self_attn.gate_proj.weight"), q_elems,
-                              d_qkvg + q_elems + 2u * kv_elems, d_qkvg, queue, eng->stream,
-                              (pfx + "self_attn.gate_proj.weight").c_str()) &&
-            queue_bf16_tensor(reader, reader.find_lm(pfx + "self_attn.o_proj.weight"), (size_t)H * Q_dim,
-                              d_o, d_o, queue, eng->stream,
-                              (pfx + "self_attn.o_proj.weight").c_str()) &&
-            queue_bf16_tensor(reader, reader.find_lm(pfx + "mlp.gate_proj.weight"), i_elems,
-                              d_gate_up, d_gate_up, queue, eng->stream,
-                              (pfx + "mlp.gate_proj.weight").c_str()) &&
-            queue_bf16_tensor(reader, reader.find_lm(pfx + "mlp.up_proj.weight"), i_elems,
-                              d_gate_up + i_elems, d_gate_up, queue, eng->stream,
-                              (pfx + "mlp.up_proj.weight").c_str()) &&
-            queue_bf16_tensor(reader, reader.find_lm(pfx + "mlp.down_proj.weight"), (size_t)H * I,
-                              d_down, d_down, queue, eng->stream,
-                              (pfx + "mlp.down_proj.weight").c_str());
+            load_linear_group(eng, reader, queue,
+                              {{pfx + "self_attn.q_proj",    Q_dim},
+                               {pfx + "self_attn.k_proj",    KV_dim},
+                               {pfx + "self_attn.v_proj",    KV_dim},
+                               {pfx + "self_attn.gate_proj", Q_dim}},
+                              H, /*prefer_exact=*/false, lw.qkvg_proj, n_nvfp4_weights, n_bf16_weights) &&
+            load_linear_group(eng, reader, queue,
+                              {{pfx + "self_attn.o_proj", H}},
+                              Q_dim, /*prefer_exact=*/false, lw.o_proj, n_nvfp4_weights, n_bf16_weights) &&
+            load_linear_group(eng, reader, queue,
+                              {{pfx + "mlp.gate_proj", I},
+                               {pfx + "mlp.up_proj",   I}},
+                              H, /*prefer_exact=*/false, lw.gate_up_proj, n_nvfp4_weights, n_bf16_weights) &&
+            load_linear_group(eng, reader, queue,
+                              {{pfx + "mlp.down_proj", H}},
+                              I, /*prefer_exact=*/false, lw.down_proj, n_nvfp4_weights, n_bf16_weights);
         if (!ok) {
             glimmer_engine_free(eng);
             return nullptr;
@@ -550,6 +750,9 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
         return nullptr;
     }
     reader.close();
+
+    eng->opts.weight_format = (n_nvfp4_weights > 0u) ? GLIMMER_WEIGHT_NVFP4 : GLIMMER_WEIGHT_BF16;
+    (void)n_bf16_weights;
 
     /* 3. Reserve demand-paged KV VmmSlabs (Full Paged + SWA Ring) */
     eng->num_full_layers   = full_idx;
@@ -644,6 +847,34 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
             !alloc_gpu(eng, eng->d_split_l, split_meta,                false)) {
             glimmer_engine_free(eng);
             return nullptr;
+        }
+    }
+
+    /* 6. Allocate bounded NVFP4 -> BF16 prefill tile dequant scratch (<= 256 MiB) only if needed */
+    if (n_nvfp4_weights > 0u) {
+        size_t max_proj_elems = 0u;
+        uint32_t max_nvfp4_k  = 0u;
+        auto track_nvfp4 = [&](const GlimmerLinearWeight& w) {
+            if (w.format != GLIMMER_WEIGHT_NVFP4) return;
+            max_proj_elems = std::max(max_proj_elems, (size_t)w.rows * (size_t)w.cols);
+            max_nvfp4_k    = std::max(max_nvfp4_k, w.cols);
+        };
+        track_nvfp4(eng->lm_head);
+        for (const auto& lw : eng->layers) {
+            track_nvfp4(lw.qkvg_proj);
+            track_nvfp4(lw.o_proj);
+            track_nvfp4(lw.gate_up_proj);
+            track_nvfp4(lw.down_proj);
+        }
+        if (max_proj_elems > 0u) {
+            constexpr size_t kMaxDequantScratchElems = 128u * 1024u * 1024u; /* 256 MiB in BF16 */
+            size_t scratch_elems = std::min(max_proj_elems, kMaxDequantScratchElems);
+            if (scratch_elems < (size_t)max_nvfp4_k) scratch_elems = (size_t)max_nvfp4_k;
+            if (!alloc_gpu(eng, eng->d_dequant_scratch, scratch_elems, /*is_weight=*/false)) {
+                glimmer_engine_free(eng);
+                return nullptr;
+            }
+            eng->dequant_scratch_elems = scratch_elems;
         }
     }
 

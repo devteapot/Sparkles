@@ -36,7 +36,9 @@ public:
     explicit GlimmerBackend(GlimmerEngine* eng) : eng_(eng) {
         const GlimmerModelConfig* cfg = glimmer_engine_config(eng_);
         caps_.model_arch           = "glimmer";
-        caps_.default_model_name   = "Muse-Glimmer-1.5-30B";
+        caps_.default_model_name   = (glimmer_engine_weight_format(eng_) == GLIMMER_WEIGHT_NVFP4)
+                                         ? "Muse-Glimmer-1.5-30B-NVFP4"
+                                         : "Muse-Glimmer-1.5-30B";
         caps_.max_batch            = glimmer_engine_max_batch(eng_);
         caps_.max_ctx              = glimmer_engine_max_ctx(eng_);
         caps_.vocab_size           = cfg ? cfg->vocab_size : GLIMMER_DEFAULT_VOCAB_SIZE;

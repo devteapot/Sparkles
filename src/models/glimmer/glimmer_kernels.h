@@ -16,15 +16,16 @@
 namespace sparkles {
 namespace glimmer {
 
-/* Extensible linear weight descriptor (Phase 1: BF16; Phase 2: FP8 / NVFP4). */
+/* Extensible linear weight descriptor (native BF16 and ModelOpt NVFP4 block-16). */
 struct GlimmerLinearWeight {
-    GlimmerWeightFormat format    = GLIMMER_WEIGHT_BF16;
-    uint32_t            rows      = 0u;
-    uint32_t            cols      = 0u;
-    void*               data      = nullptr; /* BF16 [rows, cols] (or E4M3 / packed E2M1) */
-    uint8_t*            scale     = nullptr; /* Reserved: block scales */
-    float*              scale_f32 = nullptr; /* Reserved: per-channel / block FP32 scales */
-    float               scale2    = 1.0f;    /* Reserved: per-tensor FP32 scale */
+    GlimmerWeightFormat format      = GLIMMER_WEIGHT_BF16;
+    uint32_t            rows        = 0u;
+    uint32_t            cols        = 0u;
+    void*               data        = nullptr; /* BF16 [rows, cols] or NVFP4 U8 [rows, cols / 2] */
+    uint8_t*            scale       = nullptr; /* NVFP4 F8_E4M3 [rows, cols / 16] block scales */
+    float*              scale_f32   = nullptr; /* Optional per-row weight_scale_2 [rows] if fused segments differ */
+    float               scale2      = 1.0f;    /* Shared per-tensor weight_scale_2 (amax / 2688.0) */
+    float               input_scale = 0.0f;    /* Optional ModelOpt input_scale (ready for Phase 3 W4A4 prefill) */
 };
 
 /* ============================================================================
@@ -34,6 +35,18 @@ struct GlimmerLinearWeight {
 /* MuseGlimmerTextNormedEmbedding: lookup embed_table[tok] + weightless RMSNorm (eps=1e-5). */
 void launch_embed_normed(
     const __nv_bfloat16* embed_table,
+    const int32_t* token_ids,
+    __nv_bfloat16* out,
+    uint32_t T, uint32_t H, uint32_t V,
+    float eps,
+    cudaStream_t stream);
+
+/* Native ModelOpt NVFP4 Normed Embedding: dequantize U8 [V, H/2] + F8_E4M3 [V, H/16] * scale2
+ * to FP32, apply weightless RMSNorm (eps=1e-5), and write BF16 [T, H]. */
+void launch_embed_normed_nvfp4(
+    const uint8_t* embed_w,
+    const uint8_t* embed_s,
+    float scale2,
     const int32_t* token_ids,
     __nv_bfloat16* out,
     uint32_t T, uint32_t H, uint32_t V,
@@ -82,6 +95,40 @@ void launch_bf16_gemv_f32(
     const __nv_bfloat16* W,
     float* Y,
     uint32_t M, uint32_t N, uint32_t K,
+    cudaStream_t stream);
+
+/* Coalesced SM121 ModelOpt NVFP4 GEMV / small-M matmul (M = 1..4, block-16 E2M1 x E4M3 x scale2):
+ *   Y[M, N] = X[M, K] @ W_nvfp4[N, K]^T (BF16 or FP32 output).
+ *   If row_scale2 != nullptr, multiplies row r by row_scale2[r]; otherwise uses scalar scale2. */
+void launch_nvfp4_gemv_bf16(
+    const __nv_bfloat16* X,
+    const uint8_t* W_packed,
+    const uint8_t* W_scale,
+    float scale2,
+    const float* row_scale2,
+    __nv_bfloat16* Y,
+    uint32_t M, uint32_t N, uint32_t K,
+    cudaStream_t stream);
+
+void launch_nvfp4_gemv_f32(
+    const __nv_bfloat16* X,
+    const uint8_t* W_packed,
+    const uint8_t* W_scale,
+    float scale2,
+    const float* row_scale2,
+    float* Y,
+    uint32_t M, uint32_t N, uint32_t K,
+    cudaStream_t stream);
+
+/* Streaming SM121 ModelOpt NVFP4 -> BF16 dequantization for M > 4 cuBLAS BF16 Tensor Core prefill:
+ *   dst[r, c] = bf16(e2m1(W_packed[r, c/2]) * e4m3(W_scale[r, c/16]) * row_s2). */
+void launch_dequant_nvfp4_to_bf16(
+    const uint8_t* W_packed,
+    const uint8_t* W_scale,
+    float scale2,
+    const float* row_scale2,
+    __nv_bfloat16* dst,
+    uint32_t N, uint32_t K,
     cudaStream_t stream);
 
 /* Post-LM-head scaling + softcap in-place on FP32 logits[B, V]:

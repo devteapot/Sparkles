@@ -944,6 +944,246 @@ int test_glimmer_safetensors_reader(const std::string& tmp_dir) {
     return 0;
 }
 
+/* Exact CPU reference decoder for FP4 E2M1 nibble (bit 3 = sign, bits 2..0 = mag LUT). */
+double cpu_fp4_e2m1_to_f64(uint8_t nib) {
+    static constexpr double kMag[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    const double v = kMag[nib & 0x7u];
+    return ((nib & 0x8u) != 0u) ? -v : v;
+}
+
+/* Exact CPU reference decoder for OCP FP8 E4M3FN byte (1 sign, 4 exp bias 7, 3 mant, no Inf). */
+double cpu_fp8_e4m3fn_to_f64(uint8_t b) {
+    const uint32_t s = (b >> 7) & 1u;
+    const uint32_t e = (b >> 3) & 0xFu;
+    const uint32_t m = b & 0x7u;
+    if (e == 15u && m == 7u) return std::nan("");
+    double mag = 0.0;
+    if (e == 0u) {
+        mag = std::ldexp((double)m, -9); /* subnormal: m * 2^-9 */
+    } else {
+        mag = std::ldexp(1.0 + (double)m / 8.0, (int)e - 7);
+    }
+    return s ? -mag : mag;
+}
+
+int test_glimmer_nvfp4_safetensors_and_math(const std::string& tmp_dir) {
+    /* 1. Verify all 16 FP4 E2M1 nibble decodings & byte packing (low=even, high=odd) */
+    const double exp_e2m1[16] = {
+         0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+    };
+    for (uint8_t code = 0u; code < 16u; ++code) {
+        CHECK(cpu_fp4_e2m1_to_f64(code) == exp_e2m1[code], "FP4 E2M1 code table mismatch");
+    }
+    {
+        /* Pack even=+6.0 (0x7) in low nibble and odd=-1.5 (0xB) in high nibble -> 0xB7 */
+        const uint8_t packed = (uint8_t)((0xBu << 4) | 0x7u);
+        CHECK(cpu_fp4_e2m1_to_f64(packed & 0xFu) == 6.0, "low nibble must decode even element");
+        CHECK(cpu_fp4_e2m1_to_f64((packed >> 4) & 0xFu) == -1.5, "high nibble must decode odd element");
+    }
+
+    /* 2. Verify OCP FP8 E4M3FN decoding across subnormals, normals, max (448), and signs */
+    CHECK(cpu_fp8_e4m3fn_to_f64(0x00u) == 0.0, "E4M3 0x00 != +0");
+    CHECK(std::fabs(cpu_fp8_e4m3fn_to_f64(0x01u) - std::ldexp(1.0, -9)) < 1e-15, "E4M3 min subnormal");
+    CHECK(std::fabs(cpu_fp8_e4m3fn_to_f64(0x07u) - std::ldexp(7.0, -9)) < 1e-15, "E4M3 max subnormal");
+    CHECK(cpu_fp8_e4m3fn_to_f64(0x38u) == 1.0, "E4M3 0x38 != 1.0");
+    CHECK(cpu_fp8_e4m3fn_to_f64(0x3Cu) == 1.5, "E4M3 0x3C != 1.5");
+    CHECK(cpu_fp8_e4m3fn_to_f64(0x40u) == 2.0, "E4M3 0x40 != 2.0");
+    CHECK(cpu_fp8_e4m3fn_to_f64(0x7Eu) == 448.0, "E4M3 0x7E != 448.0");
+    CHECK(cpu_fp8_e4m3fn_to_f64(0xB8u) == -1.0, "E4M3 0xB8 != -1.0");
+    CHECK(cpu_fp8_e4m3fn_to_f64(0xFEu) == -448.0, "E4M3 0xFE != -448.0");
+    CHECK(std::isnan(cpu_fp8_e4m3fn_to_f64(0x7Fu)), "E4M3 0x7F must be NaN");
+
+    /* Verify ModelOpt amax/2688.0 exact peak recovery: 6.0 * 448.0 * (amax / 2688.0) == amax */
+    const double test_amax = 13.5;
+    const float  s2_amax   = (float)(test_amax / 2688.0);
+    const double peak_rec  = cpu_fp4_e2m1_to_f64(0x7u) * cpu_fp8_e4m3fn_to_f64(0x7Eu) * (double)s2_amax;
+    CHECK(std::fabs(peak_rec - test_amax) < 1e-5, "ModelOpt amax / 2688.0 peak recovery mismatch");
+
+    /* 3. Mock sharded ModelOpt NVFP4 safetensors checkpoint:
+     *    - Shard 1: embed_tokens (U8 [2, 16], F8_E4M3 [2, 2], 1-D F32 [1] weight_scale_2)
+     *    - Shard 2: mlp.gate_proj & mlp.up_proj (U8 [2, 16], F8_E4M3 [2, 2], 0-D F32 [] weight_scale_2 & input_scale)
+     *               plus lm_head at exact root (U8 [2, 16], F8_E4M3 [2, 2], 1-D F32 [1]) */
+    const std::string nv_dir = tmp_dir + "/st_nvfp4";
+    ::mkdir(nv_dir.c_str(), 0755);
+
+    /* Construct deterministic [2, 32] NVFP4 matrix (2 rows, K=32 => 16 bytes/row weight, 2 bytes/row scale) */
+    std::vector<uint8_t> embed_w(32u);
+    for (uint32_t r = 0u; r < 2u; ++r) {
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint8_t lo = (uint8_t)((r * 3u + j) & 0xFu);
+            const uint8_t hi = (uint8_t)((r * 5u + j + 1u) & 0xFu);
+            embed_w[r * 16u + j] = (uint8_t)((hi << 4) | lo);
+        }
+    }
+    /* Block scales: row 0 -> [1.0 (0x38), 2.0 (0x40)], row 1 -> [0.5 (0x30), 1.5 (0x3C)] */
+    const std::vector<uint8_t> embed_s = {0x38u, 0x40u, 0x30u, 0x3Cu};
+    const float embed_s2 = 0.25f;
+
+    std::vector<uint8_t> p1;
+    auto append_bytes = [&](std::vector<uint8_t>& dst, const void* src, size_t n) -> std::pair<size_t, size_t> {
+        const size_t off0 = dst.size();
+        dst.resize(off0 + n);
+        std::memcpy(dst.data() + off0, src, n);
+        return {off0, dst.size()};
+    };
+    const auto ew_off  = append_bytes(p1, embed_w.data(), embed_w.size());
+    const auto es_off  = append_bytes(p1, embed_s.data(), embed_s.size());
+    const auto es2_off = append_bytes(p1, &embed_s2, sizeof(float));
+
+    const std::string h1 =
+        std::string("{") +
+        "\"model.language_model.embed_tokens.weight\":{\"dtype\":\"U8\",\"shape\":[2,16],\"data_offsets\":[" +
+        std::to_string(ew_off.first) + "," + std::to_string(ew_off.second) + "]}," +
+        "\"model.language_model.embed_tokens.weight_scale\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,2],\"data_offsets\":[" +
+        std::to_string(es_off.first) + "," + std::to_string(es_off.second) + "]}," +
+        "\"model.language_model.embed_tokens.weight_scale_2\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[" +
+        std::to_string(es2_off.first) + "," + std::to_string(es2_off.second) + "]}}";
+    CHECK(write_mock_safetensors(nv_dir + "/model-00001-of-00002.safetensors", h1, p1), "write nvfp4 shard 1");
+
+    /* Shard 2: 0-D scalar F32 [] weight_scale_2 and input_scale on mlp.{gate,up}_proj */
+    const float mlp_s2 = 0.015625f; /* exact 2^-6 */
+    const float mlp_in_s = 0.00390625f;
+    std::vector<uint8_t> p2;
+    const auto gw_off  = append_bytes(p2, embed_w.data(), embed_w.size());
+    const auto gs_off  = append_bytes(p2, embed_s.data(), embed_s.size());
+    const auto gs2_off = append_bytes(p2, &mlp_s2, sizeof(float));
+    const auto gis_off = append_bytes(p2, &mlp_in_s, sizeof(float));
+    const auto uw_off  = append_bytes(p2, embed_w.data(), embed_w.size());
+    const auto us_off  = append_bytes(p2, embed_s.data(), embed_s.size());
+    const auto us2_off = append_bytes(p2, &mlp_s2, sizeof(float));
+    const auto uis_off = append_bytes(p2, &mlp_in_s, sizeof(float));
+
+    const std::string h2 =
+        std::string("{") +
+        "\"model.language_model.layers.0.mlp.gate_proj.weight\":{\"dtype\":\"U8\",\"shape\":[2,16],\"data_offsets\":[" +
+        std::to_string(gw_off.first) + "," + std::to_string(gw_off.second) + "]}," +
+        "\"model.language_model.layers.0.mlp.gate_proj.weight_scale\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,2],\"data_offsets\":[" +
+        std::to_string(gs_off.first) + "," + std::to_string(gs_off.second) + "]}," +
+        "\"model.language_model.layers.0.mlp.gate_proj.weight_scale_2\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[" +
+        std::to_string(gs2_off.first) + "," + std::to_string(gs2_off.second) + "]}," +
+        "\"model.language_model.layers.0.mlp.gate_proj.input_scale\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[" +
+        std::to_string(gis_off.first) + "," + std::to_string(gis_off.second) + "]}," +
+        "\"model.language_model.layers.0.mlp.up_proj.weight\":{\"dtype\":\"U8\",\"shape\":[2,16],\"data_offsets\":[" +
+        std::to_string(uw_off.first) + "," + std::to_string(uw_off.second) + "]}," +
+        "\"model.language_model.layers.0.mlp.up_proj.weight_scale\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,2],\"data_offsets\":[" +
+        std::to_string(us_off.first) + "," + std::to_string(us_off.second) + "]}," +
+        "\"model.language_model.layers.0.mlp.up_proj.weight_scale_2\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[" +
+        std::to_string(us2_off.first) + "," + std::to_string(us2_off.second) + "]}," +
+        "\"model.language_model.layers.0.mlp.up_proj.input_scale\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[" +
+        std::to_string(uis_off.first) + "," + std::to_string(uis_off.second) + "]}}";
+    CHECK(write_mock_safetensors(nv_dir + "/model-00002-of-00002.safetensors", h2, p2), "write nvfp4 shard 2");
+
+    const std::string idx = R"({
+      "metadata": {"total_size": 128},
+      "weight_map": {
+        "model.language_model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+        "model.language_model.embed_tokens.weight_scale": "model-00001-of-00002.safetensors",
+        "model.language_model.embed_tokens.weight_scale_2": "model-00001-of-00002.safetensors",
+        "model.language_model.layers.0.mlp.gate_proj.weight": "model-00002-of-00002.safetensors",
+        "model.language_model.layers.0.mlp.gate_proj.weight_scale": "model-00002-of-00002.safetensors",
+        "model.language_model.layers.0.mlp.gate_proj.weight_scale_2": "model-00002-of-00002.safetensors",
+        "model.language_model.layers.0.mlp.gate_proj.input_scale": "model-00002-of-00002.safetensors",
+        "model.language_model.layers.0.mlp.up_proj.weight": "model-00002-of-00002.safetensors",
+        "model.language_model.layers.0.mlp.up_proj.weight_scale": "model-00002-of-00002.safetensors",
+        "model.language_model.layers.0.mlp.up_proj.weight_scale_2": "model-00002-of-00002.safetensors",
+        "model.language_model.layers.0.mlp.up_proj.input_scale": "model-00002-of-00002.safetensors"
+      }
+    })";
+    CHECK(write_text(nv_dir + "/model.safetensors.index.json", idx), "write nvfp4 index.json");
+
+    sparkles::glimmer::GlimmerSafetensorsReader reader;
+    std::string err;
+    CHECK(reader.open(nv_dir, err), err.c_str());
+    CHECK(reader.num_shards() == 2u && reader.num_tensors() == 11u, "nvfp4 shard/tensor count mismatch");
+
+    /* Check 1-D [1] scalar F32 */
+    const auto* t_ew  = reader.find_lm("embed_tokens.weight");
+    const auto* t_es  = reader.find_lm("embed_tokens.weight_scale");
+    const auto* t_es2 = reader.find_lm("embed_tokens.weight_scale_2");
+    CHECK(t_ew && t_ew->dtype == sparkles::glimmer::StDtype::U8 && t_ew->nbytes == 32u, "embed U8 weight");
+    CHECK(t_es && t_es->dtype == sparkles::glimmer::StDtype::F8_E4M3 && t_es->nbytes == 4u, "embed F8_E4M3 scale");
+    CHECK(t_es2 && t_es2->dtype == sparkles::glimmer::StDtype::F32 &&
+          t_es2->shape.size() == 1u && t_es2->numel() == 1u && t_es2->nbytes == 4u, "embed 1-D F32 scale_2");
+    std::vector<uint8_t> got_ew, got_es;
+    float got_es2 = 0.0f;
+    CHECK(reader.read_raw_bytes(t_ew, got_ew) && got_ew == embed_w, "read_raw_bytes U8 weight");
+    CHECK(reader.read_raw_bytes(t_es, got_es) && got_es == embed_s, "read_raw_bytes F8_E4M3 scale");
+    CHECK(reader.read_scalar_f32(t_es2, got_es2) && got_es2 == embed_s2, "read_scalar_f32 1-D F32 [1]");
+
+    /* Check 0-D [] scalar F32 weight_scale_2 & input_scale + shared scale_2 verification */
+    const auto* t_gs2 = reader.find_lm("layers.0.mlp.gate_proj.weight_scale_2");
+    const auto* t_us2 = reader.find_lm("layers.0.mlp.up_proj.weight_scale_2");
+    const auto* t_gis = reader.find_lm("layers.0.mlp.gate_proj.input_scale");
+    CHECK(t_gs2 && t_gs2->dtype == sparkles::glimmer::StDtype::F32 &&
+          t_gs2->shape.empty() && t_gs2->numel() == 1u && t_gs2->nbytes == 4u, "0-D F32 [] scale_2 shape");
+    CHECK(t_gis && t_gis->dtype == sparkles::glimmer::StDtype::F32 &&
+          t_gis->shape.empty() && t_gis->numel() == 1u && t_gis->nbytes == 4u, "0-D F32 [] input_scale shape");
+    float got_gs2 = 0.0f, got_us2 = 0.0f, got_gis = 0.0f;
+    CHECK(reader.read_scalar_f32(t_gs2, got_gs2) && got_gs2 == mlp_s2, "read_scalar_f32 0-D gate weight_scale_2");
+    CHECK(reader.read_scalar_f32(t_us2, got_us2) && got_us2 == mlp_s2, "read_scalar_f32 0-D up weight_scale_2");
+    CHECK(reader.read_scalar_f32(t_gis, got_gis) && got_gis == mlp_in_s, "read_scalar_f32 0-D gate input_scale");
+    CHECK(std::fabs(got_gs2 - got_us2) <= 1e-7f * std::max(1.0f, std::fabs(got_gs2)), "shared weight_scale_2 match");
+
+    /* 4. Exact dequantization + GEMV + weightless normed-embedding verification on loaded tensors */
+    double w_deq[2][32];
+    for (uint32_t r = 0u; r < 2u; ++r) {
+        for (uint32_t c = 0u; c < 32u; ++c) {
+            const uint8_t byte = got_ew[r * 16u + (c >> 1)];
+            const uint8_t nib  = ((c & 1u) == 0u) ? (byte & 0xFu) : ((byte >> 4) & 0xFu);
+            const double  fp4  = cpu_fp4_e2m1_to_f64(nib);
+            const double  fp8  = cpu_fp8_e4m3fn_to_f64(got_es[r * 2u + (c >> 4)]);
+            w_deq[r][c] = fp4 * fp8 * (double)got_es2;
+        }
+    }
+    /* Spot-check block boundary: col 15 uses block 0 scale (1.0), col 16 uses block 1 scale (2.0) */
+    CHECK(std::fabs(w_deq[0][0] - (cpu_fp4_e2m1_to_f64(0x0u) * 1.0 * 0.25)) < 1e-12, "row0 col0 dequant");
+    CHECK(std::fabs(w_deq[0][1] - (cpu_fp4_e2m1_to_f64(0x1u) * 1.0 * 0.25)) < 1e-12, "row0 col1 dequant");
+    CHECK(std::fabs(w_deq[0][16] - (cpu_fp4_e2m1_to_f64(0x8u) * 2.0 * 0.25)) < 1e-12, "row0 col16 block1 dequant");
+    CHECK(std::fabs(w_deq[0][17] - (cpu_fp4_e2m1_to_f64(0x9u) * 2.0 * 0.25)) < 1e-12, "row0 col17 block1 dequant");
+
+    /* Verify block-factored GEMV dot matches dense dequantized dot to FP64 precision */
+    double x_vec[32];
+    for (uint32_t c = 0u; c < 32u; ++c) x_vec[c] = ((double)((int)c - 15)) * 0.125;
+    for (uint32_t r = 0u; r < 2u; ++r) {
+        double ref_dot = 0.0;
+        for (uint32_t c = 0u; c < 32u; ++c) ref_dot += x_vec[c] * w_deq[r][c];
+
+        double blk_dot_acc = 0.0;
+        for (uint32_t b = 0u; b < 2u; ++b) {
+            double d = 0.0;
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint8_t byte = got_ew[r * 16u + b * 8u + j];
+                d += x_vec[b * 16u + j * 2u + 0u] * cpu_fp4_e2m1_to_f64(byte & 0xFu);
+                d += x_vec[b * 16u + j * 2u + 1u] * cpu_fp4_e2m1_to_f64((byte >> 4) & 0xFu);
+            }
+            blk_dot_acc += d * cpu_fp8_e4m3fn_to_f64(got_es[r * 2u + b]);
+        }
+        const double factored_dot = blk_dot_acc * (double)got_es2;
+        CHECK(std::fabs(ref_dot - factored_dot) < 1e-12, "block-factored NVFP4 GEMV dot must match dense dequant");
+    }
+
+    /* Verify NVFP4 weightless normed embedding includes scale_2 before RMSNorm eps */
+    {
+        double sq = 0.0;
+        for (uint32_t c = 0u; c < 32u; ++c) sq += w_deq[1][c] * w_deq[1][c];
+        const double inv_rms = 1.0 / std::sqrt(sq / 32.0 + 1e-5);
+        double norm_sq = 0.0;
+        for (uint32_t c = 0u; c < 32u; ++c) {
+            const double y = w_deq[1][c] * inv_rms;
+            norm_sq += y * y;
+        }
+        CHECK(std::fabs((norm_sq / 32.0) - 1.0) < 1e-3, "NVFP4 normed embedding unit RMS check");
+    }
+
+    reader.close();
+    ::unlink((nv_dir + "/model-00001-of-00002.safetensors").c_str());
+    ::unlink((nv_dir + "/model-00002-of-00002.safetensors").c_str());
+    ::unlink((nv_dir + "/model.safetensors.index.json").c_str());
+    ::rmdir(nv_dir.c_str());
+    return 0;
+}
+
 int test_glimmer_fp64_math_invariants() {
     /* 1. Weightless normed embedding vs Centered (1+w) vs Standard (w) RMSNorm */
     const double x[4] = {1.0, -2.0, 3.0, -4.0};
@@ -1026,6 +1266,7 @@ int main(int argc, char** argv) {
     int rc = 0;
     if (rc == 0) rc = test_glimmer_config_parsing(tmp_dir);
     if (rc == 0) rc = test_glimmer_safetensors_reader(tmp_dir);
+    if (rc == 0) rc = test_glimmer_nvfp4_safetensors_and_math(tmp_dir);
     if (rc == 0) rc = test_glimmer_fp64_math_invariants();
     if (rc == 0) rc = test_synthetic_bpe_and_specials(tmp_dir);
     if (rc == 0) rc = test_chat_template_and_visible_key(tmp_dir);
@@ -1036,7 +1277,7 @@ int main(int argc, char** argv) {
     ::rmdir(tmp_dir.c_str());
 
     if (rc != 0) return rc;
-    std::printf("[PASS] synthetic Glimmer config, safetensors, FP64 math, tokenizer, chat template & stream decoder tests\n");
+    std::printf("[PASS] synthetic Glimmer config, safetensors (BF16+NVFP4), FP64/NVFP4 math, tokenizer, chat template & stream decoder tests\n");
 
     /* Optional real-model smoke check */
     std::string model_dir;
@@ -1044,6 +1285,8 @@ int main(int argc, char** argv) {
         model_dir = argv[1];
     } else if (const char* env_dir = std::getenv("GLIMMER_MODEL_DIR"); env_dir && env_dir[0] != '\0') {
         model_dir = env_dir;
+    } else if (file_exists("models/Muse-Glimmer-1.5-30B-NVFP4/tokenizer.json")) {
+        model_dir = "models/Muse-Glimmer-1.5-30B-NVFP4";
     } else if (file_exists("models/Muse-Glimmer-1.5-30B/tokenizer.json")) {
         model_dir = "models/Muse-Glimmer-1.5-30B";
     }

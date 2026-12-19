@@ -62,13 +62,75 @@ void debug_print_bf16_stats(cudaStream_t st, int layer_idx, const char* tag,
                  h0, h1, h2, h3);
 }
 
-/* Linear projection: Y[M, N] = X[M, K] @ W[N, K]^T (BF16 -> BF16). */
-bool linear_bf16_bf16(GlimmerEngine* eng,
-                      const __nv_bfloat16* X,
-                      const GlimmerLinearWeight& W,
-                      __nv_bfloat16* Y,
-                      uint32_t M) {
+/* Tiled NVFP4 -> BF16 dequant + cuBLAS BF16 Tensor Core prefill GEMM (M > 4).
+ * Bounds scratch strictly to eng->dequant_scratch_elems (<= 256 MiB) while matching
+ * exact W4A16 NVFP4 dequant math. */
+bool linear_nvfp4_cublas_tiled(GlimmerEngine* eng,
+                               const __nv_bfloat16* X,
+                               const GlimmerLinearWeight& W,
+                               void* Y_raw,
+                               cudaDataType_t out_dtype,
+                               size_t out_elem_bytes,
+                               uint32_t M) {
+    if (!eng->d_dequant_scratch || eng->dequant_scratch_elems < (size_t)W.cols) {
+        return false;
+    }
+    const uint8_t* w_pk = static_cast<const uint8_t*>(W.data);
+    const uint8_t* w_sc = W.scale;
+    const size_t half_k = (size_t)(W.cols >> 1);
+    const size_t blk_k  = (size_t)(W.cols >> 4);
+
+    uint32_t max_rows = (uint32_t)std::min<size_t>(W.rows, eng->dequant_scratch_elems / (size_t)W.cols);
+    if (max_rows == 0u) return false;
+    if (max_rows < W.rows && max_rows >= 16u) {
+        max_rows &= ~15u; /* Keep Y + row0 32B/64B aligned for Tensor Core epilogue */
+    }
+
+    const float alpha = 1.0f;
+    const float beta  = 0.0f;
+    uint8_t* y_bytes  = static_cast<uint8_t*>(Y_raw);
+
+    for (uint32_t row0 = 0u; row0 < W.rows; row0 += max_rows) {
+        const uint32_t n_tile = std::min(max_rows, W.rows - row0);
+        const uint8_t* pk_tile = w_pk + (size_t)row0 * half_k;
+        const uint8_t* sc_tile = w_sc + (size_t)row0 * blk_k;
+        const float*   s2_tile = W.scale_f32 ? (W.scale_f32 + row0) : nullptr;
+
+        launch_dequant_nvfp4_to_bf16(
+            pk_tile, sc_tile, W.scale2, s2_tile,
+            eng->d_dequant_scratch, n_tile, W.cols, eng->stream);
+
+        const cublasStatus_t st = cublasGemmEx(
+            eng->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            (int)n_tile, (int)M, (int)W.cols,
+            &alpha,
+            eng->d_dequant_scratch, CUDA_R_16BF, (int)W.cols,
+            X,                      CUDA_R_16BF, (int)W.cols,
+            &beta,
+            y_bytes + (size_t)row0 * out_elem_bytes, out_dtype, (int)W.rows,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) return false;
+    }
+    return true;
+}
+
+/* Linear projection: Y[M, N] = X[M, K] @ W[N, K]^T (BF16 -> BF16, dispatches BF16 vs NVFP4). */
+bool linear_forward_bf16(GlimmerEngine* eng,
+                         const __nv_bfloat16* X,
+                         const GlimmerLinearWeight& W,
+                         __nv_bfloat16* Y,
+                         uint32_t M) {
     if (M == 0u || W.rows == 0u || W.cols == 0u) return true;
+    if (W.format == GLIMMER_WEIGHT_NVFP4) {
+        if (M <= 4u) {
+            launch_nvfp4_gemv_bf16(
+                X, static_cast<const uint8_t*>(W.data), W.scale,
+                W.scale2, W.scale_f32, Y, M, W.rows, W.cols, eng->stream);
+            return true;
+        }
+        return linear_nvfp4_cublas_tiled(eng, X, W, Y, CUDA_R_16BF, sizeof(__nv_bfloat16), M);
+    }
+    if (W.format != GLIMMER_WEIGHT_BF16) return false;
     const __nv_bfloat16* w_ptr = static_cast<const __nv_bfloat16*>(W.data);
     if (M <= 4u) {
         launch_bf16_gemv_bf16(X, w_ptr, Y, M, W.rows, W.cols, eng->stream);
@@ -89,12 +151,22 @@ bool linear_bf16_bf16(GlimmerEngine* eng,
 }
 
 /* Linear projection: Y[M, N] = X[M, K] @ W[N, K]^T (BF16 -> FP32, used for LM head). */
-bool linear_bf16_f32(GlimmerEngine* eng,
-                     const __nv_bfloat16* X,
-                     const GlimmerLinearWeight& W,
-                     float* Y,
-                     uint32_t M) {
+bool linear_forward_f32(GlimmerEngine* eng,
+                        const __nv_bfloat16* X,
+                        const GlimmerLinearWeight& W,
+                        float* Y,
+                        uint32_t M) {
     if (M == 0u || W.rows == 0u || W.cols == 0u) return true;
+    if (W.format == GLIMMER_WEIGHT_NVFP4) {
+        if (M <= 4u) {
+            launch_nvfp4_gemv_f32(
+                X, static_cast<const uint8_t*>(W.data), W.scale,
+                W.scale2, W.scale_f32, Y, M, W.rows, W.cols, eng->stream);
+            return true;
+        }
+        return linear_nvfp4_cublas_tiled(eng, X, W, Y, CUDA_R_32F, sizeof(float), M);
+    }
+    if (W.format != GLIMMER_WEIGHT_BF16) return false;
     const __nv_bfloat16* w_ptr = static_cast<const __nv_bfloat16*>(W.data);
     if (M <= 4u) {
         launch_bf16_gemv_f32(X, w_ptr, Y, M, W.rows, W.cols, eng->stream);
@@ -141,8 +213,13 @@ bool forward_trunk(GlimmerEngine* eng,
     cudaStream_t st = eng->stream;
 
     /* 1. Normed embedding (weightless RMSNorm, eps = rms_norm_eps) */
-    launch_embed_normed(eng->d_embed_tokens, eng->d_tok_in, eng->d_x,
-                        M, H, V, cfg.rms_norm_eps, st);
+    if (eng->embed_format == GLIMMER_WEIGHT_NVFP4) {
+        launch_embed_normed_nvfp4(eng->d_embed_nvfp4_w, eng->d_embed_nvfp4_s, eng->embed_nvfp4_s2,
+                                  eng->d_tok_in, eng->d_x, M, H, V, cfg.rms_norm_eps, st);
+    } else {
+        launch_embed_normed(eng->d_embed_tokens, eng->d_tok_in, eng->d_x,
+                            M, H, V, cfg.rms_norm_eps, st);
+    }
     if (debug_layers) {
         debug_print_bf16_stats(st, -1, "embed_normed", eng->d_x, M, H);
     }
@@ -167,7 +244,7 @@ bool forward_trunk(GlimmerEngine* eng,
                             M, H, cfg.rms_norm_eps, /*centered_weight=*/true, st);
 
         /* 2b. Stacked Q, K, V, Gate projection */
-        if (!linear_bf16_bf16(eng, eng->d_x_norm, lw.qkvg_proj, eng->d_qkvg, M)) {
+        if (!linear_forward_bf16(eng, eng->d_x_norm, lw.qkvg_proj, eng->d_qkvg, M)) {
             return false;
         }
 
@@ -231,7 +308,7 @@ bool forward_trunk(GlimmerEngine* eng,
         }
 
         /* 2e. Output projection + Post-Attention CenteredRMSNorm (1+w, 1e-8) + Residual Add */
-        if (!linear_bf16_bf16(eng, eng->d_attn_out, lw.o_proj, eng->d_sub_out, M)) {
+        if (!linear_forward_bf16(eng, eng->d_attn_out, lw.o_proj, eng->d_sub_out, M)) {
             return false;
         }
         launch_centered_rmsnorm_residual_add_bf16(
@@ -249,11 +326,11 @@ bool forward_trunk(GlimmerEngine* eng,
                             M, H, cfg.rms_norm_eps, /*centered_weight=*/true, st);
 
         /* 2g. Stacked Gate+Up projection + SwiGLU + Down projection */
-        if (!linear_bf16_bf16(eng, eng->d_x_norm, lw.gate_up_proj, eng->d_mlp_gate_up, M)) {
+        if (!linear_forward_bf16(eng, eng->d_x_norm, lw.gate_up_proj, eng->d_mlp_gate_up, M)) {
             return false;
         }
         launch_swiglu_split_bf16(eng->d_mlp_gate_up, eng->d_mlp_act, M, I, st);
-        if (!linear_bf16_bf16(eng, eng->d_mlp_act, lw.down_proj, eng->d_sub_out, M)) {
+        if (!linear_forward_bf16(eng, eng->d_mlp_act, lw.down_proj, eng->d_sub_out, M)) {
             return false;
         }
 
@@ -286,7 +363,7 @@ bool compute_logits_from_hidden(GlimmerEngine* eng,
         debug_print_bf16_stats(st, (int)cfg.num_hidden_layers, "final_norm",
                                eng->d_x_norm, M, cfg.hidden_size);
     }
-    if (!linear_bf16_f32(eng, eng->d_x_norm, eng->lm_head, dst_logits, M)) {
+    if (!linear_forward_f32(eng, eng->d_x_norm, eng->lm_head, dst_logits, M)) {
         return false;
     }
     launch_logit_scale_softcap(dst_logits, M, cfg.vocab_size,
