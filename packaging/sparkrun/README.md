@@ -90,9 +90,14 @@ Recipes in `packaging/sparkrun/recipes/` follow the `spark-arena/community-recip
 
 ### Upstream sparkrun runtime plugin requirement
 
-Stock `sparkrun` resolves every `runtime:` value against registered `sparkrun.runtime` plugins and does not ship a generic Docker runtime. Running these recipes with `runtime: sparkles` requires either an upstream `sparkles` `RuntimePlugin` in `spark-arena/sparkrun` or an external plugin installed with `sparkrun plugins add` in the same format as `spark-arena/sparkrun-flare`.
+Stock `sparkrun` resolves every `runtime:` value against registered `sparkrun.runtime` plugins and does not ship a generic Docker runtime. Install the external [`sparkrun-sparkles`](../sparkrun-sparkles/README.md) plugin from `packaging/sparkrun-sparkles/` so `sparkrun` registers `runtime: sparkles` directly:
 
-For local solo smoke testing before a `sparkles` plugin is registered, `sparkrun` allows overriding `-o runtime=tokenary` because `TokenaryRuntime.generate_command` returns an explicit `command:` block verbatim while handling HuggingFace downloads and `{launch.model_path}` interpolation. Do not submit leaderboard runs under `runtime: tokenary` because Spark Arena groups results by the recipe runtime field.
+```bash
+pip install ./packaging/sparkrun-sparkles
+sparkrun plugins enable sparkles
+```
+
+For local solo smoke testing without installing `sparkrun-sparkles`, `sparkrun` allows overriding `-o runtime=tokenary` because `TokenaryRuntime.generate_command` returns an explicit `command:` block verbatim while handling HuggingFace downloads and `{launch.model_path}` interpolation. Do not submit leaderboard runs under `runtime: tokenary` because Spark Arena groups results by the recipe runtime field.
 
 ### Pull request and leaderboard submission workflow
 

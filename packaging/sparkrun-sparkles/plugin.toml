@@ -1,0 +1,6 @@
+schema = 1
+name = "sparkles"
+module = "sparkrun_sparkles"
+repository = "https://github.com/devteapot/Sparkles.git"
+sparkrun = ">=0.4.2,<0.5"
+source = "src/sparkrun_sparkles"

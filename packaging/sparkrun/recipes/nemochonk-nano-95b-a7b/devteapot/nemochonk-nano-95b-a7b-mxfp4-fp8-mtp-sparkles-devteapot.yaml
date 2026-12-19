@@ -25,7 +25,7 @@ metadata:
   kv_dtype: fp8
   model_vram: 55.1
   hardware: DGX-Spark-SM121
-  native_apis: [chat_completions, completions, responses, messages]
+  native_apis: [chat_completions, responses, messages]
 
 defaults:
   host: 0.0.0.0
