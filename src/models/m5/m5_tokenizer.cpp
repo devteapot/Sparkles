@@ -593,6 +593,16 @@ public:
         if (opts_.split_think) {
             if (token_id == tok_->id_begin_think) {
                 flush_utf8_into_active(d, false);
+                if (in_tool_calls_) {
+                    if (has_pending_tool_call()) {
+                        finalize_tool_calls(d);
+                    }
+                    in_tool_calls_ = false;
+                    reset_tool_buffers();
+                    if (hit_stop_) {
+                        return d;
+                    }
+                }
                 in_think_ = true;
                 return d;
             }
@@ -603,25 +613,39 @@ public:
             }
         }
 
-        /* Handle native [TOOL_CALLS] control token */
-        if (opts_.parse_tool_calls && token_id == tok_->id_tool_calls) {
+        /* Handle native [TOOL_CALLS] control token (only outside [THINK]...[/THINK]) */
+        if (opts_.parse_tool_calls && !in_think_ && token_id == tok_->id_tool_calls) {
             flush_utf8_into_active(d, false);
             if (in_tool_calls_ && has_pending_tool_call()) {
                 finalize_tool_calls(d);
+                if (hit_stop_) {
+                    in_tool_calls_ = false;
+                    reset_tool_buffers();
+                    return d;
+                }
             }
             in_tool_calls_ = true;
             reset_tool_buffers();
+            if (!opts_.skip_special_in_text) {
+                tool_raw_buf_ += tok_->decode_token_bytes(token_id);
+            }
             return d;
         }
 
         if (tok_->is_control_token(token_id)) {
             if (in_tool_calls_ && token_id == tok_->id_args) {
+                if (!opts_.skip_special_in_text) {
+                    tool_raw_buf_ += tok_->decode_token_bytes(token_id);
+                }
                 if (tool_stage_ != ToolStage::ARGS) {
                     tool_stage_ = ToolStage::ARGS;
                 }
                 return d;
             }
             if (in_tool_calls_ && token_id == tok_->id_call_id) {
+                if (!opts_.skip_special_in_text) {
+                    tool_raw_buf_ += tok_->decode_token_bytes(token_id);
+                }
                 if (tool_stage_ == ToolStage::NAME) {
                     tool_stage_ = ToolStage::CALL_ID;
                 }
@@ -634,6 +658,7 @@ public:
 
         const std::string bytes = tok_->decode_token_bytes(token_id);
         if (in_tool_calls_) {
+            tool_raw_buf_ += bytes;
             if (tool_stage_ == ToolStage::ARGS) {
                 tool_args_buf_ += bytes;
             } else if (tool_stage_ == ToolStage::CALL_ID) {
@@ -656,6 +681,8 @@ public:
         if (in_tool_calls_ && has_pending_tool_call()) {
             finalize_tool_calls(d);
         }
+        in_tool_calls_ = false;
+        reset_tool_buffers();
         return d;
     }
 
@@ -725,7 +752,8 @@ private:
 
     bool has_pending_tool_call() const {
         return !tool_name_buf_.empty() || !tool_call_id_buf_.empty() ||
-               !tool_args_buf_.empty() || tool_stage_ != ToolStage::NAME;
+               !tool_args_buf_.empty() || !tool_raw_buf_.empty() ||
+               tool_stage_ != ToolStage::NAME;
     }
 
     void reset_tool_buffers() {
@@ -733,72 +761,46 @@ private:
         tool_name_buf_.clear();
         tool_call_id_buf_.clear();
         tool_args_buf_.clear();
+        tool_raw_buf_.clear();
+    }
+
+    void emit_fallback_content(StreamDelta& d, std::string_view raw) {
+        if (raw.empty()) return;
+        utf8_pending_.append(raw.data(), raw.size());
+        const bool saved_think = in_think_;
+        in_think_ = false;
+        flush_utf8_into_active(d, /*force_eof=*/true);
+        in_think_ = saved_think;
+        check_stops(d);
+    }
+
+    std::string make_call_id(uint32_t index) const {
+        return "call_" + std::to_string(opts_.call_id_seed) + "_" + std::to_string(index);
     }
 
     void finalize_tool_calls(StreamDelta& d) {
         /* Support BOTH Mistral v13+ `[TOOL_CALLS]name[ARGS]{...}` format (tracked via real
          * id_args/id_call_id control tokens so literal "[ARGS]" in payloads never collides)
-         * AND legacy JSON array `[...]`. */
+         * AND legacy JSON array `[...]`. Every emitted tool call MUST have a non-empty name
+         * and arguments that parse as a valid RFC 8259 JSON object; invalid or non-object
+         * payloads gracefully fall back to plain assistant content. */
         if (tool_stage_ == ToolStage::ARGS) {
-            CompletedToolCall tc{};
-            tc.index = (uint32_t)completed_calls_.size();
-            tc.name  = tool_name_buf_;
-            if (!tool_call_id_buf_.empty()) {
-                tc.id = tool_call_id_buf_;
-            } else {
-                tc.id = "call_" + std::to_string(opts_.call_id_seed + tc.index);
-            }
             JsonValue parsed_args;
-            if (JsonParser::parse(tool_args_buf_, parsed_args) && parsed_args.is_object()) {
-                tc.arguments_json = parsed_args.to_json(/*python_spacing=*/false);
-            } else {
-                tc.arguments_json = tool_args_buf_;
-            }
-            /* Replay cache stores ONLY the raw [ARGS] payload so apply_chat_template does not
-             * duplicate `name[ARGS]` on Turn N+1 replay. */
-            tc.raw_xml_body = tool_args_buf_;
-
-            ToolCallDelta td{};
-            td.index           = tc.index;
-            td.id              = tc.id;
-            td.name            = tc.name;
-            td.arguments_delta = tc.arguments_json;
-            td.is_open         = true;
-            d.tool_call_deltas.push_back(std::move(td));
-            completed_calls_.push_back(std::move(tc));
-            reset_tool_buffers();
-            return;
-        }
-
-        /* JSON array format: [{"name": "...", "arguments": {...}}] */
-        JsonValue arr;
-        std::string jerr;
-        if (JsonParser::parse(tool_name_buf_, arr, &jerr) && arr.is_array()) {
-            for (const auto& item : arr.arr) {
-                if (!item.is_object()) continue;
-                const JsonValue* nv = item.get("name");
-                const JsonValue* av = item.get("arguments");
-                if (!nv || !nv->is_string()) continue;
+            if (!tool_name_buf_.empty() &&
+                JsonParser::parse(tool_args_buf_, parsed_args) &&
+                parsed_args.is_object()) {
                 CompletedToolCall tc{};
                 tc.index = (uint32_t)completed_calls_.size();
-                if (const JsonValue* iv = item.get("id"); iv && iv->is_string()) tc.id = iv->sval;
-                else tc.id = "call_" + std::to_string(opts_.call_id_seed + tc.index);
-                tc.name = nv->sval;
-                if (!av) {
-                    tc.arguments_json = "{}";
-                    tc.raw_xml_body   = "{}";
-                } else if (av->is_string()) {
-                    JsonValue parsed_av;
-                    if (JsonParser::parse(av->sval, parsed_av) && parsed_av.is_object()) {
-                        tc.arguments_json = parsed_av.to_json(/*python_spacing=*/false);
-                    } else {
-                        tc.arguments_json = av->sval;
-                    }
-                    tc.raw_xml_body = av->sval;
+                tc.name  = tool_name_buf_;
+                if (!tool_call_id_buf_.empty()) {
+                    tc.id = tool_call_id_buf_;
                 } else {
-                    tc.arguments_json = av->to_json(/*python_spacing=*/false);
-                    tc.raw_xml_body   = tc.arguments_json;
+                    tc.id = make_call_id(tc.index);
                 }
+                tc.arguments_json = parsed_args.to_json(/*python_spacing=*/false);
+                /* Replay cache stores ONLY the raw [ARGS] payload so apply_chat_template does not
+                 * duplicate `name[ARGS]` on Turn N+1 replay. */
+                tc.raw_xml_body = tool_args_buf_;
 
                 ToolCallDelta td{};
                 td.index           = tc.index;
@@ -808,9 +810,80 @@ private:
                 td.is_open         = true;
                 d.tool_call_deltas.push_back(std::move(td));
                 completed_calls_.push_back(std::move(tc));
+            } else {
+                emit_fallback_content(d, tool_raw_buf_);
+            }
+            reset_tool_buffers();
+            return;
+        }
+
+        /* JSON array format: [{"name": "...", "arguments": {...}}] */
+        JsonValue arr;
+        std::string jerr;
+        if (tool_stage_ == ToolStage::NAME &&
+            JsonParser::parse(tool_name_buf_, arr, &jerr) && arr.is_array()) {
+            size_t emitted = 0u;
+            std::string invalid_items_fallback;
+            for (const auto& item : arr.arr) {
+                bool valid_item = false;
+                std::string tc_name;
+                std::string tc_id;
+                std::string args_json;
+                std::string raw_body;
+                if (item.is_object()) {
+                    const JsonValue* nv = item.get("name");
+                    const JsonValue* av = item.get("arguments");
+                    if (nv && nv->is_string() && !nv->sval.empty()) {
+                        tc_name = nv->sval;
+                        if (const JsonValue* iv = item.get("id"); iv && iv->is_string() && !iv->sval.empty()) {
+                            tc_id = iv->sval;
+                        }
+                        if (!av) {
+                            args_json  = "{}";
+                            raw_body   = "{}";
+                            valid_item = true;
+                        } else if (av->is_object()) {
+                            args_json  = av->to_json(/*python_spacing=*/false);
+                            raw_body   = args_json;
+                            valid_item = true;
+                        } else if (av->is_string()) {
+                            JsonValue parsed_av;
+                            if (JsonParser::parse(av->sval, parsed_av) && parsed_av.is_object()) {
+                                args_json  = parsed_av.to_json(/*python_spacing=*/false);
+                                raw_body   = av->sval;
+                                valid_item = true;
+                            }
+                        }
+                    }
+                }
+                if (valid_item) {
+                    CompletedToolCall tc{};
+                    tc.index          = (uint32_t)completed_calls_.size();
+                    tc.id             = tc_id.empty() ? make_call_id(tc.index) : tc_id;
+                    tc.name           = std::move(tc_name);
+                    tc.arguments_json = std::move(args_json);
+                    tc.raw_xml_body   = std::move(raw_body);
+
+                    ToolCallDelta td{};
+                    td.index           = tc.index;
+                    td.id              = tc.id;
+                    td.name            = tc.name;
+                    td.arguments_delta = tc.arguments_json;
+                    td.is_open         = true;
+                    d.tool_call_deltas.push_back(std::move(td));
+                    completed_calls_.push_back(std::move(tc));
+                    ++emitted;
+                } else {
+                    invalid_items_fallback += item.to_json(/*python_spacing=*/false);
+                }
+            }
+            if (emitted == 0u) {
+                emit_fallback_content(d, tool_raw_buf_);
+            } else if (!invalid_items_fallback.empty()) {
+                emit_fallback_content(d, invalid_items_fallback);
             }
         } else {
-            tool_error_ = "failed to parse Mistral [TOOL_CALLS] payload: " + jerr;
+            emit_fallback_content(d, tool_raw_buf_);
         }
         reset_tool_buffers();
     }
@@ -826,6 +899,7 @@ private:
     std::string                     tool_name_buf_;
     std::string                     tool_call_id_buf_;
     std::string                     tool_args_buf_;
+    std::string                     tool_raw_buf_;
     std::string                     tool_error_;
     std::vector<CompletedToolCall>  completed_calls_;
 };
@@ -1517,13 +1591,25 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
             }
             if (!emit_proto(id_end_inst, "[/INST]")) return rc;
         } else if (m.role == "assistant") {
-            if (opts.preserve_thinking && m.has_reasoning && !m.reasoning_content.empty()) {
+            const bool has_nonempty_reasoning = m.has_reasoning && !m.reasoning_content.empty();
+            if (opts.preserve_thinking && has_nonempty_reasoning) {
                 if (!emit_proto(id_begin_think, "[THINK]")) return rc;
-                if (!emit_data(m.reasoning_content, /*in_visible=*/false)) return rc;
+                if (!emit_data(m.reasoning_content, /*in_visible=*/true)) return rc;
                 if (!emit_proto(id_end_think, "[/THINK]")) return rc;
+            } else if (!opts.preserve_thinking && has_nonempty_reasoning) {
+                /* Mark stripped historical reasoning in visible_bytes so preserve_thinking=false
+                 * never aliases a cached hidden-reasoning Turn-1 KV state. */
+                append_framed_segment(rc.visible_bytes, 'S', "");
+                rc.visible_boundaries.push_back({(uint32_t)rc.visible_bytes.size(), (uint32_t)rc.token_ids.size()});
             }
             if (!m.content.empty()) {
                 if (!emit_data(m.content, true)) return rc;
+            } else if (!m.parts.empty()) {
+                for (const auto& part : m.parts) {
+                    if (part.kind == ChatContentPart::Kind::TEXT && !part.text.empty()) {
+                        if (!emit_data(part.text, true)) return rc;
+                    }
+                }
             }
             /* Mistral V13/V15 tool calls omit deprecated [CALL_ID]: [TOOL_CALLS]name[ARGS]{...} */
             for (const auto& tc : m.tool_calls) {
