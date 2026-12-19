@@ -2671,7 +2671,7 @@ void m5_engine_sync_stream(M5Engine* eng) {
 void m5_engine_reset_session(M5Engine* eng, uint32_t sess) {
     if (!eng || sess >= eng->opts.max_batch) return;
     eng->sess_pos[sess] = 0u;
-    eng->suffix_indices[sess].reset();
+    eng->reset_slot_suffix_state(sess);
     const size_t conv_b = (size_t)eng->cfg.gdp_conv_dim() * (eng->cfg.gdp_conv_kernel - 1u) * sizeof(__nv_bfloat16);
     const size_t ssm_b  = (size_t)eng->cfg.gdp_num_heads * eng->cfg.gdp_key_head_dim * eng->cfg.gdp_head_dim * sizeof(float);
     for (uint32_t g = 0u; g < eng->num_gdp_layers; ++g) {
@@ -2757,15 +2757,20 @@ bool m5_engine_copy_kv_page(M5Engine* eng, int32_t dst_page, int32_t src_page) {
 }
 
 void m5_engine_suffix_reset_slot(M5Engine* eng, uint32_t sess) {
-    if (eng && sess < eng->opts.max_batch) eng->suffix_indices[sess].reset();
+    if (eng && sess < eng->opts.max_batch) eng->reset_slot_suffix_state(sess);
 }
 void m5_engine_suffix_observe_slot(M5Engine* eng, uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n) {
-    if (eng && sess < eng->opts.max_batch) eng->suffix_indices[sess].append(start_pos, tokens, n);
+    if (eng && sess < eng->opts.max_batch && start_pos >= 0) {
+        eng->observe_slot_suffix_span(sess, (uint32_t)start_pos, tokens, n);
+    }
 }
 bool m5_engine_suffix_batch_has_match(const M5Engine* eng, uint32_t B, const uint32_t* slot_ids) {
-    if (!eng || !eng->opts.use_suffix || !slot_ids) return false;
+    if (!eng || !eng->suffix_runtime_enabled() || !slot_ids) return false;
     for (uint32_t i = 0u; i < B; ++i) {
-        if (slot_ids[i] < eng->opts.max_batch && eng->suffix_indices[slot_ids[i]].lookup(1).count > 0) return true;
+        if (slot_ids[i] < eng->opts.max_batch &&
+            eng->lookup_slot_suffix(slot_ids[i], nullptr, 0, 3, true).count >= 3) {
+            return true;
+        }
     }
     return false;
 }
@@ -2867,6 +2872,7 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
     const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
     run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill);
     eng->sess_pos[sess] = start_pos + T;
+    eng->observe_slot_suffix_span(sess, start_pos, tokens, T);
 
     const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(T - 1u) * c.hidden_size;
     cudaMemcpyAsync(eng->d_slot_hidden + (size_t)sess * c.hidden_size, d_last_h,
@@ -2890,6 +2896,7 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
         int32_t tok = 0;
         cudaMemcpyAsync(&tok, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
+        eng->observe_slot_suffix_cur(sess, start_pos + T, tok);
         if (next_token_out) *next_token_out = tok;
     }
     return true;
@@ -3027,6 +3034,7 @@ bool m5_engine_prefill_chunk_logprobs(M5Engine* eng,
     const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
     run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill);
     eng->sess_pos[sess] = start_pos + T;
+    eng->observe_slot_suffix_span(sess, start_pos, tokens, T);
 
     const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(T - 1u) * c.hidden_size;
     cudaMemcpyAsync(eng->d_slot_hidden + (size_t)sess * c.hidden_size, d_last_h,
@@ -3398,6 +3406,7 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
         const uint32_t s = items[i].sess;
         const uint32_t L = items[i].tok_len;
         eng->sess_pos[s] = start_pos[i] + L;
+        eng->observe_slot_suffix_span(s, start_pos[i], items[i].tokens, L);
 
         const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(offsets[i] + L - 1u) * H;
         cudaMemcpyAsync(eng->d_slot_hidden + (size_t)s * H, d_last_h,
@@ -3436,6 +3445,10 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
             for (uint32_t b = 0u; b < B_comp; ++b) {
                 next_tokens_out[comp_item_idx[b]] = h_out[b];
             }
+        }
+        for (uint32_t b = 0u; b < B_comp; ++b) {
+            const uint32_t s = comp_slots[b];
+            eng->observe_slot_suffix_cur(s, eng->sess_pos[s], h_out[b]);
         }
     }
     return true;
@@ -3744,6 +3757,12 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
 
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
         m5_mtp_note_ar_decode_slots(eng->mtp, B, slot_ids, h_seq);
+    }
+    for (uint32_t b = 0u; b < B; ++b) {
+        const uint32_t s = slot_ids[b];
+        const uint32_t pre_p = (h_seq[b] > 0u) ? (h_seq[b] - 1u) : 0u;
+        eng->observe_slot_suffix_cur(s, pre_p, input_tokens[b]);
+        eng->observe_slot_suffix_emitted(s, pre_p, &next_tokens_out[b], 1u);
     }
     return true;
 }

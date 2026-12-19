@@ -14,10 +14,423 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
+
+struct M5ConsensusSuffixMatch {
+    static constexpr int MAX_TOKENS = 8;
+    int32_t tokens[MAX_TOKENS] = {};
+    int     count              = 0; /* consensus-approved continuation tokens */
+    int     raw_count          = 0; /* total available continuation tokens */
+    int     match_len          = 0; /* longest matched suffix length (2 or 3..64) */
+    int     n_ties             = 0; /* number of tied longest matches */
+};
+
+/* Zero-VRAM CPU 2-gram + 3-gram consensus SuffixIndex tailored for hybrid MTP-7:
+ *   - Distinguishes unanimous structural/verbatim spans (e.g. JSON keys, repeated code)
+ *     from diverging variable fields (changing numbers/identifiers) via tie consensus.
+ *   - Supports read-only virtual-tail lookup (hist_ || extra[0..n_extra-1]) in <0.01 ms
+ *     for Tier-1 MTP-3 + ConsensusSuffix tail extension without mutating history.
+ *   - Lazy hash-table allocation (0 bytes for idle slots) + O(1) duplicate suppression. */
+class M5ConsensusSuffix {
+public:
+    static constexpr int MAX_MATCH   = 64;
+    static constexpr int BUCKETS     = 65536;
+    static constexpr int MAX_PROBE   = 64;
+    static constexpr int MAX_TIES    = 16;
+    static constexpr int DEFAULT_CAP = 131072;
+
+    explicit M5ConsensusSuffix(int cap_tokens = DEFAULT_CAP)
+        : cap_tokens_(std::max(cap_tokens, 64)) {}
+
+    void reset() noexcept {
+        hist_.clear();
+        prev3_.clear();
+        prev2_.clear();
+        prev1_.clear();
+        origin_pos_ = 0;
+        next_pos_   = 0u;
+        last_tok_   = -1;
+        has_repeat_ = false;
+        if (!head3_.empty()) bump_gen();
+    }
+
+    void append(int start_pos, const int32_t* tokens, size_t n) {
+        if (n == 0u || tokens == nullptr || start_pos < 0) return;
+        ensure_tables();
+        if (hist_.empty()) {
+            origin_pos_ = start_pos;
+        }
+        const int rel = start_pos - origin_pos_;
+        if (rel < 0 || rel > static_cast<int>(hist_.size())) {
+            hist_.clear();
+            prev3_.clear();
+            prev2_.clear();
+            prev1_.clear();
+            origin_pos_ = start_pos;
+            bump_gen();
+        } else if (rel < static_cast<int>(hist_.size())) {
+            hist_.resize(static_cast<size_t>(rel));
+            rebuild_index();
+        }
+
+        const size_t old_n = hist_.size();
+        hist_.reserve(old_n + n);
+        prev3_.reserve(old_n + n);
+        prev2_.reserve(old_n + n);
+        prev1_.reserve(old_n + n);
+        for (size_t i = 0u; i < n; ++i) {
+            const int idx = static_cast<int>(hist_.size());
+            hist_.push_back(tokens[i]);
+            prev3_.push_back(-1);
+            prev2_.push_back(-1);
+            prev1_.push_back(-1);
+            index_pos(idx);
+        }
+
+        if (static_cast<int>(hist_.size()) > cap_tokens_) {
+            const int keep = cap_tokens_ / 2;
+            const int drop = static_cast<int>(hist_.size()) - keep;
+            hist_.erase(hist_.begin(), hist_.begin() + drop);
+            origin_pos_ += drop;
+            rebuild_index();
+        }
+        next_pos_ = static_cast<uint32_t>(start_pos) + static_cast<uint32_t>(n);
+        last_tok_ = tokens[n - 1u];
+    }
+
+    void observe_span(uint32_t start_pos, const int32_t* tokens, uint32_t n) {
+        if (n == 0u || tokens == nullptr) return;
+        if (start_pos + n <= next_pos_) {
+            /* Already observed up to next_pos_; suppress duplicate append/rebuild! */
+            return;
+        }
+        if (start_pos < next_pos_) {
+            const uint32_t skip = next_pos_ - start_pos;
+            tokens    += skip;
+            n         -= skip;
+            start_pos  = next_pos_;
+        }
+        append(static_cast<int>(start_pos), tokens, static_cast<size_t>(n));
+    }
+
+    void observe_cur(uint32_t base_pos, int32_t cur_tok) {
+        if (next_pos_ != base_pos + 1u || last_tok_ != cur_tok) {
+            append(static_cast<int>(base_pos), &cur_tok, 1u);
+        }
+    }
+
+    void observe_emitted(uint32_t base_pos, const int32_t* emitted, uint32_t emit_cnt) {
+        if (emit_cnt == 0u || emitted == nullptr) return;
+        append(static_cast<int>(base_pos + 1u), emitted, static_cast<size_t>(emit_cnt));
+    }
+
+    M5ConsensusSuffixMatch lookup_with_extra(const int32_t* extra, int n_extra,
+                                             int max_tokens, bool allow_2gram = true,
+                                             int32_t min_normal_tok = 0) const noexcept {
+        M5ConsensusSuffixMatch out{};
+        if (max_tokens <= 0 || head3_.empty() || !has_repeat_) return out;
+        const int hlen = static_cast<int>(hist_.size());
+        const int elen = (extra != nullptr && n_extra > 0) ? n_extra : 0;
+        const int qlen = hlen + elen;
+        if (hlen < 3 || qlen < 3) return out;
+
+        auto qget = [&](int i) noexcept -> int32_t {
+            return (i < hlen) ? hist_[static_cast<size_t>(i)] : extra[i - hlen];
+        };
+
+        const int32_t t0 = qget(qlen - 1);
+        const int32_t t1 = qget(qlen - 2);
+        const int max_p  = (elen == 0) ? (hlen - 2) : (hlen - 1);
+        if (max_p < 1) return out;
+
+        std::array<int, MAX_TIES> ties{};
+        int n_ties  = 0;
+        int best_ml = 0;
+
+        /* 1. Longest 3+-gram match */
+        if (qlen >= 4 && max_p >= 2) {
+            const int32_t  t2 = qget(qlen - 3);
+            const uint32_t h3 = hash3(t2, t1, t0) & static_cast<uint32_t>(BUCKETS - 1);
+            if (head3_gen_[h3] == gen_) {
+                int probed = 0;
+                for (int p = head3_[h3]; p >= 2 && probed < MAX_PROBE;
+                     p = prev3_[static_cast<size_t>(p)], ++probed) {
+                    if (p > max_p) continue;
+                    if (hist_[static_cast<size_t>(p)] != t0 ||
+                        hist_[static_cast<size_t>(p - 1)] != t1 ||
+                        hist_[static_cast<size_t>(p - 2)] != t2) {
+                        continue;
+                    }
+                    const int max_back = std::min({MAX_MATCH, p + 1, qlen});
+                    int ml = 3;
+                    while (ml < max_back &&
+                           hist_[static_cast<size_t>(p - ml)] == qget(qlen - 1 - ml)) {
+                        ++ml;
+                    }
+                    if (ml > best_ml) {
+                        best_ml = ml;
+                        ties[0] = p;
+                        n_ties  = 1;
+                    } else if (ml == best_ml && n_ties < MAX_TIES) {
+                        ties[static_cast<size_t>(n_ties++)] = p;
+                    }
+                }
+            }
+        }
+
+        /* 2. High-multiplicity 2-gram fallback (catches repeating structured separators after novel values) */
+        if (best_ml < 3 && allow_2gram) {
+            const uint32_t h2 = hash2(t1, t0) & static_cast<uint32_t>(BUCKETS - 1);
+            if (head2_gen_[h2] == gen_) {
+                int probed = 0;
+                for (int p = head2_[h2]; p >= 1 && probed < MAX_PROBE;
+                     p = prev2_[static_cast<size_t>(p)], ++probed) {
+                    if (p > max_p) continue;
+                    if (hist_[static_cast<size_t>(p)] != t0 ||
+                        hist_[static_cast<size_t>(p - 1)] != t1) {
+                        continue;
+                    }
+                    if (n_ties < MAX_TIES) {
+                        ties[static_cast<size_t>(n_ties++)] = p;
+                    } else {
+                        break;
+                    }
+                }
+                if (n_ties >= 3) {
+                    best_ml = 2;
+                } else {
+                    n_ties = 0;
+                }
+            }
+        }
+
+        /* 3. 100%-unanimous 1-gram structural anchor (ONLY when >= 4 recent occurrences all agree 100%!) */
+        if (best_ml < 2 && allow_2gram) {
+            const uint32_t h1 = hash1(t0) & static_cast<uint32_t>(BUCKETS - 1);
+            if (head1_gen_[h1] == gen_) {
+                int probed = 0;
+                for (int p = head1_[h1]; p >= 0 && probed < MAX_PROBE;
+                     p = prev1_[static_cast<size_t>(p)], ++probed) {
+                    if (p > max_p) continue;
+                    if (hist_[static_cast<size_t>(p)] != t0) continue;
+                    if (n_ties < MAX_TIES) {
+                        ties[static_cast<size_t>(n_ties++)] = p;
+                    } else {
+                        break;
+                    }
+                }
+                if (n_ties >= 4) {
+                    best_ml = 1;
+                } else {
+                    n_ties = 0;
+                }
+            }
+        }
+
+        if (best_ml < 1 || n_ties == 0) return out;
+
+        const int cap = std::min(max_tokens, M5ConsensusSuffixMatch::MAX_TOKENS);
+        out.match_len = best_ml;
+        out.n_ties    = n_ties;
+
+        std::array<int, MAX_TIES> active = ties;
+        int  n_active     = n_ties;
+        bool consensus_ok = true;
+        for (int k = 0; k < cap && n_active > 0; ++k) {
+            std::array<int32_t, MAX_TIES> vals{};
+            std::array<int, MAX_TIES>     freqs{};
+            int uniq         = 0;
+            int valid_active = 0;
+            for (int i = 0; i < n_active; ++i) {
+                const int at = active[static_cast<size_t>(i)] + 1 + k;
+                if (at >= hlen) continue;
+                const int32_t tok = hist_[static_cast<size_t>(at)];
+                if (tok < 0) continue;
+                ++valid_active;
+                int found = -1;
+                for (int u = 0; u < uniq; ++u) {
+                    if (vals[static_cast<size_t>(u)] == tok) {
+                        found = u;
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    ++freqs[static_cast<size_t>(found)];
+                } else {
+                    vals[static_cast<size_t>(uniq)]  = tok;
+                    freqs[static_cast<size_t>(uniq)] = 1;
+                    ++uniq;
+                }
+            }
+            if (uniq == 0 || valid_active == 0) break;
+            int best_u = 0;
+            for (int u = 1; u < uniq; ++u) {
+                if (freqs[static_cast<size_t>(u)] > freqs[static_cast<size_t>(best_u)]) {
+                    best_u = u;
+                }
+            }
+            const int32_t pick      = vals[static_cast<size_t>(best_u)];
+            const int     best_freq = freqs[static_cast<size_t>(best_u)];
+            out.tokens[k]           = pick;
+            out.raw_count           = k + 1;
+
+            if (consensus_ok) {
+                bool step_ok = false;
+                if (pick < min_normal_tok) {
+                    /* Never cross Tekken special/control token boundaries ([/INST], [THINK], </s>, etc.) */
+                    step_ok = false;
+                } else if (best_ml == 1) {
+                    step_ok = (valid_active >= 4 && best_freq == valid_active);
+                } else if (best_ml == 2) {
+                    step_ok = (valid_active >= 3 && best_freq * 10 >= valid_active * 9);
+                } else if (valid_active >= 2) {
+                    step_ok = (best_ml >= 4) ? (best_freq * 4 >= valid_active * 3)
+                                             : (best_freq * 5 >= valid_active * 4);
+                } else {
+                    /* Single prior occurrence: require strong verbatim match (>= 12 tokens) to reject
+                     * short prompt echoes inside [THINK] that diverge right after the echoed phrase! */
+                    step_ok = (best_ml >= 12);
+                }
+                if (step_ok) {
+                    out.count = k + 1;
+                } else {
+                    consensus_ok = false;
+                }
+            }
+
+            int next_active = 0;
+            for (int i = 0; i < n_active; ++i) {
+                const int p  = active[static_cast<size_t>(i)];
+                const int at = p + 1 + k;
+                if (at < hlen && hist_[static_cast<size_t>(at)] == pick) {
+                    active[static_cast<size_t>(next_active++)] = p;
+                }
+            }
+            n_active = next_active;
+        }
+        return out;
+    }
+
+    size_t size() const noexcept { return hist_.size(); }
+    bool   has_repeat() const noexcept { return has_repeat_; }
+
+private:
+    static constexpr uint32_t hash3(int32_t a, int32_t b, int32_t c) noexcept {
+        uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b185ebca87ull;
+        x ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xc2b2ae3d27d4eb4full;
+        x ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x165667b19e3779f9ull;
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdull;
+        x ^= x >> 33;
+        return static_cast<uint32_t>(x);
+    }
+
+    static constexpr uint32_t hash2(int32_t a, int32_t b) noexcept {
+        uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b185ebca87ull;
+        x ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xc2b2ae3d27d4eb4full;
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdull;
+        x ^= x >> 33;
+        return static_cast<uint32_t>(x);
+    }
+
+    static constexpr uint32_t hash1(int32_t a) noexcept {
+        uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b185ebca87ull;
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdull;
+        x ^= x >> 33;
+        return static_cast<uint32_t>(x);
+    }
+
+    void ensure_tables() {
+        if (head3_.empty()) {
+            head3_.assign(static_cast<size_t>(BUCKETS), -1);
+            head3_gen_.assign(static_cast<size_t>(BUCKETS), 0u);
+            head2_.assign(static_cast<size_t>(BUCKETS), -1);
+            head2_gen_.assign(static_cast<size_t>(BUCKETS), 0u);
+            head1_.assign(static_cast<size_t>(BUCKETS), -1);
+            head1_gen_.assign(static_cast<size_t>(BUCKETS), 0u);
+            gen_ = 1u;
+        }
+    }
+
+    void bump_gen() noexcept {
+        ++gen_;
+        if (gen_ == 0u) {
+            std::fill(head3_gen_.begin(), head3_gen_.end(), 0u);
+            std::fill(head2_gen_.begin(), head2_gen_.end(), 0u);
+            std::fill(head1_gen_.begin(), head1_gen_.end(), 0u);
+            gen_ = 1u;
+        }
+    }
+
+    void index_pos(int idx) noexcept {
+        if (idx >= 0) {
+            const uint32_t h1 = hash1(hist_[static_cast<size_t>(idx)]) & static_cast<uint32_t>(BUCKETS - 1);
+            prev1_[static_cast<size_t>(idx)] = (head1_gen_[h1] == gen_) ? head1_[h1] : -1;
+            head1_[h1]     = idx;
+            head1_gen_[h1] = gen_;
+        }
+        if (idx >= 1) {
+            const uint32_t h2 =
+                hash2(hist_[static_cast<size_t>(idx - 1)], hist_[static_cast<size_t>(idx)]) &
+                static_cast<uint32_t>(BUCKETS - 1);
+            const int prev_h2 = (head2_gen_[h2] == gen_) ? head2_[h2] : -1;
+            prev2_[static_cast<size_t>(idx)] = prev_h2;
+            head2_[h2]     = idx;
+            head2_gen_[h2] = gen_;
+            if (!has_repeat_ && prev_h2 >= 1 &&
+                hist_[static_cast<size_t>(prev_h2)] == hist_[static_cast<size_t>(idx)] &&
+                hist_[static_cast<size_t>(prev_h2 - 1)] == hist_[static_cast<size_t>(idx - 1)]) {
+                has_repeat_ = true;
+            }
+        }
+        if (idx >= 2) {
+            const uint32_t h3 =
+                hash3(hist_[static_cast<size_t>(idx - 2)],
+                      hist_[static_cast<size_t>(idx - 1)],
+                      hist_[static_cast<size_t>(idx)]) &
+                static_cast<uint32_t>(BUCKETS - 1);
+            prev3_[static_cast<size_t>(idx)] = (head3_gen_[h3] == gen_) ? head3_[h3] : -1;
+            head3_[h3]     = idx;
+            head3_gen_[h3] = gen_;
+        }
+    }
+
+    void rebuild_index() noexcept {
+        bump_gen();
+        has_repeat_ = false;
+        prev3_.assign(hist_.size(), -1);
+        prev2_.assign(hist_.size(), -1);
+        prev1_.assign(hist_.size(), -1);
+        const int n = static_cast<int>(hist_.size());
+        for (int i = 0; i < n; ++i) index_pos(i);
+    }
+
+    int                   cap_tokens_ = DEFAULT_CAP;
+    int                   origin_pos_ = 0;
+    uint32_t              next_pos_   = 0u;
+    int32_t               last_tok_   = -1;
+    uint16_t              gen_        = 1u;
+    bool                  has_repeat_ = false;
+    std::vector<int32_t>  hist_;
+    std::vector<int32_t>  prev3_;
+    std::vector<int32_t>  prev2_;
+    std::vector<int32_t>  prev1_;
+    std::vector<int32_t>  head3_;
+    std::vector<uint16_t> head3_gen_;
+    std::vector<int32_t>  head2_;
+    std::vector<uint16_t> head2_gen_;
+    std::vector<int32_t>  head1_;
+    std::vector<uint16_t> head1_gen_;
+};
 
 struct M5LayerWeights {
     M5LayerType type     = M5_LAYER_GDP;
@@ -253,6 +666,78 @@ struct M5Engine {
     /* Per-slot session state */
     std::vector<uint32_t>               sess_pos;
     std::vector<sparkles::SuffixIndex>  suffix_indices;
+    std::vector<M5ConsensusSuffix>      consensus_suffix;
+
+    inline bool suffix_runtime_enabled() const noexcept {
+        if (!opts.use_suffix) return false;
+        static const bool env_disabled = []() {
+            const char* v = std::getenv("SPARKLES_M5_NO_SUFFIX");
+            return (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0);
+        }();
+        return !env_disabled;
+    }
+
+    inline M5ConsensusSuffix* get_slot_suffix(uint32_t sess) {
+        if (sess >= opts.max_batch) return nullptr;
+        if (consensus_suffix.size() < opts.max_batch) {
+            consensus_suffix.resize(opts.max_batch);
+        }
+        return &consensus_suffix[sess];
+    }
+
+    inline const M5ConsensusSuffix* get_slot_suffix_const(uint32_t sess) const noexcept {
+        if (sess >= consensus_suffix.size()) return nullptr;
+        return &consensus_suffix[sess];
+    }
+
+    inline void reset_slot_suffix_state(uint32_t sess) {
+        if (sess < suffix_indices.size()) suffix_indices[sess].reset();
+        if (sess < consensus_suffix.size()) consensus_suffix[sess].reset();
+    }
+
+    inline void observe_slot_suffix_span(uint32_t sess, uint32_t start_pos,
+                                         const int32_t* tokens, uint32_t n) {
+        if (!suffix_runtime_enabled() || !tokens || n == 0u) return;
+        if (M5ConsensusSuffix* cs = get_slot_suffix(sess)) {
+            cs->observe_span(start_pos, tokens, n);
+        }
+    }
+
+    inline void observe_slot_suffix_cur(uint32_t sess, uint32_t base_pos, int32_t cur_tok) {
+        if (!suffix_runtime_enabled()) return;
+        if (M5ConsensusSuffix* cs = get_slot_suffix(sess)) {
+            cs->observe_cur(base_pos, cur_tok);
+        }
+    }
+
+    inline void observe_slot_suffix_emitted(uint32_t sess, uint32_t base_pos,
+                                            const int32_t* emitted, uint32_t emit_cnt) {
+        if (!suffix_runtime_enabled() || !emitted || emit_cnt == 0u) return;
+        if (M5ConsensusSuffix* cs = get_slot_suffix(sess)) {
+            cs->observe_emitted(base_pos, emitted, emit_cnt);
+        }
+    }
+
+    inline M5ConsensusSuffixMatch lookup_slot_suffix(uint32_t sess,
+                                                     const int32_t* extra = nullptr,
+                                                     int n_extra = 0,
+                                                     int max_tokens = 7,
+                                                     bool allow_2gram = true) const noexcept {
+        const M5ConsensusSuffix* cs = get_slot_suffix_const(sess);
+        if (!cs) return M5ConsensusSuffixMatch{};
+        const int32_t min_norm = (cfg.vocab_size > 1000u) ? 1000 : 0;
+        return cs->lookup_with_extra(extra, n_extra, max_tokens, allow_2gram, min_norm);
+    }
+
+    inline size_t slot_suffix_size(uint32_t sess) const noexcept {
+        const M5ConsensusSuffix* cs = get_slot_suffix_const(sess);
+        return cs ? cs->size() : 0u;
+    }
+
+    inline bool slot_suffix_has_repeat(uint32_t sess) const noexcept {
+        const M5ConsensusSuffix* cs = get_slot_suffix_const(sess);
+        return cs ? cs->has_repeat() : false;
+    }
 
     /* Scratch buffers sized for max(prefill_chunk, max_batch * 8) tokens */
     uint32_t       max_work_tokens  = 0u;
