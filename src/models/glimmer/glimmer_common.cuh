@@ -172,5 +172,72 @@ __device__ __forceinline__ void glimmer_e2m1x8_bf16x8_multi_fma(
     if constexpr (M_VAL >= 4) d3 = dot8(x_base[3ull * vdim + idx], d3);
 }
 
+/* SM121 PDL helper wrappers (zero-overhead when pdl_flags == 0). */
+__device__ __forceinline__ void glimmer_pdl_wait(uint32_t pdl_flags) {
+    if (pdl_flags & 1u) pdl_wait_fenced(pdl_flags >> 2);
+}
+
+__device__ __forceinline__ void glimmer_pdl_signal(uint32_t pdl_flags) {
+    if (pdl_flags & 2u) pdl_launch_dependents();
+}
+
+/* Native SM121 8x FP32 -> packed 32-bit E2M1x8 RTNE (low nibble = even, high nibble = odd). */
+__device__ __forceinline__ uint32_t glimmer_f32x8_to_e2m1x8_rn(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7)
+{
+    uint32_t out;
+    asm("{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n\t"
+        "mov.b32 %0, {b0, b1, b2, b3};\n\t"
+        "}"
+        : "=r"(out)
+        : "f"(v0), "f"(v1), "f"(v2), "f"(v3),
+          "f"(v4), "f"(v5), "f"(v6), "f"(v7));
+    return out;
+}
+
+/* QAD Unit-Scale NVFP4 KV block-16 quantization (global_scale = 1.0f):
+ *   amax  = max_{i=0..15} |x_i|
+ *   scale = fp8_e4m3fn(clamp(amax / 6.0f, 2^-9, 448.0f))
+ *   q_i   = fp4_e2m1_rtne(x_i / float(scale)) */
+__device__ __forceinline__ void glimmer_quant_kv_block16_unit_nvfp4(
+    const uint4& u0, const uint4& u1,
+    uint2& out_q, uint8_t& out_scale)
+{
+    const float x0  = bf16x2_lo_f32(u0.x), x1  = bf16x2_hi_f32(u0.x);
+    const float x2  = bf16x2_lo_f32(u0.y), x3  = bf16x2_hi_f32(u0.y);
+    const float x4  = bf16x2_lo_f32(u0.z), x5  = bf16x2_hi_f32(u0.z);
+    const float x6  = bf16x2_lo_f32(u0.w), x7  = bf16x2_hi_f32(u0.w);
+    const float x8  = bf16x2_lo_f32(u1.x), x9  = bf16x2_hi_f32(u1.x);
+    const float x10 = bf16x2_lo_f32(u1.y), x11 = bf16x2_hi_f32(u1.y);
+    const float x12 = bf16x2_lo_f32(u1.z), x13 = bf16x2_hi_f32(u1.z);
+    const float x14 = bf16x2_lo_f32(u1.w), x15 = bf16x2_hi_f32(u1.w);
+
+    const float amax = fmaxf(
+        fmaxf(fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))),
+              fmaxf(fmaxf(fabsf(x4), fabsf(x5)), fmaxf(fabsf(x6), fabsf(x7)))),
+        fmaxf(fmaxf(fmaxf(fabsf(x8), fabsf(x9)), fmaxf(fabsf(x10), fabsf(x11))),
+              fmaxf(fmaxf(fabsf(x12), fabsf(x13)), fmaxf(fabsf(x14), fabsf(x15)))));
+
+    constexpr float kMinE4M3Subnormal = 0.001953125f; /* 2^-9 */
+    const float clamped = fminf(fmaxf(amax * (1.0f / 6.0f), kMinE4M3Subnormal), 448.0f);
+    uint8_t sf = dev_float_to_ue4m3_rn(clamped);
+    if (sf == 0u) sf = 1u; /* Guarantee >= 2^-9 */
+    out_scale = sf;
+
+    const float inv_s = fast_rcp_f32(e4m3_to_f32(sf));
+    out_q.x = glimmer_f32x8_to_e2m1x8_rn(
+        x0 * inv_s, x1 * inv_s, x2 * inv_s, x3 * inv_s,
+        x4 * inv_s, x5 * inv_s, x6 * inv_s, x7 * inv_s);
+    out_q.y = glimmer_f32x8_to_e2m1x8_rn(
+        x8 * inv_s, x9 * inv_s, x10 * inv_s, x11 * inv_s,
+        x12 * inv_s, x13 * inv_s, x14 * inv_s, x15 * inv_s);
+}
+
 } /* namespace glimmer */
 } /* namespace sparkles */

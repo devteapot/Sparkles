@@ -23,6 +23,12 @@ bool parse_glimmer_backend_args(const std::vector<std::string>& args,
         const std::string& a = args[i];
         if (a == "--no-vision") {
             opts.enable_vision = false;
+        } else if (a == "--no-tma-prefill") {
+            opts.use_tma_prefill = false;
+        } else if (a == "--no-lm-head-q2") {
+            opts.use_lm_head_q2 = false;
+        } else if (a == "--kv-nvfp4") {
+            opts.kv_nvfp4 = true;
         } else {
             err = "unknown glimmer backend option: " + a;
             return false;
@@ -74,6 +80,14 @@ public:
         std::vector<HealthField> fields;
         fields.push_back(HealthField::make_string("weight_format",
             glimmer_weight_format_name(glimmer_engine_weight_format(eng_))));
+        fields.push_back(HealthField::make_string("kv_format",
+            glimmer_engine_is_kv_nvfp4(eng_) ? "nvfp4_hybrid" : "bf16"));
+        fields.push_back(HealthField::make_bool("tma_prefill",
+            glimmer_engine_use_tma_prefill(eng_)));
+        fields.push_back(HealthField::make_bool("lm_head_q2",
+            glimmer_engine_use_lm_head_q2(eng_)));
+        fields.push_back(HealthField::make_u64("q2_fallbacks",
+            glimmer_engine_q2_fallback_count(eng_)));
         fields.push_back(HealthField::make_u64("full_attn_layers", c ? c->num_full_attn_layers() : 0u));
         fields.push_back(HealthField::make_u64("swa_layers",       c ? c->num_swa_layers() : 0u));
         fields.push_back(HealthField::make_u64("sliding_window",   c ? c->sliding_window : 0u));
@@ -163,7 +177,10 @@ public:
     void print_options_help(FILE* out) const override {
         std::fprintf(out,
             "Muse-Glimmer-1.5-30B backend options (--arch glimmer):\n"
-            "  --no-vision            Disable multimodal vision encoder (Phase 1 default)\n");
+            "  --no-vision            Disable multimodal vision encoder (Phase 1 default)\n"
+            "  --no-tma-prefill       Disable SM121 2-term NVFP4 Early-TMA prefill (use cuBLAS fallback)\n"
+            "  --no-lm-head-q2        Disable exact 2-stage Q2 greedy lm_head screening\n"
+            "  --kv-nvfp4             Enable QAD unit-scale NVFP4 KV cache on 13 full NoPE layers\n");
     }
 
     bool validate_options(const std::vector<std::string>& backend_args, std::string& err) const override {

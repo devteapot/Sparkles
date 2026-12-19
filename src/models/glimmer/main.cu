@@ -247,6 +247,9 @@ void print_usage(const char* prog) {
         "  --seed <u64>              RNG seed for stochastic sampling (default: 42)\n"
         "  --no-vision               Disable vision encoder (Phase 1 no-op)\n"
         "  --no-cuda-graph           Disable decode CUDA graphs\n"
+        "  --no-tma-prefill          Disable SM121 2-term NVFP4 Early-TMA prefill\n"
+        "  --no-lm-head-q2           Disable exact 2-stage Q2 greedy lm_head screening\n"
+        "  --kv-nvfp4                Enable QAD unit-scale NVFP4 KV cache on 13 full NoPE layers\n"
         "  --dump-tokens <path>      Write generated token IDs to file\n"
         "  --dump-logprobs <json>    Write per-step exact FP64 top-K logprobs JSON (schema v1)\n"
         "  --logprobs-top-k <K>      Top-K entries per step for --dump-logprobs (1..64, default: 20)\n"
@@ -348,6 +351,12 @@ int main(int argc, char** argv) {
             opts.enable_vision = false;
         } else if (a == "--no-cuda-graph") {
             opts.use_cuda_graph = false;
+        } else if (a == "--no-tma-prefill") {
+            opts.use_tma_prefill = false;
+        } else if (a == "--no-lm-head-q2") {
+            opts.use_lm_head_q2 = false;
+        } else if (a == "--kv-nvfp4") {
+            opts.kv_nvfp4 = true;
         } else if (a == "--dump-tokens") {
             if (!need_arg(dump_tokens_path)) return 2;
         } else if (a == "--dump-logprobs") {
@@ -451,9 +460,19 @@ int main(int argc, char** argv) {
         return false;
     };
 
+    double warmup_ms = 0.0;
+    if (!glimmer_engine_warmup_serving_graphs(eng, &warmup_ms)) {
+        std::fprintf(stderr, "[glimmer_engine] warning: serving graph warmup failed; using eager fallback\n");
+    }
+
     std::fprintf(stderr,
-                 "[glimmer_engine] loaded Muse-Glimmer (fmt=%s, H=%u, I=%u, L=%u [swa=%u full=%u], Hq=%u, Hkv=%u, D=%u, V=%u, W=%u) in %.2fs (%.2f GiB GPU)\n",
+                 "[glimmer_engine] loaded Muse-Glimmer (fmt=%s, kv=%s, tma=%s, q2=%s, graph=%s [%.1fms], "
+                 "H=%u, I=%u, L=%u [swa=%u full=%u], Hq=%u, Hkv=%u, D=%u, V=%u, W=%u) in %.2fs (%.2f GiB GPU)\n",
                  glimmer_weight_format_name(glimmer_engine_weight_format(eng)),
+                 glimmer_engine_is_kv_nvfp4(eng) ? "nvfp4_hybrid" : "bf16",
+                 glimmer_engine_use_tma_prefill(eng) ? "on" : "off",
+                 glimmer_engine_use_lm_head_q2(eng) ? "on" : "off",
+                 opts.use_cuda_graph ? "on" : "off", warmup_ms,
                  cfg->hidden_size, cfg->intermediate_size, cfg->num_hidden_layers,
                  cfg->num_swa_layers(), cfg->num_full_attn_layers(),
                  cfg->num_attention_heads, cfg->num_key_value_heads, cfg->head_dim,
@@ -663,6 +682,12 @@ int main(int argc, char** argv) {
         jf << "{\n"
            << "  \"arch\": \"glimmer\",\n"
            << "  \"weight_format\": \"" << glimmer_weight_format_name(glimmer_engine_weight_format(eng)) << "\",\n"
+           << "  \"kv_format\": \"" << (glimmer_engine_is_kv_nvfp4(eng) ? "nvfp4_hybrid" : "bf16") << "\",\n"
+           << "  \"tma_prefill\": " << (glimmer_engine_use_tma_prefill(eng) ? "true" : "false") << ",\n"
+           << "  \"lm_head_q2\": " << (glimmer_engine_use_lm_head_q2(eng) ? "true" : "false") << ",\n"
+           << "  \"q2_fallbacks\": " << glimmer_engine_q2_fallback_count(eng) << ",\n"
+           << "  \"warmup_ms\": " << warmup_ms << ",\n"
+           << "  \"lazy_graph_captures\": " << glimmer_engine_lazy_graph_captures(eng) << ",\n"
            << "  \"load_s\": " << load_s << ",\n"
            << "  \"gpu_gb\": " << gpu_gb << ",\n"
            << "  \"cuda_mem_free_gb\": " << cuda_free_gb << ",\n"

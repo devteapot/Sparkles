@@ -11,6 +11,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -40,6 +41,20 @@ struct GlimmerStateSnapshot {
     uint32_t       kv_dim         = 0u;
     __nv_bfloat16* d_swa_k        = nullptr; /* [num_swa_layers, sliding_window, kv_dim] */
     __nv_bfloat16* d_swa_v        = nullptr;
+};
+
+struct GlimmerDecodeGraphSlot {
+    cudaGraph_t     graph  = nullptr;
+    cudaGraphExec_t exec   = nullptr;
+    bool            failed = false;
+};
+
+struct GlimmerDecodeGraphCache {
+    static constexpr uint32_t MAX_GRAPH_B = 16u;
+    /* mode 0 = full exact lm_head + sampler; mode 1 = 2-stage Q2 greedy lm_head */
+    GlimmerDecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
+    cudaStream_t           capture_stream = nullptr;
+    bool                   in_warmup      = false;
 };
 
 struct GlimmerEngine {
@@ -103,6 +118,35 @@ struct GlimmerEngine {
     __nv_bfloat16*        d_dequant_scratch     = nullptr;
     size_t                dequant_scratch_elems = 0u;
 
+    /* Native SM121 2-Term NVFP4 Early-TMA Dense Prefill scratch (~38 MiB total, zero extra weight VRAM) */
+    uint8_t*              d_nvfp4_act_scratch   = nullptr;
+    size_t                nvfp4_act_scratch_bytes = 0u;
+    uint2*                d_wsf_T_scratch       = nullptr;
+    size_t                wsf_T_scratch_elems   = 0u;
+    uint32_t*             d_tma_bm_done         = nullptr;
+    uint32_t              tma_bm_done_elems     = 0u;
+    bool                  tma_prefill_ready     = false;
+
+    /* Exact 2-Stage Q2 Greedy lm_head table & CUDA-Graph-capture-safe workspace */
+    static constexpr uint32_t kQ2MaxCandidates  = 2048u;
+    bool                  q2_ready              = false;
+    uint32_t              q2_max_T              = 0u;
+    uint32_t*             d_q2_codes            = nullptr;
+    void*                 d_q2_meta             = nullptr;
+    void*                 d_q2_ws               = nullptr;
+    size_t                q2_ws_bytes           = 0u;
+    uint32_t*             d_q2_fallback_flags   = nullptr;
+    std::atomic<uint64_t> q2_fallback_count{0ull};
+
+    /* Full-Step Decode CUDA Graphs (pre-captured in warmup_serving_graphs -> lazy_graph_captures == 0) */
+    GlimmerDecodeGraphCache decode_graphs{};
+    std::atomic<uint64_t>   lazy_graph_captures{0ull};
+
+    /* Pre-allocated host staging vectors for zero-alloc decode graph replay */
+    std::vector<uint32_t>              h_decode_pos;
+    std::vector<GlimmerSamplingParams> h_decode_sp;
+    std::vector<uint32_t>              h_q2_fallback_flags;
+
     /* Split-KV decode scratch */
     float*                d_split_o       = nullptr; /* [max_batch, Hq, MAX_SPLITS, D] */
     float*                d_split_m       = nullptr; /* [max_batch, Hq, MAX_SPLITS] */
@@ -120,6 +164,10 @@ struct GlimmerEngine {
 
     /* Helpers */
     size_t full_kv_bytes_per_page() const {
+        if (opts.kv_nvfp4) {
+            const size_t bytes_per_head = (size_t)(cfg.head_dim >> 1) + (size_t)(cfg.head_dim >> 4);
+            return (size_t)num_full_layers * GLIMMER_KV_PAGE_TOKENS * cfg.num_key_value_heads * bytes_per_head;
+        }
         return (size_t)num_full_layers * GLIMMER_KV_PAGE_TOKENS * cfg.kv_dim() * sizeof(__nv_bfloat16);
     }
 

@@ -135,6 +135,9 @@ struct GlimmerRuntimeOptions {
     bool                paged_kv        = true;
     uint32_t            kv_pool_pages   = 0u;
     bool                use_cuda_graph  = true;
+    bool                use_tma_prefill = true;  /* Native SM121 2-term NVFP4 Early-TMA prefill */
+    bool                use_lm_head_q2  = true;  /* Exact 2-stage Q2 greedy lm_head screening */
+    bool                kv_nvfp4        = false; /* QAD unit-scale NVFP4 KV cache (13 full NoPE layers) */
     bool                enable_vision   = false; /* Phase 1: text-only */
     GlimmerWeightFormat weight_format   = GLIMMER_WEIGHT_BF16;
 };
@@ -179,6 +182,10 @@ bool                      glimmer_engine_vmm_active(const GlimmerEngine* eng);
 size_t                    glimmer_engine_vmm_reserved_bytes(const GlimmerEngine* eng);
 size_t                    glimmer_engine_vmm_mapped_bytes(const GlimmerEngine* eng);
 GlimmerWeightFormat       glimmer_engine_weight_format(const GlimmerEngine* eng);
+bool                      glimmer_engine_is_kv_nvfp4(const GlimmerEngine* eng);
+bool                      glimmer_engine_use_tma_prefill(const GlimmerEngine* eng);
+bool                      glimmer_engine_use_lm_head_q2(const GlimmerEngine* eng);
+uint64_t                  glimmer_engine_q2_fallback_count(const GlimmerEngine* eng);
 bool                      glimmer_engine_warmup_serving_graphs(GlimmerEngine* eng, double* out_warmup_ms);
 uint64_t                  glimmer_engine_lazy_graph_captures(const GlimmerEngine* eng);
 

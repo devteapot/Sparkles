@@ -1184,6 +1184,159 @@ int test_glimmer_nvfp4_safetensors_and_math(const std::string& tmp_dir) {
     return 0;
 }
 
+/* Exact CPU reference RTNE encoder for positive OCP FP8 E4M3FN scale in [2^-9, 448.0]. */
+uint8_t cpu_f64_to_ue4m3fn_rtne(double x) {
+    constexpr double kMinSub = 1.0 / 512.0; /* 2^-9 */
+    if (!(x > kMinSub)) return 0x01u;
+    if (x >= 448.0)     return 0x7Eu;
+    uint8_t best_code = 0x01u;
+    double  best_err  = 1e300;
+    for (uint8_t c = 0x01u; c <= 0x7Eu; ++c) {
+        const double v   = cpu_fp8_e4m3fn_to_f64(c);
+        const double err = std::fabs(x - v);
+        if (err < best_err || (err == best_err && ((c & 1u) == 0u))) {
+            best_err  = err;
+            best_code = c;
+        }
+    }
+    return best_code;
+}
+
+/* Exact CPU reference RTNE encoder for FP4 E2M1 nibble (bit 3 = sign, bits 2..0 = mag LUT). */
+uint8_t cpu_f64_to_fp4_e2m1_rtne(double x) {
+    static constexpr double kMag[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    const uint8_t sign = (x < 0.0) ? 0x8u : 0x0u;
+    const double  ax   = std::fabs(x);
+    uint8_t best = 0u;
+    double  berr = 1e300;
+    for (uint8_t c = 0u; c < 8u; ++c) {
+        const double err = std::fabs(ax - kMag[c]);
+        if (err < berr || (err == berr && ((c & 1u) == 0u))) {
+            berr = err;
+            best = c;
+        }
+    }
+    return (uint8_t)(sign | best);
+}
+
+int test_glimmer_kv_nvfp4_unit_scale() {
+    /* 1. Verify QAD unit-scale NVFP4 hybrid KV page sizing (13 full NoPE layers, Hkv=2, D=128) */
+    constexpr uint64_t kFullLayers = 13ull;
+    constexpr uint64_t kHkv        = 2ull;
+    constexpr uint64_t kD          = 128ull;
+    constexpr uint64_t kPageToks   = GLIMMER_KV_PAGE_TOKENS; /* 16 */
+    constexpr uint64_t kBytesHead  = (kD / 2ull) + (kD / 16ull); /* 64 + 8 = 72 B */
+    CHECK(kBytesHead == 72ull, "NVFP4 KV bytes/head must be 72 B");
+    constexpr uint64_t kBytesTokLayer = 2ull * kHkv * kBytesHead; /* K+V = 288 B/token/layer */
+    CHECK(kBytesTokLayer == 288ull, "NVFP4 KV bytes/token/layer (K+V) must be 288 B");
+    const double gb_1m_nvfp4 = (double)(1048576ull * kFullLayers * kBytesTokLayer) / (1024.0 * 1024.0 * 1024.0);
+    const double gb_1m_bf16  = (double)(1048576ull * kFullLayers * 2ull * kHkv * kD * 2ull) / (1024.0 * 1024.0 * 1024.0);
+    CHECK(std::fabs(gb_1m_nvfp4 - 3.65625) < 1e-5, "1M ctx NVFP4 KV across 13 full layers must be 3.65625 GiB");
+    CHECK(std::fabs((gb_1m_bf16 / gb_1m_nvfp4) - (256.0 / 72.0)) < 1e-9, "NVFP4 vs BF16 compression ratio must be 3.556x");
+    CHECK((kPageToks * kHkv * kBytesHead) == 2304ull && (2304ull % 256ull) == 0ull,
+          "page-layer slab must be 2304 B (256-byte aligned)");
+
+    /* 2. Verify FP4 E2M1 RTNE tie-to-even midpoints */
+    CHECK(cpu_f64_to_fp4_e2m1_rtne(0.25) == 0x0u, "RTNE 0.25 -> 0.0");
+    CHECK(cpu_f64_to_fp4_e2m1_rtne(0.75) == 0x2u, "RTNE 0.75 -> 1.0");
+    CHECK(cpu_f64_to_fp4_e2m1_rtne(1.25) == 0x2u, "RTNE 1.25 -> 1.0");
+    CHECK(cpu_f64_to_fp4_e2m1_rtne(1.75) == 0x4u, "RTNE 1.75 -> 2.0");
+    CHECK(cpu_f64_to_fp4_e2m1_rtne(2.50) == 0x4u, "RTNE 2.50 -> 2.0");
+    CHECK(cpu_f64_to_fp4_e2m1_rtne(3.50) == 0x6u, "RTNE 3.50 -> 4.0");
+    CHECK(cpu_f64_to_fp4_e2m1_rtne(5.00) == 0x6u, "RTNE 5.00 -> 4.0");
+    CHECK(cpu_f64_to_fp4_e2m1_rtne(-6.50) == 0xFu, "RTNE -6.50 saturates to -6.0");
+
+    /* 3. Verify BF16-exact register dequantization property:
+     *    For ALL finite e2m1 (16 codes) x ALL finite positive e4m3fn (127 codes),
+     *    bf16(e2m1) * bf16(e4m3) rounded to BF16 MUST equal exact f64(e2m1) * f64(e4m3)! */
+    for (uint8_t q = 0u; q < 16u; ++q) {
+        const double fq = cpu_fp4_e2m1_to_f64(q);
+        for (uint8_t s = 0x01u; s <= 0x7Eu; ++s) {
+            const double fs   = cpu_fp8_e4m3fn_to_f64(s);
+            const double ref  = fq * fs;
+            const float  bf_p = bf16_u16_to_f32(f32_to_bf16_u16((float)ref));
+            CHECK(std::fabs((double)bf_p - ref) == 0.0,
+                  "e2m1 * e4m3fn product must be 100% bit-exact in BF16");
+        }
+    }
+
+    auto quant_dequant_block16 = [](const double in[16], uint8_t packed[8], uint8_t& out_sf, double out[16]) {
+        double amax = 0.0;
+        for (int i = 0; i < 16; ++i) amax = std::max(amax, std::fabs(in[i]));
+        const double raw_s = std::min(std::max(amax / 6.0, 1.0 / 512.0), 448.0);
+        out_sf = cpu_f64_to_ue4m3fn_rtne(raw_s);
+        const double eff_s = cpu_fp8_e4m3fn_to_f64(out_sf);
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t lo = cpu_f64_to_fp4_e2m1_rtne(in[j * 2 + 0] / eff_s);
+            const uint8_t hi = cpu_f64_to_fp4_e2m1_rtne(in[j * 2 + 1] / eff_s);
+            packed[j] = (uint8_t)((hi << 4) | lo);
+            out[j * 2 + 0] = cpu_fp4_e2m1_to_f64(packed[j] & 0xFu) * eff_s;
+            out[j * 2 + 1] = cpu_fp4_e2m1_to_f64((packed[j] >> 4) & 0xFu) * eff_s;
+        }
+    };
+
+    /* 4. Zero block: scale clamps to 2^-9 (0x01), exact zero output, zero NaN */
+    {
+        double z_in[16]{};
+        double z_out[16]{};
+        uint8_t pk[8]{};
+        uint8_t sf = 0u;
+        quant_dequant_block16(z_in, pk, sf, z_out);
+        CHECK(sf == 0x01u, "zero block scale must clamp to 2^-9 (0x01)");
+        for (int i = 0; i < 16; ++i) CHECK(z_out[i] == 0.0 && std::isfinite(z_out[i]), "zero block exact 0");
+    }
+
+    /* 5. Exact representable block (unit scale = 1.0) & full peak range (+2688 / -2688) */
+    {
+        const double ex_in[16] = {
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+        };
+        double ex_out[16]{};
+        uint8_t pk[8]{};
+        uint8_t sf = 0u;
+        quant_dequant_block16(ex_in, pk, sf, ex_out);
+        CHECK(sf == 0x38u, "unit-scale block must select fp8_e4m3fn(1.0) == 0x38");
+        for (int i = 0; i < 16; ++i) CHECK(std::fabs(ex_out[i] - ex_in[i]) < 1e-12, "exact unit-scale recovery");
+
+        double peak_in[16]{};
+        peak_in[0] = 2688.0;
+        peak_in[1] = -2688.0;
+        peak_in[2] = 448.0;
+        double peak_out[16]{};
+        quant_dequant_block16(peak_in, pk, sf, peak_out);
+        CHECK(sf == 0x7Eu, "peak block must select fp8_e4m3fn(448.0) == 0x7E");
+        CHECK(peak_out[0] == 2688.0 && peak_out[1] == -2688.0 && peak_out[2] == 448.0, "peak exact recovery");
+    }
+
+    /* 6. Realistic D=128 KV head vector roundtrip (8 block-16s = 64B data + 8B scales) */
+    {
+        double kv_in[128], kv_out[128];
+        uint8_t page_data[64]{};
+        uint8_t page_scales[8]{};
+        for (int d = 0; d < 128; ++d) {
+            kv_in[d] = std::sin(0.37 * d + 0.13) * 1.75 + std::cos(0.71 * d) * 0.45;
+        }
+        for (int b = 0; b < 8; ++b) {
+            quant_dequant_block16(kv_in + b * 16, page_data + b * 8, page_scales[b], kv_out + b * 16);
+        }
+        double dot = 0.0, n_in = 0.0, n_out = 0.0, err_sq = 0.0;
+        for (int d = 0; d < 128; ++d) {
+            dot    += kv_in[d] * kv_out[d];
+            n_in   += kv_in[d] * kv_in[d];
+            n_out  += kv_out[d] * kv_out[d];
+            const double diff = kv_in[d] - kv_out[d];
+            err_sq += diff * diff;
+        }
+        const double cos_sim  = dot / std::sqrt(n_in * n_out);
+        const double rel_rmse = std::sqrt(err_sq / n_in);
+        CHECK(cos_sim > 0.992, "NVFP4 KV D=128 cosine similarity must exceed 0.992");
+        CHECK(rel_rmse < 0.13, "NVFP4 KV D=128 relative RMSE must be below 0.13");
+    }
+
+    return 0;
+}
+
 int test_glimmer_fp64_math_invariants() {
     /* 1. Weightless normed embedding vs Centered (1+w) vs Standard (w) RMSNorm */
     const double x[4] = {1.0, -2.0, 3.0, -4.0};
@@ -1267,6 +1420,7 @@ int main(int argc, char** argv) {
     if (rc == 0) rc = test_glimmer_config_parsing(tmp_dir);
     if (rc == 0) rc = test_glimmer_safetensors_reader(tmp_dir);
     if (rc == 0) rc = test_glimmer_nvfp4_safetensors_and_math(tmp_dir);
+    if (rc == 0) rc = test_glimmer_kv_nvfp4_unit_scale();
     if (rc == 0) rc = test_glimmer_fp64_math_invariants();
     if (rc == 0) rc = test_synthetic_bpe_and_specials(tmp_dir);
     if (rc == 0) rc = test_chat_template_and_visible_key(tmp_dir);

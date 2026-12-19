@@ -518,6 +518,18 @@ void glimmer_engine_free(GlimmerEngine* eng) {
     if (eng->stream) {
         (void)cudaStreamSynchronize(eng->stream);
     }
+    for (int mode = 0; mode < 2; ++mode) {
+        for (uint32_t b = 0u; b <= GlimmerDecodeGraphCache::MAX_GRAPH_B; ++b) {
+            auto& sl = eng->decode_graphs.decode[mode][b];
+            if (sl.exec)  { (void)cudaGraphExecDestroy(sl.exec); sl.exec = nullptr; }
+            if (sl.graph) { (void)cudaGraphDestroy(sl.graph);    sl.graph = nullptr; }
+            sl.failed = false;
+        }
+    }
+    if (eng->decode_graphs.capture_stream) {
+        (void)cudaStreamDestroy(eng->decode_graphs.capture_stream);
+        eng->decode_graphs.capture_stream = nullptr;
+    }
     if (eng->cublas) {
         (void)cublasDestroy(eng->cublas);
         eng->cublas = nullptr;
@@ -754,6 +766,13 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
     eng->opts.weight_format = (n_nvfp4_weights > 0u) ? GLIMMER_WEIGHT_NVFP4 : GLIMMER_WEIGHT_BF16;
     (void)n_bf16_weights;
 
+    if (eng->opts.kv_nvfp4 && cfg.head_dim != 128u) {
+        std::fprintf(stderr,
+                     "[glimmer_loader] --kv-nvfp4 requires head_dim==128 (got %u); falling back to BF16 KV\n",
+                     cfg.head_dim);
+        eng->opts.kv_nvfp4 = false;
+    }
+
     /* 3. Reserve demand-paged KV VmmSlabs (Full Paged + SWA Ring) */
     eng->num_full_layers   = full_idx;
     eng->num_swa_layers    = swa_idx;
@@ -852,31 +871,104 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
 
     /* 6. Allocate bounded NVFP4 -> BF16 prefill tile dequant scratch (<= 256 MiB) only if needed */
     if (n_nvfp4_weights > 0u) {
-        size_t max_proj_elems = 0u;
-        uint32_t max_nvfp4_k  = 0u;
-        auto track_nvfp4 = [&](const GlimmerLinearWeight& w) {
+        size_t   max_proj_elems = 0u;
+        uint32_t max_nvfp4_k    = 0u;
+        uint32_t max_tma_k      = 0u;
+        size_t   max_wsf_t      = 0u;
+        auto track_nvfp4 = [&](const GlimmerLinearWeight& w, bool allow_tma) {
             if (w.format != GLIMMER_WEIGHT_NVFP4) return;
             max_proj_elems = std::max(max_proj_elems, (size_t)w.rows * (size_t)w.cols);
             max_nvfp4_k    = std::max(max_nvfp4_k, w.cols);
+            if (allow_tma && (w.cols & 127u) == 0u && (w.rows & 127u) == 0u) {
+                max_tma_k = std::max(max_tma_k, w.cols);
+                max_wsf_t = std::max(max_wsf_t, (size_t)(w.cols >> 7) * (size_t)w.rows);
+            }
         };
-        track_nvfp4(eng->lm_head);
+        track_nvfp4(eng->lm_head, /*allow_tma=*/false);
         for (const auto& lw : eng->layers) {
-            track_nvfp4(lw.qkvg_proj);
-            track_nvfp4(lw.o_proj);
-            track_nvfp4(lw.gate_up_proj);
-            track_nvfp4(lw.down_proj);
+            track_nvfp4(lw.qkvg_proj,    true);
+            track_nvfp4(lw.o_proj,       true);
+            track_nvfp4(lw.gate_up_proj, true);
+            track_nvfp4(lw.down_proj,    true);
         }
         if (max_proj_elems > 0u) {
             constexpr size_t kMaxDequantScratchElems = 128u * 1024u * 1024u; /* 256 MiB in BF16 */
             size_t scratch_elems = std::min(max_proj_elems, kMaxDequantScratchElems);
             if (scratch_elems < (size_t)max_nvfp4_k) scratch_elems = (size_t)max_nvfp4_k;
+            if (eng->lm_head.format == GLIMMER_WEIGHT_NVFP4) {
+                const size_t min_q2_tile = (size_t)std::min(V, 16u) * (size_t)H;
+                if (scratch_elems < min_q2_tile) scratch_elems = min_q2_tile;
+            }
             if (!alloc_gpu(eng, eng->d_dequant_scratch, scratch_elems, /*is_weight=*/false)) {
                 glimmer_engine_free(eng);
                 return nullptr;
             }
             eng->dequant_scratch_elems = scratch_elems;
         }
+
+        /* 6b. Native SM121 2-Term NVFP4 Early-TMA Dense Prefill scratch (~38 MiB total) */
+        if (eng->opts.use_tma_prefill && max_tma_k > 0u && max_wsf_t > 0u) {
+            const size_t   act_bytes  = glimmer_nvfp4_act_2term_bytes(eng->max_M, max_tma_k);
+            const uint32_t n_bm_tiles = (eng->max_M + 127u) / 128u;
+            if (!alloc_gpu(eng, eng->d_nvfp4_act_scratch, act_bytes, /*is_weight=*/false) ||
+                !alloc_gpu(eng, eng->d_wsf_T_scratch, max_wsf_t, /*is_weight=*/false) ||
+                !alloc_gpu(eng, eng->d_tma_bm_done, (size_t)n_bm_tiles, /*is_weight=*/false, /*zero_init=*/true)) {
+                glimmer_engine_free(eng);
+                return nullptr;
+            }
+            eng->nvfp4_act_scratch_bytes = act_bytes;
+            eng->wsf_T_scratch_elems     = max_wsf_t;
+            eng->tma_bm_done_elems       = n_bm_tiles;
+            eng->tma_prefill_ready       = true;
+        }
     }
+
+    /* 7. Build Exact 2-Stage Q2 Greedy lm_head screening table & workspace (H % 128 == 0) */
+    if (eng->opts.use_lm_head_q2 && (H & 127u) == 0u &&
+        (eng->lm_head.format == GLIMMER_WEIGHT_BF16 || eng->lm_head.format == GLIMMER_WEIGHT_NVFP4)) {
+        const size_t   codes_bytes = glimmer_q2_codes_bytes(V, H);
+        const size_t   meta_bytes  = glimmer_q2_meta_bytes(V, H);
+        const uint32_t q2_max_T    = std::max(1u, std::min(B, 32u));
+        const size_t   ws_bytes    = glimmer_q2_workspace_bytes(
+            q2_max_T, GlimmerEngine::kQ2MaxCandidates, V, H);
+        uint8_t* d_meta_u8 = nullptr;
+        uint8_t* d_ws_u8   = nullptr;
+        if (!alloc_gpu(eng, eng->d_q2_codes, codes_bytes / sizeof(uint32_t), /*is_weight=*/true) ||
+            !alloc_gpu(eng, d_meta_u8, meta_bytes, /*is_weight=*/true) ||
+            !alloc_gpu(eng, d_ws_u8, ws_bytes, /*is_weight=*/false) ||
+            !alloc_gpu(eng, eng->d_q2_fallback_flags, (size_t)q2_max_T, /*is_weight=*/false, /*zero_init=*/true)) {
+            glimmer_engine_free(eng);
+            return nullptr;
+        }
+        eng->d_q2_meta   = d_meta_u8;
+        eng->d_q2_ws     = d_ws_u8;
+        eng->q2_ws_bytes = ws_bytes;
+        eng->q2_max_T    = q2_max_T;
+
+        bool q2_built = false;
+        if (eng->lm_head.format == GLIMMER_WEIGHT_BF16) {
+            q2_built = launch_build_lm_head_q2_bf16(
+                static_cast<const __nv_bfloat16*>(eng->lm_head.data),
+                V, H, eng->d_q2_codes, eng->d_q2_meta, eng->stream);
+        } else {
+            q2_built = launch_build_lm_head_q2_nvfp4(
+                static_cast<const uint8_t*>(eng->lm_head.data),
+                eng->lm_head.scale, eng->lm_head.scale2, eng->lm_head.scale_f32,
+                eng->d_dequant_scratch, eng->dequant_scratch_elems,
+                V, H, eng->d_q2_codes, eng->d_q2_meta, eng->stream);
+        }
+        if (!q2_built) {
+            std::fprintf(stderr, "[glimmer_loader] Q2 lm_head table build failed; disabling Q2 screening\n");
+            eng->q2_ready = false;
+        } else {
+            eng->q2_ready = true;
+        }
+    }
+
+    /* 8. Pre-allocate host staging buffers for zero-alloc decode graph replay */
+    eng->h_decode_pos.assign(B, 0u);
+    eng->h_decode_sp.assign(B, GlimmerSamplingParams{});
+    eng->h_q2_fallback_flags.assign(B, 0u);
 
     if (cudaStreamSynchronize(eng->stream) != cudaSuccess) {
         glimmer_engine_free(eng);
@@ -928,13 +1020,17 @@ size_t glimmer_engine_vmm_mapped_bytes(const GlimmerEngine* eng) {
 GlimmerWeightFormat glimmer_engine_weight_format(const GlimmerEngine* eng) {
     return eng ? eng->opts.weight_format : GLIMMER_WEIGHT_BF16;
 }
-bool glimmer_engine_warmup_serving_graphs(GlimmerEngine* eng, double* out_warmup_ms) {
-    if (out_warmup_ms) *out_warmup_ms = 0.0;
-    return eng != nullptr;
+bool glimmer_engine_is_kv_nvfp4(const GlimmerEngine* eng) {
+    return eng ? eng->opts.kv_nvfp4 : false;
 }
-uint64_t glimmer_engine_lazy_graph_captures(const GlimmerEngine* eng) {
-    (void)eng;
-    return 0ull;
+bool glimmer_engine_use_tma_prefill(const GlimmerEngine* eng) {
+    return eng ? (eng->opts.use_tma_prefill && eng->tma_prefill_ready) : false;
+}
+bool glimmer_engine_use_lm_head_q2(const GlimmerEngine* eng) {
+    return eng ? eng->q2_ready : false;
+}
+uint64_t glimmer_engine_q2_fallback_count(const GlimmerEngine* eng) {
+    return eng ? eng->q2_fallback_count.load(std::memory_order_relaxed) : 0ull;
 }
 
 void glimmer_engine_sync_stream(GlimmerEngine* eng) {

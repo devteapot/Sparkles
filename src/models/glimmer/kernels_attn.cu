@@ -170,6 +170,95 @@ __global__ void __launch_bounds__(128) k_full_kv_write_decode(
     copy_bf16_vec(v_in + src_off, v_pool + dst_off, kv_dim);
 }
 
+/* QAD Unit-Scale NVFP4 Full-Attention Paged KV Write (D == 128, 72 B/head = 64B E2M1 + 8B E4M3FN). */
+__device__ __forceinline__ void quant_store_kv_token_nvfp4_d128(
+    const __nv_bfloat16* __restrict__ k_row,
+    const __nv_bfloat16* __restrict__ v_row,
+    uint8_t* __restrict__ k_layer_base,
+    uint8_t* __restrict__ v_layer_base,
+    uint64_t layer_data_bytes,
+    uint32_t off, uint32_t Hkv)
+{
+    const uint32_t n_blk16_tot = Hkv * 8u;
+    for (uint32_t idx = threadIdx.x; idx < n_blk16_tot; idx += blockDim.x) {
+        const uint32_t hkv = idx >> 3;
+        const uint32_t blk = idx & 7u;
+        const uint64_t tok_head = (uint64_t)off * Hkv + hkv;
+        const uint64_t src_off  = (uint64_t)hkv * 128u + (uint64_t)blk * 16u;
+
+        const uint4* ks = reinterpret_cast<const uint4*>(k_row + src_off);
+        uint2   qk{};
+        uint8_t sk = 1u;
+        glimmer_quant_kv_block16_unit_nvfp4(ks[0], ks[1], qk, sk);
+        reinterpret_cast<uint2*>(k_layer_base + tok_head * 64ull)[blk] = qk;
+        k_layer_base[layer_data_bytes + tok_head * 8ull + blk] = sk;
+
+        const uint4* vs = reinterpret_cast<const uint4*>(v_row + src_off);
+        uint2   qv{};
+        uint8_t sv = 1u;
+        glimmer_quant_kv_block16_unit_nvfp4(vs[0], vs[1], qv, sv);
+        reinterpret_cast<uint2*>(v_layer_base + tok_head * 64ull)[blk] = qv;
+        v_layer_base[layer_data_bytes + tok_head * 8ull + blk] = sv;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_full_kv_write_prefill_nvfp4_d128(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    const int32_t* __restrict__ page_table,
+    uint32_t full_layer_idx, uint32_t num_full_layers,
+    uint32_t start_pos, uint32_t T,
+    uint32_t page_tokens, uint32_t Hkv)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    const uint32_t pos = start_pos + t;
+    const int32_t  pp  = page_table[pos / page_tokens];
+    if (pp < 0) return;
+    const uint32_t off               = pos % page_tokens;
+    const uint64_t layer_data_bytes  = (uint64_t)page_tokens * Hkv * 64ull;
+    const uint64_t layer_total_bytes = (uint64_t)page_tokens * Hkv * 72ull;
+    const uint64_t layer_base =
+        ((uint64_t)pp * num_full_layers + full_layer_idx) * layer_total_bytes;
+    const uint64_t src_tok_off = (uint64_t)t * Hkv * 128u;
+    quant_store_kv_token_nvfp4_d128(
+        k_in + src_tok_off, v_in + src_tok_off,
+        k_pool + layer_base, v_pool + layer_base,
+        layer_data_bytes, off, Hkv);
+}
+
+__global__ void __launch_bounds__(128) k_full_kv_write_decode_nvfp4_d128(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    const int32_t* __restrict__ page_tables,
+    const uint32_t* __restrict__ d_slot_ids,
+    const uint32_t* __restrict__ d_positions,
+    uint32_t full_layer_idx, uint32_t num_full_layers,
+    uint32_t B, uint32_t max_pages_per_seq,
+    uint32_t page_tokens, uint32_t Hkv)
+{
+    const uint32_t b = blockIdx.x;
+    if (b >= B) return;
+    const uint32_t slot = d_slot_ids[b];
+    const uint32_t pos  = d_positions[b];
+    const int32_t  pp   = page_tables[(uint64_t)slot * max_pages_per_seq + (pos / page_tokens)];
+    if (pp < 0) return;
+    const uint32_t off               = pos % page_tokens;
+    const uint64_t layer_data_bytes  = (uint64_t)page_tokens * Hkv * 64ull;
+    const uint64_t layer_total_bytes = (uint64_t)page_tokens * Hkv * 72ull;
+    const uint64_t layer_base =
+        ((uint64_t)pp * num_full_layers + full_layer_idx) * layer_total_bytes;
+    const uint64_t src_tok_off = (uint64_t)b * Hkv * 128u;
+    quant_store_kv_token_nvfp4_d128(
+        k_in + src_tok_off, v_in + src_tok_off,
+        k_pool + layer_base, v_pool + layer_base,
+        layer_data_bytes, off, Hkv);
+}
+
 __global__ void __launch_bounds__(128) k_swa_kv_write_prefill(
     const __nv_bfloat16* __restrict__ k_in,
     const __nv_bfloat16* __restrict__ v_in,
@@ -221,14 +310,14 @@ __global__ void __launch_bounds__(128) k_swa_kv_write_decode(
 
 static constexpr float kInvSqrt128 = 0.08838834764831845f;
 
-template <bool IS_SWA, bool IS_PREFILL, bool HAS_SPLITS>
+template <bool IS_SWA, bool IS_PREFILL, bool HAS_SPLITS, bool KV_NVFP4 = false>
 __global__ void __launch_bounds__(256) k_attn_d128_tiled(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ g,
     const __nv_bfloat16* __restrict__ k_cur,
     const __nv_bfloat16* __restrict__ v_cur,
-    const __nv_bfloat16* __restrict__ k_pool,
-    const __nv_bfloat16* __restrict__ v_pool,
+    const void* __restrict__ k_pool_raw,
+    const void* __restrict__ v_pool_raw,
     const int32_t* __restrict__ page_tables,
     const uint32_t* __restrict__ d_slot_ids,
     const uint32_t* __restrict__ d_positions,
@@ -243,6 +332,10 @@ __global__ void __launch_bounds__(256) k_attn_d128_tiled(
     uint32_t max_pages_per_seq, uint32_t page_tokens_or_window,
     uint32_t Hq, uint32_t Hkv)
 {
+    const __nv_bfloat16* k_pool = static_cast<const __nv_bfloat16*>(k_pool_raw);
+    const __nv_bfloat16* v_pool = static_cast<const __nv_bfloat16*>(v_pool_raw);
+    const uint8_t*       k_u8   = static_cast<const uint8_t*>(k_pool_raw);
+    const uint8_t*       v_u8   = static_cast<const uint8_t*>(v_pool_raw);
     const uint32_t gqa         = Hq / Hkv;
     const uint32_t ctas_per_kv = (gqa + 7u) >> 3;
     const uint32_t hblk        = blockIdx.x;
@@ -337,6 +430,28 @@ __global__ void __launch_bounds__(256) k_attn_d128_tiled(
                     kp = swa_k_base + off;
                     vp = swa_v_base + off;
                 }
+            } else if constexpr (KV_NVFP4) {
+                const int32_t  pp  = pt[k_pos / page_tokens_or_window];
+                const uint32_t off = k_pos % page_tokens_or_window;
+                const uint64_t layer_data_bytes  = (uint64_t)page_tokens_or_window * Hkv * 64ull;
+                const uint64_t layer_total_bytes = (uint64_t)page_tokens_or_window * Hkv * 72ull;
+                const uint64_t layer_base =
+                    ((uint64_t)pp * num_kind_layers + layer_idx) * layer_total_bytes;
+                const uint64_t tok_head = (uint64_t)off * Hkv + hkv;
+                const uint8_t* kp_layer = k_u8 + layer_base;
+                const uint8_t* vp_layer = v_u8 + layer_base;
+
+                const uint32_t k_pk8 = reinterpret_cast<const uint32_t*>(kp_layer + tok_head * 64ull)[vi_load];
+                const uint8_t  k_sc  = kp_layer[layer_data_bytes + tok_head * 8ull + (vi_load >> 1)];
+                uint32_t kw0, kw1, kw2, kw3;
+                e2m1x8_scaled_to_bf16x2x4_sm121(k_pk8, e4m3_to_bf16x2_sm121(k_sc), kw0, kw1, kw2, kw3);
+                s_k[ti_load][vi_load] = make_uint4(kw0, kw1, kw2, kw3);
+
+                const uint32_t v_pk8 = reinterpret_cast<const uint32_t*>(vp_layer + tok_head * 64ull)[vi_load];
+                const uint8_t  v_sc  = vp_layer[layer_data_bytes + tok_head * 8ull + (vi_load >> 1)];
+                uint32_t vw0, vw1, vw2, vw3;
+                e2m1x8_scaled_to_bf16x2x4_sm121(v_pk8, e4m3_to_bf16x2_sm121(v_sc), vw0, vw1, vw2, vw3);
+                s_v[ti_load][vi_load] = make_uint4(vw0, vw1, vw2, vw3);
             } else {
                 const int32_t  pp  = pt[k_pos / page_tokens_or_window];
                 const uint32_t off = k_pos % page_tokens_or_window;
@@ -346,8 +461,10 @@ __global__ void __launch_bounds__(256) k_attn_d128_tiled(
                 kp = k_pool + base;
                 vp = v_pool + base;
             }
-            s_k[ti_load][vi_load] = reinterpret_cast<const uint4*>(kp)[vi_load];
-            s_v[ti_load][vi_load] = reinterpret_cast<const uint4*>(vp)[vi_load];
+            if constexpr (!KV_NVFP4 || IS_SWA) {
+                s_k[ti_load][vi_load] = reinterpret_cast<const uint4*>(kp)[vi_load];
+                s_v[ti_load][vi_load] = reinterpret_cast<const uint4*>(vp)[vi_load];
+            }
         }
         __syncthreads();
 
@@ -627,6 +744,42 @@ void launch_full_kv_write_decode(
         full_layer_idx, num_full_layers, B, max_pages_per_seq, page_tokens, Hkv * D);
 }
 
+void launch_full_kv_write_prefill_nvfp4(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    uint8_t* k_pool,
+    uint8_t* v_pool,
+    const int32_t* page_table,
+    uint32_t full_layer_idx, uint32_t num_full_layers,
+    uint32_t start_pos, uint32_t T,
+    uint32_t page_tokens, uint32_t Hkv, uint32_t D,
+    cudaStream_t stream)
+{
+    if (T == 0u || num_full_layers == 0u || D != 128u) return;
+    k_full_kv_write_prefill_nvfp4_d128<<<T, 128u, 0, stream>>>(
+        k_in, v_in, k_pool, v_pool, page_table,
+        full_layer_idx, num_full_layers, start_pos, T, page_tokens, Hkv);
+}
+
+void launch_full_kv_write_decode_nvfp4(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    uint8_t* k_pool,
+    uint8_t* v_pool,
+    const int32_t* page_tables,
+    const uint32_t* d_slot_ids,
+    const uint32_t* d_positions,
+    uint32_t full_layer_idx, uint32_t num_full_layers,
+    uint32_t B, uint32_t max_pages_per_seq,
+    uint32_t page_tokens, uint32_t Hkv, uint32_t D,
+    cudaStream_t stream)
+{
+    if (B == 0u || num_full_layers == 0u || D != 128u) return;
+    k_full_kv_write_decode_nvfp4_d128<<<B, 128u, 0, stream>>>(
+        k_in, v_in, k_pool, v_pool, page_tables, d_slot_ids, d_positions,
+        full_layer_idx, num_full_layers, B, max_pages_per_seq, page_tokens, Hkv);
+}
+
 void launch_swa_kv_write_prefill(
     const __nv_bfloat16* k_in,
     const __nv_bfloat16* v_in,
@@ -695,6 +848,30 @@ void launch_attn_prefill_full(
             0u, full_layer_idx, num_full_layers,
             start_pos, T, 0u, page_tokens, Hq, Hkv, D);
     }
+}
+
+void launch_attn_prefill_full_nvfp4(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* g,
+    const uint8_t* k_pool,
+    const uint8_t* v_pool,
+    const int32_t* page_table,
+    __nv_bfloat16* out,
+    uint32_t full_layer_idx, uint32_t num_full_layers,
+    uint32_t start_pos, uint32_t T,
+    uint32_t page_tokens, uint32_t Hq, uint32_t Hkv, uint32_t D,
+    cudaStream_t stream)
+{
+    if (T == 0u || D != 128u) return;
+    const uint32_t gqa         = Hq / Hkv;
+    const uint32_t ctas_per_kv = (gqa + 7u) >> 3;
+    const dim3 grid(Hkv * ctas_per_kv, T, 1u);
+    k_attn_d128_tiled<false, true, false, true><<<grid, 256u, 0, stream>>>(
+        q, g, nullptr, nullptr, k_pool, v_pool,
+        page_table, nullptr, nullptr, out,
+        nullptr, nullptr, nullptr, 1u,
+        0u, full_layer_idx, num_full_layers,
+        start_pos, T, 0u, page_tokens, Hq, Hkv);
 }
 
 void launch_attn_prefill_swa(
@@ -784,6 +961,51 @@ void launch_attn_decode_full(
             page_tables, d_slot_ids, d_positions, out,
             0u, full_layer_idx, num_full_layers,
             0u, B, max_pages_per_seq, page_tokens, Hq, Hkv, D);
+    }
+}
+
+void launch_attn_decode_full_nvfp4(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* g,
+    const uint8_t* k_pool,
+    const uint8_t* v_pool,
+    const int32_t* page_tables,
+    const uint32_t* d_slot_ids,
+    const uint32_t* d_positions,
+    __nv_bfloat16* out,
+    float* split_o,
+    float* split_m,
+    float* split_l,
+    uint32_t n_splits,
+    uint32_t full_layer_idx, uint32_t num_full_layers,
+    uint32_t B, uint32_t max_pages_per_seq,
+    uint32_t page_tokens, uint32_t Hq, uint32_t Hkv, uint32_t D,
+    cudaStream_t stream)
+{
+    if (B == 0u || D != 128u) return;
+    const uint32_t gqa         = Hq / Hkv;
+    const uint32_t ctas_per_kv = (gqa + 7u) >> 3;
+    const uint32_t eff_splits  = (split_o && split_m && split_l && n_splits > 1u)
+        ? (n_splits <= GLIMMER_ATTN_MAX_SPLITS ? n_splits : GLIMMER_ATTN_MAX_SPLITS)
+        : 1u;
+    if (eff_splits > 1u) {
+        const dim3 grid(Hkv * ctas_per_kv, eff_splits, B);
+        k_attn_d128_tiled<false, false, true, true><<<grid, 256u, 0, stream>>>(
+            q, g, nullptr, nullptr, k_pool, v_pool,
+            page_tables, d_slot_ids, d_positions, out,
+            split_o, split_m, split_l, eff_splits,
+            0u, full_layer_idx, num_full_layers,
+            0u, B, max_pages_per_seq, page_tokens, Hq, Hkv);
+        k_attn_split_combine_d128<<<dim3(Hq, B), 128u, 0, stream>>>(
+            split_o, split_m, split_l, g, out, eff_splits, B, Hq);
+    } else {
+        const dim3 grid(Hkv * ctas_per_kv, 1u, B);
+        k_attn_d128_tiled<false, false, false, true><<<grid, 256u, 0, stream>>>(
+            q, g, nullptr, nullptr, k_pool, v_pool,
+            page_tables, d_slot_ids, d_positions, out,
+            nullptr, nullptr, nullptr, 1u,
+            0u, full_layer_idx, num_full_layers,
+            0u, B, max_pages_per_seq, page_tokens, Hq, Hkv);
     }
 }
 
