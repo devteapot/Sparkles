@@ -18,6 +18,7 @@
 #include "inkling2_config.h"
 #include "inkling2_dense_quant.h"
 #include "inkling2_kernels.h"
+#include "inkling2_lm_head_q2.h"
 #include "inkling2_vision.h"
 #include "sparkles_json.h"
 
@@ -433,6 +434,7 @@ struct Inkling2Engine {
     __nv_bfloat16*  d_unembed      = nullptr; /* [200058, 2304] BF16 (when BF16 unembed or DSpark BF16 borrow) */
     DenseFp8Weight  d_unembed_fp8{};          /* [200058, 2304] FP8  (when unembed_is_fp8) */
     DenseInt8Weight d_unembed_int8{};         /* [200058, 2304] INT8 (when unembed_is_int8) */
+    Ink2Q2LmHead    q2_lm_head{};             /* Exact 2-stage Q2 greedy target lm_head (100% exact + GPU fallback) */
     bool            unembed_is_fp8  = false;
     bool            unembed_is_int8 = false;
     __nv_bfloat16*  d_deq_scratch   = nullptr; /* [3072 * 2304] L2-hot BF16 dequant scratch (when dense_mode != BF16) */
@@ -617,6 +619,20 @@ struct Inkling2Engine {
 
     static inline bool has_presence_penalty(const Inkling2SamplingParams* sp) {
         return sp != nullptr && std::isfinite(sp->presence_penalty) && sp->presence_penalty != 0.0f;
+    }
+
+    /* Strict Q2 greedy eligibility gate: honors sparkles::sm121::lm_head_q2::can_use_q2_greedy_screen
+     * so Q2 NEVER runs on T > 0, logprobs, echo=true, logit_bias, or presence_penalty != 0. */
+    static inline bool is_strict_fast_greedy(const Inkling2SamplingParams* sp) {
+        if (!sp) {
+            return ink2_q2_can_use_greedy_screen(0.0f, false, false, false, false);
+        }
+        return ink2_q2_can_use_greedy_screen(
+            sp->temperature,
+            /*need_logprobs=*/false,
+            /*echo=*/false,
+            /*has_logit_bias=*/false,
+            has_presence_penalty(sp));
     }
 
     void clear_presence_slot_gpu(uint32_t sess) {
@@ -1322,7 +1338,7 @@ struct Inkling2Engine {
         return true;
     }
 
-    bool unembed_argmax_tok(const __nv_bfloat16* x, int32_t* tok_out, uint32_t M) {
+    bool unembed_argmax_tok_exact(const __nv_bfloat16* x, int32_t* tok_out, uint32_t M) {
         static_assert(INK2_UNEMBED_ARGMAX_PARTS <= 64u, "d_argmax_v/i must hold >= 48 parts per row");
         if (M == 0u || M > max_logits_M) return false;
         if (unembed_is_int8) {
@@ -1341,6 +1357,15 @@ struct Inkling2Engine {
                                    d_argmax_v, d_argmax_i, tok_out,
                                    M, INK2_VOCAB_UNPADDED, INK2_H, stream);
         return true;
+    }
+
+    bool unembed_argmax_tok(const __nv_bfloat16* x, int32_t* tok_out, uint32_t M) {
+        static_assert(INK2_UNEMBED_ARGMAX_PARTS <= 64u, "d_argmax_v/i must hold >= 48 parts per row");
+        if (M == 0u || M > max_logits_M) return false;
+        if (q2_lm_head.enabled && M <= q2_lm_head.max_T) {
+            return ink2_q2_lm_head_argmax(&q2_lm_head, x, tok_out, M, stream);
+        }
+        return unembed_argmax_tok_exact(x, tok_out, M);
     }
 
     bool run_message_gate(const CtrlWeights& c, const float* h, const float* m_vec,
@@ -3176,11 +3201,38 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
     /* Evict model-00001-of-00001.safetensors (LLM + vision pages) from Linux page cache. */
     st.close_file();
 
+    /* Build exact 2-stage Q2 greedy target lm_head table & CUDA-Graph workspace on GPU
+     * (BF16 / FP8 / INT8 blk-128, ~177.5 MiB for c1 / ~190.2 MiB for batched max_T=32). */
+    if (ink2_q2_lm_head_env_enabled()) {
+        const uint32_t target_q2_max_T = (eng->opts.max_batch <= 1u) ? 16u : INK2_Q2_DEFAULT_MAX_T;
+        const uint32_t q2_max_T = std::min(target_q2_max_T, std::max(1u, eng->max_logits_M));
+        bool q2_ok = false;
+        if (eng->unembed_is_int8) {
+            q2_ok = ink2_q2_lm_head_init_int8(
+                &eng->q2_lm_head, eng->d_unembed_int8.data, eng->d_unembed_int8.scale,
+                INK2_VOCAB_UNPADDED, INK2_H, q2_max_T, INK2_Q2_DEFAULT_MAX_CANDIDATES, eng->stream);
+        } else if (eng->unembed_is_fp8) {
+            q2_ok = ink2_q2_lm_head_init_fp8(
+                &eng->q2_lm_head, eng->d_unembed_fp8.data, eng->d_unembed_fp8.scale,
+                INK2_VOCAB_UNPADDED, INK2_H, q2_max_T, INK2_Q2_DEFAULT_MAX_CANDIDATES, eng->stream);
+        } else if (eng->d_unembed) {
+            q2_ok = ink2_q2_lm_head_init_bf16(
+                &eng->q2_lm_head, eng->d_unembed,
+                INK2_VOCAB_UNPADDED, INK2_H, q2_max_T, INK2_Q2_DEFAULT_MAX_CANDIDATES, eng->stream);
+        }
+        if (q2_ok) {
+            eng->gpu_alloc_bytes.fetch_add(eng->q2_lm_head.vram_bytes, std::memory_order_relaxed);
+        } else {
+            std::fprintf(stderr, "[Inkling2Engine] Warning: Q2 lm_head init failed; falling back to exact online-argmax\n");
+            ink2_q2_lm_head_free(&eng->q2_lm_head);
+        }
+    }
+
     eng->warm_lazy_kernels_for_capture();
     cudaStreamSynchronize(eng->stream);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (out_load_s) *out_load_s = load_s;
-    std::fprintf(stderr, "[Inkling2Engine] Loaded %s weights (%s KV)%s%s%s%s%s%s vision=%s in %.2fs (GPU=%.2f GB, max_batch=%u, max_ctx=%u, pages=%u)\n",
+    std::fprintf(stderr, "[Inkling2Engine] Loaded %s weights (%s KV)%s%s%s%s%s%s q2_lm_head=%s vision=%s in %.2fs (GPU=%.2f GB, max_batch=%u, max_ctx=%u, pages=%u)\n",
                  inkling2_dense_mode_name(eng->opts.dense_mode),
                  eng->opts.kv_fp8 ? "FP8-g32" : "BF16",
                  eng->dspark ? " + DSpark-" : "",
@@ -3189,6 +3241,7 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
                  eng->dspark ? (inkling2::dspark_is_kv_fp8(eng->dspark) ? "fp8_g32" : "bf16") : "",
                  eng->dspark ? " draft_vocab=" : "",
                  eng->dspark ? inkling2_draft_vocab_mode_name(eng->opts.draft_vocab_mode) : "",
+                 eng->q2_lm_head.enabled ? "on" : "off",
                  !eng->vision ? "off" : (inkling2_vision_is_fp8(eng->vision) ? "fp8" : "bf16"),
                  load_s, (double)eng->gpu_alloc_bytes.load(std::memory_order_relaxed) / 1e9,
                  eng->opts.max_batch, eng->opts.max_ctx, eng->kv_pool_pages);
@@ -3257,6 +3310,7 @@ void inkling2_engine_free(Inkling2Engine* eng) {
     eng->full_kv_scale_slabs.clear();
     eng->swa_kv_data_slabs.clear();
     eng->swa_kv_scale_slabs.clear();
+    ink2_q2_lm_head_free(&eng->q2_lm_head);
     for (void* p : eng->gpu_allocs) cudaFree(p);
     if (eng->cublas) cublasDestroy(eng->cublas);
     if (eng->stream) cudaStreamDestroy(eng->stream);
@@ -3339,6 +3393,12 @@ const char* inkling2_dense_mode_name(Inkling2DenseMode mode) {
         case INK2_DENSE_BF16:
         default:                    return "bf16";
     }
+}
+bool inkling2_engine_q2_lm_head_enabled(const Inkling2Engine* eng) {
+    return eng && eng->q2_lm_head.enabled;
+}
+uint64_t inkling2_engine_q2_lm_head_fallbacks(const Inkling2Engine* eng) {
+    return eng ? ink2_q2_lm_head_fallback_count(&eng->q2_lm_head) : 0ull;
 }
 bool inkling2_engine_has_dspark(const Inkling2Engine* eng) {
     return eng && eng->dspark != nullptr;
@@ -4244,10 +4304,9 @@ bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
         offset += chunk;
 
         if (offset == T && compute_next_token && next_token_out) {
-            const bool use_pen   = Inkling2Engine::has_presence_penalty(sampling);
-            const bool is_greedy = (!sampling || sampling->temperature <= 0.0f || sampling->top_k == 1u);
+            const bool fast_greedy = Inkling2Engine::is_strict_fast_greedy(sampling);
             const __nv_bfloat16* last_h = eng->d_h_next + (size_t)(chunk - 1u) * INK2_H;
-            if (is_greedy && !use_pen) {
+            if (fast_greedy) {
                 if (sampling && sampling->presence_reset) {
                     eng->clear_presence_slot_gpu(sess);
                 }
@@ -4647,8 +4706,7 @@ bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
         if (next_tokens_out) next_tokens_out[i] = 0;
         if (items[i].compute_next_token && next_tokens_out) {
             out_indices.push_back(i);
-            const bool slot_pen = Inkling2Engine::has_presence_penalty(&items[i].sampling);
-            if (slot_pen || (items[i].sampling.temperature > 0.0f && items[i].sampling.top_k != 1u)) {
+            if (!Inkling2Engine::is_strict_fast_greedy(&items[i].sampling)) {
                 all_fast_greedy = false;
             }
         }
@@ -4739,8 +4797,7 @@ bool inkling2_engine_decode_slots(Inkling2Engine* eng,
     bool all_fast_greedy = true;
     if (sampling_params) {
         for (uint32_t b = 0u; b < B; ++b) {
-            if (Inkling2Engine::has_presence_penalty(&sampling_params[b]) ||
-                (sampling_params[b].temperature > 0.0f && sampling_params[b].top_k != 1u)) {
+            if (!Inkling2Engine::is_strict_fast_greedy(&sampling_params[b])) {
                 all_fast_greedy = false;
             }
         }
@@ -4883,9 +4940,8 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
     const uint32_t slot0              = 0u;
     const uint32_t slot0_ignore_mask  = ignore_eos ? 1u : 0u;
     const int32_t  pos0_i32           = (int32_t)pos0;
-    const bool has_presence     = Inkling2Engine::has_presence_penalty(sampling);
     const bool is_greedy        = (!sampling || sampling->temperature <= 0.0f || sampling->top_k == 1u);
-    const bool fast_greedy      = (is_greedy && !has_presence);
+    const bool fast_greedy      = Inkling2Engine::is_strict_fast_greedy(sampling);
     const bool want_timing      = (out_draft_ms != nullptr || out_verify_ms != nullptr);
     const bool slot0_steered    = eng->sync_slot_steering_async(1u, &slot0, /*for_prefill=*/false);
     const bool dspark_sync_active = (eng->dspark != nullptr &&
@@ -5322,7 +5378,7 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
     bool any_dspark_synced = false;
     bool all_dspark_synced = (eng->dspark != nullptr);
     bool all_greedy        = true;
-    bool any_presence      = false;
+    bool all_strict_greedy = true;
     uint32_t h_base_pos[Inkling2Engine::MAX_VERIFY_SLOTS]     = {};
     int32_t  h_base_pos_i32[Inkling2Engine::MAX_VERIFY_SLOTS] = {};
     uint8_t  synced[Inkling2Engine::MAX_VERIFY_SLOTS]         = {};
@@ -5350,8 +5406,8 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
         }
 
         if (sampling_params) {
-            if (Inkling2Engine::has_presence_penalty(&sampling_params[b])) {
-                any_presence = true;
+            if (!Inkling2Engine::is_strict_fast_greedy(&sampling_params[b])) {
+                all_strict_greedy = false;
             }
             if (sampling_params[b].temperature > 0.0f && sampling_params[b].top_k != 1u) {
                 all_greedy = false;
@@ -5361,7 +5417,7 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
     }
 
     const bool any_steered     = eng->sync_slot_steering_async(B, slot_ids, /*for_prefill=*/false);
-    const bool all_fast_greedy = (all_greedy && !any_presence);
+    const bool all_fast_greedy = all_strict_greedy;
     const bool all_dspark_ok   = (all_dspark_synced && allow_block_spec && all_pos_ok);
 
     /* Probe per-slot SuffixIndex (0..max_batch-1) with tightened Sprint 7C confidence gate:
