@@ -1,1 +1,5 @@
 commit	c1_tok_s	prefill_tok_s	kl_mean	mem_gb	ceiling_pct	status	description
+463b0b8	14.38	219.5	0.000035	15.06	84.4	keep	Phase 1 NVFP4 AR baseline (no TMA, no Q2, no Graph, no DFlash2); 4/4 compute-sanitizer PASS
+463b0b8	14.86	1177.5	0.000035	15.56	87.3	keep	Wave 1B SM121 AR (Early-TMA OMMA.SF prefill 5.36x + Q2 lm_head + CUDA Graph; 0 token drift)
+463b0b8	14.87	1186.2	0.000035	15.56	87.3	keep	Wave 1B SM121 AR + Hybrid NVFP4 KV (13 global NoPE layers; 0 token drift vs BF16 KV)
+0713581	19.80	853.5	0.000035	17.45	116.3	keep	Wave 2A DFlash-2 initial bringup (K=15, tau=3.32, draft=41.4ms, verify=126.0ms; 0 token drift) + --batch-cases
