@@ -1407,24 +1407,173 @@ bool run_shortcut_moe_shared_proj(M5Engine* eng, const M5LayerWeights& lw, uint3
     return false;
 }
 
-void run_shortcut_moe_fused_write(M5Engine* eng, const M5LayerWeights& lw, uint32_t T,
-                                  bool shared_is_f32, cudaStream_t st) {
+/* Optional fused post-write WideRead+RMSNorm target(s) for layer-boundary & intra-layer fusion. */
+struct M5FusedWideReadPlan {
+    const float*         read_logit_a = nullptr;
+    const __nv_bfloat16* norm_w_a     = nullptr;
+    __nv_bfloat16*       out_a        = nullptr;
+    const float*         read_logit_b = nullptr;
+    const __nv_bfloat16* norm_w_b     = nullptr;
+    __nv_bfloat16*       out_b        = nullptr;
+    bool                 a_is_routed  = false;
+    bool                 a_is_xnorm   = false;
+    bool                 a_is_final   = false;
+    bool                 b_is_xnorm   = false;
+    bool has_a() const { return read_logit_a != nullptr && norm_w_a != nullptr && out_a != nullptr; }
+    bool has_b() const { return read_logit_b != nullptr && norm_w_b != nullptr && out_b != nullptr; }
+};
+
+/* True iff writing [out_ptr, out_ptr + out_bytes) in a per-row fused CTA kernel cannot alias
+ * reads from [in_ptr, in_ptr + in_bytes): either strictly disjoint, OR same_row_ok && exact
+ * same [T, H] BF16 buffer (CTA t loads row t completely before __syncthreads(), stores after). */
+inline bool m5_fused_out_safe(const void* out_ptr, size_t out_bytes,
+                              const void* in_ptr, size_t in_bytes,
+                              bool same_row_ok) {
+    if (!out_ptr || !in_ptr || out_bytes == 0u || in_bytes == 0u) return true;
+    const uintptr_t o0 = reinterpret_cast<uintptr_t>(out_ptr);
+    const uintptr_t i0 = reinterpret_cast<uintptr_t>(in_ptr);
+    if (same_row_ok && o0 == i0 && out_bytes == in_bytes) return true;
+    return (o0 + out_bytes <= i0) || (i0 + in_bytes <= o0);
+}
+
+inline M5FusedWideReadPlan make_post_layer_read_plan(M5Engine* eng, uint32_t l, bool allow_fuse) {
+    M5FusedWideReadPlan p{};
+    if (!allow_fuse || !eng) return p;
     const M5ModelConfig& c = eng->cfg;
-    if (shared_is_f32) {
-        launch_wide_write_add_f32(eng->d_streams, eng->d_moe_out, eng->d_shared_out_f32,
-                                  lw.moe_write_logit, lw.moe_retention_logit, c.wide_max_forget,
-                                  T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+    if (l + 1u < c.num_hidden_layers) {
+        const M5LayerWeights& nlw = eng->layers[l + 1u];
+        const bool next_is_moe = (nlw.type == M5_LAYER_SHORTCUT_MOE_ATTN || nlw.type == M5_LAYER_SHORTCUT_MOE_GDP);
+        if (next_is_moe) {
+            p.read_logit_a = nlw.shortcut_read_logit;
+            p.norm_w_a     = nlw.shortcut_input_ln_w;
+            p.out_a        = eng->d_moe_routed_in;
+            p.a_is_routed  = true;
+            p.read_logit_b = nlw.read_logit;
+            p.norm_w_b     = nlw.input_ln_w;
+            p.out_b        = eng->d_x_norm;
+            p.b_is_xnorm   = true;
+        } else {
+            p.read_logit_a = nlw.read_logit;
+            p.norm_w_a     = nlw.input_ln_w;
+            p.out_a        = eng->d_x_norm;
+            p.a_is_xnorm   = true;
+        }
     } else {
-        launch_wide_write_add(eng->d_streams, eng->d_moe_out, eng->d_shared_out,
-                              lw.moe_write_logit, lw.moe_retention_logit, c.wide_max_forget,
-                              T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+        p.read_logit_a = eng->residual_readout_logit;
+        p.norm_w_a     = eng->final_norm_w;
+        p.out_a        = eng->d_final_hidden;
+        p.a_is_final   = true;
+    }
+    return p;
+}
+
+inline void apply_fused_read_flags(const M5FusedWideReadPlan& p, bool done_a, bool done_b,
+                                   bool& routed_ready, bool& xnorm_ready, bool& final_ready) {
+    if (done_a) {
+        if (p.a_is_routed) routed_ready = true;
+        if (p.a_is_xnorm)  xnorm_ready  = true;
+        if (p.a_is_final)  final_ready  = true;
+    }
+    if (done_b && p.b_is_xnorm) {
+        xnorm_ready = true;
     }
 }
 
-void run_shortcut_moe_shared_finish(M5Engine* eng, const M5LayerWeights& lw, uint32_t T, cudaStream_t st) {
+void run_wide_write_with_plan(M5Engine* eng,
+                              const __nv_bfloat16* update_a,
+                              const float* write_logit,
+                              const float* retention_logit,
+                              uint32_t T,
+                              const M5FusedWideReadPlan& plan,
+                              bool& done_a, bool& done_b,
+                              cudaStream_t st) {
+    const M5ModelConfig& c = eng->cfg;
+    const size_t bf16_b = (size_t)T * c.hidden_size * sizeof(__nv_bfloat16);
+    done_a = false;
+    done_b = false;
+    if (plan.has_a() && m5_fused_out_safe(plan.out_a, bf16_b, update_a, bf16_b, /*same_row_ok=*/true)) {
+        const bool use_b = plan.has_b() &&
+                           m5_fused_out_safe(plan.out_b, bf16_b, update_a, bf16_b, /*same_row_ok=*/true) &&
+                           m5_fused_out_safe(plan.out_b, bf16_b, plan.out_a, bf16_b, /*same_row_ok=*/false);
+        launch_wide_write_and_read_rmsnorm(
+            eng->d_streams, update_a, write_logit, retention_logit, c.wide_max_forget,
+            plan.read_logit_a, plan.norm_w_a, plan.out_a,
+            use_b ? plan.read_logit_b : nullptr,
+            use_b ? plan.norm_w_b : nullptr,
+            use_b ? plan.out_b : nullptr,
+            T, c.wide_streams, c.hidden_size, c.rms_norm_eps, c.residual_in_fp32, st);
+        done_a = true;
+        done_b = use_b;
+        return;
+    }
+    launch_wide_write(eng->d_streams, update_a, write_logit, retention_logit, c.wide_max_forget,
+                      T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+}
+
+void run_shortcut_moe_fused_write(M5Engine* eng, const M5LayerWeights& lw, uint32_t T,
+                                  bool shared_is_f32, cudaStream_t st,
+                                  const M5FusedWideReadPlan* plan = nullptr,
+                                  bool* done_a_out = nullptr, bool* done_b_out = nullptr) {
+    const M5ModelConfig& c = eng->cfg;
+    const size_t bf16_b = (size_t)T * c.hidden_size * sizeof(__nv_bfloat16);
+    const size_t f32_b  = (size_t)T * c.hidden_size * sizeof(float);
+    bool done_a = false, done_b = false;
+    if (shared_is_f32) {
+        if (plan && plan->has_a() &&
+            m5_fused_out_safe(plan->out_a, bf16_b, eng->d_moe_out, bf16_b, /*same_row_ok=*/true) &&
+            m5_fused_out_safe(plan->out_a, bf16_b, eng->d_shared_out_f32, f32_b, /*same_row_ok=*/false)) {
+            const bool use_b = plan->has_b() &&
+                               m5_fused_out_safe(plan->out_b, bf16_b, eng->d_moe_out, bf16_b, /*same_row_ok=*/true) &&
+                               m5_fused_out_safe(plan->out_b, bf16_b, eng->d_shared_out_f32, f32_b, /*same_row_ok=*/false) &&
+                               m5_fused_out_safe(plan->out_b, bf16_b, plan->out_a, bf16_b, /*same_row_ok=*/false);
+            launch_wide_write_add_f32_and_read_rmsnorm(
+                eng->d_streams, eng->d_moe_out, eng->d_shared_out_f32,
+                lw.moe_write_logit, lw.moe_retention_logit, c.wide_max_forget,
+                plan->read_logit_a, plan->norm_w_a, plan->out_a,
+                use_b ? plan->read_logit_b : nullptr,
+                use_b ? plan->norm_w_b : nullptr,
+                use_b ? plan->out_b : nullptr,
+                T, c.wide_streams, c.hidden_size, c.rms_norm_eps, c.residual_in_fp32, st);
+            done_a = true;
+            done_b = use_b;
+        } else {
+            launch_wide_write_add_f32(eng->d_streams, eng->d_moe_out, eng->d_shared_out_f32,
+                                      lw.moe_write_logit, lw.moe_retention_logit, c.wide_max_forget,
+                                      T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+        }
+    } else {
+        if (plan && plan->has_a() &&
+            m5_fused_out_safe(plan->out_a, bf16_b, eng->d_moe_out, bf16_b, /*same_row_ok=*/true) &&
+            m5_fused_out_safe(plan->out_a, bf16_b, eng->d_shared_out, bf16_b, /*same_row_ok=*/true)) {
+            const bool use_b = plan->has_b() &&
+                               m5_fused_out_safe(plan->out_b, bf16_b, eng->d_moe_out, bf16_b, /*same_row_ok=*/true) &&
+                               m5_fused_out_safe(plan->out_b, bf16_b, eng->d_shared_out, bf16_b, /*same_row_ok=*/true) &&
+                               m5_fused_out_safe(plan->out_b, bf16_b, plan->out_a, bf16_b, /*same_row_ok=*/false);
+            launch_wide_write_add_and_read_rmsnorm(
+                eng->d_streams, eng->d_moe_out, eng->d_shared_out,
+                lw.moe_write_logit, lw.moe_retention_logit, c.wide_max_forget,
+                plan->read_logit_a, plan->norm_w_a, plan->out_a,
+                use_b ? plan->read_logit_b : nullptr,
+                use_b ? plan->norm_w_b : nullptr,
+                use_b ? plan->out_b : nullptr,
+                T, c.wide_streams, c.hidden_size, c.rms_norm_eps, c.residual_in_fp32, st);
+            done_a = true;
+            done_b = use_b;
+        } else {
+            launch_wide_write_add(eng->d_streams, eng->d_moe_out, eng->d_shared_out,
+                                  lw.moe_write_logit, lw.moe_retention_logit, c.wide_max_forget,
+                                  T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
+        }
+    }
+    if (done_a_out) *done_a_out = done_a;
+    if (done_b_out) *done_b_out = done_b;
+}
+
+void run_shortcut_moe_shared_finish(M5Engine* eng, const M5LayerWeights& lw, uint32_t T, cudaStream_t st,
+                                    const M5FusedWideReadPlan* plan = nullptr,
+                                    bool* done_a_out = nullptr, bool* done_b_out = nullptr) {
     const M5ModelConfig& c = eng->cfg;
     const uint32_t H = c.hidden_size;
-    const uint32_t R = c.wide_streams;
 
     launch_linear_bf16(eng->d_moe_shared_in, lw.shared_up_proj, eng->d_moe_mid, T, false, st);
     launch_clamped_relu2_inplace(eng->d_moe_mid, T * c.shared_intermediate_size, c.activation_clamp_value, st);
@@ -1434,48 +1583,65 @@ void run_shortcut_moe_shared_finish(M5Engine* eng, const M5LayerWeights& lw, uin
         launch_rmsnorm_bf16(eng->d_moe_out, lw.shortcut_post_norm_w, eng->d_moe_out,
                             T, H, c.rms_norm_eps, st);
     }
-    launch_wide_write(eng->d_streams, eng->d_moe_out,
-                      lw.moe_write_logit, lw.moe_retention_logit, c.wide_max_forget,
-                      T, R, H, c.residual_in_fp32, st);
+    bool done_a = false, done_b = false;
+    if (plan && plan->has_a()) {
+        run_wide_write_with_plan(eng, eng->d_moe_out, lw.moe_write_logit, lw.moe_retention_logit,
+                                 T, *plan, done_a, done_b, st);
+    } else {
+        launch_wide_write(eng->d_streams, eng->d_moe_out,
+                          lw.moe_write_logit, lw.moe_retention_logit, c.wide_max_forget,
+                          T, c.wide_streams, H, c.residual_in_fp32, st);
+    }
+    if (done_a_out) *done_a_out = done_a;
+    if (done_b_out) *done_b_out = done_b;
 }
 
 /* Fork-Join Shortcut MoE tail: run Shared Expert on Track A (st) concurrently with Routed MoE
  * on Track B (moe_st), join only right before the fused dual-input wide-residual write.
  * Preserves the c.moe_shortcut_post_norm == true path untouched via run_shortcut_moe_shared_finish. */
 void run_shortcut_moe_fork_join_finish(M5Engine* eng, const M5LayerWeights& lw, uint32_t T,
-                                       cudaStream_t st, cudaStream_t moe_st, cudaEvent_t ev_join) {
+                                       cudaStream_t st, cudaStream_t moe_st, cudaEvent_t ev_join,
+                                       bool shared_in_ready = false,
+                                       const M5FusedWideReadPlan* plan = nullptr,
+                                       bool* done_a_out = nullptr, bool* done_b_out = nullptr) {
     const M5ModelConfig& c = eng->cfg;
-    launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
-                             eng->d_moe_shared_in, T, c.wide_streams, c.hidden_size,
-                             c.rms_norm_eps, c.residual_in_fp32, st);
+    if (!shared_in_ready) {
+        launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
+                                 eng->d_moe_shared_in, T, c.wide_streams, c.hidden_size,
+                                 c.rms_norm_eps, c.residual_in_fp32, st);
+    }
     if (can_use_fused_shared_write(eng, lw)) {
         const bool shared_f32 = run_shortcut_moe_shared_proj(eng, lw, T, st);
         cudaEventRecord(ev_join, moe_st);
         cudaStreamWaitEvent(st, ev_join, 0);
-        run_shortcut_moe_fused_write(eng, lw, T, shared_f32, st);
+        run_shortcut_moe_fused_write(eng, lw, T, shared_f32, st, plan, done_a_out, done_b_out);
     } else {
         cudaEventRecord(ev_join, moe_st);
         cudaStreamWaitEvent(st, ev_join, 0);
-        run_shortcut_moe_shared_finish(eng, lw, T, st);
+        run_shortcut_moe_shared_finish(eng, lw, T, st, plan, done_a_out, done_b_out);
     }
 }
 
 void run_shortcut_moe(M5Engine* eng, const M5LayerWeights& lw, uint32_t T, cudaStream_t st,
-                      bool force_unfused = false) {
+                      bool force_unfused = false, bool shared_in_ready = false,
+                      const M5FusedWideReadPlan* plan = nullptr,
+                      bool* done_a_out = nullptr, bool* done_b_out = nullptr) {
     const M5ModelConfig& c = eng->cfg;
     run_shortcut_moe_routed(eng, lw, T, st);
-    launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
-                             eng->d_moe_shared_in, T, c.wide_streams, c.hidden_size,
-                             c.rms_norm_eps, c.residual_in_fp32, st);
+    if (!shared_in_ready) {
+        launch_wide_read_rmsnorm(eng->d_streams, lw.moe_read_logit, lw.pre_moe_ln_w,
+                                 eng->d_moe_shared_in, T, c.wide_streams, c.hidden_size,
+                                 c.rms_norm_eps, c.residual_in_fp32, st);
+    }
     /* Single-stream prefill (T >= 8) uses Tensor Core OMMA/cuBLASLt where hiding the BF16 add in the
      * GEMM epilogue (accumulate=true) avoids an extra 24 MiB read in bandwidth-bound wide_write.
      * For small T < 8, 0-ULP FP32 dual-input wide_write eliminates accumulate=true RMW cleanly. */
     const bool use_fused = !force_unfused && can_use_fused_shared_write(eng, lw) && (T < 8u);
     if (use_fused) {
         const bool shared_f32 = run_shortcut_moe_shared_proj(eng, lw, T, st);
-        run_shortcut_moe_fused_write(eng, lw, T, shared_f32, st);
+        run_shortcut_moe_fused_write(eng, lw, T, shared_f32, st, plan, done_a_out, done_b_out);
     } else {
-        run_shortcut_moe_shared_finish(eng, lw, T, st);
+        run_shortcut_moe_shared_finish(eng, lw, T, st, plan, done_a_out, done_b_out);
     }
 }
 
@@ -1590,22 +1756,33 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
     launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
                                  B, R, H, c.residual_in_fp32, st);
 
+    bool routed_in_ready = false;
+    bool x_norm_ready    = false;
+    bool final_h_ready   = false;
+    const size_t row_bf16_b = (size_t)B * H * sizeof(__nv_bfloat16);
+
     for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
         const M5LayerWeights& lw = eng->layers[l];
         const bool is_moe = (lw.type == M5_LAYER_SHORTCUT_MOE_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_GDP);
         const bool forked = is_moe && allow_fork;
 
         if (is_moe) {
-            launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
-                                     eng->d_moe_routed_in, B, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            if (!routed_in_ready) {
+                launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
+                                         eng->d_moe_routed_in, B, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            }
+            routed_in_ready = false;
             if (forked) {
                 cudaEventRecord(ev_fork, st);
                 cudaStreamWaitEvent(moe_st, ev_fork, 0);
                 run_shortcut_moe_routed(eng, lw, B, moe_st);
             }
         }
-        launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
-                                 eng->d_x_norm, B, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        if (!x_norm_ready) {
+            launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
+                                     eng->d_x_norm, B, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        }
+        x_norm_ready = false;
 
         if (lw.type == M5_LAYER_GDP || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) {
             const uint32_t g = lw.gdp_idx;
@@ -1673,30 +1850,66 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
             launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, B, false, st);
         }
 
-        launch_wide_write(eng->d_streams, eng->d_mixer_out,
-                          lw.write_logit, lw.retention_logit, c.wide_max_forget,
-                          B, R, H, c.residual_in_fp32, st);
-        if (steer_ready && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL)) {
-            launch_m5_svec_steer(eng->d_streams, eng->d_slot_ids, 0u, eng->steer_slot_cap,
-                                 eng->d_slot_steering, eng->d_steer_bank,
-                                 l, /*is_attn=*/true, B, R, H, c.residual_in_fp32, st);
-        }
+        const bool steer_attn = steer_ready && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL);
+        const bool steer_ffn  = steer_ready && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL);
+
         if (is_moe) {
-            if (forked) {
-                run_shortcut_moe_fork_join_finish(eng, lw, B, st, moe_st, ev_join);
+            bool shared_in_ready = false;
+            if (!steer_attn && m5_fused_out_safe(eng->d_moe_shared_in, row_bf16_b, eng->d_mixer_out, row_bf16_b, true)) {
+                launch_wide_write_and_read_rmsnorm(
+                    eng->d_streams, eng->d_mixer_out,
+                    lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                    lw.moe_read_logit, lw.pre_moe_ln_w, eng->d_moe_shared_in,
+                    nullptr, nullptr, nullptr,
+                    B, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+                shared_in_ready = true;
             } else {
-                run_shortcut_moe(eng, lw, B, st);
+                launch_wide_write(eng->d_streams, eng->d_mixer_out,
+                                  lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                                  B, R, H, c.residual_in_fp32, st);
+                if (steer_attn) {
+                    launch_m5_svec_steer(eng->d_streams, eng->d_slot_ids, 0u, eng->steer_slot_cap,
+                                         eng->d_slot_steering, eng->d_steer_bank,
+                                         l, /*is_attn=*/true, B, R, H, c.residual_in_fp32, st);
+                }
             }
-        }
-        if (steer_ready && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL)) {
-            launch_m5_svec_steer(eng->d_streams, eng->d_slot_ids, 0u, eng->steer_slot_cap,
-                                 eng->d_slot_steering, eng->d_steer_bank,
-                                 l, /*is_attn=*/false, B, R, H, c.residual_in_fp32, st);
+            const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, l, /*allow_fuse=*/!steer_ffn);
+            bool done_a = false, done_b = false;
+            if (forked) {
+                run_shortcut_moe_fork_join_finish(eng, lw, B, st, moe_st, ev_join,
+                                                  shared_in_ready, &post_plan, &done_a, &done_b);
+            } else {
+                run_shortcut_moe(eng, lw, B, st, false, shared_in_ready, &post_plan, &done_a, &done_b);
+            }
+            apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            if (steer_ffn) {
+                launch_m5_svec_steer(eng->d_streams, eng->d_slot_ids, 0u, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/false, B, R, H, c.residual_in_fp32, st);
+            }
+        } else {
+            const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, l, /*allow_fuse=*/(!steer_attn && !steer_ffn));
+            bool done_a = false, done_b = false;
+            run_wide_write_with_plan(eng, eng->d_mixer_out, lw.write_logit, lw.retention_logit,
+                                     B, post_plan, done_a, done_b, st);
+            apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            if (steer_attn) {
+                launch_m5_svec_steer(eng->d_streams, eng->d_slot_ids, 0u, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/true, B, R, H, c.residual_in_fp32, st);
+            }
+            if (steer_ffn) {
+                launch_m5_svec_steer(eng->d_streams, eng->d_slot_ids, 0u, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/false, B, R, H, c.residual_in_fp32, st);
+            }
         }
     }
 
-    launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
-                             eng->d_final_hidden, B, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    if (!final_h_ready) {
+        launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
+                                 eng->d_final_hidden, B, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    }
 
     launch_scatter_slot_hidden(eng->d_final_hidden, eng->d_slot_hidden, eng->d_slot_ids, B, H, st);
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
@@ -1794,22 +2007,33 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
     launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
                                  T, R, H, c.residual_in_fp32, st);
 
+    bool routed_in_ready = false;
+    bool x_norm_ready    = false;
+    bool final_h_ready   = false;
+    const size_t row_bf16_b = (size_t)T * H * sizeof(__nv_bfloat16);
+
     for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
         const M5LayerWeights& lw = eng->layers[l];
         const bool is_moe = (lw.type == M5_LAYER_SHORTCUT_MOE_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_GDP);
         const bool forked = is_moe && allow_fork;
 
         if (is_moe) {
-            launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
-                                     eng->d_moe_routed_in, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            if (!routed_in_ready) {
+                launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
+                                         eng->d_moe_routed_in, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            }
+            routed_in_ready = false;
             if (forked) {
                 cudaEventRecord(ev_fork, st);
                 cudaStreamWaitEvent(moe_st, ev_fork, 0);
                 run_shortcut_moe_routed(eng, lw, T, moe_st);
             }
         }
-        launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
-                                 eng->d_x_norm, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        if (!x_norm_ready) {
+            launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
+                                     eng->d_x_norm, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        }
+        x_norm_ready = false;
 
         if (lw.type == M5_LAYER_GDP || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) {
             const uint32_t g = lw.gdp_idx;
@@ -1872,30 +2096,66 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
             launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, T, false, st);
         }
 
-        launch_wide_write(eng->d_streams, eng->d_mixer_out,
-                          lw.write_logit, lw.retention_logit, c.wide_max_forget,
-                          T, R, H, c.residual_in_fp32, st);
-        if (steer_ready && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL)) {
-            launch_m5_svec_steer(eng->d_streams, d_v_slots, 0u, eng->steer_slot_cap,
-                                 eng->d_slot_steering, eng->d_steer_bank,
-                                 l, /*is_attn=*/true, T, R, H, c.residual_in_fp32, st);
-        }
+        const bool steer_attn = steer_ready && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL);
+        const bool steer_ffn  = steer_ready && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL);
+
         if (is_moe) {
-            if (forked) {
-                run_shortcut_moe_fork_join_finish(eng, lw, T, st, moe_st, ev_join);
+            bool shared_in_ready = false;
+            if (!steer_attn && m5_fused_out_safe(eng->d_moe_shared_in, row_bf16_b, eng->d_mixer_out, row_bf16_b, true)) {
+                launch_wide_write_and_read_rmsnorm(
+                    eng->d_streams, eng->d_mixer_out,
+                    lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                    lw.moe_read_logit, lw.pre_moe_ln_w, eng->d_moe_shared_in,
+                    nullptr, nullptr, nullptr,
+                    T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+                shared_in_ready = true;
             } else {
-                run_shortcut_moe(eng, lw, T, st);
+                launch_wide_write(eng->d_streams, eng->d_mixer_out,
+                                  lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                                  T, R, H, c.residual_in_fp32, st);
+                if (steer_attn) {
+                    launch_m5_svec_steer(eng->d_streams, d_v_slots, 0u, eng->steer_slot_cap,
+                                         eng->d_slot_steering, eng->d_steer_bank,
+                                         l, /*is_attn=*/true, T, R, H, c.residual_in_fp32, st);
+                }
             }
-        }
-        if (steer_ready && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL)) {
-            launch_m5_svec_steer(eng->d_streams, d_v_slots, 0u, eng->steer_slot_cap,
-                                 eng->d_slot_steering, eng->d_steer_bank,
-                                 l, /*is_attn=*/false, T, R, H, c.residual_in_fp32, st);
+            const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, l, /*allow_fuse=*/!steer_ffn);
+            bool done_a = false, done_b = false;
+            if (forked) {
+                run_shortcut_moe_fork_join_finish(eng, lw, T, st, moe_st, ev_join,
+                                                  shared_in_ready, &post_plan, &done_a, &done_b);
+            } else {
+                run_shortcut_moe(eng, lw, T, st, false, shared_in_ready, &post_plan, &done_a, &done_b);
+            }
+            apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            if (steer_ffn) {
+                launch_m5_svec_steer(eng->d_streams, d_v_slots, 0u, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/false, T, R, H, c.residual_in_fp32, st);
+            }
+        } else {
+            const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, l, /*allow_fuse=*/(!steer_attn && !steer_ffn));
+            bool done_a = false, done_b = false;
+            run_wide_write_with_plan(eng, eng->d_mixer_out, lw.write_logit, lw.retention_logit,
+                                     T, post_plan, done_a, done_b, st);
+            apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            if (steer_attn) {
+                launch_m5_svec_steer(eng->d_streams, d_v_slots, 0u, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/true, T, R, H, c.residual_in_fp32, st);
+            }
+            if (steer_ffn) {
+                launch_m5_svec_steer(eng->d_streams, d_v_slots, 0u, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/false, T, R, H, c.residual_in_fp32, st);
+            }
         }
     }
 
-    launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
-                             eng->d_final_hidden, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    if (!final_h_ready) {
+        launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
+                                 eng->d_final_hidden, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    }
     launch_lm_head_fp32(eng->d_final_hidden, eng->lm_head, eng->d_logits, T, st);
 }
 
@@ -1993,17 +2253,28 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
         debug_print_streams_stats(st, -1, "embed_streams", eng->d_streams, T, R, H, c.residual_in_fp32);
     }
 
+    bool routed_in_ready = false;
+    bool x_norm_ready    = false;
+    bool final_h_ready   = false;
+    const size_t row_bf16_b = (size_t)T * H * sizeof(__nv_bfloat16);
+
     for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
         const M5LayerWeights& lw = eng->layers[l];
         const bool is_moe = (lw.type == M5_LAYER_SHORTCUT_MOE_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_GDP);
 
         if (is_moe) {
-            launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
-                                     eng->d_moe_routed_in, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            if (!routed_in_ready) {
+                launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
+                                         eng->d_moe_routed_in, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            }
+            routed_in_ready = false;
         }
 
-        launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
-                                 eng->d_x_norm, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        if (!x_norm_ready) {
+            launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
+                                     eng->d_x_norm, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        }
+        x_norm_ready = false;
 
         if (lw.type == M5_LAYER_GDP || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) {
             const uint32_t g = lw.gdp_idx;
@@ -2115,30 +2386,65 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
             launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, T, false, st);
         }
 
-        launch_wide_write(eng->d_streams, eng->d_mixer_out,
-                          lw.write_logit, lw.retention_logit, c.wide_max_forget,
-                          T, R, H, c.residual_in_fp32, st);
-        if (steer_on && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL)) {
-            launch_m5_svec_steer(eng->d_streams, nullptr, sess, eng->steer_slot_cap,
-                                 eng->d_slot_steering, eng->d_steer_bank,
-                                 l, /*is_attn=*/true, T, R, H, c.residual_in_fp32, st);
-        }
-
-        if (dump_layer_debug) {
-            debug_print_bf16_stats(st, (int)l, m5_layer_type_name(lw.type), eng->d_mixer_out, T, H);
-        }
+        const bool steer_attn = steer_on && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL);
+        const bool steer_ffn  = steer_on && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL);
 
         if (is_moe) {
-            run_shortcut_moe(eng, lw, T, st, dump_layer_debug);
+            bool shared_in_ready = false;
+            if (!steer_attn && !dump_layer_debug &&
+                m5_fused_out_safe(eng->d_moe_shared_in, row_bf16_b, eng->d_mixer_out, row_bf16_b, true)) {
+                launch_wide_write_and_read_rmsnorm(
+                    eng->d_streams, eng->d_mixer_out,
+                    lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                    lw.moe_read_logit, lw.pre_moe_ln_w, eng->d_moe_shared_in,
+                    nullptr, nullptr, nullptr,
+                    T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+                shared_in_ready = true;
+            } else {
+                launch_wide_write(eng->d_streams, eng->d_mixer_out,
+                                  lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                                  T, R, H, c.residual_in_fp32, st);
+                if (steer_attn) {
+                    launch_m5_svec_steer(eng->d_streams, nullptr, sess, eng->steer_slot_cap,
+                                         eng->d_slot_steering, eng->d_steer_bank,
+                                         l, /*is_attn=*/true, T, R, H, c.residual_in_fp32, st);
+                }
+                if (dump_layer_debug) {
+                    debug_print_bf16_stats(st, (int)l, m5_layer_type_name(lw.type), eng->d_mixer_out, T, H);
+                }
+            }
+            const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, l, /*allow_fuse=*/(!steer_ffn && !dump_layer_debug));
+            bool done_a = false, done_b = false;
+            run_shortcut_moe(eng, lw, T, st, dump_layer_debug, shared_in_ready, &post_plan, &done_a, &done_b);
+            apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
             if (dump_layer_debug) {
                 debug_print_bf16_stats(st, (int)l, "shortcut_moe_out", eng->d_moe_out, T, H);
                 debug_print_moe_router(st, (int)l, eng->d_topk_ids, eng->d_topk_w, T, c.num_experts_per_tok);
             }
-        }
-        if (steer_on && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL)) {
-            launch_m5_svec_steer(eng->d_streams, nullptr, sess, eng->steer_slot_cap,
-                                 eng->d_slot_steering, eng->d_steer_bank,
-                                 l, /*is_attn=*/false, T, R, H, c.residual_in_fp32, st);
+            if (steer_ffn) {
+                launch_m5_svec_steer(eng->d_streams, nullptr, sess, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/false, T, R, H, c.residual_in_fp32, st);
+            }
+        } else {
+            const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, l, /*allow_fuse=*/(!steer_attn && !steer_ffn && !dump_layer_debug));
+            bool done_a = false, done_b = false;
+            run_wide_write_with_plan(eng, eng->d_mixer_out, lw.write_logit, lw.retention_logit,
+                                     T, post_plan, done_a, done_b, st);
+            apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            if (steer_attn) {
+                launch_m5_svec_steer(eng->d_streams, nullptr, sess, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/true, T, R, H, c.residual_in_fp32, st);
+            }
+            if (dump_layer_debug) {
+                debug_print_bf16_stats(st, (int)l, m5_layer_type_name(lw.type), eng->d_mixer_out, T, H);
+            }
+            if (steer_ffn) {
+                launch_m5_svec_steer(eng->d_streams, nullptr, sess, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/false, T, R, H, c.residual_in_fp32, st);
+            }
         }
 
         if (dump_layer_debug) {
@@ -2146,8 +2452,10 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
         }
     }
 
-    launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
-                             eng->d_final_hidden, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    if (!final_h_ready) {
+        launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
+                                 eng->d_final_hidden, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    }
     if (dump_layer_debug) {
         debug_print_bf16_stats(st, (int)c.num_hidden_layers, "final_norm", eng->d_final_hidden, T, H);
     }
@@ -2278,14 +2586,15 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
         if (!m5_mtp_warmup_draft_graphs(eng, eng->mtp)) ok = false;
     }
 
-    /* Warm cuBLASLt Tensor Core prefill handle, workspace, and dequant staging buffer on pure
-     * scratch tensors (never touches session KV or GDP state) so the very first prefill chunk
-     * pays 0 cold cuBLASLt init / kernel-load latency (~1.2s stall eliminated). */
+    /* Warm cuBLASLt + native SM121 TMA (T >= 64) Tensor Core prefill handles, workspace, and
+     * staging buffers on pure scratch tensors (never touches session KV or GDP state) so the
+     * very first live prefill chunk pays 0 cold init / TMA / cuBLASLt setup latency. */
     if (eng->max_work_tokens >= 16u && eng->d_x_norm && eng->d_mixer_proj && !eng->layers.empty()) {
         const M5ModelConfig& c = eng->cfg;
-        const uint32_t warm_T = 16u;
+        const uint32_t warm_T = (eng->max_work_tokens >= 64u) ? 64u : 16u;
         cudaMemsetAsync(eng->d_x_norm, 0, (size_t)warm_T * c.hidden_size * sizeof(__nv_bfloat16), eng->stream);
         bool warmed_linear = false;
+        bool warmed_bf16   = false;
         bool warmed_router = false;
         for (const M5LayerWeights& lw : eng->layers) {
             if (!warmed_linear) {
@@ -2297,9 +2606,20 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
                     else if (!lw.fused_qkv && lw.q_proj.data) w_ptr = &lw.q_proj;
                 }
                 if (w_ptr && w_ptr->cols == c.hidden_size && w_ptr->rows >= 16u) {
-                    launch_linear_bf16(eng->d_x_norm, *w_ptr, eng->d_mixer_proj, warm_T, false, eng->stream);
+                    launch_linear_bf16(eng->d_x_norm, *w_ptr, eng->d_mixer_proj, 16u, false, eng->stream);
+                    if (warm_T >= 64u) {
+                        launch_linear_bf16(eng->d_x_norm, *w_ptr, eng->d_mixer_proj, 64u, false, eng->stream);
+                    }
                     warmed_linear = true;
+                    if (w_ptr->format == M5_WEIGHT_BF16) warmed_bf16 = true;
                 }
+            }
+            if (!warmed_bf16 &&
+                (lw.type == M5_LAYER_SHORTCUT_MOE_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) &&
+                lw.fc1_latent_proj.data && lw.fc1_latent_proj.format == M5_WEIGHT_BF16 &&
+                lw.fc1_latent_proj.cols == c.hidden_size && lw.fc1_latent_proj.rows >= 16u) {
+                launch_linear_bf16(eng->d_x_norm, lw.fc1_latent_proj, eng->d_mixer_proj, 16u, false, eng->stream);
+                warmed_bf16 = true;
             }
             if (!warmed_router &&
                 (lw.type == M5_LAYER_SHORTCUT_MOE_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) &&
@@ -2308,11 +2628,18 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
                 launch_m5_moe_router(
                     eng->d_x_norm, lw.gate_w_bf16, lw.gate_w_fp32, lw.e_score_bias,
                     eng->d_topk_ids, eng->d_topk_w,
-                    warm_T, c.hidden_size, c.n_routed_experts, c.num_experts_per_tok,
+                    16u, c.hidden_size, c.n_routed_experts, c.num_experts_per_tok,
                     c.routed_scaling_factor, c.router_bias_space, eng->stream);
+                if (warm_T >= 64u) {
+                    launch_m5_moe_router(
+                        eng->d_x_norm, lw.gate_w_bf16, lw.gate_w_fp32, lw.e_score_bias,
+                        eng->d_topk_ids, eng->d_topk_w,
+                        64u, c.hidden_size, c.n_routed_experts, c.num_experts_per_tok,
+                        c.routed_scaling_factor, c.router_bias_space, eng->stream);
+                }
                 warmed_router = true;
             }
-            if (warmed_linear && warmed_router) break;
+            if (warmed_linear && warmed_bf16 && warmed_router) break;
         }
     }
 
@@ -2637,16 +2964,27 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
     launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
                                  T_total, R, H, c.residual_in_fp32, st);
 
+    bool routed_in_ready = false;
+    bool x_norm_ready    = false;
+    bool final_h_ready   = false;
+    const size_t row_bf16_b = (size_t)T_total * H * sizeof(__nv_bfloat16);
+
     for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
         const M5LayerWeights& lw = eng->layers[l];
         const bool is_moe = (lw.type == M5_LAYER_SHORTCUT_MOE_ATTN || lw.type == M5_LAYER_SHORTCUT_MOE_GDP);
 
         if (is_moe) {
-            launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
-                                     eng->d_moe_routed_in, T_total, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            if (!routed_in_ready) {
+                launch_wide_read_rmsnorm(eng->d_streams, lw.shortcut_read_logit, lw.shortcut_input_ln_w,
+                                         eng->d_moe_routed_in, T_total, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+            }
+            routed_in_ready = false;
         }
-        launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
-                                 eng->d_x_norm, T_total, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        if (!x_norm_ready) {
+            launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
+                                     eng->d_x_norm, T_total, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+        }
+        x_norm_ready = false;
 
         if (lw.type == M5_LAYER_GDP || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) {
             const uint32_t g = lw.gdp_idx;
@@ -2771,26 +3109,61 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
             launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, T_total, false, st);
         }
 
-        launch_wide_write(eng->d_streams, eng->d_mixer_out,
-                          lw.write_logit, lw.retention_logit, c.wide_max_forget,
-                          T_total, R, H, c.residual_in_fp32, st);
-        if (steer_on && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL)) {
-            launch_m5_svec_steer(eng->d_streams, eng->d_ragged_tok_slots, 0u, eng->steer_slot_cap,
-                                 eng->d_slot_steering, eng->d_steer_bank,
-                                 l, /*is_attn=*/true, T_total, R, H, c.residual_in_fp32, st);
-        }
+        const bool steer_attn = steer_on && l < 64u && ((eng->h_steer_bank.union_attn_mask >> l) & 1ULL);
+        const bool steer_ffn  = steer_on && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL);
+
         if (is_moe) {
-            run_shortcut_moe(eng, lw, T_total, st);
-        }
-        if (steer_on && l < 64u && ((eng->h_steer_bank.union_ffn_mask >> l) & 1ULL)) {
-            launch_m5_svec_steer(eng->d_streams, eng->d_ragged_tok_slots, 0u, eng->steer_slot_cap,
-                                 eng->d_slot_steering, eng->d_steer_bank,
-                                 l, /*is_attn=*/false, T_total, R, H, c.residual_in_fp32, st);
+            bool shared_in_ready = false;
+            if (!steer_attn && m5_fused_out_safe(eng->d_moe_shared_in, row_bf16_b, eng->d_mixer_out, row_bf16_b, true)) {
+                launch_wide_write_and_read_rmsnorm(
+                    eng->d_streams, eng->d_mixer_out,
+                    lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                    lw.moe_read_logit, lw.pre_moe_ln_w, eng->d_moe_shared_in,
+                    nullptr, nullptr, nullptr,
+                    T_total, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+                shared_in_ready = true;
+            } else {
+                launch_wide_write(eng->d_streams, eng->d_mixer_out,
+                                  lw.write_logit, lw.retention_logit, c.wide_max_forget,
+                                  T_total, R, H, c.residual_in_fp32, st);
+                if (steer_attn) {
+                    launch_m5_svec_steer(eng->d_streams, eng->d_ragged_tok_slots, 0u, eng->steer_slot_cap,
+                                         eng->d_slot_steering, eng->d_steer_bank,
+                                         l, /*is_attn=*/true, T_total, R, H, c.residual_in_fp32, st);
+                }
+            }
+            const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, l, /*allow_fuse=*/!steer_ffn);
+            bool done_a = false, done_b = false;
+            run_shortcut_moe(eng, lw, T_total, st, false, shared_in_ready, &post_plan, &done_a, &done_b);
+            apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            if (steer_ffn) {
+                launch_m5_svec_steer(eng->d_streams, eng->d_ragged_tok_slots, 0u, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/false, T_total, R, H, c.residual_in_fp32, st);
+            }
+        } else {
+            const M5FusedWideReadPlan post_plan = make_post_layer_read_plan(eng, l, /*allow_fuse=*/(!steer_attn && !steer_ffn));
+            bool done_a = false, done_b = false;
+            run_wide_write_with_plan(eng, eng->d_mixer_out, lw.write_logit, lw.retention_logit,
+                                     T_total, post_plan, done_a, done_b, st);
+            apply_fused_read_flags(post_plan, done_a, done_b, routed_in_ready, x_norm_ready, final_h_ready);
+            if (steer_attn) {
+                launch_m5_svec_steer(eng->d_streams, eng->d_ragged_tok_slots, 0u, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/true, T_total, R, H, c.residual_in_fp32, st);
+            }
+            if (steer_ffn) {
+                launch_m5_svec_steer(eng->d_streams, eng->d_ragged_tok_slots, 0u, eng->steer_slot_cap,
+                                     eng->d_slot_steering, eng->d_steer_bank,
+                                     l, /*is_attn=*/false, T_total, R, H, c.residual_in_fp32, st);
+            }
         }
     }
 
-    launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
-                             eng->d_final_hidden, T_total, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    if (!final_h_ready) {
+        launch_wide_read_rmsnorm(eng->d_streams, eng->residual_readout_logit, eng->final_norm_w,
+                                 eng->d_final_hidden, T_total, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
+    }
 
     std::vector<uint32_t>         comp_slots;
     std::vector<M5SamplingParams> comp_sp;

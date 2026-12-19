@@ -97,6 +97,61 @@ void launch_wide_write(
     bool residual_fp32,
     cudaStream_t stream);
 
+/* Fused Layer-Boundary Wide Residual Write + 1 or 2 immediate Wide Read + RMSNorm(s):
+ *   Updates streams[t, 0..R-1, :] in place and immediately computes out_a (and optional out_b)
+ *   from the newly updated BF16 streams in registers/SMEM — eliminating 72-144 MiB DRAM re-reads
+ *   per boundary on 4096t prefill and 1-2 kernel launches per boundary on decode/verify.
+ *   0-ULP bit-exact to separate launch_wide_write* + launch_wide_read_rmsnorm(s)! */
+void launch_wide_write_and_read_rmsnorm(
+    void* streams,                       /* [T, R, H] FP32 or BF16 */
+    const __nv_bfloat16* update,         /* [T, H] BF16 */
+    const float* write_logit,            /* [R] FP32 */
+    const float* retention_logit,        /* [R] FP32 or nullptr */
+    float max_forget,
+    const float* read_logit_a,           /* [R] FP32 */
+    const __nv_bfloat16* norm_w_a,       /* [H] BF16 */
+    __nv_bfloat16* out_a,                /* [T, H] BF16 */
+    const float* read_logit_b,           /* [R] FP32 or nullptr */
+    const __nv_bfloat16* norm_w_b,       /* [H] BF16 or nullptr */
+    __nv_bfloat16* out_b,                /* [T, H] BF16 or nullptr */
+    uint32_t T, uint32_t R, uint32_t H,
+    float eps, bool residual_fp32,
+    cudaStream_t stream);
+
+void launch_wide_write_add_and_read_rmsnorm(
+    void* streams,                       /* [T, R, H] FP32 or BF16 */
+    const __nv_bfloat16* update_a,       /* [T, H] BF16 */
+    const __nv_bfloat16* update_b,       /* [T, H] BF16 */
+    const float* write_logit,            /* [R] FP32 */
+    const float* retention_logit,        /* [R] FP32 or nullptr */
+    float max_forget,
+    const float* read_logit_a,           /* [R] FP32 */
+    const __nv_bfloat16* norm_w_a,       /* [H] BF16 */
+    __nv_bfloat16* out_a,                /* [T, H] BF16 */
+    const float* read_logit_b,           /* [R] FP32 or nullptr */
+    const __nv_bfloat16* norm_w_b,       /* [H] BF16 or nullptr */
+    __nv_bfloat16* out_b,                /* [T, H] BF16 or nullptr */
+    uint32_t T, uint32_t R, uint32_t H,
+    float eps, bool residual_fp32,
+    cudaStream_t stream);
+
+void launch_wide_write_add_f32_and_read_rmsnorm(
+    void* streams,                       /* [T, R, H] FP32 or BF16 */
+    const __nv_bfloat16* update_bf16,    /* [T, H] BF16 */
+    const float* update_f32,             /* [T, H] FP32 */
+    const float* write_logit,            /* [R] FP32 */
+    const float* retention_logit,        /* [R] FP32 or nullptr */
+    float max_forget,
+    const float* read_logit_a,           /* [R] FP32 */
+    const __nv_bfloat16* norm_w_a,       /* [H] BF16 */
+    __nv_bfloat16* out_a,                /* [T, H] BF16 */
+    const float* read_logit_b,           /* [R] FP32 or nullptr */
+    const __nv_bfloat16* norm_w_b,       /* [H] BF16 or nullptr */
+    __nv_bfloat16* out_b,                /* [T, H] BF16 or nullptr */
+    uint32_t T, uint32_t R, uint32_t H,
+    float eps, bool residual_fp32,
+    cudaStream_t stream);
+
 /* Plain RMSNorm (BF16 -> BF16), used for fc2_norm, shortcut_post_norm, MTP norms. */
 void launch_rmsnorm_bf16(
     const __nv_bfloat16* x,
