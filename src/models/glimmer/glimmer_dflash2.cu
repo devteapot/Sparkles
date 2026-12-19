@@ -126,11 +126,16 @@ __device__ __forceinline__ uint64_t df2_splitmix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-/* Deterministic Uniform(0, 1) in FP32 without division or libdevice calls. */
-__device__ __forceinline__ float df2_u01_f32(uint64_t seed, uint64_t counter, uint64_t domain, uint32_t idx) {
+/* Deterministic open-interval Uniform(0, 1) in FP64 (53-bit mantissa, strictly in (0, 1)). */
+__device__ __forceinline__ double df2_u01_f64(uint64_t seed, uint64_t counter, uint64_t domain, uint32_t idx) {
     const uint64_t k0 = df2_splitmix64(seed ^ domain ^ (counter * 0x94D049BB133111EBULL));
     const uint64_t k  = df2_splitmix64(k0 ^ (static_cast<uint64_t>(idx) * 0x9E3779B97F4A7C15ULL));
-    return static_cast<float>(k >> 40) * (1.0f / 16777216.0f);
+    return (static_cast<double>(k >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
+__device__ __forceinline__ float df2_u01_f32(uint64_t seed, uint64_t counter, uint64_t domain, uint32_t idx) {
+    const float u = static_cast<float>(df2_u01_f64(seed, counter, domain, idx));
+    return fminf(fmaxf(u, 1.0e-7f), 1.0f - 1.0e-7f);
 }
 
 /* Exact IEEE FP32 -> order-preserving uint32 for radix selection (matches kernels_core.cu). */
@@ -1825,6 +1830,7 @@ __global__ void __launch_bounds__(256) k_df2_verify_step_dist(
         thr_k = df2_sortable_u32_to_f32(smem.prefix);
         const uint32_t cnt_strict = smem.strict_above;
         const uint32_t cnt_ge     = cnt_strict + smem.bin_cnt;
+        __syncthreads();
         if (cnt_ge > sp.top_k && V <= (2048u * 2048u)) {
             if (threadIdx.x == 0u) {
                 smem.prefix = 0u;
@@ -1858,6 +1864,7 @@ __global__ void __launch_bounds__(256) k_df2_verify_step_dist(
                 __syncthreads();
             }
             tie_max_idx = static_cast<int32_t>(smem.prefix + 1u);
+            __syncthreads();
         }
     }
 
@@ -1976,9 +1983,10 @@ __global__ void __launch_bounds__(256) k_df2_verify_step_dist(
             smem.q_k     = qk;
             smem.p_draft = p_d;
 
-            const float u_acc = df2_u01_f32(sp.seed, sp.counter + static_cast<uint64_t>(step),
-                                            0xA5A5A5A55A5A5A5AULL, b * 31u + step);
-            const bool acc_now = (q_d <= 0.0f) ? false : ((u_acc * q_d) <= p_d);
+            const double u_acc = df2_u01_f64(sp.seed, sp.counter + static_cast<uint64_t>(step),
+                                             0xA5A5A5A55A5A5A5AULL, b * 31u + step);
+            const bool acc_now = (p_d > 0.0f) && (q_d > 0.0f) &&
+                                 ((u_acc * static_cast<double>(q_d)) < static_cast<double>(p_d));
             step_accept[out_slot] = acc_now ? 1u : 0u;
         }
         __syncthreads();

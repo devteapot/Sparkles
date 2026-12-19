@@ -407,6 +407,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!dump_logprobs_path.empty() || !dump_logits_path.empty() || !eval_pos_csv.empty()) {
+        opts.use_lm_head_q2 = false;
+    }
+
     GlimmerModelConfig pre_cfg{};
     std::string cfg_err;
     if (!glimmer_load_config_json(model_dir, pre_cfg, cfg_err)) {

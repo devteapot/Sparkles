@@ -72,7 +72,8 @@ bool linear_nvfp4_cublas_tiled(GlimmerEngine* eng,
                                void* Y_raw,
                                cudaDataType_t out_dtype,
                                size_t out_elem_bytes,
-                               uint32_t M) {
+                               uint32_t M,
+                               cudaStream_t stream) {
     if (!eng->d_dequant_scratch || eng->dequant_scratch_elems < (size_t)W.cols) {
         return false;
     }
@@ -99,7 +100,7 @@ bool linear_nvfp4_cublas_tiled(GlimmerEngine* eng,
 
         launch_dequant_nvfp4_to_bf16(
             pk_tile, sc_tile, W.scale2, s2_tile,
-            eng->d_dequant_scratch, n_tile, W.cols, eng->stream);
+            eng->d_dequant_scratch, n_tile, W.cols, stream);
 
         const cublasStatus_t st = cublasGemmEx(
             eng->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -146,7 +147,7 @@ bool linear_forward_bf16(GlimmerEngine* eng,
                 return true;
             }
         }
-        return linear_nvfp4_cublas_tiled(eng, X, W, Y, CUDA_R_16BF, sizeof(__nv_bfloat16), M);
+        return linear_nvfp4_cublas_tiled(eng, X, W, Y, CUDA_R_16BF, sizeof(__nv_bfloat16), M, st);
     }
     if (W.format != GLIMMER_WEIGHT_BF16) return false;
     const __nv_bfloat16* w_ptr = static_cast<const __nv_bfloat16*>(W.data);
@@ -184,7 +185,7 @@ bool linear_forward_f32(GlimmerEngine* eng,
                 W.scale2, W.scale_f32, Y, M, W.rows, W.cols, st, pdl_flags);
             return true;
         }
-        return linear_nvfp4_cublas_tiled(eng, X, W, Y, CUDA_R_32F, sizeof(float), M);
+        return linear_nvfp4_cublas_tiled(eng, X, W, Y, CUDA_R_32F, sizeof(float), M, st);
     }
     if (W.format != GLIMMER_WEIGHT_BF16) return false;
     const __nv_bfloat16* w_ptr = static_cast<const __nv_bfloat16*>(W.data);
@@ -676,7 +677,11 @@ bool ensure_decode_graph(GlimmerEngine* eng, uint32_t B, bool use_q2) {
     }
 
     cudaStream_t cap_st = eng->decode_graphs.capture_stream;
+    if (eng->cublas) {
+        (void)cublasSetStream(eng->cublas, cap_st);
+    }
     if (cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        if (eng->cublas) (void)cublasSetStream(eng->cublas, eng->stream);
         cudaGetLastError();
         slot.failed = true;
         return false;
@@ -684,6 +689,9 @@ bool ensure_decode_graph(GlimmerEngine* eng, uint32_t B, bool use_q2) {
 
     const bool enq_ok = enqueue_decode_step(eng, B, use_q2, cap_st);
     const cudaError_t ce = cudaStreamEndCapture(cap_st, &slot.graph);
+    if (eng->cublas) {
+        (void)cublasSetStream(eng->cublas, eng->stream);
+    }
     if (!enq_ok || ce != cudaSuccess || !slot.graph) {
         if (slot.graph) { (void)cudaGraphDestroy(slot.graph); slot.graph = nullptr; }
         cudaGetLastError();

@@ -397,6 +397,7 @@ __global__ void __launch_bounds__(256) k_glimmer_vis_ln_generic_gather(
     }
     const float inv_H = sparkles::sm121::fast_rcp_f32(static_cast<float>(H));
     const float mean  = vis_block_sum_static<8u>(sum, smem) * inv_H;
+    __syncthreads();
 
     float var_sum = 0.0f;
     for (uint32_t d = tid; d < H; d += 256u) {
@@ -524,6 +525,7 @@ __global__ void __launch_bounds__(256) k_glimmer_vis_res_bias_ln_generic(
 
     const float inv_H = sparkles::sm121::fast_rcp_f32(static_cast<float>(H));
     const float mean  = vis_block_sum_static<8u>(sum, smem) * inv_H;
+    __syncthreads();
 
     float var_sum = 0.0f;
     for (uint32_t d = tid; d < H; d += 256u) {
@@ -1858,10 +1860,10 @@ struct GlimmerVisionModule {
         }
 
         auto maybe_dump = [&](bool cond, const __nv_bfloat16* d_src, size_t nelems,
-                              std::vector<uint16_t>& dst_vec) -> bool {
-            if (!dump || !cond) return true;
-            dst_vec.resize(nelems);
-            if (cudaMemcpyAsync(dst_vec.data(), d_src, nelems * sizeof(uint16_t),
+                              std::vector<uint16_t>* dst_vec) -> bool {
+            if (!dump || !cond || !dst_vec) return true;
+            dst_vec->resize(nelems);
+            if (cudaMemcpyAsync(dst_vec->data(), d_src, nelems * sizeof(uint16_t),
                                 cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
                 set_err(err, "glimmer_vision: D2H debug capture failed");
                 return false;
@@ -1880,14 +1882,14 @@ struct GlimmerVisionModule {
                 d_x_unwin, pos_emb_table, d_pos_idx, d_pos_wt, N, H);
         }
         if (!maybe_dump(dump && dump->capture_patch_pos, d_x_unwin, static_cast<size_t>(N) * H,
-                        dump->patch_pos_bf16)) {
+                        dump ? &dump->patch_pos_bf16 : nullptr)) {
             return false;
         }
 
         /* 4. Fused ln_pre + window_index permutation into d_x [N, H] */
         launch_layernorm(d_x_unwin, d_win_idx, ln_pre_w, ln_pre_b, d_x, N, stream);
         if (!maybe_dump(dump && dump->capture_ln_pre, d_x, static_cast<size_t>(N) * H,
-                        dump->ln_pre_bf16)) {
+                        dump ? &dump->ln_pre_bf16 : nullptr)) {
             return false;
         }
 
@@ -1982,11 +1984,11 @@ struct GlimmerVisionModule {
             }
 
             if (l == 0u && !maybe_dump(dump && dump->capture_layer0, d_x,
-                                       static_cast<size_t>(N) * H, dump->layer0_bf16)) {
+                                       static_cast<size_t>(N) * H, dump ? &dump->layer0_bf16 : nullptr)) {
                 return false;
             }
             if (l + 1u == num_layers && !maybe_dump(dump && dump->capture_layer_last, d_x,
-                                                    static_cast<size_t>(N) * H, dump->layer_last_bf16)) {
+                                                    static_cast<size_t>(N) * H, dump ? &dump->layer_last_bf16 : nullptr)) {
                 return false;
             }
         }
@@ -1994,7 +1996,7 @@ struct GlimmerVisionModule {
         /* 7. Fused un-window (`reverse_indices`) + `ln_post` -> d_x_unwin [N, 1536] */
         launch_layernorm(d_x, d_rev_idx, ln_post_w, ln_post_b, d_x_unwin, N, stream);
         if (!maybe_dump(dump && dump->capture_ln_post, d_x_unwin, static_cast<size_t>(N) * H,
-                        dump->ln_post_bf16)) {
+                        dump ? &dump->ln_post_bf16 : nullptr)) {
             return false;
         }
 
@@ -2015,7 +2017,7 @@ struct GlimmerVisionModule {
         }
         if (!maybe_dump(dump && dump->capture_pixel_shuffle, d_merged,
                         static_cast<size_t>(N_merged) * cfg.out_hidden_size,
-                        dump->pixel_shuffle_bf16)) {
+                        dump ? &dump->pixel_shuffle_bf16 : nullptr)) {
             return false;
         }
 
@@ -2034,7 +2036,7 @@ struct GlimmerVisionModule {
 
         if (!maybe_dump(dump && dump->capture_adapter, d_adapt2,
                         static_cast<size_t>(N_merged) * cfg.projector_hidden_size,
-                        dump->adapter_bf16)) {
+                        dump ? &dump->adapter_bf16 : nullptr)) {
             return false;
         }
 

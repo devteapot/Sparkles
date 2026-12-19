@@ -1198,7 +1198,7 @@ __device__ __forceinline__ float sortable_u32_to_f32(uint32_t k) {
     return __uint_as_float(u);
 }
 
-/* Philox-4x32-10 PRNG returning uniform float in (0, 1]. */
+/* Philox-4x32-10 PRNG returning uniform float strictly in (0, 1). */
 __device__ __forceinline__ float philox_u01(uint64_t seed, uint64_t counter, uint32_t salt) {
     uint32_t k0 = (uint32_t)(seed & 0xffffffffull);
     uint32_t k1 = (uint32_t)(seed >> 32);
@@ -1221,7 +1221,9 @@ __device__ __forceinline__ float philox_u01(uint64_t seed, uint64_t counter, uin
         k0 += 0x9E3779B9u;
         k1 += 0xBB67AE85u;
     }
-    return ((float)(c0 >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    const uint32_t m = (c0 >> 8); /* [0, 16777215] */
+    const float u = (float)(m + 1u) * (1.0f / 16777218.0f);
+    return fminf(fmaxf(u, 5.9604645e-8f), 0.99999988f);
 }
 
 __device__ __forceinline__ float read_adj_logit(
@@ -1390,6 +1392,7 @@ __global__ void __launch_bounds__(kSamplerThreads) k_sample_tokens(
             thr_k = sortable_u32_to_f32(smem.prefix);
             const uint32_t cnt_strict = smem.strict_above;
             const uint32_t cnt_ge     = cnt_strict + smem.bin_cnt;
+            __syncthreads();
 
             if (cnt_ge > sp.top_k && V <= (2048u * 2048u)) {
                 const uint32_t need = sp.top_k - cnt_strict;
@@ -1431,6 +1434,7 @@ __global__ void __launch_bounds__(kSamplerThreads) k_sample_tokens(
                     __syncthreads();
                 }
                 tie_max_idx = (int32_t)(smem.prefix + 1u);
+                __syncthreads();
             }
         }
 
@@ -1511,7 +1515,7 @@ __global__ void __launch_bounds__(kSamplerThreads) k_sample_tokens(
             const float lv = read_adj_logit(row, slot_mask, use_presence, sp.presence_penalty, i);
             if (!passes_base(i, lv)) continue;
             if (use_topp && lv < thr_p) continue;
-            const float u = fmaxf(philox_u01(sp.seed, sp.counter, i + b * 2654435761u), 1.0e-7f);
+            const float u = philox_u01(sp.seed, sp.counter, i + b * 2654435761u);
             const float g = (lv - max_logit) * inv_t - __logf(-__logf(u));
             if (g > g_best) {
                 g_best = g;
