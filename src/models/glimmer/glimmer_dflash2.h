@@ -180,10 +180,15 @@ public:
     uint32_t ring_slots() const;
     size_t   gpu_weight_bytes() const;
     size_t   gpu_total_bytes() const;
+    size_t   session_kv_ring_bytes() const;
 
     /* Reset per-session or all KV ring buffers. */
     void reset_session(uint32_t sess, cudaStream_t stream = nullptr);
     void reset_all(cudaStream_t stream = nullptr);
+
+    /* Snapshot helpers: copy a single session's sliding-window KV ring to/from a caller GPU buffer. */
+    bool copy_session_kv_ring_to(uint32_t sess, void* dst_gpu, cudaStream_t stream = nullptr) const;
+    bool copy_session_kv_ring_from(uint32_t sess, const void* src_gpu, cudaStream_t stream = nullptr);
 
     /* Pack target layer hidden state `d_layer_x [num_rows, H]` (BF16) into tap slot `tap_slot`
      * of `d_taps [num_rows, num_taps * H]` (BF16). Intended to be called immediately after

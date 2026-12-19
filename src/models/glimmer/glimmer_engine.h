@@ -5,6 +5,7 @@
 
 #include "core/vmm_slab.h"
 #include "glimmer_config.h"
+#include "glimmer_dflash2.h"
 #include "glimmer_kernels.h"
 
 #include <cublas_v2.h>
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -41,6 +43,12 @@ struct GlimmerStateSnapshot {
     uint32_t       kv_dim         = 0u;
     __nv_bfloat16* d_swa_k        = nullptr; /* [num_swa_layers, sliding_window, kv_dim] */
     __nv_bfloat16* d_swa_v        = nullptr;
+
+    /* Optional DFlash-2 context KV ring snapshot (managed via glimmer_engine_dflash2_*_snapshot_ext) */
+    bool           has_dflash2    = false;
+    uint32_t       df2_pos        = 0u;
+    size_t         df2_ring_bytes = 0u;
+    void*          d_df2_kv_ring  = nullptr;
 };
 
 struct GlimmerDecodeGraphSlot {
@@ -162,6 +170,29 @@ struct GlimmerEngine {
     int32_t*              d_lp_targets    = nullptr; /* [max_batch] */
     float*                d_lp_out        = nullptr; /* [max_batch] */
 
+    /* DFlash-2 speculative drafter & verification scratch */
+    static constexpr uint32_t kDf2MaxTargetLayers = 64u;
+    static constexpr uint32_t kDf2MaxSnapshots    = 32u;
+    std::unique_ptr<sparkles::glimmer::GlimmerDFlash2Model> dflash2;
+    uint32_t              df2_draft_len            = 0u;
+    uint32_t              df2_batch_cap            = 0u;
+    uint32_t              df2_max_tap_rows         = 0u;
+    uint32_t              df2_max_verify_rows      = 0u;
+    uint32_t              df2_snap_allocs          = 0u;
+    int32_t               df2_layer_to_tap[kDf2MaxTargetLayers]{};
+    std::vector<uint32_t> dflash2_ctx_pos;           /* [max_batch] */
+    std::vector<uint8_t>  dflash2_slot_valid;        /* [max_batch] */
+
+    __nv_bfloat16*        d_df2_taps               = nullptr; /* [df2_max_tap_rows, num_taps * H] */
+    float*                d_df2_verify_logits      = nullptr; /* [df2_max_verify_rows, V] */
+    __nv_bfloat16*        d_df2_spec_swa_k         = nullptr; /* [num_swa_layers, df2_max_verify_rows, KV_dim] */
+    __nv_bfloat16*        d_df2_spec_swa_v         = nullptr; /* [num_swa_layers, df2_max_verify_rows, KV_dim] */
+    sparkles::glimmer::GlimmerDFlash2DraftDist* d_df2_packed_dists = nullptr; /* [df2_batch_cap * 8] */
+
+    bool dflash2_loaded() const {
+        return dflash2 != nullptr && dflash2->is_loaded();
+    }
+
     /* Helpers */
     size_t full_kv_bytes_per_page() const {
         if (opts.kv_nvfp4) {
@@ -216,7 +247,8 @@ struct GlimmerEngine {
     }
 
     double total_gpu_gb() const {
-        const size_t total = gpu_weight_bytes + gpu_scratch_bytes + cublas_ws_bytes + vmm_mapped_bytes();
+        const size_t df2_bytes = dflash2 ? dflash2->gpu_total_bytes() : 0u;
+        const size_t total = gpu_weight_bytes + gpu_scratch_bytes + cublas_ws_bytes + vmm_mapped_bytes() + df2_bytes;
         return (double)total / (1024.0 * 1024.0 * 1024.0);
     }
 };

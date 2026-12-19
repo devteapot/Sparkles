@@ -14,6 +14,7 @@ GLIMMER_HOST_HEADERS := \
 	$(GLIMMER_DIR)/glimmer_config.h \
 	$(GLIMMER_DIR)/glimmer_kernels.h \
 	$(GLIMMER_DIR)/glimmer_safetensors.h \
+	$(GLIMMER_DIR)/glimmer_dflash2.h \
 	$(GLIMMER_DIR)/glimmer_engine.h
 
 GLIMMER_KERNEL_HEADERS := \
@@ -45,6 +46,7 @@ GLIMMER_KERNEL_OBJS    := $(patsubst $(GLIMMER_DIR)/%.cu,$(GLIMMER_BUILD)/%.o,$(
 GLIMMER_ENGINE_OBJS    := \
 	$(GLIMMER_BUILD)/glimmer_config.o \
 	$(GLIMMER_BUILD)/glimmer_loader.o \
+	$(GLIMMER_BUILD)/glimmer_dflash2.o \
 	$(GLIMMER_BUILD)/glimmer_engine.o \
 	$(GLIMMER_KERNEL_OBJS)
 GLIMMER_TOKENIZER_OBJS := $(GLIMMER_BUILD)/glimmer_tokenizer.o
@@ -64,6 +66,9 @@ $(GLIMMER_BUILD)/glimmer_config.o: $(GLIMMER_DIR)/glimmer_config.cpp $(GLIMMER_D
 	$(CXX) $(CXXFLAGS) $(GLIMMER_INC) -c $< -o $@
 
 $(GLIMMER_BUILD)/glimmer_loader.o: $(GLIMMER_DIR)/glimmer_loader.cu $(GLIMMER_HOST_HEADERS) Makefile $(GLIMMER_MK) | $(GLIMMER_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(GLIMMER_INC) -c $< -o $@
+
+$(GLIMMER_BUILD)/glimmer_dflash2.o: $(GLIMMER_DIR)/glimmer_dflash2.cu $(GLIMMER_HOST_HEADERS) $(GLIMMER_KERNEL_HEADERS) Makefile $(GLIMMER_MK) | $(GLIMMER_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(GLIMMER_INC) -c $< -o $@
 
 $(GLIMMER_BUILD)/glimmer_engine.o: $(GLIMMER_DIR)/glimmer_engine.cu $(GLIMMER_HOST_HEADERS) Makefile $(GLIMMER_MK) | $(GLIMMER_BUILD)

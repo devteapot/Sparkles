@@ -2491,7 +2491,7 @@ struct GlimmerDFlash2Model::Impl {
     }
 
     void free_all() {
-        if (stream) {
+        if (own_stream && stream) {
             (void)cudaStreamSynchronize(stream);
         }
         for (void* p : owned_gpu_allocs) {
@@ -2660,6 +2660,9 @@ uint32_t GlimmerDFlash2Model::ring_slots() const       { return impl_ ? impl_->r
 size_t   GlimmerDFlash2Model::gpu_weight_bytes() const { return impl_ ? impl_->gpu_weight_bytes : 0u; }
 size_t   GlimmerDFlash2Model::gpu_total_bytes() const  {
     return impl_ ? (impl_->gpu_weight_bytes + impl_->gpu_scratch_bytes) : 0u;
+}
+size_t   GlimmerDFlash2Model::session_kv_ring_bytes() const {
+    return (impl_ && impl_->loaded) ? (impl_->session_ring_elems * sizeof(__nv_bfloat16)) : 0u;
 }
 
 const int32_t* GlimmerDFlash2Model::draft_tokens_dev() const { return impl_ ? impl_->d_draft_tokens : nullptr; }
@@ -2898,6 +2901,24 @@ void GlimmerDFlash2Model::reset_all(cudaStream_t stream) {
     if (!impl_ || !impl_->loaded) return;
     cudaStream_t st = stream ? stream : impl_->stream;
     (void)cudaMemsetAsync(impl_->d_kv_ring_base, 0, impl_->kv_ring_bytes, st);
+}
+
+bool GlimmerDFlash2Model::copy_session_kv_ring_to(uint32_t sess, void* dst_gpu, cudaStream_t stream) const {
+    if (!impl_ || !impl_->loaded || !dst_gpu || sess >= impl_->max_batch) return false;
+    cudaStream_t st = stream ? stream : impl_->stream;
+    const size_t sess_bytes = impl_->session_ring_elems * sizeof(__nv_bfloat16);
+    if (sess_bytes == 0u) return true;
+    const __nv_bfloat16* src = impl_->d_kv_ring_base + static_cast<size_t>(sess) * impl_->session_ring_elems;
+    return cudaMemcpyAsync(dst_gpu, src, sess_bytes, cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+}
+
+bool GlimmerDFlash2Model::copy_session_kv_ring_from(uint32_t sess, const void* src_gpu, cudaStream_t stream) {
+    if (!impl_ || !impl_->loaded || !src_gpu || sess >= impl_->max_batch) return false;
+    cudaStream_t st = stream ? stream : impl_->stream;
+    const size_t sess_bytes = impl_->session_ring_elems * sizeof(__nv_bfloat16);
+    if (sess_bytes == 0u) return true;
+    __nv_bfloat16* dst = impl_->d_kv_ring_base + static_cast<size_t>(sess) * impl_->session_ring_elems;
+    return cudaMemcpyAsync(dst, src_gpu, sess_bytes, cudaMemcpyDeviceToDevice, st) == cudaSuccess;
 }
 
 void GlimmerDFlash2Model::capture_target_layer_tap(const __nv_bfloat16* d_layer_x,

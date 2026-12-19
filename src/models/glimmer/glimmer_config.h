@@ -129,17 +129,20 @@ struct GlimmerModelConfig {
 };
 
 struct GlimmerRuntimeOptions {
-    uint32_t            max_batch       = 1u;
-    uint32_t            max_ctx         = 16384u;
-    uint32_t            prefill_chunk   = 1024u;
-    bool                paged_kv        = true;
-    uint32_t            kv_pool_pages   = 0u;
-    bool                use_cuda_graph  = true;
-    bool                use_tma_prefill = true;  /* Native SM121 2-term NVFP4 Early-TMA prefill */
-    bool                use_lm_head_q2  = true;  /* Exact 2-stage Q2 greedy lm_head screening */
-    bool                kv_nvfp4        = false; /* QAD unit-scale NVFP4 KV cache (13 full NoPE layers) */
-    bool                enable_vision   = false; /* Phase 1: text-only */
-    GlimmerWeightFormat weight_format   = GLIMMER_WEIGHT_BF16;
+    uint32_t            max_batch        = 1u;
+    uint32_t            max_ctx          = 16384u;
+    uint32_t            prefill_chunk    = 1024u;
+    bool                paged_kv         = true;
+    uint32_t            kv_pool_pages    = 0u;
+    bool                use_cuda_graph   = true;
+    bool                use_tma_prefill  = true;  /* Native SM121 2-term NVFP4 Early-TMA prefill */
+    bool                use_lm_head_q2   = true;  /* Exact 2-stage Q2 greedy lm_head screening */
+    bool                kv_nvfp4         = false; /* QAD unit-scale NVFP4 KV cache (13 full NoPE layers) */
+    bool                enable_vision    = false; /* Phase 1: text-only */
+    std::string         dflash2_dir;              /* Optional path to DFlash-2 assistant checkpoint */
+    bool                enable_dflash2   = true;  /* Auto-discover sibling <model_dir>-assistant when empty */
+    uint32_t            dflash2_draft_len = 0u;   /* 0 = use drafter block_size - 1 (15) */
+    GlimmerWeightFormat weight_format    = GLIMMER_WEIGHT_BF16;
 };
 
 /* Populate default 3:1 sliding/full layer_types & layer_rope_theta for a config. */
@@ -153,6 +156,9 @@ bool glimmer_load_config_json(const std::string& model_dir_or_file,
 
 /* Probe whether a directory or config.json belongs to Muse-Glimmer. */
 bool glimmer_is_model_dir(const std::string& model_path);
+
+/* Auto-discover sibling `<model_dir>-assistant` DFlash-2 checkpoint directory (pure host C++17). */
+std::string glimmer_discover_dflash2_dir(const std::string& model_dir);
 
 const char* glimmer_layer_type_name(GlimmerLayerType t);
 const char* glimmer_weight_format_name(GlimmerWeightFormat fmt);
@@ -233,6 +239,60 @@ bool glimmer_engine_decode_slots(GlimmerEngine* eng,
                                  const int32_t* input_tokens,
                                  const GlimmerSamplingParams* sampling_params,
                                  int32_t* next_tokens_out);
+
+/* DFlash-2 speculative decoding lifecycle, telemetry, snapshot hooks & execution */
+struct GlimmerSpecTiming {
+    double draft_ms  = 0.0;
+    double verify_ms = 0.0;
+};
+
+bool     glimmer_engine_load_dflash2(GlimmerEngine* eng,
+                                     const char* model_dir,
+                                     double* out_load_s = nullptr);
+void     glimmer_engine_unload_dflash2(GlimmerEngine* eng);
+bool     glimmer_engine_has_dflash2(const GlimmerEngine* eng);
+bool     glimmer_engine_has_dflash2_nvfp4(const GlimmerEngine* eng);
+uint32_t glimmer_engine_dflash2_draft_len(const GlimmerEngine* eng);
+uint32_t glimmer_engine_dflash2_block_size(const GlimmerEngine* eng);
+bool     glimmer_engine_has_batch_dflash2(const GlimmerEngine* eng);
+uint32_t glimmer_engine_batch_dflash2_cap(const GlimmerEngine* eng);
+bool     glimmer_engine_dflash2_slot_valid(const GlimmerEngine* eng, uint32_t sess);
+void     glimmer_engine_dflash2_reset_session(GlimmerEngine* eng, uint32_t sess);
+
+size_t   glimmer_engine_dflash2_snapshot_bytes(const GlimmerEngine* eng);
+bool     glimmer_engine_dflash2_alloc_snapshot_ext(GlimmerEngine* eng, GlimmerStateSnapshot* snap);
+void     glimmer_engine_dflash2_free_snapshot_ext(GlimmerEngine* eng, GlimmerStateSnapshot* snap);
+bool     glimmer_engine_dflash2_save_snapshot_ext(GlimmerEngine* eng, uint32_t sess,
+                                                  GlimmerStateSnapshot* snap);
+bool     glimmer_engine_dflash2_restore_snapshot_ext(GlimmerEngine* eng, uint32_t sess,
+                                                     const GlimmerStateSnapshot* snap,
+                                                     uint32_t restored_pos);
+bool     glimmer_engine_snapshot_has_dflash2(const GlimmerStateSnapshot* snap);
+
+bool glimmer_engine_spec_step_slot0(GlimmerEngine* eng,
+                                    int32_t cur_tok,
+                                    uint32_t max_emit,
+                                    bool allow_block_spec,
+                                    std::vector<int32_t>& emitted_out,
+                                    uint64_t* out_drafted = nullptr,
+                                    uint64_t* out_accepted = nullptr,
+                                    const GlimmerSamplingParams* sampling = nullptr,
+                                    bool ignore_eos = false,
+                                    GlimmerSpecTiming* out_timing = nullptr);
+
+bool glimmer_engine_spec_step_batch(GlimmerEngine* eng,
+                                    uint32_t B,
+                                    const uint32_t* slot_ids,
+                                    const int32_t* input_tokens,
+                                    const uint32_t* max_emit_per_slot,
+                                    bool allow_block_spec,
+                                    int32_t* out_tokens_stride8,
+                                    uint32_t* out_counts,
+                                    uint64_t* out_drafted = nullptr,
+                                    uint64_t* out_accepted = nullptr,
+                                    bool* out_ran_block_verify = nullptr,
+                                    const GlimmerSamplingParams* sampling_params = nullptr,
+                                    const uint8_t* ignore_eos_mask = nullptr);
 
 /* Diagnostics / parity hooks */
 struct GlimmerLogprobStep {

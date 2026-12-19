@@ -206,6 +206,52 @@ bool glimmer_is_model_dir(const std::string& model_path) {
     return false;
 }
 
+std::string glimmer_discover_dflash2_dir(const std::string& model_dir) {
+    if (model_dir.empty()) return {};
+
+    std::string base = model_dir;
+    while (base.size() > 1u && base.back() == '/') {
+        base.pop_back();
+    }
+    if (!dir_exists(base) && file_exists(base)) {
+        base = parent_dir(base);
+    }
+
+    auto is_dflash2_dir = [](const std::string& cand) -> bool {
+        if (!dir_exists(cand)) return false;
+        const std::string cfg_path = cand + "/config.json";
+        if (!file_exists(cfg_path)) return false;
+        if (!file_exists(cand + "/model.safetensors") &&
+            !file_exists(cand + "/model.safetensors.index.json")) {
+            return false;
+        }
+        std::string raw;
+        if (!read_text_file(cfg_path, raw)) return false;
+        sparkles::JsonValue root;
+        if (!sparkles::JsonParser::parse(raw, root, nullptr) || !root.is_object()) return false;
+        const sparkles::JsonValue* dc = root.get("dflash_config");
+        return (dc != nullptr && dc->is_object());
+    };
+
+    const std::string cand_exact = base + "-assistant";
+    if (is_dflash2_dir(cand_exact)) {
+        return cand_exact;
+    }
+
+    /* Fallback: if target ends with "-NVFP4", also probe the BF16 sibling "<prefix>-assistant". */
+    static constexpr const char kNvfp4Suffix[] = "-NVFP4";
+    constexpr size_t kNvfp4Len = sizeof(kNvfp4Suffix) - 1u;
+    if (base.size() > kNvfp4Len &&
+        base.compare(base.size() - kNvfp4Len, kNvfp4Len, kNvfp4Suffix) == 0) {
+        const std::string cand_bf16 = base.substr(0u, base.size() - kNvfp4Len) + "-assistant";
+        if (is_dflash2_dir(cand_bf16)) {
+            return cand_bf16;
+        }
+    }
+
+    return {};
+}
+
 bool glimmer_load_config_json(const std::string& model_dir_or_file,
                               GlimmerModelConfig& out_cfg,
                               std::string& err) {

@@ -9,12 +9,26 @@
 #include "glimmer_config.h"
 #include "glimmer_tokenizer.h"
 
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 namespace sparkles {
 namespace {
+
+bool parse_u32_strict(const std::string& s, uint32_t& out) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) return false;
+    }
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(s.c_str(), &end, 10);
+    if (!end || *end != '\0' || v > 0xFFFFFFFFul) return false;
+    out = static_cast<uint32_t>(v);
+    return true;
+}
 
 bool parse_glimmer_backend_args(const std::vector<std::string>& args,
                                 GlimmerRuntimeOptions& opts,
@@ -29,6 +43,27 @@ bool parse_glimmer_backend_args(const std::vector<std::string>& args,
             opts.use_lm_head_q2 = false;
         } else if (a == "--kv-nvfp4") {
             opts.kv_nvfp4 = true;
+        } else if (a == "--dflash2-dir" || a == "--draft-model") {
+            if (i + 1u >= args.size()) {
+                err = "missing path after " + a;
+                return false;
+            }
+            opts.dflash2_dir    = args[++i];
+            opts.enable_dflash2 = true;
+        } else if (a == "--no-dflash2") {
+            opts.enable_dflash2 = false;
+            opts.dflash2_dir.clear();
+        } else if (a == "--dflash2-draft-len") {
+            if (i + 1u >= args.size()) {
+                err = "missing integer after " + a;
+                return false;
+            }
+            uint32_t k = 0u;
+            if (!parse_u32_strict(args[++i], k) || k > 15u) {
+                err = "invalid --dflash2-draft-len (expected integer in 0..15)";
+                return false;
+            }
+            opts.dflash2_draft_len = k;
         } else {
             err = "unknown glimmer backend option: " + a;
             return false;
@@ -59,6 +94,13 @@ public:
         } else {
             caps_.eos_token_ids = {GLIMMER_DEFAULT_EOS_ID, GLIMMER_DEFAULT_EOT_ID};
         }
+        const bool has_df2 = glimmer_engine_has_dflash2(eng_);
+        caps_.has_speculation      = has_df2;
+        caps_.has_block_spec       = has_df2;
+        caps_.has_batch_block_spec = glimmer_engine_has_batch_dflash2(eng_);
+        caps_.batch_block_spec_cap = glimmer_engine_batch_dflash2_cap(eng_);
+        caps_.max_block_spec_emit  = has_df2 ? (glimmer_engine_dflash2_draft_len(eng_) + 1u)
+                                             : BatchSpecResult::MAX_EMIT_PER_SLOT;
         caps_.has_vision           = false; /* Phase 1: text trunk */
         caps_.image_token_id       = cfg ? cfg->image_token_id : GLIMMER_DEFAULT_IMAGE_TOKEN_ID;
         caps_.vision_spatial_merge = cfg ? cfg->vision_spatial_merge : 2u;
@@ -67,6 +109,7 @@ public:
 
     ~GlimmerBackend() override {
         if (eng_) {
+            glimmer_engine_unload_dflash2(eng_);
             glimmer_engine_free(eng_);
             eng_ = nullptr;
         }
@@ -82,12 +125,24 @@ public:
             glimmer_weight_format_name(glimmer_engine_weight_format(eng_))));
         fields.push_back(HealthField::make_string("kv_format",
             glimmer_engine_is_kv_nvfp4(eng_) ? "nvfp4_hybrid" : "bf16"));
+        fields.push_back(HealthField::make_bool("kv_nvfp4",
+            glimmer_engine_is_kv_nvfp4(eng_)));
         fields.push_back(HealthField::make_bool("tma_prefill",
             glimmer_engine_use_tma_prefill(eng_)));
         fields.push_back(HealthField::make_bool("lm_head_q2",
             glimmer_engine_use_lm_head_q2(eng_)));
         fields.push_back(HealthField::make_u64("q2_fallbacks",
             glimmer_engine_q2_fallback_count(eng_)));
+        fields.push_back(HealthField::make_bool("dflash2",
+            glimmer_engine_has_dflash2(eng_)));
+        fields.push_back(HealthField::make_bool("dflash2_nvfp4",
+            glimmer_engine_has_dflash2_nvfp4(eng_)));
+        fields.push_back(HealthField::make_u64("dflash2_draft_len",
+            glimmer_engine_dflash2_draft_len(eng_)));
+        fields.push_back(HealthField::make_bool("batch_dflash2",
+            glimmer_engine_has_batch_dflash2(eng_)));
+        fields.push_back(HealthField::make_u64("batch_dflash2_cap",
+            glimmer_engine_batch_dflash2_cap(eng_)));
         fields.push_back(HealthField::make_u64("full_attn_layers", c ? c->num_full_attn_layers() : 0u));
         fields.push_back(HealthField::make_u64("swa_layers",       c ? c->num_swa_layers() : 0u));
         fields.push_back(HealthField::make_u64("sliding_window",   c ? c->sliding_window : 0u));
@@ -108,7 +163,10 @@ public:
     uint64_t lazy_graph_captures() const override { return glimmer_engine_lazy_graph_captures(eng_); }
     void sync_stream() override { glimmer_engine_sync_stream(eng_); }
 
-    void reset_session(uint32_t sess) override { glimmer_engine_reset_session(eng_, sess); }
+    void reset_session(uint32_t sess) override {
+        glimmer_engine_reset_session(eng_, sess);
+        glimmer_engine_dflash2_reset_session(eng_, sess);
+    }
     uint32_t session_pos(uint32_t sess) const override { return glimmer_engine_session_pos(eng_, sess); }
     bool set_session_pages(uint32_t sess, const int32_t* pages, uint32_t num_pages) override {
         return glimmer_engine_set_session_pages(eng_, sess, pages, num_pages);
@@ -118,18 +176,34 @@ public:
     }
 
     BackendSnapshot alloc_snapshot() override {
-        return static_cast<BackendSnapshot>(glimmer_engine_alloc_snapshot(eng_));
+        GlimmerStateSnapshot* snap = glimmer_engine_alloc_snapshot(eng_);
+        if (snap) {
+            (void)glimmer_engine_dflash2_alloc_snapshot_ext(eng_, snap);
+        }
+        return static_cast<BackendSnapshot>(snap);
     }
     void free_snapshot(BackendSnapshot snap) override {
-        glimmer_engine_free_snapshot(static_cast<GlimmerStateSnapshot*>(snap));
+        GlimmerStateSnapshot* gs = static_cast<GlimmerStateSnapshot*>(snap);
+        if (gs) {
+            glimmer_engine_dflash2_free_snapshot_ext(eng_, gs);
+            glimmer_engine_free_snapshot(gs);
+        }
     }
-    size_t snapshot_bytes() const override { return glimmer_engine_snapshot_bytes(eng_); }
+    size_t snapshot_bytes() const override {
+        return glimmer_engine_snapshot_bytes(eng_) + glimmer_engine_dflash2_snapshot_bytes(eng_);
+    }
     bool save_snapshot(uint32_t sess, BackendSnapshot snap) override {
-        return glimmer_engine_save_snapshot(eng_, sess, static_cast<GlimmerStateSnapshot*>(snap));
+        GlimmerStateSnapshot* gs = static_cast<GlimmerStateSnapshot*>(snap);
+        if (!glimmer_engine_save_snapshot(eng_, sess, gs)) return false;
+        return glimmer_engine_dflash2_save_snapshot_ext(eng_, sess, gs);
     }
     bool restore_snapshot(uint32_t sess, BackendSnapshot snap, uint32_t restored_pos) override {
-        return glimmer_engine_restore_snapshot(
-            eng_, sess, static_cast<const GlimmerStateSnapshot*>(snap), restored_pos);
+        const GlimmerStateSnapshot* gs = static_cast<const GlimmerStateSnapshot*>(snap);
+        if (!glimmer_engine_restore_snapshot(eng_, sess, gs, restored_pos)) return false;
+        return glimmer_engine_dflash2_restore_snapshot_ext(eng_, sess, gs, restored_pos);
+    }
+    bool snapshot_has_block_spec(BackendSnapshot snap) const override {
+        return glimmer_engine_snapshot_has_dflash2(static_cast<const GlimmerStateSnapshot*>(snap));
     }
 
     bool prefill_chunk(uint32_t sess, const int32_t* tokens, uint32_t T,
@@ -160,6 +234,67 @@ public:
                                            sampling_params, next_tokens_out);
     }
 
+    bool block_spec_slot_valid(uint32_t sess) const override {
+        return glimmer_engine_dflash2_slot_valid(eng_, sess);
+    }
+
+    bool spec_step_slot0(int32_t cur_tok,
+                         uint32_t max_emit,
+                         bool allow_mtp,
+                         bool allow_block_spec,
+                         std::vector<int32_t>& emitted_out,
+                         uint64_t* out_drafted,
+                         uint64_t* out_accepted,
+                         const SamplingParams* sampling) override {
+        return spec_step_slot0_ex(cur_tok, max_emit, allow_mtp, allow_block_spec,
+                                  emitted_out, out_drafted, out_accepted, sampling, false);
+    }
+
+    bool spec_step_slot0_ex(int32_t cur_tok,
+                            uint32_t max_emit,
+                            bool allow_mtp,
+                            bool allow_block_spec,
+                            std::vector<int32_t>& emitted_out,
+                            uint64_t* out_drafted,
+                            uint64_t* out_accepted,
+                            const SamplingParams* sampling,
+                            bool ignore_eos) override {
+        (void)allow_mtp;
+        return glimmer_engine_spec_step_slot0(
+            eng_, cur_tok, max_emit, allow_block_spec,
+            emitted_out, out_drafted, out_accepted, sampling, ignore_eos, nullptr);
+    }
+
+    bool spec_step_batch(BatchSpecMode mode,
+                         uint32_t B,
+                         const uint32_t* slot_ids,
+                         const int32_t* input_tokens,
+                         const uint32_t* max_emit_per_slot,
+                         bool allow_block_spec,
+                         BatchSpecResult& result,
+                         const SamplingParams* sampling_params) override {
+        return spec_step_batch_ex(mode, B, slot_ids, input_tokens, max_emit_per_slot,
+                                  allow_block_spec, result, sampling_params, nullptr);
+    }
+
+    bool spec_step_batch_ex(BatchSpecMode mode,
+                            uint32_t B,
+                            const uint32_t* slot_ids,
+                            const int32_t* input_tokens,
+                            const uint32_t* max_emit_per_slot,
+                            bool allow_block_spec,
+                            BatchSpecResult& result,
+                            const SamplingParams* sampling_params,
+                            const uint8_t* ignore_eos_mask) override {
+        if (mode != BatchSpecMode::BLOCK_SPEC) return false;
+        if (!result.out_tokens_stride8 || !result.out_counts) return false;
+        return glimmer_engine_spec_step_batch(
+            eng_, B, slot_ids, input_tokens, max_emit_per_slot, allow_block_spec,
+            result.out_tokens_stride8, result.out_counts,
+            &result.drafted, &result.accepted, &result.ran_block_verify,
+            sampling_params, ignore_eos_mask);
+    }
+
 private:
     GlimmerEngine*      eng_ = nullptr;
     BackendCapabilities caps_{};
@@ -180,7 +315,10 @@ public:
             "  --no-vision            Disable multimodal vision encoder (Phase 1 default)\n"
             "  --no-tma-prefill       Disable SM121 2-term NVFP4 Early-TMA prefill (use cuBLAS fallback)\n"
             "  --no-lm-head-q2        Disable exact 2-stage Q2 greedy lm_head screening\n"
-            "  --kv-nvfp4             Enable QAD unit-scale NVFP4 KV cache on 13 full NoPE layers\n");
+            "  --kv-nvfp4             Enable QAD unit-scale NVFP4 KV cache on 13 full NoPE layers\n"
+            "  --dflash2-dir <path>   Path to DFlash-2 assistant checkpoint (alias: --draft-model)\n"
+            "  --no-dflash2           Disable DFlash-2 speculative decoding (skips sibling auto-discovery)\n"
+            "  --dflash2-draft-len K  Max DFlash-2 draft tokens per round (0 = auto 15, max 15)\n");
     }
 
     bool validate_options(const std::vector<std::string>& backend_args, std::string& err) const override {
@@ -225,6 +363,15 @@ public:
             err = "glimmer_engine_create failed for '" + common.model_path + "'";
             return nullptr;
         }
+        double df2_load_s = 0.0;
+        if (!glimmer_engine_load_dflash2(eng, common.model_path.c_str(), &df2_load_s)) {
+            err = "glimmer_engine_load_dflash2 failed for '" +
+                  (opts.dflash2_dir.empty() ? common.model_path : opts.dflash2_dir) + "'";
+            glimmer_engine_unload_dflash2(eng);
+            glimmer_engine_free(eng);
+            return nullptr;
+        }
+        if (out_load_s) *out_load_s += df2_load_s;
         return std::make_unique<GlimmerBackend>(eng);
     }
 };

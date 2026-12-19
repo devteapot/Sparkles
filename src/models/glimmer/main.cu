@@ -250,6 +250,9 @@ void print_usage(const char* prog) {
         "  --no-tma-prefill          Disable SM121 2-term NVFP4 Early-TMA prefill\n"
         "  --no-lm-head-q2           Disable exact 2-stage Q2 greedy lm_head screening\n"
         "  --kv-nvfp4                Enable QAD unit-scale NVFP4 KV cache on 13 full NoPE layers\n"
+        "  --dflash2-dir <path>      Path to DFlash-2 assistant checkpoint (alias: --draft-model)\n"
+        "  --no-dflash2              Disable DFlash-2 speculative decoding (skips sibling auto-discovery)\n"
+        "  --dflash2-draft-len <K>   Max DFlash-2 draft tokens per round (0 = auto 15, max 15)\n"
         "  --dump-tokens <path>      Write generated token IDs to file\n"
         "  --dump-logprobs <json>    Write per-step exact FP64 top-K logprobs JSON (schema v1)\n"
         "  --logprobs-top-k <K>      Top-K entries per step for --dump-logprobs (1..64, default: 20)\n"
@@ -357,6 +360,21 @@ int main(int argc, char** argv) {
             opts.use_lm_head_q2 = false;
         } else if (a == "--kv-nvfp4") {
             opts.kv_nvfp4 = true;
+        } else if (a == "--dflash2-dir" || a == "--draft-model") {
+            if (!need_arg(opts.dflash2_dir)) return 2;
+            opts.enable_dflash2 = true;
+        } else if (a == "--no-dflash2") {
+            opts.enable_dflash2 = false;
+            opts.dflash2_dir.clear();
+        } else if (a == "--dflash2-draft-len") {
+            if (!need_arg(val)) return 2;
+            char* end = nullptr;
+            const unsigned long k = std::strtoul(val.c_str(), &end, 10);
+            if (!end || *end != '\0' || k > 15ul) {
+                std::fprintf(stderr, "Invalid --dflash2-draft-len: %s (expected 0..15)\n", val.c_str());
+                return 2;
+            }
+            opts.dflash2_draft_len = (uint32_t)k;
         } else if (a == "--dump-tokens") {
             if (!need_arg(dump_tokens_path)) return 2;
         } else if (a == "--dump-logprobs") {
@@ -448,6 +466,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Failed to create GlimmerEngine from %s\n", model_dir.c_str());
         return 1;
     }
+    double df2_load_s = 0.0;
+    if (!glimmer_engine_load_dflash2(eng, model_dir.c_str(), &df2_load_s)) {
+        std::fprintf(stderr, "Failed to load DFlash-2 assistant for %s\n", model_dir.c_str());
+        glimmer_engine_unload_dflash2(eng);
+        glimmer_engine_free(eng);
+        return 1;
+    }
+    load_s += df2_load_s;
     const GlimmerModelConfig* cfg = glimmer_engine_config(eng);
 
     auto is_eos = [&](int32_t id) -> bool {
@@ -466,12 +492,14 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stderr,
-                 "[glimmer_engine] loaded Muse-Glimmer (fmt=%s, kv=%s, tma=%s, q2=%s, graph=%s [%.1fms], "
+                 "[glimmer_engine] loaded Muse-Glimmer (fmt=%s, kv=%s, tma=%s, q2=%s, dflash2=%s(K=%u), graph=%s [%.1fms], "
                  "H=%u, I=%u, L=%u [swa=%u full=%u], Hq=%u, Hkv=%u, D=%u, V=%u, W=%u) in %.2fs (%.2f GiB GPU)\n",
                  glimmer_weight_format_name(glimmer_engine_weight_format(eng)),
                  glimmer_engine_is_kv_nvfp4(eng) ? "nvfp4_hybrid" : "bf16",
                  glimmer_engine_use_tma_prefill(eng) ? "on" : "off",
                  glimmer_engine_use_lm_head_q2(eng) ? "on" : "off",
+                 glimmer_engine_has_dflash2(eng) ? "on" : "off",
+                 glimmer_engine_dflash2_draft_len(eng),
                  opts.use_cuda_graph ? "on" : "off", warmup_ms,
                  cfg->hidden_size, cfg->intermediate_size, cfg->num_hidden_layers,
                  cfg->num_swa_layers(), cfg->num_full_attn_layers(),
@@ -555,28 +583,83 @@ int main(int argc, char** argv) {
     dec_sp.presence_reset = false;
     dec_sp.counter        = 1ull;
 
+    const bool use_dflash2_gen =
+        glimmer_engine_has_dflash2(eng) &&
+        dump_logprobs_path.empty() &&
+        eval_pos.empty() &&
+        dump_logits_path.empty();
+
+    uint64_t df2_rounds    = 0ull;
+    uint64_t df2_drafted   = 0ull;
+    uint64_t df2_accepted  = 0ull;
+    double   df2_draft_ms  = 0.0;
+    double   df2_verify_ms = 0.0;
+
     const auto td0 = std::chrono::steady_clock::now();
     uint32_t decode_steps = 0u;
-    while (generated.size() < max_tokens && !is_eos(next_tok)) {
-        const uint32_t slot0 = 0u;
-        int32_t out_tok = 0;
-        if (!glimmer_engine_decode_slots(eng, 1u, &slot0, &next_tok, &dec_sp, &out_tok)) {
-            std::fprintf(stderr, "Decode failed at step %u\n", decode_steps);
-            glimmer_engine_free(eng);
-            return 1;
+    if (use_dflash2_gen) {
+        std::vector<int32_t> emitted;
+        emitted.reserve(16u);
+        while (generated.size() < max_tokens && !is_eos(next_tok)) {
+            const uint32_t rem = max_tokens - (uint32_t)generated.size();
+            uint64_t r_drafted = 0ull, r_accepted = 0ull;
+            GlimmerSpecTiming timing{};
+            if (!glimmer_engine_spec_step_slot0(eng, next_tok, rem, /*allow_block_spec=*/true,
+                                                emitted, &r_drafted, &r_accepted, &dec_sp,
+                                                /*ignore_eos=*/false, &timing)) {
+                std::fprintf(stderr, "DFlash-2 speculative step failed at step %u\n", decode_steps);
+                glimmer_engine_unload_dflash2(eng);
+                glimmer_engine_free(eng);
+                return 1;
+            }
+            if (emitted.empty()) break;
+            if (r_drafted > 0ull) {
+                df2_rounds    += 1ull;
+                df2_drafted   += r_drafted;
+                df2_accepted  += r_accepted;
+                df2_draft_ms  += timing.draft_ms;
+                df2_verify_ms += timing.verify_ms;
+            }
+            bool hit_eos = false;
+            for (int32_t out_tok : emitted) {
+                generated.push_back(out_tok);
+                ++decode_steps;
+                dec_sp.counter += 1ull;
+                next_tok = out_tok;
+                if (is_eos(out_tok) || generated.size() >= max_tokens) {
+                    hit_eos = is_eos(out_tok);
+                    break;
+                }
+            }
+            if (hit_eos) break;
         }
-        generated.push_back(out_tok);
-        ++decode_steps;
-        dec_sp.counter += 1ull;
-        next_tok = out_tok;
+    } else {
+        while (generated.size() < max_tokens && !is_eos(next_tok)) {
+            const uint32_t slot0 = 0u;
+            int32_t out_tok = 0;
+            if (!glimmer_engine_decode_slots(eng, 1u, &slot0, &next_tok, &dec_sp, &out_tok)) {
+                std::fprintf(stderr, "Decode failed at step %u\n", decode_steps);
+                glimmer_engine_unload_dflash2(eng);
+                glimmer_engine_free(eng);
+                return 1;
+            }
+            generated.push_back(out_tok);
+            ++decode_steps;
+            dec_sp.counter += 1ull;
+            next_tok = out_tok;
+        }
     }
     glimmer_engine_sync_stream(eng);
     const double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
     const double decode_s  = decode_ms * 1e-3;
 
-    const double gpu_gb        = glimmer_engine_gpu_allocated_gb(eng);
-    const double prefill_tok_s = (prefill_s > 0.0) ? ((double)prompt_ids.size() / prefill_s) : 0.0;
-    const double decode_tok_s  = (decode_s > 0.0)  ? ((double)decode_steps / decode_s) : 0.0;
+    const double gpu_gb            = glimmer_engine_gpu_allocated_gb(eng);
+    const double prefill_tok_s     = (prefill_s > 0.0) ? ((double)prompt_ids.size() / prefill_s) : 0.0;
+    const double decode_tok_s      = (decode_s > 0.0)  ? ((double)decode_steps / decode_s) : 0.0;
+    const double avg_accepted_len  = (df2_rounds > 0ull)
+                                         ? ((double)(df2_accepted + df2_rounds) / (double)df2_rounds)
+                                         : 0.0;
+    const double effective_tok_s   = decode_tok_s;
 
     size_t cuda_free_b = 0u, cuda_total_b = 0u;
     double cuda_free_gb = 0.0, cuda_total_gb = 0.0;
@@ -594,17 +677,39 @@ int main(int argc, char** argv) {
         std::printf("prefill_ms: %.3f\n", prefill_ms);
         std::printf("decode_tokens: %u\n", decode_steps);
         std::printf("decode_ms: %.3f\n", decode_ms);
+        if (use_dflash2_gen && df2_rounds > 0ull) {
+            std::printf("rounds: %llu\n", (unsigned long long)df2_rounds);
+            std::printf("avg_accepted_len: %.3f\n", avg_accepted_len);
+            std::printf("effective_tok_s: %.2f\n", effective_tok_s);
+            std::printf("draft_ms: %.3f\n", df2_draft_ms);
+            std::printf("verify_ms: %.3f\n", df2_verify_ms);
+        }
         std::printf("generated_token_ids:");
         for (int32_t id : generated) std::printf(" %d", id);
         std::printf("\n");
     } else {
         std::printf("%s\n", tok.decode(generated, true).c_str());
+        if (use_dflash2_gen && df2_rounds > 0ull) {
+            std::printf("[dflash2] rounds=%llu avg_accepted_len=%.3f effective_tok_s=%.2f draft_ms=%.3f verify_ms=%.3f\n",
+                        (unsigned long long)df2_rounds, avg_accepted_len, effective_tok_s,
+                        df2_draft_ms, df2_verify_ms);
+        }
     }
 
-    std::fprintf(stderr,
-                 "[glimmer_engine] prefill %zu tok in %.3fs (%.1f tok/s) | decode %u tok in %.3fs (%.1f tok/s)\n",
-                 prompt_ids.size(), prefill_s, prefill_tok_s,
-                 decode_steps, decode_s, decode_tok_s);
+    if (use_dflash2_gen && df2_rounds > 0ull) {
+        std::fprintf(stderr,
+                     "[glimmer_engine] prefill %zu tok in %.3fs (%.1f tok/s) | decode %u tok in %.3fs (%.1f tok/s) "
+                     "| dflash2 rounds=%llu avg_accepted_len=%.3f effective_tok_s=%.1f draft_ms=%.2f verify_ms=%.2f\n",
+                     prompt_ids.size(), prefill_s, prefill_tok_s,
+                     decode_steps, decode_s, decode_tok_s,
+                     (unsigned long long)df2_rounds, avg_accepted_len, effective_tok_s,
+                     df2_draft_ms, df2_verify_ms);
+    } else {
+        std::fprintf(stderr,
+                     "[glimmer_engine] prefill %zu tok in %.3fs (%.1f tok/s) | decode %u tok in %.3fs (%.1f tok/s)\n",
+                     prompt_ids.size(), prefill_s, prefill_tok_s,
+                     decode_steps, decode_s, decode_tok_s);
+    }
 
     if (!dump_tokens_path.empty()) {
         FILE* tf = std::fopen(dump_tokens_path.c_str(), "w");
@@ -686,6 +791,16 @@ int main(int argc, char** argv) {
            << "  \"tma_prefill\": " << (glimmer_engine_use_tma_prefill(eng) ? "true" : "false") << ",\n"
            << "  \"lm_head_q2\": " << (glimmer_engine_use_lm_head_q2(eng) ? "true" : "false") << ",\n"
            << "  \"q2_fallbacks\": " << glimmer_engine_q2_fallback_count(eng) << ",\n"
+           << "  \"dflash2\": " << (glimmer_engine_has_dflash2(eng) ? "true" : "false") << ",\n"
+           << "  \"dflash2_nvfp4\": " << (glimmer_engine_has_dflash2_nvfp4(eng) ? "true" : "false") << ",\n"
+           << "  \"dflash2_draft_len\": " << glimmer_engine_dflash2_draft_len(eng) << ",\n"
+           << "  \"rounds\": " << df2_rounds << ",\n"
+           << "  \"drafted_tokens\": " << df2_drafted << ",\n"
+           << "  \"accepted_tokens\": " << df2_accepted << ",\n"
+           << "  \"avg_accepted_len\": " << avg_accepted_len << ",\n"
+           << "  \"effective_tok_s\": " << effective_tok_s << ",\n"
+           << "  \"draft_ms\": " << df2_draft_ms << ",\n"
+           << "  \"verify_ms\": " << df2_verify_ms << ",\n"
            << "  \"warmup_ms\": " << warmup_ms << ",\n"
            << "  \"lazy_graph_captures\": " << glimmer_engine_lazy_graph_captures(eng) << ",\n"
            << "  \"load_s\": " << load_s << ",\n"
@@ -708,6 +823,7 @@ int main(int argc, char** argv) {
         jf.close();
     }
 
+    glimmer_engine_unload_dflash2(eng);
     glimmer_engine_free(eng);
     return 0;
 }
