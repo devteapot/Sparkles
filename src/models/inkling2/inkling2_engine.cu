@@ -1382,15 +1382,16 @@ struct Inkling2Engine {
         return unembed_argmax_tok_exact(x, tok_out, M);
     }
 
-    bool run_message_gate(const CtrlWeights& c, const float* h, const float* m_vec,
-                          float* out, uint32_t M) {
-        if (M <= 16u) {
-            launch_message_gate_fused(h, m_vec, c.down, d_gate_z, M, stream);
-        } else {
-            launch_message_gate_prep(h, m_vec, d_cat_normed, M, stream);
-            if (!gemm_bf16_f32(d_cat_normed, c.down, d_gate_z, M, INK2_GATE_RANK, 2u * INK2_H)) return false;
+    bool run_message_gate_rmsnorm(const CtrlWeights& c, const float* h, const float* m_vec,
+                                  const __nv_bfloat16* rms_w, __nv_bfloat16* out_bf16, uint32_t M) {
+        if (M >= 16u) {
+            launch_message_gate_prep_down_prefill(h, m_vec, c.down, d_gate_z, M, stream);
+            launch_message_gate_apply_rmsnorm(h, m_vec, d_gate_z, c.forget, c.gain, rms_w, out_bf16, M, stream);
+            return true;
         }
-        launch_message_gate_apply(h, m_vec, d_gate_z, c.forget, c.gain, out, M, stream);
+        launch_message_gate_fused(h, m_vec, c.down, d_gate_z, M, stream);
+        launch_message_gate_apply(h, m_vec, d_gate_z, c.forget, c.gain, d_gate_out, M, stream);
+        launch_rmsnorm_f32_to_bf16(d_gate_out, rms_w, out_bf16, M, stream);
         return true;
     }
 
@@ -1508,17 +1509,17 @@ struct Inkling2Engine {
             const float* k_h = lw.is_full ? (d_attn_in + 1u * n_h) : q_h;
             const float* v_h = lw.is_full ? (d_attn_in + 2u * n_h) : q_h;
 
-            if (!run_message_gate(lw.ctrl[0], q_h, q_msg, d_gate_out, M)) return false;
-            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.q_input_norm : lw.attn_norm,
-                                       d_q_normed, M, stream);
+            if (!run_message_gate_rmsnorm(lw.ctrl[0], q_h, q_msg,
+                                          lw.is_full ? lw.q_input_norm : lw.attn_norm,
+                                          d_q_normed, M)) return false;
 
-            if (!run_message_gate(lw.ctrl[1], k_h, k_msg, d_gate_out, M)) return false;
-            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.k_input_norm : lw.attn_norm,
-                                       d_k_normed, M, stream);
+            if (!run_message_gate_rmsnorm(lw.ctrl[1], k_h, k_msg,
+                                          lw.is_full ? lw.k_input_norm : lw.attn_norm,
+                                          d_k_normed, M)) return false;
 
-            if (!run_message_gate(lw.ctrl[2], v_h, v_msg, d_gate_out, M)) return false;
-            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.v_input_norm : lw.attn_norm,
-                                       d_v_normed, M, stream);
+            if (!run_message_gate_rmsnorm(lw.ctrl[2], v_h, v_msg,
+                                          lw.is_full ? lw.v_input_norm : lw.attn_norm,
+                                          d_v_normed, M)) return false;
         }
 
         const __nv_bfloat16* k_in_ptr = (lw.is_full || has_messages) ? d_k_normed : d_q_normed;
@@ -1821,11 +1822,14 @@ struct Inkling2Engine {
             }
         }
 
-        /* 4. Q/Rel L2Clip + LogScale, RelLogits, K/V Norm + KV Cache Store & Attention (BF16 or FP8) */
+        /* 4. Q/Rel L2Clip + LogScale, RelLogits (or on-the-fly fused rel in prefill), K/V Norm + KV Cache Store & Attention (BF16 or FP8) */
+        const bool use_fused_rel = is_prefill && !is_ragged && !is_verify && !is_verify_k && (M >= 16u);
         launch_q_rel_norm(d_q_proj, lw.q_clip_scale, d_q_ready,
                           d_r_proj, lw.rel_clip_scale, d_r_ready,
                           d_pos, lw.is_full, M, stream);
-        launch_rel_logits(d_r_ready, lw.rel_proj, d_rel_logits, M, stream);
+        if (!use_fused_rel) {
+            launch_rel_logits(d_r_ready, lw.rel_proj, d_rel_logits, M, stream);
+        }
 
         if (lw.is_full) {
             if (opts.kv_fp8) {
@@ -1851,6 +1855,12 @@ struct Inkling2Engine {
                                                     d_seg_slot, d_seg_start_m, d_seg_len, d_seg_start_pos,
                                                     d_rel_logits, d_sinks, d_attn_gate, d_attn_out,
                                                     ragged_n_seg, ragged_max_seg_len, stream);
+                } else if (use_fused_rel) {
+                    launch_attn_full_prefill_fp8_g32_fused_rel(d_q_ready,
+                                                               d_full_k_fp8, d_full_v_fp8, d_full_k_scale, d_full_v_scale,
+                                                               lm.sub_idx, d_page_tables, max_pages_per_seq,
+                                                               d_r_ready, lw.rel_proj, d_sinks, d_attn_gate,
+                                                               d_slot_ids, d_pos, d_attn_out, M, stream);
                 } else {
                     launch_attn_full_fp8_g32(d_q_ready,
                                              d_full_k_fp8, d_full_v_fp8, d_full_k_scale, d_full_v_scale,
@@ -1877,6 +1887,11 @@ struct Inkling2Engine {
                                             d_seg_slot, d_seg_start_m, d_seg_len, d_seg_start_pos,
                                             d_rel_logits, d_sinks, d_attn_gate, d_attn_out,
                                             ragged_n_seg, ragged_max_seg_len, stream);
+                } else if (use_fused_rel) {
+                    launch_attn_full_prefill_fused_rel(d_q_ready, d_full_k, d_full_v, lm.sub_idx,
+                                                       d_page_tables, max_pages_per_seq,
+                                                       d_r_ready, lw.rel_proj, d_sinks, d_attn_gate,
+                                                       d_slot_ids, d_pos, d_attn_out, M, stream);
                 } else {
                     launch_attn_full(d_q_ready, d_full_k, d_full_v, lm.sub_idx,
                                      d_page_tables, max_pages_per_seq,
@@ -1945,17 +1960,30 @@ struct Inkling2Engine {
              * attend over [ring (kp < start_pos) + chunk (kp >= start_pos)], then commit ring! */
             launch_kv_norm_only(d_k_conv, d_v_conv, d_k_proj, d_v_proj, M, stream);
             if (opts.kv_fp8) {
-                launch_attn_sliding_prefill_fp8_g32(d_q_ready,
-                                                    d_swa_k_fp8, d_swa_v_fp8, d_swa_k_scale, d_swa_v_scale,
-                                                    d_k_proj, d_v_proj, lm.sub_idx, prefill_sess, prefill_start_pos,
-                                                    d_rel_logits, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                if (use_fused_rel) {
+                    launch_attn_sliding_prefill_fp8_g32_fused_rel(d_q_ready,
+                                                                  d_swa_k_fp8, d_swa_v_fp8, d_swa_k_scale, d_swa_v_scale,
+                                                                  d_k_proj, d_v_proj, lm.sub_idx, prefill_sess, prefill_start_pos,
+                                                                  d_r_ready, lw.rel_proj, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                } else {
+                    launch_attn_sliding_prefill_fp8_g32(d_q_ready,
+                                                        d_swa_k_fp8, d_swa_v_fp8, d_swa_k_scale, d_swa_v_scale,
+                                                        d_k_proj, d_v_proj, lm.sub_idx, prefill_sess, prefill_start_pos,
+                                                        d_rel_logits, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                }
                 launch_kv_ring_commit_sliding_fp8_g32(d_k_proj, d_v_proj,
                                                       d_swa_k_fp8, d_swa_v_fp8, d_swa_k_scale, d_swa_v_scale,
                                                       lm.sub_idx, prefill_sess, prefill_start_pos, M, stream);
             } else {
-                launch_attn_sliding_prefill(d_q_ready, d_swa_k, d_swa_v, d_k_proj, d_v_proj,
-                                            lm.sub_idx, prefill_sess, prefill_start_pos,
-                                            d_rel_logits, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                if (use_fused_rel) {
+                    launch_attn_sliding_prefill_fused_rel(d_q_ready, d_swa_k, d_swa_v, d_k_proj, d_v_proj,
+                                                         lm.sub_idx, prefill_sess, prefill_start_pos,
+                                                         d_r_ready, lw.rel_proj, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                } else {
+                    launch_attn_sliding_prefill(d_q_ready, d_swa_k, d_swa_v, d_k_proj, d_v_proj,
+                                                lm.sub_idx, prefill_sess, prefill_start_pos,
+                                                d_rel_logits, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                }
                 launch_kv_ring_commit_sliding(d_k_proj, d_v_proj, d_swa_k, d_swa_v,
                                               lm.sub_idx, prefill_sess, prefill_start_pos, M, stream);
             }
@@ -2010,8 +2038,7 @@ struct Inkling2Engine {
             launch_block_attn_res(block_ptrs, num_blocks, d_res_f32, nullptr,
                                   lw.mlp_res_q, 1u, d_mlp_in, M, stream);
             const float* mlp_msg = d_msgs + 3u * n_h;
-            if (!run_message_gate(lw.ctrl[3], d_mlp_in, mlp_msg, d_gate_out, M)) return false;
-            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.mlp_norm, d_mlp_normed, M, stream);
+            if (!run_message_gate_rmsnorm(lw.ctrl[3], d_mlp_in, mlp_msg, lw.mlp_norm, d_mlp_normed, M)) return false;
         } else {
             launch_block_attn_res_rmsnorm(block_ptrs, num_blocks, d_res_f32, nullptr,
                                           lw.mlp_res_q, lw.mlp_norm, d_mlp_normed, M, stream);
