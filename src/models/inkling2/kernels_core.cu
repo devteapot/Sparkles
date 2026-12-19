@@ -76,9 +76,27 @@ static __device__ __forceinline__ float bf16_oct_dot_u4(const uint4& kv, const u
                     bf16x2_lo_f32(qv.w), bf16x2_hi_f32(qv.w)));
 }
 
-static __device__ __forceinline__ float bf16_dot16_u4(const uint4& a0, const uint4& a1,
-                                                      const uint4& b0, const uint4& b1) {
-    return bf16_oct_dot_u4(a0, b0) + bf16_oct_dot_u4(a1, b1);
+static __device__ __forceinline__ float bf16_dot16_u4_bf16rn(const uint4& a0, const uint4& a1,
+                                                             const uint4& b0, const uint4& b1) {
+    /* Ascending FMA order + BF16 round-to-nearest matching k_rel_logits bit-for-bit */
+    float acc = 0.0f;
+    acc = fmaf(bf16x2_lo_f32(a0.x), bf16x2_lo_f32(b0.x), acc);
+    acc = fmaf(bf16x2_hi_f32(a0.x), bf16x2_hi_f32(b0.x), acc);
+    acc = fmaf(bf16x2_lo_f32(a0.y), bf16x2_lo_f32(b0.y), acc);
+    acc = fmaf(bf16x2_hi_f32(a0.y), bf16x2_hi_f32(b0.y), acc);
+    acc = fmaf(bf16x2_lo_f32(a0.z), bf16x2_lo_f32(b0.z), acc);
+    acc = fmaf(bf16x2_hi_f32(a0.z), bf16x2_hi_f32(b0.z), acc);
+    acc = fmaf(bf16x2_lo_f32(a0.w), bf16x2_lo_f32(b0.w), acc);
+    acc = fmaf(bf16x2_hi_f32(a0.w), bf16x2_hi_f32(b0.w), acc);
+    acc = fmaf(bf16x2_lo_f32(a1.x), bf16x2_lo_f32(b1.x), acc);
+    acc = fmaf(bf16x2_hi_f32(a1.x), bf16x2_hi_f32(b1.x), acc);
+    acc = fmaf(bf16x2_lo_f32(a1.y), bf16x2_lo_f32(b1.y), acc);
+    acc = fmaf(bf16x2_hi_f32(a1.y), bf16x2_hi_f32(b1.y), acc);
+    acc = fmaf(bf16x2_lo_f32(a1.z), bf16x2_lo_f32(b1.z), acc);
+    acc = fmaf(bf16x2_hi_f32(a1.z), bf16x2_hi_f32(b1.z), acc);
+    acc = fmaf(bf16x2_lo_f32(a1.w), bf16x2_lo_f32(b1.w), acc);
+    acc = fmaf(bf16x2_hi_f32(a1.w), bf16x2_hi_f32(b1.w), acc);
+    return bf16_to_f32(f32_to_bf16(acc));
 }
 
 static __device__ __forceinline__ float fp8_oct_dot_u4(uint2 qw, const uint4& qv) {
@@ -903,7 +921,8 @@ k_message_gate_prep_down_prefill_tc(const float* __restrict__ h,
     constexpr uint32_t NWARPS   = M_WARPS * 4u;
     constexpr uint32_t NTHREADS = NWARPS * 32u;
 
-    __shared__ uint4 s_x[BM][8];
+    __shared__ uint4 s_xhi[BM][8];
+    __shared__ uint4 s_xlo[BM][8];
     __shared__ uint4 s_w[64][8];
     __shared__ float s_ir[BM];
 
@@ -956,7 +975,7 @@ k_message_gate_prep_down_prefill_tc(const float* __restrict__ h,
                 s_w[nr][sw1] = whi;
             }
 
-            /* Cooperative 256-bit load of src_hm[BM, 64] FP32 -> BF16 s_x + running sum-of-squares */
+            /* Cooperative 256-bit load of src_hm[BM, 64] FP32 -> Ozaki (hi, lo) BF16 + running sum-of-squares */
             if (mr < bm) {
                 const float* xp = src_hm + (size_t)(m_base + mr) * INK2_H + hm_k + c8 * 8u;
                 uint4 u0, u1;
@@ -965,23 +984,31 @@ k_message_gate_prep_down_prefill_tc(const float* __restrict__ h,
                                               __uint_as_float(u0.z), __uint_as_float(u0.w));
                 const float4 f1 = make_float4(__uint_as_float(u1.x), __uint_as_float(u1.y),
                                               __uint_as_float(u1.z), __uint_as_float(u1.w));
-                s_x[mr][sw_x] = pack_bf16x8(f0, f1);
+                uint2 h0, l0, h1, l1;
+                float4_to_bf16x4_hilo(f0, h0, l0);
+                float4_to_bf16x4_hilo(f1, h1, l1);
+                s_xhi[mr][sw_x] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+                s_xlo[mr][sw_x] = make_uint4(l0.x, l0.y, l1.x, l1.y);
                 my_sq += dot8(f0, f1, f0, f1);
             } else {
-                s_x[mr][sw_x] = make_uint4(0u, 0u, 0u, 0u);
+                s_xhi[mr][sw_x] = make_uint4(0u, 0u, 0u, 0u);
+                s_xlo[mr][sw_x] = make_uint4(0u, 0u, 0u, 0u);
             }
             __syncthreads();
 
             #pragma unroll
             for (uint32_t k_step = 0u; k_step < 4u; ++k_step) {
-                uint32_t xa0, xa1, xa2, xa3;
-                const uint32_t xc = k_step * 2u + (lane >> 4);
-                ldmatrix_x4(xa0, xa1, xa2, xa3, &s_x[xr][xc ^ (xr & 7u)]);
-
                 uint32_t wb0, wb1, wb2, wb3;
                 const uint32_t wc = k_step * 2u + ((lane >> 3) & 1u);
                 ldmatrix_x4(wb0, wb1, wb2, wb3, &s_w[wr][wc ^ (wr & 7u)]);
 
+                uint32_t xa0, xa1, xa2, xa3;
+                const uint32_t xc = k_step * 2u + (lane >> 4);
+                ldmatrix_x4(xa0, xa1, xa2, xa3, &s_xhi[xr][xc ^ (xr & 7u)]);
+                mma_m16n8k16_bf16_f32(d0_0, d1_0, d2_0, d3_0, xa0, xa1, xa2, xa3, wb0, wb1);
+                mma_m16n8k16_bf16_f32(d0_1, d1_1, d2_1, d3_1, xa0, xa1, xa2, xa3, wb2, wb3);
+
+                ldmatrix_x4(xa0, xa1, xa2, xa3, &s_xlo[xr][xc ^ (xr & 7u)]);
                 mma_m16n8k16_bf16_f32(d0_0, d1_0, d2_0, d3_0, xa0, xa1, xa2, xa3, wb0, wb1);
                 mma_m16n8k16_bf16_f32(d0_1, d1_1, d2_1, d3_1, xa0, xa1, xa2, xa3, wb2, wb3);
             }
@@ -3446,15 +3473,15 @@ k_attn_sliding_prefill_tc(
                         const uint4 phe_a = s_proj_T[o_hi_e * 3u + 0u], phe_b = s_proj_T[o_hi_e * 3u + 1u];
                         const uint4 pho_a = s_proj_T[o_hi_o * 3u + 0u], pho_b = s_proj_T[o_hi_o * 3u + 1u];
 
-                        rb0_e0 = bf16_dot16_u4(r0_a, r0_b, pe0_a, pe0_b);
-                        rb0_o0 = bf16_dot16_u4(r0_a, r0_b, po0_a, po0_b);
-                        rb0_e1 = bf16_dot16_u4(r0_a, r0_b, pe1_a, pe1_b);
-                        rb0_o1 = bf16_dot16_u4(r0_a, r0_b, po1_a, po1_b);
+                        rb0_e0 = bf16_dot16_u4_bf16rn(r0_a, r0_b, pe0_a, pe0_b);
+                        rb0_o0 = bf16_dot16_u4_bf16rn(r0_a, r0_b, po0_a, po0_b);
+                        rb0_e1 = bf16_dot16_u4_bf16rn(r0_a, r0_b, pe1_a, pe1_b);
+                        rb0_o1 = bf16_dot16_u4_bf16rn(r0_a, r0_b, po1_a, po1_b);
 
-                        rb1_e0 = bf16_dot16_u4(r1_a, r1_b, phe_a, phe_b);
-                        rb1_o0 = bf16_dot16_u4(r1_a, r1_b, pho_a, pho_b);
-                        rb1_e1 = bf16_dot16_u4(r1_a, r1_b, pe0_a, pe0_b);
-                        rb1_o1 = bf16_dot16_u4(r1_a, r1_b, po0_a, po0_b);
+                        rb1_e0 = bf16_dot16_u4_bf16rn(r1_a, r1_b, phe_a, phe_b);
+                        rb1_o0 = bf16_dot16_u4_bf16rn(r1_a, r1_b, pho_a, pho_b);
+                        rb1_e1 = bf16_dot16_u4_bf16rn(r1_a, r1_b, pe0_a, pe0_b);
+                        rb1_o1 = bf16_dot16_u4_bf16rn(r1_a, r1_b, po0_a, po0_b);
                     } else {
                         const uint32_t r0_hi_n = __shfl_down_sync(0xffffffffu, r0_hi, 1);
                         const uint32_t r0_lo_n = __shfl_down_sync(0xffffffffu, r0_lo, 1);
@@ -3528,7 +3555,7 @@ k_attn_sliding_prefill_tc(
                         if constexpr (FUSE_REL) {
                             const uint32_t off = dist - d_aligned;
                             return fmaf(raw, INK2_INV_SQRT_D,
-                                        bf16_dot16_u4(ra, rb, s_proj_T[off * 3u + 0u], s_proj_T[off * 3u + 1u]));
+                                        bf16_dot16_u4_bf16rn(ra, rb, s_proj_T[off * 3u + 0u], s_proj_T[off * 3u + 1u]));
                         } else {
                             return fmaf(raw, INK2_INV_SQRT_D, bf16_to_f32(__ldg(relp + dist)));
                         }
@@ -4602,7 +4629,7 @@ k_attn_full_prefill_tc(
                         if (dist < INK2_REL_EXTENT) {
                             if constexpr (FUSE_REL) {
                                 const uint32_t off = dist - d_aligned;
-                                sc += bf16_dot16_u4(ra, rb, s_proj_T[off * 3u + 0u], s_proj_T[off * 3u + 1u]);
+                                sc += bf16_dot16_u4_bf16rn(ra, rb, s_proj_T[off * 3u + 0u], s_proj_T[off * 3u + 1u]);
                             } else {
                                 sc += bf16_to_f32(relp[dist]);
                             }

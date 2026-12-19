@@ -1406,12 +1406,20 @@ struct Inkling2Engine {
 
     bool run_message_gate_rmsnorm(const CtrlWeights& c, const float* h, const float* m_vec,
                                   const __nv_bfloat16* rms_w, __nv_bfloat16* out_bf16, uint32_t M) {
-        if (M >= 16u) {
+        /* Fused 1-CTA/16-tok prefill MessageGate+RMSNorm saturates SM121 at M >= 256
+         * (16..256 CTAs across 48 SMs, eliminating d_cat_normed & d_gate_out DRAM traffic).
+         * For M in (16..255), k_message_gate_apply_tc launches 36..288 CTAs (faster & bit-exact). */
+        if (M >= 256u) {
             launch_message_gate_prep_down_prefill(h, m_vec, c.down, d_gate_z, M, stream);
             launch_message_gate_apply_rmsnorm(h, m_vec, d_gate_z, c.forget, c.gain, rms_w, out_bf16, M, stream);
             return true;
         }
-        launch_message_gate_fused(h, m_vec, c.down, d_gate_z, M, stream);
+        if (M <= 16u) {
+            launch_message_gate_fused(h, m_vec, c.down, d_gate_z, M, stream);
+        } else {
+            launch_message_gate_prep(h, m_vec, d_cat_normed, M, stream);
+            if (!gemm_bf16_f32(d_cat_normed, c.down, d_gate_z, M, INK2_GATE_RANK, 2u * INK2_H)) return false;
+        }
         launch_message_gate_apply(h, m_vec, d_gate_z, c.forget, c.gain, d_gate_out, M, stream);
         launch_rmsnorm_f32_to_bf16(d_gate_out, rms_w, out_bf16, M, stream);
         return true;
