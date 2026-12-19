@@ -1036,6 +1036,35 @@ static void test_tool_calling_and_jinja() {
         exit(1);
     }
 
+    /* 5A2: Python boolean literals become JSON booleans for boolean params only; other values keep their old result */
+    {
+        struct BoolCase { const char* type; const char* raw; const char* want; };
+        const BoolCase cases[] = {
+            {"boolean", "True", "true"},       {"boolean", "False", "false"},
+            {"boolean", "true", "true"},       {"boolean", "false", "false"},
+            {"boolean", "Trueish", "\"Trueish\""}, {"boolean", "1", "\"1\""},
+            {"string", "True", "\"True\""},    {"string", "false", "\"false\""},
+        };
+        for (const auto& c : cases) {
+            ToolParamSchemaMap s;
+            s["f"]["x"] = c.type;
+            StreamTextDecoder bd(&tok, /*start_in_think=*/false, {}, true, true, true, s, 78ull);
+            const std::string call = std::string("<tool_call>\n<function=f>\n<parameter=x>\n") + c.raw +
+                                     "\n</parameter>\n</function>\n</tool_call>";
+            std::string args;
+            for (int32_t tid : tok.encode(call, true)) {
+                for (const auto& tcd : bd.push_token(tid).tool_call_deltas) args += tcd.arguments_delta;
+            }
+            for (const auto& tcd : bd.finish().tool_call_deltas) args += tcd.arguments_delta;
+            JsonValue got, want;
+            if (!JsonParser::parse(args, got) || !got.get("x") || !JsonParser::parse(c.want, want) ||
+                got.get("x")->to_json(false) != want.to_json(false)) {
+                fprintf(stderr, "FAIL Test 5A2: %s param '%s' -> %s, expected x = %s\n", c.type, c.raw, args.c_str(), c.want);
+                exit(1);
+            }
+        }
+    }
+
     /* 5B: Tool-turn visible-key parity: Turn 1 build_completed_turn_visible_key MUST match Turn 2 apply_chat_template! */
     std::vector<ChatMessage> t1_msgs;
     { ChatMessage m; m.role = "user"; m.content = "Write demo.txt and ping."; t1_msgs.push_back(m); }
@@ -6186,6 +6215,333 @@ static void test_sprint19_k1_shared_qsa_verify_and_adaptive_unfreezing() {
            max_logit_diff_all, escape_cycles, reach_k3_cycles, prose_k2_probes);
 }
 
+/* ============================================================================
+ * Test 29: Wave 9D-1 Mirror — Qwen4 Transactional Speculative EOS Truncation,
+ *          Pre-EOS State Rollback & ignore_eos Plumbing (Tree, Batch Block Spec, MTP-3)
+ * ============================================================================ */
+
+static void test_qwen4_transactional_eos_truncation_and_ignore_eos() {
+    printf("[Test 29] Qwen4 Transactional Speculative EOS Truncation, Pre-EOS Rollback & ignore_eos...\n");
+
+    const uint32_t V = 64u;
+    SyntheticModel sm;
+    sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+    sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    std::mt19937 rng(292929u);
+    std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));
+    const uint32_t P_LEN = 53u; /* Non-16-aligned to exercise partial KV pages + ik_tail */
+    std::vector<int32_t> p1(P_LEN), p2(P_LEN);
+    for (uint32_t i = 0u; i < P_LEN; ++i) {
+        p1[i] = tdist(rng);
+        p2[i] = tdist(rng);
+    }
+
+    const uint32_t GEN_N = 20u;
+
+    /* 1. Ground truth AR with EOS disabled */
+    Qwen4RuntimeOptions o_ref{};
+    o_ref.max_ctx        = 512u;
+    o_ref.max_batch      = 1u;
+    o_ref.prefill_chunk  = 256u;
+    o_ref.kv_fp8         = true;
+    o_ref.indexer_fp8    = true;
+    o_ref.paged_kv       = false;
+    o_ref.gdn_state_bf16 = true;
+    o_ref.mtp_depth      = 0u;
+    o_ref.use_cuda_graph = false;
+
+    std::vector<int32_t> ref1, ref2;
+    {
+        Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+        assert(eng_ref != nullptr);
+        assert(qwen4_engine_generate(eng_ref, p1, GEN_N, ref1));
+        assert(qwen4_engine_generate(eng_ref, p2, GEN_N, ref2));
+        qwen4_engine_free(eng_ref);
+    }
+    assert(ref1.size() == GEN_N && ref2.size() == GEN_N);
+
+    /* Choose an EOS token appearing at index eos_idx in [3..10] of ref1 that does not appear earlier in ref1 */
+    uint32_t eos_idx = 0u;
+    int32_t  eos_tok = -1;
+    for (uint32_t k = 3u; k <= 10u && k + 6u < GEN_N; ++k) {
+        const int32_t cand = ref1[k];
+        if (cand == sm.cfg.ple_eos_id) continue;
+        bool seen_before = false;
+        for (uint32_t j = 0u; j < k; ++j) {
+            if (ref1[j] == cand) { seen_before = true; break; }
+        }
+        if (!seen_before) {
+            eos_idx = k;
+            eos_tok = cand;
+            break;
+        }
+    }
+    assert(eos_idx >= 3u && eos_tok >= 0);
+
+    /* Ground truth Turn-2 continuation starting right after [p1, ref1[0..eos_idx], follow_up] */
+    std::vector<int32_t> turn2_prompt = p1;
+    turn2_prompt.insert(turn2_prompt.end(), ref1.begin(), ref1.begin() + (ptrdiff_t)(eos_idx + 1u));
+    const int32_t follow_up[5] = { 3, 11, 19, 27, 35 };
+    turn2_prompt.insert(turn2_prompt.end(), follow_up, follow_up + 5);
+    std::vector<int32_t> ref_turn2;
+    {
+        Qwen4Engine* eng_ref = sm.create_engine(o_ref);
+        assert(eng_ref != nullptr);
+        assert(qwen4_engine_generate(eng_ref, turn2_prompt, 8u, ref_turn2));
+        qwen4_engine_free(eng_ref);
+    }
+    assert(ref_turn2.size() == 8u);
+
+    /* Now configure real EOS token ID on SyntheticModel */
+    sm.cfg.eos_token_id_0 = eos_tok;
+    sm.cfg.eos_token_id_1 = (int32_t)(V + 11u);
+
+    /* 29A & 29B: Direct spec_step_slot0_ex (Tree SWITCH + SuffixIndex) & spec_step_batch_ex (BLOCK_SPEC B=2) */
+    {
+        Qwen4RuntimeOptions o_df{};
+        o_df.max_ctx          = 512u;
+        o_df.max_batch        = 2u;
+        o_df.prefill_chunk    = 256u;
+        o_df.kv_fp8           = true;
+        o_df.indexer_fp8      = true;
+        o_df.paged_kv         = true;
+        o_df.kv_pool_pages    = 128u;
+        o_df.gdn_state_bf16   = true;
+        o_df.suffix_spec      = true;
+        o_df.suffix_min_match = 3u;
+        o_df.dflash2_tree_cap = 16;
+        o_df.mtp_depth        = 0u;
+        o_df.use_cuda_graph   = true;
+
+        Qwen4Engine* eng_df = sm.create_engine(o_df);
+        assert(eng_df != nullptr);
+        auto backend = make_qwen4_backend_view(eng_df);
+        double warm_ms = 0.0;
+        assert(backend->warmup_serving_graphs(&warm_ms));
+        assert(backend->lazy_graph_captures() == 0ull);
+
+        std::vector<int32_t> pages0(16u), pages1(16u);
+        for (uint32_t p = 0u; p < 16u; ++p) {
+            pages0[p] = (int32_t)(10u + p);
+            pages1[p] = (int32_t)(40u + p);
+        }
+
+        auto seed_exact_suffix = [&](uint32_t slot) {
+            backend->suffix_reset_slot(slot);
+            /* Record [p1_tail_4, ref1[0..14]] followed by [p1_tail_4, ref1[0]] so lookup proposes ref1[1..14] verbatim! */
+            std::vector<int32_t> hist;
+            hist.insert(hist.end(), p1.end() - 4, p1.end());
+            hist.insert(hist.end(), ref1.begin(), ref1.begin() + 15);
+            hist.push_back((int32_t)(V - 1u));
+            hist.insert(hist.end(), p1.end() - 4, p1.end());
+            hist.push_back(ref1[0]);
+            backend->suffix_observe_slot(slot, 0, hist.data(), (uint32_t)hist.size());
+        };
+
+        SamplingParams greedy_sp{};
+
+        /* 29A-1: spec_step_slot0_ex(..., ignore_eos=false) truncates right at EOS & rolls back to exact pre-EOS state */
+        backend->reset_session(0u);
+        assert(backend->set_session_pages(0u, pages0.data(), (uint32_t)pages0.size()));
+        int32_t first_tok = -1;
+        assert(backend->prefill_chunk(0u, p1.data(), P_LEN, true, &greedy_sp, &first_tok, false));
+        assert(first_tok == ref1[0]);
+        seed_exact_suffix(0u);
+
+        std::vector<int32_t> em_stop;
+        uint64_t sd = 0ull, sa = 0ull;
+        assert(backend->spec_step_slot0_ex(first_tok, 16u, false, false, em_stop, &sd, &sa, &greedy_sp, /*ignore_eos=*/false));
+        assert(em_stop.size() == eos_idx);
+        assert(em_stop.back() == eos_tok);
+        for (uint32_t i = 0u; i < eos_idx; ++i) assert(em_stop[i] == ref1[1u + i]);
+        assert(backend->session_pos(0u) == P_LEN + eos_idx);
+
+        /* Verify exact pre-EOS state rollback via snapshot restore + continuation past EOS */
+        BackendSnapshot snap = backend->alloc_snapshot();
+        assert(snap != nullptr);
+        assert(backend->save_snapshot(0u, snap));
+        backend->reset_session(1u);
+        for (uint32_t p = 0u; p < 16u; ++p) assert(backend->copy_kv_page(pages1[p], pages0[p]));
+        assert(backend->set_session_pages(1u, pages1.data(), (uint32_t)pages1.size()));
+        assert(backend->restore_snapshot(1u, snap, P_LEN + eos_idx));
+        int32_t cont_tok = -1;
+        std::vector<int32_t> tail_in = { eos_tok };
+        tail_in.insert(tail_in.end(), follow_up, follow_up + 5);
+        assert(backend->prefill_chunk(1u, tail_in.data(), (uint32_t)tail_in.size(), true, &greedy_sp, &cont_tok, false));
+        assert(cont_tok == ref_turn2[0]);
+        for (uint32_t t = 1u; t < 8u; ++t) {
+            const uint32_t s1 = 1u;
+            int32_t nt = -1;
+            assert(backend->decode_batch(1u, &s1, &cont_tok, &greedy_sp, &nt));
+            assert(nt == ref_turn2[t]);
+            cont_tok = nt;
+        }
+        backend->free_snapshot(snap);
+
+        /* 29A-2: spec_step_slot0_ex(..., ignore_eos=true) does NOT truncate at EOS and emits past EOS! */
+        backend->reset_session(0u);
+        assert(backend->set_session_pages(0u, pages0.data(), (uint32_t)pages0.size()));
+        assert(backend->prefill_chunk(0u, p1.data(), P_LEN, true, &greedy_sp, &first_tok, false));
+        assert(first_tok == ref1[0]);
+        seed_exact_suffix(0u);
+
+        std::vector<int32_t> em_ign;
+        assert(backend->spec_step_slot0_ex(first_tok, 16u, false, false, em_ign, &sd, &sa, &greedy_sp, /*ignore_eos=*/true));
+        assert(em_ign.size() > eos_idx);
+        for (size_t i = 0u; i < em_ign.size(); ++i) assert(em_ign[i] == ref1[1u + i]);
+        assert(backend->session_pos(0u) == P_LEN + (uint32_t)em_ign.size());
+
+        /* 29B: Batched spec_step_batch_ex(BLOCK_SPEC, B=2) with mixed ignore_eos_mask = {0, 1} in ONE wave! */
+        backend->reset_session(0u);
+        backend->reset_session(1u);
+        assert(backend->set_session_pages(0u, pages0.data(), (uint32_t)pages0.size()));
+        assert(backend->set_session_pages(1u, pages1.data(), (uint32_t)pages1.size()));
+        int32_t ft0 = -1, ft1 = -1;
+        assert(backend->prefill_chunk(0u, p1.data(), P_LEN, true, &greedy_sp, &ft0, false));
+        assert(backend->prefill_chunk(1u, p1.data(), P_LEN, true, &greedy_sp, &ft1, false));
+        assert(ft0 == ref1[0] && ft1 == ref1[0]);
+        seed_exact_suffix(0u);
+        seed_exact_suffix(1u);
+
+        const uint32_t bslots[2]   = {0u, 1u};
+        const int32_t  bin_toks[2] = {ft0, ft1};
+        const uint32_t bmax[2]     = {8u, 8u};
+        const SamplingParams bsp[2] = {greedy_sp, greedy_sp};
+        const uint8_t  bmask[2]    = {0u, 1u};
+        int32_t  bout[16]{};
+        uint32_t bcnt[2]{};
+        BatchSpecResult bres{};
+        bres.out_tokens_stride8 = bout;
+        bres.out_counts         = bcnt;
+        assert(backend->spec_step_batch_ex(BatchSpecMode::BLOCK_SPEC, 2u, bslots, bin_toks, bmax, false, bres, bsp, bmask));
+        assert(bres.ran_block_verify);
+        if (eos_idx < 8u) {
+            assert(bcnt[0] == eos_idx);
+            assert(bout[eos_idx - 1u] == eos_tok);
+            assert(backend->session_pos(0u) == P_LEN + eos_idx);
+            assert(bcnt[1] > eos_idx);
+            for (uint32_t k = 0u; k < bcnt[1]; ++k) assert(bout[8u + k] == ref1[1u + k]);
+            assert(backend->session_pos(1u) == P_LEN + bcnt[1]);
+        }
+        assert(backend->lazy_graph_captures() == 0ull);
+        qwen4_engine_free(eng_df);
+    }
+
+    /* 29C: Full SparklesScheduler Multi-Turn MTP-3 EOS Warm-Slot / Prefix-Cache Hit + Mixed B=2 ignore_eos! */
+    {
+        Qwen4RuntimeOptions o_mtp{};
+        o_mtp.max_ctx        = 512u;
+        o_mtp.max_batch      = 4u;
+        o_mtp.prefill_chunk  = 256u;
+        o_mtp.kv_fp8         = true;
+        o_mtp.indexer_fp8    = true;
+        o_mtp.paged_kv       = true;
+        o_mtp.kv_pool_pages  = 160u;
+        o_mtp.gdn_state_bf16 = true;
+        o_mtp.suffix_spec    = false;
+        o_mtp.mtp_depth      = 3u;
+        o_mtp.use_cuda_graph = true;
+
+        Qwen4Engine* eng_mtp = sm.create_engine(o_mtp);
+        assert(eng_mtp != nullptr);
+        double warm_ms = 0.0;
+        assert(qwen4_engine_warmup_serving_graphs(eng_mtp, &warm_ms));
+        assert(qwen4_engine_lazy_graph_captures(eng_mtp) == 0ull);
+
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 256u;
+        scfg.mixed_prefill_quantum  = 64u;
+        scfg.max_prefix_checkpoints = 8u;
+        SparklesScheduler sched(make_qwen4_backend_view(eng_mtp), scfg);
+
+        auto collect_with_reason = [](const std::shared_ptr<RequestHandle>& h,
+                                      uint32_t* out_cached,
+                                      std::string* out_reason) {
+            std::vector<int32_t> toks;
+            TokenEvent ev{};
+            while (h->pop_event(ev)) {
+                if (ev.is_token) toks.push_back(ev.token_id);
+                if (ev.finished) {
+                    if (out_cached) *out_cached = ev.cached_tokens;
+                    if (out_reason) *out_reason = ev.finish_reason;
+                    break;
+                }
+            }
+            return toks;
+        };
+
+        /* Turn 1 (ignore_eos=false): MTP-3 stops cleanly at EOS with exact_eos_end == true */
+        RequestSpec r_t1{};
+        r_t1.prompt_tokens = p1;
+        r_t1.max_tokens    = GEN_N;
+        r_t1.ignore_eos    = false;
+        auto h_t1 = sched.submit(r_t1);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t t1_cached = 0u;
+        std::string t1_reason;
+        const std::vector<int32_t> t1_toks = collect_with_reason(h_t1, &t1_cached, &t1_reason);
+        assert(t1_reason == "stop");
+        assert(t1_toks.size() == eos_idx);
+        for (uint32_t i = 0u; i < eos_idx; ++i) assert(t1_toks[i] == ref1[i]);
+
+        /* Turn 2: Full-turn prompt [p1, ref1[0..eos_idx], follow_up] hits warm slot / prefix cache at P_LEN + eos_idx! */
+        RequestSpec r_t2{};
+        r_t2.prompt_tokens = turn2_prompt;
+        r_t2.max_tokens    = 8u;
+        r_t2.ignore_eos    = true;
+        auto h_t2 = sched.submit(r_t2);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t t2_cached = 0u;
+        std::string t2_reason;
+        const std::vector<int32_t> t2_toks = collect_with_reason(h_t2, &t2_cached, &t2_reason);
+        assert(t2_reason == "length");
+        assert(t2_cached == P_LEN + eos_idx);
+        assert(t2_toks == ref_turn2);
+
+        /* Turn 3 (ignore_eos=true): solo MTP-3 generates full GEN_N tokens past EOS bit-exact! */
+        RequestSpec r_t3{};
+        r_t3.prompt_tokens = p1;
+        r_t3.max_tokens    = GEN_N;
+        r_t3.ignore_eos    = true;
+        auto h_t3 = sched.submit(r_t3);
+        while (sched.has_pending_work()) sched.step_once();
+        std::string t3_reason;
+        const std::vector<int32_t> t3_toks = collect_with_reason(h_t3, nullptr, &t3_reason);
+        assert(t3_reason == "length");
+        assert(t3_toks == ref1);
+
+        /* Turn 4 (Concurrent B=2 Batched MTP-3 with mixed ignore_eos={false, true} in the same wave!) */
+        const uint64_t bmtp_before = sched.stats().spec_batch_mtp_steps;
+        RequestSpec r_b0{}, r_b1{};
+        r_b0.prompt_tokens = p1;
+        r_b0.max_tokens    = GEN_N;
+        r_b0.ignore_eos    = false;
+        r_b1.prompt_tokens = p2;
+        r_b1.max_tokens    = GEN_N;
+        r_b1.ignore_eos    = true;
+        auto h_b0 = sched.submit(r_b0);
+        auto h_b1 = sched.submit(r_b1);
+        while (sched.has_pending_work()) sched.step_once();
+        std::string r0_reason, r1_reason;
+        const std::vector<int32_t> b0_toks = collect_with_reason(h_b0, nullptr, &r0_reason);
+        const std::vector<int32_t> b1_toks = collect_with_reason(h_b1, nullptr, &r1_reason);
+        assert(r0_reason == "stop");
+        assert(b0_toks.size() == eos_idx);
+        for (uint32_t i = 0u; i < eos_idx; ++i) assert(b0_toks[i] == ref1[i]);
+        assert(r1_reason == "length");
+        assert(b1_toks == ref2);
+        assert(sched.stats().spec_batch_mtp_steps > bmtp_before);
+        assert(qwen4_engine_lazy_graph_captures(eng_mtp) == 0ull);
+        qwen4_engine_free(eng_mtp);
+    }
+
+    printf("  PASS (29A Tree/Suffix pre-EOS truncation & snapshot parity; 29B B=2 mixed ignore_eos_mask={0,1}; "
+           "29C MTP-3 Turn-2 full cached=%u & B=2 mixed ignore_eos parity; 0 lazy caps!)\n",
+           P_LEN + eos_idx);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -6220,6 +6576,7 @@ int main(int argc, char** argv) {
     test_batch32_mtp23_coverage_and_parity();
     test_adaptive_batch_mtp_and_dynamic_draft_vocab();
     test_sprint19_k1_shared_qsa_verify_and_adaptive_unfreezing();
+    test_qwen4_transactional_eos_truncation_and_ignore_eos();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

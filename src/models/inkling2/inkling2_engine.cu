@@ -89,8 +89,51 @@ struct SafetensorsReader {
     uint64_t data_base = 0ull;
     std::unordered_map<std::string, TensorMeta> index;
 
+    static bool keep_page_cache_enabled() {
+        static const bool keep = []() {
+            const char* env = std::getenv("SPARKLES_INKLING2_KEEP_PAGE_CACHE");
+            return env && env[0] == '1';
+        }();
+        return keep;
+    }
+
+    void evict_page_cache_range(uint64_t file_offset, size_t nbytes) const {
+#if defined(POSIX_FADV_DONTNEED)
+        if (keep_page_cache_enabled() || fd < 0 || nbytes < 65536u) return;
+        static const uint64_t kPageSize = []() -> uint64_t {
+            long ps = ::sysconf(_SC_PAGESIZE);
+            return (ps > 0) ? static_cast<uint64_t>(ps) : 4096ull;
+        }();
+        const uint64_t start = (file_offset + kPageSize - 1ull) & ~(kPageSize - 1ull);
+        const uint64_t end   = (file_offset + (uint64_t)nbytes) & ~(kPageSize - 1ull);
+        if (end > start) {
+            (void)::posix_fadvise(fd, static_cast<off_t>(start),
+                                  static_cast<off_t>(end - start), POSIX_FADV_DONTNEED);
+        }
+#else
+        (void)file_offset;
+        (void)nbytes;
+#endif
+    }
+
+    void evict_page_cache() const {
+#if defined(POSIX_FADV_DONTNEED)
+        if (!keep_page_cache_enabled() && fd >= 0) {
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#endif
+    }
+
+    void close_file() {
+        if (fd >= 0) {
+            evict_page_cache();
+            ::close(fd);
+            fd = -1;
+        }
+    }
+
     ~SafetensorsReader() {
-        if (fd >= 0) ::close(fd);
+        close_file();
     }
 
     bool open_file(const std::string& path) {
@@ -148,6 +191,7 @@ struct SafetensorsReader {
             if (r <= 0) return false;
             done += (size_t)r;
         }
+        evict_page_cache_range(data_base + offset, nbytes);
         return true;
     }
 
@@ -276,7 +320,7 @@ struct Slot0GreedyOut {
 /* Binary disk checkpoint header for --kv-disk-dir (INK2SKV1, 32 bytes little-endian) */
 struct Ink2DiskPayloadHeader {
     char     magic[8];     /* "INK2SKV1" */
-    uint32_t version;      /* 1 */
+    uint32_t version;      /* 2 (dynamic pos-sized DSpark snapshot) */
     uint32_t token_len;
     uint64_t fingerprint;
     uint32_t num_pages;
@@ -343,10 +387,10 @@ struct Inkling2StateSnapshot {
     __nv_bfloat16* d_swa_v        = nullptr; /* [40 * 1024 * 8 * 128] BF16 (when !kv_fp8) */
     __nv_fp8_e4m3* d_swa_k_fp8    = nullptr; /* [40 * 1024 * 8 * 128] FP8  (when kv_fp8) */
     __nv_fp8_e4m3* d_swa_v_fp8    = nullptr; /* [40 * 1024 * 8 * 128] FP8  (when kv_fp8) */
-    __half*        d_swa_k_scale  = nullptr; /* [40 * 1024 * 8 * 4] FP16 g32 (when kv_fp8) */
-    __half*        d_swa_v_scale  = nullptr; /* [40 * 1024 * 8 * 4] FP16 g32 (when kv_fp8) */
-    void*          d_dspark_state = nullptr; /* optional DSpark slot snapshot (device buf) */
-    size_t         dspark_bytes   = 0u;
+    __half*              d_swa_k_scale  = nullptr; /* [40 * 1024 * 8 * 4] FP16 g32 (when kv_fp8) */
+    __half*              d_swa_v_scale  = nullptr; /* [40 * 1024 * 8 * 4] FP16 g32 (when kv_fp8) */
+    std::vector<uint8_t> h_dspark_state;           /* dynamic actual-pos DSpark slot snapshot (host RAM) */
+    uint32_t             dspark_kv_len  = 0u;      /* pos encoded inside h_dspark_state */
 };
 
 struct Inkling2Engine {
@@ -2634,6 +2678,7 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
         }
     }
     free_quant_stage();
+    st.evict_page_cache();
 
     /* KV Cache Pool (8 full layers paged) & Sliding-Window Rings (40 sliding layers) */
     eng->max_pages_per_seq = (eng->opts.max_ctx + INK2_KV_PAGE_TOKENS - 1u) / INK2_KV_PAGE_TOKENS;
@@ -3025,6 +3070,8 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
         }
         eng->gpu_alloc_bytes.fetch_add(inkling2_vision_vram_bytes(eng->vision), std::memory_order_relaxed);
     }
+    /* Evict model-00001-of-00001.safetensors (LLM + vision pages) from Linux page cache. */
+    st.close_file();
 
     eng->warm_lazy_kernels_for_capture();
     cudaStreamSynchronize(eng->stream);
@@ -3450,7 +3497,9 @@ size_t inkling2_engine_snapshot_bytes(const Inkling2Engine* eng) {
         total += 2u * swa_elems * sizeof(__nv_bfloat16);
     }
     if (eng && eng->dspark) {
-        total += inkling2::dspark_snapshot_bytes(eng->dspark);
+        /* DSpark Layer-1 KV is stored dynamically by actual saved_pos in host RAM;
+         * only report the tiny fixed metadata overhead here (0 GPU bytes preallocated). */
+        total += inkling2::dspark_snapshot_bytes_for_pos(eng->dspark, 0u);
     }
     return total;
 }
@@ -3482,13 +3531,6 @@ Inkling2StateSnapshot* inkling2_engine_alloc_snapshot(Inkling2Engine* eng) {
             return nullptr;
         }
     }
-    if (eng && eng->dspark) {
-        snap->dspark_bytes = inkling2::dspark_snapshot_bytes(eng->dspark);
-        if (snap->dspark_bytes > 0u && cudaMalloc(&snap->d_dspark_state, snap->dspark_bytes) != cudaSuccess) {
-            inkling2_engine_free_snapshot(snap);
-            return nullptr;
-        }
-    }
     return snap;
 }
 
@@ -3501,7 +3543,6 @@ void inkling2_engine_free_snapshot(Inkling2StateSnapshot* snap) {
     if (snap->d_swa_v_fp8)    cudaFree(snap->d_swa_v_fp8);
     if (snap->d_swa_k_scale)  cudaFree(snap->d_swa_k_scale);
     if (snap->d_swa_v_scale)  cudaFree(snap->d_swa_v_scale);
-    if (snap->d_dspark_state) cudaFree(snap->d_dspark_state);
     delete snap;
 }
 
@@ -3572,15 +3613,34 @@ bool inkling2_engine_save_snapshot(Inkling2Engine* eng, uint32_t sess, Inkling2S
             }
         }
     }
-    const bool dspark_ok = (eng->dspark != nullptr && snap->d_dspark_state != nullptr &&
+    const bool dspark_ok = (eng->dspark != nullptr &&
                             eng->dspark_slot_valid[sess] &&
                             eng->dspark_slot_pos[sess] == pos);
-    snap->has_dspark = dspark_ok;
+    snap->has_dspark    = false;
+    snap->dspark_kv_len = 0u;
     if (dspark_ok) {
-        if (!inkling2::dspark_save_slot_snapshot(eng->dspark, sess, snap->d_dspark_state, eng->stream)) {
-            snap->has_dspark = false;
+        const size_t need_bytes = inkling2::dspark_snapshot_bytes_for_pos(eng->dspark, pos);
+        constexpr size_t kShrinkThresh = (16ULL << 20);
+        try {
+            if (snap->h_dspark_state.capacity() > kShrinkThresh &&
+                need_bytes < (snap->h_dspark_state.capacity() / 2u)) {
+                std::vector<uint8_t>().swap(snap->h_dspark_state);
+            }
+            snap->h_dspark_state.resize(need_bytes);
+        } catch (...) {
+            snap->h_dspark_state.clear();
             return false;
         }
+        if (!inkling2::dspark_save_slot_snapshot_pos(
+                eng->dspark, sess, pos, snap->h_dspark_state.data(), eng->stream)) {
+            snap->h_dspark_state.clear();
+            return false;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+        snap->dspark_kv_len = pos;
+        snap->has_dspark    = true;
+    } else if (!snap->h_dspark_state.empty()) {
+        std::vector<uint8_t>().swap(snap->h_dspark_state);
     }
     return true;
 }
@@ -3667,9 +3727,12 @@ bool inkling2_engine_restore_snapshot(Inkling2Engine* eng, uint32_t sess,
         }
     }
     if (eng->dspark) {
-        if (snap->has_dspark && snap->d_dspark_state != nullptr) {
-            if (!inkling2::dspark_restore_slot_snapshot(
-                    eng->dspark, sess, snap->d_dspark_state, (int32_t)restored_pos, eng->stream)) {
+        if (snap->has_dspark && !snap->h_dspark_state.empty() &&
+            snap->dspark_kv_len == restored_pos &&
+            snap->h_dspark_state.size() == inkling2::dspark_snapshot_bytes_for_pos(eng->dspark, snap->dspark_kv_len)) {
+            if (!inkling2::dspark_restore_slot_snapshot_pos(
+                    eng->dspark, sess, snap->dspark_kv_len,
+                    snap->h_dspark_state.data(), (int32_t)restored_pos, eng->stream)) {
                 eng->dspark_slot_valid[sess] = false;
                 return false;
             }
@@ -3690,7 +3753,7 @@ uint64_t inkling2_engine_snapshot_fingerprint(const Inkling2Engine* eng) {
     if (!eng || !eng->opts.paged_kv) return 0ull;
     uint64_t h = 14695981039346656037ULL;
     h = fnv1a_mix_bytes(h, "INK2SKV1", 8u);
-    h = fnv1a_mix_u64(h, 1ull); /* version = 1 */
+    h = fnv1a_mix_u64(h, 2ull); /* version = 2 (dynamic pos-sized DSpark snapshot) */
     h = fnv1a_mix_u64(h, eng->weight_identity_hash);
     h = fnv1a_mix_u64(h, (uint64_t)eng->opts.dense_mode);
     h = fnv1a_mix_u64(h, eng->opts.kv_fp8 ? 32ull : 0ull); /* FP8 group-32 vs BF16 */
@@ -3702,7 +3765,6 @@ uint64_t inkling2_engine_snapshot_fingerprint(const Inkling2Engine* eng) {
     h = fnv1a_mix_u64(h, (uint64_t)INK2_KV_PAGE_TOKENS);
     h = fnv1a_mix_u64(h, (uint64_t)INK2_N_FULL_LOGICAL);
     h = fnv1a_mix_u64(h, (uint64_t)INK2_N_SWA_LOGICAL);
-    h = fnv1a_mix_u64(h, has_ds ? (uint64_t)std::max(eng->opts.max_ctx, 1024u) : 0ull);
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
@@ -3735,8 +3797,12 @@ bool inkling2_engine_serialize_checkpoint(Inkling2Engine* eng,
     if (!validate_unique_pages(pages, num_pages, eng->kv_pool_pages)) return false;
 
     const bool kv_fp8 = eng->opts.kv_fp8;
+    const size_t expected_dspark_b = eng->dspark
+        ? inkling2::dspark_snapshot_bytes_for_pos(eng->dspark, token_len) : 0u;
     const bool has_dspark = (snap->has_dspark && eng->dspark != nullptr &&
-                             snap->d_dspark_state != nullptr && snap->dspark_bytes > 0u);
+                             snap->dspark_kv_len == token_len &&
+                             snap->h_dspark_state.size() == expected_dspark_b &&
+                             expected_dspark_b > 0u);
 
     const size_t sconv_bytes  = (size_t)SCONV_SLOT_FLOATS * sizeof(float);
     const size_t swa_heads    = (size_t)INK2_N_SWA_LOGICAL * INK2_SWA_WINDOW * INK2_HKV;
@@ -3745,7 +3811,7 @@ bool inkling2_engine_serialize_checkpoint(Inkling2Engine* eng,
     const size_t swa_kv_b     = kv_fp8 ? (swa_elems * sizeof(__nv_fp8_e4m3)) : (swa_elems * sizeof(__nv_bfloat16));
     const size_t swa_sc_b     = kv_fp8 ? (swa_scales * sizeof(__half)) : 0u;
     const size_t swa_total_b  = 2u * swa_kv_b + 2u * swa_sc_b;
-    const size_t dspark_b     = has_dspark ? snap->dspark_bytes : 0u;
+    const size_t dspark_b     = has_dspark ? snap->h_dspark_state.size() : 0u;
 
     const size_t pg_heads     = (size_t)INK2_N_FULL_LOGICAL * INK2_KV_PAGE_TOKENS * INK2_HKV;
     const size_t pg_scales    = pg_heads * 4u;
@@ -3765,7 +3831,7 @@ bool inkling2_engine_serialize_checkpoint(Inkling2Engine* eng,
 
     Ink2DiskPayloadHeader hdr{};
     std::memcpy(hdr.magic, "INK2SKV1", 8u);
-    hdr.version     = 1u;
+    hdr.version     = 2u;
     hdr.token_len   = token_len;
     hdr.fingerprint = inkling2_engine_snapshot_fingerprint(eng);
     hdr.num_pages   = num_pages;
@@ -3812,9 +3878,9 @@ bool inkling2_engine_serialize_checkpoint(Inkling2Engine* eng,
         }
     }
 
-    /* 3. Optional DSpark slot snapshot */
+    /* 3. Optional dynamic pos-sized DSpark slot snapshot (host RAM -> payload) */
     if (has_dspark) {
-        CUDA_CHECK(cudaMemcpyAsync(dst + off, snap->d_dspark_state, dspark_b, cudaMemcpyDeviceToHost, eng->stream));
+        std::memcpy(dst + off, snap->h_dspark_state.data(), dspark_b);
         off += dspark_b;
     }
 
@@ -3877,13 +3943,11 @@ bool inkling2_engine_deserialize_checkpoint(Inkling2Engine* eng,
     Ink2DiskPayloadHeader hdr{};
     std::memcpy(&hdr, payload, sizeof(hdr));
     if (std::memcmp(hdr.magic, "INK2SKV1", 8u) != 0) return false;
-    if (hdr.version != 1u || hdr.reserved != 0u) return false;
+    if (hdr.version != 2u || hdr.reserved != 0u) return false;
     if (hdr.fingerprint != inkling2_engine_snapshot_fingerprint(eng)) return false;
     if (hdr.kv_fp8 != (eng->opts.kv_fp8 ? 1u : 0u) || dst_snap->kv_fp8 != eng->opts.kv_fp8) return false;
     if (hdr.has_dspark > 1u) return false;
-    if (hdr.has_dspark == 1u &&
-        (!eng->dspark || !dst_snap->d_dspark_state ||
-         dst_snap->dspark_bytes != inkling2::dspark_snapshot_bytes(eng->dspark))) {
+    if (hdr.has_dspark == 1u && !eng->dspark) {
         return false;
     }
     if (hdr.token_len == 0u || hdr.token_len >= eng->opts.max_ctx || hdr.token_len != expected_token_len) {
@@ -3901,7 +3965,8 @@ bool inkling2_engine_deserialize_checkpoint(Inkling2Engine* eng,
     const size_t swa_kv_b     = kv_fp8 ? (swa_elems * sizeof(__nv_fp8_e4m3)) : (swa_elems * sizeof(__nv_bfloat16));
     const size_t swa_sc_b     = kv_fp8 ? (swa_scales * sizeof(__half)) : 0u;
     const size_t swa_total_b  = 2u * swa_kv_b + 2u * swa_sc_b;
-    const size_t dspark_b     = (hdr.has_dspark == 1u) ? dst_snap->dspark_bytes : 0u;
+    const size_t dspark_b     = (hdr.has_dspark == 1u)
+        ? inkling2::dspark_snapshot_bytes_for_pos(eng->dspark, hdr.token_len) : 0u;
 
     const size_t pg_heads     = (size_t)INK2_N_FULL_LOGICAL * INK2_KV_PAGE_TOKENS * INK2_HKV;
     const size_t pg_scales    = pg_heads * 4u;
@@ -3931,10 +3996,26 @@ bool inkling2_engine_deserialize_checkpoint(Inkling2Engine* eng,
     }
 
     if (hdr.has_dspark == 1u) {
-        CUDA_CHECK(cudaMemcpyAsync(dst_snap->d_dspark_state, src, dspark_b, cudaMemcpyHostToDevice, eng->stream));
+        constexpr size_t kShrinkThresh = (16ULL << 20);
+        try {
+            if (dst_snap->h_dspark_state.capacity() > kShrinkThresh &&
+                dspark_b < (dst_snap->h_dspark_state.capacity() / 2u)) {
+                std::vector<uint8_t>().swap(dst_snap->h_dspark_state);
+            }
+            dst_snap->h_dspark_state.resize(dspark_b);
+        } catch (...) {
+            dst_snap->h_dspark_state.clear();
+            dst_snap->dspark_kv_len = 0u;
+            dst_snap->has_dspark = false;
+            return false;
+        }
+        std::memcpy(dst_snap->h_dspark_state.data(), src, dspark_b);
         src += dspark_b;
+        dst_snap->dspark_kv_len = hdr.token_len;
         dst_snap->has_dspark = true;
     } else {
+        std::vector<uint8_t>().swap(dst_snap->h_dspark_state);
+        dst_snap->dspark_kv_len = 0u;
         dst_snap->has_dspark = false;
     }
 
@@ -4069,6 +4150,232 @@ bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
             CUDA_CHECK(cudaStreamSynchronize(eng->stream));
             eng->observe_slot_draft_vocab_output(sess, next_token_out, 1u);
         }
+    }
+    return true;
+}
+
+/* Exact FP32 target-token log-softmax kernel (1 block/row, 256 threads, zero local/stack spill).
+ * Handles unaligned odd rows safely since INK2_VOCAB_UNPADDED = 200058 is not a multiple of 4. */
+__global__ void __launch_bounds__(256) k_ink2_rows_target_logprob_fp32(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ targets,
+    float* __restrict__ out_lp,
+    uint32_t rows,
+    uint32_t vocab)
+{
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    const int32_t tgt = targets[r];
+    if (tgt < 0 || (uint32_t)tgt >= vocab) {
+        if (threadIdx.x == 0u) out_lp[r] = __int_as_float(0x7fc00000);
+        return;
+    }
+
+    const float* row = logits + (size_t)r * (size_t)vocab;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    float local_max = -INFINITY;
+    const uint32_t v4 = vocab >> 2;
+    const bool aligned4 = (((uintptr_t)row & 15u) == 0u);
+    if (aligned4) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (uint32_t i = tid; i < v4; i += 256u) {
+            const float4 v = row4[i];
+            local_max = fmaxf(local_max, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        }
+        for (uint32_t i = (v4 << 2) + tid; i < vocab; i += 256u) {
+            local_max = fmaxf(local_max, row[i]);
+        }
+    } else {
+        for (uint32_t i = tid; i < vocab; i += 256u) {
+            local_max = fmaxf(local_max, row[i]);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+    }
+
+    __shared__ float smem_max[8];
+    __shared__ float smem_sum[8];
+    if (lane == 0u) smem_max[warp] = local_max;
+    __syncthreads();
+
+    if (warp == 0u) {
+        float wmax = (lane < 8u) ? smem_max[lane] : -INFINITY;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            wmax = fmaxf(wmax, __shfl_xor_sync(0xFFFFFFFFu, wmax, off));
+        }
+        if (lane == 0u) smem_max[0] = wmax;
+    }
+    __syncthreads();
+    const float row_max = smem_max[0];
+
+    float local_sum = 0.0f;
+    if (aligned4) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (uint32_t i = tid; i < v4; i += 256u) {
+            const float4 v = row4[i];
+            local_sum += expf(v.x - row_max) + expf(v.y - row_max) +
+                         expf(v.z - row_max) + expf(v.w - row_max);
+        }
+        for (uint32_t i = (v4 << 2) + tid; i < vocab; i += 256u) {
+            local_sum += expf(row[i] - row_max);
+        }
+    } else {
+        for (uint32_t i = tid; i < vocab; i += 256u) {
+            local_sum += expf(row[i] - row_max);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, off);
+    }
+
+    if (lane == 0u) smem_sum[warp] = local_sum;
+    __syncthreads();
+
+    if (warp == 0u) {
+        float wsum = (lane < 8u) ? smem_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
+        }
+        if (lane == 0u) {
+            const float tgt_logit = row[(uint32_t)tgt];
+            out_lp[r] = (tgt_logit - row_max) - logf(wsum);
+        }
+    }
+}
+
+bool inkling2_engine_prefill_chunk_logprobs(Inkling2Engine* eng,
+                                            uint32_t sess,
+                                            const int32_t* tokens,
+                                            uint32_t T,
+                                            const int32_t* target_next_tokens,
+                                            float* out_logprobs,
+                                            bool compute_next_token,
+                                            const Inkling2SamplingParams* sampling,
+                                            int32_t* next_token_out,
+                                            float* out_next_token_logprob) {
+    if (!eng || sess >= eng->opts.max_batch || T == 0u || !tokens) return false;
+    eng->observe_slot_draft_vocab_prompt(sess, tokens, T);
+    uint32_t offset = 0u;
+    const uint32_t chunk_cap  = std::min(eng->opts.prefill_chunk, eng->max_M);
+    const uint32_t logits_cap = std::max(1u, eng->max_logits_M);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    while (offset < T) {
+        const uint32_t chunk = std::min(T - offset, chunk_cap);
+        const bool is_last_chunk = (offset + chunk == T);
+        const uint32_t start_pos = eng->h_session_pos[sess];
+        if (start_pos + chunk > eng->opts.max_ctx) return false;
+        if (!eng->ensure_session_kv_mapped(sess, start_pos + chunk, eng->stream)) return false;
+
+        std::vector<uint32_t> h_pos(chunk);
+        std::vector<uint32_t> h_slots(chunk, sess);
+        for (uint32_t i = 0u; i < chunk; ++i) h_pos[i] = start_pos + i;
+
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_tok_in, tokens + offset, chunk * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_pos_in, h_pos.data(), chunk * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_slot_in, h_slots.data(), chunk * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
+
+        const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
+        if (!eng->forward_trunk(chunk, /*is_prefill=*/true, sess, start_pos, eng->d_slot_in, eng->d_pos_in,
+                                false, /*verify_B=*/0u, /*record_taps=*/false, /*pack_taps=*/false,
+                                0u, 0u, 0u, 0u, steer_prefill, nullptr, 0u, 0u)) {
+            return false;
+        }
+        eng->h_session_pos[sess] = start_pos + chunk;
+        if (eng->dspark) eng->dspark_slot_valid[sess] = false;
+
+        for (uint32_t r0 = 0u; r0 < chunk; r0 += logits_cap) {
+            const uint32_t mb = std::min(logits_cap, chunk - r0);
+            const bool is_last_tile = is_last_chunk && (r0 + mb == chunk);
+            bool any_target = false;
+            if (target_next_tokens && out_logprobs) {
+                for (uint32_t j = 0u; j < mb; ++j) {
+                    if (target_next_tokens[offset + r0 + j] >= 0) {
+                        any_target = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!any_target) {
+                if (out_logprobs) {
+                    for (uint32_t j = 0u; j < mb; ++j) out_logprobs[offset + r0 + j] = qnan;
+                }
+                if (is_last_tile && compute_next_token) {
+                    const __nv_bfloat16* last_h = eng->d_h_next + (size_t)(chunk - 1u) * INK2_H;
+                    if (!eng->gemm_unembed_f32(last_h, eng->d_logits, 1u)) return false;
+                    launch_logit_softcap(eng->d_logits, 1u, INK2_VOCAB_UNPADDED, eng->stream);
+                    eng->h_sample_params_pin[0] = eng->make_gpu_sampling_param(sess, sampling, 1ull);
+                    CUDA_CHECK(cudaMemcpyAsync(eng->d_sample_params, eng->h_sample_params_pin,
+                                               sizeof(Ink2GpuSamplingParam), cudaMemcpyHostToDevice, eng->stream));
+                    launch_sample_logits_gpu(eng->d_logits, eng->d_sample_params,
+                                             eng->d_presence_bits, INK2_PRESENCE_WORDS,
+                                             eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED,
+                                             /*apply_softcap=*/false, /*mark_presence=*/true, eng->stream);
+                    int32_t tok = 0;
+                    float next_lp = qnan;
+                    if (out_next_token_logprob) {
+                        k_ink2_rows_target_logprob_fp32<<<1u, 256u, 0, eng->stream>>>(
+                            eng->d_logits, eng->d_tok_out, eng->d_argmax_v, 1u, INK2_VOCAB_UNPADDED);
+                        CUDA_CHECK(cudaMemcpyAsync(&next_lp, eng->d_argmax_v, sizeof(float),
+                                                   cudaMemcpyDeviceToHost, eng->stream));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(&tok, eng->d_tok_out, sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, eng->stream));
+                    CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+                    if (next_token_out) *next_token_out = tok;
+                    if (out_next_token_logprob) *out_next_token_logprob = next_lp;
+                    eng->observe_slot_draft_vocab_output(sess, &tok, 1u);
+                }
+                continue;
+            }
+
+            if (!eng->gemm_unembed_f32(eng->d_h_next + (size_t)r0 * INK2_H, eng->d_logits, mb)) return false;
+            launch_logit_softcap(eng->d_logits, mb, INK2_VOCAB_UNPADDED, eng->stream);
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_tok_in, target_next_tokens + offset + r0,
+                                       (size_t)mb * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
+            k_ink2_rows_target_logprob_fp32<<<mb, 256u, 0, eng->stream>>>(
+                eng->d_logits, eng->d_tok_in, eng->d_argmax_v, mb, INK2_VOCAB_UNPADDED);
+            CUDA_CHECK(cudaMemcpyAsync(out_logprobs + offset + r0, eng->d_argmax_v,
+                                       (size_t)mb * sizeof(float), cudaMemcpyDeviceToHost, eng->stream));
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+
+            if (is_last_tile && compute_next_token) {
+                const float* d_last_row = eng->d_logits + (size_t)(mb - 1u) * INK2_VOCAB_UNPADDED;
+                eng->h_sample_params_pin[0] = eng->make_gpu_sampling_param(sess, sampling, 1ull);
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_sample_params, eng->h_sample_params_pin,
+                                           sizeof(Ink2GpuSamplingParam), cudaMemcpyHostToDevice, eng->stream));
+                launch_sample_logits_gpu(d_last_row, eng->d_sample_params,
+                                         eng->d_presence_bits, INK2_PRESENCE_WORDS,
+                                         eng->d_tok_out, 1u, INK2_VOCAB_UNPADDED,
+                                         /*apply_softcap=*/false, /*mark_presence=*/true, eng->stream);
+                int32_t tok = 0;
+                float next_lp = qnan;
+                if (out_next_token_logprob) {
+                    k_ink2_rows_target_logprob_fp32<<<1u, 256u, 0, eng->stream>>>(
+                        d_last_row, eng->d_tok_out, eng->d_argmax_v, 1u, INK2_VOCAB_UNPADDED);
+                    CUDA_CHECK(cudaMemcpyAsync(&next_lp, eng->d_argmax_v, sizeof(float),
+                                               cudaMemcpyDeviceToHost, eng->stream));
+                }
+                CUDA_CHECK(cudaMemcpyAsync(&tok, eng->d_tok_out, sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, eng->stream));
+                CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+                if (next_token_out) *next_token_out = tok;
+                if (out_next_token_logprob) *out_next_token_logprob = next_lp;
+                eng->observe_slot_draft_vocab_output(sess, &tok, 1u);
+            }
+        }
+        offset += chunk;
     }
     return true;
 }
@@ -4437,7 +4744,8 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                                      const Inkling2SamplingParams* sampling,
                                      double* out_draft_ms,
                                      double* out_verify_ms,
-                                     bool allow_block_spec) {
+                                     bool allow_block_spec,
+                                     bool ignore_eos) {
     if (!eng || !out_tokens_16 || !out_count || max_emit == 0u) return false;
     if (out_drafted)   *out_drafted   = 0ull;
     if (out_accepted)  *out_accepted  = 0ull;
@@ -4453,8 +4761,9 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
     /* Ensure slot-0 SuffixIndex contains cur_tok at pos0 before lookup */
     eng->observe_slot_suffix_cur(0u, pos0, cur_tok);
 
-    const uint32_t slot0        = 0u;
-    const int32_t  pos0_i32     = (int32_t)pos0;
+    const uint32_t slot0              = 0u;
+    const uint32_t slot0_ignore_mask  = ignore_eos ? 1u : 0u;
+    const int32_t  pos0_i32           = (int32_t)pos0;
     const bool has_presence     = Inkling2Engine::has_presence_penalty(sampling);
     const bool is_greedy        = (!sampling || sampling->temperature <= 0.0f || sampling->top_k == 1u);
     const bool fast_greedy      = (is_greedy && !has_presence);
@@ -4500,7 +4809,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                     launch_spec_accept_greedy_k(eng->d_k16_draft_toks, 8u, eng->d_tok_out, eng->d_verify_max_emit,
                                                 eng->d_slot0_greedy_out->out_tokens, 16u,
                                                 eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                                1u, 8u, eng->stream);
+                                                1u, 8u, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
                     launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                                 eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                                 eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
@@ -4573,7 +4882,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                     launch_spec_accept_greedy_k(eng->d_k16_draft_toks, 16u, eng->d_tok_out, eng->d_k16_max_emit,
                                                 eng->d_slot0_greedy_out->out_tokens, 16u,
                                                 eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                                1u, 16u, eng->stream);
+                                                1u, 16u, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
                     launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                                 eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                                 eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
@@ -4654,7 +4963,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         launch_spec_accept_greedy_k(d_chained16, 16u, eng->d_tok_out, eng->d_k16_max_emit,
                                     eng->d_slot0_greedy_out->out_tokens, 16u,
                                     eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                    1u, 16u, eng->stream);
+                                    1u, 16u, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
         launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                     eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                     eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
@@ -4796,7 +5105,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         launch_spec_accept_greedy_k(eng->d_tok_in, 8u, eng->d_tok_out, eng->d_verify_max_emit,
                                     eng->d_slot0_greedy_out->out_tokens, 16u,
                                     eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                    1u, 8u, eng->stream);
+                                    1u, 8u, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
         launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                     eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                     eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
@@ -4815,7 +5124,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
                                      eng->d_slot0_greedy_out->out_tokens, 16u,
                                      eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
                                      1u, 8u, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream,
-                                     d_dists, dist_stride);
+                                     d_dists, dist_stride, INK2_EOS_ID, slot0_ignore_mask);
     }
     launch_sconv_commit_prefix_batch_k(eng->d_sconv, SCONV_SLOT_FLOATS, eng->d_sconv_verify_in,
                                        eng->max_verify_rows, eng->d_verify_slots,
@@ -4875,7 +5184,8 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                                      uint64_t* out_drafted,
                                      uint64_t* out_accepted,
                                      bool* out_ran_block_verify,
-                                     const Inkling2SamplingParams* sampling_params) {
+                                     const Inkling2SamplingParams* sampling_params,
+                                     const uint8_t* ignore_eos_mask) {
     if (!eng || B == 0u || B > eng->opts.max_batch || B > Inkling2Engine::MAX_VERIFY_SLOTS ||
         !slot_ids || !input_tokens || !out_tokens_stride8 || !out_counts) {
         return false;
@@ -5146,12 +5456,18 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
     if (!eng->run_verify_wave(B, K_ver, all_fast_greedy)) return false;
 
     /* 3. Zero-D2H GPU accept (greedy OR mixed stochastic+presence) -> sconv/SWA/DSpark commit -> 1 D2H copy! */
+    uint32_t batch_ignore_eos_mask = 0u;
+    if (ignore_eos_mask != nullptr) {
+        for (uint32_t b = 0u; b < B && b < 32u; ++b) {
+            if (ignore_eos_mask[b] != 0u) batch_ignore_eos_mask |= (1u << b);
+        }
+    }
     if (all_fast_greedy) {
         eng->clear_presence_batch_resets_gpu(B, slot_ids, sampling_params);
         launch_spec_accept_greedy_k(eng->d_verify_draft_stride8, 8u, eng->d_tok_out, eng->d_verify_max_emit,
                                     eng->d_verify_greedy_out->out_tokens, 8u,
                                     eng->d_verify_greedy_out->accept_lens, eng->d_verify_greedy_out->total_da,
-                                    B, K_ver, eng->stream);
+                                    B, K_ver, eng->stream, INK2_EOS_ID, batch_ignore_eos_mask);
         launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                     eng->d_verify_slots, eng->d_verify_greedy_out->out_tokens,
                                     eng->d_verify_greedy_out->accept_lens, 8u, B, INK2_VOCAB_UNPADDED, eng->stream);
@@ -5174,7 +5490,7 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
                                      eng->d_verify_greedy_out->out_tokens, 8u,
                                      eng->d_verify_greedy_out->accept_lens, eng->d_verify_greedy_out->total_da,
                                      B, K_ver, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream,
-                                     d_dists, dist_stride);
+                                     d_dists, dist_stride, INK2_EOS_ID, batch_ignore_eos_mask);
     }
 
     launch_sconv_commit_prefix_batch_k(eng->d_sconv, SCONV_SLOT_FLOATS, eng->d_sconv_verify_in,

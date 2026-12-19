@@ -436,7 +436,27 @@ bool dspark_commit_context_batch_k_device(
     const int32_t* d_start_positions,
     cudaStream_t stream);
 
-/* Prefix-cache snapshot support (works with host or device buffers via cudaMemcpyDefault). */
+/* Prefix-cache snapshot support (works with host or device buffers via cudaMemcpyDefault).
+ * Dynamic pos-sized API stores ONLY valid rows [0, min(pos, kv_slots)) per layer plus f_rnn
+ * and DSparkDeviceParams, avoiding full max_ctx allocation and VMM over-mapping. */
+size_t dspark_snapshot_bytes_for_pos(const DSparkState* st, uint32_t pos);
+
+bool dspark_save_slot_snapshot_pos(
+    const DSparkState* st,
+    uint32_t slot,
+    uint32_t pos,
+    void* dst_buf,
+    cudaStream_t stream);
+
+bool dspark_restore_slot_snapshot_pos(
+    DSparkState* st,
+    uint32_t slot,
+    uint32_t saved_pos,
+    const void* src_buf,
+    int32_t restored_pos,
+    cudaStream_t stream);
+
+/* Legacy full-max_ctx snapshot API (delegates to *_pos with pos = max_ctx). */
 size_t dspark_snapshot_bytes(const DSparkState* st);
 
 bool dspark_save_slot_snapshot(
