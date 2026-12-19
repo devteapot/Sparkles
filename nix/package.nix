@@ -44,7 +44,7 @@ backendStdenv.mkDerivation {
 
   # `all` builds server plus each enabled per-model standalone engine binary.
   buildFlags =
-    [ "server" ]
+    [ "server" "cli" ]
     ++ lib.optional enableQwen4 "build/qwen4_engine"
     ++ lib.optional enableInkling2 "build/inkling2_engine"
     ++ lib.optional enableM5 "build/m5_engine";
@@ -54,6 +54,7 @@ backendStdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     install -Dm755 build/sparkles_server -t $out/bin
+    install -Dm755 build/sparkles -t $out/bin
     if [ -e build/qwen4_engine ]; then
       install -Dm755 build/qwen4_engine -t $out/bin
     fi

@@ -15,6 +15,16 @@ IMAGE_TEST_BIN   := $(BUILD_DIR)/test_sparkles_image
 CXX              := g++
 CXXFLAGS         := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Isrc
 
+# Pure-C11 monitor CLI (zero-dependency, POSIX only)
+CC         ?= gcc
+CLI_CFLAGS := -O2 -std=c11 -Wall -Wextra -Wpedantic -Wno-unused-parameter -D_POSIX_C_SOURCE=200809L -Isrc/cli
+CLI         := $(BUILD_DIR)/sparkles
+CLI_SRCS    := src/cli/json_mini.c src/cli/http_client.c src/cli/discovery.c src/cli/metrics.c src/cli/tui.c src/cli/sparkles_main.c
+CLI_HDRS    := src/cli/sparkles_cli.h src/cli/json_mini.h
+CLI_OBJS    := $(patsubst src/cli/%.c,$(BUILD_DIR)/cli_%.o,$(CLI_SRCS))
+CLI_TEST_BIN := $(BUILD_DIR)/test_sparkles_cli
+CLI_LIB_SRCS := src/cli/json_mini.c src/cli/http_client.c src/cli/discovery.c src/cli/metrics.c src/cli/tui.c
+
 # Per-model bespoke backends (toggleable at build time; zero shared hot-path abstractions)
 ENABLE_QWEN4    ?= 1
 ENABLE_INKLING2 ?= 1
@@ -54,7 +64,7 @@ SERVING_HEADERS := \
 CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)
 
-.PHONY: all server serve clean test test-serving test-cpu test-vectors test-vectors-qwen4 test-vectors-inkling2 test-vectors-m5 test-quality-smoke test-quality-hard test-inkling2 test-m5 test-vision test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase
+.PHONY: all server serve clean test test-serving test-cpu test-vectors test-vectors-qwen4 test-vectors-inkling2 test-vectors-m5 test-quality-smoke test-quality-hard test-inkling2 test-m5 test-vision test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase cli top test-cli
 
 CANONICAL_MODEL  ?= models/qwen4_recipe_b_plus_h2.q4gb10
 QWEN4_PLE_FP8    ?= models/qwen4_ple_fp8.bin
@@ -70,7 +80,7 @@ M5_VEC_FLAGS     ?= --no-vision
 VECTOR_ARGS      ?=
 EVAL_ARGS        ?=
 
-ALL_TARGETS := $(SERVER)
+ALL_TARGETS := $(SERVER) $(CLI)
 ifeq ($(ENABLE_QWEN4),1)
 ALL_TARGETS += $(ENGINE)
 endif
@@ -85,6 +95,11 @@ all: $(ALL_TARGETS)
 
 server: $(SERVER)
 
+cli: $(CLI)
+
+top: $(CLI)
+	./$(CLI) top --attach
+
 serve: $(SERVER)
 	./$(SERVER) --model $(CANONICAL_MODEL)
 
@@ -93,6 +108,29 @@ $(BUILD_DIR):
 
 $(CORE_BUILD):
 	@mkdir -p $(CORE_BUILD)
+
+# Pure-C11 CLI objects
+$(BUILD_DIR)/cli_%.o: src/cli/%.c $(CLI_HDRS) | $(BUILD_DIR)
+	$(CC) $(CLI_CFLAGS) -c $< -o $@
+
+$(CLI): $(CLI_OBJS) | $(BUILD_DIR)
+	$(CC) $(CLI_CFLAGS) -o $@ $(CLI_OBJS)
+
+# CLI unit tests: link all CLI modules except sparkles_main.c (which owns main())
+$(CLI_TEST_BIN): tests/test_sparkles_cli.c $(CLI_LIB_SRCS) $(CLI_HDRS) | $(BUILD_DIR)
+	$(CC) $(CLI_CFLAGS) -o $@ tests/test_sparkles_cli.c $(CLI_LIB_SRCS) -lpthread -lm
+
+test-cli: $(CLI_TEST_BIN) $(CLI)
+	./$(CLI_TEST_BIN)
+	@echo "--- ASan+UBSan build ---"
+	$(CC) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -std=c11 -Wall -Wextra -Wno-unused-parameter \
+	    -D_POSIX_C_SOURCE=200809L -Isrc/cli \
+	    -o $(BUILD_DIR)/test_sparkles_cli_asan \
+	    tests/test_sparkles_cli.c $(CLI_LIB_SRCS) -lpthread -lm
+	ASAN_OPTIONS=detect_leaks=1 ./$(BUILD_DIR)/test_sparkles_cli_asan
+	@echo "--- E2E (Python) ---"
+	$(PYTHON) tests/test_sparkles_top_e2e.py ./$(CLI)
 
 $(CORE_BUILD)/sparkles_registry.o: src/core/sparkles_registry.cpp $(CORE_HEADERS) $(MODEL_REGISTRY_DEPS) Makefile | $(CORE_BUILD)
 	$(CXX) $(CXXFLAGS) $(MODEL_REGISTRY_DEFS) -c $< -o $@
@@ -137,7 +175,7 @@ test: $(TEST_BIN) $(ENGINE)
 test-serving: $(SERVING_TEST_BIN)
 	./$(SERVING_TEST_BIN)
 
-test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) test-opencode-stress-selftest
+test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) test-opencode-stress-selftest test-cli
 	./$(IMAGE_TEST_BIN)
 ifeq ($(ENABLE_M5),1)
 	./$(BUILD_DIR)/test_m5_host

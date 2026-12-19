@@ -149,6 +149,7 @@ struct RequestHandle {
     std::condition_variable cv;
     std::deque<TokenEvent>  events;
     std::atomic<bool>       cancelled{false};
+    std::atomic<bool>       completed_by_client{false}; /* True when cancelled due to client-side stop sequence match */
     std::atomic<bool>       done{false};
     std::atomic<bool>       rejected{false}; /* True ONLY when submit() synchronously rejected admission */
 
@@ -176,6 +177,26 @@ struct RequestHandle {
 
     /* Non-blocking cancel request (e.g. client disconnected). */
     void cancel();
+
+    /* Non-blocking cancel triggered by a matched stop sequence (normal completion). */
+    void complete_on_stop();
+};
+
+/* Per-slot live telemetry snapshot (populated in update_stats_snapshot() under stats_mu).
+ * state: 0=free, 1=prefill, 2=decode, 3=warm (idle). Only non-free slots are included. */
+struct SlotSnapshot {
+    int      slot_id          = 0;
+    int      state            = 0;
+    uint64_t request_id       = 0;
+    int      prompt_tokens    = 0;
+    int      prefill_done     = 0;
+    int      cached_tokens    = 0;
+    int      generated_tokens = 0;
+    int      max_tokens       = 0;
+    int      kv_pages         = 0;
+    double   elapsed_ms       = 0.0;
+    double   ttft_ms          = 0.0;
+    double   decode_tok_s     = 0.0;
 };
 
 struct SchedulerStats {
@@ -188,8 +209,9 @@ struct SchedulerStats {
     uint32_t kv_pages_used                = 0u;
     uint32_t prefix_checkpoints           = 0u;
     uint32_t protected_prefix_checkpoints = 0u;
-    uint64_t total_requests       = 0u;
-    uint64_t prefix_cache_hits    = 0u;
+    uint64_t total_requests           = 0u;
+    uint64_t requests_completed_total = 0u;
+    uint64_t prefix_cache_hits        = 0u;
     uint64_t visible_cache_hits   = 0u;
     uint64_t slot_affinity_hits   = 0u;
     uint64_t total_cached_tokens  = 0u;
@@ -211,6 +233,8 @@ struct SchedulerStats {
     uint64_t kv_disk_hits                  = 0u;
     uint64_t kv_disk_spills                = 0u;
     double   kv_disk_restore_ms_last       = 0.0;
+    /* Per-slot live telemetry for all non-free slots (prefill/decode/warm); <= max_batch entries. */
+    std::vector<SlotSnapshot> slots;
 };
 
 class SparklesScheduler {
@@ -240,7 +264,7 @@ public:
     /* Block until all currently queued async disk spill jobs finish writing cleanly. */
     void flush_disk_cache();
 
-    SchedulerStats stats();
+    SchedulerStats stats(bool include_slots = true);
     const SparklesBackend* backend() const { return backend_; }
 
 private:

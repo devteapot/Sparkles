@@ -42,6 +42,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -179,6 +180,12 @@ struct ServerContext {
     std::string                      pcore_affinity      = "homogeneous";
     int64_t                          created_ts          = 0;
     SteeringParams                   default_steering{};
+    /* Runtime identity / telemetry metadata (Wave 1B monitoring CLI) */
+    std::string                      host;
+    int                              port        = 0;
+    int                              pid         = 0;
+    std::string                      session_id;
+    int                              max_queue   = 256;
 };
 
 static void append_json_escaped(std::string& out, std::string_view s) {
@@ -578,7 +585,7 @@ private:
                     }
                     if (d.hit_stop) {
                         c.finish_reason = "stop";
-                        c.handle->cancel();
+                        c.handle->complete_on_stop();
                         finalize_connection(c);
                         break;
                     }
@@ -1359,9 +1366,211 @@ static std::string build_usage_json(uint32_t prompt_toks, uint32_t comp_toks, ui
     return oss.str();
 }
 
-static void handle_health(int fd, const ServerContext& ctx) {
+/* ------------------------------------------------------------------------- */
+/* Runtime Session Registry (Wave 1B): atomic session file for CLI discovery  */
+/* ------------------------------------------------------------------------- */
+
+static std::string resolve_session_dir(bool* out_is_tmp_fallback = nullptr) {
+    if (out_is_tmp_fallback) *out_is_tmp_fallback = false;
+    const char* sparkles_run = getenv("SPARKLES_RUN_DIR");
+    if (sparkles_run && *sparkles_run) return std::string(sparkles_run);
+    const char* xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && *xdg) return std::string(xdg) + "/sparkles/sessions";
+    if (out_is_tmp_fallback) *out_is_tmp_fallback = true;
+    return "/tmp/sparkles-sessions-" + std::to_string((long long)geteuid());
+}
+
+static bool validate_session_dir(const std::string& path, bool is_tmp_fallback) {
+    struct stat st{};
+    if (lstat(path.c_str(), &st) != 0) {
+        fprintf(stderr, "[sparkles_server] Warning: lstat(%s) failed: %s\n",
+                path.c_str(), strerror(errno));
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "[sparkles_server] Warning: session dir %s is not a real directory\n",
+                path.c_str());
+        return false;
+    }
+    if (is_tmp_fallback) {
+        if (st.st_uid != geteuid()) {
+            fprintf(stderr, "[sparkles_server] Warning: fallback session dir %s not owned by current user\n",
+                    path.c_str());
+            return false;
+        }
+        if ((st.st_mode & 0777) != 0700) {
+            if (chmod(path.c_str(), 0700) != 0 || lstat(path.c_str(), &st) != 0 ||
+                !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) {
+                fprintf(stderr, "[sparkles_server] Warning: fallback session dir %s does not have mode 0700\n",
+                        path.c_str());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void mkdir_recursive(const std::string& path, mode_t mode) {
+    if (path.empty()) return;
+    std::string cur;
+    cur.reserve(path.size());
+    for (size_t i = 0u; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' || i + 1u == path.size()) {
+            if (cur.empty() || cur == "/") continue;
+            if (mkdir(cur.c_str(), mode) != 0 && errno != EEXIST) {
+                fprintf(stderr, "[sparkles_server] Warning: mkdir(%s) failed: %s\n",
+                        cur.c_str(), strerror(errno));
+                return;
+            }
+        }
+    }
+}
+
+/* Read /proc/self/stat field 22 (starttime, in clock ticks since boot) so monitoring
+ * clients can detect PID reuse. Must skip past the LAST ')' in comm (field 2), which
+ * may itself contain spaces or parentheses. */
+static uint64_t read_proc_self_starttime() {
+    FILE* f = fopen("/proc/self/stat", "r");
+    if (!f) return 0ull;
+    char buf[4096];
+    size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+    fclose(f);
+    if (n == 0u) return 0ull;
+    buf[n] = '\0';
+    char* rparen = strrchr(buf, ')');
+    if (!rparen) return 0ull;
+    /* Fields after ')': state(3) ppid(4) ... starttime(22) => 20th token after ')' */
+    char* p = rparen + 1;
+    int field = 3;
+    while (*p && field <= 22) {
+        while (*p == ' ') ++p;
+        if (!*p) break;
+        if (field == 22) {
+            return (uint64_t)strtoull(p, nullptr, 10);
+        }
+        while (*p && *p != ' ') ++p;
+        ++field;
+    }
+    return 0ull;
+}
+
+static std::string generate_session_id(int pid, int port) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const unsigned long long mix =
+        ((unsigned long long)unix_timestamp() * 1000000ull) ^
+        ((unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "sp_%d_%d_%llx", pid, port, mix);
+    return std::string(buf);
+}
+
+/* RAII guard: unlinks the session file on destruction (clean shutdown / SIGINT/SIGTERM). */
+class SessionFileGuard {
+public:
+    SessionFileGuard() = default;
+    explicit SessionFileGuard(std::string path) : path_(std::move(path)) {}
+    ~SessionFileGuard() { reset(); }
+    SessionFileGuard(const SessionFileGuard&) = delete;
+    SessionFileGuard& operator=(const SessionFileGuard&) = delete;
+    SessionFileGuard(SessionFileGuard&& o) noexcept : path_(std::move(o.path_)) { o.path_.clear(); }
+    SessionFileGuard& operator=(SessionFileGuard&& o) noexcept {
+        if (this != &o) { reset(); path_ = std::move(o.path_); o.path_.clear(); }
+        return *this;
+    }
+    void reset() {
+        if (!path_.empty()) {
+            unlink(path_.c_str());
+            path_.clear();
+        }
+    }
+    const std::string& path() const { return path_; }
+private:
+    std::string path_;
+};
+
+/* Atomically write <dir>/session-<pid>-<port>.json via unique O_EXCL|O_NOFOLLOW temp + rename(), mode 0600. */
+static std::string write_session_file(const std::string& dir, const ServerContext& ctx,
+                                      const std::string& arch, uint64_t starttime) {
+    char fname[128];
+    snprintf(fname, sizeof(fname), "session-%d-%d.json", ctx.pid, ctx.port);
+    const std::string final_path = dir + "/" + fname;
+
+    std::ostringstream oss;
+    oss << "{\"session_id\":" << json_escape(ctx.session_id)
+        << ",\"pid\":" << ctx.pid
+        << ",\"starttime\":" << starttime
+        << ",\"host\":" << json_escape(ctx.host)
+        << ",\"port\":" << ctx.port
+        << ",\"model\":" << json_escape(ctx.model_name)
+        << ",\"arch\":" << json_escape(arch)
+        << ",\"started_at\":" << ctx.created_ts
+        << "}";
+
+    std::string tmp_path;
+    int fd = -1;
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const unsigned long long stamp =
+        (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        char tmpname[160];
+        snprintf(tmpname, sizeof(tmpname), ".tmp.%d.%d.%llx.%d",
+                 ctx.pid, ctx.port, stamp, attempt);
+        tmp_path = dir + "/" + tmpname;
+        fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
+    if (fd < 0) {
+        fprintf(stderr, "[sparkles_server] Warning: cannot write session file %s: %s\n",
+                tmp_path.c_str(), strerror(errno));
+        return "";
+    }
+    const std::string body = oss.str();
+    size_t written = 0;
+    while (written < body.size()) {
+        ssize_t wr = write(fd, body.data() + written, body.size() - written);
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (wr == 0) break;
+        written += (size_t)wr;
+    }
+    close(fd);
+    if (written != body.size()) {
+        fprintf(stderr, "[sparkles_server] Warning: short write on session file %s\n",
+                tmp_path.c_str());
+        unlink(tmp_path.c_str());
+        return "";
+    }
+    if (rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        fprintf(stderr, "[sparkles_server] Warning: rename(%s) failed: %s\n",
+                final_path.c_str(), strerror(errno));
+        unlink(tmp_path.c_str());
+        return "";
+    }
+    return final_path;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Telemetry JSON builder (shared by GET /health and GET /stats)             */
+/* ------------------------------------------------------------------------- */
+
+static const char* slot_state_name(int state) {
+    switch (state) {
+        case 1:  return "prefill";
+        case 2:  return "decode";
+        case 3:  return "warm";
+        default: return "free";
+    }
+}
+
+static std::string build_telemetry_json(const ServerContext& ctx, bool include_slots) {
     const BackendCapabilities& caps = ctx.backend->caps();
-    SchedulerStats st = ctx.scheduler->stats();
+    SchedulerStats st = ctx.scheduler->stats(include_slots);
     std::ostringstream oss;
     oss << "{"
         << "\"status\":\"ok\","
@@ -1385,6 +1594,10 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"visible_cache_hits\":" << st.visible_cache_hits << ","
         << "\"slot_affinity_hits\":" << st.slot_affinity_hits << ","
         << "\"total_cached_tokens\":" << st.total_cached_tokens << ","
+        << "\"total_requests\":" << st.total_requests << ","
+        << "\"requests_completed_total\":" << st.requests_completed_total << ","
+        << "\"total_prefill_tokens\":" << st.total_prefill_tokens << ","
+        << "\"total_decode_tokens\":" << st.total_decode_tokens << ","
         << "\"spec_dflash2_steps\":" << st.spec_dflash2_steps << ","
         << "\"spec_batch_mtp_steps\":" << st.spec_batch_mtp_steps << ","
         << "\"spec_batch_mtp_k1_steps\":" << st.spec_batch_mtp_k1_steps << ","
@@ -1393,12 +1606,20 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"spec_drafted_tokens\":" << st.spec_drafted_tokens << ","
         << "\"spec_accepted_tokens\":" << st.spec_accepted_tokens << ","
         << "\"prefix_coalesce_hits\":" << st.prefix_coalesce_hits << ","
+        << "\"mixed_piggyback_waves\":" << st.mixed_piggyback_waves << ","
+        << "\"mixed_piggyback_decode_tokens\":" << st.mixed_piggyback_decode_tokens << ","
         << "\"kv_disk_enabled\":" << (st.kv_disk_enabled ? "true" : "false") << ","
         << "\"kv_disk_entries\":" << st.kv_disk_entries << ","
         << "\"kv_disk_used_mb\":" << st.kv_disk_used_mb << ","
         << "\"kv_disk_hits\":" << st.kv_disk_hits << ","
         << "\"kv_disk_spills\":" << st.kv_disk_spills << ","
-        << "\"kv_disk_restore_ms_last\":" << st.kv_disk_restore_ms_last << ",";
+        << "\"kv_disk_restore_ms_last\":" << st.kv_disk_restore_ms_last << ","
+        << "\"pid\":" << ctx.pid << ","
+        << "\"host\":" << json_escape(ctx.host) << ","
+        << "\"port\":" << ctx.port << ","
+        << "\"uptime_sec\":" << (unix_timestamp() - ctx.created_ts) << ","
+        << "\"session_id\":" << json_escape(ctx.session_id) << ","
+        << "\"max_queue\":" << ctx.max_queue << ",";
     for (const HealthField& hf : ctx.backend->extra_health_fields()) {
         oss << json_escape(hf.key) << ":";
         switch (hf.kind) {
@@ -1420,9 +1641,44 @@ static void handle_health(int fd, const ServerContext& ctx) {
         << "\"chat_template_mode\":"
         << json_escape(ctx.use_jinja ? "jinja" : ctx.tokenizer->native_chat_mode_name()) << ","
         << "\"pcore_affinity\":" << json_escape(ctx.pcore_affinity) << ","
-        << "\"gpu_allocated_gb\":" << ctx.backend->gpu_allocated_gb()
-        << "}";
-    send_json_response(fd, 200, "OK", oss.str());
+        << "\"gpu_allocated_gb\":" << ctx.backend->gpu_allocated_gb();
+    if (include_slots) {
+        struct timespec wall_ts{};
+        clock_gettime(CLOCK_REALTIME, &wall_ts);
+        const int64_t epoch_ms = (int64_t)wall_ts.tv_sec * 1000ll +
+                                 (int64_t)(wall_ts.tv_nsec / 1000000l);
+        oss << ",\"timestamp_ms\":" << epoch_ms
+            << ",\"slots\":[";
+        for (size_t i = 0u; i < st.slots.size(); ++i) {
+            const SlotSnapshot& ss = st.slots[i];
+            if (i > 0u) oss << ",";
+            oss << "{\"slot_id\":" << ss.slot_id
+                << ",\"state\":" << ss.state
+                << ",\"state_name\":" << json_escape(slot_state_name(ss.state))
+                << ",\"request_id\":" << ss.request_id
+                << ",\"prompt_tokens\":" << ss.prompt_tokens
+                << ",\"prefill_done\":" << ss.prefill_done
+                << ",\"cached_tokens\":" << ss.cached_tokens
+                << ",\"generated_tokens\":" << ss.generated_tokens
+                << ",\"max_tokens\":" << ss.max_tokens
+                << ",\"kv_pages\":" << ss.kv_pages
+                << ",\"elapsed_ms\":" << ss.elapsed_ms
+                << ",\"ttft_ms\":" << ss.ttft_ms
+                << ",\"decode_tok_s\":" << ss.decode_tok_s
+                << "}";
+        }
+        oss << "]";
+    }
+    oss << "}";
+    return oss.str();
+}
+
+static void handle_health(int fd, const ServerContext& ctx) {
+    send_json_response(fd, 200, "OK", build_telemetry_json(ctx, /*include_slots=*/false));
+}
+
+static void handle_stats(int fd, const ServerContext& ctx) {
+    send_json_response(fd, 200, "OK", build_telemetry_json(ctx, /*include_slots=*/true));
 }
 
 static void handle_models(int fd, const ServerContext& ctx) {
@@ -2417,7 +2673,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             full_content   += d.content;
             if (d.hit_stop) {
                 finish_reason = "stop";
-                handle->cancel();
+                handle->complete_on_stop();
                 break;
             }
         }
@@ -2675,7 +2931,7 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
             comp_toks = ev.completion_tokens;
             auto d = decoder.push_token(ev.token_id);
             full_text += d.content;
-            if (d.hit_stop) { finish_reason = "stop"; handle->cancel(); break; }
+            if (d.hit_stop) { finish_reason = "stop"; handle->complete_on_stop(); break; }
         }
         if (ev.finished) {
             comp_toks = ev.completion_tokens;
@@ -2967,7 +3223,7 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
             if (d.hit_stop) {
                 hit_stop_seq = true;
                 finish_reason = "stop";
-                handle->cancel();
+                handle->complete_on_stop();
                 break;
             }
         }
@@ -3219,7 +3475,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
             full_content   += d.content;
             if (d.hit_stop) {
                 finish_reason = "stop";
-                handle->cancel();
+                handle->complete_on_stop();
                 break;
             }
         }
@@ -3409,6 +3665,8 @@ static bool handle_client(int client_fd, const ServerContext* ctx, const Release
             "Connection: close\r\n\r\n");
     } else if (req.method == "GET" && (req.path == "/health" || req.path == "/healthz")) {
         handle_health(client_fd, *ctx);
+    } else if (req.method == "GET" && (req.path == "/stats" || req.path == "/v1/stats")) {
+        handle_stats(client_fd, *ctx);
     } else if (req.method == "GET" && req.path == "/v1/models") {
         handle_models(client_fd, *ctx);
     } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
@@ -3842,6 +4100,11 @@ int main(int argc, char** argv) {
     ctx.pcore_affinity      = pcore_affinity_str;
     ctx.created_ts          = unix_timestamp();
     ctx.default_steering    = default_steering;
+    ctx.host                = host;
+    ctx.port                = port;
+    ctx.pid                 = (int)getpid();
+    ctx.session_id          = generate_session_id(ctx.pid, port);
+    ctx.max_queue           = (int)scfg.max_waiting_requests;
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
@@ -3894,6 +4157,25 @@ int main(int argc, char** argv) {
         if (lflags >= 0) fcntl(listen_fd, F_SETFL, lflags | O_NONBLOCK);
     }
 
+    /* Atomic runtime session registration (Wave 1B): write session file for CLI discovery.
+     * SessionFileGuard unlinks it on clean shutdown (RAII, runs when main() returns). */
+    SessionFileGuard session_guard;
+    {
+        bool is_tmp_fallback = false;
+        const std::string session_dir = resolve_session_dir(&is_tmp_fallback);
+        mkdir_recursive(session_dir, 0700);
+        if (validate_session_dir(session_dir, is_tmp_fallback)) {
+            const uint64_t starttime = read_proc_self_starttime();
+            const std::string session_path = write_session_file(
+                session_dir, ctx, backend->caps().model_arch, starttime);
+            if (!session_path.empty()) {
+                session_guard = SessionFileGuard(session_path);
+                fprintf(stderr, "[sparkles_server] Session registered: %s (id=%s)\n",
+                        session_path.c_str(), ctx.session_id.c_str());
+            }
+        }
+    }
+
     const uint32_t num_workers = std::max(16u, std::min(64u, backend->caps().max_batch * 4u));
     HttpWorkerPool pool(num_workers, 128u, &ctx, http_pcores);
 
@@ -3903,8 +4185,8 @@ int main(int argc, char** argv) {
         pin_current_thread_to_cpus(http_pcores);
     }
 
-    fprintf(stderr, "[sparkles_server] Listening on http://%s:%d (workers=%u, async_sse=1, mixed_quantum=%u, solo_chunk=%u, prefix_ckpts=%u)\n",
-            host.c_str(), port, num_workers, scfg.mixed_prefill_quantum, scfg.solo_prefill_quantum, scfg.max_prefix_checkpoints);
+    fprintf(stderr, "[sparkles_server] Listening on http://%s:%d (session=%s, workers=%u, async_sse=1, mixed_quantum=%u, solo_chunk=%u, prefix_ckpts=%u)\n",
+            host.c_str(), port, ctx.session_id.c_str(), num_workers, scfg.mixed_prefill_quantum, scfg.solo_prefill_quantum, scfg.max_prefix_checkpoints);
     fflush(stderr);
 
     while (!g_shutdown.load(std::memory_order_acquire)) {
@@ -3936,6 +4218,7 @@ int main(int argc, char** argv) {
      * 3. Join ALL HTTP worker threads and AsyncSseWorker unconditionally
      * 4. Destroy scheduler (frees prefix snapshots via backend) BEFORE destroying backend! */
     fprintf(stderr, "\n[sparkles_server] Shutting down cleanly...\n");
+    session_guard.reset();
     close(listen_fd);
     pool.begin_shutdown();
     sse_worker.begin_shutdown();
