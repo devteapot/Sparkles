@@ -411,7 +411,8 @@ bool glimmer_load_config_json(const std::string& model_dir_or_file,
             cfg.vision_image_size        = json_u32(vc, "image_size",        cfg.vision_image_size);
             cfg.vision_out_hidden_size   = json_u32(vc, "out_hidden_size",   cfg.vision_out_hidden_size);
             cfg.projector_hidden_size    = json_u32(vc, "projector_hidden_size", cfg.projector_hidden_size);
-            cfg.vision_spatial_merge     = json_u32(vc, "spatial_merge_size", cfg.vision_spatial_merge);
+            cfg.vision_spatial_merge     = json_u32(vc, "merge_size",
+                                                    json_u32(vc, "spatial_merge_size", cfg.vision_spatial_merge));
         }
     }
 

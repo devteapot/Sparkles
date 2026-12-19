@@ -245,7 +245,7 @@ void print_usage(const char* prog) {
         "  --min-p <f>               Min-p probability cutoff (default: 0.0)\n"
         "  --presence-penalty <f>    Presence penalty (default: 0.0)\n"
         "  --seed <u64>              RNG seed for stochastic sampling (default: 42)\n"
-        "  --no-vision               Disable vision encoder (Phase 1 no-op)\n"
+        "  --no-vision               Disable multimodal vision encoder\n"
         "  --no-cuda-graph           Disable decode CUDA graphs\n"
         "  --no-tma-prefill          Disable SM121 2-term NVFP4 Early-TMA prefill\n"
         "  --no-lm-head-q2           Disable exact 2-stage Q2 greedy lm_head screening\n"

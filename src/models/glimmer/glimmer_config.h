@@ -138,7 +138,7 @@ struct GlimmerRuntimeOptions {
     bool                use_tma_prefill  = true;  /* Native SM121 2-term NVFP4 Early-TMA prefill */
     bool                use_lm_head_q2   = true;  /* Exact 2-stage Q2 greedy lm_head screening */
     bool                kv_nvfp4         = false; /* QAD unit-scale NVFP4 KV cache (13 full NoPE layers) */
-    bool                enable_vision    = false; /* Phase 1: text-only */
+    bool                enable_vision    = true;  /* Auto-load vision tower when checkpoint has vision weights */
     std::string         dflash2_dir;              /* Optional path to DFlash-2 assistant checkpoint */
     bool                enable_dflash2   = true;  /* Auto-discover sibling <model_dir>-assistant when empty */
     uint32_t            dflash2_draft_len = 0u;   /* 0 = use drafter block_size - 1 (15) */
@@ -165,6 +165,7 @@ const char* glimmer_weight_format_name(GlimmerWeightFormat fmt);
 
 struct GlimmerEngine;
 struct GlimmerStateSnapshot;
+struct GlimmerVisionConfig;
 
 /* ============================================================================
  * C Engine API (implemented in glimmer_loader.cu / glimmer_engine.cu)
@@ -213,6 +214,40 @@ bool                  glimmer_engine_restore_snapshot(GlimmerEngine* eng, uint32
                                                       const GlimmerStateSnapshot* snap,
                                                       uint32_t restored_pos);
 
+/* Persistent disk prefix-cache checkpoint serialization (--kv-disk-dir) */
+uint64_t glimmer_engine_snapshot_fingerprint(const GlimmerEngine* eng);
+bool     glimmer_engine_serialize_checkpoint(GlimmerEngine* eng,
+                                             const GlimmerStateSnapshot* snap,
+                                             const int32_t* pages,
+                                             uint32_t num_pages,
+                                             uint32_t token_len,
+                                             std::vector<uint8_t>& out_payload);
+bool     glimmer_engine_deserialize_checkpoint(GlimmerEngine* eng,
+                                               const uint8_t* payload,
+                                               size_t payload_bytes,
+                                               GlimmerStateSnapshot* dst_snap,
+                                               const int32_t* dst_pages,
+                                               uint32_t num_pages,
+                                               uint32_t expected_token_len);
+
+/* Multimodal vision lifecycle, queries & execution */
+bool                       glimmer_engine_has_vision(const GlimmerEngine* eng);
+const GlimmerVisionConfig* glimmer_engine_vision_config(const GlimmerEngine* eng);
+const char*                glimmer_engine_vision_quant_mode(const GlimmerEngine* eng);
+double                     glimmer_engine_vision_gpu_gb(const GlimmerEngine* eng);
+double                     glimmer_engine_vision_last_encode_ms(const GlimmerEngine* eng);
+void                       glimmer_engine_vision_cache_stats(const GlimmerEngine* eng,
+                                                             uint64_t* out_hits,
+                                                             uint64_t* out_misses,
+                                                             uint64_t* out_evictions,
+                                                             size_t* out_entries,
+                                                             size_t* out_bytes);
+bool                       glimmer_engine_encode_image(GlimmerEngine* eng,
+                                                       const sparkles::ImageSpanPayload& payload,
+                                                       void* d_out_bf16,
+                                                       uint32_t* out_num_tokens = nullptr,
+                                                       std::string* err = nullptr);
+
 /* Execution */
 bool glimmer_engine_prefill_chunk(GlimmerEngine* eng,
                                   uint32_t sess,
@@ -221,6 +256,17 @@ bool glimmer_engine_prefill_chunk(GlimmerEngine* eng,
                                   bool compute_next_token,
                                   const GlimmerSamplingParams* sampling,
                                   int32_t* next_token_out);
+
+bool glimmer_engine_prefill_chunk_multimodal(GlimmerEngine* eng,
+                                             uint32_t sess,
+                                             const int32_t* tokens,
+                                             uint32_t T,
+                                             const sparkles::ImageSpanPayload* images,
+                                             uint32_t num_images,
+                                             uint32_t prompt_tok_offset,
+                                             bool compute_next_token,
+                                             const GlimmerSamplingParams* sampling,
+                                             int32_t* next_token_out);
 
 bool glimmer_engine_prefill_chunk_logprobs(GlimmerEngine* eng,
                                            uint32_t sess,

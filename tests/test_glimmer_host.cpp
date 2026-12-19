@@ -15,6 +15,7 @@
 #include "glimmer_config.h"
 #include "glimmer_safetensors.h"
 #include "glimmer_tokenizer.h"
+#include "glimmer_vision.h"
 #include "sparkles_json.h"
 
 #include <cmath>
@@ -1387,6 +1388,255 @@ int test_glimmer_fp64_math_invariants() {
     return 0;
 }
 
+int test_glimmer_vision_cpu(const std::string& tmp_dir) {
+    /* 1. Vision config + processor_config parsing */
+    const std::string vdir = tmp_dir + "/vis_cfg";
+    ::mkdir(vdir.c_str(), 0755);
+    const std::string cfg_json = R"({
+      "model_type": "muse_glimmer",
+      "out_hidden_size": 6144,
+      "projector_hidden_size": 4096,
+      "text_config": { "hidden_size": 6656, "rms_norm_eps": 1e-5 },
+      "vision_config": {
+        "hidden_size": 1536,
+        "intermediate_size": 8960,
+        "num_hidden_layers": 50,
+        "num_attention_heads": 16,
+        "patch_size": 14,
+        "patch_temporal": 2,
+        "merge_size": 2,
+        "pos_emb_height": 32,
+        "pos_emb_width": 32,
+        "layer_norm_eps": 1e-5,
+        "use_ij_pos_encoding": true,
+        "rope_parameters": { "rope_theta": 10000.0 }
+      }
+    })";
+    const std::string proc_json = R"({
+      "image_processor": { "max_image_tokens": 4096 }
+    })";
+    CHECK(write_text(vdir + "/config.json", cfg_json), "write vision config.json");
+    CHECK(write_text(vdir + "/processor_config.json", proc_json), "write processor_config.json");
+
+    GlimmerVisionConfig vcfg{};
+    std::string err;
+    CHECK(glimmer_vision_load_config_json(vdir, vcfg, err), err.c_str());
+    CHECK(vcfg.hidden_size == 1536u && vcfg.intermediate_size == 8960u && vcfg.num_hidden_layers == 50u,
+          "vision hidden/intermediate/layers mismatch");
+    CHECK(vcfg.num_attention_heads == 16u && vcfg.head_dim() == 96u, "vision heads/head_dim mismatch");
+    CHECK(vcfg.patch_size == 14u && vcfg.patch_temporal == 2u && vcfg.merge_size == 2u &&
+          vcfg.patch_dim() == 1176u && vcfg.resize_factor() == 28u, "vision patch geometry mismatch");
+    CHECK(vcfg.pos_emb_height == 32u && vcfg.pos_emb_width == 32u && vcfg.pos_emb_size() == 1024u,
+          "vision pos_emb dimensions mismatch");
+    CHECK(vcfg.out_hidden_size == 6144u && vcfg.projector_hidden_size == 4096u &&
+          vcfg.text_hidden_size == 6656u && vcfg.max_image_tokens == 4096u && vcfg.use_ij_pos_encoding,
+          "vision projector/max_image_tokens/use_ij mismatch");
+    CHECK(vcfg.layer_types.size() == 50u, "vision layer_types size mismatch");
+    uint32_t n_full = 0u, n_win = 0u;
+    for (uint32_t i = 0u; i < 50u; ++i) {
+        const bool exp_full = (((i + 1u) % 4u) == 0u) || (i == 49u);
+        CHECK(vcfg.layer_types[i] == (exp_full ? GLIMMER_VIS_ATTN_FULL : GLIMMER_VIS_ATTN_WINDOW),
+              "vision 3:1 window/full + last-full schedule mismatch");
+        if (exp_full) ++n_full; else ++n_win;
+    }
+    CHECK(n_full == 13u && n_win == 37u, "expected 13 full + 37 window vision layers");
+
+    ::unlink((vdir + "/config.json").c_str());
+    ::unlink((vdir + "/processor_config.json").c_str());
+    ::rmdir(vdir.c_str());
+
+    /* 2. Exact Muse-Glimmer smart_resize checks */
+    struct ResizeCase { uint32_t h, w, exp_h, exp_w; };
+    const ResizeCase rcases[] = {
+        {224u,  224u,  224u,  224u},
+        {336u,  224u,  336u,  224u},
+        {10u,   10u,   28u,   28u},
+        {1000u, 500u,  1008u, 504u},
+        {4000u, 4000u, 1792u, 1792u},
+        {6000u, 3000u, 2520u, 1260u},
+    };
+    for (const auto& rc : rcases) {
+        uint32_t rh = 0u, rw = 0u;
+        glimmer_vision_smart_resize(rc.h, rc.w, 28u, 4096u, rh, rw);
+        CHECK(rh == rc.exp_h && rw == rc.exp_w, "glimmer_vision_smart_resize mismatch");
+        CHECK((rh % 28u) == 0u && (rw % 28u) == 0u && (rh / 28u) * (rw / 28u) <= 4096u,
+              "smart_resize alignment/budget violated");
+    }
+
+    /* Helper to synthesize a P6 binary PPM image */
+    auto make_ppm = [](uint32_t W, uint32_t H, uint8_t bias) -> std::string {
+        std::string ppm = "P6\n" + std::to_string(W) + " " + std::to_string(H) + "\n255\n";
+        ppm.reserve(ppm.size() + (size_t)W * H * 3u);
+        for (uint32_t y = 0u; y < H; ++y) {
+            for (uint32_t x = 0u; x < W; ++x) {
+                ppm.push_back(static_cast<char>((x * 7u + bias) & 255u));
+                ppm.push_back(static_cast<char>((y * 11u + bias) & 255u));
+                ppm.push_back(static_cast<char>(((x + y) * 3u + bias) & 255u));
+            }
+        }
+        return ppm;
+    };
+
+    /* 3. Multi-window non-square synthetic PPM (560x504 => gh=36, gw=40 => 4 windows of 32x32) */
+    {
+        const std::string ppm_a = make_ppm(560u, 504u, 0u);
+        std::string ppm_b = ppm_a;
+        ppm_b.back() = static_cast<char>(static_cast<uint8_t>(ppm_b.back()) ^ 0xFFu);
+
+        sparkles::ImageSpanPayload p1{}, p2{}, p_diff{};
+        CHECK(glimmer_vision_prepare_image_bytes(
+                  reinterpret_cast<const uint8_t*>(ppm_a.data()), ppm_a.size(), vcfg, p1, err),
+              err.c_str());
+        CHECK(glimmer_vision_prepare_image_bytes(
+                  reinterpret_cast<const uint8_t*>(ppm_a.data()), ppm_a.size(), vcfg, p2, err),
+              err.c_str());
+        CHECK(glimmer_vision_prepare_image_bytes(
+                  reinterpret_cast<const uint8_t*>(ppm_b.data()), ppm_b.size(), vcfg, p_diff, err),
+              err.c_str());
+
+        /* Deterministic & collision-safe content_hash */
+        CHECK(p1.meta.content_hash != 0ull && p1.meta.content_hash == p2.meta.content_hash,
+              "content_hash must be deterministic across identical inputs");
+        CHECK(p1.meta.content_hash != p_diff.meta.content_hash,
+              "content_hash must change when pixel content changes");
+
+        const auto* prep = static_cast<const GlimmerPreparedImage*>(p1.backend_data.get());
+        CHECK(prep != nullptr, "missing GlimmerPreparedImage backend_data");
+        CHECK(prep->resized_w == 560u && prep->resized_h == 504u, "multi-window resized dims mismatch");
+        CHECK(prep->grid_t == 1u && prep->grid_h == 36u && prep->grid_w == 40u, "patch grid mismatch");
+        CHECK(prep->merged_grid_h == 18u && prep->merged_grid_w == 20u, "merged grid mismatch");
+        CHECK(prep->num_patches == 1440u && prep->num_tokens == 360u && p1.meta.tok_len == 360u,
+              "num_patches / num_tokens mismatch");
+        CHECK(prep->patches_bf16.size() == (size_t)1440u * 1176u, "patches_bf16 size mismatch");
+
+        /* Verify normalized BF16 range [-1, 1] and exact temporal duplication (t=0 == t=1) */
+        const size_t frame_pdim = 588u;
+        for (uint32_t idx = 0u; idx < prep->num_patches; ++idx) {
+            const uint16_t* row = prep->patches_bf16.data() + (size_t)idx * 1176u;
+            for (size_t k = 0u; k < frame_pdim; ++k) {
+                CHECK(row[k] == row[frame_pdim + k], "temporal duplication t=0 vs t=1 must be bit-exact");
+                const float v = bf16_u16_to_f32(row[k]);
+                CHECK(std::isfinite(v) && v >= -1.01f && v <= 1.01f, "normalized BF16 pixel out of [-1, 1]");
+            }
+        }
+
+        /* Verify exact window_index & reverse_indices bijection and multi-window cu_window_seqlens */
+        CHECK(prep->window_index.size() == 1440u && prep->reverse_indices.size() == 1440u,
+              "window_index / reverse_indices size mismatch");
+        std::vector<uint8_t> seen(1440u, 0u);
+        for (uint32_t i = 0u; i < 1440u; ++i) {
+            const uint32_t wi = prep->window_index[i];
+            CHECK(wi < 1440u && seen[wi] == 0u, "window_index must be a bijection over [0..N-1]");
+            seen[wi] = 1u;
+            CHECK(prep->reverse_indices[wi] == i, "reverse_indices must be exact inverse of window_index");
+            CHECK(prep->window_index[prep->reverse_indices[i]] == i, "window_index(reverse_indices(i)) == i");
+        }
+        /* 4 windows: 32x32=1024, 32x8=256, 4x32=128, 4x8=32 -> cumulative {0, 1024, 1280, 1408, 1440} */
+        const std::vector<uint32_t> exp_cu_win = {0u, 1024u, 1280u, 1408u, 1440u};
+        CHECK(prep->cu_window_seqlens == exp_cu_win, "cu_window_seqlens mismatch for 36x40 multi-window grid");
+        CHECK(prep->cu_seqlens.size() == 2u && prep->cu_seqlens[0] == 0u && prep->cu_seqlens[1] == 1440u,
+              "cu_seqlens mismatch");
+
+        /* Verify 2D axial RoPE (col+1, row+1) coordinates in window order */
+        CHECK(prep->rope_pos_xy.size() == (size_t)1440u * 2u, "rope_pos_xy size mismatch");
+        for (uint32_t i = 0u; i < 1440u; ++i) {
+            const uint32_t orig = prep->window_index[i];
+            const uint16_t exp_x = static_cast<uint16_t>((orig % 40u) + 1u);
+            const uint16_t exp_y = static_cast<uint16_t>((orig / 40u) + 1u);
+            CHECK(prep->rope_pos_xy[(size_t)i * 2u + 0u] == exp_x &&
+                  prep->rope_pos_xy[(size_t)i * 2u + 1u] == exp_y,
+                  "2D axial RoPE coordinates mismatch");
+        }
+
+        /* Verify pixel_shuffle_index exact 2x2 block grouping bijection */
+        CHECK(prep->pixel_shuffle_index.size() == 1440u, "pixel_shuffle_index size mismatch");
+        seen.assign(1440u, 0u);
+        for (uint32_t br = 0u; br < 18u; ++br) {
+            for (uint32_t bc = 0u; bc < 20u; ++bc) {
+                const size_t base = ((size_t)br * 20u + bc) * 4u;
+                const uint32_t exp4[4] = {
+                    (2u * br + 0u) * 40u + (2u * bc + 0u),
+                    (2u * br + 0u) * 40u + (2u * bc + 1u),
+                    (2u * br + 1u) * 40u + (2u * bc + 0u),
+                    (2u * br + 1u) * 40u + (2u * bc + 1u),
+                };
+                for (size_t k = 0u; k < 4u; ++k) {
+                    const uint32_t got = prep->pixel_shuffle_index[base + k];
+                    CHECK(got == exp4[k] && seen[got] == 0u, "pixel_shuffle_index 2x2 block mismatch");
+                    seen[got] = 1u;
+                }
+            }
+        }
+
+        /* Verify bilinear position embedding interpolation taps */
+        CHECK(prep->pos_interp_idx.size() == (size_t)1440u * 4u &&
+              prep->pos_interp_wt.size() == (size_t)1440u * 4u, "pos_interp size mismatch");
+        for (size_t i = 0u; i < prep->pos_interp_idx.size(); ++i) {
+            CHECK(prep->pos_interp_idx[i] < 1024u, "pos_interp_idx out of bounds");
+            CHECK(std::isfinite(prep->pos_interp_wt[i]) &&
+                  prep->pos_interp_wt[i] >= -1e-6f && prep->pos_interp_wt[i] <= 1.000001f,
+                  "pos_interp_wt out of [0, 1]");
+        }
+    }
+
+    /* 4. Multimodal chat template framing (<|image_start|> + N * <|patch|> + <|image_end|>)
+     *    and prefix-cache key distinction for identical-geometry different-content images */
+    {
+        GlimmerTokenizer tok;
+        CHECK(tok.load(tmp_dir + "/tok_im.json"), "load synthetic tokenizer for multimodal chat test");
+
+        const std::string ppm_r = make_ppm(84u, 56u, 10u);
+        const std::string ppm_g = make_ppm(84u, 56u, 90u);
+        GlimmerModelConfig mcfg{};
+        mcfg.has_vision_config = true;
+        sparkles::ImageSpanPayload img_r{}, img_g{};
+        CHECK(glimmer_vision_prepare_image_bytes(
+                  reinterpret_cast<const uint8_t*>(ppm_r.data()), ppm_r.size(), mcfg, img_r, err),
+              err.c_str());
+        CHECK(glimmer_vision_prepare_image_bytes(
+                  reinterpret_cast<const uint8_t*>(ppm_g.data()), ppm_g.size(), mcfg, img_g, err),
+              err.c_str());
+        /* 84x56 -> 6x4 patches -> 3x2 = 6 merged tokens */
+        CHECK(img_r.meta.tok_len == 6u && img_g.meta.tok_len == 6u, "small PPM merged token count mismatch");
+        CHECK(img_r.meta.content_hash != img_g.meta.content_hash, "distinct small PPMs must have distinct hashes");
+
+        auto render_with_img = [&](const sparkles::ImageSpanPayload& img) {
+            ChatMessage u{};
+            u.role = "user";
+            ChatContentPart p_img{};
+            p_img.kind  = ChatContentPart::Kind::IMAGE;
+            p_img.image = img;
+            ChatContentPart p_txt{};
+            p_txt.kind = ChatContentPart::Kind::TEXT;
+            p_txt.text = "Color?";
+            u.parts.push_back(p_img);
+            u.parts.push_back(p_txt);
+            ChatTemplateOptions opts{};
+            opts.add_generation_prompt = true;
+            opts.reasoning_effort      = "off";
+            return tok.apply_chat_template({u}, opts);
+        };
+
+        RenderedChat rc_r = render_with_img(img_r);
+        RenderedChat rc_g = render_with_img(img_g);
+        CHECK(rc_r.images.size() == 1u && rc_g.images.size() == 1u, "rendered chat must record 1 image span");
+        const uint32_t off = rc_r.images[0].meta.tok_offset;
+        const uint32_t len = rc_r.images[0].meta.tok_len;
+        CHECK(off >= 1u && len == 6u && off + len < rc_r.token_ids.size(), "image span bounds invalid");
+        CHECK(rc_r.token_ids[off - 1u] == tok.id_image_start, "missing <|image_start|> before <|patch|> span");
+        for (uint32_t k = 0u; k < len; ++k) {
+            CHECK(rc_r.token_ids[off + k] == tok.id_patch, "expected <|patch|> inside image span");
+        }
+        CHECK(rc_r.token_ids[off + len] == tok.id_image_end, "missing <|image_end|> after <|patch|> span");
+        CHECK(rc_r.token_ids == rc_g.token_ids, "same-geometry images produce identical placeholder token_ids");
+        CHECK(rc_r.rendered_bytes != rc_g.rendered_bytes && rc_r.visible_bytes != rc_g.visible_bytes,
+              "different-content images must produce distinct rendered/visible cache keys");
+    }
+
+    std::printf("[PASS] Glimmer CPU vision config, smart_resize, PPM preprocess, window/pixel_shuffle bijections & multimodal chat template\n");
+    return 0;
+}
+
 int test_real_config_smoke(const std::string& model_dir) {
     if (!file_exists(model_dir + "/config.json")) return 0;
     CHECK(glimmer_is_model_dir(model_dir), "real model dir must be detected as glimmer");
@@ -1425,6 +1675,7 @@ int main(int argc, char** argv) {
     if (rc == 0) rc = test_synthetic_bpe_and_specials(tmp_dir);
     if (rc == 0) rc = test_chat_template_and_visible_key(tmp_dir);
     if (rc == 0) rc = test_stream_decoder(tmp_dir);
+    if (rc == 0) rc = test_glimmer_vision_cpu(tmp_dir);
 
     ::unlink((tmp_dir + "/tok_im.json").c_str());
     ::unlink((tmp_dir + "/tok_no_im.json").c_str());

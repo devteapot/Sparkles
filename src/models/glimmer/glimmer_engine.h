@@ -7,6 +7,7 @@
 #include "glimmer_config.h"
 #include "glimmer_dflash2.h"
 #include "glimmer_kernels.h"
+#include "glimmer_vision.h"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -66,8 +67,11 @@ struct GlimmerDecodeGraphCache {
 };
 
 struct GlimmerEngine {
+    std::string           model_dir;
     GlimmerModelConfig    cfg{};
     GlimmerRuntimeOptions opts{};
+
+    GlimmerVisionModule*  vision      = nullptr;
 
     cudaStream_t          stream      = nullptr;
     cublasHandle_t        cublas      = nullptr;
@@ -248,7 +252,9 @@ struct GlimmerEngine {
 
     double total_gpu_gb() const {
         const size_t df2_bytes = dflash2 ? dflash2->gpu_total_bytes() : 0u;
-        const size_t total = gpu_weight_bytes + gpu_scratch_bytes + cublas_ws_bytes + vmm_mapped_bytes() + df2_bytes;
+        const size_t vis_bytes = vision ? glimmer_vision_vram_bytes(vision) : 0u;
+        const size_t total = gpu_weight_bytes + gpu_scratch_bytes + cublas_ws_bytes +
+                             vmm_mapped_bytes() + df2_bytes + vis_bytes;
         return (double)total / (1024.0 * 1024.0 * 1024.0);
     }
 };

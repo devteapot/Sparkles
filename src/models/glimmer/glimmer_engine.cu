@@ -302,7 +302,8 @@ bool forward_trunk(GlimmerEngine* eng,
                    uint32_t defer_swa_layer_stride = 0u,
                    uint32_t verify_batch_B = 0u,
                    const uint32_t* h_verify_slots = nullptr,
-                   const uint32_t* h_verify_start_pos = nullptr) {
+                   const uint32_t* h_verify_start_pos = nullptr,
+                   bool skip_embed = false) {
     const GlimmerModelConfig& cfg = eng->cfg;
     const uint32_t H      = cfg.hidden_size;
     const uint32_t I      = cfg.intermediate_size;
@@ -320,13 +321,15 @@ bool forward_trunk(GlimmerEngine* eng,
                                 ((H & 63u) == 0u) && ((I & 63u) == 0u) && ((Q_dim & 63u) == 0u);
 
     /* 1. Normed embedding (weightless RMSNorm, eps = rms_norm_eps) */
-    const uint32_t emb_pdl = use_decode_pdl ? 2u : 0u;
-    if (eng->embed_format == GLIMMER_WEIGHT_NVFP4) {
-        launch_embed_normed_nvfp4(eng->d_embed_nvfp4_w, eng->d_embed_nvfp4_s, eng->embed_nvfp4_s2,
-                                  eng->d_tok_in, eng->d_x, M, H, V, cfg.rms_norm_eps, st, emb_pdl);
-    } else {
-        launch_embed_normed(eng->d_embed_tokens, eng->d_tok_in, eng->d_x,
-                            M, H, V, cfg.rms_norm_eps, st, emb_pdl);
+    if (!skip_embed) {
+        const uint32_t emb_pdl = use_decode_pdl ? 2u : 0u;
+        if (eng->embed_format == GLIMMER_WEIGHT_NVFP4) {
+            launch_embed_normed_nvfp4(eng->d_embed_nvfp4_w, eng->d_embed_nvfp4_s, eng->embed_nvfp4_s2,
+                                      eng->d_tok_in, eng->d_x, M, H, V, cfg.rms_norm_eps, st, emb_pdl);
+        } else {
+            launch_embed_normed(eng->d_embed_tokens, eng->d_tok_in, eng->d_x,
+                                M, H, V, cfg.rms_norm_eps, st, emb_pdl);
+        }
     }
     if (debug_layers) {
         debug_print_bf16_stats(st, -1, "embed_normed", eng->d_x, M, H);
@@ -803,13 +806,28 @@ bool glimmer_engine_get_logits_fp32(GlimmerEngine* eng, uint32_t sess, float* ho
                       V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
-bool glimmer_engine_prefill_chunk(GlimmerEngine* eng,
-                                  uint32_t sess,
-                                  const int32_t* tokens,
-                                  uint32_t T,
-                                  bool compute_next_token,
-                                  const GlimmerSamplingParams* sampling,
-                                  int32_t* next_token_out) {
+bool glimmer_engine_encode_image(GlimmerEngine* eng,
+                                 const sparkles::ImageSpanPayload& payload,
+                                 void* d_out_bf16,
+                                 uint32_t* out_num_tokens,
+                                 std::string* err) {
+    if (!eng || !eng->vision || !glimmer_vision_is_ready(eng->vision)) {
+        if (err) *err = "glimmer_engine_encode_image: vision encoder is not enabled";
+        return false;
+    }
+    return glimmer_vision_encode_to_gpu(eng->vision, payload, d_out_bf16, out_num_tokens, eng->stream, err);
+}
+
+bool glimmer_engine_prefill_chunk_multimodal(GlimmerEngine* eng,
+                                             uint32_t sess,
+                                             const int32_t* tokens,
+                                             uint32_t T,
+                                             const sparkles::ImageSpanPayload* images,
+                                             uint32_t num_images,
+                                             uint32_t prompt_tok_offset,
+                                             bool compute_next_token,
+                                             const GlimmerSamplingParams* sampling,
+                                             int32_t* next_token_out) {
     if (!eng || sess >= eng->opts.max_batch || !tokens || T == 0u || T > eng->max_M) {
         return false;
     }
@@ -817,9 +835,120 @@ bool glimmer_engine_prefill_chunk(GlimmerEngine* eng,
     if (start_pos + T > eng->opts.max_ctx) return false;
     if (!eng->ensure_session_kv_mapped(sess, start_pos + T, eng->stream)) return false;
 
-    if (cudaMemcpyAsync(eng->d_tok_in, tokens, (size_t)T * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
-        return false;
+    const GlimmerModelConfig& cfg = eng->cfg;
+    const uint32_t H = cfg.hidden_size;
+    const uint32_t V = cfg.vocab_size;
+
+    bool has_overlapping_images = false;
+    const uint32_t chunk_end = prompt_tok_offset + T;
+    if (num_images > 0u && images != nullptr) {
+        for (uint32_t im = 0u; im < num_images; ++im) {
+            const uint32_t img_start = images[im].meta.tok_offset;
+            const uint32_t img_len   = images[im].meta.tok_len;
+            if (img_len == 0u) continue;
+            if (img_start + img_len > prompt_tok_offset && img_start < chunk_end) {
+                has_overlapping_images = true;
+                break;
+            }
+        }
+    }
+
+    bool skip_trunk_embed = false;
+    if (has_overlapping_images) {
+        if (!eng->vision || !glimmer_vision_is_ready(eng->vision)) {
+            std::fprintf(stderr, "[glimmer_engine] multimodal prefill requested without loaded vision encoder\n");
+            return false;
+        }
+
+        /* Exact modeling_muse_glimmer.py semantics: multimodal placeholder positions embed
+         * token 0 initially and are replaced by perception_emb_norm visual embeddings before layer 0. */
+        std::vector<int32_t> h_embed_toks(T);
+        for (uint32_t t = 0u; t < T; ++t) {
+            const int32_t tid = tokens[t];
+            h_embed_toks[t] = (tid == cfg.image_token_id || tid == cfg.video_token_id) ? 0 : tid;
+        }
+        if (cudaMemcpyAsync(eng->d_tok_in, h_embed_toks.data(), (size_t)T * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+            return false;
+        }
+        if (eng->embed_format == GLIMMER_WEIGHT_NVFP4) {
+            launch_embed_normed_nvfp4(eng->d_embed_nvfp4_w, eng->d_embed_nvfp4_s, eng->embed_nvfp4_s2,
+                                      eng->d_tok_in, eng->d_x, T, H, V, cfg.rms_norm_eps, eng->stream, 0u);
+        } else {
+            launch_embed_normed(eng->d_embed_tokens, eng->d_tok_in, eng->d_x,
+                                T, H, V, cfg.rms_norm_eps, eng->stream, 0u);
+        }
+
+        for (uint32_t im = 0u; im < num_images; ++im) {
+            const uint32_t img_start = images[im].meta.tok_offset;
+            const uint32_t img_len   = images[im].meta.tok_len;
+            if (img_len == 0u) continue;
+            const uint32_t img_end = img_start + img_len;
+            if (img_end <= prompt_tok_offset || img_start >= chunk_end) continue;
+
+            __nv_bfloat16* d_vis_buf = eng->d_x_norm;
+            __nv_bfloat16* d_vis_tmp = nullptr;
+            if (img_len > eng->max_M) {
+                if (cudaMalloc(&d_vis_tmp, (size_t)img_len * H * sizeof(__nv_bfloat16)) != cudaSuccess) {
+                    std::fprintf(stderr, "[glimmer_engine] cudaMalloc failed for vision span (%u tokens)\n", img_len);
+                    return false;
+                }
+                d_vis_buf = d_vis_tmp;
+            }
+
+            uint32_t encoded_toks = 0u;
+            std::string vis_err;
+            bool ok_img = glimmer_engine_encode_image(eng, images[im], d_vis_buf, &encoded_toks, &vis_err) &&
+                          encoded_toks > 0u;
+            if (!ok_img) {
+                std::fprintf(stderr, "[glimmer_engine] vision encode failed: %s\n", vis_err.c_str());
+            } else {
+                const uint32_t max_vis  = std::min(encoded_toks, img_len);
+                const uint32_t ov_start = std::max(img_start, prompt_tok_offset);
+                const uint32_t ov_end   = std::min(img_end, chunk_end);
+                const uint32_t t_begin  = ov_start - prompt_tok_offset;
+                const uint32_t t_end    = ov_end   - prompt_tok_offset;
+                uint32_t       vis_idx  = ov_start - img_start;
+
+                uint32_t t = t_begin;
+                while (t < t_end && vis_idx < max_vis) {
+                    if (tokens[t] != cfg.image_token_id) {
+                        ++t;
+                        continue;
+                    }
+                    const uint32_t run_start = t;
+                    uint32_t run_len = 0u;
+                    while (t < t_end && vis_idx + run_len < max_vis && tokens[t] == cfg.image_token_id) {
+                        ++t;
+                        ++run_len;
+                    }
+                    if (run_len > 0u) {
+                        const size_t copy_bytes = (size_t)run_len * H * sizeof(__nv_bfloat16);
+                        if (cudaMemcpyAsync(eng->d_x + (size_t)run_start * H,
+                                            d_vis_buf + (size_t)vis_idx * H,
+                                            copy_bytes,
+                                            cudaMemcpyDeviceToDevice,
+                                            eng->stream) != cudaSuccess) {
+                            ok_img = false;
+                            break;
+                        }
+                        vis_idx += run_len;
+                    }
+                }
+            }
+
+            if (d_vis_tmp) {
+                (void)cudaStreamSynchronize(eng->stream);
+                (void)cudaFree(d_vis_tmp);
+            }
+            if (!ok_img) return false;
+        }
+        skip_trunk_embed = true;
+    } else {
+        if (cudaMemcpyAsync(eng->d_tok_in, tokens, (size_t)T * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+            return false;
+        }
     }
 
     const bool dbg = g_glimmer_debug_layers.load(std::memory_order_acquire);
@@ -838,7 +967,9 @@ bool glimmer_engine_prefill_chunk(GlimmerEngine* eng,
     }
     if (!forward_trunk(eng, T, /*is_prefill=*/true, sess, start_pos, 0u, dbg, eng->stream,
                        /*fixed_graph_splits=*/false,
-                       record_df2 ? eng->d_df2_taps : nullptr, tap_skip)) {
+                       record_df2 ? eng->d_df2_taps : nullptr, tap_skip,
+                       /*d_defer_swa_k=*/nullptr, /*d_defer_swa_v=*/nullptr, 0u,
+                       /*verify_batch_B=*/0u, nullptr, nullptr, skip_trunk_embed)) {
         return false;
     }
     eng->h_session_pos[sess] = start_pos + T;
@@ -856,8 +987,6 @@ bool glimmer_engine_prefill_chunk(GlimmerEngine* eng,
     }
 
     if (compute_next_token) {
-        const size_t V = eng->cfg.vocab_size;
-        const size_t H = eng->cfg.hidden_size;
         float* slot_logits = eng->d_logits + (size_t)sess * V;
         if (!compute_logits_from_hidden(eng, eng->d_x + (size_t)(T - 1u) * H, slot_logits, 1u, dbg, eng->stream)) {
             return false;
@@ -869,7 +998,7 @@ bool glimmer_engine_prefill_chunk(GlimmerEngine* eng,
                             cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
             return false;
         }
-        launch_sample_tokens(slot_logits, 1u, (uint32_t)V,
+        launch_sample_tokens(slot_logits, 1u, V,
                              eng->d_sample_params, eng->d_sample_out,
                              eng->d_seen_masks, eng->d_slot_in, eng->mask_words, eng->stream);
         int32_t chosen = 0;
@@ -881,6 +1010,18 @@ bool glimmer_engine_prefill_chunk(GlimmerEngine* eng,
         if (next_token_out) *next_token_out = chosen;
     }
     return true;
+}
+
+bool glimmer_engine_prefill_chunk(GlimmerEngine* eng,
+                                  uint32_t sess,
+                                  const int32_t* tokens,
+                                  uint32_t T,
+                                  bool compute_next_token,
+                                  const GlimmerSamplingParams* sampling,
+                                  int32_t* next_token_out) {
+    return glimmer_engine_prefill_chunk_multimodal(
+        eng, sess, tokens, T, nullptr, 0u, 0u,
+        compute_next_token, sampling, next_token_out);
 }
 
 bool glimmer_engine_prefill_chunk_logprobs(GlimmerEngine* eng,

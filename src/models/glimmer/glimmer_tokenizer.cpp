@@ -1791,12 +1791,14 @@ RenderedChat GlimmerTokenizer::apply_chat_template(const std::vector<ChatMessage
 
     auto emit_image_part = [&](const ImageSpanPayload& img_in, bool in_visible) -> bool {
         const uint32_t n_toks = (img_in.meta.tok_len > 0u) ? img_in.meta.tok_len : 1u;
-        if (max_tokens > 0u && rc.token_ids.size() + n_toks > max_tokens) {
+        if (max_tokens > 0u && rc.token_ids.size() + n_toks + 2u > max_tokens) {
             rc.truncated_by_limit = true;
             return false;
         }
+        if (!emit_proto(id_image_start, "<|image_start|>", in_visible)) return false;
         ImageSpanPayload span = img_in;
         span.meta.tok_offset = (uint32_t)rc.token_ids.size();
+        span.meta.tok_len    = n_toks;
         for (uint32_t k = 0u; k < n_toks; ++k) {
             rc.token_ids.push_back(id_patch);
         }
@@ -1818,6 +1820,7 @@ RenderedChat GlimmerTokenizer::apply_chat_template(const std::vector<ChatMessage
             }
         }
         rc.images.push_back(std::move(span));
+        if (!emit_proto(id_image_end, "<|image_end|>", in_visible)) return false;
         return true;
     };
 

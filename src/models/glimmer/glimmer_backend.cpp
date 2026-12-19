@@ -8,6 +8,7 @@
 #include "glimmer_backend.h"
 #include "glimmer_config.h"
 #include "glimmer_tokenizer.h"
+#include "glimmer_vision.h"
 
 #include <cctype>
 #include <cstdio>
@@ -101,7 +102,7 @@ public:
         caps_.batch_block_spec_cap = glimmer_engine_batch_dflash2_cap(eng_);
         caps_.max_block_spec_emit  = has_df2 ? (glimmer_engine_dflash2_draft_len(eng_) + 1u)
                                              : BatchSpecResult::MAX_EMIT_PER_SLOT;
-        caps_.has_vision           = false; /* Phase 1: text trunk */
+        caps_.has_vision           = glimmer_engine_has_vision(eng_);
         caps_.image_token_id       = cfg ? cfg->image_token_id : GLIMMER_DEFAULT_IMAGE_TOKEN_ID;
         caps_.vision_spatial_merge = cfg ? cfg->vision_spatial_merge : 2u;
         caps_.has_prompt_logprobs  = true;
@@ -146,7 +147,23 @@ public:
         fields.push_back(HealthField::make_u64("full_attn_layers", c ? c->num_full_attn_layers() : 0u));
         fields.push_back(HealthField::make_u64("swa_layers",       c ? c->num_swa_layers() : 0u));
         fields.push_back(HealthField::make_u64("sliding_window",   c ? c->sliding_window : 0u));
-        fields.push_back(HealthField::make_bool("vision_enabled",  false));
+        const bool has_vis = glimmer_engine_has_vision(eng_);
+        fields.push_back(HealthField::make_bool("vision_enabled",  has_vis));
+        fields.push_back(HealthField::make_bool("vision",          has_vis));
+        fields.push_back(HealthField::make_string("vision_quant_mode",
+            glimmer_engine_vision_quant_mode(eng_)));
+        if (has_vis) {
+            uint64_t vh = 0ull, vm = 0ull, ve = 0ull;
+            size_t   vent = 0u, vbytes = 0u;
+            glimmer_engine_vision_cache_stats(eng_, &vh, &vm, &ve, &vent, &vbytes);
+            fields.push_back(HealthField::make_double("vision_gpu_gb",
+                glimmer_engine_vision_gpu_gb(eng_)));
+            fields.push_back(HealthField::make_double("vision_last_encode_ms",
+                glimmer_engine_vision_last_encode_ms(eng_)));
+            fields.push_back(HealthField::make_u64("vision_cache_hits", vh));
+            fields.push_back(HealthField::make_u64("vision_cache_misses", vm));
+            fields.push_back(HealthField::make_u64("vision_cache_entries", (uint64_t)vent));
+        }
         fields.push_back(HealthField::make_bool("vmm_active",      glimmer_engine_vmm_active(eng_)));
         fields.push_back(HealthField::make_double("vmm_reserved_mb",
             (double)glimmer_engine_vmm_reserved_bytes(eng_) / (1024.0 * 1024.0)));
@@ -206,12 +223,59 @@ public:
         return glimmer_engine_snapshot_has_dflash2(static_cast<const GlimmerStateSnapshot*>(snap));
     }
 
+    uint64_t snapshot_fingerprint() const override {
+        return glimmer_engine_snapshot_fingerprint(eng_);
+    }
+    bool serialize_checkpoint(BackendSnapshot snap, const int32_t* pages, uint32_t num_pages,
+                              uint32_t token_len, std::vector<uint8_t>& out_payload) override {
+        return glimmer_engine_serialize_checkpoint(
+            eng_, static_cast<const GlimmerStateSnapshot*>(snap),
+            pages, num_pages, token_len, out_payload);
+    }
+    bool deserialize_checkpoint(const uint8_t* payload, size_t payload_bytes,
+                                BackendSnapshot dst_snap, const int32_t* dst_pages,
+                                uint32_t num_pages, uint32_t expected_token_len) override {
+        return glimmer_engine_deserialize_checkpoint(
+            eng_, payload, payload_bytes,
+            static_cast<GlimmerStateSnapshot*>(dst_snap),
+            dst_pages, num_pages, expected_token_len);
+    }
+
+    bool prepare_image(const uint8_t* raw_bytes, size_t len,
+                       ImageSpanPayload& out, std::string& err) const override {
+        if (!glimmer_engine_has_vision(eng_)) {
+            err = "Muse-Glimmer vision encoder is not enabled for this model";
+            return false;
+        }
+        const GlimmerVisionConfig* vcfg = glimmer_engine_vision_config(eng_);
+        if (vcfg) {
+            return glimmer_vision_prepare_image_bytes(raw_bytes, len, *vcfg, out, err);
+        }
+        const GlimmerModelConfig* cfg = glimmer_engine_config(eng_);
+        if (!cfg) {
+            err = "Muse-Glimmer model config is unavailable";
+            return false;
+        }
+        return glimmer_vision_prepare_image_bytes(raw_bytes, len, *cfg, out, err);
+    }
+
     bool prefill_chunk(uint32_t sess, const int32_t* tokens, uint32_t T,
                        bool compute_next_token, const SamplingParams* sampling,
                        int32_t* next_token_out, bool init_spec_slot0) override {
         (void)init_spec_slot0;
         return glimmer_engine_prefill_chunk(eng_, sess, tokens, T, compute_next_token,
                                             sampling, next_token_out);
+    }
+
+    bool prefill_chunk_multimodal(uint32_t sess, const int32_t* tokens, uint32_t T,
+                                  const ImageSpanPayload* images, uint32_t num_images,
+                                  uint32_t prompt_tok_offset, bool compute_next_token,
+                                  const SamplingParams* sampling, int32_t* next_token_out,
+                                  bool init_spec_slot0) override {
+        (void)init_spec_slot0;
+        return glimmer_engine_prefill_chunk_multimodal(
+            eng_, sess, tokens, T, images, num_images, prompt_tok_offset,
+            compute_next_token, sampling, next_token_out);
     }
 
     bool prefill_chunk_logprobs(uint32_t sess,
@@ -312,7 +376,7 @@ public:
     void print_options_help(FILE* out) const override {
         std::fprintf(out,
             "Muse-Glimmer-1.5-30B backend options (--arch glimmer):\n"
-            "  --no-vision            Disable multimodal vision encoder (Phase 1 default)\n"
+            "  --no-vision            Disable multimodal vision encoder (enabled by default when vision weights exist)\n"
             "  --no-tma-prefill       Disable SM121 2-term NVFP4 Early-TMA prefill (use cuBLAS fallback)\n"
             "  --no-lm-head-q2        Disable exact 2-stage Q2 greedy lm_head screening\n"
             "  --kv-nvfp4             Enable QAD unit-scale NVFP4 KV cache on 13 full NoPE layers\n"

@@ -548,6 +548,10 @@ void glimmer_engine_free(GlimmerEngine* eng) {
     }
     eng->owned_gpu_allocs.clear();
 
+    if (eng->vision) {
+        glimmer_vision_destroy(eng->vision);
+        eng->vision = nullptr;
+    }
     if (eng->stream) {
         (void)cudaStreamDestroy(eng->stream);
         eng->stream = nullptr;
@@ -565,6 +569,7 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
     }
 
     auto* eng = new GlimmerEngine();
+    eng->model_dir = model_dir;
     if (opts_in) eng->opts = *opts_in;
     if (eng->opts.max_batch == 0u)     eng->opts.max_batch = 1u;
     if (eng->opts.max_ctx == 0u)       eng->opts.max_ctx = 4096u;
@@ -755,6 +760,10 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
             return nullptr;
         }
     }
+
+    const bool has_vision_tensors =
+        (reader.find_exact("model.vision_tower.patch_embedder.patch_embedding.weight") != nullptr) &&
+        (reader.find_exact("model.vision_projection.weight") != nullptr);
 
     if (!queue.flush(reader, eng->stream)) {
         std::fprintf(stderr, "[glimmer_loader] bulk H2D weight upload failed\n");
@@ -970,6 +979,25 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
     eng->h_decode_sp.assign(B, GlimmerSamplingParams{});
     eng->h_q2_fallback_flags.assign(B, 0u);
 
+    /* 9. Optional native SM121 Vision Tower + Adapter + Projector */
+    if (eng->opts.enable_vision && cfg.has_vision_config && has_vision_tensors) {
+        std::string vis_err;
+        eng->vision = glimmer_vision_create(model_dir, &eng->cfg, &vis_err);
+        if (!eng->vision) {
+            std::fprintf(stderr,
+                         "[glimmer_loader] vision tower failed to load (%s); continuing in text-only mode\n",
+                         vis_err.c_str());
+        } else {
+            const GlimmerVisionConfig* vcfg = glimmer_vision_config(eng->vision);
+            std::fprintf(stderr,
+                         "[glimmer_loader] loaded vision tower (quant=%s, L=%u, H=%u, %.2f GiB GPU)\n",
+                         glimmer_vision_quant_mode(eng->vision),
+                         vcfg ? vcfg->num_hidden_layers : 0u,
+                         vcfg ? vcfg->hidden_size : 0u,
+                         glimmer_vision_gpu_allocated_gb(eng->vision));
+        }
+    }
+
     if (cudaStreamSynchronize(eng->stream) != cudaSuccess) {
         glimmer_engine_free(eng);
         return nullptr;
@@ -1170,4 +1198,366 @@ bool glimmer_engine_restore_snapshot(GlimmerEngine* eng, uint32_t sess,
                              eng->num_swa_layers, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess &&
            cudaMemcpy2DAsync(dst_v, pitch, snap->d_swa_v, pitch, width,
                              eng->num_swa_layers, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
+}
+
+/* ============================================================================
+ * Vision Query API & Persistent Disk Prefix-Cache Serialization (--kv-disk-dir)
+ * ============================================================================ */
+
+bool glimmer_engine_has_vision(const GlimmerEngine* eng) {
+    return eng && eng->vision && glimmer_vision_is_ready(eng->vision);
+}
+
+const GlimmerVisionConfig* glimmer_engine_vision_config(const GlimmerEngine* eng) {
+    return (eng && eng->vision) ? glimmer_vision_config(eng->vision) : nullptr;
+}
+
+const char* glimmer_engine_vision_quant_mode(const GlimmerEngine* eng) {
+    return (eng && eng->vision) ? glimmer_vision_quant_mode(eng->vision) : "disabled";
+}
+
+double glimmer_engine_vision_gpu_gb(const GlimmerEngine* eng) {
+    return (eng && eng->vision) ? glimmer_vision_gpu_allocated_gb(eng->vision) : 0.0;
+}
+
+double glimmer_engine_vision_last_encode_ms(const GlimmerEngine* eng) {
+    return (eng && eng->vision) ? glimmer_vision_last_encode_ms(eng->vision) : 0.0;
+}
+
+void glimmer_engine_vision_cache_stats(const GlimmerEngine* eng,
+                                       uint64_t* out_hits,
+                                       uint64_t* out_misses,
+                                       uint64_t* out_evictions,
+                                       size_t* out_entries,
+                                       size_t* out_bytes) {
+    glimmer_vision_cache_stats(eng ? eng->vision : nullptr,
+                               out_hits, out_misses, out_evictions, out_entries, out_bytes);
+}
+
+namespace {
+
+constexpr uint32_t kGlimmerCkptMagic   = 0x474C4D52u; /* 'GLMR' */
+constexpr uint32_t kGlimmerCkptVersion = 1u;
+
+struct GlimmerCkptHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t token_len;
+    uint32_t num_pages;
+    uint32_t saved_pos;
+    uint32_t swa_valid_rows;
+    uint32_t num_swa_layers;
+    uint32_t sliding_window;
+    uint32_t kv_dim;
+    uint32_t num_full_layers;
+    uint32_t kv_nvfp4;
+    uint32_t has_dflash2;
+    uint32_t df2_pos;
+    uint32_t reserved;
+    uint64_t swa_k_bytes;
+    uint64_t df2_bytes;
+    uint64_t full_page_bytes;
+};
+static_assert(sizeof(GlimmerCkptHeader) == 80u, "GlimmerCkptHeader must be 80 bytes");
+
+inline uint64_t glimmer_fnv1a_u64(uint64_t h, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        h ^= (v >> (i * 8)) & 0xFFull;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+inline uint32_t glimmer_f32_bits(float f) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(float));
+    return u;
+}
+
+} /* anonymous namespace */
+
+uint64_t glimmer_engine_snapshot_fingerprint(const GlimmerEngine* eng) {
+    if (!eng) return 0ull;
+    const GlimmerModelConfig& c = eng->cfg;
+    uint64_t h = 14695981039346656037ull;
+    h = glimmer_fnv1a_u64(h, 0x474C4D52534B5631ull); /* "GLMRSKV1" */
+    h = glimmer_fnv1a_u64(h, c.hidden_size);
+    h = glimmer_fnv1a_u64(h, c.intermediate_size);
+    h = glimmer_fnv1a_u64(h, c.num_hidden_layers);
+    h = glimmer_fnv1a_u64(h, c.num_attention_heads);
+    h = glimmer_fnv1a_u64(h, c.num_key_value_heads);
+    h = glimmer_fnv1a_u64(h, c.head_dim);
+    h = glimmer_fnv1a_u64(h, c.vocab_size);
+    h = glimmer_fnv1a_u64(h, c.sliding_window);
+    h = glimmer_fnv1a_u64(h, eng->num_full_layers);
+    h = glimmer_fnv1a_u64(h, eng->num_swa_layers);
+    h = glimmer_fnv1a_u64(h, GLIMMER_KV_PAGE_TOKENS);
+    h = glimmer_fnv1a_u64(h, static_cast<uint64_t>(eng->opts.weight_format));
+    h = glimmer_fnv1a_u64(h, eng->opts.kv_nvfp4 ? 1ull : 0ull);
+    h = glimmer_fnv1a_u64(h, glimmer_f32_bits(c.rms_norm_eps));
+    h = glimmer_fnv1a_u64(h, glimmer_f32_bits(c.post_norm_eps));
+    h = glimmer_fnv1a_u64(h, glimmer_f32_bits(c.qk_scale_factor));
+    for (uint32_t l = 0u; l < c.layer_types.size(); ++l) {
+        h = glimmer_fnv1a_u64(h, static_cast<uint64_t>(c.layer_types[l]));
+    }
+    for (uint32_t l = 0u; l < c.layer_rope_theta.size(); ++l) {
+        h = glimmer_fnv1a_u64(h, glimmer_f32_bits(c.layer_rope_theta[l]));
+    }
+    const bool has_df2 = eng->dflash2_loaded();
+    h = glimmer_fnv1a_u64(h, has_df2 ? 1ull : 0ull);
+    if (has_df2) {
+        const GlimmerDFlash2Config& dc = eng->dflash2->config();
+        h = glimmer_fnv1a_u64(h, dc.num_hidden_layers);
+        h = glimmer_fnv1a_u64(h, dc.block_size);
+        h = glimmer_fnv1a_u64(h, eng->dflash2->ring_slots());
+        h = glimmer_fnv1a_u64(h, dc.is_nvfp4 ? 1ull : 0ull);
+        h = glimmer_fnv1a_u64(h, dc.num_taps());
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ull;
+    h ^= h >> 33;
+    return (h == 0ull) ? 1ull : h;
+}
+
+bool glimmer_engine_serialize_checkpoint(GlimmerEngine* eng,
+                                         const GlimmerStateSnapshot* snap,
+                                         const int32_t* pages,
+                                         uint32_t num_pages,
+                                         uint32_t token_len,
+                                         std::vector<uint8_t>& out_payload) {
+    out_payload.clear();
+    if (!eng) return false;
+    if (eng->num_swa_layers > 0u && eng->cfg.sliding_window > 0u && !snap) return false;
+
+    const uint32_t saved_pos = snap ? snap->saved_pos : token_len;
+    const uint32_t swa_valid_rows = (eng->num_swa_layers > 0u && eng->cfg.sliding_window > 0u)
+        ? std::min(saved_pos, eng->cfg.sliding_window)
+        : 0u;
+    const size_t swa_layer_width = (size_t)swa_valid_rows * eng->cfg.kv_dim() * sizeof(__nv_bfloat16);
+    const size_t swa_layer_pitch = (size_t)eng->cfg.sliding_window * eng->cfg.kv_dim() * sizeof(__nv_bfloat16);
+    const size_t swa_k_bytes     = (size_t)eng->num_swa_layers * swa_layer_width;
+    if (swa_k_bytes > 0u && (!snap || !snap->d_swa_k || !snap->d_swa_v)) return false;
+
+    const bool   save_df2  = (snap != nullptr && snap->has_dflash2 &&
+                              snap->d_df2_kv_ring != nullptr && snap->df2_ring_bytes > 0u);
+    const size_t df2_bytes = save_df2 ? snap->df2_ring_bytes : 0u;
+    const size_t full_bpp  = (eng->num_full_layers > 0u) ? eng->full_kv_bytes_per_page() : 0u;
+
+    if (num_pages > 0u && full_bpp > 0u) {
+        if (!pages) return false;
+        uint32_t max_pid = 0u;
+        for (uint32_t i = 0u; i < num_pages; ++i) {
+            const int32_t pid = pages[i];
+            if (pid < 0 || (uint32_t)pid >= eng->kv_pool_pages) return false;
+            if ((uint32_t)pid > max_pid) max_pid = (uint32_t)pid;
+        }
+        if (!eng->ensure_full_pages_mapped(max_pid + 1u, eng->stream)) return false;
+    }
+
+    const size_t full_total_bytes = (size_t)num_pages * 2u * full_bpp;
+    const size_t total_bytes      = sizeof(GlimmerCkptHeader) + 2u * swa_k_bytes + df2_bytes + full_total_bytes;
+
+    try {
+        out_payload.resize(total_bytes);
+    } catch (...) {
+        out_payload.clear();
+        return false;
+    }
+
+    GlimmerCkptHeader hdr{};
+    hdr.magic           = kGlimmerCkptMagic;
+    hdr.version         = kGlimmerCkptVersion;
+    hdr.token_len       = token_len;
+    hdr.num_pages       = num_pages;
+    hdr.saved_pos       = saved_pos;
+    hdr.swa_valid_rows  = swa_valid_rows;
+    hdr.num_swa_layers  = eng->num_swa_layers;
+    hdr.sliding_window  = eng->cfg.sliding_window;
+    hdr.kv_dim          = eng->cfg.kv_dim();
+    hdr.num_full_layers = eng->num_full_layers;
+    hdr.kv_nvfp4        = eng->opts.kv_nvfp4 ? 1u : 0u;
+    hdr.has_dflash2     = save_df2 ? 1u : 0u;
+    hdr.df2_pos         = save_df2 ? snap->df2_pos : 0u;
+    hdr.reserved        = 0u;
+    hdr.swa_k_bytes     = swa_k_bytes;
+    hdr.df2_bytes       = df2_bytes;
+    hdr.full_page_bytes = full_bpp;
+
+    uint8_t* p = out_payload.data();
+    std::memcpy(p, &hdr, sizeof(hdr));
+    p += sizeof(hdr);
+
+    if (swa_k_bytes > 0u) {
+        if (cudaMemcpy2DAsync(p, swa_layer_width, snap->d_swa_k, swa_layer_pitch,
+                              swa_layer_width, eng->num_swa_layers,
+                              cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess) {
+            out_payload.clear();
+            return false;
+        }
+        p += swa_k_bytes;
+        if (cudaMemcpy2DAsync(p, swa_layer_width, snap->d_swa_v, swa_layer_pitch,
+                              swa_layer_width, eng->num_swa_layers,
+                              cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess) {
+            out_payload.clear();
+            return false;
+        }
+        p += swa_k_bytes;
+    }
+
+    if (df2_bytes > 0u) {
+        if (cudaMemcpyAsync(p, snap->d_df2_kv_ring, df2_bytes,
+                            cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess) {
+            out_payload.clear();
+            return false;
+        }
+        p += df2_bytes;
+    }
+
+    if (num_pages > 0u && full_bpp > 0u) {
+        const uint8_t* k_base = static_cast<const uint8_t*>(eng->full_k_slab.data());
+        const uint8_t* v_base = static_cast<const uint8_t*>(eng->full_v_slab.data());
+        for (uint32_t i = 0u; i < num_pages; ++i) {
+            const uint32_t pid = static_cast<uint32_t>(pages[i]);
+            if (cudaMemcpyAsync(p, k_base + (size_t)pid * full_bpp, full_bpp,
+                                cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess) {
+                out_payload.clear();
+                return false;
+            }
+            p += full_bpp;
+            if (cudaMemcpyAsync(p, v_base + (size_t)pid * full_bpp, full_bpp,
+                                cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess) {
+                out_payload.clear();
+                return false;
+            }
+            p += full_bpp;
+        }
+    }
+
+    if (cudaStreamSynchronize(eng->stream) != cudaSuccess) {
+        out_payload.clear();
+        return false;
+    }
+    return true;
+}
+
+bool glimmer_engine_deserialize_checkpoint(GlimmerEngine* eng,
+                                           const uint8_t* payload,
+                                           size_t payload_bytes,
+                                           GlimmerStateSnapshot* dst_snap,
+                                           const int32_t* dst_pages,
+                                           uint32_t num_pages,
+                                           uint32_t expected_token_len) {
+    if (!eng || !payload || payload_bytes < sizeof(GlimmerCkptHeader)) return false;
+    if (eng->num_swa_layers > 0u && eng->cfg.sliding_window > 0u && !dst_snap) return false;
+
+    GlimmerCkptHeader hdr{};
+    std::memcpy(&hdr, payload, sizeof(hdr));
+    if (hdr.magic != kGlimmerCkptMagic ||
+        hdr.version != kGlimmerCkptVersion ||
+        hdr.token_len != expected_token_len ||
+        hdr.num_pages != num_pages ||
+        hdr.num_swa_layers != eng->num_swa_layers ||
+        hdr.sliding_window != eng->cfg.sliding_window ||
+        hdr.kv_dim != eng->cfg.kv_dim() ||
+        hdr.num_full_layers != eng->num_full_layers ||
+        hdr.kv_nvfp4 != (eng->opts.kv_nvfp4 ? 1u : 0u) ||
+        hdr.swa_valid_rows > eng->cfg.sliding_window) {
+        return false;
+    }
+
+    const size_t swa_layer_width = (size_t)hdr.swa_valid_rows * eng->cfg.kv_dim() * sizeof(__nv_bfloat16);
+    const size_t swa_layer_pitch = (size_t)eng->cfg.sliding_window * eng->cfg.kv_dim() * sizeof(__nv_bfloat16);
+    const size_t exp_swa_k_bytes = (size_t)eng->num_swa_layers * swa_layer_width;
+    const size_t exp_full_bpp    = (eng->num_full_layers > 0u) ? eng->full_kv_bytes_per_page() : 0u;
+    if (hdr.swa_k_bytes != exp_swa_k_bytes || hdr.full_page_bytes != exp_full_bpp) return false;
+    if (hdr.has_dflash2 == 0u && hdr.df2_bytes != 0u) return false;
+    if (hdr.has_dflash2 != 0u && dst_snap && dst_snap->d_df2_kv_ring &&
+        hdr.df2_bytes != dst_snap->df2_ring_bytes) {
+        return false;
+    }
+
+    /* Overflow-safe exact payload length check */
+    const uint64_t fixed_b = sizeof(GlimmerCkptHeader);
+    const uint64_t swa_tot = hdr.swa_k_bytes * 2ull;
+    if (hdr.swa_k_bytes > UINT64_MAX / 2ull) return false;
+    if (exp_full_bpp > 0u && (uint64_t)num_pages > (UINT64_MAX / 2ull) / exp_full_bpp) return false;
+    const uint64_t full_tot = (uint64_t)num_pages * 2ull * exp_full_bpp;
+    if (UINT64_MAX - fixed_b < swa_tot ||
+        UINT64_MAX - fixed_b - swa_tot < hdr.df2_bytes ||
+        UINT64_MAX - fixed_b - swa_tot - hdr.df2_bytes < full_tot) {
+        return false;
+    }
+    if (fixed_b + swa_tot + hdr.df2_bytes + full_tot != static_cast<uint64_t>(payload_bytes)) {
+        return false;
+    }
+
+    if (num_pages > 0u && exp_full_bpp > 0u) {
+        if (!dst_pages) return false;
+        uint32_t max_pid = 0u;
+        for (uint32_t i = 0u; i < num_pages; ++i) {
+            const int32_t pid = dst_pages[i];
+            if (pid < 0 || (uint32_t)pid >= eng->kv_pool_pages) return false;
+            if ((uint32_t)pid > max_pid) max_pid = (uint32_t)pid;
+        }
+        if (!eng->ensure_full_pages_mapped(max_pid + 1u, eng->stream)) return false;
+    }
+
+    const uint8_t* p = payload + sizeof(GlimmerCkptHeader);
+
+    if (dst_snap) {
+        dst_snap->saved_pos = hdr.saved_pos;
+    }
+    if (exp_swa_k_bytes > 0u) {
+        if (!dst_snap || !dst_snap->d_swa_k || !dst_snap->d_swa_v) return false;
+        if (cudaMemcpy2DAsync(dst_snap->d_swa_k, swa_layer_pitch, p, swa_layer_width,
+                              swa_layer_width, eng->num_swa_layers,
+                              cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+            return false;
+        }
+        p += exp_swa_k_bytes;
+        if (cudaMemcpy2DAsync(dst_snap->d_swa_v, swa_layer_pitch, p, swa_layer_width,
+                              swa_layer_width, eng->num_swa_layers,
+                              cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+            return false;
+        }
+        p += exp_swa_k_bytes;
+    }
+
+    if (dst_snap) {
+        if (hdr.has_dflash2 != 0u && hdr.df2_bytes > 0u && dst_snap->d_df2_kv_ring != nullptr) {
+            if (cudaMemcpyAsync(dst_snap->d_df2_kv_ring, p, hdr.df2_bytes,
+                                cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+                return false;
+            }
+            dst_snap->has_dflash2 = true;
+            dst_snap->df2_pos     = hdr.df2_pos;
+        } else {
+            dst_snap->has_dflash2 = false;
+            dst_snap->df2_pos     = 0u;
+        }
+    }
+    p += hdr.df2_bytes;
+
+    if (num_pages > 0u && exp_full_bpp > 0u) {
+        uint8_t* k_base = static_cast<uint8_t*>(eng->full_k_slab.data());
+        uint8_t* v_base = static_cast<uint8_t*>(eng->full_v_slab.data());
+        for (uint32_t i = 0u; i < num_pages; ++i) {
+            const uint32_t pid = static_cast<uint32_t>(dst_pages[i]);
+            if (cudaMemcpyAsync(k_base + (size_t)pid * exp_full_bpp, p, exp_full_bpp,
+                                cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+                return false;
+            }
+            p += exp_full_bpp;
+            if (cudaMemcpyAsync(v_base + (size_t)pid * exp_full_bpp, p, exp_full_bpp,
+                                cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+                return false;
+            }
+            p += exp_full_bpp;
+        }
+    }
+
+    /* Synchronize before returning since caller's host `payload` buffer may be freed immediately. */
+    return cudaStreamSynchronize(eng->stream) == cudaSuccess;
 }

@@ -15,6 +15,7 @@ GLIMMER_HOST_HEADERS := \
 	$(GLIMMER_DIR)/glimmer_kernels.h \
 	$(GLIMMER_DIR)/glimmer_safetensors.h \
 	$(GLIMMER_DIR)/glimmer_dflash2.h \
+	$(GLIMMER_DIR)/glimmer_vision.h \
 	$(GLIMMER_DIR)/glimmer_engine.h
 
 GLIMMER_KERNEL_HEADERS := \
@@ -36,7 +37,16 @@ GLIMMER_ADAPTER_HEADERS := \
 	src/core/sparkles_registry.h \
 	$(GLIMMER_DIR)/glimmer_config.h \
 	$(GLIMMER_DIR)/glimmer_tokenizer.h \
+	$(GLIMMER_DIR)/glimmer_vision.h \
 	$(GLIMMER_DIR)/glimmer_backend.h
+
+GLIMMER_VISION_HEADERS := \
+	src/core/sm121_primitives.cuh \
+	src/core/sparkles_image.h \
+	$(GLIMMER_DIR)/glimmer_config.h \
+	$(GLIMMER_DIR)/glimmer_common.cuh \
+	$(GLIMMER_DIR)/glimmer_safetensors.h \
+	$(GLIMMER_DIR)/glimmer_vision.h
 
 GLIMMER_KERNEL_SRCS := \
 	$(GLIMMER_DIR)/kernels_core.cu \
@@ -48,6 +58,8 @@ GLIMMER_ENGINE_OBJS    := \
 	$(GLIMMER_BUILD)/glimmer_loader.o \
 	$(GLIMMER_BUILD)/glimmer_dflash2.o \
 	$(GLIMMER_BUILD)/glimmer_engine.o \
+	$(GLIMMER_BUILD)/glimmer_vision_cpu.o \
+	$(GLIMMER_BUILD)/glimmer_vision.o \
 	$(GLIMMER_KERNEL_OBJS)
 GLIMMER_TOKENIZER_OBJS := $(GLIMMER_BUILD)/glimmer_tokenizer.o
 GLIMMER_ADAPTER_OBJS   := $(GLIMMER_BUILD)/glimmer_backend.o
@@ -74,6 +86,12 @@ $(GLIMMER_BUILD)/glimmer_dflash2.o: $(GLIMMER_DIR)/glimmer_dflash2.cu $(GLIMMER_
 $(GLIMMER_BUILD)/glimmer_engine.o: $(GLIMMER_DIR)/glimmer_engine.cu $(GLIMMER_HOST_HEADERS) Makefile $(GLIMMER_MK) | $(GLIMMER_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(GLIMMER_INC) -c $< -o $@
 
+$(GLIMMER_BUILD)/glimmer_vision_cpu.o: $(GLIMMER_DIR)/glimmer_vision_cpu.cpp $(GLIMMER_DIR)/glimmer_vision.h src/core/sparkles_image.h src/sparkles_json.h Makefile $(GLIMMER_MK) | $(GLIMMER_BUILD)
+	$(CXX) $(CXXFLAGS) $(GLIMMER_INC) -c $< -o $@
+
+$(GLIMMER_BUILD)/glimmer_vision.o: $(GLIMMER_DIR)/glimmer_vision.cu $(GLIMMER_VISION_HEADERS) Makefile $(GLIMMER_MK) | $(GLIMMER_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(GLIMMER_INC) -c $< -o $@
+
 $(GLIMMER_BUILD)/glimmer_tokenizer.o: $(GLIMMER_DIR)/glimmer_tokenizer.cpp $(GLIMMER_TOKENIZER_HEADERS) Makefile $(GLIMMER_MK) | $(GLIMMER_BUILD)
 	$(CXX) $(CXXFLAGS) $(GLIMMER_INC) -c $< -o $@
 
@@ -92,5 +110,5 @@ $(GLIMMER_BUILD)/test_glimmer_parity.o: tests/test_glimmer_parity.cu $(GLIMMER_H
 $(BUILD_DIR)/test_glimmer_parity: $(GLIMMER_BUILD)/test_glimmer_parity.o $(GLIMMER_ENGINE_OBJS) $(GLIMMER_TOKENIZER_OBJS)
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_glimmer_host: tests/test_glimmer_host.cpp $(GLIMMER_DIR)/glimmer_config.cpp $(GLIMMER_DIR)/glimmer_tokenizer.cpp $(GLIMMER_DIR)/glimmer_config.h $(GLIMMER_DIR)/glimmer_tokenizer.h $(GLIMMER_DIR)/glimmer_safetensors.h | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(GLIMMER_INC) tests/test_glimmer_host.cpp $(GLIMMER_DIR)/glimmer_config.cpp $(GLIMMER_DIR)/glimmer_tokenizer.cpp -o $@
+$(BUILD_DIR)/test_glimmer_host: tests/test_glimmer_host.cpp $(GLIMMER_DIR)/glimmer_config.cpp $(GLIMMER_DIR)/glimmer_tokenizer.cpp $(GLIMMER_DIR)/glimmer_vision_cpu.cpp $(GLIMMER_DIR)/glimmer_config.h $(GLIMMER_DIR)/glimmer_tokenizer.h $(GLIMMER_DIR)/glimmer_vision.h $(GLIMMER_DIR)/glimmer_safetensors.h src/core/sparkles_image.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(GLIMMER_INC) tests/test_glimmer_host.cpp $(GLIMMER_DIR)/glimmer_config.cpp $(GLIMMER_DIR)/glimmer_tokenizer.cpp $(GLIMMER_DIR)/glimmer_vision_cpu.cpp -o $@
