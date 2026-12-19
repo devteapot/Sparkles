@@ -132,6 +132,8 @@ uint32_t inkling2_engine_max_pages_per_seq(const Inkling2Engine* eng);
 bool                inkling2_engine_is_kv_fp8(const Inkling2Engine* eng);
 Inkling2DenseMode   inkling2_engine_dense_mode(const Inkling2Engine* eng);
 const char*         inkling2_dense_mode_name(Inkling2DenseMode mode);
+bool                inkling2_engine_q2_lm_head_enabled(const Inkling2Engine* eng);
+uint64_t            inkling2_engine_q2_lm_head_fallbacks(const Inkling2Engine* eng);
 bool                inkling2_engine_has_dspark(const Inkling2Engine* eng);
 bool                inkling2_engine_use_suffix(const Inkling2Engine* eng);
 Inkling2DSparkQuant    inkling2_engine_dspark_quant(const Inkling2Engine* eng);
