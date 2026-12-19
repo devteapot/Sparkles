@@ -29,6 +29,7 @@ CLI_LIB_SRCS := src/cli/json_mini.c src/cli/http_client.c src/cli/discovery.c sr
 ENABLE_QWEN4    ?= 1
 ENABLE_INKLING2 ?= 1
 ENABLE_M5       ?= 1
+ENABLE_GLIMMER  ?= 1
 
 MODEL_BACKEND_OBJS  :=
 MODEL_REGISTRY_DEPS :=
@@ -44,6 +45,10 @@ endif
 
 ifeq ($(ENABLE_M5),1)
 include src/models/m5/model.mk
+endif
+
+ifeq ($(ENABLE_GLIMMER),1)
+include src/models/glimmer/model.mk
 endif
 
 CORE_HEADERS := \
@@ -64,12 +69,13 @@ SERVING_HEADERS := \
 CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)
 
-.PHONY: all server serve clean test test-serving test-cpu test-vectors test-vectors-qwen4 test-vectors-inkling2 test-vectors-m5 test-quality-smoke test-quality-hard test-inkling2 test-m5 test-vision test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase cli top test-cli
+.PHONY: all server serve clean test test-serving test-cpu test-vectors test-vectors-qwen4 test-vectors-inkling2 test-vectors-m5 test-vectors-glimmer test-quality-smoke test-quality-hard test-inkling2 test-m5 test-glimmer test-vision test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase cli top test-cli
 
 CANONICAL_MODEL  ?= models/qwen4_recipe_b_plus_h2.q4gb10
 QWEN4_PLE_FP8    ?= models/qwen4_ple_fp8.bin
 INKLING2_MODEL   ?= models/Inkling-2-Mini
 M5_MODEL         ?= models/Mistral-5-Nano
+GLIMMER_MODEL    ?= models/Muse-Glimmer-1.5-30B
 PYTHON           ?= $(firstword $(wildcard venv-ref/bin/python ../venvs/venv-ref/bin/python) python3)
 ARCH             ?= qwen4
 MODEL            ?=
@@ -77,6 +83,7 @@ BASE_URL         ?= http://127.0.0.1:8000
 QWEN4_VEC_FLAGS  ?= --ple-fp8-file $(QWEN4_PLE_FP8) --kv-nvfp4 --indexer-fp8 --gdn-state-bf16
 INK2_VEC_FLAGS   ?= --dense-int8 --kv-fp8
 M5_VEC_FLAGS     ?= --no-vision
+GLIMMER_VEC_FLAGS ?= --no-vision
 VECTOR_ARGS      ?=
 EVAL_ARGS        ?=
 
@@ -89,6 +96,9 @@ ALL_TARGETS += $(INK2_ENGINE)
 endif
 ifeq ($(ENABLE_M5),1)
 ALL_TARGETS += $(M5_ENGINE)
+endif
+ifeq ($(ENABLE_GLIMMER),1)
+ALL_TARGETS += $(GLIMMER_ENGINE)
 endif
 
 all: $(ALL_TARGETS)
@@ -175,10 +185,13 @@ test: $(TEST_BIN) $(ENGINE)
 test-serving: $(SERVING_TEST_BIN)
 	./$(SERVING_TEST_BIN)
 
-test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) test-opencode-stress-selftest test-cli
+test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) $(if $(filter 1,$(ENABLE_GLIMMER)),$(BUILD_DIR)/test_glimmer_host) test-opencode-stress-selftest test-cli
 	./$(IMAGE_TEST_BIN)
 ifeq ($(ENABLE_M5),1)
 	./$(BUILD_DIR)/test_m5_host
+endif
+ifeq ($(ENABLE_GLIMMER),1)
+	./$(BUILD_DIR)/test_glimmer_host
 endif
 	$(PYTHON) tools/test_rex_board.py
 	PYTHONPATH=. $(PYTHON) tools/svec_lab/test_svec_lab.py
@@ -187,10 +200,10 @@ endif
 	$(PYTHON) tests/test_docs_hygiene.py
 	$(PYTHON) .agents/skills/sparkles-model-bootstrap/scripts/bootstrap_model.py --self-test
 
-test-vectors: $(if $(filter inkling2,$(ARCH)),$(INK2_ENGINE),$(if $(filter m5,$(ARCH)),$(M5_ENGINE),$(ENGINE)))
+test-vectors: $(if $(filter inkling2,$(ARCH)),$(INK2_ENGINE),$(if $(filter m5,$(ARCH)),$(M5_ENGINE),$(if $(filter glimmer,$(ARCH)),$(GLIMMER_ENGINE),$(ENGINE))))
 	$(PYTHON) tests/test_logprob_vectors.py --verify --arch $(ARCH) \
-	  --model $(if $(MODEL),$(MODEL),$(if $(filter inkling2,$(ARCH)),$(INKLING2_MODEL),$(if $(filter m5,$(ARCH)),$(M5_MODEL),$(CANONICAL_MODEL)))) \
-	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args "$(if $(filter inkling2,$(ARCH)),$(INK2_VEC_FLAGS),$(if $(filter m5,$(ARCH)),$(M5_VEC_FLAGS),$(QWEN4_VEC_FLAGS)))")
+	  --model $(if $(MODEL),$(MODEL),$(if $(filter inkling2,$(ARCH)),$(INKLING2_MODEL),$(if $(filter m5,$(ARCH)),$(M5_MODEL),$(if $(filter glimmer,$(ARCH)),$(GLIMMER_MODEL),$(CANONICAL_MODEL))))) \
+	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args "$(if $(filter inkling2,$(ARCH)),$(INK2_VEC_FLAGS),$(if $(filter m5,$(ARCH)),$(M5_VEC_FLAGS),$(if $(filter glimmer,$(ARCH)),$(GLIMMER_VEC_FLAGS),$(QWEN4_VEC_FLAGS))))")
 
 test-vectors-qwen4: $(ENGINE)
 	$(PYTHON) tests/test_logprob_vectors.py --verify --arch qwen4 \
@@ -206,6 +219,11 @@ test-vectors-m5: $(M5_ENGINE)
 	$(PYTHON) tests/test_logprob_vectors.py --verify --arch m5 \
 	  --model $(if $(MODEL),$(MODEL),$(M5_MODEL)) \
 	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args "$(M5_VEC_FLAGS)")
+
+test-vectors-glimmer: $(GLIMMER_ENGINE)
+	$(PYTHON) tests/test_logprob_vectors.py --verify --arch glimmer \
+	  --model $(if $(MODEL),$(MODEL),$(GLIMMER_MODEL)) \
+	  $(if $(VECTOR_ARGS),$(VECTOR_ARGS),--extra-args "$(GLIMMER_VEC_FLAGS)")
 
 test-quality-smoke:
 	$(PYTHON) tools/eval_suite.py --suite hard-smoke --server-url $(BASE_URL) --arch $(ARCH) $(EVAL_ARGS)
@@ -224,6 +242,9 @@ test-m5: $(BUILD_DIR)/test_m5_host $(BUILD_DIR)/test_m5_parity $(M5_ENGINE) $(SE
 	  trap 'rm -rf "$${M5_TMP}"' EXIT; \
 	  $(PYTHON) tests/test_m5_reference.py --out-dir "$${M5_TMP}" && \
 	  ./$(BUILD_DIR)/test_m5_parity "$${M5_TMP}"
+
+test-glimmer: $(BUILD_DIR)/test_glimmer_host $(GLIMMER_ENGINE) $(SERVER)
+	./$(BUILD_DIR)/test_glimmer_host
 
 test-vision: $(SERVER)
 ifeq ($(ARCH),inkling2)

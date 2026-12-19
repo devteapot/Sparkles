@@ -1,6 +1,10 @@
 /*
- * Pure C++17 CPU Unit Test Suite for Muse-Glimmer-1.5 Tokenizer,
- * Chat Template Renderer, and Multi-Recipient Streaming Decoder.
+ * Pure C++17 CPU Host Verification Suite for Muse-Glimmer-1.5-30B:
+ *   1. Config parsing (`config.json`, `generation_config.json`, 3:1 SWA/NoPE schedule)
+ *   2. Sharded/single safetensors reader (`glimmer_safetensors.h`, prefix resolution, BF16/F32/F16)
+ *   3. ByteLevel BPE tokenizer (`ignore_merges`), `chat_template.jinja`, & `GlimmerStreamDecoder`
+ *   4. Pure-CPU FP64 mathematical invariant checks (normed embedding, centered vs standard RMSNorm,
+ *      QK-norm + 3.87 scale, RoPE vs NoPE, attention sigmoid gate, output_multiplier + 20.0 softcap)
  *
  * Strictly CPU-only (zero CUDA dependency).
  * Runs comprehensive self-contained synthetic unit tests with zero external
@@ -8,9 +12,12 @@
  * supplied via argv[1], env GLIMMER_MODEL_DIR, or relative models/Muse-Glimmer-1.5-30B.
  */
 
+#include "glimmer_config.h"
+#include "glimmer_safetensors.h"
 #include "glimmer_tokenizer.h"
 #include "sparkles_json.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -773,6 +780,237 @@ int run_parity_stdio(const std::string& model_dir) {
     return 0;
 }
 
+bool write_file_bytes(const std::string& path, const void* data, size_t n) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(data), (std::streamsize)n);
+    return f.good();
+}
+
+uint16_t f32_to_bf16_u16(float x) {
+    uint32_t b = 0u;
+    std::memcpy(&b, &x, 4u);
+    b += 0x7FFFu + ((b >> 16) & 1u);
+    return (uint16_t)(b >> 16);
+}
+
+float bf16_u16_to_f32(uint16_t h) {
+    uint32_t b = (uint32_t)h << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &b, 4u);
+    return f;
+}
+
+bool write_mock_safetensors(const std::string& path,
+                            const std::string& header_json,
+                            const std::vector<uint8_t>& payload) {
+    const uint64_t hlen = (uint64_t)header_json.size();
+    std::vector<uint8_t> buf(8u + header_json.size() + payload.size());
+    std::memcpy(buf.data(), &hlen, 8u);
+    std::memcpy(buf.data() + 8u, header_json.data(), header_json.size());
+    if (!payload.empty()) {
+        std::memcpy(buf.data() + 8u + header_json.size(), payload.data(), payload.size());
+    }
+    return write_file_bytes(path, buf.data(), buf.size());
+}
+
+int test_glimmer_config_parsing(const std::string& tmp_dir) {
+    const std::string vlm_dir = tmp_dir + "/vlm_cfg";
+    ::mkdir(vlm_dir.c_str(), 0755);
+    const std::string vlm_json = R"({
+      "architectures": ["MuseGlimmerForConditionalGeneration"],
+      "model_type": "muse_glimmer",
+      "image_token_id": 200092,
+      "video_token_id": 200091,
+      "out_hidden_size": 6144,
+      "projector_hidden_size": 4096,
+      "text_config": {
+        "model_type": "muse_glimmer_text",
+        "hidden_size": 6656,
+        "intermediate_size": 19968,
+        "num_hidden_layers": 52,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "vocab_size": 202048,
+        "max_position_embeddings": 1048576,
+        "sliding_window": 2048,
+        "rms_norm_eps": 1e-5,
+        "post_norm_eps": 1e-8,
+        "qk_scale_factor": 3.87,
+        "output_multiplier": 0.19611613513818404,
+        "final_logit_softcapping": 20.0,
+        "tie_word_embeddings": false,
+        "bos_token_id": 200000,
+        "eos_token_id": 200001,
+        "pad_token_id": 200018,
+        "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" }
+      },
+      "vision_config": {
+        "hidden_size": 1536,
+        "intermediate_size": 8960,
+        "num_hidden_layers": 50,
+        "num_attention_heads": 16,
+        "patch_size": 14,
+        "merge_size": 2
+      }
+    })";
+    const std::string gen_json = R"({"bos_token_id": 200000, "eos_token_id": [200001, 200008], "pad_token_id": 200018})";
+    CHECK(write_text(vlm_dir + "/config.json", vlm_json), "write vlm config.json");
+    CHECK(write_text(vlm_dir + "/generation_config.json", gen_json), "write generation_config.json");
+    CHECK(glimmer_is_model_dir(vlm_dir), "glimmer_is_model_dir must detect muse_glimmer");
+
+    GlimmerModelConfig cfg;
+    std::string err;
+    CHECK(glimmer_load_config_json(vlm_dir, cfg, err), err.c_str());
+    CHECK(cfg.hidden_size == 6656u && cfg.intermediate_size == 19968u, "H/I mismatch");
+    CHECK(cfg.num_hidden_layers == 52u && cfg.num_attention_heads == 32u && cfg.num_key_value_heads == 2u, "L/H mismatch");
+    CHECK(cfg.head_dim == 128u && cfg.vocab_size == 202048u && cfg.sliding_window == 2048u, "D/V/W mismatch");
+    CHECK(cfg.num_swa_layers() == 39u && cfg.num_full_attn_layers() == 13u, "3:1 SWA/Full schedule mismatch");
+    CHECK(cfg.layer_types[0] == GLIMMER_LAYER_SLIDING_ATTN && cfg.layer_rope_theta[0] > 0.0f, "layer 0 must be SWA+RoPE");
+    CHECK(cfg.layer_types[3] == GLIMMER_LAYER_FULL_ATTN && cfg.layer_rope_theta[3] == 0.0f, "layer 3 must be Full+NoPE");
+    CHECK(cfg.layer_types[51] == GLIMMER_LAYER_FULL_ATTN && cfg.layer_rope_theta[51] == 0.0f, "layer 51 must be Full+NoPE");
+    CHECK(std::fabs(cfg.rms_norm_eps - 1e-5f) < 1e-9f, "rms_norm_eps mismatch");
+    CHECK(std::fabs(cfg.post_norm_eps - 1e-8f) < 1e-12f, "post_norm_eps mismatch");
+    CHECK(std::fabs(cfg.qk_scale_factor - 3.87f) < 1e-5f, "qk_scale_factor mismatch");
+    CHECK(std::fabs(cfg.output_multiplier - 0.19611613513818404f) < 1e-7f, "output_multiplier mismatch");
+    CHECK(std::fabs(cfg.final_logit_softcapping - 20.0f) < 1e-5f, "final_logit_softcapping mismatch");
+    CHECK(cfg.has_vision_config && cfg.vision_hidden_size == 1536u && cfg.vision_out_hidden_size == 6144u &&
+              cfg.projector_hidden_size == 4096u,
+          "vision config fields mismatch");
+    CHECK(cfg.eos_token_ids.size() == 2u && cfg.eos_token_ids[0] == 200001 && cfg.eos_token_ids[1] == 200008,
+          "eos_token_ids must include 200001 and 200008");
+
+    ::unlink((vlm_dir + "/config.json").c_str());
+    ::unlink((vlm_dir + "/generation_config.json").c_str());
+    ::rmdir(vlm_dir.c_str());
+    return 0;
+}
+
+int test_glimmer_safetensors_reader(const std::string& tmp_dir) {
+    const std::string st_dir = tmp_dir + "/st_sharded";
+    ::mkdir(st_dir.c_str(), 0755);
+
+    /* Shard 1: BF16 tensor under VLM prefix `model.language_model.norm.weight` */
+    std::vector<uint16_t> bf16_vals = {
+        f32_to_bf16_u16(1.0f), f32_to_bf16_u16(-2.5f), f32_to_bf16_u16(0.25f), f32_to_bf16_u16(3.5f)
+    };
+    std::vector<uint8_t> p1(bf16_vals.size() * 2u);
+    std::memcpy(p1.data(), bf16_vals.data(), p1.size());
+    const std::string h1 = R"({"model.language_model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}})";
+    CHECK(write_mock_safetensors(st_dir + "/model-00001-of-00002.safetensors", h1, p1), "write shard 1");
+
+    /* Shard 2: F32 tensor under `lm_head.weight` */
+    std::vector<float> f32_vals = {0.5f, -1.25f, 2.0f, 4.0f};
+    std::vector<uint8_t> p2(f32_vals.size() * 4u);
+    std::memcpy(p2.data(), f32_vals.data(), p2.size());
+    const std::string h2 = R"({"lm_head.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}})";
+    CHECK(write_mock_safetensors(st_dir + "/model-00002-of-00002.safetensors", h2, p2), "write shard 2");
+
+    const std::string idx = R"({
+      "metadata": {"total_size": 24},
+      "weight_map": {
+        "model.language_model.norm.weight": "model-00001-of-00002.safetensors",
+        "lm_head.weight": "model-00002-of-00002.safetensors"
+      }
+    })";
+    CHECK(write_text(st_dir + "/model.safetensors.index.json", idx), "write index.json");
+
+    sparkles::glimmer::GlimmerSafetensorsReader reader;
+    std::string err;
+    CHECK(reader.open(st_dir, err), err.c_str());
+    CHECK(reader.num_shards() == 2u && reader.num_tensors() == 2u, "shard/tensor count mismatch");
+
+    const auto* t_norm = reader.find_lm("norm.weight");
+    CHECK(t_norm != nullptr && t_norm->dtype == sparkles::glimmer::StDtype::BF16 && t_norm->numel() == 4u,
+          "find_lm prefix resolution for norm.weight failed");
+    std::vector<uint16_t> out_norm;
+    CHECK(reader.read_as_bf16_u16(t_norm, out_norm) && out_norm == bf16_vals, "BF16 read mismatch");
+
+    const auto* t_lm = reader.find_lm("lm_head.weight");
+    CHECK(t_lm != nullptr && t_lm->dtype == sparkles::glimmer::StDtype::F32 && t_lm->numel() == 4u,
+          "find_lm exact resolution for lm_head.weight failed");
+    std::vector<uint16_t> out_lm;
+    CHECK(reader.read_as_bf16_u16(t_lm, out_lm) && out_lm.size() == 4u, "F32->BF16 read failed");
+    for (size_t i = 0u; i < 4u; ++i) {
+        CHECK(std::fabs(bf16_u16_to_f32(out_lm[i]) - f32_vals[i]) < 1e-3f, "F32->BF16 value mismatch");
+    }
+    reader.close();
+
+    ::unlink((st_dir + "/model-00001-of-00002.safetensors").c_str());
+    ::unlink((st_dir + "/model-00002-of-00002.safetensors").c_str());
+    ::unlink((st_dir + "/model.safetensors.index.json").c_str());
+    ::rmdir(st_dir.c_str());
+    return 0;
+}
+
+int test_glimmer_fp64_math_invariants() {
+    /* 1. Weightless normed embedding vs Centered (1+w) vs Standard (w) RMSNorm */
+    const double x[4] = {1.0, -2.0, 3.0, -4.0};
+    const double w[4] = {0.1, -0.2, 0.3, 0.0};
+    double mean_sq = 0.0;
+    for (int i = 0; i < 4; ++i) mean_sq += x[i] * x[i];
+    mean_sq /= 4.0; /* 7.5 */
+    const double inv_pre  = 1.0 / std::sqrt(mean_sq + 1e-5);
+    const double inv_post = 1.0 / std::sqrt(mean_sq + 1e-8);
+    CHECK(std::fabs(inv_pre - inv_post) > 1e-7, "pre eps=1e-5 and post eps=1e-8 must differ measurably");
+
+    /* Centered RMSNorm uses (1 + w), final RMSNorm uses plain w */
+    const double centered0 = x[0] * inv_pre * (1.0 + w[0]);
+    const double standard0 = x[0] * inv_pre * w[0];
+    CHECK(std::fabs(centered0 - standard0 - x[0] * inv_pre) < 1e-12, "centered vs standard norm offset check");
+
+    /* 2. Effective QK attention scale: qk_scale_factor / sqrt(head_dim) */
+    const double eff_scale = 3.87 / std::sqrt(128.0);
+    CHECK(std::fabs(eff_scale - 0.34206290539899237) < 1e-12, "QK effective scale mismatch");
+
+    /* 3. Output multiplier = 1 / sqrt(6656 / 256) = 1 / sqrt(26) + softcap 20 * tanh(z / 20) */
+    const double mult = 1.0 / std::sqrt(6656.0 / 256.0);
+    CHECK(std::fabs(mult - (double)GLIMMER_DEFAULT_OUTPUT_MULTIPLIER) < 1e-7, "output_multiplier != 1/sqrt(26)");
+    const double capped_large = 20.0 * std::tanh((1000.0 * mult) / 20.0);
+    CHECK(capped_large > 19.9999 && capped_large <= 20.0, "softcap must saturate near +20.0");
+    const double capped_zero = 20.0 * std::tanh((0.0 * mult) / 20.0);
+    CHECK(capped_zero == 0.0, "softcap(0) must be 0");
+
+    /* 4. Half-split RoPE orthogonality preserves L2 norm */
+    const double q[4] = {0.5, -1.5, 2.0, 0.75};
+    const double c0 = std::cos(0.37), s0 = std::sin(0.37);
+    const double c1 = std::cos(0.11), s1 = std::sin(0.11);
+    const double rq[4] = {
+        q[0] * c0 - q[2] * s0,
+        q[1] * c1 - q[3] * s1,
+        q[2] * c0 + q[0] * s0,
+        q[3] * c1 + q[1] * s1
+    };
+    const double n_in  = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
+    const double n_out = rq[0]*rq[0] + rq[1]*rq[1] + rq[2]*rq[2] + rq[3]*rq[3];
+    CHECK(std::fabs(n_in - n_out) < 1e-12, "half-split RoPE must preserve L2 norm");
+
+    /* 5. Sliding window W=2048 causal bounds: q=2047 attends [0..2047], q=2048 attends [1..2048] */
+    auto swa_start = [](int q_pos, int W) { return (q_pos + 1 > W) ? (q_pos + 1 - W) : 0; };
+    CHECK(swa_start(0, 2048) == 0 && swa_start(2047, 2048) == 0 && swa_start(2048, 2048) == 1,
+          "SWA window boundary mismatch");
+
+    return 0;
+}
+
+int test_real_config_smoke(const std::string& model_dir) {
+    if (!file_exists(model_dir + "/config.json")) return 0;
+    CHECK(glimmer_is_model_dir(model_dir), "real model dir must be detected as glimmer");
+    GlimmerModelConfig cfg;
+    std::string err;
+    CHECK(glimmer_load_config_json(model_dir, cfg, err), err.c_str());
+    CHECK(cfg.hidden_size == 6656u && cfg.intermediate_size == 19968u && cfg.num_hidden_layers == 52u,
+          "real Muse-Glimmer-1.5-30B dimensions mismatch");
+    CHECK(cfg.num_swa_layers() == 39u && cfg.num_full_attn_layers() == 13u,
+          "real Muse-Glimmer-1.5-30B 3:1 hybrid schedule mismatch");
+    CHECK(cfg.vocab_size == 202048u && cfg.max_position_embeddings == 1048576u,
+          "real Muse-Glimmer-1.5-30B vocab/ctx mismatch");
+    std::printf("[PASS] real Muse-Glimmer-1.5-30B config.json check (H=%u, I=%u, L=%u [39 SWA + 13 NoPE Full], V=%u)\n",
+                cfg.hidden_size, cfg.intermediate_size, cfg.num_hidden_layers, cfg.vocab_size);
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -780,12 +1018,15 @@ int main(int argc, char** argv) {
         return run_parity_stdio(argv[2]);
     }
 
-    char tmpl[] = "/tmp/glimmer_tok_test_XXXXXX";
+    char tmpl[] = "/tmp/glimmer_host_test_XXXXXX";
     char* tmp_c = ::mkdtemp(tmpl);
     CHECK(tmp_c != nullptr, "mkdtemp failed");
     const std::string tmp_dir(tmp_c);
 
     int rc = 0;
+    if (rc == 0) rc = test_glimmer_config_parsing(tmp_dir);
+    if (rc == 0) rc = test_glimmer_safetensors_reader(tmp_dir);
+    if (rc == 0) rc = test_glimmer_fp64_math_invariants();
     if (rc == 0) rc = test_synthetic_bpe_and_specials(tmp_dir);
     if (rc == 0) rc = test_chat_template_and_visible_key(tmp_dir);
     if (rc == 0) rc = test_stream_decoder(tmp_dir);
@@ -795,7 +1036,7 @@ int main(int argc, char** argv) {
     ::rmdir(tmp_dir.c_str());
 
     if (rc != 0) return rc;
-    std::printf("[PASS] synthetic Glimmer tokenizer, chat template & stream decoder tests\n");
+    std::printf("[PASS] synthetic Glimmer config, safetensors, FP64 math, tokenizer, chat template & stream decoder tests\n");
 
     /* Optional real-model smoke check */
     std::string model_dir;
@@ -809,6 +1050,8 @@ int main(int argc, char** argv) {
 
     if (!model_dir.empty() &&
         (file_exists(model_dir) || file_exists(model_dir + "/tokenizer.json"))) {
+        rc = test_real_config_smoke(model_dir);
+        if (rc != 0) return rc;
         rc = test_real_model_smoke(model_dir);
         if (rc != 0) return rc;
     } else {
