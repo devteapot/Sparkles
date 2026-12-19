@@ -568,6 +568,15 @@ struct Inkling2Engine {
     cudaGraphExec_t verify_logits_exec[MAX_VERIFY_SLOTS + 1u][2]   = {};
     bool            verify_logits_failed[MAX_VERIFY_SLOTS + 1u][2] = {};
 
+    /* Dedicated B=1 variable-depth verify CUDA Graphs (K_ver in {2, 3, 4, 6, 8}) */
+    static constexpr uint32_t MAX_SLOT0_ADAPT_K = 8u;
+    cudaGraph_t     verify_slot0_k_greedy_graph[MAX_SLOT0_ADAPT_K + 1u]  = {};
+    cudaGraphExec_t verify_slot0_k_greedy_exec[MAX_SLOT0_ADAPT_K + 1u]   = {};
+    bool            verify_slot0_k_greedy_failed[MAX_SLOT0_ADAPT_K + 1u] = {};
+    cudaGraph_t     verify_slot0_k_logits_graph[MAX_SLOT0_ADAPT_K + 1u]  = {};
+    cudaGraphExec_t verify_slot0_k_logits_exec[MAX_SLOT0_ADAPT_K + 1u]   = {};
+    bool            verify_slot0_k_logits_failed[MAX_SLOT0_ADAPT_K + 1u] = {};
+
     /* Dedicated CUDA-Graphed K_ver=16 slot-0 greedy verify (SuffixIndex + Chained-16 DSpark) */
     cudaGraph_t           verify_slot0_k16_graph  = nullptr;
     cudaGraphExec_t       verify_slot0_k16_exec   = nullptr;
@@ -575,13 +584,18 @@ struct Inkling2Engine {
     bool                  in_warmup_capture       = false;
     std::atomic<uint64_t> lazy_graph_captures{0ull};
 
-    /* Per-physical-slot Zero-VRAM SuffixIndex + observation cursors & slot-0 chained-16 streak tracking */
+    /* Per-physical-slot Zero-VRAM SuffixIndex + observation cursors & slot-0 adaptive DSpark state */
     std::vector<sparkles::SuffixIndex> slot_suffix_idx;
     std::vector<uint32_t>              slot_suffix_next_pos;
     std::vector<int32_t>               slot_suffix_last_tok;
-    uint32_t                           slot0_consec_full7     = 0u;
-    uint64_t                           slot0_suffix_cycles    = 0ull;
-    uint64_t                           slot0_chained16_cycles = 0ull;
+    uint32_t                           slot0_consec_full7      = 0u;
+    uint32_t                           slot0_consec_full_adapt = 0u;
+    uint32_t                           slot0_adapt_rounds      = 0u;
+    uint32_t                           slot0_cur_k_ver         = 8u;
+    uint32_t                           slot0_low_probe_ctr     = 0u;
+    float                              slot0_alpha_ema         = 0.72f;
+    uint64_t                           slot0_suffix_cycles     = 0ull;
+    uint64_t                           slot0_chained16_cycles  = 0ull;
 
     /* Zero-D2H GPU presence_penalty bitset & reusable sampling param staging */
     uint32_t*              d_presence_bits       = nullptr; /* [max_batch * INK2_PRESENCE_WORDS] */
@@ -2359,15 +2373,146 @@ struct Inkling2Engine {
         return gemm_unembed_f32(d_h_next, d_logits, B);
     }
 
+    static inline bool is_valid_slot0_k_ver(uint32_t K_ver) {
+        return K_ver == 2u || K_ver == 3u || K_ver == 4u || K_ver == 6u || K_ver == 8u;
+    }
+
+    static inline bool slot0_adaptive_k_env_enabled() {
+        static int cached = -1;
+        if (cached < 0) {
+            const char* v = std::getenv("SPARKLES_INK2_ADAPTIVE_K");
+            if (v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0)) {
+                cached = 0;
+            } else {
+                cached = 1;
+            }
+        }
+        return cached != 0;
+    }
+
+    static inline uint32_t slot0_force_k_env() {
+        static int cached = -1;
+        if (cached < 0) {
+            const char* v = std::getenv("SPARKLES_INK2_FORCE_K");
+            int val = 0;
+            if (v && v[0] != '\0') {
+                val = std::atoi(v);
+                if (!is_valid_slot0_k_ver((uint32_t)val)) val = 0;
+            }
+            cached = val;
+        }
+        return (uint32_t)cached;
+    }
+
+    void reset_slot0_adaptive_state() {
+        slot0_consec_full7      = 0u;
+        slot0_consec_full_adapt = 0u;
+        slot0_adapt_rounds      = 0u;
+        slot0_cur_k_ver         = 8u;
+        slot0_low_probe_ctr     = 0u;
+        slot0_alpha_ema         = 0.72f;
+    }
+
+    uint32_t slot0_choose_k_ver(bool fast_greedy, uint32_t max_emit, uint32_t rem_ctx) {
+        const uint32_t cap = std::min(8u, std::min(max_emit, rem_ctx));
+        if (cap < 2u) return 1u;
+
+        auto clamp_ladder = [](uint32_t k, uint32_t limit) -> uint32_t {
+            if (k > limit) k = limit;
+            if (k >= 8u) return 8u;
+            if (k >= 6u) return 6u;
+            if (k >= 4u) return 4u;
+            if (k >= 3u) return 3u;
+            return 2u;
+        };
+
+        const uint32_t forced = slot0_force_k_env();
+        if (forced != 0u) {
+            return clamp_ladder(forced, cap);
+        }
+        if (!slot0_adaptive_k_env_enabled()) {
+            return clamp_ladder(8u, cap);
+        }
+
+        /* Calibrated GB10 round cost curve T_round(K) = T_draft(K-1) + T_verify(K) in ms.
+         * Reflects 128-expert Top-8 MoE unique-expert scaling (~15.5, 22.5, 29.1, 41.1, 51.6 experts). */
+        static constexpr uint32_t kLadder[5]       = {2u, 3u, 4u, 6u, 8u};
+        static constexpr float    kCostGreedy[5]   = {19.5f, 24.5f, 29.0f, 37.5f, 45.5f};
+        static constexpr float    kCostSampled[5]  = {21.5f, 26.8f, 31.5f, 40.5f, 49.0f};
+        const float* costs = fast_greedy ? kCostGreedy : kCostSampled;
+
+        const float a = std::max(0.05f, std::min(0.985f, slot0_alpha_ema));
+        float best_tps = -1.0f;
+        uint32_t best_idx = 4u;
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            const uint32_t K = kLadder[i];
+            if (K > cap) break;
+            float e_emit = 1.0f;
+            float ap = a;
+            for (uint32_t j = 1u; j < K; ++j) {
+                e_emit += ap;
+                ap *= a;
+            }
+            const float tps = e_emit / costs[i];
+            if (tps > best_tps) {
+                best_tps = tps;
+                best_idx = i;
+            }
+        }
+        uint32_t chosen = kLadder[best_idx];
+
+        /* Periodic upward probe so prose -> code/JSON transitions recover K=8 / Chained-16 immediately. */
+        if (chosen < 8u && slot0_adapt_rounds >= 4u) {
+            slot0_low_probe_ctr += 1u;
+            if (slot0_low_probe_ctr >= 16u && best_idx + 1u < 5u && kLadder[best_idx + 1u] <= cap) {
+                slot0_low_probe_ctr = 0u;
+                chosen = kLadder[best_idx + 1u];
+            }
+        } else {
+            slot0_low_probe_ctr = 0u;
+        }
+
+        slot0_cur_k_ver = chosen;
+        return chosen;
+    }
+
+    void slot0_observe_accept(uint32_t K_ver, uint64_t n_accepted_drafts, bool fast_greedy) {
+        const uint32_t K_draft = (K_ver > 1u) ? (K_ver - 1u) : 0u;
+        if (K_draft == 0u) return;
+        const bool full_hit = (n_accepted_drafts >= (uint64_t)K_draft);
+        const float obs_alpha = full_hit
+            ? ((float)(K_draft + 1u) / (float)(K_draft + 1.5f))
+            : ((float)n_accepted_drafts / (float)(n_accepted_drafts + 1u));
+        slot0_alpha_ema = 0.70f * slot0_alpha_ema + 0.30f * obs_alpha;
+        slot0_adapt_rounds += 1u;
+        if (full_hit) {
+            slot0_consec_full_adapt += 1u;
+            if (K_ver < 8u && slot0_consec_full_adapt >= 2u) {
+                slot0_alpha_ema = std::max(slot0_alpha_ema, 0.86f);
+            }
+        } else {
+            slot0_consec_full_adapt = 0u;
+        }
+        slot0_consec_full7 = (fast_greedy && K_ver == 8u && n_accepted_drafts == 7ull)
+                             ? (slot0_consec_full7 + 1u) : 0u;
+    }
+
     bool ensure_verify_graph(uint32_t wB, uint32_t K_ver, bool all_greedy) {
         if (!opts.use_cuda_graph || wB == 0u || wB > max_verify_slots || wB > MAX_VERIFY_SLOTS) return false;
-        if (K_ver != 4u && K_ver != 8u) return false;
+        const bool slot0_var_k = (wB == 1u && is_valid_slot0_k_ver(K_ver));
+        if (!slot0_var_k && K_ver != 4u && K_ver != 8u) return false;
         const uint32_t M = wB * K_ver;
         if (M > max_verify_rows) return false;
         const uint32_t ki = (K_ver == 4u) ? 0u : 1u;
-        cudaGraph_t&     g      = all_greedy ? verify_greedy_graph[wB][ki]  : verify_logits_graph[wB][ki];
-        cudaGraphExec_t& exec   = all_greedy ? verify_greedy_exec[wB][ki]   : verify_logits_exec[wB][ki];
-        bool&            failed = all_greedy ? verify_greedy_failed[wB][ki] : verify_logits_failed[wB][ki];
+        cudaGraph_t&     g      = slot0_var_k
+                                  ? (all_greedy ? verify_slot0_k_greedy_graph[K_ver]  : verify_slot0_k_logits_graph[K_ver])
+                                  : (all_greedy ? verify_greedy_graph[wB][ki]         : verify_logits_graph[wB][ki]);
+        cudaGraphExec_t& exec   = slot0_var_k
+                                  ? (all_greedy ? verify_slot0_k_greedy_exec[K_ver]   : verify_slot0_k_logits_exec[K_ver])
+                                  : (all_greedy ? verify_greedy_exec[wB][ki]          : verify_logits_exec[wB][ki]);
+        bool&            failed = slot0_var_k
+                                  ? (all_greedy ? verify_slot0_k_greedy_failed[K_ver] : verify_slot0_k_logits_failed[K_ver])
+                                  : (all_greedy ? verify_greedy_failed[wB][ki]        : verify_logits_failed[wB][ki]);
         if (exec) return true;
         if (failed) return false;
 
@@ -2382,7 +2527,7 @@ struct Inkling2Engine {
                                 /*ragged_n_seg=*/0u, /*ragged_max_seg_len=*/0u,
                                 /*verify_slot0_k=*/0u, /*verify_K=*/K_ver);
         if (ok) {
-            /* Greedy verify uses zero-DRAM tiled online-argmax lm_head;
+            /* Greedy verify uses exact 2-stage Q2 / zero-DRAM online-argmax lm_head;
              * non-greedy / penalized verify keeps FP32 d_logits for launch_spec_accept_mixed_gpu! */
             ok = all_greedy ? unembed_argmax_tok(d_h_next, d_tok_out, M)
                             : gemm_unembed_f32(d_h_next, d_logits, M);
@@ -2410,8 +2555,11 @@ struct Inkling2Engine {
 
     bool run_verify_wave(uint32_t wB, uint32_t K_ver, bool all_greedy) {
         if (ensure_verify_graph(wB, K_ver, all_greedy)) {
+            const bool slot0_var_k = (wB == 1u && is_valid_slot0_k_ver(K_ver));
             const uint32_t ki = (K_ver == 4u) ? 0u : 1u;
-            cudaGraphExec_t exec = all_greedy ? verify_greedy_exec[wB][ki] : verify_logits_exec[wB][ki];
+            cudaGraphExec_t exec = slot0_var_k
+                                   ? (all_greedy ? verify_slot0_k_greedy_exec[K_ver] : verify_slot0_k_logits_exec[K_ver])
+                                   : (all_greedy ? verify_greedy_exec[wB][ki]        : verify_logits_exec[wB][ki]);
             CUDA_CHECK(cudaGraphLaunch(exec, stream));
             return true;
         }
@@ -3294,6 +3442,12 @@ void inkling2_engine_free(Inkling2Engine* eng) {
             if (eng->verify_logits_graph[b][ki]) cudaGraphDestroy(eng->verify_logits_graph[b][ki]);
         }
     }
+    for (uint32_t k = 0u; k <= Inkling2Engine::MAX_SLOT0_ADAPT_K; ++k) {
+        if (eng->verify_slot0_k_greedy_exec[k])  cudaGraphExecDestroy(eng->verify_slot0_k_greedy_exec[k]);
+        if (eng->verify_slot0_k_greedy_graph[k]) cudaGraphDestroy(eng->verify_slot0_k_greedy_graph[k]);
+        if (eng->verify_slot0_k_logits_exec[k])  cudaGraphExecDestroy(eng->verify_slot0_k_logits_exec[k]);
+        if (eng->verify_slot0_k_logits_graph[k]) cudaGraphDestroy(eng->verify_slot0_k_logits_graph[k]);
+    }
     if (eng->verify_slot0_k16_exec)  cudaGraphExecDestroy(eng->verify_slot0_k16_exec);
     if (eng->verify_slot0_k16_graph) cudaGraphDestroy(eng->verify_slot0_k16_graph);
     if (eng->h_slot0_greedy_out_pin)  cudaFreeHost(eng->h_slot0_greedy_out_pin);
@@ -3547,8 +3701,13 @@ bool inkling2_engine_warmup_serving_graphs(Inkling2Engine* eng, double* out_warm
         }
         (void)eng->ensure_verify_slot0_k16_graph();
         if (has_batch_verify) {
+            static constexpr uint32_t kSlot0Ladder[5] = {2u, 3u, 4u, 6u, 8u};
+            for (uint32_t kv : kSlot0Ladder) {
+                (void)eng->ensure_verify_graph(1u, kv, true);
+                (void)eng->ensure_verify_graph(1u, kv, false);
+            }
             const uint32_t max_ver_k8 = std::min(eng->max_verify_slots, 16u);
-            for (uint32_t b = 1u; b <= max_ver_k8; ++b) {
+            for (uint32_t b = 2u; b <= max_ver_k8; ++b) {
                 (void)eng->ensure_verify_graph(b, 8u, true);
                 (void)eng->ensure_verify_graph(b, 8u, false);
             }
@@ -3558,6 +3717,9 @@ bool inkling2_engine_warmup_serving_graphs(Inkling2Engine* eng, double* out_warm
             }
         }
         if (eng->dspark) {
+            static constexpr uint32_t kDraftLadder[5] = {1u, 2u, 3u, 5u, 7u};
+            (void)inkling2::dspark_warmup_b1_graphs(
+                eng->dspark, kDraftLadder, 5u, /*include_sampled=*/true, eng->stream);
             for (uint32_t b = 1u; b <= max_dec_b; ++b) {
                 (void)eng->ensure_decode_taps_graph(b, true, false);
                 (void)eng->ensure_decode_taps_graph(b, false, false);
@@ -3595,6 +3757,7 @@ void inkling2_engine_sync_stream(Inkling2Engine* eng) {
 void inkling2_engine_reset_session(Inkling2Engine* eng, uint32_t sess) {
     if (!eng || sess >= eng->opts.max_batch) return;
     eng->h_session_pos[sess] = 0u;
+    if (sess == 0u) eng->reset_slot0_adaptive_state();
     eng->reset_slot_suffix_state(sess);
     eng->reset_slot_draft_vocab(sess);
     eng->clear_presence_slot_gpu(sess);
@@ -5173,7 +5336,11 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
 
     /* Priority 4 — Safe tap-maintaining single-token fallback (also guarantees steered requests
      * NEVER cross tool_safe / think_safe pause delimiters inside a multi-token wave!) */
-    if (slot0_steered || !dspark_ok || pos0 + 8u > eng->opts.max_ctx || max_emit == 1u) {
+    const uint32_t rem_ctx_slot0 = (pos0 < eng->opts.max_ctx) ? (eng->opts.max_ctx - pos0) : 0u;
+    const uint32_t K_ver_adapt   = (!slot0_steered && dspark_ok && rem_ctx_slot0 >= 2u && max_emit > 1u)
+                                   ? eng->slot0_choose_k_ver(fast_greedy, max_emit, rem_ctx_slot0)
+                                   : 1u;
+    if (slot0_steered || !dspark_ok || K_ver_adapt < 2u || pos0 + K_ver_adapt > eng->opts.max_ctx || max_emit == 1u) {
         if (dspark_sync_active) {
             CUDA_CHECK(cudaMemcpyAsync(eng->d_tok_in,  &cur_tok, sizeof(int32_t),  cudaMemcpyHostToDevice, eng->stream));
             CUDA_CHECK(cudaMemcpyAsync(eng->d_slot_in, &slot0,   sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
@@ -5221,8 +5388,10 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         return true;
     }
 
-    /* Priority 3 — Standard M = 8 DSpark Verify (100% Zero-D2H GPU for greedy, penalized, AND stochastic!) */
-    const uint32_t limit = std::min(8u, std::min(max_emit, eng->opts.max_ctx - pos0));
+    /* Priority 3 — Adaptive K_ver in {2, 3, 4, 6, 8} DSpark Verify (100% Zero-D2H GPU for greedy, penalized, AND stochastic!) */
+    const uint32_t K_ver   = K_ver_adapt;
+    const uint32_t K_draft = K_ver - 1u;
+    const uint32_t limit   = std::min(K_ver, std::min(max_emit, eng->opts.max_ctx - pos0));
 
     /* Stage B=1 device metadata outside the verify CUDA Graph */
     CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_anchor,   &cur_tok, sizeof(int32_t),  cudaMemcpyHostToDevice, eng->stream));
@@ -5230,7 +5399,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
     CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_slots,    &slot0,   sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
     CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_max_emit, &limit,   sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
 
-    /* 1. CUDA-Graphed DSpark Block-8 proposal:
+    /* 1. CUDA-Graphed variable-depth DSpark proposal (K_draft = K_ver - 1 in {1, 2, 3, 5, 7}):
      *    - Greedy (T <= 0 or top_k == 1) or env opt-out: exact zero-overhead greedy graph (d_draft_dists = nullptr).
      *    - Stochastic (T > 0) with Leviathan shaping ON: calibrated per-slot Top-Kd sampled draft + exact Leviathan verify. */
     const bool use_leviathan_dspark = (!is_greedy && inkling2::dspark_leviathan_shape_enabled());
@@ -5240,20 +5409,28 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         const inkling2::DSparkDraftSampleCfg dcfg =
             eng->make_dspark_sample_cfg(0u, sampling, eng->h_sample_params_pin[0]);
         if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t0, eng->stream));
-        if (!inkling2::dspark_draft_sampled(eng->dspark, cur_tok, (int32_t)pos0, &dcfg, eng->stream)) return false;
+        if (K_draft == 7u) {
+            if (!inkling2::dspark_draft_sampled(eng->dspark, cur_tok, (int32_t)pos0, &dcfg, eng->stream)) return false;
+        } else {
+            if (!inkling2::dspark_draft_sampled_k(eng->dspark, cur_tok, (int32_t)pos0, K_draft, &dcfg, eng->stream)) return false;
+        }
         if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t1, eng->stream));
     } else {
         if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t0, eng->stream));
-        if (!inkling2::dspark_draft_block(eng->dspark, cur_tok, (int32_t)pos0, eng->stream)) return false;
+        if (K_draft == 7u) {
+            if (!inkling2::dspark_draft_block(eng->dspark, cur_tok, (int32_t)pos0, eng->stream)) return false;
+        } else {
+            if (!inkling2::dspark_draft_block_k(eng->dspark, cur_tok, (int32_t)pos0, K_draft, eng->stream)) return false;
+        }
         if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t1, eng->stream));
     }
 
-    /* 2. Zero-sync GPU input prep & CUDA-Graphed Transactional M=8 Target Causal Verify */
+    /* 2. Zero-sync GPU input prep & CUDA-Graphed Transactional M=K_ver Target Causal Verify */
     launch_prep_verify_batch_inputs(eng->d_verify_anchor, inkling2::dspark_draft_out_dev(eng->dspark),
                                     eng->d_verify_base_pos, eng->d_verify_slots,
                                     eng->d_tok_in, eng->d_pos_in, eng->d_slot_in, 1u, eng->stream);
 
-    if (!eng->run_verify_wave(1u, 8u, fast_greedy)) return false;
+    if (!eng->run_verify_wave(1u, K_ver, fast_greedy)) return false;
     if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t2, eng->stream));
 
     /* 3. Zero-sync GPU accept (greedy OR mixed stochastic+presence) -> sconv/SWA/DSpark commit -> 1 D2H copy! */
@@ -5261,10 +5438,10 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         if (sampling && sampling->presence_reset) {
             eng->clear_presence_slot_gpu(0u);
         }
-        launch_spec_accept_greedy_k(eng->d_tok_in, 8u, eng->d_tok_out, eng->d_verify_max_emit,
+        launch_spec_accept_greedy_k(eng->d_tok_in, K_ver, eng->d_tok_out, eng->d_verify_max_emit,
                                     eng->d_slot0_greedy_out->out_tokens, 16u,
                                     eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                    1u, 8u, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
+                                    1u, K_ver, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
         launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                     eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                     eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
@@ -5278,30 +5455,30 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
             ? reinterpret_cast<const Ink2DraftDist*>(inkling2::dspark_draft_dists_dev(eng->dspark))
             : nullptr;
         const uint32_t dist_stride = use_leviathan_dspark ? inkling2::DSPARK_MAX_DRAFT : 0u;
-        launch_spec_accept_mixed_gpu(eng->d_logits, eng->d_tok_in, 8u, eng->d_sample_params,
+        launch_spec_accept_mixed_gpu(eng->d_logits, eng->d_tok_in, K_ver, eng->d_sample_params,
                                      eng->d_verify_max_emit, eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                      eng->d_slot0_greedy_out->out_tokens, 16u,
                                      eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                     1u, 8u, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream,
+                                     1u, K_ver, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream,
                                      d_dists, dist_stride, INK2_EOS_ID, slot0_ignore_mask);
     }
     launch_sconv_commit_prefix_batch_k(eng->d_sconv, SCONV_SLOT_FLOATS, eng->d_sconv_verify_in,
                                        eng->max_verify_rows, eng->d_verify_slots,
-                                       eng->d_slot0_greedy_out->accept_len, 1u, 8u, eng->stream);
+                                       eng->d_slot0_greedy_out->accept_len, 1u, K_ver, eng->stream);
     if (eng->opts.kv_fp8) {
         launch_swa_verify_commit_batch_k_fp8_g32(eng->d_swa_verify_k, eng->d_swa_verify_v, eng->max_verify_rows,
                                                  eng->d_swa_k_fp8, eng->d_swa_v_fp8,
                                                  eng->d_swa_k_scale, eng->d_swa_v_scale,
                                                  eng->d_verify_slots, eng->d_verify_base_pos,
-                                                 eng->d_slot0_greedy_out->accept_len, 1u, 8u, eng->stream);
+                                                 eng->d_slot0_greedy_out->accept_len, 1u, K_ver, eng->stream);
     } else {
         launch_swa_verify_commit_batch_k(eng->d_swa_verify_k, eng->d_swa_verify_v, eng->max_verify_rows,
                                          eng->d_swa_k, eng->d_swa_v,
                                          eng->d_verify_slots, eng->d_verify_base_pos,
-                                         eng->d_slot0_greedy_out->accept_len, 1u, 8u, eng->stream);
+                                         eng->d_slot0_greedy_out->accept_len, 1u, K_ver, eng->stream);
     }
     if (!inkling2::dspark_commit_context_batch_k_device(
-            eng->dspark, 1u, 8u, eng->d_verify_slots, eng->d_verify_taps_packed,
+            eng->dspark, 1u, K_ver, eng->d_verify_slots, eng->d_verify_taps_packed,
             eng->d_slot0_greedy_out->accept_len, (const int32_t*)eng->d_verify_base_pos, eng->stream)) {
         return false;
     }
@@ -5323,7 +5500,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
 
     eng->h_session_pos[0]   = pos0 + acc;
     eng->dspark_slot_pos[0] = pos0 + acc;
-    eng->slot0_consec_full7 = (fast_greedy && n_accepted_drafts == 7ull) ? (eng->slot0_consec_full7 + 1u) : 0u;
+    eng->slot0_observe_accept(K_ver, n_accepted_drafts, fast_greedy);
     eng->observe_slot_suffix_emitted(0u, pos0, out_tokens_16, acc);
     eng->observe_slot_draft_vocab_output(0u, out_tokens_16, acc);
     *out_count = acc;
