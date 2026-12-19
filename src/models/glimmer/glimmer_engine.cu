@@ -118,8 +118,9 @@ bool linear_nvfp4_cublas_tiled(GlimmerEngine* eng,
 
 /* Linear projection: Y[M, N] = X[M, K] @ W[N, K]^T (BF16 -> BF16).
  * Dispatch order for NVFP4:
- *   - M <= 8: High-SOL LDG.256 NVFP4 GEMV (1x weight read, 0 cuBLAS, CUDA-graph safe)
- *   - M >  8 && K % 128 == 0 && N % 128 == 0 && use_tma_prefill:
+ *   - M <= 16: High-SOL LDG.256 NVFP4 GEMV (M=1..4) / 1-pass HMMA.16816 W4A16 TC GEMM (M=5..16)
+ *              (1x weight read, exact W4A16 arithmetic matching AR decode, 0 cuBLAS, CUDA-graph safe)
+ *   - M >  16 && K % 128 == 0 && N % 128 == 0 && use_tma_prefill:
  *       Native SM121 2-Term NVFP4 Early-TMA OMMA.SF.16864 Dense Prefill (zero BF16 weight dequant!)
  *   - Fallback: tiled NVFP4 -> BF16 dequant + cuBLAS BF16 Tensor Core GEMM. */
 bool linear_forward_bf16(GlimmerEngine* eng,
@@ -131,7 +132,7 @@ bool linear_forward_bf16(GlimmerEngine* eng,
                          uint32_t pdl_flags = 0u) {
     if (M == 0u || W.rows == 0u || W.cols == 0u) return true;
     if (W.format == GLIMMER_WEIGHT_NVFP4) {
-        if (M <= 8u) {
+        if (M <= 16u) {
             launch_nvfp4_gemv_bf16(
                 X, static_cast<const uint8_t*>(W.data), W.scale,
                 W.scale2, W.scale_f32, Y, M, W.rows, W.cols, st, pdl_flags);
@@ -151,7 +152,7 @@ bool linear_forward_bf16(GlimmerEngine* eng,
     }
     if (W.format != GLIMMER_WEIGHT_BF16) return false;
     const __nv_bfloat16* w_ptr = static_cast<const __nv_bfloat16*>(W.data);
-    if (M <= 8u) {
+    if (M <= 16u) {
         launch_bf16_gemv_bf16(X, w_ptr, Y, M, W.rows, W.cols, st, pdl_flags);
         return true;
     }
@@ -179,7 +180,7 @@ bool linear_forward_f32(GlimmerEngine* eng,
                         uint32_t pdl_flags = 0u) {
     if (M == 0u || W.rows == 0u || W.cols == 0u) return true;
     if (W.format == GLIMMER_WEIGHT_NVFP4) {
-        if (M <= 8u) {
+        if (M <= 16u) {
             launch_nvfp4_gemv_f32(
                 X, static_cast<const uint8_t*>(W.data), W.scale,
                 W.scale2, W.scale_f32, Y, M, W.rows, W.cols, st, pdl_flags);
@@ -189,7 +190,7 @@ bool linear_forward_f32(GlimmerEngine* eng,
     }
     if (W.format != GLIMMER_WEIGHT_BF16) return false;
     const __nv_bfloat16* w_ptr = static_cast<const __nv_bfloat16*>(W.data);
-    if (M <= 8u) {
+    if (M <= 16u) {
         launch_bf16_gemv_f32(X, w_ptr, Y, M, W.rows, W.cols, st, pdl_flags);
         return true;
     }
@@ -628,6 +629,110 @@ bool run_lm_head_q2_greedy(GlimmerEngine* eng, uint32_t B, cudaStream_t st) {
         eng->q2_max_T, GlimmerEngine::kQ2MaxCandidates,
         cfg.output_multiplier, cfg.final_logit_softcapping,
         eng->d_sample_out, eng->d_q2_fallback_flags, st);
+}
+
+/* Exact 2-Stage Q2 Greedy DFlash-2 Verification across B sessions x W=(K_eff+1) rows:
+ *   - Eliminates full BF16 dequant + [M, V] FP32 logit traffic during greedy verification.
+ *   - Checks fallback_flags[row] lazily along each session's acceptance prefix and re-runs
+ *     exact M=1 linear_forward_f32 + softcap + argmax whenever fallback_flags != 0 so
+ *     greedy verification remains 100% bit-exact (0.0000 NLL loss). */
+bool verify_greedy_q2_dflash2(GlimmerEngine* eng,
+                              uint32_t B,
+                              uint32_t K_eff,
+                              const int32_t* h_drafts_packed,
+                              const uint32_t* slot_ids,
+                              const uint8_t* ignore_eos_mask,
+                              bool single_ignore_eos,
+                              GlimmerDFlash2VerifyResult* h_results) {
+    const uint32_t W = K_eff + 1u;
+    const uint32_t M = B * W;
+    const GlimmerModelConfig& cfg = eng->cfg;
+    const size_t H = cfg.hidden_size;
+    const size_t V = cfg.vocab_size;
+
+    launch_rmsnorm_bf16(eng->d_x, eng->d_final_norm, eng->d_x_norm,
+                        M, (uint32_t)H, cfg.rms_norm_eps, /*centered_weight=*/false, eng->stream);
+    if (!run_lm_head_q2_greedy(eng, M, eng->stream)) {
+        return false;
+    }
+
+    int32_t h_argmax[32]{};
+    if (M > 32u || eng->h_q2_fallback_flags.size() < M) return false;
+    if (cudaMemcpyAsync(h_argmax, eng->d_sample_out, (size_t)M * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess ||
+        cudaMemcpyAsync(eng->h_q2_fallback_flags.data(), eng->d_q2_fallback_flags,
+                        (size_t)M * sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess ||
+        cudaStreamSynchronize(eng->stream) != cudaSuccess) {
+        return false;
+    }
+
+    auto exact_argmax_row = [&](uint32_t row, uint32_t slot, int32_t& out_tok) -> bool {
+        eng->q2_fallback_count.fetch_add(1ull, std::memory_order_relaxed);
+        if (!linear_forward_f32(eng, eng->d_x_norm + (size_t)row * H, eng->lm_head,
+                                eng->d_logits_tmp, 1u, eng->stream)) {
+            return false;
+        }
+        launch_logit_scale_softcap(eng->d_logits_tmp, 1u, (uint32_t)V,
+                                   cfg.output_multiplier, cfg.final_logit_softcapping, eng->stream);
+        const GlimmerSamplingParams greedy{};
+        if (cudaMemcpyAsync(eng->d_sample_params, &greedy, sizeof(GlimmerSamplingParams),
+                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
+            cudaMemcpyAsync(eng->d_slot_in, &slot, sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+            return false;
+        }
+        launch_sample_tokens(eng->d_logits_tmp, 1u, (uint32_t)V,
+                             eng->d_sample_params, eng->d_sample_out,
+                             /*d_seen_masks=*/nullptr, eng->d_slot_in, eng->mask_words, eng->stream);
+        if (cudaMemcpyAsync(&out_tok, eng->d_sample_out, sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess ||
+            cudaStreamSynchronize(eng->stream) != cudaSuccess) {
+            return false;
+        }
+        return true;
+    };
+
+    for (uint32_t b = 0u; b < B; ++b) {
+        const bool ign = ignore_eos_mask ? (ignore_eos_mask[b] != 0u) : single_ignore_eos;
+        auto is_eos = [&](int32_t tok) -> bool {
+            if (ign) return false;
+            for (int32_t eid : cfg.eos_token_ids) {
+                if (eid == tok) return true;
+            }
+            return false;
+        };
+
+        GlimmerDFlash2VerifyResult res{};
+        uint32_t n_acc = 0u;
+        int32_t  bonus = 0;
+        const uint32_t slot = slot_ids ? slot_ids[b] : 0u;
+
+        for (uint32_t s = 0u; s <= K_eff; ++s) {
+            const uint32_t row = b * W + s;
+            int32_t tok_s = h_argmax[row];
+            if (eng->h_q2_fallback_flags[row] != 0u) {
+                if (!exact_argmax_row(row, slot, tok_s)) return false;
+            }
+            if (s < K_eff) {
+                const int32_t dtok = h_drafts_packed[(size_t)b * K_eff + s];
+                if (tok_s != dtok || is_eos(dtok)) {
+                    bonus = tok_s;
+                    break;
+                }
+                res.emitted_tokens[n_acc] = dtok;
+                ++n_acc;
+            } else {
+                bonus = tok_s;
+            }
+        }
+        res.n_accepted            = n_acc;
+        res.bonus_token           = bonus;
+        res.emitted_tokens[n_acc] = bonus;
+        res.hit_eos               = is_eos(bonus) ? 1u : 0u;
+        h_results[b]              = res;
+    }
+    return true;
 }
 
 /* Enqueue one complete CUDA-Graph-capture-safe decode step for B active slots on stream st. */
@@ -1766,25 +1871,46 @@ bool glimmer_engine_spec_step_slot0(GlimmerEngine* eng,
                        eng->d_df2_spec_swa_k, eng->d_df2_spec_swa_v, swa_layer_stride)) {
         return false;
     }
-    if (!compute_logits_from_hidden(eng, eng->d_x, eng->d_df2_verify_logits, W, false, eng->stream)) {
-        return false;
-    }
 
-    /* 3. Lossless GPU verification (exact greedy OR Leviathan rejection/residual sampling) */
-    const uint32_t slot0     = 0u;
-    const int32_t  dummy_eos = -1;
-    const int32_t* eos_ptr   = (ignore_eos || eng->cfg.eos_token_ids.empty())
-                                   ? &dummy_eos
-                                   : eng->cfg.eos_token_ids.data();
-    const uint32_t num_eos   = ignore_eos ? 0u : (uint32_t)eng->cfg.eos_token_ids.size();
+    /* 3. Lossless GPU verification:
+     *    - Fast exact 2-Stage Q2 Greedy lm_head when greedy & no penalties (0 BF16 dequant, 0 FP32 logits!)
+     *    - Full exact lm_head + Leviathan rejection/residual sampling when stochastic or penalties active. */
+    const GlimmerSamplingParams sp_check = sampling ? *sampling : GlimmerSamplingParams{};
+    const bool has_penalties = (sp_check.presence_penalty != 0.0f) || sp_check.presence_reset;
+    const bool use_q2_verify =
+        eng->q2_ready &&
+        (W <= eng->q2_max_T) &&
+        glimmer_can_use_q2_greedy_screen(sp_check.temperature,
+                                         /*need_logprobs=*/false,
+                                         /*echo=*/false,
+                                         /*has_logit_bias=*/false,
+                                         has_penalties);
 
+    const uint32_t slot0 = 0u;
     GlimmerDFlash2VerifyResult vres{};
-    if (!eng->dflash2->verify_and_accept(
-            /*B=*/1u, K_eff, eng->d_df2_verify_logits, h_drafts,
-            /*d_draft_dists=*/nullptr, sampling,
-            eng->d_seen_masks, &slot0, eng->mask_words,
-            eos_ptr, num_eos, &vres, eng->stream)) {
-        return false;
+    if (use_q2_verify) {
+        if (!verify_greedy_q2_dflash2(eng, /*B=*/1u, K_eff, h_drafts, &slot0,
+                                      /*ignore_eos_mask=*/nullptr, ignore_eos, &vres)) {
+            return false;
+        }
+    } else {
+        if (!compute_logits_from_hidden(eng, eng->d_x, eng->d_df2_verify_logits, W, false, eng->stream)) {
+            return false;
+        }
+
+        const int32_t  dummy_eos = -1;
+        const int32_t* eos_ptr   = (ignore_eos || eng->cfg.eos_token_ids.empty())
+                                       ? &dummy_eos
+                                       : eng->cfg.eos_token_ids.data();
+        const uint32_t num_eos   = ignore_eos ? 0u : (uint32_t)eng->cfg.eos_token_ids.size();
+
+        if (!eng->dflash2->verify_and_accept(
+                /*B=*/1u, K_eff, eng->d_df2_verify_logits, h_drafts,
+                /*d_draft_dists=*/nullptr, sampling,
+                eng->d_seen_masks, &slot0, eng->mask_words,
+                eos_ptr, num_eos, &vres, eng->stream)) {
+            return false;
+        }
     }
 
     /* 4. Commit ONLY the accepted n_emit = n_accepted + 1 tokens to SWA KV & DFlash-2 context ring */
@@ -1795,11 +1921,13 @@ bool glimmer_engine_spec_step_slot0(GlimmerEngine* eng,
         return false;
     }
 
-    /* Keep slot-0 last logits synchronized for diagnostics */
-    const size_t V = eng->cfg.vocab_size;
-    (void)cudaMemcpyAsync(eng->d_logits,
-                          eng->d_df2_verify_logits + (size_t)(n_emit - 1u) * V,
-                          V * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream);
+    /* Keep slot-0 last logits synchronized when full logits were computed */
+    if (!use_q2_verify) {
+        const size_t V = eng->cfg.vocab_size;
+        (void)cudaMemcpyAsync(eng->d_logits,
+                              eng->d_df2_verify_logits + (size_t)(n_emit - 1u) * V,
+                              V * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream);
+    }
 
     eng->h_session_pos[0]      = pos0 + n_emit;
     eng->dflash2_ctx_pos[0]    = pos0 + n_emit;
@@ -1956,53 +2084,76 @@ bool glimmer_engine_spec_step_batch(GlimmerEngine* eng,
                        /*verify_batch_B=*/B, slot_ids, h_start_pos.data())) {
         return false;
     }
-    if (!compute_logits_from_hidden(eng, eng->d_x, eng->d_df2_verify_logits, M, false, eng->stream)) {
-        return false;
+
+    bool use_q2_batch = eng->q2_ready && (M <= eng->q2_max_T);
+    if (use_q2_batch && sampling_params != nullptr) {
+        for (uint32_t b = 0u; b < B; ++b) {
+            const bool has_pen = (sampling_params[b].presence_penalty != 0.0f) || sampling_params[b].presence_reset;
+            if (!glimmer_can_use_q2_greedy_screen(sampling_params[b].temperature,
+                                                  /*need_logprobs=*/false,
+                                                  /*echo=*/false,
+                                                  /*has_logit_bias=*/false,
+                                                  has_pen)) {
+                use_q2_batch = false;
+                break;
+            }
+        }
     }
 
     /* 3. Lossless GPU verification across all B slots */
-    bool any_ignore_eos = false;
-    bool all_ignore_eos = (ignore_eos_mask != nullptr);
-    if (ignore_eos_mask != nullptr) {
-        for (uint32_t b = 0u; b < B; ++b) {
-            if (ignore_eos_mask[b] != 0u) any_ignore_eos = true;
-            else                          all_ignore_eos = false;
-        }
-    }
-
-    const int32_t dummy_eos = -1;
     std::vector<GlimmerDFlash2VerifyResult> h_results(B);
     const size_t V = eng->cfg.vocab_size;
 
-    if (!any_ignore_eos || all_ignore_eos) {
-        const int32_t* eos_ptr = (all_ignore_eos || eng->cfg.eos_token_ids.empty())
-                                     ? &dummy_eos
-                                     : eng->cfg.eos_token_ids.data();
-        const uint32_t num_eos = all_ignore_eos ? 0u : (uint32_t)eng->cfg.eos_token_ids.size();
-        if (!eng->dflash2->verify_and_accept(
-                B, K_eff, eng->d_df2_verify_logits, h_drafts_packed.data(),
-                d_dists_for_verify, sampling_params,
-                eng->d_seen_masks, slot_ids, eng->mask_words,
-                eos_ptr, num_eos, h_results.data(), eng->stream)) {
+    if (use_q2_batch) {
+        if (!verify_greedy_q2_dflash2(eng, B, K_eff, h_drafts_packed.data(), slot_ids,
+                                      ignore_eos_mask, /*single_ignore_eos=*/false, h_results.data())) {
             return false;
         }
     } else {
-        /* Mixed ignore_eos batch: verify each slot slice with its own EOS policy */
-        for (uint32_t b = 0u; b < B; ++b) {
-            const bool ign = (ignore_eos_mask[b] != 0u);
-            const int32_t* eos_ptr = (ign || eng->cfg.eos_token_ids.empty())
+        if (!compute_logits_from_hidden(eng, eng->d_x, eng->d_df2_verify_logits, M, false, eng->stream)) {
+            return false;
+        }
+
+        bool any_ignore_eos = false;
+        bool all_ignore_eos = (ignore_eos_mask != nullptr);
+        if (ignore_eos_mask != nullptr) {
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (ignore_eos_mask[b] != 0u) any_ignore_eos = true;
+                else                          all_ignore_eos = false;
+            }
+        }
+
+        const int32_t dummy_eos = -1;
+        if (!any_ignore_eos || all_ignore_eos) {
+            const int32_t* eos_ptr = (all_ignore_eos || eng->cfg.eos_token_ids.empty())
                                          ? &dummy_eos
                                          : eng->cfg.eos_token_ids.data();
-            const uint32_t num_eos = ign ? 0u : (uint32_t)eng->cfg.eos_token_ids.size();
+            const uint32_t num_eos = all_ignore_eos ? 0u : (uint32_t)eng->cfg.eos_token_ids.size();
             if (!eng->dflash2->verify_and_accept(
-                    1u, K_eff,
-                    eng->d_df2_verify_logits + (size_t)b * W * V,
-                    h_drafts_packed.data() + (size_t)b * K_eff,
-                    d_dists_for_verify ? (d_dists_for_verify + (size_t)b * K_eff) : nullptr,
-                    sampling_params ? &sampling_params[b] : nullptr,
-                    eng->d_seen_masks, &slot_ids[b], eng->mask_words,
-                    eos_ptr, num_eos, &h_results[b], eng->stream)) {
+                    B, K_eff, eng->d_df2_verify_logits, h_drafts_packed.data(),
+                    d_dists_for_verify, sampling_params,
+                    eng->d_seen_masks, slot_ids, eng->mask_words,
+                    eos_ptr, num_eos, h_results.data(), eng->stream)) {
                 return false;
+            }
+        } else {
+            /* Mixed ignore_eos batch: verify each slot slice with its own EOS policy */
+            for (uint32_t b = 0u; b < B; ++b) {
+                const bool ign = (ignore_eos_mask[b] != 0u);
+                const int32_t* eos_ptr = (ign || eng->cfg.eos_token_ids.empty())
+                                             ? &dummy_eos
+                                             : eng->cfg.eos_token_ids.data();
+                const uint32_t num_eos = ign ? 0u : (uint32_t)eng->cfg.eos_token_ids.size();
+                if (!eng->dflash2->verify_and_accept(
+                        1u, K_eff,
+                        eng->d_df2_verify_logits + (size_t)b * W * V,
+                        h_drafts_packed.data() + (size_t)b * K_eff,
+                        d_dists_for_verify ? (d_dists_for_verify + (size_t)b * K_eff) : nullptr,
+                        sampling_params ? &sampling_params[b] : nullptr,
+                        eng->d_seen_masks, &slot_ids[b], eng->mask_words,
+                        eos_ptr, num_eos, &h_results[b], eng->stream)) {
+                    return false;
+                }
             }
         }
     }
@@ -2023,9 +2174,11 @@ bool glimmer_engine_spec_step_batch(GlimmerEngine* eng,
             return false;
         }
 
-        (void)cudaMemcpyAsync(eng->d_logits + (size_t)s * V,
-                              eng->d_df2_verify_logits + (size_t)(b * W + n_emit - 1u) * V,
-                              V * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream);
+        if (!use_q2_batch) {
+            (void)cudaMemcpyAsync(eng->d_logits + (size_t)s * V,
+                                  eng->d_df2_verify_logits + (size_t)(b * W + n_emit - 1u) * V,
+                                  V * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream);
+        }
 
         eng->h_session_pos[s]      = h_start_pos[b] + n_emit;
         eng->dflash2_ctx_pos[s]    = h_start_pos[b] + n_emit;

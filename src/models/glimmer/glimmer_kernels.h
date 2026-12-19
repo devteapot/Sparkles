@@ -86,7 +86,7 @@ void launch_swiglu_split_bf16(
     cudaStream_t stream,
     uint32_t pdl_flags = 0u);
 
-/* Coalesced SM121 BF16 GEMV / small-M matmul (M = 1..8):
+/* Coalesced SM121 BF16 GEMV / small-M Tensor-Core matmul (M = 1..16):
  *   Y[M, N] = X[M, K] @ W[N, K]^T (BF16 or FP32 output). */
 void launch_bf16_gemv_bf16(
     const __nv_bfloat16* X,
@@ -104,7 +104,7 @@ void launch_bf16_gemv_f32(
     cudaStream_t stream,
     uint32_t pdl_flags = 0u);
 
-/* Coalesced SM121 ModelOpt NVFP4 GEMV / small-M matmul (M = 1..8, block-16 E2M1 x E4M3 x scale2):
+/* Coalesced SM121 ModelOpt NVFP4 GEMV / small-M Tensor-Core matmul (M = 1..16, block-16 E2M1 x E4M3 x scale2):
  *   Y[M, N] = X[M, K] @ W_nvfp4[N, K]^T (BF16 or FP32 output).
  *   If row_scale2 != nullptr, multiplies row r by row_scale2[r]; otherwise uses scalar scale2. */
 void launch_nvfp4_gemv_bf16(

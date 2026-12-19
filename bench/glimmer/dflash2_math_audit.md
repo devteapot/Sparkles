@@ -247,3 +247,34 @@ Given target forward pass over the $K + 1$ verification tokens $[t_0, y_0, \dots
        $$p^{\text{res}}_{b,s^*}(v) = \frac{\max\!\big(0,\; p_{b,s^*}(v) - q_{b,s^*}(v)\big)}{\sum_{v'=0}^{V-1} \max\!\big(0,\; p_{b,s^*}(v') - q_{b,s^*}(v')\big)}$$
    - If all $K$ draft tokens are accepted, sample the bonus token directly from $p_{b,K}$.
    - **Theorem (Leviathan et al., 2023):** Every emitted token follows the exact marginal distribution $p_{b,s}$ of the target model with zero approximation error.
+
+---
+
+## 5. Five-Point Upstream Acceptance Audit & Sprint-1 Kernel Parity Notes
+
+Re-audited against upstream `z-lab/dflash`, SGLang DFlash PR `#59492`, `ggml-org/llama.cpp` DFlash conversion (`convert_hf_to_gguf`), NeMo AutoModel `DFlashDraftModel`, and `src/models/qwen4/{dflash2.cu,qwen4_engine.cu}`:
+
+1. **`target_layer_ids = [1, 13, 25, 37, 49]` (CONFIRMED EXACT — NOT off-by-1):**
+   - `z-lab/dflash` `build_target_layer_ids(52, 5)` returns `[1, 13, 25, 37, 49]` and extracts `hidden_states[layer_id + 1]` (`offset = 1` skips `hidden_states[0]`, the embedding output), which is the post-MLP residual output of 0-indexed decoder layers `1, 13, 25, 37, 49`.
+   - SGLang (`target_layer_ids` + `+1` shift in `DFlashWorker`) and `llama.cpp` (`convert_hf_to_gguf` adds `+1` for `llama_set_embeddings_layer_inp`) add `+1` *only* because their hook captures the **input** to decoder layer `l + 1`, which equals the **output** of decoder layer `l`.
+   - `src/models/glimmer/glimmer_engine.cu` captures `eng->d_x` immediately **after** layer `l` finishes (`post_feedforward_layernorm` + residual add) for `l in {1, 13, 25, 37, 49}` — identically matching `hidden_states[l + 1]`.
+
+2. **`attention_conv` & `mlp_conv` (CONFIRMED EXACT + `conv_taps == 0` defensive fix):**
+   - Verified pre/post dynamic causal grouped convolution layout (`[side=2, tap=2, group=416]`, zero-padded across block boundary, post-conv output added to residual) against `DFlashGroupedConv` (`prepare`/`finish`) and empirical tensor statistics in Section 2.1.
+   - Fixed a latent bug in the unused `conv_taps == 0` fallback path (previously omitted the residual add; `Muse-Glimmer-1.5-30B-NVFP4-assistant` uses `conv_taps == 2`).
+
+3. **`candidate_selector` & Softcapping (CONFIRMED EXACT + root-level JSON fallback):**
+   - Verified `score(s, k | y_{s-1}) = u_{s,k} + <P_pred[y_{s-1}] * h_sel[s], P_succ[c_{s,k}]>` on post-`norm` `pred_h` (`norm.weight`) with target `output_multiplier = 0.19611613513818404` and `final_logit_softcapping = 20.0` applied to unary logits `u_{s,k}`.
+   - Added root-level `output_multiplier` / `final_logit_softcapping` JSON parsing fallback in `glimmer_dflash2_load_config_json` (overridden by `dflash_config` if present).
+
+4. **RoPE Positions & Bidirectional Block-16 Attention (CONFIRMED EXACT):**
+   - Context KV tokens sit at absolute positions `0 .. prefix_len - 1`; draft block tokens `[t_0, mask, ..., mask]` sit at `prefix_len .. prefix_len + 15` with anchor `t_0` at `draft[0]` (`pos = prefix_len`), `is_causal = false`, and `sliding_window = 2048`.
+
+5. **`fc` Tap Order, `hidden_norm`, and Context Ingestion (CONFIRMED EXACT):**
+   - Taps are concatenated in ascending order `[1, 13, 25, 37, 49]`, projected via `fc` (`[6656, 33280]`), and normalized with standard Qwen3 `w` RMSNorm (`eps = 1e-5`).
+   - Prefill commits context taps `0 .. P - 1`; each speculative round verifies `[t_0, y_0, ..., y_{K-1}]` at `pos0` and commits the `n_emit = n_acc + 1` verified tokens' taps at `pos0 .. pos0 + n_emit - 1` before setting the new anchor `t_0 = bonus_tok` at `pos0 + n_emit`.
+
+6. **Target Verification Parity & Throughput Fixes (Sprint 1):**
+   - **Exact W4A16 Verification Parity (`M <= 16`):** Previously `M = 16` target verification routed through 2-term W4A4 TMA prefill while AR `M = 1` used exact W4A16; routing `M = 5..16` directly through the 1-pass SM121 `HMMA.16816` W4A16 Tensor Core GEMM (`k_nvfp4_gemm_tc_m16`, where `e2m1 * e4m3` is exact in BF16 and accumulates in FP32) makes `M = 16` DFlash-2 verification evaluate the exact W4A16 AR target distribution while reading weights once from DRAM.
+   - **Greedy Q2 2-Stage LM Head Verification:** Eliminates the `2.69 GB` BF16 `lm_head` dequantization + cuBLAS path for greedy DFlash-2 verification (`q2_max_T >= 16`), with bit-exact per-row fallback to exact `M = 1` NVFP4 GEMV whenever `fallback_flags[row] != 0`.
+   - **Drafter SM121 `HMMA.16816` + Top-K TC + CUDA Graph:** Replaces SIMT compute-bound `M <= 16` projections and 126-reg SIMT `lm_head` Top-K in `glimmer_dflash2.cu` with SM121 `HMMA.16816` Tensor Core kernels plus cached CUDA Graph replay for `B == 1` block drafting.

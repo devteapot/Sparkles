@@ -839,6 +839,8 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
     eng->max_M = std::max(eng->opts.prefill_chunk, eng->opts.max_batch);
     const uint32_t M = eng->max_M;
     const uint32_t B = eng->opts.max_batch;
+    const uint32_t q2_target_T = std::max(1u, std::min(32u, std::max(B, std::min(M, eng->opts.enable_dflash2 ? 32u : 16u))));
+    const uint32_t sample_cap  = std::max(B, q2_target_T);
     eng->mask_words  = (V + 31u) / 32u;
 
     const bool scratch_ok =
@@ -859,7 +861,7 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
         alloc_gpu(eng, eng->d_logits,        (size_t)B * V,                     false, true) &&
         alloc_gpu(eng, eng->d_logits_tmp,    (size_t)B * V,                     false) &&
         alloc_gpu(eng, eng->d_sample_params, (size_t)B,                         false) &&
-        alloc_gpu(eng, eng->d_sample_out,    (size_t)B,                         false) &&
+        alloc_gpu(eng, eng->d_sample_out,    (size_t)sample_cap,                false) &&
         alloc_gpu(eng, eng->d_seen_masks,    (size_t)B * eng->mask_words,       false, true) &&
         alloc_gpu(eng, eng->d_lp_targets,    (size_t)B,                         false) &&
         alloc_gpu(eng, eng->d_lp_out,        (size_t)B,                         false);
@@ -937,7 +939,7 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
         (eng->lm_head.format == GLIMMER_WEIGHT_BF16 || eng->lm_head.format == GLIMMER_WEIGHT_NVFP4)) {
         const size_t   codes_bytes = glimmer_q2_codes_bytes(V, H);
         const size_t   meta_bytes  = glimmer_q2_meta_bytes(V, H);
-        const uint32_t q2_max_T    = std::max(1u, std::min(B, 32u));
+        const uint32_t q2_max_T    = q2_target_T;
         const size_t   ws_bytes    = glimmer_q2_workspace_bytes(
             q2_max_T, GlimmerEngine::kQ2MaxCandidates, V, H);
         uint8_t* d_meta_u8 = nullptr;
@@ -977,7 +979,7 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
     /* 8. Pre-allocate host staging buffers for zero-alloc decode graph replay */
     eng->h_decode_pos.assign(B, 0u);
     eng->h_decode_sp.assign(B, GlimmerSamplingParams{});
-    eng->h_q2_fallback_flags.assign(B, 0u);
+    eng->h_q2_fallback_flags.assign(sample_cap, 0u);
 
     /* 9. Optional native SM121 Vision Tower + Adapter + Projector */
     if (eng->opts.enable_vision && cfg.has_vision_config && has_vision_tensors) {
