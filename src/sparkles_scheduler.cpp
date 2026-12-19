@@ -568,8 +568,9 @@ struct Slot {
     std::string                live_visible;   /* Visible transcript UTF-8 bytes up to pos (if available) */
     std::vector<ImageSpanMeta> live_images;    /* Multimodal image spans evaluated into this slot */
     double                last_active_ts = 0.0;
-    uint64_t              prefix_hash    = 0ull;
-    uint64_t              domain_hash    = 0ull;
+    uint64_t              prefix_hash         = 0ull;
+    uint64_t              domain_hash         = 0ull;
+    uint64_t              last_prompt_ckpt_id = 0ull;
     SteeringParams::PrefillCacheKey live_steer_key{};
 
     /* Speculative drafter state validity & persistent page-table commit state */
@@ -1184,9 +1185,10 @@ struct SparklesScheduler::Impl {
         sl.live_visible.clear();
         sl.live_images.clear();
         sl.pos              = 0u;
-        sl.prefix_hash      = 0ull;
-        sl.domain_hash      = 0ull;
-        sl.live_steer_key   = SteeringParams::PrefillCacheKey{};
+        sl.prefix_hash         = 0ull;
+        sl.domain_hash         = 0ull;
+        sl.last_prompt_ckpt_id = 0ull;
+        sl.live_steer_key      = SteeringParams::PrefillCacheKey{};
         sl.mtp_valid        = false;
         sl.df_valid         = false;
         sl.page_table_dirty = false;
@@ -1549,17 +1551,18 @@ struct SparklesScheduler::Impl {
         return entry;
     }
 
-    /* Insert a Hybrid Checkpoint for slot's current exact state [0..sl.pos-1] */
-    void save_prefix_checkpoint(const Slot& sl,
-                                const std::string& rendered_bytes,
-                                const std::string& visible_bytes,
-                                uint64_t exclude_ckpt_id = 0ull,
-                                bool is_periodic = false,
-                                bool promote_on_dedup = false)
+    /* Insert a Hybrid Checkpoint for slot's current exact state [0..sl.pos-1].
+     * Returns the saved or deduplicated checkpoint ID (0 if not cached). */
+    uint64_t save_prefix_checkpoint(const Slot& sl,
+                                    const std::string& rendered_bytes,
+                                    const std::string& visible_bytes,
+                                    uint64_t exclude_ckpt_id = 0ull,
+                                    bool is_periodic = false,
+                                    bool promote_on_dedup = false)
     {
-        if (!paged_kv || cfg.max_prefix_checkpoints == 0u || sl.pos == 0u) return;
-        if (sl.live_tokens.size() != sl.pos) return;
-        if (cuts_inside_image(sl.live_images, sl.pos)) return;
+        if (!paged_kv || cfg.max_prefix_checkpoints == 0u || sl.pos == 0u) return 0ull;
+        if (sl.live_tokens.size() != sl.pos) return 0ull;
+        if (cuts_inside_image(sl.live_images, sl.pos)) return 0ull;
 
         /* Deduplicate if exact same token sequence, steering cache key, & media spans are already cached */
         for (auto& cp : checkpoints) {
@@ -1571,7 +1574,7 @@ struct SparklesScheduler::Impl {
                 if (!is_periodic) cp->is_periodic = false;
                 if (!rendered_bytes.empty() && cp->rendered_bytes.empty()) cp->rendered_bytes = rendered_bytes;
                 if (!visible_bytes.empty()  && cp->visible_bytes.empty())  cp->visible_bytes  = visible_bytes;
-                return;
+                return cp->id;
             }
         }
 
@@ -1579,8 +1582,8 @@ struct SparklesScheduler::Impl {
         BackendSnapshot snap = nullptr;
         if (caps.uses_state_snapshots) {
             if (free_snapshots.empty()) {
-                if (!evict_one_checkpoint(exclude_ckpt_id)) return;
-                if (free_snapshots.empty()) return;
+                if (!evict_one_checkpoint(exclude_ckpt_id)) return 0ull;
+                if (free_snapshots.empty()) return 0ull;
             }
             snap = free_snapshots.back();
             free_snapshots.pop_back();
@@ -1588,17 +1591,18 @@ struct SparklesScheduler::Impl {
             if (!backend->save_snapshot(sl.slot_id, snap)) {
                 backend->sync_stream();
                 free_snapshots.push_back(snap);
-                return;
+                return 0ull;
             }
         } else {
             if (checkpoints.size() >= cfg.max_prefix_checkpoints) {
-                if (!evict_one_checkpoint(exclude_ckpt_id)) return;
+                if (!evict_one_checkpoint(exclude_ckpt_id)) return 0ull;
             }
         }
 
         const uint32_t n_pages = (sl.pos + page_tokens - 1u) / page_tokens;
         auto entry = std::make_shared<CheckpointEntry>();
-        entry->id             = next_ckpt_id++;
+        const uint64_t saved_id = next_ckpt_id++;
+        entry->id             = saved_id;
         entry->snap           = snap;
         entry->token_len      = sl.pos;
         entry->tokens         = sl.live_tokens;
@@ -1616,6 +1620,7 @@ struct SparklesScheduler::Impl {
         register_radix_checkpoint(entry);
 
         checkpoints.push_back(std::move(entry));
+        return saved_id;
     }
 
     /* Probe HybridPrefixCache (+ KvDiskStore fallback/override) for the best matching checkpoint for req */
@@ -2173,9 +2178,10 @@ struct SparklesScheduler::Impl {
             ? ((ar->prefill_offset / cfg.periodic_checkpoint_stride) + 1u) * cfg.periodic_checkpoint_stride
             : 0u;
 
-        sl.prefix_hash    = ar->prefix_hash;
-        sl.domain_hash    = ar->domain_hash;
-        sl.live_steer_key = sp.steering.prefill_cache_key();
+        sl.prefix_hash         = ar->prefix_hash;
+        sl.domain_hash         = ar->domain_hash;
+        sl.last_prompt_ckpt_id = 0ull;
+        sl.live_steer_key      = sp.steering.prefill_cache_key();
         sl.req            = std::move(ar);
         sl.state          = SlotState::PREFILLING;
         sl.last_active_ts = mono_sec();
@@ -2197,7 +2203,7 @@ struct SparklesScheduler::Impl {
         for (size_t i = start; i < n; ++i) {
             const Slot& sl = slots[deferred_ckpt_slots[i]];
             if (sl.state == SlotState::IDLE && sl.pos >= page_tokens) {
-                save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible);
+                save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible, sl.last_prompt_ckpt_id);
             }
         }
         deferred_ckpt_slots.clear();
@@ -2280,7 +2286,7 @@ struct SparklesScheduler::Impl {
                 if (defer_checkpoint) {
                     deferred_ckpt_slots.push_back(sl.slot_id);
                 } else {
-                    save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible);
+                    save_prefix_checkpoint(sl, sl.live_rendered, sl.live_visible, sl.last_prompt_ckpt_id);
                 }
             }
         } else {
@@ -2391,15 +2397,17 @@ struct SparklesScheduler::Impl {
                 ar.spec.turn_vis_offsets[ckpt_idx_hit] <= ar.spec.visible_bytes.size()) {
                 vb = ar.spec.visible_bytes.substr(0, ar.spec.turn_vis_offsets[ckpt_idx_hit]);
             }
-            save_prefix_checkpoint(sl, rb, vb, 0ull, false, true /* promote shared turn anchor on concurrent dedup */);
+            sl.last_prompt_ckpt_id = save_prefix_checkpoint(
+                sl, rb, vb, 0ull, false, true /* promote shared turn anchor on concurrent dedup */);
             ar.next_ckpt_idx = ckpt_idx_hit + 1u;
         } else if (save_ckpt_type == 2u) {
             save_prefix_checkpoint(sl, "", "", 0ull, true /* is_periodic -> 2Q probation tier */);
         } else if (save_ckpt_type == 3u) {
-            /* Pre-tail prompt-end checkpoint for raw/token-ID completions: keep in Tier 1
-             * (is_periodic=false) so post-decode finish_slot_request archiving does not
-             * immediately cannibalize the prompt-end checkpoint before an immediate replay. */
-            save_prefix_checkpoint(sl, "", "", 0ull, false /* Tier 1 prompt checkpoint */);
+            /* Pre-tail prompt-end checkpoint for raw/token-ID completions: pin its ID on the slot
+             * so post-decode finish_slot_request archiving never cannibalizes a long (>8K)
+             * prompt-end checkpoint before an immediate replay arrives. */
+            sl.last_prompt_ckpt_id = save_prefix_checkpoint(
+                sl, "", "", 0ull, false /* prompt-end checkpoint */);
         }
 
         /* Always advance next_periodic_pos past sl.pos so periodic checkpointing never stalls
