@@ -19,6 +19,7 @@ INK2_HOST_HEADERS := \
 
 INK2_KERNEL_HEADERS := \
 	src/core/sm121_primitives.cuh \
+	src/core/sm121_nvfp4_prefill.cuh \
 	$(INK2_DIR)/inkling2_config.h \
 	$(INK2_DIR)/inkling2_kernels.h \
 	$(INK2_DIR)/inkling2_dense_quant.h \

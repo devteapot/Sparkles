@@ -513,6 +513,8 @@ struct Inkling2Engine {
     __nv_bfloat16* d_attn_out   = nullptr; /* [max_M, 3072] */
     __nv_bfloat16* d_wo_out     = nullptr; /* [max_M, H] */
     __nv_bfloat16* d_attn_conv  = nullptr; /* [max_M, H] */
+    uint8_t*       d_nvfp4_act_scratch = nullptr; /* [dense_act_2term_bytes(max_M, 3072)] in d_phase_arena */
+    uint32_t*      d_nvfp4_bn_done     = nullptr; /* [ceil(max_M/128)] in d_phase_arena */
 
     __nv_bfloat16* d_mlp_normed = nullptr; /* [max_M, H] */
     float*         d_r_scores   = nullptr; /* [max_M, 128] */
@@ -1083,10 +1085,11 @@ struct Inkling2Engine {
         }
         out.data        = (uint8_t*)alloc_gpu((size_t)N * (K / 2u));
         out.scale       = (uint8_t*)alloc_gpu((size_t)N * (K / 16u));
+        out.scale_T     = ((K & 127u) == 0u) ? (uint2*)alloc_gpu((size_t)(K / 128u) * N * sizeof(uint2)) : nullptr;
         out.outer_scale = (float*)alloc_gpu((size_t)N * sizeof(float));
         out.N = N;
         out.K = K;
-        if (!out.data || !out.scale || !out.outer_scale) return false;
+        if (!out.data || !out.scale || !out.outer_scale || (((K & 127u) == 0u) && !out.scale_T)) return false;
 
         const uint32_t max_rows = std::max(1u, (uint32_t)(stage_bytes / row_bytes));
         for (uint32_t r0 = 0u; r0 < N; r0 += max_rows) {
@@ -1104,6 +1107,10 @@ struct Inkling2Engine {
                                           out.scale + (size_t)r0 * (K / 16u),
                                           out.outer_scale + r0,
                                           rc, K, stream);
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        }
+        if (out.scale_T != nullptr) {
+            launch_transpose_nvfp4_wsf(out.scale, out.scale_T, N, K, stream);
             if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
         }
         return true;
@@ -1216,6 +1223,16 @@ struct Inkling2Engine {
         if (M == 1u) {
             launch_nvfp4_gemv_bf16(x, w.data, w.scale, w.outer_scale, y, 1u, w.N, w.K, stream);
             return true;
+        }
+        if (M < INK2_DENSE_NVFP4_2TERM_MIN_M && (w.K == 2304u || w.K == 3072u)) {
+            launch_nvfp4_gemm_small_bf16(x, w.data, w.scale, w.outer_scale, y, M, w.N, w.K, stream);
+            return true;
+        }
+        if (ink2_prefer_nvfp4_2term_prefill(M, w.N, w.K) &&
+            w.scale_T != nullptr && d_nvfp4_act_scratch != nullptr) {
+            if (launch_nvfp4_dense_prefill_2term(x, d_nvfp4_act_scratch, w, y, d_nvfp4_bn_done, M, true, stream)) {
+                return true;
+            }
         }
         launch_dequant_nvfp4_to_bf16(w.data, w.scale, w.outer_scale, d_deq_scratch, w.N, w.K, stream);
         return gemm_bf16_bf16(x, d_deq_scratch, y, M, w.N, w.K);
@@ -1639,6 +1656,82 @@ struct Inkling2Engine {
                         if (!gemm_int8_bf16(k_in_ptr, lw.wk_int8, d_k_proj, M)) return false;
                         if (!gemm_int8_bf16(v_in_ptr, lw.wv_int8, d_v_proj, M)) return false;
                     }
+                    run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
+                    run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
+                }
+            }
+        } else if (lw.dense_mode == INK2_DENSE_NVFP4_ATTN && M >= 2u && M < INK2_DENSE_NVFP4_2TERM_MIN_M) {
+            /* Direct small-M (M=2..63) fused NVFP4 BF16-TC attention & KV+dynW (zero dequant/cuBLAS!) */
+            if (!lw.is_full && !has_messages) {
+                launch_nvfp4_gemm_small_attn_fused(
+                    d_q_normed, lw.wq_nvfp4,
+                    lw.wr_nvfp4.data ? &lw.wr_nvfp4 : nullptr,
+                    lw.wr_fp8.data   ? &lw.wr_fp8   : nullptr,
+                    lw.wgate_nvfp4, lw.attn_sink_proj,
+                    &lw.wk_nvfp4, &lw.wv_nvfp4,
+                    d_q_proj, d_r_proj, d_attn_gate, d_sinks, d_k_proj, d_v_proj, M, stream);
+                run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
+                run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
+            } else {
+                launch_nvfp4_gemm_small_attn_fused(
+                    d_q_normed, lw.wq_nvfp4,
+                    lw.wr_nvfp4.data ? &lw.wr_nvfp4 : nullptr,
+                    lw.wr_fp8.data   ? &lw.wr_fp8   : nullptr,
+                    lw.wgate_nvfp4, lw.attn_sink_proj,
+                    nullptr, nullptr,
+                    d_q_proj, d_r_proj, d_attn_gate, d_sinks, nullptr, nullptr, M, stream);
+                if (lw.is_full) {
+                    launch_nvfp4_gemm_small_kv_dynw_fused(
+                        k_in_ptr, lw.wk_nvfp4, lw.k_sconv_wp, d_k_proj, d_dyn_w, M, stream);
+                    run_dynamic_sconv(d_k_proj, lw.k_sconv_sw, SCONV_K_OFF, d_k_conv, vin_k);
+                    launch_nvfp4_gemm_small_kv_dynw_fused(
+                        v_in_ptr, lw.wv_nvfp4, lw.v_sconv_wp, d_v_proj, d_dyn_w, M, stream);
+                    run_dynamic_sconv(d_v_proj, lw.v_sconv_sw, SCONV_V_OFF, d_v_conv, vin_v);
+                } else {
+                    if (!gemm_nvfp4_bf16(k_in_ptr, lw.wk_nvfp4, d_k_proj, M)) return false;
+                    if (!gemm_nvfp4_bf16(v_in_ptr, lw.wv_nvfp4, d_v_proj, M)) return false;
+                    run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
+                    run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
+                }
+            }
+        } else if (lw.dense_mode == INK2_DENSE_NVFP4_ATTN &&
+                   M >= INK2_DENSE_NVFP4_2TERM_MIN_M &&
+                   d_nvfp4_act_scratch != nullptr &&
+                   lw.wq_nvfp4.scale_T != nullptr) {
+            /* Native SM121 Early-TMA 2-Term NVFP4 Dense Prefill: quant-once on d_q_normed! */
+            if (!launch_nvfp4_quant_act_2term(d_q_normed, d_nvfp4_act_scratch, M, INK2_H, stream)) return false;
+            if (!lw.is_full && !has_messages) {
+                /* SWA without messages: share quantized d_q_normed across Q, Gate, R, K, V (5 GEMMs, 1 quant!) */
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wq_nvfp4, d_q_proj, d_nvfp4_bn_done, M, false, stream)) return false;
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wgate_nvfp4, d_attn_gate, d_nvfp4_bn_done, M, false, stream)) return false;
+                if (lw.wr_fp8.data) {
+                    if (!gemm_fp8_bf16(d_q_normed, lw.wr_fp8, d_r_proj, M)) return false;
+                } else {
+                    if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wr_nvfp4, d_r_proj, d_nvfp4_bn_done, M, false, stream)) return false;
+                }
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wk_nvfp4, d_k_proj, d_nvfp4_bn_done, M, false, stream)) return false;
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wv_nvfp4, d_v_proj, d_nvfp4_bn_done, M, true, stream)) return false;
+                if (!gemm_bf16_f32(d_q_normed, lw.attn_sink_proj, d_sinks, M, INK2_HQ, INK2_H)) return false;
+                run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
+                run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
+            } else {
+                const bool wr_is_nvfp4 = (lw.wr_fp8.data == nullptr);
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wq_nvfp4, d_q_proj, d_nvfp4_bn_done, M, false, stream)) return false;
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wgate_nvfp4, d_attn_gate, d_nvfp4_bn_done, M, !wr_is_nvfp4, stream)) return false;
+                if (wr_is_nvfp4) {
+                    if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wr_nvfp4, d_r_proj, d_nvfp4_bn_done, M, true, stream)) return false;
+                } else {
+                    if (!gemm_fp8_bf16(d_q_normed, lw.wr_fp8, d_r_proj, M)) return false;
+                }
+                if (!gemm_bf16_f32(d_q_normed, lw.attn_sink_proj, d_sinks, M, INK2_HQ, INK2_H)) return false;
+                if (!gemm_nvfp4_bf16(k_in_ptr, lw.wk_nvfp4, d_k_proj, M)) return false;
+                if (!gemm_nvfp4_bf16(v_in_ptr, lw.wv_nvfp4, d_v_proj, M)) return false;
+                if (lw.is_full) {
+                    if (!gemm_bf16_f32(k_in_ptr, lw.k_sconv_wp, d_dyn_w, M, INK2_HKV * INK2_CONV_K, INK2_H)) return false;
+                    run_dynamic_sconv(d_k_proj, lw.k_sconv_sw, SCONV_K_OFF, d_k_conv, vin_k);
+                    if (!gemm_bf16_f32(v_in_ptr, lw.v_sconv_wp, d_dyn_w, M, INK2_HKV * INK2_CONV_K, INK2_H)) return false;
+                    run_dynamic_sconv(d_v_proj, lw.v_sconv_sw, SCONV_V_OFF, d_v_conv, vin_v);
+                } else {
                     run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
                     run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
                 }
@@ -2380,7 +2473,7 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
     if (eng->opts.max_batch > 32u) eng->opts.max_batch = 32u;
     if (eng->opts.max_ctx < 1024u) eng->opts.max_ctx = 1024u;
     if (eng->opts.prefill_chunk == 0u) eng->opts.prefill_chunk = 1024u;
-    if (eng->opts.prefill_chunk > 2048u) eng->opts.prefill_chunk = 2048u;
+    if (eng->opts.prefill_chunk > 4096u) eng->opts.prefill_chunk = 4096u;
 
     if (cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking) != cudaSuccess) return nullptr;
     if (cublasCreate(&eng->cublas) != CUBLAS_STATUS_SUCCESS) return nullptr;
@@ -2866,8 +2959,14 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
         size_t a_step2 = a_norm;
         const size_t off_dyn_w       = phase_next(a_step2, (size_t)M * INK2_HKV * INK2_CONV_K * sizeof(float));
         size_t off_deq_scratch       = 0u;
+        size_t off_nvfp4_act_scratch = 0u;
+        size_t off_nvfp4_bn_done     = 0u;
         if (eng->opts.dense_mode != INK2_DENSE_BF16) {
             off_deq_scratch = phase_next(a_step2, (size_t)INK2_Q_DIM * INK2_H * sizeof(__nv_bfloat16));
+        }
+        if (eng->opts.dense_mode == INK2_DENSE_NVFP4_ATTN) {
+            off_nvfp4_act_scratch = phase_next(a_step2, ink2_nvfp4_dense_act_2term_bytes(M, INK2_Q_DIM));
+            off_nvfp4_bn_done     = phase_next(a_step2, (size_t)((M + 127u) / 128u) * sizeof(uint32_t));
         }
 
         size_t a_step4 = a_after_bridge;
@@ -2911,8 +3010,12 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
         eng->d_cat_normed  = (__nv_bfloat16*)(pa + off_cat_normed);
         eng->d_gate_z      = (float*)(pa + off_gate_z);
         eng->d_dyn_w       = (float*)(pa + off_dyn_w);
-        eng->d_deq_scratch = (eng->opts.dense_mode != INK2_DENSE_BF16)
-                             ? (__nv_bfloat16*)(pa + off_deq_scratch) : nullptr;
+        eng->d_deq_scratch       = (eng->opts.dense_mode != INK2_DENSE_BF16)
+                                   ? (__nv_bfloat16*)(pa + off_deq_scratch) : nullptr;
+        eng->d_nvfp4_act_scratch = (eng->opts.dense_mode == INK2_DENSE_NVFP4_ATTN)
+                                   ? (uint8_t*)(pa + off_nvfp4_act_scratch) : nullptr;
+        eng->d_nvfp4_bn_done     = (eng->opts.dense_mode == INK2_DENSE_NVFP4_ATTN)
+                                   ? (uint32_t*)(pa + off_nvfp4_bn_done) : nullptr;
         eng->d_q_ready     = (__nv_bfloat16*)(pa + off_q_ready);
         eng->d_r_ready     = (__nv_bfloat16*)(pa + off_r_ready);
         eng->d_rel_logits  = (__nv_bfloat16*)(pa + off_rel_logits);
