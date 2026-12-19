@@ -64,7 +64,7 @@ SERVING_HEADERS := \
 CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
 SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)
 
-.PHONY: all server serve clean test test-serving test-cpu test-vectors test-vectors-qwen4 test-vectors-inkling2 test-vectors-m5 test-quality-smoke test-quality-hard test-inkling2 test-m5 test-vision test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase cli top test-cli
+.PHONY: all server serve clean test test-serving test-cpu test-lm-head-q2 test-nvfp4-prefill test-vectors test-vectors-qwen4 test-vectors-inkling2 test-vectors-m5 test-quality-smoke test-quality-hard test-inkling2 test-m5 test-vision test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase cli top test-cli
 
 CANONICAL_MODEL  ?= models/qwen4_recipe_b_plus_h2.q4gb10
 QWEN4_PLE_FP8    ?= models/qwen4_ple_fp8.bin
@@ -169,11 +169,23 @@ $(IMAGE_TEST_BIN): tests/test_sparkles_image.cpp src/core/sparkles_image.h $(COR
 $(BUILD_DIR)/quant_helper: tools/quant_helper.cu src/models/qwen4/q4gb10_format.h Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
 
+$(BUILD_DIR)/test_lm_head_q2: tests/test_lm_head_q2.cu src/core/lm_head_q2.cuh src/core/sm121_primitives.cuh Makefile | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/test_sm121_nvfp4_prefill: tests/test_sm121_nvfp4_prefill.cu src/core/sm121_nvfp4_prefill.cuh src/core/sm121_primitives.cuh Makefile | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
+
 test: $(TEST_BIN) $(ENGINE)
 	./$(TEST_BIN)
 
 test-serving: $(SERVING_TEST_BIN)
 	./$(SERVING_TEST_BIN)
+
+test-lm-head-q2: $(BUILD_DIR)/test_lm_head_q2
+	./$(BUILD_DIR)/test_lm_head_q2
+
+test-nvfp4-prefill: $(BUILD_DIR)/test_sm121_nvfp4_prefill
+	./$(BUILD_DIR)/test_sm121_nvfp4_prefill
 
 test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) test-opencode-stress-selftest test-cli
 	./$(IMAGE_TEST_BIN)

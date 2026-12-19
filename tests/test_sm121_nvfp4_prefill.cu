@@ -145,7 +145,6 @@ __global__ void k_fill_topk_routing(
     const uint32_t stride = (step == 0u) ? 1u : step;
 
     float sum = 0.0f;
-    float ws[16];
     for (uint32_t k = 0u; k < top_k; ++k) {
         uint32_t e = (base + k * stride) % E;
         /* Guarantee uniqueness within the token */
@@ -163,12 +162,12 @@ __global__ void k_fill_topk_routing(
         topk_ids[tok * top_k + k] = static_cast<int32_t>(e);
         st = (st ^ (st >> 27)) * 0x94D049BB133111EBull;
         const float w = 0.25f + static_cast<float>((st >> 40) & 0xFFFFu) / 65535.0f;
-        ws[k] = w;
+        topk_weights[tok * top_k + k] = w;
         sum += w;
     }
     const float inv = 1.0f / sum;
     for (uint32_t k = 0u; k < top_k; ++k) {
-        topk_weights[tok * top_k + k] = ws[k] * inv;
+        topk_weights[tok * top_k + k] *= inv;
     }
 }
 
