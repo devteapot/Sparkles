@@ -206,6 +206,21 @@ void launch_linear_bf16(
     bool accumulate,
     cudaStream_t stream);
 
+/* Fused Linear + Clamped Squared-ReLU projection (accumulate=false, BF16 out):
+ *   Y[T, rows] = clamped_relu2(bf16(X[T, cols] @ W[rows, cols]^T), relu2_clamp)
+ * Fuses clamped ReLU^2 directly into the linear epilogue for T <= 63 (all decode T=1..32
+ * and verify T=2..32 CUDA Graphs, plus eager T < 8 and NVFP4 T <= 63), eliminating 32
+ * kernel launches + 32 intermediate BF16 round-trips per step on Mistral 5 Nano while
+ * preserving 0-ULP bit-exact BF16 rounding semantics. For T >= 64 (prefill) or eager
+ * prefill Tensor Core dispatch, delegates cleanly to launch_linear_bf16 + launch_clamped_relu2_inplace. */
+void launch_linear_bf16_relu2(
+    const __nv_bfloat16* X,
+    const M5LinearWeight& W,
+    __nv_bfloat16* Y,
+    uint32_t T,
+    float relu2_clamp,
+    cudaStream_t stream);
+
 /* Fused dual-weight BF16 projection sharing one x_in read (DSA indexer wk + weights_proj):
  *   Y_k[T, W_k.rows] = X[T, cols] @ W_k^T
  *   Y_w[T, W_w.rows] = X[T, cols] @ W_w^T

@@ -1398,8 +1398,8 @@ bool can_use_fused_shared_write(const M5Engine* eng, const M5LayerWeights& lw) {
  * Returns true if exact FP32 output was written to d_shared_out_f32 (0-ULP bit-exact path). */
 bool run_shortcut_moe_shared_proj(M5Engine* eng, const M5LayerWeights& lw, uint32_t T, cudaStream_t st) {
     const M5ModelConfig& c = eng->cfg;
-    launch_linear_bf16(eng->d_moe_shared_in, lw.shared_up_proj, eng->d_shared_mid, T, false, st);
-    launch_clamped_relu2_inplace(eng->d_shared_mid, T * c.shared_intermediate_size, c.activation_clamp_value, st);
+    launch_linear_bf16_relu2(eng->d_moe_shared_in, lw.shared_up_proj, eng->d_shared_mid,
+                             T, c.activation_clamp_value, st);
     if (try_launch_linear_fp32_out(eng->d_shared_mid, lw.shared_down_proj, eng->d_shared_out_f32, T, st)) {
         return true;
     }
@@ -1575,8 +1575,8 @@ void run_shortcut_moe_shared_finish(M5Engine* eng, const M5LayerWeights& lw, uin
     const M5ModelConfig& c = eng->cfg;
     const uint32_t H = c.hidden_size;
 
-    launch_linear_bf16(eng->d_moe_shared_in, lw.shared_up_proj, eng->d_moe_mid, T, false, st);
-    launch_clamped_relu2_inplace(eng->d_moe_mid, T * c.shared_intermediate_size, c.activation_clamp_value, st);
+    launch_linear_bf16_relu2(eng->d_moe_shared_in, lw.shared_up_proj, eng->d_moe_mid,
+                             T, c.activation_clamp_value, st);
     launch_linear_bf16(eng->d_moe_mid, lw.shared_down_proj, eng->d_moe_out, T, /*accumulate=*/true, st);
 
     if (c.moe_shortcut_post_norm && lw.shortcut_post_norm_w) {
@@ -1845,8 +1845,8 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
                 1.0f / std::sqrt((float)c.head_dim), eng->kv_fp8, st);
             launch_linear_bf16(eng->d_mixer_tmp, lw.o_proj, eng->d_mixer_out, B, false, st);
         } else if (lw.type == M5_LAYER_MLP) {
-            launch_linear_bf16(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid, B, false, st);
-            launch_clamped_relu2_inplace(eng->d_moe_mid, B * c.intermediate_size, c.activation_clamp_value, st);
+            launch_linear_bf16_relu2(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid,
+                                     B, c.activation_clamp_value, st);
             launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, B, false, st);
         }
 
@@ -2091,8 +2091,8 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
                 1.0f / std::sqrt((float)c.head_dim), eng->kv_fp8, st);
             launch_linear_bf16(eng->d_mixer_tmp, lw.o_proj, eng->d_mixer_out, T, false, st);
         } else if (lw.type == M5_LAYER_MLP) {
-            launch_linear_bf16(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid, T, false, st);
-            launch_clamped_relu2_inplace(eng->d_moe_mid, T * c.intermediate_size, c.activation_clamp_value, st);
+            launch_linear_bf16_relu2(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid,
+                                     T, c.activation_clamp_value, st);
             launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, T, false, st);
         }
 
@@ -2381,8 +2381,8 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
 
             launch_linear_bf16(eng->d_mixer_tmp, lw.o_proj, eng->d_mixer_out, T, false, st);
         } else if (lw.type == M5_LAYER_MLP) {
-            launch_linear_bf16(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid, T, false, st);
-            launch_clamped_relu2_inplace(eng->d_moe_mid, T * c.intermediate_size, c.activation_clamp_value, st);
+            launch_linear_bf16_relu2(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid,
+                                     T, c.activation_clamp_value, st);
             launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, T, false, st);
         }
 
@@ -3104,8 +3104,8 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
             }
             launch_linear_bf16(eng->d_mixer_tmp, lw.o_proj, eng->d_mixer_out, T_total, false, st);
         } else if (lw.type == M5_LAYER_MLP) {
-            launch_linear_bf16(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid, T_total, false, st);
-            launch_clamped_relu2_inplace(eng->d_moe_mid, T_total * c.intermediate_size, c.activation_clamp_value, st);
+            launch_linear_bf16_relu2(eng->d_x_norm, lw.mlp_up_proj, eng->d_moe_mid,
+                                     T_total, c.activation_clamp_value, st);
             launch_linear_bf16(eng->d_moe_mid, lw.mlp_down_proj, eng->d_mixer_out, T_total, false, st);
         }
 
