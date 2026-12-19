@@ -3019,6 +3019,7 @@ M5Engine* m5_engine_create(const char* model_dir,
     }
 
     eng->sess_pos.assign(eng->opts.max_batch, 0u);
+    eng->slot_last_logits_stale.assign(eng->opts.max_batch, 0u);
     eng->suffix_indices.resize(eng->opts.max_batch);
 
     /* Scratch buffers: persistent cross-layer/cross-step buffers + 256B-aligned
@@ -3237,6 +3238,19 @@ M5Engine* m5_engine_create(const char* model_dir,
         }
     }
 
+    /* Wave 16C: Shared Exact 2-Stage Q2 Greedy Target lm_head (default ON for MXFP8/BF16 lm_head;
+     * overridable via --no-lm-head-q2 or SPARKLES_M5_LM_HEAD_Q2=0). */
+    if (const char* env_q2 = std::getenv("SPARKLES_M5_LM_HEAD_Q2")) {
+        if (env_q2[0] != '\0' && std::strcmp(env_q2, "0") == 0) {
+            eng->opts.use_lm_head_q2 = false;
+        }
+    }
+    if (eng->opts.use_lm_head_q2) {
+        if (!m5_engine_init_lm_head_q2(eng)) {
+            std::fprintf(stderr, "[m5_engine] Warning: Q2 greedy lm_head init failed; falling back to exact lm_head\n");
+        }
+    }
+
     if (out_load_s) {
         *out_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -3330,6 +3344,7 @@ void m5_engine_free(M5Engine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
     eng->decode_graphs.destroy();
+    m5_engine_destroy_lm_head_q2(eng);
     if (eng->h_slot_steer_ring) {
         cudaFreeHost(eng->h_slot_steer_ring);
         eng->h_slot_steer_ring = nullptr;

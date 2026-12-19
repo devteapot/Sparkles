@@ -8084,10 +8084,29 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     }
 
     /* 2. Batched Trunk Verify (T = B * K tokens in ONE Fork-Join CUDA Graph pass!) */
+    bool use_q2_verify = all_greedy_no_pres && m5_engine_has_lm_head_q2(eng);
+    if (use_q2_verify) {
+        for (uint32_t b = 0u; b < B; ++b) {
+            if (!m5_engine_can_use_q2_greedy(eng, sp_arr[b].temperature,
+                                             /*need_logprobs=*/false,
+                                             /*echo=*/false,
+                                             /*has_logit_bias=*/false,
+                                             /*has_penalties=*/(sp_arr[b].presence_penalty != 0.0f))) {
+                use_q2_verify = false;
+                break;
+            }
+        }
+    }
     float*         d_v_logits = eng->d_logits;
     __nv_bfloat16* d_v_hidden = eng->d_final_hidden;
-    if (!m5_engine_forward_verify_batch(eng, B, slot_ids, nullptr, K,
-                                        d_v_logits, d_v_hidden, mtp->d_batch_verify_seq)) {
+    if (use_q2_verify) {
+        if (!m5_engine_forward_verify_batch_q2(eng, B, slot_ids, nullptr, K,
+                                               mtp->h_batch_verify_toks, d_v_hidden,
+                                               mtp->d_batch_verify_seq)) {
+            return false;
+        }
+    } else if (!m5_engine_forward_verify_batch(eng, B, slot_ids, nullptr, K,
+                                               d_v_logits, d_v_hidden, mtp->d_batch_verify_seq)) {
         return false;
     }
 
@@ -8097,10 +8116,12 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     uint32_t eos_trunc_idx[M5MtpModule::MAX_BATCH_SPEC]{};
     const int32_t eos_id = mtp->eos_token_id;
     if (all_greedy_no_pres) {
-        launch_sample_tokens(d_v_logits, B * K, V, mtp->d_greedy_sp, mtp->d_batch_verify_toks, st);
-        cudaMemcpyAsync(mtp->h_batch_verify_toks, mtp->d_batch_verify_toks,
-                        (size_t)(B * K) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-        cudaStreamSynchronize(st);
+        if (!use_q2_verify) {
+            launch_sample_tokens(d_v_logits, B * K, V, mtp->d_greedy_sp, mtp->d_batch_verify_toks, st);
+            cudaMemcpyAsync(mtp->h_batch_verify_toks, mtp->d_batch_verify_toks,
+                            (size_t)(B * K) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            cudaStreamSynchronize(st);
+        }
 
         uint32_t n_mark = 0u;
         for (uint32_t b = 0u; b < B; ++b) {
@@ -8479,10 +8500,17 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         mtp_scatter_accepted_hidden_kernel<<<dim3(gx_h, B), 256u, 0, st>>>(
             d_v_hidden, eng->d_slot_hidden, mtp->slot_hidden,
             mtp->d_batch_slot_ids, mtp->d_acc_row_idx, B, H);
-        const uint32_t gx_v = std::max(1u, std::min<uint32_t>(((V + 7u) / 8u + 255u) / 256u, 128u));
-        mtp_scatter_accepted_logits_kernel<<<dim3(gx_v, B), 256u, 0, st>>>(
-            d_v_logits, eng->d_last_logits,
-            mtp->d_batch_slot_ids, mtp->d_acc_row_idx, B, V);
+        if (!use_q2_verify) {
+            const uint32_t gx_v = std::max(1u, std::min<uint32_t>(((V + 7u) / 8u + 255u) / 256u, 128u));
+            mtp_scatter_accepted_logits_kernel<<<dim3(gx_v, B), 256u, 0, st>>>(
+                d_v_logits, eng->d_last_logits,
+                mtp->d_batch_slot_ids, mtp->d_acc_row_idx, B, V);
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (slot_ids[b] < eng->slot_last_logits_stale.size()) {
+                    eng->slot_last_logits_stale[slot_ids[b]] = 0u;
+                }
+            }
+        }
     }
 
     if (actual_kd <= M5_MTP_MAX_DEPTH) {
@@ -8960,11 +8988,26 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     const uint32_t K = 1u + actual_kd;
     float*         d_v_logits = eng->d_logits;
     __nv_bfloat16* d_v_hidden = eng->d_final_hidden;
-    const bool verify_ok = m5_engine_forward_verify_slot(
-        eng, sess,
-        draft_on_device_unsynced ? nullptr : verify_seq,
-        K, d_v_logits, d_v_hidden,
-        draft_on_device_unsynced ? mtp->d_draft_seq : nullptr);
+    const bool use_q2_verify =
+        is_greedy && (sp_in.presence_penalty == 0.0f) &&
+        m5_engine_can_use_q2_greedy(eng, sp_in.temperature,
+                                    /*need_logprobs=*/false,
+                                    /*echo=*/false,
+                                    /*has_logit_bias=*/false,
+                                    /*has_penalties=*/(sp_in.presence_penalty != 0.0f));
+    int32_t target_toks_fb[8]{};
+    int32_t* h_tgt = mtp->h_verify_toks ? mtp->h_verify_toks : target_toks_fb;
+    const bool verify_ok = use_q2_verify
+        ? m5_engine_forward_verify_slot_q2(
+              eng, sess,
+              draft_on_device_unsynced ? nullptr : verify_seq,
+              K, h_tgt, d_v_hidden,
+              draft_on_device_unsynced ? mtp->d_draft_seq : nullptr)
+        : m5_engine_forward_verify_slot(
+              eng, sess,
+              draft_on_device_unsynced ? nullptr : verify_seq,
+              K, d_v_logits, d_v_hidden,
+              draft_on_device_unsynced ? mtp->d_draft_seq : nullptr);
     if (!verify_ok) return false;
 
     /* 3. Exact acceptance: greedy match OR lossless Leviathan stochastic rejection sampling */
@@ -8973,11 +9016,11 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     uint32_t eos_trunc_idx = 0u;
     const int32_t eos_id   = mtp->eos_token_id;
     if (is_greedy && sp_in.presence_penalty == 0.0f) {
-        launch_sample_tokens(d_v_logits, K, V, mtp->d_greedy_sp, mtp->d_verify_toks, st);
-        int32_t target_toks_fb[8]{};
-        int32_t* h_tgt = mtp->h_verify_toks ? mtp->h_verify_toks : target_toks_fb;
-        cudaMemcpyAsync(h_tgt, mtp->d_verify_toks, K * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-        cudaStreamSynchronize(st);
+        if (!use_q2_verify) {
+            launch_sample_tokens(d_v_logits, K, V, mtp->d_greedy_sp, mtp->d_verify_toks, st);
+            cudaMemcpyAsync(h_tgt, mtp->d_verify_toks, K * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            cudaStreamSynchronize(st);
+        }
         if (draft_on_device_unsynced) {
             for (uint32_t d = 0u; d < actual_kd; ++d) {
                 verify_seq[1u + d] = mtp->h_draft_seq[1u + d];
@@ -9472,9 +9515,14 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     cudaMemcpyDeviceToDevice, st);
     cudaMemcpyAsync(mtp->slot_hidden + (size_t)sess * H, d_last_h, H * sizeof(__nv_bfloat16),
                     cudaMemcpyDeviceToDevice, st);
-    cudaMemcpyAsync(eng->d_last_logits + (size_t)sess * mtp->vocab_size,
-                    d_v_logits + (size_t)n_acc * mtp->vocab_size,
-                    mtp->vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, st);
+    if (!use_q2_verify) {
+        cudaMemcpyAsync(eng->d_last_logits + (size_t)sess * mtp->vocab_size,
+                        d_v_logits + (size_t)n_acc * mtp->vocab_size,
+                        mtp->vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        if (sess < eng->slot_last_logits_stale.size()) {
+            eng->slot_last_logits_stale[sess] = 0u;
+        }
+    }
     mtp->slot_pos[sess] = pre_pos + accepted_in_len;
     return true;
 }

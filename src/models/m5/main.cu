@@ -254,6 +254,7 @@ void print_usage(const char* prog) {
         "  --no-sdsa                 Disable SDSA Top-K sparse attention\n"
         "  --no-mtp                  Disable MTP speculative decoding\n"
         "  --no-mtp-adaptive         Use fixed MTP depth instead of adaptive p_hat controller\n"
+        "  --no-lm-head-q2           Disable exact 2-stage Q2 greedy lm_head screening (env SPARKLES_M5_LM_HEAD_Q2=0)\n"
         "  --no-vision               Disable Pixtral vision tower loading\n"
         "  --no-cuda-graph           Disable full-step decode CUDA Graphs (eager fallback)\n"
         "  --mtp-depth <0..7>        MTP draft depth ceiling (default: 7 adaptive for B==1; 0 disables)\n"
@@ -387,6 +388,10 @@ int main(int argc, char** argv) {
             opts.use_mtp = false;
         } else if (a == "--no-mtp-adaptive") {
             opts.mtp_adaptive = false;
+        } else if (a == "--no-lm-head-q2") {
+            opts.use_lm_head_q2 = false;
+        } else if (a == "--lm-head-q2") {
+            opts.use_lm_head_q2 = true;
         } else if (a == "--no-vision") {
             opts.enable_vision = false;
         } else if (a == "--no-cuda-graph") {
@@ -559,10 +564,11 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stderr,
-                 "[m5_engine] loaded %s (H=%u, L=%u, E=%u, top_k=%u, sdsa=%u, mtp=%s, vision=%s, kv=%s, dense=%s, graph=%s %.1fms) in %.2fs (%.2f GiB GPU)\n",
+                 "[m5_engine] loaded %s (H=%u, L=%u, E=%u, top_k=%u, sdsa=%u, mtp=%s, q2=%s, vision=%s, kv=%s, dense=%s, graph=%s %.1fms) in %.2fs (%.2f GiB GPU)\n",
                  m5_variant_name(cfg->variant), cfg->hidden_size, cfg->num_hidden_layers,
                  cfg->n_routed_experts, cfg->num_experts_per_tok, cfg->index_topk,
                  m5_engine_has_mtp(eng) ? "on" : "off",
+                 m5_engine_has_lm_head_q2(eng) ? "on" : "off",
                  m5_engine_has_vision(eng) ? "on" : "off",
                  m5_engine_is_kv_fp8(eng) ? "fp8" : "bf16",
                  m5_dense_mode_name(m5_engine_dense_mode(eng)),
@@ -980,6 +986,13 @@ int main(int argc, char** argv) {
                      (unsigned long long)depth_hist[5], (unsigned long long)depth_hist[6],
                      (unsigned long long)depth_hist[7]);
     }
+    const uint64_t q2_calls = m5_engine_q2_calls(eng);
+    const uint64_t q2_fb    = m5_engine_q2_fallbacks(eng);
+    if (q2_calls > 0ull) {
+        std::fprintf(stderr, " | Q2 fb=%llu/%llu (%.2f%%)",
+                     (unsigned long long)q2_fb, (unsigned long long)q2_calls,
+                     100.0 * (double)q2_fb / (double)q2_calls);
+    }
     std::fprintf(stderr, "\n");
 
     if (!dump_tokens_path.empty()) {
@@ -1070,6 +1083,9 @@ int main(int argc, char** argv) {
            << "  \"cuda_graph\": " << (opts.use_cuda_graph ? "true" : "false") << ",\n"
            << "  \"graph_warmup_ms\": " << warmup_ms << ",\n"
            << "  \"lazy_graph_captures\": " << m5_engine_lazy_graph_captures(eng) << ",\n"
+           << "  \"lm_head_q2_enabled\": " << (m5_engine_has_lm_head_q2(eng) ? "true" : "false") << ",\n"
+           << "  \"lm_head_q2_calls\": " << q2_calls << ",\n"
+           << "  \"lm_head_q2_fallbacks\": " << q2_fb << ",\n"
            << "  \"prefill_tokens\": " << prompt_ids.size() << ",\n"
            << "  \"prefill_ms\": " << prefill_ms << ",\n"
            << "  \"prefill_tok_s\": " << prefill_tok_s << ",\n"

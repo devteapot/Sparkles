@@ -521,8 +521,10 @@ struct M5DecodeGraphCache {
     static constexpr uint32_t VERIFY_META_WORDS  = 3u * MAX_VERIFY_T + MAX_VERIFY_B; /* 104 */
     /* [0] = dense (ctx <= index_topk or !sdsa), [1] = sparse (sdsa & ctx > index_topk) */
     M5DecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
+    M5DecodeGraphSlot decode_q2[2][MAX_GRAPH_B + 1u]{};
     /* Dynamic-slot Fork-Join MTP verify graphs: B==1 K in [2..8], B in [2..8] K in [2..4] */
     M5DecodeGraphSlot verify[2][MAX_VERIFY_B + 1u][MAX_VERIFY_K + 1u]{};
+    M5DecodeGraphSlot verify_q2[2][MAX_VERIFY_B + 1u][MAX_VERIFY_K + 1u]{};
     cudaStream_t      capture_stream = nullptr;
     cudaStream_t      moe_stream     = nullptr;
     cudaEvent_t       ev_fork        = nullptr;
@@ -552,15 +554,21 @@ struct M5DecodeGraphCache {
     void invalidate_graphs() {
         for (int m = 0; m < 2; ++m) {
             for (uint32_t b = 0u; b <= MAX_GRAPH_B; ++b) {
-                if (decode[m][b].exec)  { cudaGraphExecDestroy(decode[m][b].exec); decode[m][b].exec  = nullptr; }
-                if (decode[m][b].graph) { cudaGraphDestroy(decode[m][b].graph);    decode[m][b].graph = nullptr; }
+                if (decode[m][b].exec)     { cudaGraphExecDestroy(decode[m][b].exec);     decode[m][b].exec     = nullptr; }
+                if (decode[m][b].graph)    { cudaGraphDestroy(decode[m][b].graph);        decode[m][b].graph    = nullptr; }
                 decode[m][b].failed = false;
+                if (decode_q2[m][b].exec)  { cudaGraphExecDestroy(decode_q2[m][b].exec);  decode_q2[m][b].exec  = nullptr; }
+                if (decode_q2[m][b].graph) { cudaGraphDestroy(decode_q2[m][b].graph);     decode_q2[m][b].graph = nullptr; }
+                decode_q2[m][b].failed = false;
             }
             for (uint32_t b = 0u; b <= MAX_VERIFY_B; ++b) {
                 for (uint32_t k = 0u; k <= MAX_VERIFY_K; ++k) {
-                    if (verify[m][b][k].exec)  { cudaGraphExecDestroy(verify[m][b][k].exec); verify[m][b][k].exec  = nullptr; }
-                    if (verify[m][b][k].graph) { cudaGraphDestroy(verify[m][b][k].graph);    verify[m][b][k].graph = nullptr; }
+                    if (verify[m][b][k].exec)     { cudaGraphExecDestroy(verify[m][b][k].exec);     verify[m][b][k].exec     = nullptr; }
+                    if (verify[m][b][k].graph)    { cudaGraphDestroy(verify[m][b][k].graph);        verify[m][b][k].graph    = nullptr; }
                     verify[m][b][k].failed = false;
+                    if (verify_q2[m][b][k].exec)  { cudaGraphExecDestroy(verify_q2[m][b][k].exec);  verify_q2[m][b][k].exec  = nullptr; }
+                    if (verify_q2[m][b][k].graph) { cudaGraphDestroy(verify_q2[m][b][k].graph);     verify_q2[m][b][k].graph = nullptr; }
+                    verify_q2[m][b][k].failed = false;
                 }
             }
         }
@@ -615,6 +623,8 @@ struct M5SteerBank {
     uint64_t       union_attn_mask;
     M5SteerVecDesc vecs[M5_STEER_MAX_VECS];
 };
+
+struct M5LmHeadQ2State;
 
 struct M5Engine {
     M5ModelConfig    cfg{};
@@ -788,6 +798,12 @@ struct M5Engine {
     M5DecodeGraphCache    decode_graphs{};
     std::atomic<uint64_t> lazy_graph_captures{0ull};
 
+    /* Wave 16C: Shared Exact 2-Stage Q2 Greedy Target lm_head (owned by m5_engine.cu) */
+    M5LmHeadQ2State*      q2_lm_head = nullptr;
+    std::vector<uint8_t>  slot_last_logits_stale; /* 1 => refresh d_last_logits from d_slot_hidden on demand */
+    std::atomic<uint64_t> q2_calls{0ull};
+    std::atomic<uint64_t> q2_fallbacks{0ull};
+
     /* Runtime .svec activation steering (zero overhead when unloaded) */
     M5SteerBank                               h_steer_bank{};
     M5SteerBank*                              d_steer_bank          = nullptr;
@@ -935,6 +951,32 @@ bool m5_engine_forward_verify_batch(M5Engine* eng,
                                     float* d_logits_out,        /* [B * K, V] FP32 */
                                     __nv_bfloat16* d_hidden_out,/* [B * K, H] BF16 */
                                     const int32_t* d_tokens_in = nullptr);
+
+/* Wave 16C: Exact 2-stage Q2 greedy target lm_head lifecycle, bypass gate, and verify helpers
+ * (implemented in m5_engine.cu using shared src/core/lm_head_q2.cuh). */
+bool m5_engine_init_lm_head_q2(M5Engine* eng);
+void m5_engine_destroy_lm_head_q2(M5Engine* eng);
+bool m5_engine_can_use_q2_greedy(const M5Engine* eng,
+                                 float temperature,
+                                 bool need_logprobs,
+                                 bool echo,
+                                 bool has_logit_bias = false,
+                                 bool has_penalties = false);
+bool m5_engine_forward_verify_slot_q2(M5Engine* eng,
+                                      uint32_t sess,
+                                      const int32_t* tokens,
+                                      uint32_t K,
+                                      int32_t* h_out_tokens,      /* [K] host exact greedy argmax */
+                                      __nv_bfloat16* d_hidden_out,/* [K, H] BF16 */
+                                      const int32_t* d_tokens_in = nullptr);
+bool m5_engine_forward_verify_batch_q2(M5Engine* eng,
+                                       uint32_t B,
+                                       const uint32_t* slot_ids,   /* [B] distinct slots */
+                                       const int32_t* tokens,      /* [B * K] host or nullptr if d_tokens_in */
+                                       uint32_t K,                 /* tokens per slot: [2..8] for B==1, [2..4] for B>=2 */
+                                       int32_t* h_out_tokens,      /* [B * K] host exact greedy argmax */
+                                       __nv_bfloat16* d_hidden_out,/* [B * K, H] BF16 */
+                                       const int32_t* d_tokens_in = nullptr);
 
 /* Ensure decode/verify/MTP CUDA Graph streams, events, and pinned staging buffers are initialized. */
 bool m5_engine_ensure_graph_resources(M5Engine* eng);
