@@ -343,7 +343,7 @@ __global__ void __launch_bounds__(256) k_attn_d128_tiled(
     const uint32_t sub_grp     = hblk % ctas_per_kv;
     if (hkv >= Hkv) return;
 
-    const uint32_t tok_idx  = IS_PREFILL ? blockIdx.y : blockIdx.z;
+    const uint32_t tok_idx  = (IS_PREFILL && !HAS_SPLITS) ? blockIdx.y : blockIdx.z;
     const uint32_t split_id = HAS_SPLITS ? blockIdx.y : 0u;
     if (tok_idx >= T_or_B) return;
 
@@ -356,8 +356,9 @@ __global__ void __launch_bounds__(256) k_attn_d128_tiled(
     const uint32_t h           = h_base + warp_id;
     const bool     active_head = (h < h_group_end);
 
-    const uint32_t slot  = IS_PREFILL ? sess_prefill : d_slot_ids[tok_idx];
-    const uint32_t q_pos = IS_PREFILL ? (start_pos + tok_idx) : d_positions[tok_idx];
+    const uint32_t slot     = IS_PREFILL ? sess_prefill : d_slot_ids[tok_idx];
+    const uint32_t base_pos = (IS_PREFILL && d_positions != nullptr) ? d_positions[0] : start_pos;
+    const uint32_t q_pos    = IS_PREFILL ? (base_pos + tok_idx) : d_positions[tok_idx];
 
     const uint32_t k_begin = IS_SWA
         ? ((q_pos + 1u > page_tokens_or_window) ? (q_pos + 1u - page_tokens_or_window) : 0u)
@@ -414,8 +415,8 @@ __global__ void __launch_bounds__(256) k_attn_d128_tiled(
             const __nv_bfloat16* vp = nullptr;
             if constexpr (IS_SWA) {
                 if constexpr (IS_PREFILL) {
-                    if (k_pos >= start_pos) {
-                        const uint64_t off = ((uint64_t)(k_pos - start_pos) * Hkv + hkv) * 128u;
+                    if (k_pos >= base_pos) {
+                        const uint64_t off = ((uint64_t)(k_pos - base_pos) * Hkv + hkv) * 128u;
                         kp = k_cur + off;
                         vp = v_cur + off;
                     } else {
@@ -592,10 +593,11 @@ __global__ void __launch_bounds__(128) k_attn_generic(
     float* s_o = s_buf + D;
     __shared__ float s_red[4];
 
-    const uint32_t gqa   = Hq / Hkv;
-    const uint32_t hkv   = h / gqa;
-    const uint32_t slot  = IS_PREFILL ? sess_prefill : d_slot_ids[tok_idx];
-    const uint32_t q_pos = IS_PREFILL ? (start_pos + tok_idx) : d_positions[tok_idx];
+    const uint32_t gqa      = Hq / Hkv;
+    const uint32_t hkv      = h / gqa;
+    const uint32_t slot     = IS_PREFILL ? sess_prefill : d_slot_ids[tok_idx];
+    const uint32_t base_pos = (IS_PREFILL && d_positions != nullptr) ? d_positions[0] : start_pos;
+    const uint32_t q_pos    = IS_PREFILL ? (base_pos + tok_idx) : d_positions[tok_idx];
 
     const uint32_t k_begin = IS_SWA
         ? ((q_pos + 1u > page_tokens_or_window) ? (q_pos + 1u - page_tokens_or_window) : 0u)
@@ -628,8 +630,8 @@ __global__ void __launch_bounds__(128) k_attn_generic(
         const __nv_bfloat16* vp = nullptr;
         if constexpr (IS_SWA) {
             if constexpr (IS_PREFILL) {
-                if (k_pos >= start_pos) {
-                    const uint64_t off = ((uint64_t)(k_pos - start_pos) * Hkv + hkv) * D;
+                if (k_pos >= base_pos) {
+                    const uint64_t off = ((uint64_t)(k_pos - base_pos) * Hkv + hkv) * D;
                     kp = k_cur + off;
                     vp = v_cur + off;
                 } else {
@@ -678,6 +680,44 @@ __global__ void __launch_bounds__(128) k_attn_generic(
         const float g_val = glimmer_sigmoid_f32(bf16_to_f32(g[out_base + d]));
         out[out_base + d] = f32_to_bf16(o_val * g_val);
     }
+}
+
+/* ============================================================================
+ * 5. Device-Parameterized Verify Graph Helpers & Fused SWA KV Commit
+ * ============================================================================ */
+
+__global__ void __launch_bounds__(32) k_fill_verify_positions(
+    const uint32_t* __restrict__ d_pos0,
+    uint32_t* __restrict__ d_pos_out,
+    uint32_t W)
+{
+    const uint32_t t = threadIdx.x;
+    if (t < W) {
+        d_pos_out[t] = d_pos0[0] + t;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_swa_kv_commit_all_layers(
+    const __nv_bfloat16* __restrict__ d_defer_k,
+    const __nv_bfloat16* __restrict__ d_defer_v,
+    __nv_bfloat16* __restrict__ swa_k_pool,
+    __nv_bfloat16* __restrict__ swa_v_pool,
+    uint32_t sess, uint32_t num_swa_layers,
+    uint32_t start_pos, uint32_t row_offset, uint32_t n_emit,
+    uint32_t defer_layer_stride,
+    uint32_t window, uint32_t kv_dim)
+{
+    const uint32_t t  = blockIdx.x;
+    const uint32_t sl = blockIdx.y;
+    if (t >= n_emit || sl >= num_swa_layers) return;
+
+    const uint32_t ring = (start_pos + t) % window;
+    const uint64_t dst_off =
+        (((uint64_t)sess * num_swa_layers + sl) * window + ring) * kv_dim;
+    const uint64_t src_off =
+        (uint64_t)sl * defer_layer_stride + (uint64_t)(row_offset + t) * kv_dim;
+    copy_bf16_vec(d_defer_k + src_off, swa_k_pool + dst_off, kv_dim);
+    copy_bf16_vec(d_defer_v + src_off, swa_v_pool + dst_off, kv_dim);
 }
 
 } /* anonymous namespace */
@@ -1060,6 +1100,89 @@ void launch_attn_decode_swa(
             0u, swa_layer_idx, num_swa_layers,
             0u, B, 0u, window, Hq, Hkv, D);
     }
+}
+
+void launch_fill_verify_positions(
+    const uint32_t* d_pos0,
+    uint32_t* d_pos_out,
+    uint32_t W,
+    cudaStream_t stream)
+{
+    if (W == 0u || !d_pos0 || !d_pos_out) return;
+    k_fill_verify_positions<<<1u, 32u, 0, stream>>>(d_pos0, d_pos_out, W);
+}
+
+void launch_attn_verify_swa_device(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* g,
+    const __nv_bfloat16* k_cur,
+    const __nv_bfloat16* v_cur,
+    const __nv_bfloat16* swa_k_pool,
+    const __nv_bfloat16* swa_v_pool,
+    const uint32_t* d_pos0,
+    __nv_bfloat16* out,
+    float* split_o,
+    float* split_m,
+    float* split_l,
+    uint32_t n_splits,
+    uint32_t sess, uint32_t swa_layer_idx, uint32_t num_swa_layers,
+    uint32_t W, uint32_t window, uint32_t Hq, uint32_t Hkv, uint32_t D,
+    cudaStream_t stream)
+{
+    if (W == 0u) return;
+    if (D == 128u) {
+        const uint32_t gqa         = Hq / Hkv;
+        const uint32_t ctas_per_kv = (gqa + 7u) >> 3;
+        const uint32_t eff_splits  = (split_o && split_m && split_l && n_splits > 1u)
+            ? (n_splits <= GLIMMER_ATTN_MAX_SPLITS ? n_splits : GLIMMER_ATTN_MAX_SPLITS)
+            : 1u;
+        if (eff_splits > 1u) {
+            const dim3 grid(Hkv * ctas_per_kv, eff_splits, W);
+            k_attn_d128_tiled<true, true, true><<<grid, 256u, 0, stream>>>(
+                q, g, k_cur, v_cur, swa_k_pool, swa_v_pool,
+                nullptr, nullptr, d_pos0, out,
+                split_o, split_m, split_l, eff_splits,
+                sess, swa_layer_idx, num_swa_layers,
+                0u, W, 0u, window, Hq, Hkv);
+            k_attn_split_combine_d128<<<dim3(Hq, W), 128u, 0, stream>>>(
+                split_o, split_m, split_l, g, out, eff_splits, W, Hq);
+        } else {
+            const dim3 grid(Hkv * ctas_per_kv, W, 1u);
+            k_attn_d128_tiled<true, true, false><<<grid, 256u, 0, stream>>>(
+                q, g, k_cur, v_cur, swa_k_pool, swa_v_pool,
+                nullptr, nullptr, d_pos0, out,
+                nullptr, nullptr, nullptr, 1u,
+                sess, swa_layer_idx, num_swa_layers,
+                0u, W, 0u, window, Hq, Hkv);
+        }
+    } else {
+        const dim3 grid(Hq, W);
+        const size_t smem = (size_t)2u * D * sizeof(float);
+        k_attn_generic<true, true><<<grid, 128u, smem, stream>>>(
+            q, g, k_cur, v_cur, swa_k_pool, swa_v_pool,
+            nullptr, nullptr, d_pos0, out,
+            sess, swa_layer_idx, num_swa_layers,
+            0u, W, 0u, window, Hq, Hkv, D);
+    }
+}
+
+void launch_swa_kv_commit_all_layers(
+    const __nv_bfloat16* d_defer_k,
+    const __nv_bfloat16* d_defer_v,
+    __nv_bfloat16* swa_k_pool,
+    __nv_bfloat16* swa_v_pool,
+    uint32_t sess, uint32_t num_swa_layers,
+    uint32_t start_pos, uint32_t row_offset, uint32_t n_emit,
+    uint32_t defer_layer_stride,
+    uint32_t window, uint32_t Hkv, uint32_t D,
+    cudaStream_t stream)
+{
+    if (n_emit == 0u || num_swa_layers == 0u || window == 0u) return;
+    const dim3 grid(n_emit, num_swa_layers);
+    k_swa_kv_commit_all_layers<<<grid, 128u, 0, stream>>>(
+        d_defer_k, d_defer_v, swa_k_pool, swa_v_pool,
+        sess, num_swa_layers, start_pos, row_offset, n_emit,
+        defer_layer_stride, window, Hkv * D);
 }
 
 } /* namespace glimmer */

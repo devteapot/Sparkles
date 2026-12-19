@@ -129,6 +129,9 @@ void launch_nvfp4_gemv_f32(
     cudaStream_t stream,
     uint32_t pdl_flags = 0u);
 
+/* One-time SMEM carveout setup for k_nvfp4_gemm_tc_m16 (call outside graph capture). */
+void configure_nvfp4_tc_m16_carveout();
+
 /* Native SM121 2-Term NVFP4 Early-TMA Dense Prefill (src/core/sm121_nvfp4_prefill.cuh):
  *   Requires K % 128 == 0 and N % 128 == 0. Quantizes X[M, K] once into d_act_scratch,
  *   transposes W_scale into d_wsf_T_scratch (~3 us), and runs OMMA.SF.16864 Early-TMA GEMM. */
@@ -452,6 +455,45 @@ void launch_attn_decode_swa(
     uint32_t n_splits,
     uint32_t swa_layer_idx, uint32_t num_swa_layers,
     uint32_t B, uint32_t window, uint32_t Hq, uint32_t Hkv, uint32_t D,
+    cudaStream_t stream);
+
+/* Device-parameterized CUDA-Graph-safe helpers for B=1 speculative verification:
+ *   - launch_fill_verify_positions: writes d_pos_out[t] = *d_pos0 + t for t in [0..W-1].
+ *   - launch_attn_verify_swa_device: causal SWA verify reading *d_pos0 from device memory
+ *     with fixed Split-KV grid (never overwrites SWA ring before acceptance).
+ *   - launch_swa_kv_commit_all_layers: single-launch commit of accepted SWA KV across all layers. */
+void launch_fill_verify_positions(
+    const uint32_t* d_pos0,
+    uint32_t* d_pos_out,
+    uint32_t W,
+    cudaStream_t stream);
+
+void launch_attn_verify_swa_device(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* g,
+    const __nv_bfloat16* k_cur,
+    const __nv_bfloat16* v_cur,
+    const __nv_bfloat16* swa_k_pool,
+    const __nv_bfloat16* swa_v_pool,
+    const uint32_t* d_pos0,
+    __nv_bfloat16* out,
+    float* split_o,
+    float* split_m,
+    float* split_l,
+    uint32_t n_splits,
+    uint32_t sess, uint32_t swa_layer_idx, uint32_t num_swa_layers,
+    uint32_t W, uint32_t window, uint32_t Hq, uint32_t Hkv, uint32_t D,
+    cudaStream_t stream);
+
+void launch_swa_kv_commit_all_layers(
+    const __nv_bfloat16* d_defer_k,
+    const __nv_bfloat16* d_defer_v,
+    __nv_bfloat16* swa_k_pool,
+    __nv_bfloat16* swa_v_pool,
+    uint32_t sess, uint32_t num_swa_layers,
+    uint32_t start_pos, uint32_t row_offset, uint32_t n_emit,
+    uint32_t defer_layer_stride,
+    uint32_t window, uint32_t Hkv, uint32_t D,
     cudaStream_t stream);
 
 } /* namespace glimmer */

@@ -54,6 +54,8 @@ bool parse_glimmer_backend_args(const std::vector<std::string>& args,
         } else if (a == "--no-dflash2") {
             opts.enable_dflash2 = false;
             opts.dflash2_dir.clear();
+        } else if (a == "--no-suffix") {
+            opts.use_suffix = false;
         } else if (a == "--dflash2-draft-len") {
             if (i + 1u >= args.size()) {
                 err = "missing integer after " + a;
@@ -102,6 +104,7 @@ public:
         caps_.batch_block_spec_cap = glimmer_engine_batch_dflash2_cap(eng_);
         caps_.max_block_spec_emit  = has_df2 ? (glimmer_engine_dflash2_draft_len(eng_) + 1u)
                                              : BatchSpecResult::MAX_EMIT_PER_SLOT;
+        caps_.has_suffix_spec      = has_df2 && glimmer_engine_use_suffix(eng_);
         caps_.has_vision           = glimmer_engine_has_vision(eng_);
         caps_.image_token_id       = cfg ? cfg->image_token_id : GLIMMER_DEFAULT_IMAGE_TOKEN_ID;
         caps_.vision_spatial_merge = cfg ? cfg->vision_spatial_merge : 2u;
@@ -144,6 +147,12 @@ public:
             glimmer_engine_has_batch_dflash2(eng_)));
         fields.push_back(HealthField::make_u64("batch_dflash2_cap",
             glimmer_engine_batch_dflash2_cap(eng_)));
+        fields.push_back(HealthField::make_bool("suffix_spec",
+            glimmer_engine_use_suffix(eng_)));
+        fields.push_back(HealthField::make_u64("suffix_hits",
+            glimmer_engine_suffix_hits(eng_)));
+        fields.push_back(HealthField::make_u64("suffix_accepted",
+            glimmer_engine_suffix_accepted(eng_)));
         fields.push_back(HealthField::make_u64("full_attn_layers", c ? c->num_full_attn_layers() : 0u));
         fields.push_back(HealthField::make_u64("swa_layers",       c ? c->num_swa_layers() : 0u));
         fields.push_back(HealthField::make_u64("sliding_window",   c ? c->sliding_window : 0u));
@@ -359,6 +368,16 @@ public:
             sampling_params, ignore_eos_mask);
     }
 
+    void suffix_reset_slot(uint32_t sess) override {
+        glimmer_engine_suffix_reset_slot(eng_, sess);
+    }
+    void suffix_observe_slot(uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n) override {
+        glimmer_engine_suffix_observe_slot(eng_, sess, start_pos, tokens, n);
+    }
+    bool suffix_batch_has_match(uint32_t B, const uint32_t* slot_ids) const override {
+        return glimmer_engine_suffix_batch_has_match(eng_, B, slot_ids);
+    }
+
 private:
     GlimmerEngine*      eng_ = nullptr;
     BackendCapabilities caps_{};
@@ -382,6 +401,7 @@ public:
             "  --kv-nvfp4             Enable QAD unit-scale NVFP4 KV cache on 13 full NoPE layers\n"
             "  --dflash2-dir <path>   Path to DFlash-2 assistant checkpoint (alias: --draft-model)\n"
             "  --no-dflash2           Disable DFlash-2 speculative decoding (skips sibling auto-discovery)\n"
+            "  --no-suffix            Disable hybrid CPU SuffixIndex speculative boost\n"
             "  --dflash2-draft-len K  Max DFlash-2 draft tokens per round (0 = auto 15, max 15)\n");
     }
 

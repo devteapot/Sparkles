@@ -9,6 +9,7 @@ GLIMMER_ENGINE := $(BUILD_DIR)/glimmer_engine
 
 GLIMMER_HOST_HEADERS := \
 	src/core/sparkles_types.h \
+	src/core/suffix_draft.h \
 	src/core/vmm_slab.h \
 	src/sparkles_json.h \
 	$(GLIMMER_DIR)/glimmer_config.h \
@@ -98,7 +99,7 @@ $(GLIMMER_BUILD)/glimmer_tokenizer.o: $(GLIMMER_DIR)/glimmer_tokenizer.cpp $(GLI
 $(GLIMMER_BUILD)/glimmer_backend.o: $(GLIMMER_DIR)/glimmer_backend.cpp $(GLIMMER_ADAPTER_HEADERS) Makefile $(GLIMMER_MK) | $(GLIMMER_BUILD)
 	$(CXX) $(CXXFLAGS) $(GLIMMER_INC) -c $< -o $@
 
-$(GLIMMER_BUILD)/main.o: $(GLIMMER_DIR)/main.cu $(GLIMMER_DIR)/glimmer_config.h $(GLIMMER_DIR)/glimmer_tokenizer.h Makefile $(GLIMMER_MK) | $(GLIMMER_BUILD)
+$(GLIMMER_BUILD)/main.o: $(GLIMMER_DIR)/main.cu $(GLIMMER_DIR)/glimmer_config.h $(GLIMMER_DIR)/glimmer_tokenizer.h src/core/batch_cases.h src/sparkles_json.h Makefile $(GLIMMER_MK) | $(GLIMMER_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(GLIMMER_INC) -c $< -o $@
 
 $(GLIMMER_ENGINE): $(GLIMMER_ENGINE_OBJS) $(GLIMMER_TOKENIZER_OBJS) $(GLIMMER_BUILD)/main.o
@@ -110,5 +111,5 @@ $(GLIMMER_BUILD)/test_glimmer_parity.o: tests/test_glimmer_parity.cu $(GLIMMER_H
 $(BUILD_DIR)/test_glimmer_parity: $(GLIMMER_BUILD)/test_glimmer_parity.o $(GLIMMER_ENGINE_OBJS) $(GLIMMER_TOKENIZER_OBJS)
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_glimmer_host: tests/test_glimmer_host.cpp $(GLIMMER_DIR)/glimmer_config.cpp $(GLIMMER_DIR)/glimmer_tokenizer.cpp $(GLIMMER_DIR)/glimmer_vision_cpu.cpp $(GLIMMER_DIR)/glimmer_config.h $(GLIMMER_DIR)/glimmer_tokenizer.h $(GLIMMER_DIR)/glimmer_vision.h $(GLIMMER_DIR)/glimmer_safetensors.h src/core/sparkles_image.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_glimmer_host: tests/test_glimmer_host.cpp $(GLIMMER_DIR)/glimmer_config.cpp $(GLIMMER_DIR)/glimmer_tokenizer.cpp $(GLIMMER_DIR)/glimmer_vision_cpu.cpp $(GLIMMER_DIR)/glimmer_config.h $(GLIMMER_DIR)/glimmer_tokenizer.h $(GLIMMER_DIR)/glimmer_vision.h $(GLIMMER_DIR)/glimmer_safetensors.h src/core/sparkles_image.h src/core/batch_cases.h src/core/suffix_draft.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(GLIMMER_INC) tests/test_glimmer_host.cpp $(GLIMMER_DIR)/glimmer_config.cpp $(GLIMMER_DIR)/glimmer_tokenizer.cpp $(GLIMMER_DIR)/glimmer_vision_cpu.cpp -o $@

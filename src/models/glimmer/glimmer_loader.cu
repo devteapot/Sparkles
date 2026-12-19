@@ -526,6 +526,12 @@ void glimmer_engine_free(GlimmerEngine* eng) {
             sl.failed = false;
         }
     }
+    for (uint32_t w = 0u; w <= GlimmerDecodeGraphCache::MAX_GRAPH_B; ++w) {
+        auto& sl = eng->decode_graphs.verify_q2[w];
+        if (sl.exec)  { (void)cudaGraphExecDestroy(sl.exec); sl.exec = nullptr; }
+        if (sl.graph) { (void)cudaGraphDestroy(sl.graph);    sl.graph = nullptr; }
+        sl.failed = false;
+    }
     if (eng->decode_graphs.capture_stream) {
         (void)cudaStreamDestroy(eng->decode_graphs.capture_stream);
         eng->decode_graphs.capture_stream = nullptr;
@@ -817,6 +823,8 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
 
     /* 4. Session metadata & identity default page table */
     eng->h_session_pos.assign(eng->opts.max_batch, 0u);
+    eng->suffix_indices.resize(eng->opts.max_batch);
+    eng->h_session_tokens.resize(eng->opts.max_batch);
     eng->h_page_tables.assign((size_t)eng->opts.max_batch * eng->max_pages_per_seq, -1);
     for (uint32_t s = 0u; s < eng->opts.max_batch; ++s) {
         for (uint32_t p = 0u; p < eng->max_pages_per_seq; ++p) {
@@ -864,14 +872,19 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
         alloc_gpu(eng, eng->d_sample_out,    (size_t)sample_cap,                false) &&
         alloc_gpu(eng, eng->d_seen_masks,    (size_t)B * eng->mask_words,       false, true) &&
         alloc_gpu(eng, eng->d_lp_targets,    (size_t)B,                         false) &&
-        alloc_gpu(eng, eng->d_lp_out,        (size_t)B,                         false);
+        alloc_gpu(eng, eng->d_lp_out,        (size_t)B,                         false) &&
+        alloc_gpu(eng, eng->d_verify_pos0,   1u,                                false, true) &&
+        alloc_gpu(eng, eng->d_verify_toks,   GlimmerDecodeGraphCache::MAX_GRAPH_B, false, true) &&
+        alloc_gpu(eng, eng->d_verify_slots,  GlimmerDecodeGraphCache::MAX_GRAPH_B, false, true) &&
+        alloc_gpu(eng, eng->d_verify_pos,    GlimmerDecodeGraphCache::MAX_GRAPH_B, false, true);
     if (!scratch_ok) {
         glimmer_engine_free(eng);
         return nullptr;
     }
 
     if (cfg.head_dim == 128u) {
-        const size_t split_meta = (size_t)B * cfg.num_attention_heads * GLIMMER_ATTN_MAX_SPLITS;
+        const size_t split_B    = std::max<size_t>(B, GlimmerDecodeGraphCache::MAX_GRAPH_B);
+        const size_t split_meta = split_B * cfg.num_attention_heads * GLIMMER_ATTN_MAX_SPLITS;
         if (!alloc_gpu(eng, eng->d_split_o, split_meta * cfg.head_dim, false) ||
             !alloc_gpu(eng, eng->d_split_m, split_meta,                false) ||
             !alloc_gpu(eng, eng->d_split_l, split_meta,                false)) {
@@ -1070,6 +1083,8 @@ void glimmer_engine_sync_stream(GlimmerEngine* eng) {
 void glimmer_engine_reset_session(GlimmerEngine* eng, uint32_t sess) {
     if (!eng || sess >= eng->opts.max_batch) return;
     eng->h_session_pos[sess] = 0u;
+    if (sess < eng->suffix_indices.size())   eng->suffix_indices[sess].reset();
+    if (sess < eng->h_session_tokens.size()) eng->h_session_tokens[sess].clear();
     if (eng->d_seen_masks && eng->mask_words > 0u) {
         (void)cudaMemsetAsync(eng->d_seen_masks + (size_t)sess * eng->mask_words,
                               0, (size_t)eng->mask_words * sizeof(uint32_t), eng->stream);
@@ -1153,6 +1168,13 @@ bool glimmer_engine_save_snapshot(GlimmerEngine* eng, uint32_t sess, GlimmerStat
     if (!eng || !snap || sess >= eng->opts.max_batch) return false;
     const uint32_t pos = eng->h_session_pos[sess];
     snap->saved_pos = pos;
+    if (sess < eng->h_session_tokens.size()) {
+        const auto& hist = eng->h_session_tokens[sess];
+        const size_t keep = std::min<size_t>(hist.size(), pos);
+        snap->suffix_tokens.assign(hist.begin(), hist.begin() + (std::ptrdiff_t)keep);
+    } else {
+        snap->suffix_tokens.clear();
+    }
     if (eng->num_swa_layers == 0u || eng->cfg.sliding_window == 0u || pos == 0u) return true;
     if (!eng->ensure_swa_slot_mapped(sess, eng->stream)) return false;
 
@@ -1179,6 +1201,22 @@ bool glimmer_engine_restore_snapshot(GlimmerEngine* eng, uint32_t sess,
                                      uint32_t restored_pos) {
     if (!eng || sess >= eng->opts.max_batch) return false;
     eng->h_session_pos[sess] = restored_pos;
+    if (sess < eng->suffix_indices.size() && sess < eng->h_session_tokens.size()) {
+        eng->suffix_indices[sess].reset();
+        if (restored_pos == 0u) {
+            eng->h_session_tokens[sess].clear();
+        } else if (snap && snap->suffix_tokens.size() >= restored_pos) {
+            eng->h_session_tokens[sess].assign(
+                snap->suffix_tokens.begin(),
+                snap->suffix_tokens.begin() + (std::ptrdiff_t)restored_pos);
+            eng->suffix_indices[sess].append(0, eng->h_session_tokens[sess].data(), restored_pos);
+        } else if (eng->h_session_tokens[sess].size() >= restored_pos) {
+            eng->h_session_tokens[sess].resize(restored_pos);
+            eng->suffix_indices[sess].append(0, eng->h_session_tokens[sess].data(), restored_pos);
+        } else {
+            eng->h_session_tokens[sess].clear();
+        }
+    }
     if (!snap || eng->num_swa_layers == 0u || eng->cfg.sliding_window == 0u || restored_pos == 0u) {
         return true;
     }

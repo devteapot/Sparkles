@@ -3,6 +3,7 @@
  * Internal SM121 Engine Structures shared between glimmer_loader.cu and glimmer_engine.cu.
  */
 
+#include "core/suffix_draft.h"
 #include "core/vmm_slab.h"
 #include "glimmer_config.h"
 #include "glimmer_dflash2.h"
@@ -46,10 +47,13 @@ struct GlimmerStateSnapshot {
     __nv_bfloat16* d_swa_v        = nullptr;
 
     /* Optional DFlash-2 context KV ring snapshot (managed via glimmer_engine_dflash2_*_snapshot_ext) */
-    bool           has_dflash2    = false;
-    uint32_t       df2_pos        = 0u;
-    size_t         df2_ring_bytes = 0u;
-    void*          d_df2_kv_ring  = nullptr;
+    bool                 has_dflash2    = false;
+    uint32_t             df2_pos        = 0u;
+    size_t               df2_ring_bytes = 0u;
+    void*                d_df2_kv_ring  = nullptr;
+
+    /* CPU-only token history prefix snapshot for exact SuffixIndex restore/truncation */
+    std::vector<int32_t> suffix_tokens;
 };
 
 struct GlimmerDecodeGraphSlot {
@@ -62,6 +66,8 @@ struct GlimmerDecodeGraphCache {
     static constexpr uint32_t MAX_GRAPH_B = 16u;
     /* mode 0 = full exact lm_head + sampler; mode 1 = 2-stage Q2 greedy lm_head */
     GlimmerDecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
+    /* Full-step B=1 greedy Q2 target verify CUDA Graph indexed by W in [2..16] */
+    GlimmerDecodeGraphSlot verify_q2[MAX_GRAPH_B + 1u]{};
     cudaStream_t           capture_stream = nullptr;
     bool                   in_warmup      = false;
 };
@@ -158,6 +164,18 @@ struct GlimmerEngine {
     std::vector<uint32_t>              h_decode_pos;
     std::vector<GlimmerSamplingParams> h_decode_sp;
     std::vector<uint32_t>              h_q2_fallback_flags;
+
+    /* Device-parameterized B=1 speculative verify CUDA Graph staging buffers */
+    uint32_t*             d_verify_pos0         = nullptr; /* [1] start_pos for verify graph */
+    int32_t*              d_verify_toks         = nullptr; /* [16] verify token IDs [cur_tok, draft_0..14] */
+    uint32_t*             d_verify_slots        = nullptr; /* [16] zero-initialized slot 0 IDs */
+    uint32_t*             d_verify_pos          = nullptr; /* [16] filled in-graph as *d_verify_pos0 + t */
+
+    /* Hybrid per-session CPU SuffixIndex speculative drafter (0 GPU bytes) */
+    std::vector<sparkles::SuffixIndex>   suffix_indices;
+    std::vector<std::vector<int32_t>>    h_session_tokens;
+    std::atomic<uint64_t>                suffix_hits{0ull};
+    std::atomic<uint64_t>                suffix_accepted{0ull};
 
     /* Split-KV decode scratch */
     float*                d_split_o       = nullptr; /* [max_batch, Hq, MAX_SPLITS, D] */

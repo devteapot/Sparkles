@@ -337,36 +337,68 @@ def build_batch_engine_cmd(
     return cmd
 
 
+def _extract_json_dict(text: str) -> dict[str, Any] | None:
+    s = (text or "").strip()
+    if not s:
+        return None
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    first_brace = s.find("{")
+    last_brace = s.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        try:
+            parsed = json.loads(s[first_brace : last_brace + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
 def parse_batch_summary(
     stdout: str,
     summary_json_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Parse `--batch-cases` summary JSON (from file or stdout) excluding warmup cases."""
-    doc: dict[str, Any] | None = None
+    """Parse `--batch-cases` summary JSON (merging shared core/batch_cases.h summary + Glimmer stdout telemetry)."""
+    file_doc: dict[str, Any] | None = None
     if summary_json_path is not None and summary_json_path.exists():
         try:
             parsed = json.loads(summary_json_path.read_text(encoding="utf-8"))
             if isinstance(parsed, dict):
-                doc = parsed
+                file_doc = parsed
         except Exception:
-            doc = None
+            file_doc = None
 
-    if doc is None and stdout:
-        text = stdout.strip()
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, dict):
-                doc = parsed
-        except Exception:
-            first_brace = text.find("{")
-            last_brace = text.rfind("}")
-            if first_brace != -1 and last_brace > first_brace:
-                try:
-                    parsed = json.loads(text[first_brace : last_brace + 1])
-                    if isinstance(parsed, dict):
-                        doc = parsed
-                except Exception:
-                    doc = None
+    stdout_doc = _extract_json_dict(stdout)
+    doc: dict[str, Any] | None = None
+    if file_doc is not None and stdout_doc is not None:
+        # Merge shared core/batch_cases.h summary with Glimmer-specific telemetry emitted on stdout.
+        doc = dict(stdout_doc)
+        doc.update(file_doc)
+        for k in ("gpu_gb", "warmup_ms", "q2_fallbacks", "suffix_hits", "suffix_accepted", "lazy_graph_captures"):
+            if k not in file_doc and k in stdout_doc:
+                doc[k] = stdout_doc[k]
+        stdout_by_name = {
+            str(c.get("name", "")): c
+            for c in (stdout_doc.get("cases") or [])
+            if isinstance(c, dict)
+        }
+        merged_cases: list[dict[str, Any]] = []
+        for c in (file_doc.get("cases") or []):
+            if not isinstance(c, dict):
+                continue
+            mc = dict(stdout_by_name.get(str(c.get("name", "")), {}))
+            mc.update(c)
+            merged_cases.append(mc)
+        doc["cases"] = merged_cases
+    elif file_doc is not None:
+        doc = file_doc
+    else:
+        doc = stdout_doc
 
     if doc is None:
         return {
@@ -400,7 +432,8 @@ def parse_batch_summary(
         dec_tok_s = float(c.get("decode_tok_s", 0.0))
         if dec_tok_s <= 0.0:
             dec_ms = float(c.get("decode_ms", 0.0))
-            dec_toks = int(c.get("decode_tokens", max(0, int(c.get("generated_tokens", 0)) - 1)))
+            gen_cnt = int(c.get("generated_tokens", c.get("gen_tokens", 0)))
+            dec_toks = int(c.get("decode_tokens", max(0, gen_cnt - 1)))
             if dec_ms > 0.0 and dec_toks > 0:
                 dec_tok_s = float(dec_toks) / (dec_ms / 1000.0)
         if dec_tok_s > 0.0:
@@ -995,6 +1028,34 @@ def run_self_test() -> int:
         bs_stdout = parse_batch_summary(json.dumps(sample_summary), td_path / "missing.json")
         assert bs_stdout["ok"] is True and bs_stdout["reps"] == 3
         assert abs(bs_stdout["avg_accepted_len"] - expected_acc) < 1e-6
+
+        # Merge shared core/batch_cases.h summary_out + Glimmer stdout telemetry
+        core_summary = {
+            "arch": "glimmer",
+            "load_s": 5.42,
+            "cases": [
+                {
+                    "name": c["name"],
+                    "prompt_tokens": c["prompt_tokens"],
+                    "gen_tokens": c["generated_tokens"],
+                    "prefill_ms": c["prefill_ms"],
+                    "prefill_tok_s": c["prefill_tok_s"],
+                    "decode_ms": c["decode_ms"],
+                    "decode_tok_s": c["decode_tok_s"],
+                    "wall_ms": c["prefill_ms"] + c["decode_ms"],
+                    "tokens": [1, 2, 3],
+                }
+                for c in sample_summary["cases"]
+            ],
+        }
+        core_summary_path = td_path / "core_summary.json"
+        core_summary_path.write_text(json.dumps(core_summary), encoding="utf-8")
+        bs_merged = parse_batch_summary(json.dumps(sample_summary), core_summary_path)
+        assert bs_merged["ok"] is True and bs_merged["reps"] == 3, bs_merged
+        assert abs(bs_merged["gpu_gb"] - 19.25) < 1e-6, bs_merged
+        assert abs(bs_merged["warmup_ms"] - 180.5) < 1e-6, bs_merged
+        assert bs_merged["dflash2_rounds"] == 30, bs_merged
+        assert abs(bs_merged["avg_accepted_len"] - expected_acc) < 1e-6, bs_merged
 
         # Interleaved A/B verdict wired directly to parsed batch summaries
         ctl_a_leg = dict(bs_file, c1_decode_tok_s=64.0, prefill_tok_s=3580.0, mem_peak_gib=24.0)

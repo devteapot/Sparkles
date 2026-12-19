@@ -246,6 +246,27 @@ void invalidate_decode_graphs(GlimmerEngine* eng) {
             sl.failed = false;
         }
     }
+    for (uint32_t w = 0u; w <= GlimmerDecodeGraphCache::MAX_GRAPH_B; ++w) {
+        auto& sl = eng->decode_graphs.verify_q2[w];
+        if (sl.exec)  { (void)cudaGraphExecDestroy(sl.exec); sl.exec = nullptr; }
+        if (sl.graph) { (void)cudaGraphDestroy(sl.graph);    sl.graph = nullptr; }
+        sl.failed = false;
+    }
+}
+
+void record_session_tokens(GlimmerEngine* eng, uint32_t sess, uint32_t start_pos,
+                           const int32_t* tokens, uint32_t n) {
+    if (!eng || !tokens || n == 0u || sess >= eng->suffix_indices.size()) return;
+    eng->suffix_indices[sess].append(static_cast<int>(start_pos), tokens, n);
+    if (sess < eng->h_session_tokens.size()) {
+        auto& hist = eng->h_session_tokens[sess];
+        if (start_pos <= hist.size()) {
+            hist.resize(start_pos);
+            hist.insert(hist.end(), tokens, tokens + n);
+        } else {
+            hist.clear();
+        }
+    }
 }
 
 GlimmerDFlash2TargetRef build_dflash2_target_ref(const GlimmerEngine* eng) {
@@ -273,21 +294,19 @@ void commit_deferred_swa_kv(GlimmerEngine* eng,
     if (!eng->d_df2_spec_swa_k || !eng->d_df2_spec_swa_v) return;
     __nv_bfloat16* swa_k = static_cast<__nv_bfloat16*>(eng->swa_k_slab.data());
     __nv_bfloat16* swa_v = static_cast<__nv_bfloat16*>(eng->swa_v_slab.data());
-    const uint32_t kv_dim = eng->cfg.kv_dim();
-    const size_t   row_el = (size_t)row_offset * kv_dim;
-    for (uint32_t sl = 0u; sl < eng->num_swa_layers; ++sl) {
-        launch_swa_kv_write_prefill(
-            eng->d_df2_spec_swa_k + (size_t)sl * swa_layer_stride + row_el,
-            eng->d_df2_spec_swa_v + (size_t)sl * swa_layer_stride + row_el,
-            swa_k, swa_v,
-            sess, sl, eng->num_swa_layers,
-            start_pos, n_emit, eng->cfg.sliding_window,
-            eng->cfg.num_key_value_heads, eng->cfg.head_dim, st);
-    }
+    launch_swa_kv_commit_all_layers(
+        eng->d_df2_spec_swa_k, eng->d_df2_spec_swa_v,
+        swa_k, swa_v,
+        sess, eng->num_swa_layers,
+        start_pos, row_offset, n_emit,
+        swa_layer_stride,
+        eng->cfg.sliding_window,
+        eng->cfg.num_key_value_heads, eng->cfg.head_dim, st);
 }
 
-/* Execute the 52-layer text trunk on d_tok_in[0..M-1], leaving post-final-layer hidden
- * states in eng->d_x[0..M-1, H]. CUDA-Graph-capture-safe when !is_prefill && !debug_layers. */
+/* Execute the 52-layer text trunk on d_tok_in[0..M-1] (or d_tok_override), leaving post-final-layer
+ * hidden states in eng->d_x[0..M-1, H]. CUDA-Graph-capture-safe when (!is_prefill || is_verify_graph)
+ * && !debug_layers. */
 bool forward_trunk(GlimmerEngine* eng,
                    uint32_t M,
                    bool is_prefill,
@@ -305,7 +324,9 @@ bool forward_trunk(GlimmerEngine* eng,
                    uint32_t verify_batch_B = 0u,
                    const uint32_t* h_verify_slots = nullptr,
                    const uint32_t* h_verify_start_pos = nullptr,
-                   bool skip_embed = false) {
+                   bool skip_embed = false,
+                   bool is_verify_graph = false,
+                   const int32_t* d_tok_override = nullptr) {
     const GlimmerModelConfig& cfg = eng->cfg;
     const uint32_t H      = cfg.hidden_size;
     const uint32_t I      = cfg.intermediate_size;
@@ -318,18 +339,24 @@ bool forward_trunk(GlimmerEngine* eng,
     const bool is_verify_batch = is_prefill && (verify_batch_B > 0u);
     const uint32_t verify_W    = is_verify_batch ? (M / verify_batch_B) : M;
 
-    /* Enable SM121 PDL chaining on aligned decode steps (zero overhead, overlaps norm/SwiGLU with GEMV LDGs). */
-    const bool use_decode_pdl = (!is_prefill) && (!debug_layers) && (M <= 8u) &&
-                                ((H & 63u) == 0u) && ((I & 63u) == 0u) && ((Q_dim & 63u) == 0u);
+    /* Enable SM121 PDL chaining on aligned decode & verify-graph steps (zero overhead, overlaps
+     * norm/SwiGLU with GEMV/TC-GEMM weight LDGs). */
+    const bool pdl_decode_ok = (!is_prefill) && (!is_verify_graph) && (!debug_layers) && (M <= 8u) &&
+                               ((H & 63u) == 0u) && ((I & 63u) == 0u) && ((Q_dim & 63u) == 0u);
+    const bool pdl_verify_ok = is_verify_graph && (!debug_layers) && (M <= 16u) &&
+                               (eng->opts.weight_format == GLIMMER_WEIGHT_NVFP4) &&
+                               ((H & 255u) == 0u) && ((I & 255u) == 0u) && ((Q_dim & 255u) == 0u);
+    const bool use_decode_pdl = pdl_decode_ok || pdl_verify_ok;
 
     /* 1. Normed embedding (weightless RMSNorm, eps = rms_norm_eps) */
+    const int32_t* d_tok_src = d_tok_override ? d_tok_override : eng->d_tok_in;
     if (!skip_embed) {
         const uint32_t emb_pdl = use_decode_pdl ? 2u : 0u;
         if (eng->embed_format == GLIMMER_WEIGHT_NVFP4) {
             launch_embed_normed_nvfp4(eng->d_embed_nvfp4_w, eng->d_embed_nvfp4_s, eng->embed_nvfp4_s2,
-                                      eng->d_tok_in, eng->d_x, M, H, V, cfg.rms_norm_eps, st, emb_pdl);
+                                      d_tok_src, eng->d_x, M, H, V, cfg.rms_norm_eps, st, emb_pdl);
         } else {
-            launch_embed_normed(eng->d_embed_tokens, eng->d_tok_in, eng->d_x,
+            launch_embed_normed(eng->d_embed_tokens, d_tok_src, eng->d_x,
                                 M, H, V, cfg.rms_norm_eps, st, emb_pdl);
         }
     }
@@ -347,7 +374,11 @@ bool forward_trunk(GlimmerEngine* eng,
     const int32_t* pt_prefill = eng->d_page_tables + (size_t)sess_prefill * eng->max_pages_per_seq;
     uint32_t full_splits = 1u;
     uint32_t swa_splits  = 1u;
-    if (!is_prefill && D == 128u) {
+    if (is_verify_graph && D == 128u) {
+        /* Fixed Split-KV grid for B=1 W<=16 verify graph: saturates all 48 SMs on GB10 at any ctx len. */
+        full_splits = (M >= 8u) ? 2u : 4u;
+        swa_splits  = (M >= 8u) ? 2u : 4u;
+    } else if (!is_prefill && D == 128u) {
         if (fixed_graph_splits) {
             /* Fixed Split-KV grid dimensions so captured decode graphs work at any ctx len (0..1M)
              * with lazy_graph_captures == 0! */
@@ -360,15 +391,17 @@ bool forward_trunk(GlimmerEngine* eng,
     }
 
     const bool kv_nvfp4 = eng->opts.kv_nvfp4 && (D == 128u);
+    bool prev_signaled_pdl = use_decode_pdl && !skip_embed;
 
     /* 2. Transformer layers */
     for (uint32_t l = 0u; l < cfg.num_hidden_layers; ++l) {
         const GlimmerLayerWeights& lw = eng->layers[l];
 
         /* 2a. Pre-attention CenteredRMSNorm (1 + w, rms_norm_eps) */
+        const uint32_t pre_attn_pdl = use_decode_pdl ? (prev_signaled_pdl ? 3u : 2u) : 0u;
         launch_rmsnorm_bf16(eng->d_x, lw.input_layernorm, eng->d_x_norm,
                             M, H, cfg.rms_norm_eps, /*centered_weight=*/true, st,
-                            use_decode_pdl ? 3u : 0u);
+                            pre_attn_pdl);
 
         /* 2b. Stacked Q, K, V, Gate projection */
         if (!linear_forward_bf16(eng, eng->d_x_norm, lw.qkvg_proj, eng->d_qkvg, M, st,
@@ -377,17 +410,46 @@ bool forward_trunk(GlimmerEngine* eng,
         }
 
         /* 2c. Fused split + weightless QK-Norm (Q *= qk_scale_factor) + RoPE/NoPE */
+        const uint32_t* split_pos_dev = is_verify_graph
+            ? eng->d_verify_pos
+            : ((is_prefill && !is_verify_batch) ? nullptr : eng->d_pos_in);
         launch_split_qkvg_qknorm_rope(
             eng->d_qkvg, eng->d_q, eng->d_k, eng->d_v, eng->d_g,
-            (is_prefill && !is_verify_batch) ? nullptr : eng->d_pos_in,
-            is_verify_batch ? 0u : start_pos,
+            split_pos_dev,
+            (is_verify_batch || is_verify_graph) ? 0u : start_pos,
             lw.d_inv_freq_f64,
             M, Hq, Hkv, D,
             cfg.rms_norm_eps, cfg.qk_scale_factor, st);
 
         /* 2d. KV Cache Write + Attention + Fused * sigmoid(Gate) */
         if (lw.layer_type == GLIMMER_LAYER_FULL_ATTN) {
-            if (is_verify_batch) {
+            if (is_verify_graph) {
+                if (kv_nvfp4) {
+                    launch_full_kv_write_decode_nvfp4(
+                        eng->d_k, eng->d_v, full_k_u8, full_v_u8,
+                        eng->d_page_tables, eng->d_verify_slots, eng->d_verify_pos,
+                        lw.kind_layer_idx, eng->num_full_layers,
+                        M, eng->max_pages_per_seq, GLIMMER_KV_PAGE_TOKENS, Hkv, D, st);
+                    launch_attn_decode_full_nvfp4(
+                        eng->d_q, eng->d_g, full_k_u8, full_v_u8,
+                        eng->d_page_tables, eng->d_verify_slots, eng->d_verify_pos, eng->d_attn_out,
+                        eng->d_split_o, eng->d_split_m, eng->d_split_l, full_splits,
+                        lw.kind_layer_idx, eng->num_full_layers,
+                        M, eng->max_pages_per_seq, GLIMMER_KV_PAGE_TOKENS, Hq, Hkv, D, st);
+                } else {
+                    launch_full_kv_write_decode(
+                        eng->d_k, eng->d_v, full_k, full_v,
+                        eng->d_page_tables, eng->d_verify_slots, eng->d_verify_pos,
+                        lw.kind_layer_idx, eng->num_full_layers,
+                        M, eng->max_pages_per_seq, GLIMMER_KV_PAGE_TOKENS, Hkv, D, st);
+                    launch_attn_decode_full(
+                        eng->d_q, eng->d_g, full_k, full_v,
+                        eng->d_page_tables, eng->d_verify_slots, eng->d_verify_pos, eng->d_attn_out,
+                        eng->d_split_o, eng->d_split_m, eng->d_split_l, full_splits,
+                        lw.kind_layer_idx, eng->num_full_layers,
+                        M, eng->max_pages_per_seq, GLIMMER_KV_PAGE_TOKENS, Hq, Hkv, D, st);
+                }
+            } else if (is_verify_batch) {
                 for (uint32_t b = 0u; b < verify_batch_B; ++b) {
                     const uint32_t s_b   = h_verify_slots[b];
                     const uint32_t pos_b = h_verify_start_pos[b];
@@ -466,7 +528,23 @@ bool forward_trunk(GlimmerEngine* eng,
                 }
             }
         } else {
-            if (is_verify_batch) {
+            if (is_verify_graph) {
+                launch_attn_verify_swa_device(
+                    eng->d_q, eng->d_g, eng->d_k, eng->d_v, swa_k, swa_v,
+                    eng->d_verify_pos0, eng->d_attn_out,
+                    eng->d_split_o, eng->d_split_m, eng->d_split_l, swa_splits,
+                    /*sess=*/0u, lw.kind_layer_idx, eng->num_swa_layers,
+                    M, cfg.sliding_window, Hq, Hkv, D, st);
+                if (d_defer_swa_k && d_defer_swa_v) {
+                    const size_t copy_bytes = (size_t)M * KV_dim * sizeof(__nv_bfloat16);
+                    if (cudaMemcpyAsync(d_defer_swa_k + (size_t)lw.kind_layer_idx * defer_swa_layer_stride,
+                                        eng->d_k, copy_bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                        cudaMemcpyAsync(d_defer_swa_v + (size_t)lw.kind_layer_idx * defer_swa_layer_stride,
+                                        eng->d_v, copy_bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+                        return false;
+                    }
+                }
+            } else if (is_verify_batch) {
                 for (uint32_t b = 0u; b < verify_batch_B; ++b) {
                     const uint32_t s_b   = h_verify_slots[b];
                     const uint32_t pos_b = h_verify_start_pos[b];
@@ -555,25 +633,27 @@ bool forward_trunk(GlimmerEngine* eng,
         }
 
         /* 2h. Post-FFN CenteredRMSNorm (1 + w, post_norm_eps) + Residual Add */
-        const uint32_t post_ffn_pdl = use_decode_pdl
-            ? ((l + 1u < cfg.num_hidden_layers) ? 3u : 1u)
-            : 0u;
+        const bool has_tap = (d_capture_taps != nullptr &&
+                              l < GlimmerEngine::kDf2MaxTargetLayers &&
+                              eng->df2_layer_to_tap[l] >= 0 &&
+                              M > tap_row_skip);
+        const bool signal_next_pdl = use_decode_pdl && (l + 1u < cfg.num_hidden_layers) && !has_tap;
+        const uint32_t post_ffn_pdl = use_decode_pdl ? (signal_next_pdl ? 3u : 1u) : 0u;
         launch_centered_rmsnorm_residual_add_bf16(
             eng->d_x, eng->d_sub_out, lw.post_feedforward_layernorm,
             M, H, cfg.post_norm_eps, st, post_ffn_pdl);
+        prev_signaled_pdl = signal_next_pdl;
 
-        if (d_capture_taps != nullptr && l < GlimmerEngine::kDf2MaxTargetLayers) {
+        if (has_tap) {
             const int32_t tap_slot = eng->df2_layer_to_tap[l];
-            if (tap_slot >= 0 && M > tap_row_skip) {
-                GlimmerDFlash2Model::capture_target_layer_tap(
-                    eng->d_x + (size_t)tap_row_skip * H,
-                    d_capture_taps,
-                    M - tap_row_skip,
-                    H,
-                    eng->dflash2->config().num_taps(),
-                    (uint32_t)tap_slot,
-                    st);
-            }
+            GlimmerDFlash2Model::capture_target_layer_tap(
+                eng->d_x + (size_t)tap_row_skip * H,
+                d_capture_taps,
+                M - tap_row_skip,
+                H,
+                eng->dflash2->config().num_taps(),
+                (uint32_t)tap_slot,
+                st);
         }
 
         if (debug_layers) {
@@ -643,17 +723,20 @@ bool verify_greedy_q2_dflash2(GlimmerEngine* eng,
                               const uint32_t* slot_ids,
                               const uint8_t* ignore_eos_mask,
                               bool single_ignore_eos,
-                              GlimmerDFlash2VerifyResult* h_results) {
+                              GlimmerDFlash2VerifyResult* h_results,
+                              bool skip_lm_head_run = false) {
     const uint32_t W = K_eff + 1u;
     const uint32_t M = B * W;
     const GlimmerModelConfig& cfg = eng->cfg;
     const size_t H = cfg.hidden_size;
     const size_t V = cfg.vocab_size;
 
-    launch_rmsnorm_bf16(eng->d_x, eng->d_final_norm, eng->d_x_norm,
-                        M, (uint32_t)H, cfg.rms_norm_eps, /*centered_weight=*/false, eng->stream);
-    if (!run_lm_head_q2_greedy(eng, M, eng->stream)) {
-        return false;
+    if (!skip_lm_head_run) {
+        launch_rmsnorm_bf16(eng->d_x, eng->d_final_norm, eng->d_x_norm,
+                            M, (uint32_t)H, cfg.rms_norm_eps, /*centered_weight=*/false, eng->stream);
+        if (!run_lm_head_q2_greedy(eng, M, eng->stream)) {
+            return false;
+        }
     }
 
     int32_t h_argmax[32]{};
@@ -829,6 +912,106 @@ bool ensure_decode_graph(GlimmerEngine* eng, uint32_t B, bool use_q2) {
     return true;
 }
 
+/* Enqueue one complete device-parameterized CUDA-Graph-capture-safe B=1 greedy Q2 target verify
+ * step for W tokens (d_verify_toks[0..W-1] at *d_verify_pos0 + [0..W-1]) on stream st. */
+bool enqueue_verify_step_slot0_q2(GlimmerEngine* eng, uint32_t W, cudaStream_t st) {
+    const GlimmerModelConfig& cfg = eng->cfg;
+    const uint32_t swa_layer_stride = eng->df2_max_verify_rows * cfg.kv_dim();
+    __nv_bfloat16* d_taps = (eng->dflash2_loaded() && W <= eng->df2_max_tap_rows) ? eng->d_df2_taps : nullptr;
+
+    launch_fill_verify_positions(eng->d_verify_pos0, eng->d_verify_pos, W, st);
+    if (!forward_trunk(eng, W, /*is_prefill=*/false, /*sess_prefill=*/0u, 0u, 0u,
+                       /*debug_layers=*/false, st, /*fixed_graph_splits=*/true,
+                       d_taps, /*tap_row_skip=*/0u,
+                       eng->d_df2_spec_swa_k, eng->d_df2_spec_swa_v, swa_layer_stride,
+                       /*verify_batch_B=*/0u, nullptr, nullptr,
+                       /*skip_embed=*/false, /*is_verify_graph=*/true,
+                       eng->d_verify_toks)) {
+        return false;
+    }
+    launch_rmsnorm_bf16(eng->d_x, eng->d_final_norm, eng->d_x_norm,
+                        W, cfg.hidden_size, cfg.rms_norm_eps, /*centered_weight=*/false, st);
+    return run_lm_head_q2_greedy(eng, W, st);
+}
+
+bool ensure_verify_graph(GlimmerEngine* eng, uint32_t W) {
+    if (!eng || !eng->opts.use_cuda_graph || !eng->q2_ready ||
+        W < 2u || W > GlimmerDecodeGraphCache::MAX_GRAPH_B ||
+        W > eng->q2_max_T || W > eng->max_M ||
+        !eng->d_verify_pos0 || !eng->d_verify_toks || !eng->d_verify_slots || !eng->d_verify_pos) {
+        return false;
+    }
+    if (eng->num_swa_layers > 0u && (!eng->d_df2_spec_swa_k || !eng->d_df2_spec_swa_v || W > eng->df2_max_verify_rows)) {
+        return false;
+    }
+    GlimmerDecodeGraphSlot& slot = eng->decode_graphs.verify_q2[W];
+    if (slot.exec)   return true;
+    if (slot.failed) return false;
+
+    if (!ensure_decode_graph_stream(eng)) {
+        slot.failed = true;
+        return false;
+    }
+
+    cudaStream_t cap_st = eng->decode_graphs.capture_stream;
+    if (eng->cublas) {
+        (void)cublasSetStream(eng->cublas, cap_st);
+    }
+    if (cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        if (eng->cublas) (void)cublasSetStream(eng->cublas, eng->stream);
+        cudaGetLastError();
+        slot.failed = true;
+        return false;
+    }
+
+    const bool enq_ok = enqueue_verify_step_slot0_q2(eng, W, cap_st);
+    const cudaError_t ce = cudaStreamEndCapture(cap_st, &slot.graph);
+    if (eng->cublas) {
+        (void)cublasSetStream(eng->cublas, eng->stream);
+    }
+    if (!enq_ok || ce != cudaSuccess || !slot.graph) {
+        if (slot.graph) { (void)cudaGraphDestroy(slot.graph); slot.graph = nullptr; }
+        cudaGetLastError();
+        slot.failed = true;
+        std::fprintf(stderr,
+                     "[glimmer_engine] Verify CUDA Graph capture failed for W=%u; using eager fallback\n",
+                     W);
+        return false;
+    }
+
+    const cudaError_t ie = cudaGraphInstantiate(&slot.exec, slot.graph, 0);
+    if (ie != cudaSuccess || !slot.exec) {
+        (void)cudaGraphDestroy(slot.graph);
+        slot.graph  = nullptr;
+        slot.exec   = nullptr;
+        cudaGetLastError();
+        slot.failed = true;
+        std::fprintf(stderr,
+                     "[glimmer_engine] Verify CUDA Graph instantiate failed for W=%u; using eager fallback\n",
+                     W);
+        return false;
+    }
+
+    if (eng->stream) {
+        (void)cudaGraphUpload(slot.exec, eng->stream);
+    }
+    if (!eng->decode_graphs.in_warmup) {
+        eng->lazy_graph_captures.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+uint32_t default_verify_graph_w(const GlimmerEngine* eng) {
+    if (!eng || !eng->dflash2_loaded() || eng->df2_draft_len == 0u) return 0u;
+    const uint32_t w = std::min({
+        eng->df2_draft_len + 1u,
+        eng->df2_max_verify_rows,
+        eng->q2_max_T,
+        eng->max_M,
+        GlimmerDecodeGraphCache::MAX_GRAPH_B});
+    return (w >= 2u) ? w : 0u;
+}
+
 } /* anonymous namespace */
 
 bool glimmer_engine_warmup_serving_graphs(GlimmerEngine* eng, double* out_warmup_ms) {
@@ -836,6 +1019,10 @@ bool glimmer_engine_warmup_serving_graphs(GlimmerEngine* eng, double* out_warmup
     if (!eng) return false;
 
     const auto t0 = std::chrono::steady_clock::now();
+
+    /* Configure 100 KiB SMEM carveout on k_nvfp4_gemm_tc_m16 once (outside graph capture)
+     * so M=9..16 verify GEMMs achieve 4-5 CTAs/SM occupancy on SM121. */
+    configure_nvfp4_tc_m16_carveout();
 
     /* Warm native SM121 2-term NVFP4 Early-TMA prefill kernel SMEM opt-in & TMA runtime on
      * pure scratch tensors (never touches session KV state) so first live prefill pays 0 setup. */
@@ -876,6 +1063,10 @@ bool glimmer_engine_warmup_serving_graphs(GlimmerEngine* eng, double* out_warmup
         if (eng->d_q2_fallback_flags && eng->q2_max_T > 0u) {
             (void)cudaMemsetAsync(eng->d_q2_fallback_flags, 0, (size_t)eng->q2_max_T * sizeof(uint32_t), eng->stream);
         }
+        if (eng->d_verify_pos0)  (void)cudaMemsetAsync(eng->d_verify_pos0,  0, sizeof(uint32_t), eng->stream);
+        if (eng->d_verify_toks)  (void)cudaMemsetAsync(eng->d_verify_toks,  0, (size_t)GlimmerDecodeGraphCache::MAX_GRAPH_B * sizeof(int32_t),  eng->stream);
+        if (eng->d_verify_slots) (void)cudaMemsetAsync(eng->d_verify_slots, 0, (size_t)GlimmerDecodeGraphCache::MAX_GRAPH_B * sizeof(uint32_t), eng->stream);
+        if (eng->d_verify_pos)   (void)cudaMemsetAsync(eng->d_verify_pos,   0, (size_t)GlimmerDecodeGraphCache::MAX_GRAPH_B * sizeof(uint32_t), eng->stream);
         (void)cudaStreamSynchronize(eng->stream);
 
         struct WarmupGuard {
@@ -890,6 +1081,10 @@ bool glimmer_engine_warmup_serving_graphs(GlimmerEngine* eng, double* out_warmup
             if (eng->q2_ready && b <= eng->q2_max_T) {
                 if (!ensure_decode_graph(eng, b, /*use_q2=*/true)) ok = false;
             }
+        }
+        const uint32_t verify_w = default_verify_graph_w(eng);
+        if (eng->q2_ready && verify_w >= 2u) {
+            if (!ensure_verify_graph(eng, verify_w)) ok = false;
         }
     }
 
@@ -1086,6 +1281,7 @@ bool glimmer_engine_prefill_chunk_multimodal(GlimmerEngine* eng,
         return false;
     }
     eng->h_session_pos[sess] = start_pos + T;
+    record_session_tokens(eng, sess, start_pos, tokens, T);
     if (eng->dflash2_loaded()) {
         if (record_df2) {
             if (!eng->dflash2->commit_target_taps(
@@ -1179,6 +1375,7 @@ bool glimmer_engine_prefill_chunk_logprobs(GlimmerEngine* eng,
         return false;
     }
     eng->h_session_pos[sess] = start_pos + T;
+    record_session_tokens(eng, sess, start_pos, tokens, T);
     if (eng->dflash2_loaded()) {
         if (record_df2) {
             if (!eng->dflash2->commit_target_taps(
@@ -1347,6 +1544,7 @@ bool glimmer_engine_decode_slots(GlimmerEngine* eng,
 
     for (uint32_t b = 0u; b < B; ++b) {
         eng->h_session_pos[slot_ids[b]] = eng->h_decode_pos[b] + 1u;
+        record_session_tokens(eng, slot_ids[b], eng->h_decode_pos[b], &input_tokens[b], 1u);
     }
 
     if (cudaMemcpyAsync(next_tokens_out, eng->d_sample_out, (size_t)B * sizeof(int32_t),
@@ -1781,6 +1979,49 @@ bool glimmer_engine_snapshot_has_dflash2(const GlimmerStateSnapshot* snap) {
     return snap ? snap->has_dflash2 : false;
 }
 
+bool glimmer_engine_use_suffix(const GlimmerEngine* eng) {
+    return eng ? eng->opts.use_suffix : false;
+}
+
+void glimmer_engine_set_use_suffix(GlimmerEngine* eng, bool enabled) {
+    if (eng) eng->opts.use_suffix = enabled;
+}
+
+uint64_t glimmer_engine_suffix_hits(const GlimmerEngine* eng) {
+    return eng ? eng->suffix_hits.load(std::memory_order_relaxed) : 0ull;
+}
+
+uint64_t glimmer_engine_suffix_accepted(const GlimmerEngine* eng) {
+    return eng ? eng->suffix_accepted.load(std::memory_order_relaxed) : 0ull;
+}
+
+void glimmer_engine_suffix_reset_slot(GlimmerEngine* eng, uint32_t sess) {
+    if (!eng || sess >= eng->suffix_indices.size()) return;
+    eng->suffix_indices[sess].reset();
+    if (sess < eng->h_session_tokens.size()) eng->h_session_tokens[sess].clear();
+}
+
+void glimmer_engine_suffix_observe_slot(GlimmerEngine* eng, uint32_t sess,
+                                        int start_pos, const int32_t* tokens, uint32_t n) {
+    if (!eng || !tokens || n == 0u || start_pos < 0) return;
+    record_session_tokens(eng, sess, static_cast<uint32_t>(start_pos), tokens, n);
+}
+
+bool glimmer_engine_suffix_batch_has_match(const GlimmerEngine* eng,
+                                           uint32_t B, const uint32_t* slot_ids) {
+    if (!eng || !eng->opts.use_suffix || !slot_ids) return false;
+    for (uint32_t i = 0u; i < B; ++i) {
+        const uint32_t s = slot_ids[i];
+        if (s < eng->suffix_indices.size()) {
+            const sparkles::SuffixMatch sm = eng->suffix_indices[s].lookup(6);
+            if ((sm.count >= 6 && sm.match_len >= 4) || (sm.match_len >= 6 && sm.count >= 2)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool glimmer_engine_spec_step_slot0(GlimmerEngine* eng,
                                     int32_t cur_tok,
                                     uint32_t max_emit,
@@ -1822,9 +2063,6 @@ bool glimmer_engine_spec_step_slot0(GlimmerEngine* eng,
     const uint32_t max_k_ctx  = eng->opts.max_ctx - pos0 - 1u;
     const uint32_t max_k_buf  = eng->df2_max_verify_rows - 1u;
     const uint32_t K_eff      = std::min({eng->df2_draft_len, max_k_emit, max_k_ctx, max_k_buf});
-    const uint32_t W          = K_eff + 1u;
-
-    if (!eng->ensure_session_kv_mapped(0u, pos0 + W, eng->stream)) return false;
 
     if (sampling != nullptr && sampling->presence_reset && eng->d_seen_masks && eng->mask_words > 0u) {
         if (cudaMemsetAsync(eng->d_seen_masks, 0,
@@ -1833,64 +2071,115 @@ bool glimmer_engine_spec_step_slot0(GlimmerEngine* eng,
         }
     }
 
-    /* 1. Draft block via DFlash-2 (produces block_size-1 candidates on GPU + host) */
+    /* Record committed cur_tok at pos0 in SuffixIndex before probing */
+    record_session_tokens(eng, 0u, pos0, &cur_tok, 1u);
+
+    const GlimmerSamplingParams sp_check = sampling ? *sampling : GlimmerSamplingParams{};
+    const bool has_penalties = (sp_check.presence_penalty != 0.0f) || sp_check.presence_reset;
+    const bool is_greedy_no_pen = glimmer_can_use_q2_greedy_screen(
+        sp_check.temperature,
+        /*need_logprobs=*/false,
+        /*echo=*/false,
+        /*has_logit_bias=*/false,
+        has_penalties);
+
+    /* 1. Hybrid Draft: probe CPU SuffixIndex first (~0.02 ms); on a strong match (>=6 tokens with
+     *    match_len>=4, or high-confidence match_len>=6), skip DFlash-2 draft completely! */
     const auto t_draft0 = out_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const GlimmerDFlash2TargetRef tref = build_dflash2_target_ref(eng);
-    int32_t h_drafts[GLIMMER_DFLASH2_MAX_DRAFT]{};
-    if (!eng->dflash2->draft_block(
-            /*sess=*/0u, cur_tok, (int64_t)pos0,
-            /*d_new_taps=*/nullptr, /*num_new_taps=*/0u, /*taps_start_pos=*/0,
-            tref, sampling,
-            eng->d_seen_masks, eng->mask_words,
-            h_drafts, /*h_out_draft_probs=*/nullptr,
-            /*out_num_draft=*/nullptr, /*d_out_dists=*/nullptr,
-            eng->stream)) {
-        return false;
-    }
-    if (out_timing) {
-        out_timing->draft_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_draft0).count();
+    int32_t  h_drafts[GLIMMER_DFLASH2_MAX_DRAFT]{};
+    uint32_t K_run       = K_eff;
+    bool     used_suffix = false;
+
+    if (eng->opts.use_suffix && is_greedy_no_pen && !eng->suffix_indices.empty()) {
+        const sparkles::SuffixMatch sm = eng->suffix_indices[0].lookup(static_cast<int>(K_eff));
+        const bool strong_match = (sm.count >= 6 && sm.match_len >= 4) ||
+                                  (sm.match_len >= 6 && sm.count >= 2);
+        if (strong_match) {
+            K_run = std::min(static_cast<uint32_t>(sm.count), K_eff);
+            for (uint32_t i = 0u; i < K_run; ++i) {
+                h_drafts[i] = sm.tokens[i];
+            }
+            used_suffix = true;
+        }
     }
 
-    /* 2. Single target verification forward pass on W = K_eff + 1 tokens [cur_tok, draft_0..K_eff-1] */
+    if (!used_suffix) {
+        const GlimmerDFlash2TargetRef tref = build_dflash2_target_ref(eng);
+        if (!eng->dflash2->draft_block(
+                /*sess=*/0u, cur_tok, (int64_t)pos0,
+                /*d_new_taps=*/nullptr, /*num_new_taps=*/0u, /*taps_start_pos=*/0,
+                tref, sampling,
+                eng->d_seen_masks, eng->mask_words,
+                h_drafts, /*h_out_draft_probs=*/nullptr,
+                /*out_num_draft=*/nullptr, /*d_out_dists=*/nullptr,
+                eng->stream)) {
+            return false;
+        }
+    }
+    if (out_timing) {
+        out_timing->draft_ms    = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_draft0).count();
+        out_timing->used_suffix = used_suffix;
+    }
+
+    const uint32_t W = K_run + 1u;
+    const bool use_q2_verify = eng->q2_ready && (W <= eng->q2_max_T) && is_greedy_no_pen;
+
+    const uint32_t W_graph = default_verify_graph_w(eng);
+    const bool use_verify_graph =
+        use_q2_verify &&
+        eng->opts.use_cuda_graph &&
+        (W_graph >= W) &&
+        (pos0 + W_graph <= eng->opts.max_ctx) &&
+        ensure_verify_graph(eng, W_graph);
+
+    const uint32_t map_end_pos = use_verify_graph ? (pos0 + W_graph) : (pos0 + W);
+    if (!eng->ensure_session_kv_mapped(0u, map_end_pos, eng->stream)) return false;
+
+    /* 2. Single target verification forward pass on W = K_run + 1 tokens [cur_tok, draft_0..K_run-1].
+     *    On greedy Q2 verify, replays the pre-captured device-parameterized CUDA Graph (1 launch!). */
     const auto t_ver0 = out_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int32_t h_ver_toks[GLIMMER_DFLASH2_MAX_BLOCK]{};
     h_ver_toks[0] = cur_tok;
-    for (uint32_t i = 0u; i < K_eff; ++i) {
+    for (uint32_t i = 0u; i < K_run; ++i) {
         h_ver_toks[1u + i] = h_drafts[i];
-    }
-    if (cudaMemcpyAsync(eng->d_tok_in, h_ver_toks, (size_t)W * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
-        return false;
     }
 
     const uint32_t swa_layer_stride = eng->df2_max_verify_rows * eng->cfg.kv_dim();
-    if (!forward_trunk(eng, W, /*is_prefill=*/true, /*sess_prefill=*/0u, pos0, 0u,
-                       /*debug_layers=*/false, eng->stream, /*fixed_graph_splits=*/false,
-                       eng->d_df2_taps, /*tap_row_skip=*/0u,
-                       eng->d_df2_spec_swa_k, eng->d_df2_spec_swa_v, swa_layer_stride)) {
-        return false;
+    if (use_verify_graph) {
+        for (uint32_t i = W; i < W_graph; ++i) {
+            h_ver_toks[i] = cur_tok;
+        }
+        if (cudaMemcpyAsync(eng->d_verify_toks, h_ver_toks, (size_t)W_graph * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
+            cudaMemcpyAsync(eng->d_verify_pos0, &pos0, sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
+            cudaGraphLaunch(eng->decode_graphs.verify_q2[W_graph].exec, eng->stream) != cudaSuccess) {
+            return false;
+        }
+    } else {
+        if (cudaMemcpyAsync(eng->d_tok_in, h_ver_toks, (size_t)W * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+            return false;
+        }
+        if (!forward_trunk(eng, W, /*is_prefill=*/true, /*sess_prefill=*/0u, pos0, 0u,
+                           /*debug_layers=*/false, eng->stream, /*fixed_graph_splits=*/false,
+                           eng->d_df2_taps, /*tap_row_skip=*/0u,
+                           eng->d_df2_spec_swa_k, eng->d_df2_spec_swa_v, swa_layer_stride)) {
+            return false;
+        }
     }
 
     /* 3. Lossless GPU verification:
-     *    - Fast exact 2-Stage Q2 Greedy lm_head when greedy & no penalties (0 BF16 dequant, 0 FP32 logits!)
+     *    - Fast exact 2-Stage Q2 Greedy lm_head when greedy & no penalties (already executed inside
+     *      verify_q2 graph when use_verify_graph is true!)
      *    - Full exact lm_head + Leviathan rejection/residual sampling when stochastic or penalties active. */
-    const GlimmerSamplingParams sp_check = sampling ? *sampling : GlimmerSamplingParams{};
-    const bool has_penalties = (sp_check.presence_penalty != 0.0f) || sp_check.presence_reset;
-    const bool use_q2_verify =
-        eng->q2_ready &&
-        (W <= eng->q2_max_T) &&
-        glimmer_can_use_q2_greedy_screen(sp_check.temperature,
-                                         /*need_logprobs=*/false,
-                                         /*echo=*/false,
-                                         /*has_logit_bias=*/false,
-                                         has_penalties);
-
     const uint32_t slot0 = 0u;
     GlimmerDFlash2VerifyResult vres{};
     if (use_q2_verify) {
-        if (!verify_greedy_q2_dflash2(eng, /*B=*/1u, K_eff, h_drafts, &slot0,
-                                      /*ignore_eos_mask=*/nullptr, ignore_eos, &vres)) {
+        if (!verify_greedy_q2_dflash2(eng, /*B=*/1u, K_run, h_drafts, &slot0,
+                                      /*ignore_eos_mask=*/nullptr, ignore_eos, &vres,
+                                      /*skip_lm_head_run=*/use_verify_graph)) {
             return false;
         }
     } else {
@@ -1905,7 +2194,7 @@ bool glimmer_engine_spec_step_slot0(GlimmerEngine* eng,
         const uint32_t num_eos   = ignore_eos ? 0u : (uint32_t)eng->cfg.eos_token_ids.size();
 
         if (!eng->dflash2->verify_and_accept(
-                /*B=*/1u, K_eff, eng->d_df2_verify_logits, h_drafts,
+                /*B=*/1u, K_run, eng->d_df2_verify_logits, h_drafts,
                 /*d_draft_dists=*/nullptr, sampling,
                 eng->d_seen_masks, &slot0, eng->mask_words,
                 eos_ptr, num_eos, &vres, eng->stream)) {
@@ -1929,6 +2218,14 @@ bool glimmer_engine_spec_step_slot0(GlimmerEngine* eng,
                               V * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream);
     }
 
+    if (vres.n_accepted > 0u) {
+        record_session_tokens(eng, 0u, pos0 + 1u, vres.emitted_tokens, vres.n_accepted);
+    }
+    if (used_suffix) {
+        eng->suffix_hits.fetch_add(1ull, std::memory_order_relaxed);
+        eng->suffix_accepted.fetch_add((uint64_t)vres.n_accepted, std::memory_order_relaxed);
+    }
+
     eng->h_session_pos[0]      = pos0 + n_emit;
     eng->dflash2_ctx_pos[0]    = pos0 + n_emit;
     eng->dflash2_slot_valid[0] = 1u;
@@ -1943,7 +2240,7 @@ bool glimmer_engine_spec_step_slot0(GlimmerEngine* eng,
     for (uint32_t i = 0u; i < n_emit; ++i) {
         emitted_out[i] = vres.emitted_tokens[i];
     }
-    if (out_drafted)  *out_drafted  = K_eff;
+    if (out_drafted)  *out_drafted  = K_run;
     if (out_accepted) *out_accepted = vres.n_accepted;
     return true;
 }
@@ -2183,6 +2480,12 @@ bool glimmer_engine_spec_step_batch(GlimmerEngine* eng,
         eng->h_session_pos[s]      = h_start_pos[b] + n_emit;
         eng->dflash2_ctx_pos[s]    = h_start_pos[b] + n_emit;
         eng->dflash2_slot_valid[s] = 1u;
+
+        record_session_tokens(eng, s, h_start_pos[b], &input_tokens[b], 1u);
+        if (h_results[b].n_accepted > 0u) {
+            record_session_tokens(eng, s, h_start_pos[b] + 1u,
+                                  h_results[b].emitted_tokens, h_results[b].n_accepted);
+        }
 
         out_counts[b] = n_emit;
         for (uint32_t k = 0u; k < n_emit; ++k) {

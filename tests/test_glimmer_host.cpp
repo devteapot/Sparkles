@@ -12,6 +12,8 @@
  * supplied via argv[1], env GLIMMER_MODEL_DIR, or relative models/Muse-Glimmer-1.5-30B.
  */
 
+#include "core/batch_cases.h"
+#include "core/suffix_draft.h"
 #include "glimmer_config.h"
 #include "glimmer_safetensors.h"
 #include "glimmer_tokenizer.h"
@@ -1637,6 +1639,80 @@ int test_glimmer_vision_cpu(const std::string& tmp_dir) {
     return 0;
 }
 
+int test_glimmer_suffix_and_batch_cases(const std::string& tmp_dir) {
+    /* 1. SuffixIndex ingestion, strong-match probing, truncation & reset */
+    SuffixIndex suf;
+    const std::vector<int32_t> prompt = {
+        10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+        999, 998, 997,
+        10, 20, 30, 40
+    };
+    suf.append(0, prompt.data(), prompt.size());
+    const SuffixMatch m1 = suf.lookup(15);
+    CHECK(m1.match_len == 4, "SuffixIndex expected 4-token match");
+    CHECK(m1.count >= 6, "SuffixIndex expected >= 6 continuation tokens");
+    CHECK(m1.tokens[0] == 50 && m1.tokens[1] == 60 && m1.tokens[2] == 70 &&
+          m1.tokens[3] == 80 && m1.tokens[4] == 90 && m1.tokens[5] == 100,
+          "SuffixIndex continuation token mismatch");
+
+    /* Truncate via append at earlier start_pos (snapshot restore semantics) */
+    const int32_t diverge_tok = 777;
+    suf.append(15, &diverge_tok, 1u);
+    CHECK(suf.size() == 16u, "SuffixIndex truncation size mismatch");
+    const SuffixMatch m2 = suf.lookup(15);
+    CHECK(m2.count == 0, "SuffixIndex should miss after diverging token");
+
+    suf.reset();
+    CHECK(suf.size() == 0u, "SuffixIndex reset should clear history");
+
+    /* 2. Shared core/batch_cases.h manifest load + summary write round-trip */
+    const std::string manifest_path = tmp_dir + "/glimmer_batch_manifest.json";
+    const std::string summary_path  = tmp_dir + "/glimmer_batch_summary.json";
+    const std::string manifest_json =
+        "{\n"
+        "  \"summary_out\": " + json_escape(summary_path) + ",\n"
+        "  \"cases\": [\n"
+        "    {\"name\": \"c0\", \"token_ids\": [200000, 12, 34], \"max_tokens\": 16, \"greedy\": true, \"no_dflash2\": true, \"no_suffix\": true},\n"
+        "    {\"name\": \"c1\", \"prompt\": \"Hello\", \"max_tokens\": 32, \"temp\": 0.0, \"logprobs_top_k\": 20}\n"
+        "  ]\n"
+        "}\n";
+    CHECK(write_text(manifest_path, manifest_json), "write batch manifest");
+
+    BatchCasesManifest bm{};
+    std::string merr;
+    CHECK(load_batch_cases_manifest(manifest_path, bm, &merr), merr.c_str());
+    CHECK(bm.summary_out == summary_path, "summary_out mismatch");
+    CHECK(bm.cases.size() == 2u, "cases count mismatch");
+    CHECK(bm.cases[0].name == "c0" && bm.cases[0].has_token_ids && bm.cases[0].token_ids.size() == 3u, "case 0 token_ids");
+    CHECK(bm.cases[0].has_no_dflash && bm.cases[0].no_dflash, "case 0 no_dflash2 alias");
+    CHECK(bm.cases[0].has_no_suffix && bm.cases[0].no_suffix, "case 0 no_suffix");
+    CHECK(bm.cases[1].name == "c1" && bm.cases[1].has_prompt && bm.cases[1].prompt == "Hello", "case 1 prompt");
+
+    std::vector<BatchCaseResult> cres(1);
+    cres[0].name          = "c0";
+    cres[0].prompt_tokens = 3u;
+    cres[0].gen_tokens    = 2u;
+    cres[0].prefill_ms    = 4.5;
+    cres[0].prefill_tok_s = 666.7;
+    cres[0].decode_ms     = 20.0;
+    cres[0].decode_tok_s  = 50.0;
+    cres[0].wall_ms       = 25.0;
+    cres[0].tokens        = {42, 43};
+    CHECK(write_batch_cases_summary_json(summary_path, "glimmer", 1.25, cres), "write batch summary");
+
+    std::ifstream sfs(summary_path);
+    CHECK(sfs.good(), "read batch summary");
+    std::string sbody((std::istreambuf_iterator<char>(sfs)), std::istreambuf_iterator<char>());
+    JsonValue sroot;
+    CHECK(JsonParser::parse(sbody, sroot, nullptr), "parse batch summary JSON");
+    CHECK(sroot.str_or("arch", "") == "glimmer", "summary arch == glimmer");
+    CHECK(sroot.get("cases") && sroot.get("cases")->is_array() && sroot.get("cases")->arr.size() == 1u, "summary cases");
+
+    ::unlink(manifest_path.c_str());
+    ::unlink(summary_path.c_str());
+    return 0;
+}
+
 int test_real_config_smoke(const std::string& model_dir) {
     if (!file_exists(model_dir + "/config.json")) return 0;
     CHECK(glimmer_is_model_dir(model_dir), "real model dir must be detected as glimmer");
@@ -1676,6 +1752,7 @@ int main(int argc, char** argv) {
     if (rc == 0) rc = test_chat_template_and_visible_key(tmp_dir);
     if (rc == 0) rc = test_stream_decoder(tmp_dir);
     if (rc == 0) rc = test_glimmer_vision_cpu(tmp_dir);
+    if (rc == 0) rc = test_glimmer_suffix_and_batch_cases(tmp_dir);
 
     ::unlink((tmp_dir + "/tok_im.json").c_str());
     ::unlink((tmp_dir + "/tok_no_im.json").c_str());

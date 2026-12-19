@@ -142,6 +142,7 @@ struct GlimmerRuntimeOptions {
     std::string         dflash2_dir;              /* Optional path to DFlash-2 assistant checkpoint */
     bool                enable_dflash2   = true;  /* Auto-discover sibling <model_dir>-assistant when empty */
     uint32_t            dflash2_draft_len = 0u;   /* 0 = use drafter block_size - 1 (15) */
+    bool                use_suffix       = true;  /* Hybrid CPU SuffixIndex speculative boost (default ON with DFlash-2) */
     GlimmerWeightFormat weight_format    = GLIMMER_WEIGHT_BF16;
 };
 
@@ -288,9 +289,21 @@ bool glimmer_engine_decode_slots(GlimmerEngine* eng,
 
 /* DFlash-2 speculative decoding lifecycle, telemetry, snapshot hooks & execution */
 struct GlimmerSpecTiming {
-    double draft_ms  = 0.0;
-    double verify_ms = 0.0;
+    double draft_ms    = 0.0;
+    double verify_ms   = 0.0;
+    bool   used_suffix = false;
 };
+
+/* Hybrid CPU SuffixIndex speculative boost controls & telemetry */
+bool     glimmer_engine_use_suffix(const GlimmerEngine* eng);
+void     glimmer_engine_set_use_suffix(GlimmerEngine* eng, bool enabled);
+uint64_t glimmer_engine_suffix_hits(const GlimmerEngine* eng);
+uint64_t glimmer_engine_suffix_accepted(const GlimmerEngine* eng);
+void     glimmer_engine_suffix_reset_slot(GlimmerEngine* eng, uint32_t sess);
+void     glimmer_engine_suffix_observe_slot(GlimmerEngine* eng, uint32_t sess,
+                                            int start_pos, const int32_t* tokens, uint32_t n);
+bool     glimmer_engine_suffix_batch_has_match(const GlimmerEngine* eng,
+                                               uint32_t B, const uint32_t* slot_ids);
 
 bool     glimmer_engine_load_dflash2(GlimmerEngine* eng,
                                      const char* model_dir,
