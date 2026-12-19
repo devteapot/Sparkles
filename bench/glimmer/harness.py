@@ -7,19 +7,25 @@ Stdlib-only Python 3 (zero numpy/torch dependency so it runs in any host Python)
 
 Modes:
   1. --mode bench
-     Runs `reps` warm decode/prefill measurements over `bench/glimmer/prompts.json`
-     under a 112.0 GiB unified-memory watchdog, with optional interleaved A/B
-     (`ctl_a -> cand -> ctl_b`) against `--compare-control build/glimmer_engine.best`.
+     Loads each engine binary ONCE per leg using `--batch-cases <manifest.json>`
+     (warmup + `reps` measurements over `bench/glimmer/prompts.json`, zero cold
+     reloads between prompts/reps) under a 112.0 GiB unified-memory watchdog, with
+     optional interleaved A/B (`ctl_a -> cand -> ctl_b`) against
+     `--compare-control build/glimmer_engine.best`.
+     Records cold `load_s` once per leg alongside steady-state `prefill_tok_s`,
+     `c1_decode_tok_s`, `avg_accepted_len`, and `ab_verdict`.
      Admits a candidate (`ab_verdict: PASS`) only when:
        - cand c1_decode_tok_s > max(ctl_a, ctl_b)
        - cand prefill_tok_s >= 0.97 * mean(ctl_a, ctl_b) (<= 3% regression)
        - cand peak unified RAM <= 112.0 GiB
   2. --mode quality
-     Evaluates candidate FP32 logits from `build/glimmer_engine` against reference
-     FP32 logits (`--ref-dir`) in exact FP64 (forward KL, top-1 agreement, max abs diff).
+     Evaluates candidate FP32 logits from `build/glimmer_engine` (load-once
+     `--batch-cases`) against reference FP32 logits (`--ref-dir`) in exact FP64
+     (forward KL, top-1 agreement, max abs diff).
   3. --self-test
-     Pure-CPU verification of interleaved A/B verdict logic, CLI command builder,
-     prompt panel expansion, telemetry parser, and FP64 KL evaluator.
+     Pure-CPU verification of `--batch-cases` manifest construction, batch summary
+     parsing, interleaved A/B verdict logic, CLI command builder, prompt panel
+     expansion, telemetry parser, and FP64 KL evaluator.
 """
 from __future__ import annotations
 
@@ -44,6 +50,7 @@ DEFAULT_ENGINE = ROOT / "build" / "glimmer_engine"
 DEFAULT_MODEL = ROOT / "models" / "Muse-Glimmer-1.5-30B-NVFP4"
 DEFAULT_PROMPTS = ROOT / "bench" / "glimmer" / "prompts.json"
 DEFAULT_RESULTS_TSV = ROOT / "results_glimmer.tsv"
+WARMUP_CASE_NAME = "__warmup__"
 
 # Measured Split-BW + Graph short-ctx ceilings from bench/glimmer/THEORY.md (tok/s)
 CEILINGS_TOK_S: dict[str, float] = {
@@ -230,6 +237,204 @@ def build_engine_cmd(
     return cmd
 
 
+def _make_batch_case_entry(
+    name: str,
+    prompt_entry: dict[str, Any],
+    *,
+    max_tokens: int,
+) -> dict[str, Any]:
+    case: dict[str, Any] = {
+        "name": name,
+        "raw_prompt": bool(prompt_entry.get("raw_prompt", False)),
+        "max_tokens": int(max_tokens),
+        "greedy": True,
+        "temp": 0.0,
+        "temperature": 0.0,
+        "top_k": 0,
+        "top_p": 1.0,
+        "min_p": 0.0,
+        "seed": int(prompt_entry.get("seed", 42)),
+    }
+    tok_ids = prompt_entry.get("token_ids") or []
+    if tok_ids:
+        case["token_ids"] = [int(x) for x in tok_ids]
+    else:
+        case["prompt"] = str(prompt_entry.get("prompt") or "Hello, Muse-Glimmer!")
+
+    for opt_key in (
+        "prefill_only",
+        "no_dflash",
+        "no_dflash2",
+        "no_lm_head_q2",
+        "dflash2_draft_len",
+        "ignore_eos",
+        "logprobs_top_k",
+        "dump_logprobs",
+        "dump_tokens",
+        "eval_positions",
+        "dump_logits",
+    ):
+        if opt_key in prompt_entry and prompt_entry[opt_key] is not None:
+            case[opt_key] = prompt_entry[opt_key]
+    return case
+
+
+def build_batch_manifest(
+    panel: list[dict[str, Any]],
+    *,
+    max_tokens: int,
+    summary_out: Path | None = None,
+    include_warmup: bool = True,
+    warmup_max_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Build a load-once `--batch-cases` JSON manifest for a benchmark panel."""
+    if not panel:
+        raise ValueError("benchmark panel must be non-empty")
+
+    cases: list[dict[str, Any]] = []
+    if include_warmup:
+        if warmup_max_tokens is not None:
+            w_toks = max(0, int(warmup_max_tokens))
+        else:
+            w_toks = min(int(max_tokens), 16) if int(max_tokens) > 0 else 0
+        cases.append(_make_batch_case_entry(WARMUP_CASE_NAME, panel[0], max_tokens=w_toks))
+
+    for idx, p in enumerate(panel):
+        pid = f"{p.get('id', 'p')}_{idx}"
+        cases.append(_make_batch_case_entry(pid, p, max_tokens=max_tokens))
+
+    manifest: dict[str, Any] = {"cases": cases}
+    if summary_out is not None:
+        manifest["summary_out"] = str(summary_out)
+    return manifest
+
+
+def build_batch_engine_cmd(
+    engine: Path,
+    model: Path,
+    batch_manifest: Path,
+    *,
+    max_ctx: int,
+    prefill_chunk: int,
+    extra_args: list[str],
+    summary_json: Path | None = None,
+) -> list[str]:
+    """Build a single load-once `glimmer_engine --batch-cases` invocation."""
+    cmd: list[str] = [
+        str(engine),
+        "--model",
+        str(model),
+        "--batch-cases",
+        str(batch_manifest),
+        "--max-ctx",
+        str(int(max_ctx)),
+        "--prefill-chunk",
+        str(int(prefill_chunk)),
+    ]
+    if summary_json is not None:
+        cmd.extend(["--bench-json", str(summary_json)])
+    cmd.extend(extra_args)
+    return cmd
+
+
+def parse_batch_summary(
+    stdout: str,
+    summary_json_path: Path | None = None,
+) -> dict[str, Any]:
+    """Parse `--batch-cases` summary JSON (from file or stdout) excluding warmup cases."""
+    doc: dict[str, Any] | None = None
+    if summary_json_path is not None and summary_json_path.exists():
+        try:
+            parsed = json.loads(summary_json_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                doc = parsed
+        except Exception:
+            doc = None
+
+    if doc is None and stdout:
+        text = stdout.strip()
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                doc = parsed
+        except Exception:
+            first_brace = text.find("{")
+            last_brace = text.rfind("}")
+            if first_brace != -1 and last_brace > first_brace:
+                try:
+                    parsed = json.loads(text[first_brace : last_brace + 1])
+                    if isinstance(parsed, dict):
+                        doc = parsed
+                except Exception:
+                    doc = None
+
+    if doc is None:
+        return {
+            "ok": False,
+            "reps": 0,
+            "c1_decode_tok_s": 0.0,
+            "prefill_tok_s": 0.0,
+            "avg_accepted_len": 0.0,
+            "dflash2_rounds": 0,
+            "load_s": 0.0,
+            "gpu_gb": 0.0,
+            "warmup_ms": 0.0,
+            "cases": [],
+        }
+
+    raw_cases = doc.get("cases") or []
+    measured_cases: list[dict[str, Any]] = []
+    dec_rates: list[float] = []
+    pref_rates: list[float] = []
+    total_df2_rounds = 0
+    weighted_acc_sum = 0.0
+
+    for c in raw_cases:
+        if not isinstance(c, dict):
+            continue
+        cname = str(c.get("name", ""))
+        if cname == WARMUP_CASE_NAME or cname.startswith("__warmup"):
+            continue
+        measured_cases.append(c)
+
+        dec_tok_s = float(c.get("decode_tok_s", 0.0))
+        if dec_tok_s <= 0.0:
+            dec_ms = float(c.get("decode_ms", 0.0))
+            dec_toks = int(c.get("decode_tokens", max(0, int(c.get("generated_tokens", 0)) - 1)))
+            if dec_ms > 0.0 and dec_toks > 0:
+                dec_tok_s = float(dec_toks) / (dec_ms / 1000.0)
+        if dec_tok_s > 0.0:
+            dec_rates.append(dec_tok_s)
+
+        pref_tok_s = float(c.get("prefill_tok_s", 0.0))
+        if pref_tok_s <= 0.0:
+            pref_ms = float(c.get("prefill_ms", 0.0))
+            pref_toks = int(c.get("prompt_tokens", 0))
+            if pref_ms > 0.0 and pref_toks > 0:
+                pref_tok_s = float(pref_toks) / (pref_ms / 1000.0)
+        if pref_tok_s > 0.0:
+            pref_rates.append(pref_tok_s)
+
+        rounds = int(c.get("dflash2_rounds", 0))
+        if rounds > 0:
+            total_df2_rounds += rounds
+            weighted_acc_sum += float(c.get("dflash2_avg_accepted", 0.0)) * float(rounds)
+
+    avg_accepted_len = (weighted_acc_sum / float(total_df2_rounds)) if total_df2_rounds > 0 else 0.0
+    return {
+        "ok": bool(dec_rates),
+        "reps": len(dec_rates),
+        "c1_decode_tok_s": statistics.median(dec_rates) if dec_rates else 0.0,
+        "prefill_tok_s": statistics.median(pref_rates) if pref_rates else 0.0,
+        "avg_accepted_len": avg_accepted_len,
+        "dflash2_rounds": total_df2_rounds,
+        "load_s": float(doc.get("load_s", 0.0)),
+        "gpu_gb": float(doc.get("gpu_gb", 0.0)),
+        "warmup_ms": float(doc.get("warmup_ms", 0.0)),
+        "cases": measured_cases,
+    }
+
+
 def evaluate_ab_verdict(
     ctl_a: dict[str, Any],
     cand: dict[str, Any],
@@ -359,60 +564,36 @@ def run_bench_panel(
     extra_args: list[str],
     cap_gib: float,
 ) -> dict[str, Any]:
-    dec_rates: list[float] = []
-    pref_rates: list[float] = []
-    peak_mem = 0.0
-    load_s = 0.0
-    gpu_gb = 0.0
-
     with tempfile.TemporaryDirectory(prefix="glimmer_bench_") as td:
         td_path = Path(td)
-        for idx, p in enumerate(panel):
-            pid = f"{p.get('id', 'p')}_{idx}"
-            tok_file: Path | None = None
-            tok_ids = p.get("token_ids") or []
-            if tok_ids:
-                tok_file = td_path / f"{pid}.ids"
-                tok_file.write_text(" ".join(str(x) for x in tok_ids) + "\n", encoding="utf-8")
-            bj = td_path / f"{pid}.json"
-            cmd = build_engine_cmd(
-                engine,
-                model,
-                p,
-                max_tokens=max_tokens,
-                max_ctx=max_ctx,
-                prefill_chunk=prefill_chunk,
-                bench_json=bj,
-                extra_args=extra_args,
-                token_ids_file=tok_file,
-            )
-            rc, out, err, pmem, breached = run_engine_cmd(cmd, cap_gib=cap_gib)
-            peak_mem = max(peak_mem, pmem)
-            if rc != 0 or breached:
-                return {"ok": False, "err": f"rc={rc} breached={breached} {err[-240:]}"}
-            m = parse_engine_output(out, bj)
-            if m.get("decode_tok_s", 0.0) > 0.0:
-                dec_rates.append(float(m["decode_tok_s"]))
-            elif m.get("decode_ms", 0.0) > 0.0 and m.get("decode_tokens", 0) > 0:
-                dec_rates.append(float(m["decode_tokens"]) / (float(m["decode_ms"]) / 1000.0))
-            if m.get("prefill_tok_s", 0.0) > 0.0:
-                pref_rates.append(float(m["prefill_tok_s"]))
-            elif m.get("prefill_ms", 0.0) > 0.0 and m.get("prefill_tokens", 0) > 0:
-                pref_rates.append(float(m["prefill_tokens"]) / (float(m["prefill_ms"]) / 1000.0))
-            if m.get("load_s", 0.0) > 0.0:
-                load_s = float(m["load_s"])
-            if m.get("gpu_gb", 0.0) > 0.0:
-                gpu_gb = float(m["gpu_gb"])
+        manifest_path = td_path / "batch_cases.json"
+        summary_path = td_path / "batch_summary.json"
+        manifest = build_batch_manifest(
+            panel,
+            max_tokens=max_tokens,
+            summary_out=summary_path,
+            include_warmup=True,
+        )
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    return {
-        "ok": bool(dec_rates),
-        "reps": len(dec_rates),
-        "c1_decode_tok_s": statistics.median(dec_rates) if dec_rates else 0.0,
-        "prefill_tok_s": statistics.median(pref_rates) if pref_rates else 0.0,
-        "mem_peak_gib": peak_mem,
-        "gpu_gb": gpu_gb,
-        "load_s": load_s,
-    }
+        cmd = build_batch_engine_cmd(
+            engine,
+            model,
+            manifest_path,
+            max_ctx=max_ctx,
+            prefill_chunk=prefill_chunk,
+            extra_args=extra_args,
+        )
+        timeout_s = max(600.0, 120.0 + 60.0 * len(panel))
+        rc, out, err, pmem, breached = run_engine_cmd(cmd, cap_gib=cap_gib, timeout_s=timeout_s)
+        if rc != 0 or breached:
+            return {"ok": False, "err": f"rc={rc} breached={breached} {err[-240:]}"}
+
+        parsed = parse_batch_summary(out, summary_path)
+        parsed["mem_peak_gib"] = pmem
+        if not parsed.get("ok"):
+            return {"ok": False, "err": f"invalid_batch_summary {err[-240:]}"}
+        return parsed
 
 
 def mode_bench(args: argparse.Namespace) -> int:
@@ -485,6 +666,7 @@ def mode_bench(args: argparse.Namespace) -> int:
     print("bench_ok: true")
     print(f"c1_decode_tok_s: {cand['c1_decode_tok_s']:.2f}")
     print(f"prefill_tok_s: {cand['prefill_tok_s']:.1f}")
+    print(f"avg_accepted_len: {cand.get('avg_accepted_len', 0.0):.3f}")
     print(f"ceiling_pct: {ceil_pct:.1f}%")
     print(f"mem_peak_gib: {cand['mem_peak_gib']:.2f}")
     print(f"gpu_gb: {cand['gpu_gb']:.2f}")
@@ -492,6 +674,13 @@ def mode_bench(args: argparse.Namespace) -> int:
     if ab is not None:
         print(f"ctl_a_decode_tok_s: {ctl_a['c1_decode_tok_s']:.2f}")
         print(f"ctl_b_decode_tok_s: {ctl_b['c1_decode_tok_s']:.2f}")
+        print(f"ctl_a_prefill_tok_s: {ctl_a['prefill_tok_s']:.1f}")
+        print(f"ctl_b_prefill_tok_s: {ctl_b['prefill_tok_s']:.1f}")
+        print(f"ctl_a_avg_accepted_len: {ctl_a.get('avg_accepted_len', 0.0):.3f}")
+        print(f"ctl_b_avg_accepted_len: {ctl_b.get('avg_accepted_len', 0.0):.3f}")
+        print(f"ctl_a_load_s: {ctl_a['load_s']:.2f}")
+        print(f"cand_load_s: {cand['load_s']:.2f}")
+        print(f"ctl_b_load_s: {ctl_b['load_s']:.2f}")
         print(f"decode_gain_pct: {ab['decode_gain_pct']:+.2f}%")
         print(f"prefill_delta_pct: {ab['prefill_delta_pct']:+.2f}%")
     print(f"ab_verdict: {verdict}")
@@ -529,56 +718,78 @@ def mode_quality(args: argparse.Namespace) -> int:
 
     with tempfile.TemporaryDirectory(prefix="glimmer_qual_") as td:
         td_path = Path(td)
-        for p in manifest.get("prompts") or []:
+        prompts_list = manifest.get("prompts") or []
+        qual_cases: list[dict[str, Any]] = []
+        cand_bins: list[tuple[dict[str, Any], Path]] = []
+        for p in prompts_list:
             pid = p["id"]
-            eval_pos = p["eval_positions"]
-            vocab_size = int(p["vocab_size"])
-            ref_bytes = (args.ref_dir / p["logits_file"]).read_bytes()
-            expected_floats = len(eval_pos) * vocab_size
-            ref_vals = list(struct.unpack(f"<{expected_floats}f", ref_bytes))
-
-            tok_file = td_path / f"{pid}.ids"
-            tok_file.write_text(" ".join(str(x) for x in p["token_ids"]) + "\n", encoding="utf-8")
             cand_bin = td_path / f"{pid}.cand.bin"
-            bj = td_path / f"{pid}.json"
-            cmd = [
-                str(args.engine),
-                "--model",
-                str(args.model),
-                "--token-ids-file",
-                str(tok_file),
-                "--max-tokens",
-                str(max(1, len(p.get("greedy_ids") or [1]))),
-                "--max-ctx",
-                str(args.max_ctx),
-                "--prefill-chunk",
-                str(args.prefill_chunk),
-                "--greedy",
-                "--eval-positions",
-                ",".join(str(x) for x in eval_pos),
-                "--dump-logits",
-                str(cand_bin),
-                "--bench-json",
-                str(bj),
-            ] + extra_args
-            rc, _out, err, _pmem, breached = run_engine_cmd(cmd, cap_gib=args.mem_cap_gib)
-            if rc != 0 or breached or not cand_bin.exists():
-                flags.append(f"engine_fail:{pid}:rc={rc}:breached={breached}")
-                log(f"ERROR on {pid}: rc={rc} stderr={err[-300:]}")
-                break
+            cand_bins.append((p, cand_bin))
+            qual_cases.append(
+                {
+                    "name": pid,
+                    "token_ids": [int(x) for x in p["token_ids"]],
+                    "max_tokens": max(1, len(p.get("greedy_ids") or [1])),
+                    "greedy": True,
+                    "temp": 0.0,
+                    "temperature": 0.0,
+                    "eval_positions": [int(x) for x in p["eval_positions"]],
+                    "dump_logits": str(cand_bin),
+                    "prefill_only": True,
+                    "no_dflash2": True,
+                    "no_lm_head_q2": True,
+                }
+            )
 
-            cand_bytes = cand_bin.read_bytes()
-            cand_vals = list(struct.unpack(f"<{expected_floats}f", cand_bytes))
-            for r in range(len(eval_pos)):
-                s = r * vocab_size
-                ev = compute_kl_and_top1_fp64(ref_vals[s : s + vocab_size], cand_vals[s : s + vocab_size])
-                if not ev["finite"]:
-                    flags.append(f"nan_inf:{pid}:{r}")
-                    break
-                all_kl.append(ev["kl"])
-                max_abs = max(max_abs, ev["max_abs"])
-                top1_ok += 1 if ev["top1_match"] else 0
-                top1_tot += 1
+        if qual_cases:
+            summary_path = td_path / "quality_summary.json"
+            batch_path = td_path / "quality_cases.json"
+            batch_path.write_text(
+                json.dumps({"summary_out": str(summary_path), "cases": qual_cases}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            cmd = build_batch_engine_cmd(
+                args.engine,
+                args.model,
+                batch_path,
+                max_ctx=args.max_ctx,
+                prefill_chunk=args.prefill_chunk,
+                extra_args=extra_args,
+            )
+            rc, _out, err, _pmem, breached = run_engine_cmd(
+                cmd,
+                cap_gib=args.mem_cap_gib,
+                timeout_s=max(600.0, 120.0 + 60.0 * len(qual_cases)),
+            )
+            if rc != 0 or breached:
+                flags.append(f"engine_fail:batch:rc={rc}:breached={breached}")
+                log(f"ERROR on quality batch: rc={rc} stderr={err[-300:]}")
+            else:
+                for p, cand_bin in cand_bins:
+                    pid = p["id"]
+                    if not cand_bin.exists():
+                        flags.append(f"missing_logits:{pid}")
+                        break
+                    eval_pos = p["eval_positions"]
+                    vocab_size = int(p["vocab_size"])
+                    ref_bytes = (args.ref_dir / p["logits_file"]).read_bytes()
+                    expected_floats = len(eval_pos) * vocab_size
+                    ref_vals = list(struct.unpack(f"<{expected_floats}f", ref_bytes))
+                    cand_bytes = cand_bin.read_bytes()
+                    cand_vals = list(struct.unpack(f"<{expected_floats}f", cand_bytes))
+                    for r in range(len(eval_pos)):
+                        s = r * vocab_size
+                        ev = compute_kl_and_top1_fp64(
+                            ref_vals[s : s + vocab_size],
+                            cand_vals[s : s + vocab_size],
+                        )
+                        if not ev["finite"]:
+                            flags.append(f"nan_inf:{pid}:{r}")
+                            break
+                        all_kl.append(ev["kl"])
+                        max_abs = max(max_abs, ev["max_abs"])
+                        top1_ok += 1 if ev["top1_match"] else 0
+                        top1_tot += 1
 
     if flags or top1_tot == 0:
         print("quality_pass: false")
@@ -632,32 +843,165 @@ def run_self_test() -> int:
     panel = expand_prompt_panel(prompts_doc, reps=6)
     assert len(panel) == 6 and panel[0]["id"] == "factual_prose" and panel[4]["id"] == "factual_prose"
 
-    # 3. Command builder & output parser
-    cmd_prompt = build_engine_cmd(
-        Path("build/glimmer_engine"),
-        Path("models/Muse-Glimmer-1.5-30B-NVFP4"),
-        panel[0],
-        max_tokens=64,
-        max_ctx=8192,
-        prefill_chunk=1024,
-        bench_json=Path("/tmp/fake.json"),
-        extra_args=["--no-vision"],
-    )
-    assert "--prompt" in cmd_prompt and "--max-ctx" in cmd_prompt and "--prefill-chunk" in cmd_prompt
-    assert "--no-vision" in cmd_prompt
+    # 3. Legacy single-run command builder & output parser
+    with tempfile.TemporaryDirectory(prefix="glimmer_selftest_") as td:
+        td_path = Path(td)
+        fake_json = td_path / "fake.json"
+        fake_json2 = td_path / "fake2.json"
+        fake_ids = td_path / "fake.ids"
 
-    cmd_ids = build_engine_cmd(
-        Path("build/glimmer_engine"),
-        Path("models/Muse-Glimmer-1.5-30B-NVFP4"),
-        {"id": "tok", "token_ids": [200000, 12, 34]},
-        max_tokens=32,
-        max_ctx=4096,
-        prefill_chunk=512,
-        bench_json=Path("/tmp/fake2.json"),
-        extra_args=[],
-        token_ids_file=Path("/tmp/fake.ids"),
-    )
-    assert "--token-ids-file" in cmd_ids and "/tmp/fake.ids" in cmd_ids
+        cmd_prompt = build_engine_cmd(
+            Path("build/glimmer_engine"),
+            Path("models/Muse-Glimmer-1.5-30B-NVFP4"),
+            panel[0],
+            max_tokens=64,
+            max_ctx=8192,
+            prefill_chunk=1024,
+            bench_json=fake_json,
+            extra_args=["--no-vision"],
+        )
+        assert "--prompt" in cmd_prompt and "--max-ctx" in cmd_prompt and "--prefill-chunk" in cmd_prompt
+        assert "--no-vision" in cmd_prompt
+
+        cmd_ids = build_engine_cmd(
+            Path("build/glimmer_engine"),
+            Path("models/Muse-Glimmer-1.5-30B-NVFP4"),
+            {"id": "tok", "token_ids": [200000, 12, 34]},
+            max_tokens=32,
+            max_ctx=4096,
+            prefill_chunk=512,
+            bench_json=fake_json2,
+            extra_args=[],
+            token_ids_file=fake_ids,
+        )
+        assert "--token-ids-file" in cmd_ids and str(fake_ids) in cmd_ids
+
+        # 4. Load-once --batch-cases manifest construction & CLI command builder
+        summary_out = td_path / "summary.json"
+        manifest = build_batch_manifest(
+            panel,
+            max_tokens=64,
+            summary_out=summary_out,
+            include_warmup=True,
+        )
+        assert manifest["summary_out"] == str(summary_out)
+        assert len(manifest["cases"]) == len(panel) + 1
+        assert manifest["cases"][0]["name"] == WARMUP_CASE_NAME
+        assert manifest["cases"][0]["max_tokens"] == 16
+        assert manifest["cases"][1]["name"] == "factual_prose_0"
+        assert manifest["cases"][1]["max_tokens"] == 64
+        assert manifest["cases"][1]["greedy"] is True
+        assert "prompt" in manifest["cases"][1] and "token_ids" not in manifest["cases"][1]
+
+        manifest_tok = build_batch_manifest(
+            [{"id": "tok_case", "token_ids": [200000, 12, 34], "no_dflash2": True}],
+            max_tokens=32,
+            include_warmup=False,
+        )
+        assert len(manifest_tok["cases"]) == 1
+        assert manifest_tok["cases"][0]["token_ids"] == [200000, 12, 34]
+        assert manifest_tok["cases"][0]["no_dflash2"] is True
+        assert "prompt" not in manifest_tok["cases"][0]
+
+        batch_manifest_path = td_path / "batch_cases.json"
+        batch_cmd = build_batch_engine_cmd(
+            Path("build/glimmer_engine"),
+            Path("models/Muse-Glimmer-1.5-30B-NVFP4"),
+            batch_manifest_path,
+            max_ctx=8192,
+            prefill_chunk=1024,
+            extra_args=["--no-vision", "--kv-nvfp4"],
+            summary_json=summary_out,
+        )
+        assert "--batch-cases" in batch_cmd and str(batch_manifest_path) in batch_cmd
+        assert "--bench-json" in batch_cmd and str(summary_out) in batch_cmd
+        assert "--no-vision" in batch_cmd and "--kv-nvfp4" in batch_cmd
+
+        # 5. Batch summary parsing (file & stdout fallback, warmup exclusion, DFlash-2 avg_accepted_len)
+        sample_summary = {
+            "arch": "glimmer",
+            "mode": "batch_cases",
+            "load_s": 5.42,
+            "gpu_gb": 19.25,
+            "warmup_ms": 180.5,
+            "dflash2": True,
+            "cases": [
+                {
+                    "name": WARMUP_CASE_NAME,
+                    "prompt_tokens": 24,
+                    "generated_tokens": 16,
+                    "decode_tokens": 15,
+                    "prefill_ms": 50.0,
+                    "prefill_tok_s": 480.0,
+                    "decode_ms": 500.0,
+                    "decode_tok_s": 30.0,
+                    "dflash2_used": True,
+                    "dflash2_rounds": 10,
+                    "dflash2_avg_accepted": 1.5,
+                },
+                {
+                    "name": "factual_prose_0",
+                    "prompt_tokens": 32,
+                    "generated_tokens": 64,
+                    "decode_tokens": 63,
+                    "prefill_ms": 10.0,
+                    "prefill_tok_s": 3200.0,
+                    "decode_ms": 1000.0,
+                    "decode_tok_s": 63.0,
+                    "dflash2_used": True,
+                    "dflash2_rounds": 12,
+                    "dflash2_avg_accepted": 5.25,
+                },
+                {
+                    "name": "code_python_1",
+                    "prompt_tokens": 40,
+                    "generated_tokens": 64,
+                    "decode_tokens": 63,
+                    "prefill_ms": 10.0,
+                    "prefill_tok_s": 4000.0,
+                    "decode_ms": 900.0,
+                    "decode_tok_s": 70.0,
+                    "dflash2_used": True,
+                    "dflash2_rounds": 8,
+                    "dflash2_avg_accepted": 7.875,
+                },
+                {
+                    "name": "math_short_2",
+                    "prompt_tokens": 36,
+                    "generated_tokens": 64,
+                    "decode_tokens": 63,
+                    "prefill_ms": 10.0,
+                    "prefill_tok_s": 3600.0,
+                    "decode_ms": 950.0,
+                    "decode_tok_s": 66.3158,
+                    "dflash2_used": True,
+                    "dflash2_rounds": 10,
+                    "dflash2_avg_accepted": 6.3,
+                },
+            ],
+        }
+        summary_out.write_text(json.dumps(sample_summary), encoding="utf-8")
+        bs_file = parse_batch_summary("", summary_out)
+        assert bs_file["ok"] is True and bs_file["reps"] == 3, bs_file
+        assert abs(bs_file["load_s"] - 5.42) < 1e-6
+        assert abs(bs_file["gpu_gb"] - 19.25) < 1e-6
+        assert abs(bs_file["c1_decode_tok_s"] - 66.3158) < 1e-4
+        assert abs(bs_file["prefill_tok_s"] - 3600.0) < 1e-4
+        expected_acc = (12 * 5.25 + 8 * 7.875 + 10 * 6.3) / 30.0
+        assert abs(bs_file["avg_accepted_len"] - expected_acc) < 1e-6, bs_file
+        assert bs_file["dflash2_rounds"] == 30
+
+        # Stdout fallback when file does not exist
+        bs_stdout = parse_batch_summary(json.dumps(sample_summary), td_path / "missing.json")
+        assert bs_stdout["ok"] is True and bs_stdout["reps"] == 3
+        assert abs(bs_stdout["avg_accepted_len"] - expected_acc) < 1e-6
+
+        # Interleaved A/B verdict wired directly to parsed batch summaries
+        ctl_a_leg = dict(bs_file, c1_decode_tok_s=64.0, prefill_tok_s=3580.0, mem_peak_gib=24.0)
+        cand_leg = dict(bs_file, c1_decode_tok_s=66.3, prefill_tok_s=3600.0, mem_peak_gib=24.2)
+        ctl_b_leg = dict(bs_file, c1_decode_tok_s=64.5, prefill_tok_s=3610.0, mem_peak_gib=24.1)
+        ab_batch = evaluate_ab_verdict(ctl_a_leg, cand_leg, ctl_b_leg)
+        assert ab_batch["verdict"] == "PASS" and ab_batch["beats_both"], ab_batch
 
     parsed = parse_engine_output(
         "load_s: 3.1200\ngpu_gb: 18.4500\nprefill_tokens: 128\nprefill_ms: 40.0\n"
@@ -666,7 +1010,7 @@ def run_self_test() -> int:
     assert parsed["prefill_tokens"] == 128 and parsed["decode_tokens"] == 64
     assert parsed["generated_token_ids"] == [10, 20, 30]
 
-    # 4. FP64 KL & top-1 evaluator
+    # 6. FP64 KL & top-1 evaluator
     ev_same = compute_kl_and_top1_fp64([1.0, 3.0, -2.0], [1.0, 3.0, -2.0])
     assert ev_same["finite"] and ev_same["kl"] < 1e-12 and ev_same["top1_match"]
     ev_diff = compute_kl_and_top1_fp64([1.0, 3.0, -2.0], [3.5, 1.0, -2.0])
@@ -674,7 +1018,11 @@ def run_self_test() -> int:
     ev_nan = compute_kl_and_top1_fp64([1.0, 2.0], [float("nan"), 2.0])
     assert not ev_nan["finite"]
 
-    print("bench/glimmer/harness.py --self-test PASSED (A/B verdict, panel, CLI, parser, KL OK).", flush=True)
+    print(
+        "bench/glimmer/harness.py --self-test PASSED "
+        "(batch-cases manifest, summary parser, A/B verdict, panel, CLI, KL OK).",
+        flush=True,
+    )
     return 0
 
 

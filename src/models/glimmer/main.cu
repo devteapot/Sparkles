@@ -8,6 +8,7 @@
 
 #include "glimmer_config.h"
 #include "glimmer_tokenizer.h"
+#include "sparkles_json.h"
 
 #include <cuda_runtime.h>
 
@@ -259,8 +260,399 @@ void print_usage(const char* prog) {
         "  --eval-positions <csv>    Prompt token positions for --dump-logits\n"
         "  --dump-logits <bin>       Save FP32 logits [num_eval, vocab] (or [vocab]) to binary file\n"
         "  --debug-layers            Emit per-layer hidden-state L2/RMS/max-abs/head4 debug probes\n"
-        "  --bench-json <path>       Write structured benchmark & memory telemetry JSON\n",
+        "  --bench-json <path>       Write structured benchmark & memory telemetry JSON\n"
+        "  --batch-cases <json>      Load model once and run all cases from JSON manifest\n",
         prog);
+}
+
+struct BatchCaseSpec {
+    std::string           name;
+    std::vector<int32_t>  token_ids;
+    std::string           prompt;
+    bool                  has_token_ids     = false;
+    bool                  raw_prompt        = false;
+    uint32_t              max_tokens        = 64u;
+    GlimmerSamplingParams sp{};
+    uint32_t              logprobs_top_k    = 20u;
+    std::string           dump_logprobs;
+    std::string           dump_tokens;
+    std::vector<uint32_t> eval_positions;
+    std::string           dump_logits;
+    bool                  prefill_only      = false;
+    bool                  no_dflash2        = false;
+    bool                  no_lm_head_q2     = false;
+    uint32_t              dflash2_draft_len = 0u;
+    bool                  ignore_eos        = false;
+
+    bool needs_no_q2() const {
+        return no_lm_head_q2 || !dump_logprobs.empty() || !dump_logits.empty() || !eval_positions.empty();
+    }
+};
+
+struct BatchCaseResult {
+    std::string name;
+    size_t      prompt_tokens        = 0u;
+    size_t      generated_tokens     = 0u;
+    uint32_t    decode_tokens        = 0u;
+    double      prefill_ms           = 0.0;
+    double      prefill_tok_s        = 0.0;
+    double      decode_ms            = 0.0;
+    double      decode_tok_s         = 0.0;
+    bool        dflash2_used         = false;
+    uint64_t    dflash2_rounds       = 0ull;
+    uint64_t    dflash2_drafted      = 0ull;
+    uint64_t    dflash2_accepted     = 0ull;
+    double      dflash2_avg_accepted = 0.0;
+    double      dflash2_draft_ms     = 0.0;
+    double      dflash2_verify_ms    = 0.0;
+    bool        prefill_only         = false;
+    uint64_t    q2_fallbacks         = 0ull;
+};
+
+struct GlimmerEngineGuard {
+    GlimmerEngine* eng = nullptr;
+    ~GlimmerEngineGuard() {
+        if (eng) {
+            glimmer_engine_unload_dflash2(eng);
+            glimmer_engine_free(eng);
+        }
+    }
+};
+
+double safe_json_num(double v) {
+    return std::isfinite(v) ? v : 0.0;
+}
+
+bool parse_batch_cases_file(
+    const std::string& path,
+    bool default_raw_prompt,
+    uint32_t default_max_tokens,
+    const GlimmerSamplingParams& default_sp,
+    uint32_t default_logprobs_top_k,
+    std::string& out_summary_path,
+    std::vector<BatchCaseSpec>& out_cases,
+    std::string& err)
+{
+    out_summary_path.clear();
+    out_cases.clear();
+
+    std::ifstream ifs(path);
+    if (!ifs) {
+        err = "failed to open batch cases file: " + path;
+        return false;
+    }
+    std::ostringstream buf;
+    buf << ifs.rdbuf();
+    const std::string content = buf.str();
+
+    sparkles::JsonValue root;
+    std::string parse_err;
+    if (!sparkles::JsonParser::parse(content, root, &parse_err)) {
+        err = "JSON parse error in " + path + ": " + parse_err;
+        return false;
+    }
+    if (!root.is_object()) {
+        err = "batch cases root must be a JSON object";
+        return false;
+    }
+
+    out_summary_path = root.str_or("summary_out", "");
+
+    const sparkles::JsonValue* cases_val = root.get("cases");
+    if (!cases_val || !cases_val->is_array() || cases_val->arr.empty()) {
+        err = "batch cases JSON must contain a non-empty 'cases' array";
+        return false;
+    }
+
+    out_cases.reserve(cases_val->arr.size());
+    for (size_t i = 0u; i < cases_val->arr.size(); ++i) {
+        const sparkles::JsonValue& item = cases_val->arr[i];
+        if (!item.is_object()) {
+            err = "cases[" + std::to_string(i) + "] must be a JSON object";
+            return false;
+        }
+
+        BatchCaseSpec c{};
+        c.name           = item.str_or("name", "case_" + std::to_string(i));
+        c.raw_prompt     = item.bool_or("raw_prompt", default_raw_prompt);
+        c.max_tokens     = default_max_tokens;
+        c.sp             = default_sp;
+        c.logprobs_top_k = default_logprobs_top_k;
+        c.dump_logprobs  = item.str_or("dump_logprobs", "");
+        c.dump_tokens    = item.str_or("dump_tokens", "");
+        c.dump_logits    = item.str_or("dump_logits", "");
+        c.prefill_only   = item.bool_or("prefill_only", false);
+        c.no_dflash2     = item.bool_or("no_dflash", false) || item.bool_or("no_dflash2", false);
+        c.no_lm_head_q2  = item.bool_or("no_lm_head_q2", false);
+        c.ignore_eos     = item.bool_or("ignore_eos", false);
+
+        if (const auto* v = item.get("max_tokens")) {
+            int64_t iv = 0;
+            if (!v->try_int64(iv) || iv < 0) {
+                err = "cases[" + std::to_string(i) + "] ('" + c.name + "') has invalid max_tokens";
+                return false;
+            }
+            c.max_tokens = (uint32_t)iv;
+        }
+
+        if (const auto* vg = item.get("greedy"); vg && vg->is_bool() && vg->bval) {
+            c.sp.temperature = 0.0f;
+            c.sp.min_p       = 0.0f;
+            c.sp.top_p       = 1.0f;
+            c.sp.top_k       = 0u;
+        }
+
+        const auto* vt_temp = item.get("temp");
+        const auto* vt_full = item.get("temperature");
+        double tv = 0.0;
+        if (vt_temp && vt_temp->try_double(tv)) {
+            c.sp.temperature = (float)tv;
+        }
+        if (vt_full && vt_full->try_double(tv)) {
+            if (tv > 0.0 || !vt_temp || c.sp.temperature == 0.0f) {
+                c.sp.temperature = (float)tv;
+            }
+        }
+        if (const auto* v = item.get("top_k")) {
+            int64_t iv = 0;
+            if (!v->try_int64(iv) || iv < 0) {
+                err = "cases[" + std::to_string(i) + "] ('" + c.name + "') has invalid top_k";
+                return false;
+            }
+            c.sp.top_k = (uint32_t)iv;
+        }
+        if (const auto* v = item.get("top_p")) {
+            double dv = 0.0;
+            if (v->try_double(dv)) c.sp.top_p = (float)dv;
+        }
+        if (const auto* v = item.get("min_p")) {
+            double dv = 0.0;
+            if (v->try_double(dv)) c.sp.min_p = (float)dv;
+        }
+        if (const auto* v = item.get("presence_penalty")) {
+            double dv = 0.0;
+            if (v->try_double(dv)) c.sp.presence_penalty = (float)dv;
+        }
+        if (const auto* v = item.get("seed")) {
+            uint64_t uv = 0ull;
+            int64_t iv = 0;
+            if (v->try_uint64(uv)) {
+                c.sp.seed = uv;
+            } else if (v->try_int64(iv)) {
+                c.sp.seed = (uint64_t)iv;
+            }
+        }
+        if (const auto* v = item.get("logprobs_top_k")) {
+            int64_t iv = 0;
+            if (v->try_int64(iv)) {
+                if (iv < 1) iv = 1;
+                if (iv > 64) iv = 64;
+                c.logprobs_top_k = (uint32_t)iv;
+            }
+        }
+        if (const auto* v = item.get("dflash2_draft_len")) {
+            int64_t iv = 0;
+            if (!v->try_int64(iv) || iv < 0 || iv > 15) {
+                err = "cases[" + std::to_string(i) + "] ('" + c.name + "') has invalid dflash2_draft_len (expected 0..15)";
+                return false;
+            }
+            c.dflash2_draft_len = (uint32_t)iv;
+        }
+        if (const auto* v = item.get("eval_positions")) {
+            if (v->is_array()) {
+                c.eval_positions.reserve(v->arr.size());
+                for (const auto& elem : v->arr) {
+                    int64_t iv = 0;
+                    if (!elem.try_int64(iv) || iv < 0) {
+                        err = "cases[" + std::to_string(i) + "] ('" + c.name + "') has invalid eval_positions entry";
+                        return false;
+                    }
+                    c.eval_positions.push_back((uint32_t)iv);
+                }
+            } else if (v->is_string() && !v->sval.empty()) {
+                c.eval_positions = parse_csv_u32(v->sval);
+            }
+        }
+
+        if (const auto* v = item.get("token_ids"); v && v->is_array() && !v->arr.empty()) {
+            c.has_token_ids = true;
+            c.token_ids.reserve(v->arr.size());
+            for (const auto& elem : v->arr) {
+                int64_t iv = 0;
+                if (!elem.try_int64(iv)) {
+                    err = "cases[" + std::to_string(i) + "] ('" + c.name + "') has invalid token_ids entry";
+                    return false;
+                }
+                c.token_ids.push_back((int32_t)iv);
+            }
+        } else if (const auto* vp = item.get("prompt"); vp && vp->is_string()) {
+            c.prompt = vp->sval;
+        } else {
+            err = "cases[" + std::to_string(i) + "] ('" + c.name + "') must provide non-empty token_ids or prompt";
+            return false;
+        }
+
+        out_cases.push_back(std::move(c));
+    }
+
+    return true;
+}
+
+std::vector<int32_t> tokenize_prompt_text(
+    const sparkles::GlimmerTokenizer& tok,
+    const GlimmerModelConfig& cfg,
+    const std::string& prompt,
+    bool raw_prompt)
+{
+    std::vector<int32_t> ids;
+    if (raw_prompt) {
+        if (cfg.bos_token_id >= 0) {
+            ids.push_back(cfg.bos_token_id);
+        }
+        auto enc = tok.encode(prompt);
+        ids.insert(ids.end(), enc.begin(), enc.end());
+    } else {
+        sparkles::ChatMessage user_msg{};
+        user_msg.role    = "user";
+        user_msg.content = prompt;
+        ids = tok.apply_chat_template({user_msg}).token_ids;
+    }
+    return ids;
+}
+
+bool write_tokens_file(const std::string& path, const std::vector<int32_t>& generated) {
+    FILE* tf = std::fopen(path.c_str(), "w");
+    if (!tf) return false;
+    for (size_t i = 0u; i < generated.size(); ++i) {
+        std::fprintf(tf, "%s%d", i ? " " : "", generated[i]);
+    }
+    if (!generated.empty()) std::fprintf(tf, "\n");
+    const bool ok = (std::ferror(tf) == 0);
+    std::fclose(tf);
+    return ok;
+}
+
+bool dump_case_logprobs(
+    GlimmerEngine* eng,
+    const GlimmerModelConfig* cfg,
+    const sparkles::GlimmerTokenizer& tok,
+    bool tok_loaded,
+    const std::string& dump_logprobs_path,
+    uint32_t logprobs_top_k,
+    const std::vector<int32_t>& prompt_ids,
+    const std::vector<int32_t>& generated)
+{
+    std::vector<GlimmerLogprobStep> lp_steps;
+    if (!generated.empty()) {
+        std::vector<int32_t> full_seq;
+        full_seq.reserve(prompt_ids.size() + generated.size() - 1u);
+        full_seq.insert(full_seq.end(), prompt_ids.begin(), prompt_ids.end());
+        for (size_t i = 0u; i + 1u < generated.size(); ++i) {
+            full_seq.push_back(generated[i]);
+        }
+        std::vector<uint32_t> lp_eval_pos(generated.size());
+        const uint32_t base_pos = (uint32_t)(prompt_ids.size() - 1u);
+        for (size_t i = 0u; i < generated.size(); ++i) {
+            lp_eval_pos[i] = base_pos + (uint32_t)i;
+        }
+        std::vector<float> lp_logits((size_t)generated.size() * cfg->vocab_size, 0.0f);
+        glimmer_engine_set_debug_layers(eng, false);
+        if (!glimmer_engine_eval_logits(eng,
+                                        full_seq.data(),
+                                        (uint32_t)full_seq.size(),
+                                        lp_eval_pos.data(),
+                                        (uint32_t)lp_eval_pos.size(),
+                                        lp_logits.data(),
+                                        nullptr,
+                                        false)) {
+            std::fprintf(stderr, "Failed to evaluate per-step logits for --dump-logprobs\n");
+            return false;
+        }
+        lp_steps.reserve(generated.size());
+        for (size_t s = 0u; s < generated.size(); ++s) {
+            const float* row = lp_logits.data() + s * (size_t)cfg->vocab_size;
+            lp_steps.push_back(glimmer_compute_step_logprobs(
+                (uint32_t)s, row, cfg->vocab_size, generated[s], logprobs_top_k));
+        }
+    }
+    std::string gen_text;
+    if (tok_loaded) {
+        gen_text = tok.decode(generated, /*skip_special=*/false);
+    }
+    if (!glimmer_write_logprobs_json(dump_logprobs_path.c_str(),
+                                     "glimmer",
+                                     logprobs_top_k,
+                                     prompt_ids,
+                                     generated,
+                                     gen_text,
+                                     lp_steps)) {
+        std::fprintf(stderr, "Failed to write --dump-logprobs JSON to %s\n", dump_logprobs_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+std::string format_batch_summary_json(
+    GlimmerEngine* eng,
+    double load_s,
+    double warmup_ms,
+    double gpu_gb,
+    double cuda_free_gb,
+    double cuda_total_gb,
+    double uma_avail_gb,
+    double uma_total_gb,
+    const std::vector<BatchCaseResult>& results)
+{
+    std::ostringstream jf;
+    jf << "{\n"
+       << "  \"arch\": \"glimmer\",\n"
+       << "  \"mode\": \"batch_cases\",\n"
+       << "  \"weight_format\": \"" << glimmer_weight_format_name(glimmer_engine_weight_format(eng)) << "\",\n"
+       << "  \"kv_format\": \"" << (glimmer_engine_is_kv_nvfp4(eng) ? "nvfp4_hybrid" : "bf16") << "\",\n"
+       << "  \"tma_prefill\": " << (glimmer_engine_use_tma_prefill(eng) ? "true" : "false") << ",\n"
+       << "  \"lm_head_q2\": " << (glimmer_engine_use_lm_head_q2(eng) ? "true" : "false") << ",\n"
+       << "  \"q2_fallbacks\": " << glimmer_engine_q2_fallback_count(eng) << ",\n"
+       << "  \"dflash2\": " << (glimmer_engine_has_dflash2(eng) ? "true" : "false") << ",\n"
+       << "  \"dflash2_nvfp4\": " << (glimmer_engine_has_dflash2_nvfp4(eng) ? "true" : "false") << ",\n"
+       << "  \"dflash2_draft_len\": " << glimmer_engine_dflash2_draft_len(eng) << ",\n"
+       << "  \"warmup_ms\": " << safe_json_num(warmup_ms) << ",\n"
+       << "  \"lazy_graph_captures\": " << glimmer_engine_lazy_graph_captures(eng) << ",\n"
+       << "  \"load_s\": " << safe_json_num(load_s) << ",\n"
+       << "  \"gpu_gb\": " << safe_json_num(gpu_gb) << ",\n"
+       << "  \"cuda_mem_free_gb\": " << safe_json_num(cuda_free_gb) << ",\n"
+       << "  \"cuda_mem_total_gb\": " << safe_json_num(cuda_total_gb) << ",\n"
+       << "  \"uma_mem_available_gb\": " << safe_json_num(uma_avail_gb) << ",\n"
+       << "  \"uma_mem_total_gb\": " << safe_json_num(uma_total_gb) << ",\n"
+       << "  \"vmm_active\": " << (glimmer_engine_vmm_active(eng) ? "true" : "false") << ",\n"
+       << "  \"vmm_reserved_mb\": " << safe_json_num((double)glimmer_engine_vmm_reserved_bytes(eng) / (1024.0 * 1024.0)) << ",\n"
+       << "  \"vmm_mapped_mb\": " << safe_json_num((double)glimmer_engine_vmm_mapped_bytes(eng) / (1024.0 * 1024.0)) << ",\n"
+       << "  \"num_cases\": " << results.size() << ",\n"
+       << "  \"cases\": [\n";
+    for (size_t i = 0u; i < results.size(); ++i) {
+        const BatchCaseResult& r = results[i];
+        jf << "    {\n"
+           << "      \"name\": \"" << glimmer_json_escape_str(r.name) << "\",\n"
+           << "      \"prompt_tokens\": " << r.prompt_tokens << ",\n"
+           << "      \"generated_tokens\": " << r.generated_tokens << ",\n"
+           << "      \"decode_tokens\": " << r.decode_tokens << ",\n"
+           << "      \"prefill_ms\": " << safe_json_num(r.prefill_ms) << ",\n"
+           << "      \"prefill_tok_s\": " << safe_json_num(r.prefill_tok_s) << ",\n"
+           << "      \"decode_ms\": " << safe_json_num(r.decode_ms) << ",\n"
+           << "      \"decode_tok_s\": " << safe_json_num(r.decode_tok_s) << ",\n"
+           << "      \"dflash2_used\": " << (r.dflash2_used ? "true" : "false") << ",\n"
+           << "      \"dflash2_rounds\": " << r.dflash2_rounds << ",\n"
+           << "      \"dflash2_drafted\": " << r.dflash2_drafted << ",\n"
+           << "      \"dflash2_accepted\": " << r.dflash2_accepted << ",\n"
+           << "      \"dflash2_avg_accepted\": " << safe_json_num(r.dflash2_avg_accepted) << ",\n"
+           << "      \"dflash2_draft_ms\": " << safe_json_num(r.dflash2_draft_ms) << ",\n"
+           << "      \"dflash2_verify_ms\": " << safe_json_num(r.dflash2_verify_ms) << ",\n"
+           << "      \"prefill_only\": " << (r.prefill_only ? "true" : "false") << ",\n"
+           << "      \"q2_fallbacks\": " << r.q2_fallbacks << "\n"
+           << "    }" << ((i + 1u < results.size()) ? "," : "") << "\n";
+    }
+    jf << "  ]\n"
+       << "}\n";
+    return jf.str();
 }
 
 } /* anonymous namespace */
@@ -276,6 +668,7 @@ int main(int argc, char** argv) {
     std::string dump_logprobs_path;
     std::string dump_tokens_path;
     std::string bench_json_path;
+    std::string batch_cases_path;
     bool raw_prompt       = false;
     bool dump_layer_debug = false;
     uint32_t max_tokens     = 64u;
@@ -393,6 +786,8 @@ int main(int argc, char** argv) {
             dump_layer_debug = true;
         } else if (a == "--bench-json") {
             if (!need_arg(bench_json_path)) return 2;
+        } else if (a == "--batch-cases") {
+            if (!need_arg(batch_cases_path)) return 2;
         } else if (a == "--help" || a == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -423,6 +818,399 @@ int main(int argc, char** argv) {
     const std::string tok_src = tok_path.empty() ? model_dir : tok_path;
     const bool tok_loaded = tok.load(tok_src);
 
+    if (!batch_cases_path.empty()) {
+        std::string summary_out_path;
+        std::vector<BatchCaseSpec> batch_cases;
+        std::string batch_err;
+        if (!parse_batch_cases_file(batch_cases_path,
+                                    raw_prompt,
+                                    max_tokens,
+                                    sp,
+                                    logprobs_top_k,
+                                    summary_out_path,
+                                    batch_cases,
+                                    batch_err)) {
+            std::fprintf(stderr, "Failed to parse --batch-cases: %s\n", batch_err.c_str());
+            return 2;
+        }
+
+        size_t max_needed_ctx = (size_t)opts.max_ctx;
+        bool all_need_no_q2   = true;
+        bool all_no_dflash2   = true;
+        for (size_t i = 0u; i < batch_cases.size(); ++i) {
+            BatchCaseSpec& c = batch_cases[i];
+            if (!c.has_token_ids) {
+                if (!tok_loaded) {
+                    std::fprintf(stderr,
+                                 "Failed to load Muse-Glimmer tokenizer from %s (needed by case '%s')\n",
+                                 tok_src.c_str(), c.name.c_str());
+                    return 1;
+                }
+                c.token_ids = tokenize_prompt_text(tok, pre_cfg, c.prompt, c.raw_prompt);
+            }
+            if (c.token_ids.empty()) {
+                std::fprintf(stderr, "Batch case '%s' produced zero prompt tokens\n", c.name.c_str());
+                return 2;
+            }
+            const size_t gen_budget = c.prefill_only ? 0u : (size_t)c.max_tokens;
+            const size_t need_ctx   = c.token_ids.size() + gen_budget + 64u;
+            if (need_ctx > max_needed_ctx) max_needed_ctx = need_ctx;
+            if (!c.needs_no_q2()) all_need_no_q2 = false;
+            if (!c.no_dflash2)    all_no_dflash2 = false;
+        }
+        if (max_needed_ctx > (size_t)opts.max_ctx) {
+            opts.max_ctx = (uint32_t)max_needed_ctx;
+        }
+        /* Q2 lm_head policy for --batch-cases:
+         * - If EVERY case disables Q2 (no_lm_head_q2 or dump_logprobs/dump_logits/eval_positions),
+         *   disable opts.use_lm_head_q2 before glimmer_engine_create so Q2 tables are not built.
+         * - If a batch mixes Q2-enabled and Q2-disabled cases, keep Q2 enabled at creation and
+         *   bypass Q2 per case in decode via presence_reset (when presence_penalty==0 && temp==0,
+         *   which forces glimmer_engine_decode_slots onto the exact full lm_head + d_logits path
+         *   without altering sampling math). */
+        if (all_need_no_q2) {
+            opts.use_lm_head_q2 = false;
+        }
+        if (all_no_dflash2) {
+            opts.enable_dflash2 = false;
+            opts.dflash2_dir.clear();
+        }
+
+        double load_s = 0.0;
+        GlimmerEngineGuard guard{};
+        guard.eng = glimmer_engine_create(model_dir.c_str(), &opts, &load_s);
+        if (!guard.eng) {
+            std::fprintf(stderr, "Failed to create GlimmerEngine from %s\n", model_dir.c_str());
+            return 1;
+        }
+        GlimmerEngine* eng = guard.eng;
+
+        double df2_load_s = 0.0;
+        if (!glimmer_engine_load_dflash2(eng, model_dir.c_str(), &df2_load_s)) {
+            std::fprintf(stderr, "Failed to load DFlash-2 assistant for %s\n", model_dir.c_str());
+            return 1;
+        }
+        load_s += df2_load_s;
+        const GlimmerModelConfig* cfg = glimmer_engine_config(eng);
+
+        auto is_eos = [&](int32_t id) -> bool {
+            if (cfg) {
+                for (int32_t e : cfg->eos_token_ids) {
+                    if (id == e) return true;
+                }
+            }
+            if (tok_loaded && id == tok.eos_id()) return true;
+            return false;
+        };
+
+        double warmup_ms = 0.0;
+        if (!glimmer_engine_warmup_serving_graphs(eng, &warmup_ms)) {
+            std::fprintf(stderr, "[glimmer_engine] warning: serving graph warmup failed; using eager fallback\n");
+        }
+
+        std::fprintf(stderr,
+                     "[glimmer_engine] loaded Muse-Glimmer for batch (%zu cases) "
+                     "(fmt=%s, kv=%s, tma=%s, q2=%s, dflash2=%s(K=%u), graph=%s [%.1fms], "
+                     "H=%u, I=%u, L=%u [swa=%u full=%u], Hq=%u, Hkv=%u, D=%u, V=%u, W=%u) "
+                     "in %.2fs (%.2f GiB GPU)\n",
+                     batch_cases.size(),
+                     glimmer_weight_format_name(glimmer_engine_weight_format(eng)),
+                     glimmer_engine_is_kv_nvfp4(eng) ? "nvfp4_hybrid" : "bf16",
+                     glimmer_engine_use_tma_prefill(eng) ? "on" : "off",
+                     glimmer_engine_use_lm_head_q2(eng) ? "on" : "off",
+                     glimmer_engine_has_dflash2(eng) ? "on" : "off",
+                     glimmer_engine_dflash2_draft_len(eng),
+                     opts.use_cuda_graph ? "on" : "off", warmup_ms,
+                     cfg->hidden_size, cfg->intermediate_size, cfg->num_hidden_layers,
+                     cfg->num_swa_layers(), cfg->num_full_attn_layers(),
+                     cfg->num_attention_heads, cfg->num_key_value_heads, cfg->head_dim,
+                     cfg->vocab_size, cfg->sliding_window,
+                     load_s, glimmer_engine_gpu_allocated_gb(eng));
+
+        std::vector<BatchCaseResult> results;
+        results.reserve(batch_cases.size());
+
+        for (size_t ci = 0u; ci < batch_cases.size(); ++ci) {
+            const BatchCaseSpec& c = batch_cases[ci];
+
+            /* 100% clean full state reset: Full KV pos, SWA ring pos, seen-mask, and DFlash-2 context KV ring */
+            glimmer_engine_reset_session(eng, 0u);
+            if (glimmer_engine_has_dflash2(eng)) {
+                glimmer_engine_dflash2_reset_session(eng, 0u);
+            }
+            glimmer_engine_sync_stream(eng);
+
+            const uint64_t q2_fb_before = glimmer_engine_q2_fallback_count(eng);
+            int32_t next_tok = 0;
+
+            const auto tp0 = std::chrono::steady_clock::now();
+            if (!c.eval_positions.empty() && !c.dump_logits.empty()) {
+                std::vector<float> logits((size_t)c.eval_positions.size() * cfg->vocab_size, 0.0f);
+                if (!glimmer_engine_eval_logits(eng,
+                                                c.token_ids.data(),
+                                                (uint32_t)c.token_ids.size(),
+                                                c.eval_positions.data(),
+                                                (uint32_t)c.eval_positions.size(),
+                                                logits.data(),
+                                                &next_tok,
+                                                dump_layer_debug)) {
+                    std::fprintf(stderr, "glimmer_engine_eval_logits failed in batch case '%s'\n", c.name.c_str());
+                    return 1;
+                }
+                std::ofstream ofs(c.dump_logits, std::ios::binary);
+                if (!ofs) {
+                    std::fprintf(stderr, "Failed to open dump_logits file %s (case '%s')\n",
+                                 c.dump_logits.c_str(), c.name.c_str());
+                    return 1;
+                }
+                ofs.write(reinterpret_cast<const char*>(logits.data()),
+                          (std::streamsize)(logits.size() * sizeof(float)));
+                ofs.close();
+                if (!ofs) {
+                    std::fprintf(stderr, "Failed writing dump_logits file %s (case '%s')\n",
+                                 c.dump_logits.c_str(), c.name.c_str());
+                    return 1;
+                }
+            } else {
+                glimmer_engine_set_debug_layers(eng, dump_layer_debug);
+                GlimmerSamplingParams prefill_sp = c.sp;
+                prefill_sp.presence_reset = true;
+                prefill_sp.counter        = 0ull;
+
+                const uint32_t chunk_cap = std::max(1u, glimmer_engine_prefill_chunk_cap(eng));
+                size_t offset = 0u;
+                while (offset < c.token_ids.size()) {
+                    const uint32_t chunk = (uint32_t)std::min((size_t)chunk_cap, c.token_ids.size() - offset);
+                    const bool is_last   = (offset + (size_t)chunk == c.token_ids.size());
+                    if (!glimmer_engine_prefill_chunk(eng, 0u, c.token_ids.data() + offset, chunk,
+                                                      is_last, &prefill_sp, is_last ? &next_tok : nullptr)) {
+                        std::fprintf(stderr, "Prefill failed at offset %zu in batch case '%s'\n",
+                                     offset, c.name.c_str());
+                        glimmer_engine_set_debug_layers(eng, false);
+                        return 1;
+                    }
+                    offset += (size_t)chunk;
+                }
+                glimmer_engine_set_debug_layers(eng, false);
+                glimmer_engine_sync_stream(eng);
+
+                if (!c.dump_logits.empty()) {
+                    std::vector<float> logits(cfg->vocab_size, 0.0f);
+                    if (!glimmer_engine_get_logits_fp32(eng, 0u, logits.data())) {
+                        std::fprintf(stderr, "Failed to read first-token logits for dump_logits (case '%s')\n",
+                                     c.name.c_str());
+                        return 1;
+                    }
+                    FILE* fp = std::fopen(c.dump_logits.c_str(), "wb");
+                    if (!fp) {
+                        std::fprintf(stderr, "Failed to open dump_logits file %s (case '%s')\n",
+                                     c.dump_logits.c_str(), c.name.c_str());
+                        return 1;
+                    }
+                    const size_t written = std::fwrite(logits.data(), sizeof(float), logits.size(), fp);
+                    std::fclose(fp);
+                    if (written != logits.size()) {
+                        std::fprintf(stderr, "Short write on dump_logits file %s (case '%s')\n",
+                                     c.dump_logits.c_str(), c.name.c_str());
+                        return 1;
+                    }
+                }
+            }
+            const double prefill_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+            const double prefill_s  = prefill_ms * 1e-3;
+
+            std::vector<int32_t> generated;
+            uint32_t decode_steps  = 0u;
+            uint64_t df2_rounds    = 0ull;
+            uint64_t df2_drafted   = 0ull;
+            uint64_t df2_accepted  = 0ull;
+            double   df2_draft_ms  = 0.0;
+            double   df2_verify_ms = 0.0;
+            double   decode_ms     = 0.0;
+            bool     use_dflash2_gen = false;
+
+            if (!c.prefill_only && c.max_tokens > 0u) {
+                generated.push_back(next_tok);
+
+                GlimmerSamplingParams dec_sp = c.sp;
+                dec_sp.presence_reset = false;
+                dec_sp.counter        = 1ull;
+                if (c.needs_no_q2() &&
+                    glimmer_engine_use_lm_head_q2(eng) &&
+                    dec_sp.presence_penalty == 0.0f &&
+                    dec_sp.temperature == 0.0f) {
+                    dec_sp.presence_reset = true;
+                }
+
+                use_dflash2_gen =
+                    glimmer_engine_has_dflash2(eng) &&
+                    !c.no_dflash2 &&
+                    c.dump_logprobs.empty() &&
+                    c.eval_positions.empty() &&
+                    c.dump_logits.empty();
+
+                auto should_stop_eos = [&](int32_t id) -> bool {
+                    return !c.ignore_eos && is_eos(id);
+                };
+
+                const auto td0 = std::chrono::steady_clock::now();
+                if (use_dflash2_gen) {
+                    std::vector<int32_t> emitted;
+                    emitted.reserve(16u);
+                    while (generated.size() < c.max_tokens && !should_stop_eos(next_tok)) {
+                        const uint32_t rem = c.max_tokens - (uint32_t)generated.size();
+                        const uint32_t step_max_emit =
+                            (c.dflash2_draft_len > 0u) ? std::min(rem, c.dflash2_draft_len + 1u) : rem;
+                        uint64_t r_drafted = 0ull, r_accepted = 0ull;
+                        GlimmerSpecTiming timing{};
+                        if (!glimmer_engine_spec_step_slot0(eng, next_tok, step_max_emit, /*allow_block_spec=*/true,
+                                                            emitted, &r_drafted, &r_accepted, &dec_sp,
+                                                            /*ignore_eos=*/c.ignore_eos, &timing)) {
+                            std::fprintf(stderr, "DFlash-2 speculative step failed at step %u in batch case '%s'\n",
+                                         decode_steps, c.name.c_str());
+                            return 1;
+                        }
+                        if (emitted.empty()) break;
+                        if (r_drafted > 0ull) {
+                            df2_rounds    += 1ull;
+                            df2_drafted   += r_drafted;
+                            df2_accepted  += r_accepted;
+                            df2_draft_ms  += timing.draft_ms;
+                            df2_verify_ms += timing.verify_ms;
+                        }
+                        bool hit_eos = false;
+                        for (int32_t out_tok : emitted) {
+                            generated.push_back(out_tok);
+                            ++decode_steps;
+                            dec_sp.counter += 1ull;
+                            next_tok = out_tok;
+                            if (should_stop_eos(out_tok) || generated.size() >= c.max_tokens) {
+                                hit_eos = should_stop_eos(out_tok);
+                                break;
+                            }
+                        }
+                        if (hit_eos) break;
+                    }
+                } else {
+                    while (generated.size() < c.max_tokens && !should_stop_eos(next_tok)) {
+                        const uint32_t slot0 = 0u;
+                        int32_t out_tok = 0;
+                        if (!glimmer_engine_decode_slots(eng, 1u, &slot0, &next_tok, &dec_sp, &out_tok)) {
+                            std::fprintf(stderr, "Decode failed at step %u in batch case '%s'\n",
+                                         decode_steps, c.name.c_str());
+                            return 1;
+                        }
+                        generated.push_back(out_tok);
+                        ++decode_steps;
+                        dec_sp.counter += 1ull;
+                        next_tok = out_tok;
+                    }
+                }
+                glimmer_engine_sync_stream(eng);
+                decode_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            }
+
+            if (!c.dump_tokens.empty()) {
+                if (!write_tokens_file(c.dump_tokens, generated)) {
+                    std::fprintf(stderr, "Failed to write dump_tokens file %s (case '%s')\n",
+                                 c.dump_tokens.c_str(), c.name.c_str());
+                    return 1;
+                }
+            }
+            if (!c.dump_logprobs.empty()) {
+                if (!dump_case_logprobs(eng, cfg, tok, tok_loaded, c.dump_logprobs, c.logprobs_top_k,
+                                        c.token_ids, generated)) {
+                    return 1;
+                }
+            }
+
+            const double decode_s         = decode_ms * 1e-3;
+            const double prefill_tok_s    = (prefill_s > 0.0) ? ((double)c.token_ids.size() / prefill_s) : 0.0;
+            const double decode_tok_s     = (decode_s > 0.0)  ? ((double)decode_steps / decode_s) : 0.0;
+            const double avg_accepted_len = (df2_rounds > 0ull)
+                                                ? ((double)(df2_accepted + df2_rounds) / (double)df2_rounds)
+                                                : 0.0;
+            const uint64_t q2_fb_after    = glimmer_engine_q2_fallback_count(eng);
+
+            BatchCaseResult res{};
+            res.name                 = c.name;
+            res.prompt_tokens        = c.token_ids.size();
+            res.generated_tokens     = generated.size();
+            res.decode_tokens        = decode_steps;
+            res.prefill_ms           = prefill_ms;
+            res.prefill_tok_s        = prefill_tok_s;
+            res.decode_ms            = decode_ms;
+            res.decode_tok_s         = decode_tok_s;
+            res.dflash2_used         = use_dflash2_gen;
+            res.dflash2_rounds       = df2_rounds;
+            res.dflash2_drafted      = df2_drafted;
+            res.dflash2_accepted     = df2_accepted;
+            res.dflash2_avg_accepted = avg_accepted_len;
+            res.dflash2_draft_ms     = df2_draft_ms;
+            res.dflash2_verify_ms    = df2_verify_ms;
+            res.prefill_only         = c.prefill_only;
+            res.q2_fallbacks         = (q2_fb_after >= q2_fb_before) ? (q2_fb_after - q2_fb_before) : 0ull;
+            results.push_back(res);
+
+            if (use_dflash2_gen && df2_rounds > 0ull) {
+                std::fprintf(stderr,
+                             "[glimmer_engine] batch[%zu/%zu] %s: prefill %zu tok (%.1f tok/s) | "
+                             "decode %u tok (%.1f tok/s) | dflash2 rounds=%llu avg_acc=%.3f\n",
+                             ci + 1u, batch_cases.size(), c.name.c_str(),
+                             res.prompt_tokens, res.prefill_tok_s,
+                             res.decode_tokens, res.decode_tok_s,
+                             (unsigned long long)res.dflash2_rounds, res.dflash2_avg_accepted);
+            } else {
+                std::fprintf(stderr,
+                             "[glimmer_engine] batch[%zu/%zu] %s: prefill %zu tok (%.1f tok/s) | "
+                             "decode %u tok (%.1f tok/s)\n",
+                             ci + 1u, batch_cases.size(), c.name.c_str(),
+                             res.prompt_tokens, res.prefill_tok_s,
+                             res.decode_tokens, res.decode_tok_s);
+            }
+        }
+
+        const double gpu_gb = glimmer_engine_gpu_allocated_gb(eng);
+        size_t cuda_free_b = 0u, cuda_total_b = 0u;
+        double cuda_free_gb = 0.0, cuda_total_gb = 0.0;
+        if (cudaMemGetInfo(&cuda_free_b, &cuda_total_b) == cudaSuccess) {
+            cuda_free_gb  = (double)cuda_free_b  / (1024.0 * 1024.0 * 1024.0);
+            cuda_total_gb = (double)cuda_total_b / (1024.0 * 1024.0 * 1024.0);
+        }
+        double uma_total_gb = -1.0, uma_avail_gb = -1.0;
+        read_uma_meminfo_gb(uma_total_gb, uma_avail_gb);
+
+        const std::string summary_json = format_batch_summary_json(
+            eng, load_s, warmup_ms, gpu_gb, cuda_free_gb, cuda_total_gb, uma_avail_gb, uma_total_gb, results);
+
+        auto write_summary_file = [&](const std::string& p) -> bool {
+            std::ofstream jf(p);
+            if (!jf) {
+                std::fprintf(stderr, "Failed to open summary output file %s\n", p.c_str());
+                return false;
+            }
+            jf << summary_json;
+            jf.close();
+            if (!jf) {
+                std::fprintf(stderr, "Failed writing summary output file %s\n", p.c_str());
+                return false;
+            }
+            return true;
+        };
+
+        if (!summary_out_path.empty()) {
+            if (!write_summary_file(summary_out_path)) return 1;
+        }
+        if (!bench_json_path.empty() && bench_json_path != summary_out_path) {
+            if (!write_summary_file(bench_json_path)) return 1;
+        }
+        std::fwrite(summary_json.data(), 1u, summary_json.size(), stdout);
+        std::fflush(stdout);
+        return 0;
+    }
+
     std::vector<int32_t> prompt_ids;
     if (!ids_file.empty()) {
         prompt_ids = read_ids_file(ids_file);
@@ -440,18 +1228,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Failed to load Muse-Glimmer tokenizer from %s\n", tok_src.c_str());
             return 1;
         }
-        if (raw_prompt) {
-            if (pre_cfg.bos_token_id >= 0) {
-                prompt_ids.push_back(pre_cfg.bos_token_id);
-            }
-            auto enc = tok.encode(prompt);
-            prompt_ids.insert(prompt_ids.end(), enc.begin(), enc.end());
-        } else {
-            sparkles::ChatMessage user_msg{};
-            user_msg.role    = "user";
-            user_msg.content = prompt;
-            prompt_ids = tok.apply_chat_template({user_msg}).token_ids;
-        }
+        prompt_ids = tokenize_prompt_text(tok, pre_cfg, prompt, raw_prompt);
     }
 
     if (prompt_ids.empty()) {
@@ -716,66 +1493,18 @@ int main(int argc, char** argv) {
     }
 
     if (!dump_tokens_path.empty()) {
-        FILE* tf = std::fopen(dump_tokens_path.c_str(), "w");
-        if (!tf) {
+        if (!write_tokens_file(dump_tokens_path, generated)) {
             std::fprintf(stderr, "Failed to open --dump-tokens file %s\n", dump_tokens_path.c_str());
+            glimmer_engine_unload_dflash2(eng);
             glimmer_engine_free(eng);
             return 1;
         }
-        for (size_t i = 0u; i < generated.size(); ++i) {
-            std::fprintf(tf, "%s%d", i ? " " : "", generated[i]);
-        }
-        if (!generated.empty()) std::fprintf(tf, "\n");
-        std::fclose(tf);
     }
 
     if (!dump_logprobs_path.empty()) {
-        std::vector<GlimmerLogprobStep> lp_steps;
-        if (!generated.empty()) {
-            std::vector<int32_t> full_seq;
-            full_seq.reserve(prompt_ids.size() + generated.size() - 1u);
-            full_seq.insert(full_seq.end(), prompt_ids.begin(), prompt_ids.end());
-            for (size_t i = 0u; i + 1u < generated.size(); ++i) {
-                full_seq.push_back(generated[i]);
-            }
-            std::vector<uint32_t> lp_eval_pos(generated.size());
-            const uint32_t base_pos = (uint32_t)(prompt_ids.size() - 1u);
-            for (size_t i = 0u; i < generated.size(); ++i) {
-                lp_eval_pos[i] = base_pos + (uint32_t)i;
-            }
-            std::vector<float> lp_logits((size_t)generated.size() * cfg->vocab_size, 0.0f);
-            glimmer_engine_set_debug_layers(eng, false);
-            if (!glimmer_engine_eval_logits(eng,
-                                            full_seq.data(),
-                                            (uint32_t)full_seq.size(),
-                                            lp_eval_pos.data(),
-                                            (uint32_t)lp_eval_pos.size(),
-                                            lp_logits.data(),
-                                            nullptr,
-                                            false)) {
-                std::fprintf(stderr, "Failed to evaluate per-step logits for --dump-logprobs\n");
-                glimmer_engine_free(eng);
-                return 1;
-            }
-            lp_steps.reserve(generated.size());
-            for (size_t s = 0u; s < generated.size(); ++s) {
-                const float* row = lp_logits.data() + s * (size_t)cfg->vocab_size;
-                lp_steps.push_back(glimmer_compute_step_logprobs(
-                    (uint32_t)s, row, cfg->vocab_size, generated[s], logprobs_top_k));
-            }
-        }
-        std::string gen_text;
-        if (tok_loaded) {
-            gen_text = tok.decode(generated, /*skip_special=*/false);
-        }
-        if (!glimmer_write_logprobs_json(dump_logprobs_path.c_str(),
-                                         "glimmer",
-                                         logprobs_top_k,
-                                         prompt_ids,
-                                         generated,
-                                         gen_text,
-                                         lp_steps)) {
-            std::fprintf(stderr, "Failed to write --dump-logprobs JSON to %s\n", dump_logprobs_path.c_str());
+        if (!dump_case_logprobs(eng, cfg, tok, tok_loaded, dump_logprobs_path, logprobs_top_k,
+                                prompt_ids, generated)) {
+            glimmer_engine_unload_dflash2(eng);
             glimmer_engine_free(eng);
             return 1;
         }
