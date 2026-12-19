@@ -12,6 +12,7 @@ TEST_BIN         := $(BUILD_DIR)/test_engine_parity
 SERVING_TEST_BIN := $(BUILD_DIR)/test_serving_engine
 VISION_TEST_BIN  := $(BUILD_DIR)/test_qwen4_vision
 IMAGE_TEST_BIN   := $(BUILD_DIR)/test_sparkles_image
+CACHE_PROMPT_TEST_BIN := $(BUILD_DIR)/test_cache_prompt_cpu
 CXX              := g++
 CXXFLAGS         := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Isrc
 
@@ -166,6 +167,9 @@ $(VISION_TEST_BIN): $(BUILD_DIR)/test_qwen4_vision.o $(QWEN4_ENGINE_OBJS) $(QWEN
 $(IMAGE_TEST_BIN): tests/test_sparkles_image.cpp src/core/sparkles_image.h $(CORE_HEADERS) Makefile | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
+$(CACHE_PROMPT_TEST_BIN): tests/test_cache_prompt_cpu.cpp $(BUILD_DIR)/sparkles_scheduler.o src/sparkles_scheduler.h src/sparkles_json.h $(CORE_HEADERS) Makefile | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) tests/test_cache_prompt_cpu.cpp $(BUILD_DIR)/sparkles_scheduler.o -o $@ -lpthread
+
 $(BUILD_DIR)/quant_helper: tools/quant_helper.cu src/models/qwen4/q4gb10_format.h Makefile | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -187,8 +191,9 @@ test-lm-head-q2: $(BUILD_DIR)/test_lm_head_q2
 test-nvfp4-prefill: $(BUILD_DIR)/test_sm121_nvfp4_prefill
 	./$(BUILD_DIR)/test_sm121_nvfp4_prefill
 
-test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) test-opencode-stress-selftest test-cli
+test-cpu: $(IMAGE_TEST_BIN) $(CACHE_PROMPT_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) test-opencode-stress-selftest test-cli
 	./$(IMAGE_TEST_BIN)
+	./$(CACHE_PROMPT_TEST_BIN)
 ifeq ($(ENABLE_M5),1)
 	./$(BUILD_DIR)/test_m5_host
 endif

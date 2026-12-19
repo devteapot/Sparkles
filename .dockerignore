@@ -1,0 +1,20 @@
+# Exclude weights, build artifacts, git metadata, benchmarks, and media from Docker build context.
+models/
+build/
+.git/
+.github/
+.agents/
+bench/
+recordings/
+venv-ref/
+__pycache__/
+*.pyc
+*.q4gb10
+*.bin
+*.safetensors
+*.gguf
+*.svec
+*.skv
+*.mp4
+*.gif
+*.tar.gz

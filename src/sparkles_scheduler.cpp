@@ -1752,9 +1752,9 @@ struct SparklesScheduler::Impl {
         out_slot_hit = ReuseProbeResult{};
         const double now = mono_sec();
 
-        /* Prompt-logprob requests MUST perform a cold full-prompt teacher-forced prefill from pos 0
-         * (zero prefix-cache or live-slot reuse), so skip Tier 1 prefix probing & slot-0 spec affinity. */
-        if (!req.return_prompt_logprobs) {
+        /* Prompt-logprob requests and cache_prompt=false probes MUST perform a cold full-prompt
+         * prefill from pos 0 (zero prefix-cache or live-slot reuse). */
+        if (req.cache_prompt && !req.return_prompt_logprobs) {
             /* Tier 1 (score > 0): IDLE slot with longest live reusable prefix (0 ms restore!) */
             const auto req_sk = req.steering.prefill_cache_key();
             int32_t best_hit_slot = -1;
@@ -1785,7 +1785,9 @@ struct SparklesScheduler::Impl {
                     return best_hit_slot;
                 }
             }
+        }
 
+        if (!req.return_prompt_logprobs) {
             /* Speculative Slot-0 affinity: when no other request is active and no live
              * prefix hit matched above, prefer reusing an IDLE slot 0 (which will be cleanly archived
              * into the prefix cache before reset) over a FREE slot 1..max_batch-1 so solo requests
@@ -1919,7 +1921,8 @@ struct SparklesScheduler::Impl {
                         int64_t score = -(int64_t)i * 64; /* FIFO tie-breaker */
                         if (rp.cached_tokens > 0u) {
                             score += 100000 + (int64_t)std::min<uint32_t>(rp.cached_tokens, 65536u);
-                        } else if (paged_kv && !checkpoints.empty()) {
+                        } else if (cand.spec.cache_prompt && !cand.spec.return_prompt_logprobs &&
+                                   paged_kv && !checkpoints.empty()) {
                             const uint32_t rpages = count_radix_prefix_pages(
                                 cand.spec.prompt_tokens, cand.spec.images,
                                 cand.spec.steering.prefill_cache_key());
@@ -1982,11 +1985,12 @@ struct SparklesScheduler::Impl {
 
         /* Check if HybridPrefixCache (or KvDiskStore) has an even longer hit than the slot_hit.
          * Bypass prefix cache AND live-slot reuse completely when prompt logprobs are requested
-         * so every prompt token [1..P-1] is scored from a clean cold prefill starting at pos 0. */
+         * or cache_prompt=false so prefill runs 100% cold starting at pos 0 (cached_tokens == 0). */
+        const bool allow_prefix_lookup = sp.cache_prompt && !sp.return_prompt_logprobs;
         ReuseProbeResult cp_hit{};
-        std::shared_ptr<CheckpointEntry> best_cp = sp.return_prompt_logprobs
-            ? nullptr
-            : find_best_checkpoint(sp, cp_hit, slot_hit.cached_tokens);
+        std::shared_ptr<CheckpointEntry> best_cp = allow_prefix_lookup
+            ? find_best_checkpoint(sp, cp_hit, slot_hit.cached_tokens)
+            : nullptr;
 
         /* Under speculative serving (greedy OR lossless stochastic DFlash2 / Batched MTP-1), restoring a tiny
          * prefix checkpoint (< 64 tokens, e.g. the 13-token default chat header) that lacks
@@ -2004,7 +2008,7 @@ struct SparklesScheduler::Impl {
         }
 
         const bool use_slot_live =
-            !sp.return_prompt_logprobs &&
+            allow_prefix_lookup &&
             (sl.state == SlotState::IDLE) &&
             (slot_hit.cached_tokens > 0u) &&
             (slot_hit.cached_tokens >= cp_hit.cached_tokens);
@@ -2217,12 +2221,13 @@ struct SparklesScheduler::Impl {
         }
         ActiveRequest& ar = *sl.req;
         const bool stopped_on_eos = (strcmp(finish_reason, "stop") == 0);
+        const bool retain_warm = keep_warm_idle && ar.spec.cache_prompt;
 
         /* Update slot's rendered/visible transcript keys for future turn N+1 reuse!
          * Always recompute fresh so stale keys from earlier turns are never retained. */
         sl.live_rendered.clear();
         sl.live_visible.clear();
-        if (keep_warm_idle && sl.pos > 0u) {
+        if (retain_warm && sl.pos > 0u) {
             if (ar.spec.build_visible_completion) {
                 /* Pass only tokens actually evaluated into sl.live_tokens:
                  * - stopped_on_eos: trailing EOS was NOT evaluated (callback stops at EOS).
@@ -2267,7 +2272,7 @@ struct SparklesScheduler::Impl {
 
         /* If steered decode tokens were written past the prompt boundary, isolate the post-turn
          * live slot & checkpoint key so unsteered follow-ups never inherit steered decode states! */
-        if (keep_warm_idle && ar.spec.steering.is_enabled() &&
+        if (retain_warm && ar.spec.steering.is_enabled() &&
             sl.pos > ar.effective_tokens.size()) {
             SteeringParams tmp_st = ar.spec.steering;
             tmp_st.decode_only = false;
@@ -2279,7 +2284,7 @@ struct SparklesScheduler::Impl {
         if (!backend->steering_vectors().empty()) {
             backend->set_slot_steering(sl.slot_id, -1, 0.0f, 0.0f, false, false);
         }
-        if (keep_warm_idle && sl.pos > 0u) {
+        if (retain_warm && sl.pos > 0u) {
             sl.state = SlotState::IDLE;
             /* Archive completed turn checkpoint when paged KV prefix cache is active */
             if (paged_kv && cfg.max_prefix_checkpoints > 0u && sl.pos >= page_tokens) {
@@ -2305,7 +2310,7 @@ struct SparklesScheduler::Impl {
         uint32_t ckpt_idx_hit   = 0u;
 
         if (paged_kv && cfg.max_prefix_checkpoints > 0u && !ar.visible_hit &&
-            !ar.spec.return_prompt_logprobs && chunk > 0u) {
+            ar.spec.cache_prompt && !ar.spec.return_prompt_logprobs && chunk > 0u) {
             /* 1. Turn-boundary anchor (<|im_start|>user / assistant) */
             if (ar.next_ckpt_idx < ar.spec.turn_checkpoints.size()) {
                 const uint32_t anchor = ar.spec.turn_checkpoints[ar.next_ckpt_idx];

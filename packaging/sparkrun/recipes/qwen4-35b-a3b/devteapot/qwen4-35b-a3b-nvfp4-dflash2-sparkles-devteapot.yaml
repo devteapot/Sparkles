@@ -1,0 +1,74 @@
+# Qwen4-35B-A3B (Q4GB10 H2 NVFP4 + DFlash2) · 1x DGX Spark (GB10, sm_121a)
+# Uses pre-quantized checkpoint files from carlid/Sparkles alongside tokenizer assets
+# from Qwen/Qwen4-35B-A3B and the RadixArk/Qwen4-35B-A3B-Dflash2 block drafter.
+#
+# Runtime note: upstream sparkrun requires a registered RuntimePlugin for `runtime: sparkles`.
+# Until the `sparkles` plugin lands in spark-arena/sparkrun (or is installed via `sparkrun plugins add`),
+# solo testing can override `-o runtime=tokenary` (whose solo path renders `command:` verbatim) or launch
+# the container directly with `docker run`.
+recipe_version: "2"
+model: carlid/Sparkles
+runtime: sparkles
+container: ghcr.io/devteapot/sparkles:sm121a-cu135
+min_nodes: 1
+max_nodes: 1
+
+distribution_config:
+  additional_models:
+    - Qwen/Qwen4-35B-A3B
+    - RadixArk/Qwen4-35B-A3B-Dflash2
+
+metadata:
+  description: >-
+    Qwen4-35B-A3B on 1x DGX Spark GB10 using Sparkles Q4GB10 H2 NVFP4 weights,
+    FP8 PLE, NVFP4 KV cache, FP8 indexer, BF16 GDN state, and Leviathan DFlash2
+    NVFP4 speculative decoding.
+  maintainer: devteapot
+  source: https://github.com/devteapot/Sparkles
+  base_model: Qwen/Qwen4-35B-A3B
+  model_params: 35B
+  model_dtype: nvfp4
+  quantization: nvfp4
+  kv_dtype: nvfp4
+  model_vram: 50.9
+  hardware: DGX-Spark-SM121
+  native_apis: [chat_completions, completions, responses, messages]
+
+defaults:
+  host: 0.0.0.0
+  port: 8000
+  served_model_name: Qwen4-35B-A3B
+  tensor_parallel: 1
+  max_model_len: 1048576
+  max_num_seqs: 32
+  checkpoint_file: qwen4_recipe_b_plus_h2.q4gb10
+  ple_fp8_file: qwen4_ple_fp8.bin
+
+env:
+  MODEL_PATH: "{launch.model_path}"
+  HF_HUB_CACHE: "/root/.cache/huggingface/hub"
+
+command: |
+  TOK_DIR="$(ls -1d "$HF_HUB_CACHE"/models--Qwen--Qwen4-35B-A3B/snapshots/* | head -n 1)" && \
+  DFLASH_DIR="$(ls -1d "$HF_HUB_CACHE"/models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/* | head -n 1)" && \
+  sparkles_server \
+    --arch qwen4 \
+    --model "$MODEL_PATH/{checkpoint_file}" \
+    --ple-fp8-file "$MODEL_PATH/{ple_fp8_file}" \
+    --tokenizer-dir "$TOK_DIR" \
+    --dflash2 "$DFLASH_DIR" \
+    --model-name {served_model_name} \
+    --host {host} \
+    --port {port} \
+    --max-batch {max_num_seqs} \
+    --max-ctx {max_model_len}
+
+benchmark:
+  framework: llama-benchy
+  tokenizer: Qwen/Qwen4-35B-A3B
+  args:
+    pp: [2048]
+    tg: [128]
+    concurrency: [1, 2, 5, 10]
+    prefix_caching: true
+    runs: 3

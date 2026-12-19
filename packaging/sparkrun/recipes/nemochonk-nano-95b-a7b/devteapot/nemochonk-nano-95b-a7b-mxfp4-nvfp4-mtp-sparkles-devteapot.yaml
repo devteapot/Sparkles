@@ -1,0 +1,61 @@
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) · 1x DGX Spark (GB10, sm_121a)
+# Sparkles native CUDA 13.5 backend with MXFP4 experts + R5 NVFP4 dense projections + MTP/suffix.
+#
+# Runtime note: upstream sparkrun requires a registered RuntimePlugin for `runtime: sparkles`.
+# Until the `sparkles` plugin lands in spark-arena/sparkrun (or is installed via `sparkrun plugins add`),
+# solo testing can override `-o runtime=tokenary` (whose solo path renders `command:` verbatim) or launch
+# the container directly with `docker run`.
+recipe_version: "2"
+model: mistralai/NemoChonk-Nano-95B-A7B-Preview
+runtime: sparkles
+container: ghcr.io/devteapot/sparkles:sm121a-cu135
+min_nodes: 1
+max_nodes: 1
+
+metadata:
+  description: >-
+    Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on 1x DGX Spark GB10 using Sparkles
+    with MXFP4 experts, R5 NVFP4 dense mode (--dense-mode nvfp4), FP8 KV and DSA indexer,
+    2-stage Q2 greedy lm_head, and adaptive MTP plus suffix speculation.
+  maintainer: devteapot
+  source: https://github.com/devteapot/Sparkles
+  model_params: 95B
+  model_dtype: mxfp4
+  quantization: mxfp4-nvfp4
+  kv_dtype: fp8
+  model_vram: 53.8
+  hardware: DGX-Spark-SM121
+  native_apis: [chat_completions, completions, responses, messages]
+
+defaults:
+  host: 0.0.0.0
+  port: 8000
+  served_model_name: NemoChonk-Nano-95B-A7B-Preview
+  tensor_parallel: 1
+  max_model_len: 1048576
+  max_num_seqs: 32
+  dense_mode: nvfp4
+
+env:
+  MODEL_PATH: "{launch.model_path}"
+
+command: |
+  sparkles_server \
+    --arch m5 \
+    --model "$MODEL_PATH" \
+    --model-name {served_model_name} \
+    --host {host} \
+    --port {port} \
+    --max-batch {max_num_seqs} \
+    --max-ctx {max_model_len} \
+    --dense-mode {dense_mode}
+
+benchmark:
+  framework: llama-benchy
+  tokenizer: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  args:
+    pp: [2048]
+    tg: [128]
+    concurrency: [1, 2, 5, 10]
+    prefix_caching: true
+    runs: 3

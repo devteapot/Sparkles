@@ -1,0 +1,62 @@
+# Inkling-2-Mini (FP8 KV + INT8 dense + DSpark NVFP4) · 1x DGX Spark (GB10, sm_121a)
+# Sparkles native CUDA 13.5 backend for thinkingmachines/Inkling-2-Mini.
+#
+# Runtime note: upstream sparkrun requires a registered RuntimePlugin for `runtime: sparkles`.
+# Until the `sparkles` plugin lands in spark-arena/sparkrun (or is installed via `sparkrun plugins add`),
+# solo testing can override `-o runtime=tokenary` (whose solo path renders `command:` verbatim) or launch
+# the container directly with `docker run`.
+recipe_version: "2"
+model: thinkingmachines/Inkling-2-Mini
+runtime: sparkles
+container: ghcr.io/devteapot/sparkles:sm121a-cu135
+min_nodes: 1
+max_nodes: 1
+
+metadata:
+  description: >-
+    Inkling-2-Mini (30B-A3B looped hybrid SWA/Full MoE) on 1x DGX Spark GB10 using
+    Sparkles with NVFP4 MoE experts, INT8 dense projections, 1M VMM FP8 KV cache,
+    and Leviathan DSpark NVFP4 speculative decoding.
+  maintainer: devteapot
+  source: https://github.com/devteapot/Sparkles
+  model_params: 30B
+  model_dtype: nvfp4
+  quantization: nvfp4
+  kv_dtype: fp8
+  model_vram: 20.4
+  hardware: DGX-Spark-SM121
+  native_apis: [chat_completions, completions, responses, messages]
+
+defaults:
+  host: 0.0.0.0
+  port: 8000
+  served_model_name: Inkling-2-Mini
+  tensor_parallel: 1
+  max_model_len: 1048576
+  max_num_seqs: 32
+
+env:
+  MODEL_PATH: "{launch.model_path}"
+
+command: |
+  sparkles_server \
+    --arch inkling2 \
+    --model "$MODEL_PATH" \
+    --model-name {served_model_name} \
+    --host {host} \
+    --port {port} \
+    --max-batch {max_num_seqs} \
+    --max-ctx {max_model_len} \
+    --dense-int8 \
+    --kv-fp8 \
+    --dspark-nvfp4
+
+benchmark:
+  framework: llama-benchy
+  tokenizer: thinkingmachines/Inkling-2-Mini
+  args:
+    pp: [2048]
+    tg: [128]
+    concurrency: [1, 2, 5, 10]
+    prefix_caching: true
+    runs: 3

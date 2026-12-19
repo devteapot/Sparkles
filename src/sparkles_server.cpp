@@ -2622,6 +2622,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     spec.steering          = steer_p;
     spec.start_in_think    = rendered.thinking_prefilled_open;
     spec.ignore_eos        = body.bool_or("ignore_eos", false);
+    spec.cache_prompt      = body.bool_or("cache_prompt", true);
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -2910,7 +2911,8 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
         return;
     }
 
-    spec.ignore_eos = body.bool_or("ignore_eos", false);
+    spec.ignore_eos   = body.bool_or("ignore_eos", false);
+    spec.cache_prompt = body.bool_or("cache_prompt", true);
     const bool stream = body.bool_or("stream", false);
     const bool echo   = body.bool_or("echo", false);
     const std::string req_model = body.str_or("model", ctx.model_name);

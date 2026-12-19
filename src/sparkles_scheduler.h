@@ -131,6 +131,7 @@ struct RequestSpec {
     SteeringParams           steering{};
     bool                     start_in_think = false;
     bool                     ignore_eos = false;
+    bool                     cache_prompt = true;
     bool                     return_prompt_logprobs = false;
     bool                     return_gen_logprobs    = false;
 
