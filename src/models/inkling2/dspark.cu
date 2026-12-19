@@ -58,10 +58,10 @@ static constexpr float    kAttnLog2eInvSqrtD = 0.12751737124034358f; /* log2(e) 
 static constexpr float    kAttnLn2           = 0.6931471805599453f;  /* ln(2) */
 
 static inline size_t dspark_vmm_chunk_for_bytes(size_t bytes) {
-    /* Pick 2 MiB / 4 MiB chunk size matching GB10 hardware VMM granularity.
+    /* Pick 2 MiB chunk size matching GB10 hardware VMM granularity so sparse
+     * per-slot range mapping commits only ~2 MiB per slab for short prompts.
      * Slabs < 4 MiB pass 4 MiB so VmmSlab transparently falls back to cudaMalloc
      * (zero 2 MiB rounding waste on tiny scale slabs at small max_ctx). */
-    if (bytes >= (256ULL << 20)) return (4ULL << 20);
     if (bytes >= (4ULL << 20))   return (2ULL << 20);
     return (4ULL << 20);
 }
@@ -741,8 +741,50 @@ struct SafeTensorFile {
     uint64_t data_base = 0;
     std::unordered_map<std::string, SafeTensorEntry> entries;
 
+    static bool keep_page_cache_enabled() {
+        static const bool keep = []() {
+            const char* env = std::getenv("SPARKLES_INKLING2_KEEP_PAGE_CACHE");
+            return env && env[0] == '1';
+        }();
+        return keep;
+    }
+
+    void evict_page_cache_range(uint64_t file_offset, uint64_t nbytes) const {
+#if defined(POSIX_FADV_DONTNEED)
+        if (keep_page_cache_enabled() || fd < 0 || nbytes < 65536ull) return;
+        static const uint64_t kPageSize = []() -> uint64_t {
+            long ps = ::sysconf(_SC_PAGESIZE);
+            return (ps > 0) ? (uint64_t)ps : 4096ull;
+        }();
+        const uint64_t start = (file_offset + kPageSize - 1ull) & ~(kPageSize - 1ull);
+        const uint64_t end   = (file_offset + nbytes) & ~(kPageSize - 1ull);
+        if (end > start) {
+            (void)::posix_fadvise(fd, (off_t)start, (off_t)(end - start), POSIX_FADV_DONTNEED);
+        }
+#else
+        (void)file_offset;
+        (void)nbytes;
+#endif
+    }
+
+    void evict_page_cache() const {
+#if defined(POSIX_FADV_DONTNEED)
+        if (!keep_page_cache_enabled() && fd >= 0) {
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#endif
+    }
+
+    void close_file() {
+        if (fd >= 0) {
+            evict_page_cache();
+            ::close(fd);
+            fd = -1;
+        }
+    }
+
     ~SafeTensorFile() {
-        if (fd >= 0) ::close(fd);
+        close_file();
     }
 
     bool open_file(const std::string& path) {
@@ -816,6 +858,7 @@ struct SafeTensorFile {
             if (r <= 0) return false;
             done += (uint64_t)r;
         }
+        evict_page_cache_range(off0, nb);
         return true;
     }
 };
@@ -9133,12 +9176,12 @@ struct DSparkState {
     DSparkDraftSampleCfg* d_sample_cfgs     = nullptr; /* [max_slots] */
     bool                  draft_dists_dirty = false;
 
-    /* Zero-lcuda VMM Layer-1 full KV tracking (lock-free O(1) fast path) */
-    mutable std::mutex                vmm_mu;
-    mutable std::atomic<uint64_t>     vmm_mapped_tokens{0ull};
-    mutable std::atomic<uint64_t>     gpu_bytes_vmm_delta{0ull};
-    bool                              vmm_active         = false;
-    uint64_t                          vmm_reserved_bytes = 0ull;
+    /* Zero-lcuda VMM Layer-1 full KV tracking (lock-free O(1) per-slot fast path) */
+    mutable std::mutex                          vmm_mu;
+    std::unique_ptr<std::atomic<uint32_t>[]>    vmm_slot_mapped_pos;
+    mutable std::atomic<uint64_t>               gpu_bytes_vmm_delta{0ull};
+    bool                                        vmm_active         = false;
+    uint64_t                                    vmm_reserved_bytes = 0ull;
 
     /* Chained 2-Step (K_ver = 16) fixed-address output: [anchor, d0..d14] */
     int32_t* d_chained16_out = nullptr;
@@ -10499,6 +10542,10 @@ DSparkState* dspark_load_batched_ex(
     st->kv_fp8 = kv_fp8;
     st->max_ctx = std::max<uint32_t>(max_ctx, 1024u);
     st->max_slots = std::max<uint32_t>(max_slots, 1u);
+    st->vmm_slot_mapped_pos = std::make_unique<std::atomic<uint32_t>[]>(st->max_slots);
+    for (uint32_t s = 0u; s < st->max_slots; ++s) {
+        st->vmm_slot_mapped_pos[s].store(0u, std::memory_order_relaxed);
+    }
     st->cublas = cublas;
     st->d_target_embed = d_target_embed;
     st->d_target_embed_norm = d_target_embed_norm;
@@ -10752,6 +10799,8 @@ DSparkState* dspark_load_batched_ex(
             return nullptr;
         }
     }
+    /* Evict mtp.safetensors from Linux page cache immediately after all weights are uploaded. */
+    sf.close_file();
 
     /* 6. Prepare U_draft in rank order (borrow target_unembed only on identity fallback in BF16;
      *    permute/quantize on load otherwise) */
@@ -11041,19 +11090,21 @@ DSparkLeviathanEnvConfig dspark_get_leviathan_env_config() {
     return dspark_leviathan_env_cached();
 }
 
-static bool dspark_ensure_slab_mapped(
+static bool dspark_ensure_slab_range_mapped(
     const DSparkState* st,
     sparkles::VmmSlab& slab,
-    size_t required_bytes,
+    size_t offset_bytes,
+    size_t len_bytes,
     cudaStream_t stream)
 {
-    if (!slab.using_vmm()) return true;
+    if (!slab.using_vmm() || len_bytes == 0u) return true;
+    const size_t res = slab.reserved();
+    if (offset_bytes >= res) return false;
+    const size_t clamped_len = std::min(len_bytes, res - offset_bytes);
     const size_t before = slab.mapped();
-    if (required_bytes <= before) return true;
-    const size_t clamped = std::min(required_bytes, slab.reserved());
-    if (!slab.ensure_mapped(clamped, stream)) {
-        fprintf(stderr, "[dspark] VMM demand map failed (required=%zu, reserved=%zu)\n",
-                clamped, slab.reserved());
+    if (!slab.ensure_range_mapped(offset_bytes, clamped_len, stream)) {
+        fprintf(stderr, "[dspark] VMM sparse demand map failed (off=%zu, len=%zu, reserved=%zu)\n",
+                offset_bytes, clamped_len, res);
         return false;
     }
     const size_t after = slab.mapped();
@@ -11071,19 +11122,19 @@ bool dspark_ensure_kv_mapped(
 {
     if (!st) return false;
     if (!st->vmm_active) return true;
-    if (slot >= st->max_slots) return false;
+    if (slot >= st->max_slots || !st->vmm_slot_mapped_pos) return false;
     const uint32_t kv_slots = st->max_ctx;
     const uint32_t eff_pos  = std::min<uint32_t>(pos_end, kv_slots);
     if (eff_pos == 0u) return true;
 
-    const uint64_t req_tokens = (uint64_t)slot * (uint64_t)kv_slots + (uint64_t)eff_pos;
-    /* Lock-free O(1) fast path: single atomic acquire load + compare in steady state. */
-    if (req_tokens <= st->vmm_mapped_tokens.load(std::memory_order_acquire)) {
+    /* Lock-free O(1) per-slot fast path: single atomic acquire load + compare in steady state. */
+    if (eff_pos <= st->vmm_slot_mapped_pos[slot].load(std::memory_order_acquire)) {
         return true;
     }
 
     std::lock_guard<std::mutex> lk(st->vmm_mu);
-    if (req_tokens <= st->vmm_mapped_tokens.load(std::memory_order_relaxed)) {
+    const uint32_t cur_pos = st->vmm_slot_mapped_pos[slot].load(std::memory_order_relaxed);
+    if (eff_pos <= cur_pos) {
         return true;
     }
     if (stream != nullptr) {
@@ -11096,29 +11147,34 @@ bool dspark_ensure_kv_mapped(
     }
 
     const DSparkConfig& c = st->cfg;
-    const uint64_t kv_dim = c.kv_dim();
-    const uint64_t Hkv    = c.num_kv_heads;
+    const uint64_t kv_dim      = c.kv_dim();
+    const uint64_t Hkv         = c.num_kv_heads;
+    const uint64_t tok_off     = (uint64_t)slot * (uint64_t)kv_slots + (uint64_t)cur_pos;
+    const uint64_t tok_len     = (uint64_t)(eff_pos - cur_pos);
     for (uint32_t l = 0u; l < DSPARK_NUM_LAYERS; ++l) {
         DSparkLayerWeights& lw = st->layers[l];
         if (lw.is_local) continue;
         if (lw.kv_fp8) {
-            const size_t fp8_req   = (size_t)(req_tokens * kv_dim);
-            const size_t scale_req = (size_t)(req_tokens * Hkv * 4ull * sizeof(__half));
-            if (!dspark_ensure_slab_mapped(st, lw.k_vmm,  fp8_req,   stream) ||
-                !dspark_ensure_slab_mapped(st, lw.v_vmm,  fp8_req,   stream) ||
-                !dspark_ensure_slab_mapped(st, lw.ks_vmm, scale_req, stream) ||
-                !dspark_ensure_slab_mapped(st, lw.vs_vmm, scale_req, stream)) {
+            const size_t fp8_off   = (size_t)(tok_off * kv_dim);
+            const size_t fp8_len   = (size_t)(tok_len * kv_dim);
+            const size_t scale_off = (size_t)(tok_off * Hkv * 4ull * sizeof(__half));
+            const size_t scale_len = (size_t)(tok_len * Hkv * 4ull * sizeof(__half));
+            if (!dspark_ensure_slab_range_mapped(st, lw.k_vmm,  fp8_off,   fp8_len,   stream) ||
+                !dspark_ensure_slab_range_mapped(st, lw.v_vmm,  fp8_off,   fp8_len,   stream) ||
+                !dspark_ensure_slab_range_mapped(st, lw.ks_vmm, scale_off, scale_len, stream) ||
+                !dspark_ensure_slab_range_mapped(st, lw.vs_vmm, scale_off, scale_len, stream)) {
                 return false;
             }
         } else {
-            const size_t bf16_req = (size_t)(req_tokens * kv_dim * sizeof(__nv_bfloat16));
-            if (!dspark_ensure_slab_mapped(st, lw.k_vmm, bf16_req, stream) ||
-                !dspark_ensure_slab_mapped(st, lw.v_vmm, bf16_req, stream)) {
+            const size_t bf16_off = (size_t)(tok_off * kv_dim * sizeof(__nv_bfloat16));
+            const size_t bf16_len = (size_t)(tok_len * kv_dim * sizeof(__nv_bfloat16));
+            if (!dspark_ensure_slab_range_mapped(st, lw.k_vmm, bf16_off, bf16_len, stream) ||
+                !dspark_ensure_slab_range_mapped(st, lw.v_vmm, bf16_off, bf16_len, stream)) {
                 return false;
             }
         }
     }
-    st->vmm_mapped_tokens.store(req_tokens, std::memory_order_release);
+    st->vmm_slot_mapped_pos[slot].store(eff_pos, std::memory_order_release);
     return true;
 }
 
@@ -11562,7 +11618,7 @@ bool dspark_draft_block_batch(
         st, B, DSPARK_NUM_DRAFT, slot_ids, anchor_tokens, start_positions, d_out_draft_tokens_stride8, stream);
 }
 
-size_t dspark_snapshot_bytes(const DSparkState* st) {
+size_t dspark_snapshot_bytes_for_pos(const DSparkState* st, uint32_t pos) {
     if (!st) return 0u;
     const uint32_t H      = st->cfg.hidden_size;
     const uint32_t kv_dim = st->cfg.kv_dim();
@@ -11570,11 +11626,12 @@ size_t dspark_snapshot_bytes(const DSparkState* st) {
     size_t total = 0u;
     for (uint32_t l = 0u; l < DSPARK_NUM_LAYERS; ++l) {
         const DSparkLayerWeights& lw = st->layers[l];
+        const size_t valid_rows = (size_t)std::min<uint32_t>(pos, lw.kv_slots);
         if (lw.kv_fp8) {
-            total += 2u * (size_t)lw.kv_slots * (size_t)kv_dim;
-            total += 2u * (size_t)lw.kv_slots * (size_t)Hkv * 4u * sizeof(__half);
+            total += 2u * valid_rows * (size_t)kv_dim;
+            total += 2u * valid_rows * (size_t)Hkv * 4u * sizeof(__half);
         } else {
-            total += 2u * (size_t)lw.kv_slots * (size_t)kv_dim * sizeof(__nv_bfloat16);
+            total += 2u * valid_rows * (size_t)kv_dim * sizeof(__nv_bfloat16);
         }
     }
     total += (size_t)H * sizeof(__nv_bfloat16);
@@ -11582,14 +11639,19 @@ size_t dspark_snapshot_bytes(const DSparkState* st) {
     return total;
 }
 
-bool dspark_save_slot_snapshot(
+bool dspark_save_slot_snapshot_pos(
     const DSparkState* st,
     uint32_t slot,
+    uint32_t pos,
     void* dst_buf,
     cudaStream_t stream)
 {
     if (!st || slot >= st->max_slots || !dst_buf) return false;
-    if (!dspark_ensure_kv_mapped(const_cast<DSparkState*>(st), slot, st->max_ctx, stream)) return false;
+    const uint32_t full_rows = std::min<uint32_t>(pos, st->max_ctx);
+    if (full_rows > 0u &&
+        !dspark_ensure_kv_mapped(const_cast<DSparkState*>(st), slot, full_rows, stream)) {
+        return false;
+    }
     const uint32_t H      = st->cfg.hidden_size;
     const uint32_t kv_dim = st->cfg.kv_dim();
     const uint32_t Hkv    = st->cfg.num_kv_heads;
@@ -11597,31 +11659,34 @@ bool dspark_save_slot_snapshot(
 
     for (uint32_t l = 0u; l < DSPARK_NUM_LAYERS; ++l) {
         const DSparkLayerWeights& lw = st->layers[l];
+        const size_t valid_rows = (size_t)std::min<uint32_t>(pos, lw.kv_slots);
+        if (valid_rows == 0u) continue;
         if (lw.kv_fp8) {
-            const size_t fp8_bytes   = (size_t)lw.kv_slots * (size_t)kv_dim;
-            const size_t scale_elems = (size_t)lw.kv_slots * (size_t)Hkv * 4u;
-            const size_t scale_bytes = scale_elems * sizeof(__half);
-            if (cudaMemcpyAsync(dst, lw.k_cache_fp8 + (size_t)slot * fp8_bytes, fp8_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            const size_t slot_fp8_bytes   = (size_t)lw.kv_slots * (size_t)kv_dim;
+            const size_t copy_fp8_bytes   = valid_rows * (size_t)kv_dim;
+            const size_t slot_scale_elems = (size_t)lw.kv_slots * (size_t)Hkv * 4u;
+            const size_t copy_scale_bytes = valid_rows * (size_t)Hkv * 4u * sizeof(__half);
+            if (cudaMemcpyAsync(dst, lw.k_cache_fp8 + (size_t)slot * slot_fp8_bytes, copy_fp8_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            dst += fp8_bytes;
-            if (cudaMemcpyAsync(dst, lw.v_cache_fp8 + (size_t)slot * fp8_bytes, fp8_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            dst += copy_fp8_bytes;
+            if (cudaMemcpyAsync(dst, lw.v_cache_fp8 + (size_t)slot * slot_fp8_bytes, copy_fp8_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            dst += fp8_bytes;
-            if (cudaMemcpyAsync(dst, lw.k_scale + (size_t)slot * scale_elems, scale_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            dst += copy_fp8_bytes;
+            if (cudaMemcpyAsync(dst, lw.k_scale + (size_t)slot * slot_scale_elems, copy_scale_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            dst += scale_bytes;
-            if (cudaMemcpyAsync(dst, lw.v_scale + (size_t)slot * scale_elems, scale_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            dst += copy_scale_bytes;
+            if (cudaMemcpyAsync(dst, lw.v_scale + (size_t)slot * slot_scale_elems, copy_scale_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            dst += scale_bytes;
+            dst += copy_scale_bytes;
         } else {
             const size_t slot_elems = (size_t)lw.kv_slots * (size_t)kv_dim;
-            const size_t bytes      = slot_elems * sizeof(__nv_bfloat16);
-            if (cudaMemcpyAsync(dst, lw.k_cache + (size_t)slot * slot_elems, bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            const size_t copy_bytes = valid_rows * (size_t)kv_dim * sizeof(__nv_bfloat16);
+            if (cudaMemcpyAsync(dst, lw.k_cache + (size_t)slot * slot_elems, copy_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            dst += bytes;
-            if (cudaMemcpyAsync(dst, lw.v_cache + (size_t)slot * slot_elems, bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            dst += copy_bytes;
+            if (cudaMemcpyAsync(dst, lw.v_cache + (size_t)slot * slot_elems, copy_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            dst += bytes;
+            dst += copy_bytes;
         }
     }
 
@@ -11635,15 +11700,22 @@ bool dspark_save_slot_snapshot(
     return true;
 }
 
-bool dspark_restore_slot_snapshot(
+bool dspark_restore_slot_snapshot_pos(
     DSparkState* st,
     uint32_t slot,
+    uint32_t saved_pos,
     const void* src_buf,
     int32_t restored_pos,
     cudaStream_t stream)
 {
     if (!st || slot >= st->max_slots || !src_buf) return false;
-    if (!dspark_ensure_kv_mapped(st, slot, st->max_ctx, stream)) return false;
+    if (restored_pos > 0 && (uint32_t)restored_pos > saved_pos && saved_pos < st->max_ctx) {
+        return false;
+    }
+    const uint32_t full_rows = std::min<uint32_t>(saved_pos, st->max_ctx);
+    if (full_rows > 0u && !dspark_ensure_kv_mapped(st, slot, full_rows, stream)) {
+        return false;
+    }
     const uint32_t H      = st->cfg.hidden_size;
     const uint32_t kv_dim = st->cfg.kv_dim();
     const uint32_t Hkv    = st->cfg.num_kv_heads;
@@ -11651,31 +11723,34 @@ bool dspark_restore_slot_snapshot(
 
     for (uint32_t l = 0u; l < DSPARK_NUM_LAYERS; ++l) {
         const DSparkLayerWeights& lw = st->layers[l];
+        const size_t valid_rows = (size_t)std::min<uint32_t>(saved_pos, lw.kv_slots);
+        if (valid_rows == 0u) continue;
         if (lw.kv_fp8) {
-            const size_t fp8_bytes   = (size_t)lw.kv_slots * (size_t)kv_dim;
-            const size_t scale_elems = (size_t)lw.kv_slots * (size_t)Hkv * 4u;
-            const size_t scale_bytes = scale_elems * sizeof(__half);
-            if (cudaMemcpyAsync(lw.k_cache_fp8 + (size_t)slot * fp8_bytes, src, fp8_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            const size_t slot_fp8_bytes   = (size_t)lw.kv_slots * (size_t)kv_dim;
+            const size_t copy_fp8_bytes   = valid_rows * (size_t)kv_dim;
+            const size_t slot_scale_elems = (size_t)lw.kv_slots * (size_t)Hkv * 4u;
+            const size_t copy_scale_bytes = valid_rows * (size_t)Hkv * 4u * sizeof(__half);
+            if (cudaMemcpyAsync(lw.k_cache_fp8 + (size_t)slot * slot_fp8_bytes, src, copy_fp8_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            src += fp8_bytes;
-            if (cudaMemcpyAsync(lw.v_cache_fp8 + (size_t)slot * fp8_bytes, src, fp8_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            src += copy_fp8_bytes;
+            if (cudaMemcpyAsync(lw.v_cache_fp8 + (size_t)slot * slot_fp8_bytes, src, copy_fp8_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            src += fp8_bytes;
-            if (cudaMemcpyAsync(lw.k_scale + (size_t)slot * scale_elems, src, scale_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            src += copy_fp8_bytes;
+            if (cudaMemcpyAsync(lw.k_scale + (size_t)slot * slot_scale_elems, src, copy_scale_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            src += scale_bytes;
-            if (cudaMemcpyAsync(lw.v_scale + (size_t)slot * scale_elems, src, scale_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            src += copy_scale_bytes;
+            if (cudaMemcpyAsync(lw.v_scale + (size_t)slot * slot_scale_elems, src, copy_scale_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            src += scale_bytes;
+            src += copy_scale_bytes;
         } else {
             const size_t slot_elems = (size_t)lw.kv_slots * (size_t)kv_dim;
-            const size_t bytes      = slot_elems * sizeof(__nv_bfloat16);
-            if (cudaMemcpyAsync(lw.k_cache + (size_t)slot * slot_elems, src, bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            const size_t copy_bytes = valid_rows * (size_t)kv_dim * sizeof(__nv_bfloat16);
+            if (cudaMemcpyAsync(lw.k_cache + (size_t)slot * slot_elems, src, copy_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            src += bytes;
-            if (cudaMemcpyAsync(lw.v_cache + (size_t)slot * slot_elems, src, bytes, cudaMemcpyDefault, stream) != cudaSuccess)
+            src += copy_bytes;
+            if (cudaMemcpyAsync(lw.v_cache + (size_t)slot * slot_elems, src, copy_bytes, cudaMemcpyDefault, stream) != cudaSuccess)
                 return false;
-            src += bytes;
+            src += copy_bytes;
         }
     }
 
@@ -11691,6 +11766,31 @@ bool dspark_restore_slot_snapshot(
         dspark_set_pos_kernel<<<1, 32, 0, stream>>>(st->d_params + slot, restored_pos);
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+size_t dspark_snapshot_bytes(const DSparkState* st) {
+    return st ? dspark_snapshot_bytes_for_pos(st, st->max_ctx) : 0u;
+}
+
+bool dspark_save_slot_snapshot(
+    const DSparkState* st,
+    uint32_t slot,
+    void* dst_buf,
+    cudaStream_t stream)
+{
+    if (!st) return false;
+    return dspark_save_slot_snapshot_pos(st, slot, st->max_ctx, dst_buf, stream);
+}
+
+bool dspark_restore_slot_snapshot(
+    DSparkState* st,
+    uint32_t slot,
+    const void* src_buf,
+    int32_t restored_pos,
+    cudaStream_t stream)
+{
+    if (!st) return false;
+    return dspark_restore_slot_snapshot_pos(st, slot, st->max_ctx, src_buf, restored_pos, stream);
 }
 
 
