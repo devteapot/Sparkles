@@ -16,15 +16,6 @@
 namespace sparkles {
 namespace m5 {
 
-/* Defined in kernels_prefill.cu (cuBLASLt BF16/MXFP8/FP8/FP4 Tensor Core prefill). */
-bool try_launch_linear_bf16_prefill_tc(
-    const __nv_bfloat16* X,
-    const M5LinearWeight& W,
-    __nv_bfloat16* Y,
-    uint32_t T,
-    bool accumulate,
-    cudaStream_t stream);
-
 namespace {
 
 /* ============================================================================
@@ -8555,6 +8546,10 @@ void launch_linear_bf16_relu2(
 {
     if (T == 0u || W.rows == 0u || W.cols == 0u) return;
     if (T >= 64u) {
+        if (relu2_clamp > 0.0f &&
+            try_launch_linear_bf16_prefill_tc(X, W, Y, T, false, stream, relu2_clamp)) {
+            return;
+        }
         launch_linear_bf16(X, W, Y, T, false, stream);
         launch_clamped_relu2_inplace(Y, T * W.rows, relu2_clamp, stream);
         return;

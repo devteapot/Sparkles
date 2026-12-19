@@ -209,10 +209,10 @@ void launch_linear_bf16(
 /* Fused Linear + Clamped Squared-ReLU projection (accumulate=false, BF16 out):
  *   Y[T, rows] = clamped_relu2(bf16(X[T, cols] @ W[rows, cols]^T), relu2_clamp)
  * Fuses clamped ReLU^2 directly into the linear epilogue for T <= 63 (all decode T=1..32
- * and verify T=2..32 CUDA Graphs, plus eager T < 8 and NVFP4 T <= 63), eliminating 32
- * kernel launches + 32 intermediate BF16 round-trips per step on Mistral 5 Nano while
- * preserving 0-ULP bit-exact BF16 rounding semantics. For T >= 64 (prefill) or eager
- * prefill Tensor Core dispatch, delegates cleanly to launch_linear_bf16 + launch_clamped_relu2_inplace. */
+ * and verify T=2..32 CUDA Graphs, plus eager T < 8 and NVFP4 T <= 63) AND directly into the
+ * SM121 MXFP8 / NVFP4 Early-TMA prefill epilogues for T >= 64 (when relu2_clamp > 0),
+ * eliminating 32 kernel launches + 32 intermediate BF16 round-trips per step on Mistral 5 Nano
+ * while preserving 0-ULP bit-exact BF16 rounding semantics. */
 void launch_linear_bf16_relu2(
     const __nv_bfloat16* X,
     const M5LinearWeight& W,
@@ -220,6 +220,19 @@ void launch_linear_bf16_relu2(
     uint32_t T,
     float relu2_clamp,
     cudaStream_t stream);
+
+/* SM121 Tensor Core prefill linear dispatcher (kernels_prefill.cu).
+ * When relu2_clamp > 0.0f and accumulate == false, fuses Clamped ReLU^2 directly into
+ * MXFP8 / NVFP4 Early-TMA epilogues (0-ULP bit-exact to linear -> BF16 -> launch_clamped_relu2_inplace)
+ * and cleanly falls back to launch_clamped_relu2_inplace on non-TMA formats/paths. */
+bool try_launch_linear_bf16_prefill_tc(
+    const __nv_bfloat16* X,
+    const M5LinearWeight& W,
+    __nv_bfloat16* Y,
+    uint32_t T,
+    bool accumulate,
+    cudaStream_t stream,
+    float relu2_clamp = 0.0f);
 
 /* Fused dual-weight BF16 projection sharing one x_in read (DSA indexer wk + weights_proj):
  *   Y_k[T, W_k.rows] = X[T, cols] @ W_k^T
