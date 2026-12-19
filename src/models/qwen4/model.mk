@@ -73,7 +73,7 @@ $(QWEN4_BUILD)/qwen4_vision.o: $(QWEN4_DIR)/qwen4_vision.cu $(QWEN4_DIR)/qwen4_v
 $(QWEN4_BUILD)/qwen4_engine.o: $(QWEN4_DIR)/qwen4_engine.cu $(QWEN4_HOST_HEADERS) Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
-$(QWEN4_BUILD)/main.o: $(QWEN4_DIR)/main.cu src/core/sparkles_types.h $(QWEN4_DIR)/q4gb10_format.h $(QWEN4_DIR)/qwen4_config.h $(QWEN4_DIR)/qwen4_tokenizer.h Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
+$(QWEN4_BUILD)/main.o: $(QWEN4_DIR)/main.cu src/core/sparkles_types.h src/core/batch_cases.h src/sparkles_json.h $(QWEN4_DIR)/q4gb10_format.h $(QWEN4_DIR)/qwen4_config.h $(QWEN4_DIR)/qwen4_tokenizer.h $(QWEN4_DIR)/qwen4_bpe.h Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
 $(QWEN4_BUILD)/qwen4_bpe.o: $(QWEN4_DIR)/qwen4_bpe.cpp $(QWEN4_TOKENIZER_HEADERS) Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
@@ -82,5 +82,5 @@ $(QWEN4_BUILD)/qwen4_bpe.o: $(QWEN4_DIR)/qwen4_bpe.cpp $(QWEN4_TOKENIZER_HEADERS
 $(QWEN4_BUILD)/qwen4_backend.o: $(QWEN4_DIR)/qwen4_backend.cpp $(QWEN4_ADAPTER_HEADERS) Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
 	$(CXX) $(CXXFLAGS) $(QWEN4_INC) -c $< -o $@
 
-$(ENGINE): $(QWEN4_ENGINE_OBJS) $(QWEN4_BUILD)/main.o
+$(ENGINE): $(QWEN4_ENGINE_OBJS) $(QWEN4_TOKENIZER_OBJS) $(QWEN4_BUILD)/main.o
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)

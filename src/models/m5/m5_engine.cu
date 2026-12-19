@@ -2491,6 +2491,11 @@ bool     m5_engine_has_sdsa(const M5Engine* eng)          { return eng && eng->c
 M5WeightFormat m5_engine_expert_format(const M5Engine* eng) { return eng ? eng->expert_format : M5_WEIGHT_BF16; }
 bool     m5_engine_has_mtp(const M5Engine* eng)           { return eng && eng->mtp && m5_mtp_is_ready(eng->mtp); }
 uint32_t m5_engine_mtp_depth(const M5Engine* eng)         { return m5_engine_has_mtp(eng) ? m5_mtp_depth(eng->mtp) : 0u; }
+void     m5_engine_set_runtime_mtp_depth(M5Engine* eng, uint32_t depth) {
+    if (eng && eng->mtp && m5_mtp_is_ready(eng->mtp)) {
+        m5_mtp_set_runtime_depth(eng->mtp, depth);
+    }
+}
 /* M5 executes its own GB10-calibrated per-B adaptive depth controller inside m5_mtp.cu
  * using per-slot accept_ema, so disable the scheduler's Qwen4-prior BatchMtpAdaptiveState
  * (avoiding wasted kd=2 warmup cycles on B=2 and s1 EMA pollution from B>=5 AR waves). */
@@ -2504,6 +2509,9 @@ void m5_engine_mtp_depth_hist(const M5Engine* eng, uint64_t out_hist[8]) {
     if (m5_engine_has_mtp(eng)) m5_mtp_get_depth_hist(eng->mtp, out_hist);
 }
 bool     m5_engine_use_suffix(const M5Engine* eng)        { return eng && eng->opts.use_suffix; }
+void     m5_engine_set_use_suffix(M5Engine* eng, bool enabled) {
+    if (eng) eng->opts.use_suffix = enabled;
+}
 bool     m5_engine_has_vision(const M5Engine* eng)        { return eng && eng->vision && m5_vision_is_ready(eng->vision); }
 bool     m5_engine_vision_is_fp8(const M5Engine* eng)     { return m5_engine_has_vision(eng) && m5_vision_is_fp8(eng->vision); }
 bool m5_engine_ensure_graph_resources(M5Engine* eng) {

@@ -136,6 +136,7 @@ bool                inkling2_engine_q2_lm_head_enabled(const Inkling2Engine* eng
 uint64_t            inkling2_engine_q2_lm_head_fallbacks(const Inkling2Engine* eng);
 bool                inkling2_engine_has_dspark(const Inkling2Engine* eng);
 bool                inkling2_engine_use_suffix(const Inkling2Engine* eng);
+void                inkling2_engine_set_use_suffix(Inkling2Engine* eng, bool enabled);
 Inkling2DSparkQuant    inkling2_engine_dspark_quant(const Inkling2Engine* eng);
 bool                   inkling2_engine_dspark_kv_fp8(const Inkling2Engine* eng);
 const char*            inkling2_dspark_quant_name(Inkling2DSparkQuant q);

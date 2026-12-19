@@ -34,8 +34,9 @@ using namespace sparkles::m5;
 
 struct M5MtpModule {
     bool     ready            = false;
-    uint32_t max_depth        = 3u;
-    bool     adaptive         = true;
+    uint32_t max_depth           = 3u;
+    uint32_t allocated_max_depth = 3u;
+    bool     adaptive            = true;
     bool     disable_shortcut = false;
     bool     kv_fp8           = false;
     bool     idx_fp8          = false;
@@ -9847,8 +9848,9 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
 
     M5MtpModule* mtp = new M5MtpModule();
     const M5ModelConfig& c = eng->cfg;
-    mtp->max_depth        = std::min(max_depth, M5_MTP_MAX_DEPTH);
-    mtp->adaptive         = adaptive;
+    mtp->max_depth           = std::min(max_depth, M5_MTP_MAX_DEPTH);
+    mtp->allocated_max_depth = mtp->max_depth;
+    mtp->adaptive            = adaptive;
     mtp->disable_shortcut = c.moe_shortcut_disable_mtp;
     mtp->max_batch        = eng->opts.max_batch;
     mtp->max_ctx          = eng->opts.max_ctx;
@@ -10740,6 +10742,10 @@ void m5_mtp_note_ar_decode_slots(M5MtpModule* mtp, uint32_t B,
 
 bool           m5_mtp_is_ready(const M5MtpModule* mtp)      { return mtp && mtp->ready; }
 uint32_t       m5_mtp_depth(const M5MtpModule* mtp)         { return (mtp && mtp->ready) ? mtp->max_depth : 0u; }
+void           m5_mtp_set_runtime_depth(M5MtpModule* mtp, uint32_t depth) {
+    if (!mtp || !mtp->ready) return;
+    mtp->max_depth = std::min(depth, mtp->allocated_max_depth);
+}
 bool           m5_mtp_is_adaptive(const M5MtpModule* mtp)   { return mtp && mtp->ready && mtp->adaptive; }
 void           m5_mtp_get_depth_hist(const M5MtpModule* mtp, uint64_t out_hist[8]) {
     if (!out_hist) return;
@@ -11039,6 +11045,7 @@ void m5_mtp_reset_slot(M5MtpModule* mtp, uint32_t sess) {
     mtp->b1_d7_cooldown[sess]   = 0u;
     mtp->b1_d7_backoff[sess]    = 6u;
     mtp->b1_stepdown_cap[sess]  = M5_MTP_MAX_DEPTH;
+    if (sess == 0u) mtp->ar_probe_cnt = 0u;
     mtp_release_slot_lane(mtp, sess);
     /* Never touch unmapped VmmSlab KV/indexer pages on reset: 0-based rel_pos guarantees
      * every position read in [0..rel_pos] is freshly written before attention reads it! */
@@ -11092,6 +11099,7 @@ bool m5_mtp_restore_slot_state(M5MtpModule* mtp, uint32_t sess,
     mtp->b1_d7_cooldown[sess]   = 0u;
     mtp->b1_d7_backoff[sess]    = 6u;
     mtp->b1_stepdown_cap[sess]  = M5_MTP_MAX_DEPTH;
+    if (sess == 0u) mtp->ar_probe_cnt = 0u;
     mtp_release_slot_lane(mtp, sess);
     return true;
 }

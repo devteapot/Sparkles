@@ -326,6 +326,21 @@ void qwen4_engine_free(Qwen4Engine* eng);
 void qwen4_engine_reset(Qwen4Engine* eng);
 void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess);
 
+/* Runtime per-case sampling & speculation overrides for load-once --batch-cases mode. */
+struct Qwen4CaseRuntimeState {
+    bool     greedy        = true;
+    float    temperature   = 0.0f;
+    float    top_p         = 1.0f;
+    float    min_p         = 0.0f;
+    uint32_t top_k         = 0u;
+    uint64_t seed          = 42ull;
+    uint32_t mtp_depth     = 0u;
+    bool     allow_dflash2 = true;
+    bool     allow_suffix  = false;
+};
+Qwen4CaseRuntimeState qwen4_engine_get_case_runtime_state(const Qwen4Engine* eng);
+void                  qwen4_engine_set_case_runtime_state(Qwen4Engine* eng, const Qwen4CaseRuntimeState& state);
+
 const Qwen4Config& qwen4_engine_config(const Qwen4Engine* eng);
 uint32_t qwen4_engine_pos(const Qwen4Engine* eng);
 uint32_t qwen4_engine_session_pos(const Qwen4Engine* eng, uint32_t sess);

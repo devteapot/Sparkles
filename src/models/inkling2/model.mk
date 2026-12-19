@@ -87,7 +87,7 @@ $(INK2_BUILD)/inkling2_lm_head_q2.o: $(INK2_DIR)/inkling2_lm_head_q2.cu $(INK2_Q
 $(INK2_BUILD)/inkling2_engine.o: $(INK2_DIR)/inkling2_engine.cu $(INK2_HOST_HEADERS) Makefile $(INK2_MK) | $(INK2_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(INK2_INC) -c $< -o $@
 
-$(INK2_BUILD)/main.o: $(INK2_DIR)/main.cu $(INK2_HOST_HEADERS) $(INK2_DIR)/inkling2_tokenizer.h Makefile $(INK2_MK) | $(INK2_BUILD)
+$(INK2_BUILD)/main.o: $(INK2_DIR)/main.cu $(INK2_HOST_HEADERS) src/core/batch_cases.h $(INK2_DIR)/inkling2_tokenizer.h Makefile $(INK2_MK) | $(INK2_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(INK2_INC) -c $< -o $@
 
 $(INK2_BUILD)/inkling2_tokenizer.o: $(INK2_DIR)/inkling2_tokenizer.cpp $(INK2_TOKENIZER_HEADERS) Makefile $(INK2_MK) | $(INK2_BUILD)
