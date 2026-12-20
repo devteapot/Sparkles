@@ -131,7 +131,7 @@ struct GlimmerModelConfig {
 struct GlimmerRuntimeOptions {
     uint32_t            max_batch        = 1u;
     uint32_t            max_ctx          = 16384u;
-    uint32_t            prefill_chunk    = 1024u;
+    uint32_t            prefill_chunk    = 512u;
     bool                paged_kv         = true;
     uint32_t            kv_pool_pages    = 0u;
     bool                use_cuda_graph   = true;

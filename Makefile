@@ -256,12 +256,18 @@ test-m5: $(BUILD_DIR)/test_m5_host $(BUILD_DIR)/test_m5_parity $(M5_ENGINE) $(SE
 	  $(PYTHON) tests/test_m5_reference.py --out-dir "$${M5_TMP}" && \
 	  ./$(BUILD_DIR)/test_m5_parity "$${M5_TMP}"
 
-test-glimmer: $(BUILD_DIR)/test_glimmer_host $(GLIMMER_ENGINE) $(SERVER)
+test-glimmer: $(BUILD_DIR)/test_glimmer_host $(BUILD_DIR)/test_glimmer_parity $(GLIMMER_ENGINE) $(SERVER)
 	./$(BUILD_DIR)/test_glimmer_host
+	@GLIMMER_TMP="$$(mktemp -d /tmp/sparkles_glimmer_parity_XXXXXX)"; \
+	  trap 'rm -rf "$${GLIMMER_TMP}"' EXIT; \
+	  $(PYTHON) tests/test_glimmer_reference.py --out-dir "$${GLIMMER_TMP}" && \
+	  ./$(BUILD_DIR)/test_glimmer_parity "$${GLIMMER_TMP}"
 
 test-vision: $(SERVER)
 ifeq ($(ARCH),inkling2)
 	$(PYTHON) tests/test_inkling2_vision_e2e.py --server-bin $(SERVER) --model $(INKLING2_MODEL)
+else ifeq ($(ARCH),glimmer)
+	$(PYTHON) tests/test_glimmer_vision_e2e.py --server-bin $(SERVER) --model $(GLIMMER_MODEL)
 else
 	$(PYTHON) tests/test_vision_server_e2e.py
 endif

@@ -579,7 +579,20 @@ GlimmerEngine* glimmer_engine_create(const char* model_dir,
     if (opts_in) eng->opts = *opts_in;
     if (eng->opts.max_batch == 0u)     eng->opts.max_batch = 1u;
     if (eng->opts.max_ctx == 0u)       eng->opts.max_ctx = 4096u;
-    if (eng->opts.prefill_chunk == 0u) eng->opts.prefill_chunk = 1024u;
+    if (eng->opts.prefill_chunk == 0u) eng->opts.prefill_chunk = 512u;
+    {
+        /* Dense 30B Early-TMA prefill peaks at ~512 tokens on GB10 (~34W/63C) and
+         * keeps scratch VRAM bounded. Cap default server/CLI chunks to 512 unless
+         * explicitly raised via SPARKLES_GLIMMER_MAX_PREFILL_CHUNK. */
+        uint32_t max_chunk_cap = 512u;
+        if (const char* env_cap = std::getenv("SPARKLES_GLIMMER_MAX_PREFILL_CHUNK")) {
+            const unsigned long v = std::strtoul(env_cap, nullptr, 10);
+            if (v >= 64ul && v <= 4096ul) max_chunk_cap = static_cast<uint32_t>(v);
+        }
+        if (eng->opts.prefill_chunk > max_chunk_cap) {
+            eng->opts.prefill_chunk = max_chunk_cap;
+        }
+    }
 
     std::string err;
     if (!glimmer_load_config_json(model_dir, eng->cfg, err)) {

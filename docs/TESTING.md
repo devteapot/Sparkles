@@ -10,18 +10,19 @@ Run the CPU gate after every edit. It requires no GPU and no model weights.
 make test-cpu
 ```
 
-`make test-cpu` builds and runs eight checks:
+`make test-cpu` builds and runs nine checks:
 
 - `build/test_sparkles_image`: RFC 4648 base64, data URI, PNG, baseline and progressive JPEG, BMP, and PPM decoding with zip-bomb and SOS-bomb limits.
 - `build/test_m5_host`: `12/12` checks covering Mistral 5 Nano and Flash hybrid pattern parsing, sharded safetensors reader, Tekken V15 tokenizer, chat template, V15 protocol hardening (`!in_think_` gating on `id_tool_calls`, strict JSON object validation with UTF-8 plain-content fallback, empty and reasoning-only turn normalization with prefix-cache isolation, collision-free `call_<seed>_<index>` IDs), CPU Pixtral image preprocessing, `.svec` Wide Residual parity, and FP64 math invariants (built when `ENABLE_M5=1`).
+- `build/test_glimmer_host`: `4/4` checks covering Muse-Glimmer-1.5-30B `config.json` and 3:1 layer-schedule parsing, sharded safetensors reader, o200k BPE tokenizer, ATEM tool-call streaming decoder, and ViT-G/14 CPU image preprocessing (built when `ENABLE_GLIMMER=1`).
 - `tools/test_rex_board.py`: Rex live telemetry board layout, event parsing, and JSONL replay.
 - `tools/svec_lab/test_svec_lab.py`: Activation steering spec parsing, synthesis math, and `.svec` binary serialization.
-- `tools/eval_suite.py --self-test`: Evaluation prompt formatting, grading, architecture detection (`qwen4`, `inkling2`, `m5`), and McNemar comparison math.
-- `tests/test_logprob_vectors.py --self-test`: Compact logprob vector parser, comparator, and tolerance checks across `qwen4`, `inkling2`, and `m5`.
+- `tools/eval_suite.py --self-test`: Evaluation prompt formatting, grading, architecture detection (`qwen4`, `inkling2`, `m5`, `glimmer`), and McNemar comparison math.
+- `tests/test_logprob_vectors.py --self-test`: Compact logprob vector parser, comparator, and tolerance checks across `qwen4`, `inkling2`, `m5`, and `glimmer`.
 - `.agents/skills/sparkles-model-bootstrap/scripts/bootstrap_model.py --self-test`: Model bootstrap generator checks.
 - `make test-opencode-stress-selftest`: OpenCode stress driver and Rex orchestration self-tests.
 
-Run the tokenizer parity suite whenever you touch `qwen4_bpe.{h,cpp}`, `inkling2_tokenizer.{h,cpp}`, `m5_tokenizer.{h,cpp}`, or `src/sparkles_jinja.h`:
+Run the tokenizer parity suite whenever you touch `qwen4_bpe.{h,cpp}`, `inkling2_tokenizer.{h,cpp}`, `m5_tokenizer.{h,cpp}`, `glimmer_tokenizer.{h,cpp}`, or `src/sparkles_jinja.h`:
 
 ```bash
 python3 tests/test_tokenizer_parity.py
@@ -39,8 +40,9 @@ make clean && make -j$(nproc) all \
   build/test_dspark_parity \
   build/test_inkling2_vision \
   build/test_m5_parity \
+  build/test_glimmer_parity \
   build/quant_helper
-readelf -d build/sparkles_server build/qwen4_engine build/inkling2_engine build/m5_engine | grep -c libcuda.so || true
+readelf -d build/sparkles_server build/qwen4_engine build/inkling2_engine build/m5_engine build/glimmer_engine | grep -c libcuda.so || true
 ```
 
 Run the standalone CUDA parity suites:
@@ -53,6 +55,7 @@ make test-serving                # build/test_serving_engine (28/28: scheduler, 
 ./build/test_dspark_parity       # Inkling-2-Mini DSpark parity
 ./build/test_inkling2_vision     # Inkling-2-Mini BF16 and --vision-fp8 ViT parity
 make test-m5                     # build/test_m5_host (12/12) + tests/test_m5_reference.py FP64 oracle + build/test_m5_parity (Wave 17 certified, SPARKLES_M5_PDL=1)
+make test-glimmer                # build/test_glimmer_host (4/4) + tests/test_glimmer_reference.py FP64 oracle + build/test_glimmer_parity (BF16, NVFP4, FA2 D=128)
 ```
 
 Run NVIDIA Compute Sanitizer on every touched CUDA kernel before release. When running CUDA 13.0 `compute-sanitizer` on CUDA 13.5 binaries on DGX Spark GB10, set `LD_LIBRARY_PATH=/usr/local/cuda-13.5/compat:/usr/local/cuda-13.5/lib64`.
@@ -94,6 +97,7 @@ Verify one or all architectures:
 make test-vectors-qwen4
 make test-vectors-inkling2
 make test-vectors-m5
+make test-vectors-glimmer
 # Or parameterize ARCH, MODEL, and VECTOR_ARGS:
 make test-vectors ARCH=qwen4 MODEL=models/qwen4_recipe_b_plus_h2.q4gb10
 ```
@@ -101,6 +105,7 @@ make test-vectors ARCH=qwen4 MODEL=models/qwen4_recipe_b_plus_h2.q4gb10
 - `make test-vectors-qwen4` checks `build/qwen4_engine` (`--ple-fp8-file models/qwen4_ple_fp8.bin --kv-nvfp4 --indexer-fp8 --gdn-state-bf16`) against `tests/test-vectors/qwen4/local-golden.vec.json` (`4/4` PASS, `0.00000` diff and KL).
 - `make test-vectors-inkling2` checks `build/inkling2_engine` (`--dense-int8 --kv-fp8`) against `tests/test-vectors/inkling2/local-golden.vec.json` (`4/4` PASS, `0.00000` diff and KL).
 - `make test-vectors-m5` checks `build/m5_engine` (`--no-vision` zero-flag R5 MSE-NVFP4 default `M5_VEC_FLAGS`) against `tests/test-vectors/m5/local-golden.vec.json` (`bd9cf76`, `4/4` PASS, `0.000000` KLMax; opt-in `--dense-mode fp8` retains `4/4` PASS at `0.000000` KLMax against pre-Wave 17 FP8 golden vectors). Recapture when intentionally changing numerics with `python3 tests/test_logprob_vectors.py --capture --arch m5 --model models/Mistral-5-Nano --extra-args "--no-vision" --out tests/test-vectors/m5/local-golden.vec.json`.
+- `make test-vectors-glimmer` checks `build/glimmer_engine` (`--no-vision`) against `tests/test-vectors/glimmer/local-golden.vec.json` (`4/4` PASS, `0.00000` diff and KL in a single boot).
 
 ## Tier 4: Curated hard capability evaluation
 
@@ -112,6 +117,7 @@ Fast pre-merge smoke gate:
 make test-quality-smoke BASE_URL=http://127.0.0.1:8000 ARCH=qwen4
 make test-quality-smoke BASE_URL=http://127.0.0.1:8000 ARCH=inkling2
 make test-quality-smoke BASE_URL=http://127.0.0.1:8000 ARCH=m5
+make test-quality-smoke BASE_URL=http://127.0.0.1:8000 ARCH=glimmer
 ```
 
 Full curated hard gate before tagging a release:
@@ -120,6 +126,7 @@ Full curated hard gate before tagging a release:
 make test-quality-hard BASE_URL=http://127.0.0.1:8000 ARCH=qwen4
 make test-quality-hard BASE_URL=http://127.0.0.1:8000 ARCH=inkling2
 make test-quality-hard BASE_URL=http://127.0.0.1:8000 ARCH=m5
+make test-quality-hard BASE_URL=http://127.0.0.1:8000 ARCH=glimmer
 ```
 
 Locked GB10 `hard-smoke` baselines (`12` items, greedy `temperature = 0.0`, `--retry-incomplete`):
@@ -130,6 +137,7 @@ Locked GB10 `hard-smoke` baselines (`12` items, greedy `temperature = 0.0`, `--r
 | Inkling-2-Mini Sprint 11 (`bench/baselines/inkling2_sprint10c_hard_smoke.json`) | `3/3` | `2/3` | `3/3` | `3/3` | `11/12` (`91.67%`) | `70.6 agg tok/s` |
 | Mistral 5 Nano Sprint 4E reference ([`bench/baselines/m5_nano_hard_smoke.json`](../bench/baselines/m5_nano_hard_smoke.json)) | `3/3` | `3/3` | `2/3` | `3/3` | `11/12` (`91.67%`) | `38.94 agg tok/s` |
 | Mistral 5 Nano Wave 17 canonical zero-flag R5 (`--dense-mode auto`, MSE-NVFP4, split `196K/65K` Q2 MTP, Q2 greedy `lm_head`, hybrid suffix) | `3/3` | `3/3` | `3/3` | `3/3` | `12/12` (`100.00%`) | `136.7 agg tok/s` (`+10.3%` vs W16 R5 `123.9`, `+39.7%` vs W16 FP8 `97.8`, `Q2 fb = 0/8,868`) |
+| Muse-Glimmer-1.5-30B `v3.0.0` ([`bench/baselines/glimmer_hard_smoke.json`](../bench/baselines/glimmer_hard_smoke.json), NVFP4, DFlash-2 + suffix, `--kv-nvfp4`) | `3/3` | `3/3` | `3/3` | `3/3` | `12/12` (`100.00%`) | `56.0 agg tok/s` (`6.14 a/r`, `McNemar p = 1.0000`) |
 
 At Wave 17 (`bd9cf76` on `origin/main`), canonical zero-flag `hard-smoke` (`12` items, `c=4`) scores `12/12` (`100.00%`) at `136.7 agg tok/s` (`+10.3%` vs Wave 16 R5 `123.9`, `+39.7%` vs Wave 16 FP8 `97.8`, `d == 0` rare `>= 64K` hits `45/62 = 72.6%`, `Q2 fb = 0/8,868`). On Wave 14C full `hard-32` (`32` items, `c=4`, locked in [`bench/baselines/m5_nano_hard_36.json`](../bench/baselines/m5_nano_hard_36.json)), both FP8 (`78.86 agg tok/s`) and `R5` (`106.52 agg tok/s`, `+35.1%` vs FP8) retain `32/32` (`100.00%`). For full paired comparisons against locked baselines in `bench/baselines/`, run `tools/eval_suite.py` with `--compare-baseline` and `--rex`.
 
@@ -174,6 +182,16 @@ python3 tests/test_m5_serving.py --server build/sparkles_server --model models/M
 python3 tests/test_m5_vision_e2e.py --server-bin build/sparkles_server --model models/Mistral-5-Nano
 ```
 
+Muse-Glimmer-1.5-30B live suites:
+
+```bash
+# 9/9 live serving certification: /health, to=self reasoning, SSE, prefix cache, 4-turn ATEM tool calls, DFlash-2 + suffix, SIGTERM rc=0
+python3 tests/test_glimmer_serving.py --server build/sparkles_server --model models/Muse-Glimmer-1.5-30B-NVFP4
+
+# Multimodal 50-layer ViT-G/14 vision E2E (PNG/JPEG, non-square checkerboard, 560x560, OCR "42", prefix-cache collision safety, text-only non-regression)
+python3 tests/test_glimmer_vision_e2e.py --server-bin build/sparkles_server --model models/Muse-Glimmer-1.5-30B-NVFP4
+```
+
 Mistral 5 Nano Wave 17 certification summary (`bd9cf76` on `origin/main`, ledger `f544c04`):
 
 - **Build, sanitizer, and determinism.** Clean 3-backend rebuild passes with `0` compiler warnings, `650/650` (`100%`) kernels at `STACK:0 LOCAL:0`, `CALL.REL == 0`, and `0` `libcuda.so` `DT_NEEDED` entries. `make test-cpu` passes all checks (including `test_docs_hygiene.py`, `test_m5_host` `12/12`, and `test_protocol_adapters.py` with CPU-only `POST /tokenize`), and `4/4` `compute-sanitizer` tools are clean (`memcheck --leak-check full --track-stream-ordered-races all`, `initcheck`, `synccheck`, and `racecheck --racecheck-report analysis`: `0` errors, `0` B leaked, `0` hazards). Canonical golden logprob vectors (`bd9cf76`) pass `4/4` (`0.000000` KLMax), Q2 greedy `lm_head` screening logs `0 / 33,183` (`0.0000%`) fallbacks across Wave 17 certification, `512/512` `Q2=1` vs `Q2=0` greedy code AR tokens match bit-exact, `11/11` `tests/test_m5_serving.py` pass alongside opt-in `--dense-mode fp8` smoke (`4/4` PASS, `53.06 GiB` GPU, `4/4` pre-Wave 17 FP8 golden vectors at `0.000000` KLMax), and Pixtral Vision E2E passes in both BF16 (`54.94 GiB` total) and `--vision-fp8` (`53.44 GiB` total, `-1.505 GiB`).
@@ -187,8 +205,8 @@ Every live serving test must finish with `lazy_graph_captures == 0`, `0` HTTP 5x
 
 1. `make test-cpu` passes on a clean tree.
 2. `make clean && make -j$(nproc) all` finishes with `0` warnings, `0` `libcuda.so` `DT_NEEDED` entries, `0` SASS `CALL.REL` instructions, and `0` `ptxas` local-memory spills (`STACK:0 LOCAL:0`).
-3. Tier 2 CUDA parity tests (`make test`, `make test-serving`, `make test-m5`, and vision/DSpark parity binaries) and `compute-sanitizer` (`memcheck --leak-check full`, `initcheck`, `synccheck`, and UMA-safe `racecheck`) report `0` errors, `0` leaks, and `0` shared-memory hazards.
-4. `make test-vectors-qwen4`, `make test-vectors-inkling2`, and `make test-vectors-m5` pass `4/4` with `0.00000` diff and KL.
+3. Tier 2 CUDA parity tests (`make test`, `make test-serving`, `make test-m5`, `make test-glimmer`, and vision/DSpark parity binaries) and `compute-sanitizer` (`memcheck --leak-check full`, `initcheck`, `synccheck`, and UMA-safe `racecheck`) report `0` errors, `0` leaks, and `0` shared-memory hazards.
+4. `make test-vectors-qwen4`, `make test-vectors-inkling2`, `make test-vectors-m5`, and `make test-vectors-glimmer` pass `4/4` with `0.00000` diff and KL.
 5. `make test-quality-hard` passes for each affected model architecture.
 6. Live serving, protocol adapter, vision (`tests/test_m5_serving.py`, `tests/test_m5_vision_e2e.py`, Qwen4, and Inkling-2-Mini suites), and the fast `45 s` pre-promotion live regression gate pass with `lazy_graph_captures == 0` (plus full `opencode_stress.py` for major `vX.0.0` releases or scheduler refactors).
 7. Repository hygiene checks pass: zero broken markdown links and zero host-local filesystem paths or internal URI schemes in tracked files.
@@ -210,3 +228,4 @@ Production engine code, unified serving tests, and locked evaluation baselines l
 - `autoresearch/qwen4-gb10`
 - `autoresearch/inkling2-gb10`
 - `autoresearch/m5-nano-gb10` (Sprint 1 to Wave 17)
+- `autoresearch/glimmer-gb10`

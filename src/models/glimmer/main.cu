@@ -546,7 +546,7 @@ int main(int argc, char** argv) {
     GlimmerRuntimeOptions opts{};
     opts.max_batch     = 1u;
     opts.max_ctx       = 8192u;
-    opts.prefill_chunk = 1024u;
+    opts.prefill_chunk = 512u;
 
     GlimmerSamplingParams sp{};
     sp.temperature      = 0.0f;
