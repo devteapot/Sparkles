@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -704,5 +705,1113 @@ bool qwen4_lm_head_q2_reset_stats(const Qwen4LmHeadQ2* st, cudaStream_t stream) 
     if (!st || !st->initialized) return false;
     if (cudaMemsetAsync(st->d_fallback_count,  0, sizeof(uint64_t), stream) != cudaSuccess) return false;
     if (cudaMemsetAsync(st->d_tie_rescore_cnt, 0, sizeof(uint64_t), stream) != cudaSuccess) return false;
+    return true;
+}
+
+/* ============================================================================
+ * 6. L2-Resident PCA-32 Exact-Certificate Greedy LM-Head ("LMPCA321", v1)
+ *
+ * All device kernels are 100% __forceinline__ / STACK:0 / LOCAL:0 / CALL.REL==0
+ * and 100% CUDA-Graph-capture-safe (zero host syncs, auto-resetting counters).
+ * ============================================================================ */
+
+namespace {
+
+static uint32_t pca32_ieee_crc32(const void* buf, size_t len) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(p[i]);
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ (0xEDB88320u & static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+__device__ __forceinline__ float fast_sqrt_f32(float x) {
+    float r;
+    asm("sqrt.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ uint64_t warp_max_u64(uint64_t v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const unsigned long long o = __shfl_xor_sync(0xffffffffu, static_cast<unsigned long long>(v), off);
+        if (static_cast<uint64_t>(o) > v) v = static_cast<uint64_t>(o);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
+
+/* Stage 0: Project x[t] -> x_p[t, 0..31], exact x_res_norm = ||x - x_p U^T||_2,
+ * mu_dot_x, token_eps, and zero all per-token scratch counters (CUDA-Graph safe!).
+ * Grid = T, Block = 256 (8 warps, lane = k in 0..31 -> 100% coalesced 128B loads on U[j, 0..31]). */
+template <typename ActT>
+__global__ void __launch_bounds__(256) k_pca32_prep(
+    const ActT* __restrict__ x,
+    const float* __restrict__ U,
+    const float* __restrict__ mu,
+    float* __restrict__ d_xp,
+    float* __restrict__ d_x_res_norm,
+    float* __restrict__ d_mu_dot_x,
+    float* __restrict__ d_token_eps,
+    uint64_t* __restrict__ d_seed_dot,
+    uint64_t* __restrict__ d_seed_ub,
+    uint32_t* __restrict__ d_max_lb_u32,
+    uint64_t* __restrict__ d_seed_best_packed,
+    uint32_t* __restrict__ d_cand_count,
+    uint32_t* __restrict__ d_fallback_flags,
+    uint64_t* __restrict__ d_rescore_best_packed,
+    uint32_t* __restrict__ d_rescore_done_ctas,
+    uint32_t H,
+    float eps_xp_coef)
+{
+    const uint32_t t    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const ActT* x_row   = x + static_cast<uint64_t>(t) * H;
+
+    __shared__ float s_warp_xp[8][32];
+    __shared__ float s_warp_x2[8];
+    __shared__ float s_warp_mu[8];
+    __shared__ float s_warp_res2[8];
+    __shared__ float s_xp[32];
+    __shared__ float s_x_norm;
+    __shared__ float s_xp_norm;
+    __shared__ float s_mu_dot;
+
+    /* Pass A: x_p = x @ U, ||x||_2^2, mu . x */
+    float acc_xp = 0.0f;
+    float acc_x2 = 0.0f;
+    float acc_mu = 0.0f;
+    for (uint32_t j = warp; j < H; j += 8u) {
+        const float xj = q2::detail::act_to_f32<ActT>(x_row[j]);
+        acc_xp = fmaf(xj, __ldg(U + static_cast<uint64_t>(j) * 32u + lane), acc_xp);
+        if (lane == 0u) {
+            acc_x2 = fmaf(xj, xj, acc_x2);
+            if (mu) acc_mu = fmaf(xj, __ldg(mu + j), acc_mu);
+        }
+    }
+    s_warp_xp[warp][lane] = acc_xp;
+    if (lane == 0u) {
+        s_warp_x2[warp] = acc_x2;
+        s_warp_mu[warp] = acc_mu;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        float sum_k = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) sum_k += s_warp_xp[w][lane];
+        s_xp[lane] = sum_k;
+        d_xp[static_cast<uint64_t>(t) * 32u + lane] = sum_k;
+        const float xp2 = sparkles::sm121::warp_sum(sum_k * sum_k);
+        if (lane == 0u) {
+            float x2 = 0.0f, md = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                x2 += s_warp_x2[w];
+                md += s_warp_mu[w];
+            }
+            s_x_norm  = fast_sqrt_f32(fmaxf(0.0f, x2));
+            s_xp_norm = fast_sqrt_f32(fmaxf(0.0f, xp2));
+            s_mu_dot  = md;
+        }
+    }
+    __syncthreads();
+
+    /* Pass B: exact residual L2 norm ||x - x_p U^T||_2 (avoids sqrt(a^2 - b^2) cancellation!) */
+    const float xp_lane = s_xp[lane];
+    float acc_res2 = 0.0f;
+    for (uint32_t j = warp; j < H; j += 8u) {
+        const float proj_j = sparkles::sm121::warp_sum(
+            xp_lane * __ldg(U + static_cast<uint64_t>(j) * 32u + lane));
+        if (lane == 0u) {
+            const float diff = q2::detail::act_to_f32<ActT>(x_row[j]) - proj_j;
+            acc_res2 = fmaf(diff, diff, acc_res2);
+        }
+    }
+    if (lane == 0u) s_warp_res2[warp] = acc_res2;
+    __syncthreads();
+
+    if (tid < 8u) {
+        d_seed_dot[static_cast<uint64_t>(t) * 8u + tid] = 0ull;
+    }
+    if (tid < 4u) {
+        d_seed_ub[static_cast<uint64_t>(t) * 4u + tid] = 0ull;
+    }
+    if (tid == 0u) {
+        float res2 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) res2 += s_warp_res2[w];
+        const float res_norm = fast_sqrt_f32(fmaxf(0.0f, res2)) * 1.00001f;
+        const float xn       = s_x_norm;
+        const float xpn      = s_xp_norm;
+        const float md       = s_mu_dot;
+        const bool  bad      = (!isfinite(res_norm)) || (!isfinite(xn)) || (!isfinite(xpn)) || (!isfinite(md));
+
+        d_x_res_norm[t]          = res_norm;
+        d_mu_dot_x[t]            = md;
+        d_token_eps[t]           = eps_xp_coef * xpn + 1e-5f * xn + 1e-5f;
+        d_max_lb_u32[t]          = q2::detail::float_to_ordered_u32(-FLT_MAX);
+        d_seed_best_packed[t]    = 0ull;
+        d_cand_count[t]          = 0u;
+        d_fallback_flags[t]      = bad ? QWEN4_Q2_FLAG_NONFINITE_EMPTY : QWEN4_Q2_FLAG_NONE;
+        d_rescore_best_packed[t] = 0ull;
+        d_rescore_done_ctas[t]   = 0u;
+    }
+}
+
+/* Stage 1: L2-resident PCA-32 screening across all V rows (4 lanes/row -> 8 rows/warp -> 32 rows/CTA).
+ * Reads C [V, 32] FP16 (15.16 MiB) + R [V] FP32 (0.95 MiB) ONCE per TILE_T tokens with 100% coalesced
+ * 128-bit cached loads, writes d_ub[t, row], and tracks 8 dot_p + 4 ub seeds + global max_lb. */
+template <int TILE_T>
+__global__ void __launch_bounds__(128, 4) k_pca32_screen(
+    const __half* __restrict__ C,
+    const float* __restrict__ R,
+    const float* __restrict__ d_xp,
+    const float* __restrict__ d_x_res_norm,
+    const float* __restrict__ d_mu_dot_x,
+    const uint32_t* __restrict__ d_fallback_flags,
+    float* __restrict__ d_ub,
+    uint64_t* __restrict__ d_seed_dot,
+    uint64_t* __restrict__ d_seed_ub,
+    uint32_t* __restrict__ d_max_lb_u32,
+    uint32_t V,
+    uint32_t T)
+{
+    const uint32_t t_base = blockIdx.y * static_cast<uint32_t>(TILE_T);
+    if (t_base >= T) return;
+    const uint32_t t_cnt = ((T - t_base) < static_cast<uint32_t>(TILE_T))
+                             ? (T - t_base)
+                             : static_cast<uint32_t>(TILE_T);
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2;  /* 0..7: row within warp's 8-row tile */
+    const uint32_t s    = lane & 3u;  /* 0..3: 8-element slice of K=32 */
+
+    __shared__ float s_xp[TILE_T][32];
+    __shared__ float s_xres[TILE_T];
+    __shared__ float s_mudot[TILE_T];
+    __shared__ uint32_t s_valid_mask;
+
+    if (tid == 0u) s_valid_mask = 0u;
+    __syncthreads();
+
+    for (uint32_t idx = tid; idx < t_cnt * 32u; idx += 128u) {
+        const uint32_t dt = idx >> 5;
+        const uint32_t k  = idx & 31u;
+        s_xp[dt][k] = d_xp[static_cast<uint64_t>(t_base + dt) * 32u + k];
+    }
+    if (tid < t_cnt) {
+        const uint32_t t = t_base + tid;
+        s_xres[tid]  = d_x_res_norm[t];
+        s_mudot[tid] = d_mu_dot_x[t];
+        if (d_fallback_flags[t] == QWEN4_Q2_FLAG_NONE) {
+            atomicOr(&s_valid_mask, 1u << tid);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t valid_mask = s_valid_mask;
+    if (valid_mask == 0u) return;
+
+    uint64_t best_dot[TILE_T];
+    uint64_t best_ub[TILE_T];
+    float    best_lb[TILE_T];
+    #pragma unroll
+    for (int dt = 0; dt < TILE_T; ++dt) {
+        best_dot[dt] = 0ull;
+        best_ub[dt]  = 0ull;
+        best_lb[dt]  = -FLT_MAX;
+    }
+
+    const uint32_t s_off      = s * 8u;
+    const uint32_t row_start  = (blockIdx.x * 4u + warp) * 8u + g;
+    const uint32_t row_stride = gridDim.x * 32u;
+    float* const   ub_base    = d_ub + static_cast<uint64_t>(t_base) * V;
+
+    for (uint32_t row = row_start; row < V; row += row_stride) {
+        /* 100% coalesced 128-bit cached load: 32 lanes read 512 contiguous bytes (8 rows x 64 B)! */
+        const uint4  cv = __ldg(reinterpret_cast<const uint4*>(C + static_cast<uint64_t>(row) * 32u + s_off));
+        const float2 c0 = q2::detail::f16x2_to_f32x2(cv.x);
+        const float2 c1 = q2::detail::f16x2_to_f32x2(cv.y);
+        const float2 c2 = q2::detail::f16x2_to_f32x2(cv.z);
+        const float2 c3 = q2::detail::f16x2_to_f32x2(cv.w);
+        const float  ri = (s == 0u) ? __ldg(R + row) : 0.0f;
+
+        #pragma unroll
+        for (int dt = 0; dt < TILE_T; ++dt) {
+            if (valid_mask & (1u << dt)) {
+                const float* xp_s = &s_xp[dt][s_off];
+                float acc = fmaf(c0.x, xp_s[0],
+                            fmaf(c0.y, xp_s[1],
+                            fmaf(c1.x, xp_s[2],
+                            fmaf(c1.y, xp_s[3],
+                            fmaf(c2.x, xp_s[4],
+                            fmaf(c2.y, xp_s[5],
+                            fmaf(c3.x, xp_s[6], c3.y * xp_s[7])))))));
+                acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+                acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+                if (s == 0u) {
+                    const float dot_p = acc + s_mudot[dt];
+                    const float rx    = ri * s_xres[dt];
+                    const float ub    = dot_p + rx;
+                    const float lb    = dot_p - rx;
+                    ub_base[static_cast<uint64_t>(dt) * V + row] = ub;
+                    if (!isnan(dot_p)) {
+                        const uint64_t pd = pack_logit_row_u64(dot_p, row);
+                        if (pd > best_dot[dt]) best_dot[dt] = pd;
+                    }
+                    if (!isnan(ub)) {
+                        const uint64_t pu = pack_logit_row_u64(ub, row);
+                        if (pu > best_ub[dt]) best_ub[dt] = pu;
+                    }
+                    if (lb > best_lb[dt]) best_lb[dt] = lb;
+                }
+            }
+        }
+    }
+
+    __shared__ uint64_t s_red_dot[4];
+    __shared__ uint64_t s_red_ub[4];
+    __shared__ float    s_red_lb[4];
+
+    const uint32_t dot_bkt = blockIdx.x & 7u;
+    const uint32_t ub_bkt  = blockIdx.x & 3u;
+
+    #pragma unroll
+    for (int dt = 0; dt < TILE_T; ++dt) {
+        if (valid_mask & (1u << dt)) {
+            const uint64_t wd = warp_max_u64(best_dot[dt]);
+            const uint64_t wu = warp_max_u64(best_ub[dt]);
+            const float    wl = warp_max_f32(best_lb[dt]);
+            if (lane == 0u) {
+                s_red_dot[warp] = wd;
+                s_red_ub[warp]  = wu;
+                s_red_lb[warp]  = wl;
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                uint64_t cd = s_red_dot[0];
+                uint64_t cu = s_red_ub[0];
+                float    cl = s_red_lb[0];
+                #pragma unroll
+                for (int w = 1; w < 4; ++w) {
+                    if (s_red_dot[w] > cd) cd = s_red_dot[w];
+                    if (s_red_ub[w]  > cu) cu = s_red_ub[w];
+                    cl = fmaxf(cl, s_red_lb[w]);
+                }
+                const uint32_t t = t_base + static_cast<uint32_t>(dt);
+                if (cd != 0ull) {
+                    atomicMax(reinterpret_cast<unsigned long long*>(&d_seed_dot[static_cast<uint64_t>(t) * 8u + dot_bkt]),
+                              static_cast<unsigned long long>(cd));
+                }
+                if (cu != 0ull) {
+                    atomicMax(reinterpret_cast<unsigned long long*>(&d_seed_ub[static_cast<uint64_t>(t) * 4u + ub_bkt]),
+                              static_cast<unsigned long long>(cu));
+                }
+                if (cl > -FLT_MAX) {
+                    atomicMax(&d_max_lb_u32[t], q2::detail::float_to_ordered_u32(cl));
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+/* Stage 1b: Evaluate exact full-H dot product of the 12 seed rows per token -> tightest exact tau[t].
+ * Grid = T, Block = 128 (4 warps). */
+template <typename WeightViewT, typename ActT>
+__global__ void __launch_bounds__(128) k_pca32_eval_seeds(
+    WeightViewT w,
+    const ActT* __restrict__ x,
+    const uint64_t* __restrict__ d_seed_dot,
+    const uint64_t* __restrict__ d_seed_ub,
+    const uint32_t* __restrict__ d_max_lb_u32,
+    const float* __restrict__ d_token_eps,
+    uint32_t* __restrict__ d_fallback_flags,
+    float* __restrict__ d_tau,
+    uint64_t* __restrict__ d_seed_best_packed,
+    float output_multiplier)
+{
+    const uint32_t t = blockIdx.x;
+    if (d_fallback_flags[t] != QWEN4_Q2_FLAG_NONE) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ uint32_t s_seeds[12];
+    __shared__ uint32_t s_nseeds;
+    __shared__ float    s_warp_raw[4];
+    __shared__ uint64_t s_warp_pack[4];
+
+    if (tid == 0u) {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint64_t p = d_seed_dot[static_cast<uint64_t>(t) * 8u + i];
+            if (p != 0ull) {
+                const uint32_t r = 0xFFFFFFFFu - static_cast<uint32_t>(p & 0xFFFFFFFFull);
+                if (r < w.V) {
+                    bool dup = false;
+                    for (uint32_t j = 0u; j < n; ++j) {
+                        if (s_seeds[j] == r) { dup = true; break; }
+                    }
+                    if (!dup) s_seeds[n++] = r;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint64_t p = d_seed_ub[static_cast<uint64_t>(t) * 4u + i];
+            if (p != 0ull) {
+                const uint32_t r = 0xFFFFFFFFu - static_cast<uint32_t>(p & 0xFFFFFFFFull);
+                if (r < w.V) {
+                    bool dup = false;
+                    for (uint32_t j = 0u; j < n; ++j) {
+                        if (s_seeds[j] == r) { dup = true; break; }
+                    }
+                    if (!dup) s_seeds[n++] = r;
+                }
+            }
+        }
+        s_nseeds = n;
+    }
+    __syncthreads();
+
+    const uint32_t n_seeds = s_nseeds;
+    const ActT*    x_row   = x + static_cast<uint64_t>(t) * w.H;
+    float          best_raw  = -FLT_MAX;
+    uint64_t       best_pack = 0ull;
+
+    for (uint32_t i = warp; i < n_seeds; i += 4u) {
+        const uint32_t r   = s_seeds[i];
+        const float    dot = exact_row_dot_ext<WeightViewT, ActT>(w, x_row, r, lane);
+        if (lane == 0u && isfinite(dot)) {
+            if (dot > best_raw) best_raw = dot;
+            const uint64_t pk = pack_logit_row_u64(dot * output_multiplier, r);
+            if (pk > best_pack) best_pack = pk;
+        }
+    }
+    if (lane == 0u) {
+        s_warp_raw[warp]  = best_raw;
+        s_warp_pack[warp] = best_pack;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float    max_raw  = s_warp_raw[0];
+        uint64_t max_pack = s_warp_pack[0];
+        #pragma unroll
+        for (int ww = 1; ww < 4; ++ww) {
+            max_raw = fmaxf(max_raw, s_warp_raw[ww]);
+            if (s_warp_pack[ww] > max_pack) max_pack = s_warp_pack[ww];
+        }
+        const float max_lb = q2::detail::ordered_u32_to_float(d_max_lb_u32[t]);
+        const float floor_v = fmaxf(max_lb, max_raw);
+        if (!isfinite(floor_v) || max_pack == 0ull) {
+            d_fallback_flags[t] |= QWEN4_Q2_FLAG_NONFINITE_EMPTY;
+            d_tau[t]             = FLT_MAX;
+            d_seed_best_packed[t] = 0ull;
+        } else {
+            d_tau[t]              = floor_v - d_token_eps[t];
+            d_seed_best_packed[t] = max_pack;
+        }
+    }
+}
+
+/* Stage 2: L2-hot vectorized warp-ballot survivor filter (ub[t, i] >= tau[t]).
+ * Grid = dim3(min(256, ceil(V / 1024)), T), Block = 256. */
+__global__ void __launch_bounds__(256) k_pca32_filter(
+    const float* __restrict__ d_ub,
+    const float* __restrict__ d_tau,
+    int32_t* __restrict__ d_cand_ids,
+    uint32_t* __restrict__ d_cand_count,
+    uint32_t* __restrict__ d_fallback_flags,
+    uint32_t V,
+    uint32_t max_candidates)
+{
+    const uint32_t t = blockIdx.y;
+    if (d_fallback_flags[t] != QWEN4_Q2_FLAG_NONE) return;
+
+    const float    tau    = d_tau[t];
+    const float*   ub_row = d_ub + static_cast<uint64_t>(t) * V;
+    int32_t*       dst    = d_cand_ids + static_cast<uint64_t>(t) * max_candidates;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t V4     = V >> 2;
+
+    auto emit_lane = [&](bool keep, uint32_t row) __attribute__((always_inline)) {
+        const uint32_t mask = __ballot_sync(0xffffffffu, keep);
+        if (mask == 0u) return;
+        const uint32_t cnt = static_cast<uint32_t>(__popc(mask));
+        uint32_t base = 0u;
+        if (lane == 0u) {
+            base = atomicAdd(&d_cand_count[t], cnt);
+        }
+        base = __shfl_sync(0xffffffffu, base, 0);
+        if (keep) {
+            const uint32_t rank = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+            const uint32_t pos  = base + rank;
+            if (pos < max_candidates) {
+                dst[pos] = static_cast<int32_t>(row);
+            } else {
+                atomicOr(&d_fallback_flags[t], QWEN4_Q2_FLAG_OVERFLOW_TOTAL);
+            }
+        }
+    };
+
+    const float4* ub4 = reinterpret_cast<const float4*>(ub_row);
+    const uint32_t stride4 = gridDim.x * 256u;
+    for (uint32_t q = blockIdx.x * 256u + tid; q < V4; q += stride4) {
+        const float4   v  = __ldg(ub4 + q);
+        const uint32_t r0 = q << 2;
+        emit_lane((v.x >= tau) || isnan(v.x), r0 + 0u);
+        emit_lane((v.y >= tau) || isnan(v.y), r0 + 1u);
+        emit_lane((v.z >= tau) || isnan(v.z), r0 + 2u);
+        emit_lane((v.w >= tau) || isnan(v.w), r0 + 3u);
+    }
+
+    /* Tail rows when V % 4 != 0 */
+    if (blockIdx.x == 0u) {
+        const uint32_t tail_start = V4 << 2;
+        const uint32_t row        = tail_start + tid;
+        const bool     keep       = (row < V) && ((ub_row[row] >= tau) || isnan(ub_row[row]));
+        emit_lane(keep, row);
+    }
+}
+
+/* Stage 3: Exact FP32 rescore over surviving candidates (folds in evaluated seed best!).
+ * Grid = dim3(32, T), Block = 128 (4 warps/CTA -> 128 warps/token). */
+template <typename WeightViewT, typename ActT>
+__global__ void __launch_bounds__(128) k_pca32_rescore(
+    WeightViewT w,
+    const ActT* __restrict__ x,
+    const int32_t* __restrict__ d_cand_ids,
+    const uint32_t* __restrict__ d_cand_count,
+    const uint64_t* __restrict__ d_seed_best_packed,
+    uint32_t* __restrict__ d_fallback_flags,
+    uint64_t* __restrict__ d_rescore_best_packed,
+    uint32_t* __restrict__ d_rescore_done_ctas,
+    int32_t* __restrict__ out_tokens,
+    float* __restrict__ out_top1_logit,
+    uint64_t* __restrict__ d_total_rows,
+    uint64_t* __restrict__ d_total_survivors,
+    uint32_t max_candidates,
+    float output_multiplier,
+    float softcap)
+{
+    const uint32_t t     = blockIdx.y;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t flags = d_fallback_flags[t];
+    const uint32_t raw_n = d_cand_count[t];
+
+    if (flags != QWEN4_Q2_FLAG_NONE || raw_n == 0u) {
+        if (blockIdx.x == 0u && tid == 0u) {
+            if (flags == QWEN4_Q2_FLAG_NONE && raw_n == 0u) {
+                d_fallback_flags[t] = QWEN4_Q2_FLAG_NONFINITE_EMPTY;
+            }
+            if (d_total_rows) {
+                atomicAdd(reinterpret_cast<unsigned long long*>(d_total_rows), 1ull);
+            }
+            if (d_total_survivors) {
+                const uint32_t clamped = (raw_n < max_candidates) ? raw_n : max_candidates;
+                atomicAdd(reinterpret_cast<unsigned long long*>(d_total_survivors),
+                          static_cast<unsigned long long>(clamped));
+            }
+        }
+        return;
+    }
+
+    const uint32_t n_cand   = (raw_n < max_candidates) ? raw_n : max_candidates;
+    const ActT*    x_row    = x + static_cast<uint64_t>(t) * w.H;
+    const int32_t* ids_row  = d_cand_ids + static_cast<uint64_t>(t) * max_candidates;
+    const uint32_t ci_start = blockIdx.x * 4u + warp;
+    const uint32_t ci_step  = gridDim.x * 4u;
+
+    uint64_t best_packed = 0ull;
+    for (uint32_t ci = ci_start; ci < n_cand; ci += ci_step) {
+        const int32_t r = ids_row[ci];
+        if (r >= 0 && static_cast<uint32_t>(r) < w.V) {
+            const float dot = exact_row_dot_ext<WeightViewT, ActT>(w, x_row, static_cast<uint32_t>(r), lane);
+            if (lane == 0u) {
+                const float v = dot * output_multiplier;
+                if (!isnan(v)) {
+                    const uint64_t pk = pack_logit_row_u64(v, static_cast<uint32_t>(r));
+                    if (pk > best_packed) best_packed = pk;
+                }
+            }
+        }
+    }
+
+    __shared__ uint64_t s_warp_best[4];
+    if (lane == 0u) s_warp_best[warp] = best_packed;
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint64_t cta_best = s_warp_best[0];
+        if (s_warp_best[1] > cta_best) cta_best = s_warp_best[1];
+        if (s_warp_best[2] > cta_best) cta_best = s_warp_best[2];
+        if (s_warp_best[3] > cta_best) cta_best = s_warp_best[3];
+
+        if (cta_best != 0ull) {
+            atomicMax(reinterpret_cast<unsigned long long*>(&d_rescore_best_packed[t]),
+                      static_cast<unsigned long long>(cta_best));
+        }
+        __threadfence();
+        const uint32_t arrived = atomicAdd(&d_rescore_done_ctas[t], 1u) + 1u;
+        if (arrived == gridDim.x) {
+            uint64_t win = static_cast<uint64_t>(
+                atomicOr(reinterpret_cast<unsigned long long*>(&d_rescore_best_packed[t]), 0ull));
+            const uint64_t seed_win = d_seed_best_packed[t];
+            if (seed_win > win) win = seed_win;
+
+            if (win != 0ull) {
+                const int32_t win_id = static_cast<int32_t>(
+                    0xFFFFFFFFu - static_cast<uint32_t>(win & 0xFFFFFFFFull));
+                const float win_val = q2::detail::ordered_u32_to_float(
+                    static_cast<uint32_t>(win >> 32));
+                out_tokens[t] = win_id;
+                if (out_top1_logit) {
+                    out_top1_logit[t] = q2::detail::apply_softcap_f32(win_val, softcap);
+                }
+            } else {
+                d_fallback_flags[t] |= QWEN4_Q2_FLAG_NONFINITE_EMPTY;
+            }
+
+            d_rescore_best_packed[t] = 0ull;
+            d_rescore_done_ctas[t]   = 0u;
+            if (d_total_rows) {
+                atomicAdd(reinterpret_cast<unsigned long long*>(d_total_rows), 1ull);
+            }
+            if (d_total_survivors) {
+                atomicAdd(reinterpret_cast<unsigned long long*>(d_total_survivors),
+                          static_cast<unsigned long long>(n_cand));
+            }
+        }
+    }
+}
+
+static size_t compute_pca32_ws_bytes(uint32_t max_T, uint32_t V, uint32_t max_candidates) {
+    const size_t T = static_cast<size_t>(max_T);
+    const size_t K = static_cast<size_t>(max_candidates);
+    size_t off = 0u;
+    off = q2::align_up_256(off + T * 32u * sizeof(float));             /* d_xp */
+    off = q2::align_up_256(off + T * sizeof(float));                   /* d_x_res_norm */
+    off = q2::align_up_256(off + T * sizeof(float));                   /* d_mu_dot_x */
+    off = q2::align_up_256(off + T * sizeof(float));                   /* d_token_eps */
+    off = q2::align_up_256(off + T * static_cast<size_t>(V) * sizeof(float)); /* d_ub */
+    off = q2::align_up_256(off + T * 8u * sizeof(uint64_t));           /* d_seed_dot */
+    off = q2::align_up_256(off + T * 4u * sizeof(uint64_t));           /* d_seed_ub */
+    off = q2::align_up_256(off + T * sizeof(uint32_t));                /* d_max_lb_u32 */
+    off = q2::align_up_256(off + T * sizeof(float));                   /* d_tau */
+    off = q2::align_up_256(off + T * sizeof(uint64_t));                /* d_seed_best_packed */
+    off = q2::align_up_256(off + T * K * sizeof(int32_t));             /* d_cand_ids */
+    off = q2::align_up_256(off + T * sizeof(uint32_t));                /* d_cand_count */
+    off = q2::align_up_256(off + T * sizeof(uint32_t));                /* d_fallback_flags */
+    off = q2::align_up_256(off + T * sizeof(int32_t));                 /* d_top1_id */
+    off = q2::align_up_256(off + T * sizeof(float));                   /* d_top1_logit */
+    off = q2::align_up_256(off + T * sizeof(uint64_t));                /* d_rescore_best_packed */
+    off = q2::align_up_256(off + T * sizeof(uint32_t));                /* d_rescore_done_ctas */
+    off = q2::align_up_256(off + T * sizeof(uint64_t));                /* d_fb_best_packed */
+    off = q2::align_up_256(off + T * sizeof(uint32_t));                /* d_fb_done_ctas */
+    off = q2::align_up_256(off + sizeof(uint64_t));                    /* d_total_rows */
+    off = q2::align_up_256(off + sizeof(uint64_t));                    /* d_total_survivors */
+    off = q2::align_up_256(off + sizeof(uint64_t));                    /* d_fallback_count */
+    return off;
+}
+
+static bool init_pca32_common(
+    Qwen4LmHeadPca32* st,
+    const char*       sidecar_path,
+    uint32_t          V,
+    uint32_t          H,
+    uint32_t          max_T,
+    uint32_t          max_candidates,
+    cudaStream_t      stream)
+{
+    if (!st || !sidecar_path || !*sidecar_path || V == 0u || H == 0u) return false;
+
+    std::FILE* fp = std::fopen(sidecar_path, "rb");
+    if (!fp) {
+        std::fprintf(stderr, "qwen4_lm_head_pca32: failed to open %s\n", sidecar_path);
+        return false;
+    }
+
+    Qwen4LmHeadPca32Header hdr{};
+    const bool hdr_ok = (std::fread(&hdr, 1, sizeof(hdr), fp) == sizeof(hdr));
+    if (!hdr_ok) {
+        std::fclose(fp);
+        std::fprintf(stderr, "qwen4_lm_head_pca32: short header in %s\n", sidecar_path);
+        return false;
+    }
+
+    if (std::memcmp(hdr.magic, QWEN4_LMPCA32_MAGIC, 8) != 0 ||
+        hdr.version != QWEN4_LMPCA32_VERSION ||
+        hdr.header_size != QWEN4_LMPCA32_HEADER_SIZE) {
+        std::fclose(fp);
+        std::fprintf(stderr, "qwen4_lm_head_pca32: invalid magic/version in %s\n", sidecar_path);
+        return false;
+    }
+
+    const uint32_t calc_crc = pca32_ieee_crc32(&hdr, 128u);
+    if (calc_crc != hdr.header_crc32) {
+        std::fclose(fp);
+        std::fprintf(stderr, "qwen4_lm_head_pca32: header CRC32 mismatch in %s (got 0x%08x, exp 0x%08x)\n",
+                     sidecar_path, calc_crc, hdr.header_crc32);
+        return false;
+    }
+
+    if (hdr.vocab_size != V || hdr.hidden_size != H || hdr.pca_dim != 32u) {
+        std::fclose(fp);
+        std::fprintf(stderr, "qwen4_lm_head_pca32: geometry mismatch in %s (file V=%u H=%u K=%u vs req V=%u H=%u K=32)\n",
+                     sidecar_path, hdr.vocab_size, hdr.hidden_size, hdr.pca_dim, V, H);
+        return false;
+    }
+
+    const bool has_mu = (hdr.flags & QWEN4_LMPCA32_FLAG_HAS_MU) != 0u;
+    const uint64_t exp_u_len  = static_cast<uint64_t>(H) * 32ull * sizeof(float);
+    const uint64_t exp_c_len  = static_cast<uint64_t>(V) * 32ull * sizeof(__half);
+    const uint64_t exp_r_len  = static_cast<uint64_t>(V) * sizeof(float);
+    const uint64_t exp_mu_len = has_mu ? (static_cast<uint64_t>(H) * sizeof(float)) : 0ull;
+
+    if (hdr.u_length != exp_u_len || hdr.c_length != exp_c_len ||
+        hdr.r_length != exp_r_len || hdr.mu_length != exp_mu_len) {
+        std::fclose(fp);
+        std::fprintf(stderr, "qwen4_lm_head_pca32: payload length mismatch in %s\n", sidecar_path);
+        return false;
+    }
+
+    std::vector<uint8_t> h_u(exp_u_len);
+    std::vector<uint8_t> h_c(exp_c_len);
+    std::vector<uint8_t> h_r(exp_r_len);
+    std::vector<uint8_t> h_mu(exp_mu_len);
+
+    auto read_at = [&](uint64_t off, void* dst, size_t n) -> bool {
+        if (n == 0u) return true;
+        if (std::fseek(fp, static_cast<long>(off), SEEK_SET) != 0) return false;
+        return std::fread(dst, 1, n, fp) == n;
+    };
+
+    const bool payload_ok =
+        read_at(hdr.u_offset, h_u.data(), h_u.size()) &&
+        read_at(hdr.c_offset, h_c.data(), h_c.size()) &&
+        read_at(hdr.r_offset, h_r.data(), h_r.size()) &&
+        (!has_mu || read_at(hdr.mu_offset, h_mu.data(), h_mu.size()));
+    std::fclose(fp);
+
+    if (!payload_ok) {
+        std::fprintf(stderr, "qwen4_lm_head_pca32: failed to read payload from %s\n", sidecar_path);
+        return false;
+    }
+
+    const size_t ws_bytes = compute_pca32_ws_bytes(max_T, V, max_candidates);
+    if (ws_bytes == 0u) return false;
+
+    if (cudaMalloc(&st->d_U, exp_u_len) != cudaSuccess) return false;
+    if (cudaMalloc(&st->d_C, exp_c_len) != cudaSuccess) return false;
+    if (cudaMalloc(&st->d_R, exp_r_len) != cudaSuccess) return false;
+    if (has_mu) {
+        if (cudaMalloc(&st->d_mu, exp_mu_len) != cudaSuccess) return false;
+    }
+    if (cudaMalloc(&st->d_ws_buf, ws_bytes) != cudaSuccess) return false;
+
+    if (cudaMemcpyAsync(st->d_U, h_u.data(), exp_u_len, cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(st->d_C, h_c.data(), exp_c_len, cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(st->d_R, h_r.data(), exp_r_len, cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+    if (has_mu) {
+        if (cudaMemcpyAsync(st->d_mu, h_mu.data(), exp_mu_len, cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+    }
+    if (cudaMemsetAsync(st->d_ws_buf, 0, ws_bytes, stream) != cudaSuccess) return false;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+
+    st->ws_bytes        = ws_bytes;
+    st->allocated_bytes = exp_u_len + exp_c_len + exp_r_len + exp_mu_len + static_cast<uint64_t>(ws_bytes);
+    st->max_dc_norm     = hdr.max_dc_norm;
+    st->u_orth_err      = hdr.u_orth_err;
+    st->max_w_norm      = hdr.max_w_norm;
+    st->energy_captured = hdr.energy_captured;
+    st->eps_xp_coef     = hdr.max_dc_norm * 1.05f + 1e-5f + hdr.u_orth_err * hdr.max_w_norm;
+    st->has_mu          = has_mu;
+    st->pca_dim         = 32u;
+
+    uint8_t* p = reinterpret_cast<uint8_t*>(st->d_ws_buf);
+    const size_t T = static_cast<size_t>(max_T);
+    const size_t K = static_cast<size_t>(max_candidates);
+    auto take = [&](size_t bytes) -> void* {
+        void* cur = p;
+        p += q2::align_up_256(bytes);
+        return cur;
+    };
+
+    st->d_xp                  = reinterpret_cast<float*>(take(T * 32u * sizeof(float)));
+    st->d_x_res_norm          = reinterpret_cast<float*>(take(T * sizeof(float)));
+    st->d_mu_dot_x            = reinterpret_cast<float*>(take(T * sizeof(float)));
+    st->d_token_eps           = reinterpret_cast<float*>(take(T * sizeof(float)));
+    st->d_ub                  = reinterpret_cast<float*>(take(T * static_cast<size_t>(V) * sizeof(float)));
+    st->d_seed_dot            = reinterpret_cast<uint64_t*>(take(T * 8u * sizeof(uint64_t)));
+    st->d_seed_ub             = reinterpret_cast<uint64_t*>(take(T * 4u * sizeof(uint64_t)));
+    st->d_max_lb_u32          = reinterpret_cast<uint32_t*>(take(T * sizeof(uint32_t)));
+    st->d_tau                 = reinterpret_cast<float*>(take(T * sizeof(float)));
+    st->d_seed_best_packed    = reinterpret_cast<uint64_t*>(take(T * sizeof(uint64_t)));
+    st->d_cand_ids            = reinterpret_cast<int32_t*>(take(T * K * sizeof(int32_t)));
+    st->d_cand_count          = reinterpret_cast<uint32_t*>(take(T * sizeof(uint32_t)));
+    st->d_fallback_flags      = reinterpret_cast<uint32_t*>(take(T * sizeof(uint32_t)));
+    st->d_top1_id             = reinterpret_cast<int32_t*>(take(T * sizeof(int32_t)));
+    st->d_top1_logit          = reinterpret_cast<float*>(take(T * sizeof(float)));
+    st->d_rescore_best_packed = reinterpret_cast<uint64_t*>(take(T * sizeof(uint64_t)));
+    st->d_rescore_done_ctas   = reinterpret_cast<uint32_t*>(take(T * sizeof(uint32_t)));
+    st->d_fb_best_packed      = reinterpret_cast<uint64_t*>(take(T * sizeof(uint64_t)));
+    st->d_fb_done_ctas        = reinterpret_cast<uint32_t*>(take(T * sizeof(uint32_t)));
+    st->d_total_rows          = reinterpret_cast<uint64_t*>(take(sizeof(uint64_t)));
+    st->d_total_survivors     = reinterpret_cast<uint64_t*>(take(sizeof(uint64_t)));
+    st->d_fallback_count      = reinterpret_cast<uint64_t*>(take(sizeof(uint64_t)));
+    return true;
+}
+
+static inline q2::Fp8RowWeightView make_pca32_fp8_view(const Qwen4LmHeadPca32* st) {
+    q2::Fp8RowWeightView v{};
+    v.data         = reinterpret_cast<const uint8_t*>(st->w_data);
+    v.row_scales   = st->w_row_scales;
+    v.V            = st->V;
+    v.H            = st->H;
+    v.global_scale = st->w_global_scale;
+    return v;
+}
+
+static inline q2::Bf16WeightView make_pca32_bf16_view(const Qwen4LmHeadPca32* st) {
+    q2::Bf16WeightView v{};
+    v.data = reinterpret_cast<const __nv_bfloat16*>(st->w_data);
+    v.V    = st->V;
+    v.H    = st->H;
+    return v;
+}
+
+template <typename ActT>
+static bool launch_pca32_impl(
+    const Qwen4LmHeadPca32* st,
+    const ActT*             d_h,
+    uint32_t                T,
+    int32_t*                d_out_tokens,
+    cudaStream_t            stream,
+    uint32_t*               d_out_flags,
+    float*                  d_out_top1_logit,
+    bool                    run_device_fallback)
+{
+    if (T == 0u) return true;
+    if (!st || !st->initialized || !d_h || T > st->max_T) return false;
+
+    int32_t*  tok_dst   = d_out_tokens ? d_out_tokens : st->d_top1_id;
+    uint32_t* flags_dst = d_out_flags ? d_out_flags : st->d_fallback_flags;
+
+    /* Stage 0: Project hidden state(s) onto U, exact residual L2 norm, reset per-step counters. */
+    k_pca32_prep<ActT><<<T, 256, 0, stream>>>(
+        d_h, st->d_U, st->d_mu,
+        st->d_xp, st->d_x_res_norm, st->d_mu_dot_x, st->d_token_eps,
+        st->d_seed_dot, st->d_seed_ub, st->d_max_lb_u32,
+        st->d_seed_best_packed, st->d_cand_count, flags_dst,
+        st->d_rescore_best_packed, st->d_rescore_done_ctas,
+        st->H, st->eps_xp_coef);
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    /* Stage 1: L2-resident PCA-32 upper-bound & seed screen across all V rows. */
+    const uint32_t row_ctas_all = (st->V + 31u) / 32u;
+    const uint32_t screen_gx    = (row_ctas_all < 384u) ? ((row_ctas_all > 0u) ? row_ctas_all : 1u) : 384u;
+    if (T == 1u) {
+        k_pca32_screen<1><<<dim3(screen_gx, 1u), 128, 0, stream>>>(
+            st->d_C, st->d_R, st->d_xp, st->d_x_res_norm, st->d_mu_dot_x, flags_dst,
+            st->d_ub, st->d_seed_dot, st->d_seed_ub, st->d_max_lb_u32, st->V, T);
+    } else if (T == 2u) {
+        k_pca32_screen<2><<<dim3(screen_gx, 1u), 128, 0, stream>>>(
+            st->d_C, st->d_R, st->d_xp, st->d_x_res_norm, st->d_mu_dot_x, flags_dst,
+            st->d_ub, st->d_seed_dot, st->d_seed_ub, st->d_max_lb_u32, st->V, T);
+    } else if (T <= 4u) {
+        k_pca32_screen<4><<<dim3(screen_gx, 1u), 128, 0, stream>>>(
+            st->d_C, st->d_R, st->d_xp, st->d_x_res_norm, st->d_mu_dot_x, flags_dst,
+            st->d_ub, st->d_seed_dot, st->d_seed_ub, st->d_max_lb_u32, st->V, T);
+    } else {
+        const uint32_t gy = (T + 7u) / 8u;
+        k_pca32_screen<8><<<dim3(screen_gx, gy), 128, 0, stream>>>(
+            st->d_C, st->d_R, st->d_xp, st->d_x_res_norm, st->d_mu_dot_x, flags_dst,
+            st->d_ub, st->d_seed_dot, st->d_seed_ub, st->d_max_lb_u32, st->V, T);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    /* Stage 1b: Exact evaluation of top-12 seeds -> tightest exact pruning threshold tau[t]. */
+    if (st->is_fp8_row) {
+        const q2::Fp8RowWeightView exact_w = make_pca32_fp8_view(st);
+        k_pca32_eval_seeds<q2::Fp8RowWeightView, ActT><<<T, 128, 0, stream>>>(
+            exact_w, d_h, st->d_seed_dot, st->d_seed_ub, st->d_max_lb_u32, st->d_token_eps,
+            flags_dst, st->d_tau, st->d_seed_best_packed, st->output_multiplier);
+    } else {
+        const q2::Bf16WeightView exact_w = make_pca32_bf16_view(st);
+        k_pca32_eval_seeds<q2::Bf16WeightView, ActT><<<T, 128, 0, stream>>>(
+            exact_w, d_h, st->d_seed_dot, st->d_seed_ub, st->d_max_lb_u32, st->d_token_eps,
+            flags_dst, st->d_tau, st->d_seed_best_packed, st->output_multiplier);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    /* Stage 2: Vectorized warp-ballot survivor compaction from L2-hot d_ub. */
+    const uint32_t filt_blocks = (st->V + 1023u) / 1024u;
+    const uint32_t filt_gx     = (filt_blocks < 256u) ? ((filt_blocks > 0u) ? filt_blocks : 1u) : 256u;
+    k_pca32_filter<<<dim3(filt_gx, T), 256, 0, stream>>>(
+        st->d_ub, st->d_tau, st->d_cand_ids, st->d_cand_count, flags_dst,
+        st->V, st->max_candidates);
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    /* Stage 3: Exact FP32 rescore over all surviving candidates. */
+    const uint32_t rescore_gx = 32u;
+    if (st->is_fp8_row) {
+        const q2::Fp8RowWeightView exact_w = make_pca32_fp8_view(st);
+        k_pca32_rescore<q2::Fp8RowWeightView, ActT><<<dim3(rescore_gx, T), 128, 0, stream>>>(
+            exact_w, d_h, st->d_cand_ids, st->d_cand_count, st->d_seed_best_packed,
+            flags_dst, st->d_rescore_best_packed, st->d_rescore_done_ctas,
+            tok_dst, st->d_top1_logit, st->d_total_rows, st->d_total_survivors,
+            st->max_candidates, st->output_multiplier, st->softcap);
+    } else {
+        const q2::Bf16WeightView exact_w = make_pca32_bf16_view(st);
+        k_pca32_rescore<q2::Bf16WeightView, ActT><<<dim3(rescore_gx, T), 128, 0, stream>>>(
+            exact_w, d_h, st->d_cand_ids, st->d_cand_count, st->d_seed_best_packed,
+            flags_dst, st->d_rescore_best_packed, st->d_rescore_done_ctas,
+            tok_dst, st->d_top1_logit, st->d_total_rows, st->d_total_survivors,
+            st->max_candidates, st->output_multiplier, st->softcap);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    if (!run_device_fallback) {
+        if (d_out_top1_logit && d_out_top1_logit != st->d_top1_logit) {
+            if (cudaMemcpyAsync(d_out_top1_logit, st->d_top1_logit,
+                                static_cast<size_t>(T) * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /* Stage 4: Zero-host-sync exact full-vocab device fallback for any overflow/non-finite row. */
+    float* safe_top1_out = (d_out_top1_logit && d_out_top1_logit != st->d_top1_logit)
+                               ? d_out_top1_logit
+                               : nullptr;
+    const uint32_t fb_rows = (st->V + 63u) / 64u;
+    const uint32_t fb_grid = (fb_rows < 192u) ? ((fb_rows > 0u) ? fb_rows : 1u) : 192u;
+    if (st->is_fp8_row) {
+        const q2::Fp8RowWeightView exact_w = make_pca32_fp8_view(st);
+        k_qwen4_q2_exact_fallback<q2::Fp8RowWeightView, ActT, false>
+            <<<fb_grid, 128, 0, stream>>>(
+                exact_w, d_h, flags_dst,
+                st->d_top1_logit, nullptr,
+                st->d_cand_ids, st->d_cand_count,
+                st->d_fb_best_packed, st->d_fb_done_ctas,
+                tok_dst, safe_top1_out,
+                st->d_fallback_count, nullptr,
+                T, st->max_candidates,
+                st->output_multiplier, st->softcap, 0.0f);
+    } else {
+        const q2::Bf16WeightView exact_w = make_pca32_bf16_view(st);
+        k_qwen4_q2_exact_fallback<q2::Bf16WeightView, ActT, false>
+            <<<fb_grid, 128, 0, stream>>>(
+                exact_w, d_h, flags_dst,
+                st->d_top1_logit, nullptr,
+                st->d_cand_ids, st->d_cand_count,
+                st->d_fb_best_packed, st->d_fb_done_ctas,
+                tok_dst, safe_top1_out,
+                st->d_fallback_count, nullptr,
+                T, st->max_candidates,
+                st->output_multiplier, st->softcap, 0.0f);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+} /* anonymous namespace */
+
+bool qwen4_lm_head_pca32_init_fp8(
+    Qwen4LmHeadPca32* st,
+    const char*       sidecar_path,
+    const uint8_t*    d_w_fp8,
+    const float*      d_row_scales,
+    uint32_t          V,
+    uint32_t          H,
+    float             global_scale,
+    uint32_t          max_T,
+    uint32_t          max_candidates,
+    cudaStream_t      stream)
+{
+    if (!st || !sidecar_path || !d_w_fp8 || V == 0u || H == 0u || (H & 15u) != 0u) return false;
+    if (max_T == 0u) max_T = 32u;
+    if (max_candidates == 0u) max_candidates = 4096u;
+
+    qwen4_lm_head_pca32_free(st);
+
+    st->V              = V;
+    st->H              = H;
+    st->max_T          = max_T;
+    st->max_candidates = max_candidates;
+    st->w_data         = d_w_fp8;
+    st->w_row_scales   = d_row_scales;
+    st->w_global_scale = global_scale;
+    st->is_fp8_row     = true;
+
+    if (!init_pca32_common(st, sidecar_path, V, H, max_T, max_candidates, stream)) {
+        qwen4_lm_head_pca32_free(st);
+        return false;
+    }
+    st->initialized = true;
+    return true;
+}
+
+bool qwen4_lm_head_pca32_init_bf16(
+    Qwen4LmHeadPca32*    st,
+    const char*          sidecar_path,
+    const __nv_bfloat16* d_w_bf16,
+    uint32_t             V,
+    uint32_t             H,
+    uint32_t             max_T,
+    uint32_t             max_candidates,
+    cudaStream_t         stream)
+{
+    if (!st || !sidecar_path || !d_w_bf16 || V == 0u || H == 0u || (H & 15u) != 0u) return false;
+    if (max_T == 0u) max_T = 32u;
+    if (max_candidates == 0u) max_candidates = 4096u;
+
+    qwen4_lm_head_pca32_free(st);
+
+    st->V              = V;
+    st->H              = H;
+    st->max_T          = max_T;
+    st->max_candidates = max_candidates;
+    st->w_data         = d_w_bf16;
+    st->w_row_scales   = nullptr;
+    st->w_global_scale = 1.0f;
+    st->is_fp8_row     = false;
+
+    if (!init_pca32_common(st, sidecar_path, V, H, max_T, max_candidates, stream)) {
+        qwen4_lm_head_pca32_free(st);
+        return false;
+    }
+    st->initialized = true;
+    return true;
+}
+
+void qwen4_lm_head_pca32_free(Qwen4LmHeadPca32* st) {
+    if (!st) return;
+    if (st->d_U)      cudaFree(st->d_U);
+    if (st->d_C)      cudaFree(st->d_C);
+    if (st->d_R)      cudaFree(st->d_R);
+    if (st->d_mu)     cudaFree(st->d_mu);
+    if (st->d_ws_buf) cudaFree(st->d_ws_buf);
+    *st = Qwen4LmHeadPca32{};
+}
+
+bool qwen4_lm_head_pca32_can_use(
+    const Qwen4LmHeadPca32* st,
+    uint32_t                T,
+    float                   temperature,
+    bool                    need_logprobs,
+    bool                    echo,
+    bool                    need_full_logits,
+    float                   presence_penalty,
+    float                   repetition_penalty,
+    bool                    has_logit_bias,
+    bool                    has_grammar_mask,
+    uint32_t                V_limit,
+    bool                    bypass_env_check)
+{
+    if (!bypass_env_check && !qwen4_lm_head_pca32_enabled()) return false;
+    if (!st || !st->initialized) return false;
+    if (T == 0u || T > st->max_T) return false;
+    if (need_full_logits) return false;
+    if (V_limit > 0u && V_limit < st->V) return false;
+    if (!std::isfinite(temperature)) return false;
+    if (!std::isfinite(st->output_multiplier) || st->output_multiplier <= 0.0f) return false;
+
+    const bool has_penalties =
+        (!std::isfinite(presence_penalty)   || presence_penalty   != 0.0f) ||
+        (!std::isfinite(repetition_penalty) || repetition_penalty != 1.0f);
+
+    return q2::can_use_q2_greedy_screen(
+        temperature,
+        need_logprobs,
+        echo,
+        has_logit_bias || has_grammar_mask,
+        has_penalties);
+}
+
+bool qwen4_lm_head_pca32_launch_f32(
+    const Qwen4LmHeadPca32* st,
+    const float*            d_h_f32,
+    uint32_t                T,
+    int32_t*                d_out_tokens,
+    cudaStream_t            stream,
+    uint32_t*               d_out_flags,
+    float*                  d_out_top1_logit,
+    bool                    run_device_fallback)
+{
+    return launch_pca32_impl<float>(
+        st, d_h_f32, T, d_out_tokens, stream, d_out_flags, d_out_top1_logit, run_device_fallback);
+}
+
+bool qwen4_lm_head_pca32_launch_bf16(
+    const Qwen4LmHeadPca32* st,
+    const __nv_bfloat16*    d_h_bf16,
+    uint32_t                T,
+    int32_t*                d_out_tokens,
+    cudaStream_t            stream,
+    uint32_t*               d_out_flags,
+    float*                  d_out_top1_logit,
+    bool                    run_device_fallback)
+{
+    return launch_pca32_impl<__nv_bfloat16>(
+        st, d_h_bf16, T, d_out_tokens, stream, d_out_flags, d_out_top1_logit, run_device_fallback);
+}
+
+bool qwen4_lm_head_pca32_launch_fp16(
+    const Qwen4LmHeadPca32* st,
+    const __half*           d_h_fp16,
+    uint32_t                T,
+    int32_t*                d_out_tokens,
+    cudaStream_t            stream,
+    uint32_t*               d_out_flags,
+    float*                  d_out_top1_logit,
+    bool                    run_device_fallback)
+{
+    return launch_pca32_impl<__half>(
+        st, d_h_fp16, T, d_out_tokens, stream, d_out_flags, d_out_top1_logit, run_device_fallback);
+}
+
+bool qwen4_lm_head_pca32_read_stats(
+    const Qwen4LmHeadPca32* st, Qwen4LmHeadPca32Stats* out, cudaStream_t stream)
+{
+    if (!st || !st->initialized || !out) return false;
+    uint64_t tr = 0ull, ts = 0ull, fb = 0ull;
+    if (cudaMemcpyAsync(&tr, st->d_total_rows,      sizeof(uint64_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(&ts, st->d_total_survivors, sizeof(uint64_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(&fb, st->d_fallback_count,  sizeof(uint64_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    out->total_rows      = tr;
+    out->total_survivors = ts;
+    out->fallback_rows   = fb;
+    return true;
+}
+
+bool qwen4_lm_head_pca32_reset_stats(const Qwen4LmHeadPca32* st, cudaStream_t stream) {
+    if (!st || !st->initialized) return false;
+    if (cudaMemsetAsync(st->d_total_rows,      0, sizeof(uint64_t), stream) != cudaSuccess) return false;
+    if (cudaMemsetAsync(st->d_total_survivors, 0, sizeof(uint64_t), stream) != cudaSuccess) return false;
+    if (cudaMemsetAsync(st->d_fallback_count,  0, sizeof(uint64_t), stream) != cudaSuccess) return false;
     return true;
 }

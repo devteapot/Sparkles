@@ -265,13 +265,16 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
  * 8. Mixture-of-Experts (MoE) Kernels
  * ============================================================================ */
 
-/* Ultra-fast 1-warp register-only router softmax + top-K (NE <= 256, NS <= 8):
- * Zero __syncthreads(), zero SMEM, 6x faster than 256-thread block reduction! */
+/* Ultra-fast 1-warp register-only router softmax + top-K (NE <= 256, NS <= 16):
+ * Zero __syncthreads(), zero SMEM contention, 6x faster than 256-thread block reduction!
+ * topk_norm_mode:
+ *   0 = standard renorm over all NS selected experts
+ *   1 = Eq. 4 renorm: normalize all NS weights by sum of top-min(NS, 8) weights only */
 static __global__ void __launch_bounds__(32) moe_router_topk_warp_kernel(
     int32_t* __restrict__ selected,
     float* __restrict__ weights,
     const float* __restrict__ logits,
-    uint32_t NE, uint32_t NS)
+    uint32_t NE, uint32_t NS, int topk_norm_mode)
 {
     const uint32_t t = blockIdx.x;
     const uint32_t lane = threadIdx.x;
@@ -304,7 +307,8 @@ static __global__ void __launch_bounds__(32) moe_router_topk_warp_kernel(
         v[i] = (e < NE) ? (v[i] * inv_tot) : -1.0f;
     }
 
-    __shared__ float sel_w[8];
+    __shared__ float sel_w[16];
+    const uint32_t norm_k = (topk_norm_mode == 1 && NS > 8u) ? 8u : NS;
     float wsum = 0.0f;
 
     for (uint32_t s = 0; s < NS; ++s) {
@@ -337,7 +341,7 @@ static __global__ void __launch_bounds__(32) moe_router_topk_warp_kernel(
         if (lane == 0u) {
             selected[(uint64_t)t * NS + s] = (int32_t)id;
             sel_w[s] = best;
-            wsum += best;
+            if (s < norm_k) wsum += best;
         }
     }
 
@@ -349,7 +353,7 @@ static __global__ void __launch_bounds__(32) moe_router_topk_warp_kernel(
     }
 }
 
-/* Fused BF16 Router GEMV + Last-CTA 1-Warp Softmax & Top-K (NE <= 256, NS <= 8, E % 16 == 0).
+/* Fused BF16 Router GEMV + Last-CTA 1-Warp Softmax & Top-K (NE <= 256, NS <= 16, E % 16 == 0).
  * - 4-warp cooperative row GEMV matching gemv_coop_row<BF16,4> (Grid = NE = 256 CTAs, Block = 128):
  *   for K=2048, each thread issues ONLY 1x 256-bit ld_stream_256b_u8 load (zero loop latency!).
  * - Single last CTA (via __threadfence + self-resetting atomicAdd) executes exact softmax + top-K on hot L2 logits!
@@ -363,6 +367,7 @@ static __global__ void __launch_bounds__(128) moe_router_bf16_topk_fused_kernel(
     const __nv_bfloat16* __restrict__ w_data,
     const float* __restrict__ x,
     uint32_t T, uint32_t NE, uint32_t NS, uint32_t K,
+    int topk_norm_mode = 0,
     uint32_t zero_opaque = 0u)
 {
     const uint32_t tid  = threadIdx.x;
@@ -435,6 +440,9 @@ static __global__ void __launch_bounds__(128) moe_router_bf16_topk_fused_kernel(
 
     if (tid == 0u) done_ctas[0] = 0u;
 
+    __shared__ float sel_w[4][16];
+    const uint32_t norm_k = (topk_norm_mode == 1 && NS > 8u) ? 8u : NS;
+
     /* Each warp t = 0..T-1 runs exact register-only softmax + top-K (for T<=4, all T tokens run in parallel!) */
     for (uint32_t t = warp; t < T; t += 4u) {
         const float* row = router_logits + (uint64_t)t * NE;
@@ -465,7 +473,6 @@ static __global__ void __launch_bounds__(128) moe_router_bf16_topk_fused_kernel(
             v[i] = (e < NE) ? (v[i] * inv_tot) : -1.0f;
         }
 
-        __shared__ float sel_w[4][8];
         float wsum = 0.0f;
         for (uint32_t s = 0; s < NS; ++s) {
             float best = -1.0f;
@@ -491,7 +498,7 @@ static __global__ void __launch_bounds__(128) moe_router_bf16_topk_fused_kernel(
             if (lane == 0u) {
                 selected[(uint64_t)t * NS + s] = (int32_t)id;
                 sel_w[warp][s] = best;
-                wsum += best;
+                if (s < norm_k) wsum += best;
             }
         }
         if (lane == 0u) {
@@ -507,7 +514,7 @@ static __global__ void moe_router_topk_kernel(
     int32_t* __restrict__ selected,
     float* __restrict__ weights,
     const float* __restrict__ logits,
-    uint32_t NE, uint32_t NS)
+    uint32_t NE, uint32_t NS, int topk_norm_mode)
 {
     const uint32_t t = blockIdx.x;
     const uint32_t tid = threadIdx.x;
@@ -566,8 +573,9 @@ static __global__ void moe_router_topk_kernel(
     }
 
     if (tid == 0u) {
+        const uint32_t norm_k = (topk_norm_mode == 1 && NS > 8u) ? 8u : NS;
         float wsum = 0.0f;
-        for (uint32_t s = 0; s < NS; ++s) wsum += weights[(uint64_t)t * NS + s];
+        for (uint32_t s = 0; s < norm_k; ++s) wsum += weights[(uint64_t)t * NS + s];
         red[0] = wsum > 0.0f ? (1.0f / wsum) : 1.0f;
     }
     __syncthreads();
@@ -576,7 +584,7 @@ static __global__ void moe_router_topk_kernel(
     }
 }
 
-/* Zero-kernel warp-ballot __match_any_sync expert deduplication for nslots <= 32 (T <= 4, NS <= 8).
+/* Zero-kernel warp-ballot __match_any_sync expert deduplication for nslots <= 32 (T * NS <= 32).
  * Called by warp 0; writes unique expert IDs to uexp[0..nuniq-1] and slot bitmasks to umask[0..nuniq-1]. */
 __device__ __forceinline__ void compact_unique_experts_32(
     const int32_t* __restrict__ selected, uint32_t nslots,
@@ -5663,7 +5671,7 @@ static __global__ void __launch_bounds__(256, 2) moe_shared_gate_up_swiglu_tc_mu
     }
 }
 
-/* Single-CTA parallel warp-scan route packer for Batched Decode MoE (T <= 32, NE <= 256, NS <= 8 -> <=256 slots).
+/* Single-CTA parallel warp-scan route packer for Batched Decode MoE (T <= 32, NE <= 256, NS <= 16 -> <=512 slots).
  * CUDA-Graph safe, ZERO global atomics, O(log 256) parallel prefix scan! */
 static __global__ void __launch_bounds__(256) moe_pack_active_experts_kernel(
     int32_t* __restrict__ active_exp,
@@ -6581,10 +6589,10 @@ static __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_batch_ker
     uint32_t T, uint32_t NS, uint32_t E, uint32_t FF, uint32_t FFp, uint32_t sh_FFp, uint32_t hc,
     uint64_t exp_data_stride, uint64_t exp_scale_stride)
 {
-    __shared__ uint16_t s_exp[128];
-    __shared__ uint16_t s_off[129];
-    __shared__ uint16_t s_flats[128];
-    __shared__ float    s_rw[128];
+    __shared__ uint16_t s_exp[256];
+    __shared__ uint16_t s_off[257];
+    __shared__ uint16_t s_flats[256];
+    __shared__ float    s_rw[256];
     __shared__ uint32_t s_nu;
     __shared__ float    s_tot0[4][ROWS][32];
     __shared__ float    s_tot1[4][ROWS][32];
@@ -6594,16 +6602,15 @@ static __global__ void __launch_bounds__(128) moe_down_reduce_hc_nvfp4_batch_ker
     const uint32_t lane = tid & 31u;
     const uint32_t total_slots = T * NS;
 
-    if (tid == 0u) s_nu = min(n_active[0], 128u);
+    if (tid == 0u) s_nu = min(n_active[0], 256u);
     __syncthreads();
     const uint32_t nu = s_nu;
-    if (tid < nu) s_exp[tid] = (uint16_t)active_exp[tid];
-    if (tid <= nu) s_off[tid] = (uint16_t)active_off[tid];
-    if (nu == 128u && tid == 0u) s_off[128] = (uint16_t)active_off[128];
-    if (tid < total_slots) {
-        const uint32_t fl = active_flats[tid];
-        s_flats[tid] = (uint16_t)fl;
-        s_rw[tid]    = router_w[fl];
+    for (uint32_t i = tid; i < nu; i += 128u) s_exp[i] = (uint16_t)active_exp[i];
+    for (uint32_t i = tid; i <= nu; i += 128u) s_off[i] = (uint16_t)active_off[i];
+    for (uint32_t i = tid; i < total_slots && i < 256u; i += 128u) {
+        const uint32_t fl = active_flats[i];
+        s_flats[i] = (uint16_t)fl;
+        s_rw[i]    = router_w[fl];
     }
     for (uint32_t t = 0; t < T; ++t) {
         s_tot0[warp][t][lane] = 0.0f;
@@ -6824,14 +6831,44 @@ bool launch_moe_shared_gate_up_swiglu(
     return cudaGetLastError() == cudaSuccess;
 }
 
+void launch_moe_router_topk_ex(
+    int32_t* d_selected, float* d_weights, const float* d_router,
+    uint32_t T, uint32_t NE, uint32_t NS, int topk_norm_mode, cudaStream_t stream)
+{
+    if (NE <= 256u && NS <= 16u) {
+        moe_router_topk_warp_kernel<<<T, 32, 0, stream>>>(
+            d_selected, d_weights, d_router, NE, NS, topk_norm_mode);
+    } else {
+        moe_router_topk_kernel<<<T, 256, 0, stream>>>(
+            d_selected, d_weights, d_router, NE, NS, topk_norm_mode);
+    }
+}
+
 void launch_moe_router_topk(
     int32_t* d_selected, float* d_weights, const float* d_router,
     uint32_t T, uint32_t NE, uint32_t NS, cudaStream_t stream)
 {
-    if (NE <= 256u && NS <= 8u) {
-        moe_router_topk_warp_kernel<<<T, 32, 0, stream>>>(d_selected, d_weights, d_router, NE, NS);
+    launch_moe_router_topk_ex(d_selected, d_weights, d_router, T, NE, NS, 0, stream);
+}
+
+void launch_moe_router_bf16_topk_fused_ex(
+    int32_t* d_selected, float* d_weights, float* d_router, uint32_t* d_done,
+    const __nv_bfloat16* router_w, const float* d_mixed,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, int topk_norm_mode, cudaStream_t stream)
+{
+    const uint32_t grid = NE;
+    if (T == 1u) {
+        pdl_launch(moe_router_bf16_topk_fused_kernel<1>, dim3(grid), dim3(128), 0, stream, true,
+                   d_selected, d_weights, d_router, d_done, router_w, d_mixed, 1u, NE, NS, E, topk_norm_mode, 0u);
+    } else if (T <= 2u) {
+        moe_router_bf16_topk_fused_kernel<2><<<grid, 128, 0, stream>>>(
+            d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E, topk_norm_mode);
+    } else if (T <= 4u) {
+        moe_router_bf16_topk_fused_kernel<4><<<grid, 128, 0, stream>>>(
+            d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E, topk_norm_mode);
     } else {
-        moe_router_topk_kernel<<<T, 256, 0, stream>>>(d_selected, d_weights, d_router, NE, NS);
+        moe_router_bf16_topk_fused_kernel<8><<<grid, 128, 0, stream>>>(
+            d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E, topk_norm_mode);
     }
 }
 
@@ -6840,20 +6877,8 @@ void launch_moe_router_bf16_topk_fused(
     const __nv_bfloat16* router_w, const float* d_mixed,
     uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, cudaStream_t stream)
 {
-    const uint32_t grid = NE;
-    if (T == 1u) {
-        pdl_launch(moe_router_bf16_topk_fused_kernel<1>, dim3(grid), dim3(128), 0, stream, true,
-                   d_selected, d_weights, d_router, d_done, router_w, d_mixed, 1u, NE, NS, E, 0u);
-    } else if (T <= 2u) {
-        moe_router_bf16_topk_fused_kernel<2><<<grid, 128, 0, stream>>>(
-            d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E);
-    } else if (T <= 4u) {
-        moe_router_bf16_topk_fused_kernel<4><<<grid, 128, 0, stream>>>(
-            d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E);
-    } else {
-        moe_router_bf16_topk_fused_kernel<8><<<grid, 128, 0, stream>>>(
-            d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E);
-    }
+    launch_moe_router_bf16_topk_fused_ex(
+        d_selected, d_weights, d_router, d_done, router_w, d_mixed, T, NE, NS, E, 0, stream);
 }
 
 bool launch_moe_pack_and_gate_up_batch(
@@ -7049,7 +7074,7 @@ bool launch_moe_down_reduce_hc_decode(
                 }
             }
             return cudaGetLastError() == cudaSuccess;
-        } else if (use_batch_pack) {
+        } else if (use_batch_pack && T <= 16u && T * NS <= 256u && NE <= 256u) {
             if (T <= 8u) {
                 if (sh_dtype == Q4GB10_DTYPE_NVFP4) {
                     moe_down_reduce_hc_nvfp4_batch_kernel<8, Q4GB10_DTYPE_NVFP4><<<(E + 7u) / 8u, 128, 0, stream>>>(

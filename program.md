@@ -110,3 +110,20 @@ d4e5f6g	0.00	0.0	NAN	0.0	0.0%	crash	broken NVFP4 scale swizzle index
    - **Otherwise discard:** `git reset --hard HEAD~1` (leaving the untracked `results.tsv` row as permanent negative evidence!).
 7. **Plateau escalation:** If 3 consecutive experiments land inside noise, run `nsys profile` + `cuobjdump -sass` on the hottest kernel to find the real DRAM-sector / register-spill / launch bottleneck before making the next edit.
 8. **NEVER STOP** until manually interrupted or all levers within scope reach ≥85–90% of the measured GB10 roofline and pass the full 32K needle qualification gate (`--needle-ctx 32k`).
+
+---
+
+## 7. Sprint 28 Certified Milestone Summary
+
+- **Locked Defaults:**
+  - `PLEQ4LM1` 4-bit Block-32 Gaussian Lloyd-Max PLE (`10.13 GiB`, `-9.24 GiB` vs FP8).
+  - `MOEI3GU1` Hybrid `3.67 bpw` `INT3-G128` Gate/Up on trunk `L2..L38` (`7.52 GiB`, FP32-acc `max_abs=4.65e-6`, `204–227 GB/s` GB10 BW, with `L0/L1/L39` protected on native `NVFP4 H2-GPTQ`).
+- **Opt-In Levers:**
+  - Clean-room MIT `Q4-DSpark-16` drafter (`1.30 GiB`, `1.27 ms/rd` single-pass `block_size=16`, zero PDL).
+  - Phase-routed `<think>` Top-12 Eq. 4 (`SPARKLES_THINK_TOPK_MODE={1,2}`) + always-active `</think>` spec truncation.
+  - `PCA-32` L2 exact-certificate greedy `lm_head` (`SPARKLES_LM_HEAD_PCA32=1`, `1024/1024` exact).
+- **Certified Numbers:**
+  - `128K c32` GPU alloc **`48.47 GiB`** (`-1.76 GiB` vs `v3.4.0` `50.23 GiB`), cold load `5.23s`.
+  - SMB 55.7K Fidelity: **`1.323062` short** (`-0.0033` better than `v3.4.0`) / **`0.616859` 32K** (`nf=0`).
+  - **`hard` n=32 `32/32` (`100.0%`, `+4` vs `v3.4.0` `28/32`)**, `hard-smoke c4/1536 12/12`, Vision E2E **`12/12`**, `512/512` code `Q2=0 vs 1`.
+  - Speedups & thermals: `c1 code +16.3%..+19.9%`, `math +9.2%`, `json +8.7%`, `prose +4.0%..+7.8%`, `C2 +20.0%`, `C8 +6.8%..+10.3%`, Staggered C4 wall `-6.8%`, peak `70.3–80.2W / 81–82°C`.

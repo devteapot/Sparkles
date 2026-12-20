@@ -160,7 +160,7 @@ struct ServingBatchMtpInput {
     int32_t  rope_delta[MAX_BATCH_MTP];
     uint32_t draft_vocab_limit;
     uint32_t ignore_eos_mask;
-    uint32_t pad1;
+    int32_t  spec_stop_tok;
     uint32_t pad2;
 };
 
@@ -170,6 +170,7 @@ struct BatchMtpCycleState {
     uint32_t pos0[MAX_BATCH_MTP];                              /* starting trunk pos per session */
     uint32_t n_acc[MAX_BATCH_MTP];                             /* accepted draft count per session (0..kd) */
     uint32_t ignore_eos_mask;                                  /* bit s set => slot s ignores EOS during spec accept */
+    int32_t  spec_stop_tok;                                    /* >= 0 => stop spec accept inclusively (e.g. </think>) */
 };
 
 struct MtpCycleInput {
@@ -178,6 +179,7 @@ struct MtpCycleInput {
     int32_t  rope_delta;
     uint32_t draft_vocab_limit;
     uint32_t ignore_eos;
+    int32_t  spec_stop_tok;
 };
 
 struct MtpCycleState {
@@ -187,6 +189,7 @@ struct MtpCycleState {
     uint32_t n_acc;         /* accepted draft count [0..kd] */
     int32_t  rope_delta;
     uint32_t ignore_eos;    /* 1 = do not truncate speculative acceptance on EOS */
+    int32_t  spec_stop_tok; /* >= 0 => stop spec accept inclusively (e.g. </think>) */
 };
 
 struct RopeArgs {
@@ -344,12 +347,12 @@ void launch_batch_mtp_prep_verify_ctrl(
     const BatchMtpCycleState* st, uint32_t B, cudaStream_t stream);
 
 void launch_batch_mtp_ple_hash_gather_verify(
-    bool ple_is_fp8, float* d_ple_emb, int32_t* d_ple_prev_all, int32_t* d_snap_prev_all,
-    const void* ngram_table, const __half* ngram_scales,
+    int ple_fmt, float* d_ple_emb, int32_t* d_ple_prev_all, int32_t* d_snap_prev_all,
+    const void* ngram_table, const void* ngram_scales,
     const int32_t* d_vtoks, const int64_t* d_multipliers, const int64_t* d_head_offsets,
     const int64_t* d_head_vocabs, uint32_t B, uint32_t ple_prev_stride,
     uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t row_dim, int32_t ple_eos_id,
-    cudaStream_t stream);
+    cudaStream_t stream, const float* q4_lut = nullptr);
 
 void launch_batch_mtp_ple_conv_verify(
     float* R_buf, const float* d_ple_gated, const float* d_ple_normed,
@@ -404,10 +407,19 @@ void launch_moe_router_topk(
     int32_t* d_selected, float* d_weights, const float* d_router,
     uint32_t T, uint32_t NE, uint32_t NS, cudaStream_t stream);
 
+void launch_moe_router_topk_ex(
+    int32_t* d_selected, float* d_weights, const float* d_router,
+    uint32_t T, uint32_t NE, uint32_t NS, int topk_norm_mode, cudaStream_t stream);
+
 void launch_moe_router_bf16_topk_fused(
     int32_t* d_selected, float* d_weights, float* d_router, uint32_t* d_done,
     const __nv_bfloat16* router_w, const float* d_mixed,
     uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, cudaStream_t stream);
+
+void launch_moe_router_bf16_topk_fused_ex(
+    int32_t* d_selected, float* d_weights, float* d_router, uint32_t* d_done,
+    const __nv_bfloat16* router_w, const float* d_mixed,
+    uint32_t T, uint32_t NE, uint32_t NS, uint32_t E, int topk_norm_mode, cudaStream_t stream);
 
 bool launch_moe_pack_and_gate_up_batch(
     float* d_mid, const float* d_mixed,

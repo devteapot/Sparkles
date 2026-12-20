@@ -2,6 +2,7 @@
  * Decode GEMV, Batched Decode GEMV (B=1..16), Argmax, and Pruned 4-Plane LM Head.
  */
 #include "qwen4_common.cuh"
+#include "sidecar_format.h"
 
 namespace qwen4 {
 
@@ -5024,7 +5025,10 @@ static __global__ void batch_mtp_init_cycle_kernel(
     st->vtoks[B + s]  = tok;
     st->pos0[s]       = p0;
     st->n_acc[s]      = 0u;
-    if (s == 0u) st->ignore_eos_mask = in->ignore_eos_mask;
+    if (s == 0u) {
+        st->ignore_eos_mask = in->ignore_eos_mask;
+        st->spec_stop_tok   = -1;
+    }
     bctrl_draft->token_ids[s] = tok;
     bctrl_draft->pos[s]       = (p0 > 0u) ? (p0 - 1u) : 0u;
     bctrl_draft->slot_ids[s]  = s;
@@ -5047,13 +5051,14 @@ static __global__ void batch_mtp_prep_verify_ctrl_kernel(
     bctrl1->slot_ids[s]  = s;
 }
 
-template <bool IS_FP8>
+template <int PLE_FMT>
 static __global__ void __launch_bounds__(256) batch_mtp_ple_hash_gather_verify_kernel(
     float* __restrict__ ple_emb,
     int32_t* __restrict__ ple_prev_all,
     int32_t* __restrict__ snap_prev_all,
     const void* __restrict__ ple_table,
-    const __half* __restrict__ ple_scales,
+    const void* __restrict__ ple_scales,
+    const float* __restrict__ q4_lut,
     const int32_t* __restrict__ vtoks,
     const int64_t* __restrict__ multipliers,
     const int64_t* __restrict__ head_offsets,
@@ -5108,11 +5113,21 @@ static __global__ void __launch_bounds__(256) batch_mtp_ple_hash_gather_verify_k
         const uint32_t c = i % row_dim;
         const uint64_t r0 = s_rids[0][h];
         const uint64_t r1 = s_rids[1][h];
-        if constexpr (IS_FP8) {
-            const float sc0 = __half2float(ple_scales[r0]);
-            const float sc1 = __half2float(ple_scales[r1]);
+        if constexpr (PLE_FMT == PLE_FP8) {
+            const float sc0 = __half2float(((const __half*)ple_scales)[r0]);
+            const float sc1 = __half2float(((const __half*)ple_scales)[r1]);
             ple_emb[(uint64_t)s * E + i]       = e4m3_to_f32(((const uint8_t*)ple_table)[r0 * row_dim + c]) * sc0;
             ple_emb[(uint64_t)(B + s) * E + i] = e4m3_to_f32(((const uint8_t*)ple_table)[r1 * row_dim + c]) * sc1;
+        } else if constexpr (PLE_FMT == PLE_Q4_LM_FP8) {
+            ple_emb[(uint64_t)s * E + i] = ple_q4_lm_dequant_elem<false>(
+                (const uint8_t*)ple_table, ple_scales, q4_lut, r0, c, row_dim);
+            ple_emb[(uint64_t)(B + s) * E + i] = ple_q4_lm_dequant_elem<false>(
+                (const uint8_t*)ple_table, ple_scales, q4_lut, r1, c, row_dim);
+        } else if constexpr (PLE_FMT == PLE_Q4_LM_FP16) {
+            ple_emb[(uint64_t)s * E + i] = ple_q4_lm_dequant_elem<true>(
+                (const uint8_t*)ple_table, ple_scales, q4_lut, r0, c, row_dim);
+            ple_emb[(uint64_t)(B + s) * E + i] = ple_q4_lm_dequant_elem<true>(
+                (const uint8_t*)ple_table, ple_scales, q4_lut, r1, c, row_dim);
         } else {
             ple_emb[(uint64_t)s * E + i]       = __bfloat162float(((const __nv_bfloat16*)ple_table)[r0 * row_dim + c]);
             ple_emb[(uint64_t)(B + s) * E + i] = __bfloat162float(((const __nv_bfloat16*)ple_table)[r1 * row_dim + c]);
@@ -5393,10 +5408,12 @@ static __global__ void batch_mtp_eval_accept_kernel(
     const uint32_t s = threadIdx.x;
     if (s >= B) return;
     const bool slot_ignore_eos = ((st->ignore_eos_mask >> s) & 1u) != 0u;
+    const int32_t spec_stop = st->spec_stop_tok;
     uint32_t acc = 0u;
     for (uint32_t d = 0u; d < kd; ++d) {
         const int32_t pred = st->ver_argmax[d * B + s];
         if (!slot_ignore_eos && ((eos0 >= 0 && pred == eos0) || (eos1 >= 0 && pred == eos1))) break;
+        if (spec_stop >= 0 && pred == spec_stop) break;
         if (pred != st->vtoks[(d + 1u) * B + s]) break;
         ++acc;
     }
@@ -5527,21 +5544,31 @@ void launch_batch_mtp_prep_verify_ctrl(
 }
 
 void launch_batch_mtp_ple_hash_gather_verify(
-    bool ple_is_fp8, float* d_ple_emb, int32_t* d_ple_prev_all, int32_t* d_snap_prev_all,
-    const void* ngram_table, const __half* ngram_scales,
+    int ple_fmt, float* d_ple_emb, int32_t* d_ple_prev_all, int32_t* d_snap_prev_all,
+    const void* ngram_table, const void* ngram_scales,
     const int32_t* d_vtoks, const int64_t* d_multipliers, const int64_t* d_head_offsets,
     const int64_t* d_head_vocabs, uint32_t B, uint32_t ple_prev_stride,
     uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t row_dim, int32_t ple_eos_id,
-    cudaStream_t stream)
+    cudaStream_t stream, const float* q4_lut)
 {
-    if (ple_is_fp8) {
-        batch_mtp_ple_hash_gather_verify_kernel<true><<<B, 256, 0, stream>>>(
-            d_ple_emb, d_ple_prev_all, d_snap_prev_all, ngram_table, ngram_scales,
+    if (ple_fmt == PLE_Q4_LM_FP8) {
+        batch_mtp_ple_hash_gather_verify_kernel<PLE_Q4_LM_FP8><<<B, 256, 0, stream>>>(
+            d_ple_emb, d_ple_prev_all, d_snap_prev_all, ngram_table, ngram_scales, q4_lut,
+            d_vtoks, d_multipliers, d_head_offsets, d_head_vocabs, B, ple_prev_stride,
+            ngram_size, heads_per_ngram, row_dim, ple_eos_id);
+    } else if (ple_fmt == PLE_Q4_LM_FP16) {
+        batch_mtp_ple_hash_gather_verify_kernel<PLE_Q4_LM_FP16><<<B, 256, 0, stream>>>(
+            d_ple_emb, d_ple_prev_all, d_snap_prev_all, ngram_table, ngram_scales, q4_lut,
+            d_vtoks, d_multipliers, d_head_offsets, d_head_vocabs, B, ple_prev_stride,
+            ngram_size, heads_per_ngram, row_dim, ple_eos_id);
+    } else if (ple_fmt == PLE_FP8) {
+        batch_mtp_ple_hash_gather_verify_kernel<PLE_FP8><<<B, 256, 0, stream>>>(
+            d_ple_emb, d_ple_prev_all, d_snap_prev_all, ngram_table, ngram_scales, nullptr,
             d_vtoks, d_multipliers, d_head_offsets, d_head_vocabs, B, ple_prev_stride,
             ngram_size, heads_per_ngram, row_dim, ple_eos_id);
     } else {
-        batch_mtp_ple_hash_gather_verify_kernel<false><<<B, 256, 0, stream>>>(
-            d_ple_emb, d_ple_prev_all, d_snap_prev_all, ngram_table, ngram_scales,
+        batch_mtp_ple_hash_gather_verify_kernel<PLE_BF16><<<B, 256, 0, stream>>>(
+            d_ple_emb, d_ple_prev_all, d_snap_prev_all, ngram_table, nullptr, nullptr,
             d_vtoks, d_multipliers, d_head_offsets, d_head_vocabs, B, ple_prev_stride,
             ngram_size, heads_per_ngram, row_dim, ple_eos_id);
     }

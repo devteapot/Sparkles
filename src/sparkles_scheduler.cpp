@@ -1208,6 +1208,28 @@ struct SparklesScheduler::Impl {
             : 0u;
     }
 
+    /* When a speculative verification step ran in <think> phase (Top-12), scan accepted tokens
+     * for the first occurrence of cfg.think_close_id before EOS or max_tokens. Returns the
+     * inclusive truncated length (k + 1) when </think> appears strictly before the end of the
+     * accepted span (k + 1 < cnt), or cnt if no truncation is needed. */
+    uint32_t find_think_close_trunc_len(const ActiveRequest& ar,
+                                        const int32_t* toks,
+                                        uint32_t cnt) const {
+        if (cfg.think_close_id < 0 || cnt <= 1u) return cnt;
+        bool cur_in_think = ar.in_think;
+        for (uint32_t k = 0u; k < cnt; ++k) {
+            const int32_t tok = toks[k];
+            if (!ar.spec.ignore_eos && caps.is_eos_token(tok)) return cnt;
+            if (ar.generated_count + k + 1u >= ar.spec.max_tokens) return cnt;
+            if (cfg.think_open_id >= 0 && tok == cfg.think_open_id) {
+                cur_in_think = true;
+            } else if (cur_in_think && tok == cfg.think_close_id) {
+                return k + 1u;
+            }
+        }
+        return cnt;
+    }
+
     /* Finalize a generated token before recording into generated_tokens / cur_token / client events.
      * When allow_override is true (token has NOT been fed into the backend KV cache yet) and the
      * thinking budget is exhausted, replaces non-EOS tokens with cfg.think_close_id so BOTH the
@@ -2743,6 +2765,8 @@ struct SparklesScheduler::Impl {
         SamplingParams sp_step = ar.sampling;
         if (compute_first) ar.sampling.counter += 1ull;
         apply_slot_steering(sl);
+        /* Prompt prefill & /v1/completions prompt logprobs MUST always stay Top-8 (in_think=false). */
+        backend->set_decode_think_phase(false, -1);
 
         const bool use_logprob_prefill =
             ar.spec.return_prompt_logprobs ||
@@ -3082,6 +3106,7 @@ struct SparklesScheduler::Impl {
             apply_slot_steering(sl);
         }
 
+        backend->set_decode_think_phase(false, -1);
         if (!backend->prefill_ragged_chunks(W, items.data(), first_toks.data())) {
             backend->sync_stream();
             for (const WaveEntry& we : wave) {
@@ -3335,6 +3360,7 @@ struct SparklesScheduler::Impl {
             apply_slot_steering(sl);
         }
 
+        backend->set_decode_think_phase(false, -1);
         if (!backend->prefill_ragged_chunks(W_tot, items.data(), out_toks.data())) {
             backend->sync_stream();
             for (const WaveEntry& we : pref_wave) finish_slot_request(slots[we.slot_idx], "error", false);
@@ -3449,6 +3475,8 @@ struct SparklesScheduler::Impl {
             sl.mtp_valid = false;
             sl.df_valid  = false;
             apply_slot_steering(sl);
+            /* Logprob evaluation stays strictly Top-8 (0.0000 Fidelity impact). */
+            backend->set_decode_think_phase(false, -1);
 
             int32_t nt = 0;
             float   lp = 0.0f;
@@ -3519,12 +3547,30 @@ struct SparklesScheduler::Impl {
                     const bool ran_df           = used_block_spec || used_suffix_spec;
                     const bool used_solo_mtp    = (!ran_df && sl.mtp_valid && caps.has_mtp);
                     apply_slot_steering(sl);
+                    const bool step_in_think = ar.in_think;
+                    const int32_t spec_stop_tok = (step_in_think && cfg.think_close_id >= 0)
+                                                      ? cfg.think_close_id
+                                                      : -1;
+                    backend->set_decode_think_phase(step_in_think, spec_stop_tok);
                     if (!backend->spec_step_slot0_ex(
                             ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
                             &step_drafted, &step_accepted, &ar.sampling, ar.spec.ignore_eos)) {
                         backend->sync_stream();
                         finish_slot_request(sl, "error", false);
                         return true;
+                    }
+                    /* If this step ran in <think> phase and the backend emitted past </think>,
+                     * transactionally rewind & truncate inclusively at </think> so the very next
+                     * cycle runs in Top-8 mode with 100% KV parity. */
+                    if (step_in_think && emitted.size() > 1u) {
+                        const uint32_t trunc_len = find_think_close_trunc_len(
+                            ar, emitted.data(), (uint32_t)emitted.size());
+                        if (trunc_len < emitted.size() &&
+                            backend->rewind_slot_to_pos(0u, pos_before + trunc_len)) {
+                            const uint64_t dropped = (uint64_t)(emitted.size() - trunc_len);
+                            emitted.resize(trunc_len);
+                            step_accepted = (step_accepted > dropped) ? (step_accepted - dropped) : 0ull;
+                        }
                     }
                     const uint32_t new_pos = backend->session_pos(0u);
                     if (ran_df) {
@@ -3669,6 +3715,7 @@ struct SparklesScheduler::Impl {
                     ignore_eos_mask.resize(B);
                     out_toks_8x.assign((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
                     out_cnt.assign(B, 0u);
+                    bool all_in_think = true;
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         ActiveRequest& ar = *sl.req;
@@ -3678,8 +3725,13 @@ struct SparklesScheduler::Impl {
                                                       thinking_tokens_remaining(ar));
                         sp_arr[i]          = ar.sampling;
                         ignore_eos_mask[i] = ar.spec.ignore_eos ? 1u : 0u;
+                        if (!ar.in_think) all_in_think = false;
                         apply_slot_steering(sl);
                     }
+                    const int32_t spec_stop_tok = (all_in_think && cfg.think_close_id >= 0)
+                                                      ? cfg.think_close_id
+                                                      : -1;
+                    backend->set_decode_think_phase(all_in_think, spec_stop_tok);
 
                     BatchSpecResult sres{};
                     sres.out_tokens_stride8 = out_toks_8x.data();
@@ -3692,6 +3744,23 @@ struct SparklesScheduler::Impl {
                             finish_slot_request(slots[active_slots[i]], "error", false);
                         }
                         return true;
+                    }
+
+                    if (all_in_think && cfg.think_close_id >= 0) {
+                        for (uint32_t i = 0u; i < B; ++i) {
+                            Slot& sl = slots[active_slots[i]];
+                            ActiveRequest& ar = *sl.req;
+                            if (out_cnt[i] > 1u) {
+                                const int32_t* row_toks = &out_toks_8x[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT];
+                                const uint32_t trunc_len = find_think_close_trunc_len(ar, row_toks, out_cnt[i]);
+                                if (trunc_len < out_cnt[i] &&
+                                    backend->rewind_slot_to_pos(sl.slot_id, sl.pos + trunc_len)) {
+                                    const uint64_t dropped = (uint64_t)(out_cnt[i] - trunc_len);
+                                    out_cnt[i] = trunc_len;
+                                    sres.accepted = (sres.accepted > dropped) ? (sres.accepted - dropped) : 0ull;
+                                }
+                            }
+                        }
                     }
 
                     const double now = mono_sec();
@@ -3849,14 +3918,20 @@ struct SparklesScheduler::Impl {
                     ignore_eos_mask.resize(B);
                     out_toks_8x.assign((size_t)B * BatchSpecResult::MAX_EMIT_PER_SLOT, 0);
                     out_cnt.assign(B, 0u);
+                    bool all_in_think = true;
                     for (uint32_t i = 0u; i < B; ++i) {
                         Slot& sl = slots[active_slots[i]];
                         slot_ids[i]        = sl.slot_id;
                         in_toks[i]         = sl.req->cur_token;
                         sp_arr[i]          = sl.req->sampling;
                         ignore_eos_mask[i] = sl.req->spec.ignore_eos ? 1u : 0u;
+                        if (!sl.req->in_think) all_in_think = false;
                         apply_slot_steering(sl);
                     }
+                    const int32_t spec_stop_tok = (all_in_think && cfg.think_close_id >= 0)
+                                                      ? cfg.think_close_id
+                                                      : -1;
+                    backend->set_decode_think_phase(all_in_think, spec_stop_tok);
 
                     BatchSpecResult sres{};
                     sres.out_tokens_stride8 = out_toks_8x.data();
@@ -3871,6 +3946,23 @@ struct SparklesScheduler::Impl {
                             finish_slot_request(slots[active_slots[i]], "error", false);
                         }
                         return true;
+                    }
+
+                    if (all_in_think && cfg.think_close_id >= 0) {
+                        for (uint32_t i = 0u; i < B; ++i) {
+                            Slot& sl = slots[active_slots[i]];
+                            ActiveRequest& ar = *sl.req;
+                            if (out_cnt[i] > 1u) {
+                                const int32_t* row_toks = &out_toks_8x[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT];
+                                const uint32_t trunc_len = find_think_close_trunc_len(ar, row_toks, out_cnt[i]);
+                                if (trunc_len < out_cnt[i] &&
+                                    backend->rewind_slot_to_pos(sl.slot_id, sl.pos + trunc_len)) {
+                                    const uint64_t dropped = (uint64_t)(out_cnt[i] - trunc_len);
+                                    out_cnt[i] = trunc_len;
+                                    sres.accepted = (sres.accepted > dropped) ? (sres.accepted - dropped) : 0ull;
+                                }
+                            }
+                        }
                     }
 
                     const double now = mono_sec();
@@ -3998,6 +4090,7 @@ struct SparklesScheduler::Impl {
             }
         }
 
+        bool all_in_think = true;
         for (uint32_t i = 0u; i < B_run; ++i) {
             Slot& sl = slots[ready_slots[i]];
             ActiveRequest& ar = *sl.req;
@@ -4014,8 +4107,10 @@ struct SparklesScheduler::Impl {
             if (!caps.has_block_spec) {
                 sl.df_valid = false;
             }
+            if (!ar.in_think) all_in_think = false;
             apply_slot_steering(sl);
         }
+        backend->set_decode_think_phase(all_in_think, -1);
 
         if (!backend->decode_batch(B_run, slot_ids.data(), in_toks.data(), sp_arr.data(), out_toks.data())) {
             backend->sync_stream();

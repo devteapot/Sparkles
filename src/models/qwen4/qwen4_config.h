@@ -150,10 +150,11 @@ struct Qwen4HCWeights {
 };
 
 struct Qwen4PLEWeights {
-    void*        ngram_table;     /* BF16 or FP8 E4M3 [ple_total_rows, ple_row_dim] in cudaMalloc (or mapped host) */
+    void*        ngram_table;     /* BF16 / FP8 E4M3 / Q4 Lloyd-Max [ple_total_rows, ...] in cudaMalloc (or mapped host) */
     void*        ngram_host_ptr;  /* Non-null only when --ple-host-mapped is used */
-    void*        ngram_row_scales;/* __half* [ple_total_rows] per-row scale when ple_is_fp8 == true */
-    bool         ple_is_fp8;      /* true => FP8 E4M3 + per-row FP16 scale (~20.8 GB vs 41.0 GB BF16) */
+    void*        ngram_row_scales;/* __half* [ple_total_rows] (FP8) or block-32 FP8/FP16 scales (Q4-LM) */
+    float*       d_q4_lut;        /* Optional device [16] pre-scaled Lloyd-Max codebook (PLE_Q4_LM_*) */
+    int          ple_fmt;         /* 0=PLE_BF16, 1=PLE_FP8, 2=PLE_Q4_LM_FP8, 3=PLE_Q4_LM_FP16 */
     uint64_t     ngram_total_rows;
     int64_t*     d_multipliers;   /* I64 [ple_ngram_size] */
     int64_t*     d_head_offsets;  /* I64 [ple_n_heads] */
@@ -244,7 +245,12 @@ struct Qwen4RuntimeOptions {
     bool     use_cuda_graph   = true;
     bool     ple_host_mapped  = false;
     bool     ple_fp8          = false;
-    std::string ple_fp8_file;          /* Optional pre-baked PLEFP8 binary file (--ple-fp8-file) */
+    std::string ple_fp8_file;          /* Optional pre-baked PLEFP8 or PLEQ4LM1 binary file (--ple-fp8-file / --ple-q4-file) */
+    std::string ple_q4_file;           /* Optional explicit PLEQ4LM1 4-bit Lloyd-Max PLE file (--ple-q4-file) */
+    std::string moe_int3_file;         /* Optional MOEI3GU1 dual-resident INT3-G128 MoE gate/up sidecar (--moe-int3-file) */
+    std::string dspark16_dir;          /* Optional Q4-DSpark-16 block-16 drafter dir (--dspark16-dir) */
+    std::string lm_pca32_file;         /* Optional opt-in LMPCA321 greedy lm_head sidecar (--lm-pca32-file) */
+    int      think_topk_mode  = -1;    /* -1=env default, 0=off, 1=eq4_12, 2=renorm_12 */
     bool     ple_disk         = false; /* Opt-in demand-paged FP8 PLE from --ple-fp8-file (-20.48 GB UMA) */
     bool     evict_pagecache  = false; /* Force POSIX_FADV_DONTNEED before/during/after load */
     bool     verify_checksum  = false; /* Opt-in full CRC32 verification of every Q4GB10 record on load */
@@ -433,6 +439,12 @@ uint32_t qwen4_engine_max_ctx(const Qwen4Engine* eng);
 bool     qwen4_engine_has_speculation(const Qwen4Engine* eng);
 bool     qwen4_engine_has_dflash2(const Qwen4Engine* eng);
 bool     qwen4_engine_has_dflash2_nvfp4(const Qwen4Engine* eng);
+bool     qwen4_engine_has_dspark16(const Qwen4Engine* eng);
+bool     qwen4_engine_has_moe_int3(const Qwen4Engine* eng);
+int      qwen4_engine_ple_fmt(const Qwen4Engine* eng);
+bool     qwen4_engine_has_lm_head_pca32(const Qwen4Engine* eng);
+void     qwen4_engine_set_decode_think_phase(Qwen4Engine* eng, bool in_think, int32_t spec_stop_token_id = -1);
+bool     qwen4_engine_rewind_slot_to_pos(Qwen4Engine* eng, uint32_t sess, uint32_t target_pos);
 bool     qwen4_engine_has_batch_dflash2(const Qwen4Engine* eng);
 uint32_t qwen4_engine_batch_dflash2_cap(const Qwen4Engine* eng);
 uint32_t qwen4_engine_max_block_spec_emit(const Qwen4Engine* eng);
