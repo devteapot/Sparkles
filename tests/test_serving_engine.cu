@@ -3423,7 +3423,7 @@ static void test_speculative_tier_transitions() {
         }
         const SchedulerStats st = sched.stats();
         if (!(saw_b8 && saw_b4 && saw_b1)) {
-            fprintf(stderr, "17A tier flags: b8=%d b4=%d b1=%d mtp=%llu suf=%llu\n",
+            fprintf(stderr, "17A tier flags: b8=%d b4=%d b1=%d mtp=%llu suffix=%llu\n",
                     (int)saw_b8, (int)saw_b4, (int)saw_b1,
                     (unsigned long long)st.spec_batch_mtp_steps,
                     (unsigned long long)st.spec_suffix_steps);
