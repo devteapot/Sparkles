@@ -51,7 +51,7 @@ compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 
 
 For Qwen4-35B-A3B on GB10, also pass `--ple-fp8-file models/qwen4_ple_fp8.bin --ple-disk --kv-nvfp4 --indexer-fp8 --gdn-state-bf16` as shown in [../../../../docs/TESTING.md](../../../../docs/TESTING.md).
 
-Release acceptance requires `0` errors, `0` leaked bytes, and `0` shared-memory race hazards. See [../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md](../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md) for triage workflows.
+Release acceptance requires `0` errors, `0` leaked bytes, and `0` shared-memory race hazards. Because `compute-sanitizer` and `nsys` slow kernel execution substantially, always budget realistic `5x` to `20x` compute-time multipliers in `--est-min` when acquiring a GB10 GPU lease (`ceil((num_cold_boots * boot_s + compute_s) / 60)`). See [../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md](../../compute-sanitizer-diagnose-cuda-bugs/SKILL.md) for triage workflows.
 
 ## 3. FP32 exact layer-probe parity diagnostics
 
@@ -80,7 +80,7 @@ Always run an interleaved A/B sequence under an uncontested GPU lock (`ctl_a`, t
 
 ## 5. Offline top-20 logprob vectors (Tier 3)
 
-Lock compact top-20 next-token logprob vectors in `tests/test-vectors/<slug>/local-golden.vec.json` so routine QA verifies numerical stability without loading a 100 GB PyTorch model.
+Lock compact top-20 next-token logprob vectors in `tests/test-vectors/<slug>/local-golden.vec.json` so routine QA verifies numerical stability without loading a 100 GB PyTorch model. Both `--capture` and `--verify` invoke `build/<slug>_engine --batch-cases <tmp_manifest.json>` so all 4 golden prompts execute in **1 single engine boot** with full per-case state resets (pass `--no-batch` only for legacy fallback).
 
 Capture once when the canonical recipe stabilizes:
 
@@ -139,3 +139,13 @@ git grep -n -E "[/]home[/]|[.]t3[/]|file[:]//|mcp[:]launch[:]|/tmp/sparkles_gpu_
 ```
 
 The leak scan must return `0` matches.
+
+### Release tagging cadence
+
+Publish releases from `origin/main` on a strict `Major.Minor.Patch` cadence:
+
+- **Major (`vX.0.0`).** Every new model architecture promoted to `main` (for example, `v1.0.0` Qwen4-35B-A3B, `v2.0.0` Mistral 5 Nano, `v3.0.0` Muse-Glimmer-1.5-30B).
+- **Minor (`vX.Y.0`).** Every complete certified optimization wave or sprint landed on `main` in any engine (`qwen4`, `inkling2`, `m5`, `glimmer`, and future backends).
+- **Patch (`vX.Y.Z`).** Standalone CLI, serving or scheduler, protocol, or bugfix releases between waves.
+
+Every release tag must sit on `origin/main` after passing `make test-cpu` (including `make test-cli` and `tests/test_docs_hygiene.py`), `0` compiler warnings, `0` `libcuda.so` `DT_NEEDED` entries, `STACK:0 LOCAL:0`, and `0` local path leaks. Publish each release as both an annotated git tag (`git tag -a vX.Y.Z <sha>`) and a GitHub Release (`gh release create`). When multiple model threads run in parallel, each model thread reports its final `origin/main` commit SHA and certified summary to the central orchestrator instead of creating tags concurrently, so version numbers increment sequentially without tag collisions.

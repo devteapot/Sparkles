@@ -83,7 +83,7 @@ $(M5_BUILD)/m5_config.o: $(M5_DIR)/m5_config.cpp $(M5_DIR)/m5_config.h src/spark
 $(M5_BUILD)/m5_loader.o: $(M5_DIR)/m5_loader.cu $(M5_HOST_HEADERS) Makefile $(M5_MK) | $(M5_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(M5_INC) -c $< -o $@
 
-$(M5_BUILD)/m5_engine.o: $(M5_DIR)/m5_engine.cu $(M5_HOST_HEADERS) Makefile $(M5_MK) | $(M5_BUILD)
+$(M5_BUILD)/m5_engine.o: $(M5_DIR)/m5_engine.cu $(M5_HOST_HEADERS) src/core/lm_head_q2.cuh src/core/sm121_primitives.cuh Makefile $(M5_MK) | $(M5_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(M5_INC) -c $< -o $@
 
 $(M5_BUILD)/m5_mtp.o: $(M5_DIR)/m5_mtp.cu $(M5_HOST_HEADERS) Makefile $(M5_MK) | $(M5_BUILD)
@@ -101,7 +101,7 @@ $(M5_BUILD)/m5_tokenizer.o: $(M5_DIR)/m5_tokenizer.cpp $(M5_TOKENIZER_HEADERS) M
 $(M5_BUILD)/m5_backend.o: $(M5_DIR)/m5_backend.cpp $(M5_ADAPTER_HEADERS) Makefile $(M5_MK) | $(M5_BUILD)
 	$(CXX) $(CXXFLAGS) $(M5_INC) -c $< -o $@
 
-$(M5_BUILD)/main.o: $(M5_DIR)/main.cu $(M5_DIR)/m5_config.h $(M5_DIR)/m5_tokenizer.h Makefile $(M5_MK) | $(M5_BUILD)
+$(M5_BUILD)/main.o: $(M5_DIR)/main.cu $(M5_DIR)/m5_config.h $(M5_DIR)/m5_tokenizer.h src/core/batch_cases.h src/sparkles_json.h Makefile $(M5_MK) | $(M5_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(M5_INC) -c $< -o $@
 
 $(M5_ENGINE): $(M5_ENGINE_OBJS) $(M5_TOKENIZER_OBJS) $(M5_BUILD)/main.o

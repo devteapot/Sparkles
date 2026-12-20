@@ -461,8 +461,10 @@ struct Qwen4Engine {
     float*  d_mtp_hp        = nullptr; /* [4 * hc * E] */
     int32_t* d_mtp_tokens   = nullptr; /* [mtp_tokens_cap] */
     int32_t* h_mtp_tokens_pinned = nullptr;
-    uint32_t mtp_tokens_cap = 0u;
-    uint32_t mtp_tok_cursor = 0u;
+    uint32_t mtp_tokens_cap      = 0u;
+    uint32_t mtp_tok_cursor      = 0u;
+    uint32_t allocated_mtp_depth = 0u;
+    bool     runtime_allow_dflash2 = true;
 
     /* MTP compact rank-one GDN recovery & conv/PLE rollback slots (up to MAX_MTP_DEPTH = 3) */
     uint32_t             num_gdn_layers       = 0;
@@ -8301,6 +8303,7 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         }
 
         const uint32_t n_snaps = std::min(MAX_MTP_DEPTH, std::max(eng->opts.mtp_depth, want_mtp_fb ? 1u : 0u));
+        eng->allocated_mtp_depth = n_snaps;
         if (n_snaps > 0u) {
             for (uint32_t s = 0; s < n_snaps; ++s) {
                 eng->snap_lin_hist[s].assign(c.num_layers, nullptr);
@@ -8717,7 +8720,14 @@ void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess) {
                             (size_t)eng->lin_state_stride * ls_elem_b, eng->stream);
             cudaMemsetAsync(eng->d_lin_hist[il] + (uint64_t)sess * eng->lin_hist_stride, 0,
                             (size_t)eng->lin_hist_stride * sizeof(float), eng->stream);
+        } else if (eng->d_ik_cache[il] && eng->ik_cache_stride > 0u) {
+            cudaMemsetAsync(eng->d_ik_cache[il] + (uint64_t)sess * eng->ik_cache_stride, 0,
+                            (size_t)eng->ik_cache_stride * sizeof(float), eng->stream);
         }
+    }
+    if (eng->d_mtp_ik_cache && eng->ik_cache_stride > 0u && sess < eng->mtp_slot_cap) {
+        cudaMemsetAsync(eng->d_mtp_ik_cache + (uint64_t)sess * eng->ik_cache_stride, 0,
+                        (size_t)eng->ik_cache_stride * sizeof(float), eng->stream);
     }
     if (eng->d_ple_hist) {
         cudaMemsetAsync(eng->d_ple_hist + (uint64_t)sess * eng->ple_hist_stride, 0,
@@ -8767,8 +8777,20 @@ void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess) {
     if (sess == 0u) {
         eng->pos = 0u;
         eng->mtp_pos = 0u;
+        eng->mtp_tok_cursor = 0u;
+        eng->sampler_counter = 0ull;
+        eng->rng.seed(eng->opts.seed);
         eng->df_slot0_draft_precomputed = false;
         eng->suffix_index.reset();
+        if (eng->d_df_vst) {
+            cudaMemsetAsync(eng->d_df_vst, 0, sizeof(DFlash2VerifyState), eng->stream);
+        }
+        if (eng->d_df_tvst) {
+            cudaMemsetAsync(eng->d_df_tvst, 0, sizeof(DFlash2TreeVerifyState), eng->stream);
+        }
+        if (eng->d_mtp_cycle) {
+            cudaMemsetAsync(eng->d_mtp_cycle, 0, sizeof(MtpCycleState), eng->stream);
+        }
     }
     cudaStreamSynchronize(eng->stream);
 }
@@ -8778,6 +8800,34 @@ void qwen4_engine_reset(Qwen4Engine* eng) {
     for (uint32_t s = 0; s < eng->max_batch; ++s) {
         qwen4_engine_reset_session(eng, s);
     }
+}
+
+Qwen4CaseRuntimeState qwen4_engine_get_case_runtime_state(const Qwen4Engine* eng) {
+    Qwen4CaseRuntimeState st{};
+    if (!eng) return st;
+    st.greedy        = eng->opts.greedy;
+    st.temperature   = eng->opts.temperature;
+    st.top_p         = eng->opts.top_p;
+    st.min_p         = eng->opts.min_p;
+    st.top_k         = eng->opts.top_k;
+    st.seed          = eng->opts.seed;
+    st.mtp_depth     = eng->opts.mtp_depth;
+    st.allow_dflash2 = eng->runtime_allow_dflash2;
+    st.allow_suffix  = eng->opts.suffix_spec;
+    return st;
+}
+
+void qwen4_engine_set_case_runtime_state(Qwen4Engine* eng, const Qwen4CaseRuntimeState& state) {
+    if (!eng) return;
+    eng->opts.greedy        = state.greedy;
+    eng->opts.temperature   = state.temperature;
+    eng->opts.top_p         = state.top_p;
+    eng->opts.min_p         = state.min_p;
+    eng->opts.top_k         = state.top_k;
+    eng->opts.seed          = state.seed;
+    eng->opts.mtp_depth     = std::min(state.mtp_depth, eng->allocated_mtp_depth);
+    eng->runtime_allow_dflash2 = state.allow_dflash2;
+    eng->opts.suffix_spec   = state.allow_suffix && eng->df_verify_ready;
 }
 
 void qwen4_engine_free(Qwen4Engine* eng) {
@@ -11620,7 +11670,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
     /* DFlash2 supports BOTH greedy and lossless stochastic (temperature > 0) verify;
      * MTP/Suffix/Tree/MTP-fallback remain greedy-only. */
     const bool is_greedy   = eng->opts.greedy || eng->opts.temperature <= 0.0f || eng->opts.top_k == 1u;
-    const bool use_dflash2 = (eng->dflash2 != nullptr);
+    const bool use_dflash2 = (eng->dflash2 != nullptr) && eng->runtime_allow_dflash2;
     const bool use_suffix  = eng->opts.suffix_spec && is_greedy;
     const bool use_df_loop = (use_dflash2 || use_suffix) && eng->df_verify_ready;
     const bool use_mtp_fallback =
@@ -11628,8 +11678,9 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
         (eng->opts.dflash2_mtp_fallback == 1 ||
          (eng->opts.dflash2_mtp_fallback < 0 && eng->opts.dflash2_adaptive && !eng->opts.dflash2_nvfp4)) &&
         P <= 4096u;
-    const bool use_mtp     = !use_df_loop && eng->mtp.present && eng->opts.mtp_depth > 0u && is_greedy;
-    const uint32_t K = use_mtp ? std::min(eng->opts.mtp_depth, MAX_MTP_DEPTH) : 0u;
+    const bool use_mtp     = !use_df_loop && eng->mtp.present && eng->opts.mtp_depth > 0u &&
+                             eng->d_mtp_k_cache != nullptr && eng->allocated_mtp_depth > 0u && is_greedy;
+    const uint32_t K = use_mtp ? std::min(eng->opts.mtp_depth, eng->allocated_mtp_depth) : 0u;
     const uint32_t df_cfg_draft = use_dflash2 ? dflash2_config(eng->dflash2).num_draft() : DFLASH2_MAX_DRAFT;
     const uint32_t df_max_draft = (eng->opts.dflash2_max_draft > 0u && eng->opts.dflash2_max_draft < df_cfg_draft)
                                   ? eng->opts.dflash2_max_draft : df_cfg_draft;

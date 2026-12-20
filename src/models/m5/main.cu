@@ -8,6 +8,7 @@
 
 #include "m5_config.h"
 #include "m5_tokenizer.h"
+#include "core/batch_cases.h"
 
 #include <cuda_runtime.h>
 
@@ -235,6 +236,7 @@ void print_usage(const char* prog) {
         "  --raw-prompt              Encode prompt directly without chat template\n"
         "  --token-ids <csv>         Deterministic comma/space-separated prompt token IDs\n"
         "  --token-ids-file <path>   Read deterministic prompt token IDs from file\n"
+        "  --batch-cases <json>      Load weights once and run multi-case JSON manifest sequentially with full state resets\n"
         "  --max-tokens <N>          Max tokens to generate (default: 64)\n"
         "  --max-ctx <N>             Context window (default: 8192; auto-grows if needed)\n"
         "  --prefill-chunk <N>       Prefill chunk size (default: 1024)\n"
@@ -252,6 +254,7 @@ void print_usage(const char* prog) {
         "  --no-sdsa                 Disable SDSA Top-K sparse attention\n"
         "  --no-mtp                  Disable MTP speculative decoding\n"
         "  --no-mtp-adaptive         Use fixed MTP depth instead of adaptive p_hat controller\n"
+        "  --no-lm-head-q2           Disable exact 2-stage Q2 greedy lm_head screening (env SPARKLES_M5_LM_HEAD_Q2=0)\n"
         "  --no-vision               Disable Pixtral vision tower loading\n"
         "  --no-cuda-graph           Disable full-step decode CUDA Graphs (eager fallback)\n"
         "  --mtp-depth <0..7>        MTP draft depth ceiling (default: 7 adaptive for B==1; 0 disables)\n"
@@ -277,6 +280,7 @@ int main(int argc, char** argv) {
     std::string prompt = "Hello, Mistral 5!";
     std::string ids_str;
     std::string ids_file;
+    std::string batch_cases_path;
     std::string eval_pos_csv;
     std::string dump_logits_path;
     std::string dump_logprobs_path;
@@ -327,6 +331,8 @@ int main(int argc, char** argv) {
             if (!need_arg(ids_str)) return 2;
         } else if (a == "--token-ids-file") {
             if (!need_arg(ids_file)) return 2;
+        } else if (a == "--batch-cases") {
+            if (!need_arg(batch_cases_path)) return 2;
         } else if (a == "--max-tokens" || a == "-n") {
             if (!need_arg(val)) return 2;
             max_tokens = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
@@ -382,6 +388,10 @@ int main(int argc, char** argv) {
             opts.use_mtp = false;
         } else if (a == "--no-mtp-adaptive") {
             opts.mtp_adaptive = false;
+        } else if (a == "--no-lm-head-q2") {
+            opts.use_lm_head_q2 = false;
+        } else if (a == "--lm-head-q2") {
+            opts.use_lm_head_q2 = true;
         } else if (a == "--no-vision") {
             opts.enable_vision = false;
         } else if (a == "--no-cuda-graph") {
@@ -443,49 +453,95 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const bool batch_cases_mode = !batch_cases_path.empty();
     const bool token_id_mode = (!ids_file.empty() || !ids_str.empty());
     sparkles::M5Tokenizer tok;
     const std::string tok_src = tok_path.empty() ? model_dir : tok_path;
     const bool tok_loaded = tok.load(tok_src);
 
+    sparkles::BatchCasesManifest batch_manifest{};
     std::vector<int32_t> prompt_ids;
-    if (!ids_file.empty()) {
-        prompt_ids = read_ids_file(ids_file);
-        if (prompt_ids.empty()) {
-            std::fprintf(stderr, "Empty or invalid --token-ids-file: %s\n", ids_file.c_str());
+    if (batch_cases_mode) {
+        std::string merr;
+        if (!sparkles::load_batch_cases_manifest(batch_cases_path, batch_manifest, &merr)) {
+            std::fprintf(stderr, "Error: %s\n", merr.c_str());
             return 2;
         }
-    } else if (!ids_str.empty()) {
-        if (!parse_ids_str(ids_str, prompt_ids) || prompt_ids.empty()) {
-            std::fprintf(stderr, "Failed to parse --token-ids: %s\n", ids_str.c_str());
-            return 2;
+        size_t max_case_need = 0u;
+        for (size_t ci = 0u; ci < batch_manifest.cases.size(); ++ci) {
+            auto& c = batch_manifest.cases[ci];
+            if (!c.has_token_ids) {
+                if (!tok_loaded) {
+                    std::fprintf(stderr,
+                                 "Error: cases[%zu] ('%s') uses 'prompt' without 'token_ids', "
+                                 "but Tekken/HF tokenizer could not be loaded from %s\n",
+                                 ci, c.name.c_str(), tok_src.c_str());
+                    return 1;
+                }
+                const bool c_raw = c.has_raw_prompt ? c.raw_prompt : raw_prompt;
+                if (c_raw) {
+                    c.token_ids.push_back(tok.id_bos);
+                    auto enc = tok.encode(c.prompt);
+                    c.token_ids.insert(c.token_ids.end(), enc.begin(), enc.end());
+                } else {
+                    sparkles::ChatMessage user_msg{};
+                    user_msg.role = "user";
+                    user_msg.content = c.prompt;
+                    c.token_ids = tok.apply_chat_template({user_msg}).token_ids;
+                }
+                if (c.token_ids.empty()) {
+                    std::fprintf(stderr, "Error: cases[%zu] ('%s') prompt produced zero tokens\n",
+                                 ci, c.name.c_str());
+                    return 2;
+                }
+                c.has_token_ids = true;
+            }
+            const uint32_t c_max_tok = c.prefill_only ? 0u : (c.has_max_tokens ? c.max_tokens : max_tokens);
+            max_case_need = std::max(max_case_need, c.token_ids.size() + (size_t)c_max_tok + 64u);
         }
+        if (max_case_need > (size_t)opts.max_ctx) {
+            opts.max_ctx = (uint32_t)max_case_need;
+        }
+        prompt_ids = batch_manifest.cases[0].token_ids;
     } else {
-        if (!tok_loaded) {
-            std::fprintf(stderr, "Failed to load Tekken/HF tokenizer from %s\n", tok_src.c_str());
-            return 1;
-        }
-        if (raw_prompt) {
-            prompt_ids.push_back(tok.id_bos);
-            auto enc = tok.encode(prompt);
-            prompt_ids.insert(prompt_ids.end(), enc.begin(), enc.end());
+        if (!ids_file.empty()) {
+            prompt_ids = read_ids_file(ids_file);
+            if (prompt_ids.empty()) {
+                std::fprintf(stderr, "Empty or invalid --token-ids-file: %s\n", ids_file.c_str());
+                return 2;
+            }
+        } else if (!ids_str.empty()) {
+            if (!parse_ids_str(ids_str, prompt_ids) || prompt_ids.empty()) {
+                std::fprintf(stderr, "Failed to parse --token-ids: %s\n", ids_str.c_str());
+                return 2;
+            }
         } else {
-            sparkles::ChatMessage user_msg{};
-            user_msg.role = "user";
-            user_msg.content = prompt;
-            prompt_ids = tok.apply_chat_template({user_msg}).token_ids;
+            if (!tok_loaded) {
+                std::fprintf(stderr, "Failed to load Tekken/HF tokenizer from %s\n", tok_src.c_str());
+                return 1;
+            }
+            if (raw_prompt) {
+                prompt_ids.push_back(tok.id_bos);
+                auto enc = tok.encode(prompt);
+                prompt_ids.insert(prompt_ids.end(), enc.begin(), enc.end());
+            } else {
+                sparkles::ChatMessage user_msg{};
+                user_msg.role = "user";
+                user_msg.content = prompt;
+                prompt_ids = tok.apply_chat_template({user_msg}).token_ids;
+            }
         }
-    }
 
-    if (prompt_ids.empty()) {
-        std::fprintf(stderr, "Prompt produced zero tokens\n");
-        return 2;
-    }
+        if (prompt_ids.empty()) {
+            std::fprintf(stderr, "Prompt produced zero tokens\n");
+            return 2;
+        }
 
-    /* Auto-grow max_ctx so prompt + max_tokens + headroom always fit. */
-    const size_t min_ctx = prompt_ids.size() + (size_t)max_tokens + 64u;
-    if (min_ctx > (size_t)opts.max_ctx) {
-        opts.max_ctx = (uint32_t)min_ctx;
+        /* Auto-grow max_ctx so prompt + max_tokens + headroom always fit. */
+        const size_t min_ctx = prompt_ids.size() + (size_t)max_tokens + 64u;
+        if (min_ctx > (size_t)opts.max_ctx) {
+            opts.max_ctx = (uint32_t)min_ctx;
+        }
     }
 
     double load_s = 0.0;
@@ -508,15 +564,252 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stderr,
-                 "[m5_engine] loaded %s (H=%u, L=%u, E=%u, top_k=%u, sdsa=%u, mtp=%s, vision=%s, kv=%s, dense=%s, graph=%s %.1fms) in %.2fs (%.2f GiB GPU)\n",
+                 "[m5_engine] loaded %s (H=%u, L=%u, E=%u, top_k=%u, sdsa=%u, mtp=%s, q2=%s, vision=%s, kv=%s, dense=%s, graph=%s %.1fms) in %.2fs (%.2f GiB GPU)\n",
                  m5_variant_name(cfg->variant), cfg->hidden_size, cfg->num_hidden_layers,
                  cfg->n_routed_experts, cfg->num_experts_per_tok, cfg->index_topk,
                  m5_engine_has_mtp(eng) ? "on" : "off",
+                 m5_engine_has_lm_head_q2(eng) ? "on" : "off",
                  m5_engine_has_vision(eng) ? "on" : "off",
                  m5_engine_is_kv_fp8(eng) ? "fp8" : "bf16",
                  m5_dense_mode_name(m5_engine_dense_mode(eng)),
                  opts.use_cuda_graph ? "on" : "off", warmup_ms,
                  load_s, m5_engine_gpu_allocated_gb(eng));
+
+    if (batch_cases_mode) {
+        const uint32_t base_mtp_depth  = m5_engine_mtp_depth(eng);
+        const bool     base_use_suffix = m5_engine_use_suffix(eng);
+        const uint32_t chunk_cap       = std::max(1u, m5_engine_prefill_chunk_cap(eng));
+        std::vector<sparkles::BatchCaseResult> case_results;
+        case_results.reserve(batch_manifest.cases.size());
+
+        std::printf("load_s: %.4f\n", load_s);
+        for (size_t ci = 0u; ci < batch_manifest.cases.size(); ++ci) {
+            const auto& c = batch_manifest.cases[ci];
+            const uint32_t case_max_tok = c.prefill_only ? 0u : (c.has_max_tokens ? c.max_tokens : max_tokens);
+            const uint32_t case_lp_k    = c.has_logprobs_top_k ? c.logprobs_top_k : logprobs_top_k;
+
+            M5SamplingParams case_sp = sp;
+            if (c.has_greedy && c.greedy) {
+                case_sp.temperature = 0.0f;
+                case_sp.min_p       = 0.0f;
+                case_sp.top_p       = 1.0f;
+                case_sp.top_k       = 0u;
+            }
+            if (c.has_temp) {
+                case_sp.temperature = (c.has_greedy && c.greedy) ? 0.0f : c.temp;
+            }
+            if (c.has_top_p)            case_sp.top_p            = c.top_p;
+            if (c.has_top_k)            case_sp.top_k            = c.top_k;
+            if (c.has_min_p)            case_sp.min_p            = c.min_p;
+            if (c.has_presence_penalty) case_sp.presence_penalty = c.presence_penalty;
+            if (c.has_seed)             case_sp.seed             = c.seed;
+
+            bool case_allow_mtp = m5_engine_has_mtp(eng) && !(c.has_no_mtp && c.no_mtp);
+            if (c.has_no_mtp && c.no_mtp) {
+                case_allow_mtp = false;
+            } else if (c.has_mtp_depth && c.mtp_depth >= 0) {
+                if (c.mtp_depth == 0) {
+                    case_allow_mtp = false;
+                } else if (m5_engine_has_mtp(eng)) {
+                    m5_engine_set_runtime_mtp_depth(eng, (uint32_t)c.mtp_depth);
+                }
+            } else if (base_mtp_depth > 0u) {
+                m5_engine_set_runtime_mtp_depth(eng, base_mtp_depth);
+            }
+            const bool case_use_suffix = base_use_suffix && !(c.has_no_suffix && c.no_suffix);
+            m5_engine_set_use_suffix(eng, case_use_suffix);
+
+            auto restore_runtime = [&]() {
+                if (base_mtp_depth > 0u) m5_engine_set_runtime_mtp_depth(eng, base_mtp_depth);
+                m5_engine_set_use_suffix(eng, base_use_suffix);
+            };
+
+            /* Full clean state reset before every case */
+            m5_engine_reset_session(eng, 0u);
+            m5_engine_sync_stream(eng);
+
+            const auto t_wall0 = std::chrono::steady_clock::now();
+            const bool want_first_tok = (!c.prefill_only && case_max_tok > 0u);
+            int32_t next_tok = 0;
+
+            M5SamplingParams prefill_sp = case_sp;
+            prefill_sp.presence_reset = true;
+            prefill_sp.counter        = 0ull;
+
+            const auto tp0 = std::chrono::steady_clock::now();
+            m5_engine_set_debug_layers(eng, dump_layer_debug);
+            size_t offset = 0u;
+            while (offset < c.token_ids.size()) {
+                const uint32_t chunk = (uint32_t)std::min((size_t)chunk_cap, c.token_ids.size() - offset);
+                const bool is_last = (offset + (size_t)chunk == c.token_ids.size());
+                const bool compute_next = is_last && want_first_tok;
+                const bool init_spec    = is_last && want_first_tok && case_allow_mtp;
+                if (!m5_engine_prefill_chunk(eng, 0u, c.token_ids.data() + offset, chunk,
+                                             compute_next, &prefill_sp,
+                                             compute_next ? &next_tok : nullptr, init_spec)) {
+                    m5_engine_set_debug_layers(eng, false);
+                    restore_runtime();
+                    std::fprintf(stderr, "Batch case %zu ('%s') prefill failed at offset %zu\n",
+                                 ci, c.name.c_str(), offset);
+                    m5_engine_free(eng);
+                    return 1;
+                }
+                offset += (size_t)chunk;
+            }
+            m5_engine_set_debug_layers(eng, false);
+            m5_engine_sync_stream(eng);
+            const double case_prefill_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tp0).count();
+
+            std::vector<int32_t> generated;
+            if (want_first_tok) generated.push_back(next_tok);
+
+            M5SamplingParams dec_sp = case_sp;
+            dec_sp.presence_reset = false;
+            dec_sp.counter        = 1ull;
+
+            uint32_t decode_steps = 0u;
+            const auto td0 = std::chrono::steady_clock::now();
+            if (want_first_tok) {
+                while (generated.size() < case_max_tok && next_tok != eos_id) {
+                    if (case_allow_mtp && m5_engine_has_mtp(eng) && m5_engine_mtp_depth(eng) > 0u) {
+                        int32_t step_toks[8]{};
+                        uint32_t cnt = 0u;
+                        uint64_t d = 0ull, a = 0ull;
+                        const uint32_t rem = case_max_tok - (uint32_t)generated.size();
+                        if (m5_engine_spec_step_slot0(eng, next_tok, rem, true, step_toks, &cnt, &d, &a, &dec_sp) && cnt > 0u) {
+                            for (uint32_t k = 0u; k < cnt && generated.size() < case_max_tok; ++k) {
+                                generated.push_back(step_toks[k]);
+                                ++decode_steps;
+                                dec_sp.counter += 1ull;
+                                next_tok = step_toks[k];
+                                if (next_tok == eos_id) break;
+                            }
+                            continue;
+                        }
+                    }
+                    const uint32_t slot0 = 0u;
+                    int32_t out_tok = 0;
+                    if (!m5_engine_decode_slots(eng, 1u, &slot0, &next_tok, &dec_sp, &out_tok)) {
+                        restore_runtime();
+                        std::fprintf(stderr, "Batch case %zu ('%s') decode failed at step %u\n",
+                                     ci, c.name.c_str(), decode_steps);
+                        m5_engine_free(eng);
+                        return 1;
+                    }
+                    generated.push_back(out_tok);
+                    ++decode_steps;
+                    dec_sp.counter += 1ull;
+                    next_tok = out_tok;
+                }
+                m5_engine_sync_stream(eng);
+            }
+            const double case_decode_ms = want_first_tok
+                ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count()
+                : 0.0;
+
+            if (!c.dump_tokens.empty()) {
+                FILE* tf = std::fopen(c.dump_tokens.c_str(), "w");
+                if (!tf) {
+                    restore_runtime();
+                    std::fprintf(stderr, "Failed to open dump_tokens file for case '%s': %s\n",
+                                 c.name.c_str(), c.dump_tokens.c_str());
+                    m5_engine_free(eng);
+                    return 1;
+                }
+                for (size_t i = 0u; i < generated.size(); ++i) {
+                    std::fprintf(tf, "%s%d", i ? " " : "", generated[i]);
+                }
+                if (!generated.empty()) std::fprintf(tf, "\n");
+                std::fclose(tf);
+            }
+
+            if (!c.dump_logprobs.empty()) {
+                std::vector<M5LogprobStep> lp_steps;
+                if (!generated.empty()) {
+                    std::vector<int32_t> full_seq;
+                    full_seq.reserve(c.token_ids.size() + generated.size() - 1u);
+                    full_seq.insert(full_seq.end(), c.token_ids.begin(), c.token_ids.end());
+                    for (size_t i = 0u; i + 1u < generated.size(); ++i) {
+                        full_seq.push_back(generated[i]);
+                    }
+                    std::vector<uint32_t> lp_eval_pos(generated.size());
+                    const uint32_t base_pos = (uint32_t)(c.token_ids.size() - 1u);
+                    for (size_t i = 0u; i < generated.size(); ++i) {
+                        lp_eval_pos[i] = base_pos + (uint32_t)i;
+                    }
+                    std::vector<float> lp_logits((size_t)generated.size() * cfg->vocab_size, 0.0f);
+                    m5_engine_set_debug_layers(eng, false);
+                    if (!m5_engine_eval_logits(eng,
+                                               full_seq.data(),
+                                               (uint32_t)full_seq.size(),
+                                               lp_eval_pos.data(),
+                                               (uint32_t)lp_eval_pos.size(),
+                                               lp_logits.data(),
+                                               nullptr,
+                                               false)) {
+                        restore_runtime();
+                        std::fprintf(stderr, "Failed to evaluate per-step logits for case '%s'\n", c.name.c_str());
+                        m5_engine_free(eng);
+                        return 1;
+                    }
+                    lp_steps.reserve(generated.size());
+                    for (size_t s = 0u; s < generated.size(); ++s) {
+                        const float* row = lp_logits.data() + s * (size_t)cfg->vocab_size;
+                        lp_steps.push_back(m5_compute_step_logprobs(
+                            (uint32_t)s, row, cfg->vocab_size, generated[s], case_lp_k));
+                    }
+                }
+                const std::string gen_text = tok_loaded ? tok.decode(generated, /*skip_special=*/false) : std::string();
+                if (!m5_write_logprobs_json(c.dump_logprobs.c_str(),
+                                            "m5",
+                                            case_lp_k,
+                                            c.token_ids,
+                                            generated,
+                                            gen_text,
+                                            lp_steps)) {
+                    restore_runtime();
+                    std::fprintf(stderr, "Failed to write dump_logprobs JSON for case '%s' to %s\n",
+                                 c.name.c_str(), c.dump_logprobs.c_str());
+                    m5_engine_free(eng);
+                    return 1;
+                }
+            }
+
+            restore_runtime();
+            const double wall_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_wall0).count();
+
+            sparkles::BatchCaseResult res{};
+            res.name          = c.name;
+            res.prompt_tokens = (uint32_t)c.token_ids.size();
+            res.gen_tokens    = (uint32_t)generated.size();
+            res.prefill_ms    = case_prefill_ms;
+            res.prefill_tok_s = (case_prefill_ms > 0.0)
+                ? (1000.0 * (double)c.token_ids.size() / case_prefill_ms) : 0.0;
+            res.decode_ms     = case_decode_ms;
+            res.decode_tok_s  = (case_decode_ms > 0.0)
+                ? (1000.0 * (double)decode_steps / case_decode_ms) : 0.0;
+            res.wall_ms       = wall_ms;
+            res.tokens        = std::move(generated);
+            std::printf("case[%zu] %s: prompt=%u gen=%u prefill=%.2fms (%.1f tok/s) decode=%.2fms (%.1f tok/s) wall=%.2fms\n",
+                        ci, res.name.c_str(), res.prompt_tokens, res.gen_tokens,
+                        res.prefill_ms, res.prefill_tok_s, res.decode_ms, res.decode_tok_s, res.wall_ms);
+            case_results.push_back(std::move(res));
+        }
+
+        const std::string summary_path = !batch_manifest.summary_out.empty()
+            ? batch_manifest.summary_out : bench_json_path;
+        if (!summary_path.empty()) {
+            if (!sparkles::write_batch_cases_summary_json(summary_path, "m5", load_s, case_results)) {
+                std::fprintf(stderr, "Failed to write batch-cases summary JSON to %s\n", summary_path.c_str());
+                m5_engine_free(eng);
+                return 1;
+            }
+        }
+        m5_engine_free(eng);
+        return 0;
+    }
 
     const std::vector<uint32_t> eval_pos = parse_csv_u32(eval_pos_csv);
     int32_t next_tok = 0;
@@ -693,6 +986,13 @@ int main(int argc, char** argv) {
                      (unsigned long long)depth_hist[5], (unsigned long long)depth_hist[6],
                      (unsigned long long)depth_hist[7]);
     }
+    const uint64_t q2_calls = m5_engine_q2_calls(eng);
+    const uint64_t q2_fb    = m5_engine_q2_fallbacks(eng);
+    if (q2_calls > 0ull) {
+        std::fprintf(stderr, " | Q2 fb=%llu/%llu (%.2f%%)",
+                     (unsigned long long)q2_fb, (unsigned long long)q2_calls,
+                     100.0 * (double)q2_fb / (double)q2_calls);
+    }
     std::fprintf(stderr, "\n");
 
     if (!dump_tokens_path.empty()) {
@@ -783,6 +1083,9 @@ int main(int argc, char** argv) {
            << "  \"cuda_graph\": " << (opts.use_cuda_graph ? "true" : "false") << ",\n"
            << "  \"graph_warmup_ms\": " << warmup_ms << ",\n"
            << "  \"lazy_graph_captures\": " << m5_engine_lazy_graph_captures(eng) << ",\n"
+           << "  \"lm_head_q2_enabled\": " << (m5_engine_has_lm_head_q2(eng) ? "true" : "false") << ",\n"
+           << "  \"lm_head_q2_calls\": " << q2_calls << ",\n"
+           << "  \"lm_head_q2_fallbacks\": " << q2_fb << ",\n"
            << "  \"prefill_tokens\": " << prompt_ids.size() << ",\n"
            << "  \"prefill_ms\": " << prefill_ms << ",\n"
            << "  \"prefill_tok_s\": " << prefill_tok_s << ",\n"

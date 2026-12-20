@@ -21,6 +21,7 @@
  */
 
 #include "sparkles_cli.h"
+#include "osc7577.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -229,9 +230,10 @@ static void print_main_usage(FILE *fp) {
 
 /* ---- Subcommand: top ------------------------------------------------------ */
 
-static int cmd_top(int argc, char **argv) {
+static int cmd_top(const char *orig_argv0, int argc, char **argv) {
     SparklesTopConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
+    cfg.argv0 = orig_argv0;
     cfg.interval_ms = SPARKLES_DEFAULT_INTERVAL_MS;
 
     const char *positional_target = NULL;
@@ -651,7 +653,17 @@ static const char *find_server_binary(char *buf, size_t bufsz) {
     return NULL;
 }
 
-static int cmd_serve(int argc, char **argv) {
+static bool serve_args_request_help(int argc, char **argv) {
+    for (int i = 0; i < argc; ++i) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0 ||
+            strcmp(argv[i], "--version") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int cmd_serve(const char *orig_argv0, int argc, char **argv) {
     char server_path[PATH_MAX];
     const char *resolved = find_server_binary(server_path, sizeof(server_path));
 
@@ -669,14 +681,54 @@ static int cmd_serve(int argc, char **argv) {
     }
     new_argv[new_argc] = NULL;
 
+    /* Emit OSC 7577 Program Resume report right before execv (which preserves PID)
+     * when running on a TTY with OSC7577_TOKEN set and not invoking --help.
+     * Keep OSC7577_TOKEN in the environment across execv because sparkles_server
+     * IS the same owning PID and will clear the record on Ctrl-C (SIGINT) or
+     * early startup failure, while preserving it on SIGTERM/SIGHUP/crash. */
+    Osc7577Session osc;
+    memset(&osc, 0, sizeof(osc));
+    bool emitted_osc = false;
+    if (!serve_args_request_help(argc, argv)) {
+        int tty_fd = isatty(STDOUT_FILENO) ? STDOUT_FILENO
+                   : (isatty(STDERR_FILENO) ? STDERR_FILENO : -1);
+        osc7577_session_init(&osc, tty_fd, /*strip_env=*/false);
+        if (osc.active) {
+            char exe_path[PATH_MAX];
+            if (osc7577_resolve_exe(orig_argv0, exe_path, sizeof(exe_path)) == OSC7577_OK &&
+                argc <= OSC7577_MAX_ARGV - 2) {
+                const char *resume_argv[OSC7577_MAX_ARGV];
+                int resume_argc = 0;
+                resume_argv[resume_argc++] = exe_path;
+                resume_argv[resume_argc++] = "serve";
+                for (int i = 0; i < argc && resume_argc < OSC7577_MAX_ARGV; ++i) {
+                    resume_argv[resume_argc++] = argv[i];
+                }
+                char cwd_buf[PATH_MAX];
+                const char *cwd = getcwd(cwd_buf, sizeof(cwd_buf));
+                if (osc7577_session_report(&osc, resume_argv, resume_argc, cwd) == OSC7577_OK &&
+                    osc.reported) {
+                    emitted_osc = true;
+                    setenv(OSC7577_ENV_REPORTED, "1", 1);
+                }
+            }
+        }
+    }
+
     if (resolved) {
         execv(resolved, new_argv);
     } else {
         execvp("sparkles_server", new_argv);
     }
 
-    /* exec failed */
+    /* exec failed: clear the resume record we just emitted so a broken serve
+     * command is not left behind in the terminal. */
     int saved_errno = errno;
+    if (emitted_osc) {
+        (void)osc7577_session_clear(&osc);
+        unsetenv(OSC7577_ENV_REPORTED);
+    }
+    osc7577_session_destroy(&osc);
     free(new_argv);
 
     fprintf(stderr, "sparkles serve: failed to execute sparkles_server: %s\n",
@@ -703,7 +755,7 @@ int main(int argc, char **argv) {
 
     /* Invoked as `sparkles-top` → imply the `top` subcommand */
     if (strcmp(basename, "sparkles-top") == 0) {
-        return cmd_top(argc - 1, argv + 1);
+        return cmd_top(argv[0], argc - 1, argv + 1);
     }
 
     /* Need at least one argument (the subcommand) */
@@ -715,14 +767,14 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "top") == 0) {
-        return cmd_top(argc - 2, argv + 2);
+        return cmd_top(argv[0], argc - 2, argv + 2);
     } else if (strcmp(cmd, "ps") == 0 || strcmp(cmd, "ls") == 0 ||
                strcmp(cmd, "list") == 0) {
         return cmd_ps(argc - 2, argv + 2);
     } else if (strcmp(cmd, "health") == 0 || strcmp(cmd, "status") == 0) {
         return cmd_health(argc - 2, argv + 2);
     } else if (strcmp(cmd, "serve") == 0) {
-        return cmd_serve(argc - 2, argv + 2);
+        return cmd_serve(argv[0], argc - 2, argv + 2);
     } else if (strcmp(cmd, "help") == 0 || strcmp(cmd, "-h") == 0 ||
                strcmp(cmd, "--help") == 0) {
         print_main_usage(stdout);

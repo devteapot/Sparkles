@@ -266,6 +266,7 @@ struct M5RuntimeOptions {
     uint32_t         mtp_depth          = 3u;    /* 1..7 speculative draft depth ceiling (CLI/server default: 7 adaptive for B==1, <=3 for B>=2) */
     bool             mtp_adaptive       = true;
     bool             use_suffix         = true;
+    bool             use_lm_head_q2     = true;  /* Enable exact 2-stage Q2 greedy lm_head screening (greedy-only, 0 NLL loss) */
     bool             enable_vision      = true;  /* Enable Wave 3 Pixtral vision if present in ckpt */
     bool             vision_fp8         = false;
     std::vector<std::string> steering_vec_paths;
@@ -345,14 +346,23 @@ bool                 m5_engine_has_sdsa(const M5Engine* eng);
 M5WeightFormat       m5_engine_expert_format(const M5Engine* eng);
 bool                 m5_engine_has_mtp(const M5Engine* eng);
 uint32_t             m5_engine_mtp_depth(const M5Engine* eng);
+void                 m5_engine_set_runtime_mtp_depth(M5Engine* eng, uint32_t depth);
 bool                 m5_engine_mtp_adaptive(const M5Engine* eng);
 uint32_t             m5_engine_mtp_slot_pos(const M5Engine* eng, uint32_t sess);
 void                 m5_engine_mtp_depth_hist(const M5Engine* eng, uint64_t out_hist[8]);
 bool                 m5_engine_use_suffix(const M5Engine* eng);
+void                 m5_engine_set_use_suffix(M5Engine* eng, bool enabled);
 bool                 m5_engine_has_vision(const M5Engine* eng);
 bool                 m5_engine_vision_is_fp8(const M5Engine* eng);
 bool                 m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms);
 uint64_t             m5_engine_lazy_graph_captures(const M5Engine* eng);
+bool                 m5_engine_has_lm_head_q2(const M5Engine* eng);
+uint64_t             m5_engine_q2_calls(const M5Engine* eng);
+uint64_t             m5_engine_q2_fallbacks(const M5Engine* eng);
+void                 m5_engine_set_q2_screen_params_for_test(M5Engine* eng,
+                                                             float margin_lo,
+                                                             float margin_hi,
+                                                             float ambiguity_guard);
 
 /* Stream & session management */
 void     m5_engine_sync_stream(M5Engine* eng);

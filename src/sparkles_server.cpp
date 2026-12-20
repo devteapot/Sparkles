@@ -27,6 +27,7 @@
 #include "sparkles_jinja.h"
 #include "sparkles_json.h"
 #include "sparkles_protocol_adapters.h"
+#include "cli/osc7577.h"
 #include "sparkles_scheduler.h"
 
 #include <arpa/inet.h>
@@ -70,11 +71,79 @@ using namespace sparkles;
 namespace {
 
 static std::atomic<bool> g_shutdown{false};
+static std::atomic<int>  g_shutdown_signal{0};
 static std::atomic<uint64_t> g_cmpl_counter{1ull};
 
-static void signal_handler(int) {
+static void signal_handler(int sig) {
+    int expected = 0;
+    g_shutdown_signal.compare_exchange_strong(expected, sig, std::memory_order_acq_rel);
     g_shutdown.store(true, std::memory_order_release);
 }
+
+/* RAII guard for OSC 7577 Program Resume Protocol on TTY-attached server runs.
+ * Strictly no-op when neither stdout nor stderr is a TTY or OSC7577_TOKEN is
+ * unset/empty. Preserves the resume record across SIGTERM/SIGHUP/crash per
+ * OSC 7577 spec, and clears it on user Ctrl-C (SIGINT) or early startup error. */
+class Osc7577ServerGuard {
+public:
+    Osc7577ServerGuard() {
+        int tty_fd = isatty(STDOUT_FILENO) ? STDOUT_FILENO
+                   : (isatty(STDERR_FILENO) ? STDERR_FILENO : -1);
+        osc7577_session_init(&sess_, tty_fd, /*strip_env=*/true);
+        const char* rep = getenv(OSC7577_ENV_REPORTED);
+        if (rep && rep[0] == '1') {
+            inherited_ = true;
+            if (sess_.active) {
+                sess_.reported = true;
+            }
+        }
+        unsetenv(OSC7577_ENV_REPORTED);
+    }
+
+    ~Osc7577ServerGuard() {
+        if (!clean_shutdown_ && !serving_ && sess_.reported) {
+            (void)osc7577_session_clear(&sess_);
+        }
+        osc7577_session_destroy(&sess_);
+    }
+
+    void on_listening(int argc, char** argv) {
+        serving_ = true;
+        if (!sess_.active || inherited_ || argc < 1 || !argv) {
+            return;
+        }
+        char exe_buf[4096];
+        if (osc7577_resolve_exe(argv[0], exe_buf, sizeof(exe_buf)) != OSC7577_OK) {
+            return;
+        }
+        if (argc > OSC7577_MAX_ARGV) {
+            return;
+        }
+        const char* resume_argv[OSC7577_MAX_ARGV];
+        resume_argv[0] = exe_buf;
+        for (int i = 1; i < argc; ++i) {
+            resume_argv[i] = argv[i];
+        }
+        char cwd_buf[4096];
+        const char* cwd = getcwd(cwd_buf, sizeof(cwd_buf));
+        (void)osc7577_session_report(&sess_, resume_argv, argc, cwd);
+    }
+
+    void on_shutdown(int sig) {
+        clean_shutdown_ = true;
+        /* Per OSC 7577 spec: emit clear=1 on user-initiated SIGINT (Ctrl-C),
+         * and MUST NOT emit clear=1 on SIGTERM / SIGHUP (terminal/OS ending). */
+        if (sig == SIGINT) {
+            (void)osc7577_session_clear(&sess_);
+        }
+    }
+
+private:
+    Osc7577Session sess_{};
+    bool inherited_{false};
+    bool serving_{false};
+    bool clean_shutdown_{false};
+};
 
 static int64_t unix_timestamp() {
     return (int64_t)time(nullptr);
@@ -4065,6 +4134,7 @@ static void print_usage(const char* prog) {
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
+    Osc7577ServerGuard osc_guard;
     register_builtin_backends();
 
     std::string arch_arg = "auto";
@@ -4084,7 +4154,7 @@ int main(int argc, char** argv) {
     SchedulerConfig scfg{};
     scfg.mixed_prefill_quantum      = 256u;
     scfg.solo_prefill_quantum       = 4096u;
-    scfg.periodic_checkpoint_stride = 4096u;
+    scfg.periodic_checkpoint_stride = 8192u;
     scfg.max_prefix_checkpoints     = 16u;
     scfg.max_waiting_requests       = 256u;
     bool prefill_chunk_explicit     = false;
@@ -4133,7 +4203,7 @@ int main(int argc, char** argv) {
             common.prefill_chunk = std::max(64u, (uint32_t)strtoul(need(a), nullptr, 10));
             prefill_chunk_explicit = true;
             scfg.solo_prefill_quantum = common.prefill_chunk;
-            scfg.periodic_checkpoint_stride = std::max(4096u, common.prefill_chunk);
+            scfg.periodic_checkpoint_stride = std::max(8192u, common.prefill_chunk);
         } else if (strcmp(a, "--kv-pages") == 0) {
             common.kv_pool_pages = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--prefix-cache-slots") == 0) {
@@ -4181,7 +4251,7 @@ int main(int argc, char** argv) {
     if (!prefill_chunk_explicit) {
         common.prefill_chunk = std::min<uint32_t>(std::max<uint32_t>(64u, common.max_ctx), 4096u);
         scfg.solo_prefill_quantum = common.prefill_chunk;
-        scfg.periodic_checkpoint_stride = (common.max_ctx > 262144u) ? 8192u : 4096u;
+        scfg.periodic_checkpoint_stride = 8192u;
     }
 
     std::string reg_err;
@@ -4420,6 +4490,8 @@ int main(int argc, char** argv) {
             host.c_str(), port, ctx.session_id.c_str(), num_workers, scfg.mixed_prefill_quantum, scfg.solo_prefill_quantum, scfg.max_prefix_checkpoints);
     fflush(stderr);
 
+    osc_guard.on_listening(argc, argv);
+
     while (!g_shutdown.load(std::memory_order_acquire)) {
         struct pollfd pfd{};
         pfd.fd     = listen_fd;
@@ -4449,6 +4521,7 @@ int main(int argc, char** argv) {
      * 3. Join ALL HTTP worker threads and AsyncSseWorker unconditionally
      * 4. Destroy scheduler (frees prefix snapshots via backend) BEFORE destroying backend! */
     fprintf(stderr, "\n[sparkles_server] Shutting down cleanly...\n");
+    osc_guard.on_shutdown(g_shutdown_signal.load(std::memory_order_acquire));
     session_guard.reset();
     close(listen_fd);
     pool.begin_shutdown();

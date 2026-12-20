@@ -40,6 +40,7 @@ void         m5_mtp_destroy(M5MtpModule* mtp);
 
 bool           m5_mtp_is_ready(const M5MtpModule* mtp);
 uint32_t       m5_mtp_depth(const M5MtpModule* mtp);
+void           m5_mtp_set_runtime_depth(M5MtpModule* mtp, uint32_t depth);
 bool           m5_mtp_is_adaptive(const M5MtpModule* mtp);
 void           m5_mtp_get_depth_hist(const M5MtpModule* mtp, uint64_t out_hist[8]);
 bool           m5_mtp_has_indexer(const M5MtpModule* mtp);
