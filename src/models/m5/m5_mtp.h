@@ -208,6 +208,20 @@ void           m5_mtp_launch_nvfp4_lmhead_argmax(const __nv_bfloat16* d_hidden,
                                                  int32_t* d_out_tokens,
                                                  uint32_t B,
                                                  cudaStream_t stream);
+/* Wave 17A: Zero-extra-VRAM fused online-argmax Q2 draft lm_head launcher reusing
+ * eng->q2_lm_head warp-coalesced 16-row tile layout (T=1 & batched B=2..8). */
+void           m5_mtp_launch_q2_draft_argmax(const __nv_bfloat16* d_hidden,
+                                             const uint32_t* q2_codes,
+                                             const void* q2_meta_half2,
+                                             uint32_t V_draft,
+                                             uint32_t H,
+                                             float* d_part_val,
+                                             int32_t* d_part_idx,
+                                             uint32_t max_parts,
+                                             int32_t* d_out_tokens,
+                                             uint32_t B,
+                                             const sparkles::m5::M5LinearWeight* exact_rescore_lm,
+                                             cudaStream_t stream);
 void           m5_mtp_launch_nvfp4_linear_bf16(const __nv_bfloat16* d_x,
                                                const sparkles::m5::M5LinearWeight& w_nvfp4,
                                                __nv_bfloat16* d_y,

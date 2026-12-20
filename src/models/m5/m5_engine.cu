@@ -2945,6 +2945,21 @@ bool m5_engine_has_lm_head_q2(const M5Engine* eng) {
     return eng && eng->q2_lm_head && eng->q2_lm_head->ready;
 }
 
+bool m5_engine_get_q2_lm_head_view(const M5Engine* eng, M5Q2LmHeadView* out) {
+    if (!out) return false;
+    *out = M5Q2LmHeadView{};
+    if (!eng || !eng->q2_lm_head || !eng->q2_lm_head->ready ||
+        !eng->q2_lm_head->weights.codes || !eng->q2_lm_head->weights.meta ||
+        eng->q2_lm_head->weights.V == 0u || eng->q2_lm_head->weights.H == 0u) {
+        return false;
+    }
+    out->codes = eng->q2_lm_head->weights.codes;
+    out->meta  = eng->q2_lm_head->weights.meta;
+    out->V     = eng->q2_lm_head->weights.V;
+    out->H     = eng->q2_lm_head->weights.H;
+    return true;
+}
+
 uint64_t m5_engine_q2_calls(const M5Engine* eng) {
     return eng ? eng->q2_calls.load(std::memory_order_relaxed) : 0ull;
 }

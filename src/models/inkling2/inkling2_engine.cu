@@ -18,6 +18,7 @@
 #include "inkling2_config.h"
 #include "inkling2_dense_quant.h"
 #include "inkling2_kernels.h"
+#include "inkling2_lm_head_q2.h"
 #include "inkling2_vision.h"
 #include "sparkles_json.h"
 
@@ -433,6 +434,7 @@ struct Inkling2Engine {
     __nv_bfloat16*  d_unembed      = nullptr; /* [200058, 2304] BF16 (when BF16 unembed or DSpark BF16 borrow) */
     DenseFp8Weight  d_unembed_fp8{};          /* [200058, 2304] FP8  (when unembed_is_fp8) */
     DenseInt8Weight d_unembed_int8{};         /* [200058, 2304] INT8 (when unembed_is_int8) */
+    Ink2Q2LmHead    q2_lm_head{};             /* Exact 2-stage Q2 greedy target lm_head (100% exact + GPU fallback) */
     bool            unembed_is_fp8  = false;
     bool            unembed_is_int8 = false;
     __nv_bfloat16*  d_deq_scratch   = nullptr; /* [3072 * 2304] L2-hot BF16 dequant scratch (when dense_mode != BF16) */
@@ -513,6 +515,10 @@ struct Inkling2Engine {
     __nv_bfloat16* d_attn_out   = nullptr; /* [max_M, 3072] */
     __nv_bfloat16* d_wo_out     = nullptr; /* [max_M, H] */
     __nv_bfloat16* d_attn_conv  = nullptr; /* [max_M, H] */
+    uint8_t*       d_nvfp4_act_scratch = nullptr; /* [dense_act_2term_bytes(max_M, 3072)] in d_phase_arena */
+    uint32_t*      d_nvfp4_bn_done     = nullptr; /* [ceil(max_M/128)] in d_phase_arena */
+    uint8_t*       d_mxfp8_act_scratch = nullptr; /* [mxfp8_dense_act_bytes(max_M, 3072)] in d_phase_arena */
+    uint32_t*      d_mxfp8_bn_done     = nullptr; /* [ceil(max_M/128)] in d_phase_arena */
 
     __nv_bfloat16* d_mlp_normed = nullptr; /* [max_M, H] */
     float*         d_r_scores   = nullptr; /* [max_M, 128] */
@@ -564,6 +570,15 @@ struct Inkling2Engine {
     cudaGraphExec_t verify_logits_exec[MAX_VERIFY_SLOTS + 1u][2]   = {};
     bool            verify_logits_failed[MAX_VERIFY_SLOTS + 1u][2] = {};
 
+    /* Dedicated B=1 variable-depth verify CUDA Graphs (K_ver in {2, 3, 4, 6, 8}) */
+    static constexpr uint32_t MAX_SLOT0_ADAPT_K = 8u;
+    cudaGraph_t     verify_slot0_k_greedy_graph[MAX_SLOT0_ADAPT_K + 1u]  = {};
+    cudaGraphExec_t verify_slot0_k_greedy_exec[MAX_SLOT0_ADAPT_K + 1u]   = {};
+    bool            verify_slot0_k_greedy_failed[MAX_SLOT0_ADAPT_K + 1u] = {};
+    cudaGraph_t     verify_slot0_k_logits_graph[MAX_SLOT0_ADAPT_K + 1u]  = {};
+    cudaGraphExec_t verify_slot0_k_logits_exec[MAX_SLOT0_ADAPT_K + 1u]   = {};
+    bool            verify_slot0_k_logits_failed[MAX_SLOT0_ADAPT_K + 1u] = {};
+
     /* Dedicated CUDA-Graphed K_ver=16 slot-0 greedy verify (SuffixIndex + Chained-16 DSpark) */
     cudaGraph_t           verify_slot0_k16_graph  = nullptr;
     cudaGraphExec_t       verify_slot0_k16_exec   = nullptr;
@@ -571,13 +586,18 @@ struct Inkling2Engine {
     bool                  in_warmup_capture       = false;
     std::atomic<uint64_t> lazy_graph_captures{0ull};
 
-    /* Per-physical-slot Zero-VRAM SuffixIndex + observation cursors & slot-0 chained-16 streak tracking */
+    /* Per-physical-slot Zero-VRAM SuffixIndex + observation cursors & slot-0 adaptive DSpark state */
     std::vector<sparkles::SuffixIndex> slot_suffix_idx;
     std::vector<uint32_t>              slot_suffix_next_pos;
     std::vector<int32_t>               slot_suffix_last_tok;
-    uint32_t                           slot0_consec_full7     = 0u;
-    uint64_t                           slot0_suffix_cycles    = 0ull;
-    uint64_t                           slot0_chained16_cycles = 0ull;
+    uint32_t                           slot0_consec_full7      = 0u;
+    uint32_t                           slot0_consec_full_adapt = 0u;
+    uint32_t                           slot0_adapt_rounds      = 0u;
+    uint32_t                           slot0_cur_k_ver         = 8u;
+    uint32_t                           slot0_low_probe_ctr     = 0u;
+    float                              slot0_alpha_ema         = 0.72f;
+    uint64_t                           slot0_suffix_cycles     = 0ull;
+    uint64_t                           slot0_chained16_cycles  = 0ull;
 
     /* Zero-D2H GPU presence_penalty bitset & reusable sampling param staging */
     uint32_t*              d_presence_bits       = nullptr; /* [max_batch * INK2_PRESENCE_WORDS] */
@@ -615,6 +635,20 @@ struct Inkling2Engine {
 
     static inline bool has_presence_penalty(const Inkling2SamplingParams* sp) {
         return sp != nullptr && std::isfinite(sp->presence_penalty) && sp->presence_penalty != 0.0f;
+    }
+
+    /* Strict Q2 greedy eligibility gate: honors sparkles::sm121::lm_head_q2::can_use_q2_greedy_screen
+     * so Q2 NEVER runs on T > 0, logprobs, echo=true, logit_bias, or presence_penalty != 0. */
+    static inline bool is_strict_fast_greedy(const Inkling2SamplingParams* sp) {
+        if (!sp) {
+            return ink2_q2_can_use_greedy_screen(0.0f, false, false, false, false);
+        }
+        return ink2_q2_can_use_greedy_screen(
+            sp->temperature,
+            /*need_logprobs=*/false,
+            /*echo=*/false,
+            /*has_logit_bias=*/false,
+            has_presence_penalty(sp));
     }
 
     void clear_presence_slot_gpu(uint32_t sess) {
@@ -1083,10 +1117,11 @@ struct Inkling2Engine {
         }
         out.data        = (uint8_t*)alloc_gpu((size_t)N * (K / 2u));
         out.scale       = (uint8_t*)alloc_gpu((size_t)N * (K / 16u));
+        out.scale_T     = ((K & 127u) == 0u) ? (uint2*)alloc_gpu((size_t)(K / 128u) * N * sizeof(uint2)) : nullptr;
         out.outer_scale = (float*)alloc_gpu((size_t)N * sizeof(float));
         out.N = N;
         out.K = K;
-        if (!out.data || !out.scale || !out.outer_scale) return false;
+        if (!out.data || !out.scale || !out.outer_scale || (((K & 127u) == 0u) && !out.scale_T)) return false;
 
         const uint32_t max_rows = std::max(1u, (uint32_t)(stage_bytes / row_bytes));
         for (uint32_t r0 = 0u; r0 < N; r0 += max_rows) {
@@ -1104,6 +1139,10 @@ struct Inkling2Engine {
                                           out.scale + (size_t)r0 * (K / 16u),
                                           out.outer_scale + r0,
                                           rc, K, stream);
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        }
+        if (out.scale_T != nullptr) {
+            launch_transpose_nvfp4_wsf(out.scale, out.scale_T, N, K, stream);
             if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
         }
         return true;
@@ -1204,6 +1243,16 @@ struct Inkling2Engine {
             launch_fp8_gemv_bf16(x, w.data, w.scale, y, 1u, w.N, w.K, stream);
             return true;
         }
+        if (ink2_dense_prefill_want_mxfp8() &&
+            ink2_prefer_mxfp8_dense_prefill(M, w.N, w.K) &&
+            d_mxfp8_act_scratch != nullptr && d_deq_scratch != nullptr) {
+            const size_t y_bytes = (size_t)M * w.N * sizeof(__nv_bfloat16);
+            const bool stream_y_cs = (w.K != INK2_Q_DIM) && (y_bytes >= (16ull << 20));
+            if (launch_fp8_dense_prefill_mxfp8(x, d_mxfp8_act_scratch, d_deq_scratch, w, y,
+                                               d_mxfp8_bn_done, M, /*discard_x_l2=*/true, stream_y_cs, stream)) {
+                return true;
+            }
+        }
         if (ink2_prefer_direct_fp8_tc(M, w.N) && (w.K == 2304u || w.K == 3072u)) {
             launch_fp8_gemm_small_bf16(x, w.data, w.scale, y, M, w.N, w.K, stream);
             return true;
@@ -1217,6 +1266,16 @@ struct Inkling2Engine {
             launch_nvfp4_gemv_bf16(x, w.data, w.scale, w.outer_scale, y, 1u, w.N, w.K, stream);
             return true;
         }
+        if (M < INK2_DENSE_NVFP4_2TERM_MIN_M && (w.K == 2304u || w.K == 3072u)) {
+            launch_nvfp4_gemm_small_bf16(x, w.data, w.scale, w.outer_scale, y, M, w.N, w.K, stream);
+            return true;
+        }
+        if (ink2_prefer_nvfp4_2term_prefill(M, w.N, w.K) &&
+            w.scale_T != nullptr && d_nvfp4_act_scratch != nullptr) {
+            if (launch_nvfp4_dense_prefill_2term(x, d_nvfp4_act_scratch, w, y, d_nvfp4_bn_done, M, true, stream)) {
+                return true;
+            }
+        }
         launch_dequant_nvfp4_to_bf16(w.data, w.scale, w.outer_scale, d_deq_scratch, w.N, w.K, stream);
         return gemm_bf16_bf16(x, d_deq_scratch, y, M, w.N, w.K);
     }
@@ -1225,6 +1284,16 @@ struct Inkling2Engine {
         if (M == 1u) {
             launch_int8_gemv_bf16(x, w.data, w.scale, y, 1u, w.N, w.K, stream);
             return true;
+        }
+        if (ink2_dense_prefill_want_mxfp8() &&
+            ink2_prefer_mxfp8_dense_prefill(M, w.N, w.K) &&
+            d_mxfp8_act_scratch != nullptr && d_deq_scratch != nullptr) {
+            const size_t y_bytes = (size_t)M * w.N * sizeof(__nv_bfloat16);
+            const bool stream_y_cs = (w.K != INK2_Q_DIM) && (y_bytes >= (16ull << 20));
+            if (launch_int8_dense_prefill_mxfp8(x, d_mxfp8_act_scratch, d_deq_scratch, w, y,
+                                                d_mxfp8_bn_done, M, /*discard_x_l2=*/true, stream_y_cs, stream)) {
+                return true;
+            }
         }
         const bool prefer_direct = (w.K == 3072u)
             ? ink2_prefer_direct_int8_tc(M, w.N)
@@ -1305,7 +1374,7 @@ struct Inkling2Engine {
         return true;
     }
 
-    bool unembed_argmax_tok(const __nv_bfloat16* x, int32_t* tok_out, uint32_t M) {
+    bool unembed_argmax_tok_exact(const __nv_bfloat16* x, int32_t* tok_out, uint32_t M) {
         static_assert(INK2_UNEMBED_ARGMAX_PARTS <= 64u, "d_argmax_v/i must hold >= 48 parts per row");
         if (M == 0u || M > max_logits_M) return false;
         if (unembed_is_int8) {
@@ -1326,15 +1395,33 @@ struct Inkling2Engine {
         return true;
     }
 
-    bool run_message_gate(const CtrlWeights& c, const float* h, const float* m_vec,
-                          float* out, uint32_t M) {
+    bool unembed_argmax_tok(const __nv_bfloat16* x, int32_t* tok_out, uint32_t M) {
+        static_assert(INK2_UNEMBED_ARGMAX_PARTS <= 64u, "d_argmax_v/i must hold >= 48 parts per row");
+        if (M == 0u || M > max_logits_M) return false;
+        if (q2_lm_head.enabled && M <= q2_lm_head.max_T) {
+            return ink2_q2_lm_head_argmax(&q2_lm_head, x, tok_out, M, stream);
+        }
+        return unembed_argmax_tok_exact(x, tok_out, M);
+    }
+
+    bool run_message_gate_rmsnorm(const CtrlWeights& c, const float* h, const float* m_vec,
+                                  const __nv_bfloat16* rms_w, __nv_bfloat16* out_bf16, uint32_t M) {
+        /* Fused 1-CTA/16-tok prefill MessageGate+RMSNorm saturates SM121 at M >= 256
+         * (16..256 CTAs across 48 SMs, eliminating d_cat_normed & d_gate_out DRAM traffic).
+         * For M in (16..255), k_message_gate_apply_tc launches 36..288 CTAs (faster & bit-exact). */
+        if (M >= 256u) {
+            launch_message_gate_prep_down_prefill(h, m_vec, c.down, d_gate_z, M, stream);
+            launch_message_gate_apply_rmsnorm(h, m_vec, d_gate_z, c.forget, c.gain, rms_w, out_bf16, M, stream);
+            return true;
+        }
         if (M <= 16u) {
             launch_message_gate_fused(h, m_vec, c.down, d_gate_z, M, stream);
         } else {
             launch_message_gate_prep(h, m_vec, d_cat_normed, M, stream);
             if (!gemm_bf16_f32(d_cat_normed, c.down, d_gate_z, M, INK2_GATE_RANK, 2u * INK2_H)) return false;
         }
-        launch_message_gate_apply(h, m_vec, d_gate_z, c.forget, c.gain, out, M, stream);
+        launch_message_gate_apply(h, m_vec, d_gate_z, c.forget, c.gain, d_gate_out, M, stream);
+        launch_rmsnorm_f32_to_bf16(d_gate_out, rms_w, out_bf16, M, stream);
         return true;
     }
 
@@ -1452,17 +1539,17 @@ struct Inkling2Engine {
             const float* k_h = lw.is_full ? (d_attn_in + 1u * n_h) : q_h;
             const float* v_h = lw.is_full ? (d_attn_in + 2u * n_h) : q_h;
 
-            if (!run_message_gate(lw.ctrl[0], q_h, q_msg, d_gate_out, M)) return false;
-            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.q_input_norm : lw.attn_norm,
-                                       d_q_normed, M, stream);
+            if (!run_message_gate_rmsnorm(lw.ctrl[0], q_h, q_msg,
+                                          lw.is_full ? lw.q_input_norm : lw.attn_norm,
+                                          d_q_normed, M)) return false;
 
-            if (!run_message_gate(lw.ctrl[1], k_h, k_msg, d_gate_out, M)) return false;
-            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.k_input_norm : lw.attn_norm,
-                                       d_k_normed, M, stream);
+            if (!run_message_gate_rmsnorm(lw.ctrl[1], k_h, k_msg,
+                                          lw.is_full ? lw.k_input_norm : lw.attn_norm,
+                                          d_k_normed, M)) return false;
 
-            if (!run_message_gate(lw.ctrl[2], v_h, v_msg, d_gate_out, M)) return false;
-            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.is_full ? lw.v_input_norm : lw.attn_norm,
-                                       d_v_normed, M, stream);
+            if (!run_message_gate_rmsnorm(lw.ctrl[2], v_h, v_msg,
+                                          lw.is_full ? lw.v_input_norm : lw.attn_norm,
+                                          d_v_normed, M)) return false;
         }
 
         const __nv_bfloat16* k_in_ptr = (lw.is_full || has_messages) ? d_k_normed : d_q_normed;
@@ -1567,6 +1654,70 @@ struct Inkling2Engine {
                                                d_slot_ids, d_v_conv, 1u, INK2_KV_DIM, stream);
                 }
             }
+        } else if ((lw.dense_mode == INK2_DENSE_INT8 || lw.dense_mode == INK2_DENSE_FP8) &&
+                   ink2_dense_prefill_want_mxfp8() &&
+                   M >= INK2_DENSE_MXFP8_ATTN_MIN_M &&
+                   d_mxfp8_act_scratch != nullptr && d_deq_scratch != nullptr) {
+            /* Native SM121 Early-TMA MXFP8 Dense Prefill: quant-once on d_q_normed! */
+            if (!launch_mxfp8_quant_act(d_q_normed, d_mxfp8_act_scratch, d_mxfp8_bn_done, M, INK2_H, stream)) return false;
+            const bool cs_qg = ((size_t)M * INK2_Q_DIM * sizeof(__nv_bfloat16)) >= (16ull << 20);
+            if (!lw.is_full && !has_messages) {
+                /* SWA without messages: share quantized d_q_normed across Q, Gate, R, K, V (5 GEMMs, 1 quant!) */
+                if (lw.dense_mode == INK2_DENSE_INT8) {
+                    if (!launch_int8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wq_int8,    d_q_proj,    d_mxfp8_bn_done, M, false, cs_qg, stream)) return false;
+                    if (!launch_int8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wgate_int8, d_attn_gate, d_mxfp8_bn_done, M, false, cs_qg, stream)) return false;
+                    if (!launch_int8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wr_int8,    d_r_proj,    d_mxfp8_bn_done, M, false, false, stream)) return false;
+                    if (!launch_int8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wk_int8,    d_k_proj,    d_mxfp8_bn_done, M, false, false, stream)) return false;
+                    if (!launch_int8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wv_int8,    d_v_proj,    d_mxfp8_bn_done, M, true,  false, stream)) return false;
+                } else {
+                    if (!launch_fp8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wq_fp8,    d_q_proj,    d_mxfp8_bn_done, M, false, cs_qg, stream)) return false;
+                    if (!launch_fp8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wgate_fp8, d_attn_gate, d_mxfp8_bn_done, M, false, cs_qg, stream)) return false;
+                    if (!launch_fp8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wr_fp8,    d_r_proj,    d_mxfp8_bn_done, M, false, false, stream)) return false;
+                    if (!launch_fp8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wk_fp8,    d_k_proj,    d_mxfp8_bn_done, M, false, false, stream)) return false;
+                    if (!launch_fp8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wv_fp8,    d_v_proj,    d_mxfp8_bn_done, M, true,  false, stream)) return false;
+                }
+                if (!gemm_bf16_f32(d_q_normed, lw.attn_sink_proj, d_sinks, M, INK2_HQ, INK2_H)) return false;
+                run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
+                run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
+            } else {
+                /* Full attention or SWA with messages: share quantized d_q_normed across Q, Gate, R (3 GEMMs, 1 quant!) */
+                if (lw.dense_mode == INK2_DENSE_INT8) {
+                    if (!launch_int8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wq_int8,    d_q_proj,    d_mxfp8_bn_done, M, false, cs_qg, stream)) return false;
+                    if (!launch_int8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wgate_int8, d_attn_gate, d_mxfp8_bn_done, M, false, cs_qg, stream)) return false;
+                    if (!launch_int8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wr_int8,    d_r_proj,    d_mxfp8_bn_done, M, true,  false, stream)) return false;
+                } else {
+                    if (!launch_fp8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wq_fp8,    d_q_proj,    d_mxfp8_bn_done, M, false, cs_qg, stream)) return false;
+                    if (!launch_fp8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wgate_fp8, d_attn_gate, d_mxfp8_bn_done, M, false, cs_qg, stream)) return false;
+                    if (!launch_fp8_dense_prefill_mxfp8_prequant(d_mxfp8_act_scratch, d_deq_scratch, lw.wr_fp8,    d_r_proj,    d_mxfp8_bn_done, M, true,  false, stream)) return false;
+                }
+                if (!gemm_bf16_f32(d_q_normed, lw.attn_sink_proj, d_sinks, M, INK2_HQ, INK2_H)) return false;
+                if (lw.is_full) {
+                    if (lw.dense_mode == INK2_DENSE_INT8) {
+                        if (!gemm_int8_bf16(k_in_ptr, lw.wk_int8, d_k_proj, M)) return false;
+                    } else {
+                        if (!gemm_fp8_bf16(k_in_ptr, lw.wk_fp8, d_k_proj, M)) return false;
+                    }
+                    if (!gemm_bf16_f32(k_in_ptr, lw.k_sconv_wp, d_dyn_w, M, INK2_HKV * INK2_CONV_K, INK2_H)) return false;
+                    run_dynamic_sconv(d_k_proj, lw.k_sconv_sw, SCONV_K_OFF, d_k_conv, vin_k);
+                    if (lw.dense_mode == INK2_DENSE_INT8) {
+                        if (!gemm_int8_bf16(v_in_ptr, lw.wv_int8, d_v_proj, M)) return false;
+                    } else {
+                        if (!gemm_fp8_bf16(v_in_ptr, lw.wv_fp8, d_v_proj, M)) return false;
+                    }
+                    if (!gemm_bf16_f32(v_in_ptr, lw.v_sconv_wp, d_dyn_w, M, INK2_HKV * INK2_CONV_K, INK2_H)) return false;
+                    run_dynamic_sconv(d_v_proj, lw.v_sconv_sw, SCONV_V_OFF, d_v_conv, vin_v);
+                } else {
+                    if (lw.dense_mode == INK2_DENSE_INT8) {
+                        if (!gemm_int8_bf16(k_in_ptr, lw.wk_int8, d_k_proj, M)) return false;
+                        if (!gemm_int8_bf16(v_in_ptr, lw.wv_int8, d_v_proj, M)) return false;
+                    } else {
+                        if (!gemm_fp8_bf16(k_in_ptr, lw.wk_fp8, d_k_proj, M)) return false;
+                        if (!gemm_fp8_bf16(v_in_ptr, lw.wv_fp8, d_v_proj, M)) return false;
+                    }
+                    run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
+                    run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
+                }
+            }
         } else if ((lw.dense_mode == INK2_DENSE_FP8  && ink2_prefer_direct_fp8_attn_tc(M)) ||
                    (lw.dense_mode == INK2_DENSE_INT8 && ink2_prefer_direct_int8_attn_tc(M))) {
             /* Track B: Fused small/medium/prefill-batch SM121 BF16-TC attention & KV+dynW projections */
@@ -1643,6 +1794,82 @@ struct Inkling2Engine {
                     run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
                 }
             }
+        } else if (lw.dense_mode == INK2_DENSE_NVFP4_ATTN && M >= 2u && M < INK2_DENSE_NVFP4_2TERM_MIN_M) {
+            /* Direct small-M (M=2..63) fused NVFP4 BF16-TC attention & KV+dynW (zero dequant/cuBLAS!) */
+            if (!lw.is_full && !has_messages) {
+                launch_nvfp4_gemm_small_attn_fused(
+                    d_q_normed, lw.wq_nvfp4,
+                    lw.wr_nvfp4.data ? &lw.wr_nvfp4 : nullptr,
+                    lw.wr_fp8.data   ? &lw.wr_fp8   : nullptr,
+                    lw.wgate_nvfp4, lw.attn_sink_proj,
+                    &lw.wk_nvfp4, &lw.wv_nvfp4,
+                    d_q_proj, d_r_proj, d_attn_gate, d_sinks, d_k_proj, d_v_proj, M, stream);
+                run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
+                run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
+            } else {
+                launch_nvfp4_gemm_small_attn_fused(
+                    d_q_normed, lw.wq_nvfp4,
+                    lw.wr_nvfp4.data ? &lw.wr_nvfp4 : nullptr,
+                    lw.wr_fp8.data   ? &lw.wr_fp8   : nullptr,
+                    lw.wgate_nvfp4, lw.attn_sink_proj,
+                    nullptr, nullptr,
+                    d_q_proj, d_r_proj, d_attn_gate, d_sinks, nullptr, nullptr, M, stream);
+                if (lw.is_full) {
+                    launch_nvfp4_gemm_small_kv_dynw_fused(
+                        k_in_ptr, lw.wk_nvfp4, lw.k_sconv_wp, d_k_proj, d_dyn_w, M, stream);
+                    run_dynamic_sconv(d_k_proj, lw.k_sconv_sw, SCONV_K_OFF, d_k_conv, vin_k);
+                    launch_nvfp4_gemm_small_kv_dynw_fused(
+                        v_in_ptr, lw.wv_nvfp4, lw.v_sconv_wp, d_v_proj, d_dyn_w, M, stream);
+                    run_dynamic_sconv(d_v_proj, lw.v_sconv_sw, SCONV_V_OFF, d_v_conv, vin_v);
+                } else {
+                    if (!gemm_nvfp4_bf16(k_in_ptr, lw.wk_nvfp4, d_k_proj, M)) return false;
+                    if (!gemm_nvfp4_bf16(v_in_ptr, lw.wv_nvfp4, d_v_proj, M)) return false;
+                    run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
+                    run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
+                }
+            }
+        } else if (lw.dense_mode == INK2_DENSE_NVFP4_ATTN &&
+                   M >= INK2_DENSE_NVFP4_2TERM_MIN_M &&
+                   d_nvfp4_act_scratch != nullptr &&
+                   lw.wq_nvfp4.scale_T != nullptr) {
+            /* Native SM121 Early-TMA 2-Term NVFP4 Dense Prefill: quant-once on d_q_normed! */
+            if (!launch_nvfp4_quant_act_2term(d_q_normed, d_nvfp4_act_scratch, M, INK2_H, stream)) return false;
+            if (!lw.is_full && !has_messages) {
+                /* SWA without messages: share quantized d_q_normed across Q, Gate, R, K, V (5 GEMMs, 1 quant!) */
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wq_nvfp4, d_q_proj, d_nvfp4_bn_done, M, false, stream)) return false;
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wgate_nvfp4, d_attn_gate, d_nvfp4_bn_done, M, false, stream)) return false;
+                if (lw.wr_fp8.data) {
+                    if (!gemm_fp8_bf16(d_q_normed, lw.wr_fp8, d_r_proj, M)) return false;
+                } else {
+                    if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wr_nvfp4, d_r_proj, d_nvfp4_bn_done, M, false, stream)) return false;
+                }
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wk_nvfp4, d_k_proj, d_nvfp4_bn_done, M, false, stream)) return false;
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wv_nvfp4, d_v_proj, d_nvfp4_bn_done, M, true, stream)) return false;
+                if (!gemm_bf16_f32(d_q_normed, lw.attn_sink_proj, d_sinks, M, INK2_HQ, INK2_H)) return false;
+                run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
+                run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
+            } else {
+                const bool wr_is_nvfp4 = (lw.wr_fp8.data == nullptr);
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wq_nvfp4, d_q_proj, d_nvfp4_bn_done, M, false, stream)) return false;
+                if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wgate_nvfp4, d_attn_gate, d_nvfp4_bn_done, M, !wr_is_nvfp4, stream)) return false;
+                if (wr_is_nvfp4) {
+                    if (!launch_nvfp4_dense_prefill_2term_prequant(d_nvfp4_act_scratch, lw.wr_nvfp4, d_r_proj, d_nvfp4_bn_done, M, true, stream)) return false;
+                } else {
+                    if (!gemm_fp8_bf16(d_q_normed, lw.wr_fp8, d_r_proj, M)) return false;
+                }
+                if (!gemm_bf16_f32(d_q_normed, lw.attn_sink_proj, d_sinks, M, INK2_HQ, INK2_H)) return false;
+                if (!gemm_nvfp4_bf16(k_in_ptr, lw.wk_nvfp4, d_k_proj, M)) return false;
+                if (!gemm_nvfp4_bf16(v_in_ptr, lw.wv_nvfp4, d_v_proj, M)) return false;
+                if (lw.is_full) {
+                    if (!gemm_bf16_f32(k_in_ptr, lw.k_sconv_wp, d_dyn_w, M, INK2_HKV * INK2_CONV_K, INK2_H)) return false;
+                    run_dynamic_sconv(d_k_proj, lw.k_sconv_sw, SCONV_K_OFF, d_k_conv, vin_k);
+                    if (!gemm_bf16_f32(v_in_ptr, lw.v_sconv_wp, d_dyn_w, M, INK2_HKV * INK2_CONV_K, INK2_H)) return false;
+                    run_dynamic_sconv(d_v_proj, lw.v_sconv_sw, SCONV_V_OFF, d_v_conv, vin_v);
+                } else {
+                    run_static_sconv(d_k_proj, lw.k_sconv_stat, SCONV_K_OFF, d_k_conv, vin_k, INK2_KV_DIM);
+                    run_static_sconv(d_v_proj, lw.v_sconv_stat, SCONV_V_OFF, d_v_conv, vin_v, INK2_KV_DIM);
+                }
+            }
         } else {
             if (lw.dense_mode == INK2_DENSE_BF16) {
                 if (!gemm_bf16_bf16(d_q_normed, lw.wq_du, d_q_proj, M, INK2_Q_DIM, INK2_H)) return false;
@@ -1689,11 +1916,14 @@ struct Inkling2Engine {
             }
         }
 
-        /* 4. Q/Rel L2Clip + LogScale, RelLogits, K/V Norm + KV Cache Store & Attention (BF16 or FP8) */
+        /* 4. Q/Rel L2Clip + LogScale, RelLogits (or on-the-fly fused rel in prefill), K/V Norm + KV Cache Store & Attention (BF16 or FP8) */
+        const bool use_fused_rel = is_prefill && !is_ragged && !is_verify && !is_verify_k && (M >= 16u);
         launch_q_rel_norm(d_q_proj, lw.q_clip_scale, d_q_ready,
                           d_r_proj, lw.rel_clip_scale, d_r_ready,
                           d_pos, lw.is_full, M, stream);
-        launch_rel_logits(d_r_ready, lw.rel_proj, d_rel_logits, M, stream);
+        if (!use_fused_rel) {
+            launch_rel_logits(d_r_ready, lw.rel_proj, d_rel_logits, M, stream);
+        }
 
         if (lw.is_full) {
             if (opts.kv_fp8) {
@@ -1719,6 +1949,12 @@ struct Inkling2Engine {
                                                     d_seg_slot, d_seg_start_m, d_seg_len, d_seg_start_pos,
                                                     d_rel_logits, d_sinks, d_attn_gate, d_attn_out,
                                                     ragged_n_seg, ragged_max_seg_len, stream);
+                } else if (use_fused_rel) {
+                    launch_attn_full_prefill_fp8_g32_fused_rel(d_q_ready,
+                                                               d_full_k_fp8, d_full_v_fp8, d_full_k_scale, d_full_v_scale,
+                                                               lm.sub_idx, d_page_tables, max_pages_per_seq,
+                                                               d_r_ready, lw.rel_proj, d_sinks, d_attn_gate,
+                                                               d_slot_ids, d_pos, d_attn_out, M, stream);
                 } else {
                     launch_attn_full_fp8_g32(d_q_ready,
                                              d_full_k_fp8, d_full_v_fp8, d_full_k_scale, d_full_v_scale,
@@ -1745,6 +1981,11 @@ struct Inkling2Engine {
                                             d_seg_slot, d_seg_start_m, d_seg_len, d_seg_start_pos,
                                             d_rel_logits, d_sinks, d_attn_gate, d_attn_out,
                                             ragged_n_seg, ragged_max_seg_len, stream);
+                } else if (use_fused_rel) {
+                    launch_attn_full_prefill_fused_rel(d_q_ready, d_full_k, d_full_v, lm.sub_idx,
+                                                       d_page_tables, max_pages_per_seq,
+                                                       d_r_ready, lw.rel_proj, d_sinks, d_attn_gate,
+                                                       d_slot_ids, d_pos, d_attn_out, M, stream);
                 } else {
                     launch_attn_full(d_q_ready, d_full_k, d_full_v, lm.sub_idx,
                                      d_page_tables, max_pages_per_seq,
@@ -1813,17 +2054,30 @@ struct Inkling2Engine {
              * attend over [ring (kp < start_pos) + chunk (kp >= start_pos)], then commit ring! */
             launch_kv_norm_only(d_k_conv, d_v_conv, d_k_proj, d_v_proj, M, stream);
             if (opts.kv_fp8) {
-                launch_attn_sliding_prefill_fp8_g32(d_q_ready,
-                                                    d_swa_k_fp8, d_swa_v_fp8, d_swa_k_scale, d_swa_v_scale,
-                                                    d_k_proj, d_v_proj, lm.sub_idx, prefill_sess, prefill_start_pos,
-                                                    d_rel_logits, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                if (use_fused_rel) {
+                    launch_attn_sliding_prefill_fp8_g32_fused_rel(d_q_ready,
+                                                                  d_swa_k_fp8, d_swa_v_fp8, d_swa_k_scale, d_swa_v_scale,
+                                                                  d_k_proj, d_v_proj, lm.sub_idx, prefill_sess, prefill_start_pos,
+                                                                  d_r_ready, lw.rel_proj, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                } else {
+                    launch_attn_sliding_prefill_fp8_g32(d_q_ready,
+                                                        d_swa_k_fp8, d_swa_v_fp8, d_swa_k_scale, d_swa_v_scale,
+                                                        d_k_proj, d_v_proj, lm.sub_idx, prefill_sess, prefill_start_pos,
+                                                        d_rel_logits, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                }
                 launch_kv_ring_commit_sliding_fp8_g32(d_k_proj, d_v_proj,
                                                       d_swa_k_fp8, d_swa_v_fp8, d_swa_k_scale, d_swa_v_scale,
                                                       lm.sub_idx, prefill_sess, prefill_start_pos, M, stream);
             } else {
-                launch_attn_sliding_prefill(d_q_ready, d_swa_k, d_swa_v, d_k_proj, d_v_proj,
-                                            lm.sub_idx, prefill_sess, prefill_start_pos,
-                                            d_rel_logits, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                if (use_fused_rel) {
+                    launch_attn_sliding_prefill_fused_rel(d_q_ready, d_swa_k, d_swa_v, d_k_proj, d_v_proj,
+                                                         lm.sub_idx, prefill_sess, prefill_start_pos,
+                                                         d_r_ready, lw.rel_proj, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                } else {
+                    launch_attn_sliding_prefill(d_q_ready, d_swa_k, d_swa_v, d_k_proj, d_v_proj,
+                                                lm.sub_idx, prefill_sess, prefill_start_pos,
+                                                d_rel_logits, d_sinks, d_attn_gate, d_attn_out, M, stream);
+                }
                 launch_kv_ring_commit_sliding(d_k_proj, d_v_proj, d_swa_k, d_swa_v,
                                               lm.sub_idx, prefill_sess, prefill_start_pos, M, stream);
             }
@@ -1878,8 +2132,7 @@ struct Inkling2Engine {
             launch_block_attn_res(block_ptrs, num_blocks, d_res_f32, nullptr,
                                   lw.mlp_res_q, 1u, d_mlp_in, M, stream);
             const float* mlp_msg = d_msgs + 3u * n_h;
-            if (!run_message_gate(lw.ctrl[3], d_mlp_in, mlp_msg, d_gate_out, M)) return false;
-            launch_rmsnorm_f32_to_bf16(d_gate_out, lw.mlp_norm, d_mlp_normed, M, stream);
+            if (!run_message_gate_rmsnorm(lw.ctrl[3], d_mlp_in, mlp_msg, lw.mlp_norm, d_mlp_normed, M)) return false;
         } else {
             launch_block_attn_res_rmsnorm(block_ptrs, num_blocks, d_res_f32, nullptr,
                                           lw.mlp_res_q, lw.mlp_norm, d_mlp_normed, M, stream);
@@ -2241,15 +2494,153 @@ struct Inkling2Engine {
         return gemm_unembed_f32(d_h_next, d_logits, B);
     }
 
+    static inline bool is_valid_slot0_k_ver(uint32_t K_ver) {
+        return K_ver == 2u || K_ver == 3u || K_ver == 4u || K_ver == 6u || K_ver == 8u;
+    }
+
+    static inline bool slot0_adaptive_k_env_enabled() {
+        static int cached = -1;
+        if (cached < 0) {
+            const char* v = std::getenv("SPARKLES_INK2_ADAPTIVE_K");
+            if (v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0)) {
+                cached = 0;
+            } else {
+                cached = 1;
+            }
+        }
+        return cached != 0;
+    }
+
+    static inline uint32_t slot0_force_k_env() {
+        static int cached = -1;
+        if (cached < 0) {
+            const char* v = std::getenv("SPARKLES_INK2_FORCE_K");
+            int val = 0;
+            if (v && v[0] != '\0') {
+                val = std::atoi(v);
+                if (!is_valid_slot0_k_ver((uint32_t)val)) val = 0;
+            }
+            cached = val;
+        }
+        return (uint32_t)cached;
+    }
+
+    void reset_slot0_adaptive_state() {
+        slot0_consec_full7      = 0u;
+        slot0_consec_full_adapt = 0u;
+        slot0_adapt_rounds      = 0u;
+        slot0_cur_k_ver         = 8u;
+        slot0_low_probe_ctr     = 0u;
+        slot0_alpha_ema         = 0.72f;
+    }
+
+    uint32_t slot0_choose_k_ver(bool fast_greedy, uint32_t max_emit, uint32_t rem_ctx) {
+        const uint32_t cap = std::min(8u, std::min(max_emit, rem_ctx));
+        if (cap < 2u) return 1u;
+
+        auto clamp_ladder = [](uint32_t k, uint32_t limit) -> uint32_t {
+            if (k > limit) k = limit;
+            if (k >= 8u) return 8u;
+            if (k >= 6u) return 6u;
+            if (k >= 4u) return 4u;
+            if (k >= 3u) return 3u;
+            return 2u;
+        };
+
+        const uint32_t forced = slot0_force_k_env();
+        if (forced != 0u) {
+            return clamp_ladder(forced, cap);
+        }
+        if (!slot0_adaptive_k_env_enabled()) {
+            return clamp_ladder(8u, cap);
+        }
+
+        /* Empirically calibrated GB10 round cost curve T_round(K) = T_draft(K-1) + T_verify(K) in ms
+         * (measured on Inkling-2-Mini with Q2 lm_head ON and 128-expert Top-8 MoE unique-expert scaling). */
+        static constexpr uint32_t kLadder[5]            = {2u, 3u, 4u, 6u, 8u};
+        static constexpr float    kCostGreedyInt8[5]    = {25.14f, 29.08f, 31.77f, 37.24f, 41.81f};
+        static constexpr float    kCostGreedyNvfp4[5]   = {23.55f, 27.18f, 30.39f, 34.92f, 39.21f};
+        static constexpr float    kCostSampledInt8[5]   = {27.10f, 31.20f, 34.00f, 39.80f, 44.60f};
+        static constexpr float    kCostSampledNvfp4[5]  = {25.50f, 29.30f, 32.60f, 37.50f, 42.00f};
+        const bool is_nvfp4_dense = (opts.dense_mode == INK2_DENSE_NVFP4_ATTN);
+        const float* costs = fast_greedy
+            ? (is_nvfp4_dense ? kCostGreedyNvfp4  : kCostGreedyInt8)
+            : (is_nvfp4_dense ? kCostSampledNvfp4 : kCostSampledInt8);
+
+        const float a = std::max(0.05f, std::min(0.985f, slot0_alpha_ema));
+        float best_tps = -1.0f;
+        uint32_t best_idx = 4u;
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            const uint32_t K = kLadder[i];
+            if (K > cap) break;
+            float e_emit = 1.0f;
+            float ap = a;
+            for (uint32_t j = 1u; j < K; ++j) {
+                e_emit += ap;
+                ap *= a;
+            }
+            /* Account for K=8's option value of unlocking Chained-16 bursts on structured/high-accept streams. */
+            const float eff_cost = (fast_greedy && K == 8u && a >= 0.76f) ? (costs[i] * 0.93f) : costs[i];
+            const float tps = e_emit / eff_cost;
+            if (tps > best_tps) {
+                best_tps = tps;
+                best_idx = i;
+            }
+        }
+        uint32_t chosen = kLadder[best_idx];
+
+        /* Periodic upward probe so prose -> code/JSON transitions recover K=8 / Chained-16 immediately. */
+        if (chosen < 8u && slot0_adapt_rounds >= 4u) {
+            slot0_low_probe_ctr += 1u;
+            if (slot0_low_probe_ctr >= 12u && best_idx + 1u < 5u && kLadder[best_idx + 1u] <= cap) {
+                slot0_low_probe_ctr = 0u;
+                chosen = kLadder[best_idx + 1u];
+            }
+        } else {
+            slot0_low_probe_ctr = 0u;
+        }
+
+        slot0_cur_k_ver = chosen;
+        return chosen;
+    }
+
+    void slot0_observe_accept(uint32_t K_ver, uint64_t n_accepted_drafts, bool fast_greedy) {
+        const uint32_t K_draft = (K_ver > 1u) ? (K_ver - 1u) : 0u;
+        if (K_draft == 0u) return;
+        const bool full_hit = (n_accepted_drafts >= (uint64_t)K_draft);
+        const float obs_alpha = full_hit
+            ? ((float)(K_draft + 1u) / (float)(K_draft + 1.5f))
+            : ((float)n_accepted_drafts / (float)(n_accepted_drafts + 1u));
+        slot0_alpha_ema = 0.70f * slot0_alpha_ema + 0.30f * obs_alpha;
+        slot0_adapt_rounds += 1u;
+        if (full_hit) {
+            slot0_consec_full_adapt += 1u;
+            if (K_ver < 8u && slot0_consec_full_adapt >= 2u) {
+                slot0_alpha_ema = std::max(slot0_alpha_ema, 0.86f);
+            }
+        } else {
+            slot0_consec_full_adapt = 0u;
+        }
+        slot0_consec_full7 = (fast_greedy && K_ver == 8u && n_accepted_drafts == 7ull)
+                             ? (slot0_consec_full7 + 1u) : 0u;
+    }
+
     bool ensure_verify_graph(uint32_t wB, uint32_t K_ver, bool all_greedy) {
         if (!opts.use_cuda_graph || wB == 0u || wB > max_verify_slots || wB > MAX_VERIFY_SLOTS) return false;
-        if (K_ver != 4u && K_ver != 8u) return false;
+        const bool slot0_var_k = (wB == 1u && is_valid_slot0_k_ver(K_ver));
+        if (!slot0_var_k && K_ver != 4u && K_ver != 8u) return false;
         const uint32_t M = wB * K_ver;
         if (M > max_verify_rows) return false;
         const uint32_t ki = (K_ver == 4u) ? 0u : 1u;
-        cudaGraph_t&     g      = all_greedy ? verify_greedy_graph[wB][ki]  : verify_logits_graph[wB][ki];
-        cudaGraphExec_t& exec   = all_greedy ? verify_greedy_exec[wB][ki]   : verify_logits_exec[wB][ki];
-        bool&            failed = all_greedy ? verify_greedy_failed[wB][ki] : verify_logits_failed[wB][ki];
+        cudaGraph_t&     g      = slot0_var_k
+                                  ? (all_greedy ? verify_slot0_k_greedy_graph[K_ver]  : verify_slot0_k_logits_graph[K_ver])
+                                  : (all_greedy ? verify_greedy_graph[wB][ki]         : verify_logits_graph[wB][ki]);
+        cudaGraphExec_t& exec   = slot0_var_k
+                                  ? (all_greedy ? verify_slot0_k_greedy_exec[K_ver]   : verify_slot0_k_logits_exec[K_ver])
+                                  : (all_greedy ? verify_greedy_exec[wB][ki]          : verify_logits_exec[wB][ki]);
+        bool&            failed = slot0_var_k
+                                  ? (all_greedy ? verify_slot0_k_greedy_failed[K_ver] : verify_slot0_k_logits_failed[K_ver])
+                                  : (all_greedy ? verify_greedy_failed[wB][ki]        : verify_logits_failed[wB][ki]);
         if (exec) return true;
         if (failed) return false;
 
@@ -2264,7 +2655,7 @@ struct Inkling2Engine {
                                 /*ragged_n_seg=*/0u, /*ragged_max_seg_len=*/0u,
                                 /*verify_slot0_k=*/0u, /*verify_K=*/K_ver);
         if (ok) {
-            /* Greedy verify uses zero-DRAM tiled online-argmax lm_head;
+            /* Greedy verify uses exact 2-stage Q2 / zero-DRAM online-argmax lm_head;
              * non-greedy / penalized verify keeps FP32 d_logits for launch_spec_accept_mixed_gpu! */
             ok = all_greedy ? unembed_argmax_tok(d_h_next, d_tok_out, M)
                             : gemm_unembed_f32(d_h_next, d_logits, M);
@@ -2292,8 +2683,11 @@ struct Inkling2Engine {
 
     bool run_verify_wave(uint32_t wB, uint32_t K_ver, bool all_greedy) {
         if (ensure_verify_graph(wB, K_ver, all_greedy)) {
+            const bool slot0_var_k = (wB == 1u && is_valid_slot0_k_ver(K_ver));
             const uint32_t ki = (K_ver == 4u) ? 0u : 1u;
-            cudaGraphExec_t exec = all_greedy ? verify_greedy_exec[wB][ki] : verify_logits_exec[wB][ki];
+            cudaGraphExec_t exec = slot0_var_k
+                                   ? (all_greedy ? verify_slot0_k_greedy_exec[K_ver] : verify_slot0_k_logits_exec[K_ver])
+                                   : (all_greedy ? verify_greedy_exec[wB][ki]        : verify_logits_exec[wB][ki]);
             CUDA_CHECK(cudaGraphLaunch(exec, stream));
             return true;
         }
@@ -2380,7 +2774,7 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
     if (eng->opts.max_batch > 32u) eng->opts.max_batch = 32u;
     if (eng->opts.max_ctx < 1024u) eng->opts.max_ctx = 1024u;
     if (eng->opts.prefill_chunk == 0u) eng->opts.prefill_chunk = 1024u;
-    if (eng->opts.prefill_chunk > 2048u) eng->opts.prefill_chunk = 2048u;
+    if (eng->opts.prefill_chunk > 4096u) eng->opts.prefill_chunk = 4096u;
 
     if (cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking) != cudaSuccess) return nullptr;
     if (cublasCreate(&eng->cublas) != CUBLAS_STATUS_SUCCESS) return nullptr;
@@ -2866,8 +3260,19 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
         size_t a_step2 = a_norm;
         const size_t off_dyn_w       = phase_next(a_step2, (size_t)M * INK2_HKV * INK2_CONV_K * sizeof(float));
         size_t off_deq_scratch       = 0u;
+        size_t off_nvfp4_act_scratch = 0u;
+        size_t off_nvfp4_bn_done     = 0u;
+        size_t off_mxfp8_act_scratch = 0u;
+        size_t off_mxfp8_bn_done     = 0u;
         if (eng->opts.dense_mode != INK2_DENSE_BF16) {
             off_deq_scratch = phase_next(a_step2, (size_t)INK2_Q_DIM * INK2_H * sizeof(__nv_bfloat16));
+        }
+        if (eng->opts.dense_mode == INK2_DENSE_NVFP4_ATTN) {
+            off_nvfp4_act_scratch = phase_next(a_step2, ink2_nvfp4_dense_act_2term_bytes(M, INK2_Q_DIM));
+            off_nvfp4_bn_done     = phase_next(a_step2, (size_t)((M + 127u) / 128u) * sizeof(uint32_t));
+        } else if (eng->opts.dense_mode == INK2_DENSE_INT8 || eng->opts.dense_mode == INK2_DENSE_FP8) {
+            off_mxfp8_act_scratch = phase_next(a_step2, ink2_mxfp8_dense_act_bytes(M, INK2_Q_DIM));
+            off_mxfp8_bn_done     = phase_next(a_step2, (size_t)((M + 127u) / 128u) * sizeof(uint32_t));
         }
 
         size_t a_step4 = a_after_bridge;
@@ -2911,8 +3316,16 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
         eng->d_cat_normed  = (__nv_bfloat16*)(pa + off_cat_normed);
         eng->d_gate_z      = (float*)(pa + off_gate_z);
         eng->d_dyn_w       = (float*)(pa + off_dyn_w);
-        eng->d_deq_scratch = (eng->opts.dense_mode != INK2_DENSE_BF16)
-                             ? (__nv_bfloat16*)(pa + off_deq_scratch) : nullptr;
+        eng->d_deq_scratch       = (eng->opts.dense_mode != INK2_DENSE_BF16)
+                                   ? (__nv_bfloat16*)(pa + off_deq_scratch) : nullptr;
+        eng->d_nvfp4_act_scratch = (eng->opts.dense_mode == INK2_DENSE_NVFP4_ATTN)
+                                   ? (uint8_t*)(pa + off_nvfp4_act_scratch) : nullptr;
+        eng->d_nvfp4_bn_done     = (eng->opts.dense_mode == INK2_DENSE_NVFP4_ATTN)
+                                   ? (uint32_t*)(pa + off_nvfp4_bn_done) : nullptr;
+        eng->d_mxfp8_act_scratch = (eng->opts.dense_mode == INK2_DENSE_INT8 || eng->opts.dense_mode == INK2_DENSE_FP8)
+                                   ? (uint8_t*)(pa + off_mxfp8_act_scratch) : nullptr;
+        eng->d_mxfp8_bn_done     = (eng->opts.dense_mode == INK2_DENSE_INT8 || eng->opts.dense_mode == INK2_DENSE_FP8)
+                                   ? (uint32_t*)(pa + off_mxfp8_bn_done) : nullptr;
         eng->d_q_ready     = (__nv_bfloat16*)(pa + off_q_ready);
         eng->d_r_ready     = (__nv_bfloat16*)(pa + off_r_ready);
         eng->d_rel_logits  = (__nv_bfloat16*)(pa + off_rel_logits);
@@ -3073,11 +3486,38 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
     /* Evict model-00001-of-00001.safetensors (LLM + vision pages) from Linux page cache. */
     st.close_file();
 
+    /* Build exact 2-stage Q2 greedy target lm_head table & CUDA-Graph workspace on GPU
+     * (BF16 / FP8 / INT8 blk-128, ~177.5 MiB for c1 / ~190.2 MiB for batched max_T=32). */
+    if (ink2_q2_lm_head_env_enabled()) {
+        const uint32_t target_q2_max_T = (eng->opts.max_batch <= 1u) ? 16u : INK2_Q2_DEFAULT_MAX_T;
+        const uint32_t q2_max_T = std::min(target_q2_max_T, std::max(1u, eng->max_logits_M));
+        bool q2_ok = false;
+        if (eng->unembed_is_int8) {
+            q2_ok = ink2_q2_lm_head_init_int8(
+                &eng->q2_lm_head, eng->d_unembed_int8.data, eng->d_unembed_int8.scale,
+                INK2_VOCAB_UNPADDED, INK2_H, q2_max_T, INK2_Q2_DEFAULT_MAX_CANDIDATES, eng->stream);
+        } else if (eng->unembed_is_fp8) {
+            q2_ok = ink2_q2_lm_head_init_fp8(
+                &eng->q2_lm_head, eng->d_unembed_fp8.data, eng->d_unembed_fp8.scale,
+                INK2_VOCAB_UNPADDED, INK2_H, q2_max_T, INK2_Q2_DEFAULT_MAX_CANDIDATES, eng->stream);
+        } else if (eng->d_unembed) {
+            q2_ok = ink2_q2_lm_head_init_bf16(
+                &eng->q2_lm_head, eng->d_unembed,
+                INK2_VOCAB_UNPADDED, INK2_H, q2_max_T, INK2_Q2_DEFAULT_MAX_CANDIDATES, eng->stream);
+        }
+        if (q2_ok) {
+            eng->gpu_alloc_bytes.fetch_add(eng->q2_lm_head.vram_bytes, std::memory_order_relaxed);
+        } else {
+            std::fprintf(stderr, "[Inkling2Engine] Warning: Q2 lm_head init failed; falling back to exact online-argmax\n");
+            ink2_q2_lm_head_free(&eng->q2_lm_head);
+        }
+    }
+
     eng->warm_lazy_kernels_for_capture();
     cudaStreamSynchronize(eng->stream);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (out_load_s) *out_load_s = load_s;
-    std::fprintf(stderr, "[Inkling2Engine] Loaded %s weights (%s KV)%s%s%s%s%s%s vision=%s in %.2fs (GPU=%.2f GB, max_batch=%u, max_ctx=%u, pages=%u)\n",
+    std::fprintf(stderr, "[Inkling2Engine] Loaded %s weights (%s KV)%s%s%s%s%s%s q2_lm_head=%s vision=%s in %.2fs (GPU=%.2f GB, max_batch=%u, max_ctx=%u, pages=%u)\n",
                  inkling2_dense_mode_name(eng->opts.dense_mode),
                  eng->opts.kv_fp8 ? "FP8-g32" : "BF16",
                  eng->dspark ? " + DSpark-" : "",
@@ -3086,6 +3526,7 @@ Inkling2Engine* inkling2_engine_create(const char* model_dir,
                  eng->dspark ? (inkling2::dspark_is_kv_fp8(eng->dspark) ? "fp8_g32" : "bf16") : "",
                  eng->dspark ? " draft_vocab=" : "",
                  eng->dspark ? inkling2_draft_vocab_mode_name(eng->opts.draft_vocab_mode) : "",
+                 eng->q2_lm_head.enabled ? "on" : "off",
                  !eng->vision ? "off" : (inkling2_vision_is_fp8(eng->vision) ? "fp8" : "bf16"),
                  load_s, (double)eng->gpu_alloc_bytes.load(std::memory_order_relaxed) / 1e9,
                  eng->opts.max_batch, eng->opts.max_ctx, eng->kv_pool_pages);
@@ -3138,6 +3579,12 @@ void inkling2_engine_free(Inkling2Engine* eng) {
             if (eng->verify_logits_graph[b][ki]) cudaGraphDestroy(eng->verify_logits_graph[b][ki]);
         }
     }
+    for (uint32_t k = 0u; k <= Inkling2Engine::MAX_SLOT0_ADAPT_K; ++k) {
+        if (eng->verify_slot0_k_greedy_exec[k])  cudaGraphExecDestroy(eng->verify_slot0_k_greedy_exec[k]);
+        if (eng->verify_slot0_k_greedy_graph[k]) cudaGraphDestroy(eng->verify_slot0_k_greedy_graph[k]);
+        if (eng->verify_slot0_k_logits_exec[k])  cudaGraphExecDestroy(eng->verify_slot0_k_logits_exec[k]);
+        if (eng->verify_slot0_k_logits_graph[k]) cudaGraphDestroy(eng->verify_slot0_k_logits_graph[k]);
+    }
     if (eng->verify_slot0_k16_exec)  cudaGraphExecDestroy(eng->verify_slot0_k16_exec);
     if (eng->verify_slot0_k16_graph) cudaGraphDestroy(eng->verify_slot0_k16_graph);
     if (eng->h_slot0_greedy_out_pin)  cudaFreeHost(eng->h_slot0_greedy_out_pin);
@@ -3154,6 +3601,7 @@ void inkling2_engine_free(Inkling2Engine* eng) {
     eng->full_kv_scale_slabs.clear();
     eng->swa_kv_data_slabs.clear();
     eng->swa_kv_scale_slabs.clear();
+    ink2_q2_lm_head_free(&eng->q2_lm_head);
     for (void* p : eng->gpu_allocs) cudaFree(p);
     if (eng->cublas) cublasDestroy(eng->cublas);
     if (eng->stream) cudaStreamDestroy(eng->stream);
@@ -3236,6 +3684,12 @@ const char* inkling2_dense_mode_name(Inkling2DenseMode mode) {
         case INK2_DENSE_BF16:
         default:                    return "bf16";
     }
+}
+bool inkling2_engine_q2_lm_head_enabled(const Inkling2Engine* eng) {
+    return eng && eng->q2_lm_head.enabled;
+}
+uint64_t inkling2_engine_q2_lm_head_fallbacks(const Inkling2Engine* eng) {
+    return eng ? ink2_q2_lm_head_fallback_count(&eng->q2_lm_head) : 0ull;
 }
 bool inkling2_engine_has_dspark(const Inkling2Engine* eng) {
     return eng && eng->dspark != nullptr;
@@ -3389,8 +3843,13 @@ bool inkling2_engine_warmup_serving_graphs(Inkling2Engine* eng, double* out_warm
         }
         (void)eng->ensure_verify_slot0_k16_graph();
         if (has_batch_verify) {
+            static constexpr uint32_t kSlot0Ladder[5] = {2u, 3u, 4u, 6u, 8u};
+            for (uint32_t kv : kSlot0Ladder) {
+                (void)eng->ensure_verify_graph(1u, kv, true);
+                (void)eng->ensure_verify_graph(1u, kv, false);
+            }
             const uint32_t max_ver_k8 = std::min(eng->max_verify_slots, 16u);
-            for (uint32_t b = 1u; b <= max_ver_k8; ++b) {
+            for (uint32_t b = 2u; b <= max_ver_k8; ++b) {
                 (void)eng->ensure_verify_graph(b, 8u, true);
                 (void)eng->ensure_verify_graph(b, 8u, false);
             }
@@ -3400,6 +3859,9 @@ bool inkling2_engine_warmup_serving_graphs(Inkling2Engine* eng, double* out_warm
             }
         }
         if (eng->dspark) {
+            static constexpr uint32_t kDraftLadder[5] = {1u, 2u, 3u, 5u, 7u};
+            (void)inkling2::dspark_warmup_b1_graphs(
+                eng->dspark, kDraftLadder, 5u, /*include_sampled=*/true, eng->stream);
             for (uint32_t b = 1u; b <= max_dec_b; ++b) {
                 (void)eng->ensure_decode_taps_graph(b, true, false);
                 (void)eng->ensure_decode_taps_graph(b, false, false);
@@ -3437,6 +3899,7 @@ void inkling2_engine_sync_stream(Inkling2Engine* eng) {
 void inkling2_engine_reset_session(Inkling2Engine* eng, uint32_t sess) {
     if (!eng || sess >= eng->opts.max_batch) return;
     eng->h_session_pos[sess] = 0u;
+    if (sess == 0u) eng->reset_slot0_adaptive_state();
     eng->reset_slot_suffix_state(sess);
     eng->reset_slot_draft_vocab(sess);
     eng->clear_presence_slot_gpu(sess);
@@ -3665,6 +4128,7 @@ bool inkling2_engine_restore_snapshot(Inkling2Engine* eng, uint32_t sess,
                                       const Inkling2StateSnapshot* snap, uint32_t restored_pos) {
     if (!eng || sess >= eng->opts.max_batch) return false;
     eng->h_session_pos[sess] = restored_pos;
+    if (sess == 0u) eng->reset_slot0_adaptive_state();
     eng->reset_slot_suffix_state(sess);
     eng->reset_slot_draft_vocab(sess);
     if (restored_pos > 0u) {
@@ -4141,10 +4605,9 @@ bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
         offset += chunk;
 
         if (offset == T && compute_next_token && next_token_out) {
-            const bool use_pen   = Inkling2Engine::has_presence_penalty(sampling);
-            const bool is_greedy = (!sampling || sampling->temperature <= 0.0f || sampling->top_k == 1u);
+            const bool fast_greedy = Inkling2Engine::is_strict_fast_greedy(sampling);
             const __nv_bfloat16* last_h = eng->d_h_next + (size_t)(chunk - 1u) * INK2_H;
-            if (is_greedy && !use_pen) {
+            if (fast_greedy) {
                 if (sampling && sampling->presence_reset) {
                     eng->clear_presence_slot_gpu(sess);
                 }
@@ -4544,8 +5007,7 @@ bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
         if (next_tokens_out) next_tokens_out[i] = 0;
         if (items[i].compute_next_token && next_tokens_out) {
             out_indices.push_back(i);
-            const bool slot_pen = Inkling2Engine::has_presence_penalty(&items[i].sampling);
-            if (slot_pen || (items[i].sampling.temperature > 0.0f && items[i].sampling.top_k != 1u)) {
+            if (!Inkling2Engine::is_strict_fast_greedy(&items[i].sampling)) {
                 all_fast_greedy = false;
             }
         }
@@ -4636,8 +5098,7 @@ bool inkling2_engine_decode_slots(Inkling2Engine* eng,
     bool all_fast_greedy = true;
     if (sampling_params) {
         for (uint32_t b = 0u; b < B; ++b) {
-            if (Inkling2Engine::has_presence_penalty(&sampling_params[b]) ||
-                (sampling_params[b].temperature > 0.0f && sampling_params[b].top_k != 1u)) {
+            if (!Inkling2Engine::is_strict_fast_greedy(&sampling_params[b])) {
                 all_fast_greedy = false;
             }
         }
@@ -4780,9 +5241,8 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
     const uint32_t slot0              = 0u;
     const uint32_t slot0_ignore_mask  = ignore_eos ? 1u : 0u;
     const int32_t  pos0_i32           = (int32_t)pos0;
-    const bool has_presence     = Inkling2Engine::has_presence_penalty(sampling);
     const bool is_greedy        = (!sampling || sampling->temperature <= 0.0f || sampling->top_k == 1u);
-    const bool fast_greedy      = (is_greedy && !has_presence);
+    const bool fast_greedy      = Inkling2Engine::is_strict_fast_greedy(sampling);
     const bool want_timing      = (out_draft_ms != nullptr || out_verify_ms != nullptr);
     const bool slot0_steered    = eng->sync_slot_steering_async(1u, &slot0, /*for_prefill=*/false);
     const bool dspark_sync_active = (eng->dspark != nullptr &&
@@ -5030,7 +5490,11 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
 
     /* Priority 4 — Safe tap-maintaining single-token fallback (also guarantees steered requests
      * NEVER cross tool_safe / think_safe pause delimiters inside a multi-token wave!) */
-    if (slot0_steered || !dspark_ok || pos0 + 8u > eng->opts.max_ctx || max_emit == 1u) {
+    const uint32_t rem_ctx_slot0 = (pos0 < eng->opts.max_ctx) ? (eng->opts.max_ctx - pos0) : 0u;
+    const uint32_t K_ver_adapt   = (!slot0_steered && dspark_ok && rem_ctx_slot0 >= 2u && max_emit > 1u)
+                                   ? eng->slot0_choose_k_ver(fast_greedy, max_emit, rem_ctx_slot0)
+                                   : 1u;
+    if (slot0_steered || !dspark_ok || K_ver_adapt < 2u || pos0 + K_ver_adapt > eng->opts.max_ctx || max_emit == 1u) {
         if (dspark_sync_active) {
             CUDA_CHECK(cudaMemcpyAsync(eng->d_tok_in,  &cur_tok, sizeof(int32_t),  cudaMemcpyHostToDevice, eng->stream));
             CUDA_CHECK(cudaMemcpyAsync(eng->d_slot_in, &slot0,   sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
@@ -5078,8 +5542,10 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         return true;
     }
 
-    /* Priority 3 — Standard M = 8 DSpark Verify (100% Zero-D2H GPU for greedy, penalized, AND stochastic!) */
-    const uint32_t limit = std::min(8u, std::min(max_emit, eng->opts.max_ctx - pos0));
+    /* Priority 3 — Adaptive K_ver in {2, 3, 4, 6, 8} DSpark Verify (100% Zero-D2H GPU for greedy, penalized, AND stochastic!) */
+    const uint32_t K_ver   = K_ver_adapt;
+    const uint32_t K_draft = K_ver - 1u;
+    const uint32_t limit   = std::min(K_ver, std::min(max_emit, eng->opts.max_ctx - pos0));
 
     /* Stage B=1 device metadata outside the verify CUDA Graph */
     CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_anchor,   &cur_tok, sizeof(int32_t),  cudaMemcpyHostToDevice, eng->stream));
@@ -5087,7 +5553,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
     CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_slots,    &slot0,   sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
     CUDA_CHECK(cudaMemcpyAsync(eng->d_verify_max_emit, &limit,   sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream));
 
-    /* 1. CUDA-Graphed DSpark Block-8 proposal:
+    /* 1. CUDA-Graphed variable-depth DSpark proposal (K_draft = K_ver - 1 in {1, 2, 3, 5, 7}):
      *    - Greedy (T <= 0 or top_k == 1) or env opt-out: exact zero-overhead greedy graph (d_draft_dists = nullptr).
      *    - Stochastic (T > 0) with Leviathan shaping ON: calibrated per-slot Top-Kd sampled draft + exact Leviathan verify. */
     const bool use_leviathan_dspark = (!is_greedy && inkling2::dspark_leviathan_shape_enabled());
@@ -5097,20 +5563,28 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         const inkling2::DSparkDraftSampleCfg dcfg =
             eng->make_dspark_sample_cfg(0u, sampling, eng->h_sample_params_pin[0]);
         if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t0, eng->stream));
-        if (!inkling2::dspark_draft_sampled(eng->dspark, cur_tok, (int32_t)pos0, &dcfg, eng->stream)) return false;
+        if (K_draft == 7u) {
+            if (!inkling2::dspark_draft_sampled(eng->dspark, cur_tok, (int32_t)pos0, &dcfg, eng->stream)) return false;
+        } else {
+            if (!inkling2::dspark_draft_sampled_k(eng->dspark, cur_tok, (int32_t)pos0, K_draft, &dcfg, eng->stream)) return false;
+        }
         if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t1, eng->stream));
     } else {
         if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t0, eng->stream));
-        if (!inkling2::dspark_draft_block(eng->dspark, cur_tok, (int32_t)pos0, eng->stream)) return false;
+        if (K_draft == 7u) {
+            if (!inkling2::dspark_draft_block(eng->dspark, cur_tok, (int32_t)pos0, eng->stream)) return false;
+        } else {
+            if (!inkling2::dspark_draft_block_k(eng->dspark, cur_tok, (int32_t)pos0, K_draft, eng->stream)) return false;
+        }
         if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t1, eng->stream));
     }
 
-    /* 2. Zero-sync GPU input prep & CUDA-Graphed Transactional M=8 Target Causal Verify */
+    /* 2. Zero-sync GPU input prep & CUDA-Graphed Transactional M=K_ver Target Causal Verify */
     launch_prep_verify_batch_inputs(eng->d_verify_anchor, inkling2::dspark_draft_out_dev(eng->dspark),
                                     eng->d_verify_base_pos, eng->d_verify_slots,
                                     eng->d_tok_in, eng->d_pos_in, eng->d_slot_in, 1u, eng->stream);
 
-    if (!eng->run_verify_wave(1u, 8u, fast_greedy)) return false;
+    if (!eng->run_verify_wave(1u, K_ver, fast_greedy)) return false;
     if (want_timing) CUDA_CHECK(cudaEventRecord(eng->ev_spec_t2, eng->stream));
 
     /* 3. Zero-sync GPU accept (greedy OR mixed stochastic+presence) -> sconv/SWA/DSpark commit -> 1 D2H copy! */
@@ -5118,10 +5592,10 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
         if (sampling && sampling->presence_reset) {
             eng->clear_presence_slot_gpu(0u);
         }
-        launch_spec_accept_greedy_k(eng->d_tok_in, 8u, eng->d_tok_out, eng->d_verify_max_emit,
+        launch_spec_accept_greedy_k(eng->d_tok_in, K_ver, eng->d_tok_out, eng->d_verify_max_emit,
                                     eng->d_slot0_greedy_out->out_tokens, 16u,
                                     eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                    1u, 8u, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
+                                    1u, K_ver, eng->stream, INK2_EOS_ID, slot0_ignore_mask);
         launch_presence_mark_tokens(eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                     eng->d_all_slot_ids, eng->d_slot0_greedy_out->out_tokens,
                                     eng->d_slot0_greedy_out->accept_len, 16u, 1u, INK2_VOCAB_UNPADDED, eng->stream);
@@ -5135,30 +5609,30 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
             ? reinterpret_cast<const Ink2DraftDist*>(inkling2::dspark_draft_dists_dev(eng->dspark))
             : nullptr;
         const uint32_t dist_stride = use_leviathan_dspark ? inkling2::DSPARK_MAX_DRAFT : 0u;
-        launch_spec_accept_mixed_gpu(eng->d_logits, eng->d_tok_in, 8u, eng->d_sample_params,
+        launch_spec_accept_mixed_gpu(eng->d_logits, eng->d_tok_in, K_ver, eng->d_sample_params,
                                      eng->d_verify_max_emit, eng->d_presence_bits, INK2_PRESENCE_WORDS,
                                      eng->d_slot0_greedy_out->out_tokens, 16u,
                                      eng->d_slot0_greedy_out->accept_len, eng->d_slot0_greedy_out->total_da,
-                                     1u, 8u, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream,
+                                     1u, K_ver, INK2_VOCAB_UNPADDED, /*apply_softcap=*/true, eng->stream,
                                      d_dists, dist_stride, INK2_EOS_ID, slot0_ignore_mask);
     }
     launch_sconv_commit_prefix_batch_k(eng->d_sconv, SCONV_SLOT_FLOATS, eng->d_sconv_verify_in,
                                        eng->max_verify_rows, eng->d_verify_slots,
-                                       eng->d_slot0_greedy_out->accept_len, 1u, 8u, eng->stream);
+                                       eng->d_slot0_greedy_out->accept_len, 1u, K_ver, eng->stream);
     if (eng->opts.kv_fp8) {
         launch_swa_verify_commit_batch_k_fp8_g32(eng->d_swa_verify_k, eng->d_swa_verify_v, eng->max_verify_rows,
                                                  eng->d_swa_k_fp8, eng->d_swa_v_fp8,
                                                  eng->d_swa_k_scale, eng->d_swa_v_scale,
                                                  eng->d_verify_slots, eng->d_verify_base_pos,
-                                                 eng->d_slot0_greedy_out->accept_len, 1u, 8u, eng->stream);
+                                                 eng->d_slot0_greedy_out->accept_len, 1u, K_ver, eng->stream);
     } else {
         launch_swa_verify_commit_batch_k(eng->d_swa_verify_k, eng->d_swa_verify_v, eng->max_verify_rows,
                                          eng->d_swa_k, eng->d_swa_v,
                                          eng->d_verify_slots, eng->d_verify_base_pos,
-                                         eng->d_slot0_greedy_out->accept_len, 1u, 8u, eng->stream);
+                                         eng->d_slot0_greedy_out->accept_len, 1u, K_ver, eng->stream);
     }
     if (!inkling2::dspark_commit_context_batch_k_device(
-            eng->dspark, 1u, 8u, eng->d_verify_slots, eng->d_verify_taps_packed,
+            eng->dspark, 1u, K_ver, eng->d_verify_slots, eng->d_verify_taps_packed,
             eng->d_slot0_greedy_out->accept_len, (const int32_t*)eng->d_verify_base_pos, eng->stream)) {
         return false;
     }
@@ -5180,7 +5654,7 @@ bool inkling2_engine_spec_step_slot0(Inkling2Engine* eng,
 
     eng->h_session_pos[0]   = pos0 + acc;
     eng->dspark_slot_pos[0] = pos0 + acc;
-    eng->slot0_consec_full7 = (fast_greedy && n_accepted_drafts == 7ull) ? (eng->slot0_consec_full7 + 1u) : 0u;
+    eng->slot0_observe_accept(K_ver, n_accepted_drafts, fast_greedy);
     eng->observe_slot_suffix_emitted(0u, pos0, out_tokens_16, acc);
     eng->observe_slot_draft_vocab_output(0u, out_tokens_16, acc);
     *out_count = acc;
@@ -5219,7 +5693,7 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
     bool any_dspark_synced = false;
     bool all_dspark_synced = (eng->dspark != nullptr);
     bool all_greedy        = true;
-    bool any_presence      = false;
+    bool all_strict_greedy = true;
     uint32_t h_base_pos[Inkling2Engine::MAX_VERIFY_SLOTS]     = {};
     int32_t  h_base_pos_i32[Inkling2Engine::MAX_VERIFY_SLOTS] = {};
     uint8_t  synced[Inkling2Engine::MAX_VERIFY_SLOTS]         = {};
@@ -5247,8 +5721,8 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
         }
 
         if (sampling_params) {
-            if (Inkling2Engine::has_presence_penalty(&sampling_params[b])) {
-                any_presence = true;
+            if (!Inkling2Engine::is_strict_fast_greedy(&sampling_params[b])) {
+                all_strict_greedy = false;
             }
             if (sampling_params[b].temperature > 0.0f && sampling_params[b].top_k != 1u) {
                 all_greedy = false;
@@ -5258,7 +5732,7 @@ bool inkling2_engine_spec_step_batch(Inkling2Engine* eng,
     }
 
     const bool any_steered     = eng->sync_slot_steering_async(B, slot_ids, /*for_prefill=*/false);
-    const bool all_fast_greedy = (all_greedy && !any_presence);
+    const bool all_fast_greedy = all_strict_greedy;
     const bool all_dspark_ok   = (all_dspark_synced && allow_block_spec && all_pos_ok);
 
     /* Probe per-slot SuffixIndex (0..max_batch-1) with tightened Sprint 7C confidence gate:

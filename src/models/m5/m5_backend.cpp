@@ -376,7 +376,7 @@ public:
             "Mistral 5 (Nano & Flash — NemotronShortcut) backend options (--arch m5):\n"
             "  --kv-fp8               Force Group-32 FP8 KV cache (default: auto from params.json)\n"
             "  --kv-bf16/--no-kv-fp8  Force BF16 KV cache (overrides params.json dsa.fp8_kv_cache)\n"
-            "  --dense-mode <mode>    Dense projection precision: auto|bf16|fp8|nvfp4 (auto: fp8 on Nano)\n"
+            "  --dense-mode <mode>    Dense projection precision: auto|nvfp4|fp8|bf16 (auto: nvfp4 R5 on Nano; fp8/bf16 opt-in)\n"
             "  --experts-nvfp4        On-load GPU NVFP4 block-16 quantization of MoE experts\n"
             "  --no-sdsa              Disable SDSA Top-K sparse attention (force dense NoPE MQA)\n"
             "  --mtp-depth <0..7>     MTP speculative draft depth ceiling (default: 7 adaptive for B==1, <=3 for B>=2; 0 disables)\n"
