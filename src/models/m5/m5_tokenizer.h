@@ -76,6 +76,14 @@ public:
     bool encode_bounded(std::string_view text, bool allow_special, size_t max_tokens,
                         std::vector<int32_t>& out) const override;
 
+    /* Encode a raw completion prompt string with Mistral/Tekken V15 BOS parity.
+     * When add_bos == true and text is non-empty, prepends a single id_bos (<s>)
+     * (consuming one leading literal "<s>" if already present to prevent double-BOS)
+     * and encodes the payload with allow_special=false, enforcing max_tokens inclusively.
+     * When add_bos == false, delegates directly to encode_bounded(text, false, ...). */
+    bool encode_completion_bounded(std::string_view text, bool add_bos,
+                                   size_t max_tokens, std::vector<int32_t>& out) const;
+
     /* Exact Tekken n4-v6 (_NEMOTRON4_PATTERN) / Tiktoken pre-tokenizer splitter (exposed for tests). */
     std::vector<std::string_view> pretokenize(std::string_view text) const;
     const std::string& pattern() const { return pattern_; }
@@ -134,5 +142,18 @@ private:
     std::vector<std::pair<std::string, int32_t>> special_sorted_;
     std::unordered_map<std::string, int32_t>     special_map_;
 };
+
+/* Normalize a single tool-call argument value for Mistral V15 [ARGS] JSON replay.
+ * Exact RFC 8259 JSON values without leading/trailing whitespace (JSON-quoted strings
+ * such as "\"123\""/"\"true\""/"\"{}\"", numbers, booleans, null, objects, arrays) are
+ * canonicalized with Python spacing (ensure_ascii=False). Bare unquoted strings,
+ * whitespace-padded primitive-looking strings (e.g. " 123 ", " true "), and malformed
+ * inputs are safely JSON-quoted via json_escape(). */
+std::string format_m5_tool_arg_value_json(std::string_view raw_val);
+
+/* Type-safe overload when caller knows the OpenAI/Anthropic value is string-typed:
+ * force_string == true unconditionally JSON-quotes raw_val (guarding primitive-looking
+ * strings like "123", "true", "false", "null", "3.14", "{}", "[]"). */
+std::string format_m5_tool_arg_value_json(std::string_view raw_val, bool force_string);
 
 } /* namespace sparkles */
