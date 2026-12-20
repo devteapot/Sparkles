@@ -475,7 +475,7 @@ private:
         caps_.has_block_spec       = qwen4_engine_has_dflash2(eng_);
         caps_.has_batch_block_spec = qwen4_engine_has_batch_dflash2(eng_);
         caps_.batch_block_spec_cap = qwen4_engine_batch_dflash2_cap(eng_);
-        caps_.max_block_spec_emit  = 24u; /* Slot-0 3-step chained DFlash2 / suffix burst up to DFLASH2_MAX_TREE (24) */
+        caps_.max_block_spec_emit  = qwen4_engine_max_block_spec_emit(eng_); /* Slot-0 3-step chained DFlash2 / Suffix-64 burst up to DFLASH2_MAX_TREE (32) */
         caps_.has_mtp              = qwen4_engine_has_mtp(eng_);
         caps_.has_batch_mtp        = qwen4_engine_has_batch_mtp(eng_);
         caps_.batch_mtp_cap        = qwen4_engine_batch_mtp_cap(eng_);

@@ -435,6 +435,7 @@ bool     qwen4_engine_has_dflash2(const Qwen4Engine* eng);
 bool     qwen4_engine_has_dflash2_nvfp4(const Qwen4Engine* eng);
 bool     qwen4_engine_has_batch_dflash2(const Qwen4Engine* eng);
 uint32_t qwen4_engine_batch_dflash2_cap(const Qwen4Engine* eng);
+uint32_t qwen4_engine_max_block_spec_emit(const Qwen4Engine* eng);
 bool     qwen4_engine_is_gdn_state_bf16(const Qwen4Engine* eng);
 bool     qwen4_engine_has_suffix_spec(const Qwen4Engine* eng);
 bool     qwen4_engine_has_mtp(const Qwen4Engine* eng);

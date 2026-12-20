@@ -26,23 +26,23 @@ static constexpr uint32_t DFLASH2_MAX_DRAFT      = 7u; /* block_size - 1 */
 static constexpr uint32_t DFLASH2_MAX_TAPS       = 8u;
 static constexpr uint32_t DFLASH2_MAX_TOPK       = 32u;
 static constexpr uint32_t DFLASH2_MAX_BATCH      = 4u;
-static constexpr uint32_t DFLASH2_MAX_TREE         = 24u; /* Max total rows in forked tree verify (anchor + 23 nodes, 3-step gamma=21) */
+static constexpr uint32_t DFLASH2_MAX_TREE         = 32u; /* Max total rows in forked tree / suffix burst verify (anchor + 31 nodes, T <= 32) */
 static constexpr uint32_t DFLASH2_MAX_CHAIN_DRAFT  = 21u; /* 3 x 7 chained draft tokens (Step-1 + Step-2 + Step-3) */
 static constexpr uint32_t DFLASH2_MAX_BATCH_W      = 16u; /* Max verify width W=kd+1 for chained batched B=2..4 (kd<=14) & sampled c1 */
 static constexpr uint32_t DFLASH2_MAX_BATCH_DRAFT  = 14u; /* 7 Step-1 + 7 chained Step-2 drafts for batched B=2..4 & sampled c1 */
 static constexpr uint32_t DFLASH2_MAX_TREE_CANDS   = 51u; /* 16 Step-1 + 14 Step-2 + 14 Step-3 + 7 Branch B/B'/B'' (2-ckpt DFS order) */
-static constexpr uint32_t DFLASH2_MAX_DRAFT_DISTS  = DFLASH2_MAX_TREE; /* >=24 per-slot Leviathan draft dist capacity (zero OOB) */
+static constexpr uint32_t DFLASH2_MAX_DRAFT_DISTS  = DFLASH2_MAX_TREE; /* >=32 per-slot Leviathan draft dist capacity (zero OOB) */
 static constexpr uint32_t DFLASH2_DEFAULT_SHORTLIST = 65536u; /* L2-resident static BPE shortlist (16.8 MB 1-bit plane0 < 24 MiB L2) */
 static constexpr uint32_t DFLASH2_MAX_SUPP          = 512u;   /* Per-sequence dynamic rare/CJK/code/needle supplement */
 static constexpr uint32_t DFLASH2_SPECIAL_START     = 248044u;
 static constexpr uint32_t DFLASH2_SPECIAL_END       = 248077u;
 static constexpr uint32_t DFLASH2_LEVIATHAN_MAX_K   = 20u;    /* Compact Top-Kd support for lossless Leviathan residual verify */
 
-/* Sparse 15-branch CUDA Conditional SWITCH bucket table covering T in [1..24]
- * (includes T=18 to eliminate the T=17 -> T=20 cliff). */
-static constexpr uint32_t DFLASH2_TREE_SWITCH_BRANCHES = 15u;
+/* Sparse 17-branch CUDA Conditional SWITCH bucket table covering T in [1..32]
+ * (includes T=18 to eliminate the T=17 -> T=20 cliff and T=28, 32 for Suffix-31 bursts). */
+static constexpr uint32_t DFLASH2_TREE_SWITCH_BRANCHES = 17u;
 static constexpr uint32_t DFLASH2_TREE_SWITCH_T[DFLASH2_TREE_SWITCH_BRANCHES] = {
-    1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 18u, 20u, 24u
+    1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 18u, 20u, 24u, 28u, 32u
 };
 
 #ifdef __CUDACC__
@@ -59,13 +59,17 @@ DF2_INLINE_HD uint32_t dflash2_tree_T_to_switch_branch(uint32_t T) {
     if (T <= 16u) return 11u;                      /* T=15..16 -> branch 11 (T=16) */
     if (T <= 18u) return 12u;                      /* T=17..18 -> branch 12 (T=18) */
     if (T <= 20u) return 13u;                      /* T=19..20 -> branch 13 (T=20) */
-    return 14u;                                    /* T=21..24 -> branch 14 (T=24) */
+    if (T <= 24u) return 14u;                      /* T=21..24 -> branch 14 (T=24) */
+    if (T <= 28u) return 15u;                      /* T=25..28 -> branch 15 (T=28) */
+    return 16u;                                    /* T=29..32 -> branch 16 (T=32) */
 }
 
 DF2_INLINE_HD uint32_t dflash2_tree_switch_branch_to_T(uint32_t br) {
     if (br < 8u)   return br + 1u;
     if (br < 14u)  return 10u + ((br - 8u) << 1);  /* br=8..13 -> 10, 12, 14, 16, 18, 20 */
-    return DFLASH2_MAX_TREE;                       /* br=14    -> 24 */
+    if (br == 14u) return 24u;                     /* br=14    -> 24 */
+    if (br == 15u) return 28u;                     /* br=15    -> 28 */
+    return DFLASH2_MAX_TREE;                       /* br=16    -> 32 */
 }
 
 /* Host-side calibrated GB10 batched B=2..4 round cost (ms) for kd in [0..14].
@@ -307,17 +311,17 @@ struct DFlash2TreeVerifyState {
     float    pred_exp_acc;                                   /* expected accepted draft tokens for online EWMA calibration */
     int32_t  rope_delta;                                     /* signed M-RoPE offset for target tree verify */
     uint32_t ignore_eos;                                     /* 1 = do not truncate speculative acceptance on EOS */
-    uint32_t tree_T_max_cap;                                 /* caller tree_T_max cap (0 = uncapped 24); gates Step-3 IF when <= 16 */
+    uint32_t tree_T_max_cap;                                 /* caller tree_T_max cap (0 = uncapped 32); gates Step-3 IF when <= 16 */
     uint32_t is_linear_chain;                                /* 1 = unbranched linear chain (suffix burst or forkless tree) for GDN fast path */
 };
 
 struct DFlash2TreeSwitchInput {
     int32_t  anchor_token;
     uint32_t pos0;
-    uint32_t kd_max;                                         /* max tree depth (<= 21 for 3-step DFlash2, <= 23 for suffix burst) */
+    uint32_t kd_max;                                         /* max tree depth (<= 21 for 3-step DFlash2, <= 31 for suffix burst) */
     uint32_t tree_T_min;                                     /* min total verify rows (1 or 2) */
     uint32_t tree_T_max;                                     /* max total verify rows (<= DFLASH2_MAX_TREE) */
-    uint32_t suffix_kd;                                      /* 0 = DFlash2 tree, 1..23 = linear suffix burst */
+    uint32_t suffix_kd;                                      /* 0 = DFlash2 tree, 1..31 = linear suffix burst */
     uint32_t gdn_state_bf16;                                 /* 1 = calibrated BF16-GDN cost curve, 0 = FP32-GDN */
     float    prob_cal;                                       /* online EWMA calibration multiplier (<=0 -> 1.0) */
     int32_t  suffix_toks[DFLASH2_MAX_TREE - 1u];             /* suffix burst draft tokens [0..suffix_kd-1] */
@@ -561,7 +565,7 @@ bool dflash2_propose_sampled(
     cudaStream_t stream,
     bool allow_chain = false);
 
-/* Device pointer to c1 per-slot draft proposal distributions [DFLASH2_MAX_DRAFT_DISTS] (24 slots). */
+/* Device pointer to c1 per-slot draft proposal distributions [DFLASH2_MAX_DRAFT_DISTS] (32 slots). */
 const DFlash2DraftDist* dflash2_draft_dists_dev(const DFlash2State* st);
 
 /* Query chained 2-step / 3-step DFlash2 enablement & cumulative GPU trigger counters. */

@@ -526,9 +526,13 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
         }
     }
     if constexpr (SH_MODE == 1) {
-        if (tid < 32u) l2_discard_128b(reinterpret_cast<const uint8_t*>(sh_out) + static_cast<uint64_t>(t) * 4096ull + static_cast<uint64_t>(tid) * 128ull);
+        if (moe_disc_l2 && tid < 32u && (reinterpret_cast<uintptr_t>(sh_out) & 127u) == 0u) {
+            l2_discard_128b(reinterpret_cast<const uint8_t*>(sh_out) + static_cast<uint64_t>(t) * 4096ull + static_cast<uint64_t>(tid) * 128ull);
+        }
     } else {
-        if (tid < 64u) l2_discard_128b(reinterpret_cast<const uint8_t*>(sh_out) + static_cast<uint64_t>(t) * 8192ull + static_cast<uint64_t>(tid) * 128ull);
+        if (moe_disc_l2 && tid < 64u && (reinterpret_cast<uintptr_t>(sh_out) & 127u) == 0u) {
+            l2_discard_128b(reinterpret_cast<const uint8_t*>(sh_out) + static_cast<uint64_t>(t) * 8192ull + static_cast<uint64_t>(tid) * 128ull);
+        }
     }
 
     const uint32_t s    = tid >> 7;
@@ -711,9 +715,12 @@ static __global__ void __launch_bounds__(256) k_moe_bf16_reduce_hc_simple(
         v3 = bf16x2_hi_f32(mb.y);
     }
 
+    const uint64_t ef_pol_sh = l2_evict_first_policy();
     const float sh_g = fast_sigmoid_f32(sh_gate_logit[t]);
+    const uint64_t sh_idx = static_cast<uint64_t>(t) * E4 + d4;
     if constexpr (SH_MODE == 0) {
-        const float4 shv = reinterpret_cast<const float4*>(sh_out)[static_cast<uint64_t>(t) * E4 + d4];
+        const uint4 u = ld_evict_first_u4(reinterpret_cast<const uint4*>(sh_out) + sh_idx, ef_pol_sh);
+        const float4 shv = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
         v0 = fmaf(sh_g, shv.x, v0); v1 = fmaf(sh_g, shv.y, v1);
         v2 = fmaf(sh_g, shv.z, v2); v3 = fmaf(sh_g, shv.w, v3);
     } else {
@@ -721,13 +728,26 @@ static __global__ void __launch_bounds__(256) k_moe_bf16_reduce_hc_simple(
         const float4 ws = reinterpret_cast<const float4*>(sh_w_scales)[d4];
         float4 shv;
         if constexpr (SH_MODE == 1) {
-            const uint2 b = reinterpret_cast<const uint2*>(sh_out)[static_cast<uint64_t>(t) * E4 + d4];
+            const uint2 b = ld_evict_first_u2(reinterpret_cast<const uint2*>(sh_out) + sh_idx, ef_pol_sh);
             shv = make_float4(bf16x2_lo_f32(b.x), bf16x2_hi_f32(b.x), bf16x2_lo_f32(b.y), bf16x2_hi_f32(b.y));
         } else {
-            shv = reinterpret_cast<const float4*>(sh_out)[static_cast<uint64_t>(t) * E4 + d4];
+            const uint4 u = ld_evict_first_u4(reinterpret_cast<const uint4*>(sh_out) + sh_idx, ef_pol_sh);
+            shv = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
         }
         v0 = fmaf(sh_comb * ws.x, shv.x, v0); v1 = fmaf(sh_comb * ws.y, shv.y, v1);
         v2 = fmaf(sh_comb * ws.z, shv.z, v2); v3 = fmaf(sh_comb * ws.w, shv.w, v3);
+    }
+    if (moe_disc_l2 && (E & 63u) == 0u && (reinterpret_cast<uintptr_t>(sh_out) & 127u) == 0u) {
+        __syncwarp(__activemask());
+        if constexpr (SH_MODE == 1) {
+            if ((d4 & 15u) == 0u && (d4 + 16u <= E4)) {
+                l2_discard_128b(reinterpret_cast<const uint8_t*>(sh_out) + sh_idx * 8ull);
+            }
+        } else {
+            if ((d4 & 7u) == 0u && (d4 + 8u <= E4)) {
+                l2_discard_128b(reinterpret_cast<const uint8_t*>(sh_out) + sh_idx * 16ull);
+            }
+        }
     }
 
     for (uint32_t s = 0u; s < hc; ++s) {
@@ -966,6 +986,54 @@ bool launch_nvfp4_dense_prefill_2term_bf16(
         d_X, to_core_act(act_scratch), wv, epi, cfg, stream) == cudaSuccess;
 }
 
+static inline int moe_1term_mode_env() {
+    static const int val = []() -> int {
+        const char* v = std::getenv("SPARKLES_MOE_1TERM_MODE");
+        if (!v || v[0] == '\0') return 1; /* Sprint 27A Fidelity-gated default: gate_up 1-term + down 2-term (mode=2 breaches +0.012 dNLL) */
+        char* end = nullptr;
+        const long p = std::strtol(v, &end, 10);
+        if (end == v || p <= 0) return 0;
+        return (p >= 2) ? 2 : 1;
+    }();
+    return val;
+}
+
+static inline uint32_t moe_1term_min_t_env() {
+    static const uint32_t val = []() -> uint32_t {
+        const char* v = std::getenv("SPARKLES_MOE_1TERM_MIN_T");
+        if (!v || v[0] == '\0') return 512u; /* Compute-bound prefill chunks only; preserves 2-term short-prompt exactness */
+        char* end = nullptr;
+        const long p = std::strtol(v, &end, 10);
+        if (end == v || p < 0) return 512u;
+        return static_cast<uint32_t>(p);
+    }();
+    return val;
+}
+
+static inline uint32_t moe_1term_start_layer_env() {
+    static const uint32_t val = []() -> uint32_t {
+        const char* v = std::getenv("SPARKLES_MOE_1TERM_START_LAYER");
+        if (!v || v[0] == '\0') return 2u;
+        char* end = nullptr;
+        const long p = std::strtol(v, &end, 10);
+        if (end == v || p < 0) return 2u;
+        return static_cast<uint32_t>(p);
+    }();
+    return val;
+}
+
+static inline uint32_t moe_1term_end_layer_env() {
+    static const uint32_t val = []() -> uint32_t {
+        const char* v = std::getenv("SPARKLES_MOE_1TERM_END_LAYER");
+        if (!v || v[0] == '\0') return 38u;
+        char* end = nullptr;
+        const long p = std::strtol(v, &end, 10);
+        if (end == v || p < 0) return 38u;
+        return static_cast<uint32_t>(p);
+    }();
+    return val;
+}
+
 bool launch_nvfp4_moe_prefill_2term_qwen4(
     const __nv_bfloat16* d_X,
     const int32_t*       d_topk_ids,
@@ -993,7 +1061,8 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     cudaStream_t         stream,
     bool                 sort_tiles_desc,
     bool                 skip_bf16_cast,
-    float**              out_acc_f32)
+    float**              out_acc_f32,
+    uint32_t             layer_idx)
 {
     nv4::MoeNvfp4WeightsView wv{};
     wv.w_gate                = d_w_gate;
@@ -1019,6 +1088,13 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     float*   acc_f32_ptr    = nullptr;
     uint32_t acc_hband_cols = 0u;
 
+    const int      ot_mode  = moe_1term_mode_env();
+    const uint32_t ot_min_t = moe_1term_min_t_env();
+    const uint32_t ot_start = moe_1term_start_layer_env();
+    const uint32_t ot_end   = moe_1term_end_layer_env();
+    const bool     use_1t   = (ot_mode > 0) && (M >= ot_min_t) && (layer_idx != 0xFFFFFFFFu) &&
+                              (layer_idx >= ot_start) && (layer_idx <= ot_end);
+
     nv4::MoeLaunchConfig cfg{};
     cfg.force_bm           = 0u;     /* Adaptive BM=64 (<2560 toks @ E=256,k=8) vs BM=128 (>=2560 toks) */
     cfg.mid_scale2         = 0.125f; /* Range [-336, 336] with fine residual precision */
@@ -1029,6 +1105,8 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     cfg.skip_bf16_cast     = skip_bf16_cast;
     cfg.out_acc_f32        = &acc_f32_ptr;
     cfg.out_acc_hband_cols = &acc_hband_cols;
+    cfg.one_term_gate_up   = use_1t;
+    cfg.one_term_down      = use_1t && (ot_mode >= 2);
 
     const bool ok = nv4::launch_nvfp4_moe_prefill_2term<
         nv4::MoeGateUpLayout::Split,

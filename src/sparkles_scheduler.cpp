@@ -34,6 +34,24 @@ static bool ckpt_nminus1_chat_enabled() {
     return cached != 0;
 }
 
+static uint32_t parse_srpt_fifo_band_env() {
+    static constexpr uint32_t DEFAULT_BAND = 4096u;
+    const char* v = getenv("SPARKLES_SRPT_FIFO_BAND");
+    if (!v || !*v) return DEFAULT_BAND;
+    while (*v == ' ' || *v == '\t') ++v;
+    if (*v == '\0' || *v == '-') return DEFAULT_BAND;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long parsed = strtoull(v, &end, 10);
+    if (end == v || errno == ERANGE) return DEFAULT_BAND;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return DEFAULT_BAND;
+    if (parsed > (unsigned long long)std::numeric_limits<uint32_t>::max()) {
+        return std::numeric_limits<uint32_t>::max();
+    }
+    return (uint32_t)parsed;
+}
+
 static FinishCode finish_reason_to_code(const std::string& reason) {
     if (reason == "stop")       return FinishCode::STOP;
     if (reason == "length")     return FinishCode::LENGTH;
@@ -936,6 +954,7 @@ struct SparklesScheduler::Impl {
     int32_t           last_prefill_slot = -1;
     uint32_t          prefill_leader_streak = 0u;
     bool              decoupled_spec_turn = false;
+    uint32_t          srpt_fifo_band = 4096u;
 
     /* Thread-safe submission queue & worker thread */
     std::mutex              q_mu;
@@ -977,6 +996,7 @@ struct SparklesScheduler::Impl {
         paged_kv          = caps.paged_kv;
         page_tokens       = (caps.kv_page_tokens > 0u) ? caps.kv_page_tokens : 16u;
         max_pages_per_seq = caps.max_pages_per_seq;
+        srpt_fifo_band    = parse_srpt_fifo_band_env();
         slots.resize(max_batch);
         for (uint32_t s = 0u; s < max_batch; ++s) {
             slots[s].slot_id = s;
@@ -2795,6 +2815,108 @@ struct SparklesScheduler::Impl {
         return true;
     }
 
+    /* Order prefill candidates for ragged & mixed prefill+decode waves:
+     *   1. Starved slots first (prefill_skip_waves >= srpt_max_skip_waves), ordered by
+     *      (skip_waves DESC, rem ASC, arrival id ASC) — strict weak ordering, zero UB.
+     *   2. Non-starved slots:
+     *      - band == 0 (SPARKLES_SRPT_FIFO_BAND=0): strict SRPT (rem ASC, arrival id ASC).
+     *      - band > 0 (band = min(srpt_fifo_band, budget)): iterative two-pass selection:
+     *          Pass 1: find min_rem = min(rem_i) across unplaced non-starved candidates.
+     *          Pass 2: among all unplaced candidates with rem_i < min_rem + band,
+     *                  pick the earliest-arriving request (lowest ActiveRequest::id).
+     *        Eliminates near-equal-length Staggered C4 straggler inversions (including across
+     *        4096-token boundaries such as 4100 vs 3900) with zero bucket-boundary artifacts
+     *        and zero non-transitive std::sort UB, while preserving immediate SRPT preemption
+     *        whenever a genuinely shorter prompt arrives (rem_short + band <= rem_long). */
+    void order_prefill_candidates(std::vector<uint32_t>& cand_slots, uint32_t budget) const {
+        if (cand_slots.size() <= 1u) return;
+
+        const uint32_t max_skip = cfg.srpt_max_skip_waves;
+        const uint32_t band     = (srpt_fifo_band > 0u) ? std::min(srpt_fifo_band, budget) : 0u;
+
+        std::vector<uint32_t> starved;
+        std::vector<uint32_t> normal;
+        starved.reserve(cand_slots.size());
+        normal.reserve(cand_slots.size());
+
+        for (uint32_t s : cand_slots) {
+            const ActiveRequest& ar = *slots[s].req;
+            if (max_skip > 0u && ar.prefill_skip_waves >= max_skip) {
+                starved.push_back(s);
+            } else {
+                normal.push_back(s);
+            }
+        }
+
+        if (starved.size() > 1u) {
+            std::sort(starved.begin(), starved.end(), [&](uint32_t a, uint32_t b) {
+                const ActiveRequest& ra = *slots[a].req;
+                const ActiveRequest& rb = *slots[b].req;
+                if (ra.prefill_skip_waves != rb.prefill_skip_waves) {
+                    return ra.prefill_skip_waves > rb.prefill_skip_waves;
+                }
+                const uint32_t rem_a = (uint32_t)ra.effective_tokens.size() - ra.prefill_offset;
+                const uint32_t rem_b = (uint32_t)rb.effective_tokens.size() - rb.prefill_offset;
+                if (rem_a != rem_b) return rem_a < rem_b;
+                return ra.id < rb.id;
+            });
+        }
+
+        cand_slots.clear();
+        cand_slots.insert(cand_slots.end(), starved.begin(), starved.end());
+
+        if (normal.size() <= 1u) {
+            cand_slots.insert(cand_slots.end(), normal.begin(), normal.end());
+            return;
+        }
+
+        if (band == 0u) {
+            std::sort(normal.begin(), normal.end(), [&](uint32_t a, uint32_t b) {
+                const ActiveRequest& ra = *slots[a].req;
+                const ActiveRequest& rb = *slots[b].req;
+                const uint32_t rem_a = (uint32_t)ra.effective_tokens.size() - ra.prefill_offset;
+                const uint32_t rem_b = (uint32_t)rb.effective_tokens.size() - rb.prefill_offset;
+                if (rem_a != rem_b) return rem_a < rem_b;
+                return ra.id < rb.id;
+            });
+            cand_slots.insert(cand_slots.end(), normal.begin(), normal.end());
+            return;
+        }
+
+        const size_t M = normal.size();
+        std::vector<uint32_t> n_rem(M, 0u);
+        std::vector<uint64_t> n_id(M, 0ull);
+        std::vector<uint8_t>  used(M, 0u);
+        for (size_t i = 0u; i < M; ++i) {
+            const ActiveRequest& ar = *slots[normal[i]].req;
+            n_rem[i] = (uint32_t)ar.effective_tokens.size() - ar.prefill_offset;
+            n_id[i]  = ar.id;
+        }
+
+        for (size_t picked = 0u; picked < M; ++picked) {
+            uint32_t min_rem = std::numeric_limits<uint32_t>::max();
+            for (size_t i = 0u; i < M; ++i) {
+                if (!used[i] && n_rem[i] < min_rem) {
+                    min_rem = n_rem[i];
+                }
+            }
+            const uint64_t threshold = (uint64_t)min_rem + (uint64_t)band;
+            size_t   best_i  = M;
+            uint64_t best_id = std::numeric_limits<uint64_t>::max();
+            for (size_t i = 0u; i < M; ++i) {
+                if (used[i]) continue;
+                if ((uint64_t)n_rem[i] < threshold) {
+                    if (best_i == M || n_id[i] < best_id) {
+                        best_i  = i;
+                        best_id = n_id[i];
+                    }
+                }
+            }
+            used[best_i] = 1u;
+            cand_slots.push_back(normal[best_i]);
+        }
+    }
+
     /* SRPT (Shortest-Remaining-Prefill-First) Ragged Multi-Request Chunked Prefill Wave (Exp 9-B3):
      * Prioritizes shortest remaining prefills (e.g. Turn-2 tool continuations and nearest-to-completion
      * long sessions) with bounded anti-starvation aging (srpt_max_skip_waves), while still packing
@@ -2831,23 +2953,9 @@ struct SparklesScheduler::Impl {
         const uint32_t budget = compute_prefill_budget(active_decodes, total_prefill_rem);
         const uint32_t max_wave_seqs = std::max(1u, (budget >= 64u) ? (budget / 32u) : (budget / 16u));
 
-        /* Sort candidates: starved slots first (highest skip_waves), then SRPT (fewest remaining tokens),
-         * then deterministic FIFO request ID tie-breaker. */
+        /* Order candidates: starved slots first, then two-pass SRPT with equal-length FIFO band. */
         const uint32_t max_skip = cfg.srpt_max_skip_waves;
-        std::sort(cand_slots.begin(), cand_slots.end(), [&](uint32_t a, uint32_t b) {
-            const ActiveRequest& ra = *slots[a].req;
-            const ActiveRequest& rb = *slots[b].req;
-            const bool sa = (max_skip > 0u) && (ra.prefill_skip_waves >= max_skip);
-            const bool sb = (max_skip > 0u) && (rb.prefill_skip_waves >= max_skip);
-            if (sa != sb) return sa;
-            if (sa && ra.prefill_skip_waves != rb.prefill_skip_waves) {
-                return ra.prefill_skip_waves > rb.prefill_skip_waves;
-            }
-            const uint32_t rem_a = (uint32_t)ra.effective_tokens.size() - ra.prefill_offset;
-            const uint32_t rem_b = (uint32_t)rb.effective_tokens.size() - rb.prefill_offset;
-            if (rem_a != rem_b) return rem_a < rem_b;
-            return ra.id < rb.id;
-        });
+        order_prefill_candidates(cand_slots, budget);
 
         const size_t K = cand_slots.size();
         std::vector<uint32_t> rem(K, 0u);
@@ -3059,22 +3167,9 @@ struct SparklesScheduler::Impl {
 
         const uint32_t max_wave_seqs = std::max(1u, (budget >= 64u) ? (budget / 32u) : (budget / 16u));
 
-        /* Sort prefill candidates: starved slots first (highest skip_waves), then SRPT, then FIFO ID. */
+        /* Order prefill candidates: starved slots first, then two-pass SRPT with equal-length FIFO band. */
         const uint32_t max_skip = cfg.srpt_max_skip_waves;
-        std::sort(prefill_cands.begin(), prefill_cands.end(), [&](uint32_t a, uint32_t b) {
-            const ActiveRequest& ra = *slots[a].req;
-            const ActiveRequest& rb = *slots[b].req;
-            const bool sa = (max_skip > 0u) && (ra.prefill_skip_waves >= max_skip);
-            const bool sb = (max_skip > 0u) && (rb.prefill_skip_waves >= max_skip);
-            if (sa != sb) return sa;
-            if (sa && ra.prefill_skip_waves != rb.prefill_skip_waves) {
-                return ra.prefill_skip_waves > rb.prefill_skip_waves;
-            }
-            const uint32_t rem_a = (uint32_t)ra.effective_tokens.size() - ra.prefill_offset;
-            const uint32_t rem_b = (uint32_t)rb.effective_tokens.size() - rb.prefill_offset;
-            if (rem_a != rem_b) return rem_a < rem_b;
-            return ra.id < rb.id;
-        });
+        order_prefill_candidates(prefill_cands, budget);
 
         const size_t K = prefill_cands.size();
         std::vector<uint32_t> rem(K, 0u);

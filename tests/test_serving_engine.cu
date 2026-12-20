@@ -7481,6 +7481,281 @@ static void test_thinking_budget_enforcement() {
            "31D edge cases + reasoning_tokens, 31E non-block-spec MTP+Suffix counter isolation!)\n");
 }
 
+/* ============================================================================
+ * Test 32: SRPT Equal-Length FIFO Tie-Break (SPARKLES_SRPT_FIFO_BAND)
+ *   - Pure deterministic CPU scheduler test (MockC4SpecBackend):
+ *     32A: Cross-boundary 4100 vs 3900 FIFO tie-break (no 4096 bucket artifact)
+ *          vs strict SRPT (SPARKLES_SRPT_FIFO_BAND=0) A/B verification.
+ *     32B: Staggered C4 with jittered lengths (Stream #3 longer by +900 tok than
+ *          Stream #4) completes in strict FIFO order and cuts Stream #3 TTFT > 1.5 s.
+ *     32C: Short interactive prompt (256 tok) STILL preempts long prefill (8192 tok)
+ *          immediately via SRPT in both pure ragged and mixed prefill+decode waves.
+ *     32D: Non-transitive chain (12000, 8000, 4500) completes deterministically with
+ *          zero comparator UB and exact output parity.
+ * ============================================================================ */
+static void test_srpt_fifo_equal_length_tiebreak() {
+    printf("[Test 32] SRPT Equal-Length FIFO Tie-Break (SPARKLES_SRPT_FIFO_BAND, Cross-Boundary & SRPT Preemption)...\n");
+
+    struct ScopedEnvVar {
+        const char* name;
+        bool        had_prev = false;
+        std::string prev_val;
+        explicit ScopedEnvVar(const char* n) : name(n) {
+            if (const char* v = getenv(name)) {
+                had_prev = true;
+                prev_val = v;
+            }
+        }
+        void set(const char* val) const { setenv(name, val, 1); }
+        void unset() const { unsetenv(name); }
+        ~ScopedEnvVar() {
+            if (had_prev) setenv(name, prev_val.c_str(), 1);
+            else          unsetenv(name);
+        }
+    };
+
+    ScopedEnvVar band_env("SPARKLES_SRPT_FIFO_BAND");
+
+    auto make_prompt = [](uint32_t seed_id, uint32_t len) {
+        std::vector<int32_t> p(len);
+        for (uint32_t j = 0u; j < len; ++j) {
+            p[j] = (int32_t)((seed_id * 257u + j * 19u + 5u) % 900u) + 1;
+        }
+        return p;
+    };
+
+    /* 32A: Cross-4096-boundary 4100 (arrived 1st) vs 3900 (arrived 2nd) */
+    {
+        const std::vector<int32_t> p_first  = make_prompt(1u, 4100u);
+        const std::vector<int32_t> p_second = make_prompt(2u, 3900u);
+        const std::vector<int32_t> ref0     = MockC4SpecBackend::reference_generate(p_first, 8u);
+        const std::vector<int32_t> ref1     = MockC4SpecBackend::reference_generate(p_second, 8u);
+
+        /* Default SPARKLES_SRPT_FIFO_BAND=4096: 4100 < 3900 + 4096 -> Stream 0 wins Wave 1! */
+        band_env.unset();
+        {
+            MockC4SpecBackend mock;
+            SchedulerConfig scfg{};
+            scfg.max_prefix_checkpoints = 0u;
+            SparklesScheduler sched(&mock, scfg);
+
+            RequestSpec r0{}; r0.prompt_tokens = p_first;  r0.max_tokens = 8u; r0.ignore_eos = true;
+            RequestSpec r1{}; r1.prompt_tokens = p_second; r1.max_tokens = 8u; r1.ignore_eos = true;
+            auto h0 = sched.submit(r0);
+            auto h1 = sched.submit(r1);
+
+            /* Step 1 MUST run Stream 0 (4100, earlier arrival) for the full 4096-tok wave! */
+            sched.step_once();
+            const SchedulerStats st1 = sched.stats(true);
+            int p0_done = -1, p1_done = -1;
+            for (const auto& sl : st1.slots) {
+                if (sl.request_id == h0->id) p0_done = sl.prefill_done;
+                if (sl.request_id == h1->id) p1_done = sl.prefill_done;
+            }
+            assert(p0_done == 4096);
+            assert(p1_done == 0);
+
+            while (sched.has_pending_work()) sched.step_once();
+            assert(collect_tokens(h0) == ref0);
+            assert(collect_tokens(h1) == ref1);
+        }
+
+        /* Explicit SPARKLES_SRPT_FIFO_BAND=0: strict SRPT lets 3900 preempt 4100 on Step 1! */
+        band_env.set("0");
+        {
+            MockC4SpecBackend mock;
+            SchedulerConfig scfg{};
+            scfg.max_prefix_checkpoints = 0u;
+            SparklesScheduler sched(&mock, scfg);
+
+            RequestSpec r0{}; r0.prompt_tokens = p_first;  r0.max_tokens = 8u; r0.ignore_eos = true;
+            RequestSpec r1{}; r1.prompt_tokens = p_second; r1.max_tokens = 8u; r1.ignore_eos = true;
+            auto h0 = sched.submit(r0);
+            auto h1 = sched.submit(r1);
+
+            uint32_t first_step[2] = {0u, 0u};
+            uint32_t step = 0u;
+            std::vector<int32_t> g0, g1;
+            while (sched.has_pending_work()) {
+                ++step;
+                sched.step_once();
+                TokenEvent ev{};
+                bool to = false;
+                while (h0->pop_event_for(ev, 0u, to)) {
+                    if (ev.is_token) {
+                        if (first_step[0] == 0u) first_step[0] = step;
+                        g0.push_back(ev.token_id);
+                    }
+                }
+                while (h1->pop_event_for(ev, 0u, to)) {
+                    if (ev.is_token) {
+                        if (first_step[1] == 0u) first_step[1] = step;
+                        g1.push_back(ev.token_id);
+                    }
+                }
+            }
+            assert(first_step[1] == 1u && first_step[0] > first_step[1]);
+            assert(g0 == ref0 && g1 == ref1);
+        }
+    }
+
+    /* 32B: Staggered C4 with jittered lengths (Stream #3 = 16100 > Stream #4 = 15200):
+     *      Default FIFO-band finishes strictly 0 < 1 < 2 < 3 and cuts Stream #3 TTFT by > 1.5 s
+     *      vs strict SRPT (BAND=0), which inverts Stream #4 ahead of Stream #3! */
+    {
+        const uint32_t lens[4] = {15500u, 15700u, 16100u, 15200u};
+        const double arrival_ts[4] = {0.0, 1.0, 2.0, 3.0};
+        constexpr uint32_t OUT_LEN = 32u;
+        std::vector<std::vector<int32_t>> prompts(4), refs(4);
+        for (int i = 0; i < 4; ++i) {
+            prompts[i] = make_prompt(10u + (uint32_t)i, lens[i]);
+            refs[i]    = MockC4SpecBackend::reference_generate(prompts[i], OUT_LEN);
+        }
+
+        auto run_staggered_c4 = [&](const char* band_val, std::vector<double>& out_ttft) {
+            if (band_val) band_env.set(band_val);
+            else          band_env.unset();
+            MockC4SpecBackend mock;
+            SchedulerConfig scfg{};
+            SparklesScheduler sched(&mock, scfg);
+
+            std::vector<std::shared_ptr<RequestHandle>> hs(4);
+            std::vector<std::vector<int32_t>> got(4);
+            out_ttft.assign(4, -1.0);
+            uint32_t next_sub = 0u;
+
+            auto submit_ready = [&]() {
+                while (next_sub < 4u && mock.sim_time_sec >= arrival_ts[next_sub]) {
+                    RequestSpec r{};
+                    r.prompt_tokens = prompts[next_sub];
+                    r.max_tokens    = OUT_LEN;
+                    r.ignore_eos    = true;
+                    hs[next_sub] = sched.submit(std::move(r));
+                    ++next_sub;
+                }
+            };
+            auto drain = [&]() {
+                for (uint32_t i = 0u; i < next_sub; ++i) {
+                    TokenEvent ev{};
+                    bool to = false;
+                    while (hs[i]->pop_event_for(ev, 0u, to)) {
+                        if (ev.is_token) {
+                            if (out_ttft[i] < 0.0) out_ttft[i] = mock.sim_time_sec - arrival_ts[i];
+                            got[i].push_back(ev.token_id);
+                        }
+                    }
+                }
+            };
+
+            submit_ready();
+            while (next_sub < 4u || sched.has_pending_work()) {
+                sched.step_once();
+                drain();
+                submit_ready();
+            }
+            drain();
+            for (int i = 0; i < 4; ++i) {
+                assert(got[i] == refs[i]);
+                assert(out_ttft[i] > 0.0);
+            }
+        };
+
+        std::vector<double> ttft_fifo, ttft_strict;
+        run_staggered_c4(nullptr, ttft_fifo);
+        run_staggered_c4("0", ttft_strict);
+
+        /* Under strict SRPT (BAND=0), Stream #4 (15200) preempts Stream #3 (16100) */
+        assert(ttft_strict[3] + arrival_ts[3] < ttft_strict[2] + arrival_ts[2]);
+        /* Under default FIFO-band (4096), Stream #3 completes strictly before Stream #4 */
+        assert(ttft_fifo[0] + arrival_ts[0] < ttft_fifo[1] + arrival_ts[1]);
+        assert(ttft_fifo[1] + arrival_ts[1] < ttft_fifo[2] + arrival_ts[2]);
+        assert(ttft_fifo[2] + arrival_ts[2] < ttft_fifo[3] + arrival_ts[3]);
+        /* Stream #3 TTFT improves by > 1.5 s (eliminating the tail straggler!) */
+        assert(ttft_fifo[2] + 1.5 < ttft_strict[2]);
+    }
+
+    /* 32C: Short interactive prompt (256 tok) STILL preempts long prefill (8192 tok) immediately! */
+    band_env.unset();
+    {
+        const std::vector<int32_t> p_long  = make_prompt(20u, 8192u);
+        const std::vector<int32_t> p_short = make_prompt(21u, 256u);
+        const std::vector<int32_t> ref_l   = MockC4SpecBackend::reference_generate(p_long, 8u);
+        const std::vector<int32_t> ref_s   = MockC4SpecBackend::reference_generate(p_short, 8u);
+
+        MockC4SpecBackend mock;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 0u;
+        SparklesScheduler sched(&mock, scfg);
+
+        /* Submit long FIRST (id=1), short SECOND (id=2): 256 + 4096 = 4352 <= 8192 -> short wins Step 1! */
+        RequestSpec rl{}; rl.prompt_tokens = p_long;  rl.max_tokens = 8u; rl.ignore_eos = true;
+        RequestSpec rs{}; rs.prompt_tokens = p_short; rs.max_tokens = 8u; rs.ignore_eos = true;
+        auto hl = sched.submit(rl);
+        auto hs = sched.submit(rs);
+
+        uint32_t first_l = 0u, first_s = 0u, step = 0u;
+        std::vector<int32_t> gl, gs;
+        while (sched.has_pending_work()) {
+            ++step;
+            sched.step_once();
+            TokenEvent ev{};
+            bool to = false;
+            while (hl->pop_event_for(ev, 0u, to)) {
+                if (ev.is_token) { if (first_l == 0u) first_l = step; gl.push_back(ev.token_id); }
+            }
+            while (hs->pop_event_for(ev, 0u, to)) {
+                if (ev.is_token) { if (first_s == 0u) first_s = step; gs.push_back(ev.token_id); }
+            }
+        }
+        assert(first_s == 1u && first_s < first_l);
+        assert(gl == ref_l && gs == ref_s);
+    }
+
+    /* 32D: Non-transitive chain (12000, 8000, 4500) with band=4096 — zero UB, deterministic order! */
+    band_env.unset();
+    {
+        const uint32_t lens[3] = {12000u, 8000u, 4500u};
+        std::vector<std::vector<int32_t>> ps(3), refs(3), got(3);
+        for (int i = 0; i < 3; ++i) {
+            ps[i]   = make_prompt(30u + (uint32_t)i, lens[i]);
+            refs[i] = MockC4SpecBackend::reference_generate(ps[i], 8u);
+        }
+
+        MockC4SpecBackend mock;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 0u;
+        SparklesScheduler sched(&mock, scfg);
+
+        std::vector<std::shared_ptr<RequestHandle>> hs(3);
+        for (int i = 0; i < 3; ++i) {
+            RequestSpec r{}; r.prompt_tokens = ps[i]; r.max_tokens = 8u; r.ignore_eos = true;
+            hs[i] = sched.submit(std::move(r));
+        }
+        uint32_t first_step[3] = {0u, 0u, 0u};
+        uint32_t step = 0u;
+        while (sched.has_pending_work()) {
+            ++step;
+            sched.step_once();
+            for (int i = 0; i < 3; ++i) {
+                TokenEvent ev{};
+                bool to = false;
+                while (hs[i]->pop_event_for(ev, 0u, to)) {
+                    if (ev.is_token) {
+                        if (first_step[i] == 0u) first_step[i] = step;
+                        got[i].push_back(ev.token_id);
+                    }
+                }
+            }
+        }
+        /* Iter 1: min_rem=4500, threshold=8596 -> {R1(8000,id=2), R2(4500,id=3)} -> R1 wins, then R2, then R0! */
+        assert(first_step[1] > 0u && first_step[1] < first_step[2] && first_step[2] < first_step[0]);
+        for (int i = 0; i < 3; ++i) assert(got[i] == refs[i]);
+    }
+
+    printf("  PASS (32A 4100 vs 3900 cross-boundary FIFO & BAND=0 A/B; 32B Staggered C4 FIFO order; "
+           "32C 256t SRPT immediate preemption; 32D non-transitive chain UB-free!)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -7518,6 +7793,7 @@ int main(int argc, char** argv) {
     test_qwen4_transactional_eos_truncation_and_ignore_eos();
     test_c4_srpt_decoupled_spec_and_exact_n_minus_1_replay();
     test_thinking_budget_enforcement();
+    test_srpt_fifo_equal_length_tiebreak();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

@@ -4037,13 +4037,23 @@ static bool moe_sort_desc_enabled() {
     return cached != 0;
 }
 
+static bool l39_tail_skip_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("SPARKLES_L39_TAIL_SKIP");
+        cached = (v && (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0)) ? 0 : 1;
+    }
+    return cached != 0;
+}
+
 static bool run_moe_block(
     Qwen4Engine* eng, void* R_buf, const Qwen4MoEWeights& moe, uint32_t T,
     const Qwen4HCWeights* next_attn_hc = nullptr, bool* out_next_hc_fused = nullptr,
     bool mixed_fp8_ready = false, bool mixed_bf16_ready = false,
     bool mixed_nvfp4_ready = false, bool sh_gate_ready = false,
     bool r_is_bf16 = false,
-    HcMixFusedOut* next_attn_hc_out = nullptr, bool* out_next_hc_done = nullptr)
+    HcMixFusedOut* next_attn_hc_out = nullptr, bool* out_next_hc_done = nullptr,
+    uint32_t layer_idx = 0xFFFFFFFFu)
 {
     if (out_next_hc_fused) *out_next_hc_fused = false;
     if (out_next_hc_done)  *out_next_hc_done  = false;
@@ -4333,7 +4343,8 @@ static bool run_moe_block(
             d_moe_out_bf16, d_moe_sc, (size_t)(eng->moe_part_cap_bytes - core_moe_out_b),
             T, NS, NE, E, FF, eng->stream,
             moe_sort_desc_enabled(), use_core_f32_reduce,
-            use_core_f32_reduce ? &d_moe_acc_f32 : nullptr);
+            use_core_f32_reduce ? &d_moe_acc_f32 : nullptr,
+            layer_idx);
         part_is_bf16_reduced = routed_ok;
         if (routed_ok && use_core_f32_reduce && d_moe_acc_f32 != nullptr) {
             core_moe_out_ptr = d_moe_acc_f32;
@@ -4760,7 +4771,8 @@ static bool enqueue_trunk_forward(
     const int32_t* d_pos3d = nullptr,
     const int32_t* d_bk_pos3d = nullptr,
     int32_t rope_delta = 0,
-    bool df_lazy_gdn = false)
+    bool df_lazy_gdn = false,
+    bool allow_l39_tail_skip = false)
 {
     if (out_r_is_bf16) *out_r_is_bf16 = false;
     const uint32_t E = eng->cfg.hidden_size;
@@ -4836,6 +4848,7 @@ static bool enqueue_trunk_forward(
     }
 
     bool r_bf16_active = false;
+    bool l39_tail_skipped = false;
     bool next_attn_hc_fused = false;
     bool next_attn_hc_done  = false;
     HcMixFusedOut next_attn_hc_saved{};
@@ -4945,6 +4958,72 @@ static bool enqueue_trunk_forward(
             float* bks = eng->d_block_key_scale[il] ? (paged ? eng->d_block_key_scale[il] : (eng->d_block_key_scale[il] + (uint64_t)sess * eng->bk_scale_stride)) : nullptr;
             uint8_t* ck  = (!paged && eng->d_coarse_key[il])   ? (eng->d_coarse_key[il]   + (uint64_t)sess * eng->coarse_stride_b)     : nullptr;
             float*   cks = (!paged && eng->d_coarse_scale[il]) ? (eng->d_coarse_scale[il] + (uint64_t)sess * eng->coarse_scale_stride) : nullptr;
+
+            const bool l39_is_df_tap =
+                record_df_taps && eng->d_dflash2_taps != nullptr &&
+                il < eng->dflash2_tap_slot.size() && eng->dflash2_tap_slot[il] >= 0;
+            const bool do_l39_tail_skip =
+                l39_tail_skip_enabled() &&
+                allow_l39_tail_skip &&
+                (il + 1u == eng->cfg.num_layers) &&
+                (eng->cfg.num_layers >= 8u) && (E == 2048u) &&
+                (T >= 512u) &&
+                !ctrl && !do_probes && !all_logit_rows && !take_snaps &&
+                !df_verify && (df_tvst == nullptr) && !l39_is_df_tap &&
+                (d_pos3d == nullptr) && (d_bk_pos3d == nullptr);
+
+            if (do_l39_tail_skip) {
+                /* Final layer (L39) non-final token tail skip:
+                 * 1. Populate L39 KV cache + block keys + coarse keys for ALL T tokens (cache_only=true).
+                 * 2. Run L39 QSA attention + o_proj + mlp_hc + MoE ONLY for the single last token (T - 1). */
+                if (!run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ikc, bk, bks,
+                                   pos0, T, nullptr, /*cache_only=*/true, nullptr,
+                                   nullptr, nullptr,
+                                   attn_hc_out.fp8_ready, attn_hc_out.bf16_ready, pt, kbs, vbs,
+                                   il, nullptr, ck, cks,
+                                   nullptr, nullptr, rope_delta)) return false;
+
+                const uint32_t t_last   = T - 1u;
+                const uint32_t pos_last = pos0 + t_last;
+                float* R_last_f32       = eng->d_R + (uint64_t)t_last * hc_dim;
+                if (attn_hc_out.bf16_ready) {
+                    launch_bf16_to_f32(eng->d_mixed, eng->d_x_bf16 + (uint64_t)t_last * E, E, eng->stream);
+                    CUDA_CHECK(cudaGetLastError());
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(eng->d_mixed, eng->d_mixed + (uint64_t)t_last * E,
+                                               (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                }
+                if (r_bf16_active) {
+                    launch_bf16_to_f32(R_last_f32, eng->d_R_bf16 + (uint64_t)t_last * hc_dim, hc_dim, eng->stream);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_inj, eng->d_inj + (uint64_t)t_last * hc,
+                                           (size_t)hc * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+
+                if (!run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ikc, bk, bks,
+                                   pos_last, 1u, nullptr, /*cache_only=*/false, nullptr,
+                                   nullptr, nullptr,
+                                   false, false, pt, kbs, vbs,
+                                   il, nullptr, ck, cks,
+                                   nullptr, nullptr, rope_delta)) return false;
+
+                launch_hc_combine_and_norm(
+                    R_last_f32, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
+                    E, hc, 1u, eng->cfg.rms_norm_eps, eng->stream,
+                    attn_sc.bank ? &attn_sc : nullptr);
+                CUDA_CHECK(cudaGetLastError());
+                if (!run_hc_mix(eng, lw.mlp_hc, R_last_f32, 1u, true, true, false, false)) return false;
+                if (!run_moe_block(eng, R_last_f32, lw.moe, 1u)) return false;
+
+                const SteerLaunchCtx ffn_sc_last = make_steer_ctx(eng, il, 0u, nullptr, 0u, sess, steer_on);
+                if (ffn_sc_last.bank != nullptr) {
+                    launch_steer_apply_hc(false, R_last_f32, E, hc, 1u, ffn_sc_last, eng->stream);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+                l39_tail_skipped = true;
+                continue;
+            }
+
             if (!run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ikc, bk, bks,
                                pos0, T, ctrl, false, nullptr,
                                fuse_mlp_hc ? &blk_mode : nullptr,
@@ -5034,11 +5113,12 @@ static bool enqueue_trunk_forward(
             next_attn_hc_saved.want_bf16 = true;
             next_attn_hc_saved.write_f32 = false;
         }
+        const uint32_t moe_1t_layer = ((il + 1u) < eng->cfg.num_layers) ? il : 0xFFFFFFFFu;
         if (!run_moe_block(eng, R_cur, lw.moe, T, next_hc, &next_attn_hc_fused,
                            mlp_hc_out.fp8_ready, mlp_hc_out.bf16_ready,
                            mlp_hc_out.nvfp4_ready, mlp_hc_out.sh_gate_ready, r_bf16_active,
                            next_can_tile ? &next_attn_hc_saved : nullptr,
-                           next_can_tile ? &next_attn_hc_done  : nullptr)) return false;
+                           next_can_tile ? &next_attn_hc_done  : nullptr, moe_1t_layer)) return false;
         if (ffn_steer_standalone) {
             launch_steer_apply_hc(r_bf16_active, R_cur, E, hc, T, ffn_sc, eng->stream);
             CUDA_CHECK(cudaGetLastError());
@@ -5063,7 +5143,7 @@ static bool enqueue_trunk_forward(
         }
     }
 
-    if (r_bf16_active) {
+    if (r_bf16_active && !l39_tail_skipped) {
         if (keep_r_bf16 && !do_probes && !all_logit_rows && !take_snaps) {
             /* Only convert the single final row (T - 1) for d_mtp_tail_R & final_hc;
              * packed BF16-R MTP prefill reads eng->d_R_bf16 directly (saves 192 MB/4K chunk!). */
@@ -5076,6 +5156,10 @@ static bool enqueue_trunk_forward(
         } else {
             launch_bf16_to_f32(eng->d_R, eng->d_R_bf16, (uint64_t)T * hc_dim, eng->stream);
             CUDA_CHECK(cudaGetLastError());
+        }
+    } else if (r_bf16_active && l39_tail_skipped) {
+        if (keep_r_bf16 && !do_probes && !all_logit_rows && !take_snaps && out_r_is_bf16) {
+            *out_r_is_bf16 = true;
         }
     }
 
@@ -5652,7 +5736,8 @@ static bool run_qsa_block_ragged(
     int* out_blk_mode = nullptr, const float** out_blk_w_scales = nullptr,
     bool mixed_fp8_ready = false, bool mixed_bf16_ready = false,
     const int32_t* const* seq_d_pos3d = nullptr,
-    const int32_t* const* seq_d_bk_pos3d = nullptr)
+    const int32_t* const* seq_d_bk_pos3d = nullptr,
+    bool cache_only = false)
 {
     if (out_blk_mode) *out_blk_mode = 1;
     if (out_blk_w_scales) *out_blk_w_scales = nullptr;
@@ -5684,7 +5769,7 @@ static bool run_qsa_block_ragged(
     const uint64_t sel_cap_b    = (uint64_t)eng->T_cap * eng->sel_stride * sizeof(int32_t);
 
     const bool use_mq4_qsa =
-        (T > MAX_BATCH_SESSIONS && Tp <= eng->Tp_cap && Tp <= eng->T_cap &&
+        (!cache_only && T > MAX_BATCH_SESSIONS && Tp <= eng->Tp_cap && Tp <= eng->T_cap &&
          qsa_fp8_x && q_is_fp8 && o_is_fp8 && out_blk_mode && out_blk_w_scales &&
          D == 256u && H == 8u * Hkv && ratio == 4u && k_blocks <= 1024u &&
          ((2u * H * D) <= eng->max_linear_K) && ((H * D) & 15u) == 0u && (E & 15u) == 0u && (E <= eng->max_linear_K) &&
@@ -5750,7 +5835,7 @@ static bool run_qsa_block_ragged(
             CUDA_CHECK(cudaStreamWaitEvent(eng->stream, eng->ev_moe_join, 0));
         }
     }
-    if (!q_raw_done) {
+    if (!cache_only && !q_raw_done) {
         if (!linear_forward(eng, eng->d_qg, qsa.q_proj, eng->d_mixed, T, 2u * H * D, E, nullptr, false, xov, sov)) return false;
         x_fp8_ready = qsa_fp8_x && q_is_fp8 && ((2u * H * D) <= eng->max_linear_K);
     }
@@ -5805,7 +5890,8 @@ static bool run_qsa_block_ragged(
                 kv_nvfp4, kbs, vbs, s_pos3d, s_delta);
         } else {
             launch_qsa_attn_prep(
-                kv_fp8, eng->d_q + toff * H * D, eng->d_gate + toff * H * D,
+                kv_fp8, cache_only ? nullptr : (eng->d_q + toff * H * D),
+                cache_only ? nullptr : (eng->d_gate + toff * H * D),
                 kc, vc, ks, vs, eng->d_iqn + toff * Hi * Di, ikc,
                 eng->d_qg + toff * 2u * H * D, eng->d_kp + toff * Hkv * D, eng->d_vp + toff * Hkv * D,
                 eng->d_iqk + toff * iqk_dim,
@@ -5821,6 +5907,8 @@ static bool run_qsa_block_ragged(
             s_bk_pos3d, s_delta);
         CUDA_CHECK(cudaGetLastError());
     }
+
+    if (cache_only) return true;
 
     /* 3. Pass B: Per-sequence Indexer Score/Select + Flash-QSA Attention (zero edits to kernels_qsa.cu!) */
     int32_t* mq4_sel_blocks = q_raw_done ? eng->d_sel_tokens : nullptr;
@@ -6081,7 +6169,8 @@ static bool enqueue_trunk_forward_ragged(
     const uint32_t* d_vis_scatter_rows = nullptr,
     uint32_t n_vis_rows = 0u,
     const int32_t* const* seq_d_pos3d = nullptr,
-    const int32_t* const* seq_d_bk_pos3d = nullptr)
+    const int32_t* const* seq_d_bk_pos3d = nullptr,
+    bool allow_l39_tail_skip = false)
 {
     const uint32_t T      = plan.T_tot;
     const uint32_t E      = eng->cfg.hidden_size;
@@ -6132,6 +6221,7 @@ static bool enqueue_trunk_forward_ragged(
     }
 
     bool r_bf16_active = false;
+    bool l39_tail_skipped = false;
     bool next_attn_hc_fused = false;
     bool next_attn_hc_done  = false;
     HcMixFusedOut next_attn_hc_saved{};
@@ -6211,6 +6301,103 @@ static bool enqueue_trunk_forward_ragged(
         const float* blk_w_scales = nullptr;
 
         if (lw.is_full_attn) {
+            const bool l39_is_df_tap =
+                record_df_taps && eng->d_dflash2_taps != nullptr &&
+                il < eng->dflash2_tap_slot.size() && eng->dflash2_tap_slot[il] >= 0;
+            bool fin_rows_ok = true;
+            for (uint32_t fi = 1u; fi < n_fin; ++fi) {
+                if (fin_row_indices[fi] <= fin_row_indices[fi - 1u]) {
+                    fin_rows_ok = false;
+                    break;
+                }
+            }
+            const bool do_l39_tail_skip =
+                l39_tail_skip_enabled() &&
+                allow_l39_tail_skip &&
+                (il + 1u == eng->cfg.num_layers) &&
+                (eng->cfg.num_layers >= 8u) && (E == 2048u) &&
+                (T >= 512u) &&
+                !need_full_R_f32 && !l39_is_df_tap &&
+                (seq_d_pos3d == nullptr) && (seq_d_bk_pos3d == nullptr) &&
+                fin_rows_ok;
+
+            if (do_l39_tail_skip) {
+                /* Final layer (L39) ragged non-final token tail skip:
+                 * 1. Populate L39 KV cache + block keys for ALL packed T tokens (cache_only=true).
+                 * 2. Run L39 QSA attention + o_proj + mlp_hc + MoE ONLY for the n_fin finishing rows! */
+                if (!run_qsa_block_ragged(eng, il, lw.qsa, plan,
+                                          nullptr, nullptr,
+                                          attn_hc_out.fp8_ready, attn_hc_out.bf16_ready,
+                                          nullptr, nullptr, /*cache_only=*/true)) return false;
+
+                const bool paged = eng->opts.paged_kv;
+                for (uint32_t fi = 0u; fi < n_fin; ++fi) {
+                    const uint32_t fin_row = fin_row_indices[fi];
+                    const uint32_t s       = fin_sess[fi];
+                    const RaggedPrefillSeq* sq_ptr = nullptr;
+                    for (uint32_t si = 0u; si < plan.n_seqs; ++si) {
+                        if (plan.seqs[si].sess == s &&
+                            plan.seqs[si].tok_offset + plan.seqs[si].tok_len - 1u == fin_row) {
+                            sq_ptr = &plan.seqs[si];
+                            break;
+                        }
+                    }
+                    if (!sq_ptr) return false;
+                    const uint32_t pos_last = sq_ptr->pos0 + sq_ptr->tok_len - 1u;
+                    float* R_fin_f32 = eng->d_R + (uint64_t)fin_row * hc_dim;
+                    if (attn_hc_out.bf16_ready) {
+                        launch_bf16_to_f32(eng->d_mixed, eng->d_x_bf16 + (uint64_t)fin_row * E, E, eng->stream);
+                        CUDA_CHECK(cudaGetLastError());
+                    } else if (fin_row != 0u) {
+                        CUDA_CHECK(cudaMemcpyAsync(eng->d_mixed, eng->d_mixed + (uint64_t)fin_row * E,
+                                                   (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                    }
+                    if (r_bf16_active) {
+                        launch_bf16_to_f32(R_fin_f32, eng->d_R_bf16 + (uint64_t)fin_row * hc_dim, hc_dim, eng->stream);
+                        CUDA_CHECK(cudaGetLastError());
+                    }
+                    if (fin_row != 0u) {
+                        CUDA_CHECK(cudaMemcpyAsync(eng->d_inj, eng->d_inj + (uint64_t)fin_row * hc,
+                                                   (size_t)hc * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+                    }
+
+                    const int32_t* pt = paged ? (eng->d_page_tables + (uint64_t)s * eng->max_pages_per_seq) : nullptr;
+                    void*  kc  = paged ? eng->d_k_cache[il] : ((uint8_t*)eng->d_k_cache[il] + (uint64_t)s * eng->kv_cache_stride_b);
+                    void*  vc  = paged ? eng->d_v_cache[il] : ((uint8_t*)eng->d_v_cache[il] + (uint64_t)s * eng->kv_cache_stride_b);
+                    float* ks  = eng->d_k_scale[il] ? (paged ? eng->d_k_scale[il] : (eng->d_k_scale[il] + (uint64_t)s * eng->kv_scale_stride)) : nullptr;
+                    float* vs  = eng->d_v_scale[il] ? (paged ? eng->d_v_scale[il] : (eng->d_v_scale[il] + (uint64_t)s * eng->kv_scale_stride)) : nullptr;
+                    uint8_t* kbs = eng->d_k_bscale[il] ? (paged ? eng->d_k_bscale[il] : (eng->d_k_bscale[il] + (uint64_t)s * eng->kv_bscale_stride)) : nullptr;
+                    uint8_t* vbs = eng->d_v_bscale[il] ? (paged ? eng->d_v_bscale[il] : (eng->d_v_bscale[il] + (uint64_t)s * eng->kv_bscale_stride)) : nullptr;
+                    float* ikc = eng->d_ik_cache[il] + (uint64_t)s * eng->ik_cache_stride;
+                    void*  bk  = paged ? eng->d_block_key[il] : ((uint8_t*)eng->d_block_key[il] + (uint64_t)s * eng->bk_stride_b);
+                    float* bks = eng->d_block_key_scale[il] ? (paged ? eng->d_block_key_scale[il] : (eng->d_block_key_scale[il] + (uint64_t)s * eng->bk_scale_stride)) : nullptr;
+
+                    if (!run_qsa_block(eng, lw.qsa, kc, vc, ks, vs, ikc, bk, bks,
+                                       pos_last, 1u, nullptr, /*cache_only=*/false, nullptr,
+                                       nullptr, nullptr,
+                                       false, false, pt, kbs, vbs,
+                                       il, nullptr, nullptr, nullptr,
+                                       nullptr, nullptr, sq_ptr->rope_delta)) return false;
+
+                    const SteerLaunchCtx attn_sc_i = make_steer_ctx(eng, il, 1u, nullptr, 0u, s, steer_on);
+                    launch_hc_combine_and_norm(
+                        R_fin_f32, eng->d_xn, eng->d_blk, eng->d_inj, lw.mlp_hc.hc_norm,
+                        E, hc, 1u, eng->cfg.rms_norm_eps, eng->stream,
+                        attn_sc_i.bank ? &attn_sc_i : nullptr);
+                    CUDA_CHECK(cudaGetLastError());
+                    if (!run_hc_mix(eng, lw.mlp_hc, R_fin_f32, 1u, true, true, false, false)) return false;
+                    if (!run_moe_block(eng, R_fin_f32, lw.moe, 1u)) return false;
+
+                    const SteerLaunchCtx ffn_sc_i = make_steer_ctx(eng, il, 0u, nullptr, 0u, s, steer_on);
+                    if (ffn_sc_i.bank != nullptr) {
+                        launch_steer_apply_hc(false, R_fin_f32, E, hc, 1u, ffn_sc_i, eng->stream);
+                        CUDA_CHECK(cudaGetLastError());
+                    }
+                }
+                l39_tail_skipped = true;
+                continue;
+            }
+
             if (!run_qsa_block_ragged(eng, il, lw.qsa, plan,
                                       fuse_mlp_hc ? &blk_mode : nullptr,
                                       fuse_mlp_hc ? &blk_w_scales : nullptr,
@@ -6296,11 +6483,12 @@ static bool enqueue_trunk_forward_ragged(
             next_attn_hc_saved.want_bf16 = true;
             next_attn_hc_saved.write_f32 = false;
         }
+        const uint32_t moe_1t_layer = ((il + 1u) < eng->cfg.num_layers) ? il : 0xFFFFFFFFu;
         if (!run_moe_block(eng, R_cur, lw.moe, T, next_hc, &next_attn_hc_fused,
                            mlp_hc_out.fp8_ready, mlp_hc_out.bf16_ready,
                            mlp_hc_out.nvfp4_ready, mlp_hc_out.sh_gate_ready, r_bf16_active,
                            next_can_tile ? &next_attn_hc_saved : nullptr,
-                           next_can_tile ? &next_attn_hc_done  : nullptr)) return false;
+                           next_can_tile ? &next_attn_hc_done  : nullptr, moe_1t_layer)) return false;
         if (ffn_steer_standalone) {
             launch_steer_apply_hc(r_bf16_active, R_cur, E, hc, T, ffn_sc, eng->stream);
             CUDA_CHECK(cudaGetLastError());
@@ -6317,8 +6505,10 @@ static bool enqueue_trunk_forward_ragged(
         }
     }
 
-    void* R_final_src = r_bf16_active ? (void*)eng->d_R_bf16 : (void*)eng->d_R;
-    if (r_bf16_active && need_full_R_f32) {
+    void* R_final_src = (l39_tail_skipped || !r_bf16_active) ? (void*)eng->d_R : (void*)eng->d_R_bf16;
+    if (l39_tail_skipped) {
+        r_bf16_active = false;
+    } else if (r_bf16_active && need_full_R_f32) {
         launch_bf16_to_f32(eng->d_R, eng->d_R_bf16, (uint64_t)T * hc_dim, eng->stream);
         CUDA_CHECK(cudaGetLastError());
         R_final_src = (void*)eng->d_R;
@@ -10838,7 +11028,7 @@ bool qwen4_engine_forward_tokens(Qwen4Engine* eng,
                                    want_logits, all_rows, false,
                                    false, nullptr, 0u, false, false, true, false, nullptr, nullptr,
                                    steer_prefill, nullptr, nullptr, 0u, nullptr, nullptr,
-                                   eng->session_mrope_delta[0])) {
+                                   eng->session_mrope_delta[0], false, !all_rows)) {
             ple_disk_prefill_disarm(eng);
             return false;
         }
@@ -12025,11 +12215,13 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
         CUDA_CHECK(cudaMemcpyAsync(eng->d_tokens, prompt_tokens.data() + off,
                                    chunk * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
         const bool rec_df_taps = use_dflash2 && (off + chunk > df_keep_from);
+        const bool l39_tail_ok = !want_eval_dump && !use_mtp && !use_mtp_fallback;
         if (!enqueue_trunk_forward(eng, eng->pos, chunk, eng->d_tokens, nullptr,
                                    trunk_compute_last_head, false, false,
                                    !need_final_prefill_logits && eng->pruned_ready,
                                    nullptr, 0u, false, rec_df_taps, true, false, nullptr, nullptr,
-                                   steer_prefill)) {
+                                   steer_prefill, nullptr, nullptr, 0u, nullptr, nullptr, 0,
+                                   false, l39_tail_ok)) {
             ple_disk_prefill_disarm(eng);
             if (dump_fp) fclose(dump_fp);
             return false;
@@ -12317,9 +12509,11 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
     const double td0 = now_sec();
     if (use_df_loop) {
         /* DFlash2 Block-8 Parallel Drafter + SuffixIndex Hybrid speculative decode loop */
-        const uint32_t suffix_thresh = (eng->opts.suffix_min_match > 0u)
-                                       ? eng->opts.suffix_min_match
-                                       : (use_dflash2 ? 8u : 4u);
+        const int  suffix_thresh = (eng->opts.suffix_min_match > 0u)
+                                   ? (int)eng->opts.suffix_min_match
+                                   : suffix_env_min_match(use_dflash2 ? 8 : 4);
+        const int  min_suf_cnt   = use_dflash2 ? suffix_env_min_cnt(6) : 1;
+        const bool copy_skip_on  = suffix_env_copy_skip();
         if (use_suffix) {
             eng->suffix_index.append_one((int)eng->pos, cur_tok);
         }
@@ -12374,10 +12568,8 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
             SuffixMatch sm{};
             bool suffix_hit = false;
             if (use_suffix && suf_kd_cap > 0u) {
-                sm = eng->suffix_index.lookup((int)suf_kd_cap);
-                const int min_suf_cnt = use_dflash2 ? std::min<int>(6, (int)suf_kd_cap) : 1;
-                const bool ext_burst = use_tree && (sm.count >= 8 && sm.match_len >= 10);
-                if (ext_burst || (sm.count >= min_suf_cnt && (uint32_t)sm.match_len >= suffix_thresh)) {
+                sm = eng->suffix_index.lookup_adaptive((int)suf_kd_cap, suffix_thresh, min_suf_cnt, use_tree, use_dflash2);
+                if (sm.count > 0) {
                     suffix_hit = true;
                 }
             }
@@ -12486,7 +12678,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                 const uint32_t tree_kd_max = use_chain ? suf_kd_cap : kd_max;
                 if (eng->opts.use_cuda_graph && (eng->df_tree_switch_graph_captured || use_tree_per_t_graph)) {
                     const uint32_t cur_ev = draft_ev_idx;
-                    if (!suffix_hit && !draft_precomputed) {
+                    if (use_dflash2 && (!suffix_hit || !copy_skip_on) && !draft_precomputed) {
                         if (stats && eng->ev_df_draft_start[cur_ev] && eng->ev_df_draft_end[cur_ev]) {
                             CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_start[cur_ev], eng->stream));
                             draft_ev_valid[cur_ev] = true;
@@ -12612,9 +12804,8 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                         const uint32_t next_suf_cap = std::min<uint32_t>({
                             DFLASH2_MAX_TREE - 1u, tree_T_cap > 0u ? (tree_T_cap - 1u) : 0u,
                             next_rem > 0u ? next_rem - 1u : 0u, next_room > 0u ? next_room - 1u : 0u});
-                        const int next_min_cnt = std::min<int>(6, (int)next_suf_cap);
-                        const bool next_suf_hit = use_suffix && next_suf_cap > 0u &&
-                            eng->suffix_index.has_confident_match((int)next_suf_cap, next_min_cnt, (int)suffix_thresh, use_tree);
+                        const bool next_suf_hit = use_suffix && copy_skip_on && next_suf_cap > 0u &&
+                            eng->suffix_index.has_adaptive_match((int)next_suf_cap, suffix_thresh, min_suf_cnt, use_tree, use_dflash2);
                         const uint32_t next_ev = cur_ev ^ 1u;
                         if (!next_suf_hit && stats && eng->ev_df_draft_start[next_ev] && eng->ev_df_draft_end[next_ev]) {
                             CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_start[next_ev], eng->stream));
@@ -12632,11 +12823,13 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                             draft_ev_idx = next_ev;
                         }
                     } else if (suffix_hit) {
-                        if (!dflash2_commit_taps(eng->dflash2, eng->d_dflash2_taps, n_acc + 1u, (int64_t)pos0, eng->stream)) {
-                            if (dump_fp) fclose(dump_fp);
-                            return false;
+                        if (use_dflash2) {
+                            if (!dflash2_commit_taps(eng->dflash2, eng->d_dflash2_taps, n_acc + 1u, (int64_t)pos0, eng->stream)) {
+                                if (dump_fp) fclose(dump_fp);
+                                return false;
+                            }
+                            dflash2_observe_tokens_session(eng->dflash2, 0u, eng->d_df_tvst->accepted_tokens, n_acc + 1u, eng->stream);
                         }
-                        dflash2_observe_tokens_session(eng->dflash2, 0u, eng->d_df_tvst->accepted_tokens, n_acc + 1u, eng->stream);
                     } else {
                         if (!dflash2_commit_taps_tree_from_vst_and_prep(
                                 eng->dflash2, eng->d_df_tvst, eng->d_dflash2_taps, eng->stream)) {
@@ -12651,7 +12844,7 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
                     draft_ev_valid[0] = false;
                     draft_ev_valid[1] = false;
                     bool timed_draft_t = false;
-                    if (!suffix_hit) {
+                    if (use_dflash2 && (!suffix_hit || !copy_skip_on)) {
                         if (stats && eng->ev_df_draft_start[0] && eng->ev_df_draft_end[0]) {
                             CUDA_CHECK(cudaEventRecord(eng->ev_df_draft_start[0], eng->stream));
                             timed_draft_t = true;
@@ -13660,7 +13853,7 @@ bool qwen4_engine_prefill_session(Qwen4Engine* eng,
                                    !need_full_logits && eng->pruned_ready, nullptr, sess, false, rec_df_taps,
                                    true, false, nullptr, nullptr, steer_prefill,
                                    nullptr, nullptr, 0u, nullptr, nullptr,
-                                   eng->session_mrope_delta[sess])) {
+                                   eng->session_mrope_delta[sess], false, !warm_mtp)) {
             ple_disk_prefill_disarm(eng);
             return false;
         }
@@ -13918,7 +14111,7 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
         if (!enqueue_trunk_forward_ragged(
                 eng, plan, eng->d_tokens, n_fin, fin_rows, fin_sess,
                 need_head_prefill, need_full_logits_prefill, any_warm_mtp, &r_f32_ready, any_warm_df,
-                steer_prefill)) {
+                steer_prefill, nullptr, nullptr, 0u, nullptr, nullptr, !any_warm_mtp)) {
             ple_disk_prefill_disarm(eng);
             return false;
         }
@@ -14746,6 +14939,7 @@ bool     qwen4_engine_has_batch_dflash2(const Qwen4Engine* eng) {
            (eng->dflash2 != nullptr || eng->opts.suffix_spec);
 }
 uint32_t qwen4_engine_batch_dflash2_cap(const Qwen4Engine* eng) { return qwen4_engine_has_batch_dflash2(eng) ? eng->df_batch_cap : 0u; }
+uint32_t qwen4_engine_max_block_spec_emit(const Qwen4Engine* eng) { return eng ? DFLASH2_MAX_TREE : 0u; }
 bool     qwen4_engine_is_gdn_state_bf16(const Qwen4Engine* eng) { return eng ? eng->opts.gdn_state_bf16 : false; }
 bool     qwen4_engine_has_suffix_spec(const Qwen4Engine* eng)   { return eng && eng->opts.suffix_spec && eng->df_verify_ready; }
 bool     qwen4_engine_has_mtp(const Qwen4Engine* eng)           { return eng && eng->mtp.present && eng->opts.mtp_depth > 0u && eng->d_mtp_k_cache != nullptr; }
@@ -16530,7 +16724,7 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
                                    is_greedy && eng->pruned_ready, nullptr, sess, false, rec_df,
                                    true, true, &r_is_bf16, nullptr, steer_prefill,
                                    nullptr, nullptr, 0u, nullptr, nullptr,
-                                   eng->session_mrope_delta[sess])) {
+                                   eng->session_mrope_delta[sess], false, !use_mtp)) {
             ple_disk_prefill_disarm(eng);
             cudaStreamSynchronize(eng->stream);
             return false;
@@ -17367,7 +17561,7 @@ bool qwen4_engine_prefill_multimodal(Qwen4Engine* eng,
                                    (packed_vis_rows > 0u) ? eng->d_vis_scatter_rows : nullptr,
                                    packed_vis_rows,
                                    d_chunk_pos3d, d_chunk_bk_pos3d,
-                                   eng->session_mrope_delta[sess])) {
+                                   eng->session_mrope_delta[sess], false, !use_mtp)) {
             ple_disk_prefill_disarm(eng);
             cudaStreamSynchronize(eng->stream);
             return false;
@@ -17802,7 +17996,8 @@ bool qwen4_engine_prefill_ragged_chunks_mm(Qwen4Engine* eng,
             (packed_vis_rows > 0u) ? eng->d_vis_scatter_rows : nullptr,
             packed_vis_rows,
             any_vision ? seq_d_pos3d : nullptr,
-            any_vision ? seq_d_bk_pos3d : nullptr)) {
+            any_vision ? seq_d_bk_pos3d : nullptr,
+            !any_mtp)) {
         ple_disk_prefill_disarm(eng);
         return false;
     }
@@ -22299,7 +22494,11 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
         const uint32_t df_max = (eng->opts.dflash2_max_draft > 0u && eng->opts.dflash2_max_draft < df_cfg)
                                 ? eng->opts.dflash2_max_draft : df_cfg;
         const uint32_t kd_max = std::min({df_max, max_emit - 1u, room - 1u});
-        const uint32_t sf_thresh = (eng->opts.suffix_min_match > 0u) ? eng->opts.suffix_min_match : (use_df ? 8u : 4u);
+        const int  sf_thresh    = (eng->opts.suffix_min_match > 0u)
+                                  ? (int)eng->opts.suffix_min_match
+                                  : suffix_env_min_match(use_df ? 8 : 4);
+        const int  min_suf_cnt  = use_df ? suffix_env_min_cnt(6) : 1;
+        const bool copy_skip_on = suffix_env_copy_skip();
         const bool want_tree = is_greedy && eng->d_df_tvst != nullptr && eng->d_df_tree_sw_in != nullptr &&
                                (use_df ? qwen4_engine_has_dflash2_tree(eng)
                                        : (use_sf && eng->opts.dflash2_tree_cap != 0));
@@ -22320,10 +22519,8 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
         SuffixMatch sm{};
         bool suffix_hit = false;
         if (use_sf && suf_kd_cap > 0u) {
-            sm = eng->suffix_index.lookup((int)suf_kd_cap);
-            const int min_suf_cnt = use_df ? std::min<int>(6, (int)suf_kd_cap) : 1;
-            const bool ext_burst = want_tree && (sm.count >= 8 && sm.match_len >= 10);
-            if (ext_burst || (sm.count >= min_suf_cnt && (uint32_t)sm.match_len >= sf_thresh)) suffix_hit = true;
+            sm = eng->suffix_index.lookup_adaptive((int)suf_kd_cap, sf_thresh, min_suf_cnt, want_tree, use_df);
+            if (sm.count > 0) suffix_hit = true;
         }
         if (suffix_hit || use_df) {
             const uint32_t pos0   = eng->pos;
@@ -22379,14 +22576,14 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                     const bool     use_chain  = use_df && dflash2_chain_enabled(eng->dflash2) &&
                                                 eng->opts.dflash2_max_draft == 0u;
                     const uint32_t tree_kd_max = use_chain ? suf_kd_cap : kd_max;
-                    const bool have_precomp   = !suffix_hit &&
+                    const bool have_precomp   = (!suffix_hit || !copy_skip_on) &&
                                                 eng->df_slot0_draft_precomputed &&
                                                 !eng->df_slot0_draft_lev_active &&
                                                 eng->df_slot0_draft_pos == pos0 &&
                                                 eng->df_slot0_draft_anchor == cur_tok;
                     eng->df_slot0_draft_precomputed = false;
                     eng->df_slot0_draft_lev_active  = false;
-                    if (!suffix_hit && !have_precomp) {
+                    if (use_df && (!suffix_hit || !copy_skip_on) && !have_precomp) {
                         if (!dflash2_propose(eng->dflash2, cur_tok, (int64_t)pos0, eng->stream, use_chain)) return false;
                     }
 
@@ -22515,9 +22712,8 @@ bool qwen4_engine_spec_step_slot0(Qwen4Engine* eng,
                             ? std::min<uint32_t>({DFLASH2_MAX_TREE - 1u, tree_T_cap > 0u ? (tree_T_cap - 1u) : 0u,
                                                   next_rem - 1u, next_room - 1u})
                             : 0u;
-                        const int next_min_cnt = std::min<int>(6, (int)next_suf_cap);
-                        const bool next_suf_hit = use_sf && next_suf_cap > 0u &&
-                            eng->suffix_index.has_confident_match((int)next_suf_cap, next_min_cnt, (int)sf_thresh, want_tree);
+                        const bool next_suf_hit = use_sf && copy_skip_on && next_suf_cap > 0u &&
+                            eng->suffix_index.has_adaptive_match((int)next_suf_cap, sf_thresh, min_suf_cnt, want_tree, use_df);
                         const bool skip_draft = hit_eos || next_rem <= 1u || next_room <= 1u || next_suf_hit;
                         if (!dflash2_launch_draft_only_if_needed(eng->dflash2, skip_draft, eng->stream)) {
                             return false;
@@ -23677,7 +23873,15 @@ bool qwen4_engine_dump_dflash2_taps(
                     /*keep_r_bf16=*/true,
                     /*out_r_is_bf16=*/nullptr,
                     /*df_tvst=*/nullptr,
-                    /*allow_steer=*/steer_prefill)) {
+                    /*allow_steer=*/steer_prefill,
+                    /*d_vis_emb=*/nullptr,
+                    /*d_vis_scatter_rows=*/nullptr,
+                    /*n_vis_rows=*/0u,
+                    /*d_pos3d=*/nullptr,
+                    /*d_bk_pos3d=*/nullptr,
+                    /*rope_delta=*/0,
+                    /*df_lazy_gdn=*/false,
+                    /*allow_l39_tail_skip=*/true)) {
                 return false;
             }
 

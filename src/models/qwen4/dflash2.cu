@@ -1225,22 +1225,26 @@ static __device__ __constant__ float kDf2BatchCostLeg_Fp32[2][DFLASH2_MAX_BATCH_
     {19.20f, 25.20f, 27.10f, 31.80f, 34.80f, 37.90f, 40.00f, 42.60f, 44.00f, 45.40f, 46.80f, 48.20f, 49.60f, 51.00f, 52.40f}
 };
 static __device__ __constant__ float kDf2TreeCostPost24B[2][DFLASH2_MAX_TREE] = {
-    /* [0]=FP32-GDN, [1]=BF16-GDN: Sprint 26B exact nsys-measured GB10 VerBusy(T) curve (65ed1e4d):
-     * T=1: 12.2, T=5: 19.3, T=8: 22.5, T=14: 30.7, T=16: 34.7, T=18: 38.0, T=20: 41.3, T=24: 47.9 ms */
+    /* [0]=FP32-GDN, [1]=BF16-GDN: Sprint 26B/27C exact nsys-measured GB10 VerBusy(T) curve:
+     * BF16: T=1: 12.2, T=5: 19.3, T=8: 22.5, T=14: 30.7, T=16: 34.7, T=18: 38.0, T=20: 41.3, T=24: 47.9, T=28: 54.5, T=32: 61.0 ms */
     {12.65f, 15.90f, 17.75f, 18.90f, 19.95f, 21.10f, 22.20f, 23.30f,
      24.70f, 26.10f, 27.50f, 28.95f, 30.35f, 31.80f, 33.85f, 35.90f,
-     37.60f, 39.30f, 41.00f, 42.70f, 44.40f, 46.10f, 47.80f, 49.50f},
+     37.60f, 39.30f, 41.00f, 42.70f, 44.40f, 46.10f, 47.80f, 49.50f,
+     51.20f, 52.90f, 54.60f, 56.30f, 57.98f, 59.65f, 61.33f, 63.00f},
     {12.20f, 15.40f, 17.20f, 18.30f, 19.30f, 20.40f, 21.45f, 22.50f,
      23.85f, 25.20f, 26.55f, 27.95f, 29.30f, 30.70f, 32.70f, 34.70f,
-     36.35f, 38.00f, 39.65f, 41.30f, 42.95f, 44.60f, 46.25f, 47.90f}
+     36.35f, 38.00f, 39.65f, 41.30f, 42.95f, 44.60f, 46.25f, 47.90f,
+     49.55f, 51.20f, 52.85f, 54.50f, 56.12f, 57.75f, 59.38f, 61.00f}
 };
 static __device__ __constant__ float kDf2TreeCostLeg[2][DFLASH2_MAX_TREE] = {
     {14.00f, 18.45f, 21.40f, 21.50f, 22.10f, 23.50f, 24.30f, 25.05f,
      26.40f, 27.20f, 27.90f, 28.60f, 29.25f, 29.90f, 30.55f, 31.20f,
-     31.85f, 32.50f, 33.15f, 33.80f, 34.45f, 35.10f, 35.75f, 36.40f},
+     31.85f, 32.50f, 33.15f, 33.80f, 34.45f, 35.10f, 35.75f, 36.40f,
+     37.05f, 37.70f, 38.35f, 39.00f, 39.65f, 40.30f, 40.95f, 41.60f},
     {13.55f, 17.87f, 20.82f, 20.87f, 21.40f, 22.77f, 23.55f, 24.25f,
      25.55f, 26.35f, 27.02f, 27.70f, 28.35f, 29.00f, 29.65f, 30.30f,
-     30.95f, 31.60f, 32.25f, 32.90f, 33.55f, 34.20f, 34.85f, 35.50f}
+     30.95f, 31.60f, 32.25f, 32.90f, 33.55f, 34.20f, 34.85f, 35.50f,
+     36.15f, 36.80f, 37.45f, 38.10f, 38.75f, 39.40f, 40.05f, 40.70f}
 };
 
 static __device__ __forceinline__ float df2_batch_cost_ms_dev(
@@ -6300,7 +6304,7 @@ static __device__ __forceinline__ uint32_t dflash2_chain3_gate_eval(
             for (uint32_t i = 0u; i < 14u; ++i) {
                 params->chain_block_ids[1u + i] = params->draft_tokens[i];
             }
-            for (uint32_t i = 15u; i < DFLASH2_MAX_TREE; ++i) {
+            for (uint32_t i = 15u; i < 22u; ++i) {
                 params->chain_block_ids[i] = mask_token_id;
             }
             trig = 1u;
@@ -8461,7 +8465,7 @@ static __device__ __forceinline__ void df2_tree_write_kv_nvfp4_warp(
     }
 }
 
-/* Shared GPU-side optimal tree selection & topological layout (used by BOTH sparse 15-branch SWITCH graph and eager mode!) */
+/* Shared GPU-side optimal tree selection & topological layout (used by BOTH sparse 17-branch SWITCH graph and eager mode!) */
 static __device__ uint32_t dflash2_tree_select_prep_common(
     DFlash2TreeVerifyState* __restrict__ tvst,
     const DFlash2DeviceParams* __restrict__ params,
@@ -8495,7 +8499,7 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
         }
     };
 
-    /* Extended SuffixIndex linear burst mode (kd <= 23 inside sparse 14-branch SWITCH graph!) */
+    /* Extended SuffixIndex linear burst mode (kd <= 31 inside sparse 17-branch SWITCH graph!) */
     if (sw_in->suffix_kd > 0u) {
         const uint32_t skd = min(sw_in->suffix_kd, min(DFLASH2_MAX_TREE - 1u, t_max - 1u));
         const uint32_t row = skd + 1u;

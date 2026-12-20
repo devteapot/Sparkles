@@ -138,7 +138,8 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     cudaStream_t         stream,
     bool                 sort_tiles_desc = false,
     bool                 skip_bf16_cast  = false,
-    float**              out_acc_f32     = nullptr);
+    float**              out_acc_f32     = nullptr,
+    uint32_t             layer_idx       = 0xFFFFFFFFu);
 
 /* Fused BF16 or FP32 pre-reduced routed MoE + shared expert + HC residual combine (+ optional next Attn-HC).
  * Drop-in companion to `launch_nvfp4_moe_prefill_2term_qwen4` matching `launch_moe_reduce_hc_prefill`. */
