@@ -3,7 +3,8 @@
 
 Modeled on antirez/ds4's `ds4_test --logprob-vectors` / `--local-golden-vectors`.
 Supports Qwen4-35B-A3B (`build/qwen4_engine`), Inkling-2-Mini
-(`build/inkling2_engine`), and Mistral 5 (`build/m5_engine`).
+(`build/inkling2_engine`), Mistral 5 (`build/m5_engine`), and Muse-Glimmer
+(`build/glimmer_engine`).
 
 Modes:
   1. Pure-CPU self-test (no model or GPU required):
@@ -36,7 +37,7 @@ import tempfile
 from typing import Any
 
 SCHEMA_VERSION = 1
-SUPPORTED_ARCHES = ("qwen4", "inkling2", "m5")
+SUPPORTED_ARCHES = ("qwen4", "inkling2", "m5", "glimmer")
 
 # Curated deterministic 4-prompt probe covering factual/prose, code, math, and JSON.
 CURATED_PROMPTS: list[dict[str, str]] = [
@@ -105,7 +106,7 @@ def default_engine_path(arch: str) -> Path:
 
 
 def render_prompt_for_arch(prompt: str, arch: str, raw_prompt: bool = False) -> str:
-    """Render a deterministic non-thinking chat prompt for Qwen4, Inkling-2-Mini, or Mistral 5."""
+    """Render a deterministic non-thinking chat prompt for Qwen4, Inkling-2-Mini, Mistral 5, or Muse-Glimmer."""
     if raw_prompt:
         return prompt
     if arch == "qwen4":
@@ -123,6 +124,22 @@ def render_prompt_for_arch(prompt: str, arch: str, raw_prompt: bool = False) -> 
     if arch == "m5":
         # Matches M5Tokenizer::apply_chat_template(..., enable_thinking=0 / reasoning_effort="off") (Mistral v15 Tekken)
         return f"<s>[INST]{prompt}[/INST]"
+    if arch == "glimmer":
+        # Matches GlimmerTokenizer::apply_chat_template(..., enable_thinking=0 / reasoning_effort="off")
+        esc = prompt.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+        return (
+            "<|begin_of_text|><|start|>system<|message|>"
+            "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+            "Knowledge cutoff: 2026-02-28.\n\n"
+            "Reasoning strength: 8.\n\n"
+            "Use the appropriate recipient for each message:\n\n"
+            '- "self": private reasoning and tool planning.\n'
+            '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n'
+            '- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n\n'
+            '# Valid recipients: "self", "commentary", "user".<|eot|>'
+            f"<|start|>user<|message|>{esc}<|eot|>"
+            "<|start|>assistant to=user<|message|>"
+        )
     raise ValueError(f"Unsupported arch: {arch}")
 
 
@@ -449,7 +466,7 @@ def build_engine_command(
     top_k: int,
     extra_args: list[str] | None = None,
 ) -> list[str]:
-    """Construct exact CLI invocation for qwen4_engine, inkling2_engine, or m5_engine."""
+    """Construct exact CLI invocation for qwen4_engine, inkling2_engine, m5_engine, or glimmer_engine."""
     if arch not in SUPPORTED_ARCHES:
         raise ValueError(f"Unsupported arch: {arch}")
     cmd = [
@@ -1016,17 +1033,29 @@ def run_self_test() -> int:
     check("inkling2_template", "Thinking effort level: 0.0" in i_ren and "<|message_user|><|content_text|>Hello<|end_message|>" in i_ren, i_ren)
     m5_ren = render_prompt_for_arch("Hello", "m5", raw_prompt=False)
     check("m5_template", m5_ren == "<s>[INST]Hello[/INST]", m5_ren)
+    g_ren = render_prompt_for_arch("Hello", "glimmer", raw_prompt=False)
+    check(
+        "glimmer_template",
+        g_ren.startswith("<|begin_of_text|><|start|>system<|message|>")
+        and "Reasoning strength: 8." in g_ren
+        and "<|start|>user<|message|>Hello<|eot|><|start|>assistant to=user<|message|>" in g_ren,
+        g_ren,
+    )
     check("raw_template", render_prompt_for_arch("Hello", "qwen4", raw_prompt=True) == "Hello")
     check("m5_raw_template", render_prompt_for_arch("Hello", "m5", raw_prompt=True) == "Hello")
+    check("glimmer_raw_template", render_prompt_for_arch("Hello", "glimmer", raw_prompt=True) == "Hello")
 
     # 3. CLI command builder & engine path for all architectures
     check("m5_default_engine", default_engine_path("m5") == Path("build") / "m5_engine")
+    check("glimmer_default_engine", default_engine_path("glimmer") == Path("build") / "glimmer_engine")
     q_cmd = build_engine_command("build/qwen4_engine", "qwen4", "m.q4gb10", "p.ids", "lp.json", 32, 20, ["--kv-nvfp4"])
     check("qwen4_cmd", "--dump-logprobs" in q_cmd and "--logprobs-top-k" in q_cmd and "--kv-nvfp4" in q_cmd, str(q_cmd))
     i_cmd = build_engine_command("build/inkling2_engine", "inkling2", "models/Inkling-2-Mini", "p.ids", "lp.json", 32, 99, ["--dspark-fp8"])
     check("inkling2_cmd_clamp", i_cmd[i_cmd.index("--logprobs-top-k") + 1] == "64", str(i_cmd))
     m5_cmd = build_engine_command("build/m5_engine", "m5", "models/Mistral-5-Nano", "p.ids", "lp.json", 32, 20, ["--kv-fp8", "--no-mtp"])
     check("m5_cmd", m5_cmd[0] == "build/m5_engine" and "--dump-logprobs" in m5_cmd and "--kv-fp8" in m5_cmd and "--no-mtp" in m5_cmd, str(m5_cmd))
+    g_cmd = build_engine_command("build/glimmer_engine", "glimmer", "models/Muse-Glimmer-1.5-30B", "p.ids", "lp.json", 32, 20, ["--no-vision"])
+    check("glimmer_cmd", g_cmd[0] == "build/glimmer_engine" and "--dump-logprobs" in g_cmd and "--no-vision" in g_cmd, str(g_cmd))
 
     # 4. Fixture round-trip save & load (6-decimal rounding)
     ref_steps = [_make_synthetic_step(s, 1000 + s * 100) for s in range(6)]
@@ -1065,6 +1094,12 @@ def run_self_test() -> int:
         save_vector_fixture(m5_vec_p, m5_fixture)
         m5_loaded = load_vector_fixture(m5_vec_p)
         check("fixture_roundtrip_m5_arch", m5_loaded["arch"] == "m5")
+
+        g_fixture = dict(fixture, arch="glimmer", model_name="Muse-Glimmer-1.5-30B", engine_name="glimmer_engine")
+        g_vec_p = Path(td) / "glimmer-local-golden.vec.json"
+        save_vector_fixture(g_vec_p, g_fixture)
+        g_loaded = load_vector_fixture(g_vec_p)
+        check("fixture_roundtrip_glimmer_arch", g_loaded["arch"] == "glimmer")
 
     thresholds = VerifyThresholds()
 
@@ -1358,7 +1393,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--capture", action="store_true", help="Capture golden logprob vectors from engine")
     mode.add_argument("--verify", action="store_true", help="Verify engine output against golden logprob vectors")
 
-    ap.add_argument("--arch", choices=SUPPORTED_ARCHES, default="qwen4", help="Model architecture (qwen4|inkling2|m5)")
+    ap.add_argument("--arch", choices=SUPPORTED_ARCHES, default="qwen4", help="Model architecture (qwen4|inkling2|m5|glimmer)")
     ap.add_argument("--model", type=str, default="", help="Model file (.q4gb10) or directory (Inkling-2-Mini / Mistral-5)")
     ap.add_argument("--engine", type=str, default="", help="Path to engine binary (default: build/<arch>_engine)")
     ap.add_argument("--tokenizer-dir", type=str, default="", help="Tokenizer directory for --capture")
