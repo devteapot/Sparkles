@@ -7873,24 +7873,30 @@ uint32_t mtp_acquire_slot_lane(M5MtpModule* mtp, uint32_t sess) {
 
 bool mtp_ensure_lane_mapped(M5MtpModule* mtp, uint32_t lane, uint32_t end_rel_pos, cudaStream_t st) {
     if (!mtp || end_rel_pos == 0u) return true;
-    const uint32_t clamped = std::min(end_rel_pos, mtp->max_ctx);
-    const size_t   req_tok = (size_t)lane * mtp->max_ctx + clamped;
-    const size_t   kv_b    = req_tok * mtp->head_dim * (mtp->kv_fp8 ? 1u : 2u);
-    if (!mtp->k_slab.ensure_mapped(kv_b, st) || !mtp->v_slab.ensure_mapped(kv_b, st)) {
+    const uint32_t clamped  = std::min(end_rel_pos, mtp->max_ctx);
+    const size_t   base_tok = (size_t)lane * mtp->max_ctx;
+    const size_t   kv_bpt   = (size_t)mtp->head_dim * (mtp->kv_fp8 ? 1u : 2u);
+    if (!mtp->k_slab.ensure_range_mapped(base_tok * kv_bpt, (size_t)clamped * kv_bpt, st) ||
+        !mtp->v_slab.ensure_range_mapped(base_tok * kv_bpt, (size_t)clamped * kv_bpt, st)) {
         return false;
     }
     if (mtp->kv_fp8) {
-        const size_t sc_b = req_tok * (mtp->head_dim >> 5) * sizeof(float);
-        if (!mtp->k_scale_slab.ensure_mapped(sc_b, st) || !mtp->v_scale_slab.ensure_mapped(sc_b, st)) {
+        const size_t sc_bpt = (size_t)(mtp->head_dim >> 5) * sizeof(float);
+        if (!mtp->k_scale_slab.ensure_range_mapped(base_tok * sc_bpt, (size_t)clamped * sc_bpt, st) ||
+            !mtp->v_scale_slab.ensure_range_mapped(base_tok * sc_bpt, (size_t)clamped * sc_bpt, st)) {
             return false;
         }
     }
     if (mtp->has_indexer && mtp->idx_k_cache != nullptr) {
-        const size_t idx_b = req_tok * mtp->idx_head_dim * (mtp->idx_fp8 ? 1u : 2u);
-        if (!mtp->idx_k_slab.ensure_mapped(idx_b, st)) return false;
+        const size_t idx_bpt = (size_t)mtp->idx_head_dim * (mtp->idx_fp8 ? 1u : 2u);
+        if (!mtp->idx_k_slab.ensure_range_mapped(base_tok * idx_bpt, (size_t)clamped * idx_bpt, st)) {
+            return false;
+        }
         if (mtp->idx_fp8) {
-            const size_t idx_sc_b = req_tok * (mtp->idx_head_dim >> 5) * sizeof(float);
-            if (!mtp->idx_k_scale_slab.ensure_mapped(idx_sc_b, st)) return false;
+            const size_t idx_sc_bpt = (size_t)(mtp->idx_head_dim >> 5) * sizeof(float);
+            if (!mtp->idx_k_scale_slab.ensure_range_mapped(base_tok * idx_sc_bpt, (size_t)clamped * idx_sc_bpt, st)) {
+                return false;
+            }
         }
     }
     return true;

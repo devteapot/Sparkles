@@ -3590,6 +3590,15 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
 
             const uint32_t idx_q_stride = (lw.idx_multi_head ? lw.idx_n_heads : 1u) * c.index_head_dim;
             const float attn_scale = 1.0f / std::sqrt((float)c.head_dim);
+
+            /* Strictly phase-disjoint 3-pass attention over the ragged super-batch:
+             *   Pass 1: KV + indexer-K writes for ALL items (consumes d_k_buf/d_v_buf/d_idx_k
+             *           before Branch A2 d_sdsa_scores aliases [attn_keep_end..)).
+             *   Pass 2: SDSA Top-K selection for ALL sparse items into per-item disjoint slices
+             *           of d_sdsa_topk/d_sdsa_counts (in [0..attn_keep_end)), keeping d_sdsa_scores
+             *           disjoint from Branch A1a d_mixer_tmp.
+             *   Pass 3: NoPE MQA prefill for ALL items reading d_q_buf/d_sdsa_topk/d_sdsa_counts
+             *           and writing d_mixer_tmp. */
             for (uint32_t i = 0u; i < n_items; ++i) {
                 const uint32_t s = items[i].sess;
                 const uint32_t L = items[i].tok_len;
@@ -3608,34 +3617,46 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
                     (use_sdsa && eng->idx_fp8) ? eng->idx_k_scale_pools[a] : nullptr,
                     page_table, sp, L,
                     M5_KV_PAGE_TOKENS, c.head_dim, c.index_head_dim, eng->kv_fp8, eng->idx_fp8, st);
+            }
 
-                const bool item_sparse = use_sdsa && (sp + L > c.index_topk);
-                if (item_sparse) {
-                    const uint32_t row_off  = (sp < c.index_topk) ? (c.index_topk - sp) : 0u;
-                    const uint32_t L_sparse = L - row_off;
-                    const uint32_t q_rel    = (off + row_off) - sparse_q_beg;
-                    constexpr size_t kSdsaBudgetBytes = 256ull * 1024ull * 1024ull;
-                    const size_t alloc_stride = ((size_t)eng->opts.max_ctx + 3u) & ~size_t(3u);
-                    const size_t alloc_row_b  = alloc_stride * sizeof(float);
-                    const uint32_t budget_rows = (alloc_row_b > 0u)
-                        ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, kSdsaBudgetBytes / alloc_row_b))
-                        : eng->max_work_tokens;
-                    const uint32_t alloc_rows = std::min<uint32_t>(
-                        eng->max_work_tokens,
-                        std::max<uint32_t>(std::max<uint32_t>(64u, eng->opts.max_batch), budget_rows));
-                    const size_t cap_floats  = (size_t)alloc_rows * alloc_stride;
-                    const size_t step_stride = ((size_t)(sp + L) + 3u) & ~size_t(3u);
+            if (use_sdsa && any_sparse) {
+                constexpr size_t kSdsaBudgetBytes = 256ull * 1024ull * 1024ull;
+                const size_t alloc_stride = ((size_t)eng->opts.max_ctx + 3u) & ~size_t(3u);
+                const size_t alloc_row_b  = alloc_stride * sizeof(float);
+                const uint32_t budget_rows = (alloc_row_b > 0u)
+                    ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, kSdsaBudgetBytes / alloc_row_b))
+                    : eng->max_work_tokens;
+                const uint32_t alloc_rows = std::min<uint32_t>(
+                    eng->max_work_tokens,
+                    std::max<uint32_t>(std::max<uint32_t>(64u, eng->opts.max_batch), budget_rows));
+                const size_t cap_floats = (size_t)alloc_rows * alloc_stride;
+                uint32_t env_max_rows = 0u;
+                if (const char* env = std::getenv("SPARKLES_M5_SDSA_SCORE_MAX_ROWS")) {
+                    if (env[0] != '\0') {
+                        const unsigned long v = std::strtoul(env, nullptr, 10);
+                        if (v > 0ul) env_max_rows = (uint32_t)v;
+                    }
+                }
+
+                for (uint32_t i = 0u; i < n_items; ++i) {
+                    const uint32_t s   = items[i].sess;
+                    const uint32_t L   = items[i].tok_len;
+                    const uint32_t off = offsets[i];
+                    const uint32_t sp  = start_pos[i];
+                    if (sp + L <= c.index_topk) continue;
+
+                    const int32_t* page_table = eng->d_page_tables + (size_t)s * eng->max_pages_per_seq;
+                    const uint32_t row_off    = (sp < c.index_topk) ? (c.index_topk - sp) : 0u;
+                    const uint32_t L_sparse   = L - row_off;
+                    const uint32_t q_rel      = (off + row_off) - sparse_q_beg;
+                    const size_t step_stride  = ((size_t)(sp + L) + 3u) & ~size_t(3u);
                     uint32_t sub_cap = (step_stride > 0u)
                         ? static_cast<uint32_t>(std::min<size_t>((size_t)eng->max_work_tokens, cap_floats / step_stride))
                         : eng->max_work_tokens;
                     if (sub_cap >= 16u) sub_cap &= ~15u;
                     if (sub_cap == 0u)  sub_cap = 1u;
-                    if (const char* env = std::getenv("SPARKLES_M5_SDSA_SCORE_MAX_ROWS")) {
-                        if (env[0] != '\0') {
-                            const unsigned long v = std::strtoul(env, nullptr, 10);
-                            if (v > 0ul && (uint32_t)v < sub_cap) sub_cap = (uint32_t)v;
-                        }
-                    }
+                    if (env_max_rows > 0u && env_max_rows < sub_cap) sub_cap = env_max_rows;
+
                     for (uint32_t sub_off = 0u; sub_off < L_sparse; sub_off += sub_cap) {
                         const uint32_t sub_T = std::min(sub_cap, L_sparse - sub_off);
                         launch_sdsa_select_topk_ex(
@@ -3645,13 +3666,22 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
                             page_table, sp + row_off + sub_off, sub_T,
                             M5_KV_PAGE_TOKENS, c.index_head_dim, c.index_topk,
                             eng->d_sdsa_scores,
-                            eng->d_sdsa_topk + (size_t)(row_off + sub_off) * c.index_topk,
-                            eng->d_sdsa_counts + row_off + sub_off,
+                            eng->d_sdsa_topk + (size_t)(off + row_off + sub_off) * c.index_topk,
+                            eng->d_sdsa_counts + off + row_off + sub_off,
                             eng->idx_fp8, st,
                             lw.idx_multi_head ? (eng->d_idx_w + (size_t)(q_rel + sub_off) * lw.idx_n_heads) : nullptr,
                             lw.idx_n_heads);
                     }
                 }
+            }
+
+            for (uint32_t i = 0u; i < n_items; ++i) {
+                const uint32_t s   = items[i].sess;
+                const uint32_t L   = items[i].tok_len;
+                const uint32_t off = offsets[i];
+                const uint32_t sp  = start_pos[i];
+                const int32_t* page_table = eng->d_page_tables + (size_t)s * eng->max_pages_per_seq;
+                const bool item_sparse    = use_sdsa && (sp + L > c.index_topk);
 
                 launch_nope_mqa_prefill(
                     eng->d_q_buf + (size_t)off * q_dim,
@@ -3659,8 +3689,8 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
                     eng->kv_fp8 ? eng->k_scale_pools[a] : nullptr,
                     eng->kv_fp8 ? eng->v_scale_pools[a] : nullptr,
                     page_table,
-                    item_sparse ? eng->d_sdsa_topk : nullptr,
-                    item_sparse ? eng->d_sdsa_counts : nullptr,
+                    item_sparse ? (eng->d_sdsa_topk + (size_t)off * c.index_topk) : nullptr,
+                    item_sparse ? (eng->d_sdsa_counts + off) : nullptr,
                     eng->d_mixer_tmp + (size_t)off * q_dim, sp, L,
                     c.num_attention_heads, c.head_dim,
                     M5_KV_PAGE_TOKENS, c.index_topk,
@@ -3754,9 +3784,6 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
             }
         }
         if (items[i].compute_next_token) {
-            const uint32_t b = (uint32_t)comp_slots.size();
-            cudaMemcpyAsync(eng->d_x_norm + (size_t)b * H, d_last_h,
-                            (size_t)H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
             comp_slots.push_back(s);
             comp_sp.push_back(items[i].sampling);
             comp_item_idx.push_back(i);
@@ -3767,7 +3794,15 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
 
     const uint32_t B_comp = (uint32_t)comp_slots.size();
     if (B_comp > 0u) {
-        launch_lm_head_fp32(eng->d_x_norm, eng->lm_head, eng->d_logits, B_comp, st);
+        /* Gather completing-slot hidden vectors into persistent d_moe_routed_in (outside
+         * d_phase_arena, strictly disjoint from Track C d_logits and safe after MTP ingest). */
+        for (uint32_t b = 0u; b < B_comp; ++b) {
+            const uint32_t s = comp_slots[b];
+            cudaMemcpyAsync(eng->d_moe_routed_in + (size_t)b * H,
+                            eng->d_slot_hidden + (size_t)s * H,
+                            (size_t)H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
+        }
+        launch_lm_head_fp32(eng->d_moe_routed_in, eng->lm_head, eng->d_logits, B_comp, st);
         cudaMemcpyAsync(eng->d_slot_ids, comp_slots.data(), B_comp * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(eng->d_sampling, comp_sp.data(), B_comp * sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
         launch_scatter_slot_logits(eng->d_logits, eng->d_last_logits, eng->d_slot_ids, B_comp, c.vocab_size, st);
