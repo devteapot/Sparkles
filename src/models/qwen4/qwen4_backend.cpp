@@ -378,13 +378,20 @@ public:
         }
         if (mode == BatchSpecMode::MTP1) {
             if (B == 0u || B > 32u) return false;
+            int32_t tmp8[32u * 8u];
             uint32_t used_kd = 0u;
             if (!qwen4_engine_decode_slots_mtp(
                     eng_, B, slot_ids, input_tokens,
-                    result.out_tokens_stride8, result.out_counts,
+                    tmp8, result.out_counts,
                     &result.drafted, &result.accepted, sampling_params,
                     result.req_kd, &used_kd, ignore_eos_mask)) {
                 return false;
+            }
+            for (uint32_t i = 0u; i < B; ++i) {
+                const uint32_t cnt = std::min<uint32_t>(result.out_counts[i], 8u);
+                int32_t* dst = result.out_tokens_stride8 + (size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT;
+                const int32_t* src = tmp8 + (size_t)i * 8u;
+                for (uint32_t k = 0u; k < cnt; ++k) dst[k] = src[k];
             }
             result.used_kd          = used_kd;
             result.ran_block_verify = false;
@@ -468,7 +475,7 @@ private:
         caps_.has_block_spec       = qwen4_engine_has_dflash2(eng_);
         caps_.has_batch_block_spec = qwen4_engine_has_batch_dflash2(eng_);
         caps_.batch_block_spec_cap = qwen4_engine_batch_dflash2_cap(eng_);
-        caps_.max_block_spec_emit  = BatchSpecResult::MAX_EMIT_PER_SLOT;
+        caps_.max_block_spec_emit  = 24u; /* Slot-0 3-step chained DFlash2 / suffix burst up to DFLASH2_MAX_TREE (24) */
         caps_.has_mtp              = qwen4_engine_has_mtp(eng_);
         caps_.has_batch_mtp        = qwen4_engine_has_batch_mtp(eng_);
         caps_.batch_mtp_cap        = qwen4_engine_batch_mtp_cap(eng_);

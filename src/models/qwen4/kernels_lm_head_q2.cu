@@ -127,59 +127,16 @@ __device__ __forceinline__ float exact_row_dot_ext<q2::Bf16WeightView, __half>(
 }
 
 /* ============================================================================
- * 2. FP32 -> BF16 Staging Kernel (Vectorized 128-bit LDG + 64-bit STG)
- * ============================================================================ */
-
-__global__ void __launch_bounds__(256) k_qwen4_f32_to_bf16(
-    __nv_bfloat16* __restrict__ dst,
-    const float* __restrict__ src,
-    uint32_t T,
-    uint32_t H)
-{
-    const uint32_t t = blockIdx.x;
-    if (t >= T) return;
-
-    const float*         s_row  = src + static_cast<uint64_t>(t) * H;
-    uint2*               d_row4 = reinterpret_cast<uint2*>(dst + static_cast<uint64_t>(t) * H);
-    const uint32_t       h4     = H >> 2;
-    const bool           aligned16 = ((reinterpret_cast<uintptr_t>(s_row) & 15u) == 0u);
-
-    if (aligned16) {
-        const float4* s_row4 = reinterpret_cast<const float4*>(s_row);
-        for (uint32_t i = threadIdx.x; i < h4; i += 256u) {
-            const float4         v   = s_row4[i];
-            const __nv_bfloat162 b01 = __floats2bfloat162_rn(v.x, v.y);
-            const __nv_bfloat162 b23 = __floats2bfloat162_rn(v.z, v.w);
-            uint2 packed;
-            memcpy(&packed.x, &b01, sizeof(uint32_t));
-            memcpy(&packed.y, &b23, sizeof(uint32_t));
-            d_row4[i] = packed;
-        }
-    } else {
-        for (uint32_t i = threadIdx.x; i < h4; i += 256u) {
-            const uint32_t       k   = i << 2;
-            const __nv_bfloat162 b01 = __floats2bfloat162_rn(s_row[k + 0u], s_row[k + 1u]);
-            const __nv_bfloat162 b23 = __floats2bfloat162_rn(s_row[k + 2u], s_row[k + 3u]);
-            uint2 packed;
-            memcpy(&packed.x, &b01, sizeof(uint32_t));
-            memcpy(&packed.y, &b23, sizeof(uint32_t));
-            d_row4[i] = packed;
-        }
-    }
-}
-
-/* ============================================================================
- * 3. Zero-Host-Sync CUDA-Graph-Safe Exact Device Fallback & FP32 Tie-Break Kernel
+ * 2. Zero-Host-Sync CUDA-Graph-Safe Exact Device Fallback Kernel
  *
- * Fast path (>99.7% of steps): every CTA reads immutable flags[0..T-1] (and
- * in_top1/in_top2 for FP32 tie guard), sees zero work, and returns immediately (~2-3 us).
+ * Fast path (>99.99% of steps): every CTA reads immutable flags[0..T-1],
+ * sees zero work, and returns immediately (~2-3 us). Stage 2 already rescores
+ * directly in exact FP32 (for launch_f32), eliminating tie_rescore stalls!
  *
- * Slow path (only for flagged rows or razor-thin FP32 ties):
+ * Slow path (only for flagged rows):
  *   - flags[t] != 0: all gridDim.x CTAs cooperatively scan ALL V rows with exact
  *     target weights & exact input activations, reducing via 64-bit atomicMax with
  *     deterministic smallest-ID tie-breaking.
- *   - flags[t] == 0 && (in_top1[t] - in_top2[t]) < tie_guard (FP32 input only):
- *     re-scores ONLY compacted cand_ids[t, 0..cand_count[t]-1] using exact FP32 x.
  *   - Last arriving CTA writes exact out_tokens[t] (and optional out_top1_logit[t]),
  *     increments telemetry counter, and cleanly resets reduction state to 0 for the
  *     next call / CUDA Graph replay.
@@ -694,11 +651,10 @@ bool qwen4_lm_head_q2_launch_f32(
     if (T == 0u) return true;
     if (!st || !st->initialized || !d_h_f32 || T > st->max_T) return false;
 
-    k_qwen4_f32_to_bf16<<<T, 256, 0, stream>>>(st->d_x_bf16, d_h_f32, T, st->H);
-    if (cudaGetLastError() != cudaSuccess) return false;
-
-    return launch_impl<__nv_bfloat16, float, true>(
-        st, st->d_x_bf16, d_h_f32, T, d_out_tokens, stream,
+    /* Feed FP32 activations directly to Stage-1 prep + Stage-2 exact FP32 rescore:
+     * zero BF16 conversion launch and zero BF16-vs-FP32 tie-rescore stalls! */
+    return launch_impl<float, float, false>(
+        st, d_h_f32, d_h_f32, T, d_out_tokens, stream,
         d_out_flags, d_out_top1_logit, run_device_fallback);
 }
 

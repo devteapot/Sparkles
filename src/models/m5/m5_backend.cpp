@@ -310,12 +310,29 @@ public:
                             const uint8_t* ignore_eos_mask) override {
         (void)mode;
         (void)allow_block_spec;
+        if (!result.out_tokens_stride8 || !result.out_counts || B == 0u) return false;
         result.ran_block_verify = false;
-        return m5_mtp_engine_spec_step_batch(
-            eng_, B, slot_ids, input_tokens, max_emit_per_slot, result.req_kd,
-            result.out_tokens_stride8, result.out_counts,
-            &result.drafted, &result.accepted, &result.used_kd,
-            sampling_params, ignore_eos_mask);
+        int32_t stack_tmp8[32u * 8u];
+        std::vector<int32_t> heap_tmp8;
+        int32_t* tmp8 = stack_tmp8;
+        if (B > 32u) {
+            heap_tmp8.resize((size_t)B * 8u, 0);
+            tmp8 = heap_tmp8.data();
+        }
+        if (!m5_mtp_engine_spec_step_batch(
+                eng_, B, slot_ids, input_tokens, max_emit_per_slot, result.req_kd,
+                tmp8, result.out_counts,
+                &result.drafted, &result.accepted, &result.used_kd,
+                sampling_params, ignore_eos_mask)) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < B; ++i) {
+            const uint32_t cnt = std::min<uint32_t>(result.out_counts[i], 8u);
+            int32_t* dst = result.out_tokens_stride8 + (size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT;
+            const int32_t* src = tmp8 + (size_t)i * 8u;
+            for (uint32_t k = 0u; k < cnt; ++k) dst[k] = src[k];
+        }
+        return true;
     }
 
     void suffix_reset_slot(uint32_t sess) override { m5_engine_suffix_reset_slot(eng_, sess); }

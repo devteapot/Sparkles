@@ -317,6 +317,11 @@ template <typename ActT>
 __device__ __forceinline__ float act_to_f32(ActT v);
 
 template <>
+__device__ __forceinline__ float act_to_f32<float>(float v) {
+    return v;
+}
+
+template <>
 __device__ __forceinline__ float act_to_f32<__nv_bfloat16>(__nv_bfloat16 v) {
     return __bfloat162float(v);
 }
@@ -1280,6 +1285,11 @@ template <typename ActT>
 __device__ __forceinline__ float4 load_act_f4(const ActT* ptr);
 
 template <>
+__device__ __forceinline__ float4 load_act_f4<float>(const float* ptr) {
+    return *reinterpret_cast<const float4*>(ptr);
+}
+
+template <>
 __device__ __forceinline__ float4 load_act_f4<__nv_bfloat16>(const __nv_bfloat16* ptr) {
     const uint2 v = *reinterpret_cast<const uint2*>(ptr);
     return make_float4(bf16x2_lo_f32(v.x), bf16x2_hi_f32(v.x),
@@ -1359,6 +1369,11 @@ __device__ __forceinline__ float exact_row_dot_dispatch(
     const WeightViewT& w, const ActT* x_row, uint32_t row, uint32_t lane);
 
 template <>
+__device__ __forceinline__ float exact_row_dot_dispatch<Bf16WeightView, float>(
+    const Bf16WeightView& w, const float* x_row, uint32_t row, uint32_t lane) {
+    return exact_row_dot_bf16(w, x_row, row, lane);
+}
+template <>
 __device__ __forceinline__ float exact_row_dot_dispatch<Bf16WeightView, __nv_bfloat16>(
     const Bf16WeightView& w, const __nv_bfloat16* x_row, uint32_t row, uint32_t lane) {
     return exact_row_dot_bf16(w, x_row, row, lane);
@@ -1369,6 +1384,11 @@ __device__ __forceinline__ float exact_row_dot_dispatch<Bf16WeightView, __half>(
     return exact_row_dot_bf16(w, x_row, row, lane);
 }
 template <>
+__device__ __forceinline__ float exact_row_dot_dispatch<Mxfp8G32WeightView, float>(
+    const Mxfp8G32WeightView& w, const float* x_row, uint32_t row, uint32_t lane) {
+    return exact_row_dot_mxfp8_g32(w, x_row, row, lane);
+}
+template <>
 __device__ __forceinline__ float exact_row_dot_dispatch<Mxfp8G32WeightView, __nv_bfloat16>(
     const Mxfp8G32WeightView& w, const __nv_bfloat16* x_row, uint32_t row, uint32_t lane) {
     return exact_row_dot_mxfp8_g32(w, x_row, row, lane);
@@ -1377,6 +1397,11 @@ template <>
 __device__ __forceinline__ float exact_row_dot_dispatch<Mxfp8G32WeightView, __half>(
     const Mxfp8G32WeightView& w, const __half* x_row, uint32_t row, uint32_t lane) {
     return exact_row_dot_mxfp8_g32(w, x_row, row, lane);
+}
+template <>
+__device__ __forceinline__ float exact_row_dot_dispatch<Fp8RowWeightView, float>(
+    const Fp8RowWeightView& w, const float* x_row, uint32_t row, uint32_t lane) {
+    return exact_row_dot_fp8_row(w, x_row, row, lane);
 }
 template <>
 __device__ __forceinline__ float exact_row_dot_dispatch<Fp8RowWeightView, __nv_bfloat16>(
