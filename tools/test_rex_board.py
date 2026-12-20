@@ -783,5 +783,166 @@ class TestOsc7577Helper(unittest.TestCase):
                 os.environ[OSC7577_ENV_TOKEN] = old_tok
 
 
+class TestVibeTuiRexDemo(unittest.TestCase):
+    def test_cast_writer_reader_and_query_scrubbing(self) -> None:
+        from tools.demo_m5_vibe_tui_rex import (
+            CastWriter,
+            load_cast_file,
+            scrub_terminal_queries,
+        )
+
+        cleaned = scrub_terminal_queries("hi\x1b[6n\x1b[0c\x1b]11;?\x07\x1b[?2026hworld")
+        self.assertEqual(cleaned, "hi\x1b[?2026hworld")
+
+        with tempfile.TemporaryDirectory(prefix="rex_cast_test_") as td:
+            cpath = Path(td) / "vibe_0.cast"
+            t0 = time.monotonic()
+            cw = CastWriter(cpath, width=76, height=22, t0_mono=t0, title="Vibe #1")
+            cw.write_text("frame 1\r\n", dt=0.05)
+            # Split multi-byte UTF-8 box-drawing char across two write_bytes calls
+            box = "╭─✓─╮".encode("utf-8")
+            cw.write_bytes(box[:2], dt=0.10)
+            cw.write_bytes(box[2:] + b"\x1b[6n\x1b]10;?\x07ok", dt=0.12)
+            # Non-monotonic override should clamp to previous timestamp
+            cw.write_text("clamped", dt=0.01)
+            cw.close()
+
+            hdr, evs = load_cast_file(cpath)
+            self.assertEqual(hdr["version"], 2)
+            self.assertEqual(hdr["width"], 76)
+            self.assertEqual(hdr["height"], 22)
+            self.assertEqual(hdr["title"], "Vibe #1")
+            times = [t for t, _, _ in evs]
+            self.assertEqual(times, sorted(times))
+            joined = "".join(d for _, k, d in evs if k == "o")
+            self.assertIn("╭─✓─╮ok", joined)
+            self.assertNotIn("\x1b[6n", joined)
+            self.assertNotIn("\x1b]10;?", joined)
+
+    def test_inspect_vibe_session_state_reads_nested_session_api_tool_calls(self) -> None:
+        from tools.demo_m5_vibe_tui_rex import inspect_vibe_session_state
+
+        with tempfile.TemporaryDirectory(prefix="rex_vibe_sess_") as td:
+            vh = Path(td)
+            gdir = vh / "logs" / "session" / "unified" / "sess-1" / "generations" / "0000000000000010"
+            gdir.mkdir(parents=True)
+            (vh / "logs" / "session" / "unified" / "sess-1" / "listing-summary.json").write_text(
+                json.dumps({
+                    "entry": {
+                        "session": {
+                            "status": {"type": "idle"},
+                            "title": "Fixed LRU",
+                            "tokenUsage": {"inputTokens": 100, "outputTokens": 20, "cachedInputTokens": 80, "totalTokens": 120},
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            (gdir / "projection-state.json").write_text(
+                json.dumps({
+                    "session_api": {
+                        "tool_calls": {"e1": {"toolCallId": "c1"}, "e2": {"toolCallId": "c2"}, "e3": {"toolCallId": "c3"}},
+                        "turn_outcomes": {"t1": {"completedAt": 1234}},
+                    },
+                    "snapshot": {
+                        "latestTurn": {"status": "completed", "completedAt": 1234},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            st = inspect_vibe_session_state(vh)
+            self.assertTrue(st["session_found"])
+            self.assertTrue(st["session_idle"])
+            self.assertTrue(st["turn_completed"])
+            self.assertEqual(st["tool_calls"], 3)
+            self.assertEqual(st["turns"], 1)
+            self.assertEqual(st["usage"]["total_tokens"], 120)
+
+    def test_tui_demo_layout_ratios_and_command_panes(self) -> None:
+        from tools.demo_m5_vibe_tui_rex import build_tui_demo_layout
+
+        cmds = [[sys.executable, "-c", f"print({i})"] for i in range(4)]
+        tree = build_tui_demo_layout("Sparkles v3.5.0 · Live Vibe TUIs (1x→16x)", cmds)
+        panes = collect_panes(tree)
+        self.assertEqual(
+            [p.id for p in panes],
+            ["header", "scores", "bars", "log", "vibe_0", "vibe_1", "vibe_2", "vibe_3"],
+        )
+        with tempfile.TemporaryDirectory(prefix="rex_tui_layout_") as td:
+            compiled = compile_layout(tree, board_dir=td)
+            self.assertEqual(count_layout_blocks(compiled), 8)
+            self.assertAlmostEqual(compiled["split"]["ratio"], 0.11, places=4)
+            self.assertAlmostEqual(compiled["split"]["after"]["split"]["ratio"], 0.35, places=4)
+
+    def test_mock_record_and_headless_replay_bundle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rex_tui_mock_bundle_") as td:
+            out_dir = Path(td) / "bundle"
+            cmd_rec = [
+                sys.executable,
+                str(ROOT / "tools" / "demo_m5_vibe_tui_rex.py"),
+                "record",
+                "--out-dir",
+                str(out_dir),
+                "--waves",
+                "1,2,4,8",
+                "--no-rex",
+                "--mock",
+            ]
+            p_rec = subprocess.run(cmd_rec, cwd=str(ROOT), capture_output=True, text=True, check=False)
+            self.assertEqual(
+                p_rec.returncode,
+                0,
+                msg=f"mock record failed:\nstdout={p_rec.stdout}\nstderr={p_rec.stderr}",
+            )
+            for req in ("board.jsonl", "manifest.json", "summary.json", "vibe_0.cast", "vibe_1.cast", "vibe_2.cast", "vibe_3.cast"):
+                self.assertTrue((out_dir / req).is_file(), msg=f"Missing bundle file {req}")
+
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["waves"], [1, 2, 4, 8])
+            self.assertEqual(summary["total_agents"], 15)
+            self.assertEqual(summary["total_passed"], 15)
+
+            # Verify --headless replay verifier
+            cmd_rep = [
+                sys.executable,
+                str(ROOT / "tools" / "demo_m5_vibe_tui_rex.py"),
+                "replay",
+                str(out_dir),
+                "--headless",
+            ]
+            p_rep = subprocess.run(cmd_rep, cwd=str(ROOT), capture_output=True, text=True, check=False)
+            self.assertEqual(p_rep.returncode, 0, msg=f"headless replay failed: {p_rep.stderr}")
+            rep = json.loads(p_rep.stdout)
+            self.assertTrue(rep["ok"])
+            self.assertTrue(rep["board_finished"])
+            self.assertEqual(rep["left_panes"], ["bars", "header", "log", "scores"])
+            self.assertEqual(len(rep["casts"]), 4)
+            for c in rep["casts"]:
+                self.assertTrue(c["exists"])
+                self.assertTrue(c["monotonic"])
+                self.assertGreater(c["events"], 0)
+
+            # Verify replay-pane directly on a cast file (fast speed, no go-flag)
+            p_play = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools" / "demo_m5_vibe_tui_rex.py"),
+                    "replay-pane",
+                    "--cast-path",
+                    str(out_dir / "vibe_0.cast"),
+                    "--speed",
+                    "50.0",
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(p_play.returncode, 0, msg=f"replay-pane failed: {p_play.stderr}")
+            self.assertIn("Mistral Vibe", strip_ansi(p_play.stdout))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

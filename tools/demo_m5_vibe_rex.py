@@ -2560,8 +2560,9 @@ def run_unittest_verify(work_dir: Path, expected_test_sha: str) -> tuple[bool, s
     if sha256_file(test_path) != expected_test_sha:
         return False, "test_task.py was modified"
     try:
+        py_bin = sys.executable or shutil.which("python3") or "/usr/bin/python3"
         p = subprocess.run(
-            [sys.executable, "-m", "unittest", "test_task.py"],
+            [py_bin, "-m", "unittest", "test_task.py"],
             cwd=str(work_dir),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
