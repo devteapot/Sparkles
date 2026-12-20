@@ -1706,13 +1706,13 @@ void run_attn_indexer_proj(M5Engine* eng, const M5LayerWeights& lw,
          *   idx_k = LayerNorm(wk(x_norm), k_norm)                        [T, D_idx]
          *   idx_w = weights_proj(x_norm)                                 [T_q, H_idx] */
         if (!k_only) {
-            const __nv_bfloat16* q_in = x_q;
             if (lw.idx_q_norm_w) {
-                launch_layernorm_bf16(x_q, lw.idx_q_norm_w, lw.idx_q_norm_b,
-                                      eng->d_idx_q_in, T_q, c.hidden_size, c.index_norm_eps, st);
-                q_in = eng->d_idx_q_in;
+                launch_layernorm_linear_bf16(x_q, lw.idx_q_norm_w, lw.idx_q_norm_b,
+                                             lw.idx_q_proj, eng->d_idx_q, eng->d_idx_q_in,
+                                             T_q, c.index_norm_eps, st);
+            } else {
+                launch_linear_bf16(x_q, lw.idx_q_proj, eng->d_idx_q, T_q, false, st);
             }
-            launch_linear_bf16(q_in, lw.idx_q_proj, eng->d_idx_q, T_q, false, st);
         }
         if (!k_only && q_row_off == 0u && T_q == T && T <= 32u &&
             lw.idx_k_proj.format == M5_WEIGHT_BF16 && lw.idx_w_proj.format == M5_WEIGHT_BF16 &&
@@ -2625,12 +2625,12 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
                 T, eng->max_pages_per_seq, M5_KV_PAGE_TOKENS,
                 c.head_dim, c.index_head_dim, eng->kv_fp8, eng->idx_fp8, st);
             if (run_sparse) {
-                launch_sdsa_select_topk_decode_batch_ex(
+                launch_sdsa_select_topk_verify_grouped_ex(
                     eng->d_idx_q, eng->idx_k_pools[a],
                     eng->idx_fp8 ? eng->idx_k_scale_pools[a] : nullptr,
                     lw.idx_multi_head ? eng->d_idx_w : nullptr,
                     eng->d_page_tables, d_v_slots, d_v_seq,
-                    T, eng->max_pages_per_seq, eng->opts.max_ctx,
+                    B, K, eng->max_pages_per_seq, eng->opts.max_ctx,
                     M5_KV_PAGE_TOKENS, lw.idx_n_heads, c.index_head_dim, c.index_topk,
                     eng->d_sdsa_scores, eng->d_sdsa_topk, eng->d_sdsa_counts,
                     eng->idx_fp8, st);

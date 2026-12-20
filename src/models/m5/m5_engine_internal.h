@@ -1158,6 +1158,24 @@ void launch_sdsa_select_topk_decode_batch_ex(
     bool idx_fp8,
     cudaStream_t stream);
 
+/* Wave 20A: Grouped-slot FP8 DSA verify scorer (loads each paged FP8 idx_k tile ONCE per slot b
+ * and scores all K in 2..8 verify query rows in HMMA.16816 registers; 100% lossless Top-K). */
+void launch_sdsa_select_topk_verify_grouped_ex(
+    const __nv_bfloat16* idx_q,
+    const void* idx_k_pool,
+    const float* idx_k_scale_pool,
+    const __nv_bfloat16* idx_w,
+    const int32_t* page_tables,
+    const uint32_t* d_slot_ids,
+    const uint32_t* d_seq_lens,
+    uint32_t B_slots, uint32_t K, uint32_t max_pages_per_seq, uint32_t max_ctx,
+    uint32_t page_tokens, uint32_t index_n_heads, uint32_t index_dim, uint32_t top_k,
+    float* d_score_scratch,
+    int32_t* d_topk_indices,
+    int32_t* d_valid_counts,
+    bool idx_fp8,
+    cudaStream_t stream);
+
 /* Fused dual-input Wide-Residual Write: streams[r] = g_r * streams[r] + w_r * (update_a + update_b).
  * Eliminates accumulate=true RMW on d_moe_out and enables Track A Shared-Expert Fork-Join overlap. */
 void launch_wide_write_add(

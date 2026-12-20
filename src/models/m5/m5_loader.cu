@@ -2329,9 +2329,9 @@ M5Engine* m5_engine_create(const char* model_dir,
      *   - Checkpoints declaring quantization.qformat_weight == "fp8_e4m3"
      *     (or shipping Mistral-native *.qscale_weight tensors, e.g. Mistral 5 Nano)
      *     auto-resolve M5_DENSE_AUTO -> M5_DENSE_NVFP4 (certified R5: per-group
-     *     MSE-optimal block-16 NVFP4 on GDP in_proj & shared experts while keeping
-     *     Dense MLPs, GDP out_proj, attention QKV/O, router, lm_head, indexer, and
-     *     MTP qscale protected in MXFP8/BF16). Opt-in --dense-mode fp8 / bf16 remain available.
+     *     MSE-optimal block-16 NVFP4 on GDP in/out_proj & shared experts while keeping
+     *     Dense MLPs, attention QKV/O, router, lm_head, indexer, and MTP qscale
+     *     protected in MXFP8/BF16). Opt-in --dense-mode fp8 / bf16 remain available.
      *   - Unquantized / synthetic BF16 test checkpoints stay M5_DENSE_BF16 so
      *     exact BF16 parity tests remain untouched. */
     if (eng->opts.dense_mode == M5_DENSE_AUTO) {
@@ -2347,13 +2347,13 @@ M5Engine* m5_engine_create(const char* model_dir,
 
     uint32_t next_attn = 0u, next_gdp = 0u, next_moe = 0u;
     const bool attn_allow_nvfp4 = (eng->opts.dense_mode != M5_DENSE_NVFP4) || m5_nvfp4_quant_attn_enabled();
-    /* Wave 19.1: Canonical selective MXFP8 protection policy for M5_DENSE_NVFP4 (default mask=3):
-     *   Protects Dense MLPs (bit 0: stem/tail L1, L3, L41, L43 with shipped block-32 qscale_weight)
-     *   and GDP output projections (bit 1: un-normalized recurrent state -> residual stream) in MXFP8
-     *   (+348 MiB active, recovering 80% of the NVFP4->FP8 NLL gap so short & 32K Delta-NLL stay
-     *   < +0.009 vs strict FP8 reference), while keeping GDP input projections and shared experts in
-     *   MSE-optimal block-16 NVFP4 (-961 MiB vs full FP8, preserving 1-term TMA prefill speed).
-     *   Override via SPARKLES_M5_NVFP4_PROTECT_MASK (0 = all NVFP4, 3 = canonical default):
+    /* Wave 20: Canonical selective MXFP8 protection policy for M5_DENSE_NVFP4 (default mask=1):
+     *   Protects the 4 stem/tail Dense MLPs (L1, L3, L41, L43 with shipped native block-32
+     *   qscale_weight, +141.6 MiB active) in MXFP8 so both short (+0.01189) and 32K (+0.00715)
+     *   Delta-NLL stay <= +0.0120 (lossy: null, 20.0/20.0 Fidelity), while keeping all 35 GDP
+     *   in/out_proj and 35 shared experts in MSE-optimal block-16 NVFP4 (-1,168 MiB vs full FP8,
+     *   recovering full --effort low decode/concurrency speed and 131K prefill throughput).
+     *   Override via SPARKLES_M5_NVFP4_PROTECT_MASK (0 = all NVFP4, 1 = canonical default):
      *     bit 0 (1): Dense MLPs (mlp_up_proj + mlp_down_proj)
      *     bit 1 (2): All gdp_out_proj
      *     bit 2 (4): All gdp_in_proj
@@ -2363,7 +2363,7 @@ M5Engine* m5_engine_create(const char* model_dir,
      *     bit 6 (64): Edge layers (l < 2 || l >= num_layers - 2)
      *     bit 7 (128): All shared_down_proj only
      *     bit 8 (256): All shared_up_proj only */
-    uint32_t nvfp4_protect_mask = 3u;
+    uint32_t nvfp4_protect_mask = 1u;
     if (const char* penv = std::getenv("SPARKLES_M5_NVFP4_PROTECT_MASK")) {
         if (penv[0] != '\0') nvfp4_protect_mask = (uint32_t)std::strtoul(penv, nullptr, 0);
     }

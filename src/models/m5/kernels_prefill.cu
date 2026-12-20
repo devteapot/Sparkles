@@ -39,6 +39,17 @@ inline bool m5_prefill_pdl_enabled() {
     return enabled;
 }
 
+/* Wave 20B toggle for fused LayerNorm + MXFP8 quantization -> TMA GEMM (default enabled). */
+inline bool m5_fused_ln_mxfp8_enabled() {
+    static const bool enabled = []() -> bool {
+        const char* env = std::getenv("SPARKLES_M5_FUSED_LN_MXFP8");
+        if (!env || env[0] == '\0') return true;
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+               std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0;
+    }();
+    return enabled;
+}
+
 /* 1-term OMMA.SF.16864 prefill mode bitmask:
  *   bit 0 (1): 1-term MXFP4 routed MoE up-proj
  *   bit 1 (2): 1-term NVFP4 dense prefill (L0..L42: gdp_in, shared_up/down, mlp_up/down;
@@ -553,6 +564,215 @@ __global__ void __launch_bounds__(256) k_m5_quant_bf16_to_mxfp8(
     __syncthreads();
     m5_pdl_wait(pdl_flags);
     m5_pdl_signal(pdl_flags);
+}
+
+/* Fused single-pass LayerNorm + MXFP8 (E4M3 + UE8M0 block-32) quantizer for D == NWARPS * 256
+ * (Mistral 5 Nano D=3072 -> NWARPS=12 / 384t, Flash D=5632 -> NWARPS=22 / 704t).
+ * Replicates k_layernorm_bf16_1pass FP32 reduction & BF16 rounding + k_m5_quant_bf16_to_mxfp8
+ * block-32 UE8M0/E4M3 quantization to 0 ULP, eliminating the 24 MiB BF16 staging round-trip! */
+template <int NWARPS>
+__global__ void __launch_bounds__(NWARPS * 32) k_m5_layernorm_quant_bf16_to_mxfp8_1pass(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ ln_w,
+    const __nv_bfloat16* __restrict__ ln_b,
+    uint8_t* __restrict__ X_e4m3,
+    uint32_t* __restrict__ X_sf_T,
+    uint32_t T,
+    float eps,
+    uint32_t pdl_flags = 0u)
+{
+    constexpr uint32_t VEC8 = (uint32_t)(NWARPS * 32);
+    constexpr uint32_t D    = VEC8 * 8u;
+
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint4 x4 = m5_pdl_ld_u4(reinterpret_cast<const uint4*>(x + (uint64_t)t * D) + tid);
+    const float v0 = bf16x2_lo_f32(x4.x), v1 = bf16x2_hi_f32(x4.x);
+    const float v2 = bf16x2_lo_f32(x4.y), v3 = bf16x2_hi_f32(x4.y);
+    const float v4 = bf16x2_lo_f32(x4.z), v5 = bf16x2_hi_f32(x4.z);
+    const float v6 = bf16x2_lo_f32(x4.w), v7 = bf16x2_hi_f32(x4.w);
+
+    __shared__ float s_red_m[NWARPS];
+    __shared__ float s_red_v[NWARPS];
+    const float inv_D = fast_rcp_f32((float)D);
+    const float sum   = ((v0 + v1) + (v2 + v3)) + ((v4 + v5) + (v6 + v7));
+    const float mean  = m5_block_sum_once<NWARPS>(sum, s_red_m) * inv_D;
+
+    const float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean, d3 = v3 - mean;
+    const float d4 = v4 - mean, d5 = v5 - mean, d6 = v6 - mean, d7 = v7 - mean;
+    const float var_sum = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, fmaf(d3, d3,
+                          fmaf(d4, d4, fmaf(d5, d5, fmaf(d6, d6, d7 * d7)))))));
+    const float inv_std = rsqrtf(m5_block_sum_once<NWARPS>(var_sum, s_red_v) * inv_D + eps);
+
+    float w0 = 1.0f, w1 = 1.0f, w2 = 1.0f, w3 = 1.0f;
+    float w4f = 1.0f, w5 = 1.0f, w6 = 1.0f, w7 = 1.0f;
+    if (ln_w) {
+        const uint4 w4 = reinterpret_cast<const uint4*>(ln_w)[tid];
+        w0 = bf16x2_lo_f32(w4.x); w1 = bf16x2_hi_f32(w4.x);
+        w2 = bf16x2_lo_f32(w4.y); w3 = bf16x2_hi_f32(w4.y);
+        w4f = bf16x2_lo_f32(w4.z); w5 = bf16x2_hi_f32(w4.z);
+        w6 = bf16x2_lo_f32(w4.w); w7 = bf16x2_hi_f32(w4.w);
+    }
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    float b4f = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+    if (ln_b) {
+        const uint4 b4 = reinterpret_cast<const uint4*>(ln_b)[tid];
+        b0 = bf16x2_lo_f32(b4.x); b1 = bf16x2_hi_f32(b4.x);
+        b2 = bf16x2_lo_f32(b4.y); b3 = bf16x2_hi_f32(b4.y);
+        b4f = bf16x2_lo_f32(b4.z); b5 = bf16x2_hi_f32(b4.z);
+        b6 = bf16x2_lo_f32(b4.w); b7 = bf16x2_hi_f32(b4.w);
+    }
+
+    /* Exact BF16 intermediate rounding identical to k_layernorm_bf16_1pass. */
+    const uint2 lo = pack_bf16x4(make_float4(
+        fmaf(d0 * inv_std, w0, b0), fmaf(d1 * inv_std, w1, b1),
+        fmaf(d2 * inv_std, w2, b2), fmaf(d3 * inv_std, w3, b3)));
+    const uint2 hi = pack_bf16x4(make_float4(
+        fmaf(d4 * inv_std, w4f, b4f), fmaf(d5 * inv_std, w5, b5),
+        fmaf(d6 * inv_std, w6, b6), fmaf(d7 * inv_std, w7, b7)));
+
+    /* 4 consecutive threads (4 x 8 = 32 elements) = 1 exact MXFP8 block-32 group. */
+    const uint32_t mm = m5_bf16x2_max(m5_bf16x2_absmax(lo.x, lo.y), m5_bf16x2_absmax(hi.x, hi.y));
+    float amax = fmaxf(bf16x2_lo_f32(mm), bf16x2_hi_f32(mm));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+
+    uint8_t sf    = 0u;
+    float   inv_s = 0.0f;
+    if (amax > 0.0f) {
+        const float    raw_s = amax * (1.0f / 448.0f);
+        const uint32_t bits  = __float_as_uint(raw_s);
+        const uint32_t exp   = (bits >> 23) & 0xFFu;
+        const uint32_t man   = bits & 0x007FFFFFu;
+        uint32_t e = (exp == 0u) ? 1u : (exp + ((man != 0u) ? 1u : 0u));
+        if (e > 254u) e = 254u;
+        sf    = (uint8_t)e;
+        inv_s = (e <= 253u) ? __uint_as_float((254u - e) << 23) : 5.877471754111438e-39f;
+    }
+
+    auto cvt_u2 = [&](uint32_t b01, uint32_t b23) -> uint32_t {
+        uint16_t qlo, qhi;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(qlo)
+            : "f"(bf16x2_lo_f32(b01) * inv_s), "f"(bf16x2_hi_f32(b01) * inv_s));
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(qhi)
+            : "f"(bf16x2_lo_f32(b23) * inv_s), "f"(bf16x2_hi_f32(b23) * inv_s));
+        return (uint32_t)qlo | ((uint32_t)qhi << 16);
+    };
+
+    reinterpret_cast<uint2*>(X_e4m3 + (size_t)t * D)[tid] =
+        make_uint2(cvt_u2(lo.x, lo.y), cvt_u2(hi.x, hi.y));
+
+    /* Pack 4 consecutive UE8M0 scale bytes (16 threads = 128 elements) -> transposed X_sf_T[k128, t]. */
+    const uint32_t sf_u = (uint32_t)sf;
+    const uint32_t sf01 = sf_u | (__shfl_xor_sync(0xffffffffu, sf_u, 4) << 8);
+    const uint32_t sf03 = sf01 | (__shfl_xor_sync(0xffffffffu, sf01, 8) << 16);
+    if ((tid & 15u) == 0u) {
+        const uint32_t k128 = tid >> 4;
+        X_sf_T[(size_t)k128 * T + t] = sf03;
+    }
+
+    if (pdl_flags != 0u) {
+        __syncthreads();
+        m5_pdl_wait(pdl_flags);
+        m5_pdl_signal(pdl_flags);
+    }
+}
+
+/* General 2-pass fused LayerNorm + MXFP8 quantizer fallback for arbitrary K % 128 == 0
+ * (0-ULP bit-exact to k_layernorm_bf16 + k_m5_quant_bf16_to_mxfp8). */
+__global__ void __launch_bounds__(256) k_m5_layernorm_quant_bf16_to_mxfp8_2pass(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ ln_w,
+    const __nv_bfloat16* __restrict__ ln_b,
+    uint8_t* __restrict__ X_e4m3,
+    uint32_t* __restrict__ X_sf_T,
+    uint32_t T,
+    uint32_t K,
+    float eps,
+    uint32_t pdl_flags = 0u)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+
+    __shared__ float   s_red[32];
+    __shared__ uint8_t s_sf[8];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const __nv_bfloat16* row_in = x + (uint64_t)t * K;
+
+    const float inv_K = fast_rcp_f32((float)K);
+    float sum = 0.0f;
+    for (uint32_t i = tid; i < K; i += 256u) {
+        sum += __bfloat162float(row_in[i]);
+    }
+    const float mean = block_sum(sum, s_red) * inv_K;
+
+    float var_sum = 0.0f;
+    for (uint32_t i = tid; i < K; i += 256u) {
+        const float d = __bfloat162float(row_in[i]) - mean;
+        var_sum += d * d;
+    }
+    const float inv_std = rsqrtf(block_sum(var_sum, s_red) * inv_K + eps);
+
+    const uint32_t n_blk32 = K >> 5;
+    const uint32_t n_k128  = K >> 7;
+    uint8_t* row_out = X_e4m3 + (size_t)t * K;
+
+    for (uint32_t blk0 = 0u; blk0 < n_blk32; blk0 += 8u) {
+        const uint32_t blk = blk0 + warp;
+        if (blk < n_blk32) {
+            const uint32_t col = blk * 32u + lane;
+            const float n  = (__bfloat162float(row_in[col]) - mean) * inv_std;
+            const float gw = ln_w ? __bfloat162float(ln_w[col]) : 1.0f;
+            const float gb = ln_b ? __bfloat162float(ln_b[col]) : 0.0f;
+            const float yf = __bfloat162float(__float2bfloat16_rn(n * gw + gb));
+            const float amax = warp_max(fabsf(yf));
+
+            uint8_t sf    = 0u;
+            float   inv_s = 0.0f;
+            if (amax > 0.0f) {
+                const float    raw_s = amax * (1.0f / 448.0f);
+                const uint32_t bits  = __float_as_uint(raw_s);
+                const uint32_t exp   = (bits >> 23) & 0xFFu;
+                const uint32_t man   = bits & 0x007FFFFFu;
+                uint32_t e = (exp == 0u) ? 1u : (exp + ((man != 0u) ? 1u : 0u));
+                if (e > 254u) e = 254u;
+                sf    = (uint8_t)e;
+                inv_s = (e <= 253u) ? __uint_as_float((254u - e) << 23) : 5.877471754111438e-39f;
+            }
+
+            uint16_t qpair;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(qpair)
+                : "f"(yf * inv_s), "f"(0.0f));
+            row_out[col] = (uint8_t)(qpair & 0xFFu);
+            if (lane == 0u) {
+                s_sf[warp] = sf;
+            }
+        }
+        __syncthreads();
+        if (tid < 2u) {
+            const uint32_t k128 = (blk0 >> 2) + tid;
+            if (k128 < n_k128) {
+                const uint32_t b = tid * 4u;
+                const uint32_t sf03 =
+                    (uint32_t)s_sf[b + 0u] |
+                    ((uint32_t)s_sf[b + 1u] << 8) |
+                    ((uint32_t)s_sf[b + 2u] << 16) |
+                    ((uint32_t)s_sf[b + 3u] << 24);
+                X_sf_T[(size_t)k128 * T + t] = sf03;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (pdl_flags != 0u) {
+        m5_pdl_wait(pdl_flags);
+        m5_pdl_signal(pdl_flags);
+    }
 }
 
 /* 3-5 us coalesced 32x32 SMEM transpose of MXFP8 weight scales: W_sf[M, K/32] (u8) -> W_sf_T[K/128, M] (u32).
@@ -9214,6 +9434,101 @@ bool try_launch_linear_bf16_prefill_tc(
         launch_clamped_relu2_inplace(Y, T * W.rows, relu2_clamp, stream);
     }
     return true;
+}
+
+/* Wave 20B: Fused LayerNorm + MXFP8 Block-32 Quantization -> Native SM121 TMA QMMA.SF.16832 GEMM
+ * (used for DSA idx_q_proj / wq_b). Eliminates the 24 MiB BF16 d_idx_q_in DRAM round-trip per
+ * 4K chunk per attention layer with 0-ULP bit-exact output parity. */
+void launch_layernorm_linear_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* ln_w,
+    const __nv_bfloat16* ln_b,
+    const M5LinearWeight& W,
+    __nv_bfloat16* y,
+    __nv_bfloat16* d_ln_fallback_buf,
+    uint32_t T,
+    float eps,
+    cudaStream_t stream)
+{
+    if (T == 0u || W.rows == 0u || W.cols == 0u || !x || !W.data || !y) return;
+
+    const bool can_fuse =
+        (T >= 64u) &&
+        (W.rows >= 16u) &&
+        (W.format == M5_WEIGHT_MXFP8) &&
+        ((W.cols & 127u) == 0u) &&
+        (W.scale != nullptr) &&
+        ((((uintptr_t)W.data | (uintptr_t)y) & 15u) == 0u) &&
+        !M5PrefillState::is_stream_capturing(stream) &&
+        m5_fused_ln_mxfp8_enabled();
+
+    if (can_fuse) {
+        M5PrefillState& st = get_prefill_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        const size_t   x_q_bytes     = (((size_t)T * (size_t)W.cols) + 255u) & ~255u;
+        const size_t   x_sf_t_bytes  = (((size_t)(W.cols >> 7) * (size_t)T * sizeof(uint32_t)) + 255u) & ~255u;
+        const size_t   w_sf_t_bytes  = (((size_t)(W.cols >> 7) * (size_t)W.rows * sizeof(uint32_t)) + 255u) & ~255u;
+        const uint32_t n_bn_tiles    = (T + 127u) / 128u;
+        const size_t   bn_done_bytes = (((size_t)n_bn_tiles * sizeof(uint32_t)) + 255u) & ~255u;
+
+        if (st.ensure_mxfp8_x_locked(x_q_bytes + x_sf_t_bytes + w_sf_t_bytes + bn_done_bytes, stream)) {
+            uint8_t*  const d_x_e4m3      = st.d_mxfp8_x_buf;
+            uint32_t* const d_x_sf_t      = reinterpret_cast<uint32_t*>(st.d_mxfp8_x_buf + x_q_bytes);
+            uint32_t* const d_w_sf_t      = reinterpret_cast<uint32_t*>(st.d_mxfp8_x_buf + x_q_bytes + x_sf_t_bytes);
+            uint32_t* const d_bn_done_buf = reinterpret_cast<uint32_t*>(st.d_mxfp8_x_buf + x_q_bytes + x_sf_t_bytes + w_sf_t_bytes);
+
+            const bool     use_pdl   = m5_prefill_pdl_enabled();
+            const dim3     tgrid(((W.cols >> 7) + 31u) >> 5, (W.rows + 31u) >> 5);
+            const dim3     grid((W.rows + 127u) / 128u, n_bn_tiles);
+            const bool     use_h1    = (W.rows >= 3072u && T >= 2048u && W.cols <= 4096u);
+            CUtensorMap    tmW, tmX;
+            const bool     tma_ok    = st.ensure_tma_locked() &&
+                                       st.encode_tma_2d_u8_64x128(tmW, W.data, W.rows, W.cols, !use_h1) &&
+                                       st.encode_tma_2d_u8_64x128(tmX, d_x_e4m3, T, W.cols, true);
+            const bool     chain_pdl = use_pdl && tma_ok;
+            const bool     do_disc   = tma_ok && (T >= 512u) && (x_q_bytes >= (1ull << 20));
+            uint32_t*      const d_bn_done = do_disc ? d_bn_done_buf : nullptr;
+            const uint8_t* const d_x_disc  = do_disc ? d_x_e4m3 : nullptr;
+
+            k_m5_transpose_wsf<<<tgrid, 256u, 0, stream>>>(
+                W.scale, d_w_sf_t, W.rows, W.cols, chain_pdl ? 2u : 0u, d_bn_done, n_bn_tiles);
+
+            const bool     aligned16 = ((((uintptr_t)x | (uintptr_t)ln_w | (uintptr_t)ln_b) & 15u) == 0u);
+            const uint32_t q_pdl     = chain_pdl ? 3u : 0u;
+            if (aligned16 && W.cols == 3072u) {
+                pdl_launch(k_m5_layernorm_quant_bf16_to_mxfp8_1pass<12>, dim3(T), 384u, 0, stream, chain_pdl,
+                    x, ln_w, ln_b, d_x_e4m3, d_x_sf_t, T, eps, q_pdl);
+            } else if (aligned16 && W.cols == 5632u) {
+                pdl_launch(k_m5_layernorm_quant_bf16_to_mxfp8_1pass<22>, dim3(T), 704u, 0, stream, chain_pdl,
+                    x, ln_w, ln_b, d_x_e4m3, d_x_sf_t, T, eps, q_pdl);
+            } else {
+                pdl_launch(k_m5_layernorm_quant_bf16_to_mxfp8_2pass, dim3(T), 256u, 0, stream, chain_pdl,
+                    x, ln_w, ln_b, d_x_e4m3, d_x_sf_t, T, W.cols, eps, q_pdl);
+            }
+
+            if (tma_ok) {
+                const size_t   y_bytes  = (size_t)W.rows * (size_t)T * sizeof(__nv_bfloat16);
+                const bool     st_cs    = (y_bytes > (20ull << 20));
+                const uint32_t gemm_pdl = chain_pdl ? 1u : 0u;
+                if (st_cs) {
+                    pdl_launch(k_m5_mxfp8_omma_tma_128t_128x128x64<false, true, false>, grid, 128u, M5_MXFP8_TMA_SMEM_BYTES, stream, chain_pdl,
+                        tmW, tmX, d_w_sf_t, d_x_sf_t, y, W.rows, T, W.cols, gemm_pdl, d_x_disc, d_bn_done, 0.0f);
+                } else {
+                    pdl_launch(k_m5_mxfp8_omma_tma_128t_128x128x64<false, false, false>, grid, 128u, M5_MXFP8_TMA_SMEM_BYTES, stream, chain_pdl,
+                        tmW, tmX, d_w_sf_t, d_x_sf_t, y, W.rows, T, W.cols, gemm_pdl, d_x_disc, d_bn_done, 0.0f);
+                }
+            } else {
+                k_m5_mxfp8_omma_gemm_128x128x64<false><<<grid, 256u, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(W.data), d_w_sf_t, d_x_e4m3, d_x_sf_t, y, W.rows, T, W.cols);
+            }
+            return;
+        }
+    }
+
+    if (d_ln_fallback_buf != nullptr) {
+        launch_layernorm_bf16(x, ln_w, ln_b, d_ln_fallback_buf, T, W.cols, eps, stream);
+        launch_linear_bf16(d_ln_fallback_buf, W, y, T, false, stream);
+    }
 }
 
 void m5_prefill_set_nvfp4_1term_scope(bool allow) {

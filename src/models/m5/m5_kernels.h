@@ -170,6 +170,18 @@ void launch_layernorm_bf16(
     uint32_t T, uint32_t D, float eps,
     cudaStream_t stream);
 
+/* Wave 20B: Fused LayerNorm -> MXFP8 Block-32 Quant -> SM121 TMA QMMA.SF.16832 GEMM (0-ULP bit-exact).
+ * Eliminates the 24 MiB BF16 d_idx_q_in L2-evicting round-trip for DSA idx_q_proj during prefill (T >= 64). */
+void launch_layernorm_linear_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* ln_w,
+    const __nv_bfloat16* ln_b,
+    const M5LinearWeight& W,
+    __nv_bfloat16* y,
+    __nv_bfloat16* d_ln_fallback_buf,
+    uint32_t T, float eps,
+    cudaStream_t stream);
+
 /* Plain Residual Add: dst[t, i] += src[t, i] (BF16) */
 void launch_add_bf16(
     __nv_bfloat16* dst,
