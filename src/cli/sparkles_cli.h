@@ -31,7 +31,7 @@ extern "C" {
 #define SPARKLES_CLI_VERSION "0.1.0"
 #define SPARKLES_MAX_SESSIONS 64
 #define SPARKLES_MAX_SLOTS 64
-#define SPARKLES_HISTORY_LEN 120
+#define SPARKLES_HISTORY_LEN 256
 #define SPARKLES_MAX_BADGES 16
 
 /* ---- Enums -------------------------------------------------------------- */
@@ -232,6 +232,7 @@ typedef struct {
 
 /* Top-level CLI configuration (parsed from argv in sparkles_main.c). */
 typedef struct {
+    const char *argv0;         /* original argv[0] for OSC 7577 resume resolution (optional) */
     const char *attach_target; /* NULL: auto-discover; non-NULL: explicit host:port / session id */
     bool attach_mode;          /* true when --attach was passed */
     int interval_ms;           /* refresh interval, default 250 */
@@ -319,10 +320,69 @@ bool sparkles_parse_nvidia_smi_csv(const char *csv, SparklesSysMetrics *out);
 
 /* ---- TUI & output (tui.c) ------------------------------------------------- */
 
+/* Interactive viewport state (used by the live TUI loop and unit tests). */
+typedef struct {
+    int  cols;
+    int  rows;
+    bool color;
+    bool ascii;
+    bool paused;
+    bool active_only;
+    bool show_help;
+    bool show_picker;
+    int  picker_sel;
+    int  scroll_row;
+    int  interval_ms;
+    int  current_idx;
+    /* Updated during interactive frame layout/render: */
+    int  last_avail_slot_rows;
+    int  last_visible_slots;
+} SparklesTuiView;
+
 /* Run the interactive monitor loop until 'q'/Ctrl-C (or one frame when
  * cfg->once / cfg->json_mode / cfg->jsonl_mode). Returns the process exit
  * code. */
 int sparkles_run_top(const SparklesTopConfig *cfg);
+
+/* ANSI-aware visible column width of UTF-8 text (ignores CSI escapes). */
+int sparkles_tui_visible_width(const char *s, size_t len);
+
+/* ANSI-aware horizontal clip to at most max_cols visible columns into dst.
+ * Preserves escape sequences; appends "\x1b[0m" if clipped while an SGR
+ * style is active. Returns visible columns written (<= max_cols). */
+int sparkles_tui_clip_ansi(const char *src, size_t src_len, int max_cols,
+                           char *dst, size_t dst_cap, size_t *out_len);
+
+/* Order snapshot slots into out_indices[0..max_out): active slots (DECODE,
+ * PREFILL) first ordered by slot_id, followed by WARM then FREE ordered by
+ * slot_id (omitted when active_only is true). Returns count written. */
+int sparkles_tui_order_slots(const SparklesSnapshot *snap, bool active_only,
+                             int *out_indices, int max_out);
+
+/* Render one complete interactive frame (DEC-2026 sync, explicit 1-based
+ * \x1b[<row>;1H row positioning for rows 1..view->rows, ANSI-aware clipping
+ * to view->cols, and bottom-pinned footer at row view->rows with zero
+ * trailing \r\n) to fp. Clamps view->scroll_row and updates
+ * view->last_avail_slot_rows / view->last_visible_slots. */
+void sparkles_render_interactive_frame(FILE *fp,
+                                       const SparklesSnapshot *snap,
+                                       const SparklesMetricsTracker *tr,
+                                       const SparklesSysMetrics *sys,
+                                       const SparklesSession *sessions,
+                                       int num_sessions,
+                                       SparklesTuiView *view);
+
+/* Process terminal input bytes against view + snap. Handles single keys and
+ * ANSI CSI/SS3 sequences (Up/Down/PgUp/PgDn/Home/End, Ctrl-U/Ctrl-D, a, g/G,
+ * j/k, p/Space, s, Tab, +/-, r, ?, Esc, Enter, q/Ctrl-C).
+ * Returns 1 if quit requested, 0 otherwise. */
+int sparkles_tui_handle_input(SparklesTuiView *view,
+                              const SparklesSnapshot *snap,
+                              int num_sessions,
+                              const char *buf, size_t len,
+                              bool *out_need_refresh,
+                              bool *out_need_picker_scan,
+                              int *out_switch_session_idx);
 
 /* Render one human-readable frame. cols is the terminal width (0 = unknown);
  * color/ascii select ANSI color and Unicode-vs-ASCII glyphs. sess may be NULL

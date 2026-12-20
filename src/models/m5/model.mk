@@ -83,7 +83,7 @@ $(M5_BUILD)/m5_config.o: $(M5_DIR)/m5_config.cpp $(M5_DIR)/m5_config.h src/spark
 $(M5_BUILD)/m5_loader.o: $(M5_DIR)/m5_loader.cu $(M5_HOST_HEADERS) Makefile $(M5_MK) | $(M5_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(M5_INC) -c $< -o $@
 
-$(M5_BUILD)/m5_engine.o: $(M5_DIR)/m5_engine.cu $(M5_HOST_HEADERS) Makefile $(M5_MK) | $(M5_BUILD)
+$(M5_BUILD)/m5_engine.o: $(M5_DIR)/m5_engine.cu $(M5_HOST_HEADERS) src/core/lm_head_q2.cuh src/core/sm121_primitives.cuh Makefile $(M5_MK) | $(M5_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(M5_INC) -c $< -o $@
 
 $(M5_BUILD)/m5_mtp.o: $(M5_DIR)/m5_mtp.cu $(M5_HOST_HEADERS) Makefile $(M5_MK) | $(M5_BUILD)

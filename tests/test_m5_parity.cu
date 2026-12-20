@@ -17,8 +17,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #define CHECK(cond, msg)                                                           \
@@ -38,6 +41,498 @@ static double cosine_sim(const std::vector<float>& a, const std::vector<float>& 
     }
     return dot / (std::sqrt(na * nb) + 1e-12);
 }
+
+/* Self-contained H=128 synthetic M5 checkpoint generator for Wave 16C Q2 greedy lm_head
+ * integration, CUDA Graph, forced-fallback, and strict-bypass parity & sanitizer tests. */
+namespace q2_test_helper {
+
+struct StEntry {
+    std::string          name;
+    std::string          dtype;
+    std::vector<int>     shape;
+    std::vector<uint8_t> bytes;
+};
+
+static uint16_t f32_to_bf16_u16(float x) {
+    uint32_t b = 0u;
+    std::memcpy(&b, &x, sizeof(b));
+    const uint32_t lsb = (b >> 16) & 1u;
+    b += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(b >> 16);
+}
+
+static std::vector<uint8_t> make_bf16_rand(uint64_t& rng, size_t n, float scale) {
+    std::vector<uint8_t> out(n * 2u);
+    for (size_t i = 0u; i < n; ++i) {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        const int32_t s = static_cast<int32_t>((rng >> 33) & 0x7FFFFFFFull) - 0x40000000;
+        const float v = (static_cast<float>(s) / static_cast<float>(0x40000000)) * scale;
+        const uint16_t u = f32_to_bf16_u16(v);
+        out[i * 2u + 0u] = static_cast<uint8_t>(u & 0xFFu);
+        out[i * 2u + 1u] = static_cast<uint8_t>(u >> 8);
+    }
+    return out;
+}
+
+static std::vector<uint8_t> make_bf16_ones(size_t n) {
+    const uint16_t one = f32_to_bf16_u16(1.0f);
+    std::vector<uint8_t> out(n * 2u);
+    for (size_t i = 0u; i < n; ++i) {
+        out[i * 2u + 0u] = static_cast<uint8_t>(one & 0xFFu);
+        out[i * 2u + 1u] = static_cast<uint8_t>(one >> 8);
+    }
+    return out;
+}
+
+static std::vector<uint8_t> make_f32_vec(const std::vector<float>& vals) {
+    std::vector<uint8_t> out(vals.size() * 4u);
+    std::memcpy(out.data(), vals.data(), out.size());
+    return out;
+}
+
+static std::vector<uint8_t> make_f32_rand(uint64_t& rng, size_t n, float scale) {
+    std::vector<float> vals(n);
+    for (size_t i = 0u; i < n; ++i) {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        const int32_t s = static_cast<int32_t>((rng >> 33) & 0x7FFFFFFFull) - 0x40000000;
+        vals[i] = (static_cast<float>(s) / static_cast<float>(0x40000000)) * scale;
+    }
+    return make_f32_vec(vals);
+}
+
+static bool write_safetensors_file(const std::string& path, const std::vector<StEntry>& entries) {
+    std::string hdr = "{";
+    size_t off = 0u;
+    for (size_t i = 0u; i < entries.size(); ++i) {
+        const StEntry& e = entries[i];
+        if (i > 0u) hdr += ",";
+        hdr += "\"" + e.name + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
+        for (size_t d = 0u; d < e.shape.size(); ++d) {
+            if (d > 0u) hdr += ",";
+            hdr += std::to_string(e.shape[d]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + e.bytes.size()) + "]}";
+        off += e.bytes.size();
+    }
+    hdr += "}";
+    while ((hdr.size() & 7u) != 0u) hdr.push_back(' ');
+
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) return false;
+    const uint64_t hlen = static_cast<uint64_t>(hdr.size());
+    ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+    ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    for (const StEntry& e : entries) {
+        ofs.write(reinterpret_cast<const char*>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
+    }
+    return ofs.good();
+}
+
+static bool generate_h128_checkpoint(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return false;
+
+    constexpr int H        = 128;
+    constexpr int DENSE_I  = 256;
+    constexpr int HQ       = 2;
+    constexpr int HEAD_DIM = 32;
+    constexpr int IDX_DIM  = 32;
+    constexpr int IDX_TOPK = 16;
+    constexpr int GDP_H    = 2;
+    constexpr int GDP_DK   = 16;
+    constexpr int GDP_DV   = 16;
+    constexpr int GDP_CK   = 4;
+    constexpr int GDP_HH   = 3;
+    constexpr int E        = 4;
+    constexpr int TOP_K    = 2;
+    constexpr int LATENT   = 32;
+    constexpr int MOE_I    = 64;
+    constexpr int SHARED_I = 64;
+    constexpr int VOCAB    = 1040;
+    constexpr int R        = 3;
+
+    {
+        std::ofstream cf(dir + "/config.json");
+        if (!cf) return false;
+        cf << "{\n"
+           << "  \"architectures\": [\"NemotronShortcutForCausalLM\"],\n"
+           << "  \"model_type\": \"nemotron_shortcut\",\n"
+           << "  \"hidden_size\": " << H << ",\n"
+           << "  \"intermediate_size\": " << DENSE_I << ",\n"
+           << "  \"vocab_size\": " << VOCAB << ",\n"
+           << "  \"num_hidden_layers\": 2,\n"
+           << "  \"hybrid_layer_pattern\": \"M*E\",\n"
+           << "  \"wide_residual_num_streams\": " << R << ",\n"
+           << "  \"wide_residual_learned_retention\": true,\n"
+           << "  \"wide_residual_retention_max_forget\": 0.1,\n"
+           << "  \"residual_in_fp32\": false,\n"
+           << "  \"tie_word_embeddings\": false,\n"
+           << "  \"rms_norm_eps\": 1e-5,\n"
+           << "  \"num_attention_heads\": " << HQ << ",\n"
+           << "  \"num_key_value_heads\": 1,\n"
+           << "  \"head_dim\": " << HEAD_DIM << ",\n"
+           << "  \"index_head_dim\": " << IDX_DIM << ",\n"
+           << "  \"index_topk\": " << IDX_TOPK << ",\n"
+           << "  \"gdp_num_heads\": " << GDP_H << ",\n"
+           << "  \"gdp_num_groups\": " << GDP_H << ",\n"
+           << "  \"gdp_key_head_dim\": " << GDP_DK << ",\n"
+           << "  \"gdp_head_dim\": " << GDP_DV << ",\n"
+           << "  \"gdp_conv_kernel\": " << GDP_CK << ",\n"
+           << "  \"gdp_num_householder\": " << GDP_HH << ",\n"
+           << "  \"gdp_norm_eps\": 1e-5,\n"
+           << "  \"n_routed_experts\": " << E << ",\n"
+           << "  \"num_experts_per_tok\": " << TOP_K << ",\n"
+           << "  \"moe_latent_size\": " << LATENT << ",\n"
+           << "  \"moe_intermediate_size\": " << MOE_I << ",\n"
+           << "  \"moe_shared_expert_intermediate_size\": " << SHARED_I << ",\n"
+           << "  \"moe_use_norm_before_up_proj\": true,\n"
+           << "  \"moe_shortcut_post_norm\": false,\n"
+           << "  \"routed_scaling_factor\": 3.16,\n"
+           << "  \"activation_clamp_value\": 16.0,\n"
+           << "  \"moe_router_bias_space\": \"score\",\n"
+           << "  \"num_nextn_predict_layers\": 1,\n"
+           << "  \"mtp_use_repeated_layer\": true,\n"
+           << "  \"moe_shortcut_disable_mtp\": false\n"
+           << "}\n";
+    }
+
+    uint64_t rng = 0x16C0DE5123456789ull;
+    std::vector<StEntry> ts;
+    auto add_bf16 = [&](const std::string& name, std::vector<int> shape, std::vector<uint8_t> data) {
+        ts.push_back(StEntry{name, "BF16", std::move(shape), std::move(data)});
+    };
+    auto add_f32 = [&](const std::string& name, std::vector<int> shape, std::vector<uint8_t> data) {
+        ts.push_back(StEntry{name, "F32", std::move(shape), std::move(data)});
+    };
+
+    const std::string lm = "model.";
+    add_bf16(lm + "embed_tokens.weight", {VOCAB, H}, make_bf16_rand(rng, (size_t)VOCAB * H, 0.25f));
+    add_f32 (lm + "residual_readout.logit", {R}, make_f32_vec({0.1f, -0.2f, 0.3f}));
+    add_bf16(lm + "norm.weight", {H}, make_bf16_ones(H));
+    add_bf16("lm_head.weight", {VOCAB, H}, make_bf16_rand(rng, (size_t)VOCAB * H, 0.20f));
+
+    const int val_dim     = GDP_H * GDP_DV;
+    const int key_dim     = GDP_H * GDP_DK;
+    const int conv_dim    = GDP_HH * val_dim + (GDP_HH + 1) * key_dim;
+    const int in_proj_dim = val_dim + conv_dim + (GDP_HH + 1) * GDP_H;
+    const int q_dim       = HQ * HEAD_DIM;
+
+    /* Layer 0: linear_attention (M) */
+    {
+        const std::string lp = lm + "layers.0.";
+        add_f32 (lp + "residual_connection.read_logit", {R}, make_f32_vec({0.05f, -0.1f, 0.2f}));
+        add_f32 (lp + "residual_connection.write_logit", {R}, make_f32_vec({-0.1f, 0.15f, 0.05f}));
+        add_f32 (lp + "residual_connection.retention_logit", {R}, make_f32_vec({1.5f, 1.0f, 2.0f}));
+        add_bf16(lp + "input_layernorm.weight", {H}, make_bf16_ones(H));
+        add_bf16(lp + "mixer.in_proj.weight", {in_proj_dim, H}, make_bf16_rand(rng, (size_t)in_proj_dim * H, 0.08f));
+        add_bf16(lp + "mixer.conv1d.weight", {conv_dim, 1, GDP_CK}, make_bf16_rand(rng, (size_t)conv_dim * GDP_CK, 0.15f));
+        add_f32 (lp + "mixer.A_log", {GDP_H}, make_f32_vec({-0.5f, -0.5f}));
+        add_f32 (lp + "mixer.dt_bias", {GDP_H}, make_f32_vec({0.1f, 0.1f}));
+        add_bf16(lp + "mixer.norm.weight", {val_dim}, make_bf16_ones(val_dim));
+        add_bf16(lp + "mixer.out_proj.weight", {H, val_dim}, make_bf16_rand(rng, (size_t)H * val_dim, 0.08f));
+    }
+
+    /* Layer 1: shortcut_moe_attn (*E) */
+    {
+        const std::string lp = lm + "layers.1.";
+        add_f32 (lp + "residual_connection.read_logit", {R}, make_f32_vec({0.1f, -0.1f, 0.2f}));
+        add_f32 (lp + "residual_connection.write_logit", {R}, make_f32_vec({-0.1f, 0.15f, 0.05f}));
+        add_f32 (lp + "residual_connection.retention_logit", {R}, make_f32_vec({1.5f, 1.0f, 2.0f}));
+        add_bf16(lp + "input_layernorm.weight", {H}, make_bf16_ones(H));
+        add_bf16(lp + "mixer.qkv_proj.weight", {q_dim + 2 * HEAD_DIM, H},
+                 make_bf16_rand(rng, (size_t)(q_dim + 2 * HEAD_DIM) * H, 0.08f));
+        add_bf16(lp + "mixer.o_proj.weight", {H, q_dim}, make_bf16_rand(rng, (size_t)H * q_dim, 0.08f));
+        add_bf16(lp + "mixer.indexer.q_proj.weight", {IDX_DIM, H}, make_bf16_rand(rng, (size_t)IDX_DIM * H, 0.08f));
+        add_bf16(lp + "mixer.indexer.k_proj.weight", {IDX_DIM, H}, make_bf16_rand(rng, (size_t)IDX_DIM * H, 0.08f));
+        add_f32 (lp + "shortcut_read.logit", {R}, make_f32_vec({0.2f, 0.0f, -0.2f}));
+        add_bf16(lp + "shortcut_input_layernorm.weight", {H}, make_bf16_ones(H));
+        add_f32 (lp + "moe_residual_connection.read_logit", {R}, make_f32_vec({-0.1f, 0.2f, 0.1f}));
+        add_f32 (lp + "moe_residual_connection.write_logit", {R}, make_f32_vec({0.1f, 0.1f, -0.05f}));
+        add_f32 (lp + "moe_residual_connection.retention_logit", {R}, make_f32_vec({1.2f, 1.8f, 0.9f}));
+        add_bf16(lp + "pre_moe_layernorm.weight", {H}, make_bf16_ones(H));
+        add_f32 (lp + "moe.gate.weight", {E, H}, make_f32_rand(rng, (size_t)E * H, 0.08f));
+        add_f32 (lp + "moe.gate.e_score_correction_bias", {E}, make_f32_vec({0.0f, 0.01f, 0.02f, 0.03f}));
+        add_bf16(lp + "moe.fc1_latent_proj.weight", {LATENT, H}, make_bf16_rand(rng, (size_t)LATENT * H, 0.08f));
+        add_bf16(lp + "moe.experts.up_proj", {E, MOE_I, LATENT}, make_bf16_rand(rng, (size_t)E * MOE_I * LATENT, 0.08f));
+        add_bf16(lp + "moe.experts.down_proj", {E, LATENT, MOE_I}, make_bf16_rand(rng, (size_t)E * LATENT * MOE_I, 0.08f));
+        add_bf16(lp + "moe.fc2_norm.weight", {LATENT}, make_bf16_ones(LATENT));
+        add_bf16(lp + "moe.fc2_latent_proj.weight", {H, LATENT}, make_bf16_rand(rng, (size_t)H * LATENT, 0.08f));
+        add_bf16(lp + "moe.shared_experts.up_proj.weight", {SHARED_I, H}, make_bf16_rand(rng, (size_t)SHARED_I * H, 0.08f));
+        add_bf16(lp + "moe.shared_experts.down_proj.weight", {H, SHARED_I}, make_bf16_rand(rng, (size_t)H * SHARED_I, 0.08f));
+    }
+
+    /* MTP layer 0 */
+    {
+        const std::string mp = lm + "mtp.layers.0.";
+        const std::string bp = mp + "block.";
+        add_bf16(mp + "enorm.weight", {H}, make_bf16_ones(H));
+        add_bf16(mp + "hnorm.weight", {H}, make_bf16_ones(H));
+        add_bf16(mp + "eh_proj.weight", {H, 2 * H}, make_bf16_rand(rng, (size_t)H * 2 * H, 0.06f));
+        add_bf16(mp + "final_layernorm.weight", {H}, make_bf16_ones(H));
+        add_bf16(bp + "input_layernorm.weight", {H}, make_bf16_ones(H));
+        add_bf16(bp + "shortcut_input_layernorm.weight", {H}, make_bf16_ones(H));
+        add_bf16(bp + "pre_moe_layernorm.weight", {H}, make_bf16_ones(H));
+        add_bf16(bp + "mixer.qkv_proj.weight", {q_dim + 2 * HEAD_DIM, H},
+                 make_bf16_rand(rng, (size_t)(q_dim + 2 * HEAD_DIM) * H, 0.06f));
+        add_bf16(bp + "mixer.o_proj.weight", {H, q_dim}, make_bf16_rand(rng, (size_t)H * q_dim, 0.06f));
+        add_f32 (bp + "moe.gate.weight", {E, H}, make_f32_rand(rng, (size_t)E * H, 0.06f));
+        add_bf16(bp + "moe.fc1_latent_proj.weight", {LATENT, H}, make_bf16_rand(rng, (size_t)LATENT * H, 0.06f));
+        add_bf16(bp + "moe.experts.up_proj", {E, MOE_I, LATENT}, make_bf16_rand(rng, (size_t)E * MOE_I * LATENT, 0.06f));
+        add_bf16(bp + "moe.experts.down_proj", {E, LATENT, MOE_I}, make_bf16_rand(rng, (size_t)E * LATENT * MOE_I, 0.06f));
+        add_bf16(bp + "moe.fc2_norm.weight", {LATENT}, make_bf16_ones(LATENT));
+        add_bf16(bp + "moe.fc2_latent_proj.weight", {H, LATENT}, make_bf16_rand(rng, (size_t)H * LATENT, 0.06f));
+        add_bf16(bp + "moe.shared_experts.up_proj.weight", {SHARED_I, H}, make_bf16_rand(rng, (size_t)SHARED_I * H, 0.06f));
+        add_bf16(bp + "moe.shared_experts.down_proj.weight", {H, SHARED_I}, make_bf16_rand(rng, (size_t)H * SHARED_I, 0.06f));
+    }
+
+    return write_safetensors_file(dir + "/model.safetensors", ts);
+}
+
+static int run_q2_mode_check(const std::string& dir, M5DenseQuantMode dmode, const char* tag) {
+    M5RuntimeOptions base_opts{};
+    base_opts.max_batch      = 2u;
+    base_opts.max_ctx        = 256u;
+    base_opts.prefill_chunk  = 64u;
+    base_opts.dense_mode     = dmode;
+    base_opts.use_cuda_graph = true;
+    base_opts.use_mtp        = true;
+    base_opts.mtp_depth      = 3u;
+    base_opts.mtp_adaptive   = false;
+    base_opts.enable_vision  = false;
+    base_opts.use_lm_head_q2 = false;
+
+    M5RuntimeOptions q2_opts = base_opts;
+    q2_opts.use_lm_head_q2   = true;
+
+    double load_s = 0.0;
+    M5Engine* eng_ref = m5_engine_create(dir.c_str(), &base_opts, &load_s);
+    CHECK(eng_ref != nullptr, "Q2 test: exact reference engine_create failed");
+    CHECK(!m5_engine_has_lm_head_q2(eng_ref), "Q2 test: exact ref engine must have Q2 disabled");
+
+    M5Engine* eng_q2 = m5_engine_create(dir.c_str(), &q2_opts, &load_s);
+    CHECK(eng_q2 != nullptr, "Q2 test: Q2 engine_create failed");
+    const bool env_disabled = (std::getenv("SPARKLES_M5_LM_HEAD_Q2") != nullptr &&
+                               std::strcmp(std::getenv("SPARKLES_M5_LM_HEAD_Q2"), "0") == 0);
+    if (env_disabled) {
+        CHECK(!m5_engine_has_lm_head_q2(eng_q2), "SPARKLES_M5_LM_HEAD_Q2=0 must disable Q2");
+        m5_engine_free(eng_q2);
+        m5_engine_free(eng_ref);
+        std::printf("[Wave 16C Q2 %s] SPARKLES_M5_LM_HEAD_Q2=0 override verified\n", tag);
+        return 0;
+    }
+    CHECK(m5_engine_has_lm_head_q2(eng_q2), "Q2 test: H=128 engine must have Q2 active");
+
+    double warm_ms = 0.0;
+    CHECK(m5_engine_warmup_serving_graphs(eng_ref, &warm_ms), "Q2 test: ref warmup failed");
+    CHECK(m5_engine_warmup_serving_graphs(eng_q2,  &warm_ms), "Q2 test: q2 warmup failed");
+    CHECK(m5_engine_lazy_graph_captures(eng_q2) == 0ull, "Q2 test: warmup must leave lazy_graph_captures==0");
+
+    const int32_t p0[4] = {1, 17, 42, 99};
+    const int32_t p1[4] = {1, 55, 88, 123};
+    M5SamplingParams greedy{};
+    greedy.temperature = 0.0f;
+
+    int32_t r_t0 = -1, q_t0 = -1, r_t1 = -1, q_t1 = -1;
+    CHECK(m5_engine_prefill_chunk(eng_ref, 0u, p0, 4u, true, &greedy, &r_t0, true), "ref prefill s0");
+    CHECK(m5_engine_prefill_chunk(eng_q2,  0u, p0, 4u, true, &greedy, &q_t0, true), "q2 prefill s0");
+    CHECK(r_t0 == q_t0, "Q2 test: prefill s0 mismatch");
+    CHECK(m5_engine_prefill_chunk(eng_ref, 1u, p1, 4u, true, &greedy, &r_t1, false), "ref prefill s1");
+    CHECK(m5_engine_prefill_chunk(eng_q2,  1u, p1, 4u, true, &greedy, &q_t1, false), "q2 prefill s1");
+    CHECK(r_t1 == q_t1, "Q2 test: prefill s1 mismatch");
+
+    M5StateSnapshot* snap_r0 = m5_engine_alloc_snapshot(eng_ref);
+    M5StateSnapshot* snap_r1 = m5_engine_alloc_snapshot(eng_ref);
+    M5StateSnapshot* snap_q0 = m5_engine_alloc_snapshot(eng_q2);
+    M5StateSnapshot* snap_q1 = m5_engine_alloc_snapshot(eng_q2);
+    CHECK(m5_engine_save_snapshot(eng_ref, 0u, snap_r0) && m5_engine_save_snapshot(eng_ref, 1u, snap_r1) &&
+          m5_engine_save_snapshot(eng_q2,  0u, snap_q0) && m5_engine_save_snapshot(eng_q2,  1u, snap_q1),
+          "Q2 test: save snapshots");
+
+    /* 1. c1 greedy AR decode (captured decode_q2 graph) */
+    const uint32_t s0 = 0u;
+    int32_t rc = r_t0, qc = q_t0;
+    for (int step = 0; step < 6; ++step) {
+        int32_t ro = -1, qo = -1;
+        CHECK(m5_engine_decode_slots(eng_ref, 1u, &s0, &rc, &greedy, &ro), "ref c1 decode");
+        CHECK(m5_engine_decode_slots(eng_q2,  1u, &s0, &qc, &greedy, &qo), "q2 c1 decode");
+        CHECK(ro == qo, "Q2 test: c1 greedy AR decode diverged from exact lm_head!");
+        rc = ro; qc = qo;
+    }
+    CHECK(m5_engine_q2_calls(eng_q2) == 6ull, "Q2 test: c1 must invoke Q2 6 times");
+    CHECK(m5_engine_lazy_graph_captures(eng_q2) == 0ull, "Q2 test: c1 caused lazy capture!");
+
+    /* Lazy exact get_last_logits refresh after Q2 decode */
+    {
+        const uint32_t V = m5_engine_config(eng_q2)->vocab_size;
+        std::vector<float> lr(V, 0.0f), lq(V, 0.0f);
+        CHECK(m5_engine_get_last_logits(eng_ref, 0u, lr.data()), "ref get_last_logits");
+        CHECK(m5_engine_get_last_logits(eng_q2,  0u, lq.data()), "q2 lazy get_last_logits");
+        CHECK(cosine_sim(lr, lq) > 0.999999, "Q2 test: lazy get_last_logits mismatch!");
+    }
+
+    /* 2. c2 batched greedy decode (captured decode_q2 B=2 graph) */
+    CHECK(m5_engine_restore_snapshot(eng_ref, 0u, snap_r0, 4u) &&
+          m5_engine_restore_snapshot(eng_ref, 1u, snap_r1, 4u) &&
+          m5_engine_restore_snapshot(eng_q2,  0u, snap_q0, 4u) &&
+          m5_engine_restore_snapshot(eng_q2,  1u, snap_q1, 4u), "restore for c2");
+    const uint32_t slots2[2] = {0u, 1u};
+    const M5SamplingParams sp2[2] = {greedy, greedy};
+    int32_t in_r[2] = {r_t0, r_t1}, in_q[2] = {q_t0, q_t1};
+    for (int step = 0; step < 4; ++step) {
+        int32_t out_r[2]{}, out_q[2]{};
+        CHECK(m5_engine_decode_slots(eng_ref, 2u, slots2, in_r, sp2, out_r), "ref c2 decode");
+        CHECK(m5_engine_decode_slots(eng_q2,  2u, slots2, in_q, sp2, out_q), "q2 c2 decode");
+        CHECK(out_r[0] == out_q[0] && out_r[1] == out_q[1], "Q2 test: c2 greedy decode diverged!");
+        in_r[0] = out_r[0]; in_r[1] = out_r[1];
+        in_q[0] = out_q[0]; in_q[1] = out_q[1];
+    }
+    CHECK(m5_engine_lazy_graph_captures(eng_q2) == 0ull, "Q2 test: c2 caused lazy capture!");
+
+    /* 3. B=1 MTP-3 greedy verify (captured verify_q2 B=1 graph) */
+    CHECK(m5_engine_restore_snapshot(eng_ref, 0u, snap_r0, 4u) &&
+          m5_engine_restore_snapshot(eng_q2,  0u, snap_q0, 4u), "restore for B=1 MTP");
+    {
+        std::vector<int32_t> seq_r, seq_q;
+        int32_t cr = r_t0, cq = q_t0;
+        while (seq_r.size() < 8u) {
+            int32_t tr[8]{}; uint32_t nr = 0u; uint64_t dr = 0ull, ar = 0ull;
+            CHECK(m5_engine_spec_step_slot0(eng_ref, cr, 8u - (uint32_t)seq_r.size(), true, tr, &nr, &dr, &ar, &greedy),
+                  "ref B=1 MTP");
+            for (uint32_t i = 0u; i < nr; ++i) { seq_r.push_back(tr[i]); cr = tr[i]; }
+        }
+        while (seq_q.size() < 8u) {
+            int32_t tq[8]{}; uint32_t nq = 0u; uint64_t dq = 0ull, aq = 0ull;
+            CHECK(m5_engine_spec_step_slot0(eng_q2, cq, 8u - (uint32_t)seq_q.size(), true, tq, &nq, &dq, &aq, &greedy),
+                  "q2 B=1 MTP");
+            for (uint32_t i = 0u; i < nq; ++i) { seq_q.push_back(tq[i]); cq = tq[i]; }
+        }
+        CHECK(seq_r == seq_q, "Q2 test: B=1 MTP-3 greedy verify diverged from exact lm_head!");
+    }
+    CHECK(m5_engine_lazy_graph_captures(eng_q2) == 0ull, "Q2 test: B=1 MTP caused lazy capture!");
+
+    /* 4. B=2 batched MTP-3 greedy verify (captured verify_q2 B=2 graph) */
+    CHECK(m5_engine_restore_snapshot(eng_ref, 0u, snap_r0, 4u) &&
+          m5_engine_restore_snapshot(eng_ref, 1u, snap_r1, 4u) &&
+          m5_engine_restore_snapshot(eng_q2,  0u, snap_q0, 4u) &&
+          m5_engine_restore_snapshot(eng_q2,  1u, snap_q1, 4u), "restore for B=2 MTP");
+    {
+        const uint32_t max_emit[2] = {4u, 4u};
+        int32_t tok_r[2] = {r_t0, r_t1}, tok_q[2] = {q_t0, q_t1};
+        int32_t out_r[16]{}, out_q[16]{};
+        uint32_t cnt_r[2]{}, cnt_q[2]{}, uk_r = 0u, uk_q = 0u;
+        uint64_t dr = 0ull, ar = 0ull, dq = 0ull, aq = 0ull;
+        CHECK(m5_engine_spec_step_batch(eng_ref, 2u, slots2, tok_r, max_emit, 3u, out_r, cnt_r, &dr, &ar, &uk_r, sp2),
+              "ref B=2 MTP");
+        CHECK(m5_engine_spec_step_batch(eng_q2,  2u, slots2, tok_q, max_emit, 3u, out_q, cnt_q, &dq, &aq, &uk_q, sp2),
+              "q2 B=2 MTP");
+        CHECK(cnt_r[0] == cnt_q[0] && cnt_r[1] == cnt_q[1], "Q2 test: B=2 MTP count mismatch");
+        for (uint32_t b = 0u; b < 2u; ++b) {
+            for (uint32_t i = 0u; i < cnt_r[b]; ++i) {
+                CHECK(out_r[b * 8u + i] == out_q[b * 8u + i], "Q2 test: B=2 MTP token diverged!");
+            }
+        }
+    }
+    CHECK(m5_engine_lazy_graph_captures(eng_q2) == 0ull, "Q2 test: B=2 MTP caused lazy capture!");
+
+    /* 5. Strict bypass gate: temperature > 0, presence_penalty != 0, eval_logits, prefill_logprobs */
+    {
+        const uint64_t calls_before = m5_engine_q2_calls(eng_q2);
+        M5SamplingParams stoch{};
+        stoch.temperature = 0.8f;
+        stoch.seed = 99ull;
+        int32_t out_s = -1;
+        CHECK(m5_engine_decode_slots(eng_q2, 1u, &s0, &q_t0, &stoch, &out_s), "stoch decode");
+
+        M5SamplingParams pen{};
+        pen.temperature = 0.0f;
+        pen.presence_penalty = 0.5f;
+        CHECK(m5_engine_decode_slots(eng_q2, 1u, &s0, &q_t0, &pen, &out_s), "presence decode");
+
+        uint32_t ep = 3u;
+        std::vector<float> el(m5_engine_config(eng_q2)->vocab_size, 0.0f);
+        CHECK(m5_engine_eval_logits(eng_q2, p0, 4u, &ep, 1u, el.data(), &out_s, false), "eval_logits");
+
+        const int32_t tgt_lp[4] = {17, 42, 99, -1};
+        float lps[4]{};
+        m5_engine_reset_session(eng_q2, 0u);
+        CHECK(m5_engine_prefill_chunk_logprobs(eng_q2, 0u, p0, 4u, tgt_lp, lps, true, &greedy, &out_s),
+              "prefill_chunk_logprobs");
+
+        CHECK(m5_engine_q2_calls(eng_q2) == calls_before,
+              "STRICT BYPASS VIOLATION: Q2 was invoked during stochastic/penalty/logprobs path!");
+    }
+
+    /* 6. Forced fallback check (kFlagAmbiguousMargin / overflow): verify exact lm_head rescore triggers
+     *    and produces 100% bit-exact argmax on both decode_slots AND B=1/B=2 MTP verify! */
+    {
+        m5_engine_set_q2_screen_params_for_test(eng_q2, 0.0f, 0.0f, 1.0e6f);
+        CHECK(m5_engine_warmup_serving_graphs(eng_q2, &warm_ms), "re-warmup after forced-fallback params");
+        const uint64_t fb_before = m5_engine_q2_fallbacks(eng_q2);
+
+        CHECK(m5_engine_restore_snapshot(eng_ref, 0u, snap_r0, 4u) &&
+              m5_engine_restore_snapshot(eng_ref, 1u, snap_r1, 4u) &&
+              m5_engine_restore_snapshot(eng_q2,  0u, snap_q0, 4u) &&
+              m5_engine_restore_snapshot(eng_q2,  1u, snap_q1, 4u), "restore for forced fallback");
+
+        int32_t out_r[2]{}, out_q[2]{};
+        int32_t in_r2[2] = {r_t0, r_t1}, in_q2[2] = {q_t0, q_t1};
+        CHECK(m5_engine_decode_slots(eng_ref, 2u, slots2, in_r2, sp2, out_r), "ref c2 fb");
+        CHECK(m5_engine_decode_slots(eng_q2,  2u, slots2, in_q2, sp2, out_q), "q2 c2 fb");
+        CHECK(out_r[0] == out_q[0] && out_r[1] == out_q[1], "Q2 forced-fallback c2 diverged!");
+        CHECK(m5_engine_q2_fallbacks(eng_q2) >= fb_before + 2ull,
+              "Q2 forced-fallback c2 did not trigger exact fallback rescore!");
+
+        const uint64_t fb_mid = m5_engine_q2_fallbacks(eng_q2);
+        const uint32_t max_emit[2] = {4u, 4u};
+        int32_t mtp_r[16]{}, mtp_q[16]{};
+        uint32_t cnt_r[2]{}, cnt_q[2]{}, uk_r = 0u, uk_q = 0u;
+        uint64_t dr = 0ull, ar = 0ull, dq = 0ull, aq = 0ull;
+        CHECK(m5_engine_spec_step_batch(eng_ref, 2u, slots2, out_r, max_emit, 3u, mtp_r, cnt_r, &dr, &ar, &uk_r, sp2),
+              "ref B=2 MTP fb");
+        CHECK(m5_engine_spec_step_batch(eng_q2,  2u, slots2, out_q, max_emit, 3u, mtp_q, cnt_q, &dq, &aq, &uk_q, sp2),
+              "q2 B=2 MTP fb");
+        CHECK(cnt_r[0] == cnt_q[0] && cnt_r[1] == cnt_q[1], "Q2 forced-fallback B=2 MTP count mismatch!");
+        for (uint32_t b = 0u; b < 2u; ++b) {
+            for (uint32_t i = 0u; i < cnt_r[b]; ++i) {
+                CHECK(mtp_r[b * 8u + i] == mtp_q[b * 8u + i], "Q2 forced-fallback B=2 MTP diverged!");
+            }
+        }
+        CHECK(m5_engine_q2_fallbacks(eng_q2) >= fb_mid + 8ull,
+              "Q2 forced-fallback B=2 MTP did not trigger exact fallback rescore!");
+    }
+
+    const uint64_t total_calls = m5_engine_q2_calls(eng_q2);
+    const uint64_t total_fb    = m5_engine_q2_fallbacks(eng_q2);
+    std::printf("[Wave 16C Q2 %s] c1/c2 AR + B=1/B=2 MTP bit-exact, lazy=0, bypass+fallback verified (fb=%llu/%llu)\n",
+                tag, (unsigned long long)total_fb, (unsigned long long)total_calls);
+
+    m5_engine_free_snapshot(snap_r0);
+    m5_engine_free_snapshot(snap_r1);
+    m5_engine_free_snapshot(snap_q0);
+    m5_engine_free_snapshot(snap_q1);
+    m5_engine_free(eng_q2);
+    m5_engine_free(eng_ref);
+    return 0;
+}
+
+static int run_all_q2_tests() {
+    const std::string dir = "/tmp/sparkles_m5_q2_test_" + std::to_string(static_cast<unsigned long>(getpid()));
+    struct DirGuard {
+        std::string p;
+        ~DirGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } guard{dir};
+
+    CHECK(generate_h128_checkpoint(dir), "Q2 test: failed to generate H=128 synthetic checkpoint");
+    if (run_q2_mode_check(dir, M5_DENSE_BF16, "BF16") != 0) return 1;
+    if (run_q2_mode_check(dir, M5_DENSE_FP8,  "MXFP8") != 0) return 1;
+    return 0;
+}
+
+} /* namespace q2_test_helper */
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -338,6 +833,12 @@ int main(int argc, char** argv) {
 
     m5_engine_free_snapshot(snap);
     m5_engine_free(eng);
-    std::printf("ALL M5 CUDA PARITY TESTS PASSED (WAVES 1, 2, 3 + DAY-0 HARDENING).\n");
+
+    /* 8. Wave 16C: Shared Q2 Greedy lm_head (H=128 BF16 & MXFP8: c1/c2 AR + B=1/B=2 MTP + Bypass + Forced Fallback) */
+    if (q2_test_helper::run_all_q2_tests() != 0) {
+        return 1;
+    }
+
+    std::printf("ALL M5 CUDA PARITY TESTS PASSED (WAVES 1, 2, 3, 16C Q2 + DAY-0 HARDENING).\n");
     return 0;
 }

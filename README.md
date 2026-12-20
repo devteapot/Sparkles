@@ -9,7 +9,7 @@ Sparkles is a C++17 and CUDA 13.5 inference engine, HTTP/SSE server (`build/spar
 
 - **Qwen4-35B-A3B (`--arch qwen4`).** 40-layer hybrid GDN/QSA MoE (21.7 GB NVFP4), 1M VMM KV, 27-layer CUDA ViT, Leviathan DFlash2 and MTP, `.svec` steering. Weights: [`Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B), [`Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
 - **Inkling-2-Mini (`--arch inkling2`).** 30B-A3B looped hybrid SWA/Full MoE (24 physical, 48 logical layers), 1M VMM FP8 KV, 23-layer CUDA ViT, Leviathan DSpark NVFP4. Weights: `thinkingmachines/Inkling-2-Mini`.
-- **Mistral 5 Nano and Flash (`--arch m5`).** 95.2B-A6.7B Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and 422B-A24B Flash (`NemotronShortcut`). Native MXFP4 experts, MXFP8 default (`--dense-mode nvfp4` opt-in), 1M VMM FP8 KV and DSA indexer, adaptive MTP (`k=4..7`, `c1..c8`), 30-layer Pixtral ViT (`--vision-fp8`), `.svec` steering.
+- **Mistral 5 Nano and Flash (`--arch m5`).** 95.2B-A6.7B Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and 422B-A24B Flash (`NemotronShortcut`). Native MXFP4 experts, MXFP8 default (`--dense-mode nvfp4` opt-in), exact 2-stage Q2 greedy `lm_head`, 1M VMM FP8 KV and DSA indexer, hybrid consensus-suffix and adaptive MTP (`k=4..7`, `c1..c8`), 30-layer Pixtral ViT (`--vision-fp8`), `.svec` steering.
 
 ## Headline performance on DGX Spark GB10
 
@@ -19,8 +19,8 @@ Measured uncontested on GB10 (`sm_121a`, 48 SMs, 119.6 GiB UMA, CUDA 13.5) at `t
 |---|---|---|---|---|---|
 | **Qwen4-35B-A3B** (Q4GB10 H2) | 81.6 AR; 161.1 greedy / 151.2 sampled | c4 337.7 code / 698.8 JSON; c32 949.3 SSE | 7,535 (4K), 7,665 (8K), 7,115 (128K) | 50.9 GB (1M c32), 3.5 s warm | 88.4% (304/344), 11/12 smoke, 1M 4/4 needles |
 | **Inkling-2-Mini** (FP8 KV, INT8, DSpark) | 70.0 code/JSON, 53.2 mixed sampled | c32 959.5 greedy, 478.0 sampled | 2,754 (8K), 2,595 (32K), 2,013 (128K) | 20.4 GB (1M c32) | 11/12 smoke, 12/12 needles (8K to 256K) |
-| **M5 Nano** (FP8 default) | 41.0 AR; MTP 89.5 code, 81.5 JSON, 54.5 prose | c1 70.1, c8 240.9, c32 458.1 (494.6 short) | 7,896 (4K), 7,654 (32K), 6,884 (128K), 3,080 (1M) | 53.8 GiB GPU, 5.45 s load (87.3 GiB 1M) | 12/12 smoke, 32/32 hard-32, 1M 3/3 needles |
-| **M5 Nano** (R5 `--dense-mode nvfp4`) | 54.0 AR; MTP 106.1 code, 95.6 math, 65.5 prose | c1 87.4, c8 249.2, c32 487.9 (551.5 short) | 8,083 (4K), 7,857 (32K), 7,055 (128K) | 52.6 GiB GPU, 74.2 GiB peak UMA | 12/12 smoke (119.1), 32/32 hard-32 (106.5) |
+| **M5 Nano** (FP8 default) | 45.9 AR; MTP+suffix 132.1 code, 88.4 JSON, 71.6 prose | c1 67.2, c8 268.9, c32 517.2 (565.0 warm) | 7,877 (4K), 7,654 (32K), 6,884 (128K), 3,080 (1M) | 55.1 GiB GPU, 78.0 GiB UMA (87.3 GiB 1M) | 12/12 smoke (97.8), 32/32 hard-32, 1M 3/3 needles |
+| **M5 Nano** (R5 `--dense-mode nvfp4`) | 62.4 AR; MTP+suffix 145.1 code, 104.8 math, 89.7 prose | c1 91.1, c8 300.6, c32 575.0 (564.8 warm) | 8,065 (4K), 7,857 (32K), 7,055 (128K) | 53.8 GiB GPU, 76.5 GiB peak UMA | 12/12 smoke (123.9), 32/32 hard-32 (106.5) |
 
 ## Quickstart
 
@@ -66,7 +66,7 @@ Endpoints include OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/respon
 ## Key capabilities
 
 - **Zero-`-lcuda` VMM KV and disk prefix cache.** `src/core/vmm_slab.h` commits physical KV pages on demand without graph recaptures, paired with CoW paged KV and `--kv-disk-dir` `.skv` caching.
-- **Lossless speculative decoding.** Runs Leviathan sampled DFlash2 (`qwen4`), DSpark NVFP4 (`inkling2`), adaptive single-stream and batched MTP (`qwen4`, `m5`), and a CPU `SuffixIndex` drafter.
+- **Lossless speculative decoding.** Runs Leviathan sampled DFlash2 (`qwen4`), DSpark NVFP4 (`inkling2`), adaptive single-stream and batched MTP (`qwen4`, `m5`), hybrid consensus-suffix drafting (`m5`), and a CPU `SuffixIndex` drafter.
 - **Native CUDA vision encoders.** Runs a 27-layer 3D M-RoPE ViT (`qwen4`), a 23-layer ViT (`inkling2`), and a 30-layer Pixtral ViT (`m5`, `--vision-fp8`), fed by a C++17 image decoder.
 - **OpenAI and Anthropic serving plus `sparkles` CLI.** Pairs Sarathi batching, `epoll`/`eventfd` SSE streaming, tool calling, and GB10 P-core pinning with the pure-C11 `build/sparkles` CLI.
 - **Runtime `.svec` steering and Rex telemetry.** Runs rank 1 to 4 `.svec` steering with zero unsteered overhead ([SVEC_AUTORESEARCH.md](docs/SVEC_AUTORESEARCH.md)) and Rex boards (`tools/rex_board.py`).

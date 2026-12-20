@@ -72,6 +72,10 @@ bool parse_m5_backend_args(const std::vector<std::string>& args,
             opts.mtp_adaptive = false;
         } else if (a == "--no-suffix") {
             opts.use_suffix = false;
+        } else if (a == "--no-lm-head-q2") {
+            opts.use_lm_head_q2 = false;
+        } else if (a == "--lm-head-q2") {
+            opts.use_lm_head_q2 = true;
         } else if (a == "--no-vision") {
             opts.enable_vision = false;
         } else if (a == "--vision-fp8") {
@@ -156,6 +160,9 @@ public:
         fields.push_back(HealthField::make_u64("mtp_k7_cycles", mtp_hist[7]));
         fields.push_back(HealthField::make_bool("vision_enabled", m5_engine_has_vision(eng_)));
         fields.push_back(HealthField::make_bool("vision_fp8", m5_engine_vision_is_fp8(eng_)));
+        fields.push_back(HealthField::make_bool("lm_head_q2_enabled", m5_engine_has_lm_head_q2(eng_)));
+        fields.push_back(HealthField::make_u64("lm_head_q2_calls", m5_engine_q2_calls(eng_)));
+        fields.push_back(HealthField::make_u64("lm_head_q2_fallbacks", m5_engine_q2_fallbacks(eng_)));
         fields.push_back(HealthField::make_u64("lazy_graph_captures", m5_engine_lazy_graph_captures(eng_)));
         fields.push_back(HealthField::make_double("default_min_p", (double)caps_.default_min_p));
         const auto& svecs = m5_engine_steering_vectors(eng_);
@@ -359,6 +366,7 @@ public:
             "  --no-mtp               Disable Wave 2 MTP speculative draft head\n"
             "  --no-mtp-adaptive      Use fixed MTP depth instead of adaptive depth\n"
             "  --no-suffix            Disable CPU SuffixIndex n-gram drafter\n"
+            "  --no-lm-head-q2        Disable exact 2-stage Q2 greedy lm_head screening (env SPARKLES_M5_LM_HEAD_Q2=0)\n"
             "  --no-vision            Disable Wave 3 Pixtral vision encoder\n"
             "  --vision-fp8           Run Pixtral vision encoder linear layers in FP8\n");
     }

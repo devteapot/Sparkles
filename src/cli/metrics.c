@@ -450,6 +450,7 @@ static bool sample_nvidia_smi(SparklesSysMetrics *out) {
             (void)dup2(devnull, STDERR_FILENO);
             close(devnull);
         }
+        unsetenv("OSC7577_TOKEN");
         execlp("nvidia-smi", "nvidia-smi",
                "--query-gpu=name,utilization.gpu,temperature.gpu,power.draw,clocks.current.graphics",
                "--format=csv,noheader,nounits",

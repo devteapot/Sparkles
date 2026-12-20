@@ -6542,6 +6542,486 @@ static void test_qwen4_transactional_eos_truncation_and_ignore_eos() {
            P_LEN + eos_idx);
 }
 
+/* ============================================================================
+ * Test 30: Cross-Model C4 SRPT + Decoupled Batched Spec Tick & Exact N-1
+ *          Replay Checkpoint (MockC4SpecBackend + Real Qwen4Engine Parity)
+ * ============================================================================ */
+
+namespace {
+
+class MockC4SpecBackend final : public SparklesBackend {
+public:
+    static constexpr int32_t MOCK_EOS = 1023;
+
+    struct SnapObj {
+        uint32_t pos = 0u;
+        uint64_t hash = 0ull;
+        bool     has_mtp = true;
+    };
+
+    MockC4SpecBackend() {
+        caps_.model_arch           = "mock_c4_spec";
+        caps_.default_model_name   = "Mock-C4-Spec";
+        caps_.max_batch            = 4u;
+        caps_.max_ctx              = 40960u;
+        caps_.vocab_size           = 1024u;
+        caps_.prefill_chunk_cap    = 4096u;
+        caps_.paged_kv             = true;
+        caps_.kv_page_tokens       = 16u;
+        caps_.kv_pool_pages        = 16384u;
+        caps_.max_pages_per_seq    = 2560u;
+        caps_.uses_state_snapshots = true;
+        caps_.eos_token_ids        = {MOCK_EOS};
+        caps_.has_speculation      = true;
+        caps_.has_mtp              = true;
+        caps_.has_batch_mtp        = true;
+        caps_.batch_mtp_cap        = 4u;
+        caps_.batch_mtp_depth      = 3u;
+        caps_.mtp_adaptive         = false;
+        pos_.assign(caps_.max_batch, 0u);
+        hash_.assign(caps_.max_batch, 14695981039346656037ull);
+        pages_.resize(caps_.max_batch);
+    }
+
+    const BackendCapabilities& caps() const override { return caps_; }
+    double gpu_allocated_gb() const override { return 0.0; }
+    void sync_stream() override {}
+
+    void reset_session(uint32_t sess) override {
+        pos_[sess]  = 0u;
+        hash_[sess] = 14695981039346656037ull;
+        pages_[sess].clear();
+    }
+
+    uint32_t session_pos(uint32_t sess) const override { return pos_[sess]; }
+    uint32_t mtp_slot_pos(uint32_t sess) const override { return (pos_[sess] > 0u) ? (pos_[sess] - 1u) : 0u; }
+
+    bool set_session_pages(uint32_t sess, const int32_t* pages, uint32_t num_pages) override {
+        pages_[sess].assign(pages, pages + num_pages);
+        return true;
+    }
+
+    bool copy_kv_page(int32_t, int32_t) override {
+        ++copy_page_calls;
+        return true;
+    }
+
+    BackendSnapshot alloc_snapshot() override { return new SnapObj{}; }
+    void free_snapshot(BackendSnapshot snap) override { delete static_cast<SnapObj*>(snap); }
+    size_t snapshot_bytes() const override { return sizeof(SnapObj); }
+
+    bool save_snapshot(uint32_t sess, BackendSnapshot snap) override {
+        auto* s = static_cast<SnapObj*>(snap);
+        s->pos     = pos_[sess];
+        s->hash    = hash_[sess];
+        s->has_mtp = true;
+        saved_snapshot_positions.push_back(pos_[sess]);
+        sim_time_sec += 0.012;
+        return true;
+    }
+
+    bool restore_snapshot(uint32_t sess, BackendSnapshot snap, uint32_t restored_pos) override {
+        const auto* s = static_cast<const SnapObj*>(snap);
+        assert(s && s->pos == restored_pos);
+        pos_[sess]  = s->pos;
+        hash_[sess] = s->hash;
+        ++restore_calls;
+        sim_time_sec += 0.010;
+        return true;
+    }
+
+    bool snapshot_has_mtp(BackendSnapshot snap) const override {
+        return snap != nullptr && static_cast<const SnapObj*>(snap)->has_mtp;
+    }
+
+    bool prefill_chunk(uint32_t sess, const int32_t* tokens, uint32_t T,
+                       bool compute_next_token, const SamplingParams*,
+                       int32_t* next_token_out, bool) override {
+        for (uint32_t i = 0u; i < T; ++i) advance_token(sess, tokens[i]);
+        sim_time_sec += 0.015 + 0.000125 * (double)T;
+        prefill_wave_sizes.push_back(T);
+        event_log.push_back('P');
+        if (compute_next_token && next_token_out) {
+            *next_token_out = predict_next(sess);
+        }
+        return true;
+    }
+
+    bool prefill_ragged_chunks(uint32_t n_items, const RaggedChunkItem* items,
+                               int32_t* next_tokens_out) override {
+        uint32_t tot = 0u;
+        bool has_dec_row = false;
+        for (uint32_t i = 0u; i < n_items; ++i) {
+            const RaggedChunkItem& it = items[i];
+            if (it.tok_len == 1u && it.compute_next_token) has_dec_row = true;
+            for (uint32_t t = 0u; t < it.tok_len; ++t) advance_token(it.sess, it.tokens[t]);
+            tot += it.tok_len;
+            if (it.compute_next_token && next_tokens_out) {
+                next_tokens_out[i] = predict_next(it.sess);
+            }
+        }
+        sim_time_sec += 0.015 + 0.000125 * (double)tot;
+        prefill_wave_sizes.push_back(tot);
+        event_log.push_back(has_dec_row ? 'M' : 'P');
+        return true;
+    }
+
+    bool decode_batch(uint32_t B, const uint32_t* slot_ids, const int32_t* input_tokens,
+                      const SamplingParams*, int32_t* next_tokens_out) override {
+        ++decode_batch_calls;
+        for (uint32_t i = 0u; i < B; ++i) {
+            advance_token(slot_ids[i], input_tokens[i]);
+            next_tokens_out[i] = predict_next(slot_ids[i]);
+        }
+        sim_time_sec += 0.018;
+        event_log.push_back('D');
+        return true;
+    }
+
+    bool spec_step_slot0_ex(int32_t cur_tok, uint32_t max_emit, bool, bool,
+                            std::vector<int32_t>& emitted_out,
+                            uint64_t* out_drafted, uint64_t* out_accepted,
+                            const SamplingParams*, bool) override {
+        ++spec_slot0_calls;
+        const uint32_t emit_n = std::min<uint32_t>(max_emit, 4u);
+        emitted_out.clear();
+        int32_t tok = cur_tok;
+        for (uint32_t k = 0u; k < emit_n; ++k) {
+            advance_token(0u, tok);
+            const int32_t nt = predict_next(0u);
+            emitted_out.push_back(nt);
+            tok = nt;
+        }
+        if (out_drafted)  *out_drafted  = 3ull;
+        if (out_accepted) *out_accepted = (emit_n > 0u) ? (uint64_t)(emit_n - 1u) : 0ull;
+        sim_time_sec += 0.045;
+        event_log.push_back('S');
+        return true;
+    }
+
+    bool spec_step_batch_ex(BatchSpecMode mode, uint32_t B, const uint32_t* slot_ids,
+                            const int32_t* input_tokens, const uint32_t*,
+                            bool, BatchSpecResult& result,
+                            const SamplingParams*, const uint8_t*) override {
+        assert(mode == BatchSpecMode::MTP1);
+        ++spec_batch_calls;
+        uint64_t drafted = 0ull, accepted = 0ull;
+        for (uint32_t i = 0u; i < B; ++i) {
+            const uint32_t s = slot_ids[i];
+            int32_t tok = input_tokens[i];
+            const uint32_t emit_n = 3u;
+            result.out_counts[i] = emit_n;
+            for (uint32_t k = 0u; k < emit_n; ++k) {
+                advance_token(s, tok);
+                const int32_t nt = predict_next(s);
+                result.out_tokens_stride8[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + k] = nt;
+                tok = nt;
+            }
+            drafted  += 3ull;
+            accepted += 2ull;
+        }
+        result.drafted  = drafted;
+        result.accepted = accepted;
+        result.used_kd  = 3u;
+        sim_time_sec += 0.050;
+        event_log.push_back('B');
+        return true;
+    }
+
+    static std::vector<int32_t> reference_generate(const std::vector<int32_t>& prompt, uint32_t max_tokens) {
+        uint64_t h = 14695981039346656037ull;
+        uint32_t p = 0u;
+        auto adv = [&](int32_t tok) {
+            h ^= (uint64_t)(uint32_t)tok + 0x9e3779b97f4a7c15ull + (uint64_t)p * 1315423911ull;
+            h *= 1099511628211ull;
+            ++p;
+        };
+        for (int32_t t : prompt) adv(t);
+        std::vector<int32_t> out;
+        out.reserve(max_tokens);
+        for (uint32_t g = 0u; g < max_tokens; ++g) {
+            const int32_t nt = (int32_t)((h >> 16) % 1000ull) + 1;
+            out.push_back(nt);
+            if (g + 1u < max_tokens) adv(nt);
+        }
+        return out;
+    }
+
+    double                sim_time_sec       = 0.0;
+    uint32_t              copy_page_calls    = 0u;
+    uint32_t              restore_calls      = 0u;
+    uint32_t              decode_batch_calls = 0u;
+    uint32_t              spec_slot0_calls   = 0u;
+    uint32_t              spec_batch_calls   = 0u;
+    std::vector<uint32_t> saved_snapshot_positions;
+    std::vector<uint32_t> prefill_wave_sizes;
+    std::vector<char>     event_log;
+
+private:
+    void advance_token(uint32_t sess, int32_t tok) {
+        hash_[sess] ^= (uint64_t)(uint32_t)tok + 0x9e3779b97f4a7c15ull + (uint64_t)pos_[sess] * 1315423911ull;
+        hash_[sess] *= 1099511628211ull;
+        pos_[sess]  += 1u;
+    }
+
+    int32_t predict_next(uint32_t sess) const {
+        return (int32_t)((hash_[sess] >> 16) % 1000ull) + 1;
+    }
+
+    BackendCapabilities               caps_{};
+    std::vector<uint32_t>             pos_;
+    std::vector<uint64_t>             hash_;
+    std::vector<std::vector<int32_t>> pages_;
+};
+
+} /* anonymous namespace */
+
+static void test_c4_srpt_decoupled_spec_and_exact_n_minus_1_replay() {
+    printf("[Test 30] C4 SRPT + Decoupled Batched Spec Tick & Exact N-1 Replay Checkpoint...\n");
+
+    /* 30A: Staggered C4 (4 x 15.5K prompts at t=0,1,2,3s, 400 out tokens each) on MockC4SpecBackend */
+    {
+        MockC4SpecBackend mock;
+        SchedulerConfig scfg{};
+        assert(scfg.periodic_checkpoint_stride == 8192u);
+        SparklesScheduler sched(&mock, scfg);
+
+        constexpr uint32_t PROMPT_LEN = 15500u;
+        constexpr uint32_t OUT_LEN    = 400u;
+        std::vector<std::vector<int32_t>> prompts(4);
+        std::vector<std::vector<int32_t>> refs(4);
+        for (int i = 0; i < 4; ++i) {
+            prompts[i].resize(PROMPT_LEN);
+            for (uint32_t j = 0u; j < PROMPT_LEN; ++j) {
+                prompts[i][j] = (int32_t)(((uint32_t)i * 211u + j * 17u) % 900u) + 1;
+            }
+            refs[i] = MockC4SpecBackend::reference_generate(prompts[i], OUT_LEN);
+        }
+
+        std::vector<std::shared_ptr<RequestHandle>> handles(4);
+        std::vector<std::vector<int32_t>>           got(4);
+        std::vector<double>                         last_tok_ts(4, -1.0);
+        std::vector<double>                         first_tok_ts(4, -1.0);
+        std::vector<double>                         max_gap(4, 0.0);
+        const double                                arrival_ts[4] = {0.0, 1.0, 2.0, 3.0};
+        uint32_t                                    next_submit = 0u;
+
+        auto submit_ready = [&]() {
+            while (next_submit < 4u && mock.sim_time_sec >= arrival_ts[next_submit]) {
+                RequestSpec r{};
+                r.prompt_tokens = prompts[next_submit];
+                r.max_tokens    = OUT_LEN;
+                r.ignore_eos    = true;
+                handles[next_submit] = sched.submit(std::move(r));
+                ++next_submit;
+            }
+        };
+
+        auto drain_events = [&]() {
+            for (uint32_t i = 0u; i < next_submit; ++i) {
+                if (!handles[i]) continue;
+                TokenEvent ev{};
+                bool to = false;
+                while (handles[i]->pop_event_for(ev, 0u, to)) {
+                    if (ev.is_token) {
+                        if (first_tok_ts[i] < 0.0) first_tok_ts[i] = mock.sim_time_sec;
+                        if (last_tok_ts[i] >= 0.0) {
+                            const double gap = mock.sim_time_sec - last_tok_ts[i];
+                            if (gap > max_gap[i]) max_gap[i] = gap;
+                        }
+                        last_tok_ts[i] = mock.sim_time_sec;
+                        got[i].push_back(ev.token_id);
+                    }
+                    if (ev.finished) break;
+                }
+            }
+        };
+
+        uint32_t decoupled_spec_during_prefill = 0u;
+        uint32_t consec_prefills_with_decoders = 0u;
+        uint32_t max_consec_prefills_with_dec  = 0u;
+        uint32_t tiny_cliff_waves              = 0u;
+
+        submit_ready();
+        while (next_submit < 4u || sched.has_pending_work()) {
+            const SchedulerStats st_pre = sched.stats(true);
+            const size_t ev_before = mock.event_log.size();
+            const size_t pw_before = mock.prefill_wave_sizes.size();
+            uint64_t rem_before = 0ull;
+            for (const auto& sl : st_pre.slots) {
+                if (sl.state == 1 && sl.prompt_tokens > sl.prefill_done) {
+                    rem_before += (uint64_t)(sl.prompt_tokens - sl.prefill_done);
+                }
+            }
+
+            sched.step_once();
+            drain_events();
+            submit_ready();
+
+            if (st_pre.decoding_slots > 0u && st_pre.prefilling_slots > 0u && rem_before >= 2048ull) {
+                for (size_t k = ev_before; k < mock.event_log.size(); ++k) {
+                    const char c = mock.event_log[k];
+                    if (c == 'S' || c == 'B') {
+                        ++decoupled_spec_during_prefill;
+                        consec_prefills_with_decoders = 0u;
+                    } else if (c == 'P') {
+                        ++consec_prefills_with_decoders;
+                        if (consec_prefills_with_decoders > max_consec_prefills_with_dec) {
+                            max_consec_prefills_with_dec = consec_prefills_with_decoders;
+                        }
+                    }
+                }
+                for (size_t k = pw_before; k < mock.prefill_wave_sizes.size(); ++k) {
+                    if (mock.prefill_wave_sizes[k] <= 512u) ++tiny_cliff_waves;
+                }
+            }
+        }
+        drain_events();
+
+        for (int i = 0; i < 4; ++i) {
+            assert(got[i] == refs[i]);
+            assert(first_tok_ts[i] > 0.0);
+        }
+        /* Strict SRPT prefill completion order */
+        assert(first_tok_ts[0] < first_tok_ts[1]);
+        assert(first_tok_ts[1] < first_tok_ts[2]);
+        assert(first_tok_ts[2] < first_tok_ts[3]);
+        /* No <8K -> 256 cliff, strict alternating decoupled spec ticks, bounded gap & fast wall */
+        assert(tiny_cliff_waves == 0u);
+        assert(decoupled_spec_during_prefill >= 8u);
+        assert(mock.spec_slot0_calls > 0u);
+        assert(mock.spec_batch_calls > 0u);
+        assert(max_consec_prefills_with_dec == 1u);
+        double worst_gap = 0.0;
+        for (int i = 0; i < 4; ++i) worst_gap = std::max(worst_gap, max_gap[i]);
+        assert(worst_gap < 0.70);
+        assert(mock.sim_time_sec < 18.0);
+        /* Periodic stride 8192 saved at 8192 (NOT 4096 or 12288), and prompt-end at N-1=15499 */
+        bool saw_8192 = false, saw_4096 = false, saw_12288 = false, saw_n_minus_1 = false;
+        for (uint32_t p : mock.saved_snapshot_positions) {
+            if (p == 8192u)  saw_8192      = true;
+            if (p == 4096u)  saw_4096      = true;
+            if (p == 12288u) saw_12288     = true;
+            if (p == PROMPT_LEN - 1u) saw_n_minus_1 = true;
+        }
+        assert(saw_8192 && !saw_4096 && !saw_12288 && saw_n_minus_1);
+
+        /* 30B: Small suffix (< 1024 tokens) still uses Sarathi mixed piggybacking */
+        sched.clear_caches();
+        RequestSpec rd0{}, rd1{};
+        rd0.prompt_tokens.assign(64u, 11); rd0.max_tokens = 24u; rd0.ignore_eos = true;
+        rd1.prompt_tokens.assign(64u, 22); rd1.max_tokens = 24u; rd1.ignore_eos = true;
+        auto hd0 = sched.submit(rd0);
+        auto hd1 = sched.submit(rd1);
+        sched.step_once(); /* Both enter DECODING */
+        const uint64_t pig_before = sched.stats(false).mixed_piggyback_waves;
+        RequestSpec r_small{};
+        r_small.prompt_tokens.assign(600u, 33);
+        r_small.max_tokens = 8u;
+        r_small.ignore_eos = true;
+        auto hs = sched.submit(r_small);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(collect_tokens(hs).size() == 8u);
+        assert(collect_tokens(hd0).size() == 24u);
+        assert(collect_tokens(hd1).size() == 24u);
+        assert(sched.stats(false).mixed_piggyback_waves >= pig_before + 2u);
+    }
+
+    /* 30C: Exact N-1 immediate replay + 58ddf88 pinning (Mock 32K + Real Qwen4Engine parity) */
+    {
+        MockC4SpecBackend mock;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 2u; /* Tight 2-slot pool tests 58ddf88 pinning! */
+        SparklesScheduler sched(&mock, scfg);
+
+        constexpr uint32_t P32K = 32768u;
+        std::vector<int32_t> p32k(P32K);
+        for (uint32_t i = 0u; i < P32K; ++i) p32k[i] = (int32_t)((i * 31u + 7u) % 900u) + 1;
+        const std::vector<int32_t> ref32k = MockC4SpecBackend::reference_generate(p32k, 16u);
+
+        RequestSpec r1{};
+        r1.prompt_tokens = p32k;
+        r1.max_tokens    = 16u;
+        r1.ignore_eos    = true;
+        auto h1 = sched.submit(r1);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t c1 = 999u;
+        assert(collect_tokens(h1, &c1) == ref32k);
+        assert(c1 == 0u);
+
+        const uint64_t pref_before = sched.stats(false).total_prefill_tokens;
+        auto h2 = sched.submit(r1);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t c2 = 0u;
+        assert(collect_tokens(h2, &c2) == ref32k);
+        assert(c2 == P32K - 1u);
+        assert(sched.stats(false).total_prefill_tokens - pref_before == 1ull);
+    }
+
+    /* 30D: Real Qwen4Engine (SyntheticModel) exact N-1 prompt-end replay parity */
+    {
+        const uint32_t V = 64u;
+        SyntheticModel sm;
+        sm.build(V, 64u, true, 16u, 2u, 256u, 64u);
+        sm.cfg.eos_token_id_0 = (int32_t)(V + 10u);
+
+        std::mt19937 rng(30030u);
+        std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 2u));
+        constexpr uint32_t P_LEN = 1088u;
+        std::vector<int32_t> prompt(P_LEN);
+        for (auto& x : prompt) x = tdist(rng);
+
+        Qwen4RuntimeOptions o_srv{};
+        o_srv.max_ctx        = 1280u;
+        o_srv.max_batch      = 2u;
+        o_srv.prefill_chunk  = 256u;
+        o_srv.kv_fp8         = true;
+        o_srv.indexer_fp8    = true;
+        o_srv.paged_kv       = true;
+        o_srv.kv_pool_pages  = 320u;
+        o_srv.mtp_depth      = 1u;
+        o_srv.use_cuda_graph = true;
+        Qwen4Engine* e_srv = sm.create_engine(o_srv);
+        assert(e_srv != nullptr);
+        double wms = 0.0;
+        assert(qwen4_engine_warmup_serving_graphs(e_srv, &wms));
+
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 256u;
+        scfg.mixed_prefill_quantum  = 64u;
+        scfg.max_prefix_checkpoints = 2u;
+        SparklesScheduler sched(make_qwen4_backend_view(e_srv), scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens = prompt;
+        r.max_tokens    = 16u;
+        r.ignore_eos    = true;
+
+        auto h_cold = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t c_cold = 999u;
+        const std::vector<int32_t> cold_toks = collect_tokens(h_cold, &c_cold);
+        assert(cold_toks.size() == 16u);
+        assert(c_cold == 0u);
+
+        const uint64_t pref0 = sched.stats(false).total_prefill_tokens;
+        auto h_rep = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        uint32_t c_rep = 0u;
+        assert(collect_tokens(h_rep, &c_rep) == cold_toks);
+        assert(c_rep == P_LEN - 1u);
+        assert(sched.stats(false).total_prefill_tokens - pref0 == 1ull);
+
+        sched.clear_caches();
+        assert(sched.stats(false).kv_pages_used == 0u);
+        assert(qwen4_engine_lazy_graph_captures(e_srv) == 0ull);
+        qwen4_engine_free(e_srv);
+    }
+
+    printf("  PASS (30A C4 SRPT + decoupled spec interleaving, 0 cliff waves, bounded gap; "
+           "30B <1K Sarathi piggyback; 30C/30D exact N-1 replay + 58ddf88 pinning parity!)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -6577,6 +7057,7 @@ int main(int argc, char** argv) {
     test_adaptive_batch_mtp_and_dynamic_draft_vocab();
     test_sprint19_k1_shared_qsa_verify_and_adaptive_unfreezing();
     test_qwen4_transactional_eos_truncation_and_ignore_eos();
+    test_c4_srpt_decoupled_spec_and_exact_n_minus_1_replay();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }
