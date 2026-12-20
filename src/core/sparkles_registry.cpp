@@ -13,6 +13,9 @@
 #ifdef SPARKLES_ENABLE_M5
 #include "models/m5/m5_backend.h"
 #endif
+#ifdef SPARKLES_ENABLE_GLIMMER
+#include "models/glimmer/glimmer_backend.h"
+#endif
 
 #include <mutex>
 
@@ -111,6 +114,9 @@ void register_builtin_backends() {
 #endif
 #ifdef SPARKLES_ENABLE_M5
         reg.register_factory(make_m5_backend_factory());
+#endif
+#ifdef SPARKLES_ENABLE_GLIMMER
+        reg.register_factory(make_glimmer_backend_factory());
 #endif
     });
 }

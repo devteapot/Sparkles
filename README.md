@@ -9,7 +9,8 @@ Sparkles is a C++17 and CUDA 13.5 inference engine, HTTP/SSE server (`build/spar
 
 - **Qwen4-35B-A3B (`--arch qwen4`).** 40-layer hybrid GDN/QSA MoE (21.7 GB NVFP4), 1M VMM KV, 27-layer CUDA ViT, Leviathan DFlash2 and MTP, `.svec` steering. Weights: [`Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B), [`Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
 - **Inkling-2-Mini (`--arch inkling2`).** 30B-A3B looped hybrid SWA/Full MoE (24 physical, 48 logical layers), native SM121 NVFP4 and MXFP8 prefill, exact 2-stage Q2 greedy `lm_head`, 1M VMM FP8 KV, 23-layer CUDA ViT, adaptive Leviathan DSpark NVFP4. Weights: `thinkingmachines/Inkling-2-Mini`.
-- **Mistral 5 Nano and Flash (`--arch m5`).** 95.2B-A6.7B Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and 422B-A24B Flash (`NemotronShortcut`). Native MXFP4 experts, R5 MSE-NVFP4 dense default (`--dense-mode auto` uses `nvfp4`, `--dense-mode fp8` opt-in), exact Q2 greedy `lm_head`, 1M VMM FP8 KV and DSA, split 196K/65K Q2 MTP (`k=4..7`, `c1..c8`) and suffix, 30-layer Pixtral ViT (`--vision-fp8`), `.svec` steering.
+- **Mistral 5 Nano and Flash (`--arch m5`).** 95.2B-A6.7B Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and 422B-A24B Flash (`NemotronShortcut`). MXFP4 experts, MSE-NVFP4 dense default (`--dense-mode fp8` opt-in), Q2 greedy `lm_head`, 1M VMM FP8 KV/DSA, split 196K/65K Q2 MTP (`k=4..7`, `c1..c8`), suffix, 30-layer Pixtral ViT (`--vision-fp8`), `.svec` steering.
+- **Muse-Glimmer-1.5-30B (`--arch glimmer`).** 52-layer dense hybrid SWA/NoPE transformer (17.4 GB ModelOpt NVFP4), 2-term FA2 and Early-TMA prefill, Q2 greedy `lm_head`, optional `--kv-nvfp4` VMM KV, 50-layer ViT-G/14, Leviathan DFlash-2 NVFP4, suffix. Weights: `meta-models/Muse-Glimmer-1.5-30B-NVFP4`.
 
 ## Headline performance on DGX Spark GB10
 
@@ -19,7 +20,8 @@ Measured uncontested on GB10 (`sm_121a`, 48 SMs, 119.6 GiB UMA, CUDA 13.5) at `t
 |---|---|---|---|---|---|
 | **Qwen4-35B-A3B** (Q4GB10 H2) | 81.6 AR; 161.1 greedy / 151.2 sampled | c4 337.7 code / 698.8 JSON; c32 949.3 SSE | 7,535 (4K), 7,665 (8K), 7,115 (128K) | 50.9 GB (1M c32), 3.5 s warm | 88.4% (304/344), 11/12 smoke, 1M 4/4 needles |
 | **Inkling-2-Mini** (FP8 KV, INT8, DSpark) | 55.8 AR; 112.4 code/JSON, 64.7 prose (109.9/56.4 sampled) | c4 197.0, c8 226.6, c32 959.5 greedy / 478.0 sampled | 5,166 (8K), 4,541 (32K), 2,785 (128K), 2,030 (256K) | 19.6 GB (1M VMM, 79.6 GiB free) | 11/12 smoke (98.8), 12/12 needles (8K to 256K) |
-| **Mistral 5 Nano** (R5 MSE-NVFP4 default) | 61.8 AR; MTP+suffix 105.2 math, 102.9 code, 101.2 JSON, 87.5 prose | c1 70.8 (129.6 struct), c8 256.2, c32 504.4 (723.5 warm) | 7,620 (4K), 7,857 (32K), 7,055 (128K), 3,080 (1M) | 51.3 GiB engine (53.7 GiB c32, 77.1 GiB UMA) | 12/12 smoke (136.7), 32/32 hard-32, 32K/1M 3/3 needles |
+| **Mistral 5 Nano** (MSE-NVFP4 default) | 61.8 AR; MTP+suffix 105.2 math, 102.9 code, 101.2 JSON, 87.5 prose | c1 70.8 (129.6 struct), c8 256.2, c32 504.4 (723.5 warm) | 7,620 (4K), 7,857 (32K), 7,055 (128K), 3,080 (1M) | 51.3 GiB engine (53.7 GiB c32, 77.1 GiB UMA) | 12/12 smoke (136.7), 32/32 hard-32, 32K/1M 3/3 needles |
+| **Muse-Glimmer-1.5-30B** (NVFP4, DFlash-2) | 14.8 AR; DFlash-2+suffix 38.5 to 84.6 (63.8 mean) | c1 44.0, c4 69.1, c8 82.7, c16 98.6 | 2,602 (512), 2,457 (4K), 2,001 (32K) | 17.5 GiB (15.7 GiB `--kv-nvfp4`), 5.5 s | 12/12 smoke (56.0), 32K needle, ViT-G/14 |
 
 ## Quickstart
 
@@ -29,7 +31,7 @@ Sparkles requires DGX Spark (`GB10`, `sm_121a`) or Blackwell SM12x, CUDA 13.5, `
 
 ```bash
 make -j$(nproc) all
-make -j$(nproc) all ENABLE_QWEN4=1 ENABLE_INKLING2=0 ENABLE_M5=0
+make -j$(nproc) all ENABLE_QWEN4=1 ENABLE_INKLING2=0 ENABLE_M5=0 ENABLE_GLIMMER=0
 nix build .#sparkles
 ```
 
@@ -42,7 +44,7 @@ hf download Qwen/Qwen4-35B-A3B --include "tiktoken.model" --include "*.json" --l
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
 ```
 
-Place Inkling-2-Mini or Mistral 5 Nano safetensors under `models/` and pass that path to `--model`.
+Place Inkling-2-Mini, Mistral 5 Nano, or Muse-Glimmer-1.5-30B safetensors under `models/` and pass that path to `--model`.
 
 ### Serve and monitor
 
@@ -65,8 +67,8 @@ Endpoints include OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/respon
 ## Key capabilities
 
 - **Zero-`-lcuda` VMM KV and disk prefix cache.** `src/core/vmm_slab.h` commits physical KV pages on demand without graph recaptures, paired with CoW paged KV and `--kv-disk-dir` `.skv` caching.
-- **Lossless speculative decoding.** Runs Leviathan sampled DFlash2 (`qwen4`), DSpark NVFP4 (`inkling2`), adaptive single-stream and batched MTP (`qwen4`, `m5`), hybrid consensus-suffix drafting (`m5`), and a CPU `SuffixIndex` drafter.
-- **Native CUDA vision encoders.** Runs a 27-layer 3D M-RoPE ViT (`qwen4`), a 23-layer ViT (`inkling2`), and a 30-layer Pixtral ViT (`m5`, `--vision-fp8`), fed by a C++17 image decoder.
+- **Lossless speculative decoding.** Leviathan sampled DFlash2 (`qwen4`, `glimmer`), DSpark NVFP4 (`inkling2`), adaptive MTP (`qwen4`, `m5`), consensus-suffix (`m5`), and CPU `SuffixIndex`.
+- **Native CUDA vision encoders.** 27-layer 3D M-RoPE ViT (`qwen4`), 23-layer ViT (`inkling2`), 30-layer Pixtral ViT (`m5`, `--vision-fp8`), and 50-layer ViT-G/14 (`glimmer`), fed by a C++17 image decoder.
 - **OpenAI and Anthropic serving plus `sparkles` CLI.** Pairs Sarathi batching, `epoll`/`eventfd` SSE streaming, tool calling, and GB10 P-core pinning with the pure-C11 `build/sparkles` CLI.
 - **Runtime `.svec` steering and Rex telemetry.** Runs rank 1 to 4 `.svec` steering with zero unsteered overhead ([SVEC_AUTORESEARCH.md](docs/SVEC_AUTORESEARCH.md)) and Rex boards (`tools/rex_board.py`).
 
@@ -75,18 +77,19 @@ Endpoints include OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/respon
 Sparkles validates changes across five tiers. See [TESTING.md](docs/TESTING.md) for Compute Sanitizer rules and release checklists.
 
 ```bash
-make test-cpu && make test-cli                 # Tier 1: CPU, docs, CLI
-make test && make test-serving && make test-m5 # Tier 2: CUDA parity
-make test-vectors-qwen4 && make test-vectors-inkling2 && make test-vectors-m5 # Tier 3
-make test-quality-smoke BASE_URL=http://127.0.0.1:8080 ARCH=m5 # Tier 4
+make test-cpu && make test-cli                                    # Tier 1: CPU, docs, CLI
+make test && make test-serving && make test-m5 && make test-glimmer # Tier 2: CUDA parity
+make test-vectors-qwen4 && make test-vectors-inkling2 && make test-vectors-m5 && make test-vectors-glimmer # Tier 3
+make test-quality-smoke BASE_URL=http://127.0.0.1:8080 ARCH=glimmer # Tier 4
 ```
 
 ## Branch model
 
-- **`main`.** Production backends (`qwen4`, `inkling2`, `m5`), `sparkles_server`, `sparkles` CLI, shared tools, locked baselines, and the 5-tier QA suite.
+- **`main`.** Production backends (`qwen4`, `inkling2`, `m5`, `glimmer`), `sparkles_server`, `sparkles` CLI, shared tools, locked baselines, and the 5-tier QA suite.
 - **`autoresearch/qwen4-gb10`.** Qwen4-35B-A3B protocol, BF16 oracle logs, and ledgers (`v1.9.0`).
 - **`autoresearch/inkling2-gb10`.** Inkling-2-Mini protocol, HF oracle scripts, and ledgers.
 - **`autoresearch/m5-nano-gb10`.** Mistral 5 Nano protocol, profiling scripts, and `results_m5.tsv`.
+- **`autoresearch/glimmer-gb10`.** Muse-Glimmer-1.5-30B protocol, roofline notes, and `results_glimmer.tsv`.
 
 ## Documentation map
 
@@ -107,4 +110,4 @@ Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request. Sparkle
 
 ## License and credits
 
-Licensed under the [MIT License](LICENSE). Built for Qwen4-35B-A3B, Inkling-2-Mini, and Mistral 5 Nano, informed by `antirez/ds4` and DGX Spark (`sm_121a`) roofline analysis.
+Licensed under the [MIT License](LICENSE). Built for Qwen4-35B-A3B, Inkling-2-Mini, Mistral 5 Nano, and Muse-Glimmer-1.5-30B, informed by `antirez/ds4` and DGX Spark (`sm_121a`) roofline analysis.
