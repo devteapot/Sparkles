@@ -5544,9 +5544,6 @@ __global__ void __launch_bounds__(128) k_ink2_dequant_int8_to_mxfp8(
     uint32_t pdl_flags)
 {
     namespace nd = sparkles::sm121::nvfp4_prefill::detail;
-    /* pdl_flags bit 1 (2): signal at entry for concurrent quant_x; bit 2 (4): signal at end for prequant GEMM. */
-    if (pdl_flags & 2u) pdl_launch_dependents();
-
     const uint32_t k128    = blockIdx.x;
     const uint32_t row0    = blockIdx.y * 32u;
     const uint32_t tid     = threadIdx.x;
@@ -5556,9 +5553,14 @@ __global__ void __launch_bounds__(128) k_ink2_dequant_int8_to_mxfp8(
     const uint32_t n_k128  = K >> 7;
     const bool     active  = (row < N);
 
+    /* Zero d_bm_done BEFORE any PDL signal so dependent GEMM can never race with the reset. */
     if (d_bm_done != nullptr && blockIdx.x == 0u && blockIdx.y == 0u) {
         for (uint32_t i = tid; i < n_bm_tiles; i += 128u) d_bm_done[i] = 0u;
+        __syncthreads();
     }
+
+    /* pdl_flags bit 1 (2): signal at entry for concurrent quant_x; bit 2 (4): signal at end for prequant GEMM. */
+    if (pdl_flags & 2u) pdl_launch_dependents();
 
     uint8_t sf = 0u;
     if (active) {
@@ -5627,8 +5629,6 @@ __global__ void __launch_bounds__(128) k_ink2_dequant_fp8_to_mxfp8(
     uint32_t pdl_flags)
 {
     namespace nd = sparkles::sm121::nvfp4_prefill::detail;
-    if (pdl_flags & 2u) pdl_launch_dependents();
-
     const uint32_t k128    = blockIdx.x;
     const uint32_t row0    = blockIdx.y * 32u;
     const uint32_t tid     = threadIdx.x;
@@ -5637,9 +5637,13 @@ __global__ void __launch_bounds__(128) k_ink2_dequant_fp8_to_mxfp8(
     const uint32_t row     = row0 + row_loc;
     const bool     active  = (row < N);
 
+    /* Zero d_bm_done BEFORE any PDL signal so dependent GEMM can never race with the reset. */
     if (d_bm_done != nullptr && blockIdx.x == 0u && blockIdx.y == 0u) {
         for (uint32_t i = tid; i < n_bm_tiles; i += 128u) d_bm_done[i] = 0u;
+        __syncthreads();
     }
+
+    if (pdl_flags & 2u) pdl_launch_dependents();
 
     uint8_t sf = 0u;
     if (active) {
@@ -5823,6 +5827,7 @@ __global__ void __launch_bounds__(128, 2) k_ink2_mxfp8_dense_tma_128t_128x128x64
             alignas(128) __nv_bfloat16 s_out[128][136];
         } u;
         uint64_t mb[3];
+        uint64_t mb_early;
         uint32_t s_is_last_x;
         uint32_t s_is_last_w;
     };
@@ -5836,21 +5841,22 @@ __global__ void __launch_bounds__(128, 2) k_ink2_mxfp8_dense_tma_128t_128x128x64
         nd::mbar_init(&sm.mb[0], 1u);
         nd::mbar_init(&sm.mb[1], 1u);
         nd::mbar_init(&sm.mb[2], 1u);
+        nd::mbar_init(&sm.mb_early, 1u);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        if (n_k64 > 0u) {
-            nd::mbar_expect_tx(&sm.mb[0], 16384u);
-            if (early_tma_x != 0u) {
-                if (pin_x_l2 != 0u) {
-                    nd::tma_load_2d_hint(&sm.u.p.s_x[0][0][0], &tmapX, &sm.mb[0], 0, static_cast<int32_t>(bn0), h_el);
-                } else {
-                    nd::tma_load_2d(&sm.u.p.s_x[0][0][0], &tmapX, &sm.mb[0], 0, static_cast<int32_t>(bn0));
-                }
-            } else {
-                nd::tma_load_2d(&sm.u.p.s_w[0][0][0], &tmapW, &sm.mb[0], 0, static_cast<int32_t>(bm0));
-            }
-        }
     }
     __syncthreads();
+
+    /* Only prefetch pre-quantized X (already globally visible prior to PDL chain) onto its own
+     * dedicated mb_early barrier — zero split expect_tx across ACQBULK and zero pre-ACQBULK read
+     * of dynamically dequantized d_w_e4m3. */
+    if (n_k64 > 0u && early_tma_x != 0u && tid == 0u) {
+        nd::mbar_expect_tx(&sm.mb_early, 8192u);
+        if (pin_x_l2 != 0u) {
+            nd::tma_load_2d_hint(&sm.u.p.s_x[0][0][0], &tmapX, &sm.mb_early, 0, static_cast<int32_t>(bn0), h_el);
+        } else {
+            nd::tma_load_2d(&sm.u.p.s_x[0][0][0], &tmapX, &sm.mb_early, 0, static_cast<int32_t>(bn0));
+        }
+    }
 
     nd::pdl_wait_flags(pdl_flags);
 
@@ -5867,13 +5873,16 @@ __global__ void __launch_bounds__(128, 2) k_ink2_mxfp8_dense_tma_128t_128x128x64
     };
     if (n_k64 > 0u && tid == 0u) {
         if (early_tma_x != 0u) {
+            nd::mbar_expect_tx(&sm.mb[0], 8192u);
             nd::tma_load_2d(&sm.u.p.s_w[0][0][0], &tmapW, &sm.mb[0], 0, static_cast<int32_t>(bm0));
         } else {
+            nd::mbar_expect_tx(&sm.mb[0], 16384u);
             if (pin_x_l2 != 0u) {
                 nd::tma_load_2d_hint(&sm.u.p.s_x[0][0][0], &tmapX, &sm.mb[0], 0, static_cast<int32_t>(bn0), h_el);
             } else {
                 nd::tma_load_2d(&sm.u.p.s_x[0][0][0], &tmapX, &sm.mb[0], 0, static_cast<int32_t>(bn0));
             }
+            nd::tma_load_2d(&sm.u.p.s_w[0][0][0], &tmapW, &sm.mb[0], 0, static_cast<int32_t>(bm0));
         }
     }
     if (n_k64 > 1u) issue_tma(1u, 1u);
@@ -5911,6 +5920,7 @@ __global__ void __launch_bounds__(128, 2) k_ink2_mxfp8_dense_tma_128t_128x128x64
         const uint32_t st1 = (st + 1u == 3u) ? 0u : (st + 1u);
         const uint32_t st2 = (st1 + 1u == 3u) ? 0u : (st1 + 1u);
         if (k64 + 2u < n_k64) issue_tma(st2, k64 + 2u);
+        if (k64 == 0u && early_tma_x != 0u) nd::mbar_wait(&sm.mb_early, 0u);
         nd::mbar_wait(&sm.mb[st], (ph_mask >> st) & 1u);
         ph_mask ^= (1u << st);
 
@@ -6030,6 +6040,7 @@ inline bool launch_mxfp8_dense_tma_gemm_impl(
     bool early_tma_x,
     cudaStream_t stream)
 {
+    namespace np = sparkles::sm121::nvfp4_prefill;
     namespace nd = sparkles::sm121::nvfp4_prefill::detail;
     auto& tma = nd::TmaRuntime::instance();
     CUtensorMap tmW, tmX;
@@ -6039,27 +6050,32 @@ inline bool launch_mxfp8_dense_tma_gemm_impl(
     }
 
     const dim3     grid((N_out + 127u) >> 7, (M_tok + 127u) >> 7);
-    const uint32_t gemm_pdl  = use_pdl ? 1u : 0u;
-    const uint32_t pin_x_l2  = (!discard_x_l2) ? 1u : 0u;
-    const bool     do_disc_x = discard_x_l2 && (d_bn_done != nullptr);
+    const bool     eff_pdl   = use_pdl && np::pdl_env_enabled();
+    const bool     eff_disc  = np::l2_discard_env_enabled();
+    const bool     eff_h1    = np::h1_hints_env_enabled();
+    const uint32_t gemm_pdl  = eff_pdl ? 1u : 0u;
+    const uint32_t pin_x_l2  = (!discard_x_l2 && eff_h1) ? 1u : 0u;
+    const bool     do_disc_x = eff_disc && discard_x_l2 && (M_tok >= 512u) && (d_bn_done != nullptr);
+    const bool     do_disc_w = eff_disc && (d_bm_done != nullptr);
     const uint8_t* x_disc    = do_disc_x ? d_x_e4m3 : nullptr;
     uint32_t*      bn_done   = do_disc_x ? d_bn_done : nullptr;
-    const uint8_t* w_disc    = (d_bm_done != nullptr) ? d_w_e4m3 : nullptr;
+    const uint8_t* w_disc    = do_disc_w ? d_w_e4m3 : nullptr;
+    uint32_t*      bm_done   = do_disc_w ? d_bm_done : nullptr;
 
     if (stream_y_cs) {
         constexpr auto k = k_ink2_mxfp8_dense_tma_128t_128x128x64<true>;
         if (!nd::ensure_kernel_smem<k>(INK2_MXFP8_DENSE_TMA_SMEM)) return false;
-        return pdl_launch(k, grid, 128u, INK2_MXFP8_DENSE_TMA_SMEM, stream, use_pdl,
+        return pdl_launch(k, grid, 128u, INK2_MXFP8_DENSE_TMA_SMEM, stream, eff_pdl,
                           tmW, tmX, d_w_sf_t, d_x_sf_t, d_y, N_out, M_tok, K,
                           gemm_pdl, early_tma_x ? 1u : 0u, pin_x_l2,
-                          x_disc, bn_done, w_disc, d_bm_done) == cudaSuccess;
+                          x_disc, bn_done, w_disc, bm_done) == cudaSuccess;
     } else {
         constexpr auto k = k_ink2_mxfp8_dense_tma_128t_128x128x64<false>;
         if (!nd::ensure_kernel_smem<k>(INK2_MXFP8_DENSE_TMA_SMEM)) return false;
-        return pdl_launch(k, grid, 128u, INK2_MXFP8_DENSE_TMA_SMEM, stream, use_pdl,
+        return pdl_launch(k, grid, 128u, INK2_MXFP8_DENSE_TMA_SMEM, stream, eff_pdl,
                           tmW, tmX, d_w_sf_t, d_x_sf_t, d_y, N_out, M_tok, K,
                           gemm_pdl, early_tma_x ? 1u : 0u, pin_x_l2,
-                          x_disc, bn_done, w_disc, d_bm_done) == cudaSuccess;
+                          x_disc, bn_done, w_disc, bm_done) == cudaSuccess;
     }
 }
 
@@ -6127,11 +6143,12 @@ bool launch_int8_dense_prefill_mxfp8_prequant(uint8_t* d_act_scratch,
     const uint32_t n_bm_tiles = (w.N + 127u) >> 7;
     const dim3     wgrid(w.K >> 7, (w.N + 31u) >> 5);
 
+    const bool eff_pdl = sparkles::sm121::nvfp4_prefill::pdl_env_enabled();
     k_ink2_dequant_int8_to_mxfp8<<<wgrid, 128u, 0, stream>>>(
-        w.data, w.scale, d_w_e4m3, d_w_sf_t, w.N, w.K, d_bm_done, n_bm_tiles, 4u);
+        w.data, w.scale, d_w_e4m3, d_w_sf_t, w.N, w.K, d_bm_done, n_bm_tiles, eff_pdl ? 4u : 0u);
     return launch_mxfp8_dense_tma_gemm_impl(
         d_w_e4m3, d_w_sf_t, d_bm_done, d_x_e4m3, d_x_sf_t, d_bn_done, d_y,
-        w.N, M, w.K, discard_x_l2, stream_y_cs, /*use_pdl=*/true, /*early_tma_x=*/true, stream);
+        w.N, M, w.K, discard_x_l2, stream_y_cs, /*use_pdl=*/eff_pdl, /*early_tma_x=*/true, stream);
 }
 
 bool launch_int8_dense_prefill_mxfp8(const __nv_bfloat16* d_x,
@@ -6163,16 +6180,17 @@ bool launch_int8_dense_prefill_mxfp8(const __nv_bfloat16* d_x,
     const uint32_t n_bm_tiles = (w.N + 127u) >> 7;
     const dim3     wgrid(w.K >> 7, (w.N + 31u) >> 5);
 
-    /* PDL chain: dequant_w signals at entry -> quant_x runs concurrently, waits+signals at end -> GEMM overlaps W(k=0)! */
+    const bool eff_pdl = sparkles::sm121::nvfp4_prefill::pdl_env_enabled();
+    /* PDL chain: dequant_w signals at entry -> quant_x runs concurrently, waits+signals at end -> GEMM runs after ACQBULK. */
     k_ink2_dequant_int8_to_mxfp8<<<wgrid, 128u, 0, stream>>>(
-        w.data, w.scale, d_w_e4m3, d_w_sf_t, w.N, w.K, d_bm_done, n_bm_tiles, 2u);
-    if (pdl_launch(k_ink2_quant_bf16_to_mxfp8, qgrid, 256u, 0, stream, true,
-                   d_x, d_x_e4m3, d_x_sf_t, M, w.K, d_bn_done, n_bn_tiles, 3u) != cudaSuccess) {
+        w.data, w.scale, d_w_e4m3, d_w_sf_t, w.N, w.K, d_bm_done, n_bm_tiles, eff_pdl ? 2u : 0u);
+    if (pdl_launch(k_ink2_quant_bf16_to_mxfp8, qgrid, 256u, 0, stream, eff_pdl,
+                   d_x, d_x_e4m3, d_x_sf_t, M, w.K, d_bn_done, n_bn_tiles, eff_pdl ? 3u : 0u) != cudaSuccess) {
         return false;
     }
     return launch_mxfp8_dense_tma_gemm_impl(
         d_w_e4m3, d_w_sf_t, d_bm_done, d_x_e4m3, d_x_sf_t, d_bn_done, d_y,
-        w.N, M, w.K, discard_x_l2, stream_y_cs, /*use_pdl=*/true, /*early_tma_x=*/false, stream);
+        w.N, M, w.K, discard_x_l2, stream_y_cs, /*use_pdl=*/eff_pdl, /*early_tma_x=*/false, stream);
 }
 
 bool launch_fp8_dense_prefill_mxfp8_prequant(uint8_t* d_act_scratch,
@@ -6201,11 +6219,12 @@ bool launch_fp8_dense_prefill_mxfp8_prequant(uint8_t* d_act_scratch,
     const uint32_t n_bm_tiles = (w.N + 127u) >> 7;
     const dim3     wgrid(w.K >> 7, (w.N + 31u) >> 5);
 
+    const bool eff_pdl = sparkles::sm121::nvfp4_prefill::pdl_env_enabled();
     k_ink2_dequant_fp8_to_mxfp8<<<wgrid, 128u, 0, stream>>>(
-        w.data, w.scale, d_w_e4m3, d_w_sf_t, w.N, w.K, d_bm_done, n_bm_tiles, 4u);
+        w.data, w.scale, d_w_e4m3, d_w_sf_t, w.N, w.K, d_bm_done, n_bm_tiles, eff_pdl ? 4u : 0u);
     return launch_mxfp8_dense_tma_gemm_impl(
         d_w_e4m3, d_w_sf_t, d_bm_done, d_x_e4m3, d_x_sf_t, d_bn_done, d_y,
-        w.N, M, w.K, discard_x_l2, stream_y_cs, /*use_pdl=*/true, /*early_tma_x=*/true, stream);
+        w.N, M, w.K, discard_x_l2, stream_y_cs, /*use_pdl=*/eff_pdl, /*early_tma_x=*/true, stream);
 }
 
 bool launch_fp8_dense_prefill_mxfp8(const __nv_bfloat16* d_x,
@@ -6237,15 +6256,16 @@ bool launch_fp8_dense_prefill_mxfp8(const __nv_bfloat16* d_x,
     const uint32_t n_bm_tiles = (w.N + 127u) >> 7;
     const dim3     wgrid(w.K >> 7, (w.N + 31u) >> 5);
 
+    const bool eff_pdl = sparkles::sm121::nvfp4_prefill::pdl_env_enabled();
     k_ink2_dequant_fp8_to_mxfp8<<<wgrid, 128u, 0, stream>>>(
-        w.data, w.scale, d_w_e4m3, d_w_sf_t, w.N, w.K, d_bm_done, n_bm_tiles, 2u);
-    if (pdl_launch(k_ink2_quant_bf16_to_mxfp8, qgrid, 256u, 0, stream, true,
-                   d_x, d_x_e4m3, d_x_sf_t, M, w.K, d_bn_done, n_bn_tiles, 3u) != cudaSuccess) {
+        w.data, w.scale, d_w_e4m3, d_w_sf_t, w.N, w.K, d_bm_done, n_bm_tiles, eff_pdl ? 2u : 0u);
+    if (pdl_launch(k_ink2_quant_bf16_to_mxfp8, qgrid, 256u, 0, stream, eff_pdl,
+                   d_x, d_x_e4m3, d_x_sf_t, M, w.K, d_bn_done, n_bn_tiles, eff_pdl ? 3u : 0u) != cudaSuccess) {
         return false;
     }
     return launch_mxfp8_dense_tma_gemm_impl(
         d_w_e4m3, d_w_sf_t, d_bm_done, d_x_e4m3, d_x_sf_t, d_bn_done, d_y,
-        w.N, M, w.K, discard_x_l2, stream_y_cs, /*use_pdl=*/true, /*early_tma_x=*/false, stream);
+        w.N, M, w.K, discard_x_l2, stream_y_cs, /*use_pdl=*/eff_pdl, /*early_tma_x=*/false, stream);
 }
 
 /* ============================================================================
