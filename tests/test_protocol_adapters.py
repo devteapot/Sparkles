@@ -384,14 +384,46 @@ def run_tokenize_tests(
     # 7. Exact parity with /v1/completions & /v1/chat/completions usage.prompt_tokens
     if verify_completion_parity:
         r_tok_raw = http_post_json(f"{base}/tokenize", {"prompt": "Hello, world!", "add_special_tokens": False})
-        r_cmpl = http_post_json(
-            f"{base}/v1/completions",
-            {"prompt": "Hello, world!", "max_tokens": 1, "temperature": 0.0},
-        )
-        assert r_cmpl["usage"]["prompt_tokens"] == r_tok_raw["count"], (
-            f"/v1/completions prompt_tokens ({r_cmpl['usage']['prompt_tokens']}) != "
-            f"/tokenize count ({r_tok_raw['count']})"
-        )
+        if arch == "m5":
+            r_cmpl_no_bos = http_post_json(
+                f"{base}/v1/completions",
+                {
+                    "prompt": "Hello, world!",
+                    "add_special_tokens": False,
+                    "max_tokens": 1,
+                    "temperature": 0.0,
+                },
+            )
+            assert r_cmpl_no_bos["usage"]["prompt_tokens"] == r_tok_raw["count"], (
+                f"/v1/completions (add_special_tokens=False) prompt_tokens "
+                f"({r_cmpl_no_bos['usage']['prompt_tokens']}) != /tokenize count ({r_tok_raw['count']})"
+            )
+            r_cmpl = http_post_json(
+                f"{base}/v1/completions",
+                {"prompt": "Hello, world!", "max_tokens": 1, "temperature": 0.0},
+            )
+            expected_bos_count = r_tok_raw["count"] + 1
+            assert r_cmpl["usage"]["prompt_tokens"] == expected_bos_count, (
+                f"/v1/completions (default BOS) prompt_tokens ({r_cmpl['usage']['prompt_tokens']}) != "
+                f"/tokenize raw count + 1 ({expected_bos_count})"
+            )
+            r_cmpl_leading_bos = http_post_json(
+                f"{base}/v1/completions",
+                {"prompt": "<s>Hello, world!", "max_tokens": 1, "temperature": 0.0},
+            )
+            assert r_cmpl_leading_bos["usage"]["prompt_tokens"] == expected_bos_count, (
+                f"/v1/completions (leading <s>) prompt_tokens "
+                f"({r_cmpl_leading_bos['usage']['prompt_tokens']}) != {expected_bos_count} (double-BOS)"
+            )
+        else:
+            r_cmpl = http_post_json(
+                f"{base}/v1/completions",
+                {"prompt": "Hello, world!", "max_tokens": 1, "temperature": 0.0},
+            )
+            assert r_cmpl["usage"]["prompt_tokens"] == r_tok_raw["count"], (
+                f"/v1/completions prompt_tokens ({r_cmpl['usage']['prompt_tokens']}) != "
+                f"/tokenize count ({r_tok_raw['count']})"
+            )
 
         chat_req = {
             "messages": msg_basic,
@@ -407,8 +439,13 @@ def run_tokenize_tests(
             f"/v1/chat/completions prompt_tokens ({r_chat['usage']['prompt_tokens']}) != "
             f"/tokenize count ({r_tok_chat['count']})"
         )
+        cmpl_summary = (
+            f"raw={r_tok_raw['count']}, bos={r_cmpl['usage']['prompt_tokens']}"
+            if arch == "m5"
+            else f"{r_tok_raw['count']}"
+        )
         print(
-            f"  [PASS] Exact parity with /v1/completions ({r_tok_raw['count']}) & "
+            f"  [PASS] Exact parity with /v1/completions ({cmpl_summary}) & "
             f"/v1/chat/completions ({r_tok_chat['count']})"
         )
 
