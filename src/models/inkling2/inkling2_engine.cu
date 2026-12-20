@@ -1019,12 +1019,16 @@ struct Inkling2Engine {
                 if (!ensure_full_kv_pages_mapped(max_phys, zero_stream)) return false;
             } else {
                 const int32_t* pt = h_page_tables.data() + (size_t)sess * max_pages_per_seq;
-                const uint32_t p_last = need_pages - 1u;
-                if (p_last < max_pages_per_seq) {
-                    const int32_t phys = pt[p_last];
-                    if (phys >= 0 && (uint32_t)phys < kv_pool_pages && (uint32_t)phys + 1u > full_kv_mapped_pages) {
-                        if (!ensure_full_kv_pages_mapped((uint32_t)phys + 1u, zero_stream)) return false;
+                const uint32_t limit = std::min(need_pages, max_pages_per_seq);
+                uint32_t max_phys_p1 = full_kv_mapped_pages;
+                for (uint32_t p = 0u; p < limit; ++p) {
+                    const int32_t phys = pt[p];
+                    if (phys >= 0 && (uint32_t)phys < kv_pool_pages && (uint32_t)phys + 1u > max_phys_p1) {
+                        max_phys_p1 = (uint32_t)phys + 1u;
                     }
+                }
+                if (max_phys_p1 > full_kv_mapped_pages) {
+                    if (!ensure_full_kv_pages_mapped(max_phys_p1, zero_stream)) return false;
                 }
             }
         }
@@ -4628,6 +4632,9 @@ bool inkling2_engine_prefill_chunk_multimodal(Inkling2Engine* eng,
             CUDA_CHECK(cudaMemcpyAsync(next_token_out, eng->d_tok_out, sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
             CUDA_CHECK(cudaStreamSynchronize(eng->stream));
             eng->observe_slot_draft_vocab_output(sess, next_token_out, 1u);
+        } else if (offset < T && chunk >= 1024u) {
+            /* Break multi-second unbroken GPU-queue bursts between large prefill chunks (<0.1 ms/chunk). */
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
         }
     }
     return true;
@@ -5071,6 +5078,11 @@ bool inkling2_engine_prefill_ragged(Inkling2Engine* eng,
 
     for (uint32_t i = 0u; i < n_items; ++i) {
         eng->h_session_pos[h_seg_slot[i]] = h_seg_start_pos[i] + h_seg_len[i];
+    }
+    if (n_out == 0u && total_M >= 1024u) {
+        /* Drain each large intermediate prefill chunk cleanly so multi-chunk prefills never stack
+         * multi-second unbroken GPU-queue bursts (<0.1 ms/chunk). */
+        CUDA_CHECK(cudaStreamSynchronize(eng->stream));
     }
     return true;
 }
