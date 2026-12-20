@@ -4128,6 +4128,7 @@ bool inkling2_engine_restore_snapshot(Inkling2Engine* eng, uint32_t sess,
                                       const Inkling2StateSnapshot* snap, uint32_t restored_pos) {
     if (!eng || sess >= eng->opts.max_batch) return false;
     eng->h_session_pos[sess] = restored_pos;
+    if (sess == 0u) eng->reset_slot0_adaptive_state();
     eng->reset_slot_suffix_state(sess);
     eng->reset_slot_draft_vocab(sess);
     if (restored_pos > 0u) {
