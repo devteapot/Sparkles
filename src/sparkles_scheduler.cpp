@@ -34,6 +34,25 @@ static bool ckpt_nminus1_chat_enabled() {
     return cached != 0;
 }
 
+/* Minimum total prompt length for chat N-1 immediate-replay checkpointing.
+ * Matches raw completions (1024u) so short chat prompts (~100-512t: single-turn
+ * decode and C1..C8 concurrency) avoid extra prefill splits, snapshot copies,
+ * and 1-token tail launches while keeping 100% of >= 1024t chat replay fast. */
+static uint32_t ckpt_nminus1_chat_min_tokens() {
+    static uint32_t cached = 0u;
+    if (cached == 0u) {
+        uint32_t v_out = 1024u;
+        if (const char* v = getenv("SPARKLES_CKPT_NMINUS1_CHAT_MIN_TOKENS")) {
+            if (*v) {
+                unsigned long parsed = strtoul(v, nullptr, 10);
+                if (parsed >= 64ul && parsed <= 1048576ul) v_out = (uint32_t)parsed;
+            }
+        }
+        cached = v_out;
+    }
+    return cached;
+}
+
 static uint32_t parse_srpt_fifo_band_env() {
     static constexpr uint32_t DEFAULT_BAND = 4096u;
     const char* v = getenv("SPARKLES_SRPT_FIFO_BAND");
@@ -2450,7 +2469,7 @@ struct SparklesScheduler::Impl {
                         chunk = pre_tail - ar.prefill_offset;
                         save_ckpt_type = 3u;
                     }
-                } else if (!is_raw && ckpt_nminus1_chat_enabled() && total_len >= 64u) {
+                } else if (!is_raw && ckpt_nminus1_chat_enabled() && total_len >= ckpt_nminus1_chat_min_tokens()) {
                     uint32_t pre_tail = total_len - 1u;
                     if (!ar.images.empty()) {
                         pre_tail = snap_pos_past_image(ar.images, pre_tail);
