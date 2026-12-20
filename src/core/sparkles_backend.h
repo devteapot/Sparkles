@@ -26,14 +26,15 @@ namespace sparkles {
 using BackendSnapshot = void*;
 
 enum class BatchSpecMode : uint8_t {
-    BLOCK_SPEC = 0, /* Multi-token block/suffix drafter (e.g. DFlash2 + SuffixIndex, up to 8 tok/slot) */
-    MTP1       = 1  /* 1-step Multi-Token Prediction (1..2 tok/slot) */
+    BLOCK_SPEC = 0, /* Multi-token block/suffix drafter (e.g. DFlash2 + SuffixIndex, up to 16 tok/slot) */
+    MTP1       = 1  /* 1-step Multi-Token Prediction (1..4 tok/slot) */
 };
 
 struct BatchSpecResult {
-    static constexpr uint32_t MAX_EMIT_PER_SLOT = 8u;
+    static constexpr uint32_t MAX_EMIT_PER_SLOT = 16u;
 
-    /* Caller-allocated buffers: out_tokens_stride8[B * 8], out_counts[B]. */
+    /* Caller-allocated buffers: out_tokens_stride8[B * MAX_EMIT_PER_SLOT], out_counts[B].
+     * Field name retained for source compatibility; per-slot stride is MAX_EMIT_PER_SLOT (16). */
     int32_t*  out_tokens_stride8 = nullptr;
     uint32_t* out_counts         = nullptr;
     uint64_t  drafted            = 0ull;

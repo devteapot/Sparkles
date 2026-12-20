@@ -246,6 +246,9 @@ struct MoeLaunchConfig {
     bool     enable_pdl       = true;
     bool     discard_l2       = true;
     bool     accumulate_out   = false;  /* false => Y = moe(X), true => Y += moe(X) */
+    bool     sort_tiles_desc  = false;  /* true => sort experts by descending count (largest tiles first!) */
+    bool     skip_bf16_cast   = false;  /* true => skip Stage 4 FP32->BF16 cast; caller consumes *out_acc_f32 directly */
+    float**  out_acc_f32      = nullptr;/* optional: receives internal d_acc_f32 pointer when skip_bf16_cast=true */
 };
 
 /* Compute exact flat scratch byte requirement for `launch_nvfp4_moe_prefill_2term`. */
@@ -1725,13 +1728,15 @@ __global__ void __launch_bounds__(512) k_moe_build_and_scatter(
     uint32_t P,
     uint32_t top_k,
     uint32_t E,
-    uint32_t pdl_flags = 0u)
+    uint32_t pdl_flags = 0u,
+    bool sort_desc = false)
 {
     /* Disjoint from quant_x: signal immediately so quant_x runs on the other 47 SMs! */
     pdl_signal_flags(pdl_flags);
 
     __shared__ uint32_t s_counts[kMoeMaxExperts];
     __shared__ uint32_t s_write_pos[kMoeMaxExperts];
+    __shared__ uint32_t s_key[kMoeMaxExperts];
     __shared__ uint32_t s_warp_c[16];
     __shared__ uint32_t s_warp_nt[16];
 
@@ -1759,7 +1764,31 @@ __global__ void __launch_bounds__(512) k_moe_build_and_scatter(
     }
     __syncthreads();
 
-    const uint32_t c  = (tid < E) ? s_counts[tid] : 0u;
+    uint32_t orig_e = tid;
+    if (sort_desc) {
+        /* Pack (count << 10) | (512 + (511 - e)) so all valid e < E sort strictly before padded slots (0u)
+         * and descending by count with deterministic ascending-expert tie-break; experts stay contiguous! */
+        s_key[tid] = (tid < E) ? ((s_counts[tid] << 10) | (512u + (511u - tid))) : 0u;
+        __syncthreads();
+        for (uint32_t k = 2u; k <= kMoeMaxExperts; k <<= 1) {
+            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                const uint32_t ixj = tid ^ j;
+                if (ixj > tid) {
+                    const uint32_t a = s_key[tid];
+                    const uint32_t b = s_key[ixj];
+                    const bool desc_dir = ((tid & k) == 0u);
+                    if (desc_dir ? (a < b) : (a > b)) {
+                        s_key[tid] = b;
+                        s_key[ixj] = a;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        if (tid < E) orig_e = 511u - (s_key[tid] & 511u);
+    }
+
+    const uint32_t c  = (tid < E) ? s_counts[orig_e] : 0u;
     const uint32_t nt = (c + BM - 1u) / BM;
     uint32_t wc = c, wnt = nt;
     #pragma unroll
@@ -1794,13 +1823,13 @@ __global__ void __launch_bounds__(512) k_moe_build_and_scatter(
     const uint32_t tok_off  = (wc  - c)  + s_warp_c[warp];
     const uint32_t tile_off = (wnt - nt) + s_warp_nt[warp];
     if (tid < E) {
-        s_write_pos[tid] = tok_off;
+        s_write_pos[orig_e] = tok_off;
         if (c > 0u) {
             uint32_t t_idx = tile_off;
             for (uint32_t off = 0u; off < c; off += BM) {
                 const uint32_t cnt = (c - off < BM) ? (c - off) : BM;
                 MoeTileMeta tm{};
-                tm.expert    = static_cast<uint16_t>(tid | ((off + BM >= c) ? 0x8000u : 0u));
+                tm.expert    = static_cast<uint16_t>(orig_e | ((off + BM >= c) ? 0x8000u : 0u));
                 tm.tok_cnt   = static_cast<uint16_t>(cnt);
                 tm.tok_start = tok_off + off;
                 tm.done_cnt  = 0u;
@@ -2379,7 +2408,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
     float mid_scale2,
     const uint8_t* __restrict__ mid_qh_disc = nullptr,
     const uint8_t* __restrict__ mid_ql_disc = nullptr,
-    uint32_t pdl_flags = 0u)
+    uint32_t pdl_flags = 0u,
+    bool forward_tiles = false)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     static_assert(BM == 64u || BM == 128u, "BM must be 64 or 128");
@@ -2389,17 +2419,21 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
         pdl_signal_flags(pdl_flags);
         return;
     }
-    /* Reverse tile order so newly produced Stage-2 tail tiles are still L2-hot! */
-    const uint32_t tile_id = num_tiles - 1u - blockIdx.y;
+    /* When forward_tiles=true (sorted descending-count tiles), launch largest tiles first!
+     * Otherwise reverse tile order so newly produced Stage-2 tail tiles stay L2-hot. */
+    const uint32_t tile_id = forward_tiles ? blockIdx.y : (num_tiles - 1u - blockIdx.y);
     uint32_t e, batch, tok_start;
-    bool evict_dummy;
-    moe_load_tile_meta(&d_tiles[tile_id], e, evict_dummy, batch, tok_start);
-    uint32_t prev_ex = 0xffffffffu;
-    if (tile_id > 0u) {
-        const uint32_t pw = pdl_ld_u32(reinterpret_cast<const uint32_t*>(&d_tiles[tile_id - 1u]));
-        prev_ex = pw & 0x7fffu;
+    bool evict_fwd;
+    moe_load_tile_meta(&d_tiles[tile_id], e, evict_fwd, batch, tok_start);
+    bool evict_w = evict_fwd;
+    if (!forward_tiles) {
+        uint32_t prev_ex = 0xffffffffu;
+        if (tile_id > 0u) {
+            const uint32_t pw = pdl_ld_u32(reinterpret_cast<const uint32_t*>(&d_tiles[tile_id - 1u]));
+            prev_ex = pw & 0x7fffu;
+        }
+        evict_w = (tile_id == 0u) || (prev_ex != e);
     }
-    const bool evict_w = (tile_id == 0u) || (prev_ex != e);
 
     const uint32_t tid      = threadIdx.x;
     const uint32_t warp     = tid >> 5;
@@ -2414,7 +2448,9 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
     const uint64_t J_i      = static_cast<uint64_t>(I >> 4);
     const uint64_t w_pol    = (tid == 0u) ? l2_policy_for_tile(evict_w) : 0ull;
 
-    constexpr uint32_t kTxBytes = 8192u + 2u * (BM * 64u); /* 24576 (BM=128) or 16384 (BM=64) */
+    /* CTA-uniform half-tile skip when BM=128 & batch <= 64: cuts TMA mid transfer by 50% (24KB -> 16KB)! */
+    const bool     need_hi  = (BM == 128u) && (batch > 64u);
+    const uint32_t tx_bytes = 8192u + (need_hi ? 16384u : 8192u);
 
     extern __shared__ __align__(1024) uint8_t dsm[];
     struct Sm {
@@ -2443,7 +2479,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         /* Early-TMA: prefetch W_down k=0 while Stage 2 finishes its tail! */
         if (n_k128 > 0u) {
-            mbar_expect_tx(&sm.mb[0], kTxBytes);
+            mbar_expect_tx(&sm.mb[0], tx_bytes);
             tma_load_2d_hint(&sm.u.p.s_w[0][0][0], &tmapW, &sm.mb[0], 0, static_cast<int32_t>(g_w_row0), w_pol);
         }
     }
@@ -2453,16 +2489,28 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
 
     auto issue = [&](uint32_t st, uint32_t k128) {
         if (tid == 0u) {
-            mbar_expect_tx(&sm.mb[st], kTxBytes);
+            mbar_expect_tx(&sm.mb[st], tx_bytes);
             const int32_t kc = static_cast<int32_t>(k128 << 6);
             tma_load_2d(&sm.u.p.s_xh[st][0][0],      &tmapMh, &sm.mb[st], kc, static_cast<int32_t>(tok_start));
             tma_load_2d(&sm.u.p.s_xl[st][0][0],      &tmapMl, &sm.mb[st], kc, static_cast<int32_t>(tok_start));
+            if constexpr (BM == 128u) {
+                if (need_hi) {
+                    tma_load_2d(&sm.u.p.s_xh[st][64][0], &tmapMh, &sm.mb[st], kc, static_cast<int32_t>(tok_start + 64u));
+                    tma_load_2d(&sm.u.p.s_xl[st][64][0], &tmapMl, &sm.mb[st], kc, static_cast<int32_t>(tok_start + 64u));
+                }
+            }
             tma_load_2d_hint(&sm.u.p.s_w[st][0][0],  &tmapW,  &sm.mb[st], kc, static_cast<int32_t>(g_w_row0), w_pol);
         }
     };
     if (n_k128 > 0u && tid == 0u) {
         tma_load_2d(&sm.u.p.s_xh[0][0][0], &tmapMh, &sm.mb[0], 0, static_cast<int32_t>(tok_start));
         tma_load_2d(&sm.u.p.s_xl[0][0][0], &tmapMl, &sm.mb[0], 0, static_cast<int32_t>(tok_start));
+        if constexpr (BM == 128u) {
+            if (need_hi) {
+                tma_load_2d(&sm.u.p.s_xh[0][64][0], &tmapMh, &sm.mb[0], 0, static_cast<int32_t>(tok_start + 64u));
+                tma_load_2d(&sm.u.p.s_xl[0][64][0], &tmapMl, &sm.mb[0], 0, static_cast<int32_t>(tok_start + 64u));
+            }
+        }
     }
 
     constexpr uint32_t kWarpIn = (BM == 128u) ? 8u : 4u; /* 64 or 32 tokens/warp */
@@ -2508,7 +2556,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
 
     uint2 sfa0 = make_uint2(0u, 0u), sfa1 = make_uint2(0u, 0u), sfa2 = make_uint2(0u, 0u), sfa3 = make_uint2(0u, 0u);
     uint4 sfb0 = make_uint4(0u, 0u, 0u, 0u), sfb1 = make_uint4(0u, 0u, 0u, 0u);
-    if (n_k128 > 0u) {
+    if (n_k128 > 0u && wm_active) {
         load_sfa(0u, sfa0, sfa1, sfa2, sfa3);
         load_sfb(0u, sfb0, sfb1);
     }
@@ -2575,7 +2623,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
 
         uint2 n_a0 = make_uint2(0u, 0u), n_a1 = make_uint2(0u, 0u), n_a2 = make_uint2(0u, 0u), n_a3 = make_uint2(0u, 0u);
         uint4 n_b0 = make_uint4(0u, 0u, 0u, 0u), n_b1 = make_uint4(0u, 0u, 0u, 0u);
-        if (k128 + 1u < n_k128) {
+        if (k128 + 1u < n_k128 && wm_active) {
             load_sfa(k128 + 1u, n_a0, n_a1, n_a2, n_a3);
             load_sfb(k128 + 1u, n_b0, n_b1);
         }
@@ -2697,7 +2745,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
 #else
     (void)tmapW; (void)tmapMh; (void)tmapMl; (void)mid_sf_u4; (void)w_down_scale; (void)w_down_sc;
     (void)d_tiles; (void)d_num_tiles; (void)d_sorted_tok; (void)d_sorted_w; (void)acc_scratch;
-    (void)H; (void)I; (void)down_scale_exp_stride; (void)mid_scale2; (void)mid_qh_disc; (void)mid_ql_disc; (void)pdl_flags;
+    (void)H; (void)I; (void)down_scale_exp_stride; (void)mid_scale2; (void)mid_qh_disc; (void)mid_ql_disc; (void)pdl_flags; (void)forward_tiles;
 #endif
 }
 
@@ -3049,7 +3097,7 @@ inline cudaError_t launch_nvfp4_moe_prefill_2term(
     cudaStream_t stream,
     ActivationFn act_fn = ActivationFn{})
 {
-    if (!d_X || !d_topk_ids || !d_topk_weights || !d_Y || !scratch.base ||
+    if (!d_X || !d_topk_ids || !d_topk_weights || (!cfg.skip_bf16_cast && !d_Y) || !scratch.base ||
         !w.w_gate || !w.w_gate_scale || !w.w_down || !w.w_down_scale ||
         M == 0u || top_k == 0u || w.E == 0u || w.E > kMoeMaxExperts ||
         w.H == 0u || w.I == 0u || (w.H & 127u) != 0u || (w.I & 127u) != 0u) {
@@ -3106,8 +3154,8 @@ inline cudaError_t launch_nvfp4_moe_prefill_2term(
         tmW1 = tmW0;
     }
     if (!tma.encode_2d_u8_64xB(tmWd, w.w_down, w.E * w.H, w.I >> 1, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
-        !tma.encode_2d_u8_64xB(tmMh, d_mid_q_hi, P, w.I >> 1, BM, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
-        !tma.encode_2d_u8_64xB(tmMl, d_mid_q_lo, P, w.I >> 1, BM, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) {
+        !tma.encode_2d_u8_64xB(tmMh, d_mid_q_hi, P, w.I >> 1, 64u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+        !tma.encode_2d_u8_64xB(tmMl, d_mid_q_lo, P, w.I >> 1, 64u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) {
         return cudaErrorNotSupported;
     }
 
@@ -3125,11 +3173,11 @@ inline cudaError_t launch_nvfp4_moe_prefill_2term(
     if (use_bm128) {
         detail::k_moe_build_and_scatter<128u><<<1u, 512u, 0, stream>>>(
             d_topk_ids, d_topk_weights, d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w,
-            P, top_k, w.E, use_pdl ? 2u : 0u);
+            P, top_k, w.E, use_pdl ? 2u : 0u, cfg.sort_tiles_desc);
     } else {
         detail::k_moe_build_and_scatter<64u><<<1u, 512u, 0, stream>>>(
             d_topk_ids, d_topk_weights, d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w,
-            P, top_k, w.E, use_pdl ? 2u : 0u);
+            P, top_k, w.E, use_pdl ? 2u : 0u, cfg.sort_tiles_desc);
     }
 
     /* Stage 1: Quant-Once 2-Term Activation Quantizer + Fused acc_scratch Zeroing (zero cudaMemsetAsync!). */
@@ -3151,7 +3199,8 @@ inline cudaError_t launch_nvfp4_moe_prefill_2term(
     if (err != cudaSuccess) return err;
 
     /* Stage 2 + Stage 3: Early-TMA Gate+Up+Act+MidQuant -> Full-TMA Down+WeightedScatterAdd. */
-    const float mid_s2 = (cfg.mid_scale2 > 0.0f) ? cfg.mid_scale2 : 0.125f;
+    const float    mid_s2 = (cfg.mid_scale2 > 0.0f) ? cfg.mid_scale2 : 0.125f;
+    const uint32_t dn_pdl = use_pdl ? (cfg.skip_bf16_cast ? 1u : 3u) : 0u;
     if (use_bm128) {
         constexpr auto k_gu = detail::k_moe_nvfp4_2term_gate_up_tma<128u, WLayout, ScaleLayout, ActivationFn>;
         constexpr auto k_dn = detail::k_moe_nvfp4_2term_down_tma<128u, ScaleLayout>;
@@ -3171,7 +3220,7 @@ inline cudaError_t launch_nvfp4_moe_prefill_2term(
                          tmWd, tmMh, tmMl, reinterpret_cast<const uint4*>(d_mid_sf_u2),
                          w.w_down_scale, w.w_down_sc, d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w,
                          d_acc_f32, w.H, w.I, down_sc_stride, mid_s2,
-                         mid_qh_disc, mid_ql_disc, use_pdl ? 3u : 0u);
+                         mid_qh_disc, mid_ql_disc, dn_pdl, cfg.sort_tiles_desc);
         if (err != cudaSuccess) return err;
     } else {
         constexpr auto k_gu = detail::k_moe_nvfp4_2term_gate_up_tma<64u, WLayout, ScaleLayout, ActivationFn>;
@@ -3192,9 +3241,12 @@ inline cudaError_t launch_nvfp4_moe_prefill_2term(
                          tmWd, tmMh, tmMl, reinterpret_cast<const uint4*>(d_mid_sf_u2),
                          w.w_down_scale, w.w_down_sc, d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w,
                          d_acc_f32, w.H, w.I, down_sc_stride, mid_s2,
-                         mid_qh_disc, mid_ql_disc, use_pdl ? 3u : 0u);
+                         mid_qh_disc, mid_ql_disc, dn_pdl, cfg.sort_tiles_desc);
         if (err != cudaSuccess) return err;
     }
+
+    if (cfg.out_acc_f32 != nullptr) *cfg.out_acc_f32 = d_acc_f32;
+    if (cfg.skip_bf16_cast) return cudaSuccess;
 
     /* Stage 4: Vectorized FP32 -> BF16 cast (or residual add) + L2 discard of acc_scratch. */
     const uint64_t total_out = static_cast<uint64_t>(M) * static_cast<uint64_t>(w.H);

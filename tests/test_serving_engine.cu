@@ -2220,7 +2220,7 @@ static void test_serving_batch_dflash2_and_gdn_state_bf16() {
         for (uint32_t i = 0u; i < 3u; ++i) {
             max_emits[i] = (direct_got[i].size() < GEN_N) ? (GEN_N - (uint32_t)direct_got[i].size()) : 1u;
         }
-        int32_t out_8x[3 * 8] = {};
+        int32_t out_8x[3 * BatchSpecResult::MAX_EMIT_PER_SLOT] = {};
         uint32_t out_cnt[3] = {};
         bool ran_verify = false;
         assert(qwen4_engine_decode_slots_dflash2(
@@ -2228,9 +2228,9 @@ static void test_serving_batch_dflash2_and_gdn_state_bf16() {
             out_8x, out_cnt, &total_drafted, &total_accepted, &ran_verify));
         if (ran_verify) ++verify_steps;
         for (uint32_t i = 0u; i < 3u; ++i) {
-            assert(out_cnt[i] >= 1u && out_cnt[i] <= 8u);
+            assert(out_cnt[i] >= 1u && out_cnt[i] <= BatchSpecResult::MAX_EMIT_PER_SLOT);
             for (uint32_t k = 0u; k < out_cnt[i]; ++k) {
-                const int32_t tok = out_8x[i * 8u + k];
+                const int32_t tok = out_8x[i * BatchSpecResult::MAX_EMIT_PER_SLOT + k];
                 if (direct_got[i].size() < GEN_N) direct_got[i].push_back(tok);
                 cur_toks[i] = tok;
             }
@@ -6410,7 +6410,7 @@ static void test_qwen4_transactional_eos_truncation_and_ignore_eos() {
         const uint32_t bmax[2]     = {8u, 8u};
         const SamplingParams bsp[2] = {greedy_sp, greedy_sp};
         const uint8_t  bmask[2]    = {0u, 1u};
-        int32_t  bout[16]{};
+        int32_t  bout[2u * BatchSpecResult::MAX_EMIT_PER_SLOT]{};
         uint32_t bcnt[2]{};
         BatchSpecResult bres{};
         bres.out_tokens_stride8 = bout;
@@ -6422,7 +6422,7 @@ static void test_qwen4_transactional_eos_truncation_and_ignore_eos() {
             assert(bout[eos_idx - 1u] == eos_tok);
             assert(backend->session_pos(0u) == P_LEN + eos_idx);
             assert(bcnt[1] > eos_idx);
-            for (uint32_t k = 0u; k < bcnt[1]; ++k) assert(bout[8u + k] == ref1[1u + k]);
+            for (uint32_t k = 0u; k < bcnt[1]; ++k) assert(bout[BatchSpecResult::MAX_EMIT_PER_SLOT + k] == ref1[1u + k]);
             assert(backend->session_pos(1u) == P_LEN + bcnt[1]);
         }
         assert(backend->lazy_graph_captures() == 0ull);

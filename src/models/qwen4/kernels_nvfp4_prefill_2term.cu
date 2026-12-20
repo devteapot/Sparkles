@@ -279,15 +279,20 @@ static __global__ void __launch_bounds__(256, 2) k_gdn_out_norm_gate_quant_nvfp4
     if (lane == 0u) s_wmax[warp] = wmax;
     __syncthreads();
 
-    if constexpr (IS_STRIP) {
+    if constexpr (O_IS_F16) {
         if (tid < 64u) {
-            l2_discard_128b(reinterpret_cast<const uint8_t*>(lin_o) + static_cast<uint64_t>(lt) * 8192ull + static_cast<uint64_t>(tid) * 128ull);
+            const uint64_t o_tok = static_cast<uint64_t>(IS_STRIP ? lt : gt);
+            if ((reinterpret_cast<uintptr_t>(lin_o) & 127u) == 0u) {
+                l2_discard_128b(reinterpret_cast<const uint8_t*>(lin_o) + o_tok * 8192ull + static_cast<uint64_t>(tid) * 128ull);
+            }
             if constexpr (Z_IS_BF16) {
-                l2_discard_128b(reinterpret_cast<const uint8_t*>(z_raw) + static_cast<uint64_t>(gt) * 8192ull + static_cast<uint64_t>(tid) * 128ull);
+                if ((reinterpret_cast<uintptr_t>(z_raw) & 127u) == 0u) {
+                    l2_discard_128b(reinterpret_cast<const uint8_t*>(z_raw) + static_cast<uint64_t>(gt) * 8192ull + static_cast<uint64_t>(tid) * 128ull);
+                }
             }
         }
         if constexpr (!Z_IS_BF16) {
-            if (tid < 128u) {
+            if (tid < 128u && (reinterpret_cast<uintptr_t>(z_raw) & 127u) == 0u) {
                 l2_discard_128b(reinterpret_cast<const uint8_t*>(z_raw) + static_cast<uint64_t>(gt) * 16384ull + static_cast<uint64_t>(tid) * 128ull);
             }
         }
@@ -364,13 +369,13 @@ static __global__ void __launch_bounds__(256, 2) k_gdn_out_norm_gate_quant_nvfp4
  * 2. Fused BF16 Routed-MoE Output + Shared Expert + HC Combine (+ Next Attn-HC)
  * ============================================================================ */
 
-template <int SH_MODE, bool R_BF16>
+template <int SH_MODE, bool R_BF16, bool MOE_IS_F32 = false>
 static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant_inject_prefill(
     void* __restrict__ R,
     uint8_t* __restrict__ x_fp8,
     float* __restrict__ x_scales,
     float* __restrict__ inj_buf,
-    const __nv_bfloat16* __restrict__ moe_out_bf16,
+    const void* __restrict__ moe_out,
     const void* __restrict__ sh_out,
     const float* __restrict__ sh_gate_logit,
     const float* __restrict__ next_gamma,
@@ -400,12 +405,22 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
 
     const uint64_t ef_pol = l2_evict_first_policy();
     {
-        const uint2 mb = ld_evict_first_u2(
-            reinterpret_cast<const uint2*>(moe_out_bf16) + static_cast<uint64_t>(part_t0 + t) * 512ull + tid, ef_pol);
-        const float m0 = bf16x2_lo_f32(mb.x);
-        const float m1 = bf16x2_hi_f32(mb.x);
-        const float m2 = bf16x2_lo_f32(mb.y);
-        const float m3 = bf16x2_hi_f32(mb.y);
+        float m0, m1, m2, m3;
+        if constexpr (MOE_IS_F32) {
+            const uint4 mf = ld_evict_first_u4(
+                reinterpret_cast<const uint4*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * 512ull + tid, ef_pol);
+            m0 = __uint_as_float(mf.x);
+            m1 = __uint_as_float(mf.y);
+            m2 = __uint_as_float(mf.z);
+            m3 = __uint_as_float(mf.w);
+        } else {
+            const uint2 mb = ld_evict_first_u2(
+                reinterpret_cast<const uint2*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * 512ull + tid, ef_pol);
+            m0 = bf16x2_lo_f32(mb.x);
+            m1 = bf16x2_hi_f32(mb.x);
+            m2 = bf16x2_lo_f32(mb.y);
+            m3 = bf16x2_hi_f32(mb.y);
+        }
 
         const float sh_g = fast_sigmoid_f32(sh_gate_logit[t]);
         if constexpr (SH_MODE == 0) {
@@ -430,9 +445,15 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
     }
     __syncthreads();
 
-    /* Discard CTA-private dead scratch moe_out_bf16 (4 KiB = 32 lines) and sh_out. */
-    if (tid < 32u) {
-        l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out_bf16) + static_cast<uint64_t>(part_t0 + t) * 4096ull + static_cast<uint64_t>(tid) * 128ull);
+    /* Discard CTA-private dead scratch moe_out (8 KiB F32 = 64 lines or 4 KiB BF16 = 32 lines) and sh_out. */
+    if constexpr (MOE_IS_F32) {
+        if (tid < 64u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
+            l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * 8192ull + static_cast<uint64_t>(tid) * 128ull);
+        }
+    } else {
+        if (tid < 32u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
+            l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * 4096ull + static_cast<uint64_t>(tid) * 128ull);
+        }
     }
     if constexpr (SH_MODE == 1) {
         if (tid < 32u) l2_discard_128b(reinterpret_cast<const uint8_t*>(sh_out) + static_cast<uint64_t>(t) * 4096ull + static_cast<uint64_t>(tid) * 128ull);
@@ -563,10 +584,10 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
     reinterpret_cast<uint4*>(x_fp8 + static_cast<uint64_t>(t) * 8192ull)[s * 128u + ltid] = make_uint4(q0, q1, q2, q3);
 }
 
-template <int SH_MODE, bool R_BF16>
+template <int SH_MODE, bool R_BF16, bool MOE_IS_F32 = false>
 static __global__ void __launch_bounds__(256) k_moe_bf16_reduce_hc_simple(
     void* __restrict__ R,
-    const __nv_bfloat16* __restrict__ moe_out_bf16,
+    const void* __restrict__ moe_out,
     const void* __restrict__ sh_out,
     const float* __restrict__ sh_gate_logit,
     const float* __restrict__ inj_logits,
@@ -582,11 +603,29 @@ static __global__ void __launch_bounds__(256) k_moe_bf16_reduce_hc_simple(
     const uint32_t E4 = E >> 2;
     if (d4 >= E4) return;
 
-    const uint2 mb = reinterpret_cast<const uint2*>(moe_out_bf16)[static_cast<uint64_t>(part_t0 + t) * E4 + d4];
-    float v0 = bf16x2_lo_f32(mb.x);
-    float v1 = bf16x2_hi_f32(mb.x);
-    float v2 = bf16x2_lo_f32(mb.y);
-    float v3 = bf16x2_hi_f32(mb.y);
+    float v0, v1, v2, v3;
+    if constexpr (MOE_IS_F32) {
+        const uint64_t ef_pol = l2_evict_first_policy();
+        const uint4 mf = ld_evict_first_u4(
+            reinterpret_cast<const uint4*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * E4 + d4, ef_pol);
+        v0 = __uint_as_float(mf.x);
+        v1 = __uint_as_float(mf.y);
+        v2 = __uint_as_float(mf.z);
+        v3 = __uint_as_float(mf.w);
+        if ((E & 31u) == 0u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
+            __syncwarp();
+            if ((d4 & 7u) == 0u && (d4 + 8u <= E4)) {
+                l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) +
+                                (static_cast<uint64_t>(part_t0 + t) * E4 + d4) * 16ull);
+            }
+        }
+    } else {
+        const uint2 mb = reinterpret_cast<const uint2*>(moe_out)[static_cast<uint64_t>(part_t0 + t) * E4 + d4];
+        v0 = bf16x2_lo_f32(mb.x);
+        v1 = bf16x2_hi_f32(mb.x);
+        v2 = bf16x2_lo_f32(mb.y);
+        v3 = bf16x2_hi_f32(mb.y);
+    }
 
     const float sh_g = fast_sigmoid_f32(sh_gate_logit[t]);
     if constexpr (SH_MODE == 0) {
@@ -867,7 +906,10 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     uint32_t             E,
     uint32_t             H,
     uint32_t             I,
-    cudaStream_t         stream)
+    cudaStream_t         stream,
+    bool                 sort_tiles_desc,
+    bool                 skip_bf16_cast,
+    float**              out_acc_f32)
 {
     nv4::MoeNvfp4WeightsView wv{};
     wv.w_gate                = d_w_gate;
@@ -891,11 +933,14 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     sc.bytes = scratch_bytes;
 
     nv4::MoeLaunchConfig cfg{};
-    cfg.force_bm       = 0u;     /* Adaptive BM=64 (<2560 toks @ E=256,k=8) vs BM=128 (>=2560 toks) */
-    cfg.mid_scale2     = 0.125f; /* Range [-336, 336] with fine residual precision */
-    cfg.enable_pdl     = true;
-    cfg.discard_l2     = true;
-    cfg.accumulate_out = false;
+    cfg.force_bm        = 0u;     /* Adaptive BM=64 (<2560 toks @ E=256,k=8) vs BM=128 (>=2560 toks) */
+    cfg.mid_scale2      = 0.125f; /* Range [-336, 336] with fine residual precision */
+    cfg.enable_pdl      = true;
+    cfg.discard_l2      = true;
+    cfg.accumulate_out  = false;
+    cfg.sort_tiles_desc = sort_tiles_desc;
+    cfg.skip_bf16_cast  = skip_bf16_cast;
+    cfg.out_acc_f32     = out_acc_f32;
 
     return nv4::launch_nvfp4_moe_prefill_2term<
         nv4::MoeGateUpLayout::Split,
@@ -910,7 +955,7 @@ void launch_moe_bf16_reduce_hc_prefill(
     uint8_t*             d_x_fp8,
     float*               d_lt_x_scale,
     float*               d_inj,
-    const __nv_bfloat16* d_moe_out_bf16,
+    const void*          d_moe_out,
     const void*          d_sh_out,
     const float*         d_sh_gate_logit,
     const float*         next_hc_norm,
@@ -926,40 +971,51 @@ void launch_moe_bf16_reduce_hc_prefill(
     const float*         sh_w_scales,
     const float*         sh_x_scales,
     bool                 r_is_bf16,
-    uint32_t             part_t0)
+    uint32_t             part_t0,
+    bool                 moe_is_f32)
 {
     (void)d_xn;
     if (fuse_next_hc) {
-#define LAUNCH_MBF16_F(SM, RB) \
-        k_moe_bf16_reduce_hc_norm_quant_inject_prefill<SM, RB><<<Tp_hc, 512u, 0, stream>>>( \
-            R_buf, d_x_fp8, d_lt_x_scale, d_inj, d_moe_out_bf16, d_sh_out, d_sh_gate_logit, \
+#define LAUNCH_MBF16_F(SM, RB, F32) \
+        k_moe_bf16_reduce_hc_norm_quant_inject_prefill<SM, RB, F32><<<Tp_hc, 512u, 0, stream>>>( \
+            R_buf, d_x_fp8, d_lt_x_scale, d_inj, d_moe_out, d_sh_out, d_sh_gate_logit, \
             next_hc_norm, next_hc_inject_w, T, Tp_hc, eps, sh_w_scales, sh_x_scales, part_t0)
-        if (r_is_bf16) {
-            if (sh_mode == 1)      LAUNCH_MBF16_F(1, true);
-            else if (sh_mode == 2) LAUNCH_MBF16_F(2, true);
-            else                   LAUNCH_MBF16_F(0, true);
-        } else {
-            if (sh_mode == 1)      LAUNCH_MBF16_F(1, false);
-            else if (sh_mode == 2) LAUNCH_MBF16_F(2, false);
-            else                   LAUNCH_MBF16_F(0, false);
-        }
+#define DISPATCH_MBF16_F(F32) do { \
+        if (r_is_bf16) { \
+            if (sh_mode == 1)      LAUNCH_MBF16_F(1, true, F32); \
+            else if (sh_mode == 2) LAUNCH_MBF16_F(2, true, F32); \
+            else                   LAUNCH_MBF16_F(0, true, F32); \
+        } else { \
+            if (sh_mode == 1)      LAUNCH_MBF16_F(1, false, F32); \
+            else if (sh_mode == 2) LAUNCH_MBF16_F(2, false, F32); \
+            else                   LAUNCH_MBF16_F(0, false, F32); \
+        } \
+    } while (0)
+        if (moe_is_f32) DISPATCH_MBF16_F(true);
+        else            DISPATCH_MBF16_F(false);
+#undef DISPATCH_MBF16_F
 #undef LAUNCH_MBF16_F
     } else {
         const uint32_t E4 = E >> 2;
         const float inv_hc = 1.0f / static_cast<float>(hc);
-#define LAUNCH_MBF16_S(SM, RB) \
-        k_moe_bf16_reduce_hc_simple<SM, RB><<<dim3((E4 + 255u) / 256u, T), 256u, 0, stream>>>( \
-            R_buf, d_moe_out_bf16, d_sh_out, d_sh_gate_logit, d_inj, \
+#define LAUNCH_MBF16_S(SM, RB, F32) \
+        k_moe_bf16_reduce_hc_simple<SM, RB, F32><<<dim3((E4 + 255u) / 256u, T), 256u, 0, stream>>>( \
+            R_buf, d_moe_out, d_sh_out, d_sh_gate_logit, d_inj, \
             E, hc, inv_hc, sh_w_scales, sh_x_scales, part_t0)
-        if (r_is_bf16) {
-            if (sh_mode == 1)      LAUNCH_MBF16_S(1, true);
-            else if (sh_mode == 2) LAUNCH_MBF16_S(2, true);
-            else                   LAUNCH_MBF16_S(0, true);
-        } else {
-            if (sh_mode == 1)      LAUNCH_MBF16_S(1, false);
-            else if (sh_mode == 2) LAUNCH_MBF16_S(2, false);
-            else                   LAUNCH_MBF16_S(0, false);
-        }
+#define DISPATCH_MBF16_S(F32) do { \
+        if (r_is_bf16) { \
+            if (sh_mode == 1)      LAUNCH_MBF16_S(1, true, F32); \
+            else if (sh_mode == 2) LAUNCH_MBF16_S(2, true, F32); \
+            else                   LAUNCH_MBF16_S(0, true, F32); \
+        } else { \
+            if (sh_mode == 1)      LAUNCH_MBF16_S(1, false, F32); \
+            else if (sh_mode == 2) LAUNCH_MBF16_S(2, false, F32); \
+            else                   LAUNCH_MBF16_S(0, false, F32); \
+        } \
+    } while (0)
+        if (moe_is_f32) DISPATCH_MBF16_S(true);
+        else            DISPATCH_MBF16_S(false);
+#undef DISPATCH_MBF16_S
 #undef LAUNCH_MBF16_S
     }
 }
