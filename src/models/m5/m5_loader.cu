@@ -3579,6 +3579,10 @@ uint64_t m5_vmm_mapped_bytes(const M5Engine* eng) {
 void m5_engine_free(M5Engine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
+    for (M5StateSnapshot* snap : eng->live_snapshots) {
+        if (snap) snap->owner_eng = nullptr;
+    }
+    eng->live_snapshots.clear();
     eng->decode_graphs.destroy();
     m5_engine_destroy_lm_head_q2(eng);
     if (eng->h_slot_steer_ring) {
@@ -3610,8 +3614,141 @@ void m5_engine_free(M5Engine* eng) {
 }
 
 /* ============================================================================
- * Snapshots & Persistent Disk Checkpointing
+ * Snapshots & Persistent Disk Checkpointing (Wave 19C: 1-Launch GPU Gather/Scatter)
  * ============================================================================ */
+
+namespace {
+
+template <bool IS_SAVE>
+__global__ void __launch_bounds__(256) k_m5_gdp_snapshot_copy(
+    uint8_t* const* __restrict__ conv_ptrs,
+    uint8_t* const* __restrict__ ssm_ptrs,
+    uint8_t* __restrict__ snap_buf,
+    uint32_t sess,
+    size_t conv_b,
+    size_t ssm_b)
+{
+    const uint32_t g = blockIdx.y;
+    const size_t layer_stride = conv_b + ssm_b;
+    uint8_t* snap_conv = snap_buf + (size_t)g * layer_stride;
+    uint8_t* snap_ssm  = snap_conv + conv_b;
+    uint8_t* slot_conv = conv_ptrs[g] + (size_t)sess * conv_b;
+    uint8_t* slot_ssm  = ssm_ptrs[g]  + (size_t)sess * ssm_b;
+
+    const size_t tid    = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+
+    #pragma unroll 1
+    for (int r = 0; r < 2; ++r) {
+        uint8_t*       dst    = (r == 0) ? (IS_SAVE ? snap_conv : slot_conv) : (IS_SAVE ? snap_ssm : slot_ssm);
+        const uint8_t* src    = (r == 0) ? (IS_SAVE ? slot_conv : snap_conv) : (IS_SAVE ? slot_ssm : snap_ssm);
+        const size_t   nbytes = (r == 0) ? conv_b : ssm_b;
+        if (nbytes == 0u) continue;
+        if ((((uintptr_t)dst | (uintptr_t)src | nbytes) & 15u) == 0u) {
+            uint4*       d4 = reinterpret_cast<uint4*>(dst);
+            const uint4* s4 = reinterpret_cast<const uint4*>(src);
+            const size_t n4 = nbytes >> 4;
+            for (size_t i = tid; i < n4; i += stride) {
+                d4[i] = s4[i];
+            }
+        } else {
+            for (size_t i = tid; i < nbytes; i += stride) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
+void free_step1_replay_buffers(M5Step1ReplayCache& s1) {
+    if (s1.d_post_gdp_bytes) { cudaFree(s1.d_post_gdp_bytes); s1.d_post_gdp_bytes = nullptr; }
+    if (s1.d_kv_slice)       { cudaFree(s1.d_kv_slice);       s1.d_kv_slice       = nullptr; }
+    if (s1.d_final_hidden)   { cudaFree(s1.d_final_hidden);   s1.d_final_hidden   = nullptr; }
+    s1.post_gdp_bytes = 0u;
+    s1.kv_slice_bytes = 0u;
+    s1.hidden_size    = 0u;
+    s1.valid          = false;
+    s1.has_greedy     = false;
+}
+
+} /* anonymous namespace */
+
+bool m5_ensure_snapshot_ptr_tables(M5Engine* eng) {
+    if (!eng) return false;
+    if (eng->sess_last_saved_snap.size() < eng->opts.max_batch) {
+        eng->sess_last_saved_snap.resize(eng->opts.max_batch);
+    }
+    if (eng->sess_restored_snap.size() < eng->opts.max_batch) {
+        eng->sess_restored_snap.resize(eng->opts.max_batch);
+    }
+    if (eng->num_gdp_layers > 0u && !eng->d_gdp_conv_ptrs) {
+        eng->d_gdp_conv_ptrs = eng->alloc_gpu<uint8_t*>(eng->num_gdp_layers);
+        eng->d_gdp_ssm_ptrs  = eng->alloc_gpu<uint8_t*>(eng->num_gdp_layers);
+        if (!eng->d_gdp_conv_ptrs || !eng->d_gdp_ssm_ptrs) return false;
+        std::vector<uint8_t*> h_conv(eng->num_gdp_layers, nullptr);
+        std::vector<uint8_t*> h_ssm(eng->num_gdp_layers, nullptr);
+        for (uint32_t g = 0u; g < eng->num_gdp_layers; ++g) {
+            h_conv[g] = reinterpret_cast<uint8_t*>(eng->gdp_conv_states[g]);
+            h_ssm[g]  = reinterpret_cast<uint8_t*>(eng->gdp_ssm_states[g]);
+        }
+        if (cudaMemcpy(eng->d_gdp_conv_ptrs, h_conv.data(),
+                       (size_t)eng->num_gdp_layers * sizeof(uint8_t*), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(eng->d_gdp_ssm_ptrs, h_ssm.data(),
+                       (size_t)eng->num_gdp_layers * sizeof(uint8_t*), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
+    }
+    if (eng->num_attn_layers > 0u && !eng->d_kv_k_ptrs) {
+        auto upload_ptrs = [&](const std::vector<uint8_t*>& h_ptrs, uint8_t**& d_dst) -> bool {
+            d_dst = eng->alloc_gpu<uint8_t*>(h_ptrs.size());
+            if (!d_dst) return false;
+            return cudaMemcpy(d_dst, h_ptrs.data(), h_ptrs.size() * sizeof(uint8_t*),
+                              cudaMemcpyHostToDevice) == cudaSuccess;
+        };
+        std::vector<uint8_t*> hk(eng->num_attn_layers, nullptr);
+        std::vector<uint8_t*> hv(eng->num_attn_layers, nullptr);
+        std::vector<uint8_t*> hks(eng->num_attn_layers, nullptr);
+        std::vector<uint8_t*> hvs(eng->num_attn_layers, nullptr);
+        std::vector<uint8_t*> hidx(eng->num_attn_layers, nullptr);
+        std::vector<uint8_t*> hidxs(eng->num_attn_layers, nullptr);
+        for (uint32_t a = 0u; a < eng->num_attn_layers; ++a) {
+            hk[a]    = static_cast<uint8_t*>(eng->k_pools[a]);
+            hv[a]    = static_cast<uint8_t*>(eng->v_pools[a]);
+            hks[a]   = reinterpret_cast<uint8_t*>(eng->k_scale_pools[a]);
+            hvs[a]   = reinterpret_cast<uint8_t*>(eng->v_scale_pools[a]);
+            hidx[a]  = static_cast<uint8_t*>(eng->idx_k_pools[a]);
+            hidxs[a] = reinterpret_cast<uint8_t*>(eng->idx_k_scale_pools[a]);
+        }
+        if (!upload_ptrs(hk, eng->d_kv_k_ptrs) || !upload_ptrs(hv, eng->d_kv_v_ptrs)) return false;
+        if (eng->kv_fp8) {
+            if (!upload_ptrs(hks, eng->d_kv_ks_ptrs) || !upload_ptrs(hvs, eng->d_kv_vs_ptrs)) return false;
+        }
+        if (eng->cfg.index_topk > 0u) {
+            if (!upload_ptrs(hidx, eng->d_kv_idx_ptrs)) return false;
+            if (eng->idx_fp8 && !upload_ptrs(hidxs, eng->d_kv_idxs_ptrs)) return false;
+        }
+    }
+    return true;
+}
+
+void m5_launch_gdp_snapshot_gather(M5Engine* eng, uint32_t sess, uint8_t* d_dst_gdp,
+                                   size_t conv_b, size_t ssm_b, cudaStream_t stream) {
+    if (!eng || eng->num_gdp_layers == 0u || !d_dst_gdp || !eng->d_gdp_conv_ptrs || !eng->d_gdp_ssm_ptrs) {
+        return;
+    }
+    const dim3 grid(4u, eng->num_gdp_layers, 1u);
+    k_m5_gdp_snapshot_copy<true><<<grid, 256u, 0, stream>>>(
+        eng->d_gdp_conv_ptrs, eng->d_gdp_ssm_ptrs, d_dst_gdp, sess, conv_b, ssm_b);
+}
+
+void m5_launch_gdp_snapshot_scatter(M5Engine* eng, uint32_t sess, const uint8_t* d_src_gdp,
+                                    size_t conv_b, size_t ssm_b, cudaStream_t stream) {
+    if (!eng || eng->num_gdp_layers == 0u || !d_src_gdp || !eng->d_gdp_conv_ptrs || !eng->d_gdp_ssm_ptrs) {
+        return;
+    }
+    const dim3 grid(4u, eng->num_gdp_layers, 1u);
+    k_m5_gdp_snapshot_copy<false><<<grid, 256u, 0, stream>>>(
+        eng->d_gdp_conv_ptrs, eng->d_gdp_ssm_ptrs, const_cast<uint8_t*>(d_src_gdp), sess, conv_b, ssm_b);
+}
 
 size_t m5_engine_snapshot_bytes(const M5Engine* eng) {
     if (!eng) return 0u;
@@ -3624,35 +3761,61 @@ size_t m5_engine_snapshot_bytes(const M5Engine* eng) {
 
 M5StateSnapshot* m5_engine_alloc_snapshot(M5Engine* eng) {
     if (!eng) return nullptr;
+    if (!m5_ensure_snapshot_ptr_tables(eng)) return nullptr;
     M5StateSnapshot* snap = new M5StateSnapshot();
+    snap->owner_eng            = eng;
     snap->num_gdp_layers       = eng->num_gdp_layers;
     snap->conv_bytes_per_layer = (size_t)eng->cfg.gdp_conv_dim() * (eng->cfg.gdp_conv_kernel - 1u) * sizeof(__nv_bfloat16);
     snap->ssm_bytes_per_layer  = (size_t)eng->cfg.gdp_num_heads * eng->cfg.gdp_key_head_dim * eng->cfg.gdp_head_dim * sizeof(float);
-    snap->gdp_bytes.resize((size_t)eng->num_gdp_layers * (snap->conv_bytes_per_layer + snap->ssm_bytes_per_layer));
+    snap->gdp_total_bytes      = (size_t)eng->num_gdp_layers * (snap->conv_bytes_per_layer + snap->ssm_bytes_per_layer);
+    if (snap->gdp_total_bytes > 0u) {
+        if (cudaMalloc(reinterpret_cast<void**>(&snap->d_gdp_bytes), snap->gdp_total_bytes) != cudaSuccess) {
+            delete snap;
+            return nullptr;
+        }
+    }
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
         snap->has_mtp = true;
         snap->mtp_bytes.resize(m5_mtp_snapshot_bytes(eng->mtp));
     }
+    eng->live_snapshots.push_back(snap);
     return snap;
 }
 
-void m5_engine_free_snapshot(M5StateSnapshot* snap) { delete snap; }
+void m5_engine_free_snapshot(M5StateSnapshot* snap) {
+    if (!snap) return;
+    if (snap->owner_eng) {
+        M5Engine* eng = snap->owner_eng;
+        eng->clear_snap_links_for(snap);
+        auto it = std::find(eng->live_snapshots.begin(), eng->live_snapshots.end(), snap);
+        if (it != eng->live_snapshots.end()) eng->live_snapshots.erase(it);
+        snap->owner_eng = nullptr;
+    }
+    free_step1_replay_buffers(snap->step1);
+    if (snap->d_gdp_bytes) {
+        cudaFree(snap->d_gdp_bytes);
+        snap->d_gdp_bytes = nullptr;
+    }
+    delete snap;
+}
 bool m5_snapshot_has_mtp(const M5StateSnapshot* snap) { return snap && snap->has_mtp; }
 
 bool m5_engine_save_snapshot(M5Engine* eng, uint32_t sess, M5StateSnapshot* snap) {
     if (!eng || !snap || sess >= eng->opts.max_batch) return false;
-    uint8_t* dst = snap->gdp_bytes.data();
-    for (uint32_t g = 0u; g < eng->num_gdp_layers; ++g) {
-        cudaMemcpyAsync(dst,
-                        reinterpret_cast<const uint8_t*>(eng->gdp_conv_states[g]) + (size_t)sess * snap->conv_bytes_per_layer,
-                        snap->conv_bytes_per_layer, cudaMemcpyDeviceToHost, eng->stream);
-        dst += snap->conv_bytes_per_layer;
-        cudaMemcpyAsync(dst,
-                        reinterpret_cast<const uint8_t*>(eng->gdp_ssm_states[g]) + (size_t)sess * snap->ssm_bytes_per_layer,
-                        snap->ssm_bytes_per_layer, cudaMemcpyDeviceToHost, eng->stream);
-        dst += snap->ssm_bytes_per_layer;
+    if (!m5_ensure_snapshot_ptr_tables(eng)) return false;
+
+    /* Invalidate any prior step-1 cache or slot links targeting this recycled snapshot. */
+    snap->step1.valid      = false;
+    snap->step1.has_greedy = false;
+    snap->content_gen      = eng->next_snap_content_gen++;
+    eng->clear_snap_links_for(snap);
+    eng->clear_slot_snap_links(sess);
+
+    if (snap->gdp_total_bytes > 0u) {
+        m5_launch_gdp_snapshot_gather(eng, sess, snap->d_gdp_bytes,
+                                      snap->conv_bytes_per_layer, snap->ssm_bytes_per_layer,
+                                      eng->stream);
     }
-    cudaStreamSynchronize(eng->stream);
     if (snap->has_mtp && eng->mtp && m5_mtp_is_ready(eng->mtp)) {
         m5_mtp_save_slot_state(eng->mtp, sess, snap->mtp_bytes.data());
         m5_mtp_save_slot_kv_history(eng->mtp, sess,
@@ -3661,6 +3824,13 @@ bool m5_engine_save_snapshot(M5Engine* eng, uint32_t sess, M5StateSnapshot* snap
         snap->mtp_kv_start = UINT32_MAX;
         snap->mtp_kv_end   = 0u;
         snap->mtp_kv_bytes.clear();
+        if (cudaStreamSynchronize(eng->stream) != cudaSuccess) return false;
+    }
+
+    if (m5_exact_replay_enabled() && !eng->is_slot_steered(sess, /*for_prefill=*/true)) {
+        eng->sess_last_saved_snap[sess] = M5Engine::M5SlotSnapLink{
+            snap, snap->content_gen, eng->sess_pos[sess]
+        };
     }
     return true;
 }
@@ -3668,14 +3838,13 @@ bool m5_engine_save_snapshot(M5Engine* eng, uint32_t sess, M5StateSnapshot* snap
 bool m5_engine_restore_snapshot(M5Engine* eng, uint32_t sess,
                                 const M5StateSnapshot* snap, uint32_t restored_pos) {
     if (!eng || !snap || sess >= eng->opts.max_batch) return false;
-    const uint8_t* src = snap->gdp_bytes.data();
-    for (uint32_t g = 0u; g < eng->num_gdp_layers; ++g) {
-        cudaMemcpyAsync(reinterpret_cast<uint8_t*>(eng->gdp_conv_states[g]) + (size_t)sess * snap->conv_bytes_per_layer,
-                        src, snap->conv_bytes_per_layer, cudaMemcpyHostToDevice, eng->stream);
-        src += snap->conv_bytes_per_layer;
-        cudaMemcpyAsync(reinterpret_cast<uint8_t*>(eng->gdp_ssm_states[g]) + (size_t)sess * snap->ssm_bytes_per_layer,
-                        src, snap->ssm_bytes_per_layer, cudaMemcpyHostToDevice, eng->stream);
-        src += snap->ssm_bytes_per_layer;
+    if (!m5_ensure_snapshot_ptr_tables(eng)) return false;
+    eng->clear_slot_snap_links(sess);
+
+    if (snap->gdp_total_bytes > 0u) {
+        m5_launch_gdp_snapshot_scatter(eng, sess, snap->d_gdp_bytes,
+                                       snap->conv_bytes_per_layer, snap->ssm_bytes_per_layer,
+                                       eng->stream);
     }
     eng->sess_pos[sess] = restored_pos;
     if (snap->has_mtp && eng->mtp && m5_mtp_is_ready(eng->mtp)) {
@@ -3685,7 +3854,13 @@ bool m5_engine_restore_snapshot(M5Engine* eng, uint32_t sess,
                                        snap->mtp_kv_bytes.data(), snap->mtp_kv_bytes.size(),
                                        restored_pos);
     }
-    cudaStreamSynchronize(eng->stream);
+    if (cudaStreamSynchronize(eng->stream) != cudaSuccess) return false;
+
+    if (m5_exact_replay_enabled() && !eng->is_slot_steered(sess, /*for_prefill=*/true)) {
+        eng->sess_restored_snap[sess] = M5Engine::M5SlotSnapLink{
+            const_cast<M5StateSnapshot*>(snap), snap->content_gen, restored_pos
+        };
+    }
     return true;
 }
 
@@ -3710,6 +3885,7 @@ bool m5_engine_serialize_checkpoint(M5Engine* eng,
                                     uint32_t token_len,
                                     std::vector<uint8_t>& out_payload) {
     if (!eng || !snap) return false;
+    if (eng->stream && cudaStreamSynchronize(eng->stream) != cudaSuccess) return false;
     const size_t data_b      = kv_page_data_bytes(eng->cfg, eng->kv_fp8);
     const size_t scale_b     = kv_page_scale_bytes(eng->cfg, eng->kv_fp8);
     const size_t idx_b       = kv_page_idx_bytes(eng->cfg, eng->idx_fp8);
@@ -3718,16 +3894,22 @@ bool m5_engine_serialize_checkpoint(M5Engine* eng,
     const size_t hdr_b       = 9u * sizeof(uint32_t);
     const size_t mtp_kv_b    = snap->mtp_kv_bytes.size();
     if (mtp_kv_b > (size_t)UINT32_MAX) return false;
-    out_payload.resize(hdr_b + snap->gdp_bytes.size() + snap->mtp_bytes.size() + mtp_kv_b + (size_t)num_pages * per_pg);
+    out_payload.resize(hdr_b + snap->gdp_total_bytes + snap->mtp_bytes.size() + mtp_kv_b + (size_t)num_pages * per_pg);
 
     uint32_t hdr[9] = {
         kCheckpointMagic, kCheckpointVersion, token_len, num_pages,
-        (uint32_t)snap->gdp_bytes.size(), (uint32_t)snap->mtp_bytes.size(),
+        (uint32_t)snap->gdp_total_bytes, (uint32_t)snap->mtp_bytes.size(),
         snap->mtp_kv_start, snap->mtp_kv_end, (uint32_t)mtp_kv_b
     };
     uint8_t* p = out_payload.data();
     std::memcpy(p, hdr, sizeof(hdr)); p += sizeof(hdr);
-    std::memcpy(p, snap->gdp_bytes.data(), snap->gdp_bytes.size()); p += snap->gdp_bytes.size();
+    if (snap->gdp_total_bytes > 0u) {
+        if (!snap->d_gdp_bytes ||
+            cudaMemcpy(p, snap->d_gdp_bytes, snap->gdp_total_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return false;
+        }
+        p += snap->gdp_total_bytes;
+    }
     if (!snap->mtp_bytes.empty()) { std::memcpy(p, snap->mtp_bytes.data(), snap->mtp_bytes.size()); p += snap->mtp_bytes.size(); }
     if (mtp_kv_b > 0u) { std::memcpy(p, snap->mtp_kv_bytes.data(), mtp_kv_b); p += mtp_kv_b; }
 
@@ -3776,7 +3958,7 @@ bool m5_engine_deserialize_checkpoint(M5Engine* eng,
     if (hdr[0] != kCheckpointMagic ||
         (hdr[1] != kCheckpointVersionV1 && hdr[1] != kCheckpointVersion) ||
         hdr[2] != expected_token_len || hdr[3] != num_pages ||
-        hdr[4] != dst_snap->gdp_bytes.size() || hdr[5] != dst_snap->mtp_bytes.size()) {
+        hdr[4] != dst_snap->gdp_total_bytes || hdr[5] != dst_snap->mtp_bytes.size()) {
         return false;
     }
     const bool   is_v2       = (hdr[1] == kCheckpointVersion);
@@ -3810,8 +3992,19 @@ bool m5_engine_deserialize_checkpoint(M5Engine* eng,
         if (!m5_vmm_ensure_kv_pages_mapped(eng, max_pid + 1u, nullptr)) return false;
     }
 
+    dst_snap->step1.valid      = false;
+    dst_snap->step1.has_greedy = false;
+    dst_snap->content_gen      = eng->next_snap_content_gen++;
+    eng->clear_snap_links_for(dst_snap);
+
     const uint8_t* p = payload + hdr_bytes;
-    std::memcpy(dst_snap->gdp_bytes.data(), p, hdr[4]); p += hdr[4];
+    if (hdr[4] > 0u) {
+        if (!dst_snap->d_gdp_bytes ||
+            cudaMemcpy(dst_snap->d_gdp_bytes, p, hdr[4], cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
+        p += hdr[4];
+    }
     if (hdr[5] > 0u) { std::memcpy(dst_snap->mtp_bytes.data(), p, hdr[5]); p += hdr[5]; }
     dst_snap->mtp_kv_start = mtp_kv_start;
     dst_snap->mtp_kv_end   = mtp_kv_end;

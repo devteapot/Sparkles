@@ -235,6 +235,28 @@ bool try_launch_linear_bf16_prefill_tc(
     cudaStream_t stream,
     float relu2_clamp = 0.0f);
 
+/* Thread-local prefill hint enabling 1-term NVFP4 OMMA.SF.16864 on interior layers
+ * (kept false on sensitive outer layers L0-L1 / L43, decode/verify, and when
+ * SPARKLES_M5_PREFILL_1TERM disables dense 1-term). */
+void m5_prefill_set_nvfp4_1term_scope(bool allow);
+void m5_prefill_set_moe_1term_scope(bool allow);
+
+/* Prefill-only MXFP4 routed experts launcher with optional fused FP32->BF16 + fc2_norm
+ * (0-ULP bit-exact to k_m5_f32_to_bf16_vec + launch_rmsnorm_bf16). */
+bool try_launch_m5_routed_experts_mxfp4_prefill_tc_ex(
+    const __nv_bfloat16* x_latent,
+    const M5ExpertWeights& experts,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    __nv_bfloat16* out_latent,
+    __nv_bfloat16* mid_scratch,
+    float* acc_scratch,
+    uint32_t T, uint32_t top_k,
+    float clamp_val,
+    const __nv_bfloat16* fc2_norm_w,
+    float fc2_norm_eps,
+    cudaStream_t stream);
+
 /* Fused dual-weight BF16 projection sharing one x_in read (DSA indexer wk + weights_proj):
  *   Y_k[T, W_k.rows] = X[T, cols] @ W_k^T
  *   Y_w[T, W_w.rows] = X[T, cols] @ W_w^T

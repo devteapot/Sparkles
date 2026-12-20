@@ -18,6 +18,7 @@
 #include "sparkles_protocol_adapters.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include <fstream>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/stat.h>
@@ -2245,6 +2247,236 @@ int test_m5_completion_bos_and_tool_arg_type_guard(const std::string& tmp_dir) {
     return 0;
 }
 
+int test_m5_parallel_memoized_bpe_parity_and_speed(const std::string& tmp_dir) {
+    /* 1. Build a rich synthetic Tekken tokenizer with multi-byte ASCII/UTF-8 merges + special tokens. */
+    const std::string tok_dir = tmp_dir + "/tekken_par_bpe";
+    ::mkdir(tok_dir.c_str(), 0755);
+
+    auto b64_enc = [](const std::string& in) -> std::string {
+        static const char* kTab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0u;
+        while (i < in.size()) {
+            uint32_t v = ((uint32_t)(uint8_t)in[i++]) << 16;
+            const bool has1 = (i < in.size());
+            if (has1) v |= ((uint32_t)(uint8_t)in[i++]) << 8;
+            const bool has2 = (i < in.size());
+            if (has2) v |= ((uint32_t)(uint8_t)in[i++]);
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back(has1 ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back(has2 ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
+
+    std::string json = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1400,"version":"v15"},"special_tokens":[)";
+    json += R"({"rank":0,"token_str":"<unk>","is_control":true},)";
+    json += R"({"rank":1,"token_str":"<s>","is_control":true},)";
+    json += R"({"rank":2,"token_str":"</s>","is_control":true},)";
+    json += R"({"rank":3,"token_str":"[INST]","is_control":true},)";
+    json += R"({"rank":4,"token_str":"[/INST]","is_control":true},)";
+    json += R"({"rank":34,"token_str":"[THINK]","is_control":false},)";
+    json += R"({"rank":35,"token_str":"[/THINK]","is_control":false})";
+    json += R"(],"vocab":[)";
+    for (int b = 0; b < 256; ++b) {
+        if (b > 0) json += ",";
+        std::string s(1u, (char)b);
+        json += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+    }
+    const std::vector<std::string> merges = {
+        "th", "he", "the", " the", "in", "ng", "ing", "er", "re", "on", "at", "en",
+        "es", "or", "te", "ti", "al", "an", "de", "co", "ro", "st", "li", "ri",
+        " function", " return", " const", " uint32", " value", " cache", " token",
+        "123", "456", "789", "000", "    ", "\r\n", "\n\n", "///", "café", "日本", "語", "🚀"
+    };
+    for (size_t i = 0u; i < merges.size(); ++i) {
+        json += ",{\"rank\":" + std::to_string(256u + i) + ",\"token_bytes\":\"" + b64_enc(merges[i]) + "\"}";
+    }
+    json += "]}";
+    CHECK(write_text(tok_dir + "/tekken.json", json), "write synthetic par BPE tekken.json");
+
+    sparkles::M5Tokenizer syn_tok;
+    CHECK(syn_tok.load(tok_dir), "load synthetic par BPE tokenizer");
+
+    /* Construct an adversarial corpus covering every regex boundary & UTF-8 edge case:
+     * CRLF, \n/, \n//, trailing spaces, right-grouped digits, contractions, emojis, CJK,
+     * accented Latin, invalid UTF-8 bytes, and special tokens. */
+    const std::string block =
+        "The quick brown fox jumps over 1234567890 lazy dogs! don't can't we're I've they'll\n"
+        "/leading/slash/after/newline\r\n"
+        "//double/slash\n"
+        "   indented    spaces   \n\n"
+        "café naïve résumé — 日本語テスト漢字カタカナひらがな 🚀🔥⚡👨‍👩‍👧‍👦\n"
+        "const uint32_t value = compute_cache_token(idx + 42, \"[INST]literal[/INST]\");\n"
+        "0 12 123 1234 12345 123456 1234567 123456789 98765432101234567890\n"
+        "...\n---\n///\n\t\t\r\n"
+        "InvalidUTF8:\x80\xFE\xFF\xC0\xAF end.\n";
+
+    std::string multi_line;
+    multi_line.reserve(block.size() * 120u);
+    for (int i = 0; i < 120; ++i) {
+        if (i % 25 == 0) multi_line += "<s>[INST]";
+        multi_line += block;
+        if (i % 25 == 0) multi_line += "[/INST][THINK]ok[/THINK]</s>\n";
+    }
+
+    /* Single-line corpus (ZERO newlines -> forces Path B: serial pretokenize + parallel BPE). */
+    std::string single_line;
+    single_line.reserve(64u * 1024u);
+    for (int i = 0; i < 400; ++i) {
+        single_line += "{\"id\":" + std::to_string(i * 12345 + 67) +
+                       ",\"text\":\"the quick café 日本語 🚀 function return const value\"}, ";
+    }
+
+    auto verify_exact = [&](const sparkles::M5Tokenizer& t, std::string_view s, bool allow_sp, const char* label) -> bool {
+        const auto ref = t.encode_single_thread(s, allow_sp);
+        const auto par1 = t.encode(s, allow_sp);
+        const auto par2 = t.encode(s, allow_sp); /* warm memoization cache */
+        if (ref != par1 || ref != par2) {
+            std::fprintf(stderr, "[FAIL] %s mismatch: ref=%zu par1=%zu par2=%zu\n",
+                         label, ref.size(), par1.size(), par2.size());
+            return false;
+        }
+        /* Also verify encode_bounded exact cap & overflow truncation */
+        if (ref.size() > 1200u) {
+            std::vector<int32_t> capped;
+            if (!t.encode_bounded(s, allow_sp, ref.size(), capped) || capped != ref) {
+                std::fprintf(stderr, "[FAIL] %s exact max_tokens cap failed\n", label);
+                return false;
+            }
+            std::vector<int32_t> trunc;
+            if (t.encode_bounded(s, allow_sp, 1111u, trunc) || trunc.size() != 1111u ||
+                !std::equal(trunc.begin(), trunc.end(), ref.begin())) {
+                std::fprintf(stderr, "[FAIL] %s truncated max_tokens=1111 failed\n", label);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    CHECK(verify_exact(syn_tok, multi_line, false, "synthetic multi_line allow_special=false"),
+          "synthetic multi_line allow_special=false parity failed");
+    CHECK(verify_exact(syn_tok, multi_line, true, "synthetic multi_line allow_special=true"),
+          "synthetic multi_line allow_special=true parity failed");
+    CHECK(verify_exact(syn_tok, single_line, false, "synthetic single_line allow_special=false"),
+          "synthetic single_line allow_special=false parity failed");
+    CHECK(verify_exact(syn_tok, single_line, true, "synthetic single_line allow_special=true"),
+          "synthetic single_line allow_special=true parity failed");
+
+    /* Cache-isolation check: second tokenizer with shifted rank order must NEVER reuse first's cache! */
+    {
+        const std::string tok2_dir = tmp_dir + "/tekken_par_bpe2";
+        ::mkdir(tok2_dir.c_str(), 0755);
+        std::string j2 = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1400,"version":"v15"},"special_tokens":[{"rank":0,"token_str":"<unk>","is_control":true}],"vocab":[)";
+        for (int b = 0; b < 256; ++b) {
+            if (b > 0) j2 += ",";
+            std::string s(1u, (char)b);
+            j2 += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+        }
+        /* Reversed merge ranks */
+        for (size_t i = 0u; i < merges.size(); ++i) {
+            j2 += ",{\"rank\":" + std::to_string(256u + i) + ",\"token_bytes\":\"" +
+                  b64_enc(merges[merges.size() - 1u - i]) + "\"}";
+        }
+        j2 += "]}";
+        CHECK(write_text(tok2_dir + "/tekken.json", j2), "write tok2 tekken.json");
+        sparkles::M5Tokenizer tok2;
+        CHECK(tok2.load(tok2_dir), "load tok2");
+        CHECK(verify_exact(tok2, multi_line, false, "tok2 cache isolation"),
+              "thread-local cache isolation across tokenizer instances failed");
+    }
+
+    /* Concurrent multi-thread stress test (4 caller threads simultaneously encoding 32K+ prompts) */
+    {
+        const auto ref_ml = syn_tok.encode_single_thread(multi_line, false);
+        const auto ref_sl = syn_tok.encode_single_thread(single_line, false);
+        std::vector<int> errs(4, 0);
+        std::vector<std::thread> threads;
+        for (int ti = 0; ti < 4; ++ti) {
+            threads.emplace_back([&, ti]() {
+                for (int r = 0; r < 4; ++r) {
+                    const auto got_ml = syn_tok.encode(multi_line, false);
+                    const auto got_sl = syn_tok.encode(single_line, false);
+                    if (got_ml != ref_ml || got_sl != ref_sl) {
+                        errs[ti] = 1;
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        for (int e : errs) CHECK(e == 0, "concurrent multi-thread BPE encode parity failed");
+    }
+
+    /* 2. Real Mistral-5-Nano 262,144-vocab Tekken benchmark + 128K-token bit-exact parity (if present) */
+    const char* env_model_dir = std::getenv("M5_MODEL_DIR");
+    const std::string real_model_dir =
+        (env_model_dir && *env_model_dir) ? std::string(env_model_dir) : std::string("models/Mistral-5-Nano");
+    struct stat st{};
+    if (::stat((real_model_dir + "/tekken.json").c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        sparkles::M5Tokenizer real_tok;
+        CHECK(real_tok.load(real_model_dir), "load real Mistral-5-Nano tekken.json");
+
+        /* Build realistic ~32K-token and ~128K-token prompts (code + prose + JSON + Unicode) */
+        const std::string unit =
+            "Section 4.2: Distributed KV-cache radix prefix routing for NemotronShortcut-Nano.\n"
+            "When evaluating long-context reasoning trajectories (32,768 to 262,144 tokens), each "
+            "request executes 32 Gated DeltaProduct layers interleaved with 12 NoPE MQA + DSA "
+            "sparse attention layers and 28 Shortcut Latent MoE blocks (512 experts, top-10).\n"
+            "  const uint32_t page_id = page_table[pos / 16u]; // 16-token paged KV layout\n"
+            "  float score = dot_fp8(q_idx, k_idx, 128) * scale_k; // café 日本語 🚀 1234567890\n\n";
+
+        auto build_target_tokens = [&](size_t target_toks) -> std::string {
+            const size_t unit_toks = std::max<size_t>(1u, real_tok.encode_single_thread(unit, false).size());
+            const size_t reps = (target_toks + unit_toks - 1u) / unit_toks;
+            std::string s;
+            s.reserve(reps * unit.size() + reps * 24u);
+            for (size_t i = 0u; i < reps; ++i) {
+                s += "[Item " + std::to_string(i) + "] ";
+                s += unit;
+            }
+            return s;
+        };
+
+        const std::string p32k  = build_target_tokens(32768u);
+        const std::string p128k = build_target_tokens(131072u);
+
+        CHECK(verify_exact(real_tok, multi_line, true, "real tekken adversarial allow_special=true"),
+              "real tekken adversarial parity failed");
+        CHECK(verify_exact(real_tok, single_line, false, "real tekken single_line allow_special=false"),
+              "real tekken single_line parity failed");
+
+        auto bench_ms = [&](const std::string& s, bool parallel, std::vector<int32_t>& out_ids) -> double {
+            const auto t0 = std::chrono::steady_clock::now();
+            out_ids = parallel ? real_tok.encode(s, false) : real_tok.encode_single_thread(s, false);
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+
+        /* Warm thread pool & memoization cache once, then measure median of 3 runs */
+        std::vector<int32_t> ref32, par32, ref128, par128;
+        const double ser32_ms  = bench_ms(p32k, false, ref32);
+        (void)bench_ms(p32k, true, par32); /* warmup */
+        double par32_ms = 1e9;
+        for (int r = 0; r < 3; ++r) par32_ms = std::min(par32_ms, bench_ms(p32k, true, par32));
+        CHECK(ref32 == par32 && ref32.size() >= 32000u, "real tekken 32K bit-exact parity failed");
+
+        const double ser128_ms = bench_ms(p128k, false, ref128);
+        double par128_ms = 1e9;
+        for (int r = 0; r < 3; ++r) par128_ms = std::min(par128_ms, bench_ms(p128k, true, par128));
+        CHECK(ref128 == par128 && ref128.size() >= 128000u, "real tekken 128K bit-exact parity failed");
+
+        std::printf("[BENCH] M5Tokenizer Tekken 262K BPE: 32K (%zu toks) serial=%.2f ms -> parallel+memo=%.2f ms (%.2fx); "
+                    "128K (%zu toks) serial=%.2f ms -> parallel+memo=%.2f ms (%.2fx)\n",
+                    ref32.size(), ser32_ms, par32_ms, ser32_ms / std::max(par32_ms, 1e-6),
+                    ref128.size(), ser128_ms, par128_ms, ser128_ms / std::max(par128_ms, 1e-6));
+    }
+
+    std::printf("[PASS] Parallel + memoized M5Tokenizer BPE 100%% bit-exact parity & long-prompt throughput\n");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -2267,6 +2499,7 @@ int main() {
     if (rc == 0 && test_m5_svec_validation_and_wide_residual_math(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_m5_protocol_hardening(tmp_dir) != 0)          rc = 1;
     if (rc == 0 && test_m5_completion_bos_and_tool_arg_type_guard(tmp_dir) != 0) rc = 1;
+    if (rc == 0 && test_m5_parallel_memoized_bpe_parity_and_speed(tmp_dir) != 0) rc = 1;
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

@@ -76,6 +76,9 @@ public:
     bool encode_bounded(std::string_view text, bool allow_special, size_t max_tokens,
                         std::vector<int32_t>& out) const override;
 
+    /* Pure single-threaded unmemoized reference encoder (exposed for bit-exact parity tests). */
+    std::vector<int32_t> encode_single_thread(std::string_view text, bool allow_special = true) const;
+
     /* Encode a raw completion prompt string with Mistral/Tekken V15 BOS parity.
      * When add_bos == true and text is non-empty, prepends a single id_bos (<s>)
      * (consuming one leading literal "<s>" if already present to prevent double-BOS)
@@ -114,10 +117,24 @@ public:
         const StreamDecoderOptions& opts) const override;
 
 private:
+    struct FlatRankSlot {
+        uint32_t key_off;
+        uint32_t key_len;
+        uint32_t rank;
+        uint32_t hash32;
+    };
+
     bool load_tekken_json(const std::string& path);
     bool load_hf_tokenizer_json(const std::string& path);
     void register_special_token(const std::string& str, int32_t id, bool is_control = true);
+    void build_fast_tables();
+    bool lookup_rank_sv(std::string_view sv, uint32_t& out_rank) const noexcept;
     void encode_bpe_chunk(std::string_view chunk, std::vector<int32_t>& out) const;
+    void encode_bpe_chunk_cached(std::string_view chunk, std::vector<int32_t>& out) const;
+    bool encode_bounded_impl(std::string_view text, bool allow_special, size_t max_tokens,
+                             bool allow_parallel, bool use_cache, std::vector<int32_t>& out) const;
+    bool encode_plain_span_impl(std::string_view span, size_t max_tokens,
+                                bool allow_parallel, bool use_cache, std::vector<int32_t>& out) const;
 
     bool     loaded_                        = false;
     bool     is_tekken_                     = false;
@@ -126,6 +143,7 @@ private:
     bool     reasoning_effort_accepts_none_ = false; /* From tekken.json model_settings_builder.reasoning_effort */
     uint32_t vocab_size_                    = 0u;
     uint32_t num_special_tokens_            = 1000u; /* Tekken reserves [0..999] for special tokens */
+    uint64_t cache_gen_id_                  = 0ull;
     std::string              pattern_;
     std::string              default_reasoning_effort_;
     std::vector<std::string> allowed_reasoning_efforts_;
@@ -136,11 +154,15 @@ private:
 
     /* Tekken BPE: raw byte sequence -> BPE rank (token_id = rank + num_special_tokens_) */
     std::unordered_map<std::string, uint32_t> bytes_to_rank_;
+    std::vector<FlatRankSlot>                 flat_rank_slots_;
+    std::string                               flat_key_arena_;
+    uint32_t                                  flat_rank_mask_ = 0u;
     int32_t byte_token_id_[256]{};
 
     /* Special tokens sorted longest-first for greedy matching when allow_special == true */
     std::vector<std::pair<std::string, int32_t>> special_sorted_;
     std::unordered_map<std::string, int32_t>     special_map_;
+    uint8_t                                      special_first_byte_[256]{};
 };
 
 /* Normalize a single tool-call argument value for Mistral V15 [ARGS] JSON replay.
