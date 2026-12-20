@@ -4084,7 +4084,7 @@ int main(int argc, char** argv) {
     SchedulerConfig scfg{};
     scfg.mixed_prefill_quantum      = 256u;
     scfg.solo_prefill_quantum       = 4096u;
-    scfg.periodic_checkpoint_stride = 4096u;
+    scfg.periodic_checkpoint_stride = 8192u;
     scfg.max_prefix_checkpoints     = 16u;
     scfg.max_waiting_requests       = 256u;
     bool prefill_chunk_explicit     = false;
@@ -4133,7 +4133,7 @@ int main(int argc, char** argv) {
             common.prefill_chunk = std::max(64u, (uint32_t)strtoul(need(a), nullptr, 10));
             prefill_chunk_explicit = true;
             scfg.solo_prefill_quantum = common.prefill_chunk;
-            scfg.periodic_checkpoint_stride = std::max(4096u, common.prefill_chunk);
+            scfg.periodic_checkpoint_stride = std::max(8192u, common.prefill_chunk);
         } else if (strcmp(a, "--kv-pages") == 0) {
             common.kv_pool_pages = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--prefix-cache-slots") == 0) {
@@ -4181,7 +4181,7 @@ int main(int argc, char** argv) {
     if (!prefill_chunk_explicit) {
         common.prefill_chunk = std::min<uint32_t>(std::max<uint32_t>(64u, common.max_ctx), 4096u);
         scfg.solo_prefill_quantum = common.prefill_chunk;
-        scfg.periodic_checkpoint_stride = (common.max_ctx > 262144u) ? 8192u : 4096u;
+        scfg.periodic_checkpoint_stride = 8192u;
     }
 
     std::string reg_err;
