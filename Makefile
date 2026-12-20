@@ -19,11 +19,11 @@ CXXFLAGS         := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread 
 CC         ?= gcc
 CLI_CFLAGS := -O2 -std=c11 -Wall -Wextra -Wpedantic -Wno-unused-parameter -D_POSIX_C_SOURCE=200809L -Isrc/cli
 CLI         := $(BUILD_DIR)/sparkles
-CLI_SRCS    := src/cli/json_mini.c src/cli/http_client.c src/cli/discovery.c src/cli/metrics.c src/cli/tui.c src/cli/sparkles_main.c
-CLI_HDRS    := src/cli/sparkles_cli.h src/cli/json_mini.h
+CLI_SRCS    := src/cli/json_mini.c src/cli/osc7577.c src/cli/http_client.c src/cli/discovery.c src/cli/metrics.c src/cli/tui.c src/cli/sparkles_main.c
+CLI_HDRS    := src/cli/sparkles_cli.h src/cli/json_mini.h src/cli/osc7577.h
 CLI_OBJS    := $(patsubst src/cli/%.c,$(BUILD_DIR)/cli_%.o,$(CLI_SRCS))
 CLI_TEST_BIN := $(BUILD_DIR)/test_sparkles_cli
-CLI_LIB_SRCS := src/cli/json_mini.c src/cli/http_client.c src/cli/discovery.c src/cli/metrics.c src/cli/tui.c
+CLI_LIB_SRCS := src/cli/json_mini.c src/cli/osc7577.c src/cli/http_client.c src/cli/discovery.c src/cli/metrics.c src/cli/tui.c
 
 # Per-model bespoke backends (toggleable at build time; zero shared hot-path abstractions)
 ENABLE_QWEN4    ?= 1
@@ -61,13 +61,14 @@ CORE_HEADERS := \
 # Serving shell headers — strictly model-agnostic (ZERO model-specific includes allowed!)
 SERVING_HEADERS := \
 	$(CORE_HEADERS) \
+	src/cli/osc7577.h \
 	src/sparkles_scheduler.h \
 	src/sparkles_json.h \
 	src/sparkles_jinja.h \
 	src/sparkles_protocol_adapters.h
 
 CORE_OBJS    := $(CORE_BUILD)/sparkles_registry.o
-SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(CORE_OBJS)
+SERVING_OBJS := $(BUILD_DIR)/sparkles_scheduler.o $(BUILD_DIR)/cli_osc7577.o $(CORE_OBJS)
 
 .PHONY: all server serve clean test test-serving test-cpu test-lm-head-q2 test-nvfp4-prefill test-vectors test-vectors-qwen4 test-vectors-inkling2 test-vectors-m5 test-vectors-glimmer test-quality-smoke test-quality-hard test-inkling2 test-m5 test-glimmer test-vision test-opencode-stress test-opencode-stress-quick test-opencode-stress-rex test-opencode-stress-quick-rex test-opencode-stress-selftest rex-showcase cli top test-cli
 
