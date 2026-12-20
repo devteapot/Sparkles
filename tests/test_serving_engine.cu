@@ -7033,7 +7033,7 @@ public:
     static constexpr int32_t TOK_THINK_CLOSE = 901;
     static constexpr int32_t TOK_EOS         = 902;
 
-    enum class SpecMode { NONE = 0, SLOT0 = 1, BATCH_BLOCK = 2, BATCH_MTP = 3 };
+    enum class SpecMode { NONE = 0, SLOT0 = 1, BATCH_BLOCK = 2, BATCH_MTP = 3, SLOT0_MTP_SUFFIX = 4 };
 
     explicit MockThinkingBudgetBackend(SpecMode mode = SpecMode::NONE) : mode_(mode) {
         caps_.model_arch           = "mock_think_budget";
@@ -7063,6 +7063,14 @@ public:
             caps_.has_batch_mtp   = true;
             caps_.batch_mtp_cap   = 4u;
             caps_.batch_mtp_depth = 2u;
+        } else if (mode_ == SpecMode::SLOT0_MTP_SUFFIX) {
+            caps_.has_speculation = true;
+            caps_.has_block_spec  = false;
+            caps_.has_mtp         = true;
+            caps_.has_batch_mtp   = true;
+            caps_.batch_mtp_cap   = 4u;
+            caps_.batch_mtp_depth = 2u;
+            caps_.has_suffix_spec = true;
         }
         reset_all();
     }
@@ -7095,6 +7103,9 @@ public:
     uint32_t session_pos(uint32_t sess) const override { return pos_[sess]; }
     uint32_t mtp_slot_pos(uint32_t sess) const override { return (pos_[sess] > 0u) ? (pos_[sess] - 1u) : 0u; }
     bool block_spec_slot_valid(uint32_t) const override { return caps_.has_block_spec; }
+    bool suffix_batch_has_match(uint32_t, const uint32_t*) const override {
+        return caps_.has_suffix_spec && ((spec_slot0_calls % 2u) == 0u);
+    }
     bool set_session_pages(uint32_t, const int32_t*, uint32_t) override { return true; }
     bool copy_kv_page(int32_t, int32_t) override { return true; }
 
@@ -7252,6 +7263,8 @@ static void test_thinking_budget_enforcement() {
             100, 101, 102, 103, 104, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
         };
         assert(out == expected);
+        assert(h->reasoning_tokens == 5u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
 
         std::vector<int32_t> expected_kv = think_prompt;
         expected_kv.insert(expected_kv.end(), expected.begin(), expected.end());
@@ -7279,8 +7292,12 @@ static void test_thinking_budget_enforcement() {
             100, 101, 102, 103, 104, 105, 106, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
         };
         assert(out == expected);
+        assert(h->reasoning_tokens == 7u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
         assert(be.spec_slot0_calls > 0u);
         assert(be.decode_batch_calls >= 1u);
+        assert(sched.stats().spec_dflash2_steps > 0u);
+        assert(sched.stats().spec_solo_mtp_steps == 0u);
 
         std::vector<int32_t> expected_kv = think_prompt;
         expected_kv.insert(expected_kv.end(), expected.begin(), expected.end());
@@ -7312,10 +7329,14 @@ static void test_thinking_budget_enforcement() {
         const std::vector<int32_t> o0 = collect_tokens(h0);
         const std::vector<int32_t> o1 = collect_tokens(h1);
         assert(o0.size() == 6u + 1u + 3u);
+        assert(h0->reasoning_tokens == 6u);
+        assert(h0->reasoning_tokens <= h0->completion_tokens);
         assert(o0[6] == MockThinkingBudgetBackend::TOK_THINK_CLOSE);
         assert(o0[7] == 200 && o0[8] == 201 && o0[9] == 202);
 
         assert(o1.size() == 18u + 1u + 3u);
+        assert(h1->reasoning_tokens == 18u);
+        assert(h1->reasoning_tokens <= h1->completion_tokens);
         assert(o1[18] == MockThinkingBudgetBackend::TOK_THINK_CLOSE);
         assert(o1[19] == 200 && o1[20] == 201 && o1[21] == 202);
 
@@ -7343,6 +7364,8 @@ static void test_thinking_budget_enforcement() {
             100, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
         };
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 1u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
     }
     {
         /* budget >= max_tokens */
@@ -7357,6 +7380,8 @@ static void test_thinking_budget_enforcement() {
         while (sched.has_pending_work()) sched.step_once();
         const std::vector<int32_t> expected = {100, 101, 102, 103};
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 4u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
     }
     {
         /* start_in_think == false (no-op) */
@@ -7371,6 +7396,7 @@ static void test_thinking_budget_enforcement() {
         while (sched.has_pending_work()) sched.step_once();
         const std::vector<int32_t> expected = {200, 201, 202};
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 0u);
     }
     {
         /* cfg.think_close_id < 0 (no-op) */
@@ -7385,6 +7411,8 @@ static void test_thinking_budget_enforcement() {
         while (sched.has_pending_work()) sched.step_once();
         const std::vector<int32_t> expected = {100, 101, 102, 103, 104};
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 5u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
     }
     {
         /* Natural </think> before budget (untouched) */
@@ -7402,6 +7430,7 @@ static void test_thinking_budget_enforcement() {
             100, 101, 102, MockThinkingBudgetBackend::TOK_THINK_CLOSE, 200, 201, 202
         };
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 3u);
     }
     {
         /* Dynamic <think> opened mid-generation with budget == 3 */
@@ -7422,10 +7451,34 @@ static void test_thinking_budget_enforcement() {
             200, 201, 202
         };
         assert(collect_tokens(h) == expected);
+        assert(h->reasoning_tokens == 3u);
+        assert(h->reasoning_tokens <= h->completion_tokens);
+    }
+
+    /* 31E: Non-block-spec MTP+Suffix backend must NEVER increment spec_dflash2_steps */
+    {
+        MockThinkingBudgetBackend be(MockThinkingBudgetBackend::SpecMode::SLOT0_MTP_SUFFIX);
+        be.content_target_len = 16u;
+        SparklesScheduler sched(&be, make_cfg());
+        RequestSpec r{};
+        r.prompt_tokens  = plain_prompt;
+        r.max_tokens     = 24u;
+        r.start_in_think = false;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        const std::vector<int32_t> out = collect_tokens(h);
+        assert(out.size() == 16u);
+        assert(h->reasoning_tokens == 0u);
+        const SchedulerStats st = sched.stats();
+        assert(st.spec_dflash2_steps == 0u);
+        assert(st.spec_solo_mtp_steps > 0u);
+        assert(st.spec_suffix_steps > 0u);
+        assert(st.spec_drafted_tokens > 0u);
+        assert(st.spec_accepted_tokens > 0u);
     }
 
     printf("  PASS (31A AR + visible-key callback, 31B slot0 spec, 31C B=2 BLOCK_SPEC & MTP1, "
-           "31D edge cases: budget=1, >=max_tokens, !start_in_think, close_id<0, natural close, dynamic open!)\n");
+           "31D edge cases + reasoning_tokens, 31E non-block-spec MTP+Suffix counter isolation!)\n");
 }
 
 int main(int argc, char** argv) {

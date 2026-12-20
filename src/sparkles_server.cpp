@@ -377,7 +377,10 @@ static void append_json_logprob_or_null(std::string& out, float lp) {
     else       out.append("0", 1u);
 }
 
-static void append_usage_json(std::string& out, uint32_t prompt_toks, uint32_t comp_toks, uint32_t cached_toks) {
+static void append_usage_json(std::string& out, uint32_t prompt_toks, uint32_t comp_toks,
+                              uint32_t cached_toks, uint32_t reasoning_toks = 0u,
+                              bool include_completion_details = false) {
+    const uint32_t clamped_reasoning = std::min(reasoning_toks, comp_toks);
     out.append("{\"prompt_tokens\":");
     append_u32(out, prompt_toks);
     out.append(",\"completion_tokens\":");
@@ -386,7 +389,13 @@ static void append_usage_json(std::string& out, uint32_t prompt_toks, uint32_t c
     append_u32(out, prompt_toks + comp_toks);
     out.append(",\"prompt_tokens_details\":{\"cached_tokens\":");
     append_u32(out, cached_toks);
-    out.append("}}");
+    out.append("}");
+    if (include_completion_details) {
+        out.append(",\"completion_tokens_details\":{\"reasoning_tokens\":");
+        append_u32(out, clamped_reasoning);
+        out.append("}");
+    }
+    out.append("}");
 }
 
 static const char* finish_code_to_str(FinishCode c) {
@@ -430,9 +439,10 @@ struct SseConnection {
     std::string                        chunk_prefix;
     proto::AnthropicSseState           anthropic{};
     proto::ResponsesSseState           responses{};
-    uint32_t                           prompt_toks = 0u;
-    uint32_t                           cached_toks = 0u;
-    uint32_t                           comp_toks   = 0u;
+    uint32_t                           prompt_toks    = 0u;
+    uint32_t                           cached_toks    = 0u;
+    uint32_t                           comp_toks      = 0u;
+    uint32_t                           reasoning_toks = 0u;
     std::string                        finish_reason = "stop";
     bool                               had_error = false;
     std::string                        err_msg = "Generation failed";
@@ -604,7 +614,8 @@ private:
                     c.out_buf.append("},\"finish_reason\":");
                     append_json_escaped(c.out_buf, c.finish_reason);
                     c.out_buf.append("}],\"usage\":");
-                    append_usage_json(c.out_buf, c.prompt_toks, c.comp_toks, c.cached_toks);
+                    append_usage_json(c.out_buf, c.prompt_toks, c.comp_toks, c.cached_toks,
+                                      c.reasoning_toks, /*include_completion_details=*/true);
                     c.out_buf.append("}\n\ndata: [DONE]\n\n");
                 }
             } else if (c.proto == SseProtocol::ANTHROPIC_MESSAGES) {
@@ -614,7 +625,8 @@ private:
             } else if (c.proto == SseProtocol::OPENAI_RESPONSES) {
                 c.responses.emit_finalize(
                     c.out_buf, c.decoder->completed_tool_calls(), c.finish_reason,
-                    c.had_error, c.err_msg, c.prompt_toks, c.comp_toks, c.cached_toks);
+                    c.had_error, c.err_msg, c.prompt_toks, c.comp_toks, c.cached_toks,
+                    c.reasoning_toks);
             }
         } else {
             if (c.had_error) {
@@ -724,7 +736,8 @@ private:
                 c.cached_toks = fe.cached_tokens;
 
                 if (fe.flags & FastTokenEvent::FLAG_IS_TOKEN) {
-                    c.comp_toks = fe.completion_tokens;
+                    c.comp_toks      = fe.completion_tokens;
+                    c.reasoning_toks = std::min(fe.reasoning_tokens, c.comp_toks);
                     auto d = c.decoder->push_token(fe.token_id);
                     if (is_chat_like(c.proto)) {
                         if (c.decoder->has_tool_error()) {
@@ -746,7 +759,8 @@ private:
                     }
                 }
                 if (fe.flags & FastTokenEvent::FLAG_FINISHED) {
-                    c.comp_toks = fe.completion_tokens;
+                    c.comp_toks      = fe.completion_tokens;
+                    c.reasoning_toks = std::min(fe.reasoning_tokens, c.comp_toks);
                     c.had_error = (fe.flags & FastTokenEvent::FLAG_ERROR) != 0u;
                     if (!emsg.empty()) c.err_msg = std::move(emsg);
                     c.finish_reason = finish_code_to_str(fe.finish_code);
@@ -1512,12 +1526,15 @@ static bool parse_steering_params(const JsonValue& root, const ServerContext& ct
     return true;
 }
 
-static std::string build_usage_json(uint32_t prompt_toks, uint32_t comp_toks, uint32_t cached_toks) {
+static std::string build_usage_json(uint32_t prompt_toks, uint32_t comp_toks,
+                                    uint32_t cached_toks, uint32_t reasoning_toks = 0u) {
+    const uint32_t clamped_reasoning = std::min(reasoning_toks, comp_toks);
     std::ostringstream oss;
     oss << "{\"prompt_tokens\":" << prompt_toks
         << ",\"completion_tokens\":" << comp_toks
         << ",\"total_tokens\":" << (prompt_toks + comp_toks)
-        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}}";
+        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}"
+        << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << clamped_reasoning << "}}";
     return oss.str();
 }
 
@@ -1755,6 +1772,8 @@ static std::string build_telemetry_json(const ServerContext& ctx, bool include_s
         << "\"total_prefill_tokens\":" << st.total_prefill_tokens << ","
         << "\"total_decode_tokens\":" << st.total_decode_tokens << ","
         << "\"spec_dflash2_steps\":" << st.spec_dflash2_steps << ","
+        << "\"spec_solo_mtp_steps\":" << st.spec_solo_mtp_steps << ","
+        << "\"spec_suffix_steps\":" << st.spec_suffix_steps << ","
         << "\"spec_batch_mtp_steps\":" << st.spec_batch_mtp_steps << ","
         << "\"spec_batch_mtp_k1_steps\":" << st.spec_batch_mtp_k1_steps << ","
         << "\"spec_batch_mtp_k2_steps\":" << st.spec_batch_mtp_k2_steps << ","
@@ -2847,9 +2866,10 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     /* Non-streaming chat completion */
     std::string full_reasoning;
     std::string full_content;
-    uint32_t prompt_toks = (uint32_t)rendered.token_ids.size();
-    uint32_t cached_toks = 0u;
-    uint32_t comp_toks   = 0u;
+    uint32_t prompt_toks    = (uint32_t)rendered.token_ids.size();
+    uint32_t cached_toks    = 0u;
+    uint32_t comp_toks      = 0u;
+    uint32_t reasoning_toks = 0u;
     std::string finish_reason = "stop";
     bool had_error = false;
     bool client_alive = true;
@@ -2872,7 +2892,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
         cached_toks = ev.cached_tokens;
         if (ev.is_token) {
-            comp_toks = ev.completion_tokens;
+            comp_toks      = ev.completion_tokens;
+            reasoning_toks = std::min(ev.reasoning_tokens, comp_toks);
             auto d = decoder.push_token(ev.token_id);
             if (decoder.has_tool_error()) {
                 had_error = true;
@@ -2890,7 +2911,8 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
             }
         }
         if (ev.finished) {
-            comp_toks = ev.completion_tokens;
+            comp_toks      = ev.completion_tokens;
+            reasoning_toks = std::min(ev.reasoning_tokens, comp_toks);
             had_error = ev.error;
             if (!ev.error_message.empty()) err_msg = ev.error_message;
             finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
@@ -2957,7 +2979,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         oss << "]";
     }
     oss << "},\"finish_reason\":" << json_escape(finish_reason) << "}]"
-        << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks)
+        << ",\"usage\":" << build_usage_json(prompt_toks, comp_toks, cached_toks, reasoning_toks)
         << "}";
     send_json_response(fd, 200, "OK", oss.str());
 }
@@ -3806,9 +3828,10 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
 
     std::string full_reasoning;
     std::string full_content;
-    uint32_t prompt_toks = (uint32_t)rendered.token_ids.size();
-    uint32_t cached_toks = 0u;
-    uint32_t comp_toks   = 0u;
+    uint32_t prompt_toks    = (uint32_t)rendered.token_ids.size();
+    uint32_t cached_toks    = 0u;
+    uint32_t comp_toks      = 0u;
+    uint32_t reasoning_toks = 0u;
     std::string finish_reason = "stop";
     bool had_error = false;
     bool client_alive = true;
@@ -3831,7 +3854,8 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         if (ev.prompt_tokens > 0u) prompt_toks = ev.prompt_tokens;
         cached_toks = ev.cached_tokens;
         if (ev.is_token) {
-            comp_toks = ev.completion_tokens;
+            comp_toks      = ev.completion_tokens;
+            reasoning_toks = std::min(ev.reasoning_tokens, comp_toks);
             auto d = decoder.push_token(ev.token_id);
             if (decoder.has_tool_error()) {
                 had_error = true;
@@ -3849,7 +3873,8 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
             }
         }
         if (ev.finished) {
-            comp_toks = ev.completion_tokens;
+            comp_toks      = ev.completion_tokens;
+            reasoning_toks = std::min(ev.reasoning_tokens, comp_toks);
             had_error = ev.error;
             if (!ev.error_message.empty()) err_msg = ev.error_message;
             finish_reason = ev.finish_reason.empty() ? "stop" : ev.finish_reason;
@@ -3900,7 +3925,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
     std::string resp_json = proto::format_openai_responses_response(
         resp_id, rreq.model, created_at, rreq.previous_response_id,
         full_reasoning, full_content, ccalls, finish_reason, false,
-        prompt_toks, comp_toks, cached_toks);
+        prompt_toks, comp_toks, cached_toks, reasoning_toks);
     send_json_response(fd, 200, "OK", resp_json);
 }
 

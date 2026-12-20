@@ -124,6 +124,7 @@ bool RequestHandle::try_pop_fast_event(FastTokenEvent& out, std::string* out_err
             out.prompt_tokens     = ev.prompt_tokens;
             out.cached_tokens     = ev.cached_tokens;
             out.completion_tokens = ev.completion_tokens;
+            out.reasoning_tokens  = ev.reasoning_tokens;
             out.flags = (ev.is_token ? FastTokenEvent::FLAG_IS_TOKEN : 0u) |
                         (ev.finished ? FastTokenEvent::FLAG_FINISHED : 0u) |
                         (ev.error ? FastTokenEvent::FLAG_ERROR : 0u) |
@@ -1067,6 +1068,7 @@ struct SparklesScheduler::Impl {
                         ev.prompt_tokens     = fe.prompt_tokens;
                         ev.cached_tokens     = fe.cached_tokens;
                         ev.completion_tokens = fe.completion_tokens;
+                        ev.reasoning_tokens  = fe.reasoning_tokens;
                         ev.visible_prefix_hit = (fe.flags & FastTokenEvent::FLAG_VISIBLE_HIT) != 0u;
                         h->events.push_back(std::move(ev));
                         h->overflow_nonempty.store(true, std::memory_order_release);
@@ -1082,6 +1084,7 @@ struct SparklesScheduler::Impl {
                     ev.prompt_tokens      = fe.prompt_tokens;
                     ev.cached_tokens      = fe.cached_tokens;
                     ev.completion_tokens  = fe.completion_tokens;
+                    ev.reasoning_tokens   = fe.reasoning_tokens;
                     ev.visible_prefix_hit = (fe.flags & FastTokenEvent::FLAG_VISIBLE_HIT) != 0u;
                     h->events.push_back(std::move(ev));
                     h->overflow_nonempty.store(true, std::memory_order_release);
@@ -1101,6 +1104,7 @@ struct SparklesScheduler::Impl {
         ev.prompt_tokens      = fe.prompt_tokens;
         ev.cached_tokens      = fe.cached_tokens;
         ev.completion_tokens  = fe.completion_tokens;
+        ev.reasoning_tokens   = fe.reasoning_tokens;
         ev.visible_prefix_hit = (fe.flags & FastTokenEvent::FLAG_VISIBLE_HIT) != 0u;
         push_event(h, std::move(ev));
     }
@@ -1113,6 +1117,7 @@ struct SparklesScheduler::Impl {
             fe.prompt_tokens     = ev.prompt_tokens;
             fe.cached_tokens     = ev.cached_tokens;
             fe.completion_tokens = ev.completion_tokens;
+            fe.reasoning_tokens  = ev.reasoning_tokens;
             fe.flags = (ev.is_token ? FastTokenEvent::FLAG_IS_TOKEN : 0u) |
                        (ev.finished ? FastTokenEvent::FLAG_FINISHED : 0u) |
                        (ev.error ? FastTokenEvent::FLAG_ERROR : 0u) |
@@ -2301,7 +2306,9 @@ struct SparklesScheduler::Impl {
         done_fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
         done_fe.cached_tokens     = ar.cached_tokens;
         done_fe.completion_tokens = ar.generated_count;
+        done_fe.reasoning_tokens  = std::min(ar.think_tokens_emitted, ar.generated_count);
         ar.handle->completion_tokens = ar.generated_count;
+        ar.handle->reasoning_tokens  = done_fe.reasoning_tokens;
         push_fast_event(ar.handle, done_fe, finish_reason,
                         is_err ? "Inference execution or KV allocation failed" : nullptr,
                         deferred_wake);
@@ -2502,6 +2509,7 @@ struct SparklesScheduler::Impl {
             ev.prompt_tokens      = total_len;
             ev.cached_tokens      = ar.cached_tokens;
             ev.completion_tokens  = 1u;
+            ev.reasoning_tokens   = std::min(ar.think_tokens_emitted, ar.generated_count);
             ev.visible_prefix_hit = ar.visible_hit;
             ev.token_logprob      = first_tok_lp;
             ev.has_logprob        = has_first_tok_lp && (tok == orig_first_tok);
@@ -3250,6 +3258,7 @@ struct SparklesScheduler::Impl {
                     fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
                     fe.cached_tokens     = ar.cached_tokens;
                     fe.completion_tokens = ar.generated_count;
+                    fe.reasoning_tokens  = std::min(ar.think_tokens_emitted, ar.generated_count);
                     push_fast_event(ar.handle, fe, nullptr, nullptr, &batch_wake);
                 }
 
@@ -3337,6 +3346,7 @@ struct SparklesScheduler::Impl {
                 ev.prompt_tokens      = (uint32_t)ar.effective_tokens.size();
                 ev.cached_tokens      = ar.cached_tokens;
                 ev.completion_tokens  = ar.generated_count;
+                ev.reasoning_tokens   = std::min(ar.think_tokens_emitted, ar.generated_count);
                 ev.visible_prefix_hit = ar.visible_hit;
                 ev.token_logprob      = lp;
                 ev.has_logprob        = (nt == orig_nt);
@@ -3369,8 +3379,11 @@ struct SparklesScheduler::Impl {
                     std::vector<int32_t> emitted;
                     uint64_t step_drafted = 0ull, step_accepted = 0ull;
                     const uint32_t s0 = 0u;
-                    const bool ran_df = (sl.df_valid && caps.has_block_spec) ||
-                                        (caps.has_suffix_spec && backend->suffix_batch_has_match(1u, &s0));
+                    const bool used_block_spec  = (sl.df_valid && caps.has_block_spec);
+                    const bool used_suffix_spec = (!used_block_spec && caps.has_suffix_spec &&
+                                                   backend->suffix_batch_has_match(1u, &s0));
+                    const bool ran_df           = used_block_spec || used_suffix_spec;
+                    const bool used_solo_mtp    = (!ran_df && sl.mtp_valid && caps.has_mtp);
                     apply_slot_steering(sl);
                     if (!backend->spec_step_slot0_ex(
                             ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
@@ -3398,7 +3411,15 @@ struct SparklesScheduler::Impl {
                     {
                         std::lock_guard<std::mutex> lk(stats_mu);
                         stats.total_decode_tokens += emitted.size();
-                        if (ran_df) stats.spec_dflash2_steps += 1u;
+                        if (used_block_spec) {
+                            stats.spec_dflash2_steps += 1u;
+                        } else if (step_drafted > 0ull) {
+                            if (used_suffix_spec) {
+                                stats.spec_suffix_steps += 1u;
+                            } else if (used_solo_mtp) {
+                                stats.spec_solo_mtp_steps += 1u;
+                            }
+                        }
                         stats.spec_drafted_tokens  += step_drafted;
                         stats.spec_accepted_tokens += step_accepted;
                     }
@@ -3420,6 +3441,7 @@ struct SparklesScheduler::Impl {
                             fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
                             fe.cached_tokens     = ar.cached_tokens;
                             fe.completion_tokens = ar.generated_count;
+                            fe.reasoning_tokens  = std::min(ar.think_tokens_emitted, ar.generated_count);
                             push_fast_event(ar.handle, fe, nullptr, nullptr, &batch_wake);
                         }
                         if (is_eos) {
@@ -3545,7 +3567,11 @@ struct SparklesScheduler::Impl {
                         std::lock_guard<std::mutex> lk(stats_mu);
                         stats.total_decode_tokens += total_emitted;
                         if (sres.ran_block_verify) {
-                            stats.spec_dflash2_steps    += 1u;
+                            if (all_df_ok) {
+                                stats.spec_dflash2_steps += 1u;
+                            } else {
+                                stats.spec_suffix_steps  += 1u;
+                            }
                             stats.spec_drafted_tokens   += sres.drafted;
                             stats.spec_accepted_tokens  += sres.accepted;
                         }
@@ -3593,6 +3619,7 @@ struct SparklesScheduler::Impl {
                                 fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
                                 fe.cached_tokens     = ar.cached_tokens;
                                 fe.completion_tokens = ar.generated_count;
+                                fe.reasoning_tokens  = std::min(ar.think_tokens_emitted, ar.generated_count);
                                 push_fast_event(ar.handle, fe, nullptr, nullptr, &batch_wake);
                             }
                             if (is_eos) {
@@ -3770,6 +3797,7 @@ struct SparklesScheduler::Impl {
                                 fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
                                 fe.cached_tokens     = ar.cached_tokens;
                                 fe.completion_tokens = ar.generated_count;
+                                fe.reasoning_tokens  = std::min(ar.think_tokens_emitted, ar.generated_count);
                                 push_fast_event(ar.handle, fe, nullptr, nullptr, &batch_wake);
                             }
                             if (is_eos) {
@@ -3901,6 +3929,7 @@ struct SparklesScheduler::Impl {
                 fe.prompt_tokens     = (uint32_t)ar.effective_tokens.size();
                 fe.cached_tokens     = ar.cached_tokens;
                 fe.completion_tokens = ar.generated_count;
+                fe.reasoning_tokens  = std::min(ar.think_tokens_emitted, ar.generated_count);
                 push_fast_event(ar.handle, fe, nullptr, nullptr, &batch_wake);
             }
 
@@ -4341,6 +4370,8 @@ SchedulerStats SparklesScheduler::stats(bool include_slots) {
             out.total_prefill_tokens         = src.total_prefill_tokens;
             out.total_decode_tokens          = src.total_decode_tokens;
             out.spec_dflash2_steps           = src.spec_dflash2_steps;
+            out.spec_solo_mtp_steps          = src.spec_solo_mtp_steps;
+            out.spec_suffix_steps            = src.spec_suffix_steps;
             out.spec_batch_mtp_steps         = src.spec_batch_mtp_steps;
             out.spec_batch_mtp_k1_steps      = src.spec_batch_mtp_k1_steps;
             out.spec_batch_mtp_k2_steps      = src.spec_batch_mtp_k2_steps;

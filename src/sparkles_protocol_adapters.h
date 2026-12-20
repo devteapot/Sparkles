@@ -2204,14 +2204,18 @@ static inline const char* responses_status_str(const std::string& finish_reason,
 static inline void append_responses_usage(std::string& out,
                                           uint32_t prompt_toks,
                                           uint32_t comp_toks,
-                                          uint32_t cached_toks) {
+                                          uint32_t cached_toks,
+                                          uint32_t reasoning_toks = 0u) {
+    const uint32_t clamped_reasoning = std::min(reasoning_toks, comp_toks);
     out += "{\"input_tokens\":";
     append_u32(out, prompt_toks);
     out += ",\"input_tokens_details\":{\"cached_tokens\":";
     append_u32(out, cached_toks);
     out += "},\"output_tokens\":";
     append_u32(out, comp_toks);
-    out += ",\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":";
+    out += ",\"output_tokens_details\":{\"reasoning_tokens\":";
+    append_u32(out, clamped_reasoning);
+    out += "},\"total_tokens\":";
     append_u32(out, prompt_toks + comp_toks);
     out += "}";
 }
@@ -2228,7 +2232,8 @@ static inline std::string format_openai_responses_response(
     bool had_error,
     uint32_t prompt_toks,
     uint32_t comp_toks,
-    uint32_t cached_toks)
+    uint32_t cached_toks,
+    uint32_t reasoning_toks = 0u)
 {
     const char* status = responses_status_str(finish_reason, had_error);
     const char* item_status = (finish_reason == "length" || had_error) ? "incomplete" : "completed";
@@ -2292,7 +2297,7 @@ static inline std::string format_openai_responses_response(
     out += "],\"output_text\":";
     append_json_str(out, full_content);
     out += ",\"usage\":";
-    append_responses_usage(out, prompt_toks, comp_toks, cached_toks);
+    append_responses_usage(out, prompt_toks, comp_toks, cached_toks, reasoning_toks);
     out += "}";
     return out;
 }
@@ -2601,7 +2606,8 @@ struct ResponsesSseState {
                        const std::string& err_msg,
                        uint32_t prompt_toks,
                        uint32_t comp_toks,
-                       uint32_t cached_toks) {
+                       uint32_t cached_toks,
+                       uint32_t reasoning_toks = 0u) {
         ensure_created(out);
         const char* item_status = (finish_reason == "length" || had_error) ? "incomplete" : "completed";
         close_reasoning(out, item_status);
@@ -2619,7 +2625,7 @@ struct ResponsesSseState {
         std::string resp_obj = format_openai_responses_response(
             resp_id, model, created_at, previous_response_id,
             reasoning_text, msg_text, ccalls, finish_reason, had_error,
-            prompt_toks, comp_toks, cached_toks);
+            prompt_toks, comp_toks, cached_toks, reasoning_toks);
 
         std::string p;
         p.reserve(resp_obj.size() + 128u);

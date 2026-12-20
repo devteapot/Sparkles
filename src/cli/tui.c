@@ -1452,7 +1452,8 @@ static void render_slots_kv_col(LineList *out, const FrameCtx *ctx,
         ll_push_fb_line(out, &fb);
     }
 
-    if (snap->spec_dflash2_steps > 0 || snap->spec_batch_mtp_steps > 0 ||
+    if (snap->spec_dflash2_steps > 0 || snap->spec_solo_mtp_steps > 0 ||
+        snap->spec_suffix_steps > 0 || snap->spec_batch_mtp_steps > 0 ||
         snap->spec_drafted_tokens > 0) {
         fb_append(&fb, "  ");
         fb_append(&fb, pal->dim);
@@ -1464,6 +1465,8 @@ static void render_slots_kv_col(LineList *out, const FrameCtx *ctx,
                 100.0 * (double)snap->spec_accepted_tokens /
                 (double)snap->spec_drafted_tokens;
             uint64_t total_steps = snap->spec_dflash2_steps +
+                                   snap->spec_solo_mtp_steps +
+                                   snap->spec_suffix_steps +
                                    snap->spec_batch_mtp_steps;
             double avg_per_step = total_steps > 0
                                       ? (double)snap->spec_accepted_tokens /
@@ -1481,6 +1484,20 @@ static void render_slots_kv_col(LineList *out, const FrameCtx *ctx,
             fb_append(&fb, "  DFlash2 ");
             fb_append(&fb, pal->reset);
             fmt_count(buf, sizeof(buf), snap->spec_dflash2_steps);
+            fb_append(&fb, buf);
+        }
+        if (snap->spec_solo_mtp_steps > 0) {
+            fb_append(&fb, pal->dim);
+            fb_append(&fb, "  SoloMTP ");
+            fb_append(&fb, pal->reset);
+            fmt_count(buf, sizeof(buf), snap->spec_solo_mtp_steps);
+            fb_append(&fb, buf);
+        }
+        if (snap->spec_suffix_steps > 0) {
+            fb_append(&fb, pal->dim);
+            fb_append(&fb, "  Suffix ");
+            fb_append(&fb, pal->reset);
+            fmt_count(buf, sizeof(buf), snap->spec_suffix_steps);
             fb_append(&fb, buf);
         }
         if (snap->spec_batch_mtp_steps > 0) {
