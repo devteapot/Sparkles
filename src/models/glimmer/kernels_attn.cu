@@ -350,11 +350,14 @@ __device__ __forceinline__ float fa2_fast_exp2_f32(float x) {
     return y;
 }
 
-__device__ __forceinline__ uint32_t fa2_pack_bf16x2_rn(float a, float b) {
-    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
-    uint32_t out;
-    memcpy(&out, &v, sizeof(out));
-    return out;
+__device__ __forceinline__ void fa2_pack_bf16x2_2term(
+    float a, float b, uint32_t& hi_out, uint32_t& lo_out)
+{
+    const __nv_bfloat162 v_hi = __floats2bfloat162_rn(a, b);
+    const float2 f_hi = __bfloat1622float2(v_hi);
+    const __nv_bfloat162 v_lo = __floats2bfloat162_rn(a - f_hi.x, b - f_hi.y);
+    memcpy(&hi_out, &v_hi, sizeof(hi_out));
+    memcpy(&lo_out, &v_lo, sizeof(lo_out));
 }
 
 __device__ __forceinline__ float fa2_quad_max(float v) {
@@ -369,8 +372,15 @@ __device__ __forceinline__ float fa2_quad_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ uint32_t fa2_pack_bf16x2_rn(float a, float b) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    uint32_t out;
+    memcpy(&out, &v, sizeof(out));
+    return out;
+}
+
 template <bool IS_SWA, bool KV_NVFP4>
-__global__ void __launch_bounds__(128, 4) k_attn_prefill_fa2_hmma_d128(
+__global__ void __launch_bounds__(128, 2) k_attn_prefill_fa2_hmma_d128(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ g,
     const __nv_bfloat16* __restrict__ k_cur,
@@ -556,7 +566,8 @@ __global__ void __launch_bounds__(128, 4) k_attn_prefill_fa2_hmma_d128(
         load_kv_tile(s_v, v_cur, v_pool_raw, kb, tile_len);
 
         const bool warp_active = w_has_valid && (kb <= w_k_hi) && (kb + tile_len - 1u >= w_k_lo);
-        uint32_t p_a[2][4];
+        uint32_t p_hi[2][4];
+        uint32_t p_lo[2][4];
 
         if (warp_active) {
             const uint32_t q_ld_r = warp_id * 16u + (lane & 15u);
@@ -641,10 +652,10 @@ __global__ void __launch_bounds__(128, 4) k_attn_prefill_fa2_hmma_d128(
                     const float p13 = fa2_fast_exp2_f32(s[nt1][3] - new_m1);
                     p0_sum += (p00 + p01) + (p10 + p11);
                     p1_sum += (p02 + p03) + (p12 + p13);
-                    p_a[kt][0] = fa2_pack_bf16x2_rn(p00, p01);
-                    p_a[kt][1] = fa2_pack_bf16x2_rn(p02, p03);
-                    p_a[kt][2] = fa2_pack_bf16x2_rn(p10, p11);
-                    p_a[kt][3] = fa2_pack_bf16x2_rn(p12, p13);
+                    fa2_pack_bf16x2_2term(p00, p01, p_hi[kt][0], p_lo[kt][0]);
+                    fa2_pack_bf16x2_2term(p02, p03, p_hi[kt][1], p_lo[kt][1]);
+                    fa2_pack_bf16x2_2term(p10, p11, p_hi[kt][2], p_lo[kt][2]);
+                    fa2_pack_bf16x2_2term(p12, p13, p_hi[kt][3], p_lo[kt][3]);
                 }
 
                 l0 = fmaf(l0, alpha0, fa2_quad_sum(p0_sum));
@@ -715,10 +726,10 @@ __global__ void __launch_bounds__(128, 4) k_attn_prefill_fa2_hmma_d128(
                     const float p13 = (s[nt1][3] > -1.0e30f) ? fa2_fast_exp2_f32(s[nt1][3] - new_m1) : 0.0f;
                     p0_sum += (p00 + p01) + (p10 + p11);
                     p1_sum += (p02 + p03) + (p12 + p13);
-                    p_a[kt][0] = fa2_pack_bf16x2_rn(p00, p01);
-                    p_a[kt][1] = fa2_pack_bf16x2_rn(p02, p03);
-                    p_a[kt][2] = fa2_pack_bf16x2_rn(p10, p11);
-                    p_a[kt][3] = fa2_pack_bf16x2_rn(p12, p13);
+                    fa2_pack_bf16x2_2term(p00, p01, p_hi[kt][0], p_lo[kt][0]);
+                    fa2_pack_bf16x2_2term(p02, p03, p_hi[kt][1], p_lo[kt][1]);
+                    fa2_pack_bf16x2_2term(p10, p11, p_hi[kt][2], p_lo[kt][2]);
+                    fa2_pack_bf16x2_2term(p12, p13, p_hi[kt][3], p_lo[kt][3]);
                 }
 
                 l0 = fmaf(l0, alpha0, fa2_quad_sum(p0_sum));
@@ -752,10 +763,16 @@ __global__ void __launch_bounds__(128, 4) k_attn_prefill_fa2_hmma_d128(
                     fa2_ldmatrix_x4_trans(vb0, vb1, vb2, vb3, &s_v[v_ld_r * 16u + (v_ld_c ^ (v_ld_r & 7u))]);
                     mma_m16n8k16_bf16_f32(
                         o[dp * 2u][0], o[dp * 2u][1], o[dp * 2u][2], o[dp * 2u][3],
-                        p_a[kt][0], p_a[kt][1], p_a[kt][2], p_a[kt][3], vb0, vb1);
+                        p_hi[kt][0], p_hi[kt][1], p_hi[kt][2], p_hi[kt][3], vb0, vb1);
+                    mma_m16n8k16_bf16_f32(
+                        o[dp * 2u][0], o[dp * 2u][1], o[dp * 2u][2], o[dp * 2u][3],
+                        p_lo[kt][0], p_lo[kt][1], p_lo[kt][2], p_lo[kt][3], vb0, vb1);
                     mma_m16n8k16_bf16_f32(
                         o[dp * 2u + 1u][0], o[dp * 2u + 1u][1], o[dp * 2u + 1u][2], o[dp * 2u + 1u][3],
-                        p_a[kt][0], p_a[kt][1], p_a[kt][2], p_a[kt][3], vb2, vb3);
+                        p_hi[kt][0], p_hi[kt][1], p_hi[kt][2], p_hi[kt][3], vb2, vb3);
+                    mma_m16n8k16_bf16_f32(
+                        o[dp * 2u + 1u][0], o[dp * 2u + 1u][1], o[dp * 2u + 1u][2], o[dp * 2u + 1u][3],
+                        p_lo[kt][0], p_lo[kt][1], p_lo[kt][2], p_lo[kt][3], vb2, vb3);
                 }
             }
         }
