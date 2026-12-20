@@ -638,7 +638,7 @@ __global__ void __launch_bounds__(256) k_q2_prep_x(
  * - Entire rescaled x_fp16[H] + x_blk_sum[H/32] loaded into dynamic SMEM ONCE at launch.
  * - Each warp reads 16 rows in 100% contiguous 1024B LDG.256 + 512B LDG.128 transactions!
  * - Dual-ILP HFMA2 accumulators + 128-bit uint4 SMEM activation loads; 0 __syncthreads() in loop. */
-__global__ void __launch_bounds__(128) k_q2_screen_gemv_t1(
+static __global__ void __launch_bounds__(128) k_q2_screen_gemv_t1(
     const uint32_t* __restrict__ codes,
     const __half2* __restrict__ meta,
     const __half* __restrict__ x_fp16,
@@ -1162,7 +1162,7 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
  * 7. Stage 1B & 1C: Exact 2-Window Candidate Compaction + Secondary Merge
  * ============================================================================ */
 
-__global__ void __launch_bounds__(256) k_q2_compact_candidates(
+static __global__ void __launch_bounds__(256) k_q2_compact_candidates(
     const float* __restrict__ approx_logits,
     const uint32_t* __restrict__ approx_max_u32,
     float* __restrict__ approx_max_out,
@@ -1233,7 +1233,7 @@ __global__ void __launch_bounds__(256) k_q2_compact_candidates(
     }
 }
 
-__global__ void __launch_bounds__(256) k_q2_merge_candidates(
+static __global__ void __launch_bounds__(256) k_q2_merge_candidates(
     int32_t* __restrict__ cand_ids,
     const int32_t* __restrict__ sec_ids,
     const uint32_t* __restrict__ pri_count,
@@ -1471,7 +1471,7 @@ __device__ __forceinline__ Top2 warp_reduce_top2(Top2 cur) {
     return cur;
 }
 
-__global__ void __launch_bounds__(256) k_q2_select_top2_and_check(
+static __global__ void __launch_bounds__(256) k_q2_select_top2_and_check(
     const int32_t* __restrict__ cand_ids,
     const float* __restrict__ cand_logits,
     const uint32_t* __restrict__ cand_count,
