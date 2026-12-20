@@ -20,9 +20,11 @@
  */
 
 #include "sparkles_cli.h"
+#include "osc7577.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -271,6 +273,7 @@ static int write_all(int fd, const char *buf, size_t len) {
 static volatile sig_atomic_t g_sigint   = 0;
 static volatile sig_atomic_t g_sigterm  = 0;
 static volatile sig_atomic_t g_sigwinch = 0;
+static volatile sig_atomic_t g_sigcont  = 0;
 
 static void on_sigint(int signo) {
     (void)signo;
@@ -287,7 +290,17 @@ static void on_sigwinch(int signo) {
     g_sigwinch = 1;
 }
 
+static void on_sigcont(int signo) {
+    (void)signo;
+    g_sigcont = 1;
+}
+
 static void install_signal_handlers(void) {
+    g_sigint   = 0;
+    g_sigterm  = 0;
+    g_sigwinch = 0;
+    g_sigcont  = 0;
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sigemptyset(&sa.sa_mask);
@@ -303,6 +316,9 @@ static void install_signal_handlers(void) {
 
     sa.sa_handler = on_sigwinch;
     sigaction(SIGWINCH, &sa, NULL);
+
+    sa.sa_handler = on_sigcont;
+    sigaction(SIGCONT, &sa, NULL);
 
     sa.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &sa, NULL);
@@ -3595,6 +3611,54 @@ static void emit_interactive_frame(TopState *st) {
     fb_free(&out);
 }
 
+static void emit_top_osc7577_report(Osc7577Session *osc,
+                                    const TopState *st,
+                                    const char *switched_target) {
+    if (!osc || !osc->active || !st || !st->cfg) {
+        return;
+    }
+
+    char exe_buf[4096];
+    if (osc7577_resolve_exe(st->cfg->argv0, exe_buf, sizeof(exe_buf)) != OSC7577_OK) {
+        return;
+    }
+
+    const char *base = strrchr(exe_buf, '/');
+    base = base ? base + 1 : exe_buf;
+
+    const char *argv[16];
+    int argc = 0;
+    argv[argc++] = exe_buf;
+    if (strcmp(base, "sparkles-top") != 0) {
+        argv[argc++] = "top";
+    }
+
+    const char *target = (switched_target && switched_target[0])
+                             ? switched_target
+                             : st->cfg->attach_target;
+    if (target && target[0]) {
+        argv[argc++] = "--attach";
+        argv[argc++] = target;
+    } else if (st->cfg->attach_mode) {
+        argv[argc++] = "--attach";
+    }
+
+    char interval_buf[32];
+    if (st->view.interval_ms > 0 && st->view.interval_ms != 250) {
+        snprintf(interval_buf, sizeof(interval_buf), "%d", st->view.interval_ms);
+        argv[argc++] = "-i";
+        argv[argc++] = interval_buf;
+    }
+    if (st->cfg->no_color) {
+        argv[argc++] = "--no-color";
+    }
+    if (st->cfg->ascii_only) {
+        argv[argc++] = "--ascii";
+    }
+
+    (void)osc7577_session_report(osc, argv, argc, NULL);
+}
+
 static int run_interactive(const SparklesTopConfig *cfg) {
     TopState st;
     memset(&st, 0, sizeof(st));
@@ -3639,12 +3703,29 @@ static int run_interactive(const SparklesTopConfig *cfg) {
         rescan_sessions(&st, true);
     }
 
+    /* OSC 7577 Program Resume: initialize after TTY + target validation succeed,
+     * strip OSC7577_TOKEN from environment so child processes (e.g. nvidia-smi)
+     * never inherit it, and emit initial resume report. */
+    Osc7577Session osc;
+    osc7577_session_init(&osc, STDOUT_FILENO, /*strip_env=*/true);
+    char switched_target[160] = "";
+    emit_top_osc7577_report(&osc, &st, switched_target);
+
     st.last_poll_ms    = 0;
     st.last_rescan_ms  = sparkles_mono_ms();
     st.next_refresh_ms = 0;
 
+    bool user_quit = false;
+
     while (!g_sigint && !g_sigterm) {
         uint64_t now = sparkles_mono_ms();
+
+        if (g_sigcont) {
+            g_sigcont = 0;
+            /* Per OSC 7577 spec: re-report when regaining the terminal after
+             * being stopped (Ctrl-Z / fg). */
+            emit_top_osc7577_report(&osc, &st, switched_target);
+        }
 
         if (g_sigwinch) {
             g_sigwinch = 0;
@@ -3699,14 +3780,17 @@ static int run_interactive(const SparklesTopConfig *cfg) {
                 bool need_refresh     = false;
                 bool need_picker_scan = false;
                 int  switch_idx       = -1;
+                int  prev_interval_ms = st.view.interval_ms;
                 if (sparkles_tui_handle_input(&st.view, &st.snap,
                                               st.num_sessions,
                                               buf, (size_t)nr,
                                               &need_refresh,
                                               &need_picker_scan,
                                               &switch_idx) != 0) {
+                    user_quit = true;
                     break;
                 }
+                bool need_osc_update = (st.view.interval_ms != prev_interval_ms);
                 if (need_picker_scan) {
                     rescan_sessions(&st, true);
                     st.last_rescan_ms = sparkles_mono_ms();
@@ -3718,6 +3802,18 @@ static int run_interactive(const SparklesTopConfig *cfg) {
                     metrics_reset(&st.tr);
                     memset(&st.snap, 0, sizeof(st.snap));
                     st.next_refresh_ms = 0;
+                    if (st.view.current_idx >= 0 &&
+                        st.view.current_idx < st.num_sessions) {
+                        const SparklesSession *sel = &st.sessions[st.view.current_idx];
+                        if (sel->host[0] && sel->port > 0) {
+                            snprintf(switched_target, sizeof(switched_target),
+                                     "%s:%d", sel->host, sel->port);
+                            need_osc_update = true;
+                        }
+                    }
+                }
+                if (need_osc_update) {
+                    emit_top_osc7577_report(&osc, &st, switched_target);
                 }
                 if (need_refresh) {
                     st.next_refresh_ms = 0;
@@ -3731,7 +3827,18 @@ static int run_interactive(const SparklesTopConfig *cfg) {
         }
     }
 
+    if (g_sigint) {
+        user_quit = true;
+    }
+
     restore_terminal();
+
+    /* Per OSC 7577 spec: emit clear=1 on user-initiated exit ('q', Ctrl-C,
+     * SIGINT), and MUST NOT emit clear=1 on SIGHUP, SIGTERM, or terminal loss. */
+    if (user_quit) {
+        (void)osc7577_session_clear(&osc);
+    }
+    osc7577_session_destroy(&osc);
     return 0;
 }
 

@@ -23,6 +23,7 @@
 
 #include "sparkles_cli.h"
 #include "json_mini.h"
+#include "osc7577.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -3394,6 +3395,295 @@ static void test_tui_active_first_sort_filter_and_scroll(void) {
 /* main                                                                       */
 /* ========================================================================== */
 
+/* ========================================================================== */
+/* OSC 7577 Program Resume Protocol tests                                      */
+/* ========================================================================== */
+
+static void test_osc7577_sha256_nist_vectors(void) {
+    char hex[65];
+
+    /* FIPS 180-4 empty string */
+    osc7577_sha256_hex((const uint8_t *)"", 0u, hex);
+    CHECK(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+
+    /* FIPS 180-4 "abc" */
+    osc7577_sha256_hex((const uint8_t *)"abc", 3u, hex);
+    CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+    /* FIPS 180-4 448-bit (56-byte) padding boundary vector */
+    const char *v56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    osc7577_sha256_hex((const uint8_t *)v56, strlen(v56), hex);
+    CHECK(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0);
+
+    /* FIPS 180-4 896-bit (112-byte) multi-block vector */
+    const char *v112 =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    osc7577_sha256_hex((const uint8_t *)v112, strlen(v112), hex);
+    CHECK(strcmp(hex, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1") == 0);
+
+    /* FIPS 180-4 1,000,000 x 'a' */
+    uint8_t *meg = (uint8_t *)malloc(1000000u);
+    CHECK(meg != NULL);
+    if (meg) {
+        memset(meg, 'a', 1000000u);
+        osc7577_sha256_hex(meg, 1000000u, hex);
+        CHECK(strcmp(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") == 0);
+        free(meg);
+    }
+}
+
+static void test_osc7577_spec_examples(void) {
+    /* Official OSC 7577 Rev 0.6 test vectors with token "dummy-token-replace-me". */
+    const char *tok = "dummy-token-replace-me";
+    char seq[OSC7577_MAX_TOTAL_LEN + 1u];
+    size_t seq_len = 0u;
+
+    /* 1. Neovim report example */
+    {
+        const char *sess_path = "/" "home" "/user/.local/state/nvim/sessions/8f2c1d.vim";
+        const char *argv[] = { "nvim", "-S", sess_path };
+        int rc = osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                       (pid_t)74877, 1795543200,
+                                       argv, 3, NULL, tok);
+        CHECK(rc == OSC7577_OK);
+        const char *expected =
+            "\x1b]7577;pid=74877:time=1795543200:"
+            "argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:"
+            "mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b\x1b\\";
+        CHECK(seq_len == strlen(expected));
+        CHECK(strcmp(seq, expected) == 0);
+        /* Token must NEVER appear in wire output */
+        CHECK(strstr(seq, tok) == NULL);
+    }
+
+    /* 2. Neovim clear example */
+    {
+        int rc = osc7577_format_clear(seq, sizeof(seq), &seq_len,
+                                      (pid_t)74877, 1795543200, tok);
+        CHECK(rc == OSC7577_OK);
+        const char *expected =
+            "\x1b]7577;pid=74877:time=1795543200:clear=1:"
+            "mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\";
+        CHECK(seq_len == strlen(expected));
+        CHECK(strcmp(seq, expected) == 0);
+    }
+
+    /* 3. lazygit report with cwd example */
+    {
+        const char *argv[] = { "lazygit" };
+        const char *cwd = "/" "home" "/user/src/project";
+        int rc = osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                       (pid_t)74877, 1795543200,
+                                       argv, 1, cwd, tok);
+        CHECK(rc == OSC7577_OK);
+        const char *expected =
+            "\x1b]7577;pid=74877:time=1795543200:"
+            "argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:"
+            "mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1\x1b\\";
+        CHECK(seq_len == strlen(expected));
+        CHECK(strcmp(seq, expected) == 0);
+    }
+
+    /* 4. resume-wrap example */
+    {
+        const char *argv[] = { "resume-wrap", "ssh", "devbox" };
+        int rc = osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                       (pid_t)90412, 1795543200,
+                                       argv, 3, NULL, tok);
+        CHECK(rc == OSC7577_OK);
+        const char *expected =
+            "\x1b]7577;pid=90412:time=1795543200:"
+            "argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:"
+            "mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65\x1b\\";
+        CHECK(seq_len == strlen(expected));
+        CHECK(strcmp(seq, expected) == 0);
+    }
+}
+
+static void test_osc7577_validation_and_limits(void) {
+    const char *tok = "dummy-token-replace-me";
+    char seq[OSC7577_MAX_TOTAL_LEN + 1u];
+    size_t seq_len = 0u;
+
+    /* Relative argv[0] MUST be rejected */
+    {
+        const char *argv[] = { "./run.sh" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv, 1, NULL, tok) == OSC7577_ERR_BAD_PATH);
+        CHECK(seq[0] == '\0');
+    }
+    {
+        const char *argv[] = { "build/sparkles", "top" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv, 2, NULL, tok) == OSC7577_ERR_BAD_PATH);
+    }
+
+    /* Bare argv[0] starting with '-' or empty MUST be rejected */
+    {
+        const char *argv[] = { "-sparkles" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv, 1, NULL, tok) == OSC7577_ERR_BAD_PATH);
+    }
+    {
+        const char *argv[] = { "" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv, 1, NULL, tok) == OSC7577_ERR_BAD_PATH);
+    }
+
+    /* Empty non-first element IS allowed by spec */
+    {
+        const char *argv[] = { "/usr/bin/sparkles", "", "top" };
+        int rc = osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                       100, 1795543200, argv, 3, NULL, tok);
+        CHECK(rc == OSC7577_OK);
+        CHECK(strstr(seq, ",,") != NULL);
+    }
+
+    /* Relative cwd MUST be rejected */
+    {
+        const char *argv[] = { "sparkles", "top" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv, 2, "project", tok) == OSC7577_ERR_BAD_PATH);
+    }
+
+    /* Control characters (C0, DEL, C1) MUST be rejected */
+    {
+        const char *argv_nl[] = { "sparkles", "foo\nbar" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv_nl, 2, NULL, tok) == OSC7577_ERR_UTF8_CTRL);
+
+        const char *argv_esc[] = { "sparkles", "\x1b[31m" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv_esc, 2, NULL, tok) == OSC7577_ERR_UTF8_CTRL);
+
+        const char *argv_del[] = { "sparkles", "a\x7f" "b" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv_del, 2, NULL, tok) == OSC7577_ERR_UTF8_CTRL);
+
+        /* U+0080 (C2 80) and U+009F (C2 9F) are C1 controls */
+        const char *argv_c1[] = { "sparkles", "x\xc2\x80y" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv_c1, 2, NULL, tok) == OSC7577_ERR_UTF8_CTRL);
+        const char *argv_c1b[] = { "sparkles", "x\xc2\x9fy" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv_c1b, 2, NULL, tok) == OSC7577_ERR_UTF8_CTRL);
+    }
+
+    /* Invalid UTF-8 sequences MUST be rejected; valid UTF-8 MUST pass */
+    {
+        CHECK(!osc7577_validate_text("\xff", 1u));
+        CHECK(!osc7577_validate_text("\xc0\xaf", 2u));       /* overlong '/' */
+        CHECK(!osc7577_validate_text("\xed\xa0\x80", 3u));   /* surrogate U+D800 */
+        CHECK(!osc7577_validate_text("\xe2\x82", 2u));       /* truncated */
+        CHECK(!osc7577_validate_text("\xf4\x90\x80\x80", 4u)); /* > U+10FFFF */
+        CHECK(osc7577_validate_text("caf\xc3\xa9", 5u));     /* U+00E9 */
+        CHECK(osc7577_validate_text("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", 9u));
+        CHECK(osc7577_validate_text("\xf0\x9f\x9a\x80", 4u)); /* U+1F680 */
+    }
+
+    /* Argv count limit: 64 OK, 65 rejected */
+    {
+        const char *args65[65];
+        args65[0] = "sparkles";
+        for (int i = 1; i < 65; i++) {
+            args65[i] = "x";
+        }
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, args65, 64, NULL, tok) == OSC7577_OK);
+        CHECK(seq_len <= OSC7577_MAX_TOTAL_LEN);
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, args65, 65, NULL, tok) == OSC7577_ERR_INVALID);
+    }
+
+    /* Total sequence length limit: > 2048 rejected cleanly */
+    {
+        char huge[2000];
+        memset(huge, 'A', sizeof(huge) - 1u);
+        huge[sizeof(huge) - 1u] = '\0';
+        const char *argv[] = { "sparkles", huge };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv, 2, NULL, tok) == OSC7577_ERR_TOO_LONG);
+        CHECK(seq[0] == '\0');
+        CHECK(seq_len == 0u);
+    }
+
+    /* Invalid pid / timestamp / empty token rejected */
+    {
+        const char *argv[] = { "sparkles", "top" };
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    0, 1795543200, argv, 2, NULL, tok) == OSC7577_ERR_INVALID);
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 0, argv, 2, NULL, tok) == OSC7577_ERR_INVALID);
+        CHECK(osc7577_format_report(seq, sizeof(seq), &seq_len,
+                                    100, 1795543200, argv, 2, NULL, "") == OSC7577_ERR_INVALID);
+        CHECK(osc7577_format_clear(seq, sizeof(seq), &seq_len,
+                                   100, 1795543200, "") == OSC7577_ERR_INVALID);
+    }
+
+    /* Executable path resolver */
+    {
+        char buf[1024];
+        CHECK(osc7577_resolve_exe("/usr/local/bin/sparkles", buf, sizeof(buf)) == OSC7577_OK);
+        CHECK(strcmp(buf, "/usr/local/bin/sparkles") == 0);
+
+        CHECK(osc7577_resolve_exe("sparkles", buf, sizeof(buf)) == OSC7577_OK);
+        CHECK(strcmp(buf, "sparkles") == 0);
+
+        CHECK(osc7577_resolve_exe("./relative/path/nonexistent", buf, sizeof(buf)) == OSC7577_OK);
+        CHECK(buf[0] == '/');
+
+        CHECK(osc7577_resolve_exe(NULL, buf, sizeof(buf)) == OSC7577_OK);
+        CHECK(buf[0] == '/');
+    }
+}
+
+static void test_osc7577_session_gating(void) {
+    /* Non-TTY pipe MUST strictly no-op even when OSC7577_TOKEN is set. */
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    if (pfd[0] >= 0 && pfd[1] >= 0) {
+        int fl = fcntl(pfd[0], F_GETFL, 0);
+        if (fl >= 0) {
+            fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+        }
+
+        const char *saved = getenv(OSC7577_ENV_TOKEN);
+        char saved_copy[256] = "";
+        if (saved) {
+            snprintf(saved_copy, sizeof(saved_copy), "%s", saved);
+        }
+
+        setenv(OSC7577_ENV_TOKEN, "dummy-token-replace-me", 1);
+        Osc7577Session sess;
+        osc7577_session_init(&sess, pfd[1], true);
+        CHECK(!sess.active);
+        /* Because pipe is not a TTY, env was not stripped and nothing is emitted. */
+        const char *argv[] = { "sparkles", "top" };
+        CHECK(osc7577_session_report(&sess, argv, 2, NULL) == OSC7577_OK);
+        CHECK(osc7577_session_clear(&sess) == OSC7577_OK);
+        char rbuf[64];
+        ssize_t nr = read(pfd[0], rbuf, sizeof(rbuf));
+        CHECK(nr == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+        osc7577_session_destroy(&sess);
+
+        /* Empty token MUST also stay inactive. */
+        setenv(OSC7577_ENV_TOKEN, "", 1);
+        osc7577_session_init(&sess, pfd[1], false);
+        CHECK(!sess.active);
+        osc7577_session_destroy(&sess);
+
+        if (saved_copy[0]) {
+            setenv(OSC7577_ENV_TOKEN, saved_copy, 1);
+        } else {
+            unsetenv(OSC7577_ENV_TOKEN);
+        }
+
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+}
+
 int main(void) {
     printf("=== test_sparkles_cli: unit tests for the Sparkles monitor CLI ===\n\n");
 
@@ -3454,6 +3744,11 @@ int main(void) {
     RUN_SUITE(test_discovery_badges_session_dir_and_completed_total);
     RUN_SUITE(test_print_snapshot_json);
     RUN_SUITE(test_print_snapshot_json_escaping);
+
+    RUN_SUITE(test_osc7577_sha256_nist_vectors);
+    RUN_SUITE(test_osc7577_spec_examples);
+    RUN_SUITE(test_osc7577_validation_and_limits);
+    RUN_SUITE(test_osc7577_session_gating);
 
     /* Cleanup the registry test dir */
     if (g_test_run_dir[0]) {

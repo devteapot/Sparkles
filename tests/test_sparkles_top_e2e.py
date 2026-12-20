@@ -18,7 +18,9 @@ Usage:
     python3 tests/test_sparkles_top_e2e.py [path-to-sparkles-binary]
 """
 
+import base64
 import fcntl
+import hashlib
 import json
 import os
 import pty
@@ -1258,6 +1260,407 @@ def capture_sample_frame(cols=110):
 
 
 # ---------------------------------------------------------------------------
+# OSC 7577 Program Resume Protocol PTY E2E tests
+# ---------------------------------------------------------------------------
+
+OSC7577_RE = re.compile(rb"\x1b\]7577;([^\x1b\x07]*)\x1b\\")
+
+
+def parse_and_verify_osc7577(raw_bytes, token):
+    """Extract all OSC 7577 sequences from PTY bytes and independently verify
+    their SHA-256 MAC, key ordering, timestamp, base64 argv/cwd, and limits."""
+    records = []
+    for m in OSC7577_RE.finditer(raw_bytes):
+        full = m.group(0)
+        body_bytes = m.group(1)
+        check(len(full) <= 2048,
+              f"OSC 7577 sequence exceeds 2048 bytes: {len(full)}")
+        body = body_bytes.decode("ascii")
+        idx = body.rfind(":mac=")
+        check(idx > 0, f"OSC 7577 missing trailing :mac= in {body!r}")
+        if idx <= 0:
+            continue
+        prefix = body[:idx]
+        got_mac = body[idx + 5:]
+        check(re.fullmatch(r"[0-9a-f]{64}", got_mac) is not None,
+              f"OSC 7577 mac is not 64 lowercase hex chars: {got_mac!r}")
+        expected_mac = hashlib.sha256(f"{prefix}:{token}".encode("utf-8")).hexdigest()
+        check(got_mac == expected_mac,
+              f"OSC 7577 mac mismatch: got={got_mac} expected={expected_mac} body={prefix!r}")
+
+        kv = {}
+        for pair in prefix.split(":"):
+            k, _, v = pair.partition("=")
+            check(k not in kv, f"OSC 7577 duplicate key {k!r}")
+            kv[k] = v
+
+        check("pid" in kv and re.fullmatch(r"[1-9][0-9]*", kv["pid"]) is not None,
+              f"OSC 7577 invalid pid: {kv.get('pid')!r}")
+        check("time" in kv and re.fullmatch(r"[1-9][0-9]*", kv["time"]) is not None,
+              f"OSC 7577 invalid time: {kv.get('time')!r}")
+
+        has_argv = "argv" in kv
+        has_clear = "clear" in kv
+        check(has_argv != has_clear,
+              f"OSC 7577 must have exactly one of argv or clear: {kv!r}")
+
+        rec = {
+            "pid": int(kv["pid"]),
+            "time": int(kv["time"]),
+            "mac": got_mac,
+            "clear": kv.get("clear") == "1",
+            "argv": None,
+            "cwd": None,
+        }
+        if has_argv:
+            elems = kv["argv"].split(",")
+            decoded = [base64.b64decode(e.encode("ascii")).decode("utf-8") for e in elems]
+            check(len(decoded) >= 1 and len(decoded) <= 64,
+                  f"OSC 7577 invalid argv length: {len(decoded)}")
+            check(decoded[0].startswith("/") or ("/" not in decoded[0] and not decoded[0].startswith("-")),
+                  f"OSC 7577 argv[0] must be absolute or bare command: {decoded[0]!r}")
+            rec["argv"] = decoded
+        if "cwd" in kv:
+            cwd = base64.b64decode(kv["cwd"].encode("ascii")).decode("utf-8")
+            check(cwd.startswith("/"), f"OSC 7577 cwd must be absolute: {cwd!r}")
+            rec["cwd"] = cwd
+        records.append(rec)
+    return records
+
+
+def test_osc7577_top_pty_emit_update_and_clear_on_q():
+    """sparkles top emits valid OSC 7577 on PTY startup, updates on interval/session change, and clears on 'q'."""
+    token = "test-sparkles-osc7577-token-01"
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
+
+    env = cli_env()
+    env["TERM"] = "xterm-256color"
+    env["LANG"] = "C.UTF-8"
+    env["OSC7577_TOKEN"] = token
+
+    t_start = int(time.time())
+    proc = subprocess.Popen(
+        [SPARKLES_BIN, "top", "--attach", "-i", "100"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave)
+
+    captured = b""
+    try:
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            captured += read_pty_available(master, 150)
+            if b"\x1b]7577;" in captured and b"Model-" in captured:
+                break
+
+        # Raw token must NEVER leak into PTY output
+        check(token.encode("ascii") not in captured,
+              "OSC 7577 token leaked into PTY output!")
+
+        initial_recs = parse_and_verify_osc7577(captured, token)
+        check(len(initial_recs) >= 1,
+              f"Expected initial OSC 7577 report, got {len(initial_recs)}")
+        if initial_recs:
+            r0 = initial_recs[0]
+            check(not r0["clear"], "Initial OSC 7577 should be argv report, not clear")
+            check(r0["pid"] == proc.pid,
+                  f"OSC 7577 pid mismatch: {r0['pid']} != {proc.pid}")
+            check(abs(r0["time"] - t_start) <= 60,
+                  f"OSC 7577 timestamp out of window: {r0['time']} vs {t_start}")
+            check(r0["argv"] is not None and "top" in r0["argv"],
+                  f"OSC 7577 argv missing 'top': {r0['argv']}")
+            check("--attach" in r0["argv"],
+                  f"OSC 7577 argv missing '--attach': {r0['argv']}")
+            check("-i" in r0["argv"] and "100" in r0["argv"],
+                  f"OSC 7577 argv missing '-i 100': {r0['argv']}")
+
+        # Change refresh interval with '+' -> should emit an updated report
+        os.write(master, b"+")
+        time.sleep(0.35)
+        captured += read_pty_available(master, 150)
+
+        # Clean quit with 'q' -> MUST emit clear=1
+        os.write(master, b"q")
+        rc = proc.wait(timeout=5)
+        captured += read_pty_available(master, 200)
+        check(rc == 0, f"sparkles top should exit 0 on 'q', got {rc}")
+        check(token.encode("ascii") not in captured,
+              "OSC 7577 token leaked into PTY output after quit!")
+
+        all_recs = parse_and_verify_osc7577(captured, token)
+        check(len(all_recs) >= 3,
+              f"Expected initial + interval-update + clear reports, got {len(all_recs)}: {all_recs}")
+        if len(all_recs) >= 2:
+            # Verify monotonic timestamps
+            for i in range(1, len(all_recs)):
+                check(all_recs[i]["time"] >= all_recs[i - 1]["time"],
+                      f"OSC 7577 timestamps not monotonic: {all_recs}")
+            check(all_recs[-1]["clear"] is True,
+                  f"Last OSC 7577 on 'q' must be clear=1, got {all_recs[-1]}")
+            check(all_recs[-1]["pid"] == proc.pid,
+                  f"Clear pid mismatch: {all_recs[-1]['pid']} != {proc.pid}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+
+
+def test_osc7577_top_ctrl_c_clears_and_sigterm_sigkill_preserve():
+    """Ctrl-C clears OSC 7577; SIGTERM and SIGKILL preserve record (no clear=1)."""
+    token = "test-sparkles-osc7577-token-02"
+
+    def run_case(exit_mode):
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        env = cli_env()
+        env["TERM"] = "xterm-256color"
+        env["OSC7577_TOKEN"] = token
+        proc = subprocess.Popen(
+            [SPARKLES_BIN, "top", "--attach", f"127.0.0.1:{PORT_A}", "-i", "100"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave)
+        captured = b""
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                captured += read_pty_available(master, 150)
+                if b"\x1b]7577;" in captured and b"Model-" in captured:
+                    break
+
+            if exit_mode == "ctrl_c":
+                os.write(master, b"\x03")
+                proc.wait(timeout=5)
+            elif exit_mode == "sigterm":
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=5)
+            elif exit_mode == "sigkill":
+                proc.kill()
+                proc.wait(timeout=5)
+
+            captured += read_pty_available(master, 200)
+            return proc.pid, proc.returncode, parse_and_verify_osc7577(captured, token)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+
+    pid_c, rc_c, recs_c = run_case("ctrl_c")
+    check(rc_c == 0, f"Ctrl-C exit should be 0, got {rc_c}")
+    check(len(recs_c) >= 2 and recs_c[-1]["clear"] is True and recs_c[-1]["pid"] == pid_c,
+          f"Ctrl-C must emit clear=1, got {recs_c}")
+
+    pid_t, rc_t, recs_t = run_case("sigterm")
+    check(rc_t == 0, f"SIGTERM exit should be 0, got {rc_t}")
+    check(len(recs_t) >= 1 and all(not r["clear"] for r in recs_t),
+          f"SIGTERM must NOT emit clear=1 (per OSC 7577 spec), got {recs_t}")
+
+    pid_k, _rc_k, recs_k = run_case("sigkill")
+    check(len(recs_k) >= 1 and all(not r["clear"] for r in recs_k),
+          f"SIGKILL must NOT emit clear=1, got {recs_k}")
+
+
+def test_osc7577_top_suppressed_without_token_and_non_interactive():
+    """Zero OSC 7577 bytes when OSC7577_TOKEN is unset/empty or in --once/--json/--jsonl."""
+    token = "test-sparkles-osc7577-token-03"
+
+    # 1. Interactive PTY with OSC7577_TOKEN unset
+    for tok_val in (None, ""):
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        env = cli_env()
+        env["TERM"] = "xterm-256color"
+        if tok_val is None:
+            env.pop("OSC7577_TOKEN", None)
+        else:
+            env["OSC7577_TOKEN"] = tok_val
+        proc = subprocess.Popen(
+            [SPARKLES_BIN, "top", "--attach", f"127.0.0.1:{PORT_A}", "-i", "100"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave)
+        captured = b""
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                captured += read_pty_available(master, 150)
+                if b"Model-" in captured:
+                    break
+            os.write(master, b"q")
+            proc.wait(timeout=5)
+            captured += read_pty_available(master, 200)
+            check(b"\x1b]7577;" not in captured,
+                  f"OSC 7577 emitted when token={tok_val!r}!")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+
+    # 2. --once and --json inside a real PTY with OSC7577_TOKEN set -> ZERO OSC 7577
+    for mode_flag in ("--once", "--json"):
+        master, slave = pty.openpty()
+        env = cli_env()
+        env["TERM"] = "xterm-256color"
+        env["OSC7577_TOKEN"] = token
+        proc = subprocess.Popen(
+            [SPARKLES_BIN, "top", "--attach", f"127.0.0.1:{PORT_A}", mode_flag],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave)
+        captured = b""
+        try:
+            proc.wait(timeout=5)
+            captured += read_pty_available(master, 300)
+            check(proc.returncode == 0, f"{mode_flag} exited {proc.returncode}")
+            check(b"\x1b]7577;" not in captured,
+                  f"OSC 7577 must NOT be emitted in {mode_flag} mode!")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+
+
+def test_osc7577_serve_pty():
+    """sparkles serve emits valid OSC 7577 before execv on PTY, preserves PID, and no-ops off-TTY."""
+    token = "test-sparkles-osc7577-token-04"
+    with tempfile.TemporaryDirectory(prefix="sparkles_serve_osc_") as tmpdir:
+        mock_bin = os.path.join(tmpdir, "mock_sparkles_server")
+        info_file = os.path.join(tmpdir, "info.json")
+        with open(mock_bin, "w") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                f"with open({info_file!r}, 'w') as fp:\n"
+                "    json.dump({\n"
+                "        'pid': os.getpid(),\n"
+                "        'argv': sys.argv,\n"
+                "        'reported': os.environ.get('SPARKLES_OSC7577_REPORTED'),\n"
+                "        'has_token': bool(os.environ.get('OSC7577_TOKEN')),\n"
+                "    }, fp)\n"
+                "sys.exit(0)\n"
+            )
+        os.chmod(mock_bin, 0o755)
+
+        serve_args = ["--model", "/tmp/demo.q4gb10", "--port", "9123", "--kv-nvfp4"]
+
+        # 1. PTY + token -> valid OSC 7577 report with exact serve args, cwd, and matching PID
+        master, slave = pty.openpty()
+        env = cli_env()
+        env["SPARKLES_SERVER_BIN"] = mock_bin
+        env["OSC7577_TOKEN"] = token
+        proc = subprocess.Popen(
+            [SPARKLES_BIN, "serve"] + serve_args,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            cwd=tmpdir,
+            close_fds=True,
+        )
+        os.close(slave)
+        captured = b""
+        try:
+            rc = proc.wait(timeout=5)
+            captured += read_pty_available(master, 300)
+            check(rc == 0, f"serve PTY mock exited {rc}")
+            check(token.encode("ascii") not in captured,
+                  "OSC 7577 token leaked in sparkles serve PTY output!")
+
+            recs = parse_and_verify_osc7577(captured, token)
+            check(len(recs) == 1, f"Expected 1 OSC 7577 report from serve, got {len(recs)}")
+            if recs:
+                r = recs[0]
+                check(not r["clear"], "serve report must not be clear")
+                check(r["pid"] == proc.pid,
+                      f"serve OSC 7577 pid mismatch: {r['pid']} != {proc.pid}")
+                check(r["argv"] is not None and r["argv"][1:] == ["serve"] + serve_args,
+                      f"serve OSC 7577 argv mismatch: {r['argv']}")
+                check(r["cwd"] == os.path.realpath(tmpdir),
+                      f"serve OSC 7577 cwd mismatch: {r['cwd']} != {os.path.realpath(tmpdir)}")
+
+            check(os.path.exists(info_file), "mock server should have executed")
+            if os.path.exists(info_file):
+                with open(info_file) as fp:
+                    info = json.load(fp)
+                check(info["pid"] == proc.pid,
+                      f"execv did not preserve PID: {info['pid']} != {proc.pid}")
+                check(info["reported"] == "1",
+                      f"expected SPARKLES_OSC7577_REPORTED=1, got {info['reported']!r}")
+                check(info["has_token"] is True,
+                      "expected OSC7577_TOKEN preserved across execv for same-PID server clear")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+
+        # 2. Non-TTY pipe + token -> ZERO OSC 7577 bytes
+        res_pipe = subprocess.run(
+            [SPARKLES_BIN, "serve"] + serve_args,
+            capture_output=True,
+            env=env,
+            cwd=tmpdir,
+            timeout=10,
+        )
+        check(res_pipe.returncode == 0, f"serve non-TTY exited {res_pipe.returncode}")
+        check(b"\x1b]7577;" not in res_pipe.stdout and b"\x1b]7577;" not in res_pipe.stderr,
+              "OSC 7577 must NOT be emitted when serve runs without a TTY!")
+
+        # 3. Failed execv in PTY -> emits clear=1 after initial report
+        isolated_cli = os.path.join(tmpdir, "sparkles")
+        shutil.copy2(SPARKLES_BIN, isolated_cli)
+        env_fail = cli_env()
+        env_fail.pop("SPARKLES_SERVER_BIN", None)
+        env_fail["PATH"] = "/nonexistent"
+        env_fail["OSC7577_TOKEN"] = token
+        master2, slave2 = pty.openpty()
+        proc2 = subprocess.Popen(
+            [isolated_cli, "serve", "--model", "/tmp/demo.q4gb10"],
+            stdin=slave2,
+            stdout=slave2,
+            stderr=slave2,
+            env=env_fail,
+            cwd=tmpdir,
+            close_fds=True,
+        )
+        os.close(slave2)
+        cap2 = b""
+        try:
+            rc2 = proc2.wait(timeout=5)
+            cap2 += read_pty_available(master2, 300)
+            check(rc2 == 127, f"failed serve should exit 127, got {rc2}")
+            recs2 = parse_and_verify_osc7577(cap2, token)
+            check(len(recs2) == 2 and not recs2[0]["clear"] and recs2[1]["clear"],
+                  f"failed execv should emit report then clear=1, got {recs2}")
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait()
+            os.close(master2)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1314,6 +1717,10 @@ def main():
         run_test(test_top_interactive_pty)
         run_test(test_top_interactive_32slot_viewport_and_scroll)
         run_test(test_serve_argv_forwarding)
+        run_test(test_osc7577_top_pty_emit_update_and_clear_on_q)
+        run_test(test_osc7577_top_ctrl_c_clears_and_sigterm_sigkill_preserve)
+        run_test(test_osc7577_top_suppressed_without_token_and_non_interactive)
+        run_test(test_osc7577_serve_pty)
 
         # Capture sample frame for the report
         print("\n--- Sample frame (110 cols) ---")

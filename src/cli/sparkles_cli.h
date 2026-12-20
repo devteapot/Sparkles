@@ -232,6 +232,7 @@ typedef struct {
 
 /* Top-level CLI configuration (parsed from argv in sparkles_main.c). */
 typedef struct {
+    const char *argv0;         /* original argv[0] for OSC 7577 resume resolution (optional) */
     const char *attach_target; /* NULL: auto-discover; non-NULL: explicit host:port / session id */
     bool attach_mode;          /* true when --attach was passed */
     int interval_ms;           /* refresh interval, default 250 */
