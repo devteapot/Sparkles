@@ -11305,6 +11305,34 @@ bool mtp_load_experts_fast(M5Engine* eng,
     out.up_scale   = d_up_sc;
     out.down_data  = d_dn_pk;
     out.down_scale = d_dn_sc;
+    if (!is_nvfp4 && m5_sparse_fc2_enabled() &&
+        (latent_dim & 63u) == 0u && (inter_dim & 63u) == 0u &&
+        latent_dim > 0u && inter_dim > 0u) {
+        uint8_t* d_dn_pk_col = mtp->alloc_gpu_on_device<uint8_t>((size_t)n_exp * dn_w_bytes, exp_dev);
+        uint8_t* d_dn_sc_col = mtp->alloc_gpu_on_device<uint8_t>((size_t)n_exp * dn_s_bytes, exp_dev);
+        if (d_dn_pk_col && d_dn_sc_col) {
+            if (exp_dev != 0) cudaSetDevice(exp_dev);
+            cudaStream_t tr_st = st;
+            cudaStream_t peer_st = nullptr;
+            if (exp_dev != 0 && cudaStreamCreateWithFlags(&peer_st, cudaStreamNonBlocking) == cudaSuccess) {
+                tr_st = peer_st;
+            }
+            sparkles::m5::launch_m5_transpose_mxfp4_down_to_col(
+                d_dn_pk, d_dn_sc, d_dn_pk_col, d_dn_sc_col,
+                n_exp, latent_dim, inter_dim, tr_st);
+            cudaStreamSynchronize(tr_st);
+            if (peer_st) cudaStreamDestroy(peer_st);
+            if (exp_dev != 0) cudaSetDevice(0);
+            out.down_data      = d_dn_pk_col;
+            out.down_scale     = d_dn_sc_col;
+            out.down_col_major = true;
+            mtp->free_gpu_if_owned(d_dn_pk);
+            mtp->free_gpu_if_owned(d_dn_sc);
+        } else {
+            if (d_dn_pk_col) mtp->free_gpu_if_owned(d_dn_pk_col);
+            if (d_dn_sc_col) mtp->free_gpu_if_owned(d_dn_sc_col);
+        }
+    }
     if (is_nvfp4) {
         float* d_us2 = mtp->alloc_gpu_on_device<float>(n_exp, exp_dev);
         float* d_ds2 = mtp->alloc_gpu_on_device<float>(n_exp, exp_dev);

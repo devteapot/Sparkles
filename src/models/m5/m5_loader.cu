@@ -148,6 +148,11 @@ public:
     }
 
     bool flush(const M5SafetensorsReader& r, cudaStream_t stream) {
+        return flush(r, stream, [](const void*, size_t) {});
+    }
+
+    template <typename OnOpEnqueuedFn>
+    bool flush(const M5SafetensorsReader& r, cudaStream_t stream, OnOpEnqueuedFn&& on_op_enqueued) {
         if (ops_.empty()) return true;
 
         /* 1. Sort strictly by (shard_idx, file_offset) for 100% sequential NVMe I/O */
@@ -373,6 +378,9 @@ public:
             if (!cuda_ok || cudaEventRecord(slots[s].ev, stream) != cudaSuccess) {
                 cuda_ok = false;
                 break;
+            }
+            for (size_t k = ch.op_begin; k < ch.op_end; ++k) {
+                on_op_enqueued(merged[k].alloc_base, merged[k].nbytes);
             }
             in_flight.push_back(s);
             ++dispatched;
@@ -2882,8 +2890,110 @@ M5Engine* m5_engine_create(const char* model_dir,
     }
     } /* End ScopedLoadBatch */
 
+    /* Wave 18: Overlap dev-0 MXFP4 MoE FC2 (down_data/down_scale) in-place transpose with
+     * BulkCopyQueue NVMe I/O using ONE rotating transient single-layer buffer (0 B permanent VRAM!). */
+    auto find_alloc_dev = [&](const void* ptr) -> int {
+        for (const M5Engine::GpuAlloc& a : eng->gpu_allocs) {
+            if (a.ptr == ptr) return a.dev;
+        }
+        return 0;
+    };
+    auto replace_alloc_ptr = [&](const void* old_ptr, void* new_ptr) {
+        for (M5Engine::GpuAlloc& a : eng->gpu_allocs) {
+            if (a.ptr == old_ptr) {
+                a.ptr = new_ptr;
+                return;
+            }
+        }
+    };
+
+    struct PendingOverlapColTr {
+        uint32_t layer_idx = 0u;
+        const void* orig_w = nullptr;
+        const void* orig_s = nullptr;
+        size_t rem_w = 0u;
+        size_t rem_s = 0u;
+        bool done = false;
+    };
+    std::vector<PendingOverlapColTr> overlap_tr;
+    uint32_t ov_n_exp = 0u, ov_d_lat = 0u, ov_h_exp = 0u;
+    uint8_t* ov_cur_dst_w = nullptr;
+    uint8_t* ov_cur_dst_s = nullptr;
+    if (m5_sparse_fc2_enabled()) {
+        for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
+            const M5LayerWeights& lw = eng->layers[l];
+            if (lw.moe_idx == UINT32_MAX) continue;
+            const auto& ex = lw.experts;
+            if (ex.format != M5_WEIGHT_MXFP4 || ex.down_col_major ||
+                !ex.down_data || !ex.down_scale || ex.n_experts == 0u ||
+                (ex.latent_dim & 63u) != 0u || (ex.inter_dim & 63u) != 0u ||
+                ex.latent_dim == 0u || ex.inter_dim == 0u) {
+                continue;
+            }
+            if (find_alloc_dev(ex.down_data) != 0 || find_alloc_dev(ex.down_scale) != 0) continue;
+            if (ov_n_exp == 0u) {
+                ov_n_exp = ex.n_experts;
+                ov_d_lat = ex.latent_dim;
+                ov_h_exp = ex.inter_dim;
+            }
+            if (ex.n_experts != ov_n_exp || ex.latent_dim != ov_d_lat || ex.inter_dim != ov_h_exp) continue;
+            PendingOverlapColTr p{};
+            p.layer_idx = l;
+            p.orig_w    = ex.down_data;
+            p.orig_s    = ex.down_scale;
+            p.rem_w     = (size_t)ov_n_exp * (size_t)ov_d_lat * (size_t)(ov_h_exp >> 1);
+            p.rem_s     = (size_t)ov_n_exp * (size_t)ov_d_lat * (size_t)(ov_h_exp >> 5);
+            overlap_tr.push_back(p);
+        }
+        if (!overlap_tr.empty()) {
+            const size_t w_bytes = overlap_tr[0].rem_w;
+            const size_t s_bytes = overlap_tr[0].rem_s;
+            if (cudaMalloc(&ov_cur_dst_w, w_bytes) != cudaSuccess ||
+                cudaMalloc(&ov_cur_dst_s, s_bytes) != cudaSuccess) {
+                if (ov_cur_dst_w) { cudaFree(ov_cur_dst_w); ov_cur_dst_w = nullptr; }
+                if (ov_cur_dst_s) { cudaFree(ov_cur_dst_s); ov_cur_dst_s = nullptr; }
+                overlap_tr.clear();
+            }
+        }
+    }
+
     /* Execute all queued offset-sorted multi-threaded bulk transfers and GPU quantization jobs */
-    if (!copy_q.flush(reader, eng->stream)) {
+    const bool copy_ok = copy_q.flush(reader, eng->stream, [&](const void* alloc_base, size_t nbytes) {
+        if (!ov_cur_dst_w || !ov_cur_dst_s) return;
+        for (PendingOverlapColTr& p : overlap_tr) {
+            if (p.done) continue;
+            if (alloc_base == p.orig_w) {
+                p.rem_w = (p.rem_w > nbytes) ? (p.rem_w - nbytes) : 0u;
+            } else if (alloc_base == p.orig_s) {
+                p.rem_s = (p.rem_s > nbytes) ? (p.rem_s - nbytes) : 0u;
+            } else {
+                continue;
+            }
+            if (p.rem_w == 0u && p.rem_s == 0u) {
+                auto& ex = eng->layers[p.layer_idx].experts;
+                uint8_t* src_w = const_cast<uint8_t*>(static_cast<const uint8_t*>(ex.down_data));
+                uint8_t* src_s = const_cast<uint8_t*>(ex.down_scale);
+                sparkles::m5::launch_m5_transpose_mxfp4_down_to_col(
+                    src_w, src_s, ov_cur_dst_w, ov_cur_dst_s,
+                    ov_n_exp, ov_d_lat, ov_h_exp, eng->stream);
+                replace_alloc_ptr(src_w, ov_cur_dst_w);
+                replace_alloc_ptr(src_s, ov_cur_dst_s);
+                ex.down_data      = ov_cur_dst_w;
+                ex.down_scale     = ov_cur_dst_s;
+                ex.down_col_major = true;
+                ov_cur_dst_w      = src_w;
+                ov_cur_dst_s      = src_s;
+                p.done            = true;
+            }
+            break;
+        }
+    });
+    if (ov_cur_dst_w || ov_cur_dst_s) {
+        cudaStreamSynchronize(eng->stream);
+        if (ov_cur_dst_w) { cudaFree(ov_cur_dst_w); ov_cur_dst_w = nullptr; }
+        if (ov_cur_dst_s) { cudaFree(ov_cur_dst_s); ov_cur_dst_s = nullptr; }
+    }
+    if (!copy_ok) {
         std::fprintf(stderr, "[m5_engine] bulk weight transfer failed (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
         m5_engine_free(eng); return nullptr;
     }
@@ -2894,6 +3004,129 @@ M5Engine* m5_engine_create(const char* model_dir,
     if (!nvfp4_q.flush(reader, eng->stream)) {
         std::fprintf(stderr, "[m5_engine] NVFP4 dense quantization failed (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
         m5_engine_free(eng); return nullptr;
+    }
+
+    /* Wave 18 fallback: transpose any remaining MXFP4 MoE layers not covered by dev-0 overlap
+     * (e.g. multi-GPU dev != 0, non-BulkCopyQueue path, or OOM chunked 64-expert fallback). */
+    if (m5_sparse_fc2_enabled()) {
+
+        /* Group eligible MXFP4 MoE layers by (device, E, D_lat, H_exp) for zero-copy buffer rotation. */
+        struct ColTransposeGroupKey {
+            int      dev;
+            uint32_t n_exp;
+            uint32_t d_lat;
+            uint32_t h_exp;
+        };
+        std::vector<ColTransposeGroupKey> grp_keys;
+        std::vector<std::vector<uint32_t>> grp_layers;
+        for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
+            const M5LayerWeights& lw = eng->layers[l];
+            if (lw.moe_idx == UINT32_MAX) continue;
+            const auto& ex = lw.experts;
+            if (ex.format != M5_WEIGHT_MXFP4 || ex.down_col_major ||
+                !ex.down_data || !ex.down_scale || ex.n_experts == 0u ||
+                (ex.latent_dim & 63u) != 0u || (ex.inter_dim & 63u) != 0u ||
+                ex.latent_dim == 0u || ex.inter_dim == 0u) {
+                continue;
+            }
+            const int dev = find_alloc_dev(ex.down_data);
+            if (find_alloc_dev(ex.down_scale) != dev) continue;
+            size_t gi = grp_keys.size();
+            for (size_t i = 0u; i < grp_keys.size(); ++i) {
+                if (grp_keys[i].dev == dev && grp_keys[i].n_exp == ex.n_experts &&
+                    grp_keys[i].d_lat == ex.latent_dim && grp_keys[i].h_exp == ex.inter_dim) {
+                    gi = i;
+                    break;
+                }
+            }
+            if (gi == grp_keys.size()) {
+                grp_keys.push_back(ColTransposeGroupKey{dev, ex.n_experts, ex.latent_dim, ex.inter_dim});
+                grp_layers.emplace_back();
+            }
+            grp_layers[gi].push_back(l);
+        }
+
+        for (size_t gi = 0u; gi < grp_keys.size(); ++gi) {
+            const ColTransposeGroupKey& k = grp_keys[gi];
+            const size_t w_bytes = (size_t)k.n_exp * (size_t)k.d_lat * (size_t)(k.h_exp >> 1);
+            const size_t s_bytes = (size_t)k.n_exp * (size_t)k.d_lat * (size_t)(k.h_exp >> 5);
+
+            if (k.dev != 0) cudaSetDevice(k.dev);
+            cudaStream_t tr_stream = eng->stream;
+            cudaStream_t peer_stream = nullptr;
+            if (k.dev != 0) {
+                if (cudaStreamCreateWithFlags(&peer_stream, cudaStreamNonBlocking) == cudaSuccess) {
+                    tr_stream = peer_stream;
+                } else {
+                    cudaSetDevice(0);
+                    continue;
+                }
+            }
+
+            uint8_t* tmp_w_orig = nullptr;
+            uint8_t* tmp_s_orig = nullptr;
+            const bool full_alloc_ok =
+                (cudaMalloc(&tmp_w_orig, w_bytes) == cudaSuccess) &&
+                (cudaMalloc(&tmp_s_orig, s_bytes) == cudaSuccess);
+
+            if (full_alloc_ok) {
+                uint8_t* cur_dst_w = tmp_w_orig;
+                uint8_t* cur_dst_s = tmp_s_orig;
+                for (uint32_t l : grp_layers[gi]) {
+                    auto& ex = eng->layers[l].experts;
+                    uint8_t* src_w = const_cast<uint8_t*>(static_cast<const uint8_t*>(ex.down_data));
+                    uint8_t* src_s = const_cast<uint8_t*>(ex.down_scale);
+                    sparkles::m5::launch_m5_transpose_mxfp4_down_to_col(
+                        src_w, src_s, cur_dst_w, cur_dst_s,
+                        k.n_exp, k.d_lat, k.h_exp, tr_stream);
+                    ex.down_data      = cur_dst_w;
+                    ex.down_scale     = cur_dst_s;
+                    ex.down_col_major = true;
+                    cur_dst_w         = src_w;
+                    cur_dst_s         = src_s;
+                }
+                cudaStreamSynchronize(tr_stream);
+                /* Replace the last layer's original (now unused) pointer in gpu_allocs with tmp_*_orig, then free it. */
+                replace_alloc_ptr(cur_dst_w, tmp_w_orig);
+                replace_alloc_ptr(cur_dst_s, tmp_s_orig);
+                cudaFree(cur_dst_w);
+                cudaFree(cur_dst_s);
+            } else {
+                if (tmp_w_orig) cudaFree(tmp_w_orig);
+                if (tmp_s_orig) cudaFree(tmp_s_orig);
+                /* Low-VRAM fallback: chunked 64-expert in-place transpose (~106 MiB transient scratch). */
+                const uint32_t chunk_e = std::min(k.n_exp, 64u);
+                const size_t cw_bytes = (size_t)chunk_e * (size_t)k.d_lat * (size_t)(k.h_exp >> 1);
+                const size_t cs_bytes = (size_t)chunk_e * (size_t)k.d_lat * (size_t)(k.h_exp >> 5);
+                uint8_t* cw = nullptr;
+                uint8_t* cs = nullptr;
+                if (cudaMalloc(&cw, cw_bytes) == cudaSuccess && cudaMalloc(&cs, cs_bytes) == cudaSuccess) {
+                    const size_t exp_w_b = (size_t)k.d_lat * (size_t)(k.h_exp >> 1);
+                    const size_t exp_s_b = (size_t)k.d_lat * (size_t)(k.h_exp >> 5);
+                    for (uint32_t l : grp_layers[gi]) {
+                        auto& ex = eng->layers[l].experts;
+                        uint8_t* bw = const_cast<uint8_t*>(static_cast<const uint8_t*>(ex.down_data));
+                        uint8_t* bs = const_cast<uint8_t*>(ex.down_scale);
+                        for (uint32_t e0 = 0u; e0 < k.n_exp; e0 += chunk_e) {
+                            const uint32_t ne = std::min(chunk_e, k.n_exp - e0);
+                            uint8_t* pw = bw + (size_t)e0 * exp_w_b;
+                            uint8_t* ps = bs + (size_t)e0 * exp_s_b;
+                            sparkles::m5::launch_m5_transpose_mxfp4_down_to_col(
+                                pw, ps, cw, cs, ne, k.d_lat, k.h_exp, tr_stream);
+                            cudaMemcpyAsync(pw, cw, (size_t)ne * exp_w_b, cudaMemcpyDeviceToDevice, tr_stream);
+                            cudaMemcpyAsync(ps, cs, (size_t)ne * exp_s_b, cudaMemcpyDeviceToDevice, tr_stream);
+                        }
+                        ex.down_col_major = true;
+                    }
+                    cudaStreamSynchronize(tr_stream);
+                }
+                if (cw) cudaFree(cw);
+                if (cs) cudaFree(cs);
+            }
+
+            if (peer_stream) cudaStreamDestroy(peer_stream);
+            if (k.dev != 0) cudaSetDevice(0);
+        }
     }
 
     eng->num_attn_layers = next_attn;

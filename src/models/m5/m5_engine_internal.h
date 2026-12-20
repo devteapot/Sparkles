@@ -992,6 +992,16 @@ bool m5_engine_forward_verify_batch_q2(M5Engine* eng,
 /* Ensure decode/verify/MTP CUDA Graph streams, events, and pinned staging buffers are initialized. */
 bool m5_engine_ensure_graph_resources(M5Engine* eng);
 
+/* Wave 18: Default-ON ReLU^2 activation-sparse neuron-major (w2_col) MXFP4 FC2 toggle.
+ * Set SPARKLES_M5_SPARSE_FC2=0 to keep original row-major down_data/down_scale for A/B comparison. */
+inline bool m5_sparse_fc2_enabled() {
+    const char* env = std::getenv("SPARKLES_M5_SPARSE_FC2");
+    if (!env || env[0] == '\0') return true;
+    return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+             std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
+             std::strcmp(env, "OFF") == 0);
+}
+
 /* Zero-lcuda VmmSlab demand-paged KV helpers (implemented in m5_loader.cu). */
 bool     m5_vmm_ensure_kv_pages_mapped(M5Engine* eng, uint32_t min_pages, cudaStream_t zero_stream);
 bool     m5_vmm_ensure_session_kv_mapped(M5Engine* eng, uint32_t sess, uint32_t end_pos, cudaStream_t zero_stream);

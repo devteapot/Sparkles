@@ -37,10 +37,11 @@ struct M5ExpertWeights {
     const uint8_t* up_scale       = nullptr; /* [E, inter, latent/blk] (MXFP8/MXFP4/NVFP4) */
     const float*   up_scale_f32   = nullptr; /* [E, inter] (FP8_CHANNEL) or [E, ceil(inter/128), ceil(latent/128)] (FP8_BLOCK128) */
     const float*   up_scale2      = nullptr; /* [E] (NVFP4 scale_2 or FP8_TENSOR per-expert scale) or nullptr (1.0f) */
-    const void*    down_data      = nullptr; /* [E, latent, inter] or packed [E, latent, inter/2] */
-    const uint8_t* down_scale     = nullptr; /* [E, latent, inter/blk] */
+    const void*    down_data      = nullptr; /* [E, latent, inter] or packed [E, latent, inter/2] (or [E, inter, latent/2] if down_col_major) */
+    const uint8_t* down_scale     = nullptr; /* [E, latent, inter/blk] (or [E, inter/32, latent] if down_col_major) */
     const float*   down_scale_f32 = nullptr; /* [E, latent] or [E, ceil(latent/128), ceil(inter/128)] */
     const float*   down_scale2    = nullptr; /* [E] or nullptr */
+    bool           down_col_major = false;   /* True when MXFP4 down_data/down_scale are neuron-major (w2_col/s2_col) */
 };
 
 /* ============================================================================
@@ -512,6 +513,21 @@ void launch_m5_routed_experts(
     float* acc_scratch,              /* [T, latent_dim] FP32 */
     uint32_t T, uint32_t top_k,
     float clamp_val,
+    cudaStream_t stream);
+
+/* Load-time / test-time transpose of MXFP4 MoE FC2 weights & UE8M0 scales:
+ *   Row-major src_w [E, latent_dim, inter_dim/2], src_s [E, latent_dim, inter_dim/32]
+ *   -> Neuron-major dst_w [E, inter_dim, latent_dim/2] (byte b = low nibble d=2b, high nibble d=2b+1),
+ *                   dst_s [E, inter_dim/32, latent_dim].
+ * Identical byte counts (0 B extra permanent VRAM). Requires latent_dim % 64 == 0 && inter_dim % 64 == 0. */
+void launch_m5_transpose_mxfp4_down_to_col(
+    const uint8_t* src_w,
+    const uint8_t* src_s,
+    uint8_t* dst_w,
+    uint8_t* dst_s,
+    uint32_t n_experts,
+    uint32_t latent_dim,
+    uint32_t inter_dim,
     cudaStream_t stream);
 
 } /* namespace m5 */
