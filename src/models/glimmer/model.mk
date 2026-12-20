@@ -21,6 +21,8 @@ GLIMMER_HOST_HEADERS := \
 
 GLIMMER_KERNEL_HEADERS := \
 	src/core/sm121_primitives.cuh \
+	src/core/sm121_nvfp4_prefill.cuh \
+	src/core/lm_head_q2.cuh \
 	$(GLIMMER_DIR)/glimmer_config.h \
 	$(GLIMMER_DIR)/glimmer_kernels.h \
 	$(GLIMMER_DIR)/glimmer_common.cuh
