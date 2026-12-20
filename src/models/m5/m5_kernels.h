@@ -25,6 +25,11 @@ struct M5LinearWeight {
     const uint8_t* scale     = nullptr; /* UE8M0 [rows, cols/32] (MXFP8/MXFP4) or E4M3 [rows, cols/16] (NVFP4) */
     const float*   scale_f32 = nullptr; /* FP32 [rows] (FP8_CHANNEL) or [ceil(rows/128), ceil(cols/128)] (FP8_BLOCK128) */
     float          scale2    = 1.0f;    /* Per-tensor FP32 scale for NVFP4 (scale_2) or FP8_TENSOR */
+    /* Wave 20.1: Optional dual-resident MXFP8 companion used ONLY on compute-bound prefill (T >= 64, K % 128 == 0)
+     * so bandwidth-bound decode/verify (T < 64) runs pure NVFP4 with 0 MB/step bandwidth tax while prefill &
+     * prompt-logprob fidelity retain full MXFP8 precision on sensitive stem/tail Dense MLPs and gdp_out_proj. */
+    const void*    prefill_mxfp8_data  = nullptr; /* Optional E4M3 [rows, cols] for T >= 64 prefill */
+    const uint8_t* prefill_mxfp8_scale = nullptr; /* Optional UE8M0 [rows, cols/32] for T >= 64 prefill */
 };
 
 /* Descriptor for stacked 512-expert routed weights [E, out, in]. */

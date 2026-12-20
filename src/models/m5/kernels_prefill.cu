@@ -9003,13 +9003,21 @@ bool run_bf16_lt_gemm_locked(
 
 bool try_launch_linear_bf16_prefill_tc(
     const __nv_bfloat16* X,
-    const M5LinearWeight& W,
+    const M5LinearWeight& W_in,
     __nv_bfloat16* Y,
     uint32_t T,
     bool accumulate,
     cudaStream_t stream,
     float relu2_clamp)
 {
+    M5LinearWeight W = W_in;
+    if (T >= 64u && W.format == M5_WEIGHT_NVFP4 &&
+        W.prefill_mxfp8_data != nullptr && W.prefill_mxfp8_scale != nullptr &&
+        (W.cols & 127u) == 0u) {
+        W.format = M5_WEIGHT_MXFP8;
+        W.data   = W.prefill_mxfp8_data;
+        W.scale  = W.prefill_mxfp8_scale;
+    }
     if (T < 8u || W.rows < 16u || W.cols < 32u || !X || !W.data || !Y) return false;
     if (M5PrefillState::is_stream_capturing(stream)) return false;
     if ((((uintptr_t)X | (uintptr_t)W.data | (uintptr_t)Y) & 15u) != 0u) return false;

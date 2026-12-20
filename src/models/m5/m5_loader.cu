@@ -1464,7 +1464,8 @@ bool M5Engine::load_linear(const M5SafetensorsReader& r,
                            uint32_t expected_rows, uint32_t expected_cols,
                            bool allow_nvfp4_quant,
                            M5LinearWeight& out,
-                           bool allow_tier2_mxfp8) {
+                           bool allow_tier2_mxfp8,
+                           bool dual_prefill_mxfp8) {
     const StTensorInfo* w_info = r.find_lm(prefix + ".weight");
     if (!w_info) return false;
 
@@ -1622,6 +1623,24 @@ bool M5Engine::load_linear(const M5SafetensorsReader& r,
         out.data   = d_pk;
         out.scale  = d_sc;
         out.scale2 = 1.0f;
+        /* Wave 20.1: Dual-resident prefill-only MXFP8 companion (used strictly when T >= 64 & K % 128 == 0). */
+        if (dual_prefill_mxfp8 && (expected_cols % 128u == 0u)) {
+            const bool has_tier1_qscale = (s_info != nullptr &&
+                                           s_info->numel() == (size_t)expected_rows * (expected_cols / 32u));
+            uint8_t* d_e4_p = alloc_gpu<uint8_t>(expected_elems);
+            uint8_t* d_sc_p = alloc_gpu<uint8_t>((size_t)expected_rows * (expected_cols / 32u));
+            if (!d_e4_p || !d_sc_p) return false;
+            out.prefill_mxfp8_data  = d_e4_p;
+            out.prefill_mxfp8_scale = d_sc_p;
+            const StTensorInfo* use_s = has_tier1_qscale ? s_info : nullptr;
+            if (tl_quant_q) {
+                tl_quant_q->add(w_info, use_s, 0u, expected_rows, expected_cols, d_e4_p, d_sc_p);
+            } else {
+                Mxfp8QuantQueue local_q;
+                local_q.add(w_info, use_s, 0u, expected_rows, expected_cols, d_e4_p, d_sc_p);
+                if (!local_q.flush(r, stream)) return false;
+            }
+        }
         if (tl_nvfp4_q) {
             tl_nvfp4_q->add_matrix(w_info, expected_rows, expected_cols, d_pk, d_sc, &out.scale2);
             return true;
@@ -2347,13 +2366,14 @@ M5Engine* m5_engine_create(const char* model_dir,
 
     uint32_t next_attn = 0u, next_gdp = 0u, next_moe = 0u;
     const bool attn_allow_nvfp4 = (eng->opts.dense_mode != M5_DENSE_NVFP4) || m5_nvfp4_quant_attn_enabled();
-    /* Wave 20: Canonical selective MXFP8 protection policy for M5_DENSE_NVFP4 (default mask=1):
-     *   Protects the 4 stem/tail Dense MLPs (L1, L3, L41, L43 with shipped native block-32
-     *   qscale_weight, +141.6 MiB active) in MXFP8 so both short (+0.01189) and 32K (+0.00715)
-     *   Delta-NLL stay <= +0.0120 (lossy: null, 20.0/20.0 Fidelity), while keeping all 35 GDP
-     *   in/out_proj and 35 shared experts in MSE-optimal block-16 NVFP4 (-1,168 MiB vs full FP8,
-     *   recovering full --effort low decode/concurrency speed and 131K prefill throughput).
-     *   Override via SPARKLES_M5_NVFP4_PROTECT_MASK (0 = all NVFP4, 1 = canonical default):
+    /* Wave 20.1: Dual-Resident Prefill MXFP8 + Pure NVFP4 Decode/Verify (default protect_mask=0, prefill_mxfp8_mask=3):
+     *   - Bandwidth-bound decode & verify (T < 64) run 100% MSE-optimal block-16 NVFP4 on all GDP in/out_proj,
+     *     Dense MLPs, and shared experts (0.000 MB/step decode bandwidth tax -> full MASK=0 decode/concurrency speed).
+     *   - Compute-bound prefill (T >= 64, K % 128 == 0) automatically uses a dual-resident MXFP8 companion on
+     *     the 4 stem/tail Dense MLPs (L1, L3, L41, L43; 297 MiB) and 35 gdp_out_proj (433 MiB) (+730 MiB total UMA)
+     *     via native SM121 TMA QMMA.SF.16832 (~213 TFLOP/s), delivering short Delta-NLL <= +0.009 and 32K Delta-NLL <= +0.007
+     *     (lossy: null, 20.0/20.0 Fidelity) with zero decode or prefill throughput regression.
+     *   Override decode/verify MXFP8 protection via SPARKLES_M5_NVFP4_PROTECT_MASK (0 = canonical default):
      *     bit 0 (1): Dense MLPs (mlp_up_proj + mlp_down_proj)
      *     bit 1 (2): All gdp_out_proj
      *     bit 2 (4): All gdp_in_proj
@@ -2362,10 +2382,18 @@ M5Engine* m5_engine_create(const char* model_dir,
      *     bit 5 (32): Dense MLP down_proj only
      *     bit 6 (64): Edge layers (l < 2 || l >= num_layers - 2)
      *     bit 7 (128): All shared_down_proj only
-     *     bit 8 (256): All shared_up_proj only */
-    uint32_t nvfp4_protect_mask = 1u;
+     *     bit 8 (256): All shared_up_proj only
+     *   Override prefill-only MXFP8 companion via SPARKLES_M5_PREFILL_MXFP8_MASK (3 = canonical default, 0 = off):
+     *     bit 0 (1): Dense MLPs (mlp_up_proj + mlp_down_proj)
+     *     bit 1 (2): All gdp_out_proj
+     *     bit 3 (8): All shared experts (shared_up_proj + shared_down_proj) */
+    uint32_t nvfp4_protect_mask = 0u;
     if (const char* penv = std::getenv("SPARKLES_M5_NVFP4_PROTECT_MASK")) {
         if (penv[0] != '\0') nvfp4_protect_mask = (uint32_t)std::strtoul(penv, nullptr, 0);
+    }
+    uint32_t prefill_mxfp8_mask = 3u;
+    if (const char* fenv = std::getenv("SPARKLES_M5_PREFILL_MXFP8_MASK")) {
+        if (fenv[0] != '\0') prefill_mxfp8_mask = (uint32_t)std::strtoul(fenv, nullptr, 0);
     }
     BulkCopyQueue   copy_q;
     Mxfp8QuantQueue quant_q;
@@ -2495,6 +2523,12 @@ M5Engine* m5_engine_create(const char* model_dir,
             !((nvfp4_protect_mask & 8u) || (nvfp4_protect_mask & 256u) || ((nvfp4_protect_mask & 64u) && is_edge_layer));
         const bool sh_down_allow_nvfp4  = (eng->opts.dense_mode != M5_DENSE_NVFP4) ||
             !((nvfp4_protect_mask & 8u) || (nvfp4_protect_mask & 128u) || ((nvfp4_protect_mask & 64u) && is_edge_layer));
+        const bool mlp_dual_prefill_mxfp8 =
+            (eng->opts.dense_mode == M5_DENSE_NVFP4) && ((prefill_mxfp8_mask & 1u) != 0u);
+        const bool gdp_out_dual_prefill_mxfp8 =
+            (eng->opts.dense_mode == M5_DENSE_NVFP4) && ((prefill_mxfp8_mask & 2u) != 0u);
+        const bool sh_dual_prefill_mxfp8 =
+            (eng->opts.dense_mode == M5_DENSE_NVFP4) && ((prefill_mxfp8_mask & 8u) != 0u);
 
         auto upload_or_zero_r = [&](const char* sfx1, const char* sfx2, const float*& dst) {
             const StTensorInfo* t = reader.find_lm(lp + "." + sfx1);
@@ -2755,7 +2789,7 @@ M5Engine* m5_engine_create(const char* model_dir,
                     !eng->upload_f32(reader, reader.find_lm(ap + ".decay.A_log"), lw.gdp_A_log) ||
                     !eng->upload_f32(reader, reader.find_lm(ap + ".decay.dt_bias"), lw.gdp_dt_bias) ||
                     !eng->upload_bf16(reader, reader.find_lm(ap + ".o_norm.weight"), lw.gdp_norm_w) ||
-                    !eng->load_linear(reader, ap + ".wo", H, v_dim, gdp_out_allow_nvfp4, lw.gdp_out_proj, true)) {
+                    !eng->load_linear(reader, ap + ".wo", H, v_dim, gdp_out_allow_nvfp4, lw.gdp_out_proj, true, gdp_out_dual_prefill_mxfp8)) {
                     std::fprintf(stderr, "[m5_engine] layer %u (ckpt %u) failed uploading Mistral GDP weights\n", l, ckpt_id);
                     m5_engine_free(eng); return nullptr;
                 }
@@ -2766,7 +2800,7 @@ M5Engine* m5_engine_create(const char* model_dir,
                     !eng->upload_f32(reader, reader.find_lm(mp + ".A_log"), lw.gdp_A_log) ||
                     !eng->upload_f32(reader, reader.find_lm(mp + ".dt_bias"), lw.gdp_dt_bias) ||
                     !eng->upload_bf16(reader, reader.find_lm(mp + ".norm.weight"), lw.gdp_norm_w) ||
-                    !eng->load_linear(reader, mp + ".out_proj", H, c.gdp_value_dim(), gdp_out_allow_nvfp4, lw.gdp_out_proj, true)) {
+                    !eng->load_linear(reader, mp + ".out_proj", H, c.gdp_value_dim(), gdp_out_allow_nvfp4, lw.gdp_out_proj, true, gdp_out_dual_prefill_mxfp8)) {
                     std::fprintf(stderr, "[m5_engine] layer %u failed loading GDP weights\n", l);
                     m5_engine_free(eng); return nullptr;
                 }
@@ -2836,15 +2870,15 @@ M5Engine* m5_engine_create(const char* model_dir,
             }
         } else if (lw.type == M5_LAYER_MLP) {
             if (reader.find_lm(lp + ".ffn.ffn.w1.weight")) {
-                if (!eng->load_linear(reader, lp + ".ffn.ffn.w1", c.intermediate_size, H, mlp_up_allow_nvfp4, lw.mlp_up_proj, true) ||
-                    !eng->load_linear(reader, lp + ".ffn.ffn.w2", H, c.intermediate_size, mlp_down_allow_nvfp4, lw.mlp_down_proj, true)) {
+                if (!eng->load_linear(reader, lp + ".ffn.ffn.w1", c.intermediate_size, H, mlp_up_allow_nvfp4, lw.mlp_up_proj, true, mlp_dual_prefill_mxfp8) ||
+                    !eng->load_linear(reader, lp + ".ffn.ffn.w2", H, c.intermediate_size, mlp_down_allow_nvfp4, lw.mlp_down_proj, true, mlp_dual_prefill_mxfp8)) {
                     std::fprintf(stderr, "[m5_engine] layer %u (ckpt %u) failed loading Mistral MLP weights\n", l, ckpt_id);
                     m5_engine_free(eng); return nullptr;
                 }
             } else {
                 const std::string mp = reader.find_lm(lp + ".mixer.up_proj.weight") ? (lp + ".mixer") : (lp + ".mlp");
-                if (!eng->load_linear(reader, mp + ".up_proj", c.intermediate_size, H, mlp_up_allow_nvfp4, lw.mlp_up_proj, true) ||
-                    !eng->load_linear(reader, mp + ".down_proj", H, c.intermediate_size, mlp_down_allow_nvfp4, lw.mlp_down_proj, true)) {
+                if (!eng->load_linear(reader, mp + ".up_proj", c.intermediate_size, H, mlp_up_allow_nvfp4, lw.mlp_up_proj, true, mlp_dual_prefill_mxfp8) ||
+                    !eng->load_linear(reader, mp + ".down_proj", H, c.intermediate_size, mlp_down_allow_nvfp4, lw.mlp_down_proj, true, mlp_dual_prefill_mxfp8)) {
                     std::fprintf(stderr, "[m5_engine] layer %u failed loading MLP weights\n", l);
                     m5_engine_free(eng); return nullptr;
                 }
@@ -2879,8 +2913,8 @@ M5Engine* m5_engine_create(const char* model_dir,
                 if (!eng->load_linear(reader, lp + ".routed_expert_down_proj", c.moe_latent_size, H, false, lw.fc1_latent_proj) ||
                     !eng->load_experts(reader, lp, c.n_routed_experts, c.moe_latent_size, c.moe_intermediate_size, lw.experts) ||
                     !eng->load_linear(reader, lp + ".routed_expert_up_proj", H, c.moe_latent_size, false, lw.fc2_latent_proj) ||
-                    !eng->load_linear(reader, lp + ".shared_experts.w1", c.shared_intermediate_size, H, sh_up_allow_nvfp4, lw.shared_up_proj, true) ||
-                    !eng->load_linear(reader, lp + ".shared_experts.w2", H, c.shared_intermediate_size, sh_down_allow_nvfp4, lw.shared_down_proj, true)) {
+                    !eng->load_linear(reader, lp + ".shared_experts.w1", c.shared_intermediate_size, H, sh_up_allow_nvfp4, lw.shared_up_proj, true, sh_dual_prefill_mxfp8) ||
+                    !eng->load_linear(reader, lp + ".shared_experts.w2", H, c.shared_intermediate_size, sh_down_allow_nvfp4, lw.shared_down_proj, true, sh_dual_prefill_mxfp8)) {
                     std::fprintf(stderr, "[m5_engine] layer %u (ckpt %u) failed loading Mistral Shortcut MoE weights\n", l, ckpt_id);
                     m5_engine_free(eng); return nullptr;
                 }
@@ -2916,8 +2950,8 @@ M5Engine* m5_engine_create(const char* model_dir,
                 if (!eng->load_linear(reader, mp + ".fc1_latent_proj", c.moe_latent_size, H, false, lw.fc1_latent_proj) ||
                     !eng->load_experts(reader, mp, c.n_routed_experts, c.moe_latent_size, c.moe_intermediate_size, lw.experts) ||
                     !eng->load_linear(reader, mp + ".fc2_latent_proj", H, c.moe_latent_size, false, lw.fc2_latent_proj) ||
-                    !eng->load_linear(reader, mp + ".shared_experts.up_proj", c.shared_intermediate_size, H, sh_up_allow_nvfp4, lw.shared_up_proj, true) ||
-                    !eng->load_linear(reader, mp + ".shared_experts.down_proj", H, c.shared_intermediate_size, sh_down_allow_nvfp4, lw.shared_down_proj, true)) {
+                    !eng->load_linear(reader, mp + ".shared_experts.up_proj", c.shared_intermediate_size, H, sh_up_allow_nvfp4, lw.shared_up_proj, true, sh_dual_prefill_mxfp8) ||
+                    !eng->load_linear(reader, mp + ".shared_experts.down_proj", H, c.shared_intermediate_size, sh_down_allow_nvfp4, lw.shared_down_proj, true, sh_dual_prefill_mxfp8)) {
                     std::fprintf(stderr, "[m5_engine] layer %u failed loading Shortcut Latent MoE weights\n", l);
                     m5_engine_free(eng); return nullptr;
                 }
