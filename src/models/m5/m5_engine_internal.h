@@ -12,6 +12,7 @@
 #include "core/suffix_draft.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -956,6 +957,16 @@ bool m5_engine_forward_verify_batch(M5Engine* eng,
  * (implemented in m5_engine.cu using shared src/core/lm_head_q2.cuh). */
 bool m5_engine_init_lm_head_q2(M5Engine* eng);
 void m5_engine_destroy_lm_head_q2(M5Engine* eng);
+
+/* Wave 17A: Read-only view of eng->q2_lm_head warp-coalesced 16-row tile tables
+ * for zero-extra-VRAM split 196K/65K Q2 MTP draft head reuse. */
+struct M5Q2LmHeadView {
+    const uint32_t* codes = nullptr; /* [ceil(V/16) * 16, H / 16] warp-tiled, 32B aligned */
+    const __half2*  meta  = nullptr; /* [ceil(V/16) * 16, H / 32] warp-tiled, 32B aligned */
+    uint32_t        V     = 0u;
+    uint32_t        H     = 0u;
+};
+bool m5_engine_get_q2_lm_head_view(const M5Engine* eng, M5Q2LmHeadView* out);
 bool m5_engine_can_use_q2_greedy(const M5Engine* eng,
                                  float temperature,
                                  bool need_logprobs,
