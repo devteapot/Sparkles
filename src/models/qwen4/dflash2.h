@@ -38,10 +38,11 @@ static constexpr uint32_t DFLASH2_SPECIAL_START     = 248044u;
 static constexpr uint32_t DFLASH2_SPECIAL_END       = 248077u;
 static constexpr uint32_t DFLASH2_LEVIATHAN_MAX_K   = 20u;    /* Compact Top-Kd support for lossless Leviathan residual verify */
 
-/* Sparse 14-branch CUDA Conditional SWITCH bucket table covering T in [1..24] (fewer branches than 16!). */
-static constexpr uint32_t DFLASH2_TREE_SWITCH_BRANCHES = 14u;
+/* Sparse 15-branch CUDA Conditional SWITCH bucket table covering T in [1..24]
+ * (includes T=18 to eliminate the T=17 -> T=20 cliff). */
+static constexpr uint32_t DFLASH2_TREE_SWITCH_BRANCHES = 15u;
 static constexpr uint32_t DFLASH2_TREE_SWITCH_T[DFLASH2_TREE_SWITCH_BRANCHES] = {
-    1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 20u, 24u
+    1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 18u, 20u, 24u
 };
 
 #ifdef __CUDACC__
@@ -56,15 +57,15 @@ DF2_INLINE_HD uint32_t dflash2_tree_T_to_switch_branch(uint32_t T) {
     if (T <= 12u) return 9u;                       /* T=11..12 -> branch 9  (T=12) */
     if (T <= 14u) return 10u;                      /* T=13..14 -> branch 10 (T=14) */
     if (T <= 16u) return 11u;                      /* T=15..16 -> branch 11 (T=16) */
-    if (T <= 20u) return 12u;                      /* T=17..20 -> branch 12 (T=20) */
-    return 13u;                                    /* T=21..24 -> branch 13 (T=24) */
+    if (T <= 18u) return 12u;                      /* T=17..18 -> branch 12 (T=18) */
+    if (T <= 20u) return 13u;                      /* T=19..20 -> branch 13 (T=20) */
+    return 14u;                                    /* T=21..24 -> branch 14 (T=24) */
 }
 
 DF2_INLINE_HD uint32_t dflash2_tree_switch_branch_to_T(uint32_t br) {
     if (br < 8u)   return br + 1u;
-    if (br < 12u)  return 10u + ((br - 8u) << 1);
-    if (br == 12u) return 20u;
-    return DFLASH2_MAX_TREE;
+    if (br < 14u)  return 10u + ((br - 8u) << 1);  /* br=8..13 -> 10, 12, 14, 16, 18, 20 */
+    return DFLASH2_MAX_TREE;                       /* br=14    -> 24 */
 }
 
 /* Host-side calibrated GB10 batched B=2..4 round cost (ms) for kd in [0..14].
@@ -139,8 +140,9 @@ struct DFlash2LeviathanEnvConfig {
 
 bool                      dflash2_leviathan_shape_enabled();
 DFlash2LeviathanEnvConfig dflash2_get_leviathan_env_config();
-bool                      dflash2_cost_model_post24b();    /* SPARKLES_DF2_COST_MODEL (1=post-24B Q2 [default], 0=legacy) */
+bool                      dflash2_cost_model_post24b();    /* SPARKLES_DF2_COST_MODEL (1=measured GB10 VerBusy [default], 0=legacy) */
 bool                      dflash2_sampled_chain_enabled(); /* SPARKLES_DF2_SAMPLED_CHAIN (1=Step-2 sampled c1 [default], 0=off) */
+bool                      dflash2_single_damp_enabled();   /* SPARKLES_DF2_SINGLE_DAMP (1=single calibration damp [default], 0=legacy double) */
 
 /* Exact compact Top-Kd (Kd <= 20) draft proposal distribution for one draft slot (176 B/slot).
  * When k_eff == 0, target verification falls back to exact greedy point-mass q(x) = 1[x == dtok]. */
@@ -305,15 +307,17 @@ struct DFlash2TreeVerifyState {
     float    pred_exp_acc;                                   /* expected accepted draft tokens for online EWMA calibration */
     int32_t  rope_delta;                                     /* signed M-RoPE offset for target tree verify */
     uint32_t ignore_eos;                                     /* 1 = do not truncate speculative acceptance on EOS */
+    uint32_t tree_T_max_cap;                                 /* caller tree_T_max cap (0 = uncapped 24); gates Step-3 IF when <= 16 */
+    uint32_t is_linear_chain;                                /* 1 = unbranched linear chain (suffix burst or forkless tree) for GDN fast path */
 };
 
 struct DFlash2TreeSwitchInput {
     int32_t  anchor_token;
     uint32_t pos0;
-    uint32_t kd_max;                                         /* max tree depth (<= 7 for DFlash2, <= 15 for suffix burst) */
+    uint32_t kd_max;                                         /* max tree depth (<= 21 for 3-step DFlash2, <= 23 for suffix burst) */
     uint32_t tree_T_min;                                     /* min total verify rows (1 or 2) */
     uint32_t tree_T_max;                                     /* max total verify rows (<= DFLASH2_MAX_TREE) */
-    uint32_t suffix_kd;                                      /* 0 = DFlash2 tree, 1..15 = linear suffix burst */
+    uint32_t suffix_kd;                                      /* 0 = DFlash2 tree, 1..23 = linear suffix burst */
     uint32_t gdn_state_bf16;                                 /* 1 = calibrated BF16-GDN cost curve, 0 = FP32-GDN */
     float    prob_cal;                                       /* online EWMA calibration multiplier (<=0 -> 1.0) */
     int32_t  suffix_toks[DFLASH2_MAX_TREE - 1u];             /* suffix burst draft tokens [0..suffix_kd-1] */
@@ -590,6 +594,12 @@ bool dflash2_commit_taps_from_vst_and_prep(
 
 /* Launch captured 5-layer draft pass directly (when d_params was already populated on GPU). */
 bool dflash2_launch_draft_only(DFlash2State* st, cudaStream_t stream);
+
+/* Skip redundant overlapped DFlash2 draft when CPU suffix_index already has a confident match. */
+bool dflash2_launch_draft_only_if_needed(DFlash2State* st, bool skip_draft, cudaStream_t stream);
+
+/* Inform DFlash2 of caller's active tree_T_cap so Step-3 IF gate is skipped whenever T_cap <= 16. */
+void dflash2_set_tree_T_cap(DFlash2State* st, uint32_t T_cap);
 
 #if CUDART_VERSION >= 12080
 /* Head kernel for CUDA Conditional SWITCH verify graph: clamps recommended_kd, populates d_vst & d_ctrl, sets switch handle. */
