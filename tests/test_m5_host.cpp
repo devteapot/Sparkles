@@ -1999,6 +1999,252 @@ int test_m5_protocol_hardening(const std::string& tmp_dir) {
     return 0;
 }
 
+int test_m5_completion_bos_and_tool_arg_type_guard(const std::string& tmp_dir) {
+    const std::string tok_dir = tmp_dir + "/tekken_polish";
+    ::mkdir(tok_dir.c_str(), 0755);
+
+    std::string json = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1300,"version":"v15"},"special_tokens":[)";
+    json += R"({"rank":0,"token_str":"<unk>","is_control":true},)";
+    json += R"({"rank":1,"token_str":"<s>","is_control":true},)";
+    json += R"({"rank":2,"token_str":"</s>","is_control":true},)";
+    json += R"({"rank":3,"token_str":"[INST]","is_control":true},)";
+    json += R"({"rank":4,"token_str":"[/INST]","is_control":true},)";
+    json += R"({"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},)";
+    json += R"({"rank":32,"token_str":"[ARGS]","is_control":true},)";
+    json += R"({"rank":34,"token_str":"[THINK]","is_control":false},)";
+    json += R"({"rank":35,"token_str":"[/THINK]","is_control":false})";
+    json += R"(],"vocab":[)";
+
+    auto b64_enc = [](const std::string& in) -> std::string {
+        static const char* kTab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0u;
+        while (i < in.size()) {
+            uint32_t v = ((uint32_t)(uint8_t)in[i++]) << 16;
+            const bool has1 = (i < in.size());
+            if (has1) v |= ((uint32_t)(uint8_t)in[i++]) << 8;
+            const bool has2 = (i < in.size());
+            if (has2) v |= ((uint32_t)(uint8_t)in[i++]);
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back(has1 ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back(has2 ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
+
+    for (int b = 0; b < 256; ++b) {
+        if (b > 0) json += ",";
+        std::string s(1u, (char)b);
+        json += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+    }
+    json += "]}";
+    CHECK(write_text(tok_dir + "/tekken.json", json), "write polish tekken.json");
+
+    sparkles::M5Tokenizer tok;
+    CHECK(tok.load(tok_dir), "load polish tekken.json");
+
+    /* 1. format_m5_tool_arg_value_json primitive-looking string guard vs real JSON primitives */
+    {
+        const std::vector<std::pair<std::string, std::string>> string_cases = {
+            {"123",              R"("123")"},
+            {"true",             R"("true")"},
+            {"false",            R"("false")"},
+            {"null",             R"("null")"},
+            {"3.14",             R"("3.14")"},
+            {"{}",               R"("{}")"},
+            {"[]",               R"("[]")"},
+            {"hello \"world\"",  R"("hello \"world\"")"},
+            {"\"already\"",      R"("\"already\"")"},
+            {"café\n日本語",      "\"café\\n日本語\""},
+        };
+        for (const auto& sc : string_cases) {
+            /* Explicit string-typed overload (force_string=true) */
+            const std::string got_forced = sparkles::format_m5_tool_arg_value_json(sc.first, /*force_string=*/true);
+            CHECK(got_forced == sc.second, "force_string=true must keep primitive-looking string JSON-quoted");
+
+            /* JSON-quoted string passed through single-arg formatter (as from server preserve_json_strings=true) */
+            const std::string got_quoted = sparkles::format_m5_tool_arg_value_json(sc.second);
+            CHECK(got_quoted == sc.second, "JSON-quoted primitive-looking string must remain JSON-quoted");
+        }
+
+        /* Whitespace-padded raw strings looking like primitives must NOT be trimmed/coerced */
+        CHECK(sparkles::format_m5_tool_arg_value_json(" 123") == R"(" 123")", "leading-space number stays string");
+        CHECK(sparkles::format_m5_tool_arg_value_json("123 ") == R"("123 ")", "trailing-space number stays string");
+        CHECK(sparkles::format_m5_tool_arg_value_json(" true ") == R"(" true ")", "padded bool stays string");
+        CHECK(sparkles::format_m5_tool_arg_value_json("\nnull\n") == R"("\nnull\n")", "newline-padded null stays string");
+        CHECK(sparkles::format_m5_tool_arg_value_json(" {} ") == R"(" {} ")", "padded object stays string");
+        CHECK(sparkles::format_m5_tool_arg_value_json(" [] ") == R"(" [] ")", "padded array stays string");
+
+        /* Normal bare string with quotes/escapes/UTF-8 */
+        CHECK(sparkles::format_m5_tool_arg_value_json("hello \"world\"") == R"("hello \"world\"")",
+              "bare string with quotes must be escaped");
+        CHECK(sparkles::format_m5_tool_arg_value_json("café\t日本語") == "\"café\\t日本語\"",
+              "bare UTF-8 string with tab must be escaped with ensure_ascii=False");
+
+        /* Genuine non-string JSON values must stay unquoted primitives / containers */
+        CHECK(sparkles::format_m5_tool_arg_value_json("123") == "123", "real JSON int");
+        CHECK(sparkles::format_m5_tool_arg_value_json("3.14") == "3.14", "real JSON float");
+        CHECK(sparkles::format_m5_tool_arg_value_json("true") == "true", "real JSON true");
+        CHECK(sparkles::format_m5_tool_arg_value_json("false") == "false", "real JSON false");
+        CHECK(sparkles::format_m5_tool_arg_value_json("null") == "null", "real JSON null");
+        CHECK(sparkles::format_m5_tool_arg_value_json("{}") == "{}", "real JSON empty object");
+        CHECK(sparkles::format_m5_tool_arg_value_json("[]") == "[]", "real JSON empty array");
+        CHECK(sparkles::format_m5_tool_arg_value_json(R"({"a":1,"b":[2,3]})") == R"({"a": 1, "b": [2, 3]})",
+              "real JSON nested object/array canonical spacing");
+    }
+
+    /* 2. End-to-end ToolReplayCache-miss apply_chat_template replay with OpenAI JSON args */
+    {
+        const std::string openai_args_json =
+            R"({"s_num":"123","s_true":"true","s_false":"false","s_null":"null","s_pi":"3.14","s_obj":"{}","s_arr":"[]","s_quotes":"hello \"world\"","s_inner_q":"\"already\"","s_utf8":"café\n日本語","n_int":123,"n_pi":3.14,"b_true":true,"b_false":false,"v_null":null,"v_obj":{"k":1},"v_arr":[1,2]})";
+        sparkles::JsonValue args_obj;
+        CHECK(sparkles::JsonParser::parse(openai_args_json, args_obj) && args_obj.is_object(),
+              "parse synthetic OpenAI tool arguments object");
+
+        sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Call tool";
+        sparkles::ChatMessage a1{}; a1.role = "assistant";
+        sparkles::ChatToolCall tc{};
+        tc.id   = "call_miss_0";
+        tc.name = "typed_echo";
+        /* Mirror sparkles_server.cpp preserve_json_strings=true for M5 on ToolReplayCache miss */
+        for (const auto& k : args_obj.obj_keys) {
+            const auto it = args_obj.obj.find(k);
+            CHECK(it != args_obj.obj.end(), "missing obj key");
+            tc.arguments.emplace_back(k, it->second.to_json(/*python_spacing=*/true));
+        }
+        a1.tool_calls = {tc};
+
+        sparkles::ChatTemplateOptions no_think{};
+        no_think.enable_thinking = 0;
+        const auto rc = tok.apply_chat_template({u1, a1}, no_think);
+
+        /* Extract decoded [ARGS] payload */
+        std::string args_payload;
+        for (size_t i = 0u; i < rc.token_ids.size(); ++i) {
+            if (rc.token_ids[i] == tok.id_args) {
+                std::vector<int32_t> span;
+                for (size_t j = i + 1u; j < rc.token_ids.size(); ++j) {
+                    if (rc.token_ids[j] == tok.id_tool_calls || rc.token_ids[j] == tok.id_eos) break;
+                    span.push_back(rc.token_ids[j]);
+                }
+                args_payload = tok.decode(span, false);
+                break;
+            }
+        }
+        sparkles::JsonValue replayed;
+        CHECK(sparkles::JsonParser::parse(args_payload, replayed) && replayed.is_object(),
+              "replayed [ARGS] payload must parse as valid JSON object");
+
+        auto check_str = [&](const char* key, const std::string& exp) -> bool {
+            const auto* v = replayed.get(key);
+            return v && v->is_string() && v->sval == exp;
+        };
+        CHECK(check_str("s_num", "123"),               "s_num must remain JSON string \"123\"");
+        CHECK(check_str("s_true", "true"),             "s_true must remain JSON string \"true\"");
+        CHECK(check_str("s_false", "false"),           "s_false must remain JSON string \"false\"");
+        CHECK(check_str("s_null", "null"),             "s_null must remain JSON string \"null\"");
+        CHECK(check_str("s_pi", "3.14"),               "s_pi must remain JSON string \"3.14\"");
+        CHECK(check_str("s_obj", "{}"),                "s_obj must remain JSON string \"{}\"");
+        CHECK(check_str("s_arr", "[]"),                "s_arr must remain JSON string \"[]\"");
+        CHECK(check_str("s_quotes", "hello \"world\""),"s_quotes must preserve escaped quotes");
+        CHECK(check_str("s_inner_q", "\"already\""),   "s_inner_q must preserve literal surrounding quotes");
+        CHECK(check_str("s_utf8", "café\n日本語"),      "s_utf8 must preserve UTF-8 and newline");
+
+        const auto* n_int = replayed.get("n_int");
+        int64_t iv = 0;
+        CHECK(n_int && n_int->is_number() && n_int->try_int64(iv) && iv == 123, "n_int must remain JSON int 123");
+        const auto* n_pi = replayed.get("n_pi");
+        double dv = 0.0;
+        CHECK(n_pi && n_pi->is_number() && n_pi->try_double(dv) && std::fabs(dv - 3.14) < 1e-9,
+              "n_pi must remain JSON float 3.14");
+        const auto* b_true = replayed.get("b_true");
+        CHECK(b_true && b_true->is_bool() && b_true->bval == true, "b_true must remain JSON true");
+        const auto* b_false = replayed.get("b_false");
+        CHECK(b_false && b_false->is_bool() && b_false->bval == false, "b_false must remain JSON false");
+        const auto* v_null = replayed.get("v_null");
+        CHECK(v_null && v_null->is_null(), "v_null must remain JSON null");
+        const auto* v_obj = replayed.get("v_obj");
+        int64_t kv = 0;
+        CHECK(v_obj && v_obj->is_object() && v_obj->get("k") && v_obj->get("k")->try_int64(kv) && kv == 1,
+              "v_obj must remain JSON object");
+        const auto* v_arr = replayed.get("v_arr");
+        CHECK(v_arr && v_arr->is_array() && v_arr->arr.size() == 2u, "v_arr must remain JSON array");
+    }
+
+    /* 3. M5 raw-string /v1/completions BOS prepending (encode_completion_bounded) */
+    {
+        const std::string raw = "Hello, world!";
+        const auto raw_no_bos = tok.encode(raw, /*allow_special=*/false);
+        const auto raw_allow_sp = tok.encode(raw, /*allow_special=*/true);
+        CHECK(!raw_no_bos.empty() && raw_no_bos.front() != tok.id_bos,
+              "low-level encode(raw, false) must NOT prepend BOS");
+        CHECK(raw_allow_sp == raw_no_bos,
+              "low-level encode(raw, true) without <s> must NOT prepend BOS");
+
+        /* 3a. Normal raw string with add_bos=true -> [id_bos, ...raw_no_bos] */
+        std::vector<int32_t> comp_bos;
+        CHECK(tok.encode_completion_bounded(raw, /*add_bos=*/true, 0u, comp_bos),
+              "encode_completion_bounded(raw, add_bos=true) failed");
+        CHECK(comp_bos.size() == raw_no_bos.size() + 1u && comp_bos.front() == tok.id_bos,
+              "normal raw completion prompt must prepend single BOS <s>");
+        CHECK(std::equal(raw_no_bos.begin(), raw_no_bos.end(), comp_bos.begin() + 1),
+              "completion payload tokens after BOS must match encode(raw, false)");
+
+        /* 3b. Prompt already starting with "<s>" -> single BOS (no double-BOS!) */
+        std::vector<int32_t> comp_prefixed;
+        CHECK(tok.encode_completion_bounded("<s>" + raw, /*add_bos=*/true, 0u, comp_prefixed),
+              "encode_completion_bounded(\"<s>\" + raw, add_bos=true) failed");
+        CHECK(comp_prefixed == comp_bos,
+              "prompt already starting with <s> must emit single BOS without double-BOS");
+
+        /* 3c. Bare "<s>" -> single [id_bos] */
+        std::vector<int32_t> comp_only_bos;
+        CHECK(tok.encode_completion_bounded("<s>", /*add_bos=*/true, 0u, comp_only_bos),
+              "encode_completion_bounded(\"<s>\", add_bos=true) failed");
+        CHECK(comp_only_bos.size() == 1u && comp_only_bos[0] == tok.id_bos,
+              "bare \"<s>\" prompt must emit single BOS token");
+
+        /* 3d. Double "<s><s>Hello" -> single leading BOS, second "<s>" encoded as literal text */
+        std::vector<int32_t> comp_double_str;
+        CHECK(tok.encode_completion_bounded("<s><s>Hello", /*add_bos=*/true, 0u, comp_double_str),
+              "encode_completion_bounded(\"<s><s>Hello\", add_bos=true) failed");
+        CHECK(comp_double_str.size() >= 2u && comp_double_str[0] == tok.id_bos &&
+              comp_double_str[1] != tok.id_bos,
+              "leading <s> must be consumed at most once (no double-BOS)");
+
+        /* 3e. Empty string -> empty token vector (preserves HTTP 400 empty-prompt semantics) */
+        std::vector<int32_t> comp_empty_bos;
+        CHECK(tok.encode_completion_bounded("", /*add_bos=*/true, 0u, comp_empty_bos) && comp_empty_bos.empty(),
+              "empty string with add_bos=true must produce empty tokens");
+        std::vector<int32_t> comp_empty_no_bos;
+        CHECK(tok.encode_completion_bounded("", /*add_bos=*/false, 0u, comp_empty_no_bos) && comp_empty_no_bos.empty(),
+              "empty string with add_bos=false must produce empty tokens");
+
+        /* 3f. add_bos=false -> identical to encode(..., false) (no BOS prepended) */
+        std::vector<int32_t> comp_no_bos;
+        CHECK(tok.encode_completion_bounded(raw, /*add_bos=*/false, 0u, comp_no_bos) &&
+              comp_no_bos == raw_no_bos,
+              "add_bos=false must match encode(raw, false) without BOS");
+        std::vector<int32_t> comp_no_bos_s;
+        CHECK(tok.encode_completion_bounded("<s>" + raw, /*add_bos=*/false, 0u, comp_no_bos_s) &&
+              comp_no_bos_s == tok.encode("<s>" + raw, false),
+              "add_bos=false on \"<s>...\" must encode literally without special BOS");
+
+        /* 3g. max_tokens enforcement inclusive of prepended BOS */
+        std::vector<int32_t> cap_exact;
+        CHECK(tok.encode_completion_bounded(raw, /*add_bos=*/true, comp_bos.size(), cap_exact) &&
+              cap_exact == comp_bos,
+              "encode_completion_bounded must succeed at exact max_tokens cap inclusive of BOS");
+        std::vector<int32_t> cap_short;
+        CHECK(!tok.encode_completion_bounded(raw, /*add_bos=*/true, comp_bos.size() - 1u, cap_short),
+              "encode_completion_bounded must fail when BOS + payload exceeds max_tokens");
+    }
+
+    std::printf("[PASS] M5 raw-string completion BOS prepending & tool-arg primitive-string guard\n");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -2020,6 +2266,7 @@ int main() {
     if (rc == 0 && test_fp64_m5_math_invariants() != 0)               rc = 1;
     if (rc == 0 && test_m5_svec_validation_and_wide_residual_math(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_m5_protocol_hardening(tmp_dir) != 0)          rc = 1;
+    if (rc == 0 && test_m5_completion_bos_and_tool_arg_type_guard(tmp_dir) != 0) rc = 1;
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

@@ -2168,7 +2168,8 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
                                        std::vector<ChatToolCall>& out,
                                        size_t& total_text_bytes,
                                        size_t max_prompt_bytes,
-                                       std::string& err) {
+                                       std::string& err,
+                                       bool preserve_json_strings = false) {
     if (!tcv || tcv->is_null()) return true;
     if (!tcv->is_array()) {
         err = "'tool_calls' must be an array";
@@ -2249,7 +2250,7 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
             }
             const size_t val_budget = (max_prompt_bytes - total_text_bytes) - k.size();
             std::string val_s;
-            if (v.is_string()) {
+            if (v.is_string() && !preserve_json_strings) {
                 if (v.sval.size() > val_budget) {
                     err = "Prompt byte length exceeds context limit";
                     return false;
@@ -2475,8 +2476,13 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
             }
         }
         if (role == "assistant") {
+            /* Mistral V15 [ARGS] replays JSON objects; preserve JSON string quoting on
+             * ToolReplayCache misses so string values like "123", "true", "false", "null",
+             * "3.14", "{}", "[]" are never unquoted into JSON primitives/containers. */
+            const bool preserve_json_strings = (ctx.backend->caps().model_arch == "m5");
             if (!parse_assistant_tool_calls(mv.get("tool_calls"), ctx.tool_cache, m.tool_calls,
-                                            total_text_bytes, max_prompt_bytes, err)) {
+                                            total_text_bytes, max_prompt_bytes, err,
+                                            preserve_json_strings)) {
                 return false;
             }
         }
@@ -2999,6 +3005,17 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
         return;
     }
 
+    bool add_special_tokens = true;
+    if (const JsonValue* asv = body.get("add_special_tokens")) {
+        if (!asv->is_null()) {
+            if (!asv->is_bool()) {
+                send_error(fd, 400, "Bad Request", "Field 'add_special_tokens' must be a boolean");
+                return;
+            }
+            add_special_tokens = asv->bval;
+        }
+    }
+
     const uint32_t max_ctx = ctx.backend->caps().max_ctx;
     const uint32_t vocab_sz = ctx.tokenizer->vocab_size();
     RequestSpec spec{};
@@ -3009,7 +3026,25 @@ static void handle_completions(int fd, const HttpRequest& req, const ServerConte
             send_error(fd, 400, "Bad Request", "Prompt byte length exceeds context limit");
             return;
         }
-        if (!ctx.tokenizer->encode_bounded(prompt_str, false, (size_t)max_ctx - 1u, spec.prompt_tokens)) {
+        std::string_view encode_sv = prompt_str;
+        /* Mistral 5 (Tekken V15) raw-string /v1/completions parity with vLLM / SparkChonk:
+         * prepend BOS <s> unless add_special_tokens=false or prompt is empty; consume a
+         * single leading literal "<s>" when present to avoid double-BOS. */
+        if (add_special_tokens && !prompt_str.empty() && ctx.backend->caps().model_arch == "m5") {
+            const std::vector<int32_t> bos_toks = ctx.tokenizer->encode("<s>", true);
+            if (bos_toks.size() == 1u && ctx.tokenizer->is_special_token(bos_toks[0])) {
+                if (max_ctx <= 1u) {
+                    send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
+                    return;
+                }
+                spec.prompt_tokens.push_back(bos_toks[0]);
+                if (encode_sv.size() >= 3u && std::memcmp(encode_sv.data(), "<s>", 3u) == 0) {
+                    encode_sv.remove_prefix(3u);
+                }
+            }
+        }
+        if (!encode_sv.empty() &&
+            !ctx.tokenizer->encode_bounded(encode_sv, false, (size_t)max_ctx - 1u, spec.prompt_tokens)) {
             send_error(fd, 400, "Bad Request", "Prompt exceeds max_ctx");
             return;
         }

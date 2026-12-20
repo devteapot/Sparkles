@@ -299,22 +299,6 @@ void append_framed_segment(std::string& dst, char tag, std::string_view payload)
     dst.push_back(';');
 }
 
-/* Normalize a single tool-call argument value for Mistral V15 [ARGS] JSON replay.
- * - Valid RFC 8259 JSON values (objects, arrays, numbers, booleans, null, or already-quoted
- *   JSON string literals) are canonicalized with Python json.dumps(..., ensure_ascii=False)
- *   spacing (", " / ": "), full control-character escaping (\b,\f,\n,\r,\t,\u00xx), and
- *   unescaped non-ASCII UTF-8.
- * - Malformed, truncated, or bare unquoted non-JSON strings (including raw string values
- *   populated by OpenAI/Anthropic protocol adapters) are safely quoted via json_escape()
- *   so [ARGS] never emits broken unescaped JSON. */
-std::string format_m5_tool_arg_value_json(std::string_view raw_val) {
-    JsonValue parsed;
-    if (JsonParser::parse(raw_val, parsed)) {
-        return parsed.to_json(/*python_spacing=*/true);
-    }
-    return json_escape(raw_val);
-}
-
 /* Format a raw cached/override [ARGS] payload for Mistral V15 tool-call replay.
  * - If raw_override is already valid RFC 8259 JSON (e.g. from ToolReplayCache), preserve it
  *   verbatim to keep exact token-level KV prefix-cache alignment.
@@ -906,6 +890,38 @@ private:
 
 } /* anonymous namespace */
 
+/* Normalize a single tool-call argument value for Mistral V15 [ARGS] JSON replay.
+ * - Exact RFC 8259 JSON values without leading/trailing whitespace (already-quoted JSON
+ *   string literals such as "\"123\""/"\"true\""/"\"{}\"", objects, arrays, numbers,
+ *   booleans, null) are canonicalized with Python json.dumps(..., ensure_ascii=False)
+ *   spacing (", " / ": "), full control-character escaping (\b,\f,\n,\r,\t,\u00xx), and
+ *   unescaped non-ASCII UTF-8.
+ * - Whitespace-padded strings (e.g. " 123 ", "\ntrue\n", " {} ") are never trimmed or
+ *   coerced into JSON primitives; they stay safely JSON-quoted via json_escape().
+ * - Malformed, truncated, or bare unquoted non-JSON strings are safely quoted via
+ *   json_escape() so [ARGS] never emits broken unescaped JSON. */
+std::string format_m5_tool_arg_value_json(std::string_view raw_val) {
+    auto is_json_ws = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    if (!raw_val.empty() &&
+        !is_json_ws((unsigned char)raw_val.front()) &&
+        !is_json_ws((unsigned char)raw_val.back())) {
+        JsonValue parsed;
+        if (JsonParser::parse(raw_val, parsed)) {
+            return parsed.to_json(/*python_spacing=*/true);
+        }
+    }
+    return json_escape(raw_val);
+}
+
+std::string format_m5_tool_arg_value_json(std::string_view raw_val, bool force_string) {
+    if (force_string) {
+        return json_escape(raw_val);
+    }
+    return format_m5_tool_arg_value_json(raw_val);
+}
+
 /* ============================================================================
  * M5Tokenizer Implementation
  * ============================================================================ */
@@ -1434,6 +1450,24 @@ std::vector<int32_t> M5Tokenizer::encode(std::string_view text, bool allow_speci
     std::vector<int32_t> ids;
     encode_bounded(text, allow_special, 0u, ids);
     return ids;
+}
+
+bool M5Tokenizer::encode_completion_bounded(std::string_view text, bool add_bos,
+                                            size_t max_tokens, std::vector<int32_t>& out) const {
+    if (!loaded_) return false;
+    if (text.empty()) return true;
+    std::string_view payload = text;
+    if (add_bos && id_bos >= 0) {
+        if (out.empty() || out.front() != id_bos) {
+            if (max_tokens > 0u && out.size() >= max_tokens) return false;
+            out.push_back(id_bos);
+        }
+        if (payload.size() >= 3u && std::memcmp(payload.data(), "<s>", 3u) == 0) {
+            payload.remove_prefix(3u);
+        }
+        if (payload.empty()) return true;
+    }
+    return encode_bounded(payload, /*allow_special=*/false, max_tokens, out);
 }
 
 std::string M5Tokenizer::decode_token_bytes(int32_t token_id) const {
