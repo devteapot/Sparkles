@@ -7873,24 +7873,30 @@ uint32_t mtp_acquire_slot_lane(M5MtpModule* mtp, uint32_t sess) {
 
 bool mtp_ensure_lane_mapped(M5MtpModule* mtp, uint32_t lane, uint32_t end_rel_pos, cudaStream_t st) {
     if (!mtp || end_rel_pos == 0u) return true;
-    const uint32_t clamped = std::min(end_rel_pos, mtp->max_ctx);
-    const size_t   req_tok = (size_t)lane * mtp->max_ctx + clamped;
-    const size_t   kv_b    = req_tok * mtp->head_dim * (mtp->kv_fp8 ? 1u : 2u);
-    if (!mtp->k_slab.ensure_mapped(kv_b, st) || !mtp->v_slab.ensure_mapped(kv_b, st)) {
+    const uint32_t clamped  = std::min(end_rel_pos, mtp->max_ctx);
+    const size_t   base_tok = (size_t)lane * mtp->max_ctx;
+    const size_t   kv_bpt   = (size_t)mtp->head_dim * (mtp->kv_fp8 ? 1u : 2u);
+    if (!mtp->k_slab.ensure_range_mapped(base_tok * kv_bpt, (size_t)clamped * kv_bpt, st) ||
+        !mtp->v_slab.ensure_range_mapped(base_tok * kv_bpt, (size_t)clamped * kv_bpt, st)) {
         return false;
     }
     if (mtp->kv_fp8) {
-        const size_t sc_b = req_tok * (mtp->head_dim >> 5) * sizeof(float);
-        if (!mtp->k_scale_slab.ensure_mapped(sc_b, st) || !mtp->v_scale_slab.ensure_mapped(sc_b, st)) {
+        const size_t sc_bpt = (size_t)(mtp->head_dim >> 5) * sizeof(float);
+        if (!mtp->k_scale_slab.ensure_range_mapped(base_tok * sc_bpt, (size_t)clamped * sc_bpt, st) ||
+            !mtp->v_scale_slab.ensure_range_mapped(base_tok * sc_bpt, (size_t)clamped * sc_bpt, st)) {
             return false;
         }
     }
     if (mtp->has_indexer && mtp->idx_k_cache != nullptr) {
-        const size_t idx_b = req_tok * mtp->idx_head_dim * (mtp->idx_fp8 ? 1u : 2u);
-        if (!mtp->idx_k_slab.ensure_mapped(idx_b, st)) return false;
+        const size_t idx_bpt = (size_t)mtp->idx_head_dim * (mtp->idx_fp8 ? 1u : 2u);
+        if (!mtp->idx_k_slab.ensure_range_mapped(base_tok * idx_bpt, (size_t)clamped * idx_bpt, st)) {
+            return false;
+        }
         if (mtp->idx_fp8) {
-            const size_t idx_sc_b = req_tok * (mtp->idx_head_dim >> 5) * sizeof(float);
-            if (!mtp->idx_k_scale_slab.ensure_mapped(idx_sc_b, st)) return false;
+            const size_t idx_sc_bpt = (size_t)(mtp->idx_head_dim >> 5) * sizeof(float);
+            if (!mtp->idx_k_scale_slab.ensure_range_mapped(base_tok * idx_sc_bpt, (size_t)clamped * idx_sc_bpt, st)) {
+                return false;
+            }
         }
     }
     return true;
@@ -11299,6 +11305,34 @@ bool mtp_load_experts_fast(M5Engine* eng,
     out.up_scale   = d_up_sc;
     out.down_data  = d_dn_pk;
     out.down_scale = d_dn_sc;
+    if (!is_nvfp4 && m5_sparse_fc2_enabled() &&
+        (latent_dim & 63u) == 0u && (inter_dim & 63u) == 0u &&
+        latent_dim > 0u && inter_dim > 0u) {
+        uint8_t* d_dn_pk_col = mtp->alloc_gpu_on_device<uint8_t>((size_t)n_exp * dn_w_bytes, exp_dev);
+        uint8_t* d_dn_sc_col = mtp->alloc_gpu_on_device<uint8_t>((size_t)n_exp * dn_s_bytes, exp_dev);
+        if (d_dn_pk_col && d_dn_sc_col) {
+            if (exp_dev != 0) cudaSetDevice(exp_dev);
+            cudaStream_t tr_st = st;
+            cudaStream_t peer_st = nullptr;
+            if (exp_dev != 0 && cudaStreamCreateWithFlags(&peer_st, cudaStreamNonBlocking) == cudaSuccess) {
+                tr_st = peer_st;
+            }
+            sparkles::m5::launch_m5_transpose_mxfp4_down_to_col(
+                d_dn_pk, d_dn_sc, d_dn_pk_col, d_dn_sc_col,
+                n_exp, latent_dim, inter_dim, tr_st);
+            cudaStreamSynchronize(tr_st);
+            if (peer_st) cudaStreamDestroy(peer_st);
+            if (exp_dev != 0) cudaSetDevice(0);
+            out.down_data      = d_dn_pk_col;
+            out.down_scale     = d_dn_sc_col;
+            out.down_col_major = true;
+            mtp->free_gpu_if_owned(d_dn_pk);
+            mtp->free_gpu_if_owned(d_dn_sc);
+        } else {
+            if (d_dn_pk_col) mtp->free_gpu_if_owned(d_dn_pk_col);
+            if (d_dn_sc_col) mtp->free_gpu_if_owned(d_dn_sc_col);
+        }
+    }
     if (is_nvfp4) {
         float* d_us2 = mtp->alloc_gpu_on_device<float>(n_exp, exp_dev);
         float* d_ds2 = mtp->alloc_gpu_on_device<float>(n_exp, exp_dev);

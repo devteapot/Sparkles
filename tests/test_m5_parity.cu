@@ -14,6 +14,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -534,9 +535,265 @@ static int run_all_q2_tests() {
 
 } /* namespace q2_test_helper */
 
+/* Wave 18: Self-contained synthetic parity test for In-Place w2 -> w2_col Transpose,
+ * ReLU^2 Activation-Sparse FC2 (T=1, 2, 4, 8, CUDA-Graph T=16, 32),
+ * Non-Captured Prefill (T=16, 32 TC + T=64, 131, 512[, 4096] TMA OMMA.SF.16864),
+ * and D_lat=128 fallback paths (dedup_generic + 2term_col<64>). */
+namespace sparse_fc2_test_helper {
+
+static uint64_t xorshift64(uint64_t& s) {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    return s;
+}
+
+static uint16_t f32_to_bf16_bits(float x) {
+    uint32_t b = 0u;
+    std::memcpy(&b, &x, sizeof(b));
+    b += 0x7FFFu + ((b >> 16) & 1u);
+    return static_cast<uint16_t>(b >> 16);
+}
+
+static float bf16_bits_to_f32(uint16_t h) {
+    const uint32_t u = static_cast<uint32_t>(h) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static int run_shape_parity(uint32_t E, uint32_t D_lat, uint32_t H_exp, uint32_t top_k,
+                            const std::vector<uint32_t>& t_eager,
+                            const std::vector<uint32_t>& t_graph,
+                            const char* tag)
+{
+    uint64_t rng = 0x18C01F2A5B7D3E91ull ^ ((uint64_t)D_lat << 16) ^ H_exp;
+    const size_t up_w_b = (size_t)E * H_exp * (D_lat >> 1);
+    const size_t up_s_b = (size_t)E * H_exp * (D_lat >> 5);
+    const size_t dn_w_b = (size_t)E * D_lat * (H_exp >> 1);
+    const size_t dn_s_b = (size_t)E * D_lat * (H_exp >> 5);
+
+    std::vector<uint8_t> h_up_w(up_w_b), h_up_s(up_s_b), h_dn_w(dn_w_b), h_dn_s(dn_s_b);
+    for (size_t i = 0u; i < up_w_b; ++i) h_up_w[i] = (uint8_t)(xorshift64(rng) & 0xFFu);
+    for (size_t i = 0u; i < dn_w_b; ++i) h_dn_w[i] = (uint8_t)(xorshift64(rng) & 0xFFu);
+    /* Realistic UE8M0 scales centered around 2^-5 .. 2^-1 (exponents 122..126) so activations stay well-scaled. */
+    for (size_t i = 0u; i < up_s_b; ++i) h_up_s[i] = (uint8_t)(122u + (xorshift64(rng) % 5u));
+    for (size_t i = 0u; i < dn_s_b; ++i) h_dn_s[i] = (uint8_t)(122u + (xorshift64(rng) % 5u));
+
+    /* CPU reference transpose of h_dn_w / h_dn_s -> w2_col / s2_col */
+    std::vector<uint8_t> h_dn_w_col_ref(dn_w_b, 0u), h_dn_s_col_ref(dn_s_b, 0u);
+    const uint32_t half_h = H_exp >> 1;
+    const uint32_t half_d = D_lat >> 1;
+    const uint32_t KG     = H_exp >> 5;
+    for (uint32_t e = 0u; e < E; ++e) {
+        for (uint32_t h = 0u; h < H_exp; ++h) {
+            const uint32_t hb = h >> 1;
+            const uint32_t hs = (h & 1u) << 2;
+            for (uint32_t db = 0u; db < half_d; ++db) {
+                const uint8_t n0 = (h_dn_w[((size_t)e * D_lat + (2u * db + 0u)) * half_h + hb] >> hs) & 0xFu;
+                const uint8_t n1 = (h_dn_w[((size_t)e * D_lat + (2u * db + 1u)) * half_h + hb] >> hs) & 0xFu;
+                h_dn_w_col_ref[((size_t)e * H_exp + h) * half_d + db] = (uint8_t)(n0 | (n1 << 4));
+            }
+        }
+        for (uint32_t kg = 0u; kg < KG; ++kg) {
+            for (uint32_t d = 0u; d < D_lat; ++d) {
+                h_dn_s_col_ref[((size_t)e * KG + kg) * D_lat + d] = h_dn_s[((size_t)e * D_lat + d) * KG + kg];
+            }
+        }
+    }
+
+    uint32_t max_T = 1u;
+    for (uint32_t t : t_eager) if (t > max_T) max_T = t;
+    for (uint32_t t : t_graph) if (t > max_T) max_T = t;
+
+    uint8_t *d_up_w = nullptr, *d_up_s = nullptr, *d_dn_w = nullptr, *d_dn_s = nullptr;
+    uint8_t *d_dn_w_col = nullptr, *d_dn_s_col = nullptr;
+    __nv_bfloat16 *d_x = nullptr, *d_out_ref = nullptr, *d_out_col = nullptr, *d_mid = nullptr;
+    int32_t* d_topk_ids = nullptr;
+    float *d_topk_w = nullptr, *d_acc = nullptr;
+    cudaStream_t stream = nullptr;
+    CHECK(cudaStreamCreate(&stream) == cudaSuccess, "sparse_fc2 stream create");
+
+    CHECK(cudaMalloc(&d_up_w, up_w_b) == cudaSuccess, "malloc d_up_w");
+    CHECK(cudaMalloc(&d_up_s, up_s_b) == cudaSuccess, "malloc d_up_s");
+    CHECK(cudaMalloc(&d_dn_w, dn_w_b) == cudaSuccess, "malloc d_dn_w");
+    CHECK(cudaMalloc(&d_dn_s, dn_s_b) == cudaSuccess, "malloc d_dn_s");
+    CHECK(cudaMalloc(&d_dn_w_col, dn_w_b) == cudaSuccess, "malloc d_dn_w_col");
+    CHECK(cudaMalloc(&d_dn_s_col, dn_s_b) == cudaSuccess, "malloc d_dn_s_col");
+    CHECK(cudaMalloc(&d_x, (size_t)max_T * D_lat * sizeof(__nv_bfloat16)) == cudaSuccess, "malloc d_x");
+    CHECK(cudaMalloc(&d_out_ref, (size_t)max_T * D_lat * sizeof(__nv_bfloat16)) == cudaSuccess, "malloc d_out_ref");
+    CHECK(cudaMalloc(&d_out_col, (size_t)max_T * D_lat * sizeof(__nv_bfloat16)) == cudaSuccess, "malloc d_out_col");
+    CHECK(cudaMalloc(&d_mid, (size_t)max_T * top_k * H_exp * sizeof(__nv_bfloat16)) == cudaSuccess, "malloc d_mid");
+    CHECK(cudaMalloc(&d_topk_ids, (size_t)max_T * top_k * sizeof(int32_t)) == cudaSuccess, "malloc d_topk_ids");
+    CHECK(cudaMalloc(&d_topk_w, (size_t)max_T * top_k * sizeof(float)) == cudaSuccess, "malloc d_topk_w");
+    CHECK(cudaMalloc(&d_acc, (size_t)max_T * D_lat * sizeof(float)) == cudaSuccess, "malloc d_acc");
+
+    cudaMemcpyAsync(d_up_w, h_up_w.data(), up_w_b, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_up_s, h_up_s.data(), up_s_b, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_dn_w, h_dn_w.data(), dn_w_b, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_dn_s, h_dn_s.data(), dn_s_b, cudaMemcpyHostToDevice, stream);
+
+    /* 1. Verify bit-exact GPU transpose vs CPU reference */
+    sparkles::m5::launch_m5_transpose_mxfp4_down_to_col(
+        d_dn_w, d_dn_s, d_dn_w_col, d_dn_s_col, E, D_lat, H_exp, stream);
+    std::vector<uint8_t> h_dn_w_col_gpu(dn_w_b), h_dn_s_col_gpu(dn_s_b);
+    cudaMemcpyAsync(h_dn_w_col_gpu.data(), d_dn_w_col, dn_w_b, cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(h_dn_s_col_gpu.data(), d_dn_s_col, dn_s_b, cudaMemcpyDeviceToHost, stream);
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "transpose sync");
+    CHECK(std::memcmp(h_dn_w_col_gpu.data(), h_dn_w_col_ref.data(), dn_w_b) == 0,
+          "w2_col GPU transpose byte mismatch vs CPU reference!");
+    CHECK(std::memcmp(h_dn_s_col_gpu.data(), h_dn_s_col_ref.data(), dn_s_b) == 0,
+          "s2_col GPU transpose byte mismatch vs CPU reference!");
+
+    /* Generate realistic x_latent (negatively biased slightly to get ~70-85% ReLU^2 sparsity!) & routing */
+    std::vector<uint16_t> h_x((size_t)max_T * D_lat);
+    for (size_t i = 0u; i < h_x.size(); ++i) {
+        const float v = ((float)(int32_t)(xorshift64(rng) % 2001u) - 1000.0f) * 0.0012f;
+        h_x[i] = f32_to_bf16_bits(v);
+    }
+    std::vector<int32_t> h_ids((size_t)max_T * top_k);
+    std::vector<float>   h_w((size_t)max_T * top_k);
+    for (uint32_t t = 0u; t < max_T; ++t) {
+        /* Mix hot experts (0..3 -> cnt>=5 on T>=8) + sparse/singleton experts (4..E-1) */
+        std::vector<int32_t> chosen;
+        chosen.reserve(top_k);
+        for (uint32_t r = 0u; r < top_k; ++r) {
+            int32_t cand = (r < 2u && (t % 2u == 0u)) ? (int32_t)r : (int32_t)(xorshift64(rng) % E);
+            while (std::find(chosen.begin(), chosen.end(), cand) != chosen.end()) {
+                cand = (cand + 1) % (int32_t)E;
+            }
+            chosen.push_back(cand);
+        }
+        std::sort(chosen.begin(), chosen.end());
+        for (uint32_t r = 0u; r < top_k; ++r) {
+            h_ids[(size_t)t * top_k + r] = chosen[r];
+            h_w[(size_t)t * top_k + r]   = 0.25f + 0.05f * (float)r;
+        }
+    }
+    cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * 2u, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_topk_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_topk_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "input upload sync");
+
+    sparkles::m5::M5ExpertWeights ex_ref{};
+    ex_ref.format         = M5_WEIGHT_MXFP4;
+    ex_ref.n_experts      = E;
+    ex_ref.latent_dim     = D_lat;
+    ex_ref.inter_dim      = H_exp;
+    ex_ref.up_data        = d_up_w;
+    ex_ref.up_scale       = d_up_s;
+    ex_ref.down_data      = d_dn_w;
+    ex_ref.down_scale     = d_dn_s;
+    ex_ref.down_col_major = false;
+
+    sparkles::m5::M5ExpertWeights ex_col = ex_ref;
+    ex_col.down_data      = d_dn_w_col;
+    ex_col.down_scale     = d_dn_s_col;
+    ex_col.down_col_major = true;
+
+    const float clamp_val = 7.0f;
+
+    auto compare_T = [&](uint32_t T, bool capture_graph) -> int {
+        auto run_one = [&](const sparkles::m5::M5ExpertWeights& ex, __nv_bfloat16* d_out) -> int {
+            if (!capture_graph) {
+                sparkles::m5::launch_m5_routed_experts(
+                    d_x, ex, d_topk_ids, d_topk_w, d_out, d_mid, d_acc, T, top_k, clamp_val, stream);
+                CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "eager launch sync");
+            } else {
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess, "begin capture");
+                sparkles::m5::launch_m5_routed_experts(
+                    d_x, ex, d_topk_ids, d_topk_w, d_out, d_mid, d_acc, T, top_k, clamp_val, stream);
+                CHECK(cudaStreamEndCapture(stream, &graph) == cudaSuccess, "end capture");
+                CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess, "graph instantiate");
+                CHECK(cudaGraphLaunch(exec, stream) == cudaSuccess, "graph launch");
+                CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "graph sync");
+                cudaGraphExecDestroy(exec);
+                cudaGraphDestroy(graph);
+            }
+            return 0;
+        };
+
+        if (run_one(ex_ref, d_out_ref) != 0) return 1;
+        if (run_one(ex_col, d_out_col) != 0) return 1;
+
+        const size_t n = (size_t)T * D_lat;
+        std::vector<uint16_t> hr(n), hc(n);
+        cudaMemcpy(hr.data(), d_out_ref, n * 2u, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hc.data(), d_out_col, n * 2u, cudaMemcpyDeviceToHost);
+
+        std::vector<float> fr(n), fc(n);
+        size_t exact = 0u, ulp1 = 0u;
+        float max_abs = 0.0f;
+        for (size_t i = 0u; i < n; ++i) {
+            fr[i] = bf16_bits_to_f32(hr[i]);
+            fc[i] = bf16_bits_to_f32(hc[i]);
+            const float ad = std::fabs(fr[i] - fc[i]);
+            if (ad > max_abs) max_abs = ad;
+            if (hr[i] == hc[i]) {
+                ++exact; ++ulp1;
+            } else {
+                const int du = std::abs((int)hr[i] - (int)hc[i]);
+                if (du <= 1) ++ulp1;
+            }
+        }
+        const double cos = cosine_sim(fr, fc);
+        const double pct_exact = 100.0 * (double)exact / (double)n;
+        const double pct_ulp1  = 100.0 * (double)ulp1  / (double)n;
+        std::printf("[Wave 18 %s] T=%-4u (%s): cos=%.7f exact=%.2f%% <=1ULP=%.2f%% max_abs=%.3e\n",
+                    tag, T, capture_graph ? "graph" : "eager", cos, pct_exact, pct_ulp1, max_abs);
+        if (cos < 0.99999 || pct_ulp1 < 99.5) {
+            std::fprintf(stderr, "[FAIL] Wave 18 parity mismatch for %s T=%u (%s)!\n",
+                         tag, T, capture_graph ? "graph" : "eager");
+            return 1;
+        }
+        return 0;
+    };
+
+    for (uint32_t T : t_eager) {
+        if (compare_T(T, false) != 0) return 1;
+    }
+    for (uint32_t T : t_graph) {
+        if (compare_T(T, true) != 0) return 1;
+    }
+
+    cudaFree(d_up_w); cudaFree(d_up_s); cudaFree(d_dn_w); cudaFree(d_dn_s);
+    cudaFree(d_dn_w_col); cudaFree(d_dn_s_col);
+    cudaFree(d_x); cudaFree(d_out_ref); cudaFree(d_out_col); cudaFree(d_mid);
+    cudaFree(d_topk_ids); cudaFree(d_topk_w); cudaFree(d_acc);
+    cudaStreamDestroy(stream);
+    return 0;
+}
+
+static int run_all_sparse_fc2_tests(bool include_4096) {
+    /* M5 Nano real dimensions (D_lat=768, H_exp=4096, top_k=10):
+     *   eager: T=1 (t1 sparse), T=2,4 (dedup_t4), T=8 (persist<8>), T=16,32 (tc_col<32>),
+     *          T=64, 131, 512[, 4096] (TMA OMMA.SF.16864 BN256 BM128 col!)
+     *   graph: T=16, 32 (CUDA-Graph captured persist<16> with Bucket 0 HMMA + Bucket 1/2 sparse!) */
+    std::vector<uint32_t> eager_m5 = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 131u, 512u};
+    if (include_4096) eager_m5.push_back(4096u);
+    if (run_shape_parity(16u, 768u, 4096u, 10u, eager_m5, {16u, 32u}, "M5-768x4096") != 0) {
+        return 1;
+    }
+    /* Synthetic D_lat=128, H_exp=256 fallback coverage (dedup_generic + 2term_col<64>) */
+    if (run_shape_parity(8u, 128u, 256u, 4u, {1u, 4u, 8u, 64u}, {16u}, "Synth-128x256") != 0) {
+        return 1;
+    }
+    std::printf("[Wave 18 Sparse-FC2] ALL transpose + sparse-FC2 + TMA OMMA.SF.16864 parity checks PASSED!\n");
+    return 0;
+}
+
+} /* namespace sparse_fc2_test_helper */
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && (std::strcmp(argv[1], "--sparse-fc2-only") == 0 ||
+                      std::strcmp(argv[1], "--sparse-fc2-full") == 0)) {
+        const bool full = (std::strcmp(argv[1], "--sparse-fc2-full") == 0);
+        return sparse_fc2_test_helper::run_all_sparse_fc2_tests(full);
+    }
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <synthetic_m5_checkpoint_dir>\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <synthetic_m5_checkpoint_dir> | --sparse-fc2-only | --sparse-fc2-full\n", argv[0]);
         return 1;
     }
     const std::string dir = argv[1];
@@ -839,6 +1096,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::printf("ALL M5 CUDA PARITY TESTS PASSED (WAVES 1, 2, 3, 16C Q2 + DAY-0 HARDENING).\n");
+    /* 9. Wave 18: In-Place w2 -> w2_col Transpose + Sparse FC2 + TMA OMMA.SF.16864 Prefill Parity */
+    if (sparse_fc2_test_helper::run_all_sparse_fc2_tests(false) != 0) {
+        return 1;
+    }
+
+    std::printf("ALL M5 CUDA PARITY TESTS PASSED (WAVES 1, 2, 3, 16C Q2, 18 SPARSE-FC2 + DAY-0 HARDENING).\n");
     return 0;
 }
