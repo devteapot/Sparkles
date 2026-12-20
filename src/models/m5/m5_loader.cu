@@ -776,7 +776,7 @@ private:
 };
 
 /* ============================================================================
- * Offset-Sorted Multi-Threaded NVFP4 Quantization Queue (Opt-In --dense-mode nvfp4)
+ * Offset-Sorted Multi-Threaded NVFP4 Quantization Queue (Canonical R5 --dense-mode nvfp4)
  *
  * Streams native BF16/F16/F32 dense projections (including permuted Mistral-native
  * GDP in_proj strips) in sequential shard/file-offset order through a bounded pinned
@@ -1184,9 +1184,9 @@ struct ScopedLoadBatch {
     }
 };
 
-/* Opt-in --dense-mode nvfp4 policy toggle for full-attention QKV/O projections:
- * default keeps attention QKV/O in Tier-1 MXFP8 unless SPARKLES_M5_NVFP4_ATTN=1.
- * Has zero effect on canonical M5_DENSE_FP8 (attention always uses Tier-1 MXFP8). */
+/* Canonical R5 --dense-mode nvfp4 policy toggle for full-attention QKV/O projections:
+ * default keeps attention QKV/O protected in Tier-1 MXFP8 unless SPARKLES_M5_NVFP4_ATTN=1.
+ * Has zero effect on opt-in --dense-mode fp8 (attention always uses Tier-1 MXFP8). */
 bool m5_nvfp4_quant_attn_enabled() {
     const char* env = std::getenv("SPARKLES_M5_NVFP4_ATTN");
     return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
@@ -1597,10 +1597,10 @@ bool M5Engine::load_linear(const M5SafetensorsReader& r,
     const size_t expected_elems = (size_t)expected_rows * expected_cols;
     if (w_info->numel() != expected_elems) return false;
 
-    /* 3a. Opt-in --dense-mode nvfp4 (M5_DENSE_NVFP4 -> M5_WEIGHT_NVFP4):
+    /* 3a. Canonical R5 --dense-mode nvfp4 (M5_DENSE_NVFP4 -> M5_WEIGHT_NVFP4):
      *   - Quantizes large native BF16 dense projections (GDP in/out_proj, shared experts,
-     *     dense MLP, and optionally attention QKV/O) on GPU to block-16 NVFP4 via the
-     *     offset-sorted multi-threaded Nvfp4QuantQueue.
+     *     dense MLP, and optionally attention QKV/O) on GPU to per-group MSE-optimal
+     *     block-16 NVFP4 via the offset-sorted multi-threaded Nvfp4QuantQueue.
      *   - Protected projections (allow_nvfp4_quant == false: lm_head, indexer.wq_b,
      *     MTP qscale projections, and attention QKV/O when opted out) fall through to 3b
      *     so they stay in high-precision MXFP8 rather than bloating back to BF16!
@@ -1622,8 +1622,8 @@ bool M5Engine::load_linear(const M5SafetensorsReader& r,
         return local_n4.flush(r, stream);
     }
 
-    /* 3b. Native --dense-mode fp8 (M5_DENSE_FP8 -> M5_WEIGHT_MXFP8) and MXFP8 fallback
-     *     for protected projections (lm_head, indexer.wq_b, MTP qscale) in M5_DENSE_NVFP4:
+    /* 3b. Opt-in --dense-mode fp8 (M5_DENSE_FP8 -> M5_WEIGHT_MXFP8) and MXFP8 protection
+     *     for sensitive projections (attention QKV/O, lm_head, indexer.wq_b, MTP qscale) in M5_DENSE_NVFP4:
      *   - Tier 1: shipped block-32 qscale_weight [rows, cols/32] (attn wq/wk/wv/wo,
      *     indexer.wq_b, dense MLP w1/w2, shared experts w1/w2, MTP qscale projections)
      *   - Tier 2: unscaled dense projections (GDP in/out_proj, output.weight LM head)
@@ -2319,14 +2319,17 @@ M5Engine* m5_engine_create(const char* model_dir,
     /* Canonical zero-flag auto-default for dense projection precision:
      *   - Checkpoints declaring quantization.qformat_weight == "fp8_e4m3"
      *     (or shipping Mistral-native *.qscale_weight tensors, e.g. Mistral 5 Nano)
-     *     auto-resolve M5_DENSE_AUTO -> M5_DENSE_FP8 (native MXFP8).
+     *     auto-resolve M5_DENSE_AUTO -> M5_DENSE_NVFP4 (certified R5: per-group
+     *     MSE-optimal block-16 NVFP4 on GDP / dense MLP / shared experts while
+     *     keeping attention QKV/O, router, lm_head, indexer, and MTP qscale
+     *     protected in MXFP8/BF16). Opt-in --dense-mode fp8 / bf16 remain available.
      *   - Unquantized / synthetic BF16 test checkpoints stay M5_DENSE_BF16 so
      *     exact BF16 parity tests remain untouched. */
     if (eng->opts.dense_mode == M5_DENSE_AUTO) {
-        const bool want_fp8_dense =
+        const bool want_nvfp4_dense =
             (eng->cfg.has_quantization_config && eng->cfg.quant_qformat_weight == "fp8_e4m3") ||
             reader.has_tensor_suffix(".qscale_weight");
-        eng->opts.dense_mode = want_fp8_dense ? M5_DENSE_FP8 : M5_DENSE_BF16;
+        eng->opts.dense_mode = want_nvfp4_dense ? M5_DENSE_NVFP4 : M5_DENSE_BF16;
     }
 
     const M5ModelConfig& c = eng->cfg;

@@ -123,10 +123,10 @@ enum M5RouterBiasSpace : uint8_t {
 };
 
 enum M5DenseQuantMode : uint8_t {
-    M5_DENSE_AUTO  = 0u, /* Auto from params.json (MXFP8 on Nano, preserve ckpt otherwise) */
-    M5_DENSE_BF16  = 1u, /* Dequantize/keep dense projections in BF16 */
-    M5_DENSE_FP8   = 2u, /* Native block-32 MXFP8 dense + LM head */
-    M5_DENSE_NVFP4 = 3u  /* On-load NVFP4 block-16 quantization for experts & large dense */
+    M5_DENSE_AUTO  = 0u, /* Auto from params.json (canonical R5 NVFP4 on quantized ckpts like Nano; BF16 on unquantized/synthetic ckpts) */
+    M5_DENSE_BF16  = 1u, /* Opt-in fallback: dequantize/keep dense projections in BF16 */
+    M5_DENSE_FP8   = 2u, /* Opt-in fallback: native block-32 MXFP8 dense + LM head */
+    M5_DENSE_NVFP4 = 3u  /* Canonical R5: per-group MSE-optimal NVFP4 block-16 on GDP/MLP/shared, MXFP8/BF16 protected attn/lm_head/indexer/router */
 };
 
 struct M5ModelConfig {
