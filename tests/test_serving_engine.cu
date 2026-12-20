@@ -2284,12 +2284,12 @@ static void test_serving_batch_dflash2_and_gdn_state_bf16() {
     for (int i = 0; i < 3; ++i) {
         std::vector<int32_t> got = collect_tokens(hs[i]);
         if (got != refs_ckpt[i]) {
-            fprintf(stderr, "Test 11C mismatch req %d (got.size=%zu, df_steps=%llu)\n",
-                    i, got.size(), (unsigned long long)sched.stats().spec_dflash2_steps);
+            fprintf(stderr, "Test 11C mismatch req %d (got.size=%zu, suffix_steps=%llu)\n",
+                    i, got.size(), (unsigned long long)sched.stats().spec_suffix_steps);
             assert(false);
         }
     }
-    assert(sched.stats().spec_dflash2_steps > 0u);
+    assert(sched.stats().spec_suffix_steps > 0u);
 
     /* Now submit a mixed wave: 2 greedy (hitting BF16 GDN prefix cache!) + 1 stochastic (temp=0.8) */
     std::vector<std::shared_ptr<RequestHandle>> hm(3);
@@ -2737,7 +2737,7 @@ static void test_lossless_stochastic_spec_and_mixed_waves() {
         std::vector<std::vector<int32_t>> df_run1, df_run2;
         run_mixed_c4(sched_df, df_run1);
         const SchedulerStats df_st = sched_df.stats();
-        assert(df_st.spec_dflash2_steps > 0u);
+        assert(df_st.spec_suffix_steps > 0u);
         assert(df_run1[0] == greedy_refs[0]);
         assert(df_run1[1] == greedy_refs[1]);
         assert(df_run1[2].size() == GEN_N && df_run1[3].size() == GEN_N);
@@ -2750,7 +2750,7 @@ static void test_lossless_stochastic_spec_and_mixed_waves() {
         qwen4_engine_free(eng_df);
         qwen4_engine_free(eng_ref);
         printf("  PASS (mixed T=0/T=0.6 Batched MTP-1 steps=%llu + Batched DF/Suffix steps=%llu: greedy 100%% exact, seed=1234 100%% reproducible!)\n",
-               (unsigned long long)mtp_steps_1, (unsigned long long)df_st.spec_dflash2_steps);
+               (unsigned long long)mtp_steps_1, (unsigned long long)df_st.spec_suffix_steps);
     }
 }
 
@@ -3423,15 +3423,15 @@ static void test_speculative_tier_transitions() {
         }
         const SchedulerStats st = sched.stats();
         if (!(saw_b8 && saw_b4 && saw_b1)) {
-            fprintf(stderr, "17A tier flags: b8=%d b4=%d b1=%d mtp=%llu df=%llu\n",
+            fprintf(stderr, "17A tier flags: b8=%d b4=%d b1=%d mtp=%llu suffix=%llu\n",
                     (int)saw_b8, (int)saw_b4, (int)saw_b1,
                     (unsigned long long)st.spec_batch_mtp_steps,
-                    (unsigned long long)st.spec_dflash2_steps);
+                    (unsigned long long)st.spec_suffix_steps);
             fflush(stderr);
             assert(false);
         }
         assert(st.spec_batch_mtp_steps > 0u);
-        assert(st.spec_dflash2_steps > 0u);
+        assert(st.spec_suffix_steps > 0u);
         for (int i = 0; i < 8; ++i) {
             std::vector<int32_t> got = collect_tokens(hs[i]);
             std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)lens[i]);
@@ -3453,7 +3453,7 @@ static void test_speculative_tier_transitions() {
 
     /* 17B: Ramp-up & drain B=1 (BLOCK_SPEC, lazy MTP stash) -> B=6 (MTP-1 flush & run) -> B=3 (BLOCK_SPEC), greedy bit-exact */
     {
-        const uint64_t df_0  = sched.stats().spec_dflash2_steps;
+        const uint64_t df_0  = sched.stats().spec_suffix_steps;
         const uint64_t mtp_0 = sched.stats().spec_batch_mtp_steps;
 
         RequestSpec r0{};
@@ -3464,10 +3464,10 @@ static void test_speculative_tier_transitions() {
         hs[0] = sched.submit(std::move(r0));
 
         /* Advance B=1 on slot 0 until >= 2 BLOCK_SPEC steps have accumulated lazy MTP pending rows */
-        while (sched.has_pending_work() && (sched.stats().spec_dflash2_steps - df_0) < 2u) {
+        while (sched.has_pending_work() && (sched.stats().spec_suffix_steps - df_0) < 2u) {
             sched.step_once();
         }
-        const uint64_t df_after_b1 = sched.stats().spec_dflash2_steps;
+        const uint64_t df_after_b1 = sched.stats().spec_suffix_steps;
         assert(df_after_b1 >= df_0 + 2u);
 
         /* Inject 5 new requests -> B ramps up to 6 (MTP-1), then drains to B=3 (BLOCK_SPEC)! */
@@ -3486,12 +3486,12 @@ static void test_speculative_tier_transitions() {
             const SchedulerStats st = sched.stats();
             if (st.spec_batch_mtp_steps > mtp_0 && !saw_mtp_b6) {
                 saw_mtp_b6 = true;
-                df_at_b6 = st.spec_dflash2_steps;
+                df_at_b6 = st.spec_suffix_steps;
             }
         }
         const SchedulerStats st = sched.stats();
         assert(saw_mtp_b6 && st.spec_batch_mtp_steps > mtp_0);
-        assert(st.spec_dflash2_steps > df_at_b6); /* Resumed BLOCK_SPEC on B=3 drain! */
+        assert(st.spec_suffix_steps > df_at_b6); /* Resumed BLOCK_SPEC on B=3 drain! */
         for (int i = 0; i < 6; ++i) {
             std::vector<int32_t> got = collect_tokens(hs[i]);
             std::vector<int32_t> exp(greedy_refs[i].begin(), greedy_refs[i].begin() + (ptrdiff_t)lens[i]);
@@ -3506,7 +3506,7 @@ static void test_speculative_tier_transitions() {
         auto run_mixed_b8_drain = [&](std::vector<std::vector<int32_t>>& outs, uint64_t& d_mtp, uint64_t& d_df) {
             const uint32_t lens[8] = {28u, 18u, 18u, 18u, 8u, 8u, 8u, 8u};
             const uint64_t m0 = sched.stats().spec_batch_mtp_steps;
-            const uint64_t f0 = sched.stats().spec_dflash2_steps;
+            const uint64_t f0 = sched.stats().spec_suffix_steps;
             std::vector<std::shared_ptr<RequestHandle>> hs(8);
             for (int i = 0; i < 8; ++i) {
                 RequestSpec r{};
@@ -3524,7 +3524,7 @@ static void test_speculative_tier_transitions() {
             outs.resize(8);
             for (int i = 0; i < 8; ++i) outs[i] = collect_tokens(hs[i]);
             d_mtp = sched.stats().spec_batch_mtp_steps - m0;
-            d_df  = sched.stats().spec_dflash2_steps - f0;
+            d_df  = sched.stats().spec_suffix_steps - f0;
             sched.clear_caches();
             assert(sched.stats().kv_pages_used == 0u);
         };
@@ -3632,14 +3632,14 @@ static void test_stochastic_graph_precapture_warmup() {
         auto h = sched.submit(std::move(r));
         while (sched.has_pending_work()) sched.step_once();
         assert(collect_tokens(h).size() == 16u);
-        assert(sched.stats().spec_dflash2_steps > 0u);
+        assert(sched.stats().spec_suffix_steps > 0u);
         assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
         sched.clear_caches();
     }
 
     /* Cold c4 mixed T=0.0/T=0.6 (batched B=4 BLOCK_SPEC stochastic) */
     {
-        const uint64_t df0 = sched.stats().spec_dflash2_steps;
+        const uint64_t df0 = sched.stats().spec_suffix_steps;
         std::vector<std::shared_ptr<RequestHandle>> hs(4);
         for (int i = 0; i < 4; ++i) {
             RequestSpec r{};
@@ -3655,7 +3655,7 @@ static void test_stochastic_graph_precapture_warmup() {
         }
         while (sched.has_pending_work()) sched.step_once();
         for (int i = 0; i < 4; ++i) assert(collect_tokens(hs[i]).size() == 14u);
-        assert(sched.stats().spec_dflash2_steps > df0);
+        assert(sched.stats().spec_suffix_steps > df0);
         assert(qwen4_engine_lazy_graph_captures(eng_tier) == 0ull);
         sched.clear_caches();
     }
