@@ -96,6 +96,34 @@ inline bool h1_hints_env_enabled() {
     return enabled;
 }
 
+/* MoE Down H-band L2 swizzle width in 128-col n_tiles (SPARKLES_MOE_DOWN_HBAND):
+ *   - Default 4 (512 cols/band = 8.0 MiB contiguous FP32 acc_scratch @ M=4096, 3x < 24 MiB L2).
+ *   - 0 disables H-banding (legacy un-swizzled row-major acc_scratch for A/B).
+ *   - Supports e.g. {0, 2, 4, 8}; auto-falls back to 0 if H <= band_n*128 or (H/128) % band_n != 0. */
+inline uint32_t moe_down_hband_env() {
+    static const uint32_t val = []() -> uint32_t {
+        const char* v = std::getenv("SPARKLES_MOE_DOWN_HBAND");
+        if (!v || v[0] == '\0') return 4u;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end == v || parsed <= 0) return 0u;
+        return static_cast<uint32_t>(parsed);
+    }();
+    return val;
+}
+
+inline uint32_t moe_down_hband_tiles(uint32_t H) {
+    const uint32_t req = moe_down_hband_env();
+    if (req == 0u || (H & 127u) != 0u) return 0u;
+    const uint32_t n_tiles = H >> 7;
+    if (n_tiles <= req || (n_tiles % req) != 0u) return 0u;
+    return req;
+}
+
+inline uint32_t moe_down_hband_cols(uint32_t H) {
+    return moe_down_hband_tiles(H) << 7;
+}
+
 /* ============================================================================
  * 0. Layout Enums, Public Descriptors & Scratch Workspace Sizing
  * ============================================================================ */
@@ -278,8 +306,9 @@ struct MoeLaunchConfig {
     bool     discard_l2       = true;
     bool     accumulate_out   = false;  /* false => Y = moe(X), true => Y += moe(X) */
     bool     sort_tiles_desc  = false;  /* true => sort experts by descending count (largest tiles first!) */
-    bool     skip_bf16_cast   = false;  /* true => skip Stage 4 FP32->BF16 cast; caller consumes *out_acc_f32 directly */
-    float**  out_acc_f32      = nullptr;/* optional: receives internal d_acc_f32 pointer when skip_bf16_cast=true */
+    bool      skip_bf16_cast     = false;  /* true => skip Stage 4 FP32->BF16 cast; caller consumes *out_acc_f32 directly */
+    float**   out_acc_f32        = nullptr;/* optional: receives internal d_acc_f32 pointer when skip_bf16_cast=true */
+    uint32_t* out_acc_hband_cols = nullptr;/* optional: receives acc_f32 band_H cols (0 => [M, H], >0 => [H/band_H, M, band_H]) */
 };
 
 /* Compute exact flat scratch byte requirement for `launch_nvfp4_moe_prefill_2term`. */
@@ -2466,32 +2495,42 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
     const uint8_t* __restrict__ mid_ql_disc = nullptr,
     uint32_t pdl_flags = 0u,
     uint32_t use_l2_hints = 1u,
-    bool forward_tiles = false)
+    bool forward_tiles = false,
+    uint32_t M = 0u,
+    uint32_t hband_n = 0u)
 {
     (void)mid_qh_disc;
     (void)mid_ql_disc;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     static_assert(BM == 64u || BM == 128u, "BM must be 64 or 128");
     const uint32_t num_tiles = pdl_ld_u32(&d_num_tiles[0]);
-    if (blockIdx.y >= num_tiles) {
+    const uint32_t tile_pos  = (hband_n > 0u) ? (blockIdx.x / hband_n) : blockIdx.y;
+    if (tile_pos >= num_tiles) {
         pdl_wait_flags(pdl_flags);
         /* Do NOT fire premature PREEXIT from idle tail CTAs before active Stage-3 work runs. */
         return;
     }
+    const uint32_t n_tile = (hband_n > 0u)
+                                ? (blockIdx.y * hband_n + (blockIdx.x - tile_pos * hband_n))
+                                : blockIdx.x;
     /* When forward_tiles=true (sorted descending-count tiles), launch largest tiles first!
      * Otherwise reverse tile order so newly produced Stage-2 tail tiles stay L2-hot. */
-    const uint32_t tile_id = forward_tiles ? blockIdx.y : (num_tiles - 1u - blockIdx.y);
+    const uint32_t tile_id = forward_tiles ? tile_pos : (num_tiles - 1u - tile_pos);
     uint32_t e, batch, tok_start;
     bool evict_fwd;
     moe_load_tile_meta(&d_tiles[tile_id], e, evict_fwd, batch, tok_start);
-    bool evict_w = evict_fwd;
-    if (!forward_tiles) {
-        uint32_t prev_ex = 0xffffffffu;
-        if (tile_id > 0u) {
-            const uint32_t pw = pdl_ld_u32(reinterpret_cast<const uint32_t*>(&d_tiles[tile_id - 1u]));
-            prev_ex = pw & 0x7fffu;
+    /* In H-band mode, force L2::evict_first on streaming W_down so it never evicts the L2-hot acc_scratch band! */
+    bool evict_w = true;
+    if (hband_n == 0u) {
+        evict_w = evict_fwd;
+        if (!forward_tiles) {
+            uint32_t prev_ex = 0xffffffffu;
+            if (tile_id > 0u) {
+                const uint32_t pw = pdl_ld_u32(reinterpret_cast<const uint32_t*>(&d_tiles[tile_id - 1u]));
+                prev_ex = pw & 0x7fffu;
+            }
+            evict_w = (tile_id == 0u) || (prev_ex != e);
         }
-        evict_w = (tile_id == 0u) || (prev_ex != e);
     }
 
     const uint32_t tid      = threadIdx.x;
@@ -2501,7 +2540,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
     const uint32_t wm       = warp & 1u; /* 0..1 -> 64 toks/warp (BM=128) or 32 toks/warp (BM=64) */
     const uint32_t g        = lane >> 2;
     const uint32_t t        = lane & 3u;
-    const uint32_t row_base = blockIdx.x * 128u;
+    const uint32_t row_base = n_tile * 128u;
     const uint32_t g_w_row0 = e * H + row_base;
     const uint32_t n_k128   = I >> 7;
     const uint64_t J_i      = static_cast<uint64_t>(I >> 4);
@@ -2782,13 +2821,26 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
     }
     __syncthreads();
 
-    /* Vectorized 128-bit FP32 scatter-add into acc_scratch[tok, row_base..row_base+127].
+    /* Vectorized 128-bit FP32 scatter-add into acc_scratch:
+     * - hband_n == 0: row-major  [M, H]                 at acc_scratch[tok_id * H + row_base + c0]
+     * - hband_n >  0: band-major [num_bands, M, band_H] at acc_scratch[(band * M + tok_id) * band_H + local_n * 128 + c0]
+     * Recompute band/local_n after MMA writeback so zero extra registers stay live across the K-loop!
      * Note: Do NOT issue discard.global.L2 on mid_q_hi/mid_q_lo here: partial tiles (batch < BM)
      * issue 2D TMA box loads [tok_start, tok_start + BM) that overlap subsequent tiles. */
+    const uint32_t ep_tile_pos   = (hband_n > 0u) ? (blockIdx.x / hband_n) : blockIdx.y;
+    const uint32_t ep_local_n    = (hband_n > 0u) ? (blockIdx.x - ep_tile_pos * hband_n) : 0u;
+    const uint32_t ep_row_base   = (hband_n > 0u)
+                                       ? ((blockIdx.y * hband_n + ep_local_n) * 128u)
+                                       : (blockIdx.x * 128u);
+    const uint32_t acc_stride    = (hband_n > 0u) ? (hband_n << 7) : H;
+    const uint32_t acc_col_base  = (hband_n > 0u) ? (ep_local_n << 7) : ep_row_base;
+    float* const   acc_band_base = (hband_n > 0u)
+                                       ? (acc_scratch + static_cast<size_t>(blockIdx.y) * static_cast<size_t>(M) * static_cast<size_t>(acc_stride))
+                                       : acc_scratch;
     for (uint32_t tok = warp; tok < batch; tok += 4u) {
-        float* dst = acc_scratch + static_cast<size_t>(sm.u.e.s_toks[tok]) * H + row_base;
+        float* dst = acc_band_base + static_cast<size_t>(sm.u.e.s_toks[tok]) * acc_stride + acc_col_base;
         const uint32_t c0 = lane * 4u;
-        if (row_base + c0 + 4u <= H) {
+        if (ep_row_base + c0 + 4u <= H) {
             const uint2 v = *reinterpret_cast<const uint2*>(&sm.u.e.s_out[tok][c0]);
             red_add_f32x4(dst + c0,
                           bf16x2_lo_f32(v.x), bf16x2_hi_f32(v.x),
@@ -2798,7 +2850,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_nvfp4_2term_down_tma(
 #else
     (void)tmapW; (void)tmapMh; (void)tmapMl; (void)mid_sf_u4; (void)w_down_scale; (void)w_down_sc;
     (void)d_tiles; (void)d_num_tiles; (void)d_sorted_tok; (void)d_sorted_w; (void)acc_scratch;
-    (void)H; (void)I; (void)down_scale_exp_stride; (void)mid_scale2; (void)pdl_flags; (void)use_l2_hints; (void)forward_tiles;
+    (void)H; (void)I; (void)down_scale_exp_stride; (void)mid_scale2; (void)pdl_flags; (void)use_l2_hints;
+    (void)forward_tiles; (void)M; (void)hband_n;
 #endif
 }
 
@@ -2831,6 +2884,57 @@ __global__ void __launch_bounds__(256) k_moe_f32_to_bf16_vec(
     __syncwarp();
     if (do_disc) {
         l2_discard_128b(acc_f32 + off);
+    }
+}
+
+/* Band-major companion for H-band swizzled acc_f32 [num_bands, M, band_H] -> row-major BF16 [M, H].
+ * Preserves 128B warp-coalesced reads and strictly 128B-aligned warp-synchronized L2 discard. */
+template <bool ACCUMULATE>
+__global__ void __launch_bounds__(256) k_moe_f32_to_bf16_vec_hband(
+    const float* __restrict__ acc_f32,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint64_t total_elems,
+    bool discard_acc,
+    uint32_t pdl_flags,
+    uint32_t M,
+    uint32_t H,
+    uint32_t hband_n)
+{
+    pdl_wait_flags(pdl_flags);
+    const uint64_t idx4 = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
+    const uint64_t off  = idx4 << 2;
+    uint64_t src_off = off;
+    if (off < total_elems) {
+        const uint32_t n_tiles_h  = H >> 7;
+        const uint32_t band_H     = hband_n << 7;
+        const uint32_t warp_idx   = static_cast<uint32_t>(idx4 >> 5); /* 128-float slab index */
+        const uint32_t tok        = warp_idx / n_tiles_h;
+        const uint32_t tile_col   = warp_idx - tok * n_tiles_h;
+        const uint32_t band       = tile_col / hband_n;
+        const uint32_t local_tile = tile_col - band * hband_n;
+        const uint32_t local_col  = (local_tile << 7) + ((static_cast<uint32_t>(idx4) & 31u) << 2);
+        src_off = (static_cast<uint64_t>(band) * static_cast<uint64_t>(M) + static_cast<uint64_t>(tok)) *
+                      static_cast<uint64_t>(band_H) +
+                  static_cast<uint64_t>(local_col);
+    }
+    const bool do_disc = discard_acc && ((off & 31ull) == 0ull) && (off + 32ull <= total_elems) &&
+                         ((reinterpret_cast<uintptr_t>(acc_f32) & 127u) == 0u);
+    if (off + 4ull <= total_elems) {
+        const float4 v = pdl_load_dep_f4(acc_f32 + src_off);
+        uint2 out_u2;
+        if constexpr (ACCUMULATE) {
+            const uint2 prev = *reinterpret_cast<const uint2*>(out_bf16 + off);
+            out_u2 = pack_bf16x4(make_float4(
+                v.x + bf16x2_lo_f32(prev.x), v.y + bf16x2_hi_f32(prev.x),
+                v.z + bf16x2_lo_f32(prev.y), v.w + bf16x2_hi_f32(prev.y)));
+        } else {
+            out_u2 = pack_bf16x4(v);
+        }
+        *reinterpret_cast<uint2*>(out_bf16 + off) = out_u2;
+    }
+    __syncwarp();
+    if (do_disc) {
+        l2_discard_128b(acc_f32 + src_off);
     }
 }
 
@@ -3203,6 +3307,20 @@ inline cudaError_t launch_nvfp4_moe_prefill_2term(
     const size_t up_sc_stride    = (w.up_scale_exp_stride != 0u) ? w.up_scale_exp_stride : (static_cast<size_t>(w.I) * (w.H >> 4));
     const size_t down_sc_stride  = (w.down_scale_exp_stride != 0u) ? w.down_scale_exp_stride : (static_cast<size_t>(w.H) * (w.I >> 4));
 
+    const bool     use_pdl   = cfg.enable_pdl && pdl_env_enabled();
+    const bool     use_disc  = cfg.discard_l2 && l2_discard_env_enabled();
+    const uint32_t use_hints = h1_hints_env_enabled() ? 1u : 0u;
+    const uint32_t hband_n   = moe_down_hband_tiles(w.H);
+    const uint32_t n_blk16_h = w.H >> 4;
+    const uint32_t gu_grid_x = w.I >> 6; /* 64 intermediate channels per CTA */
+    const uint32_t dn_grid_x = w.H >> 7; /* 128 hidden channels per CTA */
+    const uint32_t num_bands = (hband_n > 0u) ? (dn_grid_x / hband_n) : 0u;
+    const dim3     dn_grid   = (hband_n > 0u) ? dim3(hband_n * max_tiles, num_bands)
+                                              : dim3(dn_grid_x, max_tiles);
+    const uint32_t x_disc_lines = (use_disc && M >= 512u)
+                                      ? static_cast<uint32_t>((static_cast<size_t>(M) * w.H) >> 7)
+                                      : 0u;
+
     /* Encode Hardware 2D TMA Tensor Maps (zero -lcuda). */
     auto& tma = detail::TmaRuntime::instance();
     CUtensorMap tmW0{}, tmW1{}, tmWd{}, tmMh{}, tmMl{};
@@ -3219,21 +3337,15 @@ inline cudaError_t launch_nvfp4_moe_prefill_2term(
     } else {
         tmW1 = tmW0;
     }
-    if (!tma.encode_2d_u8_64xB(tmWd, w.w_down, w.E * w.H, w.I >> 1, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+    /* In H-band mode, disable L2 promotion on streaming W_down so the 8 MiB acc_scratch band stays L2-resident! */
+    const CUtensorMapL2promotion wd_l2_promo =
+        (hband_n > 0u && use_hints != 0u) ? CU_TENSOR_MAP_L2_PROMOTION_NONE
+                                          : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+    if (!tma.encode_2d_u8_64xB(tmWd, w.w_down, w.E * w.H, w.I >> 1, 128u, wd_l2_promo) ||
         !tma.encode_2d_u8_64xB(tmMh, d_mid_q_hi, P, w.I >> 1, 64u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
         !tma.encode_2d_u8_64xB(tmMl, d_mid_q_lo, P, w.I >> 1, 64u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) {
         return cudaErrorNotSupported;
     }
-
-    const bool     use_pdl   = cfg.enable_pdl && pdl_env_enabled();
-    const bool     use_disc  = cfg.discard_l2 && l2_discard_env_enabled();
-    const uint32_t use_hints = h1_hints_env_enabled() ? 1u : 0u;
-    const uint32_t n_blk16_h = w.H >> 4;
-    const uint32_t gu_grid_x = w.I >> 6; /* 64 intermediate channels per CTA */
-    const uint32_t dn_grid_x = w.H >> 7; /* 128 hidden channels per CTA */
-    const uint32_t x_disc_lines = (use_disc && M >= 512u)
-                                      ? static_cast<uint32_t>((static_cast<size_t>(M) * w.H) >> 7)
-                                      : 0u;
 
     /* Stage 0: Parallel histogram + prefix sum + tile builder + token/weight scatter. */
     if (use_bm128) {
@@ -3282,12 +3394,12 @@ inline cudaError_t launch_nvfp4_moe_prefill_2term(
                          w.H, w.I, gate_sc_stride, up_sc_stride, mid_s2, x_disc_lines, act_fn,
                          use_pdl ? 3u : 0u, use_hints);
         if (err != cudaSuccess) return err;
-        err = pdl_launch(k_dn, dim3(dn_grid_x, max_tiles), 128u, detail::kMoeDownTmaSmemBm128, stream, use_pdl,
+        err = pdl_launch(k_dn, dn_grid, 128u, detail::kMoeDownTmaSmemBm128, stream, use_pdl,
                          tmWd, tmMh, tmMl, reinterpret_cast<const uint4*>(d_mid_sf_u2),
                          w.w_down_scale, w.w_down_sc, d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w,
                          d_acc_f32, w.H, w.I, down_sc_stride, mid_s2,
                          static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
-                         dn_pdl, use_hints, cfg.sort_tiles_desc);
+                         dn_pdl, use_hints, cfg.sort_tiles_desc, M, hband_n);
         if (err != cudaSuccess) return err;
     } else {
         constexpr auto k_gu = detail::k_moe_nvfp4_2term_gate_up_tma<64u, WLayout, ScaleLayout, ActivationFn>;
@@ -3304,21 +3416,31 @@ inline cudaError_t launch_nvfp4_moe_prefill_2term(
                          w.H, w.I, gate_sc_stride, up_sc_stride, mid_s2, x_disc_lines, act_fn,
                          use_pdl ? 3u : 0u, use_hints);
         if (err != cudaSuccess) return err;
-        err = pdl_launch(k_dn, dim3(dn_grid_x, max_tiles), 128u, detail::kMoeDownTmaSmemBm64, stream, use_pdl,
+        err = pdl_launch(k_dn, dn_grid, 128u, detail::kMoeDownTmaSmemBm64, stream, use_pdl,
                          tmWd, tmMh, tmMl, reinterpret_cast<const uint4*>(d_mid_sf_u2),
                          w.w_down_scale, w.w_down_sc, d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w,
                          d_acc_f32, w.H, w.I, down_sc_stride, mid_s2,
                          static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
-                         dn_pdl, use_hints, cfg.sort_tiles_desc);
+                         dn_pdl, use_hints, cfg.sort_tiles_desc, M, hband_n);
         if (err != cudaSuccess) return err;
     }
 
     if (cfg.out_acc_f32 != nullptr) *cfg.out_acc_f32 = d_acc_f32;
+    if (cfg.out_acc_hband_cols != nullptr) *cfg.out_acc_hband_cols = (hband_n << 7);
     if (cfg.skip_bf16_cast) return cudaSuccess;
 
     /* Stage 4: Vectorized FP32 -> BF16 cast (or residual add) + L2 discard of acc_scratch. */
     const uint64_t total_out = static_cast<uint64_t>(M) * static_cast<uint64_t>(w.H);
     const uint32_t cast_grid = static_cast<uint32_t>(((total_out >> 2) + 255ull) / 256ull);
+    if (hband_n > 0u) {
+        if (cfg.accumulate_out) {
+            return pdl_launch(detail::k_moe_f32_to_bf16_vec_hband<true>, dim3(cast_grid), 256u, 0, stream, use_pdl,
+                              d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u, M, w.H, hband_n);
+        } else {
+            return pdl_launch(detail::k_moe_f32_to_bf16_vec_hband<false>, dim3(cast_grid), 256u, 0, stream, use_pdl,
+                              d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u, M, w.H, hband_n);
+        }
+    }
     if (cfg.accumulate_out) {
         return pdl_launch(detail::k_moe_f32_to_bf16_vec<true>, dim3(cast_grid), 256u, 0, stream, use_pdl,
                           d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u);

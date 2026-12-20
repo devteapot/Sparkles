@@ -14,7 +14,7 @@
 namespace sparkles {
 
 struct SuffixMatch {
-    static constexpr int MAX_TOKENS = 15;
+    static constexpr int MAX_TOKENS = 23;
     int32_t tokens[MAX_TOKENS] = {};
     int count = 0;
     int match_len = 0;
@@ -123,6 +123,16 @@ public:
         }
         if (best_ml < 3 || n_ties == 0) return empty;
         return pick_continuation(ties, n_ties, best_ml, max_tokens);
+    }
+
+    /* Lightweight probe: returns true iff the current history tail has a confident suffix hit
+     * matching either the standard (min_count, min_match_len) gate or extended burst gate. */
+    bool has_confident_match(int max_tokens, int min_count, int min_match_len,
+                             bool allow_ext_burst = true, int ext_count = 8, int ext_match_len = 10) const noexcept {
+        if (max_tokens <= 0) return false;
+        const SuffixMatch sm = lookup(max_tokens);
+        if (allow_ext_burst && sm.count >= ext_count && sm.match_len >= ext_match_len) return true;
+        return (sm.count >= min_count && sm.match_len >= min_match_len);
     }
 
     size_t size() const noexcept { return hist_.size(); }

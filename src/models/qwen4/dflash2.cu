@@ -81,6 +81,29 @@ static __device__ __forceinline__ uint4 df2_load_raw_bf16_x8(const __nv_bfloat16
     return __ldcs(reinterpret_cast<const uint4*>(ptr));
 }
 
+/* Non-.nc 256B L2::evict_first load safe for read-write GDN state across rounds. */
+static __device__ __forceinline__ uint4 df2_load_state_evict_first_u4(const void* ptr, uint64_t pol) {
+    uint4 v;
+#if SPARKLES_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr), "l"(pol));
+#else
+    (void)pol;
+    v = __ldcs(reinterpret_cast<const uint4*>(ptr));
+#endif
+    return v;
+}
+
+static __device__ __forceinline__ uint4 df2_pack_bf16_x8(const float st[8]) {
+    Df2Bf16x2Bits u0, u1, u2, u3;
+    u0.b2 = __float22bfloat162_rn(make_float2(st[0], st[1]));
+    u1.b2 = __float22bfloat162_rn(make_float2(st[2], st[3]));
+    u2.b2 = __float22bfloat162_rn(make_float2(st[4], st[5]));
+    u3.b2 = __float22bfloat162_rn(make_float2(st[6], st[7]));
+    return make_uint4(u0.u32, u1.u32, u2.u32, u3.u32);
+}
+
 static __device__ __forceinline__ void df2_unpack_bf16_x8(float st[8], const uint4 raw) {
     const Df2Bf16x2Bits u0{raw.x}, u1{raw.y}, u2{raw.z}, u3{raw.w};
     const float2 f0 = __bfloat1622float2(u0.b2);
@@ -145,9 +168,20 @@ static std::atomic<uint32_t> g_df2_default_shortlist_vocab{DFLASH2_DEFAULT_SHORT
 
 static bool df2_cost_model_post24b_cached() {
     static std::once_flag once;
-    static bool enabled = false; /* Sprint 25B ablation: legacy cost model beats post-24B curve on c1 (+4.6%) & 6/6 parity; opt-in via =1 */
+    static bool enabled = true; /* Sprint 26B: exact nsys-measured GB10 VerBusy(T) curve default ON; opt-out via =0 */
     std::call_once(once, []() {
         if (const char* ev = getenv("SPARKLES_DF2_COST_MODEL")) {
+            enabled = (atoi(ev) != 0);
+        }
+    });
+    return enabled;
+}
+
+static bool df2_single_damp_env_cached() {
+    static std::once_flag once;
+    static bool enabled = true; /* Sprint 26B: eliminate double exponential damping (0.95^d * pcal^d); opt-out via =0 */
+    std::call_once(once, []() {
+        if (const char* ev = getenv("SPARKLES_DF2_SINGLE_DAMP")) {
             enabled = (atoi(ev) != 0);
         }
     });
@@ -1191,13 +1225,14 @@ static __device__ __constant__ float kDf2BatchCostLeg_Fp32[2][DFLASH2_MAX_BATCH_
     {19.20f, 25.20f, 27.10f, 31.80f, 34.80f, 37.90f, 40.00f, 42.60f, 44.00f, 45.40f, 46.80f, 48.20f, 49.60f, 51.00f, 52.40f}
 };
 static __device__ __constant__ float kDf2TreeCostPost24B[2][DFLASH2_MAX_TREE] = {
-    /* [0]=FP32-GDN, [1]=BF16-GDN */
-    {13.05f, 16.35f, 18.40f, 18.90f, 19.65f, 20.60f, 21.25f, 21.85f,
-     22.45f, 23.00f, 23.55f, 24.10f, 24.65f, 25.20f, 25.75f, 26.30f,
-     26.90f, 27.45f, 28.00f, 28.55f, 29.10f, 29.65f, 30.20f, 30.75f},
-    {12.60f, 15.80f, 17.80f, 18.25f, 18.95f, 19.85f, 20.45f, 21.00f,
-     21.55f, 22.05f, 22.55f, 23.05f, 23.55f, 24.05f, 24.55f, 25.05f,
-     25.60f, 26.10f, 26.60f, 27.10f, 27.60f, 28.10f, 28.60f, 29.10f}
+    /* [0]=FP32-GDN, [1]=BF16-GDN: Sprint 26B exact nsys-measured GB10 VerBusy(T) curve (65ed1e4d):
+     * T=1: 12.2, T=5: 19.3, T=8: 22.5, T=14: 30.7, T=16: 34.7, T=18: 38.0, T=20: 41.3, T=24: 47.9 ms */
+    {12.65f, 15.90f, 17.75f, 18.90f, 19.95f, 21.10f, 22.20f, 23.30f,
+     24.70f, 26.10f, 27.50f, 28.95f, 30.35f, 31.80f, 33.85f, 35.90f,
+     37.60f, 39.30f, 41.00f, 42.70f, 44.40f, 46.10f, 47.80f, 49.50f},
+    {12.20f, 15.40f, 17.20f, 18.30f, 19.30f, 20.40f, 21.45f, 22.50f,
+     23.85f, 25.20f, 26.55f, 27.95f, 29.30f, 30.70f, 32.70f, 34.70f,
+     36.35f, 38.00f, 39.65f, 41.30f, 42.95f, 44.60f, 46.25f, 47.90f}
 };
 static __device__ __constant__ float kDf2TreeCostLeg[2][DFLASH2_MAX_TREE] = {
     {14.00f, 18.45f, 21.40f, 21.50f, 22.10f, 23.50f, 24.30f, 25.05f,
@@ -5755,7 +5790,8 @@ dflash2_selector_walk_kernel(
     uint32_t slots, uint32_t top_k, uint32_t rank, float draft_delta_ms,
     const DFlash2DraftSampleCfg* __restrict__ lev_cfg = nullptr,
     DFlash2DraftDist* __restrict__ draft_dists = nullptr,
-    uint32_t cost_model = 1u)
+    uint32_t cost_model = 1u,
+    uint32_t single_damp = 1u)
 {
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -5976,37 +6012,38 @@ dflash2_selector_walk_kernel(
                 params->slot_prob[slot]    = sm_p4[0];
                 sm_pred_tok = chosen;
 
+                const float sd1 = (single_damp != 0u) ? 1.0f : 0.95f;
                 if (slot == 0u) {
-                    sm_ctok[0]  = chosen;    sm_cpar[0]  = -1; sm_cdep[0]  = 1u; sm_cprob[0]  = 0.95f * sm_p4[0];
-                    sm_b_tok[0] = sm_t4[1];  sm_b_p[0]   = 0.95f * sm_p4[1];
-                    sm_b_tok[1] = sm_t4[2];  sm_b_p[1]   = 0.95f * sm_p4[2];
-                    sm_b_tok[2] = sm_t4[3];  sm_b_p[2]   = 0.95f * sm_p4[3];
+                    sm_ctok[0]  = chosen;    sm_cpar[0]  = -1; sm_cdep[0]  = 1u; sm_cprob[0]  = sd1 * sm_p4[0];
+                    sm_b_tok[0] = sm_t4[1];  sm_b_p[0]   = sd1 * sm_p4[1];
+                    sm_b_tok[1] = sm_t4[2];  sm_b_p[1]   = sd1 * sm_p4[2];
+                    sm_b_tok[2] = sm_t4[3];  sm_b_p[2]   = sd1 * sm_p4[3];
                 } else if (slot == 1u) {
                     const float pa1 = sm_cprob[0];
-                    sm_ctok[4]  = chosen;    sm_cpar[4]  = 0; sm_cdep[4]  = 2u; sm_cprob[4]  = pa1 * (0.95f * sm_p4[0]);
-                    sm_ctok[1]  = sm_t4[1];  sm_cpar[1]  = 0; sm_cdep[1]  = 2u; sm_cprob[1]  = pa1 * (0.95f * sm_p4[1]);
-                    sm_ctok[3]  = sm_t4[2];  sm_cpar[3]  = 0; sm_cdep[3]  = 2u; sm_cprob[3]  = pa1 * (0.95f * sm_p4[2]);
+                    sm_ctok[4]  = chosen;    sm_cpar[4]  = 0; sm_cdep[4]  = 2u; sm_cprob[4]  = pa1 * (sd1 * sm_p4[0]);
+                    sm_ctok[1]  = sm_t4[1];  sm_cpar[1]  = 0; sm_cdep[1]  = 2u; sm_cprob[1]  = pa1 * (sd1 * sm_p4[1]);
+                    sm_ctok[3]  = sm_t4[2];  sm_cpar[3]  = 0; sm_cdep[3]  = 2u; sm_cprob[3]  = pa1 * (sd1 * sm_p4[2]);
                 } else if (slot == 2u) {
                     const float pa2 = sm_cprob[4];
-                    sm_ctok[7]  = chosen;    sm_cpar[7]  = 4; sm_cdep[7]  = 3u; sm_cprob[7]  = pa2 * (0.95f * sm_p4[0]);
-                    sm_ctok[5]  = sm_t4[1];  sm_cpar[5]  = 4; sm_cdep[5]  = 3u; sm_cprob[5]  = pa2 * (0.95f * sm_p4[1]);
-                    sm_ctok[6]  = sm_t4[2];  sm_cpar[6]  = 4; sm_cdep[6]  = 3u; sm_cprob[6]  = pa2 * (0.95f * sm_p4[2]);
+                    sm_ctok[7]  = chosen;    sm_cpar[7]  = 4; sm_cdep[7]  = 3u; sm_cprob[7]  = pa2 * (sd1 * sm_p4[0]);
+                    sm_ctok[5]  = sm_t4[1];  sm_cpar[5]  = 4; sm_cdep[5]  = 3u; sm_cprob[5]  = pa2 * (sd1 * sm_p4[1]);
+                    sm_ctok[6]  = sm_t4[2];  sm_cpar[6]  = 4; sm_cdep[6]  = 3u; sm_cprob[6]  = pa2 * (sd1 * sm_p4[2]);
                 } else if (slot == 3u) {
                     const float pa3 = sm_cprob[7];
-                    sm_ctok[9]  = chosen;    sm_cpar[9]  = 7; sm_cdep[9]  = 4u; sm_cprob[9]  = pa3 * (0.95f * sm_p4[0]);
-                    sm_ctok[8]  = sm_t4[1];  sm_cpar[8]  = 7; sm_cdep[8]  = 4u; sm_cprob[8]  = pa3 * (0.95f * sm_p4[1]);
+                    sm_ctok[9]  = chosen;    sm_cpar[9]  = 7; sm_cdep[9]  = 4u; sm_cprob[9]  = pa3 * (sd1 * sm_p4[0]);
+                    sm_ctok[8]  = sm_t4[1];  sm_cpar[8]  = 7; sm_cdep[8]  = 4u; sm_cprob[8]  = pa3 * (sd1 * sm_p4[1]);
                 } else if (slot == 4u) {
                     const float pa4 = sm_cprob[9];
-                    sm_ctok[11] = chosen;    sm_cpar[11] = 9; sm_cdep[11] = 5u; sm_cprob[11] = pa4 * (0.95f * sm_p4[0]);
-                    sm_ctok[10] = sm_t4[1];  sm_cpar[10] = 9; sm_cdep[10] = 5u; sm_cprob[10] = pa4 * (0.95f * sm_p4[1]);
+                    sm_ctok[11] = chosen;    sm_cpar[11] = 9; sm_cdep[11] = 5u; sm_cprob[11] = pa4 * (sd1 * sm_p4[0]);
+                    sm_ctok[10] = sm_t4[1];  sm_cpar[10] = 9; sm_cdep[10] = 5u; sm_cprob[10] = pa4 * (sd1 * sm_p4[1]);
                 } else if (slot == 5u) {
                     const float pa5 = sm_cprob[11];
-                    sm_ctok[13] = chosen;    sm_cpar[13] = 11; sm_cdep[13] = 6u; sm_cprob[13] = pa5 * (0.95f * sm_p4[0]);
-                    sm_ctok[12] = sm_t4[1];  sm_cpar[12] = 11; sm_cdep[12] = 6u; sm_cprob[12] = pa5 * (0.95f * sm_p4[1]);
+                    sm_ctok[13] = chosen;    sm_cpar[13] = 11; sm_cdep[13] = 6u; sm_cprob[13] = pa5 * (sd1 * sm_p4[0]);
+                    sm_ctok[12] = sm_t4[1];  sm_cpar[12] = 11; sm_cdep[12] = 6u; sm_cprob[12] = pa5 * (sd1 * sm_p4[1]);
                 } else if (slot == 6u) {
                     const float pa6 = sm_cprob[13];
-                    sm_ctok[15] = chosen;    sm_cpar[15] = 13; sm_cdep[15] = 7u; sm_cprob[15] = pa6 * (0.95f * sm_p4[0]);
-                    sm_ctok[14] = sm_t4[1];  sm_cpar[14] = 13; sm_cdep[14] = 7u; sm_cprob[14] = pa6 * (0.95f * sm_p4[1]);
+                    sm_ctok[15] = chosen;    sm_cpar[15] = 13; sm_cdep[15] = 7u; sm_cprob[15] = pa6 * (sd1 * sm_p4[0]);
+                    sm_ctok[14] = sm_t4[1];  sm_cpar[14] = 13; sm_cdep[14] = 7u; sm_cprob[14] = pa6 * (sd1 * sm_p4[1]);
                 }
             }
         }
@@ -6014,6 +6051,7 @@ dflash2_selector_walk_kernel(
 
     /* 2. Secondary branch continuations (greedy tree mode only; skipped in sampled linear Leviathan mode!) */
     if (!lev_active && slots >= 2u && top_k >= 2u) {
+        const float sd_br = (single_damp != 0u) ? 1.0f : 0.95f;
         /* 2a. Branch B: b1 -> b2 (-> b3 -> b4) at cids 44..47 */
         if (tid == 0u) {
             sm_ctok[44] = sm_b_tok[0]; sm_cprob[44] = sm_b_p[0]; sm_cpar[44] = -1; sm_cdep[44] = 1u;
@@ -6026,7 +6064,7 @@ dflash2_selector_walk_kernel(
             if (tid == 0u) {
                 pick_top4(1u);
                 sm_ctok[45]  = sm_t4[0];
-                sm_cprob[45] = sm_cprob[44] * (0.95f * sm_p4[0]);
+                sm_cprob[45] = sm_cprob[44] * (sd_br * sm_p4[0]);
                 sm_cpar[45]  = 44; sm_cdep[45] = 2u;
                 sm_do_branch = (slots >= 3u && sm_ctok[45] >= 0 && sm_cprob[45] >= 0.06f) ? 1u : 0u;
                 sm_pred_tok  = sm_ctok[45];
@@ -6037,7 +6075,7 @@ dflash2_selector_walk_kernel(
                 if (tid == 0u) {
                     pick_top4(2u);
                     sm_ctok[46]  = sm_t4[0];
-                    sm_cprob[46] = sm_cprob[45] * (0.95f * sm_p4[0]);
+                    sm_cprob[46] = sm_cprob[45] * (sd_br * sm_p4[0]);
                     sm_cpar[46]  = 45; sm_cdep[46] = 3u;
                     sm_do_branch = (slots >= 4u && sm_ctok[46] >= 0 && sm_cprob[46] >= 0.06f) ? 1u : 0u;
                     sm_pred_tok  = sm_ctok[46];
@@ -6048,7 +6086,7 @@ dflash2_selector_walk_kernel(
                     if (tid == 0u) {
                         pick_top4(3u);
                         sm_ctok[47]  = sm_t4[0];
-                        sm_cprob[47] = sm_cprob[46] * (0.95f * sm_p4[0]);
+                        sm_cprob[47] = sm_cprob[46] * (sd_br * sm_p4[0]);
                         sm_cpar[47]  = 46; sm_cdep[47] = 4u;
                     }
                 }
@@ -6069,7 +6107,7 @@ dflash2_selector_walk_kernel(
                 if (tid == 0u) {
                     pick_top4(1u);
                     sm_ctok[49]  = sm_t4[0];
-                    sm_cprob[49] = sm_cprob[48] * (0.95f * sm_p4[0]);
+                    sm_cprob[49] = sm_cprob[48] * (sd_br * sm_p4[0]);
                     sm_cpar[49]  = 48; sm_cdep[49] = 2u;
                 }
             }
@@ -6087,7 +6125,7 @@ dflash2_selector_walk_kernel(
                 if (tid == 0u) {
                     pick_top4(2u);
                     sm_ctok[2]  = sm_t4[0];
-                    sm_cprob[2] = sm_cprob[1] * (0.95f * sm_p4[0]);
+                    sm_cprob[2] = sm_cprob[1] * (sd_br * sm_p4[0]);
                     sm_cpar[2]  = 1; sm_cdep[2] = 3u;
                 }
             }
@@ -6325,7 +6363,8 @@ dflash2_selector_walk_step2_kernel(
     float draft_delta_ms, float step2_damp,
     uint32_t cost_model = 1u,
     const DFlash2DraftSampleCfg* __restrict__ lev_cfg = nullptr,
-    DFlash2DraftDist* __restrict__ draft_dists = nullptr)
+    DFlash2DraftDist* __restrict__ draft_dists = nullptr,
+    uint32_t single_damp = 1u)
 {
     const uint32_t tid    = threadIdx.x;
     const uint32_t warp   = tid >> 5;
@@ -6452,6 +6491,7 @@ dflash2_selector_walk_step2_kernel(
     float s2_min_p       = 1.0f;
     int8_t cur_par  = 15;
     const float eff_damp = (step2_damp > 0.0f) ? step2_damp : ((params->step1_raw_chain_prob >= 0.65f) ? 0.965f : 0.94f);
+    const float tree_sd2 = (single_damp != 0u) ? 1.0f : eff_damp;
     for (uint32_t slot = 0u; slot < n_ext; ++slot) {
         const int32_t next_slot = (use_sv_prefetch && slot + 1u < n_ext) ? (int32_t)(slot + 1u) : -1;
         eval_slot(slot, next_slot);
@@ -6503,8 +6543,8 @@ dflash2_selector_walk_step2_kernel(
                 const uint32_t cid_alt  = 16u + 2u * slot;
                 const uint32_t cid_main = 17u + 2u * slot;
                 const uint8_t  dep      = (uint8_t)(8u + slot);
-                const float    jp_alt   = cur_joint * (eff_damp * p1);
-                const float    jp_main  = cur_joint * (eff_damp * p0);
+                const float    jp_alt   = cur_joint * (tree_sd2 * p1);
+                const float    jp_main  = cur_joint * (tree_sd2 * p0);
 
                 params->draft_tokens[gslot] = tok0;
                 params->slot_prob[gslot]    = p0;
@@ -6625,7 +6665,8 @@ dflash2_selector_walk_step3_kernel(
     DFlash2DeviceParams* __restrict__ params,
     uint32_t slots, uint32_t top_k, uint32_t rank,
     float draft_delta_ms, float step2_damp,
-    uint32_t cost_model = 1u)
+    uint32_t cost_model = 1u,
+    uint32_t single_damp = 1u)
 {
     const uint32_t tid    = threadIdx.x;
     const uint32_t warp   = tid >> 5;
@@ -6740,6 +6781,7 @@ dflash2_selector_walk_step3_kernel(
     float cur_joint = (tid == 0u) ? params->tree_cand_prob[29] : 0.0f;
     int8_t cur_par  = 29;
     const float eff_damp = (step2_damp > 0.0f) ? step2_damp : ((params->step2_raw_chain_prob >= 0.65f) ? 0.965f : 0.94f);
+    const float tree_sd3 = (single_damp != 0u) ? 1.0f : eff_damp;
     for (uint32_t slot = 0u; slot < n_ext; ++slot) {
         const int32_t next_slot = (use_sv_prefetch && slot + 1u < n_ext) ? (int32_t)(slot + 1u) : -1;
         eval_slot(slot, next_slot);
@@ -6777,8 +6819,8 @@ dflash2_selector_walk_step3_kernel(
             const uint32_t cid_alt  = 30u + 2u * slot;
             const uint32_t cid_main = 31u + 2u * slot;
             const uint8_t  dep      = (uint8_t)(15u + slot);
-            const float    jp_alt   = cur_joint * (eff_damp * p1);
-            const float    jp_main  = cur_joint * (eff_damp * p0);
+            const float    jp_alt   = cur_joint * (tree_sd3 * p1);
+            const float    jp_main  = cur_joint * (tree_sd3 * p0);
 
             params->draft_tokens[14u + slot] = tok0;
             params->slot_prob[14u + slot]    = p0;
@@ -8419,7 +8461,7 @@ static __device__ __forceinline__ void df2_tree_write_kv_nvfp4_warp(
     }
 }
 
-/* Shared GPU-side optimal tree selection & topological layout (used by BOTH sparse 14-branch SWITCH graph and eager mode!) */
+/* Shared GPU-side optimal tree selection & topological layout (used by BOTH sparse 15-branch SWITCH graph and eager mode!) */
 static __device__ uint32_t dflash2_tree_select_prep_common(
     DFlash2TreeVerifyState* __restrict__ tvst,
     const DFlash2DeviceParams* __restrict__ params,
@@ -8428,7 +8470,9 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
     BatchDecodeControl* __restrict__ bctrl,
     float draft_delta_ms,
     uint32_t cost_model,
-    bool use_sparse_switch)
+    bool use_sparse_switch,
+    uint32_t single_damp,
+    float step2_damp_override)
 {
     const uint32_t t_min  = max(1u, min(sw_in->tree_T_min, DFLASH2_MAX_TREE));
     const uint32_t t_max  = max(t_min, min(sw_in->tree_T_max, DFLASH2_MAX_TREE));
@@ -8471,13 +8515,15 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
             tvst->gdn_save_slot[r]    = 255u;
             tvst->gdn_restore_slot[r] = -1;
         }
-        tvst->pos0         = sw_in->pos0;
-        tvst->T_tot        = row;
-        tvst->n_acc        = 0u;
-        tvst->bonus_tok    = 0;
-        tvst->pred_exp_acc = 0.0f;
-        tvst->rope_delta   = sw_in->rope_delta;
-        tvst->ignore_eos   = sw_in->ignore_eos;
+        tvst->pos0            = sw_in->pos0;
+        tvst->T_tot           = row;
+        tvst->n_acc           = 0u;
+        tvst->bonus_tok       = 0;
+        tvst->pred_exp_acc    = 0.0f;
+        tvst->rope_delta      = sw_in->rope_delta;
+        tvst->ignore_eos      = sw_in->ignore_eos;
+        tvst->tree_T_max_cap  = t_max;
+        tvst->is_linear_chain = 1u;
 
         ctrl->token_id   = sw_in->anchor_token;
         ctrl->pos        = sw_in->pos0;
@@ -8496,14 +8542,41 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
     const bool gdn_bf16   = (sw_in->gdn_state_bf16 != 0u);
     const float pcal      = (sw_in->prob_cal > 0.25f) ? fminf(1.00f, sw_in->prob_cal) : 1.0f;
 
-    __shared__ float pcal_pow[DFLASH2_MAX_TREE];
-    pcal_pow[0] = 1.0f;
-    for (uint32_t d = 1u; d < DFLASH2_MAX_TREE; ++d) {
-        pcal_pow[d] = pcal_pow[d - 1u] * pcal;
+    /* Sprint 26B: Single-damping calibration across depths 1..23 (eliminates 0.95^d * pcal^d double collapse!).
+     * Strictly monotone cal_pow[d] <= cal_pow[d-1] => guarantees cal_prob(child) <= cal_prob(parent) (prefix-closed!).
+     * - Step-1 only (prose/low-mid conf): step_d = min(0.95, pcal) -> never over-speculates prose.
+     * - Chained Step-2/3 (high-conf chain): linear pcal * step_d^d -> unlocks T=18/20/24 on code/struct. */
+    __shared__ float cal_pow[DFLASH2_MAX_TREE];
+    cal_pow[0] = 1.0f;
+    bool need_resort = (pcal < 0.999f);
+    if (single_damp != 0u) {
+        if (params->chain_triggered == 0u) {
+            const float step_d = fminf(0.95f, pcal);
+            for (uint32_t d = 1u; d < DFLASH2_MAX_TREE; ++d) {
+                cal_pow[d] = cal_pow[d - 1u] * step_d;
+            }
+            need_resort = true;
+        } else {
+            float step_d = (step2_damp_override > 0.0f)
+                ? step2_damp_override
+                : ((params->step1_raw_chain_prob >= 0.75f || params->step2_raw_chain_prob >= 0.65f) ? 0.99f : 0.975f);
+            if (pcal < 0.88f) {
+                step_d = fminf(step_d, 0.50f + 0.50f * pcal);
+            }
+            cal_pow[1] = pcal * step_d;
+            for (uint32_t d = 2u; d < DFLASH2_MAX_TREE; ++d) {
+                cal_pow[d] = cal_pow[d - 1u] * step_d;
+            }
+            need_resort = true;
+        }
+    } else {
+        for (uint32_t d = 1u; d < DFLASH2_MAX_TREE; ++d) {
+            cal_pow[d] = cal_pow[d - 1u] * pcal;
+        }
     }
 
-    /* Filter candidate order by depth <= kd_max and re-sort by geometric depth-calibrated joint prob
-     * (pcal <= 1.0 guarantees cal_prob(child) <= cal_prob(parent) -> strictly prefix-closed!). */
+    /* Filter candidate order by depth <= kd_max and re-sort by calibrated joint prob
+     * (cal_pow[d] <= cal_pow[d-1] guarantees cal_prob(child) <= cal_prob(parent) -> strictly prefix-closed!). */
     __shared__ uint8_t filt[DFLASH2_MAX_TREE_CANDS];
     __shared__ float   filt_p[DFLASH2_MAX_TREE_CANDS];
     __shared__ uint8_t chosen[DFLASH2_MAX_TREE_CANDS];
@@ -8517,11 +8590,11 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
             params->tree_cand_dep[cid] <= kd_max) {
             const uint32_t dep = min((uint32_t)params->tree_cand_dep[cid], DFLASH2_MAX_TREE - 1u);
             filt[n_filt]   = cid;
-            filt_p[n_filt] = params->tree_cand_prob[cid] * pcal_pow[dep];
+            filt_p[n_filt] = params->tree_cand_prob[cid] * cal_pow[dep];
             ++n_filt;
         }
     }
-    if (pcal < 0.999f) {
+    if (need_resort) {
         for (uint32_t i = 1u; i < n_filt; ++i) {
             const uint8_t key = filt[i];
             const float   kp  = filt_p[i];
@@ -8589,6 +8662,7 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
     tvst->gdn_restore_slot[0] = -1;
 
     uint32_t row = 1u;
+    bool is_linear = true;
     for (uint32_t cid = 0u; cid < DFLASH2_MAX_TREE_CANDS && row < t_max; ++cid) {
         if (!chosen[cid]) continue;
         const int8_t par_cid = params->tree_cand_par[cid];
@@ -8598,6 +8672,7 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
         cid_to_row[cid] = (int8_t)row;
         tvst->vtoks[row]  = params->tree_cand_tok[cid];
         tvst->parent[row] = par_row;
+        if ((uint32_t)par_row != row - 1u) is_linear = false;
         const uint8_t dep = (uint8_t)(tvst->depth[(uint32_t)par_row] + 1u);
         tvst->depth[row]  = dep;
         for (uint8_t d = 0u; d < dep; ++d) {
@@ -8617,13 +8692,15 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
         ++row;
     }
 
-    tvst->pos0         = sw_in->pos0;
-    tvst->T_tot        = row;
-    tvst->n_acc        = 0u;
-    tvst->bonus_tok    = 0;
-    tvst->pred_exp_acc = best_raw_sum;
-    tvst->rope_delta   = sw_in->rope_delta;
-    tvst->ignore_eos   = sw_in->ignore_eos;
+    tvst->pos0            = sw_in->pos0;
+    tvst->T_tot           = row;
+    tvst->n_acc           = 0u;
+    tvst->bonus_tok       = 0;
+    tvst->pred_exp_acc    = best_raw_sum;
+    tvst->rope_delta      = sw_in->rope_delta;
+    tvst->ignore_eos      = sw_in->ignore_eos;
+    tvst->tree_T_max_cap  = t_max;
+    tvst->is_linear_chain = is_linear ? 1u : 0u;
 
     ctrl->token_id   = sw_in->anchor_token;
     ctrl->pos        = sw_in->pos0;
@@ -8648,11 +8725,14 @@ dflash2_tree_switch_select_prep_kernel(
     DecodeControl* __restrict__ ctrl,
     BatchDecodeControl* __restrict__ bctrl,
     float draft_delta_ms,
-    uint32_t cost_model)
+    uint32_t cost_model,
+    uint32_t single_damp,
+    float step2_damp_override)
 {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     const uint32_t T_tot = dflash2_tree_select_prep_common(
-        tvst, params, sw_in, ctrl, bctrl, draft_delta_ms, cost_model, true);
+        tvst, params, sw_in, ctrl, bctrl, draft_delta_ms, cost_model, true,
+        single_damp, step2_damp_override);
     cudaGraphSetConditional(cond_handle, dflash2_tree_T_to_switch_branch(T_tot));
 }
 #endif
@@ -8665,11 +8745,14 @@ dflash2_tree_prep_eager_kernel(
     DecodeControl* __restrict__ ctrl,
     BatchDecodeControl* __restrict__ bctrl,
     float draft_delta_ms,
-    uint32_t cost_model)
+    uint32_t cost_model,
+    uint32_t single_damp,
+    float step2_damp_override)
 {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     (void)dflash2_tree_select_prep_common(
-        tvst, params, sw_in, ctrl, bctrl, draft_delta_ms, cost_model, false);
+        tvst, params, sw_in, ctrl, bctrl, draft_delta_ms, cost_model, false,
+        single_damp, step2_damp_override);
 }
 
 __global__ void __launch_bounds__(32)
@@ -8787,6 +8870,296 @@ dflash2_tree_gdn_conv_silu_verify_kernel(
     }
 }
 
+/* Sprint 26B: Single-Wave 12-CTA/SM (576 CTAs/wave >= 512) Bit-Exact D=128 Tree/Linear GDN Scan Verify!
+ * - Moves tree checkpoints s0/s1 to SMEM (uint4 BF16 = 4 KiB / float4 FP32 = 8 KiB) -> frees 16 regs -> REG <= 40!
+ * - Cooperatively stages q & k into SoA zero-bank-conflict SMEM (4 steps/chunk for BF16 = 4 KiB -> 8 KiB total -> 12 CTAs/SM!).
+ * - Dedicated is_linear_chain fast path eliminates restore/save loads & branches on suffix bursts & unbranched chains.
+ * - Non-.nc 256B L2::evict_first state load preserves L2 residency for qkv/rec/out; skips padded tail rows >= T_tot.
+ * - ZERO PDL, 100.000% IEEE-754 bit-exact match to reference 32-lane FP32/BF16 GDN scan. */
+template <bool STATE_BF16>
+__global__ void __launch_bounds__(128, STATE_BF16 ? 12 : 11)
+dflash2_tree_gdn_scan_verify_d128_kernel(
+    float* __restrict__ out,
+    void* __restrict__ state,
+    const float* __restrict__ qkv,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ rec_delta_layer, /* [2, DFLASH2_MAX_TREE, Hv, 128] */
+    float* __restrict__ rec_k_layer,     /* [2, DFLASH2_MAX_TREE, Hk, 128] */
+    float* __restrict__ rec_decay_layer, /* [2, DFLASH2_MAX_TREE, Hv] */
+    const DFlash2TreeVerifyState* __restrict__ tvst,
+    const DFlash2LazyGdnState* __restrict__ lazy_gdn,
+    uint32_t T, uint32_t Hk, uint32_t Hv, bool vhead_tiled)
+{
+    constexpr uint32_t T_CHUNK = STATE_BF16 ? 4u : 1u;
+
+    __shared__ float4 s_q_lo[T_CHUNK][16];
+    __shared__ float4 s_q_hi[T_CHUNK][16];
+    __shared__ float4 s_k_lo[T_CHUNK][16];
+    __shared__ float4 s_k_hi[T_CHUNK][16];
+    __shared__ uint4  s_ckpt_bf16[STATE_BF16 ? 2 : 1][STATE_BF16 ? 128 : 1];
+    __shared__ float4 s_ckpt_fp32[STATE_BF16 ? 1 : 2][STATE_BF16 ? 1 : 128][STATE_BF16 ? 1 : 2];
+
+    const uint32_t h = blockIdx.y;
+    if (h >= Hv) return;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t warp    = tid >> 5;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t subwarp = tid >> 4;
+    const uint32_t hlane   = tid & 15u;
+    const uint32_t dv      = blockIdx.x * 8u + subwarp;
+    const uint32_t k0      = hlane * 8u;
+
+    const uint32_t v_per_k = Hv / Hk;
+    const uint32_t kh      = vhead_tiled ? (h % Hk) : (h / v_per_k);
+    const uint32_t C       = (2u * Hk + Hv) * 128u;
+    const uint64_t idx     = ((uint64_t)h * 128u + dv) * 128u + k0;
+
+    const uint32_t n_pend  = (lazy_gdn != nullptr) ? lazy_gdn->pending : 0u;
+    const uint32_t rd_bank = (lazy_gdn != nullptr) ? (lazy_gdn->bank & 1u) : 0u;
+    const uint32_t is_tree = (lazy_gdn != nullptr) ? lazy_gdn->is_tree : 0u;
+    const uint32_t wr_bank = (lazy_gdn != nullptr) ? (rd_bank ^ 1u) : 0u;
+
+    const uint64_t rd_dec_base = (uint64_t)rd_bank * DFLASH2_MAX_TREE * Hv;
+    const uint64_t rd_del_base = (uint64_t)rd_bank * DFLASH2_MAX_TREE * Hv * 128u;
+    const uint64_t rd_k_base   = (uint64_t)rd_bank * DFLASH2_MAX_TREE * Hk * 128u;
+    const uint64_t wr_dec_base = (uint64_t)wr_bank * DFLASH2_MAX_TREE * Hv;
+    const uint64_t wr_del_base = (uint64_t)wr_bank * DFLASH2_MAX_TREE * Hv * 128u;
+    const uint64_t wr_k_base   = (uint64_t)wr_bank * DFLASH2_MAX_TREE * Hk * 128u;
+
+    const uint64_t l2_pol = l2_evict_first_policy();
+    float st[8];
+    if constexpr (STATE_BF16) {
+        df2_unpack_bf16_x8(st, df2_load_state_evict_first_u4((const __nv_bfloat16*)state + idx, l2_pol));
+    } else {
+        const float* sp = (const float*)state + idx;
+        const uint4 raw0 = df2_load_state_evict_first_u4(sp, l2_pol);
+        const uint4 raw1 = df2_load_state_evict_first_u4(sp + 4u, l2_pol);
+        st[0] = __uint_as_float(raw0.x); st[1] = __uint_as_float(raw0.y);
+        st[2] = __uint_as_float(raw0.z); st[3] = __uint_as_float(raw0.w);
+        st[4] = __uint_as_float(raw1.x); st[5] = __uint_as_float(raw1.y);
+        st[6] = __uint_as_float(raw1.z); st[7] = __uint_as_float(raw1.w);
+    }
+
+    if (n_pend > 0u) {
+        #pragma unroll 1
+        for (uint32_t d0 = 0u; d0 < n_pend; d0 += T_CHUNK) {
+            const uint32_t cn = min(T_CHUNK, n_pend - d0);
+            if constexpr (T_CHUNK == 4u) {
+                if (warp < cn) {
+                    const uint32_t row = is_tree ? (uint32_t)lazy_gdn->path[rd_bank][d0 + warp] : (d0 + warp);
+                    const float4 kv = *(const float4*)(rec_k_layer + rd_k_base + ((uint64_t)row * Hk + kh) * 128u + (lane << 2));
+                    if ((lane & 1u) == 0u) s_k_lo[warp][lane >> 1] = kv;
+                    else                   s_k_hi[warp][lane >> 1] = kv;
+                }
+            } else {
+                if (warp == 0u) {
+                    const uint32_t row = is_tree ? (uint32_t)lazy_gdn->path[rd_bank][d0] : d0;
+                    const float4 kv = *(const float4*)(rec_k_layer + rd_k_base + ((uint64_t)row * Hk + kh) * 128u + (lane << 2));
+                    if ((lane & 1u) == 0u) s_k_lo[0][lane >> 1] = kv;
+                    else                   s_k_hi[0][lane >> 1] = kv;
+                }
+            }
+            __syncthreads();
+            #pragma unroll 1
+            for (uint32_t ld = 0u; ld < cn; ++ld) {
+                const uint32_t row   = is_tree ? (uint32_t)lazy_gdn->path[rd_bank][d0 + ld] : (d0 + ld);
+                const float    decay = rec_decay_layer[rd_dec_base + (uint64_t)row * Hv + h];
+                const float    delta = rec_delta_layer[rd_del_base + ((uint64_t)row * Hv + h) * 128u + dv];
+                const float4   k0v   = s_k_lo[ld][hlane];
+                const float4   k1v   = s_k_hi[ld][hlane];
+                st[0] = fmaf(k0v.x, delta, __fmul_rn(st[0], decay));
+                st[1] = fmaf(k0v.y, delta, __fmul_rn(st[1], decay));
+                st[2] = fmaf(k0v.z, delta, __fmul_rn(st[2], decay));
+                st[3] = fmaf(k0v.w, delta, __fmul_rn(st[3], decay));
+                st[4] = fmaf(k1v.x, delta, __fmul_rn(st[4], decay));
+                st[5] = fmaf(k1v.y, delta, __fmul_rn(st[5], decay));
+                st[6] = fmaf(k1v.z, delta, __fmul_rn(st[6], decay));
+                st[7] = fmaf(k1v.w, delta, __fmul_rn(st[7], decay));
+                if constexpr (STATE_BF16) {
+                    df2_round_bf16_x8(st);
+                }
+            }
+            __syncthreads();
+        }
+        if constexpr (STATE_BF16) {
+            df2_store_bf16_x8((__nv_bfloat16*)state + idx, st, false);
+        } else {
+            float* sp = (float*)state + idx;
+            __stcs((float4*)sp,        make_float4(st[0], st[1], st[2], st[3]));
+            __stcs((float4*)(sp + 4u), make_float4(st[4], st[5], st[6], st[7]));
+        }
+    }
+
+    const uint32_t T_tot = (tvst != nullptr) ? tvst->T_tot : T;
+    const uint32_t T_eff = (T_tot > 0u && T_tot < T) ? T_tot : T;
+    const bool is_linear = (tvst != nullptr && tvst->is_linear_chain != 0u);
+    const bool write_k_cta = (blockIdx.x == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
+
+    auto stage_qk_chunk = [&](uint32_t t0, uint32_t cn) __attribute__((always_inline)) {
+        if constexpr (T_CHUNK == 4u) {
+            if (warp < cn) {
+                const uint32_t ts = t0 + warp;
+                const float* qp = qkv + (uint64_t)ts * C + kh * 128u + (lane << 2);
+                const float* kp = qp + Hk * 128u;
+                const float4 qv = *(const float4*)qp;
+                const float4 kv = *(const float4*)kp;
+                if ((lane & 1u) == 0u) {
+                    s_q_lo[warp][lane >> 1] = qv;
+                    s_k_lo[warp][lane >> 1] = kv;
+                } else {
+                    s_q_hi[warp][lane >> 1] = qv;
+                    s_k_hi[warp][lane >> 1] = kv;
+                }
+                if (write_k_cta) {
+                    *(float4*)(rec_k_layer + wr_k_base + ((uint64_t)ts * Hk + kh) * 128u + (lane << 2)) = kv;
+                }
+                if (blockIdx.x == 0u && lane == 0u) {
+                    rec_decay_layer[wr_dec_base + (uint64_t)ts * Hv + h] = a[(uint64_t)ts * Hv + h];
+                }
+            }
+        } else {
+            if (warp == 0u) {
+                const float* qp = qkv + (uint64_t)t0 * C + kh * 128u + (lane << 2);
+                const float* kp = qp + Hk * 128u;
+                const float4 qv = *(const float4*)qp;
+                const float4 kv = *(const float4*)kp;
+                if ((lane & 1u) == 0u) {
+                    s_q_lo[0][lane >> 1] = qv;
+                    s_k_lo[0][lane >> 1] = kv;
+                } else {
+                    s_q_hi[0][lane >> 1] = qv;
+                    s_k_hi[0][lane >> 1] = kv;
+                }
+                if (write_k_cta) {
+                    *(float4*)(rec_k_layer + wr_k_base + ((uint64_t)t0 * Hk + kh) * 128u + (lane << 2)) = kv;
+                }
+                if (blockIdx.x == 0u && lane == 0u) {
+                    rec_decay_layer[wr_dec_base + (uint64_t)t0 * Hv + h] = a[(uint64_t)t0 * Hv + h];
+                }
+            }
+        }
+        __syncthreads();
+    };
+
+    if (is_linear) {
+        /* Fast path: unbranched linear chain (suffix bursts & forkless chains) — ZERO checkpoint traffic or branches! */
+        #pragma unroll 1
+        for (uint32_t t0 = 0u; t0 < T_eff; t0 += T_CHUNK) {
+            const uint32_t cn = min(T_CHUNK, T_eff - t0);
+            stage_qk_chunk(t0, cn);
+            #pragma unroll 1
+            for (uint32_t lt = 0u; lt < cn; ++lt) {
+                const uint32_t t     = t0 + lt;
+                const float    decay = a[(uint64_t)t * Hv + h];
+                const float    beta  = b[(uint64_t)t * Hv + h];
+                const float    v     = qkv[(uint64_t)t * C + 2u * Hk * 128u + h * 128u + dv];
+                const float4   k0v   = s_k_lo[lt][hlane];
+                const float4   k1v   = s_k_hi[lt][hlane];
+
+                st[0] = __fmul_rn(st[0], decay); st[1] = __fmul_rn(st[1], decay);
+                st[2] = __fmul_rn(st[2], decay); st[3] = __fmul_rn(st[3], decay);
+                st[4] = __fmul_rn(st[4], decay); st[5] = __fmul_rn(st[5], decay);
+                st[6] = __fmul_rn(st[6], decay); st[7] = __fmul_rn(st[7], decay);
+                const float u_lo  = fmaf(st[3], k0v.w, fmaf(st[2], k0v.z, fmaf(st[1], k0v.y, fmaf(st[0], k0v.x, 0.0f))));
+                const float u_hi  = fmaf(st[7], k1v.w, fmaf(st[6], k1v.z, fmaf(st[5], k1v.y, fmaf(st[4], k1v.x, 0.0f))));
+                const float delta = (v - df2_halfwarp_sum_bitexact(u_lo, u_hi)) * beta;
+
+                st[0] = fmaf(k0v.x, delta, st[0]); st[1] = fmaf(k0v.y, delta, st[1]);
+                st[2] = fmaf(k0v.z, delta, st[2]); st[3] = fmaf(k0v.w, delta, st[3]);
+                st[4] = fmaf(k1v.x, delta, st[4]); st[5] = fmaf(k1v.y, delta, st[5]);
+                st[6] = fmaf(k1v.z, delta, st[6]); st[7] = fmaf(k1v.w, delta, st[7]);
+
+                const float4 q0v = s_q_lo[lt][hlane];
+                const float4 q1v = s_q_hi[lt][hlane];
+                const float o_lo = fmaf(st[3], q0v.w, fmaf(st[2], q0v.z, fmaf(st[1], q0v.y, fmaf(st[0], q0v.x, 0.0f))));
+                const float o_hi = fmaf(st[7], q1v.w, fmaf(st[6], q1v.z, fmaf(st[5], q1v.y, fmaf(st[4], q1v.x, 0.0f))));
+                const float o    = df2_halfwarp_sum_bitexact(o_lo, o_hi);
+                if (hlane == 0u) {
+                    out[((uint64_t)t * Hv + h) * 128u + dv] = o;
+                    rec_delta_layer[wr_del_base + ((uint64_t)t * Hv + h) * 128u + dv] = delta;
+                }
+                if constexpr (STATE_BF16) {
+                    if (t + 1u < T_eff) df2_round_bf16_x8(st);
+                }
+            }
+            if (t0 + cn < T_eff) __syncthreads();
+        }
+    } else {
+        /* Forked tree path: SMEM 2-checkpoint save/restore frees 16 regs for single-wave occupancy! */
+        #pragma unroll 1
+        for (uint32_t t0 = 0u; t0 < T_eff; t0 += T_CHUNK) {
+            const uint32_t cn = min(T_CHUNK, T_eff - t0);
+            stage_qk_chunk(t0, cn);
+            #pragma unroll 1
+            for (uint32_t lt = 0u; lt < cn; ++lt) {
+                const uint32_t t  = t0 + lt;
+                const int8_t   rs = tvst->gdn_restore_slot[t];
+                if (rs == 0 || rs == 1) {
+                    if constexpr (STATE_BF16) {
+                        df2_unpack_bf16_x8(st, s_ckpt_bf16[rs][tid]);
+                    } else {
+                        const float4 c0 = s_ckpt_fp32[rs][tid][0];
+                        const float4 c1 = s_ckpt_fp32[rs][tid][1];
+                        st[0] = c0.x; st[1] = c0.y; st[2] = c0.z; st[3] = c0.w;
+                        st[4] = c1.x; st[5] = c1.y; st[6] = c1.z; st[7] = c1.w;
+                    }
+                }
+
+                const float  decay = a[(uint64_t)t * Hv + h];
+                const float  beta  = b[(uint64_t)t * Hv + h];
+                const float  v     = qkv[(uint64_t)t * C + 2u * Hk * 128u + h * 128u + dv];
+                const float4 k0v   = s_k_lo[lt][hlane];
+                const float4 k1v   = s_k_hi[lt][hlane];
+
+                st[0] = __fmul_rn(st[0], decay); st[1] = __fmul_rn(st[1], decay);
+                st[2] = __fmul_rn(st[2], decay); st[3] = __fmul_rn(st[3], decay);
+                st[4] = __fmul_rn(st[4], decay); st[5] = __fmul_rn(st[5], decay);
+                st[6] = __fmul_rn(st[6], decay); st[7] = __fmul_rn(st[7], decay);
+                const float u_lo  = fmaf(st[3], k0v.w, fmaf(st[2], k0v.z, fmaf(st[1], k0v.y, fmaf(st[0], k0v.x, 0.0f))));
+                const float u_hi  = fmaf(st[7], k1v.w, fmaf(st[6], k1v.z, fmaf(st[5], k1v.y, fmaf(st[4], k1v.x, 0.0f))));
+                const float delta = (v - df2_halfwarp_sum_bitexact(u_lo, u_hi)) * beta;
+
+                st[0] = fmaf(k0v.x, delta, st[0]); st[1] = fmaf(k0v.y, delta, st[1]);
+                st[2] = fmaf(k0v.z, delta, st[2]); st[3] = fmaf(k0v.w, delta, st[3]);
+                st[4] = fmaf(k1v.x, delta, st[4]); st[5] = fmaf(k1v.y, delta, st[5]);
+                st[6] = fmaf(k1v.z, delta, st[6]); st[7] = fmaf(k1v.w, delta, st[7]);
+
+                const float4 q0v = s_q_lo[lt][hlane];
+                const float4 q1v = s_q_hi[lt][hlane];
+                const float o_lo = fmaf(st[3], q0v.w, fmaf(st[2], q0v.z, fmaf(st[1], q0v.y, fmaf(st[0], q0v.x, 0.0f))));
+                const float o_hi = fmaf(st[7], q1v.w, fmaf(st[6], q1v.z, fmaf(st[5], q1v.y, fmaf(st[4], q1v.x, 0.0f))));
+                const float o    = df2_halfwarp_sum_bitexact(o_lo, o_hi);
+                if (hlane == 0u) {
+                    out[((uint64_t)t * Hv + h) * 128u + dv] = o;
+                    rec_delta_layer[wr_del_base + ((uint64_t)t * Hv + h) * 128u + dv] = delta;
+                }
+
+                if (t + 1u < T_eff) {
+                    const uint8_t ss = tvst->gdn_save_slot[t];
+                    if constexpr (STATE_BF16) {
+                        const uint4 packed = df2_pack_bf16_x8(st);
+                        if (ss == 0u || ss == 1u) s_ckpt_bf16[ss][tid] = packed;
+                        df2_unpack_bf16_x8(st, packed);
+                    } else {
+                        if (ss == 0u || ss == 1u) {
+                            s_ckpt_fp32[ss][tid][0] = make_float4(st[0], st[1], st[2], st[3]);
+                            s_ckpt_fp32[ss][tid][1] = make_float4(st[4], st[5], st[6], st[7]);
+                        }
+                    }
+                }
+            }
+            if (t0 + cn < T_eff) __syncthreads();
+        }
+    }
+
+    if (hlane == 0u) {
+        for (uint32_t t = T_eff; t < T; ++t) {
+            out[((uint64_t)t * Hv + h) * 128u + dv] = 0.0f;
+        }
+    }
+}
+
 template <uint32_t D, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 dflash2_tree_gdn_scan_verify_kernel(
@@ -8819,122 +9192,6 @@ dflash2_tree_gdn_scan_verify_kernel(
     const uint64_t wr_dec_base = (uint64_t)wr_bank * DFLASH2_MAX_TREE * Hv;
     const uint64_t wr_del_base = (uint64_t)wr_bank * DFLASH2_MAX_TREE * Hv * D;
     const uint64_t wr_k_base   = (uint64_t)wr_bank * DFLASH2_MAX_TREE * Hk * D;
-
-    if constexpr (D == 128u) {
-        /* 8 half-warps (16 lanes x 8 dk = 128-bit uint4 BF16 / 2x float4 FP32 state I/O) */
-        const uint32_t subwarp = threadIdx.x >> 4;
-        const uint32_t hlane   = threadIdx.x & 15u;
-        const uint32_t dv      = blockIdx.x * 8u + subwarp;
-        if (dv >= 128u) return;
-        const uint32_t k0  = hlane * 8u;
-        const uint64_t idx = ((uint64_t)h * 128u + dv) * 128u + k0;
-
-        float st[8];
-        if constexpr (STATE_BF16) {
-            df2_unpack_bf16_x8(st, df2_load_raw_bf16_x8((const __nv_bfloat16*)state + idx));
-        } else {
-            const float* sp = (const float*)state + idx;
-            const float4 sv0 = __ldcs((const float4*)sp);
-            const float4 sv1 = __ldcs((const float4*)(sp + 4u));
-            st[0] = sv0.x; st[1] = sv0.y; st[2] = sv0.z; st[3] = sv0.w;
-            st[4] = sv1.x; st[5] = sv1.y; st[6] = sv1.z; st[7] = sv1.w;
-        }
-
-        if (n_pend > 0u) {
-            for (uint32_t d = 0u; d < n_pend; ++d) {
-                const uint32_t row = is_tree ? (uint32_t)lazy_gdn->path[rd_bank][d] : d;
-                const float decay  = rec_decay_layer[rd_dec_base + (uint64_t)row * Hv + h];
-                const float delta  = rec_delta_layer[rd_del_base + ((uint64_t)row * Hv + h) * 128u + dv];
-                const float* kp    = rec_k_layer + rd_k_base + ((uint64_t)row * Hk + kh) * 128u + k0;
-                const float4 k0v   = *(const float4*)kp;
-                const float4 k1v   = *(const float4*)(kp + 4u);
-                st[0] = fmaf(k0v.x, delta, __fmul_rn(st[0], decay));
-                st[1] = fmaf(k0v.y, delta, __fmul_rn(st[1], decay));
-                st[2] = fmaf(k0v.z, delta, __fmul_rn(st[2], decay));
-                st[3] = fmaf(k0v.w, delta, __fmul_rn(st[3], decay));
-                st[4] = fmaf(k1v.x, delta, __fmul_rn(st[4], decay));
-                st[5] = fmaf(k1v.y, delta, __fmul_rn(st[5], decay));
-                st[6] = fmaf(k1v.z, delta, __fmul_rn(st[6], decay));
-                st[7] = fmaf(k1v.w, delta, __fmul_rn(st[7], decay));
-                if constexpr (STATE_BF16) {
-                    df2_round_bf16_x8(st);
-                }
-            }
-            if constexpr (STATE_BF16) {
-                df2_store_bf16_x8((__nv_bfloat16*)state + idx, st, false);
-            } else {
-                float* sp = (float*)state + idx;
-                __stcs((float4*)sp,       make_float4(st[0], st[1], st[2], st[3]));
-                __stcs((float4*)(sp + 4u), make_float4(st[4], st[5], st[6], st[7]));
-            }
-        }
-
-        float s0[8], s1[8];
-        #pragma unroll
-        for (uint32_t i = 0u; i < 8u; ++i) { s0[i] = 0.0f; s1[i] = 0.0f; }
-
-        const bool write_k = (dv == 0u) && (vhead_tiled ? (h < Hk) : (h == kh * v_per_k));
-        #pragma unroll 1
-        for (uint32_t t = 0u; t < T; ++t) {
-            const int8_t rs = tvst->gdn_restore_slot[t];
-            if (rs == 0) {
-                #pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) st[i] = s0[i];
-            } else if (rs == 1) {
-                #pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) st[i] = s1[i];
-            }
-
-            const float* q = qkv + (uint64_t)t * C + kh * 128u + k0;
-            const float* k = q + Hk * 128u;
-            const float decay = a[(uint64_t)t * Hv + h];
-            const float beta  = b[(uint64_t)t * Hv + h];
-            const float4 q0v = *(const float4*)q;
-            const float4 q1v = *(const float4*)(q + 4u);
-            const float4 k0v = *(const float4*)k;
-            const float4 k1v = *(const float4*)(k + 4u);
-            if (write_k) {
-                float* rkp = rec_k_layer + wr_k_base + ((uint64_t)t * Hk + kh) * 128u + k0;
-                *(float4*)rkp       = k0v;
-                *(float4*)(rkp + 4u) = k1v;
-            }
-            if (dv == 0u && hlane == 0u) rec_decay_layer[wr_dec_base + (uint64_t)t * Hv + h] = decay;
-
-            const float v = qkv[(uint64_t)t * C + 2u * Hk * 128u + h * 128u + dv];
-            st[0] = __fmul_rn(st[0], decay); st[1] = __fmul_rn(st[1], decay);
-            st[2] = __fmul_rn(st[2], decay); st[3] = __fmul_rn(st[3], decay);
-            st[4] = __fmul_rn(st[4], decay); st[5] = __fmul_rn(st[5], decay);
-            st[6] = __fmul_rn(st[6], decay); st[7] = __fmul_rn(st[7], decay);
-            const float u_lo = fmaf(st[3], k0v.w, fmaf(st[2], k0v.z, fmaf(st[1], k0v.y, fmaf(st[0], k0v.x, 0.0f))));
-            const float u_hi = fmaf(st[7], k1v.w, fmaf(st[6], k1v.z, fmaf(st[5], k1v.y, fmaf(st[4], k1v.x, 0.0f))));
-            const float delta = (v - df2_halfwarp_sum_bitexact(u_lo, u_hi)) * beta;
-
-            st[0] = fmaf(k0v.x, delta, st[0]); st[1] = fmaf(k0v.y, delta, st[1]);
-            st[2] = fmaf(k0v.z, delta, st[2]); st[3] = fmaf(k0v.w, delta, st[3]);
-            st[4] = fmaf(k1v.x, delta, st[4]); st[5] = fmaf(k1v.y, delta, st[5]);
-            st[6] = fmaf(k1v.z, delta, st[6]); st[7] = fmaf(k1v.w, delta, st[7]);
-            const float o_lo = fmaf(st[3], q0v.w, fmaf(st[2], q0v.z, fmaf(st[1], q0v.y, fmaf(st[0], q0v.x, 0.0f))));
-            const float o_hi = fmaf(st[7], q1v.w, fmaf(st[6], q1v.z, fmaf(st[5], q1v.y, fmaf(st[4], q1v.x, 0.0f))));
-            const float o = df2_halfwarp_sum_bitexact(o_lo, o_hi);
-            if (hlane == 0u) {
-                out[((uint64_t)t * Hv + h) * 128u + dv] = o;
-                rec_delta_layer[wr_del_base + ((uint64_t)t * Hv + h) * 128u + dv] = delta;
-            }
-            if constexpr (STATE_BF16) {
-                df2_round_bf16_x8(st);
-            }
-
-            const uint8_t ss = tvst->gdn_save_slot[t];
-            if (ss == 0u) {
-                #pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) s0[i] = st[i];
-            } else if (ss == 1u) {
-                #pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) s1[i] = st[i];
-            }
-        }
-        return;
-    }
 
     const uint32_t dv = blockIdx.x * 4u + (threadIdx.x >> 5);
     if (dv >= D) return;
@@ -9988,7 +10245,9 @@ dflash2_set_params_from_tvst_kernel(
         params->block_ids[0]   = tvst->bonus_tok;
         params->prefix_len     = (int64_t)tvst->pos0 + (int64_t)tvst->n_acc + 1;
         params->chain_allowed  = chain_allowed;
-        params->chain3_allowed = chain3_allowed;
+        /* Skip Step-3 IF gate whenever caller's active tree_T_max cap cannot verify T > 16! */
+        const bool tcap_ok     = (tvst->tree_T_max_cap == 0u || tvst->tree_T_max_cap > 16u);
+        params->chain3_allowed = (chain3_allowed != 0u && tcap_ok) ? 1u : 0u;
         if (lev_cfg != nullptr) lev_cfg->active = 0u;
     } else if (tid < block_size) {
         params->block_ids[tid] = mask_token;
@@ -11803,7 +12062,9 @@ struct DFlash2State {
     bool chain_enabled = true;
     bool sampled_chain_enabled = true;
     uint32_t max_chain_steps = 3u;  /* 1=off, 2=Step-2 cap (gamma=14), 3=Step-3 cap (gamma=21) */
-    uint32_t cost_model = 0u;       /* 0=calibrated GB10 [default], 1=post-24B opt-in */
+    uint32_t cost_model = 1u;       /* 1=exact measured GB10 VerBusy [default], 0=legacy opt-out */
+    uint32_t single_damp = 1u;      /* 1=single calibration damp [default], 0=legacy double opt-out */
+    uint32_t tree_T_cap = DFLASH2_MAX_TREE; /* caller tree_T_max cap; <=16 disables Step-3 IF gate */
     float chain_thresh = 0.35f;     /* Step-1 damped chain gate (0.35: +5.4% c1 & 6/6 bit-exact vs 0.15 over-firing) */
     float chain3_thresh = 0.35f;    /* Step-2 damped chain gate for Step-3 (gamma=21) */
     float chain_min_p = 0.0f;
@@ -12425,7 +12686,7 @@ static bool enqueue_dflash2_draft_pass(DFlash2State* st, cudaStream_t stream) {
         st->d_cand_ids, st->d_unary_log, st->d_h_sel,
         st->pred_codebook, st->succ_codebook, st->d_params,
         num_pred, top_k, cfg.selector_rank, draft_delta_ms,
-        st->d_draft_sample_cfg, st->d_draft_dists, st->cost_model);
+        st->d_draft_sample_cfg, st->d_draft_dists, st->cost_model, st->single_damp);
 
     return cudaGetLastError() == cudaSuccess;
 }
@@ -12677,7 +12938,7 @@ static bool enqueue_dflash2_step2_pass(DFlash2State* st, cudaStream_t stream) {
         st->d_cand_ids, st->d_unary_log, st->d_h_sel,
         st->pred_codebook, st->succ_codebook, st->d_params,
         num_pred, top_k, cfg.selector_rank, draft_delta_ms, st->chain_step2_damp,
-        st->cost_model, st->d_draft_sample_cfg, st->d_draft_dists);
+        st->cost_model, st->d_draft_sample_cfg, st->d_draft_dists, st->single_damp);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -12920,7 +13181,8 @@ static bool enqueue_dflash2_step3_pass(DFlash2State* st, cudaStream_t stream) {
     df2_pdl_launch(dflash2_selector_walk_step3_kernel, dim3(1u), dim3(512), 0, stream,
         st->d_cand_ids, st->d_unary_log, st->d_h_sel,
         st->pred_codebook, st->succ_codebook, st->d_params,
-        num_pred, top_k, cfg.selector_rank, draft_delta_ms, st->chain_step2_damp, st->cost_model);
+        num_pred, top_k, cfg.selector_rank, draft_delta_ms, st->chain_step2_damp,
+        st->cost_model, st->single_damp);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -13809,8 +14071,9 @@ DFlash2State* dflash2_load(
     if (d_stage_bf16) cudaFree(d_stage_bf16);
     close(fd);
 
-    /* Parse Sprint 25B + chained 2-step/3-step DFlash2 env knobs */
+    /* Parse Sprint 25B/26B + chained 2-step/3-step DFlash2 env knobs */
     st->cost_model            = df2_cost_model_post24b_cached() ? 1u : 0u;
+    st->single_damp           = df2_single_damp_env_cached() ? 1u : 0u;
     st->sampled_chain_enabled = df2_sampled_chain_env_cached();
     if (const char* ev = getenv("SPARKLES_DFLASH2_CHAIN")) {
         st->chain_enabled = (atoi(ev) != 0);
@@ -14303,6 +14566,10 @@ bool dflash2_sampled_chain_enabled() {
     return df2_sampled_chain_env_cached();
 }
 
+bool dflash2_single_damp_enabled() {
+    return df2_single_damp_env_cached();
+}
+
 static bool dflash2_propose_batch_impl(
     DFlash2State* st,
     uint32_t B,
@@ -14647,7 +14914,7 @@ bool dflash2_propose(
 {
     if (!st) return false;
     const uint32_t chain_ok  = (allow_chain && st->chain_enabled) ? 1u : 0u;
-    const uint32_t chain3_ok = (allow_chain && st->chain_enabled && st->max_chain_steps >= 3u) ? 1u : 0u;
+    const uint32_t chain3_ok = (allow_chain && st->chain_enabled && st->max_chain_steps >= 3u && st->tree_T_cap > 16u) ? 1u : 0u;
     dflash2_set_params_kernel<<<1, 32, 0, stream>>>(
         st->d_params, anchor_token, st->cfg.mask_token_id, st->cfg.block_size, prefix_len,
         st->d_supp_ids, st->d_supp_meta, st->shortlist_vocab, st->cfg.vocab_size,
@@ -14750,6 +15017,16 @@ bool dflash2_launch_draft_only(DFlash2State* st, cudaStream_t stream) {
         return cudaGraphLaunch(st->draft_graph_exec, stream) == cudaSuccess;
     }
     return enqueue_dflash2_draft_eager(st, stream);
+}
+
+bool dflash2_launch_draft_only_if_needed(DFlash2State* st, bool skip_draft, cudaStream_t stream) {
+    if (skip_draft) return true;
+    return dflash2_launch_draft_only(st, stream);
+}
+
+void dflash2_set_tree_T_cap(DFlash2State* st, uint32_t T_cap) {
+    if (!st) return;
+    st->tree_T_cap = (T_cap == 0u || T_cap > DFLASH2_MAX_TREE) ? DFLASH2_MAX_TREE : T_cap;
 }
 
 static bool enqueue_dflash2_commit_from_vst_and_prep(
@@ -15275,7 +15552,8 @@ void launch_dflash2_tree_switch_select_prep(
     const float draft_delta_ms = (st && !st->quant_nvfp4) ? 0.75f : 0.0f;
     dflash2_tree_switch_select_prep_kernel<<<1, 32, 0, stream>>>(
         cond_handle, d_tvst, st ? st->d_params : nullptr, d_sw_in, d_ctrl, d_bctrl,
-        draft_delta_ms, st ? st->cost_model : 0u);
+        draft_delta_ms, st ? st->cost_model : 1u, st ? st->single_damp : 1u,
+        st ? st->chain_step2_damp : 0.0f);
 }
 #endif
 
@@ -15290,7 +15568,8 @@ void launch_dflash2_tree_prep_eager(
     const float draft_delta_ms = (st && !st->quant_nvfp4) ? 0.75f : 0.0f;
     dflash2_tree_prep_eager_kernel<<<1, 32, 0, stream>>>(
         d_tvst, st ? st->d_params : nullptr, d_sw_in, d_ctrl, d_bctrl,
-        draft_delta_ms, st ? st->cost_model : 0u);
+        draft_delta_ms, st ? st->cost_model : 1u, st ? st->single_damp : 1u,
+        st ? st->chain_step2_damp : 0.0f);
 }
 
 void launch_dflash2_tree_ple_hash_gather_verify(
@@ -15337,7 +15616,20 @@ bool launch_dflash2_tree_gdn_scan_verify(
     uint32_t Hk, uint32_t Hv, uint32_t Dl, bool vhead_tiled,
     cudaStream_t stream, bool state_bf16, const DFlash2LazyGdnState* d_lazy_gdn)
 {
-    const dim3 grid((Dl == 128u) ? 16u : ((Dl + 3u) / 4u), Hv);
+    if (Dl == 128u) {
+        const dim3 grid(16u, Hv);
+        if (state_bf16) {
+            dflash2_tree_gdn_scan_verify_d128_kernel<true><<<grid, 128, 0, stream>>>(
+                d_lin_o, d_lin_state, d_qkv, d_ga, d_gb, d_rec_delta_layer, d_rec_k_layer, d_rec_decay_layer,
+                d_tvst, d_lazy_gdn, T, Hk, Hv, vhead_tiled);
+        } else {
+            dflash2_tree_gdn_scan_verify_d128_kernel<false><<<grid, 128, 0, stream>>>(
+                d_lin_o, d_lin_state, d_qkv, d_ga, d_gb, d_rec_delta_layer, d_rec_k_layer, d_rec_decay_layer,
+                d_tvst, d_lazy_gdn, T, Hk, Hv, vhead_tiled);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+    const dim3 grid((Dl + 3u) / 4u, Hv);
 #define DISPATCH_TDF_SCAN(DIM) do { \
     if (state_bf16) { \
         dflash2_tree_gdn_scan_verify_kernel<DIM, true><<<grid, 128, 0, stream>>>( \
@@ -15352,7 +15644,6 @@ bool launch_dflash2_tree_gdn_scan_verify(
         case 32:  DISPATCH_TDF_SCAN(32);  break;
         case 64:  DISPATCH_TDF_SCAN(64);  break;
         case 96:  DISPATCH_TDF_SCAN(96);  break;
-        case 128: DISPATCH_TDF_SCAN(128); break;
         default: return false;
     }
 #undef DISPATCH_TDF_SCAN
@@ -15570,7 +15861,7 @@ static bool enqueue_dflash2_commit_tree_from_vst_and_prep(
         st->d_params, d_tvst, cfg.mask_token_id, blk,
         st->d_supp_ids, st->d_supp_meta, st->shortlist_vocab, cfg.vocab_size,
         st->chain_enabled ? 1u : 0u, st->d_draft_sample_cfg,
-        (st->chain_enabled && st->max_chain_steps >= 3u) ? 1u : 0u);
+        (st->chain_enabled && st->max_chain_steps >= 3u && st->tree_T_cap > 16u) ? 1u : 0u);
     return cudaGetLastError() == cudaSuccess;
 }
 

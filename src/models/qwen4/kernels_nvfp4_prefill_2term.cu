@@ -10,10 +10,56 @@
 #include "kernels_nvfp4_prefill_2term.h"
 #include "core/sm121_nvfp4_prefill.cuh"
 
+#include <mutex>
+
 namespace qwen4 {
 
 namespace nv4 = sparkles::sm121::nvfp4_prefill;
 using namespace sparkles::sm121;
+
+/* Host-side registry mapping internal d_acc_f32 scratch pointers (when skip_bf16_cast=true)
+ * to their exact (M, band_H) band-major layout so stripped HC reducers (part_t0, st_T) index
+ * [num_bands, M, band_H] with zero caller ABI changes in qwen4_engine.cu. */
+struct AccF32LayoutEntry {
+    const void* ptr    = nullptr;
+    uint32_t    M      = 0u;
+    uint32_t    band_H = 0u;
+};
+
+static std::mutex        g_acc_f32_layout_mu;
+static AccF32LayoutEntry g_acc_f32_layouts[16];
+static uint32_t          g_acc_f32_layout_next = 0u;
+
+static inline void register_acc_f32_layout(const void* ptr, uint32_t M, uint32_t band_H) {
+    if (!ptr) return;
+    std::lock_guard<std::mutex> lk(g_acc_f32_layout_mu);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if (g_acc_f32_layouts[i].ptr == ptr) {
+            g_acc_f32_layouts[i].M      = M;
+            g_acc_f32_layouts[i].band_H = band_H;
+            return;
+        }
+    }
+    g_acc_f32_layouts[g_acc_f32_layout_next] = {ptr, M, band_H};
+    g_acc_f32_layout_next = (g_acc_f32_layout_next + 1u) & 15u;
+}
+
+static inline void lookup_acc_f32_layout(const void* ptr, uint32_t fallback_M,
+                                         uint32_t& out_M, uint32_t& out_band_H)
+{
+    if (ptr) {
+        std::lock_guard<std::mutex> lk(g_acc_f32_layout_mu);
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (g_acc_f32_layouts[i].ptr == ptr) {
+                out_M      = g_acc_f32_layouts[i].M;
+                out_band_H = g_acc_f32_layouts[i].band_H;
+                return;
+            }
+        }
+    }
+    out_M      = fallback_M;
+    out_band_H = 0u;
+}
 
 /* ============================================================================
  * 1. Device Helpers & Fused Quantizers (FP16 / GDN Out-Norm+Gate -> 2-Term NVFP4)
@@ -385,7 +431,10 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
     float eps,
     const float* __restrict__ sh_w_scales,
     const float* __restrict__ sh_x_scales,
-    uint32_t part_t0)
+    uint32_t part_t0,
+    uint32_t moe_M,
+    uint32_t moe_band_H,
+    bool moe_disc_l2)
 {
     const uint32_t t = blockIdx.x;
     if (t >= Tp) return;
@@ -407,13 +456,24 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
     {
         float m0, m1, m2, m3;
         if constexpr (MOE_IS_F32) {
-            const uint4 mf = ld_evict_first_u4(
-                reinterpret_cast<const uint4*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * 512ull + tid, ef_pol);
+            const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
+            uint64_t idx_f4 = m_tok * 512ull + tid;
+            if (moe_band_H > 0u) {
+                const uint32_t band_f4  = moe_band_H >> 2;
+                const uint32_t band     = tid / band_f4;
+                const uint32_t local_f4 = tid - band * band_f4;
+                idx_f4 = (static_cast<uint64_t>(band) * static_cast<uint64_t>(moe_M) + m_tok) *
+                             static_cast<uint64_t>(band_f4) +
+                         static_cast<uint64_t>(local_f4);
+            }
+            const uint4 mf = ld_evict_first_u4(reinterpret_cast<const uint4*>(moe_out) + idx_f4, ef_pol);
             m0 = __uint_as_float(mf.x);
             m1 = __uint_as_float(mf.y);
             m2 = __uint_as_float(mf.z);
             m3 = __uint_as_float(mf.w);
         } else {
+            (void)moe_M;
+            (void)moe_band_H;
             const uint2 mb = ld_evict_first_u2(
                 reinterpret_cast<const uint2*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * 512ull + tid, ef_pol);
             m0 = bf16x2_lo_f32(mb.x);
@@ -447,11 +507,21 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
 
     /* Discard CTA-private dead scratch moe_out (8 KiB F32 = 64 lines or 4 KiB BF16 = 32 lines) and sh_out. */
     if constexpr (MOE_IS_F32) {
-        if (tid < 64u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
-            l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * 8192ull + static_cast<uint64_t>(tid) * 128ull);
+        if (moe_disc_l2 && tid < 64u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
+            const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
+            uint64_t byte_off = m_tok * 8192ull + static_cast<uint64_t>(tid) * 128ull;
+            if (moe_band_H > 0u) {
+                const uint32_t band_lines = moe_band_H >> 5;
+                const uint32_t d_band     = tid / band_lines;
+                const uint32_t d_line     = tid - d_band * band_lines;
+                byte_off = (static_cast<uint64_t>(d_band) * static_cast<uint64_t>(moe_M) + m_tok) *
+                               (static_cast<uint64_t>(moe_band_H) << 2) +
+                           static_cast<uint64_t>(d_line) * 128ull;
+            }
+            l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + byte_off);
         }
     } else {
-        if (tid < 32u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
+        if (moe_disc_l2 && tid < 32u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
             l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * 4096ull + static_cast<uint64_t>(tid) * 128ull);
         }
     }
@@ -596,7 +666,10 @@ static __global__ void __launch_bounds__(256) k_moe_bf16_reduce_hc_simple(
     float inv_hc,
     const float* __restrict__ sh_w_scales,
     const float* __restrict__ sh_x_scales,
-    uint32_t part_t0)
+    uint32_t part_t0,
+    uint32_t moe_M,
+    uint32_t moe_band_H,
+    bool moe_disc_l2)
 {
     const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t t  = blockIdx.y;
@@ -606,20 +679,31 @@ static __global__ void __launch_bounds__(256) k_moe_bf16_reduce_hc_simple(
     float v0, v1, v2, v3;
     if constexpr (MOE_IS_F32) {
         const uint64_t ef_pol = l2_evict_first_policy();
-        const uint4 mf = ld_evict_first_u4(
-            reinterpret_cast<const uint4*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * E4 + d4, ef_pol);
+        const uint64_t m_tok  = static_cast<uint64_t>(part_t0 + t);
+        uint64_t idx_f4 = m_tok * E4 + d4;
+        if (moe_band_H > 0u) {
+            const uint32_t band_f4  = moe_band_H >> 2;
+            const uint32_t band     = d4 / band_f4;
+            const uint32_t local_f4 = d4 - band * band_f4;
+            idx_f4 = (static_cast<uint64_t>(band) * static_cast<uint64_t>(moe_M) + m_tok) *
+                         static_cast<uint64_t>(band_f4) +
+                     static_cast<uint64_t>(local_f4);
+        }
+        const uint4 mf = ld_evict_first_u4(reinterpret_cast<const uint4*>(moe_out) + idx_f4, ef_pol);
         v0 = __uint_as_float(mf.x);
         v1 = __uint_as_float(mf.y);
         v2 = __uint_as_float(mf.z);
         v3 = __uint_as_float(mf.w);
-        if ((E & 31u) == 0u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
-            __syncwarp();
+        if (moe_disc_l2 && (E & 31u) == 0u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
+            __syncwarp(__activemask());
             if ((d4 & 7u) == 0u && (d4 + 8u <= E4)) {
-                l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) +
-                                (static_cast<uint64_t>(part_t0 + t) * E4 + d4) * 16ull);
+                l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + idx_f4 * 16ull);
             }
         }
     } else {
+        (void)moe_M;
+        (void)moe_band_H;
+        (void)moe_disc_l2;
         const uint2 mb = reinterpret_cast<const uint2*>(moe_out)[static_cast<uint64_t>(part_t0 + t) * E4 + d4];
         v0 = bf16x2_lo_f32(mb.x);
         v1 = bf16x2_hi_f32(mb.x);
@@ -932,21 +1016,30 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     sc.base  = d_scratch_base;
     sc.bytes = scratch_bytes;
 
-    nv4::MoeLaunchConfig cfg{};
-    cfg.force_bm        = 0u;     /* Adaptive BM=64 (<2560 toks @ E=256,k=8) vs BM=128 (>=2560 toks) */
-    cfg.mid_scale2      = 0.125f; /* Range [-336, 336] with fine residual precision */
-    cfg.enable_pdl      = true;
-    cfg.discard_l2      = true;
-    cfg.accumulate_out  = false;
-    cfg.sort_tiles_desc = sort_tiles_desc;
-    cfg.skip_bf16_cast  = skip_bf16_cast;
-    cfg.out_acc_f32     = out_acc_f32;
+    float*   acc_f32_ptr    = nullptr;
+    uint32_t acc_hband_cols = 0u;
 
-    return nv4::launch_nvfp4_moe_prefill_2term<
+    nv4::MoeLaunchConfig cfg{};
+    cfg.force_bm           = 0u;     /* Adaptive BM=64 (<2560 toks @ E=256,k=8) vs BM=128 (>=2560 toks) */
+    cfg.mid_scale2         = 0.125f; /* Range [-336, 336] with fine residual precision */
+    cfg.enable_pdl         = true;
+    cfg.discard_l2         = true;
+    cfg.accumulate_out     = false;
+    cfg.sort_tiles_desc    = sort_tiles_desc;
+    cfg.skip_bf16_cast     = skip_bf16_cast;
+    cfg.out_acc_f32        = &acc_f32_ptr;
+    cfg.out_acc_hband_cols = &acc_hband_cols;
+
+    const bool ok = nv4::launch_nvfp4_moe_prefill_2term<
         nv4::MoeGateUpLayout::Split,
         nv4::WeightScaleLayout::Swizzled128x4,
         nv4::SwiGluActivation>(
         d_X, d_topk_ids, d_topk_weights, wv, d_Y_bf16, sc, M, top_k, cfg, stream) == cudaSuccess;
+    if (out_acc_f32 != nullptr) *out_acc_f32 = ok ? acc_f32_ptr : nullptr;
+    if (ok && skip_bf16_cast && acc_f32_ptr != nullptr) {
+        register_acc_f32_layout(acc_f32_ptr, M, acc_hband_cols);
+    }
+    return ok;
 }
 
 void launch_moe_bf16_reduce_hc_prefill(
@@ -975,11 +1068,18 @@ void launch_moe_bf16_reduce_hc_prefill(
     bool                 moe_is_f32)
 {
     (void)d_xn;
+    uint32_t moe_M      = T;
+    uint32_t moe_band_H = 0u;
+    if (moe_is_f32) {
+        lookup_acc_f32_layout(d_moe_out, T, moe_M, moe_band_H);
+    }
+    const bool moe_disc_l2 = nv4::l2_discard_env_enabled();
     if (fuse_next_hc) {
 #define LAUNCH_MBF16_F(SM, RB, F32) \
         k_moe_bf16_reduce_hc_norm_quant_inject_prefill<SM, RB, F32><<<Tp_hc, 512u, 0, stream>>>( \
             R_buf, d_x_fp8, d_lt_x_scale, d_inj, d_moe_out, d_sh_out, d_sh_gate_logit, \
-            next_hc_norm, next_hc_inject_w, T, Tp_hc, eps, sh_w_scales, sh_x_scales, part_t0)
+            next_hc_norm, next_hc_inject_w, T, Tp_hc, eps, sh_w_scales, sh_x_scales, part_t0, \
+            moe_M, moe_band_H, moe_disc_l2)
 #define DISPATCH_MBF16_F(F32) do { \
         if (r_is_bf16) { \
             if (sh_mode == 1)      LAUNCH_MBF16_F(1, true, F32); \
@@ -1001,7 +1101,8 @@ void launch_moe_bf16_reduce_hc_prefill(
 #define LAUNCH_MBF16_S(SM, RB, F32) \
         k_moe_bf16_reduce_hc_simple<SM, RB, F32><<<dim3((E4 + 255u) / 256u, T), 256u, 0, stream>>>( \
             R_buf, d_moe_out, d_sh_out, d_sh_gate_logit, d_inj, \
-            E, hc, inv_hc, sh_w_scales, sh_x_scales, part_t0)
+            E, hc, inv_hc, sh_w_scales, sh_x_scales, part_t0, \
+            moe_M, moe_band_H, moe_disc_l2)
 #define DISPATCH_MBF16_S(F32) do { \
         if (r_is_bf16) { \
             if (sh_mode == 1)      LAUNCH_MBF16_S(1, true, F32); \

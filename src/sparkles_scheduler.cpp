@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,6 +24,15 @@
 namespace sparkles {
 
 static constexpr uint32_t MAX_RADIX_PAGE_TOKENS = 64u;
+
+static bool ckpt_nminus1_chat_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("SPARKLES_CKPT_NMINUS1_CHAT");
+        cached = (v && strcmp(v, "0") == 0) ? 0 : 1;
+    }
+    return cached != 0;
+}
 
 static FinishCode finish_reason_to_code(const std::string& reason) {
     if (reason == "stop")       return FinishCode::STOP;
@@ -2366,23 +2376,41 @@ struct SparklesScheduler::Impl {
                     save_ckpt_type = 2u;
                 }
             }
-            /* 3. Prompt-end replay checkpoint ONLY for prompts without chat turn anchors
-             * (e.g., raw /v1/completions), never mid-image:
-             *   - Long prompts (>= 1024 tokens): exact N-1 checkpoint so immediate replay
-             *     re-prefills only 1 token instead of 48..63 tokens (~3x faster replay TTFT).
-             *   - Short prompts (128..1023 tokens): 16-aligned pre-tail keeping both sides
-             *     >= 48 tokens on the Tensor-Core prefill path. */
-            if (save_ckpt_type == 0u && ar.spec.turn_checkpoints.empty() && total_len >= 128u) {
-                uint32_t pre_tail = (total_len >= 1024u)
-                    ? (total_len - 1u)
-                    : (((total_len - 48u) / page_tokens) * page_tokens);
-                if (!ar.images.empty()) {
-                    pre_tail = snap_pos_past_image(ar.images, pre_tail);
-                }
-                if (pre_tail >= ar.prefill_offset + 48u && pre_tail < total_len &&
-                    pre_tail <= ar.prefill_offset + chunk && pre_tail >= page_tokens) {
-                    chunk = pre_tail - ar.prefill_offset;
-                    save_ckpt_type = 3u;
+            /* 3. Prompt-end replay checkpoint (raw completions & chat completions, never mid-image):
+             *   - Long raw prompts (>= 1024 tokens): exact N-1 checkpoint with NO +48u cliff after
+             *     periodic/chunk boundaries (fires whenever pre_tail > ar.prefill_offset, e.g.
+             *     8,225 -> 8,224) so immediate replay re-prefills 1 token instead of 33..48 tokens.
+             *   - Short raw prompts (128..1023 tokens): 16-aligned pre-tail keeping both sides
+             *     >= 48 tokens on the Tensor-Core prefill path (preserves BF16/disk-store parity).
+             *   - Chat prompts (non-empty turn_checkpoints, N >= 64, SPARKLES_CKPT_NMINUS1_CHAT=1):
+             *     exact N-1 checkpoint after all turn anchors & periodic boundaries in this chunk
+             *     (saved in 2Q Tier-0 probation until reused so shared system prefixes stay pinned!). */
+            if (save_ckpt_type == 0u) {
+                const bool is_raw = ar.spec.turn_checkpoints.empty();
+                if (is_raw && total_len >= 128u) {
+                    const bool exact_nminus1 = (total_len >= 1024u);
+                    uint32_t pre_tail = exact_nminus1
+                        ? (total_len - 1u)
+                        : (((total_len - 48u) / page_tokens) * page_tokens);
+                    if (!ar.images.empty()) {
+                        pre_tail = snap_pos_past_image(ar.images, pre_tail);
+                    }
+                    const uint32_t min_delta = exact_nminus1 ? 1u : 48u;
+                    if (pre_tail >= ar.prefill_offset + min_delta && pre_tail < total_len &&
+                        pre_tail <= ar.prefill_offset + chunk && pre_tail >= page_tokens) {
+                        chunk = pre_tail - ar.prefill_offset;
+                        save_ckpt_type = 3u;
+                    }
+                } else if (!is_raw && ckpt_nminus1_chat_enabled() && total_len >= 64u) {
+                    uint32_t pre_tail = total_len - 1u;
+                    if (!ar.images.empty()) {
+                        pre_tail = snap_pos_past_image(ar.images, pre_tail);
+                    }
+                    if (pre_tail > ar.prefill_offset && pre_tail < total_len &&
+                        pre_tail <= ar.prefill_offset + chunk && pre_tail >= page_tokens) {
+                        chunk = pre_tail - ar.prefill_offset;
+                        save_ckpt_type = 3u;
+                    }
                 }
             }
         }
@@ -2449,11 +2477,22 @@ struct SparklesScheduler::Impl {
         } else if (save_ckpt_type == 2u) {
             save_prefix_checkpoint(sl, "", "", 0ull, true /* is_periodic -> 2Q probation tier */);
         } else if (save_ckpt_type == 3u) {
-            /* Pre-tail prompt-end checkpoint for raw/token-ID completions: pin its ID on the slot
-             * so post-decode finish_slot_request archiving never cannibalizes a long (>8K)
-             * prompt-end checkpoint before an immediate replay arrives. */
-            sl.last_prompt_ckpt_id = save_prefix_checkpoint(
-                sl, "", "", 0ull, false /* prompt-end checkpoint */);
+            if (!ar.spec.turn_checkpoints.empty()) {
+                /* Chat prompt-end N-1 replay checkpoint: place in 2Q Tier-0 Probation until an
+                 * immediate replay hits it (promoting to Tier-2 Protected-Hot), and pin the
+                 * prompt's earlier turn anchor via exclude_ckpt_id so saving N-1 NEVER evicts
+                 * shared multi-turn system prefixes. Pin the new N-1 ID on the slot so post-decode
+                 * finish_slot_request archiving does not cannibalize it before replay arrives. */
+                const uint64_t saved_id = save_prefix_checkpoint(
+                    sl, "", "", sl.last_prompt_ckpt_id, true /* is_periodic -> 2Q probation tier */);
+                if (saved_id != 0ull) sl.last_prompt_ckpt_id = saved_id;
+            } else {
+                /* Pre-tail prompt-end checkpoint for raw/token-ID completions: pin its ID on the slot
+                 * so post-decode finish_slot_request archiving never cannibalizes a long (>8K)
+                 * prompt-end checkpoint before an immediate replay arrives. */
+                sl.last_prompt_ckpt_id = save_prefix_checkpoint(
+                    sl, "", "", 0ull, false /* prompt-end checkpoint */);
+            }
         }
 
         /* Always advance next_periodic_pos past sl.pos so periodic checkpointing never stalls
