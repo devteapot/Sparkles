@@ -3944,6 +3944,16 @@ bool run_exact_replay_hit(M5Engine* eng,
     return true;
 }
 
+inline uint32_t m5_exact_replay_min_pos() {
+    static const uint32_t min_pos = []() -> uint32_t {
+        if (const char* env = std::getenv("SPARKLES_M5_EXACT_REPLAY_MIN_POS")) {
+            if (env[0] != '\0') return (uint32_t)std::strtoul(env, nullptr, 0);
+        }
+        return 512u;
+    }();
+    return min_pos;
+}
+
 void record_exact_replay_step1(M5Engine* eng,
                                const M5Engine::M5SlotSnapLink& slink,
                                uint32_t sess,
@@ -3952,6 +3962,7 @@ void record_exact_replay_step1(M5Engine* eng,
                                bool has_greedy,
                                int32_t greedy_token) {
     if (!eng || !slink.snap || !m5_exact_replay_enabled()) return;
+    if (start_pos < m5_exact_replay_min_pos()) return;
     M5StateSnapshot* snap = slink.snap;
     if (snap->content_gen != slink.content_gen || slink.pos != start_pos) return;
     if (!m5_ensure_snapshot_ptr_tables(eng)) return;

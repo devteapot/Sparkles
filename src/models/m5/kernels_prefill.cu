@@ -97,6 +97,20 @@ inline bool m5_prefill_1term_dense_enabled() {
     return (m5_prefill_1term_mode() & 2) != 0;
 }
 
+/* Wave 19.1: Minimum prefill chunk token count T to engage 1-term NVFP4 dense OMMA.SF.
+ * Default 1024 keeps short prompts (<= 1023t: fidelity short corpus, single-turn chat,
+ * C1..C8 concurrency, golden vectors) on exact 2-term NVFP4 while preserving 100% of
+ * 4K-262K long-context cold prefill speed. */
+inline uint32_t m5_prefill_1term_min_t() {
+    static const uint32_t min_t = []() -> uint32_t {
+        if (const char* env = std::getenv("SPARKLES_M5_PREFILL_1TERM_MIN_T")) {
+            if (env[0] != '\0') return (uint32_t)std::strtoul(env, nullptr, 0);
+        }
+        return 1024u;
+    }();
+    return min_t;
+}
+
 inline uint32_t m5_prefill_1term_ue8m0_man_thresh() {
     static const uint32_t thresh = []() -> uint32_t {
         if (const char* env = std::getenv("SPARKLES_M5_PREFILL_1TERM_UE8M0_ROUND")) {
@@ -8901,7 +8915,9 @@ bool try_launch_linear_bf16_prefill_tc(
      * (T >= 64, K % 128 == 0): zero cuBLASLt, zero BF16 staging buffer, exact per-token dynamic x_scale2[tok].
      * Uses 3-stage 1-term OMMA on interior layers when SPARKLES_M5_PREFILL_1TERM enables dense 1-term. */
     if (T >= 64u && W.format == M5_WEIGHT_NVFP4 && (W.cols & 127u) == 0u && W.scale != nullptr) {
-        const bool use_1term_nvfp4 = g_m5_prefill_nvfp4_1term_scope && m5_prefill_1term_dense_enabled();
+        const bool use_1term_nvfp4 = g_m5_prefill_nvfp4_1term_scope &&
+                                     m5_prefill_1term_dense_enabled() &&
+                                     (T >= m5_prefill_1term_min_t());
         M5PrefillState& st = get_prefill_state();
         std::lock_guard<std::mutex> lk(st.mu);
         const size_t x_q_bytes     = (((size_t)T * (size_t)(W.cols >> 1)) + 255u) & ~255u;

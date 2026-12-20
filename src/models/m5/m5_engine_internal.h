@@ -988,7 +988,8 @@ struct M5Engine {
                      const std::string& prefix,
                      uint32_t expected_rows, uint32_t expected_cols,
                      bool allow_nvfp4_quant,
-                     sparkles::m5::M5LinearWeight& out);
+                     sparkles::m5::M5LinearWeight& out,
+                     bool allow_tier2_mxfp8 = false);
     bool load_experts(const sparkles::m5::M5SafetensorsReader& r,
                       const std::string& moe_prefix,
                       uint32_t n_exp, uint32_t latent_dim, uint32_t inter_dim,
