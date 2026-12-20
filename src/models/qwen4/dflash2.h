@@ -273,6 +273,7 @@ struct DFlash2VerifyState {
     int32_t  bonus_tok;                        /* ver_argmax[n_acc] */
     int32_t  rope_delta;                       /* signed M-RoPE offset for target verify */
     uint32_t ignore_eos;                       /* 1 = do not truncate speculative acceptance on EOS */
+    int32_t  spec_stop_tok;                    /* >= 0 => stop spec accept inclusively (e.g. </think>) */
 };
 
 /* Device-resident ping-pong state for 100% lossless lazy double-buffered GDN commit on c1 DFlash2
@@ -292,6 +293,7 @@ struct DFlash2SwitchInput {
     uint32_t kd_max;
     int32_t  rope_delta;
     uint32_t ignore_eos;
+    int32_t  spec_stop_tok;
 };
 
 struct DFlash2TreeVerifyState {
@@ -313,6 +315,7 @@ struct DFlash2TreeVerifyState {
     uint32_t ignore_eos;                                     /* 1 = do not truncate speculative acceptance on EOS */
     uint32_t tree_T_max_cap;                                 /* caller tree_T_max cap (0 = uncapped 32); gates Step-3 IF when <= 16 */
     uint32_t is_linear_chain;                                /* 1 = unbranched linear chain (suffix burst or forkless tree) for GDN fast path */
+    int32_t  spec_stop_tok;                                  /* >= 0 => stop spec accept inclusively (e.g. </think>) */
 };
 
 struct DFlash2TreeSwitchInput {
@@ -327,6 +330,7 @@ struct DFlash2TreeSwitchInput {
     int32_t  suffix_toks[DFLASH2_MAX_TREE - 1u];             /* suffix burst draft tokens [0..suffix_kd-1] */
     int32_t  rope_delta;                                     /* signed M-RoPE offset for target tree verify */
     uint32_t ignore_eos;                                     /* 1 = do not truncate speculative acceptance on EOS */
+    int32_t  spec_stop_tok;                                  /* >= 0 => stop spec accept inclusively (e.g. </think>) */
 };
 
 struct DFlash2QsaTreeCommitArgs {
@@ -388,6 +392,7 @@ struct DFlash2BatchVerifyState {
     float    pred_exp_acc;                                            /* total expected accepted draft tokens across active sessions */
     int32_t  rope_delta[DFLASH2_MAX_BATCH];                           /* per-session signed M-RoPE offset */
     uint32_t ignore_eos_mask;                                         /* bit s set => slot s ignores EOS during spec accept */
+    int32_t  spec_stop_tok;                                           /* >= 0 => stop spec accept inclusively (e.g. </think>) */
 };
 
 struct DFlash2BatchSwitchInput {
@@ -405,6 +410,7 @@ struct DFlash2BatchSwitchInput {
     int32_t  suffix_toks[DFLASH2_MAX_BATCH][DFLASH2_MAX_BATCH_DRAFT];
     int32_t  rope_delta[DFLASH2_MAX_BATCH];
     uint32_t ignore_eos_mask;
+    int32_t  spec_stop_tok;
 };
 
 struct DFlash2State;
@@ -632,14 +638,14 @@ void launch_dflash2_hc_contract_to_tap(
     cudaStream_t stream,
     bool r_is_bf16 = false);
 
-/* Read-only verify PLE hash+gather for T <= 8 (does NOT mutate ple_prev). */
+/* Read-only verify PLE hash+gather for T <= 16 (does NOT mutate ple_prev). */
 void launch_dflash2_ple_hash_gather_verify(
-    bool is_fp8,
+    int ple_fmt,
     uint64_t* d_row_ids,
     float* ple_emb,
     const int32_t* ple_prev,
     const void* ple_table,
-    const __half* ple_scales,
+    const void* ple_scales,
     const int32_t* d_tokens,
     const int64_t* multipliers,
     const int64_t* head_offsets,
@@ -650,7 +656,8 @@ void launch_dflash2_ple_hash_gather_verify(
     uint32_t n_heads,
     uint32_t row_dim,
     int32_t ple_eos_id,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* q4_lut = nullptr);
 
 /* Read-only verify PLE conv for T <= 8 (does NOT mutate ple_hist; saves normed into d_saved_normed). */
 void launch_dflash2_ple_conv_verify(
@@ -778,7 +785,7 @@ void launch_dflash2_set_verify_ctrl(
     const DFlash2VerifyState* d_vst,
     cudaStream_t stream);
 
-/* Populate DFlash2VerifyState on GPU directly from DFlash2 drafted tokens (zero host sync!). */
+/* Populate DFlash2VerifyState on GPU directly from DFlash2/DSpark16 drafted tokens (zero host sync!). */
 void launch_dflash2_prep_verify_from_draft(
     DFlash2VerifyState* d_vst,
     const int32_t* d_draft_tokens,
@@ -787,7 +794,8 @@ void launch_dflash2_prep_verify_from_draft(
     uint32_t kd,
     cudaStream_t stream,
     int32_t rope_delta = 0,
-    uint32_t ignore_eos = 0u);
+    uint32_t ignore_eos = 0u,
+    int32_t spec_stop_tok = -1);
 
 /* ============================================================================
  * Batched B in [2, 4] DFlash2/SuffixIndex Target Verify & Commit Launchers
@@ -802,12 +810,12 @@ void launch_batch_df_prep_verify_ctrls(
     cudaStream_t stream);
 
 void launch_batch_df_ple_hash_gather_verify(
-    bool is_fp8,
+    int ple_fmt,
     uint64_t* d_row_ids,
     float* ple_emb,
     const int32_t* ple_prev_all,
     const void* ple_table,
-    const __half* ple_scales,
+    const void* ple_scales,
     const int32_t* d_vtoks,
     const int64_t* multipliers,
     const int64_t* head_offsets,
@@ -820,7 +828,8 @@ void launch_batch_df_ple_hash_gather_verify(
     uint32_t n_heads,
     uint32_t row_dim,
     int32_t ple_eos_id,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* q4_lut = nullptr);
 
 void launch_batch_df_ple_conv_verify(
     float* R_buf,
@@ -935,12 +944,12 @@ void launch_dflash2_tree_prep_eager(
     cudaStream_t stream);
 
 void launch_dflash2_tree_ple_hash_gather_verify(
-    bool is_fp8,
+    int ple_fmt,
     uint64_t* d_row_ids,
     float* ple_emb,
     const int32_t* ple_prev,
     const void* ple_table,
-    const __half* ple_scales,
+    const void* ple_scales,
     const DFlash2TreeVerifyState* d_tvst,
     const int64_t* multipliers,
     const int64_t* head_offsets,
@@ -951,7 +960,8 @@ void launch_dflash2_tree_ple_hash_gather_verify(
     uint32_t n_heads,
     uint32_t row_dim,
     int32_t ple_eos_id,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* q4_lut = nullptr);
 
 void launch_dflash2_tree_ple_conv_verify(
     float* R_buf,

@@ -343,6 +343,30 @@ public:
         (void)sess; (void)vector_id; (void)proj_scale; (void)add_scale;
         (void)active; (void)prefill_active;
     }
+
+    /* ---- 8. Optional Phase-Routed Decode & Spec Boundary Hooks (<think> Top-12 Eq. 4 -> Answer Top-8) ----
+     * Invoked at most once per scheduler tick right before execution:
+     *   - Prompt prefill / prompt logprobs / mixed prefill+decode / gen-logprob decode MUST receive
+     *     in_think = false (preserving 0.0000 Fidelity impact on /v1/completions logprobs & prefill KV).
+     *   - Single-slot decode/spec passes active slot's ar.in_think.
+     *   - Batched decode/spec (B > 1) passes true ONLY when ALL active slots are in_think.
+     *   - spec_stop_token_id >= 0 (e.g. cfg.think_close_id when in_think == true): hints transactional
+     *     speculative backends to truncate GPU acceptance & KV/GDN rollback inclusively at the first
+     *     occurrence of spec_stop_token_id (just like EOS), so the next cycle executes in Top-8 mode. */
+    virtual void set_decode_think_phase(bool in_think, int32_t spec_stop_token_id = -1) {
+        (void)in_think;
+        (void)spec_stop_token_id;
+    }
+
+    /* Optional transactional slot rewind for speculative acceptance truncation (e.g., </think>
+     * boundary when a backend did not already truncate via spec_stop_token_id). Rewinds slot
+     * `sess` KV/recurrent/spec state back to `target_pos` (target_pos <= session_pos(sess)).
+     * Returns true iff rewound cleanly; default returns false (no-op). */
+    virtual bool rewind_slot_to_pos(uint32_t sess, uint32_t target_pos) {
+        (void)sess;
+        (void)target_pos;
+        return false;
+    }
 };
 
 } /* namespace sparkles */

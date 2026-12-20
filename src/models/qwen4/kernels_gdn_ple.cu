@@ -2,10 +2,24 @@
  * GDN (Gated DeltaNet Linear Attention) & PLE (Per-Layer N-gram Embedding) Kernels.
  */
 #include "qwen4_common.cuh"
+#include "sidecar_format.h"
 #include <cstdlib>
 #include <mutex>
 
 namespace qwen4 {
+
+/* Constant-memory 16-level pre-scaled Lloyd-Max codebook (codebook[i] * global_scale).
+ * Uploaded once at model load via qwen4_ple_q4_upload_lut() -> zero extra multiply per element! */
+static __constant__ float c_ple_q4_lut[16];
+
+cudaError_t qwen4_ple_q4_upload_lut(const float codebook[16], float global_scale) {
+    if (!codebook) return cudaErrorInvalidValue;
+    float scaled[16];
+    for (int i = 0; i < 16; ++i) {
+        scaled[i] = codebook[i] * global_scale;
+    }
+    return cudaMemcpyToSymbol(c_ple_q4_lut, scaled, sizeof(scaled));
+}
 
 /* On-GPU BF16 -> FP8 E4M3 + per-row FP16 scale converter for streaming PLE load (1 warp/row, 0 spills!) */
 static __global__ void __launch_bounds__(256) ple_bf16_to_fp8_rows_kernel(
@@ -70,13 +84,13 @@ static __global__ void __launch_bounds__(256) ple_bf16_to_fp8_rows_kernel(
     }
 }
 
-/* Single-token on-GPU PLE N-gram hash + 16-row BF16/FP8 gather (CUDA Graph safe, ZERO local spills!) */
-template <bool IS_FP8 = false>
+/* Single-token on-GPU PLE N-gram hash + 16-row BF16/FP8/Q4-LM gather (CUDA Graph safe, ZERO local spills!) */
+template <int PLE_FMT = PLE_BF16>
 static __global__ void ple_hash_gather_decode_kernel(
     float* __restrict__ ple_emb,
     int32_t* __restrict__ ple_prev,
     const void* __restrict__ ple_table,
-    const __half* __restrict__ ple_scales,
+    const void* __restrict__ ple_scales,
     const DecodeControl* __restrict__ ctrl,
     const int64_t* __restrict__ multipliers,
     const int64_t* __restrict__ head_offsets,
@@ -117,9 +131,15 @@ static __global__ void ple_hash_gather_decode_kernel(
         const uint32_t h = i / row_dim;
         const uint32_t c = i % row_dim;
         const uint64_t r = s_rows[h];
-        if constexpr (IS_FP8) {
-            const float sc = __half2float(ple_scales[r]);
+        if constexpr (PLE_FMT == PLE_FP8) {
+            const float sc = __half2float(((const __half*)ple_scales)[r]);
             ple_emb[i] = e4m3_to_f32(((const uint8_t*)ple_table)[r * row_dim + c]) * sc;
+        } else if constexpr (PLE_FMT == PLE_Q4_LM_FP8) {
+            ple_emb[i] = ple_q4_lm_dequant_elem<false>(
+                (const uint8_t*)ple_table, ple_scales, c_ple_q4_lut, r, c, row_dim);
+        } else if constexpr (PLE_FMT == PLE_Q4_LM_FP16) {
+            ple_emb[i] = ple_q4_lm_dequant_elem<true>(
+                (const uint8_t*)ple_table, ple_scales, c_ple_q4_lut, r, c, row_dim);
         } else {
             ple_emb[i] = __bfloat162float(((const __nv_bfloat16*)ple_table)[r * row_dim + c]);
         }
@@ -220,11 +240,11 @@ static __global__ void ple_hash_batch_kernel(
     for (uint32_t s = 0; s < ngram_size; ++s) ple_prev[s] = s_prev[s];
 }
 
-template <bool IS_FP8 = false>
+template <int PLE_FMT = PLE_BF16>
 static __global__ void ple_gather_batch_kernel(
     float* __restrict__ ple_emb,
     const void* __restrict__ ple_table,
-    const __half* __restrict__ ple_scales,
+    const void* __restrict__ ple_scales,
     const uint64_t* __restrict__ row_ids,
     uint32_t T, uint32_t n_heads, uint32_t row_dim)
 {
@@ -235,9 +255,15 @@ static __global__ void ple_gather_batch_kernel(
         const uint32_t h = i / row_dim;
         const uint32_t c = i % row_dim;
         const uint64_t r = row_ids[(uint64_t)t * n_heads + h];
-        if constexpr (IS_FP8) {
-            const float sc = __half2float(ple_scales[r]);
+        if constexpr (PLE_FMT == PLE_FP8) {
+            const float sc = __half2float(((const __half*)ple_scales)[r]);
             ple_emb[(uint64_t)t * E + i] = e4m3_to_f32(((const uint8_t*)ple_table)[r * row_dim + c]) * sc;
+        } else if constexpr (PLE_FMT == PLE_Q4_LM_FP8) {
+            ple_emb[(uint64_t)t * E + i] = ple_q4_lm_dequant_elem<false>(
+                (const uint8_t*)ple_table, ple_scales, c_ple_q4_lut, r, c, row_dim);
+        } else if constexpr (PLE_FMT == PLE_Q4_LM_FP16) {
+            ple_emb[(uint64_t)t * E + i] = ple_q4_lm_dequant_elem<true>(
+                (const uint8_t*)ple_table, ple_scales, c_ple_q4_lut, r, c, row_dim);
         } else {
             ple_emb[(uint64_t)t * E + i] = __bfloat162float(((const __nv_bfloat16*)ple_table)[r * row_dim + c]);
         }
@@ -415,12 +441,12 @@ static __global__ void __launch_bounds__(128) ple_conv_update_hist_k4d3_kernel(
 }
 
 /* Multi-session PLE hash + gather (1 CTA per session b, independent ple_prev[b], ZERO spills!) */
-template <bool IS_FP8 = false>
+template <int PLE_FMT = PLE_BF16>
 static __global__ void ple_hash_gather_batch_decode_kernel(
     float* __restrict__ ple_emb,
     int32_t* __restrict__ ple_prev_all,
     const void* __restrict__ ple_table,
-    const __half* __restrict__ ple_scales,
+    const void* __restrict__ ple_scales,
     const BatchDecodeControl* __restrict__ bctrl,
     const int64_t* __restrict__ multipliers,
     const int64_t* __restrict__ head_offsets,
@@ -467,9 +493,15 @@ static __global__ void ple_hash_gather_batch_decode_kernel(
         const uint32_t h = i / row_dim;
         const uint32_t c = i % row_dim;
         const uint64_t r = s_rows[h];
-        if constexpr (IS_FP8) {
-            const float sc = __half2float(ple_scales[r]);
+        if constexpr (PLE_FMT == PLE_FP8) {
+            const float sc = __half2float(((const __half*)ple_scales)[r]);
             dst[i] = e4m3_to_f32(((const uint8_t*)ple_table)[r * row_dim + c]) * sc;
+        } else if constexpr (PLE_FMT == PLE_Q4_LM_FP8) {
+            dst[i] = ple_q4_lm_dequant_elem<false>(
+                (const uint8_t*)ple_table, ple_scales, c_ple_q4_lut, r, c, row_dim);
+        } else if constexpr (PLE_FMT == PLE_Q4_LM_FP16) {
+            dst[i] = ple_q4_lm_dequant_elem<true>(
+                (const uint8_t*)ple_table, ple_scales, c_ple_q4_lut, r, c, row_dim);
         } else {
             dst[i] = __bfloat162float(((const __nv_bfloat16*)ple_table)[r * row_dim + c]);
         }
@@ -5322,6 +5354,32 @@ void launch_ple_bf16_to_fp8_rows(
     ple_bf16_to_fp8_rows_kernel<<<blocks, 256, 0, stream>>>(dst_fp8, dst_scales, src_bf16, n_rows, row_dim);
 }
 
+void launch_ple_hash_gather_decode_v2(
+    int ple_fmt, float* ple_emb, int32_t* ple_prev,
+    const void* ple_table, const void* ple_scales, const DecodeControl* ctrl,
+    const int64_t* multipliers, const int64_t* head_offsets, const int64_t* head_vocabs,
+    uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t row_dim, int32_t ple_eos_id,
+    cudaStream_t stream)
+{
+    if (ple_fmt == PLE_FP8) {
+        ple_hash_gather_decode_kernel<PLE_FP8><<<1, 256, 0, stream>>>(
+            ple_emb, ple_prev, ple_table, ple_scales, ctrl,
+            multipliers, head_offsets, head_vocabs, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
+    } else if (ple_fmt == PLE_Q4_LM_FP8) {
+        ple_hash_gather_decode_kernel<PLE_Q4_LM_FP8><<<1, 256, 0, stream>>>(
+            ple_emb, ple_prev, ple_table, ple_scales, ctrl,
+            multipliers, head_offsets, head_vocabs, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
+    } else if (ple_fmt == PLE_Q4_LM_FP16) {
+        ple_hash_gather_decode_kernel<PLE_Q4_LM_FP16><<<1, 256, 0, stream>>>(
+            ple_emb, ple_prev, ple_table, ple_scales, ctrl,
+            multipliers, head_offsets, head_vocabs, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
+    } else {
+        ple_hash_gather_decode_kernel<PLE_BF16><<<1, 256, 0, stream>>>(
+            ple_emb, ple_prev, ple_table, nullptr, ctrl,
+            multipliers, head_offsets, head_vocabs, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
+    }
+}
+
 void launch_ple_hash_gather_decode(
     bool is_fp8, float* ple_emb, int32_t* ple_prev,
     const void* ple_table, const __half* ple_scales, const DecodeControl* ctrl,
@@ -5329,20 +5387,14 @@ void launch_ple_hash_gather_decode(
     uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t row_dim, int32_t ple_eos_id,
     cudaStream_t stream)
 {
-    if (is_fp8) {
-        ple_hash_gather_decode_kernel<true><<<1, 256, 0, stream>>>(
-            ple_emb, ple_prev, ple_table, ple_scales, ctrl,
-            multipliers, head_offsets, head_vocabs, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
-    } else {
-        ple_hash_gather_decode_kernel<false><<<1, 256, 0, stream>>>(
-            ple_emb, ple_prev, ple_table, nullptr, ctrl,
-            multipliers, head_offsets, head_vocabs, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
-    }
+    launch_ple_hash_gather_decode_v2(
+        is_fp8 ? PLE_FP8 : PLE_BF16, ple_emb, ple_prev, ple_table, ple_scales, ctrl,
+        multipliers, head_offsets, head_vocabs, ngram_size, heads_per_ngram, row_dim, ple_eos_id, stream);
 }
 
-void launch_ple_hash_gather_batch(
-    bool is_fp8, uint64_t* d_row_ids, float* ple_emb, int32_t* ple_prev,
-    const void* ple_table, const __half* ple_scales, const int32_t* d_tokens,
+void launch_ple_hash_gather_batch_v2(
+    int ple_fmt, uint64_t* d_row_ids, float* ple_emb, int32_t* ple_prev,
+    const void* ple_table, const void* ple_scales, const int32_t* d_tokens,
     const int64_t* multipliers, const int64_t* head_offsets, const int64_t* head_vocabs,
     uint32_t T, uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t n_heads,
     uint32_t row_dim, int32_t ple_eos_id,
@@ -5358,13 +5410,33 @@ void launch_ple_hash_gather_batch(
             d_row_ids, ple_prev, d_tokens, multipliers, head_offsets, head_vocabs,
             T, ngram_size, heads_per_ngram, ple_eos_id, s0, s1, s2);
     }
-    if (is_fp8) {
-        ple_gather_batch_kernel<true><<<T, 256, 0, stream>>>(
+    if (ple_fmt == PLE_FP8) {
+        ple_gather_batch_kernel<PLE_FP8><<<T, 256, 0, stream>>>(
+            ple_emb, ple_table, ple_scales, d_row_ids, T, n_heads, row_dim);
+    } else if (ple_fmt == PLE_Q4_LM_FP8) {
+        ple_gather_batch_kernel<PLE_Q4_LM_FP8><<<T, 256, 0, stream>>>(
+            ple_emb, ple_table, ple_scales, d_row_ids, T, n_heads, row_dim);
+    } else if (ple_fmt == PLE_Q4_LM_FP16) {
+        ple_gather_batch_kernel<PLE_Q4_LM_FP16><<<T, 256, 0, stream>>>(
             ple_emb, ple_table, ple_scales, d_row_ids, T, n_heads, row_dim);
     } else {
-        ple_gather_batch_kernel<false><<<T, 256, 0, stream>>>(
+        ple_gather_batch_kernel<PLE_BF16><<<T, 256, 0, stream>>>(
             ple_emb, ple_table, nullptr, d_row_ids, T, n_heads, row_dim);
     }
+}
+
+void launch_ple_hash_gather_batch(
+    bool is_fp8, uint64_t* d_row_ids, float* ple_emb, int32_t* ple_prev,
+    const void* ple_table, const __half* ple_scales, const int32_t* d_tokens,
+    const int64_t* multipliers, const int64_t* head_offsets, const int64_t* head_vocabs,
+    uint32_t T, uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t n_heads,
+    uint32_t row_dim, int32_t ple_eos_id,
+    int32_t* s0, int32_t* s1, int32_t* s2, cudaStream_t stream)
+{
+    launch_ple_hash_gather_batch_v2(
+        is_fp8 ? PLE_FP8 : PLE_BF16, d_row_ids, ple_emb, ple_prev, ple_table, ple_scales, d_tokens,
+        multipliers, head_offsets, head_vocabs, T, ngram_size, heads_per_ngram, n_heads,
+        row_dim, ple_eos_id, s0, s1, s2, stream);
 }
 
 void launch_ple_gate(
@@ -5397,6 +5469,32 @@ void launch_ple_conv(
         R_buf, ple_gated, ple_normed, ple_hist, conv1d_w, T, hc_dim, conv_k, dilation, h0, h1, h2);
 }
 
+void launch_ple_hash_gather_batch_decode_v2(
+    int ple_fmt, float* ple_emb, int32_t* ple_prev,
+    const void* ple_table, const void* ple_scales, const BatchDecodeControl* bctrl,
+    const int64_t* multipliers, const int64_t* head_offsets, const int64_t* head_vocabs,
+    uint32_t B, uint32_t prev_stride, uint32_t ngram_size, uint32_t heads_per_ngram,
+    uint32_t row_dim, int32_t ple_eos_id, cudaStream_t stream)
+{
+    if (ple_fmt == PLE_FP8) {
+        ple_hash_gather_batch_decode_kernel<PLE_FP8><<<B, 256, 0, stream>>>(
+            ple_emb, ple_prev, ple_table, ple_scales, bctrl,
+            multipliers, head_offsets, head_vocabs, B, prev_stride, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
+    } else if (ple_fmt == PLE_Q4_LM_FP8) {
+        ple_hash_gather_batch_decode_kernel<PLE_Q4_LM_FP8><<<B, 256, 0, stream>>>(
+            ple_emb, ple_prev, ple_table, ple_scales, bctrl,
+            multipliers, head_offsets, head_vocabs, B, prev_stride, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
+    } else if (ple_fmt == PLE_Q4_LM_FP16) {
+        ple_hash_gather_batch_decode_kernel<PLE_Q4_LM_FP16><<<B, 256, 0, stream>>>(
+            ple_emb, ple_prev, ple_table, ple_scales, bctrl,
+            multipliers, head_offsets, head_vocabs, B, prev_stride, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
+    } else {
+        ple_hash_gather_batch_decode_kernel<PLE_BF16><<<B, 256, 0, stream>>>(
+            ple_emb, ple_prev, ple_table, nullptr, bctrl,
+            multipliers, head_offsets, head_vocabs, B, prev_stride, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
+    }
+}
+
 void launch_ple_hash_gather_batch_decode(
     bool is_fp8, float* ple_emb, int32_t* ple_prev,
     const void* ple_table, const __half* ple_scales, const BatchDecodeControl* bctrl,
@@ -5404,15 +5502,9 @@ void launch_ple_hash_gather_batch_decode(
     uint32_t B, uint32_t prev_stride, uint32_t ngram_size, uint32_t heads_per_ngram,
     uint32_t row_dim, int32_t ple_eos_id, cudaStream_t stream)
 {
-    if (is_fp8) {
-        ple_hash_gather_batch_decode_kernel<true><<<B, 256, 0, stream>>>(
-            ple_emb, ple_prev, ple_table, ple_scales, bctrl,
-            multipliers, head_offsets, head_vocabs, B, prev_stride, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
-    } else {
-        ple_hash_gather_batch_decode_kernel<false><<<B, 256, 0, stream>>>(
-            ple_emb, ple_prev, ple_table, nullptr, bctrl,
-            multipliers, head_offsets, head_vocabs, B, prev_stride, ngram_size, heads_per_ngram, row_dim, ple_eos_id);
-    }
+    launch_ple_hash_gather_batch_decode_v2(
+        is_fp8 ? PLE_FP8 : PLE_BF16, ple_emb, ple_prev, ple_table, ple_scales, bctrl,
+        multipliers, head_offsets, head_vocabs, B, prev_stride, ngram_size, heads_per_ngram, row_dim, ple_eos_id, stream);
 }
 
 void launch_ple_conv_batch_decode(

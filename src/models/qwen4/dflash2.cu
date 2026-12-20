@@ -15,6 +15,7 @@
 
 #include "dflash2.h"
 #include "qwen4_common.cuh"
+#include "sidecar_format.h"
 
 #include <cuda_fp8.h>
 #include <math_constants.h>
@@ -1193,8 +1194,9 @@ dflash2_switch_select_prep_kernel(
         vst->kd          = kd;
         vst->n_acc       = 0u;
         vst->bonus_tok   = 0;
-        vst->rope_delta  = sw_in->rope_delta;
-        vst->ignore_eos  = sw_in->ignore_eos;
+        vst->rope_delta    = sw_in->rope_delta;
+        vst->ignore_eos    = sw_in->ignore_eos;
+        vst->spec_stop_tok = sw_in->spec_stop_tok;
         ctrl->token_id   = sw_in->anchor_token;
         ctrl->pos        = sw_in->pos0;
         ctrl->rope_delta = sw_in->rope_delta;
@@ -1329,6 +1331,7 @@ static __device__ __forceinline__ uint32_t dflash2_batch_select_prep_common(
     bvst->kd              = best_k;
     bvst->pred_exp_acc    = best_raw_acc;
     bvst->ignore_eos_mask = sw_in->ignore_eos_mask;
+    bvst->spec_stop_tok   = sw_in->spec_stop_tok;
     for (uint32_t s = 0u; s < B; ++s) {
         bvst->pos0[s]       = sw_in->pos0[s];
         bvst->rope_delta[s] = sw_in->rope_delta[s];
@@ -7309,12 +7312,13 @@ dflash2_ple_hash_verify_kernel(
     /* Read-only: does NOT mutate ple_prev! */
 }
 
-template <bool IS_FP8>
+template <int PLE_FMT>
 __global__ void __launch_bounds__(256)
 dflash2_ple_gather_verify_kernel(
     float* __restrict__ ple_emb,
     const void* __restrict__ ple_table,
-    const __half* __restrict__ ple_scales,
+    const void* __restrict__ ple_scales,
+    const float* __restrict__ q4_lut,
     const uint64_t* __restrict__ row_ids,
     uint32_t T, uint32_t n_heads, uint32_t row_dim)
 {
@@ -7325,9 +7329,15 @@ dflash2_ple_gather_verify_kernel(
         const uint32_t h = i / row_dim;
         const uint32_t c = i % row_dim;
         const uint64_t r = row_ids[(uint64_t)t * n_heads + h];
-        if constexpr (IS_FP8) {
-            const float sc = __half2float(ple_scales[r]);
+        if constexpr (PLE_FMT == PLE_FP8) {
+            const float sc = __half2float(((const __half*)ple_scales)[r]);
             ple_emb[(uint64_t)t * E + i] = e4m3_to_f32(((const uint8_t*)ple_table)[r * row_dim + c]) * sc;
+        } else if constexpr (PLE_FMT == PLE_Q4_LM_FP8) {
+            ple_emb[(uint64_t)t * E + i] = ple_q4_lm_dequant_elem<false>(
+                (const uint8_t*)ple_table, ple_scales, q4_lut, r, c, row_dim);
+        } else if constexpr (PLE_FMT == PLE_Q4_LM_FP16) {
+            ple_emb[(uint64_t)t * E + i] = ple_q4_lm_dequant_elem<true>(
+                (const uint8_t*)ple_table, ple_scales, q4_lut, r, c, row_dim);
         } else {
             ple_emb[(uint64_t)t * E + i] = __bfloat162float(((const __nv_bfloat16*)ple_table)[r * row_dim + c]);
         }
@@ -7403,16 +7413,18 @@ __global__ void __launch_bounds__(32)
 dflash2_prep_verify_from_draft_kernel(
     DFlash2VerifyState* __restrict__ vst,
     const int32_t* __restrict__ draft_tokens,
-    int32_t anchor_token, uint32_t pos0, uint32_t kd, int32_t rope_delta, uint32_t ignore_eos)
+    int32_t anchor_token, uint32_t pos0, uint32_t kd, int32_t rope_delta, uint32_t ignore_eos,
+    int32_t spec_stop_tok)
 {
     const uint32_t tid = threadIdx.x;
     if (tid == 0u) {
-        vst->vtoks[0]   = anchor_token;
-        vst->pos0       = pos0;
-        vst->kd         = kd;
-        vst->n_acc      = 0u;
-        vst->rope_delta = rope_delta;
-        vst->ignore_eos = ignore_eos;
+        vst->vtoks[0]      = anchor_token;
+        vst->pos0          = pos0;
+        vst->kd            = kd;
+        vst->n_acc         = 0u;
+        vst->rope_delta    = rope_delta;
+        vst->ignore_eos    = ignore_eos;
+        vst->spec_stop_tok = spec_stop_tok;
     } else if (tid <= kd) {
         vst->vtoks[tid] = draft_tokens[tid - 1u];
     }
@@ -7423,11 +7435,13 @@ dflash2_eval_accept_kernel(DFlash2VerifyState* __restrict__ vst, uint32_t* __res
                            uint32_t kd, int32_t eos0, int32_t eos1) {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     const bool ignore_eos = (vst->ignore_eos != 0u);
+    const int32_t spec_stop = vst->spec_stop_tok;
     uint32_t n_acc = 0u;
     for (uint32_t i = 0; i < kd; ++i) {
         const int32_t vt = vst->ver_argmax[i];
         const bool hit_eos = !ignore_eos && ((eos0 >= 0 && vt == eos0) || (eos1 >= 0 && vt == eos1));
-        if (vt == vst->vtoks[i + 1u] && !hit_eos) {
+        const bool hit_stop = (spec_stop >= 0 && vt == spec_stop);
+        if (vt == vst->vtoks[i + 1u] && !hit_eos && !hit_stop) {
             n_acc = i + 1u;
         } else {
             break;
@@ -8222,11 +8236,13 @@ batch_df_eval_accept_kernel(DFlash2BatchVerifyState* __restrict__ bvst, uint32_t
     const uint32_t s = threadIdx.x;
     if (s >= B) return;
     const bool slot_ignore_eos = ((bvst->ignore_eos_mask >> s) & 1u) != 0u;
+    const int32_t spec_stop = bvst->spec_stop_tok;
     uint32_t n_acc = 0u;
     for (uint32_t d = 0u; d < kd; ++d) {
         const int32_t vt = bvst->ver_argmax[d * B + s];
         const bool hit_eos = !slot_ignore_eos && ((eos0 >= 0 && vt == eos0) || (eos1 >= 0 && vt == eos1));
-        if (vt == bvst->vtoks[(d + 1u) * B + s] && !hit_eos) {
+        const bool hit_stop = (spec_stop >= 0 && vt == spec_stop);
+        if (vt == bvst->vtoks[(d + 1u) * B + s] && !hit_eos && !hit_stop) {
             n_acc = d + 1u;
         } else {
             break;
@@ -8528,6 +8544,7 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
         tvst->ignore_eos      = sw_in->ignore_eos;
         tvst->tree_T_max_cap  = t_max;
         tvst->is_linear_chain = 1u;
+        tvst->spec_stop_tok   = sw_in->spec_stop_tok;
 
         ctrl->token_id   = sw_in->anchor_token;
         ctrl->pos        = sw_in->pos0;
@@ -8705,6 +8722,7 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
     tvst->ignore_eos      = sw_in->ignore_eos;
     tvst->tree_T_max_cap  = t_max;
     tvst->is_linear_chain = is_linear ? 1u : 0u;
+    tvst->spec_stop_tok   = sw_in->spec_stop_tok;
 
     ctrl->token_id   = sw_in->anchor_token;
     ctrl->pos        = sw_in->pos0;
@@ -9743,6 +9761,7 @@ dflash2_tree_eval_accept_kernel(
 {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     const bool ignore_eos = (tvst->ignore_eos != 0u);
+    const int32_t spec_stop = tvst->spec_stop_tok;
     const uint32_t eff_T  = (tvst->T_tot > 0u && tvst->T_tot < T) ? tvst->T_tot : T;
     uint32_t cur = 0u;
     uint32_t n_acc = 0u;
@@ -9752,6 +9771,7 @@ dflash2_tree_eval_accept_kernel(
         const int32_t target_tok = tvst->ver_argmax[cur];
         tvst->accepted_tokens[step] = target_tok;
         if (!ignore_eos && ((eos0 >= 0 && target_tok == eos0) || (eos1 >= 0 && target_tok == eos1))) break;
+        if (spec_stop >= 0 && target_tok == spec_stop) break;
         int32_t matched = -1;
         for (uint32_t r = cur + 1u; r < eff_T; ++r) {
             if ((uint32_t)tvst->parent[r] == cur && tvst->vtoks[r] == target_tok) {
@@ -15208,23 +15228,37 @@ void launch_dflash2_hc_contract_to_tap(
     }
 }
 
+static inline void dispatch_dflash2_ple_gather_verify(
+    int ple_fmt, float* ple_emb, const void* ple_table, const void* ple_scales,
+    const float* q4_lut, const uint64_t* d_row_ids,
+    uint32_t T, uint32_t n_heads, uint32_t row_dim, cudaStream_t stream)
+{
+    if (ple_fmt == PLE_Q4_LM_FP8) {
+        dflash2_ple_gather_verify_kernel<PLE_Q4_LM_FP8><<<T, 256, 0, stream>>>(
+            ple_emb, ple_table, ple_scales, q4_lut, d_row_ids, T, n_heads, row_dim);
+    } else if (ple_fmt == PLE_Q4_LM_FP16) {
+        dflash2_ple_gather_verify_kernel<PLE_Q4_LM_FP16><<<T, 256, 0, stream>>>(
+            ple_emb, ple_table, ple_scales, q4_lut, d_row_ids, T, n_heads, row_dim);
+    } else if (ple_fmt == PLE_FP8) {
+        dflash2_ple_gather_verify_kernel<PLE_FP8><<<T, 256, 0, stream>>>(
+            ple_emb, ple_table, ple_scales, nullptr, d_row_ids, T, n_heads, row_dim);
+    } else {
+        dflash2_ple_gather_verify_kernel<PLE_BF16><<<T, 256, 0, stream>>>(
+            ple_emb, ple_table, nullptr, nullptr, d_row_ids, T, n_heads, row_dim);
+    }
+}
+
 void launch_dflash2_ple_hash_gather_verify(
-    bool is_fp8, uint64_t* d_row_ids, float* ple_emb, const int32_t* ple_prev,
-    const void* ple_table, const __half* ple_scales, const int32_t* d_tokens,
+    int ple_fmt, uint64_t* d_row_ids, float* ple_emb, const int32_t* ple_prev,
+    const void* ple_table, const void* ple_scales, const int32_t* d_tokens,
     const int64_t* multipliers, const int64_t* head_offsets, const int64_t* head_vocabs,
     uint32_t T, uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t n_heads,
-    uint32_t row_dim, int32_t ple_eos_id, cudaStream_t stream)
+    uint32_t row_dim, int32_t ple_eos_id, cudaStream_t stream, const float* q4_lut)
 {
     dflash2_ple_hash_verify_kernel<<<1, 32, 0, stream>>>(
         d_row_ids, ple_prev, d_tokens, multipliers, head_offsets, head_vocabs,
         T, ngram_size, heads_per_ngram, ple_eos_id);
-    if (is_fp8) {
-        dflash2_ple_gather_verify_kernel<true><<<T, 256, 0, stream>>>(
-            ple_emb, ple_table, ple_scales, d_row_ids, T, n_heads, row_dim);
-    } else {
-        dflash2_ple_gather_verify_kernel<false><<<T, 256, 0, stream>>>(
-            ple_emb, ple_table, nullptr, d_row_ids, T, n_heads, row_dim);
-    }
+    dispatch_dflash2_ple_gather_verify(ple_fmt, ple_emb, ple_table, ple_scales, q4_lut, d_row_ids, T, n_heads, row_dim, stream);
 }
 
 void launch_dflash2_ple_conv_verify(
@@ -15387,10 +15421,10 @@ void launch_dflash2_set_verify_ctrl(
 void launch_dflash2_prep_verify_from_draft(
     DFlash2VerifyState* d_vst, const int32_t* d_draft_tokens,
     int32_t anchor_token, uint32_t pos0, uint32_t kd, cudaStream_t stream,
-    int32_t rope_delta, uint32_t ignore_eos)
+    int32_t rope_delta, uint32_t ignore_eos, int32_t spec_stop_tok)
 {
     dflash2_prep_verify_from_draft_kernel<<<1, 32, 0, stream>>>(
-        d_vst, d_draft_tokens, anchor_token, pos0, kd, rope_delta, ignore_eos);
+        d_vst, d_draft_tokens, anchor_token, pos0, kd, rope_delta, ignore_eos, spec_stop_tok);
 }
 
 /* ============================================================================
@@ -15405,24 +15439,18 @@ void launch_batch_df_prep_verify_ctrls(
 }
 
 void launch_batch_df_ple_hash_gather_verify(
-    bool is_fp8, uint64_t* d_row_ids, float* ple_emb, const int32_t* ple_prev_all,
-    const void* ple_table, const __half* ple_scales, const int32_t* d_vtoks,
+    int ple_fmt, uint64_t* d_row_ids, float* ple_emb, const int32_t* ple_prev_all,
+    const void* ple_table, const void* ple_scales, const int32_t* d_vtoks,
     const int64_t* multipliers, const int64_t* head_offsets, const int64_t* head_vocabs,
     uint32_t B, uint32_t W, uint32_t ple_prev_stride,
     uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t n_heads,
-    uint32_t row_dim, int32_t ple_eos_id, cudaStream_t stream)
+    uint32_t row_dim, int32_t ple_eos_id, cudaStream_t stream, const float* q4_lut)
 {
     const uint32_t T = B * W;
     batch_df_ple_hash_verify_kernel<<<B, 32, 0, stream>>>(
         d_row_ids, ple_prev_all, d_vtoks, multipliers, head_offsets, head_vocabs,
         B, W, ple_prev_stride, ngram_size, heads_per_ngram, ple_eos_id);
-    if (is_fp8) {
-        dflash2_ple_gather_verify_kernel<true><<<T, 256, 0, stream>>>(
-            ple_emb, ple_table, ple_scales, d_row_ids, T, n_heads, row_dim);
-    } else {
-        dflash2_ple_gather_verify_kernel<false><<<T, 256, 0, stream>>>(
-            ple_emb, ple_table, nullptr, d_row_ids, T, n_heads, row_dim);
-    }
+    dispatch_dflash2_ple_gather_verify(ple_fmt, ple_emb, ple_table, ple_scales, q4_lut, d_row_ids, T, n_heads, row_dim, stream);
 }
 
 void launch_batch_df_ple_conv_verify(
@@ -15577,22 +15605,16 @@ void launch_dflash2_tree_prep_eager(
 }
 
 void launch_dflash2_tree_ple_hash_gather_verify(
-    bool is_fp8, uint64_t* d_row_ids, float* ple_emb, const int32_t* ple_prev,
-    const void* ple_table, const __half* ple_scales, const DFlash2TreeVerifyState* d_tvst,
+    int ple_fmt, uint64_t* d_row_ids, float* ple_emb, const int32_t* ple_prev,
+    const void* ple_table, const void* ple_scales, const DFlash2TreeVerifyState* d_tvst,
     const int64_t* multipliers, const int64_t* head_offsets, const int64_t* head_vocabs,
     uint32_t T, uint32_t ngram_size, uint32_t heads_per_ngram, uint32_t n_heads,
-    uint32_t row_dim, int32_t ple_eos_id, cudaStream_t stream)
+    uint32_t row_dim, int32_t ple_eos_id, cudaStream_t stream, const float* q4_lut)
 {
     dflash2_tree_ple_hash_verify_kernel<<<1, 32, 0, stream>>>(
         d_row_ids, ple_prev, d_tvst, multipliers, head_offsets, head_vocabs,
         T, ngram_size, heads_per_ngram, ple_eos_id);
-    if (is_fp8) {
-        dflash2_ple_gather_verify_kernel<true><<<T, 256, 0, stream>>>(
-            ple_emb, ple_table, ple_scales, d_row_ids, T, n_heads, row_dim);
-    } else {
-        dflash2_ple_gather_verify_kernel<false><<<T, 256, 0, stream>>>(
-            ple_emb, ple_table, nullptr, d_row_ids, T, n_heads, row_dim);
-    }
+    dispatch_dflash2_ple_gather_verify(ple_fmt, ple_emb, ple_table, ple_scales, q4_lut, d_row_ids, T, n_heads, row_dim, stream);
 }
 
 void launch_dflash2_tree_ple_conv_verify(

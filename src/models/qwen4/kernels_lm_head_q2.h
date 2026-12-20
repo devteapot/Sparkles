@@ -175,3 +175,203 @@ bool qwen4_lm_head_q2_launch_fp16(
 /* Read / reset on-GPU diagnostic counters (host syncs stream before returning stats). */
 bool qwen4_lm_head_q2_read_stats(const Qwen4LmHeadQ2* st, Qwen4LmHeadQ2Stats* out, cudaStream_t stream = nullptr);
 bool qwen4_lm_head_q2_reset_stats(const Qwen4LmHeadQ2* st, cudaStream_t stream = nullptr);
+
+/* ============================================================================
+ * Optional L2-Resident PCA-32 Exact-Certificate Greedy LM-Head ("LMPCA321", v1)
+ *
+ * Opt-in via SPARKLES_LM_HEAD_PCA32=1 + sidecar .bin (tools/pack_lm_pca32.py).
+ * Keeps C [V, 32] FP16 (15.16 MiB) + R [V] FP32 (0.95 MiB) resident inside GB10's
+ * 24 MiB L2 cache, proves a 100% mathematically exact Cauchy-Schwarz upper bound
+ * against exact-evaluated seed candidates, and rescores all survivors directly in
+ * FP32 with zero-host-sync exact full-vocab fallback on overflow/non-finite.
+ * Zero impact on Qwen4LmHeadQ2 when absent or disabled.
+ * ============================================================================ */
+
+#define QWEN4_LMPCA32_MAGIC       "LMPCA321"
+#define QWEN4_LMPCA32_VERSION     1u
+#define QWEN4_LMPCA32_HEADER_SIZE 256u
+#define QWEN4_LMPCA32_ALIGN       4096u
+#define QWEN4_LMPCA32_FLAG_HAS_MU (1u << 0)
+
+struct __attribute__((packed)) Qwen4LmHeadPca32Header {
+    char     magic[8];          /*   0: "LMPCA321" */
+    uint32_t version;           /*   8: 1 */
+    uint32_t header_size;       /*  12: 256 */
+    uint32_t vocab_size;        /*  16: V */
+    uint32_t hidden_size;       /*  20: H */
+    uint32_t pca_dim;           /*  24: 32 */
+    uint32_t flags;             /*  28: QWEN4_LMPCA32_FLAG_* */
+    uint64_t data_offset;       /*  32: 4096 */
+    uint64_t u_offset;          /*  40: float32 [H, 32] */
+    uint64_t u_length;          /*  48 */
+    uint64_t c_offset;          /*  56: float16 [V, 32] row-major */
+    uint64_t c_length;          /*  64 */
+    uint64_t r_offset;          /*  72: float32 [V] conservative residual L2 norm */
+    uint64_t r_length;          /*  80 */
+    uint64_t mu_offset;         /*  88: float32 [H] optional mean vector */
+    uint64_t mu_length;         /*  96 */
+    uint64_t file_size;         /* 104: exact total file size */
+    float    max_dc_norm;       /* 112: max_i ||c_i_f32 - float32(c_i_f16)||_2 */
+    float    u_orth_err;        /* 116: ||U^T U - I||_F */
+    float    max_w_norm;        /* 120: max_i ||w_i - mu||_2 */
+    float    energy_captured;   /* 124: ||C||_F^2 / ||W - mu||_F^2 */
+    uint32_t header_crc32;      /* 128: IEEE CRC32 over bytes [0..127] */
+    uint8_t  reserved[124];     /* 132..255 */
+};
+
+static_assert(sizeof(Qwen4LmHeadPca32Header) == 256, "Qwen4LmHeadPca32Header must be 256 bytes");
+
+struct Qwen4LmHeadPca32 {
+    /* Owned L2-resident sidecar weights (~16.36 MiB total for V=248320, H=2048) */
+    float*    d_U                   = nullptr; /* [H, 32] FP32 orthonormal columns */
+    __half*   d_C                   = nullptr; /* [V, 32] FP16 row-major projected coords */
+    float*    d_R                   = nullptr; /* [V]     FP32 conservative residual L2 norm */
+    float*    d_mu                  = nullptr; /* [H]     FP32 optional mean vector (nullable) */
+
+    /* Owned contiguous device workspace (CUDA-Graph-capture-safe, zero step allocs) */
+    void*     d_ws_buf              = nullptr;
+    size_t    ws_bytes              = 0;
+    float*    d_xp                  = nullptr; /* [max_T, 32] */
+    float*    d_x_res_norm          = nullptr; /* [max_T] */
+    float*    d_mu_dot_x            = nullptr; /* [max_T] */
+    float*    d_token_eps           = nullptr; /* [max_T] */
+    float*    d_ub                  = nullptr; /* [max_T, V] upper bounds */
+    uint64_t* d_seed_dot            = nullptr; /* [max_T, 8] 8-bucket argmax(dot_p) seeds */
+    uint64_t* d_seed_ub             = nullptr; /* [max_T, 4] 4-bucket argmax(ub) seeds */
+    uint32_t* d_max_lb_u32          = nullptr; /* [max_T] global max lower bound */
+    float*    d_tau                 = nullptr; /* [max_T] exact pruning threshold */
+    uint64_t* d_seed_best_packed    = nullptr; /* [max_T] exact best seed (ordered_logit, ~id) */
+    int32_t*  d_cand_ids            = nullptr; /* [max_T, max_candidates] survivor row IDs */
+    uint32_t* d_cand_count          = nullptr; /* [max_T] survivor count */
+    uint32_t* d_fallback_flags      = nullptr; /* [max_T] fallback status bitmask */
+    int32_t*  d_top1_id             = nullptr; /* [max_T] default internal token_id dst */
+    float*    d_top1_logit          = nullptr; /* [max_T] immutable stage-2 top-1 logit */
+    uint64_t* d_rescore_best_packed = nullptr; /* [max_T] stage-3 packed best */
+    uint32_t* d_rescore_done_ctas   = nullptr; /* [max_T] stage-3 CTA arrival counter */
+    uint64_t* d_fb_best_packed      = nullptr; /* [max_T] exact fallback packed best */
+    uint32_t* d_fb_done_ctas        = nullptr; /* [max_T] exact fallback CTA arrival counter */
+    uint64_t* d_total_rows          = nullptr; /* [1] cumulative greedy rows processed */
+    uint64_t* d_total_survivors     = nullptr; /* [1] cumulative survivor rows rescored */
+    uint64_t* d_fallback_count      = nullptr; /* [1] cumulative full-vocab fallback rows */
+
+    /* Cached non-owning exact target weight descriptor */
+    const void*  w_data             = nullptr;
+    const float* w_row_scales       = nullptr;
+    float        w_global_scale     = 1.0f;
+    bool         is_fp8_row         = false;
+
+    /* Certificate parameters loaded from LMPCA321 header */
+    float    max_dc_norm            = 0.0f;
+    float    u_orth_err             = 0.0f;
+    float    max_w_norm             = 0.0f;
+    float    energy_captured        = 0.0f;
+    float    eps_xp_coef            = 0.0f;    /* max_dc_norm * 1.05 + 1e-5 + u_orth_err * max_w_norm */
+    bool     has_mu                 = false;
+
+    /* Geometry & runtime config */
+    uint32_t V                      = 0u;
+    uint32_t H                      = 0u;
+    uint32_t pca_dim                = 32u;
+    uint32_t max_T                  = 32u;
+    uint32_t max_candidates         = 4096u;
+    float    output_multiplier      = 1.0f;
+    float    softcap                = 0.0f;
+    uint64_t allocated_bytes        = 0ull;
+    bool     initialized            = false;
+};
+
+struct Qwen4LmHeadPca32Stats {
+    uint64_t total_rows      = 0ull;
+    uint64_t total_survivors = 0ull;
+    uint64_t fallback_rows   = 0ull;
+};
+
+/* Cached opt-in runtime env toggle: SPARKLES_LM_HEAD_PCA32 (default: 0/off; set =1 to enable). */
+inline bool qwen4_lm_head_pca32_enabled() {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("SPARKLES_LM_HEAD_PCA32");
+        if (!v || !*v) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        if (v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return true;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N')) return true;
+        return false;
+    }();
+    return enabled;
+}
+
+/* Load LMPCA321 sidecar file, validate CRC32 & geometry, upload to GPU, and bind FP8_ROW exact weights. */
+bool qwen4_lm_head_pca32_init_fp8(
+    Qwen4LmHeadPca32* st,
+    const char*       sidecar_path,
+    const uint8_t*    d_w_fp8,
+    const float*      d_row_scales,
+    uint32_t          V,
+    uint32_t          H,
+    float             global_scale   = 1.0f,
+    uint32_t          max_T          = 32u,
+    uint32_t          max_candidates = 4096u,
+    cudaStream_t      stream         = nullptr);
+
+/* Load LMPCA321 sidecar file, validate CRC32 & geometry, upload to GPU, and bind BF16 exact weights. */
+bool qwen4_lm_head_pca32_init_bf16(
+    Qwen4LmHeadPca32*    st,
+    const char*          sidecar_path,
+    const __nv_bfloat16* d_w_bf16,
+    uint32_t             V,
+    uint32_t             H,
+    uint32_t             max_T          = 32u,
+    uint32_t             max_candidates = 4096u,
+    cudaStream_t         stream         = nullptr);
+
+/* Free all owned device allocations and reset *st cleanly (idempotent). */
+void qwen4_lm_head_pca32_free(Qwen4LmHeadPca32* st);
+
+/* Strict bypass gate (identical Fidelity contract to qwen4_lm_head_q2_can_use, plus opt-in check
+ * unless bypass_env_check == true for standalone tests/benchmarks). */
+bool qwen4_lm_head_pca32_can_use(
+    const Qwen4LmHeadPca32* st,
+    uint32_t                T,
+    float                   temperature        = 0.0f,
+    bool                    need_logprobs      = false,
+    bool                    echo               = false,
+    bool                    need_full_logits   = false,
+    float                   presence_penalty   = 0.0f,
+    float                   repetition_penalty = 1.0f,
+    bool                    has_logit_bias     = false,
+    bool                    has_grammar_mask   = false,
+    uint32_t                V_limit            = 0u,
+    bool                    bypass_env_check   = false);
+
+/* CUDA-Graph-capture-safe L2-resident PCA-32 exact-certificate greedy launchers (FP32 / BF16 / FP16). */
+bool qwen4_lm_head_pca32_launch_f32(
+    const Qwen4LmHeadPca32* st,
+    const float*            d_h_f32,
+    uint32_t                T,
+    int32_t*                d_out_tokens,
+    cudaStream_t            stream,
+    uint32_t*               d_out_flags         = nullptr,
+    float*                  d_out_top1_logit    = nullptr,
+    bool                    run_device_fallback = true);
+
+bool qwen4_lm_head_pca32_launch_bf16(
+    const Qwen4LmHeadPca32* st,
+    const __nv_bfloat16*    d_h_bf16,
+    uint32_t                T,
+    int32_t*                d_out_tokens,
+    cudaStream_t            stream,
+    uint32_t*               d_out_flags         = nullptr,
+    float*                  d_out_top1_logit    = nullptr,
+    bool                    run_device_fallback = true);
+
+bool qwen4_lm_head_pca32_launch_fp16(
+    const Qwen4LmHeadPca32* st,
+    const __half*           d_h_fp16,
+    uint32_t                T,
+    int32_t*                d_out_tokens,
+    cudaStream_t            stream,
+    uint32_t*               d_out_flags         = nullptr,
+    float*                  d_out_top1_logit    = nullptr,
+    bool                    run_device_fallback = true);
+
+bool qwen4_lm_head_pca32_read_stats(const Qwen4LmHeadPca32* st, Qwen4LmHeadPca32Stats* out, cudaStream_t stream = nullptr);
+bool qwen4_lm_head_pca32_reset_stats(const Qwen4LmHeadPca32* st, cudaStream_t stream = nullptr);
