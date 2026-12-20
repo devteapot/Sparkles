@@ -280,7 +280,7 @@ struct MoeScratchState {
         std::lock_guard<std::mutex> lk(mu);
         if (M <= cap_M && d_tiles != nullptr) return true;
         release_prefill_locked();
-        const uint32_t new_cap = (M > 2048u) ? M : 2048u;
+        const uint32_t new_cap = (M > 4096u) ? M : 4096u;
         const size_t cap_P = (size_t)new_cap * INK2_TOP_K;
         const size_t max_tiles = (cap_P / 16u) + INK2_N_EXP * 2u + 64u;
         const size_t w4a16_sorted_bytes = cap_P * INK2_H * sizeof(__nv_bfloat16);
@@ -4487,7 +4487,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_gate_up_tma(
     uint8_t* __restrict__ mid_e4m3,
     uint32_t* __restrict__ mid_sf_rm,
     uint32_t x_disc_lines,
-    uint32_t pdl_flags)
+    uint32_t pdl_flags,
+    uint32_t use_l2_hints = 1u)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     static_assert(BM == 64u || BM == 128u, "BM must be 64 or 128");
@@ -4528,7 +4529,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_gate_up_tma(
     const uint32_t num_tiles = nd::pdl_ld_u32(&d_num_tiles[0]);
     const uint32_t tile_id   = blockIdx.y;
     if (tile_id >= num_tiles) {
-        nd::pdl_signal_flags(pdl_flags);
+        /* Do NOT fire premature PREEXIT from idle padding CTAs before active Stage-2 tiles finish. */
         return;
     }
 
@@ -4554,8 +4555,13 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_gate_up_tma(
     auto issue_w = [&](uint32_t st, uint32_t k64) {
         if (tid == 0u) {
             nd::mbar_expect_tx(&sm.mb[st], 8192u);
-            nd::tma_load_2d_hint(&sm.u.p.s_w[st][0][0], &tmapW13, &sm.mb[st],
-                                 static_cast<int32_t>(k64 << 6), static_cast<int32_t>(sm.s_gw_row0), sm.s_w_pol);
+            if (use_l2_hints != 0u) {
+                nd::tma_load_2d_hint(&sm.u.p.s_w[st][0][0], &tmapW13, &sm.mb[st],
+                                     static_cast<int32_t>(k64 << 6), static_cast<int32_t>(sm.s_gw_row0), sm.s_w_pol);
+            } else {
+                nd::tma_load_2d(&sm.u.p.s_w[st][0][0], &tmapW13, &sm.mb[st],
+                                static_cast<int32_t>(k64 << 6), static_cast<int32_t>(sm.s_gw_row0));
+            }
         }
     };
     auto issue_x = [&](uint32_t st, uint32_t k64) {
@@ -4757,12 +4763,12 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_gate_up_tma(
 #else
     (void)tmapW13; (void)d_w13_scale; (void)x_e4m3; (void)x_sf_rm;
     (void)d_tiles; (void)d_num_tiles; (void)d_sorted_tok; (void)mid_e4m3; (void)mid_sf_rm;
-    (void)x_disc_lines; (void)pdl_flags;
+    (void)x_disc_lines; (void)pdl_flags; (void)use_l2_hints;
 #endif
 }
 
 /* Stage 3: Native SM121 3-Stage Full-Hardware-TMA MXFP8 OMMA.SF.16832 MoE Down-Proj
- *          + Weighted red.global.add.v4.f32 Scatter-Add + Last-Reader L2 Discard of mid_e4m3! */
+ *          + Weighted red.global.add.v4.f32 Scatter-Add. */
 template <uint32_t BM>
 __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_down_tma(
     const __grid_constant__ CUtensorMap tmapW2,
@@ -4775,20 +4781,23 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_down_tma(
     const float* __restrict__ d_sorted_w,
     float* __restrict__ acc_f32,
     const uint8_t* __restrict__ mid_disc,
-    uint32_t pdl_flags)
+    uint32_t pdl_flags,
+    uint32_t use_l2_hints = 1u)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     static_assert(BM == 64u || BM == 128u, "BM must be 64 or 128");
     namespace nd = sparkles::sm121::nvfp4_prefill::detail;
+    (void)mid_disc;
     constexpr uint32_t N_K128   = INK2_I >> 7; /* 9 */
     constexpr uint32_t N_K64    = INK2_I >> 6; /* 18 */
     constexpr uint32_t kWarpIn  = BM >> 4;     /* 4 (BM=64) or 8 (BM=128) */
-    constexpr uint32_t kTxBytes = 8192u + BM * 64u; /* 16384 (BM=128) or 12288 (BM=64) */
+    constexpr uint32_t kMidTx   = BM * 64u;
+    constexpr uint32_t kTxBytes = 8192u + kMidTx; /* 16384 (BM=128) or 12288 (BM=64) */
 
     const uint32_t num_tiles = nd::pdl_ld_u32(&d_num_tiles[0]);
     if (blockIdx.y >= num_tiles) {
         nd::pdl_wait_flags(pdl_flags);
-        nd::pdl_signal_flags(pdl_flags);
+        /* Do NOT fire premature PREEXIT from idle padding CTAs before active Stage-3 tiles finish. */
         return;
     }
 
@@ -4829,7 +4838,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_down_tma(
             } e;
         } u;
         uint64_t mb[3];
-        uint32_t s_is_last;
+        uint64_t mb_early;
     };
     static_assert(sizeof(Sm) <= ((BM == 128u) ? INK2_MOE_MXFP8_DN_SMEM_BM128 : INK2_MOE_MXFP8_DN_SMEM_BM64),
                   "MXFP8 MoE Down TMA SMEM exceeds budget");
@@ -4839,12 +4848,21 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_down_tma(
         nd::mbar_init(&sm.mb[0], 1u);
         nd::mbar_init(&sm.mb[1], 1u);
         nd::mbar_init(&sm.mb[2], 1u);
+        nd::mbar_init(&sm.mb_early, 1u);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        /* Early-TMA: prefetch W_down(k=0) while Stage 2 finishes its epilogue! */
-        nd::mbar_expect_tx(&sm.mb[0], kTxBytes);
-        nd::tma_load_2d_hint(&sm.u.p.s_w[0][0][0], &tmapW2, &sm.mb[0], 0, static_cast<int32_t>(g_w_row0), w_pol);
     }
     __syncthreads();
+
+    /* Early-TMA: prefetch static W_down(k=0) onto its own dedicated mb_early barrier while Stage 2
+     * finishes its epilogue — zero split expect_tx across ACQBULK! */
+    if (tid == 0u) {
+        nd::mbar_expect_tx(&sm.mb_early, 8192u);
+        if (use_l2_hints != 0u) {
+            nd::tma_load_2d_hint(&sm.u.p.s_w[0][0][0], &tmapW2, &sm.mb_early, 0, static_cast<int32_t>(g_w_row0), w_pol);
+        } else {
+            nd::tma_load_2d(&sm.u.p.s_w[0][0][0], &tmapW2, &sm.mb_early, 0, static_cast<int32_t>(g_w_row0));
+        }
+    }
 
     nd::pdl_wait_flags(pdl_flags);
 
@@ -4853,10 +4871,15 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_down_tma(
             nd::mbar_expect_tx(&sm.mb[st], kTxBytes);
             const int32_t kc = static_cast<int32_t>(k64 << 6);
             nd::tma_load_2d(&sm.u.p.s_x[st][0][0], &tmapMid, &sm.mb[st], kc, static_cast<int32_t>(tok_start));
-            nd::tma_load_2d_hint(&sm.u.p.s_w[st][0][0], &tmapW2, &sm.mb[st], kc, static_cast<int32_t>(g_w_row0), w_pol);
+            if (use_l2_hints != 0u) {
+                nd::tma_load_2d_hint(&sm.u.p.s_w[st][0][0], &tmapW2, &sm.mb[st], kc, static_cast<int32_t>(g_w_row0), w_pol);
+            } else {
+                nd::tma_load_2d(&sm.u.p.s_w[st][0][0], &tmapW2, &sm.mb[st], kc, static_cast<int32_t>(g_w_row0));
+            }
         }
     };
     if (tid == 0u) {
+        nd::mbar_expect_tx(&sm.mb[0], kMidTx);
         nd::tma_load_2d(&sm.u.p.s_x[0][0][0], &tmapMid, &sm.mb[0], 0, static_cast<int32_t>(tok_start));
     }
     issue_tma(1u, 1u);
@@ -4906,6 +4929,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_down_tma(
         const uint32_t st1 = (st + 1u == 3u) ? 0u : (st + 1u);
         const uint32_t st2 = (st1 + 1u == 3u) ? 0u : (st1 + 1u);
         if (k64 + 2u < N_K64) issue_tma(st2, k64 + 2u);
+        if (k64 == 0u) nd::mbar_wait(&sm.mb_early, 0u);
         nd::mbar_wait(&sm.mb[st], (ph_mask >> st) & 1u);
         ph_mask ^= (1u << st);
 
@@ -4947,10 +4971,6 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_down_tma(
             sm.u.e.s_rw[tid]   = 0.0f;
         }
     }
-    if (tid == 0u) {
-        const uint32_t prev = nd::atom_global_acq_rel_add_u32(&d_tiles[tile_id].done_cnt, 1u);
-        sm.s_is_last = (prev == (gridDim.x - 1u)) ? 1u : 0u;
-    }
     __syncthreads();
 
     if (wn_active) {
@@ -4987,20 +5007,13 @@ __global__ void __launch_bounds__(128, 2) k_moe_mxfp8_down_tma(
                           bf16x2_lo_f32(v.y), bf16x2_hi_f32(v.y));
     }
 
-    /* Guaranteed last-reader L2 discard of consumed mid_e4m3 (INK2_I = 1152 = 9 exact 128B lines/row!). */
-    if (sm.s_is_last && mid_disc != nullptr && (reinterpret_cast<uintptr_t>(mid_disc) & 127u) == 0u) {
-        constexpr uint32_t LINES_PER_ROW = INK2_I >> 7; /* 9 */
-        const uint32_t n_lines = batch * LINES_PER_ROW;
-        const uint8_t* mb_ptr  = mid_disc + static_cast<size_t>(tok_start) * INK2_I;
-        #pragma unroll 4
-        for (uint32_t li = tid; li < n_lines; li += 128u) {
-            l2_discard_128b(mb_ptr + static_cast<size_t>(li) * 128u);
-        }
-    }
+    /* NOTE: Do NOT issue l2_discard_128b on mid_e4m3 here — partial expert tiles (batch < BM)
+     * issue BM-row 2D TMA box loads [tok_start, tok_start + BM) that cross into subsequent tile rows,
+     * racing with concurrent discard.global.L2 from reverse-ordered CTAs. */
 #else
     (void)tmapW2; (void)tmapMid; (void)d_w2_scale; (void)mid_sf_rm;
     (void)d_tiles; (void)d_num_tiles; (void)d_sorted_tok; (void)d_sorted_w;
-    (void)acc_f32; (void)mid_disc; (void)pdl_flags;
+    (void)acc_f32; (void)mid_disc; (void)pdl_flags; (void)use_l2_hints;
 #endif
 }
 
@@ -5064,10 +5077,12 @@ static bool dispatch_moe_mxfp8_omma_tma(
         return false;
     }
 
-    const bool     use_pdl      = true;
-    const uint32_t x_disc_lines = (M >= 512u) ? static_cast<uint32_t>((static_cast<size_t>(M) * INK2_H) >> 7) : 0u;
-    const uint8_t* mid_disc     = (M >= 512u) ? d_mid_e4m3 : nullptr;
-    const bool     acc_disc     = (M >= 512u);
+    const bool     use_pdl      = np::pdl_env_enabled();
+    const bool     use_disc     = np::l2_discard_env_enabled();
+    const uint32_t use_hints    = np::h1_hints_env_enabled() ? 1u : 0u;
+    const uint32_t x_disc_lines = (use_disc && M >= 512u) ? static_cast<uint32_t>((static_cast<size_t>(M) * INK2_H) >> 7) : 0u;
+    const uint8_t* mid_disc     = nullptr;
+    const bool     acc_disc     = use_disc && (M >= 512u);
 
     /* Stage 0 + Stage 1: Tile builder & scatter runs concurrently with BF16->MXFP8 quant + acc zeroing! */
     if (use_bm == 128u) {
@@ -5098,12 +5113,12 @@ static bool dispatch_moe_mxfp8_omma_tma(
         }
         if (pdl_launch(k_gu, dim3(GU_GRID_X, max_tiles), 128u, INK2_MOE_MXFP8_GU_SMEM_BM128, stream, use_pdl,
                        tmW13, d_w13_scale, d_x_e4m3, d_x_sf_rm, d_tiles, d_num_tiles, d_sorted_tok,
-                       d_mid_e4m3, d_mid_sf_rm, x_disc_lines, use_pdl ? 3u : 0u) != cudaSuccess) {
+                       d_mid_e4m3, d_mid_sf_rm, x_disc_lines, use_pdl ? 3u : 0u, use_hints) != cudaSuccess) {
             return false;
         }
         if (pdl_launch(k_dn, dim3(DN_GRID_X, max_tiles), 128u, INK2_MOE_MXFP8_DN_SMEM_BM128, stream, use_pdl,
                        tmW2, tmMid, d_w2_scale, d_mid_sf_rm, d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w,
-                       d_acc_f32, mid_disc, use_pdl ? 3u : 0u) != cudaSuccess) {
+                       d_acc_f32, mid_disc, use_pdl ? 3u : 0u, use_hints) != cudaSuccess) {
             return false;
         }
     } else {
@@ -5115,12 +5130,12 @@ static bool dispatch_moe_mxfp8_omma_tma(
         }
         if (pdl_launch(k_gu, dim3(GU_GRID_X, max_tiles), 128u, INK2_MOE_MXFP8_GU_SMEM_BM64, stream, use_pdl,
                        tmW13, d_w13_scale, d_x_e4m3, d_x_sf_rm, d_tiles, d_num_tiles, d_sorted_tok,
-                       d_mid_e4m3, d_mid_sf_rm, x_disc_lines, use_pdl ? 3u : 0u) != cudaSuccess) {
+                       d_mid_e4m3, d_mid_sf_rm, x_disc_lines, use_pdl ? 3u : 0u, use_hints) != cudaSuccess) {
             return false;
         }
         if (pdl_launch(k_dn, dim3(DN_GRID_X, max_tiles), 128u, INK2_MOE_MXFP8_DN_SMEM_BM64, stream, use_pdl,
                        tmW2, tmMid, d_w2_scale, d_mid_sf_rm, d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w,
-                       d_acc_f32, mid_disc, use_pdl ? 3u : 0u) != cudaSuccess) {
+                       d_acc_f32, mid_disc, use_pdl ? 3u : 0u, use_hints) != cudaSuccess) {
             return false;
         }
     }
