@@ -125,38 +125,34 @@ SPARKLES_PREFILL_MOE=nvfp4_2term ./build/qwen4_engine \
 
 ---
 
-## 3. Inkling-2-Mini (Sprint 11)
+## 3. Inkling-2-Mini (Sprint 12)
 
-Measured on `models/Inkling-2-Mini` (`30B-A3B` looped MoE, `--kv-fp8 --dense-int8 --dspark-nvfp4`) with zero-`-lcuda` CUDA VMM demand-paged Full, SWA, and DSpark Layer-1 KV, 256B-aligned `d_phase_arena`, `discard.global.L2` dead-scratch eviction, 1-pass Top-20 GPU sampling, and default-on lossless Leviathan sampled DSpark (`SPARKLES_DSPARK_LEVIATHAN_SHAPE=0` to opt out).
+Measured on `models/Inkling-2-Mini` (`30B-A3B` looped MoE, `--kv-fp8 --dense-int8 --dspark-nvfp4 --prefill-chunk 4096`) with native SM121 Early-TMA 2-term NVFP4 MoE prefill (`L0` to `L19`, default on, `SPARKLES_PREFILL_MOE=w4a16` opt-out), SM121 MXFP8 `OMMA.SF.16832` dense and `L20` to `L23` MoE prefill (`SPARKLES_INK2_DENSE_PREFILL=bf16` and `SPARKLES_PREFILL_MXFP8_MOE=bf16` opt-outs), bit-exact BF16-rounded on-the-fly `FUSE_REL` attention, Ozaki 2-term fused `MessageGate` + RMSNorm (`M >= 256`), 2D vectorized `sconv` prefill, shared exact 2-stage Q2 greedy `lm_head` (`SPARKLES_DISABLE_Q2_LM_HEAD=1` opt-out), calibrated lossless adaptive `B=1` DSpark depth (`K_ver in {2, 3, 4, 6, 8}`, `SPARKLES_INK2_ADAPTIVE_K=0` opt-out), zero-`-lcuda` CUDA VMM demand-paged Full, SWA, and DSpark Layer-1 KV, 256B-aligned `d_phase_arena`, 1-pass Top-20 GPU sampling, default-on lossless Leviathan sampled DSpark, and C4 SRPT decoupled speculative scheduling (`303037e`).
 
 ### Decode, concurrency, long context, and memory
 
 | Gate or workload | Measured result | Notes |
 |---|---|---|
-| `c1` Leviathan sampled DSpark (`T=0.7, k=20, p=0.95`) | `70.0 tok/s` code/JSON (`+13.24%`, `+5.71 pp` acc); `53.2 tok/s` mixed (`+4.61%`) | `0.0%` greedy overhead (`62.43` vs `62.39 tok/s`); 1-pass Top-20 sampler (`97.9 us` at `c16`, `156.1 us` at `c32`, `12.4x` to `19.4x`) |
-| `c16` and `c32` live SSE (Leviathan sampled) | `c16` code/JSON `300.9 tok/s` (`+6.14%`), mixed `+2.03%`; `c32` mixed `478.0 tok/s` (`+1.79%`), code/JSON `524.1 tok/s` (`+0.71%`) | `lazy_graph_captures = 0` |
-| `c32` live SSE (greedy) | `959.5` agg / `1,122.6` dec_agg `tok/s` | Batched `K=1..3` DSpark graphs and zero-DRAM online-argmax `lm_head` |
-| `8K` to `256K` long-context needle gate | `8K` (`2,754` pref / `81.2` dec), `32K` (`2,595` / `68.7`), `128K` (`2,013` / `62.9`): `9/9` PASS; `256K`: `12/12` PASS | Opt-in `SPARKLES_PREFILL_MOE=nvfp4_2term` adds `+1.2%` to `+1.9%` at `chunk=1024` (`9/9` needles) and `+4.2%` at `chunk=2048` |
-| Live `opencode_stress --quick` (`16K`) | `4/4` PASS at `116.77` dec `tok/s` (`127/127` valid tools, `60.52%` accept, `316.9 ms` p50 TTFT) | `0` HTTP 5xx, `0` parse failures, `lazy_graph_captures = 0` |
-| Zero-`-lcuda` VMM idle UMA (`Full + SWA + DSpark`) | `c32 @ 16K`: `33.49` to `20.37 GB` (`-13.12 GB`); `c32 @ 128K`: `20.37 GB` (`79.16 GiB` VA); `c32 @ 1M`: `20.38 GB` (`614.66 GiB` VA) | `0.0 MiB` idle mapped, `0` `libcuda.so` `DT_NEEDED`, `-77.9 MiB` `d_phase_arena` (`M=1024`), `lazy_graph_captures = 0` on demand expansion |
-| Disk prefix cache (`--kv-disk-dir`) | `1,434 ms` cold to `364 ms` warm TTFT (`3.91x` to `3.94x`) | Exact greedy parity across cold server restart (`tests/test_inkling2_serving.py`) |
-| Multimodal Vision E2E (`23`-layer ViT) | `100%` PASS (BF16 and `--vision-fp8`, `8/8` agreement, `-195.5 MiB`) | OpenAI and Anthropic endpoints, anti-collision, `640x640` chunk-split parity (`tests/test_inkling2_vision_e2e.py`) |
-| Quality, vectors, and sanitizer | `hard-smoke` `11/12` (`91.67%`, `70.6 agg tok/s`); `4/4` vectors PASS (`0.00000` diff/KL) | `3/3` MMLU-Pro, `2/3` Olympiad math, `3/3` LiveBench, `3/3` Code security (`bench/baselines/inkling2_sprint10c_hard_smoke.json`); `546/546` and `1,467/1,467` `STACK:0 LOCAL:0`; `7/7` sanitizer clean |
+| `c1` calibrated decode (`256t`, greedy + Q2 + adaptive `K_ver`) | Prose 3-prompt mean `64.73 tok/s` (`+26.48%`, peak `+49.04%` on `prose_hist`); structured 3-prompt mean `112.43 tok/s` (`+7.35%`); pure AR `K=1` `55.77 tok/s` (`+7.2%`) | `512/512` bit-exact greedy code match (`Q2` ON `75.28` vs OFF `72.73 tok/s`, `0` mismatches); `0` cross-request `K_ver` contamination on `restore_snapshot` |
+| `c1` Leviathan sampled DSpark (`T=0.7, k=20, p=0.95`) | `prose_hist` `56.42 tok/s` (`+34.12%`); `code_py` `109.94 tok/s` (`+40.55%`) | Adaptive `K_ver` + 1-pass Top-20 GPU sampler (`97.9 us` at `c16`, `156.1 us` at `c32`, `12.4x` to `19.4x`) |
+| Live serving concurrency (`292t` uncached + `c16`/`c32`) | `C1` `80.25`, `C2` `100.63`, `C4` `196.99`, `C8` `226.60 agg tok/s`; `c32` `959.5` greedy / `478.0` sampled mixed / `524.1` sampled code/JSON | 4-turn tool-call + `tool_result` smoke PASS (`0` HTTP 502); `lazy_graph_captures = 0`, `q2_lm_head = true`, `vmm_active = true` |
+| Cold prefill and `8K` to `256K` needle gate (`chunk=4096`) | `1K` `4,229`; `8K` `5,166` (`5,068` needle / `84.9` dec, `+84.0%`); `32K` `4,541` (`4,510` / `84.3`, `+73.8%`); `128K` `2,785` / `65.1` (`+38.4%`); `256K` `2,030` / `54.8` (`+30.9%`): `12/12` PASS | Single-boot `--batch-cases` sweep (`peak RAM 44.08 GiB`, `19.63 GB` GPU); `1024t` KL vs W4A16 BF16 `kl_mean = 0.00185`, `16/16` tokens |
+| Zero-`-lcuda` VMM UMA (`Full + SWA + DSpark`) | `c1 @ 1M`: `19.64 GB` GPU (`19,672 MiB` reserved, `8 MiB` idle mapped, `79.59 GiB` OS `MemAvailable`); `c32 @ 1M`: `20.38 GB` (`614.66 GiB` VA) | `0` `libcuda.so` `DT_NEEDED`, `-77.9 MiB` `d_phase_arena` (`M=1024`), `lazy_graph_captures = 0`, clean `SIGTERM rc=0` |
+| Disk prefix cache (`--kv-disk-dir`) and `.svec` steering | `8.4K` prompt `1,867.3 ms` cold to `459.5 ms` warm TTFT (`4.06x`, `8,192/8,377` cached); `.svec` (`48L, H=2304`) + protocols PASS | Exact cold-restart parity, changed-fingerprint miss, corrupted `.skv` rejection, `initcheck` `0` errors spill+restore (`tests/test_inkling2_serving.py`) |
+| Multimodal Vision E2E (`23`-layer ViT) | `100%` PASS (BF16 `19.64 GB` and `--vision-fp8` `19.43 GB`, `8/8` agreement, `-195.4 MiB`) | OpenAI and Anthropic endpoints, anti-collision, `640x640` chunk-split parity (`tests/test_inkling2_vision_e2e.py`) |
+| Quality, vectors, and sanitizer | `hard-smoke` (`c=4`) `11/12` (`91.67%`, `98.8 agg tok/s`, `+39.9%` vs Sprint 11 `70.6`, `accept = 4.10`); `4/4` vectors PASS (`0.00000` diff/KL) | `3/3` MMLU-Pro (`155.6`), `2/3` Olympiad math (`142.5`), `3/3` LiveBench (`112.2`), `3/3` Code security (`47.3`); `624/624` and `2,184/2,184` `STACK:0 LOCAL:0`; `0` `CALL.REL`; sanitizer clean (`test_dspark_parity` 4/4 tools, `test_lm_head_q2`, `test_sm121_nvfp4_prefill`, `inkling2_engine` `2100t`+`T=0.7` `memcheck`, serving `initcheck`) |
 
 ### Canonical Inkling-2-Mini CLI recipes
 
 ```bash
-# Production server with VMM FP8 KV, INT8 dense, Leviathan NVFP4 DSpark, and disk prefix cache
+# Production server with VMM FP8 KV, INT8 dense, exact Q2 lm_head, adaptive Leviathan DSpark, and 4096 prefill chunks
 ./build/sparkles_server --arch inkling2 --model models/Inkling-2-Mini \
-  --kv-fp8 --dense-int8 --dspark-nvfp4 --kv-disk-dir /var/cache/sparkles_ink2_kv
+  --kv-fp8 --dense-int8 --dspark-nvfp4 --prefill-chunk 4096 --kv-disk-dir /var/cache/sparkles_ink2_kv
 
-# Opt-in 2-term residual NVFP4 MoE prefill
-SPARKLES_PREFILL_MOE=nvfp4_2term ./build/inkling2_engine --model models/Inkling-2-Mini \
+# Opt-out toggles for NVFP4/MXFP8 prefill, Q2 greedy lm_head, adaptive K_ver, VMM KV, or Leviathan shaping
+SPARKLES_PREFILL_MOE=w4a16 SPARKLES_INK2_DENSE_PREFILL=bf16 SPARKLES_DISABLE_Q2_LM_HEAD=1 \
+  SPARKLES_INK2_ADAPTIVE_K=0 ./build/inkling2_engine --model models/Inkling-2-Mini \
   --kv-fp8 --dense-int8 --dspark-nvfp4 --token-ids-file prompt_ids.txt --max-tokens 16
-
-# Opt-out toggles for VMM KV or Leviathan draft shaping
-SPARKLES_DISABLE_VMM=1 SPARKLES_DSPARK_LEVIATHAN_SHAPE=0 ./build/sparkles_server \
-  --arch inkling2 --model models/Inkling-2-Mini --kv-fp8 --dense-int8 --dspark-nvfp4
 ```
 
 ---
