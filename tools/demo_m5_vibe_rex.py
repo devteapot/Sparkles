@@ -27,6 +27,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -43,7 +44,21 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.rex_board import BoardEmitter, DEFAULT_SESSION, H, Pane, RexBoardContext, V, poll_gb10_telemetry
+from tools.rex_board import (
+    BoardEmitter,
+    DEFAULT_SESSION,
+    Grid,
+    H,
+    LayoutNode,
+    Pane,
+    RexBoardContext,
+    V,
+    atomic_write_text,
+    collect_panes,
+    load_board_events,
+    poll_gb10_telemetry,
+    serialize_layout,
+)
 
 
 # ============================================================================
@@ -2173,10 +2188,9 @@ class WaveTelemetryPoller:
             done=done_n,
             total=self.wave_n,
             metrics={
-                "done": f"{done_n}/{self.wave_n}",
-                "tests": f"{pass_n}/{self.wave_n}",
+                "ok": f"{pass_n}/{self.wave_n}",
                 "tools": str(tools_n),
-                "agg": f"{peak_tps:.0f}t/s",
+                "agg": f"{peak_tps:.0f}t/s" if peak_tps > 0 else "--",
                 "scale": f"{scale:.2f}x" if peak_tps > 0 else "--",
             },
             badge="RUN",
@@ -2306,6 +2320,202 @@ class WaveTelemetryPoller:
 
 
 # ============================================================================
+# Custom Split Layout, Command Sanitization & Parallel Agent Lane Coordinator
+# ============================================================================
+
+NUM_AGENT_LANES = 4
+
+_TMP_CD_PREFIX_RE = re.compile(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s*(?:&&|;)\s*")
+_TMP_TRUNCATED_CD_RE = re.compile(r"^\s*cd\s+/tmp/sparkles-m5-vibe-demo-\S*(?:\.{3})?\s*$")
+_TMP_SANDBOX_DIR_RE = re.compile(r"/tmp/sparkles-m5-vibe-demo-[A-Za-z0-9_.-]+(?:/[^\s'\"`]+)*/")
+_TMP_SANDBOX_ANY_RE = re.compile(r"/tmp/sparkles-m5-vibe-demo-[A-Za-z0-9_.-]+\S*")
+
+
+def build_demo_layout(board_title: str) -> LayoutNode:
+    """Build the bespoke Left-Condensed (36%) + Right 2x2 Live Agents Grid (64%) layout."""
+    return V(
+        Pane("header", board_title, "telemetry_bar"),
+        H(
+            # Left split (~36% width): ALL condensed metrics, scaling chart, and compact log
+            V(
+                Pane("scores", "Concurrency Waves", "scoreboard"),
+                V(
+                    Pane("bars", "Aggregate Throughput (tok/s)", "bar_chart"),
+                    Pane("log", "Event Log", "stream_pane"),
+                    ratio=0.45,
+                ),
+                ratio=0.34,
+            ),
+            # Right split (~64% width): 2x2 LIVE CODING AGENTS GRID
+            Grid(
+                2,
+                2,
+                [
+                    Pane("agent_0", "Agent Lane 1", "stream_pane"),
+                    Pane("agent_1", "Agent Lane 2", "stream_pane"),
+                    Pane("agent_2", "Agent Lane 3", "stream_pane"),
+                    Pane("agent_3", "Agent Lane 4", "stream_pane"),
+                ],
+            ),
+            ratio=0.36,
+        ),
+        ratio=0.11,
+    )
+
+
+def format_board_title(server_version: str, waves: list[int]) -> str:
+    wave_span = f"{waves[0]}x→{waves[-1]}x"
+    return f"Sparkles {server_version} · Mistral 5 Nano · Vibe Coding Agents ({wave_span})"
+
+
+def clean_bash_command(cmd: str) -> str:
+    """Strip ephemeral sandbox `cd /tmp/sparkles-m5-vibe-demo-... &&` clutter from bash commands."""
+    s = " ".join((cmd or "").replace("\r", " ").replace("\n", " ").split())
+    if not s:
+        return "bash"
+    if _TMP_TRUNCATED_CD_RE.match(s):
+        return "python3 -m unittest test_task.py"
+    s = _TMP_CD_PREFIX_RE.sub("", s)
+    s = _TMP_SANDBOX_DIR_RE.sub("", s)
+    s = _TMP_SANDBOX_ANY_RE.sub(".", s)
+    s = s.strip()
+    return s or "python3 -m unittest test_task.py"
+
+
+class LaneTracker:
+    """Thread-safe coordinator mapping wave agents onto the 4 right-split live agent panes."""
+
+    def __init__(self, board: BoardEmitter, wave_n: int, wave_tasks: list[CodingTask], all_waves: list[int]) -> None:
+        self.board = board
+        self.wave_n = wave_n
+        self._lock = threading.Lock()
+        self.lane_assigned: dict[int, list[tuple[int, str, str]]] = {i: [] for i in range(NUM_AGENT_LANES)}
+        self.lane_done: dict[int, set[int]] = {i: set() for i in range(NUM_AGENT_LANES)}
+        self.lane_failed: dict[int, set[int]] = {i: set() for i in range(NUM_AGENT_LANES)}
+        for idx, task in enumerate(wave_tasks):
+            self.lane_assigned[idx % NUM_AGENT_LANES].append((idx, task.slug, task.title))
+
+        # Initialize each of the 4 right-split agent panes cleanly for this wave
+        for lane in range(NUM_AGENT_LANES):
+            pane = f"agent_{lane}"
+            assigned = self.lane_assigned[lane]
+            if not assigned:
+                next_wave = next((w for w in all_waves if w > lane), None)
+                wait_msg = f"Waiting for {next_wave}× wave..." if next_wave else "Idle"
+                self.board.emit_stream(
+                    f"{wait_msg}\n",
+                    pane=pane,
+                    kind="text",
+                    state="IDLE",
+                    subtitle=wait_msg,
+                    clear=True,
+                )
+            elif len(assigned) == 1:
+                idx0, slug0, title0 = assigned[0]
+                sub = f"[Wave {wave_n}×] vibe-{idx0 + 1}/{slug0} · starting"
+                self.board.emit_stream(
+                    f"▶ vibe-{idx0 + 1}/{slug0}: {title0}\n",
+                    pane=pane,
+                    kind="label",
+                    state="RUN",
+                    subtitle=sub,
+                    clear=True,
+                )
+            else:
+                slugs = ", ".join(f"vibe-{i + 1}/{sl}" for i, sl, _ in assigned)
+                sub = f"[Wave {wave_n}×] {len(assigned)} parallel agents · starting"
+                self.board.emit_stream(
+                    f"▶ Wave {wave_n}× lane {lane + 1}: {slugs}\n",
+                    pane=pane,
+                    kind="label",
+                    state="RUN",
+                    subtitle=sub,
+                    clear=True,
+                )
+
+    def _prefix(self, agent_idx: int, slug: str) -> str:
+        return "" if self.wave_n <= NUM_AGENT_LANES else f"[vibe-{agent_idx + 1}/{slug}] "
+
+    def emit_step(
+        self,
+        *,
+        agent_idx: int,
+        slug: str,
+        text: str,
+        kind: str,
+        turns: int,
+        tool_calls: int,
+    ) -> None:
+        lane = agent_idx % NUM_AGENT_LANES
+        pane = f"agent_{lane}"
+        sub = f"[Wave {self.wave_n}×] vibe-{agent_idx + 1}/{slug} · {turns}t · {tool_calls} tools"
+        pref = self._prefix(agent_idx, slug)
+        self.board.emit_stream(
+            f"{pref}{text}",
+            pane=pane,
+            kind=kind,
+            state="RUN",
+            subtitle=sub,
+        )
+
+    def finish_agent(
+        self,
+        *,
+        agent_idx: int,
+        slug: str,
+        passed: bool,
+        elapsed_s: float,
+        turns: int,
+        tool_calls: int,
+        rc: int,
+        verify_msg: str,
+    ) -> None:
+        lane = agent_idx % NUM_AGENT_LANES
+        pane = f"agent_{lane}"
+        with self._lock:
+            self.lane_done[lane].add(agent_idx)
+            if not passed:
+                self.lane_failed[lane].add(agent_idx)
+            assigned_cnt = len(self.lane_assigned[lane])
+            done_cnt = len(self.lane_done[lane])
+            has_fail = bool(self.lane_failed[lane])
+        if done_cnt >= assigned_cnt:
+            lane_state = "ERR" if has_fail else "PASS"
+        else:
+            lane_state = "RUN"
+
+        status_word = "PASS" if passed else "FAIL"
+        sub = f"[Wave {self.wave_n}×] vibe-{agent_idx + 1}/{slug} · {turns}t · {tool_calls} tools · {status_word}"
+        pref = self._prefix(agent_idx, slug)
+        if passed:
+            self.board.emit_stream(
+                f"{pref}✓ unittest PASS ({elapsed_s:.1f}s, {turns}t, {tool_calls} tools)\n",
+                pane=pane,
+                kind="ok",
+                state=lane_state,
+                subtitle=sub,
+            )
+            self.board.emit_stream(
+                f"✓ vibe-{agent_idx + 1}/{slug} PASS ({elapsed_s:.1f}s)\n",
+                pane="log",
+                kind="ok",
+            )
+        else:
+            self.board.emit_stream(
+                f"{pref}✗ unittest FAIL ({elapsed_s:.1f}s, rc={rc}): {verify_msg}\n",
+                pane=pane,
+                kind="err",
+                state=lane_state,
+                subtitle=sub,
+            )
+            self.board.emit_stream(
+                f"✗ vibe-{agent_idx + 1}/{slug} FAIL ({elapsed_s:.1f}s): {verify_msg}\n",
+                pane="log",
+                kind="err",
+            )
+
+
+# ============================================================================
 # Vibe Streaming Event Parser & Single-Agent Execution
 # ============================================================================
 
@@ -2327,7 +2537,7 @@ def _summarize_tool_effect(ev: dict[str, Any]) -> tuple[str, bool | None]:
     desc = ""
     if tool_short == "bash":
         cmd = str(inp.get("command") or disp.get("message") or disp.get("summary") or "")
-        desc = f"bash: {_compact_one_line(cmd, 64)}"
+        desc = f"bash: {_compact_one_line(clean_bash_command(cmd), 64)}"
     elif tool_short in ("edit", "write_file", "read_file"):
         fp = str(inp.get("filePath") or inp.get("path") or disp.get("message") or "solution.py")
         desc = f"{tool_short} {Path(fp).name}"
@@ -2382,12 +2592,10 @@ def run_single_agent(
     thinking: str,
     max_turns: int,
     time_limit_s: int,
-    board: BoardEmitter,
+    lane_tracker: LaneTracker,
     poller: WaveTelemetryPoller,
     mock: bool = False,
 ) -> dict[str, Any]:
-    tag = f"[vibe-{agent_idx + 1}/{task.slug}]"
-
     # Synchronize all concurrent agents in the wave
     try:
         barrier.wait(timeout=30.0)
@@ -2406,20 +2614,50 @@ def run_single_agent(
     if mock:
         # Pure-CPU mock agent: sleeps briefly, emits realistic events, applies mock fix, verifies unittest
         time.sleep(0.18 + 0.08 * (agent_idx % 4))
-        board.emit_stream(f"{tag} thinking: inspecting {task.title} bug in solution.py...\n", kind="think")
+        turns = 1
+        lane_tracker.emit_step(
+            agent_idx=agent_idx,
+            slug=task.slug,
+            text=f"think: inspecting {task.title} bug in solution.py...\n",
+            kind="think",
+            turns=turns,
+            tool_calls=tool_calls,
+        )
         poller.note_tool_call()
         tool_calls += 1
-        board.emit_stream(f"{tag} -> read_file solution.py\n", kind="tool")
+        lane_tracker.emit_step(
+            agent_idx=agent_idx,
+            slug=task.slug,
+            text="→ read_file solution.py [ok]\n",
+            kind="tool",
+            turns=turns,
+            tool_calls=tool_calls,
+        )
         time.sleep(0.15 + 0.05 * (agent_idx % 3))
         (work_dir / "solution.py").write_text(task.mock_fix_py, encoding="utf-8")
         poller.note_tool_call()
         tool_calls += 1
-        board.emit_stream(f"{tag} -> edit solution.py\n", kind="tool")
+        turns = 2
+        lane_tracker.emit_step(
+            agent_idx=agent_idx,
+            slug=task.slug,
+            text="→ edit solution.py [ok]\n",
+            kind="tool",
+            turns=turns,
+            tool_calls=tool_calls,
+        )
         time.sleep(0.12)
         poller.note_tool_call()
         tool_calls += 1
-        board.emit_stream(f"{tag} -> bash: python3 -m unittest test_task.py\n", kind="tool")
         turns = 3
+        lane_tracker.emit_step(
+            agent_idx=agent_idx,
+            slug=task.slug,
+            text="→ bash: python3 -m unittest test_task.py [ok]\n",
+            kind="tool",
+            turns=turns,
+            tool_calls=tool_calls,
+        )
         usage = {"input_tokens": 2200, "output_tokens": 340, "cached_input_tokens": 1800, "total_tokens": 2540}
         assistant_summary = f"Fixed {task.title} in solution.py and verified unittest passes."
     else:
@@ -2473,13 +2711,27 @@ def run_single_agent(
                     seen_reasoning_turns += 1
                     # Keep stream crisp at high concurrency while showing live reasoning
                     if txt and (wave_n <= 4 or seen_reasoning_turns <= 2):
-                        board.emit_stream(f"{tag} think: {txt}\n", kind="think")
+                        lane_tracker.emit_step(
+                            agent_idx=agent_idx,
+                            slug=task.slug,
+                            text=f"think: {txt}\n",
+                            kind="think",
+                            turns=seen_reasoning_turns,
+                            tool_calls=tool_calls,
+                        )
                 elif ev_type == "effect":
                     tool_calls += 1
                     poller.note_tool_call()
                     desc, ok_flag = _summarize_tool_effect(ev)
                     mark = "" if ok_flag is None else (" [ok]" if ok_flag else " [err]")
-                    board.emit_stream(f"{tag} -> {desc}{mark}\n", kind="tool" if ok_flag is not False else "warn")
+                    lane_tracker.emit_step(
+                        agent_idx=agent_idx,
+                        slug=task.slug,
+                        text=f"→ {desc}{mark}\n",
+                        kind="tool" if ok_flag is not False else "warn",
+                        turns=max(1, seen_reasoning_turns),
+                        tool_calls=tool_calls,
+                    )
                 elif ev_type == "message" and ev.get("role") == "assistant":
                     content = ev.get("content")
                     if isinstance(content, list):
@@ -2519,16 +2771,16 @@ def run_single_agent(
     passed, verify_msg = run_unittest_verify(work_dir, expected_test_sha)
     poller.note_agent_done(passed, mock_tokens=int(usage.get("output_tokens") or 0) if mock else 0)
 
-    if passed:
-        board.emit_stream(
-            f"{tag} ✓ unittest PASS ({elapsed_s:.1f}s, {turns} turns, {tool_calls} tools)\n",
-            kind="ok",
-        )
-    else:
-        board.emit_stream(
-            f"{tag} ✗ unittest FAIL ({elapsed_s:.1f}s, rc={rc}): {verify_msg}\n",
-            kind="err",
-        )
+    lane_tracker.finish_agent(
+        agent_idx=agent_idx,
+        slug=task.slug,
+        passed=passed,
+        elapsed_s=elapsed_s,
+        turns=turns,
+        tool_calls=tool_calls,
+        rc=rc,
+        verify_msg=verify_msg,
+    )
 
     return {
         "agent_idx": agent_idx,
@@ -2648,11 +2900,7 @@ def run_demo(args: argparse.Namespace) -> int:
             lazy_after_warm = int(warm_health.get("lazy_graph_captures") or 0)
             print(f"[demo] Warmup complete (lazy_graph_captures={lazy_after_warm}). Starting Rex board...", flush=True)
 
-        wave_span = f"{waves[0]}x->{waves[-1]}x"
-        board_title = (
-            f"Sparkles {server_version} · Mistral 5 Nano · "
-            f"Mistral Vibe Coding Agents ({wave_span})"
-        )
+        board_title = format_board_title(server_version, waves)
 
         wave_summaries: list[dict[str, Any]] = []
         wave_results_by_n: dict[int, dict[str, Any]] = {}
@@ -2663,22 +2911,10 @@ def run_demo(args: argparse.Namespace) -> int:
         global_peak_uma_gib = 0.0
         task_cursor = 0
 
-        demo_layout = V(
-            Pane("header", board_title, "telemetry_bar"),
-            H(
-                V(
-                    Pane("scores", "Concurrency Scaling Waves", "scoreboard"),
-                    Pane("bars", "Aggregate Decode Scaling", "bar_chart"),
-                    ratio=0.55,
-                ),
-                Pane("stream", "Live Mistral Vibe Coding Agents", "stream_pane"),
-                ratio=0.50,
-            ),
-            ratio=0.11,
-        )
+        demo_layout = build_demo_layout(board_title)
 
         with RexBoardContext(
-            name="m5-vibe-scaling",
+            name=board_title,
             preset="autoresearch",
             layout=demo_layout,
             board_dir=out_dir,
@@ -2689,7 +2925,7 @@ def run_demo(args: argparse.Namespace) -> int:
             query_gpu=not args.mock,
             hold_on_finish_s=args.hold,
         ) as board:
-            # Pre-populate pending rows and bars so the 4-pane layout is immediately legible
+            # Pre-populate pending rows, bars, compact log, and 4 agent lanes so all panes are immediately crisp
             board.emit_header(
                 title=board_title,
                 state="RUNNING",
@@ -2711,7 +2947,7 @@ def run_demo(args: argparse.Namespace) -> int:
                     f"{wn}x Vibe",
                     done=0,
                     total=wn,
-                    metrics={"done": f"0/{wn}", "tests": f"0/{wn}", "tools": "0", "agg": "--", "scale": "--"},
+                    metrics={"ok": f"0/{wn}", "tools": "0", "agg": "--", "scale": "--"},
                     badge="PENDING",
                 )
             board.emit_bars(
@@ -2722,11 +2958,23 @@ def run_demo(args: argparse.Namespace) -> int:
             )
             board.emit_stream(
                 f"Sparkles {server_version} · {model_name} · {vibe_version}\n"
-                f"Waves: {', '.join(f'{w}x' for w in waves)} concurrent real coding agents\n",
+                f"Waves: {', '.join(f'{w}x' for w in waves)} concurrent Vibe agents\n",
+                pane="log",
                 kind="label",
                 state="RUNNING",
-                subtitle="Live Mistral Vibe Coding-Agent Stream",
+                subtitle="Wave & agent milestones",
             )
+            for lane in range(NUM_AGENT_LANES):
+                next_w = next((w for w in waves if w > lane), None)
+                wait_msg = f"Waiting for {next_w}× wave..." if next_w else "Idle"
+                board.emit_stream(
+                    f"{wait_msg}\n",
+                    pane=f"agent_{lane}",
+                    kind="text",
+                    state="IDLE",
+                    subtitle=wait_msg,
+                    clear=True,
+                )
 
             wave_idx = 0
             while wave_idx < len(waves):
@@ -2755,13 +3003,15 @@ def run_demo(args: argparse.Namespace) -> int:
                     test_sha = sha256_file(wdir / "test_task.py")
                     sandboxes.append((task, wdir, vhome, odir, test_sha))
 
+                slug_preview = ", ".join(t.slug for t in wave_tasks[:4]) + (", …" if wn > 4 else "")
                 board.emit_stream(
-                    f"\n=== WAVE {wn}x MISTRAL VIBE AGENTS ({wn} parallel sandboxes: "
-                    f"{', '.join(t.slug for t in wave_tasks)}) ===\n",
+                    f"▶ Wave {wn}× started ({wn} agents: {slug_preview})\n",
+                    pane="log",
                     kind="label",
                     state="RUN",
-                    subtitle=f"Wave {wave_idx + 1}/{len(waves)} · {wn} concurrent Vibe agents",
+                    subtitle=f"Wave {wave_idx + 1}/{len(waves)} · {wn}× concurrency",
                 )
+                lane_tracker = LaneTracker(board, wn, wave_tasks, waves)
 
                 poller = WaveTelemetryPoller(
                     base_url=base_url,
@@ -2797,7 +3047,7 @@ def run_demo(args: argparse.Namespace) -> int:
                         thinking=args.thinking,
                         max_turns=args.max_turns,
                         time_limit_s=args.time_limit,
-                        board=board,
+                        lane_tracker=lane_tracker,
                         poller=poller,
                         mock=args.mock,
                     )
@@ -2868,20 +3118,18 @@ def run_demo(args: argparse.Namespace) -> int:
                 ):
                     waves.append(16)
                     total_agents_all_waves += 16
-                    board_title = (
-                        f"Sparkles {server_version} · Mistral 5 Nano · "
-                        f"Mistral Vibe Coding Agents ({waves[0]}x->{waves[-1]}x)"
-                    )
+                    board_title = format_board_title(server_version, waves)
                     board.emit_row(
                         "wave_16",
                         "16x Vibe",
                         done=0,
                         total=16,
-                        metrics={"done": "0/16", "tests": "0/16", "tools": "0", "agg": "--", "scale": "--"},
+                        metrics={"ok": "0/16", "tools": "0", "agg": "--", "scale": "--"},
                         badge="PENDING",
                     )
                     board.emit_stream(
-                        f"Auto-extending demo to 16x Vibe wave (8x finished cleanly in {wave_wall_s:.1f}s)!\n",
+                        f"▶ Auto-extending to 16× wave (8× finished in {wave_wall_s:.1f}s)\n",
+                        pane="log",
                         kind="label",
                     )
 
@@ -2893,8 +3141,7 @@ def run_demo(args: argparse.Namespace) -> int:
                     done=wn,
                     total=wn,
                     metrics={
-                        "done": f"{wn}/{wn}",
-                        "tests": f"{passed_n}/{wn}",
+                        "ok": f"{passed_n}/{wn}",
                         "tools": str(tools_total),
                         "agg": f"{peak_agg_tps:.0f}t/s",
                         "scale": f"{scale_vs_1x:.2f}x",
@@ -2950,11 +3197,11 @@ def run_demo(args: argparse.Namespace) -> int:
                     ),
                 )
                 board.emit_stream(
-                    f"WAVE {wn}x {'PASS' if all_passed else 'FAIL'}: "
-                    f"{passed_n}/{wn} verified, {tools_total} tool calls, {turns_total} turns, "
-                    f"peak {peak_agg_tps:.1f} tok/s agg ({scale_vs_1x:.2f}x), "
-                    f"{srv_stats['prefix_cache_pct']:.1f}% prefix cache, "
-                    f"{srv_stats['spec_accept_pct']:.1f}% spec, wall {wave_wall_s:.1f}s\n",
+                    f"★ Wave {wn}× {'PASS' if all_passed else 'FAIL'}: "
+                    f"{passed_n}/{wn} ok · {tools_total} tools · "
+                    f"{peak_agg_tps:.0f}t/s ({scale_vs_1x:.2f}x) · "
+                    f"cache {srv_stats['prefix_cache_pct']:.0f}% · {wave_wall_s:.1f}s\n",
+                    pane="log",
                     kind="ok" if all_passed else "err",
                     state="PASS" if all_passed else "FAIL",
                 )
@@ -2975,6 +3222,7 @@ def run_demo(args: argparse.Namespace) -> int:
                     all_waves_ok = False
                     board.emit_stream(
                         f"ERROR: lazy_graph_captures={server_health_final.get('lazy_graph_captures')} != 0\n",
+                        pane="log",
                         kind="err",
                     )
 
@@ -2984,7 +3232,7 @@ def run_demo(args: argparse.Namespace) -> int:
             best_wave = max(wave_summaries, key=lambda w: w["peak_agg_tps"])
             final_summary = (
                 f"{total_passed}/{total_agents} Vibe agents PASS across {len(wave_summaries)} waves "
-                f"({waves[0]}x->{waves[-1]}x) · {total_tools} tool calls · "
+                f"({waves[0]}x→{waves[-1]}x) · {total_tools} tool calls · "
                 f"peak {best_wave['peak_agg_tps']:.1f} tok/s ({best_wave['scale_vs_1x']:.2f}x at {best_wave['wave']}x)"
             )
             board.finish(ok=all_waves_ok, summary=final_summary)
@@ -3018,6 +3266,511 @@ def run_demo(args: argparse.Namespace) -> int:
             rc = _terminate_proc(server_proc, timeout_s=15.0)
             print(f"[demo] sparkles_server exited with rc={rc}", flush=True)
         cleanup_all()
+
+
+# ============================================================================
+# Pure-CPU Board Re-Projector (`--reformat-board <in.jsonl> <out.jsonl>`)
+# ============================================================================
+
+_WAVE_ROW_KEY_RE = re.compile(r"^wave_(\d+)$")
+_WAVE_BANNER_RE = re.compile(
+    r"===\s*WAVE\s+(\d+)x\s+MISTRAL\s+VIBE\s+AGENTS\s*\(\d+\s+parallel\s+sandboxes:\s*([^)]+)\)\s*==="
+)
+_WAVE_SUMMARY_RE = re.compile(
+    r"^WAVE\s+(\d+)x\s+(PASS|FAIL):\s*(\d+/\d+)\s+verified,\s*(\d+)\s+tool calls,\s*(\d+)\s+turns,\s*"
+    r"peak\s+([0-9.]+)\s+tok/s\s+agg\s*\(([0-9.]+x)\),\s*([0-9.]+)%\s+prefix cache,\s*([0-9.]+)%\s+spec,\s*wall\s+([0-9.]+s)"
+)
+_AGENT_LINE_RE = re.compile(r"^\[vibe-(\d+)/([A-Za-z0-9_-]+)\]\s*(.*)$")
+_AGENT_PASS_RE = re.compile(
+    r"^✓\s*unittest\s+PASS\s*\(([0-9.]+s),\s*(\d+)\s*(?:turns|t),\s*(\d+)\s*tools\)"
+)
+_AGENT_FAIL_RE = re.compile(r"^✗\s*unittest\s+FAIL\s*\(([0-9.]+s)[^)]*\):?\s*(.*)$")
+_BASH_LINE_RE = re.compile(r"^(?:->|→)\s*bash:\s*(.*?)(\s*\[(?:ok|err)\])?\s*$")
+_VERSION_RE = re.compile(r"Sparkles\s+(v[0-9A-Za-z._-]+)")
+_WAVE_SUBTITLE_RATIO_RE = re.compile(r"\bWave\s+(\d+)/(\d+)\b")
+
+
+def _clean_stream_body(body: str) -> str:
+    s = body.strip()
+    m_bash = _BASH_LINE_RE.match(s)
+    if m_bash:
+        cmd_raw = m_bash.group(1)
+        mark = m_bash.group(2) or ""
+        cleaned = _compact_one_line(clean_bash_command(cmd_raw), 64)
+        return f"→ bash: {cleaned}{mark}"
+    if s.startswith("-> "):
+        s = "→ " + s[3:]
+    s = _TMP_SANDBOX_DIR_RE.sub("", s)
+    s = _TMP_SANDBOX_ANY_RE.sub(".", s)
+    return s
+
+
+def reformat_board_jsonl(in_path: str | Path, out_path: str | Path) -> dict[str, Any]:
+    """Re-project a recorded `board.jsonl` into the Left-Condensed + Right 2x2 Agents layout (100% CPU)."""
+    src = Path(in_path)
+    dst = Path(out_path)
+    events = load_board_events(src)
+    if not events:
+        raise ValueError(f"No events found in {src}")
+
+    # Pass 1: discover all waves, server version, and task slug lists per wave
+    wave_set: set[int] = set()
+    server_version = "v3.5.0"
+    created_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for ev in events:
+        ev_k = ev.get("ev")
+        if ev_k == "meta":
+            if ev.get("created_utc"):
+                created_utc = str(ev["created_utc"])
+            m_v = _VERSION_RE.search(str(ev.get("title") or ""))
+            if m_v:
+                server_version = m_v.group(1)
+        elif ev_k == "row":
+            m_w = _WAVE_ROW_KEY_RE.match(str(ev.get("key") or ""))
+            if m_w:
+                wave_set.add(int(m_w.group(1)))
+        elif ev_k == "bars":
+            for it in ev.get("items") or []:
+                m_w = _WAVE_ROW_KEY_RE.match(str(it.get("key") or ""))
+                if m_w:
+                    wave_set.add(int(m_w.group(1)))
+
+    waves = sorted(wave_set) if wave_set else [1, 2, 4, 8]
+    total_agents_all = sum(waves)
+    board_title = format_board_title(server_version, waves)
+    layout = build_demo_layout(board_title)
+    layout_dict = serialize_layout(layout)
+    panes_meta = [{"id": p.id, "title": p.title, "widget": p.widget} for p in collect_panes(layout)]
+    task_titles = {t.slug: t.title for t in CODING_TASKS}
+
+    out_events: list[dict[str, Any]] = []
+
+    def _emit(rec: dict[str, Any], t_val: float) -> None:
+        r = dict(rec)
+        r["t"] = round(float(t_val), 4)
+        out_events.append(r)
+
+    # Emit authoritative meta with exact custom layout tree
+    _emit(
+        {
+            "ev": "meta",
+            "title": board_title,
+            "preset": "autoresearch",
+            "panes": panes_meta,
+            "layout": layout_dict,
+            "created_utc": created_utc,
+        },
+        0.0,
+    )
+
+    # Pre-seed all waves as PENDING rows + 4 IDLE agent panes at t=0.0 for zero-jump replay
+    for wn in waves:
+        _emit(
+            {
+                "ev": "row",
+                "pane": "scores",
+                "key": f"wave_{wn}",
+                "label": f"{wn}x Vibe",
+                "badge": "PENDING",
+                "highlight": False,
+                "progress": 0.0,
+                "done": 0,
+                "total": wn,
+                "metrics": {"ok": f"0/{wn}", "tools": "0", "agg": "--", "scale": "--"},
+            },
+            0.0,
+        )
+    for lane in range(NUM_AGENT_LANES):
+        next_w = next((w for w in waves if w > lane), None)
+        wait_msg = f"Waiting for {next_w}× wave..." if next_w else "Idle"
+        _emit(
+            {
+                "ev": "stream",
+                "pane": f"agent_{lane}",
+                "kind": "text",
+                "text": f"{wait_msg}\n",
+                "clear": True,
+                "state": "IDLE",
+                "subtitle": wait_msg,
+            },
+            0.0,
+        )
+
+    cur_wave = waves[0]
+    cur_wave_idx = 0
+    lane_assigned: dict[int, list[tuple[int, str]]] = {i: [] for i in range(NUM_AGENT_LANES)}
+    lane_done: dict[int, set[int]] = {i: set() for i in range(NUM_AGENT_LANES)}
+    lane_failed: dict[int, set[int]] = {i: set() for i in range(NUM_AGENT_LANES)}
+    agent_turns: dict[tuple[int, int], int] = {}
+    agent_tools: dict[tuple[int, int], int] = {}
+
+    for ev in events:
+        ev_k = ev.get("ev")
+        t_val = float(ev.get("t", 0.0))
+
+        if ev_k == "meta":
+            continue
+
+        if ev_k == "hw":
+            _emit({"ev": "hw", "pane": "header", "hw": dict(ev.get("hw") or {})}, t_val)
+            continue
+
+        if ev_k == "header":
+            rec = dict(ev)
+            rec.pop("seq", None)
+            rec["pane"] = "header"
+            rec["title"] = board_title
+            if rec.get("total") is not None:
+                rec["total"] = total_agents_all
+            if isinstance(rec.get("subtitle"), str):
+                rec["subtitle"] = _WAVE_SUBTITLE_RATIO_RE.sub(
+                    lambda m: f"Wave {m.group(1)}/{len(waves)}",
+                    rec["subtitle"],
+                )
+            _emit(rec, t_val)
+            continue
+
+        if ev_k == "row":
+            m_raw = ev.get("metrics") or {}
+            if isinstance(m_raw, dict):
+                ok_val = str(m_raw.get("ok") or m_raw.get("tests") or m_raw.get("done") or "--")
+                tools_val = str(m_raw.get("tools") or "0")
+                agg_val = str(m_raw.get("agg") or "--")
+                if agg_val == "0t/s" and str(ev.get("badge") or "").upper() == "PENDING":
+                    agg_val = "--"
+                scale_val = str(m_raw.get("scale") or "--")
+                compact_metrics: dict[str, str] = {
+                    "ok": ok_val,
+                    "tools": tools_val,
+                    "agg": agg_val,
+                    "scale": scale_val,
+                }
+            else:
+                compact_metrics = {}
+            rec = {
+                "ev": "row",
+                "pane": "scores",
+                "key": str(ev.get("key") or ""),
+                "label": str(ev.get("label") or ev.get("key") or ""),
+                "badge": str(ev.get("badge") or ""),
+                "highlight": bool(ev.get("highlight", False)),
+                "metrics": compact_metrics,
+            }
+            if ev.get("progress") is not None:
+                rec["progress"] = ev["progress"]
+            if ev.get("done") is not None:
+                rec["done"] = ev["done"]
+            if ev.get("total") is not None:
+                rec["total"] = ev["total"]
+            _emit(rec, t_val)
+            continue
+
+        if ev_k == "bars":
+            raw_items = list(ev.get("items") or [])
+            by_key = {str(it.get("key") or ""): dict(it) for it in raw_items}
+            ordered_items: list[dict[str, Any]] = []
+            for wn in waves:
+                k = f"wave_{wn}"
+                if k in by_key:
+                    ordered_items.append(by_key[k])
+                else:
+                    ordered_items.append({
+                        "key": k,
+                        "label": f"{wn}x Vibe",
+                        "value": 0.0,
+                        "color": "muted",
+                        "tag": "PEND",
+                    })
+            rec = {
+                "ev": "bars",
+                "pane": "bars",
+                "items": ordered_items,
+                "unit": str(ev.get("unit") or " t/s"),
+                "clear": bool(ev.get("clear", False)),
+            }
+            if ev.get("max_value") is not None:
+                rec["max_value"] = ev["max_value"]
+            if ev.get("subtitle"):
+                rec["subtitle"] = ev["subtitle"]
+            _emit(rec, t_val)
+            continue
+
+        if ev_k == "stream":
+            raw_text = str(ev.get("text") or "")
+            stripped = raw_text.strip()
+            if not stripped:
+                continue
+
+            # 1. Wave start banner -> condensed log + reset/populate 4 right-split agent panes
+            m_wb = _WAVE_BANNER_RE.search(stripped)
+            if m_wb:
+                wn = int(m_wb.group(1))
+                slugs = [x.strip() for x in m_wb.group(2).split(",") if x.strip()]
+                cur_wave = wn
+                cur_wave_idx += 1
+                lane_assigned = {i: [] for i in range(NUM_AGENT_LANES)}
+                lane_done = {i: set() for i in range(NUM_AGENT_LANES)}
+                lane_failed = {i: set() for i in range(NUM_AGENT_LANES)}
+                for idx, sl in enumerate(slugs):
+                    lane_assigned[idx % NUM_AGENT_LANES].append((idx, sl))
+
+                preview = ", ".join(slugs[:4]) + (", …" if len(slugs) > 4 else "")
+                _emit(
+                    {
+                        "ev": "stream",
+                        "pane": "log",
+                        "kind": "label",
+                        "text": f"▶ Wave {wn}× started ({wn} agents: {preview})\n",
+                        "clear": False,
+                        "state": "RUN",
+                        "subtitle": f"Wave {cur_wave_idx}/{len(waves)} · {wn}× concurrency",
+                    },
+                    t_val,
+                )
+                for lane in range(NUM_AGENT_LANES):
+                    pane = f"agent_{lane}"
+                    assigned = lane_assigned[lane]
+                    if not assigned:
+                        next_w = next((w for w in waves if w > lane), None)
+                        wait_msg = f"Waiting for {next_w}× wave..." if next_w else "Idle"
+                        _emit(
+                            {
+                                "ev": "stream",
+                                "pane": pane,
+                                "kind": "text",
+                                "text": f"{wait_msg}\n",
+                                "clear": True,
+                                "state": "IDLE",
+                                "subtitle": wait_msg,
+                            },
+                            t_val,
+                        )
+                    elif len(assigned) == 1:
+                        idx0, sl0 = assigned[0]
+                        t_title = task_titles.get(sl0, sl0)
+                        _emit(
+                            {
+                                "ev": "stream",
+                                "pane": pane,
+                                "kind": "label",
+                                "text": f"▶ vibe-{idx0 + 1}/{sl0}: {t_title}\n",
+                                "clear": True,
+                                "state": "RUN",
+                                "subtitle": f"[Wave {wn}×] vibe-{idx0 + 1}/{sl0} · starting",
+                            },
+                            t_val,
+                        )
+                    else:
+                        sl_list = ", ".join(f"vibe-{i + 1}/{sl}" for i, sl in assigned)
+                        _emit(
+                            {
+                                "ev": "stream",
+                                "pane": pane,
+                                "kind": "label",
+                                "text": f"▶ Wave {wn}× lane {lane + 1}: {sl_list}\n",
+                                "clear": True,
+                                "state": "RUN",
+                                "subtitle": f"[Wave {wn}×] {len(assigned)} parallel agents · starting",
+                            },
+                            t_val,
+                        )
+                continue
+
+            # 2. Wave completion summary -> condensed 1-line log milestone + finalize lane states
+            m_ws = _WAVE_SUMMARY_RE.match(stripped)
+            if m_ws:
+                wn = int(m_ws.group(1))
+                status_s = m_ws.group(2)
+                verified_s = m_ws.group(3)
+                tools_s = m_ws.group(4)
+                peak_f = float(m_ws.group(6))
+                scale_s = m_ws.group(7)
+                cache_f = float(m_ws.group(8))
+                wall_s = m_ws.group(10)
+                _emit(
+                    {
+                        "ev": "stream",
+                        "pane": "log",
+                        "kind": "ok" if status_s == "PASS" else "err",
+                        "text": (
+                            f"★ Wave {wn}× {status_s}: {verified_s} ok · {tools_s} tools · "
+                            f"{peak_f:.0f}t/s ({scale_s}) · cache {cache_f:.0f}% · {wall_s}\n"
+                        ),
+                        "clear": False,
+                        "state": status_s,
+                    },
+                    t_val,
+                )
+                continue
+
+            # 3. Per-agent live event -> route to agent_{idx % 4} pane + log completions
+            m_ag = _AGENT_LINE_RE.match(stripped)
+            if m_ag:
+                agent_num = int(m_ag.group(1))
+                slug = m_ag.group(2)
+                body_raw = m_ag.group(3)
+                agent_idx = max(0, agent_num - 1)
+                lane = agent_idx % NUM_AGENT_LANES
+                pane = f"agent_{lane}"
+                akey = (cur_wave_idx, agent_idx)
+                ev_kind = str(ev.get("kind") or "text")
+                pref = "" if cur_wave <= NUM_AGENT_LANES else f"[vibe-{agent_num}/{slug}] "
+
+                m_pass = _AGENT_PASS_RE.match(body_raw)
+                m_fail = _AGENT_FAIL_RE.match(body_raw)
+                if m_pass or m_fail:
+                    lane_done[lane].add(agent_idx)
+                    if m_fail:
+                        lane_failed[lane].add(agent_idx)
+                    assigned_cnt = max(1, len(lane_assigned[lane]))
+                    if len(lane_done[lane]) >= assigned_cnt:
+                        lane_state = "ERR" if lane_failed[lane] else "PASS"
+                    else:
+                        lane_state = "RUN"
+
+                    if m_pass:
+                        wall_s, turns_s, tools_s = m_pass.group(1), m_pass.group(2), m_pass.group(3)
+                        sub = f"[Wave {cur_wave}×] vibe-{agent_num}/{slug} · {turns_s}t · {tools_s} tools · PASS"
+                        _emit(
+                            {
+                                "ev": "stream",
+                                "pane": pane,
+                                "kind": "ok",
+                                "text": f"{pref}✓ unittest PASS ({wall_s}, {turns_s}t, {tools_s} tools)\n",
+                                "clear": False,
+                                "state": lane_state,
+                                "subtitle": sub,
+                            },
+                            t_val,
+                        )
+                        _emit(
+                            {
+                                "ev": "stream",
+                                "pane": "log",
+                                "kind": "ok",
+                                "text": f"✓ vibe-{agent_num}/{slug} PASS ({wall_s})\n",
+                                "clear": False,
+                            },
+                            t_val,
+                        )
+                    else:
+                        wall_s, reason_s = m_fail.group(1), m_fail.group(2)
+                        t_cnt = max(1, agent_turns.get(akey, 1))
+                        tl_cnt = agent_tools.get(akey, 0)
+                        sub = f"[Wave {cur_wave}×] vibe-{agent_num}/{slug} · {t_cnt}t · {tl_cnt} tools · FAIL"
+                        _emit(
+                            {
+                                "ev": "stream",
+                                "pane": pane,
+                                "kind": "err",
+                                "text": f"{pref}✗ unittest FAIL ({wall_s}): {reason_s}\n",
+                                "clear": False,
+                                "state": lane_state,
+                                "subtitle": sub,
+                            },
+                            t_val,
+                        )
+                        _emit(
+                            {
+                                "ev": "stream",
+                                "pane": "log",
+                                "kind": "err",
+                                "text": f"✗ vibe-{agent_num}/{slug} FAIL ({wall_s})\n",
+                                "clear": False,
+                            },
+                            t_val,
+                        )
+                    continue
+
+                # Regular live think / tool step
+                cleaned_body = _clean_stream_body(body_raw)
+                if ev_kind == "think" or cleaned_body.startswith("think:"):
+                    agent_turns[akey] = agent_turns.get(akey, 0) + 1
+                elif ev_kind in ("tool", "warn") or cleaned_body.startswith("→ "):
+                    agent_tools[akey] = agent_tools.get(akey, 0) + 1
+                    if akey not in agent_turns:
+                        agent_turns[akey] = 1
+                t_cnt = max(1, agent_turns.get(akey, 1))
+                tl_cnt = agent_tools.get(akey, 0)
+                sub = f"[Wave {cur_wave}×] vibe-{agent_num}/{slug} · {t_cnt}t · {tl_cnt} tools"
+                _emit(
+                    {
+                        "ev": "stream",
+                        "pane": pane,
+                        "kind": ev_kind,
+                        "text": f"{pref}{cleaned_body}\n",
+                        "clear": False,
+                        "state": "RUN",
+                        "subtitle": sub,
+                    },
+                    t_val,
+                )
+                continue
+
+            # 4. Intro banner or auto-extend notice -> condensed log pane
+            if stripped.startswith("Sparkles ") and "Waves:" in stripped:
+                first_line = stripped.splitlines()[0]
+                waves_csv = ", ".join(f"{w}x" for w in waves)
+                _emit(
+                    {
+                        "ev": "stream",
+                        "pane": "log",
+                        "kind": "label",
+                        "text": f"{first_line}\nWaves: {waves_csv} concurrent Vibe agents\n",
+                        "clear": False,
+                        "state": "RUNNING",
+                        "subtitle": "Wave & agent milestones",
+                    },
+                    t_val,
+                )
+            elif stripped.startswith("Auto-extending demo to "):
+                _emit(
+                    {
+                        "ev": "stream",
+                        "pane": "log",
+                        "kind": "label",
+                        "text": f"▶ {stripped}\n",
+                        "clear": False,
+                    },
+                    t_val,
+                )
+            else:
+                _emit(
+                    {
+                        "ev": "stream",
+                        "pane": "log",
+                        "kind": str(ev.get("kind") or "text"),
+                        "text": _clean_stream_body(stripped) + "\n",
+                        "clear": False,
+                    },
+                    t_val,
+                )
+            continue
+
+        if ev_k == "finish":
+            rec = dict(ev)
+            rec.pop("seq", None)
+            if isinstance(rec.get("summary"), str):
+                rec["summary"] = rec["summary"].replace("->", "→")
+            _emit(rec, t_val)
+            continue
+
+    # Assign clean sequential seq numbers and write atomically
+    lines: list[str] = []
+    for idx, rec in enumerate(out_events, start=1):
+        rec["seq"] = idx
+        lines.append(json.dumps(rec, separators=(",", ":"), ensure_ascii=False))
+    atomic_write_text(dst, "\n".join(lines) + "\n")
+
+    return {
+        "input": str(src),
+        "output": str(dst),
+        "title": board_title,
+        "waves": waves,
+        "events_in": len(events),
+        "events_out": len(out_events),
+        "panes": [p["id"] for p in panes_meta],
+    }
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -3091,6 +3844,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Verify all 16 coding tasks (starter fails unittest, reference fix passes) and exit.",
     )
+    ap.add_argument(
+        "--reformat-board",
+        nargs=2,
+        metavar=("IN_JSONL", "OUT_JSONL"),
+        default=None,
+        help="Pure-CPU: re-project an existing recorded board.jsonl into the Left-Condensed + Right 2x2 Agents layout.",
+    )
     return ap
 
 
@@ -3103,6 +3863,10 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _on_signal)
 
     args = build_arg_parser().parse_args(argv)
+    if args.reformat_board:
+        info = reformat_board_jsonl(args.reformat_board[0], args.reformat_board[1])
+        print(json.dumps(info, indent=2))
+        return 0
     if args.verify_tasks:
         ok, errs = verify_all_tasks_fail_before_fix()
         if ok:

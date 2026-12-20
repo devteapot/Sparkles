@@ -2,6 +2,7 @@
 """Pure-CPU unit, mock, and safe live Rex RPC round-trip tests for tools/rex_board.py."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ from tools.rex_board import (
     collect_panes,
     compile_layout,
     count_layout_blocks,
+    deserialize_layout,
     inspect_gpu_lock_readonly,
     load_board_events,
     osc7577_format_clear,
@@ -43,6 +45,7 @@ from tools.rex_board import (
     replay_board_headless,
     rex_available,
     run_gate,
+    serialize_layout,
     strip_ansi,
 )
 
@@ -105,6 +108,98 @@ class TestLayoutDSL(unittest.TestCase):
             Pane("a", "A", widget="nonexistent_widget")
         with self.assertRaises(ValueError):
             compile_layout(H(Pane("dup", "A"), Pane("dup", "B")), board_dir="/tmp")
+
+    def test_custom_v_h_grid_layout_serialize_deserialize_and_replay_round_trip(self) -> None:
+        custom_title = "Sparkles v3.5.0 · Mistral 5 Nano · Vibe Coding Agents (1x→16x)"
+        tree = V(
+            Pane("header", custom_title, "telemetry_bar"),
+            H(
+                V(
+                    Pane("scores", "Concurrency Waves", "scoreboard"),
+                    V(
+                        Pane("bars", "Aggregate Throughput (tok/s)", "bar_chart"),
+                        Pane("log", "Event Log", "stream_pane"),
+                        ratio=0.45,
+                    ),
+                    ratio=0.34,
+                ),
+                Grid(
+                    2,
+                    2,
+                    [
+                        Pane("agent_0", "Agent Lane 1", "stream_pane"),
+                        Pane("agent_1", "Agent Lane 2", "stream_pane"),
+                        Pane("agent_2", "Agent Lane 3", "stream_pane"),
+                        Pane("agent_3", "Agent Lane 4", "stream_pane"),
+                    ],
+                ),
+                ratio=0.36,
+            ),
+            ratio=0.11,
+        )
+        serialized = serialize_layout(tree)
+        reconstructed = deserialize_layout(json.loads(json.dumps(serialized)))
+        self.assertEqual(reconstructed, tree)
+        self.assertEqual([p.id for p in collect_panes(reconstructed)], [
+            "header", "scores", "bars", "log", "agent_0", "agent_1", "agent_2", "agent_3"
+        ])
+        with tempfile.TemporaryDirectory(prefix="rex_layout_rt_") as td:
+            self.assertEqual(
+                compile_layout(tree, board_dir=td),
+                compile_layout(reconstructed, board_dir=td),
+            )
+            with RexBoardContext(
+                name=custom_title,
+                preset="autoresearch",
+                layout=tree,
+                board_dir=td,
+                enabled=False,
+                poll_hw=False,
+                title=custom_title,
+            ) as b:
+                b.emit_row("wave_1", "1x Vibe", done=1, total=1, badge="PASS", metrics={"ok": "1/1", "tools": "4", "agg": "202t/s", "scale": "1.00x"})
+                b.emit_bars([{"key": "wave_1", "label": "1x Vibe", "value": 201.7, "color": "green", "tag": "1.00x"}], max_value=240.0, unit=" t/s")
+                b.emit_stream("▶ Wave 1× started\n", pane="log", kind="label", state="PASS", subtitle="Wave 1/1")
+                b.emit_stream("think: inspect solution.py\n", pane="agent_0", kind="think", state="PASS", subtitle="[Wave 1×] vibe-1/lru · 4t · 4 tools · PASS", clear=True)
+                b.emit_stream("Waiting for 2× wave...\n", pane="agent_1", kind="text", state="IDLE", subtitle="Waiting for 2× wave...", clear=True)
+                b.finish(ok=True, summary="All passed")
+
+            bpath = Path(td) / "board.jsonl"
+            events = load_board_events(bpath)
+            meta = next(e for e in events if e.get("ev") == "meta")
+            self.assertEqual(meta["layout"], serialized)
+
+            rep = replay_board_headless(bpath, width=60, height=14)
+            self.assertEqual(rep["title"], custom_title)
+            self.assertEqual(rep["layout"], serialized)
+            self.assertEqual([p["title"] for p in rep["panes"]], [
+                custom_title,
+                "Concurrency Waves",
+                "Aggregate Throughput (tok/s)",
+                "Event Log",
+                "Agent Lane 1",
+                "Agent Lane 2",
+                "Agent Lane 3",
+                "Agent Lane 4",
+            ])
+            # Custom titles must NOT revert to hardcoded preset labels
+            self.assertNotIn("Pareto Leaderboard", strip_ansi(rep["frames"]["scores"]))
+            self.assertIn("Concurrency Waves", strip_ansi(rep["frames"]["scores"]))
+            self.assertIn("Aggregate Throughput", strip_ansi(rep["frames"]["bars"]))
+            self.assertIn("IDLE", strip_ansi(rep["frames"]["agent_1"]))
+            self.assertIn("PASS", strip_ansi(rep["frames"]["agent_0"]))
+
+            # Backwards compatibility: legacy board.jsonl with only preset (no layout/panes)
+            legacy_path = Path(td) / "legacy.jsonl"
+            legacy_events = [
+                {"ev": "meta", "title": "Legacy Eval", "preset": "eval", "t": 0.0, "seq": 1},
+                {"ev": "row", "pane": "scores", "key": "r1", "label": "Bench", "badge": "PASS", "progress": 1.0, "t": 0.1, "seq": 2},
+                {"ev": "finish", "ok": True, "state": "DONE", "summary": "ok", "t": 0.2, "seq": 3},
+            ]
+            legacy_path.write_text("\n".join(json.dumps(e) for e in legacy_events) + "\n", encoding="utf-8")
+            rep_legacy = replay_board_headless(legacy_path, width=80, height=14)
+            self.assertEqual([p["id"] for p in rep_legacy["panes"]], ["header", "scores", "stream"])
+            self.assertNotIn("layout", rep_legacy)
 
 
 class TestSynchronizedWidgetRenderers(unittest.TestCase):
@@ -274,6 +369,95 @@ class TestSynchronizedWidgetRenderers(unittest.TestCase):
         rows = _extract_frame_rows(frame)
         self.assertIn("FAILED", strip_ansi(rows[0][1]))
 
+    def test_scoreboard_zero_shift_alignment_and_no_truncation(self) -> None:
+        st = BoardState(title="Scaling", preset="autoresearch")
+        for wn in (1, 2, 4, 8, 16):
+            st.apply({
+                "ev": "row",
+                "pane": "scores",
+                "key": f"wave_{wn}",
+                "label": f"{wn}x Vibe",
+                "badge": "PENDING",
+                "progress": 0.0,
+                "metrics": {"ok": f"0/{wn}", "tools": "0", "agg": "--", "scale": "--"},
+            })
+
+        updates = [
+            ("wave_1", "1x Vibe", "RUN", 0.0, {"ok": "0/1", "tools": "0", "agg": "0t/s", "scale": "--"}),
+            ("wave_1", "1x Vibe", "PASS", 1.0, {"ok": "1/1", "tools": "4", "agg": "202t/s", "scale": "1.00x"}),
+            ("wave_8", "8x Vibe", "RUN", 0.5, {"ok": "4/8", "tools": "19", "agg": "64t/s", "scale": "0.32x"}),
+            ("wave_8", "8x Vibe", "PASS", 1.0, {"ok": "8/8", "tools": "33", "agg": "346t/s", "scale": "1.71x"}),
+            ("wave_16", "16x Vibe", "RUN", 0.5625, {"ok": "9/16", "tools": "60", "agg": "302t/s", "scale": "1.50x"}),
+            ("wave_16", "16x Vibe", "PASS", 1.0, {"ok": "16/16", "tools": "72", "agg": "305t/s", "scale": "1.51x"}),
+        ]
+        for width in (60, 52):
+            hdr_lines: set[str] = set()
+            for key, lbl, badge, prog, metrics in updates:
+                st.apply({
+                    "ev": "row",
+                    "pane": "scores",
+                    "key": key,
+                    "label": lbl,
+                    "badge": badge,
+                    "progress": prog,
+                    "metrics": metrics,
+                })
+                frame = render_widget("scoreboard", st, pane_id="scores", title="Concurrency Waves", width=width, height=12)
+                rows = [strip_ansi(c) for _, c in _extract_frame_rows(frame)]
+                hdr_lines.add(rows[2])
+                for ln in rows[3:8]:
+                    self.assertLessEqual(len(ln), width - 1)
+                    self.assertNotIn("agg=", ln)
+            self.assertEqual(len(hdr_lines), 1, msg=f"Column header shifted at width={width}: {hdr_lines}")
+
+        final_frame = render_widget("scoreboard", st, pane_id="scores", title="Concurrency Waves", width=60, height=12)
+        final_txt = "\n".join(strip_ansi(c) for _, c in _extract_frame_rows(final_frame))
+        for tok in ("16/16", "72", "305t/s", "1.51x", "346t/s", "1.71x"):
+            self.assertIn(tok, final_txt)
+
+    def test_bar_chart_clean_solid_bars_and_zero_jitter(self) -> None:
+        st = BoardState(title="Scaling", preset="autoresearch")
+        snapshots = [
+            [
+                {"key": "w1", "label": "1x Vibe", "value": 0.0, "color": "gold", "tag": "RUN"},
+                {"key": "w2", "label": "2x Vibe", "value": 0.0, "color": "muted", "tag": "PEND"},
+                {"key": "w8", "label": "8x Vibe", "value": 0.0, "color": "muted", "tag": "PEND"},
+            ],
+            [
+                {"key": "w1", "label": "1x Vibe", "value": 201.7, "color": "green", "tag": "1.00x"},
+                {"key": "w2", "label": "2x Vibe", "value": 181.2, "color": "green", "tag": "0.90x"},
+                {"key": "w8", "label": "8x Vibe", "value": 345.6, "color": "green", "tag": "1.71x"},
+            ],
+        ]
+        unit_cols: set[int] = set()
+        for items in snapshots:
+            st.apply({"ev": "bars", "pane": "bars", "items": items, "max_value": 390.0, "unit": " t/s"})
+            frame = render_widget("bar_chart", st, pane_id="bars", title="Aggregate Throughput (tok/s)", width=60, height=10)
+            rows = [strip_ansi(c) for _, c in _extract_frame_rows(frame)]
+            for ln in rows[2:5]:
+                self.assertIn("t/s", ln)
+                unit_cols.add(ln.index("t/s"))
+                for frac_glyph in "▏▎▍▌▋▊▉":
+                    self.assertNotIn(frac_glyph, ln, msg=f"Unexpected partial-block artifact in {ln!r}")
+        self.assertEqual(len(unit_cols), 1, msg=f"Bar chart value labels jittered across updates: {unit_cols}")
+
+    def test_stream_pane_per_pane_state_subtitle_and_clear(self) -> None:
+        st = BoardState(title="Agents")
+        st.apply({"ev": "stream", "pane": "agent_0", "state": "RUN", "subtitle": "vibe-1/lru · turn 1", "text": "old line\n", "kind": "think"})
+        st.apply({"ev": "stream", "pane": "agent_1", "state": "IDLE", "subtitle": "Waiting for 2× wave...", "text": "Idle\n", "kind": "text"})
+        st.apply({"ev": "stream", "pane": "agent_0", "state": "ERR", "subtitle": "vibe-1/lru · turn 2", "text": "fresh line\n", "kind": "err", "clear": True})
+
+        f0 = "\n".join(strip_ansi(c) for _, c in _extract_frame_rows(render_widget("stream_pane", st, pane_id="agent_0", title="Agent Lane 1", width=54, height=8)))
+        f1 = "\n".join(strip_ansi(c) for _, c in _extract_frame_rows(render_widget("stream_pane", st, pane_id="agent_1", title="Agent Lane 2", width=54, height=8)))
+
+        self.assertIn("ERR", f0)
+        self.assertIn("vibe-1/lru · turn 2", f0)
+        self.assertIn("fresh line", f0)
+        self.assertNotIn("old line", f0)
+        self.assertIn("IDLE", f1)
+        self.assertIn("Waiting for 2× wave...", f1)
+        self.assertIn("Idle", f1)
+
 
 class TestEmitterReplayAndTelemetry(unittest.TestCase):
     def test_emitter_jsonl_to_headless_replay_round_trip(self) -> None:
@@ -397,6 +581,8 @@ class TestEmitterReplayAndTelemetry(unittest.TestCase):
 
 class TestAutoresearchMockBoardIntegration(unittest.TestCase):
     def test_svec_autoresearch_mock_emits_valid_board_jsonl(self) -> None:
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("numpy is not installed in this Python environment")
         spec_path = ROOT / "tools" / "svec_lab" / "examples" / "concise.json"
         self.assertTrue(spec_path.is_file(), msg=f"Example spec missing: {spec_path}")
 
@@ -441,6 +627,8 @@ class TestAutoresearchMockBoardIntegration(unittest.TestCase):
             self.assertIn("CHAMP", strip_ansi(rep["frames"]["scores"]))
 
     def test_collect_hessian_cli_exposes_rex_flags(self) -> None:
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("numpy is not installed in this Python environment")
         proc = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "collect_hessian.py"), "--help"],
             cwd=str(ROOT),
