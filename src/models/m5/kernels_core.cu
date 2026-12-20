@@ -10,6 +10,7 @@
 #include "m5_common.cuh"
 #include "m5_kernels.h"
 
+#include <atomic>
 #include <math.h>
 #include <stdint.h>
 
@@ -6836,11 +6837,30 @@ __global__ void k_compute_global_amax(
     }
 }
 
-__global__ void k_finalize_nvfp4_scale2(float* __restrict__ d_scale2) {
+__device__ double g_nvfp4_energy_ring[64][2];
+
+__global__ void k_finalize_nvfp4_scale2(float* __restrict__ d_scale2, uint32_t energy_slot) {
     if (threadIdx.x == 0u && blockIdx.x == 0u) {
         const float amax = *d_scale2;
         /* NVFP4 global scale_2 maps tensor amax into E4M3(448) * E2M1(6) = 2688 */
         *d_scale2 = (amax > 0.0f) ? (amax * (1.0f / (448.0f * 6.0f))) : 1.0f;
+        g_nvfp4_energy_ring[energy_slot][0] = 0.0;
+        g_nvfp4_energy_ring[energy_slot][1] = 0.0;
+    }
+}
+
+__global__ void k_apply_nvfp4_norm_comp(float* __restrict__ d_scale2, uint32_t energy_slot) {
+    if (threadIdx.x == 0u && blockIdx.x == 0u) {
+        const float w2  = (float)g_nvfp4_energy_ring[energy_slot][0];
+        const float wh2 = (float)g_nvfp4_energy_ring[energy_slot][1];
+        if (w2 > 0.0f && wh2 > 0.0f) {
+            const float ratio = w2 * fast_rcp_f32(wh2);
+            float alpha;
+            asm("sqrt.approx.f32 %0, %1;" : "=f"(alpha) : "f"(ratio));
+            alpha = 0.5f * (alpha + ratio * fast_rcp_f32(alpha)); /* 1-step NR -> 24-bit IEEE, 0 CALL.REL */
+            alpha = fminf(fmaxf(alpha, 0.95f), 1.05f);
+            *d_scale2 *= alpha;
+        }
     }
 }
 
@@ -6877,6 +6897,210 @@ __global__ void k_quantize_bf16_to_nvfp4_blocks(
         const uint8_t lo = m5_f32_to_e2m1(vals[2 * i]     * inv_s);
         const uint8_t hi = m5_f32_to_e2m1(vals[2 * i + 1] * inv_s);
         out_p[i] = (uint8_t)((hi << 4) | (lo & 0x0Fu));
+    }
+}
+
+/* Per-pair exact E2M1 quantization squared error (100% bit-exact to SM121 hardware E2M1 decode). */
+__device__ __forceinline__ float m5_bf16x2_e2m1_sq_err(
+    uint32_t bf16x2_u, float inv_s, float eff_s)
+{
+    const float v0 = bf16x2_lo_f32(bf16x2_u);
+    const float v1 = bf16x2_hi_f32(bf16x2_u);
+    const float u0 = v0 * inv_s;
+    const float u1 = v1 * inv_s;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint32_t q_bf16x2;
+    asm("{\n\t"
+        ".reg .b8 qb;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 qb, %2, %1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, qb;\n\t"
+        "}" : "=r"(q_bf16x2) : "f"(u0), "f"(u1));
+    const float e0 = fmaf(-bf16x2_lo_f32(q_bf16x2), eff_s, v0);
+    const float e1 = fmaf(-bf16x2_hi_f32(q_bf16x2), eff_s, v1);
+#else
+    const uint8_t lo = m5_f32_to_e2m1(u0);
+    const uint8_t hi = m5_f32_to_e2m1(u1);
+    const float2 qf = m5_fp4x2_to_f32x2((uint8_t)((hi << 4) | (lo & 0x0Fu)));
+    const float e0 = fmaf(-qf.x, eff_s, v0);
+    const float e1 = fmaf(-qf.y, eff_s, v1);
+#endif
+    return fmaf(e0, e0, e1 * e1);
+}
+
+/* Sum of squared reconstructed E2M1 magnitudes (unscaled) for 8 packed nibbles in uint32_t. */
+__device__ __forceinline__ float m5_e2m1x8_sum_sq(uint32_t packed8) {
+    uint32_t w0, w1, w2, w3;
+    e2m1x8_to_bf16x2x4_sm121(packed8, w0, w1, w2, w3);
+    auto pair_sq = [](uint32_t u) -> float {
+        const float a = bf16x2_lo_f32(u);
+        const float b = bf16x2_hi_f32(u);
+        return fmaf(a, a, b * b);
+    };
+    return (pair_sq(w0) + pair_sq(w1)) + (pair_sq(w2) + pair_sq(w3));
+}
+
+/* Pack 8 BF16 elements (1x uint4 = 4x BF16x2) -> packed E2M1x8 (uint32_t = 4 bytes). */
+__device__ __forceinline__ uint32_t m5_bf16x8_to_e2m1x8(const uint4& r, float inv_s) {
+    const float v0 = bf16x2_lo_f32(r.x) * inv_s;
+    const float v1 = bf16x2_hi_f32(r.x) * inv_s;
+    const float v2 = bf16x2_lo_f32(r.y) * inv_s;
+    const float v3 = bf16x2_hi_f32(r.y) * inv_s;
+    const float v4 = bf16x2_lo_f32(r.z) * inv_s;
+    const float v5 = bf16x2_hi_f32(r.z) * inv_s;
+    const float v6 = bf16x2_lo_f32(r.w) * inv_s;
+    const float v7 = bf16x2_hi_f32(r.w) * inv_s;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint32_t out;
+    asm("{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n\t"
+        "mov.b32 %0, {b0, b1, b2, b3};\n\t"
+        "}"
+        : "=r"(out)
+        : "f"(v0), "f"(v1), "f"(v2), "f"(v3),
+          "f"(v4), "f"(v5), "f"(v6), "f"(v7));
+    return out;
+#else
+    const uint32_t b0 = (uint32_t)((m5_f32_to_e2m1(v1) << 4) | (m5_f32_to_e2m1(v0) & 0x0Fu));
+    const uint32_t b1 = (uint32_t)((m5_f32_to_e2m1(v3) << 4) | (m5_f32_to_e2m1(v2) & 0x0Fu));
+    const uint32_t b2 = (uint32_t)((m5_f32_to_e2m1(v5) << 4) | (m5_f32_to_e2m1(v4) & 0x0Fu));
+    const uint32_t b3 = (uint32_t)((m5_f32_to_e2m1(v7) << 4) | (m5_f32_to_e2m1(v6) & 0x0Fu));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+#endif
+}
+
+/* Per-group MSE-optimal UE4M3 block-16 NVFP4 quantizer (zero runtime decode/prefill overhead):
+ * Searches exact representable positive UE4M3 scale byte codes in
+ *   c in [max(1, c0 - 16), min(0x7E, c0 + 2)]
+ * around the absmax code c0 (strictly excluding NaN 0x7F and negative codes >= 0x80),
+ * minimizing exact FP32 squared reconstruction error with ties broken in favor of larger scale /
+ * lower clipping, and accumulates exact tensor Frobenius energies (||W||_F^2, ||W_hat||_F^2)
+ * so global scale_2 preserves exact layer output variance (zero L2 shrinkage bias). */
+__global__ void __launch_bounds__(256) k_quantize_bf16_to_nvfp4_blocks_mse(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_packed,
+    uint8_t* __restrict__ dst_scale,
+    const float* __restrict__ d_scale2,
+    uint32_t rows, uint32_t cols,
+    uint32_t energy_slot)
+{
+    __shared__ float s_w2[8];
+    __shared__ float s_wh2[8];
+
+    const uint32_t n_blocks = cols >> 4;
+    const uint64_t total_blocks = (uint64_t)rows * n_blocks;
+    const uint64_t bid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+
+    float blk_w2  = 0.0f;
+    float blk_wh2 = 0.0f;
+
+    if (bid < total_blocks) {
+        const uint4* src4 = reinterpret_cast<const uint4*>(src) + (bid << 1);
+        const uint4 r0 = src4[0];
+        const uint4 r1 = src4[1];
+
+        auto pair_stats = [](uint32_t u, float& bmax, float& sum_sq) {
+            const float v0 = bf16x2_lo_f32(u);
+            const float v1 = bf16x2_hi_f32(u);
+            bmax   = fmaxf(bmax, fmaxf(fabsf(v0), fabsf(v1)));
+            sum_sq = fmaf(v0, v0, fmaf(v1, v1, sum_sq));
+        };
+        float bmax   = 0.0f;
+        float sum_sq = 0.0f;
+        pair_stats(r0.x, bmax, sum_sq);
+        pair_stats(r0.y, bmax, sum_sq);
+        pair_stats(r0.z, bmax, sum_sq);
+        pair_stats(r0.w, bmax, sum_sq);
+        pair_stats(r1.x, bmax, sum_sq);
+        pair_stats(r1.y, bmax, sum_sq);
+        pair_stats(r1.z, bmax, sum_sq);
+        pair_stats(r1.w, bmax, sum_sq);
+
+        uint2* out_p2 = reinterpret_cast<uint2*>(dst_packed) + bid;
+        const float scale2 = *d_scale2;
+        if (!(bmax > 0.0f) || !(scale2 > 0.0f)) {
+            dst_scale[bid] = 0u;
+            *out_p2 = make_uint2(0u, 0u);
+        } else {
+            blk_w2 = sum_sq;
+            const float raw_s = bmax * fast_rcp_f32(6.0f * scale2);
+            const uint32_t c0 = (uint32_t)dev_float_to_ue4m3_rn(raw_s); /* Strictly in [0, 0x7E] */
+
+            constexpr uint32_t kMseDownSteps = 16u;
+            constexpr uint32_t kMseUpSteps   = 2u;
+            constexpr uint32_t kMaxUe4m3Code = 0x7Eu; /* 448.0f; 0x7F is NaN, >= 0x80 is negative */
+
+            uint32_t best_c;
+            float    best_mse;
+            uint32_t c_lo;
+            uint32_t c_hi;
+            if (c0 == 0u) {
+                best_c   = 0u;
+                best_mse = sum_sq;
+                c_lo     = 1u;
+                c_hi     = 1u;
+            } else {
+                best_c   = c0;
+                best_mse = FLT_MAX;
+                c_hi     = (c0 + kMseUpSteps <= kMaxUe4m3Code) ? (c0 + kMseUpSteps) : kMaxUe4m3Code;
+                c_lo     = (c0 > kMseDownSteps) ? (c0 - kMseDownSteps) : 1u;
+            }
+
+            /* Iterate descending from c_hi down to c_lo so exact ties favor larger scale / lower clipping. */
+            #pragma unroll 1
+            for (uint32_t c = c_hi; ; --c) {
+                const float eff_s = m5_e4m3_to_f32((uint8_t)c) * scale2;
+                const float inv_s = fast_rcp_f32(eff_s);
+                float mse = m5_bf16x2_e2m1_sq_err(r0.x, inv_s, eff_s);
+                mse += m5_bf16x2_e2m1_sq_err(r0.y, inv_s, eff_s);
+                mse += m5_bf16x2_e2m1_sq_err(r0.z, inv_s, eff_s);
+                mse += m5_bf16x2_e2m1_sq_err(r0.w, inv_s, eff_s);
+                mse += m5_bf16x2_e2m1_sq_err(r1.x, inv_s, eff_s);
+                mse += m5_bf16x2_e2m1_sq_err(r1.y, inv_s, eff_s);
+                mse += m5_bf16x2_e2m1_sq_err(r1.z, inv_s, eff_s);
+                mse += m5_bf16x2_e2m1_sq_err(r1.w, inv_s, eff_s);
+                if (mse < best_mse) {
+                    best_mse = mse;
+                    best_c   = c;
+                }
+                if (c == c_lo) break;
+            }
+
+            dst_scale[bid] = (uint8_t)best_c;
+            if (best_c == 0u) {
+                *out_p2 = make_uint2(0u, 0u);
+            } else {
+                const float eff_s = m5_e4m3_to_f32((uint8_t)best_c) * scale2;
+                const float inv_s = fast_rcp_f32(eff_s);
+                const uint32_t p0 = m5_bf16x8_to_e2m1x8(r0, inv_s);
+                const uint32_t p1 = m5_bf16x8_to_e2m1x8(r1, inv_s);
+                *out_p2 = make_uint2(p0, p1);
+                const float q_sq = m5_e2m1x8_sum_sq(p0) + m5_e2m1x8_sum_sq(p1);
+                blk_wh2 = q_sq * (eff_s * eff_s);
+            }
+        }
+    }
+
+    blk_w2  = warp_sum(blk_w2);
+    blk_wh2 = warp_sum(blk_wh2);
+    if ((threadIdx.x & 31u) == 0u) {
+        s_w2[threadIdx.x >> 5]  = blk_w2;
+        s_wh2[threadIdx.x >> 5] = blk_wh2;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        double cta_w2  = 0.0;
+        double cta_wh2 = 0.0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            cta_w2  += (double)s_w2[w];
+            cta_wh2 += (double)s_wh2[w];
+        }
+        if (cta_w2 > 0.0)  atomicAdd(&g_nvfp4_energy_ring[energy_slot][0], cta_w2);
+        if (cta_wh2 > 0.0) atomicAdd(&g_nvfp4_energy_ring[energy_slot][1], cta_wh2);
     }
 }
 
@@ -8864,13 +9088,26 @@ void launch_quantize_bf16_to_nvfp4(
 {
     const uint64_t N = (uint64_t)rows * cols;
     if (N == 0u) return;
+    static std::atomic<uint32_t> s_energy_slot{0u};
+    const uint32_t slot = s_energy_slot.fetch_add(1u, std::memory_order_relaxed) & 63u;
     cudaMemsetAsync(dst_scale2, 0, sizeof(float), stream);
     const uint32_t blocks = (uint32_t)((N + 1023ull) / 1024ull);
     k_compute_global_amax<<<blocks < 256u ? blocks : 256u, 256u, 0, stream>>>(src, N, dst_scale2);
-    k_finalize_nvfp4_scale2<<<1u, 1u, 0, stream>>>(dst_scale2);
+    k_finalize_nvfp4_scale2<<<1u, 1u, 0, stream>>>(dst_scale2, slot);
     const uint64_t total_b16 = N >> 4;
-    k_quantize_bf16_to_nvfp4_blocks<<<(uint32_t)((total_b16 + 255ull) / 256ull), 256u, 0, stream>>>(
-        src, dst_packed, dst_scale, dst_scale2, rows, cols);
+    const uint32_t grid_b16 = (uint32_t)((total_b16 + 255ull) / 256ull);
+    const char* env_mse = std::getenv("SPARKLES_M5_NVFP4_MSE");
+    const bool use_mse = (!env_mse || env_mse[0] == '\0') ||
+                         (std::strcmp(env_mse, "0") != 0 && std::strcmp(env_mse, "false") != 0 &&
+                          std::strcmp(env_mse, "FALSE") != 0 && std::strcmp(env_mse, "off") != 0);
+    if (use_mse) {
+        k_quantize_bf16_to_nvfp4_blocks_mse<<<grid_b16, 256u, 0, stream>>>(
+            src, dst_packed, dst_scale, dst_scale2, rows, cols, slot);
+        k_apply_nvfp4_norm_comp<<<1u, 1u, 0, stream>>>(dst_scale2, slot);
+    } else {
+        k_quantize_bf16_to_nvfp4_blocks<<<grid_b16, 256u, 0, stream>>>(
+            src, dst_packed, dst_scale, dst_scale2, rows, cols);
+    }
 }
 
 void launch_lm_head_fp32(

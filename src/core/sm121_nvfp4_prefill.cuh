@@ -2712,6 +2712,8 @@ __global__ void __launch_bounds__(256) k_moe_f32_to_bf16_vec(
     pdl_wait_flags(pdl_flags);
     const uint64_t idx4 = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
     const uint64_t off  = idx4 << 2;
+    const bool do_disc = discard_acc && ((off & 31ull) == 0ull) && (off + 32ull <= total_elems) &&
+                         ((reinterpret_cast<uintptr_t>(acc_f32) & 127u) == 0u);
     if (off + 4ull <= total_elems) {
         const float4 v = pdl_load_dep_f4(acc_f32 + off);
         uint2 out_u2;
@@ -2724,10 +2726,10 @@ __global__ void __launch_bounds__(256) k_moe_f32_to_bf16_vec(
             out_u2 = pack_bf16x4(v);
         }
         *reinterpret_cast<uint2*>(out_bf16 + off) = out_u2;
-        if (discard_acc && ((off & 31ull) == 0ull) && (off + 32ull <= total_elems) &&
-            ((reinterpret_cast<uintptr_t>(acc_f32) & 127u) == 0u)) {
-            l2_discard_128b(acc_f32 + off);
-        }
+    }
+    __syncwarp();
+    if (do_disc) {
+        l2_discard_128b(acc_f32 + off);
     }
 }
 

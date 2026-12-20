@@ -22,7 +22,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1509,6 +1511,494 @@ int test_m5_svec_validation_and_wide_residual_math(const std::string& tmp_dir) {
     return 0;
 }
 
+int test_m5_protocol_hardening(const std::string& tmp_dir) {
+    const std::string tok_dir = tmp_dir + "/tekken_hardening";
+    ::mkdir(tok_dir.c_str(), 0755);
+
+    auto b64_enc = [](const std::string& in) -> std::string {
+        static const char* kTab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0u;
+        while (i < in.size()) {
+            uint32_t v = ((uint32_t)(uint8_t)in[i++]) << 16;
+            const bool has1 = (i < in.size());
+            if (has1) v |= ((uint32_t)(uint8_t)in[i++]) << 8;
+            const bool has2 = (i < in.size());
+            if (has2) v |= ((uint32_t)(uint8_t)in[i++]);
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back(has1 ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back(has2 ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
+
+    std::string json = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1300,"version":"v15"},"special_tokens":[)";
+    json += R"({"rank":0,"token_str":"<unk>","is_control":true},)";
+    json += R"({"rank":1,"token_str":"<s>","is_control":true},)";
+    json += R"({"rank":2,"token_str":"</s>","is_control":true},)";
+    json += R"({"rank":3,"token_str":"[INST]","is_control":true},)";
+    json += R"({"rank":4,"token_str":"[/INST]","is_control":true},)";
+    json += R"({"rank":5,"token_str":"[AVAILABLE_TOOLS]","is_control":true},)";
+    json += R"({"rank":6,"token_str":"[/AVAILABLE_TOOLS]","is_control":true},)";
+    json += R"({"rank":7,"token_str":"[TOOL_RESULTS]","is_control":true},)";
+    json += R"({"rank":8,"token_str":"[/TOOL_RESULTS]","is_control":true},)";
+    json += R"({"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},)";
+    json += R"({"rank":10,"token_str":"[IMG]","is_control":true},)";
+    json += R"({"rank":11,"token_str":"<pad>","is_control":true},)";
+    json += R"({"rank":12,"token_str":"[IMG_BREAK]","is_control":true},)";
+    json += R"({"rank":13,"token_str":"[IMG_END]","is_control":true},)";
+    json += R"({"rank":17,"token_str":"[SYSTEM_PROMPT]","is_control":true},)";
+    json += R"({"rank":18,"token_str":"[/SYSTEM_PROMPT]","is_control":true},)";
+    json += R"({"rank":32,"token_str":"[ARGS]","is_control":true},)";
+    json += R"({"rank":33,"token_str":"[CALL_ID]","is_control":true},)";
+    json += R"({"rank":34,"token_str":"[THINK]","is_control":false},)";
+    json += R"({"rank":35,"token_str":"[/THINK]","is_control":false},)";
+    json += R"({"rank":36,"token_str":"[MODEL_SETTINGS]","is_control":true},)";
+    json += R"({"rank":37,"token_str":"[/MODEL_SETTINGS]","is_control":true})";
+    json += R"(],"model_settings_builder":{"reasoning_effort":{"type":"enum","accepts_none":true,"default":"high","values":["low","high","max"]}},"vocab":[)";
+    for (int b = 0; b < 256; ++b) {
+        if (b > 0) json += ",";
+        std::string s(1u, (char)b);
+        json += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+    }
+    json += "]}";
+    CHECK(write_text(tok_dir + "/tekken.json", json), "write hardening tekken.json");
+
+    sparkles::M5Tokenizer tok;
+    CHECK(tok.load(tok_dir), "load hardening tekken.json");
+
+    struct DecResult {
+        std::string reasoning;
+        std::string content;
+        std::vector<sparkles::ToolCallDelta> deltas;
+        std::vector<sparkles::CompletedToolCall> calls;
+        bool has_error = false;
+        std::string error;
+    };
+
+    auto run_decoder = [&](const std::vector<int32_t>& toks,
+                           const sparkles::StreamDecoderOptions& opts) -> DecResult {
+        auto dec = tok.create_stream_decoder(opts);
+        DecResult r{};
+        for (int32_t tid : toks) {
+            auto d = dec->push_token(tid);
+            r.reasoning += d.reasoning;
+            r.content   += d.content;
+            for (auto& td : d.tool_call_deltas) r.deltas.push_back(std::move(td));
+        }
+        auto fin = dec->finish();
+        r.reasoning += fin.reasoning;
+        r.content   += fin.content;
+        for (auto& td : fin.tool_call_deltas) r.deltas.push_back(std::move(td));
+        r.calls     = dec->completed_tool_calls();
+        r.has_error = dec->has_tool_error();
+        r.error     = dec->tool_error();
+        return r;
+    };
+
+    auto append_text = [&](std::vector<int32_t>& seq, std::string_view text) {
+        auto ids = tok.encode(text, false);
+        seq.insert(seq.end(), ids.begin(), ids.end());
+    };
+
+    sparkles::StreamDecoderOptions base_opts{};
+    base_opts.start_in_think       = false;
+    base_opts.split_think          = true;
+    base_opts.parse_tool_calls     = true;
+    base_opts.skip_special_in_text = true;
+    base_opts.call_id_seed         = 10ull;
+
+    /* 1. [TOOL_CALLS] inside [THINK]...[/THINK] must NEVER hijack tool parsing */
+    {
+        /* 1a. [TOOL_CALLS] solely inside [THINK]...[/THINK] -> stays in reasoning, 0 tool_calls */
+        std::vector<int32_t> seq;
+        seq.push_back(tok.id_begin_think);
+        append_text(seq, "considering ");
+        seq.push_back(tok.id_tool_calls);
+        append_text(seq, "fake_tool");
+        seq.push_back(tok.id_args);
+        append_text(seq, R"({"x":1})");
+        seq.push_back(tok.id_end_think);
+        append_text(seq, "Plain answer.");
+
+        const DecResult r_skip = run_decoder(seq, base_opts);
+        CHECK(!r_skip.has_error && r_skip.calls.empty() && r_skip.deltas.empty(),
+              "[TOOL_CALLS] inside [THINK] must not emit tool_calls or tool_error");
+        CHECK(r_skip.reasoning == R"(considering fake_tool{"x":1})",
+              "[TOOL_CALLS] inside [THINK] must keep body in reasoning without structural leak");
+        CHECK(r_skip.content == "Plain answer.",
+              "content after [/THINK] mismatch when [TOOL_CALLS] appeared inside [THINK]");
+
+        sparkles::StreamDecoderOptions keep_sp = base_opts;
+        keep_sp.skip_special_in_text = false;
+        const DecResult r_keep = run_decoder(seq, keep_sp);
+        CHECK(!r_keep.has_error && r_keep.calls.empty() && r_keep.deltas.empty(),
+              "[TOOL_CALLS] inside [THINK] (skip_special=false) must emit 0 tool_calls");
+        CHECK(r_keep.reasoning == R"(considering [TOOL_CALLS]fake_tool[ARGS]{"x":1})",
+              "skip_special=false reasoning must retain literal markers inside [THINK]");
+        CHECK(r_keep.content == "Plain answer.", "skip_special=false content mismatch");
+
+        /* 1b. [TOOL_CALLS] inside [THINK]...[/THINK] followed by REAL [TOOL_CALLS] after [/THINK] */
+        std::vector<int32_t> seq_real;
+        seq_real.push_back(tok.id_begin_think);
+        append_text(seq_real, "maybe ");
+        seq_real.push_back(tok.id_tool_calls);
+        append_text(seq_real, "fake_fn");
+        seq_real.push_back(tok.id_args);
+        append_text(seq_real, R"({"fake":true})");
+        seq_real.push_back(tok.id_end_think);
+        append_text(seq_real, "Now calling.");
+        seq_real.push_back(tok.id_tool_calls);
+        append_text(seq_real, "real_fn");
+        seq_real.push_back(tok.id_args);
+        append_text(seq_real, R"({"city":"Tokyo"})");
+
+        /* Verify both token-by-token streaming deltas and final completed_tool_calls() */
+        const DecResult r_real = run_decoder(seq_real, base_opts);
+        CHECK(!r_real.has_error && r_real.calls.size() == 1u && r_real.deltas.size() == 1u,
+              "real [TOOL_CALLS] after [/THINK] must parse cleanly (exactly 1 tool call)");
+        CHECK(r_real.reasoning == R"(maybe fake_fn{"fake":true})",
+              "reasoning before real tool call mismatch");
+        CHECK(r_real.content == "Now calling.", "content before real tool call mismatch");
+        CHECK(r_real.calls[0].name == "real_fn" &&
+              r_real.calls[0].id == "call_10_0" &&
+              r_real.calls[0].arguments_json == R"({"city":"Tokyo"})" &&
+              r_real.deltas[0].name == "real_fn" &&
+              r_real.deltas[0].id == "call_10_0" &&
+              r_real.deltas[0].arguments_delta == R"({"city":"Tokyo"})",
+              "real [TOOL_CALLS] after [/THINK] parsed payload mismatch");
+
+        /* Verify visible key strips [TOOL_CALLS] inside [THINK] and preserves real one after [/THINK] */
+        sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Check";
+        sparkles::ChatTemplateOptions no_think{}; no_think.enable_thinking = 0;
+        const auto rc_t1 = tok.apply_chat_template({u1}, no_think);
+        std::vector<int32_t> gen_with_eos = seq_real;
+        gen_with_eos.push_back(tok.id_eos);
+        const std::string vis_t1 = tok.build_completed_turn_visible_key(
+            rc_t1.visible_prefix_before_gen, gen_with_eos, false);
+        sparkles::ChatMessage a1{}; a1.role = "assistant"; a1.content = "Now calling.";
+        sparkles::ChatToolCall tc_rep{};
+        tc_rep.id = r_real.calls[0].id;
+        tc_rep.name = r_real.calls[0].name;
+        tc_rep.raw_xml_override = r_real.calls[0].raw_xml_body;
+        a1.tool_calls = {tc_rep};
+        const auto rc_t2 = tok.apply_chat_template({u1, a1}, no_think);
+        CHECK(rc_t2.visible_bytes == vis_t1,
+              "visible_bytes must match Turn-1 visible key when fake [TOOL_CALLS] appeared inside [THINK]");
+
+        /* 1c. Unclosed [THINK] hitting finish() with [TOOL_CALLS] inside */
+        std::vector<int32_t> seq_unclosed;
+        seq_unclosed.push_back(tok.id_begin_think);
+        seq_unclosed.push_back(tok.id_tool_calls);
+        append_text(seq_unclosed, "ghost");
+        seq_unclosed.push_back(tok.id_args);
+        append_text(seq_unclosed, R"({"a":1})");
+        const DecResult r_unclosed = run_decoder(seq_unclosed, base_opts);
+        CHECK(!r_unclosed.has_error && r_unclosed.calls.empty() && r_unclosed.content.empty() &&
+              r_unclosed.reasoning == R"(ghost{"a":1})",
+              "unclosed [THINK] with [TOOL_CALLS] inside must stay in reasoning with 0 tool_calls");
+
+        /* 1d. Tool call followed by [THINK]...[/THINK] followed by second tool call */
+        std::vector<int32_t> seq_interleaved;
+        seq_interleaved.push_back(tok.id_tool_calls);
+        append_text(seq_interleaved, "fn1");
+        seq_interleaved.push_back(tok.id_args);
+        append_text(seq_interleaved, R"({"a":1})");
+        seq_interleaved.push_back(tok.id_begin_think);
+        append_text(seq_interleaved, "recheck");
+        seq_interleaved.push_back(tok.id_end_think);
+        seq_interleaved.push_back(tok.id_tool_calls);
+        append_text(seq_interleaved, "fn2");
+        seq_interleaved.push_back(tok.id_args);
+        append_text(seq_interleaved, R"({"b":2})");
+        const DecResult r_inter = run_decoder(seq_interleaved, base_opts);
+        CHECK(!r_inter.has_error && r_inter.calls.size() == 2u &&
+              r_inter.calls[0].name == "fn1" && r_inter.calls[1].name == "fn2" &&
+              r_inter.reasoning == "recheck" && r_inter.content.empty(),
+              "interleaved tool_call -> [THINK]...[/THINK] -> tool_call mismatch");
+    }
+
+    /* 2. Strict JsonParser::parse && is_object() validation + graceful plain-content fallback */
+    {
+        const std::vector<std::string> invalid_args_cases = {
+            R"({"a": 1)",       /* truncated object */
+            "not-json",         /* bare invalid text */
+            "",                 /* empty args */
+            R"({"a":1} extra)", /* trailing garbage */
+            "[1, 2]",           /* JSON array (non-object) */
+            R"("str")",         /* JSON string scalar */
+            "42",               /* JSON number scalar */
+            "null",             /* JSON null */
+            "true",             /* JSON bool */
+        };
+        for (const auto& bad_args : invalid_args_cases) {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "my_fn");
+            seq.push_back(tok.id_args);
+            append_text(seq, bad_args);
+            const DecResult r = run_decoder(seq, base_opts);
+            CHECK(!r.has_error && r.calls.empty() && r.deltas.empty(),
+                  "malformed/non-object [ARGS] must emit ZERO tool_calls and ZERO tool_error");
+            CHECK(r.content == ("my_fn" + bad_args),
+                  "malformed/non-object [ARGS] must fall back to plain assistant content");
+            CHECK(r.content.find("[TOOL_CALLS]") == std::string::npos &&
+                  r.content.find("[ARGS]") == std::string::npos,
+                  "fallback content must not leak structural control markers when skip_special=true");
+        }
+
+        /* Empty tool name with valid JSON object must also fall back */
+        {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            seq.push_back(tok.id_args);
+            append_text(seq, R"({"a":1})");
+            const DecResult r = run_decoder(seq, base_opts);
+            CHECK(!r.has_error && r.calls.empty() && r.content == R"({"a":1})",
+                  "empty tool name must fall back to plain assistant content");
+        }
+
+        /* Malformed [TOOL_CALLS] without [ARGS] (not a valid JSON array) falls back cleanly */
+        {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "not-json");
+            const DecResult r = run_decoder(seq, base_opts);
+            CHECK(!r.has_error && r.calls.empty() && r.content == "not-json",
+                  "malformed [TOOL_CALLS] without [ARGS] must fall back to plain content");
+        }
+
+        /* Valid empty {} and nested UTF-8 {"key":"val",...} still emit tool_calls cleanly */
+        {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "ping");
+            seq.push_back(tok.id_args);
+            append_text(seq, "{}");
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "search");
+            seq.push_back(tok.id_args);
+            append_text(seq, R"({"key": "val", "nested": {"arr": [1, 2, "café 日本語 🚀"]}})");
+
+            const DecResult r = run_decoder(seq, base_opts);
+            CHECK(!r.has_error && r.content.empty() && r.calls.size() == 2u && r.deltas.size() == 2u,
+                  "valid {} and nested UTF-8 tool calls must emit cleanly");
+            CHECK(r.calls[0].name == "ping" && r.calls[0].arguments_json == "{}" &&
+                  r.calls[0].raw_xml_body == "{}",
+                  "empty {} tool call mismatch");
+            CHECK(r.calls[1].name == "search" &&
+                  r.calls[1].arguments_json == R"({"key":"val","nested":{"arr":[1,2,"café 日本語 🚀"]}})" &&
+                  r.calls[1].raw_xml_body == R"({"key": "val", "nested": {"arr": [1, 2, "café 日本語 🚀"]}})",
+                  "nested UTF-8 tool call mismatch");
+        }
+
+        /* Mixed malformed/non-object and valid tool calls in the SAME turn */
+        {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "bad1");
+            seq.push_back(tok.id_args);
+            append_text(seq, R"({"a": 1)");
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "good1");
+            seq.push_back(tok.id_args);
+            append_text(seq, "{}");
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "bad2");
+            seq.push_back(tok.id_args);
+            append_text(seq, "[1, 2]");
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "good2");
+            seq.push_back(tok.id_args);
+            append_text(seq, R"({"key":"val"})");
+
+            const DecResult r = run_decoder(seq, base_opts);
+            CHECK(!r.has_error && r.calls.size() == 2u && r.deltas.size() == 2u,
+                  "mixed turn must emit only the 2 valid tool calls");
+            CHECK(r.calls[0].index == 0u && r.calls[0].id == "call_10_0" &&
+                  r.calls[0].name == "good1" && r.calls[0].arguments_json == "{}",
+                  "mixed turn first valid tool call mismatch");
+            CHECK(r.calls[1].index == 1u && r.calls[1].id == "call_10_1" &&
+                  r.calls[1].name == "good2" && r.calls[1].arguments_json == R"({"key":"val"})",
+                  "mixed turn second valid tool call mismatch");
+            CHECK(r.content == R"(bad1{"a": 1bad2[1, 2])",
+                  "mixed turn invalid entries must fall back to plain assistant content");
+        }
+
+        /* Legacy JSON array format: non-object & malformed arguments rejected with plain fallback */
+        {
+            const std::vector<std::string> bad_arr_cases = {
+                R"([{"name":"bad","arguments":[1,2]}])",
+                R"([{"name":"bad","arguments":"{\"a\":1"}])",
+                R"([{"name":"bad","arguments":"\"str\""}])",
+                R"([{"name":"bad","arguments":42}])",
+                R"([{"name":"bad","arguments":null}])",
+            };
+            for (const auto& payload : bad_arr_cases) {
+                std::vector<int32_t> seq;
+                seq.push_back(tok.id_tool_calls);
+                append_text(seq, payload);
+                const DecResult r = run_decoder(seq, base_opts);
+                CHECK(!r.has_error && r.calls.empty() && r.content == payload,
+                      "legacy JSON array with invalid/non-object arguments must fall back to plain content");
+            }
+
+            /* Mixed valid + invalid inside one legacy JSON array */
+            std::vector<int32_t> seq_mix;
+            seq_mix.push_back(tok.id_tool_calls);
+            append_text(seq_mix, R"([{"name":"good","arguments":{"k":"v"}},{"name":"bad","arguments":[1,2]}])");
+            const DecResult r_mix = run_decoder(seq_mix, base_opts);
+            CHECK(!r_mix.has_error && r_mix.calls.size() == 1u &&
+                  r_mix.calls[0].name == "good" && r_mix.calls[0].arguments_json == R"({"k":"v"})" &&
+                  r_mix.content == R"({"name":"bad","arguments":[1,2]})",
+                  "legacy JSON array mixed valid+invalid handling mismatch");
+        }
+    }
+
+    /* 3. Empty non-tool assistant-turn normalization & multi-turn tool replay parity */
+    {
+        sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Hi";
+        sparkles::ChatMessage a_empty{}; a_empty.role = "assistant"; a_empty.content = "";
+        sparkles::ChatMessage u2{}; u2.role = "user"; u2.content = "Next";
+
+        /* 3a. Empty non-tool assistant turn under default thinking & enable_thinking=0 */
+        const auto rc_def = tok.apply_chat_template({u1, a_empty, u2}, sparkles::ChatTemplateOptions{});
+        CHECK(tok.decode(rc_def.token_ids, false) ==
+              R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST]</s>[INST]Next[/INST])",
+              "empty non-tool assistant turn default V15 render mismatch");
+        CHECK(rc_def.turn_token_offsets.size() == 2u &&
+              rc_def.turn_token_offsets[0] > 1u &&
+              rc_def.turn_token_offsets[1] == rc_def.turn_token_offsets[0] + 1u,
+              "empty assistant turn offsets must be strictly monotonic across </s>");
+
+        sparkles::ChatTemplateOptions no_think{};
+        no_think.enable_thinking = 0;
+        const auto rc_nt = tok.apply_chat_template({u1, a_empty, u2}, no_think);
+        CHECK(tok.decode(rc_nt.token_ids, false) == "<s>[INST]Hi[/INST]</s>[INST]Next[/INST][THINK][/THINK]",
+              "empty non-tool assistant turn with enable_thinking=0 mismatch");
+
+        const auto rc_trail = tok.apply_chat_template({u1, a_empty}, no_think);
+        CHECK(tok.decode(rc_trail.token_ids, false) == "<s>[INST]Hi[/INST]</s>",
+              "trailing empty assistant turn with enable_thinking=0 must not append [THINK][/THINK]");
+
+        /* 3b. Reasoning-only assistant turn: preserve_thinking=true vs false & visible_bytes isolation */
+        sparkles::ChatMessage a_think_a{};
+        a_think_a.role = "assistant";
+        a_think_a.has_reasoning = true;
+        a_think_a.reasoning_content = "plan A";
+        sparkles::ChatMessage a_think_b = a_think_a;
+        a_think_b.reasoning_content = "plan B";
+
+        sparkles::ChatTemplateOptions keep_t{}; keep_t.enable_thinking = 0; keep_t.preserve_thinking = true;
+        sparkles::ChatTemplateOptions drop_t{}; drop_t.enable_thinking = 0; drop_t.preserve_thinking = false;
+
+        const auto rc_ta = tok.apply_chat_template({u1, a_think_a, u2}, keep_t);
+        const auto rc_tb = tok.apply_chat_template({u1, a_think_b, u2}, keep_t);
+        const auto rc_drop = tok.apply_chat_template({u1, a_think_a, u2}, drop_t);
+        CHECK(tok.decode(rc_ta.token_ids, false) ==
+              "<s>[INST]Hi[/INST][THINK]plan A[/THINK]</s>[INST]Next[/INST][THINK][/THINK]",
+              "reasoning-only assistant turn preserve_thinking=true mismatch");
+        CHECK(tok.decode(rc_drop.token_ids, false) ==
+              "<s>[INST]Hi[/INST]</s>[INST]Next[/INST][THINK][/THINK]",
+              "reasoning-only assistant turn preserve_thinking=false must strip [THINK] cleanly");
+        CHECK(rc_ta.visible_bytes != rc_tb.visible_bytes,
+              "different replayed reasoning_content must never alias on visible_bytes");
+        CHECK(rc_drop.visible_bytes != rc_nt.visible_bytes,
+              "preserve_thinking=false stripped reasoning must not alias omitted-reasoning visible_bytes");
+
+        /* Omitted-reasoning empty assistant replay matches Turn-1 reasoning-only visible key */
+        const auto rc_u1_nt = tok.apply_chat_template({u1}, no_think);
+        std::vector<int32_t> think_only_gen = {tok.id_begin_think};
+        append_text(think_only_gen, "plan A");
+        think_only_gen.push_back(tok.id_end_think);
+        think_only_gen.push_back(tok.id_eos);
+        const std::string vis_think_only = tok.build_completed_turn_visible_key(
+            rc_u1_nt.visible_prefix_before_gen, think_only_gen, false);
+        CHECK(rc_trail.visible_bytes == vis_think_only,
+              "empty non-tool assistant replay visible_bytes must match reasoning-only completed turn");
+
+        /* 3c. Assistant message with TEXT parts (empty content) renders identically to content */
+        sparkles::ChatMessage a_parts{}; a_parts.role = "assistant";
+        sparkles::ChatContentPart tp{}; tp.kind = sparkles::ChatContentPart::Kind::TEXT; tp.text = "From parts";
+        a_parts.parts = {tp};
+        sparkles::ChatMessage a_plain{}; a_plain.role = "assistant"; a_plain.content = "From parts";
+        const auto rc_parts = tok.apply_chat_template({u1, a_parts, u2}, no_think);
+        const auto rc_plain = tok.apply_chat_template({u1, a_plain, u2}, no_think);
+        CHECK(rc_parts.token_ids == rc_plain.token_ids && rc_parts.visible_bytes == rc_plain.visible_bytes,
+              "assistant TEXT parts fallback must match plain assistant content");
+
+        /* 3d. Multi-turn payment-recovery-style tool replay parity */
+        sparkles::ChatMessage sys{}; sys.role = "system"; sys.content = "Recover payments.";
+        sparkles::ChatMessage pu1{}; pu1.role = "user"; pu1.content = "Check INV-A and INV-B.";
+        sparkles::ChatMessage pa1{}; pa1.role = "assistant";
+        pa1.has_reasoning = true; pa1.reasoning_content = "Inspect both invoices.";
+        sparkles::ChatToolCall ptc1{}; ptc1.id = "call_1_0"; ptc1.name = "get_invoice";
+        ptc1.arguments = {{"id", "\"INV-A\""}};
+        sparkles::ChatToolCall ptc2{}; ptc2.id = "call_1_1"; ptc2.name = "get_invoice";
+        ptc2.arguments = {{"id", "\"INV-B\""}};
+        pa1.tool_calls = {ptc1, ptc2};
+        sparkles::ChatMessage pt1{}; pt1.role = "tool"; pt1.tool_call_id = "call_1_0"; pt1.content = R"({"status":"pending"})";
+        sparkles::ChatMessage pt2{}; pt2.role = "tool"; pt2.tool_call_id = "call_1_1"; pt2.content = R"({"status":"pending"})";
+
+        sparkles::ChatTemplateOptions pr_opts{};
+        pr_opts.reasoning_effort = "low";
+        pr_opts.tools_json = {R"({"type": "function", "function": {"name": "get_invoice"}})"};
+        const auto rc_pr = tok.apply_chat_template({sys, pu1, pa1, pt1, pt2}, pr_opts);
+        const std::string expected_pr =
+            R"(<s>[SYSTEM_PROMPT]Recover payments.[/SYSTEM_PROMPT])"
+            R"([AVAILABLE_TOOLS][{"type": "function", "function": {"name": "get_invoice"}}][/AVAILABLE_TOOLS])"
+            R"([MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS])"
+            R"([INST]Check INV-A and INV-B.[/INST])"
+            R"([THINK]Inspect both invoices.[/THINK])"
+            R"([TOOL_CALLS]get_invoice[ARGS]{"id": "INV-A"}[TOOL_CALLS]get_invoice[ARGS]{"id": "INV-B"}</s>)"
+            R"([TOOL_RESULTS]{"status":"pending"}[/TOOL_RESULTS])"
+            R"([TOOL_RESULTS]{"status":"pending"}[/TOOL_RESULTS])";
+        CHECK(tok.decode(rc_pr.token_ids, false) == expected_pr,
+              "multi-turn tool replay V15 exact parity mismatch");
+        CHECK(std::find(rc_pr.token_ids.begin(), rc_pr.token_ids.end(), tok.id_call_id) == rc_pr.token_ids.end(),
+              "multi-turn tool replay must never emit deprecated [CALL_ID]");
+    }
+
+    /* 4. Collision-free tool_call.id across consecutive multi-tool turns (call_<seed>_<index>) */
+    {
+        std::set<std::string> seen_ids;
+        for (uint64_t seed = 1ull; seed <= 3ull; ++seed) {
+            sparkles::StreamDecoderOptions o = base_opts;
+            o.call_id_seed = seed;
+            std::vector<int32_t> seq;
+            if (seed <= 2ull) {
+                /* Native V15 multi-tool turn */
+                seq.push_back(tok.id_tool_calls);
+                append_text(seq, "tool_a");
+                seq.push_back(tok.id_args);
+                append_text(seq, R"({"step":1})");
+                seq.push_back(tok.id_tool_calls);
+                append_text(seq, "tool_b");
+                seq.push_back(tok.id_args);
+                append_text(seq, R"({"step":2})");
+            } else {
+                /* Legacy JSON array multi-tool turn */
+                seq.push_back(tok.id_tool_calls);
+                append_text(seq, R"([{"name":"tool_a","arguments":{"step":1}},{"name":"tool_b","arguments":{"step":2}}])");
+            }
+            const DecResult r = run_decoder(seq, o);
+            CHECK(!r.has_error && r.calls.size() == 2u, "consecutive multi-tool turn parse failed");
+            const std::string exp0 = "call_" + std::to_string(seed) + "_0";
+            const std::string exp1 = "call_" + std::to_string(seed) + "_1";
+            CHECK(r.calls[0].id == exp0 && r.calls[1].id == exp1 &&
+                  r.deltas[0].id == exp0 && r.deltas[1].id == exp1,
+                  "collision-free tool_call.id format must be call_<seed>_<index>");
+            CHECK(seen_ids.insert(r.calls[0].id).second && seen_ids.insert(r.calls[1].id).second,
+                  "tool_call.id collided across consecutive turns");
+        }
+        CHECK(seen_ids.size() == 6u, "expected 6 unique tool_call IDs across 3 consecutive 2-tool turns");
+    }
+
+    std::printf("[PASS] M5 protocol hardening ([TOOL_CALLS] in [THINK], JSON object validation, empty-turn norm, collision-free IDs)\n");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -1517,17 +2007,23 @@ int main() {
     CHECK(tmp_c != nullptr, "mkdtemp failed");
     const std::string tmp_dir(tmp_c);
 
-    if (test_nano_flash_patterns_and_config(tmp_dir) != 0) return 1;
-    if (test_sharded_safetensors(tmp_dir) != 0)            return 1;
-    if (test_mistral_native_params_and_consolidated(tmp_dir) != 0) return 1;
-    if (test_packed_mxfp4_converted_format(tmp_dir) != 0)  return 1;
-    if (test_m5_default_min_p_sampling() != 0)             return 1;
-    if (test_tekken_tokenizer_and_v15_chat(tmp_dir) != 0)  return 1;
-    if (test_tekken_v15_tool_arg_replay_hardening(tmp_dir) != 0) return 1;
-    if (test_tekken_n4_v6_pretokenizer(tmp_dir) != 0)      return 1;
-    if (test_vision_cpu_preprocessing() != 0)              return 1;
-    if (test_fp64_m5_math_invariants() != 0)               return 1;
-    if (test_m5_svec_validation_and_wide_residual_math(tmp_dir) != 0) return 1;
+    int rc = 0;
+    if (rc == 0 && test_nano_flash_patterns_and_config(tmp_dir) != 0) rc = 1;
+    if (rc == 0 && test_sharded_safetensors(tmp_dir) != 0)            rc = 1;
+    if (rc == 0 && test_mistral_native_params_and_consolidated(tmp_dir) != 0) rc = 1;
+    if (rc == 0 && test_packed_mxfp4_converted_format(tmp_dir) != 0)  rc = 1;
+    if (rc == 0 && test_m5_default_min_p_sampling() != 0)             rc = 1;
+    if (rc == 0 && test_tekken_tokenizer_and_v15_chat(tmp_dir) != 0)  rc = 1;
+    if (rc == 0 && test_tekken_v15_tool_arg_replay_hardening(tmp_dir) != 0) rc = 1;
+    if (rc == 0 && test_tekken_n4_v6_pretokenizer(tmp_dir) != 0)      rc = 1;
+    if (rc == 0 && test_vision_cpu_preprocessing() != 0)              rc = 1;
+    if (rc == 0 && test_fp64_m5_math_invariants() != 0)               rc = 1;
+    if (rc == 0 && test_m5_svec_validation_and_wide_residual_math(tmp_dir) != 0) rc = 1;
+    if (rc == 0 && test_m5_protocol_hardening(tmp_dir) != 0)          rc = 1;
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    if (rc != 0) return rc;
 
     std::printf("ALL M5 HOST TESTS PASSED.\n");
     return 0;

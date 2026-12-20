@@ -2084,6 +2084,12 @@ static bool run_vmm_and_leviathan_tests(
             fprintf(stderr, "[test_dspark] expected dspark_leviathan_shape_enabled() == true by default\n");
             all_ok = false;
         }
+        /* Pre-warm & capture variable-K B=1 greedy & sampled graphs (leave K=7 sampled for eager-vs-graph check) */
+        const uint32_t warm_ks[4] = {1u, 2u, 3u, 5u};
+        if (!dspark_warmup_b1_graphs(st, warm_ks, 4u, /*include_sampled=*/true, stream)) {
+            fprintf(stderr, "[test_dspark] dspark_warmup_b1_graphs failed\n");
+            all_ok = false;
+        }
 
         const uint32_t C_lev = 256u;
         std::vector<uint16_t> h_taps;
@@ -2227,6 +2233,82 @@ static bool run_vmm_and_leviathan_tests(
         const double b1_greedy_ms = bench_fn([&]() { dspark_draft_block(st, anchor, (int32_t)C_lev, stream); });
         const double b1_gsamp_ms  = bench_fn([&]() { dspark_draft_sampled(st, anchor, (int32_t)C_lev, &cfg_greedy, stream); });
         const double b1_samp_ms   = bench_fn([&]() { dspark_draft_sampled(st, anchor, (int32_t)C_lev, &cfg_b1, stream); });
+
+        /* 2d-ii. Variable-K B=1 parity & latency for K_draft in {1, 2, 3, 5, 7} (greedy + Leviathan sampled) */
+        const uint32_t test_ks[5] = {1u, 2u, 3u, 5u, 7u};
+        double b1_gk_ms[5] = {}, b1_sk_ms[5] = {};
+        for (uint32_t ki = 0u; ki < 5u; ++ki) {
+            const uint32_t kd = test_ks[ki];
+            int32_t g_k[DSPARK_NUM_DRAFT] = {};
+            if (!dspark_draft_block_k(st, anchor, (int32_t)C_lev, kd, stream) ||
+                !dspark_copy_drafts_to_host(st, g_k, stream)) {
+                fprintf(stderr, "[test_dspark] dspark_draft_block_k(K=%u) failed\n", kd);
+                all_ok = false;
+            }
+            cudaStreamSynchronize(stream);
+            for (uint32_t j = 0u; j < kd; ++j) {
+                if (g_k[j] != greedy_b1[j]) {
+                    fprintf(stderr, "[test_dspark] B1 greedy K=%u prefix mismatch at j=%u (%d vs %d)\n",
+                            kd, j, g_k[j], greedy_b1[j]);
+                    all_ok = false;
+                }
+            }
+
+            int32_t s_k[DSPARK_NUM_DRAFT] = {};
+            DSparkDraftDist d_k[DSPARK_NUM_DRAFT] = {};
+            if (!dspark_draft_sampled_k(st, anchor, (int32_t)C_lev, kd, &cfg_b1, stream) ||
+                !dspark_copy_drafts_to_host(st, s_k, stream)) {
+                fprintf(stderr, "[test_dspark] dspark_draft_sampled_k(K=%u) failed\n", kd);
+                all_ok = false;
+            }
+            cudaMemcpyAsync(d_k, dspark_draft_dists_dev(st), sizeof(d_k), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            for (uint32_t j = 0u; j < kd; ++j) {
+                if (!validate_draft_dist_host(d_k[j], s_k[j], V, nullptr, V, "B1-varK")) all_ok = false;
+                if (s_k[j] != samp_graph[j] ||
+                    d_k[j].k_eff != h_dists_graph[j].k_eff ||
+                    d_k[j].chosen_tok != h_dists_graph[j].chosen_tok ||
+                    fabsf(d_k[j].chosen_prob - h_dists_graph[j].chosen_prob) > 1e-6f) {
+                    fprintf(stderr, "[test_dspark] B1 sampled K=%u prefix mismatch at j=%u (tok=%d/%d k_eff=%u/%u)\n",
+                            kd, j, s_k[j], samp_graph[j], d_k[j].k_eff, h_dists_graph[j].k_eff);
+                    all_ok = false;
+                }
+                for (uint32_t c = 0u; c < d_k[j].k_eff && c < h_dists_graph[j].k_eff; ++c) {
+                    if (d_k[j].cand_id[c] != h_dists_graph[j].cand_id[c] ||
+                        fabsf(d_k[j].cand_prob[c] - h_dists_graph[j].cand_prob[c]) > 1e-6f) {
+                        fprintf(stderr, "[test_dspark] B1 sampled K=%u dist mismatch at j=%u c=%u\n", kd, j, c);
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            for (uint32_t j = kd; j < DSPARK_NUM_DRAFT; ++j) {
+                if (d_k[j].k_eff != 0u) {
+                    fprintf(stderr, "[test_dspark] B1 sampled K=%u trailing dist j=%u not cleared (k_eff=%u)\n",
+                            kd, j, d_k[j].k_eff);
+                    all_ok = false;
+                }
+            }
+
+            /* Also verify greedy-via-sampled_k clears dists and matches greedy prefix */
+            if (!dspark_draft_sampled_k(st, anchor, (int32_t)C_lev, kd, &cfg_greedy, stream) ||
+                !dspark_copy_drafts_to_host(st, g_k, stream)) all_ok = false;
+            cudaMemcpyAsync(d_k, dspark_draft_dists_dev(st), sizeof(d_k), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            for (uint32_t j = 0u; j < kd; ++j) {
+                if (g_k[j] != greedy_b1[j] || d_k[j].k_eff != 0u) {
+                    fprintf(stderr, "[test_dspark] B1 greedy-via-sampled_k K=%u mismatch j=%u\n", kd, j);
+                    all_ok = false;
+                }
+            }
+
+            b1_gk_ms[ki] = bench_fn([&]() { dspark_draft_block_k(st, anchor, (int32_t)C_lev, kd, stream); });
+            b1_sk_ms[ki] = bench_fn([&]() { dspark_draft_sampled_k(st, anchor, (int32_t)C_lev, kd, &cfg_b1, stream); });
+        }
+        printf("[Variable-K B=1] greedy ms: K1=%.3f K2=%.3f K3=%.3f K5=%.3f K7=%.3f | "
+               "sampled ms: K1=%.3f K2=%.3f K3=%.3f K5=%.3f K7=%.3f\n",
+               b1_gk_ms[0], b1_gk_ms[1], b1_gk_ms[2], b1_gk_ms[3], b1_gk_ms[4],
+               b1_sk_ms[0], b1_sk_ms[1], b1_sk_ms[2], b1_sk_ms[3], b1_sk_ms[4]);
 
         /* 2e. Batched B=lev_B K=3 heterogeneous (even slots greedy, odd slots stochastic!) */
         std::vector<uint32_t> slot_ids(lev_B);

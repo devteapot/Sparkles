@@ -9186,14 +9186,16 @@ struct DSparkState {
     /* Chained 2-Step (K_ver = 16) fixed-address output: [anchor, d0..d14] */
     int32_t* d_chained16_out = nullptr;
 
-    /* Captured CUDA Graphs for single-slot draft_block(), sampled B=1, & draft_block_chained16() */
-    cudaGraph_t     graph                = nullptr;
-    cudaGraphExec_t graph_exec           = nullptr;
-    cudaGraph_t     graph_sampled        = nullptr;
-    cudaGraphExec_t graph_sampled_exec   = nullptr;
-    bool            graph_sampled_warmed = false;
-    cudaGraph_t     graph_chained16      = nullptr;
-    cudaGraphExec_t graph_chained16_exec = nullptr;
+    /* Captured CUDA Graphs for single-slot draft_block_k() (K_draft in 1..7),
+     * sampled B=1 (K_draft in 1..7), & draft_block_chained16() */
+    cudaGraph_t     graph_k[DSPARK_NUM_DRAFT + 1u]                = {};
+    cudaGraphExec_t graph_k_exec[DSPARK_NUM_DRAFT + 1u]           = {};
+    bool            graph_k_warmed[DSPARK_NUM_DRAFT + 1u]         = {};
+    cudaGraph_t     graph_sampled_k[DSPARK_NUM_DRAFT + 1u]        = {};
+    cudaGraphExec_t graph_sampled_k_exec[DSPARK_NUM_DRAFT + 1u]   = {};
+    bool            graph_sampled_k_warmed[DSPARK_NUM_DRAFT + 1u] = {};
+    cudaGraph_t     graph_chained16                               = nullptr;
+    cudaGraphExec_t graph_chained16_exec                          = nullptr;
 
     /* Per-(B, num_draft) CUDA Graph caches for direct batched greedy & sampled calls */
     struct BatchedGraphEntry {
@@ -9373,8 +9375,10 @@ static bool enqueue_draft_pipeline(
     cudaStream_t stream,
     float* d_draft_logits_out = nullptr,
     float top_p = 1.0f,
-    int32_t top_k = 0)
+    int32_t top_k = 0,
+    uint32_t num_draft = DSPARK_NUM_DRAFT)
 {
+    if (!st || num_draft == 0u || num_draft > DSPARK_NUM_DRAFT) return false;
     const DSparkConfig& c = st->cfg;
     const uint32_t H   = c.hidden_size;
     const uint32_t I   = c.intermediate_size;
@@ -9476,50 +9480,50 @@ static bool enqueue_draft_pipeline(
         st->d_static_in, st->d_rnn_w_h, st->d_rnn_w_f, st->d_rnn_bias,
         d_h_masks, st->d_f_rnn, 3u * R, H);
 
-    /* 5. Batch base logits B_plus_d[7, V] = U @ h[1..7] + d ONCE (dynamic d_v_limit shortlist) */
+    /* 5. Batch base logits B_plus_d[num_draft, V] = U @ h[1..num_draft] + d ONCE (dynamic d_v_limit shortlist) */
     if (dbg && dbg->d_base_b) {
-        cudaMemsetAsync(st->d_b_plus_d, 0, (size_t)DSPARK_NUM_DRAFT * V * sizeof(float), stream);
+        cudaMemsetAsync(st->d_b_plus_d, 0, (size_t)num_draft * V * sizeof(float), stream);
     }
     const bool use_b_fp16 = (!dbg && !stochastic && st->U_draft.qmode != DSPARK_QUANT_BF16 &&
                              st->F_draft.qmode != DSPARK_QUANT_BF16);
     if (st->U_draft.qmode == DSPARK_QUANT_BF16) {
         dspark_bf16_unembed_7row_tc_kernel<<<(V + 63u) / 64u, 128, 0, stream>>>(
             st->d_b_plus_d, (const __nv_bfloat16*)st->U_draft.data,
-            st->d_folded_d, d_h_masks, st->d_v_limit, V, H);
+            st->d_folded_d, d_h_masks, st->d_v_limit, V, H, num_draft);
     } else if (st->U_draft.qmode == DSPARK_QUANT_FP8) {
         if (use_b_fp16) {
             dspark_fp8_unembed_7row_tc_kernel<true><<<(V + 63u) / 64u, 128, 0, stream>>>(
                 st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.scales,
-                st->d_folded_d, d_h_masks, st->d_v_limit, V, H);
+                st->d_folded_d, d_h_masks, st->d_v_limit, V, H, num_draft);
         } else {
             dspark_fp8_unembed_7row_tc_kernel<false><<<(V + 63u) / 64u, 128, 0, stream>>>(
                 st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.scales,
-                st->d_folded_d, d_h_masks, st->d_v_limit, V, H);
+                st->d_folded_d, d_h_masks, st->d_v_limit, V, H, num_draft);
         }
     } else {
         if (use_b_fp16) {
             dspark_nvfp4_unembed_7row_tc_kernel<true><<<(V + 127u) / 128u, 256, 0, stream>>>(
                 st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.bscales,
-                st->U_draft.scales, st->d_folded_d, d_h_masks, st->d_v_limit, V, H);
+                st->U_draft.scales, st->d_folded_d, d_h_masks, st->d_v_limit, V, H, num_draft);
         } else {
             dspark_nvfp4_unembed_7row_tc_kernel<false><<<(V + 127u) / 128u, 256, 0, stream>>>(
                 st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.bscales,
-                st->U_draft.scales, st->d_folded_d, d_h_masks, st->d_v_limit, V, H);
+                st->U_draft.scales, st->d_folded_d, d_h_masks, st->d_v_limit, V, H, num_draft);
         }
     }
 
     if (dbg && dbg->d_base_b) {
-        dspark_unpermute_rows_f32_kernel<<<dim3((V + 255u) / 256u, DSPARK_NUM_DRAFT), 256, 0, stream>>>(
-            dbg->d_base_b, st->d_b_plus_d, st->d_rank_to_tok, st->d_v_limit, DSPARK_NUM_DRAFT, V, 0.0f);
+        dspark_unpermute_rows_f32_kernel<<<dim3((V + 255u) / 256u, num_draft), 256, 0, stream>>>(
+            dbg->d_base_b, st->d_b_plus_d, st->d_rank_to_tok, st->d_v_limit, num_draft, V, 0.0f);
     }
 
-    /* 6. Serial 7-step Markov RNN recurrence + folded F @ l_i + argmax/sample */
+    /* 6. Serial num_draft-step Markov RNN recurrence + folded F @ l_i + argmax/sample */
     float* dbg_s = dbg ? dbg->d_rnn_s : nullptr;
     float* dbg_l = dbg ? dbg->d_rnn_l : nullptr;
     float* dbg_logits = dbg ? dbg->d_logits : nullptr;
     const bool need_rank_logits = (dbg_logits != nullptr) || (d_draft_logits_out != nullptr) || stochastic;
 
-    for (uint32_t step = 0u; step < DSPARK_NUM_DRAFT; ++step) {
+    for (uint32_t step = 0u; step < num_draft; ++step) {
         const size_t s_stride = (size_t)st->max_slots * R;
         const float* d_s_in   = st->d_rnn_s + ((step & 1u) ? s_stride : 0u);
         float*       d_s_out  = st->d_rnn_s + ((step & 1u) ? 0u : s_stride);
@@ -10009,13 +10013,15 @@ static bool enqueue_draft_pipeline_batch_k(
     return cudaGetLastError() == cudaSuccess;
 }
 
-/* CUDA-Graph-friendly B=1 (K=7) Lossless Leviathan sampled draft pipeline.
+/* CUDA-Graph-friendly B=1 (K_draft in 1..7) Lossless Leviathan sampled draft pipeline.
  * Uses B_FP16 = true (FP8/NVFP4), fused Stage-1 Top-20 + warp-parallel Stage-2 Leviathan shaping,
- * writes DSparkDraftDist[0..6] and feeds chosen_tok into the next Markov RNN step. */
+ * writes DSparkDraftDist[0..num_draft-1] (clearing trailing k_eff=0) and feeds chosen_tok into next RNN step. */
 static bool enqueue_draft_pipeline_sampled_b1(
     DSparkState* st,
+    uint32_t num_draft,
     cudaStream_t stream)
 {
+    if (!st || num_draft == 0u || num_draft > DSPARK_NUM_DRAFT) return false;
     const DSparkConfig& c = st->cfg;
     const uint32_t H   = c.hidden_size;
     const uint32_t I   = c.intermediate_size;
@@ -10101,36 +10107,36 @@ static bool enqueue_draft_pipeline_sampled_b1(
         st->d_static_in, st->d_rnn_w_h, st->d_rnn_w_f, st->d_rnn_bias,
         d_h_masks, st->d_f_rnn, 3u * R, H);
 
-    /* 5. Batch base logits B_plus_d[7, V] = U @ h[1..7] + d ONCE */
+    /* 5. Batch base logits B_plus_d[num_draft, V] = U @ h[1..num_draft] + d ONCE */
     const bool use_b_fp16 = (st->U_draft.qmode != DSPARK_QUANT_BF16 && st->F_draft.qmode != DSPARK_QUANT_BF16);
     if (st->U_draft.qmode == DSPARK_QUANT_BF16) {
         dspark_bf16_unembed_7row_tc_kernel<<<(V + 63u) / 64u, 128, 0, stream>>>(
             st->d_b_plus_d, (const __nv_bfloat16*)st->U_draft.data,
-            st->d_folded_d, d_h_masks, st->d_v_limit, V, H);
+            st->d_folded_d, d_h_masks, st->d_v_limit, V, H, num_draft);
     } else if (st->U_draft.qmode == DSPARK_QUANT_FP8) {
         if (use_b_fp16) {
             dspark_fp8_unembed_7row_tc_kernel<true><<<(V + 63u) / 64u, 128, 0, stream>>>(
                 st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.scales,
-                st->d_folded_d, d_h_masks, st->d_v_limit, V, H);
+                st->d_folded_d, d_h_masks, st->d_v_limit, V, H, num_draft);
         } else {
             dspark_fp8_unembed_7row_tc_kernel<false><<<(V + 63u) / 64u, 128, 0, stream>>>(
                 st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.scales,
-                st->d_folded_d, d_h_masks, st->d_v_limit, V, H);
+                st->d_folded_d, d_h_masks, st->d_v_limit, V, H, num_draft);
         }
     } else {
         if (use_b_fp16) {
             dspark_nvfp4_unembed_7row_tc_kernel<true><<<(V + 127u) / 128u, 256, 0, stream>>>(
                 st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.bscales,
-                st->U_draft.scales, st->d_folded_d, d_h_masks, st->d_v_limit, V, H);
+                st->U_draft.scales, st->d_folded_d, d_h_masks, st->d_v_limit, V, H, num_draft);
         } else {
             dspark_nvfp4_unembed_7row_tc_kernel<false><<<(V + 127u) / 128u, 256, 0, stream>>>(
                 st->d_b_plus_d, (const uint8_t*)st->U_draft.data, st->U_draft.bscales,
-                st->U_draft.scales, st->d_folded_d, d_h_masks, st->d_v_limit, V, H);
+                st->U_draft.scales, st->d_folded_d, d_h_masks, st->d_v_limit, V, H, num_draft);
         }
     }
 
-    /* 6. Serial 7-step Markov RNN + Fused Stage-1 Top-20 + Warp-Parallel Stage-2 Leviathan Shaping */
-    for (uint32_t step = 0u; step < DSPARK_NUM_DRAFT; ++step) {
+    /* 6. Serial num_draft-step Markov RNN + Fused Stage-1 Top-20 + Warp-Parallel Stage-2 Leviathan Shaping */
+    for (uint32_t step = 0u; step < num_draft; ++step) {
         const size_t s_stride = (size_t)st->max_slots * R;
         const float* d_s_in   = st->d_rnn_s + ((step & 1u) ? s_stride : 0u);
         float*       d_s_out  = st->d_rnn_s + ((step & 1u) ? 0u : s_stride);
@@ -10178,7 +10184,7 @@ static bool enqueue_draft_pipeline_sampled_b1(
             nullptr, st->d_params, st->d_draft_dists, st->d_sample_cfgs,
             nullptr, nullptr, nullptr,
             st->d_top20_vals, st->d_top20_ids,
-            1u, kTopKCtas, step, DSPARK_NUM_DRAFT, c.final_logit_softcap);
+            1u, kTopKCtas, step, num_draft, c.final_logit_softcap);
     }
 
     return cudaGetLastError() == cudaSuccess;
@@ -10887,7 +10893,8 @@ DSparkState* dspark_load_batched_ex(
 
     /* 8. Warm up & capture full 7-token single-slot draft_block() CUDA Graph (slot 0) */
     if (use_cuda_graph) {
-        if (!enqueue_draft_pipeline(st, nullptr, false, 0.0f, 0ull, nullptr, stream)) {
+        if (!enqueue_draft_pipeline(st, nullptr, false, 0.0f, 0ull, nullptr, stream,
+                                    nullptr, 1.0f, 0, DSPARK_NUM_DRAFT)) {
             fprintf(stderr, "[dspark] warmup before CUDA graph capture failed\n");
             dspark_free(st);
             return nullptr;
@@ -10898,6 +10905,7 @@ DSparkState* dspark_load_batched_ex(
             dspark_free(st);
             return nullptr;
         }
+        st->graph_k_warmed[DSPARK_NUM_DRAFT] = true;
 
         cudaError_t cap_beg = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
         if (cap_beg != cudaSuccess) {
@@ -10905,14 +10913,15 @@ DSparkState* dspark_load_batched_ex(
             dspark_free(st);
             return nullptr;
         }
-        const bool ok_cap = enqueue_draft_pipeline(st, nullptr, false, 0.0f, 0ull, nullptr, stream);
-        const cudaError_t end_err = cudaStreamEndCapture(stream, &st->graph);
-        if (!ok_cap || end_err != cudaSuccess || !st->graph) {
+        const bool ok_cap = enqueue_draft_pipeline(st, nullptr, false, 0.0f, 0ull, nullptr, stream,
+                                                   nullptr, 1.0f, 0, DSPARK_NUM_DRAFT);
+        const cudaError_t end_err = cudaStreamEndCapture(stream, &st->graph_k[DSPARK_NUM_DRAFT]);
+        if (!ok_cap || end_err != cudaSuccess || !st->graph_k[DSPARK_NUM_DRAFT]) {
             fprintf(stderr, "[dspark] CUDA graph capture failed: %s\n", cudaGetErrorString(end_err));
             dspark_free(st);
             return nullptr;
         }
-        if (cudaGraphInstantiate(&st->graph_exec, st->graph, nullptr, nullptr, 0) != cudaSuccess) {
+        if (cudaGraphInstantiate(&st->graph_k_exec[DSPARK_NUM_DRAFT], st->graph_k[DSPARK_NUM_DRAFT], nullptr, nullptr, 0) != cudaSuccess) {
             fprintf(stderr, "[dspark] cudaGraphInstantiate failed\n");
             dspark_free(st);
             return nullptr;
@@ -10962,10 +10971,12 @@ void dspark_free(DSparkState* st) {
     st->batch_sampled_graphs.clear();
     if (st->graph_chained16_exec) cudaGraphExecDestroy(st->graph_chained16_exec);
     if (st->graph_chained16)      cudaGraphDestroy(st->graph_chained16);
-    if (st->graph_sampled_exec)   cudaGraphExecDestroy(st->graph_sampled_exec);
-    if (st->graph_sampled)        cudaGraphDestroy(st->graph_sampled);
-    if (st->graph_exec)           cudaGraphExecDestroy(st->graph_exec);
-    if (st->graph)                cudaGraphDestroy(st->graph);
+    for (uint32_t k = 0u; k <= DSPARK_NUM_DRAFT; ++k) {
+        if (st->graph_sampled_k_exec[k]) cudaGraphExecDestroy(st->graph_sampled_k_exec[k]);
+        if (st->graph_sampled_k[k])      cudaGraphDestroy(st->graph_sampled_k[k]);
+        if (st->graph_k_exec[k])         cudaGraphExecDestroy(st->graph_k_exec[k]);
+        if (st->graph_k[k])              cudaGraphDestroy(st->graph_k[k]);
+    }
 
     if (st->d_mask_embed) cudaFree(st->d_mask_embed);
     if (st->d_final_norm) cudaFree(st->d_final_norm);
@@ -11802,28 +11813,157 @@ __nv_bfloat16* dspark_slot_f_rnn_dev(DSparkState* st, uint32_t slot) {
     return (st && slot < st->max_slots) ? (st->d_f_rnn + (size_t)slot * st->cfg.hidden_size) : nullptr;
 }
 
+bool dspark_draft_block_k(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    uint32_t num_draft,
+    cudaStream_t stream)
+{
+    if (!st || num_draft == 0u || num_draft > DSPARK_NUM_DRAFT) return false;
+    const uint32_t end_pos = (uint32_t)std::max<int64_t>(0, (int64_t)pos + (int64_t)DSPARK_MAX_COMMIT_STRIDE);
+    if (!dspark_ensure_kv_mapped(st, 0u, end_pos, stream)) return false;
+    dspark_set_anchor_pos_kernel<<<1, 32, 0, stream>>>(st->d_params, anchor_token, pos);
+    return dspark_draft_block_k_device(st, num_draft, stream);
+}
+
 bool dspark_draft_block(
     DSparkState* st,
     int32_t anchor_token,
     int32_t pos,
     cudaStream_t stream)
 {
-    if (!st) return false;
-    const uint32_t end_pos = (uint32_t)std::max<int64_t>(0, (int64_t)pos + (int64_t)DSPARK_MAX_COMMIT_STRIDE);
-    if (!dspark_ensure_kv_mapped(st, 0u, end_pos, stream)) return false;
-    dspark_set_anchor_pos_kernel<<<1, 32, 0, stream>>>(st->d_params, anchor_token, pos);
-    return dspark_draft_block_device(st, stream);
+    return dspark_draft_block_k(st, anchor_token, pos, DSPARK_NUM_DRAFT, stream);
+}
+
+bool dspark_draft_block_k_device(
+    DSparkState* st,
+    uint32_t num_draft,
+    cudaStream_t stream)
+{
+    if (!st || num_draft == 0u || num_draft > DSPARK_NUM_DRAFT) return false;
+    if (st->use_cuda_graph) {
+        if (st->graph_k_exec[num_draft]) {
+            return cudaGraphLaunch(st->graph_k_exec[num_draft], stream) == cudaSuccess;
+        }
+        if (stream != nullptr) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                cap_st == cudaStreamCaptureStatusNone) {
+                if (!st->graph_k_warmed[num_draft]) {
+                    const bool ok_warm = enqueue_draft_pipeline(
+                        st, nullptr, false, 0.0f, 0ull, nullptr, stream, nullptr, 1.0f, 0, num_draft);
+                    if (ok_warm) st->graph_k_warmed[num_draft] = true;
+                    return ok_warm;
+                }
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+                    const bool ok_cap = enqueue_draft_pipeline(
+                        st, nullptr, false, 0.0f, 0ull, nullptr, stream, nullptr, 1.0f, 0, num_draft);
+                    const cudaError_t end_err = cudaStreamEndCapture(stream, &st->graph_k[num_draft]);
+                    if (ok_cap && end_err == cudaSuccess && st->graph_k[num_draft] &&
+                        cudaGraphInstantiate(&st->graph_k_exec[num_draft], st->graph_k[num_draft], nullptr, nullptr, 0) == cudaSuccess) {
+                        return cudaGraphLaunch(st->graph_k_exec[num_draft], stream) == cudaSuccess;
+                    }
+                    if (st->graph_k_exec[num_draft]) { cudaGraphExecDestroy(st->graph_k_exec[num_draft]); st->graph_k_exec[num_draft] = nullptr; }
+                    if (st->graph_k[num_draft])      { cudaGraphDestroy(st->graph_k[num_draft]);          st->graph_k[num_draft]      = nullptr; }
+                }
+            }
+        }
+    }
+    return enqueue_draft_pipeline(
+        st, nullptr, false, 0.0f, 0ull, nullptr, stream, nullptr, 1.0f, 0, num_draft);
 }
 
 bool dspark_draft_block_device(
     DSparkState* st,
     cudaStream_t stream)
 {
-    if (!st) return false;
-    if (st->use_cuda_graph && st->graph_exec) {
-        return cudaGraphLaunch(st->graph_exec, stream) == cudaSuccess;
+    return dspark_draft_block_k_device(st, DSPARK_NUM_DRAFT, stream);
+}
+
+bool dspark_warmup_b1_graphs(
+    DSparkState* st,
+    const uint32_t* k_draft_list,
+    uint32_t num_k,
+    bool include_sampled,
+    cudaStream_t stream)
+{
+    if (!st || !stream) return false;
+    if (!st->use_cuda_graph || !k_draft_list || num_k == 0u) return true;
+
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+        cap_st != cudaStreamCaptureStatusNone) {
+        return false;
     }
-    return enqueue_draft_pipeline(st, nullptr, false, 0.0f, 0ull, nullptr, stream);
+
+    if (!dspark_ensure_kv_mapped(st, 0u, DSPARK_MAX_COMMIT_STRIDE, stream)) return false;
+    dspark_set_anchor_pos_kernel<<<1, 32, 0, stream>>>(st->d_params, 0, 0);
+
+    bool staged_sample_cfg = false;
+    for (uint32_t i = 0u; i < num_k; ++i) {
+        const uint32_t k = k_draft_list[i];
+        if (k == 0u || k > DSPARK_NUM_DRAFT) continue;
+
+        if (!st->graph_k_exec[k]) {
+            if (!st->graph_k_warmed[k]) {
+                if (!enqueue_draft_pipeline(st, nullptr, false, 0.0f, 0ull, nullptr, stream,
+                                            nullptr, 1.0f, 0, k)) {
+                    return false;
+                }
+                if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+                st->graph_k_warmed[k] = true;
+            }
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) return false;
+            const bool ok_cap = enqueue_draft_pipeline(st, nullptr, false, 0.0f, 0ull, nullptr, stream,
+                                                       nullptr, 1.0f, 0, k);
+            const cudaError_t end_err = cudaStreamEndCapture(stream, &st->graph_k[k]);
+            if (!ok_cap || end_err != cudaSuccess || !st->graph_k[k] ||
+                cudaGraphInstantiate(&st->graph_k_exec[k], st->graph_k[k], nullptr, nullptr, 0) != cudaSuccess) {
+                if (st->graph_k_exec[k]) { cudaGraphExecDestroy(st->graph_k_exec[k]); st->graph_k_exec[k] = nullptr; }
+                if (st->graph_k[k])      { cudaGraphDestroy(st->graph_k[k]);          st->graph_k[k]      = nullptr; }
+                return false;
+            }
+        }
+
+        if (include_sampled && !st->graph_sampled_k_exec[k]) {
+            if (!staged_sample_cfg) {
+                DSparkDraftSampleCfg wcfg{};
+                wcfg.active         = 1u;
+                wcfg.target_temp    = 0.7f;
+                wcfg.target_top_p   = 0.95f;
+                wcfg.target_min_p   = 0.0f;
+                wcfg.target_top_k   = 20u;
+                wcfg.seed           = 42ull;
+                wcfg.counter        = 0ull;
+                wcfg.draft_tau      = 1.0f;
+                wcfg.slot_tau_slope = 0.02f;
+                wcfg.draft_topk     = 16u;
+                wcfg.apply_presence = 0u;
+                dspark_stage_sample_cfg1_kernel<<<1, 32, 0, stream>>>(dspark_normalize_sample_cfg(wcfg), st->d_sample_cfgs);
+                staged_sample_cfg = true;
+            }
+            if (!st->graph_sampled_k_warmed[k]) {
+                if (!enqueue_draft_pipeline_sampled_b1(st, k, stream)) return false;
+                if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+                st->graph_sampled_k_warmed[k] = true;
+            }
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) return false;
+            const bool ok_cap = enqueue_draft_pipeline_sampled_b1(st, k, stream);
+            const cudaError_t end_err = cudaStreamEndCapture(stream, &st->graph_sampled_k[k]);
+            if (!ok_cap || end_err != cudaSuccess || !st->graph_sampled_k[k] ||
+                cudaGraphInstantiate(&st->graph_sampled_k_exec[k], st->graph_sampled_k[k], nullptr, nullptr, 0) != cudaSuccess) {
+                if (st->graph_sampled_k_exec[k]) { cudaGraphExecDestroy(st->graph_sampled_k_exec[k]); st->graph_sampled_k_exec[k] = nullptr; }
+                if (st->graph_sampled_k[k])      { cudaGraphDestroy(st->graph_sampled_k[k]);          st->graph_sampled_k[k]      = nullptr; }
+                return false;
+            }
+        }
+    }
+
+    dspark_reset_slot(st, 0u, stream);
+    cudaMemsetAsync(st->d_sample_cfgs, 0, sizeof(DSparkDraftSampleCfg), stream);
+    st->draft_dists_dirty = false;
+    return cudaStreamSynchronize(stream) == cudaSuccess;
 }
 
 bool dspark_draft_block_debug(
@@ -11904,14 +12044,15 @@ const DSparkDraftDist* dspark_draft_dists_dev(const DSparkState* st) {
     return st ? st->d_draft_dists : nullptr;
 }
 
-bool dspark_draft_sampled(
+bool dspark_draft_sampled_k(
     DSparkState* st,
     int32_t anchor_token,
     int32_t pos,
+    uint32_t num_draft,
     const DSparkDraftSampleCfg* cfg,
     cudaStream_t stream)
 {
-    if (!st) return false;
+    if (!st || num_draft == 0u || num_draft > DSPARK_NUM_DRAFT) return false;
     const bool env_on = dspark_leviathan_env_cached().enabled;
     const bool is_stoch = env_on && (cfg != nullptr) && dspark_cfg_is_stochastic(*cfg);
     if (!is_stoch) {
@@ -11919,7 +12060,7 @@ bool dspark_draft_sampled(
             dspark_clear_draft_dists_kernel<<<1, 256, 0, stream>>>(st->d_draft_dists, DSPARK_MAX_DRAFT);
             st->draft_dists_dirty = false;
         }
-        return dspark_draft_block(st, anchor_token, pos, stream);
+        return dspark_draft_block_k(st, anchor_token, pos, num_draft, stream);
     }
 
     const uint32_t end_pos = (uint32_t)std::max<int64_t>(0, (int64_t)pos + (int64_t)DSPARK_MAX_COMMIT_STRIDE);
@@ -11934,28 +12075,38 @@ bool dspark_draft_sampled(
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
             cap_st == cudaStreamCaptureStatusNone) {
-            if (st->graph_sampled_exec) {
-                return cudaGraphLaunch(st->graph_sampled_exec, stream) == cudaSuccess;
+            if (st->graph_sampled_k_exec[num_draft]) {
+                return cudaGraphLaunch(st->graph_sampled_k_exec[num_draft], stream) == cudaSuccess;
             }
-            if (!st->graph_sampled_warmed) {
-                const bool ok_warm = enqueue_draft_pipeline_sampled_b1(st, stream);
-                if (ok_warm) st->graph_sampled_warmed = true;
+            if (!st->graph_sampled_k_warmed[num_draft]) {
+                const bool ok_warm = enqueue_draft_pipeline_sampled_b1(st, num_draft, stream);
+                if (ok_warm) st->graph_sampled_k_warmed[num_draft] = true;
                 return ok_warm;
             }
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
-                const bool ok_cap = enqueue_draft_pipeline_sampled_b1(st, stream);
-                const cudaError_t end_err = cudaStreamEndCapture(stream, &st->graph_sampled);
-                if (ok_cap && end_err == cudaSuccess && st->graph_sampled &&
-                    cudaGraphInstantiate(&st->graph_sampled_exec, st->graph_sampled, nullptr, nullptr, 0) == cudaSuccess) {
-                    return cudaGraphLaunch(st->graph_sampled_exec, stream) == cudaSuccess;
+                const bool ok_cap = enqueue_draft_pipeline_sampled_b1(st, num_draft, stream);
+                const cudaError_t end_err = cudaStreamEndCapture(stream, &st->graph_sampled_k[num_draft]);
+                if (ok_cap && end_err == cudaSuccess && st->graph_sampled_k[num_draft] &&
+                    cudaGraphInstantiate(&st->graph_sampled_k_exec[num_draft], st->graph_sampled_k[num_draft], nullptr, nullptr, 0) == cudaSuccess) {
+                    return cudaGraphLaunch(st->graph_sampled_k_exec[num_draft], stream) == cudaSuccess;
                 }
-                if (st->graph_sampled_exec) { cudaGraphExecDestroy(st->graph_sampled_exec); st->graph_sampled_exec = nullptr; }
-                if (st->graph_sampled)      { cudaGraphDestroy(st->graph_sampled);          st->graph_sampled      = nullptr; }
+                if (st->graph_sampled_k_exec[num_draft]) { cudaGraphExecDestroy(st->graph_sampled_k_exec[num_draft]); st->graph_sampled_k_exec[num_draft] = nullptr; }
+                if (st->graph_sampled_k[num_draft])      { cudaGraphDestroy(st->graph_sampled_k[num_draft]);          st->graph_sampled_k[num_draft]      = nullptr; }
             }
         }
     }
 
-    return enqueue_draft_pipeline_sampled_b1(st, stream);
+    return enqueue_draft_pipeline_sampled_b1(st, num_draft, stream);
+}
+
+bool dspark_draft_sampled(
+    DSparkState* st,
+    int32_t anchor_token,
+    int32_t pos,
+    const DSparkDraftSampleCfg* cfg,
+    cudaStream_t stream)
+{
+    return dspark_draft_sampled_k(st, anchor_token, pos, DSPARK_NUM_DRAFT, cfg, stream);
 }
 
 bool dspark_draft_batch_k_sampled_device(

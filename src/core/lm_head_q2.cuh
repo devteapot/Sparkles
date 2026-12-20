@@ -638,7 +638,8 @@ __global__ void __launch_bounds__(256) k_q2_prep_x(
  * - Entire rescaled x_fp16[H] + x_blk_sum[H/32] loaded into dynamic SMEM ONCE at launch.
  * - Each warp reads 16 rows in 100% contiguous 1024B LDG.256 + 512B LDG.128 transactions!
  * - Dual-ILP HFMA2 accumulators + 128-bit uint4 SMEM activation loads; 0 __syncthreads() in loop. */
-static __global__ void __launch_bounds__(128) k_q2_screen_gemv_t1(
+template <int = 0>
+__global__ void __launch_bounds__(128) k_q2_screen_gemv_t1(
     const uint32_t* __restrict__ codes,
     const __half2* __restrict__ meta,
     const __half* __restrict__ x_fp16,
@@ -1162,7 +1163,8 @@ __global__ void __launch_bounds__(128) k_q2_screen_tc(
  * 7. Stage 1B & 1C: Exact 2-Window Candidate Compaction + Secondary Merge
  * ============================================================================ */
 
-static __global__ void __launch_bounds__(256) k_q2_compact_candidates(
+template <int = 0>
+__global__ void __launch_bounds__(256) k_q2_compact_candidates(
     const float* __restrict__ approx_logits,
     const uint32_t* __restrict__ approx_max_u32,
     float* __restrict__ approx_max_out,
@@ -1233,7 +1235,8 @@ static __global__ void __launch_bounds__(256) k_q2_compact_candidates(
     }
 }
 
-static __global__ void __launch_bounds__(256) k_q2_merge_candidates(
+template <int = 0>
+__global__ void __launch_bounds__(256) k_q2_merge_candidates(
     int32_t* __restrict__ cand_ids,
     const int32_t* __restrict__ sec_ids,
     const uint32_t* __restrict__ pri_count,
@@ -1471,7 +1474,8 @@ __device__ __forceinline__ Top2 warp_reduce_top2(Top2 cur) {
     return cur;
 }
 
-static __global__ void __launch_bounds__(256) k_q2_select_top2_and_check(
+template <int = 0>
+__global__ void __launch_bounds__(256) k_q2_select_top2_and_check(
     const int32_t* __restrict__ cand_ids,
     const float* __restrict__ cand_logits,
     const uint32_t* __restrict__ cand_count,
@@ -1673,7 +1677,7 @@ inline cudaError_t launch_lm_head_q2_greedy(
 
     if (T == 1u) {
         const size_t smem_bytes = (size_t)q2.H * sizeof(__half) + (size_t)(q2.H >> 5) * sizeof(float);
-        detail::k_q2_screen_gemv_t1<<<grid_t1, 128, smem_bytes, stream>>>(
+        detail::k_q2_screen_gemv_t1<><<<grid_t1, 128, smem_bytes, stream>>>(
             q2.codes, q2.meta, ws.x_fp16, ws.x_scale, ws.x_blk_sum,
             ws.approx_logits, ws.approx_max_u32,
             q2.V, q2.H, params.output_multiplier);
@@ -1707,7 +1711,7 @@ inline cudaError_t launch_lm_head_q2_greedy(
     const uint32_t compact_max_x = (T <= 4u) ? 48u : ((T <= 16u) ? 24u : 12u);
     const uint32_t compact_need  = (q2.V + 1023u) / 1024u;
     const uint32_t compact_x     = (compact_need < compact_max_x) ? ((compact_need > 0u) ? compact_need : 1u) : compact_max_x;
-    detail::k_q2_compact_candidates<<<dim3(compact_x, T), 256, 0, stream>>>(
+    detail::k_q2_compact_candidates<><<<dim3(compact_x, T), 256, 0, stream>>>(
         ws.approx_logits, ws.approx_max_u32, ws.approx_max,
         ws.cand_ids, ws.sec_ids, ws.pri_count, ws.sec_count,
         T, q2.V, ws.max_candidates, params.margin_lo, params.margin_hi);
@@ -1715,7 +1719,7 @@ inline cudaError_t launch_lm_head_q2_greedy(
     if (err != cudaSuccess) return err;
 
     /* Stage 1C: Merge Secondary Candidates into Primary Buffer + Set Overflow Flags */
-    detail::k_q2_merge_candidates<<<T, 256, 0, stream>>>(
+    detail::k_q2_merge_candidates<><<<T, 256, 0, stream>>>(
         ws.cand_ids, ws.sec_ids, ws.pri_count, ws.sec_count,
         ws.cand_count, ws.overflow_flag, T, ws.max_candidates);
     err = cudaGetLastError();
@@ -1732,7 +1736,7 @@ inline cudaError_t launch_lm_head_q2_greedy(
     if (err != cudaSuccess) return err;
 
     /* Stage 2B: Deterministic Exact Top-1 / Top-2 Selection + Ambiguity / Overflow Check */
-    detail::k_q2_select_top2_and_check<<<T, 256, 0, stream>>>(
+    detail::k_q2_select_top2_and_check<><<<T, 256, 0, stream>>>(
         ws.cand_ids, ws.cand_logits, ws.cand_count, ws.approx_max,
         ws.overflow_flag, ws.fallback_flags,
         out.token_id, out.top1_logit, out.top2_logit,

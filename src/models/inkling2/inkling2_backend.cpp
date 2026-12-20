@@ -68,6 +68,8 @@ public:
         f.push_back(HealthField::make_bool("fused_ragged_prefill", true));
         f.push_back(HealthField::make_string("dense_mode",
             inkling2_dense_mode_name(inkling2_engine_dense_mode(eng_))));
+        f.push_back(HealthField::make_bool("q2_lm_head", inkling2_engine_q2_lm_head_enabled(eng_)));
+        f.push_back(HealthField::make_u64("q2_lm_head_fallbacks", inkling2_engine_q2_lm_head_fallbacks(eng_)));
         f.push_back(HealthField::make_string("vision",
             !inkling2_engine_has_vision(eng_) ? "off" :
             (inkling2_engine_vision_is_fp8(eng_) ? "fp8" : "bf16")));
@@ -368,7 +370,7 @@ static bool parse_inkling2_args(const CommonLoadOptions& common,
     opts = Inkling2RuntimeOptions{};
     opts.max_batch          = std::max(1u, std::min(32u, common.max_batch));
     opts.max_ctx            = common.max_ctx;
-    opts.prefill_chunk      = std::min(2048u, std::max(32u, common.prefill_chunk));
+    opts.prefill_chunk      = std::min(4096u, std::max(32u, common.prefill_chunk));
     opts.paged_kv           = common.paged_kv;
     opts.kv_pool_pages      = common.kv_pool_pages;
     opts.use_cuda_graph     = common.use_cuda_graph;

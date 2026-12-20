@@ -249,7 +249,7 @@ void print_usage(const char* prog) {
         "  --seed <u64>              RNG seed for stochastic sampling (default: 42)\n"
         "  --kv-fp8                  Force Group-32 FP8 KV cache (default: auto from params.json)\n"
         "  --kv-bf16                 Force BF16 KV cache (overrides params.json dsa.fp8_kv_cache)\n"
-        "  --dense-mode <mode>       Dense projection precision: auto|bf16|fp8|nvfp4 (auto: fp8 on Nano)\n"
+        "  --dense-mode <mode>       Dense projection precision: auto|nvfp4|fp8|bf16 (auto: nvfp4 R5 on Nano; fp8/bf16 opt-in)\n"
         "  --experts-nvfp4           On-load GPU NVFP4 quantization of MoE experts\n"
         "  --no-sdsa                 Disable SDSA Top-K sparse attention\n"
         "  --no-mtp                  Disable MTP speculative decoding\n"

@@ -747,7 +747,7 @@ def build_4k_prompt() -> str:
         "Below are archival system ledger entries:\n\n"
     )
     lines = []
-    for i in range(1, 78):
+    for i in range(1, 156):
         lines.append(
             f"[ENTRY {i:04d}] subsystem=storage_ring_{i%11:02d} region=eu-west-{i%4} "
             f"checksum=0x{(i*2654435761) & 0xFFFFFFFF:08x} latency_ms={(i*17)%97}.{i%10} "
@@ -769,7 +769,7 @@ def run_kv_disk_persistence_tests(server_bin: str, model_path: str, disk_dir: Pa
     # Prompts:
     #   (1) short_partial: ~700-token system prompt (< 1024 SWA, >= 512 min, T % 16 != 0 partial tail page!)
     #       saved at the exact system-turn boundary during prefill, restored on cold restart!
-    #   (2) long_4k: ~4214 tokens (> 1024 SWA); periodic 4096 checkpoint spills and restores on cold restart.
+    #   (2) long_8k: ~8400 tokens (> 1024 SWA); periodic 8192 checkpoint spills and restores on cold restart.
     short_sys = build_short_partial_prompt()
     short_msgs = [
         {"role": "system", "content": short_sys},
@@ -820,7 +820,7 @@ def run_kv_disk_persistence_tests(server_bin: str, model_path: str, disk_dir: Pa
             f"Expected short_partial prompt in [512, 1024) with mod16!=0, got {prompt_toks['short_partial']}"
         )
 
-        # 1b. long_4k (~4214 tokens -> periodic 4096 checkpoint + end-of-turn)
+        # 1b. long_8k (~8400 tokens -> periodic 8192 checkpoint + end-of-turn)
         res_l, ttft_l, tot_l = http_post_chat_timed(
             base1,
             {
@@ -901,7 +901,7 @@ def run_kv_disk_persistence_tests(server_bin: str, model_path: str, disk_dir: Pa
             f"Expected short_partial disk hit in [512, 1024) with mod16!=0, got {cached_s2}"
         )
 
-        # 2b. long_4k -> restores 4096-token checkpoint from disk with huge TTFT drop & exact parity!
+        # 2b. long_8k -> restores 8192-token periodic checkpoint from disk with huge TTFT drop & exact parity!
         res_l2, ttft_l2, _ = http_post_chat_timed(
             base2,
             {
@@ -922,7 +922,7 @@ def run_kv_disk_persistence_tests(server_bin: str, model_path: str, disk_dir: Pa
             f"Cold-restart greedy parity MISMATCH for long_4k!\n"
             f"COLD: {cold_outputs['long_4k']!r}\nWARM: {(res_l2['content'], res_l2['reasoning_content'])!r}"
         )
-        assert cached_l2 >= 4096, f"Expected long_4k cached_tokens >= 4096 on Server #2: {res_l2['usage']}"
+        assert cached_l2 >= 8192, f"Expected long_8k cached_tokens >= 8192 on Server #2: {res_l2['usage']}"
 
         h2 = http_get_json(f"{base2}/health")
         hits2 = int(h2.get("kv_disk_hits", 0))
