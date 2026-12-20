@@ -997,19 +997,20 @@ def run_suite(
             validate_tool_call_schema(r_sse["tool_calls"][0], "get_weather", "tokyo")
             assert_no_structural_leak(r_sse["content"], "SSE tool_call content")
 
-            # 8c. Multi-turn role="tool" replay
+            # 8c. Multi-turn (3-4 turn) role="tool" replay + follow-up tool call
+            conv_msgs: list[dict[str, Any]] = [
+                {"role": "user", "content": user_prompt},
+                {"role": "assistant", "content": "", "tool_calls": [tc0]},
+                {
+                    "role": "tool",
+                    "tool_call_id": tc0["id"],
+                    "content": json.dumps({"city": "Tokyo", "temperature_c": 22, "condition": "clear"}),
+                },
+            ]
             r_reply = http_post_json(
                 f"{base}/v1/chat/completions",
                 build_chat_payload(
-                    [
-                        {"role": "user", "content": user_prompt},
-                        {"role": "assistant", "content": "", "tool_calls": [tc0]},
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc0["id"],
-                            "content": json.dumps({"city": "Tokyo", "temperature_c": 22, "condition": "clear"}),
-                        },
-                    ],
+                    conv_msgs,
                     reasoning_effort="low",
                     max_tokens=512,
                     tools=tools_spec,
@@ -1020,10 +1021,53 @@ def run_suite(
             assert "22" in final_text and "tokyo" in final_text.lower(), (
                 f"Tool result not reflected in final reply: {final_text!r}"
             )
+
+            # 8d. Turn 3-4: second chained tool call (Paris) + tool_result replay
+            conv_msgs.append({"role": "assistant", "content": final_text})
+            conv_msgs.append({"role": "user", "content": "Now check Paris in celsius using get_weather."})
+            r_tc2 = http_post_json(
+                f"{base}/v1/chat/completions",
+                build_chat_payload(
+                    conv_msgs,
+                    reasoning_effort="low",
+                    max_tokens=512,
+                    tools=tools_spec,
+                    tool_choice="auto",
+                ),
+            )
+            ch2 = r_tc2["choices"][0]
+            assert ch2.get("finish_reason") == "tool_calls", f"Turn-3 expected finish_reason=='tool_calls': {ch2}"
+            tcs2 = ch2["message"].get("tool_calls") or []
+            assert len(tcs2) >= 1, f"Turn-3 missing tool_calls: {ch2}"
+            tc1 = tcs2[0]
+            args_obj2 = validate_tool_call_schema(tc1, "get_weather", "paris")
+            assert_no_structural_leak(ch2["message"].get("content") or "", "turn-3 tool_call content")
+
+            conv_msgs.append({"role": "assistant", "content": "", "tool_calls": [tc1]})
+            conv_msgs.append({
+                "role": "tool",
+                "tool_call_id": tc1["id"],
+                "content": json.dumps({"city": "Paris", "temperature_c": 18, "condition": "cloudy"}),
+            })
+            r_reply2 = http_post_json(
+                f"{base}/v1/chat/completions",
+                build_chat_payload(
+                    conv_msgs,
+                    reasoning_effort="low",
+                    max_tokens=512,
+                    tools=tools_spec,
+                ),
+            )
+            final_text2 = r_reply2["choices"][0]["message"].get("content") or ""
+            assert_no_structural_leak(final_text2, "turn-4 tool replay content")
+            assert "18" in final_text2 and "paris" in final_text2.lower(), (
+                f"Turn-4 tool result not reflected in reply: {final_text2!r}"
+            )
             return {
                 "tool_name": tc0["function"]["name"],
                 "tool_args": args_obj,
-                "final_reply_preview": final_text.strip()[:100],
+                "turn3_tool_args": args_obj2,
+                "final_reply_preview": final_text2.strip()[:100],
             }
 
         runner.run("atem_tool_calling_schema_and_replay", t_tool_calling)
