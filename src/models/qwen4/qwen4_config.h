@@ -443,6 +443,7 @@ bool     qwen4_engine_has_dspark16(const Qwen4Engine* eng);
 bool     qwen4_engine_has_moe_int3(const Qwen4Engine* eng);
 int      qwen4_engine_ple_fmt(const Qwen4Engine* eng);
 bool     qwen4_engine_has_lm_head_pca32(const Qwen4Engine* eng);
+int      qwen4_engine_think_topk_mode(const Qwen4Engine* eng);
 void     qwen4_engine_set_decode_think_phase(Qwen4Engine* eng, bool in_think, int32_t spec_stop_token_id = -1);
 bool     qwen4_engine_rewind_slot_to_pos(Qwen4Engine* eng, uint32_t sess, uint32_t target_pos);
 bool     qwen4_engine_has_batch_dflash2(const Qwen4Engine* eng);

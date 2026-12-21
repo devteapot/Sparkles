@@ -3566,10 +3566,12 @@ struct SparklesScheduler::Impl {
                     const bool ran_df           = used_block_spec || used_suffix_spec;
                     const bool used_solo_mtp    = (!ran_df && sl.mtp_valid && caps.has_mtp);
                     apply_slot_steering(sl);
+                    const bool trunc_at_think_close = backend->needs_think_phase_truncation();
                     const bool step_in_think = ar.in_think;
-                    const int32_t spec_stop_tok = (step_in_think && cfg.think_close_id >= 0)
-                                                      ? cfg.think_close_id
-                                                      : -1;
+                    const int32_t spec_stop_tok =
+                        (trunc_at_think_close && step_in_think && cfg.think_close_id >= 0)
+                            ? cfg.think_close_id
+                            : -1;
                     backend->set_decode_think_phase(step_in_think, spec_stop_tok);
                     if (!backend->spec_step_slot0_ex(
                             ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
@@ -3578,10 +3580,10 @@ struct SparklesScheduler::Impl {
                         finish_slot_request(sl, "error", false);
                         return true;
                     }
-                    /* If this step ran in <think> phase and the backend emitted past </think>,
-                     * transactionally rewind & truncate inclusively at </think> so the very next
-                     * cycle runs in Top-8 mode with 100% KV parity. */
-                    if (step_in_think && emitted.size() > 1u) {
+                    /* If this step ran in <think> phase on a backend that switches compute/routing
+                     * across </think> and the backend emitted past </think>, transactionally rewind
+                     * & truncate inclusively at </think> so the next cycle runs with 100% KV parity. */
+                    if (trunc_at_think_close && step_in_think && emitted.size() > 1u) {
                         const uint32_t trunc_len = find_think_close_trunc_len(
                             ar, emitted.data(), (uint32_t)emitted.size());
                         if (trunc_len < emitted.size() &&
@@ -3747,9 +3749,11 @@ struct SparklesScheduler::Impl {
                         if (!ar.in_think) all_in_think = false;
                         apply_slot_steering(sl);
                     }
-                    const int32_t spec_stop_tok = (all_in_think && cfg.think_close_id >= 0)
-                                                      ? cfg.think_close_id
-                                                      : -1;
+                    const bool trunc_at_think_close = backend->needs_think_phase_truncation();
+                    const int32_t spec_stop_tok =
+                        (trunc_at_think_close && all_in_think && cfg.think_close_id >= 0)
+                            ? cfg.think_close_id
+                            : -1;
                     backend->set_decode_think_phase(all_in_think, spec_stop_tok);
 
                     BatchSpecResult sres{};
@@ -3765,7 +3769,7 @@ struct SparklesScheduler::Impl {
                         return true;
                     }
 
-                    if (all_in_think && cfg.think_close_id >= 0) {
+                    if (trunc_at_think_close && all_in_think && cfg.think_close_id >= 0) {
                         for (uint32_t i = 0u; i < B; ++i) {
                             Slot& sl = slots[active_slots[i]];
                             ActiveRequest& ar = *sl.req;
@@ -3947,9 +3951,11 @@ struct SparklesScheduler::Impl {
                         if (!sl.req->in_think) all_in_think = false;
                         apply_slot_steering(sl);
                     }
-                    const int32_t spec_stop_tok = (all_in_think && cfg.think_close_id >= 0)
-                                                      ? cfg.think_close_id
-                                                      : -1;
+                    const bool trunc_at_think_close = backend->needs_think_phase_truncation();
+                    const int32_t spec_stop_tok =
+                        (trunc_at_think_close && all_in_think && cfg.think_close_id >= 0)
+                            ? cfg.think_close_id
+                            : -1;
                     backend->set_decode_think_phase(all_in_think, spec_stop_tok);
 
                     BatchSpecResult sres{};
@@ -3967,7 +3973,7 @@ struct SparklesScheduler::Impl {
                         return true;
                     }
 
-                    if (all_in_think && cfg.think_close_id >= 0) {
+                    if (trunc_at_think_close && all_in_think && cfg.think_close_id >= 0) {
                         for (uint32_t i = 0u; i < B; ++i) {
                             Slot& sl = slots[active_slots[i]];
                             ActiveRequest& ar = *sl.req;
