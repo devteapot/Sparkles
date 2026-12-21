@@ -26,6 +26,15 @@ struct Nvfp4Act2TermView {
     uint32_t K         = 0u;
 };
 
+/* Pre-quantized 1-term NVFP4 activation view for dense [M, K] (K % 128 == 0). */
+struct Nvfp4Act1TermView {
+    uint8_t* x_q_hi    = nullptr; /* [M, K/2] packed E2M1 primary term (256B aligned) */
+    uint2*   x_sf_1t_T = nullptr; /* [K/128, M] transposed uint2: {hi0..3, hi4..7} */
+    float*   x_scale2  = nullptr; /* [M] per-token FP32 dynamic scale = tok_amax / (448 * 6) */
+    uint32_t M         = 0u;
+    uint32_t K         = 0u;
+};
+
 /* Scratch & pre-transposed weight-scale sizing helpers. */
 size_t nvfp4_2term_moe_scratch_bytes(uint32_t M, uint32_t top_k, uint32_t E, uint32_t H, uint32_t I);
 size_t nvfp4_2term_dense_wsf_T_bytes(uint32_t N, uint32_t K);
@@ -47,6 +56,11 @@ bool launch_quant_bf16_to_nvfp4_2term(
 bool launch_quant_f16_to_nvfp4_2term(
     const __half*           d_X,
     const Nvfp4Act2TermView& dst,
+    cudaStream_t            stream);
+
+bool launch_quant_f16_to_nvfp4_1term(
+    const __half*           d_X,
+    const Nvfp4Act1TermView& dst,
     cudaStream_t            stream);
 
 /* Fused 1-pass GDN Out-RMSNorm + Z-Gate + 2-Term NVFP4 Quant for L2-resident 256-tok strips (Hv=32, Dl=128). */
@@ -97,6 +111,37 @@ bool launch_nvfp4_dense_prefill_2term_prequant(
 bool launch_nvfp4_dense_prefill_2term_bf16(
     const __nv_bfloat16*    d_X,
     const Nvfp4Act2TermView& act_scratch,
+    const uint8_t*          d_w_data,
+    const uint8_t*          d_w_block_scales,
+    const uint2*            d_pretransposed_wsf_T,
+    float                   alpha_scale,
+    __nv_bfloat16*          d_Y_bf16,
+    uint32_t                N,
+    uint32_t                K,
+    uint32_t*               d_bm_done,
+    bool                    discard_x_l2,
+    uint32_t                force_bn,
+    cudaStream_t            stream);
+
+/* Dense 1-term NVFP4 OMMA.SF.16864 Early-TMA GEMM (Y[M, N] BF16 = X[M, K] @ W[N, K]^T). */
+bool launch_nvfp4_dense_prefill_1term_prequant(
+    const Nvfp4Act1TermView& act,
+    const uint8_t*          d_w_data,
+    const uint8_t*          d_w_block_scales,
+    const uint2*            d_pretransposed_wsf_T,
+    float                   alpha_scale,
+    __nv_bfloat16*          d_Y_bf16,
+    uint32_t                N,
+    uint32_t                K,
+    uint32_t*               d_bm_done,
+    bool                    discard_x_l2,
+    uint32_t                force_bn,
+    cudaStream_t            stream);
+
+/* Convenience PDL-chained BF16 -> 1-Term Quant + Early-TMA Dense 1-Term NVFP4 GEMM. */
+bool launch_nvfp4_dense_prefill_1term_bf16(
+    const __nv_bfloat16*    d_X,
+    const Nvfp4Act1TermView& act_scratch,
     const uint8_t*          d_w_data,
     const uint8_t*          d_w_block_scales,
     const uint2*            d_pretransposed_wsf_T,

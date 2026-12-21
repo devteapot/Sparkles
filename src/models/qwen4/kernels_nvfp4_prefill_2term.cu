@@ -253,6 +253,146 @@ static __global__ void __launch_bounds__(NT) k_quant_f16_to_nvfp4_2term(
     }
 }
 
+/* Row-wise FP16 -> 1-term NVFP4 activation quantizer (QSA o_proj: d_attn_o [M, 4096] FP16). */
+template <uint32_t NT>
+static __global__ void __launch_bounds__(NT) k_quant_f16_to_nvfp4_1term(
+    const __half* __restrict__ X,
+    uint8_t* __restrict__ X_q_hi,
+    uint2* __restrict__ X_sf_1t_T,
+    float* __restrict__ X_scale2,
+    uint32_t M,
+    uint32_t K)
+{
+    static constexpr uint32_t NWARPS = NT >> 5;
+    const uint32_t tok = blockIdx.x;
+    if (tok >= M) return;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t n_blk16 = K >> 4;
+    const __half*  x_row   = X + static_cast<size_t>(tok) * K;
+    __shared__ float s_wmax[NWARPS];
+
+    if (n_blk16 <= NT) {
+        const bool active = (tid < n_blk16);
+        float2 f0{}, f1{}, f2{}, f3{}, f4{}, f5{}, f6{}, f7{};
+        float bmax_hi = 0.0f;
+        if (active) {
+            const uint4* src = reinterpret_cast<const uint4*>(x_row + static_cast<size_t>(tid) * 16u);
+            const uint4 u0 = src[0], u1 = src[1];
+            f0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.x));
+            f1 = __half22float2(*reinterpret_cast<const __half2*>(&u0.y));
+            f2 = __half22float2(*reinterpret_cast<const __half2*>(&u0.z));
+            f3 = __half22float2(*reinterpret_cast<const __half2*>(&u0.w));
+            f4 = __half22float2(*reinterpret_cast<const __half2*>(&u1.x));
+            f5 = __half22float2(*reinterpret_cast<const __half2*>(&u1.y));
+            f6 = __half22float2(*reinterpret_cast<const __half2*>(&u1.z));
+            f7 = __half22float2(*reinterpret_cast<const __half2*>(&u1.w));
+            bmax_hi = fmaxf(
+                fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+                      fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)))),
+                fmaxf(fmaxf(fmaxf(fabsf(f4.x), fabsf(f4.y)), fmaxf(fabsf(f5.x), fabsf(f5.y))),
+                      fmaxf(fmaxf(fabsf(f6.x), fabsf(f6.y)), fmaxf(fabsf(f7.x), fabsf(f7.y)))));
+        }
+        const float wmax = warp_max(bmax_hi);
+        if ((tid & 31u) == 0u) s_wmax[tid >> 5] = wmax;
+        __syncthreads();
+        float tok_amax = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < NWARPS; ++w) tok_amax = fmaxf(tok_amax, s_wmax[w]);
+
+        const float x_scale2     = (tok_amax > 0.0f) ? (tok_amax * (1.0f / (448.0f * 6.0f))) : 1.0f;
+        const float inv_xs2_div6 = (tok_amax > 0.0f) ? (448.0f * fast_rcp_f32(tok_amax)) : 0.0f;
+        if (tid == 0u) X_scale2[tok] = x_scale2;
+
+        uint8_t sf_hi = 0u;
+        if (active) {
+            uint2 qh;
+            nv4::detail::quant_block16_1term_f32_regs(
+                f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y,
+                f4.x, f4.y, f5.x, f5.y, f6.x, f6.y, f7.x, f7.y,
+                bmax_hi, x_scale2, inv_xs2_div6, qh, sf_hi);
+            const size_t q_off = static_cast<size_t>(tok) * (K >> 1) + static_cast<size_t>(tid) * 8u;
+            *reinterpret_cast<uint2*>(X_q_hi + q_off) = qh;
+        }
+
+        const uint32_t hi_u = static_cast<uint32_t>(sf_hi);
+        const uint32_t h01  = hi_u | (__shfl_xor_sync(0xffffffffu, hi_u, 1) << 8);
+        const uint32_t h03  = h01  | (__shfl_xor_sync(0xffffffffu, h01,  2) << 16);
+        const uint32_t h47  = __shfl_xor_sync(0xffffffffu, h03, 4);
+        if (active && (tid & 7u) == 0u) {
+            const uint32_t k128 = tid >> 3;
+            X_sf_1t_T[static_cast<size_t>(k128) * M + tok] = make_uint2(h03, h47);
+        }
+    } else {
+        float tmax = 0.0f;
+        for (uint32_t b = tid; b < n_blk16; b += NT) {
+            const uint4* src = reinterpret_cast<const uint4*>(x_row + static_cast<size_t>(b) * 16u);
+            const uint4 u0 = src[0], u1 = src[1];
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u0.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u0.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u0.w));
+            const float2 f4 = __half22float2(*reinterpret_cast<const __half2*>(&u1.x));
+            const float2 f5 = __half22float2(*reinterpret_cast<const __half2*>(&u1.y));
+            const float2 f6 = __half22float2(*reinterpret_cast<const __half2*>(&u1.z));
+            const float2 f7 = __half22float2(*reinterpret_cast<const __half2*>(&u1.w));
+            const float bm = fmaxf(
+                fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+                      fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)))),
+                fmaxf(fmaxf(fmaxf(fabsf(f4.x), fabsf(f4.y)), fmaxf(fabsf(f5.x), fabsf(f5.y))),
+                      fmaxf(fmaxf(fabsf(f6.x), fabsf(f6.y)), fmaxf(fabsf(f7.x), fabsf(f7.y)))));
+            tmax = fmaxf(tmax, bm);
+        }
+        const float wmax = warp_max(tmax);
+        if ((tid & 31u) == 0u) s_wmax[tid >> 5] = wmax;
+        __syncthreads();
+        float tok_amax = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < NWARPS; ++w) tok_amax = fmaxf(tok_amax, s_wmax[w]);
+
+        const float x_scale2     = (tok_amax > 0.0f) ? (tok_amax * (1.0f / (448.0f * 6.0f))) : 1.0f;
+        const float inv_xs2_div6 = (tok_amax > 0.0f) ? (448.0f * fast_rcp_f32(tok_amax)) : 0.0f;
+        if (tid == 0u) X_scale2[tok] = x_scale2;
+
+        const uint32_t n_blk16_aligned = (n_blk16 + NT - 1u) & ~(NT - 1u);
+        for (uint32_t b = tid; b < n_blk16_aligned; b += NT) {
+            const bool active = (b < n_blk16);
+            uint8_t sf_hi = 0u;
+            if (active) {
+                const uint4* src = reinterpret_cast<const uint4*>(x_row + static_cast<size_t>(b) * 16u);
+                const uint4 u0 = src[0], u1 = src[1];
+                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.x));
+                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u0.y));
+                const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u0.z));
+                const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u0.w));
+                const float2 f4 = __half22float2(*reinterpret_cast<const __half2*>(&u1.x));
+                const float2 f5 = __half22float2(*reinterpret_cast<const __half2*>(&u1.y));
+                const float2 f6 = __half22float2(*reinterpret_cast<const __half2*>(&u1.z));
+                const float2 f7 = __half22float2(*reinterpret_cast<const __half2*>(&u1.w));
+                const float bmax_hi = fmaxf(
+                    fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+                          fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)))),
+                    fmaxf(fmaxf(fmaxf(fabsf(f4.x), fabsf(f4.y)), fmaxf(fabsf(f5.x), fabsf(f5.y))),
+                          fmaxf(fmaxf(fabsf(f6.x), fabsf(f6.y)), fmaxf(fabsf(f7.x), fabsf(f7.y)))));
+                uint2 qh;
+                nv4::detail::quant_block16_1term_f32_regs(
+                    f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y,
+                    f4.x, f4.y, f5.x, f5.y, f6.x, f6.y, f7.x, f7.y,
+                    bmax_hi, x_scale2, inv_xs2_div6, qh, sf_hi);
+                const size_t q_off = static_cast<size_t>(tok) * (K >> 1) + static_cast<size_t>(b) * 8u;
+                *reinterpret_cast<uint2*>(X_q_hi + q_off) = qh;
+            }
+            const uint32_t hi_u = static_cast<uint32_t>(sf_hi);
+            const uint32_t h01  = hi_u | (__shfl_xor_sync(0xffffffffu, hi_u, 1) << 8);
+            const uint32_t h03  = h01  | (__shfl_xor_sync(0xffffffffu, h01,  2) << 16);
+            const uint32_t h47  = __shfl_xor_sync(0xffffffffu, h03, 4);
+            if (active && (tid & 7u) == 0u) {
+                const uint32_t k128 = b >> 3;
+                X_sf_1t_T[static_cast<size_t>(k128) * M + tok] = make_uint2(h03, h47);
+            }
+        }
+    }
+}
+
 /* Fused 1-pass GDN Out-RMSNorm + Z-Gate + 2-Term NVFP4 Quantizer (Hv=32, Dl=128 -> K=4096).
  * Each warp owns 4 heads (= 4 k128 slabs); each group of 4 lanes owns 1 block-16 (4 elems/lane).
  * Eliminates BF16 DRAM bounce & discards dead L2 lines of lin_o_strip and z_raw! */
@@ -986,6 +1126,119 @@ bool launch_nvfp4_dense_prefill_2term_bf16(
         d_X, to_core_act(act_scratch), wv, epi, cfg, stream) == cudaSuccess;
 }
 
+static inline nv4::QuantizedAct1TermView to_core_act_1term(const Nvfp4Act1TermView& v) {
+    nv4::QuantizedAct1TermView out{};
+    out.x_q_hi     = v.x_q_hi;
+    out.x_sf_1t_T  = v.x_sf_1t_T;
+    out.x_sf_1t_rm = nullptr;
+    out.x_scale2   = v.x_scale2;
+    out.M          = v.M;
+    out.K          = v.K;
+    return out;
+}
+
+bool launch_quant_f16_to_nvfp4_1term(
+    const __half*           d_X,
+    const Nvfp4Act1TermView& dst,
+    cudaStream_t            stream)
+{
+    if (!d_X || !dst.x_q_hi || !dst.x_sf_1t_T || !dst.x_scale2 ||
+        dst.M == 0u || dst.K == 0u || (dst.K & 127u) != 0u) {
+        return false;
+    }
+    const uint32_t n_blk16 = dst.K >> 4;
+    if (n_blk16 <= 128u) {
+        k_quant_f16_to_nvfp4_1term<128u><<<dst.M, 128u, 0, stream>>>(
+            d_X, dst.x_q_hi, dst.x_sf_1t_T, dst.x_scale2, dst.M, dst.K);
+    } else if (n_blk16 <= 192u) {
+        k_quant_f16_to_nvfp4_1term<192u><<<dst.M, 192u, 0, stream>>>(
+            d_X, dst.x_q_hi, dst.x_sf_1t_T, dst.x_scale2, dst.M, dst.K);
+    } else {
+        k_quant_f16_to_nvfp4_1term<256u><<<dst.M, 256u, 0, stream>>>(
+            d_X, dst.x_q_hi, dst.x_sf_1t_T, dst.x_scale2, dst.M, dst.K);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_nvfp4_dense_prefill_1term_prequant(
+    const Nvfp4Act1TermView& act,
+    const uint8_t*          d_w_data,
+    const uint8_t*          d_w_block_scales,
+    const uint2*            d_pretransposed_wsf_T,
+    float                   alpha_scale,
+    __nv_bfloat16*          d_Y_bf16,
+    uint32_t                N,
+    uint32_t                K,
+    uint32_t*               d_bm_done,
+    bool                    discard_x_l2,
+    uint32_t                force_bn,
+    cudaStream_t            stream)
+{
+    nv4::DenseNvfp4WeightView wv{};
+    wv.w_data              = d_w_data;
+    wv.w_scale             = d_w_block_scales;
+    wv.pretransposed_wsf_T = d_pretransposed_wsf_T;
+    wv.row_scale           = nullptr;
+    wv.alpha_scale         = alpha_scale;
+    wv.N                   = N;
+    wv.K                   = K;
+
+    nv4::EpilogueStoreBf16 epi{};
+    epi.Y = d_Y_bf16;
+
+    nv4::DensePrefillConfig cfg{};
+    cfg.d_wsf_T_scratch = nullptr;
+    cfg.d_bn_done       = d_bm_done;
+    cfg.force_bn        = force_bn;
+    cfg.enable_pdl      = true;
+    cfg.discard_x_l2    = discard_x_l2;
+    cfg.streaming_store = false;
+
+    return nv4::launch_nvfp4_dense_prefill_1term<
+        nv4::WeightScaleLayout::Swizzled128x4, nv4::EpilogueStoreBf16>(
+        to_core_act_1term(act), wv, epi, cfg, stream) == cudaSuccess;
+}
+
+bool launch_nvfp4_dense_prefill_1term_bf16(
+    const __nv_bfloat16*    d_X,
+    const Nvfp4Act1TermView& act_scratch,
+    const uint8_t*          d_w_data,
+    const uint8_t*          d_w_block_scales,
+    const uint2*            d_pretransposed_wsf_T,
+    float                   alpha_scale,
+    __nv_bfloat16*          d_Y_bf16,
+    uint32_t                N,
+    uint32_t                K,
+    uint32_t*               d_bm_done,
+    bool                    discard_x_l2,
+    uint32_t                force_bn,
+    cudaStream_t            stream)
+{
+    nv4::DenseNvfp4WeightView wv{};
+    wv.w_data              = d_w_data;
+    wv.w_scale             = d_w_block_scales;
+    wv.pretransposed_wsf_T = d_pretransposed_wsf_T;
+    wv.row_scale           = nullptr;
+    wv.alpha_scale         = alpha_scale;
+    wv.N                   = N;
+    wv.K                   = K;
+
+    nv4::EpilogueStoreBf16 epi{};
+    epi.Y = d_Y_bf16;
+
+    nv4::DensePrefillConfig cfg{};
+    cfg.d_wsf_T_scratch = nullptr;
+    cfg.d_bn_done       = d_bm_done;
+    cfg.force_bn        = force_bn;
+    cfg.enable_pdl      = true;
+    cfg.discard_x_l2    = discard_x_l2;
+    cfg.streaming_store = false;
+
+    return nv4::launch_nvfp4_dense_prefill_1term<
+        nv4::WeightScaleLayout::Swizzled128x4, nv4::EpilogueStoreBf16>(
+        d_X, to_core_act_1term(act_scratch), wv, epi, cfg, stream) == cudaSuccess;
+}
+
 static inline int moe_1term_mode_env() {
     static const int val = []() -> int {
         const char* v = std::getenv("SPARKLES_MOE_1TERM_MODE");
@@ -1029,6 +1282,28 @@ static inline uint32_t moe_1term_end_layer_env() {
         char* end = nullptr;
         const long p = std::strtol(v, &end, 10);
         if (end == v || p < 0) return 38u;
+        return static_cast<uint32_t>(p);
+    }();
+    return val;
+}
+
+static inline bool moe_down_bn256_env() {
+    static const bool val = []() -> bool {
+        const char* v = std::getenv("SPARKLES_MOE_DOWN_BN256");
+        if (!v || v[0] == '\0') return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+               std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0;
+    }();
+    return val;
+}
+
+static inline uint32_t moe_down_bm_env() {
+    static const uint32_t val = []() -> uint32_t {
+        const char* v = std::getenv("SPARKLES_MOE_DOWN_BM");
+        if (!v || v[0] == '\0') return 0u;
+        char* end = nullptr;
+        const long p = std::strtol(v, &end, 10);
+        if (end == v || (p != 64 && p != 128)) return 0u;
         return static_cast<uint32_t>(p);
     }();
     return val;
@@ -1096,7 +1371,7 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
                               (layer_idx >= ot_start) && (layer_idx <= ot_end);
 
     nv4::MoeLaunchConfig cfg{};
-    cfg.force_bm           = 0u;     /* Adaptive BM=64 (<2560 toks @ E=256,k=8) vs BM=128 (>=2560 toks) */
+    cfg.force_bm           = moe_down_bm_env(); /* 0=adaptive BM=64/128; SPARKLES_MOE_DOWN_BM={64,128} overrides */
     cfg.mid_scale2         = 0.125f; /* Range [-336, 336] with fine residual precision */
     cfg.enable_pdl         = true;
     cfg.discard_l2         = true;
@@ -1107,6 +1382,7 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     cfg.out_acc_hband_cols = &acc_hband_cols;
     cfg.one_term_gate_up   = use_1t;
     cfg.one_term_down      = use_1t && (ot_mode >= 2);
+    cfg.down_bn256         = moe_down_bn256_env();
 
     const bool ok = nv4::launch_nvfp4_moe_prefill_2term<
         nv4::MoeGateUpLayout::Split,

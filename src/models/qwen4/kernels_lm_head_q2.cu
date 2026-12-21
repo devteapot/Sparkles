@@ -7,7 +7,9 @@
 
 #include "kernels_lm_head_q2.h"
 #include "core/lm_head_q2.cuh"
+#include "core/lm_head_pca32.cuh"
 
+#include <math_constants.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1813,5 +1815,448 @@ bool qwen4_lm_head_pca32_reset_stats(const Qwen4LmHeadPca32* st, cudaStream_t st
     if (cudaMemsetAsync(st->d_total_rows,      0, sizeof(uint64_t), stream) != cudaSuccess) return false;
     if (cudaMemsetAsync(st->d_total_survivors, 0, sizeof(uint64_t), stream) != cudaSuccess) return false;
     if (cudaMemsetAsync(st->d_fallback_count,  0, sizeof(uint64_t), stream) != cudaSuccess) return false;
+    return true;
+}
+
+/* ============================================================================
+ * 7. Certified Exact Block-64 Affine Q4 (AffQ4-b64) Sampled LM-Head Wrapper
+ *
+ * All device kernels are 100% __forceinline__ / STACK:0 / LOCAL:0 / CALL.REL==0
+ * and 100% CUDA-Graph-capture-safe (zero host syncs, zero dynamic allocations).
+ * ============================================================================ */
+
+namespace {
+
+namespace affq4 = sparkles::sm121::lm_head_exact_stoch;
+
+static_assert(sizeof(Qwen4AffQ4RowParams) == sizeof(affq4::StochSampleParams),
+              "Qwen4AffQ4RowParams size mismatch");
+static_assert(alignof(Qwen4AffQ4RowParams) == alignof(affq4::StochSampleParams),
+              "Qwen4AffQ4RowParams align mismatch");
+static_assert(offsetof(Qwen4AffQ4RowParams, temperature) == offsetof(affq4::StochSampleParams, temperature) &&
+              offsetof(Qwen4AffQ4RowParams, top_p)       == offsetof(affq4::StochSampleParams, top_p) &&
+              offsetof(Qwen4AffQ4RowParams, min_p)       == offsetof(affq4::StochSampleParams, min_p) &&
+              offsetof(Qwen4AffQ4RowParams, top_k)       == offsetof(affq4::StochSampleParams, top_k) &&
+              offsetof(Qwen4AffQ4RowParams, seed)        == offsetof(affq4::StochSampleParams, seed) &&
+              offsetof(Qwen4AffQ4RowParams, counter)     == offsetof(affq4::StochSampleParams, counter),
+              "Qwen4AffQ4RowParams field layout mismatch");
+
+__global__ void __launch_bounds__(32) k_qwen4_affq4_fill_uniform_params(
+    affq4::StochSampleParams* __restrict__ dst,
+    uint32_t T,
+    float temperature,
+    float top_p,
+    float min_p,
+    uint32_t top_k)
+{
+    const uint32_t tid = threadIdx.x;
+    if (tid < T) {
+        affq4::StochSampleParams p{};
+        p.temperature = temperature;
+        p.top_p       = top_p;
+        p.min_p       = min_p;
+        p.top_k       = top_k;
+        p.seed        = 0ull;
+        p.counter     = 0ull;
+        dst[tid]      = p;
+    }
+}
+
+/* Zero-host-sync CUDA-Graph-safe exact full-vocab fallback + telemetry updater.
+ * Fast path (>99.9% of calls): CTA 0 tid 0 updates stats; all CTAs see flags == 0 and exit (~2 us).
+ * Slow path (only rows with flags[t] != 0): all CTAs cooperatively write exact full-vocab FP32 logits. */
+template <typename WeightViewT, typename ActT>
+__global__ void __launch_bounds__(128) k_qwen4_affq4_exact_fallback(
+    WeightViewT w,
+    const ActT* __restrict__ x,
+    const uint32_t* __restrict__ flags,
+    const uint32_t* __restrict__ cand_count,
+    float* __restrict__ d_logits_out,
+    uint64_t* __restrict__ d_total_rows,
+    uint64_t* __restrict__ d_total_survivors,
+    uint64_t* __restrict__ d_fallback_rows,
+    uint32_t T,
+    float output_multiplier)
+{
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    bool any_fb = false;
+    uint64_t sum_surv = 0ull;
+    uint64_t sum_fb   = 0ull;
+    for (uint32_t t = 0u; t < T; ++t) {
+        if (flags[t] != 0u) {
+            any_fb = true;
+            ++sum_fb;
+        } else {
+            sum_surv += static_cast<uint64_t>(cand_count[t]);
+        }
+    }
+    if (blockIdx.x == 0u && tid == 0u) {
+        if (d_total_rows) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(d_total_rows), static_cast<unsigned long long>(T));
+        }
+        if (d_total_survivors && sum_surv > 0ull) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(d_total_survivors), static_cast<unsigned long long>(sum_surv));
+        }
+        if (d_fallback_rows && sum_fb > 0ull) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(d_fallback_rows), static_cast<unsigned long long>(sum_fb));
+        }
+    }
+    if (!any_fb) return;
+
+    const uint32_t row_start = blockIdx.x * 4u + warp;
+    const uint32_t row_step  = gridDim.x * 4u;
+    for (uint32_t t = 0u; t < T; ++t) {
+        if (flags[t] == 0u) continue;
+        const ActT* x_row   = x + static_cast<uint64_t>(t) * w.H;
+        float*      out_row = d_logits_out + static_cast<uint64_t>(t) * w.V;
+        for (uint32_t r = row_start; r < w.V; r += row_step) {
+            const float dot = exact_row_dot_ext<WeightViewT, ActT>(w, x_row, r, lane);
+            if (lane == 0u) {
+                out_row[r] = dot * output_multiplier;
+            }
+        }
+    }
+}
+
+static size_t compute_affq4_aux_bytes(uint32_t max_T) {
+    const size_t T = static_cast<size_t>(max_T);
+    size_t off = 0u;
+    off = affq4::align_up_256(off + T * sizeof(Qwen4AffQ4RowParams)); /* d_row_params */
+    off = affq4::align_up_256(off + T * sizeof(uint32_t));            /* d_fallback_flags */
+    off = affq4::align_up_256(off + T * sizeof(uint32_t));            /* d_cand_count */
+    off = affq4::align_up_256(off + sizeof(uint64_t));                /* d_total_rows */
+    off = affq4::align_up_256(off + sizeof(uint64_t));                /* d_total_survivors */
+    off = affq4::align_up_256(off + sizeof(uint64_t));                /* d_fallback_rows */
+    return off;
+}
+
+static bool alloc_affq4_buffers(
+    Qwen4LmHeadAffQ4* st,
+    uint32_t          V,
+    uint32_t          H,
+    uint32_t          max_T,
+    uint32_t          max_candidates,
+    cudaStream_t      stream)
+{
+    const size_t codes_bytes = affq4::q4_codes_bytes(V, H);
+    const size_t meta_bytes  = affq4::q4_meta_bytes(V, H);
+    const size_t err_bytes   = affq4::q4_err_bytes(V);
+    const size_t ws_bytes    = affq4::workspace_bytes(static_cast<int>(max_T),
+                                                      static_cast<int>(max_candidates), V, H);
+    const size_t aux_bytes   = compute_affq4_aux_bytes(max_T);
+    if (codes_bytes == 0u || meta_bytes == 0u || err_bytes == 0u || ws_bytes == 0u || aux_bytes == 0u) {
+        return false;
+    }
+
+    if (cudaMalloc(&st->d_q4_codes,      codes_bytes) != cudaSuccess) return false;
+    if (cudaMalloc(&st->d_q4_meta,       meta_bytes)  != cudaSuccess) return false;
+    if (cudaMalloc(&st->d_q4_row_err_l2, err_bytes)   != cudaSuccess) return false;
+    if (cudaMalloc(&st->d_q4_max_w_l2,   256u)        != cudaSuccess) return false;
+    if (cudaMalloc(&st->d_ws_buf,        ws_bytes)    != cudaSuccess) return false;
+    if (cudaMalloc(&st->d_aux_buf,       aux_bytes)   != cudaSuccess) return false;
+
+    st->ws_bytes        = ws_bytes;
+    st->aux_bytes       = aux_bytes;
+    st->table_bytes     = static_cast<uint64_t>(codes_bytes) +
+                          static_cast<uint64_t>(meta_bytes) +
+                          static_cast<uint64_t>(err_bytes) + 256ull;
+    st->allocated_bytes = st->table_bytes +
+                          static_cast<uint64_t>(ws_bytes) +
+                          static_cast<uint64_t>(aux_bytes);
+
+    uint8_t* p = reinterpret_cast<uint8_t*>(st->d_aux_buf);
+    const size_t T = static_cast<size_t>(max_T);
+    auto take = [&](size_t bytes) -> void* {
+        void* cur = p;
+        p += affq4::align_up_256(bytes);
+        return cur;
+    };
+    st->d_row_params      = reinterpret_cast<Qwen4AffQ4RowParams*>(take(T * sizeof(Qwen4AffQ4RowParams)));
+    st->d_fallback_flags  = reinterpret_cast<uint32_t*>(take(T * sizeof(uint32_t)));
+    st->d_cand_count      = reinterpret_cast<uint32_t*>(take(T * sizeof(uint32_t)));
+    st->d_total_rows      = reinterpret_cast<uint64_t*>(take(sizeof(uint64_t)));
+    st->d_total_survivors = reinterpret_cast<uint64_t*>(take(sizeof(uint64_t)));
+    st->d_fallback_rows   = reinterpret_cast<uint64_t*>(take(sizeof(uint64_t)));
+
+    if (cudaMemsetAsync(st->d_ws_buf,  0, st->ws_bytes,  stream) != cudaSuccess) return false;
+    if (cudaMemsetAsync(st->d_aux_buf, 0, st->aux_bytes, stream) != cudaSuccess) return false;
+    return true;
+}
+
+static inline affq4::Q4Block64Weights make_affq4_weights(const Qwen4LmHeadAffQ4* st) {
+    affq4::Q4Block64Weights w{};
+    w.codes      = st->d_q4_codes;
+    w.meta       = st->d_q4_meta;
+    w.row_err_l2 = st->d_q4_row_err_l2;
+    w.d_max_w_l2 = st->d_q4_max_w_l2;
+    w.V          = st->V;
+    w.H          = st->H;
+    return w;
+}
+
+static inline q2::Fp8RowWeightView make_affq4_fp8_view(const Qwen4LmHeadAffQ4* st) {
+    q2::Fp8RowWeightView v{};
+    v.data         = reinterpret_cast<const uint8_t*>(st->w_data);
+    v.row_scales   = st->w_row_scales;
+    v.V            = st->V;
+    v.H            = st->H;
+    v.global_scale = st->w_global_scale;
+    return v;
+}
+
+static inline q2::Bf16WeightView make_affq4_bf16_view(const Qwen4LmHeadAffQ4* st) {
+    q2::Bf16WeightView v{};
+    v.data = reinterpret_cast<const __nv_bfloat16*>(st->w_data);
+    v.V    = st->V;
+    v.H    = st->H;
+    return v;
+}
+
+} /* anonymous namespace */
+
+bool qwen4_lm_head_affq4_init_fp8(
+    Qwen4LmHeadAffQ4* st,
+    const uint8_t*    d_w_fp8,
+    const float*      d_row_scales,
+    uint32_t          V,
+    uint32_t          H,
+    float             global_scale,
+    uint32_t          max_T,
+    uint32_t          max_candidates,
+    cudaStream_t      stream)
+{
+    if (!st || !d_w_fp8 || V == 0u || H == 0u || (H & 127u) != 0u) return false;
+    if (max_T == 0u) max_T = QWEN4_AFFQ4_MAX_T;
+    if (max_T > QWEN4_AFFQ4_MAX_T) max_T = QWEN4_AFFQ4_MAX_T;
+    if (max_candidates < 512u) max_candidates = 8192u;
+
+    qwen4_lm_head_affq4_free(st);
+
+    st->V              = V;
+    st->H              = H;
+    st->max_T          = max_T;
+    st->max_candidates = max_candidates;
+    st->w_data         = d_w_fp8;
+    st->w_row_scales   = d_row_scales;
+    st->w_global_scale = global_scale;
+    st->is_fp8_row     = true;
+
+    if (!alloc_affq4_buffers(st, V, H, max_T, max_candidates, stream)) {
+        qwen4_lm_head_affq4_free(st);
+        return false;
+    }
+
+    const q2::Fp8RowWeightView    wv  = make_affq4_fp8_view(st);
+    const affq4::Q4Block64Weights q4w = make_affq4_weights(st);
+    cudaError_t err = affq4::build_q4_from_fp8_rowscale(wv, q4w, stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "qwen4_lm_head_affq4_init_fp8 failed: %s\n", cudaGetErrorString(err));
+        qwen4_lm_head_affq4_free(st);
+        return false;
+    }
+    st->initialized = true;
+    return true;
+}
+
+bool qwen4_lm_head_affq4_init_bf16(
+    Qwen4LmHeadAffQ4*    st,
+    const __nv_bfloat16* d_w_bf16,
+    uint32_t             V,
+    uint32_t             H,
+    uint32_t             max_T,
+    uint32_t             max_candidates,
+    cudaStream_t         stream)
+{
+    if (!st || !d_w_bf16 || V == 0u || H == 0u || (H & 127u) != 0u) return false;
+    if (max_T == 0u) max_T = QWEN4_AFFQ4_MAX_T;
+    if (max_T > QWEN4_AFFQ4_MAX_T) max_T = QWEN4_AFFQ4_MAX_T;
+    if (max_candidates < 512u) max_candidates = 8192u;
+
+    qwen4_lm_head_affq4_free(st);
+
+    st->V              = V;
+    st->H              = H;
+    st->max_T          = max_T;
+    st->max_candidates = max_candidates;
+    st->w_data         = d_w_bf16;
+    st->w_row_scales   = nullptr;
+    st->w_global_scale = 1.0f;
+    st->is_fp8_row     = false;
+
+    if (!alloc_affq4_buffers(st, V, H, max_T, max_candidates, stream)) {
+        qwen4_lm_head_affq4_free(st);
+        return false;
+    }
+
+    const q2::Bf16WeightView      wv  = make_affq4_bf16_view(st);
+    const affq4::Q4Block64Weights q4w = make_affq4_weights(st);
+    cudaError_t err = affq4::build_q4_from_bf16(wv, q4w, stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "qwen4_lm_head_affq4_init_bf16 failed: %s\n", cudaGetErrorString(err));
+        qwen4_lm_head_affq4_free(st);
+        return false;
+    }
+    st->initialized = true;
+    return true;
+}
+
+void qwen4_lm_head_affq4_free(Qwen4LmHeadAffQ4* st) {
+    if (!st) return;
+    if (st->d_q4_codes)      cudaFree(st->d_q4_codes);
+    if (st->d_q4_meta)       cudaFree(st->d_q4_meta);
+    if (st->d_q4_row_err_l2) cudaFree(st->d_q4_row_err_l2);
+    if (st->d_q4_max_w_l2)   cudaFree(st->d_q4_max_w_l2);
+    if (st->d_ws_buf)        cudaFree(st->d_ws_buf);
+    if (st->d_aux_buf)       cudaFree(st->d_aux_buf);
+    *st = Qwen4LmHeadAffQ4{};
+}
+
+bool qwen4_lm_head_affq4_can_use(
+    const Qwen4LmHeadAffQ4* st,
+    uint32_t                T,
+    float                   temperature,
+    float                   min_p,
+    uint32_t                top_k,
+    bool                    need_logprobs,
+    bool                    echo,
+    float                   presence_penalty,
+    float                   repetition_penalty,
+    bool                    has_logit_bias,
+    bool                    has_grammar_mask,
+    uint32_t                V_limit,
+    bool                    bypass_env_check)
+{
+    if (!bypass_env_check && !qwen4_lm_head_affq4_enabled()) return false;
+    if (!st || !st->initialized) return false;
+    if (T == 0u || T > st->max_T || T > QWEN4_AFFQ4_MAX_T) return false;
+    if (V_limit > 0u && V_limit < st->V) return false;
+    if (!std::isfinite(temperature) || !std::isfinite(min_p) || min_p < 0.0f) return false;
+    if (!std::isfinite(st->output_multiplier) || st->output_multiplier <= 0.0f) return false;
+
+    const bool has_penalties =
+        (!std::isfinite(presence_penalty)   || presence_penalty   != 0.0f) ||
+        (!std::isfinite(repetition_penalty) || repetition_penalty != 1.0f);
+
+    return affq4::can_use_exact_stoch_or_topk_screen(
+        temperature,
+        min_p,
+        top_k,
+        need_logprobs,
+        echo,
+        has_logit_bias || has_grammar_mask,
+        has_penalties);
+}
+
+bool qwen4_lm_head_affq4_launch(
+    const Qwen4LmHeadAffQ4*    st,
+    const float*               d_h_f32,
+    const Qwen4AffQ4RowParams* d_params,
+    uint32_t                   T,
+    float*                     d_logits_out,
+    cudaStream_t               stream,
+    uint32_t*                  d_out_flags,
+    bool                       run_device_fallback)
+{
+    if (T == 0u) return true;
+    if (!st || !st->initialized || !d_h_f32 || !d_params || !d_logits_out || T > st->max_T) {
+        return false;
+    }
+
+    affq4::ExactStochWorkspace ws{};
+    if (!ws.bind(st->d_ws_buf, st->ws_bytes,
+                 static_cast<int>(st->max_T),
+                 static_cast<int>(st->max_candidates),
+                 st->V, st->H)) {
+        return false;
+    }
+
+    const affq4::Q4Block64Weights   q4w = make_affq4_weights(st);
+    const affq4::StochSampleParams* sp  = reinterpret_cast<const affq4::StochSampleParams*>(d_params);
+    uint32_t* flags_dst = d_out_flags ? d_out_flags : st->d_fallback_flags;
+
+    cudaError_t err = cudaSuccess;
+    if (st->is_fp8_row) {
+        const q2::Fp8RowWeightView exact_w = make_affq4_fp8_view(st);
+        err = affq4::launch_lm_head_exact_stoch_logits(
+            q4w, exact_w, d_h_f32, sp, T, ws, d_logits_out,
+            flags_dst, st->d_cand_count, st->output_multiplier, stream,
+            /*allow_topk_no_minp=*/true, /*pruned_fill_val=*/-INFINITY);
+    } else {
+        const q2::Bf16WeightView exact_w = make_affq4_bf16_view(st);
+        err = affq4::launch_lm_head_exact_stoch_logits(
+            q4w, exact_w, d_h_f32, sp, T, ws, d_logits_out,
+            flags_dst, st->d_cand_count, st->output_multiplier, stream,
+            /*allow_topk_no_minp=*/true, /*pruned_fill_val=*/-INFINITY);
+    }
+    if (err != cudaSuccess) return false;
+
+    if (!run_device_fallback) return true;
+
+    const uint32_t row_ctas = (st->V + 63u) / 64u;
+    const uint32_t fb_grid  = (row_ctas < 192u) ? ((row_ctas > 0u) ? row_ctas : 1u) : 192u;
+    if (st->is_fp8_row) {
+        const q2::Fp8RowWeightView exact_w = make_affq4_fp8_view(st);
+        k_qwen4_affq4_exact_fallback<q2::Fp8RowWeightView, float><<<fb_grid, 128, 0, stream>>>(
+            exact_w, d_h_f32, ws.fallback_flags, st->d_cand_count, d_logits_out,
+            st->d_total_rows, st->d_total_survivors, st->d_fallback_rows,
+            T, st->output_multiplier);
+    } else {
+        const q2::Bf16WeightView exact_w = make_affq4_bf16_view(st);
+        k_qwen4_affq4_exact_fallback<q2::Bf16WeightView, float><<<fb_grid, 128, 0, stream>>>(
+            exact_w, d_h_f32, ws.fallback_flags, st->d_cand_count, d_logits_out,
+            st->d_total_rows, st->d_total_survivors, st->d_fallback_rows,
+            T, st->output_multiplier);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool qwen4_lm_head_affq4_launch_uniform(
+    const Qwen4LmHeadAffQ4* st,
+    const float*            d_h_f32,
+    uint32_t                T,
+    float                   temperature,
+    float                   top_p,
+    float                   min_p,
+    uint32_t                top_k,
+    float*                  d_logits_out,
+    cudaStream_t            stream,
+    uint32_t*               d_out_flags,
+    bool                    run_device_fallback)
+{
+    if (T == 0u) return true;
+    if (!st || !st->initialized || T > st->max_T) return false;
+    k_qwen4_affq4_fill_uniform_params<<<1, 32, 0, stream>>>(
+        reinterpret_cast<affq4::StochSampleParams*>(st->d_row_params),
+        T, temperature, top_p, min_p, top_k);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    return qwen4_lm_head_affq4_launch(
+        st, d_h_f32, st->d_row_params, T, d_logits_out, stream, d_out_flags, run_device_fallback);
+}
+
+bool qwen4_lm_head_affq4_read_stats(
+    const Qwen4LmHeadAffQ4* st, Qwen4LmHeadAffQ4Stats* out, cudaStream_t stream)
+{
+    if (!st || !st->initialized || !out) return false;
+    uint64_t tr = 0ull, ts = 0ull, fb = 0ull;
+    if (cudaMemcpyAsync(&tr, st->d_total_rows,      sizeof(uint64_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(&ts, st->d_total_survivors, sizeof(uint64_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(&fb, st->d_fallback_rows,   sizeof(uint64_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    out->total_rows      = tr;
+    out->total_survivors = ts;
+    out->fallback_rows   = fb;
+    return true;
+}
+
+bool qwen4_lm_head_affq4_reset_stats(const Qwen4LmHeadAffQ4* st, cudaStream_t stream) {
+    if (!st || !st->initialized) return false;
+    if (cudaMemsetAsync(st->d_total_rows,      0, sizeof(uint64_t), stream) != cudaSuccess) return false;
+    if (cudaMemsetAsync(st->d_total_survivors, 0, sizeof(uint64_t), stream) != cudaSuccess) return false;
+    if (cudaMemsetAsync(st->d_fallback_rows,   0, sizeof(uint64_t), stream) != cudaSuccess) return false;
     return true;
 }

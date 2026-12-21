@@ -200,6 +200,28 @@ static bool df2_sampled_chain_env_cached() {
     return enabled;
 }
 
+static bool df2_suffix_bigjump_env_cached() {
+    static std::once_flag once;
+    static bool enabled = true; /* Sprint 29C: T=64 suffix big-jump strictly gated on ml>=16 && cons>=48 */
+    std::call_once(once, []() {
+        if (const char* ev = getenv("SPARKLES_DF2_SUFFIX_BIGJUMP")) {
+            enabled = (atoi(ev) != 0);
+        }
+    });
+    return enabled;
+}
+
+static bool df2_cal8_env_cached() {
+    static std::once_flag once;
+    static bool enabled = false; /* Sprint 29C: 8-bin EMA calibration opt-in (default 0 until 29E A/B) */
+    std::call_once(once, []() {
+        if (const char* ev = getenv("SPARKLES_DF2_CAL8")) {
+            enabled = (atoi(ev) != 0);
+        }
+    });
+    return enabled;
+}
+
 static const DFlash2LeviathanEnvConfig& df2_leviathan_env_cached() {
     static std::once_flag once;
     static DFlash2LeviathanEnvConfig cfg{};
@@ -1225,6 +1247,22 @@ static __device__ __constant__ float kDf2BatchCostLeg_Bf16[2][DFLASH2_MAX_BATCH_
 static __device__ __constant__ float kDf2BatchCostLeg_Fp32[2][DFLASH2_MAX_BATCH_DRAFT + 1u] = {
     {15.10f, 20.40f, 22.70f, 25.80f, 28.70f, 31.40f, 33.90f, 36.30f, 37.25f, 38.20f, 39.15f, 40.10f, 41.05f, 42.00f, 42.95f},
     {19.20f, 25.20f, 27.10f, 31.80f, 34.80f, 37.90f, 40.00f, 42.60f, 44.00f, 45.40f, 46.80f, 48.20f, 49.60f, 51.00f, 52.40f}
+};
+static constexpr float kDf2TreeCostPost24BDefaults[2][DFLASH2_MAX_TREE] = {
+    /* [0]=FP32-GDN, [1]=BF16-GDN: Sprint 26B/27C exact nsys-measured GB10 VerBusy(T) curve:
+     * BF16: T=1: 12.2, T=5: 19.3, T=8: 22.5, T=14: 30.7, T=16: 34.7, T=18: 38.0, T=20: 41.3, T=24: 47.9, T=28: 54.5, T=32: 61.0 ms */
+    {12.65f, 15.90f, 17.75f, 18.90f, 19.95f, 21.10f, 22.20f, 23.30f,
+     24.70f, 26.10f, 27.50f, 28.95f, 30.35f, 31.80f, 33.85f, 35.90f,
+     37.60f, 39.30f, 41.00f, 42.70f, 44.40f, 46.10f, 47.80f, 49.50f,
+     51.20f, 52.90f, 54.60f, 56.30f, 57.98f, 59.65f, 61.33f, 63.00f},
+    {12.20f, 15.40f, 17.20f, 18.30f, 19.30f, 20.40f, 21.45f, 22.50f,
+     23.85f, 25.20f, 26.55f, 27.95f, 29.30f, 30.70f, 32.70f, 34.70f,
+     36.35f, 38.00f, 39.65f, 41.30f, 42.95f, 44.60f, 46.25f, 47.90f,
+     49.55f, 51.20f, 52.85f, 54.50f, 56.12f, 57.75f, 59.38f, 61.00f}
+};
+static constexpr float kDf2TreeCostT64Defaults[2] = {116.00f, 112.00f};
+static __device__ __constant__ float kDf2Cal8MultDev[DFLASH2_CAL8_BINS] = {
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f
 };
 static __device__ __constant__ float kDf2TreeCostPost24B[2][DFLASH2_MAX_TREE] = {
     /* [0]=FP32-GDN, [1]=BF16-GDN: Sprint 26B/27C exact nsys-measured GB10 VerBusy(T) curve:
@@ -7452,6 +7490,36 @@ dflash2_eval_accept_kernel(DFlash2VerifyState* __restrict__ vst, uint32_t* __res
     d_n_acc[0]     = n_acc;
 }
 
+__global__ void __launch_bounds__(32)
+dflash2_eval_accept_linear64_kernel(
+    DFlash2Linear64VerifyState* __restrict__ vst64,
+    uint32_t* __restrict__ d_n_acc,
+    uint32_t kd,
+    int32_t eos0,
+    int32_t eos1)
+{
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    uint32_t eff_kd = (kd < DFLASH2_SUFFIX_BIGJUMP_MAX_T) ? kd : (DFLASH2_SUFFIX_BIGJUMP_MAX_T - 1u);
+    if (vst64->kd > 0u && vst64->kd < eff_kd) eff_kd = vst64->kd;
+    const bool ignore_eos = (vst64->ignore_eos != 0u);
+    const int32_t spec_stop = vst64->spec_stop_tok;
+    uint32_t n_acc = 0u;
+    for (uint32_t i = 0u; i < eff_kd; ++i) {
+        const int32_t vt = vst64->ver_argmax[i];
+        const bool hit_eos = !ignore_eos && ((eos0 >= 0 && vt == eos0) || (eos1 >= 0 && vt == eos1));
+        const bool hit_stop = (spec_stop >= 0 && vt == spec_stop);
+        if (vt == vst64->vtoks[i + 1u] && !hit_eos && !hit_stop) {
+            n_acc = i + 1u;
+        } else {
+            break;
+        }
+    }
+    vst64->kd        = eff_kd;
+    vst64->n_acc     = n_acc;
+    vst64->bonus_tok = vst64->ver_argmax[n_acc];
+    if (d_n_acc) d_n_acc[0] = n_acc;
+}
+
 template <uint32_t D, bool STATE_BF16 = false>
 __global__ void __launch_bounds__(128)
 dflash2_gdn_commit_recovery_kernel(
@@ -8492,7 +8560,8 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
     uint32_t cost_model,
     bool use_sparse_switch,
     uint32_t single_damp,
-    float step2_damp_override)
+    float step2_damp_override,
+    uint32_t cal8_active)
 {
     const uint32_t t_min  = max(1u, min(sw_in->tree_T_min, DFLASH2_MAX_TREE));
     const uint32_t t_max  = max(t_min, min(sw_in->tree_T_max, DFLASH2_MAX_TREE));
@@ -8561,7 +8630,12 @@ static __device__ uint32_t dflash2_tree_select_prep_common(
 
     const uint32_t kd_max = min(sw_in->kd_max, DFLASH2_MAX_TREE - 1u);
     const bool gdn_bf16   = (sw_in->gdn_state_bf16 != 0u);
-    const float pcal      = (sw_in->prob_cal > 0.25f) ? fminf(1.00f, sw_in->prob_cal) : 1.0f;
+    float pcal            = (sw_in->prob_cal > 0.25f) ? fminf(1.00f, sw_in->prob_cal) : 1.0f;
+    if (cal8_active != 0u) {
+        const float sp0 = fminf(fmaxf(params->slot0_prob, 0.0f), 1.0f);
+        const uint32_t b8 = min(DFLASH2_CAL8_BINS - 1u, (uint32_t)(sp0 * (float)DFLASH2_CAL8_BINS));
+        pcal = fminf(1.00f, fmaxf(0.55f, kDf2Cal8MultDev[b8]));
+    }
 
     /* Sprint 26B: Single-damping calibration across depths 1..23 (eliminates 0.95^d * pcal^d double collapse!).
      * Strictly monotone cal_pow[d] <= cal_pow[d-1] => guarantees cal_prob(child) <= cal_prob(parent) (prefix-closed!).
@@ -8749,12 +8823,13 @@ dflash2_tree_switch_select_prep_kernel(
     float draft_delta_ms,
     uint32_t cost_model,
     uint32_t single_damp,
-    float step2_damp_override)
+    float step2_damp_override,
+    uint32_t cal8_active)
 {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     const uint32_t T_tot = dflash2_tree_select_prep_common(
         tvst, params, sw_in, ctrl, bctrl, draft_delta_ms, cost_model, true,
-        single_damp, step2_damp_override);
+        single_damp, step2_damp_override, cal8_active);
     cudaGraphSetConditional(cond_handle, dflash2_tree_T_to_switch_branch(T_tot));
 }
 #endif
@@ -8769,12 +8844,13 @@ dflash2_tree_prep_eager_kernel(
     float draft_delta_ms,
     uint32_t cost_model,
     uint32_t single_damp,
-    float step2_damp_override)
+    float step2_damp_override,
+    uint32_t cal8_active)
 {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     (void)dflash2_tree_select_prep_common(
         tvst, params, sw_in, ctrl, bctrl, draft_delta_ms, cost_model, false,
-        single_damp, step2_damp_override);
+        single_damp, step2_damp_override, cal8_active);
 }
 
 __global__ void __launch_bounds__(32)
@@ -12088,6 +12164,7 @@ struct DFlash2State {
     uint32_t max_chain_steps = 3u;  /* 1=off, 2=Step-2 cap (gamma=14), 3=Step-3 cap (gamma=21) */
     uint32_t cost_model = 1u;       /* 1=exact measured GB10 VerBusy [default], 0=legacy opt-out */
     uint32_t single_damp = 1u;      /* 1=single calibration damp [default], 0=legacy double opt-out */
+    uint32_t cal8_active = 0u;      /* 1=SPARKLES_DF2_CAL8 opt-in 8-bin EMA calibration, 0=default off */
     uint32_t tree_T_cap = DFLASH2_MAX_TREE; /* caller tree_T_max cap; <=16 disables Step-3 IF gate */
     float chain_thresh = 0.35f;     /* Step-1 damped chain gate (0.35: +5.4% c1 & 6/6 bit-exact vs 0.15 over-firing) */
     float chain3_thresh = 0.35f;    /* Step-2 damped chain gate for Step-3 (gamma=21) */
@@ -14098,6 +14175,7 @@ DFlash2State* dflash2_load(
     /* Parse Sprint 25B/26B + chained 2-step/3-step DFlash2 env knobs */
     st->cost_model            = df2_cost_model_post24b_cached() ? 1u : 0u;
     st->single_damp           = df2_single_damp_env_cached() ? 1u : 0u;
+    st->cal8_active           = df2_cal8_env_cached() ? 1u : 0u;
     st->sampled_chain_enabled = df2_sampled_chain_env_cached();
     if (const char* ev = getenv("SPARKLES_DFLASH2_CHAIN")) {
         st->chain_enabled = (atoi(ev) != 0);
@@ -15585,7 +15663,7 @@ void launch_dflash2_tree_switch_select_prep(
     dflash2_tree_switch_select_prep_kernel<<<1, 32, 0, stream>>>(
         cond_handle, d_tvst, st ? st->d_params : nullptr, d_sw_in, d_ctrl, d_bctrl,
         draft_delta_ms, st ? st->cost_model : 1u, st ? st->single_damp : 1u,
-        st ? st->chain_step2_damp : 0.0f);
+        st ? st->chain_step2_damp : 0.0f, st ? st->cal8_active : 0u);
 }
 #endif
 
@@ -15601,7 +15679,7 @@ void launch_dflash2_tree_prep_eager(
     dflash2_tree_prep_eager_kernel<<<1, 32, 0, stream>>>(
         d_tvst, st ? st->d_params : nullptr, d_sw_in, d_ctrl, d_bctrl,
         draft_delta_ms, st ? st->cost_model : 1u, st ? st->single_damp : 1u,
-        st ? st->chain_step2_damp : 0.0f);
+        st ? st->chain_step2_damp : 0.0f, st ? st->cal8_active : 0u);
 }
 
 void launch_dflash2_tree_ple_hash_gather_verify(
@@ -16078,6 +16156,289 @@ bool launch_dflash2_verify_sampled(
     }
 
     return cudaGetLastError() == cudaSuccess;
+}
+
+/* ============================================================================
+ * Sprint 29C: T = 64 Linear Suffix Big-Jump, Startup Cost Probe, 8-Bin Cal
+ * ============================================================================ */
+
+bool dflash2_suffix_bigjump_enabled() {
+    return df2_suffix_bigjump_env_cached();
+}
+
+void launch_dflash2_eval_accept_linear64(
+    DFlash2Linear64VerifyState* d_vst64,
+    uint32_t* d_n_acc,
+    uint32_t kd,
+    cudaStream_t stream,
+    int32_t eos0,
+    int32_t eos1)
+{
+    if (!d_vst64) return;
+    dflash2_eval_accept_linear64_kernel<<<1, 32, 0, stream>>>(d_vst64, d_n_acc, kd, eos0, eos1);
+}
+
+bool launch_dflash2_gdn_scan_verify_linear64(
+    float* d_lin_o,
+    void* d_lin_state,
+    const float* d_qkv,
+    const float* d_ga,
+    const float* d_gb,
+    float* d_rec_delta_layer,
+    float* d_rec_k_layer,
+    float* d_rec_decay_layer,
+    uint32_t T,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    bool vhead_tiled,
+    cudaStream_t stream,
+    bool state_bf16)
+{
+    if (T == 0u || T > DFLASH2_SUFFIX_BIGJUMP_MAX_T) return false;
+    return launch_dflash2_gdn_scan_verify(
+        d_lin_o, d_lin_state, d_qkv, d_ga, d_gb,
+        d_rec_delta_layer, d_rec_k_layer, d_rec_decay_layer,
+        /*d_lazy_gdn=*/nullptr, T, Hk, Hv, Dl, vhead_tiled,
+        /*commit_inplace=*/false, stream, state_bf16);
+}
+
+void dflash2_verify_cost_table_init_defaults(DFlash2VerifyCostTable* out) {
+    if (!out) return;
+    for (uint32_t gi = 0u; gi < 2u; ++gi) {
+        for (uint32_t k = 0u; k < DFLASH2_MAX_TREE; ++k) {
+            out->cost_ms[gi][k] = kDf2TreeCostPost24BDefaults[gi][k];
+        }
+        out->cost_ms_t64[gi] = kDf2TreeCostT64Defaults[gi];
+    }
+    out->probed_mask      = 0u;
+    out->probe_elapsed_ms = 0.0f;
+}
+
+float dflash2_verify_cost_ms(
+    const DFlash2VerifyCostTable* tbl,
+    uint32_t T,
+    bool gdn_bf16,
+    float draft_delta_ms)
+{
+    const uint32_t gi = gdn_bf16 ? 1u : 0u;
+    const uint32_t t_clamped = (T == 0u) ? 1u : ((T > DFLASH2_SUFFIX_BIGJUMP_MAX_T) ? DFLASH2_SUFFIX_BIGJUMP_MAX_T : T);
+    float base_ms = 0.0f;
+    if (t_clamped <= DFLASH2_MAX_TREE) {
+        base_ms = tbl ? tbl->cost_ms[gi][t_clamped - 1u] : kDf2TreeCostPost24BDefaults[gi][t_clamped - 1u];
+    } else {
+        const float c32 = tbl ? tbl->cost_ms[gi][DFLASH2_MAX_TREE - 1u] : kDf2TreeCostPost24BDefaults[gi][DFLASH2_MAX_TREE - 1u];
+        const float c64 = tbl ? tbl->cost_ms_t64[gi] : kDf2TreeCostT64Defaults[gi];
+        const float frac = static_cast<float>(t_clamped - DFLASH2_MAX_TREE) /
+                           static_cast<float>(DFLASH2_SUFFIX_BIGJUMP_MAX_T - DFLASH2_MAX_TREE);
+        base_ms = c32 + frac * (c64 - c32);
+    }
+    return fmaxf(0.05f, base_ms + draft_delta_ms);
+}
+
+bool dflash2_probe_verify_cost_table(
+    DFlash2VerifyCostTable* out_tbl,
+    bool gdn_bf16,
+    DFlash2VerifyProbeFn probe_fn,
+    void* user_ctx,
+    cudaStream_t stream,
+    float budget_ms)
+{
+    if (!out_tbl || !probe_fn) return false;
+    dflash2_verify_cost_table_init_defaults(out_tbl);
+
+    cudaEvent_t ev_s = nullptr, ev_e = nullptr;
+    if (cudaEventCreate(&ev_s) != cudaSuccess) return false;
+    if (cudaEventCreate(&ev_e) != cudaSuccess) {
+        cudaEventDestroy(ev_s);
+        return false;
+    }
+
+    constexpr uint32_t kNumAnchors = 6u;
+    constexpr uint32_t kAnchors[kNumAnchors] = {1u, 8u, 16u, 24u, 32u, 64u};
+    uint32_t meas_T[kNumAnchors]  = {};
+    float    meas_ms[kNumAnchors] = {};
+    uint32_t n_meas = 0u;
+    float    total_ms = 0.0f;
+    const float eff_budget = (budget_ms > 0.0f) ? budget_ms : 50.0f;
+
+    bool ok = true;
+    for (uint32_t i = 0u; i < kNumAnchors; ++i) {
+        if (i >= 2u && total_ms >= eff_budget) break;
+        const uint32_t T = kAnchors[i];
+        if (cudaEventRecord(ev_s, stream) != cudaSuccess ||
+            !probe_fn(T, stream, user_ctx) ||
+            cudaEventRecord(ev_e, stream) != cudaSuccess ||
+            cudaEventSynchronize(ev_e) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        float dt_ms = 0.0f;
+        if (cudaEventElapsedTime(&dt_ms, ev_s, ev_e) != cudaSuccess || !std::isfinite(dt_ms)) {
+            ok = false;
+            break;
+        }
+        dt_ms = fmaxf(dt_ms, 0.05f);
+        total_ms += dt_ms;
+        if (n_meas > 0u && dt_ms < meas_ms[n_meas - 1u]) {
+            dt_ms = meas_ms[n_meas - 1u];
+        }
+        meas_T[n_meas]  = T;
+        meas_ms[n_meas] = dt_ms;
+        ++n_meas;
+    }
+
+    cudaEventDestroy(ev_s);
+    cudaEventDestroy(ev_e);
+    if (!ok || n_meas == 0u) return false;
+
+    const uint32_t gi = gdn_bf16 ? 1u : 0u;
+    const uint32_t last_T = meas_T[n_meas - 1u];
+    const float last_def  = (last_T <= DFLASH2_MAX_TREE)
+                                ? kDf2TreeCostPost24BDefaults[gi][last_T - 1u]
+                                : kDf2TreeCostT64Defaults[gi];
+    const float tail_ratio = fmaxf(0.1f, meas_ms[n_meas - 1u] / fmaxf(last_def, 0.1f));
+
+    for (uint32_t T = 1u; T <= DFLASH2_MAX_TREE; ++T) {
+        float v = 0.0f;
+        if (T <= meas_T[0]) {
+            v = meas_ms[0];
+        } else if (T <= last_T) {
+            uint32_t seg = 0u;
+            while (seg + 1u < n_meas && meas_T[seg + 1u] < T) ++seg;
+            const uint32_t t0 = meas_T[seg];
+            const uint32_t t1 = meas_T[seg + 1u];
+            const float f = (t1 > t0) ? (static_cast<float>(T - t0) / static_cast<float>(t1 - t0)) : 0.0f;
+            v = meas_ms[seg] + f * (meas_ms[seg + 1u] - meas_ms[seg]);
+        } else {
+            v = kDf2TreeCostPost24BDefaults[gi][T - 1u] * tail_ratio;
+        }
+        if (T > 1u && v < out_tbl->cost_ms[gi][T - 2u]) v = out_tbl->cost_ms[gi][T - 2u];
+        out_tbl->cost_ms[gi][T - 1u] = v;
+    }
+    if (last_T == DFLASH2_SUFFIX_BIGJUMP_MAX_T) {
+        out_tbl->cost_ms_t64[gi] = fmaxf(meas_ms[n_meas - 1u], out_tbl->cost_ms[gi][DFLASH2_MAX_TREE - 1u]);
+    } else {
+        out_tbl->cost_ms_t64[gi] = fmaxf(
+            kDf2TreeCostT64Defaults[gi] * tail_ratio,
+            out_tbl->cost_ms[gi][DFLASH2_MAX_TREE - 1u]);
+    }
+
+    out_tbl->probed_mask     |= (gdn_bf16 ? 2u : 1u);
+    out_tbl->probe_elapsed_ms = total_ms;
+    return true;
+}
+
+bool dflash2_set_verify_cost_table(
+    DFlash2State* st,
+    const DFlash2VerifyCostTable* tbl,
+    cudaStream_t stream)
+{
+    (void)st;
+    if (!tbl) return false;
+    return cudaMemcpyToSymbolAsync(
+               kDf2TreeCostPost24B, tbl->cost_ms, sizeof(tbl->cost_ms),
+               0u, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+}
+
+bool dflash2_reset_verify_cost_table(cudaStream_t stream) {
+    return cudaMemcpyToSymbolAsync(
+               kDf2TreeCostPost24B, kDf2TreeCostPost24BDefaults, sizeof(kDf2TreeCostPost24BDefaults),
+               0u, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+}
+
+bool dflash2_cal8_enabled() {
+    return df2_cal8_env_cached();
+}
+
+void dflash2_cal8_init(
+    DFlash2Cal8State* st,
+    float alpha,
+    float min_mult,
+    float max_mult,
+    float prior_weight)
+{
+    if (!st) return;
+    const float a  = (std::isfinite(alpha) && alpha > 0.0f && alpha <= 1.0f) ? alpha : 0.12f;
+    const float lo = (std::isfinite(min_mult) && min_mult > 0.0f) ? min_mult : 0.55f;
+    const float hi = (std::isfinite(max_mult) && max_mult >= lo) ? max_mult : fmaxf(lo, 1.05f);
+    const float pw = (std::isfinite(prior_weight) && prior_weight >= 0.0f) ? prior_weight : 4.0f;
+    st->alpha        = a;
+    st->min_mult     = lo;
+    st->max_mult     = hi;
+    st->prior_weight = pw;
+    for (uint32_t b = 0u; b < DFLASH2_CAL8_BINS; ++b) {
+        const float mid = (static_cast<float>(b) + 0.5f) / static_cast<float>(DFLASH2_CAL8_BINS);
+        st->ema_pred[b] = mid;
+        st->ema_acc[b]  = mid;
+        st->mult[b]     = 1.0f;
+        st->count[b]    = 0u;
+    }
+}
+
+uint32_t dflash2_cal8_bin(float p) {
+    if (!std::isfinite(p) || p <= 0.0f) return 0u;
+    if (p >= 1.0f) return DFLASH2_CAL8_BINS - 1u;
+    const uint32_t b = static_cast<uint32_t>(p * static_cast<float>(DFLASH2_CAL8_BINS));
+    return (b < DFLASH2_CAL8_BINS) ? b : (DFLASH2_CAL8_BINS - 1u);
+}
+
+void dflash2_cal8_observe(DFlash2Cal8State* st, float pred_prob, float obs_accept) {
+    if (!st || !std::isfinite(pred_prob) || !std::isfinite(obs_accept)) return;
+    const float p = fminf(fmaxf(pred_prob, 1e-4f), 1.0f);
+    const float y = fminf(fmaxf(obs_accept, 0.0f), 1.0f);
+    const uint32_t b = dflash2_cal8_bin(p);
+    const float a = st->alpha;
+    st->ema_pred[b] = (1.0f - a) * st->ema_pred[b] + a * p;
+    st->ema_acc[b]  = (1.0f - a) * st->ema_acc[b]  + a * y;
+    st->count[b]   += 1u;
+    const float cnt = static_cast<float>(st->count[b]);
+    const float w   = cnt / (cnt + st->prior_weight);
+    const float raw = st->ema_acc[b] / fmaxf(st->ema_pred[b], 1e-4f);
+    const float m   = 1.0f + w * (raw - 1.0f);
+    st->mult[b]     = fminf(fmaxf(m, st->min_mult), st->max_mult);
+}
+
+void dflash2_cal8_observe_round(
+    DFlash2Cal8State* st,
+    const float* slot_probs,
+    uint32_t kd,
+    uint32_t n_acc)
+{
+    if (!st || !slot_probs || kd == 0u) return;
+    const uint32_t acc_clamped = (n_acc < kd) ? n_acc : kd;
+    for (uint32_t i = 0u; i < acc_clamped; ++i) {
+        dflash2_cal8_observe(st, slot_probs[i], 1.0f);
+    }
+    if (acc_clamped < kd) {
+        dflash2_cal8_observe(st, slot_probs[acc_clamped], 0.0f);
+    }
+}
+
+float dflash2_cal8_calibrate_prob(const DFlash2Cal8State* st, float raw_prob) {
+    if (!std::isfinite(raw_prob)) return 0.0f;
+    const float p = fminf(fmaxf(raw_prob, 0.0f), 1.0f);
+    if (!st) return p;
+    const uint32_t b = dflash2_cal8_bin(p);
+    return fminf(fmaxf(p * st->mult[b], 0.0f), 1.0f);
+}
+
+float dflash2_cal8_effective_prob_cal(const DFlash2Cal8State* st, float slot0_prob) {
+    if (!st) return 1.0f;
+    const uint32_t b = dflash2_cal8_bin(slot0_prob);
+    return fminf(fmaxf(st->mult[b], st->min_mult), 1.00f);
+}
+
+bool dflash2_set_cal8_multipliers(
+    DFlash2State* st,
+    const DFlash2Cal8State* cal8,
+    cudaStream_t stream)
+{
+    if (!cal8) return false;
+    if (st) st->cal8_active = df2_cal8_env_cached() ? 1u : 0u;
+    return cudaMemcpyToSymbolAsync(
+               kDf2Cal8MultDev, cal8->mult, sizeof(cal8->mult),
+               0u, cudaMemcpyHostToDevice, stream) == cudaSuccess;
 }
 
 } /* namespace qwen4 */

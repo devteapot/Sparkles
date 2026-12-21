@@ -16,6 +16,7 @@
 #include <vector>
 #include <string>
 
+#include "core/suffix_draft.h"
 #include "qwen4_config.h"
 #include "qwen4_kernels.h"
 
@@ -37,6 +38,15 @@ static constexpr uint32_t DFLASH2_MAX_SUPP          = 512u;   /* Per-sequence dy
 static constexpr uint32_t DFLASH2_SPECIAL_START     = 248044u;
 static constexpr uint32_t DFLASH2_SPECIAL_END       = 248077u;
 static constexpr uint32_t DFLASH2_LEVIATHAN_MAX_K   = 20u;    /* Compact Top-Kd support for lossless Leviathan residual verify */
+
+/* Sprint 29C: T=64 linear Q2-greedy suffix big-jump gate (strictly gated on match_len>=16 && consensus_count>=48;
+ * intentionally skips T=128 due to MoE expert saturation on GB10). */
+static constexpr uint32_t DFLASH2_SUFFIX_BIGJUMP_MAX_T         = 64u; /* anchor + 63 draft tokens */
+static constexpr uint32_t DFLASH2_SUFFIX_BIGJUMP_MAX_DRAFT     = 63u;
+static constexpr uint32_t DFLASH2_SUFFIX_NORMAL_MAX_DRAFT      = DFLASH2_MAX_TREE - 1u; /* 31 (T <= 32) */
+static constexpr int      DFLASH2_SUFFIX_BIGJUMP_MIN_MATCH_LEN = 16;
+static constexpr int      DFLASH2_SUFFIX_BIGJUMP_MIN_CONSENSUS = 48;
+static constexpr uint32_t DFLASH2_CAL8_BINS                    = 8u;
 
 /* Sparse 17-branch CUDA Conditional SWITCH bucket table covering T in [1..32]
  * (includes T=18 to eliminate the T=17 -> T=20 cliff and T=28, 32 for Suffix-31 bursts). */
@@ -1160,5 +1170,182 @@ bool launch_dflash2_verify_sampled(
     uint32_t presence_words = 0u,
     uint32_t spec_row_base = 0u,
     uint32_t draft_dist_sess_mask = 0xFFFFFFFFu);
+
+/* ============================================================================
+ * Sprint 29C: T = 64 Linear Q2-Greedy Suffix Big-Jump, Startup verify_cost_ms(T)
+ *             Probe Table, and Opt-In 8-Bin EMA Confidence Calibration
+ * ============================================================================ */
+
+/* Runtime env toggle: SPARKLES_DF2_SUFFIX_BIGJUMP (default 1 = enabled, 0 = cap at T<=32). */
+bool dflash2_suffix_bigjump_enabled();
+
+/* Strict big-jump gate: true iff match_len >= 16 && consensus_count >= 48 (skips T=128). */
+static inline bool dflash2_suffix_bigjump_eligible(int match_len, int consensus_count) noexcept {
+    return (match_len >= DFLASH2_SUFFIX_BIGJUMP_MIN_MATCH_LEN) &&
+           (consensus_count >= DFLASH2_SUFFIX_BIGJUMP_MIN_CONSENSUS);
+}
+
+/* Compute gated suffix draft count in [0..63]:
+ *   - If allow_bigjump && match_len >= 16 && consensus_count >= 48: up to 63 drafts (T=64), never > 63.
+ *   - Otherwise: strictly capped at <= min(normal_cap, 31) drafts (T <= 32). */
+static inline uint32_t dflash2_suffix_select_draft_count(
+    const SuffixMatch& sm,
+    uint32_t remaining_budget,
+    uint32_t normal_cap = DFLASH2_SUFFIX_NORMAL_MAX_DRAFT,
+    bool allow_bigjump = true) noexcept
+{
+    if (sm.count <= 0 || remaining_budget == 0u) return 0u;
+    const uint32_t eff_normal = (normal_cap < DFLASH2_SUFFIX_NORMAL_MAX_DRAFT)
+                                    ? normal_cap
+                                    : DFLASH2_SUFFIX_NORMAL_MAX_DRAFT;
+    if (allow_bigjump && dflash2_suffix_bigjump_eligible(sm.match_len, sm.consensus_count)) {
+        uint32_t lim = static_cast<uint32_t>(sm.count);
+        if (static_cast<uint32_t>(sm.consensus_count) < lim) lim = static_cast<uint32_t>(sm.consensus_count);
+        if (DFLASH2_SUFFIX_BIGJUMP_MAX_DRAFT < lim)          lim = DFLASH2_SUFFIX_BIGJUMP_MAX_DRAFT;
+        if (remaining_budget < lim)                          lim = remaining_budget;
+        return lim;
+    }
+    uint32_t lim = static_cast<uint32_t>(sm.count);
+    if (eff_normal < lim)       lim = eff_normal;
+    if (remaining_budget < lim) lim = remaining_budget;
+    return lim;
+}
+
+/* Adaptive suffix lookup with strict T=64 big-jump gating:
+ * Queries SuffixIndex up to 63 tokens when allow_bigjump is true (and env enabled), then trims
+ * sm.count to <= 63 iff match_len >= 16 && consensus_count >= 48, else <= min(normal_cap, 31). */
+static inline SuffixMatch dflash2_suffix_lookup_adaptive_bigjump(
+    const SuffixIndex& idx,
+    uint32_t remaining_budget,
+    int min_match_len = 0,
+    int min_cnt = 0,
+    bool allow_ext_burst = true,
+    bool require_repeat_below_6 = true,
+    bool allow_bigjump = true,
+    uint32_t normal_cap = DFLASH2_SUFFIX_NORMAL_MAX_DRAFT) noexcept
+{
+    SuffixMatch empty{};
+    if (remaining_budget == 0u) return empty;
+    const bool bigjump_on = allow_bigjump && dflash2_suffix_bigjump_enabled();
+    const uint32_t eff_normal = (normal_cap < DFLASH2_SUFFIX_NORMAL_MAX_DRAFT)
+                                    ? normal_cap
+                                    : DFLASH2_SUFFIX_NORMAL_MAX_DRAFT;
+    const uint32_t query_cap = bigjump_on
+                                   ? (remaining_budget < DFLASH2_SUFFIX_BIGJUMP_MAX_DRAFT
+                                          ? remaining_budget
+                                          : DFLASH2_SUFFIX_BIGJUMP_MAX_DRAFT)
+                                   : (remaining_budget < eff_normal ? remaining_budget : eff_normal);
+    SuffixMatch sm = idx.lookup_adaptive(
+        static_cast<int>(query_cap), min_match_len, min_cnt, allow_ext_burst, require_repeat_below_6);
+    if (sm.count <= 0) return empty;
+    sm.count = static_cast<int>(
+        dflash2_suffix_select_draft_count(sm, remaining_budget, eff_normal, bigjump_on));
+    return (sm.count > 0) ? sm : empty;
+}
+
+/* Device verify state for linear T <= 64 Q2-greedy suffix big-jump steps (no layout change to DFlash2VerifyState). */
+struct DFlash2Linear64VerifyState {
+    int32_t  vtoks[DFLASH2_SUFFIX_BIGJUMP_MAX_T];      /* [0]=anchor, [1..kd]=suffix drafts (kd <= 63) */
+    int32_t  ver_argmax[DFLASH2_SUFFIX_BIGJUMP_MAX_T]; /* [0..kd]=target verify greedy argmax */
+    uint32_t pos0;
+    uint32_t kd;                                       /* verified drafts in [1..63] (T = kd + 1 <= 64) */
+    uint32_t n_acc;                                    /* accepted drafts in [0..kd] */
+    int32_t  bonus_tok;                                /* ver_argmax[n_acc] */
+    int32_t  rope_delta;
+    uint32_t ignore_eos;
+    int32_t  spec_stop_tok;
+    uint32_t _pad;
+};
+
+/* On-GPU greedy accept evaluation for linear T <= 64 suffix big-jump (zero PDL, CUDA-Graph safe). */
+void launch_dflash2_eval_accept_linear64(
+    DFlash2Linear64VerifyState* d_vst64,
+    uint32_t* d_n_acc,
+    uint32_t kd,
+    cudaStream_t stream,
+    int32_t eos0 = -1,
+    int32_t eos1 = -1);
+
+/* Linear T <= 64 read-only GDN scan writing rank-1 recovery into contiguous [64, ...] slots.
+ * Caller flushes any pending lazy GDN before invoking this big-jump scan, then commits via
+ * launch_dflash2_gdn_commit_recovery(..., rec_stride = DFLASH2_SUFFIX_BIGJUMP_MAX_T). */
+bool launch_dflash2_gdn_scan_verify_linear64(
+    float* d_lin_o,
+    void* d_lin_state,
+    const float* d_qkv,
+    const float* d_ga,
+    const float* d_gb,
+    float* d_rec_delta_layer, /* [64, Hv, Dl] (reuses existing [2, 32, Hv, Dl] recovery buffer!) */
+    float* d_rec_k_layer,     /* [64, Hk, Dl] */
+    float* d_rec_decay_layer, /* [64, Hv] */
+    uint32_t T,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    bool vhead_tiled,
+    cudaStream_t stream,
+    bool state_bf16 = false);
+
+/* Measured/probed per-T target verify cost curve (defaults to Sprint 26 GB10 VerBusy(T)). */
+struct DFlash2VerifyCostTable {
+    float    cost_ms[2][DFLASH2_MAX_TREE]; /* [0]=FP32-GDN, [1]=BF16-GDN, idx = T-1 for T in [1..32] */
+    float    cost_ms_t64[2];               /* [0]=FP32-GDN, [1]=BF16-GDN for T=64 linear suffix big-jump */
+    uint32_t probed_mask;                  /* bit 0 = FP32 probed, bit 1 = BF16 probed */
+    float    probe_elapsed_ms;             /* wall time spent in startup probe (~50 ms budget) */
+};
+
+using DFlash2VerifyProbeFn = bool (*)(uint32_t T, cudaStream_t stream, void* user_ctx);
+
+void  dflash2_verify_cost_table_init_defaults(DFlash2VerifyCostTable* out);
+float dflash2_verify_cost_ms(
+    const DFlash2VerifyCostTable* tbl,
+    uint32_t T,
+    bool gdn_bf16,
+    float draft_delta_ms = 0.0f);
+bool  dflash2_probe_verify_cost_table(
+    DFlash2VerifyCostTable* out_tbl,
+    bool gdn_bf16,
+    DFlash2VerifyProbeFn probe_fn,
+    void* user_ctx,
+    cudaStream_t stream,
+    float budget_ms = 50.0f);
+bool  dflash2_set_verify_cost_table(
+    DFlash2State* st,
+    const DFlash2VerifyCostTable* tbl,
+    cudaStream_t stream = nullptr);
+bool  dflash2_reset_verify_cost_table(cudaStream_t stream = nullptr);
+
+/* Opt-in 8-bin online EMA confidence calibrator (SPARKLES_DF2_CAL8, default 0/OFF). */
+struct DFlash2Cal8State {
+    float    ema_acc[DFLASH2_CAL8_BINS];
+    float    ema_pred[DFLASH2_CAL8_BINS];
+    float    mult[DFLASH2_CAL8_BINS];
+    uint32_t count[DFLASH2_CAL8_BINS];
+    float    alpha;
+    float    min_mult;
+    float    max_mult;
+    float    prior_weight;
+};
+
+bool     dflash2_cal8_enabled();
+void     dflash2_cal8_init(
+    DFlash2Cal8State* st,
+    float alpha = 0.12f,
+    float min_mult = 0.55f,
+    float max_mult = 1.05f,
+    float prior_weight = 4.0f);
+uint32_t dflash2_cal8_bin(float p);
+void     dflash2_cal8_observe(DFlash2Cal8State* st, float pred_prob, float obs_accept);
+void     dflash2_cal8_observe_round(
+    DFlash2Cal8State* st,
+    const float* slot_probs,
+    uint32_t kd,
+    uint32_t n_acc);
+float    dflash2_cal8_calibrate_prob(const DFlash2Cal8State* st, float raw_prob);
+float    dflash2_cal8_effective_prob_cal(const DFlash2Cal8State* st, float slot0_prob);
+bool     dflash2_set_cal8_multipliers(
+    DFlash2State* st,
+    const DFlash2Cal8State* cal8,
+    cudaStream_t stream = nullptr);
 
 } /* namespace qwen4 */

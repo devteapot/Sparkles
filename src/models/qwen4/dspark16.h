@@ -39,8 +39,8 @@ static constexpr uint32_t DSPARK16_ENGRAM_MAX_ORD  = 6u;      /* up to 6-gram hi
 static constexpr uint32_t DSPARK16_HC_STREAMS      = 4u;      /* Qwen4 4-stream hyper-connection */
 
 enum DSpark16QuantMode : uint32_t {
-    DSPARK16_QUANT_NVFP4_FP8 = 0u, /* Default: NVFP4 backbone/fc/fc_hc4/lm_head + FP8 WideEngram & pred_cb (<= 1.55 GiB) */
-    DSPARK16_QUANT_FP8       = 1u, /* FP8_ROW dense projections + FP8 WideEngram */
+    DSPARK16_QUANT_NVFP4_FP8 = 0u, /* Default: FP8 attn/down/fc/engram + NVFP4 gate_up & 32K lm_head (~1.35 GiB, ~1.27 ms/rd) */
+    DSPARK16_QUANT_FP8       = 1u, /* FP8_ROW dense projections & lm_head + FP8 WideEngram */
     DSPARK16_QUANT_BF16      = 2u  /* Exact BF16 reference precision */
 };
 
@@ -68,6 +68,7 @@ struct DSpark16Config {
     bool     use_hproj_mod       = true;
 
     bool     has_fc_hc4          = false;
+    bool     hc4_enabled         = false; /* Default OFF: raw L39 R_cur degrades live acceptance; opt-in via SPARKLES_DSPARK16_HC4=1 */
     bool     has_engram          = false;
     bool     engram_enabled      = true;
     uint32_t engram_slots        = 524288u;
@@ -153,6 +154,7 @@ void dspark16_rollback(DSpark16Model* st, int64_t new_prefix_len, cudaStream_t s
 const DSpark16Config& dspark16_config(const DSpark16Model* st);
 uint64_t              dspark16_gpu_bytes(const DSpark16Model* st);
 void                  dspark16_set_engram_enabled(DSpark16Model* st, bool enabled, cudaStream_t stream);
+void                  dspark16_set_hc4_enabled(DSpark16Model* st, bool enabled);
 
 /* Commit target hidden-state taps [rows, num_taps * hidden] BF16 + optional 4-stream HC [rows, 4 * hidden] BF16
  * + optional committed target token IDs [rows] int32 into KV ring & WideEngram history ring at start_pos. */

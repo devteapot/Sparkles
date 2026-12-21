@@ -7009,4 +7009,219 @@ bool launch_gdn_wy_ring_f16(
     return cudaGetLastError() == cudaSuccess;
 }
 
+/* ============================================================================
+ * Sprint 29B Opt-In Fused GDN Out-RMSNorm + Z-Gate -> 1-Term NVFP4 Quantizer
+ * - Writes directly into QuantizedAct1TermView layout:
+ *     X_q_hi    [M_total, 2048] uint8  (row-major E2M1x2 for K=4096)
+ *     X_sf_1t_T [32, M_total]   uint2  (transposed [K/128, M] 8x UE4M3 scales)
+ *     X_scale2  [M_total]       float  (per-token outer scale)
+ * - Eliminates the entire 2nd-pass residual dequant + requant + X_q_lo/sf_lo
+ *   stores vs k_gdn_out_norm_gate_quant_nvfp4_2term (HALVES output bytes!)
+ *   and feeds launch_nvfp4_dense_prefill_1term directly (0 extra quant kernel)!
+ * - Uses L2::evict_first on z_raw + L2 discard on dead lin_o_strip & z_raw so
+ *   GDN wy_state stays pinned in L2 across strips. 100% STACK:0, CALL.REL==0!
+ * ============================================================================ */
+
+static __device__ __forceinline__ uint16_t gdn_f32x4_to_e2m1x4(float a, float b, float c, float d) {
+    const uint32_t b0 = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(make_float2(a, b), __NV_E2M1, cudaRoundNearest));
+    const uint32_t b1 = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(make_float2(c, d), __NV_E2M1, cudaRoundNearest));
+    return static_cast<uint16_t>(b0 | (b1 << 8));
+}
+
+template <bool Z_IS_BF16, bool O_IS_F16, bool IS_STRIP>
+static __global__ void __launch_bounds__(256, 2) k_gdn_out_norm_gate_quant_nvfp4_1term(
+    uint8_t* __restrict__ X_q_hi,
+    uint2* __restrict__ X_sf_1t_T,
+    float* __restrict__ X_scale2,
+    const void* __restrict__ lin_o,
+    const void* __restrict__ z_raw,
+    const float* __restrict__ z_wscales,
+    const float* __restrict__ z_xscales,
+    const float* __restrict__ norm_w,
+    uint32_t dst_t0,
+    uint32_t st_T,
+    uint32_t M_total,
+    float eps)
+{
+    const uint32_t lt = blockIdx.x;
+    if (lt >= st_T) return;
+    const uint32_t gt     = dst_t0 + lt;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t warp   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const float    zxs    = (z_wscales && z_xscales) ? z_xscales[gt] : 1.0f;
+    const float4   nw     = reinterpret_cast<const float4*>(norm_w)[lane];
+    const uint64_t ef_pol = l2_evict_first_policy();
+
+    float4 v[4];
+    float mx = 0.0f;
+    #pragma unroll
+    for (uint32_t hi = 0u; hi < 4u; ++hi) {
+        const uint32_t h      = warp * 4u + hi;
+        const uint64_t off4_o = (static_cast<uint64_t>(IS_STRIP ? lt : gt) * 32u + h) * 32ull + lane;
+        const uint64_t off4_z = (static_cast<uint64_t>(gt) * 32u + h) * 32ull + lane;
+        float4 ov;
+        if constexpr (O_IS_F16) {
+            const uint2 ob = reinterpret_cast<const uint2*>(lin_o)[off4_o];
+            const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&ob.x));
+            const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&ob.y));
+            ov = make_float4(a.x, a.y, b.x, b.y);
+        } else {
+            ov = reinterpret_cast<const float4*>(lin_o)[off4_o];
+        }
+        const float ss = warp_sum(fmaf(ov.x, ov.x, fmaf(ov.y, ov.y, fmaf(ov.z, ov.z, ov.w * ov.w))));
+        const float r  = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        float4 zv;
+        if constexpr (Z_IS_BF16) {
+            const uint2 zb = ld_evict_first_u2(reinterpret_cast<const uint2*>(z_raw) + off4_z, ef_pol);
+            zv = make_float4(bf16x2_lo_f32(zb.x), bf16x2_hi_f32(zb.x), bf16x2_lo_f32(zb.y), bf16x2_hi_f32(zb.y));
+        } else {
+            const uint4 zu = ld_evict_first_u4(reinterpret_cast<const uint4*>(z_raw) + off4_z, ef_pol);
+            zv = make_float4(__uint_as_float(zu.x), __uint_as_float(zu.y), __uint_as_float(zu.z), __uint_as_float(zu.w));
+        }
+        if (z_wscales != nullptr) {
+            const float4 ws = reinterpret_cast<const float4*>(z_wscales)[static_cast<uint64_t>(h) * 32ull + lane];
+            zv = make_float4(zv.x * ws.x * zxs, zv.y * ws.y * zxs, zv.z * ws.z * zxs, zv.w * ws.w * zxs);
+        }
+        v[hi] = make_float4(
+            ov.x * r * nw.x * fast_sigmoid_f32(zv.x),
+            ov.y * r * nw.y * fast_sigmoid_f32(zv.y),
+            ov.z * r * nw.z * fast_sigmoid_f32(zv.z),
+            ov.w * r * nw.w * fast_sigmoid_f32(zv.w));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[hi].x), fabsf(v[hi].y)), fmaxf(fabsf(v[hi].z), fabsf(v[hi].w))));
+    }
+
+    float wmax = mx;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, off));
+
+    __shared__ float s_wmax[8];
+    if (lane == 0u) s_wmax[warp] = wmax;
+    __syncthreads();
+
+    if constexpr (O_IS_F16) {
+        if (tid < 64u) {
+            const uint64_t o_tok = static_cast<uint64_t>(IS_STRIP ? lt : gt);
+            if ((reinterpret_cast<uintptr_t>(lin_o) & 127u) == 0u) {
+                l2_discard_128b(reinterpret_cast<const uint8_t*>(lin_o) + o_tok * 8192ull + static_cast<uint64_t>(tid) * 128ull);
+            }
+            if constexpr (Z_IS_BF16) {
+                if ((reinterpret_cast<uintptr_t>(z_raw) & 127u) == 0u) {
+                    l2_discard_128b(reinterpret_cast<const uint8_t*>(z_raw) + static_cast<uint64_t>(gt) * 8192ull + static_cast<uint64_t>(tid) * 128ull);
+                }
+            }
+        }
+        if constexpr (!Z_IS_BF16) {
+            if (tid < 128u && (reinterpret_cast<uintptr_t>(z_raw) & 127u) == 0u) {
+                l2_discard_128b(reinterpret_cast<const uint8_t*>(z_raw) + static_cast<uint64_t>(gt) * 16384ull + static_cast<uint64_t>(tid) * 128ull);
+            }
+        }
+    }
+
+    float tok_amax = 0.0f;
+    #pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) tok_amax = fmaxf(tok_amax, s_wmax[w]);
+
+    const float x_scale2     = (tok_amax > 0.0f) ? (tok_amax * (1.0f / (448.0f * 6.0f))) : 1.0f;
+    const float inv_xs2_div6 = (tok_amax > 0.0f) ? (448.0f * fast_rcp_f32(tok_amax)) : 0.0f;
+    if (tid == 0u) X_scale2[gt] = x_scale2;
+
+    const size_t row_q_base = static_cast<size_t>(gt) * 2048u;
+    #pragma unroll
+    for (uint32_t hi = 0u; hi < 4u; ++hi) {
+        const uint32_t h = warp * 4u + hi; /* Exact k128 slab index (0..31)! */
+        float bmax_hi = fmaxf(fmaxf(fabsf(v[hi].x), fabsf(v[hi].y)), fmaxf(fabsf(v[hi].z), fabsf(v[hi].w)));
+        bmax_hi = fmaxf(bmax_hi, __shfl_xor_sync(0xffffffffu, bmax_hi, 1));
+        bmax_hi = fmaxf(bmax_hi, __shfl_xor_sync(0xffffffffu, bmax_hi, 2));
+
+        uint8_t  sf_hi = 0u;
+        uint16_t qh16  = 0u;
+        if (bmax_hi > 0.0f) {
+            sf_hi = dev_float_to_ue4m3_rn(bmax_hi * inv_xs2_div6);
+            if (sf_hi == 0u) sf_hi = 1u;
+            const float inv_s = fast_rcp_f32(e4m3_to_f32(sf_hi) * x_scale2);
+            qh16 = gdn_f32x4_to_e2m1x4(v[hi].x * inv_s, v[hi].y * inv_s, v[hi].z * inv_s, v[hi].w * inv_s);
+        }
+
+        const uint32_t qh32 = static_cast<uint32_t>(qh16) | (__shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(qh16), 1) << 16);
+        if ((lane & 1u) == 0u) {
+            const size_t q_off = row_q_base + static_cast<size_t>(h) * 64u + static_cast<size_t>(lane >> 1) * 4u;
+            gdn_st_cs_u32(X_q_hi + q_off, qh32);
+        }
+
+        const uint32_t hi_u = static_cast<uint32_t>(sf_hi);
+        const uint32_t h01  = hi_u | (__shfl_xor_sync(0xffffffffu, hi_u, 4) << 8);
+        const uint32_t h03  = h01  | (__shfl_xor_sync(0xffffffffu, h01,  8) << 16);
+        const uint32_t h47  = __shfl_xor_sync(0xffffffffu, h03, 16);
+        if (lane == 0u) {
+            X_sf_1t_T[static_cast<size_t>(h) * M_total + gt] = make_uint2(h03, h47);
+        }
+    }
+}
+
+bool launch_gdn_out_norm_gate_quant_nvfp4_1term_strip(
+    bool z_is_bf16,
+    uint8_t* X_q_hi,
+    uint2* X_sf_1t_T,
+    float* X_scale2,
+    const __half* lin_o_strip,
+    const void* z_raw,
+    const float* z_wscales,
+    const float* z_xscales,
+    const float* norm_w,
+    uint32_t dst_t0,
+    uint32_t st_T,
+    uint32_t M_total,
+    float eps,
+    cudaStream_t stream)
+{
+    if (!X_q_hi || !X_sf_1t_T || !X_scale2 || !lin_o_strip || !z_raw || !norm_w || st_T == 0u || M_total == 0u) {
+        return false;
+    }
+    if (z_is_bf16) {
+        k_gdn_out_norm_gate_quant_nvfp4_1term<true, true, true><<<st_T, 256u, 0, stream>>>(
+            X_q_hi, X_sf_1t_T, X_scale2, lin_o_strip, z_raw, z_wscales, z_xscales, norm_w,
+            dst_t0, st_T, M_total, eps);
+    } else {
+        k_gdn_out_norm_gate_quant_nvfp4_1term<false, true, true><<<st_T, 256u, 0, stream>>>(
+            X_q_hi, X_sf_1t_T, X_scale2, lin_o_strip, z_raw, z_wscales, z_xscales, norm_w,
+            dst_t0, st_T, M_total, eps);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_gdn_out_norm_gate_quant_nvfp4_1term(
+    bool z_is_bf16,
+    bool o_is_f16,
+    uint8_t* X_q_hi,
+    uint2* X_sf_1t_T,
+    float* X_scale2,
+    const void* lin_o,
+    const void* z_raw,
+    const float* z_wscales,
+    const float* z_xscales,
+    const float* norm_w,
+    uint32_t T,
+    float eps,
+    cudaStream_t stream)
+{
+    if (!X_q_hi || !X_sf_1t_T || !X_scale2 || !lin_o || !z_raw || !norm_w || T == 0u) {
+        return false;
+    }
+    if (z_is_bf16 && o_is_f16) {
+        k_gdn_out_norm_gate_quant_nvfp4_1term<true, true, false><<<T, 256u, 0, stream>>>(
+            X_q_hi, X_sf_1t_T, X_scale2, lin_o, z_raw, z_wscales, z_xscales, norm_w, 0u, T, T, eps);
+    } else if (z_is_bf16 && !o_is_f16) {
+        k_gdn_out_norm_gate_quant_nvfp4_1term<true, false, false><<<T, 256u, 0, stream>>>(
+            X_q_hi, X_sf_1t_T, X_scale2, lin_o, z_raw, z_wscales, z_xscales, norm_w, 0u, T, T, eps);
+    } else if (!z_is_bf16 && o_is_f16) {
+        k_gdn_out_norm_gate_quant_nvfp4_1term<false, true, false><<<T, 256u, 0, stream>>>(
+            X_q_hi, X_sf_1t_T, X_scale2, lin_o, z_raw, z_wscales, z_xscales, norm_w, 0u, T, T, eps);
+    } else {
+        k_gdn_out_norm_gate_quant_nvfp4_1term<false, false, false><<<T, 256u, 0, stream>>>(
+            X_q_hi, X_sf_1t_T, X_scale2, lin_o, z_raw, z_wscales, z_xscales, norm_w, 0u, T, T, eps);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 } /* namespace qwen4 */

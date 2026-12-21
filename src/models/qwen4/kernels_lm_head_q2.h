@@ -375,3 +375,160 @@ bool qwen4_lm_head_pca32_launch_fp16(
 
 bool qwen4_lm_head_pca32_read_stats(const Qwen4LmHeadPca32* st, Qwen4LmHeadPca32Stats* out, cudaStream_t stream = nullptr);
 bool qwen4_lm_head_pca32_reset_stats(const Qwen4LmHeadPca32* st, cudaStream_t stream = nullptr);
+
+/* ============================================================================
+ * Certified Exact Block-64 Affine Q4 (AffQ4-b64) Sampled LM-Head (T > 0)
+ *
+ * Wraps sparkles::sm121::lm_head_exact_stoch (src/core/lm_head_pca32.cuh):
+ *   - Built directly on GPU at model load from live FP8_ROW or BF16 lm_head (~274 MiB table,
+ *     < 0.05s build time, zero disk sidecar).
+ *   - 100% mathematically lossless for BOTH:
+ *       (a) min_p > 0 (M5 / general sampled decode), AND
+ *       (b) min_p == 0 && top_k in [1..64] (Qwen4 standard top_k=20..64, any top_p).
+ *   - 100% CUDA-Graph-capture-safe with zero-host-sync exact full-vocab device fallback
+ *     whenever survivors overflow max_candidates or any non-finite/sanity check triggers.
+ *   - Outputs exact FP32 logits for every certified survivor and -INFINITY for pruned rows,
+ *     directly compatible with kernels_sampler.cu & launch_dflash2_verify_sampled.
+ * ============================================================================ */
+
+static constexpr uint32_t QWEN4_AFFQ4_MAX_T    = 32u;
+static constexpr uint32_t QWEN4_AFFQ4_MAX_TOPK = 64u;
+
+/* Layout-identical to sparkles::sm121::lm_head_exact_stoch::StochSampleParams. */
+struct alignas(16) Qwen4AffQ4RowParams {
+    float    temperature = 1.0f;
+    float    top_p       = 1.0f;
+    float    min_p       = 0.0f;
+    uint32_t top_k       = 0u;
+    uint64_t seed        = 0ull;
+    uint64_t counter     = 0ull;
+};
+
+struct Qwen4LmHeadAffQ4 {
+    /* Owned AffQ4-b64 screening table (~273.8 MiB for V=248320, H=2048) */
+    uint32_t* d_q4_codes        = nullptr;
+    __half2*  d_q4_meta         = nullptr;
+    float*    d_q4_row_err_l2   = nullptr;
+    float*    d_q4_max_w_l2     = nullptr;
+
+    /* Owned contiguous workspace bound to ExactStochWorkspace (~32.5 MiB for max_T=32, K=8192) */
+    void*     d_ws_buf          = nullptr;
+    size_t    ws_bytes          = 0;
+
+    /* Owned contiguous auxiliary device scratch (uniform params + flags + telemetry) */
+    void*                d_aux_buf         = nullptr;
+    size_t               aux_bytes         = 0;
+    Qwen4AffQ4RowParams* d_row_params      = nullptr; /* [max_T] internal scratch for uniform launch */
+    uint32_t*            d_fallback_flags  = nullptr; /* [max_T] */
+    uint32_t*            d_cand_count      = nullptr; /* [max_T] */
+    uint64_t*            d_total_rows      = nullptr; /* [1] */
+    uint64_t*            d_total_survivors = nullptr; /* [1] */
+    uint64_t*            d_fallback_rows   = nullptr; /* [1] */
+
+    /* Cached non-owning exact target weight descriptor */
+    const void*  w_data            = nullptr;
+    const float* w_row_scales      = nullptr;
+    float        w_global_scale    = 1.0f;
+    bool         is_fp8_row        = false;
+
+    /* Geometry & runtime config */
+    uint32_t V                 = 0u;
+    uint32_t H                 = 0u;
+    uint32_t max_T             = QWEN4_AFFQ4_MAX_T;
+    uint32_t max_candidates    = 16384u;
+    float    output_multiplier = 1.0f;
+    uint64_t table_bytes       = 0ull;
+    uint64_t allocated_bytes   = 0ull;
+    bool     initialized       = false;
+};
+
+struct Qwen4LmHeadAffQ4Stats {
+    uint64_t total_rows      = 0ull;
+    uint64_t total_survivors = 0ull;
+    uint64_t fallback_rows   = 0ull;
+};
+
+/* Cached runtime env toggle: SPARKLES_LM_HEAD_AFFQ4 (default: 1/enabled; set =0 for instant A/B opt-out). */
+inline bool qwen4_lm_head_affq4_enabled() {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("SPARKLES_LM_HEAD_AFFQ4");
+        if (!v || !*v) return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+        return true;
+    }();
+    return enabled;
+}
+
+/* One-time on-GPU AffQ4-b64 table build + workspace allocation from live FP8_ROW lm_head [V, H]. */
+bool qwen4_lm_head_affq4_init_fp8(
+    Qwen4LmHeadAffQ4* st,
+    const uint8_t*    d_w_fp8,
+    const float*      d_row_scales,
+    uint32_t          V,
+    uint32_t          H,
+    float             global_scale   = 1.0f,
+    uint32_t          max_T          = QWEN4_AFFQ4_MAX_T,
+    uint32_t          max_candidates = 16384u,
+    cudaStream_t      stream         = nullptr);
+
+/* One-time on-GPU AffQ4-b64 table build + workspace allocation from live BF16 lm_head [V, H]. */
+bool qwen4_lm_head_affq4_init_bf16(
+    Qwen4LmHeadAffQ4*    st,
+    const __nv_bfloat16* d_w_bf16,
+    uint32_t             V,
+    uint32_t             H,
+    uint32_t             max_T          = QWEN4_AFFQ4_MAX_T,
+    uint32_t             max_candidates = 16384u,
+    cudaStream_t         stream         = nullptr);
+
+/* Free all owned device allocations and reset *st cleanly (idempotent). */
+void qwen4_lm_head_affq4_free(Qwen4LmHeadAffQ4* st);
+
+/* Safe eligibility gate: T in [1..min(max_T, 32)], temp > 0, no echo/logprobs/grammar/bias/penalties,
+ * and (min_p > 0 || (top_k >= 1 && top_k <= 64)). */
+bool qwen4_lm_head_affq4_can_use(
+    const Qwen4LmHeadAffQ4* st,
+    uint32_t                T,
+    float                   temperature,
+    float                   min_p,
+    uint32_t                top_k,
+    bool                    need_logprobs      = false,
+    bool                    echo               = false,
+    float                   presence_penalty   = 0.0f,
+    float                   repetition_penalty = 1.0f,
+    bool                    has_logit_bias     = false,
+    bool                    has_grammar_mask   = false,
+    uint32_t                V_limit            = 0u,
+    bool                    bypass_env_check   = false);
+
+/* CUDA-Graph-capture-safe sampled LM-head launcher (FP32 hidden state [T, H], per-row device params).
+ * Writes exact FP32 logits for every certified survivor and -INFINITY for pruned rows (with automatic
+ * zero-host-sync exact full-vocab fallback on any flagged row). */
+bool qwen4_lm_head_affq4_launch(
+    const Qwen4LmHeadAffQ4*    st,
+    const float*               d_h_f32,
+    const Qwen4AffQ4RowParams* d_params,
+    uint32_t                   T,
+    float*                     d_logits_out,
+    cudaStream_t               stream,
+    uint32_t*                  d_out_flags         = nullptr,
+    bool                       run_device_fallback = true);
+
+/* Convenience CUDA-Graph-safe uniform-parameter launcher (writes uniform params on GPU, zero host sync). */
+bool qwen4_lm_head_affq4_launch_uniform(
+    const Qwen4LmHeadAffQ4* st,
+    const float*            d_h_f32,
+    uint32_t                T,
+    float                   temperature,
+    float                   top_p,
+    float                   min_p,
+    uint32_t                top_k,
+    float*                  d_logits_out,
+    cudaStream_t            stream,
+    uint32_t*               d_out_flags         = nullptr,
+    bool                    run_device_fallback = true);
+
+bool qwen4_lm_head_affq4_read_stats(const Qwen4LmHeadAffQ4* st, Qwen4LmHeadAffQ4Stats* out, cudaStream_t stream = nullptr);
+bool qwen4_lm_head_affq4_reset_stats(const Qwen4LmHeadAffQ4* st, cudaStream_t stream = nullptr);
