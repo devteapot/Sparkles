@@ -1298,6 +1298,7 @@ static void test_tool_calling_and_jinja() {
             d_mal.push_token(tid);
             if (d_mal.has_tool_error()) break;
         }
+        d_mal.finish();
         if (!d_mal.has_tool_error() || d_mal.has_tool_calls()) {
             fprintf(stderr, "FAIL Test 5D: malformed tool call was not rejected!\n");
             exit(1);
@@ -1370,6 +1371,7 @@ static void test_tool_calling_and_jinja() {
             d_nonl.push_token(tid);
             if (d_nonl.has_tool_error()) break;
         }
+        d_nonl.finish();
         if (!d_nonl.has_tool_error() || d_nonl.has_tool_calls()) {
             fprintf(stderr, "FAIL Test 5D: missing newline before </parameter> after streamed chunks was not rejected!\n");
             exit(1);
