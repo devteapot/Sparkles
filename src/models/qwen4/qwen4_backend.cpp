@@ -838,9 +838,13 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         }
     }
 
-    /* Auto-discover companion PLE Q4/FP8, MoE INT3, PCA-32, DSpark-16/DFlash2 & Vision assets */
+    /* Auto-discover companion PLE FP8/Q4, MoE INT3, PCA-32, DSpark-16/DFlash2 & Vision assets.
+     * Prefer exact FP8 PLE by default so MOEI3GU1 (L2..L38) does not compound with 4-bit PLE
+     * quantization noise on long greedy <think> rollouts or B=4 DFlash2 acceptance.
+     * PLEQ4LM1 remains opt-in via --ple-q4-file or SPARKLES_PLE_Q4=1 (and automatic fallback
+     * when qwen4_ple_fp8.bin is absent). */
     if (!no_ple_fp8 && out.opts.ple_fp8_file.empty() && out.opts.ple_q4_file.empty() && out.ple_dir.empty()) {
-        if (!out.opts.ple_disk && !no_ple_q4 && env_flag_enabled("SPARKLES_PLE_Q4", true)) {
+        if (!out.opts.ple_disk && !no_ple_q4 && env_flag_enabled("SPARKLES_PLE_Q4", false)) {
             const std::string ple_q4 = discover_ple_q4_file(common.model_path);
             if (!ple_q4.empty()) {
                 out.opts.ple_q4_file = ple_q4;
@@ -852,6 +856,12 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
             if (!ple_fp8.empty()) {
                 out.opts.ple_fp8_file = ple_fp8;
                 out.opts.ple_fp8 = true;
+            } else if (!out.opts.ple_disk && !no_ple_q4) {
+                const std::string ple_q4 = discover_ple_q4_file(common.model_path);
+                if (!ple_q4.empty()) {
+                    out.opts.ple_q4_file = ple_q4;
+                    out.opts.ple_fp8 = true;
+                }
             }
         }
     }
@@ -925,8 +935,8 @@ public:
             "Qwen4 Backend Options (--arch qwen4, canonical flagship stack ON by default):\n"
             "  --ple-dir <dir>              HF safetensors dir for external PLE shards\n"
             "  --ple-fp8-file <path>        Pre-baked PLEFP8 or PLEQ4LM1 binary file (auto-discovered next to --model / models/)\n"
-            "  --ple-q4-file <path>         Pre-baked 4-bit Lloyd-Max PLEQ4LM1 binary file (-9.2 GiB vs FP8)\n"
-            "  --no-ple-q4                  Disable automatic qwen4_ple_q4.bin discovery (use FP8 PLE)\n"
+            "  --ple-q4-file <path>         Opt-in 4-bit Lloyd-Max PLEQ4LM1 binary (-9.9 GiB vs FP8; or SPARKLES_PLE_Q4=1)\n"
+            "  --no-ple-q4                  Disable PLEQ4LM1 opt-in / fallback discovery (require FP8 PLE)\n"
             "  --moe-int3-file <path>       Dual-resident INT3 g128 MoE gate/up sidecar (MOEI3GU1, decode/verify only)\n"
             "  --no-moe-int3                Disable automatic qwen4_moe_int3_gu.bin discovery\n"
             "  --lm-pca32-file <path>       Opt-in PCA-32 L2 exact-certificate greedy lm_head sidecar (LMPCA321)\n"

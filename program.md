@@ -127,3 +127,9 @@ d4e5f6g	0.00	0.0	NAN	0.0	0.0%	crash	broken NVFP4 scale swizzle index
   - SMB 55.7K Fidelity: **`1.323062` short** (`-0.0033` better than `v3.4.0`) / **`0.616859` 32K** (`nf=0`).
   - **`hard` n=32 `32/32` (`100.0%`, `+4` vs `v3.4.0` `28/32`)**, `hard-smoke c4/1536 12/12`, Vision E2E **`12/12`**, `512/512` code `Q2=0 vs 1`.
   - Speedups & thermals: `c1 code +16.3%..+19.9%`, `math +9.2%`, `json +8.7%`, `prose +4.0%..+7.8%`, `C2 +20.0%`, `C8 +6.8%..+10.3%`, Staggered C4 wall `-6.8%`, peak `70.3–80.2W / 81–82°C`.
+
+### Sprint 28.1 Pre-Tag SMB Blocker Fix
+
+- **Root Cause:** Compounding quantization drift from `PLEQ4LM1 + MOEI3GU1` on long greedy `<think>` rollouts and `B=4` DFlash2 acceptance.
+- **Fix:** Restore exact `PLE_FP8` as default alongside `MOEI3GU1 L2..L38` (`max_t=32`, `SPARKLES_MOE_INT3_{FIRST_LAYER,END_LAYER,MAX_T}` controls); keep `PLE_Q4` (`PLEQ4LM1`) opt-in via `--ple-q4-file` / `SPARKLES_PLE_Q4=1` and automatic fallback when `qwen4_ple_fp8.bin` is absent.
+- **Verified SMB 3-Lane Gate (`15/15` gates, ZERO regressions):** `code 189.43`, `prose 117.42 (+8.3%)`, `struct 293.88 (+3.2%)`, `C1 144.62 (+4.9%)`, `C2 212.16 (+8.9%)`, **`C4 320.64 (+8.9%..+10.3%)`**, **`C8 418.38 (+10.1%..+12.3%)`**, Fidelity `20.0/20` (`0.0000` delta), `71.0W / 83°C / 79.2 GiB` UMA.

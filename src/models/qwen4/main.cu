@@ -225,8 +225,8 @@ static void print_usage(const char* prog) {
         "  --tokenizer-dir <dir>    Tokenizer directory (optional, for prompt strings / logprob text)\n"
         "  --ple-dir <dir>          HF safetensors directory for external PLE shards\n"
         "  --ple-fp8-file <path>    Pre-baked PLEFP8/PLEQ4LM1 binary file (skips BF16 shards & GPU quant)\n"
-        "  --ple-q4-file <path>     Pre-baked 4-bit Lloyd-Max PLEQ4LM1 binary file (-9.2 GiB vs FP8)\n"
-        "  --no-ple-q4              Disable automatic qwen4_ple_q4.bin discovery\n"
+        "  --ple-q4-file <path>     Opt-in 4-bit Lloyd-Max PLEQ4LM1 binary (-9.9 GiB vs FP8; or SPARKLES_PLE_Q4=1)\n"
+        "  --no-ple-q4              Disable PLEQ4LM1 opt-in / fallback discovery\n"
         "  --moe-int3-file <path>   Dual-resident INT3 g128 MoE gate/up sidecar (MOEI3GU1)\n"
         "  --no-moe-int3            Disable automatic qwen4_moe_int3_gu.bin discovery\n"
         "  --lm-pca32-file <path>   Opt-in PCA-32 L2 exact-certificate greedy lm_head sidecar\n"
@@ -572,10 +572,14 @@ int main(int argc, char** argv) {
         const size_t sl = model_path.find_last_of('/');
         const std::string mdir = (sl == std::string::npos) ? std::string(".") : model_path.substr(0, sl);
         if (!no_ple_q4 && !opts.ple_disk && opts.ple_q4_file.empty() && opts.ple_fp8_file.empty() &&
-            ple_dir.empty() && env_on("SPARKLES_PLE_Q4", true)) {
-            const std::string p = mdir + "/qwen4_ple_q4.bin";
-            if (file_exists(p)) {
-                opts.ple_q4_file = p;
+            ple_dir.empty()) {
+            const std::string p_q4  = mdir + "/qwen4_ple_q4.bin";
+            const std::string p_fp8 = mdir + "/qwen4_ple_fp8.bin";
+            if (env_on("SPARKLES_PLE_Q4", false) && file_exists(p_q4)) {
+                opts.ple_q4_file = p_q4;
+                opts.ple_fp8 = true;
+            } else if (!file_exists(p_fp8) && file_exists(p_q4)) {
+                opts.ple_q4_file = p_q4;
                 opts.ple_fp8 = true;
             }
         }
