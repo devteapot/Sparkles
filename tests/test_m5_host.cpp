@@ -157,10 +157,13 @@ int test_sharded_safetensors(const std::string& tmp_dir) {
     const std::string st_dir = tmp_dir + "/st_sharded";
     ::mkdir(st_dir.c_str(), 0755);
 
-    /* Shard 1: BF16 tensor under VLM prefix `model.language_model.norm.weight` */
+    /* Shard 1: BF16 language-model and projector norms under separate prefixes. */
     {
-        uint16_t vals[4] = {f32_to_bf16(1.0f), f32_to_bf16(-2.5f), f32_to_bf16(0.25f), f32_to_bf16(4.0f)};
-        const std::string hdr = R"({"model.language_model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}})";
+        uint16_t vals[6] = {f32_to_bf16(1.0f), f32_to_bf16(-2.5f), f32_to_bf16(0.25f), f32_to_bf16(4.0f)};
+        const std::string hdr = R"({
+            "model.language_model.norm.weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]},
+            "model.multi_modal_projector.norm.weight":{"dtype":"BF16","shape":[2],"data_offsets":[8,12]}
+        })";
         uint64_t hlen = hdr.size();
         std::vector<uint8_t> buf(8u + hlen + sizeof(vals));
         std::memcpy(buf.data(), &hlen, 8u);
@@ -182,6 +185,7 @@ int test_sharded_safetensors(const std::string& tmp_dir) {
     const std::string idx = R"({
         "weight_map": {
             "model.language_model.norm.weight": "shard-01.safetensors",
+            "model.multi_modal_projector.norm.weight": "shard-01.safetensors",
             "model.residual_readout.logit": "shard-02.safetensors"
         }
     })";
@@ -190,11 +194,13 @@ int test_sharded_safetensors(const std::string& tmp_dir) {
     sparkles::m5::M5SafetensorsReader r;
     std::string err;
     CHECK(r.open(st_dir, err), err.c_str());
-    CHECK(r.num_shards() == 2u && r.num_tensors() == 2u, "shard/tensor count mismatch");
+    CHECK(r.num_shards() == 2u && r.num_tensors() == 3u, "shard/tensor count mismatch");
 
     const auto* t1 = r.find_lm("norm.weight");
     const auto* t2 = r.find_lm("residual_readout.logit");
     CHECK(t1 != nullptr && t2 != nullptr, "prefix-normalized lookup failed");
+    const auto* projector_norm = r.find_vision("multi_modal_projector.norm.weight");
+    CHECK(projector_norm && projector_norm->numel() == 2u, "HF projector norm lookup failed");
     std::vector<float> v1, v2;
     CHECK(r.read_as_f32(t1, v1) && v1.size() == 4u && std::fabs(v1[1] - (-2.5f)) < 1e-3f, "BF16->F32 decode failed");
     CHECK(r.read_as_f32(t2, v2) && v2.size() == 3u && std::fabs(v2[2] - 0.3f) < 1e-6f, "F32 decode failed");
@@ -1266,7 +1272,8 @@ int test_packed_mxfp4_converted_format(const std::string& tmp_dir) {
         "\"layers.1.ffn.ffn.w1.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,32],\"data_offsets\":[0,32]},"
         "\"layers.1.ffn.ffn.w1.qscale_weight\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[32,36]},"
         "\"layers.5.experts.0.w1.weight\":{\"dtype\":\"U8\",\"shape\":[1,16],\"data_offsets\":[36,52]},"
-        "\"layers.5.experts.0.w1.weight_scale\":{\"dtype\":\"U8\",\"shape\":[1,1],\"data_offsets\":[52,53]}"
+        "\"layers.5.experts.0.w1.weight_scale\":{\"dtype\":\"U8\",\"shape\":[1,1],\"data_offsets\":[52,53]},"
+        "\"norm.weight\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[54,62]}"
         "}";
     {
         std::ofstream sf(rc_dir + "/consolidated.safetensors", std::ios::binary);
@@ -1278,6 +1285,9 @@ int test_packed_mxfp4_converted_format(const std::string& tmp_dir) {
 
     sparkles::m5::M5SafetensorsReader reader;
     CHECK(reader.open(rc_dir, err), err.c_str());
+    CHECK(reader.find_lm("norm.weight") != nullptr, "native text norm lookup failed");
+    CHECK(reader.find_vision("multi_modal_projector.norm.weight") == nullptr,
+          "projector norm lookup must reject the bare language-model norm");
     CHECK(reader.find_vision("multi_modal_projector.pre_mm_projector_norm.weight") != nullptr,
           "unprefixed pre_mm_projector_norm.weight lookup failed");
     CHECK(reader.find_vision("multi_modal_projector.patch_merger.merging_layer.weight") != nullptr,
