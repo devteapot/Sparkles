@@ -8,6 +8,8 @@
 #include "qwen4_bpe.h"
 #include "sparkles_json.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -453,6 +456,439 @@ int test_qwen4_malformed_outside_param_still_errors(const std::string& tmp_dir) 
     return 0;
 }
 
+/* Test 4: Parallel BPE (Path A newline-split + Path B single-line) 100% bit-exact parity,
+ * edge-case pre-tokenizer boundaries, max_tokens truncation parity, env toggle, TLS cache
+ * isolation, and 16-thread concurrent encode_bounded stress test. */
+int test_qwen4_parallel_bpe_parity_and_stress(const std::string& tmp_dir) {
+    const std::vector<std::string> merges = {
+        "th", "he", "the", " the", "in", "ng", "ing", "er", "re", "on", "at", "en",
+        "es", "or", "te", "ti", "al", "an", "de", "co", "ro", "st", "li", "ri",
+        " function", " return", " const", " uint32", " value", " cache", " token",
+        "'s", "'t", "'re", "'ve", "'m", "'ll", "'d", "'S", "'T", "'LL",
+        "    ", "\t\t", "\r\n", "\n\n", "\n\n\n", "...", "///", "---", "!!!",
+        "café", "日本", "語", "テスト", "🚀", "🔥", "⚡",
+        "{\"id\":", ",\"text\":\"", "\",\"flag\":true}"
+    };
+
+    sparkles::Qwen4Tokenizer tok;
+    CHECK(build_synthetic_qwen4_tokenizer(tmp_dir + "/q4_par_tok_1", merges, tok),
+          "build synthetic Qwen4 parallel tokenizer");
+
+    /* Adversarial multi-line block covering every Qwen4 pre-tokenizer branch & boundary:
+     * contractions at line start ('s/'t/'re/'ve/'m/'ll/'d, uppercase), CRLF, \n\n\n,
+     * blank whitespace lines (\n    \n), space/tab indentation (including >64 spaces),
+     * leading punct/digits/CJK/emoji/combining marks/Unicode whitespace/invalid UTF-8. */
+    const std::string deep_indent(72u, ' ');
+    const std::string adv_block =
+        "The quick brown fox jumps over 1234567890 lazy dogs! don't can't we're I've they'll\n"
+        "'s leading contraction lower\n"
+        "'t leading contraction t\r\n"
+        "'re leading contraction re\n"
+        "'ve leading contraction ve\n"
+        "'m leading contraction m\n"
+        "'ll leading contraction ll\n"
+        "'d leading contraction d\n"
+        "'S 'T 'RE 'VE 'M 'LL 'D uppercase contractions\n"
+        "...leading punctuation line\n"
+        "///triple slash comment\r\n"
+        "---dashed separator\n"
+        "!!!bangs\n"
+        ";semicolon;\n\n\n"
+        "    \n"
+        "    indented four spaces with const uint32_t value = cache_token(42);\n"
+        "\t\tindented two tabs with return function;\n" +
+        deep_indent + "deeply indented >64 spaces line\n"
+        "0123456789 leading digits line\n"
+        "日本語テスト漢字カタカナひらがな leading CJK line\n"
+        "🚀🔥⚡👨‍👩‍👧‍👦 leading emoji line\n"
+        "\xCC\x81" "combining acute accent at line start\n"
+        "\xC2\xA0" "NBSP after newline\n"
+        "\xE3\x80\x80" "ideographic space after newline\n"
+        "  \xC2\xA0\n"
+        "trailing spaces before newline   \n"
+        "InvalidUTF8:\x80\xFE\xFF\xC0\xAF end.\r\n"
+        "\x80invalid_byte_at_line_start\n";
+
+    /* 32 KiB+ and 256 KiB+ multi-line corpora */
+    std::string multi_32k;
+    multi_32k.reserve(40u * 1024u);
+    while (multi_32k.size() < 36u * 1024u) {
+        multi_32k += adv_block;
+    }
+
+    std::string multi_256k;
+    multi_256k.reserve(270u * 1024u);
+    while (multi_256k.size() < 262144u) {
+        multi_256k += adv_block;
+    }
+
+    /* Multi-line corpus with special tokens interspersed across large (>12 KiB) ordinary spans */
+    std::string multi_special;
+    multi_special.reserve(96u * 1024u);
+    for (int i = 0; i < 6; ++i) {
+        multi_special += "<|im_start|>user\n";
+        for (int j = 0; j < 18; ++j) multi_special += adv_block;
+        multi_special += "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        for (int j = 0; j < 4; ++j) multi_special += adv_block;
+        multi_special += "</think><tool_call>\n<function=ping>\n</function>\n</tool_call><|im_end|>\n";
+    }
+
+    /* Single-line minified JSON (> 48 KiB, ZERO newlines -> forces Path B) */
+    std::string single_json;
+    single_json.reserve(64u * 1024u);
+    single_json.push_back('[');
+    for (int i = 0; i < 420; ++i) {
+        if (i > 0) single_json.push_back(',');
+        single_json += "{\"id\":" + std::to_string(i * 12345 + 67) +
+                       ",\"text\":\"the quick café 日本語 🚀 don't can't we're function return const value "
+                       "1234567890 ... /// ---\",\"flag\":true}";
+    }
+    single_json.push_back(']');
+    CHECK(single_json.size() > 48u * 1024u && single_json.find('\n') == std::string::npos,
+          "single_json must be >48 KiB with zero newlines");
+
+    /* Single-line minified JSON with interspersed special tokens */
+    std::string single_json_special =
+        "<|im_start|>user" + single_json + "<tool_call>" + single_json.substr(0, 16384u) + "</tool_call><|im_end|>";
+
+    /* Pure non-ASCII CJK/emoji single-line corpus (> 36 KiB, zero newlines, zero digits,
+     * zero ASCII letters -> guaranteed to bypass Path A and exercise Path B directly!) */
+    std::string pure_cjk_pathb;
+    pure_cjk_pathb.reserve(40u * 1024u);
+    const std::string cjk_unit = "日本語テスト漢字カタカナひらがな🚀🔥⚡中文自然语言处理模型加速";
+    while (pure_cjk_pathb.size() < 36u * 1024u) {
+        pure_cjk_pathb += cjk_unit;
+    }
+
+    /* Single-line adversarial ASCII contractions, digits, combining marks, and UTF-8 */
+    std::string single_adv_inline;
+    single_adv_inline.reserve(40u * 1024u);
+    const std::string inline_unit =
+        "don't can't we're I've they'll don'r a9's 0123456789 foo   bar cafe\xCC\x81 's't're've'm'll'd ";
+    while (single_adv_inline.size() < 36u * 1024u) {
+        single_adv_inline += inline_unit;
+    }
+
+    /* Pure indented multi-line code (every single line begins with 4 spaces -> exercises lookahead Path A) */
+    std::string all_indented;
+    all_indented.reserve(40u * 1024u);
+    for (int i = 0; i < 600; ++i) {
+        all_indented += "    const uint32_t value_" + std::to_string(i) +
+                        " = compute_cache_token(idx + " + std::to_string(i) + "); // café 日本語\n";
+    }
+
+    auto verify_exact_all = [&](const sparkles::Qwen4Tokenizer& t, std::string_view s,
+                                bool allow_sp, const char* label, bool full_caps = true) -> bool {
+        const auto ref = t.encode_single_thread(s, allow_sp);
+        const auto par_cold = t.encode(s, allow_sp);
+        const auto par_warm = t.encode(s, allow_sp);
+        if (ref != par_cold || ref != par_warm) {
+            std::fprintf(stderr, "[FAIL] %s mismatch: ref=%zu cold=%zu warm=%zu\n",
+                         label, ref.size(), par_cold.size(), par_warm.size());
+            return false;
+        }
+
+        /* Verify exact max_tokens truncation parity across boundary cases */
+        std::vector<size_t> caps;
+        if (full_caps) {
+            caps = {
+                1u, 17u, 1023u, 1024u, 1111u,
+                ref.size() / 2u,
+                (ref.size() > 1u) ? (ref.size() - 1u) : 1u,
+                ref.size(),
+                ref.size() + 1u
+            };
+        } else {
+            caps = {
+                1111u,
+                ref.size() / 2u,
+                (ref.size() > 1u) ? (ref.size() - 1u) : 1u,
+                ref.size()
+            };
+        }
+        for (size_t cap : caps) {
+            std::vector<int32_t> ref_out, par_out;
+            const bool ref_ok = t.encode_bounded_single_thread(s, allow_sp, cap, ref_out);
+            const bool par_ok = t.encode_bounded(s, allow_sp, cap, par_out);
+            if (ref_ok != par_ok || ref_out != par_out) {
+                std::fprintf(stderr, "[FAIL] %s max_tokens=%zu mismatch: ref_ok=%d(%zu) par_ok=%d(%zu)\n",
+                             label, cap, (int)ref_ok, ref_out.size(), (int)par_ok, par_out.size());
+                return false;
+            }
+            const bool expect_ok = (ref.size() <= cap);
+            if (par_ok != expect_ok) {
+                std::fprintf(stderr, "[FAIL] %s max_tokens=%zu unexpected ok=%d expect=%d\n",
+                             label, cap, (int)par_ok, (int)expect_ok);
+                return false;
+            }
+            const size_t expect_len = std::min(ref.size(), cap);
+            if (par_out.size() != expect_len || !std::equal(par_out.begin(), par_out.end(), ref.begin())) {
+                std::fprintf(stderr, "[FAIL] %s max_tokens=%zu prefix mismatch: got=%zu expect=%zu\n",
+                             label, cap, par_out.size(), expect_len);
+                return false;
+            }
+        }
+
+        /* Also verify pre-populated `out` vector (e.g., multi-segment chat template) */
+        if (full_caps && ref.size() > 1500u) {
+            const std::vector<int32_t> prefix = {1, 2, 3, 4, 5};
+            for (size_t cap : {prefix.size(), prefix.size() + 1200u, prefix.size() + ref.size() - 1u,
+                               prefix.size() + ref.size()}) {
+                std::vector<int32_t> ref_out = prefix;
+                std::vector<int32_t> par_out = prefix;
+                const bool ref_ok = t.encode_bounded_single_thread(s, allow_sp, cap, ref_out);
+                const bool par_ok = t.encode_bounded(s, allow_sp, cap, par_out);
+                if (ref_ok != par_ok || ref_out != par_out) {
+                    std::fprintf(stderr, "[FAIL] %s pre-populated cap=%zu mismatch\n", label, cap);
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    CHECK(verify_exact_all(tok, multi_32k, false, "multi_32k ordinary"), "multi_32k ordinary failed");
+    CHECK(verify_exact_all(tok, multi_256k, false, "multi_256k ordinary", /*full_caps=*/false), "multi_256k ordinary failed");
+    CHECK(verify_exact_all(tok, multi_special, true, "multi_special allow_special=true"), "multi_special true failed");
+    CHECK(verify_exact_all(tok, multi_special, false, "multi_special allow_special=false"), "multi_special false failed");
+    CHECK(verify_exact_all(tok, single_json, false, "single_json inline Path A"), "single_json failed");
+    CHECK(verify_exact_all(tok, single_json_special, true, "single_json_special"), "single_json_special failed");
+    CHECK(verify_exact_all(tok, single_adv_inline, false, "single_adv_inline contractions/digits"), "single_adv_inline failed");
+    CHECK(verify_exact_all(tok, pure_cjk_pathb, false, "pure_cjk Path B"), "pure_cjk Path B failed");
+    CHECK(verify_exact_all(tok, all_indented, false, "all_indented Path A"), "all_indented failed");
+
+    /* Boundary check right around special tokens with max_tokens */
+    {
+        const auto full = tok.encode_single_thread(multi_special, true);
+        size_t sp_idx = 0u;
+        for (size_t i = 0u; i < full.size(); ++i) {
+            if (i > 1200u && tok.is_special_token(full[i])) {
+                sp_idx = i;
+                break;
+            }
+        }
+        CHECK(sp_idx > 1200u, "expected special token after index 1200");
+        for (size_t cap : {sp_idx - 1u, sp_idx, sp_idx + 1u, sp_idx + 2u}) {
+            std::vector<int32_t> ref_out, par_out;
+            const bool rok = tok.encode_bounded_single_thread(multi_special, true, cap, ref_out);
+            const bool pok = tok.encode_bounded(multi_special, true, cap, par_out);
+            CHECK(rok == pok && ref_out == par_out && par_out.size() == cap,
+                  "max_tokens boundary around special token mismatch");
+        }
+    }
+
+    /* Verify SPARKLES_QWEN4_PARALLEL_BPE=0 vs 1 toggle produces bit-exact output */
+    {
+        const char* prev_env = std::getenv("SPARKLES_QWEN4_PARALLEL_BPE");
+        const std::string saved = prev_env ? std::string(prev_env) : std::string();
+        const bool had_prev = (prev_env != nullptr);
+
+        ::setenv("SPARKLES_QWEN4_PARALLEL_BPE", "0", 1);
+        const auto env0_ml = tok.encode(multi_32k, false);
+        const auto env0_sl = tok.encode(single_json, false);
+        const auto env0_sp = tok.encode(multi_special, true);
+
+        ::setenv("SPARKLES_QWEN4_PARALLEL_BPE", "1", 1);
+        const auto env1_ml = tok.encode(multi_32k, false);
+        const auto env1_sl = tok.encode(single_json, false);
+        const auto env1_sp = tok.encode(multi_special, true);
+
+        if (had_prev) ::setenv("SPARKLES_QWEN4_PARALLEL_BPE", saved.c_str(), 1);
+        else          ::unsetenv("SPARKLES_QWEN4_PARALLEL_BPE");
+
+        CHECK(env0_ml == env1_ml && env0_sl == env1_sl && env0_sp == env1_sp,
+              "SPARKLES_QWEN4_PARALLEL_BPE=0 vs 1 parity mismatch");
+    }
+
+    /* Cache-isolation check: second tokenizer with reversed merge ranks must NEVER reuse tok's TLS cache! */
+    {
+        std::vector<std::string> rev_merges(merges.rbegin(), merges.rend());
+        sparkles::Qwen4Tokenizer tok2;
+        CHECK(build_synthetic_qwen4_tokenizer(tmp_dir + "/q4_par_tok_2", rev_merges, tok2),
+              "build synthetic reversed Qwen4 tokenizer");
+        CHECK(verify_exact_all(tok2, multi_32k, false, "tok2 cache isolation multi_32k"),
+              "TLS cache isolation failed on multi_32k");
+        CHECK(verify_exact_all(tok2, single_json, false, "tok2 cache isolation single_json"),
+              "TLS cache isolation failed on single_json");
+    }
+
+    /* 16-thread concurrent encode_bounded stress test (exercises busy_ inline fallback + zero deadlocks/races) */
+    {
+        const auto ref_ml = tok.encode_single_thread(multi_32k, false);
+        const auto ref_sl = tok.encode_single_thread(single_json, false);
+        const auto ref_sp = tok.encode_single_thread(multi_special, true);
+        const size_t cap_ml = ref_ml.size() / 2u;
+        std::vector<int32_t> ref_cap_ml;
+        const bool ref_cap_ok = tok.encode_bounded_single_thread(multi_32k, false, cap_ml, ref_cap_ml);
+        CHECK(!ref_cap_ok && ref_cap_ml.size() == cap_ml, "ref_cap_ml setup failed");
+
+        constexpr int kThreads = 16;
+        std::vector<int> errs(kThreads, 0);
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int ti = 0; ti < kThreads; ++ti) {
+            threads.emplace_back([&, ti]() {
+                for (int r = 0; r < 6; ++r) {
+                    std::vector<int32_t> out_ml, out_sl, out_sp, out_cap;
+                    if (!tok.encode_bounded(multi_32k, false, 0u, out_ml) || out_ml != ref_ml) {
+                        errs[ti] = 1;
+                        return;
+                    }
+                    if (!tok.encode_bounded(single_json, false, 0u, out_sl) || out_sl != ref_sl) {
+                        errs[ti] = 2;
+                        return;
+                    }
+                    if (!tok.encode_bounded(multi_special, true, 0u, out_sp) || out_sp != ref_sp) {
+                        errs[ti] = 3;
+                        return;
+                    }
+                    if (tok.encode_bounded(multi_32k, false, cap_ml, out_cap) != ref_cap_ok ||
+                        out_cap != ref_cap_ml) {
+                        errs[ti] = 4;
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        for (int ti = 0; ti < kThreads; ++ti) {
+            CHECK(errs[ti] == 0, "16-thread concurrent encode_bounded stress test failed");
+        }
+    }
+
+    /* Optional real-vocab parity & benchmark when QWEN4_TOKENIZER_DIR is provided in env */
+    const char* env_tok_dir = std::getenv("QWEN4_TOKENIZER_DIR");
+    if (env_tok_dir && env_tok_dir[0] != '\0') {
+        struct stat st{};
+        const std::string dir(env_tok_dir);
+        if (::stat((dir + "/tiktoken.model").c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            sparkles::Qwen4Tokenizer real_tok;
+            CHECK(real_tok.load(dir), "load real Qwen4 tiktoken.model from QWEN4_TOKENIZER_DIR");
+            CHECK(verify_exact_all(real_tok, multi_32k, false, "real Qwen4 multi_32k"),
+                  "real Qwen4 multi_32k parity failed");
+            CHECK(verify_exact_all(real_tok, multi_special, true, "real Qwen4 multi_special"),
+                  "real Qwen4 multi_special parity failed");
+            CHECK(verify_exact_all(real_tok, single_json, false, "real Qwen4 single_json"),
+                  "real Qwen4 single_json parity failed");
+            CHECK(verify_exact_all(real_tok, single_adv_inline, false, "real Qwen4 single_adv_inline"),
+                  "real Qwen4 single_adv_inline parity failed");
+            CHECK(verify_exact_all(real_tok, pure_cjk_pathb, false, "real Qwen4 pure_cjk Path B"),
+                  "real Qwen4 pure_cjk Path B parity failed");
+            CHECK(verify_exact_all(real_tok, all_indented, false, "real Qwen4 all_indented"),
+                  "real Qwen4 all_indented parity failed");
+
+            /* Benchmark 8K / 32K / 128K / 262K multi-line code + 128K minified JSON */
+            const std::string code_unit =
+                "namespace sparkles {\n"
+                "static inline float compute_attention_score(const float* q, const float* k, int d) {\n"
+                "    float acc = 0.0f; // don't overflow, we're accumulating FP32 dot product\n"
+                "    for (int i = 0; i < d; ++i) acc += q[i] * k[i]; // café 日本語 🚀 1234567890\n"
+                "    return acc * 0.0883883476f;\n"
+                "}\n"
+                "} /* namespace sparkles */\n\n";
+
+            auto make_code_bytes = [&](size_t target_bytes) -> std::string {
+                std::string s;
+                s.reserve(target_bytes + code_unit.size() + 64u);
+                size_t idx = 0u;
+                while (s.size() < target_bytes) {
+                    s += "// Block " + std::to_string(idx++) + "\n" + code_unit;
+                }
+                return s;
+            };
+
+            auto make_json_bytes = [&](size_t target_bytes) -> std::string {
+                std::string s;
+                s.reserve(target_bytes + 256u);
+                s.push_back('[');
+                size_t idx = 0u;
+                while (s.size() < target_bytes) {
+                    if (idx > 0u) s.push_back(',');
+                    s += "{\"id\":" + std::to_string(idx * 1009u + 7u) +
+                         ",\"name\":\"kernel_layer_" + std::to_string(idx) +
+                         "\",\"desc\":\"The quick brown fox jumps over 1234567890 lazy dogs! café 日本語 🚀\","
+                         "\"ok\":true}";
+                    ++idx;
+                }
+                s.push_back(']');
+                return s;
+            };
+
+            const std::vector<std::pair<const char*, std::string>> benches = {
+                {"multiline_8K",    make_code_bytes(8192u)},
+                {"multiline_32K",   make_code_bytes(32768u)},
+                {"multiline_128K",  make_code_bytes(131072u)},
+                {"multiline_262K",  make_code_bytes(262144u)},
+                {"json_128K_pathB", make_json_bytes(131072u)},
+            };
+
+            const char* prev_env = std::getenv("SPARKLES_QWEN4_PARALLEL_BPE");
+            const std::string saved = prev_env ? std::string(prev_env) : std::string();
+            const bool had_prev = (prev_env != nullptr);
+
+            for (const auto& b : benches) {
+                const std::string& payload = b.second;
+                const auto ref_ids = real_tok.encode_single_thread(payload, false);
+
+                /* Measure SPARKLES_QWEN4_PARALLEL_BPE=0 (median of 5 runs after 1 warmup) */
+                ::setenv("SPARKLES_QWEN4_PARALLEL_BPE", "0", 1);
+                std::vector<int32_t> ids0 = real_tok.encode(payload, false);
+                CHECK(ids0 == ref_ids, "real Qwen4 bench env=0 parity mismatch");
+                std::vector<double> t0_ms;
+                for (int r = 0; r < 5; ++r) {
+                    const auto a = std::chrono::steady_clock::now();
+                    ids0 = real_tok.encode(payload, false);
+                    const auto c = std::chrono::steady_clock::now();
+                    t0_ms.push_back(std::chrono::duration<double, std::milli>(c - a).count());
+                }
+                std::sort(t0_ms.begin(), t0_ms.end());
+                const double med0 = t0_ms[t0_ms.size() / 2u];
+
+                /* Measure SPARKLES_QWEN4_PARALLEL_BPE=1 (median of 5 runs after 1 warmup) */
+                ::setenv("SPARKLES_QWEN4_PARALLEL_BPE", "1", 1);
+                std::vector<int32_t> ids1 = real_tok.encode(payload, false);
+                CHECK(ids1 == ref_ids, "real Qwen4 bench env=1 parity mismatch");
+                std::vector<double> t1_ms;
+                for (int r = 0; r < 5; ++r) {
+                    const auto a = std::chrono::steady_clock::now();
+                    ids1 = real_tok.encode(payload, false);
+                    const auto c = std::chrono::steady_clock::now();
+                    t1_ms.push_back(std::chrono::duration<double, std::milli>(c - a).count());
+                }
+                std::sort(t1_ms.begin(), t1_ms.end());
+                const double med1 = t1_ms[t1_ms.size() / 2u];
+
+                /* Also measure pure uncached single-thread reference */
+                std::vector<double> tref_ms;
+                for (int r = 0; r < 3; ++r) {
+                    const auto a = std::chrono::steady_clock::now();
+                    const auto ids_ref = real_tok.encode_single_thread(payload, false);
+                    const auto c = std::chrono::steady_clock::now();
+                    (void)ids_ref;
+                    tref_ms.push_back(std::chrono::duration<double, std::milli>(c - a).count());
+                }
+                std::sort(tref_ms.begin(), tref_ms.end());
+                const double med_ref = tref_ms[tref_ms.size() / 2u];
+
+                const double mb = (double)payload.size() / (1024.0 * 1024.0);
+                std::printf("[BENCH] %-15s bytes=%7zu toks=%6zu | uncached=%.2f ms | env=0: %.2f ms (%6.1f MB/s) | env=1: %.2f ms (%6.1f MB/s) | speedup(0->1)=%.2fx (uncached->1=%.2fx)\n",
+                            b.first, payload.size(), ref_ids.size(),
+                            med_ref,
+                            med0, mb / (med0 / 1000.0),
+                            med1, mb / (med1 / 1000.0),
+                            med0 / std::max(med1, 1e-6),
+                            med_ref / std::max(med1, 1e-6));
+            }
+
+            if (had_prev) ::setenv("SPARKLES_QWEN4_PARALLEL_BPE", saved.c_str(), 1);
+            else          ::unsetenv("SPARKLES_QWEN4_PARALLEL_BPE");
+        }
+    }
+
+    std::printf("[PASS] Qwen4 parallel BPE (Path A + Path B, max_tokens, TLS cache isolation, 16-thread stress)\n");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -465,6 +901,7 @@ int main() {
     if (rc == 0 && test_qwen4_literal_control_tags_and_param_close_lookahead(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_qwen4_param_close_boundary_edge_cases(tmp_dir) != 0)                rc = 1;
     if (rc == 0 && test_qwen4_malformed_outside_param_still_errors(tmp_dir) != 0)           rc = 1;
+    if (rc == 0 && test_qwen4_parallel_bpe_parity_and_stress(tmp_dir) != 0)                 rc = 1;
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
