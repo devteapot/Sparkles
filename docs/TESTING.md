@@ -51,6 +51,8 @@ Run the standalone CUDA parity suites:
 ./build/quant_helper --self-test
 make test                        # build/test_engine_parity (16/16: Qwen4 kernels, MTP, DFlash2, .svec, --ple-disk)
 make test-serving                # build/test_serving_engine (33/33: scheduler, VMM KV, Top-20 & Leviathan samplers, K1-shared QSA, adaptive MTP, --kv-disk-dir)
+# Sprint 29 & Sprint 30 standalone Qwen4 unit & sanitizer targets (tests/test_s29*.cu, tests/test_s30*.cu):
+#   test_s29b_prefill_unit, test_s29c_unit, test_s30a_dispatch, test_s30b_hc_fusion, test_s30c_moe_down, test_s30d_fp8_tc
 ./build/test_qwen4_vision        # Qwen4 BF16 and --vision-fp8 ViT parity and VisionEmbedCache
 ./build/test_dspark_parity       # Inkling-2-Mini DSpark parity
 ./build/test_inkling2_vision     # Inkling-2-Mini BF16 and --vision-fp8 ViT parity
@@ -73,8 +75,8 @@ Never run unfiltered `compute-sanitizer --tool racecheck` on full resident 30B t
 
 Always bound `racecheck` memory well below `80 GiB` using one of two methods:
 
-1. Run `racecheck` on synthetic `< 2 GiB` unit tests (`./build/test_engine_parity`, `./build/test_serving_engine`, `./build/test_dspark_parity`, `./build/test_m5_parity --wave21a-only`, or `./build/test_m5_parity` on a synthetic checkpoint from `tests/test_m5_reference.py`).
-2. When targeting a specific kernel inside a full engine binary, filter with `--kernel-name kns=<target_substring>` and cap model residency (for example `--ple-disk --max-ctx 2048 --prefill-chunk 512 --max-tokens 16` on `qwen4_engine`):
+1. Run `racecheck` on synthetic `< 2 GiB` unit tests (`./build/test_engine_parity`, `./build/test_serving_engine`, `./build/test_dspark_parity`, `./build/test_s29b_prefill_unit`, `./build/test_s29c_unit`, `./build/test_s30a_dispatch`, `./build/test_s30b_hc_fusion`, `./build/test_s30c_moe_down`, `./build/test_s30d_fp8_tc`, `./build/test_m5_parity --wave21a-only`, or `./build/test_m5_parity` on a synthetic checkpoint from `tests/test_m5_reference.py`).
+2. When targeting a specific kernel inside a full engine binary, filter with `--kernel-name kns=<target_substring>` and cap model residency (for example `--ple-disk --max-ctx 1024 --prefill-chunk 512 --max-tokens 16 --sanitizer` on `qwen4_engine`):
 
 ```bash
 compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 1 \
@@ -82,7 +84,7 @@ compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 
   ./build/qwen4_engine --model models/qwen4_recipe_b_plus_h2.q4gb10 \
   --ple-fp8-file models/qwen4_ple_fp8.bin --ple-disk \
   --kv-nvfp4 --indexer-fp8 --gdn-state-bf16 \
-  --max-ctx 2048 --prefill-chunk 512 --max-tokens 16 --token-ids 1,2,3,4
+  --max-ctx 1024 --prefill-chunk 512 --max-tokens 16 --sanitizer --token-ids 1,2,3,4
 ```
 
 A release requires `0` errors, `0` leaked bytes, and `0` shared-memory race hazards.
@@ -155,7 +157,7 @@ Run three fast checks against one already-running `build/sparkles_server` instan
 
 **Post-merge re-check rule.** Whenever a branch merges a shared `src/sparkles_scheduler.*` or `src/core/*` change, re-run this `45 s` live gate before pushing to `origin/main`.
 
-Qwen4-35B-A3B live suites:
+Qwen4-35B-A3B live suites and permanent 4-lane SMB Pre-Push Gate:
 
 ```bash
 python3 tests/test_server_e2e.py       # 22/22 live HTTP/SSE serving, VMM KV, and sampler checks
@@ -164,6 +166,11 @@ make test-vision ARCH=qwen4
 make test-opencode-stress-quick-rex    # Fast burst c4 + cancel smoke gate
 make test-opencode-stress-rex          # Full 4-tier gate: burst, 128k, 256k, 1m
 ```
+
+Qwen4-35B-A3B Sprint 29–30 certification and permanent 4-lane SMB Pre-Push Gate (`--effort low`, zero env overrides):
+
+- **Unit, parity, and sanitizer gates.** `test_engine_parity` (`16/16`), `test_serving_engine` (`33/33`), `test_qwen4_bpe`, and standalone Sprint 29–30 unit/sanitizer binaries (`test_s29b_prefill_unit`, `test_s29c_unit`, `test_s30a_dispatch`, `test_s30b_hc_fusion`, `test_s30c_moe_down`, `test_s30d_fp8_tc`) certify pre-warmed segmented prefill chunk CUDA Graphs (`24` segments / `8,951` nodes in `281.6 ms`, `lazy_graph_captures == 0`), 4-stream HC in-place fusion + opt-in `SPARKLES_HC_L2_FUSED=1`, fixed 1-term MoE `down` (`SPARKLES_MOE_1TERM_MODE=2`, `L2..L38`, `mid_scale2 = 0.125`, `BM = 128`, TMA `CU_TENSOR_MAP_SWIZZLE_64B` 512B alignment fix), opt-in SM121 TMA + `QMMA.16832` FP8 dense prefill (`SPARKLES_FP8_TC_PREFILL=1`, `14/14` shapes up to `174.9 TFLOPS`), `AffQ4-b64` `top_k <= 64` sampled `lm_head` (`512/512` bit-exact), `T=64` suffix big-jump, and opt-in `Q4-DSpark-16` with `0` warnings, `0` `libcuda.so`, and UMA-safe `racecheck` (`--ple-disk --max-ctx 1024 --prefill-chunk 512 --sanitizer`).
+- **4-lane SMB Pre-Push Gate (`--effort low`, zero env overrides, vs same-day `v3.7.0`).** Every Qwen4 promotion must pass all four lanes on one clean build before pushing: (1) Cold Prefill (`8K` `9,847` `+6.57%`, `32K` `9,537` `+6.40%`, `64K` `9,289` `+6.32%`, `128K` `9,087` `+6.08%`, `262K` `8,781` `+5.51%`, Warm Replay TTFT `18/23/30/43/72 ms`); (2) Decode (`15/15` gates, `0` `<think>` loops: `code 192.2` `+2.89%`, `prose 119.5` `+0.93%`, `structured 294.9` parity); (3) Concurrency (`C1 142.2`, `C2 212.8`, `C4 285.2–297.6` `+3.6%..+8.1%`, `C8 407.7`); and (4) Fidelity (`20.0/20`, `lossy: null`, `0` non-finite: `Short 1.325332`, `32K 0.618851`, safely below `+0.012` / `0.015` cliff), with clean host safety (`8.13 s` boot `-2.02 s`, `62.6 W` mean / `85 C` / `83.75 GiB` UMA, `lazy_graph_captures == 0`, `term_rc == 0`).
 
 Inkling-2-Mini live suites:
 

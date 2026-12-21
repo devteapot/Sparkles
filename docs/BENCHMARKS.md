@@ -11,14 +11,37 @@ All benchmarks ran uncontested on a single NVIDIA DGX Spark GB10 host (`sm_121a`
 
 ---
 
-## 2. Qwen4-35B-A3B (`v1.9.0`)
+## 2. Qwen4-35B-A3B (Sprint 29 `v3.7.0` and Sprint 30 certified)
+
+### Sprint 29 (`v3.7.0`) and Sprint 30 certified highlights
+
+- **Sprint 29 (`v3.7.0`, `ff1023a`).** Landed the lossless prefill stack (`launch_hc_up_mix_prefill_fp8_tc_v2`, `MoE Down BN=256`, native NVFP4 `OMMA.SF` Sparse QSA `Q2T`), `AffQ4-b64` exact `top_k <= 64` sampled `lm_head` (`512/512` bit-exact, `-0.43 ms/step`), `T=64` linear Q2-greedy suffix big-jump (`ml >= 16 && cons >= 48`, `+11.9%` verbatim copy), and fixed opt-in clean-room MIT `Q4-DSpark-16` (`0.337 GiB`, `1.248 ms/rd`).
+- **Sprint 30 (latest `main`).** Adds four prefill and dispatch advances on top of `v3.7.0` with zero env overrides required for the certified defaults:
+  - **Pre-warmed segmented prefill chunk CUDA Graphs (`prefill_dispatch_opt.h`).** Captures `24` `pos0`-invariant graph segments (`8,951` nodes in `281.6 ms` startup warmup, `lazy_graph_captures == 0`), hoists VMM commits upfront, adds a 7-bucket tail-`Tp` ladder, and removes inter-chunk host sync via `PrefillControlRing`.
+  - **4-stream HC in-place fusion (`kernels_prefill_hc.cu`, `kernels_nvfp4_prefill_2term.cu`).** 256-bit `LDG/STG` + `L2::evict_first`/`evict_last`, `MUFU.TANH` sigmoid, and bank-conflict-free SMEM, plus opt-in `SPARKLES_HC_L2_FUSED=1` 2-stream `T_strip = 256` fusion.
+  - **Fixed 1-term MoE `down` (`SPARKLES_MOE_1TERM_MODE=2`, `L2..L38`, `mid_scale2 = 0.125`, `BM = 128`).** Resolves the Blackwell TMA `CU_TENSOR_MAP_SWIZZLE_64B` 512B alignment bug in `Sm::p` (`src/core/sm121_nvfp4_prefill.cuh`), adding opt-in clip-free `one_term_mid_scale2` and the adaptive `1.0x-term` kernel.
+  - **Opt-in SM121 TMA + `QMMA.16832` FP8 dense prefill GEMMs (`kernels_fp8_prefill_tc.{h,cu}`, `SPARKLES_FP8_TC_PREFILL=1`).** Clean-room SM121 FP8 dense prefill across `14/14` shapes up to `174.9 TFLOPS`.
+
+### Certified 4-lane SparkModelBench Pre-Push Gate (Sprint 30 vs same-day `v3.7.0`)
+
+Measured uncontested on GB10 (`--effort low`, zero env overrides, `lazy_graph_captures == 0`, `term_rc == 0`):
+
+| Pillar / metric | Sprint 30 certified | Delta vs same-day `v3.7.0` | Notes |
+|---|---:|---:|---|
+| Cold prefill `8K` / `32K` / `64K` | `9,847` / `9,537` / `9,289 tok/s` | `+6.57%` / `+6.40%` / `+6.32%` | Warm replay TTFT `18` / `23` / `30 ms` |
+| Cold prefill `128K` / `262K` | `9,087` / `8,781 tok/s` | `+6.08%` / `+5.51%` | Warm replay TTFT `43` / `72 ms`; `+5.5%` to `+6.6%` across all 5 depths |
+| Decode (`15/15` gates, `0` `<think>` loops) | `code 192.2`, `prose 119.5`, `structured 294.9 tok/s` | `+2.89%` / `+0.93%` / parity | Zero env overrides |
+| Concurrency (`C1` / `C2` / `C4` / `C8`) | `142.2` / `212.8` / `285.2–297.6` / `407.7 tok/s` | `C4 +3.6%` to `+8.1%` | Clean `SIGTERM rc = 0`, `lazy_graph_captures == 0` |
+| Fidelity (`20.0/20`, `lossy: null`, `0` non-finite) | Short `1.325332` / `32K` `0.618851` | Within `+0.012` gate | Safely below `+0.015` `lossy` cliff |
+| Boot, power, thermals, and UMA | `8.13 s` boot; `62.6 W` mean / `85 C` / `83.75 GiB` UMA | `-2.02 s` boot | `24` prefill graph segments (`281.6 ms` warmup), `lazy_graph_captures == 0` |
 
 ### Cross-engine comparison
 
 | Engine and configuration | Quantization and state | Speculation | `c1` decode (tok/s) | Prefill (tok/s) | Concurrency | Peak RAM | Startup |
 |---|---|---|---:|---:|---:|---:|---:|
-| Sparkles `v1.9.0` H2 (plain) | Block-16 GPTQ NVFP4, FP8 PLE/Idx, NVFP4 KV, BF16 GDN, VMM KV | Off | `81.61` (`81.3%` DRAM) | `7,535` (`4K`) / `7,665` (`8K`) / `7,227` (`32K`) / `7,115` (`128K`) canonical W4A16; `7,844` / `8,195` / `7,994` / `7,803` opt-in `nvfp4_2term` | `c1` to `c32` | `46.15 GB` (`128K c1`) | `~2.8 s` warm |
-| Sparkles `v1.9.0` H2 (zero-flag server) | Same H2 stack, VMM demand-paged KV, Cortex-X925 P-core pinning | Leviathan sampled and chained DFlash2 (`kd=10..14`), SuffixIndex, adaptive `B=32` MTP-1 to MTP-3 | `161.1` greedy 6-domain mean; `151.24` sampled `T=0.7 k=20`; `139.03` sampled `T=1.0 k=0` | Same W4A16 canonical and opt-in `nvfp4_2term` | `c4` `337.70` code / `698.84` JSON; `B=32` `1,809.40` (`4K`) / `1,703.48` (`8K`); `c32` SSE `949.28` `code_json` | `50.88 GB` (`1M c32`), `50.82 GB` (`128K c32`) | `~3.5 s` warm (`18.3 s` cold) |
+| Sparkles Sprint 30 H2 (zero-flag server) | Block-16 GPTQ NVFP4, `MOEI3GU1` INT3-G128 trunk MoE, FP8 PLE/Idx, NVFP4 KV, BF16 GDN, VMM KV, pre-warmed prefill chunk graphs | Leviathan DFlash2, `T=64` suffix big-jump, adaptive MTP, exact Q2 + `AffQ4-b64` `lm_head`, opt-in `Q4-DSpark-16` | `192.2` code / `119.5` prose / `294.9` structured (`81.6` AR) | `9,847` (`8K`) / `9,537` (`32K`) / `9,289` (`64K`) / `9,087` (`128K`) / `8,781` (`262K`) | `C1 142.2`, `C2 212.8`, `C4 285.2–297.6`, `C8 407.7`; `c32 949.3` SSE | `83.75 GiB` UMA (SMB 4-lane); `50.9 GB` (`1M c32`) | `8.13 s` boot (`-2.02 s`) |
+| Sparkles `v1.9.0` H2 (plain, historical) | Block-16 GPTQ NVFP4, FP8 PLE/Idx, NVFP4 KV, BF16 GDN, VMM KV | Off | `81.61` (`81.3%` DRAM) | `7,535` (`4K`) / `7,665` (`8K`) / `7,227` (`32K`) / `7,115` (`128K`) canonical W4A16; `7,844` / `8,195` / `7,994` / `7,803` opt-in `nvfp4_2term` | `c1` to `c32` | `46.15 GB` (`128K c1`) | `~2.8 s` warm |
+| Sparkles `v1.9.0` H2 (zero-flag server, historical) | Same H2 stack, VMM demand-paged KV, Cortex-X925 P-core pinning | Leviathan sampled and chained DFlash2 (`kd=10..14`), SuffixIndex, adaptive `B=32` MTP-1 to MTP-3 | `161.1` greedy 6-domain mean; `151.24` sampled `T=0.7 k=20`; `139.03` sampled `T=1.0 k=0` | Same W4A16 canonical and opt-in `nvfp4_2term` | `c4` `337.70` code / `698.84` JSON; `B=32` `1,809.40` (`4K`) / `1,703.48` (`8K`); `c32` SSE `949.28` `code_json` | `50.88 GB` (`1M c32`), `50.82 GB` (`128K c32`) | `~3.5 s` warm (`18.3 s` cold) |
 | Sparkles H2 (`--ple-disk`) | Same H2 stack with disk-paged FP8 PLE | Same tiered DFlash2, SuffixIndex, adaptive MTP | `170.7` code (`0.000e+00` logit diff) | `8,382` warm / `8,302` cold (`8K`, legacy W4A4) | `c1` to `c32` | `40.28 GB` (`1M c32`, `-20.47 GB`) | `9.02 s` cold (`2.03x`) |
 | `vLLM` NVFP4 (`sojufx`) | RadixArk NVFP4 experts, BF16 dense, FP8 PLE/KV | MTP-1 | `52.9` prose / `56.9` code | `~6,110` (`8K`) / `~6,387` (`32K`) | Continuous | `util=0.68` | `~110 s` |
 | `SGLang` + DFlash2 (`sojufx`) | RadixArk NVFP4 experts, BF16 dense/KV, FP8 PLE | DFlash2 (block 8) | `80.8` prose / `178.7` code (`400t`) | `~1,900` (`8K`) / `~4,300` (`32K`) | Continuous | `~90 GiB` | `~525 s` |
@@ -55,15 +78,16 @@ Multi-step `K1`-shared QSA verify reduces per-layer QSA launches from `24` to `7
 | Live `c32` SSE `mixed6` (`256t`, `T=0.0`) | `sparkles_server --mtp 3 --mtp-adaptive` | `739.28` avg (`743.39` peak) | `23.23` peak | `cached=0`, `lazy_graph_captures=0` |
 | Live `c32` SSE `code_json` (`256t`, `T=0.7`) | `sparkles_server --mtp 3 --mtp-adaptive` | `835.02` avg | `26.09` | 1-pass Top-20 GPU sampler (`+3.53%` on `mixed6 T=0.7 k=20`) |
 
-### Prefill (`4K` to `128K`)
+### Prefill (`4K` to `262K`)
 
-Default `--prefill-mode 1` runs W4A8 FP8 dense projections across all 40 layers with the SM121a W4A16 BF16 Tensor Core MoE kernel, `discard.global.L2` dead-buffer eviction, and WY `ldmatrix` ping-pong (`+1.02%` to `+2.19%` bit-exact over `v1.8.0`). Setting `SPARKLES_PREFILL_MOE=nvfp4_2term` opts into 2-term residual NVFP4 (`OMMA.SF.16864`) MoE prefill.
+Current zero-flag Qwen4 prefill pairs pre-warmed segmented chunk CUDA Graphs (`prefill_dispatch_opt.h`, `24` segments / `8,951` nodes in `281.6 ms`, `lazy_graph_captures == 0`), 4-stream HC in-place fusion (`launch_hc_up_mix_prefill_fp8_tc_v2`, 256-bit `LDG/STG`, `MUFU.TANH` sigmoid), native NVFP4 `OMMA.SF` Sparse QSA `Q2T`, `MoE Down BN=256`, and Sprint 30 fixed 1-term MoE `down` (`SPARKLES_MOE_1TERM_MODE=2`, `L2..L38`, `mid_scale2 = 0.125`, `BM = 128`). Opt-in flags expose 2-stream HC L2 fusion (`SPARKLES_HC_L2_FUSED=1`) and clean-room SM121 TMA + `QMMA.16832` FP8 dense prefill GEMMs (`SPARKLES_FP8_TC_PREFILL=1`, `14/14` shapes up to `174.9 TFLOPS`). Historical `v1.9.0` `--prefill-mode 1` baselines are kept below for reference.
 
-| Prefill MoE mode | `4K` (tok/s) | `8K` (tok/s) | `32K` (tok/s) | `128K` (tok/s) | Quality and vector gate |
-|---|---:|---:|---:|---:|---|
-| Canonical `w4a16` (`--prefill-mode 1`) | `7,535` | `7,665` | `7,227` | `7,115` | `+1.02%` to `+2.19%` bit-exact in `v1.9.0`; Redis C OOD delta PPL `-0.323%`; `qsa_boundary_2500` KL `0.040584` (`100.00%` Top-1); `4/4` offline vectors PASS |
-| Opt-in `SPARKLES_PREFILL_MOE=nvfp4_2term` | `7,844` | `8,195` | `7,994` | `7,803` | `+6.6%` to `+9.3%` prefill; `1.73x` to `2.05x` lower `qsa_boundary_2500` KL than `w4a8`; `4/4` offline vectors PASS |
-| Opt-in `SPARKLES_PREFILL_MOE=w4a8` | `7,955` | `8,333` | n/a | n/a | `3/4` offline vectors PASS (higher throughput, looser KL) |
+| Configuration | `8K` (tok/s) | `32K` (tok/s) | `64K` (tok/s) | `128K` (tok/s) | `262K` (tok/s) | Quality and replay notes |
+|---|---:|---:|---:|---:|---:|---|
+| **Sprint 30 zero-flag default** | **`9,847`** (`+6.57%`) | **`9,537`** (`+6.40%`) | **`9,289`** (`+6.32%`) | **`9,087`** (`+6.08%`) | **`8,781`** (`+5.51%`) | Warm replay TTFT `18/23/30/43/72 ms`; Fidelity `20.0/20` (`Short 1.325332`, `32K 0.618851`, `lossy: null`, `0` non-finite) |
+| **Sprint 29 (`v3.7.0`) zero-flag default** | `9,202` | `8,932` | `8,712` | `8,500` | `8,258` | Lossless prefill stack (`HC_UP_V2`, `MoE Down BN=256`, Sparse QSA `Q2T`); Fidelity `20.0/20` (`Short 1.323035`, `32K 0.615661`) |
+| Historical `v1.9.0` canonical `w4a16` (`--prefill-mode 1`) | `7,665` (`4K`: `7,535`) | `7,227` | n/a | `7,115` | n/a | Redis C OOD delta PPL `-0.323%`; `qsa_boundary_2500` KL `0.040584` (`100.00%` Top-1); `4/4` offline vectors PASS |
+| Historical `v1.9.0` opt-in `SPARKLES_PREFILL_MOE=nvfp4_2term` | `8,195` (`4K`: `7,844`) | `7,994` | n/a | `7,803` | n/a | `4/4` offline vectors PASS |
 
 ### Long context (`1M`), 4-tier OpenCode stress, memory, and latency
 
@@ -100,8 +124,12 @@ On the curated `hard-smoke` suite (`12` items, greedy), `v1.9.0` scores `11/12` 
 ### Canonical Qwen4 CLI recipes
 
 ```bash
-# Universal zero-flag server (c1 to c32, 1K to 1M context, VMM KV, Leviathan DFlash2)
+# Universal zero-flag server (c1 to c32, 1K to 1M context, VMM KV, pre-warmed prefill chunk graphs, Leviathan DFlash2 + T=64 suffix big-jump, Q2 + AffQ4-b64 lm_head)
 ./build/sparkles_server --arch qwen4 --model models/qwen4_recipe_b_plus_h2.q4gb10
+
+# Optional Sprint 30 experimental prefill toggles (2-stream HC L2 fusion / clean-room SM121 TMA FP8 TC dense prefill)
+SPARKLES_HC_L2_FUSED=1 SPARKLES_FP8_TC_PREFILL=1 \
+  ./build/sparkles_server --arch qwen4 --model models/qwen4_recipe_b_plus_h2.q4gb10
 
 # Adaptive batched MTP-3 with auto 64K draft shortlist and opt-in FP8 ViT
 ./build/sparkles_server --arch qwen4 --model models/qwen4_recipe_b_plus_h2.q4gb10 \

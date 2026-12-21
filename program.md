@@ -152,3 +152,20 @@ d4e5f6g	0.00	0.0	NAN	0.0	0.0%	crash	broken NVFP4 scale swizzle index
   - Fidelity: **`Short 1.323035 (-0.0033 better)` / `32K 0.615661 (-0.0007 better)`** (`20.0/20`, `lossy: null`).
   - Cold Prefill: **`8K 9,202 (+2.23%) / 32K 8,932 (+2.33%) / 64K 8,712 (+2.80%) / 128K 8,500 (+2.61%) / 262K 8,258 (+2.75%)`**.
   - Thermals & stability: peak `81.7W / 85°C / 83.2 GiB` UMA, `lazy_caps=0`.
+
+---
+
+## 9. Sprint 30 Certified Milestone Summary
+
+- **Locked ON Defaults (Zero Env Overrides):**
+  - **Prefill Dispatch & Pre-Warmed Segmented Chunk CUDA Graphs** (`prefill_dispatch_opt.h`): `24` pre-warmed `pos0`-invariant graph segments (`8,951` nodes in `281.6 ms` startup warmup, `lazy_graph_captures == 0`), upfront VMM hoist, 7-bucket tail-`Tp` ladder, and zero inter-chunk sync via `PrefillControlRing`.
+  - **4-Stream HC In-Place Fusion** (`kernels_prefill_hc.cu`, `kernels_nvfp4_prefill_2term.cu`): 256-bit `LDG/STG` + `L2::evict_first`/`evict_last`, `MUFU.TANH` sigmoid, bank-conflict-free SMEM; opt-in `SPARKLES_HC_L2_FUSED=1` 2-stream `T_strip=256` fusion.
+  - **Fixed 1-Term MoE `down`** (`SPARKLES_MOE_1TERM_MODE=2`, `L2..L38`, `mid_scale2=0.125`, `BM=128`, `sm121_nvfp4_prefill.cuh`): resolved Blackwell TMA `CU_TENSOR_MAP_SWIZZLE_64B` 512B alignment bug in `Sm::p`, added opt-in clip-free `one_term_mid_scale2` & adaptive `1.0x-term` kernel.
+- **Opt-In Levers:**
+  - Clean-room SM121 TMA + `QMMA.16832` FP8 Dense Prefill GEMMs (`kernels_fp8_prefill_tc.{h,cu}`, `SPARKLES_FP8_TC_PREFILL=1`, `14/14` shapes up to `174.9 TFLOPS`).
+- **Certified 4-Lane SMB Pre-Push Gate (`--effort low`, zero env overrides) vs Same-Day `v3.7.0`:**
+  - **Cold Prefill (`+5.5%..+6.6%` across ALL 5 depths):** `8K` **`9,847 tok/s`** (`+6.57%`), `32K` **`9,537 tok/s`** (`+6.40%`), `64K` **`9,289 tok/s`** (`+6.32%`), `128K` **`9,087 tok/s`** (`+6.08%`), `262K` **`8,781 tok/s`** (`+5.51%`); Warm Replay TTFT `18/23/30/43/72 ms`.
+  - **Decode (`15/15` gates, `0` `<think>` loops):** `code` **`192.2 tok/s`** (`+2.89%`), `prose` **`119.5 tok/s`** (`+0.93%`), `structured` **`294.9 tok/s`** (parity).
+  - **Concurrency:** `C1 142.2`, `C2 212.8`, `C4 285.2–297.6` (`+3.6%..+8.1%`), `C8 407.7`.
+  - **Fidelity:** **`20.0/20`, `lossy: null`, `0` non-finite** (`Short 1.325332`, `32K 0.618851`, both safely below `+0.012` / `0.015` cliff).
+  - **Boot & Host Safety:** `8.13s` boot (`-2.02s`), mean `62.6W` / `85°C` / `83.75 GiB` UMA (`lazy_graph_captures == 0`, `term_rc == 0`).
