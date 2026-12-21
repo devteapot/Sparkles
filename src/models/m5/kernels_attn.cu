@@ -7338,6 +7338,29 @@ void launch_sdsa_select_topk_verify_grouped_ex(
         (index_dim == 128u) && (nh <= 8u) && (page_tokens == 16u) &&
         ((((uintptr_t)idx_q | (uintptr_t)idx_k_pool) & 15u) == 0u);
 
+    /* Wave 21A: For B_slots==1 big-jump verify (K in {16, 32}), chunk into K=8 grouped slices so
+     * sparse long-context big-jumps still get Wave 20A's 8x FP8 idx_k bandwidth reuse inside graphs! */
+    if (fast_fp8_d128 && B_slots == 1u && K > 8u && (K & 7u) == 0u && m5_sdsa_verify_grouped_enabled()) {
+        const size_t q_row_stride = (size_t)nh * index_dim;
+        for (uint32_t off = 0u; off < K; off += 8u) {
+            launch_sdsa_select_topk_verify_grouped_ex(
+                idx_q + (size_t)off * q_row_stride,
+                idx_k_pool,
+                idx_k_scale_pool,
+                idx_w ? (idx_w + (size_t)off * nh) : nullptr,
+                page_tables,
+                d_slot_ids + off,
+                d_seq_lens + off,
+                1u, 8u, max_pages_per_seq, max_ctx,
+                page_tokens, index_n_heads, index_dim, top_k,
+                d_score_scratch,
+                d_topk_indices + (size_t)off * top_k,
+                d_valid_counts + off,
+                idx_fp8, stream);
+        }
+        return;
+    }
+
     if (!fast_fp8_d128 || K <= 1u || K > 8u || !m5_sdsa_verify_grouped_enabled()) {
         launch_sdsa_select_topk_decode_batch_ex(
             idx_q, idx_k_pool, idx_k_scale_pool, idx_w, page_tables, d_slot_ids, d_seq_lens,

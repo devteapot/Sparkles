@@ -122,6 +122,7 @@ public:
         caps_.batch_mtp_depth      = has_mtp ? std::min(m5_engine_mtp_depth(eng_), M5_MTP_BATCH_MAX_DEPTH) : 0u;
         caps_.mtp_adaptive         = has_mtp && m5_engine_mtp_adaptive(eng_);
         caps_.has_suffix_spec      = m5_engine_use_suffix(eng_);
+        caps_.max_block_spec_emit  = (has_mtp && caps_.has_suffix_spec) ? M5_SUFFIX_BIGJUMP_MAX_K : 8u;
 
         /* Wave 3 Pixtral Multimodal Vision */
         caps_.has_vision           = m5_engine_has_vision(eng_);
@@ -285,10 +286,10 @@ public:
                             const SamplingParams* sampling,
                             bool ignore_eos) override {
         (void)allow_block_spec;
-        int32_t buf[8]{};
+        int32_t buf[M5_SUFFIX_BIGJUMP_MAX_K]{};
         uint32_t cnt = 0u;
         const bool ok = m5_mtp_engine_spec_step_slot0(
-            eng_, cur_tok, std::min(max_emit, 8u), allow_mtp,
+            eng_, cur_tok, std::min(max_emit, M5_SUFFIX_BIGJUMP_MAX_K), allow_mtp,
             buf, &cnt, out_drafted, out_accepted, sampling, ignore_eos);
         if (!ok) return false;
         emitted_out.assign(buf, buf + cnt);

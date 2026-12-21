@@ -25,7 +25,7 @@
 #include <vector>
 
 struct M5ConsensusSuffixMatch {
-    static constexpr int MAX_TOKENS = 8;
+    static constexpr int MAX_TOKENS = 32;
     int32_t tokens[MAX_TOKENS] = {};
     int     count              = 0; /* consensus-approved continuation tokens */
     int     raw_count          = 0; /* total available continuation tokens */
@@ -539,16 +539,25 @@ struct M5DecodeGraphSlot {
 struct M5DecodeGraphCache {
     static constexpr uint32_t MAX_GRAPH_B        = 64u;
     static constexpr uint32_t MAX_VERIFY_B       = 8u;
-    static constexpr uint32_t MAX_VERIFY_K       = 8u; /* B==1: K in [2..8] (kd=1..7) */
+    static constexpr uint32_t MAX_VERIFY_K       = 8u; /* B==1 MTP: K in [2..8] (kd=1..7) */
     static constexpr uint32_t MAX_VERIFY_BATCH_K = 4u; /* B>=2: K in [2..4] (kd=1..3) */
-    static constexpr uint32_t MAX_VERIFY_T       = 32u; /* max(1 * 8, 8 * 4) = 32 */
+    static constexpr uint32_t MAX_VERIFY_T       = 32u; /* max(1 * 32, 8 * 4) = 32 */
+    static constexpr uint32_t NUM_BIGJUMP_K      = 2u; /* Wave 21A: [0]=K=16, [1]=K=32 (B==1 Q2 greedy) */
     static constexpr uint32_t VERIFY_META_WORDS  = 3u * MAX_VERIFY_T + MAX_VERIFY_B; /* 104 */
+    static constexpr int bigjump_k_index(uint32_t K) noexcept {
+        return (K == 16u) ? 0 : ((K == 32u) ? 1 : -1);
+    }
+    static constexpr uint32_t verify_ckpt_shift(uint32_t B, uint32_t K) noexcept {
+        return (B == 1u && K == 32u) ? 2u : ((B == 1u && K == 16u) ? 1u : 0u);
+    }
     /* [0] = dense (ctx <= index_topk or !sdsa), [1] = sparse (sdsa & ctx > index_topk) */
     M5DecodeGraphSlot decode[2][MAX_GRAPH_B + 1u]{};
     M5DecodeGraphSlot decode_q2[2][MAX_GRAPH_B + 1u]{};
     /* Dynamic-slot Fork-Join MTP verify graphs: B==1 K in [2..8], B in [2..8] K in [2..4] */
     M5DecodeGraphSlot verify[2][MAX_VERIFY_B + 1u][MAX_VERIFY_K + 1u]{};
     M5DecodeGraphSlot verify_q2[2][MAX_VERIFY_B + 1u][MAX_VERIFY_K + 1u]{};
+    /* Wave 21A: Pre-warmed B==1 linear Q2-greedy suffix big-jump verify graphs (K in {16, 32}) */
+    M5DecodeGraphSlot verify_q2_bigjump[2][NUM_BIGJUMP_K]{};
     cudaStream_t      capture_stream = nullptr;
     cudaStream_t      moe_stream     = nullptr;
     cudaEvent_t       ev_fork        = nullptr;
@@ -594,6 +603,11 @@ struct M5DecodeGraphCache {
                     if (verify_q2[m][b][k].graph) { cudaGraphDestroy(verify_q2[m][b][k].graph);     verify_q2[m][b][k].graph = nullptr; }
                     verify_q2[m][b][k].failed = false;
                 }
+            }
+            for (uint32_t bj = 0u; bj < NUM_BIGJUMP_K; ++bj) {
+                if (verify_q2_bigjump[m][bj].exec)  { cudaGraphExecDestroy(verify_q2_bigjump[m][bj].exec);  verify_q2_bigjump[m][bj].exec  = nullptr; }
+                if (verify_q2_bigjump[m][bj].graph) { cudaGraphDestroy(verify_q2_bigjump[m][bj].graph);     verify_q2_bigjump[m][bj].graph = nullptr; }
+                verify_q2_bigjump[m][bj].failed = false;
             }
         }
     }
@@ -1074,6 +1088,26 @@ inline bool m5_exact_replay_enabled() {
     return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
              std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
              std::strcmp(env, "OFF") == 0);
+}
+
+/* Wave 21A: Default-ON Pre-Warmed B==1 K in {16, 32} Linear Q2-Greedy Suffix Big-Jump toggle.
+ * Set SPARKLES_M5_SUFFIX_BIGJUMP=0 to disable big-jump (cap suffix at K<=8) for clean A/B. */
+inline bool m5_suffix_bigjump_enabled() {
+    const char* env = std::getenv("SPARKLES_M5_SUFFIX_BIGJUMP");
+    if (!env || env[0] == '\0') return true;
+    return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+             std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
+             std::strcmp(env, "OFF") == 0);
+}
+
+inline uint32_t m5_suffix_bigjump_max_k() {
+    if (!m5_suffix_bigjump_enabled()) return 0u;
+    const char* env = std::getenv("SPARKLES_M5_SUFFIX_BIGJUMP_MAX_K");
+    if (!env || env[0] == '\0') return M5_SUFFIX_BIGJUMP_MAX_K;
+    const unsigned long v = std::strtoul(env, nullptr, 10);
+    if (v >= 32ul) return 32u;
+    if (v >= 16ul) return 16u;
+    return 0u;
 }
 
 /* Wave 19C: Coalesced 1-launch GPU GDP snapshot gather/scatter & pointer-table init (in m5_loader.cu). */
