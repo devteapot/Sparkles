@@ -169,3 +169,21 @@ d4e5f6g	0.00	0.0	NAN	0.0	0.0%	crash	broken NVFP4 scale swizzle index
   - **Concurrency:** `C1 142.2`, `C2 212.8`, `C4 285.2–297.6` (`+3.6%..+8.1%`), `C8 407.7`.
   - **Fidelity:** **`20.0/20`, `lossy: null`, `0` non-finite** (`Short 1.325332`, `32K 0.618851`, both safely below `+0.012` / `0.015` cliff).
   - **Boot & Host Safety:** `8.13s` boot (`-2.02s`), mean `62.6W` / `85°C` / `83.75 GiB` UMA (`lazy_graph_captures == 0`, `term_rc == 0`).
+
+---
+
+## 10. Sprint 31 Certified Milestone Summary
+
+- **Locked ON Defaults (100% Clean-Room MIT, Strictly `src/models/qwen4/*`, Zero Env Overrides):**
+  - **Full `3.250 bpw` Routed MoE Decode (`MOEI3DN1`, `qwen4_moe_int3_down.bin`, `3.758 GiB`, `L2..L38`, decode/verify `T <= 32` only):** Streaming per-expert `H_down[e]` + Ledoit-Wolf shrinkage GPTQ (`tools/pack_moe_int3_down.py`, `-46.4%` H-MSE vs RTN across 37/37 layers, `cos = 0.99182`) paired with FP32-accumulated `INT3-G128` `exp_down` kernels (`kernels_moe_int3.cu`, `220.7–223.7 GB/s`, `1.34x–1.50x` vs NVFP4 `exp_down`, `-1.83 ms/37L` @ `T=16`).
+  - **`C4` Solo-Tail & Serving Batch-DFlash2 Fixes (`qwen4_engine.cu`, `dflash2.cu`, zero scheduler edits):** `SPARKLES_SERVING_DF_SOLO_SWITCH=1` (`B >= 1` zero-sync `LM_HEAD_Q2` SWITCH eliminates `71–99 tok/s` solo straggler cliff on `slot > 0`), `SPARKLES_SERVING_BATCH_OVERLAP_RELAX=1` (preserves 1-round-ahead overlap through `4->3->2->1` drain), and `SPARKLES_SERVING_BATCH_PROBCAL=1` (online EWMA `batch_prob_cal in [0.82, 1.00]`).
+  - **4-Stage Pipelined `MQ1-OMMA` Sparse QSA with 3-Bit-Mantissa `E4M3` V Unpack (`kernels_qsa.cu`, adaptive `pos0+t_off >= 4096`):** Zero union bloat (`1.00x` exact work), zero `__syncthreads()` in the main loop, `1.39 TB/s` sustained L2, scaling `1.20x–1.93x` from `32K` to `262K` while keeping exact `lossy: null` Fidelity.
+  - **5 Lossless Decode Kernels + Block-64 Affine `Qwen4LmHeadQ2` (`kernels_decode.cu`, `kernels_lm_head_q2.{h,cu}`):** `gemv_fp8_tc_v8_n64_k128_splitk` (`+20.1%` live), `gemv_bf16_tc_v8_evict` (`2.01x`, `214 GB/s`), `gemv_skinny_bf16_parT` (`4.00x`), `gemv_fp8_tc_v8_n16_kw4_m1`, and Block-64 Q2 `lm_head` (`233.8 GB/s`, `-30.3 MiB` VRAM, `512/512` bit-exact, `fallback = 0`).
+- **Opt-In / Negative Evidence Kept OFF:**
+  - `SPARKLES_GDN_QKV_NVFP4_DECODE=0` (RTN NVFP4 on GDN `in_proj_qkv` tripped `14/15` decode gate).
+- **Certified 4-Lane SMB Pre-Push Gate (`--effort low`, zero env overrides) vs Same-Day `v3.8.0`:**
+  - **Decode (`15/15` gates, `0` `<think>` loops):** `code` **`203.33 tok/s`** (`+5.43%`), `prose` **`122.85 tok/s`** (`+3.35%`), `structured` **`321.22 tok/s`** (`+8.92%`).
+  - **Concurrency:** `C1` **`154.93`** (`+9.50%`), `C2` **`235.50`** (`+9.33%`), **`C4` `324.50`** (`+11.69%, 0 tail drop`), **`C8` `421.31`** (`+5.81%`).
+  - **Cold Prefill:** `8K` **`9,816`** (`+1.05%`), `32K` **`9,834`** (`+4.15%`), `64K` **`9,692`** (`+5.08%`), `128K` **`9,515`** (`+5.54%`), `262K` **`9,281`** (`+6.41%, -1.81 s`); Warm Replay TTFT `18/22/29/43/70 ms`.
+  - **Fidelity:** **`20.0/20`, `lossy: null`, `0` non-finite** (`Short 1.325332`, `32K 0.620107 <= 0.6203`).
+  - **Host Safety:** mean `63.0W / 85°C / 87.53 GiB` UMA (`lazy_graph_captures = 0`, `term_rc = 0`).

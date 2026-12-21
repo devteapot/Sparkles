@@ -171,6 +171,141 @@ static inline MoeInt3GuLayerPtrs moe_int3_gu_layer_ptrs_from_base(
 }
 
 /* ============================================================================
+ * 2b. MOEI3DN1: Dual-Resident INT3-G128 Routed MoE Down Sidecar Contract
+ * ============================================================================ */
+
+static constexpr char     MOE_INT3_DN_MAGIC[8]    = {'M','O','E','I','3','D','N','1'};
+static constexpr uint32_t MOE_INT3_DN_VERSION     = 1u;
+static constexpr uint32_t MOE_INT3_DN_HEADER_SIZE = 256u;
+static constexpr uint64_t MOE_INT3_DN_DATA_OFFSET = 4096ull;
+static constexpr uint32_t MOE_INT3_DN_GROUP_SIZE  = 128u;
+static constexpr uint32_t MOE_INT3_DN_RHT_BLOCK   = 16u;
+static constexpr uint32_t MOE_INT3_DN_RHT_SEED    = 0xCAFEBABEu;
+
+struct __attribute__((packed)) MoeInt3DownHeader {
+    char     magic[8];      /*   0: "MOEI3DN1" */
+    uint32_t version;       /*   8: 1 */
+    uint32_t num_layers;    /*  12: 40 */
+    uint32_t first_layer;   /*  16: 2 */
+    uint32_t end_layer;     /*  20: 38 */
+    uint32_t num_experts;   /*  24: 256 */
+    uint32_t H;             /*  28: 2048 */
+    uint32_t I;             /*  32: 512 */
+    uint32_t group_size;    /*  36: 128 */
+    uint32_t rht_block;     /*  40: 16 */
+    uint32_t rht_seed;      /*  44: 0xCAFEBABEu */
+    uint32_t flags;         /*  48: 0 */
+    uint32_t reserved0;     /*  52: 0 */
+    uint64_t data_offset;   /*  56: 4096 */
+    uint64_t file_size;     /*  64: 4096 + (end_layer - first_layer + 1) * G_l * 52 */
+    uint32_t sample_crc32;  /*  72: CRC32 over payload sample */
+    uint32_t header_crc32;  /*  76: IEEE CRC32 of bytes [0..75] */
+    uint8_t  reserved[176]; /*  80..255 */
+};
+
+static_assert(sizeof(MoeInt3DownHeader) == 256, "MoeInt3DownHeader must be 256 bytes");
+static_assert(offsetof(MoeInt3DownHeader, header_crc32) == 76, "MoeInt3DownHeader::header_crc32 must be at offset 76");
+
+/* Per-layer device pointers for INT3-G128 routed MoE Down projection.
+ * Group index layout: g_idx = (e * H + h_row) * (I / 128) + sub_g. */
+struct MoeInt3DownLayerPtrs {
+    const uint4*    d_w0;
+    const uint4*    d_w1;
+    const uint4*    d_w2;
+    const uint32_t* d_sz;
+    bool            ready;
+};
+
+static inline uint32_t moe_int3_down_stored_layers(const MoeInt3DownHeader& h) {
+    if (h.num_layers == 0u || h.first_layer > h.end_layer || h.end_layer >= h.num_layers) return 0u;
+    return h.end_layer - h.first_layer + 1u;
+}
+
+static inline uint64_t moe_int3_down_groups_per_layer(const MoeInt3DownHeader& h) {
+    if (h.group_size == 0u) return 0ull;
+    return static_cast<uint64_t>(h.num_experts) *
+           static_cast<uint64_t>(h.H) *
+           static_cast<uint64_t>(h.I / h.group_size);
+}
+
+static inline uint64_t moe_int3_down_layer_bytes(const MoeInt3DownHeader& h) {
+    /* 3 x uint4 (48 B) + 1 x uint32_t (4 B) = 52 B per 128-weight group (3.250 bpw) */
+    return moe_int3_down_groups_per_layer(h) * 52ull;
+}
+
+static inline uint64_t moe_int3_down_expected_file_size(const MoeInt3DownHeader& h) {
+    return h.data_offset +
+           static_cast<uint64_t>(moe_int3_down_stored_layers(h)) * moe_int3_down_layer_bytes(h);
+}
+
+static inline uint32_t moe_int3_down_compute_header_crc32(const MoeInt3DownHeader& h) {
+    return sidecar_crc32(&h, offsetof(MoeInt3DownHeader, header_crc32));
+}
+
+static inline bool validate_moe_int3_down_header(
+    const MoeInt3DownHeader& h,
+    uint64_t actual_file_size = 0ull,
+    uint32_t expect_layers = 0u,
+    uint32_t expect_experts = 0u,
+    uint32_t expect_H = 0u,
+    uint32_t expect_I = 0u)
+{
+    if (memcmp(h.magic, MOE_INT3_DN_MAGIC, 8) != 0) return false;
+    if (h.version != MOE_INT3_DN_VERSION) return false;
+    if (h.num_layers == 0u || h.num_experts == 0u || h.H == 0u || h.I == 0u) return false;
+    if (h.first_layer > h.end_layer || h.end_layer >= h.num_layers) return false;
+    if (h.group_size != MOE_INT3_DN_GROUP_SIZE) return false;
+    if (h.rht_block != MOE_INT3_DN_RHT_BLOCK) return false;
+    if ((h.I % h.group_size) != 0u) return false;
+    if (h.data_offset < MOE_INT3_DN_HEADER_SIZE || (h.data_offset & 15ull) != 0ull) return false;
+    if (expect_layers != 0u && h.num_layers != expect_layers) return false;
+    if (expect_experts != 0u && h.num_experts != expect_experts) return false;
+    if (expect_H != 0u && h.H != expect_H) return false;
+    if (expect_I != 0u && h.I != expect_I) return false;
+    const uint64_t expected_size = moe_int3_down_expected_file_size(h);
+    if (h.file_size != expected_size) return false;
+    if (actual_file_size != 0ull && actual_file_size != h.file_size) return false;
+    if (h.header_crc32 != moe_int3_down_compute_header_crc32(h)) return false;
+    return true;
+}
+
+/* Populate per-layer SoA pointers from a device buffer holding the contiguous payload
+ * starting at file offset `hdr.data_offset`.
+ * `stored_layer_idx` is in [0, end_layer - first_layer]. */
+static inline MoeInt3DownLayerPtrs moe_int3_down_layer_ptrs_from_base(
+    const void* payload_base,
+    const MoeInt3DownHeader& hdr,
+    uint32_t stored_layer_idx)
+{
+    MoeInt3DownLayerPtrs ptrs{};
+    const uint32_t n_stored = moe_int3_down_stored_layers(hdr);
+    if (!payload_base || stored_layer_idx >= n_stored || hdr.group_size == 0u) return ptrs;
+    const uint64_t g_l      = moe_int3_down_groups_per_layer(hdr);
+    const uint64_t plane_u4 = g_l * sizeof(uint4);
+    const uint64_t lbytes   = g_l * 52ull;
+    const uint8_t* lbase    = static_cast<const uint8_t*>(payload_base) +
+                              static_cast<uint64_t>(stored_layer_idx) * lbytes;
+    ptrs.d_w0  = reinterpret_cast<const uint4*>(lbase);
+    ptrs.d_w1  = reinterpret_cast<const uint4*>(lbase + plane_u4);
+    ptrs.d_w2  = reinterpret_cast<const uint4*>(lbase + 2ull * plane_u4);
+    ptrs.d_sz  = reinterpret_cast<const uint32_t*>(lbase + 3ull * plane_u4);
+    ptrs.ready = true;
+    return ptrs;
+}
+
+/* Convenience resolver taking the global model layer index in [first_layer, end_layer]. */
+static inline MoeInt3DownLayerPtrs moe_int3_down_layer_ptrs_for_layer(
+    const void* payload_base,
+    const MoeInt3DownHeader& hdr,
+    uint32_t model_layer)
+{
+    if (model_layer < hdr.first_layer || model_layer > hdr.end_layer) {
+        return MoeInt3DownLayerPtrs{};
+    }
+    return moe_int3_down_layer_ptrs_from_base(payload_base, hdr, model_layer - hdr.first_layer);
+}
+
+/* ============================================================================
  * 3. PLEQ4LM1: 4-Bit Block-32 Gaussian Lloyd-Max PLE Sidecar Contract
  * ============================================================================ */
 
@@ -432,6 +567,61 @@ bool launch_moe_int3_g128_gate_up_batch(
     uint32_t NS,
     uint32_t I,
     uint32_t H,
+    cudaStream_t stream);
+
+bool launch_rht16_sign_f32_to_f16_gsum128_rows(
+    __half* d_out_rot_f16,
+    float* d_out_gsum128,
+    const float* d_in_f32,
+    uint32_t rows,
+    uint32_t K,
+    uint32_t rht_seed,
+    cudaStream_t stream);
+
+bool launch_moe_int3_g128_down_reduce_hc_t1(
+    float* d_out,
+    const __half* d_mid_rot_f16,
+    const float* d_mid_gsum128,
+    const int32_t* d_selected,
+    const float* d_weights,
+    const float* d_sh_out,
+    const float* d_sh_gate_logit,
+    const float* d_inj,
+    const MoeInt3DownLayerPtrs& weights,
+    uint32_t NS,
+    uint32_t H,
+    uint32_t I,
+    uint32_t hc,
+    cudaStream_t stream);
+
+bool launch_moe_int3_g128_down_batch(
+    float* d_part,
+    const __half* d_mid_rot_f16,
+    const float* d_mid_gsum128,
+    const int32_t* d_active_exp,
+    const uint32_t* d_active_off,
+    const uint32_t* d_active_flats,
+    const uint32_t* d_n_active,
+    const float* d_weights,
+    const MoeInt3DownLayerPtrs& weights,
+    uint32_t T,
+    uint32_t NE,
+    uint32_t NS,
+    uint32_t H,
+    uint32_t I,
+    cudaStream_t stream);
+
+bool launch_moe_int3_reduce_hc_batch(
+    float* d_out,
+    const float* d_part,
+    const float* d_weights,
+    const float* d_sh_out,
+    const float* d_sh_gate_logit,
+    const float* d_inj,
+    uint32_t T,
+    uint32_t NS,
+    uint32_t H,
+    uint32_t hc,
     cudaStream_t stream);
 
 /* kernels_gdn_ple.cu (PLE Q4 Lloyd-Max LUT setter + format-generalized _v2 launchers) */

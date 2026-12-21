@@ -229,6 +229,8 @@ static void print_usage(const char* prog) {
         "  --no-ple-q4              Disable PLEQ4LM1 opt-in / fallback discovery\n"
         "  --moe-int3-file <path>   Dual-resident INT3 g128 MoE gate/up sidecar (MOEI3GU1)\n"
         "  --no-moe-int3            Disable automatic qwen4_moe_int3_gu.bin discovery\n"
+        "  --moe-int3-down-file <p> Dual-resident INT3 g128 MoE down sidecar (MOEI3DN1)\n"
+        "  --no-moe-int3-down       Disable automatic qwen4_moe_int3_down.bin discovery\n"
         "  --lm-pca32-file <path>   Opt-in PCA-32 L2 exact-certificate greedy lm_head sidecar\n"
         "  --think-topk-mode <0..2> <think> MoE Top-12 routing mode (0=off, 1=eq4_12, 2=renorm_12)\n"
         "  --dspark16-dir <dir>     Enable Q4-DSpark-16 block-16 parallel drafter from checkpoint dir\n"
@@ -323,6 +325,7 @@ int main(int argc, char** argv) {
     bool draft_vocab_auto_explicit = false;
     bool no_ple_q4 = false;
     bool no_moe_int3 = false;
+    bool no_moe_int3_down = false;
 
     Qwen4RuntimeOptions opts;
 
@@ -357,6 +360,12 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "--no-moe-int3") == 0) {
             opts.moe_int3_file.clear();
             no_moe_int3 = true;
+        } else if (strcmp(a, "--moe-int3-down-file") == 0) {
+            opts.moe_int3_down_file = need(a);
+            no_moe_int3_down = false;
+        } else if (strcmp(a, "--no-moe-int3-down") == 0) {
+            opts.moe_int3_down_file.clear();
+            no_moe_int3_down = true;
         } else if (strcmp(a, "--lm-pca32-file") == 0) {
             opts.lm_pca32_file = need(a);
         } else if (strcmp(a, "--think-topk-mode") == 0) {
@@ -586,6 +595,10 @@ int main(int argc, char** argv) {
         if (!no_moe_int3 && opts.moe_int3_file.empty() && env_on("SPARKLES_MOE_INT3", true)) {
             const std::string p = mdir + "/qwen4_moe_int3_gu.bin";
             if (file_exists(p)) opts.moe_int3_file = p;
+        }
+        if (!no_moe_int3_down && opts.moe_int3_down_file.empty() && env_on("SPARKLES_MOE_INT3_DOWN", true)) {
+            const std::string p = mdir + "/qwen4_moe_int3_down.bin";
+            if (file_exists(p)) opts.moe_int3_down_file = p;
         }
         if (opts.lm_pca32_file.empty() && env_on("SPARKLES_LM_HEAD_PCA32", false)) {
             const std::string p = mdir + "/qwen4_lm_pca32.bin";

@@ -412,6 +412,21 @@ struct Qwen4Engine {
     __half*                        d_moe_x_rot_f16    = nullptr; /* [MAX_BATCH_SESSIONS * 2048] */
     float*                         d_moe_x_gsum128    = nullptr; /* [MAX_BATCH_SESSIONS * 16] */
 
+    /* Dual-resident MOEI3DN1 INT3-G128 routed MoE Down sidecar (decode/verify T <= moe_int3_down_max_t) */
+    uint8_t*                         d_moe_int3_down_payload = nullptr;
+    std::vector<MoeInt3DownLayerPtrs> moe_int3_down_layers;
+    uint32_t                         moe_int3_down_rht_seed  = MOE_INT3_DN_RHT_SEED;
+    uint32_t                         moe_int3_down_max_t     = MAX_BATCH_SESSIONS;
+    bool                             use_moe_int3_down       = false;
+    __half*                          d_moe_mid_rot_f16       = nullptr; /* [MAX_BATCH_SESSIONS * 16 * 512] */
+    float*                           d_moe_mid_gsum128       = nullptr; /* [MAX_BATCH_SESSIONS * 16 * 4] */
+
+    /* Optional dual-resident NVFP4 decode copies for GDN in_proj_qkv (SPARKLES_GDN_QKV_NVFP4_DECODE=1, NEVER prefill!) */
+    std::vector<WeightTensor>        gdn_qkv_nvfp4_decode;
+
+    /* Online EWMA batch probability calibration for serving DFlash2 SWITCH */
+    float                            serving_batch_prob_cal  = 1.0f;
+
     /* Phase-routed <think> Top-12 Eq. 4 decode state */
     uint32_t active_ns                 = 8u;
     int      active_topk_norm_mode     = 0;
@@ -1896,6 +1911,25 @@ static bool run_core_nvfp4_dense_prequant_1term(
         discard_x_l2, fbn, eng->stream);
 }
 
+static bool gdn_qkv_nvfp4_decode_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("SPARKLES_GDN_QKV_NVFP4_DECODE");
+        cached = (v && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "on") == 0)) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static inline const WeightTensor& gdn_qkv_weight_for_t(
+    const Qwen4Engine* eng, uint32_t il, const WeightTensor& orig, uint32_t T)
+{
+    if (T <= MAX_BATCH_SESSIONS && il < eng->gdn_qkv_nvfp4_decode.size() &&
+        eng->gdn_qkv_nvfp4_decode[il].data != nullptr) {
+        return eng->gdn_qkv_nvfp4_decode[il];
+    }
+    return orig;
+}
+
 static bool linear_forward(
     Qwen4Engine* eng, float* out, const WeightTensor& w, const float* x,
     uint32_t T, uint32_t N, uint32_t K, cudaStream_t stream_override = nullptr,
@@ -3345,17 +3379,18 @@ static bool run_gdn_block(
             CUDA_CHECK(cudaStreamWaitEvent(eng->stream, eng->ev_moe_join, 0));
         }
     }
+    const WeightTensor& gdn_qkv_w = gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, T);
     const bool fused_gdn_qkvzab_t1 =
         (!gdn_qkv_conv_done && T == 1u &&
-         !gdn.in_proj_qkv.diag_scale && !gdn.in_proj_z.diag_scale &&
+         !gdn_qkv_w.diag_scale && !gdn.in_proj_z.diag_scale &&
          !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale &&
-         gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_FP8_ROW &&
+         gdn_qkv_w.dtype == Q4GB10_DTYPE_FP8_ROW &&
          (gdn.in_proj_z.dtype == Q4GB10_DTYPE_NVFP4 || gdn.in_proj_z.dtype == Q4GB10_DTYPE_FP8_ROW) &&
          gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 &&
          gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
          E >= 512u && (E & 31u) == 0u &&
          (((uintptr_t)eng->d_mixed & 15u) == 0u) &&
-         (((uintptr_t)gdn.in_proj_qkv.data & 15u) == 0u) &&
+         (((uintptr_t)gdn_qkv_w.data & 15u) == 0u) &&
          (((uintptr_t)gdn.in_proj_z.data & 15u) == 0u) &&
          (((uintptr_t)gdn.in_proj_a.data & 31u) == 0u) &&
          (((uintptr_t)gdn.in_proj_b.data & 31u) == 0u));
@@ -3365,7 +3400,7 @@ static bool run_gdn_block(
         const uint32_t z_Kp = (z_nv4 && gdn.in_proj_z.stored_dims[1] > 0) ? (uint32_t)gdn.in_proj_z.stored_dims[1] : E;
         if (!launch_gdn_fused_qkvzab_t1(
                 z_nv4, eng->d_qkv, eng->d_z, eng->d_ga, eng->d_gb,
-                (const uint8_t*)gdn.in_proj_qkv.data, gdn.in_proj_qkv.scales,
+                (const uint8_t*)gdn_qkv_w.data, gdn_qkv_w.scales,
                 (const uint8_t*)gdn.in_proj_z.data, gdn.in_proj_z.block_scales, gdn.in_proj_z.scales, z_Kp,
                 (const __nv_bfloat16*)gdn.in_proj_a.data, (const __nv_bfloat16*)gdn.in_proj_b.data,
                 eng->d_mixed, conv_dim, v_dim, Hv, E, eng->stream)) return false;
@@ -3373,12 +3408,12 @@ static bool run_gdn_block(
     if (!gdn_qkv_conv_done) {
         const bool gdn_reuse_z = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
                                   conv_dim <= eng->max_linear_K && v_dim <= eng->max_linear_K &&
-                                  !gdn.in_proj_qkv.diag_scale && !gdn.in_proj_z.diag_scale &&
-                                  (gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_FP8_ROW || gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_NVFP4) &&
+                                  !gdn_qkv_w.diag_scale && !gdn.in_proj_z.diag_scale &&
+                                  (gdn_qkv_w.dtype == Q4GB10_DTYPE_FP8_ROW || gdn_qkv_w.dtype == Q4GB10_DTYPE_NVFP4) &&
                                   (gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW || gdn.in_proj_z.dtype   == Q4GB10_DTYPE_NVFP4));
         const uint8_t* xov = mixed_fp8_ready ? eng->d_mixed_fp8 : nullptr;
         const float*   sov = mixed_fp8_ready ? eng->d_mixed_fp8_sc : nullptr;
-        if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, T, conv_dim, E, nullptr, false, xov, sov)) return false;
+        if (!linear_forward(eng, eng->d_qkv, gdn_qkv_w, eng->d_mixed, T, conv_dim, E, nullptr, false, xov, sov)) return false;
         if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E, nullptr, gdn_reuse_z, xov, sov)) return false;
     }
     if (!gdn_ab_done) {
@@ -3790,7 +3825,7 @@ static bool run_gdn_block_batch_decode(
     const uint32_t conv_dim = eng->cfg.lin_conv_dim();
     const uint32_t v_dim = eng->cfg.lin_v_dim();
 
-    if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, B, conv_dim, E)) return false;
+    if (!linear_forward(eng, eng->d_qkv, gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, B), eng->d_mixed, B, conv_dim, E)) return false;
     if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, B, v_dim,    E)) return false;
     if (B <= 32u &&
         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
@@ -4535,6 +4570,38 @@ static bool run_moe_block(
             (eng->active_ns >= NS && eng->active_ns <= 16u) ? eng->active_ns : NS;
         const int topk_norm_mode = (NS_eff > NS) ? eng->active_topk_norm_mode : 0;
 
+        /* Resolve optional dual-resident MOEI3GU1 & MOEI3DN1 INT3-G128 trunk layer pointers (decode/verify ONLY!) */
+        const MoeInt3GuLayerPtrs*   int3_gu   = nullptr;
+        const MoeInt3DownLayerPtrs* int3_down = nullptr;
+        if (allow_int3 && !eng->layers.empty() &&
+            ((eng->use_moe_int3 && !eng->moe_int3_layers.empty()) ||
+             (eng->use_moe_int3_down && !eng->moe_int3_down_layers.empty()))) {
+            const uintptr_t lbase = reinterpret_cast<uintptr_t>(eng->layers.data());
+            const uintptr_t lend  = reinterpret_cast<uintptr_t>(eng->layers.data() + eng->layers.size());
+            const uintptr_t mcur  = reinterpret_cast<uintptr_t>(&moe);
+            if (mcur >= lbase && mcur < lend) {
+                const size_t il_idx = (mcur - lbase) / sizeof(Qwen4LayerWeights);
+                if (eng->use_moe_int3 && il_idx < eng->moe_int3_layers.size() && eng->moe_int3_layers[il_idx].ready) {
+                    int3_gu = &eng->moe_int3_layers[il_idx];
+                }
+                if (eng->use_moe_int3_down && il_idx < eng->moe_int3_down_layers.size() && eng->moe_int3_down_layers[il_idx].ready) {
+                    int3_down = &eng->moe_int3_down_layers[il_idx];
+                }
+            }
+        }
+        const bool use_int3 = (int3_gu != nullptr && T <= eng->moe_int3_max_t &&
+                               E == 2048u && FF == 512u &&
+                               NE <= 256u && NS_eff <= 16u &&
+                               eng->d_moe_x_rot_f16 != nullptr && eng->d_moe_x_gsum128 != nullptr &&
+                               eng->d_moe_active_exp != nullptr);
+        const bool use_int3_down = (int3_down != nullptr && T <= eng->moe_int3_down_max_t &&
+                                    E == 2048u && FF == 512u &&
+                                    NE <= 256u && NS_eff <= 16u &&
+                                    !moe.shared_down.diag_scale &&
+                                    eng->d_moe_mid_rot_f16 != nullptr && eng->d_moe_mid_gsum128 != nullptr &&
+                                    eng->d_moe_active_exp != nullptr && eng->d_sh_out != nullptr &&
+                                    eng->d_part != nullptr);
+
         const bool use_aux = (eng->aux_stream != nullptr && eng->ev_moe_fork != nullptr &&
                               eng->ev_moe_join != nullptr && !moe.shared_exp_gate.diag_scale &&
                               !moe.router.diag_scale && E < 4096u);
@@ -4545,7 +4612,7 @@ static bool run_moe_block(
             CUDA_CHECK(cudaStreamWaitEvent(eng->aux_stream, eng->ev_moe_fork, 0));
         }
 
-        /* Overlap shared expert gate + gate/up/SwiGLU on aux_stream while router + routed gate/up run on main stream */
+        /* Overlap shared expert gate + gate/up/SwiGLU (+ shared_down when MOEI3DN1 active) on aux_stream */
         if (!linear_forward(eng, eng->d_sh_gate_logit, moe.shared_exp_gate, eng->d_mixed, T, 1u, E, sh_stream)) return false;
 
         const uint32_t sh_Ep = (moe.shared_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_gate.stored_dims[1] > 0)
@@ -4555,6 +4622,15 @@ static bool run_moe_block(
                 moe.shared_gate.dtype, moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales,
                 moe.shared_up.dtype,   moe.shared_up.data,   moe.shared_up.block_scales,   moe.shared_up.scales,
                 T, FF, E, sh_Ep, sh_stream)) return false;
+        if (use_int3_down) {
+            const uint32_t sh_FFp = (moe.shared_down.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_down.stored_dims[1] > 0)
+                                    ? (uint32_t)moe.shared_down.stored_dims[1] : FF;
+            /* Pass nullptr splitk scratch so aux_stream has ZERO shared-scratch contention with eng->stream! */
+            if (!launch_gemv_tuned(
+                    moe.shared_down.dtype, eng->d_sh_out,
+                    moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
+                    eng->d_sh_mid, nullptr, nullptr, T, E, FF, sh_FFp, sh_stream)) return false;
+        }
         if (use_aux) {
             CUDA_CHECK(cudaEventRecord(eng->ev_moe_join, eng->aux_stream));
         }
@@ -4580,26 +4656,8 @@ static bool run_moe_block(
         const uint64_t g_eds = expert_data_stride_bytes(moe.exp_gate);
         const uint64_t g_ess = expert_scale_stride_elems(moe.exp_gate);
 
-        /* Resolve optional dual-resident MOEI3GU1 INT3-G128 Gate/Up weights (decode/verify trunk layers only, NEVER prefill!) */
-        const MoeInt3GuLayerPtrs* int3_gu = nullptr;
-        if (allow_int3 && eng->use_moe_int3 && !eng->layers.empty() && !eng->moe_int3_layers.empty()) {
-            const uintptr_t lbase = reinterpret_cast<uintptr_t>(eng->layers.data());
-            const uintptr_t lend  = reinterpret_cast<uintptr_t>(eng->layers.data() + eng->layers.size());
-            const uintptr_t mcur  = reinterpret_cast<uintptr_t>(&moe);
-            if (mcur >= lbase && mcur < lend) {
-                const size_t il_idx = (mcur - lbase) / sizeof(Qwen4LayerWeights);
-                if (il_idx < eng->moe_int3_layers.size() && eng->moe_int3_layers[il_idx].ready) {
-                    int3_gu = &eng->moe_int3_layers[il_idx];
-                }
-            }
-        }
-        const bool use_int3 = (int3_gu != nullptr && T <= eng->moe_int3_max_t &&
-                               E == 2048u && FF == 512u &&
-                               NE <= 256u && NS_eff <= 16u &&
-                               eng->d_moe_x_rot_f16 != nullptr && eng->d_moe_x_gsum128 != nullptr &&
-                               eng->d_moe_active_exp != nullptr);
-
         bool use_batch_pack_down = false;
+        bool active_experts_packed = false;
         if (use_int3) {
             if (!launch_rht16_sign_f32_to_f16_gsum128(
                     eng->d_moe_x_rot_f16, eng->d_moe_x_gsum128, eng->d_mixed,
@@ -4614,6 +4672,7 @@ static bool run_moe_block(
                         eng->d_moe_active_exp, eng->d_moe_active_off,
                         eng->d_moe_active_flats, eng->d_moe_n_active,
                         eng->d_selected, T, NE, NS_eff, eng->stream)) return false;
+                active_experts_packed = true;
                 if (!launch_moe_int3_g128_gate_up_batch(
                         eng->d_mid, eng->d_moe_x_rot_f16, eng->d_moe_x_gsum128,
                         eng->d_moe_active_exp, eng->d_moe_active_off,
@@ -4635,6 +4694,7 @@ static bool run_moe_block(
                         (const uint8_t*)moe.exp_gate.data, moe.exp_gate.block_scales, moe.exp_gate.scales,
                         (const uint8_t*)moe.exp_up.data,   moe.exp_up.block_scales,   moe.exp_up.scales,
                         T, NE, NS_eff, FF, E, Ep, g_eds, g_ess, eng->stream)) return false;
+                active_experts_packed = true;
             } else {
                 if (!launch_moe_gate_up_decode(
                         eng->d_mid, eng->d_mixed, eng->d_selected,
@@ -4643,6 +4703,37 @@ static bool run_moe_block(
                         T, NS_eff, FF, E, Ep, g_eds, g_ess, eng->stream)) return false;
             }
             use_batch_pack_down = use_batch_pack;
+        }
+
+        if (use_int3_down) {
+            if (!launch_rht16_sign_f32_to_f16_gsum128_rows(
+                    eng->d_moe_mid_rot_f16, eng->d_moe_mid_gsum128, eng->d_mid,
+                    T * NS_eff, FF, eng->moe_int3_down_rht_seed, eng->stream)) return false;
+            if (T > 1u && !active_experts_packed) {
+                if (!launch_moe_int3_pack_active_experts(
+                        eng->d_moe_active_exp, eng->d_moe_active_off,
+                        eng->d_moe_active_flats, eng->d_moe_n_active,
+                        eng->d_selected, T, NE, NS_eff, eng->stream)) return false;
+            }
+            if (use_aux) {
+                CUDA_CHECK(cudaStreamWaitEvent(eng->stream, eng->ev_moe_join, 0));
+            }
+            if (T == 1u) {
+                return launch_moe_int3_g128_down_reduce_hc_t1(
+                    (float*)R_buf, eng->d_moe_mid_rot_f16, eng->d_moe_mid_gsum128,
+                    eng->d_selected, eng->d_weights,
+                    eng->d_sh_out, eng->d_sh_gate_logit, eng->d_inj,
+                    *int3_down, NS_eff, E, FF, hc, eng->stream);
+            }
+            if (!launch_moe_int3_g128_down_batch(
+                    eng->d_part, eng->d_moe_mid_rot_f16, eng->d_moe_mid_gsum128,
+                    eng->d_moe_active_exp, eng->d_moe_active_off,
+                    eng->d_moe_active_flats, eng->d_moe_n_active,
+                    eng->d_weights, *int3_down, T, NE, NS_eff, E, FF, eng->stream)) return false;
+            return launch_moe_int3_reduce_hc_batch(
+                (float*)R_buf, eng->d_part, nullptr /* router_w already fused in down_batch */,
+                eng->d_sh_out, eng->d_sh_gate_logit, eng->d_inj,
+                T, NS_eff, E, hc, eng->stream);
         }
 
         if (use_aux) {
@@ -6532,14 +6623,15 @@ static bool run_gdn_block_ragged(
         }
     }
     if (!gdn_qkv_conv_done) {
+        const WeightTensor& gdn_qkv_w_s = gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, T);
         const bool gdn_reuse_z = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
                                   conv_dim <= eng->max_linear_K && v_dim <= eng->max_linear_K &&
-                                  !gdn.in_proj_qkv.diag_scale && !gdn.in_proj_z.diag_scale &&
-                                  (gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_FP8_ROW || gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_NVFP4) &&
+                                  !gdn_qkv_w_s.diag_scale && !gdn.in_proj_z.diag_scale &&
+                                  (gdn_qkv_w_s.dtype == Q4GB10_DTYPE_FP8_ROW || gdn_qkv_w_s.dtype == Q4GB10_DTYPE_NVFP4) &&
                                   (gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW || gdn.in_proj_z.dtype   == Q4GB10_DTYPE_NVFP4));
         const uint8_t* xov = mixed_fp8_ready ? eng->d_mixed_fp8 : nullptr;
         const float*   sov = mixed_fp8_ready ? eng->d_mixed_fp8_sc : nullptr;
-        if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, T, conv_dim, E, nullptr, false, xov, sov)) return false;
+        if (!linear_forward(eng, eng->d_qkv, gdn_qkv_w_s, eng->d_mixed, T, conv_dim, E, nullptr, false, xov, sov)) return false;
         if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E, nullptr, gdn_reuse_z, xov, sov)) return false;
     }
     if (!gdn_ab_done) {
@@ -8802,7 +8894,7 @@ static bool run_gdn_block_batch_df_verify(
     const uint32_t g  = (uint32_t)eng->gdn_layer_idx[il];
     const uint64_t MB_df = eng->df_batch_cap;
 
-    if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, T, conv_dim, E)) return false;
+    if (!linear_forward(eng, eng->d_qkv, gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, T), eng->d_mixed, T, conv_dim, E)) return false;
     if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E)) return false;
     if (T <= 32u &&
         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
@@ -9812,6 +9904,10 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         if (!dev_alloc(eng, &eng->d_moe_x_rot_f16, (uint64_t)MAX_BATCH_SESSIONS * c.hidden_size, true)) return false;
         if (!dev_alloc(eng, &eng->d_moe_x_gsum128, (uint64_t)MAX_BATCH_SESSIONS * (c.hidden_size / 128u), true)) return false;
     }
+    if (eng->use_moe_int3_down && (c.moe_ff & 127u) == 0u) {
+        if (!dev_alloc(eng, &eng->d_moe_mid_rot_f16, (uint64_t)MAX_BATCH_SESSIONS * 16ull * c.moe_ff, true)) return false;
+        if (!dev_alloc(eng, &eng->d_moe_mid_gsum128, (uint64_t)MAX_BATCH_SESSIONS * 16ull * (c.moe_ff / 128u), true)) return false;
+    }
 
     if (!dev_alloc(eng, &eng->d_x_bf16,      T * eng->max_linear_K, false)) return false;
     if (!dev_alloc(eng, &eng->d_w_tile_bf16, (uint64_t)eng->prefill_w_tile_rows * eng->max_linear_K, false)) return false;
@@ -9908,6 +10004,60 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 }
             }
             CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+        }
+    }
+    /* Optional dual-resident on-GPU NVFP4 decode quantization for trunk GDN in_proj_qkv (NEVER prefill!) */
+    if (gdn_qkv_nvfp4_decode_enabled() && eng->layers.size() >= 4u) {
+        eng->gdn_qkv_nvfp4_decode.assign(eng->layers.size(), WeightTensor{});
+        uint32_t n_qkv_nv4 = 0u;
+        size_t   qkv_nv4_bytes = 0u;
+        const uint32_t first_l = 2u;
+        const uint32_t last_l  = (uint32_t)eng->layers.size() - 2u; /* L2..L38 inclusive for 40L */
+        std::vector<float> h_rscales;
+        for (uint32_t il = first_l; il <= last_l; ++il) {
+            const Qwen4LayerWeights& lw = eng->layers[il];
+            if (lw.is_full_attn) continue;
+            const WeightTensor& w = lw.gdn.in_proj_qkv;
+            if (w.dtype != Q4GB10_DTYPE_FP8_ROW || w.diag_scale || !w.data || !w.scales) continue;
+            const uint32_t N = (uint32_t)w.logical_dims[0];
+            const uint32_t K = (uint32_t)w.logical_dims[1];
+            if (N == 0u || K == 0u || (N & 127u) != 0u || (K & 255u) != 0u) continue;
+            h_rscales.resize(N);
+            CUDA_CHECK(cudaMemcpy(h_rscales.data(), w.scales, (size_t)N * sizeof(float), cudaMemcpyDeviceToHost));
+            float max_rs = 0.0f;
+            for (uint32_t r = 0u; r < N; ++r) {
+                if (h_rscales[r] > max_rs) max_rs = h_rscales[r];
+            }
+            const float g_w = std::max(1e-6f, (max_rs / 6.0f) * 1.001f);
+            uint8_t* q_dev  = nullptr;
+            uint8_t* sf_dev = nullptr;
+            float*   sc_dev = nullptr;
+            const size_t q_b  = (size_t)N * (K >> 1);
+            const size_t sf_b = (size_t)N * (K >> 4);
+            if (!dev_alloc(eng, &q_dev,  q_b,  false)) return false;
+            if (!dev_alloc(eng, &sf_dev, sf_b, false)) return false;
+            if (!dev_alloc(eng, &sc_dev, 1ull, false)) return false;
+            CUDA_CHECK(cudaMemcpyAsync(sc_dev, &g_w, sizeof(float), cudaMemcpyHostToDevice, eng->stream));
+            launch_quant_fp8_to_nvfp4_swizzled(
+                q_dev, sf_dev, (const uint8_t*)w.data, w.scales, N, N, K, g_w, eng->stream);
+            WeightTensor nw{};
+            nw.dtype          = Q4GB10_DTYPE_NVFP4;
+            nw.rank           = 2u;
+            nw.logical_dims[0] = N;
+            nw.logical_dims[1] = K;
+            nw.stored_dims[0]  = N;
+            nw.stored_dims[1]  = K;
+            nw.data           = q_dev;
+            nw.block_scales   = sf_dev;
+            nw.scales         = sc_dev;
+            eng->gdn_qkv_nvfp4_decode[il] = nw;
+            n_qkv_nv4++;
+            qkv_nv4_bytes += q_b + sf_b + sizeof(float);
+        }
+        if (n_qkv_nv4 > 0u) {
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+            fprintf(stderr, "qwen4_engine: quantized %u GDN in_proj_qkv layers (L%u..L%u) to dual-resident NVFP4 decode (%.1f MiB, prefill stays FP8)\n",
+                    n_qkv_nv4, first_l, last_l, (double)qkv_nv4_bytes / (1024.0 * 1024.0));
         }
     }
     if (!dev_alloc(eng, &eng->d_logits,     (uint64_t)B_cap * c.vocab_size, true)) return false;
@@ -11889,6 +12039,87 @@ static bool open_and_queue_moe_int3_gu(Qwen4Engine* eng,
     return true;
 }
 
+static bool open_and_queue_moe_int3_down(Qwen4Engine* eng,
+                                         const char* path,
+                                         std::vector<AsyncCopyJob>& copy_jobs,
+                                         int& out_fd)
+{
+    out_fd = -1;
+    int mfd = open(path, O_RDONLY);
+    if (mfd < 0) {
+        fprintf(stderr, "qwen4_engine: cannot open MOEI3DN1 sidecar %s\n", path);
+        return false;
+    }
+    posix_fadvise(mfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    struct stat st{};
+    if (fstat(mfd, &st) != 0) { close(mfd); return false; }
+
+    MoeInt3DownHeader hdr{};
+    if (!pread_exact(mfd, &hdr, sizeof(hdr), 0) ||
+        !validate_moe_int3_down_header(hdr, (uint64_t)st.st_size,
+                                       eng->cfg.num_layers, eng->cfg.num_experts,
+                                       eng->cfg.hidden_size, eng->cfg.moe_ff)) {
+        fprintf(stderr, "qwen4_engine: invalid MOEI3DN1 header/CRC/dimensions in %s\n", path);
+        close(mfd);
+        return false;
+    }
+    const uint64_t payload_bytes = hdr.file_size - hdr.data_offset;
+    {
+        const size_t sn = (size_t)std::min<uint64_t>(4096ull, payload_bytes);
+        std::vector<uint8_t> sbuf(4096u);
+        uint32_t scrc = 0u;
+        if (!pread_exact(mfd, sbuf.data(), sn, hdr.data_offset)) { close(mfd); return false; }
+        scrc = sidecar_crc32_update(scrc, sbuf.data(), sn);
+        if (!pread_exact(mfd, sbuf.data(), sn, hdr.data_offset + payload_bytes - sn)) { close(mfd); return false; }
+        scrc = sidecar_crc32_update(scrc, sbuf.data(), sn);
+        if (scrc != hdr.sample_crc32) {
+            fprintf(stderr, "qwen4_engine: MOEI3DN1 sample_crc32 mismatch in %s (got 0x%08x expected 0x%08x)\n",
+                    path, scrc, hdr.sample_crc32);
+            close(mfd);
+            return false;
+        }
+    }
+    uint32_t first_layer = hdr.first_layer;
+    uint32_t end_layer   = hdr.end_layer; /* inclusive */
+    if (const char* fl_env = std::getenv("SPARKLES_MOE_INT3_DOWN_FIRST_LAYER"); fl_env && *fl_env) {
+        const long v = strtol(fl_env, nullptr, 10);
+        if (v >= (long)hdr.first_layer && v <= (long)hdr.end_layer) first_layer = (uint32_t)v;
+    }
+    if (const char* el_env = std::getenv("SPARKLES_MOE_INT3_DOWN_END_LAYER"); el_env && *el_env) {
+        const long v = strtol(el_env, nullptr, 10);
+        if (v >= (long)first_layer && v <= (long)hdr.end_layer) end_layer = (uint32_t)v;
+    }
+    uint32_t max_t = MAX_BATCH_SESSIONS;
+    if (const char* mt_env = std::getenv("SPARKLES_MOE_INT3_DOWN_MAX_T"); mt_env && *mt_env) {
+        const long v = strtol(mt_env, nullptr, 10);
+        if (v >= 0 && v <= (long)MAX_BATCH_SESSIONS) max_t = (uint32_t)v;
+    }
+    const uint64_t layer_bytes   = moe_int3_down_layer_bytes(hdr);
+    const uint32_t loaded_layers = end_layer - first_layer + 1u;
+    const uint64_t read_offset   = hdr.data_offset + static_cast<uint64_t>(first_layer - hdr.first_layer) * layer_bytes;
+    const uint64_t alloc_bytes   = static_cast<uint64_t>(loaded_layers) * layer_bytes;
+
+    if (!dev_alloc(eng, &eng->d_moe_int3_down_payload, alloc_bytes, false)) {
+        close(mfd);
+        return false;
+    }
+    eng->moe_int3_down_layers.assign(hdr.num_layers, MoeInt3DownLayerPtrs{});
+    for (uint32_t il = first_layer; il <= end_layer; ++il) {
+        eng->moe_int3_down_layers[il] = moe_int3_down_layer_ptrs_from_base(
+            eng->d_moe_int3_down_payload, hdr, il - first_layer);
+    }
+    eng->moe_int3_down_rht_seed = hdr.rht_seed;
+    eng->moe_int3_down_max_t    = max_t;
+    eng->use_moe_int3_down      = true;
+    enqueue_copy_chunks(copy_jobs, mfd, read_offset, alloc_bytes, eng->d_moe_int3_down_payload, nullptr);
+    out_fd = mfd;
+    fprintf(stderr, "qwen4_engine: loaded MOEI3DN1 (%.3f GiB, layers L%u..L%u [%u/%u], max_t=%u, seed=0x%08x) from %s\n",
+            (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0),
+            first_layer, end_layer, loaded_layers, hdr.num_layers,
+            eng->moe_int3_down_max_t, hdr.rht_seed, path);
+    return true;
+}
+
 bool qwen4_convert_ple_to_fp8_file(const char* ple_dir,
                                    const char* out_path,
                                    int32_t ple_layer_id,
@@ -12572,6 +12803,7 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
 
     int prebaked_ple_fd = -1;
     int moe_int3_fd = -1;
+    int moe_int3_down_fd = -1;
     if (ok && (hdr.flags & Q4GB10_HFLAG_PLE_EXTERNAL) && eng->cfg.ple_layer_id >= 0 &&
         !engine_has_ple(eng)) {
         const std::string& ple_bin_path =
@@ -12588,6 +12820,9 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     if (ok && !eng->opts.moe_int3_file.empty()) {
         ok = open_and_queue_moe_int3_gu(eng, eng->opts.moe_int3_file.c_str(), copy_jobs, moe_int3_fd);
     }
+    if (ok && !eng->opts.moe_int3_down_file.empty()) {
+        ok = open_and_queue_moe_int3_down(eng, eng->opts.moe_int3_down_file.c_str(), copy_jobs, moe_int3_down_fd);
+    }
 
     PageCacheGuard cache_guard(eng->opts.evict_pagecache);
     if (ok) {
@@ -12602,6 +12837,10 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     if (moe_int3_fd >= 0) {
         cache_guard.maybe_evict_file(moe_int3_fd);
         close(moe_int3_fd);
+    }
+    if (moe_int3_down_fd >= 0) {
+        cache_guard.maybe_evict_file(moe_int3_down_fd);
+        close(moe_int3_down_fd);
     }
     if (eng->ple_disk.is_open()) {
         cache_guard.maybe_evict_file(eng->ple_disk.fd());
@@ -16978,6 +17217,7 @@ bool     qwen4_engine_has_dflash2(const Qwen4Engine* eng)       { return eng && 
 bool     qwen4_engine_has_dflash2_nvfp4(const Qwen4Engine* eng) { return qwen4_engine_has_dflash2(eng) && eng->opts.dflash2_nvfp4; }
 bool     qwen4_engine_has_dspark16(const Qwen4Engine* eng)      { return eng && eng->dspark16 != nullptr && eng->df_verify_ready; }
 bool     qwen4_engine_has_moe_int3(const Qwen4Engine* eng)      { return eng && eng->use_moe_int3; }
+bool     qwen4_engine_has_moe_int3_down(const Qwen4Engine* eng) { return eng && eng->use_moe_int3_down; }
 int      qwen4_engine_ple_fmt(const Qwen4Engine* eng)           { return eng ? eng->ple.ple_fmt : 0; }
 bool     qwen4_engine_has_lm_head_pca32(const Qwen4Engine* eng) { return eng && eng->lm_head_pca32.initialized; }
 
@@ -21818,15 +22058,16 @@ static bool run_gdn_block_serving_batch_verify(
     const uint64_t MB_slots = eng->mtp_slot_cap;
     const uint64_t K1_stride = eng->batch_gdn_rec_k1_cap;
 
-    const bool qkv_fp8_ov = (mixed_fp8_ready && gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_FP8_ROW && !gdn.in_proj_qkv.diag_scale);
+    const WeightTensor& gdn_qkv_w_mtp = gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, Tv);
+    const bool qkv_fp8_ov = (mixed_fp8_ready && gdn_qkv_w_mtp.dtype == Q4GB10_DTYPE_FP8_ROW && !gdn_qkv_w_mtp.diag_scale);
     const bool z_fp8_ov   = (mixed_fp8_ready && gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW && !gdn.in_proj_z.diag_scale);
     const bool z_reuse_qkv = (!z_fp8_ov && !qkv_fp8_ov &&
                               eng->cublas_lt && eng->opts.prefill_mode != 2u && Tv > MAX_BATCH_SESSIONS &&
                               conv_dim <= eng->max_linear_K && v_dim <= eng->max_linear_K &&
-                              !gdn.in_proj_qkv.diag_scale && !gdn.in_proj_z.diag_scale &&
-                              gdn.in_proj_qkv.dtype == Q4GB10_DTYPE_FP8_ROW &&
+                              !gdn_qkv_w_mtp.diag_scale && !gdn.in_proj_z.diag_scale &&
+                              gdn_qkv_w_mtp.dtype == Q4GB10_DTYPE_FP8_ROW &&
                               gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW);
-    if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, Tv, conv_dim, E, nullptr, false,
+    if (!linear_forward(eng, eng->d_qkv, gdn_qkv_w_mtp, eng->d_mixed, Tv, conv_dim, E, nullptr, false,
                         qkv_fp8_ov ? eng->d_mixed_fp8 : nullptr,
                         qkv_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
     if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, Tv, v_dim,    E, nullptr, z_reuse_qkv,
@@ -23319,7 +23560,7 @@ static bool run_gdn_block_serving_batch_df_verify(
     const uint32_t g  = (uint32_t)eng->gdn_layer_idx[il];
     const uint64_t MB_df = eng->df_batch_cap;
 
-    if (!linear_forward(eng, eng->d_qkv, gdn.in_proj_qkv, eng->d_mixed, T, conv_dim, E)) return false;
+    if (!linear_forward(eng, eng->d_qkv, gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, T), eng->d_mixed, T, conv_dim, E)) return false;
     if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E)) return false;
     if (T <= 32u &&
         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
@@ -23667,6 +23908,33 @@ static __global__ void serving_batch_df_switch_head_kernel(
 }
 #endif
 
+static bool serving_df_solo_switch_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("SPARKLES_SERVING_DF_SOLO_SWITCH");
+        cached = (v && (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0)) ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static bool serving_batch_overlap_relax_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("SPARKLES_SERVING_BATCH_OVERLAP_RELAX");
+        cached = (v && (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0)) ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static bool serving_batch_probcal_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("SPARKLES_SERVING_BATCH_PROBCAL");
+        cached = (v && (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0)) ? 0 : 1;
+    }
+    return cached != 0;
+}
+
 static inline uint32_t serving_batch_df_max_kd(
     const Qwen4Engine* eng, uint32_t B, bool record_df_taps, bool allow_chained)
 {
@@ -23675,12 +23943,13 @@ static inline uint32_t serving_batch_df_max_kd(
     if (eng->opts.dflash2_max_draft > 0u) {
         return std::min(eng->opts.dflash2_max_draft, df_cfg);
     }
+    const uint32_t min_chain_b = serving_df_solo_switch_enabled() ? 1u : 2u;
     if (allow_chained && record_df_taps && eng->dflash2 != nullptr &&
-        dflash2_chain_enabled(eng->dflash2) && B >= 2u && B <= 3u) {
-        /* Pure-CUDA T = B * (kd + 1) <= 32 envelope: B=2 -> kd<=14 (T<=30), B=3 -> kd<=9 (T<=30) */
+        dflash2_chain_enabled(eng->dflash2) && B >= min_chain_b && B <= 3u) {
+        /* Pure-CUDA T = B * (kd + 1) <= 32 envelope: B=1..2 -> kd<=14, B=3 -> kd<=9 */
         return std::min<uint32_t>(DFLASH2_MAX_BATCH_DRAFT, (MAX_BATCH_SESSIONS / B) - 1u);
     }
-    return df_cfg; /* B=1 or B=4 -> 7 (T<=32) */
+    return df_cfg; /* B=4 (or B=1 without solo switch) -> 7 (T<=32) */
 }
 
 static bool ensure_serving_batch_df_switch_graph_captured(
@@ -23706,7 +23975,8 @@ static bool ensure_serving_batch_df_switch_graph_captured(
         if (out_capture_ms) *out_capture_ms = 0.0;
         return true;
     }
-    const bool use_gpu_select = record_df_taps && (B >= 2u) && (eng->dflash2 != nullptr) &&
+    const uint32_t min_sw_b = serving_df_solo_switch_enabled() ? 1u : 2u;
+    const bool use_gpu_select = record_df_taps && (B >= min_sw_b) && (eng->dflash2 != nullptr) &&
                                 (eng->d_batch_df_sw_in != nullptr);
 
     const double t0 = now_sec();
@@ -24188,8 +24458,9 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
 
     /* 2. Dynamic DFlash2 lane binding (0 ns no-op in steady state, ~0.3ms on wave membership change) */
     const uint32_t mode = use_df ? 1u : 0u;
+    const uint32_t min_sw_b = serving_df_solo_switch_enabled() ? 1u : 2u;
     const bool allow_batch_chain =
-        all_greedy && use_df && (B >= 2u && B <= 3u) && (kd_max > DFLASH2_MAX_DRAFT) &&
+        all_greedy && use_df && (B >= min_sw_b && B <= 3u) && (kd_max > DFLASH2_MAX_DRAFT) &&
         dflash2_chain_enabled(eng->dflash2);
     if (use_df) {
         for (uint32_t i = 0u; i < B; ++i) {
@@ -24197,9 +24468,9 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
         }
     }
 
-    /* Fast Path (Greedy Serving B=2..4 DFlash2): Zero-Sync GPU SWITCH + 1-Round-Ahead Async Overlap! */
+    /* Fast Path (Greedy Serving B=1..4 DFlash2): Zero-Sync GPU SWITCH + 1-Round-Ahead Async Overlap! */
     const bool want_zero_sync_greedy =
-        all_greedy && use_df && (B >= 2u) && eng->opts.use_cuda_graph &&
+        all_greedy && use_df && (B >= min_sw_b) && eng->opts.use_cuda_graph &&
         (eng->d_batch_df_sw_in != nullptr) && !eng->ple_disk.is_open();
     if (want_zero_sync_greedy &&
         !eng->serving_batch_df_switch_graph_captured[engine_ns_idx(eng)][1u][B] &&
@@ -24266,7 +24537,7 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
         sw.kd_max          = sw_kd_max;
         sw.use_dflash2     = all_active_suffix ? 0u : 1u;
         sw.gdn_state_bf16  = eng->opts.gdn_state_bf16 ? 1u : 0u;
-        sw.prob_cal        = 1.0f;
+        sw.prob_cal        = serving_batch_probcal_enabled() ? eng->serving_batch_prob_cal : 1.0f;
         sw.ignore_eos_mask = df_ignore_eos_mask;
         sw.spec_stop_tok   = eng->active_spec_stop_token_id;
         for (uint32_t i = 0u; i < B; ++i) {
@@ -24318,10 +24589,13 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
                                    sizeof(DFlash2BatchVerifyState), cudaMemcpyDeviceToHost, eng->stream));
         CUDA_CHECK(cudaEventRecord(eng->ev_df_verify_done, eng->stream));
 
+        const bool rem_ok = serving_batch_overlap_relax_enabled()
+            ? (max_rem > 1u)
+            : (min_rem > sw_kd_max + 1u);
         const bool do_batch_overlap =
             !all_active_suffix &&
             dflash2_batch_overlap_ready(eng->dflash2, B) &&
-            (min_rem > sw_kd_max + 1u) &&
+            rem_ok &&
             (min_room > sw_kd_max + 1u);
         if (do_batch_overlap) {
             if (!dflash2_commit_taps_batch_and_draft_async_from_vst(
@@ -24695,7 +24969,7 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
                 qwen4_engine_suffix_observe_slot(eng, s, (int)(p0 + 1u + j), &tok, 1u);
             }
         }
-        if (use_df && B == 1u) {
+        if (use_df && B == 1u && !use_zero_sync_greedy) {
             if (!dflash2_commit_taps(eng->dflash2, eng->d_dflash2_taps, cnt, (int64_t)p0, eng->stream)) {
                 return false;
             }
@@ -24718,6 +24992,11 @@ bool qwen4_engine_decode_slots_dflash2(Qwen4Engine* eng,
                 eng->df_batch_draft_anchor[i] = last_tok;
             }
         }
+    }
+    if (use_zero_sync_greedy && serving_batch_probcal_enabled() && !all_active_suffix &&
+        eng->h_batch_df_vst_pinned->pred_exp_acc >= 0.8f) {
+        const float ratio = std::max(0.78f, std::min(1.00f, ((float)acc_sum + 0.50f) / (eng->h_batch_df_vst_pinned->pred_exp_acc + 0.50f)));
+        eng->serving_batch_prob_cal = std::max(0.82f, std::min(1.00f, 0.85f * eng->serving_batch_prob_cal + 0.15f * ratio));
     }
     if (keep_batch_overlap) {
         eng->df_batch_draft_precomputed = true;
@@ -25992,10 +26271,11 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
                     return false;
                 }
             }
-            if (eng->batch_df_ready && eng->df_batch_cap >= 2u) {
+            if (eng->batch_df_ready && eng->df_batch_cap >= 1u) {
                 const int32_t zero_anchors[DFLASH2_MAX_BATCH] = {};
                 const int64_t zero_pfx[DFLASH2_MAX_BATCH]     = {};
-                for (uint32_t b = 2u; b <= eng->df_batch_cap; ++b) {
+                const uint32_t min_warm_b = serving_df_solo_switch_enabled() ? 1u : 2u;
+                for (uint32_t b = min_warm_b; b <= eng->df_batch_cap; ++b) {
                     if (!dflash2_propose_batch(eng->dflash2, b, zero_anchors, zero_pfx, eng->stream)) {
                         return false;
                     }
@@ -26044,7 +26324,7 @@ bool qwen4_engine_warmup_serving_graphs(Qwen4Engine* eng, double* out_warmup_ms)
             for (uint32_t b = 1u; b <= eng->df_batch_cap; ++b) {
                 /* Pre-capture greedy zero-sync GPU SWITCH graph (lm_head_q2 + chained kd<=14/9/7 for B=2..4)
                  * AND mixed/stochastic SWITCH graph so both greedy & T>0 C2..C4 hit 0 lazy captures! */
-                if (b >= 2u) {
+                if (b >= (serving_df_solo_switch_enabled() ? 1u : 2u)) {
                     if (!ensure_serving_batch_df_switch_graph_captured(eng, b, true, nullptr)) return false;
                 }
                 if (!ensure_serving_batch_df_logits_switch_graph_captured(eng, b, true, false)) return false;
