@@ -2477,6 +2477,194 @@ int test_m5_parallel_memoized_bpe_parity_and_speed(const std::string& tmp_dir) {
     return 0;
 }
 
+int test_m5_json_depth_tool_call_guard(const std::string& tmp_dir) {
+    auto b64_enc = [](const std::string& in) -> std::string {
+        static const char* kTab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0u;
+        while (i < in.size()) {
+            uint32_t v = ((uint32_t)(uint8_t)in[i++]) << 16;
+            const bool has1 = (i < in.size());
+            if (has1) v |= ((uint32_t)(uint8_t)in[i++]) << 8;
+            const bool has2 = (i < in.size());
+            if (has2) v |= ((uint32_t)(uint8_t)in[i++]);
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back(has1 ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back(has2 ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
+
+    /* Test BOTH is_control=true and is_control=false on [THINK]/[/THINK] (matching Tekken v15!). */
+    for (int think_ctrl = 0; think_ctrl <= 1; ++think_ctrl) {
+        const std::string tok_dir = tmp_dir + "/tekken_json_depth_" + std::to_string(think_ctrl);
+        ::mkdir(tok_dir.c_str(), 0755);
+
+        const std::string tc_bool = think_ctrl ? "true" : "false";
+        std::string json = R"({"config":{"default_num_special_tokens":1000,"default_vocab_size":1300,"version":"v15"},"special_tokens":[)";
+        json += R"({"rank":0,"token_str":"<unk>","is_control":true},)";
+        json += R"({"rank":1,"token_str":"<s>","is_control":true},)";
+        json += R"({"rank":2,"token_str":"</s>","is_control":true},)";
+        json += R"({"rank":3,"token_str":"[INST]","is_control":true},)";
+        json += R"({"rank":4,"token_str":"[/INST]","is_control":true},)";
+        json += R"({"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},)";
+        json += R"({"rank":32,"token_str":"[ARGS]","is_control":true},)";
+        json += R"({"rank":33,"token_str":"[CALL_ID]","is_control":true},)";
+        json += R"({"rank":34,"token_str":"[THINK]","is_control":)" + tc_bool + "},";
+        json += R"({"rank":35,"token_str":"[/THINK]","is_control":)" + tc_bool + "}";
+        json += R"(],"vocab":[)";
+        for (int b = 0; b < 256; ++b) {
+            if (b > 0) json += ",";
+            std::string s(1u, (char)b);
+            json += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+        }
+        json += "]}";
+        CHECK(write_text(tok_dir + "/tekken.json", json), "write json_depth tekken.json");
+
+        sparkles::M5Tokenizer tok;
+        CHECK(tok.load(tok_dir), "load json_depth tekken.json");
+
+        auto append_text = [&](std::vector<int32_t>& seq, std::string_view text) {
+            auto ids = tok.encode(text, false);
+            seq.insert(seq.end(), ids.begin(), ids.end());
+        };
+
+        struct DecOut {
+            std::string reasoning;
+            std::string content;
+            std::vector<sparkles::CompletedToolCall> calls;
+            bool has_error = false;
+        };
+        auto run_dec = [&](const std::vector<int32_t>& toks) -> DecOut {
+            sparkles::StreamDecoderOptions o{};
+            o.start_in_think       = false;
+            o.split_think          = true;
+            o.parse_tool_calls     = true;
+            o.skip_special_in_text = true;
+            o.call_id_seed         = 42ull;
+            auto dec = tok.create_stream_decoder(o);
+            DecOut r{};
+            for (int32_t tid : toks) {
+                auto d = dec->push_token(tid);
+                r.reasoning += d.reasoning;
+                r.content   += d.content;
+            }
+            auto fin = dec->finish();
+            r.reasoning += fin.reasoning;
+            r.content   += fin.content;
+            r.calls     = dec->completed_tool_calls();
+            r.has_error = dec->has_tool_error();
+            return r;
+        };
+
+        /* 1. Single tool call whose JSON string argument contains literal [THINK], [/THINK],
+         * [TOOL_CALLS], [ARGS], escaped quotes, and nested object braces. */
+        {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "write_file");
+            seq.push_back(tok.id_args);
+            append_text(seq, R"({"path":"t.cpp","nested":{"code":"a \"q\" )");
+            seq.push_back(tok.id_begin_think);
+            append_text(seq, "inner");
+            seq.push_back(tok.id_end_think);
+            append_text(seq, " and ");
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "fake");
+            seq.push_back(tok.id_args);
+            append_text(seq, R"J({}"}})J");
+
+            const DecOut r = run_dec(seq);
+            CHECK(!r.has_error && r.content.empty() && r.reasoning.empty(),
+                  "literal [THINK]/[TOOL_CALLS] inside JSON string must not leak or error");
+            CHECK(r.calls.size() == 1u && r.calls[0].name == "write_file",
+                  "literal [THINK]/[TOOL_CALLS] inside JSON string must produce single tool call");
+
+            sparkles::JsonValue parsed;
+            CHECK(sparkles::JsonParser::parse(r.calls[0].arguments_json, parsed) && parsed.is_object(),
+                  "parsed tool arguments must be valid JSON object");
+            const sparkles::JsonValue* nested = parsed.get("nested");
+            CHECK(nested && nested->is_object() &&
+                  nested->str_or("code") == "a \"q\" [THINK]inner[/THINK] and [TOOL_CALLS]fake[ARGS]{}",
+                  "exact literal control tokens must be preserved inside JSON string payload");
+
+            /* Prefix-cache visible-key parity for Turn 1 -> Turn 2 replay */
+            sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Write t.cpp";
+            sparkles::ChatTemplateOptions no_think{}; no_think.enable_thinking = 0;
+            const auto rc_t1 = tok.apply_chat_template({u1}, no_think);
+            std::vector<int32_t> gen_eos = seq;
+            gen_eos.push_back(tok.id_eos);
+            const std::string vis_t1 = tok.build_completed_turn_visible_key(
+                rc_t1.visible_prefix_before_gen, gen_eos, false);
+
+            sparkles::ChatMessage a1{}; a1.role = "assistant";
+            sparkles::ChatToolCall tc_rep{};
+            tc_rep.id               = r.calls[0].id;
+            tc_rep.name             = r.calls[0].name;
+            tc_rep.raw_xml_override = r.calls[0].raw_xml_body;
+            a1.tool_calls           = {tc_rep};
+            const auto rc_t2 = tok.apply_chat_template({u1, a1}, no_think);
+            CHECK(rc_t2.visible_bytes == vis_t1,
+                  "M5 visible_bytes must match Turn-1 visible key when [THINK]/[TOOL_CALLS] appear inside JSON string");
+        }
+
+        /* 2. Back-to-back [TOOL_CALLS] after closed JSON object (including escaped trailing '\\')
+         * plus post-call real [THINK]...[/THINK] block still work cleanly. */
+        {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "write_file");
+            seq.push_back(tok.id_args);
+            append_text(seq, R"({"s":"ok )");
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, R"( tail\\"})");
+            /* Object is now closed -> real second [TOOL_CALLS]! */
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, "ping");
+            seq.push_back(tok.id_args);
+            append_text(seq, "{}");
+            /* Object is now closed -> real [THINK]...[/THINK] block! */
+            seq.push_back(tok.id_begin_think);
+            append_text(seq, "done thinking");
+            seq.push_back(tok.id_end_think);
+
+            const DecOut r = run_dec(seq);
+            CHECK(!r.has_error && r.content.empty() && r.calls.size() == 2u,
+                  "back-to-back [TOOL_CALLS] after closed JSON object must emit 2 calls");
+            CHECK(r.calls[0].name == "write_file" && r.calls[1].name == "ping" &&
+                  r.calls[1].arguments_json == "{}",
+                  "back-to-back tool call names/args mismatch");
+            sparkles::JsonValue j0;
+            CHECK(sparkles::JsonParser::parse(r.calls[0].arguments_json, j0) &&
+                  j0.str_or("s") == "ok [TOOL_CALLS] tail\\",
+                  "escaped backslash before closing quote must properly close JSON string");
+            CHECK(r.reasoning == "done thinking",
+                  "real [THINK] after closed JSON object must route to reasoning");
+        }
+
+        /* 3. Legacy JSON array format with literal [THINK] / [TOOL_CALLS] inside string */
+        {
+            std::vector<int32_t> seq;
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, R"([{"name":"echo","arguments":{"text":"arr )");
+            seq.push_back(tok.id_begin_think);
+            append_text(seq, " ");
+            seq.push_back(tok.id_tool_calls);
+            append_text(seq, R"("}}])");
+
+            const DecOut r = run_dec(seq);
+            CHECK(!r.has_error && r.content.empty() && r.calls.size() == 1u &&
+                  r.calls[0].name == "echo" &&
+                  r.calls[0].arguments_json == R"({"text":"arr [THINK] [TOOL_CALLS]"})",
+                  "legacy JSON array format must preserve literal [THINK]/[TOOL_CALLS] inside string");
+        }
+    }
+
+    std::printf("[PASS] M5 JSON-depth tool-call guard (literal [THINK]/[TOOL_CALLS] inside strings, escapes, back-to-back, visible key)\n");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -2500,6 +2688,7 @@ int main() {
     if (rc == 0 && test_m5_protocol_hardening(tmp_dir) != 0)          rc = 1;
     if (rc == 0 && test_m5_completion_bos_and_tool_arg_type_guard(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_m5_parallel_memoized_bpe_parity_and_speed(tmp_dir) != 0) rc = 1;
+    if (rc == 0 && test_m5_json_depth_tool_call_guard(tmp_dir) != 0)             rc = 1;
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

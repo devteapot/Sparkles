@@ -568,6 +568,47 @@ void detect_pattern_flags(const std::string& pat, bool& right_group_digits, bool
  * M5 Streaming UTF-8 / [THINK] / [TOOL_CALLS] Decoder
  * ============================================================================ */
 
+/* Lightweight incremental JSON string/escape/brace-depth tracker for guarding
+ * literal control tokens ([THINK], [/THINK], [TOOL_CALLS], [ARGS], etc.) inside
+ * open JSON string arguments without O(N^2) rescanning. */
+struct M5JsonScanState {
+    bool    in_string   = false;
+    bool    esc         = false;
+    int32_t brace_depth = 0;
+
+    void reset() {
+        in_string   = false;
+        esc         = false;
+        brace_depth = 0;
+    }
+
+    void feed(std::string_view bytes) {
+        for (char c : bytes) {
+            if (in_string) {
+                if (esc) {
+                    esc = false;
+                } else if (c == '\\') {
+                    esc = true;
+                } else if (c == '"') {
+                    in_string = false;
+                }
+            } else {
+                if (c == '"') {
+                    in_string = true;
+                } else if (c == '{') {
+                    ++brace_depth;
+                } else if (c == '}' && brace_depth > 0) {
+                    --brace_depth;
+                }
+            }
+        }
+    }
+
+    bool inside_object_string() const {
+        return in_string && brace_depth > 0;
+    }
+};
+
 class M5StreamDecoder final : public SparklesStreamDecoder {
 public:
     M5StreamDecoder(const M5Tokenizer* tok, const StreamDecoderOptions& opts)
@@ -577,6 +618,32 @@ public:
         StreamDelta d{};
         if (hit_stop_) {
             d.hit_stop = true;
+            return d;
+        }
+
+        /* While inside an unclosed JSON string within an open JSON object argument,
+         * treat non-EOS structural/control tokens (e.g. literal [THINK], [/THINK],
+         * [TOOL_CALLS], [ARGS], [CALL_ID] inside code/test payloads — note Tekken v15
+         * may mark [THINK]/[/THINK] with is_control=false) as literal JSON string text
+         * instead of prematurely finalizing or splitting the tool call. */
+        const bool is_structural_tok =
+            tok_->is_control_token(token_id) ||
+            token_id == tok_->id_begin_think ||
+            token_id == tok_->id_end_think   ||
+            token_id == tok_->id_tool_calls  ||
+            token_id == tok_->id_args        ||
+            token_id == tok_->id_call_id;
+        if (in_open_json_string() && is_structural_tok &&
+            token_id != tok_->id_eos && token_id != tok_->id_bos && token_id != tok_->id_pad) {
+            const std::string lit = json_escape_inner(tok_->decode_token_bytes(token_id));
+            tool_raw_buf_ += lit;
+            if (tool_stage_ == ToolStage::ARGS) {
+                tool_args_buf_ += lit;
+                args_json_scan_.feed(lit);
+            } else {
+                tool_name_buf_ += lit;
+                name_json_scan_.feed(lit);
+            }
             return d;
         }
 
@@ -652,10 +719,12 @@ public:
             tool_raw_buf_ += bytes;
             if (tool_stage_ == ToolStage::ARGS) {
                 tool_args_buf_ += bytes;
+                args_json_scan_.feed(bytes);
             } else if (tool_stage_ == ToolStage::CALL_ID) {
                 tool_call_id_buf_ += bytes;
             } else {
                 tool_name_buf_ += bytes;
+                name_json_scan_.feed(bytes);
             }
             return d;
         }
@@ -747,12 +816,21 @@ private:
                tool_stage_ != ToolStage::NAME;
     }
 
+    bool in_open_json_string() const {
+        if (!in_tool_calls_) return false;
+        if (tool_stage_ == ToolStage::ARGS) return args_json_scan_.inside_object_string();
+        if (tool_stage_ == ToolStage::NAME) return name_json_scan_.inside_object_string();
+        return false;
+    }
+
     void reset_tool_buffers() {
         tool_stage_ = ToolStage::NAME;
         tool_name_buf_.clear();
         tool_call_id_buf_.clear();
         tool_args_buf_.clear();
         tool_raw_buf_.clear();
+        args_json_scan_.reset();
+        name_json_scan_.reset();
     }
 
     void emit_fallback_content(StreamDelta& d, std::string_view raw) {
@@ -892,6 +970,8 @@ private:
     std::string                     tool_args_buf_;
     std::string                     tool_raw_buf_;
     std::string                     tool_error_;
+    M5JsonScanState                 args_json_scan_{};
+    M5JsonScanState                 name_json_scan_{};
     std::vector<CompletedToolCall>  completed_calls_;
 };
 
@@ -2254,6 +2334,10 @@ std::string M5Tokenizer::build_completed_turn_visible_key(
     bool thinking_prefilled_open) const {
     std::string out = visible_prefix_before_gen;
     bool in_think = thinking_prefilled_open;
+    bool in_tc = false;
+    bool in_args = false;
+    M5JsonScanState args_scan{};
+    M5JsonScanState name_scan{};
     std::string visible_text;
     auto flush_visible = [&]() {
         if (!visible_text.empty()) {
@@ -2261,22 +2345,59 @@ std::string M5Tokenizer::build_completed_turn_visible_key(
             visible_text.clear();
         }
     };
+    auto in_open_json_str = [&]() -> bool {
+        if (in_think || !in_tc) return false;
+        return in_args ? args_scan.inside_object_string() : name_scan.inside_object_string();
+    };
     for (int32_t tid : generated_tokens) {
-        if (tid == id_begin_think) { in_think = true; continue; }
-        if (tid == id_end_think)   { in_think = false; continue; }
-        if (tid == id_eos)         { break; }
+        if (tid == id_eos) { break; }
+        const bool is_structural_tok =
+            is_control_token(tid) ||
+            tid == id_begin_think ||
+            tid == id_end_think   ||
+            tid == id_tool_calls  ||
+            tid == id_args        ||
+            tid == id_call_id;
+        if (in_open_json_str() && is_structural_tok &&
+            tid != id_bos && tid != id_pad) {
+            const std::string lit = json_escape_inner(decode_token_bytes(tid));
+            visible_text += lit;
+            (in_args ? args_scan : name_scan).feed(lit);
+            continue;
+        }
+        if (tid == id_begin_think) {
+            in_think = true;
+            in_tc = false;
+            in_args = false;
+            args_scan.reset();
+            name_scan.reset();
+            continue;
+        }
+        if (tid == id_end_think) { in_think = false; continue; }
         if (!in_think && tid == id_tool_calls) {
             flush_visible();
             append_framed_segment(out, 'P', "[TOOL_CALLS]");
+            in_tc = true;
+            in_args = false;
+            args_scan.reset();
+            name_scan.reset();
             continue;
         }
         if (!in_think && tid == id_args) {
             flush_visible();
             append_framed_segment(out, 'P', "[ARGS]");
+            if (in_tc) {
+                in_args = true;
+                args_scan.reset();
+            }
             continue;
         }
         if (!in_think && !is_special_token(tid)) {
-            visible_text += decode_token_bytes(tid);
+            const std::string piece = decode_token_bytes(tid);
+            visible_text += piece;
+            if (in_tc) {
+                (in_args ? args_scan : name_scan).feed(piece);
+            }
         }
     }
     flush_visible();

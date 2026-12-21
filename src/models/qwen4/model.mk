@@ -102,3 +102,6 @@ $(QWEN4_BUILD)/qwen4_backend.o: $(QWEN4_DIR)/qwen4_backend.cpp $(QWEN4_ADAPTER_H
 
 $(ENGINE): $(QWEN4_ENGINE_OBJS) $(QWEN4_TOKENIZER_OBJS) $(QWEN4_BUILD)/main.o
 	$(NVCC) $(ARCH_FLAG) $^ -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/test_qwen4_bpe: tests/test_qwen4_bpe.cpp $(QWEN4_DIR)/qwen4_bpe.cpp $(QWEN4_TOKENIZER_HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(QWEN4_INC) tests/test_qwen4_bpe.cpp $(QWEN4_DIR)/qwen4_bpe.cpp -o $@
