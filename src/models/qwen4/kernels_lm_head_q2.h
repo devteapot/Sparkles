@@ -73,12 +73,26 @@ struct Qwen4LmHeadQ2 {
     /* Memory accounting & readiness */
     uint64_t       allocated_bytes    = 0ull;
     bool           initialized        = false;
+    bool           use_b64            = false;   /* Sprint 31C: Block-64 Q2 meta (-31.8 MiB) + FP16 approx_logits */
 };
 
 struct Qwen4LmHeadQ2Stats {
     uint64_t fallback_rows    = 0ull;
     uint64_t tie_rescore_rows = 0ull;
 };
+
+/* Cached runtime env toggle: SPARKLES_LM_HEAD_Q2_B64 (default: 1/enabled; set =0 for legacy Block-32 A/B). */
+inline bool qwen4_lm_head_q2_b64_enabled() {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("SPARKLES_LM_HEAD_Q2_B64");
+        if (!v || !*v) return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+        if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+        return true;
+    }();
+    return enabled;
+}
 
 /* Cached runtime env toggle: SPARKLES_LM_HEAD_Q2 (default: 1/enabled; set =0 for instant A/B opt-out). */
 inline bool qwen4_lm_head_q2_enabled() {

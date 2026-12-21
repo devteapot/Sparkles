@@ -1290,6 +1290,11 @@ static __device__ __constant__ float kDf2TreeCostLeg[2][DFLASH2_MAX_TREE] = {
 static __device__ __forceinline__ float df2_batch_cost_ms_dev(
     uint32_t B, uint32_t kd, bool gdn_bf16, bool post24b)
 {
+    if (B == 1u) {
+        const uint32_t ti = (kd < DFLASH2_MAX_TREE) ? kd : (DFLASH2_MAX_TREE - 1u);
+        return post24b ? kDf2TreeCostPost24B[gdn_bf16 ? 1u : 0u][ti]
+                       : kDf2TreeCostLeg[gdn_bf16 ? 1u : 0u][ti];
+    }
     const uint32_t idx = (kd <= DFLASH2_MAX_BATCH_DRAFT) ? kd : DFLASH2_MAX_BATCH_DRAFT;
     if (post24b) {
         const uint32_t bi = (B <= 2u) ? 0u : ((B == 3u) ? 1u : 2u);
@@ -13318,7 +13323,7 @@ static bool enqueue_dflash2_draft_eager(DFlash2State* st, cudaStream_t stream) {
 }
 
 static bool enqueue_dflash2_draft_pass_batch(DFlash2State* st, uint32_t B, cudaStream_t stream) {
-    if (B < 2u || B > st->max_batch) return false;
+    if (B < 1u || B > st->max_batch) return false;
     const DFlash2Config& cfg = st->cfg;
     const uint32_t blk = cfg.block_size;
     const uint32_t T   = B * blk;
@@ -13713,7 +13718,7 @@ static bool enqueue_dflash2_batch_lm_head_and_sel_proj(DFlash2State* st, uint32_
 }
 
 static bool enqueue_dflash2_step2_pass_batch(DFlash2State* st, uint32_t B, cudaStream_t stream) {
-    if (B < 2u || B > st->max_batch) return false;
+    if (B < 1u || B > st->max_batch) return false;
     const DFlash2Config& cfg = st->cfg;
     const uint32_t blk2 = DFLASH2_MAX_BATCH_W; /* 16 rows per session */
     const uint32_t T    = B * blk2;            /* 32, 48, or 64 */
@@ -14683,7 +14688,7 @@ static bool dflash2_propose_batch_impl(
     cudaStream_t stream,
     bool allow_chain)
 {
-    if (!st || B < 2u || B > st->max_batch || !st->d_batch_params || !st->h_batch_params_pinned) return false;
+    if (!st || B < 1u || B > st->max_batch || !st->d_batch_params || !st->h_batch_params_pinned) return false;
     const uint32_t blk = st->cfg.block_size;
     bool any_lev_active = false;
     for (uint32_t s = 0u; s < B; ++s) {
@@ -14897,7 +14902,7 @@ bool dflash2_read_batch_drafts_and_policy(
     DFlash2BatchParams* h_out,
     cudaStream_t stream)
 {
-    if (!st || !h_out || B < 2u || B > st->max_batch || !st->d_batch_params || !st->h_batch_params_pinned) return false;
+    if (!st || !h_out || B < 1u || B > st->max_batch || !st->d_batch_params || !st->h_batch_params_pinned) return false;
     if (cudaMemcpyAsync(st->h_batch_params_pinned, st->d_batch_params,
                         sizeof(DFlash2BatchParams), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
         return false;
@@ -14917,7 +14922,7 @@ bool dflash2_commit_taps_batch_from_vst(
     bool prep_next_draft,
     bool allow_chain)
 {
-    if (!st || !d_bvst || !d_taps_step_major || B < 2u || B > st->max_batch) return false;
+    if (!st || !d_bvst || !d_taps_step_major || B < 1u || B > st->max_batch) return false;
     const DFlash2Config& cfg = st->cfg;
     const uint32_t T      = B * (kd + 1u);
     const uint32_t E      = cfg.hidden_size;
@@ -14956,7 +14961,7 @@ bool dflash2_commit_taps_batch_from_vst(
 }
 
 bool dflash2_launch_draft_batch_only(DFlash2State* st, uint32_t B, cudaStream_t stream) {
-    if (!st || B < 2u || B > st->max_batch || !st->d_batch_params) return false;
+    if (!st || B < 1u || B > st->max_batch || !st->d_batch_params) return false;
     if (st->use_cuda_graph && st->batch_graph_ready[B]) {
         return cudaGraphLaunch(st->batch_draft_graph_exec[B], stream) == cudaSuccess;
     }
@@ -14964,7 +14969,7 @@ bool dflash2_launch_draft_batch_only(DFlash2State* st, uint32_t B, cudaStream_t 
 }
 
 bool dflash2_batch_overlap_ready(const DFlash2State* st, uint32_t B) {
-    if (!st || B < 2u || B > st->max_batch || !st->d_batch_params) return false;
+    if (!st || B < 1u || B > st->max_batch || !st->d_batch_params) return false;
     return !st->use_cuda_graph || st->batch_graph_ready[B];
 }
 
