@@ -990,7 +990,165 @@ static int run_all_wave19a_tests() {
 
 } /* namespace wave19a_test_helper */
 
+extern bool m5_engine_forward_verify_slot_q2(M5Engine* eng,
+                                             uint32_t sess,
+                                             const int32_t* tokens,
+                                             uint32_t K,
+                                             int32_t* h_out_tokens,
+                                             __nv_bfloat16* d_hidden_out,
+                                             const int32_t* d_tokens_in);
+
+namespace wave21a_test_helper {
+
+/* Wave 21A: Self-contained synthetic parity & sanitizer test for Pre-Warmed B=1 K in {16, 32}
+ * Linear Q2-Greedy Suffix Big-Jump Verify Graphs + Strided GDP Checkpoint Rollback (stride 1/2/4)
+ * + lazy_graph_captures == 0 across K=16, K=32, aligned & unaligned (rem_r in {0, 1, 2, 3}) misses. */
+static int run_all_wave21a_tests() {
+    const std::string dir = "/tmp/sparkles_m5_w21a_test_" + std::to_string(static_cast<unsigned long>(getpid()));
+    struct DirGuard {
+        std::string p;
+        ~DirGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } guard{dir};
+
+    CHECK(q2_test_helper::generate_h128_checkpoint(dir), "Wave 21A: failed to generate H=128 synthetic checkpoint");
+
+    M5RuntimeOptions opts{};
+    opts.max_batch      = 1u;
+    opts.max_ctx        = 256u;
+    opts.prefill_chunk  = 128u;
+    opts.dense_mode     = M5_DENSE_BF16;
+    opts.use_cuda_graph = true;
+    opts.use_mtp        = true;
+    opts.mtp_depth      = 7u;
+    opts.mtp_adaptive   = true;
+    opts.enable_vision  = false;
+    opts.use_lm_head_q2 = true;
+
+    double load_s = 0.0;
+    M5Engine* eng = m5_engine_create(dir.c_str(), &opts, &load_s);
+    CHECK(eng != nullptr, "Wave 21A: engine_create failed");
+    CHECK(m5_engine_has_mtp(eng) && m5_engine_has_lm_head_q2(eng), "Wave 21A: MTP + Q2 must be ready");
+
+    double warm_ms = 0.0;
+    CHECK(m5_engine_warmup_serving_graphs(eng, &warm_ms), "Wave 21A: warmup_serving_graphs failed");
+    CHECK(m5_engine_lazy_graph_captures(eng) == 0ull, "Wave 21A: warmup left non-zero lazy_graph_captures");
+
+    M5SamplingParams greedy{};
+    greedy.temperature = 0.0f;
+
+    /* 1. Direct pre-warmed B=1 K=16 & K=32 Q2-greedy verify graph bit-exactness vs AR */
+    const int32_t base_prompt[8] = {1, 17, 42, 99, 55, 88, 123, 77};
+    int32_t tok0 = -1;
+    CHECK(m5_engine_prefill_chunk(eng, 0u, base_prompt, 8u, true, &greedy, &tok0, true), "Wave 21A: base prefill failed");
+    M5StateSnapshot* snap0 = m5_engine_alloc_snapshot(eng);
+    CHECK(snap0 != nullptr && m5_engine_save_snapshot(eng, 0u, snap0), "Wave 21A: save snap0 failed");
+
+    std::vector<int32_t> ar_in(32u), ar_out(32u);
+    const uint32_t s0 = 0u;
+    int32_t cur = tok0;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        ar_in[i] = cur;
+        int32_t nxt = -1;
+        CHECK(m5_engine_decode_slots(eng, 1u, &s0, &cur, &greedy, &nxt), "Wave 21A: AR decode failed");
+        ar_out[i] = nxt;
+        cur = nxt;
+    }
+
+    for (uint32_t K : {16u, 32u}) {
+        CHECK(m5_engine_restore_snapshot(eng, 0u, snap0, 8u), "Wave 21A: restore snap0 failed");
+        int32_t v_out[32]{};
+        CHECK(m5_engine_forward_verify_slot_q2(eng, 0u, ar_in.data(), K, v_out, nullptr, nullptr),
+              "Wave 21A: forward_verify_slot_q2 K=16/32 failed");
+        for (uint32_t i = 0u; i < K; ++i) {
+            CHECK(v_out[i] == ar_out[i], "Wave 21A: K=16/32 verify output diverged from AR!");
+        }
+        CHECK(m5_engine_lazy_graph_captures(eng) == 0ull, "Wave 21A: K=16/32 verify caused lazy graph capture!");
+    }
+
+    /* 2. End-to-end spec_step_slot0 Suffix Big-Jump (K=32) + strided GDP rollback catchup (rem_r in {0,1,2,3}) */
+    const int32_t anchor[16] = {3, 11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121, 132, 143, 154, 165};
+    for (uint32_t match_prefix : {0u, 1u, 2u, 3u, 5u}) {
+        /* Pass A: construct prompt = [anchor(16), filler(36), anchor(16)] and get exact AR continuation.
+         * Then overwrite filler[0..match_prefix-1] with exact AR tokens so Suffix Big-Jump (K=32) fires
+         * on step 0 and hits an exact rejection at n_acc == match_prefix (testing rem_r = 0,1,2,3,1)! */
+        std::vector<int32_t> prompt;
+        prompt.insert(prompt.end(), anchor, anchor + 16);
+        for (uint32_t j = 0u; j < 36u; ++j) prompt.push_back((int32_t)(170u + (j % 40u)));
+        prompt.insert(prompt.end(), anchor, anchor + 16);
+
+        m5_engine_reset_session(eng, 0u);
+        int32_t p_tok = -1;
+        CHECK(m5_engine_prefill_chunk(eng, 0u, prompt.data(), (uint32_t)prompt.size(), true, &greedy, &p_tok, true),
+              "Wave 21A: repeat prefill A failed");
+        std::vector<int32_t> ar_ref;
+        ar_ref.reserve(40u);
+        int32_t c_ar = p_tok;
+        for (uint32_t step = 0u; step < 40u; ++step) {
+            int32_t nxt = -1;
+            CHECK(m5_engine_decode_slots(eng, 1u, &s0, &c_ar, &greedy, &nxt), "Wave 21A: repeat AR decode failed");
+            ar_ref.push_back(nxt);
+            c_ar = nxt;
+        }
+
+        if (match_prefix > 0u) {
+            /* Match exact continuation on first `match_prefix` positions, mismatch at `match_prefix` */
+            for (uint32_t j = 0u; j < match_prefix; ++j) prompt[16u + j] = ar_ref[j];
+            prompt[16u + match_prefix] = (ar_ref[match_prefix] + 17) % (int32_t)m5_engine_config(eng)->vocab_size;
+            m5_engine_reset_session(eng, 0u);
+            CHECK(m5_engine_prefill_chunk(eng, 0u, prompt.data(), (uint32_t)prompt.size(), true, &greedy, &p_tok, true),
+                  "Wave 21A: repeat prefill B failed");
+            ar_ref.clear();
+            c_ar = p_tok;
+            for (uint32_t step = 0u; step < 40u; ++step) {
+                int32_t nxt = -1;
+                CHECK(m5_engine_decode_slots(eng, 1u, &s0, &c_ar, &greedy, &nxt), "Wave 21A: repeat AR B decode failed");
+                ar_ref.push_back(nxt);
+                c_ar = nxt;
+            }
+        }
+
+        m5_engine_reset_session(eng, 0u);
+        int32_t sp_tok = -1;
+        CHECK(m5_engine_prefill_chunk(eng, 0u, prompt.data(), (uint32_t)prompt.size(), true, &greedy, &sp_tok, true),
+              "Wave 21A: repeat spec prefill failed");
+        CHECK(sp_tok == p_tok, "Wave 21A: prefill token mismatch");
+
+        std::vector<int32_t> sp_out;
+        sp_out.reserve(40u);
+        int32_t c_sp = sp_tok;
+        while (sp_out.size() < 40u) {
+            int32_t step_toks[M5_SUFFIX_BIGJUMP_MAX_K]{};
+            uint32_t cnt = 0u;
+            uint64_t d = 0ull, a = 0ull;
+            const uint32_t rem = 40u - (uint32_t)sp_out.size();
+            CHECK(m5_engine_spec_step_slot0(eng, c_sp, std::min(rem, M5_SUFFIX_BIGJUMP_MAX_K),
+                                            true, step_toks, &cnt, &d, &a, &greedy),
+                  "Wave 21A: spec_step_slot0 failed");
+            CHECK(cnt >= 1u && cnt <= rem, "Wave 21A: invalid spec_step emit count");
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                sp_out.push_back(step_toks[k]);
+                c_sp = step_toks[k];
+            }
+        }
+        CHECK(sp_out == ar_ref, "Wave 21A: Big-Jump spec_step_slot0 diverged from AR!");
+        CHECK(m5_engine_lazy_graph_captures(eng) == 0ull, "Wave 21A: spec_step_slot0 caused lazy graph capture!");
+    }
+
+    m5_engine_free_snapshot(snap0);
+    m5_engine_free(eng);
+    std::printf("[Wave 21A Big-Jump] Pre-warmed B=1 K=16/32 Q2 verify + strided GDP rollback (rem_r=0..3) 100%% bit-exact, lazy=0 PASSED!\n");
+    return 0;
+}
+
+} /* namespace wave21a_test_helper */
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--wave21a-only") == 0) {
+        return wave21a_test_helper::run_all_wave21a_tests();
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--wave19a-only") == 0) {
         return wave19a_test_helper::run_all_wave19a_tests();
     }
@@ -1000,7 +1158,7 @@ int main(int argc, char** argv) {
         return sparse_fc2_test_helper::run_all_sparse_fc2_tests(full);
     }
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <synthetic_m5_checkpoint_dir> | --sparse-fc2-only | --sparse-fc2-full | --wave19a-only\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <synthetic_m5_checkpoint_dir> | --sparse-fc2-only | --sparse-fc2-full | --wave19a-only | --wave21a-only\n", argv[0]);
         return 1;
     }
     const std::string dir = argv[1];
@@ -1308,6 +1466,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::printf("ALL M5 CUDA PARITY TESTS PASSED (WAVES 1, 2, 3, 16C Q2, 18 SPARSE-FC2 + DAY-0 HARDENING).\n");
+    /* 10. Wave 21A: Pre-Warmed B=1 K=16/32 Q2 Suffix Big-Jump Verify Graphs + Strided GDP Rollback */
+    if (wave21a_test_helper::run_all_wave21a_tests() != 0) {
+        return 1;
+    }
+
+    std::printf("ALL M5 CUDA PARITY TESTS PASSED (WAVES 1, 2, 3, 16C Q2, 18 SPARSE-FC2, 21A BIG-JUMP + DAY-0 HARDENING).\n");
     return 0;
 }
