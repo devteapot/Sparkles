@@ -358,6 +358,12 @@ public:
         (void)spec_stop_token_id;
     }
 
+    /* True ONLY when the backend actively switches routing/compute mode across the </think>
+     * boundary (e.g., Qwen4 SPARKLES_THINK_TOPK_MODE > 0) and therefore requires the scheduler
+     * to truncate & rewind speculative verification spans at </think>. Default false so other
+     * backends (M5, Inkling-2, Glimmer, and default Qwen4) never pay spurious spec rewinds. */
+    virtual bool needs_think_phase_truncation() const { return false; }
+
     /* Optional transactional slot rewind for speculative acceptance truncation (e.g., </think>
      * boundary when a backend did not already truncate via spec_stop_token_id). Rewinds slot
      * `sess` KV/recurrent/spec state back to `target_pos` (target_pos <= session_pos(sess)).

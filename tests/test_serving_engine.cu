@@ -7769,8 +7769,11 @@ public:
 
     enum class TruncMode { TRANSACTIONAL_STOP_ID = 0, SCHEDULER_REWIND = 1 };
 
-    explicit MockThinkPhaseBackend(TruncMode mode, bool enable_batch_spec = false)
-        : mode_(mode) {
+    explicit MockThinkPhaseBackend(TruncMode mode,
+                                   bool enable_batch_spec = false,
+                                   bool needs_trunc = true,
+                                   bool enable_batch_mtp = false)
+        : mode_(mode), needs_trunc_(needs_trunc) {
         caps_.model_arch           = "mock_think_phase";
         caps_.default_model_name   = "Mock-Think-Phase";
         caps_.max_batch            = 4u;
@@ -7783,11 +7786,17 @@ public:
         caps_.uses_state_snapshots = false;
         caps_.has_prompt_logprobs  = true;
         caps_.has_speculation      = true;
-        caps_.has_block_spec       = true;
+        caps_.has_block_spec       = !enable_batch_mtp;
         caps_.max_block_spec_emit  = 4u;
         if (enable_batch_spec) {
             caps_.has_batch_block_spec = true;
             caps_.batch_block_spec_cap = 4u;
+        }
+        if (enable_batch_mtp) {
+            caps_.has_mtp         = true;
+            caps_.has_batch_mtp   = true;
+            caps_.batch_mtp_cap   = 4u;
+            caps_.batch_mtp_depth = 3u;
         }
         caps_.eos_token_ids = {TOK_EOS};
         reset_all();
@@ -7799,6 +7808,7 @@ public:
         think_phase_log.clear();
         prefill_in_think_flags.clear();
         spec_in_think_flags.clear();
+        spec_emit_counts.clear();
         decode_in_think_flags.clear();
         rewind_calls = 0u;
         cur_in_think_ = false;
@@ -7813,9 +7823,12 @@ public:
         kv_tokens_[sess].clear();
     }
     uint32_t session_pos(uint32_t sess) const override { return pos_[sess]; }
-    bool block_spec_slot_valid(uint32_t) const override { return true; }
+    uint32_t mtp_slot_pos(uint32_t sess) const override { return pos_[sess] > 0u ? (pos_[sess] - 1u) : 0u; }
+    bool block_spec_slot_valid(uint32_t) const override { return caps_.has_block_spec; }
     bool set_session_pages(uint32_t, const int32_t*, uint32_t) override { return true; }
     bool copy_kv_page(int32_t, int32_t) override { return true; }
+
+    bool needs_think_phase_truncation() const override { return needs_trunc_; }
 
     void set_decode_think_phase(bool in_think, int32_t spec_stop_token_id) override {
         cur_in_think_     = in_think;
@@ -7888,6 +7901,7 @@ public:
         }
         if (out_drafted)  *out_drafted  = (lim > 0u) ? (uint64_t)(lim - 1u) : 0ull;
         if (out_accepted) *out_accepted = (emitted_out.size() > 0u) ? (uint64_t)(emitted_out.size() - 1u) : 0ull;
+        spec_emit_counts.push_back((uint32_t)emitted_out.size());
         return true;
     }
 
@@ -7916,6 +7930,7 @@ public:
                 }
             }
             result.out_counts[i] = cnt;
+            spec_emit_counts.push_back(cnt);
             result.drafted  += (lim > 0u) ? (uint64_t)(lim - 1u) : 0ull;
             result.accepted += (cnt > 0u) ? (uint64_t)(cnt - 1u) : 0ull;
         }
@@ -7930,6 +7945,7 @@ public:
     std::vector<std::pair<bool, int32_t>> think_phase_log;
     std::vector<bool> prefill_in_think_flags;
     std::vector<bool> spec_in_think_flags;
+    std::vector<uint32_t> spec_emit_counts;
     std::vector<bool> decode_in_think_flags;
     uint32_t rewind_calls = 0u;
 
@@ -7955,11 +7971,14 @@ private:
             return 100 + (int32_t)n_think;
         }
         if (n_ans >= 3u) return TOK_EOS;
-        /* Answer tokens MUST be generated with cur_in_think_ == false (200+n); if true, returns 1200+n! */
-        return (cur_in_think_ ? 1200 : 200) + (int32_t)n_ans;
+        /* When phase truncation is active, answer tokens MUST be generated with cur_in_think_ == false (200+n);
+         * if wrongly executed with in_think == true, returns 1200+n! When needs_trunc_ == false (default backends
+         * like M5/Inkling-2/Glimmer/default Qwen4), routing is identical across </think>, so always 200+n. */
+        return ((needs_trunc_ && cur_in_think_) ? 1200 : 200) + (int32_t)n_ans;
     }
 
     TruncMode                         mode_;
+    bool                              needs_trunc_      = true;
     BackendCapabilities               caps_{};
     std::vector<uint32_t>             pos_;
     std::vector<std::vector<int32_t>> kv_tokens_;
@@ -8097,8 +8116,79 @@ static void test_think_phase_routing_and_spec_truncation() {
         assert(be.spec_in_think_flags[1] == false);
     }
 
+    /* 33F: Default needs_think_phase_truncation() == false MUST NOT truncate or rewind across </think>
+     * (protects M5, Inkling-2, Glimmer, and default Qwen4 from spurious spec rewinds on slot0, batch block, and batch MTP!). */
+    for (auto tmode : {MockThinkPhaseBackend::TruncMode::TRANSACTIONAL_STOP_ID,
+                       MockThinkPhaseBackend::TruncMode::SCHEDULER_REWIND}) {
+        /* Single-slot slot 0 spec */
+        {
+            MockThinkPhaseBackend be(tmode, /*enable_batch_spec=*/false, /*needs_trunc=*/false);
+            assert(be.SparklesBackend::needs_think_phase_truncation() == false);
+            assert(be.needs_think_phase_truncation() == false);
+            be.think_len_before_close = 2u;
+            SparklesScheduler sched(&be, make_cfg());
+
+            RequestSpec r{};
+            r.prompt_tokens  = think_prompt;
+            r.max_tokens     = 32u;
+            r.start_in_think = true;
+
+            auto h = sched.submit(r);
+            while (sched.has_pending_work()) sched.step_once();
+            const std::vector<int32_t> expected = {
+                100, 101, MockThinkPhaseBackend::TOK_CLOSE, 200, 201, 202
+            };
+            assert(collect_tokens(h) == expected);
+            assert(be.rewind_calls == 0u);
+            /* Must NEVER pass TOK_CLOSE as spec_stop_token_id when needs_think_phase_truncation() == false */
+            for (const auto& entry : be.think_phase_log) {
+                assert(entry.second == -1);
+            }
+            /* First spec step crossed </think> and emitted the full 4-token span [101, TOK_CLOSE, 200, 201] without truncation! */
+            assert(!be.spec_emit_counts.empty());
+            assert(be.spec_emit_counts[0] == 4u);
+            std::vector<int32_t> exp_kv = think_prompt;
+            exp_kv.insert(exp_kv.end(), expected.begin(), expected.end());
+            assert(be.slot_kv(0u) == exp_kv);
+        }
+
+        /* Batched B=2 homogeneous <think> on BOTH Fast Path A1.5 (batch block spec) AND Fast Path A2 (batch MTP)! */
+        for (bool use_mtp : {false, true}) {
+            MockThinkPhaseBackend be(tmode, /*enable_batch_spec=*/!use_mtp,
+                                     /*needs_trunc=*/false, /*enable_batch_mtp=*/use_mtp);
+            be.think_len_before_close = 2u;
+            SparklesScheduler sched(&be, make_cfg());
+
+            RequestSpec r0{};
+            r0.prompt_tokens  = think_prompt;
+            r0.max_tokens     = 32u;
+            r0.start_in_think = true;
+
+            RequestSpec r1{};
+            r1.prompt_tokens  = {5, 6, 7, MockThinkPhaseBackend::TOK_OPEN};
+            r1.max_tokens     = 32u;
+            r1.start_in_think = true;
+
+            auto h0 = sched.submit(r0);
+            auto h1 = sched.submit(r1);
+            while (sched.has_pending_work()) sched.step_once();
+            const std::vector<int32_t> exp = {100, 101, MockThinkPhaseBackend::TOK_CLOSE, 200, 201, 202};
+            assert(collect_tokens(h0) == exp);
+            assert(collect_tokens(h1) == exp);
+            assert(be.rewind_calls == 0u);
+            for (const auto& entry : be.think_phase_log) {
+                assert(entry.second == -1);
+            }
+            /* Both slots in the first batched spec wave emitted all 4 tokens across </think> without truncation! */
+            assert(be.spec_emit_counts.size() >= 2u);
+            assert(be.spec_emit_counts[0] == 4u);
+            assert(be.spec_emit_counts[1] == 4u);
+        }
+    }
+
     printf("  PASS (33A transactional </think> stop; 33B scheduler rewind & KV parity; "
-           "33C prompt logprobs Top-8; 33D mixed B=2 conservative Top-8; 33E homogeneous B=2 <think>->Answer!)\n");
+           "33C prompt logprobs Top-8; 33D mixed B=2 conservative Top-8; 33E homogeneous B=2 <think>->Answer; "
+           "33F needs_think_phase_truncation()==false never truncates/rewinds!)\n");
 }
 
 int main(int argc, char** argv) {

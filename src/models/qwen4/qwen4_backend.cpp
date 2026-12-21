@@ -429,6 +429,10 @@ public:
         qwen4_engine_set_slot_steering(eng_, sess, vector_id, proj_scale, add_scale, active, prefill_active);
     }
 
+    bool needs_think_phase_truncation() const override {
+        return qwen4_engine_think_topk_mode(eng_) > 0;
+    }
+
     void set_decode_think_phase(bool in_think, int32_t spec_stop_token_id) override {
         qwen4_engine_set_decode_think_phase(eng_, in_think, spec_stop_token_id);
     }

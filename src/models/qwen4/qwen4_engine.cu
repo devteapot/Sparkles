@@ -15564,6 +15564,8 @@ bool     qwen4_engine_has_moe_int3(const Qwen4Engine* eng)      { return eng && 
 int      qwen4_engine_ple_fmt(const Qwen4Engine* eng)           { return eng ? eng->ple.ple_fmt : 0; }
 bool     qwen4_engine_has_lm_head_pca32(const Qwen4Engine* eng) { return eng && eng->lm_head_pca32.initialized; }
 
+int      qwen4_engine_think_topk_mode(const Qwen4Engine* eng)  { return eng ? eng->think_topk_mode : 0; }
+
 void     qwen4_engine_set_decode_think_phase(Qwen4Engine* eng, bool in_think, int32_t spec_stop_token_id) {
     if (!eng) return;
     if (in_think && eng->think_topk_mode > 0) {
