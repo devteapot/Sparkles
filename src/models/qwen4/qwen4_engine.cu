@@ -379,10 +379,11 @@ struct Qwen4Engine {
     uint32_t* d_moe_active_flats = nullptr;
     uint32_t* d_moe_n_active     = nullptr;
 
-    /* Dual-resident MOEI3GU1 INT3-G128 routed MoE Gate/Up sidecar (decode/verify T <= 32 only) */
+    /* Dual-resident MOEI3GU1 INT3-G128 routed MoE Gate/Up sidecar (decode/verify T <= moe_int3_max_t) */
     uint8_t*                       d_moe_int3_payload = nullptr;
     std::vector<MoeInt3GuLayerPtrs> moe_int3_layers;
     uint32_t                       moe_int3_rht_seed  = MOE_INT3_GU_RHT_SEED;
+    uint32_t                       moe_int3_max_t     = MAX_BATCH_SESSIONS;
     bool                           use_moe_int3       = false;
     __half*                        d_moe_x_rot_f16    = nullptr; /* [MAX_BATCH_SESSIONS * 2048] */
     float*                         d_moe_x_gsum128    = nullptr; /* [MAX_BATCH_SESSIONS * 16] */
@@ -4233,7 +4234,8 @@ static bool run_moe_block(
                 }
             }
         }
-        const bool use_int3 = (int3_gu != nullptr && E == 2048u && FF == 512u &&
+        const bool use_int3 = (int3_gu != nullptr && T <= eng->moe_int3_max_t &&
+                               E == 2048u && FF == 512u &&
                                NE <= 256u && NS_eff <= 16u &&
                                eng->d_moe_x_rot_f16 != nullptr && eng->d_moe_x_gsum128 != nullptr &&
                                eng->d_moe_active_exp != nullptr);
@@ -10634,8 +10636,21 @@ static bool open_and_queue_moe_int3_gu(Qwen4Engine* eng,
     const bool skip_boundary =
         !(sb_env && (strcmp(sb_env, "0") == 0 || strcmp(sb_env, "false") == 0 || strcmp(sb_env, "off") == 0));
     const uint64_t layer_bytes   = moe_int3_gu_layer_bytes(hdr);
-    const uint32_t first_layer   = (skip_boundary && hdr.num_layers >= 4u) ? 2u : 0u;
-    const uint32_t end_layer     = (skip_boundary && hdr.num_layers >= 4u) ? (hdr.num_layers - 1u) : hdr.num_layers;
+    uint32_t first_layer   = (skip_boundary && hdr.num_layers >= 4u) ? 2u : 0u;
+    uint32_t end_layer     = (skip_boundary && hdr.num_layers >= 4u) ? (hdr.num_layers - 1u) : hdr.num_layers;
+    if (const char* fl_env = std::getenv("SPARKLES_MOE_INT3_FIRST_LAYER"); fl_env && *fl_env) {
+        const long v = strtol(fl_env, nullptr, 10);
+        if (v >= 0 && (uint32_t)v < hdr.num_layers) first_layer = (uint32_t)v;
+    }
+    if (const char* el_env = std::getenv("SPARKLES_MOE_INT3_END_LAYER"); el_env && *el_env) {
+        const long v = strtol(el_env, nullptr, 10);
+        if (v > (long)first_layer && (uint32_t)v <= hdr.num_layers) end_layer = (uint32_t)v;
+    }
+    uint32_t max_t = MAX_BATCH_SESSIONS;
+    if (const char* mt_env = std::getenv("SPARKLES_MOE_INT3_MAX_T"); mt_env && *mt_env) {
+        const long v = strtol(mt_env, nullptr, 10);
+        if (v >= 0 && v <= (long)MAX_BATCH_SESSIONS) max_t = (uint32_t)v;
+    }
     const uint32_t loaded_layers = end_layer - first_layer;
     const uint64_t read_offset   = hdr.data_offset + static_cast<uint64_t>(first_layer) * layer_bytes;
     const uint64_t alloc_bytes   = static_cast<uint64_t>(loaded_layers) * layer_bytes;
@@ -10649,13 +10664,14 @@ static bool open_and_queue_moe_int3_gu(Qwen4Engine* eng,
         eng->moe_int3_layers[il] = moe_int3_gu_layer_ptrs_from_base(eng->d_moe_int3_payload, hdr, il - first_layer);
     }
     eng->moe_int3_rht_seed = hdr.rht_seed;
+    eng->moe_int3_max_t    = max_t;
     eng->use_moe_int3      = true;
     enqueue_copy_chunks(copy_jobs, mfd, read_offset, alloc_bytes, eng->d_moe_int3_payload, nullptr);
     out_fd = mfd;
-    fprintf(stderr, "qwen4_engine: loaded MOEI3GU1 (%.3f GiB, layers L%u..L%u [%u/%u], seed=0x%08x) from %s\n",
+    fprintf(stderr, "qwen4_engine: loaded MOEI3GU1 (%.3f GiB, layers L%u..L%u [%u/%u], max_t=%u, seed=0x%08x) from %s\n",
             (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0),
             first_layer, end_layer - 1u, loaded_layers, hdr.num_layers,
-            hdr.rht_seed, path);
+            eng->moe_int3_max_t, hdr.rht_seed, path);
     return true;
 }
 
