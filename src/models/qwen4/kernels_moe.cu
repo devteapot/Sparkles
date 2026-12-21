@@ -5034,7 +5034,9 @@ static __global__ void __launch_bounds__(128) swiglu_scale_quant_fp8_kernel(
         return;
     }
 
-    const float xs = in_x_scales[t];
+    const bool has_gsc = (gate_w_scales != nullptr);
+    const bool has_usc = (up_w_scales != nullptr);
+    const float xs = ((has_gsc || has_usc) && in_x_scales != nullptr) ? in_x_scales[t] : 1.0f;
     __shared__ float smem[4];
 
     if (FF == 512u) {
@@ -5052,13 +5054,19 @@ static __global__ void __launch_bounds__(128) swiglu_scale_quant_fp8_kernel(
         } else {
             u = ((const float4*)up_raw)[off4];
         }
-        const float4 gw = ((const float4*)gate_w_scales)[tid];
-        const float4 uw = ((const float4*)up_w_scales)[tid];
+        if (has_gsc) {
+            const float4 gw = ((const float4*)gate_w_scales)[tid];
+            g = make_float4(g.x * gw.x * xs, g.y * gw.y * xs, g.z * gw.z * xs, g.w * gw.w * xs);
+        }
+        if (has_usc) {
+            const float4 uw = ((const float4*)up_w_scales)[tid];
+            u = make_float4(u.x * uw.x * xs, u.y * uw.y * xs, u.z * uw.z * xs, u.w * uw.w * xs);
+        }
         const float4 v = make_float4(
-            dev_silu(g.x * gw.x * xs) * (u.x * uw.x * xs),
-            dev_silu(g.y * gw.y * xs) * (u.y * uw.y * xs),
-            dev_silu(g.z * gw.z * xs) * (u.z * uw.z * xs),
-            dev_silu(g.w * gw.w * xs) * (u.w * uw.w * xs));
+            dev_silu(g.x) * u.x,
+            dev_silu(g.y) * u.y,
+            dev_silu(g.z) * u.z,
+            dev_silu(g.w) * u.w);
         float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
@@ -5106,12 +5114,18 @@ static __global__ void __launch_bounds__(128) swiglu_scale_quant_fp8_kernel(
         } else {
             u = ((const float4*)up_raw)[off4];
         }
-        const float4 gw = ((const float4*)gate_w_scales)[i];
-        const float4 uw = ((const float4*)up_w_scales)[i];
-        mx = fmaxf(mx, fabsf(dev_silu(g.x * gw.x * xs) * (u.x * uw.x * xs)));
-        mx = fmaxf(mx, fabsf(dev_silu(g.y * gw.y * xs) * (u.y * uw.y * xs)));
-        mx = fmaxf(mx, fabsf(dev_silu(g.z * gw.z * xs) * (u.z * uw.z * xs)));
-        mx = fmaxf(mx, fabsf(dev_silu(g.w * gw.w * xs) * (u.w * uw.w * xs)));
+        if (has_gsc) {
+            const float4 gw = ((const float4*)gate_w_scales)[i];
+            g = make_float4(g.x * gw.x * xs, g.y * gw.y * xs, g.z * gw.z * xs, g.w * gw.w * xs);
+        }
+        if (has_usc) {
+            const float4 uw = ((const float4*)up_w_scales)[i];
+            u = make_float4(u.x * uw.x * xs, u.y * uw.y * xs, u.z * uw.z * xs, u.w * uw.w * xs);
+        }
+        mx = fmaxf(mx, fabsf(dev_silu(g.x) * u.x));
+        mx = fmaxf(mx, fabsf(dev_silu(g.y) * u.y));
+        mx = fmaxf(mx, fabsf(dev_silu(g.z) * u.z));
+        mx = fmaxf(mx, fabsf(dev_silu(g.w) * u.w));
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
@@ -5140,12 +5154,18 @@ static __global__ void __launch_bounds__(128) swiglu_scale_quant_fp8_kernel(
         } else {
             u = ((const float4*)up_raw)[off4];
         }
-        const float4 gw = ((const float4*)gate_w_scales)[i];
-        const float4 uw = ((const float4*)up_w_scales)[i];
-        dst4[i] = (uint32_t)dev_float_to_e4m3_rn(dev_silu(g.x * gw.x * xs) * (u.x * uw.x * xs) * inv_s)
-                | ((uint32_t)dev_float_to_e4m3_rn(dev_silu(g.y * gw.y * xs) * (u.y * uw.y * xs) * inv_s) << 8)
-                | ((uint32_t)dev_float_to_e4m3_rn(dev_silu(g.z * gw.z * xs) * (u.z * uw.z * xs) * inv_s) << 16)
-                | ((uint32_t)dev_float_to_e4m3_rn(dev_silu(g.w * gw.w * xs) * (u.w * uw.w * xs) * inv_s) << 24);
+        if (has_gsc) {
+            const float4 gw = ((const float4*)gate_w_scales)[i];
+            g = make_float4(g.x * gw.x * xs, g.y * gw.y * xs, g.z * gw.z * xs, g.w * gw.w * xs);
+        }
+        if (has_usc) {
+            const float4 uw = ((const float4*)up_w_scales)[i];
+            u = make_float4(u.x * uw.x * xs, u.y * uw.y * xs, u.z * uw.z * xs, u.w * uw.w * xs);
+        }
+        dst4[i] = (uint32_t)dev_float_to_e4m3_rn(dev_silu(g.x) * u.x * inv_s)
+                | ((uint32_t)dev_float_to_e4m3_rn(dev_silu(g.y) * u.y * inv_s) << 8)
+                | ((uint32_t)dev_float_to_e4m3_rn(dev_silu(g.z) * u.z * inv_s) << 16)
+                | ((uint32_t)dev_float_to_e4m3_rn(dev_silu(g.w) * u.w * inv_s) << 24);
     }
 }
 

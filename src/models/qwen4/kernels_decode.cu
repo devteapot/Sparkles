@@ -4876,7 +4876,7 @@ static bool launch_gemv_shape_tuned_impl(
                 return cudaGetLastError() == cudaSuccess;
             }
         }
-        if constexpr (ROWS >= 4) {
+        if constexpr (ROWS >= 2) {
             constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if (N >= 128u && N <= 640u && K >= 1024u && (K & 255u) == 0u &&
                 (((uintptr_t)w_data & 31u) == 0u) && (((uintptr_t)x & 15u) == 0u) && d_splitk_part != nullptr) {
@@ -4946,7 +4946,7 @@ static bool launch_gemv_shape_tuned_impl(
             }
             return cudaGetLastError() == cudaSuccess;
         }
-        if constexpr (ROWS >= 4) {
+        if constexpr (ROWS >= 2) {
             constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if (N > 256u && (((uintptr_t)x & 15u) == 0u)) {
                 if (N >= 4096u && (K & 127u) == 0u && (((uintptr_t)w_data & 31u) == 0u)) {
@@ -4994,7 +4994,7 @@ static bool launch_gemv_shape_tuned_impl(
                 return cudaGetLastError() == cudaSuccess;
             }
         }
-        if constexpr (ROWS >= 4) {
+        if constexpr (ROWS >= 2) {
             constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if (N >= 128u && N <= 640u && K >= 1024u && (K & 255u) == 0u &&
                 (((uintptr_t)x & 15u) == 0u) && d_splitk_part != nullptr) {
@@ -5010,7 +5010,7 @@ static bool launch_gemv_shape_tuned_impl(
                 }
             }
         }
-        if constexpr (ROWS >= 4) {
+        if constexpr (ROWS >= 2) {
             constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if (K == 256u && N >= 256u && (((uintptr_t)w_data & 31u) == 0u) && (((uintptr_t)x & 15u) == 0u)) {
                 if (N >= 4096u) {
@@ -5065,7 +5065,7 @@ static bool launch_gemv_shape_tuned_impl(
             }
             return cudaGetLastError() == cudaSuccess;
         }
-        if constexpr (ROWS >= 4) {
+        if constexpr (ROWS >= 2) {
             constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if ((((uintptr_t)x & 15u) == 0u) && (((uintptr_t)w_data & 31u) == 0u)) {
                 if (N >= 4096u && (K & 127u) == 0u) {
@@ -5073,7 +5073,7 @@ static bool launch_gemv_shape_tuned_impl(
                     uint32_t sk = 1u;
                     if constexpr (MT <= 3) {
                         if (d_splitk_part != nullptr && d_splitk_flags != nullptr &&
-                            nb <= 128u && K >= 256u && (nb <= 64u || T >= 6u)) {
+                            nb <= 128u && K >= 256u && (nb <= 64u || T >= 2u)) {
                             sk = 2u;
                         }
                     }
@@ -5106,7 +5106,7 @@ static bool launch_gemv_shape_tuned_impl(
             }
         }
     } else if constexpr (DTYPE == Q4GB10_DTYPE_NVFP4) {
-        if constexpr (ROWS >= 4) {
+        if constexpr (ROWS >= 2) {
             constexpr int MT = (ROWS <= 8) ? 1 : ((ROWS <= 16) ? 2 : ((ROWS <= 24) ? 3 : 4));
             if (N >= 128u && N <= 640u && K >= 1024u && (K & 255u) == 0u &&
                 (((uintptr_t)x & 15u) == 0u) && d_splitk_part != nullptr) {

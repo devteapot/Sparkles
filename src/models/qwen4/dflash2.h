@@ -1315,6 +1315,12 @@ bool  dflash2_set_verify_cost_table(
     cudaStream_t stream = nullptr);
 bool  dflash2_reset_verify_cost_table(cudaStream_t stream = nullptr);
 
+/* Sprint 32C: v3.9.0+S32C (MOEI3GU1+MOEI3DN1+31C+S32C) measured GB10 VerBusy(T) cost curve.
+ * Opt-in via SPARKLES_DF2_COST_V39=1 (default OFF for clean Track 32E A/B). */
+bool  dflash2_cost_v39_enabled();
+void  dflash2_verify_cost_table_init_v39(DFlash2VerifyCostTable* out);
+bool  dflash2_apply_v39_cost_table(cudaStream_t stream = nullptr);
+
 /* Opt-in 8-bin online EMA confidence calibrator (SPARKLES_DF2_CAL8, default 0/OFF). */
 struct DFlash2Cal8State {
     float    ema_acc[DFLASH2_CAL8_BINS];

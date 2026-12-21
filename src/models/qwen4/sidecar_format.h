@@ -649,4 +649,170 @@ void launch_ple_hash_gather_batch_decode_v2(
     uint32_t B, uint32_t prev_stride, uint32_t ngram_size, uint32_t heads_per_ngram,
     uint32_t row_dim, int32_t ple_eos_id, cudaStream_t stream);
 
+/* ============================================================================
+ * 7. DENSEW4R1: B16-RHT + H2-GPTQ NVFP4 Dense Projection Sidecar Contract
+ * ============================================================================ */
+
+static constexpr char     DENSE_RHT_NVFP4_MAGIC[8]     = {'D','E','N','S','E','W','4','R'};
+static constexpr uint32_t DENSE_RHT_NVFP4_VERSION      = 1u;
+static constexpr uint32_t DENSE_RHT_NVFP4_HEADER_SIZE  = 256u;
+static constexpr uint64_t DENSE_RHT_NVFP4_DIR_OFFSET   = 256ull;
+static constexpr uint64_t DENSE_RHT_NVFP4_DATA_ALIGN   = 4096ull;
+static constexpr uint32_t DENSE_RHT_NVFP4_RHT_BLOCK    = 16u;
+static constexpr uint32_t DENSE_RHT_NVFP4_RHT_SEED     = 0xCAFEBABEu;
+static constexpr uint32_t DENSE_RHT_EFLAG_ROTATED      = (1u << 0);
+
+enum DenseRhtProjKind : uint32_t {
+    DENSE_RHT_GDN_QKV      = 1u,
+    DENSE_RHT_GDN_Z        = 2u,
+    DENSE_RHT_GDN_OUT      = 3u,
+    DENSE_RHT_QSA_Q        = 4u,
+    DENSE_RHT_QSA_O        = 5u,
+    DENSE_RHT_SH_GATE      = 6u,
+    DENSE_RHT_SH_UP        = 7u,
+    DENSE_RHT_SH_DOWN      = 8u,
+    DENSE_RHT_HC_ATTN_DOWN = 9u,
+    DENSE_RHT_HC_ATTN_UP   = 10u,
+    DENSE_RHT_HC_MLP_DOWN  = 11u,
+    DENSE_RHT_HC_MLP_UP    = 12u,
+};
+
+struct __attribute__((packed)) DenseRhtNvfp4Header {
+    char     magic[8];      /*   0: "DENSEW4R" */
+    uint32_t version;       /*   8: 1 */
+    uint32_t num_layers;    /*  12: 40 */
+    uint32_t num_entries;   /*  16: number of DenseRhtEntry records */
+    uint32_t rht_block;     /*  20: 16 */
+    uint32_t rht_seed;      /*  24: 0xCAFEBABEu */
+    uint32_t flags;         /*  28: 0 */
+    uint64_t dir_offset;    /*  32: 256 */
+    uint64_t data_offset;   /*  40: align_up(256 + num_entries * 64, 4096) */
+    uint64_t file_size;     /*  48: exact total file size in bytes */
+    uint32_t sample_crc32;  /*  56: CRC32 over payload sample */
+    uint32_t header_crc32;  /*  60: IEEE CRC32 of header bytes [0..59] + directory [dir_offset..+num_entries*64) */
+    uint8_t  reserved[192]; /*  64..255 */
+};
+
+static_assert(sizeof(DenseRhtNvfp4Header) == 256, "DenseRhtNvfp4Header must be 256 bytes");
+static_assert(offsetof(DenseRhtNvfp4Header, header_crc32) == 60, "DenseRhtNvfp4Header::header_crc32 must be at offset 60");
+
+struct __attribute__((packed)) DenseRhtEntry {
+    uint32_t layer_id;         /*  0: model layer index [0, num_layers) */
+    uint32_t proj_kind;        /*  4: DenseRhtProjKind (1..12) */
+    uint32_t N;                /*  8: output features */
+    uint32_t K;                /* 12: input features (multiple of 16) */
+    uint32_t flags;            /* 16: bit 0 = rht_rotated */
+    float    global_scale;     /* 20: FP32 global scalar multiplier */
+    uint64_t data_rel_offset;  /* 24: byte offset relative to hdr.data_offset ([N, K/2] packed E2M1) */
+    uint64_t scale_rel_offset; /* 32: byte offset relative to hdr.data_offset ([N, K/16] row-major UE4M3) */
+    uint64_t data_bytes;       /* 40: N * (K / 2) */
+    uint64_t scale_bytes;      /* 48: N * (K / 16) */
+    uint64_t reserved;         /* 56: 0 */
+};
+
+static_assert(sizeof(DenseRhtEntry) == 64, "DenseRhtEntry must be 64 bytes");
+static_assert(offsetof(DenseRhtEntry, data_rel_offset) == 24, "DenseRhtEntry::data_rel_offset must be at offset 24");
+
+/* Per-projection device pointers resolved from a DENSEW4R1 payload buffer. */
+struct DenseRhtWeightPtrs {
+    const uint8_t* w_data;       /* [N, K/2] row-major packed adjacent-nibble E2M1 */
+    const uint8_t* w_scale;      /* [N, K/16] row-major linear UE4M3 block-16 scales */
+    const uint2*   w_sf_T;       /* Optional pre-transposed [K/128, N] uint2 for 1-term OMMA.SF prefill */
+    float          global_scale; /* FP32 global multiplier */
+    uint32_t       N;
+    uint32_t       K;
+    uint32_t       flags;        /* bit 0 = rht_rotated */
+    bool           ready;
+};
+
+static inline uint64_t dense_rht_nvfp4_align_up(uint64_t x, uint64_t align) {
+    return (x + align - 1ull) & ~(align - 1ull);
+}
+
+static inline uint64_t dense_rht_nvfp4_expected_data_offset(uint32_t num_entries) {
+    return dense_rht_nvfp4_align_up(
+        DENSE_RHT_NVFP4_DIR_OFFSET + static_cast<uint64_t>(num_entries) * sizeof(DenseRhtEntry),
+        DENSE_RHT_NVFP4_DATA_ALIGN);
+}
+
+static inline uint32_t dense_rht_nvfp4_compute_header_crc32(
+    const DenseRhtNvfp4Header& h,
+    const DenseRhtEntry* entries)
+{
+    uint32_t crc = sidecar_crc32(&h, offsetof(DenseRhtNvfp4Header, header_crc32));
+    if (entries != nullptr && h.num_entries > 0u) {
+        crc = sidecar_crc32_update(crc, entries, static_cast<size_t>(h.num_entries) * sizeof(DenseRhtEntry));
+    }
+    return crc;
+}
+
+static inline bool validate_dense_rht_nvfp4_header(
+    const DenseRhtNvfp4Header& h,
+    const DenseRhtEntry* entries,
+    uint64_t actual_file_size = 0ull,
+    uint32_t expect_layers = 0u)
+{
+    if (memcmp(h.magic, DENSE_RHT_NVFP4_MAGIC, 8) != 0) return false;
+    if (h.version != DENSE_RHT_NVFP4_VERSION) return false;
+    if (h.num_layers == 0u || h.num_entries == 0u) return false;
+    if (h.rht_block != DENSE_RHT_NVFP4_RHT_BLOCK) return false;
+    if (h.dir_offset != DENSE_RHT_NVFP4_DIR_OFFSET) return false;
+    if (expect_layers != 0u && h.num_layers != expect_layers) return false;
+    const uint64_t min_data_off = dense_rht_nvfp4_expected_data_offset(h.num_entries);
+    if (h.data_offset < min_data_off || (h.data_offset & (DENSE_RHT_NVFP4_DATA_ALIGN - 1ull)) != 0ull) return false;
+    if (h.file_size < h.data_offset) return false;
+    if (actual_file_size != 0ull && actual_file_size != h.file_size) return false;
+    if (entries == nullptr) return false;
+    if (h.header_crc32 != dense_rht_nvfp4_compute_header_crc32(h, entries)) return false;
+
+    const uint64_t payload_bytes = h.file_size - h.data_offset;
+    for (uint32_t i = 0u; i < h.num_entries; ++i) {
+        const DenseRhtEntry& e = entries[i];
+        if (e.layer_id >= h.num_layers) return false;
+        if (e.proj_kind < static_cast<uint32_t>(DENSE_RHT_GDN_QKV) ||
+            e.proj_kind > static_cast<uint32_t>(DENSE_RHT_HC_MLP_UP)) return false;
+        if (e.N == 0u || e.K == 0u || (e.K & 15u) != 0u) return false;
+        const uint64_t exp_dbytes = static_cast<uint64_t>(e.N) * static_cast<uint64_t>(e.K >> 1);
+        const uint64_t exp_sbytes = static_cast<uint64_t>(e.N) * static_cast<uint64_t>(e.K >> 4);
+        if (e.data_bytes != exp_dbytes || e.scale_bytes != exp_sbytes) return false;
+        if ((e.data_rel_offset & 15ull) != 0ull) return false;
+        if (e.data_rel_offset > payload_bytes || e.data_bytes > payload_bytes - e.data_rel_offset) return false;
+        if (e.scale_rel_offset > payload_bytes || e.scale_bytes > payload_bytes - e.scale_rel_offset) return false;
+    }
+    return true;
+}
+
+static inline const DenseRhtEntry* dense_rht_find_entry(
+    const DenseRhtEntry* entries,
+    uint32_t num_entries,
+    uint32_t layer_id,
+    uint32_t proj_kind)
+{
+    if (entries == nullptr) return nullptr;
+    for (uint32_t i = 0u; i < num_entries; ++i) {
+        if (entries[i].layer_id == layer_id && entries[i].proj_kind == proj_kind) {
+            return &entries[i];
+        }
+    }
+    return nullptr;
+}
+
+static inline DenseRhtWeightPtrs dense_rht_weight_ptrs_from_entry(
+    const void* payload_base,
+    const DenseRhtEntry& e)
+{
+    DenseRhtWeightPtrs ptrs{};
+    if (payload_base == nullptr || e.N == 0u || e.K == 0u || (e.K & 15u) != 0u) return ptrs;
+    const uint8_t* base = static_cast<const uint8_t*>(payload_base);
+    ptrs.w_data       = base + e.data_rel_offset;
+    ptrs.w_scale      = base + e.scale_rel_offset;
+    ptrs.w_sf_T       = nullptr;
+    ptrs.global_scale = e.global_scale;
+    ptrs.N            = e.N;
+    ptrs.K            = e.K;
+    ptrs.flags        = e.flags;
+    ptrs.ready        = true;
+    return ptrs;
+}
+
 } /* namespace qwen4 */

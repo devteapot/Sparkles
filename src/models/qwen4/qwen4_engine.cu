@@ -15,6 +15,7 @@
 #include "qwen4_config.h"
 #include "qwen4_kernels.h"
 #include "sidecar_format.h"
+#include "kernels_dense_rht_nvfp4.h"
 #include "kernels_nvfp4_prefill_2term.h"
 #include "kernels_fp8_prefill_tc.h"
 #include "prefill_dispatch_opt.h"
@@ -420,6 +421,23 @@ struct Qwen4Engine {
     bool                             use_moe_int3_down       = false;
     __half*                          d_moe_mid_rot_f16       = nullptr; /* [MAX_BATCH_SESSIONS * 16 * 512] */
     float*                           d_moe_mid_gsum128       = nullptr; /* [MAX_BATCH_SESSIONS * 16 * 4] */
+
+    /* Dual-resident DENSEW4R1 B16-RHT + H2-GPTQ NVFP4 dense projection sidecar */
+    uint8_t*                                         d_dense_rht_payload           = nullptr;
+    uint8_t*                                         d_dense_rht_wsf_T_pool        = nullptr;
+    size_t                                           dense_rht_wsf_T_bytes         = 0u;
+    std::vector<std::array<DenseRhtWeightPtrs, 13>>  dense_rht_weights;
+    uint32_t                                         dense_rht_seed                = DENSE_RHT_NVFP4_RHT_SEED;
+    uint32_t                                         dense_rht_decode_mask         = 0u;
+    uint32_t                                         dense_rht_prefill_mask        = 0u;
+    uint32_t                                         dense_rht_prefill_min_layer   = 0u;
+    uint32_t                                         dense_rht_prefill_max_layer   = 0xFFFFFFFFu;
+    uint32_t                                         dense_rht_hc_max_t            = MAX_BATCH_SESSIONS;
+    bool                                             use_dense_rht                 = false;
+    float*                                           d_dense_rht_x                 = nullptr; /* [MAX_BATCH_SESSIONS * 8192] */
+    float*                                           d_dense_rht_x_aux             = nullptr; /* [MAX_BATCH_SESSIONS * 2048] */
+    float*                                           d_dense_rht_splitk_part_aux   = nullptr; /* [32*4*32*32] */
+    uint32_t*                                        d_dense_rht_splitk_flags_aux  = nullptr; /* [128] */
 
     /* Optional dual-resident NVFP4 decode copies for GDN in_proj_qkv (SPARKLES_GDN_QKV_NVFP4_DECODE=1, NEVER prefill!) */
     std::vector<WeightTensor>        gdn_qkv_nvfp4_decode;
@@ -1930,6 +1948,90 @@ static inline const WeightTensor& gdn_qkv_weight_for_t(
     return orig;
 }
 
+static inline uint32_t dense_rht_kind_bit(uint32_t proj_kind) {
+    return (proj_kind >= static_cast<uint32_t>(DENSE_RHT_GDN_QKV) &&
+            proj_kind <= static_cast<uint32_t>(DENSE_RHT_HC_MLP_UP))
+        ? (1u << (proj_kind - 1u))
+        : 0u;
+}
+
+static inline const DenseRhtWeightPtrs* dense_rht_decode_ptr(
+    const Qwen4Engine* eng, uint32_t il, DenseRhtProjKind kind, uint32_t N, uint32_t K)
+{
+    if (!eng || !eng->use_dense_rht || !eng->d_dense_rht_x) return nullptr;
+    if ((eng->dense_rht_decode_mask & dense_rht_kind_bit(static_cast<uint32_t>(kind))) == 0u) return nullptr;
+    if (il >= eng->dense_rht_weights.size()) return nullptr;
+    const DenseRhtWeightPtrs& w = eng->dense_rht_weights[il][static_cast<uint32_t>(kind)];
+    if (!w.ready || w.N != N || w.K != K) return nullptr;
+    return &w;
+}
+
+static inline const DenseRhtWeightPtrs* dense_rht_prefill_ptr(
+    const Qwen4Engine* eng, uint32_t il, DenseRhtProjKind kind, uint32_t T, uint32_t N, uint32_t K)
+{
+    if (!eng || !eng->use_dense_rht || eng->opts.prefill_mode != 1u || eng->in_batch_mtp_verify) return nullptr;
+    if (T < 256u || T > eng->Tp_cap || (N & 127u) != 0u || (K & 127u) != 0u) return nullptr;
+    if ((eng->dense_rht_prefill_mask & dense_rht_kind_bit(static_cast<uint32_t>(kind))) == 0u) return nullptr;
+    if (il < eng->dense_rht_prefill_min_layer || il > eng->dense_rht_prefill_max_layer) return nullptr;
+    if (il >= eng->dense_rht_weights.size()) return nullptr;
+    const DenseRhtWeightPtrs& w = eng->dense_rht_weights[il][static_cast<uint32_t>(kind)];
+    if (!w.ready || w.w_sf_T == nullptr || w.N != N || w.K != K) return nullptr;
+    if ((reinterpret_cast<uintptr_t>(w.w_data) & 15u) != 0u) return nullptr;
+    return &w;
+}
+
+static bool run_dense_rht_linear_decode(
+    Qwen4Engine* eng, uint32_t il, DenseRhtProjKind kind,
+    float* d_out, const float* d_x, uint32_t T, uint32_t N, uint32_t K,
+    bool* out_handled)
+{
+    *out_handled = false;
+    if (T == 0u || T > MAX_BATCH_SESSIONS || K > 8192u) return true;
+    const DenseRhtWeightPtrs* w = dense_rht_decode_ptr(eng, il, kind, N, K);
+    if (!w) return true;
+    const float* x_in = d_x;
+    if ((w->flags & DENSE_RHT_EFLAG_ROTATED) != 0u) {
+        if (!launch_rht16_f32_to_f32_rows(eng->d_dense_rht_x, d_x, T, K, eng->dense_rht_seed, eng->stream)) return false;
+        x_in = eng->d_dense_rht_x;
+    }
+    if (!launch_dense_nvfp4_decode_tc(d_out, *w, x_in, eng->d_splitk_part, eng->d_splitk_flags, T, eng->stream)) return false;
+    *out_handled = true;
+    return true;
+}
+
+static bool run_gdn_qkvz_decode_rht(
+    Qwen4Engine* eng, uint32_t il, const Qwen4GDNWeights& gdn, uint32_t T,
+    bool* out_qkv_done, bool* out_z_done)
+{
+    *out_qkv_done = false;
+    *out_z_done   = false;
+    if (T == 0u || T > MAX_BATCH_SESSIONS) return true;
+    if (il >= eng->layers.size() || &gdn != &eng->layers[il].gdn) return true;
+    const uint32_t E        = eng->cfg.hidden_size;
+    const uint32_t conv_dim = eng->cfg.lin_conv_dim();
+    const uint32_t v_dim    = eng->cfg.lin_v_dim();
+    if (E > 8192u) return true;
+    const DenseRhtWeightPtrs* w_qkv = gdn.in_proj_qkv.diag_scale ? nullptr : dense_rht_decode_ptr(eng, il, DENSE_RHT_GDN_QKV, conv_dim, E);
+    const DenseRhtWeightPtrs* w_z   = gdn.in_proj_z.diag_scale   ? nullptr : dense_rht_decode_ptr(eng, il, DENSE_RHT_GDN_Z,   v_dim,    E);
+    if (!w_qkv && !w_z) return true;
+    const bool need_rot = (w_qkv && ((w_qkv->flags & DENSE_RHT_EFLAG_ROTATED) != 0u)) ||
+                          (w_z   && ((w_z->flags   & DENSE_RHT_EFLAG_ROTATED) != 0u));
+    if (need_rot) {
+        if (!launch_rht16_f32_to_f32_rows(eng->d_dense_rht_x, eng->d_mixed, T, E, eng->dense_rht_seed, eng->stream)) return false;
+    }
+    if (w_qkv) {
+        const float* x_in = ((w_qkv->flags & DENSE_RHT_EFLAG_ROTATED) != 0u) ? eng->d_dense_rht_x : eng->d_mixed;
+        if (!launch_dense_nvfp4_decode_tc(eng->d_qkv, *w_qkv, x_in, eng->d_splitk_part, eng->d_splitk_flags, T, eng->stream)) return false;
+        *out_qkv_done = true;
+    }
+    if (w_z) {
+        const float* x_in = ((w_z->flags & DENSE_RHT_EFLAG_ROTATED) != 0u) ? eng->d_dense_rht_x : eng->d_mixed;
+        if (!launch_dense_nvfp4_decode_tc(eng->d_z, *w_z, x_in, eng->d_splitk_part, eng->d_splitk_flags, T, eng->stream)) return false;
+        *out_z_done = true;
+    }
+    return true;
+}
+
 static bool linear_forward(
     Qwen4Engine* eng, float* out, const WeightTensor& w, const float* x,
     uint32_t T, uint32_t N, uint32_t K, cudaStream_t stream_override = nullptr,
@@ -2204,7 +2306,27 @@ static bool run_hc_mix(
         CUDA_CHECK(cudaGetLastError());
     }
 
+    /* Optional DENSEW4R1 HC Down/Up decode/verify overrides (T <= dense_rht_hc_max_t, L2..L38 trunk only) */
+    const DenseRhtWeightPtrs* rht_hc_down = nullptr;
+    const DenseRhtWeightPtrs* rht_hc_up   = nullptr;
+    if (T <= eng->dense_rht_hc_max_t && T <= MAX_BATCH_SESSIONS && eng->use_dense_rht && eng->d_dense_rht_x != nullptr && !eng->layers.empty()) {
+        const uintptr_t lbase = reinterpret_cast<uintptr_t>(eng->layers.data());
+        const uintptr_t lend  = reinterpret_cast<uintptr_t>(eng->layers.data() + eng->layers.size());
+        const uintptr_t hcur  = reinterpret_cast<uintptr_t>(&hc_w);
+        if (hcur >= lbase && hcur < lend) {
+            const uint32_t il_hc = static_cast<uint32_t>((hcur - lbase) / sizeof(Qwen4LayerWeights));
+            if (&hc_w == &eng->layers[il_hc].attn_hc) {
+                if (!hc_w.down.diag_scale && hc_dim <= 8192u) rht_hc_down = dense_rht_decode_ptr(eng, il_hc, DENSE_RHT_HC_ATTN_DOWN, rank, hc_dim);
+                if (!hc_w.up.diag_scale   && rank   <= 8192u) rht_hc_up   = dense_rht_decode_ptr(eng, il_hc, DENSE_RHT_HC_ATTN_UP,   hc_dim, rank);
+            } else if (&hc_w == &eng->layers[il_hc].mlp_hc) {
+                if (!hc_w.down.diag_scale && hc_dim <= 8192u) rht_hc_down = dense_rht_decode_ptr(eng, il_hc, DENSE_RHT_HC_MLP_DOWN,  rank, hc_dim);
+                if (!hc_w.up.diag_scale   && rank   <= 8192u) rht_hc_up   = dense_rht_decode_ptr(eng, il_hc, DENSE_RHT_HC_MLP_UP,    hc_dim, rank);
+            }
+        }
+    }
+
     const bool can_fuse_down_inj =
+        (rht_hc_down == nullptr) &&
         (T <= MAX_BATCH_SESSIONS) &&
         (hc_w.down.dtype == Q4GB10_DTYPE_FP8_ROW) &&
         (!hc_w.down.diag_scale) &&
@@ -2226,10 +2348,19 @@ static bool run_hc_mix(
         lo_sc  = (float*)((uint8_t*)eng->d_xn + q4gb10_align_up((uint64_t)Tp * rank, 256ull));
     }
 
-    if (can_fuse_down_inj) {
+    if (rht_hc_down != nullptr) {
+        const float* x_down = eng->d_xn;
+        if ((rht_hc_down->flags & DENSE_RHT_EFLAG_ROTATED) != 0u) {
+            if (!launch_rht16_f32_to_f32_rows(eng->d_dense_rht_x, eng->d_xn, T, hc_dim, eng->dense_rht_seed, eng->stream)) return false;
+            x_down = eng->d_dense_rht_x;
+        }
+        if (!launch_dense_nvfp4_decode_tc(eng->d_lo, *rht_hc_down, x_down, eng->d_splitk_part, eng->d_splitk_flags, T, eng->stream)) return false;
+        launch_hc_lo_act(eng->d_lo, (uint64_t)T * rank, hc, eng->stream);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (can_fuse_down_inj) {
         const __nv_bfloat16* inj_w = want_inject ? (const __nv_bfloat16*)hc_w.inject.data : nullptr;
         float* inj_o = want_inject ? eng->d_inj : nullptr;
-        if (T >= 4u && (hc_dim & 255u) == 0u && hc_dim >= 1024u && rank <= 512u && hc <= 16u &&
+        if (T >= 2u && (hc_dim & 255u) == 0u && hc_dim >= 1024u && rank <= 512u && hc <= 16u &&
             eng->d_splitk_part != nullptr && (((uintptr_t)eng->d_xn & 15u) == 0u)) {
             if (!launch_hc_down_act_inject_tc_batch(
                     eng->d_lo, inj_o, (const uint8_t*)hc_w.down.data, hc_w.down.scales, inj_w,
@@ -2332,13 +2463,22 @@ static bool run_hc_mix(
         }
     }
     if (!up_mix_done) {
-        if (T <= 2u && hc == 4u && hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale &&
+        if (rht_hc_up != nullptr) {
+            const float* x_up = eng->d_lo;
+            if ((rht_hc_up->flags & DENSE_RHT_EFLAG_ROTATED) != 0u) {
+                if (!launch_rht16_f32_to_f32_rows(eng->d_dense_rht_x, eng->d_lo, T, rank, eng->dense_rht_seed, eng->stream)) return false;
+                x_up = eng->d_dense_rht_x;
+            }
+            if (!launch_dense_nvfp4_decode_tc(eng->d_up, *rht_hc_up, x_up, eng->d_splitk_part, eng->d_splitk_flags, T, eng->stream)) return false;
+            launch_hc_mix_rows(eng->d_mixed, eng->d_up, eng->d_xn, E, hc, T, eng->stream);
+            CUDA_CHECK(cudaGetLastError());
+        } else if (T == 1u && hc == 4u && hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale &&
             rank <= 256u && (rank & 127u) == 0u && (((uintptr_t)hc_w.up.data & 15u) == 0u)) {
             launch_hc_up_mix_fp8(
                 eng->d_mixed, (const uint8_t*)hc_w.up.data, hc_w.up.scales,
                 eng->d_lo, eng->d_xn, T, E, rank, hc, eng->stream);
             CUDA_CHECK(cudaGetLastError());
-        } else if (T >= 3u && T <= 32u && hc == 4u && rank == 256u &&
+        } else if (T >= 2u && T <= 32u && hc == 4u && rank == 256u &&
                    hc_w.up.dtype == Q4GB10_DTYPE_FP8_ROW && !hc_w.up.diag_scale &&
                    (((uintptr_t)hc_w.up.data & 31u) == 0u) && (((uintptr_t)eng->d_lo & 15u) == 0u)) {
             if (!launch_hc_up_mix_fp8_tc_v8(
@@ -3301,9 +3441,12 @@ static bool run_gdn_block(
 
     bool gdn_ab_done = false;
     if (fuse_gdn_fp8_prefill) {
+        const bool is_trunk_gdn = (il < eng->layers.size() && &gdn == &eng->layers[il].gdn);
+        const DenseRhtWeightPtrs* rht_z_pf   = is_trunk_gdn ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_GDN_Z,   T, v_dim,    E) : nullptr;
+        const DenseRhtWeightPtrs* rht_qkv_pf = is_trunk_gdn ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_GDN_QKV, T, conv_dim, E) : nullptr;
         const bool gdn_z_core_2term = can_use_core_nvfp4_dense(eng, gdn.in_proj_z, T, v_dim, E);
         bool gdn_x_bf16_ready = mixed_bf16_ready;
-        if (gdn_z_core_2term && !gdn_x_bf16_ready) {
+        if ((gdn_z_core_2term || rht_z_pf != nullptr || rht_qkv_pf != nullptr) && !gdn_x_bf16_ready) {
             launch_f32_to_bf16(eng->d_x_bf16, eng->d_mixed, (uint64_t)T * E, eng->stream);
             CUDA_CHECK(cudaGetLastError());
             gdn_x_bf16_ready = true;
@@ -3316,12 +3459,41 @@ static bool run_gdn_block(
             if (!launch_gdn_ab_proj_aux(eng, gdn, T, Hv, E, gdn_x_bf16_ready)) return false;
             gdn_ab_done = true;
         }
-        const uint8_t* gdn_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
-        if (!mixed_fp8_ready) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp, E);
         bool qkv_bf16 = false;
-        bool z_done = false;
+        bool z_done   = false;
+        bool qkv_done = false;
+        if (rht_z_pf != nullptr || rht_qkv_pf != nullptr) {
+            Nvfp4Act1TermView rht_act{};
+            if (make_dense_act_1term_view(eng, T, E, rht_act) &&
+                launch_rht16_bf16_to_nvfp4_1term(
+                    eng->d_x_bf16, rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
+                    T, E, eng->dense_rht_seed, eng->stream)) {
+                if (rht_z_pf != nullptr &&
+                    launch_dense_rht_nvfp4_prefill_1term_prequant(
+                        rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
+                        rht_z_pf->w_data, rht_z_pf->w_scale, rht_z_pf->w_sf_T, rht_z_pf->global_scale,
+                        (__nv_bfloat16*)eng->d_z, T, v_dim, E, nullptr, eng->d_nvfp4_bm_done,
+                        /*discard_x_l2=*/(rht_qkv_pf == nullptr), 128u, eng->stream)) {
+                    gdn_z_is_bf16 = true;
+                    z_w_scales    = nullptr; /* Final-scaled BF16 output! */
+                    z_done        = true;
+                }
+                if (rht_qkv_pf != nullptr &&
+                    launch_dense_rht_nvfp4_prefill_1term_prequant(
+                        rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
+                        rht_qkv_pf->w_data, rht_qkv_pf->w_scale, rht_qkv_pf->w_sf_T, rht_qkv_pf->global_scale,
+                        (__nv_bfloat16*)eng->d_lt_raw_f32, T, conv_dim, E, nullptr, eng->d_nvfp4_bm_done,
+                        /*discard_x_l2=*/true, 128u, eng->stream)) {
+                    qkv_bf16     = true;
+                    qkv_w_scales = nullptr; /* Final-scaled BF16 output! */
+                    qkv_done     = true;
+                }
+            }
+        }
+        const uint8_t* gdn_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
+        if (!mixed_fp8_ready && (!z_done || !qkv_done)) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp, E);
         const uint32_t Tp128 = (uint32_t)q4gb10_align_up(T, 128ull);
-        if (gdn_z_core_2term) {
+        if (!z_done && gdn_z_core_2term) {
             const bool use_1t_z = dense_1term_layer_ok(il);
             if (use_1t_z
                     ? run_core_nvfp4_dense_bf16_1term(
@@ -3334,7 +3506,7 @@ static bool run_gdn_block(
                 z_w_scales    = nullptr; /* Final-scaled BF16 output! */
                 z_done        = true;
             }
-        } else if (allow_dense_w4a4 && gdn.in_proj_z.dtype == Q4GB10_DTYPE_NVFP4 && Tp128 <= eng->Tp_cap && Tp128 <= eng->T_cap &&
+        } else if (!z_done && allow_dense_w4a4 && gdn.in_proj_z.dtype == Q4GB10_DTYPE_NVFP4 && Tp128 <= eng->Tp_cap && Tp128 <= eng->T_cap &&
             (v_dim & 127u) == 0u && (E & 63u) == 0u) {
             launch_quant_fp8_to_nvfp4_swizzled(
                 eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf, gdn_x_fp8, gdn_in_x_sc, T, Tp128, E, NVFP4_ACT_GSCALE, eng->stream);
@@ -3350,9 +3522,12 @@ static bool run_gdn_block(
         if (!z_done) {
             z_done = run_w4a8_or_fp8_matmul_raw(eng, gdn.in_proj_z, gdn_x_fp8, v_dim, Tp, E, eng->d_qkv, &z_w_scales, &gdn_z_is_bf16, eng->d_z);
         }
-        if (z_done &&
-            run_w4a8_or_fp8_matmul_raw(eng, gdn.in_proj_qkv, gdn_x_fp8, conv_dim, Tp, E, eng->d_lt_w_row_scale, &qkv_w_scales, &qkv_bf16)) {
+        if (z_done && !qkv_done) {
+            qkv_done = run_w4a8_or_fp8_matmul_raw(eng, gdn.in_proj_qkv, gdn_x_fp8, conv_dim, Tp, E, eng->d_lt_w_row_scale, &qkv_w_scales, &qkv_bf16);
+        }
+        if (z_done && qkv_done) {
             gdn_qkv_is_bf16 = qkv_bf16;
+            const float* qkv_x_sc = qkv_w_scales ? gdn_in_x_sc : nullptr;
             if (want_gdn_l2_strip) {
                 gdn_qkv_raw_ready = true;
                 gdn_qkv_conv_done = true;
@@ -3361,12 +3536,12 @@ static bool run_gdn_block(
             } else {
                 if (use_wy_tc) {
                     launch_gdn_conv_silu_prep_f16_scaled(
-                        qkv_bf16, (__half*)eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, gdn_in_x_sc,
+                        qkv_bf16, (__half*)eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, qkv_x_sc,
                         lin_hist, gdn.conv1d_weight, T, Hk, Hv, eng->stream);
                     gdn_qkv_f16_done = true;
                 } else {
                     launch_gdn_conv_silu_prefill_k4_scaled(
-                        qkv_bf16, eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, gdn_in_x_sc,
+                        qkv_bf16, eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, qkv_x_sc,
                         lin_hist, gdn.conv1d_weight, T, conv_dim, eng->stream);
                 }
                 CUDA_CHECK(cudaGetLastError());
@@ -3379,9 +3554,13 @@ static bool run_gdn_block(
             CUDA_CHECK(cudaStreamWaitEvent(eng->stream, eng->ev_moe_join, 0));
         }
     }
+    bool rht_qkv_done = false, rht_z_done = false;
+    if (!gdn_qkv_conv_done && T <= MAX_BATCH_SESSIONS) {
+        if (!run_gdn_qkvz_decode_rht(eng, il, gdn, T, &rht_qkv_done, &rht_z_done)) return false;
+    }
     const WeightTensor& gdn_qkv_w = gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, T);
     const bool fused_gdn_qkvzab_t1 =
-        (!gdn_qkv_conv_done && T == 1u &&
+        (!gdn_qkv_conv_done && !rht_qkv_done && !rht_z_done && T == 1u &&
          !gdn_qkv_w.diag_scale && !gdn.in_proj_z.diag_scale &&
          !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale &&
          gdn_qkv_w.dtype == Q4GB10_DTYPE_FP8_ROW &&
@@ -3406,15 +3585,15 @@ static bool run_gdn_block(
                 eng->d_mixed, conv_dim, v_dim, Hv, E, eng->stream)) return false;
     } else {
     if (!gdn_qkv_conv_done) {
-        const bool gdn_reuse_z = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
+        const bool gdn_reuse_z = (!rht_qkv_done && eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
                                   conv_dim <= eng->max_linear_K && v_dim <= eng->max_linear_K &&
                                   !gdn_qkv_w.diag_scale && !gdn.in_proj_z.diag_scale &&
                                   (gdn_qkv_w.dtype == Q4GB10_DTYPE_FP8_ROW || gdn_qkv_w.dtype == Q4GB10_DTYPE_NVFP4) &&
                                   (gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW || gdn.in_proj_z.dtype   == Q4GB10_DTYPE_NVFP4));
         const uint8_t* xov = mixed_fp8_ready ? eng->d_mixed_fp8 : nullptr;
         const float*   sov = mixed_fp8_ready ? eng->d_mixed_fp8_sc : nullptr;
-        if (!linear_forward(eng, eng->d_qkv, gdn_qkv_w, eng->d_mixed, T, conv_dim, E, nullptr, false, xov, sov)) return false;
-        if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E, nullptr, gdn_reuse_z, xov, sov)) return false;
+        if (!rht_qkv_done && !linear_forward(eng, eng->d_qkv, gdn_qkv_w, eng->d_mixed, T, conv_dim, E, nullptr, false, xov, sov)) return false;
+        if (!rht_z_done   && !linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E, nullptr, gdn_reuse_z, xov, sov)) return false;
     }
     if (!gdn_ab_done) {
         if (T <= 32u &&
@@ -3522,11 +3701,13 @@ static bool run_gdn_block(
             if (!make_dense_act_2term_view(eng, T, v_dim, o_act_2t)) return false;
         }
         bool ring_done = false;
+        const float* qkv_x_sc = qkv_w_scales ? gdn_in_x_sc : nullptr;
+        const float* z_x_sc   = z_w_scales   ? gdn_in_x_sc : nullptr;
         if (gdn_ring_wy_enabled() && T >= 128u && Hk == 16u && Hv == 32u && eng->d_gdn_ring_flags != nullptr) {
             const size_t ring_cap_b = (size_t)eng->T_cap * eng->cfg.hc_dim() * sizeof(float);
             if (launch_gdn_wy_ring_f16(
                     gdn_qkv_is_bf16, (__half*)eng->d_lin_o, wy_state, lin_hist,
-                    eng->d_lt_raw_f32, qkv_w_scales, gdn_in_x_sc, gdn.conv1d_weight,
+                    eng->d_lt_raw_f32, qkv_w_scales, qkv_x_sc, gdn.conv1d_weight,
                     eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias,
                     (uint8_t*)eng->d_up, ring_cap_b, eng->d_gdn_ring_flags,
                     T, Hk, Hv, gdn.vhead_tiled, eng->stream)) {
@@ -3535,25 +3716,25 @@ static bool run_gdn_block(
                             gdn_z_is_bf16, true /* o_is_f16 */,
                             o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
                             eng->d_lin_o, eng->d_z,
-                            z_w_scales, gdn_in_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream)) {
+                            z_w_scales, z_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream)) {
                         return false;
                     }
                 } else if (gdn_o_nvfp4_2term_strip) {
                     if (!launch_gdn_out_norm_gate_quant_nvfp4_2term(
                             gdn_z_is_bf16, true /* o_is_f16 */, o_act_2t, eng->d_lin_o, eng->d_z,
-                            z_w_scales, gdn_in_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream)) {
+                            z_w_scales, z_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream)) {
                         return false;
                     }
                 } else if (gdn_o_nvfp4_strip) {
                     launch_gdn_out_norm_gate_quant_nvfp4_prefill(
                         gdn_z_is_bf16, eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf, eng->d_lin_o, eng->d_z,
                         z_w_scales, gdn.norm, T, Tp128_out, eng->cfg.rms_norm_eps, NVFP4_ACT_GSCALE, eng->stream,
-                        gdn_in_x_sc, true /* o_is_f16 */);
+                        z_x_sc, true /* o_is_f16 */);
                 } else {
                     launch_gdn_out_norm_gate_quant_prefill(
                         gdn_z_is_bf16, eng->d_x_fp8, eng->d_lt_x_scale, eng->d_lin_o, eng->d_z,
                         z_w_scales, gdn.norm, T, Tp, eng->cfg.rms_norm_eps, eng->stream,
-                        gdn_in_x_sc, true /* o_is_f16 */);
+                        z_x_sc, true /* o_is_f16 */);
                 }
                 ring_done = true;
             }
@@ -3564,7 +3745,7 @@ static bool run_gdn_block(
                 const uint32_t st_T  = std::min(strip_toks, T - t0);
                 const uint32_t st_ch = (st_T + 31u) >> 5;
                 launch_gdn_conv_silu_prep_f16_scaled_strip(
-                    gdn_qkv_is_bf16, qkv_f16_strip, eng->d_lt_raw_f32, qkv_w_scales, gdn_in_x_sc,
+                    gdn_qkv_is_bf16, qkv_f16_strip, eng->d_lt_raw_f32, qkv_w_scales, qkv_x_sc,
                     lin_hist, gdn.conv1d_weight, t0, st_T, Hk, Hv, eng->stream);
                 launch_gdn_wy_tc_f16(
                     lin_o_strip, wy_state, qkv_f16_strip,
@@ -3576,29 +3757,29 @@ static bool run_gdn_block(
                             gdn_z_is_bf16,
                             o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
                             lin_o_strip, eng->d_z,
-                            z_w_scales, gdn_in_x_sc, gdn.norm, t0, st_T, T, eng->cfg.rms_norm_eps, eng->stream)) {
+                            z_w_scales, z_x_sc, gdn.norm, t0, st_T, T, eng->cfg.rms_norm_eps, eng->stream)) {
                         return false;
                     }
                 } else if (gdn_o_nvfp4_2term_strip) {
                     if (!launch_gdn_out_norm_gate_quant_nvfp4_2term_strip(
                             gdn_z_is_bf16, o_act_2t, lin_o_strip, eng->d_z,
-                            z_w_scales, gdn_in_x_sc, gdn.norm, t0, st_T, eng->cfg.rms_norm_eps, eng->stream)) {
+                            z_w_scales, z_x_sc, gdn.norm, t0, st_T, eng->cfg.rms_norm_eps, eng->stream)) {
                         return false;
                     }
                 } else if (gdn_o_nvfp4_strip) {
                     launch_gdn_out_norm_gate_quant_nvfp4_prefill_strip(
                         gdn_z_is_bf16, eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf, lin_o_strip, eng->d_z,
                         z_w_scales, gdn.norm, t0, st_T, eng->cfg.rms_norm_eps, NVFP4_ACT_GSCALE, eng->stream,
-                        gdn_in_x_sc);
+                        z_x_sc);
                 } else {
                     launch_gdn_out_norm_gate_quant_fp8_prefill_strip(
                         gdn_z_is_bf16, eng->d_x_fp8, eng->d_lt_x_scale, lin_o_strip, eng->d_z,
                         z_w_scales, gdn.norm, t0, st_T, eng->cfg.rms_norm_eps, eng->stream,
-                        gdn_in_x_sc);
+                        z_x_sc);
                 }
             }
             launch_gdn_conv_update_hist_k4_scaled_any(
-                gdn_qkv_is_bf16, lin_hist, eng->d_lt_raw_f32, qkv_w_scales, gdn_in_x_sc, T, conv_dim, eng->stream);
+                gdn_qkv_is_bf16, lin_hist, eng->d_lt_raw_f32, qkv_w_scales, qkv_x_sc, T, conv_dim, eng->stream);
             if (gdn_o_nvfp4_2term_strip) {
                 /* Native SM121 Early-TMA handles exact M=T natively (no row padding needed!) */
             } else if (gdn_o_nvfp4_strip) {
@@ -3809,7 +3990,11 @@ static bool run_gdn_block(
             eng->d_lin_o, eng->d_z, gdn.norm, Hv, Dl, T, eng->cfg.rms_norm_eps, eng->stream);
         CUDA_CHECK(cudaGetLastError());
 
-        if (!linear_forward(eng, eng->d_blk, gdn.out_proj, eng->d_lin_o, T, E, v_dim)) return false;
+        bool rht_o_done = false;
+        if (T <= MAX_BATCH_SESSIONS && il < eng->layers.size() && &gdn == &eng->layers[il].gdn && !gdn.out_proj.diag_scale) {
+            if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_GDN_OUT, eng->d_blk, eng->d_lin_o, T, E, v_dim, &rht_o_done)) return false;
+        }
+        if (!rht_o_done && !linear_forward(eng, eng->d_blk, gdn.out_proj, eng->d_lin_o, T, E, v_dim)) return false;
     }
     return true;
 }
@@ -3825,8 +4010,10 @@ static bool run_gdn_block_batch_decode(
     const uint32_t conv_dim = eng->cfg.lin_conv_dim();
     const uint32_t v_dim = eng->cfg.lin_v_dim();
 
-    if (!linear_forward(eng, eng->d_qkv, gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, B), eng->d_mixed, B, conv_dim, E)) return false;
-    if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, B, v_dim,    E)) return false;
+    bool rht_qkv_done = false, rht_z_done = false;
+    if (!run_gdn_qkvz_decode_rht(eng, il, gdn, B, &rht_qkv_done, &rht_z_done)) return false;
+    if (!rht_qkv_done && !linear_forward(eng, eng->d_qkv, gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, B), eng->d_mixed, B, conv_dim, E)) return false;
+    if (!rht_z_done   && !linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, B, v_dim,    E)) return false;
     if (B <= 32u &&
         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
         !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
@@ -3868,7 +4055,11 @@ static bool run_gdn_block_batch_decode(
         eng->d_lin_o, eng->d_z, gdn.norm, Hv, Dl, B, eng->cfg.rms_norm_eps, eng->stream);
     CUDA_CHECK(cudaGetLastError());
 
-    if (!linear_forward(eng, eng->d_blk, gdn.out_proj, eng->d_lin_o, B, E, v_dim)) return false;
+    bool rht_o_done = false;
+    if (il < eng->layers.size() && &gdn == &eng->layers[il].gdn && !gdn.out_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_GDN_OUT, eng->d_blk, eng->d_lin_o, B, E, v_dim, &rht_o_done)) return false;
+    }
+    if (!rht_o_done && !linear_forward(eng, eng->d_blk, gdn.out_proj, eng->d_lin_o, B, E, v_dim)) return false;
     return true;
 }
 
@@ -3933,8 +4124,13 @@ static bool run_qsa_block(
     bool q_raw_bf16  = false;
     const float* q_w_scales = nullptr;
     const float* q_x_scales = mixed_fp8_ready ? eng->d_mixed_fp8_sc : eng->d_lt_x_scale;
+    const bool is_trunk_qsa = (il < eng->layers.size() && &qsa == &eng->layers[il].qsa);
+    const DenseRhtWeightPtrs* rht_q_dec =
+        (!cache_only && !use_mq4_qsa && is_trunk_qsa && T <= MAX_BATCH_SESSIONS && !qsa.q_proj.diag_scale)
+            ? dense_rht_decode_ptr(eng, il, DENSE_RHT_QSA_Q, 2u * H * D, E)
+            : nullptr;
     const bool fused_qkvi_t1 =
-        (T == 1u && !cache_only && !use_mq4_qsa &&
+        (rht_q_dec == nullptr && T == 1u && !cache_only && !use_mq4_qsa &&
          !qsa.q_proj.diag_scale && !qsa.k_proj.diag_scale &&
          !qsa.v_proj.diag_scale && !qsa.index_qk_proj.diag_scale &&
          qsa.q_proj.dtype == Q4GB10_DTYPE_NVFP4 &&
@@ -3961,8 +4157,9 @@ static bool run_qsa_block(
     bool qsa_iqk_done = false;
     if (!cache_only) {
         if (use_mq4_qsa) {
+            const DenseRhtWeightPtrs* rht_q_pf = is_trunk_qsa ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_QSA_Q, T, 2u * H * D, E) : nullptr;
             const bool q_core_2term = can_use_core_nvfp4_dense(eng, qsa.q_proj, T, 2u * H * D, E);
-            if (q_core_2term && !mixed_bf16_ready) {
+            if ((q_core_2term || rht_q_pf != nullptr) && !mixed_bf16_ready) {
                 launch_f32_to_bf16(eng->d_x_bf16, eng->d_mixed, (uint64_t)T * E, eng->stream);
                 CUDA_CHECK(cudaGetLastError());
             }
@@ -3979,7 +4176,25 @@ static bool run_qsa_block(
             const uint8_t* q_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
             if (!mixed_fp8_ready) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp, E);
             const uint32_t Tp128 = (uint32_t)q4gb10_align_up(T, 128ull);
-            if (q_core_2term) {
+            if (rht_q_pf != nullptr) {
+                Nvfp4Act1TermView rht_act{};
+                if (make_dense_act_1term_view(eng, T, E, rht_act) &&
+                    launch_rht16_bf16_to_nvfp4_1term(
+                        eng->d_x_bf16, rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
+                        T, E, eng->dense_rht_seed, eng->stream) &&
+                    launch_dense_rht_nvfp4_prefill_1term_prequant(
+                        rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
+                        rht_q_pf->w_data, rht_q_pf->w_scale, rht_q_pf->w_sf_T, rht_q_pf->global_scale,
+                        (__nv_bfloat16*)eng->d_qg, T, 2u * H * D, E, nullptr, eng->d_nvfp4_bm_done,
+                        /*discard_x_l2=*/true, 128u, eng->stream)) {
+                    q_raw_bf16  = true;
+                    q_w_scales  = nullptr; /* Final-scaled BF16 output! */
+                    q_x_scales  = nullptr;
+                    q_raw_done  = true;
+                    x_fp8_ready = true;
+                }
+            }
+            if (!q_raw_done && q_core_2term) {
                 const bool use_1t_q = dense_1term_layer_ok(il);
                 if (use_1t_q
                         ? run_core_nvfp4_dense_bf16_1term(
@@ -3993,7 +4208,7 @@ static bool run_qsa_block(
                     q_raw_done  = true;
                     x_fp8_ready = true;
                 }
-            } else if (eng->opts.prefill_mode == 0u && qsa.q_proj.dtype == Q4GB10_DTYPE_NVFP4 && Tp128 <= eng->Tp_cap && Tp128 <= eng->T_cap &&
+            } else if (!q_raw_done && eng->opts.prefill_mode == 0u && qsa.q_proj.dtype == Q4GB10_DTYPE_NVFP4 && Tp128 <= eng->Tp_cap && Tp128 <= eng->T_cap &&
                 ((2u * H * D) & 127u) == 0u && (E & 63u) == 0u) {
                 launch_quant_fp8_to_nvfp4_swizzled(
                     eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf, q_x_fp8, q_x_scales, T, Tp128, E, NVFP4_ACT_GSCALE, eng->stream);
@@ -4017,8 +4232,14 @@ static bool run_qsa_block(
             }
         }
         if (!q_raw_done) {
-            if (!linear_forward(eng, eng->d_qg, qsa.q_proj, eng->d_mixed, T, 2u * H * D, E, nullptr, false, xov, sov)) return false;
-            x_fp8_ready = qsa_fp8_x && q_is_fp8 && ((2u * H * D) <= eng->max_linear_K);
+            bool rht_q_done = false;
+            if (rht_q_dec != nullptr) {
+                if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_Q, eng->d_qg, eng->d_mixed, T, 2u * H * D, E, &rht_q_done)) return false;
+            }
+            if (!rht_q_done) {
+                if (!linear_forward(eng, eng->d_qg, qsa.q_proj, eng->d_mixed, T, 2u * H * D, E, nullptr, false, xov, sov)) return false;
+                x_fp8_ready = qsa_fp8_x && q_is_fp8 && ((2u * H * D) <= eng->max_linear_K);
+            }
         }
     }
     if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, T, Hkv * D,        E, nullptr, x_fp8_ready && k_is_fp8, xov, sov)) return false;
@@ -4084,7 +4305,11 @@ static bool run_qsa_block(
             fprintf(stderr, "Unsupported QSA head dim %u or tree attention launch failed\n", D);
             return false;
         }
-        if (!linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, T, E, H * D)) return false;
+        bool rht_o_done = false;
+        if (is_trunk_qsa && T <= MAX_BATCH_SESSIONS && !qsa.o_proj.diag_scale) {
+            if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_O, eng->d_blk, eng->d_attn_o, T, E, H * D, &rht_o_done)) return false;
+        }
+        if (!rht_o_done && !linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, T, E, H * D)) return false;
         return true;
     }
     if (q_raw_done) {
@@ -4397,7 +4622,11 @@ static bool run_qsa_block(
             }
         }
     }
-    if (!linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, T, E, H * D)) return false;
+    bool rht_o_done = false;
+    if (is_trunk_qsa && T <= MAX_BATCH_SESSIONS && !qsa.o_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_O, eng->d_blk, eng->d_attn_o, T, E, H * D, &rht_o_done)) return false;
+    }
+    if (!rht_o_done && !linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, T, E, H * D)) return false;
     return true;
 }
 
@@ -4418,7 +4647,11 @@ static bool run_qsa_block_batch_decode(
     const bool kv_fp8   = eng->opts.kv_fp8 && !kv_nvfp4;
     const bool idx_fp8  = eng->opts.indexer_fp8;
 
-    if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, B, 2u * H * D,    E)) return false;
+    bool rht_q_done = false;
+    if (il < eng->layers.size() && &qsa == &eng->layers[il].qsa && !qsa.q_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_Q, eng->d_qg, eng->d_mixed, B, 2u * H * D, E, &rht_q_done)) return false;
+    }
+    if (!rht_q_done && !linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, B, 2u * H * D,    E)) return false;
     if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, B, Hkv * D,       E)) return false;
     if (!linear_forward(eng, eng->d_vp,  qsa.v_proj,        eng->d_mixed, B, Hkv * D,       E)) return false;
     if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, B, (Hi + 1u) * Di, E)) return false;
@@ -4468,7 +4701,11 @@ static bool run_qsa_block_batch_decode(
         return false;
     }
 
-    if (!linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, B, E, H * D)) return false;
+    bool rht_o_done = false;
+    if (il < eng->layers.size() && &qsa == &eng->layers[il].qsa && !qsa.o_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_O, eng->d_blk, eng->d_attn_o, B, E, H * D, &rht_o_done)) return false;
+    }
+    if (!rht_o_done && !linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, B, E, H * D)) return false;
     return true;
 }
 
@@ -4570,22 +4807,21 @@ static bool run_moe_block(
             (eng->active_ns >= NS && eng->active_ns <= 16u) ? eng->active_ns : NS;
         const int topk_norm_mode = (NS_eff > NS) ? eng->active_topk_norm_mode : 0;
 
-        /* Resolve optional dual-resident MOEI3GU1 & MOEI3DN1 INT3-G128 trunk layer pointers (decode/verify ONLY!) */
-        const MoeInt3GuLayerPtrs*   int3_gu   = nullptr;
-        const MoeInt3DownLayerPtrs* int3_down = nullptr;
-        if (allow_int3 && !eng->layers.empty() &&
-            ((eng->use_moe_int3 && !eng->moe_int3_layers.empty()) ||
-             (eng->use_moe_int3_down && !eng->moe_int3_down_layers.empty()))) {
+        /* Resolve optional dual-resident MOEI3GU1, MOEI3DN1 & DENSEW4R1 trunk layer pointers (decode/verify ONLY!) */
+        const MoeInt3GuLayerPtrs*   int3_gu     = nullptr;
+        const MoeInt3DownLayerPtrs* int3_down   = nullptr;
+        uint32_t                    moe_il_idx  = 0xFFFFFFFFu;
+        if (!eng->layers.empty()) {
             const uintptr_t lbase = reinterpret_cast<uintptr_t>(eng->layers.data());
             const uintptr_t lend  = reinterpret_cast<uintptr_t>(eng->layers.data() + eng->layers.size());
             const uintptr_t mcur  = reinterpret_cast<uintptr_t>(&moe);
             if (mcur >= lbase && mcur < lend) {
-                const size_t il_idx = (mcur - lbase) / sizeof(Qwen4LayerWeights);
-                if (eng->use_moe_int3 && il_idx < eng->moe_int3_layers.size() && eng->moe_int3_layers[il_idx].ready) {
-                    int3_gu = &eng->moe_int3_layers[il_idx];
+                moe_il_idx = static_cast<uint32_t>((mcur - lbase) / sizeof(Qwen4LayerWeights));
+                if (allow_int3 && eng->use_moe_int3 && moe_il_idx < eng->moe_int3_layers.size() && eng->moe_int3_layers[moe_il_idx].ready) {
+                    int3_gu = &eng->moe_int3_layers[moe_il_idx];
                 }
-                if (eng->use_moe_int3_down && il_idx < eng->moe_int3_down_layers.size() && eng->moe_int3_down_layers[il_idx].ready) {
-                    int3_down = &eng->moe_int3_down_layers[il_idx];
+                if (allow_int3 && eng->use_moe_int3_down && moe_il_idx < eng->moe_int3_down_layers.size() && eng->moe_int3_down_layers[moe_il_idx].ready) {
+                    int3_down = &eng->moe_int3_down_layers[moe_il_idx];
                 }
             }
         }
@@ -4601,6 +4837,17 @@ static bool run_moe_block(
                                     eng->d_moe_mid_rot_f16 != nullptr && eng->d_moe_mid_gsum128 != nullptr &&
                                     eng->d_moe_active_exp != nullptr && eng->d_sh_out != nullptr &&
                                     eng->d_part != nullptr);
+        const DenseRhtWeightPtrs* rht_sh_g = (moe_il_idx < eng->layers.size() && !moe.shared_gate.diag_scale)
+            ? dense_rht_decode_ptr(eng, moe_il_idx, DENSE_RHT_SH_GATE, FF, E) : nullptr;
+        const DenseRhtWeightPtrs* rht_sh_u = (moe_il_idx < eng->layers.size() && !moe.shared_up.diag_scale)
+            ? dense_rht_decode_ptr(eng, moe_il_idx, DENSE_RHT_SH_UP,   FF, E) : nullptr;
+        const DenseRhtWeightPtrs* rht_sh_d = (moe_il_idx < eng->layers.size() && !moe.shared_down.diag_scale)
+            ? dense_rht_decode_ptr(eng, moe_il_idx, DENSE_RHT_SH_DOWN, E, FF) : nullptr;
+        const bool use_rht_shared = (use_int3_down && rht_sh_g != nullptr && rht_sh_u != nullptr && rht_sh_d != nullptr &&
+                                     eng->d_dense_rht_x_aux != nullptr && E <= 2048u && (E & 511u) == 0u && (FF & 15u) == 0u &&
+                                     ((rht_sh_g->flags & DENSE_RHT_EFLAG_ROTATED) != 0u) &&
+                                     ((rht_sh_u->flags & DENSE_RHT_EFLAG_ROTATED) != 0u) &&
+                                     ((rht_sh_d->flags & DENSE_RHT_EFLAG_ROTATED) != 0u));
 
         const bool use_aux = (eng->aux_stream != nullptr && eng->ev_moe_fork != nullptr &&
                               eng->ev_moe_join != nullptr && !moe.shared_exp_gate.diag_scale &&
@@ -4615,21 +4862,35 @@ static bool run_moe_block(
         /* Overlap shared expert gate + gate/up/SwiGLU (+ shared_down when MOEI3DN1 active) on aux_stream */
         if (!linear_forward(eng, eng->d_sh_gate_logit, moe.shared_exp_gate, eng->d_mixed, T, 1u, E, sh_stream)) return false;
 
-        const uint32_t sh_Ep = (moe.shared_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_gate.stored_dims[1] > 0)
-                               ? (uint32_t)moe.shared_gate.stored_dims[1] : E;
-        if (!launch_moe_shared_gate_up_swiglu(
-                eng->d_sh_mid, eng->d_mixed,
-                moe.shared_gate.dtype, moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales,
-                moe.shared_up.dtype,   moe.shared_up.data,   moe.shared_up.block_scales,   moe.shared_up.scales,
-                T, FF, E, sh_Ep, sh_stream)) return false;
-        if (use_int3_down) {
-            const uint32_t sh_FFp = (moe.shared_down.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_down.stored_dims[1] > 0)
-                                    ? (uint32_t)moe.shared_down.stored_dims[1] : FF;
-            /* Pass nullptr splitk scratch so aux_stream has ZERO shared-scratch contention with eng->stream! */
-            if (!launch_gemv_tuned(
-                    moe.shared_down.dtype, eng->d_sh_out,
-                    moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
-                    eng->d_sh_mid, nullptr, nullptr, T, E, FF, sh_FFp, sh_stream)) return false;
+        if (use_rht_shared) {
+            if (!launch_rht16_f32_to_f32_rows(eng->d_dense_rht_x_aux, eng->d_mixed, T, E, eng->dense_rht_seed, sh_stream)) return false;
+            if (!launch_dense_nvfp4_shared_gu_swiglu_rht16(
+                    eng->d_sh_mid,
+                    rht_sh_g->w_data, rht_sh_g->w_scale, rht_sh_g->global_scale,
+                    rht_sh_u->w_data, rht_sh_u->w_scale, rht_sh_u->global_scale,
+                    eng->d_dense_rht_x_aux,
+                    eng->d_dense_rht_splitk_part_aux, eng->d_dense_rht_splitk_flags_aux,
+                    T, FF, E, eng->dense_rht_seed, sh_stream)) return false;
+            if (!launch_dense_nvfp4_decode_tc(
+                    eng->d_sh_out, *rht_sh_d, eng->d_sh_mid,
+                    nullptr, nullptr, T, sh_stream)) return false;
+        } else {
+            const uint32_t sh_Ep = (moe.shared_gate.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_gate.stored_dims[1] > 0)
+                                   ? (uint32_t)moe.shared_gate.stored_dims[1] : E;
+            if (!launch_moe_shared_gate_up_swiglu(
+                    eng->d_sh_mid, eng->d_mixed,
+                    moe.shared_gate.dtype, moe.shared_gate.data, moe.shared_gate.block_scales, moe.shared_gate.scales,
+                    moe.shared_up.dtype,   moe.shared_up.data,   moe.shared_up.block_scales,   moe.shared_up.scales,
+                    T, FF, E, sh_Ep, sh_stream)) return false;
+            if (use_int3_down) {
+                const uint32_t sh_FFp = (moe.shared_down.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_down.stored_dims[1] > 0)
+                                        ? (uint32_t)moe.shared_down.stored_dims[1] : FF;
+                /* Pass nullptr splitk scratch so aux_stream has ZERO shared-scratch contention with eng->stream! */
+                if (!launch_gemv_tuned(
+                        moe.shared_down.dtype, eng->d_sh_out,
+                        moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
+                        eng->d_sh_mid, nullptr, nullptr, T, E, FF, sh_FFp, sh_stream)) return false;
+            }
         }
         if (use_aux) {
             CUDA_CHECK(cudaEventRecord(eng->ev_moe_join, eng->aux_stream));
@@ -4849,20 +5110,60 @@ static bool run_moe_block(
     const float* sh_w_scales = nullptr;
     const float* sh_x_scales = nullptr;
 
+    /* Resolve optional DENSEW4R1 prefill shared_gate/up pointers (L2..L38 trunk only) */
+    uint32_t moe_pf_il = 0xFFFFFFFFu;
+    if (!eng->layers.empty()) {
+        const uintptr_t lbase = reinterpret_cast<uintptr_t>(eng->layers.data());
+        const uintptr_t lend  = reinterpret_cast<uintptr_t>(eng->layers.data() + eng->layers.size());
+        const uintptr_t mcur  = reinterpret_cast<uintptr_t>(&moe);
+        if (mcur >= lbase && mcur < lend) {
+            moe_pf_il = static_cast<uint32_t>((mcur - lbase) / sizeof(Qwen4LayerWeights));
+        }
+    }
+    const DenseRhtWeightPtrs* rht_sh_g_pf = (moe_pf_il < eng->layers.size())
+        ? dense_rht_prefill_ptr(eng, moe_pf_il, DENSE_RHT_SH_GATE, T, FF, E) : nullptr;
+    const DenseRhtWeightPtrs* rht_sh_u_pf = (moe_pf_il < eng->layers.size())
+        ? dense_rht_prefill_ptr(eng, moe_pf_il, DENSE_RHT_SH_UP,   T, FF, E) : nullptr;
+
     auto launch_aux_sh_prefill = [&]() -> bool {
         CUDA_CHECK(cudaEventRecord(eng->ev_moe_fork, eng->stream));
         CUDA_CHECK(cudaStreamWaitEvent(eng->aux_stream, eng->ev_moe_fork, 0));
         if (!sh_gate_ready && sh_gate_skinny_safe) {
             if (!linear_forward(eng, eng->d_sh_gate_logit, moe.shared_exp_gate, eng->d_mixed, T, 1u, E, eng->aux_stream)) return false;
         }
-        const uint8_t* sh_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
-        const float*   sh_x_sc  = mixed_fp8_ready ? eng->d_mixed_fp8_sc : eng->d_lt_x_scale;
-        if (!mixed_fp8_ready) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp_moe, E, eng->aux_stream);
         bool g_bf16 = false, u_bf16 = false, d_bf16 = false;
         const float* g_wsc = nullptr;
         const float* u_wsc = nullptr;
         bool sh_mid_ok = false;
-        if (fp8_tc_prefill_enabled() && FF == 512u && (E & 63u) == 0u &&
+        if (use_core_nvfp4_moe && rht_sh_g_pf != nullptr && rht_sh_u_pf != nullptr) {
+            Nvfp4Act1TermView sh_act{};
+            if (make_dense_act_1term_view(eng, T, E, sh_act)) {
+                const bool q_ok = mixed_bf16_ready
+                    ? launch_rht16_bf16_to_nvfp4_1term(eng->d_x_bf16, sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2, T, E, eng->dense_rht_seed, eng->aux_stream)
+                    : launch_rht16_f32_to_nvfp4_1term(eng->d_mixed,  sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2, T, E, eng->dense_rht_seed, eng->aux_stream);
+                if (q_ok &&
+                    launch_dense_rht_nvfp4_prefill_1term_prequant(
+                        sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2,
+                        rht_sh_g_pf->w_data, rht_sh_g_pf->w_scale, rht_sh_g_pf->w_sf_T, rht_sh_g_pf->global_scale,
+                        (__nv_bfloat16*)eng->d_sh_gate, T, FF, E, nullptr, eng->d_nvfp4_bm_done,
+                        /*discard_x_l2=*/false, 128u, eng->aux_stream) &&
+                    launch_dense_rht_nvfp4_prefill_1term_prequant(
+                        sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2,
+                        rht_sh_u_pf->w_data, rht_sh_u_pf->w_scale, rht_sh_u_pf->w_sf_T, rht_sh_u_pf->global_scale,
+                        (__nv_bfloat16*)eng->d_sh_up, T, FF, E, nullptr, eng->d_nvfp4_bm_done,
+                        /*discard_x_l2=*/true, 128u, eng->aux_stream)) {
+                    launch_swiglu_scale_quant_fp8(
+                        true, true, eng->d_x_fp8, eng->d_lt_x_scale,
+                        eng->d_sh_gate, nullptr, eng->d_sh_up, nullptr, nullptr, T, Tp_moe, FF, eng->aux_stream);
+                    CUDA_CHECK(cudaGetLastError());
+                    sh_mid_ok = true;
+                }
+            }
+        }
+        const uint8_t* sh_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
+        const float*   sh_x_sc  = mixed_fp8_ready ? eng->d_mixed_fp8_sc : eng->d_lt_x_scale;
+        if (!sh_mid_ok && !mixed_fp8_ready) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp_moe, E, eng->aux_stream);
+        if (!sh_mid_ok && fp8_tc_prefill_enabled() && FF == 512u && (E & 63u) == 0u &&
             sh_x_fp8 != eng->d_x_fp8 && sh_x_sc != eng->d_lt_x_scale &&
             moe.shared_gate.dtype == Q4GB10_DTYPE_FP8_ROW && !moe.shared_gate.diag_scale &&
             moe.shared_up.dtype   == Q4GB10_DTYPE_FP8_ROW && !moe.shared_up.diag_scale) {
@@ -5038,12 +5339,37 @@ static bool run_moe_block(
     if (sh_can_fuse && !use_aux_sh_prefill) {
         const uint8_t* sh_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
         const float*   sh_x_sc  = mixed_fp8_ready ? eng->d_mixed_fp8_sc : eng->d_lt_x_scale;
-        if (!moe_x_fp8_ready) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp_moe, E);
         bool g_bf16 = false, u_bf16 = false, d_bf16 = false;
         const float* g_wsc = nullptr;
         const float* u_wsc = nullptr;
         bool sh_mid_ok = false;
-        if (fp8_tc_prefill_enabled() && FF == 512u && (E & 63u) == 0u &&
+        if (rht_sh_g_pf != nullptr && rht_sh_u_pf != nullptr) {
+            Nvfp4Act1TermView sh_act{};
+            if (make_dense_act_1term_view(eng, T, E, sh_act)) {
+                const bool q_ok = mixed_bf16_ready
+                    ? launch_rht16_bf16_to_nvfp4_1term(eng->d_x_bf16, sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2, T, E, eng->dense_rht_seed, eng->stream)
+                    : launch_rht16_f32_to_nvfp4_1term(eng->d_mixed,  sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2, T, E, eng->dense_rht_seed, eng->stream);
+                if (q_ok &&
+                    launch_dense_rht_nvfp4_prefill_1term_prequant(
+                        sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2,
+                        rht_sh_g_pf->w_data, rht_sh_g_pf->w_scale, rht_sh_g_pf->w_sf_T, rht_sh_g_pf->global_scale,
+                        (__nv_bfloat16*)eng->d_sh_gate, T, FF, E, nullptr, eng->d_nvfp4_bm_done,
+                        /*discard_x_l2=*/false, 128u, eng->stream) &&
+                    launch_dense_rht_nvfp4_prefill_1term_prequant(
+                        sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2,
+                        rht_sh_u_pf->w_data, rht_sh_u_pf->w_scale, rht_sh_u_pf->w_sf_T, rht_sh_u_pf->global_scale,
+                        (__nv_bfloat16*)eng->d_sh_up, T, FF, E, nullptr, eng->d_nvfp4_bm_done,
+                        /*discard_x_l2=*/true, 128u, eng->stream)) {
+                    launch_swiglu_scale_quant_fp8(
+                        true, true, eng->d_x_fp8, eng->d_lt_x_scale,
+                        eng->d_sh_gate, nullptr, eng->d_sh_up, nullptr, nullptr, T, Tp_moe, FF, eng->stream);
+                    CUDA_CHECK(cudaGetLastError());
+                    sh_mid_ok = true;
+                }
+            }
+        }
+        if (!sh_mid_ok && !moe_x_fp8_ready) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp_moe, E);
+        if (!sh_mid_ok && fp8_tc_prefill_enabled() && FF == 512u && (E & 63u) == 0u &&
             sh_x_fp8 != eng->d_x_fp8 && sh_x_sc != eng->d_lt_x_scale &&
             moe.shared_gate.dtype == Q4GB10_DTYPE_FP8_ROW && !moe.shared_gate.diag_scale &&
             moe.shared_up.dtype   == Q4GB10_DTYPE_FP8_ROW && !moe.shared_up.diag_scale) {
@@ -6541,9 +6867,12 @@ static bool run_gdn_block_ragged(
 
     bool gdn_ab_done = false;
     if (fuse_gdn_fp8_prefill) {
+        const bool is_trunk_gdn = (il < eng->layers.size() && &gdn == &eng->layers[il].gdn);
+        const DenseRhtWeightPtrs* rht_z_pf   = is_trunk_gdn ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_GDN_Z,   T, v_dim,    E) : nullptr;
+        const DenseRhtWeightPtrs* rht_qkv_pf = is_trunk_gdn ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_GDN_QKV, T, conv_dim, E) : nullptr;
         const bool gdn_z_core_2term = can_use_core_nvfp4_dense(eng, gdn.in_proj_z, T, v_dim, E);
         bool gdn_x_bf16_ready = mixed_bf16_ready;
-        if (gdn_z_core_2term && !gdn_x_bf16_ready) {
+        if ((gdn_z_core_2term || rht_z_pf != nullptr || rht_qkv_pf != nullptr) && !gdn_x_bf16_ready) {
             launch_f32_to_bf16(eng->d_x_bf16, eng->d_mixed, (uint64_t)T * E, eng->stream);
             CUDA_CHECK(cudaGetLastError());
             gdn_x_bf16_ready = true;
@@ -6556,12 +6885,41 @@ static bool run_gdn_block_ragged(
             if (!launch_gdn_ab_proj_aux(eng, gdn, T, Hv, E, gdn_x_bf16_ready)) return false;
             gdn_ab_done = true;
         }
-        const uint8_t* gdn_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
-        if (!mixed_fp8_ready) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp, E);
         bool qkv_bf16 = false;
-        bool z_done = false;
+        bool z_done   = false;
+        bool qkv_done = false;
+        if (rht_z_pf != nullptr || rht_qkv_pf != nullptr) {
+            Nvfp4Act1TermView rht_act{};
+            if (make_dense_act_1term_view(eng, T, E, rht_act) &&
+                launch_rht16_bf16_to_nvfp4_1term(
+                    eng->d_x_bf16, rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
+                    T, E, eng->dense_rht_seed, eng->stream)) {
+                if (rht_z_pf != nullptr &&
+                    launch_dense_rht_nvfp4_prefill_1term_prequant(
+                        rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
+                        rht_z_pf->w_data, rht_z_pf->w_scale, rht_z_pf->w_sf_T, rht_z_pf->global_scale,
+                        (__nv_bfloat16*)eng->d_z, T, v_dim, E, nullptr, eng->d_nvfp4_bm_done,
+                        /*discard_x_l2=*/(rht_qkv_pf == nullptr), 128u, eng->stream)) {
+                    gdn_z_is_bf16 = true;
+                    z_w_scales    = nullptr;
+                    z_done        = true;
+                }
+                if (rht_qkv_pf != nullptr &&
+                    launch_dense_rht_nvfp4_prefill_1term_prequant(
+                        rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
+                        rht_qkv_pf->w_data, rht_qkv_pf->w_scale, rht_qkv_pf->w_sf_T, rht_qkv_pf->global_scale,
+                        (__nv_bfloat16*)eng->d_lt_raw_f32, T, conv_dim, E, nullptr, eng->d_nvfp4_bm_done,
+                        /*discard_x_l2=*/true, 128u, eng->stream)) {
+                    qkv_bf16     = true;
+                    qkv_w_scales = nullptr;
+                    qkv_done     = true;
+                }
+            }
+        }
+        const uint8_t* gdn_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
+        if (!mixed_fp8_ready && (!z_done || !qkv_done)) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp, E);
         const uint32_t Tp128 = (uint32_t)q4gb10_align_up(T, 128ull);
-        if (gdn_z_core_2term) {
+        if (!z_done && gdn_z_core_2term) {
             const bool use_1t_z = dense_1term_layer_ok(il);
             if (use_1t_z
                     ? run_core_nvfp4_dense_bf16_1term(
@@ -6574,7 +6932,7 @@ static bool run_gdn_block_ragged(
                 z_w_scales    = nullptr;
                 z_done        = true;
             }
-        } else if (allow_dense_w4a4 && gdn.in_proj_z.dtype == Q4GB10_DTYPE_NVFP4 && Tp128 <= eng->Tp_cap && Tp128 <= eng->T_cap &&
+        } else if (!z_done && allow_dense_w4a4 && gdn.in_proj_z.dtype == Q4GB10_DTYPE_NVFP4 && Tp128 <= eng->Tp_cap && Tp128 <= eng->T_cap &&
             (v_dim & 127u) == 0u && (E & 63u) == 0u) {
             launch_quant_fp8_to_nvfp4_swizzled(
                 eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf, gdn_x_fp8, gdn_in_x_sc, T, Tp128, E, NVFP4_ACT_GSCALE, eng->stream);
@@ -6589,9 +6947,12 @@ static bool run_gdn_block_ragged(
         if (!z_done) {
             z_done = run_w4a8_or_fp8_matmul_raw(eng, gdn.in_proj_z, gdn_x_fp8, v_dim, Tp, E, eng->d_qkv, &z_w_scales, &gdn_z_is_bf16, eng->d_z);
         }
-        if (z_done &&
-            run_w4a8_or_fp8_matmul_raw(eng, gdn.in_proj_qkv, gdn_x_fp8, conv_dim, Tp, E, eng->d_lt_w_row_scale, &qkv_w_scales, &qkv_bf16)) {
+        if (z_done && !qkv_done) {
+            qkv_done = run_w4a8_or_fp8_matmul_raw(eng, gdn.in_proj_qkv, gdn_x_fp8, conv_dim, Tp, E, eng->d_lt_w_row_scale, &qkv_w_scales, &qkv_bf16);
+        }
+        if (z_done && qkv_done) {
             gdn_qkv_is_bf16 = qkv_bf16;
+            const float* qkv_x_sc = qkv_w_scales ? gdn_in_x_sc : nullptr;
             if (want_gdn_l2_strip) {
                 gdn_qkv_raw_ready = true;
                 gdn_qkv_conv_done = true;
@@ -6600,14 +6961,14 @@ static bool run_gdn_block_ragged(
             } else {
                 if (use_wy_tc) {
                     launch_gdn_conv_silu_prep_f16_scaled_ragged(
-                        qkv_bf16, (__half*)eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, gdn_in_x_sc,
+                        qkv_bf16, (__half*)eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, qkv_x_sc,
                         eng->d_lin_hist[il], gdn.conv1d_weight,
                         eng->d_ragged_plan, plan.n_seqs, plan.max_seq_wy_chunks,
                         Hk, Hv, eng->lin_hist_stride, eng->stream);
                     gdn_qkv_f16_done = true;
                 } else {
                     launch_gdn_conv_silu_prefill_k4_scaled_ragged(
-                        qkv_bf16, eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, gdn_in_x_sc,
+                        qkv_bf16, eng->d_diag_tmp, eng->d_lt_raw_f32, qkv_w_scales, qkv_x_sc,
                         eng->d_lin_hist[il], gdn.conv1d_weight,
                         eng->d_ragged_plan, plan.n_seqs, plan.max_seq_wy_chunks,
                         conv_dim, eng->lin_hist_stride, eng->stream);
@@ -6623,16 +6984,20 @@ static bool run_gdn_block_ragged(
         }
     }
     if (!gdn_qkv_conv_done) {
+        bool rht_qkv_done = false, rht_z_done = false;
+        if (T <= MAX_BATCH_SESSIONS) {
+            if (!run_gdn_qkvz_decode_rht(eng, il, gdn, T, &rht_qkv_done, &rht_z_done)) return false;
+        }
         const WeightTensor& gdn_qkv_w_s = gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, T);
-        const bool gdn_reuse_z = (eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
+        const bool gdn_reuse_z = (!rht_qkv_done && eng->cublas_lt && eng->opts.prefill_mode == 1u && T > MAX_BATCH_SESSIONS &&
                                   conv_dim <= eng->max_linear_K && v_dim <= eng->max_linear_K &&
                                   !gdn_qkv_w_s.diag_scale && !gdn.in_proj_z.diag_scale &&
                                   (gdn_qkv_w_s.dtype == Q4GB10_DTYPE_FP8_ROW || gdn_qkv_w_s.dtype == Q4GB10_DTYPE_NVFP4) &&
                                   (gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW || gdn.in_proj_z.dtype   == Q4GB10_DTYPE_NVFP4));
         const uint8_t* xov = mixed_fp8_ready ? eng->d_mixed_fp8 : nullptr;
         const float*   sov = mixed_fp8_ready ? eng->d_mixed_fp8_sc : nullptr;
-        if (!linear_forward(eng, eng->d_qkv, gdn_qkv_w_s, eng->d_mixed, T, conv_dim, E, nullptr, false, xov, sov)) return false;
-        if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E, nullptr, gdn_reuse_z, xov, sov)) return false;
+        if (!rht_qkv_done && !linear_forward(eng, eng->d_qkv, gdn_qkv_w_s, eng->d_mixed, T, conv_dim, E, nullptr, false, xov, sov)) return false;
+        if (!rht_z_done   && !linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E, nullptr, gdn_reuse_z, xov, sov)) return false;
     }
     if (!gdn_ab_done) {
         if (T <= 32u &&
@@ -6697,7 +7062,8 @@ static bool run_gdn_block_ragged(
             const void* raw_seq = gdn_qkv_is_bf16
                 ? (const void*)((const __nv_bfloat16*)eng->d_lt_raw_f32 + (uint64_t)seq.tok_offset * conv_dim)
                 : (const void*)(eng->d_lt_raw_f32 + (uint64_t)seq.tok_offset * conv_dim);
-            const float* xsc_seq = gdn_in_x_sc + seq.tok_offset;
+            const float* xsc_seq = (qkv_w_scales && gdn_in_x_sc) ? (gdn_in_x_sc + seq.tok_offset) : nullptr;
+            const float* z_x_sc  = z_w_scales ? gdn_in_x_sc : nullptr;
             float* hist_seq      = eng->d_lin_hist[il] + (uint64_t)seq.sess * eng->lin_hist_stride;
             float* wy_state_ptr  = eng->opts.gdn_state_bf16
                 ? eng->d_lin_state_f32_tmp
@@ -6726,14 +7092,14 @@ static bool run_gdn_block_ragged(
                             gdn_z_is_bf16,
                             o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
                             lin_o_strip, eng->d_z,
-                            z_w_scales, gdn_in_x_sc, gdn.norm, seq.tok_offset + t0, st_T, T,
+                            z_w_scales, z_x_sc, gdn.norm, seq.tok_offset + t0, st_T, T,
                             eng->cfg.rms_norm_eps, eng->stream)) {
                         return false;
                     }
                 } else if (gdn_o_nvfp4_2term_strip) {
                     if (!launch_gdn_out_norm_gate_quant_nvfp4_2term_strip(
                             gdn_z_is_bf16, o_act_2t, lin_o_strip, eng->d_z,
-                            z_w_scales, gdn_in_x_sc, gdn.norm, seq.tok_offset + t0, st_T,
+                            z_w_scales, z_x_sc, gdn.norm, seq.tok_offset + t0, st_T,
                             eng->cfg.rms_norm_eps, eng->stream)) {
                         return false;
                     }
@@ -6741,12 +7107,12 @@ static bool run_gdn_block_ragged(
                     launch_gdn_out_norm_gate_quant_nvfp4_prefill_strip(
                         gdn_z_is_bf16, eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf, lin_o_strip, eng->d_z,
                         z_w_scales, gdn.norm, seq.tok_offset + t0, st_T, eng->cfg.rms_norm_eps,
-                        NVFP4_ACT_GSCALE, eng->stream, gdn_in_x_sc);
+                        NVFP4_ACT_GSCALE, eng->stream, z_x_sc);
                 } else {
                     launch_gdn_out_norm_gate_quant_fp8_prefill_strip(
                         gdn_z_is_bf16, eng->d_x_fp8, eng->d_lt_x_scale, lin_o_strip, eng->d_z,
                         z_w_scales, gdn.norm, seq.tok_offset + t0, st_T, eng->cfg.rms_norm_eps,
-                        eng->stream, gdn_in_x_sc);
+                        eng->stream, z_x_sc);
                 }
             }
             launch_gdn_conv_update_hist_k4_scaled_any(
@@ -6993,10 +7359,12 @@ static bool run_qsa_block_ragged(
     const float* q_x_scales = mixed_fp8_ready ? eng->d_mixed_fp8_sc : eng->d_lt_x_scale;
 
     /* 1. Packed dense Q/K/V/Indexer projections ONCE across all T_tot tokens! */
+    const bool is_trunk_qsa = (il < eng->layers.size() && &qsa == &eng->layers[il].qsa);
     bool qsa_iqk_done = false;
     if (use_mq4_qsa) {
+        const DenseRhtWeightPtrs* rht_q_pf = is_trunk_qsa ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_QSA_Q, T, 2u * H * D, E) : nullptr;
         const bool q_core_2term = can_use_core_nvfp4_dense(eng, qsa.q_proj, T, 2u * H * D, E);
-        if (q_core_2term && !mixed_bf16_ready) {
+        if ((q_core_2term || rht_q_pf != nullptr) && !mixed_bf16_ready) {
             launch_f32_to_bf16(eng->d_x_bf16, eng->d_mixed, (uint64_t)T * E, eng->stream);
             CUDA_CHECK(cudaGetLastError());
         }
@@ -7012,7 +7380,25 @@ static bool run_qsa_block_ragged(
         const uint8_t* q_x_fp8 = mixed_fp8_ready ? eng->d_mixed_fp8 : eng->d_x_fp8;
         if (!mixed_fp8_ready) quantize_x_to_fp8_async(eng, eng->d_mixed, T, Tp, E);
         const uint32_t Tp128 = (uint32_t)q4gb10_align_up(T, 128ull);
-        if (q_core_2term) {
+        if (rht_q_pf != nullptr) {
+            Nvfp4Act1TermView rht_act{};
+            if (make_dense_act_1term_view(eng, T, E, rht_act) &&
+                launch_rht16_bf16_to_nvfp4_1term(
+                    eng->d_x_bf16, rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
+                    T, E, eng->dense_rht_seed, eng->stream) &&
+                launch_dense_rht_nvfp4_prefill_1term_prequant(
+                    rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
+                    rht_q_pf->w_data, rht_q_pf->w_scale, rht_q_pf->w_sf_T, rht_q_pf->global_scale,
+                    (__nv_bfloat16*)eng->d_qg, T, 2u * H * D, E, nullptr, eng->d_nvfp4_bm_done,
+                    /*discard_x_l2=*/true, 128u, eng->stream)) {
+                q_raw_bf16  = true;
+                q_w_scales  = nullptr;
+                q_x_scales  = nullptr;
+                q_raw_done  = true;
+                x_fp8_ready = true;
+            }
+        }
+        if (!q_raw_done && q_core_2term) {
             const bool use_1t_q = dense_1term_layer_ok(il);
             if (use_1t_q
                     ? run_core_nvfp4_dense_bf16_1term(
@@ -7026,7 +7412,7 @@ static bool run_qsa_block_ragged(
                 q_raw_done  = true;
                 x_fp8_ready = true;
             }
-        } else if (eng->opts.prefill_mode == 0u && qsa.q_proj.dtype == Q4GB10_DTYPE_NVFP4 && Tp128 <= eng->Tp_cap && Tp128 <= eng->T_cap &&
+        } else if (!q_raw_done && eng->opts.prefill_mode == 0u && qsa.q_proj.dtype == Q4GB10_DTYPE_NVFP4 && Tp128 <= eng->Tp_cap && Tp128 <= eng->T_cap &&
             ((2u * H * D) & 127u) == 0u && (E & 63u) == 0u) {
             launch_quant_fp8_to_nvfp4_swizzled(
                 eng->d_x_nvfp4_q, eng->d_x_nvfp4_sf, q_x_fp8, q_x_scales, T, Tp128, E, NVFP4_ACT_GSCALE, eng->stream);
@@ -7050,8 +7436,14 @@ static bool run_qsa_block_ragged(
         }
     }
     if (!cache_only && !q_raw_done) {
-        if (!linear_forward(eng, eng->d_qg, qsa.q_proj, eng->d_mixed, T, 2u * H * D, E, nullptr, false, xov, sov)) return false;
-        x_fp8_ready = qsa_fp8_x && q_is_fp8 && ((2u * H * D) <= eng->max_linear_K);
+        bool rht_q_done = false;
+        if (is_trunk_qsa && T <= MAX_BATCH_SESSIONS && !qsa.q_proj.diag_scale) {
+            if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_Q, eng->d_qg, eng->d_mixed, T, 2u * H * D, E, &rht_q_done)) return false;
+        }
+        if (!rht_q_done) {
+            if (!linear_forward(eng, eng->d_qg, qsa.q_proj, eng->d_mixed, T, 2u * H * D, E, nullptr, false, xov, sov)) return false;
+            x_fp8_ready = qsa_fp8_x && q_is_fp8 && ((2u * H * D) <= eng->max_linear_K);
+        }
     }
     if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, T, Hkv * D,        E, nullptr, x_fp8_ready && k_is_fp8, xov, sov)) return false;
     x_fp8_ready = x_fp8_ready || (qsa_fp8_x && k_is_fp8 && ((Hkv * D) <= eng->max_linear_K));
@@ -8894,8 +9286,12 @@ static bool run_gdn_block_batch_df_verify(
     const uint32_t g  = (uint32_t)eng->gdn_layer_idx[il];
     const uint64_t MB_df = eng->df_batch_cap;
 
-    if (!linear_forward(eng, eng->d_qkv, gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, T), eng->d_mixed, T, conv_dim, E)) return false;
-    if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E)) return false;
+    bool rht_qkv_done = false, rht_z_done = false;
+    if (T <= MAX_BATCH_SESSIONS) {
+        if (!run_gdn_qkvz_decode_rht(eng, il, gdn, T, &rht_qkv_done, &rht_z_done)) return false;
+    }
+    if (!rht_qkv_done && !linear_forward(eng, eng->d_qkv, gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, T), eng->d_mixed, T, conv_dim, E)) return false;
+    if (!rht_z_done   && !linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E)) return false;
     if (T <= 32u &&
         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
         !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
@@ -8935,6 +9331,11 @@ static bool run_gdn_block_batch_df_verify(
         eng->d_lin_o, eng->d_z, gdn.norm, Hv, Dl, T, eng->cfg.rms_norm_eps, eng->stream);
     CUDA_CHECK(cudaGetLastError());
 
+    bool rht_o_done = false;
+    if (T <= MAX_BATCH_SESSIONS && il < eng->layers.size() && &gdn == &eng->layers[il].gdn && !gdn.out_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_GDN_OUT, eng->d_blk, eng->d_lin_o, T, E, v_dim, &rht_o_done)) return false;
+    }
+    if (rht_o_done) return true;
     return linear_forward(eng, eng->d_blk, gdn.out_proj, eng->d_lin_o, T, E, v_dim);
 }
 
@@ -8956,7 +9357,11 @@ static bool run_qsa_block_batch_df_verify(
     const bool idx_fp8  = eng->opts.indexer_fp8;
     const uint32_t T   = B * W;
 
-    if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, T, 2u * H * D,    E)) return false;
+    bool rht_q_done = false;
+    if (T <= MAX_BATCH_SESSIONS && il < eng->layers.size() && &qsa == &eng->layers[il].qsa && !qsa.q_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_Q, eng->d_qg, eng->d_mixed, T, 2u * H * D, E, &rht_q_done)) return false;
+    }
+    if (!rht_q_done && !linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, T, 2u * H * D,    E)) return false;
     if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, T, Hkv * D,       E)) return false;
     if (!linear_forward(eng, eng->d_vp,  qsa.v_proj,        eng->d_mixed, T, Hkv * D,       E)) return false;
     if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, T, (Hi + 1u) * Di, E)) return false;
@@ -9016,6 +9421,11 @@ static bool run_qsa_block_batch_df_verify(
         }
     }
 
+    bool rht_o_done = false;
+    if (T <= MAX_BATCH_SESSIONS && il < eng->layers.size() && &qsa == &eng->layers[il].qsa && !qsa.o_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_O, eng->d_blk, eng->d_attn_o, T, E, H * D, &rht_o_done)) return false;
+    }
+    if (rht_o_done) return true;
     return linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, T, E, H * D);
 }
 
@@ -9908,6 +10318,12 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         if (!dev_alloc(eng, &eng->d_moe_mid_rot_f16, (uint64_t)MAX_BATCH_SESSIONS * 16ull * c.moe_ff, true)) return false;
         if (!dev_alloc(eng, &eng->d_moe_mid_gsum128, (uint64_t)MAX_BATCH_SESSIONS * 16ull * (c.moe_ff / 128u), true)) return false;
     }
+    if (eng->use_dense_rht) {
+        if (!dev_alloc(eng, &eng->d_dense_rht_x, (uint64_t)MAX_BATCH_SESSIONS * 8192ull, true)) return false;
+        if (!dev_alloc(eng, &eng->d_dense_rht_x_aux, (uint64_t)MAX_BATCH_SESSIONS * 2048ull, true)) return false;
+        if (!dev_alloc(eng, &eng->d_dense_rht_splitk_part_aux, 32ull * 4ull * 32ull * (uint64_t)MAX_BATCH_SESSIONS, true)) return false;
+        if (!dev_alloc(eng, &eng->d_dense_rht_splitk_flags_aux, 128ull, true)) return false;
+    }
 
     if (!dev_alloc(eng, &eng->d_x_bf16,      T * eng->max_linear_K, false)) return false;
     if (!dev_alloc(eng, &eng->d_w_tile_bf16, (uint64_t)eng->prefill_w_tile_rows * eng->max_linear_K, false)) return false;
@@ -10004,6 +10420,41 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 }
             }
             CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+        }
+    }
+    /* On-load pre-transposed W_sf_T pool for prefill-enabled DENSEW4R1 entries (~28-56 MiB total) */
+    if (eng->use_dense_rht && eng->dense_rht_prefill_mask != 0u && !eng->dense_rht_weights.empty()) {
+        struct DenseRhtWsfItem { DenseRhtWeightPtrs* w; size_t bytes; };
+        std::vector<DenseRhtWsfItem> rht_items;
+        size_t total_rht_wsf_b = 0u;
+        for (size_t il = 0u; il < eng->dense_rht_weights.size(); ++il) {
+            if (il < eng->dense_rht_prefill_min_layer || il > eng->dense_rht_prefill_max_layer) continue;
+            for (uint32_t pk = static_cast<uint32_t>(DENSE_RHT_GDN_QKV);
+                 pk <= static_cast<uint32_t>(DENSE_RHT_HC_MLP_UP); ++pk) {
+                if ((eng->dense_rht_prefill_mask & dense_rht_kind_bit(pk)) == 0u) continue;
+                DenseRhtWeightPtrs& w = eng->dense_rht_weights[il][pk];
+                if (!w.ready || (w.N & 127u) != 0u || (w.K & 127u) != 0u) continue;
+                const size_t b = static_cast<size_t>(q4gb10_align_up(dense_rht_nvfp4_wsf_T_bytes(w.N, w.K), 256ull));
+                rht_items.push_back({&w, b});
+                total_rht_wsf_b += b;
+            }
+        }
+        if (total_rht_wsf_b > 0u) {
+            if (!dev_alloc(eng, &eng->d_dense_rht_wsf_T_pool, total_rht_wsf_b, false)) return false;
+            eng->dense_rht_wsf_T_bytes = total_rht_wsf_b;
+            size_t off = 0u;
+            for (const auto& it : rht_items) {
+                uint2* dst = reinterpret_cast<uint2*>(eng->d_dense_rht_wsf_T_pool + off);
+                off += it.bytes;
+                if (!launch_transpose_nvfp4_scales_rm_to_wsf_T(it.w->w_scale, dst, it.w->N, it.w->K, eng->stream)) {
+                    fprintf(stderr, "qwen4_engine: failed on-load DENSEW4R1 W_sf_T transpose (N=%u K=%u)\n", it.w->N, it.w->K);
+                    return false;
+                }
+                it.w->w_sf_T = dst;
+            }
+            CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+            fprintf(stderr, "qwen4_engine: pre-transposed %zu DENSEW4R1 W_sf_T scale tables (%.2f MiB, prefill_mask=0x%03x)\n",
+                    rht_items.size(), (double)total_rht_wsf_b / (1024.0 * 1024.0), eng->dense_rht_prefill_mask);
         }
     }
     /* Optional dual-resident on-GPU NVFP4 decode quantization for trunk GDN in_proj_qkv (NEVER prefill!) */
@@ -12120,6 +12571,103 @@ static bool open_and_queue_moe_int3_down(Qwen4Engine* eng,
     return true;
 }
 
+static bool open_and_queue_dense_rht_nvfp4(Qwen4Engine* eng,
+                                           const char* path,
+                                           std::vector<AsyncCopyJob>& copy_jobs,
+                                           int& out_fd)
+{
+    out_fd = -1;
+    int dfd = open(path, O_RDONLY);
+    if (dfd < 0) {
+        fprintf(stderr, "qwen4_engine: cannot open DENSEW4R1 sidecar %s\n", path);
+        return false;
+    }
+    posix_fadvise(dfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    struct stat st{};
+    if (fstat(dfd, &st) != 0) { close(dfd); return false; }
+
+    DenseRhtNvfp4Header hdr{};
+    if (!pread_exact(dfd, &hdr, sizeof(hdr), 0) || hdr.num_entries == 0u || hdr.num_entries > 4096u) {
+        fprintf(stderr, "qwen4_engine: invalid DENSEW4R1 header in %s\n", path);
+        close(dfd);
+        return false;
+    }
+    std::vector<DenseRhtEntry> entries(hdr.num_entries);
+    if (!pread_exact(dfd, entries.data(), entries.size() * sizeof(DenseRhtEntry), hdr.dir_offset) ||
+        !validate_dense_rht_nvfp4_header(hdr, entries.data(), (uint64_t)st.st_size, eng->cfg.num_layers)) {
+        fprintf(stderr, "qwen4_engine: invalid DENSEW4R1 directory/header CRC in %s\n", path);
+        close(dfd);
+        return false;
+    }
+    const uint64_t payload_bytes = hdr.file_size - hdr.data_offset;
+    {
+        const size_t sn = (size_t)std::min<uint64_t>(4096ull, payload_bytes);
+        std::vector<uint8_t> sbuf(4096u);
+        uint32_t scrc = 0u;
+        if (sn > 0u) {
+            if (!pread_exact(dfd, sbuf.data(), sn, hdr.data_offset)) { close(dfd); return false; }
+            scrc = sidecar_crc32_update(scrc, sbuf.data(), sn);
+            if (!pread_exact(dfd, sbuf.data(), sn, hdr.data_offset + payload_bytes - sn)) { close(dfd); return false; }
+            scrc = sidecar_crc32_update(scrc, sbuf.data(), sn);
+        }
+        if (scrc != hdr.sample_crc32) {
+            fprintf(stderr, "qwen4_engine: DENSEW4R1 sample_crc32 mismatch in %s (got 0x%08x expected 0x%08x)\n",
+                    path, scrc, hdr.sample_crc32);
+            close(dfd);
+            return false;
+        }
+    }
+
+    /* Locked Sprint 32E defaults (overridable via env):
+     *   DECODE_MASK:       0xFE1 = gdn_qkv | sh_gate/up/down | hc_attn/mlp_down/up (L2..L38, uniform across all T<=32)
+     *   PREFILL_MASK:      0x003 = gdn_qkv | gdn_z (shared single WHT-16 1-term quantizer, L10..L38 = 22/28 GDN layers) */
+    uint32_t decode_mask  = 0xFE1u;
+    uint32_t prefill_mask = 0x003u;
+    uint32_t prefill_min_l = 10u;
+    uint32_t prefill_max_l = 0xFFFFFFFFu;
+    uint32_t hc_max_t = MAX_BATCH_SESSIONS;
+    if (const char* dm = std::getenv("SPARKLES_DENSE_RHT_DECODE_MASK"); dm && *dm) {
+        decode_mask = static_cast<uint32_t>(strtoul(dm, nullptr, 0)) & 0xFFFu;
+    }
+    if (const char* pm = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MASK"); pm && *pm) {
+        prefill_mask = static_cast<uint32_t>(strtoul(pm, nullptr, 0)) & 0xFFFu;
+    }
+    if (const char* pml = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_LAYER"); pml && *pml) {
+        prefill_min_l = static_cast<uint32_t>(strtoul(pml, nullptr, 10));
+    }
+    if (const char* px = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MAX_LAYER"); px && *px) {
+        prefill_max_l = static_cast<uint32_t>(strtoul(px, nullptr, 10));
+    }
+    if (const char* hmt = std::getenv("SPARKLES_DENSE_RHT_HC_MAX_T"); hmt && *hmt) {
+        hc_max_t = static_cast<uint32_t>(strtoul(hmt, nullptr, 10));
+    }
+    eng->dense_rht_prefill_min_layer = prefill_min_l;
+    eng->dense_rht_prefill_max_layer = prefill_max_l;
+    eng->dense_rht_hc_max_t          = hc_max_t;
+
+    if (!dev_alloc(eng, &eng->d_dense_rht_payload, payload_bytes, false)) {
+        close(dfd);
+        return false;
+    }
+    eng->dense_rht_weights.assign(hdr.num_layers, std::array<DenseRhtWeightPtrs, 13>{});
+    for (const DenseRhtEntry& e : entries) {
+        if (e.layer_id < hdr.num_layers && e.proj_kind >= 1u && e.proj_kind <= 12u) {
+            eng->dense_rht_weights[e.layer_id][e.proj_kind] =
+                dense_rht_weight_ptrs_from_entry(eng->d_dense_rht_payload, e);
+        }
+    }
+    eng->dense_rht_seed         = hdr.rht_seed;
+    eng->dense_rht_decode_mask  = decode_mask;
+    eng->dense_rht_prefill_mask = prefill_mask;
+    eng->use_dense_rht          = true;
+    enqueue_copy_chunks(copy_jobs, dfd, hdr.data_offset, payload_bytes, eng->d_dense_rht_payload, nullptr);
+    out_fd = dfd;
+    fprintf(stderr, "qwen4_engine: loaded DENSEW4R1 (%.2f MiB, %u entries, seed=0x%08x, decode_mask=0x%03x, prefill_mask=0x%03x) from %s\n",
+            (double)payload_bytes / (1024.0 * 1024.0), hdr.num_entries, hdr.rht_seed,
+            eng->dense_rht_decode_mask, eng->dense_rht_prefill_mask, path);
+    return true;
+}
+
 bool qwen4_convert_ple_to_fp8_file(const char* ple_dir,
                                    const char* out_path,
                                    int32_t ple_layer_id,
@@ -12804,6 +13352,7 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     int prebaked_ple_fd = -1;
     int moe_int3_fd = -1;
     int moe_int3_down_fd = -1;
+    int dense_rht_fd = -1;
     if (ok && (hdr.flags & Q4GB10_HFLAG_PLE_EXTERNAL) && eng->cfg.ple_layer_id >= 0 &&
         !engine_has_ple(eng)) {
         const std::string& ple_bin_path =
@@ -12823,6 +13372,9 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     if (ok && !eng->opts.moe_int3_down_file.empty()) {
         ok = open_and_queue_moe_int3_down(eng, eng->opts.moe_int3_down_file.c_str(), copy_jobs, moe_int3_down_fd);
     }
+    if (ok && !eng->opts.dense_rht_file.empty()) {
+        ok = open_and_queue_dense_rht_nvfp4(eng, eng->opts.dense_rht_file.c_str(), copy_jobs, dense_rht_fd);
+    }
 
     PageCacheGuard cache_guard(eng->opts.evict_pagecache);
     if (ok) {
@@ -12841,6 +13393,10 @@ Qwen4Engine* qwen4_engine_load(const char* model_path,
     if (moe_int3_down_fd >= 0) {
         cache_guard.maybe_evict_file(moe_int3_down_fd);
         close(moe_int3_down_fd);
+    }
+    if (dense_rht_fd >= 0) {
+        cache_guard.maybe_evict_file(dense_rht_fd);
+        close(dense_rht_fd);
     }
     if (eng->ple_disk.is_open()) {
         cache_guard.maybe_evict_file(eng->ple_disk.fd());
@@ -17218,6 +17774,7 @@ bool     qwen4_engine_has_dflash2_nvfp4(const Qwen4Engine* eng) { return qwen4_e
 bool     qwen4_engine_has_dspark16(const Qwen4Engine* eng)      { return eng && eng->dspark16 != nullptr && eng->df_verify_ready; }
 bool     qwen4_engine_has_moe_int3(const Qwen4Engine* eng)      { return eng && eng->use_moe_int3; }
 bool     qwen4_engine_has_moe_int3_down(const Qwen4Engine* eng) { return eng && eng->use_moe_int3_down; }
+bool     qwen4_engine_has_dense_rht(const Qwen4Engine* eng)     { return eng && eng->use_dense_rht; }
 int      qwen4_engine_ple_fmt(const Qwen4Engine* eng)           { return eng ? eng->ple.ple_fmt : 0; }
 bool     qwen4_engine_has_lm_head_pca32(const Qwen4Engine* eng) { return eng && eng->lm_head_pca32.initialized; }
 
@@ -22058,19 +22615,23 @@ static bool run_gdn_block_serving_batch_verify(
     const uint64_t MB_slots = eng->mtp_slot_cap;
     const uint64_t K1_stride = eng->batch_gdn_rec_k1_cap;
 
+    bool rht_qkv_done = false, rht_z_done = false;
+    if (Tv <= MAX_BATCH_SESSIONS) {
+        if (!run_gdn_qkvz_decode_rht(eng, il, gdn, Tv, &rht_qkv_done, &rht_z_done)) return false;
+    }
     const WeightTensor& gdn_qkv_w_mtp = gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, Tv);
     const bool qkv_fp8_ov = (mixed_fp8_ready && gdn_qkv_w_mtp.dtype == Q4GB10_DTYPE_FP8_ROW && !gdn_qkv_w_mtp.diag_scale);
     const bool z_fp8_ov   = (mixed_fp8_ready && gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW && !gdn.in_proj_z.diag_scale);
-    const bool z_reuse_qkv = (!z_fp8_ov && !qkv_fp8_ov &&
+    const bool z_reuse_qkv = (!rht_qkv_done && !z_fp8_ov && !qkv_fp8_ov &&
                               eng->cublas_lt && eng->opts.prefill_mode != 2u && Tv > MAX_BATCH_SESSIONS &&
                               conv_dim <= eng->max_linear_K && v_dim <= eng->max_linear_K &&
                               !gdn_qkv_w_mtp.diag_scale && !gdn.in_proj_z.diag_scale &&
                               gdn_qkv_w_mtp.dtype == Q4GB10_DTYPE_FP8_ROW &&
                               gdn.in_proj_z.dtype   == Q4GB10_DTYPE_FP8_ROW);
-    if (!linear_forward(eng, eng->d_qkv, gdn_qkv_w_mtp, eng->d_mixed, Tv, conv_dim, E, nullptr, false,
+    if (!rht_qkv_done && !linear_forward(eng, eng->d_qkv, gdn_qkv_w_mtp, eng->d_mixed, Tv, conv_dim, E, nullptr, false,
                         qkv_fp8_ov ? eng->d_mixed_fp8 : nullptr,
                         qkv_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
-    if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, Tv, v_dim,    E, nullptr, z_reuse_qkv,
+    if (!rht_z_done   && !linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, Tv, v_dim,    E, nullptr, z_reuse_qkv,
                         z_fp8_ov ? eng->d_mixed_fp8 : nullptr,
                         z_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
     if (gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
@@ -22130,6 +22691,11 @@ static bool run_gdn_block_serving_batch_verify(
         eng->d_lin_o, eng->d_z, gdn.norm, Hv, Dl, Tv, eng->cfg.rms_norm_eps, eng->stream);
     CUDA_CHECK(cudaGetLastError());
 
+    bool rht_o_done = false;
+    if (Tv <= MAX_BATCH_SESSIONS && il < eng->layers.size() && &gdn == &eng->layers[il].gdn && !gdn.out_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_GDN_OUT, eng->d_blk, eng->d_lin_o, Tv, E, v_dim, &rht_o_done)) return false;
+    }
+    if (rht_o_done) return true;
     return linear_forward(eng, eng->d_blk, gdn.out_proj, eng->d_lin_o, Tv, E, v_dim);
 }
 
@@ -22166,7 +22732,11 @@ static bool run_qsa_block_serving_batch_verify(
                                !qsa.q_proj.diag_scale && !qsa.k_proj.diag_scale && !qsa.v_proj.diag_scale &&
                                Tv > MAX_BATCH_SESSIONS && eng->opts.prefill_mode != 2u);
 
-    if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, Tv, 2u * H * D,    E, nullptr, false,
+    bool rht_q_done = false;
+    if (Tv <= MAX_BATCH_SESSIONS && il < eng->layers.size() && &qsa == &eng->layers[il].qsa && !qsa.q_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_Q, eng->d_qg, eng->d_mixed, Tv, 2u * H * D, E, &rht_q_done)) return false;
+    }
+    if (!rht_q_done && !linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, Tv, 2u * H * D,    E, nullptr, false,
                         q_fp8_ov ? eng->d_mixed_fp8 : nullptr, q_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
     if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, Tv, Hkv * D,       E, nullptr, false,
                         k_fp8_ov ? eng->d_mixed_fp8 : nullptr, k_fp8_ov ? eng->d_mixed_fp8_sc : nullptr)) return false;
@@ -22287,6 +22857,11 @@ static bool run_qsa_block_serving_batch_verify(
         }
     }
 
+    bool rht_o_done = false;
+    if (Tv <= MAX_BATCH_SESSIONS && il < eng->layers.size() && &qsa == &eng->layers[il].qsa && !qsa.o_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_O, eng->d_blk, eng->d_attn_o, Tv, E, H * D, &rht_o_done)) return false;
+    }
+    if (rht_o_done) return true;
     return linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, Tv, E, H * D);
 }
 
@@ -23560,8 +24135,12 @@ static bool run_gdn_block_serving_batch_df_verify(
     const uint32_t g  = (uint32_t)eng->gdn_layer_idx[il];
     const uint64_t MB_df = eng->df_batch_cap;
 
-    if (!linear_forward(eng, eng->d_qkv, gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, T), eng->d_mixed, T, conv_dim, E)) return false;
-    if (!linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E)) return false;
+    bool rht_qkv_done = false, rht_z_done = false;
+    if (T <= MAX_BATCH_SESSIONS) {
+        if (!run_gdn_qkvz_decode_rht(eng, il, gdn, T, &rht_qkv_done, &rht_z_done)) return false;
+    }
+    if (!rht_qkv_done && !linear_forward(eng, eng->d_qkv, gdn_qkv_weight_for_t(eng, il, gdn.in_proj_qkv, T), eng->d_mixed, T, conv_dim, E)) return false;
+    if (!rht_z_done   && !linear_forward(eng, eng->d_z,   gdn.in_proj_z,   eng->d_mixed, T, v_dim,    E)) return false;
     if (T <= 32u &&
         gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 &&
         !gdn.in_proj_a.diag_scale && !gdn.in_proj_b.diag_scale && (E & 7u) == 0u) {
@@ -23618,6 +24197,11 @@ static bool run_gdn_block_serving_batch_df_verify(
         eng->d_lin_o, eng->d_z, gdn.norm, Hv, Dl, T, eng->cfg.rms_norm_eps, eng->stream);
     CUDA_CHECK(cudaGetLastError());
 
+    bool rht_o_done = false;
+    if (T <= MAX_BATCH_SESSIONS && il < eng->layers.size() && &gdn == &eng->layers[il].gdn && !gdn.out_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_GDN_OUT, eng->d_blk, eng->d_lin_o, T, E, v_dim, &rht_o_done)) return false;
+    }
+    if (rht_o_done) return true;
     return linear_forward(eng, eng->d_blk, gdn.out_proj, eng->d_lin_o, T, E, v_dim);
 }
 
@@ -23639,7 +24223,11 @@ static bool run_qsa_block_serving_batch_df_verify(
     const bool idx_fp8  = eng->opts.indexer_fp8;
     const uint32_t T    = B * W;
 
-    if (!linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, T, 2u * H * D,    E)) return false;
+    bool rht_q_done = false;
+    if (T <= MAX_BATCH_SESSIONS && il < eng->layers.size() && &qsa == &eng->layers[il].qsa && !qsa.q_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_Q, eng->d_qg, eng->d_mixed, T, 2u * H * D, E, &rht_q_done)) return false;
+    }
+    if (!rht_q_done && !linear_forward(eng, eng->d_qg,  qsa.q_proj,        eng->d_mixed, T, 2u * H * D,    E)) return false;
     if (!linear_forward(eng, eng->d_kp,  qsa.k_proj,        eng->d_mixed, T, Hkv * D,       E)) return false;
     if (!linear_forward(eng, eng->d_vp,  qsa.v_proj,        eng->d_mixed, T, Hkv * D,       E)) return false;
     if (!linear_forward(eng, eng->d_iqk, qsa.index_qk_proj, eng->d_mixed, T, (Hi + 1u) * Di, E)) return false;
@@ -23701,6 +24289,11 @@ static bool run_qsa_block_serving_batch_df_verify(
         }
     }
 
+    bool rht_o_done = false;
+    if (T <= MAX_BATCH_SESSIONS && il < eng->layers.size() && &qsa == &eng->layers[il].qsa && !qsa.o_proj.diag_scale) {
+        if (!run_dense_rht_linear_decode(eng, il, DENSE_RHT_QSA_O, eng->d_blk, eng->d_attn_o, T, E, H * D, &rht_o_done)) return false;
+    }
+    if (rht_o_done) return true;
     return linear_forward(eng, eng->d_blk, qsa.o_proj, eng->d_attn_o, T, E, H * D);
 }
 

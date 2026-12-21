@@ -93,13 +93,14 @@ public:
 
     std::vector<HealthField> extra_health_fields() const override {
         std::vector<HealthField> fields;
-        fields.reserve(23u);
+        fields.reserve(24u);
         fields.push_back(HealthField::make_bool("kv_fp8", qwen4_engine_is_kv_fp8(eng_)));
         fields.push_back(HealthField::make_bool("kv_nvfp4", qwen4_engine_is_kv_nvfp4(eng_)));
         fields.push_back(HealthField::make_bool("ple_disk", qwen4_engine_is_ple_disk(eng_)));
         fields.push_back(HealthField::make_u64("ple_fmt", (uint64_t)qwen4_engine_ple_fmt(eng_)));
         fields.push_back(HealthField::make_bool("moe_int3", qwen4_engine_has_moe_int3(eng_)));
         fields.push_back(HealthField::make_bool("moe_int3_down", qwen4_engine_has_moe_int3_down(eng_)));
+        fields.push_back(HealthField::make_bool("dense_rht_nvfp4", qwen4_engine_has_dense_rht(eng_)));
         fields.push_back(HealthField::make_bool("dflash2", qwen4_engine_has_dflash2(eng_)));
         fields.push_back(HealthField::make_bool("dspark16", qwen4_engine_has_dspark16(eng_)));
         fields.push_back(HealthField::make_bool("lm_head_pca32", qwen4_engine_has_lm_head_pca32(eng_)));
@@ -580,6 +581,15 @@ static std::string discover_moe_int3_down_file(const std::string& model_path) {
     return {};
 }
 
+static std::string discover_dense_rht_file(const std::string& model_path) {
+    if (!model_path.empty()) {
+        const std::string cand = parent_dir_of(model_path) + "/qwen4_dense_rht_nvfp4.bin";
+        if (path_is_file(cand)) return cand;
+    }
+    if (path_is_file("models/qwen4_dense_rht_nvfp4.bin")) return "models/qwen4_dense_rht_nvfp4.bin";
+    return {};
+}
+
 static std::string discover_lm_pca32_file(const std::string& model_path) {
     if (!model_path.empty()) {
         const std::string cand = parent_dir_of(model_path) + "/qwen4_lm_pca32.bin";
@@ -682,6 +692,7 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
     bool no_ple_q4         = false;
     bool no_moe_int3       = false;
     bool no_moe_int3_down  = false;
+    bool no_dense_rht      = false;
     bool no_vision         = false;
     bool suffix_explicit   = false;
     for (size_t i = 0u; i < args.size(); ++i) {
@@ -722,6 +733,12 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
         } else if (a == "--no-moe-int3-down") {
             out.opts.moe_int3_down_file.clear();
             no_moe_int3_down = true;
+        } else if (a == "--dense-rht-file") {
+            if (!need(a, out.opts.dense_rht_file)) return false;
+            no_dense_rht = false;
+        } else if (a == "--no-dense-rht") {
+            out.opts.dense_rht_file.clear();
+            no_dense_rht = true;
         } else if (a == "--lm-pca32-file") {
             if (!need(a, out.opts.lm_pca32_file)) return false;
         } else if (a == "--think-topk-mode") {
@@ -888,6 +905,9 @@ static bool parse_qwen4_backend_args(const CommonLoadOptions& common,
     if (!no_moe_int3_down && out.opts.moe_int3_down_file.empty() && env_flag_enabled("SPARKLES_MOE_INT3_DOWN", true)) {
         out.opts.moe_int3_down_file = discover_moe_int3_down_file(common.model_path);
     }
+    if (!no_dense_rht && out.opts.dense_rht_file.empty() && env_flag_enabled("SPARKLES_DENSE_RHT", true)) {
+        out.opts.dense_rht_file = discover_dense_rht_file(common.model_path);
+    }
     if (out.opts.lm_pca32_file.empty() && env_flag_enabled("SPARKLES_LM_HEAD_PCA32", false)) {
         out.opts.lm_pca32_file = discover_lm_pca32_file(common.model_path);
     }
@@ -961,6 +981,8 @@ public:
             "  --no-moe-int3                Disable automatic qwen4_moe_int3_gu.bin discovery\n"
             "  --moe-int3-down-file <path>  Dual-resident INT3 g128 MoE down sidecar (MOEI3DN1, decode/verify only)\n"
             "  --no-moe-int3-down           Disable automatic qwen4_moe_int3_down.bin discovery\n"
+            "  --dense-rht-file <path>      Dual-resident B16-RHT + H2-GPTQ NVFP4 dense sidecar (DENSEW4R1)\n"
+            "  --no-dense-rht               Disable automatic qwen4_dense_rht_nvfp4.bin discovery\n"
             "  --lm-pca32-file <path>       Opt-in PCA-32 L2 exact-certificate greedy lm_head sidecar (LMPCA321)\n"
             "  --think-topk-mode <0|1|2>    <think> MoE Top-12 routing mode (0=off, 1=eq4_12, 2=renorm_12)\n"
             "  --dspark16-dir <dir>         Q4-DSpark-16 block-16 drafter dir (auto-detected via --dflash2 too)\n"
