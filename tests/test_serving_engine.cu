@@ -648,6 +648,9 @@ static void test_continuous_batching_isolation() {
     const uint32_t V = 256u;
     SyntheticModel sm;
     sm.build(V, 64u, false);
+    /* Test 3 sets ignore_eos=true on all scheduler requests; disable synthetic EOS on ref too so random V=256 argmax never stops early (ple_eos_id stays intact). */
+    sm.cfg.eos_token_id_0 = -1;
+    sm.cfg.eos_token_id_1 = -1;
 
     std::mt19937 rng(9999u);
     std::uniform_int_distribution<int32_t> tdist(0, (int32_t)(V - 4u));

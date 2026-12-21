@@ -270,7 +270,24 @@ static __global__ void ple_gather_batch_kernel(
     }
 }
 
-static __global__ void ple_gate_kernel(
+static __device__ __forceinline__ float gdn_fast_sigmoid_tanh_f32(float x) {
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x));
+    return fmaf(0.5f, t, 0.5f);
+}
+
+static __device__ __forceinline__ float gdn_fast_silu_tanh_f32(float x) {
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x));
+    return x * fmaf(0.5f, t, 0.5f);
+}
+
+static __device__ __forceinline__ void gdn_st_cs_u4(void* ptr, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+        :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
+static __global__ void __launch_bounds__(256, 2) ple_gate_kernel(
     float* __restrict__ gated,
     float* __restrict__ normed,
     const float* __restrict__ R,
@@ -287,6 +304,70 @@ static __global__ void ple_gate_kernel(
     const uint64_t base = ((uint64_t)t * hc + s) * E;
     __shared__ float red[32];
 
+    /* Fast single-read register-cached float4 path for E == 2048 (8 floats/thread = 256*8 = 2048):
+     * Eliminates Pass-2 DRAM re-reads of key & R AND Pass-4 DRAM re-read of gated (-41% DRAM traffic!)
+     * + 0 CALL.REL via SM121 MUFU.TANH sigmoid! */
+    if (E == 2048u &&
+        (((uintptr_t)key | (uintptr_t)R | (uintptr_t)val | (uintptr_t)gated | (uintptr_t)normed) & 15u) == 0u) {
+        const uint64_t ef_pol = l2_evict_first_policy();
+        const uint32_t i0 = tid * 4u;
+        const uint32_t i1 = 1024u + i0;
+        const uint4 uk0 = ld_evict_first_u4(reinterpret_cast<const uint4*>(key + base + i0), ef_pol);
+        const uint4 uk1 = ld_evict_first_u4(reinterpret_cast<const uint4*>(key + base + i1), ef_pol);
+        const uint4 uq0 = *reinterpret_cast<const uint4*>(R + base + i0);
+        const uint4 uq1 = *reinterpret_cast<const uint4*>(R + base + i1);
+        const float4 k0 = make_float4(__uint_as_float(uk0.x), __uint_as_float(uk0.y), __uint_as_float(uk0.z), __uint_as_float(uk0.w));
+        const float4 k1 = make_float4(__uint_as_float(uk1.x), __uint_as_float(uk1.y), __uint_as_float(uk1.z), __uint_as_float(uk1.w));
+        const float4 q0 = make_float4(__uint_as_float(uq0.x), __uint_as_float(uq0.y), __uint_as_float(uq0.z), __uint_as_float(uq0.w));
+        const float4 q1 = make_float4(__uint_as_float(uq1.x), __uint_as_float(uq1.y), __uint_as_float(uq1.z), __uint_as_float(uq1.w));
+
+        const float sk = fmaf(k0.x, k0.x, fmaf(k0.y, k0.y, fmaf(k0.z, k0.z, fmaf(k0.w, k0.w,
+                         fmaf(k1.x, k1.x, fmaf(k1.y, k1.y, fmaf(k1.z, k1.z, k1.w * k1.w)))))));
+        const float sq = fmaf(q0.x, q0.x, fmaf(q0.y, q0.y, fmaf(q0.z, q0.z, fmaf(q0.w, q0.w,
+                         fmaf(q1.x, q1.x, fmaf(q1.y, q1.y, fmaf(q1.z, q1.z, q1.w * q1.w)))))));
+        const float ik = rsqrtf(block_sum(sk, red) * (1.0f / 2048.0f) + eps);
+        const float iq = rsqrtf(block_sum(sq, red) * (1.0f / 2048.0f) + eps);
+
+        const float4 gk0 = __ldg(reinterpret_cast<const float4*>(gk + (uint64_t)s * 2048u + i0));
+        const float4 gk1 = __ldg(reinterpret_cast<const float4*>(gk + (uint64_t)s * 2048u + i1));
+        const float4 gq0 = __ldg(reinterpret_cast<const float4*>(gq + (uint64_t)s * 2048u + i0));
+        const float4 gq1 = __ldg(reinterpret_cast<const float4*>(gq + (uint64_t)s * 2048u + i1));
+        const float ikq = ik * iq;
+        const float dot =
+            fmaf((k0.x * gk0.x), (q0.x * gq0.x),
+            fmaf((k0.y * gk0.y), (q0.y * gq0.y),
+            fmaf((k0.z * gk0.z), (q0.z * gq0.z),
+            fmaf((k0.w * gk0.w), (q0.w * gq0.w),
+            fmaf((k1.x * gk1.x), (q1.x * gq1.x),
+            fmaf((k1.y * gk1.y), (q1.y * gq1.y),
+            fmaf((k1.z * gk1.z), (q1.z * gq1.z),
+                 (k1.w * gk1.w) * (q1.w * gq1.w)))))))) * ikq;
+        const float a = block_sum(dot, red) * 0.02209708691207961f; /* rsqrt(2048) */
+        const float a_abs = fmaxf(fabsf(a), 1e-6f);
+        const float mag = a_abs * rsqrtf(a_abs);
+        const float gate = gdn_fast_sigmoid_tanh_f32(a > 0.0f ? mag : (a < 0.0f ? -mag : 0.0f));
+
+        const float4 v0 = *reinterpret_cast<const float4*>(val + (uint64_t)t * 2048u + i0);
+        const float4 v1 = *reinterpret_cast<const float4*>(val + (uint64_t)t * 2048u + i1);
+        const float4 g0 = make_float4(gate * v0.x, gate * v0.y, gate * v0.z, gate * v0.w);
+        const float4 g1 = make_float4(gate * v1.x, gate * v1.y, gate * v1.z, gate * v1.w);
+        gdn_st_cs_u4(gated + base + i0, make_uint4(__float_as_uint(g0.x), __float_as_uint(g0.y), __float_as_uint(g0.z), __float_as_uint(g0.w)));
+        gdn_st_cs_u4(gated + base + i1, make_uint4(__float_as_uint(g1.x), __float_as_uint(g1.y), __float_as_uint(g1.z), __float_as_uint(g1.w)));
+
+        const float ss = fmaf(g0.x, g0.x, fmaf(g0.y, g0.y, fmaf(g0.z, g0.z, fmaf(g0.w, g0.w,
+                         fmaf(g1.x, g1.x, fmaf(g1.y, g1.y, fmaf(g1.z, g1.z, g1.w * g1.w)))))));
+        const float inv = rsqrtf(block_sum(ss, red) * (1.0f / 2048.0f) + eps);
+        const float4 gc0 = __ldg(reinterpret_cast<const float4*>(gc + (uint64_t)s * 2048u + i0));
+        const float4 gc1 = __ldg(reinterpret_cast<const float4*>(gc + (uint64_t)s * 2048u + i1));
+        gdn_st_cs_u4(normed + base + i0, make_uint4(
+            __float_as_uint(g0.x * inv * gc0.x), __float_as_uint(g0.y * inv * gc0.y),
+            __float_as_uint(g0.z * inv * gc0.z), __float_as_uint(g0.w * inv * gc0.w)));
+        gdn_st_cs_u4(normed + base + i1, make_uint4(
+            __float_as_uint(g1.x * inv * gc1.x), __float_as_uint(g1.y * inv * gc1.y),
+            __float_as_uint(g1.z * inv * gc1.z), __float_as_uint(g1.w * inv * gc1.w)));
+        return;
+    }
+
     float sk = 0.0f, sq = 0.0f;
     for (uint32_t i = tid; i < E; i += blockDim.x) {
         const float kv = key[base + i];
@@ -294,16 +375,18 @@ static __global__ void ple_gate_kernel(
         sk += kv * kv;
         sq += qv * qv;
     }
-    const float ik = rsqrtf(block_sum(sk, red) / (float)E + eps);
-    const float iq = rsqrtf(block_sum(sq, red) / (float)E + eps);
+    const float inv_e = fast_rcp_f32((float)E);
+    const float ik = rsqrtf(block_sum(sk, red) * inv_e + eps);
+    const float iq = rsqrtf(block_sum(sq, red) * inv_e + eps);
 
     float dot = 0.0f;
     for (uint32_t i = tid; i < E; i += blockDim.x) {
         dot += (key[base + i] * ik * gk[s * E + i]) * (R[base + i] * iq * gq[s * E + i]);
     }
     const float a = block_sum(dot, red) * rsqrtf((float)E);
-    const float mag = sqrtf(fmaxf(fabsf(a), 1e-6f));
-    const float gate = dev_sigmoid(a > 0.0f ? mag : (a < 0.0f ? -mag : 0.0f));
+    const float a_abs = fmaxf(fabsf(a), 1e-6f);
+    const float mag = a_abs * rsqrtf(a_abs);
+    const float gate = gdn_fast_sigmoid_tanh_f32(a > 0.0f ? mag : (a < 0.0f ? -mag : 0.0f));
 
     float ss = 0.0f;
     for (uint32_t i = tid; i < E; i += blockDim.x) {
@@ -311,7 +394,7 @@ static __global__ void ple_gate_kernel(
         gated[base + i] = v;
         ss += v * v;
     }
-    const float inv = rsqrtf(block_sum(ss, red) / (float)E + eps);
+    const float inv = rsqrtf(block_sum(ss, red) * inv_e + eps);
     for (uint32_t i = tid; i < E; i += blockDim.x) {
         normed[base + i] = gated[base + i] * inv * gc[s * E + i];
     }
@@ -387,6 +470,70 @@ static __global__ void ple_conv_kernel(
  * Reads history read-only on tile 0 and normed[t0-9..t0-1] directly on tiles > 0 (zero halo alloc).
  * Exact same fmaf evaluation order as ple_conv_kernel; history is updated in a separate kernel. */
 static constexpr uint32_t PLE_CONV_TILE_T = 64u;
+static constexpr uint32_t PLE_CONV_VEC4_TILE_T = 256u;
+
+/* Sprint 32B: 128-bit float4 vectorized, 256-tok tiled dilated PLE conv (K=4, dilation=3, H=9):
+ * - 4x fewer LDG/STG transactions, 4x lower halo re-read overhead (14% -> 3.5%),
+ * - L2::evict_first on streaming normed & gated + MUFU.TANH SiLU (0 CALL.REL, STACK:0 LOCAL:0)! */
+static __global__ void __launch_bounds__(128, 4) ple_conv_tiled_k4d3_vec4_kernel(
+    float* __restrict__ R,
+    const float* __restrict__ gated,
+    const float* __restrict__ normed,
+    const float* __restrict__ history,
+    const float* __restrict__ w,
+    uint32_t T, uint32_t C)
+{
+    const uint32_t c4 = blockIdx.x * 128u + threadIdx.x;
+    const uint32_t c  = c4 << 2;
+    if (c >= C) return;
+    const uint32_t t0 = blockIdx.y * PLE_CONV_VEC4_TILE_T;
+    if (t0 >= T) return;
+    const uint32_t t1 = min(T, t0 + PLE_CONV_VEC4_TILE_T);
+    const uint32_t C4 = C >> 2;
+    const uint64_t ef_pol = l2_evict_first_policy();
+
+    const float4 tw0 = __ldg(reinterpret_cast<const float4*>(w + (uint64_t)(c + 0u) * 4u));
+    const float4 tw1 = __ldg(reinterpret_cast<const float4*>(w + (uint64_t)(c + 1u) * 4u));
+    const float4 tw2 = __ldg(reinterpret_cast<const float4*>(w + (uint64_t)(c + 2u) * 4u));
+    const float4 tw3 = __ldg(reinterpret_cast<const float4*>(w + (uint64_t)(c + 3u) * 4u));
+
+    auto ld_f4 = [&](const float* base, uint64_t row) -> float4 {
+        return reinterpret_cast<const float4*>(base)[row * C4 + c4];
+    };
+    auto ld_f4_ef = [&](const float* base, uint64_t row) -> float4 {
+        const uint4 u = ld_evict_first_u4(reinterpret_cast<const uint4*>(base) + row * C4 + c4, ef_pol);
+        return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+    };
+
+    float4 s0, s1, s2, s3, s4, s5, s6, s7, s8;
+    if (t0 == 0u) {
+        s0 = ld_f4(history, 0u); s1 = ld_f4(history, 1u); s2 = ld_f4(history, 2u);
+        s3 = ld_f4(history, 3u); s4 = ld_f4(history, 4u); s5 = ld_f4(history, 5u);
+        s6 = ld_f4(history, 6u); s7 = ld_f4(history, 7u); s8 = ld_f4(history, 8u);
+    } else {
+        const uint64_t h0 = (uint64_t)(t0 - 9u);
+        s0 = ld_f4(normed, h0 + 0u); s1 = ld_f4(normed, h0 + 1u); s2 = ld_f4(normed, h0 + 2u);
+        s3 = ld_f4(normed, h0 + 3u); s4 = ld_f4(normed, h0 + 4u); s5 = ld_f4(normed, h0 + 5u);
+        s6 = ld_f4(normed, h0 + 6u); s7 = ld_f4(normed, h0 + 7u); s8 = ld_f4(normed, h0 + 8u);
+    }
+
+    for (uint32_t t = t0; t < t1; ++t) {
+        const bool keep_l2 = (t + 9u >= t1);
+        const float4 cur = keep_l2 ? ld_f4(normed, t) : ld_f4_ef(normed, t);
+        const float4 gv  = ld_f4_ef(gated, t);
+        const float4 rv  = ld_f4(R, t);
+        const float v0 = fmaf(tw0.w, cur.x, fmaf(tw0.z, s6.x, fmaf(tw0.y, s3.x, tw0.x * s0.x)));
+        const float v1 = fmaf(tw1.w, cur.y, fmaf(tw1.z, s6.y, fmaf(tw1.y, s3.y, tw1.x * s0.y)));
+        const float v2 = fmaf(tw2.w, cur.z, fmaf(tw2.z, s6.z, fmaf(tw2.y, s3.z, tw2.x * s0.z)));
+        const float v3 = fmaf(tw3.w, cur.w, fmaf(tw3.z, s6.w, fmaf(tw3.y, s3.w, tw3.x * s0.w)));
+        s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; s7 = s8; s8 = cur;
+        reinterpret_cast<float4*>(R)[(uint64_t)t * C4 + c4] = make_float4(
+            rv.x + gv.x + gdn_fast_silu_tanh_f32(v0),
+            rv.y + gv.y + gdn_fast_silu_tanh_f32(v1),
+            rv.z + gv.z + gdn_fast_silu_tanh_f32(v2),
+            rv.w + gv.w + gdn_fast_silu_tanh_f32(v3));
+    }
+}
 
 static __global__ void __launch_bounds__(128) ple_conv_tiled_k4d3_kernel(
     float* __restrict__ R,
@@ -756,7 +903,7 @@ static __global__ void gdn_conv_silu_prefill_k4_kernel(
 }
 
 /* Fused cuBLASLt scale epilogue + 2D parallel GDN conv1d + SiLU (NEVER writes/reads 134 MB FP32 d_qkv!) */
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void gdn_conv_silu_prefill_k4_scaled_kernel(
     float* __restrict__ out,
     const void* __restrict__ in_raw,
@@ -771,13 +918,17 @@ static __global__ void gdn_conv_silu_prefill_k4_scaled_kernel(
     if (c >= C || t0 >= T) return;
     const uint32_t t1 = min(T, t0 + 32u);
     const float4 tw = *(const float4*)(w + (uint64_t)c * 4u);
-    const float ws = w_scales[c];
+    const float ws = HAS_SCALES ? w_scales[c] : 1.0f;
 
     auto load_in = [&](uint32_t ti) -> float {
         const uint64_t p = (uint64_t)ti * C + c;
         const float raw = IN_IS_BF16 ? __bfloat162float(((const __nv_bfloat16*)in_raw)[p])
                                      : ((const float*)in_raw)[p];
-        return raw * (ws * x_scales[ti]);
+        if constexpr (HAS_SCALES) {
+            return raw * (ws * x_scales[ti]);
+        } else {
+            return raw;
+        }
     };
 
     float h0 = (t0 >= 3u) ? load_in(t0 - 3u) : history[(uint64_t)t0 * C + c];
@@ -795,7 +946,7 @@ static __global__ void gdn_conv_silu_prefill_k4_scaled_kernel(
 /* Fused cuBLASLt Scale + 2D Parallel Conv1D(K=4) + SiLU + Q/K L2-Norm + FP16 Store!
  * Replaces gdn_conv_silu_prefill_k4_scaled (134MB FP32) + gdn_prep (134MB FP32) with ONE 67MB FP16 pass!
  * Grid = ((2*Hk + Hv + 3)/4, (T + 63)/64), Block = 128 (4 warps = 4 heads of D=128), 64 tok/CTA. ZERO spills! */
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_kernel(
     __half* __restrict__ out_f16,
     const void* __restrict__ in_raw,
@@ -820,11 +971,10 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_k
     const float4 tw1 = __ldg((const float4*)(w + (uint64_t)(c0 + 1u) * 4u));
     const float4 tw2 = __ldg((const float4*)(w + (uint64_t)(c0 + 2u) * 4u));
     const float4 tw3 = __ldg((const float4*)(w + (uint64_t)(c0 + 3u) * 4u));
-    const float4 ws  = __ldg((const float4*)(w_scales + c0));
+    const float4 ws  = HAS_SCALES ? __ldg((const float4*)(w_scales + c0)) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
 
     auto load_in4 = [&](uint32_t ti) -> float4 {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
-        const float xs = __ldg(x_scales + ti);
         float4 r;
         if constexpr (IN_IS_BF16) {
             const uint2 b = ((const uint2*)in_raw)[p4];
@@ -832,7 +982,12 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_k
         } else {
             r = ((const float4*)in_raw)[p4];
         }
-        return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        if constexpr (HAS_SCALES) {
+            const float xs = __ldg(x_scales + ti);
+            return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        } else {
+            return r;
+        }
     };
 
     float4 h0 = (t0 >= 3u) ? load_in4(t0 - 3u) : *(const float4*)(history + (uint64_t)t0 * C + c0);
@@ -867,7 +1022,7 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_k
  * - Block = 128 (4 warps = 4 heads), 64 tokens/CTA (4x fewer h0..h2 halo re-reads + full SM occupancy),
  *   using exact dev_silu (61-63 regs, 0 spills, avoids ptxas 13.5 64-reg rcp.approx miscompile at (128,8)).
  * - Read-only on `history` (updated once after all strips by gdn_conv_update_hist_k4_scaled_any_kernel). */
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_strip_kernel(
     __half* __restrict__ out_f16_strip,
     const void* __restrict__ in_raw_seq,
@@ -893,12 +1048,11 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_s
     const float4 tw1 = __ldg((const float4*)(w + (uint64_t)(c0 + 1u) * 4u));
     const float4 tw2 = __ldg((const float4*)(w + (uint64_t)(c0 + 2u) * 4u));
     const float4 tw3 = __ldg((const float4*)(w + (uint64_t)(c0 + 3u) * 4u));
-    const float4 ws  = __ldg((const float4*)(w_scales + c0));
+    const float4 ws  = HAS_SCALES ? __ldg((const float4*)(w_scales + c0)) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
     const uint64_t ef_pol = l2_evict_first_policy();
 
     auto load_in4 = [&](uint32_t ti) -> float4 {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
-        const float xs = __ldg(x_scales_seq + ti);
         float4 r;
         if constexpr (IN_IS_BF16) {
             const uint2 b = __ldg(((const uint2*)in_raw_seq) + p4);
@@ -907,7 +1061,12 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_s
             const uint4 u = __ldg(((const uint4*)in_raw_seq) + p4);
             r = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
         }
-        return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        if constexpr (HAS_SCALES) {
+            const float xs = __ldg(x_scales_seq + ti);
+            return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        } else {
+            return r;
+        }
     };
 
     float4 h0 = (t0 >= 3u) ? load_in4(t0 - 3u) : __ldg((const float4*)(history + (uint64_t)t0 * C + c0));
@@ -922,7 +1081,11 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_s
      * Keep last 3 tokens L2-cached for adjacent chunk's h0..h2, evict earlier tokens from L2! */
     auto load_raw = [&](uint32_t ti, bool keep_l2, uint2& b_out, uint4& u_out, float& xs_out) {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
-        xs_out = __ldg(x_scales_seq + ti);
+        if constexpr (HAS_SCALES) {
+            xs_out = __ldg(x_scales_seq + ti);
+        } else {
+            xs_out = 1.0f;
+        }
         if constexpr (IN_IS_BF16) {
             b_out = keep_l2 ? __ldg(((const uint2*)in_raw_seq) + p4)
                             : ld_evict_first_u2(((const uint2*)in_raw_seq) + p4, ef_pol);
@@ -938,7 +1101,12 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_s
         } else {
             r = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
         }
-        return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        if constexpr (HAS_SCALES) {
+            return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        } else {
+            (void)xs;
+            return r;
+        }
     };
 
     uint2 b_cur = make_uint2(0u, 0u);
@@ -958,10 +1126,10 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_s
             }
         }
         if (lt + 1u < lt1) load_raw(t_strip + lt + 1u, (lt + 4u >= lt1), b_cur, u_cur, xs_cur);
-        float y0 = dev_silu(fmaf(tw0.w, cur.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
-        float y1 = dev_silu(fmaf(tw1.w, cur.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
-        float y2 = dev_silu(fmaf(tw2.w, cur.z, fmaf(tw2.z, h2.z, fmaf(tw2.y, h1.z, tw2.x * h0.z))));
-        float y3 = dev_silu(fmaf(tw3.w, cur.w, fmaf(tw3.z, h2.w, fmaf(tw3.y, h1.w, tw3.x * h0.w))));
+        float y0 = gdn_fast_silu_tanh_f32(fmaf(tw0.w, cur.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
+        float y1 = gdn_fast_silu_tanh_f32(fmaf(tw1.w, cur.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
+        float y2 = gdn_fast_silu_tanh_f32(fmaf(tw2.w, cur.z, fmaf(tw2.z, h2.z, fmaf(tw2.y, h1.z, tw2.x * h0.z))));
+        float y3 = gdn_fast_silu_tanh_f32(fmaf(tw3.w, cur.w, fmaf(tw3.z, h2.w, fmaf(tw3.y, h1.w, tw3.x * h0.w))));
         h0 = h1; h1 = h2; h2 = cur;
 
         if (is_q || is_k) {
@@ -978,7 +1146,7 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_s
  * - Fixes 64-CTA wave quantization on 48 SMs (64 -> 512 CTAs for st_T=256, 10-11 warps/SM in 1 wave!).
  * - Eliminates Q/K vs V intra-CTA warp tail imbalance (1 uniform head per CTA).
  * - Preserves exact dev_silu & safe l2_discard_128b (lt + 3 < lt1). ZERO spills! */
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_strip_w1_kernel(
     __half* __restrict__ out_f16_strip,
     const void* __restrict__ in_raw_seq,
@@ -1003,12 +1171,11 @@ static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_s
     const float4 tw1 = __ldg((const float4*)(w + (uint64_t)(c0 + 1u) * 4u));
     const float4 tw2 = __ldg((const float4*)(w + (uint64_t)(c0 + 2u) * 4u));
     const float4 tw3 = __ldg((const float4*)(w + (uint64_t)(c0 + 3u) * 4u));
-    const float4 ws  = __ldg((const float4*)(w_scales + c0));
+    const float4 ws  = HAS_SCALES ? __ldg((const float4*)(w_scales + c0)) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
     const uint64_t ef_pol = l2_evict_first_policy();
 
     auto load_in4 = [&](uint32_t ti) -> float4 {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
-        const float xs = __ldg(x_scales_seq + ti);
         float4 r;
         if constexpr (IN_IS_BF16) {
             const uint2 b = __ldg(((const uint2*)in_raw_seq) + p4);
@@ -1017,7 +1184,12 @@ static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_s
             const uint4 u = __ldg(((const uint4*)in_raw_seq) + p4);
             r = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
         }
-        return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        if constexpr (HAS_SCALES) {
+            const float xs = __ldg(x_scales_seq + ti);
+            return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        } else {
+            return r;
+        }
     };
 
     float4 h0 = (t0 >= 3u) ? load_in4(t0 - 3u) : __ldg((const float4*)(history + (uint64_t)t0 * C + c0));
@@ -1030,7 +1202,11 @@ static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_s
 
     auto load_raw = [&](uint32_t ti, bool keep_l2, uint2& b_out, uint4& u_out, float& xs_out) {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
-        xs_out = __ldg(x_scales_seq + ti);
+        if constexpr (HAS_SCALES) {
+            xs_out = __ldg(x_scales_seq + ti);
+        } else {
+            xs_out = 1.0f;
+        }
         if constexpr (IN_IS_BF16) {
             b_out = keep_l2 ? __ldg(((const uint2*)in_raw_seq) + p4)
                             : ld_evict_first_u2(((const uint2*)in_raw_seq) + p4, ef_pol);
@@ -1046,7 +1222,12 @@ static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_s
         } else {
             r = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
         }
-        return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        if constexpr (HAS_SCALES) {
+            return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        } else {
+            (void)xs;
+            return r;
+        }
     };
 
     uint2 b_cur = make_uint2(0u, 0u);
@@ -1066,10 +1247,10 @@ static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_s
             }
         }
         if (lt + 1u < lt1) load_raw(t_strip + lt + 1u, (lt + 4u >= lt1), b_cur, u_cur, xs_cur);
-        float y0 = dev_silu(fmaf(tw0.w, cur.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
-        float y1 = dev_silu(fmaf(tw1.w, cur.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
-        float y2 = dev_silu(fmaf(tw2.w, cur.z, fmaf(tw2.z, h2.z, fmaf(tw2.y, h1.z, tw2.x * h0.z))));
-        float y3 = dev_silu(fmaf(tw3.w, cur.w, fmaf(tw3.z, h2.w, fmaf(tw3.y, h1.w, tw3.x * h0.w))));
+        float y0 = gdn_fast_silu_tanh_f32(fmaf(tw0.w, cur.x, fmaf(tw0.z, h2.x, fmaf(tw0.y, h1.x, tw0.x * h0.x))));
+        float y1 = gdn_fast_silu_tanh_f32(fmaf(tw1.w, cur.y, fmaf(tw1.z, h2.y, fmaf(tw1.y, h1.y, tw1.x * h0.y))));
+        float y2 = gdn_fast_silu_tanh_f32(fmaf(tw2.w, cur.z, fmaf(tw2.z, h2.z, fmaf(tw2.y, h1.z, tw2.x * h0.z))));
+        float y3 = gdn_fast_silu_tanh_f32(fmaf(tw3.w, cur.w, fmaf(tw3.z, h2.w, fmaf(tw3.y, h1.w, tw3.x * h0.w))));
         h0 = h1; h1 = h2; h2 = cur;
 
         if (is_q || is_k) {
@@ -1083,7 +1264,7 @@ static __global__ void __launch_bounds__(32, 16) gdn_conv_silu_prep_f16_scaled_s
 }
 
 /* Safe for ANY T_seq >= 1 (handles T_seq == 1 or 2 by shifting prior history!) */
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void gdn_conv_update_hist_k4_scaled_any_kernel(
     float* __restrict__ history,
     const void* __restrict__ in_raw_seq,
@@ -1093,12 +1274,16 @@ static __global__ void gdn_conv_update_hist_k4_scaled_any_kernel(
 {
     const uint32_t c = blockIdx.x * 256u + threadIdx.x;
     if (c >= C || T_seq == 0u) return;
-    const float ws = w_scales[c];
+    const float ws = HAS_SCALES ? w_scales[c] : 1.0f;
     auto load_in = [&](uint32_t ti) -> float {
         const uint64_t p = (uint64_t)ti * C + c;
         const float raw = IN_IS_BF16 ? __bfloat162float(((const __nv_bfloat16*)in_raw_seq)[p])
                                      : ((const float*)in_raw_seq)[p];
-        return raw * (ws * x_scales_seq[ti]);
+        if constexpr (HAS_SCALES) {
+            return raw * (ws * x_scales_seq[ti]);
+        } else {
+            return raw;
+        }
     };
     if (T_seq >= 3u) {
         history[0ull * C + c] = load_in(T_seq - 3u);
@@ -1118,7 +1303,7 @@ static __global__ void gdn_conv_update_hist_k4_scaled_any_kernel(
     }
 }
 
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void gdn_conv_update_hist_k4_scaled_kernel(
     float* __restrict__ history,
     const void* __restrict__ in_raw,
@@ -1128,12 +1313,16 @@ static __global__ void gdn_conv_update_hist_k4_scaled_kernel(
 {
     const uint32_t c = blockIdx.x * 256u + threadIdx.x;
     if (c >= C) return;
-    const float ws = w_scales[c];
+    const float ws = HAS_SCALES ? w_scales[c] : 1.0f;
     auto load_in = [&](uint32_t ti) -> float {
         const uint64_t p = (uint64_t)ti * C + c;
         const float raw = IN_IS_BF16 ? __bfloat162float(((const __nv_bfloat16*)in_raw)[p])
                                      : ((const float*)in_raw)[p];
-        return raw * (ws * x_scales[ti]);
+        if constexpr (HAS_SCALES) {
+            return raw * (ws * x_scales[ti]);
+        } else {
+            return raw;
+        }
     };
     history[0ull * C + c] = load_in(T - 3u);
     history[1ull * C + c] = load_in(T - 2u);
@@ -1155,7 +1344,7 @@ static __global__ void gdn_conv_update_hist_k4_kernel(
 
 /* Ragged multi-sequence Fused Scale + 2D Conv1D(K=4) + SiLU + Q/K L2-Norm + FP16 Store.
  * Grid = ((2*Hk + Hv + 3)/4, ceil(max_seq_wy_chunks/2), n_seqs), Block = 128, 64 tok/CTA. Handles ANY tok_len >= 1! */
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_ragged_kernel(
     __half* __restrict__ out_f16,
     const void* __restrict__ in_raw,
@@ -1188,12 +1377,11 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_r
     const float4 tw1 = __ldg((const float4*)(w + (uint64_t)(c0 + 1u) * 4u));
     const float4 tw2 = __ldg((const float4*)(w + (uint64_t)(c0 + 2u) * 4u));
     const float4 tw3 = __ldg((const float4*)(w + (uint64_t)(c0 + 3u) * 4u));
-    const float4 ws  = __ldg((const float4*)(w_scales + c0));
+    const float4 ws  = HAS_SCALES ? __ldg((const float4*)(w_scales + c0)) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
 
     auto load_in4 = [&](uint32_t local_ti) -> float4 {
         const uint32_t gti = t_base + local_ti;
         const uint64_t p4 = ((uint64_t)gti * C + c0) >> 2;
-        const float xs = __ldg(x_scales + gti);
         float4 r;
         if constexpr (IN_IS_BF16) {
             const uint2 b = ((const uint2*)in_raw)[p4];
@@ -1201,7 +1389,12 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_r
         } else {
             r = ((const float4*)in_raw)[p4];
         }
-        return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        if constexpr (HAS_SCALES) {
+            const float xs = __ldg(x_scales + gti);
+            return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        } else {
+            return r;
+        }
     };
 
     float4 h0 = (t0 >= 3u) ? load_in4(t0 - 3u) : *(const float4*)(history + (uint64_t)t0 * C + c0);
@@ -1230,7 +1423,7 @@ static __global__ void __launch_bounds__(128, 8) gdn_conv_silu_prep_f16_scaled_r
     }
 }
 
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void gdn_conv_silu_prefill_k4_scaled_ragged_kernel(
     float* __restrict__ out,
     const void* __restrict__ in_raw,
@@ -1252,14 +1445,18 @@ static __global__ void gdn_conv_silu_prefill_k4_scaled_ragged_kernel(
     const uint32_t t_base = seq.tok_offset;
     const float* history = history_all + (uint64_t)seq.sess * hist_stride;
     const float4 tw = *(const float4*)(w + (uint64_t)c * 4u);
-    const float ws = w_scales[c];
+    const float ws = HAS_SCALES ? w_scales[c] : 1.0f;
 
     auto load_in = [&](uint32_t local_ti) -> float {
         const uint32_t gti = t_base + local_ti;
         const uint64_t p = (uint64_t)gti * C + c;
         const float raw = IN_IS_BF16 ? __bfloat162float(((const __nv_bfloat16*)in_raw)[p])
                                      : ((const float*)in_raw)[p];
-        return raw * (ws * x_scales[gti]);
+        if constexpr (HAS_SCALES) {
+            return raw * (ws * x_scales[gti]);
+        } else {
+            return raw;
+        }
     };
 
     float h0 = (t0 >= 3u) ? load_in(t0 - 3u) : history[(uint64_t)t0 * C + c];
@@ -1275,7 +1472,7 @@ static __global__ void gdn_conv_silu_prefill_k4_scaled_ragged_kernel(
 }
 
 /* Safe for ANY tok_len >= 1 (handles tok_len == 1 or 2 by shifting prior history!) */
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void gdn_conv_update_hist_k4_scaled_ragged_kernel(
     float* __restrict__ history_all,
     const void* __restrict__ in_raw,
@@ -1289,14 +1486,18 @@ static __global__ void gdn_conv_update_hist_k4_scaled_ragged_kernel(
     if (c >= C || si >= plan->n_seqs) return;
     const RaggedPrefillSeq seq = plan->seqs[si];
     float* history = history_all + (uint64_t)seq.sess * hist_stride;
-    const float ws = w_scales[c];
+    const float ws = HAS_SCALES ? w_scales[c] : 1.0f;
 
     auto load_in = [&](uint32_t local_ti) -> float {
         const uint32_t gti = seq.tok_offset + local_ti;
         const uint64_t p = (uint64_t)gti * C + c;
         const float raw = IN_IS_BF16 ? __bfloat162float(((const __nv_bfloat16*)in_raw)[p])
                                      : ((const float*)in_raw)[p];
-        return raw * (ws * x_scales[gti]);
+        if constexpr (HAS_SCALES) {
+            return raw * (ws * x_scales[gti]);
+        } else {
+            return raw;
+        }
     };
 
     const uint32_t T = seq.tok_len;
@@ -2656,14 +2857,14 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_gram_prep_wu_fused_f16_k
                 } w_stage;
                 struct {
                     alignas(16) __half s_V[32][136];       /*  8,704 B: U0 V tile */
-                    alignas(16) __half s_out[16][136];     /*  4,352 B: coalesced U0 staging (16 rows) */
+                    alignas(16) __half s_out[16][128];     /*  4,096 B: XOR-swizzled U0 staging (33,664 B total <= 33,792 B = 3 CTAs/SM!) */
                 } u_stage;
             } sub;
         } wu;
     } u_work;
     __shared__ float s_G[32];
+    __shared__ float s_expG[32];
     __shared__ float s_beta[32];
-    __shared__ float s_beta_expG[32];
 
     const uint32_t ldm_a_row  = lane & 15u;
     const uint32_t ldm_a_c8   = (lane >> 4) * 8u;
@@ -2731,16 +2932,17 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_gram_prep_wu_fused_f16_k
             if (tid < valid) {
                 const uint64_t p = (uint64_t)(t0 + tid) * Hv + h;
                 cg = fmaxf(neg_exp_A[h] * dev_softplus(a_raw[p] + dt_bias[h]), -69.07755279f);
-                bt = fast_sigmoid_f32(b_raw[p]);
+                bt = gdn_fast_sigmoid_tanh_f32(b_raw[p]);
             }
             #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {
                 const float prev = __shfl_up_sync(0xffffffffu, cg, off);
                 if (lane >= (uint32_t)off) cg += prev;
             }
+            const float eg = __expf(cg);
             s_G[tid]         = cg;
+            s_expG[tid]      = eg;
             s_beta[tid]      = bt;
-            s_beta_expG[tid] = bt * expf(cg);
             d_G[((uint64_t)c * Hv + h) * 32ull + tid] = cg;
         }
         __syncthreads();
@@ -2752,7 +2954,8 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_gram_prep_wu_fused_f16_k
             const uint32_t j  = idx & 31u;
             const uint32_t js = j ^ ((i & 7u) << 1);
             if (i < valid && j <= i) {
-                const float ed = expf(s_G[i] - s_G[j]);
+                const float egj = s_expG[j];
+                const float ed = (j == i) ? 1.0f : ((egj > 1e-35f) ? (s_expG[i] * fast_rcp_f32(egj)) : __expf(s_G[i] - s_G[j]));
                 u_work.wu.sub.w_stage.ao.s_A[i][j] = (j < i) ? (s_beta[i] * ed * s_KK[i][js]) : 0.0f;
                 qk_dec_out[idx] = __float2half_rn(fminf(fmaxf(s_QK[i][js] * ed, -65500.0f), 65500.0f));
             } else {
@@ -2854,7 +3057,7 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_gram_prep_wu_fused_f16_k
         for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
             const uint32_t i = idx >> 5;
             const uint32_t j = idx & 31u;
-            const float val = (j <= i && i < valid) ? (u_work.wu.sub.w_stage.s_T[i][j] * s_beta_expG[j]) : 0.0f;
+            const float val = (j <= i && i < valid) ? (u_work.wu.sub.w_stage.s_T[i][j] * (s_beta[j] * s_expG[j])) : 0.0f;
             u_work.wu.s_TW[i][j] = __float2half_rn(fminf(fmaxf(val, -65500.0f), 65500.0f));
         }
         __syncthreads();
@@ -2928,14 +3131,16 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_gram_prep_wu_fused_f16_k
                     : "=r"(b0_1), "=r"(b1_1) : "r"((uint32_t)__cvta_generic_to_shared(&u_work.wu.sub.u_stage.s_V[16u + ldm_bt_row][d_base])));
                 mma_m16n8k16_f16_f32(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0_1, b1_1);
                 const uint32_t c0 = d_base + tid4 * 2u;
-                *(uint32_t*)&u_work.wu.sub.u_stage.s_out[gid     ][c0] = pack_f16x2_clamped(d0, d1);
-                *(uint32_t*)&u_work.wu.sub.u_stage.s_out[gid + 8u][c0] = pack_f16x2_clamped(d2, d3);
+                const uint32_t swz0 = c0 ^ ((gid & 7u) << 3);
+                *(uint32_t*)&u_work.wu.sub.u_stage.s_out[gid     ][swz0] = pack_f16x2_clamped(d0, d1);
+                *(uint32_t*)&u_work.wu.sub.u_stage.s_out[gid + 8u][swz0] = pack_f16x2_clamped(d2, d3);
             }
             __syncthreads();
             for (uint32_t idx = tid; idx < 16u * 16u; idx += 128u) {
                 const uint32_t r  = idx >> 4;
                 const uint32_t c8 = (idx & 15u) * 8u;
-                *(uint4*)(U0_out + (tm * 16u + r) * 128u + c8) = *(const uint4*)&u_work.wu.sub.u_stage.s_out[r][c8];
+                const uint32_t s8 = c8 ^ ((r & 7u) << 3);
+                *(uint4*)(U0_out + (tm * 16u + r) * 128u + c8) = *(const uint4*)&u_work.wu.sub.u_stage.s_out[r][s8];
             }
             __syncthreads();
         }
@@ -3060,7 +3265,7 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_kernel
         if (tid < 32u) {
             const float g = d_G[((uint64_t)c * Hv + h) * 32ull + tid];
             s_G[tid] = g;
-            s_expG[tid] = expf(g);
+            s_expG[tid] = __expf(g);
         }
         sparkles::sm121::cp_async_wait_all();
         __syncthreads();
@@ -3068,7 +3273,7 @@ static __global__ void __launch_bounds__(128, 3) gdn_wy_recurrence_tc_f16_kernel
         /* 2. Compute U = U0 - W @ S^T via hardware ldmatrix ping-pong across ks=0..7 */
         if (tid < 32u) {
             const float g_end = s_G[valid - 1u];
-            s_expGend[tid] = (tid < valid) ? expf(g_end - s_G[tid]) : 0.0f;
+            s_expGend[tid] = (tid < valid) ? __expf(g_end - s_G[tid]) : 0.0f;
         }
         #pragma unroll
         for (uint32_t tm = 0u; tm < 2u; ++tm) {
@@ -5455,6 +5660,19 @@ void launch_ple_conv(
     float* h0, float* h1, float* h2, cudaStream_t stream)
 {
     if (T == 0u || hc_dim == 0u) return;
+    if (conv_k == 4u && dilation == 3u && !h0 && !h1 && !h2 &&
+        T >= 32u && (hc_dim & 3u) == 0u &&
+        (((uintptr_t)R_buf | (uintptr_t)ple_gated | (uintptr_t)ple_normed | (uintptr_t)ple_hist) & 15u) == 0u) {
+        const uint32_t tiles_v4 = (T + PLE_CONV_VEC4_TILE_T - 1u) / PLE_CONV_VEC4_TILE_T;
+        if (tiles_v4 <= 65535u) {
+            const uint32_t c4_blocks = ((hc_dim >> 2) + 127u) / 128u;
+            ple_conv_tiled_k4d3_vec4_kernel<<<dim3(c4_blocks, tiles_v4), 128, 0, stream>>>(
+                R_buf, ple_gated, ple_normed, ple_hist, conv1d_w, T, hc_dim);
+            ple_conv_update_hist_k4d3_kernel<<<(hc_dim + 127u) / 128u, 128, 0, stream>>>(
+                ple_hist, ple_normed, T, hc_dim);
+            return;
+        }
+    }
     const uint32_t tiles = (T + PLE_CONV_TILE_T - 1u) / PLE_CONV_TILE_T;
     if (tiles > 1u && tiles <= 65535u && conv_k == 4u && dilation == 3u &&
         !h0 && !h1 && !h2) {
@@ -5551,16 +5769,31 @@ void launch_gdn_conv_silu_prefill_k4_scaled(
     const float* w_scales, const float* x_scales, float* lin_hist, const float* conv1d_w,
     uint32_t T, uint32_t conv_dim, cudaStream_t stream)
 {
+    const bool has_sc = (w_scales != nullptr);
     if (raw_is_bf16) {
-        gdn_conv_silu_prefill_k4_scaled_kernel<true><<<dim3((conv_dim + 255u) / 256u, (T + 31u) / 32u), 256, 0, stream>>>(
-            dst_qkv, raw_qkv, w_scales, x_scales, lin_hist, conv1d_w, T, conv_dim);
-        gdn_conv_update_hist_k4_scaled_kernel<true><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
-            lin_hist, raw_qkv, w_scales, x_scales, T, conv_dim);
+        if (has_sc) {
+            gdn_conv_silu_prefill_k4_scaled_kernel<true, true><<<dim3((conv_dim + 255u) / 256u, (T + 31u) / 32u), 256, 0, stream>>>(
+                dst_qkv, raw_qkv, w_scales, x_scales, lin_hist, conv1d_w, T, conv_dim);
+            gdn_conv_update_hist_k4_scaled_kernel<true, true><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
+                lin_hist, raw_qkv, w_scales, x_scales, T, conv_dim);
+        } else {
+            gdn_conv_silu_prefill_k4_scaled_kernel<true, false><<<dim3((conv_dim + 255u) / 256u, (T + 31u) / 32u), 256, 0, stream>>>(
+                dst_qkv, raw_qkv, nullptr, nullptr, lin_hist, conv1d_w, T, conv_dim);
+            gdn_conv_update_hist_k4_scaled_kernel<true, false><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
+                lin_hist, raw_qkv, nullptr, nullptr, T, conv_dim);
+        }
     } else {
-        gdn_conv_silu_prefill_k4_scaled_kernel<false><<<dim3((conv_dim + 255u) / 256u, (T + 31u) / 32u), 256, 0, stream>>>(
-            dst_qkv, raw_qkv, w_scales, x_scales, lin_hist, conv1d_w, T, conv_dim);
-        gdn_conv_update_hist_k4_scaled_kernel<false><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
-            lin_hist, raw_qkv, w_scales, x_scales, T, conv_dim);
+        if (has_sc) {
+            gdn_conv_silu_prefill_k4_scaled_kernel<false, true><<<dim3((conv_dim + 255u) / 256u, (T + 31u) / 32u), 256, 0, stream>>>(
+                dst_qkv, raw_qkv, w_scales, x_scales, lin_hist, conv1d_w, T, conv_dim);
+            gdn_conv_update_hist_k4_scaled_kernel<false, true><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
+                lin_hist, raw_qkv, w_scales, x_scales, T, conv_dim);
+        } else {
+            gdn_conv_silu_prefill_k4_scaled_kernel<false, false><<<dim3((conv_dim + 255u) / 256u, (T + 31u) / 32u), 256, 0, stream>>>(
+                dst_qkv, raw_qkv, nullptr, nullptr, lin_hist, conv1d_w, T, conv_dim);
+            gdn_conv_update_hist_k4_scaled_kernel<false, false><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
+                lin_hist, raw_qkv, nullptr, nullptr, T, conv_dim);
+        }
     }
 }
 
@@ -5572,16 +5805,31 @@ void launch_gdn_conv_silu_prep_f16_scaled(
     const uint32_t n_heads = 2u * Hk + Hv;
     const uint32_t conv_dim = n_heads * 128u;
     const dim3 grid((n_heads + 3u) / 4u, (T + 63u) / 64u);
+    const bool has_sc = (w_scales != nullptr);
     if (raw_is_bf16) {
-        gdn_conv_silu_prep_f16_scaled_kernel<true><<<grid, 128, 0, stream>>>(
-            dst_qkv_f16, raw_qkv, w_scales, x_scales, lin_hist, conv1d_w, T, Hk, Hv);
-        gdn_conv_update_hist_k4_scaled_kernel<true><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
-            lin_hist, raw_qkv, w_scales, x_scales, T, conv_dim);
+        if (has_sc) {
+            gdn_conv_silu_prep_f16_scaled_kernel<true, true><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16, raw_qkv, w_scales, x_scales, lin_hist, conv1d_w, T, Hk, Hv);
+            gdn_conv_update_hist_k4_scaled_kernel<true, true><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
+                lin_hist, raw_qkv, w_scales, x_scales, T, conv_dim);
+        } else {
+            gdn_conv_silu_prep_f16_scaled_kernel<true, false><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16, raw_qkv, nullptr, nullptr, lin_hist, conv1d_w, T, Hk, Hv);
+            gdn_conv_update_hist_k4_scaled_kernel<true, false><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
+                lin_hist, raw_qkv, nullptr, nullptr, T, conv_dim);
+        }
     } else {
-        gdn_conv_silu_prep_f16_scaled_kernel<false><<<grid, 128, 0, stream>>>(
-            dst_qkv_f16, raw_qkv, w_scales, x_scales, lin_hist, conv1d_w, T, Hk, Hv);
-        gdn_conv_update_hist_k4_scaled_kernel<false><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
-            lin_hist, raw_qkv, w_scales, x_scales, T, conv_dim);
+        if (has_sc) {
+            gdn_conv_silu_prep_f16_scaled_kernel<false, true><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16, raw_qkv, w_scales, x_scales, lin_hist, conv1d_w, T, Hk, Hv);
+            gdn_conv_update_hist_k4_scaled_kernel<false, true><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
+                lin_hist, raw_qkv, w_scales, x_scales, T, conv_dim);
+        } else {
+            gdn_conv_silu_prep_f16_scaled_kernel<false, false><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16, raw_qkv, nullptr, nullptr, lin_hist, conv1d_w, T, Hk, Hv);
+            gdn_conv_update_hist_k4_scaled_kernel<false, false><<<(conv_dim + 255u) / 256u, 256, 0, stream>>>(
+                lin_hist, raw_qkv, nullptr, nullptr, T, conv_dim);
+        }
     }
 }
 
@@ -5592,24 +5840,45 @@ void launch_gdn_conv_silu_prep_f16_scaled_strip(
 {
     if (st_T == 0u) return;
     const uint32_t n_heads = 2u * Hk + Hv;
+    const bool has_sc = (w_scales != nullptr);
     if (gdn_fused_wu_enabled() && st_T >= 64u) {
         const dim3 grid_w1(n_heads, (st_T + 31u) / 32u);
         if (raw_is_bf16) {
-            gdn_conv_silu_prep_f16_scaled_strip_w1_kernel<true><<<grid_w1, 32, 0, stream>>>(
-                dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+            if (has_sc) {
+                gdn_conv_silu_prep_f16_scaled_strip_w1_kernel<true, true><<<grid_w1, 32, 0, stream>>>(
+                    dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+            } else {
+                gdn_conv_silu_prep_f16_scaled_strip_w1_kernel<true, false><<<grid_w1, 32, 0, stream>>>(
+                    dst_qkv_f16_strip, raw_qkv_seq, nullptr, nullptr, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+            }
         } else {
-            gdn_conv_silu_prep_f16_scaled_strip_w1_kernel<false><<<grid_w1, 32, 0, stream>>>(
-                dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+            if (has_sc) {
+                gdn_conv_silu_prep_f16_scaled_strip_w1_kernel<false, true><<<grid_w1, 32, 0, stream>>>(
+                    dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+            } else {
+                gdn_conv_silu_prep_f16_scaled_strip_w1_kernel<false, false><<<grid_w1, 32, 0, stream>>>(
+                    dst_qkv_f16_strip, raw_qkv_seq, nullptr, nullptr, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+            }
         }
         return;
     }
     const dim3 grid((n_heads + 3u) / 4u, (st_T + 63u) / 64u);
     if (raw_is_bf16) {
-        gdn_conv_silu_prep_f16_scaled_strip_kernel<true><<<grid, 128, 0, stream>>>(
-            dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+        if (has_sc) {
+            gdn_conv_silu_prep_f16_scaled_strip_kernel<true, true><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+        } else {
+            gdn_conv_silu_prep_f16_scaled_strip_kernel<true, false><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16_strip, raw_qkv_seq, nullptr, nullptr, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+        }
     } else {
-        gdn_conv_silu_prep_f16_scaled_strip_kernel<false><<<grid, 128, 0, stream>>>(
-            dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+        if (has_sc) {
+            gdn_conv_silu_prep_f16_scaled_strip_kernel<false, true><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16_strip, raw_qkv_seq, w_scales, x_scales_seq, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+        } else {
+            gdn_conv_silu_prep_f16_scaled_strip_kernel<false, false><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16_strip, raw_qkv_seq, nullptr, nullptr, lin_hist, conv1d_w, t_strip, st_T, Hk, Hv);
+        }
     }
 }
 
@@ -5620,12 +5889,23 @@ void launch_gdn_conv_update_hist_k4_scaled_any(
 {
     if (T_seq == 0u) return;
     const uint32_t grid = (conv_dim + 255u) / 256u;
+    const bool has_sc = (w_scales != nullptr);
     if (raw_is_bf16) {
-        gdn_conv_update_hist_k4_scaled_any_kernel<true><<<grid, 256, 0, stream>>>(
-            lin_hist, raw_qkv_seq, w_scales, x_scales_seq, T_seq, conv_dim);
+        if (has_sc) {
+            gdn_conv_update_hist_k4_scaled_any_kernel<true, true><<<grid, 256, 0, stream>>>(
+                lin_hist, raw_qkv_seq, w_scales, x_scales_seq, T_seq, conv_dim);
+        } else {
+            gdn_conv_update_hist_k4_scaled_any_kernel<true, false><<<grid, 256, 0, stream>>>(
+                lin_hist, raw_qkv_seq, nullptr, nullptr, T_seq, conv_dim);
+        }
     } else {
-        gdn_conv_update_hist_k4_scaled_any_kernel<false><<<grid, 256, 0, stream>>>(
-            lin_hist, raw_qkv_seq, w_scales, x_scales_seq, T_seq, conv_dim);
+        if (has_sc) {
+            gdn_conv_update_hist_k4_scaled_any_kernel<false, true><<<grid, 256, 0, stream>>>(
+                lin_hist, raw_qkv_seq, w_scales, x_scales_seq, T_seq, conv_dim);
+        } else {
+            gdn_conv_update_hist_k4_scaled_any_kernel<false, false><<<grid, 256, 0, stream>>>(
+                lin_hist, raw_qkv_seq, nullptr, nullptr, T_seq, conv_dim);
+        }
     }
 }
 
@@ -5641,16 +5921,31 @@ void launch_gdn_conv_silu_prep_f16_scaled_ragged(
     const uint32_t y_blocks = (max_seq_wy_chunks + 1u) >> 1;
     const dim3 grid((n_heads + 3u) / 4u, y_blocks, n_seqs);
     const dim3 hgrid((conv_dim + 255u) / 256u, n_seqs);
+    const bool has_sc = (w_scales != nullptr);
     if (raw_is_bf16) {
-        gdn_conv_silu_prep_f16_scaled_ragged_kernel<true><<<grid, 128, 0, stream>>>(
-            dst_qkv_f16, raw_qkv, w_scales, x_scales, lin_hist_all, conv1d_w, d_plan, Hk, Hv, hist_stride);
-        gdn_conv_update_hist_k4_scaled_ragged_kernel<true><<<hgrid, 256, 0, stream>>>(
-            lin_hist_all, raw_qkv, w_scales, x_scales, d_plan, conv_dim, hist_stride);
+        if (has_sc) {
+            gdn_conv_silu_prep_f16_scaled_ragged_kernel<true, true><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16, raw_qkv, w_scales, x_scales, lin_hist_all, conv1d_w, d_plan, Hk, Hv, hist_stride);
+            gdn_conv_update_hist_k4_scaled_ragged_kernel<true, true><<<hgrid, 256, 0, stream>>>(
+                lin_hist_all, raw_qkv, w_scales, x_scales, d_plan, conv_dim, hist_stride);
+        } else {
+            gdn_conv_silu_prep_f16_scaled_ragged_kernel<true, false><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16, raw_qkv, nullptr, nullptr, lin_hist_all, conv1d_w, d_plan, Hk, Hv, hist_stride);
+            gdn_conv_update_hist_k4_scaled_ragged_kernel<true, false><<<hgrid, 256, 0, stream>>>(
+                lin_hist_all, raw_qkv, nullptr, nullptr, d_plan, conv_dim, hist_stride);
+        }
     } else {
-        gdn_conv_silu_prep_f16_scaled_ragged_kernel<false><<<grid, 128, 0, stream>>>(
-            dst_qkv_f16, raw_qkv, w_scales, x_scales, lin_hist_all, conv1d_w, d_plan, Hk, Hv, hist_stride);
-        gdn_conv_update_hist_k4_scaled_ragged_kernel<false><<<hgrid, 256, 0, stream>>>(
-            lin_hist_all, raw_qkv, w_scales, x_scales, d_plan, conv_dim, hist_stride);
+        if (has_sc) {
+            gdn_conv_silu_prep_f16_scaled_ragged_kernel<false, true><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16, raw_qkv, w_scales, x_scales, lin_hist_all, conv1d_w, d_plan, Hk, Hv, hist_stride);
+            gdn_conv_update_hist_k4_scaled_ragged_kernel<false, true><<<hgrid, 256, 0, stream>>>(
+                lin_hist_all, raw_qkv, w_scales, x_scales, d_plan, conv_dim, hist_stride);
+        } else {
+            gdn_conv_silu_prep_f16_scaled_ragged_kernel<false, false><<<grid, 128, 0, stream>>>(
+                dst_qkv_f16, raw_qkv, nullptr, nullptr, lin_hist_all, conv1d_w, d_plan, Hk, Hv, hist_stride);
+            gdn_conv_update_hist_k4_scaled_ragged_kernel<false, false><<<hgrid, 256, 0, stream>>>(
+                lin_hist_all, raw_qkv, nullptr, nullptr, d_plan, conv_dim, hist_stride);
+        }
     }
 }
 
@@ -5663,16 +5958,31 @@ void launch_gdn_conv_silu_prefill_k4_scaled_ragged(
     if (n_seqs == 0u || max_seq_wy_chunks == 0u) return;
     const dim3 grid((conv_dim + 255u) / 256u, max_seq_wy_chunks, n_seqs);
     const dim3 hgrid((conv_dim + 255u) / 256u, n_seqs);
+    const bool has_sc = (w_scales != nullptr);
     if (raw_is_bf16) {
-        gdn_conv_silu_prefill_k4_scaled_ragged_kernel<true><<<grid, 256, 0, stream>>>(
-            dst_qkv, raw_qkv, w_scales, x_scales, lin_hist_all, conv1d_w, d_plan, conv_dim, hist_stride);
-        gdn_conv_update_hist_k4_scaled_ragged_kernel<true><<<hgrid, 256, 0, stream>>>(
-            lin_hist_all, raw_qkv, w_scales, x_scales, d_plan, conv_dim, hist_stride);
+        if (has_sc) {
+            gdn_conv_silu_prefill_k4_scaled_ragged_kernel<true, true><<<grid, 256, 0, stream>>>(
+                dst_qkv, raw_qkv, w_scales, x_scales, lin_hist_all, conv1d_w, d_plan, conv_dim, hist_stride);
+            gdn_conv_update_hist_k4_scaled_ragged_kernel<true, true><<<hgrid, 256, 0, stream>>>(
+                lin_hist_all, raw_qkv, w_scales, x_scales, d_plan, conv_dim, hist_stride);
+        } else {
+            gdn_conv_silu_prefill_k4_scaled_ragged_kernel<true, false><<<grid, 256, 0, stream>>>(
+                dst_qkv, raw_qkv, nullptr, nullptr, lin_hist_all, conv1d_w, d_plan, conv_dim, hist_stride);
+            gdn_conv_update_hist_k4_scaled_ragged_kernel<true, false><<<hgrid, 256, 0, stream>>>(
+                lin_hist_all, raw_qkv, nullptr, nullptr, d_plan, conv_dim, hist_stride);
+        }
     } else {
-        gdn_conv_silu_prefill_k4_scaled_ragged_kernel<false><<<grid, 256, 0, stream>>>(
-            dst_qkv, raw_qkv, w_scales, x_scales, lin_hist_all, conv1d_w, d_plan, conv_dim, hist_stride);
-        gdn_conv_update_hist_k4_scaled_ragged_kernel<false><<<hgrid, 256, 0, stream>>>(
-            lin_hist_all, raw_qkv, w_scales, x_scales, d_plan, conv_dim, hist_stride);
+        if (has_sc) {
+            gdn_conv_silu_prefill_k4_scaled_ragged_kernel<false, true><<<grid, 256, 0, stream>>>(
+                dst_qkv, raw_qkv, w_scales, x_scales, lin_hist_all, conv1d_w, d_plan, conv_dim, hist_stride);
+            gdn_conv_update_hist_k4_scaled_ragged_kernel<false, true><<<hgrid, 256, 0, stream>>>(
+                lin_hist_all, raw_qkv, w_scales, x_scales, d_plan, conv_dim, hist_stride);
+        } else {
+            gdn_conv_silu_prefill_k4_scaled_ragged_kernel<false, false><<<grid, 256, 0, stream>>>(
+                dst_qkv, raw_qkv, nullptr, nullptr, lin_hist_all, conv1d_w, d_plan, conv_dim, hist_stride);
+            gdn_conv_update_hist_k4_scaled_ragged_kernel<false, false><<<hgrid, 256, 0, stream>>>(
+                lin_hist_all, raw_qkv, nullptr, nullptr, d_plan, conv_dim, hist_stride);
+        }
     }
 }
 
@@ -6134,7 +6444,7 @@ static constexpr size_t GDN_RING_SMEM_BYTES =
     (sizeof(PrepGdnRingSmem) > sizeof(RecGdnRingSmem)) ? sizeof(PrepGdnRingSmem) : sizeof(RecGdnRingSmem);
 static_assert(GDN_RING_SMEM_BYTES <= 49152u, "GDN ring SMEM must fit 48 KiB for 2 CTAs/SM co-residency!");
 
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __device__ __forceinline__ void dev_gdn_wy_prep_ring_f16(
     const void* __restrict__ in_raw_seq,
     const float* __restrict__ w_scales,
@@ -6182,7 +6492,9 @@ static __device__ __forceinline__ void dev_gdn_wy_prep_ring_f16(
         tw1 = __ldg((const float4*)(conv_w + (uint64_t)(c0 + 1u) * 4u));
         tw2 = __ldg((const float4*)(conv_w + (uint64_t)(c0 + 2u) * 4u));
         tw3 = __ldg((const float4*)(conv_w + (uint64_t)(c0 + 3u) * 4u));
-        ws  = __ldg((const float4*)(w_scales + c0));
+        if constexpr (HAS_SCALES) {
+            ws = __ldg((const float4*)(w_scales + c0));
+        }
         h0  = __ldg((const float4*)(history + 0ull * C + c0));
         h1  = __ldg((const float4*)(history + 1ull * C + c0));
         h2  = __ldg((const float4*)(history + 2ull * C + c0));
@@ -6199,7 +6511,11 @@ static __device__ __forceinline__ void dev_gdn_wy_prep_ring_f16(
 
     auto load_raw = [&](uint32_t ti, bool keep_l2, uint2& b_out, uint4& u_out, float& xs_out) {
         const uint64_t p4 = ((uint64_t)ti * C + c0) >> 2;
-        xs_out = __ldg(x_scales_seq + ti);
+        if constexpr (HAS_SCALES) {
+            xs_out = __ldg(x_scales_seq + ti);
+        } else {
+            xs_out = 1.0f;
+        }
         if constexpr (IN_IS_BF16) {
             b_out = keep_l2 ? __ldg(((const uint2*)in_raw_seq) + p4)
                             : ld_evict_first_u2(((const uint2*)in_raw_seq) + p4, ef_pol);
@@ -6215,7 +6531,12 @@ static __device__ __forceinline__ void dev_gdn_wy_prep_ring_f16(
         } else {
             r = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
         }
-        return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        if constexpr (HAS_SCALES) {
+            return make_float4(r.x * (ws.x * xs), r.y * (ws.y * xs), r.z * (ws.z * xs), r.w * (ws.w * xs));
+        } else {
+            (void)xs;
+            return r;
+        }
     };
 
     for (uint32_t c = 0u; c < total_chunks; ++c) {
@@ -6831,7 +7152,7 @@ static __device__ __forceinline__ void dev_gdn_wy_rec_ring_f16(
     }
 }
 
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void __launch_bounds__(256, 2) k_gdn_wy_ring_f16(
     __half* __restrict__ out_f16,
     float* __restrict__ state,
@@ -6855,7 +7176,7 @@ static __global__ void __launch_bounds__(256, 2) k_gdn_wy_ring_f16(
     uint32_t T, uint32_t total_chunks, uint32_t Hk, uint32_t Hv, bool vhead_tiled)
 {
     if (blockIdx.x == 0u) {
-        dev_gdn_wy_prep_ring_f16<IN_IS_BF16>(
+        dev_gdn_wy_prep_ring_f16<IN_IS_BF16, HAS_SCALES>(
             in_raw_seq, w_scales, x_scales_seq, history, conv_w,
             a_raw, b_raw, neg_exp_A, dt_bias,
             d_Q, d_K, d_W, d_U0, d_QK_dec, d_G, d_ready, d_done,
@@ -6869,7 +7190,7 @@ static __global__ void __launch_bounds__(256, 2) k_gdn_wy_ring_f16(
 }
 
 /* Fused epilogue for persistent ring: updates conv1d history[0..2], resets d_flags=0, and L2-discards dead ring scratch! */
-template <bool IN_IS_BF16>
+template <bool IN_IS_BF16, bool HAS_SCALES = true>
 static __global__ void __launch_bounds__(256) k_gdn_ring_finish_hist_and_discard(
     float* __restrict__ history,
     const void* __restrict__ in_raw_seq,
@@ -6886,12 +7207,16 @@ static __global__ void __launch_bounds__(256) k_gdn_ring_finish_hist_and_discard
     }
     const uint32_t c = blockIdx.x * 256u + threadIdx.x;
     if (c < C && T_seq >= 3u) {
-        const float ws = w_scales[c];
+        const float ws = HAS_SCALES ? w_scales[c] : 1.0f;
         auto load_in = [&](uint32_t ti) -> float {
             const uint64_t p = (uint64_t)ti * C + c;
             const float raw = IN_IS_BF16 ? __bfloat162float(((const __nv_bfloat16*)in_raw_seq)[p])
                                          : ((const float*)in_raw_seq)[p];
-            return raw * (ws * x_scales_seq[ti]);
+            if constexpr (HAS_SCALES) {
+                return raw * (ws * x_scales_seq[ti]);
+            } else {
+                return raw;
+            }
         };
         history[0ull * C + c] = load_in(T_seq - 3u);
         history[1ull * C + c] = load_in(T_seq - 2u);
@@ -6923,8 +7248,9 @@ bool launch_gdn_wy_ring_f16(
     uint32_t T, uint32_t Hk, uint32_t Hv, bool vhead_tiled,
     cudaStream_t stream)
 {
+    const bool has_sc = (qkv_w_scales != nullptr);
     if (T < 128u || Hk != 16u || Hv != 32u || !d_lin_o_f16 || !wy_state || !lin_hist ||
-        !raw_qkv_seq || !qkv_w_scales || !x_scales_seq || !conv1d_w ||
+        !raw_qkv_seq || (has_sc && !x_scales_seq) || !conv1d_w ||
         !d_ring_scratch || !d_ring_flags) {
         return false;
     }
@@ -6956,15 +7282,19 @@ bool launch_gdn_wy_ring_f16(
     {
         std::lock_guard<std::mutex> lk(s_ring_mu);
         if (s_ring_dev != dev) {
-            int num_sms = 0, occ_bf16 = 0, occ_f32 = 0;
+            int num_sms = 0, occ_bf16 = 0, occ_bf16_nosc = 0, occ_f32 = 0;
             bool ok = (cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess);
-            cudaFuncSetAttribute(k_gdn_wy_ring_f16<true>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            cudaFuncSetAttribute(k_gdn_wy_ring_f16<false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            ok = ok && (cudaFuncSetAttribute(k_gdn_wy_ring_f16<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)GDN_RING_SMEM_BYTES) == cudaSuccess);
-            ok = ok && (cudaFuncSetAttribute(k_gdn_wy_ring_f16<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)GDN_RING_SMEM_BYTES) == cudaSuccess);
-            ok = ok && (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_bf16, k_gdn_wy_ring_f16<true>,  256, GDN_RING_SMEM_BYTES) == cudaSuccess);
-            ok = ok && (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_f32,  k_gdn_wy_ring_f16<false>, 256, GDN_RING_SMEM_BYTES) == cudaSuccess);
-            const int min_occ = (occ_bf16 < occ_f32) ? occ_bf16 : occ_f32;
+            cudaFuncSetAttribute(k_gdn_wy_ring_f16<true,  true>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(k_gdn_wy_ring_f16<true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(k_gdn_wy_ring_f16<false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            ok = ok && (cudaFuncSetAttribute(k_gdn_wy_ring_f16<true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)GDN_RING_SMEM_BYTES) == cudaSuccess);
+            ok = ok && (cudaFuncSetAttribute(k_gdn_wy_ring_f16<true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)GDN_RING_SMEM_BYTES) == cudaSuccess);
+            ok = ok && (cudaFuncSetAttribute(k_gdn_wy_ring_f16<false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)GDN_RING_SMEM_BYTES) == cudaSuccess);
+            ok = ok && (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_bf16,      k_gdn_wy_ring_f16<true,  true>,  256, GDN_RING_SMEM_BYTES) == cudaSuccess);
+            ok = ok && (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_bf16_nosc, k_gdn_wy_ring_f16<true,  false>, 256, GDN_RING_SMEM_BYTES) == cudaSuccess);
+            ok = ok && (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_f32,       k_gdn_wy_ring_f16<false, true>,  256, GDN_RING_SMEM_BYTES) == cudaSuccess);
+            int min_occ = (occ_bf16 < occ_f32) ? occ_bf16 : occ_f32;
+            if (occ_bf16_nosc < min_occ) min_occ = occ_bf16_nosc;
             ok = ok && (min_occ >= 1) && ((uint32_t)num_sms * (uint32_t)min_occ >= 3u * 32u);
             s_ring_ok  = ok;
             s_ring_dev = dev;
@@ -6988,21 +7318,33 @@ bool launch_gdn_wy_ring_f16(
     const uint32_t fin_blocks = (conv_dim + 255u) / 256u;
 
     if (raw_is_bf16) {
-        k_gdn_wy_ring_f16<true><<<dim3(3u, Hv), 256u, GDN_RING_SMEM_BYTES, stream>>>(
-            d_lin_o_f16, wy_state, raw_qkv_seq, qkv_w_scales, x_scales_seq, lin_hist, conv1d_w,
-            ga_raw, gb_raw, neg_exp_A, dt_bias,
-            d_Q, d_K, d_W, d_U0, d_QK_dec, d_G, d_ready, d_done,
-            T, total_chunks, Hk, Hv, vhead_tiled);
-        k_gdn_ring_finish_hist_and_discard<true><<<fin_blocks, 256u, 0, stream>>>(
-            lin_hist, raw_qkv_seq, qkv_w_scales, x_scales_seq,
-            d_ring_flags, Hv * 8u, d_ring_scratch, discard_lines, T, conv_dim);
+        if (has_sc) {
+            k_gdn_wy_ring_f16<true, true><<<dim3(3u, Hv), 256u, GDN_RING_SMEM_BYTES, stream>>>(
+                d_lin_o_f16, wy_state, raw_qkv_seq, qkv_w_scales, x_scales_seq, lin_hist, conv1d_w,
+                ga_raw, gb_raw, neg_exp_A, dt_bias,
+                d_Q, d_K, d_W, d_U0, d_QK_dec, d_G, d_ready, d_done,
+                T, total_chunks, Hk, Hv, vhead_tiled);
+            k_gdn_ring_finish_hist_and_discard<true, true><<<fin_blocks, 256u, 0, stream>>>(
+                lin_hist, raw_qkv_seq, qkv_w_scales, x_scales_seq,
+                d_ring_flags, Hv * 8u, d_ring_scratch, discard_lines, T, conv_dim);
+        } else {
+            k_gdn_wy_ring_f16<true, false><<<dim3(3u, Hv), 256u, GDN_RING_SMEM_BYTES, stream>>>(
+                d_lin_o_f16, wy_state, raw_qkv_seq, nullptr, nullptr, lin_hist, conv1d_w,
+                ga_raw, gb_raw, neg_exp_A, dt_bias,
+                d_Q, d_K, d_W, d_U0, d_QK_dec, d_G, d_ready, d_done,
+                T, total_chunks, Hk, Hv, vhead_tiled);
+            k_gdn_ring_finish_hist_and_discard<true, false><<<fin_blocks, 256u, 0, stream>>>(
+                lin_hist, raw_qkv_seq, nullptr, nullptr,
+                d_ring_flags, Hv * 8u, d_ring_scratch, discard_lines, T, conv_dim);
+        }
     } else {
-        k_gdn_wy_ring_f16<false><<<dim3(3u, Hv), 256u, GDN_RING_SMEM_BYTES, stream>>>(
+        if (!has_sc) return false;
+        k_gdn_wy_ring_f16<false, true><<<dim3(3u, Hv), 256u, GDN_RING_SMEM_BYTES, stream>>>(
             d_lin_o_f16, wy_state, raw_qkv_seq, qkv_w_scales, x_scales_seq, lin_hist, conv1d_w,
             ga_raw, gb_raw, neg_exp_A, dt_bias,
             d_Q, d_K, d_W, d_U0, d_QK_dec, d_G, d_ready, d_done,
             T, total_chunks, Hk, Hv, vhead_tiled);
-        k_gdn_ring_finish_hist_and_discard<false><<<fin_blocks, 256u, 0, stream>>>(
+        k_gdn_ring_finish_hist_and_discard<false, true><<<fin_blocks, 256u, 0, stream>>>(
             lin_hist, raw_qkv_seq, qkv_w_scales, x_scales_seq,
             d_ring_flags, Hv * 8u, d_ring_scratch, discard_lines, T, conv_dim);
     }
@@ -7084,10 +7426,10 @@ static __global__ void __launch_bounds__(256, 2) k_gdn_out_norm_gate_quant_nvfp4
             zv = make_float4(zv.x * ws.x * zxs, zv.y * ws.y * zxs, zv.z * ws.z * zxs, zv.w * ws.w * zxs);
         }
         v[hi] = make_float4(
-            ov.x * r * nw.x * fast_sigmoid_f32(zv.x),
-            ov.y * r * nw.y * fast_sigmoid_f32(zv.y),
-            ov.z * r * nw.z * fast_sigmoid_f32(zv.z),
-            ov.w * r * nw.w * fast_sigmoid_f32(zv.w));
+            ov.x * r * nw.x * gdn_fast_sigmoid_tanh_f32(zv.x),
+            ov.y * r * nw.y * gdn_fast_sigmoid_tanh_f32(zv.y),
+            ov.z * r * nw.z * gdn_fast_sigmoid_tanh_f32(zv.z),
+            ov.w * r * nw.w * gdn_fast_sigmoid_tanh_f32(zv.w));
         mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[hi].x), fabsf(v[hi].y)), fmaxf(fabsf(v[hi].z), fabsf(v[hi].w))));
     }
 

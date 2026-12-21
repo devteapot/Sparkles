@@ -249,6 +249,7 @@ struct Qwen4RuntimeOptions {
     std::string ple_q4_file;           /* Optional explicit PLEQ4LM1 4-bit Lloyd-Max PLE file (--ple-q4-file) */
     std::string moe_int3_file;         /* Optional MOEI3GU1 dual-resident INT3-G128 MoE gate/up sidecar (--moe-int3-file) */
     std::string moe_int3_down_file;    /* Optional MOEI3DN1 dual-resident INT3-G128 MoE down sidecar (--moe-int3-down-file) */
+    std::string dense_rht_file;        /* Optional DENSEW4R1 B16-RHT + H2-GPTQ NVFP4 dense sidecar (--dense-rht-file) */
     std::string dspark16_dir;          /* Optional Q4-DSpark-16 block-16 drafter dir (--dspark16-dir) */
     std::string lm_pca32_file;         /* Optional opt-in LMPCA321 greedy lm_head sidecar (--lm-pca32-file) */
     int      think_topk_mode  = -1;    /* -1=env default, 0=off, 1=eq4_12, 2=renorm_12 */
@@ -443,6 +444,7 @@ bool     qwen4_engine_has_dflash2_nvfp4(const Qwen4Engine* eng);
 bool     qwen4_engine_has_dspark16(const Qwen4Engine* eng);
 bool     qwen4_engine_has_moe_int3(const Qwen4Engine* eng);
 bool     qwen4_engine_has_moe_int3_down(const Qwen4Engine* eng);
+bool     qwen4_engine_has_dense_rht(const Qwen4Engine* eng);
 int      qwen4_engine_ple_fmt(const Qwen4Engine* eng);
 bool     qwen4_engine_has_lm_head_pca32(const Qwen4Engine* eng);
 int      qwen4_engine_think_topk_mode(const Qwen4Engine* eng);

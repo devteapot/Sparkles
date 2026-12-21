@@ -187,3 +187,21 @@ d4e5f6g	0.00	0.0	NAN	0.0	0.0%	crash	broken NVFP4 scale swizzle index
   - **Cold Prefill:** `8K` **`9,816`** (`+1.05%`), `32K` **`9,834`** (`+4.15%`), `64K` **`9,692`** (`+5.08%`), `128K` **`9,515`** (`+5.54%`), `262K` **`9,281`** (`+6.41%, -1.81 s`); Warm Replay TTFT `18/22/29/43/70 ms`.
   - **Fidelity:** **`20.0/20`, `lossy: null`, `0` non-finite** (`Short 1.325332`, `32K 0.620107 <= 0.6203`).
   - **Host Safety:** mean `63.0W / 85°C / 87.53 GiB` UMA (`lazy_graph_captures = 0`, `term_rc = 0`).
+
+
+---
+
+## 11. Sprint 32 Certified Milestone Summary
+
+- **Locked ON Defaults (100% Clean-Room MIT, Zero Env Overrides):**
+  - **`DENSEW4R1` (`B16-RHT` + `H2-GPTQ` `NVFP4` Dense Sidecar, `qwen4_dense_rht_nvfp4.bin`, `854 MiB`, `361` entries across `L2..L38`, auto-discovered next to `--model`):** `tools/pack_dense_rht_nvfp4.py` + `src/models/qwen4/kernels_dense_rht_nvfp4.{h,cu}` (`54/54` kernels `STACK:0 LOCAL:0`, `CALL.REL == 0`): ALL 12 dense families hit `cos = 0.99834–0.99991` W4A16.
+    - **Decode/Verify (`SPARKLES_DENSE_RHT_DECODE_MASK=0xFE1`, uniform `T <= 32`):** `gdn_qkv`, `sh_gate/up` (fused `shared_gu_swiglu_rht16`), `sh_down`, and all 4 `hc_attn/mlp_down/up` projections across `L2..L38` (`209–237 GB/s`, `0.92 us` graphed `rht16`).
+    - **Selective 1-Term `WHT-16` `OMMA.SF` Prefill (`SPARKLES_DENSE_RHT_PREFILL_MASK=0x003`, `L10..L38`, `33 MiB` `W_sf_T`):** `gdn_qkv | gdn_z` sharing ONE `launch_rht16_bf16_to_nvfp4_1term` quantizer per layer (`226.3 TFLOPS` `BN=128`, `0` extra CUDA Graph nodes: `8,951`).
+  - **32K NLL Headroom Recovery & Lossless Prefill Compression (`kernels_qsa.cu`, `kernels_gdn_ple.cu`, `sm121_nvfp4_prefill.cuh`):** `MQ1-OMMA-P2T` (2-term FP8 `P` in `PV`, `35x` lower PV error -> cut `32K` NLL `-0.0040` before selective 1-term prefill), `qsa_idx_score_select_tiled16_v2_fp8_tc_kernel` (`1.87x`, `-58.6 ms` @ `32K`, bit-exact), 3-CTA `gdn_wy_gram_prep_wu_fused_f16`, `ple_gate`/`ple_conv_vec4`, `st_cs_zero_256b`.
+  - **Lossless `DFlash2` + `T=2` Decode Shave (`dflash2.{h,cu}`, `kernels_decode.cu`, zero PDL):** Lowered TC batch routing `ROWS >= 4 -> ROWS >= 2` (`-1.32 ms` per `T=2` round) + `FP8 sk=2` (`269.4 GB/s`) + `T >= 2` HC TC fallback + 7 lossless `dflash2.cu` upgrades + calibrated `SPARKLES_DF2_COST_V39=1` default.
+- **Certified 4-Lane SMB Pre-Push Gate (`--effort low`, zero env overrides) vs Same-Day `v3.9.0`:**
+  - **Decode (`15/15` gates, `0` loops/caps):** `code` **`220.23 tok/s`** (`+6.35%`), `prose` **`134.10 tok/s`** (`+8.08%`), `structured` **`338.45 tok/s`** (`+4.95%`).
+  - **Concurrency:** `C1` **`175.50`** (`+12.35%`, stream `192.69`), `C2` **`243.91`** (`+7.62%`), **`C4` `324.36`** (`+1.73%`), `C8` **`428.83`** (`stream 59.33 +3.3%`, peak `440.6`).
+  - **Cold Prefill (breaks `10K+ tok/s`!):** `8K` **`10,005`** (`+1.59%`), `32K` **`10,069`** (`+2.31%`), `64K` **`9,997`** (`+3.80%`), `128K` **`9,814`** (`+2.81%`), `256K` **`9,670`** (`+4.03%`); Warm Replay TTFT `17/21/29/43/70 ms`.
+  - **Fidelity:** **`20.0/20`, `lossy: null`, `0` non-finite** — **`32K 0.618406`** (`-0.0017` BETTER than `v3.9.0`!), `Short 1.326967`, `Overall 0.926479` (BETTER than `v3.9.0`!).
+  - **Host Safety:** mean `64.2W` / peak `83.7W` (`-0.2W` lower peak than `v3.9.0`) / `86°C` / `89.42 GiB` UMA (`lazy_graph_captures = 0`, `term_rc = 0`).

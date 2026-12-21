@@ -492,6 +492,19 @@ __device__ __forceinline__ void st_cs_u4(void* dst, uint4 v) {
                  :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 
+__device__ __forceinline__ void st_cs_zero_256b(void* dst) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    const uint32_t z = 0u;
+    asm volatile("st.global.cs.v8.u32 [%0], {%1, %1, %1, %1, %1, %1, %1, %1};"
+                 :: "l"(dst), "r"(z) : "memory");
+#else
+    const uint4 zv = make_uint4(0u, 0u, 0u, 0u);
+    uint4* p = reinterpret_cast<uint4*>(dst);
+    st_cs_u4(p + 0, zv);
+    st_cs_u4(p + 1, zv);
+#endif
+}
+
 __device__ __forceinline__ void st_cs_u2(void* dst, uint2 v) {
     asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
                  :: "l"(dst), "r"(v.x), "r"(v.y) : "memory");
@@ -1312,11 +1325,16 @@ __global__ void __launch_bounds__(NT) k_quant_x_moe_nvfp4_2term_zero_acc(
             }
             if (acc_zero != nullptr) {
                 uint4* z = reinterpret_cast<uint4*>(acc_zero + static_cast<size_t>(tok) * H + static_cast<size_t>(tid) * 16u);
-                const uint4 zv = make_uint4(0u, 0u, 0u, 0u);
-                st_cs_u4(z + 0, zv);
-                st_cs_u4(z + 1, zv);
-                st_cs_u4(z + 2, zv);
-                st_cs_u4(z + 3, zv);
+                if ((reinterpret_cast<uintptr_t>(z) & 31u) == 0u) {
+                    st_cs_zero_256b(z + 0);
+                    st_cs_zero_256b(z + 2);
+                } else {
+                    const uint4 zv = make_uint4(0u, 0u, 0u, 0u);
+                    st_cs_u4(z + 0, zv);
+                    st_cs_u4(z + 1, zv);
+                    st_cs_u4(z + 2, zv);
+                    st_cs_u4(z + 3, zv);
+                }
             }
         }
         const uint32_t hi_u = static_cast<uint32_t>(sf_hi);
