@@ -190,9 +190,13 @@ private:
     std::string              tc_error_;
     std::vector<CompletedToolCall> completed_calls_;
 
+    bool in_param_value() const {
+        return tc_state_ == TC_STREAM_STRING_VAL || tc_state_ == TC_BUFFER_TYPED_VAL;
+    }
+
     static std::string extract_valid_utf8(std::string& buf, bool flush_all);
     bool check_and_flush_buffer(std::string& buf, std::string& out, bool flush_all);
-    void advance_tool_parser(Delta& d, bool closing_tag);
+    void advance_tool_parser(Delta& d, bool closing_tag, bool is_eof = false);
     std::string lookup_param_type(const std::string& fn, const std::string& key) const;
     static std::string decode_typed_param_json(const std::string& raw, const std::string& schema_type);
 };

@@ -206,8 +206,11 @@ test-lm-head-q2: $(BUILD_DIR)/test_lm_head_q2
 test-nvfp4-prefill: $(BUILD_DIR)/test_sm121_nvfp4_prefill
 	./$(BUILD_DIR)/test_sm121_nvfp4_prefill
 
-test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) $(if $(filter 1,$(ENABLE_GLIMMER)),$(BUILD_DIR)/test_glimmer_host) test-opencode-stress-selftest test-cli
+test-cpu: $(IMAGE_TEST_BIN) $(if $(filter 1,$(ENABLE_QWEN4)),$(BUILD_DIR)/test_qwen4_bpe) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) $(if $(filter 1,$(ENABLE_GLIMMER)),$(BUILD_DIR)/test_glimmer_host) test-opencode-stress-selftest test-cli
 	./$(IMAGE_TEST_BIN)
+ifeq ($(ENABLE_QWEN4),1)
+	./$(BUILD_DIR)/test_qwen4_bpe
+endif
 ifeq ($(ENABLE_M5),1)
 	./$(BUILD_DIR)/test_m5_host
 endif

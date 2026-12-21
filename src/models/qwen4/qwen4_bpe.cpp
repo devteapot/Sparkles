@@ -917,6 +917,92 @@ RenderedChat Qwen4Tokenizer::apply_chat_template(
     return res;
 }
 
+enum class ParamCloseStatus {
+    NONE = 0,
+    NEED_MORE,
+    CONFIRMED
+};
+
+struct ParamCloseMatch {
+    ParamCloseStatus status    = ParamCloseStatus::NONE;
+    size_t           pos       = std::string::npos;
+    size_t           close_len = 0u;
+};
+
+/* Bounded lookahead after "\n</parameter>" / "\r\n</parameter>" (or bare "</parameter>" at
+ * parameter start): at most 48 ASCII whitespace bytes + 12 bytes for "</tool_call>" = <=60B
+ * trailing lookahead window so streaming stays bounded and deterministic across chunk splits. */
+static constexpr size_t PARAM_CLOSE_MAX_WS_LOOKAHEAD = 48u;
+
+static inline bool is_ascii_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static ParamCloseMatch find_param_close(const std::string& buf, bool at_param_start, bool is_eof) {
+    static constexpr std::string_view kSuccParam = "<parameter=";
+    static constexpr std::string_view kSuccFunc  = "</function>";
+    static constexpr std::string_view kSuccTool  = "</tool_call>";
+
+    auto starts_with = [](std::string_view sv, std::string_view pfx) -> bool {
+        return sv.size() >= pfx.size() && sv.compare(0u, pfx.size(), pfx) == 0;
+    };
+    auto is_strict_prefix_of = [](std::string_view sv, std::string_view pfx) -> bool {
+        return sv.size() < pfx.size() && pfx.compare(0u, sv.size(), sv) == 0;
+    };
+
+    size_t search_from = 0u;
+    while (search_from < buf.size()) {
+        size_t pos  = std::string::npos;
+        size_t clen = 0u;
+
+        /* Only allow bare "</parameter>" at offset 0 when NO parameter bytes have been emitted yet
+         * (i.e. genuinely empty parameter `<parameter=k>\n</parameter>`), never after streaming chunks! */
+        if (search_from == 0u && at_param_start && buf.compare(0u, 12u, "</parameter>") == 0) {
+            pos  = 0u;
+            clen = 12u;
+        } else {
+            const size_t p_crlf = buf.find("\r\n</parameter>", search_from);
+            const size_t p_lf   = buf.find("\n</parameter>", search_from);
+            if (p_crlf != std::string::npos && (p_lf == std::string::npos || p_crlf <= p_lf)) {
+                pos  = p_crlf;
+                clen = 14u;
+            } else if (p_lf != std::string::npos) {
+                pos  = p_lf;
+                clen = 13u;
+            } else {
+                break;
+            }
+        }
+
+        const size_t after = pos + clen;
+        size_t ws_end = after;
+        while (ws_end < buf.size() && is_ascii_ws(buf[ws_end])) {
+            ++ws_end;
+        }
+        const size_t ws_len = ws_end - after;
+        const std::string_view rem(buf.data() + ws_end, buf.size() - ws_end);
+
+        if (ws_len <= PARAM_CLOSE_MAX_WS_LOOKAHEAD) {
+            if (starts_with(rem, kSuccParam) || starts_with(rem, kSuccFunc) ||
+                starts_with(rem, kSuccTool)  || (is_eof && rem.empty())) {
+                return ParamCloseMatch{ParamCloseStatus::CONFIRMED, pos, clen};
+            }
+            if (!is_eof &&
+                (rem.empty() ||
+                 is_strict_prefix_of(rem, kSuccParam) ||
+                 is_strict_prefix_of(rem, kSuccFunc)  ||
+                 is_strict_prefix_of(rem, kSuccTool))) {
+                return ParamCloseMatch{ParamCloseStatus::NEED_MORE, pos, clen};
+            }
+        }
+
+        /* Confirmed literal payload text: continue scanning past this candidate. */
+        search_from = pos + clen;
+    }
+
+    return ParamCloseMatch{ParamCloseStatus::NONE, std::string::npos, 0u};
+}
+
 std::string Qwen4Tokenizer::build_completed_turn_visible_key(
     const std::string& visible_prefix_before_gen,
     const std::vector<int32_t>& generated_tokens,
@@ -924,44 +1010,193 @@ std::string Qwen4Tokenizer::build_completed_turn_visible_key(
 {
     if (visible_prefix_before_gen.empty()) return "";
     /* Extract visible content and optional <tool_call>...</tool_call> blocks after </think>,
-     * stopping strictly BEFORE <|im_end|> so turn N+1 evaluates <|im_end|>\n cleanly! */
+     * stopping strictly BEFORE <|im_end|> so turn N+1 evaluates <|im_end|>\n cleanly!
+     * Mirror StreamTextDecoder's parameter-value awareness so literal <think>, </think>,
+     * <tool_call>, </tool_call>, <|im_start|>, or \n</parameter> inside a parameter payload
+     * never corrupts in_think or prematurely closes/invalidates the prefix-cache key. */
+    enum VkTcState {
+        VK_WAIT_FUNC = 0,
+        VK_WAIT_PARAM,
+        VK_IN_PARAM_VAL,
+        VK_WAIT_CLOSE
+    };
+
     bool in_think = thinking_prefilled_open;
     bool in_tc = false;
     bool saw_tc = false;
+    VkTcState vk_state = VK_WAIT_FUNC;
+    bool vk_param_at_start = false;
+    std::string vk_buf;
     std::string lead_body;
     std::string cur_tc_body;
     std::vector<std::string> tc_bodies;
 
+    auto skip_vk_ws = [&]() {
+        size_t i = 0u;
+        while (i < vk_buf.size() && is_ascii_ws(vk_buf[i])) ++i;
+        if (i > 0u) vk_buf.erase(0u, i);
+    };
+
+    auto advance_vk = [&]() -> bool {
+        while (true) {
+            if (vk_state == VK_WAIT_FUNC) {
+                skip_vk_ws();
+                static constexpr std::string_view kFuncPfx = "<function=";
+                if (vk_buf.size() < kFuncPfx.size()) {
+                    return kFuncPfx.compare(0u, vk_buf.size(), vk_buf) == 0;
+                }
+                if (vk_buf.compare(0u, kFuncPfx.size(), kFuncPfx) != 0) return false;
+                const size_t gt = vk_buf.find('>', kFuncPfx.size());
+                if (gt == std::string::npos) {
+                    return vk_buf.find('\n', kFuncPfx.size()) == std::string::npos &&
+                           vk_buf.find('\r', kFuncPfx.size()) == std::string::npos;
+                }
+                if (gt + 1u == vk_buf.size()) return true;
+                size_t gt_len = 0u;
+                if (vk_buf[gt + 1u] == '\n') {
+                    gt_len = 2u;
+                } else if (vk_buf[gt + 1u] == '\r') {
+                    if (gt + 2u == vk_buf.size()) return true;
+                    if (vk_buf[gt + 2u] == '\n') gt_len = 3u;
+                }
+                if (gt_len == 0u) return false;
+                const std::string raw_fn = vk_buf.substr(kFuncPfx.size(), gt - kFuncPfx.size());
+                if (raw_fn.find('\n') != std::string::npos || raw_fn.find('\r') != std::string::npos ||
+                    raw_fn.find('<') != std::string::npos || trim_whitespace(raw_fn).empty()) {
+                    return false;
+                }
+                vk_buf.erase(0u, gt + gt_len);
+                vk_state = VK_WAIT_PARAM;
+                continue;
+            }
+
+            if (vk_state == VK_WAIT_PARAM) {
+                skip_vk_ws();
+                static constexpr std::string_view kParamPfx = "<parameter=";
+                static constexpr std::string_view kFuncEnd  = "</function>";
+                if (vk_buf.size() >= kFuncEnd.size() &&
+                    vk_buf.compare(0u, kFuncEnd.size(), kFuncEnd) == 0) {
+                    vk_buf.erase(0u, kFuncEnd.size());
+                    vk_state = VK_WAIT_CLOSE;
+                    continue;
+                }
+                if (vk_buf.size() < kParamPfx.size()) {
+                    const bool p_ok = (kParamPfx.compare(0u, vk_buf.size(), vk_buf) == 0);
+                    const size_t flen = std::min(vk_buf.size(), kFuncEnd.size());
+                    const bool f_ok = (kFuncEnd.compare(0u, flen, vk_buf, 0u, flen) == 0);
+                    return p_ok || f_ok;
+                }
+                if (vk_buf.compare(0u, kParamPfx.size(), kParamPfx) != 0) return false;
+                const size_t gt = vk_buf.find('>', kParamPfx.size());
+                if (gt == std::string::npos) {
+                    return vk_buf.find('\n', kParamPfx.size()) == std::string::npos &&
+                           vk_buf.find('\r', kParamPfx.size()) == std::string::npos;
+                }
+                if (gt + 1u == vk_buf.size()) return true;
+                size_t gt_len = 0u;
+                if (vk_buf[gt + 1u] == '\n') {
+                    gt_len = 2u;
+                } else if (vk_buf[gt + 1u] == '\r') {
+                    if (gt + 2u == vk_buf.size()) return true;
+                    if (vk_buf[gt + 2u] == '\n') gt_len = 3u;
+                }
+                if (gt_len == 0u) return false;
+                const std::string raw_key = vk_buf.substr(kParamPfx.size(), gt - kParamPfx.size());
+                if (raw_key.find('\n') != std::string::npos || raw_key.find('\r') != std::string::npos ||
+                    raw_key.find('<') != std::string::npos || trim_whitespace(raw_key).empty()) {
+                    return false;
+                }
+                vk_buf.erase(0u, gt + gt_len);
+                vk_param_at_start = true;
+                vk_state = VK_IN_PARAM_VAL;
+                continue;
+            }
+
+            if (vk_state == VK_IN_PARAM_VAL) {
+                const ParamCloseMatch m = find_param_close(vk_buf, vk_param_at_start, /*is_eof=*/false);
+                if (m.status == ParamCloseStatus::CONFIRMED) {
+                    vk_buf.erase(0u, m.pos + m.close_len);
+                    vk_param_at_start = false;
+                    vk_state = VK_WAIT_PARAM;
+                    continue;
+                }
+                if (m.status == ParamCloseStatus::NEED_MORE) {
+                    if (m.pos > 0u) {
+                        vk_buf.erase(0u, m.pos);
+                        vk_param_at_start = false;
+                    }
+                    return true;
+                }
+                constexpr size_t HOLD = 14u;
+                if (vk_buf.size() > HOLD) {
+                    vk_buf.erase(0u, vk_buf.size() - HOLD);
+                    vk_param_at_start = false;
+                }
+                return true;
+            }
+
+            /* VK_WAIT_CLOSE: only optional whitespace is permitted before </tool_call>. */
+            skip_vk_ws();
+            return vk_buf.empty();
+        }
+    };
+
     for (int32_t tid : generated_tokens) {
         if (tid == im_end_id_ || tid == pad_id_) break;
+        if (in_tc) {
+            if (vk_state == VK_IN_PARAM_VAL) {
+                /* Inside an open parameter value: all non-EOS tokens (including literal
+                 * <think>, </think>, <tool_call>, </tool_call>, <|im_start|>) are payload text. */
+                const std::string piece = decode_token_bytes(tid);
+                cur_tc_body += piece;
+                vk_buf += piece;
+                if (!advance_vk()) return "";
+                continue;
+            }
+            if (tid == think_open_id_ || tid == think_close_id_ || tid == tool_call_open_id_) {
+                return "";
+            }
+            if (tid == tool_call_close_id_) {
+                if (vk_state != VK_WAIT_CLOSE || !trim_whitespace(vk_buf).empty()) {
+                    return "";
+                }
+                in_tc = false;
+                vk_buf.clear();
+                /* Strip single leading \r\n or \n matching P:"<tool_call>\n" + D:body */
+                if (cur_tc_body.size() >= 2u && cur_tc_body[0] == '\r' && cur_tc_body[1] == '\n') {
+                    cur_tc_body.erase(0, 2u);
+                } else if (!cur_tc_body.empty() && cur_tc_body[0] == '\n') {
+                    cur_tc_body.erase(0, 1u);
+                } else {
+                    return "";
+                }
+                tc_bodies.push_back(std::move(cur_tc_body));
+                cur_tc_body.clear();
+                continue;
+            }
+            if (is_special_token(tid)) return "";
+            const std::string piece = decode_token_bytes(tid);
+            cur_tc_body += piece;
+            vk_buf += piece;
+            if (!advance_vk()) return "";
+            continue;
+        }
         if (tid == think_open_id_)  { in_think = true;  continue; }
         if (tid == think_close_id_) { in_think = false; continue; }
         if (in_think) continue;
         if (tid == tool_call_open_id_) {
-            if (in_tc) return "";
             in_tc = true;
             saw_tc = true;
+            vk_state = VK_WAIT_FUNC;
+            vk_param_at_start = false;
+            vk_buf.clear();
             cur_tc_body.clear();
             continue;
         }
         if (tid == tool_call_close_id_) {
-            if (!in_tc) return "";
-            in_tc = false;
-            /* Strip single leading \r\n or \n matching P:"<tool_call>\n" + D:body */
-            if (cur_tc_body.size() >= 2u && cur_tc_body[0] == '\r' && cur_tc_body[1] == '\n') {
-                cur_tc_body.erase(0, 2u);
-            } else if (!cur_tc_body.empty() && cur_tc_body[0] == '\n') {
-                cur_tc_body.erase(0, 1u);
-            } else {
-                return "";
-            }
-            tc_bodies.push_back(std::move(cur_tc_body));
-            cur_tc_body.clear();
-            continue;
+            return "";
         }
-        if (in_tc) {
-            cur_tc_body += decode_token_bytes(tid);
-        } else if (saw_tc) {
+        if (saw_tc) {
             /* Unexpected trailing text after </tool_call> (ignore pure whitespace only if none) */
             std::string piece = decode_token_bytes(tid);
             if (!trim_whitespace(piece).empty()) return "";
@@ -1203,28 +1438,7 @@ std::string StreamTextDecoder::decode_typed_param_json(const std::string& raw, c
     return jv.to_json(false);
 }
 
-static size_t find_param_close(const std::string& buf, bool at_param_start, size_t& close_len) {
-    /* Only allow bare "</parameter>" at offset 0 when NO parameter bytes have been emitted yet
-     * (i.e. genuinely empty parameter `<parameter=k>\n</parameter>`), never after streaming chunks! */
-    if (at_param_start && buf.compare(0, 12u, "</parameter>") == 0) {
-        close_len = 12u;
-        return 0u;
-    }
-    const size_t p_crlf = buf.find("\r\n</parameter>");
-    const size_t p_lf   = buf.find("\n</parameter>");
-    if (p_crlf != std::string::npos && (p_lf == std::string::npos || p_crlf <= p_lf)) {
-        close_len = 14u;
-        return p_crlf;
-    }
-    if (p_lf != std::string::npos) {
-        close_len = 13u;
-        return p_lf;
-    }
-    close_len = 0u;
-    return std::string::npos;
-}
-
-void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
+void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag, bool is_eof) {
     auto emit_arg_delta = [&](const std::string& frag) {
         if (frag.empty()) return;
         tc_cur_args_json_ += frag;
@@ -1399,23 +1613,35 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
         }
 
         if (tc_state_ == TC_STREAM_STRING_VAL) {
-            size_t clen = 0u;
-            size_t pos = find_param_close(tc_buf_, tc_param_at_start_, clen);
-            if (pos != std::string::npos) {
-                emit_arg_delta(json_escape_inner(std::string_view(tc_buf_.data(), pos)) + "\"");
-                tc_buf_.erase(0, pos + clen);
+            const ParamCloseMatch m = find_param_close(tc_buf_, tc_param_at_start_, is_eof || closing_tag);
+            if (m.status == ParamCloseStatus::CONFIRMED) {
+                emit_arg_delta(json_escape_inner(std::string_view(tc_buf_.data(), m.pos)) + "\"");
+                tc_buf_.erase(0u, m.pos + m.close_len);
                 tc_param_at_start_ = false;
                 tc_state_ = TC_WAIT_PARAM;
                 continue;
             }
+            if (m.status == ParamCloseStatus::NEED_MORE) {
+                /* Everything strictly before the held candidate close is guaranteed literal payload. */
+                if (!closing_tag && !is_eof && m.pos > 0u) {
+                    size_t emit_n = m.pos;
+                    while (emit_n > 0u && (((uint8_t)tc_buf_[emit_n] & 0xC0u) == 0x80u)) --emit_n;
+                    if (emit_n > 0u) {
+                        emit_arg_delta(json_escape_inner(std::string_view(tc_buf_.data(), emit_n)));
+                        tc_buf_.erase(0u, emit_n);
+                        tc_param_at_start_ = false;
+                    }
+                }
+                break;
+            }
             /* Stream all bytes safely ahead of the 14-byte "\r\n</parameter>" holdback window! */
             constexpr size_t HOLD = 14u;
-            if (!closing_tag && tc_buf_.size() > HOLD) {
+            if (!closing_tag && !is_eof && tc_buf_.size() > HOLD) {
                 size_t emit_n = tc_buf_.size() - HOLD;
                 while (emit_n > 0u && (((uint8_t)tc_buf_[emit_n] & 0xC0u) == 0x80u)) --emit_n;
                 if (emit_n > 0u) {
                     emit_arg_delta(json_escape_inner(std::string_view(tc_buf_.data(), emit_n)));
-                    tc_buf_.erase(0, emit_n);
+                    tc_buf_.erase(0u, emit_n);
                     tc_param_at_start_ = false;
                 }
             }
@@ -1423,11 +1649,10 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
         }
 
         if (tc_state_ == TC_BUFFER_TYPED_VAL) {
-            size_t clen = 0u;
-            size_t pos = find_param_close(tc_buf_, tc_param_at_start_, clen);
-            if (pos != std::string::npos) {
-                std::string raw_val = tc_buf_.substr(0, pos);
-                tc_buf_.erase(0, pos + clen);
+            const ParamCloseMatch m = find_param_close(tc_buf_, tc_param_at_start_, is_eof || closing_tag);
+            if (m.status == ParamCloseStatus::CONFIRMED) {
+                std::string raw_val = tc_buf_.substr(0u, m.pos);
+                tc_buf_.erase(0u, m.pos + m.close_len);
                 emit_arg_delta(decode_typed_param_json(raw_val, tc_cur_param_type_));
                 tc_param_at_start_ = false;
                 tc_state_ = TC_WAIT_PARAM;
@@ -1472,6 +1697,25 @@ void StreamTextDecoder::advance_tool_parser(Delta& d, bool closing_tag) {
 StreamTextDecoder::Delta StreamTextDecoder::push_token(int32_t token_id) {
     Delta d{};
     if (!tok_) return d;
+
+    /* Inside an open XML parameter value, treat every non-EOS token — including literal
+     * <think>, </think>, <tool_call>, </tool_call>, <|im_start|>, etc. — as raw parameter
+     * payload bytes rather than aborting, toggling in_think_, or prematurely closing the call.
+     * Only true EOS (<|im_end|> / <|endoftext|>) or a confirmed </parameter> -> </function> ->
+     * </tool_call> sequence exits the tool call. */
+    if (parse_tool_calls_ && in_param_value()) {
+        if (token_id == tok_->eos_id() || token_id == tok_->im_end_id() || token_id == tok_->pad_id()) {
+            tc_error_ = "Unexpected EOS token inside an open tool call";
+            return d;
+        }
+        utf8_buf_ += tok_->decode_token_bytes(token_id);
+        std::string valid_str = extract_valid_utf8(utf8_buf_, false);
+        if (valid_str.empty()) return d;
+        tc_buf_ += valid_str;
+        tc_raw_body_ += valid_str;
+        advance_tool_parser(d, /*closing_tag=*/false, /*is_eof=*/false);
+        return d;
+    }
 
     if (split_think_) {
         if (token_id == tok_->think_open_id()) {
@@ -1596,7 +1840,7 @@ StreamTextDecoder::Delta StreamTextDecoder::finish() {
         }
     }
     if (parse_tool_calls_ && tc_state_ != TC_OUTSIDE) {
-        advance_tool_parser(d, false);
+        advance_tool_parser(d, /*closing_tag=*/false, /*is_eof=*/true);
         /* Generation ended before </tool_call>: fail explicitly rather than emitting a half-closed call! */
         if (tc_error_.empty()) {
             tc_error_ = "Generation ended inside an incomplete tool call";
