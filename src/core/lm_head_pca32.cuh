@@ -68,6 +68,8 @@ static constexpr uint32_t kDefaultMaxH     = 8192u;
 static constexpr uint32_t kMinAlign        = 256u;
 static constexpr uint32_t kSamplerThreads  = 512u;
 static constexpr uint32_t kSamplerMaxCand  = 1024u;
+static constexpr uint32_t kExactTopKMax    = 64u;
+static constexpr uint32_t kTopKSeedCount   = 64u;
 
 /* Fallback bitmask written per token t. */
 static constexpr uint32_t kFlagNone             = 0u;
@@ -76,7 +78,7 @@ static constexpr uint32_t kFlagNonFiniteOrEmpty = 1u << 1; /* NaN/Inf, 0 survivo
 static constexpr uint32_t kFlagInvalidParams    = 1u << 2; /* T<=0, min_p<=0, or top_k==1 */
 static constexpr uint32_t kFlagSamplerOverflow  = 1u << 3; /* top_k/top_p active & min_p survivors > 1024 */
 
-/* Strict bypass gate: callers MUST check this before invoking exact T>0 screening. */
+/* Strict bypass gate (M5 default): callers MUST check this before invoking exact T>0 min_p screening. */
 inline bool can_use_exact_stoch_screen(
     float temperature,
     float min_p,
@@ -87,6 +89,24 @@ inline bool can_use_exact_stoch_screen(
     bool has_penalties = false)
 {
     return (temperature > 0.0f) && (top_k != 1u) && (min_p > 0.0f) &&
+           !need_logprobs && !echo && !has_logit_bias && !has_penalties;
+}
+
+/* Extended exact gate supporting BOTH min_p > 0 AND exact top_k <= 64 (min_p == 0, any top_p).
+ * Mathematically lossless because top_p is applied after top_k and every row with UB(v) >= tau_k
+ * is rescored at full exact precision. */
+inline bool can_use_exact_stoch_or_topk_screen(
+    float temperature,
+    float min_p,
+    uint32_t top_k,
+    bool need_logprobs,
+    bool echo,
+    bool has_logit_bias = false,
+    bool has_penalties = false)
+{
+    const bool minp_ok = (min_p > 0.0f) && (top_k != 1u);
+    const bool topk_ok = (min_p == 0.0f) && (top_k >= 1u) && (top_k <= kExactTopKMax);
+    return (temperature > 0.0f) && (minp_ok || topk_ok) &&
            !need_logprobs && !echo && !has_logit_bias && !has_penalties;
 }
 
@@ -1284,6 +1304,357 @@ __global__ void __launch_bounds__(32) k_q4_eval_seed_lb(
 }
 
 /* ============================================================================
+ * 6B. Stage 1B-TopK: Exact top_k <= 64 (min_p == 0) Certified Threshold tau_k
+ *     Leaves M5 min_p > 0 kernels 100% bit-exact untouched!
+ *     Uses ws.cand_ids / ws.cand_logits as zero-extra-VRAM scratch before Stage 1C.
+ * ============================================================================ */
+
+template <uint32_t N>
+__device__ __forceinline__ void bitonic_sort_val_id_desc(
+    float* __restrict__ s_val,
+    int32_t* __restrict__ s_id,
+    uint32_t tid,
+    uint32_t bdim)
+{
+    #pragma unroll 1
+    for (uint32_t k = 2u; k <= N; k <<= 1) {
+        #pragma unroll 1
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            #pragma unroll 1
+            for (uint32_t idx = tid; idx < N; idx += bdim) {
+                const uint32_t ixj = idx ^ j;
+                if (ixj > idx) {
+                    const bool    asc = ((idx & k) == 0u);
+                    const float   va  = s_val[idx];
+                    const int32_t ia  = s_id[idx];
+                    const float   vb  = s_val[ixj];
+                    const int32_t ib  = s_id[ixj];
+                    const bool b_better = (vb > va) || (vb == va && ib < ia);
+                    if (asc ? b_better : !b_better) {
+                        s_val[idx] = vb; s_id[idx] = ib;
+                        s_val[ixj] = va; s_id[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+/* Stage 1B-TopK Part 1: G_topk CTAs per token find exact per-slice top-64 rows by z_q4(v)
+ * directly from L2-hot ub_logits[t, v] - row_err_l2[v] * x_l2_eff[t].
+ * Zero local memory (STACK:0 LOCAL:0); instant exit when sp.min_p > 0.0f. */
+template <int = 0>
+__global__ void __launch_bounds__(256) k_q4_topk_seed_ctas(
+    const float* __restrict__ ub_logits,
+    const float* __restrict__ row_err_l2,
+    const float* __restrict__ x_l2_eff,
+    const uint64_t* __restrict__ seed_max_u64,
+    const StochSampleParams* __restrict__ d_params,
+    uint32_t* __restrict__ fallback_flags,
+    int32_t* __restrict__ tmp_ids,
+    float* __restrict__ tmp_vals,
+    uint32_t T,
+    uint32_t V,
+    uint32_t max_candidates)
+{
+    const uint32_t t = blockIdx.y;
+    if (t >= T) return;
+
+    const StochSampleParams sp = d_params[t];
+    if (sp.min_p > 0.0f) return; /* min_p > 0 handled exclusively by k_q4_eval_seed_lb_ext */
+    if (fallback_flags[t] != 0u) return;
+
+    const uint32_t tid = threadIdx.x;
+    if (!(sp.temperature > 0.0f) || sp.top_k == 0u || sp.top_k > kExactTopKMax) {
+        if (blockIdx.x == 0u && tid == 0u) atomicOr(&fallback_flags[t], kFlagInvalidParams);
+        return;
+    }
+    const uint64_t pk0 = seed_max_u64[t];
+    if (pk0 == 0ull || pk0 == 0xFFFFFFFFFFFFFFFFull) {
+        if (blockIdx.x == 0u && tid == 0u) atomicOr(&fallback_flags[t], kFlagNonFiniteOrEmpty);
+        return;
+    }
+
+    __shared__ float    s_val[512];
+    __shared__ int32_t  s_id[512];
+    __shared__ uint32_t s_cnt;
+    __shared__ float    s_thresh;
+    __shared__ int32_t  s_thresh_id;
+    __shared__ uint32_t s_nan;
+
+    s_val[tid]        = -FLT_MAX;
+    s_id[tid]         = (int32_t)V;
+    s_val[tid + 256u] = -FLT_MAX;
+    s_id[tid + 256u]  = (int32_t)V;
+    if (tid == 0u) {
+        s_cnt       = kTopKSeedCount;
+        s_thresh    = -FLT_MAX;
+        s_thresh_id = (int32_t)V;
+        s_nan       = 0u;
+    }
+    __syncthreads();
+
+    auto compact_to_64 = [&]() {
+        bitonic_sort_val_id_desc<512u>(s_val, s_id, tid, 256u);
+        if (tid >= kTopKSeedCount) {
+            s_val[tid] = -FLT_MAX;
+            s_id[tid]  = (int32_t)V;
+        }
+        s_val[tid + 256u] = -FLT_MAX;
+        s_id[tid + 256u]  = (int32_t)V;
+        if (tid == 0u) {
+            s_cnt       = kTopKSeedCount;
+            s_thresh    = s_val[kTopKSeedCount - 1u];
+            s_thresh_id = s_id[kTopKSeedCount - 1u];
+        }
+        __syncthreads();
+    };
+
+    const float   xl2     = x_l2_eff[t];
+    const float*  row_ub  = ub_logits + (uint64_t)t * V;
+    const float4* row_ub4 = reinterpret_cast<const float4*>(row_ub);
+    const float4* err4    = reinterpret_cast<const float4*>(row_err_l2);
+
+    const uint32_t vec4   = V >> 2;
+    const uint32_t G      = gridDim.x;
+    const uint32_t chunk4 = (vec4 + G - 1u) / G;
+    const uint32_t vi_beg = blockIdx.x * chunk4;
+    const uint32_t vi_end = (vi_beg + chunk4 < vec4) ? (vi_beg + chunk4) : vec4;
+    const uint32_t n_vec4 = (vi_end > vi_beg) ? (vi_end - vi_beg) : 0u;
+    const uint32_t n_iter = (n_vec4 + 255u) >> 8;
+
+    bool saw_nan = false;
+    for (uint32_t it = 0u; it < n_iter; ++it) {
+        const uint32_t vi = vi_beg + (it << 8) + tid;
+        const bool     ok = (vi < vi_end);
+        float z0 = -FLT_MAX, z1 = -FLT_MAX, z2 = -FLT_MAX, z3 = -FLT_MAX;
+        if (ok) {
+            const float4 u4 = row_ub4[vi];
+            const float4 e4 = err4[vi];
+            z0 = fmaf(-e4.x, xl2, u4.x);
+            z1 = fmaf(-e4.y, xl2, u4.y);
+            z2 = fmaf(-e4.z, xl2, u4.z);
+            z3 = fmaf(-e4.w, xl2, u4.w);
+            if (isnan(u4.x) || isnan(u4.y) || isnan(u4.z) || isnan(u4.w) ||
+                isnan(z0)   || isnan(z1)   || isnan(z2)   || isnan(z3)) {
+                saw_nan = true;
+            }
+        }
+        const int32_t r0 = (int32_t)(vi << 2);
+        #pragma unroll 1
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const float   zv    = (c == 0u) ? z0 : ((c == 1u) ? z1 : ((c == 2u) ? z2 : z3));
+            const int32_t rv    = r0 + (int32_t)c;
+            const float   thr_v = *reinterpret_cast<const volatile float*>(&s_thresh);
+            const int32_t thr_i = *reinterpret_cast<const volatile int32_t*>(&s_thresh_id);
+            const bool    keep  = ok && (zv > thr_v || (zv == thr_v && rv < thr_i));
+            if (keep) {
+                const uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < 512u) {
+                    s_val[pos] = zv;
+                    s_id[pos]  = rv;
+                }
+            }
+            __syncthreads();
+            if (*reinterpret_cast<const volatile uint32_t*>(&s_cnt) >= 256u) {
+                compact_to_64();
+            }
+        }
+    }
+
+    const uint32_t tail0 = vec4 << 2;
+    if (blockIdx.x == 0u && tail0 < V) {
+        const uint32_t r  = tail0 + tid;
+        const bool     ok = (r < V);
+        float zt = -FLT_MAX;
+        if (ok) {
+            const float u = row_ub[r];
+            zt = fmaf(-row_err_l2[r], xl2, u);
+            if (isnan(u) || isnan(zt)) saw_nan = true;
+        }
+        const float   thr_v = *reinterpret_cast<const volatile float*>(&s_thresh);
+        const int32_t thr_i = *reinterpret_cast<const volatile int32_t*>(&s_thresh_id);
+        const bool    keep  = ok && (zt > thr_v || (zt == thr_v && (int32_t)r < thr_i));
+        if (keep) {
+            const uint32_t pos = atomicAdd(&s_cnt, 1u);
+            if (pos < 512u) {
+                s_val[pos] = zt;
+                s_id[pos]  = (int32_t)r;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (saw_nan) atomicOr(&s_nan, 1u);
+    __syncthreads();
+    if (*reinterpret_cast<const volatile uint32_t*>(&s_nan) != 0u) {
+        if (tid == 0u) atomicOr(&fallback_flags[t], kFlagNonFiniteOrEmpty);
+        return;
+    }
+
+    if (*reinterpret_cast<const volatile uint32_t*>(&s_cnt) > kTopKSeedCount) {
+        compact_to_64();
+    }
+
+    if (tid < kTopKSeedCount) {
+        const uint64_t out_off = (uint64_t)t * max_candidates + (uint64_t)blockIdx.x * kTopKSeedCount + tid;
+        tmp_ids[out_off]  = s_id[tid];
+        tmp_vals[out_off] = s_val[tid];
+    }
+}
+
+/* Stage 1B-TopK Part 2: Unified exact seed threshold for BOTH min_p > 0 AND (min_p == 0, top_k <= 64).
+ * - min_p > 0: warp 0 executes bit-exact original seed evaluation; warps 1..7 exit immediately.
+ * - min_p == 0, top_k in [1..64]: merges G_topk*64 partial top-64 seeds in SMEM, evaluates exact
+ *   target logits across all 8 warps, and sets tau_k = exact_kth_largest(S) - 1e-3f <= true z_(k). */
+template <typename WeightViewT, typename ActT>
+__global__ void __launch_bounds__(256) k_q4_eval_seed_lb_ext(
+    WeightViewT w,
+    const ActT* __restrict__ x,
+    const uint64_t* __restrict__ seed_max_u64,
+    const StochSampleParams* __restrict__ d_params,
+    const int32_t* __restrict__ tmp_ids,
+    const float* __restrict__ tmp_vals,
+    float* __restrict__ z_max_lb,
+    float* __restrict__ tau_out,
+    uint32_t* __restrict__ fallback_flags,
+    uint32_t T,
+    uint32_t G_topk,
+    uint32_t max_candidates,
+    float output_multiplier)
+{
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const StochSampleParams sp = d_params[t];
+
+    /* Branch 1: min_p > 0 — bit-exact match to k_q4_eval_seed_lb */
+    if (sp.min_p > 0.0f) {
+        if (warp != 0u) return;
+        const bool params_ok = (sp.temperature > 0.0f) && (sp.top_k != 1u);
+        if (!params_ok) {
+            if (lane == 0u) {
+                z_max_lb[t] = -FLT_MAX;
+                tau_out[t]  = -FLT_MAX;
+                fallback_flags[t] |= kFlagInvalidParams;
+            }
+            return;
+        }
+        const uint64_t packed = seed_max_u64[t];
+        if (packed == 0ull || packed == 0xFFFFFFFFFFFFFFFFull) {
+            if (lane == 0u) {
+                z_max_lb[t] = -FLT_MAX;
+                tau_out[t]  = -FLT_MAX;
+                fallback_flags[t] |= kFlagNonFiniteOrEmpty;
+            }
+            return;
+        }
+        const uint32_t seed_row = ~(uint32_t)(packed & 0xFFFFFFFFull);
+        if (seed_row >= w.V) {
+            if (lane == 0u) {
+                z_max_lb[t] = -FLT_MAX;
+                tau_out[t]  = -FLT_MAX;
+                fallback_flags[t] |= kFlagNonFiniteOrEmpty;
+            }
+            return;
+        }
+        const ActT* x_row = x + (uint64_t)t * w.H;
+        const float z_seed = exact_row_dot_dispatch<WeightViewT, ActT>(w, x_row, seed_row, lane) * output_multiplier;
+        if (lane == 0u) {
+            if (!isfinite(z_seed)) {
+                z_max_lb[t] = -FLT_MAX;
+                tau_out[t]  = -FLT_MAX;
+                fallback_flags[t] |= kFlagNonFiniteOrEmpty;
+            } else {
+                const float mp = fminf(sp.min_p, 1.0f);
+                z_max_lb[t] = z_seed;
+                tau_out[t]  = z_seed + sp.temperature * logf(mp) - 1e-3f;
+            }
+        }
+        return;
+    }
+
+    /* Branch 2: min_p == 0 && top_k in [1..64] */
+    if (fallback_flags[t] != 0u) {
+        if (tid == 0u) { z_max_lb[t] = -FLT_MAX; tau_out[t] = -FLT_MAX; }
+        return;
+    }
+    if (!(sp.temperature > 0.0f) || sp.top_k == 0u || sp.top_k > kExactTopKMax) {
+        if (tid == 0u) {
+            z_max_lb[t] = -FLT_MAX;
+            tau_out[t]  = -FLT_MAX;
+            fallback_flags[t] |= kFlagInvalidParams;
+        }
+        return;
+    }
+
+    __shared__ float    s_val[1024];
+    __shared__ int32_t  s_id[1024];
+    __shared__ float    s_exact[128];
+    __shared__ int32_t  s_eid[128];
+    __shared__ uint32_t s_any_nan;
+
+    const uint32_t n_in   = G_topk * kTopKSeedCount;
+    const uint64_t in_off = (uint64_t)t * max_candidates;
+    for (uint32_t i = tid; i < 1024u; i += 256u) {
+        if (i < n_in) {
+            s_val[i] = tmp_vals[in_off + i];
+            s_id[i]  = tmp_ids[in_off + i];
+        } else {
+            s_val[i] = -FLT_MAX;
+            s_id[i]  = (int32_t)w.V;
+        }
+    }
+    if (tid == 0u) s_any_nan = 0u;
+    __syncthreads();
+
+    if (n_in <= 512u) {
+        bitonic_sort_val_id_desc<512u>(s_val, s_id, tid, 256u);
+    } else {
+        bitonic_sort_val_id_desc<1024u>(s_val, s_id, tid, 256u);
+    }
+
+    const uint32_t m_cap = (n_in < 128u) ? n_in : 128u;
+    const uint32_t m_eff = (w.V < m_cap) ? w.V : m_cap;
+    const ActT*    x_row = x + (uint64_t)t * w.H;
+
+    for (uint32_t m = warp; m < 128u; m += 8u) {
+        const int32_t row = (m < m_eff) ? s_id[m] : (int32_t)w.V;
+        float z_ex = -FLT_MAX;
+        if (row >= 0 && (uint32_t)row < w.V) {
+            z_ex = exact_row_dot_dispatch<WeightViewT, ActT>(w, x_row, (uint32_t)row, lane) * output_multiplier;
+        }
+        if (lane == 0u) {
+            if (m < m_eff && (row < 0 || (uint32_t)row >= w.V || !isfinite(z_ex))) {
+                atomicOr(&s_any_nan, 1u);
+            }
+            s_exact[m] = z_ex;
+            s_eid[m]   = row;
+        }
+    }
+    __syncthreads();
+
+    bitonic_sort_val_id_desc<128u>(s_exact, s_eid, tid, 256u);
+
+    if (tid == 0u) {
+        const uint32_t k_eff = (sp.top_k < m_eff) ? sp.top_k : m_eff;
+        if (s_any_nan != 0u || k_eff == 0u || !isfinite(s_exact[0]) || !isfinite(s_exact[k_eff - 1u])) {
+            z_max_lb[t] = -FLT_MAX;
+            tau_out[t]  = -FLT_MAX;
+            fallback_flags[t] |= kFlagNonFiniteOrEmpty;
+        } else {
+            z_max_lb[t] = s_exact[0];
+            /* Certified exact k-th largest lower bound with 1e-3f FP32 rounding margin */
+            tau_out[t]  = s_exact[k_eff - 1u] - 1e-3f;
+        }
+    }
+}
+
+/* ============================================================================
  * 7. Stage 1C: Certified Exact Survivor Compaction (L2-Hot Vectorized Scan)
  * ============================================================================ */
 
@@ -1550,8 +1921,11 @@ __global__ void __launch_bounds__(kSamplerThreads) k_q4_sample_survivors(
     }
 
     const float inv_t    = fast_rcp_f32(sp.temperature);
-    const float thr_minp = max_logit + sp.temperature * logf(fminf(sp.min_p, 1.0f));
-    const bool  use_topk = (sp.top_k > 1u && sp.top_k < V);
+    const float thr_minp = (sp.min_p > 0.0f)
+                               ? (max_logit + sp.temperature * logf(fminf(sp.min_p, 1.0f)))
+                               : -FLT_MAX;
+    const bool  use_topk = (sp.min_p > 0.0f) ? (sp.top_k > 1u && sp.top_k < V)
+                                             : (sp.top_k >= 1u && sp.top_k < V);
     const bool  use_topp = (sp.top_p > 0.0f && sp.top_p < 1.0f);
 
     float   g_best = -FLT_MAX;
@@ -1712,14 +2086,15 @@ __global__ void __launch_bounds__(256) k_q4_fill_pruned_logits(
     float* __restrict__ d_logits_out,
     const uint32_t* __restrict__ fallback_flags,
     uint32_t T,
-    uint32_t V)
+    uint32_t V,
+    float fill_val = -1e30f)
 {
     const uint32_t t = blockIdx.y;
     if (t >= T) return;
     if (fallback_flags[t] != 0u) return;
 
     float* row = d_logits_out + (uint64_t)t * V;
-    const float4 neg4 = make_float4(-1e30f, -1e30f, -1e30f, -1e30f);
+    const float4 neg4 = make_float4(fill_val, fill_val, fill_val, fill_val);
     const uint32_t vec4 = V >> 2;
     const uint32_t stride4 = gridDim.x * 256u;
     float4* row4 = reinterpret_cast<float4*>(row);
@@ -1729,7 +2104,7 @@ __global__ void __launch_bounds__(256) k_q4_fill_pruned_logits(
     const uint32_t tail0 = vec4 << 2;
     if (blockIdx.x == 0u) {
         for (uint32_t r = tail0 + threadIdx.x; r < V; r += 256u) {
-            row[r] = -1e30f;
+            row[r] = fill_val;
         }
     }
 }
@@ -1746,7 +2121,8 @@ __global__ void __launch_bounds__(256) k_q4_scatter_exact_logits(
     float* __restrict__ d_logits_out,
     uint32_t T,
     uint32_t V,
-    uint32_t max_candidates)
+    uint32_t max_candidates,
+    const StochSampleParams* __restrict__ d_params = nullptr)
 {
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
@@ -1805,6 +2181,12 @@ __global__ void __launch_bounds__(256) k_q4_scatter_exact_logits(
         uint32_t fb = kFlagNone;
         if (an != 0u || !isfinite(mx) || (mx + 1e-3f < z_max_lb[t])) {
             fb = kFlagNonFiniteOrEmpty;
+        } else if (d_params != nullptr) {
+            const StochSampleParams sp = d_params[t];
+            if (sp.min_p == 0.0f && sp.top_k >= 1u) {
+                const uint32_t k_need = (sp.top_k < V) ? sp.top_k : V;
+                if (n_cand < k_need) fb = kFlagNonFiniteOrEmpty;
+            }
         }
         ws_fallback_flags[t] = fb;
         if (out_fallback_flags) out_fallback_flags[t] = fb;
@@ -1877,7 +2259,9 @@ inline cudaError_t build_q4_from_fp8_rowscale(
     return cudaGetLastError();
 }
 
-/* Shared Stage 1 + Stage 2A exact screening core (CUDA-Graph-capture-safe). */
+/* Shared Stage 1 + Stage 2A exact screening core (CUDA-Graph-capture-safe).
+ * When allow_topk_no_minp == false (M5 default): 100% bit-exact original launch sequence!
+ * When allow_topk_no_minp == true: supports heterogeneous batches mixing min_p > 0 AND (min_p == 0, top_k <= 64). */
 template <typename WeightViewT, typename ActT>
 inline cudaError_t launch_exact_stoch_screen_core(
     const Q4Block64Weights& q4,
@@ -1887,7 +2271,8 @@ inline cudaError_t launch_exact_stoch_screen_core(
     uint32_t T,
     const ExactStochWorkspace& ws,
     float output_multiplier,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool allow_topk_no_minp = false)
 {
     if (T == 0u) return cudaSuccess;
     if (!q4.codes || !q4.meta || !q4.row_err_l2 || !q4.d_max_w_l2 || !exact_w.data || !x || !d_params) {
@@ -1946,10 +2331,27 @@ inline cudaError_t launch_exact_stoch_screen_core(
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
-    /* Stage 1B: Exact Seed Lower Bound z_max_lb <= z_max & Threshold tau */
-    detail::k_q4_eval_seed_lb<WeightViewT, ActT><<<T, 32, 0, stream>>>(
-        exact_w, x, ws.seed_max_u64, d_params, ws.z_max_lb, ws.tau, ws.fallback_flags,
-        T, output_multiplier);
+    /* Stage 1B: Certified Exact Lower Bound & Threshold tau */
+    if (!allow_topk_no_minp) {
+        detail::k_q4_eval_seed_lb<WeightViewT, ActT><<<T, 32, 0, stream>>>(
+            exact_w, x, ws.seed_max_u64, d_params, ws.z_max_lb, ws.tau, ws.fallback_flags,
+            T, output_multiplier);
+    } else {
+        uint32_t g_cap = ws.max_candidates / kTopKSeedCount;
+        if (g_cap == 0u) return cudaErrorInvalidValue;
+        uint32_t g_topk = (T <= 4u) ? 16u : 8u;
+        if (g_topk > g_cap) g_topk = g_cap;
+        if (g_topk > 16u)   g_topk = 16u;
+        detail::k_q4_topk_seed_ctas<><<<dim3(g_topk, T), 256, 0, stream>>>(
+            ws.ub_logits, q4.row_err_l2, ws.x_l2_eff, ws.seed_max_u64, d_params,
+            ws.fallback_flags, ws.cand_ids, ws.cand_logits, T, q4.V, ws.max_candidates);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+
+        detail::k_q4_eval_seed_lb_ext<WeightViewT, ActT><<<T, 256, 0, stream>>>(
+            exact_w, x, ws.seed_max_u64, d_params, ws.cand_ids, ws.cand_logits,
+            ws.z_max_lb, ws.tau, ws.fallback_flags, T, g_topk, ws.max_candidates, output_multiplier);
+    }
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
@@ -1983,11 +2385,12 @@ inline cudaError_t launch_lm_head_exact_stoch_sample(
     uint32_t T,
     const ExactStochWorkspace& ws,
     const ExactStochOutput& out,
-    cudaStream_t stream = 0)
+    cudaStream_t stream = 0,
+    bool allow_topk_no_minp = false)
 {
     if (!out.token_id) return cudaErrorInvalidValue;
     cudaError_t err = launch_exact_stoch_screen_core(
-        q4, exact_w, x, d_params, T, ws, out.output_multiplier, stream);
+        q4, exact_w, x, d_params, T, ws, out.output_multiplier, stream, allow_topk_no_minp);
     if (err != cudaSuccess) return err;
 
     detail::k_q4_sample_survivors<><<<T, kSamplerThreads, 0, stream>>>(
@@ -1998,8 +2401,8 @@ inline cudaError_t launch_lm_head_exact_stoch_sample(
     return cudaGetLastError();
 }
 
-/* Mode B: Exact T > 0 lm_head -> Certified Dense Logits (exact on survivors, -1e30f on pruned).
- * Used for stochastic MTP verify where downstream Leviathan kernels filter with min_p! */
+/* Mode B: Exact T > 0 lm_head -> Certified Dense Logits (exact on survivors, fill_val on pruned).
+ * Used for stochastic MTP/DFlash2 verify and Qwen4 sampled decode! */
 template <typename WeightViewT, typename ActT>
 inline cudaError_t launch_lm_head_exact_stoch_logits(
     const Q4Block64Weights& q4,
@@ -2012,23 +2415,26 @@ inline cudaError_t launch_lm_head_exact_stoch_logits(
     uint32_t* out_fallback_flags,
     uint32_t* out_cand_count = nullptr,
     float output_multiplier = 1.0f,
-    cudaStream_t stream = 0)
+    cudaStream_t stream = 0,
+    bool allow_topk_no_minp = false,
+    float pruned_fill_val = -1e30f)
 {
     if (!d_logits_out) return cudaErrorInvalidValue;
     cudaError_t err = launch_exact_stoch_screen_core(
-        q4, exact_w, x, d_params, T, ws, output_multiplier, stream);
+        q4, exact_w, x, d_params, T, ws, output_multiplier, stream, allow_topk_no_minp);
     if (err != cudaSuccess) return err;
 
     const uint32_t fill_x = (T <= 4u) ? 48u : 24u;
     detail::k_q4_fill_pruned_logits<><<<dim3(fill_x, T), 256, 0, stream>>>(
-        d_logits_out, ws.fallback_flags, T, q4.V);
+        d_logits_out, ws.fallback_flags, T, q4.V, pruned_fill_val);
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
     detail::k_q4_scatter_exact_logits<><<<T, 256, 0, stream>>>(
         ws.cand_ids, ws.cand_logits, ws.cand_count, ws.z_max_lb,
         ws.fallback_flags, out_fallback_flags, out_cand_count,
-        d_logits_out, T, q4.V, ws.max_candidates);
+        d_logits_out, T, q4.V, ws.max_candidates,
+        allow_topk_no_minp ? d_params : nullptr);
     return cudaGetLastError();
 }
 

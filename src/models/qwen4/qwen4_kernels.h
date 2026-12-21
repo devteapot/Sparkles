@@ -697,6 +697,20 @@ void launch_gdn_out_norm_gate_quant_nvfp4_prefill_strip(
     uint32_t dst_t0, uint32_t st_T, float eps, float g_x, cudaStream_t stream,
     const float* z_x_scales = nullptr);
 
+bool launch_gdn_out_norm_gate_quant_nvfp4_1term_strip(
+    bool z_is_bf16,
+    uint8_t* X_q_hi, uint2* X_sf_1t_T, float* X_scale2,
+    const __half* lin_o_strip, const void* z_raw,
+    const float* z_wscales, const float* z_xscales, const float* norm_w,
+    uint32_t dst_t0, uint32_t st_T, uint32_t M_total, float eps, cudaStream_t stream);
+
+bool launch_gdn_out_norm_gate_quant_nvfp4_1term(
+    bool z_is_bf16, bool o_is_f16,
+    uint8_t* X_q_hi, uint2* X_sf_1t_T, float* X_scale2,
+    const void* lin_o, const void* z_raw,
+    const float* z_wscales, const float* z_xscales, const float* norm_w,
+    uint32_t T, float eps, cudaStream_t stream);
+
 void launch_gdn_zero_pad_nvfp4_rows(
     uint8_t* dst_q, uint8_t* dst_sf, uint32_t T, uint32_t Tp128, cudaStream_t stream);
 
@@ -853,6 +867,18 @@ bool launch_qsa_attention_prefill_sparse_f16(
     uint32_t H, uint32_t Hkv, uint32_t pos0, uint32_t t_off, uint32_t T_sparse,
     cudaStream_t stream, const int32_t* page_table = nullptr,
     bool kv_nvfp4 = false, const uint8_t* k_bscale = nullptr, const uint8_t* v_bscale = nullptr);
+
+bool launch_qsa_attention_prefill_sparse_nvfp4_omma(
+    __half* d_attn_o_f16,
+    const __half* d_q_f16, const __half* d_gate_f16,
+    const void* k_cache, const void* v_cache,
+    const float* k_scale, const float* v_scale,
+    const uint8_t* k_bscale, const uint8_t* v_bscale,
+    const int32_t* d_sel_blocks,
+    uint32_t k_blocks, uint32_t H, uint32_t Hkv, uint32_t D,
+    uint32_t pos0, uint32_t t_off, uint32_t T_sparse,
+    bool q_2term, cudaStream_t stream,
+    const int32_t* page_table = nullptr);
 
 bool launch_qsa_attention(
     bool kv_fp8, float* d_attn_o, float* d_attn_part,
@@ -1082,6 +1108,18 @@ void launch_hc_up_scale_mix_fused(
     uint32_t T, uint32_t Tp, cudaStream_t stream);
 
 bool launch_hc_up_mix_prefill_fp8_tc(
+    const uint8_t* lo_fp8, const float* lo_sc,
+    const uint8_t* up_w_data, const float* up_w_scales,
+    const uint8_t* xn_fp8, const float* xn_scales,
+    uint8_t* dst_fp8, float* dst_fp8_sc,
+    __nv_bfloat16* dst_bf16,
+    uint8_t* dst_nvfp4_q, uint8_t* dst_nvfp4_sf, float* dst_nvfp4_gsc,
+    const __nv_bfloat16* sh_gate_w, float* dst_sh_gate_logit,
+    float* dst_mixed_f32,
+    __nv_bfloat16* tmp_bf16,
+    uint32_t T, uint32_t Tp, uint32_t E, uint32_t rank, uint32_t hc, cudaStream_t stream);
+
+bool launch_hc_up_mix_prefill_fp8_tc_v2(
     const uint8_t* lo_fp8, const float* lo_sc,
     const uint8_t* up_w_data, const float* up_w_scales,
     const uint8_t* xn_fp8, const float* xn_scales,

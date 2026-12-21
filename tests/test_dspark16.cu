@@ -6,8 +6,9 @@
  *   --model-dir <dir>        Directory containing config.json & model.safetensors (required)
  *   --embed-shard <path>     Optional safetensors file containing model.language_model.embed_tokens.weight
  *   --golden <path>          Optional binary fixture produced by reference BF16 forward pass
+ *   --eval-taps <path>       Optional Q4DFTAPS live-target tap dump to measure real acc[0..14] & a/r
  *   --iters <N>              Benchmark iterations (default 200; use e.g. 5 for memcheck)
- *   --skip-bf16              Skip BF16 reference parity mode (default: run when --golden provided)
+ *   --skip-bf16              Skip BF16 reference parity mode (default: run when --golden/--eval-taps provided)
  */
 
 #include <cuda_runtime.h>
@@ -206,9 +207,11 @@ static bool run_parity_check(
     check_cuda(cudaMemcpyAsync(d_hc4,  g.hc4_bf16.data(),  hc4_bytes,  cudaMemcpyHostToDevice, stream), "h2d hc4");
     check_cuda(cudaMemcpyAsync(d_toks, g.hist_tokens.data(), tok_bytes, cudaMemcpyHostToDevice, stream), "h2d toks");
 
+    dspark16_set_hc4_enabled(model, true);
     dspark16_reset(model, stream);
     if (!dspark16_commit_taps(model, d_taps, d_hc4, d_toks, g.prefix_len, 0, stream)) {
         fprintf(stderr, "[%s] FAIL: dspark16_commit_taps failed\n", label);
+        dspark16_set_hc4_enabled(model, false);
         cudaFree(d_taps); cudaFree(d_hc4); cudaFree(d_toks);
         return false;
     }
@@ -272,6 +275,7 @@ static bool run_parity_check(
     }
     printf("\n");
 
+    dspark16_set_hc4_enabled(model, false);
     cudaFree(d_taps);
     cudaFree(d_hc4);
     cudaFree(d_toks);
@@ -284,10 +288,211 @@ static bool run_parity_check(
     return true;
 }
 
+struct TapFileHeader {
+    char     magic[8];
+    uint32_t version;
+    uint32_t num_seqs;
+    uint32_t num_taps;
+    uint32_t hidden_size;
+    uint64_t tokens_offset;
+    uint64_t payload_offset;
+};
+
+struct TapSeqDesc {
+    uint32_t seq_len;
+    uint32_t pad;
+    uint64_t tok_start;
+};
+
+struct LiveTapDataset {
+    uint32_t num_seqs    = 0u;
+    uint32_t num_taps    = 0u;
+    uint32_t hidden_size = 0u;
+    std::vector<TapSeqDesc>    descs;
+    std::vector<int32_t>       tokens;
+    std::vector<__nv_bfloat16> taps;
+};
+
+static bool load_live_taps(const char* path, LiveTapDataset& ds) {
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return false;
+    TapFileHeader hdr{};
+    if (fread(&hdr, sizeof(hdr), 1, fp) != 1 || memcmp(hdr.magic, "Q4DFTAPS", 8) != 0 || hdr.version != 1u) {
+        fclose(fp);
+        return false;
+    }
+    ds.num_seqs    = hdr.num_seqs;
+    ds.num_taps    = hdr.num_taps;
+    ds.hidden_size = hdr.hidden_size;
+    std::vector<uint32_t> tap_layers(hdr.num_taps);
+    ds.descs.resize(hdr.num_seqs);
+    if (fread(tap_layers.data(), sizeof(uint32_t), hdr.num_taps, fp) != hdr.num_taps ||
+        fread(ds.descs.data(), sizeof(TapSeqDesc), hdr.num_seqs, fp) != hdr.num_seqs) {
+        fclose(fp);
+        return false;
+    }
+    uint64_t total_toks = 0ull;
+    for (const auto& d : ds.descs) total_toks += d.seq_len;
+    ds.tokens.resize((size_t)total_toks);
+    ds.taps.resize((size_t)total_toks * hdr.num_taps * hdr.hidden_size);
+    if (fseeko(fp, (off_t)hdr.tokens_offset, SEEK_SET) != 0 ||
+        fread(ds.tokens.data(), sizeof(int32_t), ds.tokens.size(), fp) != ds.tokens.size() ||
+        fseeko(fp, (off_t)hdr.payload_offset, SEEK_SET) != 0 ||
+        fread(ds.taps.data(), sizeof(__nv_bfloat16), ds.taps.size(), fp) != ds.taps.size()) {
+        fclose(fp);
+        return false;
+    }
+    fclose(fp);
+    return true;
+}
+
+static bool eval_live_taps(
+    const char* label,
+    DSpark16Model* model,
+    const LiveTapDataset& ds,
+    cudaStream_t stream,
+    std::vector<float>* out_sample_pred_h,
+    const std::vector<float>* ref_sample_pred_h)
+{
+    const DSpark16Config& cfg = dspark16_config(model);
+    const uint32_t gamma  = cfg.num_draft();
+    const uint32_t E      = cfg.hidden_size;
+    const uint32_t stride = ds.num_taps * ds.hidden_size;
+    if (ds.num_taps != cfg.num_taps() || ds.hidden_size != E) {
+        fprintf(stderr, "[%s] tap dims mismatch (%u x %u vs %u x %u)\n",
+                label, ds.num_taps, ds.hidden_size, cfg.num_taps(), E);
+        return false;
+    }
+
+    uint32_t max_seq = 0u;
+    for (const auto& d : ds.descs) max_seq = std::max(max_seq, d.seq_len);
+    __nv_bfloat16* d_taps = nullptr;
+    int32_t*       d_toks = nullptr;
+    check_cuda(cudaMalloc(&d_taps, (size_t)max_seq * stride * sizeof(__nv_bfloat16)), "eval malloc d_taps");
+    check_cuda(cudaMalloc(&d_toks, (size_t)max_seq * sizeof(int32_t)), "eval malloc d_toks");
+
+    dspark16_set_engram_enabled(model, false, stream);
+    dspark16_set_hc4_enabled(model, false);
+
+    uint64_t total_rounds_15 = 0ull, total_toks_15 = 0ull;
+    uint64_t total_rounds_ad = 0ull, total_toks_ad = 0ull;
+    std::vector<uint64_t> slot_hits(gamma, 0ull);
+    std::vector<uint64_t> slot_cnt(gamma, 0ull);
+    std::vector<float>    sample_pred_h;
+
+    for (uint32_t si = 0u; si < ds.num_seqs; ++si) {
+        const uint32_t T = ds.descs[si].seq_len;
+        const uint64_t t0 = ds.descs[si].tok_start;
+        if (T < 64u) continue;
+        const uint32_t plen = std::min(64u, T / 3u);
+
+        check_cuda(cudaMemcpyAsync(d_taps, ds.taps.data() + t0 * stride,
+                                   (size_t)T * stride * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream), "eval h2d taps");
+        check_cuda(cudaMemcpyAsync(d_toks, ds.tokens.data() + t0,
+                                   (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "eval h2d toks");
+
+        /* Pass 1: exact fixed kd=15 greedy rollout */
+        dspark16_reset(model, stream);
+        if (!dspark16_commit_taps(model, d_taps, nullptr, d_toks, plen, 0, stream)) return false;
+        uint32_t pos = plen;
+        uint64_t s_rds = 0ull, s_toks = 0ull;
+        std::vector<uint64_t> s_hits(gamma, 0ull), s_cnt(gamma, 0ull);
+        while (pos + 1u < T) {
+            const int32_t anchor = ds.tokens[t0 + pos - 1u];
+            if (!dspark16_draft_block(model, anchor, (int64_t)pos, stream)) return false;
+            DSpark16DeviceParams p{};
+            if (!dspark16_read_params(model, &p, stream)) return false;
+            if (si == 0u && s_rds == 0u && (out_sample_pred_h != nullptr || ref_sample_pred_h != nullptr)) {
+                std::vector<__nv_bfloat16> hb((size_t)gamma * E);
+                dspark16_copy_pred_h_to_host(model, hb.data(), stream);
+                sample_pred_h.resize(hb.size());
+                for (size_t i = 0; i < hb.size(); ++i) sample_pred_h[i] = __bfloat162float(hb[i]);
+            }
+            const uint32_t max_k = std::min(gamma, T - pos - 1u);
+            uint32_t n_acc = 0u;
+            for (uint32_t k = 0u; k < max_k; ++k) {
+                ++s_cnt[k]; ++slot_cnt[k];
+                if (p.draft_tokens[k] == ds.tokens[t0 + pos + k]) {
+                    ++s_hits[k]; ++slot_hits[k];
+                }
+            }
+            for (uint32_t k = 0u; k < max_k; ++k) {
+                if (p.draft_tokens[k] == ds.tokens[t0 + pos + k]) ++n_acc;
+                else break;
+            }
+            const uint32_t step = n_acc + 1u;
+            if (!dspark16_commit_taps(model, d_taps + (size_t)pos * stride, nullptr, d_toks + pos, step, (int64_t)pos, stream)) return false;
+            pos += step;
+            ++s_rds; s_toks += step;
+        }
+        total_rounds_15 += s_rds;
+        total_toks_15   += s_toks;
+
+        /* Pass 2: adaptive recommended_kd rollout */
+        dspark16_reset(model, stream);
+        if (!dspark16_commit_taps(model, d_taps, nullptr, d_toks, plen, 0, stream)) return false;
+        pos = plen;
+        uint64_t a_rds = 0ull, a_toks = 0ull, a_kd_sum = 0ull;
+        while (pos + 1u < T) {
+            const int32_t anchor = ds.tokens[t0 + pos - 1u];
+            if (!dspark16_draft_block(model, anchor, (int64_t)pos, stream)) return false;
+            DSpark16DeviceParams p{};
+            if (!dspark16_read_params(model, &p, stream)) return false;
+            const uint32_t kd = std::min(std::max(1u, p.recommended_kd), std::min(gamma, T - pos - 1u));
+            a_kd_sum += kd;
+            uint32_t n_acc = 0u;
+            for (uint32_t k = 0u; k < kd; ++k) {
+                if (p.draft_tokens[k] == ds.tokens[t0 + pos + k]) ++n_acc;
+                else break;
+            }
+            const uint32_t step = n_acc + 1u;
+            if (!dspark16_commit_taps(model, d_taps + (size_t)pos * stride, nullptr, d_toks + pos, step, (int64_t)pos, stream)) return false;
+            pos += step;
+            ++a_rds; a_toks += step;
+        }
+        total_rounds_ad += a_rds;
+        total_toks_ad   += a_toks;
+
+        printf("[%s TAPS seq%u T=%u] kd15_ar=%.3f (%llu/%llu) adapt_ar=%.3f (avg_kd=%.2f) acc[0..4]=",
+               label, si, T,
+               (double)s_toks / std::max<uint64_t>(1ull, s_rds),
+               (unsigned long long)s_toks, (unsigned long long)s_rds,
+               (double)a_toks / std::max<uint64_t>(1ull, a_rds),
+               (double)a_kd_sum / std::max<uint64_t>(1ull, a_rds));
+        for (uint32_t k = 0u; k < std::min(5u, gamma); ++k) {
+            printf("%.2f%s", (double)s_hits[k] / std::max<uint64_t>(1ull, s_cnt[k]), (k + 1u < 5u) ? "," : "\n");
+        }
+    }
+
+    printf("[%s TAPS ALL] kd15_ar=%.3f adapt_ar=%.3f acc[0..14]=",
+           label,
+           (double)total_toks_15 / std::max<uint64_t>(1ull, total_rounds_15),
+           (double)total_toks_ad / std::max<uint64_t>(1ull, total_rounds_ad));
+    for (uint32_t k = 0u; k < gamma; ++k) {
+        printf("%.2f%s", (double)slot_hits[k] / std::max<uint64_t>(1ull, slot_cnt[k]), (k + 1u < gamma) ? "," : "\n");
+    }
+
+    if (out_sample_pred_h) *out_sample_pred_h = sample_pred_h;
+    bool ok = true;
+    if (ref_sample_pred_h && !ref_sample_pred_h->empty() && sample_pred_h.size() == ref_sample_pred_h->size()) {
+        const float cos_v = cosine_sim(sample_pred_h.data(), ref_sample_pred_h->data(), sample_pred_h.size());
+        printf("[%s TAPS vs BF16] live pred_h_cos=%.6f\n", label, cos_v);
+        if (cos_v < 0.995f) {
+            fprintf(stderr, "[%s] FAIL: live pred_h_cos %.6f < 0.995!\n", label, cos_v);
+            ok = false;
+        }
+    }
+
+    cudaFree(d_taps);
+    cudaFree(d_toks);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     const char* model_dir   = nullptr;
     const char* embed_shard = nullptr;
     const char* golden_path = nullptr;
+    const char* taps_path   = nullptr;
     int bench_iters = 200;
     bool skip_bf16  = false;
 
@@ -298,6 +503,8 @@ int main(int argc, char** argv) {
             embed_shard = argv[++i];
         } else if (strcmp(argv[i], "--golden") == 0 && i + 1 < argc) {
             golden_path = argv[++i];
+        } else if (strcmp(argv[i], "--eval-taps") == 0 && i + 1 < argc) {
+            taps_path = argv[++i];
         } else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
             bench_iters = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--skip-bf16") == 0) {
@@ -305,7 +512,7 @@ int main(int argc, char** argv) {
         }
     }
     if (!model_dir) {
-        fprintf(stderr, "Usage: %s --model-dir <dir> [--embed-shard <safetensors>] [--golden <bin>] [--iters N] [--skip-bf16]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --model-dir <dir> [--embed-shard <safetensors>] [--golden <bin>] [--eval-taps <taps>] [--iters N] [--skip-bf16]\n", argv[0]);
         return 2;
     }
 
@@ -357,12 +564,21 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    /* Optional exact BF16 parity check */
-    if (has_golden && !skip_bf16) {
+    LiveTapDataset live_taps{};
+    const bool has_live_taps = (taps_path != nullptr && load_live_taps(taps_path, live_taps));
+    if (taps_path && !has_live_taps) {
+        fprintf(stderr, "Failed to load live taps %s\n", taps_path);
+        cudaFree(d_embed);
+        return 1;
+    }
+    std::vector<float> bf16_live_pred_h;
+
+    /* Optional exact BF16 parity & live-tap check */
+    if ((has_golden || has_live_taps) && !skip_bf16) {
         uint64_t bf16_bytes = 0;
         auto t0 = std::chrono::steady_clock::now();
         DSpark16Model* m_bf16 = dspark16_load(
-            model_dir, DSPARK16_QUANT_BF16, true, 2048u, target_embed, stream, &bf16_bytes, true);
+            model_dir, DSPARK16_QUANT_BF16, true, 2048u, target_embed, stream, &bf16_bytes, has_golden);
         auto t1 = std::chrono::steady_clock::now();
         if (!m_bf16) {
             fprintf(stderr, "FAIL: dspark16_load (BF16) returned nullptr\n");
@@ -372,7 +588,12 @@ int main(int argc, char** argv) {
         const double load_s = std::chrono::duration<double>(t1 - t0).count();
         printf("[BF16] load_s=%.3fs vram=%.3f GiB (%llu B)\n",
                load_s, (double)bf16_bytes / (1024.0 * 1024.0 * 1024.0), (unsigned long long)bf16_bytes);
-        if (!run_parity_check("BF16", m_bf16, golden, golden.bf16, 0.995f, 12u, stream)) {
+        if (has_golden && !run_parity_check("BF16", m_bf16, golden, golden.bf16, 0.995f, 12u, stream)) {
+            dspark16_free(m_bf16);
+            cudaFree(d_embed);
+            return 1;
+        }
+        if (has_live_taps && !eval_live_taps("BF16", m_bf16, live_taps, stream, &bf16_live_pred_h, nullptr)) {
             dspark16_free(m_bf16);
             cudaFree(d_embed);
             return 1;
@@ -408,6 +629,14 @@ int main(int argc, char** argv) {
     if (has_golden) {
         const GoldenPass& q4_ref = golden.has_q4_ref ? golden.q4 : golden.bf16;
         if (!run_parity_check("NVFP4_FP8", model, golden, q4_ref, 0.985f, 12u, stream)) {
+            dspark16_free(model);
+            cudaFree(d_embed);
+            return 1;
+        }
+    }
+    if (has_live_taps) {
+        if (!eval_live_taps("NVFP4_FP8", model, live_taps, stream, nullptr,
+                            bf16_live_pred_h.empty() ? nullptr : &bf16_live_pred_h)) {
             dspark16_free(model);
             cudaFree(d_embed);
             return 1;

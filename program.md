@@ -133,3 +133,22 @@ d4e5f6g	0.00	0.0	NAN	0.0	0.0%	crash	broken NVFP4 scale swizzle index
 - **Root Cause:** Compounding quantization drift from `PLEQ4LM1 + MOEI3GU1` on long greedy `<think>` rollouts and `B=4` DFlash2 acceptance.
 - **Fix:** Restore exact `PLE_FP8` as default alongside `MOEI3GU1 L2..L38` (`max_t=32`, `SPARKLES_MOE_INT3_{FIRST_LAYER,END_LAYER,MAX_T}` controls); keep `PLE_Q4` (`PLEQ4LM1`) opt-in via `--ple-q4-file` / `SPARKLES_PLE_Q4=1` and automatic fallback when `qwen4_ple_fp8.bin` is absent.
 - **Verified SMB 3-Lane Gate (`15/15` gates, ZERO regressions):** `code 189.43`, `prose 117.42 (+8.3%)`, `struct 293.88 (+3.2%)`, `C1 144.62 (+4.9%)`, `C2 212.16 (+8.9%)`, **`C4 320.64 (+8.9%..+10.3%)`**, **`C8 418.38 (+10.1%..+12.3%)`**, Fidelity `20.0/20` (`0.0000` delta), `71.0W / 83°C / 79.2 GiB` UMA.
+
+---
+
+## 8. Sprint 29 Certified Milestone Summary
+
+- **Locked ON Defaults (100% Lossless / Fidelity-Improving):**
+  - `HC_UP_V2=1` (`launch_hc_up_mix_prefill_fp8_tc_v2`), `MOE_DOWN_BN256=1` (`BM=128` adaptive), `QSA_SPARSE_OMMA=2` (`Q2T` all layers).
+  - `AffQ4-b64` exact `top_k <= 64` sampled `lm_head` (`SPARKLES_LM_HEAD_AFFQ4=1`, `512/512` bit-exact `0.00e+00`, `-0.43 ms/step`).
+  - `T=64` Suffix Big-Jump (`SPARKLES_DF2_SUFFIX_BIGJUMP=1`, `+11.9%` verbatim JSON copy, `lazy=0`).
+- **Verified Opt-In / Negative Evidence:**
+  - `Q4-DSpark-16` (`0.337 GiB`, `1.248 ms/rd`, all 4 acceptance bugs fixed, `15/15` gates, `+6.6%` structured `315.2`; kept opt-in while DFlash2 wins prose/concurrency).
+  - `DENSE_1TERM` (`L8..31` / `L12..27` breached `32K` Fidelity cap `0.625` → opt-in `=0`).
+  - `SPARKLES_DF2_COST_PROBE=0` & `CAL8=0` (startup cold-clock probe over-drafted `+24.8%`).
+  - `SPARKLES_THINK_TOPK_MODE=0` (29D HARD NO-GO: `0/32` flips, `14/15` gates, `-3.2%..-16.8%`).
+- **Certified 4-Lane SMB Gate vs Same-Day `v3.6.0`:**
+  - `15/15` decode gates: `prose 118.74 (+2.43%)`, `struct 296.07 (+1.51%)`, `code 186.74` (parity), `C4 305.93`, `C8 405.93 (+0.90%)`.
+  - Fidelity: **`Short 1.323035 (-0.0033 better)` / `32K 0.615661 (-0.0007 better)`** (`20.0/20`, `lossy: null`).
+  - Cold Prefill: **`8K 9,202 (+2.23%) / 32K 8,932 (+2.33%) / 64K 8,712 (+2.80%) / 128K 8,500 (+2.61%) / 262K 8,258 (+2.75%)`**.
+  - Thermals & stability: peak `81.7W / 85°C / 83.2 GiB` UMA, `lazy_caps=0`.
