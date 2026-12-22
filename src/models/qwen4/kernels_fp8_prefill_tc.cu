@@ -953,6 +953,232 @@ k_fp8_hc_down_fused_single(
 #endif
 }
 
+/* Grid-stride single-kernel TMA Fused HC Down (N == 256, ZERO d_part scratch, 2-stream overlap safe).
+ * Keeps X_fp8 L2-resident (KEEP_X_L2=true -> evict_last) for immediate downstream hc_up reuse! */
+template <uint32_t BM, uint32_t BK, uint32_t WM_WARPS, uint32_t STAGES, uint32_t MIN_BLOCKS, bool KEEP_X_L2>
+__global__ void __launch_bounds__(WM_WARPS * 4u * 32u, MIN_BLOCKS)
+k_fp8_hc_down_fused_single_gs(
+    const __grid_constant__ CUtensorMap tmapA,
+    const __grid_constant__ CUtensorMap tmapB,
+    uint8_t* __restrict__ dst_fp8,
+    float* __restrict__ dst_scale,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ w_scale,
+    uint32_t M,
+    uint32_t Tp,
+    uint32_t K,
+    float inv_hc,
+    uint32_t n_m_tiles)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    static_assert(BM == 16u || BM == 32u, "BM must be 16 or 32");
+    static_assert(BM / WM_WARPS == 16u, "Each M-warp handles 16 rows");
+    static_assert(BK == 64u || BK == 128u, "BK must be 64 or 128");
+
+    constexpr uint32_t BN       = 256u;
+    constexpr uint32_t kThreads = WM_WARPS * 4u * 32u;
+    constexpr uint32_t kC16     = BK >> 4;
+    constexpr uint32_t kTxBytes = (BM + BN) * BK;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wm   = warp >> 2;
+    const uint32_t wn   = warp & 3u;
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tid4 = lane & 3u;
+
+    extern __shared__ __align__(1024) uint8_t dsm[];
+    struct Sm {
+        union {
+            struct {
+                alignas(128) uint4 s_A[STAGES][BM][kC16];
+                alignas(128) uint4 s_B[STAGES][BN][kC16];
+            } p;
+            struct {
+                alignas(16) float s_wmax[BM][4];
+                alignas(16) float s_asc[BM];
+                alignas(16) float s_inv_sc[BM];
+                alignas(16) uint8_t s_q[BM][256];
+            } e;
+        } u;
+        alignas(16) float s_bsc[BN];
+        uint64_t mb[STAGES];
+    };
+    static_assert(sizeof(Sm::u.e) <= sizeof(Sm::u.p), "HC single gs epilogue exceeds SMEM");
+    Sm& sm = *reinterpret_cast<Sm*>(dsm);
+
+    const uint64_t h_ef = (tid == 0u) ? l2_evict_first_policy() : 0ull;
+    const uint64_t h_el = (tid == 0u) ? fp8_l2_evict_last_policy() : 0ull;
+    const uint64_t h_a  = KEEP_X_L2 ? h_el : h_ef;
+
+    for (uint32_t i = tid; i < 256u; i += kThreads) {
+        sm.s_bsc[i] = __ldg(w_scale + i);
+    }
+    if (tid == 0u) {
+        #pragma unroll
+        for (uint32_t s = 0u; s < STAGES; ++s) {
+            fp8_mbar_init(&sm.mb[s], 1u);
+        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+    __syncthreads();
+
+    const uint32_t ldm_a_roff = ((lane >> 3) & 1u) * 8u + (lane & 7u);
+    const uint32_t ldm_a_c16  = lane >> 4;
+    const uint32_t ldm_b_roff = ((lane >> 4) * 8u) + (lane & 7u);
+    const uint32_t ldm_b_c16  = (lane >> 3) & 1u;
+    const uint32_t a_row_base = wm * 16u + ldm_a_roff;
+    const uint32_t b_row_base = wn * 64u + ldm_b_roff;
+    const uint32_t n_kt       = K / BK;
+    const uint32_t preload    = (n_kt < (STAGES - 1u)) ? n_kt : (STAGES - 1u);
+    const uint32_t r0         = wm * 16u + gid;
+    const uint32_t r1         = r0 + 8u;
+
+    uint32_t phase_mask = 0u;
+    for (uint32_t tile = blockIdx.x; tile < n_m_tiles; tile += gridDim.x) {
+        const uint32_t bm0 = tile * BM;
+        if (bm0 >= M) {
+            for (uint32_t r = 0u; r < BM; ++r) {
+                const uint32_t gm = bm0 + r;
+                if (gm < Tp) {
+                    for (uint32_t c = tid; c < 256u; c += kThreads) {
+                        dst_fp8[static_cast<size_t>(gm) * 256u + c] = 0u;
+                    }
+                    if (tid == 0u) dst_scale[gm] = 1.0f;
+                }
+            }
+            if (tile + gridDim.x < n_m_tiles) __syncthreads();
+            continue;
+        }
+
+        auto issue_stage = [&](uint32_t st, uint32_t kt) {
+            if (tid == 0u) {
+                fp8_mbar_expect_tx(&sm.mb[st], kTxBytes);
+                const int32_t kc = static_cast<int32_t>(kt * BK);
+                fp8_tma_load_2d_hint(&sm.u.p.s_A[st][0][0],   &tmapA, &sm.mb[st], kc, static_cast<int32_t>(bm0), h_a);
+                fp8_tma_load_2d_hint(&sm.u.p.s_B[st][0][0],   &tmapB, &sm.mb[st], kc, 0,   h_el);
+                fp8_tma_load_2d_hint(&sm.u.p.s_B[st][128][0], &tmapB, &sm.mb[st], kc, 128, h_el);
+            }
+        };
+
+        #pragma unroll
+        for (uint32_t s = 0u; s < STAGES - 1u; ++s) {
+            if (s < preload) issue_stage(s, s);
+        }
+
+        float d0[1][8], d1[1][8], d2[1][8], d3[1][8];
+        #pragma unroll
+        for (uint32_t in = 0u; in < 8u; ++in) {
+            d0[0][in] = 0.0f; d1[0][in] = 0.0f; d2[0][in] = 0.0f; d3[0][in] = 0.0f;
+        }
+
+        uint32_t st_cur = 0u;
+        uint32_t st_iss = (STAGES - 1u);
+        for (uint32_t iter = 0u; iter < n_kt; ++iter) {
+            if (iter + (STAGES - 1u) < n_kt) {
+                issue_stage(st_iss, iter + (STAGES - 1u));
+            }
+            fp8_mbar_wait(&sm.mb[st_cur], (phase_mask >> st_cur) & 1u);
+            phase_mask ^= (1u << st_cur);
+
+            warp_qmma_stage<BM, BN, BK, 1u>(
+                d0, d1, d2, d3,
+                sm.u.p.s_A[st_cur], sm.u.p.s_B[st_cur],
+                a_row_base, ldm_a_c16, b_row_base, ldm_b_c16);
+
+            __syncthreads();
+            st_iss = st_cur;
+            ++st_cur;
+            if (st_cur == STAGES) st_cur = 0u;
+        }
+
+        if (tid < BM) {
+            const uint32_t gm = bm0 + tid;
+            sm.u.e.s_asc[tid] = (gm < M) ? (__ldg(x_scale + gm) * inv_hc) : 0.0f;
+        }
+        __syncthreads();
+
+        const float sa0 = sm.u.e.s_asc[r0];
+        const float sa1 = sm.u.e.s_asc[r1];
+
+        float v0[8], v1[8], v2[8], v3[8];
+        float mx0 = 0.0f, mx1 = 0.0f;
+        #pragma unroll
+        for (uint32_t in = 0u; in < 8u; ++in) {
+            const uint32_t c0 = wn * 64u + in * 8u + tid4 * 2u;
+            const float sb0 = sm.s_bsc[c0];
+            const float sb1 = sm.s_bsc[c0 + 1u];
+            v0[in] = fp8_fast_silu_f32(d0[0][in] * (sa0 * sb0));
+            v1[in] = fp8_fast_silu_f32(d1[0][in] * (sa0 * sb1));
+            v2[in] = fp8_fast_silu_f32(d2[0][in] * (sa1 * sb0));
+            v3[in] = fp8_fast_silu_f32(d3[0][in] * (sa1 * sb1));
+            mx0 = fmaxf(mx0, fmaxf(fabsf(v0[in]), fabsf(v1[in])));
+            mx1 = fmaxf(mx1, fmaxf(fabsf(v2[in]), fabsf(v3[in])));
+        }
+
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+
+        if (tid4 == 0u) {
+            sm.u.e.s_wmax[r0][wn] = mx0;
+            sm.u.e.s_wmax[r1][wn] = mx1;
+        }
+        __syncthreads();
+
+        if (tid < BM) {
+            const uint32_t gm = bm0 + tid;
+            if (gm < M) {
+                const float bmx = fmaxf(
+                    fmaxf(sm.u.e.s_wmax[tid][0], sm.u.e.s_wmax[tid][1]),
+                    fmaxf(sm.u.e.s_wmax[tid][2], sm.u.e.s_wmax[tid][3]));
+                const float sc = bmx * (1.0f / 448.0f);
+                const float eff_sc = (sc > 1e-30f) ? sc : 1.0f;
+                dst_scale[gm] = eff_sc;
+                sm.u.e.s_inv_sc[tid] = fp8_fast_rcp_f32(eff_sc);
+            } else if (gm < Tp) {
+                dst_scale[gm] = 1.0f;
+                sm.u.e.s_inv_sc[tid] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        const float inv0 = sm.u.e.s_inv_sc[r0];
+        const float inv1 = sm.u.e.s_inv_sc[r1];
+        #pragma unroll
+        for (uint32_t in = 0u; in < 8u; ++in) {
+            const uint32_t c0 = wn * 64u + in * 8u + tid4 * 2u;
+            const uint16_t p0 = static_cast<uint16_t>(fp8_f32_to_e4m3_rn(v0[in] * inv0)) |
+                               (static_cast<uint16_t>(fp8_f32_to_e4m3_rn(v1[in] * inv0)) << 8);
+            const uint16_t p1 = static_cast<uint16_t>(fp8_f32_to_e4m3_rn(v2[in] * inv1)) |
+                               (static_cast<uint16_t>(fp8_f32_to_e4m3_rn(v3[in] * inv1)) << 8);
+            *reinterpret_cast<uint16_t*>(&sm.u.e.s_q[r0][c0]) = p0;
+            *reinterpret_cast<uint16_t*>(&sm.u.e.s_q[r1][c0]) = p1;
+        }
+        __syncthreads();
+
+        constexpr uint32_t kTotU4 = BM * 16u;
+        for (uint32_t idx = tid; idx < kTotU4; idx += kThreads) {
+            const uint32_t r_loc = idx >> 4;
+            const uint32_t c16   = idx & 15u;
+            const uint32_t gm    = bm0 + r_loc;
+            if (gm < Tp) {
+                const uint4 v = (gm < M)
+                    ? *reinterpret_cast<const uint4*>(&sm.u.e.s_q[r_loc][c16 * 16u])
+                    : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(dst_fp8 + static_cast<size_t>(gm) * 256u + c16 * 16u) = v;
+            }
+        }
+        if (tile + gridDim.x < n_m_tiles) __syncthreads();
+    }
+#else
+    (void)tmapA; (void)tmapB; (void)dst_fp8; (void)dst_scale;
+    (void)x_scale; (void)w_scale; (void)M; (void)Tp; (void)K; (void)inv_hc; (void)n_m_tiles;
+#endif
+}
+
 /* ============================================================================
  * 6. Single-Kernel Fused MoE Shared Gate + Up + SwiGLU + Per-Token FP8 Quantize
  *    (N == 512, 256 threads = 1x8 warps, each warp covers 64 cols of BOTH gate & up!)
@@ -1736,6 +1962,85 @@ bool launch_fp8_hc_down_silu_quant_tc(
 
     k_fp8_hc_down_splitk_silu_quant<<<Tp, 128, 0, stream>>>(
         dst_fp8, dst_scale, d_splitk_ws, w_scale, x_scale, M, Tp, N, inv_hc, split_k);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_fp8_hc_down_silu_quant_tc_gs(
+    uint8_t* dst_fp8,
+    float* dst_scale,
+    const uint8_t* X_fp8,
+    const float* x_scale,
+    const uint8_t* W_down_fp8,
+    const float* w_scale,
+    uint32_t M,
+    uint32_t Tp,
+    uint32_t N,
+    uint32_t K,
+    uint32_t hc,
+    cudaStream_t stream,
+    uint32_t max_ctas,
+    uint32_t gs_mode,
+    bool keep_x_l2)
+{
+    if (!dst_fp8 || !dst_scale || !x_scale || !w_scale || hc == 0u || Tp < M || N != 256u) return false;
+    if (!fp8_prefill_tc_supported(X_fp8, W_down_fp8, M, N, K)) return false;
+
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    uint32_t mode = gs_mode;
+    if (mode == 2u && (K & 127u) != 0u) mode = 3u;
+    if (mode < 1u || mode > 3u) mode = 3u;
+
+    if (mode == 2u) {
+        CUtensorMap tmapA{}, tmapB{};
+        if (!encode_tma_2d_u8_cached(tmapA, X_fp8, M, K, 128u, 32u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) return false;
+        if (!encode_tma_2d_u8_cached(tmapB, W_down_fp8, 256u, K, 128u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) return false;
+        constexpr uint32_t kSmem = 2u * (32u + 256u) * 128u + 1152u;
+        const uint32_t n_tiles = (Tp + 31u) / 32u;
+        const uint32_t grid    = (max_ctas > 0u) ? std::min(max_ctas, n_tiles) : n_tiles;
+        if (keep_x_l2) {
+            if (!ensure_kernel_smem<k_fp8_hc_down_fused_single_gs<32u, 128u, 2u, 2u, 1u, true>>(kSmem, true)) return false;
+            k_fp8_hc_down_fused_single_gs<32u, 128u, 2u, 2u, 1u, true><<<grid, 256, kSmem, stream>>>(
+                tmapA, tmapB, dst_fp8, dst_scale, x_scale, w_scale, M, Tp, K, inv_hc, n_tiles);
+        } else {
+            if (!ensure_kernel_smem<k_fp8_hc_down_fused_single_gs<32u, 128u, 2u, 2u, 1u, false>>(kSmem, true)) return false;
+            k_fp8_hc_down_fused_single_gs<32u, 128u, 2u, 2u, 1u, false><<<grid, 256, kSmem, stream>>>(
+                tmapA, tmapB, dst_fp8, dst_scale, x_scale, w_scale, M, Tp, K, inv_hc, n_tiles);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (mode == 3u) {
+        CUtensorMap tmapA{}, tmapB{};
+        if (!encode_tma_2d_u8_cached(tmapA, X_fp8, M, K, 64u, 32u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) return false;
+        if (!encode_tma_2d_u8_cached(tmapB, W_down_fp8, 256u, K, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) return false;
+        constexpr uint32_t kSmem = 2u * (32u + 256u) * 64u + 1152u; /* ~38 KiB -> 2 CTAs/SM! */
+        const uint32_t n_tiles = (Tp + 31u) / 32u;
+        const uint32_t grid    = (max_ctas > 0u) ? std::min(max_ctas, n_tiles) : n_tiles;
+        if (keep_x_l2) {
+            if (!ensure_kernel_smem<k_fp8_hc_down_fused_single_gs<32u, 64u, 2u, 2u, 2u, true>>(kSmem, true)) return false;
+            k_fp8_hc_down_fused_single_gs<32u, 64u, 2u, 2u, 2u, true><<<grid, 256, kSmem, stream>>>(
+                tmapA, tmapB, dst_fp8, dst_scale, x_scale, w_scale, M, Tp, K, inv_hc, n_tiles);
+        } else {
+            if (!ensure_kernel_smem<k_fp8_hc_down_fused_single_gs<32u, 64u, 2u, 2u, 2u, false>>(kSmem, true)) return false;
+            k_fp8_hc_down_fused_single_gs<32u, 64u, 2u, 2u, 2u, false><<<grid, 256, kSmem, stream>>>(
+                tmapA, tmapB, dst_fp8, dst_scale, x_scale, w_scale, M, Tp, K, inv_hc, n_tiles);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+    CUtensorMap tmapA{}, tmapB{};
+    if (!encode_tma_2d_u8_cached(tmapA, X_fp8, M, K, 64u, 16u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) return false;
+    if (!encode_tma_2d_u8_cached(tmapB, W_down_fp8, 256u, K, 64u, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) return false;
+    constexpr uint32_t kSmem = 2u * (16u + 256u) * 64u + 1152u; /* ~36 KiB -> 2 CTAs/SM! */
+    const uint32_t n_tiles = (Tp + 15u) / 16u;
+    const uint32_t grid    = (max_ctas > 0u) ? std::min(max_ctas, n_tiles) : n_tiles;
+    if (keep_x_l2) {
+        if (!ensure_kernel_smem<k_fp8_hc_down_fused_single_gs<16u, 64u, 1u, 2u, 2u, true>>(kSmem, true)) return false;
+        k_fp8_hc_down_fused_single_gs<16u, 64u, 1u, 2u, 2u, true><<<grid, 128, kSmem, stream>>>(
+            tmapA, tmapB, dst_fp8, dst_scale, x_scale, w_scale, M, Tp, K, inv_hc, n_tiles);
+    } else {
+        if (!ensure_kernel_smem<k_fp8_hc_down_fused_single_gs<16u, 64u, 1u, 2u, 2u, false>>(kSmem, true)) return false;
+        k_fp8_hc_down_fused_single_gs<16u, 64u, 1u, 2u, 2u, false><<<grid, 128, kSmem, stream>>>(
+            tmapA, tmapB, dst_fp8, dst_scale, x_scale, w_scale, M, Tp, K, inv_hc, n_tiles);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -24,6 +24,7 @@
  *        + Hyper-Connections (HC) stream injection!
  */
 
+#include <cuda_bf16.h>
 #include "trellis_format.h"
 
 namespace qwen4 {
@@ -137,5 +138,125 @@ bool launch_moe_trellis_reduce_had128_hc(
     uint32_t hc,
     uint32_t sign_seed_out,
     cudaStream_t stream);
+
+/* ============================================================================
+ * 7. Grouped-Expert Prefill APIs ("MOETRL1" 2.675 bpw Prefill, M up to 8192)
+ * ============================================================================ */
+
+/* Tile descriptor emitted by launch_moe_trellis_prefill_build_tiles (16B aligned). */
+struct alignas(16) MoeTrellisPrefillTile {
+    uint32_t expert;
+    uint32_t m_beg;
+    uint32_t m_cnt;
+    uint32_t exp_total;
+};
+
+/* Required scratch bytes in d_scratch_base for launch_moe_trellis_prefill_qwen4. */
+size_t moe_trellis_prefill_scratch_bytes(
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t E,
+    uint32_t H,
+    uint32_t I,
+    bool     use_fp8_tc = false);
+
+/* Stage 0: Expert CSR + BM=64 tile builder + token/weight scatter (E <= 256). */
+bool launch_moe_trellis_prefill_build_tiles(
+    MoeTrellisPrefillTile* d_tiles,
+    uint32_t*              d_num_tiles,
+    uint32_t*              d_sorted_tok,
+    float*                 d_sorted_w,
+    const int32_t*         d_topk_ids,
+    const float*           d_topk_weights,
+    uint32_t               M,
+    uint32_t               top_k,
+    uint32_t               E,
+    cudaStream_t           stream);
+
+/* Stage 1a: Shared hidden-side H128 rotation from BF16 -> FP16 (+ optional zero of d_zero_f32 [M, H]). */
+bool launch_had128_sign_bf16_to_f16(
+    __half*              d_x_rot_f16,
+    float*               d_zero_f32,
+    const __nv_bfloat16* d_x_bf16,
+    uint32_t             M,
+    uint32_t             H,
+    uint32_t             sign_seed,
+    cudaStream_t         stream);
+
+/* Stage 1b: Shared hidden-side H128 rotation from BF16 -> per-K128-scaled FP8 E4M3 (+ optional zero). */
+bool launch_had128_sign_bf16_to_fp8(
+    uint8_t*             d_x_rot_fp8,
+    __half*              d_x_rot_sc,
+    float*               d_zero_f32,
+    const __nv_bfloat16* d_x_bf16,
+    uint32_t             M,
+    uint32_t             H,
+    uint32_t             sign_seed,
+    cudaStream_t         stream);
+
+/* Stage 2: Grouped-expert BM=64 BN=128 Trellis Gate+Up + fused H128 + svh + SwiGLU + suh_down + H128.
+ *   - use_fp8_tc == false: exact HMMA.16816.F32.F16 (rel_l2 <= 1e-4 vs FP32).
+ *   - use_fp8_tc == true:  ultra-fast QMMA.16832.F32.E4M3 (246 TFLOPS, DRAM-bound). */
+bool launch_moe_trellis_prefill_gate_up(
+    void*                        d_mid_rot,
+    __half*                      d_mid_rot_sc,
+    const void*                  d_x_rot,
+    const __half*                d_x_rot_sc,
+    const MoeTrellisPrefillTile* d_tiles,
+    const uint32_t*              d_num_tiles,
+    const uint32_t*              d_sorted_tok,
+    const MoeTrellisGuLayerPtrs& weights,
+    const __half*                d_down_suh,
+    uint32_t                     max_tiles,
+    uint32_t                     I,
+    uint32_t                     H,
+    bool                         use_fp8_tc,
+    cudaStream_t                 stream);
+
+/* Stage 3: Grouped-expert BM=64 BN=128 Trellis Down + router-weighted coalesced scatter-add -> d_y_rot_f32 [M, H]. */
+bool launch_moe_trellis_prefill_down(
+    float*                         d_y_rot_f32,
+    const void*                    d_mid_rot,
+    const __half*                  d_mid_rot_sc,
+    const MoeTrellisPrefillTile*   d_tiles,
+    const uint32_t*                d_num_tiles,
+    const uint32_t*                d_sorted_tok,
+    const float*                   d_sorted_w,
+    const MoeTrellisDownLayerPtrs& weights,
+    uint32_t                       max_tiles,
+    uint32_t                       H,
+    uint32_t                       I,
+    bool                           use_fp8_tc,
+    cudaStream_t                   stream);
+
+/* Stage 4: ONCE-per-token inverse H128 * signs_out -> d_Y_bf16 [M, H] (and/or d_Y_f32 [M, H]). */
+bool launch_moe_trellis_prefill_inv_had128(
+    __nv_bfloat16* d_Y_bf16,
+    float*         d_Y_f32,
+    const float*   d_y_rot_f32,
+    uint32_t       M,
+    uint32_t       H,
+    uint32_t       sign_seed_out,
+    cudaStream_t   stream);
+
+/* All-in-one drop-in grouped MOETRL1 prefill launcher matching launch_nvfp4_moe_prefill_2term_qwen4. */
+bool launch_moe_trellis_prefill_qwen4(
+    const __nv_bfloat16*           d_X_bf16,
+    const int32_t*                 d_topk_ids,
+    const float*                   d_topk_weights,
+    const MoeTrellisGuLayerPtrs&   gu_weights,
+    const MoeTrellisDownLayerPtrs& dn_weights,
+    __nv_bfloat16*                 d_Y_bf16,
+    uint8_t*                       d_scratch_base,
+    size_t                         scratch_bytes,
+    uint32_t                       M,
+    uint32_t                       top_k,
+    uint32_t                       E,
+    uint32_t                       H,
+    uint32_t                       I,
+    cudaStream_t                   stream,
+    bool                           use_fp8_tc     = false,
+    bool                           skip_bf16_cast = false,
+    float**                        out_y_f32      = nullptr);
 
 } /* namespace qwen4 */

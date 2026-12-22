@@ -132,6 +132,7 @@ public:
         /* Production recommended sampling default (applied when min_p is omitted) */
         caps_.default_min_p        = M5_DEFAULT_MIN_P;
         caps_.has_prompt_logprobs  = true;
+        caps_.has_vocab_mask       = true;
     }
 
     ~M5Backend() override {
@@ -356,6 +357,10 @@ public:
                            bool prefill_active = false) override {
         m5_engine_set_slot_steering(eng_, sess, vector_id, proj_scale, add_scale,
                                     active, prefill_active);
+    }
+
+    bool set_slot_vocab_mask(uint32_t sess, const uint32_t* mask_words, uint32_t num_words) override {
+        return m5_engine_set_slot_vocab_mask(eng_, sess, mask_words, num_words);
     }
 
 private:

@@ -3332,6 +3332,7 @@ M5Engine* m5_engine_create(const char* model_dir,
 
     eng->sess_pos.assign(eng->opts.max_batch, 0u);
     eng->slot_last_logits_stale.assign(eng->opts.max_batch, 0u);
+    eng->h_vocab_mask_active.assign(eng->opts.max_batch, 0u);
     eng->suffix_indices.resize(eng->opts.max_batch);
 
     /* Scratch buffers: persistent cross-layer/cross-step buffers + 256B-aligned
@@ -3661,6 +3662,14 @@ void m5_engine_free(M5Engine* eng) {
     eng->live_snapshots.clear();
     eng->decode_graphs.destroy();
     m5_engine_destroy_lm_head_q2(eng);
+    if (eng->d_vocab_masks) {
+        cudaFree(eng->d_vocab_masks);
+        eng->d_vocab_masks = nullptr;
+    }
+    if (eng->d_vocab_mask_active) {
+        cudaFree(eng->d_vocab_mask_active);
+        eng->d_vocab_mask_active = nullptr;
+    }
     if (eng->h_slot_steer_ring) {
         cudaFreeHost(eng->h_slot_steer_ring);
         eng->h_slot_steer_ring = nullptr;

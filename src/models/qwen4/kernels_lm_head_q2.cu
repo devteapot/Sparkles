@@ -804,7 +804,7 @@ k_qwen4_q2_b64_screen_tc(
         sc1_tok[mt] = (t1 < T) ? (x_scale[t1] * output_multiplier) : 0.0f;
     }
 
-    constexpr bool USE_CTA_CHUNK = (M_TILES >= 3);
+    constexpr bool USE_CTA_CHUNK = (M_TILES >= 2);
     const uint32_t rt_per_cta = (num_rt + gridDim.x - 1u) / gridDim.x;
     const uint32_t rt_beg     = USE_CTA_CHUNK ? (blockIdx.x * rt_per_cta) : (blockIdx.x * 4u);
     const uint32_t rt_end     = USE_CTA_CHUNK ? ((rt_beg + rt_per_cta < num_rt) ? (rt_beg + rt_per_cta) : num_rt) : num_rt;
@@ -1558,7 +1558,7 @@ static cudaError_t launch_q2_b64_greedy_impl(
     const uint32_t grid_m4  = (row_ctas < 192u) ? row_ctas : 192u;
     const uint32_t grid_m8  = (row_ctas < 144u) ? row_ctas : 144u;
 
-    const bool use_cta_skip = (T > 16u && cta_max_buf != nullptr);
+    const bool use_cta_skip = (T > 8u && cta_max_buf != nullptr);
     uint32_t used_ctas = grid_m4;
     if (T == 1u) {
         const size_t smem_bytes = static_cast<size_t>(st->H) * sizeof(__half) +
@@ -1605,8 +1605,9 @@ static cudaError_t launch_q2_b64_greedy_impl(
                         tc, st->V, st->H, kCtaStride, params.output_multiplier);
                 }
             } else if (tc <= 16u && T <= 16u) {
-                k_qwen4_q2_b64_screen_tc<2, 0><<<grid_m2, 128, 0, stream>>>(
-                    st->d_q2_codes, st->d_q2_meta, x_sub, sc_sub, al_sub, nullptr, am_sub,
+                used_ctas = grid_m2;
+                k_qwen4_q2_b64_screen_tc<2, 0><<<used_ctas, 128, 0, stream>>>(
+                    st->d_q2_codes, st->d_q2_meta, x_sub, sc_sub, al_sub, cm_sub, am_sub,
                     tc, st->V, st->H, kCtaStride, params.output_multiplier);
             } else if (tc <= 24u && T <= 32u) {
                 used_ctas = grid_m4;

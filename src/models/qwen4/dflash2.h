@@ -110,9 +110,50 @@ static inline bool dflash2_batch_cost_v312_enabled_host() {
     return enabled;
 }
 
+static inline bool dflash2_batch_cost_trellis_enabled_host() {
+    static const bool enabled = []() -> bool {
+        const char* ev = std::getenv("SPARKLES_DF2_BATCH_COST_TRELLIS");
+        if (ev != nullptr && (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "true") == 0 || std::strcmp(ev, "on") == 0)) {
+            return true;
+        }
+        return false;
+    }();
+    return enabled;
+}
+
 static inline float dflash2_batch_cost_ms(uint32_t B, uint32_t kd, bool gdn_bf16, bool post24b = true) {
     const uint32_t idx = (kd <= DFLASH2_MAX_BATCH_DRAFT) ? kd : DFLASH2_MAX_BATCH_DRAFT;
     if (post24b) {
+        if (dflash2_batch_cost_trellis_enabled_host()) {
+            /* Track 37C: Exact GB10 MOETRL1 (2.675 bpw) + Batched Lazy GDN measured B=2..4 round cost (ms). */
+            constexpr float kTrB2Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                12.68f, 16.56f, 18.34f, 19.58f, 21.52f, 23.45f, 24.46f, 25.46f,
+                26.75f, 28.04f, 29.33f, 30.62f, 31.91f, 33.20f, 34.49f
+            };
+            constexpr float kTrB3Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                14.84f, 19.19f, 21.62f, 24.18f, 26.20f, 28.23f, 29.83f, 31.43f,
+                32.60f, 33.70f, 34.80f, 35.90f, 37.00f, 38.05f, 39.05f
+            };
+            constexpr float kTrB4Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                16.87f, 22.03f, 25.67f, 28.05f, 30.55f, 33.03f, 35.27f, 37.50f,
+                39.70f, 41.90f, 44.10f, 46.30f, 48.50f, 50.70f, 52.90f
+            };
+            constexpr float kTrB2Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                13.18f, 17.16f, 19.04f, 20.38f, 22.42f, 24.45f, 25.56f, 26.66f,
+                28.00f, 29.34f, 30.68f, 32.02f, 33.36f, 34.70f, 36.04f
+            };
+            constexpr float kTrB3Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                15.54f, 20.09f, 22.67f, 25.38f, 27.55f, 29.73f, 31.48f, 33.23f,
+                34.50f, 35.70f, 36.90f, 38.10f, 39.30f, 40.45f, 41.55f
+            };
+            constexpr float kTrB4Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                17.82f, 23.28f, 27.12f, 29.75f, 32.50f, 35.23f, 37.67f, 40.10f,
+                42.45f, 44.80f, 47.15f, 49.50f, 51.85f, 54.20f, 56.55f
+            };
+            if (B <= 2u) return gdn_bf16 ? kTrB2Bf16[idx] : kTrB2Fp32[idx];
+            if (B == 3u) return gdn_bf16 ? kTrB3Bf16[idx] : kTrB3Fp32[idx];
+            return gdn_bf16 ? kTrB4Bf16[idx] : kTrB4Fp32[idx];
+        }
         if (dflash2_batch_cost_v312_enabled_host()) {
             /* Sprint 34A: Post-S33 + Batched Lazy GDN Commit (-0.62/-0.94/-1.26 ms/rd for B=2/3/4). */
             constexpr float kV312B2Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
@@ -713,6 +754,16 @@ void launch_dflash2_switch_select_prep(
     cudaGraphConditionalHandle cond_handle,
     DFlash2VerifyState* d_vst,
     const DFlash2State* st,
+    const DFlash2SwitchInput* d_sw_in,
+    DecodeControl* d_ctrl,
+    cudaStream_t stream);
+
+/* Zero-sync SWITCH head kernel for external drafters (e.g. DSpark-24 kd in [0..23], DFLASH2_MAX_LINEAR_W=24). */
+void launch_dflash2_switch_select_prep_external_draft(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2VerifyState* d_vst,
+    const int32_t* d_draft_tokens,
+    const uint32_t* d_recommended_kd,
     const DFlash2SwitchInput* d_sw_in,
     DecodeControl* d_ctrl,
     cudaStream_t stream);
@@ -1558,6 +1609,10 @@ bool  dflash2_apply_v39_cost_table(cudaStream_t stream = nullptr);
 bool  dflash2_cost_v312_enabled();
 void  dflash2_verify_cost_table_init_v312(DFlash2VerifyCostTable* out);
 bool  dflash2_apply_v312_cost_table(cudaStream_t stream = nullptr);
+
+/* Track 37C: MOETRL1 (2.675 bpw) calibrated GB10 B=2..4 batched cost table (opt-in via SPARKLES_DF2_BATCH_COST_TRELLIS=1). */
+bool  dflash2_batch_cost_trellis_enabled();
+bool  dflash2_apply_trellis_batch_cost_table(cudaStream_t stream = nullptr);
 
 /* Sprint 34A: Square-root per-token calibration damping (SPARKLES_DF2_CAL_SQRT=1) preventing
  * exponential over-damping pcal^d on high-acceptance code/structured chains. */

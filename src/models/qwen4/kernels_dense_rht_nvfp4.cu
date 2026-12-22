@@ -1387,7 +1387,8 @@ __global__ void __launch_bounds__(NT) k_rht16_bf16_to_nvfp4_1term(
     float* __restrict__ X_scale2,
     uint32_t M,
     uint32_t K,
-    uint32_t rht_seed)
+    uint32_t rht_seed,
+    float clip_ratio = 1.0f)
 {
     const uint32_t tok = blockIdx.x;
     if (tok >= M) return;
@@ -1455,7 +1456,7 @@ __global__ void __launch_bounds__(NT) k_rht16_bf16_to_nvfp4_1term(
             nv4::detail::quant_block16_1term_f32_regs(
                 v0, v1, v2, v3, v4, v5, v6, v7,
                 v8, v9, v10, v11, v12, v13, v14, v15,
-                bmax_hi, x_scale2, inv_xs2_div6, qh, sf_hi);
+                bmax_hi * clip_ratio, x_scale2, inv_xs2_div6, qh, sf_hi);
             const size_t q_off = static_cast<size_t>(tok) * (K >> 1) + static_cast<size_t>(tid) * 8u;
             *reinterpret_cast<uint2*>(X_q_hi + q_off) = qh;
         }
@@ -1531,7 +1532,7 @@ __global__ void __launch_bounds__(NT) k_rht16_bf16_to_nvfp4_1term(
                 nv4::detail::quant_block16_1term_f32_regs(
                     v0, v1, v2, v3, v4, v5, v6, v7,
                     v8, v9, v10, v11, v12, v13, v14, v15,
-                    bmax_hi, x_scale2, inv_xs2_div6, qh, sf_hi);
+                    bmax_hi * clip_ratio, x_scale2, inv_xs2_div6, qh, sf_hi);
                 const size_t q_off = static_cast<size_t>(tok) * (K >> 1) + static_cast<size_t>(b) * 8u;
                 *reinterpret_cast<uint2*>(X_q_hi + q_off) = qh;
             }
@@ -1558,7 +1559,8 @@ __global__ void __launch_bounds__(NT) k_rht16_f32_to_nvfp4_1term(
     float* __restrict__ X_scale2,
     uint32_t M,
     uint32_t K,
-    uint32_t rht_seed)
+    uint32_t rht_seed,
+    float clip_ratio = 1.0f)
 {
     const uint32_t tok = blockIdx.x;
     if (tok >= M) return;
@@ -1629,7 +1631,7 @@ __global__ void __launch_bounds__(NT) k_rht16_f32_to_nvfp4_1term(
             nv4::detail::quant_block16_1term_f32_regs(
                 v0, v1, v2, v3, v4, v5, v6, v7,
                 v8, v9, v10, v11, v12, v13, v14, v15,
-                bmax_hi, x_scale2, inv_xs2_div6, qh, sf_hi);
+                bmax_hi * clip_ratio, x_scale2, inv_xs2_div6, qh, sf_hi);
             const size_t q_off = static_cast<size_t>(tok) * (K >> 1) + static_cast<size_t>(tid) * 8u;
             *reinterpret_cast<uint2*>(X_q_hi + q_off) = qh;
         }
@@ -1697,7 +1699,7 @@ __global__ void __launch_bounds__(NT) k_rht16_f32_to_nvfp4_1term(
                 nv4::detail::quant_block16_1term_f32_regs(
                     v0, v1, v2, v3, v4, v5, v6, v7,
                     v8, v9, v10, v11, v12, v13, v14, v15,
-                    bmax_hi, x_scale2, inv_xs2_div6, qh, sf_hi);
+                    bmax_hi * clip_ratio, x_scale2, inv_xs2_div6, qh, sf_hi);
                 const size_t q_off = static_cast<size_t>(tok) * (K >> 1) + static_cast<size_t>(b) * 8u;
                 *reinterpret_cast<uint2*>(X_q_hi + q_off) = qh;
             }
@@ -1725,7 +1727,8 @@ __global__ void __launch_bounds__(NT) k_rht16_f16_to_nvfp4_1term(
     float* __restrict__ X_scale2,
     uint32_t M,
     uint32_t K,
-    uint32_t rht_seed)
+    uint32_t rht_seed,
+    float clip_ratio = 1.0f)
 {
     const uint32_t tok = blockIdx.x;
     if (tok >= M) return;
@@ -1797,7 +1800,7 @@ __global__ void __launch_bounds__(NT) k_rht16_f16_to_nvfp4_1term(
             nv4::detail::quant_block16_1term_f32_regs(
                 v0, v1, v2, v3, v4, v5, v6, v7,
                 v8, v9, v10, v11, v12, v13, v14, v15,
-                bmax_hi, x_scale2, inv_xs2_div6, qh, sf_hi);
+                bmax_hi * clip_ratio, x_scale2, inv_xs2_div6, qh, sf_hi);
             const size_t q_off = static_cast<size_t>(tok) * (K >> 1) + static_cast<size_t>(tid) * 8u;
             *reinterpret_cast<uint2*>(X_q_hi + q_off) = qh;
         }
@@ -1881,7 +1884,7 @@ __global__ void __launch_bounds__(NT) k_rht16_f16_to_nvfp4_1term(
                 nv4::detail::quant_block16_1term_f32_regs(
                     v0, v1, v2, v3, v4, v5, v6, v7,
                     v8, v9, v10, v11, v12, v13, v14, v15,
-                    bmax_hi, x_scale2, inv_xs2_div6, qh, sf_hi);
+                    bmax_hi * clip_ratio, x_scale2, inv_xs2_div6, qh, sf_hi);
                 const size_t q_off = static_cast<size_t>(tok) * (K >> 1) + static_cast<size_t>(b) * 8u;
                 *reinterpret_cast<uint2*>(X_q_hi + q_off) = qh;
             }
@@ -1971,7 +1974,8 @@ __global__ void __launch_bounds__(256, 2) k_gdn_out_norm_gate_rht16_nvfp4_1term(
     uint32_t st_T,
     uint32_t M_total,
     float eps,
-    uint32_t rht_seed)
+    uint32_t rht_seed,
+    float clip_ratio = 1.0f)
 {
     const uint32_t lt = blockIdx.x;
     if (lt >= st_T) return;
@@ -2065,7 +2069,7 @@ __global__ void __launch_bounds__(256, 2) k_gdn_out_norm_gate_rht16_nvfp4_1term(
         uint8_t  sf_hi = 0u;
         uint16_t qh16  = 0u;
         if (bmax_hi > 0.0f) {
-            sf_hi = nv4::detail::f32_to_ue4m3_fast(bmax_hi * inv_xs2_div6);
+            sf_hi = nv4::detail::f32_to_ue4m3_fast((bmax_hi * clip_ratio) * inv_xs2_div6);
             if (sf_hi == 0u) sf_hi = 1u;
             const float eff_s = e4m3_to_f32(sf_hi) * x_scale2;
             const float inv_s = fast_rcp_f32(eff_s);
@@ -2183,7 +2187,8 @@ __global__ void __launch_bounds__(NT) k_swiglu_rht16_nvfp4_1term_bf16_gen(
     float* __restrict__ X_scale2,
     uint32_t M,
     uint32_t K,
-    uint32_t rht_seed)
+    uint32_t rht_seed,
+    float clip_ratio = 1.0f)
 {
     const uint32_t tok = blockIdx.x;
     if (tok >= M) return;
@@ -2263,6 +2268,18 @@ static inline uint32_t dense_rht_bn_env_override() {
         if (std::strcmp(v, "256") == 0) return 256u;
         if (std::strcmp(v, "128") == 0) return 128u;
         return 0u;
+    }();
+    return val;
+}
+
+static inline float dense_rht_1t_clip_ratio_env() {
+    static const float val = []() -> float {
+        const char* v = std::getenv("SPARKLES_RHT_1T_CLIP_RATIO");
+        if (!v || v[0] == '\0') return 1.0f; /* 1.0f = exact amax; 0.85..0.92 = outlier-clipped E2M1 MSE reduction */
+        char* end = nullptr;
+        const float p = std::strtof(v, &end);
+        if (end == v || !(p >= 0.5f && p <= 1.0f)) return 1.0f;
+        return p;
     }();
     return val;
 }
@@ -2654,18 +2671,19 @@ bool launch_rht16_f16_to_nvfp4_1term(
 {
     if (!d_X || !x_q_hi || !x_scale2 || M == 0u || K == 0u || (K & 127u) != 0u) return false;
     const uint32_t n_blk16 = K >> 4;
+    const float clip = dense_rht_1t_clip_ratio_env();
     if (n_blk16 <= 128u) {
         k_rht16_f16_to_nvfp4_1term<128u><<<M, 128u, 0, stream>>>(
-            d_X, x_q_hi, x_sf_1t_T, x_sf_1t_rm, x_scale2, M, K, rht_seed);
+            d_X, x_q_hi, x_sf_1t_T, x_sf_1t_rm, x_scale2, M, K, rht_seed, clip);
     } else if (n_blk16 <= 256u) {
         k_rht16_f16_to_nvfp4_1term<256u><<<M, 256u, 0, stream>>>(
-            d_X, x_q_hi, x_sf_1t_T, x_sf_1t_rm, x_scale2, M, K, rht_seed);
+            d_X, x_q_hi, x_sf_1t_T, x_sf_1t_rm, x_scale2, M, K, rht_seed, clip);
     } else if (n_blk16 <= 512u) {
         k_rht16_f16_to_nvfp4_1term<512u><<<M, 512u, 0, stream>>>(
-            d_X, x_q_hi, x_sf_1t_T, x_sf_1t_rm, x_scale2, M, K, rht_seed);
+            d_X, x_q_hi, x_sf_1t_T, x_sf_1t_rm, x_scale2, M, K, rht_seed, clip);
     } else {
         k_rht16_f16_to_nvfp4_1term<256u><<<M, 256u, 0, stream>>>(
-            d_X, x_q_hi, x_sf_1t_T, x_sf_1t_rm, x_scale2, M, K, rht_seed);
+            d_X, x_q_hi, x_sf_1t_T, x_sf_1t_rm, x_scale2, M, K, rht_seed, clip);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -2691,14 +2709,15 @@ bool launch_gdn_out_norm_gate_rht16_nvfp4_1term_strip(
     if (!x_q_hi || !x_sf_1t_T || !x_scale2 || !lin_o_strip || !z_raw || !norm_w || M_total == 0u) {
         return false;
     }
+    const float clip = dense_rht_1t_clip_ratio_env();
     if (z_is_bf16) {
         k_gdn_out_norm_gate_rht16_nvfp4_1term<true, true, true><<<st_T, 256u, 0, stream>>>(
             x_q_hi, x_sf_1t_T, x_scale2,
-            lin_o_strip, z_raw, z_w_scales, z_x_scales, norm_w, dst_t0, st_T, M_total, eps, rht_seed);
+            lin_o_strip, z_raw, z_w_scales, z_x_scales, norm_w, dst_t0, st_T, M_total, eps, rht_seed, clip);
     } else {
         k_gdn_out_norm_gate_rht16_nvfp4_1term<false, true, true><<<st_T, 256u, 0, stream>>>(
             x_q_hi, x_sf_1t_T, x_scale2,
-            lin_o_strip, z_raw, z_w_scales, z_x_scales, norm_w, dst_t0, st_T, M_total, eps, rht_seed);
+            lin_o_strip, z_raw, z_w_scales, z_x_scales, norm_w, dst_t0, st_T, M_total, eps, rht_seed, clip);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -2724,18 +2743,19 @@ bool launch_gdn_out_norm_gate_rht16_nvfp4_1term(
     if (!x_q_hi || !x_sf_1t_T || !x_scale2 || !lin_o || !z_raw || !norm_w || M_total < T) {
         return false;
     }
+    const float clip = dense_rht_1t_clip_ratio_env();
     if (z_is_bf16 && o_is_f16) {
         k_gdn_out_norm_gate_rht16_nvfp4_1term<true, true, false><<<T, 256u, 0, stream>>>(
-            x_q_hi, x_sf_1t_T, x_scale2, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, 0u, T, M_total, eps, rht_seed);
+            x_q_hi, x_sf_1t_T, x_scale2, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, 0u, T, M_total, eps, rht_seed, clip);
     } else if (z_is_bf16 && !o_is_f16) {
         k_gdn_out_norm_gate_rht16_nvfp4_1term<true, false, false><<<T, 256u, 0, stream>>>(
-            x_q_hi, x_sf_1t_T, x_scale2, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, 0u, T, M_total, eps, rht_seed);
+            x_q_hi, x_sf_1t_T, x_scale2, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, 0u, T, M_total, eps, rht_seed, clip);
     } else if (!z_is_bf16 && o_is_f16) {
         k_gdn_out_norm_gate_rht16_nvfp4_1term<false, true, false><<<T, 256u, 0, stream>>>(
-            x_q_hi, x_sf_1t_T, x_scale2, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, 0u, T, M_total, eps, rht_seed);
+            x_q_hi, x_sf_1t_T, x_scale2, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, 0u, T, M_total, eps, rht_seed, clip);
     } else {
         k_gdn_out_norm_gate_rht16_nvfp4_1term<false, false, false><<<T, 256u, 0, stream>>>(
-            x_q_hi, x_sf_1t_T, x_scale2, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, 0u, T, M_total, eps, rht_seed);
+            x_q_hi, x_sf_1t_T, x_scale2, lin_o, z_raw, z_w_scales, z_x_scales, norm_w, 0u, T, M_total, eps, rht_seed, clip);
     }
     return cudaGetLastError() == cudaSuccess;
 }

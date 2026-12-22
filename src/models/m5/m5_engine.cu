@@ -2290,7 +2290,8 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
                          cudaStream_t moe_st = nullptr,
                          cudaEvent_t ev_fork = nullptr,
                          cudaEvent_t ev_join = nullptr,
-                         M5LmHeadMode lm_mode = M5LmHeadMode::kExactFull) {
+                         M5LmHeadMode lm_mode = M5LmHeadMode::kExactFull,
+                         bool apply_vocab_mask = false) {
     const M5ModelConfig& c = eng->cfg;
     const uint32_t H = c.hidden_size;
     const uint32_t R = c.wide_streams;
@@ -2469,6 +2470,10 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
     } else {
         launch_lm_head_fp32(eng->d_final_hidden, eng->lm_head, eng->d_logits, B, st);
         launch_scatter_slot_logits(eng->d_logits, eng->d_last_logits, eng->d_slot_ids, B, c.vocab_size, st);
+        if (apply_vocab_mask && eng->d_vocab_masks && eng->d_vocab_mask_active) {
+            launch_apply_vocab_bitmask(eng->d_logits, eng->d_vocab_masks, eng->d_vocab_mask_active,
+                                       eng->d_slot_ids, B, c.vocab_size, eng->vocab_mask_words, st);
+        }
         launch_sample_tokens(eng->d_logits, B, c.vocab_size, eng->d_sampling, eng->d_out_tokens, st,
                              eng->d_seen_mask, eng->d_slot_ids, eng->seen_mask_words);
     }
@@ -3732,7 +3737,70 @@ void m5_engine_reset_session(M5Engine* eng, uint32_t sess) {
         cudaMemsetAsync(eng->d_seen_mask + (size_t)sess * eng->seen_mask_words, 0,
                         eng->seen_mask_words * sizeof(uint32_t), eng->stream);
     }
+    if (sess < eng->h_vocab_mask_active.size() && eng->h_vocab_mask_active[sess]) {
+        eng->h_vocab_mask_active[sess] = 0u;
+        if (eng->active_vocab_mask_cnt > 0u) eng->active_vocab_mask_cnt -= 1u;
+        if (eng->d_vocab_mask_active) {
+            cudaMemcpyAsync(eng->d_vocab_mask_active + sess,
+                            eng->h_vocab_mask_active.data() + sess, sizeof(uint8_t),
+                            cudaMemcpyHostToDevice, eng->stream);
+        }
+    }
     if (eng->mtp) m5_mtp_reset_slot(eng->mtp, sess);
+}
+
+bool m5_engine_set_slot_vocab_mask(M5Engine* eng, uint32_t sess, const uint32_t* mask_words, uint32_t num_words) {
+    if (!eng || sess >= eng->opts.max_batch) return false;
+    if (sess >= eng->h_vocab_mask_active.size()) {
+        eng->h_vocab_mask_active.resize(eng->opts.max_batch, 0u);
+    }
+    if (!mask_words || num_words == 0u) {
+        if (eng->h_vocab_mask_active[sess]) {
+            eng->h_vocab_mask_active[sess] = 0u;
+            if (eng->active_vocab_mask_cnt > 0u) eng->active_vocab_mask_cnt -= 1u;
+            if (eng->d_vocab_mask_active) {
+                cudaMemcpyAsync(eng->d_vocab_mask_active + sess,
+                                eng->h_vocab_mask_active.data() + sess, sizeof(uint8_t),
+                                cudaMemcpyHostToDevice, eng->stream);
+            }
+        }
+        return true;
+    }
+    const uint32_t expected_words = (eng->cfg.vocab_size + 31u) / 32u;
+    if (num_words != expected_words) return false;
+
+    if (!eng->d_vocab_masks) {
+        const size_t mask_bytes = (size_t)eng->opts.max_batch * expected_words * sizeof(uint32_t);
+        if (cudaMalloc(&eng->d_vocab_masks, mask_bytes) != cudaSuccess) {
+            eng->d_vocab_masks = nullptr;
+            return false;
+        }
+        if (cudaMalloc(&eng->d_vocab_mask_active, (size_t)eng->opts.max_batch * sizeof(uint8_t)) != cudaSuccess) {
+            cudaFree(eng->d_vocab_masks);
+            eng->d_vocab_masks = nullptr;
+            eng->d_vocab_mask_active = nullptr;
+            return false;
+        }
+        cudaMemsetAsync(eng->d_vocab_mask_active, 0,
+                        (size_t)eng->opts.max_batch * sizeof(uint8_t), eng->stream);
+        eng->vocab_mask_words = expected_words;
+    }
+
+    if (cudaMemcpyAsync(eng->d_vocab_masks + (size_t)sess * expected_words, mask_words,
+                        (size_t)expected_words * sizeof(uint32_t),
+                        cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+        return false;
+    }
+    if (!eng->h_vocab_mask_active[sess]) {
+        eng->h_vocab_mask_active[sess] = 1u;
+        eng->active_vocab_mask_cnt += 1u;
+        if (cudaMemcpyAsync(eng->d_vocab_mask_active + sess,
+                            eng->h_vocab_mask_active.data() + sess, sizeof(uint8_t),
+                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+            return false;
+        }
+    }
+    return true;
 }
 
 uint32_t m5_engine_session_pos(const M5Engine* eng, uint32_t sess) {
@@ -3941,9 +4009,10 @@ bool run_exact_replay_hit(M5Engine* eng,
 
     if (compute_next_token) {
         M5SamplingParams sp = sampling ? *sampling : M5SamplingParams{};
+        const bool sess_masked = (sess < eng->h_vocab_mask_active.size() && eng->h_vocab_mask_active[sess] != 0u);
         const bool is_pure_greedy =
             (sp.temperature <= 0.0f || sp.top_k == 1u) && (sp.presence_penalty == 0.0f);
-        if (is_pure_greedy && s1.has_greedy) {
+        if (is_pure_greedy && s1.has_greedy && !sess_masked) {
             if (sp.presence_reset && eng->d_seen_mask && eng->seen_mask_words > 0u) {
                 cudaMemsetAsync(eng->d_seen_mask + (size_t)sess * eng->seen_mask_words, 0,
                                 eng->seen_mask_words * sizeof(uint32_t), st);
@@ -3963,12 +4032,16 @@ bool run_exact_replay_hit(M5Engine* eng,
         if (sess < eng->slot_last_logits_stale.size()) eng->slot_last_logits_stale[sess] = 0u;
         cudaMemcpyAsync(eng->d_sampling, &sp, sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+        if (sess_masked && eng->d_vocab_masks && eng->d_vocab_mask_active) {
+            launch_apply_vocab_bitmask(eng->d_logits, eng->d_vocab_masks, eng->d_vocab_mask_active,
+                                       eng->d_slot_ids, 1u, c.vocab_size, eng->vocab_mask_words, st);
+        }
         launch_sample_tokens(eng->d_logits, 1u, c.vocab_size, eng->d_sampling, eng->d_out_tokens, st,
                              eng->d_seen_mask, eng->d_slot_ids, eng->seen_mask_words);
         int32_t tok = 0;
         cudaMemcpyAsync(&tok, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
         if (cudaStreamSynchronize(st) != cudaSuccess) return false;
-        if (is_pure_greedy && !s1.has_greedy) {
+        if (is_pure_greedy && !s1.has_greedy && !sess_masked) {
             s1.greedy_token = tok;
             s1.has_greedy   = true;
         }
@@ -4265,6 +4338,7 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
     int32_t captured_tok = 0;
     bool    captured_greedy = false;
     if (compute_next_token) {
+        const bool sess_masked = (sess < eng->h_vocab_mask_active.size() && eng->h_vocab_mask_active[sess] != 0u);
         launch_lm_head_fp32(d_last_h, eng->lm_head, eng->d_logits, 1u, st);
         cudaMemcpyAsync(eng->d_last_logits + (size_t)sess * c.vocab_size, eng->d_logits,
                         c.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, st);
@@ -4272,6 +4346,10 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
         M5SamplingParams sp = sampling ? *sampling : M5SamplingParams{};
         cudaMemcpyAsync(eng->d_sampling, &sp, sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+        if (sess_masked && eng->d_vocab_masks && eng->d_vocab_mask_active) {
+            launch_apply_vocab_bitmask(eng->d_logits, eng->d_vocab_masks, eng->d_vocab_mask_active,
+                                       eng->d_slot_ids, 1u, c.vocab_size, eng->vocab_mask_words, st);
+        }
         launch_sample_tokens(eng->d_logits, 1u, c.vocab_size, eng->d_sampling, eng->d_out_tokens, st,
                              eng->d_seen_mask, eng->d_slot_ids, eng->seen_mask_words);
         int32_t tok = 0;
@@ -4280,7 +4358,7 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
         eng->observe_slot_suffix_cur(sess, start_pos + T, tok);
         if (next_token_out) *next_token_out = tok;
         captured_tok    = tok;
-        captured_greedy = (sp.temperature <= 0.0f || sp.top_k == 1u) && (sp.presence_penalty == 0.0f);
+        captured_greedy = !sess_masked && (sp.temperature <= 0.0f || sp.top_k == 1u) && (sp.presence_penalty == 0.0f);
     }
 
     if (T == 1u && num_images == 0u && !steer_prefill && !dbg_layers && saved_link.snap != nullptr) {
@@ -4460,6 +4538,11 @@ bool m5_engine_prefill_chunk_logprobs(M5Engine* eng,
                 M5SamplingParams sp = sampling ? *sampling : M5SamplingParams{};
                 cudaMemcpyAsync(eng->d_sampling, &sp, sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
                 cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+                if (sess < eng->h_vocab_mask_active.size() && eng->h_vocab_mask_active[sess] &&
+                    eng->d_vocab_masks && eng->d_vocab_mask_active) {
+                    launch_apply_vocab_bitmask(eng->d_logits, eng->d_vocab_masks, eng->d_vocab_mask_active,
+                                               eng->d_slot_ids, 1u, c.vocab_size, eng->vocab_mask_words, st);
+                }
                 launch_sample_tokens(eng->d_logits, 1u, c.vocab_size, eng->d_sampling, eng->d_out_tokens, st,
                                      eng->d_seen_mask, eng->d_slot_ids, eng->seen_mask_words);
                 int32_t tok = 0;
@@ -4488,13 +4571,18 @@ bool m5_engine_prefill_chunk_logprobs(M5Engine* eng,
         if (cudaStreamSynchronize(st) != cudaSuccess) return false;
 
         if (is_last_tile && compute_next_token) {
-            const float* d_last_row = eng->d_logits + (size_t)(mb - 1u) * c.vocab_size;
+            float* d_last_row = eng->d_logits + (size_t)(mb - 1u) * c.vocab_size;
             cudaMemcpyAsync(eng->d_last_logits + (size_t)sess * c.vocab_size, d_last_row,
                             c.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, st);
             if (sess < eng->slot_last_logits_stale.size()) eng->slot_last_logits_stale[sess] = 0u;
             M5SamplingParams sp = sampling ? *sampling : M5SamplingParams{};
             cudaMemcpyAsync(eng->d_sampling, &sp, sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
             cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+            if (sess < eng->h_vocab_mask_active.size() && eng->h_vocab_mask_active[sess] &&
+                eng->d_vocab_masks && eng->d_vocab_mask_active) {
+                launch_apply_vocab_bitmask(d_last_row, eng->d_vocab_masks, eng->d_vocab_mask_active,
+                                           eng->d_slot_ids, 1u, c.vocab_size, eng->vocab_mask_words, st);
+            }
             launch_sample_tokens(d_last_row, 1u, c.vocab_size, eng->d_sampling, eng->d_out_tokens, st,
                                  eng->d_seen_mask, eng->d_slot_ids, eng->seen_mask_words);
             int32_t tok = 0;
@@ -4979,8 +5067,14 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
         cudaMemcpyAsync(eng->d_slot_ids, comp_slots.data(), B_comp * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(eng->d_sampling, comp_sp.data(), B_comp * sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
         launch_scatter_slot_logits(eng->d_logits, eng->d_last_logits, eng->d_slot_ids, B_comp, c.vocab_size, st);
+        bool ragged_any_mask = false;
         for (uint32_t s : comp_slots) {
             if (s < eng->slot_last_logits_stale.size()) eng->slot_last_logits_stale[s] = 0u;
+            if (s < eng->h_vocab_mask_active.size() && eng->h_vocab_mask_active[s]) ragged_any_mask = true;
+        }
+        if (ragged_any_mask && eng->d_vocab_masks && eng->d_vocab_mask_active) {
+            launch_apply_vocab_bitmask(eng->d_logits, eng->d_vocab_masks, eng->d_vocab_mask_active,
+                                       eng->d_slot_ids, B_comp, c.vocab_size, eng->vocab_mask_words, st);
         }
         launch_sample_tokens(eng->d_logits, B_comp, c.vocab_size, eng->d_sampling, eng->d_out_tokens, st,
                              eng->d_seen_mask, eng->d_slot_ids, eng->seen_mask_words);
@@ -5538,10 +5632,22 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
 
     uint32_t max_seqlen = 0u;
     const bool debug_on = g_m5_debug_layers.load(std::memory_order_relaxed);
-    bool use_q2_decode = m5_engine_has_lm_head_q2(eng) &&
+    bool batch_has_vocab_mask = false;
+    if (eng->active_vocab_mask_cnt > 0u) {
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t s = slot_ids[b];
+            if (s < eng->h_vocab_mask_active.size() && eng->h_vocab_mask_active[s]) {
+                batch_has_vocab_mask = true;
+                break;
+            }
+        }
+    }
+    bool use_q2_decode = !batch_has_vocab_mask &&
+                         m5_engine_has_lm_head_q2(eng) &&
                          (B <= eng->q2_lm_head->max_T) &&
                          !debug_on;
-    bool use_stoch_decode = m5_has_exact_stoch_screen(eng) &&
+    bool use_stoch_decode = !batch_has_vocab_mask &&
+                            m5_has_exact_stoch_screen(eng) &&
                             (B <= eng->q2_lm_head->max_T) &&
                             !debug_on;
     for (uint32_t b = 0u; b < B; ++b) {
@@ -5611,7 +5717,7 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
     eng->sync_slot_steering_async(B, slot_ids, /*for_prefill=*/false);
 
     const bool need_sparse = engine_has_sdsa_layers(eng) && (max_seqlen > c.index_topk);
-    const bool can_graph   = eng->opts.use_cuda_graph && !debug_on && (B <= M5DecodeGraphCache::MAX_GRAPH_B);
+    const bool can_graph   = !batch_has_vocab_mask && eng->opts.use_cuda_graph && !debug_on && (B <= M5DecodeGraphCache::MAX_GRAPH_B);
 
     if (use_q2_decode) {
         if (can_graph && ensure_decode_graph(eng, B, need_sparse, M5LmHeadMode::kQ2Greedy)) {
@@ -5637,7 +5743,7 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
             return false;
         }
     } else {
-        enqueue_decode_step(eng, B, need_sparse, st, nullptr, nullptr, nullptr, M5LmHeadMode::kExactFull);
+        enqueue_decode_step(eng, B, need_sparse, st, nullptr, nullptr, nullptr, M5LmHeadMode::kExactFull, batch_has_vocab_mask);
     }
 
     for (uint32_t b = 0u; b < B; ++b) {

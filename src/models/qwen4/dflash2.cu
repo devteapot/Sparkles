@@ -1269,6 +1269,40 @@ dflash2_switch_select_prep_kernel(
         vst->vtoks[tid] = params->draft_tokens[tid - 1u];
     }
 }
+
+/* Track 37C: Zero-sync SWITCH head kernel for external drafters (e.g. DSpark-24 kd in [0..23]).
+ * Reads recommended_kd & draft_tokens directly from external device buffers without any CPU sync. */
+__global__ void __launch_bounds__(32)
+dflash2_switch_select_prep_external_draft_kernel(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2VerifyState* __restrict__ vst,
+    const int32_t* __restrict__ d_draft_tokens,
+    const uint32_t* __restrict__ d_recommended_kd,
+    const DFlash2SwitchInput* __restrict__ sw_in,
+    DecodeControl* __restrict__ ctrl)
+{
+    const uint32_t tid = threadIdx.x;
+    uint32_t kd = d_recommended_kd ? *d_recommended_kd : sw_in->kd_max;
+    if (kd < sw_in->kd_min) kd = sw_in->kd_min;
+    if (kd > sw_in->kd_max) kd = sw_in->kd_max;
+    if (kd >= DFLASH2_MAX_LINEAR_W) kd = DFLASH2_MAX_LINEAR_W - 1u;
+    if (tid == 0u) {
+        vst->vtoks[0]    = sw_in->anchor_token;
+        vst->pos0        = sw_in->pos0;
+        vst->kd          = kd;
+        vst->n_acc       = 0u;
+        vst->bonus_tok   = 0;
+        vst->rope_delta    = sw_in->rope_delta;
+        vst->ignore_eos    = sw_in->ignore_eos;
+        vst->spec_stop_tok = sw_in->spec_stop_tok;
+        ctrl->token_id   = sw_in->anchor_token;
+        ctrl->pos        = sw_in->pos0;
+        ctrl->rope_delta = sw_in->rope_delta;
+        cudaGraphSetConditional(cond_handle, kd);
+    } else if (tid <= kd && d_draft_tokens != nullptr) {
+        vst->vtoks[tid] = d_draft_tokens[tid - 1u];
+    }
+}
 #endif
 
 /* Constant-memory calibrated GB10 cost tables (0 bytes local/stack memory in all kernels!). */
@@ -1379,6 +1413,18 @@ static constexpr float kDf2BatchCostV312Defaults_Fp32[3][DFLASH2_MAX_BATCH_DRAFT
     {12.88f, 15.78f, 17.48f, 19.28f, 20.88f, 22.38f, 23.78f, 25.08f, 26.03f, 26.93f, 27.78f, 28.63f, 29.48f, 30.33f, 31.18f},
     {13.96f, 17.21f, 19.21f, 21.36f, 23.41f, 25.36f, 27.11f, 28.71f, 30.06f, 31.36f, 32.66f, 33.96f, 35.26f, 36.56f, 37.86f},
     {15.09f, 18.79f, 21.04f, 23.74f, 26.29f, 28.64f, 30.69f, 32.64f, 34.34f, 36.04f, 37.74f, 39.44f, 41.14f, 42.84f, 44.54f}
+};
+/* Track 37C: Exact GB10 MOETRL1 (2.675 bpw) + Batched Lazy GDN measured B=2..4 round cost (ms).
+ * Opt-in via SPARKLES_DF2_BATCH_COST_TRELLIS=1 for clean Track 37E Staggered C4 / C4 A/B. */
+static constexpr float kDf2BatchCostTrellisDefaults_Bf16[3][DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+    {12.68f, 16.56f, 18.34f, 19.58f, 21.52f, 23.45f, 24.46f, 25.46f, 26.75f, 28.04f, 29.33f, 30.62f, 31.91f, 33.20f, 34.49f},
+    {14.84f, 19.19f, 21.62f, 24.18f, 26.20f, 28.23f, 29.83f, 31.43f, 32.60f, 33.70f, 34.80f, 35.90f, 37.00f, 38.05f, 39.05f},
+    {16.87f, 22.03f, 25.67f, 28.05f, 30.55f, 33.03f, 35.27f, 37.50f, 39.70f, 41.90f, 44.10f, 46.30f, 48.50f, 50.70f, 52.90f}
+};
+static constexpr float kDf2BatchCostTrellisDefaults_Fp32[3][DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+    {13.18f, 17.16f, 19.04f, 20.38f, 22.42f, 24.45f, 25.56f, 26.66f, 28.00f, 29.34f, 30.68f, 32.02f, 33.36f, 34.70f, 36.04f},
+    {15.54f, 20.09f, 22.67f, 25.38f, 27.55f, 29.73f, 31.48f, 33.23f, 34.50f, 35.70f, 36.90f, 38.10f, 39.30f, 40.45f, 41.55f},
+    {17.82f, 23.28f, 27.12f, 29.75f, 32.50f, 35.23f, 37.67f, 40.10f, 42.45f, 44.80f, 47.15f, 49.50f, 51.85f, 54.20f, 56.55f}
 };
 static __device__ __constant__ float kDf2Cal8MultDev[DFLASH2_CAL8_BINS] = {
     1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f
@@ -13262,6 +13308,72 @@ dflash2_kv_split_norm_rope_store_multi_kernel(
     v_dst[i + 64u] = v_src[i + 64u];
 }
 
+/* Track 37C: Fused multi-layer Split KV + K RMSNorm + NeoX RoPE + Multi-Session Ring Store for batched B=2..4 commit
+ * (head_dim == 128, zero PDL, zero intermediate d_k/d_v traffic; replaces 20 kernels -> 1 kernel per commit!). */
+__global__ void __launch_bounds__(64)
+dflash2_kv_split_norm_rope_store_batch_multi_kernel(
+    const __nv_bfloat16* __restrict__ ctx_kv_all, /* [chunk_layers, T, 2 * kv_dim] */
+    DFlash2MultiLayerKvRingArgs args,
+    const DFlash2BatchVerifyState* __restrict__ bvst,
+    size_t session_kv_ring_elems,
+    uint32_t layer_base,
+    uint32_t B,
+    uint32_t T,
+    uint32_t kv_heads,
+    uint32_t ring_slots,
+    float eps,
+    DFlash2RopeArgs rope)
+{
+    const uint32_t row   = blockIdx.x; /* d * B + s */
+    const uint32_t kh    = blockIdx.y;
+    const uint32_t lc    = blockIdx.z;
+    const uint32_t l     = layer_base + lc;
+    const uint32_t i     = threadIdx.x; /* 0..63 */
+    const uint32_t warp  = i >> 5;
+    const uint32_t lane  = i & 31u;
+    const uint32_t kv_dim = kv_heads * 128u;
+
+    const uint32_t d = row / B;
+    const uint32_t s = row - d * B;
+    if (d > bvst->n_acc[s]) return;
+
+    const __nv_bfloat16* k_norm_w = args.k_norm[l];
+    const float nw0 = __bfloat162float(k_norm_w[i]);
+    const float nw1 = __bfloat162float(k_norm_w[i + 64u]);
+
+    const __nv_bfloat16* ctx_kv = ctx_kv_all + ((uint64_t)lc * T + row) * (2u * kv_dim);
+    const __nv_bfloat16* k_src  = ctx_kv + (uint64_t)kh * 128u;
+    const __nv_bfloat16* v_src  = ctx_kv + kv_dim + (uint64_t)kh * 128u;
+
+    const float v0 = __bfloat162float(k_src[i]);
+    const float v1 = __bfloat162float(k_src[i + 64u]);
+    const float wsum = warp_sum(fmaf(v0, v0, v1 * v1));
+    __shared__ float s_w[2];
+    if (lane == 0u) s_w[warp] = wsum;
+    __syncthreads();
+    const float inv = rsqrtf((s_w[0] + s_w[1]) * (1.0f / 128.0f) + eps);
+
+    const float x0 = __bfloat162float(__float2bfloat16_rn(v0 * inv * nw0));
+    const float x1 = __bfloat162float(__float2bfloat16_rn(v1 * inv * nw1));
+
+    const uint32_t pos   = bvst->pos0[s] + d;
+    const float    angle = (float)pos * rope.freq[i];
+    const float    turns = rintf(angle * 0.15915494309189533577f);
+    const float    rem   = fmaf(-turns, 3.019915982909033e-7f,
+                           fmaf(-turns, 6.28318500518798828125f, angle));
+    float sn, cs;
+    __sincosf(rem, &sn, &cs);
+
+    const uint32_t slot = ((ring_slots & (ring_slots - 1u)) == 0u) ? (pos & (ring_slots - 1u)) : (pos % ring_slots);
+    const uint64_t dst_off = (uint64_t)s * session_kv_ring_elems + (uint64_t)slot * kv_dim + (uint64_t)kh * 128u;
+    __nv_bfloat16* k_dst = args.k_ring[l] + dst_off;
+    __nv_bfloat16* v_dst = args.v_ring[l] + dst_off;
+    k_dst[i]       = __float2bfloat16_rn(x0 * cs - x1 * sn);
+    k_dst[i + 64u] = __float2bfloat16_rn(x0 * sn + x1 * cs);
+    v_dst[i]       = v_src[i];
+    v_dst[i + 64u] = v_src[i + 64u];
+}
+
 /* Fused Split KV + K RMSNorm + NeoX RoPE + Ring Store for tree commit (head_dim == 128):
  * replaces 4 kernels/layer (20 launches -> 5 launches per cycle) with zero intermediate d_k/d_v DRAM traffic! */
 __global__ void __launch_bounds__(64)
@@ -15279,6 +15391,20 @@ struct DFlash2State {
     cudaGraphExec_t tree_commit_vst_graph_exec  = nullptr;
     const DFlash2TreeVerifyState* tree_commit_bound_tvst = nullptr;
     const __nv_bfloat16*          tree_commit_bound_taps = nullptr;
+
+    /* Track 37C: 16-slot CUDA Graph cache for fused batched tap commit (B=1..4, kd=0..14). */
+    static constexpr uint32_t kBatchCommitGraphSlots = 16u;
+    struct BatchCommitGraphSlot {
+        cudaGraph_t     graph = nullptr;
+        cudaGraphExec_t exec  = nullptr;
+        const DFlash2BatchVerifyState* bvst = nullptr;
+        const __nv_bfloat16*           taps = nullptr;
+        uint32_t B = 0u;
+        uint32_t kd = 0u;
+        uint32_t flags = 0u; /* bit0=prep_next_draft, bit1=allow_chain */
+    };
+    BatchCommitGraphSlot batch_commit_cache[kBatchCommitGraphSlots] = {};
+    uint32_t             batch_commit_cache_next = 0u;
 
     /* Owned allocations */
     std::vector<void*> owned_dev;
@@ -17735,6 +17861,9 @@ DFlash2State* dflash2_load(
     if (dflash2_cost_v39_enabled()) {
         dflash2_apply_v39_cost_table(stream);
         cudaStreamSynchronize(stream);
+    } else if (dflash2_batch_cost_trellis_enabled()) {
+        dflash2_apply_trellis_batch_cost_table(stream);
+        cudaStreamSynchronize(stream);
     }
 
     if (out_gpu_bytes) *out_gpu_bytes = st->gpu_bytes;
@@ -17752,6 +17881,10 @@ void dflash2_free(DFlash2State* st) {
     for (uint32_t b = 0u; b <= DFLASH2_MAX_BATCH; ++b) {
         if (st->batch_draft_graph_exec[b]) cudaGraphExecDestroy(st->batch_draft_graph_exec[b]);
         if (st->batch_draft_graph[b]) cudaGraphDestroy(st->batch_draft_graph[b]);
+    }
+    for (uint32_t s = 0u; s < DFlash2State::kBatchCommitGraphSlots; ++s) {
+        if (st->batch_commit_cache[s].exec) cudaGraphExecDestroy(st->batch_commit_cache[s].exec);
+        if (st->batch_commit_cache[s].graph) cudaGraphDestroy(st->batch_commit_cache[s].graph);
     }
     if (st->h_draft_sample_cfg_pinned) cudaFreeHost(st->h_draft_sample_cfg_pinned);
     if (st->h_batch_params_pinned) cudaFreeHost(st->h_batch_params_pinned);
@@ -18179,7 +18312,59 @@ bool dflash2_read_batch_drafts_and_policy(
     return true;
 }
 
-bool dflash2_commit_taps_batch_from_vst(
+static bool dflash2_batch_commit_fused_enabled() {
+    static const bool enabled = []() -> bool {
+        const char* ev = getenv("SPARKLES_DF2_BATCH_COMMIT_FUSED");
+        if (ev != nullptr && (strcmp(ev, "0") == 0 || strcmp(ev, "false") == 0 || strcmp(ev, "off") == 0)) {
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
+
+static bool dflash2_batch_commit_graph_enabled() {
+    static const bool enabled = []() -> bool {
+        const char* ev = getenv("SPARKLES_DF2_BATCH_COMMIT_GRAPH");
+        if (ev != nullptr && (strcmp(ev, "0") == 0 || strcmp(ev, "false") == 0 || strcmp(ev, "off") == 0)) {
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
+
+/* Chunk T > 32 into <=32-row pure Tensor-Core slices (zero cuBLAS, 100% CUDA Graph safe). */
+static bool dflash2_linear_forward_tc_chunked(
+    DFlash2State* st,
+    __nv_bfloat16* out,
+    const DFlash2Linear& w,
+    const __nv_bfloat16* x,
+    uint32_t T,
+    cudaStream_t stream)
+{
+    constexpr uint32_t kMaxTcRows = DFLASH2_MAX_BATCH * DFLASH2_MAX_BLOCK; /* 32 */
+    if (T <= kMaxTcRows || w.qmode == DF2_QUANT_BF16) {
+        return dflash2_linear_forward(st, out, w, x, T, stream);
+    }
+    uint32_t off = 0u;
+    while (off < T) {
+        const uint32_t chunk = std::min<uint32_t>(kMaxTcRows, T - off);
+        if (!dflash2_linear_forward(
+                st,
+                out + (size_t)off * w.N,
+                w,
+                x + (size_t)off * w.K,
+                chunk,
+                stream)) {
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+static bool enqueue_dflash2_commit_taps_batch_from_vst(
     DFlash2State* st,
     const DFlash2BatchVerifyState* d_bvst,
     const __nv_bfloat16* d_taps_step_major,
@@ -18189,29 +18374,59 @@ bool dflash2_commit_taps_batch_from_vst(
     bool prep_next_draft,
     bool allow_chain)
 {
-    if (!st || !d_bvst || !d_taps_step_major || B < 1u || B > st->max_batch) return false;
     const DFlash2Config& cfg = st->cfg;
     const uint32_t T      = B * (kd + 1u);
     const uint32_t E      = cfg.hidden_size;
     const uint32_t kv_dim = cfg.kv_dim();
+    const bool use_fused = dflash2_batch_commit_fused_enabled() &&
+                           cfg.head_dim == 128u &&
+                           cfg.num_layers <= DFLASH2_MAX_LAYERS &&
+                           T <= kCtxChunkRows;
 
-    if (!dflash2_linear_forward(st, st->d_ctx_proj, st->fc, d_taps_step_major, T, stream)) return false;
-    dflash2_rms_norm_kernel<<<T, 256, 0, stream>>>(
-        st->d_ctx_proj, st->hidden_norm, st->d_ctx_h, E, cfg.rms_norm_eps);
+    if (use_fused) {
+        if (!dflash2_linear_forward_tc_chunked(st, st->d_ctx_proj, st->fc, d_taps_step_major, T, stream)) return false;
+        dflash2_rms_norm_kernel<<<T, 256, 0, stream>>>(
+            st->d_ctx_proj, st->hidden_norm, st->d_ctx_h, E, cfg.rms_norm_eps);
 
-    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
-        const DFlash2LayerWeights& ly = st->layers[l];
-        if (!dflash2_linear_forward(st, st->d_ctx_kv, ly.kv_proj, st->d_ctx_h, T, stream)) return false;
-        dflash2_split_qkv_kernel<<<dim3(T, (2u * kv_dim + 255u) / 256u), 256, 0, stream>>>(
-            st->d_ctx_kv, nullptr, st->d_k, st->d_v, 0u, kv_dim);
-        dflash2_rms_norm_kernel<<<T * cfg.num_kv_heads, 128, 0, stream>>>(
-            st->d_k, ly.k_norm, st->d_k, cfg.head_dim, cfg.rms_norm_eps);
-        dflash2_neox_rope_batch_devpos_kernel<<<dim3(T, cfg.num_kv_heads), 128, 0, stream>>>(
-            st->d_k, B, cfg.num_kv_heads, cfg.head_dim, d_bvst, st->rope);
-        dflash2_store_ring_kv_batch_devpos_kernel<<<dim3(T, (kv_dim + 255u) / 256u), 256, 0, stream>>>(
-            st->d_k, st->d_v, ly.k_ring, ly.v_ring, st->session_kv_ring_elems,
-            d_bvst, B, st->ring_slots, kv_dim);
+        DFlash2MultiLayerKvRingArgs kv_args{};
+        for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+            kv_args.k_norm[l] = st->layers[l].k_norm;
+            kv_args.k_ring[l] = st->layers[l].k_ring;
+            kv_args.v_ring[l] = st->layers[l].v_ring;
+        }
+        const uint32_t max_l_chunk = std::max<uint32_t>(1u, kCtxChunkRows / T);
+        for (uint32_t l0 = 0u; l0 < cfg.num_layers; l0 += max_l_chunk) {
+            const uint32_t l_cnt = std::min<uint32_t>(max_l_chunk, cfg.num_layers - l0);
+            for (uint32_t lc = 0u; lc < l_cnt; ++lc) {
+                const DFlash2LayerWeights& ly = st->layers[l0 + lc];
+                __nv_bfloat16* layer_kv = st->d_ctx_kv + (size_t)lc * T * (2u * kv_dim);
+                if (!dflash2_linear_forward_tc_chunked(st, layer_kv, ly.kv_proj, st->d_ctx_h, T, stream)) return false;
+            }
+            dflash2_kv_split_norm_rope_store_batch_multi_kernel<<<
+                dim3(T, cfg.num_kv_heads, l_cnt), 64, 0, stream>>>(
+                st->d_ctx_kv, kv_args, d_bvst, st->session_kv_ring_elems,
+                l0, B, T, cfg.num_kv_heads, st->ring_slots, cfg.rms_norm_eps, st->rope);
+        }
+    } else {
+        if (!dflash2_linear_forward(st, st->d_ctx_proj, st->fc, d_taps_step_major, T, stream)) return false;
+        dflash2_rms_norm_kernel<<<T, 256, 0, stream>>>(
+            st->d_ctx_proj, st->hidden_norm, st->d_ctx_h, E, cfg.rms_norm_eps);
+
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const DFlash2LayerWeights& ly = st->layers[l];
+            if (!dflash2_linear_forward(st, st->d_ctx_kv, ly.kv_proj, st->d_ctx_h, T, stream)) return false;
+            dflash2_split_qkv_kernel<<<dim3(T, (2u * kv_dim + 255u) / 256u), 256, 0, stream>>>(
+                st->d_ctx_kv, nullptr, st->d_k, st->d_v, 0u, kv_dim);
+            dflash2_rms_norm_kernel<<<T * cfg.num_kv_heads, 128, 0, stream>>>(
+                st->d_k, ly.k_norm, st->d_k, cfg.head_dim, cfg.rms_norm_eps);
+            dflash2_neox_rope_batch_devpos_kernel<<<dim3(T, cfg.num_kv_heads), 128, 0, stream>>>(
+                st->d_k, B, cfg.num_kv_heads, cfg.head_dim, d_bvst, st->rope);
+            dflash2_store_ring_kv_batch_devpos_kernel<<<dim3(T, (kv_dim + 255u) / 256u), 256, 0, stream>>>(
+                st->d_k, st->d_v, ly.k_ring, ly.v_ring, st->session_kv_ring_elems,
+                d_bvst, B, st->ring_slots, kv_dim);
+        }
     }
+
     if (st->shortlist_vocab > 0u && st->shortlist_vocab < cfg.vocab_size &&
         st->d_supp_ids && st->d_supp_meta) {
         dflash2_batch_observe_from_vst_kernel<<<1, 32, 0, stream>>>(
@@ -18225,6 +18440,62 @@ bool dflash2_commit_taps_batch_from_vst(
             st->d_draft_sample_cfg);
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool dflash2_commit_taps_batch_from_vst(
+    DFlash2State* st,
+    const DFlash2BatchVerifyState* d_bvst,
+    const __nv_bfloat16* d_taps_step_major,
+    uint32_t B,
+    uint32_t kd,
+    cudaStream_t stream,
+    bool prep_next_draft,
+    bool allow_chain)
+{
+    if (!st || !d_bvst || !d_taps_step_major || B < 1u || B > st->max_batch) return false;
+    const uint32_t T = B * (kd + 1u);
+    const bool graph_ok = st->use_cuda_graph &&
+                          dflash2_batch_commit_graph_enabled() &&
+                          dflash2_batch_commit_fused_enabled() &&
+                          st->cfg.head_dim == 128u &&
+                          T <= kCtxChunkRows &&
+                          st->fc.qmode != DF2_QUANT_BF16;
+    if (graph_ok) {
+        const uint32_t flags = (prep_next_draft ? 1u : 0u) | (allow_chain ? 2u : 0u);
+        for (uint32_t s = 0u; s < DFlash2State::kBatchCommitGraphSlots; ++s) {
+            auto& sl = st->batch_commit_cache[s];
+            if (sl.exec && sl.bvst == d_bvst && sl.taps == d_taps_step_major &&
+                sl.B == B && sl.kd == kd && sl.flags == flags) {
+                return cudaGraphLaunch(sl.exec, stream) == cudaSuccess;
+            }
+        }
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+            uint32_t slot_idx = st->batch_commit_cache_next % DFlash2State::kBatchCommitGraphSlots;
+            st->batch_commit_cache_next = (slot_idx + 1u) % DFlash2State::kBatchCommitGraphSlots;
+            auto& sl = st->batch_commit_cache[slot_idx];
+            if (sl.exec) { cudaGraphExecDestroy(sl.exec); sl.exec = nullptr; }
+            if (sl.graph) { cudaGraphDestroy(sl.graph); sl.graph = nullptr; }
+            if (cudaStreamSynchronize(stream) == cudaSuccess &&
+                cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                bool gok = enqueue_dflash2_commit_taps_batch_from_vst(
+                    st, d_bvst, d_taps_step_major, B, kd, stream, prep_next_draft, allow_chain);
+                cudaError_t end_err = cudaStreamEndCapture(stream, &sl.graph);
+                if (gok && end_err == cudaSuccess &&
+                    cudaGraphInstantiate(&sl.exec, sl.graph, 0) == cudaSuccess) {
+                    sl.bvst  = d_bvst;
+                    sl.taps  = d_taps_step_major;
+                    sl.B     = B;
+                    sl.kd    = kd;
+                    sl.flags = flags;
+                    return cudaGraphLaunch(sl.exec, stream) == cudaSuccess;
+                }
+                if (sl.graph) { cudaGraphDestroy(sl.graph); sl.graph = nullptr; }
+            }
+        }
+    }
+    return enqueue_dflash2_commit_taps_batch_from_vst(
+        st, d_bvst, d_taps_step_major, B, kd, stream, prep_next_draft, allow_chain);
 }
 
 bool dflash2_launch_draft_batch_only(DFlash2State* st, uint32_t B, cudaStream_t stream) {
@@ -18515,6 +18786,19 @@ void launch_dflash2_switch_select_prep(
 {
     dflash2_switch_select_prep_kernel<<<1, 32, 0, stream>>>(
         cond_handle, d_vst, st->d_params, d_sw_in, d_ctrl);
+}
+
+void launch_dflash2_switch_select_prep_external_draft(
+    cudaGraphConditionalHandle cond_handle,
+    DFlash2VerifyState* d_vst,
+    const int32_t* d_draft_tokens,
+    const uint32_t* d_recommended_kd,
+    const DFlash2SwitchInput* d_sw_in,
+    DecodeControl* d_ctrl,
+    cudaStream_t stream)
+{
+    dflash2_switch_select_prep_external_draft_kernel<<<1, 32, 0, stream>>>(
+        cond_handle, d_vst, d_draft_tokens, d_recommended_kd, d_sw_in, d_ctrl);
 }
 #endif
 
@@ -19667,6 +19951,25 @@ static bool dflash2_batch_cost_v311_enabled() {
     return false;
 }
 
+bool dflash2_batch_cost_trellis_enabled() {
+    const char* ev = getenv("SPARKLES_DF2_BATCH_COST_TRELLIS");
+    if (ev != nullptr && (strcmp(ev, "1") == 0 || strcmp(ev, "true") == 0 || strcmp(ev, "on") == 0)) {
+        return true;
+    }
+    return false;
+}
+
+bool dflash2_apply_trellis_batch_cost_table(cudaStream_t stream) {
+    bool ok = true;
+    ok = ok && (cudaMemcpyToSymbolAsync(
+                    kDf2BatchCostPost24B_Bf16, kDf2BatchCostTrellisDefaults_Bf16, sizeof(kDf2BatchCostTrellisDefaults_Bf16),
+                    0u, cudaMemcpyHostToDevice, stream) == cudaSuccess);
+    ok = ok && (cudaMemcpyToSymbolAsync(
+                    kDf2BatchCostPost24B_Fp32, kDf2BatchCostTrellisDefaults_Fp32, sizeof(kDf2BatchCostTrellisDefaults_Fp32),
+                    0u, cudaMemcpyHostToDevice, stream) == cudaSuccess);
+    return ok;
+}
+
 static bool dflash2_cost_v313_enabled() {
     const char* ev = getenv("SPARKLES_DF2_COST_V313");
     if (ev != nullptr && (strcmp(ev, "1") == 0 || strcmp(ev, "true") == 0 || strcmp(ev, "on") == 0)) {
@@ -19701,24 +20004,32 @@ void dflash2_verify_cost_table_init_v312(DFlash2VerifyCostTable* out) {
 
 bool dflash2_apply_v312_cost_table(cudaStream_t stream) {
     bool ok = true;
+    const bool use_trellis_batch = dflash2_batch_cost_trellis_enabled();
+    const void* src_bf16 = use_trellis_batch ? (const void*)kDf2BatchCostTrellisDefaults_Bf16 : (const void*)kDf2BatchCostV312Defaults_Bf16;
+    const void* src_fp32 = use_trellis_batch ? (const void*)kDf2BatchCostTrellisDefaults_Fp32 : (const void*)kDf2BatchCostV312Defaults_Fp32;
     ok = ok && (cudaMemcpyToSymbolAsync(
                     kDf2TreeCostPost24B, kDf2TreeCostV312Defaults, sizeof(kDf2TreeCostV312Defaults),
                     0u, cudaMemcpyHostToDevice, stream) == cudaSuccess);
     ok = ok && (cudaMemcpyToSymbolAsync(
-                    kDf2BatchCostPost24B_Bf16, kDf2BatchCostV312Defaults_Bf16, sizeof(kDf2BatchCostV312Defaults_Bf16),
+                    kDf2BatchCostPost24B_Bf16, src_bf16, sizeof(kDf2BatchCostV312Defaults_Bf16),
                     0u, cudaMemcpyHostToDevice, stream) == cudaSuccess);
     ok = ok && (cudaMemcpyToSymbolAsync(
-                    kDf2BatchCostPost24B_Fp32, kDf2BatchCostV312Defaults_Fp32, sizeof(kDf2BatchCostV312Defaults_Fp32),
+                    kDf2BatchCostPost24B_Fp32, src_fp32, sizeof(kDf2BatchCostV312Defaults_Fp32),
                     0u, cudaMemcpyHostToDevice, stream) == cudaSuccess);
     return ok;
 }
 
 bool dflash2_apply_v39_cost_table(cudaStream_t stream) {
+    const bool use_trellis_batch = dflash2_batch_cost_trellis_enabled();
     if (dflash2_cost_v313_enabled()) {
         bool ok = true;
         const bool use_v311_batch = dflash2_batch_cost_v311_enabled();
-        const void* src_bf16 = use_v311_batch ? (const void*)kDf2BatchCostV311Defaults_Bf16 : (const void*)kDf2BatchCostV39Defaults_Bf16;
-        const void* src_fp32 = use_v311_batch ? (const void*)kDf2BatchCostV311Defaults_Fp32 : (const void*)kDf2BatchCostV39Defaults_Fp32;
+        const void* src_bf16 = use_trellis_batch ? (const void*)kDf2BatchCostTrellisDefaults_Bf16
+                             : (use_v311_batch   ? (const void*)kDf2BatchCostV311Defaults_Bf16
+                                                 : (const void*)kDf2BatchCostV39Defaults_Bf16);
+        const void* src_fp32 = use_trellis_batch ? (const void*)kDf2BatchCostTrellisDefaults_Fp32
+                             : (use_v311_batch   ? (const void*)kDf2BatchCostV311Defaults_Fp32
+                                                 : (const void*)kDf2BatchCostV39Defaults_Fp32);
         ok = ok && (cudaMemcpyToSymbolAsync(
                         kDf2TreeCostPost24B, kDf2TreeCostV313Defaults, sizeof(kDf2TreeCostV313Defaults),
                         0u, cudaMemcpyHostToDevice, stream) == cudaSuccess);
@@ -19735,8 +20046,12 @@ bool dflash2_apply_v39_cost_table(cudaStream_t stream) {
     }
     bool ok = true;
     const bool use_v311_batch = dflash2_batch_cost_v311_enabled();
-    const void* src_bf16 = use_v311_batch ? (const void*)kDf2BatchCostV311Defaults_Bf16 : (const void*)kDf2BatchCostV39Defaults_Bf16;
-    const void* src_fp32 = use_v311_batch ? (const void*)kDf2BatchCostV311Defaults_Fp32 : (const void*)kDf2BatchCostV39Defaults_Fp32;
+    const void* src_bf16 = use_trellis_batch ? (const void*)kDf2BatchCostTrellisDefaults_Bf16
+                         : (use_v311_batch   ? (const void*)kDf2BatchCostV311Defaults_Bf16
+                                             : (const void*)kDf2BatchCostV39Defaults_Bf16);
+    const void* src_fp32 = use_trellis_batch ? (const void*)kDf2BatchCostTrellisDefaults_Fp32
+                         : (use_v311_batch   ? (const void*)kDf2BatchCostV311Defaults_Fp32
+                                             : (const void*)kDf2BatchCostV39Defaults_Fp32);
     ok = ok && (cudaMemcpyToSymbolAsync(
                     kDf2TreeCostPost24B, kDf2TreeCostV39Defaults, sizeof(kDf2TreeCostV39Defaults),
                     0u, cudaMemcpyHostToDevice, stream) == cudaSuccess);

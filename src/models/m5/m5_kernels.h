@@ -370,6 +370,18 @@ void launch_mark_seen_token(
     int32_t tok_id,
     cudaStream_t stream);
 
+/* Apply per-slot allowed-token vocab bitmasks in-place on [B, V] FP32 logits before sampling.
+ * For each batch row b in [0, B), slot = d_slot_ids ? d_slot_ids[b] : b:
+ * if d_mask_active[slot] != 0, sets logits[b*V + v] = -INFINITY wherever bit v of
+ * d_vocab_masks[slot * mask_words] is 0. Zero DRAM work on inactive slots. */
+void launch_apply_vocab_bitmask(
+    float* d_logits_fp32,
+    const uint32_t* d_vocab_masks,
+    const uint8_t* d_mask_active,
+    const uint32_t* d_slot_ids,
+    uint32_t B, uint32_t V, uint32_t mask_words,
+    cudaStream_t stream);
+
 /* ============================================================================
  * 2. Gated DeltaProduct (GDP) Kernels (kernels_gdp.cu)
  *    - 3 Householder updates per token

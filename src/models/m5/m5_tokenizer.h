@@ -96,6 +96,7 @@ public:
     /* Model settings builder defaults parsed from tekken.json (Mistral v15). */
     const std::string& default_reasoning_effort() const { return default_reasoning_effort_; }
     bool reasoning_effort_accepts_none() const { return reasoning_effort_accepts_none_; }
+    bool has_model_settings_json_schema() const { return has_model_settings_json_schema_; }
     const std::vector<std::string>& allowed_reasoning_efforts() const { return allowed_reasoning_efforts_; }
 
     std::string decode_token_bytes(int32_t token_id) const override;
@@ -141,6 +142,7 @@ private:
     bool     right_group_digits_            = true;  /* Default: M5 Tekken n4-v6 (_NEMOTRON4_PATTERN) */
     bool     allow_contractions_            = false; /* Default: M5 Tekken n4-v6 has no (?i:'s|...) suffix */
     bool     reasoning_effort_accepts_none_ = false; /* From tekken.json model_settings_builder.reasoning_effort */
+    bool     has_model_settings_json_schema_ = false; /* From tekken.json model_settings_builder.json_schema */
     uint32_t vocab_size_                    = 0u;
     uint32_t num_special_tokens_            = 1000u; /* Tekken reserves [0..999] for special tokens */
     uint64_t cache_gen_id_                  = 0ull;

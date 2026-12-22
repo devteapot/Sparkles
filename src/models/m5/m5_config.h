@@ -496,6 +496,7 @@ struct M5LogprobStep {
 bool m5_engine_get_last_logits(M5Engine* eng, uint32_t sess, float* host_out_vocab);
 bool m5_engine_get_logits_fp32(M5Engine* eng, uint32_t sess, float* host_out_vocab);
 void m5_engine_set_debug_layers(M5Engine* eng, bool enabled);
+bool m5_engine_set_slot_vocab_mask(M5Engine* eng, uint32_t sess, const uint32_t* mask_words, uint32_t num_words);
 
 /* Diagnostic / oracle verification: prefill tokens[0..T-1] on slot 0 and dump FP32 logits
  * [num_eval, vocab_size] at eval_positions[0..num_eval-1], optionally emitting per-layer

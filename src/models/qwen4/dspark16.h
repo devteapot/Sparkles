@@ -200,8 +200,9 @@ bool dspark16_draft_block(
 bool dspark16_step_graph(DSpark16Model* st, cudaStream_t stream);
 
 /* Device pointer accessors & host readback helpers. */
-const int32_t*             dspark16_draft_tokens_dev(const DSpark16Model* st);
+const int32_t*              dspark16_draft_tokens_dev(const DSpark16Model* st);
 const DSpark16DeviceParams* dspark16_params_dev(const DSpark16Model* st);
+const uint32_t*             dspark16_recommended_kd_dev(const DSpark16Model* st);
 bool dspark16_copy_drafts_to_host(
     DSpark16Model* st,
     int32_t* h_draft_tokens,
@@ -211,6 +212,48 @@ bool dspark16_copy_drafts_to_host(
 bool dspark16_read_params(
     DSpark16Model* st,
     DSpark16DeviceParams* h_out,
+    cudaStream_t stream);
+bool dspark16_read_params_pinned(
+    DSpark16Model* st,
+    DSpark16DeviceParams* h_out,
+    cudaStream_t stream);
+/* Fast 4-byte pinned D2H readback of recommended_kd (avoids copying full 6.4 KB DSpark16DeviceParams). */
+uint32_t dspark16_read_recommended_kd(
+    DSpark16Model* st,
+    cudaStream_t stream);
+
+/* Launch captured single-pass draft CUDA Graph directly when d_params was already populated on GPU. */
+bool dspark16_launch_draft_only(DSpark16Model* st, cudaStream_t stream);
+
+/* Query whether single-slot draft CUDA Graph is ready for zero-sync 1-round-ahead overlap. */
+bool dspark16_overlap_ready(const DSpark16Model* st);
+
+/* Fused host-known tap commit + next-round draft_block (zero host sync between commit & draft). */
+bool dspark16_commit_taps_and_draft_block(
+    DSpark16Model* st,
+    const __nv_bfloat16* d_taps,
+    const __nv_bfloat16* d_hc4,
+    const int32_t* d_tokens,
+    uint32_t rows,
+    int64_t start_pos,
+    int32_t next_anchor,
+    cudaStream_t stream);
+
+/* Zero-sync device-driven 1-round-ahead tap commit + optional next-round draft_block!
+ * Reads n_acc = min(max_rows - 1, *d_n_acc) and pos0 = *d_pos0 on GPU, commits (n_acc + 1) rows
+ * of d_taps/d_hc4/d_vtoks into KV & token rings using fused multi-layer kernels, and when
+ * launch_draft is true, populates d_params with next_anchor = d_ver_argmax[n_acc] and
+ * prefix_len = pos0 + n_acc + 1 and executes draft_block in the SAME captured CUDA Graph! */
+bool dspark16_commit_taps_from_dev_and_draft(
+    DSpark16Model* st,
+    const __nv_bfloat16* d_taps,
+    const __nv_bfloat16* d_hc4,
+    const int32_t* d_vtoks,
+    const int32_t* d_ver_argmax,
+    const uint32_t* d_n_acc,
+    const uint32_t* d_pos0,
+    uint32_t max_rows,
+    bool launch_draft,
     cudaStream_t stream);
 
 /* Diagnostic / parity readback helpers (BF16 final pred_h [gamma, E] and unary top-K). */
