@@ -4305,11 +4305,17 @@ static __global__ void __launch_bounds__(512, 2) hc_nqi_l2_fused_gs_kernel(
 
         if (inj_w != nullptr) {
             const uint32_t k16_base = s * 2048u + col16;
-            #pragma unroll
-            for (uint32_t r = 0u; r < 4u; ++r) {
-                const uint4* wp = (const uint4*)(inj_w + (uint64_t)r * 8192ull + k16_base);
-                float d = warp_sum(bf16_oct_dot(__ldg(wp + 0u), v0, v1) + bf16_oct_dot(__ldg(wp + 1u), v2, v3));
-                if (lane == 0u) s_inj[r][warp] = d;
+            const uint4* wp0 = (const uint4*)(inj_w + 0ull * 8192ull + k16_base);
+            const uint4* wp1 = (const uint4*)(inj_w + 1ull * 8192ull + k16_base);
+            const uint4* wp2 = (const uint4*)(inj_w + 2ull * 8192ull + k16_base);
+            const uint4* wp3 = (const uint4*)(inj_w + 3ull * 8192ull + k16_base);
+            float d0 = bf16_oct_dot(__ldg(wp0 + 0u), v0, v1) + bf16_oct_dot(__ldg(wp0 + 1u), v2, v3);
+            float d1 = bf16_oct_dot(__ldg(wp1 + 0u), v0, v1) + bf16_oct_dot(__ldg(wp1 + 1u), v2, v3);
+            float d2 = bf16_oct_dot(__ldg(wp2 + 0u), v0, v1) + bf16_oct_dot(__ldg(wp2 + 1u), v2, v3);
+            float d3 = bf16_oct_dot(__ldg(wp3 + 0u), v0, v1) + bf16_oct_dot(__ldg(wp3 + 1u), v2, v3);
+            d0 = warp_sum(d0); d1 = warp_sum(d1); d2 = warp_sum(d2); d3 = warp_sum(d3);
+            if (lane == 0u) {
+                s_inj[0][warp] = d0; s_inj[1][warp] = d1; s_inj[2][warp] = d2; s_inj[3][warp] = d3;
             }
         }
         __syncthreads();
@@ -4410,14 +4416,27 @@ static __global__ void __launch_bounds__(256, 2) hc_down_3s_gs_kernel(
                 cp_async_cg_16_hint(&s_b[w_stg][b_r1][b_cs * 4u], w_fp8 + b_row1_base + k_off, 16, el_pol);
                 cp_async_commit();
             }
-            #pragma unroll
-            for (uint32_t ks = 0u; ks < 2u; ++ks) {
+            {
                 uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
                 uint32_t b0_a, b1_a, b0_b, b1_b, b2_a, b3_a, b2_b, b3_b;
-                hc_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, (uint32_t)__cvta_generic_to_shared(&s_a[r_stg][a_row0][((ks * 2u + ldm_a_c) ^ a_sw0) * 4u]));
-                hc_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, (uint32_t)__cvta_generic_to_shared(&s_a[r_stg][a_row1][((ks * 2u + ldm_a_c) ^ a_sw1) * 4u]));
-                hc_ldmatrix_x4(b0_a, b1_a, b0_b, b1_b, (uint32_t)__cvta_generic_to_shared(&s_b[r_stg][b_row0][((ks * 2u + ldm_b_c) ^ b_sw0) * 4u]));
-                hc_ldmatrix_x4(b2_a, b3_a, b2_b, b3_b, (uint32_t)__cvta_generic_to_shared(&s_b[r_stg][b_row1][((ks * 2u + ldm_b_c) ^ b_sw1) * 4u]));
+                /* ks = 0: load A & B, then overlap ks=1 B0 load with ks=0 B2 MMAs (0 extra regs!). */
+                hc_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, (uint32_t)__cvta_generic_to_shared(&s_a[r_stg][a_row0][(ldm_a_c ^ a_sw0) * 4u]));
+                hc_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, (uint32_t)__cvta_generic_to_shared(&s_a[r_stg][a_row1][(ldm_a_c ^ a_sw1) * 4u]));
+                hc_ldmatrix_x4(b0_a, b1_a, b0_b, b1_b, (uint32_t)__cvta_generic_to_shared(&s_b[r_stg][b_row0][(ldm_b_c ^ b_sw0) * 4u]));
+                hc_ldmatrix_x4(b2_a, b3_a, b2_b, b3_b, (uint32_t)__cvta_generic_to_shared(&s_b[r_stg][b_row1][(ldm_b_c ^ b_sw1) * 4u]));
+                mma_m16n8k32_e4m3_f32(d0[0][0], d1[0][0], d2[0][0], d3[0][0], a0_0, a1_0, a2_0, a3_0, b0_a, b1_a);
+                mma_m16n8k32_e4m3_f32(d0[0][1], d1[0][1], d2[0][1], d3[0][1], a0_0, a1_0, a2_0, a3_0, b0_b, b1_b);
+                mma_m16n8k32_e4m3_f32(d0[1][0], d1[1][0], d2[1][0], d3[1][0], a0_1, a1_1, a2_1, a3_1, b0_a, b1_a);
+                mma_m16n8k32_e4m3_f32(d0[1][1], d1[1][1], d2[1][1], d3[1][1], a0_1, a1_1, a2_1, a3_1, b0_b, b1_b);
+                hc_ldmatrix_x4(b0_a, b1_a, b0_b, b1_b, (uint32_t)__cvta_generic_to_shared(&s_b[r_stg][b_row0][((2u + ldm_b_c) ^ b_sw0) * 4u]));
+                mma_m16n8k32_e4m3_f32(d0[0][2], d1[0][2], d2[0][2], d3[0][2], a0_0, a1_0, a2_0, a3_0, b2_a, b3_a);
+                mma_m16n8k32_e4m3_f32(d0[0][3], d1[0][3], d2[0][3], d3[0][3], a0_0, a1_0, a2_0, a3_0, b2_b, b3_b);
+                hc_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, (uint32_t)__cvta_generic_to_shared(&s_a[r_stg][a_row0][((2u + ldm_a_c) ^ a_sw0) * 4u]));
+                mma_m16n8k32_e4m3_f32(d0[1][2], d1[1][2], d2[1][2], d3[1][2], a0_1, a1_1, a2_1, a3_1, b2_a, b3_a);
+                mma_m16n8k32_e4m3_f32(d0[1][3], d1[1][3], d2[1][3], d3[1][3], a0_1, a1_1, a2_1, a3_1, b2_b, b3_b);
+                /* ks = 1: B0 and A0 already in flight / ready! */
+                hc_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, (uint32_t)__cvta_generic_to_shared(&s_a[r_stg][a_row1][((2u + ldm_a_c) ^ a_sw1) * 4u]));
+                hc_ldmatrix_x4(b2_a, b3_a, b2_b, b3_b, (uint32_t)__cvta_generic_to_shared(&s_b[r_stg][b_row1][((2u + ldm_b_c) ^ b_sw1) * 4u]));
                 mma_m16n8k32_e4m3_f32(d0[0][0], d1[0][0], d2[0][0], d3[0][0], a0_0, a1_0, a2_0, a3_0, b0_a, b1_a);
                 mma_m16n8k32_e4m3_f32(d0[0][1], d1[0][1], d2[0][1], d3[0][1], a0_0, a1_0, a2_0, a3_0, b0_b, b1_b);
                 mma_m16n8k32_e4m3_f32(d0[1][0], d1[1][0], d2[1][0], d3[1][0], a0_1, a1_1, a2_1, a3_1, b0_a, b1_a);
@@ -4495,7 +4514,7 @@ static __global__ void __launch_bounds__(128, 4) hc_down_red_gs_kernel(
 }
 
 /* Grid-stride HC-Up v4b (2 CTAs/SM, 40 KiB SMEM, MUFU.TANH, BF16 ep_b2 + STG.256, PDL). */
-template <bool FULL_TILE>
+template <bool FULL_TILE, bool ST_EF = false>
 static __global__ void __launch_bounds__(256, 2) hc_up_v4b_gs_kernel(
     __nv_bfloat16* __restrict__ dst_bf16,
     const uint8_t* __restrict__ lo_fp8,
@@ -4597,14 +4616,25 @@ static __global__ void __launch_bounds__(256, 2) hc_up_v4b_gs_kernel(
                     cp_async_cg_16_hint(&smem.comp.w[0][w_r1][w_c16_s * 4u], up_w_data + wn_base1, 16, el_pol);
                     cp_async_commit();
                 }
-                #pragma unroll
-                for (uint32_t ks = 0u; ks < 2u; ++ks) {
+                {
                     uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
                     uint32_t b0_a, b1_a, b0_b, b1_b, b2_a, b3_a, b2_b, b3_b;
-                    hc_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, (uint32_t)__cvta_generic_to_shared(&smem.comp.lo[a_row0][((k0_16 + ks * 2u + ldm_a_c16) ^ a_sw0) * 4u]));
-                    hc_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, (uint32_t)__cvta_generic_to_shared(&smem.comp.lo[a_row1][((k0_16 + ks * 2u + ldm_a_c16) ^ a_sw1) * 4u]));
-                    hc_ldmatrix_x4(b0_a, b1_a, b0_b, b1_b, (uint32_t)__cvta_generic_to_shared(&smem.comp.w[stage][b_row0][((ks * 2u + ldm_b_c16) ^ b_sw0) * 4u]));
-                    hc_ldmatrix_x4(b2_a, b3_a, b2_b, b3_b, (uint32_t)__cvta_generic_to_shared(&smem.comp.w[stage][b_row1][((ks * 2u + ldm_b_c16) ^ b_sw1) * 4u]));
+                    hc_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, (uint32_t)__cvta_generic_to_shared(&smem.comp.lo[a_row0][((k0_16 + ldm_a_c16) ^ a_sw0) * 4u]));
+                    hc_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, (uint32_t)__cvta_generic_to_shared(&smem.comp.lo[a_row1][((k0_16 + ldm_a_c16) ^ a_sw1) * 4u]));
+                    hc_ldmatrix_x4(b0_a, b1_a, b0_b, b1_b, (uint32_t)__cvta_generic_to_shared(&smem.comp.w[stage][b_row0][(ldm_b_c16 ^ b_sw0) * 4u]));
+                    hc_ldmatrix_x4(b2_a, b3_a, b2_b, b3_b, (uint32_t)__cvta_generic_to_shared(&smem.comp.w[stage][b_row1][(ldm_b_c16 ^ b_sw1) * 4u]));
+                    mma_m16n8k32_e4m3_f32(d0[0][0], d1[0][0], d2[0][0], d3[0][0], a0_0, a1_0, a2_0, a3_0, b0_a, b1_a);
+                    mma_m16n8k32_e4m3_f32(d0[0][1], d1[0][1], d2[0][1], d3[0][1], a0_0, a1_0, a2_0, a3_0, b0_b, b1_b);
+                    mma_m16n8k32_e4m3_f32(d0[1][0], d1[1][0], d2[1][0], d3[1][0], a0_1, a1_1, a2_1, a3_1, b0_a, b1_a);
+                    mma_m16n8k32_e4m3_f32(d0[1][1], d1[1][1], d2[1][1], d3[1][1], a0_1, a1_1, a2_1, a3_1, b0_b, b1_b);
+                    hc_ldmatrix_x4(b0_a, b1_a, b0_b, b1_b, (uint32_t)__cvta_generic_to_shared(&smem.comp.w[stage][b_row0][((2u + ldm_b_c16) ^ b_sw0) * 4u]));
+                    mma_m16n8k32_e4m3_f32(d0[0][2], d1[0][2], d2[0][2], d3[0][2], a0_0, a1_0, a2_0, a3_0, b2_a, b3_a);
+                    mma_m16n8k32_e4m3_f32(d0[0][3], d1[0][3], d2[0][3], d3[0][3], a0_0, a1_0, a2_0, a3_0, b2_b, b3_b);
+                    hc_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, (uint32_t)__cvta_generic_to_shared(&smem.comp.lo[a_row0][((k0_16 + 2u + ldm_a_c16) ^ a_sw0) * 4u]));
+                    mma_m16n8k32_e4m3_f32(d0[1][2], d1[1][2], d2[1][2], d3[1][2], a0_1, a1_1, a2_1, a3_1, b2_a, b3_a);
+                    mma_m16n8k32_e4m3_f32(d0[1][3], d1[1][3], d2[1][3], d3[1][3], a0_1, a1_1, a2_1, a3_1, b2_b, b3_b);
+                    hc_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, (uint32_t)__cvta_generic_to_shared(&smem.comp.lo[a_row1][((k0_16 + 2u + ldm_a_c16) ^ a_sw1) * 4u]));
+                    hc_ldmatrix_x4(b2_a, b3_a, b2_b, b3_b, (uint32_t)__cvta_generic_to_shared(&smem.comp.w[stage][b_row1][((2u + ldm_b_c16) ^ b_sw1) * 4u]));
                     mma_m16n8k32_e4m3_f32(d0[0][0], d1[0][0], d2[0][0], d3[0][0], a0_0, a1_0, a2_0, a3_0, b0_a, b1_a);
                     mma_m16n8k32_e4m3_f32(d0[0][1], d1[0][1], d2[0][1], d3[0][1], a0_0, a1_0, a2_0, a3_0, b0_b, b1_b);
                     mma_m16n8k32_e4m3_f32(d0[1][0], d1[1][0], d2[1][0], d3[1][0], a0_1, a1_1, a2_1, a3_1, b0_a, b1_a);
@@ -4669,9 +4699,13 @@ static __global__ void __launch_bounds__(256, 2) hc_up_v4b_gs_kernel(
                 const uint4 lo = *(const uint4*)&smem.ep_b2[r_loc][(c16 >> 1) + 0u];
                 const uint4 hi = *(const uint4*)&smem.ep_b2[r_loc][(c16 >> 1) + 4u];
                 void* dst = dst_bf16 + (uint64_t)(t_block + r_loc) * 2048ull + e_block + c16;
-                asm volatile("st.global.v8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
-                             :: "l"(dst), "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w),
-                                "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w) : "memory");
+                if constexpr (ST_EF) {
+                    hc_st_evict_first_256b_u8(dst, ef_pol, lo, hi);
+                } else {
+                    asm volatile("st.global.v8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+                                 :: "l"(dst), "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w),
+                                    "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w) : "memory");
+                }
             }
         }
         if (tile_id + gridDim.x < total_tiles) __syncthreads();
@@ -4851,11 +4885,21 @@ bool launch_hc_up_post_prefill_fp8_tc_gs(
     const uint32_t up_grid   = (max_up_ctas > 0u) ? std::min(max_up_ctas, full_up) : full_up;
     const bool disc_xn       = discard_xn_l2 && (((uintptr_t)xn_fp8 & 127u) == 0u) && (xn_fp8 != dst_fp8);
     if ((T & 63u) == 0u) {
-        hc_up_v4b_gs_kernel<true><<<up_grid, 256, 0, stream>>>(
-            up_bf16, lo_fp8, lo_sc, up_w_data, up_w_scales, xn_fp8, xn_scales, T, n_t_tiles, disc_xn);
+        if (!need_post) {
+            hc_up_v4b_gs_kernel<true, true><<<up_grid, 256, 0, stream>>>(
+                up_bf16, lo_fp8, lo_sc, up_w_data, up_w_scales, xn_fp8, xn_scales, T, n_t_tiles, disc_xn);
+        } else {
+            hc_up_v4b_gs_kernel<true, false><<<up_grid, 256, 0, stream>>>(
+                up_bf16, lo_fp8, lo_sc, up_w_data, up_w_scales, xn_fp8, xn_scales, T, n_t_tiles, disc_xn);
+        }
     } else {
-        hc_up_v4b_gs_kernel<false><<<up_grid, 256, 0, stream>>>(
-            up_bf16, lo_fp8, lo_sc, up_w_data, up_w_scales, xn_fp8, xn_scales, T, n_t_tiles, disc_xn);
+        if (!need_post) {
+            hc_up_v4b_gs_kernel<false, true><<<up_grid, 256, 0, stream>>>(
+                up_bf16, lo_fp8, lo_sc, up_w_data, up_w_scales, xn_fp8, xn_scales, T, n_t_tiles, disc_xn);
+        } else {
+            hc_up_v4b_gs_kernel<false, false><<<up_grid, 256, 0, stream>>>(
+                up_bf16, lo_fp8, lo_sc, up_w_data, up_w_scales, xn_fp8, xn_scales, T, n_t_tiles, disc_xn);
+        }
     }
 
     if (need_post) {

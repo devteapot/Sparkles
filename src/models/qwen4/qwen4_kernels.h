@@ -718,6 +718,20 @@ bool launch_gdn_out_norm_gate_quant_nvfp4_1term(
     const float* z_wscales, const float* z_xscales, const float* norm_w,
     uint32_t T, float eps, cudaStream_t stream);
 
+bool launch_gdn_out_norm_gate_quant_nvfp4_2term_v2_strip(
+    bool z_is_bf16,
+    uint8_t* X_q_hi, uint8_t* X_q_lo, uint4* X_sf_2t_T, float* X_scale2,
+    const __half* lin_o_strip, const void* z_raw,
+    const float* z_wscales, const float* z_xscales, const float* norm_w,
+    uint32_t dst_t0, uint32_t st_T, uint32_t M_total, float eps, cudaStream_t stream);
+
+bool launch_gdn_out_norm_gate_quant_nvfp4_2term_v2(
+    bool z_is_bf16, bool o_is_f16,
+    uint8_t* X_q_hi, uint8_t* X_q_lo, uint4* X_sf_2t_T, float* X_scale2,
+    const void* lin_o, const void* z_raw,
+    const float* z_wscales, const float* z_xscales, const float* norm_w,
+    uint32_t T, float eps, cudaStream_t stream);
+
 void launch_gdn_zero_pad_nvfp4_rows(
     uint8_t* dst_q, uint8_t* dst_sf, uint32_t T, uint32_t Tp128, cudaStream_t stream);
 
