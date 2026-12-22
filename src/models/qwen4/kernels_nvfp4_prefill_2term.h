@@ -345,4 +345,35 @@ bool launch_moe_hc_mix_l2_fused_prefill(
     cudaStream_t         stream,
     uint32_t             Tp = 0u);
 
+/* ============================================================================
+ * Sprint 34C: Fused Single-Pass BF16 Tensor Core Prefill Projections
+ *   - launch_gdn_ab_bf16_prefill_tc: Fused ga[T, 32] + gb[T, 32] reading X_bf16[T, E] ONCE
+ *     (replaces 2x cuBLASLt/CUTLASS Kernel2 BF16 GEMMs; 100% lossless BF16->FP32).
+ *   - launch_moe_router_bf16_topk_prefill_tc: Fused BF16 router GEMM [T, E] x [256, E]^T
+ *     + inline Softmax + Top-K (eliminates 4.19 MiB router_logits DRAM bounce; 100% lossless).
+ * ============================================================================ */
+
+bool launch_gdn_ab_bf16_prefill_tc(
+    float*               d_ga,
+    float*               d_gb,
+    const __nv_bfloat16* d_wa_bf16,
+    const __nv_bfloat16* d_wb_bf16,
+    const __nv_bfloat16* d_x_bf16,
+    uint32_t             T,
+    uint32_t             Hv,
+    uint32_t             E,
+    cudaStream_t         stream);
+
+bool launch_moe_router_bf16_topk_prefill_tc(
+    int32_t*             d_selected,
+    float*               d_weights,
+    const __nv_bfloat16* d_router_w_bf16,
+    const __nv_bfloat16* d_x_bf16,
+    uint32_t             T,
+    uint32_t             NE,
+    uint32_t             NS,
+    uint32_t             E,
+    int                  topk_norm_mode,
+    cudaStream_t         stream);
+
 } /* namespace qwen4 */

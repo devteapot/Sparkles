@@ -4169,8 +4169,36 @@ bool launch_hc_up_mix_prefill_fp8_tc_v2(
 static constexpr uint32_t kHcFusedStripT  = 256u;
 static constexpr uint32_t kHcFusedSplitK  = 8u;
 static constexpr uint32_t kHcDramCtas     = 32u;  /* 16 SMs @ 2 CTAs/SM (saturates 99% GB10 DRAM BW) */
-static constexpr uint32_t kHcTcGemmCtas   = 64u;  /* 32 SMs @ 2 CTAs/SM (exact 1.0 wave @ st=256) */
-static constexpr uint32_t kHcTcPostCtas   = 128u; /* 32 SMs @ 4 CTAs/SM (16 + 32 = 48 SMs exact!) */
+static constexpr uint32_t kHcTcGemmCtas   = 64u;  /* 32 SMs @ 2 CTAs/SM (exact 1.0 wave @ st=256/512) */
+
+static inline uint32_t hc_dram_ctas_env() {
+    static const uint32_t val = []() -> uint32_t {
+        const char* v = std::getenv("SPARKLES_HC_DRAM_CTAS");
+        if (!v || v[0] == '\0') return kHcDramCtas;
+        const unsigned long p = std::strtoul(v, nullptr, 10);
+        return (p >= 8ul && p <= 128ul) ? (uint32_t)p : kHcDramCtas;
+    }();
+    return val;
+}
+
+static inline uint32_t hc_tc_ctas_env() {
+    static const uint32_t val = []() -> uint32_t {
+        const char* v = std::getenv("SPARKLES_HC_TC_CTAS");
+        if (!v || v[0] == '\0') return kHcTcGemmCtas;
+        const unsigned long p = std::strtoul(v, nullptr, 10);
+        return (p >= 16ul && p <= 128ul) ? (uint32_t)p : kHcTcGemmCtas;
+    }();
+    return val;
+}
+
+static inline bool hc_fused_graph_overlap_env() {
+    static const bool val = []() -> bool {
+        const char* v = std::getenv("SPARKLES_HC_FUSED_GRAPH_OVERLAP");
+        if (!v || v[0] == '\0') return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+    }();
+    return val;
+}
 
 static inline size_t hc_align256(size_t n) { return (n + 255ull) & ~255ull; }
 
@@ -4336,6 +4364,7 @@ static __global__ void __launch_bounds__(256, 2) hc_down_3s_gs_kernel(
     const uint32_t b_sw0 = (b_row0 >> 1) & 3u, b_sw1 = (b_row1 >> 1) & 3u;
     const uint32_t total_steps = 128u;
     const uint32_t steps_per_sk = (total_steps + split_k - 1u) / split_k;
+    const uint64_t el_pol = hc_l2_evict_last_policy();
 
     for (uint32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
         const uint32_t sk = tile_id / (n_m_tiles * 2u);
@@ -4356,9 +4385,9 @@ static __global__ void __launch_bounds__(256, 2) hc_down_3s_gs_kernel(
         for (uint32_t p = 0u; p < 2u; ++p) {
             if (p < n_steps) {
                 const uint64_t k_off = (uint64_t)(step0 + p) * 64ull;
-                cp_async_cg_16(&s_a[p][a_r][a_cs * 4u], x_fp8 + a_row_base + k_off, a_bytes);
-                cp_async_cg_16(&s_b[p][b_r0][b_cs * 4u], w_fp8 + b_row0_base + k_off, 16);
-                cp_async_cg_16(&s_b[p][b_r1][b_cs * 4u], w_fp8 + b_row1_base + k_off, 16);
+                cp_async_cg_16_hint(&s_a[p][a_r][a_cs * 4u], x_fp8 + a_row_base + k_off, a_bytes, el_pol);
+                cp_async_cg_16_hint(&s_b[p][b_r0][b_cs * 4u], w_fp8 + b_row0_base + k_off, 16, el_pol);
+                cp_async_cg_16_hint(&s_b[p][b_r1][b_cs * 4u], w_fp8 + b_row1_base + k_off, 16, el_pol);
                 cp_async_commit();
             }
         }
@@ -4376,9 +4405,9 @@ static __global__ void __launch_bounds__(256, 2) hc_down_3s_gs_kernel(
             if (step + 2u < n_steps) {
                 const uint32_t w_stg = (r_stg == 0u) ? 2u : (r_stg - 1u);
                 const uint64_t k_off = (uint64_t)(step0 + step + 2u) * 64ull;
-                cp_async_cg_16(&s_a[w_stg][a_r][a_cs * 4u], x_fp8 + a_row_base + k_off, a_bytes);
-                cp_async_cg_16(&s_b[w_stg][b_r0][b_cs * 4u], w_fp8 + b_row0_base + k_off, 16);
-                cp_async_cg_16(&s_b[w_stg][b_r1][b_cs * 4u], w_fp8 + b_row1_base + k_off, 16);
+                cp_async_cg_16_hint(&s_a[w_stg][a_r][a_cs * 4u], x_fp8 + a_row_base + k_off, a_bytes, el_pol);
+                cp_async_cg_16_hint(&s_b[w_stg][b_r0][b_cs * 4u], w_fp8 + b_row0_base + k_off, 16, el_pol);
+                cp_async_cg_16_hint(&s_b[w_stg][b_r1][b_cs * 4u], w_fp8 + b_row1_base + k_off, 16, el_pol);
                 cp_async_commit();
             }
             #pragma unroll
@@ -4493,6 +4522,7 @@ static __global__ void __launch_bounds__(256, 2) hc_up_v4b_gs_kernel(
     const uint32_t w_r0 = tid >> 2, w_r1 = w_r0 + 64u, w_c16 = tid & 3u, w_c16_s = w_c16 ^ ((w_r0 >> 1) & 3u);
     const uint32_t xn_t0 = tid >> 3, xn_t1 = xn_t0 + 32u, xn_c16 = tid & 7u, xn_c16_s = xn_c16 ^ (xn_t0 & 7u);
     const uint64_t ef_pol = l2_evict_first_policy();
+    const uint64_t el_pol = hc_l2_evict_last_policy();
 
     const uint32_t ldm_a_t_off = ((lane >> 3) & 1u) * 8u + (lane & 7u), ldm_a_c16 = lane >> 4;
     const uint32_t ldm_b_e_off = ((lane >> 4) * 8u) + (lane & 7u), ldm_b_c16 = (lane >> 3) & 1u;
@@ -4514,8 +4544,8 @@ static __global__ void __launch_bounds__(256, 2) hc_up_v4b_gs_kernel(
             cp_async_ca_16(&smem.comp.lo[tl][(lo_c16 ^ (tl & 7u)) * 4u],
                            lo_fp8 + (uint64_t)tg * 256ull + (uint64_t)lo_c16 * 16ull, (FULL_TILE || tl < t_cnt) ? 16 : 0);
         }
-        cp_async_cg_16(&smem.comp.w[0][w_r0][w_c16_s * 4u], up_w_data + (uint64_t)(e_block + w_r0) * 256ull + (uint64_t)w_c16 * 16ull, 16);
-        cp_async_cg_16(&smem.comp.w[0][w_r1][w_c16_s * 4u], up_w_data + (uint64_t)(e_block + w_r1) * 256ull + (uint64_t)w_c16 * 16ull, 16);
+        cp_async_cg_16_hint(&smem.comp.w[0][w_r0][w_c16_s * 4u], up_w_data + (uint64_t)(e_block + w_r0) * 256ull + (uint64_t)w_c16 * 16ull, 16, el_pol);
+        cp_async_cg_16_hint(&smem.comp.w[0][w_r1][w_c16_s * 4u], up_w_data + (uint64_t)(e_block + w_r1) * 256ull + (uint64_t)w_c16 * 16ull, 16, el_pol);
         cp_async_commit();
 
         const float ls0_0 = (FULL_TILE || tr0_0 < t_cnt) ? __ldg(lo_sc + t_block + tr0_0) : 0.0f;
@@ -4548,8 +4578,8 @@ static __global__ void __launch_bounds__(256, 2) hc_up_v4b_gs_kernel(
                 const uint32_t stage = step & 1u, next = stage ^ 1u, k0_16 = step * 4u;
                 if (step < 3u) {
                     const uint64_t soff = (uint64_t)(step + 1u) * 64ull;
-                    cp_async_cg_16(&smem.comp.w[next][w_r0][w_c16_s * 4u], up_w_data + w_s_base0 + soff, 16);
-                    cp_async_cg_16(&smem.comp.w[next][w_r1][w_c16_s * 4u], up_w_data + w_s_base1 + soff, 16);
+                    cp_async_cg_16_hint(&smem.comp.w[next][w_r0][w_c16_s * 4u], up_w_data + w_s_base0 + soff, 16, el_pol);
+                    cp_async_cg_16_hint(&smem.comp.w[next][w_r1][w_c16_s * 4u], up_w_data + w_s_base1 + soff, 16, el_pol);
                     cp_async_commit();
                     if (step == 2u) {
                         cp_async_cg_16_hint(&smem.comp.xn[xn_t0][xn_c16_s * 16u],
@@ -4563,8 +4593,8 @@ static __global__ void __launch_bounds__(256, 2) hc_up_v4b_gs_kernel(
                 } else if (s + 1u < 4u) {
                     const uint64_t wn_base0 = ((uint64_t)(s + 1u) * 2048ull + e_block + w_r0) * 256ull + (uint64_t)w_c16 * 16ull;
                     const uint64_t wn_base1 = ((uint64_t)(s + 1u) * 2048ull + e_block + w_r1) * 256ull + (uint64_t)w_c16 * 16ull;
-                    cp_async_cg_16(&smem.comp.w[0][w_r0][w_c16_s * 4u], up_w_data + wn_base0, 16);
-                    cp_async_cg_16(&smem.comp.w[0][w_r1][w_c16_s * 4u], up_w_data + wn_base1, 16);
+                    cp_async_cg_16_hint(&smem.comp.w[0][w_r0][w_c16_s * 4u], up_w_data + wn_base0, 16, el_pol);
+                    cp_async_cg_16_hint(&smem.comp.w[0][w_r1][w_c16_s * 4u], up_w_data + wn_base1, 16, el_pol);
                     cp_async_commit();
                 }
                 #pragma unroll
@@ -4900,7 +4930,7 @@ static inline uint32_t hc_fused_strip_t_env(uint32_t T, size_t scratch_bytes) {
         return 0u;
     }();
     const bool single_s = hc_fused_single_stream_env();
-    uint32_t req = env_val ? env_val : ((T >= 1024u) ? 512u : 256u);
+    uint32_t req = env_val ? env_val : ((T >= 2048u) ? 512u : 256u);
     if (req == 1024u) {
         const size_t need = single_s ? (hc_mix_l2_fused_scratch_bytes(1024u, 2u) >> 1)
                                      : hc_mix_l2_fused_scratch_bytes(1024u, 2u);
@@ -4982,9 +5012,10 @@ bool launch_hc_mix_l2_fused_prefill(
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
                            (cap_status != cudaStreamCaptureStatusNone);
+    const bool allow_graph_overlap = hc_fused_graph_overlap_env();
 
-    /* Single-strip, explicit single-stream, or graph capture -> single-stream execution directly on caller's stream. */
-    if (n_strips <= 1u || capturing || single_s) {
+    /* Single-strip, explicit single-stream, or opted-out graph capture -> single-stream execution directly on caller's stream. */
+    if (n_strips <= 1u || single_s || (capturing && !allow_graph_overlap)) {
         for (uint32_t si = 0u; si < n_strips; ++si) {
             const uint32_t idx = n_strips - 1u - si;
             const uint32_t t0  = idx * strip_t;
@@ -5016,10 +5047,20 @@ bool launch_hc_mix_l2_fused_prefill(
     if (cudaGetDevice(&cur_dev) != cudaSuccess) return false;
     HcOverlapPool& pool = get_hc_overlap_pool();
     std::lock_guard<std::mutex> lk(pool.mu);
-    if (!pool.ensure(cur_dev)) return false;
+    {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = capturing && (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        const bool ensured = pool.ensure(cur_dev);
+        if (swapped) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        if (!ensured) return false;
+    }
+
+    const uint32_t dram_ctas = hc_dram_ctas_env();
+    const uint32_t tc_ctas   = hc_tc_ctas_env();
+    const uint32_t post_ctas = tc_ctas * 2u;
 
     /* Run DRAM NQI directly on caller's `stream` (16 SMs, zero entry handoff!) overlapped with
-     * LOW-priority helper `pool.s_tc` (32 SMs TC). Single trailing wait on last ev_done joins cleanly. */
+     * LOW-priority helper `pool.s_tc` (32 SMs TC). Captures as a native 2-lane fork-join DAG in CUDA Graphs! */
     for (uint32_t si = 0u; si < n_strips; ++si) {
         const uint32_t b   = si & 1u;
         const uint32_t idx = n_strips - 1u - si; /* reverse strip order captures L2-warm blk tail! */
@@ -5030,7 +5071,7 @@ bool launch_hc_mix_l2_fused_prefill(
         if (si >= 2u) {
             if (cudaStreamWaitEvent(stream, pool.ev_done[b], 0) != cudaSuccess) return false;
         }
-        const uint32_t g_dram = std::min(kHcDramCtas, cnt);
+        const uint32_t g_dram = std::min(dram_ctas, cnt);
         hc_nqi_l2_fused_gs_kernel<<<g_dram, 512, 0, stream>>>(
             R_bf16 + (uint64_t)t0 * 8192ull, x_fp8[b], x_sc[b], d_inj + (uint64_t)t0 * 4ull,
             blk_bf16 + (uint64_t)t0 * 2048ull, hc_norm_gamma, hc_inject_w, cnt, eps,
@@ -5041,7 +5082,7 @@ bool launch_hc_mix_l2_fused_prefill(
         if (!launch_hc_down_act_quant_prefill_fp8_tc(
                 lo_fp8[b], lo_sc[b], part[b], x_fp8[b], x_sc[b],
                 hc_down_w, hc_down_w_scales, cnt, 8192u, 256u, 4u, pool.s_tc,
-                split_k, kHcTcGemmCtas, kHcTcPostCtas)) {
+                split_k, tc_ctas, post_ctas)) {
             return false;
         }
         if (!launch_hc_up_post_prefill_fp8_tc_gs(
@@ -5051,7 +5092,7 @@ bool launch_hc_mix_l2_fused_prefill(
                 dst_mixed_fp8_sc ? (dst_mixed_fp8_sc + t0) : nullptr,
                 sh_gate_w, dst_sh_gate_logit ? (dst_sh_gate_logit + t0) : nullptr,
                 tmp_bf[b], cnt, cnt_tp, 2048u, 256u, 4u, pool.s_tc,
-                kHcTcGemmCtas, kHcTcPostCtas, true, true)) {
+                tc_ctas, post_ctas, true, true)) {
             return false;
         }
         if (cudaEventRecord(pool.ev_done[b], pool.s_tc) != cudaSuccess) return false;
