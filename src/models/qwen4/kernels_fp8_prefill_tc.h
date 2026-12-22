@@ -119,6 +119,27 @@ bool launch_fp8_hc_down_silu_quant_tc(
     uint32_t splitk_override = 0u,
     uint32_t hc_mode = 0u);
 
+/* Grid-stride single-kernel TMA Fused HC Down (N == 256, K == 8192, ZERO d_part scratch!).
+ * Respects max_ctas (> 0 caps CTAs for 2-stream HC overlap) and keeps X_fp8 L2-resident
+ * (evict_last) when keep_x_l2 is true so hc_up immediately hits L2!
+ * gs_mode: 1 = 16x256x64_S2 (2 CTAs/SM), 2 = 32x256x128_S2 (1 CTA/SM), 3 = 32x256x64_S2 (2 CTAs/SM). */
+bool launch_fp8_hc_down_silu_quant_tc_gs(
+    uint8_t* dst_fp8,
+    float* dst_scale,
+    const uint8_t* X_fp8,
+    const float* x_scale,
+    const uint8_t* W_down_fp8,
+    const float* w_scale,
+    uint32_t M,
+    uint32_t Tp,
+    uint32_t N,
+    uint32_t K,
+    uint32_t hc,
+    cudaStream_t stream,
+    uint32_t max_ctas = 0u,
+    uint32_t gs_mode = 3u,
+    bool keep_x_l2 = true);
+
 /*
  * Single-Kernel Fused MoE Shared Expert Gate + Up + SwiGLU + Per-Token E4M3 Quantize:
  *   g[m, n] = (X_fp8[m, :] @ W_gate[n, :]^T) * wg_scale[n] * x_scale[m]
