@@ -3364,6 +3364,28 @@ static bool gdn_ab_aux_enabled() {
     return cached != 0;
 }
 
+/* Sprint 35E Pareto lock: 35A L2-evict-last k_gdn_out_norm_gate_quant_nvfp4_2term beats 35C _v2
+ * on both 32K NLL (0.6185 vs 0.6209) and 8K..256K prefill (+70..+106 tok/s); _v2 kept opt-in via =1. */
+static bool gdn_out_2t_v2_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("SPARKLES_GDN_OUT_2T_V2");
+        cached = (v && strcmp(v, "1") == 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+/* Sprint 35E Pareto lock: deterministic 2-pass down_batch + reduce_hc_batch beats atomicAdd fused batch
+ * on decode gates (15/15 vs 14/15), C4 (+9.6 tok/s), and C8 (+4.1 tok/s); fused kept opt-in via =1. */
+static bool moe_int3_fused_batch_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("SPARKLES_MOE_INT3_FUSED_BATCH");
+        cached = (v && strcmp(v, "1") == 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
 static bool qsa_iqk_aux_enabled() {
     static int cached = -1;
     if (cached < 0) {
@@ -3794,7 +3816,15 @@ static bool run_gdn_block(
                         return false;
                     }
                 } else if (gdn_o_nvfp4_2term_strip) {
-                    if (!launch_gdn_out_norm_gate_quant_nvfp4_2term(
+                    if (gdn_out_2t_v2_enabled() && v_dim == 4096u && o_act_2t.M == T) {
+                        if (!launch_gdn_out_norm_gate_quant_nvfp4_2term_v2(
+                                gdn_z_is_bf16, true /* o_is_f16 */,
+                                o_act_2t.x_q_hi, o_act_2t.x_q_lo, o_act_2t.x_sf_2t_T, o_act_2t.x_scale2,
+                                eng->d_lin_o, eng->d_z,
+                                z_w_scales, z_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream)) {
+                            return false;
+                        }
+                    } else if (!launch_gdn_out_norm_gate_quant_nvfp4_2term(
                             gdn_z_is_bf16, true /* o_is_f16 */, o_act_2t, eng->d_lin_o, eng->d_z,
                             z_w_scales, z_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream)) {
                         return false;
@@ -3844,7 +3874,15 @@ static bool run_gdn_block(
                         return false;
                     }
                 } else if (gdn_o_nvfp4_2term_strip) {
-                    if (!launch_gdn_out_norm_gate_quant_nvfp4_2term_strip(
+                    if (gdn_out_2t_v2_enabled() && v_dim == 4096u) {
+                        if (!launch_gdn_out_norm_gate_quant_nvfp4_2term_v2_strip(
+                                gdn_z_is_bf16,
+                                o_act_2t.x_q_hi, o_act_2t.x_q_lo, o_act_2t.x_sf_2t_T, o_act_2t.x_scale2,
+                                lin_o_strip, eng->d_z,
+                                z_w_scales, z_x_sc, gdn.norm, t0, st_T, o_act_2t.M, eng->cfg.rms_norm_eps, eng->stream)) {
+                            return false;
+                        }
+                    } else if (!launch_gdn_out_norm_gate_quant_nvfp4_2term_strip(
                             gdn_z_is_bf16, o_act_2t, lin_o_strip, eng->d_z,
                             z_w_scales, z_x_sc, gdn.norm, t0, st_T, eng->cfg.rms_norm_eps, eng->stream)) {
                         return false;
@@ -4059,9 +4097,15 @@ static bool run_gdn_block(
             }
             Nvfp4Act2TermView o_act_2t{};
             if (make_dense_act_2term_view(eng, T, v_dim, o_act_2t) &&
-                launch_gdn_out_norm_gate_quant_nvfp4_2term(
-                    gdn_z_is_bf16, lin_o_is_f16, o_act_2t, eng->d_lin_o, eng->d_z,
-                    z_w_scales, gdn_in_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream) &&
+                ((gdn_out_2t_v2_enabled() && v_dim == 4096u && o_act_2t.M == T)
+                    ? launch_gdn_out_norm_gate_quant_nvfp4_2term_v2(
+                          gdn_z_is_bf16, lin_o_is_f16,
+                          o_act_2t.x_q_hi, o_act_2t.x_q_lo, o_act_2t.x_sf_2t_T, o_act_2t.x_scale2,
+                          eng->d_lin_o, eng->d_z,
+                          z_w_scales, gdn_in_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream)
+                    : launch_gdn_out_norm_gate_quant_nvfp4_2term(
+                          gdn_z_is_bf16, lin_o_is_f16, o_act_2t, eng->d_lin_o, eng->d_z,
+                          z_w_scales, gdn_in_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream)) &&
                 run_core_nvfp4_dense_prequant(
                     eng, gdn.out_proj, o_act_2t, (__nv_bfloat16*)eng->d_lt_raw_f32, E, v_dim, true)) {
                 *out_blk_mode = 2;
@@ -5135,6 +5179,14 @@ static bool run_moe_block(
                     eng->d_selected, eng->d_weights,
                     eng->d_sh_out, eng->d_sh_gate_logit, eng->d_inj,
                     *int3_down, NS_eff, E, FF, hc, eng->stream);
+            }
+            if (moe_int3_fused_batch_enabled() && T >= 2u && T <= 64u) {
+                return launch_moe_int3_g128_down_reduce_hc_batch(
+                    (float*)R_buf, eng->d_moe_mid_rot_f16, eng->d_moe_mid_gsum128,
+                    eng->d_moe_active_exp, eng->d_moe_active_off,
+                    eng->d_moe_active_flats, eng->d_moe_n_active,
+                    eng->d_weights, eng->d_sh_out, eng->d_sh_gate_logit, eng->d_inj,
+                    *int3_down, T, NE, NS_eff, E, FF, hc, eng->stream);
             }
             if (!launch_moe_int3_g128_down_batch(
                     eng->d_part, eng->d_moe_mid_rot_f16, eng->d_moe_mid_gsum128,
@@ -7319,7 +7371,16 @@ static bool run_gdn_block_ragged(
                         return false;
                     }
                 } else if (gdn_o_nvfp4_2term_strip) {
-                    if (!launch_gdn_out_norm_gate_quant_nvfp4_2term_strip(
+                    if (gdn_out_2t_v2_enabled() && v_dim == 4096u) {
+                        if (!launch_gdn_out_norm_gate_quant_nvfp4_2term_v2_strip(
+                                gdn_z_is_bf16,
+                                o_act_2t.x_q_hi, o_act_2t.x_q_lo, o_act_2t.x_sf_2t_T, o_act_2t.x_scale2,
+                                lin_o_strip, eng->d_z,
+                                z_w_scales, z_x_sc, gdn.norm, seq.tok_offset + t0, st_T, o_act_2t.M,
+                                eng->cfg.rms_norm_eps, eng->stream)) {
+                            return false;
+                        }
+                    } else if (!launch_gdn_out_norm_gate_quant_nvfp4_2term_strip(
                             gdn_z_is_bf16, o_act_2t, lin_o_strip, eng->d_z,
                             z_w_scales, z_x_sc, gdn.norm, seq.tok_offset + t0, st_T,
                             eng->cfg.rms_norm_eps, eng->stream)) {
@@ -7509,9 +7570,15 @@ static bool run_gdn_block_ragged(
             }
             Nvfp4Act2TermView o_act_2t{};
             if (make_dense_act_2term_view(eng, T, v_dim, o_act_2t) &&
-                launch_gdn_out_norm_gate_quant_nvfp4_2term(
-                    gdn_z_is_bf16, lin_o_is_f16, o_act_2t, eng->d_lin_o, eng->d_z,
-                    z_w_scales, gdn_in_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream) &&
+                ((gdn_out_2t_v2_enabled() && v_dim == 4096u && o_act_2t.M == T)
+                    ? launch_gdn_out_norm_gate_quant_nvfp4_2term_v2(
+                          gdn_z_is_bf16, lin_o_is_f16,
+                          o_act_2t.x_q_hi, o_act_2t.x_q_lo, o_act_2t.x_sf_2t_T, o_act_2t.x_scale2,
+                          eng->d_lin_o, eng->d_z,
+                          z_w_scales, gdn_in_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream)
+                    : launch_gdn_out_norm_gate_quant_nvfp4_2term(
+                          gdn_z_is_bf16, lin_o_is_f16, o_act_2t, eng->d_lin_o, eng->d_z,
+                          z_w_scales, gdn_in_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps, eng->stream)) &&
                 run_core_nvfp4_dense_prequant(
                     eng, gdn.out_proj, o_act_2t, (__nv_bfloat16*)eng->d_lt_raw_f32, E, v_dim, true)) {
                 *out_blk_mode = 2;

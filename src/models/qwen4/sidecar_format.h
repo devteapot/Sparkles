@@ -624,6 +624,27 @@ bool launch_moe_int3_reduce_hc_batch(
     uint32_t hc,
     cudaStream_t stream);
 
+bool launch_moe_int3_g128_down_reduce_hc_batch(
+    float* d_out,
+    const __half* d_mid_rot_f16,
+    const float* d_mid_gsum128,
+    const int32_t* d_active_exp,
+    const uint32_t* d_active_off,
+    const uint32_t* d_active_flats,
+    const uint32_t* d_n_active,
+    const float* d_weights,
+    const float* d_sh_out,
+    const float* d_sh_gate_logit,
+    const float* d_inj,
+    const MoeInt3DownLayerPtrs& weights,
+    uint32_t T,
+    uint32_t NE,
+    uint32_t NS,
+    uint32_t H,
+    uint32_t I,
+    uint32_t hc,
+    cudaStream_t stream);
+
 /* kernels_gdn_ple.cu (PLE Q4 Lloyd-Max LUT setter + format-generalized _v2 launchers) */
 cudaError_t qwen4_ple_q4_upload_lut(const float codebook[16], float global_scale);
 
