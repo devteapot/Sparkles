@@ -18,7 +18,7 @@ Measured uncontested on GB10 (`sm_121a`, 48 SMs, 119.6 GiB UMA, CUDA 13.5) at `t
 
 | Model | `c1` decode (tok/s) | Concurrent (tok/s) | Prefill (tok/s) | Memory / load | Quality and context |
 |---|---|---|---|---|---|
-| **Qwen4-35B-A3B** (Q4GB10 H2) | 81.6 AR; 210.8 code, 134.8 prose, 333.6 struct | c1 175.2, c2 234.7, c4 329.3, c8 437.7; c32 949.3 | 10,220 (8K), 10,418 (32K), 10,217 (128K), 9,997 (256K) | 50.9 GB (1M c32), 8.1 s | 20/20 Fidelity, 32/32 hard, 1M needles |
+| **Qwen4-35B-A3B** (Q4GB10 H2) | 81.6 AR; 222.5 code, 137.0 prose, 349.1 struct | c1 170.4, c2 246.7, c4 345.8, c8 439.2; c32 949.3 | 10,667 (8K), 10,940 (32K), 10,813 (128K), 10,576 (256K) | 50.9 GB (1M c32), 8.1 s | 20/20 Fidelity, 32/32 hard, 1M needles |
 | **Inkling-2-Mini** (FP8 KV, INT8, DSpark) | 55.8 AR; 112.4 code/JSON, 64.7 prose (109.9/56.4 sampled) | c4 197.0, c8 226.6, c32 959.5 greedy / 478.0 sampled | 5,166 (8K), 4,541 (32K), 2,785 (128K), 2,030 (256K) | 19.6 GB (1M VMM, 79.6 GiB free) | 11/12 smoke (98.8), 12/12 needles (8K to 256K) |
 | **Mistral 5 Nano** (NVFP4 + MXFP8) | 68.1 AR (65.0 sampled); serving 102.6 prose, 96.2 code, 149.2 structured (113.8 gm, 201.5 edit) | c1 82.5, c2 128.5, c4 202.9, c8 295.2; c32 960.1 warm | 7,660 (4K), 8,098 (32K), 7,153 (128K), 7,128 (4x128K), 3,080 (1M) | 52.66 GiB CLI / 53.04 GiB server | 12/12 smoke, +0.0084/+0.0069 NLL, 32K (4.65 ms replay)/4x128K/1M |
 | **Muse-Glimmer-1.5-30B** (NVFP4, DFlash-2) | 14.8 AR; DFlash-2+suffix 38.5 to 84.6 (63.8 mean) | c1 44.0, c4 69.1, c8 82.7, c16 98.6 | 2,602 (512), 2,457 (4K), 2,001 (32K) | 17.5 GiB (15.7 GiB `--kv-nvfp4`), 5.5 s | 12/12 smoke (56.0), 32K needle, ViT-G/14 |
