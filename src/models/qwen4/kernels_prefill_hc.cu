@@ -4214,6 +4214,34 @@ size_t hc_mix_l2_fused_scratch_bytes(uint32_t T_strip, uint32_t split_k) {
     return 2ull * (x_fp8_b + x_sc_b + lo_fp8_b + lo_sc_b + part_b + tmp_bf_b) + 256ull;
 }
 
+static __device__ __forceinline__ void hc_st_evict_first_u4(void* ptr, uint64_t pol, uint4 v) {
+#if SPARKLES_HAS_L2_CACHE_HINT
+    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
+#else
+    (void)pol;
+    hc_st_cs_u4(ptr, v);
+#endif
+}
+
+static inline bool hc_post_ef_fp8_env() {
+    static const bool val = []() -> bool {
+        const char* v = std::getenv("SPARKLES_HC_POST_EF_FP8");
+        if (!v || v[0] == '\0') return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+    }();
+    return val;
+}
+
+static inline bool hc_boundary_uncap_env() {
+    static const bool val = []() -> bool {
+        const char* v = std::getenv("SPARKLES_HC_BOUNDARY_UNCAP");
+        if (!v || v[0] == '\0') return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+    }();
+    return val;
+}
+
 /* Grid-stride Attn NQI for BF16 residual + BF16 blk (STACK:0 LOCAL:0). */
 static __global__ void __launch_bounds__(512, 2) hc_nqi_l2_fused_gs_kernel(
     __nv_bfloat16* __restrict__ R,
@@ -4714,7 +4742,7 @@ static __global__ void __launch_bounds__(256, 2) hc_up_v4b_gs_kernel(
 }
 
 /* Grid-stride PDL Post-Mix Quant + Shared-Expert Gate (supports Tp zero-padding & optional dst_fp8). */
-template <bool WANT_SH, bool EVICT_SRC>
+template <bool WANT_SH, bool EVICT_SRC, bool EF_FP8 = true>
 static __global__ void __launch_bounds__(128, 4) hc_post_pdl_gs_kernel(
     const __nv_bfloat16* __restrict__ src_bf16,
     uint8_t* __restrict__ dst_fp8,
@@ -4783,11 +4811,16 @@ static __global__ void __launch_bounds__(128, 4) hc_post_pdl_gs_kernel(
             const float sc = bmx * (1.0f / 448.0f), safe_sc = (sc > 1e-30f) ? sc : 1.0f;
             if (tid == 0u) dst_fp8_sc[t] = safe_sc;
             const float inv_s = fast_rcp_f32(safe_sc);
-            ((uint4*)(dst_fp8 + (uint64_t)t * 2048ull))[tid] = make_uint4(
+            const uint4 q4 = make_uint4(
                 dev_float4_to_e4m3x4_rn(make_float4(m0.x * inv_s, m0.y * inv_s, m0.z * inv_s, m0.w * inv_s)),
                 dev_float4_to_e4m3x4_rn(make_float4(m1.x * inv_s, m1.y * inv_s, m1.z * inv_s, m1.w * inv_s)),
                 dev_float4_to_e4m3x4_rn(make_float4(m2.x * inv_s, m2.y * inv_s, m2.z * inv_s, m2.w * inv_s)),
                 dev_float4_to_e4m3x4_rn(make_float4(m3.x * inv_s, m3.y * inv_s, m3.z * inv_s, m3.w * inv_s)));
+            if constexpr (EF_FP8) {
+                hc_st_evict_first_u4(((uint4*)(dst_fp8 + (uint64_t)t * 2048ull)) + tid, ef_pol, q4);
+            } else {
+                ((uint4*)(dst_fp8 + (uint64_t)t * 2048ull))[tid] = q4;
+            }
         }
         if (t + gridDim.x < Tp) __syncthreads();
     }
@@ -4907,21 +4940,40 @@ bool launch_hc_up_post_prefill_fp8_tc_gs(
         const bool disc_src      = (tmp_bf16 != nullptr) && (up_bf16 == tmp_bf16) &&
                                    (up_bf16 != dst_bf16) && (((uintptr_t)up_bf16 & 127u) == 0u);
         const uint32_t z = 0u;
+        const bool ef_fp8 = hc_post_ef_fp8_env() && want_fp8;
         cudaError_t err = cudaSuccess;
         if (want_sh) {
-            if (evict_bf16_on_post)
-                err = pdl_launch(hc_post_pdl_gs_kernel<true, true>, dim3(post_grid), dim3(128), 0, stream, true,
-                                 up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z);
-            else
-                err = pdl_launch(hc_post_pdl_gs_kernel<true, false>, dim3(post_grid), dim3(128), 0, stream, true,
-                                 up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z);
+            if (evict_bf16_on_post) {
+                if (ef_fp8)
+                    err = pdl_launch(hc_post_pdl_gs_kernel<true, true, true>, dim3(post_grid), dim3(128), 0, stream, true,
+                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z);
+                else
+                    err = pdl_launch(hc_post_pdl_gs_kernel<true, true, false>, dim3(post_grid), dim3(128), 0, stream, true,
+                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z);
+            } else {
+                if (ef_fp8)
+                    err = pdl_launch(hc_post_pdl_gs_kernel<true, false, true>, dim3(post_grid), dim3(128), 0, stream, true,
+                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z);
+                else
+                    err = pdl_launch(hc_post_pdl_gs_kernel<true, false, false>, dim3(post_grid), dim3(128), 0, stream, true,
+                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z);
+            }
         } else {
-            if (evict_bf16_on_post)
-                err = pdl_launch(hc_post_pdl_gs_kernel<false, true>, dim3(post_grid), dim3(128), 0, stream, true,
-                                 up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z);
-            else
-                err = pdl_launch(hc_post_pdl_gs_kernel<false, false>, dim3(post_grid), dim3(128), 0, stream, true,
-                                 up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z);
+            if (evict_bf16_on_post) {
+                if (ef_fp8)
+                    err = pdl_launch(hc_post_pdl_gs_kernel<false, true, true>, dim3(post_grid), dim3(128), 0, stream, true,
+                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z);
+                else
+                    err = pdl_launch(hc_post_pdl_gs_kernel<false, true, false>, dim3(post_grid), dim3(128), 0, stream, true,
+                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z);
+            } else {
+                if (ef_fp8)
+                    err = pdl_launch(hc_post_pdl_gs_kernel<false, false, true>, dim3(post_grid), dim3(128), 0, stream, true,
+                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z);
+                else
+                    err = pdl_launch(hc_post_pdl_gs_kernel<false, false, false>, dim3(post_grid), dim3(128), 0, stream, true,
+                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z);
+            }
         }
         if (err != cudaSuccess) return false;
     }
@@ -5102,6 +5154,7 @@ bool launch_hc_mix_l2_fused_prefill(
     const uint32_t dram_ctas = hc_dram_ctas_env();
     const uint32_t tc_ctas   = hc_tc_ctas_env();
     const uint32_t post_ctas = tc_ctas * 2u;
+    const bool     uncap_bnd = hc_boundary_uncap_env();
 
     /* Run DRAM NQI directly on caller's `stream` (16 SMs, zero entry handoff!) overlapped with
      * LOW-priority helper `pool.s_tc` (32 SMs TC). Captures as a native 2-lane fork-join DAG in CUDA Graphs! */
@@ -5115,7 +5168,7 @@ bool launch_hc_mix_l2_fused_prefill(
         if (si >= 2u) {
             if (cudaStreamWaitEvent(stream, pool.ev_done[b], 0) != cudaSuccess) return false;
         }
-        const uint32_t g_dram = std::min(dram_ctas, cnt);
+        const uint32_t g_dram = (uncap_bnd && si == 0u) ? std::min(96u, cnt) : std::min(dram_ctas, cnt);
         hc_nqi_l2_fused_gs_kernel<<<g_dram, 512, 0, stream>>>(
             R_bf16 + (uint64_t)t0 * 8192ull, x_fp8[b], x_sc[b], d_inj + (uint64_t)t0 * 4ull,
             blk_bf16 + (uint64_t)t0 * 2048ull, hc_norm_gamma, hc_inject_w, cnt, eps,
@@ -5123,10 +5176,13 @@ bool launch_hc_mix_l2_fused_prefill(
         if (cudaEventRecord(pool.ev_ready[b], stream) != cudaSuccess) return false;
 
         if (cudaStreamWaitEvent(pool.s_tc, pool.ev_ready[b], 0) != cudaSuccess) return false;
+        const bool last_strip = (si + 1u == n_strips);
+        const uint32_t cur_tc_ctas   = (uncap_bnd && last_strip) ? 0u : tc_ctas;
+        const uint32_t cur_post_ctas = (uncap_bnd && last_strip) ? 0u : post_ctas;
         if (!launch_hc_down_act_quant_prefill_fp8_tc(
                 lo_fp8[b], lo_sc[b], part[b], x_fp8[b], x_sc[b],
                 hc_down_w, hc_down_w_scales, cnt, 8192u, 256u, 4u, pool.s_tc,
-                split_k, tc_ctas, post_ctas)) {
+                split_k, cur_tc_ctas, cur_post_ctas)) {
             return false;
         }
         if (!launch_hc_up_post_prefill_fp8_tc_gs(
@@ -5136,7 +5192,7 @@ bool launch_hc_mix_l2_fused_prefill(
                 dst_mixed_fp8_sc ? (dst_mixed_fp8_sc + t0) : nullptr,
                 sh_gate_w, dst_sh_gate_logit ? (dst_sh_gate_logit + t0) : nullptr,
                 tmp_bf[b], cnt, cnt_tp, 2048u, 256u, 4u, pool.s_tc,
-                tc_ctas, post_ctas, true, true)) {
+                cur_tc_ctas, cur_post_ctas, true, true)) {
             return false;
         }
         if (cudaEventRecord(pool.ev_done[b], pool.s_tc) != cudaSuccess) return false;

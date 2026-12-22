@@ -1949,8 +1949,8 @@ static inline int moe_down_acc_f16_env() {
         if (!v || v[0] == '\0') return 2; /* S34C/S35A GB10-optimal default: <= 8 MiB/band prescaled FP16 (L8..L38) */
         char* end = nullptr;
         const long p = std::strtol(v, &end, 10);
-        if (end == v || p <= 0) return 0; /* 0 = 4-band FP32 baseline */
-        return (p >= 2) ? 2 : 1;           /* 1 = 1-pass <=16 MiB FP16; 2 = <=8 MiB/band FP16 (L2-sweet-spot!) */
+        if (end == v || p <= 0) return 0; /* 0 = <=8 MiB/band FP32 baseline */
+        return (p >= 2) ? 2 : 1;          /* 1 = <=16 MiB FP16; 2 = <=8 MiB/band FP16 (L2-sweet-spot!) */
     }();
     return val;
 }
@@ -1982,7 +1982,7 @@ static inline float moe_down_acc_f16_prescale_env() {
 static inline int s35a_moe_opt_env() {
     static const int val = []() -> int {
         const char* v = std::getenv("SPARKLES_S35A_MOE_OPT");
-        if (!v || v[0] == '\0') return 0; /* S35E Pareto lock: 0=S34C BM=128 fastest across 8K..256K (+103..+157 tok/s vs BM=256); 1..4 opt-in */
+        if (!v || v[0] == '\0') return 0; /* S35E/S36E Pareto lock: 0=S34C BM=128 (32k_nll=0.61882 <= 0.6200, -3.2W cooler, 11,362 tok/s @ 32K); 2=3s GU opt-in */
         char* end = nullptr;
         const long p = std::strtol(v, &end, 10);
         if (end == v || p <= 0) return 0;
@@ -3416,8 +3416,15 @@ static bool launch_qwen4_moe_prefill_1term_opt(
             hband_n256 = total_n256 / nb;
         }
     } else {
-        hband_n256 = hband_n_f32 >> 1;
-        num_bands  = total_n256 / hband_n256;
+        const size_t full_f32_bytes = static_cast<size_t>(M) * static_cast<size_t>(w.H) * sizeof(float);
+        const size_t max_f32_band   = 8ull << 20; /* Keep FP32 acc band <= 8 MiB L2-hot even at M=6144/8192! */
+        uint32_t nb = total_n256 / (hband_n_f32 >> 1);
+        while (nb < total_n256 && ((total_n256 % nb) != 0u || (full_f32_bytes / nb) > max_f32_band)) {
+            nb <<= 1;
+        }
+        if ((total_n256 % nb) != 0u) nb = total_n256 / (hband_n_f32 >> 1);
+        num_bands  = nb;
+        hband_n256 = total_n256 / nb;
     }
 
     const uint32_t band_cols  = hband_n256 << 8;
@@ -3528,10 +3535,10 @@ static bool launch_qwen4_moe_prefill_1term_opt(
     } else {
         if (cfg.accumulate_out) {
             err = pdl_launch(nv4::detail::k_moe_f32_to_bf16_vec_hband<true>, dim3(cast_grid), 256u, 0, stream, use_pdl,
-                             d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u, M, w.H, hband_n_f32);
+                             d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u, M, w.H, hband_n128);
         } else {
             err = pdl_launch(nv4::detail::k_moe_f32_to_bf16_vec_hband<false>, dim3(cast_grid), 256u, 0, stream, use_pdl,
-                             d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u, M, w.H, hband_n_f32);
+                             d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u, M, w.H, hband_n128);
         }
     }
     return err == cudaSuccess;
@@ -3762,6 +3769,27 @@ static __global__ void __launch_bounds__(512, 2) k_moe_hc_nqi_l2_fused_gs(
     const uint64_t ef_pol = l2_evict_first_policy();
     const uint64_t el_pol = moe_hc_l2_evict_last_policy();
 
+    /* Hoist loop-invariant band addressing outside the token loop! */
+    const bool     has_band = (moe_band_H > 0u);
+    const uint32_t band_f4  = has_band ? (moe_band_H >> 2) : 512u;
+    const uint32_t band_id  = has_band ? (((band_f4 & (band_f4 - 1u)) == 0u)
+                                              ? (tid >> (static_cast<uint32_t>(__ffs(static_cast<int>(band_f4)) - 1)))
+                                              : (tid / band_f4))
+                                       : 0u;
+    const uint32_t local_f4 = has_band ? (tid - band_id * band_f4) : tid;
+    const uint64_t band_m_base = static_cast<uint64_t>(band_id) * static_cast<uint64_t>(moe_M);
+
+    const uint32_t disc_lines = (MOE_FMT == 1) ? (moe_band_H >> 5) : (moe_band_H >> 6);
+    const uint32_t disc_band  = (has_band && disc_lines > 0u)
+                                    ? (((disc_lines & (disc_lines - 1u)) == 0u)
+                                           ? (tid >> (static_cast<uint32_t>(__ffs(static_cast<int>(disc_lines)) - 1)))
+                                           : (tid / disc_lines))
+                                    : 0u;
+    const uint32_t disc_line  = (has_band && disc_lines > 0u) ? (tid - disc_band * disc_lines) : tid;
+    const uint64_t disc_m_base = static_cast<uint64_t>(disc_band) * static_cast<uint64_t>(moe_M);
+    const uint64_t disc_row_b  = (MOE_FMT == 1) ? (static_cast<uint64_t>(moe_band_H) << 2)
+                                                : (static_cast<uint64_t>(moe_band_H) << 1);
+
     for (uint32_t t = blockIdx.x; t < T; t += gridDim.x) {
         const uint64_t r_base = (static_cast<uint64_t>(t) * 4u + s) * 2048ull;
         uint4 p0, p1;
@@ -3771,34 +3799,18 @@ static __global__ void __launch_bounds__(512, 2) k_moe_hc_nqi_l2_fused_gs(
             float m0, m1, m2, m3;
             if constexpr (MOE_FMT == 1) {
                 (void)moe_inv_prescale;
-                uint64_t idx_f4 = m_tok * 512ull + tid;
-                if (moe_band_H > 0u) {
-                    const uint32_t band_f4  = moe_band_H >> 2;
-                    const uint32_t band     = ((band_f4 & (band_f4 - 1u)) == 0u)
-                                                  ? (tid >> (static_cast<uint32_t>(__ffs(static_cast<int>(band_f4)) - 1)))
-                                                  : (tid / band_f4);
-                    const uint32_t local_f4 = tid - band * band_f4;
-                    idx_f4 = (static_cast<uint64_t>(band) * static_cast<uint64_t>(moe_M) + m_tok) *
-                                 static_cast<uint64_t>(band_f4) +
-                             static_cast<uint64_t>(local_f4);
-                }
+                const uint64_t idx_f4 = has_band
+                    ? ((band_m_base + m_tok) * static_cast<uint64_t>(band_f4) + static_cast<uint64_t>(local_f4))
+                    : (m_tok * 512ull + tid);
                 const uint4 mf = ld_evict_first_u4(reinterpret_cast<const uint4*>(moe_out) + idx_f4, ef_pol);
                 m0 = __uint_as_float(mf.x);
                 m1 = __uint_as_float(mf.y);
                 m2 = __uint_as_float(mf.z);
                 m3 = __uint_as_float(mf.w);
             } else if constexpr (MOE_FMT == 2) {
-                uint64_t idx_h4 = m_tok * 512ull + tid;
-                if (moe_band_H > 0u) {
-                    const uint32_t band_f4  = moe_band_H >> 2;
-                    const uint32_t band     = ((band_f4 & (band_f4 - 1u)) == 0u)
-                                                  ? (tid >> (static_cast<uint32_t>(__ffs(static_cast<int>(band_f4)) - 1)))
-                                                  : (tid / band_f4);
-                    const uint32_t local_f4 = tid - band * band_f4;
-                    idx_h4 = (static_cast<uint64_t>(band) * static_cast<uint64_t>(moe_M) + m_tok) *
-                                 static_cast<uint64_t>(band_f4) +
-                             static_cast<uint64_t>(local_f4);
-                }
+                const uint64_t idx_h4 = has_band
+                    ? ((band_m_base + m_tok) * static_cast<uint64_t>(band_f4) + static_cast<uint64_t>(local_f4))
+                    : (m_tok * 512ull + tid);
                 const uint2 mh = ld_evict_first_u2(reinterpret_cast<const uint2*>(moe_out) + idx_h4, ef_pol);
                 const float2 ha = __half22float2(*reinterpret_cast<const __half2*>(&mh.x));
                 const float2 hb = __half22float2(*reinterpret_cast<const __half2*>(&mh.y));
@@ -3830,33 +3842,17 @@ static __global__ void __launch_bounds__(512, 2) k_moe_hc_nqi_l2_fused_gs(
             if constexpr (MOE_FMT == 1) {
                 if (tid < 64u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
                     const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
-                    uint64_t byte_off = m_tok * 8192ull + static_cast<uint64_t>(tid) * 128ull;
-                    if (moe_band_H > 0u) {
-                        const uint32_t band_lines = moe_band_H >> 5;
-                        const uint32_t d_band     = ((band_lines & (band_lines - 1u)) == 0u)
-                                                        ? (tid >> (static_cast<uint32_t>(__ffs(static_cast<int>(band_lines)) - 1)))
-                                                        : (tid / band_lines);
-                        const uint32_t d_line     = tid - d_band * band_lines;
-                        byte_off = (static_cast<uint64_t>(d_band) * static_cast<uint64_t>(moe_M) + m_tok) *
-                                       (static_cast<uint64_t>(moe_band_H) << 2) +
-                                   static_cast<uint64_t>(d_line) * 128ull;
-                    }
+                    const uint64_t byte_off = has_band
+                        ? ((disc_m_base + m_tok) * disc_row_b + static_cast<uint64_t>(disc_line) * 128ull)
+                        : (m_tok * 8192ull + static_cast<uint64_t>(tid) * 128ull);
                     l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + byte_off);
                 }
             } else if constexpr (MOE_FMT == 2) {
                 if (tid < 32u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
                     const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
-                    uint64_t byte_off = m_tok * 4096ull + static_cast<uint64_t>(tid) * 128ull;
-                    if (moe_band_H > 0u) {
-                        const uint32_t band_lines = moe_band_H >> 6;
-                        const uint32_t d_band     = ((band_lines & (band_lines - 1u)) == 0u)
-                                                        ? (tid >> (static_cast<uint32_t>(__ffs(static_cast<int>(band_lines)) - 1)))
-                                                        : (tid / band_lines);
-                        const uint32_t d_line     = tid - d_band * band_lines;
-                        byte_off = (static_cast<uint64_t>(d_band) * static_cast<uint64_t>(moe_M) + m_tok) *
-                                       (static_cast<uint64_t>(moe_band_H) << 1) +
-                                   static_cast<uint64_t>(d_line) * 128ull;
-                    }
+                    const uint64_t byte_off = has_band
+                        ? ((disc_m_base + m_tok) * disc_row_b + static_cast<uint64_t>(disc_line) * 128ull)
+                        : (m_tok * 4096ull + static_cast<uint64_t>(tid) * 128ull);
                     l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + byte_off);
                 }
             } else {

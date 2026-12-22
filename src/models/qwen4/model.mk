@@ -14,6 +14,8 @@ QWEN4_HOST_HEADERS := \
 	$(QWEN4_DIR)/qwen4_config.h \
 	$(QWEN4_DIR)/qwen4_kernels.h \
 	$(QWEN4_DIR)/sidecar_format.h \
+	$(QWEN4_DIR)/trellis_format.h \
+	$(QWEN4_DIR)/kernels_moe_trellis.h \
 	$(QWEN4_DIR)/kernels_dense_rht_nvfp4.h \
 	$(QWEN4_DIR)/kernels_nvfp4_prefill_2term.h \
 	$(QWEN4_DIR)/kernels_fp8_prefill_tc.h \
@@ -54,6 +56,7 @@ QWEN4_KERNEL_SRCS := \
 	$(QWEN4_DIR)/kernels_decode.cu \
 	$(QWEN4_DIR)/kernels_moe.cu \
 	$(QWEN4_DIR)/kernels_moe_int3.cu \
+	$(QWEN4_DIR)/kernels_moe_trellis.cu \
 	$(QWEN4_DIR)/kernels_dense_rht_nvfp4.cu \
 	$(QWEN4_DIR)/kernels_gdn_ple.cu \
 	$(QWEN4_DIR)/kernels_qsa.cu \
@@ -85,6 +88,9 @@ $(QWEN4_BUILD)/kernels_fp8_prefill_tc.o: $(QWEN4_DIR)/kernels_fp8_prefill_tc.cu 
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
 $(QWEN4_BUILD)/kernels_lm_head_q2.o: $(QWEN4_DIR)/kernels_lm_head_q2.cu $(QWEN4_DIR)/kernels_lm_head_q2.h src/core/lm_head_q2.cuh src/core/sm121_primitives.cuh Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
+	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
+
+$(QWEN4_BUILD)/kernels_moe_trellis.o: $(QWEN4_DIR)/kernels_moe_trellis.cu $(QWEN4_DIR)/kernels_moe_trellis.h $(QWEN4_DIR)/trellis_format.h Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(QWEN4_INC) -c $< -o $@
 
 $(QWEN4_BUILD)/kernels_%.o: $(QWEN4_DIR)/kernels_%.cu $(QWEN4_KERNEL_HEADERS) Makefile $(QWEN4_MK) | $(QWEN4_BUILD)
