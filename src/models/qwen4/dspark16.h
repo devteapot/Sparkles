@@ -1,20 +1,21 @@
 #pragma once
 /*
- * Clean-room MIT Q4-DSpark-16 Block-Parallel Speculative Drafter for Qwen4-35B-A3B
+ * Clean-room MIT Q4-DSpark-16 / Q4-DSpark-24 Block-Parallel Speculative Drafter for Qwen4-35B-A3B
  * on NVIDIA DGX Spark GB10 (sm_121a, CUDA 13.5).
  *
  * Pure host header (ZERO __device__ / __global__ code) so host/engine TUs
  * compile without ptxas overhead.
  *
  * Supports:
- *   - Parameterized block_size <= 24 (gamma = block_size - 1 <= 23; default 16 -> gamma=15)
- *   - Parameterized draft_vocab_size <= 98304 (default 32768 via compact lm_head + sub_ids/d2t)
+ *   - Parameterized block_size <= 24 (gamma = block_size - 1 <= 23; DSpark-16 -> 15, DSpark-24 -> 23)
+ *   - Parameterized draft_vocab_size <= 98304 (32K & 98K via compact lm_head + sub_ids/d2t)
  *   - 5-tap target conditioning + optional 4-stream HC conditioning (fc + fc_hc4 -> hidden_norm)
  *   - 5-layer Qwen3-style transformer with dynamic grouped attention_conv & mlp_conv
- *   - Static KV ring (sliding_window=2048) + target token history ring for rollback/reset
+ *   - Static KV ring (sliding_window=2048) + attention sink pins (photon_sink_pins) + rollback/reset
  *   - WideEngram-56 gated 3/4/5/6-gram conditioning (8 tables in FP8 E4M3 per-row scale)
  *   - Rank-256 bilinear candidate selector (sel_hidden_proj, sel_pred_cb, sel_succ_cb)
  *   - Single CUDA Graph capture for zero-host-sync single-pass block drafting
+ *   - Multi-session (up to 8) & weight-shared batched B=2..8 causal block drafting
  */
 
 #include <cuda_runtime.h>
@@ -37,6 +38,8 @@ static constexpr uint32_t DSPARK16_MAX_SEL_RANK    = 512u;
 static constexpr uint32_t DSPARK16_ENGRAM_TABLES   = 8u;      /* e3_0, e3_1, e4_0, e4_1, e5_0, e5_1, e6_0, e6_1 */
 static constexpr uint32_t DSPARK16_ENGRAM_MAX_ORD  = 6u;      /* up to 6-gram history */
 static constexpr uint32_t DSPARK16_HC_STREAMS      = 4u;      /* Qwen4 4-stream hyper-connection */
+static constexpr uint32_t DSPARK16_MAX_BATCH       = 8u;      /* max concurrent sessions / batch size B<=8 */
+static constexpr uint32_t DSPARK16_MAX_SINK_PINS   = 64u;     /* max pinned attention sink tokens (e.g. 32) */
 
 enum DSpark16QuantMode : uint32_t {
     DSPARK16_QUANT_NVFP4_FP8 = 0u, /* Default: FP8 attn/down/fc/engram + NVFP4 gate_up & 32K lm_head (~1.35 GiB, ~1.27 ms/rd) */
@@ -99,6 +102,11 @@ struct DSpark16Config {
         {0x517CC1B727220A95ULL, 0x2545F4914F6CDD1DULL, 0xC6A4A7935BD1E995ULL, 0x165667B19E3779F9ULL, 0x3C6EF372FE94F82BULL, 0xA54FF53A5F1D36F1ULL}
     };
 
+    /* Appended fields (preserving ABI layout of all prior fields for existing callers). */
+    uint32_t sink_pins           = 0u;    /* Attention sink pins at pos [0..sink_pins-1] when ctx > sliding_window */
+    uint32_t chain2_stem         = 0u;    /* Optional metadata (v20_chain2_stem) */
+    uint32_t max_sessions        = 1u;    /* Active KV/token session ring slots in [1..DSPARK16_MAX_BATCH] */
+
     uint32_t num_taps()        const { return (uint32_t)target_layer_ids.size(); }
     uint32_t num_draft()       const { return block_size > 1u ? block_size - 1u : 0u; }
     uint32_t q_dim()           const { return num_attention_heads * head_dim; }
@@ -125,6 +133,20 @@ struct DSpark16DeviceParams {
     int32_t  draft_count;                                            /* gamma = block_size - 1 */
     uint32_t recommended_kd;                                         /* adaptive verify width in [1..gamma] */
     float    slot0_prob;                                             /* slot-0 top-1 softmax prob */
+    uint32_t engram_active;                                          /* 1 = apply WideEngram-56, 0 = bypass */
+};
+
+struct DSpark16BatchParams {
+    uint32_t B;                                                      /* active batch size in [1..DSPARK16_MAX_BATCH] */
+    uint32_t block_size;                                             /* active causal block width per session in [2..cfg.block_size] */
+    int32_t  block_ids[DSPARK16_MAX_BATCH * DSPARK16_MAX_BLOCK];     /* [B, block_size]: [anchor, mask...] */
+    int64_t  prefix_len[DSPARK16_MAX_BATCH];                         /* per-session KV & token-history prefix length */
+    uint32_t session_ids[DSPARK16_MAX_BATCH];                        /* logical session slot [0..max_sessions-1] per batch row */
+    int32_t  draft_tokens[DSPARK16_MAX_BATCH * DSPARK16_MAX_DRAFT];  /* [B, DSPARK16_MAX_DRAFT] target-vocab drafted tokens */
+    int32_t  draft_sub_ids[DSPARK16_MAX_BATCH * DSPARK16_MAX_DRAFT]; /* [B, DSPARK16_MAX_DRAFT] compact draft-vocab IDs */
+    float    slot_prob[DSPARK16_MAX_BATCH * DSPARK16_MAX_DRAFT];     /* [B, DSPARK16_MAX_DRAFT] selector top-1 probs */
+    uint32_t recommended_kd[DSPARK16_MAX_BATCH];                     /* per-session adaptive verify width in [1..gamma_eff] */
+    float    slot0_prob[DSPARK16_MAX_BATCH];                         /* per-session slot-0 top-1 softmax prob */
     uint32_t engram_active;                                          /* 1 = apply WideEngram-56, 0 = bypass */
 };
 
@@ -198,5 +220,52 @@ bool dspark16_copy_unary_topk_to_host(
     int32_t* h_sub_ids,
     float* h_logits,
     cudaStream_t stream);
+
+/* Multi-session & weight-shared batched B=2..8 drafting API (purely additive; B=1 pays 0 extra VRAM). */
+bool dspark16_enable_batch(
+    DSpark16Model* st,
+    uint32_t max_sessions,
+    cudaStream_t stream);
+
+void dspark16_reset_session(
+    DSpark16Model* st,
+    uint32_t session_id,
+    cudaStream_t stream);
+
+void dspark16_rollback_session(
+    DSpark16Model* st,
+    uint32_t session_id,
+    int64_t new_prefix_len,
+    cudaStream_t stream);
+
+bool dspark16_commit_taps_session(
+    DSpark16Model* st,
+    uint32_t session_id,
+    const __nv_bfloat16* d_taps,
+    const __nv_bfloat16* d_hc4,
+    const int32_t* d_tokens,
+    uint32_t rows,
+    int64_t start_pos,
+    cudaStream_t stream);
+
+/* Weight-shared batched causal block draft for B in [1..max_sessions] sessions with block width
+ * batch_block_size in [2..cfg.block_size] (0 => cfg.block_size).
+ * Because Q4-DSpark attention & grouped conv are strictly causal, slots [0..batch_block_size-2]
+ * match single-slot drafting identically while sharing all backbone + lm_head weight reads across B! */
+bool dspark16_draft_batch(
+    DSpark16Model* st,
+    uint32_t B,
+    const uint32_t* h_session_ids,
+    const int32_t* h_anchor_tokens,
+    const int64_t* h_prefix_lens,
+    uint32_t batch_block_size,
+    cudaStream_t stream);
+
+bool dspark16_read_batch_params(
+    DSpark16Model* st,
+    DSpark16BatchParams* h_out,
+    cudaStream_t stream);
+
+const DSpark16BatchParams* dspark16_batch_params_dev(const DSpark16Model* st);
 
 } /* namespace qwen4 */

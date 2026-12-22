@@ -93,8 +93,8 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
             s_moe[tid] = make_float4(fmaf(sh_g, shv.x, m0), fmaf(sh_g, shv.y, m1),
                                      fmaf(sh_g, shv.z, m2), fmaf(sh_g, shv.w, m3));
         } else {
-            const float sh_comb = sh_g * (sh_x_scales ? sh_x_scales[t] : x_scales[t]);
-            const float4 ws = ((const float4*)sh_w_scales)[tid];
+            const float sh_comb = sh_g * (sh_x_scales ? sh_x_scales[t] : 1.0f);
+            const float4 ws = sh_w_scales ? ((const float4*)sh_w_scales)[tid] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
             float4 shv;
             if constexpr (SH_MODE == 1) {
                 const uint2 b = ld_evict_first_u2(((const uint2*)sh_out) + (uint64_t)t * 512ull + tid, ef_pol);
@@ -270,6 +270,124 @@ static __global__ void __launch_bounds__(512, 2) moe_reduce_hc_norm_quant_inject
  * topk_norm_mode:
  *   0 = standard renorm over all NS selected experts
  *   1 = Eq. 4 renorm: normalize all NS weights by sum of top-min(NS, 8) weights only */
+/* Vectorized 4-warp/CTA (4 tokens/CTA, 128 threads/CTA) warp-per-token softmax + Top-K for NE <= 256, NS <= 16.
+ * Uses 128-bit float4 loads (when NE == 256 and 16B-aligned) and higher SM occupancy (48 warps/SM vs 32 warps/SM). */
+static __global__ void __launch_bounds__(128) moe_router_topk_warp4_kernel(
+    int32_t* __restrict__ selected,
+    float* __restrict__ weights,
+    const float* __restrict__ logits,
+    uint32_t T, uint32_t NE, uint32_t NS, int topk_norm_mode)
+{
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t t    = blockIdx.x * 4u + warp;
+    if (t >= T) return;
+
+    const float* row = logits + (uint64_t)t * NE;
+    const bool vec_layout = (NE == 256u && (((uintptr_t)logits & 15u) == 0u));
+    float v[8];
+    float mx = -FLT_MAX;
+    if (vec_layout) {
+        const float4* row4 = (const float4*)row;
+        const float4 a = row4[lane];
+        const float4 b = row4[lane + 32u];
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+        v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+        mx = fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])),
+                   fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7])));
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t e = lane + i * 32u;
+            const float val = (e < NE) ? row[e] : -FLT_MAX;
+            v[i] = val;
+            mx = fmaxf(mx, val);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+
+    float ps = 0.0f;
+    if (vec_layout) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const float ev = expf(v[i] - mx);
+            v[i] = ev;
+            ps += ev;
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t e = lane + i * 32u;
+            const float ev = (e < NE) ? expf(v[i] - mx) : 0.0f;
+            v[i] = ev;
+            ps += ev;
+        }
+    }
+    const float inv_tot = fast_rcp_f32(warp_sum(ps));
+    #pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const uint32_t e = vec_layout ? ((i < 4u) ? (lane * 4u + i) : (128u + lane * 4u + (i - 4u))) : (lane + i * 32u);
+        v[i] = (e < NE) ? (v[i] * inv_tot) : -1.0f;
+    }
+
+    __shared__ float sel_w[4][16];
+    const uint32_t norm_k = (topk_norm_mode == 1 && NS > 8u) ? 8u : NS;
+    float wsum = 0.0f;
+
+    for (uint32_t s = 0; s < NS; ++s) {
+        float best = -1.0f;
+        uint32_t id = 0xffffffffu;
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t e = vec_layout
+                ? ((i < 4u) ? (lane * 4u + i) : (128u + lane * 4u + (i - 4u)))
+                : (lane + i * 32u);
+            if (v[i] > best) {
+                best = v[i];
+                id = e;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best, off);
+            const uint32_t oi = __shfl_xor_sync(0xffffffffu, id, off);
+            if (ob > best || (ob == best && oi < id)) {
+                best = ob;
+                id = oi;
+            }
+        }
+        if (vec_layout) {
+            const uint32_t owner_lane = (id & 127u) >> 2;
+            if (owner_lane == lane) {
+                const uint32_t wi = ((id >> 7) << 2) | (id & 3u);
+                #pragma unroll
+                for (uint32_t i = 0; i < 8u; ++i) {
+                    if (i == wi) v[i] = -1.0f;
+                }
+            }
+        } else if ((id & 31u) == lane) {
+            const uint32_t wi = id >> 5;
+            #pragma unroll
+            for (uint32_t i = 0; i < 8u; ++i) {
+                if (i == wi) v[i] = -1.0f;
+            }
+        }
+        if (lane == 0u) {
+            selected[(uint64_t)t * NS + s] = (int32_t)id;
+            sel_w[warp][s] = best;
+            if (s < norm_k) wsum += best;
+        }
+    }
+
+    if (lane == 0u) {
+        const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+        for (uint32_t s = 0; s < NS; ++s) {
+            weights[(uint64_t)t * NS + s] = sel_w[warp][s] * inv_w;
+        }
+    }
+}
+
 static __global__ void __launch_bounds__(32) moe_router_topk_warp_kernel(
     int32_t* __restrict__ selected,
     float* __restrict__ weights,
@@ -300,7 +418,7 @@ static __global__ void __launch_bounds__(32) moe_router_topk_warp_kernel(
         v[i] = ev;
         ps += ev;
     }
-    const float inv_tot = 1.0f / warp_sum(ps);
+    const float inv_tot = fast_rcp_f32(warp_sum(ps));
     #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
         const uint32_t e = lane + i * 32u;
@@ -466,7 +584,7 @@ static __global__ void __launch_bounds__(128) moe_router_bf16_topk_fused_kernel(
             v[i] = ev;
             ps += ev;
         }
-        const float inv_tot = 1.0f / warp_sum(ps);
+        const float inv_tot = fast_rcp_f32(warp_sum(ps));
         #pragma unroll
         for (uint32_t i = 0; i < 8u; ++i) {
             const uint32_t e = lane + i * 32u;
@@ -4750,8 +4868,8 @@ static __global__ void moe_reduce_hc_f16_kernel(
         v0 = fmaf(sh_g, shv.x, v0); v1 = fmaf(sh_g, shv.y, v1);
         v2 = fmaf(sh_g, shv.z, v2); v3 = fmaf(sh_g, shv.w, v3);
     } else {
-        const float sh_comb = sh_g * sh_x_scales[t];
-        const float4 ws = ((const float4*)sh_w_scales)[d4];
+        const float sh_comb = sh_g * (sh_x_scales ? sh_x_scales[t] : 1.0f);
+        const float4 ws = sh_w_scales ? ((const float4*)sh_w_scales)[d4] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
         float4 shv;
         if constexpr (SH_MODE == 1) {
             const uint2 b = ((const uint2*)sh_out)[(uint64_t)t * E4 + d4];
@@ -6856,8 +6974,13 @@ void launch_moe_router_topk_ex(
     uint32_t T, uint32_t NE, uint32_t NS, int topk_norm_mode, cudaStream_t stream)
 {
     if (NE <= 256u && NS <= 16u) {
-        moe_router_topk_warp_kernel<<<T, 32, 0, stream>>>(
-            d_selected, d_weights, d_router, NE, NS, topk_norm_mode);
+        if (T >= 64u) {
+            moe_router_topk_warp4_kernel<<<(T + 3u) / 4u, 128, 0, stream>>>(
+                d_selected, d_weights, d_router, T, NE, NS, topk_norm_mode);
+        } else {
+            moe_router_topk_warp_kernel<<<T, 32, 0, stream>>>(
+                d_selected, d_weights, d_router, NE, NS, topk_norm_mode);
+        }
     } else {
         moe_router_topk_kernel<<<T, 256, 0, stream>>>(
             d_selected, d_weights, d_router, NE, NS, topk_norm_mode);

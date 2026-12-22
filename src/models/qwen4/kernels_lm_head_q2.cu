@@ -612,7 +612,7 @@ __global__ void __launch_bounds__(128, 6) k_qwen4_q2_b64_screen_t1(
 }
 
 template <int M_TILES, bool FULL_X_SMEM>
-__global__ void __launch_bounds__(128, FULL_X_SMEM ? 3 : ((M_TILES == 1) ? 6 : ((M_TILES == 2) ? 5 : 4)))
+__global__ void __launch_bounds__(128, FULL_X_SMEM ? 3 : ((M_TILES == 1) ? 6 : ((M_TILES <= 3) ? 5 : 4)))
 k_qwen4_q2_b64_screen_tc(
     const uint32_t* __restrict__ codes,
     const __half2* __restrict__ meta64,
@@ -643,18 +643,21 @@ k_qwen4_q2_b64_screen_tc(
     const uint32_t lane     = tid & 31u;
     const uint32_t g        = lane >> 2;
     const uint32_t t        = lane & 3u;
-    const uint32_t h_q4     = H >> 2;
+    const uint32_t h_u4     = H >> 3;
     const uint32_t num_rt   = (V + 15u) >> 4;
-    const uint2*   x_q4_g   = reinterpret_cast<const uint2*>(x_fp16);
+    const uint4*   x_u4_g   = reinterpret_cast<const uint4*>(x_fp16);
     const uint32_t* meta_u32 = reinterpret_cast<const uint32_t*>(meta64);
     const uint64_t l2_pol   = sparkles::sm121::l2_evict_first_policy();
 
     if constexpr (FULL_X_SMEM) {
-        for (uint32_t idx = tid; idx < 8u * 512u; idx += 128u) {
-            const uint32_t tok = idx >> 9;
-            const uint32_t c   = idx & 511u;
+        for (uint32_t idx = tid; idx < 8u * 256u; idx += 128u) {
+            const uint32_t tok = idx >> 8;
+            const uint32_t c2  = idx & 255u;
+            const uint32_t c   = c2 << 1;
             const uint32_t cs  = c ^ ((tok & 3u) << 2) ^ ((c & 63u) >> 4);
-            smem.x_full[tok][cs] = (tok < T) ? x_q4_g[static_cast<uint64_t>(tok) * h_q4 + c] : make_uint2(0u, 0u);
+            const uint4 xv = (tok < T) ? x_u4_g[static_cast<uint64_t>(tok) * h_u4 + c2] : make_uint4(0u, 0u, 0u, 0u);
+            smem.x_full[tok][cs]      = make_uint2(xv.x, xv.y);
+            smem.x_full[tok][cs ^ 1u] = make_uint2(xv.z, xv.w);
         }
         __syncthreads();
     }
@@ -699,14 +702,18 @@ k_qwen4_q2_b64_screen_tc(
             const uint32_t stg = (STAGES == 2) ? stage : 0u;
             const uint32_t q0  = k0 >> 2;
             if constexpr (!FULL_X_SMEM) {
+                const uint32_t u0 = k0 >> 3;
                 #pragma unroll
-                for (uint32_t idx = tid; idx < static_cast<uint32_t>(M_MAX) * K_Q4; idx += 128u) {
-                    const uint32_t tok = idx >> 6;
-                    const uint32_t c   = idx & 63u;
+                for (uint32_t idx = tid; idx < static_cast<uint32_t>(M_MAX) * (K_Q4 >> 1); idx += 128u) {
+                    const uint32_t tok = idx >> 5;
+                    const uint32_t c2  = idx & 31u;
+                    const uint32_t c   = c2 << 1;
                     const uint32_t cs  = c ^ ((tok & 3u) << 2) ^ (c >> 4);
-                    smem.x_tile[stg][tok][cs] = (tok < T)
-                        ? x_q4_g[static_cast<uint64_t>(tok) * h_q4 + q0 + c]
-                        : make_uint2(0u, 0u);
+                    const uint4 xv = (tok < T)
+                        ? x_u4_g[static_cast<uint64_t>(tok) * h_u4 + u0 + c2]
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    smem.x_tile[stg][tok][cs]      = make_uint2(xv.x, xv.y);
+                    smem.x_tile[stg][tok][cs ^ 1u] = make_uint2(xv.z, xv.w);
                 }
                 __syncthreads();
             }
@@ -945,6 +952,10 @@ static cudaError_t launch_q2_b64_greedy_impl(
                 }
             } else if (tc <= 16u) {
                 k_qwen4_q2_b64_screen_tc<2, false><<<grid_m2, 128, 0, stream>>>(
+                    st->d_q2_codes, st->d_q2_meta, x_sub, sc_sub, al_sub, am_sub,
+                    tc, st->V, st->H, params.output_multiplier);
+            } else if (tc <= 24u) {
+                k_qwen4_q2_b64_screen_tc<3, false><<<grid_m2, 128, 0, stream>>>(
                     st->d_q2_codes, st->d_q2_meta, x_sub, sc_sub, al_sub, am_sub,
                     tc, st->V, st->H, params.output_multiplier);
             } else {

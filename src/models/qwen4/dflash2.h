@@ -13,6 +13,8 @@
 #include <cublas_v2.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <string>
 
@@ -85,32 +87,74 @@ DF2_INLINE_HD uint32_t dflash2_tree_switch_branch_to_T(uint32_t br) {
 /* Host-side calibrated GB10 batched B=2..4 round cost (ms) for kd in [0..14].
  * post24b=true reflects Sprint 24B lm_head_q2 (~0.85 ms flat across T=1..32);
  * post24b=false preserves legacy pre-24B pruned-FP8 cost curves for clean A/B. */
+static inline bool dflash2_batch_cost_v311_enabled_host() {
+    static const bool enabled = []() -> bool {
+        const char* ev = std::getenv("SPARKLES_DF2_BATCH_COST_V311");
+        if (ev != nullptr && (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "true") == 0 || std::strcmp(ev, "on") == 0)) {
+            return true;
+        }
+        return false;
+    }();
+    return enabled;
+}
+
 static inline float dflash2_batch_cost_ms(uint32_t B, uint32_t kd, bool gdn_bf16, bool post24b = true) {
     const uint32_t idx = (kd <= DFLASH2_MAX_BATCH_DRAFT) ? kd : DFLASH2_MAX_BATCH_DRAFT;
     if (post24b) {
+        if (!dflash2_batch_cost_v311_enabled_host()) {
+            constexpr float kV39B2Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                13.40f, 16.80f, 18.50f, 20.40f, 22.10f, 23.70f, 25.10f, 26.40f,
+                27.30f, 28.15f, 28.95f, 29.75f, 30.55f, 31.35f, 32.15f
+            };
+            constexpr float kV39B3Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                14.80f, 18.40f, 20.40f, 22.60f, 24.70f, 26.70f, 28.40f, 30.00f,
+                31.30f, 32.55f, 33.80f, 35.05f, 36.30f, 37.55f, 38.80f
+            };
+            constexpr float kV39B4Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                16.20f, 20.10f, 22.30f, 25.10f, 27.60f, 29.90f, 31.90f, 33.80f,
+                35.40f, 37.00f, 38.60f, 40.20f, 41.80f, 43.40f, 45.00f
+            };
+            constexpr float kV39B2Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                13.95f, 17.45f, 19.25f, 21.25f, 23.05f, 24.75f, 26.25f, 27.65f,
+                28.60f, 29.50f, 30.35f, 31.20f, 32.05f, 32.90f, 33.75f
+            };
+            constexpr float kV39B3Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                15.55f, 19.35f, 21.50f, 23.85f, 26.10f, 28.25f, 30.10f, 31.85f,
+                33.25f, 34.60f, 35.95f, 37.30f, 38.65f, 40.00f, 41.35f
+            };
+            constexpr float kV39B4Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                17.20f, 21.40f, 23.80f, 26.85f, 29.60f, 32.15f, 34.35f, 36.45f,
+                38.20f, 39.95f, 41.70f, 43.45f, 45.20f, 46.95f, 48.70f
+            };
+            if (B <= 2u) return gdn_bf16 ? kV39B2Bf16[idx] : kV39B2Fp32[idx];
+            if (B == 3u) return gdn_bf16 ? kV39B3Bf16[idx] : kV39B3Fp32[idx];
+            return gdn_bf16 ? kV39B4Bf16[idx] : kV39B4Fp32[idx];
+        }
+        /* Sprint 33C+33E: Post-MOEI3-T64 calibrated GB10 batched round cost (ms).
+         * Smooth slope across kd=0..14 (T<=64 stays on 220 GB/s INT3 MoE -> no T>32 cliff!). */
         constexpr float kB2Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
-            13.40f, 16.80f, 18.50f, 20.40f, 22.10f, 23.70f, 25.10f, 26.40f,
-            27.30f, 28.15f, 28.95f, 29.75f, 30.55f, 31.35f, 32.15f
+            13.40f, 17.30f, 19.00f, 20.80f, 22.65f, 24.45f, 26.20f, 27.90f,
+            29.40f, 30.85f, 32.30f, 33.75f, 35.20f, 36.65f, 38.10f
         };
         constexpr float kB3Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
-            14.80f, 18.40f, 20.40f, 22.60f, 24.70f, 26.70f, 28.40f, 30.00f,
-            31.30f, 32.55f, 33.80f, 35.05f, 36.30f, 37.55f, 38.80f
+            14.70f, 19.00f, 21.40f, 24.10f, 26.80f, 29.45f, 32.00f, 34.50f,
+            37.00f, 39.50f, 42.00f, 44.50f, 47.00f, 49.50f, 52.00f
         };
         constexpr float kB4Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
-            16.20f, 20.10f, 22.30f, 25.10f, 27.60f, 29.90f, 31.90f, 33.80f,
-            35.40f, 37.00f, 38.60f, 40.20f, 41.80f, 43.40f, 45.00f
+            16.00f, 21.10f, 24.30f, 27.90f, 31.40f, 34.80f, 38.05f, 41.25f,
+            44.45f, 47.65f, 50.85f, 54.05f, 57.25f, 60.45f, 63.65f
         };
         constexpr float kB2Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
-            13.95f, 17.45f, 19.25f, 21.25f, 23.05f, 24.75f, 26.25f, 27.65f,
-            28.60f, 29.50f, 30.35f, 31.20f, 32.05f, 32.90f, 33.75f
+            13.95f, 18.00f, 19.80f, 21.70f, 23.65f, 25.55f, 27.40f, 29.20f,
+            30.80f, 32.35f, 33.90f, 35.45f, 37.00f, 38.55f, 40.10f
         };
         constexpr float kB3Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
-            15.55f, 19.35f, 21.50f, 23.85f, 26.10f, 28.25f, 30.10f, 31.85f,
-            33.25f, 34.60f, 35.95f, 37.30f, 38.65f, 40.00f, 41.35f
+            15.40f, 19.90f, 22.45f, 25.30f, 28.15f, 30.95f, 33.65f, 36.30f,
+            38.95f, 41.60f, 44.25f, 46.90f, 49.55f, 52.20f, 54.85f
         };
         constexpr float kB4Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
-            17.20f, 21.40f, 23.80f, 26.85f, 29.60f, 32.15f, 34.35f, 36.45f,
-            38.20f, 39.95f, 41.70f, 43.45f, 45.20f, 46.95f, 48.70f
+            16.90f, 22.30f, 25.70f, 29.50f, 33.20f, 36.80f, 40.25f, 43.65f,
+            47.05f, 50.45f, 53.85f, 57.25f, 60.65f, 64.05f, 67.45f
         };
         if (B <= 2u) return gdn_bf16 ? kB2Bf16[idx] : kB2Fp32[idx];
         if (B == 3u) return gdn_bf16 ? kB3Bf16[idx] : kB3Fp32[idx];

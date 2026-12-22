@@ -404,23 +404,25 @@ struct Qwen4Engine {
     uint32_t* d_moe_active_flats = nullptr;
     uint32_t* d_moe_n_active     = nullptr;
 
+    static constexpr uint32_t MOE_INT3_MAX_BATCH_T = 64u;
+
     /* Dual-resident MOEI3GU1 INT3-G128 routed MoE Gate/Up sidecar (decode/verify T <= moe_int3_max_t) */
     uint8_t*                       d_moe_int3_payload = nullptr;
     std::vector<MoeInt3GuLayerPtrs> moe_int3_layers;
     uint32_t                       moe_int3_rht_seed  = MOE_INT3_GU_RHT_SEED;
-    uint32_t                       moe_int3_max_t     = MAX_BATCH_SESSIONS;
+    uint32_t                       moe_int3_max_t     = MOE_INT3_MAX_BATCH_T;
     bool                           use_moe_int3       = false;
-    __half*                        d_moe_x_rot_f16    = nullptr; /* [MAX_BATCH_SESSIONS * 2048] */
-    float*                         d_moe_x_gsum128    = nullptr; /* [MAX_BATCH_SESSIONS * 16] */
+    __half*                        d_moe_x_rot_f16    = nullptr; /* [MOE_INT3_MAX_BATCH_T * 2048] */
+    float*                         d_moe_x_gsum128    = nullptr; /* [MOE_INT3_MAX_BATCH_T * 16] */
 
     /* Dual-resident MOEI3DN1 INT3-G128 routed MoE Down sidecar (decode/verify T <= moe_int3_down_max_t) */
     uint8_t*                         d_moe_int3_down_payload = nullptr;
     std::vector<MoeInt3DownLayerPtrs> moe_int3_down_layers;
     uint32_t                         moe_int3_down_rht_seed  = MOE_INT3_DN_RHT_SEED;
-    uint32_t                         moe_int3_down_max_t     = MAX_BATCH_SESSIONS;
+    uint32_t                         moe_int3_down_max_t     = MOE_INT3_MAX_BATCH_T;
     bool                             use_moe_int3_down       = false;
-    __half*                          d_moe_mid_rot_f16       = nullptr; /* [MAX_BATCH_SESSIONS * 16 * 512] */
-    float*                           d_moe_mid_gsum128       = nullptr; /* [MAX_BATCH_SESSIONS * 16 * 4] */
+    __half*                          d_moe_mid_rot_f16       = nullptr; /* [MOE_INT3_MAX_BATCH_T * 16 * 512] */
+    float*                           d_moe_mid_gsum128       = nullptr; /* [MOE_INT3_MAX_BATCH_T * 16 * 4] */
 
     /* Dual-resident DENSEW4R1 B16-RHT + H2-GPTQ NVFP4 dense projection sidecar */
     uint8_t*                                         d_dense_rht_payload           = nullptr;
@@ -431,6 +433,7 @@ struct Qwen4Engine {
     uint32_t                                         dense_rht_decode_mask         = 0u;
     uint32_t                                         dense_rht_prefill_mask        = 0u;
     uint32_t                                         dense_rht_prefill_min_layer   = 0u;
+    std::array<uint32_t, 13>                         dense_rht_prefill_min_layer_kind = {};
     uint32_t                                         dense_rht_prefill_max_layer   = 0xFFFFFFFFu;
     uint32_t                                         dense_rht_hc_max_t            = MAX_BATCH_SESSIONS;
     bool                                             use_dense_rht                 = false;
@@ -1971,8 +1974,10 @@ static inline const DenseRhtWeightPtrs* dense_rht_prefill_ptr(
 {
     if (!eng || !eng->use_dense_rht || eng->opts.prefill_mode != 1u || eng->in_batch_mtp_verify) return nullptr;
     if (T < 256u || T > eng->Tp_cap || (N & 127u) != 0u || (K & 127u) != 0u) return nullptr;
-    if ((eng->dense_rht_prefill_mask & dense_rht_kind_bit(static_cast<uint32_t>(kind))) == 0u) return nullptr;
-    if (il < eng->dense_rht_prefill_min_layer || il > eng->dense_rht_prefill_max_layer) return nullptr;
+    const uint32_t pk = static_cast<uint32_t>(kind);
+    if (pk == 0u || pk >= eng->dense_rht_prefill_min_layer_kind.size()) return nullptr;
+    if ((eng->dense_rht_prefill_mask & dense_rht_kind_bit(pk)) == 0u) return nullptr;
+    if (il < eng->dense_rht_prefill_min_layer_kind[pk] || il > eng->dense_rht_prefill_max_layer) return nullptr;
     if (il >= eng->dense_rht_weights.size()) return nullptr;
     const DenseRhtWeightPtrs& w = eng->dense_rht_weights[il][static_cast<uint32_t>(kind)];
     if (!w.ready || w.w_sf_T == nullptr || w.N != N || w.K != K) return nullptr;
@@ -3424,24 +3429,28 @@ static bool run_gdn_block(
     const bool allow_dense_w4a4 = (eng->opts.prefill_mode == 0u);
     const bool ab_bf16_safe = (gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && !gdn.in_proj_a.diag_scale &&
                                gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 && !gdn.in_proj_b.diag_scale);
+    const bool is_trunk_gdn = (il < eng->layers.size() && &gdn == &eng->layers[il].gdn);
+    const DenseRhtWeightPtrs* rht_o_pf =
+        (is_trunk_gdn && out_blk_mode && out_blk_w_scales && !gdn.out_proj.diag_scale && v_dim == 4096u)
+        ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_GDN_OUT, T, E, v_dim) : nullptr;
     const bool gdn_o_nvfp4_strip =
         (allow_dense_w4a4 && gdn.out_proj.dtype == Q4GB10_DTYPE_NVFP4 &&
          Tp128_out <= eng->Tp_cap && (E & 127u) == 0u);
+    const bool gdn_o_rht_1term_strip = (!gdn_o_nvfp4_strip && rht_o_pf != nullptr);
     const bool gdn_o_nvfp4_2term_strip =
-        (!gdn_o_nvfp4_strip && v_dim == 4096u &&
+        (!gdn_o_nvfp4_strip && !gdn_o_rht_1term_strip && v_dim == 4096u &&
          can_use_core_nvfp4_dense(eng, gdn.out_proj, T, E, v_dim));
     const bool gdn_o_fp8_strip =
-        (!gdn_o_nvfp4_strip && !gdn_o_nvfp4_2term_strip && mixed_fp8_ready &&
+        (!gdn_o_nvfp4_strip && !gdn_o_rht_1term_strip && !gdn_o_nvfp4_2term_strip && mixed_fp8_ready &&
          (gdn.out_proj.dtype == Q4GB10_DTYPE_FP8_ROW || gdn.out_proj.dtype == Q4GB10_DTYPE_NVFP4));
     const bool want_gdn_l2_strip =
         (fuse_gdn_fp8_prefill && use_wy_tc && ab_bf16_safe &&
          out_blk_mode && out_blk_w_scales && !gdn.out_proj.diag_scale &&
-         (gdn_o_nvfp4_strip || gdn_o_nvfp4_2term_strip || gdn_o_fp8_strip) && v_dim == 4096u &&
+         (gdn_o_nvfp4_strip || gdn_o_rht_1term_strip || gdn_o_nvfp4_2term_strip || gdn_o_fp8_strip) && v_dim == 4096u &&
          eng->d_up != nullptr && wy_s_need_b <= (uint64_t)eng->T_cap * eng->cfg.hc_dim() * sizeof(float));
 
     bool gdn_ab_done = false;
     if (fuse_gdn_fp8_prefill) {
-        const bool is_trunk_gdn = (il < eng->layers.size() && &gdn == &eng->layers[il].gdn);
         const DenseRhtWeightPtrs* rht_z_pf   = is_trunk_gdn ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_GDN_Z,   T, v_dim,    E) : nullptr;
         const DenseRhtWeightPtrs* rht_qkv_pf = is_trunk_gdn ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_GDN_QKV, T, conv_dim, E) : nullptr;
         const bool gdn_z_core_2term = can_use_core_nvfp4_dense(eng, gdn.in_proj_z, T, v_dim, E);
@@ -3473,7 +3482,7 @@ static bool run_gdn_block(
                         rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
                         rht_z_pf->w_data, rht_z_pf->w_scale, rht_z_pf->w_sf_T, rht_z_pf->global_scale,
                         (__nv_bfloat16*)eng->d_z, T, v_dim, E, nullptr, eng->d_nvfp4_bm_done,
-                        /*discard_x_l2=*/(rht_qkv_pf == nullptr), 128u, eng->stream)) {
+                        /*discard_x_l2=*/(rht_qkv_pf == nullptr), 0u, eng->stream)) {
                     gdn_z_is_bf16 = true;
                     z_w_scales    = nullptr; /* Final-scaled BF16 output! */
                     z_done        = true;
@@ -3483,7 +3492,7 @@ static bool run_gdn_block(
                         rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
                         rht_qkv_pf->w_data, rht_qkv_pf->w_scale, rht_qkv_pf->w_sf_T, rht_qkv_pf->global_scale,
                         (__nv_bfloat16*)eng->d_lt_raw_f32, T, conv_dim, E, nullptr, eng->d_nvfp4_bm_done,
-                        /*discard_x_l2=*/true, 128u, eng->stream)) {
+                        /*discard_x_l2=*/true, 0u, eng->stream)) {
                     qkv_bf16     = true;
                     qkv_w_scales = nullptr; /* Final-scaled BF16 output! */
                     qkv_done     = true;
@@ -3695,7 +3704,7 @@ static bool run_gdn_block(
         const bool gdn_o_use_1term = gdn_o_nvfp4_2term_strip && dense_1term_layer_ok(il);
         Nvfp4Act2TermView o_act_2t{};
         Nvfp4Act1TermView o_act_1t{};
-        if (gdn_o_use_1term) {
+        if (gdn_o_rht_1term_strip || gdn_o_use_1term) {
             if (!make_dense_act_1term_view(eng, T, v_dim, o_act_1t)) return false;
         } else if (gdn_o_nvfp4_2term_strip) {
             if (!make_dense_act_2term_view(eng, T, v_dim, o_act_2t)) return false;
@@ -3711,7 +3720,16 @@ static bool run_gdn_block(
                     eng->d_ga, eng->d_gb, gdn.neg_exp_A_log, gdn.dt_bias,
                     (uint8_t*)eng->d_up, ring_cap_b, eng->d_gdn_ring_flags,
                     T, Hk, Hv, gdn.vhead_tiled, eng->stream)) {
-                if (gdn_o_use_1term) {
+                if (gdn_o_rht_1term_strip) {
+                    if (!launch_gdn_out_norm_gate_rht16_nvfp4_1term(
+                            gdn_z_is_bf16, true /* o_is_f16 */,
+                            o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2, T,
+                            eng->d_lin_o, eng->d_z,
+                            z_w_scales, z_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps,
+                            eng->dense_rht_seed, eng->stream)) {
+                        return false;
+                    }
+                } else if (gdn_o_use_1term) {
                     if (!launch_gdn_out_norm_gate_quant_nvfp4_1term(
                             gdn_z_is_bf16, true /* o_is_f16 */,
                             o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
@@ -3752,7 +3770,16 @@ static bool run_gdn_block(
                     eng->d_ga + (uint64_t)t0 * Hv, eng->d_gb + (uint64_t)t0 * Hv,
                     gdn.neg_exp_A_log, gdn.dt_bias,
                     d_gram, d_W, d_U0, d_QK_dec, d_G, st_ch, st_T, Hk, Hv, gdn.vhead_tiled, eng->stream);
-                if (gdn_o_use_1term) {
+                if (gdn_o_rht_1term_strip) {
+                    if (!launch_gdn_out_norm_gate_rht16_nvfp4_1term_strip(
+                            gdn_z_is_bf16,
+                            o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2, T,
+                            lin_o_strip, eng->d_z,
+                            z_w_scales, z_x_sc, gdn.norm, t0, st_T, eng->cfg.rms_norm_eps,
+                            eng->dense_rht_seed, eng->stream)) {
+                        return false;
+                    }
+                } else if (gdn_o_use_1term) {
                     if (!launch_gdn_out_norm_gate_quant_nvfp4_1term_strip(
                             gdn_z_is_bf16,
                             o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
@@ -3780,7 +3807,7 @@ static bool run_gdn_block(
             }
             launch_gdn_conv_update_hist_k4_scaled_any(
                 gdn_qkv_is_bf16, lin_hist, eng->d_lt_raw_f32, qkv_w_scales, qkv_x_sc, T, conv_dim, eng->stream);
-            if (gdn_o_nvfp4_2term_strip) {
+            if (gdn_o_rht_1term_strip || gdn_o_nvfp4_2term_strip) {
                 /* Native SM121 Early-TMA handles exact M=T natively (no row padding needed!) */
             } else if (gdn_o_nvfp4_strip) {
                 if (Tp128_out > T) {
@@ -3797,7 +3824,18 @@ static bool run_gdn_block(
         }
         CUDA_CHECK(cudaGetLastError());
         bool o_bf16 = false;
-        if (gdn_o_use_1term) {
+        if (gdn_o_rht_1term_strip) {
+            if (!launch_dense_rht_nvfp4_prefill_1term_prequant(
+                    o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
+                    rht_o_pf->w_data, rht_o_pf->w_scale, rht_o_pf->w_sf_T, rht_o_pf->global_scale,
+                    (__nv_bfloat16*)eng->d_lt_raw_f32, T, E, v_dim, nullptr, eng->d_nvfp4_bm_done,
+                    /*discard_x_l2=*/true, 0u, eng->stream)) {
+                return false;
+            }
+            *out_blk_mode = 2;
+            *out_blk_w_scales = nullptr; /* Final-scaled BF16 output! */
+            return true;
+        } else if (gdn_o_use_1term) {
             if (!run_core_nvfp4_dense_prequant_1term(
                     eng, gdn.out_proj, o_act_1t, (__nv_bfloat16*)eng->d_lt_raw_f32, E, v_dim, true)) {
                 return false;
@@ -3926,6 +3964,26 @@ static bool run_gdn_block(
 
     if (gdn_z_raw_done) {
         const uint32_t Tp128 = (uint32_t)q4gb10_align_up(T, 128ull);
+        if (rht_o_pf != nullptr) {
+            Nvfp4Act1TermView o_act_1t{};
+            const float* z_x_sc = z_w_scales ? gdn_in_x_sc : nullptr;
+            if (make_dense_act_1term_view(eng, T, v_dim, o_act_1t) &&
+                launch_gdn_out_norm_gate_rht16_nvfp4_1term(
+                    gdn_z_is_bf16, lin_o_is_f16,
+                    o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2, T,
+                    eng->d_lin_o, eng->d_z,
+                    z_w_scales, z_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps,
+                    eng->dense_rht_seed, eng->stream) &&
+                launch_dense_rht_nvfp4_prefill_1term_prequant(
+                    o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
+                    rht_o_pf->w_data, rht_o_pf->w_scale, rht_o_pf->w_sf_T, rht_o_pf->global_scale,
+                    (__nv_bfloat16*)eng->d_lt_raw_f32, T, E, v_dim, nullptr, eng->d_nvfp4_bm_done,
+                    /*discard_x_l2=*/true, 0u, eng->stream)) {
+                *out_blk_mode = 2;
+                *out_blk_w_scales = nullptr; /* Final-scaled BF16 output! */
+                return true;
+            }
+        }
         if (out_blk_mode && out_blk_w_scales && v_dim == 4096u &&
             can_use_core_nvfp4_dense(eng, gdn.out_proj, T, E, v_dim)) {
             if (dense_1term_layer_ok(il)) {
@@ -4186,7 +4244,7 @@ static bool run_qsa_block(
                         rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
                         rht_q_pf->w_data, rht_q_pf->w_scale, rht_q_pf->w_sf_T, rht_q_pf->global_scale,
                         (__nv_bfloat16*)eng->d_qg, T, 2u * H * D, E, nullptr, eng->d_nvfp4_bm_done,
-                        /*discard_x_l2=*/true, 128u, eng->stream)) {
+                        /*discard_x_l2=*/true, 0u, eng->stream)) {
                     q_raw_bf16  = true;
                     q_w_scales  = nullptr; /* Final-scaled BF16 output! */
                     q_x_scales  = nullptr;
@@ -4546,6 +4604,25 @@ static bool run_qsa_block(
             }
         }
         const uint32_t Tp128 = (uint32_t)q4gb10_align_up(T, 128ull);
+        const DenseRhtWeightPtrs* rht_o_pf =
+            (is_trunk_qsa && !qsa.o_proj.diag_scale)
+            ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_QSA_O, T, E, H * D) : nullptr;
+        if (rht_o_pf != nullptr) {
+            Nvfp4Act1TermView o_act_1t{};
+            if (make_dense_act_1term_view(eng, T, H * D, o_act_1t) &&
+                launch_rht16_f16_to_nvfp4_1term(
+                    (const __half*)eng->d_attn_o, o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
+                    T, H * D, eng->dense_rht_seed, eng->stream) &&
+                launch_dense_rht_nvfp4_prefill_1term_prequant(
+                    o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
+                    rht_o_pf->w_data, rht_o_pf->w_scale, rht_o_pf->w_sf_T, rht_o_pf->global_scale,
+                    (__nv_bfloat16*)eng->d_lt_raw_f32, T, E, H * D, nullptr, eng->d_nvfp4_bm_done,
+                    /*discard_x_l2=*/true, 0u, eng->stream)) {
+                *out_blk_mode = 2;
+                *out_blk_w_scales = nullptr; /* Final-scaled BF16 output! */
+                return true;
+            }
+        }
         if (can_use_core_nvfp4_dense(eng, qsa.o_proj, T, E, H * D)) {
             if (dense_1term_layer_ok(il)) {
                 Nvfp4Act1TermView o_act_1t{};
@@ -4802,56 +4879,69 @@ static bool run_moe_block(
     const uint32_t FF = eng->cfg.moe_ff;
     const uint32_t hc = eng->cfg.hc_count;
 
-    if (T <= MAX_BATCH_SESSIONS) {
-        const uint32_t NS_eff =
-            (eng->active_ns >= NS && eng->active_ns <= 16u) ? eng->active_ns : NS;
-        const int topk_norm_mode = (NS_eff > NS) ? eng->active_topk_norm_mode : 0;
-
-        /* Resolve optional dual-resident MOEI3GU1, MOEI3DN1 & DENSEW4R1 trunk layer pointers (decode/verify ONLY!) */
-        const MoeInt3GuLayerPtrs*   int3_gu     = nullptr;
-        const MoeInt3DownLayerPtrs* int3_down   = nullptr;
-        uint32_t                    moe_il_idx  = 0xFFFFFFFFu;
-        if (!eng->layers.empty()) {
-            const uintptr_t lbase = reinterpret_cast<uintptr_t>(eng->layers.data());
-            const uintptr_t lend  = reinterpret_cast<uintptr_t>(eng->layers.data() + eng->layers.size());
-            const uintptr_t mcur  = reinterpret_cast<uintptr_t>(&moe);
-            if (mcur >= lbase && mcur < lend) {
-                moe_il_idx = static_cast<uint32_t>((mcur - lbase) / sizeof(Qwen4LayerWeights));
-                if (allow_int3 && eng->use_moe_int3 && moe_il_idx < eng->moe_int3_layers.size() && eng->moe_int3_layers[moe_il_idx].ready) {
-                    int3_gu = &eng->moe_int3_layers[moe_il_idx];
-                }
-                if (allow_int3 && eng->use_moe_int3_down && moe_il_idx < eng->moe_int3_down_layers.size() && eng->moe_int3_down_layers[moe_il_idx].ready) {
-                    int3_down = &eng->moe_int3_down_layers[moe_il_idx];
-                }
+    const uint32_t NS_eff_dec =
+        (eng->active_ns >= NS && eng->active_ns <= 16u) ? eng->active_ns : NS;
+    /* Resolve optional dual-resident MOEI3GU1, MOEI3DN1 & DENSEW4R1 trunk layer pointers (decode/verify ONLY!) */
+    const MoeInt3GuLayerPtrs*   int3_gu_cand    = nullptr;
+    const MoeInt3DownLayerPtrs* int3_down_cand  = nullptr;
+    uint32_t                    moe_il_idx_cand = 0xFFFFFFFFu;
+    if (T <= Qwen4Engine::MOE_INT3_MAX_BATCH_T && !eng->layers.empty()) {
+        const uintptr_t lbase = reinterpret_cast<uintptr_t>(eng->layers.data());
+        const uintptr_t lend  = reinterpret_cast<uintptr_t>(eng->layers.data() + eng->layers.size());
+        const uintptr_t mcur  = reinterpret_cast<uintptr_t>(&moe);
+        if (mcur >= lbase && mcur < lend) {
+            moe_il_idx_cand = static_cast<uint32_t>((mcur - lbase) / sizeof(Qwen4LayerWeights));
+            if (allow_int3 && eng->use_moe_int3 && moe_il_idx_cand < eng->moe_int3_layers.size() && eng->moe_int3_layers[moe_il_idx_cand].ready) {
+                int3_gu_cand = &eng->moe_int3_layers[moe_il_idx_cand];
+            }
+            if (allow_int3 && eng->use_moe_int3_down && moe_il_idx_cand < eng->moe_int3_down_layers.size() && eng->moe_int3_down_layers[moe_il_idx_cand].ready) {
+                int3_down_cand = &eng->moe_int3_down_layers[moe_il_idx_cand];
             }
         }
-        const bool use_int3 = (int3_gu != nullptr && T <= eng->moe_int3_max_t &&
-                               E == 2048u && FF == 512u &&
-                               NE <= 256u && NS_eff <= 16u &&
-                               eng->d_moe_x_rot_f16 != nullptr && eng->d_moe_x_gsum128 != nullptr &&
-                               eng->d_moe_active_exp != nullptr);
-        const bool use_int3_down = (int3_down != nullptr && T <= eng->moe_int3_down_max_t &&
-                                    E == 2048u && FF == 512u &&
-                                    NE <= 256u && NS_eff <= 16u &&
-                                    !moe.shared_down.diag_scale &&
-                                    eng->d_moe_mid_rot_f16 != nullptr && eng->d_moe_mid_gsum128 != nullptr &&
-                                    eng->d_moe_active_exp != nullptr && eng->d_sh_out != nullptr &&
-                                    eng->d_part != nullptr);
-        const DenseRhtWeightPtrs* rht_sh_g = (moe_il_idx < eng->layers.size() && !moe.shared_gate.diag_scale)
+    }
+    const bool use_int3_cand = (int3_gu_cand != nullptr && T <= eng->moe_int3_max_t &&
+                                E == 2048u && FF == 512u &&
+                                NE <= 256u && NS_eff_dec <= 16u &&
+                                eng->d_moe_x_rot_f16 != nullptr && eng->d_moe_x_gsum128 != nullptr &&
+                                eng->d_moe_active_exp != nullptr);
+    const bool use_int3_down_cand = (int3_down_cand != nullptr && T <= eng->moe_int3_down_max_t &&
+                                     E == 2048u && FF == 512u &&
+                                     NE <= 256u && NS_eff_dec <= 16u &&
+                                     !moe.shared_down.diag_scale &&
+                                     eng->d_moe_mid_rot_f16 != nullptr && eng->d_moe_mid_gsum128 != nullptr &&
+                                     eng->d_moe_active_exp != nullptr && eng->d_sh_out != nullptr &&
+                                     eng->d_part != nullptr);
+    const bool use_t64_int3_decode =
+        (T > MAX_BATCH_SESSIONS && T <= Qwen4Engine::MOE_INT3_MAX_BATCH_T &&
+         allow_int3 && !r_is_bf16 && T <= eng->T_cap &&
+         use_int3_cand && use_int3_down_cand);
+
+    if (T <= MAX_BATCH_SESSIONS || use_t64_int3_decode) {
+        const uint32_t NS_eff = NS_eff_dec;
+        const int topk_norm_mode = (NS_eff > NS) ? eng->active_topk_norm_mode : 0;
+        const MoeInt3GuLayerPtrs*   int3_gu    = int3_gu_cand;
+        const MoeInt3DownLayerPtrs* int3_down  = int3_down_cand;
+        const uint32_t              moe_il_idx = moe_il_idx_cand;
+        const bool use_int3      = use_int3_cand;
+        const bool use_int3_down = use_int3_down_cand;
+        const DenseRhtWeightPtrs* rht_sh_g = (T <= MAX_BATCH_SESSIONS && moe_il_idx < eng->layers.size() && !moe.shared_gate.diag_scale)
             ? dense_rht_decode_ptr(eng, moe_il_idx, DENSE_RHT_SH_GATE, FF, E) : nullptr;
-        const DenseRhtWeightPtrs* rht_sh_u = (moe_il_idx < eng->layers.size() && !moe.shared_up.diag_scale)
+        const DenseRhtWeightPtrs* rht_sh_u = (T <= MAX_BATCH_SESSIONS && moe_il_idx < eng->layers.size() && !moe.shared_up.diag_scale)
             ? dense_rht_decode_ptr(eng, moe_il_idx, DENSE_RHT_SH_UP,   FF, E) : nullptr;
-        const DenseRhtWeightPtrs* rht_sh_d = (moe_il_idx < eng->layers.size() && !moe.shared_down.diag_scale)
+        const DenseRhtWeightPtrs* rht_sh_d = (T <= MAX_BATCH_SESSIONS && moe_il_idx < eng->layers.size() && !moe.shared_down.diag_scale)
             ? dense_rht_decode_ptr(eng, moe_il_idx, DENSE_RHT_SH_DOWN, E, FF) : nullptr;
-        const bool use_rht_shared = (use_int3_down && rht_sh_g != nullptr && rht_sh_u != nullptr && rht_sh_d != nullptr &&
+        const bool use_rht_shared = (T <= MAX_BATCH_SESSIONS && use_int3_down && rht_sh_g != nullptr && rht_sh_u != nullptr && rht_sh_d != nullptr &&
                                      eng->d_dense_rht_x_aux != nullptr && E <= 2048u && (E & 511u) == 0u && (FF & 15u) == 0u &&
                                      ((rht_sh_g->flags & DENSE_RHT_EFLAG_ROTATED) != 0u) &&
                                      ((rht_sh_u->flags & DENSE_RHT_EFLAG_ROTATED) != 0u) &&
                                      ((rht_sh_d->flags & DENSE_RHT_EFLAG_ROTATED) != 0u));
 
+        const bool sh_gate_aux_ok = (T <= MAX_BATCH_SESSIONS) ||
+            (moe.shared_exp_gate.dtype == Q4GB10_DTYPE_BF16 && !moe.shared_exp_gate.diag_scale &&
+             (E & 7u) == 0u && (((uintptr_t)eng->d_mixed & 15u) == 0u));
         const bool use_aux = (eng->aux_stream != nullptr && eng->ev_moe_fork != nullptr &&
                               eng->ev_moe_join != nullptr && !moe.shared_exp_gate.diag_scale &&
-                              !moe.router.diag_scale && E < 4096u);
+                              !moe.router.diag_scale && E < 4096u && sh_gate_aux_ok);
         cudaStream_t sh_stream = use_aux ? eng->aux_stream : eng->stream;
 
         if (use_aux) {
@@ -4886,10 +4976,13 @@ static bool run_moe_block(
                 const uint32_t sh_FFp = (moe.shared_down.dtype == Q4GB10_DTYPE_NVFP4 && moe.shared_down.stored_dims[1] > 0)
                                         ? (uint32_t)moe.shared_down.stored_dims[1] : FF;
                 /* Pass nullptr splitk scratch so aux_stream has ZERO shared-scratch contention with eng->stream! */
-                if (!launch_gemv_tuned(
-                        moe.shared_down.dtype, eng->d_sh_out,
-                        moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
-                        eng->d_sh_mid, nullptr, nullptr, T, E, FF, sh_FFp, sh_stream)) return false;
+                for (uint32_t off = 0u; off < T; off += MAX_BATCH_SESSIONS) {
+                    const uint32_t tc = std::min<uint32_t>(MAX_BATCH_SESSIONS, T - off);
+                    if (!launch_gemv_tuned(
+                            moe.shared_down.dtype, eng->d_sh_out + (uint64_t)off * E,
+                            moe.shared_down.data, moe.shared_down.block_scales, moe.shared_down.scales,
+                            eng->d_sh_mid + (uint64_t)off * FF, nullptr, nullptr, tc, E, FF, sh_FFp, sh_stream)) return false;
+                }
             }
         }
         if (use_aux) {
@@ -5124,6 +5217,8 @@ static bool run_moe_block(
         ? dense_rht_prefill_ptr(eng, moe_pf_il, DENSE_RHT_SH_GATE, T, FF, E) : nullptr;
     const DenseRhtWeightPtrs* rht_sh_u_pf = (moe_pf_il < eng->layers.size())
         ? dense_rht_prefill_ptr(eng, moe_pf_il, DENSE_RHT_SH_UP,   T, FF, E) : nullptr;
+    const DenseRhtWeightPtrs* rht_sh_d_pf = (moe_pf_il < eng->layers.size() && !moe.shared_down.diag_scale)
+        ? dense_rht_prefill_ptr(eng, moe_pf_il, DENSE_RHT_SH_DOWN, T, E, FF) : nullptr;
 
     auto launch_aux_sh_prefill = [&]() -> bool {
         CUDA_CHECK(cudaEventRecord(eng->ev_moe_fork, eng->stream));
@@ -5134,7 +5229,8 @@ static bool run_moe_block(
         bool g_bf16 = false, u_bf16 = false, d_bf16 = false;
         const float* g_wsc = nullptr;
         const float* u_wsc = nullptr;
-        bool sh_mid_ok = false;
+        bool sh_mid_ok    = false;
+        bool sh_down_done = false;
         if (use_core_nvfp4_moe && rht_sh_g_pf != nullptr && rht_sh_u_pf != nullptr) {
             Nvfp4Act1TermView sh_act{};
             if (make_dense_act_1term_view(eng, T, E, sh_act)) {
@@ -5146,17 +5242,39 @@ static bool run_moe_block(
                         sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2,
                         rht_sh_g_pf->w_data, rht_sh_g_pf->w_scale, rht_sh_g_pf->w_sf_T, rht_sh_g_pf->global_scale,
                         (__nv_bfloat16*)eng->d_sh_gate, T, FF, E, nullptr, eng->d_nvfp4_bm_done,
-                        /*discard_x_l2=*/false, 128u, eng->aux_stream) &&
+                        /*discard_x_l2=*/false, 0u, eng->aux_stream) &&
                     launch_dense_rht_nvfp4_prefill_1term_prequant(
                         sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2,
                         rht_sh_u_pf->w_data, rht_sh_u_pf->w_scale, rht_sh_u_pf->w_sf_T, rht_sh_u_pf->global_scale,
                         (__nv_bfloat16*)eng->d_sh_up, T, FF, E, nullptr, eng->d_nvfp4_bm_done,
-                        /*discard_x_l2=*/true, 128u, eng->aux_stream)) {
-                    launch_swiglu_scale_quant_fp8(
-                        true, true, eng->d_x_fp8, eng->d_lt_x_scale,
-                        eng->d_sh_gate, nullptr, eng->d_sh_up, nullptr, nullptr, T, Tp_moe, FF, eng->aux_stream);
-                    CUDA_CHECK(cudaGetLastError());
-                    sh_mid_ok = true;
+                        /*discard_x_l2=*/true, 0u, eng->aux_stream)) {
+                    if (rht_sh_d_pf != nullptr) {
+                        Nvfp4Act1TermView sh_d_act{};
+                        if (make_dense_act_1term_view(eng, T, FF, sh_d_act) &&
+                            launch_swiglu_rht16_nvfp4_1term_bf16(
+                                (const __nv_bfloat16*)eng->d_sh_gate, (const __nv_bfloat16*)eng->d_sh_up,
+                                sh_d_act.x_q_hi, sh_d_act.x_sf_1t_T, sh_d_act.x_scale2,
+                                T, FF, eng->dense_rht_seed, eng->aux_stream, /*discard_inputs_l2=*/true) &&
+                            launch_dense_rht_nvfp4_prefill_1term_prequant(
+                                sh_d_act.x_q_hi, sh_d_act.x_sf_1t_T, sh_d_act.x_scale2,
+                                rht_sh_d_pf->w_data, rht_sh_d_pf->w_scale, rht_sh_d_pf->w_sf_T, rht_sh_d_pf->global_scale,
+                                (__nv_bfloat16*)eng->d_lt_raw_f32, T, E, FF, nullptr, eng->d_nvfp4_bm_done,
+                                /*discard_x_l2=*/true, 0u, eng->aux_stream)) {
+                            sh_mode      = 1;
+                            sh_out_ptr   = eng->d_lt_raw_f32;
+                            sh_w_scales  = nullptr;
+                            sh_x_scales  = nullptr;
+                            sh_mid_ok    = true;
+                            sh_down_done = true;
+                        }
+                    }
+                    if (!sh_down_done) {
+                        launch_swiglu_scale_quant_fp8(
+                            true, true, eng->d_x_fp8, eng->d_lt_x_scale,
+                            eng->d_sh_gate, nullptr, eng->d_sh_up, nullptr, nullptr, T, Tp_moe, FF, eng->aux_stream);
+                        CUDA_CHECK(cudaGetLastError());
+                        sh_mid_ok = true;
+                    }
                 }
             }
         }
@@ -5183,7 +5301,7 @@ static bool run_moe_block(
             CUDA_CHECK(cudaGetLastError());
             sh_mid_ok = true;
         }
-        if (sh_mid_ok) {
+        if (sh_mid_ok && !sh_down_done) {
             if (run_w4a8_or_fp8_matmul_raw(eng, moe.shared_down, eng->d_x_fp8, E, Tp_moe, FF, eng->d_lt_w_row_scale, &sh_w_scales, &d_bf16, nullptr, eng->aux_stream)) {
                 sh_mode = d_bf16 ? 1 : 2;
                 sh_out_ptr = eng->d_lt_raw_f32;
@@ -5342,7 +5460,8 @@ static bool run_moe_block(
         bool g_bf16 = false, u_bf16 = false, d_bf16 = false;
         const float* g_wsc = nullptr;
         const float* u_wsc = nullptr;
-        bool sh_mid_ok = false;
+        bool sh_mid_ok    = false;
+        bool sh_down_done = false;
         if (rht_sh_g_pf != nullptr && rht_sh_u_pf != nullptr) {
             Nvfp4Act1TermView sh_act{};
             if (make_dense_act_1term_view(eng, T, E, sh_act)) {
@@ -5354,17 +5473,39 @@ static bool run_moe_block(
                         sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2,
                         rht_sh_g_pf->w_data, rht_sh_g_pf->w_scale, rht_sh_g_pf->w_sf_T, rht_sh_g_pf->global_scale,
                         (__nv_bfloat16*)eng->d_sh_gate, T, FF, E, nullptr, eng->d_nvfp4_bm_done,
-                        /*discard_x_l2=*/false, 128u, eng->stream) &&
+                        /*discard_x_l2=*/false, 0u, eng->stream) &&
                     launch_dense_rht_nvfp4_prefill_1term_prequant(
                         sh_act.x_q_hi, sh_act.x_sf_1t_T, sh_act.x_scale2,
                         rht_sh_u_pf->w_data, rht_sh_u_pf->w_scale, rht_sh_u_pf->w_sf_T, rht_sh_u_pf->global_scale,
                         (__nv_bfloat16*)eng->d_sh_up, T, FF, E, nullptr, eng->d_nvfp4_bm_done,
-                        /*discard_x_l2=*/true, 128u, eng->stream)) {
-                    launch_swiglu_scale_quant_fp8(
-                        true, true, eng->d_x_fp8, eng->d_lt_x_scale,
-                        eng->d_sh_gate, nullptr, eng->d_sh_up, nullptr, nullptr, T, Tp_moe, FF, eng->stream);
-                    CUDA_CHECK(cudaGetLastError());
-                    sh_mid_ok = true;
+                        /*discard_x_l2=*/true, 0u, eng->stream)) {
+                    if (rht_sh_d_pf != nullptr) {
+                        Nvfp4Act1TermView sh_d_act{};
+                        if (make_dense_act_1term_view(eng, T, FF, sh_d_act) &&
+                            launch_swiglu_rht16_nvfp4_1term_bf16(
+                                (const __nv_bfloat16*)eng->d_sh_gate, (const __nv_bfloat16*)eng->d_sh_up,
+                                sh_d_act.x_q_hi, sh_d_act.x_sf_1t_T, sh_d_act.x_scale2,
+                                T, FF, eng->dense_rht_seed, eng->stream, /*discard_inputs_l2=*/true) &&
+                            launch_dense_rht_nvfp4_prefill_1term_prequant(
+                                sh_d_act.x_q_hi, sh_d_act.x_sf_1t_T, sh_d_act.x_scale2,
+                                rht_sh_d_pf->w_data, rht_sh_d_pf->w_scale, rht_sh_d_pf->w_sf_T, rht_sh_d_pf->global_scale,
+                                (__nv_bfloat16*)eng->d_lt_raw_f32, T, E, FF, nullptr, eng->d_nvfp4_bm_done,
+                                /*discard_x_l2=*/true, 0u, eng->stream)) {
+                            sh_mode      = 1;
+                            sh_out_ptr   = eng->d_lt_raw_f32;
+                            sh_w_scales  = nullptr;
+                            sh_x_scales  = nullptr;
+                            sh_mid_ok    = true;
+                            sh_down_done = true;
+                        }
+                    }
+                    if (!sh_down_done) {
+                        launch_swiglu_scale_quant_fp8(
+                            true, true, eng->d_x_fp8, eng->d_lt_x_scale,
+                            eng->d_sh_gate, nullptr, eng->d_sh_up, nullptr, nullptr, T, Tp_moe, FF, eng->stream);
+                        CUDA_CHECK(cudaGetLastError());
+                        sh_mid_ok = true;
+                    }
                 }
             }
         }
@@ -5389,7 +5530,7 @@ static bool run_moe_block(
             CUDA_CHECK(cudaGetLastError());
             sh_mid_ok = true;
         }
-        if (sh_mid_ok) {
+        if (sh_mid_ok && !sh_down_done) {
             if (run_w4a8_or_fp8_matmul_raw(eng, moe.shared_down, eng->d_x_fp8, E, Tp_moe, FF, eng->d_lt_w_row_scale, &sh_w_scales, &d_bf16)) {
                 sh_mode = d_bf16 ? 1 : 2;
                 sh_out_ptr = eng->d_lt_raw_f32;
@@ -6849,25 +6990,29 @@ static bool run_gdn_block_ragged(
     const bool allow_dense_w4a4 = (eng->opts.prefill_mode == 0u);
     const bool ab_bf16_safe = (gdn.in_proj_a.dtype == Q4GB10_DTYPE_BF16 && !gdn.in_proj_a.diag_scale &&
                                gdn.in_proj_b.dtype == Q4GB10_DTYPE_BF16 && !gdn.in_proj_b.diag_scale);
+    const bool is_trunk_gdn = (il < eng->layers.size() && &gdn == &eng->layers[il].gdn);
+    const DenseRhtWeightPtrs* rht_o_pf =
+        (is_trunk_gdn && out_blk_mode && out_blk_w_scales && !gdn.out_proj.diag_scale && v_dim == 4096u)
+        ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_GDN_OUT, T, E, v_dim) : nullptr;
     const bool gdn_o_nvfp4_strip =
         (allow_dense_w4a4 && gdn.out_proj.dtype == Q4GB10_DTYPE_NVFP4 &&
          Tp128_out <= eng->Tp_cap && (E & 127u) == 0u);
+    const bool gdn_o_rht_1term_strip = (!gdn_o_nvfp4_strip && rht_o_pf != nullptr);
     const bool gdn_o_nvfp4_2term_strip =
-        (!gdn_o_nvfp4_strip && v_dim == 4096u &&
+        (!gdn_o_nvfp4_strip && !gdn_o_rht_1term_strip && v_dim == 4096u &&
          can_use_core_nvfp4_dense(eng, gdn.out_proj, T, E, v_dim));
     const bool gdn_o_fp8_strip =
-        (!gdn_o_nvfp4_strip && !gdn_o_nvfp4_2term_strip && mixed_fp8_ready &&
+        (!gdn_o_nvfp4_strip && !gdn_o_rht_1term_strip && !gdn_o_nvfp4_2term_strip && mixed_fp8_ready &&
          (gdn.out_proj.dtype == Q4GB10_DTYPE_FP8_ROW || gdn.out_proj.dtype == Q4GB10_DTYPE_NVFP4));
     const bool want_gdn_l2_strip =
         (fuse_gdn_fp8_prefill && use_wy_tc && ab_bf16_safe &&
          (plan.n_seqs == 1u || min_seq_len >= 128u || (max_seq_len >= 256u && T >= 256u)) &&
          out_blk_mode && out_blk_w_scales && !gdn.out_proj.diag_scale &&
-         (gdn_o_nvfp4_strip || gdn_o_nvfp4_2term_strip || gdn_o_fp8_strip) && v_dim == 4096u &&
+         (gdn_o_nvfp4_strip || gdn_o_rht_1term_strip || gdn_o_nvfp4_2term_strip || gdn_o_fp8_strip) && v_dim == 4096u &&
          eng->d_up != nullptr && wy_s_need_b <= (uint64_t)eng->T_cap * eng->cfg.hc_dim() * sizeof(float));
 
     bool gdn_ab_done = false;
     if (fuse_gdn_fp8_prefill) {
-        const bool is_trunk_gdn = (il < eng->layers.size() && &gdn == &eng->layers[il].gdn);
         const DenseRhtWeightPtrs* rht_z_pf   = is_trunk_gdn ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_GDN_Z,   T, v_dim,    E) : nullptr;
         const DenseRhtWeightPtrs* rht_qkv_pf = is_trunk_gdn ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_GDN_QKV, T, conv_dim, E) : nullptr;
         const bool gdn_z_core_2term = can_use_core_nvfp4_dense(eng, gdn.in_proj_z, T, v_dim, E);
@@ -6899,7 +7044,7 @@ static bool run_gdn_block_ragged(
                         rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
                         rht_z_pf->w_data, rht_z_pf->w_scale, rht_z_pf->w_sf_T, rht_z_pf->global_scale,
                         (__nv_bfloat16*)eng->d_z, T, v_dim, E, nullptr, eng->d_nvfp4_bm_done,
-                        /*discard_x_l2=*/(rht_qkv_pf == nullptr), 128u, eng->stream)) {
+                        /*discard_x_l2=*/(rht_qkv_pf == nullptr), 0u, eng->stream)) {
                     gdn_z_is_bf16 = true;
                     z_w_scales    = nullptr;
                     z_done        = true;
@@ -6909,7 +7054,7 @@ static bool run_gdn_block_ragged(
                         rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
                         rht_qkv_pf->w_data, rht_qkv_pf->w_scale, rht_qkv_pf->w_sf_T, rht_qkv_pf->global_scale,
                         (__nv_bfloat16*)eng->d_lt_raw_f32, T, conv_dim, E, nullptr, eng->d_nvfp4_bm_done,
-                        /*discard_x_l2=*/true, 128u, eng->stream)) {
+                        /*discard_x_l2=*/true, 0u, eng->stream)) {
                     qkv_bf16     = true;
                     qkv_w_scales = nullptr;
                     qkv_done     = true;
@@ -7049,7 +7194,7 @@ static bool run_gdn_block_ragged(
         const bool gdn_o_use_1term = gdn_o_nvfp4_2term_strip && dense_1term_layer_ok(il);
         Nvfp4Act2TermView o_act_2t{};
         Nvfp4Act1TermView o_act_1t{};
-        if (gdn_o_use_1term) {
+        if (gdn_o_rht_1term_strip || gdn_o_use_1term) {
             if (!make_dense_act_1term_view(eng, T, v_dim, o_act_1t)) return false;
         } else if (gdn_o_nvfp4_2term_strip) {
             if (!make_dense_act_2term_view(eng, T, v_dim, o_act_2t)) return false;
@@ -7087,7 +7232,16 @@ static bool run_gdn_block_ragged(
                     eng->d_gb + (uint64_t)(seq.tok_offset + t0) * Hv,
                     gdn.neg_exp_A_log, gdn.dt_bias,
                     d_gram, d_W, d_U0, d_QK_dec, d_G, st_ch, st_T, Hk, Hv, gdn.vhead_tiled, eng->stream);
-                if (gdn_o_use_1term) {
+                if (gdn_o_rht_1term_strip) {
+                    if (!launch_gdn_out_norm_gate_rht16_nvfp4_1term_strip(
+                            gdn_z_is_bf16,
+                            o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2, T,
+                            lin_o_strip, eng->d_z,
+                            z_w_scales, z_x_sc, gdn.norm, seq.tok_offset + t0, st_T,
+                            eng->cfg.rms_norm_eps, eng->dense_rht_seed, eng->stream)) {
+                        return false;
+                    }
+                } else if (gdn_o_use_1term) {
                     if (!launch_gdn_out_norm_gate_quant_nvfp4_1term_strip(
                             gdn_z_is_bf16,
                             o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
@@ -7123,7 +7277,7 @@ static bool run_gdn_block_ragged(
                     wy_state_ptr, eng->lin_state_stride, eng->stream);
             }
         }
-        if (gdn_o_nvfp4_2term_strip) {
+        if (gdn_o_rht_1term_strip || gdn_o_nvfp4_2term_strip) {
             /* Native SM121 Early-TMA handles exact M=T natively (no row padding needed!) */
         } else if (gdn_o_nvfp4_strip) {
             if (Tp128_out > T) {
@@ -7136,7 +7290,18 @@ static bool run_gdn_block_ragged(
         }
         CUDA_CHECK(cudaGetLastError());
         bool o_bf16 = false;
-        if (gdn_o_use_1term) {
+        if (gdn_o_rht_1term_strip) {
+            if (!launch_dense_rht_nvfp4_prefill_1term_prequant(
+                    o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
+                    rht_o_pf->w_data, rht_o_pf->w_scale, rht_o_pf->w_sf_T, rht_o_pf->global_scale,
+                    (__nv_bfloat16*)eng->d_lt_raw_f32, T, E, v_dim, nullptr, eng->d_nvfp4_bm_done,
+                    /*discard_x_l2=*/true, 0u, eng->stream)) {
+                return false;
+            }
+            *out_blk_mode = 2;
+            *out_blk_w_scales = nullptr;
+            return true;
+        } else if (gdn_o_use_1term) {
             if (!run_core_nvfp4_dense_prequant_1term(
                     eng, gdn.out_proj, o_act_1t, (__nv_bfloat16*)eng->d_lt_raw_f32, E, v_dim, true)) {
                 return false;
@@ -7237,6 +7402,26 @@ static bool run_gdn_block_ragged(
 
     if (gdn_z_raw_done) {
         const uint32_t Tp128 = (uint32_t)q4gb10_align_up(T, 128ull);
+        if (rht_o_pf != nullptr) {
+            Nvfp4Act1TermView o_act_1t{};
+            const float* z_x_sc = z_w_scales ? gdn_in_x_sc : nullptr;
+            if (make_dense_act_1term_view(eng, T, v_dim, o_act_1t) &&
+                launch_gdn_out_norm_gate_rht16_nvfp4_1term(
+                    gdn_z_is_bf16, lin_o_is_f16,
+                    o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2, T,
+                    eng->d_lin_o, eng->d_z,
+                    z_w_scales, z_x_sc, gdn.norm, T, eng->cfg.rms_norm_eps,
+                    eng->dense_rht_seed, eng->stream) &&
+                launch_dense_rht_nvfp4_prefill_1term_prequant(
+                    o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
+                    rht_o_pf->w_data, rht_o_pf->w_scale, rht_o_pf->w_sf_T, rht_o_pf->global_scale,
+                    (__nv_bfloat16*)eng->d_lt_raw_f32, T, E, v_dim, nullptr, eng->d_nvfp4_bm_done,
+                    /*discard_x_l2=*/true, 0u, eng->stream)) {
+                *out_blk_mode = 2;
+                *out_blk_w_scales = nullptr; /* Final-scaled BF16 output! */
+                return true;
+            }
+        }
         if (out_blk_mode && out_blk_w_scales && v_dim == 4096u &&
             can_use_core_nvfp4_dense(eng, gdn.out_proj, T, E, v_dim)) {
             if (dense_1term_layer_ok(il)) {
@@ -7390,7 +7575,7 @@ static bool run_qsa_block_ragged(
                     rht_act.x_q_hi, rht_act.x_sf_1t_T, rht_act.x_scale2,
                     rht_q_pf->w_data, rht_q_pf->w_scale, rht_q_pf->w_sf_T, rht_q_pf->global_scale,
                     (__nv_bfloat16*)eng->d_qg, T, 2u * H * D, E, nullptr, eng->d_nvfp4_bm_done,
-                    /*discard_x_l2=*/true, 128u, eng->stream)) {
+                    /*discard_x_l2=*/true, 0u, eng->stream)) {
                 q_raw_bf16  = true;
                 q_w_scales  = nullptr;
                 q_x_scales  = nullptr;
@@ -7713,6 +7898,25 @@ static bool run_qsa_block_ragged(
     /* 4. Packed O-proj ONCE across all T_tot tokens! */
     if (q_raw_done) {
         const uint32_t Tp128 = (uint32_t)q4gb10_align_up(T, 128ull);
+        const DenseRhtWeightPtrs* rht_o_pf =
+            (is_trunk_qsa && !qsa.o_proj.diag_scale)
+            ? dense_rht_prefill_ptr(eng, il, DENSE_RHT_QSA_O, T, E, H * D) : nullptr;
+        if (rht_o_pf != nullptr) {
+            Nvfp4Act1TermView o_act_1t{};
+            if (make_dense_act_1term_view(eng, T, H * D, o_act_1t) &&
+                launch_rht16_f16_to_nvfp4_1term(
+                    (const __half*)eng->d_attn_o, o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
+                    T, H * D, eng->dense_rht_seed, eng->stream) &&
+                launch_dense_rht_nvfp4_prefill_1term_prequant(
+                    o_act_1t.x_q_hi, o_act_1t.x_sf_1t_T, o_act_1t.x_scale2,
+                    rht_o_pf->w_data, rht_o_pf->w_scale, rht_o_pf->w_sf_T, rht_o_pf->global_scale,
+                    (__nv_bfloat16*)eng->d_lt_raw_f32, T, E, H * D, nullptr, eng->d_nvfp4_bm_done,
+                    /*discard_x_l2=*/true, 0u, eng->stream)) {
+                *out_blk_mode = 2;
+                *out_blk_w_scales = nullptr; /* Final-scaled BF16 output! */
+                return true;
+            }
+        }
         if (can_use_core_nvfp4_dense(eng, qsa.o_proj, T, E, H * D)) {
             if (dense_1term_layer_ok(il)) {
                 Nvfp4Act1TermView o_act_1t{};
@@ -10308,15 +10512,15 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
     if (!dev_alloc(eng, &eng->d_moe_counts,       c.num_experts, true)) return false;
     if (!dev_alloc(eng, &eng->d_moe_active_exp,   c.num_experts, true)) return false;
     if (!dev_alloc(eng, &eng->d_moe_active_off,   std::max<uint32_t>(c.num_experts + 1u, 2048u), true)) return false;
-    if (!dev_alloc(eng, &eng->d_moe_active_flats, (uint64_t)MAX_BATCH_SESSIONS * max_ns, true)) return false;
+    if (!dev_alloc(eng, &eng->d_moe_active_flats, (uint64_t)Qwen4Engine::MOE_INT3_MAX_BATCH_T * max_ns, true)) return false;
     if (!dev_alloc(eng, &eng->d_moe_n_active,     1ull, true)) return false;
     if (eng->use_moe_int3 && (c.hidden_size & 127u) == 0u) {
-        if (!dev_alloc(eng, &eng->d_moe_x_rot_f16, (uint64_t)MAX_BATCH_SESSIONS * c.hidden_size, true)) return false;
-        if (!dev_alloc(eng, &eng->d_moe_x_gsum128, (uint64_t)MAX_BATCH_SESSIONS * (c.hidden_size / 128u), true)) return false;
+        if (!dev_alloc(eng, &eng->d_moe_x_rot_f16, (uint64_t)Qwen4Engine::MOE_INT3_MAX_BATCH_T * c.hidden_size, true)) return false;
+        if (!dev_alloc(eng, &eng->d_moe_x_gsum128, (uint64_t)Qwen4Engine::MOE_INT3_MAX_BATCH_T * (c.hidden_size / 128u), true)) return false;
     }
     if (eng->use_moe_int3_down && (c.moe_ff & 127u) == 0u) {
-        if (!dev_alloc(eng, &eng->d_moe_mid_rot_f16, (uint64_t)MAX_BATCH_SESSIONS * 16ull * c.moe_ff, true)) return false;
-        if (!dev_alloc(eng, &eng->d_moe_mid_gsum128, (uint64_t)MAX_BATCH_SESSIONS * 16ull * (c.moe_ff / 128u), true)) return false;
+        if (!dev_alloc(eng, &eng->d_moe_mid_rot_f16, (uint64_t)Qwen4Engine::MOE_INT3_MAX_BATCH_T * 16ull * c.moe_ff, true)) return false;
+        if (!dev_alloc(eng, &eng->d_moe_mid_gsum128, (uint64_t)Qwen4Engine::MOE_INT3_MAX_BATCH_T * 16ull * (c.moe_ff / 128u), true)) return false;
     }
     if (eng->use_dense_rht) {
         if (!dev_alloc(eng, &eng->d_dense_rht_x, (uint64_t)MAX_BATCH_SESSIONS * 8192ull, true)) return false;
@@ -10428,10 +10632,11 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         std::vector<DenseRhtWsfItem> rht_items;
         size_t total_rht_wsf_b = 0u;
         for (size_t il = 0u; il < eng->dense_rht_weights.size(); ++il) {
-            if (il < eng->dense_rht_prefill_min_layer || il > eng->dense_rht_prefill_max_layer) continue;
+            if (il > eng->dense_rht_prefill_max_layer) continue;
             for (uint32_t pk = static_cast<uint32_t>(DENSE_RHT_GDN_QKV);
                  pk <= static_cast<uint32_t>(DENSE_RHT_HC_MLP_UP); ++pk) {
                 if ((eng->dense_rht_prefill_mask & dense_rht_kind_bit(pk)) == 0u) continue;
+                if (il < eng->dense_rht_prefill_min_layer_kind[pk]) continue;
                 DenseRhtWeightPtrs& w = eng->dense_rht_weights[il][pk];
                 if (!w.ready || (w.N & 127u) != 0u || (w.K & 127u) != 0u) continue;
                 const size_t b = static_cast<size_t>(q4gb10_align_up(dense_rht_nvfp4_wsf_T_bytes(w.N, w.K), 256ull));
@@ -12461,10 +12666,10 @@ static bool open_and_queue_moe_int3_gu(Qwen4Engine* eng,
         const long v = strtol(el_env, nullptr, 10);
         if (v > (long)first_layer && (uint32_t)v <= hdr.num_layers) end_layer = (uint32_t)v;
     }
-    uint32_t max_t = MAX_BATCH_SESSIONS;
+    uint32_t max_t = Qwen4Engine::MOE_INT3_MAX_BATCH_T;
     if (const char* mt_env = std::getenv("SPARKLES_MOE_INT3_MAX_T"); mt_env && *mt_env) {
         const long v = strtol(mt_env, nullptr, 10);
-        if (v >= 0 && v <= (long)MAX_BATCH_SESSIONS) max_t = (uint32_t)v;
+        if (v >= 0 && v <= (long)Qwen4Engine::MOE_INT3_MAX_BATCH_T) max_t = (uint32_t)v;
     }
     const uint32_t loaded_layers = end_layer - first_layer;
     const uint64_t read_offset   = hdr.data_offset + static_cast<uint64_t>(first_layer) * layer_bytes;
@@ -12540,10 +12745,10 @@ static bool open_and_queue_moe_int3_down(Qwen4Engine* eng,
         const long v = strtol(el_env, nullptr, 10);
         if (v >= (long)first_layer && v <= (long)hdr.end_layer) end_layer = (uint32_t)v;
     }
-    uint32_t max_t = MAX_BATCH_SESSIONS;
+    uint32_t max_t = Qwen4Engine::MOE_INT3_MAX_BATCH_T;
     if (const char* mt_env = std::getenv("SPARKLES_MOE_INT3_DOWN_MAX_T"); mt_env && *mt_env) {
         const long v = strtol(mt_env, nullptr, 10);
-        if (v >= 0 && v <= (long)MAX_BATCH_SESSIONS) max_t = (uint32_t)v;
+        if (v >= 0 && v <= (long)Qwen4Engine::MOE_INT3_MAX_BATCH_T) max_t = (uint32_t)v;
     }
     const uint64_t layer_bytes   = moe_int3_down_layer_bytes(hdr);
     const uint32_t loaded_layers = end_layer - first_layer + 1u;
@@ -12618,9 +12823,9 @@ static bool open_and_queue_dense_rht_nvfp4(Qwen4Engine* eng,
         }
     }
 
-    /* Locked Sprint 32E defaults (overridable via env):
+    /* Locked Sprint 33E defaults (overridable via env):
      *   DECODE_MASK:       0xFE1 = gdn_qkv | sh_gate/up/down | hc_attn/mlp_down/up (L2..L38, uniform across all T<=32)
-     *   PREFILL_MASK:      0x003 = gdn_qkv | gdn_z (shared single WHT-16 1-term quantizer, L10..L38 = 22/28 GDN layers) */
+     *   PREFILL_MASK:      0x003 = gdn_qkv | gdn_z (L10..L38, auto-BN=256 at N>=8192 & M>=3072; Pareto-locked: +6.0% 32K cold, 32K NLL 0.6173) */
     uint32_t decode_mask  = 0xFE1u;
     uint32_t prefill_mask = 0x003u;
     uint32_t prefill_min_l = 10u;
@@ -12632,8 +12837,10 @@ static bool open_and_queue_dense_rht_nvfp4(Qwen4Engine* eng,
     if (const char* pm = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MASK"); pm && *pm) {
         prefill_mask = static_cast<uint32_t>(strtoul(pm, nullptr, 0)) & 0xFFFu;
     }
+    bool has_global_min_l = false;
     if (const char* pml = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_LAYER"); pml && *pml) {
         prefill_min_l = static_cast<uint32_t>(strtoul(pml, nullptr, 10));
+        has_global_min_l = true;
     }
     if (const char* px = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MAX_LAYER"); px && *px) {
         prefill_max_l = static_cast<uint32_t>(strtoul(px, nullptr, 10));
@@ -12642,6 +12849,46 @@ static bool open_and_queue_dense_rht_nvfp4(Qwen4Engine* eng,
         hc_max_t = static_cast<uint32_t>(strtoul(hmt, nullptr, 10));
     }
     eng->dense_rht_prefill_min_layer = prefill_min_l;
+    eng->dense_rht_prefill_min_layer_kind.fill(prefill_min_l);
+    if (!has_global_min_l) {
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_QKV] = prefill_min_l;
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_Z]   = prefill_min_l;
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_OUT] = prefill_min_l;
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_QSA_Q]   = std::max<uint32_t>(prefill_min_l, 11u);
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_QSA_O]   = std::max<uint32_t>(prefill_min_l, 11u);
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_GATE] = prefill_min_l;
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_UP]   = prefill_min_l;
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_DOWN] = prefill_min_l;
+    }
+    if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_GDN"); v && *v) {
+        const uint32_t ml = static_cast<uint32_t>(strtoul(v, nullptr, 10));
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_QKV] = ml;
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_Z]   = ml;
+    }
+    if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_QSA"); v && *v) {
+        const uint32_t ml = static_cast<uint32_t>(strtoul(v, nullptr, 10));
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_QSA_Q] = ml;
+    }
+    if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_SH"); v && *v) {
+        const uint32_t ml = static_cast<uint32_t>(strtoul(v, nullptr, 10));
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_GATE] = ml;
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_UP]   = ml;
+    }
+    if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_OUT"); v && *v) {
+        const uint32_t ml = static_cast<uint32_t>(strtoul(v, nullptr, 10));
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_OUT] = ml;
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_QSA_O]   = ml;
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_DOWN] = ml;
+    }
+    if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_GDN_OUT"); v && *v) {
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_OUT] = static_cast<uint32_t>(strtoul(v, nullptr, 10));
+    }
+    if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_QSA_O"); v && *v) {
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_QSA_O] = static_cast<uint32_t>(strtoul(v, nullptr, 10));
+    }
+    if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_SH_DOWN"); v && *v) {
+        eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_DOWN] = static_cast<uint32_t>(strtoul(v, nullptr, 10));
+    }
     eng->dense_rht_prefill_max_layer = prefill_max_l;
     eng->dense_rht_hc_max_t          = hc_max_t;
 
@@ -14763,8 +15010,9 @@ bool qwen4_engine_generate(Qwen4Engine* eng,
     const uint32_t K = use_mtp ? std::min(eng->opts.mtp_depth, eng->allocated_mtp_depth) : 0u;
     const uint32_t df_cfg_draft = use_dspark16 ? dspark16_config(eng->dspark16).num_draft()
                                 : (use_dflash2 ? dflash2_config(eng->dflash2).num_draft() : DFLASH2_MAX_DRAFT);
-    const uint32_t df_max_draft = (eng->opts.dflash2_max_draft > 0u && eng->opts.dflash2_max_draft < df_cfg_draft)
-                                  ? eng->opts.dflash2_max_draft : df_cfg_draft;
+    const uint32_t df_max_draft_raw = (eng->opts.dflash2_max_draft > 0u && eng->opts.dflash2_max_draft < df_cfg_draft)
+                                      ? eng->opts.dflash2_max_draft : df_cfg_draft;
+    const uint32_t df_max_draft = std::min<uint32_t>(df_max_draft_raw, DFLASH2_MAX_BATCH_W - 1u);
     const uint32_t df_ring_slots = use_dspark16 ? dspark16_config(eng->dspark16).ring_slots(eng->opts.max_ctx)
                                  : (use_dflash2 ? dflash2_config(eng->dflash2).ring_slots(eng->opts.max_ctx) : 0u);
     const uint32_t df_keep_from = ((use_dflash2 || use_dspark16) && P > df_ring_slots) ? (P - df_ring_slots) : 0u;
@@ -17063,8 +17311,9 @@ bool qwen4_engine_generate_batch(Qwen4Engine* eng,
     const bool use_batch_mtp = (!use_batch_df_loop && eng->batch_mtp_ready && eng->opts.mtp_depth > 0u &&
                                 is_greedy && B <= eng->mtp_batch_cap);
     const uint32_t df_cfg_draft = use_batch_dflash2 ? dflash2_config(eng->dflash2).num_draft() : DFLASH2_MAX_DRAFT;
-    const uint32_t df_max_draft = (eng->opts.dflash2_max_draft > 0u && eng->opts.dflash2_max_draft < df_cfg_draft)
-                                  ? eng->opts.dflash2_max_draft : df_cfg_draft;
+    const uint32_t df_max_draft_raw = (eng->opts.dflash2_max_draft > 0u && eng->opts.dflash2_max_draft < df_cfg_draft)
+                                      ? eng->opts.dflash2_max_draft : df_cfg_draft;
+    const uint32_t df_max_draft = std::min<uint32_t>(df_max_draft_raw, DFLASH2_MAX_BATCH_W - 1u);
     const uint32_t max_kd_for_b = (B > 0u && (MAX_BATCH_SESSIONS / B) > 1u)
         ? std::min<uint32_t>(DFLASH2_MAX_BATCH_DRAFT, (MAX_BATCH_SESSIONS / B) - 1u)
         : DFLASH2_MAX_DRAFT;
