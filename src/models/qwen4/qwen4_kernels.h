@@ -564,6 +564,13 @@ void launch_ple_conv(
     const float* conv1d_w, uint32_t T, uint32_t hc_dim, uint32_t conv_k, uint32_t dilation,
     float* h0, float* h1, float* h2, cudaStream_t stream);
 
+bool launch_ple_gate_conv_fused_prefill(
+    float* R_buf, float* ple_hist, float* scratch_scalars,
+    const float* ple_key, const float* ple_val,
+    const float* norm_key, const float* norm_query, const float* norm_conv,
+    const float* conv1d_w, uint32_t E, uint32_t hc, uint32_t T,
+    uint32_t conv_k, uint32_t dilation, float eps, cudaStream_t stream);
+
 void launch_ple_hash_gather_batch_decode(
     bool is_fp8, float* ple_emb, int32_t* ple_prev,
     const void* ple_table, const __half* ple_scales, const BatchDecodeControl* bctrl,
@@ -972,6 +979,44 @@ bool launch_qsa_attention_batch_verify_k1(
     const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
     const uint32_t* d_union_packed, const uint32_t* d_union_cnt,
     uint32_t H, uint32_t Hkv, uint32_t D, uint32_t B, uint32_t K1,
+    const BatchDecodeControl* bctrl0, uint32_t ratio, uint32_t union_stride,
+    uint32_t splits, float scale,
+    uint64_t kv_stride_b, uint64_t kv_scale_stride, cudaStream_t stream,
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u,
+    bool kv_nvfp4 = false, const uint8_t* k_bscale = nullptr, const uint8_t* v_bscale = nullptr, uint64_t kv_bscale_stride = 0ull);
+
+/* Sprint 34B: Batched W*B & c1-Tree QSA Verify Fusion (1x block_key & 1x KV DRAM stream for W <= 8) */
+void launch_qsa_idx_score_batch_verify(
+    bool idx_fp8, float* d_idx_scores, const float* d_iqn,
+    const void* block_key, const float* block_key_scale, const BatchDecodeControl* bctrl0,
+    uint32_t score_blocks, uint32_t B, uint32_t W, uint32_t n_block_cap,
+    uint32_t Hi, uint32_t Di, uint32_t ratio, uint32_t k_blocks,
+    uint64_t bk_stride_b, uint64_t bk_scale_stride, cudaStream_t stream,
+    const int32_t* page_tables = nullptr, uint32_t page_table_stride = 0u,
+    bool tree_single_session = false);
+
+void launch_qsa_idx_select_expand_batch_verify(
+    int32_t* d_sel_tokens, uint32_t* d_n_sel, uint32_t* d_is_sparse,
+    const float* d_idx_scores, uint32_t B, uint32_t W,
+    uint32_t n_block_cap, uint32_t k_blocks, uint32_t ratio,
+    const BatchDecodeControl* bctrl0, uint32_t sel_stride, cudaStream_t stream,
+    bool tree_single_session = false);
+
+void launch_qsa_idx_select_union_batch_verify(
+    uint32_t* d_union_packed, uint32_t* d_union_cnt,
+    int32_t* d_sel_blocks, uint32_t* d_is_sparse,
+    const float* d_idx_scores,
+    const BatchDecodeControl* bctrl0,
+    uint32_t B, uint32_t W, uint32_t n_block_cap,
+    uint32_t k_blocks, uint32_t ratio, uint32_t union_stride,
+    cudaStream_t stream);
+
+bool launch_qsa_attention_batch_verify(
+    bool kv_fp8, float* d_attn_o, float* d_attn_part,
+    const float* d_q, const float* d_gate,
+    const void* k_cache, const void* v_cache, const float* k_scale, const float* v_scale,
+    const uint32_t* d_union_packed, const uint32_t* d_union_cnt,
+    uint32_t H, uint32_t Hkv, uint32_t D, uint32_t B, uint32_t W,
     const BatchDecodeControl* bctrl0, uint32_t ratio, uint32_t union_stride,
     uint32_t splits, float scale,
     uint64_t kv_stride_b, uint64_t kv_scale_stride, cudaStream_t stream,

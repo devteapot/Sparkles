@@ -17,48 +17,59 @@ namespace qwen4 {
 namespace nv4 = sparkles::sm121::nvfp4_prefill;
 using namespace sparkles::sm121;
 
-/* Host-side registry mapping internal d_acc_f32 scratch pointers (when skip_bf16_cast=true)
- * to their exact (M, band_H) band-major layout so stripped HC reducers (part_t0, st_T) index
+/* Host-side registry mapping internal d_acc_f32/d_acc_f16 scratch pointers (when skip_bf16_cast=true)
+ * to their exact (M, band_H, is_f16, inv_prescale) layout so stripped HC reducers (part_t0, st_T) index
  * [num_bands, M, band_H] with zero caller ABI changes in qwen4_engine.cu. */
 struct AccF32LayoutEntry {
-    const void* ptr    = nullptr;
-    uint32_t    M      = 0u;
-    uint32_t    band_H = 0u;
+    const void* ptr          = nullptr;
+    uint32_t    M            = 0u;
+    uint32_t    band_H       = 0u;
+    bool        is_f16       = false;
+    float       inv_prescale = 1.0f;
 };
 
 static std::mutex        g_acc_f32_layout_mu;
 static AccF32LayoutEntry g_acc_f32_layouts[16];
 static uint32_t          g_acc_f32_layout_next = 0u;
 
-static inline void register_acc_f32_layout(const void* ptr, uint32_t M, uint32_t band_H) {
+static inline void register_acc_f32_layout(
+    const void* ptr, uint32_t M, uint32_t band_H, bool is_f16 = false, float inv_prescale = 1.0f)
+{
     if (!ptr) return;
     std::lock_guard<std::mutex> lk(g_acc_f32_layout_mu);
     for (uint32_t i = 0u; i < 16u; ++i) {
         if (g_acc_f32_layouts[i].ptr == ptr) {
-            g_acc_f32_layouts[i].M      = M;
-            g_acc_f32_layouts[i].band_H = band_H;
+            g_acc_f32_layouts[i].M            = M;
+            g_acc_f32_layouts[i].band_H       = band_H;
+            g_acc_f32_layouts[i].is_f16       = is_f16;
+            g_acc_f32_layouts[i].inv_prescale = inv_prescale;
             return;
         }
     }
-    g_acc_f32_layouts[g_acc_f32_layout_next] = {ptr, M, band_H};
+    g_acc_f32_layouts[g_acc_f32_layout_next] = {ptr, M, band_H, is_f16, inv_prescale};
     g_acc_f32_layout_next = (g_acc_f32_layout_next + 1u) & 15u;
 }
 
-static inline void lookup_acc_f32_layout(const void* ptr, uint32_t fallback_M,
-                                         uint32_t& out_M, uint32_t& out_band_H)
+static inline void lookup_acc_f32_layout(
+    const void* ptr, uint32_t fallback_M,
+    uint32_t& out_M, uint32_t& out_band_H, bool& out_is_f16, float& out_inv_prescale)
 {
     if (ptr) {
         std::lock_guard<std::mutex> lk(g_acc_f32_layout_mu);
         for (uint32_t i = 0u; i < 16u; ++i) {
             if (g_acc_f32_layouts[i].ptr == ptr) {
-                out_M      = g_acc_f32_layouts[i].M;
-                out_band_H = g_acc_f32_layouts[i].band_H;
+                out_M            = g_acc_f32_layouts[i].M;
+                out_band_H       = g_acc_f32_layouts[i].band_H;
+                out_is_f16       = g_acc_f32_layouts[i].is_f16;
+                out_inv_prescale = g_acc_f32_layouts[i].inv_prescale;
                 return;
             }
         }
     }
-    out_M      = fallback_M;
-    out_band_H = 0u;
+    out_M            = fallback_M;
+    out_band_H       = 0u;
+    out_is_f16       = false;
+    out_inv_prescale = 1.0f;
 }
 
 /* ============================================================================
@@ -604,7 +615,8 @@ static __global__ void __launch_bounds__(256, 2) k_gdn_out_norm_gate_quant_nvfp4
  * 2. Fused BF16 Routed-MoE Output + Shared Expert + HC Combine (+ Next Attn-HC)
  * ============================================================================ */
 
-template <int SH_MODE, bool R_BF16, bool MOE_IS_F32 = false>
+/* MOE_FMT: 0 = BF16 row-major, 1 = FP32 (row-major or band-major), 2 = Prescaled FP16 (row-major or band-major) */
+template <int SH_MODE, bool R_BF16, int MOE_FMT = 0>
 static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant_inject_prefill(
     void* __restrict__ R,
     uint8_t* __restrict__ x_fp8,
@@ -623,7 +635,8 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
     uint32_t part_t0,
     uint32_t moe_M,
     uint32_t moe_band_H,
-    bool moe_disc_l2)
+    bool moe_disc_l2,
+    float moe_inv_prescale = 1.0f)
 {
     const uint32_t t = blockIdx.x;
     if (t >= Tp) return;
@@ -663,7 +676,8 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
                                        : 0u;
     {
         float m0, m1, m2, m3;
-        if constexpr (MOE_IS_F32) {
+        if constexpr (MOE_FMT == 1) {
+            (void)moe_inv_prescale;
             const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
             uint64_t idx_f4 = m_tok * 512ull + tid;
             if (moe_band_H > 0u) {
@@ -679,9 +693,28 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
             m1 = __uint_as_float(mf.y);
             m2 = __uint_as_float(mf.z);
             m3 = __uint_as_float(mf.w);
+        } else if constexpr (MOE_FMT == 2) {
+            const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
+            uint64_t idx_h4 = m_tok * 512ull + tid;
+            if (moe_band_H > 0u) {
+                const uint32_t band_f4  = moe_band_H >> 2;
+                const uint32_t band     = (band_f4_shift > 0u) ? (tid >> band_f4_shift) : (tid / band_f4);
+                const uint32_t local_f4 = (band_f4_shift > 0u) ? (tid & (band_f4 - 1u)) : (tid - band * band_f4);
+                idx_h4 = (static_cast<uint64_t>(band) * static_cast<uint64_t>(moe_M) + m_tok) *
+                             static_cast<uint64_t>(band_f4) +
+                         static_cast<uint64_t>(local_f4);
+            }
+            const uint2 mh = ld_evict_first_u2(reinterpret_cast<const uint2*>(moe_out) + idx_h4, ef_pol);
+            const float2 ha = __half22float2(*reinterpret_cast<const __half2*>(&mh.x));
+            const float2 hb = __half22float2(*reinterpret_cast<const __half2*>(&mh.y));
+            m0 = ha.x * moe_inv_prescale;
+            m1 = ha.y * moe_inv_prescale;
+            m2 = hb.x * moe_inv_prescale;
+            m3 = hb.y * moe_inv_prescale;
         } else {
             (void)moe_M;
             (void)moe_band_H;
+            (void)moe_inv_prescale;
             const uint2 mb = ld_evict_first_u2(
                 reinterpret_cast<const uint2*>(moe_out) + static_cast<uint64_t>(part_t0 + t) * 512ull + tid, ef_pol);
             m0 = bf16x2_lo_f32(mb.x);
@@ -714,8 +747,8 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
     const float w_inj = 2.0f * moe_hc_fast_sigmoid_tanh(inj_buf[static_cast<uint64_t>(t) * 4u + s] * 0.25f);
     __syncthreads();
 
-    /* Discard CTA-private dead scratch moe_out (8 KiB F32 = 64 lines or 4 KiB BF16 = 32 lines) and sh_out. */
-    if constexpr (MOE_IS_F32) {
+    /* Discard CTA-private dead scratch moe_out (8 KiB F32 = 64 lines or 4 KiB F16/BF16 = 32 lines) and sh_out. */
+    if constexpr (MOE_FMT == 1) {
         if (moe_disc_l2 && tid < 64u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
             const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
             uint64_t byte_off = m_tok * 8192ull + static_cast<uint64_t>(tid) * 128ull;
@@ -725,6 +758,20 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
                 const uint32_t d_line     = (band_f4_shift >= 3u) ? (tid & (band_lines - 1u)) : (tid - d_band * band_lines);
                 byte_off = (static_cast<uint64_t>(d_band) * static_cast<uint64_t>(moe_M) + m_tok) *
                                (static_cast<uint64_t>(moe_band_H) << 2) +
+                           static_cast<uint64_t>(d_line) * 128ull;
+            }
+            l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + byte_off);
+        }
+    } else if constexpr (MOE_FMT == 2) {
+        if (moe_disc_l2 && tid < 32u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
+            const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
+            uint64_t byte_off = m_tok * 4096ull + static_cast<uint64_t>(tid) * 128ull;
+            if (moe_band_H > 0u) {
+                const uint32_t band_lines = moe_band_H >> 6;
+                const uint32_t d_band     = (band_f4_shift >= 4u) ? (tid >> (band_f4_shift - 4u)) : (tid / band_lines);
+                const uint32_t d_line     = (band_f4_shift >= 4u) ? (tid & (band_lines - 1u)) : (tid - d_band * band_lines);
+                byte_off = (static_cast<uint64_t>(d_band) * static_cast<uint64_t>(moe_M) + m_tok) *
+                               (static_cast<uint64_t>(moe_band_H) << 1) +
                            static_cast<uint64_t>(d_line) * 128ull;
             }
             l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + byte_off);
@@ -844,7 +891,7 @@ static __global__ void __launch_bounds__(512, 2) k_moe_bf16_reduce_hc_norm_quant
     moe_hc_st_evict_last_u4(reinterpret_cast<uint4*>(x_fp8 + static_cast<uint64_t>(t) * 8192ull) + (s * 128u + ltid), el_pol, make_uint4(q0, q1, q2, q3));
 }
 
-template <int SH_MODE, bool R_BF16, bool MOE_IS_F32 = false>
+template <int SH_MODE, bool R_BF16, int MOE_FMT = 0>
 static __global__ void __launch_bounds__(256) k_moe_bf16_reduce_hc_simple(
     void* __restrict__ R,
     const void* __restrict__ moe_out,
@@ -859,7 +906,8 @@ static __global__ void __launch_bounds__(256) k_moe_bf16_reduce_hc_simple(
     uint32_t part_t0,
     uint32_t moe_M,
     uint32_t moe_band_H,
-    bool moe_disc_l2)
+    bool moe_disc_l2,
+    float moe_inv_prescale = 1.0f)
 {
     const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t t  = blockIdx.y;
@@ -867,7 +915,8 @@ static __global__ void __launch_bounds__(256) k_moe_bf16_reduce_hc_simple(
     if (d4 >= E4) return;
 
     float v0, v1, v2, v3;
-    if constexpr (MOE_IS_F32) {
+    if constexpr (MOE_FMT == 1) {
+        (void)moe_inv_prescale;
         const uint64_t ef_pol = l2_evict_first_policy();
         const uint64_t m_tok  = static_cast<uint64_t>(part_t0 + t);
         uint64_t idx_f4 = m_tok * E4 + d4;
@@ -890,10 +939,36 @@ static __global__ void __launch_bounds__(256) k_moe_bf16_reduce_hc_simple(
                 l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + idx_f4 * 16ull);
             }
         }
+    } else if constexpr (MOE_FMT == 2) {
+        const uint64_t ef_pol = l2_evict_first_policy();
+        const uint64_t m_tok  = static_cast<uint64_t>(part_t0 + t);
+        uint64_t idx_h4 = m_tok * E4 + d4;
+        if (moe_band_H > 0u) {
+            const uint32_t band_f4  = moe_band_H >> 2;
+            const uint32_t band     = d4 / band_f4;
+            const uint32_t local_f4 = d4 - band * band_f4;
+            idx_h4 = (static_cast<uint64_t>(band) * static_cast<uint64_t>(moe_M) + m_tok) *
+                         static_cast<uint64_t>(band_f4) +
+                     static_cast<uint64_t>(local_f4);
+        }
+        const uint2 mh = ld_evict_first_u2(reinterpret_cast<const uint2*>(moe_out) + idx_h4, ef_pol);
+        const float2 ha = __half22float2(*reinterpret_cast<const __half2*>(&mh.x));
+        const float2 hb = __half22float2(*reinterpret_cast<const __half2*>(&mh.y));
+        v0 = ha.x * moe_inv_prescale;
+        v1 = ha.y * moe_inv_prescale;
+        v2 = hb.x * moe_inv_prescale;
+        v3 = hb.y * moe_inv_prescale;
+        if (moe_disc_l2 && (E & 63u) == 0u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
+            __syncwarp(__activemask());
+            if ((d4 & 15u) == 0u && (d4 + 16u <= E4)) {
+                l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + idx_h4 * 8ull);
+            }
+        }
     } else {
         (void)moe_M;
         (void)moe_band_H;
         (void)moe_disc_l2;
+        (void)moe_inv_prescale;
         const uint2 mb = reinterpret_cast<const uint2*>(moe_out)[static_cast<uint64_t>(part_t0 + t) * E4 + d4];
         v0 = bf16x2_lo_f32(mb.x);
         v1 = bf16x2_hi_f32(mb.x);
@@ -1096,6 +1171,16 @@ bool launch_gdn_out_norm_gate_quant_nvfp4_2term(
     return cudaGetLastError() == cudaSuccess;
 }
 
+static inline bool dense_2t_stcs_env() {
+    static const bool val = []() -> bool {
+        const char* v = std::getenv("SPARKLES_S34C_DENSE_2T_STCS");
+        if (!v || v[0] == '\0') return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+               std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0;
+    }();
+    return val;
+}
+
 bool launch_nvfp4_dense_prefill_2term_prequant(
     const Nvfp4Act2TermView& act,
     const uint8_t*          d_w_data,
@@ -1128,7 +1213,7 @@ bool launch_nvfp4_dense_prefill_2term_prequant(
     cfg.force_bn        = force_bn;
     cfg.enable_pdl      = true;
     cfg.discard_x_l2    = discard_x_l2;
-    cfg.streaming_store = false;
+    cfg.streaming_store = dense_2t_stcs_env() && ((static_cast<uint64_t>(act.M) * N * 2ull) >= (16ull << 20));
 
     return nv4::launch_nvfp4_dense_prefill_2term<
         nv4::WeightScaleLayout::Swizzled128x4, nv4::EpilogueStoreBf16>(
@@ -1168,7 +1253,7 @@ bool launch_nvfp4_dense_prefill_2term_bf16(
     cfg.force_bn        = force_bn;
     cfg.enable_pdl      = true;
     cfg.discard_x_l2    = discard_x_l2;
-    cfg.streaming_store = false;
+    cfg.streaming_store = dense_2t_stcs_env() && ((static_cast<uint64_t>(act_scratch.M) * N * 2ull) >= (16ull << 20));
 
     return nv4::launch_nvfp4_dense_prefill_2term<
         nv4::WeightScaleLayout::Swizzled128x4, nv4::EpilogueStoreBf16>(
@@ -1418,10 +1503,99 @@ static __global__ void __launch_bounds__(256) k_qwen4_zero_f32_l2_hot(
     nv4::detail::pdl_signal_flags(pdl_flags);
 }
 
+static inline int moe_down_acc_f16_env() {
+    static const int val = []() -> int {
+        const char* v = std::getenv("SPARKLES_MOE_DOWN_ACC_F16");
+        if (!v || v[0] == '\0') return 2; /* S34C GB10-optimal default: <= 8 MiB/band prescaled FP16 (1-pass M<=2048, 2-band M=4096) */
+        char* end = nullptr;
+        const long p = std::strtol(v, &end, 10);
+        if (end == v || p <= 0) return 0; /* 0 = 4-band FP32 baseline */
+        return (p >= 2) ? 2 : 1;           /* 1 = 1-pass <=16 MiB FP16; 2 = <=8 MiB/band FP16 (L2-sweet-spot!) */
+    }();
+    return val;
+}
+
+static inline bool moe_gu_w_no_l2_promo_env() {
+    static const bool val = []() -> bool {
+        const char* v = std::getenv("SPARKLES_MOE_GU_W_NO_L2_PROMO");
+        if (!v || v[0] == '\0') return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+               std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0;
+    }();
+    return val;
+}
+
+static __device__ __forceinline__ void red_add_f16x8(void* addr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("red.global.add.noftz.v4.f16x2 [%0], {%1, %2, %3, %4};"
+                 :: "l"(addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    uint32_t* p = reinterpret_cast<uint32_t*>(addr);
+    asm volatile("red.global.add.noftz.f16x2 [%0], %1;" :: "l"(p + 0), "r"(v.x) : "memory");
+    asm volatile("red.global.add.noftz.f16x2 [%0], %1;" :: "l"(p + 1), "r"(v.y) : "memory");
+    asm volatile("red.global.add.noftz.f16x2 [%0], %1;" :: "l"(p + 2), "r"(v.z) : "memory");
+    asm volatile("red.global.add.noftz.f16x2 [%0], %1;" :: "l"(p + 3), "r"(v.w) : "memory");
+#endif
+}
+
+template <bool ACCUMULATE>
+static __global__ void __launch_bounds__(256) k_qwen4_moe_f16_to_bf16_vec_hband(
+    const __half* __restrict__ acc_f16,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint64_t total_elems,
+    bool discard_acc,
+    uint32_t pdl_flags,
+    uint32_t M,
+    uint32_t H,
+    uint32_t hband_n,
+    float inv_prescale)
+{
+    nv4::detail::pdl_wait_flags(pdl_flags);
+    const uint64_t idx4 = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
+    const uint64_t off  = idx4 << 2;
+    uint64_t src_off = off;
+    if (off < total_elems && hband_n > 0u) {
+        const uint32_t n_tiles_h  = H >> 7;
+        const uint32_t band_H     = hband_n << 7;
+        const uint32_t warp_idx   = static_cast<uint32_t>(idx4 >> 5);
+        const uint32_t tok        = warp_idx / n_tiles_h;
+        const uint32_t tile_col   = warp_idx - tok * n_tiles_h;
+        const uint32_t band       = tile_col / hband_n;
+        const uint32_t local_tile = tile_col - band * hband_n;
+        const uint32_t local_col  = (local_tile << 7) + ((static_cast<uint32_t>(idx4) & 31u) << 2);
+        src_off = (static_cast<uint64_t>(band) * static_cast<uint64_t>(M) + static_cast<uint64_t>(tok)) *
+                      static_cast<uint64_t>(band_H) +
+                  static_cast<uint64_t>(local_col);
+    }
+    const bool do_disc = discard_acc && ((off & 63ull) == 0ull) && (off + 64ull <= total_elems) &&
+                         ((reinterpret_cast<uintptr_t>(acc_f16) & 127u) == 0u);
+    if (off + 4ull <= total_elems) {
+        const uint2 mh = nv4::detail::pdl_ld_u2(reinterpret_cast<const uint2*>(acc_f16 + src_off));
+        const float2 ha = __half22float2(*reinterpret_cast<const __half2*>(&mh.x));
+        const float2 hb = __half22float2(*reinterpret_cast<const __half2*>(&mh.y));
+        const float4 v = make_float4(ha.x * inv_prescale, ha.y * inv_prescale,
+                                     hb.x * inv_prescale, hb.y * inv_prescale);
+        uint2 out_u2;
+        if constexpr (ACCUMULATE) {
+            const uint2 prev = *reinterpret_cast<const uint2*>(out_bf16 + off);
+            out_u2 = pack_bf16x4(make_float4(
+                v.x + bf16x2_lo_f32(prev.x), v.y + bf16x2_hi_f32(prev.x),
+                v.z + bf16x2_lo_f32(prev.y), v.w + bf16x2_hi_f32(prev.y)));
+        } else {
+            out_u2 = pack_bf16x4(v);
+        }
+        *reinterpret_cast<uint2*>(out_bf16 + off) = out_u2;
+    }
+    __syncwarp();
+    if (do_disc) {
+        l2_discard_128b(acc_f16 + src_off);
+    }
+}
+
 static constexpr uint32_t kQwen4MoeDown1tSmemBm128 = 70656u; /* 1 CTA/SM */
 static constexpr uint32_t kQwen4MoeDown1tSmemBm64  = 43008u; /* 42 KiB -> 2 CTAs/SM! */
 
-template <uint32_t BM>
+template <uint32_t BM, bool ACC_F16 = false>
 static __global__ void __launch_bounds__(256, (BM == 64u) ? 2 : 1)
 k_qwen4_moe_down_1term_band_tma_bn256(
     const __grid_constant__ CUtensorMap tmapW,
@@ -1433,7 +1607,7 @@ k_qwen4_moe_down_1term_band_tma_bn256(
     const uint32_t* __restrict__ d_num_tiles,
     const int32_t* __restrict__ d_sorted_tok,
     const float* __restrict__ d_sorted_w,
-    float* __restrict__ acc_band_base,
+    void* __restrict__ acc_band_base,
     uint32_t H,
     uint32_t I,
     size_t down_scale_exp_stride,
@@ -1448,12 +1622,16 @@ k_qwen4_moe_down_1term_band_tma_bn256(
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     static_assert(BM == 64u || BM == 128u, "BM must be 64 or 128");
     const uint32_t num_tiles = nv4::detail::pdl_ld_u32(&d_num_tiles[0]);
-    const uint32_t tile_pos  = (hband_n256 == 2u) ? (blockIdx.x >> 1) : (blockIdx.x / hband_n256);
+    const uint32_t tile_pos  = ((hband_n256 & (hband_n256 - 1u)) == 0u)
+                                   ? (blockIdx.x >> (static_cast<uint32_t>(__ffs(static_cast<int>(hband_n256)) - 1)))
+                                   : (blockIdx.x / hband_n256);
     if (tile_pos >= num_tiles) {
         nv4::detail::pdl_wait_flags(pdl_flags);
         return;
     }
-    const uint32_t local_n = (hband_n256 == 2u) ? (blockIdx.x & 1u) : (blockIdx.x - tile_pos * hband_n256);
+    const uint32_t local_n = ((hband_n256 & (hband_n256 - 1u)) == 0u)
+                                 ? (blockIdx.x & (hband_n256 - 1u))
+                                 : (blockIdx.x - tile_pos * hband_n256);
     const uint32_t n_tile  = band_idx * hband_n256 + local_n;
     const uint32_t tile_id = forward_tiles ? tile_pos : (num_tiles - 1u - tile_pos);
 
@@ -1483,8 +1661,9 @@ k_qwen4_moe_down_1term_band_tma_bn256(
     const uint32_t g_w_row0 = e * H + row_base;
     const uint32_t n_k128   = I >> 7;
     const uint64_t J_i      = static_cast<uint64_t>(I >> 4);
+    const bool     evict_mh = is_final_band && (local_n + 1u == hband_n256);
     const uint64_t w_pol    = (tid == 0u && use_l2_hints != 0u) ? nv4::detail::l2_policy_for_tile(evict_w) : 0ull;
-    const uint64_t mh_pol   = (tid == 0u && use_l2_hints != 0u && is_final_band) ? l2_evict_first_policy() : 0ull;
+    const uint64_t mh_pol   = (tid == 0u && use_l2_hints != 0u && evict_mh) ? l2_evict_first_policy() : 0ull;
 
     const bool     need_hi   = (BM == 128u) && (batch > 64u);
     constexpr uint32_t kWBytes = 16384u;
@@ -1492,6 +1671,7 @@ k_qwen4_moe_down_1term_band_tma_bn256(
     const uint32_t tx_bytes  = kWBytes + mid_bytes;
 
     extern __shared__ __align__(1024) uint8_t dsm[];
+    using EpElemT = typename std::conditional<ACC_F16, __half, __nv_bfloat16>::type;
     struct Sm {
         union {
             struct {
@@ -1499,9 +1679,9 @@ k_qwen4_moe_down_1term_band_tma_bn256(
                 alignas(128) uint4 s_w[2][256][4];
             } p;
             struct {
-                alignas(128) __nv_bfloat16 s_out[BM][264];
-                alignas(16)  uint32_t      s_toks[BM];
-                alignas(16)  float         s_rw[BM];
+                alignas(128) EpElemT  s_out[BM][264];
+                alignas(16)  uint32_t s_toks[BM];
+                alignas(16)  float    s_rw[BM];
             } e;
         } u;
         uint64_t mb[2];
@@ -1535,7 +1715,7 @@ k_qwen4_moe_down_1term_band_tma_bn256(
     nv4::detail::pdl_wait_flags(pdl_flags);
 
     auto issue_mh = [&](uint32_t st, int32_t kc) {
-        if (use_l2_hints != 0u && is_final_band) {
+        if (use_l2_hints != 0u && evict_mh) {
             nv4::detail::tma_load_2d_hint(&sm.u.p.s_xh[st][0][0], &tmapMh, &sm.mb[st], kc, static_cast<int32_t>(tok_start), mh_pol);
             if constexpr (BM == 128u) {
                 if (need_hi) {
@@ -1707,7 +1887,7 @@ k_qwen4_moe_down_1term_band_tma_bn256(
 
     nv4::detail::pdl_signal_flags(pdl_flags);
 
-    const float w_gs = ((w_down_sc != nullptr) ? w_down_sc[e] : 1.0f) * mid_scale2;
+    const float w_gs = ((w_down_sc != nullptr) ? w_down_sc[e] : 1.0f) * mid_scale2 * (ACC_F16 ? 0.125f : 1.0f);
     if (tid < BM) {
         if (tid < batch) {
             sm.u.e.s_toks[tid] = nv4::detail::pdl_ld_u32(reinterpret_cast<const uint32_t*>(&d_sorted_tok[tok_start + tid]));
@@ -1730,13 +1910,23 @@ k_qwen4_moe_down_1term_band_tma_bn256(
                 const uint32_t tb = ta + 1u;
                 if (ta < batch) {
                     const float sa = sm.u.e.s_rw[ta];
-                    sm.u.e.s_out[ta][rr0] = __float2bfloat16_rn(d0[im][in] * sa);
-                    sm.u.e.s_out[ta][rr1] = __float2bfloat16_rn(d2[im][in] * sa);
+                    if constexpr (ACC_F16) {
+                        sm.u.e.s_out[ta][rr0] = __float2half_rn(d0[im][in] * sa);
+                        sm.u.e.s_out[ta][rr1] = __float2half_rn(d2[im][in] * sa);
+                    } else {
+                        sm.u.e.s_out[ta][rr0] = __float2bfloat16_rn(d0[im][in] * sa);
+                        sm.u.e.s_out[ta][rr1] = __float2bfloat16_rn(d2[im][in] * sa);
+                    }
                 }
                 if (tb < batch) {
                     const float sb = sm.u.e.s_rw[tb];
-                    sm.u.e.s_out[tb][rr0] = __float2bfloat16_rn(d1[im][in] * sb);
-                    sm.u.e.s_out[tb][rr1] = __float2bfloat16_rn(d3[im][in] * sb);
+                    if constexpr (ACC_F16) {
+                        sm.u.e.s_out[tb][rr0] = __float2half_rn(d1[im][in] * sb);
+                        sm.u.e.s_out[tb][rr1] = __float2half_rn(d3[im][in] * sb);
+                    } else {
+                        sm.u.e.s_out[tb][rr0] = __float2bfloat16_rn(d1[im][in] * sb);
+                        sm.u.e.s_out[tb][rr1] = __float2bfloat16_rn(d3[im][in] * sb);
+                    }
                 }
             }
         }
@@ -1746,20 +1936,31 @@ k_qwen4_moe_down_1term_band_tma_bn256(
     const uint32_t acc_stride   = hband_n256 << 8;
     const uint32_t acc_col_base = local_n << 8;
     for (uint32_t tok = warp; tok < batch; tok += 8u) {
-        float* dst = acc_band_base + static_cast<size_t>(sm.u.e.s_toks[tok]) * acc_stride + acc_col_base;
-        const uint32_t c0 = lane * 4u;
-        if (row_base + c0 + 4u <= H) {
-            const uint2 v0 = *reinterpret_cast<const uint2*>(&sm.u.e.s_out[tok][c0]);
-            nv4::detail::red_add_f32x4(dst + c0,
-                                       bf16x2_lo_f32(v0.x), bf16x2_hi_f32(v0.x),
-                                       bf16x2_lo_f32(v0.y), bf16x2_hi_f32(v0.y));
-        }
-        const uint32_t c1 = 128u + lane * 4u;
-        if (row_base + c1 + 4u <= H) {
-            const uint2 v1 = *reinterpret_cast<const uint2*>(&sm.u.e.s_out[tok][c1]);
-            nv4::detail::red_add_f32x4(dst + c1,
-                                       bf16x2_lo_f32(v1.x), bf16x2_hi_f32(v1.x),
-                                       bf16x2_lo_f32(v1.y), bf16x2_hi_f32(v1.y));
+        if constexpr (ACC_F16) {
+            __half* dst = reinterpret_cast<__half*>(acc_band_base) +
+                          static_cast<size_t>(sm.u.e.s_toks[tok]) * acc_stride + acc_col_base;
+            const uint32_t c0 = lane * 8u;
+            if (row_base + c0 + 8u <= H) {
+                const uint4 v0 = *reinterpret_cast<const uint4*>(&sm.u.e.s_out[tok][c0]);
+                red_add_f16x8(dst + c0, v0);
+            }
+        } else {
+            float* dst = reinterpret_cast<float*>(acc_band_base) +
+                         static_cast<size_t>(sm.u.e.s_toks[tok]) * acc_stride + acc_col_base;
+            const uint32_t c0 = lane * 4u;
+            if (row_base + c0 + 4u <= H) {
+                const uint2 v0 = *reinterpret_cast<const uint2*>(&sm.u.e.s_out[tok][c0]);
+                nv4::detail::red_add_f32x4(dst + c0,
+                                           bf16x2_lo_f32(v0.x), bf16x2_hi_f32(v0.x),
+                                           bf16x2_lo_f32(v0.y), bf16x2_hi_f32(v0.y));
+            }
+            const uint32_t c1 = 128u + lane * 4u;
+            if (row_base + c1 + 4u <= H) {
+                const uint2 v1 = *reinterpret_cast<const uint2*>(&sm.u.e.s_out[tok][c1]);
+                nv4::detail::red_add_f32x4(dst + c1,
+                                           bf16x2_lo_f32(v1.x), bf16x2_hi_f32(v1.x),
+                                           bf16x2_lo_f32(v1.y), bf16x2_hi_f32(v1.y));
+            }
         }
     }
 #else
@@ -1782,10 +1983,12 @@ static bool launch_qwen4_moe_prefill_1term_opt(
     const nv4::MoeLaunchConfig&   cfg,
     float*&                       out_acc_f32,
     uint32_t&                     out_acc_hband_cols,
+    bool&                         out_acc_is_f16,
+    float&                        out_acc_inv_prescale,
     cudaStream_t                  stream)
 {
-    const uint32_t hband_n = nv4::moe_down_hband_tiles(w.H);
-    if (hband_n == 0u || (hband_n & 1u) != 0u || !cfg.down_bn256 || !cfg.one_term_gate_up || !cfg.one_term_down) {
+    const uint32_t hband_n_f32 = nv4::moe_down_hband_tiles(w.H);
+    if (hband_n_f32 == 0u || (hband_n_f32 & 1u) != 0u || !cfg.down_bn256 || !cfg.one_term_gate_up || !cfg.one_term_down) {
         return false;
     }
     const size_t need_bytes = nv4::moe_prefill_scratch_bytes(M, top_k, w.E, w.H, w.I);
@@ -1835,11 +2038,13 @@ static bool launch_qwen4_moe_prefill_1term_opt(
 
     CUtensorMap tmW0{}, tmW1{}, tmWd{}, tmMh{};
     auto& tma = nv4::detail::TmaRuntime::instance();
-    /* Disable L2 promotion on streaming W_down so the 8 MiB L2-hot acc_band_base stays L2-resident! */
+    /* Disable L2 promotion on streaming W_gate/W_up/W_down so L2-hot x_q_hi, mid_q_hi, and acc stay resident! */
+    const CUtensorMapL2promotion wgu_l2_promo =
+        (use_hints != 0u && moe_gu_w_no_l2_promo_env()) ? CU_TENSOR_MAP_L2_PROMOTION_NONE : CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
     const CUtensorMapL2promotion wd_l2_promo =
         (use_hints != 0u) ? CU_TENSOR_MAP_L2_PROMOTION_NONE : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
-    if (!tma.encode_2d_u8_64xB(tmW0, w.w_gate, w.E * w.I, w.H >> 1, 64u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
-        !tma.encode_2d_u8_64xB(tmW1, w.w_up,   w.E * w.I, w.H >> 1, 64u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
+    if (!tma.encode_2d_u8_64xB(tmW0, w.w_gate, w.E * w.I, w.H >> 1, 64u, wgu_l2_promo) ||
+        !tma.encode_2d_u8_64xB(tmW1, w.w_up,   w.E * w.I, w.H >> 1, 64u, wgu_l2_promo) ||
         !tma.encode_2d_u8_64xB(tmWd, w.w_down, w.E * w.H, w.I >> 1, 128u, wd_l2_promo) ||
         !tma.encode_2d_u8_64xB(tmMh, d_mid_q_hi, P, w.I >> 1, 64u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) {
         return false;
@@ -1872,7 +2077,7 @@ static bool launch_qwen4_moe_prefill_1term_opt(
     }
     if (err != cudaSuccess) return false;
 
-    /* Stage 2: 1-Term Gate+Up+SwiGLU+MidQuant (already DRAM-BW saturated at ~251 GB/s). */
+    /* Stage 2: 1-Term Gate+Up+SwiGLU+MidQuant. */
     float mid_s2 = (cfg.mid_scale2 > 0.0f) ? cfg.mid_scale2 : 0.125f;
     const float ov = (cfg.one_term_mid_scale2 > 0.0f) ? cfg.one_term_mid_scale2 : nv4::moe_1term_mid_scale2_env();
     if (ov > 0.0f) mid_s2 = ov;
@@ -1904,64 +2109,124 @@ static bool launch_qwen4_moe_prefill_1term_opt(
     }
     if (err != cudaSuccess) return false;
 
-    /* Stage 3: Per-H-Band L2-Hot Zero (8 MiB in L2) -> PDL -> 1-Term BN=256 TMA Down (exact evict_w!). */
-    const uint32_t hband_n256 = hband_n >> 1;
-    const uint32_t num_bands  = (w.H >> 7) / hband_n;
-    const uint32_t band_cols  = hband_n << 7;
-    const uint64_t band_f32   = static_cast<uint64_t>(M) * static_cast<uint64_t>(band_cols);
-    const uint64_t band_vec8  = band_f32 >> 3;
+    /* Stage 3: L2-Resident MoE Down (Prescaled FP16 1-pass/2-band or FP32 4-band). */
+    const int acc_f16_mode = moe_down_acc_f16_env();
+    const bool use_acc_f16 = (acc_f16_mode > 0) && ((w.H & 255u) == 0u);
+    const uint32_t total_n256 = w.H >> 8;
+
+    uint32_t num_bands  = 1u;
+    uint32_t hband_n256 = total_n256;
+    if (use_acc_f16) {
+        const size_t full_f16_bytes = static_cast<size_t>(M) * static_cast<size_t>(w.H) * sizeof(__half);
+        const size_t max_band_bytes = (acc_f16_mode == 1) ? (16ull << 20) : (8ull << 20);
+        if (full_f16_bytes <= max_band_bytes) {
+            num_bands  = 1u;
+            hband_n256 = total_n256;
+        } else {
+            uint32_t nb = 2u;
+            while (nb < total_n256 && ((total_n256 % nb) != 0u || (full_f16_bytes / nb) > max_band_bytes)) {
+                nb <<= 1;
+            }
+            if ((total_n256 % nb) != 0u) nb = 1u;
+            num_bands  = nb;
+            hband_n256 = total_n256 / nb;
+        }
+    } else {
+        hband_n256 = hband_n_f32 >> 1;
+        num_bands  = total_n256 / hband_n256;
+    }
+
+    const uint32_t band_cols  = hband_n256 << 8;
+    const uint64_t band_elems = static_cast<uint64_t>(M) * static_cast<uint64_t>(band_cols);
+    const uint64_t band_bytes = band_elems * (use_acc_f16 ? sizeof(__half) : sizeof(float));
+    const uint64_t band_vec8  = band_bytes >> 5; /* 32 bytes per st_evict_last_zero_256b */
     const uint32_t z_grid     = static_cast<uint32_t>(std::min<uint64_t>(192ull, (band_vec8 + 255ull) / 256ull));
     const dim3     dn_grid(hband_n256 * max_tiles, 1u, 1u);
 
-    if (use_bm128) {
-        if (!nv4::detail::ensure_kernel_smem<k_qwen4_moe_down_1term_band_tma_bn256<128u>>(kQwen4MoeDown1tSmemBm128)) {
-            return false;
+    if (use_acc_f16) {
+        if (use_bm128) {
+            if (!nv4::detail::ensure_kernel_smem<k_qwen4_moe_down_1term_band_tma_bn256<128u, true>>(kQwen4MoeDown1tSmemBm128)) return false;
+        } else {
+            if (!nv4::detail::ensure_kernel_smem<k_qwen4_moe_down_1term_band_tma_bn256<64u, true>>(kQwen4MoeDown1tSmemBm64)) return false;
         }
     } else {
-        if (!nv4::detail::ensure_kernel_smem<k_qwen4_moe_down_1term_band_tma_bn256<64u>>(kQwen4MoeDown1tSmemBm64)) {
-            return false;
+        if (use_bm128) {
+            if (!nv4::detail::ensure_kernel_smem<k_qwen4_moe_down_1term_band_tma_bn256<128u, false>>(kQwen4MoeDown1tSmemBm128)) return false;
+        } else {
+            if (!nv4::detail::ensure_kernel_smem<k_qwen4_moe_down_1term_band_tma_bn256<64u, false>>(kQwen4MoeDown1tSmemBm64)) return false;
         }
     }
 
     for (uint32_t b = 0u; b < num_bands; ++b) {
-        float* const band_ptr   = d_acc_f32 + static_cast<size_t>(b) * band_f32;
-        const bool   final_band = (b + 1u == num_bands);
-        const uint32_t z_pdl    = use_pdl ? 3u : 0u;
-        const uint32_t d_pdl    = use_pdl ? ((!final_band || !cfg.skip_bf16_cast) ? 3u : 1u) : 0u;
+        void* const band_ptr   = reinterpret_cast<uint8_t*>(d_acc_f32) + static_cast<size_t>(b) * band_bytes;
+        const bool  final_band = (b + 1u == num_bands);
+        const uint32_t z_pdl   = use_pdl ? 3u : 0u;
+        const uint32_t d_pdl   = use_pdl ? ((!final_band || !cfg.skip_bf16_cast) ? 3u : 1u) : 0u;
 
         err = pdl_launch(k_qwen4_zero_f32_l2_hot, dim3(z_grid), 256u, 0, stream, use_pdl,
-                         band_ptr, band_vec8, use_hints, z_pdl);
+                         reinterpret_cast<float*>(band_ptr), band_vec8, use_hints, z_pdl);
         if (err != cudaSuccess) return false;
 
-        if (use_bm128) {
-            err = pdl_launch(k_qwen4_moe_down_1term_band_tma_bn256<128u>, dn_grid, 256u, kQwen4MoeDown1tSmemBm128, stream, use_pdl,
-                             tmWd, tmMh, d_mid_sf_u2, w.w_down_scale, w.w_down_sc,
-                             d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w, band_ptr,
-                             w.H, w.I, down_sc_stride, mid_s2, b, hband_n256,
-                             cfg.sort_tiles_desc, final_band, d_pdl, use_hints);
+        if (use_acc_f16) {
+            if (use_bm128) {
+                err = pdl_launch(k_qwen4_moe_down_1term_band_tma_bn256<128u, true>, dn_grid, 256u, kQwen4MoeDown1tSmemBm128, stream, use_pdl,
+                                 tmWd, tmMh, d_mid_sf_u2, w.w_down_scale, w.w_down_sc,
+                                 d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w, band_ptr,
+                                 w.H, w.I, down_sc_stride, mid_s2, b, hband_n256,
+                                 cfg.sort_tiles_desc, final_band, d_pdl, use_hints);
+            } else {
+                err = pdl_launch(k_qwen4_moe_down_1term_band_tma_bn256<64u, true>, dn_grid, 256u, kQwen4MoeDown1tSmemBm64, stream, use_pdl,
+                                 tmWd, tmMh, d_mid_sf_u2, w.w_down_scale, w.w_down_sc,
+                                 d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w, band_ptr,
+                                 w.H, w.I, down_sc_stride, mid_s2, b, hband_n256,
+                                 cfg.sort_tiles_desc, final_band, d_pdl, use_hints);
+            }
         } else {
-            err = pdl_launch(k_qwen4_moe_down_1term_band_tma_bn256<64u>, dn_grid, 256u, kQwen4MoeDown1tSmemBm64, stream, use_pdl,
-                             tmWd, tmMh, d_mid_sf_u2, w.w_down_scale, w.w_down_sc,
-                             d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w, band_ptr,
-                             w.H, w.I, down_sc_stride, mid_s2, b, hband_n256,
-                             cfg.sort_tiles_desc, final_band, d_pdl, use_hints);
+            if (use_bm128) {
+                err = pdl_launch(k_qwen4_moe_down_1term_band_tma_bn256<128u, false>, dn_grid, 256u, kQwen4MoeDown1tSmemBm128, stream, use_pdl,
+                                 tmWd, tmMh, d_mid_sf_u2, w.w_down_scale, w.w_down_sc,
+                                 d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w, band_ptr,
+                                 w.H, w.I, down_sc_stride, mid_s2, b, hband_n256,
+                                 cfg.sort_tiles_desc, final_band, d_pdl, use_hints);
+            } else {
+                err = pdl_launch(k_qwen4_moe_down_1term_band_tma_bn256<64u, false>, dn_grid, 256u, kQwen4MoeDown1tSmemBm64, stream, use_pdl,
+                                 tmWd, tmMh, d_mid_sf_u2, w.w_down_scale, w.w_down_sc,
+                                 d_tiles, d_num_tiles, d_sorted_tok, d_sorted_w, band_ptr,
+                                 w.H, w.I, down_sc_stride, mid_s2, b, hband_n256,
+                                 cfg.sort_tiles_desc, final_band, d_pdl, use_hints);
+            }
         }
         if (err != cudaSuccess) return false;
     }
 
-    out_acc_f32        = d_acc_f32;
-    out_acc_hband_cols = band_cols;
+    out_acc_f32          = d_acc_f32;
+    out_acc_hband_cols   = (num_bands > 1u) ? band_cols : 0u;
+    out_acc_is_f16       = use_acc_f16;
+    out_acc_inv_prescale = use_acc_f16 ? 8.0f : 1.0f;
     if (cfg.skip_bf16_cast) return true;
 
-    /* Stage 4: Vectorized H-band FP32 -> BF16 cast + L2 discard of acc_scratch. */
+    /* Stage 4: Vectorized H-band FP16/FP32 -> BF16 cast + L2 discard of acc_scratch. */
     const uint64_t total_out = static_cast<uint64_t>(M) * static_cast<uint64_t>(w.H);
     const uint32_t cast_grid = static_cast<uint32_t>(((total_out >> 2) + 255ull) / 256ull);
-    if (cfg.accumulate_out) {
-        err = pdl_launch(nv4::detail::k_moe_f32_to_bf16_vec_hband<true>, dim3(cast_grid), 256u, 0, stream, use_pdl,
-                         d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u, M, w.H, hband_n);
+    const uint32_t hband_n128 = (num_bands > 1u) ? (hband_n256 << 1) : 0u;
+    if (use_acc_f16) {
+        if (cfg.accumulate_out) {
+            err = pdl_launch(k_qwen4_moe_f16_to_bf16_vec_hband<true>, dim3(cast_grid), 256u, 0, stream, use_pdl,
+                             reinterpret_cast<const __half*>(d_acc_f32), d_Y, total_out, use_disc, use_pdl ? 1u : 0u,
+                             M, w.H, hband_n128, 8.0f);
+        } else {
+            err = pdl_launch(k_qwen4_moe_f16_to_bf16_vec_hband<false>, dim3(cast_grid), 256u, 0, stream, use_pdl,
+                             reinterpret_cast<const __half*>(d_acc_f32), d_Y, total_out, use_disc, use_pdl ? 1u : 0u,
+                             M, w.H, hband_n128, 8.0f);
+        }
     } else {
-        err = pdl_launch(nv4::detail::k_moe_f32_to_bf16_vec_hband<false>, dim3(cast_grid), 256u, 0, stream, use_pdl,
-                         d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u, M, w.H, hband_n);
+        if (cfg.accumulate_out) {
+            err = pdl_launch(nv4::detail::k_moe_f32_to_bf16_vec_hband<true>, dim3(cast_grid), 256u, 0, stream, use_pdl,
+                             d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u, M, w.H, hband_n_f32);
+        } else {
+            err = pdl_launch(nv4::detail::k_moe_f32_to_bf16_vec_hband<false>, dim3(cast_grid), 256u, 0, stream, use_pdl,
+                             d_acc_f32, d_Y, total_out, use_disc, use_pdl ? 1u : 0u, M, w.H, hband_n_f32);
+        }
     }
     return err == cudaSuccess;
 }
@@ -2017,8 +2282,10 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     sc.base  = d_scratch_base;
     sc.bytes = scratch_bytes;
 
-    float*   acc_f32_ptr    = nullptr;
-    uint32_t acc_hband_cols = 0u;
+    float*   acc_f32_ptr      = nullptr;
+    uint32_t acc_hband_cols   = 0u;
+    bool     acc_is_f16       = false;
+    float    acc_inv_prescale = 1.0f;
 
     const int      ot_mode  = moe_1term_mode_env();
     const uint32_t ot_min_t = moe_1term_min_t_env();
@@ -2045,9 +2312,11 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     if (s33a_moe_opt_env() && cfg.one_term_gate_up && cfg.one_term_down && cfg.down_bn256) {
         ok = launch_qwen4_moe_prefill_1term_opt(
             d_X, d_topk_ids, d_topk_weights, wv, d_Y_bf16, sc, M, top_k, cfg,
-            acc_f32_ptr, acc_hband_cols, stream);
+            acc_f32_ptr, acc_hband_cols, acc_is_f16, acc_inv_prescale, stream);
     }
     if (!ok) {
+        acc_is_f16       = false;
+        acc_inv_prescale = 1.0f;
         ok = nv4::launch_nvfp4_moe_prefill_2term<
             nv4::MoeGateUpLayout::Split,
             nv4::WeightScaleLayout::Swizzled128x4,
@@ -2056,7 +2325,7 @@ bool launch_nvfp4_moe_prefill_2term_qwen4(
     }
     if (out_acc_f32 != nullptr) *out_acc_f32 = ok ? acc_f32_ptr : nullptr;
     if (ok && skip_bf16_cast && acc_f32_ptr != nullptr) {
-        register_acc_f32_layout(acc_f32_ptr, M, acc_hband_cols);
+        register_acc_f32_layout(acc_f32_ptr, M, acc_hband_cols, acc_is_f16, acc_inv_prescale);
     }
     return ok;
 }
@@ -2087,54 +2356,59 @@ void launch_moe_bf16_reduce_hc_prefill(
     bool                 moe_is_f32)
 {
     (void)d_xn;
-    uint32_t moe_M      = T;
-    uint32_t moe_band_H = 0u;
+    uint32_t moe_M            = T;
+    uint32_t moe_band_H       = 0u;
+    bool     moe_is_f16       = false;
+    float    moe_inv_prescale = 1.0f;
     if (moe_is_f32) {
-        lookup_acc_f32_layout(d_moe_out, T, moe_M, moe_band_H);
+        lookup_acc_f32_layout(d_moe_out, T, moe_M, moe_band_H, moe_is_f16, moe_inv_prescale);
     }
+    const int moe_fmt = moe_is_f32 ? (moe_is_f16 ? 2 : 1) : 0;
     const bool moe_disc_l2 = nv4::l2_discard_env_enabled();
     if (fuse_next_hc) {
-#define LAUNCH_MBF16_F(SM, RB, F32) \
-        k_moe_bf16_reduce_hc_norm_quant_inject_prefill<SM, RB, F32><<<Tp_hc, 512u, 0, stream>>>( \
+#define LAUNCH_MBF16_F(SM, RB, FMT) \
+        k_moe_bf16_reduce_hc_norm_quant_inject_prefill<SM, RB, FMT><<<Tp_hc, 512u, 0, stream>>>( \
             R_buf, d_x_fp8, d_lt_x_scale, d_inj, d_moe_out, d_sh_out, d_sh_gate_logit, \
             next_hc_norm, next_hc_inject_w, T, Tp_hc, eps, sh_w_scales, sh_x_scales, part_t0, \
-            moe_M, moe_band_H, moe_disc_l2)
-#define DISPATCH_MBF16_F(F32) do { \
+            moe_M, moe_band_H, moe_disc_l2, moe_inv_prescale)
+#define DISPATCH_MBF16_F(FMT) do { \
         if (r_is_bf16) { \
-            if (sh_mode == 1)      LAUNCH_MBF16_F(1, true, F32); \
-            else if (sh_mode == 2) LAUNCH_MBF16_F(2, true, F32); \
-            else                   LAUNCH_MBF16_F(0, true, F32); \
+            if (sh_mode == 1)      LAUNCH_MBF16_F(1, true, FMT); \
+            else if (sh_mode == 2) LAUNCH_MBF16_F(2, true, FMT); \
+            else                   LAUNCH_MBF16_F(0, true, FMT); \
         } else { \
-            if (sh_mode == 1)      LAUNCH_MBF16_F(1, false, F32); \
-            else if (sh_mode == 2) LAUNCH_MBF16_F(2, false, F32); \
-            else                   LAUNCH_MBF16_F(0, false, F32); \
+            if (sh_mode == 1)      LAUNCH_MBF16_F(1, false, FMT); \
+            else if (sh_mode == 2) LAUNCH_MBF16_F(2, false, FMT); \
+            else                   LAUNCH_MBF16_F(0, false, FMT); \
         } \
     } while (0)
-        if (moe_is_f32) DISPATCH_MBF16_F(true);
-        else            DISPATCH_MBF16_F(false);
+        if (moe_fmt == 2)      DISPATCH_MBF16_F(2);
+        else if (moe_fmt == 1) DISPATCH_MBF16_F(1);
+        else                   DISPATCH_MBF16_F(0);
 #undef DISPATCH_MBF16_F
 #undef LAUNCH_MBF16_F
     } else {
         const uint32_t E4 = E >> 2;
         const float inv_hc = 1.0f / static_cast<float>(hc);
-#define LAUNCH_MBF16_S(SM, RB, F32) \
-        k_moe_bf16_reduce_hc_simple<SM, RB, F32><<<dim3((E4 + 255u) / 256u, T), 256u, 0, stream>>>( \
+#define LAUNCH_MBF16_S(SM, RB, FMT) \
+        k_moe_bf16_reduce_hc_simple<SM, RB, FMT><<<dim3((E4 + 255u) / 256u, T), 256u, 0, stream>>>( \
             R_buf, d_moe_out, d_sh_out, d_sh_gate_logit, d_inj, \
             E, hc, inv_hc, sh_w_scales, sh_x_scales, part_t0, \
-            moe_M, moe_band_H, moe_disc_l2)
-#define DISPATCH_MBF16_S(F32) do { \
+            moe_M, moe_band_H, moe_disc_l2, moe_inv_prescale)
+#define DISPATCH_MBF16_S(FMT) do { \
         if (r_is_bf16) { \
-            if (sh_mode == 1)      LAUNCH_MBF16_S(1, true, F32); \
-            else if (sh_mode == 2) LAUNCH_MBF16_S(2, true, F32); \
-            else                   LAUNCH_MBF16_S(0, true, F32); \
+            if (sh_mode == 1)      LAUNCH_MBF16_S(1, true, FMT); \
+            else if (sh_mode == 2) LAUNCH_MBF16_S(2, true, FMT); \
+            else                   LAUNCH_MBF16_S(0, true, FMT); \
         } else { \
-            if (sh_mode == 1)      LAUNCH_MBF16_S(1, false, F32); \
-            else if (sh_mode == 2) LAUNCH_MBF16_S(2, false, F32); \
-            else                   LAUNCH_MBF16_S(0, false, F32); \
+            if (sh_mode == 1)      LAUNCH_MBF16_S(1, false, FMT); \
+            else if (sh_mode == 2) LAUNCH_MBF16_S(2, false, FMT); \
+            else                   LAUNCH_MBF16_S(0, false, FMT); \
         } \
     } while (0)
-        if (moe_is_f32) DISPATCH_MBF16_S(true);
-        else            DISPATCH_MBF16_S(false);
+        if (moe_fmt == 2)      DISPATCH_MBF16_S(2);
+        else if (moe_fmt == 1) DISPATCH_MBF16_S(1);
+        else                   DISPATCH_MBF16_S(0);
 #undef DISPATCH_MBF16_S
 #undef LAUNCH_MBF16_S
     }
@@ -2145,7 +2419,7 @@ void launch_moe_bf16_reduce_hc_prefill(
  *    (16 SMs HIGH-prio DRAM MoE-NQI || 32 SMs LOW-prio TC hc_down+hc_up+post)
  * ============================================================================ */
 
-template <bool MOE_IS_F32>
+template <int MOE_FMT>
 static __global__ void __launch_bounds__(512, 2) k_moe_hc_nqi_l2_fused_gs(
     __nv_bfloat16* __restrict__ R,
     uint8_t* __restrict__ x_fp8,
@@ -2163,7 +2437,8 @@ static __global__ void __launch_bounds__(512, 2) k_moe_hc_nqi_l2_fused_gs(
     uint32_t part_t0,
     uint32_t moe_M,
     uint32_t moe_band_H,
-    bool moe_disc_l2)
+    bool moe_disc_l2,
+    float moe_inv_prescale = 1.0f)
 {
     const uint32_t tid   = threadIdx.x;
     const uint32_t s     = tid >> 7;
@@ -2188,7 +2463,8 @@ static __global__ void __launch_bounds__(512, 2) k_moe_hc_nqi_l2_fused_gs(
         {
             const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
             float m0, m1, m2, m3;
-            if constexpr (MOE_IS_F32) {
+            if constexpr (MOE_FMT == 1) {
+                (void)moe_inv_prescale;
                 uint64_t idx_f4 = m_tok * 512ull + tid;
                 if (moe_band_H > 0u) {
                     const uint32_t band_f4  = moe_band_H >> 2;
@@ -2205,7 +2481,27 @@ static __global__ void __launch_bounds__(512, 2) k_moe_hc_nqi_l2_fused_gs(
                 m1 = __uint_as_float(mf.y);
                 m2 = __uint_as_float(mf.z);
                 m3 = __uint_as_float(mf.w);
+            } else if constexpr (MOE_FMT == 2) {
+                uint64_t idx_h4 = m_tok * 512ull + tid;
+                if (moe_band_H > 0u) {
+                    const uint32_t band_f4  = moe_band_H >> 2;
+                    const uint32_t band     = ((band_f4 & (band_f4 - 1u)) == 0u)
+                                                  ? (tid >> (static_cast<uint32_t>(__ffs(static_cast<int>(band_f4)) - 1)))
+                                                  : (tid / band_f4);
+                    const uint32_t local_f4 = tid - band * band_f4;
+                    idx_h4 = (static_cast<uint64_t>(band) * static_cast<uint64_t>(moe_M) + m_tok) *
+                                 static_cast<uint64_t>(band_f4) +
+                             static_cast<uint64_t>(local_f4);
+                }
+                const uint2 mh = ld_evict_first_u2(reinterpret_cast<const uint2*>(moe_out) + idx_h4, ef_pol);
+                const float2 ha = __half22float2(*reinterpret_cast<const __half2*>(&mh.x));
+                const float2 hb = __half22float2(*reinterpret_cast<const __half2*>(&mh.y));
+                m0 = ha.x * moe_inv_prescale;
+                m1 = ha.y * moe_inv_prescale;
+                m2 = hb.x * moe_inv_prescale;
+                m3 = hb.y * moe_inv_prescale;
             } else {
+                (void)moe_inv_prescale;
                 const uint2 mb = ld_evict_first_u2(reinterpret_cast<const uint2*>(moe_out) + m_tok * 512ull + tid, ef_pol);
                 m0 = bf16x2_lo_f32(mb.x);
                 m1 = bf16x2_hi_f32(mb.x);
@@ -2225,7 +2521,7 @@ static __global__ void __launch_bounds__(512, 2) k_moe_hc_nqi_l2_fused_gs(
         __syncthreads();
 
         if (moe_disc_l2) {
-            if constexpr (MOE_IS_F32) {
+            if constexpr (MOE_FMT == 1) {
                 if (tid < 64u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
                     const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
                     uint64_t byte_off = m_tok * 8192ull + static_cast<uint64_t>(tid) * 128ull;
@@ -2237,6 +2533,22 @@ static __global__ void __launch_bounds__(512, 2) k_moe_hc_nqi_l2_fused_gs(
                         const uint32_t d_line     = tid - d_band * band_lines;
                         byte_off = (static_cast<uint64_t>(d_band) * static_cast<uint64_t>(moe_M) + m_tok) *
                                        (static_cast<uint64_t>(moe_band_H) << 2) +
+                                   static_cast<uint64_t>(d_line) * 128ull;
+                    }
+                    l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + byte_off);
+                }
+            } else if constexpr (MOE_FMT == 2) {
+                if (tid < 32u && (reinterpret_cast<uintptr_t>(moe_out) & 127u) == 0u) {
+                    const uint64_t m_tok = static_cast<uint64_t>(part_t0 + t);
+                    uint64_t byte_off = m_tok * 4096ull + static_cast<uint64_t>(tid) * 128ull;
+                    if (moe_band_H > 0u) {
+                        const uint32_t band_lines = moe_band_H >> 6;
+                        const uint32_t d_band     = ((band_lines & (band_lines - 1u)) == 0u)
+                                                        ? (tid >> (static_cast<uint32_t>(__ffs(static_cast<int>(band_lines)) - 1)))
+                                                        : (tid / band_lines);
+                        const uint32_t d_line     = tid - d_band * band_lines;
+                        byte_off = (static_cast<uint64_t>(d_band) * static_cast<uint64_t>(moe_M) + m_tok) *
+                                       (static_cast<uint64_t>(moe_band_H) << 1) +
                                    static_cast<uint64_t>(d_line) * 128ull;
                     }
                     l2_discard_128b(reinterpret_cast<const uint8_t*>(moe_out) + byte_off);
@@ -2344,6 +2656,35 @@ static MoeHcOverlapPool& get_moe_hc_overlap_pool() {
 
 static inline size_t moe_hc_align256(size_t n) { return (n + 255ull) & ~255ull; }
 
+static inline uint32_t moe_hc_dram_ctas_env() {
+    static const uint32_t val = []() -> uint32_t {
+        const char* v = std::getenv("SPARKLES_HC_DRAM_CTAS");
+        if (!v || v[0] == '\0') return 32u;
+        const unsigned long p = std::strtoul(v, nullptr, 10);
+        return (p >= 8ul && p <= 128ul) ? (uint32_t)p : 32u;
+    }();
+    return val;
+}
+
+static inline uint32_t moe_hc_tc_ctas_env() {
+    static const uint32_t val = []() -> uint32_t {
+        const char* v = std::getenv("SPARKLES_HC_TC_CTAS");
+        if (!v || v[0] == '\0') return 64u;
+        const unsigned long p = std::strtoul(v, nullptr, 10);
+        return (p >= 16ul && p <= 128ul) ? (uint32_t)p : 64u;
+    }();
+    return val;
+}
+
+static inline bool moe_hc_fused_graph_overlap_env() {
+    static const bool val = []() -> bool {
+        const char* v = std::getenv("SPARKLES_HC_FUSED_GRAPH_OVERLAP");
+        if (!v || v[0] == '\0') return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+    }();
+    return val;
+}
+
 static inline bool moe_hc_fused_single_stream_env() {
     static const bool val = []() -> bool {
         const char* v = std::getenv("SPARKLES_HC_FUSED_SINGLE_STREAM");
@@ -2404,10 +2745,6 @@ bool launch_moe_hc_mix_l2_fused_prefill(
     cudaStream_t         stream,
     uint32_t             Tp)
 {
-    static constexpr uint32_t kDramCtas = 32u;
-    static constexpr uint32_t kTcGemm   = 64u;
-    static constexpr uint32_t kTcPost   = 128u;
-
     if (T == 0u || E != 2048u || rank != 256u || hc != 4u) return false;
     if (!R_bf16 || !d_inj || !d_moe_out || !d_sh_out_bf16 || !d_sh_gate_logit ||
         !next_hc_norm || !next_hc_down_w || !next_hc_down_sc || !next_hc_up_w || !next_hc_up_sc || !d_scratch) {
@@ -2425,9 +2762,12 @@ bool launch_moe_hc_mix_l2_fused_prefill(
     if (Tp < T) Tp = T;
 
     uint32_t moe_M = T, moe_band_H = 0u;
+    bool     moe_is_f16 = false;
+    float    moe_inv_prescale = 1.0f;
     if (moe_is_f32) {
-        lookup_acc_f32_layout(d_moe_out, T, moe_M, moe_band_H);
+        lookup_acc_f32_layout(d_moe_out, T, moe_M, moe_band_H, moe_is_f16, moe_inv_prescale);
     }
+    const int  moe_fmt     = moe_is_f32 ? (moe_is_f16 ? 2 : 1) : 0;
     const bool moe_disc_l2 = nv4::l2_discard_env_enabled();
 
     uintptr_t cur = ((uintptr_t)d_scratch + 255ull) & ~255ull;
@@ -2453,20 +2793,27 @@ bool launch_moe_hc_mix_l2_fused_prefill(
     }
 
     auto launch_moe_nqi = [&](uint32_t grid, uint32_t t0, uint32_t cnt, uint32_t b, cudaStream_t s) {
-        if (moe_is_f32) {
-            k_moe_hc_nqi_l2_fused_gs<true><<<grid, 512u, 0, s>>>(
+        if (moe_fmt == 2) {
+            k_moe_hc_nqi_l2_fused_gs<2><<<grid, 512u, 0, s>>>(
                 R_bf16 + (uint64_t)t0 * 8192ull, x_fp8[b], x_sc[b], d_inj + (uint64_t)t0 * 4ull,
                 d_moe_out, d_sh_out_bf16 + (uint64_t)t0 * 2048ull, d_sh_gate_logit + t0,
                 next_hc_norm, next_hc_inject_w, cnt, eps,
                 sh_w_scales, sh_x_scales ? (sh_x_scales + t0) : nullptr,
-                t0, moe_M, moe_band_H, moe_disc_l2);
+                t0, moe_M, moe_band_H, moe_disc_l2, moe_inv_prescale);
+        } else if (moe_fmt == 1) {
+            k_moe_hc_nqi_l2_fused_gs<1><<<grid, 512u, 0, s>>>(
+                R_bf16 + (uint64_t)t0 * 8192ull, x_fp8[b], x_sc[b], d_inj + (uint64_t)t0 * 4ull,
+                d_moe_out, d_sh_out_bf16 + (uint64_t)t0 * 2048ull, d_sh_gate_logit + t0,
+                next_hc_norm, next_hc_inject_w, cnt, eps,
+                sh_w_scales, sh_x_scales ? (sh_x_scales + t0) : nullptr,
+                t0, moe_M, moe_band_H, moe_disc_l2, 1.0f);
         } else {
-            k_moe_hc_nqi_l2_fused_gs<false><<<grid, 512u, 0, s>>>(
+            k_moe_hc_nqi_l2_fused_gs<0><<<grid, 512u, 0, s>>>(
                 R_bf16 + (uint64_t)t0 * 8192ull, x_fp8[b], x_sc[b], d_inj + (uint64_t)t0 * 4ull,
                 d_moe_out, d_sh_out_bf16 + (uint64_t)t0 * 2048ull, d_sh_gate_logit + t0,
                 next_hc_norm, next_hc_inject_w, cnt, eps,
                 sh_w_scales, sh_x_scales ? (sh_x_scales + t0) : nullptr,
-                t0, moe_M, moe_band_H, moe_disc_l2);
+                t0, moe_M, moe_band_H, moe_disc_l2, 1.0f);
         }
     };
 
@@ -2474,8 +2821,9 @@ bool launch_moe_hc_mix_l2_fused_prefill(
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
                            (cap_status != cudaStreamCaptureStatusNone);
+    const bool allow_graph_overlap = moe_hc_fused_graph_overlap_env();
 
-    if (n_strips <= 1u || capturing || single_s) {
+    if (n_strips <= 1u || single_s || (capturing && !allow_graph_overlap)) {
         for (uint32_t si = 0u; si < n_strips; ++si) {
             const uint32_t idx = n_strips - 1u - si;
             const uint32_t t0  = idx * strip_t;
@@ -2503,10 +2851,20 @@ bool launch_moe_hc_mix_l2_fused_prefill(
     if (cudaGetDevice(&cur_dev) != cudaSuccess) return false;
     MoeHcOverlapPool& pool = get_moe_hc_overlap_pool();
     std::lock_guard<std::mutex> lk(pool.mu);
-    if (!pool.ensure(cur_dev)) return false;
+    {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = capturing && (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        const bool ensured = pool.ensure(cur_dev);
+        if (swapped) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        if (!ensured) return false;
+    }
+
+    const uint32_t dram_ctas = moe_hc_dram_ctas_env();
+    const uint32_t tc_ctas   = moe_hc_tc_ctas_env();
+    const uint32_t post_ctas = tc_ctas * 2u;
 
     /* Run DRAM MoE-NQI directly on caller's `stream` (16 SMs, zero entry handoff!) overlapped with
-     * LOW-priority helper `pool.s_tc` (32 SMs TC). Single trailing wait on last ev_done joins cleanly. */
+     * LOW-priority helper `pool.s_tc` (32 SMs TC). Captures as a native 2-lane fork-join DAG in CUDA Graphs! */
     for (uint32_t si = 0u; si < n_strips; ++si) {
         const uint32_t b   = si & 1u;
         const uint32_t idx = n_strips - 1u - si;
@@ -2517,14 +2875,14 @@ bool launch_moe_hc_mix_l2_fused_prefill(
         if (si >= 2u) {
             if (cudaStreamWaitEvent(stream, pool.ev_done[b], 0) != cudaSuccess) return false;
         }
-        launch_moe_nqi(std::min(kDramCtas, cnt), t0, cnt, b, stream);
+        launch_moe_nqi(std::min(dram_ctas, cnt), t0, cnt, b, stream);
         if (cudaEventRecord(pool.ev_ready[b], stream) != cudaSuccess) return false;
 
         if (cudaStreamWaitEvent(pool.s_tc, pool.ev_ready[b], 0) != cudaSuccess) return false;
         if (!launch_hc_down_act_quant_prefill_fp8_tc(
                 lo_fp8[b], lo_sc[b], part[b], x_fp8[b], x_sc[b],
                 next_hc_down_w, next_hc_down_sc, cnt, 8192u, 256u, 4u, pool.s_tc,
-                split_k, kTcGemm, kTcPost)) {
+                split_k, tc_ctas, post_ctas)) {
             return false;
         }
         if (!launch_hc_up_post_prefill_fp8_tc_gs(
@@ -2533,7 +2891,7 @@ bool launch_moe_hc_mix_l2_fused_prefill(
                 dst_mixed_fp8  ? (dst_mixed_fp8  + (uint64_t)t0 * 2048ull) : nullptr,
                 dst_mixed_fp8_sc ? (dst_mixed_fp8_sc + t0) : nullptr,
                 nullptr, nullptr, tmp_bf[b], cnt, cnt_tp, 2048u, 256u, 4u, pool.s_tc,
-                kTcGemm, kTcPost, true, true)) {
+                tc_ctas, post_ctas, true, true)) {
             return false;
         }
         if (cudaEventRecord(pool.ev_done[b], pool.s_tc) != cudaSuccess) return false;

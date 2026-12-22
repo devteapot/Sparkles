@@ -98,9 +98,50 @@ static inline bool dflash2_batch_cost_v311_enabled_host() {
     return enabled;
 }
 
+static inline bool dflash2_batch_cost_v312_enabled_host() {
+    static const bool enabled = []() -> bool {
+        const char* ev = std::getenv("SPARKLES_DF2_COST_V312");
+        if (ev != nullptr && (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "true") == 0 || std::strcmp(ev, "on") == 0)) {
+            return true;
+        }
+        return false;
+    }();
+    return enabled;
+}
+
 static inline float dflash2_batch_cost_ms(uint32_t B, uint32_t kd, bool gdn_bf16, bool post24b = true) {
     const uint32_t idx = (kd <= DFLASH2_MAX_BATCH_DRAFT) ? kd : DFLASH2_MAX_BATCH_DRAFT;
     if (post24b) {
+        if (dflash2_batch_cost_v312_enabled_host()) {
+            /* Sprint 34A: Post-S33 + Batched Lazy GDN Commit (-0.62/-0.94/-1.26 ms/rd for B=2/3/4). */
+            constexpr float kV312B2Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                12.38f, 15.18f, 16.78f, 18.48f, 19.98f, 21.38f, 22.68f, 23.88f,
+                24.78f, 25.63f, 26.43f, 27.23f, 28.03f, 28.83f, 29.63f
+            };
+            constexpr float kV312B3Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                13.26f, 16.31f, 18.16f, 20.16f, 22.06f, 23.86f, 25.46f, 26.91f,
+                28.16f, 29.36f, 30.56f, 31.76f, 32.96f, 34.16f, 35.36f
+            };
+            constexpr float kV312B4Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                14.14f, 17.54f, 19.59f, 22.04f, 24.34f, 26.44f, 28.29f, 30.04f,
+                31.59f, 33.14f, 34.69f, 36.24f, 37.79f, 39.34f, 40.89f
+            };
+            constexpr float kV312B2Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                12.88f, 15.78f, 17.48f, 19.28f, 20.88f, 22.38f, 23.78f, 25.08f,
+                26.03f, 26.93f, 27.78f, 28.63f, 29.48f, 30.33f, 31.18f
+            };
+            constexpr float kV312B3Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                13.96f, 17.21f, 19.21f, 21.36f, 23.41f, 25.36f, 27.11f, 28.71f,
+                30.06f, 31.36f, 32.66f, 33.96f, 35.26f, 36.56f, 37.86f
+            };
+            constexpr float kV312B4Fp32[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
+                15.09f, 18.79f, 21.04f, 23.74f, 26.29f, 28.64f, 30.69f, 32.64f,
+                34.34f, 36.04f, 37.74f, 39.44f, 41.14f, 42.84f, 44.54f
+            };
+            if (B <= 2u) return gdn_bf16 ? kV312B2Bf16[idx] : kV312B2Fp32[idx];
+            if (B == 3u) return gdn_bf16 ? kV312B3Bf16[idx] : kV312B3Fp32[idx];
+            return gdn_bf16 ? kV312B4Bf16[idx] : kV312B4Fp32[idx];
+        }
         if (!dflash2_batch_cost_v311_enabled_host()) {
             constexpr float kV39B2Bf16[DFLASH2_MAX_BATCH_DRAFT + 1u] = {
                 13.40f, 16.80f, 18.50f, 20.40f, 22.10f, 23.70f, 25.10f, 26.40f,
@@ -909,6 +950,18 @@ void launch_batch_df_gdn_conv_silu_verify(
     uint64_t lin_hist_stride,
     cudaStream_t stream);
 
+/* Device-resident per-session ping-pong state for 100% lossless batched lazy GDN commit (B=1..4).
+ * Eliminates the entire batch_df_gdn_commit_recovery kernel (~1.26 ms/rd at B=4, ~0.62 ms/rd at B=2)
+ * by folding previous-round rank-1 commits into the next round's batch_df_gdn_scan_verify in FP32 regs.
+ * Supports both CLI contiguous slots (d_slot_ids == nullptr -> slot = s) and Serving arbitrary slot_ids[s]. */
+struct DFlash2BatchLazyGdnState {
+    uint32_t pending[DFLASH2_MAX_BATCH];    /* 0 = clean, 1..DFLASH2_MAX_BATCH_W = pending steps in rec[bank[s]][s] */
+    uint32_t bank[DFLASH2_MAX_BATCH];       /* 0 or 1: ping-pong bank holding pending recovery for lane s */
+    int32_t  owner_slot[DFLASH2_MAX_BATCH]; /* engine slot_id currently owning lane s (-1 = unassigned) */
+    uint32_t active_mask;                   /* bitmask of lanes written on last mark_pending */
+    uint32_t _pad[3];
+};
+
 bool launch_batch_df_gdn_scan_verify(
     float* d_lin_o,
     const void* d_lin_state_all,
@@ -927,6 +980,72 @@ bool launch_batch_df_gdn_scan_verify(
     uint64_t lin_state_stride,
     cudaStream_t stream,
     bool state_bf16 = false);
+
+/* Lossless lazy-commit-aware batched GDN scan-verify (B=1..4, zero PDL, CUDA-Graph safe).
+ * Double-buffered per-layer recovery layout:
+ *   d_rec_delta_layer : [2, B_stride, DFLASH2_MAX_BATCH_W, Hv, Dl]
+ *   d_rec_k_layer     : [2, B_stride, DFLASH2_MAX_BATCH_W, Hk, Dl]
+ *   d_rec_decay_layer : [2, B_stride, DFLASH2_MAX_BATCH_W, Hv]
+ * When d_lazy_gdn != nullptr && d_lazy_gdn->pending[s] > 0, applies pending[s] updates from
+ * rd_bank = bank[s] & 1 into d_lin_state_all[slot] in FP32 regs (writing back ONCE), then scans
+ * W tokens into wr_bank = rd_bank ^ 1. Optional d_slot_ids maps lane s -> engine slot_id. */
+bool launch_batch_df_gdn_scan_verify_lazy(
+    float* d_lin_o,
+    void* d_lin_state_all,
+    const float* d_qkv,
+    const float* d_ga,
+    const float* d_gb,
+    float* d_rec_delta_layer,
+    float* d_rec_k_layer,
+    float* d_rec_decay_layer,
+    const DFlash2BatchLazyGdnState* d_lazy_gdn,
+    uint32_t B,
+    uint32_t B_stride,
+    uint32_t W,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    bool vhead_tiled,
+    uint64_t lin_state_stride,
+    cudaStream_t stream,
+    bool state_bf16 = false,
+    const uint32_t* d_slot_ids = nullptr);
+
+/* 1-block 32-thread marker (~2 us): flips bank[s] ^= 1 and sets pending[s] = min(d_n_acc[s] + 1, W_max)
+ * for s in [0..B-1]. Replaces launch_batch_df_gdn_commit_recovery on steady-state speculative rounds! */
+void launch_batch_df_gdn_lazy_mark_pending(
+    DFlash2BatchLazyGdnState* d_lazy_gdn,
+    const uint32_t* d_n_acc,
+    uint32_t B,
+    cudaStream_t stream,
+    const uint32_t* d_slot_ids = nullptr);
+
+/* Materialize (flush) pending lazy GDN updates for lanes selected by lane_mask (default 0xF = all 4 lanes)
+ * into d_state_ptrs[g][owner_slot[s]] and race-freely clear pending[s] = 0. Call when a session finishes,
+ * evicts, changes batch lane, or switches to a non-batched path. */
+bool launch_batch_df_gdn_lazy_materialize(
+    void* const* d_state_ptrs,
+    const uint8_t* d_vhead_tiled,
+    const float* d_rec_delta, /* [num_gdn_layers, 2, B_stride, DFLASH2_MAX_BATCH_W, Hv, Dl] */
+    const float* d_rec_k,     /* [num_gdn_layers, 2, B_stride, DFLASH2_MAX_BATCH_W, Hk, Dl] */
+    const float* d_rec_decay, /* [num_gdn_layers, 2, B_stride, DFLASH2_MAX_BATCH_W, Hv] */
+    DFlash2BatchLazyGdnState* d_lazy_gdn,
+    uint32_t B_stride,
+    uint32_t num_gdn_layers,
+    uint32_t Hk,
+    uint32_t Hv,
+    uint32_t Dl,
+    uint64_t lin_state_stride,
+    cudaStream_t stream,
+    bool state_bf16 = false,
+    uint32_t lane_mask = 0xFu);
+
+/* Reset pending[s] = 0 & owner_slot[s] = -1 for lanes in lane_mask WITHOUT applying pending commits
+ * (for initialization, session abort, or state rollback). */
+void launch_batch_df_gdn_lazy_reset(
+    DFlash2BatchLazyGdnState* d_lazy_gdn,
+    cudaStream_t stream,
+    uint32_t lane_mask = 0xFu);
 
 void launch_batch_df_eval_accept(
     DFlash2BatchVerifyState* d_bvst,
@@ -1287,6 +1406,73 @@ static inline SuffixMatch dflash2_suffix_lookup_adaptive_bigjump(
     return (sm.count > 0) ? sm : empty;
 }
 
+/* Sprint 34A: Confidence-scaled suffix horizon helper (eliminates T=32 over-drafting on short
+ * match_len=8..11 <think> repeats while preserving full T=32/64 verbatim copy bursts at ml>=16!). */
+static inline uint32_t dflash2_suffix_scaled_cap_for_match_len(int match_len) noexcept {
+    if (match_len < 6)  return 7u;   /* T <= 8  (~19 ms) */
+    if (match_len < 8)  return 11u;  /* T <= 12 (~22 ms) */
+    if (match_len < 12) return 15u;  /* T <= 16 (~25 ms; 1.7x faster per <think> suffix round!) */
+    if (match_len < 16) return 23u;  /* T <= 24 (~31 ms) */
+    return DFLASH2_SUFFIX_NORMAL_MAX_DRAFT; /* 31 (T <= 32), or 63 via big-jump when cons >= 48 */
+}
+
+static inline uint32_t dflash2_suffix_select_draft_count_scaled(
+    const SuffixMatch& sm,
+    uint32_t remaining_budget,
+    uint32_t normal_cap = DFLASH2_SUFFIX_NORMAL_MAX_DRAFT,
+    bool allow_bigjump = true) noexcept
+{
+    if (sm.count <= 0 || remaining_budget == 0u) return 0u;
+    const uint32_t ml_cap = dflash2_suffix_scaled_cap_for_match_len(sm.match_len);
+    const uint32_t eff_cap = (ml_cap < normal_cap) ? ml_cap : normal_cap;
+    return dflash2_suffix_select_draft_count(sm, remaining_budget, eff_cap, allow_bigjump);
+}
+
+static inline SuffixMatch dflash2_suffix_lookup_adaptive_scaled(
+    const SuffixIndex& idx,
+    uint32_t remaining_budget,
+    int min_match_len = 0,
+    int min_cnt = 0,
+    bool allow_ext_burst = true,
+    bool require_repeat_below_6 = true,
+    bool allow_bigjump = true,
+    uint32_t normal_cap = DFLASH2_SUFFIX_NORMAL_MAX_DRAFT) noexcept
+{
+    SuffixMatch sm = dflash2_suffix_lookup_adaptive_bigjump(
+        idx, remaining_budget, min_match_len, min_cnt,
+        allow_ext_burst, require_repeat_below_6, allow_bigjump, normal_cap);
+    if (sm.count <= 0) return SuffixMatch{};
+    sm.count = static_cast<int>(dflash2_suffix_select_draft_count_scaled(
+        sm, remaining_budget, normal_cap, allow_bigjump && dflash2_suffix_bigjump_enabled()));
+    return (sm.count > 0) ? sm : SuffixMatch{};
+}
+
+/* Sprint 34A: Lossless stochastic (temp > 0, e.g. T=0.6) suffix lookup capped to DFLASH2_MAX_BATCH_DRAFT (14).
+ * Verified via point-mass exact rejection sampling (k_eff == 0 in launch_dflash2_verify_sampled -> 100% lossless).
+ * Requires stricter match_len >= 8 and consensus_count >= 6 by default to avoid low-acceptance stochastic rejects. */
+static inline SuffixMatch dflash2_suffix_lookup_sampled(
+    const SuffixIndex& idx,
+    uint32_t remaining_budget,
+    int min_match_len = 8,
+    int min_cnt = 6,
+    uint32_t max_draft = DFLASH2_MAX_BATCH_DRAFT) noexcept
+{
+    SuffixMatch empty{};
+    if (remaining_budget == 0u || max_draft == 0u) return empty;
+    const uint32_t cap = (max_draft < DFLASH2_MAX_BATCH_DRAFT) ? max_draft : DFLASH2_MAX_BATCH_DRAFT;
+    const uint32_t eff_cap = (remaining_budget < cap) ? remaining_budget : cap;
+    SuffixMatch sm = idx.lookup_adaptive(
+        static_cast<int>(eff_cap), min_match_len, min_cnt,
+        /*allow_ext_burst=*/true, /*require_repeat_below_6=*/true);
+    if (sm.count <= 0) return empty;
+    const uint32_t ml_cap = dflash2_suffix_scaled_cap_for_match_len(sm.match_len);
+    uint32_t lim = static_cast<uint32_t>(sm.count);
+    if (ml_cap < lim)  lim = ml_cap;
+    if (eff_cap < lim) lim = eff_cap;
+    sm.count = static_cast<int>(lim);
+    return (sm.count > 0) ? sm : empty;
+}
+
 /* Device verify state for linear T <= 64 Q2-greedy suffix big-jump steps (no layout change to DFlash2VerifyState). */
 struct DFlash2Linear64VerifyState {
     int32_t  vtoks[DFLASH2_SUFFIX_BIGJUMP_MAX_T];      /* [0]=anchor, [1..kd]=suffix drafts (kd <= 63) */
@@ -1360,10 +1546,21 @@ bool  dflash2_set_verify_cost_table(
 bool  dflash2_reset_verify_cost_table(cudaStream_t stream = nullptr);
 
 /* Sprint 32C: v3.9.0+S32C (MOEI3GU1+MOEI3DN1+31C+S32C) measured GB10 VerBusy(T) cost curve.
- * Opt-in via SPARKLES_DF2_COST_V39=1 (default OFF for clean Track 32E A/B). */
+ * Opt-in via SPARKLES_DF2_COST_V39=1 (default ON; opt-out via =0). */
 bool  dflash2_cost_v39_enabled();
 void  dflash2_verify_cost_table_init_v39(DFlash2VerifyCostTable* out);
 bool  dflash2_apply_v39_cost_table(cudaStream_t stream = nullptr);
+
+/* Sprint 34A: Post-S33 (DENSEW4R1 + MOEI3 T<=64 + S33B/C) measured GB10 VerBusy(T) cost curve
+ * (T1=10.45, T8=20.71, T12=23.90, T16=27.70, T20=30.90, T24=33.90, T32=39.75 ms) + Batched Lazy GDN cost table.
+ * Opt-in via SPARKLES_DF2_COST_V312=1 (clean env toggle for Track 34E A/B; auto-applied by dflash2_apply_v39_cost_table). */
+bool  dflash2_cost_v312_enabled();
+void  dflash2_verify_cost_table_init_v312(DFlash2VerifyCostTable* out);
+bool  dflash2_apply_v312_cost_table(cudaStream_t stream = nullptr);
+
+/* Sprint 34A: Square-root per-token calibration damping (SPARKLES_DF2_CAL_SQRT=1) preventing
+ * exponential over-damping pcal^d on high-acceptance code/structured chains. */
+bool  dflash2_cal_sqrt_enabled();
 
 /* Opt-in 8-bin online EMA confidence calibrator (SPARKLES_DF2_CAL8, default 0/OFF). */
 struct DFlash2Cal8State {
