@@ -36,6 +36,9 @@
 
 namespace sparkles {
 
+class JsonSchemaGrammar;
+class VocabTrieIndex;
+
 struct SchedulerConfig {
     uint32_t mixed_prefill_quantum       = 256u;  /* Prefill slice when active_decodes > 0 */
     uint32_t solo_prefill_quantum        = 4096u; /* Prefill slice when active_decodes == 0 */
@@ -133,9 +136,14 @@ struct RequestSpec {
     SamplingParams           sampling{};
     SteeringParams           steering{};
     bool                     start_in_think = false;
+    bool                     allow_think_before_grammar = true;
     bool                     ignore_eos = false;
     bool                     return_prompt_logprobs = false;
     bool                     return_gen_logprobs    = false;
+
+    /* Optional token-level constrained decoding grammar & cached vocab byte-trie (nullptr => unconstrained). */
+    std::shared_ptr<const JsonSchemaGrammar> grammar;
+    std::shared_ptr<const VocabTrieIndex>    vocab_trie;
 
     /* Optional callbacks for uniform raw suffix tokenization & post-turn visible-key construction */
     SuffixTokenizeFn         tokenize_suffix;

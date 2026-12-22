@@ -1114,6 +1114,7 @@ int main() {
             f"-I{src_dir}",
             cpp_path,
             os.path.join(src_dir, "sparkles_scheduler.cpp"),
+            os.path.join(src_dir, "core", "json_schema_grammar.cpp"),
             "-lpthread",
             "-o", bin_path,
         ]

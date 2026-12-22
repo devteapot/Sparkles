@@ -830,6 +830,13 @@ struct M5Engine {
     uint32_t*      d_seen_mask      = nullptr; /* [max_batch, seen_mask_words] for presence_penalty */
     uint32_t       seen_mask_words  = 0u;      /* (vocab_size + 31) / 32 */
 
+    /* Lazily allocated ONLY on first constrained-decoding mask upload (0 B VRAM on normal serving). */
+    uint32_t*            d_vocab_masks         = nullptr; /* [max_batch, vocab_mask_words] */
+    uint8_t*             d_vocab_mask_active   = nullptr; /* [max_batch] */
+    uint32_t             vocab_mask_words      = 0u;
+    std::vector<uint8_t> h_vocab_mask_active;             /* [max_batch] */
+    uint32_t             active_vocab_mask_cnt = 0u;
+
     /* Wave 2 & Wave 3 optional modules + Sprint 3 Full-Step Decode CUDA Graphs */
     M5MtpModule*          mtp    = nullptr;
     M5VisionModule*       vision = nullptr;

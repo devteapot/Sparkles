@@ -605,6 +605,31 @@ int test_tekken_tokenizer_and_v15_chat(const std::string& tmp_dir) {
               "enable_thinking=0 must emit reasoning_effort='none' when 'none' is in builder values");
     }
 
+    /* Official Mistral V15 [MODEL_SETTINGS] "json_schema" serialization parity */
+    {
+        CHECK(tok.has_model_settings_json_schema(),
+              "tekken.json with model_settings_builder.json_schema must set has_model_settings_json_schema()");
+        sparkles::ChatMessage u1{}; u1.role = "user"; u1.content = "Hi";
+
+        /* 1. reasoning_effort + json_schema together (Python json.dumps spacing) */
+        sparkles::ChatTemplateOptions js_opts{};
+        js_opts.reasoning_effort = "low";
+        js_opts.response_format_json_schema = R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})";
+        const auto rc_js = tok.apply_chat_template({u1}, js_opts);
+        CHECK(tok.decode(rc_js.token_ids, false) ==
+              R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "low", "json_schema": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}}[/MODEL_SETTINGS][INST]Hi[/INST])",
+              "MODEL_SETTINGS must emit both reasoning_effort and Python-spaced json_schema");
+
+        /* 2. json_schema with thinking disabled (no reasoning_effort emitted, json_schema preserved + [THINK][/THINK] closed) */
+        sparkles::ChatTemplateOptions js_nothink{};
+        js_nothink.enable_thinking = 0;
+        js_nothink.response_format_json_schema = R"({"type": "object"})";
+        const auto rc_js_nt = tok.apply_chat_template({u1}, js_nothink);
+        CHECK(tok.decode(rc_js_nt.token_ids, false) ==
+              R"(<s>[MODEL_SETTINGS]{"json_schema": {"type": "object"}}[/MODEL_SETTINGS][INST]Hi[/INST][THINK][/THINK])",
+              "MODEL_SETTINGS with enable_thinking=0 must emit json_schema alone and close [THINK][/THINK]");
+    }
+
     std::printf("[PASS] Tekken n4-v6 BPE + Mistral v15 chat template + is_control + M5StreamDecoder\n");
     return 0;
 }

@@ -11,6 +11,7 @@
  *      and incremental SSE state machine.
  */
 
+#include "core/json_schema_grammar.h"
 #include "core/sparkles_backend.h"
 #include "core/sparkles_image.h"
 #include "core/sparkles_tokenizer.h"
@@ -1526,6 +1527,8 @@ struct ResponsesParsedRequest {
     bool                     parse_tool_calls = false;
     ChatTemplateOptions      topts{};
     uint32_t                 thinking_budget_tokens = 0u;
+    std::shared_ptr<const JsonSchemaGrammar> grammar;
+    bool                     allow_think_before_grammar = true;
     std::vector<std::string> stop_seqs;
     bool                     stream = false;
     bool                     ignore_eos = false;
@@ -2111,6 +2114,25 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
                     }
                     out.topts.enable_thinking = 1;
                     out.thinking_budget_tokens = (uint32_t)std::min<int64_t>(bval, (int64_t)max_ctx);
+                }
+            }
+        }
+    }
+
+    out.allow_think_before_grammar = (out.topts.enable_thinking != 0);
+
+    /* Optional structured outputs: text.format = { type: "text" | "json_object" | "json_schema", ... } */
+    if (const JsonValue* text_v = body.get("text")) {
+        if (!text_v->is_null()) {
+            if (!text_v->is_object()) {
+                err = "'text' must be a JSON object";
+                return false;
+            }
+            if (const JsonValue* fmt_v = text_v->get("format")) {
+                if (!parse_and_compile_response_format(
+                        fmt_v, /*flat_responses_api=*/true,
+                        out.grammar, out.topts.response_format_json_schema, err)) {
+                    return false;
                 }
             }
         }

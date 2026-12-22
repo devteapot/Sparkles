@@ -19,6 +19,7 @@
  *   - POST /tokenize             (vLLM-compatible pure-CPU tokenization for raw prompt or chat messages)
  */
 
+#include "core/json_schema_grammar.h"
 #include "core/sparkles_backend.h"
 #include "core/sparkles_cpu_affinity.h"
 #include "core/sparkles_image.h"
@@ -2402,8 +2403,12 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
                                            ParsedTools& ptools,
                                            RenderedChat& rendered,
                                            std::string& err,
-                                           uint32_t* out_thinking_budget_tokens = nullptr) {
+                                           uint32_t* out_thinking_budget_tokens = nullptr,
+                                           std::shared_ptr<const JsonSchemaGrammar>* out_grammar = nullptr,
+                                           bool* out_allow_think_before_grammar = nullptr) {
     if (out_thinking_budget_tokens) *out_thinking_budget_tokens = 0u;
+    if (out_grammar) out_grammar->reset();
+    if (out_allow_think_before_grammar) *out_allow_think_before_grammar = true;
     if (!parse_tools_and_choice(body, ptools, err)) {
         return false;
     }
@@ -2665,6 +2670,19 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
         }
     }
 
+    const bool explicit_disable_think = (topts.enable_thinking == 0 || effort_is_off);
+    if (out_allow_think_before_grammar) *out_allow_think_before_grammar = !explicit_disable_think;
+
+    std::shared_ptr<const JsonSchemaGrammar> compiled_grammar;
+    if (const JsonValue* rf_v = body.get("response_format")) {
+        if (!parse_and_compile_response_format(
+                rf_v, /*flat_responses_api=*/false,
+                compiled_grammar, topts.response_format_json_schema, err)) {
+            return false;
+        }
+    }
+    if (out_grammar) *out_grammar = std::move(compiled_grammar);
+
     /* Bounded tokenization via Jinja template (when active and text-only) or native model chat encoder */
     rendered = RenderedChat{};
     if (ctx.use_jinja && ctx.jinja_tpl && !any_image) {
@@ -2695,10 +2713,21 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     RenderedChat rendered{};
     std::string chat_err;
     uint32_t thinking_budget_tokens = 0u;
+    std::shared_ptr<const JsonSchemaGrammar> compiled_grammar;
+    bool allow_think_before_grammar = true;
     if (!parse_and_render_chat_messages(body, ctx, max_prompt_bytes, max_ctx,
                                         /*allow_add_generation_prompt=*/false,
-                                        ptools, rendered, chat_err, &thinking_budget_tokens)) {
+                                        ptools, rendered, chat_err,
+                                        &thinking_budget_tokens,
+                                        &compiled_grammar,
+                                        &allow_think_before_grammar)) {
         send_error(fd, 400, "Bad Request", chat_err);
+        return;
+    }
+    if (compiled_grammar && !ctx.backend->caps().has_vocab_mask) {
+        send_error(fd, 400, "Bad Request",
+                   "Token-level structured outputs ('response_format') are not supported by backend '" +
+                   ctx.backend->caps().model_arch + "'");
         return;
     }
     if (rendered.truncated_by_limit || rendered.token_ids.size() >= max_ctx) {
@@ -2783,6 +2812,11 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     spec.steering               = steer_p;
     spec.start_in_think         = rendered.thinking_prefilled_open;
     spec.ignore_eos             = body.bool_or("ignore_eos", false);
+    if (compiled_grammar) {
+        spec.grammar                    = std::move(compiled_grammar);
+        spec.vocab_trie                 = VocabTrieIndex::get_or_build(*ctx.tokenizer);
+        spec.allow_think_before_grammar = allow_think_before_grammar;
+    }
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -3721,6 +3755,12 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         send_error(fd, 400, "Bad Request", perr);
         return;
     }
+    if (rreq.grammar && !ctx.backend->caps().has_vocab_mask) {
+        send_error(fd, 400, "Bad Request",
+                   "Token-level structured outputs ('text.format') are not supported by backend '" +
+                   ctx.backend->caps().model_arch + "'");
+        return;
+    }
 
     SamplingParams sp{};
     proto::SamplingPresenceFlags sp_flags{};
@@ -3789,6 +3829,11 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
     spec.steering               = steer_p;
     spec.start_in_think         = rendered.thinking_prefilled_open;
     spec.ignore_eos             = rreq.ignore_eos;
+    if (rreq.grammar) {
+        spec.grammar                    = std::move(rreq.grammar);
+        spec.vocab_trie                 = VocabTrieIndex::get_or_build(*ctx.tokenizer);
+        spec.allow_think_before_grammar = rreq.allow_think_before_grammar;
+    }
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -4597,6 +4642,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     {
+        if (port == 0) {
+            struct sockaddr_in bound{};
+            socklen_t blen = sizeof(bound);
+            if (getsockname(listen_fd, (struct sockaddr*)&bound, &blen) == 0) {
+                port     = (int)ntohs(bound.sin_port);
+                ctx.port = port;
+            }
+        }
         int lflags = fcntl(listen_fd, F_GETFL, 0);
         if (lflags >= 0) fcntl(listen_fd, F_SETFL, lflags | O_NONBLOCK);
     }

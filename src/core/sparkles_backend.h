@@ -79,6 +79,9 @@ struct BackendCapabilities {
     /* Teacher-forced prompt logprobs & single-slot decode logprob capability */
     bool                 has_prompt_logprobs  = false;
 
+    /* Token-level constrained decoding vocab bitmask capability */
+    bool                 has_vocab_mask       = false;
+
     /* Recommended default sampling hints (applied only when omitted by caller) */
     float                default_min_p        = 0.0f;
 
@@ -371,6 +374,18 @@ public:
     virtual bool rewind_slot_to_pos(uint32_t sess, uint32_t target_pos) {
         (void)sess;
         (void)target_pos;
+        return false;
+    }
+
+    /* ---- 9. Optional Token-Level Constrained Decoding Vocab Bitmask ----
+     * Uploads a packed host bitmask (uint32_t[(vocab_size+31)/32], bit v == 1 => token v allowed)
+     * for `sess` to apply in-place on FP32 logits right before sampling.
+     * Passing `mask_words == nullptr` (or `num_words == 0`) clears the active mask for `sess`
+     * with ZERO GPU allocations or overhead on unconstrained requests. */
+    virtual bool set_slot_vocab_mask(uint32_t sess, const uint32_t* mask_words, uint32_t num_words) {
+        (void)sess;
+        (void)mask_words;
+        (void)num_words;
         return false;
     }
 };

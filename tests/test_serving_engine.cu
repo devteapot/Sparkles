@@ -22,6 +22,7 @@
 #include "qwen4_tokenizer.h"
 #include "qwen4_bpe.h"
 #include "qwen4_backend.h"
+#include "core/json_schema_grammar.h"
 #include "core/sparkles_registry.h"
 #include "core/steering_svec.h"
 #include "sparkles_jinja.h"
@@ -8196,6 +8197,266 @@ static void test_think_phase_routing_and_spec_truncation() {
            "33F needs_think_phase_truncation()==false never truncates/rewinds!)\n");
 }
 
+/* ============================================================================
+ * 34. Constrained JSON Schema Decoding (Scheduler + Thinking + Budget + Mixed Batch)
+ * ============================================================================ */
+
+class MockConstrainedBackend final : public SparklesBackend {
+public:
+    static constexpr int32_t TOK_EOS         = 2;
+    static constexpr int32_t TOK_THINK_OPEN  = 34;
+    static constexpr int32_t TOK_THINK_CLOSE = 35;
+
+    std::vector<std::string> vocab;
+    std::vector<bool>        is_special;
+    std::vector<uint32_t>    pos;
+    std::vector<std::vector<uint32_t>> active_mask;
+    std::vector<bool>                  mask_enabled;
+    std::vector<int32_t>               preferred_seq; /* Preferred next token per step per slot (or fallback first allowed) */
+    std::vector<size_t>                step_idx;
+    uint64_t                           nonnull_mask_calls = 0ull;
+    uint64_t                           spec_calls         = 0ull;
+    BackendCapabilities                caps_{};
+
+    MockConstrainedBackend() {
+        vocab.resize(300u);
+        is_special.assign(300u, false);
+        for (int i = 0; i < 40; ++i) is_special[(size_t)i] = true;
+        vocab[TOK_EOS]         = "</s>";
+        vocab[TOK_THINK_OPEN]  = "[THINK]";
+        vocab[TOK_THINK_CLOSE] = "[/THINK]";
+        /* Map printable ASCII [32..126] to token IDs [100..194] */
+        for (int c = 32; c <= 126; ++c) {
+            vocab[(size_t)(100 + (c - 32))] = std::string(1, (char)c);
+        }
+        vocab[200] = "PROSE";
+        vocab[201] = "\n";
+        vocab[202] = "\"ok\"";
+        vocab[203] = "true";
+        vocab[204] = "false";
+
+        caps_.model_arch           = "mock_constrained";
+        caps_.default_model_name   = "MockConstrained";
+        caps_.max_batch            = 4u;
+        caps_.max_ctx              = 1024u;
+        caps_.vocab_size           = (uint32_t)vocab.size();
+        caps_.paged_kv             = true;
+        caps_.kv_page_tokens       = 16u;
+        caps_.kv_pool_pages        = 128u;
+        caps_.max_pages_per_seq    = 64u;
+        caps_.eos_token_ids        = {TOK_EOS};
+        caps_.has_speculation      = true;
+        caps_.has_mtp              = true;
+        caps_.has_batch_mtp        = true;
+        caps_.batch_mtp_cap        = 4u;
+        caps_.batch_mtp_depth      = 2u;
+        caps_.has_vocab_mask       = true;
+
+        pos.assign(caps_.max_batch, 0u);
+        active_mask.resize(caps_.max_batch);
+        mask_enabled.assign(caps_.max_batch, false);
+        step_idx.assign(caps_.max_batch, 0u);
+    }
+
+    static int32_t ascii_tok(char c) { return 100 + ((int32_t)(unsigned char)c - 32); }
+
+    const BackendCapabilities& caps() const override { return caps_; }
+    double gpu_allocated_gb() const override { return 0.0; }
+    void sync_stream() override {}
+    void reset_session(uint32_t s) override { pos[s] = 0u; mask_enabled[s] = false; step_idx[s] = 0u; }
+    uint32_t session_pos(uint32_t s) const override { return pos[s]; }
+    bool set_session_pages(uint32_t, const int32_t*, uint32_t) override { return true; }
+    bool copy_kv_page(int32_t, int32_t) override { return true; }
+
+    bool set_slot_vocab_mask(uint32_t sess, const uint32_t* mask_words, uint32_t num_words) override {
+        if (!mask_words || num_words == 0u) {
+            mask_enabled[sess] = false;
+            return true;
+        }
+        nonnull_mask_calls += 1ull;
+        active_mask[sess].assign(mask_words, mask_words + num_words);
+        mask_enabled[sess] = true;
+        return true;
+    }
+
+    int32_t pick_token(uint32_t sess) {
+        int32_t cand = 200; /* default prose token that MUST be blocked in JSON_BODY! */
+        if (step_idx[sess] < preferred_seq.size()) {
+            cand = preferred_seq[step_idx[sess]];
+        }
+        step_idx[sess] += 1u;
+        if (!mask_enabled[sess]) return cand;
+        auto allowed = [&](int32_t id) -> bool {
+            if (id < 0 || (uint32_t)id >= caps_.vocab_size) return false;
+            return ((active_mask[sess][(size_t)id >> 5] >> (id & 31)) & 1u) != 0u;
+        };
+        if (allowed(cand)) return cand;
+        /* Pick first allowed token in [0, V) */
+        for (uint32_t id = 0u; id < caps_.vocab_size; ++id) {
+            if (allowed((int32_t)id)) return (int32_t)id;
+        }
+        return TOK_EOS;
+    }
+
+    bool prefill_chunk(uint32_t sess, const int32_t*, uint32_t T,
+                       bool compute_next_token, const SamplingParams*,
+                       int32_t* next_token_out, bool) override {
+        pos[sess] += T;
+        if (compute_next_token && next_token_out) *next_token_out = pick_token(sess);
+        return true;
+    }
+
+    bool decode_batch(uint32_t B, const uint32_t* slot_ids, const int32_t*,
+                      const SamplingParams*, int32_t* next_tokens_out) override {
+        for (uint32_t i = 0u; i < B; ++i) {
+            uint32_t s = slot_ids[i];
+            pos[s] += 1u;
+            next_tokens_out[i] = pick_token(s);
+        }
+        return true;
+    }
+
+    uint32_t mtp_slot_pos(uint32_t sess) const override { return pos[sess] > 0u ? pos[sess] - 1u : 0u; }
+
+    bool spec_step_slot0_ex(int32_t, uint32_t, bool, bool, std::vector<int32_t>& emitted_out,
+                            uint64_t* out_drafted, uint64_t* out_accepted, const SamplingParams*, bool) override {
+        spec_calls += 1ull;
+        pos[0] += 1u;
+        emitted_out = {pick_token(0u)};
+        if (out_drafted)  *out_drafted  = 1ull;
+        if (out_accepted) *out_accepted = 1ull;
+        return true;
+    }
+    bool spec_step_batch_ex(BatchSpecMode, uint32_t, const uint32_t*, const int32_t*,
+                            const uint32_t*, bool, BatchSpecResult&, const SamplingParams*,
+                            const uint8_t*) override {
+        spec_calls += 1ull;
+        return false;
+    }
+};
+
+static void test_constrained_json_schema_decoding() {
+    printf("[Test 34] Constrained JSON Schema Decoding (Scheduler + Thinking + Budget + Mixed Batch)...\n");
+
+    MockConstrainedBackend be;
+    auto trie = VocabTrieIndex::build(
+        be.caps().vocab_size,
+        [&](int32_t id) { return be.vocab[(size_t)id]; },
+        [&](int32_t id) { return be.is_special[(size_t)id]; });
+    assert(trie != nullptr);
+
+    JsonValue sv;
+    std::string perr;
+    assert(JsonParser::parse(
+        R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})",
+        sv, &perr));
+    auto grammar = JsonSchemaGrammar::compile(sv, perr);
+    assert(grammar != nullptr);
+
+    SchedulerConfig scfg{};
+    scfg.think_open_id  = MockConstrainedBackend::TOK_THINK_OPEN;
+    scfg.think_close_id = MockConstrainedBackend::TOK_THINK_CLOSE;
+    scfg.max_prefix_checkpoints = 0u;
+    SparklesScheduler sched(&be, scfg);
+
+    /* 34A: Unconstrained request incurs ZERO vocab mask calls and KEEPS speculation! */
+    {
+        be.preferred_seq = {200, 200, MockConstrainedBackend::TOK_EOS};
+        RequestSpec r{};
+        r.prompt_tokens = {50, 51, 52};
+        r.max_tokens    = 8u;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+        assert(be.nonnull_mask_calls == 0ull);
+        assert(be.spec_calls > 0ull);
+    }
+
+    /* 34B: Constrained request with [THINK] + thinking_budget_tokens=2 -> forces [/THINK] -> valid JSON -> EOS */
+    {
+        be.nonnull_mask_calls = 0ull;
+        be.spec_calls = 0ull;
+        /* Model wants to emit [THINK], then 5 prose tokens (budget=2 forces [/THINK]!),
+         * then prose (blocked by mask!), then exact JSON {"ok":true}, then prose (blocked -> EOS!) */
+        be.preferred_seq = {
+            MockConstrainedBackend::TOK_THINK_OPEN,
+            200, 200, 200, /* budget=2 overrides 3rd token to [/THINK] */
+            MockConstrainedBackend::ascii_tok('{'),
+            202, /* "\"ok\"" */
+            MockConstrainedBackend::ascii_tok(':'),
+            203, /* "true" */
+            MockConstrainedBackend::ascii_tok('}'),
+            200  /* prose after '}' MUST be blocked; only EOS allowed! */
+        };
+        RequestSpec r{};
+        r.prompt_tokens              = {60, 61, 62};
+        r.max_tokens                 = 32u;
+        r.thinking_budget_tokens     = 2u;
+        r.grammar                    = grammar;
+        r.vocab_trie                 = trie;
+        r.allow_think_before_grammar = true;
+        auto h = sched.submit(r);
+        while (sched.has_pending_work()) sched.step_once();
+
+        assert(be.spec_calls == 0ull);
+        assert(be.nonnull_mask_calls > 0ull);
+
+        std::string json_out;
+        bool after_think = false;
+        bool saw_think_open = false, saw_think_close = false;
+        TokenEvent ev{};
+        while (h->pop_event(ev)) {
+            if (ev.is_token) {
+                if (ev.token_id == MockConstrainedBackend::TOK_THINK_OPEN) saw_think_open = true;
+                else if (ev.token_id == MockConstrainedBackend::TOK_THINK_CLOSE) { saw_think_close = true; after_think = true; }
+                else if (after_think) json_out += be.vocab[(size_t)ev.token_id];
+            }
+            if (ev.finished) assert(ev.finish_reason == "stop");
+        }
+        assert(saw_think_open && saw_think_close);
+        assert(json_out == R"({"ok":true})");
+    }
+
+    /* 34C: Mixed concurrent B=2 batch (unconstrained + constrained) isolates masks cleanly */
+    {
+        sched.clear_caches();
+        be.preferred_seq = {
+            MockConstrainedBackend::ascii_tok('{'),
+            202, MockConstrainedBackend::ascii_tok(':'), 204, MockConstrainedBackend::ascii_tok('}'),
+            200, MockConstrainedBackend::TOK_EOS
+        };
+        RequestSpec r_free{};
+        r_free.prompt_tokens = {70, 71, 72};
+        r_free.max_tokens    = 6u;
+
+        RequestSpec r_cons{};
+        r_cons.prompt_tokens              = {80, 81, 82};
+        r_cons.max_tokens                 = 16u;
+        r_cons.grammar                    = grammar;
+        r_cons.vocab_trie                 = trie;
+        r_cons.allow_think_before_grammar = false;
+
+        auto h_free = sched.submit(r_free);
+        auto h_cons = sched.submit(r_cons);
+        while (sched.has_pending_work()) sched.step_once();
+
+        std::string cons_json;
+        TokenEvent ev{};
+        while (h_cons->pop_event(ev)) {
+            if (ev.is_token) cons_json += be.vocab[(size_t)ev.token_id];
+            if (ev.finished) assert(ev.finish_reason == "stop");
+        }
+        assert(cons_json == R"({"ok":false})");
+
+        int free_toks = 0;
+        while (h_free->pop_event(ev)) {
+            if (ev.is_token) ++free_toks;
+        }
+        assert(free_toks == 6);
+    }
+
+    printf("  PASS (34A 0-overhead unconstrained; 34B [THINK]+budget->JSON->EOS; 34C mixed B=2 isolation!)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && strcmp(argv[1], "--tok-cli") == 0) {
         return run_tokenizer_cli(argv[2], argv[3]);
@@ -8235,6 +8496,7 @@ int main(int argc, char** argv) {
     test_thinking_budget_enforcement();
     test_srpt_fifo_equal_length_tiebreak();
     test_think_phase_routing_and_spec_truncation();
+    test_constrained_json_schema_decoding();
     printf("=== ALL SERVING PARITY TESTS PASSED ===\n");
     return 0;
 }

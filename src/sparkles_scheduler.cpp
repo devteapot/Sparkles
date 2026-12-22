@@ -4,6 +4,7 @@
  */
 
 #include "sparkles_scheduler.h"
+#include "core/json_schema_grammar.h"
 #include "core/kv_disk_store.h"
 #include "core/sparkles_cpu_affinity.h"
 
@@ -602,6 +603,7 @@ struct ActiveRequest {
     bool                           in_tool_call         = false;
     bool                           in_think             = false;
     uint32_t                       think_tokens_emitted = 0u;
+    std::unique_ptr<ConstrainedDecodeSession> constrained_session;
 };
 
 struct Slot {
@@ -998,6 +1000,8 @@ struct SparklesScheduler::Impl {
     std::vector<uint32_t>            scratch_out_cnt;
     std::vector<uint8_t>             scratch_ignore_eos;
     std::vector<uint32_t>            deferred_ckpt_slots;
+    std::vector<uint8_t>             slot_has_active_mask;
+    std::vector<uint32_t>            scratch_vocab_mask;
 
     /* Online adaptive Batched MTP depth controller (active only when caps.mtp_adaptive) */
     BatchMtpAdaptiveState            mtp_adaptive{};
@@ -1017,6 +1021,7 @@ struct SparklesScheduler::Impl {
         max_pages_per_seq = caps.max_pages_per_seq;
         srpt_fifo_band    = parse_srpt_fifo_band_env();
         slots.resize(max_batch);
+        slot_has_active_mask.assign(max_batch, 0u);
         for (uint32_t s = 0u; s < max_batch; ++s) {
             slots[s].slot_id = s;
             slots[s].state   = SlotState::FREE;
@@ -1265,7 +1270,28 @@ struct SparklesScheduler::Impl {
             ar.think_tokens_emitted < std::numeric_limits<uint32_t>::max()) {
             ar.think_tokens_emitted += 1u;
         }
+        if (ar.constrained_session) {
+            ar.constrained_session->advance(tok);
+        }
         return tok;
+    }
+
+    void apply_slot_vocab_mask(const Slot& sl, bool will_sample) {
+        if (!caps.has_vocab_mask) return;
+        const bool need = will_sample && sl.req && sl.req->constrained_session &&
+                          sl.req->constrained_session->needs_mask();
+        if (!need) {
+            if (sl.slot_id < slot_has_active_mask.size() && slot_has_active_mask[sl.slot_id]) {
+                backend->set_slot_vocab_mask(sl.slot_id, nullptr, 0u);
+                slot_has_active_mask[sl.slot_id] = 0u;
+            }
+            return;
+        }
+        const uint32_t nwords = (caps.vocab_size + 31u) / 32u;
+        if (scratch_vocab_mask.size() != nwords) scratch_vocab_mask.resize(nwords);
+        sl.req->constrained_session->fill_allowed_mask(scratch_vocab_mask.data(), nwords);
+        backend->set_slot_vocab_mask(sl.slot_id, scratch_vocab_mask.data(), nwords);
+        if (sl.slot_id < slot_has_active_mask.size()) slot_has_active_mask[sl.slot_id] = 1u;
     }
 
     void apply_slot_steering(const Slot& sl) {
@@ -1306,6 +1332,10 @@ struct SparklesScheduler::Impl {
         sl.state     = SlotState::FREE;
         if (!backend->steering_vectors().empty()) {
             backend->set_slot_steering(sl.slot_id, -1, 0.0f, 0.0f, false, false);
+        }
+        if (caps.has_vocab_mask && sl.slot_id < slot_has_active_mask.size() && slot_has_active_mask[sl.slot_id]) {
+            backend->set_slot_vocab_mask(sl.slot_id, nullptr, 0u);
+            slot_has_active_mask[sl.slot_id] = 0u;
         }
     }
 
@@ -2398,6 +2428,10 @@ struct SparklesScheduler::Impl {
         if (!backend->steering_vectors().empty()) {
             backend->set_slot_steering(sl.slot_id, -1, 0.0f, 0.0f, false, false);
         }
+        if (caps.has_vocab_mask && sl.slot_id < slot_has_active_mask.size() && slot_has_active_mask[sl.slot_id]) {
+            backend->set_slot_vocab_mask(sl.slot_id, nullptr, 0u);
+            slot_has_active_mask[sl.slot_id] = 0u;
+        }
         if (keep_warm_idle && sl.pos > 0u) {
             sl.state = SlotState::IDLE;
             /* Archive completed turn checkpoint when paged KV prefix cache is active */
@@ -2660,7 +2694,7 @@ struct SparklesScheduler::Impl {
                 !slots[0].req->handle->cancelled.load(std::memory_order_acquire)) {
                 const Slot& sl = slots[0];
                 const ActiveRequest& ar = *sl.req;
-                const bool can_spec = (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
+                const bool can_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
                 if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx &&
                     thinking_tokens_remaining(ar) >= 2u) {
                     return true;
@@ -2674,7 +2708,8 @@ struct SparklesScheduler::Impl {
                         continue;
                     }
                     const ActiveRequest& ar = *sl.req;
-                    if (sl.pos + 2u <= max_ctx && ar.generated_count + 2u <= ar.spec.max_tokens &&
+                    if (!ar.constrained_session && sl.pos + 2u <= max_ctx &&
+                        ar.generated_count + 2u <= ar.spec.max_tokens &&
                         thinking_tokens_remaining(ar) >= 2u) {
                         const bool df_ok = caps.has_block_spec && sl.df_valid &&
                                            backend->block_spec_slot_valid(sl.slot_id);
@@ -2702,7 +2737,8 @@ struct SparklesScheduler::Impl {
                 }
                 const ActiveRequest& ar = *sl.req;
                 if (n_sids < 32u) sids[n_sids++] = sl.slot_id;
-                if (sl.pos + 2u > max_ctx || ar.generated_count >= ar.spec.max_tokens ||
+                if (ar.constrained_session || sl.pos + 2u > max_ctx ||
+                    ar.generated_count >= ar.spec.max_tokens ||
                     thinking_tokens_remaining(ar) < batch_think_guard) {
                     all_ok = false;
                     break;
@@ -2730,7 +2766,7 @@ struct SparklesScheduler::Impl {
                 ++live_cnt;
                 const ActiveRequest& ar = *sl.req;
                 const uint32_t headroom = (sl.pos + 1u < max_ctx) ? (max_ctx - sl.pos - 1u) : 0u;
-                if (!sl.mtp_valid || sl.pos == 0u || headroom == 0u ||
+                if (ar.constrained_session || !sl.mtp_valid || sl.pos == 0u || headroom == 0u ||
                     (!use_adaptive && headroom < max_kd) ||
                     ar.generated_count >= ar.spec.max_tokens ||
                     thinking_tokens_remaining(ar) < max_kd + 1u ||
@@ -2773,7 +2809,7 @@ struct SparklesScheduler::Impl {
             return true;
         }
 
-        const bool init_spec = (sl.mtp_valid || sl.df_valid);
+        const bool init_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid);
         if (!init_spec) {
             sl.mtp_valid = false;
             sl.df_valid  = false;
@@ -2784,6 +2820,7 @@ struct SparklesScheduler::Impl {
         SamplingParams sp_step = ar.sampling;
         if (compute_first) ar.sampling.counter += 1ull;
         apply_slot_steering(sl);
+        apply_slot_vocab_mask(sl, compute_first);
         /* Prompt prefill & /v1/completions prompt logprobs MUST always stay Top-8 (in_think=false). */
         backend->set_decode_think_phase(false, -1);
 
@@ -3107,7 +3144,7 @@ struct SparklesScheduler::Impl {
             const WaveEntry& we = wave[i];
             Slot& sl = slots[we.slot_idx];
             ActiveRequest& ar = *sl.req;
-            const bool init_spec = (sl.mtp_valid || sl.df_valid);
+            const bool init_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid);
             if (!init_spec) {
                 sl.mtp_valid = false;
                 sl.df_valid  = false;
@@ -3123,6 +3160,7 @@ struct SparklesScheduler::Impl {
             items[i].prompt_tok_offset  = ar.suffix_prefill_images.empty() ? 0u : (ar.prefill_offset - ar.cached_tokens);
             if (we.comp_tok) ar.sampling.counter += 1ull;
             apply_slot_steering(sl);
+            apply_slot_vocab_mask(sl, we.comp_tok);
         }
 
         backend->set_decode_think_phase(false, -1);
@@ -3341,7 +3379,7 @@ struct SparklesScheduler::Impl {
             const WaveEntry& we = pref_wave[i];
             Slot& sl = slots[we.slot_idx];
             ActiveRequest& ar = *sl.req;
-            const bool init_spec = (sl.mtp_valid || sl.df_valid);
+            const bool init_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid);
             if (!init_spec) {
                 sl.mtp_valid = false;
                 sl.df_valid  = false;
@@ -3357,13 +3395,14 @@ struct SparklesScheduler::Impl {
             items[i].prompt_tok_offset  = ar.suffix_prefill_images.empty() ? 0u : (ar.prefill_offset - ar.cached_tokens);
             if (we.comp_tok) ar.sampling.counter += 1ull;
             apply_slot_steering(sl);
+            apply_slot_vocab_mask(sl, we.comp_tok);
         }
 
         for (uint32_t j = 0u; j < W_dec; ++j) {
             Slot& sl = slots[dec_wave[j]];
             ActiveRequest& ar = *sl.req;
             dec_in_toks[j] = ar.cur_token;
-            const bool init_spec = (sl.mtp_valid || sl.df_valid);
+            const bool init_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid);
             if (!init_spec) {
                 sl.mtp_valid = false;
                 sl.df_valid  = false;
@@ -3377,6 +3416,7 @@ struct SparklesScheduler::Impl {
             it.init_spec          = init_spec;
             ar.sampling.counter  += 1ull;
             apply_slot_steering(sl);
+            apply_slot_vocab_mask(sl, true);
         }
 
         backend->set_decode_think_phase(false, -1);
@@ -3494,6 +3534,7 @@ struct SparklesScheduler::Impl {
             sl.mtp_valid = false;
             sl.df_valid  = false;
             apply_slot_steering(sl);
+            apply_slot_vocab_mask(sl, true);
             /* Logprob evaluation stays strictly Top-8 (0.0000 Fidelity impact). */
             backend->set_decode_think_phase(false, -1);
 
@@ -3548,7 +3589,7 @@ struct SparklesScheduler::Impl {
             caps.has_speculation) {
             Slot& sl = slots[0];
             ActiveRequest& ar = *sl.req;
-            const bool can_spec = (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
+            const bool can_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
             const uint32_t think_rem = thinking_tokens_remaining(ar);
             if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx &&
                 think_rem >= 2u) {
@@ -3687,7 +3728,8 @@ struct SparklesScheduler::Impl {
                 const Slot& sl = slots[active_slots[i]];
                 const ActiveRequest& ar = *sl.req;
                 const uint32_t think_rem = thinking_tokens_remaining(ar);
-                if (sl.pos + 2u > max_ctx || ar.generated_count >= ar.spec.max_tokens ||
+                if (ar.constrained_session || sl.pos + 2u > max_ctx ||
+                    ar.generated_count >= ar.spec.max_tokens ||
                     think_rem < min_think_rem_req) {
                     all_slots_ok = false;
                     break;
@@ -3886,7 +3928,7 @@ struct SparklesScheduler::Impl {
                 const ActiveRequest& ar = *sl.req;
                 const uint32_t headroom = (sl.pos + 1u < max_ctx) ? (max_ctx - sl.pos - 1u) : 0u;
                 if (headroom < min_ctx_headroom) min_ctx_headroom = headroom;
-                if (!sl.mtp_valid || sl.pos == 0u || headroom == 0u ||
+                if (ar.constrained_session || !sl.mtp_valid || sl.pos == 0u || headroom == 0u ||
                     (!use_adaptive && headroom < max_kd) ||
                     ar.generated_count >= ar.spec.max_tokens ||
                     thinking_tokens_remaining(ar) < max_kd + 1u ||
@@ -4134,6 +4176,7 @@ struct SparklesScheduler::Impl {
             }
             if (!ar.in_think) all_in_think = false;
             apply_slot_steering(sl);
+            apply_slot_vocab_mask(sl, true);
         }
         backend->set_decode_think_phase(all_in_think, -1);
 
@@ -4574,6 +4617,16 @@ std::shared_ptr<RequestHandle> SparklesScheduler::submit(RequestSpec spec) {
             }
         }
         ar->enqueue_ts  = mono_sec();
+        if (spec.grammar && spec.vocab_trie) {
+            ar->constrained_session = std::make_unique<ConstrainedDecodeSession>(
+                spec.grammar,
+                spec.vocab_trie,
+                impl_->caps.eos_token_ids,
+                impl_->cfg.think_open_id,
+                impl_->cfg.think_close_id,
+                spec.start_in_think,
+                !spec.allow_think_before_grammar);
+        }
         ar->spec        = std::move(spec);
         ar->handle      = handle;
         impl_->waiting.push_back(std::move(ar));

@@ -1269,6 +1269,7 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
     allow_contractions_ = false;
     default_reasoning_effort_.clear();
     reasoning_effort_accepts_none_ = false;
+    has_model_settings_json_schema_ = false;
     allowed_reasoning_efforts_.clear();
     uint32_t default_vocab_size = 0u;
     std::vector<uint8_t> has_explicit_special;
@@ -1379,6 +1380,11 @@ bool M5Tokenizer::load_tekken_json(const std::string& path) {
                                 cur.consume(',');
                             }
                         }
+                    } else if (mk == "json_schema") {
+                        if (!cur.consume_null()) {
+                            if (!cur.skip_value()) return false;
+                            has_model_settings_json_schema_ = true;
+                        }
                     } else {
                         if (!cur.skip_value()) return false;
                     }
@@ -1474,6 +1480,7 @@ bool M5Tokenizer::load_hf_tokenizer_json(const std::string& path) {
     allow_contractions_ = false;
     default_reasoning_effort_.clear();
     reasoning_effort_accepts_none_ = false;
+    has_model_settings_json_schema_ = false;
     allowed_reasoning_efforts_.clear();
 
     JsonCursor cur{raw, 0u};
@@ -2197,9 +2204,31 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
                     if (!emit_data(tools_arr, true)) return rc;
                     if (!emit_proto(id_end_tools, "[/AVAILABLE_TOOLS]")) return rc;
                 }
-                if (!resolved_effort.empty()) {
-                    /* Match Python json.dumps(..., ensure_ascii=False) exact spacing: {"reasoning_effort": "..."} */
-                    std::string settings = "{\"reasoning_effort\": " + json_escape(resolved_effort) + "}";
+                const bool emit_json_schema =
+                    has_model_settings_json_schema_ && !opts.response_format_json_schema.empty();
+                if (!resolved_effort.empty() || emit_json_schema) {
+                    /* Match official mistral-common Python json.dumps(..., ensure_ascii=False) exact spacing:
+                     *   {"reasoning_effort": "..."}
+                     *   {"json_schema": {...}}
+                     *   {"reasoning_effort": "...", "json_schema": {...}} */
+                    std::string settings = "{";
+                    bool first_setting = true;
+                    if (!resolved_effort.empty()) {
+                        settings += "\"reasoning_effort\": " + json_escape(resolved_effort);
+                        first_setting = false;
+                    }
+                    if (emit_json_schema) {
+                        if (!first_setting) settings += ", ";
+                        JsonValue parsed_schema;
+                        std::string schema_payload;
+                        if (JsonParser::parse(opts.response_format_json_schema, parsed_schema)) {
+                            schema_payload = parsed_schema.to_json(/*python_spacing=*/true);
+                        } else {
+                            schema_payload = opts.response_format_json_schema;
+                        }
+                        settings += "\"json_schema\": " + schema_payload;
+                    }
+                    settings += "}";
                     if (!emit_proto(id_begin_settings, "[MODEL_SETTINGS]")) return rc;
                     if (!emit_data(settings, true)) return rc;
                     if (!emit_proto(id_end_settings, "[/MODEL_SETTINGS]")) return rc;
