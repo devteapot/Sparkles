@@ -912,19 +912,23 @@ __global__ void __launch_bounds__(256, 4) int3_g128_moe_down_reduce_hc_t1_kernel
         if (e0_s >= 0) {
             const float rw0 = (router_w != nullptr) ? router_w[warp] : 1.0f;
             const float gs0 = sm_gs[warp][sub_g];
+            uint4 nw0 = make_uint4(0u, 0u, 0u, 0u), nw1 = make_uint4(0u, 0u, 0u, 0u), nw2 = make_uint4(0u, 0u, 0u, 0u);
+            uint32_t nsz = 0u;
+            if (v1) {
+                const uint64_t g1 = static_cast<uint64_t>(e0_s) * exp_groups + off1;
+                nw0 = ld_evict_first_u4(d_w0 + g1, pol);
+                nw1 = ld_evict_first_u4(d_w1 + g1, pol);
+                nw2 = ld_evict_first_u4(d_w2 + g1, pol);
+                nsz = ld_evict_first_u32(d_sz + g1, pol);
+            }
             if (v0) {
                 const float2 szf = __half22float2(u32_as_h2(sz));
                 const float  dot = int3_g128_dot_u4_t1(w0, w1, w2, &sm_x[warp][s_off]);
                 acc0 = fmaf(rw0, fmaf(dot, szf.x, gs0 * szf.y), acc0);
             }
             if (v1) {
-                const uint64_t g1 = static_cast<uint64_t>(e0_s) * exp_groups + off1;
-                w0 = ld_evict_first_u4(d_w0 + g1, pol);
-                w1 = ld_evict_first_u4(d_w1 + g1, pol);
-                w2 = ld_evict_first_u4(d_w2 + g1, pol);
-                sz = ld_evict_first_u32(d_sz + g1, pol);
-                const float2 szf = __half22float2(u32_as_h2(sz));
-                const float  dot = int3_g128_dot_u4_t1(w0, w1, w2, &sm_x[warp][s_off]);
+                const float2 szf = __half22float2(u32_as_h2(nsz));
+                const float  dot = int3_g128_dot_u4_t1(nw0, nw1, nw2, &sm_x[warp][s_off]);
                 acc1 = fmaf(rw0, fmaf(dot, szf.x, gs0 * szf.y), acc1);
             }
         }
@@ -1346,7 +1350,7 @@ bool launch_moe_int3_g128_gate_up_batch(
 {
     if (!weights.ready || !d_mid || !d_x_rot_f16 || !d_x_gsum128) return false;
     if (!d_active_exp || !d_active_off || !d_active_flats || !d_n_active) return false;
-    if (H != kFixedH || I == 0u || (I & 15u) != 0u || T == 0u || T > 32u || NS == 0u || NS > 16u || NE == 0u) {
+    if (H != kFixedH || I == 0u || (I & 15u) != 0u || T == 0u || T > 64u || NS == 0u || NS > 16u || NE == 0u) {
         return false;
     }
     const uint32_t max_active = (NE < T * NS) ? NE : (T * NS);
@@ -1419,7 +1423,7 @@ bool launch_moe_int3_g128_down_batch(
 {
     if (!weights.ready || !d_part || !d_mid_rot_f16 || !d_mid_gsum128) return false;
     if (!d_active_exp || !d_active_off || !d_active_flats || !d_n_active) return false;
-    if (I != kFixedDownI || H == 0u || (H & 7u) != 0u || T == 0u || T > 32u || NS == 0u || NS > 16u || NE == 0u) {
+    if (I != kFixedDownI || H == 0u || (H & 7u) != 0u || T == 0u || T > 64u || NS == 0u || NS > 16u || NE == 0u) {
         return false;
     }
     const uint32_t max_active = (NE < T * NS) ? NE : (T * NS);

@@ -5,6 +5,7 @@
 #include "kernels_nvfp4_prefill_2term.h"
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 namespace qwen4 {
@@ -4879,6 +4880,38 @@ static HcOverlapPool& get_hc_overlap_pool() {
     return s_pool;
 }
 
+static inline bool hc_fused_single_stream_env() {
+    static const bool val = []() -> bool {
+        const char* v = std::getenv("SPARKLES_HC_FUSED_SINGLE_STREAM");
+        if (!v || v[0] == '\0') return false;
+        return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0;
+    }();
+    return val;
+}
+
+static inline uint32_t hc_fused_strip_t_env(uint32_t T, size_t scratch_bytes) {
+    static const uint32_t env_val = []() -> uint32_t {
+        const char* v = std::getenv("SPARKLES_HC_FUSED_STRIP_T");
+        if (!v || v[0] == '\0') return 0u; /* 0 = auto */
+        const unsigned long p = std::strtoul(v, nullptr, 10);
+        if (p == 1024ul) return 1024u;
+        if (p == 512ul)  return 512u;
+        if (p == 256ul)  return 256u;
+        return 0u;
+    }();
+    const bool single_s = hc_fused_single_stream_env();
+    uint32_t req = env_val ? env_val : ((T >= 1024u) ? 512u : 256u);
+    if (req == 1024u) {
+        const size_t need = single_s ? (hc_mix_l2_fused_scratch_bytes(1024u, 2u) >> 1)
+                                     : hc_mix_l2_fused_scratch_bytes(1024u, 2u);
+        if (scratch_bytes < need) req = 512u;
+    }
+    if (req == 512u && scratch_bytes < hc_mix_l2_fused_scratch_bytes(512u, 4u)) {
+        req = 256u;
+    }
+    return req;
+}
+
 bool launch_hc_mix_l2_fused_prefill(
     __nv_bfloat16*       R_bf16,
     float*               d_inj,
@@ -4913,43 +4946,49 @@ bool launch_hc_mix_l2_fused_prefill(
     if (dst_mixed_fp8 != nullptr && dst_mixed_fp8_sc == nullptr) return false;
     if (sh_gate_w != nullptr && dst_sh_gate_logit == nullptr) return false;
     if (!dst_mixed_bf16 && !dst_mixed_fp8 && !sh_gate_w) return false;
-    if (scratch_bytes < hc_mix_l2_fused_scratch_bytes(kHcFusedStripT, kHcFusedSplitK)) return false;
+    const uint32_t strip_t  = hc_fused_strip_t_env(T, scratch_bytes);
+    const uint32_t split_k  = (strip_t >= 1024u) ? 2u : ((strip_t >= 512u) ? 4u : kHcFusedSplitK);
+    const bool     single_s = hc_fused_single_stream_env();
+    const size_t   need_sc  = single_s ? (hc_mix_l2_fused_scratch_bytes(strip_t, split_k) >> 1)
+                                       : hc_mix_l2_fused_scratch_bytes(strip_t, split_k);
+    if (scratch_bytes < need_sc) return false;
     if ((((uintptr_t)hc_down_w & 15u) != 0u) || (((uintptr_t)hc_up_w & 15u) != 0u)) return false;
     if (Tp < T) Tp = T;
 
-    /* Partition 256B-aligned double-buffered L2-hot scratch (~10.13 MiB total). */
+    /* Partition 256B-aligned L2-hot scratch. */
     uintptr_t cur = ((uintptr_t)d_scratch + 255ull) & ~255ull;
     auto alloc_buf = [&](size_t bytes) -> uint8_t* {
         uint8_t* p = reinterpret_cast<uint8_t*>(cur);
         cur += hc_align256(bytes);
         return p;
     };
-    uint8_t*       x_fp8[2];
-    float*         x_sc[2];
-    uint8_t*       lo_fp8[2];
-    float*         lo_sc[2];
-    float*         part[2];
-    __nv_bfloat16* tmp_bf[2];
-    for (int b = 0; b < 2; ++b) {
-        x_fp8[b]  = alloc_buf((size_t)kHcFusedStripT * 8192ull);
-        x_sc[b]   = (float*)alloc_buf((size_t)kHcFusedStripT * sizeof(float));
-        lo_fp8[b] = alloc_buf((size_t)kHcFusedStripT * 256ull);
-        lo_sc[b]  = (float*)alloc_buf((size_t)kHcFusedStripT * sizeof(float));
-        part[b]   = (float*)alloc_buf((size_t)kHcFusedSplitK * (size_t)kHcFusedStripT * 256ull * sizeof(float));
-        tmp_bf[b] = (__nv_bfloat16*)alloc_buf((size_t)kHcFusedStripT * 2048ull * sizeof(__nv_bfloat16));
+    const int n_bufs = single_s ? 1 : 2;
+    uint8_t*       x_fp8[2]  = {};
+    float*         x_sc[2]   = {};
+    uint8_t*       lo_fp8[2] = {};
+    float*         lo_sc[2]  = {};
+    float*         part[2]   = {};
+    __nv_bfloat16* tmp_bf[2] = {};
+    for (int b = 0; b < n_bufs; ++b) {
+        x_fp8[b]  = alloc_buf((size_t)strip_t * 8192ull);
+        x_sc[b]   = (float*)alloc_buf((size_t)strip_t * sizeof(float));
+        lo_fp8[b] = alloc_buf((size_t)strip_t * 256ull);
+        lo_sc[b]  = (float*)alloc_buf((size_t)strip_t * sizeof(float));
+        part[b]   = (float*)alloc_buf((size_t)split_k * (size_t)strip_t * 256ull * sizeof(float));
+        tmp_bf[b] = (__nv_bfloat16*)alloc_buf((size_t)strip_t * 2048ull * sizeof(__nv_bfloat16));
     }
 
-    const uint32_t n_strips = (T + kHcFusedStripT - 1u) / kHcFusedStripT;
+    const uint32_t n_strips = (T + strip_t - 1u) / strip_t;
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
                            (cap_status != cudaStreamCaptureStatusNone);
 
-    /* Single-strip or graph capture -> single-stream execution directly on caller's stream. */
-    if (n_strips <= 1u || capturing) {
+    /* Single-strip, explicit single-stream, or graph capture -> single-stream execution directly on caller's stream. */
+    if (n_strips <= 1u || capturing || single_s) {
         for (uint32_t si = 0u; si < n_strips; ++si) {
             const uint32_t idx = n_strips - 1u - si;
-            const uint32_t t0  = idx * kHcFusedStripT;
-            const uint32_t cnt = std::min(kHcFusedStripT, T - t0);
+            const uint32_t t0  = idx * strip_t;
+            const uint32_t cnt = std::min(strip_t, T - t0);
             const uint32_t cnt_tp = (idx == n_strips - 1u) ? (Tp - t0) : cnt;
             hc_nqi_l2_fused_gs_kernel<<<cnt, 512, 0, stream>>>(
                 R_bf16 + (uint64_t)t0 * 8192ull, x_fp8[0], x_sc[0], d_inj + (uint64_t)t0 * 4ull,
@@ -4957,7 +4996,7 @@ bool launch_hc_mix_l2_fused_prefill(
                 blk_w_scales, blk_x_scales ? (blk_x_scales + t0) : nullptr);
             if (!launch_hc_down_act_quant_prefill_fp8_tc(
                     lo_fp8[0], lo_sc[0], part[0], x_fp8[0], x_sc[0],
-                    hc_down_w, hc_down_w_scales, cnt, 8192u, 256u, 4u, stream, kHcFusedSplitK, 0u, 0u)) {
+                    hc_down_w, hc_down_w_scales, cnt, 8192u, 256u, 4u, stream, split_k, 0u, 0u)) {
                 return false;
             }
             if (!launch_hc_up_post_prefill_fp8_tc_gs(
@@ -4984,8 +5023,8 @@ bool launch_hc_mix_l2_fused_prefill(
     for (uint32_t si = 0u; si < n_strips; ++si) {
         const uint32_t b   = si & 1u;
         const uint32_t idx = n_strips - 1u - si; /* reverse strip order captures L2-warm blk tail! */
-        const uint32_t t0  = idx * kHcFusedStripT;
-        const uint32_t cnt = std::min(kHcFusedStripT, T - t0);
+        const uint32_t t0  = idx * strip_t;
+        const uint32_t cnt = std::min(strip_t, T - t0);
         const uint32_t cnt_tp = (idx == n_strips - 1u) ? (Tp - t0) : cnt;
 
         if (si >= 2u) {
@@ -5002,7 +5041,7 @@ bool launch_hc_mix_l2_fused_prefill(
         if (!launch_hc_down_act_quant_prefill_fp8_tc(
                 lo_fp8[b], lo_sc[b], part[b], x_fp8[b], x_sc[b],
                 hc_down_w, hc_down_w_scales, cnt, 8192u, 256u, 4u, pool.s_tc,
-                kHcFusedSplitK, kHcTcGemmCtas, kHcTcPostCtas)) {
+                split_k, kHcTcGemmCtas, kHcTcPostCtas)) {
             return false;
         }
         if (!launch_hc_up_post_prefill_fp8_tc_gs(

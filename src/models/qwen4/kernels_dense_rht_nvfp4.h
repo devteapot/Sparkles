@@ -148,6 +148,70 @@ bool launch_rht16_f32_to_nvfp4_1term(
     cudaStream_t stream,
     uint2*       x_sf_1t_rm = nullptr);
 
+/* Fused 1-pass FP16 -> B16-RHT -> 1-Term NVFP4 Prefill Activation Quantizer (QSA o_proj: K=4096).
+ * Eliminates FP16->BF16 DRAM bounce; produces exact QuantizedAct1TermView. Requires K % 128 == 0. */
+bool launch_rht16_f16_to_nvfp4_1term(
+    const __half* d_X,
+    uint8_t*      x_q_hi,
+    uint2*        x_sf_1t_T,
+    float*        x_scale2,
+    uint32_t      M,
+    uint32_t      K,
+    uint32_t      rht_seed,
+    cudaStream_t  stream,
+    uint2*        x_sf_1t_rm = nullptr);
+
+/* Fused 1-pass GDN Out-RMSNorm + Z-Gate + B16-RHT -> 1-Term NVFP4 Quantizer (Hv=32, Dl=128 -> K=4096)
+ * for L2-resident 256-token strips (zero BF16 bounce, zero x_q_lo, half SF traffic, L2 discard). */
+bool launch_gdn_out_norm_gate_rht16_nvfp4_1term_strip(
+    bool          z_is_bf16,
+    uint8_t*      x_q_hi,
+    uint2*        x_sf_1t_T,
+    float*        x_scale2,
+    uint32_t      M_total,
+    const __half* lin_o_strip,
+    const void*   z_raw,
+    const float*  z_w_scales,
+    const float*  z_x_scales,
+    const float*  norm_w,
+    uint32_t      dst_t0,
+    uint32_t      st_T,
+    float         eps,
+    uint32_t      rht_seed,
+    cudaStream_t  stream);
+
+/* Fused 1-pass GDN Out-RMSNorm + Z-Gate + B16-RHT -> 1-Term NVFP4 Quantizer for full-chunk lin_o. */
+bool launch_gdn_out_norm_gate_rht16_nvfp4_1term(
+    bool         z_is_bf16,
+    bool         o_is_f16,
+    uint8_t*     x_q_hi,
+    uint2*       x_sf_1t_T,
+    float*       x_scale2,
+    uint32_t     M_total,
+    const void*  lin_o,
+    const void*  z_raw,
+    const float* z_w_scales,
+    const float* z_x_scales,
+    const float* norm_w,
+    uint32_t     T,
+    float        eps,
+    uint32_t     rht_seed,
+    cudaStream_t stream);
+
+/* Fused 1-pass BF16 SwiGLU(gate, up) + B16-RHT -> 1-Term NVFP4 Quantizer (shared_down: K=512).
+ * Discards dead L2 lines of d_gate_bf16 & d_up_bf16. Requires K % 128 == 0. */
+bool launch_swiglu_rht16_nvfp4_1term_bf16(
+    const __nv_bfloat16* d_gate_bf16,
+    const __nv_bfloat16* d_up_bf16,
+    uint8_t*             x_q_hi,
+    uint2*               x_sf_1t_T,
+    float*               x_scale2,
+    uint32_t             M,
+    uint32_t             K,
+    uint32_t             rht_seed,
+    cudaStream_t         stream,
+    bool                 discard_inputs_l2 = true);
+
 /* ============================================================================
  * 4. Load-Time Scale Conversion & 1-Term OMMA.SF Dense Prefill Wrappers
  * ============================================================================ */
