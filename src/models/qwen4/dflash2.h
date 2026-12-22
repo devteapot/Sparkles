@@ -32,6 +32,7 @@ static constexpr uint32_t DFLASH2_MAX_BATCH      = 4u;
 static constexpr uint32_t DFLASH2_MAX_TREE         = 32u; /* Max total rows in forked tree / suffix burst verify (anchor + 31 nodes, T <= 32) */
 static constexpr uint32_t DFLASH2_MAX_CHAIN_DRAFT  = 21u; /* 3 x 7 chained draft tokens (Step-1 + Step-2 + Step-3) */
 static constexpr uint32_t DFLASH2_MAX_BATCH_W      = 16u; /* Max verify width W=kd+1 for chained batched B=2..4 (kd<=14) & sampled c1 */
+static constexpr uint32_t DFLASH2_MAX_LINEAR_W     = 24u; /* Max linear c1 verify width W=kd+1 (unclamped DSpark-24 kd<=23) */
 static constexpr uint32_t DFLASH2_MAX_BATCH_DRAFT  = 14u; /* 7 Step-1 + 7 chained Step-2 drafts for batched B=2..4 & sampled c1 */
 static constexpr uint32_t DFLASH2_MAX_TREE_CANDS   = 51u; /* 16 Step-1 + 14 Step-2 + 14 Step-3 + 7 Branch B/B'/B'' (2-ckpt DFS order) */
 static constexpr uint32_t DFLASH2_MAX_DRAFT_DISTS  = DFLASH2_MAX_TREE; /* >=32 per-slot Leviathan draft dist capacity (zero OOB) */
@@ -360,8 +361,8 @@ struct DFlash2PolicyResult {
 };
 
 struct DFlash2VerifyState {
-    int32_t  vtoks[DFLASH2_MAX_BATCH_W];       /* [0] = anchor, [1..kd] = drafts (kd <= 14 for sampled Step-2) */
-    int32_t  ver_argmax[DFLASH2_MAX_BATCH_W];  /* [0..kd] = target verify argmax */
+    int32_t  vtoks[DFLASH2_MAX_LINEAR_W];       /* [0] = anchor, [1..kd] = drafts (kd <= 23 for DSpark-24, <= 14 for DFlash2) */
+    int32_t  ver_argmax[DFLASH2_MAX_LINEAR_W];  /* [0..kd] = target verify argmax */
     uint32_t pos0;
     uint32_t kd;
     uint32_t n_acc;                            /* accepted drafts in [0..kd] */
