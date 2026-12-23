@@ -9,7 +9,7 @@ Sparkles is a C++17 and CUDA 13.5 inference engine, HTTP/SSE server (`build/spar
 
 - **Qwen4-35B-A3B (`--arch qwen4`).** 40-layer GDN/QSA MoE (21.7 GB NVFP4, 2.675 bpw trellis), 1M VMM KV, 27-layer ViT, DFlash2/DSpark24 Dual-Drafter, MTP, `.svec`. Weights: [`Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B), [`Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
 - **Inkling-2-Mini (`--arch inkling2`).** 30B-A3B looped hybrid SWA/Full MoE (24 physical, 48 logical layers), native SM121 NVFP4 and MXFP8 prefill, exact 2-stage Q2 greedy `lm_head`, 1M VMM FP8 KV, 23-layer CUDA ViT, adaptive Leviathan DSpark NVFP4. Weights: `thinkingmachines/Inkling-2-Mini`.
-- **Mistral 5 Nano and Flash (`--arch m5`).** 95.2B-A6.7B Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and 422B-A24B Flash (`NemotronShortcut`). Sparse MXFP4 experts, MSE-NVFP4 dense default with prefill-only MXFP8 (`--dense-mode fp8` opt-in), Q2/AffQ4 `lm_head`, 1M VMM FP8 KV/DSA (grouped verify, fused LN+MXFP8 `idx_q_proj`), split Q2 MTP (`k=4..7`, `c1..c8`), `K=16/32` suffix big-jump, 30-layer Pixtral ViT (`--vision-fp8`), `.svec` steering.
+- **Mistral 5 Nano and Flash (`--arch m5`).** 95.2B-A6.7B Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) and 422B-A24B Flash (`NemotronShortcut`). Sparse Dual-TMA MXFP4 MoE, MSE-NVFP4/MXFP8 dense default (`chunk=8192` prefill graphs), Q2/AffQ4 `lm_head`, 1M VMM FP8 KV/DSA (3-CTA TopK/MQ2), adaptive split-Q2 MTP (`k=4..7`, `c1..c8`) + `K=16/32` big-jump, 0-ULP batched GDP, Pixtral ViT (`--vision-fp8`), `.svec`.
 - **Muse-Glimmer-1.5-30B (`--arch glimmer`).** 52-layer dense hybrid SWA/NoPE transformer (17.4 GB ModelOpt NVFP4), 2-term FA2 and Early-TMA prefill, Q2 greedy `lm_head`, optional `--kv-nvfp4` VMM KV, 50-layer ViT-G/14, Leviathan DFlash-2 NVFP4, suffix. Weights: `meta-models/Muse-Glimmer-1.5-30B-NVFP4`.
 
 ## Headline performance on DGX Spark GB10
@@ -20,7 +20,7 @@ Measured uncontested on GB10 (`sm_121a`, 48 SMs, 119.6 GiB UMA, CUDA 13.5) at `t
 |---|---|---|---|---|---|
 | **Qwen4-35B-A3B** (Q4GB10 H2) | 81.6 AR; 262.7 gm, 510.6 struct | c2 278.5, c4 409.3, c8 493.4; c32 949.3 | 12,991 (8K), 13,127 (32K), 12,918 (128K), 12,631 (256K) | 50.9 GB (1M c32), 8.1 s | 20/20 Fidelity, 32/32 hard, 24/24 needles, 1M |
 | **Inkling-2-Mini** (FP8 KV, INT8, DSpark) | 55.8 AR; 112.4 code/JSON, 64.7 prose (109.9/56.4 sampled) | c4 197.0, c8 226.6, c32 959.5 greedy / 478.0 sampled | 5,166 (8K), 4,541 (32K), 2,785 (128K), 2,030 (256K) | 19.6 GB (1M VMM, 79.6 GiB free) | 11/12 smoke (98.8), 12/12 needles (8K to 256K) |
-| **Mistral 5 Nano** (NVFP4 + MXFP8) | 68.1 AR (65.0 sampled); serving 102.6 prose, 96.2 code, 149.2 structured (113.8 gm, 201.5 edit) | c1 82.5, c2 128.5, c4 202.9, c8 295.2; c32 960.1 warm | 7,660 (4K), 8,098 (32K), 7,153 (128K), 7,128 (4x128K), 3,080 (1M) | 52.66 GiB CLI / 53.04 GiB server | 12/12 smoke, +0.0084/+0.0069 NLL, 32K (4.65 ms replay)/4x128K/1M |
+| **Mistral 5 Nano** (NVFP4 + MXFP8) | 68.1 AR; 95.5 code, 102.2 prose, 148.9 struct (113.3 gm, 201.5 edit) | c1 82.5, c2 139.6, c4 202.5, c8 314.9; 17.03 s stag C4 | 8,856 (8K), 8,883 (32K), 8,224 (128K), 7,134 (262K), 7,747 (4x128K) | 53.77 GiB boot (89.7 GiB UMA) | 12/12 smoke, +0.0084/+0.0069 NLL, 4 to 59 ms replay, 4x128K/1M |
 | **Muse-Glimmer-1.5-30B** (NVFP4, DFlash-2) | 14.8 AR; DFlash-2+suffix 38.5 to 84.6 (63.8 mean) | c1 44.0, c4 69.1, c8 82.7, c16 98.6 | 2,602 (512), 2,457 (4K), 2,001 (32K) | 17.5 GiB (15.7 GiB `--kv-nvfp4`), 5.5 s | 12/12 smoke (56.0), 32K needle, ViT-G/14 |
 
 ## Quickstart
