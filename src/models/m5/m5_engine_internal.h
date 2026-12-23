@@ -843,6 +843,126 @@ struct M5Engine {
     M5DecodeGraphCache    decode_graphs{};
     std::atomic<uint64_t> lazy_graph_captures{0ull};
 
+    /* Wave 22A: Pre-warmed Prefill Chunk CUDA Graphs, Pinned Token Ring & Immutable W_sf_T Owner Guard */
+    struct M5PrefillBreak {
+        uint32_t layer_idx   = 0u;
+        bool     is_attn     = false;
+        bool     has_indexer = false;
+    };
+
+    struct M5PrefillGraphCache {
+        /* Per segment s in [0..breaks.size()]:
+         *   - non-final GDP break:  variant 0 only
+         *   - non-final Attn break: variant 0 = dense (k_only), variant 1 = full sparse, variant 2 = straddle0 (0..T across index_topk)
+         *   - final segment:        variant 0 = tail_last_only=false, variant 1 = tail_last_only=true */
+        static constexpr uint32_t MAX_VARIANTS = 3u;
+        uint32_t                                        captured_T   = 0u;
+        bool                                            ready        = false;
+        bool                                            has_straddle = false;
+        std::vector<M5PrefillBreak>                     breaks;
+        std::vector<std::array<M5DecodeGraphSlot, MAX_VARIANTS>> segs;
+
+        M5PrefillGraphCache() = default;
+        M5PrefillGraphCache(const M5PrefillGraphCache&) = delete;
+        M5PrefillGraphCache& operator=(const M5PrefillGraphCache&) = delete;
+
+        void destroy() {
+            for (auto& arr : segs) {
+                for (auto& slot : arr) {
+                    if (slot.exec)  { cudaGraphExecDestroy(slot.exec); slot.exec  = nullptr; }
+                    if (slot.graph) { cudaGraphDestroy(slot.graph);    slot.graph = nullptr; }
+                    slot.failed = false;
+                }
+            }
+            segs.clear();
+            breaks.clear();
+            captured_T   = 0u;
+            ready        = false;
+            has_straddle = false;
+        }
+
+        ~M5PrefillGraphCache() { destroy(); }
+    };
+
+    struct M5PrefillTokenRing {
+        static constexpr uint32_t SLOTS = 2u;
+        uint32_t    cap_tokens         = 0u;
+        int32_t*    h_tokens[SLOTS]    = {nullptr, nullptr};
+        cudaEvent_t ev_h2d_done[SLOTS] = {nullptr, nullptr};
+        bool        slot_busy[SLOTS]   = {false, false};
+        uint32_t    next_slot          = 0u;
+
+        M5PrefillTokenRing() = default;
+        M5PrefillTokenRing(const M5PrefillTokenRing&) = delete;
+        M5PrefillTokenRing& operator=(const M5PrefillTokenRing&) = delete;
+
+        bool init(uint32_t cap) {
+            if (cap == 0u) return false;
+            if (cap_tokens >= cap && h_tokens[0] && h_tokens[1] && ev_h2d_done[0] && ev_h2d_done[1]) {
+                return true;
+            }
+            destroy();
+            for (uint32_t i = 0u; i < SLOTS; ++i) {
+                if (cudaMallocHost(reinterpret_cast<void**>(&h_tokens[i]), (size_t)cap * sizeof(int32_t)) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&ev_h2d_done[i], cudaEventDisableTiming) != cudaSuccess) {
+                    destroy();
+                    return false;
+                }
+                slot_busy[i] = false;
+            }
+            cap_tokens = cap;
+            next_slot  = 0u;
+            return true;
+        }
+
+        bool stage_tokens_async(const int32_t* src, uint32_t T, int32_t* d_dst, cudaStream_t st) {
+            if (!src || !d_dst || T == 0u) return false;
+            if (T <= cap_tokens && h_tokens[0] && h_tokens[1] && ev_h2d_done[0] && ev_h2d_done[1]) {
+                const uint32_t s = next_slot;
+                next_slot = (next_slot + 1u) % SLOTS;
+                if (slot_busy[s]) {
+                    cudaEventSynchronize(ev_h2d_done[s]);
+                    slot_busy[s] = false;
+                }
+                std::memcpy(h_tokens[s], src, (size_t)T * sizeof(int32_t));
+                if (cudaMemcpyAsync(d_dst, h_tokens[s], (size_t)T * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                    return false;
+                }
+                cudaEventRecord(ev_h2d_done[s], st);
+                slot_busy[s] = true;
+                return true;
+            }
+            return cudaMemcpyAsync(d_dst, src, (size_t)T * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st) == cudaSuccess;
+        }
+
+        void mark_all_idle() noexcept {
+            for (uint32_t i = 0u; i < SLOTS; ++i) slot_busy[i] = false;
+        }
+
+        void destroy() {
+            for (uint32_t i = 0u; i < SLOTS; ++i) {
+                if (ev_h2d_done[i]) { cudaEventDestroy(ev_h2d_done[i]); ev_h2d_done[i] = nullptr; }
+                if (h_tokens[i])    { cudaFreeHost(h_tokens[i]);        h_tokens[i]    = nullptr; }
+                slot_busy[i] = false;
+            }
+            cap_tokens = 0u;
+            next_slot  = 0u;
+        }
+
+        ~M5PrefillTokenRing() { destroy(); }
+    };
+
+    struct M5WsfOwnerGuard {
+        const void* owner = nullptr;
+        ~M5WsfOwnerGuard();
+    };
+
+    M5PrefillGraphCache   prefill_graphs{};
+    M5PrefillTokenRing    prefill_tok_ring{};
+    M5WsfOwnerGuard       wsf_owner_guard{};
+
     /* Wave 16C: Shared Exact 2-Stage Q2 Greedy Target lm_head (owned by m5_engine.cu) */
     M5LmHeadQ2State*      q2_lm_head = nullptr;
     std::vector<uint8_t>  slot_last_logits_stale; /* 1 => refresh d_last_logits from d_slot_hidden on demand */
@@ -1097,6 +1217,16 @@ inline bool m5_exact_replay_enabled() {
              std::strcmp(env, "OFF") == 0);
 }
 
+/* Wave 22A: Default-ON Pre-Warmed Prefill Chunk CUDA Graphs toggle.
+ * Set SPARKLES_M5_PREFILL_GRAPH=0 for clean A/B comparison against eager prefill. */
+inline bool m5_prefill_graph_enabled() {
+    const char* env = std::getenv("SPARKLES_M5_PREFILL_GRAPH");
+    if (!env || env[0] == '\0') return true;
+    return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+             std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
+             std::strcmp(env, "OFF") == 0);
+}
+
 /* Wave 21A: Default-ON Pre-Warmed B==1 K in {16, 32} Linear Q2-Greedy Suffix Big-Jump toggle.
  * Set SPARKLES_M5_SUFFIX_BIGJUMP=0 to disable big-jump (cap suffix at K<=8) for clean A/B. */
 inline bool m5_suffix_bigjump_enabled() {
@@ -1256,5 +1386,32 @@ void launch_wide_write_add_f32(
     bool residual_fp32,
     cudaStream_t stream);
 
+/* Wave 22A: Prefill capture pre-allocation & immutable pre-transposed W_sf_T cache (in kernels_prefill.cu). */
+bool m5_prefill_prealloc_for_capture(
+    uint32_t max_T,
+    uint32_t max_K_dense,
+    uint32_t max_M_dense,
+    uint32_t n_experts,
+    uint32_t top_k,
+    uint32_t latent_dim,
+    cudaStream_t stream);
+
+bool m5_prefill_register_immutable_wsf(
+    const void* owner,
+    const uint8_t* w_scale,
+    uint32_t rows,
+    uint32_t cols,
+    bool is_nvfp4,
+    cudaStream_t stream);
+
+void m5_prefill_unregister_wsf_owner(const void* owner);
+
 } /* namespace m5 */
 } /* namespace sparkles */
+
+inline M5Engine::M5WsfOwnerGuard::~M5WsfOwnerGuard() {
+    if (owner) {
+        sparkles::m5::m5_prefill_unregister_wsf_owner(owner);
+        owner = nullptr;
+    }
+}

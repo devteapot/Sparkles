@@ -567,13 +567,17 @@ __global__ void __launch_bounds__(H >> 4) k_wide_write_r3_bf16_v8(
 
     m5_pdl_wait();
 
-    uint4 ua, ub, s0a, s0b;
+    uint4 ua, ub, s0a, s0b, s1a, s1b, s2a, s2b;
     if constexpr (STREAM_EF) {
         m5_core_ld_rw_ef_256b(u_ptr, l2_pol, ua, ub);
         m5_core_ld_rw_ef_256b(s_base + 0ull * STR_BYTES, l2_pol, s0a, s0b);
+        m5_core_ld_rw_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, s1a, s1b);
+        m5_core_ld_rw_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, s2a, s2b);
     } else {
         m5_core_ld_rw_na_256b(u_ptr, ua, ub);
         m5_core_ld_rw_na_256b(s_base + 0ull * STR_BYTES, s0a, s0b);
+        m5_core_ld_rw_na_256b(s_base + 1ull * STR_BYTES, s1a, s1b);
+        m5_core_ld_rw_na_256b(s_base + 2ull * STR_BYTES, s2a, s2b);
     }
     m5_pdl_launch_dependents();
     {
@@ -583,18 +587,12 @@ __global__ void __launch_bounds__(H >> 4) k_wide_write_r3_bf16_v8(
         else m5_core_st_na_256b(s_base + 0ull * STR_BYTES, o0a, o0b);
     }
     {
-        uint4 s1a, s1b;
-        if constexpr (STREAM_EF) m5_core_ld_rw_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, s1a, s1b);
-        else m5_core_ld_rw_na_256b(s_base + 1ull * STR_BYTES, s1a, s1b);
         const uint4 o1a = upd8(s1a, ua, g1, w1);
         const uint4 o1b = upd8(s1b, ub, g1, w1);
         if constexpr (STREAM_EF) m5_core_st_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, o1a, o1b);
         else m5_core_st_na_256b(s_base + 1ull * STR_BYTES, o1a, o1b);
     }
     {
-        uint4 s2a, s2b;
-        if constexpr (STREAM_EF) m5_core_ld_rw_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, s2a, s2b);
-        else m5_core_ld_rw_na_256b(s_base + 2ull * STR_BYTES, s2a, s2b);
         const uint4 o2a = upd8(s2a, ua, g2, w2);
         const uint4 o2b = upd8(s2b, ub, g2, w2);
         if constexpr (STREAM_EF) m5_core_st_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, o2a, o2b);
@@ -1317,7 +1315,7 @@ enum M5WideWriteFusionMode : int {
 template <uint32_t H, int MODE, bool DUAL_READ, bool STREAM_EF>
 __global__ void __launch_bounds__(
     H >> 4,
-    ((DUAL_READ || MODE == M5_WWF_ADD_F32) ? (H <= 3072u ? 4 : 2) : (H <= 3072u ? 6 : 3)))
+    (DUAL_READ ? (H <= 3072u ? 3 : 1) : (H <= 3072u ? 4 : 2)))
 k_wide_write_and_read_rmsnorm_r3_bf16_v8(
     __nv_bfloat16* __restrict__ streams,
     const __nv_bfloat16* __restrict__ update_a,
@@ -1345,11 +1343,10 @@ k_wide_write_and_read_rmsnorm_r3_bf16_v8(
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    /* Compute all sigmoid/retention scalars BEFORE fenced PDL wait! */
+    /* Compute write/retention scalars BEFORE fenced PDL wait; defer read_logit scalars
+     * until after the stream burst-load/update/store to keep peak register pressure <= 48! */
     float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f;
     float g0 = 1.0f, g1 = 1.0f, g2 = 1.0f;
-    float fa0 = 0.0f, fa1 = 0.0f, fa2 = 0.0f;
-    float fb0 = 0.0f, fb1 = 0.0f, fb2 = 0.0f;
     if (lane == 0u) {
         w0 = wide_write_factor(write_logit[0]);
         w1 = wide_write_factor(write_logit[1]);
@@ -1359,41 +1356,35 @@ k_wide_write_and_read_rmsnorm_r3_bf16_v8(
             g1 = wide_retention_factor(retention_logit[1], max_forget);
             g2 = wide_retention_factor(retention_logit[2], max_forget);
         }
-        fa0 = wide_read_factor(read_logit_a[0]);
-        fa1 = wide_read_factor(read_logit_a[1]);
-        fa2 = wide_read_factor(read_logit_a[2]);
-        if constexpr (DUAL_READ) {
-            fb0 = wide_read_factor(read_logit_b[0]);
-            fb1 = wide_read_factor(read_logit_b[1]);
-            fb2 = wide_read_factor(read_logit_b[2]);
-        }
     }
-    w0  = __shfl_sync(0xffffffffu, w0, 0);
-    w1  = __shfl_sync(0xffffffffu, w1, 0);
-    w2  = __shfl_sync(0xffffffffu, w2, 0);
-    g0  = __shfl_sync(0xffffffffu, g0, 0);
-    g1  = __shfl_sync(0xffffffffu, g1, 0);
-    g2  = __shfl_sync(0xffffffffu, g2, 0);
-    fa0 = __shfl_sync(0xffffffffu, fa0, 0);
-    fa1 = __shfl_sync(0xffffffffu, fa1, 0);
-    fa2 = __shfl_sync(0xffffffffu, fa2, 0);
-    if constexpr (DUAL_READ) {
-        fb0 = __shfl_sync(0xffffffffu, fb0, 0);
-        fb1 = __shfl_sync(0xffffffffu, fb1, 0);
-        fb2 = __shfl_sync(0xffffffffu, fb2, 0);
-    }
+    w0 = __shfl_sync(0xffffffffu, w0, 0);
+    w1 = __shfl_sync(0xffffffffu, w1, 0);
+    w2 = __shfl_sync(0xffffffffu, w2, 0);
+    g0 = __shfl_sync(0xffffffffu, g0, 0);
+    g1 = __shfl_sync(0xffffffffu, g1, 0);
+    g2 = __shfl_sync(0xffffffffu, g2, 0);
 
     const uint64_t l2_pol = l2_evict_first_policy();
     uint8_t* s_base = reinterpret_cast<uint8_t*>(streams + (uint64_t)t * (3ull * H)) + (tid << 5);
 
     m5_pdl_wait_fenced((uint32_t)(T == 0xFFFFFFFFu));
 
-    /* 1. Coherently load update input(s) into BF16x16 (ua, ub) */
+    /* 1. Burst-load update + ALL 3 streams together (eliminates 3x serialized DRAM round-trips!) */
     uint4 ua, ub;
+    uint4 s0a, s0b, s1a, s1b, s2a, s2b;
     if constexpr (MODE == M5_WWF_SINGLE) {
         const uint8_t* u_ptr = reinterpret_cast<const uint8_t*>(update_a + (uint64_t)t * H) + (tid << 5);
-        if constexpr (STREAM_EF) m5_core_ld_rw_ef_256b(u_ptr, l2_pol, ua, ub);
-        else m5_core_ld_rw_na_256b(u_ptr, ua, ub);
+        if constexpr (STREAM_EF) {
+            m5_core_ld_rw_ef_256b(u_ptr, l2_pol, ua, ub);
+            m5_core_ld_rw_ef_256b(s_base + 0ull * STR_BYTES, l2_pol, s0a, s0b);
+            m5_core_ld_rw_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, s1a, s1b);
+            m5_core_ld_rw_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, s2a, s2b);
+        } else {
+            m5_core_ld_rw_na_256b(u_ptr, ua, ub);
+            m5_core_ld_rw_na_256b(s_base + 0ull * STR_BYTES, s0a, s0b);
+            m5_core_ld_rw_na_256b(s_base + 1ull * STR_BYTES, s1a, s1b);
+            m5_core_ld_rw_na_256b(s_base + 2ull * STR_BYTES, s2a, s2b);
+        }
     } else if constexpr (MODE == M5_WWF_ADD_BF16) {
         const uint8_t* a_ptr = reinterpret_cast<const uint8_t*>(update_a + (uint64_t)t * H) + (tid << 5);
         const uint8_t* b_ptr = reinterpret_cast<const uint8_t*>(update_b + (uint64_t)t * H) + (tid << 5);
@@ -1401,9 +1392,15 @@ k_wide_write_and_read_rmsnorm_r3_bf16_v8(
         if constexpr (STREAM_EF) {
             m5_core_ld_rw_ef_256b(a_ptr, l2_pol, aa, ab);
             m5_core_ld_rw_ef_256b(b_ptr, l2_pol, ba, bb);
+            m5_core_ld_rw_ef_256b(s_base + 0ull * STR_BYTES, l2_pol, s0a, s0b);
+            m5_core_ld_rw_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, s1a, s1b);
+            m5_core_ld_rw_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, s2a, s2b);
         } else {
             m5_core_ld_rw_na_256b(a_ptr, aa, ab);
             m5_core_ld_rw_na_256b(b_ptr, ba, bb);
+            m5_core_ld_rw_na_256b(s_base + 0ull * STR_BYTES, s0a, s0b);
+            m5_core_ld_rw_na_256b(s_base + 1ull * STR_BYTES, s1a, s1b);
+            m5_core_ld_rw_na_256b(s_base + 2ull * STR_BYTES, s2a, s2b);
         }
         auto add4_bf16 = [](uint32_t a0, uint32_t b0, uint32_t a1, uint32_t b1) -> uint2 {
             return pack_bf16x4(make_float4(
@@ -1447,130 +1444,78 @@ k_wide_write_and_read_rmsnorm_r3_bf16_v8(
             const uint2 u67 = add4_f32_to_bf16(ab.z, ab.w, b1b);
             ub = make_uint4(u45.x, u45.y, u67.x, u67.y);
         }
+        if constexpr (STREAM_EF) {
+            m5_core_ld_rw_ef_256b(s_base + 0ull * STR_BYTES, l2_pol, s0a, s0b);
+            m5_core_ld_rw_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, s1a, s1b);
+            m5_core_ld_rw_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, s2a, s2b);
+        } else {
+            m5_core_ld_rw_na_256b(s_base + 0ull * STR_BYTES, s0a, s0b);
+            m5_core_ld_rw_na_256b(s_base + 1ull * STR_BYTES, s1a, s1b);
+            m5_core_ld_rw_na_256b(s_base + 2ull * STR_BYTES, s2a, s2b);
+        }
     }
 
-    auto upd8 = [](const uint4& s, const uint4& u, float g, float w) -> uint4 {
-        return m5_wide_upd8(s, u, g, w);
+    /* 2. In-place stream update & back-to-back 256-bit stores (single read -> write phase!) */
+    s0a = m5_wide_upd8(s0a, ua, g0, w0);
+    s0b = m5_wide_upd8(s0b, ub, g0, w0);
+    if constexpr (STREAM_EF) m5_core_st_ef_256b(s_base + 0ull * STR_BYTES, l2_pol, s0a, s0b);
+    else m5_core_st_na_256b(s_base + 0ull * STR_BYTES, s0a, s0b);
+
+    s1a = m5_wide_upd8(s1a, ua, g1, w1);
+    s1b = m5_wide_upd8(s1b, ub, g1, w1);
+    if constexpr (STREAM_EF) m5_core_st_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, s1a, s1b);
+    else m5_core_st_na_256b(s_base + 1ull * STR_BYTES, s1a, s1b);
+
+    s2a = m5_wide_upd8(s2a, ua, g2, w2);
+    s2b = m5_wide_upd8(s2b, ub, g2, w2);
+    if constexpr (STREAM_EF) m5_core_st_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, s2a, s2b);
+    else m5_core_st_na_256b(s_base + 2ull * STR_BYTES, s2a, s2b);
+
+    /* 3. Compute 0-ULP bit-exact combined BF16x16 read(s) directly from (s0, s1, s2) with ZERO
+     *    persistent FP32 accumulators (cuts live regs by 16-32 vs streaming accumulation!) */
+    float fa0 = 0.0f, fa1 = 0.0f, fa2 = 0.0f;
+    float fb0 = 0.0f, fb1 = 0.0f, fb2 = 0.0f;
+    if (lane == 0u) {
+        fa0 = wide_read_factor(read_logit_a[0]);
+        fa1 = wide_read_factor(read_logit_a[1]);
+        fa2 = wide_read_factor(read_logit_a[2]);
+        if constexpr (DUAL_READ) {
+            fb0 = wide_read_factor(read_logit_b[0]);
+            fb1 = wide_read_factor(read_logit_b[1]);
+            fb2 = wide_read_factor(read_logit_b[2]);
+        }
+    }
+    fa0 = __shfl_sync(0xffffffffu, fa0, 0);
+    fa1 = __shfl_sync(0xffffffffu, fa1, 0);
+    fa2 = __shfl_sync(0xffffffffu, fa2, 0);
+    if constexpr (DUAL_READ) {
+        fb0 = __shfl_sync(0xffffffffu, fb0, 0);
+        fb1 = __shfl_sync(0xffffffffu, fb1, 0);
+        fb2 = __shfl_sync(0xffffffffu, fb2, 0);
+    }
+
+    auto comb4 = [](uint32_t a0, uint32_t a1, uint32_t a2,
+                    uint32_t b0, uint32_t b1, uint32_t b2,
+                    float f0, float f1, float f2) -> uint2 {
+        return pack_bf16x4(make_float4(
+            fmaf(f2, bf16x2_lo_f32(a2), fmaf(f1, bf16x2_lo_f32(a1), f0 * bf16x2_lo_f32(a0))),
+            fmaf(f2, bf16x2_hi_f32(a2), fmaf(f1, bf16x2_hi_f32(a1), f0 * bf16x2_hi_f32(a0))),
+            fmaf(f2, bf16x2_lo_f32(b2), fmaf(f1, bf16x2_lo_f32(b1), f0 * bf16x2_lo_f32(b0))),
+            fmaf(f2, bf16x2_hi_f32(b2), fmaf(f1, bf16x2_hi_f32(b1), f0 * bf16x2_hi_f32(b0)))));
     };
 
-    /* 2. Stream-by-stream update, store, and exact FP32 accumulation into next read(s) */
-    float aa0, aa1, aa2, aa3, aa4, aa5, aa6, aa7;
-    float aa8, aa9, aa10, aa11, aa12, aa13, aa14, aa15;
-    float ab0 = 0.0f, ab1 = 0.0f, ab2 = 0.0f, ab3 = 0.0f;
-    float ab4 = 0.0f, ab5 = 0.0f, ab6 = 0.0f, ab7 = 0.0f;
-    float ab8 = 0.0f, ab9 = 0.0f, ab10 = 0.0f, ab11 = 0.0f;
-    float ab12 = 0.0f, ab13 = 0.0f, ab14 = 0.0f, ab15 = 0.0f;
+    const uint2 xa0 = comb4(s0a.x, s1a.x, s2a.x, s0a.y, s1a.y, s2a.y, fa0, fa1, fa2);
+    const uint2 xa1 = comb4(s0a.z, s1a.z, s2a.z, s0a.w, s1a.w, s2a.w, fa0, fa1, fa2);
+    const uint2 xa2 = comb4(s0b.x, s1b.x, s2b.x, s0b.y, s1b.y, s2b.y, fa0, fa1, fa2);
+    const uint2 xa3 = comb4(s0b.z, s1b.z, s2b.z, s0b.w, s1b.w, s2b.w, fa0, fa1, fa2);
 
-    /* Stream 0 */
-    {
-        uint4 sa, sb;
-        if constexpr (STREAM_EF) m5_core_ld_rw_ef_256b(s_base + 0ull * STR_BYTES, l2_pol, sa, sb);
-        else m5_core_ld_rw_na_256b(s_base + 0ull * STR_BYTES, sa, sb);
-        const uint4 oa = upd8(sa, ua, g0, w0);
-        const uint4 ob = upd8(sb, ub, g0, w0);
-        if constexpr (STREAM_EF) m5_core_st_ef_256b(s_base + 0ull * STR_BYTES, l2_pol, oa, ob);
-        else m5_core_st_na_256b(s_base + 0ull * STR_BYTES, oa, ob);
-
-        const float v0  = bf16x2_lo_f32(oa.x), v1  = bf16x2_hi_f32(oa.x);
-        const float v2  = bf16x2_lo_f32(oa.y), v3  = bf16x2_hi_f32(oa.y);
-        const float v4  = bf16x2_lo_f32(oa.z), v5  = bf16x2_hi_f32(oa.z);
-        const float v6  = bf16x2_lo_f32(oa.w), v7  = bf16x2_hi_f32(oa.w);
-        const float v8  = bf16x2_lo_f32(ob.x), v9  = bf16x2_hi_f32(ob.x);
-        const float v10 = bf16x2_lo_f32(ob.y), v11 = bf16x2_hi_f32(ob.y);
-        const float v12 = bf16x2_lo_f32(ob.z), v13 = bf16x2_hi_f32(ob.z);
-        const float v14 = bf16x2_lo_f32(ob.w), v15 = bf16x2_hi_f32(ob.w);
-
-        aa0 = fa0 * v0;  aa1 = fa0 * v1;  aa2 = fa0 * v2;  aa3 = fa0 * v3;
-        aa4 = fa0 * v4;  aa5 = fa0 * v5;  aa6 = fa0 * v6;  aa7 = fa0 * v7;
-        aa8 = fa0 * v8;  aa9 = fa0 * v9;  aa10 = fa0 * v10; aa11 = fa0 * v11;
-        aa12 = fa0 * v12; aa13 = fa0 * v13; aa14 = fa0 * v14; aa15 = fa0 * v15;
-        if constexpr (DUAL_READ) {
-            ab0 = fb0 * v0;  ab1 = fb0 * v1;  ab2 = fb0 * v2;  ab3 = fb0 * v3;
-            ab4 = fb0 * v4;  ab5 = fb0 * v5;  ab6 = fb0 * v6;  ab7 = fb0 * v7;
-            ab8 = fb0 * v8;  ab9 = fb0 * v9;  ab10 = fb0 * v10; ab11 = fb0 * v11;
-            ab12 = fb0 * v12; ab13 = fb0 * v13; ab14 = fb0 * v14; ab15 = fb0 * v15;
-        }
-    }
-
-    /* Stream 1 */
-    {
-        uint4 sa, sb;
-        if constexpr (STREAM_EF) m5_core_ld_rw_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, sa, sb);
-        else m5_core_ld_rw_na_256b(s_base + 1ull * STR_BYTES, sa, sb);
-        const uint4 oa = upd8(sa, ua, g1, w1);
-        const uint4 ob = upd8(sb, ub, g1, w1);
-        if constexpr (STREAM_EF) m5_core_st_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, oa, ob);
-        else m5_core_st_na_256b(s_base + 1ull * STR_BYTES, oa, ob);
-
-        const float v0  = bf16x2_lo_f32(oa.x), v1  = bf16x2_hi_f32(oa.x);
-        const float v2  = bf16x2_lo_f32(oa.y), v3  = bf16x2_hi_f32(oa.y);
-        const float v4  = bf16x2_lo_f32(oa.z), v5  = bf16x2_hi_f32(oa.z);
-        const float v6  = bf16x2_lo_f32(oa.w), v7  = bf16x2_hi_f32(oa.w);
-        const float v8  = bf16x2_lo_f32(ob.x), v9  = bf16x2_hi_f32(ob.x);
-        const float v10 = bf16x2_lo_f32(ob.y), v11 = bf16x2_hi_f32(ob.y);
-        const float v12 = bf16x2_lo_f32(ob.z), v13 = bf16x2_hi_f32(ob.z);
-        const float v14 = bf16x2_lo_f32(ob.w), v15 = bf16x2_hi_f32(ob.w);
-
-        aa0  = fmaf(fa1, v0,  aa0);  aa1  = fmaf(fa1, v1,  aa1);
-        aa2  = fmaf(fa1, v2,  aa2);  aa3  = fmaf(fa1, v3,  aa3);
-        aa4  = fmaf(fa1, v4,  aa4);  aa5  = fmaf(fa1, v5,  aa5);
-        aa6  = fmaf(fa1, v6,  aa6);  aa7  = fmaf(fa1, v7,  aa7);
-        aa8  = fmaf(fa1, v8,  aa8);  aa9  = fmaf(fa1, v9,  aa9);
-        aa10 = fmaf(fa1, v10, aa10); aa11 = fmaf(fa1, v11, aa11);
-        aa12 = fmaf(fa1, v12, aa12); aa13 = fmaf(fa1, v13, aa13);
-        aa14 = fmaf(fa1, v14, aa14); aa15 = fmaf(fa1, v15, aa15);
-        if constexpr (DUAL_READ) {
-            ab0  = fmaf(fb1, v0,  ab0);  ab1  = fmaf(fb1, v1,  ab1);
-            ab2  = fmaf(fb1, v2,  ab2);  ab3  = fmaf(fb1, v3,  ab3);
-            ab4  = fmaf(fb1, v4,  ab4);  ab5  = fmaf(fb1, v5,  ab5);
-            ab6  = fmaf(fb1, v6,  ab6);  ab7  = fmaf(fb1, v7,  ab7);
-            ab8  = fmaf(fb1, v8,  ab8);  ab9  = fmaf(fb1, v9,  ab9);
-            ab10 = fmaf(fb1, v10, ab10); ab11 = fmaf(fb1, v11, ab11);
-            ab12 = fmaf(fb1, v12, ab12); ab13 = fmaf(fb1, v13, ab13);
-            ab14 = fmaf(fb1, v14, ab14); ab15 = fmaf(fb1, v15, ab15);
-        }
-    }
-
-    /* Stream 2 + finalize BF16-rounded x_a (and x_b) */
-    uint2 xa0, xa1, xa2, xa3;
     uint2 xb0 = make_uint2(0u, 0u), xb1 = make_uint2(0u, 0u);
     uint2 xb2 = make_uint2(0u, 0u), xb3 = make_uint2(0u, 0u);
-    {
-        uint4 sa, sb;
-        if constexpr (STREAM_EF) m5_core_ld_rw_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, sa, sb);
-        else m5_core_ld_rw_na_256b(s_base + 2ull * STR_BYTES, sa, sb);
-        const uint4 oa = upd8(sa, ua, g2, w2);
-        const uint4 ob = upd8(sb, ub, g2, w2);
-        if constexpr (STREAM_EF) m5_core_st_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, oa, ob);
-        else m5_core_st_na_256b(s_base + 2ull * STR_BYTES, oa, ob);
-
-        const float v0  = bf16x2_lo_f32(oa.x), v1  = bf16x2_hi_f32(oa.x);
-        const float v2  = bf16x2_lo_f32(oa.y), v3  = bf16x2_hi_f32(oa.y);
-        const float v4  = bf16x2_lo_f32(oa.z), v5  = bf16x2_hi_f32(oa.z);
-        const float v6  = bf16x2_lo_f32(oa.w), v7  = bf16x2_hi_f32(oa.w);
-        const float v8  = bf16x2_lo_f32(ob.x), v9  = bf16x2_hi_f32(ob.x);
-        const float v10 = bf16x2_lo_f32(ob.y), v11 = bf16x2_hi_f32(ob.y);
-        const float v12 = bf16x2_lo_f32(ob.z), v13 = bf16x2_hi_f32(ob.z);
-        const float v14 = bf16x2_lo_f32(ob.w), v15 = bf16x2_hi_f32(ob.w);
-
-        xa0 = pack_bf16x4(make_float4(fmaf(fa2, v0,  aa0),  fmaf(fa2, v1,  aa1),
-                                      fmaf(fa2, v2,  aa2),  fmaf(fa2, v3,  aa3)));
-        xa1 = pack_bf16x4(make_float4(fmaf(fa2, v4,  aa4),  fmaf(fa2, v5,  aa5),
-                                      fmaf(fa2, v6,  aa6),  fmaf(fa2, v7,  aa7)));
-        xa2 = pack_bf16x4(make_float4(fmaf(fa2, v8,  aa8),  fmaf(fa2, v9,  aa9),
-                                      fmaf(fa2, v10, aa10), fmaf(fa2, v11, aa11)));
-        xa3 = pack_bf16x4(make_float4(fmaf(fa2, v12, aa12), fmaf(fa2, v13, aa13),
-                                      fmaf(fa2, v14, aa14), fmaf(fa2, v15, aa15)));
-        if constexpr (DUAL_READ) {
-            xb0 = pack_bf16x4(make_float4(fmaf(fb2, v0,  ab0),  fmaf(fb2, v1,  ab1),
-                                          fmaf(fb2, v2,  ab2),  fmaf(fb2, v3,  ab3)));
-            xb1 = pack_bf16x4(make_float4(fmaf(fb2, v4,  ab4),  fmaf(fb2, v5,  ab5),
-                                          fmaf(fb2, v6,  ab6),  fmaf(fb2, v7,  ab7)));
-            xb2 = pack_bf16x4(make_float4(fmaf(fb2, v8,  ab8),  fmaf(fb2, v9,  ab9),
-                                          fmaf(fb2, v10, ab10), fmaf(fb2, v11, ab11)));
-            xb3 = pack_bf16x4(make_float4(fmaf(fb2, v12, ab12), fmaf(fb2, v13, ab13),
-                                          fmaf(fb2, v14, ab14), fmaf(fb2, v15, ab15)));
-        }
+    if constexpr (DUAL_READ) {
+        xb0 = comb4(s0a.x, s1a.x, s2a.x, s0a.y, s1a.y, s2a.y, fb0, fb1, fb2);
+        xb1 = comb4(s0a.z, s1a.z, s2a.z, s0a.w, s1a.w, s2a.w, fb0, fb1, fb2);
+        xb2 = comb4(s0b.x, s1b.x, s2b.x, s0b.y, s1b.y, s2b.y, fb0, fb1, fb2);
+        xb3 = comb4(s0b.z, s1b.z, s2b.z, s0b.w, s1b.w, s2b.w, fb0, fb1, fb2);
     }
 
     auto sq2 = [](uint32_t u, float acc) -> float {
@@ -1625,9 +1570,19 @@ k_wide_write_and_read_rmsnorm_r3_bf16_v8(
         const uint2 o1 = norm4(xa1, wa.z, wa.w, inv_rms_a);
         const uint2 o2 = norm4(xa2, wb.x, wb.y, inv_rms_a);
         const uint2 o3 = norm4(xa3, wb.z, wb.w, inv_rms_a);
-        m5_core_st_na_256b(reinterpret_cast<uint8_t*>(out_a + (uint64_t)t * H) + (tid << 5),
-                           make_uint4(o0.x, o0.y, o1.x, o1.y),
-                           make_uint4(o2.x, o2.y, o3.x, o3.y));
+        /* When DUAL_READ && STREAM_EF, out_a is d_moe_routed_in (deferred until after mixer) while
+         * out_b is d_x_norm (consumed immediately next); stream out_a with L2::evict_first so
+         * out_b stays 100% L2-resident without 50 MiB > 24 MiB L2 thrash! */
+        if constexpr (DUAL_READ && STREAM_EF) {
+            m5_core_st_ef_256b(reinterpret_cast<uint8_t*>(out_a + (uint64_t)t * H) + (tid << 5),
+                               l2_evict_first_policy(),
+                               make_uint4(o0.x, o0.y, o1.x, o1.y),
+                               make_uint4(o2.x, o2.y, o3.x, o3.y));
+        } else {
+            m5_core_st_na_256b(reinterpret_cast<uint8_t*>(out_a + (uint64_t)t * H) + (tid << 5),
+                               make_uint4(o0.x, o0.y, o1.x, o1.y),
+                               make_uint4(o2.x, o2.y, o3.x, o3.y));
+        }
     }
     if constexpr (DUAL_READ) {
         uint4 wa, wb;
