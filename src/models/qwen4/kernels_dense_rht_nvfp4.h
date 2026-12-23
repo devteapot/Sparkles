@@ -115,16 +115,17 @@ inline DenseRhtPrefillLayerPolicy dense_rht_legacy_prefill_policy() {
     return p;
 }
 
-/* Sprint 38C/38E certified Pareto Tier-1 policy (32K NLL 0.6181..0.6192, Short 1.3281 <= 1.3285):
+/* Sprint 41A certified Pareto Tier-1 policy on v3.18.0 (5-rep 32K NLL mean=0.618818, max=0.619716 [5/5 <= 0.6198],
+ * std=0.000854, Short=1.327019 <= 1.3282; +225 tok/s @ 8K, +67 @ 32K, +63 @ 64K, +83 @ 128K, +2 @ 256K):
  *   - gdn_qkv: L10..L38 (22 GDN layers; preserves stem L2..L9 in 2-term to prevent 32K recurrence drift)
  *   - gdn_z  : L10..L38 (22 GDN layers; shares rotated 1-term activation with gdn_qkv)
- *   - qsa_q  : L23..L31 (3 late-trunk QSA layers: L23,27,31; excludes sensitive L3,7,11,15,19,35)
- * Total: 47 DENSEW4R1 prefill tables (+3 over v3.15.0's 44 tables), strict prefill win across 8K..256K. */
+ *   - qsa_q  : L19..L31 (4 trunk QSA layers: L19,23,27,31; excludes sensitive L3,7,11,15,35,39)
+ * Total: 48 DENSEW4R1 prefill tables (+4 over v3.18.0's 44 tables), strict 5/5 NLL & prefill win! */
 inline DenseRhtPrefillLayerPolicy dense_rht_default_pareto_policy() {
     DenseRhtPrefillLayerPolicy p{};
     p.set_range(static_cast<uint32_t>(DENSE_RHT_GDN_QKV), 10u, 38u);
     p.set_range(static_cast<uint32_t>(DENSE_RHT_GDN_Z),   10u, 38u);
-    p.set_range(static_cast<uint32_t>(DENSE_RHT_QSA_Q),   23u, 31u);
+    p.set_range(static_cast<uint32_t>(DENSE_RHT_QSA_Q),   19u, 31u);
     p.explicit_policy = true;
     return p;
 }

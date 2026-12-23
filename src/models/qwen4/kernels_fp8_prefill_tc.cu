@@ -1930,6 +1930,7 @@ k_fp8_hc_down_tma_bm128_gs(
         }
         if (tile_id + gridDim.x < total_tiles) __syncthreads();
     }
+    __syncthreads();
     sparkles::sm121::pdl_launch_dependents();
 #else
     (void)tmapA; (void)tmapB; (void)d_part; (void)M; (void)K; (void)split_k; (void)n_m_tiles;
@@ -2084,6 +2085,7 @@ k_fp8_hc_down_tma_bm128_256t_gs(
         }
         if (tile_id + gridDim.x < total_tiles) __syncthreads();
     }
+    __syncthreads();
     sparkles::sm121::pdl_launch_dependents();
 #else
     (void)tmapA; (void)tmapB; (void)d_part; (void)M; (void)K; (void)split_k; (void)n_m_tiles;
@@ -2816,6 +2818,7 @@ k_fp8_hc_up_tma_pipe_gs(
         }
         if (tile_id + gridDim.x < total_tiles) __syncthreads();
     }
+    __syncthreads();
     sparkles::sm121::pdl_launch_dependents();
 #else
     (void)tmapLo; (void)tmapW; (void)tmapXn; (void)up_bf16; (void)lo_sc; (void)up_w_scales;
@@ -3081,6 +3084,7 @@ k_fp8_hc_up_tma_bm128_gs(
         }
         if (tile_id + gridDim.x < total_tiles) __syncthreads();
     }
+    __syncthreads();
     sparkles::sm121::pdl_launch_dependents();
 #else
     (void)tmapLo; (void)tmapW; (void)tmapXn; (void)up_bf16; (void)lo_sc; (void)up_w_scales;
@@ -3345,6 +3349,7 @@ k_fp8_hc_up_tma_bm128_bn64_gs(
         }
         if (tile_id + gridDim.x < total_tiles) __syncthreads();
     }
+    __syncthreads();
     sparkles::sm121::pdl_launch_dependents();
 #else
     (void)tmapLo; (void)tmapW; (void)tmapXn; (void)up_bf16; (void)lo_sc; (void)up_w_scales;
@@ -4234,14 +4239,25 @@ static Fp8TcTileMode select_auto_tile(
             }
         }
     }
-    /* Empirically fastest GB10 tiles from live cold-DRAM sweep:
-     *   - Skinny N <= 512, M >= 1024: 64x128x64_S3 (or 128x128x128_S3)
-     *   - Square / tall-K L2-resident (M==4096, N<=4096, K>=2048): 128x128x64_S3 (175.8 TF!)
-     *   - Wide-N / short-K (in_proj_qkv 4096x8192x2048, shared_down 4096x2048x512):
-     *     128x128x64_W8 (256T, 2 CTAs/SM = 16 warps/SM, 125 regs, 48 KiB SMEM -> 172.8 TF!)
+    /* Empirically fastest GB10 tiles from live cold-DRAM sweep (updated Sprint 41B):
+     *   - Skinny N == 512, M >= 4096, K >= 1024 (qsa.k/v [8K,512,2048]): 64x256x64_S2 (115.2 TF, 1.05-1.08x vs nvjet!)
+     *   - Other skinny N <= 512, M >= 1024: 64x128x64_S3
+     *   - Short-K shared_down [8K,2048,512] (M >= 4096, N == 2048, K <= 512): 128x128x64_W8 (79.6 TF, 1.12x vs nvjet!)
+     *   - Tall-M gdn_z [8K,4096,2048] (M >= 8192, N == 4096, K <= 2048): 128x128x64_W8 (178.8 TF, 1.08x vs nvjet!)
+     *   - Square / tall-K (gdn_out [8K,2048,4096], M==4096): 128x128x64_S3 (192.6 TF, 1.04x vs nvjet!)
+     *   - Wide-N (gdn_qkv [8K,8192,2048]): 128x128x64_W8 / 128x128x64_S3 (175.3 TF, 1.02x vs nvjet!)
      *   - Small M <= 512, wide N >= 4096: 128x128x64_S3 */
+    if (M >= 4096u && N == 512u && K >= 1024u) {
+        return FP8_TC_TILE_64x256x64_S2;
+    }
     if (M >= 1024u && N <= 512u) {
         return FP8_TC_TILE_64x128x64_S3;
+    }
+    if (M >= 4096u && N == 2048u && K <= 512u) {
+        return FP8_TC_TILE_128x128x64_W8;
+    }
+    if (M >= 8192u && N == 4096u && K <= 2048u) {
+        return FP8_TC_TILE_128x128x64_W8;
     }
     if (M >= 2048u && N >= 2048u && N <= 4096u && K >= 2048u) {
         return FP8_TC_TILE_128x128x64_S3;
