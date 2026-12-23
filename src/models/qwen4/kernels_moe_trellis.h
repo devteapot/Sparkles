@@ -259,4 +259,24 @@ bool launch_moe_trellis_prefill_qwen4(
     bool                           skip_bf16_cast = false,
     float**                        out_y_f32      = nullptr);
 
+/* Sprint 38A high-throughput FP8-TC (QMMA.16832) MOETRL1 prefill drop-in hook for qwen4_engine.cu.
+ * Equivalent to launch_moe_trellis_prefill_qwen4(..., use_fp8_tc=true, skip_bf16_cast, out_y_f32). */
+bool launch_moe_trellis_fp8_prefill_qwen4(
+    const __nv_bfloat16*           d_X_bf16,
+    const int32_t*                 d_topk_ids,
+    const float*                   d_topk_weights,
+    const MoeTrellisGuLayerPtrs&   gu_weights,
+    const MoeTrellisDownLayerPtrs& dn_weights,
+    __nv_bfloat16*                 d_Y_bf16,
+    uint8_t*                       d_scratch_base,
+    size_t                         scratch_bytes,
+    uint32_t                       M,
+    uint32_t                       top_k,
+    uint32_t                       E,
+    uint32_t                       H,
+    uint32_t                       I,
+    cudaStream_t                   stream,
+    bool                           skip_bf16_cast = false,
+    float**                        out_y_f32      = nullptr);
+
 } /* namespace qwen4 */

@@ -459,6 +459,7 @@ struct Qwen4Engine {
     uint32_t                                         dense_rht_prefill_min_layer   = 0u;
     std::array<uint32_t, 13>                         dense_rht_prefill_min_layer_kind = {};
     uint32_t                                         dense_rht_prefill_max_layer   = 0xFFFFFFFFu;
+    DenseRhtPrefillLayerPolicy                       dense_rht_prefill_policy{};
     uint32_t                                         dense_rht_hc_max_t            = MAX_BATCH_SESSIONS;
     bool                                             use_dense_rht                 = false;
     float*                                           d_dense_rht_x                 = nullptr; /* [MAX_BATCH_SESSIONS * 8192] */
@@ -520,6 +521,13 @@ struct Qwen4Engine {
 
     /* Logits buffer ([logits_cap, vocab_size] for T<=logits_cap verify/decode) */
     float*   d_logits   = nullptr;
+
+    /* Per-slot constrained decoding vocab bitmask (lazily allocated; zero overhead when unused) */
+    uint32_t*            d_vocab_masks         = nullptr; /* [max_batch, vocab_mask_words] */
+    uint8_t*             d_vocab_mask_active   = nullptr; /* [max_batch] */
+    uint32_t             vocab_mask_words      = 0u;
+    std::vector<uint8_t> h_vocab_mask_active;             /* [max_batch] */
+    uint32_t             active_vocab_mask_cnt = 0u;
     uint32_t logits_cap = 0u;
 
     /* Exact 2-stage Q2 greedy LM head (src/core/lm_head_q2.cuh, FP8_ROW / BF16, T<=32) */
@@ -2152,8 +2160,7 @@ static inline const DenseRhtWeightPtrs* dense_rht_prefill_ptr(
     if (T < 256u || T > eng->Tp_cap || (N & 127u) != 0u || (K & 127u) != 0u) return nullptr;
     const uint32_t pk = static_cast<uint32_t>(kind);
     if (pk == 0u || pk >= eng->dense_rht_prefill_min_layer_kind.size()) return nullptr;
-    if ((eng->dense_rht_prefill_mask & dense_rht_kind_bit(pk)) == 0u) return nullptr;
-    if (il < eng->dense_rht_prefill_min_layer_kind[pk] || il > eng->dense_rht_prefill_max_layer) return nullptr;
+    if (!eng->dense_rht_prefill_policy.enabled(il, pk)) return nullptr;
     if (il >= eng->dense_rht_weights.size()) return nullptr;
     const DenseRhtWeightPtrs& w = eng->dense_rht_weights[il][static_cast<uint32_t>(kind)];
     if (!w.ready || w.w_sf_T == nullptr || w.N != N || w.K != K) return nullptr;
@@ -11109,11 +11116,9 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
         std::vector<DenseRhtWsfItem> rht_items;
         size_t total_rht_wsf_b = 0u;
         for (size_t il = 0u; il < eng->dense_rht_weights.size(); ++il) {
-            if (il > eng->dense_rht_prefill_max_layer) continue;
             for (uint32_t pk = static_cast<uint32_t>(DENSE_RHT_GDN_QKV);
                  pk <= static_cast<uint32_t>(DENSE_RHT_HC_MLP_UP); ++pk) {
-                if ((eng->dense_rht_prefill_mask & dense_rht_kind_bit(pk)) == 0u) continue;
-                if (il < eng->dense_rht_prefill_min_layer_kind[pk]) continue;
+                if (!eng->dense_rht_prefill_policy.enabled(static_cast<uint32_t>(il), pk)) continue;
                 DenseRhtWeightPtrs& w = eng->dense_rht_weights[il][pk];
                 if (!w.ready || (w.N & 127u) != 0u || (w.K & 127u) != 0u) continue;
                 const size_t b = static_cast<size_t>(q4gb10_align_up(dense_rht_nvfp4_wsf_T_bytes(w.N, w.K), 256ull));
@@ -11135,8 +11140,11 @@ static bool init_engine_arenas(Qwen4Engine* eng) {
                 it.w->w_sf_T = dst;
             }
             CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-            fprintf(stderr, "qwen4_engine: pre-transposed %zu DENSEW4R1 W_sf_T scale tables (%.2f MiB, prefill_mask=0x%03x)\n",
-                    rht_items.size(), (double)total_rht_wsf_b / (1024.0 * 1024.0), eng->dense_rht_prefill_mask);
+            char policy_buf[192];
+            dense_rht_format_policy_summary(eng->dense_rht_prefill_policy, policy_buf, sizeof(policy_buf),
+                                            static_cast<uint32_t>(eng->dense_rht_weights.size()));
+            fprintf(stderr, "qwen4_engine: pre-transposed %zu DENSEW4R1 W_sf_T scale tables (%.2f MiB, prefill_mask=0x%03x, policy=%s)\n",
+                    rht_items.size(), (double)total_rht_wsf_b / (1024.0 * 1024.0), eng->dense_rht_prefill_mask, policy_buf);
         }
     }
     /* Optional dual-resident on-GPU NVFP4 decode quantization for trunk GDN in_proj_qkv (NEVER prefill!) */
@@ -12022,6 +12030,15 @@ void qwen4_engine_reset_session(Qwen4Engine* eng, uint32_t sess) {
         cudaMemsetAsync(eng->d_presence_bits + (size_t)sess * eng->presence_words, 0,
                         (size_t)eng->presence_words * sizeof(uint32_t), eng->stream);
     }
+    if (sess < eng->h_vocab_mask_active.size() && eng->h_vocab_mask_active[sess]) {
+        eng->h_vocab_mask_active[sess] = 0u;
+        if (eng->active_vocab_mask_cnt > 0u) eng->active_vocab_mask_cnt -= 1u;
+        if (eng->d_vocab_mask_active) {
+            cudaMemcpyAsync(eng->d_vocab_mask_active + sess,
+                            eng->h_vocab_mask_active.data() + sess, sizeof(uint8_t),
+                            cudaMemcpyHostToDevice, eng->stream);
+        }
+    }
     if (sess == 0u) {
         eng->pos = 0u;
         eng->mtp_pos = 0u;
@@ -12251,6 +12268,17 @@ void qwen4_engine_free(Qwen4Engine* eng) {
         eng->d_vis_packed_emb = nullptr;
         eng->vis_packed_cap_rows = 0u;
     }
+    if (eng->d_vocab_masks) {
+        cudaFree(eng->d_vocab_masks);
+        eng->d_vocab_masks = nullptr;
+    }
+    if (eng->d_vocab_mask_active) {
+        cudaFree(eng->d_vocab_mask_active);
+        eng->d_vocab_mask_active = nullptr;
+    }
+    eng->vocab_mask_words = 0u;
+    eng->active_vocab_mask_cnt = 0u;
+    eng->h_vocab_mask_active.clear();
     eng->prefill_graph_cache.clear();
     eng->prefill_ctrl_ring.destroy();
     for (auto& kv : eng->lt_algo_cache) {
@@ -13427,27 +13455,31 @@ static bool open_and_queue_dense_rht_nvfp4(Qwen4Engine* eng,
         }
     }
 
-    /* Locked Sprint 33E defaults (overridable via env):
+    /* Locked Sprint 38C Pareto Tier-1 default (overridable via SPARKLES_DENSE_RHT_PREFILL_POLICY or legacy env):
      *   DECODE_MASK:       0xFE1 = gdn_qkv | sh_gate/up/down | hc_attn/mlp_down/up (L2..L38, uniform across all T<=32)
-     *   PREFILL_MASK:      0x003 = gdn_qkv | gdn_z (L10..L38, auto-BN=256 at N>=8192 & M>=3072; Pareto-locked: +6.0% 32K cold, 32K NLL 0.6173) */
+     *   PREFILL POLICY:    "pareto" = gdn_qkv/gdn_z L2..38 + qsa_q L15..31 (61 tables, <=0.6190 32K NLL). */
     uint32_t decode_mask  = 0xFE1u;
     uint32_t prefill_mask = 0x003u;
     uint32_t prefill_min_l = 10u;
     uint32_t prefill_max_l = 0xFFFFFFFFu;
     uint32_t hc_max_t = MAX_BATCH_SESSIONS;
+    bool has_legacy_rht_env = false;
     if (const char* dm = std::getenv("SPARKLES_DENSE_RHT_DECODE_MASK"); dm && *dm) {
         decode_mask = static_cast<uint32_t>(strtoul(dm, nullptr, 0)) & 0xFFFu;
     }
     if (const char* pm = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MASK"); pm && *pm) {
         prefill_mask = static_cast<uint32_t>(strtoul(pm, nullptr, 0)) & 0xFFFu;
+        has_legacy_rht_env = true;
     }
     bool has_global_min_l = false;
     if (const char* pml = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_LAYER"); pml && *pml) {
         prefill_min_l = static_cast<uint32_t>(strtoul(pml, nullptr, 10));
         has_global_min_l = true;
+        has_legacy_rht_env = true;
     }
     if (const char* px = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MAX_LAYER"); px && *px) {
         prefill_max_l = static_cast<uint32_t>(strtoul(px, nullptr, 10));
+        has_legacy_rht_env = true;
     }
     if (const char* hmt = std::getenv("SPARKLES_DENSE_RHT_HC_MAX_T"); hmt && *hmt) {
         hc_max_t = static_cast<uint32_t>(strtoul(hmt, nullptr, 10));
@@ -13468,33 +13500,43 @@ static bool open_and_queue_dense_rht_nvfp4(Qwen4Engine* eng,
         const uint32_t ml = static_cast<uint32_t>(strtoul(v, nullptr, 10));
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_QKV] = ml;
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_Z]   = ml;
+        has_legacy_rht_env = true;
     }
     if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_QSA"); v && *v) {
         const uint32_t ml = static_cast<uint32_t>(strtoul(v, nullptr, 10));
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_QSA_Q] = ml;
+        has_legacy_rht_env = true;
     }
     if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_SH"); v && *v) {
         const uint32_t ml = static_cast<uint32_t>(strtoul(v, nullptr, 10));
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_GATE] = ml;
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_UP]   = ml;
+        has_legacy_rht_env = true;
     }
     if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_OUT"); v && *v) {
         const uint32_t ml = static_cast<uint32_t>(strtoul(v, nullptr, 10));
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_OUT] = ml;
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_QSA_O]   = ml;
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_DOWN] = ml;
+        has_legacy_rht_env = true;
     }
     if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_GDN_OUT"); v && *v) {
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_GDN_OUT] = static_cast<uint32_t>(strtoul(v, nullptr, 10));
+        has_legacy_rht_env = true;
     }
     if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_QSA_O"); v && *v) {
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_QSA_O] = static_cast<uint32_t>(strtoul(v, nullptr, 10));
+        has_legacy_rht_env = true;
     }
     if (const char* v = std::getenv("SPARKLES_DENSE_RHT_PREFILL_MIN_SH_DOWN"); v && *v) {
         eng->dense_rht_prefill_min_layer_kind[DENSE_RHT_SH_DOWN] = static_cast<uint32_t>(strtoul(v, nullptr, 10));
+        has_legacy_rht_env = true;
     }
     eng->dense_rht_prefill_max_layer = prefill_max_l;
     eng->dense_rht_hc_max_t          = hc_max_t;
+    eng->dense_rht_prefill_policy = dense_rht_resolve_prefill_policy(
+        prefill_mask, eng->dense_rht_prefill_min_layer_kind.data(), prefill_max_l,
+        has_legacy_rht_env, /*use_pareto_default=*/false, hdr.num_layers);
 
     if (!dev_alloc(eng, &eng->d_dense_rht_payload, payload_bytes, false)) {
         close(dfd);
@@ -13509,13 +13551,15 @@ static bool open_and_queue_dense_rht_nvfp4(Qwen4Engine* eng,
     }
     eng->dense_rht_seed         = hdr.rht_seed;
     eng->dense_rht_decode_mask  = decode_mask;
-    eng->dense_rht_prefill_mask = prefill_mask;
+    eng->dense_rht_prefill_mask = eng->dense_rht_prefill_policy.active_proj_mask();
     eng->use_dense_rht          = true;
     enqueue_copy_chunks(copy_jobs, dfd, hdr.data_offset, payload_bytes, eng->d_dense_rht_payload, nullptr);
     out_fd = dfd;
-    fprintf(stderr, "qwen4_engine: loaded DENSEW4R1 (%.2f MiB, %u entries, seed=0x%08x, decode_mask=0x%03x, prefill_mask=0x%03x) from %s\n",
+    char policy_buf[192];
+    dense_rht_format_policy_summary(eng->dense_rht_prefill_policy, policy_buf, sizeof(policy_buf), hdr.num_layers);
+    fprintf(stderr, "qwen4_engine: loaded DENSEW4R1 (%.2f MiB, %u entries, seed=0x%08x, decode_mask=0x%03x, prefill_mask=0x%03x, policy=%s) from %s\n",
             (double)payload_bytes / (1024.0 * 1024.0), hdr.num_entries, hdr.rht_seed,
-            eng->dense_rht_decode_mask, eng->dense_rht_prefill_mask, path);
+            eng->dense_rht_decode_mask, eng->dense_rht_prefill_mask, policy_buf, path);
     return true;
 }
 
@@ -15600,6 +15644,101 @@ static inline bool sampling_row_params_equal(const SamplingRowParams& a, const S
            a.counter == b.counter &&
            a.presence_penalty == b.presence_penalty &&
            a.presence_slot == b.presence_slot;
+}
+
+static __global__ void __launch_bounds__(256) k_qwen4_apply_vocab_bitmask(
+    float* __restrict__ logits_fp32,
+    const uint32_t* __restrict__ d_vocab_masks,
+    const uint8_t* __restrict__ d_mask_active,
+    const uint32_t* __restrict__ d_slot_ids,
+    uint32_t single_slot_id,
+    uint32_t B, uint32_t V, uint32_t mask_words)
+{
+    const uint32_t b = blockIdx.y;
+    if (b >= B) return;
+    const uint32_t slot = d_slot_ids ? d_slot_ids[b] : single_slot_id;
+    if (!d_mask_active || !d_mask_active[slot]) return;
+    const uint32_t* mask = d_vocab_masks + (uint64_t)slot * mask_words;
+    float* row = logits_fp32 + (uint64_t)b * V;
+    const uint32_t stride = blockDim.x * gridDim.x;
+    for (uint32_t v = blockIdx.x * blockDim.x + threadIdx.x; v < V; v += stride) {
+        if (((mask[v >> 5] >> (v & 31u)) & 1u) == 0u) {
+            row[v] = -INFINITY;
+        }
+    }
+}
+
+static inline bool slot_has_vocab_mask(const Qwen4Engine* eng, uint32_t sess) {
+    return eng != nullptr && eng->active_vocab_mask_cnt > 0u &&
+           sess < eng->h_vocab_mask_active.size() && eng->h_vocab_mask_active[sess] != 0u;
+}
+
+static bool apply_vocab_bitmask_rows_async(
+    Qwen4Engine* eng, float* d_logits_rows, uint32_t B, const uint32_t* d_slot_ids, uint32_t single_slot_id)
+{
+    if (!eng || !d_logits_rows || !eng->d_vocab_masks || !eng->d_vocab_mask_active ||
+        B == 0u || eng->vocab_mask_words == 0u) {
+        return true;
+    }
+    const uint32_t V = eng->cfg.vocab_size;
+    const uint32_t blocks_x = std::min<uint32_t>((V + 255u) / 256u, 1024u);
+    k_qwen4_apply_vocab_bitmask<<<dim3(blocks_x, B), 256u, 0, eng->stream>>>(
+        d_logits_rows, eng->d_vocab_masks, eng->d_vocab_mask_active,
+        d_slot_ids, single_slot_id, B, V, eng->vocab_mask_words);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool qwen4_engine_set_slot_vocab_mask(Qwen4Engine* eng,
+                                      uint32_t sess,
+                                      const uint32_t* mask_words,
+                                      uint32_t num_words)
+{
+    if (!eng || sess >= eng->max_batch) return false;
+    if (eng->h_vocab_mask_active.size() < eng->max_batch) {
+        eng->h_vocab_mask_active.resize(eng->max_batch, 0u);
+    }
+    if (mask_words == nullptr || num_words == 0u) {
+        if (eng->h_vocab_mask_active[sess]) {
+            eng->h_vocab_mask_active[sess] = 0u;
+            if (eng->active_vocab_mask_cnt > 0u) eng->active_vocab_mask_cnt -= 1u;
+            if (eng->d_vocab_mask_active) {
+                CUDA_CHECK(cudaMemcpyAsync(eng->d_vocab_mask_active + sess,
+                                           eng->h_vocab_mask_active.data() + sess, sizeof(uint8_t),
+                                           cudaMemcpyHostToDevice, eng->stream));
+            }
+        }
+        return true;
+    }
+    const uint32_t expected_words = (eng->cfg.vocab_size + 31u) / 32u;
+    if (num_words < expected_words) return false;
+    if (!eng->d_vocab_masks) {
+        const size_t mask_bytes = (size_t)eng->max_batch * (size_t)expected_words * sizeof(uint32_t);
+        if (cudaMalloc(&eng->d_vocab_masks, mask_bytes) != cudaSuccess) {
+            eng->d_vocab_masks = nullptr;
+            return false;
+        }
+        if (cudaMalloc(&eng->d_vocab_mask_active, (size_t)eng->max_batch * sizeof(uint8_t)) != cudaSuccess) {
+            cudaFree(eng->d_vocab_masks);
+            eng->d_vocab_masks = nullptr;
+            eng->d_vocab_mask_active = nullptr;
+            return false;
+        }
+        CUDA_CHECK(cudaMemsetAsync(eng->d_vocab_mask_active, 0,
+                                   (size_t)eng->max_batch * sizeof(uint8_t), eng->stream));
+        eng->vocab_mask_words = expected_words;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(eng->d_vocab_masks + (size_t)sess * expected_words, mask_words,
+                               (size_t)expected_words * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, eng->stream));
+    if (!eng->h_vocab_mask_active[sess]) {
+        eng->h_vocab_mask_active[sess] = 1u;
+        eng->active_vocab_mask_cnt += 1u;
+        CUDA_CHECK(cudaMemcpyAsync(eng->d_vocab_mask_active + sess,
+                                   eng->h_vocab_mask_active.data() + sess, sizeof(uint8_t),
+                                   cudaMemcpyHostToDevice, eng->stream));
+    }
+    return true;
 }
 
 static bool run_gpu_radix_sample(
@@ -20647,7 +20786,8 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
 
     Qwen4SamplingParams sp_local{};
     if (sampling) sp_local = *sampling;
-    const bool is_greedy = sampling_is_greedy(sp_local);
+    const bool is_greedy   = sampling_is_greedy(sp_local);
+    const bool sess_masked = slot_has_vocab_mask(eng, sess);
     if (init_spec_slot0 && eng->session_pos[sess] > 0u && sess < eng->mtp_pending_count.size() &&
         eng->mtp_pending_count[sess] > 0u) {
         if (!flush_mtp_pending_slot(eng, sess)) return false;
@@ -20679,6 +20819,7 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
         compute_next_token &&
         (eng->session_pos[sess] > 0u) &&
         is_greedy &&
+        !sess_masked &&
         (sp_local.temperature <= 0.0f) &&
         !sampling_has_presence_penalty(sp_local) &&
         eng->opts.use_cuda_graph &&
@@ -20855,8 +20996,8 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
         bool r_is_bf16 = false;
         if (!enqueue_trunk_forward(eng, cur_pos, chunk, eng->d_tokens, nullptr,
                                    want_head, false, false,
-                                   is_greedy && eng->pruned_ready, nullptr, sess, false, rec_df || rec_ds16,
-                                   true, true, &r_is_bf16, nullptr, steer_prefill,
+                                   is_greedy && !sess_masked && eng->pruned_ready, nullptr, sess, false, rec_df || rec_ds16,
+                                   is_greedy && !sess_masked, true, &r_is_bf16, nullptr, steer_prefill,
                                    nullptr, nullptr, 0u, nullptr, nullptr,
                                    eng->session_mrope_delta[sess], false, !use_mtp && !(rec_ds16 && eng->d_dspark16_hc4 != nullptr))) {
             ple_disk_prefill_disarm(eng);
@@ -20914,8 +21055,19 @@ bool qwen4_engine_prefill_chunk(Qwen4Engine* eng,
             if (sp_local.presence_reset && sampling_has_presence_penalty(sp_local)) {
                 presence_clear_slot_async(eng, sess);
             }
+            if (sess_masked) {
+                if (!apply_vocab_bitmask_rows_async(eng, eng->d_logits, 1u, nullptr, sess)) {
+                    cudaStreamSynchronize(eng->stream);
+                    return false;
+                }
+            }
             if (!is_greedy) {
                 if (!run_gpu_radix_sample(eng, 1u, &sp_local, eng->d_argmax_out, &sess)) {
+                    cudaStreamSynchronize(eng->stream);
+                    return false;
+                }
+            } else if (sess_masked) {
+                if (!run_argmax(eng, 1u, eng->d_argmax_out)) {
                     cudaStreamSynchronize(eng->stream);
                     return false;
                 }
@@ -21148,6 +21300,12 @@ bool qwen4_engine_prefill_chunk_logprobs(Qwen4Engine* eng,
                     if (sp_local.presence_reset && sampling_has_presence_penalty(sp_local)) {
                         presence_clear_slot_async(eng, sess);
                     }
+                    if (slot_has_vocab_mask(eng, sess)) {
+                        if (!apply_vocab_bitmask_rows_async(eng, eng->d_logits, 1u, nullptr, sess)) {
+                            ple_disk_prefill_disarm(eng);
+                            return false;
+                        }
+                    }
                     if (is_greedy) {
                         if (!run_argmax(eng, 1u, eng->d_argmax_out)) {
                             ple_disk_prefill_disarm(eng);
@@ -21200,9 +21358,15 @@ bool qwen4_engine_prefill_chunk_logprobs(Qwen4Engine* eng,
             CUDA_CHECK(cudaStreamSynchronize(eng->stream));
 
             if (is_last_tile && compute_next_token) {
-                const float* d_last_row = eng->d_logits + (uint64_t)(mb - 1u) * V;
+                float* d_last_row = eng->d_logits + (uint64_t)(mb - 1u) * V;
                 if (sp_local.presence_reset && sampling_has_presence_penalty(sp_local)) {
                     presence_clear_slot_async(eng, sess);
+                }
+                if (slot_has_vocab_mask(eng, sess)) {
+                    if (!apply_vocab_bitmask_rows_async(eng, d_last_row, 1u, nullptr, sess)) {
+                        ple_disk_prefill_disarm(eng);
+                        return false;
+                    }
                 }
                 if (is_greedy) {
                     if (!launch_argmax(eng->d_argmax_out, eng->d_argmax_tmp, d_last_row,
@@ -21574,8 +21738,9 @@ bool qwen4_engine_prefill_multimodal(Qwen4Engine* eng,
     } else {
         sp_local = opts_to_sampling(eng);
     }
-    const bool is_greedy = sampling_is_greedy(sp_local);
-    const bool need_full_logits = (logits_out != nullptr) || !is_greedy;
+    const bool is_greedy        = sampling_is_greedy(sp_local);
+    const bool sess_masked      = slot_has_vocab_mask(eng, sess);
+    const bool need_full_logits = (logits_out != nullptr) || !is_greedy || sess_masked;
 
     if (init_spec && eng->session_pos[sess] > 0u && sess < eng->mtp_pending_count.size() &&
         eng->mtp_pending_count[sess] > 0u) {
@@ -21760,8 +21925,19 @@ bool qwen4_engine_prefill_multimodal(Qwen4Engine* eng,
             if (sp_local.presence_reset && sampling_has_presence_penalty(sp_local)) {
                 presence_clear_slot_async(eng, sess);
             }
+            if (sess_masked) {
+                if (!apply_vocab_bitmask_rows_async(eng, eng->d_logits, 1u, nullptr, sess)) {
+                    cudaStreamSynchronize(eng->stream);
+                    return false;
+                }
+            }
             if (!is_greedy) {
                 if (!run_gpu_radix_sample(eng, 1u, &sp_local, eng->d_argmax_out, &sess)) {
+                    cudaStreamSynchronize(eng->stream);
+                    return false;
+                }
+            } else if (sess_masked) {
+                if (!run_argmax(eng, 1u, eng->d_argmax_out)) {
                     cudaStreamSynchronize(eng->stream);
                     return false;
                 }
@@ -21932,6 +22108,7 @@ bool qwen4_engine_prefill_ragged_chunks_mm(Qwen4Engine* eng,
     Qwen4SamplingParams fin_sampling[MAX_BATCH_SESSIONS];
     uint32_t n_fin = 0u;
     bool all_fin_greedy = true;
+    bool any_fin_vocab_mask = false;
 
     bool rec_df_item[MAX_BATCH_SESSIONS]  = {};
     bool use_mtp_item[MAX_BATCH_SESSIONS] = {};
@@ -21992,6 +22169,7 @@ bool qwen4_engine_prefill_ragged_chunks_mm(Qwen4Engine* eng,
             fin_item_idx[n_fin] = i;
             fin_sampling[n_fin] = it.sampling;
             if (!sampling_is_greedy(it.sampling)) all_fin_greedy = false;
+            if (slot_has_vocab_mask(eng, s)) any_fin_vocab_mask = true;
             n_fin++;
         }
     }
@@ -22140,7 +22318,7 @@ bool qwen4_engine_prefill_ragged_chunks_mm(Qwen4Engine* eng,
     }
 
     const bool steer_prefill = sync_slot_steering_async(eng, true);
-    const bool need_full_logits = (n_fin > 0u) && !all_fin_greedy;
+    const bool need_full_logits = (n_fin > 0u) && (!all_fin_greedy || any_fin_vocab_mask);
     bool r_f32_ready = false;
     /* Keep trunk residual in BF16 (need_full_R_f32 = false): packed BF16-R MTP reads d_R_bf16 directly! */
     if (!enqueue_trunk_forward_ragged(
@@ -22232,8 +22410,19 @@ bool qwen4_engine_prefill_ragged_chunks_mm(Qwen4Engine* eng,
                 presence_clear_slot_async(eng, fin_sess[i]);
             }
         }
+        if (any_fin_vocab_mask) {
+            for (uint32_t i = 0u; i < n_fin; ++i) eng->h_batch_ctrl_pinned->slot_ids[i] = fin_sess[i];
+            CUDA_CHECK(cudaMemcpyAsync(eng->d_batch_ctrl->slot_ids, eng->h_batch_ctrl_pinned->slot_ids,
+                                       (size_t)n_fin * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, eng->stream));
+            if (!apply_vocab_bitmask_rows_async(eng, eng->d_logits, n_fin, eng->d_batch_ctrl->slot_ids, 0u)) {
+                return false;
+            }
+        }
         if (!all_fin_greedy) {
             if (!run_gpu_radix_sample(eng, n_fin, fin_sampling, eng->d_argmax_out, fin_sess)) return false;
+        } else if (any_fin_vocab_mask) {
+            if (!run_argmax(eng, n_fin, eng->d_argmax_out)) return false;
         }
         CUDA_CHECK(cudaMemcpyAsync(eng->h_argmax_pinned, eng->d_argmax_out,
                                    (size_t)n_fin * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream));
@@ -22389,6 +22578,15 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
     sync_slot_steering_async(eng, false);
 
     bool all_greedy = true;
+    bool batch_has_vocab_mask = false;
+    if (eng->active_vocab_mask_cnt > 0u) {
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (slot_has_vocab_mask(eng, slot_ids[i])) {
+                batch_has_vocab_mask = true;
+                break;
+            }
+        }
+    }
     const bool use_lazy_mtp = (eng->d_mtp_pending_R != nullptr && eng->mtp_pending_cap > 0u &&
                                eng->batch_mtp_ready && eng->opts.mtp_depth > 0u);
     bool mtp_lazy_track[MAX_BATCH_SESSIONS] = {};
@@ -22437,7 +22635,7 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
     CUDA_CHECK(cudaMemcpyAsync(eng->d_batch_ctrl, eng->h_batch_ctrl_pinned,
                                sizeof(BatchDecodeControl), cudaMemcpyHostToDevice, eng->stream));
 
-    if (all_greedy) {
+    if (all_greedy && !batch_has_vocab_mask) {
         if (eng->opts.use_cuda_graph) {
             if (!ensure_batch_decode_graph_captured(eng, B, nullptr)) {
                 cudaStreamSynchronize(eng->stream);
@@ -22452,27 +22650,31 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
             }
         }
     } else {
-        const bool use_affq4 = can_use_affq4_for_rows(eng, B, sampling_params, 1u);
+        const bool use_affq4 = !batch_has_vocab_mask && can_use_affq4_for_rows(eng, B, sampling_params, 1u);
         if (use_affq4) {
             if (!stage_affq4_row_params(eng, B, 0u, sampling_params)) {
                 cudaStreamSynchronize(eng->stream);
                 return false;
             }
         }
-        if (eng->opts.use_cuda_graph) {
+        const uint32_t ns_idx = engine_ns_idx(eng);
+        if (eng->opts.use_cuda_graph && !batch_has_vocab_mask) {
             if (use_affq4) {
                 if (!ensure_batch_logits_graph_captured(eng, B, nullptr, true)) {
                     cudaStreamSynchronize(eng->stream);
                     return false;
                 }
-                CUDA_CHECK(cudaGraphLaunch(eng->batch_affq4_graph_exec[engine_ns_idx(eng)][B], eng->stream));
+                CUDA_CHECK(cudaGraphLaunch(eng->batch_affq4_graph_exec[ns_idx][B], eng->stream));
             } else {
                 if (!ensure_batch_logits_graph_captured(eng, B, nullptr, false)) {
                     cudaStreamSynchronize(eng->stream);
                     return false;
                 }
-                CUDA_CHECK(cudaGraphLaunch(eng->batch_logits_graph_exec[engine_ns_idx(eng)][B], eng->stream));
+                CUDA_CHECK(cudaGraphLaunch(eng->batch_logits_graph_exec[ns_idx][B], eng->stream));
             }
+        } else if (eng->opts.use_cuda_graph && batch_has_vocab_mask &&
+                   B <= MAX_BATCH_SESSIONS && eng->batch_logits_graph_captured[ns_idx][B]) {
+            CUDA_CHECK(cudaGraphLaunch(eng->batch_logits_graph_exec[ns_idx][B], eng->stream));
         } else {
             if (!enqueue_batch_decode_forward(eng, B, eng->d_batch_ctrl, true,
                                               false, eng->d_argmax_out, false, use_affq4)) {
@@ -22480,9 +22682,22 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
                 return false;
             }
         }
-        if (!run_gpu_radix_sample(eng, B, sampling_params, eng->d_argmax_out, slot_ids)) {
-            cudaStreamSynchronize(eng->stream);
-            return false;
+        if (batch_has_vocab_mask) {
+            if (!apply_vocab_bitmask_rows_async(eng, eng->d_logits, B, eng->d_batch_ctrl->slot_ids, 0u)) {
+                cudaStreamSynchronize(eng->stream);
+                return false;
+            }
+        }
+        if (all_greedy) {
+            if (!run_argmax(eng, B, eng->d_argmax_out)) {
+                cudaStreamSynchronize(eng->stream);
+                return false;
+            }
+        } else {
+            if (!run_gpu_radix_sample(eng, B, sampling_params, eng->d_argmax_out, slot_ids)) {
+                cudaStreamSynchronize(eng->stream);
+                return false;
+            }
         }
     }
 
