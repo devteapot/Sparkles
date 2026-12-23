@@ -40,7 +40,7 @@ static constexpr uint32_t kLmHeadStageCTAs32K = 144u; /* 3.00 exact waves on 48-
 static constexpr uint32_t kLmHeadStageCTAs98K = 192u; /* 4.00 exact waves x 8.00 exact tiles/CTA for 98K vocab */
 static constexpr uint32_t kCtxChunkMax        = 24u;  /* Matches M_TILES=3 (24 rows) */
 static constexpr uint32_t kDs16AttnFastMaxS      = 24u;
-static constexpr uint32_t kDs16AttnFastSlotsB1   = 48u;  /* 6 groups x 8 splits = 48 (1.5 MiB) */
+static constexpr uint32_t kDs16AttnFastSlotsB1   = 96u;  /* Track 41D: 6 groups x 16 splits = 96 CTAs (2 CTAs/SM!) */
 static constexpr uint32_t kDs16AttnFastSlotsMax  = 128u; /* Covers B<=8 x 3 octs x 2 kv_heads = 48 groups */
 
 static inline bool ds16_attn_fast_env_enabled() {
@@ -125,7 +125,8 @@ static inline uint32_t ds16_attn_fast_smax(uint32_t kv_heads, uint32_t block_siz
     const uint32_t n_octs = (block_size + 7u) >> 3;
     const uint32_t groups = kv_heads * n_octs * B;
     if (groups == 0u || groups > slot_cap) return 1u;
-    uint32_t s = 48u / groups;
+    /* Track 41D: target 2 CTAs/SM (96 CTAs on 48-SM GB10) to hide KV ring DRAM latency! */
+    uint32_t s = 96u / groups;
     if (s < 1u) s = 1u;
     if (s > kDs16AttnFastMaxS) s = kDs16AttnFastMaxS;
     while (groups * s > slot_cap && s > 1u) --s;
@@ -679,6 +680,10 @@ __device__ __forceinline__ void ds16_nvfp4_mma_tile256_mt(
             const uint32_t row = (uint32_t)mt * 8u + g;
             const uint2 xv0 = s_x[row][cs0];
             mma_m16n8k16_bf16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0_0, a1_0, a2_0, a3_0, xv0.x, xv0.y);
+        }
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            const uint32_t row = (uint32_t)mt * 8u + g;
             const uint2 xv1 = s_x[row][cs1];
             mma_m16n8k16_bf16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0_1, a1_1, a2_1, a3_1, xv1.x, xv1.y);
         }
@@ -3740,7 +3745,7 @@ static __device__ __forceinline__ void ds16_ldmatrix_x4_trans(
  * - Deterministic ascending-order last-CTA merge via __threadfence() + atomicAdd + __ldcg (ZERO PDL,
  *   100% CUDA-Graph safe, 0 local/stack spills). */
 template <bool IS_BATCH>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 2)
 ds16_block_attention_d128_gqa8_tc_fast_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_blk,
@@ -3895,6 +3900,7 @@ ds16_block_attention_d128_gqa8_tc_fast_kernel(
     const uint32_t ld_c_sw = ld_c ^ (ld_r & 7u);
 
     /* 2) Main KV chunk loop: 256 threads load 32 K + 32 V rows ONCE, reused by all 4 Q-pairs! */
+    const uint64_t kv_pol = l2_evict_first_policy();
     for (int64_t ch = ch_lo; ch < ch_hi; ++ch) {
         const int64_t chunk_base = ch << 5;
         #pragma unroll
@@ -3909,8 +3915,8 @@ ds16_block_attention_d128_gqa8_tc_fast_kernel(
                     kv_v = *(const uint4*)(v_sink + off);
                 } else if (kt < sink_cnt + ctx_count) {
                     const uint64_t off = (uint64_t)((uint32_t)(k_min_oct + (kt - sink_cnt)) & ring_mask) * kv_dim + kvh_off + ld_c * 8u;
-                    kv_k = *(const uint4*)(k_ring + off);
-                    kv_v = *(const uint4*)(v_ring + off);
+                    kv_k = ld_evict_first_u4((const uint4*)(k_ring + off), kv_pol);
+                    kv_v = ld_evict_first_u4((const uint4*)(v_ring + off), kv_pol);
                 } else {
                     const uint64_t off = (uint64_t)(kt - sink_cnt - ctx_count) * kv_dim + kvh_off + ld_c * 8u;
                     kv_k = *(const uint4*)(k_blk_s + off);
@@ -5585,7 +5591,7 @@ static bool enqueue_dspark16_draft_pass(DSpark16Model* st, cudaStream_t stream) 
         const __nv_bfloat16* attn_in = st->d_norm;
 
         if (cfg.use_conv) {
-            if (!ds16_linear_forward(st->d_conv_delta, lw.attn_conv_proj, st->d_norm, B, stream)) return false;
+            if (!ds16_linear_forward(st->d_conv_delta, lw.attn_conv_proj, st->d_norm, B, stream, false, st)) return false;
             ds16_grouped_conv_pre_u4_kernel<<<dim3(B, ((E >> 3) + 255u) >> 8), 256, 0, stream>>>(
                 st->d_norm, st->d_conv_delta, lw.attn_conv_base, st->d_conv_out,
                 E, B, cfg.conv_kernel_size, cfg.conv_group_size, ng, cpo, 0u);
@@ -5649,7 +5655,7 @@ static bool enqueue_dspark16_draft_pass(DSpark16Model* st, cudaStream_t stream) 
         /* MLP pre-conv */
         const __nv_bfloat16* mlp_in = st->d_norm;
         if (cfg.use_conv) {
-            if (!ds16_linear_forward(st->d_conv_delta, lw.mlp_conv_proj, st->d_norm, B, stream)) return false;
+            if (!ds16_linear_forward(st->d_conv_delta, lw.mlp_conv_proj, st->d_norm, B, stream, false, st)) return false;
             ds16_grouped_conv_pre_u4_kernel<<<dim3(B, ((E >> 3) + 255u) >> 8), 256, 0, stream>>>(
                 st->d_norm, st->d_conv_delta, lw.mlp_conv_base, st->d_conv_out,
                 E, B, cfg.conv_kernel_size, cfg.conv_group_size, ng, cpo, 0u);
@@ -5690,7 +5696,7 @@ static bool enqueue_dspark16_draft_pass(DSpark16Model* st, cudaStream_t stream) 
     }
 
     /* 4. Selector hidden projection + WideEngram-56 query projection */
-    if (!ds16_linear_forward(st->d_h_sel, st->sel_hidden_proj, pred_h, gamma, stream)) return false;
+    if (!ds16_linear_forward(st->d_h_sel, st->sel_hidden_proj, pred_h, gamma, stream, false, st)) return false;
 
     if (cfg.has_engram && st->engram_q_proj != nullptr && st->engram_q_proj_56 != nullptr) {
         ds16_engram_qproj_kernel<<<dim3(gamma, (cfg.engram_gate_dim + 7u) >> 3), 256, 0, stream>>>(

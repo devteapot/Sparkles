@@ -5129,6 +5129,7 @@ static __global__ void __launch_bounds__(256, 2) hc_down_3s_gs_kernel(
         }
         if (tile_id + gridDim.x < total_tiles) __syncthreads();
     }
+    __syncthreads();
     pdl_launch_dependents();
 }
 
@@ -5376,6 +5377,7 @@ static __global__ void __launch_bounds__(256, 2) hc_up_v4b_gs_kernel(
         }
         if (tile_id + gridDim.x < total_tiles) __syncthreads();
     }
+    __syncthreads();
     pdl_launch_dependents();
 }
 
@@ -6519,9 +6521,9 @@ static inline bool hc_ri8_blk32_env() {
 static inline uint32_t hc_ri8_dram_ctas_env() {
     static const uint32_t val = []() -> uint32_t {
         const char* v = std::getenv("SPARKLES_HC_RI8_DRAM_CTAS");
-        if (!v || v[0] == '\0') return 32u;
+        if (!v || v[0] == '\0') return 36u; /* S41B: 36/48 SMs (75%) on NQI -> 12 dedicated SMs for 2-CTA/SM TC bursts (-21 ms / -2.2% J!) */
         const unsigned long p = std::strtoul(v, nullptr, 10);
-        return (p >= 8ul && p <= 128ul) ? (uint32_t)p : 32u;
+        return (p >= 8ul && p <= 128ul) ? (uint32_t)p : 36u;
     }();
     return val;
 }
@@ -6529,9 +6531,9 @@ static inline uint32_t hc_ri8_dram_ctas_env() {
 static inline uint32_t hc_ri8_tc_ctas_env() {
     static const uint32_t val = []() -> uint32_t {
         const char* v = std::getenv("SPARKLES_HC_RI8_TC_CTAS");
-        if (!v || v[0] == '\0') return 64u;
+        if (!v || v[0] == '\0') return 96u; /* S41B: 96 CTAs (2x48 SMs) dynamically load-balances 128 hc_up tiles across 12 free + 36 shared SMs */
         const unsigned long p = std::strtoul(v, nullptr, 10);
-        return (p >= 16ul && p <= 128ul) ? (uint32_t)p : 64u;
+        return (p >= 16ul && p <= 128ul) ? (uint32_t)p : 96u;
     }();
     return val;
 }
