@@ -2543,19 +2543,32 @@ bool ensure_decode_graph(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, M5LmHe
     }
     if (!eng->decode_graphs.in_warmup) {
         eng->lazy_graph_captures.fetch_add(1ull, std::memory_order_relaxed);
+        std::fprintf(stderr, "[m5_engine] LAZY decode graph capture: B=%u sparse=%d lm_mode=%d\n",
+                     B, use_sparse_sdsa ? 1 : 0, (int)lm_mode);
     }
     return true;
 }
 
+bool ensure_prefill_capture_prealloc_for_t(M5Engine* eng, uint32_t min_T);
+
+void m5_ensure_vocab_num_table(M5Engine* eng) {
+    if (!eng || eng->vocab_num_loaded) return;
+    eng->vocab_num_loaded = true;
+    if (eng->model_dir.empty()) return;
+    const std::string tekken_path = eng->model_dir + "/tekken.json";
+    eng->vocab_num_table.load_from_tekken_json(tekken_path);
+}
+
 /* Enqueue one complete dynamic-slot MTP verify pass for B in {1..8} slots x K in {2..4} tokens
- * (T = B * K <= 32 tokens total, slot-major [b*K + k]) reading dynamic slot/pos/seq_len metadata
+ * (T = B * K <= 64 tokens total, slot-major [b*K + k]) reading dynamic slot/pos/seq_len metadata
  * from eng->decode_graphs.d_verify_meta:
- *   [0..31]  = d_v_slots (per token)
- *   [32..63] = d_v_pos   (per token)
- *   [64..95] = d_v_seq   (per token)
- *   [96..103] = d_v_uniq (1 per batch slot for batched GDP recurrence)
+ *   [0..63]   = d_v_slots (per token)
+ *   [64..127] = d_v_pos   (per token)
+ *   [128..191]= d_v_seq   (per token)
+ *   [192..199]= d_v_uniq  (1 per batch slot for batched GDP recurrence)
  * Overlaps Routed MoE on moe_st concurrently with GDP/Attention mixer on st across all Shortcut MoE
- * layers and writes per-(b, step, layer) GDP verify checkpoints directly in-GPU. */
+ * layers (for T < 64; T == 64 executes sequentially on st to avoid M5PrefillState scratch races)
+ * and writes per-(b, step, layer) GDP verify checkpoints directly in-GPU. */
 void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_sdsa,
                                const M5MtpGdpCkptDesc& ckpt, cudaStream_t st,
                                cudaStream_t moe_st = nullptr,
@@ -2567,7 +2580,7 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
     const uint32_t R = c.wide_streams;
     const uint32_t T = B * K;
     const uint32_t q_dim = c.num_attention_heads * c.head_dim;
-    const bool allow_fork = (moe_st != nullptr && ev_fork != nullptr && ev_join != nullptr);
+    const bool allow_fork = (T < 64u) && (moe_st != nullptr && ev_fork != nullptr && ev_join != nullptr);
     const bool steer_ready = eng->steer_bank_ready && eng->d_steer_bank && eng->d_slot_steering;
     const uint32_t* d_v_slots = eng->decode_graphs.d_verify_meta + 0u;
     const uint32_t* d_v_pos   = eng->decode_graphs.d_verify_meta + M5DecodeGraphCache::MAX_VERIFY_T;
@@ -2787,6 +2800,13 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
         return false;
     }
 
+    /* Wave 23C: T == 64 verify graphs invoke SM121 prefill TC/TMA kernels; ensure prefill
+     * scratch & immutable W_sf_T are pre-allocated BEFORE cudaStreamBeginCapture! */
+    if ((B * K) >= 64u && !ensure_prefill_capture_prealloc_for_t(eng, B * K)) {
+        slot.failed = true;
+        return false;
+    }
+
     cudaStream_t cap_st = eng->decode_graphs.capture_stream;
     if (cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         cudaGetLastError();
@@ -2829,6 +2849,8 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
     }
     if (!eng->decode_graphs.in_warmup) {
         eng->lazy_graph_captures.fetch_add(1ull, std::memory_order_relaxed);
+        std::fprintf(stderr, "[m5_engine] LAZY verify graph capture: B=%u K=%u sparse=%d lm_mode=%d\n",
+                     B, K, use_sparse_sdsa ? 1 : 0, (int)lm_mode);
     }
     return true;
 }
@@ -3400,15 +3422,9 @@ void register_engine_immutable_wsf(M5Engine* eng, cudaStream_t st) {
     }
 }
 
-bool warmup_prefill_chunk_graphs(M5Engine* eng) {
-    if (!eng) return false;
-    eng->prefill_graphs.destroy();
-    const uint32_t T = eng->opts.prefill_chunk;
-    if (!eng->opts.use_cuda_graph || !m5_prefill_graph_enabled() ||
-        T < 64u || T > eng->max_work_tokens || eng->layers.empty()) {
-        return true;
-    }
-
+bool ensure_prefill_capture_prealloc_for_t(M5Engine* eng, uint32_t min_T) {
+    if (!eng || eng->layers.empty()) return false;
+    register_engine_immutable_wsf(eng, eng->stream);
     const M5ModelConfig& c = eng->cfg;
     uint32_t max_K = c.hidden_size;
     uint32_t max_M = c.hidden_size;
@@ -3427,12 +3443,24 @@ bool warmup_prefill_chunk_graphs(M5Engine* eng) {
         track_w(lw.fc1_latent_proj); track_w(lw.fc2_latent_proj);
         track_w(lw.shared_up_proj); track_w(lw.shared_down_proj);
     }
+    const uint32_t prealloc_T = std::max(min_T, eng->max_work_tokens);
+    return m5_prefill_prealloc_for_capture(
+        prealloc_T, max_K, max_M,
+        c.n_routed_experts, c.num_experts_per_tok, c.moe_latent_size,
+        eng->stream);
+}
 
-    const uint32_t prealloc_T = std::max(T, eng->max_work_tokens);
-    if (!m5_prefill_prealloc_for_capture(
-            prealloc_T, max_K, max_M,
-            c.n_routed_experts, c.num_experts_per_tok, c.moe_latent_size,
-            eng->stream)) {
+bool warmup_prefill_chunk_graphs(M5Engine* eng) {
+    if (!eng) return false;
+    eng->prefill_graphs.destroy();
+    const uint32_t T = eng->opts.prefill_chunk;
+    if (!eng->opts.use_cuda_graph || !m5_prefill_graph_enabled() ||
+        T < 64u || T > eng->max_work_tokens || eng->layers.empty()) {
+        return true;
+    }
+
+    const M5ModelConfig& c = eng->cfg;
+    if (!ensure_prefill_capture_prealloc_for_t(eng, T)) {
         return true; /* cleanly stay on eager prefill */
     }
     if (!ensure_decode_graph_resources(eng) || !eng->decode_graphs.capture_stream) {
@@ -3687,6 +3715,8 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
     if (!eng) return false;
 
     const auto t0 = std::chrono::steady_clock::now();
+    /* Wave 23C: Build compact O(1) Tekken numeric token table once for Cycle/Counter Suffix. */
+    m5_ensure_vocab_num_table(eng);
     /* Wave 22A: Pre-transpose immutable dense MXFP8/NVFP4 W_sf_T and init pinned token ring
      * even when CUDA graphs are disabled so A/B runs get zero-sync chunk handoff & cached W_sf_T. */
     register_engine_immutable_wsf(eng, eng->stream);
@@ -3791,7 +3821,6 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
             const uint32_t k_cap = (b == 1u) ? max_vk : M5DecodeGraphCache::MAX_VERIFY_BATCH_K;
             const uint32_t b_max_vk = std::min(1u + m5_mtp_max_kd_for_batch(eng->mtp, b), k_cap);
             for (uint32_t k = 2u; k <= b_max_vk; ++k) {
-                if (b == 1u && !m5_mtp_is_b1_graph_kd(eng->mtp, k - 1u)) continue;
                 if (!ensure_verify_graph(eng, b, k, false, M5LmHeadMode::kExactFull)) ok = false;
                 if (capture_sparse && !ensure_verify_graph(eng, b, k, true, M5LmHeadMode::kExactFull)) ok = false;
                 if (capture_q2 && (b * k) <= q2_max_t) {
@@ -3804,11 +3833,14 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
                 }
             }
         }
-        /* Wave 21A: Pre-capture B == 1 linear Q2-greedy Suffix Big-Jump verify graphs (K in {16, 32})
+        /* Wave 21A / 23C: Pre-capture B == 1 linear Q2-greedy Suffix Big-Jump verify graphs (K in {16, 32, 64})
          * so high-confidence verbatim/structured jumps incur 0 lazy captures (dense & sparse). */
         const uint32_t bj_max_k = eng->suffix_runtime_enabled() ? m5_suffix_bigjump_max_k() : 0u;
         if (capture_q2 && bj_max_k >= 16u && m5_mtp_depth(eng->mtp) > 0u) {
-            const uint32_t bj_ks[M5DecodeGraphCache::NUM_BIGJUMP_K] = {16u, 32u};
+            if (bj_max_k >= 64u && eng->max_work_tokens >= 64u) {
+                (void)ensure_prefill_capture_prealloc_for_t(eng, 64u);
+            }
+            const uint32_t bj_ks[M5DecodeGraphCache::NUM_BIGJUMP_K] = {16u, 32u, 64u};
             for (uint32_t bj_k : bj_ks) {
                 if (bj_k > bj_max_k || bj_k > q2_max_t || bj_k > eng->max_work_tokens) continue;
                 if (!ensure_verify_graph(eng, 1u, bj_k, false, M5LmHeadMode::kQ2Greedy)) ok = false;
@@ -3891,6 +3923,7 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
 
 bool m5_engine_init_lm_head_q2(M5Engine* eng) {
     namespace q2ns = sparkles::sm121::lm_head_q2;
+    if (eng) m5_ensure_vocab_num_table(eng);
     if (!eng || !eng->opts.use_lm_head_q2) return true;
     const M5ModelConfig& c = eng->cfg;
     const M5LinearWeight& w = eng->lm_head;
