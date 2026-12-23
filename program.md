@@ -337,3 +337,28 @@ d4e5f6g	0.00	0.0	NAN	0.0	0.0%	crash	broken NVFP4 scale swizzle index
   - **Needles 32K (2-hop):** **`6/6` in `10.0 s`** (`18/18` across 3 cert runs).
   - **Projected 7-Lane SparkIndex 2.1 (`leaderboard/build.py`):** **`91.6–91.8` @ `10/12` Quality** (Prefill pillar jumps **`12.5 -> 13.0`**), **`93.3–93.5` @ `11/12` Quality (`+0.5..+0.7` above `#1 ALDRISE V8.1 92.8`)**.
   - **Host Safety & QA Receipts:** `61.81 W` (`-0.52 W` vs `v3.16.0`), `86°C` peak (`r2 85°C`), `92.96–97.25 GiB` UMA (`<= 102 GiB`), `lazy = 0 -> 0 -> 0`, `SIGTERM rc = 0`, `0` stray procs; 8 cross-model targets `0` warnings, `0` `libcuda.so`, `3,400/3,400` `sparkles_server` & `1,878/1,878` `qwen4_engine` `STACK:0 LOCAL:0`, `CALL.REL == 0`, `0` PDL in `dflash2`/`dspark16`, `test_qwen4_bpe` PASS, `test_m5_host 15/15` PASS, `test_engine_parity 16/16` PASS, `test_serving_engine 34/34` PASS, `test_lm_head_q2` PASS, `512/512` Q2 bit-exact, `64/64` `MOETRL1` parity, live 35B `json_schema` PASS, `memcheck` 0 errors, `racecheck` 0 hazards (unit + lean 35B `B=1` & `B=2`).
+
+
+---
+
+## 19. Sprint 40 Certified Milestone Summary (`origin/main`: `3ab32eb` + `230eb30`)
+
+- **Locked ON Defaults (100% Clean-Room, ZERO Custom `SPARKLES_*` Env Overrides, NO `--prefill-chunk` CLI Flag):**
+  - **40A (`M = 8192` Fallback Elimination):** Bit-exact `W4_WSTAT` 2-term `gdn_out/qsa_o` (`388.6` raw FP4 TF), bit-exact `vec8` `L0` FP32 `R` reducer (`204.3 GB/s`), `d_attn_o` L2 discard, and `SPARKLES_MOE_DOWN_ACC_F16_END_LAYER=38` (keeping `L2..L38` 1-term MoE for bit-exact `Short 1.326873` and `16/16` parity).
+  - **40B + 40E (HC TC Floor & Shared-Expert TC):** Default-ON `BM128_256T_S3` HC-Down (`SPARKLES_HC_DOWN_TMA_FUSED=11`, `1.34–1.77×` solo, `-6.4 ms`, `-1.44 W` across all 78 Attn-HC + MoE-HC sublayers, `exact_diff=0`) + double-buffered `hc_down_red`/`hc_post_pdl` + Shared-Expert 2-Pass SwiGLU `BM=96, 384T` (`mode=5` auto at `T >= 4096`) + default-ON `SPARKLES_SH_DN_TC_PREFILL=1` (`shared_down` FP8 TC replacing `nvjet`, `-5.67 ms/32K`).
+  - **40C + 40E (GDN v2/v3 & `PAIRED_KV` QSA `MQ2-P2T`):** Default-ON 256T Dual-V-Head `gdn_conv_wy_gram_prep_wu_fused_f16_v3` (`SPARKLES_GDN_CONV_WY_MODE=3`, barriers `35 -> 11`, V-row L2 prefetch) + XOR-swizzled `3 CTAs/SM` 2-tile `S`-sharing `gdn_wy_recurrence_tc_f16_v2` (`SPARKLES_GDN_REC_V2=1`, **`-38.03 ms/32K`, `-3.17 J`**, `0.00e+00` bit-exact) + `MQ1` V-row prefetch (`-3.42 ms` @ `64K`) + default-ON `PAIRED_KV` `SPARKLES_QSA_MQ2_P2T=2` (**`-24.4 ms/32K`, `-5.31 J`**, auto `>40K` `MQ1` fallback, `5/5` iso `32K` reps `<= 0.6190`, mean **`0.61753`**).
+  - **40D (Staggered C4 & `B = 4` Decode):** Default-ON `B=4` zero-barrier coalesced 1-bit INT8-TC `pass1_v2` (`SPARKLES_S40D_DF2_PASS1_V2=1`) + `B=4` zero-K-barrier `kw2_b4` (`SPARKLES_S40D_DF2_B4_KW2=1`, **`-28..-30%` `B=4` draft**, **`+8.6..+10.8%` `B=4` decode**, `0` PDL, `0` extra VRAM) + `MOETRL1` `GU` `cnt in [3..4]` 4-block staging + `dspark16` `stage2` software prefetch.
+- **Certified 5-Lane SMB Pre-Push Gate (ZERO custom `SPARKLES_*` env overrides, NO `--prefill-chunk` CLI flag, 3 consecutive runs vs `v3.17.0` `7e64a79`):**
+  - **Cold Prefill (`+252 to +470 tok/s` across ALL 5 depths!):**
+    - `8K`: **`12,289–12,439`** (`16 ms` warm, **`+320..+470`**)
+    - `32K`: **`12,444–12,501`** (`20–21 ms` warm, **`+312..+369`**)
+    - `64K`: **`12,294–12,395`** (`28–30 ms` warm, **`+252..+353`**)
+    - `128K`: **`12,177–12,229`** (`41–43 ms` warm, **`+272..+324`**)
+    - `256K`: **`11,915–11,965`** (`68–69 ms` warm, **`+270..+320`**)
+  - **Staggered C4 (`9/9` across 3 runs, ALL 3 medians beat `v3.17.0`):** **`12.165 s`** (best **`12.057 s`**, `r1 12.389 s`, `r3 12.308 s`, gap `0.577–0.587 s`, **`-0.36 to -0.44 s` faster**).
+  - **Concurrency:** **`C4 417.81`** (`r1`, NEW ALL-TIME RECORD, `+14.0` vs `v3.17.0`, `112.74` str, peak rd `426.5`), **`C8 490.19`** (`r2`), `C2 273.18`.
+  - **Decode (`45/45` gates = `15/15` × 3, `0` loops/caps):** `GM 262.0–264.0` (`struct 507.1`).
+  - **Fidelity (`20.0/20`, `lossy: null`, `nf = 0`):** **`Short 1.326873`** (bit-exact), `5/5` iso `32K` reps `<= 0.6190` (**mean `0.61753`**), 8-rep combined mean `0.61844` (`r2 0.61916`, `r3 0.61990`).
+  - **4-Depth 2-Hop Needles (`16K / 32K / 64K / 128K`):** **`24/24` (`100%`)** in **`138.5 s`** (`16K 5.77 s`, `32K 20.0 s`, `64K 39.17 s`, `128K 73.52 s`, `lazy = 0 -> 0`).
+  - **Projected 7-Lane SparkIndex 2.1 (`leaderboard/build.py`):** **`91.8–91.9` @ `10/12` Quality** (only `-0.6` behind `#1 ALDRISE V8.1` re-anchored `92.5`; Prefill `13.2`, C4 `19.3`) / **`93.5–93.6` @ `11/12` Quality (`+0.8` static / `+1.1` re-anchored `#1 OVERALL`)**.
+  - **Host Safety & QA Receipts:** `61.82–62.06 W`, `85–86°C`, `91.9–94.6 GiB` UMA, `lazy = 0`, `SIGTERM rc = 0`, `0` stray procs; 8 cross-model targets `0` warnings, `0` `libcuda.so`, `3,452/3,452` `sparkles_server` & `1,930/1,930` `qwen4_engine` & `726/726` `m5_engine` `STACK:0 LOCAL:0`, `CALL.REL == 0`, `0` PDL in `dflash2`/`dspark16`, `test_qwen4_bpe` PASS, `test_m5_host 15/15` PASS, `test_engine_parity 16/16` PASS, `test_serving_engine 34/34` PASS, `test_lm_head_q2` PASS, `512/512` Q2 bit-exact, `64/64` `MOETRL1` parity, live 35B `json_schema` PASS, `memcheck` 0 errors, `racecheck` 0 hazards (unit + lean 35B `B=1`, `B=2`, `B=4`).
