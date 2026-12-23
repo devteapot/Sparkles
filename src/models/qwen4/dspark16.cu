@@ -121,6 +121,16 @@ static constexpr uint32_t kDs16LmPrunedStage2S = 8u;   /* 8 chunks x 96 cands/ch
 static constexpr uint32_t kDs16Fp8SplitMaxBlk  = 64u;  /* Covers N <= 4096 at 64 rows/CTA */
 static constexpr uint32_t kDs16Fp8SplitMaxK    = 3u;   /* Up to Split-K=3 (32*3 = 96 CTAs = 2.00 exact waves!) */
 
+static inline bool ds16_s42a_attn_adapt_enabled() {
+    if (const char* ev = getenv("SPARKLES_S42A_DS16_ATTN_ADAPT")) return atoi(ev) != 0;
+    return true;
+}
+
+static inline bool ds16_s42a_attn_evict_long_enabled() {
+    if (const char* ev = getenv("SPARKLES_S42A_DS16_ATTN_EVICT")) return atoi(ev) != 0;
+    return false; /* Keep L2 sharing across 3 Q-octs even at ctx=2048; opt-in =1 for A/B */
+}
+
 static inline uint32_t ds16_attn_fast_smax(uint32_t kv_heads, uint32_t block_size, uint32_t B, uint32_t slot_cap) {
     const uint32_t n_octs = (block_size + 7u) >> 3;
     const uint32_t groups = kv_heads * n_octs * B;
@@ -871,10 +881,11 @@ ds16_nvfp4_gemm_ksplit_tc_kernel(
     }
     __syncthreads();
 
-    const uint32_t total_out = 16u * T;
+    /* Track 42A: 100% coalesced 32-byte sector stores (lr fastest-varying, zero div/mod!) */
+    const uint32_t total_out = T * 16u;
     for (uint32_t idx = tid; idx < total_out; idx += (uint32_t)(K_WARPS * 32)) {
-        const uint32_t lr  = idx / T;
-        const uint32_t tok = idx % T;
+        const uint32_t tok = idx >> 4;
+        const uint32_t lr  = idx & 15u;
         const uint32_t r   = blockIdx.x * 16u + lr;
         if (r < N) {
             float acc = 0.0f;
@@ -966,10 +977,11 @@ ds16_nvfp4_qkv_split_tc_kernel(
     }
     __syncthreads();
 
-    const uint32_t total_out = 16u * T;
+    /* Track 42A: 100% coalesced 32-byte sector stores (lr fastest-varying, zero div/mod!) */
+    const uint32_t total_out = T * 16u;
     for (uint32_t idx = tid; idx < total_out; idx += 64u) {
-        const uint32_t lr  = idx / T;
-        const uint32_t tok = idx % T;
+        const uint32_t tok = idx >> 4;
+        const uint32_t lr  = idx & 15u;
         const uint32_t r   = blockIdx.x * 16u + lr;
         if (r < N) {
             const __nv_bfloat16 b = __float2bfloat16_rn((sm.s_red[0][lr][tok] + sm.s_red[1][lr][tok]) * w_scales[r]);
@@ -1673,6 +1685,37 @@ __device__ __forceinline__ void ds16_fp8_mma_tile128_mt(
     step(q0b.w, q1b.w, 7u);
 }
 
+/* Track 42A: Bank-conflict-free XOR-swizzled FP8 tile128 MMA (cs = xc ^ ((xc & 16u) >> 2)):
+ * Eliminates the 2-way LDS.64 bank conflict between t=0/2 and t=1/3 on stride-33 s_x! */
+template <int M_TILES>
+__device__ __forceinline__ void ds16_fp8_mma_tile128_mt_swz(
+    float (&d)[M_TILES][4],
+    const uint4& q0a, const uint4& q0b,
+    const uint4& q1a, const uint4& q1b,
+    const uint2 (&s_x)[M_TILES * 8][33], uint32_t g, uint32_t t)
+{
+    auto step = [&](uint32_t q0w, uint32_t q1w, uint32_t p) {
+        uint32_t a0, a2, a1, a3;
+        e4m3x4_to_bf16x2x2_sm121(q0w, a0, a2);
+        e4m3x4_to_bf16x2x2_sm121(q1w, a1, a3);
+        const uint32_t xc = t * 8u + p;
+        const uint32_t cs = xc ^ ((xc & 16u) >> 2);
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            const uint2 xv = s_x[(uint32_t)mt * 8u + g][cs];
+            mma_m16n8k16_bf16_f32(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, xv.x, xv.y);
+        }
+    };
+    step(q0a.x, q1a.x, 0u);
+    step(q0a.y, q1a.y, 1u);
+    step(q0a.z, q1a.z, 2u);
+    step(q0a.w, q1a.w, 3u);
+    step(q0b.x, q1b.x, 4u);
+    step(q0b.y, q1b.y, 5u);
+    step(q0b.z, q1b.z, 6u);
+    step(q0b.w, q1b.w, 7u);
+}
+
 template <int M_TILES, int K_WARPS>
 __global__ void __launch_bounds__(K_WARPS * 32)
 ds16_fp8_gemm_ksplit_tc_kernel(
@@ -1720,11 +1763,12 @@ ds16_fp8_gemm_ksplit_tc_kernel(
         for (uint32_t idx = lane; idx < (uint32_t)M_MAX * 16u; idx += 32u) {
             const uint32_t tok = idx >> 4;
             const uint32_t c   = (idx & 15u) << 1;
+            const uint32_t cs  = c ^ ((c & 16u) >> 2);
             const uint4 xv = (tok < T)
                 ? *(const uint4*)(x + (uint64_t)tok * K + k0 + c * 4u)
                 : make_uint4(0u, 0u, 0u, 0u);
-            sm.s_x[kw][tok][c]      = make_uint2(xv.x, xv.y);
-            sm.s_x[kw][tok][c + 1u] = make_uint2(xv.z, xv.w);
+            sm.s_x[kw][tok][cs]      = make_uint2(xv.x, xv.y);
+            sm.s_x[kw][tok][cs + 1u] = make_uint2(xv.z, xv.w);
         }
         __syncwarp();
         uint4 n0a = make_uint4(0u, 0u, 0u, 0u), n0b = make_uint4(0u, 0u, 0u, 0u);
@@ -1735,7 +1779,7 @@ ds16_fp8_gemm_ksplit_tc_kernel(
             if (valid_r0) ld_evict_first_256b_u8(w_data + (uint64_t)r0 * K + k_ln, pol, n0a, n0b);
             if (valid_r1) ld_evict_first_256b_u8(w_data + (uint64_t)r1 * K + k_ln, pol, n1a, n1b);
         }
-        ds16_fp8_mma_tile128_mt<M_TILES>(d, q0a, q0b, q1a, q1b, sm.s_x[kw], g, t);
+        ds16_fp8_mma_tile128_mt_swz<M_TILES>(d, q0a, q0b, q1a, q1b, sm.s_x[kw], g, t);
         q0a = n0a; q0b = n0b; q1a = n1a; q1b = n1b;
         __syncwarp();
     }
@@ -1751,10 +1795,11 @@ ds16_fp8_gemm_ksplit_tc_kernel(
     }
     __syncthreads();
 
-    const uint32_t total_out = 16u * T;
+    /* Track 42A: 100% coalesced 32-byte sector stores (lr fastest-varying, zero div/mod!) */
+    const uint32_t total_out = T * 16u;
     for (uint32_t idx = tid; idx < total_out; idx += (uint32_t)(K_WARPS * 32)) {
-        const uint32_t lr  = idx / T;
-        const uint32_t tok = idx % T;
+        const uint32_t tok = idx >> 4;
+        const uint32_t lr  = idx & 15u;
         const uint32_t r   = blockIdx.x * 16u + lr;
         if (r < N) {
             float acc = 0.0f;
@@ -1813,14 +1858,15 @@ ds16_fp8_qkv_split_tc_kernel(
             for (uint32_t idx = lane; idx < (uint32_t)M_MAX * 16u; idx += 32u) {
                 const uint32_t tok = idx >> 4;
                 const uint32_t c   = (idx & 15u) << 1;
+                const uint32_t cs  = c ^ ((c & 16u) >> 2);
                 const uint4 xv = (tok < T)
                     ? *(const uint4*)(x + (uint64_t)tok * K + k0 + c * 4u)
                     : make_uint4(0u, 0u, 0u, 0u);
-                sm.s_x[kw][tok][c]      = make_uint2(xv.x, xv.y);
-                sm.s_x[kw][tok][c + 1u] = make_uint2(xv.z, xv.w);
+                sm.s_x[kw][tok][cs]      = make_uint2(xv.x, xv.y);
+                sm.s_x[kw][tok][cs + 1u] = make_uint2(xv.z, xv.w);
             }
             __syncwarp();
-            ds16_fp8_mma_tile128_mt<M_TILES>(d, q0a, q0b, q1a, q1b, sm.s_x[kw], g, t);
+            ds16_fp8_mma_tile128_mt_swz<M_TILES>(d, q0a, q0b, q1a, q1b, sm.s_x[kw], g, t);
             __syncwarp();
         }
     } else {
@@ -1838,11 +1884,12 @@ ds16_fp8_qkv_split_tc_kernel(
             for (uint32_t idx = lane; idx < (uint32_t)M_MAX * 16u; idx += 32u) {
                 const uint32_t tok = idx >> 4;
                 const uint32_t c   = (idx & 15u) << 1;
+                const uint32_t cs  = c ^ ((c & 16u) >> 2);
                 const uint4 xv = (tok < T)
                     ? *(const uint4*)(x + (uint64_t)tok * K + k0 + c * 4u)
                     : make_uint4(0u, 0u, 0u, 0u);
-                sm.s_x[kw][tok][c]      = make_uint2(xv.x, xv.y);
-                sm.s_x[kw][tok][c + 1u] = make_uint2(xv.z, xv.w);
+                sm.s_x[kw][tok][cs]      = make_uint2(xv.x, xv.y);
+                sm.s_x[kw][tok][cs + 1u] = make_uint2(xv.z, xv.w);
             }
             __syncwarp();
             uint4 n0a = make_uint4(0u, 0u, 0u, 0u), n0b = make_uint4(0u, 0u, 0u, 0u);
@@ -1853,7 +1900,7 @@ ds16_fp8_qkv_split_tc_kernel(
                 if (valid_r0) ld_evict_first_256b_u8(w_data + (uint64_t)r0 * K + k_ln, pol, n0a, n0b);
                 if (valid_r1) ld_evict_first_256b_u8(w_data + (uint64_t)r1 * K + k_ln, pol, n1a, n1b);
             }
-            ds16_fp8_mma_tile128_mt<M_TILES>(d, q0a, q0b, q1a, q1b, sm.s_x[kw], g, t);
+            ds16_fp8_mma_tile128_mt_swz<M_TILES>(d, q0a, q0b, q1a, q1b, sm.s_x[kw], g, t);
             q0a = n0a; q0b = n0b; q1a = n1a; q1b = n1b;
             __syncwarp();
         }
@@ -1870,10 +1917,11 @@ ds16_fp8_qkv_split_tc_kernel(
     }
     __syncthreads();
 
-    const uint32_t total_out = 16u * T;
+    /* Track 42A: 100% coalesced 32-byte sector stores (lr fastest-varying, zero div/mod!) */
+    const uint32_t total_out = T * 16u;
     for (uint32_t idx = tid; idx < total_out; idx += 64u) {
-        const uint32_t lr  = idx / T;
-        const uint32_t tok = idx % T;
+        const uint32_t tok = idx >> 4;
+        const uint32_t lr  = idx & 15u;
         const uint32_t r   = blockIdx.x * 16u + lr;
         if (r < N) {
             const __nv_bfloat16 b = __float2bfloat16_rn((sm.s_red[0][lr][tok] + sm.s_red[1][lr][tok]) * w_scales[r]);
@@ -2556,8 +2604,8 @@ ds16_nvfp4_lm_head_pruned_stage2_kernel(
     }
 }
 
-/* Track 36B: 4-N-Warp Shared-s_x Split-K FP8 SM121 BF16-TC GEMM (64 rows/CTA, 128 threads, 6.3 KiB SMEM).
- * Cuts x loads 4x vs ds16_fp8_gemm_ksplit_tc_kernel<3,2>, exact 2.00 waves at N=2048 K_SPLIT=3, ZERO PDL! */
+/* Track 36B + Track 42A: 4-N-Warp Double-Buffered & Software-Prefetched Split-K FP8 SM121 BF16-TC GEMM
+ * (64 rows/CTA, 128t, 12.6 KiB SMEM -> 1 barrier/tile, 4x fewer x loads, exact 2.00 waves at N=2048 K_SPLIT=3, 0 PDL!) */
 template <int M_TILES, int K_SPLIT>
 __global__ void __launch_bounds__(128)
 ds16_fp8_gemm_n64_splitk_tc_kernel(
@@ -2570,7 +2618,7 @@ ds16_fp8_gemm_n64_splitk_tc_kernel(
     uint32_t T, uint32_t N, uint32_t K, bool add_to_out)
 {
     constexpr int M_MAX = M_TILES * 8;
-    __shared__ uint2 s_x[M_MAX][33];
+    __shared__ uint2 s_x[2][M_MAX][33];
     __shared__ uint32_t s_is_last;
 
     const uint32_t tid   = threadIdx.x;
@@ -2598,13 +2646,7 @@ ds16_fp8_gemm_n64_splitk_tc_kernel(
 
     const uint64_t pol = l2_evict_first_policy();
 
-    for (uint32_t kt = kt_lo; kt < kt_hi; ++kt) {
-        const uint32_t k0     = kt << 7;
-        const uint32_t k_lane = k0 + t * 32u;
-        uint4 q0a = make_uint4(0u, 0u, 0u, 0u), q0b = make_uint4(0u, 0u, 0u, 0u);
-        uint4 q1a = make_uint4(0u, 0u, 0u, 0u), q1b = make_uint4(0u, 0u, 0u, 0u);
-        if (valid_r0) ld_evict_first_256b_u8(w_data + (uint64_t)r0 * K + k_lane, pol, q0a, q0b);
-        if (valid_r1) ld_evict_first_256b_u8(w_data + (uint64_t)r1 * K + k_lane, pol, q1a, q1b);
+    auto load_sx = [&](uint32_t buf, uint32_t k0) __attribute__((always_inline)) {
         #pragma unroll
         for (uint32_t idx = tid; idx < (uint32_t)M_MAX * 16u; idx += 128u) {
             const uint32_t tok = idx >> 4;
@@ -2612,12 +2654,38 @@ ds16_fp8_gemm_n64_splitk_tc_kernel(
             const uint4 xv = (tok < T)
                 ? *(const uint4*)(x + (uint64_t)tok * K + k0 + c * 4u)
                 : make_uint4(0u, 0u, 0u, 0u);
-            s_x[tok][c]      = make_uint2(xv.x, xv.y);
-            s_x[tok][c + 1u] = make_uint2(xv.z, xv.w);
+            s_x[buf][tok][c]      = make_uint2(xv.x, xv.y);
+            s_x[buf][tok][c + 1u] = make_uint2(xv.z, xv.w);
         }
+    };
+
+    uint4 q0a = make_uint4(0u, 0u, 0u, 0u), q0b = make_uint4(0u, 0u, 0u, 0u);
+    uint4 q1a = make_uint4(0u, 0u, 0u, 0u), q1b = make_uint4(0u, 0u, 0u, 0u);
+    if (kt_lo < kt_hi) {
+        const uint32_t k0     = kt_lo << 7;
+        const uint32_t k_lane = k0 + t * 32u;
+        if (valid_r0) ld_evict_first_256b_u8(w_data + (uint64_t)r0 * K + k_lane, pol, q0a, q0b);
+        if (valid_r1) ld_evict_first_256b_u8(w_data + (uint64_t)r1 * K + k_lane, pol, q1a, q1b);
+        load_sx(0u, k0);
         __syncthreads();
-        ds16_fp8_mma_tile128_mt<M_TILES>(d, q0a, q0b, q1a, q1b, s_x, g, t);
-        __syncthreads();
+    }
+
+    uint32_t cur = 0u;
+    for (uint32_t kt = kt_lo; kt < kt_hi; ++kt) {
+        const uint32_t nxt = cur ^ 1u;
+        uint4 n0a = make_uint4(0u, 0u, 0u, 0u), n0b = make_uint4(0u, 0u, 0u, 0u);
+        uint4 n1a = make_uint4(0u, 0u, 0u, 0u), n1b = make_uint4(0u, 0u, 0u, 0u);
+        if (kt + 1u < kt_hi) {
+            const uint32_t k_next = (kt + 1u) << 7;
+            const uint32_t k_ln   = k_next + t * 32u;
+            if (valid_r0) ld_evict_first_256b_u8(w_data + (uint64_t)r0 * K + k_ln, pol, n0a, n0b);
+            if (valid_r1) ld_evict_first_256b_u8(w_data + (uint64_t)r1 * K + k_ln, pol, n1a, n1b);
+            load_sx(nxt, k_next);
+        }
+        ds16_fp8_mma_tile128_mt<M_TILES>(d, q0a, q0b, q1a, q1b, s_x[cur], g, t);
+        q0a = n0a; q0b = n0b; q1a = n1a; q1b = n1b;
+        cur = nxt;
+        if (kt + 1u < kt_hi) __syncthreads();
     }
 
     if constexpr (K_SPLIT == 1) {
@@ -3765,7 +3833,8 @@ ds16_block_attention_d128_gqa8_tc_fast_kernel(
     uint32_t block_size, uint32_t q_heads, uint32_t kv_heads,
     const int64_t* __restrict__ prefix_len_dev,
     const DSpark16BatchParams* __restrict__ bparams,
-    uint32_t ring_slots, uint32_t sliding_window, uint32_t sink_pins, bool is_causal)
+    uint32_t ring_slots, uint32_t sliding_window, uint32_t sink_pins, bool is_causal,
+    bool adapt_splits = true, bool evict_long_kv = false)
 {
     constexpr uint32_t kHeadDim = 128u;
 
@@ -3833,9 +3902,21 @@ ds16_block_attention_d128_gqa8_tc_fast_kernel(
     const uint32_t n_chunks_u = (total_k_oct > 0) ? (uint32_t)((total_k_oct + 31) >> 5) : 1u;
 
     uint32_t active_splits = 1u;
-    if (S_max > 1u && n_chunks_u > 2u) {
-        const uint32_t want = (n_chunks_u + 1u) >> 1;
-        active_splits = min(S_max, want);
+    if (S_max > 1u) {
+        if (adapt_splits) {
+            /* Track 42A: Context-adaptive split-K prevents short-ctx split-merge overhead
+             * (structured prompts ctx=100..600): <=512 -> cap 4, <=1280 -> cap 8, >1280 -> S_max (16).
+             * Require >= 4 chunks/split so tiny contexts (<=128) run 1-pass with ZERO split_o traffic! */
+            const uint32_t s_cap = (ctx_count <= 512) ? min(S_max, 4u)
+                                 : ((ctx_count <= 1280) ? min(S_max, 8u) : S_max);
+            if (n_chunks_u > 4u) {
+                const uint32_t want = (n_chunks_u + 3u) >> 2;
+                active_splits = min(s_cap, want);
+            }
+        } else if (n_chunks_u > 2u) {
+            const uint32_t want = (n_chunks_u + 1u) >> 1;
+            active_splits = min(S_max, want);
+        }
     }
     if (sp >= active_splits) return;
 
@@ -3899,7 +3980,10 @@ ds16_block_attention_d128_gqa8_tc_fast_kernel(
     const uint32_t ld_c    = tid & 15u;
     const uint32_t ld_c_sw = ld_c ^ (ld_r & 7u);
 
-    /* 2) Main KV chunk loop: 256 threads load 32 K + 32 V rows ONCE, reused by all 4 Q-pairs! */
+    /* 2) Main KV chunk loop: 256 threads load 32 K + 32 V rows ONCE, reused by all 4 Q-pairs!
+     * Track 42A: Keep k_ring/v_ring L2-hot across all 3 Q-octs & short-ctx rounds (no evict_first
+     * on short/medium ctx; opt-in evict_first only on ctx > 1280 when evict_long_kv is enabled). */
+    const bool use_evict_kv = evict_long_kv && (ctx_count > 1280);
     const uint64_t kv_pol = l2_evict_first_policy();
     for (int64_t ch = ch_lo; ch < ch_hi; ++ch) {
         const int64_t chunk_base = ch << 5;
@@ -3915,8 +3999,13 @@ ds16_block_attention_d128_gqa8_tc_fast_kernel(
                     kv_v = *(const uint4*)(v_sink + off);
                 } else if (kt < sink_cnt + ctx_count) {
                     const uint64_t off = (uint64_t)((uint32_t)(k_min_oct + (kt - sink_cnt)) & ring_mask) * kv_dim + kvh_off + ld_c * 8u;
-                    kv_k = ld_evict_first_u4((const uint4*)(k_ring + off), kv_pol);
-                    kv_v = ld_evict_first_u4((const uint4*)(v_ring + off), kv_pol);
+                    if (use_evict_kv) {
+                        kv_k = ld_evict_first_u4((const uint4*)(k_ring + off), kv_pol);
+                        kv_v = ld_evict_first_u4((const uint4*)(v_ring + off), kv_pol);
+                    } else {
+                        kv_k = *(const uint4*)(k_ring + off);
+                        kv_v = *(const uint4*)(v_ring + off);
+                    }
                 } else {
                     const uint64_t off = (uint64_t)(kt - sink_cnt - ctx_count) * kv_dim + kvh_off + ld_c * 8u;
                     kv_k = *(const uint4*)(k_blk_s + off);
@@ -5107,7 +5196,14 @@ static bool ds16_linear_forward_chunk(
     } else if (w.fmt == DS16_LIN_FP8) {
         if ((w.K & 127u) == 0u) {
             const dim3 grid16((w.N + 15u) >> 4);
-            if (w.N < 1024u && w.K >= 1024u) {
+            static const int fp8_kw4_mode = []() -> int {
+                const char* e = std::getenv("SPARKLES_S42A_DS16_FP8_KW4");
+                return (e && e[0] != '\0') ? std::atoi(e) : 1; /* Track 42A default: K_WARPS=4 for o_proj+down_proj (-38 us/rd!) */
+            }();
+            const bool use_kw4 = (w.N < 1024u && w.K >= 1024u) ||
+                                 (fp8_kw4_mode == 1 && w.N >= 1024u && w.K >= 2048u) ||
+                                 (fp8_kw4_mode == 2 && w.N >= 1024u && w.K >= 4096u);
+            if (use_kw4) {
                 if (T <= 8u) {
                     ds16_fp8_gemm_ksplit_tc_kernel<1, 4><<<grid16, 128, 0, stream>>>(
                         out, (const uint8_t*)w.data, w.scales, x, T, w.N, w.K, add_to_out);
@@ -5118,10 +5214,27 @@ static bool ds16_linear_forward_chunk(
                     ds16_fp8_gemm_ksplit_tc_kernel<3, 4><<<grid16, 128, 0, stream>>>(
                         out, (const uint8_t*)w.data, w.scales, x, T, w.N, w.K, add_to_out);
                 }
-            } else if (st && st->fp8_opt_enabled && st->d_fp8_split_buf && st->d_fp8_split_cnt &&
+            } else if (st && st->fp8_opt_enabled &&
+                       st->d_fp8_split_buf && st->d_fp8_split_cnt &&
                        w.N >= 1024u && ((w.N + 63u) >> 6) <= kDs16Fp8SplitMaxBlk && w.K >= 2048u) {
                 const uint32_t nb = (w.N + 63u) >> 6;
-                if (w.K >= 4096u) {
+                if (w.K >= 2048u && nb == 32u) {
+                    /* Exact 96 CTAs = 2.00 waves on 48-SM GB10 for BOTH o_proj (2048x2048) & down_proj (2048x6144)! */
+                    const dim3 g3(nb, 3u);
+                    if (T <= 8u) {
+                        ds16_fp8_gemm_n64_splitk_tc_kernel<1, 3><<<g3, 128, 0, stream>>>(
+                            out, st->d_fp8_split_buf, st->d_fp8_split_cnt,
+                            (const uint8_t*)w.data, w.scales, x, T, w.N, w.K, add_to_out);
+                    } else if (T <= 16u) {
+                        ds16_fp8_gemm_n64_splitk_tc_kernel<2, 3><<<g3, 128, 0, stream>>>(
+                            out, st->d_fp8_split_buf, st->d_fp8_split_cnt,
+                            (const uint8_t*)w.data, w.scales, x, T, w.N, w.K, add_to_out);
+                    } else {
+                        ds16_fp8_gemm_n64_splitk_tc_kernel<3, 3><<<g3, 128, 0, stream>>>(
+                            out, st->d_fp8_split_buf, st->d_fp8_split_cnt,
+                            (const uint8_t*)w.data, w.scales, x, T, w.N, w.K, add_to_out);
+                    }
+                } else if (w.K >= 4096u) {
                     const dim3 g3(nb, 3u);
                     if (T <= 8u) {
                         ds16_fp8_gemm_n64_splitk_tc_kernel<1, 3><<<g3, 128, 0, stream>>>(
@@ -5625,7 +5738,8 @@ static bool enqueue_dspark16_draft_pass(DSpark16Model* st, cudaStream_t stream) 
                 st->d_attn_split_o, st->d_attn_split_ml, st->d_attn_split_cnt,
                 B, cfg.num_attention_heads, cfg.num_kv_heads,
                 &st->d_params->prefix_len, nullptr,
-                st->ring_slots, cfg.sliding_window, cfg.sink_pins, cfg.is_causal);
+                st->ring_slots, cfg.sliding_window, cfg.sink_pins, cfg.is_causal,
+                ds16_s42a_attn_adapt_enabled(), ds16_s42a_attn_evict_long_enabled());
         } else {
             ds16_block_attention_d128_gqa8_tc_kernel<false><<<dim3(cfg.num_kv_heads, (B + 1u) >> 1), 256, 0, stream>>>(
                 st->d_q, st->d_k_blk, st->d_v_blk,
@@ -6333,6 +6447,7 @@ DSpark16Model* dspark16_load(
     cudaFuncSetAttribute(ds16_fp8_gemm_n64_splitk_tc_kernel<3, 2>,        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(ds16_nvfp4_gate_up_swiglu_tc_kernel<2>,          cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(ds16_nvfp4_gate_up_swiglu_tc_kernel<3>,          cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(ds16_fp8_gemm_n64_splitk_tc_kernel<3, 3>,        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(ds16_commit_kv_all_layers_tc_kernel<2, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(ds16_commit_kv_all_layers_tc_kernel<3, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(ds16_commit_kv_all_layers_tc_kernel<2, true,  2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);

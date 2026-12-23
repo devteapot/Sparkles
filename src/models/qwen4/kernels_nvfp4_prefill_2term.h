@@ -107,12 +107,14 @@ bool launch_nvfp4_dense_prefill_2term_prequant(
     uint32_t                force_bn,
     cudaStream_t            stream);
 
-/* Explicit kernel-selection mode for Sprint 40A 2-term dense A/B benchmarking & verification:
- *   AUTO       : production shape-optimal dispatch (CORE / K16W / BN256)
+/* Explicit kernel-selection mode for Sprint 40A / 42B 2-term dense A/B benchmarking & verification:
+ *   AUTO       : production shape-optimal dispatch (W4_SNKX / W4_WSTAT / K16W / CORE)
  *   CORE_BN128 : sm121_nvfp4_prefill.cuh k_nvfp4_dense_omma_tma_2term<128> (8w/SM)
  *   CORE_BN256 : sm121_nvfp4_prefill.cuh k_nvfp4_dense_omma_tma_2term<256> (8w/SM)
  *   K16W       : k_qwen4_dense_nvfp4_2term_16w (16w/SM BN=128, W_STAT L2, STG.256)
- *   BN256      : k_qwen4_dense_nvfp4_2term_bn256 (8w/SM BN=256, W_STAT L2, STG.256) */
+ *   BN256      : k_qwen4_dense_nvfp4_2term_bn256 (8w/SM BN=256, W_STAT L2, STG.256)
+ *   W4_WSTAT   : k_qwen4_dense_nvfp4_2term_4w_wstat (8w/SM BN=128, W_STAT L2, STG.256)
+ *   W4_SNKX    : Sprint 42B 8w/SM BN=128 2D snake swizzle + L2_128B normal W&X + STG.256 */
 enum class Dense2TermGemmMode : uint32_t {
     AUTO       = 0u,
     CORE_BN128 = 1u,
@@ -120,6 +122,7 @@ enum class Dense2TermGemmMode : uint32_t {
     K16W       = 3u,
     BN256      = 4u,
     W4_WSTAT   = 5u,
+    W4_SNKX    = 6u,
 };
 
 bool launch_nvfp4_dense_prefill_2term_prequant_mode(
