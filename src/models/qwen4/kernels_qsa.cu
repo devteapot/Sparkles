@@ -175,6 +175,10 @@ static __device__ __forceinline__ void qsa_write_kv_nvfp4_warp(
             const uint64_t ef_pol = l2_evict_first_policy();
             const uint4 vu0 = ld_evict_first_u4(((const uint4*)v_src) + lane * 2u, ef_pol);
             const uint4 vu1 = ld_evict_first_u4(((const uint4*)v_src) + lane * 2u + 1u, ef_pol);
+            if ((((uintptr_t)v_src) & 127u) == 0u) {
+                __syncwarp();
+                if (lane < 8u) l2_discard_128b((const uint8_t*)v_src + ((uint64_t)lane << 7));
+            }
             v0 = make_float4(__uint_as_float(vu0.x), __uint_as_float(vu0.y), __uint_as_float(vu0.z), __uint_as_float(vu0.w));
             v1 = make_float4(__uint_as_float(vu1.x), __uint_as_float(vu1.y), __uint_as_float(vu1.z), __uint_as_float(vu1.w));
         } else {
@@ -419,8 +423,8 @@ static __global__ void qsa_attn_prep_kernel(
 /* Fused Prefill QSA Prep reading raw BF16/FP32 q_proj -> FP16 pre-scaled Q & FP16 Gate!
  * Eliminates cublaslt_scale_epilogue on q_proj (134 MB FP32!) + halves d_q & d_gate writes!
  * Grid = ((H + Hkv + Hi + 4) / 4, T), Block = 128 (4 warps/CTA). */
-template <int KV_MODE = 0, bool QG_IS_BF16 = true>
-static __global__ void __launch_bounds__(128, 6) qsa_attn_prep_prefill_f16_kernel(
+template <int KV_MODE = 0, bool QG_IS_BF16 = true, uint32_t WARPS_CTA = 4u>
+static __global__ void __launch_bounds__(WARPS_CTA * 32u, (WARPS_CTA == 8u) ? 3 : 6) qsa_attn_prep_prefill_f16_kernel(
     __half* __restrict__ qout_f16,
     __half* __restrict__ gate_f16,
     void* __restrict__ kc,
@@ -448,13 +452,13 @@ static __global__ void __launch_bounds__(128, 6) qsa_attn_prep_prefill_f16_kerne
 {
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t slot = blockIdx.x * 4u + warp;
+    const uint32_t slot = blockIdx.x * WARPS_CTA + warp;
     const uint32_t t    = blockIdx.y;
     const uint32_t total_slots = H + Hkv + Hi + 1u;
     const uint32_t pos = pos0 + t;
     const uint32_t iqk_stride = (Hi + 1u) * Di;
     const uint64_t ef_pol = l2_evict_first_policy();
-    __shared__ float s_row[4][256];
+    __shared__ float s_row[WARPS_CTA][256];
     __shared__ float s_cos[32];
     __shared__ float s_sin[32];
     float* row = s_row[warp];
@@ -641,7 +645,16 @@ static __global__ void __launch_bounds__(128, 6) qsa_attn_prep_prefill_f16_kerne
         const float ss = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)));
         const float inv = rsqrtf(warp_sum(ss) * (1.0f / 128.0f) + eps);
         const float4 g0 = __ldg((const float4*)(gamma + i0));
-        *(float4*)(row + i0) = make_float4(v0.x * inv * g0.x, v0.y * inv * g0.y, v0.z * inv * g0.z, v0.w * inv * g0.w);
+        float4 r0 = make_float4(v0.x * inv * g0.x, v0.y * inv * g0.y, v0.z * inv * g0.z, v0.w * inv * g0.w);
+        if (!isk) {
+            if (i0 < rp.nrot) *(float4*)(row + i0) = r0;
+            __syncwarp();
+            apply_rope_cached_warp(row);
+            if (i0 < rp.nrot) r0 = *(const float4*)(row + i0);
+            *(float4*)(iqout + ((uint64_t)t * Hi + h) * 128ull + i0) = r0;
+            return;
+        }
+        *(float4*)(row + i0) = r0;
     } else {
         float ss = 0.0f;
         for (uint32_t i = lane; i < dim; i += 32u) {
@@ -659,7 +672,7 @@ static __global__ void __launch_bounds__(128, 6) qsa_attn_prep_prefill_f16_kerne
         const float* v_src = vp + ((uint64_t)t * Hkv + h) * D;
         const uint32_t phys_pos = kv_phys_pos(page_table, pos);
         const uint64_t head_slot = (uint64_t)phys_pos * Hkv + h;
-        qsa_write_kv_nvfp4_warp<true>(kc, vc, k_scale, v_scale, k_bscale, v_bscale, row, v_src, head_slot, D, lane);
+        qsa_write_kv_nvfp4_warp<false>(kc, vc, k_scale, v_scale, k_bscale, v_bscale, row, v_src, head_slot, D, lane);
         return;
     }
     if (isk && KV_MODE == 1) {
@@ -3793,11 +3806,10 @@ static __device__ __forceinline__ void qsa_idx_sort512_warp_smem_inl(
     }
 }
 
-/* Track 36D: Tiled16/Tiled32-v2 FP8-TC Indexer (WARPS=4 -> 16t/CTA or WARPS=8 -> 32t/CTA!):
- * - WARPS=8 (256T, 2 CTAs/SM = 16 warps/SM, 25 KiB SMEM) HALVES block_key L2 bandwidth & cp.async loops!
- * - Eliminates s_pg[2][16] & the extra __syncthreads() in paged issue_k_tile via warp-uniform __ldg(page_table)!
+/* Track 36D/39C: Tiled16/Tiled32-v2/v3 FP8-TC Indexer (WARPS=4 -> 16t/CTA or WARPS=8 -> 32t/CTA!):
+ * - OPT_V3 adds: evict_first on dead iq and streaming st_cs_u4 on sel_blocks (keeps block_key & cta_buf in L2!).
  * - 100% BIT-EXACT identical top-512 block IDs, 0 spills, CALL.REL==0! */
-template <uint32_t BUF_CAP = 1024u, uint32_t WARPS = 4u>
+template <uint32_t BUF_CAP = 1024u, uint32_t WARPS = 4u, bool OPT_V3 = false>
 static __global__ void __launch_bounds__(WARPS * 32u, (WARPS == 8u) ? 2 : 4) qsa_idx_score_select_tiled16_v2_fp8_tc_kernel(
     int32_t* __restrict__ sel_blocks,
     uint32_t* __restrict__ is_sparse_out,
@@ -3943,7 +3955,8 @@ static __global__ void __launch_bounds__(WARPS * 32u, (WARPS == 8u) ? 2 : 4) qsa
             continue;
         }
 
-        /* 1. Cooperatively quantize 16 tokens x 4 heads -> temp sm.s_q -> load ONCE into qa[4][4] regs! */
+        /* 1. Cooperatively quantize 16/32 tokens x 4 heads -> temp sm.s_q -> load ONCE into qa[4][4] regs! */
+        const uint64_t ef_pol_iq = OPT_V3 ? l2_evict_first_policy() : 0ull;
         for (uint32_t i = 0u; i < 16u; ++i) {
             const uint32_t r     = (warp << 4) + i;
             const uint32_t t_loc = r >> 2;
@@ -3953,7 +3966,14 @@ static __global__ void __launch_bounds__(WARPS * 32u, (WARPS == 8u) ? 2 : 4) qsa
             float qsc = 0.0f;
             if (t_loc < n_tok) {
                 const uint32_t h  = r & 3u;
-                const float4   qv = *(const float4*)(iq + (((uint64_t)(t_base + t_loc) << 2) + h) * 128u + (lane << 2));
+                const float* iq_row = iq + (((uint64_t)(t_base + t_loc) << 2) + h) * 128u;
+                float4 qv;
+                if constexpr (OPT_V3) {
+                    const uint4 qu = ld_evict_first_u4((const uint4*)(iq_row + (lane << 2)), ef_pol_iq);
+                    qv = make_float4(__uint_as_float(qu.x), __uint_as_float(qu.y), __uint_as_float(qu.z), __uint_as_float(qu.w));
+                } else {
+                    qv = *(const float4*)(iq_row + (lane << 2));
+                }
                 const float    am = warp_max(fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)),
                                                    fmaxf(fabsf(qv.z), fabsf(qv.w))));
                 qsc = fmaxf(am * (1.0f / 448.0f), 1e-30f);
@@ -4154,11 +4174,20 @@ static __global__ void __launch_bounds__(WARPS * 32u, (WARPS == 8u) ? 2 : 4) qsa
             }
             __syncwarp();
             qsa_idx_sort512_warp_smem_inl(s_arr, lane);
-            int4* const dst4 = (int4*)(sel_blocks + (uint64_t)g_tok * 512u);
-            const int4* const src4 = (const int4*)s_arr;
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                dst4[lane + i * 32u] = src4[lane + i * 32u];
+            if constexpr (OPT_V3) {
+                uint4* const dst4 = reinterpret_cast<uint4*>(sel_blocks + (uint64_t)g_tok * 512u);
+                const uint4* const src4 = reinterpret_cast<const uint4*>(s_arr);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    st_cs_u4(dst4 + lane + i * 32u, src4[lane + i * 32u]);
+                }
+            } else {
+                int4* const dst4 = (int4*)(sel_blocks + (uint64_t)g_tok * 512u);
+                const int4* const src4 = (const int4*)s_arr;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    dst4[lane + i * 32u] = src4[lane + i * 32u];
+                }
             }
             __syncwarp();
             if (lane == 0u) is_sparse_out[g_tok] = 1u;
@@ -12188,6 +12217,9 @@ void launch_qsa_attn_prep(
     }
 }
 
+static int g_qsa_prep_opt_override = -1;
+void qsa_s39c_set_prep_opt_override(int mode) { g_qsa_prep_opt_override = mode; }
+
 void launch_qsa_attn_prep_prefill_f16(
     bool kv_fp8, bool qg_is_bf16,
     __half* d_q_f16, __half* d_gate_f16, void* k_cache, void* v_cache,
@@ -12201,19 +12233,25 @@ void launch_qsa_attn_prep_prefill_f16(
     bool kv_nvfp4, uint8_t* k_bscale, uint8_t* v_bscale,
     const int32_t* d_pos3d, int32_t rope_delta)
 {
-    const dim3 grid((H + Hkv + Hi + 4u) / 4u, T);
-#define LAUNCH_QSA_PREP_F16(KM, QB) \
-    qsa_attn_prep_prefill_f16_kernel<KM, QB><<<grid, 128, 0, stream>>>( \
+    const uint32_t total_slots = H + Hkv + Hi + 1u;
+    const bool use_w8 = (g_qsa_prep_opt_override != 0);
+    const dim3 grid4((total_slots + 3u) / 4u, T);
+    const dim3 grid8((total_slots + 7u) / 8u, T);
+#define LAUNCH_QSA_PREP_F16(KM, QB, WC, GR) \
+    qsa_attn_prep_prefill_f16_kernel<KM, QB, WC><<<GR, (WC) * 32u, 0, stream>>>( \
         d_q_f16, d_gate_f16, k_cache, v_cache, (KM != 0) ? k_scale : nullptr, (KM != 0) ? v_scale : nullptr, \
         d_iqn, ik_cache, d_qg_raw, q_w_scales, q_x_scales, d_kp, d_vp, d_iqk, \
         q_norm, k_norm, idx_q_norm, H, Hkv, D, Hi, Di, pos0, eps, rp, q_scale, ik_ring_mask, page_table, \
         (KM == 2) ? k_bscale : nullptr, (KM == 2) ? v_bscale : nullptr, d_pos3d, rope_delta)
-    if (kv_nvfp4 && qg_is_bf16)       LAUNCH_QSA_PREP_F16(2, true);
-    else if (kv_nvfp4 && !qg_is_bf16) LAUNCH_QSA_PREP_F16(2, false);
-    else if (kv_fp8 && qg_is_bf16)    LAUNCH_QSA_PREP_F16(1, true);
-    else if (kv_fp8 && !qg_is_bf16)   LAUNCH_QSA_PREP_F16(1, false);
-    else if (qg_is_bf16)              LAUNCH_QSA_PREP_F16(0, true);
-    else                              LAUNCH_QSA_PREP_F16(0, false);
+    if (kv_nvfp4 && qg_is_bf16) {
+        if (use_w8) LAUNCH_QSA_PREP_F16(2, true, 8u, grid8);
+        else        LAUNCH_QSA_PREP_F16(2, true, 4u, grid4);
+    }
+    else if (kv_nvfp4 && !qg_is_bf16) LAUNCH_QSA_PREP_F16(2, false, 4u, grid4);
+    else if (kv_fp8 && qg_is_bf16)    LAUNCH_QSA_PREP_F16(1, true,  4u, grid4);
+    else if (kv_fp8 && !qg_is_bf16)   LAUNCH_QSA_PREP_F16(1, false, 4u, grid4);
+    else if (qg_is_bf16)              LAUNCH_QSA_PREP_F16(0, true,  4u, grid4);
+    else                              LAUNCH_QSA_PREP_F16(0, false, 4u, grid4);
 #undef LAUNCH_QSA_PREP_F16
 }
 
@@ -12434,9 +12472,10 @@ static __attribute__((noinline)) void ensure_qsa_idx_v2_carveout() {
         auto cfg = [](auto fn) {
             cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         };
-        cfg(qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<1024u, 4u>);
-        cfg(qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<768u,  8u>);
-        cfg(qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<1024u, 8u>);
+        cfg(qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<1024u, 4u, false>);
+        cfg(qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<768u,  8u, false>);
+        cfg(qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<1024u, 8u, false>);
+        cfg(qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<1024u, 4u, true>);
         s_dev = dev;
     }
 }
@@ -12473,6 +12512,19 @@ bool launch_qsa_idx_score_select_tiled_fp8_tc(
         }
     }
     const int v2_mode = qsa_idx_v2_mode();
+    if (v2_mode == 9) {
+        /* Explicit v3.16.0 baseline (grid_x<=192, OPT_V3=false) for A/B verification */
+        ensure_qsa_idx_v2_carveout();
+        const uint64_t per_cta_bytes_v2 = 16ull * 1024ull * sizeof(uint64_t);
+        const uint32_t max_scratch_ctas_v2 = (uint32_t)(scratch_bytes / per_cta_bytes_v2);
+        if (max_scratch_ctas_v2 > 0u) {
+            const uint32_t grid_x = std::min(num_t_tiles, std::min(192u, max_scratch_ctas_v2));
+            qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<1024u, 4u, false><<<grid_x, 128, 0, stream>>>(
+                d_sel_blocks, d_is_sparse, d_iqn, block_key, block_key_scale,
+                (uint64_t*)d_scratch, T, pos0, page_table);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
     if (v2_mode >= 2) {
         ensure_qsa_idx_v2_carveout();
         const uint32_t num_t32 = (T + 31u) >> 5;
@@ -12481,7 +12533,7 @@ bool launch_qsa_idx_score_select_tiled_fp8_tc(
             const uint32_t max_ctas_w8 = (uint32_t)(scratch_bytes / per_cta_w8_768);
             if (max_ctas_w8 >= std::min(num_t32, 48u)) {
                 const uint32_t grid_x = std::min(num_t32, std::min(96u, max_ctas_w8));
-                qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<768u, 8u><<<grid_x, 256, 0, stream>>>(
+                qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<768u, 8u, false><<<grid_x, 256, 0, stream>>>(
                     d_sel_blocks, d_is_sparse, d_iqn, block_key, block_key_scale,
                     (uint64_t*)d_scratch, T, pos0, page_table);
                 return cudaGetLastError() == cudaSuccess;
@@ -12491,7 +12543,7 @@ bool launch_qsa_idx_score_select_tiled_fp8_tc(
             const uint32_t max_ctas_w8 = (uint32_t)(scratch_bytes / per_cta_w8_1024);
             if (max_ctas_w8 >= std::min(num_t32, 48u)) {
                 const uint32_t grid_x = std::min(num_t32, std::min(96u, max_ctas_w8));
-                qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<1024u, 8u><<<grid_x, 256, 0, stream>>>(
+                qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<1024u, 8u, false><<<grid_x, 256, 0, stream>>>(
                     d_sel_blocks, d_is_sparse, d_iqn, block_key, block_key_scale,
                     (uint64_t*)d_scratch, T, pos0, page_table);
                 return cudaGetLastError() == cudaSuccess;
@@ -12499,12 +12551,16 @@ bool launch_qsa_idx_score_select_tiled_fp8_tc(
         }
     }
     if (v2_mode >= 1) {
+        /* Track 39C Default: Wave-balanced OPT_V3 (ld_evict_first on dead iq + streaming st_cs_u4 on sel_blocks;
+         * cap grid_x=128 when num_t_tiles<=256 -> exact 2.00 full waves @ T=4096 & 16 MiB L2-hot cta_buf,
+         * and grid_x=192 when num_t_tiles>256 -> 4 CTAs/SM @ T=8192; 100% bit-exact!). */
         ensure_qsa_idx_v2_carveout();
         const uint64_t per_cta_bytes_v2 = 16ull * 1024ull * sizeof(uint64_t); /* 128 KiB/CTA */
         const uint32_t max_scratch_ctas_v2 = (uint32_t)(scratch_bytes / per_cta_bytes_v2);
         if (max_scratch_ctas_v2 > 0u) {
-            const uint32_t grid_x = std::min(num_t_tiles, std::min(192u, max_scratch_ctas_v2));
-            qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<1024u, 4u><<<grid_x, 128, 0, stream>>>(
+            const uint32_t cap_ctas = (num_t_tiles <= 256u) ? 128u : 192u;
+            const uint32_t grid_x = std::min(num_t_tiles, std::min(cap_ctas, max_scratch_ctas_v2));
+            qsa_idx_score_select_tiled16_v2_fp8_tc_kernel<1024u, 4u, true><<<grid_x, 128, 0, stream>>>(
                 d_sel_blocks, d_is_sparse, d_iqn, block_key, block_key_scale,
                 (uint64_t*)d_scratch, T, pos0, page_table);
             return cudaGetLastError() == cudaSuccess;
@@ -14562,7 +14618,7 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
     constexpr uint32_t D = 256u;
     constexpr uint32_t G = 8u;
     constexpr float v_unpack_mul = KV_E5M2 ? 1.0f : 8.0f;
-    constexpr bool PAIRED_KH = (L2_SCHED == 3);
+    constexpr bool PAIRED_KH = (L2_SCHED >= 3);
 
     const uint32_t q_loc = PAIRED_KH ? blockIdx.y : blockIdx.x;
     if (q_loc >= T_sparse) return;
@@ -14704,13 +14760,16 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
      *   2 = Head-major grid(T,Hkv), b_rot=0 (ascending L2-hot lockstep!), __ldg sel_blocks, plain 128B LDG
      *   3 = Paired-KV grid(Hkv,T), 8-tok cluster 4-phase b_rot, __ldg sel_blocks, L2::256B (<=40K ctx where 2 heads fit L2!) */
     auto ld_kv_u4 = [](const void* ptr) __attribute__((always_inline)) -> uint4 {
-        if constexpr (L2_SCHED == 3) return qsa_ld_nc_l2_256b_u4(ptr);
+        if constexpr (L2_SCHED >= 3) return qsa_ld_nc_l2_256b_u4(ptr);
         else                         return *(const uint4*)ptr;
     };
     const uint32_t b_rot = (k_blocks == 512u)
         ? ((L2_SCHED == 0) ? ((q_loc & 15u) << 5)
           : (L2_SCHED == 1) ? (((q_loc >> 4) & 3u) << 7)
           : (L2_SCHED == 3) ? (((q_loc >> 3) & 3u) << 7)
+          : (L2_SCHED == 4) ? (((q_loc >> 4) & 3u) << 7)
+          : (L2_SCHED == 5) ? (((q_loc >> 5) & 3u) << 7)
+          : (L2_SCHED == 6) ? (((q_loc >> 6) & 3u) << 7)
           : 0u)
         : 0u;
     auto prefetch_iter_k0_and_scales = [&](uint32_t b_cur, uint4& kv0, uint4& kv1, uint4& kv2, uint4& kv3) __attribute__((always_inline)) {
@@ -17044,17 +17103,28 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
     auto run_pv_h128 = [&](const uint4 (*v_tile)[8], uint32_t h128_v,
                            float psc_a, float psc_b,
                            uint32_t pb0, uint32_t pb1, uint32_t pbl0, uint32_t pbl1) __attribute__((always_inline)) {
+        /* Track 39C: 2-tile interleaved P_2TERM PV (eliminates QMMA -> FMUL 0.0625 -> QMMA -> FFMA RAW stalls!). */
         #pragma unroll
-        for (uint32_t dl = 0u; dl < 8u; ++dl) {
-            const uint32_t dt = h128_v * 8u + dl;
-            uint32_t ha0, ha1, ha2, ha3;
-            ldmatrix_m16n16_x2_trans_b8(ha0, ha1, ha2, ha3, (uint32_t)__cvta_generic_to_shared(&v_tile[lane][dl ^ (lane & 7u)]));
+        for (uint32_t dp = 0u; dp < 4u; ++dp) {
+            const uint32_t dl0 = dp * 2u;
+            const uint32_t dl1 = dl0 + 1u;
+            const uint32_t dt0 = h128_v * 8u + dl0;
+            const uint32_t dt1 = dt0 + 1u;
+            uint32_t ha0, ha1, ha2, ha3, hb0, hb1, hb2, hb3;
+            ldmatrix_m16n16_x2_trans_b8(ha0, ha1, ha2, ha3, (uint32_t)__cvta_generic_to_shared(&v_tile[lane][dl0 ^ (lane & 7u)]));
+            ldmatrix_m16n16_x2_trans_b8(hb0, hb1, hb2, hb3, (uint32_t)__cvta_generic_to_shared(&v_tile[lane][dl1 ^ (lane & 7u)]));
             float pa0 = 0.0f, pa1 = 0.0f, pa2 = 0.0f, pa3 = 0.0f;
-            mma_m16n8k32_e4m3_f32(pa0, pa1, pa2, pa3, ha0, ha1, ha2, ha3, pbl0, pbl1);
+            float pb_0 = 0.0f, pb_1 = 0.0f, pb_2 = 0.0f, pb_3 = 0.0f;
+            mma_m16n8k32_e4m3_f32(pa0,  pa1,  pa2,  pa3,  ha0, ha1, ha2, ha3, pbl0, pbl1);
+            mma_m16n8k32_e4m3_f32(pb_0, pb_1, pb_2, pb_3, hb0, hb1, hb2, hb3, pbl0, pbl1);
             pa0 *= 0.0625f; pa1 *= 0.0625f; pa2 *= 0.0625f; pa3 *= 0.0625f;
-            mma_m16n8k32_e4m3_f32(pa0, pa1, pa2, pa3, ha0, ha1, ha2, ha3, pb0, pb1);
-            o0[dt] = fmaf(pa0, psc_a, o0[dt]); o1[dt] = fmaf(pa1, psc_b, o1[dt]);
-            o2[dt] = fmaf(pa2, psc_a, o2[dt]); o3[dt] = fmaf(pa3, psc_b, o3[dt]);
+            mma_m16n8k32_e4m3_f32(pa0,  pa1,  pa2,  pa3,  ha0, ha1, ha2, ha3, pb0, pb1);
+            pb_0 *= 0.0625f; pb_1 *= 0.0625f; pb_2 *= 0.0625f; pb_3 *= 0.0625f;
+            mma_m16n8k32_e4m3_f32(pb_0, pb_1, pb_2, pb_3, hb0, hb1, hb2, hb3, pb0, pb1);
+            o0[dt0] = fmaf(pa0,  psc_a, o0[dt0]); o1[dt0] = fmaf(pa1,  psc_b, o1[dt0]);
+            o2[dt0] = fmaf(pa2,  psc_a, o2[dt0]); o3[dt0] = fmaf(pa3,  psc_b, o3[dt0]);
+            o0[dt1] = fmaf(pb_0, psc_a, o0[dt1]); o1[dt1] = fmaf(pb_1, psc_b, o1[dt1]);
+            o2[dt1] = fmaf(pb_2, psc_a, o2[dt1]); o3[dt1] = fmaf(pb_3, psc_b, o3[dt1]);
         }
     };
 

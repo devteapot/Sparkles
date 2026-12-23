@@ -50,7 +50,8 @@ struct BackendCapabilities {
     uint32_t             max_batch          = 1u;
     uint32_t             max_ctx            = 4096u;
     uint32_t             vocab_size         = 0u;
-    uint32_t             prefill_chunk_cap  = 0u; /* 0 = unlimited */
+    uint32_t             prefill_chunk_cap          = 0u;    /* 0 = unlimited */
+    uint32_t             default_solo_prefill_chunk = 4096u; /* Preferred solo-mode prefill chunk when --prefill-chunk is omitted */
     bool                 paged_kv           = false;
     uint32_t             kv_page_tokens     = 16u;
     uint32_t             kv_pool_pages      = 0u;

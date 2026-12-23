@@ -4284,7 +4284,7 @@ static void print_usage(const char* prog) {
         "  --max-batch <B>              Max concurrent decode slots 1..32 (default: 32)\n"
         "  --max-ctx <N>                Max context length per request (default: 1048576)\n"
         "  --prefill-quantum <N>        Mixed-mode chunked prefill quantum when decodes active (default: 256)\n"
-        "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: min(max_ctx, 4096))\n"
+        "  --prefill-chunk <N>          Solo-mode full-throughput / ragged prefill chunk (default: min(max_ctx, backend default))\n"
         "  --kv-pages <N>               Physical KV pool pages (0 = smart memory-aware auto)\n"
         "  --prefix-cache-slots <N>     Bounded GPU prefix checkpoints (default: 16, 0 = disable)\n"
         "  --kv-disk-dir <dir>          Directory for persistent disk prefix/KV cache (default: off)\n"
@@ -4436,18 +4436,19 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!prefill_chunk_explicit) {
-        common.prefill_chunk = std::min<uint32_t>(std::max<uint32_t>(64u, common.max_ctx), 4096u);
-        scfg.solo_prefill_quantum = common.prefill_chunk;
-        scfg.periodic_checkpoint_stride = 8192u;
-    }
-
     std::string reg_err;
     const BackendFactory* factory = BackendRegistry::instance().resolve(arch_arg, common.model_path, reg_err);
     if (!factory) {
         fprintf(stderr, "Error: %s\n", reg_err.c_str());
         print_usage(argv[0]);
         return 1;
+    }
+
+    if (!prefill_chunk_explicit) {
+        const uint32_t def_chunk = std::max<uint32_t>(64u, factory->default_solo_prefill_chunk());
+        common.prefill_chunk = std::min<uint32_t>(std::max<uint32_t>(64u, common.max_ctx), def_chunk);
+        scfg.solo_prefill_quantum = common.prefill_chunk;
+        scfg.periodic_checkpoint_stride = std::max<uint32_t>(8192u, common.prefill_chunk);
     }
 
     std::string opt_err;
@@ -4531,6 +4532,14 @@ int main(int argc, char** argv) {
     if (!backend) {
         fprintf(stderr, "[sparkles_server] %s\n", load_err.c_str());
         return 1;
+    }
+    if (!prefill_chunk_explicit && backend->caps().default_solo_prefill_chunk >= 64u) {
+        uint32_t solo_q = std::min<uint32_t>(common.prefill_chunk, backend->caps().default_solo_prefill_chunk);
+        if (backend->caps().prefill_chunk_cap > 0u) {
+            solo_q = std::min<uint32_t>(solo_q, backend->caps().prefill_chunk_cap);
+        }
+        scfg.solo_prefill_quantum = std::max<uint32_t>(64u, solo_q);
+        scfg.periodic_checkpoint_stride = std::max<uint32_t>(8192u, scfg.solo_prefill_quantum);
     }
     double warmup_ms = 0.0;
     if (common.use_cuda_graph) {
