@@ -4288,7 +4288,7 @@ static inline bool hc_high_prio_dram_env() {
 static inline int hc_down_tma_fused_env() {
     static const int val = []() -> int {
         const char* v = std::getenv("SPARKLES_HC_DOWN_TMA_FUSED");
-        if (!v || v[0] == '\0') return 0; /* 0=legacy 3s+red (fastest @ strip=512); 4=BK64_S3 / 5=BK128_S2 (1.16x @ strip=1024, -624 nodes, -1.8W) */
+        if (!v || v[0] == '\0') return 11; /* S40B default: 11=BM128_256T_S3 (2 CTAs/SM, -50% W_down L2, 1.34-1.77x solo, beats legacy on Attn+MoE HC); 0=legacy 3s+red; 10=BM128_256T_S2 */
         return static_cast<int>(std::strtol(v, nullptr, 10));
     }();
     return val;
@@ -5147,8 +5147,9 @@ static __global__ void __launch_bounds__(128, 4) hc_down_red_gs_kernel(
     const uint32_t tid = threadIdx.x;
     const float2 ws = ((const float2*)w_scales)[tid];
     pdl_wait_fenced(zero_opaque);
-    __shared__ float smem[4];
+    __shared__ float smem[2][4];
     const uint64_t stride = (uint64_t)T * 128ull;
+    uint32_t buf = 0u;
 
     for (uint32_t t = blockIdx.x; t < T; t += gridDim.x) {
         const float xs = x_scales[t] * 0.25f;
@@ -5162,19 +5163,19 @@ static __global__ void __launch_bounds__(128, 4) hc_down_red_gs_kernel(
         const float v0 = fast_silu_f32(s0 * ws.x * xs);
         const float v1 = fast_silu_f32(s1 * ws.y * xs);
         float mx = warp_max(fmaxf(fabsf(v0), fabsf(v1)));
-        if ((tid & 31u) == 0u) smem[tid >> 5] = mx;
+        if ((tid & 31u) == 0u) smem[buf][tid >> 5] = mx;
         __syncthreads();
         if (discard_part_l2 && tid < 8u * split_k) {
             const uint32_t sk = tid >> 3, ln = tid & 7u;
             l2_discard_128b((const uint8_t*)d_part + ((uint64_t)sk * (uint64_t)T + t) * 1024ull + (uint64_t)ln * 128ull);
         }
-        const float bmx = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
+        const float bmx = fmaxf(fmaxf(smem[buf][0], smem[buf][1]), fmaxf(smem[buf][2], smem[buf][3]));
         const float sc = bmx * (1.0f / 448.0f), safe_sc = (sc > 1e-30f) ? sc : 1.0f;
         if (tid == 0u) dst_scales[t] = safe_sc;
         const float inv_s = fast_rcp_f32(safe_sc);
         ((uint16_t*)(dst_fp8 + (uint64_t)t * 256ull))[tid] =
             (uint16_t)__nv_cvt_float2_to_fp8x2(make_float2(v0 * inv_s, v1 * inv_s), __NV_SATFINITE, __NV_E4M3);
-        if (t + gridDim.x < T) __syncthreads();
+        buf ^= 1u;
     }
 }
 
@@ -5389,7 +5390,8 @@ static __global__ void __launch_bounds__(128, 4) hc_post_pdl_gs_kernel(
     uint32_t T,
     uint32_t Tp,
     bool discard_src_l2,
-    uint32_t zero_opaque)
+    uint32_t zero_opaque,
+    const uint8_t* __restrict__ discard_xn_ptr = nullptr)
 {
     const uint32_t tid = threadIdx.x;
     const uint64_t ef_pol = l2_evict_first_policy();
@@ -5399,7 +5401,8 @@ static __global__ void __launch_bounds__(128, 4) hc_post_pdl_gs_kernel(
         gw1 = __ldg((const uint4*)(sh_gate_w + tid * 16u + 8u));
     }
     pdl_wait_fenced(zero_opaque);
-    __shared__ float s_mx[4], s_sh[4];
+    __shared__ float s_mx[2][4], s_sh[2][4];
+    uint32_t buf = 0u;
 
     for (uint32_t t = blockIdx.x; t < Tp; t += gridDim.x) {
         if (t >= T) {
@@ -5407,7 +5410,6 @@ static __global__ void __launch_bounds__(128, 4) hc_post_pdl_gs_kernel(
                 ((uint4*)(dst_fp8 + (uint64_t)t * 2048ull))[tid] = make_uint4(0u, 0u, 0u, 0u);
                 if (tid == 0u) dst_fp8_sc[t] = 1.0f;
             }
-            if (t + gridDim.x < Tp) __syncthreads();
             continue;
         }
         uint4 u0, u1;
@@ -5430,21 +5432,24 @@ static __global__ void __launch_bounds__(128, 4) hc_post_pdl_gs_kernel(
             mx = fmaxf(mx, fmaxf(fmaxf(fabsf(m2.x), fabsf(m2.y)), fmaxf(fabsf(m2.z), fabsf(m2.w))));
             mx = fmaxf(mx, fmaxf(fmaxf(fabsf(m3.x), fabsf(m3.y)), fmaxf(fabsf(m3.z), fabsf(m3.w))));
             mx = warp_max(mx);
-            if ((tid & 31u) == 0u) s_mx[tid >> 5] = mx;
+            if ((tid & 31u) == 0u) s_mx[buf][tid >> 5] = mx;
         }
         if constexpr (WANT_SH) {
             const float d = warp_sum(bf16_oct_dot(gw0, m0, m1) + bf16_oct_dot(gw1, m2, m3));
-            if ((tid & 31u) == 0u) s_sh[tid >> 5] = d;
+            if ((tid & 31u) == 0u) s_sh[buf][tid >> 5] = d;
         }
         __syncthreads();
         if (discard_src_l2 && tid < 32u) {
             l2_discard_128b((const uint8_t*)src_bf16 + (uint64_t)t * 4096ull + (uint64_t)tid * 128ull);
         }
+        if (discard_xn_ptr != nullptr && tid < 64u) {
+            l2_discard_128b(discard_xn_ptr + (uint64_t)t * 8192ull + (uint64_t)tid * 128ull);
+        }
         if constexpr (WANT_SH) {
-            if (tid == 0u) dst_sh_gate_logit[t] = s_sh[0] + s_sh[1] + s_sh[2] + s_sh[3];
+            if (tid == 0u) dst_sh_gate_logit[t] = s_sh[buf][0] + s_sh[buf][1] + s_sh[buf][2] + s_sh[buf][3];
         }
         if (dst_fp8 != nullptr) {
-            const float bmx = fmaxf(fmaxf(s_mx[0], s_mx[1]), fmaxf(s_mx[2], s_mx[3]));
+            const float bmx = fmaxf(fmaxf(s_mx[buf][0], s_mx[buf][1]), fmaxf(s_mx[buf][2], s_mx[buf][3]));
             const float sc = bmx * (1.0f / 448.0f), safe_sc = (sc > 1e-30f) ? sc : 1.0f;
             if (tid == 0u) dst_fp8_sc[t] = safe_sc;
             const float inv_s = fast_rcp_f32(safe_sc);
@@ -5459,7 +5464,7 @@ static __global__ void __launch_bounds__(128, 4) hc_post_pdl_gs_kernel(
                 ((uint4*)(dst_fp8 + (uint64_t)t * 2048ull))[tid] = q4;
             }
         }
-        if (t + gridDim.x < Tp) __syncthreads();
+        buf ^= 1u;
     }
 }
 
@@ -5793,7 +5798,7 @@ bool launch_hc_down_act_quant_prefill_fp8_tc(
         return false;
     }
     const int tma_fused = hc_down_tma_fused_env();
-    if (tma_fused >= 4 && tma_fused <= 6) {
+    if (tma_fused >= 4 && tma_fused <= 8) {
         const uint32_t sk_use = (split_k > 0u) ? split_k : ((T <= 256u) ? 8u : ((T <= 512u) ? 4u : 2u));
         if (launch_fp8_hc_down_tma_splitk_fused_gs(
                 dst_lo_fp8, dst_lo_scales, d_part_scratch, x_fp8, x_scales, down_w_data, down_w_scales,
@@ -5812,15 +5817,23 @@ bool launch_hc_down_act_quant_prefill_fp8_tc(
     }
     if (split_k > 16u) split_k = 16u;
 
-    const uint32_t n_m_tiles = (T + 63u) / 64u;
-    const uint32_t full_grid = n_m_tiles * 2u * split_k;
-    const uint32_t down_grid = (max_tc_ctas > 0u) ? std::min(max_tc_ctas, full_grid) : full_grid;
-    if ((T & 63u) == 0u) {
-        hc_down_3s_gs_kernel<true><<<down_grid, 256, 0, stream>>>(
-            d_part_scratch, x_fp8, down_w_data, T, split_k, n_m_tiles);
-    } else {
-        hc_down_3s_gs_kernel<false><<<down_grid, 256, 0, stream>>>(
-            d_part_scratch, x_fp8, down_w_data, T, split_k, n_m_tiles);
+    bool down_launched = false;
+    if (tma_fused >= 9 && tma_fused <= 11) {
+        down_launched = launch_fp8_hc_down_tma_splitk_fused_gs(
+            dst_lo_fp8, dst_lo_scales, d_part_scratch, x_fp8, x_scales, down_w_data, down_w_scales,
+            T, T, rank, hc_dim, hc, stream, split_k, max_tc_ctas, static_cast<uint32_t>(tma_fused - 3), true);
+    }
+    if (!down_launched) {
+        const uint32_t n_m_tiles = (T + 63u) / 64u;
+        const uint32_t full_grid = n_m_tiles * 2u * split_k;
+        const uint32_t down_grid = (max_tc_ctas > 0u) ? std::min(max_tc_ctas, full_grid) : full_grid;
+        if ((T & 63u) == 0u) {
+            hc_down_3s_gs_kernel<true><<<down_grid, 256, 0, stream>>>(
+                d_part_scratch, x_fp8, down_w_data, T, split_k, n_m_tiles);
+        } else {
+            hc_down_3s_gs_kernel<false><<<down_grid, 256, 0, stream>>>(
+                d_part_scratch, x_fp8, down_w_data, T, split_k, n_m_tiles);
+        }
     }
 
     const uint32_t env_post_cap = hc_post_ctas_cap_env();
@@ -5928,12 +5941,18 @@ bool launch_hc_up_post_prefill_fp8_tc_gs(
         return cudaGetLastError() == cudaSuccess;
     }
     bool up_launched = false;
-    if (up_fused_mode == 4) {
-        up_launched = launch_fp8_hc_up_tma_post_fused_gs(
-            lo_fp8, lo_sc, up_w_data, up_w_scales, xn_fp8, xn_scales,
-            dst_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, tmp_bf16,
-            T, Tp, E, rank, hc, stream, max_up_ctas, 3u,
-            discard_xn_l2, evict_bf16_on_post);
+    bool post_disc_xn = false;
+    if (up_fused_mode >= 4 && up_fused_mode <= 8) {
+        if (up_fused_mode == 8 && !need_post) {
+            up_launched = false;
+        } else {
+            up_launched = launch_fp8_hc_up_tma_post_fused_gs(
+                lo_fp8, lo_sc, up_w_data, up_w_scales, xn_fp8, xn_scales,
+                dst_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, tmp_bf16,
+                T, Tp, E, rank, hc, stream, max_up_ctas, static_cast<uint32_t>(up_fused_mode - 1),
+                discard_xn_l2, evict_bf16_on_post);
+            post_disc_xn = up_launched && (up_fused_mode == 8) && disc_xn;
+        }
     }
     if (!up_launched) {
         if ((T & 63u) == 0u) {
@@ -5962,39 +5981,40 @@ bool launch_hc_up_post_prefill_fp8_tc_gs(
         const bool disc_src      = (tmp_bf16 != nullptr) && (up_bf16 == tmp_bf16) &&
                                    (up_bf16 != dst_bf16) && (((uintptr_t)up_bf16 & 127u) == 0u);
         const uint32_t z = 0u;
+        const uint8_t* disc_xn_ptr = post_disc_xn ? xn_fp8 : nullptr;
         const bool ef_fp8 = hc_post_ef_fp8_env() && want_fp8;
         cudaError_t err = cudaSuccess;
         if (want_sh) {
             if (evict_bf16_on_post) {
                 if (ef_fp8)
                     err = pdl_launch(hc_post_pdl_gs_kernel<true, true, true>, dim3(post_grid), dim3(128), 0, stream, true,
-                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z);
+                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z, disc_xn_ptr);
                 else
                     err = pdl_launch(hc_post_pdl_gs_kernel<true, true, false>, dim3(post_grid), dim3(128), 0, stream, true,
-                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z);
+                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z, disc_xn_ptr);
             } else {
                 if (ef_fp8)
                     err = pdl_launch(hc_post_pdl_gs_kernel<true, false, true>, dim3(post_grid), dim3(128), 0, stream, true,
-                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z);
+                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z, disc_xn_ptr);
                 else
                     err = pdl_launch(hc_post_pdl_gs_kernel<true, false, false>, dim3(post_grid), dim3(128), 0, stream, true,
-                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z);
+                                     up_bf16, dst_fp8, dst_fp8_sc, sh_gate_w, dst_sh_gate_logit, T, Tp, disc_src, z, disc_xn_ptr);
             }
         } else {
             if (evict_bf16_on_post) {
                 if (ef_fp8)
                     err = pdl_launch(hc_post_pdl_gs_kernel<false, true, true>, dim3(post_grid), dim3(128), 0, stream, true,
-                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z);
+                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z, disc_xn_ptr);
                 else
                     err = pdl_launch(hc_post_pdl_gs_kernel<false, true, false>, dim3(post_grid), dim3(128), 0, stream, true,
-                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z);
+                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z, disc_xn_ptr);
             } else {
                 if (ef_fp8)
                     err = pdl_launch(hc_post_pdl_gs_kernel<false, false, true>, dim3(post_grid), dim3(128), 0, stream, true,
-                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z);
+                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z, disc_xn_ptr);
                 else
                     err = pdl_launch(hc_post_pdl_gs_kernel<false, false, false>, dim3(post_grid), dim3(128), 0, stream, true,
-                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z);
+                                     up_bf16, dst_fp8, dst_fp8_sc, (const __nv_bfloat16*)nullptr, (float*)nullptr, T, Tp, disc_src, z, disc_xn_ptr);
             }
         }
         if (err != cudaSuccess) return false;
@@ -6948,7 +6968,6 @@ static __global__ void __launch_bounds__(512, 2) hc_nqi_l2_fused_v2_r_i8_gs_kern
         buf ^= 1u;
     }
 }
-
 bool launch_hc_mix_l2_fused_prefill_ri8(
     int8_t*              R_q,
     __half*              R_sc,

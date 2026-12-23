@@ -209,8 +209,9 @@ inline bool dense_rht_parse_layer_expr(const char* expr, size_t len, uint64_t& o
             ++i;
         }
         uint32_t b = a;
-        if (i < len && (expr[i] == '-' || expr[i] == ':')) {
-            ++i;
+        if (i < len && (expr[i] == '-' || expr[i] == ':' ||
+                        (expr[i] == '.' && (i + 1u) < len && expr[i + 1u] == '.'))) {
+            i += (expr[i] == '.') ? 2u : 1u;
             if (i >= len || !std::isdigit(static_cast<unsigned char>(expr[i]))) return false;
             b = 0u;
             while (i < len && std::isdigit(static_cast<unsigned char>(expr[i]))) {
@@ -262,10 +263,13 @@ inline bool dense_rht_parse_prefill_policy(const char* spec, DenseRhtPrefillLaye
     while (*p) {
         while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) ++p;
         if (!*p) break;
-        const char* eq = std::strchr(p, '=');
+        const char* comma = std::strchr(p, ',');
+        const char* end = comma ? comma : (p + std::strlen(p));
+        const char* eq = nullptr;
+        for (const char* q = p; q < end; ++q) {
+            if (*q == '=' || *q == ':') { eq = q; break; }
+        }
         if (!eq) return false;
-        const char* comma = std::strchr(eq + 1, ',');
-        const char* end = comma ? comma : (eq + 1 + std::strlen(eq + 1));
         const char* kstart = p;
         size_t klen = static_cast<size_t>(eq - p);
         while (klen > 0u && std::isspace(static_cast<unsigned char>(kstart[klen - 1u]))) --klen;

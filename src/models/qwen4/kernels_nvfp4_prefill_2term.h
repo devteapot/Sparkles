@@ -107,6 +107,36 @@ bool launch_nvfp4_dense_prefill_2term_prequant(
     uint32_t                force_bn,
     cudaStream_t            stream);
 
+/* Explicit kernel-selection mode for Sprint 40A 2-term dense A/B benchmarking & verification:
+ *   AUTO       : production shape-optimal dispatch (CORE / K16W / BN256)
+ *   CORE_BN128 : sm121_nvfp4_prefill.cuh k_nvfp4_dense_omma_tma_2term<128> (8w/SM)
+ *   CORE_BN256 : sm121_nvfp4_prefill.cuh k_nvfp4_dense_omma_tma_2term<256> (8w/SM)
+ *   K16W       : k_qwen4_dense_nvfp4_2term_16w (16w/SM BN=128, W_STAT L2, STG.256)
+ *   BN256      : k_qwen4_dense_nvfp4_2term_bn256 (8w/SM BN=256, W_STAT L2, STG.256) */
+enum class Dense2TermGemmMode : uint32_t {
+    AUTO       = 0u,
+    CORE_BN128 = 1u,
+    CORE_BN256 = 2u,
+    K16W       = 3u,
+    BN256      = 4u,
+    W4_WSTAT   = 5u,
+};
+
+bool launch_nvfp4_dense_prefill_2term_prequant_mode(
+    const Nvfp4Act2TermView& act,
+    const uint8_t*          d_w_data,
+    const uint8_t*          d_w_block_scales,
+    const uint2*            d_pretransposed_wsf_T,
+    float                   alpha_scale,
+    __nv_bfloat16*          d_Y_bf16,
+    uint32_t                N,
+    uint32_t                K,
+    uint32_t*               d_bm_done,
+    bool                    discard_x_l2,
+    uint32_t                force_bn,
+    Dense2TermGemmMode      mode,
+    cudaStream_t            stream);
+
 /* Convenience PDL-chained BF16 -> Quant + Early-TMA Dense 2-Term NVFP4 GEMM. */
 bool launch_nvfp4_dense_prefill_2term_bf16(
     const __nv_bfloat16*    d_X,

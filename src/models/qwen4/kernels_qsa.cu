@@ -14767,9 +14767,6 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
         ? ((L2_SCHED == 0) ? ((q_loc & 15u) << 5)
           : (L2_SCHED == 1) ? (((q_loc >> 4) & 3u) << 7)
           : (L2_SCHED == 3) ? (((q_loc >> 3) & 3u) << 7)
-          : (L2_SCHED == 4) ? (((q_loc >> 4) & 3u) << 7)
-          : (L2_SCHED == 5) ? (((q_loc >> 5) & 3u) << 7)
-          : (L2_SCHED == 6) ? (((q_loc >> 6) & 3u) << 7)
           : 0u)
         : 0u;
     auto prefetch_iter_k0_and_scales = [&](uint32_t b_cur, uint4& kv0, uint4& kv1, uint4& kv2, uint4& kv3) __attribute__((always_inline)) {
@@ -14800,25 +14797,26 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
         const uint32_t bi_l   = b_cur + (lane >> 2);
         const bool     ok_l   = full || (bi_l < k_blocks) || ((bi_l < n_blk_total) && ((lane & 3u) <= (pos & 3u)));
         const uint32_t slot_l = ((pblk_bcast << 2) + (lane & 3u)) * Hkv + kh;
-        s_p_idx[warp][lane] = ok_l ? (slot_l | 0x80000000u) : 0u;
+        const uint32_t pk_slot = ok_l ? (slot_l | 0x80000000u) : 0u;
+        s_p_idx[warp][lane] = pk_slot;
         /* Async DMA k_bscale & v_bscale directly to SMEM (0 registers used!) */
         sparkles::sm121::cp_async_ca_16(&s_kbs[warp][lane][0],
             ok_l ? (k_bscale + ((uint64_t)slot_l << 4)) : k_bscale, ok_l ? 16 : 0);
         sparkles::sm121::cp_async_ca_16(&s_vbs[warp][lane][0],
             ok_l ? (v_bscale + ((uint64_t)slot_l << 4)) : v_bscale, ok_l ? 16 : 0);
         sparkles::sm121::cp_async_commit();
-        __syncwarp();
 
-        const uint32_t vp0 = s_p_idx[warp][gid];
-        const uint32_t vp1 = s_p_idx[warp][gid + 8u];
-        const uint32_t vp2 = s_p_idx[warp][gid + 16u];
-        const uint32_t vp3 = s_p_idx[warp][gid + 24u];
+        const uint32_t vp0 = __shfl_sync(0xffffffffu, pk_slot, (int)(gid));
+        const uint32_t vp1 = __shfl_sync(0xffffffffu, pk_slot, (int)(gid + 8u));
+        const uint32_t vp2 = __shfl_sync(0xffffffffu, pk_slot, (int)(gid + 16u));
+        const uint32_t vp3 = __shfl_sync(0xffffffffu, pk_slot, (int)(gid + 24u));
         kv0 = (full || (vp0 & 0x80000000u)) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
         kv1 = (full || (vp1 & 0x80000000u)) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
         kv2 = (full || (vp2 & 0x80000000u)) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
         kv3 = (full || (vp3 & 0x80000000u)) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp3 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
         s_k_sc[warp][lane] = ok_l ? __ldg(&k_scale[slot_l]) : 0.0f;
         s_v_sc[warp][lane] = ok_l ? __ldg(&v_scale[slot_l]) : 0.0f;
+        __syncwarp();
     };
 
     uint4 kv0 = make_uint4(0u, 0u, 0u, 0u), kv1 = kv0, kv2 = kv0, kv3 = kv0;
@@ -15005,28 +15003,34 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
             qsa_pack_p_fp8_reg(pbl0, pbl1, ra02, ra46, rb13, rb57, gid, tid4);
         }
 
-        /* 2c. PV (E5M2/E4M3): 1-row-at-a-time unpack (-24 regs -> <=128 regs / 4 CTAs/SM!) + overlapped V[h128_v=1] & next K[h128=0]! */
+        /* 2c. PV (E5M2/E4M3): row-interleaved V[h128_v=1] prefetch behind V[h128_v=0] unpack (0 extra regs!) */
         #pragma unroll
         for (uint32_t h128_v = 0u; h128_v < 2u; ++h128_v) {
             const uint32_t bsp_idx = h128_v * 4u + tid4;
+            const uint32_t off_v1  = 64u + off_k0;
             uint4 va, vb;
             qsa_e2m1x32_to_fp8x32_sm121<KV_E5M2>(kv0, (ok_bits & 1u) ? ((const uint16_t*)s_vbs[warp][gid      ])[bsp_idx] : 0u, va, vb);
             smem.w[warp].s_v_fp8[gid      ][swz_v0] = va; smem.w[warp].s_v_fp8[gid      ][swz_v1] = vb;
+            if (h128_v == 0u) {
+                const uint32_t vp0 = s_p_idx[warp][gid];
+                kv0 = (ok_bits & 1u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
+            }
             qsa_e2m1x32_to_fp8x32_sm121<KV_E5M2>(kv1, (ok_bits & 2u) ? ((const uint16_t*)s_vbs[warp][gid +  8u])[bsp_idx] : 0u, va, vb);
             smem.w[warp].s_v_fp8[gid +  8u][swz_v0] = va; smem.w[warp].s_v_fp8[gid +  8u][swz_v1] = vb;
+            if (h128_v == 0u) {
+                const uint32_t vp1 = s_p_idx[warp][gid + 8u];
+                kv1 = (ok_bits & 2u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
+            }
             qsa_e2m1x32_to_fp8x32_sm121<KV_E5M2>(kv2, (ok_bits & 4u) ? ((const uint16_t*)s_vbs[warp][gid + 16u])[bsp_idx] : 0u, va, vb);
             smem.w[warp].s_v_fp8[gid + 16u][swz_v0] = va; smem.w[warp].s_v_fp8[gid + 16u][swz_v1] = vb;
+            if (h128_v == 0u) {
+                const uint32_t vp2 = s_p_idx[warp][gid + 16u];
+                kv2 = (ok_bits & 4u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
+            }
             qsa_e2m1x32_to_fp8x32_sm121<KV_E5M2>(kv3, (ok_bits & 8u) ? ((const uint16_t*)s_vbs[warp][gid + 24u])[bsp_idx] : 0u, va, vb);
             smem.w[warp].s_v_fp8[gid + 24u][swz_v0] = va; smem.w[warp].s_v_fp8[gid + 24u][swz_v1] = vb;
             if (h128_v == 0u) {
-                const uint32_t vp0 = s_p_idx[warp][gid];
-                const uint32_t vp1 = s_p_idx[warp][gid + 8u];
-                const uint32_t vp2 = s_p_idx[warp][gid + 16u];
                 const uint32_t vp3 = s_p_idx[warp][gid + 24u];
-                const uint32_t off_v1 = 64u + off_k0;
-                kv0 = (ok_bits & 1u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
-                kv1 = (ok_bits & 2u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
-                kv2 = (ok_bits & 4u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
                 kv3 = (ok_bits & 8u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp3 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
             } else if (b0 + 32u < n_blk_total) {
                 /* s_p_idx / s_kbs / s_vbs / s_k_sc / s_v_sc are 100% dead after h128_v=1 unpack! */
@@ -15795,7 +15799,7 @@ static int qsa_mq2_p2t_mode() {
     static int cached = -1;
     if (cached < 0) {
         const char* v = std::getenv("SPARKLES_QSA_MQ2_P2T");
-        cached = (v && v[0]) ? std::atoi(v) : 0; /* Opt-in SPARKLES_QSA_MQ2_P2T=1 */
+        cached = (v && v[0]) ? std::atoi(v) : 2; /* Sprint 40C/40E default: 2=PAIRED_KV (auto >40K MQ1 fallback, 5/5 32K<=0.6190 mean 0.61753, +64..+142 tok/s @ 8K..64K) */
     }
     return cached;
 }
@@ -15841,7 +15845,7 @@ bool launch_qsa_attention_prefill_sparse_mq1_nvfp4_omma(
         int sched = qsa_mq1_sched_mode();
         /* Adaptive L2-Hot guard: Paired-KV (L2_SCHED=3) needs 2 KV heads <= 24 MiB L2 (<=40K ctx);
          * beyond 40K ctx, automatically fall back to L2_SCHED=0 (1-head Head-Major, 1.000x v3.15.0)! */
-        if (sched == 3 && (pos0 + t_off + T_sparse) > 40960u) sched = 0;
+        if (sched >= 3 && (pos0 + t_off + T_sparse) > 40960u) sched = 0;
         const dim3 grid_paired(Hkv, T_sparse);
 #define LAUNCH_MQ1_P2T_SCHED(PG, Q2, SC, GR) \
         qsa_attention_prefill_sparse_mq1_nvfp4_omma_d256_g8_kernel<PG, Q2, false, true, false, SC><<<GR, 128, 0, stream>>>( \
@@ -16697,7 +16701,7 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
  * - Exact P_2TERM FP8 PV (FP32 accumulators) + per-token causal masking -> 0.0000 dNLL vs MQ1!
  * - 30.1 KiB SMEM -> guaranteed 3 CTAs/SM (12 warps/SM), STACK:0 LOCAL:0, CALL.REL == 0!
  * ============================================================================ */
-template <bool PAGED, bool Q_2TERM>
+template <bool PAGED, bool Q_2TERM, bool PAIRED_KV = false>
 static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel(
     __half* __restrict__ out_f16,
     const __half* __restrict__ q_f16,
@@ -16718,10 +16722,14 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
     constexpr float    v_unpack_mul = 8.0f;
     constexpr float    LOG2E = 1.4426950408889634f;
 
-    const uint32_t pair_g = blockIdx.x;
-    const uint32_t kh     = blockIdx.y;
+    const uint32_t pair_g = PAIRED_KV ? blockIdx.y : blockIdx.x;
+    const uint32_t kh     = PAIRED_KV ? blockIdx.x : blockIdx.y;
     const uint32_t q0_loc = pair_g * 2u;
     if (q0_loc >= T_sparse) return;
+    auto ld_kv_u4 = [](const void* ptr) __attribute__((always_inline)) -> uint4 {
+        if constexpr (PAIRED_KV) return qsa_ld_nc_l2_256b_u4(ptr);
+        else                     return *(const uint4*)ptr;
+    };
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -17178,8 +17186,8 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
             }
             const uint32_t vp0 = __shfl_sync(0xffffffffu, pk_idx, (int)r0_sh);
             const uint32_t vp1 = __shfl_sync(0xffffffffu, pk_idx, (int)r1_sh);
-            k0_out = (vp0 & 0xC0000000u) ? *(const uint4*)((const uint8_t*)kc + ((uint64_t)(vp0 & 0x3FFFFFFFu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-            k1_out = (vp1 & 0xC0000000u) ? *(const uint4*)((const uint8_t*)kc + ((uint64_t)(vp1 & 0x3FFFFFFFu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+            k0_out = (vp0 & 0xC0000000u) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp0 & 0x3FFFFFFFu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+            k1_out = (vp1 & 0xC0000000u) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp1 & 0x3FFFFFFFu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
         };
 
         /* Prologue: load first shared tile (stg = 0) into s_k_nv4[0] + kbs/vbs */
@@ -17215,10 +17223,10 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
                     const bool     m1    = (vp_m1 & 0xC0000000u) != 0u;
                     const uint64_t off0  = (uint64_t)(vp_m0 & 0x3FFFFFFFu) << 7;
                     const uint64_t off1  = (uint64_t)(vp_m1 & 0x3FFFFFFFu) << 7;
-                    v0_0 = m0 ? *(const uint4*)((const uint8_t*)vc + off0 + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-                    v0_1 = m1 ? *(const uint4*)((const uint8_t*)vc + off1 + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-                    const uint4 k1_0 = m0 ? *(const uint4*)((const uint8_t*)kc + off0 + 64u + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-                    const uint4 k1_1 = m1 ? *(const uint4*)((const uint8_t*)kc + off1 + 64u + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                    v0_0 = m0 ? ld_kv_u4((const uint8_t*)vc + off0 + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                    v0_1 = m1 ? ld_kv_u4((const uint8_t*)vc + off1 + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 k1_0 = m0 ? ld_kv_u4((const uint8_t*)kc + off0 + 64u + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 k1_1 = m1 ? ld_kv_u4((const uint8_t*)kc + off1 + 64u + off_k0) : make_uint4(0u, 0u, 0u, 0u);
                     smem.sh_p[pair].s_k_nv4[1][r0_sh][swz_k] = k1_0;
                     smem.sh_p[pair].s_k_nv4[1][r1_sh][swz_k] = k1_1;
                 }
@@ -17271,8 +17279,8 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
                     const uint32_t vp_m1 = s_p_idx[meta_cur][r1_sh];
                     const bool     m0    = (vp_m0 & 0xC0000000u) != 0u;
                     const bool     m1    = (vp_m1 & 0xC0000000u) != 0u;
-                    v0_0 = m0 ? *(const uint4*)((const uint8_t*)vc + ((uint64_t)(vp_m0 & 0x3FFFFFFFu) << 7) + 64u + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-                    v0_1 = m1 ? *(const uint4*)((const uint8_t*)vc + ((uint64_t)(vp_m1 & 0x3FFFFFFFu) << 7) + 64u + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                    v0_0 = m0 ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp_m0 & 0x3FFFFFFFu) << 7) + 64u + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                    v0_1 = m1 ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp_m1 & 0x3FFFFFFFu) << 7) + 64u + off_k0) : make_uint4(0u, 0u, 0u, 0u);
                 }
             }
             __syncthreads(); /* Barrier #3 */
@@ -17327,7 +17335,7 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
                 const uint32_t pblk_b = __shfl_sync(0xffffffffu, phys_blk, (int)(lane >> 2));
                 const uint32_t bi_l   = b_cur + (lane >> 2);
                 const uint32_t pos_l  = (blk_b << 2) + (lane & 3u);
-                const int32_t  my_pos = (int32_t)(pos0 + t_off + blockIdx.x * 2u + wip);
+                const int32_t  my_pos = (int32_t)(pos0 + t_off + q0_loc + wip);
                 const bool     ok_l   = (bi_l < my_np) && ((int32_t)pos_l <= my_pos);
                 const uint32_t slot_l = ((pblk_b << 2) + (lane & 3u)) * Hkv + kh;
                 s_p_idx[warp][lane] = ok_l ? (slot_l | 0x80000000u) : 0u;
@@ -17342,10 +17350,10 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
                 const uint32_t vp1 = s_p_idx[warp][gid + 8u];
                 const uint32_t vp2 = s_p_idx[warp][gid + 16u];
                 const uint32_t vp3 = s_p_idx[warp][gid + 24u];
-                kv0 = (vp0 & 0x80000000u) ? *(const uint4*)((const uint8_t*)kc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-                kv1 = (vp1 & 0x80000000u) ? *(const uint4*)((const uint8_t*)kc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-                kv2 = (vp2 & 0x80000000u) ? *(const uint4*)((const uint8_t*)kc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-                kv3 = (vp3 & 0x80000000u) ? *(const uint4*)((const uint8_t*)kc + ((uint64_t)(vp3 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                kv0 = (vp0 & 0x80000000u) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                kv1 = (vp1 & 0x80000000u) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                kv2 = (vp2 & 0x80000000u) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                kv3 = (vp3 & 0x80000000u) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp3 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
                 s_k_sc[warp][lane] = ok_l ? __ldg(&k_scale[slot_l]) : 0.0f;
                 s_v_sc[warp][lane] = ok_l ? __ldg(&v_scale[slot_l]) : 0.0f;
             };
@@ -17372,15 +17380,15 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
                         smem.priv_w[warp].s_k_nv4[gid + 24u][swz_k] = kv3;
                         if (h128 == 0u) {
                             const uint32_t off_k1 = 64u + off_k0;
-                            kv0 = (vp0 & 0x80000000u) ? *(const uint4*)((const uint8_t*)kc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_k1) : make_uint4(0u, 0u, 0u, 0u);
-                            kv1 = (vp1 & 0x80000000u) ? *(const uint4*)((const uint8_t*)kc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_k1) : make_uint4(0u, 0u, 0u, 0u);
-                            kv2 = (vp2 & 0x80000000u) ? *(const uint4*)((const uint8_t*)kc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_k1) : make_uint4(0u, 0u, 0u, 0u);
-                            kv3 = (vp3 & 0x80000000u) ? *(const uint4*)((const uint8_t*)kc + ((uint64_t)(vp3 & 0x7fffffffu) << 7) + off_k1) : make_uint4(0u, 0u, 0u, 0u);
+                            kv0 = (vp0 & 0x80000000u) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_k1) : make_uint4(0u, 0u, 0u, 0u);
+                            kv1 = (vp1 & 0x80000000u) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_k1) : make_uint4(0u, 0u, 0u, 0u);
+                            kv2 = (vp2 & 0x80000000u) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_k1) : make_uint4(0u, 0u, 0u, 0u);
+                            kv3 = (vp3 & 0x80000000u) ? ld_kv_u4((const uint8_t*)kc + ((uint64_t)(vp3 & 0x7fffffffu) << 7) + off_k1) : make_uint4(0u, 0u, 0u, 0u);
                         } else {
-                            kv0 = (vp0 & 0x80000000u) ? *(const uint4*)((const uint8_t*)vc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-                            kv1 = (vp1 & 0x80000000u) ? *(const uint4*)((const uint8_t*)vc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-                            kv2 = (vp2 & 0x80000000u) ? *(const uint4*)((const uint8_t*)vc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
-                            kv3 = (vp3 & 0x80000000u) ? *(const uint4*)((const uint8_t*)vc + ((uint64_t)(vp3 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                            kv0 = (vp0 & 0x80000000u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                            kv1 = (vp1 & 0x80000000u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                            kv2 = (vp2 & 0x80000000u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
+                            kv3 = (vp3 & 0x80000000u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp3 & 0x7fffffffu) << 7) + off_k0) : make_uint4(0u, 0u, 0u, 0u);
                         }
                         __syncwarp();
                         run_qk_h128(smem.priv_w[warp].s_k_nv4, s_kbs[warp], h128,
@@ -17418,10 +17426,10 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
                         const uint32_t vp2 = s_p_idx[warp][gid + 16u];
                         const uint32_t vp3 = s_p_idx[warp][gid + 24u];
                         const uint32_t off_v1 = 64u + off_k0;
-                        kv0 = (ok_bits & 1u) ? *(const uint4*)((const uint8_t*)vc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
-                        kv1 = (ok_bits & 2u) ? *(const uint4*)((const uint8_t*)vc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
-                        kv2 = (ok_bits & 4u) ? *(const uint4*)((const uint8_t*)vc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
-                        kv3 = (ok_bits & 8u) ? *(const uint4*)((const uint8_t*)vc + ((uint64_t)(vp3 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
+                        kv0 = (ok_bits & 1u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp0 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
+                        kv1 = (ok_bits & 2u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp1 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
+                        kv2 = (ok_bits & 4u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp2 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
+                        kv3 = (ok_bits & 8u) ? ld_kv_u4((const uint8_t*)vc + ((uint64_t)(vp3 & 0x7fffffffu) << 7) + off_v1) : make_uint4(0u, 0u, 0u, 0u);
                     } else if (b0 + 16u < my_np) {
                         __syncwarp();
                         prefetch_priv_k0(b0 + 16u, kv0, kv1, kv2, kv3);
@@ -17498,9 +17506,9 @@ static __global__ void __launch_bounds__(128, 3) qsa_attention_prefill_sparse_mq
         __syncthreads();
     }
 
-    if (wip == 0u || (blockIdx.x * 2u + 1u < T_sparse)) {
-        const uint32_t qt_e     = t_off + blockIdx.x * 2u + wip;
-        const uint32_t h_base_e = blockIdx.y * G;
+    if (wip == 0u || (q0_loc + 1u < T_sparse)) {
+        const uint32_t qt_e     = t_off + q0_loc + wip;
+        const uint32_t h_base_e = kh * G;
         const uint64_t ef_pol_e = l2_evict_first_policy();
         for (uint32_t iq = 0u; iq < 4u; ++iq) {
             const uint32_t qh = pair * 4u + iq;
@@ -17537,10 +17545,14 @@ static __attribute__((noinline)) void ensure_qsa_mq4_p2t_carveout() {
         cfg(qsa_attention_prefill_sparse_mq4_p2t_nvfp4_omma_d256_g8_kernel<true,  true,  false, true>);
         cfg(qsa_attention_prefill_sparse_mq4_p2t_nvfp4_omma_d256_g8_kernel<false, false, false, true>);
         cfg(qsa_attention_prefill_sparse_mq4_p2t_nvfp4_omma_d256_g8_kernel<true,  false, false, true>);
-        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<false, true>);
-        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<true,  true>);
-        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<false, false>);
-        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<true,  false>);
+        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<false, true,  false>);
+        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<true,  true,  false>);
+        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<false, false, false>);
+        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<true,  false, false>);
+        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<false, true,  true>);
+        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<true,  true,  true>);
+        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<false, false, true>);
+        cfg(qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<true,  false, true>);
         cfg(qsa_attention_prefill_sparse_mq1_nvfp4_omma_d256_g8_kernel<false, true,  false, true, false, 0>);
         cfg(qsa_attention_prefill_sparse_mq1_nvfp4_omma_d256_g8_kernel<true,  true,  false, true, false, 0>);
         cfg(qsa_attention_prefill_sparse_mq1_nvfp4_omma_d256_g8_kernel<false, false, false, true, false, 0>);
@@ -17589,14 +17601,20 @@ static bool launch_qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma(
 {
     if (D != 256u || H != 8u * Hkv || T_sparse == 0u || k_blocks != 512u || !k_bscale || !v_bscale) return false;
     ensure_qsa_mq4_p2t_carveout();
-    const dim3 grid((T_sparse + 1u) >> 1, Hkv);
+    const bool use_paired = (qsa_mq2_p2t_mode() >= 2) && ((pos0 + t_off + T_sparse) <= 40960u);
+    const dim3 grid = use_paired ? dim3(Hkv, (T_sparse + 1u) >> 1) : dim3((T_sparse + 1u) >> 1, Hkv);
     const bool paged = (page_table != nullptr);
-#define LAUNCH_MQ2_P2T(PG, Q2) \
-    qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<PG, Q2><<<grid, 128, 0, stream>>>( \
+#define LAUNCH_MQ2_P2T(PG, Q2, PK) \
+    qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma_d256_g8_kernel<PG, Q2, PK><<<grid, 128, 0, stream>>>( \
         d_attn_o_f16, d_q_f16, d_gate_f16, k_cache, v_cache, k_scale, v_scale, \
         k_bscale, v_bscale, d_sel_blocks, k_blocks, H, Hkv, pos0, t_off, T_sparse, (PG) ? page_table : nullptr)
-    if (q_2term) { if (paged) LAUNCH_MQ2_P2T(true, true);  else LAUNCH_MQ2_P2T(false, true); }
-    else         { if (paged) LAUNCH_MQ2_P2T(true, false); else LAUNCH_MQ2_P2T(false, false); }
+    if (use_paired) {
+        if (q_2term) { if (paged) LAUNCH_MQ2_P2T(true, true,  true); else LAUNCH_MQ2_P2T(false, true,  true); }
+        else         { if (paged) LAUNCH_MQ2_P2T(true, false, true); else LAUNCH_MQ2_P2T(false, false, true); }
+    } else {
+        if (q_2term) { if (paged) LAUNCH_MQ2_P2T(true, true,  false); else LAUNCH_MQ2_P2T(false, true,  false); }
+        else         { if (paged) LAUNCH_MQ2_P2T(true, false, false); else LAUNCH_MQ2_P2T(false, false, false); }
+    }
 #undef LAUNCH_MQ2_P2T
     return cudaGetLastError() == cudaSuccess;
 }
@@ -17661,7 +17679,8 @@ bool launch_qsa_attention_prefill_sparse_nvfp4_omma(
     const int v2m = qsa_sparse_v2_mode();
     const int mq2_p2t = qsa_mq2_p2t_mode();
     if (v2m != 1 && mq2_p2t > 0 && T_sparse >= 2u && k_blocks == 512u &&
-        (pos0 + t_off) >= 4096u && qsa_sparse_mq1_pv_mode() == 2 && qsa_sparse_omma_use_e4m3()) {
+        (pos0 + t_off) >= 4096u && (pos0 + t_off + T_sparse) <= 40960u &&
+        qsa_sparse_mq1_pv_mode() == 2 && qsa_sparse_omma_use_e4m3()) {
         return launch_qsa_attention_prefill_sparse_mq2_p2t_nvfp4_omma(
             d_attn_o_f16, d_q_f16, d_gate_f16, k_cache, v_cache, k_scale, v_scale,
             k_bscale, v_bscale, d_sel_blocks, k_blocks, H, Hkv, D, pos0, t_off, T_sparse,
@@ -17687,7 +17706,7 @@ bool launch_qsa_attention_prefill_sparse_nvfp4_omma(
                 q_2term, stream, page_table)) {
             return false;
         }
-        return launch_qsa_attention_prefill_sparse_mq1_nvfp4_omma(
+        return launch_qsa_attention_prefill_sparse_nvfp4_omma(
             d_attn_o_f16, d_q_f16, d_gate_f16, k_cache, v_cache, k_scale, v_scale,
             k_bscale, v_bscale, d_sel_blocks, k_blocks, H, Hkv, D, pos0, t_off + T_mq4, T_mq1,
             q_2term, stream, page_table);
