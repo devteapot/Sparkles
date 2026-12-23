@@ -529,6 +529,13 @@ bool qwen4_engine_decode_slots(Qwen4Engine* eng,
                                const Qwen4SamplingParams* sampling_params,
                                int32_t* next_tokens_out);
 
+/* Per-slot vocab bitmask for token-level constrained decoding (JSON Schema / grammar).
+ * Pass mask_words == nullptr or num_words == 0 to clear the slot's mask (zero overhead when unused). */
+bool qwen4_engine_set_slot_vocab_mask(Qwen4Engine* eng,
+                                      uint32_t sess,
+                                      const uint32_t* mask_words,
+                                      uint32_t num_words);
+
 /* Dynamic-slot lossless batched MTP-1 step across arbitrary active slot_ids[0..B-1]
  * (B in [2, qwen4_engine_batch_mtp_cap(eng)]). Supports pure greedy (sampling_params == nullptr or all greedy)
  * AND lossless mixed greedy + stochastic (temperature > 0) waves via exact GPU rejection sampling.

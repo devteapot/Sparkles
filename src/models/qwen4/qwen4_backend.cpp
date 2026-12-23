@@ -319,6 +319,12 @@ public:
         return qwen4_engine_decode_slots(eng_, B, slot_ids, input_tokens, sampling_params, next_tokens_out);
     }
 
+    bool set_slot_vocab_mask(uint32_t sess,
+                             const uint32_t* mask_words,
+                             uint32_t num_words) override {
+        return qwen4_engine_set_slot_vocab_mask(eng_, sess, mask_words, num_words);
+    }
+
     uint32_t mtp_slot_pos(uint32_t sess) const override {
         return qwen4_engine_mtp_slot_pos(eng_, sess);
     }
@@ -504,6 +510,7 @@ private:
         caps_.image_token_id       = caps_.has_vision ? 248056 : -1;
         caps_.vision_spatial_merge = 2u;
         caps_.has_prompt_logprobs  = true;
+        caps_.has_vocab_mask       = true;
     }
 
     Qwen4Engine*        eng_         = nullptr;

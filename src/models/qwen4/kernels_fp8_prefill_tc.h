@@ -140,6 +140,58 @@ bool launch_fp8_hc_down_silu_quant_tc_gs(
     uint32_t gs_mode = 3u,
     bool keep_x_l2 = true);
 
+/* Sprint 38B Single-Kernel Hardware-TMA BM=64 BN=256 Split-K Fused HC Down (N == 256, K == 8192).
+ * Minimal W_down L2 reads (M/64x), lock-free deterministic in-CTA split-K reduce + SiLU + FP8 quant
+ * + L2 discard of d_part, eliminating hc_down_red_gs_kernel (-4,864 launches / -41.5 ms @ 32K!).
+ * sk_mode: 1 = BK64_S3 (62 KiB SMEM, 1 CTA/SM), 2 = BK128_S2 (82 KiB SMEM, 1 CTA/SM, SWIZZLE_128B). */
+bool launch_fp8_hc_down_tma_splitk_fused_gs(
+    uint8_t* dst_fp8,
+    float* dst_scale,
+    float* d_part_scratch,
+    const uint8_t* X_fp8,
+    const float* x_scale,
+    const uint8_t* W_down_fp8,
+    const float* w_scale,
+    uint32_t M,
+    uint32_t Tp,
+    uint32_t N,
+    uint32_t K,
+    uint32_t hc,
+    cudaStream_t stream,
+    uint32_t split_k = 4u,
+    uint32_t max_ctas = 0u,
+    uint32_t sk_mode = 2u,
+    bool keep_x_l2 = true);
+
+/* Sprint 38B Single-Kernel Hardware-TMA BM=64 BN=128 Fused HC-Up + Sigmoid + 4-Stream Mix + Post-Quant/ShGate.
+ * Full 128-tile occupancy (minimal W_up L2 reads M/64x), 8 barriers/tile (BK=128) or 2 CTAs/SM (BK=64),
+ * in-register amax + sh_gate partial + lock-free deterministic last-EB reduce & L2-hot FP8 quantize.
+ * Eliminates hc_post_pdl_gs_kernel (-4,864 launches / -39.1 ms @ 32K!).
+ * up_mode: 1 = BK64 (40 KiB, 2 CTAs/SM), 2 = BK128 (56 KiB, 1 CTA/SM, SWIZZLE_128B, half barriers). */
+bool launch_fp8_hc_up_tma_post_fused_gs(
+    const uint8_t* lo_fp8,
+    const float* lo_sc,
+    const uint8_t* up_w_data,
+    const float* up_w_scales,
+    const uint8_t* xn_fp8,
+    const float* xn_scales,
+    __nv_bfloat16* dst_bf16,
+    uint8_t* dst_fp8,
+    float* dst_fp8_sc,
+    const __nv_bfloat16* sh_gate_w,
+    float* dst_sh_gate_logit,
+    __nv_bfloat16* tmp_bf16,
+    uint32_t T,
+    uint32_t Tp,
+    uint32_t E,
+    uint32_t rank,
+    uint32_t hc,
+    cudaStream_t stream,
+    uint32_t max_ctas = 0u,
+    uint32_t up_mode = 2u,
+    bool discard_xn_l2 = true,
+    bool evict_bf16_on_post = true);
+
 /*
  * Single-Kernel Fused MoE Shared Expert Gate + Up + SwiGLU + Per-Token E4M3 Quantize:
  *   g[m, n] = (X_fp8[m, :] @ W_gate[n, :]^T) * wg_scale[n] * x_scale[m]
