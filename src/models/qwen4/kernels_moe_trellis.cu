@@ -1026,7 +1026,103 @@ __global__ void __launch_bounds__(WARPS_PER_CTA * 32u, WARPS_PER_CTA == 2u ? 8 :
         return;
     }
 
-    /* cnt >= 3: SM121 FP16->FP32 Tensor Core (mma.m16n8k16) in M_CHUNK = 16 chunks */
+    /* cnt in [3..4]: stage 4 K128 blocks (512 FP16s x cnt <= 4 KiB) per barrier -> 4x fewer barriers (8 vs 32)! */
+    if (cnt <= 4u) {
+        if (tid < cnt) {
+            const uint32_t flat = active_flats[beg + tid];
+            sm_flat[tid] = flat;
+            sm_tok[tid]  = (NS == 8u) ? (flat >> 3) : ((NS == 12u) ? (flat / 12u) : (flat / NS));
+        }
+        __syncthreads();
+
+        float gt0 = 0.0f, gt1 = 0.0f, gt4 = 0.0f, gt5 = 0.0f;
+        float ut0 = 0.0f, ut1 = 0.0f, ut4 = 0.0f, ut5 = 0.0f;
+
+        uint4 p_lo{}, p_hi{};
+        prefetch_k128_supertile_regs<K2>(g_row, lane, pol, p_lo, p_hi);
+
+#pragma unroll 1
+        for (uint32_t chunk = 0u; chunk < 4u; ++chunk) {
+            const uint32_t blk_base = chunk * 4u;
+            /* Cooperatively load cnt x 512 FP16s = cnt x 64 uint4s into sm_x[lb * 4 + m] */
+            for (uint32_t idx = tid; idx < cnt * 64u; idx += kThreads) {
+                const uint32_t m  = idx >> 6;
+                const uint32_t c  = idx & 63u;
+                const uint32_t lb = c >> 4;
+                const uint32_t c4 = c & 15u;
+                const uint4* src = reinterpret_cast<const uint4*>(
+                    x_rot_f16 + static_cast<uint64_t>(sm_tok[m]) * kFixedH + (blk_base + lb) * 128u);
+                reinterpret_cast<uint4*>(sm_x[lb * 4u + m])[c4] = src[c4];
+            }
+            __syncthreads();
+
+#pragma unroll 1
+            for (uint32_t lb = 0u; lb < 4u; ++lb) {
+                const uint32_t blk = blk_base + lb;
+                const uint32_t x_row = lb * 4u + grp;
+                const bool valid_m = (grp < cnt);
+
+                /* Gate K128 block */
+                commit_k128_supertile_smem<K2>(sm_w, lane, p_lo, p_hi);
+                prefetch_k128_supertile_regs<K2>(u_row + static_cast<uint64_t>(blk) * kK128Words, lane, pol, p_lo, p_hi);
+
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+#pragma unroll
+                for (uint32_t ti = 0u; ti < 8u; ++ti) {
+                    uint32_t b0, b1, b2, b3;
+                    decode_tile_lane_h2<K2, CB>(sm_w + ti * kNW, a, a1, b0_shift, b0, b1, b2, b3);
+                    const uint32_t k_off = ti * 8u + tid4;
+                    const uint32_t a0 = valid_m ? sm_x[x_row][k_off] : 0u;
+                    const uint32_t a2 = valid_m ? sm_x[x_row][k_off + 4u] : 0u;
+                    mma_m16n8k16_f16_f32(d0, d1, d2, d3, a0, 0u, a2, 0u, b0, b1);
+                    mma_m16n8k16_f16_f32(d4, d5, d6, d7, a0, 0u, a2, 0u, b2, b3);
+                }
+                const float gs = __half2float(g_su[blk]) * cb_sc;
+                gt0 = fmaf(d0, gs, gt0); gt1 = fmaf(d1, gs, gt1);
+                gt4 = fmaf(d4, gs, gt4); gt5 = fmaf(d5, gs, gt5);
+
+                /* Up K128 block */
+                commit_k128_supertile_smem<K2>(sm_w, lane, p_lo, p_hi);
+                if (blk + 1u < kHBlocks128) {
+                    prefetch_k128_supertile_regs<K2>(g_row + static_cast<uint64_t>(blk + 1u) * kK128Words, lane, pol, p_lo, p_hi);
+                }
+
+                d0 = 0.0f; d1 = 0.0f; d2 = 0.0f; d3 = 0.0f;
+                d4 = 0.0f; d5 = 0.0f; d6 = 0.0f; d7 = 0.0f;
+#pragma unroll
+                for (uint32_t ti = 0u; ti < 8u; ++ti) {
+                    uint32_t b0, b1, b2, b3;
+                    decode_tile_lane_h2<K2, CB>(sm_w + ti * kNW, a, a1, b0_shift, b0, b1, b2, b3);
+                    const uint32_t k_off = ti * 8u + tid4;
+                    const uint32_t a0 = valid_m ? sm_x[x_row][k_off] : 0u;
+                    const uint32_t a2 = valid_m ? sm_x[x_row][k_off + 4u] : 0u;
+                    mma_m16n8k16_f16_f32(d0, d1, d2, d3, a0, 0u, a2, 0u, b0, b1);
+                    mma_m16n8k16_f16_f32(d4, d5, d6, d7, a0, 0u, a2, 0u, b2, b3);
+                }
+                const float us = __half2float(u_su[blk]) * cb_sc;
+                ut0 = fmaf(d0, us, ut0); ut1 = fmaf(d1, us, ut1);
+                ut4 = fmaf(d4, us, ut4); ut5 = fmaf(d5, us, ut5);
+            }
+            if (chunk + 1u < 4u) __syncthreads();
+        }
+
+        const uint32_t r_base = n16 * 16u + tid4 * 2u;
+        if (grp < cnt) {
+            const uint64_t f0 = sm_flat[grp];
+            gu_rot[(f0 * 2u + 0u) * I + r_base + 0u] = gt0;
+            gu_rot[(f0 * 2u + 0u) * I + r_base + 1u] = gt1;
+            gu_rot[(f0 * 2u + 0u) * I + r_base + 8u] = gt4;
+            gu_rot[(f0 * 2u + 0u) * I + r_base + 9u] = gt5;
+            gu_rot[(f0 * 2u + 1u) * I + r_base + 0u] = ut0;
+            gu_rot[(f0 * 2u + 1u) * I + r_base + 1u] = ut1;
+            gu_rot[(f0 * 2u + 1u) * I + r_base + 8u] = ut4;
+            gu_rot[(f0 * 2u + 1u) * I + r_base + 9u] = ut5;
+        }
+        return;
+    }
+
+    /* cnt >= 5: SM121 FP16->FP32 Tensor Core (mma.m16n8k16) in M_CHUNK = 16 chunks */
 #pragma unroll 1
     for (uint32_t base = 0u; base < cnt; base += 16u) {
         const uint32_t m_cur = ((cnt - base) < 16u) ? (cnt - base) : 16u;
@@ -3698,7 +3794,11 @@ struct GuBatchLauncher {
 
     template <uint32_t K2, uint32_t CB>
     void operator()() const {
-        if (T <= 12u) {
+        static const uint32_t gu_w2_max_t = []() -> uint32_t {
+            const char* ev = std::getenv("SPARKLES_S40D_TRL_GU_W2_MAX_T");
+            return ev ? static_cast<uint32_t>(std::atoi(ev)) : 12u;
+        }();
+        if (T <= gu_w2_max_t) {
             const dim3 grid((I + 31u) >> 5, max_active, 1u);
             moe_trellis_gate_up_batch_kernel<K2, CB, 2u><<<grid, 64u, 0, stream>>>(
                 d_gu_rot, d_x_rot_f16, d_active_exp, d_active_off, d_active_flats, d_n_active,
@@ -3744,12 +3844,16 @@ struct DownBatchLauncher {
 
     template <uint32_t K2, uint32_t CB>
     void operator()() const {
+        static const uint32_t dn_m8_max_t = []() -> uint32_t {
+            const char* ev = std::getenv("SPARKLES_S40D_TRL_DN_M8_MAX_T");
+            return ev ? static_cast<uint32_t>(std::atoi(ev)) : 8u;
+        }();
         if (T <= 4u) {
             const dim3 grid((H + 63u) >> 6, max_active, 1u);
             moe_trellis_down_batch_kernel<K2, CB, 1u, 4u><<<grid, 128u, 0, stream>>>(
                 d_part, d_mid_rot_f16, d_active_exp, d_active_off, d_active_flats, d_n_active,
                 d_router_w, w->d_tiles, w->d_sv_block, H);
-        } else if (T <= 8u) {
+        } else if (T <= dn_m8_max_t) {
             const dim3 grid((H + 127u) >> 7, max_active, 1u);
             moe_trellis_down_batch_kernel<K2, CB, 2u, 8u><<<grid, 128u, 0, stream>>>(
                 d_part, d_mid_rot_f16, d_active_exp, d_active_off, d_active_flats, d_n_active,

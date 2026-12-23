@@ -1382,6 +1382,12 @@ static bool sh_gu_tc_prefill_enabled() {
     return val;
 }
 
+/* Sprint 40B/40E: Dedicated default-ON switch for FP8 Shared Down TC (128x128x64_W8 beats nvjet by -5.7 ms/32K at T>=2048). */
+static bool sh_dn_tc_prefill_enabled() {
+    static const bool val = parse_env_default_on("SPARKLES_SH_DN_TC_PREFILL");
+    return val;
+}
+
 /* Sprint 37A: Default-ON fused BF16 Router GEMM + Softmax + Top-K TC (128/128 exact Top-8, 0 NLL, -3.8 ms/32K). */
 static bool router_tc_prefill_enabled() {
     static const bool val = parse_env_default_on("SPARKLES_ROUTER_TC_PREFILL");
@@ -5712,7 +5718,7 @@ static bool run_moe_block(
                 sh_x_fp8, sh_x_sc,
                 (const uint8_t*)moe.shared_gate.data, moe.shared_gate.scales,
                 (const uint8_t*)moe.shared_up.data,   moe.shared_up.scales,
-                T, Tp_moe, FF, E, eng->aux_stream, (T >= 2048u) ? 3u : 0u);
+                T, Tp_moe, FF, E, eng->aux_stream, 0u);
         }
         if (!sh_mid_ok &&
             run_w4a8_or_fp8_matmul_raw(eng, moe.shared_gate, sh_x_fp8, FF, Tp_moe, E, eng->d_sh_out, &g_wsc, &g_bf16, eng->d_sh_gate, eng->aux_stream) &&
@@ -5724,7 +5730,17 @@ static bool run_moe_block(
             sh_mid_ok = true;
         }
         if (sh_mid_ok && !sh_down_done) {
-            if (run_w4a8_or_fp8_matmul_raw(eng, moe.shared_down, eng->d_x_fp8, E, Tp_moe, FF, eng->d_lt_w_row_scale, &sh_w_scales, &d_bf16, nullptr, eng->aux_stream)) {
+            if (sh_dn_tc_prefill_enabled() && T >= 2048u && E == 2048u && FF == 512u &&
+                moe.shared_down.dtype == Q4GB10_DTYPE_FP8_ROW && !moe.shared_down.diag_scale &&
+                launch_fp8_prefill_tc(
+                    eng->d_lt_raw_f32, FP8_TC_OUT_BF16, eng->d_x_fp8,
+                    (const uint8_t*)moe.shared_down.data,
+                    nullptr, nullptr, Tp_moe, E, FF, eng->aux_stream, 1.0f)) {
+                sh_w_scales = moe.shared_down.scales;
+                sh_mode = 1;
+                sh_out_ptr = eng->d_lt_raw_f32;
+                sh_x_scales = eng->d_lt_x_scale;
+            } else if (run_w4a8_or_fp8_matmul_raw(eng, moe.shared_down, eng->d_x_fp8, E, Tp_moe, FF, eng->d_lt_w_row_scale, &sh_w_scales, &d_bf16, nullptr, eng->aux_stream)) {
                 sh_mode = d_bf16 ? 1 : 2;
                 sh_out_ptr = eng->d_lt_raw_f32;
                 sh_x_scales = eng->d_lt_x_scale;
@@ -5955,7 +5971,7 @@ static bool run_moe_block(
                 sh_x_fp8, sh_x_sc,
                 (const uint8_t*)moe.shared_gate.data, moe.shared_gate.scales,
                 (const uint8_t*)moe.shared_up.data,   moe.shared_up.scales,
-                T, Tp_moe, FF, E, eng->stream, (T >= 2048u) ? 3u : 0u);
+                T, Tp_moe, FF, E, eng->stream, 0u);
         }
         if (!sh_mid_ok &&
             run_w4a8_or_fp8_matmul_raw(eng, moe.shared_gate, sh_x_fp8, FF, Tp_moe, E, eng->d_sh_out, &g_wsc, &g_bf16, eng->d_sh_gate) &&
@@ -5967,7 +5983,17 @@ static bool run_moe_block(
             sh_mid_ok = true;
         }
         if (sh_mid_ok && !sh_down_done) {
-            if (run_w4a8_or_fp8_matmul_raw(eng, moe.shared_down, eng->d_x_fp8, E, Tp_moe, FF, eng->d_lt_w_row_scale, &sh_w_scales, &d_bf16)) {
+            if (sh_dn_tc_prefill_enabled() && T >= 2048u && E == 2048u && FF == 512u &&
+                moe.shared_down.dtype == Q4GB10_DTYPE_FP8_ROW && !moe.shared_down.diag_scale &&
+                launch_fp8_prefill_tc(
+                    eng->d_lt_raw_f32, FP8_TC_OUT_BF16, eng->d_x_fp8,
+                    (const uint8_t*)moe.shared_down.data,
+                    nullptr, nullptr, Tp_moe, E, FF, eng->stream, 1.0f)) {
+                sh_w_scales = moe.shared_down.scales;
+                sh_mode = 1;
+                sh_out_ptr = eng->d_lt_raw_f32;
+                sh_x_scales = eng->d_lt_x_scale;
+            } else if (run_w4a8_or_fp8_matmul_raw(eng, moe.shared_down, eng->d_x_fp8, E, Tp_moe, FF, eng->d_lt_w_row_scale, &sh_w_scales, &d_bf16)) {
                 sh_mode = d_bf16 ? 1 : 2;
                 sh_out_ptr = eng->d_lt_raw_f32;
                 sh_x_scales = eng->d_lt_x_scale;

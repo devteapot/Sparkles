@@ -57,6 +57,21 @@ static inline bool ds16_all_nvfp4_env_enabled() {
     return false; /* Opt-in NVFP4 qkv/o/down for 3-bit-QAT DSpark24 (-189 us DRAM floor); verify parity first */
 }
 
+static inline bool ds16_nvfp4_down_env_enabled() {
+    if (const char* ev = getenv("SPARKLES_DSPARK16_NVFP4_DOWN")) {
+        return atoi(ev) != 0;
+    }
+    return false; /* Opt-in Track 40D: NVFP4 down_proj only (-27.5 MB DRAM/round, keeps qkv/o FP8) */
+}
+
+static inline uint32_t ds16_lm_ctak_env() {
+    if (const char* ev = getenv("SPARKLES_DS16_LM_CTAK")) {
+        int v = atoi(ev);
+        if (v == 2 || v == 3 || v == 4) return (uint32_t)v;
+    }
+    return 4u; /* Default 192 * 4 = 768 exact NVFP4 rescore cands; Track 40D A/B tests 3 (576) & 2 (384) */
+}
+
 static inline bool ds16_cost_v313_env_enabled() {
     if (const char* ev = getenv("SPARKLES_DSPARK16_COST_V313")) {
         return atoi(ev) != 0;
@@ -2222,7 +2237,8 @@ ds16_lm_head_pruned_pass1_1bit_int8tc_kernel(
     const uint4* __restrict__ plane0,     /* [V, 16] uint4 */
     const __half* __restrict__ meta0,     /* [V] FP16 */
     uint32_t M, uint32_t V,
-    int32_t* __restrict__ cands_out)      /* [M, gridDim.x * kDs16LmPrunedCtaK] */
+    int32_t* __restrict__ cands_out,      /* [M, gridDim.x * cta_k] */
+    uint32_t cta_k = kDs16LmPrunedCtaK)
 {
     constexpr int M_MAX = M_TILES * 8;
     __shared__ float s_sum[M_MAX];
@@ -2394,9 +2410,8 @@ ds16_lm_head_pruned_pass1_1bit_int8tc_kernel(
         int32_t i0 = sm.merge.i[m][w_src][g_src][0];
         int32_t i1 = sm.merge.i[m][w_src][g_src][1];
 
-        const uint64_t base = ((uint64_t)m * gridDim.x + blockIdx.x) * kDs16LmPrunedCtaK;
-        #pragma unroll
-        for (uint32_t k = 0u; k < kDs16LmPrunedCtaK; ++k) {
+        const uint64_t base = ((uint64_t)m * gridDim.x + blockIdx.x) * cta_k;
+        for (uint32_t k = 0u; k < cta_k; ++k) {
             float    bv = v0;
             int32_t  bi = i0;
             uint32_t bl = lane;
@@ -2423,13 +2438,15 @@ ds16_nvfp4_lm_head_pruned_stage2_kernel(
     const uint8_t* __restrict__ w_bscales,
     const float* __restrict__ w_scales,
     const __nv_bfloat16* __restrict__ x,  /* [T, 2048] */
-    const int32_t* __restrict__ cands,    /* [T, kDs16LmPrunedCands] */
-    uint32_t T, uint32_t V, uint32_t top_k)
+    const int32_t* __restrict__ cands,    /* [T, total_cands] */
+    uint32_t T, uint32_t V, uint32_t top_k,
+    uint32_t total_cands = kDs16LmPrunedCands)
 {
-    constexpr uint32_t kChunkCands = kDs16LmPrunedCands / kDs16LmPrunedStage2S; /* 96 */
+    constexpr uint32_t kMaxChunkCands = kDs16LmPrunedCands / kDs16LmPrunedStage2S; /* 96 */
+    const uint32_t chunk_cands = total_cands / kDs16LmPrunedStage2S;
     __shared__ uint4   s_x[256];            /* 4,096 B: 2048 BF16 */
-    __shared__ float   s_cv[kChunkCands];   /*   384 B */
-    __shared__ int32_t s_ci[kChunkCands];   /*   384 B */
+    __shared__ float   s_cv[kMaxChunkCands];   /*   384 B */
+    __shared__ int32_t s_ci[kMaxChunkCands];   /*   384 B */
 
     const uint32_t tok  = blockIdx.x;
     const uint32_t ch   = blockIdx.y;
@@ -2443,18 +2460,33 @@ ds16_nvfp4_lm_head_pruned_stage2_kernel(
     s_x[tid + 128u] = xr[tid + 128u];
     __syncthreads();
 
-    const int32_t* c_ptr = cands + (uint64_t)tok * kDs16LmPrunedCands + ch * kChunkCands;
+    const int32_t* c_ptr = cands + (uint64_t)tok * total_cands + ch * chunk_cands;
     const uint64_t pol   = l2_evict_first_policy();
 
-    for (uint32_t c = warp; c < kChunkCands; c += 4u) {
-        const int32_t cid = c_ptr[c];
+    /* Track 40D: Software-prefetched 256-bit NVFP4 gather hides random lm_head row DRAM latency! */
+    uint32_t c_cur = warp;
+    int32_t  cid_cur = (c_cur < chunk_cands) ? c_ptr[c_cur] : -1;
+    uint4    qa_cur{}, qb_cur{};
+    uint32_t bs_cur = 0u;
+    if (cid_cur >= 0 && (uint32_t)cid_cur < V) {
+        ld_evict_first_256b_u8(w_data + (uint64_t)cid_cur * 1024u + (uint64_t)lane * 32u, pol, qa_cur, qb_cur);
+        bs_cur = ld_nc_u32(w_bscales + (uint64_t)cid_cur * 128u + (uint64_t)lane * 4u);
+    }
+
+    for (; c_cur < chunk_cands; c_cur += 4u) {
+        const uint32_t c_nxt = c_cur + 4u;
+        const int32_t  cid_nxt = (c_nxt < chunk_cands) ? c_ptr[c_nxt] : -1;
+        uint4    qa_nxt{}, qb_nxt{};
+        uint32_t bs_nxt = 0u;
+        if (cid_nxt >= 0 && (uint32_t)cid_nxt < V) {
+            ld_evict_first_256b_u8(w_data + (uint64_t)cid_nxt * 1024u + (uint64_t)lane * 32u, pol, qa_nxt, qb_nxt);
+            bs_nxt = ld_nc_u32(w_bscales + (uint64_t)cid_nxt * 128u + (uint64_t)lane * 4u);
+        }
+
         float logit = -INFINITY;
-        if (cid >= 0 && (uint32_t)cid < V) {
-            uint4 qa, qb;
-            ld_evict_first_256b_u8(w_data + (uint64_t)cid * 1024u + (uint64_t)lane * 32u, pol, qa, qb);
-            const uint32_t bs_u32 = ld_nc_u32(w_bscales + (uint64_t)cid * 128u + (uint64_t)lane * 4u);
+        if (cid_cur >= 0 && (uint32_t)cid_cur < V) {
             uint32_t sa, sb, sc, sd;
-            e4m3x4_to_bf16x2_quad_sm121(bs_u32, sa, sb, sc, sd);
+            e4m3x4_to_bf16x2_quad_sm121(bs_cur, sa, sb, sc, sd);
 
             const uint32_t xb = lane * 8u;
             float acc = 0.0f;
@@ -2465,24 +2497,32 @@ ds16_nvfp4_lm_head_pruned_stage2_kernel(
                 acc += ds16_bf16x2_dot_f32(w0, xv.x) + ds16_bf16x2_dot_f32(w1, xv.y) +
                        ds16_bf16x2_dot_f32(w2, xv.z) + ds16_bf16x2_dot_f32(w3, xv.w);
             };
-            dot8(qa.x, sa, 0u); dot8(qa.y, sa, 1u);
-            dot8(qa.z, sb, 2u); dot8(qa.w, sb, 3u);
-            dot8(qb.x, sc, 4u); dot8(qb.y, sc, 5u);
-            dot8(qb.z, sd, 6u); dot8(qb.w, sd, 7u);
+            dot8(qa_cur.x, sa, 0u); dot8(qa_cur.y, sa, 1u);
+            dot8(qa_cur.z, sb, 2u); dot8(qa_cur.w, sb, 3u);
+            dot8(qb_cur.x, sc, 4u); dot8(qb_cur.y, sc, 5u);
+            dot8(qb_cur.z, sd, 6u); dot8(qb_cur.w, sd, 7u);
 
             acc = warp_sum(acc);
-            if (lane == 0u) logit = acc * w_scales[cid];
+            if (lane == 0u) logit = acc * w_scales[cid_cur];
         }
         if (lane == 0u) {
-            s_cv[c] = logit;
-            s_ci[c] = (logit > -INFINITY) ? cid : -1;
+            s_cv[c_cur] = logit;
+            s_ci[c_cur] = (logit > -INFINITY) ? cid_cur : -1;
         }
+        cid_cur = cid_nxt;
+        qa_cur  = qa_nxt;
+        qb_cur  = qb_nxt;
+        bs_cur  = bs_nxt;
     }
     __syncthreads();
 
     if (warp == 0u) {
-        float   v0 = s_cv[lane],       v1 = s_cv[lane + 32u],       v2 = s_cv[lane + 64u];
-        int32_t i0 = s_ci[lane],       i1 = s_ci[lane + 32u],       i2 = s_ci[lane + 64u];
+        float   v0 = (lane < chunk_cands) ? s_cv[lane] : -INFINITY;
+        float   v1 = (lane + 32u < chunk_cands) ? s_cv[lane + 32u] : -INFINITY;
+        float   v2 = (lane + 64u < chunk_cands) ? s_cv[lane + 64u] : -INFINITY;
+        int32_t i0 = (lane < chunk_cands) ? s_ci[lane] : -1;
+        int32_t i1 = (lane + 32u < chunk_cands) ? s_ci[lane + 32u] : -1;
+        int32_t i2 = (lane + 64u < chunk_cands) ? s_ci[lane + 64u] : -1;
         /* Keep lane's 3 items sorted descending (v0 >= v1 >= v2) */
         if (v1 > v0) { float tv = v0; v0 = v1; v1 = tv; int32_t ti = i0; i0 = i1; i1 = ti; }
         if (v2 > v1) { float tv = v1; v1 = v2; v2 = tv; int32_t ti = i1; i1 = i2; i2 = ti; }
@@ -5061,7 +5101,6 @@ static bool ds16_linear_forward_chunk(
     } else if (w.fmt == DS16_LIN_FP8) {
         if ((w.K & 127u) == 0u) {
             const dim3 grid16((w.N + 15u) >> 4);
-            /* FP8 K_WARPS=4 uses 25.3 KiB SMEM at M_TILES=3 -> fits easily & saturates SMs for N<1024! */
             if (w.N < 1024u && w.K >= 1024u) {
                 if (T <= 8u) {
                     ds16_fp8_gemm_ksplit_tc_kernel<1, 4><<<grid16, 128, 0, stream>>>(
@@ -5299,20 +5338,22 @@ static bool ds16_lm_head_topk_forward(
             const __nv_bfloat16* x_p = pred_h + (uint64_t)off * E;
             ds16_pruned_prep_s8_kernel<<<m_pad, 256, 0, stream>>>(
                 st->d_lm_x8, st->d_lm_x8_sum, x_p, nr);
+            const uint32_t cta_k = ds16_lm_ctak_env();
+            const uint32_t total_cands = kDs16LmPrunedCTAs * cta_k;
             if (nr <= 8u) {
                 ds16_lm_head_pruned_pass1_1bit_int8tc_kernel<1><<<kDs16LmPrunedCTAs, 128, 0, stream>>>(
-                    st->d_lm_x8, st->d_lm_x8_sum, st->d_lm_plane0, st->d_lm_meta0, nr, V, st->d_lm_cands);
+                    st->d_lm_x8, st->d_lm_x8_sum, st->d_lm_plane0, st->d_lm_meta0, nr, V, st->d_lm_cands, cta_k);
             } else if (nr <= 16u) {
                 ds16_lm_head_pruned_pass1_1bit_int8tc_kernel<2><<<kDs16LmPrunedCTAs, 128, 0, stream>>>(
-                    st->d_lm_x8, st->d_lm_x8_sum, st->d_lm_plane0, st->d_lm_meta0, nr, V, st->d_lm_cands);
+                    st->d_lm_x8, st->d_lm_x8_sum, st->d_lm_plane0, st->d_lm_meta0, nr, V, st->d_lm_cands, cta_k);
             } else {
                 ds16_lm_head_pruned_pass1_1bit_int8tc_kernel<3><<<kDs16LmPrunedCTAs, 128, 0, stream>>>(
-                    st->d_lm_x8, st->d_lm_x8_sum, st->d_lm_plane0, st->d_lm_meta0, nr, V, st->d_lm_cands);
+                    st->d_lm_x8, st->d_lm_x8_sum, st->d_lm_plane0, st->d_lm_meta0, nr, V, st->d_lm_cands, cta_k);
             }
             ds16_nvfp4_lm_head_pruned_stage2_kernel<<<dim3(nr, kDs16LmPrunedStage2S), 128, 0, stream>>>(
                 stage_vals, stage_ids,
                 (const uint8_t*)lm_head.data, lm_head.bscales, lm_head.scales,
-                x_p, st->d_lm_cands, nr, V, top_k);
+                x_p, st->d_lm_cands, nr, V, top_k, total_cands);
             if (kDs16LmPrunedStage2S * top_k <= 128u) {
                 ds16_topk_merge_warp_kernel<<<nr, 32, 0, stream>>>(
                     stage_vals, stage_ids, kDs16LmPrunedStage2S, top_k,
@@ -5927,6 +5968,9 @@ DSpark16Model* dspark16_load(
     const DS16LinFormat backbone_fmt =
         (quant_mode == DSPARK16_QUANT_BF16) ? DS16_LIN_BF16 :
         (all_nvfp4 ? DS16_LIN_NVFP4 : DS16_LIN_FP8);
+    const DS16LinFormat down_fmt =
+        (quant_mode == DSPARK16_QUANT_NVFP4_FP8 && (all_nvfp4 || ds16_nvfp4_down_env_enabled()))
+        ? DS16_LIN_NVFP4 : backbone_fmt;
     const DS16LinFormat lm_head_fmt =
         (quant_mode == DSPARK16_QUANT_NVFP4_FP8) ? DS16_LIN_NVFP4 :
         (quant_mode == DSPARK16_QUANT_FP8)       ? DS16_LIN_FP8   : DS16_LIN_BF16;
@@ -5994,7 +6038,7 @@ DSpark16Model* dspark16_load(
             return cleanup_fail();
         }
         if (!ds16_load_linear(st, fd, data_base, tmap, {pfx + "mlp.down_proj.weight"},
-                              E, I, backbone_fmt, lw.down_proj, h_stage, d_stage, kStageBytes, stream)) {
+                              E, I, down_fmt, lw.down_proj, h_stage, d_stage, kStageBytes, stream)) {
             return cleanup_fail();
         }
         if (cfg.use_conv) {

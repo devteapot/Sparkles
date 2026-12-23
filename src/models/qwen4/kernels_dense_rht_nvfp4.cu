@@ -4140,7 +4140,8 @@ bool launch_dense_rht_nvfp4_prefill_1term_prequant_mode(
         } else if ((N >= 8192u && M > 6144u) ||
                    (N == 2048u && M >= 1024u && M <= 6144u) ||
                    (N == 512u  && M >= 6144u)) {
-            /* GB10 empirical winner: gdn_out/qsa_o (292.9 TF +7.7%), sh_down (+5.9%), wide M=8192 (+5.7%). */
+            /* GB10 empirical winner: gdn_out/qsa_o @ 4K (292.9 TF +7.7%), wide M=8192 (230-238 TF +7.8%),
+             * sh_gate/up @ 8K; gdn_z (N=4096) & gdn_out @ 8K (302-307 TF) stay on CORE. */
             eff_mode = DenseRht1TermGemmMode::K16W;
         } else {
             /* GB10 empirical winner for gdn_z (N=4096: 230.5 TF, +9.4% vs old 16W) & skinny M<=4096. */
