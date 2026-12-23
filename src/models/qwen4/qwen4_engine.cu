@@ -5760,10 +5760,19 @@ static bool run_moe_block(
         T >= 2048u && NE == 256u && NS == 8u && E == 2048u &&
         moe.router.dtype == Q4GB10_DTYPE_BF16 && !moe.router.diag_scale &&
         eng->d_x_bf16 != nullptr && !eng->in_batch_mtp_verify) {
-        router_topk_fused_done = launch_moe_router_bf16_topk_prefill_tc(
-            eng->d_selected, eng->d_weights,
-            (const __nv_bfloat16*)moe.router.data, eng->d_x_bf16,
-            T, NE, NS, E, /*topk_norm_mode=*/0, eng->stream);
+        static const bool use_tma_router = parse_env_default_on("SPARKLES_ROUTER_TMA_PREFILL");
+        if (use_tma_router) {
+            router_topk_fused_done = launch_moe_router_bf16_topk_prefill_tma_tc(
+                eng->d_selected, eng->d_weights,
+                (const __nv_bfloat16*)moe.router.data, eng->d_x_bf16,
+                T, NE, NS, E, /*topk_norm_mode=*/0, eng->stream);
+        }
+        if (!router_topk_fused_done) {
+            router_topk_fused_done = launch_moe_router_bf16_topk_prefill_tc(
+                eng->d_selected, eng->d_weights,
+                (const __nv_bfloat16*)moe.router.data, eng->d_x_bf16,
+                T, NE, NS, E, /*topk_norm_mode=*/0, eng->stream);
+        }
     }
     if (!router_topk_fused_done) {
         if (!linear_forward(eng, eng->d_router, moe.router, eng->d_mixed, T, NE, E, nullptr, router_reuse_bf16)) return false;

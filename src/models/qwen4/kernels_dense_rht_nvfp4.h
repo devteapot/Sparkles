@@ -581,16 +581,18 @@ bool launch_dense_rht_nvfp4_prefill_1term_prequant(
     uint32_t       force_bn,
     cudaStream_t   stream);
 
-/* Explicit kernel-selection mode for Sprint 38C A/B benchmarking & verification:
- *   AUTO     : production shape-optimal dispatch (bn256_3s / 16w_v2 / core)
+/* Explicit kernel-selection mode for Sprint 38C / 42B A/B benchmarking & verification:
+ *   AUTO     : production shape-optimal dispatch (w4_3s / bn256_3s / 16w / core)
  *   CORE     : sm121_nvfp4_prefill.cuh k_nvfp4_dense_omma_tma_1term (2-stage)
  *   K16W     : 16-warp/SM BN=128 3-stage TMA STG.256 (direction-aware L2)
- *   BN256_3S : 8-warp/SM BN=256 3-stage TMA STG.256 (direction-aware L2) */
+ *   BN256_3S : 8-warp/SM BN=256 3-stage TMA STG.256 (direction-aware L2)
+ *   W4_3S    : Sprint 42B 4-warp/CTA x 2-CTA/SM BN=128 3-stage TMA + 2D snake swizzle + STG.256 */
 enum class DenseRht1TermGemmMode : uint32_t {
     AUTO     = 0u,
     CORE     = 1u,
     K16W     = 2u,
     BN256_3S = 3u,
+    W4_3S    = 4u,
 };
 
 bool launch_dense_rht_nvfp4_prefill_1term_prequant_mode(

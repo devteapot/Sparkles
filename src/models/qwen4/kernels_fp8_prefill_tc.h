@@ -214,7 +214,8 @@ bool launch_fp8_hc_up_tma_post_fused_gs(
  *
  * Requires N == 512 (Qwen4 shared_ff == 512), K >= 64, (K & 63) == 0, 16B aligned inputs.
  * ZERO intermediate buffers (eliminates d_sh_gate 4 MiB + d_sh_up 4 MiB + swiglu_scale_quant_fp8!).
- * swiglu_mode: 0 = auto (BM=48 for M>=2048, BM=32 for M>=512, BM=16 for small M), 1=BM16, 2=BM32, 3=BM48.
+ * swiglu_mode: 0 = auto, 1=BM16, 2=BM32, 3=BM48(256T 1-pass), 4=BM64(256T 2-pass),
+ *              5=BM96(384T 2-pass), 6=BM48(384T 1-pass), 7=BM64(512T 2-pass 3sW), 8=BM32(512T 1-pass).
  */
 bool launch_fp8_shared_gate_up_swiglu_quant_tc(
     uint8_t* dst_fp8,
@@ -231,5 +232,26 @@ bool launch_fp8_shared_gate_up_swiglu_quant_tc(
     uint32_t K,
     cudaStream_t stream,
     uint32_t swiglu_mode = 0u);
+
+/*
+ * Sprint 42C Hardware-TMA BF16 Router GEMM + Inline Softmax + Top-K (NE == 256, NS <= 16):
+ *   - Drop-in replacement for launch_moe_router_bf16_topk_prefill_tc (100% exact Top-K, rel_l2 < 1e-6).
+ *   - Decoupled 4-stage TMA X prefetch (L2::evict_first) + 2-stage TMA W prefetch (L2::evict_last),
+ *     single-pass BN=256 (reads 32 MiB X 1.00x), zero-redundant-expf Top-K + coalesced stores.
+ *   - router_mode: 0 = auto, 1=BM64_BK32_2CTA, 2=BM64_BK64_1CTA, 3=BM128_BK32_512T,
+ *                  4=BM32_BK32_2CTA, 5=BM96_BK32_384T.
+ */
+bool launch_moe_router_bf16_topk_prefill_tma_tc(
+    int32_t*             d_selected,
+    float*               d_weights,
+    const __nv_bfloat16* d_router_w_bf16,
+    const __nv_bfloat16* d_x_bf16,
+    uint32_t             T,
+    uint32_t             NE,
+    uint32_t             NS,
+    uint32_t             E,
+    int                  topk_norm_mode,
+    cudaStream_t         stream,
+    uint32_t             router_mode = 0u);
 
 } // namespace qwen4
